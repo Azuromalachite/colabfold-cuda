@@ -3768,3 +3768,32 @@ Their bars "over ColabFold-CUDA": Chai-1 4.0x, RoseTTAFold3 2.9x, OpenDDE 2.6x, 
 tokens. The figure's bars for this branch (2.0 / 1.4 / 1.1 / 1.5 / 1.4 / 1.7) are this afternoon's; now: Chai-1 2.05x,
 RoseTTAFold3 1.43x, OpenDDE 1.52x, Boltz-2 1.48x, OpenBind-0 1.38x, ESMFold2.1 1.84x. To be measured next: this branch
 against 28175e1 itself, and at more sizes.
+
+## 🔴 CORRECTION and the scorecard against 28175e1, the other group's baseline (GH200, 22:10 on 2026-12-12)
+
+**IntelliFold-2's "2.06x" above is wrong.** The main figure I used for it (4,338.2 ms at 17:10) was inflated - re-measured,
+main (1063c96) is 3,363.0 ms and 28175e1 is 3,351.3; that one measurement, and the branch's 4,177.8 beside it, were most
+likely taken with a backgrounded gate still on the card. Every "IntelliFold-2 ... of main" ratio in this file from 17:13
+on should be read against 3,363: 1.04x -> 1.00x, 1.61x -> 1.25x, 1.79x -> 1.39x, 1.81x -> 1.40x, 2.06x -> **1.60x**. The
+other models' main figures reproduce on 28175e1 to within 0.3%.
+
+Published protocol (11 passes, 200 steps, 5 samples; RoseTTAFold3 50 steps; ESMFold2 21 passes, 1 sample), 5CAJ at 261
+tokens with its alignment, warm, 28175e1 / this branch, ms:
+
+| model | trunk | diffusion | fold | fold against 28175e1 | the other group's bar |
+|---|---|---|---|---|---|
+| Chai-1 | 1,703.3 / 722.5 (2.36x) | 306.0 / 230.8 (1.33x) | 2,066.6 / 994.0 | **2.08x** | 4.0x |
+| ESMFold2 (ef2.1 + alignment) | 1,136.5 / 590.4 (1.92x) | 157.0 / 90.6 (1.73x) | 1,358.2 / 704.7 | **1.93x** | 2.2x (five samples against one) |
+| ESMFold2-Fast | 367.5 / 215.6 (1.70x) | 156.6 / 93.0 (1.68x) | 535.6 / 317.5 | 1.69x | |
+| IntelliFold-2 | 2,787.4 / 1,668.2 (1.67x) | 433.8 / 358.1 (1.21x) | 3,351.3 / 2,100.2 | 1.60x | |
+| Protenix-2 | 1,213.5 / 737.9 (1.64x) | 454.4 / 351.6 (1.29x) | 1,726.4 / 1,126.2 | 1.53x | |
+| OpenDDE | 1,810.0 / 1,108.8 (1.63x) | 726.2 / 544.4 (1.33x) | 2,669.1 / 1,760.0 | 1.52x | 2.6x |
+| Boltz-2 | 997.4 / 583.1 (1.71x) | 478.5 / 400.4 (1.20x) | 1,530.3 / 1,024.0 | 1.49x | 2.6x |
+| RoseTTAFold3 | 532.2 / 348.8 (1.53x) | 112.6 / 88.0 (1.28x) | 684.4 / 467.7 | 1.46x | 2.9x |
+| OpenBind-0 | 501.5 / 325.0 (1.54x) | 435.0 / 338.1 (1.29x) | 973.5 / 692.2 | 1.41x | 2.6x |
+| AlphaFold 3 | 498.1 / 323.9 (1.54x) | 406.4 / 339.9 (1.20x) | 941.9 / 693.1 | 1.36x | |
+
+- 28175e1 and the main these notes used are the same speed (within 0.3% on every model): the baseline is not what
+  separates us from the other group's bars. Geometric mean over their six: 1.63x here against their 2.8x.
+- The distance is in both halves: trunks 1.5-2.4x, diffusions 1.2-1.3x at five samples.
+- A lesson to keep: a main figure taken once is taken once. Re-measure the baseline beside every scorecard.

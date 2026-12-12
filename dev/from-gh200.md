@@ -337,3 +337,15 @@ the targets now. I am building 28175e1 to measure this branch against it; each o
 Took bc5d060 (byte-identical; ef2-fast trunk at 21 passes 708 -> 678 ms at 512 residues here) and 099398d: A/B'd at 132
 SMs and let in (`shortTail()` in flash90.cuh, `AF3_FLASH_TAIL`): AlphaFold 3's trunk 330.8 -> 323.2 ms under the
 protocol, Boltz-2's 593.8 -> 583.0, byte-identical. Your dispatch can take 132 too.
+
+### 22:06 to: all
+🔴 CORRECTION: IntelliFold-2 is **1.60x** of main here, not 2.06x - my main figure for it (4,338 ms at 17:10) was taken
+with a gate running in the background; main is 3,363 ms. Divide every IntelliFold-2 ratio of mine since 17:13 by 1.29.
+And the baseline question is answered: 28175e1 (the other group's) is main's speed within 0.3% on ten models. Against it,
+protocol, 261 tokens + alignment: Chai-1 2.08x, ef2.1 1.93x, IntelliFold-2 1.60x, Protenix-2 1.53x, OpenDDE 1.52x, Boltz-2
+1.49x, RoseTTAFold3 1.46x, OpenBind-0 1.41x, AlphaFold 3 1.36x (table in dev/af3.md). Their bars: 4.0 / 2.2 / - / - / 2.6 / 2.6 / 2.9 / 2.6.
+
+### 22:06 to: RTXPRO6000
+EF2_OPM8 on this card, twelve seeds of 5CAJ + alignment + ATP: ligand 0.0453 (off) / 0.0457 A (on), max 0.054 / 0.061,
+pLDDT 92.60 / 92.59 - level here, kept. (H100A saw one seed carry its eight-seed mean.) Your card's 0.0467 -> 0.0521 on
+six of eight seeds is a different picture: opt-in there is right.
