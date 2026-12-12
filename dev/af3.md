@@ -3328,3 +3328,15 @@ the attention on the second stream there, which hides most of it), 512 tokens 17
 of 5CAJ 0.04-0.05 A from before, pLDDT to 0.02. Ligand bonds, 6MRR + GOL + SEP3 over 24 seeds: 0.0592 -> 0.0599 A (the first
 eight 0.0571 -> 0.0582, the next sixteen 0.0602 -> 0.0608), pLDDT 84.88 both - a 1% shift under a per-seed scatter of
 0.015; kept, and said here so it is counted against the budget. af3 gate unmoved; sm_80 and sm_75 compile.
+
+**The fused widening's three-part form: Boltz-2's conditioned transition, silu(a) b u (upswiglu90.cuh's n96, 2026-12-12).**
+Boltz-2 was the one model on the FP8 widening that upSwiglu90K did not take: its transition has a third factor, so it kept
+cuBLASLt's 768 -> 4,608 FP8 GEMM (5.5 us) and `swigluK<UP>`. Added to the H100 agent's header: `wgmma m64n96k32`, a weight
+tile of [32 swish, 32 gate, 32 up-gate] rows (`packUpW8(.., 3)`), and the third factor multiplied in the epilogue from the
+same thread's registers 32..47 (`run3`; `AF3_UPSW3=0` for the GEMM). The two-part paths compile to the same code (AlphaFold
+3's and ESMFold2's folds byte-identical to before). Boltz-2, off / on: diffusion 241.8 -> 230.3 ms on 5CAJ with its
+alignment (the fold 487.3 -> 478.2), 299.4 -> 282.6 at 512 tokens, 478.1 -> 455.7 at 1,024.
+Accuracy: Boltz-2 on 5CAJ is seed-sensitive whatever is changed - the FP8 widening it already had is 0.05-0.85 A from the
+f16 one over five seeds - and the fused form is 0.06-0.60 A from the FP8 library path over eight, pLDDT 95.18 / 95.14 in the
+mean. Ligand bonds over twelve seeds of 6MRR + GOL + SEP3: mean 0.0907 -> 0.0827 A (two outlying seeds, one of which it
+loses), median 0.0780 -> 0.0800, pLDDT 91.39 -> 91.35. af3 and ef2 gates unmoved; sm_80 compiles.

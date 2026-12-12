@@ -81,6 +81,15 @@ __device__ __forceinline__ void wgmma_ss_n128k32_e4m3(float (&d)[64], uint64_t d
       "+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63])
     : "l"(da), "l"(db), "n"(SD));
 }
+// (n96: a tile of [32 swish, 32 gate, 32 up-gate] weight rows - the three-part widening, Boltz-2's conditioned transition)
+template <int SD>
+__device__ __forceinline__ void wgmma_ss_n96k32_e4m3(float (&d)[48], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n96k32.f32.e4m3.e4m3 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47}, %48, %49, %50, 1, 1;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),"+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),"+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),"+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),"+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),"+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47])
+    : "l"(da), "l"(db), "n"(SD));
+}
 __device__ __forceinline__ uint2 xpose4x4_u16(uint32_t lo, uint32_t hi, int tig, uint32_t mask) {
   uint32_t send2 = (tig & 2) ? lo : hi;
   uint32_t recv2 = __shfl_xor_sync(mask, send2, 2);
@@ -101,7 +110,7 @@ template <int NW, int BN, int ST, int CTA_SM>
 __global__ void __launch_bounds__(128 * NW, CTA_SM)
 upSwiglu90K(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  constexpr int BM = 64 * NW, BK = 128, HALF = BN / 2;
+  constexpr int BM = 64 * NW, BK = 128, PARTS = BN == 96 ? 3 : 2, HALF = BN / PARTS;
   constexpr int AB = BM * BK, BB = BN * BK, SB = AB + BB;
   extern __shared__ __align__(128) uint8_t sm[];
   uint8_t* sA = sm;
@@ -146,6 +155,11 @@ upSwiglu90K(const __grid_constant__ Params p) {
       wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
       wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
       wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    } else if constexpr (BN == 96) {
+      wgmma_ss_n96k32_e4m3<0>(acc, desc_sw128(a0),      desc_sw128(b0));
+      wgmma_ss_n96k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+      wgmma_ss_n96k32_e4m3<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+      wgmma_ss_n96k32_e4m3<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
     } else {
       wgmma_ss_n64k32_e4m3<0>(acc, desc_sw128(a0),      desc_sw128(b0));
       wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
@@ -165,6 +179,11 @@ upSwiglu90K(const __grid_constant__ Params p) {
       wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
       wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
       wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    } else if constexpr (BN == 96) {
+      wgmma_ss_n96k32_e4m3<1>(acc, desc_sw128(a0),      desc_sw128(b0));
+      wgmma_ss_n96k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+      wgmma_ss_n96k32_e4m3<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+      wgmma_ss_n96k32_e4m3<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
     } else {
       wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0),      desc_sw128(b0));
       wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
@@ -189,22 +208,24 @@ upSwiglu90K(const __grid_constant__ Params p) {
   const int c0 = nt * HALF;
   const float si = p.scIn, so = p.scOut * si;
   constexpr int NG32 = HALF / 32;
+  // (the third part's factor: registers 32.. of a three-part tile; 1 otherwise)
+  auto uf = [&](int i) -> float { if constexpr (BN == 96) { return acc[32 + i] * si; } else { return 1.f; } };
 #pragma unroll
   for (int gg = 0; gg < NG32; ++gg) {
     const int b = gg * 32, v = b + 16;
     if (r0 < p.T) {
-      uint16_t p0 = pack_e4m3x2(silu_(acc[b+0]*si)*acc[v+0]*so,   silu_(acc[b+1]*si)*acc[v+1]*so);
-      uint16_t p1 = pack_e4m3x2(silu_(acc[b+4]*si)*acc[v+4]*so,   silu_(acc[b+5]*si)*acc[v+5]*so);
-      uint16_t p2 = pack_e4m3x2(silu_(acc[b+8]*si)*acc[v+8]*so,   silu_(acc[b+9]*si)*acc[v+9]*so);
-      uint16_t p3 = pack_e4m3x2(silu_(acc[b+12]*si)*acc[v+12]*so, silu_(acc[b+13]*si)*acc[v+13]*so);
+      uint16_t p0 = pack_e4m3x2(silu_(acc[b+0]*si)*acc[v+0]*so*uf(0),   silu_(acc[b+1]*si)*acc[v+1]*so*uf(1));
+      uint16_t p1 = pack_e4m3x2(silu_(acc[b+4]*si)*acc[v+4]*so*uf(4),   silu_(acc[b+5]*si)*acc[v+5]*so*uf(5));
+      uint16_t p2 = pack_e4m3x2(silu_(acc[b+8]*si)*acc[v+8]*so*uf(8),   silu_(acc[b+9]*si)*acc[v+9]*so*uf(9));
+      uint16_t p3 = pack_e4m3x2(silu_(acc[b+12]*si)*acc[v+12]*so*uf(12), silu_(acc[b+13]*si)*acc[v+13]*so*uf(13));
       uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, gmask);
       *reinterpret_cast<uint2*>(p.out8 + (size_t)r0 * p.Hd + c0 + gg * 32 + tig * 8) = out;
     }
     if (r1 < p.T) {
-      uint16_t p0 = pack_e4m3x2(silu_(acc[b+2]*si)*acc[v+2]*so,   silu_(acc[b+3]*si)*acc[v+3]*so);
-      uint16_t p1 = pack_e4m3x2(silu_(acc[b+6]*si)*acc[v+6]*so,   silu_(acc[b+7]*si)*acc[v+7]*so);
-      uint16_t p2 = pack_e4m3x2(silu_(acc[b+10]*si)*acc[v+10]*so, silu_(acc[b+11]*si)*acc[v+11]*so);
-      uint16_t p3 = pack_e4m3x2(silu_(acc[b+14]*si)*acc[v+14]*so, silu_(acc[b+15]*si)*acc[v+15]*so);
+      uint16_t p0 = pack_e4m3x2(silu_(acc[b+2]*si)*acc[v+2]*so*uf(2),   silu_(acc[b+3]*si)*acc[v+3]*so*uf(3));
+      uint16_t p1 = pack_e4m3x2(silu_(acc[b+6]*si)*acc[v+6]*so*uf(6),   silu_(acc[b+7]*si)*acc[v+7]*so*uf(7));
+      uint16_t p2 = pack_e4m3x2(silu_(acc[b+10]*si)*acc[v+10]*so*uf(10), silu_(acc[b+11]*si)*acc[v+11]*so*uf(11));
+      uint16_t p3 = pack_e4m3x2(silu_(acc[b+14]*si)*acc[v+14]*so*uf(14), silu_(acc[b+15]*si)*acc[v+15]*so*uf(15));
       uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, gmask);
       *reinterpret_cast<uint2*>(p.out8 + (size_t)r1 * p.Hd + c0 + gg * 32 + tig * 8) = out;
     }
@@ -213,15 +234,15 @@ upSwiglu90K(const __grid_constant__ Params p) {
 }
 
 // Transpose + quantize [K][2*Hd] half -> [2*Hd][K] e4m3 interleaved in 64-row blocks ([32 gate, 32 val])
-__global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd) {
+__global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, int parts = 2) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t tot = (size_t)2 * Hd * K;
+  const size_t tot = (size_t)parts * Hd * K;
   if (e >= tot) return;
   const int row = (int)(e / (size_t)K);
   const int k   = (int)(e - (size_t)row * K);
-  const int t = row >> 6, sub = row & 63;
-  const int col = (sub < 32) ? (t * 32 + sub) : (Hd + t * 32 + (sub - 32));
-  const __nv_fp8_e4m3 v(__half2float(w[(size_t)k * (2 * Hd) + col]) * sc);
+  const int t = row / (32 * parts), sub = row - t * (32 * parts);
+  const int col = (sub >> 5) * Hd + t * 32 + (sub & 31);       // (parts 2: [32 swish, 32 gate] a tile; 3: and 32 up-gate)
+  const __nv_fp8_e4m3 v(__half2float(w[(size_t)k * (parts * Hd) + col]) * sc);
   dst[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
 
@@ -230,17 +251,17 @@ inline bool use(int T, int K, int Hd) {
   return on && T >= 64 && K >= 128 && (K & 127) == 0 && Hd >= 64 && (Hd & 63) == 0;
 }
 
-inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd) {
-  static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> cache;
+inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2) {
+  static LF_TLS std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
-  auto& w8 = cache[w];
+  auto& w8 = cache[std::make_pair(w, parts)];
   if (!w8.first) {
-    const size_t tot = (size_t)2 * Hd * K;
+    const size_t tot = (size_t)parts * Hd * K;
     const float mx = tri90::absMaxH(w, tot);
     w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
     w8.first = wpool<uint8_t>(tot);
-    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, w8.first, w8.second, K, Hd);
+    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, w8.first, w8.second, K, Hd, parts);
   }
   return w8;
 }
@@ -258,7 +279,7 @@ inline void makeMap2D128(CUtensorMap* m, const void* ptr, int rows, int cols, in
 
 template <int NW, int BN, int ST, int CTA_SM>
 inline void launch(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut) {
-  constexpr int BM = 64 * NW, BK = 128, HALF = BN / 2;
+  constexpr int BM = 64 * NW, BK = 128, PARTS = BN == 96 ? 3 : 2, HALF = BN / PARTS;
   constexpr int smem = ST * (BM * BK + BN * BK) + ST * 8 + 128;
   static bool attrSet = false;
   if (!attrSet) {
@@ -267,7 +288,7 @@ inline void launch(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, i
   }
   Params p{};
   makeMap2D128(&p.tmX, x8, T, K, BM, BK);
-  makeMap2D128(&p.tmW, w8, 2 * Hd, K, BN, BK);
+  makeMap2D128(&p.tmW, w8, PARTS * Hd, K, BN, BK);
   p.out8 = out8; p.T = T; p.Hd = Hd; p.K = K; p.scIn = scIn; p.scOut = scOut;
   const unsigned grid = (unsigned)(((T + BM - 1) / BM) * (Hd / HALF));
   upSwiglu90K<NW, BN, ST, CTA_SM><<<grid, 128 * NW, smem, STREAM>>>(p);
@@ -276,6 +297,10 @@ inline void launch(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, i
 inline void run(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut) {
   if (T <= 448) launch<1, 64, 3, 4>(x8, w8, out8, T, K, Hd, scIn, scOut);
   else          launch<2, 128, 3, 2>(x8, w8, out8, T, K, Hd, scIn, scOut);
+}
+// the three-part widening (w8 from packUpW8(w, K, Hd, 3)): out8 = e4m3(silu(a) b u scOut)
+inline void run3(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut) {
+  launch<1, 96, 3, 3>(x8, w8, out8, T, K, Hd, scIn, scOut);
 }
 
 } // namespace upsw90

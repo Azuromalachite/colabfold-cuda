@@ -1635,6 +1635,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), krows, C, I, 1.f / (16.f * wUp.second), 4.f);
           upFused = true;
         } else
+        // (...and the three-part widening - Boltz-2's conditioned transition, silu(a) b u - on its n96 form. AF3_UPSW3=0 for
+        // the GEMM and swigluK)
+        if (upsw && up && I == 1536 && down8on && upsw90::use(krows, C, I) && !(getenv("AF3_UPSW3") && !atoi(getenv("AF3_UPSW3")))) {
+          auto wUp = upsw90::packUpW8(wu, C, I, 3);
+          upsw90::run3(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), krows, C, I, 1.f / (16.f * wUp.second), 4.f);
+          upFused = true;
+        } else
         if (!up && I == 1536 && down8on && tokup90::use((size_t)krows)) {   // (grows is krows padded to 16: the same rows)
           tokup90::run(tn8, prows, w8.first, w8.second, reinterpret_cast<uint8_t*>(gated), (size_t)krows, 16.f, 4.f);
           upFused = true;
