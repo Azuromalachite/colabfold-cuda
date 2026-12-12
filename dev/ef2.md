@@ -1035,3 +1035,32 @@ af3's `tunedLinear` gained 6% of the diffusion at 5 samples (1,312 rows) from th
 workspace is allowed (dev/af3.md). The same list in `ops.cuh`, ESMFold2 fast, 5CAJ, 21 passes, 264 rows: 768 -> 3,072
 heuristic 17.6 us, best other 17.1; the only shape with a faster candidate is 1,152 -> 6,144 at 263 rows (37.8 -> 33.7 us),
 too few calls to show. Sampler 180.5-181.3 ms before, 180.7-181.2 with. Reverted.
+
+### Speed of light for ESMFold2.1's trunk on the A100, and the pair transition taken apart (2026-12-12; nothing built)
+
+The published protocol (5CAJ + alignment, 21 passes; `--profile`): trunk 2,109 ms, of which `ti8f::transitionI8K` 600 ms
+(511 us a call), `tri8::triInI8K` 524 (223 us), `to8::triOutI8K` 373 (159 us), the contraction's two cuBLAS GEMMs 288
+(123 us each) - 87% in four kernels. Bounds a call at 261 tokens (68,121 cells), from the card's measured rates (s8 MMA
+620 TOP/s, f16 293 TFLOP/s, 1,387 GB/s moved):
+| kernel | now | arithmetic | bytes | x from the larger |
+|---|---|---|---|---|
+| transitionI8K (256 -> 2 x 1,024 s8, 1,024 -> 256 f16) | 511 us | 115 + 122 = 237 us | 105 MB, 76 us | 2.2 |
+| triInI8K | 223 us | ~30 us | ~70 MB, 50 us | 4.5 |
+| triOutI8K | 159 us | ~23 us | ~87 MB, 63 us | 2.5 |
+| contraction, a call | 123 us | 15.5 us | 51 MB, 37 us | 3.3 |
+
+The transition, by parts (ef2/test_transi8f.cu's harness, the kernel edited in a scratch copy; 68,121 rows, us a call):
+- whole 516. One weight chunk only (the LayerNorm rounds, the launch, the pair's read-add-write) 107: 1.4x its bytes.
+- no weight staging after the first two chunks 399; staging only (the products on the last chunk) 492: either alone is
+  most of the call, and they do not hide behind each other.
+- with the staging off: no down product 406, no up product 388, a trivial gate 359, no shared-memory operand reads 365.
+  No single product is the bound: the loop is 1,725 clocks a chunk an SM for 768 MMAs (1,634 at the pipe's rate) AND
+  about as many clocks of plain instruction issue (~570 instructions a warp-chunk, twelve warps, four a clock - an
+  estimate from the source, not counted in the SASS).
+- the weights are staged again by every block (1.06 MB a 64-row block, 1.13 GB a call from L2): 15 B a clock an SM in
+  every arm - one lone block on a third of the SMs stages at 13.4, three an SM at 13.4 between them. The same figure as
+  the hand GEMM's staging (dev/af3.md). But fewer staged bytes a row do not help: 8 warps x 2 blocks an SM (two thirds
+  of the bytes) 516, 8 x 1 601, 16 x 1 610, 2 x 6 845 - what the header's own shape table found. So the staging's cost is
+  its instructions and waits a chunk, not its bytes.
+A realistic floor for this design is ~360 us (pipe + fixed); the 150 us above it is spread over the gate (40), the
+staging (115) and their imperfect overlap. No change here pays for itself.
