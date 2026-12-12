@@ -1219,7 +1219,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       // more than the FP8 contraction gives back - IntelliFold-2's trunk 1,019.5 / 994.6 ms with and without on 5CAJ with its
       // alignment, OpenDDE-v2's 979.3 / 959.1, OpenDDE's 646.6 / 641.2 - so the bf16 planes and the f16 contraction there.
       // AF3_WIDE_FP8=1 for the FP8 form)
-      static const bool wideFp8 = getenv("AF3_WIDE_FP8") && atoi(getenv("AF3_WIDE_FP8"));
+      // (...until tinw90RK: with the planes written e4m3 by the input kernel itself, at no cost over bf16 - rows resident, so
+      // the transposed direction is no slower - the FP8 contraction is a gain again: IntelliFold-2's trunk 715.3 -> 704.7 ms,
+      // OpenDDE's 471.0 -> 458.2, OpenDDE-v2's 686.2 -> 672.7. On where tinw90 runs; AF3_WIDE_FP8=0 for the f16 contraction)
+      static const bool wideFp8 = getenv("AF3_WIDE_FP8") ? atoi(getenv("AF3_WIDE_FP8")) != 0 : tinw90::enabled();
       const bool f8 = bf16Tensor() && (fp8Tensor() || fp8TriHopper()) && !(fp8TriHopper() && C > 256 && !wideFp8);
       // (...a Hopper card: to the next 32 at the padded sizes where cuBLASLt's FP8 contraction is 7%+ faster there than on the
       // odd 16 below - ef2/src/trunk.cuh's table, the same sizes at 128 planes as at 256 (us a call, 128: 272 20 / 288 18, 304

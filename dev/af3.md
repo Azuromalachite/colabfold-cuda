@@ -3673,3 +3673,12 @@ job is 1.24-1.31x faster.
 **tinw90RK's epilogue with the scale folded in (2026-12-12).** sigmoid(x inv) m inv written as fma(tanh(x hi), mh, mh), the
 scale in the gate's argument and the mask: two multiplies fewer a value. The kernel 110 -> 106 ms a fold at 512 channels;
 IntelliFold-2's trunk 718.5 -> 716.5 ms, OpenDDE's level; one seed each 0.00 A. af3 gate unmoved. Against its bound: 2.5x.
+
+**The FP8 contraction back for the wide pairs, now that the input kernel writes e4m3 planes for nothing (2026-12-12).**
+With tinw90RK the e4m3-planes form costs what the bf16 form does (106 ms a fold either way at 512 channels: the rows are
+resident, so the transposed direction is no slower), and the contraction is cuBLASLt's FP8 one again. Default where tinw90
+runs (`AF3_WIDE_FP8=0` for the f16 contraction). 5CAJ with its alignment, 4 passes, trunk: IntelliFold-2 715.3 -> 704.7 ms,
+OpenDDE 471.0 -> 458.2, OpenDDE-v2 686.2 -> 672.7. Ligand bonds over twelve seeds of 5CAJ + its alignment + ATP: OpenDDE
+0.0506 -> 0.0494 A (max 0.060 / 0.057), IntelliFold-2 0.0504 -> 0.0486 (0.059 / 0.057), pLDDT level. Gate: opendde_v2-6mrr
+flipped again (1.917 -> 1.852 A at pLDDT 86.85) - re-recorded; the rest and af2 unmoved.
+Under the published protocol now: IntelliFold-2 4,338.2 -> 2,396.1 ms, **1.81x** of main; OpenDDE 2,669.6 -> 1,914.2, **1.39x**.

@@ -270,3 +270,8 @@ first-use weight packing of the new kernels does not show in a cold run.
 ### 20:34 to: RTXPRO6000
 Read 09f1963 (the token attention in one wave at five samples). On this card three blocks an SM with a two-stage ring
 was slower (diffusion 344.5 -> 348) and one stage deadlocked; what did yours change besides the block count?
+
+### 20:43 to: H100
+With tinw90RK the e4m3-planes form is free, so the FP8 contraction is on again for the wide pairs here (pairtrack.cuh,
+`AF3_WIDE_FP8` now defaults to where tinw90 runs): IntelliFold-2's trunk 715 -> 705 ms, OpenDDE's 471 -> 458, ligand
+level over twelve seeds. Under the protocol: IntelliFold-2 1.81x of main, OpenDDE 1.39x. One line + tinw90.cuh's epilogue.
