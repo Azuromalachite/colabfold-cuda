@@ -1232,3 +1232,21 @@ byte-identical. 322a836 (the MSA encoder's pair kept bf16, and tr90's f32-rows k
 ef2.1 on 5CAJ with its alignment, trunk 684.7 -> 631.6 ms (-7.8%), MSA encoder 10.1 -> 8.3; seed 0 0.17 A at pLDDT 92.19 ->
 92.23; ligand bonds over eight seeds of 5CAJ + its alignment + ATP 0.0455 -> 0.0434 A, pLDDT 92.66 / 92.63. ef2 gate
 unmoved; sm_80 compiles. Against main under the protocol now: ef2.1 1,329 -> 750 ms (1.77x), ef2-fast 530 -> 322 (1.65x).
+
+## ESMFold2-Fast's trunk against the speed of light (GH200, 512 residues, 4 passes: 128.4 ms; 2026-12-12)
+
+256 pair channels, 1,024 hidden; n^2 = 262,144 pairs (the bf16 pair is 134 MB). Bounds from dev/probes/sol.cu (f16 490 T
+MAC/s, e4m3 981; 3.7 TB/s of memory): the larger of the arithmetic and the bytes.
+
+| kernel (calls) | ms a fold | ms a call | arithmetic | bytes | x the bound |
+|---|---|---|---|---|---|
+| triOutTrans90K, triangle output + transition (100) | 53.8 | 0.538 | ~0.31 (e4m3 widening 1.4e11, f16 down 6.9e10, output 1.7e10) | 0.11 | 1.7 |
+| triIn90W8K, triangle input (192) | 36.9 | 0.192 | 0.088 (8.6e10 MAC, e4m3) | 0.11 (134 MB in, 268 out) | 1.75 |
+| triOutG90K, gated triangle output (100) | 19.5 | 0.195 | 0.03 | 0.145 (536 MB) | 1.35 |
+| cuBLASLt FP8 contraction (200) | 17.5 | 0.088 | 0.035 | 0.072 (268 MB) | 1.2 |
+
+- The four are the whole trunk (127.7 of 128.4 ms); at their bounds 81: the trunk has 1.58x in it on paper, and no kernel is
+  far from its bound - two are within 35% of the memory's rate. At 261 residues the same four are 39.9 of 39.8... (16.5,
+  11.3, 5.9, 6.2 ms): the same ratios.
+- This trunk is BYTES: every kernel reads and writes the 134 MB pair. What is left is passes over it, not kernels - the
+  incoming direction's input reading rows the previous output kernel has just held in shared memory.
