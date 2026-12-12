@@ -3437,3 +3437,14 @@ thread). Two geometries, exact, IntelliFold-2's fold:
 - one block of eight warps an SM (each weight tile staged once for 256 rows): the kernel 574 -> 700 ms
 - one 16-row tile a warp, four blocks an SM asked for (twice the warps, twice the weight staging): 574 -> 703 ms
 So neither the weight staging nor the warp count is what it waits on; the shipped form stays.
+
+### `gi8::rowsI8K<512>` taken apart (A100, 2026-12-12): at 2x its bounds like the rest; spread loads -1.6%, not landed
+
+IntelliFold-2's projection is 2,048 columns (the note above said 1,024): 143 GOP = 230 us at 620 TOP/s, 350 MB moved =
+252 us; af3/test_gridi8.cu at 261 tokens (-DTC=512, N 2,048) 477 us standalone, 502 in the fold - 1.9-2.2x.
+By parts, us: the LN and s8 front alone 59; without the products 374; without the store 432; without the weight
+staging after the first step 430; without products and store 302; without products and staging 308. The 33 steps cost
+~245 us with none of the three: the fragment loads from shared memory, the barrier and the epilogue's 64 conversions a
+thread a step are as much as the products.
+The next step's weight loads spread between the products (ESMFold2's transition form): 477 -> 469.5 us at 512
+channels (0.16% of IntelliFold-2's fold) and 628 -> 707 at 256 channels, 522 tokens. Not landed.
