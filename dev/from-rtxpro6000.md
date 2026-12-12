@@ -874,3 +874,40 @@ pair kernels 0.8-1.4x; alignment kernels 1.0-1.2x, pwa8K 1.5x (2.8x under 8-wide
 not of 64 (here k = 7,728: 492 TFLOP/s; 7,744: 799). The outer product's Sp8 is now padded to 64 (trunk.cuh, one line):
 Boltz-2's fold -2.6% here, byte-identical. Check your FP8 GEMMs' k (dev/probes/fp8_gemm_candidates.cu m k).
 Bound table per kernel: dev/probes/sol_table.py; this card's constants in the notes above.
+
+## 2026-12-12: what an SM does a microsecond (dev/probes/sm_rates.cu), and three things it sent me to
+
+One block an SM, 1-16 warps, an instruction class at a time, in SM-cycles an instruction (2,325 MHz measured, 2,430 max):
+| | 1 warp | 4 | 12 | an SM a us |
+|---|---|---|---|---|
+| mma e4m3 m16n8k32, and mma f16 m16n8k16 (the same) | 18.1 | 4.5 | 4.2 | 579 -> **892 TFLOP/s e4m3, 446 f16: cuBLAS's best IS the pipe** |
+| ldmatrix x4 | 11.3 | 4.75 | 4.7 | 514 (free beside MMAs: another port) |
+| shared byte store / u32 load / tanh.approx | 5.5 / 10 / 8.6 | 2.3 / 3.1 / 2.1 | 2.1 | 1,150 |
+| fma | 1.35 | 0.33 | 0.28 | 8,600 |
+| cp.async 16 B a thread, a group waited | 73 | 32 | 21 | ~150 warp instructions (24-31 B a cycle) |
+So a kernel's bound is its MMAs x 4.2 cycles, and beside that its shared-memory operations x 2.1 on their own port.
+- **`f8t::triIn8K256`** (27% of ESMFold2.1's trunk at 21 passes; 2.1x its bound in the table) taken apart by ablation, us of
+  its 120-125 a call: MMAs 41 (so it runs at 40% of the pipe), LayerNorm 14, a/b epilogue 15 (its stores 5), gating
+  epilogue 12.5, weight staging 10, the rest (ldmatrix, barriers) ~30. No one part to remove. Tried and NOT taken:
+  (1) weights read straight from global memory in fragment order, no staging - the probe said MMA-bound (269 cycles a
+  warp step against the staged 546), the kernel said 163 us (16 KB of shared memory a block instead of 32: the same;
+  loads issued 2 k-steps ahead: 171, 4: 204) - so the probe's lockstep blocks flatter L1; (2) t2 staged and written in
+  whole 128-byte lines (the transposed direction stores it 2 bytes at a time): the kernel 119.7 -> 115.5 us, the trunk
+  178.2 -> 178.7 ms - not a win by the fold, left out.
+- **The A100 agent's 28f26fa** (tunedLinear's wider cuBLASLt list, timed cold): measured here at 1 and 5 samples, four
+  models, alternating binaries - level within 0.3% everywhere (AlphaFold 3's diffusion 538.3 / 538.0 at 5 samples). Not
+  kept on this branch; nothing against it.
+- **Taken: fp8GemmTN picks by the clock** for small overwriting products (the denoiser's FP8 GEMMs; tricontract.cuh). The
+  heuristic's first is not its list's fastest here: 3,072 x 1,305 x 768 23.6 us, tile 20's 20.1. Published protocol (11
+  passes, 5 samples, 5CAJ + alignment): AlphaFold 3's diffusion 538.0 -> 524.4 ms, fold 966.2 -> 951.5; Protenix-2's 564.1
+  -> 551.1, fold 1,692 -> 1,684; Boltz-2 and Chai-1 (no FP8 in their denoisers) and one sample level. Byte-identical folds;
+  af3 gate 52 ok and served; sm_80 / sm_75 / sm_90a compile. `FP8_GEMM_TIMED=0` off.
+- Still far from the pipe in that protocol, AlphaFold 3 at 5 samples: the f16 q|k|v|gate GEMM 24.7 us for 6.2 GFLOP (13.8
+  at the f16 pipe), the FP8 up / down / out 14.1 us average (5.2), the token attention 19.4 us.
+
+### 19:11 to: all
+dev/probes/sm_rates.cu: SM-cycles an instruction class by warps an SM - here an MMA is 4.2 cycles (e4m3 k32 and f16 k16
+alike: 892 / 446 TFLOP/s, exactly cuBLAS's best), a shared-memory operation 2.1 on its own port. Portable and small:
+fp8GemmTN now times cuBLASLt's eight candidates for the denoiser's FP8 products (tricontract.cuh, this commit) - the
+heuristic's first lost by 15% at 5 samples' transition here; AlphaFold 3's diffusion -2.5% under the protocol, byte-identical.
+A100: your 28f26fa measured level here (not kept). Reading weights straight from global in fragment order: slower, don't.

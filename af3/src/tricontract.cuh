@@ -1,5 +1,6 @@
 // The triangle multiplication's bf16 contraction (af3's pair track and ESMFold2's 256-channel one)
 #pragma once
+#include <chrono>
 #include "common.cuh"
 
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
@@ -98,15 +99,39 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     pl.la = layout(CUDA_R_8F_E4M3, k, m, lda, sA); pl.lb = layout(CUDA_R_8F_E4M3, k, n, ldb, sB);
     pl.lc = layout(ct, m, n, ldc, sC);
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
-    cublasLtMatmulHeuristicResult_t res[4]; int got = 0;
+    cublasLtMatmulHeuristicResult_t res[8]; int got = 0;
     for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {      // (no workspace where one suffices: a CUDA graph captures it as it is)
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
+      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 8, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
         pl.algo = res[0].algo; pl.ws = res[0].workspaceSize; break;
       }
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
     if (!got) { fprintf(stderr, "no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); lfExit(1); }
+    // THE SMALL PRODUCTS (the denoiser's: a sample's rows by a 768-3,072-wide weight) ARE PICKED BY THE CLOCK: the heuristic's
+    // first is not the fastest of its own list at these shapes on an RTX PRO 6000 - 3,072 x 1,305 x 768 (five samples'
+    // transition) 23.6 us against tile 20's 20.1; 768 x 261 x 1,536 10.3 against 9.5 (dev/probes/fp8_gemm_candidates.cu).
+    // Timed on this call's own operands, so only a product that overwrites its output (beta 0), outside a capture, of at
+    // most 2^35 multiply-adds (the trunk's contractions keep the heuristic's). FP8_GEMM_TIMED=0 off.
+    static const bool timed = !(getenv("FP8_GEMM_TIMED") && !atoi(getenv("FP8_GEMM_TIMED")));
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone; CK(cudaStreamIsCapturing(STREAM, &cap));
+    if (timed && got > 1 && pl.ws == 0 && beta == 0.f && batch == 1 && cap == cudaStreamCaptureStatusNone && (double)m * n * k <= 34359738368.0) {
+      double best = 1e30; int bestI = 0;
+      for (int i = 0; i < got; ++i) {
+        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize) continue;
+        auto go = [&] { return cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.lc, &res[i].algo, nullptr, 0, STREAM) == CUBLAS_STATUS_SUCCESS; };
+        if (!go()) continue;                           // (loads the kernel)
+        CK(cudaStreamSynchronize(STREAM));
+        for (int rep = 0; rep < 3; ++rep) {
+          const auto t0 = std::chrono::steady_clock::now();
+          for (int c = 0; c < 4; ++c) go();
+          CK(cudaStreamSynchronize(STREAM));
+          const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+          if (t < best * (i ? 0.97 : 1.0)) { best = t; bestI = i; }      // (another than the heuristic's by 3% or more)
+        }
+      }
+      pl.algo = res[bestI].algo;
+    }
     it = plans.emplace(key, pl).first;
   }
   const Plan& pl = it->second;

@@ -1,4 +1,5 @@
-// The outer product's FP8 contraction shape (TN, m = n = 261 x 32, k = alignment rows): every cuBLASLt candidate, timed.
+// An FP8 GEMM shape as fp8GemmTN runs it (C [m][n] f16 = A^T B, A [k][m] and B [k][n] e4m3): every cuBLASLt candidate, timed.
+//   ./fp8_gemm_candidates m k [n = m]   (the outer product's contraction: m = n = 261 x 32, k = alignment rows)
 #include <cuda_runtime.h>
 #include <cublasLt.h>
 #include <chrono>
@@ -6,20 +7,20 @@
 #include <cstdlib>
 #define CK(x) do { cudaError_t e = (x); if (e != cudaSuccess) { printf("cuda error %s line %d\n", cudaGetErrorString(e), __LINE__); exit(1); } } while (0)
 int main(int argc, char** argv) {
-  const int M = argc > 1 ? atoi(argv[1]) : 8352, K = argc > 2 ? atoi(argv[2]) : 7728, LDK = argc > 3 ? atoi(argv[3]) : K, LDC = argc > 4 ? atoi(argv[4]) : M;
+  const int M = argc > 1 ? atoi(argv[1]) : 8352, K = argc > 2 ? atoi(argv[2]) : 7728, N = argc > 3 ? atoi(argv[3]) : M, LDK = K, LDC = M;
   void *a, *b, *c, *w; const size_t ws = (size_t)256 << 20;
-  CK(cudaMalloc(&a, (size_t)LDK * M)); CK(cudaMalloc(&b, (size_t)LDK * M)); CK(cudaMalloc(&c, (size_t)LDC * M * 2)); CK(cudaMalloc(&w, ws));
-  CK(cudaMemset(a, 0x38, (size_t)LDK * M)); CK(cudaMemset(b, 0x38, (size_t)LDK * M));
+  CK(cudaMalloc(&a, (size_t)LDK * M)); CK(cudaMalloc(&b, (size_t)LDK * N)); CK(cudaMalloc(&c, (size_t)LDC * N * 2)); CK(cudaMalloc(&w, ws));
+  CK(cudaMemset(a, 0x38, (size_t)LDK * M)); CK(cudaMemset(b, 0x38, (size_t)LDK * N));
   cublasLtHandle_t lt; cublasLtCreate(&lt);
   cublasLtMatmulDesc_t op; cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
   cublasOperation_t ta = CUBLAS_OP_T; cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
-  cublasLtMatrixLayout_t la, lb, lc; cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, K, M, LDK); cublasLtMatrixLayoutCreate(&lb, CUDA_R_8F_E4M3, K, M, LDK); cublasLtMatrixLayoutCreate(&lc, CUDA_R_16F, M, M, LDC);
+  cublasLtMatrixLayout_t la, lb, lc; cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, K, M, LDK); cublasLtMatrixLayoutCreate(&lb, CUDA_R_8F_E4M3, K, N, LDK); cublasLtMatrixLayoutCreate(&lc, CUDA_R_16F, M, N, LDC);
   const float one = 1.f, zero = 0.f;
   for (size_t lim : {(size_t)0, ws}) {
     cublasLtMatmulPreference_t pref; cublasLtMatmulPreferenceCreate(&pref); cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lim, sizeof(lim));
     cublasLtMatmulHeuristicResult_t res[32]; int got = 0;
     if (cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref, 32, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
-    printf("m = n = %d, k = %d (ld %d), ldc %d, workspace <= %zu MB: %d candidates\n", M, K, LDK, LDC, lim >> 20, got);
+    printf("m = %d, n = %d, k = %d, workspace <= %zu MB: %d candidates\n", M, N, K, lim >> 20, got);
     for (int i = 0; i < got; ++i) {
       if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
       int id = 0, tile = 0, stages = 0; size_t sz;
@@ -30,8 +31,8 @@ int main(int argc, char** argv) {
       if (run() != CUBLAS_STATUS_SUCCESS) continue;
       CK(cudaDeviceSynchronize());
       double best = 1e30;
-      for (int r = 0; r < 3; ++r) { auto t0 = std::chrono::steady_clock::now(); run(); run(); CK(cudaDeviceSynchronize()); double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / 2; if (t < best) best = t; }
-      printf("  [%d] algo %d tile %d stages %d ws %zu KB: %.0f us, %.0f TFLOP/s\n", i, id, tile, stages, res[i].workspaceSize >> 10, best * 1e6, 2.0 * M * M * K / best / 1e12);
+      for (int r = 0; r < 5; ++r) { auto t0 = std::chrono::steady_clock::now(); run(); run(); CK(cudaDeviceSynchronize()); double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / 2; if (t < best) best = t; }
+      printf("  [%d] algo %d tile %d stages %d ws %zu KB: %.1f us, %.0f TFLOP/s\n", i, id, tile, stages, res[i].workspaceSize >> 10, best * 1e6, 2.0 * M * N * K / best / 1e12);
     }
   }
   return 0;
