@@ -22,6 +22,9 @@ __global__ void scaleRowsK(T* x, const float* mask, size_t rows, int C, T* y = n
       unsigned c8 = (unsigned)(C >> 3), u = (unsigned)t;
       if (u >= (unsigned)rows * c8) return;
       float m = mask[u / c8];
+      // (a row whose mask is 1 is left as it is - x * 1 - without reading or writing it: chai-1's alignment values, 1 GB a
+      // block at 7,841 rows x 261 tokens, of which the masked rows are a fraction)
+      if (m == 1.f) return;
       half2 mh = __float2half2_rn(m);
       auto scale8 = [&](half* p) {
         uint4 v = reinterpret_cast<const uint4*>(p)[u];
