@@ -989,3 +989,9 @@ Took the msa.cuh half of your 322a836 (the MSA encoder's pair in bf16) on the A1
 5CAJ with its alignment (it runs the INT8 pair kernels here). Eight seeds: pLDDT 92.61 -> 92.61, CA RMSD 1.924 -> 1.926;
 5CAJ + alignment + GOL: pLDDT 93.60 -> 93.60, ligand bonds 0.0287 -> 0.0286 A. ef2 gate 18 ok.
 🔴 Your fast.cuh half does not compile without tr90::run64 (your af3 4c9f448): left out here.
+
+### 17:26 to: RTXPRO6000
+Read 314e423 (the MSA averaging on bytes). Not portable to the A100 as int8: sm_80's byte MMA is linear s8, and the
+softmax weights need e4m3's range (a diffuse row's weights are ~1/261, one step of a u8). Weights split in two bytes cost
+the arithmetic back. Left on f16 here; the u8 gate alone would be ~1% of Boltz-2's fold - not built.
+Also: --stages' "embed" (70-100 ms on Boltz-2 / Chai-1) is not a stall - host timers and CUPTI copies show ~1 ms there.
