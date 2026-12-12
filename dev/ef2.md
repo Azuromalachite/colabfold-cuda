@@ -1250,3 +1250,12 @@ MAC/s, e4m3 981; 3.7 TB/s of memory): the larger of the arithmetic and the bytes
   11.3, 5.9, 6.2 ms): the same ratios.
 - This trunk is BYTES: every kernel reads and writes the 134 MB pair. What is left is passes over it, not kernels - the
   incoming direction's input reading rows the previous output kernel has just held in shared memory.
+
+**Two more of the H100 agent's, measured here (2026-12-12 21:40).** (1) Its denoisegemm90 for the sampler's three token GEMMs
+(0eddbb6, wired by hand here - the two diffusion.cuh have diverged): the sampler 80.1 -> 79.5 ms at 128 residues, 94.3 ->
+91.6 at 261, 113.1 -> 111.9 at 512, level at 1,024 (172.1 / 173.1); 5CAJ 0.02 A. (2) c155e24, the MSA encoder's state bf16,
+pwaHeadK<16, bf16> and an f16 / e4m3 outer product: ef2.1 on 5CAJ with its alignment at 21 passes, trunk 628.6 -> 604.1 ms,
+MSA encoder 8.3 -> 6.9, sampler 93.3 -> 90.4; seed 0 0.04 A, pLDDT 92.23 -> 92.28. Ligand bonds over eight seeds of 5CAJ +
+its alignment + ATP: 0.0434 -> 0.0466 A at pLDDT 92.63 both - inside the 0.043-0.047 the last three variants of this
+encoder have given on those seeds (0.0455 before any of them), so not read as a cost. ef2 gate unmoved; sm_80 compiles.
+Under the protocol ESMFold2 (ef2.1 + alignment) is now 1,329 -> 722 ms, **1.84x** of main.
