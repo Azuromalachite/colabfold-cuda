@@ -3362,3 +3362,27 @@ attends would move the pair once in and one plane out. Costed from what is alrea
 So the expected gain is the 60 us minus an occupancy loss that has measured at 20-75 us for milder changes. Not built.
 The Hopper ports make this trade work with TMA and wgmma (operands delivered without a warp's issue slots); mma.sync
 with cp.async on this card does not have that.
+
+### AlphaFold 3 at 522 and 1,044 tokens under the protocol (A100, 2026-12-12): 1.04x of main; the power cap; the contraction's tile cliff
+
+5CAJ as a homodimer and a homotetramer, each chain with its alignment (522 and 1,044 tokens), 11 passes, 200 steps x 5:
+main 5,325 ms and 21,278; this branch 5,133 and 20,502 - 1.04x at both (1.10x at 261). The branch's gains are small-pair
+gains. At 1,044 tokens the fold is: pair attention `flashGrid2R` 28.4% (5,750 ms, 4.85 ms an attention), `gridInK` 8.2%,
+the pair transition 7.1%, `triIn256K` 6.8%, the contraction 10.3% (1.93 ms outgoing, 1.62 incoming), `triangleOutK` 5.6%.
+
+- **The card runs a long fold at its 400 W cap.** nvidia-smi through the fold: 1,290-1,335 MHz, throttle reason 0x4,
+  against 1,410 idle; a contraction looped for 17 s settles at 1,200-1,230 MHz and 1.23 ms a call from 1.07. Every bound
+  in these notes computed at 1,410 MHz is 6-15% optimistic for a fold longer than a second or two, and a standalone
+  harness of a few ms is that much faster than the same kernel in the fold.
+- **The pair attention at 1,044** (standalone harness at 1,020: 4.41 ms): arithmetic bound 1.85 ms (5.4e11 flop), so
+  2.4x. Loads after the first key tile removed 3.47; arithmetic removed 3.20; both 1.09. Staged bytes 12.8 GB a call
+  (each 64-query tile re-stages its two rows' K and V, 8.5 GB; the bias 4.2). Geometries at 1,020: f32 accumulators
+  4.90, 64-key tiles 4.54, 4 warps x 1 row 4.86, 32-key 4.72, 2 warps x 1 row 5.20, x 4 rows 6.77, x 3 rows 5.18; eight
+  warps (4 x 2 rows) at two blocks an SM 4.94 (64-key 4.75, one query tile a warp 5.75), at one block 6.2-6.7. The
+  shipped form stays.
+- **The contraction's cliff.** 1,044 tokens pad to 1,048, and cuBLAS's 128x128 kernel takes 1.77 / 1.50 ms there
+  against 1.07 / 1.01 at 1,024 (bound 1.00 and 0.94): nine tiles a side for 8.2 of work. Every cuBLASLt candidate timed
+  at 1,048 and 528 (dev/probes/a100-contract-candidates.cu): the first (the same kernel cuBLAS picks) is the fastest or
+  within 1%. Sending AF3's contraction through cuBLASLt's first candidate outside the 200-352 window is therefore the
+  same kernel: 20,502 -> 20,414 ms, inside the drift, reverted. What is left there is a hand kernel with exact edge
+  tiles (~0.4 ms a call, ~2.5% of this fold), not built.

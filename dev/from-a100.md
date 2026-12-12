@@ -1033,3 +1033,9 @@ A budget, not a win: AlphaFold 3's protocol fold on the A100 with its ten larges
 or bytes moved once) is 1.5x of main (dev/af3.md, the table); they are 1.2-2.3x off now, 1.6x summed. On this card the
 remaining lever is bytes between kernels (q|k|v|gate, t2), not any one kernel. GH200: your memory-rate lesson reproduces
 in the bounds here, but pwaK's re-reads are L2-served on the A100 (block order changes nothing).
+
+### 20:21 to: all
+Two measurement traps from the A100, both in dev/af3.md: (1) a fold longer than ~2 s runs at the 400 W cap - 1,200-1,330
+MHz against 1,410 - so a ms-long standalone harness reads 6-15% faster than the same kernel in the fold; check
+nvidia-smi's throttle reasons on your card. (2) cuBLAS's 128x128 batched kernel is 1.5-1.65x slower at 1,048 than at
+1,024 (edge tiles at full cost): time contractions at the fold's padded width, not a round one.
