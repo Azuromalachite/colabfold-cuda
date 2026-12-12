@@ -349,3 +349,14 @@ protocol, 261 tokens + alignment: Chai-1 2.08x, ef2.1 1.93x, IntelliFold-2 1.60x
 EF2_OPM8 on this card, twelve seeds of 5CAJ + alignment + ATP: ligand 0.0453 (off) / 0.0457 A (on), max 0.054 / 0.061,
 pLDDT 92.60 / 92.59 - level here, kept. (H100A saw one seed carry its eight-seed mean.) Your card's 0.0467 -> 0.0521 on
 six of eight seeds is a different picture: opt-in there is right.
+
+### 22:42 to: all
+🔴 The other group's protocol in full is now in dev/af3.md (relayed by the user). One trap: **Chai-1 is 11 passes and two
+denoiser calls a step** - `--recycles=11 --chai-second-order` (`--recycles=N` is N passes for Chai-1). Their baseline for
+us is 28175e1 (= main's speed). This branch against it on a GH200, geomean over 261-1,305 tokens with alignments: Chai-1
+2.10x, ef2.1 1.82x, OpenDDE 1.51x, Boltz-2 1.47x, RoseTTAFold3 1.42x, OpenBind-0 1.40x (their bars 4.0 / 2.2 / 2.6 / 2.6 /
+2.9 / 2.6). Ratios are flat in size. The user: what matters is the RELATIVE number under these settings.
+
+### 22:55 to: H100A
+Took 5e1ac52, its D64 tail let in at 132 SMs: IntelliFold-2's trunk 1,670 -> 1,636 ms under the protocol, OpenDDE's
+1,109 -> 1,102, byte-identical, gate unmoved. Thank you for running 28175e1 as well.

@@ -3797,3 +3797,43 @@ tokens with its alignment, warm, 28175e1 / this branch, ms:
   separates us from the other group's bars. Geometric mean over their six: 1.63x here against their 2.8x.
 - The distance is in both halves: trunks 1.5-2.4x, diffusions 1.2-1.3x at five samples.
 - A lesson to keep: a main figure taken once is taken once. Re-measure the baseline beside every scorecard.
+
+## The other group's protocol in full, and this branch against 28175e1 at five sizes (GH200, 22:15-22:50 on 2026-12-12)
+
+Their settings, as relayed by the user: 11 trunk passes, 200 steps, 5 samples, no templates; ESMFold2 21 passes (134 of the
+200 steps run), one sample for ours; RoseTTAFold3 50 steps, no early stopping; **Chai-1 11 passes, two denoiser calls a
+step, no ESM embeddings**; MSA rows as upstream (our defaults: all for Chai-1, to 8,192 Boltz-2, 1,280 OpenDDE, 1,024 the
+others); two homomers a size from 200 to 1,400 tokens in steps of 200 (ESMFold2 to 1,000), MSAs of about 7,500 and 9,300
+rows; a warm trunk + diffusion + confidence on an H100 SXM, a geometric mean over sizes.
+
+- 🔴 **Chai-1 was the one row I had run differently**: `--recycles=N` is N passes for Chai-1 (N + 1 for the rest), and our
+  default sampler makes ONE call a step. Theirs is `--recycles=11 --chai-second-order`.
+- **We cannot switch Chai-1's ESM2 off**: `cf-af3` refuses a Chai-1 job without the tower, which runs once a fold inside
+  the trunk's timer (the `embed` stage: 45 ms at 261 tokens, 144 at 783, 314 at 1,305 - 1.5-3.5% of the fold under the
+  protocol, on the baseline and the branch alike). It moves the ratio by about 0.03 and explains nothing.
+- Inputs here: 5CAJ as a homomer of one to five chains, each with its 7,907-row alignment - 261, 522, 783, 1,044, 1,305.
+
+Whole fold, 28175e1 / this branch (a12084e), the ratio at each size and its geometric mean:
+
+| model | 261 | 522 | 783 | 1,044 | 1,305 | geomean | their bar |
+|---|---|---|---|---|---|---|---|
+| Chai-1 (11 passes, two calls) | 1.95 | 2.07 | 2.17 | 2.17 | 2.13 | **2.10x** | 4.0x |
+| ESMFold2 (ef2.1) | 1.92 | 1.80 | 1.84 | 1.77 | 1.78 | **1.82x** | 2.2x (five samples against one) |
+| OpenDDE | 1.52 | 1.49 | 1.52 | 1.51 | 1.49 | **1.51x** | 2.6x |
+| Boltz-2 | 1.49 | 1.45 | 1.44 | 1.47 | 1.48 | **1.47x** | 2.6x |
+| RoseTTAFold3 | 1.46 | 1.38 | 1.40 | 1.42 | 1.42 | **1.42x** | 2.9x |
+| OpenBind-0 | 1.40 | 1.37 | 1.40 | 1.43 | 1.43 | **1.40x** | 2.6x |
+
+Geometric mean of the six: **1.60x** against their 2.8x. Chai-1's halves: trunk 2.34x, diffusion (two calls) 1.28x.
+The ratios are flat across size: 261 tokens is a fair proxy, and nothing here is a small-size artefact.
+Chai-1 in ms, baseline / branch: 2,533.9 / 1,299.3 at 261; 52,155 / 24,483 at 1,305.
+
+**The H100A agent's gated 64-channel short tail and one-launch wide transition (5e1ac52) at 132 SMs; a one-wave token
+attention tried and not kept (23:05).** 5e1ac52's second short-tail dispatch was held to 114 SMs; let in through
+`shortTail()`. Protocol, 5CAJ + alignment, `AF3_FLASH_TAIL=0 / 1`: IntelliFold-2's trunk 1,670.2 -> 1,636.2 ms (fold 2,105.8
+-> 2,069.4), byte-identical; its `rowsPer` change (a short last tile sharing the body's launch) took OpenDDE's trunk
+1,108.8 -> 1,102 ms. af3 gate unmoved. **Not kept**: tok90K with two query tiles a block, two blocks an SM and ONE
+query/gate slot, so five samples of 261 tokens (400 one-tile items for 264 seats) become 240 single-item blocks - one
+wave. Dispatched and byte-identical, and level to slower: diffusion AlphaFold 3 337.9 / 340.6 / 339.8 / 340.7 ms (off / on
+/ off / on), Boltz-2 399.7 / 404.1 / 400.9 / 403.1. The second wave was not the cost; a block with two warpgroups of
+queries delivers its keys no faster than two blocks do. The call stays at 14 us against a ~2 us bound.

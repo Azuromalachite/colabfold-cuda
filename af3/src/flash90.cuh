@@ -439,7 +439,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
     float mx0 = -INFINITY, mx1 = -INFINITY;
     // Peel a short key tile off the end so the main loop also loses its mask. Keep the same
     // running max, accumulation order, and producer/consumer phase for every live key.
-    static_assert(!SHORT_K || (K8 && D == 32), "short keys need the 32-wide e4m3 score product");
+    static_assert(!SHORT_K || (K8 && (D == 32 || D == 64)), "short keys need e4m3 score products");
     auto attend = [&](int t, auto width) {
       constexpr int N = decltype(width)::value;
       const int s = u % NST;
@@ -465,7 +465,9 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       fenceR(S);
       wgFence();
       if constexpr (N == 16) {
-        mmaS8Tail(S, qa[0], desc32(kS));
+#pragma unroll
+        for (int ks = 0; ks < D / 32; ++ks)
+          mmaS8Tail(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
       } else if constexpr (K8) {
 #pragma unroll
         for (int ks = 0; ks < D / 32; ++ks) mmaS8(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
@@ -744,9 +746,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           const int g1 = std::min(heads * rg2, sms / qt1);
           if (g1 >= heads && heads * rg2 >= g1) {
             using L64R = RBLay<2, 4, 64, true, false, true, true, true>;
-            static LF_TLS bool attr64R = false;
-            if (!attr64R) { CK(cudaFuncSetAttribute((flash90K<2, 4, OT, 1, 64, true, false, true, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L64R::BYTES)); attr64R = true; }
-            flash90K<2, 4, OT, 1, 64, true, false, true, true, true, true><<<(unsigned)(g1 * qt1), L64R::THREADS, L64R::BYTES, STREAM>>>(p);
+            // The gated 64-channel heads need two k32 score products per tile.
+            auto launch = [&](auto shortKeys) {
+              constexpr bool tail = decltype(shortKeys)::value;
+              auto kernel = flash90K<2, 4, OT, 1, 64, true, false, true, true, true, true, tail>;
+              static LF_TLS bool ready = false;
+              if (!ready) {
+                CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L64R::BYTES));
+                ready = true;
+              }
+              kernel<<<(unsigned)(g1 * qt1), L64R::THREADS, L64R::BYTES, STREAM>>>(p);
+            };
+            if (shortTail(sms) && n >= 128 && (n - 1) % BK < 16) launch(std::true_type{});
+            else launch(std::false_type{});
             continue;
           }
         }
