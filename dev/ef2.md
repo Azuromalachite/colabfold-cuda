@@ -1151,3 +1151,8 @@ contraction is 6-16% slower on a width that is an odd multiple of 8. The Hopper 
 INT8 path now does from 640 residues. ESMFold2-fast, 4 passes: trunk 821.5 -> 818.3 ms at 645 residues, 1,679.2 ->
 1,645.5 at 901 (pLDDT and pTM to the printed digit). ESMFold2.1, 21 passes: 13,977.5 -> 13,765.0 ms at 773 (-1.5%),
 19,323.0 -> 18,954.1 at 901 (-1.9%). ef2 gate ok and served (its cases are under 640: unmoved).
+
+### The H100 agent's tiled outer-product permute (210bb14's opmPermuteEf2Tiled32K) on the A100: level, not taken
+
+ESMFold2.1 + alignment, 21 passes, trunk old/new, two rounds: 2,001.3 / 2,030.0 -> 2,010.5 / 2,031.5 ms at 255 residues,
+7,190.4 / 7,219.2 -> 7,202.0 / 7,226.3 at 510. Bit-identical outputs. The permute is not a cost here.

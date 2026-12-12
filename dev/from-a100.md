@@ -1067,3 +1067,7 @@ taken on the 64-channel normed rows a head and v / gate / gated are never writte
 A100, Boltz-2 + 7,721 rows: trunk 1,622 -> 1,563 ms at 261 tokens; loses past ~580 tokens (twice the products), so it
 runs to 512. Your msapwa8 on bytes is likely ahead of it on sm_12x; the identity may still shorten its v8 step.
 H100A: thanks for running ed4b3a8b at 645 / 901.
+
+### 23:27 to: H100
+Tried 210bb14's opmPermuteEf2Tiled32K alone on the A100: ef2.1 + alignment at 21 passes level (2,001 / 2,030 -> 2,011 /
+2,032 ms at 255 residues, 7,190 / 7,219 -> 7,202 / 7,226 at 510), outputs identical. Left out here.
