@@ -3400,3 +3400,33 @@ from that commit: its diffusion.cuh is their copy of work already here.
 
 The user's bar (16:20): at least 2x of main. AlphaFold 3's diffusion is 198 of its 334 ms and 233 on main: no trunk work
 reaches 2x there. Next: one persistent kernel a denoiser token block.
+
+## One persistent kernel a denoiser token block: the mechanism measured, and what it can and cannot buy (2026-12-12)
+
+The user's bar is 2x of main, and AlphaFold 3's distance from it is its diffusion: 24 token blocks a step, ~7 launches a
+block, ~30 us a block. The idea: ONE launch a block (or a step), its stages separated by a barrier through a counter in
+global memory instead of by launches. `af3/test_twophase.cu` is the smallest case of it - the adaptive LayerNorm (phase A:
+a block takes rows b, b + grid, ..) and the fused FP8 widening + SwiGLU (phase B) in one kernel, 120 blocks, thread 0 of
+each doing `__threadfence`, `atomicAdd`, and a `ld.volatile` poll until every block has arrived, the tile then read by TMA.
+It is right (relRMS the same 6.9e-3 as the two launches: another SM's stores are seen through TMA after the barrier).
+261 rows, us a call:
+
+| form | us |
+|---|---|
+| two launches (LayerNorm 3.06, widening 5.90) | 8.98 |
+| one launch, phase A a warp a row (24 channels a lane) | 9.06 |
+| one launch, phase A three warps a row (8 channels a lane) | **8.01** |
+| ... of which: the widening alone 5.96, the barrier +0.8, phase A's work +1.2 | |
+
+So a merged launch saves ~1.0 us: the ~2 us a launch costs before its first instruction and after its last, less a
+barrier's 0.8. The rest of a stage's time is NOT launch overhead - it is the operand round trip (a tile and a weight chunk
+through TMA, ~2 us), the products (~1) and the epilogue (~1), and a barrier does not remove those.
+
+**What that bounds.** A block's seven launches merged into one saves at most ~6 us of ~30 (and needs hand GEMMs at
+cuBLASLt's speed for q/k/v, the two output projections, and the attention inside the same kernel): the token blocks' 143 ms
+of a 261-token fold to ~115, AlphaFold 3 334 -> ~306 ms, 1.41x of main. A whole step as one kernel with every stage hand
+written to ~3 us (2.2 of work, 0.8 of barrier) is ~0.5 ms a step: diffusion ~115 ms, the fold ~250, 1.7x. That is the
+ceiling of this approach at this size, and it is not 2x: the step is ~170 stages that each depend on the last, and a stage
+cannot be shorter than a round trip of its operands between the SMs.
+- A hazard to carry if it is built: every block must be resident at once (grid <= SMs x blocks an SM), or the residents
+  spin on a barrier the others can never reach.

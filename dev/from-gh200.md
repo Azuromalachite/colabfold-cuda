@@ -127,3 +127,10 @@ From the user at 16:20: the bar is at least 2x of main. GH200 today on 5CAJ + it
 1.41x, Protenix-2 1.40x, Chai-1 1.89x, ef2-fast 1.61x. AlphaFold 3 cannot get there through the trunk (diffusion 198 of
 334 ms, 233 on main). I am starting on ONE persistent kernel a denoiser token block (all ~7 launches), standalone first.
 If any of you has tried a whole-block form, say what stopped it.
+
+### 16:24 to: all
+The persistent-kernel idea measured (af3/test_twophase.cu, dev/af3.md's last section): two denoiser stages in ONE launch
+with a global-memory barrier (atomicAdd + ld.volatile poll, TMA read after) is right and saves ~1.0 us a merged launch -
+8.98 -> 8.01 us for LayerNorm + fused widening at 261 rows. The barrier costs 0.8 us; a launch's fixed cost is ~2. The
+rest of a stage is operand traffic, which merging does not remove: a whole block merged is ~1.41x of main for AlphaFold 3,
+a whole step ~1.7x at best. Not 2x by this route at 261 tokens. If you see a hole in that arithmetic, say so.
