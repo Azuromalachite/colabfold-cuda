@@ -1083,13 +1083,19 @@ static int foldMain(int argc, char** argv) {
     // thread beside the next sample's confidence head, joined at the batch's end (before the next batch's
     // swapBatch can change what the model's batch entries mean): 5 x ~23 ms of a 5-sample fold
     struct SampleDone { ConfidenceOut ck; std::vector<float> xk; uint64_t sd; int sk, k; std::string path;
-                        StructureScores ss; double score; };
+                        StructureScores ss; double score; std::future<StructureScores> scoring; };
     std::vector<std::unique_ptr<SampleDone>> done;
     std::vector<std::future<void>> hostWork;
     foldAtoms();                     // (built here, before any thread reads it)
     for (int k = 0; k < (int)cn; ++k) {
       const uint64_t sd = runs[c0 + k].first; const int sk = runs[c0 + k].second;
-      std::vector<float> xk(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3);
+      auto d = std::make_unique<SampleDone>();
+      d->xk.assign(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3);
+      std::vector<float>& xk = d->xk;
+      // AF3's clash and disorder terms read the coordinates alone, so they start now, beside this sample's confidence
+      // head rather than after it (8.3 ms of host work at 2,106 atoms, the head 6.4: a one-sample fold waited for all of it)
+      auto startScoring = [&] { d->scoring = std::async(std::launch::async, [dp = d.get()] { return structureScores(dp->xk); }); };
+      if (!structural) startScoring();
       auto s1 = clock();
       // pseudo-beta off the structure, then the confidence head
       std::vector<float> beta((size_t)nD * 3);
@@ -1116,6 +1122,7 @@ static int foldMain(int argc, char** argv) {
           for (int d = 0; d < 3; ++d) xr[a * 3 + d] = xk[(size_t)gather[a] * 3 + d];
         }
         xk = std::move(xr);
+        startScoring();              // (the residues' atoms, as written)
         const int* rpb = M.i("batch.tokenAtomsToPseudoBeta.indices"); const float* rpm = M.f("batch.tokenAtomsToPseudoBeta.mask");
         std::vector<float> rbeta((size_t)t.n * 3, 0.f);
         for (int r = 0; r < t.n; ++r) if (rpm[r]) for (int d = 0; d < 3; ++d) rbeta[r * 3 + d] = xk[(size_t)rpb[r] * 3 + d];
@@ -1185,15 +1192,14 @@ static int foldMain(int argc, char** argv) {
         }
       }
       confMs += ms(s1, clock());
-      auto d = std::make_unique<SampleDone>();
-      d->ck = std::move(ck); d->xk = std::move(xk); d->sd = sd; d->sk = sk; d->k = k;
+      d->ck = std::move(ck); d->sd = sd; d->sk = sk; d->k = k;
       if (many) {
         std::string tag = (seedList.size() > 1 ? "_seed" + std::to_string(sd) : std::string()) + "_sample" + std::to_string(sk);
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
       hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact] {
-        dp->ss = structureScores(dp->xk);              // AF3's clash and disorder terms, this sample's
+        dp->ss = dp->scoring.get();                    // AF3's clash and disorder terms, this sample's
         dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
         if (!many) return;
         auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
