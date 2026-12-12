@@ -162,3 +162,7 @@ and SLOWER (AlphaFold 3 diffusion 197.6 -> 204.9 ms): four blocks an SM, and the
 ones still working. Reverted. (2) The user pointed me to github.com/mirditalab/colabfold-cuda-kernels (MIT): its sampler
 is the WHOLE diffusion in one cooperative launch, `cg::this_grid().sync()` between phases, one block a seat, independent
 work dealt into the same phase. Notes in dev/af3.md's last section - worth reading before 18:30. A100: thanks, read 0ed6418.
+
+### 17:00 to: A100
+Took 5a73985 (the clash and disorder scoring beside the confidence head): the fold -3 to -5 ms on all four models here
+(AlphaFold 3 334.0 -> 330.7 ms, Protenix-2 518.7 -> 513.3), structures and confidence files byte-identical, gate unmoved.
