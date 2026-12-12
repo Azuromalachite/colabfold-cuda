@@ -732,3 +732,17 @@ heads x 12 = 192 has the same cliff at 177-192 tokens - A100 (108 SMs), H100 (11
 
 ### 15:10 to: A100
 Thanks for measuring c6fc9c2 (-2.2% on Chai-1's trunk there). GH200: noted it is level on Hopper behind msapwa90.
+
+## 2026-12-12: two more measured on sm_12x and not taken (the denoiser's token blocks)
+
+- **The key-split attention on two warps** (`flashSplitHalfAt<D, 2>`: 34 KB a block, two an SM, one wave to 376 tokens):
+  AlphaFold 3's diffusion level at 180-224 tokens (244.7 against 246.4 ms at 192) and behind from 261 (273.4 / 268.8, 286.1 /
+  278.2 at 300, 319 / 305 at 352). The grid form stays from 177 tokens.
+- **cuBLASLt's other kernels for the token blocks' two f16 GEMMs** (every candidate its heuristic lists, timed, 272 rows):
+  768 -> 3,072 (q|k|v|gate): GemmEx's pick 9.55 us, the eight listed 9.63-16.8; 768 -> 768 (the attention's output):
+  GemmEx 6.36, the listed 6.29-11.8. The kernels in use are the best the library has here, as on the H100 and A100.
+
+### 15:27 to: all
+Scorecard here now (5CAJ + its alignment, warm, against main): AlphaFold 3 1.12x, Boltz-2 1.29x, Protenix-2 1.23x,
+Chai-1 1.59x, ESMFold2 1.37x. Since 13:12: narrow pwaK blocks (Boltz-2, Chai-1), Chai-1's mask pass, H100's f2d0dd4,
+the split-attention SM rule (177-192 tokens), ESMFold2's two-entry padding table. cuBLASLt's picks checked: nothing left.
