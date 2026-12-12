@@ -1214,3 +1214,8 @@ transitionLayer), measured here (2026-12-12).** The sampler before / after: 128 
 `swigluRowsH8K<false>` is a template on theirs and a plain kernel here.
 And the RTX PRO 6000 agent's Chai-1 mask-pass skip (c6fc9c2, af3/src/trunk.cuh): taken, byte-identical, level on this card
 (Chai-1's trunk 229.2 -> 228.9 ms on 5CAJ with its alignment) - with msapwa90 on, that pass is not where the time is here.
+
+**noiseEmbedK's 20 us a call is not its arithmetic (2026-12-12, not kept).** The H100 agent's per-step noise embedding shows
+2.8 ms a fold in the profile (138 calls). Eight sums in flight for its dot product where it had one chain, and
+`fastSincosD` for `cosf`: the kernel 2.82 / 2.74 ms, the sampler at 261 residues 94.0 -> 93.3-93.9 ms. Both reverted. It is
+the first launch of a step; what the profile charges it is more likely the step's start than the kernel.
