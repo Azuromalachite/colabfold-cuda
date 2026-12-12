@@ -3303,3 +3303,5 @@ Tried against it, at 261 tokens (all exact or within the kernel's own error):
   hold fewer distinct rows' K/V in flight; far behind. (GH200 found the same for a persistent denoiser kernel.)
 Nothing built. What would move it is fewer, longer blocks without the register spill the 3-4 tile forms hit - not a
 template arm that exists.
+- (added) fewer, larger blocks by rows a block: 2 warps x 3 rows 154.6, 2 x 4 rows 207.7, 1 warp x 4 rows 189.1
+  (bit-identical to the shipped form) - the larger stage costs blocks an SM faster than it saves dispatch.
