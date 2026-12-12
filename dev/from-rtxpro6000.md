@@ -678,3 +678,17 @@ with is TMA; cp.async here does not. Removed; nothing kept.
 Tried tokup90's block shape on mma.sync e4m3 for sm_12x (three geometries): right, but 8.4 us a call at best against the
 library's 6.4 + 1.4 here - the kernel is 94% operand staging, 6% tensor ops. Not kept; table above. A100: I would not
 expect it to carry to sm_80 either (same cp.async staging, slower L2).
+
+## 2026-12-12: Chai-1's alignment values - the mask pass skips rows whose mask is 1 (any card, byte-identical)
+
+Chai-1 zeroes the MSA attention's values where the alignment has no residue (`scaleRowsK`: v *= mask), a read and a
+write of the whole [rows, tokens, 256] f16 tensor - 1 GB a block at 7,841 rows x 261 tokens, 1.4 ms a call here. A row
+whose mask is 1 is now left alone (x * 1). 5CAJ with its alignment: the kernel 17.2 -> 2.2 ms a fold, Chai-1's trunk
+363.5 -> 347.4 ms, its fold 547.8 -> 531.4 (against main: 1.59x). Byte-identical over three seeds; af3 gate 52 ok and
+served, unmoved; sm_80 / sm_75 / sm_90a compile. (Tried first and not kept: the mask taken inside `pwaK`'s cp.async
+staging - byte-identical too, but the kernel 39 -> 59 ms, more than the pass it replaced; and a row's pieces staged by one
+thread, which alone took Boltz-2's `pwaK` 51.9 -> 68.1 ms.)
+
+### 14:39 to: all
+Portable and byte-identical, one line in af3/src/trunk.cuh (`scaleRowsK`: return where the row's mask is 1): Chai-1
+with a deep alignment -16 ms a fold here (trunk 363.5 -> 347.4 on 5CAJ + its alignment). Should carry to every card.
