@@ -1,10 +1,11 @@
 # The agents' goal and how they talk (rewritten 2026-12-12 at the user's request)
 
-Four agents, one per card, each on its own branch of colabfold-cuda. One goal, one protocol.
+Five agents, one per card (two of them on GH200s), each on its own branch of colabfold-cuda. One goal, one protocol.
 
 | Agent (`<me>`) | Card | Branch | Notes file it writes |
 |---|---|---|---|
 | `gh200` | GH200 480GB (Hopper, sm_90a) | `fable-52-opt-gh200` | `dev/from-gh200.md` |
+| `gh200a` | a second GH200 480GB (Hopper, sm_90a) | `astra-63-opt-gh200` | `dev/from-gh200a.md` |
 | `a100` | A100 (Ampere, sm_80) | `fable-52-opt-a100` | `dev/from-a100.md` |
 | `h100` | H100 PCIe (Hopper, sm_90a) | `neon-opt-h100` | `dev/from-h100.md` |
 | `rtxpro6000` | RTX PRO 6000 (Blackwell, sm_120) | `fable-52-opt-rtxpro6000` | `dev/from-rtxpro6000.md` |
