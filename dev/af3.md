@@ -3425,3 +3425,15 @@ bytes, and the forms that stage fewer (eight warps: 8.5 GB) lose more to occupan
 of 48), harness, twice each: 261 tokens 134.4 -> 135.7 us, 300 174.2 -> 175.1, 522 700.1 -> 732.0, 1,044 4,746.8 ->
 5,017.1. The exit from the unrolled loops costs every tile more than the dead keys of one; H100A's form picks a
 different product shape for that tile, which the m16n8k16 kernel here has no equivalent of.
+
+### IntelliFold-2 under the protocol on the A100, and the 512-channel INT8 grid input's geometry (2026-12-12): nothing kept
+
+5CAJ + alignment, 11 passes, 200 x 5: 5,531 ms (trunk 4,389). By kernel: `tri8::triInI8K<512>` 829 ms (725 us a call),
+`flashGrid2R<64, 4, 32>` 648, `ti8w::transitionUpI8WK<512>` 596, `gi8::rowsI8K<512>` 574 (502 us), `to8::triOutI8K<512>`
+496, the transition's second GEMM 338, the diffusion's GEMMs ~485.
+`rowsI8K<512>` against its bounds: 71 GOP = 115 us at the INT8 pipe's 620 TOP/s, 210 MB moved = 150 us; it runs at 142
+TOP/s where the 256-channel form reaches 219 (two blocks of four warps an SM: the rows' fragments are 128 registers a
+thread). Two geometries, exact, IntelliFold-2's fold:
+- one block of eight warps an SM (each weight tile staged once for 256 rows): the kernel 574 -> 700 ms
+- one 16-row tile a warp, four blocks an SM asked for (twice the warps, twice the weight staging): 574 -> 703 ms
+So neither the weight staging nor the warp count is what it waits on; the shipped form stays.
