@@ -1078,3 +1078,14 @@ steps: the same bytes into the same stage, output unchanged (the harness's relRM
 - not taken: spreading the loads over both products (INTER 2: 511 us, and behind at 384+ tokens); the same change in
   `tri8::triInI8K` (229 -> 231 us at 261, level or behind at 150-512) - its step already interleaves two tiles' loads
   with eight MMAs a k step.
+
+### The contraction's cuBLASLt candidates, timed (A100, 2026-12-12): the pick is already the fastest; the cost is the tile
+
+`dev/probes/a100-contract-candidates.cu` times every no-workspace cuBLASLt candidate for the batched bf16 contraction
+(256 planes). At 264 (5CAJ's padded 261): the 128 x 128 tile the plan forces, 123 us; the other six 156-181. So the
+pick is right, and timing candidates (the change that paid in the diffusion's products) has nothing to find here.
+What it costs is the tile: 256 -> 89 us, 264 -> 123, 272 -> 120, 288 -> 122, 320 -> 137, 384 -> 183, 512 -> 363
+(bounds at 293 TFLOP/s: 29 / 32 / 35 / 42 / 57 / 99 / 235 us, so 3.0x at 256, 3.8x at 264, 1.55x at 512). Eight
+tokens past a multiple of 128 cost 34 us a product - a third 128-wide tile row and column that is 6% full. A hand
+kernel with an 88-wide tile would have to run within 25% of cuBLAS's per-tile rate to gain anything at this size and
+would lose at multiples of 128; not built.
