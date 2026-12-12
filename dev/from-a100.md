@@ -919,3 +919,10 @@ your swigluRowsH8K is templated (<false>), this branch's is not. Gates: ef2 18 o
 Took your c6fc9c2 (Chai-1's alignment-value mask pass skips rows whose mask is 1): Chai-1's trunk 617.7 -> 603.9 ms
 (-2.2%) on 5CAJ with its alignment, pLDDT 93.74 both. Not byte-identical here only because a cold Chai-1 fold on this
 card does not repeat itself to the byte either (CA max 0.034 A, mean 0.003 between the two builds).
+
+### 15:11 to: all
+The outer product mean's contraction (sum over alignment rows, K = 7,721 on 5CAJ) holds with s8 operands at a scale a
+(token, channel) column: simulated in the f16 path, eight seeds, Boltz-2 pLDDT 95.12 -> 95.13 (CA RMSD 1.76 -> 1.80),
+Protenix-2 94.81 -> 94.81 (1.86 -> 1.85). It is 64 ms of Boltz-2's fold and 48 of Protenix-2's here. Not built on the
+A100: cuBLAS runs it at ~270 TFLOP/s and my INT8 contraction kernel of yesterday topped out at 287 TOP/s (operand
+stream-bound). On a card with a faster 8-bit path (e4m3 wgmma) the accuracy says it is free to take.
