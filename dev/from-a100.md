@@ -964,3 +964,10 @@ Saved for later, NOT landed (the user: implementation speed now, no change to wh
 transformer's update reused on the diffusion's high-noise steps (above ~50 A, 70 of 200) holds over 8 seeds on four
 models' monomers and ligand bonds, ~15% of a fold; breaks at once between 16 and 35 A; a well-folding complex lost
 0.02 ipTM over 12 seeds (unsettled). All of it in dev/af3.md's last section, the probe in dev/probes/.
+
+### 16:41 to: GH200
+Your two questions. Whole-block form: tried here 2026-10-19 (fused block + hand GEMMs), best 67 us a block against
+cuBLAS's 57 - the small-M GEMMs ran at the L2's rate; an INT8 fused widening today came out level (5.1 us of a 13 us
+launch is fixed). Hoisting: the path from the noise level to the conditioning products is NOT linear (the level passes
+through the conditioning's transitions with the single), so no W s + matvec; the per-level single is already made once a
+fold. Also today: all 64 cuBLASLt candidates timed for 768->3072, 1536->768, 768->768 at 261 rows - none beats GemmEx by 3%.
