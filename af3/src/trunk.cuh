@@ -1407,13 +1407,35 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   const bool lnBlocked = !lnGiven && !roomFor((size_t)t.Smax * n * Cm * sizeof(T) + 2 * (size_t)t.Smax * n * O * sizeof(T)
                                               + contractBytes, {"opm.ln", "opm.lr", "opm.Pt", "opm.Pp", "opm.X"});
   const size_t brows = lnBlocked ? std::max<size_t>(n, std::min(rows, (size_t)CHUNK / Cm / n * n)) : rows;
+  // (Hopper FP8 e4m3 OPM: gopm::inK8 fuses LN + L/R proj + mask + transpose + e4m3 quant directly into
+  // [n*O][Sp] for fp8GemmTN; AF3_OPM8=0 keeps the f16 path)
+  bool opm8 = false;
+  int Sp8 = 0;
+  if constexpr (std::is_same_v<T, half>) {
+    static const bool opm8On = fp8TriHopper() && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
+    opm8 = opm8On && S > OPM_SHALLOW && !hasW(pre + ".leftProjectionBias") && gopm::hasPlain8(Cm, O, lnGiven != nullptr);
+    if (opm8) Sp8 = (S + 15) / 16 * 16;
+  }
   // (64 MSA channels to 32 + 32, f16: the LayerNorm, the stacked projection and the mask in one kernel - gopmin.cuh)
   bool fusedIn = false;
   if constexpr (std::is_same_v<T, half>)
-    fusedIn = !lnGiven && gopm::hasPlain(Cm, O) && !hasW(pre + ".leftProjectionBias");
-  T* ln = lnGiven || fusedIn ? lnGiven : scratch<T>("opm.ln", brows * Cm);
-  T* lr = scratch<T>("opm.lr", 2 * rows * O); T* L = lr; T* R = lr + rows * O;
-  if (fusedIn) {
+    fusedIn = !opm8 && !lnGiven && gopm::hasPlain(Cm, O) && !hasW(pre + ".leftProjectionBias");
+  T* ln = (lnGiven || fusedIn || opm8) ? lnGiven : scratch<T>("opm.ln", brows * Cm);
+  uint8_t* Lt8 = nullptr; uint8_t* Rt8 = nullptr;
+  T* lr = opm8 ? nullptr : scratch<T>("opm.lr", 2 * rows * O);
+  T* L = lr; T* R = lr ? lr + rows * O : nullptr;
+  if (opm8) {
+    if constexpr (std::is_same_v<T, half>) {
+      uint8_t* lr8 = scratch<uint8_t>("opm.lr8", (size_t)2 * n * O * Sp8);
+      Lt8 = lr8; Rt8 = lr8 + (size_t)n * O * Sp8;
+      std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
+                                                           {pre + ".rightProjection", Cm * O, false}});
+      gopm::runPlain8(t.msa, lnGiven,
+                      lnGiven ? nullptr : W(pre + ".layerNormInputScale"),
+                      lnGiven ? nullptr : W(pre + ".layerNormInputOffset"),
+                      Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, 4.f);
+    }
+  } else if (fusedIn) {
     if constexpr (std::is_same_v<T, half>) {
       std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
                                                            {pre + ".rightProjection", Cm * O, false}});
@@ -1434,11 +1456,11 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
          CUBLAS_COMPUTE_32F, std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
   }
-  if (hasW(pre + ".leftProjectionBias")) {      // rosettafold3's biased projections, before the mask
+  if (!opm8 && hasW(pre + ".leftProjectionBias")) {      // rosettafold3's biased projections, before the mask
     biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(L, W(pre + ".leftProjectionBias"), rows, O);
     biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(R, W(pre + ".rightProjectionBias"), rows, O);
   }
-  if (!fusedIn) scaleRows<T>(L, t.msaMask, rows, O, R);
+  if (!opm8 && !fusedIn) scaleRows<T>(L, t.msaMask, rows, O, R);
   // norm[i][j] = sum_s mask[s][i] mask[s][j]
   float* norm = scratch<float>("opm.norm", (size_t)n * n);
   const float one = 1.f, zero = 0.f;
@@ -1489,8 +1511,12 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     int bi = std::min(Bi, qhi - i0);
     // row-major P (bi*O x n*O) = L_blk^T R where L_blk is [S][bi*O] with row stride n*O.
     // col-major: P^T (n*O x bi*O) = R^T(op N on R as (n*O x S), ld n*O) * L_blk (op T)
-    CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
-                    L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
+    if (opm8) {
+      fp8GemmTN(n * O, bi * O, Sp8, down * (1.f / 16.f), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P, n * O, 0, 1, CUDA_R_16F);
+    } else {
+      CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
+                      L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
+    }
     // (16 bytes a thread where the type and width allow: af2's opmPermuteHK)
     if constexpr (std::is_same_v<T, half>) {
       if (O % 8 == 0) opmPermuteHK<<<blocks((size_t)bi * per / 8), 256, 0, STREAM>>>(P, Pp, bi, n, O);
