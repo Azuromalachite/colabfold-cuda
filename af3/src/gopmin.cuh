@@ -85,4 +85,124 @@ inline void runPlain(const float* msa, const float* lnS, const float* lnO, const
   inK<32, false><<<(unsigned)((rows + R - 1) / R), 128, SMEM<32>, STREAM>>>(msa, lnS, lnO, wl, wr, mask, L, Rr, rows);
   CK(cudaGetLastError());
 }
+
+// Transposed FP8 e4m3 front-end for outerProductMean: produces Lt8[n*O][Sp] and Rt8[n*O][Sp] directly
+// (scale8 = 4.f covers |v| <= 112.0 with full e4m3 mantissa; zero-padded past S up to Sp = ceil16(S)).
+// Supports CM=64 (!LN_GIVEN or LN_GIVEN) and CM=128 (LN_GIVEN, e.g. Protenix-2 / OpenDDE).
+template <int CM8, int O> constexpr size_t SMEM8 = (size_t)R * (CM8 * 2 + 16) + (size_t)CM8 * (2 * O * 2 + 16);
+template <int CM8, int O, bool LN_GIVEN>
+__global__ void __launch_bounds__(128, 4)
+inK8(const float* __restrict__ msa, const half* __restrict__ lnIn,
+     const float* __restrict__ lnS, const float* __restrict__ lnO,
+     const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
+     uint8_t* __restrict__ Lt8, uint8_t* __restrict__ Rt8,
+     int S, int Sp, int n, float scale8) {
+  constexpr int NC = 2 * O, LDA8 = CM8 * 2 + 16, LDB = NC * 2 + 16;
+  extern __shared__ __align__(16) unsigned char sm[];
+  unsigned char* As = sm;
+  unsigned char* Bs = sm + (size_t)R * LDA8;
+  const int tok = blockIdx.x, s0 = blockIdx.y * R;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+#pragma unroll
+  for (int p = threadIdx.x; p < CM8 * NC / 8; p += 128) {
+    const int k = p / (NC / 8), q = p % (NC / 8);
+    cpAsync16(Bs + k * LDB + q * 16, (q < O / 8 ? wl : wr) + (size_t)k * O + (q & (O / 8 - 1)) * 8, true);
+  }
+  if constexpr (LN_GIVEN) {
+#pragma unroll
+    for (int p = threadIdx.x; p < R * (CM8 / 8); p += 128) {
+      const int lr = p / (CM8 / 8), q = p % (CM8 / 8);
+      const int s = s0 + lr;
+      const size_t r = (size_t)(s < S ? s : 0) * n + tok;
+      cpAsync16(As + lr * LDA8 + q * 16, lnIn + r * CM8 + q * 8, s < S);
+    }
+    cpCommit();
+    cpWait<0>();
+    __syncthreads();
+  } else {
+    cpCommit();
+    constexpr int CH = CM8 / 2;
+    const int lr = threadIdx.x >> 1, hf = threadIdx.x & 1;
+    const int s = s0 + lr;
+    const bool ok = s < S;
+    const size_t r = (size_t)(ok ? s : 0) * n + tok;
+    float xv[CH], sum = 0.f, ss = 0.f;
+    const float4* x = reinterpret_cast<const float4*>(msa + r * CM8 + hf * CH);
+#pragma unroll
+    for (int q = 0; q < CH / 4; ++q) {
+      const float4 v = ok ? x[q] : make_float4(0.f, 0.f, 0.f, 0.f);
+      xv[q * 4] = v.x; xv[q * 4 + 1] = v.y; xv[q * 4 + 2] = v.z; xv[q * 4 + 3] = v.w;
+    }
+#pragma unroll
+    for (int c = 0; c < CH; ++c) { sum += xv[c]; ss += xv[c] * xv[c]; }
+    sum += __shfl_xor_sync(~0u, sum, 1); ss += __shfl_xor_sync(~0u, ss, 1);
+    const float mean = sum / (float)CM8, inv = ok ? rsqrtf(ss / (float)CM8 - mean * mean + 1e-5f) : 0.f;
+    half2* y = reinterpret_cast<half2*>(As + lr * LDA8 + hf * CH * 2);
+#pragma unroll
+    for (int c = 0; c < CH; c += 2) {
+      const int ch = hf * CH + c;
+      y[c >> 1] = ok ? __floats2half2_rn((xv[c] - mean) * inv * __ldg(lnS + ch) + __ldg(lnO + ch),
+                                         (xv[c + 1] - mean) * inv * __ldg(lnS + ch + 1) + __ldg(lnO + ch + 1))
+                     : __floats2half2_rn(0.f, 0.f);
+    }
+    cpWait<0>();
+    __syncthreads();
+  }
+  float acc[NC / 8][4];
+#pragma unroll
+  for (int nt = 0; nt < NC / 8; ++nt) { acc[nt][0] = 0.f; acc[nt][1] = 0.f; acc[nt][2] = 0.f; acc[nt][3] = 0.f; }
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+#pragma unroll
+  for (int ks = 0; ks < CM8 / 16; ++ks) {
+    uint32_t a[4];
+    ldsm4(a, As + (warp * 16 + (lane & 15)) * LDA8 + ks * 32 + (lane >> 4) * 16);
+#pragma unroll
+    for (int nt = 0; nt < NC / 8; nt += 2) {
+      uint32_t vb[4];
+      ldsm4t(vb, Bs + (ks * 16 + kl) * LDB + (nt * 8 + cl) * 2);
+      mma16816(acc[nt], a, vb[0], vb[1]); mma16816(acc[nt + 1], a, vb[2], vb[3]);
+    }
+  }
+  __syncthreads();
+  // Stage transposed e4m3 into sT[2][O][80] inside sm (5120 B <= R*LDA8; 80 % 16 == 0 for uint4 stores)
+  constexpr int TSTR = 80;
+  uint8_t* sT = sm;
+  const int sa = warp * 16 + g, sb = sa + 8;
+  const float ma = (s0 + sa < S) ? (__ldg(mask + (size_t)(s0 + sa) * n + tok) * scale8) : 0.f;
+  const float mb = (s0 + sb < S) ? (__ldg(mask + (size_t)(s0 + sb) * n + tok) * scale8) : 0.f;
+  auto q8 = [](float v) -> uint8_t { __nv_fp8_e4m3 e(v); return *reinterpret_cast<const uint8_t*>(&e); };
+#pragma unroll
+  for (int nt = 0; nt < NC / 8; ++nt) {
+    const int c = nt * 8 + tig * 2;
+    const int side = c >= O ? 1 : 0, cc = c & (O - 1);
+    uint8_t* base = sT + (side * O + cc) * TSTR;
+    base[sa]        = q8(acc[nt][0] * ma);
+    base[TSTR + sa] = q8(acc[nt][1] * ma);
+    base[sb]        = q8(acc[nt][2] * mb);
+    base[TSTR + sb] = q8(acc[nt][3] * mb);
+  }
+  __syncthreads();
+  const int col = threadIdx.x >> 2, seg = (threadIdx.x & 3) * 16;
+  if (s0 + seg < Sp) {
+    const size_t dstRow = (size_t)(tok * O + col) * Sp + s0 + seg;
+    *reinterpret_cast<uint4*>(Lt8 + dstRow) = *reinterpret_cast<const uint4*>(sT + col * TSTR + seg);
+    *reinterpret_cast<uint4*>(Rt8 + dstRow) = *reinterpret_cast<const uint4*>(sT + (O + col) * TSTR + seg);
+  }
+}
+inline bool hasPlain8(int Cm, int o, bool lnGiven) {
+  return ccMajor() >= 9 && o == 32 && (Cm == 64 || (Cm == 128 && lnGiven));
+}
+inline void runPlain8(const float* msa, const half* lnIn, const float* lnS, const float* lnO,
+                      const half* wl, const half* wr, const float* mask,
+                      uint8_t* Lt8, uint8_t* Rt8, int S, int Sp, int n, int Cm, float scale8) {
+  const dim3 grid((unsigned)n, (unsigned)((Sp + R - 1) / R));
+  if (Cm == 128) {
+    inK8<128, 32, true><<<grid, 128, SMEM8<128, 32>, STREAM>>>(msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
+  } else if (lnIn) {
+    inK8<64, 32, true><<<grid, 128, SMEM8<64, 32>, STREAM>>>(msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
+  } else {
+    inK8<64, 32, false><<<grid, 128, SMEM8<64, 32>, STREAM>>>(msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
+  }
+  CK(cudaGetLastError());
+}
 }  // namespace gopm

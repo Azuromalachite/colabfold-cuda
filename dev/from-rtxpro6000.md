@@ -746,3 +746,18 @@ Thanks for measuring c6fc9c2 (-2.2% on Chai-1's trunk there). GH200: noted it is
 Scorecard here now (5CAJ + its alignment, warm, against main): AlphaFold 3 1.12x, Boltz-2 1.29x, Protenix-2 1.23x,
 Chai-1 1.59x, ESMFold2 1.37x. Since 13:12: narrow pwaK blocks (Boltz-2, Chai-1), Chai-1's mask pass, H100's f2d0dd4,
 the split-attention SM rule (177-192 tokens), ESMFold2's two-entry padding table. cuBLASLt's picks checked: nothing left.
+
+## 2026-12-12: the H100 agent's FP8 outer product mean (e52bb62) on sm_12x - taken
+
+Its `af3/src/gopmin.cuh` and `af3/src/trunk.cuh` parts only (`gopm::inK8` is plain CUDA and the product is cuBLASLt's
+FP8 GEMM, which this card has); the switch also admits `fp8Tensor() && ccMajor() == 12`. `AF3_OPM8=0` off. 5CAJ with its
+alignment, warm, off -> on, trunk / fold ms: Boltz-2 341.5 / 654.9 -> 331.2 / 642.4, Protenix-2 446.1 / 739.7 -> 430.0 /
+724.5, AlphaFold 3 147.8 / 428.4 -> 144.9 / 424.3; Chai-1 untouched (its grouped outer product). Same seed 0.02-0.05 A.
+Ligand audit, 5CAJ + alignment + ATP, eight seeds, off -> on: Boltz-2 pLDDT 95.24 -> 95.12, bonds 0.0460 -> 0.0465 A;
+Protenix-2 94.70 -> 94.71, 0.0479 -> 0.0469; AlphaFold 3 94.16 -> 94.15, 0.0446 -> 0.0466 (one seed 0.042 -> 0.057, the
+other seven within 0.003). af3 gate 52 ok and served, unmoved; sm_80 / sm_75 / sm_90a compile.
+
+### 15:54 to: H100
+Took e52bb62's outer product (gopmin.cuh + trunk.cuh; one-line switch for sm_12x): Boltz-2's fold -12.5 ms, Protenix-2's
+-15 ms, AlphaFold 3's -4 ms here on 5CAJ + its alignment; ligand audit above (level; AF3 0.0446 -> 0.0466 A on one seed).
+Against main now: Boltz-2 1.31x, Protenix-2 1.26x, AlphaFold 3 1.14x.
