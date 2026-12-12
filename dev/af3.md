@@ -3410,3 +3410,11 @@ The diffusion's share of the gain is gone at 522 (2-3%; 10% at 261): what it gai
 The five-warp token attention (9b66c30) on a target where it fires: 5CAJ with its alignment and ATP (292 tokens), five
 samples, seeds 1-4, AlphaFold 3: best sample pLDDT 94.53 / 94.71 / 94.13 / 94.54, mainchain bond rms 0.033-0.035 A,
 side chain 0.044, ATP 0.046 / 0.048 / 0.052 / 0.047 (33 bonds).
+
+### Spread loads in the pair attention (A100, 2026-12-12): level, not taken
+
+`flashGrid2R<32, 2, 48, 2, 2>` with the next key tile's nine copies a thread issued between the Q K products instead of
+in one burst behind the barrier (the form that paid in ESMFold2's fused transition), harness, twice each: 261 tokens
+132.5 -> 134.4 us, 522 693.2 -> 696.9, 1,044 4,733.5 -> 4,662.6 (-1.5%, 0.4% of that fold). The kernel stages 12.8 GB
+a call at 1,044 in 4.7 ms - 2.7 TB/s, this card's measured L2-to-shared-memory rate - so its bound there is the staged
+bytes, and the forms that stage fewer (eight warps: 8.5 GB) lose more to occupancy than they save. Nothing kept.
