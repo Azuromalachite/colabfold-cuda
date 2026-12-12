@@ -41,6 +41,7 @@ struct Params {
   const float* bias;         // [2I] beta W1
   __nv_bfloat16* out;        // [rows][I]
   long long rows; int I, kc, tiles_n, num_tiles;
+  float e8;                  // E8: the gated rows e4m3 at this scale, a byte an element (the FP8 down projection's operand)
 };
 
 #define G90_DEVI __device__ __forceinline__
@@ -84,6 +85,7 @@ G90_DEVI void tma_store3(const CUtensorMap* m, const void* src, int c0, int c1) 
 }
 #endif
 
+template <bool E8 = false>
 __global__ void __launch_bounds__(NTHR, 1) glu90K(const __grid_constant__ Params p) {
 #if LF_GLU90
   extern __shared__ uint8_t smem_raw[];
@@ -170,16 +172,24 @@ __global__ void __launch_bounds__(NTHR, 1) glu90K(const __grid_constant__ Params
         const float ya = fmaf(st.y, acc[4 * j + e] - st.x * csa, bia), yb = fmaf(st.y, acc[4 * (j + HN / 8) + e] - st.x * csb, bib);
         h[e] = ya * sigm(ya) * yb;
       }
+      if constexpr (E8) {       // [2 halves][64 rows][64 hidden] bytes
+        uint8_t* half8 = reinterpret_cast<uint8_t*>(outs) + (c / 64) * 64 * 64;
+        const __nv_fp8x2_e4m3 q0(make_float2(h[0] * p.e8, h[1] * p.e8)), q1(make_float2(h[2] * p.e8, h[3] * p.e8));
+        *reinterpret_cast<uint16_t*>(half8 + rl * 64 + c % 64) = *reinterpret_cast<const uint16_t*>(&q0);
+        *reinterpret_cast<uint16_t*>(half8 + (rl + 8) * 64 + c % 64) = *reinterpret_cast<const uint16_t*>(&q1);
+      } else {
       __nv_bfloat16* half_ = outs + (c / 64) * 64 * 64;
       *reinterpret_cast<uint32_t*>(half_ + rl * 64 + c % 64) = pack_bf16(h[0], h[1]);
       *reinterpret_cast<uint32_t*>(half_ + (rl + 8) * 64 + c % 64) = pack_bf16(h[2], h[3]);
+      }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     asm volatile("bar.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
     if (t == 0) {
       const int hcol = (n0 / BN) * HN, row = m0;
       tma_store3(&p.tm_o, outs, hcol, row);              // (rows past the end are clipped by the map)
-      tma_store3(&p.tm_o, outs + 64 * 64, hcol + 64, row);
+      if constexpr (E8) tma_store3(&p.tm_o, reinterpret_cast<uint8_t*>(outs) + 64 * 64, hcol + 64, row);
+      else tma_store3(&p.tm_o, outs + 64 * 64, hcol + 64, row);
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
   }
@@ -258,7 +268,8 @@ inline Folded folded(const std::string& pre, int C, int I) {
 }
 
 // gated [rows][I] bf16 = silu(LN(x) W1a) * (LN(x) W1b), x the bf16 pair rows [rows][C]
-inline void up(const __nv_bfloat16* x, size_t rows, int C, int I, const std::string& pre, __nv_bfloat16* gated) {
+// e8 > 0: gated e4m3 at that scale instead, [rows][I] bytes in the same buffer
+inline void up(const __nv_bfloat16* x, size_t rows, int C, int I, const std::string& pre, __nv_bfloat16* gated, float e8 = 0.f) {
   const Folded f = folded(pre, C, I);
   float2* st = scratch<float2>("glu90.stats", rows);
   rowStatsK<<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(x, st, (long long)rows, C, 1e-5f);
@@ -267,14 +278,21 @@ inline void up(const __nv_bfloat16* x, size_t rows, int C, int I, const std::str
                       CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, f.w, {(uint64_t)C, (uint64_t)2 * I, 1}, {(uint64_t)C * 2, (uint64_t)2 * I * C * 2},
                       {KC, BN, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, gated, {(uint64_t)I, rows, 1}, {(uint64_t)I * 2, rows * I * 2}, {64, 64, 1},
+  p.tm_o = e8 > 0.f ? tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gated, {(uint64_t)I, rows, 1}, {(uint64_t)I, rows * I}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_NONE)
+                    : tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, gated, {(uint64_t)I, rows, 1}, {(uint64_t)I * 2, rows * I * 2}, {64, 64, 1},
                       CU_TENSOR_MAP_SWIZZLE_NONE);
+  p.e8 = e8;
   p.stats = st; p.colsum = f.colsum; p.bias = f.bias; p.out = gated;
   p.rows = (long long)rows; p.I = I; p.kc = C / KC; p.tiles_n = 2 * I / BN;
   p.num_tiles = (int)((rows + BM - 1) / BM) * p.tiles_n;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed(glu90K, (size_t)SMEM, "glu90::glu90K"); attr = true; }
-  glu90K<<<(unsigned)std::min(p.num_tiles, sms), NTHR, SMEM, STREAM>>>(p);
+  static LF_TLS bool attr = false, attr8 = false;
+  if (e8 > 0.f) {
+    if (!attr8) { smemAttrNamed((glu90K<true>), (size_t)SMEM, "glu90::glu90K<e4m3>"); attr8 = true; }
+    glu90K<true><<<(unsigned)std::min(p.num_tiles, sms), NTHR, SMEM, STREAM>>>(p);
+    return;
+  }
+  if (!attr) { smemAttrNamed((glu90K<false>), (size_t)SMEM, "glu90::glu90K"); attr = true; }
+  glu90K<false><<<(unsigned)std::min(p.num_tiles, sms), NTHR, SMEM, STREAM>>>(p);
 }
 }  // namespace glu90

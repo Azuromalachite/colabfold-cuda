@@ -1451,6 +1451,29 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
     for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
       size_t r = std::min(rowsPer, rows - r0);
+      // (...the second GEMM e4m3 where the card's FP8 forms are on: the gated activation written e4m3 at x4 by glu90K itself
+      // - it runs to ~0.1-0.4 rms, ~130 at most - and W2 e4m3 at its power of two: half the bytes of the [rows, I] intermediate
+      // and cuBLASLt's FP8 GEMM where it was a bf16 one. OPT-IN, AF3_GLU_DOWN8=1: the wide trunks -3 to -3.7%, and over twelve
+      // seeds pLDDT -0.07 / -0.08 and ligand bonds +4% on OpenDDE and IntelliFold-2 both - a cost, not noise)
+      static const bool down8 = fp8TriHopper() && getenv("AF3_GLU_DOWN8") && atoi(getenv("AF3_GLU_DOWN8"));     // (OPT-IN: see dev/af3.md)
+      if (down8 && into(x) == x && (r % 16) == 0) {
+        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight: forgotten with it)
+        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+        (void)hook;
+        const half* w2 = Wh(pre + ".transition2");
+        auto& w8 = packed8[w2];
+        if (!w8.first) {                                   // [C (n)][I (k)] e4m3 at a power of two
+          const half* km = ptc::kMajor(w2, I, C);
+          const size_t e = (size_t)I * C;
+          const float mx = tri90::absMaxH(km, e);
+          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+          w8.first = tri90_wpool8(e);
+          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+        }
+        glu90::up(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, gated, 4.f);
+        fp8GemmTN(C, (int)r, I, 1.f / (4.f * w8.second), w8.first, I, 0, gated, I, 0, pairRow(x, r0, C), C, 0, 1, CUDA_R_16BF, 1.f);
+        continue;
+      }
       glu90::up(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, gated);
       linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
     }

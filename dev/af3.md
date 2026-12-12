@@ -3682,3 +3682,27 @@ OpenDDE 471.0 -> 458.2, OpenDDE-v2 686.2 -> 672.7. Ligand bonds over twelve seed
 0.0506 -> 0.0494 A (max 0.060 / 0.057), IntelliFold-2 0.0504 -> 0.0486 (0.059 / 0.057), pLDDT level. Gate: opendde_v2-6mrr
 flipped again (1.917 -> 1.852 A at pLDDT 86.85) - re-recorded; the rest and af2 unmoved.
 Under the published protocol now: IntelliFold-2 4,338.2 -> 2,396.1 ms, **1.81x** of main; OpenDDE 2,669.6 -> 1,914.2, **1.39x**.
+
+## OpenDDE's trunk against the speed of light (384 pair channels, GH200, 5CAJ with its alignment, 4 passes: 458 ms)
+
+| kernel (calls) | ms a fold | ms a call | bound a call | x the bound |
+|---|---|---|---|---|
+| flash90K, K8 / Q8 gated form (416) | 83.6 | 0.201 | ~0.054 (bytes; arithmetic 0.028) | 3.7 |
+| glu90K, the transition's widening, bf16 (424) | 72.6 | 0.171 | 0.164 (8.0e10 MAC, f16) | **1.04** |
+| tinw90RK<384>, triangle input (432) | 70.3 | 0.163 | 0.056 (5.5e10 MAC, e4m3) | 2.9 |
+| ginw90K<384>, attention input (424) | 59.3 | 0.140 | ~0.06 | ~2.3 |
+| toutW90Fp8K<384>, triangle output (424) | 40.1 | 0.095 | 0.055 (bytes) | 1.7 |
+| cuBLAS bf16, the transition's DOWN projection (212) | 30.3 | 0.143 | 0.082 (4.0e10 MAC, f16) | 1.75 |
+| cuBLAS, attention output projection (424) | 22.3 | 0.053 | ~0.03 | ~1.8 |
+| cuBLASLt FP8, triangle contraction (424) | 20.1 | 0.047 | ~0.03 | ~1.6 |
+
+- The transition is the widening AT its f16 bound, then a [rows, 1,536] bf16 intermediate (209 MB written and read back a
+  call) and a second GEMM at 1.75x: 115 ms of the trunk by `--stages`, a quarter of it. One kernel that keeps the gated
+  slice on the SM (as tr90 and ESMFold2's transIn90 do at 128 and 256 channels) has a bound of ~0.16 ms a block with an
+  e4m3 widening against today's 0.34: the largest thing left in the wide trunks, and exact in its second half.
+- **Tried first, the cheap way, and left OPT-IN (`AF3_GLU_DOWN8=1`):** glu90K writing the gated activation e4m3 at x4 (it
+  runs to 0.1-0.4 rms, ~130 at most) and cuBLASLt's FP8 GEMM into the pair with the residual as its beta. Trunk, 4 passes:
+  OpenDDE 457.6 -> 443.9 ms, IntelliFold-2 705.6 -> 679.6, OpenDDE-v2 670.0 -> 648.8 (-3 to -3.7%). But over twelve seeds of
+  5CAJ + its alignment + ATP BOTH models slip on BOTH measures: pLDDT 94.37 -> 94.30 and 93.53 -> 93.45, ligand bonds
+  0.0494 -> 0.0511 A and 0.0486 -> 0.0508 (+4%). Small, consistent, and on top of four other 8-bit forms in the same trunk
+  today: not the default. The fused kernel gets more and loses nothing in the down projection.
