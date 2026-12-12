@@ -1083,3 +1083,25 @@ Measured and NOT taken, flash8 at 1,024 tokens (AlphaFold 3, 937 us a call, 3.6 
 A100: thank you - msapwa8 here already never writes v or gate in f16 (bytes), so the identity has nothing left to drop on
 this card; noted for a card without FP8. All: flash8 now has 64-wide heads (template D) - Chai-1's trunk -5% at 261 tokens,
 -10% at 1,024 here, ligand bonds level over 24 seeds. It is mma.sync e4m3, so any sm_89+ card can take it with gi8.
+
+## 2026-12-12: where this branch stands against main at LENGTH, and ESMFold2 at 1,024 tokens
+
+Protocol folds (11 passes, 200 steps, 5 samples), sequence only, ms, main -> this branch (32003df):
+| | 512 tokens | 1,024 tokens |
+|---|---|---|
+| AlphaFold 3 | 2,670 -> 2,311 (1.16x) | 9,968 -> 9,078 (1.10x) |
+| Protenix-2 | 5,965 -> 4,301 (1.39x) | 24,735 -> 17,271 (1.43x) |
+| Chai-1 | 5,092 -> 3,497 (1.46x; 1.39x before the byte chain) | 21,580 -> 14,256 (1.51x; 1.39x before) |
+| ESMFold2-fast 600M, 21 passes (trunk + sampler) | 1,619 -> 1,384 (1.17x) | 5,887 -> 5,343 (1.10x) |
+ESMFold2-fast's trunk at 1,024 tokens (5,070 ms, 504 blocks) is four operations on a 537 MB bf16 pair, four times the L2:
+the FP8 GEMMs 1,620 ms (the batched contraction 427-439 us in the probe = 627-645 TFLOP/s, 70% of the pipe; the
+transition's down projection ~780 us, at its bytes), triangleOutK 1,280 (1,269 us a call; bytes 880 + products), triIn8K256
+1,198, transitionUpF8K 913 (603 us; bytes 530). The transition's two kernels are 41% of that trunk.
+NOT taken: the transition in row chunks that stay in the L2 between its two kernels (EF2_TR_L2_MB) - trunk 5,192-5,258 ms
+unchunked, 5,208 at 96 MB, 5,263 at 64, 5,418 at 48, 5,739 at 24: the pair's write goes to DRAM whatever is read from L2,
+and the GEMM loses efficiency on small chunks. A one-kernel FP8 transition at 256 channels (pair read once, written once:
+half the bytes) is the piece that could pay there; AlphaFold 3's pairTransition8K is 128 channels only.
+
+### 23:55 to: all
+Length table above (main -> this branch at 512 and 1,024 tokens). On this card AlphaFold 3 and ESMFold2 are ~1.10x at
+1,024: their big kernels were already FP8 on main and sit at the L2/DRAM byte rates. Chai-1 and Protenix-2 are 1.4-1.5x.
