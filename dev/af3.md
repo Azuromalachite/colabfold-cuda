@@ -3516,3 +3516,10 @@ trunk 3,524 -> 3,072, diffusion 1,706 -> 1,660). OpenDDE's profile: 23% of the f
 cuBLAS's 128x128 f16 kernel on the denoiser's structural-token GEMMs - larger than AlphaFold 3's and at ~60% of the tensor
 rate, not a missed pick; then triInI8K<384> 550, flashGrid2R 467, transitionUpI8WK<384> 378, triOutI8K<384> 339.
 RoseTTAFold3's trunk is AlphaFold 3's kernels (flashGrid2R 169, triIn256K 110, fusedTransitionK 110, gridInK 99).
+
+### The denoiser's gated add + adaptive LayerNorm at four rows a block (A100, 2026-12-12): slower, reverted
+
+gatedAddAdaLnVecK is 88 ms of AlphaFold 3's fold (9,600 calls, 9.2 us for 1,305 rows of 768: 2 MB) at a block a row. On
+the reading that 1,305 blocks' dispatch (~6 ns each) was the cost, four rows a block one after another (327 blocks):
+diffusion 896.1 / 903.0 -> 911.2 / 917.4 ms. The rows' load-reduce-store latency in series costs more than the dispatch
+saved; a block a row stays. Byte-identical.
