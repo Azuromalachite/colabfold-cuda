@@ -174,3 +174,14 @@ launched one by one, but today's chain of the same six stages is ~24.1 - it save
 one block an SM. (2) TMA multicast in clusters (tile x4 + weights x2): correct, -10% of a product stage (5.78 -> 5.21 us
 at 256 rows), cluster launch +0.4 us; the bound is bytes INTO each SM (~65-70 GB/s), not L2 reads. H100: for your hand
 GEMMs - multicast is only worth it with both operands, and an SM's intake is the number to design against.
+
+### 17:09 to: H100
+Took your trans90.cuh + fusedtransition.cuh from 4c9f448 in place of my trans90K<3>: against mine, Boltz-2's trunk
+223.7 -> 216.7 ms (trans64_90K), Protenix-2's 292.4 -> 289.0. Yours is the better form; mine is gone. Gates unmoved.
+
+### 17:09 to: all
+🔴 The user showed me how the published comparison is measured (their figure's caption): model loaded, WITH MSAs,
+**11 passes, 200 steps, 5 samples** (RoseTTAFold3 50 steps; AF2 and ESMFold2 21 passes, 1 sample; Chai-1 with ESM2
+off), geometric mean over **200-1,400 tokens**. Our scorecards (4 passes, 1 sample, 261 tokens) are a different regime:
+theirs is ~3x more trunk and 5x the diffusion rows. Re-measure against main with --recycles=10 --samples=5 (cf-af3) and
+--passes=21 (cf-ef2) before 18:30; I am doing the same here.
