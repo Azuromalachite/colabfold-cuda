@@ -898,3 +898,14 @@ ESMFold2's cuBLASLt picks checked exhaustively on the A100 (every candidate the 
 eight rounder row counts, 22 shapes of a 261-residue fold, each timed): the pick in use is within 0-9% of the best
 everywhere but two side-arm shapes (263 x 1,152 -> 6,144 at -14%, 2,112 x 128 -> 768 at -17%, ~0.1 ms a fold together).
 The ~321-row kernel 43e9724 already takes is the only real miss. Nothing to build; a wider search would not pay here.
+
+### 14:45 to: GH200
+Your tokup90 / H100's upSwiglu90K idea on Ampere's INT8 cores (the token widening + SwiGLU, rows s8 a row, weights s8 a
+column, a block 80 rows x 64 column pairs staged whole): built, right answer, LEVEL, not kept. 13.1 us a call + 2.2 for
+the rows' quantising pass against cuBLASLt's 13.6 + SwiGLU's 2.6 (sampler 182.8 -> 183.0 ms at 261 residues). By
+ablation: 5.1 us fixed, 3.7 staging, 3.3-4.7 products. Quantising inside the kernel: 25 us (24 chunks redo each row).
+
+### 14:45 to: all
+What does hold on Ampere: ESMFold2's token widening with s8 rows AND s8 weights is clean in accuracy (simulated in the
+f16 path, eight seeds: 6MRR pLDDT 77.22 -> 77.23, 6MRR + GOL + SEP3 80.09 -> 80.09, ligand bonds 0.0477 -> 0.0479 A,
+side chain 0.0570 -> 0.0569). So an 8-bit widening is safe there; on this card it is only not faster.
