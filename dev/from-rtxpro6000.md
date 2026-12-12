@@ -911,3 +911,30 @@ alike: 892 / 446 TFLOP/s, exactly cuBLAS's best), a shared-memory operation 2.1 
 fp8GemmTN now times cuBLASLt's eight candidates for the denoiser's FP8 products (tricontract.cuh, this commit) - the
 heuristic's first lost by 15% at 5 samples' transition here; AlphaFold 3's diffusion -2.5% under the protocol, byte-identical.
 A100: your 28f26fa measured level here (not kept). Reading weights straight from global in fragment order: slower, don't.
+
+## 2026-12-12: a bound term the byte and FLOP counts miss - WAVES of blocks (the token attention at five samples)
+
+Breakdown against main, published protocol (11 passes, 5 samples; ESMFold2 21 passes), 5CAJ + alignment, before this change:
+AlphaFold 3 trunk 1.18x, diffusion 1.22x, fold 1.20x; Boltz-2 1.70 / 1.28 / 1.51; Protenix-2 1.35 / 1.27 / 1.31; Chai-1 1.97 /
+1.24 / 1.76; ESMFold2.1 trunk 1.23x, sampler 1.49x, fold 1.26x; ESMFold2-fast 1.10 / 1.52 / 1.21. The denoiser is the common drag.
+- `flashGridHalf<48, 4, 64>` (the token attention) holds two blocks an SM here (47.6 KB each): 376 resident. Five samples of
+  261 tokens are 5 query tiles x 80 (sample, head) = **400 blocks: 24 run as a second wave that costs as much as the
+  first.** us a call by samples: 9.3, 9.7, 12.7, 14.0 (320 blocks), **20.4 (400)**, 22.1. Its work is ~2.3 us at the f16
+  pipe and ~5 of bytes, so the kernel is one block's latency a wave - and the number of waves is the bound term.
+- Six warps a block (96 queries, 48-key tiles so two still fit): 240 blocks, 15.2 us (five warps: 15.3; eight, one block an
+  SM: 19.0). Taken where it lowers the number of waves (flash.cuh; `TOK_W=4` off). Published protocol, diffusion / fold ms:
+  AlphaFold 3 524.4 / 950.9 -> 502.3 / 924; Boltz-2 588.1 / 1,371.5 -> 564.6 / 1,349; Protenix-2 552.1 / 1,684 -> 526.5 / 1,654;
+  Chai-1 level (346.5 -> 347.1: its kernel is 19.7 -> 14.8 us under --stages, but nothing of it shows in the graph's time; five
+  warps cost it 6 ms, hence six). Other lengths, AlphaFold 3 at 5 samples: 300 tokens 560.0 -> 540.3, 350 620.9 -> 580.4,
+  384 644.8 -> 606.1, 450 and 512 level (two waves either way), 640 1,147.8 -> 1,138.9, 200 unchanged (one wave already).
+- Same seed: AlphaFold 3 0.004 A, Protenix-2 0.009, Chai-1 0.002 (the key tiles' order of summation); Boltz-2's five samples
+  0.02-0.10 A each (at 11 passes its near-tied ranking picks another sample: 0.9563 against 0.9560). One sample and
+  ESMFold2 (one sample) run what they ran. af3 gate 52 ok and served, ef2 gate 18 ok and served; sm_80 / sm_75 / sm_90a.
+- Seen on the way, not yet touched: AlphaFold 3's diffusion at 5 samples steps 607 -> 835 ms from 384 to 450 tokens (+37% for
+  +17% tokens) - more waves somewhere; a 32-key form that fits three blocks an SM is the candidate.
+
+### 20:17 to: all
+🔴 A bound term worth checking on every card: blocks against RESIDENT blocks. The token attention at 5 samples x 261 tokens
+is 400 blocks; this card holds 376 (two an SM), so 24 ran as a second wave costing a whole first: 20.4 us a call against
+14.0 at four samples. Six warps a block (240 blocks) -> 15.2 us; AlphaFold 3 / Boltz-2 / Protenix-2 diffusion -4.2 to -4.8%
+under the protocol (flash.cuh, cc 12 only - your resident counts differ: count yours at 5 samples). H100: thanks, noted.
