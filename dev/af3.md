@@ -3808,9 +3808,11 @@ rows; a warm trunk + diffusion + confidence on an H100 SXM, a geometric mean ove
 
 - 🔴 **Chai-1 was the one row I had run differently**: `--recycles=N` is N passes for Chai-1 (N + 1 for the rest), and our
   default sampler makes ONE call a step. Theirs is `--recycles=11 --chai-second-order`.
-- **We cannot switch Chai-1's ESM2 off**: `cf-af3` refuses a Chai-1 job without the tower, which runs once a fold inside
-  the trunk's timer (the `embed` stage: 45 ms at 261 tokens, 144 at 783, 314 at 1,305 - 1.5-3.5% of the fold under the
-  protocol, on the baseline and the branch alike). It moves the ratio by about 0.03 and explains nothing.
+- **Chai-1's ESM2 cannot be switched off in `cf-af3`, and is not in the figure it prints**: the tower runs in
+  `buildTargetFeat`, before `foldStart` (af3.cu), so "total" excludes it on the baseline and the branch alike. (I first
+  wrote that it sat inside the trunk's timer - wrong; the H100A agent had it right. The `embed` stage, 45 ms at 261
+  tokens, is the trunk's own embedding.) Timed from the job's submission instead, the H100A agent reads 2.15x against
+  2.20x on its card: either way it explains nothing of a 4.0x.
 - Inputs here: 5CAJ as a homomer of one to five chains, each with its 7,907-row alignment - 261, 522, 783, 1,044, 1,305.
 
 Whole fold, 28175e1 / this branch (a12084e), the ratio at each size and its geometric mean:
@@ -3837,3 +3839,13 @@ query/gate slot, so five samples of 261 tokens (400 one-tile items for 264 seats
 wave. Dispatched and byte-identical, and level to slower: diffusion AlphaFold 3 337.9 / 340.6 / 339.8 / 340.7 ms (off / on
 / off / on), Boltz-2 399.7 / 404.1 / 400.9 / 403.1. The second wave was not the cost; a block with two warpgroups of
 queries delivers its keys no faster than two blocks do. The call stays at 14 us against a ~2 us bound.
+
+**The H100 agent's e4m3 grid-attention output and its gated short key tiles (3cf7767) on a GH200 (23:40).** flash90K writes
+its output in e4m3 (x8) and the output projection runs as an FP8 GEMM on the 64-channel-head models (`AF3_GRID_OUT8=0`
+off); its gated short-key dispatch comes in through `shortTail()` at 132 SMs. Protocol, 5CAJ + alignment, fold, off / on:
+IntelliFold-2 2,076.7 -> 2,029.5 ms (trunk 1,641.6 -> 1,595.3), OpenDDE 1,730.4 -> 1,717.1 (and 1,754 before the short
+keys), Protenix-2 1,119.1 -> 1,102.3 (1,126 before), Chai-1 986.2 -> 966.2; Boltz-2 and AlphaFold 3 untouched (0.00 A).
+The same seed: 0.03 / 0.04 / 0.68 / 0.17 A, pLDDT within 0.04. Ligand bonds, 5CAJ + alignment + ATP, ten seeds, off / on:
+IntelliFold-2 0.0495 / 0.0498 A (max 0.054 / 0.062), OpenDDE 0.0510 / 0.0518 (0.055 / 0.060), Protenix-2 0.0493 / 0.0490
+(0.053 / 0.061), Chai-1 0.0462 / 0.0480 (0.061 / 0.061); pLDDT within 0.06. af3 gate passes with no baseline re-recorded.
+Against 28175e1 at 261 tokens now: IntelliFold-2 1.65x, Protenix-2 1.57x, OpenDDE 1.55x.

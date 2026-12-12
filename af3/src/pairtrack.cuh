@@ -2191,6 +2191,37 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const float* m = MASK_ALL_ONES ? nullptr : mask;
       const bool trOut = tr && !RESIDUAL_UNTRANSPOSED && r0 == 0 && rows == (size_t)n;
       if (PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {
+        static const bool gridOut8 = fp8TriHopper() && !(getenv("AF3_GRID_OUT8") && !atoi(getenv("AF3_GRID_OUT8")));
+        static const float gridOut8Sc = getenv("AF3_GRID_OUT8_SC") ? (float)atof(getenv("AF3_GRID_OUT8_SC")) : 8.f;
+        if (gridOut8 && g256K8 && !m && (D == 32 || D == 64) && (C % 16) == 0 && (Wd % 16) == 0 && prs <= (size_t)INT_MAX) {
+          uint8_t* g8 = scratch<uint8_t>("grid.gathered8", prs * Wd);
+          const size_t ors = trOut ? (size_t)Wd : (size_t)n * Wd;
+          const size_t ops = trOut ? (size_t)n * Wd : (size_t)Wd;
+          if (D == 64) fl90::runGated8<64>(qkvgOut, bias, stride, g8, n, heads, rows, scale, ors, ops, gridOut8Sc);
+          else fl90::runGated8<32>(qkvgOut, bias, stride, g8, n, heads, rows, scale, ors, ops, gridOut8Sc);
+          endG256K8();
+          static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> outW8;
+          static LF_TLS bool outW8Hook = false;
+          if (!outW8Hook) {
+            FORGET_HOOKS.push_back([] {
+              for (auto& kv : outW8) { if (kv.second.first) CK(cudaFreeAsync(kv.second.first, STREAM)); }
+              outW8.clear();
+            });
+            outW8Hook = true;
+          }
+          const half* wo = Wh(pre + ".outputProjection");
+          auto& w8 = outW8[wo];
+          if (!w8.first) {
+            const size_t e = (size_t)Wd * C;
+            const float mx = tri90::absMaxH(wo, e);
+            w8.second = mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+            w8.first = poolAllocT<uint8_t>(e);
+            glu90::packW2e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wo, w8.first, w8.second, Wd, C);
+          }
+          fp8GemmTN(C, (int)prs, Wd, 1.f / (gridOut8Sc * w8.second), w8.first, Wd, 0, g8, Wd, 0,
+                    pairRow(into(pair), r0 * n, C), C, 0, 1, CUDA_R_16BF, 1.f);
+          continue;
+        }
         using B16 = __nv_bfloat16;
         B16* g16 = scratch<B16>("grid.gathered", prs * Wd);
         if (flashGrid2RDirect<B16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut)) {
