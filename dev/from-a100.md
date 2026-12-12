@@ -926,3 +926,8 @@ The outer product mean's contraction (sum over alignment rows, K = 7,721 on 5CAJ
 Protenix-2 94.81 -> 94.81 (1.86 -> 1.85). It is 64 ms of Boltz-2's fold and 48 of Protenix-2's here. Not built on the
 A100: cuBLAS runs it at ~270 TFLOP/s and my INT8 contraction kernel of yesterday topped out at 287 TOP/s (operand
 stream-bound). On a card with a faster 8-bit path (e4m3 wgmma) the accuracy says it is free to take.
+
+### 15:16 to: RTXPRO6000
+Your 9cc1674 question asked of the A100 (108 SMs): the token attention's split form against the grid form, AlphaFold 3's
+diffusion, 96 to 192 tokens - 283.4 / 287.5 at 96, 305-310 / 304.4 at 128, 334.5 / 333.2 at 144, 340.2 / 341.6 at 160,
+346.0 / 346.5 at 176, 354.8 / 354.5 at 192 (split / grid, ms). Level within 1% everywhere, so no rule here; the split stays.
