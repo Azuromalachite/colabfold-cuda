@@ -1,0 +1,281 @@
+// upswiglu90.cuh - fused Hopper (sm_90a) FP8 e4m3 SwiGLU up-projection:
+//   out8[T, Hd] = e4m3(silu(x8 @ W_gate^T * scIn) * (x8 @ W_val^T * scIn) * scOut)
+// Shared by ESMFold2 (ef2/src/diffusion.cuh) and AlphaFold 3 family (af3/src/diffusion.cuh).
+// Replaces cuBLASLt fp8GemmTN(x8, W_up -> f16[T, 2*Hd]) + swigluRowsH8K(f16 -> e4m3[T, Hd]),
+// eliminating the [T, 2*Hd] f16 intermediate and keeping silu(gate)*val in FP32 before quantizing to e4m3.
+// Single BN=64-interleaved weight layout ([tile][32 gate, 32 val][K] e4m3) serves both BN=64 (T<=448) and BN=128 (T>448).
+#pragma once
+
+namespace upsw90 {
+
+struct Params {
+  CUtensorMap tmX;   // [T][K] e4m3, box {128, 64*NW}
+  CUtensorMap tmW;   // [2*Hd][K] e4m3 (64-row tiles of [32 gate, 32 val]), box {128, BN}
+  uint8_t* out8;     // [T][Hd] e4m3
+  int T, Hd, K;
+  float scIn, scOut;
+};
+
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+__device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+__device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t c) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(smem_u32(b)), "r"(c) : "memory");
+}
+__device__ __forceinline__ void fence_barrier_init() {
+  asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+}
+__device__ __forceinline__ void mbar_expect(uint64_t* b, uint32_t bytes) {
+  asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.expect_tx.shared::cta.b64 st, [%0], %1;\n}\n"
+               :: "r"(smem_u32(b)), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t phase) {
+  uint32_t ok = 0;
+  while (!ok)
+    asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n selp.u32 %0, 1, 0, p;\n}\n"
+                 : "=r"(ok) : "r"(smem_u32(b)), "r"(phase) : "memory");
+}
+__device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1) {
+  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4}], [%2];\n"
+               :: "r"(smem_u32(dst)), "l"(m), "r"(smem_u32(bar)), "r"(c0), "r"(c1) : "memory");
+}
+__device__ __forceinline__ uint64_t desc_sw128(uint32_t a) {
+  return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)1 << 62);
+}
+__device__ __forceinline__ void wgmma_fence()  { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
+__device__ __forceinline__ void wgmma_commit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
+__device__ __forceinline__ void wgmma_wait0()  { asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory"); }
+__device__ __forceinline__ void wgmma_wait1()  { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
+__device__ __forceinline__ float tanhf_(float x) { float y; asm("tanh.approx.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
+__device__ __forceinline__ float silu_(float g)  { return g * fmaf(0.5f, tanhf_(0.5f * g), 0.5f); }
+__device__ __forceinline__ uint16_t pack_e4m3x2(float a, float b) {
+  uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(b), "f"(a)); return r;
+}
+
+template <int SD>
+__device__ __forceinline__ void wgmma_ss_n64k32_e4m3(float (&d)[32], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, %34, 1, 1;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31])
+    : "l"(da), "l"(db), "n"(SD));
+}
+template <int SD>
+__device__ __forceinline__ void wgmma_ss_n128k32_e4m3(float (&d)[64], uint64_t da, uint64_t db) {
+  asm volatile(
+    "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+    "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+    "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63}, %64, %65, %66, 1, 1;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),
+      "+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),
+      "+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),
+      "+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),
+      "+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63])
+    : "l"(da), "l"(db), "n"(SD));
+}
+__device__ __forceinline__ uint2 xpose4x4_u16(uint32_t lo, uint32_t hi, int tig, uint32_t mask) {
+  uint32_t send2 = (tig & 2) ? lo : hi;
+  uint32_t recv2 = __shfl_xor_sync(mask, send2, 2);
+  uint32_t a0 = (tig & 2) ? recv2 : lo;
+  uint32_t a1 = (tig & 2) ? hi    : recv2;
+  uint32_t s0 = (tig & 1) ? (a0 & 0xffffu) : (a0 >> 16);
+  uint32_t s1 = (tig & 1) ? (a1 & 0xffffu) : (a1 >> 16);
+  uint32_t r0 = __shfl_xor_sync(mask, s0, 1);
+  uint32_t r1 = __shfl_xor_sync(mask, s1, 1);
+  uint32_t k0 = (tig & 1) ? (a0 >> 16) : (a0 & 0xffffu);
+  uint32_t k1 = (tig & 1) ? (a1 >> 16) : (a1 & 0xffffu);
+  return make_uint2((tig & 1) ? (r0 | (k0 << 16)) : (k0 | (r0 << 16)),
+                    (tig & 1) ? (r1 | (k1 << 16)) : (k1 | (r1 << 16)));
+}
+#endif
+
+template <int NW, int BN, int ST, int CTA_SM>
+__global__ void __launch_bounds__(128 * NW, CTA_SM)
+upSwiglu90K(const __grid_constant__ Params p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BM = 64 * NW, BK = 128, HALF = BN / 2;
+  constexpr int AB = BM * BK, BB = BN * BK, SB = AB + BB;
+  extern __shared__ __align__(128) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sm + ST * AB;
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
+
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int g = lane >> 2, tig = lane & 3;
+  const uint32_t gmask = 0xfu << (g * 4);
+  const int nch = p.K >> 7;
+  const int mTiles = (p.T + BM - 1) / BM;
+  const int mt = blockIdx.x % mTiles;
+  const int nt = blockIdx.x / mTiles;
+  const int m0 = mt * BM, n0 = nt * BN;
+
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
+    fence_barrier_init();
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < nch) {
+        mbar_expect(bars + s, SB);
+        tma_load_2d(sA + s * AB, &p.tmX, bars + s, s * BK, m0);
+        tma_load_2d(sB + s * BB, &p.tmW, bars + s, s * BK, n0);
+      }
+    }
+  }
+  __syncthreads();
+
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK);
+  const uint32_t sB_u = smem_u32(sB);
+  float acc[BN / 2];
+
+  // ch = 0 (SD = 0)
+  {
+    mbar_wait(bars + 0, 0);
+    const uint32_t a0 = sA_u, b0 = sB_u;
+    wgmma_fence();
+    if constexpr (BN == 128) {
+      wgmma_ss_n128k32_e4m3<0>(acc, desc_sw128(a0),      desc_sw128(b0));
+      wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+      wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+      wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    } else {
+      wgmma_ss_n64k32_e4m3<0>(acc, desc_sw128(a0),      desc_sw128(b0));
+      wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+      wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+      wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    }
+    wgmma_commit();
+  }
+  for (int ch = 1; ch < nch; ++ch) {
+    const int cur = ch % ST, prev = (ch - 1) % ST;
+    mbar_wait(bars + cur, (ch / ST) & 1);
+    const uint32_t a0 = sA_u + (uint32_t)(cur * AB);
+    const uint32_t b0 = sB_u + (uint32_t)(cur * BB);
+    wgmma_fence();
+    if constexpr (BN == 128) {
+      wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0),      desc_sw128(b0));
+      wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+      wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+      wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    } else {
+      wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0),      desc_sw128(b0));
+      wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+      wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+      wgmma_ss_n64k32_e4m3<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+    }
+    wgmma_commit();
+    int nxtCh = ch - 1 + ST;
+    if (nxtCh < nch) {
+      wgmma_wait1();
+      __syncthreads();
+      if (tid == 0) {
+        mbar_expect(bars + prev, SB);
+        tma_load_2d(sA + prev * AB, &p.tmX, bars + prev, nxtCh * BK, m0);
+        tma_load_2d(sB + prev * BB, &p.tmW, bars + prev, nxtCh * BK, n0);
+      }
+    }
+  }
+  wgmma_wait0();
+
+  const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+  const int c0 = nt * HALF;
+  const float si = p.scIn, so = p.scOut * si;
+  constexpr int NG32 = HALF / 32;
+#pragma unroll
+  for (int gg = 0; gg < NG32; ++gg) {
+    const int b = gg * 32, v = b + 16;
+    if (r0 < p.T) {
+      uint16_t p0 = pack_e4m3x2(silu_(acc[b+0]*si)*acc[v+0]*so,   silu_(acc[b+1]*si)*acc[v+1]*so);
+      uint16_t p1 = pack_e4m3x2(silu_(acc[b+4]*si)*acc[v+4]*so,   silu_(acc[b+5]*si)*acc[v+5]*so);
+      uint16_t p2 = pack_e4m3x2(silu_(acc[b+8]*si)*acc[v+8]*so,   silu_(acc[b+9]*si)*acc[v+9]*so);
+      uint16_t p3 = pack_e4m3x2(silu_(acc[b+12]*si)*acc[v+12]*so, silu_(acc[b+13]*si)*acc[v+13]*so);
+      uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, gmask);
+      *reinterpret_cast<uint2*>(p.out8 + (size_t)r0 * p.Hd + c0 + gg * 32 + tig * 8) = out;
+    }
+    if (r1 < p.T) {
+      uint16_t p0 = pack_e4m3x2(silu_(acc[b+2]*si)*acc[v+2]*so,   silu_(acc[b+3]*si)*acc[v+3]*so);
+      uint16_t p1 = pack_e4m3x2(silu_(acc[b+6]*si)*acc[v+6]*so,   silu_(acc[b+7]*si)*acc[v+7]*so);
+      uint16_t p2 = pack_e4m3x2(silu_(acc[b+10]*si)*acc[v+10]*so, silu_(acc[b+11]*si)*acc[v+11]*so);
+      uint16_t p3 = pack_e4m3x2(silu_(acc[b+14]*si)*acc[v+14]*so, silu_(acc[b+15]*si)*acc[v+15]*so);
+      uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, gmask);
+      *reinterpret_cast<uint2*>(p.out8 + (size_t)r1 * p.Hd + c0 + gg * 32 + tig * 8) = out;
+    }
+  }
+#endif
+}
+
+// Transpose + quantize [K][2*Hd] half -> [2*Hd][K] e4m3 interleaved in 64-row blocks ([32 gate, 32 val])
+__global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd) {
+  const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t tot = (size_t)2 * Hd * K;
+  if (e >= tot) return;
+  const int row = (int)(e / (size_t)K);
+  const int k   = (int)(e - (size_t)row * K);
+  const int t = row >> 6, sub = row & 63;
+  const int col = (sub < 32) ? (t * 32 + sub) : (Hd + t * 32 + (sub - 32));
+  const __nv_fp8_e4m3 v(__half2float(w[(size_t)k * (2 * Hd) + col]) * sc);
+  dst[e] = *reinterpret_cast<const uint8_t*>(&v);
+}
+
+inline bool use(int T, int K, int Hd) {
+  static const bool on = fp8TriHopper() && !(getenv("LF_UPSW90") && !atoi(getenv("LF_UPSW90")));
+  return on && T >= 64 && K >= 128 && (K & 127) == 0 && Hd >= 64 && (Hd & 63) == 0;
+}
+
+inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd) {
+  static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
+  auto& w8 = cache[w];
+  if (!w8.first) {
+    const size_t tot = (size_t)2 * Hd * K;
+    const float mx = tri90::absMaxH(w, tot);
+    w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+    w8.first = wpool<uint8_t>(tot);
+    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, w8.first, w8.second, K, Hd);
+  }
+  return w8;
+}
+
+inline void makeMap2D128(CUtensorMap* m, const void* ptr, int rows, int cols, int boxR, int boxC) {
+  cuuint64_t dims[2] = { (cuuint64_t)cols, (cuuint64_t)rows };
+  cuuint64_t strides[1] = { (cuuint64_t)cols };
+  cuuint32_t box[2] = { (cuuint32_t)boxC, (cuuint32_t)boxR };
+  cuuint32_t elem[2] = { 1, 1 };
+  CUresult r = tc5a::encoder()(m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(ptr), dims, strides, box, elem,
+        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (r != CUDA_SUCCESS) { fprintf(stderr, "upsw90: cuTensorMapEncodeTiled err %d\n", (int)r); lfExit(1); }
+}
+
+template <int NW, int BN, int ST, int CTA_SM>
+inline void launch(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut) {
+  constexpr int BM = 64 * NW, BK = 128, HALF = BN / 2;
+  constexpr int smem = ST * (BM * BK + BN * BK) + ST * 8 + 128;
+  static bool attrSet = false;
+  if (!attrSet) {
+    CK(cudaFuncSetAttribute(upSwiglu90K<NW, BN, ST, CTA_SM>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    attrSet = true;
+  }
+  Params p{};
+  makeMap2D128(&p.tmX, x8, T, K, BM, BK);
+  makeMap2D128(&p.tmW, w8, 2 * Hd, K, BN, BK);
+  p.out8 = out8; p.T = T; p.Hd = Hd; p.K = K; p.scIn = scIn; p.scOut = scOut;
+  const unsigned grid = (unsigned)(((T + BM - 1) / BM) * (Hd / HALF));
+  upSwiglu90K<NW, BN, ST, CTA_SM><<<grid, 128 * NW, smem, STREAM>>>(p);
+}
+
+inline void run(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut) {
+  if (T <= 448) launch<1, 64, 3, 4>(x8, w8, out8, T, K, Hd, scIn, scOut);
+  else          launch<2, 128, 3, 2>(x8, w8, out8, T, K, Hd, scIn, scOut);
+}
+
+} // namespace upsw90
