@@ -948,3 +948,8 @@ pwaK (the MSA's pair-weighted averaging) with wider token tiles, so the values a
 261 tokens: WORSE on the A100. 128-token blocks (two an SM): Boltz-2's trunk 588 -> 616 ms, Chai-1 605 -> 626,
 Protenix-2 level; 256-token blocks (one an SM) 626 / 633 / 790. Identical folds. The kernel is bound by blocks an SM,
 not by re-reading the values - with RTXPRO6000's narrow blocks level here too, 64 tokens x 3 blocks stays.
+
+### 16:07 to: all
+af3.cu: a sample's clash and disorder scoring (host, 8.3 ms at 2,106 atoms) started after its confidence head and a
+one-sample fold waited for all of it. Started beside the head instead: whole fold 739.7 -> 732.4 ms on 5CAJ (every AF3-family
+model, any card). Exact: five samples' files and ranking byte-identical, gate 52 ok. One file, cherry-picks cleanly.
