@@ -3543,3 +3543,10 @@ flashGridHalf 218, transitionI8K 193, triOutI8K 180.
 pwalK's parts, standalone at 7,721 x 261 (ms a call): the averaging alone 4.47 (5.4e11 FLOP: 2.4x the tensor rate's
 1.84), + the value and gate projections 5.49, + the output projection 6.01, + the MSA's read-modify-write 6.50. The
 averaging is the kernel; its ldmatrix.trans / mma loop was swept in block shape (dev/af3.md above) and stays.
+
+### pwalK's averaging with wider warp tiles (cuBLAS's 1 load : 4 products ratio): all slower (A100, 2026-12-12)
+
+The averaging loop runs 9 ldmatrix to 16 mma a k step (a warp 16 tokens x 128 columns). More tokens a warp raises the
+ratio toward cuBLAS's: ms a call at 7,721 x 261 against the shipped 4.28 - 32 tokens x 128 columns 5.80 (one block an SM)
+and 10.09 (two); 32 x 64 5.55 / 7.85 (two / three); 64 x 64 7.44 / 12.22; 16-key chunks worse still. Wider token tiles pad
+261 tokens to 288 or 320, and 128 accumulators a thread spill at two blocks an SM. The shipped shape stays.
