@@ -3340,3 +3340,18 @@ Accuracy: Boltz-2 on 5CAJ is seed-sensitive whatever is changed - the FP8 wideni
 f16 one over five seeds - and the fused form is 0.06-0.60 A from the FP8 library path over eight, pLDDT 95.18 / 95.14 in the
 mean. Ligand bonds over twelve seeds of 6MRR + GOL + SEP3: mean 0.0907 -> 0.0827 A (two outlying seeds, one of which it
 loses), median 0.0780 -> 0.0800, pLDDT 91.39 -> 91.35. af3 and ef2 gates unmoved; sm_80 compiles.
+
+## The scorecard on the real case, 15:05 on 2026-12-12 (GH200; 5CAJ at 261 tokens with its 7,907-row alignment, warm)
+
+main's figures are the 12:58 table's (the same main build). Since 12:58: the fused FP8 widening + SwiGLU (the H100 agent's
+upSwiglu90K, its three-part form for Boltz-2, the Chai-1 block's e4m3 second output), the H100 agent's e4m3 MSA averaging
+and portable sampler fusions.
+
+| model | main: fold (ms) | 12:58 | now: trunk / diffusion / fold | against main |
+|---|---|---|---|---|
+| AlphaFold 3 | 430.3 | 347.6 | 126.1 / 199.5 / 337.6 | 1.27x |
+| Boltz-2 | 652.6 | 516.9 | 233.0 / 230.2 / 477.4 | 1.37x |
+| Protenix-2 | 734.6 | 557.0 | 310.4 / 215.7 / 540.1 | 1.36x |
+| Chai-1 | 706.2 | 403.4 | 228.4 / 131.7 / 375.5 | 1.88x |
+| ESMFold2 (ef2-fast, sequence alone) | 233.5 | 152.4 | 144.8 | 1.61x |
+| ESMFold2 (ef2.1 with the alignment) | 393.6 | 267.4 | 261.5 | 1.51x |
