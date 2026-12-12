@@ -219,6 +219,9 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
     if (C == tri90::CZ && tri90::use(L) && !fp8Tensor()) { Lp = (L + 15) / 16 * 16; plane = (size_t)Lp * Lp; }
   }
+  // (and on an Ampere card from 640 tokens, the INT8 path's: its contraction is cuBLAS's bf16 kernel, 6-16% slower on an odd
+  // multiple of 8 than on the next multiple of 16 - af3/src/pairtrack.cuh's rule and measurements)
+  if (ccMajor() == 8 && L >= 640) { Lp = (L + 15) / 16 * 16; plane = (size_t)Lp * Lp; }
   // (the Hopper path on a bf16 pair computes the output gate in its output kernel: no t2)
   const bool hopGated = std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16> && C == tri90::CZ && tri90::use(L) && PAIR16 && !fp8Tensor();
   half* t2 = hopGated ? nullptr : scratch<half>("ftri.t2", plane * C);

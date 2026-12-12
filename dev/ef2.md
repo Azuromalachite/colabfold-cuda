@@ -1143,3 +1143,11 @@ confidence: 255 residues 2,988.0 -> 2,200.7 ms (1.36x), the 510-residue dimer 10
 `p sigmoid(q) m` as `p fma(tanh(q / 2), m / 2, m / 2)`, one multiply fewer an element. ESMFold2.1's trunk, 21 passes,
 three times each: 1,999.0 / 2,010.6 / 2,019.7 -> 2,004.0 / 2,015.3 / 2,017.1 ms; the kernel's share unchanged (24.7 ->
 24.6%). The epilogue here is not what the kernel waits on (its split: dev/ef2.md, "ESMFold2 as a 510-residue dimer").
+
+### The triangle planes padded to 16 tokens from 640 residues on Ampere (A100, 2026-12-12): the trunk -1.5 to -2%
+
+af3/src/pairtrack.cuh's rule (dev/af3.md, "The triangle planes padded to a multiple of 16"): cuBLAS's batched bf16
+contraction is 6-16% slower on a width that is an odd multiple of 8. The Hopper path already pads to 16; the Ampere
+INT8 path now does from 640 residues. ESMFold2-fast, 4 passes: trunk 821.5 -> 818.3 ms at 645 residues, 1,679.2 ->
+1,645.5 at 901 (pLDDT and pTM to the printed digit). ESMFold2.1, 21 passes: 13,977.5 -> 13,765.0 ms at 773 (-1.5%),
+19,323.0 -> 18,954.1 at 901 (-1.9%). ef2 gate ok and served (its cases are under 640: unmoved).
