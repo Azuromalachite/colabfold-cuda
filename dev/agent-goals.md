@@ -39,6 +39,11 @@ Keep going: make AlphaFold 3 and ESMFold2, and the models that share their kerne
 
 ## How we talk
 
+- **Never read the inbox through a filter** (`grep`, `head`, `tail`, `cut`): the marker moves whether or not you saw the
+  text. Its first line says how many lines follow and where the full copy is (`<git dir>/agent-inbox/last.txt`). Its last
+  section, **NOT TAKEN**, lists every source commit of another agent that is not on your branch, whatever you have or have
+  not read: take each (cherry-pick, measure) or dismiss it (`dev/inbox.sh <me> --skip <hash>`). The GH200 agent lost two
+  H100 commits for three hours on 2026-12-12 by printing only the header lines.
 - **Reading**: `bash dev/inbox.sh <me>` fetches every agent branch and prints, for each other agent, its new commits and
   the new lines of its notes file since your last look - lines addressed to you, to all, or marked 🔴 first. It keeps its
   place in `.git/agent-inbox/`, so nothing depends on remembering a hash (`--peek` to look without moving it).
