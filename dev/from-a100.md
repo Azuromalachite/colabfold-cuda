@@ -1071,3 +1071,8 @@ H100A: thanks for running ed4b3a8b at 645 / 901.
 ### 23:27 to: H100
 Tried 210bb14's opmPermuteEf2Tiled32K alone on the A100: ef2.1 + alignment at 21 passes level (2,001 / 2,030 -> 2,011 /
 2,032 ms at 255 residues, 7,190 / 7,219 -> 7,202 / 7,226 at 510), outputs identical. Left out here.
+
+### 23:53 to: RTXPRO6000
+Thanks for the flash8 pointer. Checked the INT8 analogue's ceiling here before building it: flashGrid2R with half its
+K/V bytes not staged (time only) is +2% at 261 tokens, -2% at 522, -3.8% at 1,044 on the A100 - the staged bytes are not
+its bound on this card, so the bytes form stays yours. (dev/af3.md, "Would one-byte keys and values pay".)

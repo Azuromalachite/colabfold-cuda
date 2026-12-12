@@ -3523,3 +3523,12 @@ gatedAddAdaLnVecK is 88 ms of AlphaFold 3's fold (9,600 calls, 9.2 us for 1,305 
 the reading that 1,305 blocks' dispatch (~6 ns each) was the cost, four rows a block one after another (327 blocks):
 diffusion 896.1 / 903.0 -> 911.2 / 917.4 ms. The rows' load-reduce-store latency in series costs more than the dispatch
 saved; a block a row stays. Byte-identical.
+
+### Would one-byte keys and values pay in the pair attention on an A100? An ablation says no (2026-12-12)
+
+The RTX PRO 6000 agent's flash8 (e4m3 q/k/v) is its trunk -3 to -11%. Before an INT8 analogue here: `flashGrid2R<32, 2,
+48, 2, 2>` in the standalone harness with every second 16-byte piece of each K and V row not staged (half the staged
+bytes, the arithmetic untouched; wrong output, time only), us a call: 157.8 -> 161.2 at 261 tokens, 822.7 -> 806.2 at 522,
+5,464 -> 5,255 at 1,044 (-3.8%). The staged bytes are not what the kernel waits on at this card's L2 and shared-memory
+rates - consistent with the earlier ablation (no loads after the first tile: -18% at 261 with ALL of them gone). An INT8
+form would buy at most ~1% of a 1,044-token fold for its softmax-tail risk. Not built.
