@@ -1084,7 +1084,7 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   p.dst = reinterpret_cast<const __nv_bfloat16*>(dst);
   p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, dst ? dst : pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, 16, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gi = TRI90_F(Tn + "leftNormInputScale"); p.bi = TRI90_F(Tn + "leftNormInputOffset"); p.go = TRI90_F(Tn + "centerNormScale"); p.bo = TRI90_F(Tn + "centerNormOffset");
-  p.pair = pair; p.nr = (int)gd.nr; p.nc = (int)gd.nc; p.tiles_j = (int)((gd.pc + BJ - 1) / BJ); p.num_tiles = (int)((gd.pr + BI - 1) / BI) * p.tiles_j; p.eps = 1e-5f;
+  p.pair = pair; p.nr = (int)gd.nr; p.nc = (int)gd.nc; p.tiles_j = (int)((gd.nc + BJ - 1) / BJ); p.num_tiles = (int)((gd.nr + BI - 1) / BI) * p.tiles_j; p.eps = 1e-5f;
   const unsigned grid = (unsigned)std::min(p.num_tiles, smCount());
   if (e8) {
     p.tm_w8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w8, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ, (uint64_t)2 * CZ * CZ}, {128, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1540,7 +1540,7 @@ inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   const int sms = smCount();
   const int f_waves = (f_tiles + sms - 1) / sms, t_waves = (t_tiles + sms - 1) / sms;
   const int rem = L & 63;
-  const bool useTail = (L >= 384 && rem > 0 && rem <= 24 && f_waves > t_waves);
+  const bool useTail = (L >= 256 && rem > 0 && rem <= 24 && f_waves > t_waves);
   if (!useTail && (long long)f_tiles * 100 > (long long)t_tiles * 109 && f_waves > t_waves) return false;
   const TriOutW& ow = getTriOutW(TriN, true);
   const TransW& tw = getTransW(TransN, TI, true);
