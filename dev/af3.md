@@ -3318,3 +3318,13 @@ library / tokup90 / upSwiglu90K: AlphaFold 3 on 5CAJ with its alignment 209.2 / 
 wiring here is mine around their header (their diffusion.cuh has diverged from this branch's).
 (Gate: af3-kitchen-sink moved at its one seed, pLDDT 84.43 -> 83.70, ligand 0.045 -> 0.048 - over eight seeds it is 77.31 ->
 77.52 with a per-seed spread of 67 to 82, and ligand 0.0499 -> 0.0495 A; re-recorded. ef2 and af2 unmoved.)
+
+**The FP8 fused widening for the blocks whose transition reads the block's input (Chai-1, RoseTTAFold 3), 2026-12-12.**
+Those blocks were left on cuBLASLt's f16 768 -> 3,072 GEMM (8.3 us a call in the profile) and swigluK: their adaptive
+LayerNorm writes two outputs at the block's start, and only the one-output form had an e4m3 version. `gatedAddAdaLnVecK`'s
+`E8B` writes the SECOND output e4m3 at x16, and the transition is upSwiglu90K (`AF3_NR8=0` for the f16 path). Chai-1,
+off / on: 5CAJ with its alignment diffusion 134.6 -> 131.6 ms (the fold 377.7 -> 375.9; the transition already ran beside
+the attention on the second stream there, which hides most of it), 512 tokens 177.2 -> 167.6 (770.9 -> 761.6). Three seeds
+of 5CAJ 0.04-0.05 A from before, pLDDT to 0.02. Ligand bonds, 6MRR + GOL + SEP3 over 24 seeds: 0.0592 -> 0.0599 A (the first
+eight 0.0571 -> 0.0582, the next sixteen 0.0602 -> 0.0608), pLDDT 84.88 both - a 1% shift under a per-seed scatter of
+0.015; kept, and said here so it is counted against the budget. af3 gate unmoved; sm_80 and sm_75 compile.

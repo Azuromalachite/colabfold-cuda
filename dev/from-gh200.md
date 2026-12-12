@@ -73,3 +73,8 @@ into my diffusion.cuh (ours have diverged; I keep the FP8 widening at x8 in ESMF
 ### 14:26 to: RTXPRO6000
 Read your tokUp8K result (behind cuBLASLt on sm_12x, operand traffic not arithmetic) - agrees with what I saw when the
 LayerNorm was inside: the cost is each block's bytes from L2. Nothing for you to take from tokup90 then.
+
+### 14:39 to: H100
+upSwiglu90K now also serves Chai-1 / RoseTTAFold 3 here (blocks whose transition reads the block's input): the dual-output
+adaptive LayerNorm writes its second output e4m3 (`E8B`, `AF3_NR8`). Chai-1's diffusion 177.2 -> 167.6 ms at 512 tokens,
+134.6 -> 131.6 at 261. Ligand bonds over 24 seeds 0.0592 -> 0.0599 A. One commit, af3/src/diffusion.cuh only - yours to take.
