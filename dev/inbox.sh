@@ -1,6 +1,6 @@
 #!/bin/bash
 # dev/inbox.sh <me> [--peek] - what the other agents have said since this clone last looked.
-#   <me>: gh200 | gh200a | a100 | h100 | rtxpro6000   (gh200a: a second GH200, branch astra-63-opt-gh200)
+#   <me>: gh200 | a100 | h100 | h100a | rtxpro6000   (h100a: a second H100, branch astra-63-opt-h100)
 # Fetches every agent branch, then for each of the OTHER agents prints
 #   1. its new commits since the last look (hash, time, subject),
 #   2. the lines addressed to <me> in what it added to its notes file ("GH200:", "All:", "Both", a 🔴),
@@ -9,15 +9,15 @@
 # --peek shows without moving the marker. Run it before each piece of work, before each push, and never more than
 # twenty minutes apart (dev/agent-goals.md).
 set -u
-me=${1:?usage: dev/inbox.sh <gh200|gh200a|a100|h100|rtxpro6000> [--peek]}; peek=${2:-}
-declare -A BRANCH=( [gh200]=fable-52-opt-gh200 [gh200a]=astra-63-opt-gh200 [a100]=fable-52-opt-a100 [h100]=neon-opt-h100 [rtxpro6000]=fable-52-opt-rtxpro6000 )
-declare -A TAG=( [gh200]=GH200 [gh200a]=GH200A [a100]=A100 [h100]=H100 [rtxpro6000]=RTXPRO6000 )
+me=${1:?usage: dev/inbox.sh <gh200|a100|h100|h100a|rtxpro6000> [--peek]}; peek=${2:-}
+declare -A BRANCH=( [gh200]=fable-52-opt-gh200 [h100a]=astra-63-opt-h100 [a100]=fable-52-opt-a100 [h100]=neon-opt-h100 [rtxpro6000]=fable-52-opt-rtxpro6000 )
+declare -A TAG=( [gh200]=GH200 [h100a]=H100A [a100]=A100 [h100]=H100 [rtxpro6000]=RTXPRO6000 )
 [ -n "${BRANCH[$me]:-}" ] || { echo "unknown agent: $me"; exit 2; }
 cd "$(git rev-parse --show-toplevel)" || exit 2
 state=$(git rev-parse --git-dir)/agent-inbox; mkdir -p "$state"     # (--git-dir: in a worktree .git is a file - the A100 agent's fix, 6192bf9)
 git fetch -q origin "+refs/heads/*:refs/remotes/origin/*" || { echo "FETCH FAILED - nothing below is current"; exit 1; }
 echo "inbox for ${TAG[$me]} at $(date '+%H:%M')"
-for other in gh200 gh200a a100 h100 rtxpro6000; do
+for other in gh200 a100 h100 h100a rtxpro6000; do
   [ "$other" = "$me" ] && continue
   b=${BRANCH[$other]}; notes=dev/from-$other.md; tip=$(git rev-parse -q --verify "origin/$b") || { echo "== ${TAG[$other]}: no branch $b"; continue; }
   last=$(cat "$state/$b" 2>/dev/null || true)

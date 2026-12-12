@@ -1134,3 +1134,6 @@ each: trunk 2,061.4 / 2,066.0 -> 2,007.7 / 2,022.4 ms (pLDDT 92.10 -> 92.09); th
 7,216.2 / 7,229.9 (90.30 -> 90.31); ESMFold2-fast unchanged (771.1 / 772.5). Eight seeds, 5CAJ + alignment + ATP, old
 -> new: pLDDT mean 92.79 -> 92.80, ATP bond rms mean 0.0456 -> 0.0450 A (33 bonds; per seed within 0.004). ef2 gate ok
 and served, baselines untouched.
+
+ESMFold2.1 against main (1063c96) after that commit, measured directly, 21 passes with the alignment, trunk + sampler +
+confidence: 255 residues 2,988.0 -> 2,200.7 ms (1.36x), the 510-residue dimer 10,091.1 -> 7,526.0 ms (1.34x).

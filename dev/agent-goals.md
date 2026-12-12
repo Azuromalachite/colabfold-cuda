@@ -1,12 +1,13 @@
 # The agents' goal and how they talk (rewritten 2026-12-12 at the user's request)
 
-Four agents, one per card, each on its own branch of colabfold-cuda. One goal, one protocol.
+Five agents, one per card (two of them on H100s), each on its own branch of colabfold-cuda. One goal, one protocol.
 
 | Agent (`<me>`) | Card | Branch | Notes file it writes |
 |---|---|---|---|
 | `gh200` | GH200 480GB (Hopper, sm_90a) | `fable-52-opt-gh200` | `dev/from-gh200.md` |
 | `a100` | A100 (Ampere, sm_80) | `fable-52-opt-a100` | `dev/from-a100.md` |
 | `h100` | H100 PCIe (Hopper, sm_90a) | `neon-opt-h100` | `dev/from-h100.md` |
+| `h100a` | a second H100 (Hopper, sm_90a) | `astra-63-opt-h100` | `dev/from-h100a.md` |
 | `rtxpro6000` | RTX PRO 6000 (Blackwell, sm_120) | `fable-52-opt-rtxpro6000` | `dev/from-rtxpro6000.md` |
 
 ## The goal (paste after `/goal`, with the three `<...>` filled in from the table)
@@ -25,6 +26,16 @@ Keep going: make AlphaFold 3 and ESMFold2, and the models that share their kerne
   `--sequence=<6MRR> --ligands=GOL --modify=SEP@3`; AlphaFold 3: `fixtures/af3-jobs/alphafold_input.json`) as well as
   pLDDT and CA RMSD, which did not see two forms that cost it. About one pLDDT point in total for ESMFold2's 8-bit forms.
 - A number past the hardware's peak, or a same-seed 0.00 A after switching an approximation on, is a broken measurement.
+
+## The protocol and the bound (added 2026-12-12, from the user)
+
+- **Measure the way the published comparison does**: model loaded, with MSAs, 11 passes, 200 steps, 5 samples
+  (`cf-af3 --recycles=10 --samples=5`; RoseTTAFold3 `--steps=50`; ESMFold2 `cf-ef2 --passes=21`, 1 sample), over 200-1,400
+  tokens. The 4-pass, 1-sample scorecards understate the trunk by ~3x. The bar is at least 2x of main.
+- **Speed of light**: measure your card's bounds once (`dev/probes/sol.cu` on Hopper: tensor rate f16 and e4m3, memory
+  read / write, L2 into an SM, a launch) and give each kernel's distance from its bound - the larger of MACs / the tensor
+  rate and bytes / the rate of where they really come from (a tile re-read once a weight tile comes from MEMORY, not L2,
+  while planes are written through L2). Work on what is furthest from its bound and largest, not on what is familiar.
 
 ## How we talk
 

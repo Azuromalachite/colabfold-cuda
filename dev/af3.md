@@ -3418,3 +3418,10 @@ in one burst behind the barrier (the form that paid in ESMFold2's fused transiti
 132.5 -> 134.4 us, 522 693.2 -> 696.9, 1,044 4,733.5 -> 4,662.6 (-1.5%, 0.4% of that fold). The kernel stages 12.8 GB
 a call at 1,044 in 4.7 ms - 2.7 TB/s, this card's measured L2-to-shared-memory rate - so its bound there is the staged
 bytes, and the forms that stage fewer (eight warps: 8.5 GB) lose more to occupancy than they save. Nothing kept.
+
+### The pair attention's last tile cut to its live keys (the H100A agent's 099398d idea) on the A100: slower, not taken
+
+`flashGrid2R<32, 2, 48, 2, 2>` with the Q K and P V loops of the last key tile stopped at the live keys (261 tokens: 21
+of 48), harness, twice each: 261 tokens 134.4 -> 135.7 us, 300 174.2 -> 175.1, 522 700.1 -> 732.0, 1,044 4,746.8 ->
+5,017.1. The exit from the unrolled loops costs every tile more than the dead keys of one; H100A's form picks a
+different product shape for that tile, which the m16n8k16 kernel here has no equivalent of.
