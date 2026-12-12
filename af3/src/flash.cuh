@@ -1674,12 +1674,14 @@ __global__ void __launch_bounds__(256) fp8VtK(const uint8_t* __restrict__ V8, ui
     *reinterpret_cast<uint4*>(Vt8 + (r * W + hd) * (size_t)NK + k0 + p0) = make_uint4(w[0], w[1], w[2], w[3]);
   }
 }
-template <int WARPS, int BK, int MT, int RR, bool SPEC = false>
-__global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
+// D: a head's width, 32 or 64 (64: Chai-1's - a key's row four 16-byte chunks, two k32 products a key tile, eight dim tiles)
+template <int WARPS, int BK, int MT, int RR, bool SPEC = false, int D = 32, int MINB = 2>
+__global__ void __launch_bounds__(WARPS * RR * 32, MINB) flash8(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
     const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK,
     int heads, size_t rows, float scale, const float* __restrict__ qBias, int sw, int q8 = 0) {   // q8: 1 the queries are e4m3 already, 3 and the gate its sigmoid in bytes (GRID_Q8)
 #if LF_FP8_DEVICE
-  constexpr int D = 32, BQ = 16 * MT * WARPS, NT = WARPS * RR * 32, NTR = WARPS * 32, LDB = BK + 8;
+  static_assert(D == 32 || D == 64, "32- or 64-wide heads");
+  constexpr int BQ = 16 * MT * WARPS, NT = WARPS * RR * 32, NTR = WARPS * 32, LDB = BK + 8;
   constexpr int KROW = D, VROW = BK;                                  // bytes: a key's row, a dim's row of the tile
   constexpr int KT = BK * KROW, VT = D * VROW;                        // a tile's K and V bytes, per grid row
   constexpr size_t STAGE = (size_t)RR * (KT + VT) + (size_t)BQ * LDB * 2;
@@ -1705,7 +1707,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
   auto Vst = [&](int s) { return Kst(s) + KT; };
   auto Bst = [&](int s) { return (half*)(smem + s * STAGE + (size_t)RR * (KT + VT)); };
   // K rows 32 bytes: chunk c (0/1) of row r at c ^ ((r >> 2) & 1); V rows BK bytes: chunk c at c ^ ((r >> 1) & (BK/16 - 1))
-  auto kOff = [](int r, int c) { return r * KROW + ((c ^ ((r >> 2) & 1)) << 4); };
+  auto kOff = [](int r, int c) { return r * KROW + ((c ^ (D == 32 ? (r >> 2) & 1 : (r >> 1) & 3)) << 4); };
   auto vOff = [](int r, int c) { return r * VROW + ((c ^ ((r >> 1) & (BK / 16 - 1))) << 4); };
   const uint8_t* kRow = K8 + (rl * n) * (size_t)W + h * D;              // + key * W
   const uint8_t* vRow = Vt8 + ((rl * heads + h) * (size_t)D) * NK;      // + dim * NK + key
@@ -1713,8 +1715,8 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
   const half* biasHead = bias + (size_t)h * n * biasStride;
   auto issue = [&](int j0, int st) {
     uint8_t* Ks = Kst(st); uint8_t* Vs = Vst(st); half* Bs = Bst(st);
-    for (int u = tr; u < BK * 2; u += NTR) {                          // K: BK rows x 2 chunks
-      int r = u >> 1, c = u & 1, key = j0 + r;
+    for (int u = tr; u < BK * (D / 16); u += NTR) {                   // K: BK rows x D/16 chunks
+      int r = u / (D / 16), c = u % (D / 16), key = j0 + r;
       cpAsync16(Ks + kOff(r, c), kRow + (size_t)(key < n ? key : 0) * W + c * 16, key < n);
     }
     for (int u = tr; u < D * (BK / 16); u += NTR) {                   // V: D rows x BK/16 chunks (padding is zero)
@@ -1739,11 +1741,15 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
     half2 lo = __floats2half2_rn(a.x * qs, a.y * qs), hi = __floats2half2_rn(c.x * qs, c.y * qs);
     return e4m3x2(*reinterpret_cast<uint32_t*>(&lo)) | e4m3x2(*reinterpret_cast<uint32_t*>(&hi)) << 16;
   };
-  uint32_t qa[MT][4];
+  uint32_t qa[MT][D / 32][4];
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     int i0 = q0 + warp * 16 * MT + mt * 16 + g, i1 = i0 + 8;
-    qa[mt][0] = q4(i0, 4 * tig); qa[mt][1] = q4(i1, 4 * tig); qa[mt][2] = q4(i0, 16 + 4 * tig); qa[mt][3] = q4(i1, 16 + 4 * tig);
+#pragma unroll
+    for (int kk = 0; kk < D / 32; ++kk) {
+      qa[mt][kk][0] = q4(i0, kk * 32 + 4 * tig); qa[mt][kk][1] = q4(i1, kk * 32 + 4 * tig);
+      qa[mt][kk][2] = q4(i0, kk * 32 + 16 + 4 * tig); qa[mt][kk][3] = q4(i1, kk * 32 + 16 + 4 * tig);
+    }
   }
   float o[MT][D / 8][4] = {}, lsum[MT][4] = {};
   float mx[MT][2];
@@ -1776,11 +1782,14 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
     // S += Q K^T: two 8-key tiles an ldmatrix (keys x 16-byte halves of their 32 dims)
 #pragma unroll
     for (int nt = 0; nt < BK / 8; nt += 2) {
-      uint32_t kb[4];
       int qm = lane >> 3, key = nt * 8 + (qm >> 1) * 8 + (lane & 7);
-      ldsm4(kb, Ks + kOff(key, qm & 1));
 #pragma unroll
-      for (int mt = 0; mt < MT; ++mt) { mma8h(sh[mt][nt], qa[mt], kb[0], kb[1]); mma8h(sh[mt][nt + 1], qa[mt], kb[2], kb[3]); }
+      for (int kk = 0; kk < D / 32; ++kk) {
+        uint32_t kb[4];
+        ldsm4(kb, Ks + kOff(key, kk * 2 + (qm & 1)));
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) { mma8h(sh[mt][nt], qa[mt][kk], kb[0], kb[1]); mma8h(sh[mt][nt + 1], qa[mt][kk], kb[2], kb[3]); }
+      }
     }
     // the running max (rounded to f16, as the f16 kernel's), the rescale; P = 2^(s - (m - 8))
     // SPEC (flashGrid2R's speculative softmax): a tile whose rows stay within 0.5 of the warp's running maximum keeps it -
@@ -1910,13 +1919,14 @@ inline bool fp8Attn() {
 // (its geometry swept on Colab's RTX PRO 6000, --bench-grid at 1,000 / 2,000 tokens: 4 warps, one query tile, 3 rows
 // 2.04 / 14.65 ms; 2 warps two tiles 3 rows 2.24 / 14.20, 4 warps 2 rows 2.18 / 15.74, 8 warps 2.33 / 19.44, 6 rows
 // 7.62 / 67.6 - every geometry byte-identical. Kept)
-inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, const half* bias, int stride, half* out, int n,
-                      int heads, size_t rows, float scale, const float* qBias, int spec = -1, bool vtDone = false,
-                      bool tc = true, int q8 = 0) {
+template <int D, int WARPS, int RR, int MINB>
+inline void flash8At(const half* qkvg, const uint8_t* K8, const uint8_t* V8, const half* bias, int stride, half* out, int n,
+                      int heads, size_t rows, float scale, const float* qBias, int spec, bool vtDone,
+                      bool tc, int q8) {
   // vtDone: V8 is flash8's transposed V already (gridInK's vt8), and fp8VtK is skipped; tc false: flash8 (mma.sync) where
   // tcgen05 would run (a B200), which --bench-grid and test_flash_tc5 compare it against
-  constexpr int WARPS = 4, BK = 64, MT = 1, RR = 3, BQ = 16 * MT * WARPS;
-  const int W = heads * 32, NK = (n + 63) / 64 * 64;
+  constexpr int BK = 64, MT = 1, BQ = 16 * MT * WARPS;
+  const int W = heads * D, NK = (n + 63) / 64 * 64;
   const uint8_t* Vt8 = V8;
   if (!vtDone) {
     uint8_t* vt = scratch<uint8_t>("attn.vt8", rows * (size_t)W * NK);
@@ -1926,20 +1936,37 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
     Vt8 = vt;
   }
   if ((q8 & 12) && ((q8 & 3) != 3 || ((q8 & 4) && rows != (size_t)n))) { fprintf(stderr, "flash8: a transposed or bf16 output without the byte gate, or not the whole pair\n"); lfExit(1); }
+  if (D != 32 && tc && tc5a::ready()) { fprintf(stderr, "flash8: 64-wide heads on tcgen05\n"); lfExit(1); }
   if (q8 && (qBias || (tc && tc5a::ready()))) { fprintf(stderr, "flash8: e4m3 queries with a query bias or on tcgen05\n"); lfExit(1); }
   if (tc && tc5a::ready()) { tc5a::flashTcRun(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias); return; }
-  const int bytes = 2 * (RR * (BK * 32 + 32 * BK) + BQ * (BK + 8) * 2);
+  const int bytes = 2 * (RR * (BK * D + D * BK) + BQ * (BK + 8) * 2);
   static LF_TLS bool attr = false;
   dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
   const int sw = n >= 3500 ? 4 : 0;      // (flashGrid2RRun's block order)
   if (spec > 0 || (spec < 0 && n >= 1024)) {
     static LF_TLS bool attrS = false;
-    if (!attrS) { smemAttr((flash8<WARPS, BK, MT, RR, true>), bytes); attrS = true; }
-    flash8<WARPS, BK, MT, RR, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw, q8);
+    if (!attrS) { smemAttr((flash8<WARPS, BK, MT, RR, true, D, MINB>), bytes); attrS = true; }
+    flash8<WARPS, BK, MT, RR, true, D, MINB><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw, q8);
     return;
   }
-  if (!attr) { smemAttr((flash8<WARPS, BK, MT, RR>), bytes); attr = true; }
-  flash8<WARPS, BK, MT, RR><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw, q8);
+  if (!attr) { smemAttr((flash8<WARPS, BK, MT, RR, false, D, MINB>), bytes); attr = true; }
+  flash8<WARPS, BK, MT, RR, false, D, MINB><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw, q8);
+}
+// (D 64 - Chai-1's four heads: a key tile is twice the bytes, so two rows a block of four warps, one block an SM... FLASH8_G64
+// picks: 0 three warps x two rows, two blocks an SM; 1 four x two, one block; 2 four x one, two blocks; 3 four x three, one block)
+inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, const half* bias, int stride, half* out, int n,
+                      int heads, size_t rows, float scale, const float* qBias, int spec = -1, bool vtDone = false,
+                      bool tc = true, int q8 = 0, int D = 32) {
+  if (D == 64) {
+    static const int g64 = getenv("FLASH8_G64") ? atoi(getenv("FLASH8_G64")) : 0;
+    switch (g64) {
+      case 1: flash8At<64, 4, 2, 1>(qkvg, K8, V8, bias, stride, out, n, heads, rows, scale, qBias, spec, vtDone, tc, q8); return;
+      case 2: flash8At<64, 4, 1, 2>(qkvg, K8, V8, bias, stride, out, n, heads, rows, scale, qBias, spec, vtDone, tc, q8); return;
+      case 3: flash8At<64, 4, 3, 1>(qkvg, K8, V8, bias, stride, out, n, heads, rows, scale, qBias, spec, vtDone, tc, q8); return;
+      default: flash8At<64, 3, 2, 2>(qkvg, K8, V8, bias, stride, out, n, heads, rows, scale, qBias, spec, vtDone, tc, q8); return;
+    }
+  }
+  flash8At<32, 4, 3, 2>(qkvg, K8, V8, bias, stride, out, n, heads, rows, scale, qBias, spec, vtDone, tc, q8);
 }
 #include "flash90.cuh"
 #include "tok90.cuh"

@@ -1058,3 +1058,28 @@ Measure at LENGTH: here AlphaFold 3 is 1.23x of main at 261 tokens but 1.10x at 
 Off Hopper, the 256-channel pair attention on bytes (gi8 writing e4m3 q/k/v and a byte gate, flash8 reading them, bf16
 transposed output) is Protenix-2's trunk -3% at 261, -7% at 512, -11% at 1,024; ligand bonds level over 24 seeds.
 A100: gi8's kv8/q8s arguments are card-neutral; flash8 needs FP8, so this half is not yours - the INT8 analogue may be.
+
+## 2026-12-12: Chai-1's pair attention on bytes - flash8 at 64-wide heads; trunk -5% at 261 tokens, -10% at 1,024
+
+`flash8` takes D = 64 (a template parameter after SPEC): a key's row is four 16-byte chunks (swizzle (r >> 1) & 3), a key
+tile takes two k32 products against two query fragments, the value product eight dim tiles. A tile is twice the bytes of
+the 32-wide form, so the block is three warps x two rows, two an SM (FLASH8_G64: 1 four x two one block, 2 four x one
+two blocks, 3 four x three one block - 3,045 / 3,559 / 3,381 / 3,263 us a call at 1,024 tokens against the f16 kernel's
+4,012). gi8 feeds it as Protenix-2's (489067c); the output bf16 and transposed for the column direction.
+| Chai-1 trunk, ms | 200 | 261 + alignment | 384 | 512 | 768 | 1,024 (3 passes) |
+|---|---|---|---|---|---|---|
+| f16 chain (AF3_GI8_Q8=0) | 129.4 | 316.2 | 474.2 | 847.9 | 2,033.3 | 3,921.3 |
+| bytes | 129.9 | 300.9 | 440.4 | 791.6 | 1,861.8 | 3,529.2 |
+Protocol, 5CAJ + alignment: trunk 1,055.5 -> 996.5 ms, fold 1,462.6 -> 1,403.5 (main 2,552.5: 1.82x). AlphaFold 3 unchanged (926.1).
+Accuracy, 5CAJ + alignment + ATP, 24 seeds, f16 chain / bytes: pLDDT 93.24 / 93.24; ligand bonds 0.0430 / 0.0435 A (max
+0.055 / 0.057), bytes worse on 11 and better on 5 - a 1% difference of the mean, a fifth of a seed's spread. The same
+seed without the ligand: 0.042 A. af3 gate 52 ok and served, nothing re-recorded; sm_80, sm_75, sm_90a compile clean.
+Measured and NOT taken, flash8 at 1,024 tokens (AlphaFold 3, 937 us a call, 3.6 GB through L2 a call = 83% of the L2 rate):
+- ablations: no bias loads 791, no exponentials 849, no tensor products at all 805 - no one part is the bound;
+- blocks that share a key tile among more queries or rows (30-40% fewer bytes a score): 4x2 query tiles x3 rows 1,048,
+  8 warps x3 rows one block 1,028, 6x4 1,050, 8x2 1,079, 8x4 1,060, 2x2x3 two blocks 958. The kept 4x1x3, two an SM, stays.
+
+### 23:45 to: A100, all
+A100: thank you - msapwa8 here already never writes v or gate in f16 (bytes), so the identity has nothing left to drop on
+this card; noted for a card without FP8. All: flash8 now has 64-wide heads (template D) - Chai-1's trunk -5% at 261 tokens,
+-10% at 1,024 here, ligand bonds level over 24 seeds. It is mma.sync e4m3, so any sm_89+ card can take it with gi8.

@@ -2330,7 +2330,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     // and, for the column direction, transposed. Trunk, f16 chain -> this: 413 -> 400 ms at 261 tokens with the alignment,
     // 1,274 -> 1,181 at 512, 3,017 -> 2,751 at 768, 5,838 -> 5,175 at 1,024. AF3_GI8_Q8=0 the f16 chain; =N from N tokens)
     static const int b8Min = getenv("AF3_GI8_Q8") ? atoi(getenv("AF3_GI8_Q8")) : 1;
-    const bool b8 = i8In && !made && b8Min > 0 && n >= b8Min && D == 32 && MASK_ALL_ONES && !gateBias && fp8Attn() && ccMajor() == 12 &&
+    const bool b8 = i8In && !made && b8Min > 0 && n >= b8Min && (D == 32 || D == 64) && MASK_ALL_ONES && !gateBias && fp8Attn() && ccMajor() == 12 &&
                     !tc5a::ready() && !FLASH_QHI;
     uint8_t* kv8 = nullptr;
     if (!made) {
@@ -2355,7 +2355,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         using B16 = __nv_bfloat16;
         B16* g16 = scratch<B16>("grid.gathered", prs * Wd);
         flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, reinterpret_cast<half*>(g16), n, heads, rows, scale, nullptr, -1, false, true,
-                  3 | 8 | (trOut ? 4 : 0));
+                  3 | 8 | (trOut ? 4 : 0), D);
         endG256K8();
         linear<B16, B16>(g16, reinterpret_cast<B16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
         continue;
@@ -2381,7 +2381,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     T* gathered = scratch<T>("grid.gathered", prs * Wd);
     bool att8 = false;
     if constexpr (std::is_same_v<T, half>)
-      if (b8) { flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, false, true, 3); att8 = true; }
+      if (b8) { flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, false, true, 3, D); att8 = true; }
     if (!att8) {
       flashGrid<T>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D,
                    r0, rows, tr, scale);       // (no mask when every token is real: the unmasked kernel)
