@@ -2027,7 +2027,12 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const bool lnBlocked = blocked && !lnGiven && parallelTransition.empty()
                          && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"});
   T* ln = lnGiven;
-  if (!lnGiven && !lnBlocked) {
+  // (an sm_12x card: the values, the gate and the gated sums as bytes - msapwa8.cuh - whose first kernel takes the LayerNorm
+  // too where nothing else reads the normed copy)
+  bool bytes8 = false;
+  if constexpr (std::is_same_v<T, half>) bytes8 = !blocked && S > OPM_SHALLOW && pwa8::has(d, heads, Cm);
+  const bool lnInside = bytes8 && !lnGiven && parallelTransition.empty();
+  if (!lnGiven && !lnBlocked && !lnInside) {
     ln = scratch<T>("msaatt.ln", rows * Cm);
     layerNorm2<float, T>(t.msa, ln, rows, Cm, pre + ".actNormScale", pre + ".actNormOffset");
   }
@@ -2073,11 +2078,11 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     wT = wh;
   }
   int Sc = blocked ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * std::max(Wd, Cm)))) : S;
-  // (an sm_12x card, Boltz-2's shape: the values, the gate and the gated sums as bytes - msapwa8.cuh)
   if constexpr (std::is_same_v<T, half>) {
-    if (!blocked && ln && S > OPM_SHALLOW && pwa8::has(d, heads, Cm)) {      // (a deep alignment: below it nothing is gained)
-      static const float vs = getenv("PWA8_VS") ? (float)atof(getenv("PWA8_VS")) : 1.f, os = getenv("PWA8_OS") ? (float)atof(getenv("PWA8_OS")) : 4.f;
-      // (the values at 1 - |v| to 448; 47 on 5CAJ under Boltz-2, 115 under Chai-1 - and the gated sums at 4, to 112: 13 and 30)
+    if (bytes8) {
+      // (e4m3 scales: the values at 1/2 - |v| to 896 - and the gated sums at 2, to 224. On 5CAJ with its alignment |v| reaches
+      // 47 under Boltz-2, 71 AlphaFold 3, 115 Chai-1, 316 Protenix-2, and the gated sums 13, 17, 30, 75. Saturating, not wrapping)
+      static const float vs = getenv("PWA8_VS") ? (float)atof(getenv("PWA8_VS")) : 0.5f, os = getenv("PWA8_OS") ? (float)atof(getenv("PWA8_OS")) : 2.f;
       static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight: forgotten with it)
       static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
       (void)hook;
@@ -2095,7 +2100,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
         tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
       }
       uint8_t* out8 = scratch<uint8_t>("msaatt.out8", rows * Wd);
-      pwa8::run(ln, ptc::kMajor(wv, Cm, Wd), wv + (size_t)Cm * Wd, chaiMask ? t.msaMask : nullptr, wT, ldw, out8, S, n, heads, vs, os);
+      pwa8::run(t.msa, ln, lnInside ? W(pre + ".actNormScale") : nullptr, lnInside ? W(pre + ".actNormOffset") : nullptr,
+                ptc::kMajor(wv, Cm, Wd), wv + (size_t)Cm * Wd, chaiMask ? t.msaMask : nullptr, wT, ldw, out8, S, n, heads, d, Cm, vs, os);
       fp8GemmTN(Cm, (int)rows, Wd, 1.f / (os * w8.second), w8.first, Wd, 0, out8, Wd, 0, t.msa, Cm, 0, 1, CUDA_R_32F, 1.f);
       if (shortPair(pairs, C)) releaseScratch({ "msaatt." });
       return;

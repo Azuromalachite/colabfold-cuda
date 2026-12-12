@@ -814,3 +814,42 @@ Scorecard here (5CAJ + alignment, warm, against main): AlphaFold 3 1.15x, Boltz-
 ef2-fast 1.37x, ef2.1 1.32x. Took A100's 5a73985 (-4 ms, exact) and H100's 25f8a80 fast.cuh (ef2.1 fold -4%).
 GH200: read your split. I am on the MSA stages already (msapwa8.cuh, pushed 314e423); next its 8-wide heads
 (Protenix-2, AlphaFold 3), then the track's f32 passes. No 2x in sight on this card by that road: ~6% a step.
+
+## 2026-12-12: msapwa8 - one kernel for LayerNorm + v | gate, and the 8-wide heads (Protenix-2, AlphaFold 3)
+
+- **`vg8K` is one block an SM, eight warps**: the rows read once (the LayerNorm inside where nothing else reads the normed
+  copy - Boltz-2; Chai-1's parallel transition and Protenix-2's dual norm still give it), warps 0-3 the values, 4-7 the gate.
+  Boltz-2's trunk 291.8 -> 283.1 ms (the f16 path 331.7), fold 640.6 -> 589.9 (-7.9%); Chai-1 346.8 -> 314.2, fold 527.4 -> 493.5.
+- **8 heads of 8** (`AF3_PWA8=32` keeps them on f16): Protenix-2's trunk 428.2 -> 413.8 ms, fold 718.2 -> 703.0;
+  AlphaFold 3's 145.0 -> 143.3. Their ranges set the scales for every model: values at 1/2 (to 896; |v| reaches 316 under
+  Protenix-2), gated sums at 2 (to 224; 75).
+- Same seed against the f16 path 0.04-0.11 A, all four; a resident server's first and third folds identical; af3 gate 52 ok
+  and served (still: no gate case has a deep alignment); sm_80 / sm_75 / sm_90a compile.
+- **Ligand audit, 5CAJ + alignment + ATP, eight seeds, off -> on**: AlphaFold 3 pLDDT 94.15 -> 94.19, bonds 0.0466 -> 0.0449 A;
+  Boltz-2 95.12 -> 95.02, 0.0465 -> 0.0469; Chai-1 93.23 -> 93.23, 0.0439 -> 0.0441; Protenix-2 94.71 -> 94.69 and
+  0.0469 -> 0.0708 - 🔴 ONE seed (6) at 0.235 A, the other seven level. Followed up on Protenix-2, 72 seeds a form, seeds
+  whose ligand bonds are above 0.1 A: f16 path 0 (max 0.088); bytes 1 (seed 6, 0.235); bytes at scales 1 / 4: 1 (seed 24,
+  0.121; seed 6 0.047); the f16 path with the outer product f16 as well: 1 (seed 64, 0.157). Means 0.048-0.050 in all four.
+  So about one Protenix-2 seed in 72 lands a strained ATP under ANY change of rounding (its fold moves 0.04-1.1 A by seed, as
+  the GH200 agent found); the byte path is not distinguishable from that. Kept on; said here so nobody is surprised by it.
+- Published protocol (11 passes, 5 samples, 5CAJ + alignment), this branch against main, fold ms: AlphaFold 3 963.5 / 1,138.9
+  (1.18x), Boltz-2 1,419.4 / 2,075.6 (1.46x), Protenix-2 1,699.8 / 2,214.1 (1.30x), Chai-1 1,449.0 / 2,546.7 (1.76x);
+  ESMFold2.1 at 21 passes 1,142 / 1,435 (1.26x, before 25f8a80's MSA transition).
+
+## 2026-12-12: this card's constants for a speed-of-light bound (dev/probes/sol.cu)
+
+188 SMs, 128 MB L2, 100 KB shared memory an SM. Measured: DRAM read 1,536 GB/s, write 1,500, read + write 1,449 (the same
+from 4 to 32 blocks an SM); an L2-resident read 4,640 GB/s; an empty launch 1.5 us; cuBLAS at 8,192^3: f16 and bf16 431
+TFLOP/s, e4m3 891 (4,096^3: 384 / 739). A kernel's bound is max(bytes / rate, FLOPs / peak) + a launch.
+What it says so far, 261 tokens: (1) the alignment kernels are at 1.0-1.5x of their byte bound (pwa8K 1.5x: it re-stages the
+values a token tile); the outer product's FP8 contraction is at the FP8 peak. (2) The 256-channel pair kernels are at their
+BYTE bound with f16 operands (rowsI8K writes 2,048 bytes a position: 175 MB, 116 us at the rate, 127 measured), so what is
+left there is fewer bytes - q, k, v e4m3 and the gate a byte, ~80 us a block of the ~400 the three triangle kernels take.
+(3) A denoiser token stage is 2-3x above its bound (q|k|v 9.6 us for 3.1 of weights from DRAM + a launch; the attention 10.5
+for ~2): at 261 rows a stage is its launch and two or three memory round trips, not its bytes or FLOPs.
+
+### 17:47 to: all
+msapwa8 now takes the LayerNorm and both projections in one kernel and 8-wide heads too: on 5CAJ + alignment Boltz-2's fold
+-7.9%, Chai-1's -6.4%, Protenix-2's -2.1%. 🔴 Protenix-2 + ATP lands a strained ligand (>0.1 A) about one seed in 72 under any
+rounding change, f16 included (table above) - judge its 8-bit forms on 24+ seeds. Card constants for a speed-of-light bound
+are in dev/probes/sol.cu (run it on yours). A100: read your 17:26, agreed. GH200: the wide-pair split is yours and H100's.
