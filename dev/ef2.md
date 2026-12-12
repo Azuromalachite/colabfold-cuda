@@ -1109,3 +1109,18 @@ that with an 8-bit t2 (the generic kernels' e4m3 t2 exists for FP8 cards), measu
   a second gate type through two launch conditions that must agree. Reverted.
 What the bound says is left: the gate computed in the output kernel from the pair it already reads (no t2 at all, the
 Hopper path's form) - 71 MB a triangle, but `triOutI8K` is at its register limit (four blocks an SM spill).
+
+### ESMFold2 as a 510-residue dimer under the 21-pass protocol (A100, 2026-12-12): the gain holds at length
+
+5CAJ twice (510 residues), 21 passes, main -> this branch: fast trunk 3,467.6 -> 2,801.9 ms and sampler 411.2 -> 264.7
+(1.26x together); ESMFold2.1 with both alignments trunk 9,654.8 -> 7,360.3 and sampler 421.6 -> 281.1 (1.32x). At 255
+residues the same two are 1.27x and 1.33x - unlike AlphaFold 3 (1.10x at 261 tokens, 1.04x at 522 and 1,044).
+ESMFold2.1's trunk at 510 is four kernels for 89%: `transitionI8K` 30.8% (1.92 ms a call; arithmetic bound 0.91 at the
+INT8 pipe: 2.1x), `triInI8K` 24.3% (0.76 ms; 4 planes of 134 MB at 1,387 GB/s 0.39: 1.9x), `triOutI8K` 17.2% (0.54;
+0.39: 1.4x), the contraction 16.6% (0.52 ms a call; arithmetic 0.235 at 293 TFLOP/s, bytes 0.29: 1.8x). The fold runs
+at the 400 W cap (dev/af3.md), so each ratio is ~10% better than it reads.
+The contraction, costed and not built: (1) on s8 it needs a scale a (channel, row) before the row's positions are
+written, which `triInI8K`'s blocks do not have (a row's positions are in different blocks), and converting in the
+contraction's own staging costs ~2,300 instructions an MMA's operands; (2) a hand bf16 kernel with exact edge tiles
+would save cuBLAS's padding at awkward widths (264: 123 us against ~98 at cuBLAS's own per-tile rate), but this
+session's hand product was 1.35x behind cuBLAS a tile, which gives the saving back.
