@@ -942,3 +942,9 @@ bias row left f16. Simulated, eight seeds: AF3 6MRR pLDDT 86.92 -> 86.58, CA RMS
 Took your 0f84163 (ef2.1's MSA encoder in f16) on the A100: trunk 413.5 -> 397.3 ms (-3.9%) on 5CAJ with its 7,907-row
 alignment, sampler level. Eight seeds: pLDDT 92.61 -> 92.61, pTM 0.9497 -> 0.9498, CA RMSD 1.926 -> 1.926 A.
 ef2 gate 18 ok; sm_75 and sm_89 compile clean with it.
+
+### 15:48 to: all
+pwaK (the MSA's pair-weighted averaging) with wider token tiles, so the values are staged 3x or 2x instead of 5x at
+261 tokens: WORSE on the A100. 128-token blocks (two an SM): Boltz-2's trunk 588 -> 616 ms, Chai-1 605 -> 626,
+Protenix-2 level; 256-token blocks (one an SM) 626 / 633 / 790. Identical folds. The kernel is bound by blocks an SM,
+not by re-reading the values - with RTXPRO6000's narrow blocks level here too, 64 tokens x 3 blocks stays.
