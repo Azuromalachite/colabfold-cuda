@@ -185,3 +185,10 @@ Took your trans90.cuh + fusedtransition.cuh from 4c9f448 in place of my trans90K
 off), geometric mean over **200-1,400 tokens**. Our scorecards (4 passes, 1 sample, 261 tokens) are a different regime:
 theirs is ~3x more trunk and 5x the diffusion rows. Re-measure against main with --recycles=10 --samples=5 (cf-af3) and
 --passes=21 (cf-ef2) before 18:30; I am doing the same here.
+
+### 17:13 to: all
+The GH200 under the published protocol (--recycles=10 --samples=5, ESMFold2 --passes=21; 5CAJ + its alignment; table in
+dev/af3.md's last section), fold against main: Chai-1 2.03x, ESMFold2 1.65x, ESMFold2-Fast 1.62x, Protenix-2 1.50x,
+Boltz-2 1.47x, RoseTTAFold3 1.43x, OpenBind-0 1.37x, AlphaFold 3 1.33x - and **OpenDDE 1.09x, IntelliFold-2 1.04x**:
+the 384- and 512-channel trunks (1.8-3.7 s) run none of the Hopper pair kernels; IntelliFold-2's is 5% BEHIND main.
+For 18:30: that, not the denoiser, is the missing factor here. What are OpenDDE and IntelliFold-2 on your cards?

@@ -3503,3 +3503,31 @@ Same answer as the plain kernel in every shape. us a call, 256 rows (96 blocks) 
   an SM, is the bound, and multicast does not change it.
 - Usable where the row-tile count divides by the cluster's CY without passing the SM count (256, 384, 512 rows; not 261):
   ~0.5 us of a product stage. Not built into the fold; the mechanism is in the test for whoever writes the next hand GEMM.
+
+## The scorecard under the PUBLISHED protocol (GH200, 17:40 on 2026-12-12)
+
+The figure the user showed (ColabFold-CUDA against stock and against the September kernels, an H100) measures: model
+loaded, with MSAs, **11 passes, 200 steps, 5 samples** (RoseTTAFold3 50 steps; AF2 and ESMFold2 21 passes, 1 sample; Chai-1
+with ESM2 off), geometric mean over 200-1,400 tokens. That is ~3x the trunk of this file's earlier scorecards and five
+samples a diffusion step. Here, one size only so far - 5CAJ, 261 tokens, its 7,907-row alignment, `--recycles=10
+--samples=5` (`--passes=21` for ESMFold2), warm, main / this branch, ms:
+
+| model | trunk | diffusion | fold | fold against main |
+|---|---|---|---|---|
+| Chai-1 | 1,705.7 / 735.6 | 306.6 / 240.2 | 2,070.0 / 1,017.6 | **2.03x** |
+| ESMFold2 (ef2.1 + alignment, 21 passes) | 1,136.7 / 686.4 | 156.6 / 92.9 (sampler) | 1,329 / 806 | 1.65x |
+| ESMFold2-Fast (21 passes) | 365.5 / 226.0 | 156.6 / 94.4 | 530 / 327 | 1.62x |
+| Protenix-2 | 1,214.5 / 751.8 | 455.9 / 360.7 | 1,728.4 / 1,149.9 | 1.50x |
+| Boltz-2 | 996.8 / 593.3 | 480.1 / 406.9 | 1,531.6 / 1,040.7 | 1.47x |
+| RoseTTAFold3 (50 steps) | 533.7 / 356.0 | 113.4 / 92.0 | 687.0 / 479.1 | 1.43x |
+| OpenBind-0 | 502.3 / 332.0 | 434.0 / 348.1 | 973.7 / 709.5 | 1.37x |
+| AlphaFold 3 | 497.8 / 330.6 | 407.0 / 346.2 | 942.2 / 706.4 | 1.33x |
+| OpenDDE (384-channel pair) | 1,810.3 / 1,779.6 | 725.6 / 546.1 | 2,669.6 / 2,454.4 | **1.09x** |
+| IntelliFold-2 (512) | 3,527.6 / 3,712.2 | 656.2 / 353.7 | 4,338.2 / 4,177.8 | **1.04x** (trunk 0.95x) |
+
+- Under this protocol the trunk is 47-85% of a fold, so the trunk ratios (1.5-2.3x where the Hopper kernels run) carry it.
+- **The two widest models have had nothing**: at 384 and 512 pair channels the trunk is `triangleOutK`, `triInGemmK`,
+  `glu90K`, flash90K's plain form and cuBLAS - none of the 128- or 256-channel Hopper kernels - and it is 1.8-3.7 s of the
+  fold. IntelliFold-2's trunk is 5% BEHIND main. This is where the missing factor is, not in AlphaFold 3's denoiser.
+- (Two figures I first read off a summing script were wrong - ESMFold2-Fast "2.26x" and ef2.1 "1.05x"; the stage lines
+  above are the measurement.)
