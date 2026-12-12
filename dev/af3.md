@@ -3615,3 +3615,13 @@ is 137, so the trunk is 820 against 811 (OpenDDE 552 / 547, OpenDDE-v2 792 / 784
 unpick at the store, in place of single bytes: no change). What differs is the FP8 path's incoming direction: half the calls
 read the mask and write the gating output at TRANSPOSED rows - 64 scattered rows a tile where the outgoing direction's are
 one run. Left opt-in; the default is unchanged (byte-identical to the gated build). af3 gate unmoved.
+
+**tinw90RK - the second form: row tiles resident, the weights streamed (2026-12-12).** What the memory bound asked for. Each
+warpgroup holds one 64-row tile of the plane for all NT weight tiles; the weight tiles (2.6 MB in all - they stay in L2)
+pass in a two-stage ring the two warpgroups share IN TURN (the first uses a stage and says so, the second uses it and
+refills it), which also staggers them: one in its products while the other stores. The plane is read once a call. Folds
+byte-identical to the first form. 512 channels: the kernel 132 -> 110 ms a fold (0.26 ms a call); IntelliFold-2's trunk
+812 -> 792 ms, OpenDDE's 548 -> 532. `AF3_TINW_FORM=1` for the first form. af3 and af2 gates unmoved.
+- Against the bound now: memory is out of the way (38 MB of plane, the weights from L2), so the arithmetic's 0.099 ms is
+  the bound again and the kernel is at 2.6x. An item of a warpgroup is ~3.0 us: 0.6 of products, ~1.15 of epilogue, the
+  rest waits. Next there: the conversion pass (14 ms a fold) into lnPlaneK, and the epilogue's arithmetic.

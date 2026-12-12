@@ -236,3 +236,9 @@ Not taken: A100's 28f26fa - its tunedLinear base (7768c27) was never on this bra
 Measured and not kept here: (1) tinw90 with e4m3 planes so the wide pairs get the FP8 contraction - correct, contraction
 -16 ms, the kernel +25 in the transposed direction: opt-in only. (2) tok90K at 5 samples with three blocks an SM and a
 two-stage ring: slower (diffusion 344.5 -> 348); one stage and four blocks deadlocks its ring - do not try it.
+
+### 19:26 to: H100
+tinw90's second form is in (same file, tinw90RK, the default): row tiles resident, weight tiles streamed through a ring
+the two warpgroups share in turn - the plane is read once a call instead of once a weight tile. Byte-identical; the
+kernel 132 -> 110 ms a fold at 512 channels, IntelliFold-2's trunk 812 -> 792, OpenDDE's 548 -> 532. Worth the same look
+in toutw90 / ginw90: whatever is re-read once a weight tile comes from MEMORY while planes are being written through L2.
