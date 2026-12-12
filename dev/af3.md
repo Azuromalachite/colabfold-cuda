@@ -3191,3 +3191,17 @@ card's rate, and the token attention is 2.7x from its bound. In the trunk the pa
 triangle input (2.6x) are furthest. The bound is a bound: K = 768 gives a tile 24 steps of 32 between its prologue and
 epilogue, and the trunk kernels' passes over the pair are each already near the memory rate - where they are over is the
 number of passes, not their speed.
+
+### A hand GEMM for the 1,312-row diffusion products (A100, 2026-12-12): first form 1.6x behind cuBLAS, and why
+
+dev/probes/a100-hand-gemm-1312.cu (standalone, 24 cold weights): mma.sync m16n8k16, cp.async stages of 32 k, a warp a
+16 x 128 strip. 768 -> 3,072 at 1,312 rows: cuBLAS 37.5 us (its best cuBLASLt candidate with workspace 32.2); tile 160 x 256
+(108 blocks, one an SM) **58.2 us**, and **36.3 us with the MMAs removed** - the staging alone is cuBLAS's whole time.
+80 x 256: 70.8; 96 x 256: 73.5; 112 x 128 (three an SM): 64.0; 160 x 128: 69.5. 1,536 -> 768: cuBLAS 25.5, best hand 47.0;
+768 -> 768: 16.1 against 26.9. All exact against cuBLAS.
+Reading: an SM stages ~12.5 B/clk here (cuBLAS's 96 x 128 tiles at 165 TFLOP/s work out to ~20 B/clk), and the tensor
+work ADDS to the staging time instead of hiding under it (58 = 36 + 22, the 22 at the SM's peak rate). So the bound on
+these products is not FLOPs / 293 TFLOP/s but the SM's global-to-shared rate times the tile's MACs a staged byte
+(BM BN / 2 (BM + BN)): the speed-of-light table's GEMM rows are optimistic by about that. The fold's pick already takes
+the best workspace-free cuBLASLt candidate (timing 12 candidates instead of 1 changed nothing: diffusion 962 ms either way).
+Not taken further: to pass cuBLAS a kernel must first stage at its rate and overlap the MMAs with it.
