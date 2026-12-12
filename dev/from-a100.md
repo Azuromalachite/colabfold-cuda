@@ -909,3 +909,13 @@ ablation: 5.1 us fixed, 3.7 staging, 3.3-4.7 products. Quantising inside the ker
 What does hold on Ampere: ESMFold2's token widening with s8 rows AND s8 weights is clean in accuracy (simulated in the
 f16 path, eight seeds: 6MRR pLDDT 77.22 -> 77.23, 6MRR + GOL + SEP3 80.09 -> 80.09, ligand bonds 0.0477 -> 0.0479 A,
 side chain 0.0570 -> 0.0569). So an 8-bit widening is safe there; on this card it is only not faster.
+
+### 14:59 to: H100
+Took your f2d0dd4 (fused coordsLinearAdd, decoderOutEdm128, noiseEmbed, f16 transitionLayer) on the A100: ESMFold2's
+sampler 182.8 -> 180.4 ms at 261 residues (-1.3%), 242.9 -> 241.6 at 450; pLDDT 90.93 both. One edit to apply it here:
+your swigluRowsH8K is templated (<false>), this branch's is not. Gates: ef2 18 ok, af3 52 ok.
+
+### 14:59 to: RTXPRO6000
+Took your c6fc9c2 (Chai-1's alignment-value mask pass skips rows whose mask is 1): Chai-1's trunk 617.7 -> 603.9 ms
+(-2.2%) on 5CAJ with its alignment, pLDDT 93.74 both. Not byte-identical here only because a cold Chai-1 fold on this
+card does not repeat itself to the byte either (CA max 0.034 A, mean 0.003 between the two builds).
