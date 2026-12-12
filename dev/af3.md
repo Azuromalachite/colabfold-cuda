@@ -3532,3 +3532,14 @@ bytes, the arithmetic untouched; wrong output, time only), us a call: 157.8 -> 1
 5,464 -> 5,255 at 1,044 (-3.8%). The staged bytes are not what the kernel waits on at this card's L2 and shared-memory
 rates - consistent with the earlier ablation (no loads after the first tile: -18% at 261 with ALL of them gone). An INT8
 form would buy at most ~1% of a 1,044-token fold for its softmax-tail risk. Not built.
+
+### Chai-1 under the other group's protocol on the A100, and pwalK taken apart (2026-12-12)
+
+Chai-1, 5CAJ + alignment, `--recycles=11 --chai-second-order --samples=5` (11 passes, two denoiser calls a step), ms,
+main (1063c96) -> this branch: 5,822.3 -> 3,435.9 (**1.69x**; trunk 4,321 -> 2,173, diffusion 1,398 -> 1,167). The profile:
+the denoiser's three cuBLASLt GEMMs 489 + 265 + 168 ms (12,736 / 6,368 / 6,368 calls; 38 us for the 1,305 x 768 -> 3,072
+one, 1.8x its arithmetic), pwalK 349 (44 calls, 7.9 ms), flashGrid2R<64> 331, triInI8K 258, gi8::rowsI8K 230,
+flashGridHalf 218, transitionI8K 193, triOutI8K 180.
+pwalK's parts, standalone at 7,721 x 261 (ms a call): the averaging alone 4.47 (5.4e11 FLOP: 2.4x the tensor rate's
+1.84), + the value and gate projections 5.49, + the output projection 6.01, + the MSA's read-modify-write 6.50. The
+averaging is the kernel; its ldmatrix.trans / mma loop was swept in block shape (dev/af3.md above) and stays.
