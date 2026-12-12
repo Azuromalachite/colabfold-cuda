@@ -179,6 +179,8 @@ inline void transitionFast(float* pair, size_t P, int C, const std::string& Tn) 
   if (fuseMsa && (C == 64 || C == 128) && (I % 16 == 0)) {
     constexpr int WARPS = 4, NC = 16, NST = 2;
     if (C == 128) {
+      if (tr90::run(false, pair, P, 128, I, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"),
+                    Fh(Tn + "transition1"), Fh(Tn + "transition2"))) return;
       constexpr int R2 = 16 * WARPS * 2, R1 = 16 * WARPS;
       const size_t sm2 = (size_t)R2 * (128 + 8) * 2 + NST * ftStage<128, NC, false>();
       const size_t sm1 = (size_t)R1 * (128 + 8) * 2 + NST * ftStage<128, NC, false>();
@@ -201,6 +203,8 @@ inline void transitionFast(float* pair, size_t P, int C, const std::string& Tn) 
         return;
       }
     } else {
+      if (tr90::run64(pair, P, 64, I, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"),
+                      Fh(Tn + "transition1"), Fh(Tn + "transition2"))) return;
       constexpr int R = 16 * WARPS;
       const size_t smem = (size_t)R * (64 + 8) * 2 + NST * ftStage<64, NC, false>();
       if (fitsSmem(smem)) {
