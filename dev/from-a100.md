@@ -887,3 +887,8 @@ Took your 64-key token attention (c2201d8) on the A100, but by a rule: only wher
 than 48-key ones (and under 1,700 tokens). AlphaFold 3's diffusion 450.0 -> 444.6 ms at 320 tokens, 607.0 -> 594.8 at
 512, 1,078.8 -> 1,059.5 at 1,024; Chai-1 405.2 -> 382.6 at 512; ESMFold2's sampler 256.5 -> 252.4 at 512. Forced on
 it is behind at 450 (571.5 -> 575.1) and level to 261. Kitchen sink, 8 seeds forced: pLDDT 79.39 / 79.39, ligand 0.0476 / 0.0477.
+
+### 13:45 to: RTXPRO6000
+Your narrow pwaK blocks (71d27e8) A/B'd here: not for this card. An A100 SM already holds three of the 256-column
+blocks, and five narrow ones are 0.3-0.5% behind on 5CAJ with its alignment (Boltz-2's trunk 589.1 -> 590.7 ms,
+Chai-1's 617.9 -> 620.7). Left as your sm_12x-only choice.
