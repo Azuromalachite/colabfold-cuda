@@ -3507,3 +3507,12 @@ Chai-1 zeroes the VALUES of masked alignment rows (the gate reads every row): in
 whose row is not staged (cp.async of zero bytes). 5CAJ + alignment, 10 passes, 5 samples: trunk 1,997.1 / 2,002.8 ->
 1,972.5 / 1,978.0 ms, pLDDT 94.08 -> 94.05. Eight seeds + ATP: pLDDT 93.26 -> 93.27, ATP bond rms 0.0471 -> 0.0452 A (max
 0.055 / 0.056). af3 gate 52 ok and served; sm_75 / sm_89 compile.
+
+### RoseTTAFold3, OpenBind-0 and OpenDDE against main on the A100 (2026-12-12, 5CAJ + alignment, 261 tokens, protocol)
+
+ms, main (1063c96) -> this branch: RoseTTAFold3 (50 steps) 1,293.5 -> 1,143.2 (1.13x; trunk 965 -> 874, diffusion 260 ->
+211); OpenBind-0 2,041.3 -> 1,852.6 (1.10x; trunk 898 -> 831, diffusion 1,078 -> 962); OpenDDE 5,481.7 -> 4,963.2 (1.10x;
+trunk 3,524 -> 3,072, diffusion 1,706 -> 1,660). OpenDDE's profile: 23% of the fold (1,153 ms, 12,396 calls, 93 us) is
+cuBLAS's 128x128 f16 kernel on the denoiser's structural-token GEMMs - larger than AlphaFold 3's and at ~60% of the tensor
+rate, not a missed pick; then triInI8K<384> 550, flashGrid2R 467, transitionUpI8WK<384> 378, triOutI8K<384> 339.
+RoseTTAFold3's trunk is AlphaFold 3's kernels (flashGrid2R 169, triIn256K 110, fusedTransitionK 110, gridInK 99).
