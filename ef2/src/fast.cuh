@@ -171,38 +171,59 @@ inline void swigluH(const half* h, half* g, size_t rows, int I) {
     swigluH8K<<<blocks(rows * (I / 8)), 256, 0, STREAM>>>(h, g, (unsigned)rows, (unsigned)(I / 8));
   else swigluHK<<<blocks(rows * I), 256, 0, STREAM>>>(h, g, rows, I);
 }
-inline void transitionFast(float* pair, size_t P, int C, const std::string& Tn) {
+inline void transitionFast(float* pair, size_t P, int C, const std::string& Tn, bool pair16 = false) {
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
-  // Fused SwiGLU transition for C == 64 or C == 128 (ef2.1's MSA transition: 128 -> 512 -> 128 over S*T f32 rows;
+  // Fused SwiGLU transition for C == 64 or C == 128 (ef2.1's MSA transition: 128 -> 512 -> 128 over S*T rows;
   // eliminates ~7.4 GB of intermediate h/g HBM traffic per fold on 5CAJ+MSA; EF2_FUSE_TRANS=0 off)
   static const bool fuseMsa = !(getenv("EF2_FUSE_TRANS") && !atoi(getenv("EF2_FUSE_TRANS")));
   if (fuseMsa && (C == 64 || C == 128) && (I % 16 == 0)) {
     constexpr int WARPS = 4, NC = 16, NST = 2;
     if (C == 128) {
-      if (tr90::run(false, pair, P, 128, I, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"),
+      if (tr90::run(pair16, pair, P, 128, I, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"),
                     Fh(Tn + "transition1"), Fh(Tn + "transition2"))) return;
       constexpr int R2 = 16 * WARPS * 2, R1 = 16 * WARPS;
       const size_t sm2 = (size_t)R2 * (128 + 8) * 2 + NST * ftStage<128, NC, false>();
       const size_t sm1 = (size_t)R1 * (128 + 8) * 2 + NST * ftStage<128, NC, false>();
-      if ((P + R2 - 1) / R2 >= MIN_BLOCKS && fitsSmem(sm2)) {
-        const half* w1t = transitionW1Tiles<false>(Fh(Tn + "transition1"), 128, I, NC);
-        static LF_TLS bool attr2 = false;
-        if (!attr2) { smemAttr((fusedTransitionK<128, WARPS, false, 2, NC, float, NST>), (int)sm2); attr2 = true; }
-        fusedTransitionK<128, WARPS, false, 2, NC, float, NST><<<(unsigned)((P + R2 - 1) / R2), 32 * WARPS, sm2, STREAM>>>(
-            pair, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, Fh(Tn + "transition2"),
-            P, I, nullptr, nullptr);
-        return;
+      if (pair16) {
+        if ((P + R2 - 1) / R2 >= MIN_BLOCKS && fitsSmem(sm2)) {
+          const half* w1t = transitionW1Tiles<false>(Fh(Tn + "transition1"), 128, I, NC);
+          static LF_TLS bool attr2b = false;
+          if (!attr2b) { smemAttr((fusedTransitionK<128, WARPS, false, 2, NC, __nv_bfloat16, NST>), (int)sm2); attr2b = true; }
+          fusedTransitionK<128, WARPS, false, 2, NC, __nv_bfloat16, NST><<<(unsigned)((P + R2 - 1) / R2), 32 * WARPS, sm2, STREAM>>>(
+              pair, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, Fh(Tn + "transition2"),
+              P, I, nullptr, nullptr);
+          return;
+        }
+        if (fitsSmem(sm1)) {
+          const half* w1t = transitionW1Tiles<false>(Fh(Tn + "transition1"), 128, I, NC);
+          static LF_TLS bool attr1b = false;
+          if (!attr1b) { smemAttr((fusedTransitionK<128, WARPS, false, 1, NC, __nv_bfloat16, NST>), (int)sm1); attr1b = true; }
+          fusedTransitionK<128, WARPS, false, 1, NC, __nv_bfloat16, NST><<<(unsigned)((P + R1 - 1) / R1), 32 * WARPS, sm1, STREAM>>>(
+              pair, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, Fh(Tn + "transition2"),
+              P, I, nullptr, nullptr);
+          return;
+        }
+      } else {
+        if ((P + R2 - 1) / R2 >= MIN_BLOCKS && fitsSmem(sm2)) {
+          const half* w1t = transitionW1Tiles<false>(Fh(Tn + "transition1"), 128, I, NC);
+          static LF_TLS bool attr2 = false;
+          if (!attr2) { smemAttr((fusedTransitionK<128, WARPS, false, 2, NC, float, NST>), (int)sm2); attr2 = true; }
+          fusedTransitionK<128, WARPS, false, 2, NC, float, NST><<<(unsigned)((P + R2 - 1) / R2), 32 * WARPS, sm2, STREAM>>>(
+              pair, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, Fh(Tn + "transition2"),
+              P, I, nullptr, nullptr);
+          return;
+        }
+        if (fitsSmem(sm1)) {
+          const half* w1t = transitionW1Tiles<false>(Fh(Tn + "transition1"), 128, I, NC);
+          static LF_TLS bool attr1 = false;
+          if (!attr1) { smemAttr((fusedTransitionK<128, WARPS, false, 1, NC, float, NST>), (int)sm1); attr1 = true; }
+          fusedTransitionK<128, WARPS, false, 1, NC, float, NST><<<(unsigned)((P + R1 - 1) / R1), 32 * WARPS, sm1, STREAM>>>(
+              pair, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, Fh(Tn + "transition2"),
+              P, I, nullptr, nullptr);
+          return;
+        }
       }
-      if (fitsSmem(sm1)) {
-        const half* w1t = transitionW1Tiles<false>(Fh(Tn + "transition1"), 128, I, NC);
-        static LF_TLS bool attr1 = false;
-        if (!attr1) { smemAttr((fusedTransitionK<128, WARPS, false, 1, NC, float, NST>), (int)sm1); attr1 = true; }
-        fusedTransitionK<128, WARPS, false, 1, NC, float, NST><<<(unsigned)((P + R1 - 1) / R1), 32 * WARPS, sm1, STREAM>>>(
-            pair, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, Fh(Tn + "transition2"),
-            P, I, nullptr, nullptr);
-        return;
-      }
-    } else {
+    } else if (!pair16) {
       if (tr90::run64(pair, P, 64, I, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"),
                       Fh(Tn + "transition1"), Fh(Tn + "transition2"))) return;
       constexpr int R = 16 * WARPS;
