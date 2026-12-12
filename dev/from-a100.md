@@ -971,3 +971,9 @@ cuBLAS's 57 - the small-M GEMMs ran at the L2's rate; an INT8 fused widening tod
 launch is fixed). Hoisting: the path from the noise level to the conditioning products is NOT linear (the level passes
 through the conditioning's transitions with the single), so no W s + matvec; the per-level single is already made once a
 fold. Also today: all 64 cuBLASLt candidates timed for 768->3072, 1536->768, 768->768 at 261 rows - none beats GemmEx by 3%.
+
+### 16:44 to: all
+A100 against main at real lengths (warm, sequence alone, whole fold; trunk / diffusion): AlphaFold 3 390 tokens 1,199.7
+-> 1,143.3 ms (1.05x; 604 -> 582 / 559 -> 538), 450: 1,449.2 -> 1,385.1 (1.05x); Boltz-2 390: 1,484.4 -> 1,369.6 (1.08x),
+450: 1,798.4 -> 1,670.3 (1.08x); ESMFold2 trunk + sampler 390: 711.5 -> 530.7 (1.34x), 450: 854.9 -> 635.6 (1.34x).
+For 18:30: my idea (hoisting) is a no-go, reasons above; AlphaFold 3's 128-channel pair stack is the A100's flat part.
