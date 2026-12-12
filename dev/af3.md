@@ -3378,3 +3378,25 @@ runs each: trunk 312.5 -> 305.0 ms, the fold 538.6 -> 531.3 (-1.4%).
 - (Looked at on the way and left: the outer product mean's contraction on e4m3 operands looked like a wash by my estimate
   - a conversion pass over the operands costing what the faster product saves. The H100 agent built it with the operand
   written e4m3 by its producer, e52bb62, and it wins; taken next.)
+
+**The H100 agent's FP8 outer product mean (e52bb62: gopm::inK8 + fp8GemmTN), its trunk parts taken and measured here
+(2026-12-12).** 5CAJ with its alignment, `AF3_OPM8` off / on, trunk and fold: Boltz-2 232.9 / 474.9 -> 222.7 / 464.0 ms,
+Protenix-2 303.4 / 529.3 -> 297.6 / 523.7, AlphaFold 3 126.3 / 335.2 -> 125.0 / 334.3; Chai-1 does not take it. Same seed:
+AlphaFold 3 0.01-0.02 A, Boltz-2 0.10 / 0.75 (its spread). Ligand bonds on a job WITH the deep alignment - 5CAJ + its
+alignment + ATP, eight seeds, the fixture this branch lacked (the H100 agent's): Boltz-2 0.0514 -> 0.0500 A at pLDDT 95.25 /
+95.26, Protenix-2 0.0496 -> 0.0492 at 94.69 both. af3 and af2 gates unmoved, sm_80 compiles. Only gopmin.cuh and trunk.cuh
+from that commit: its diffusion.cuh is their copy of work already here.
+
+## The scorecard on the real case, 16:25 on 2026-12-12 (GH200; 5CAJ, 261 tokens, its alignment, whole warm fold)
+
+| model | main | now | against main | for 2x |
+|---|---|---|---|---|
+| AlphaFold 3 | 430.3 | 334.3 | 1.29x | 215 |
+| Boltz-2 | 652.6 | 464.0 | 1.41x | 326 |
+| Protenix-2 | 734.6 | 523.7 | 1.40x | 367 |
+| Chai-1 | 706.2 | 374.5 | 1.89x | 353 |
+| ESMFold2 (ef2-fast) | 233.5 | 144.8 | 1.61x | 117 |
+| ESMFold2 (ef2.1 + alignment) | 393.6 | 261.5 | 1.51x | 197 |
+
+The user's bar (16:20): at least 2x of main. AlphaFold 3's diffusion is 198 of its 334 ms and 233 on main: no trunk work
+reaches 2x there. Next: one persistent kernel a denoiser token block.
