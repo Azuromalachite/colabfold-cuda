@@ -3455,3 +3455,25 @@ grid = occupancy x SMs, 128 threads a block). What it does that this port's laun
 - No timings are in the repository. Mine for the mechanism: a barrier 0.8 us, a product phase ~3.5 us, a LayerNorm phase
   1.2: ~25 us a token block against today's ~30 by that arithmetic. Whether the whole sampler does better than that on
   this card needs it RUN here, not estimated.
+
+**A whole token block as one cooperative launch, measured (af3/test_mega.cu, 2026-12-12).** Six of a block's seven stages
+(both adaptive LayerNorms, q/k/v, the attention's output projection, widening + SwiGLU, down projection - not the
+attention), each product stage a (64-row tile, column chunk) item a block with both operands whole in shared memory, one
+384-thread block an SM, `cg::this_grid().sync()` between phases, 261 rows on a GH200:
+
+| | us a block |
+|---|---|
+| the six stages as six launches of the same code | 33.7 |
+| one cooperative launch | **26.6** |
+| the same six stages in the fold today (cuBLASLt, upSwiglu90K, the LayerNorm kernels) | ~24.1 |
+
+So the megakernel form is 21% ahead of ITS OWN stages launched one by one (1.2 us a stage, as test_twophase said) and
+still behind today's chain, because today's stage kernels are better than the stages I can seat one-a-block: a product
+stage here is 5.5-7.2 us launched, cuBLASLt's and upSwiglu90K's are 4.0-5.7.
+- **What a product stage costs is its operands' way in**: a block's tile and weight chunk are 147 KB, and TMA delivers
+  ~65-70 GB/s to an SM (98 KB in 1.4 us; the same per SM for upSwiglu90K's four small blocks an SM). The stage's bytes are
+  17.6 MB for 2.6 MB of distinct data - a row tile is read by 24 blocks, a weight chunk by 5.
+- A megakernel with stages as good as today's (several warpgroups a block, each an item) is ~0.8 us a stage ahead: ~25 us
+  a block against 30, AlphaFold 3 1.29x -> ~1.4x. Measured from two directions now; not 2x at this size.
+- **The lever this points at instead: the redundancy of those reads.** TMA can MULTICAST one L2 read into several blocks
+  of a cluster. Tried next.
