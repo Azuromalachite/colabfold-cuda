@@ -3236,3 +3236,19 @@ returns and by skipping parts (the harness: af3/test_tok90.cu's, the Hopper arm 
   at 48-wide heads: 23.8 us at its best arm (2 warps, 48 keys, RR 1; 14.9 against 11.5 at one sample), 28-35 for the
   others - and its output is wrong at this width (relRMS 4.6: the form was never written for it). Halving the K/V
   loads buys nothing here; not pursued.
+
+### Two more checks against the A100's bounds (2026-12-12; nothing built)
+
+- **The outer product's contraction has no alignment-row sensitivity here.** The RTX PRO 6000 agent found cuBLASLt's FP8
+  GEMM ~40% slower where the contracted length is a multiple of 16 and not of 64. The f16 form this card runs (8,352 x
+  4,176 over S rows, cuBLAS's 256x128 kernel): 265 TFLOP/s at S = 7,907, 7,904, 7,936, 7,872 and 8,192, 257 at 4,096 /
+  4,095 / 4,080, 259 at 2,048, 235 at 1,000-1,024 - 80-90% of the card's 293 at every length. Nothing to pad.
+- **`pwaK` (Boltz-2's pair-weighted averaging, 4.6 ms a block at 7,907 rows) re-reads its values five times** - a block is
+  one head, 64 tokens and 8 alignment rows, so each i-tile of the 261 stages the same v rows. Those re-reads are L2 hits
+  (the 40 blocks of a row group run together: 1.07 MB), 5.3 GB through the SMs' staging at ~2.5 TB/s. A block holding
+  its v tile for every key (134 KB: one block an SM) would stage 2.1 GB instead - but the header's own split puts the
+  operands' stream at 1.0 ms of the 4.6 (arithmetic 1.9, the gate and the store 1.3), so the most that form could
+  return is ~0.7 ms a block, ~1% of Boltz-2's fold, for one block an SM and a third of the warps. Not built.
+- The pattern across `flashGridHalf`, `ti8f::transitionI8K` and `pwaK`: with the operand staging removed the
+  arithmetic alone is 1.65-2x the tensor pipe's bound. An mma.sync kernel here spends as many issue slots on its
+  loads, conversions and barriers as on MMAs; the bound that describes these kernels is ~2x the pipe's, not the pipe's.
