@@ -3252,3 +3252,22 @@ returns and by skipping parts (the harness: af3/test_tok90.cu's, the Hopper arm 
 - The pattern across `flashGridHalf`, `ti8f::transitionI8K` and `pwaK`: with the operand staging removed the
   arithmetic alone is 1.65-2x the tensor pipe's bound. An mma.sync kernel here spends as many issue slots on its
   loads, conversions and barriers as on MMAs; the bound that describes these kernels is ~2x the pipe's, not the pipe's.
+
+### The hand GEMM again, with cuBLAS's own layout (A100, 2026-12-12): 50.5 us against cuBLAS's 37.5; why, in numbers
+
+cuBLASLt's winning kernel names its layout: `tilesize160x128x32_stage4_warpsize2x2x1` - four warps a block, each an
+80 x 64 output tile in registers (160 accumulators), two blocks an SM. `dev/probes/a100-hand-gemm-fat.cu` is the hand
+kernel rewritten that way (WM x WN warps of RM m-tiles x CN n-tiles; build with -DINTER=1 for the interleaved loads).
+768 -> 3,072 at 1,312 rows, us a call (exact against cuBLAS in every arm):
+- eight fat warps on a 160 x 256 tile (one block an SM, 72% of cuBLAS's staged bytes): 55.4 (the twenty thin warps: 58.2);
+  cuBLAS's own 160 x 128 x 2 an SM: 66.5-73.6; 128 x 256 90; 192 x 256 61.
+- the loads alone (no MMA): 36.9 on 160 x 256. By operand: the activations only 25.8, the weights only 29.9. That fits
+  ~9 us a call that is not the loop (the launch 2.3, the 8 MB store) + 24 chunks x (~590 clocks + bytes at ~25 B a clock
+  an SM): the staging has a fixed cost a chunk as large as its bytes.
+- the next chunk's loads spread between the groups of MMAs, one piece a thread a group, instead of in one burst after
+  the barrier: 56.3 -> 50.5 (160 x 128: 66.5 -> 58.1; 1,536 -> 768: 89 -> 74; 768 -> 768: 50 -> 43). So a warp waits in
+  its cp.async for the SM's load pipe, and a burst from every warp at once queues them all - the reason the loads and
+  the products add here where cuBLAS overlaps them. 64-wide K chunks (whole cache lines of the activations): 52.5.
+Still 1.35x behind cuBLAS standalone and 1.46x behind the pick the fold now takes (34.5). Stopped here: matching the
+library needs its load scheduling, and beating it needs a fused epilogue, which at these shapes is worth less than
+the gap.
