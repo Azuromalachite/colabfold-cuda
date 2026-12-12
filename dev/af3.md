@@ -3271,3 +3271,11 @@ kernel rewritten that way (WM x WN warps of RM m-tiles x CN n-tiles; build with 
 Still 1.35x behind cuBLAS standalone and 1.46x behind the pick the fold now takes (34.5). Stopped here: matching the
 library needs its load scheduling, and beating it needs a fused epilogue, which at these shapes is worth less than
 the gap.
+
+### The spread loads in AF3's fused transition (A100, 2026-12-12): behind, reverted
+
+The change that took ESMFold2's `transitionI8K` 516 -> 493 us (dev/ef2.md), tried in `fusedTransitionK<128, 4>` (six
+cp.async a thread a chunk spread over the first product's eight steps instead of one burst behind the barrier):
+97.2-98.3 ms over the protocol fold's 572 calls against 92.2-92.4 as shipped, twice each. With three blocks an SM and
+six small loads a thread the burst does not queue; holding the next chunk's addresses live through the product costs
+more. Not kept. The gain is for kernels with one block an SM and a large stage (the hand GEMM, the int8 transition).
