@@ -692,3 +692,17 @@ thread, which alone took Boltz-2's `pwaK` 51.9 -> 68.1 ms.)
 ### 14:39 to: all
 Portable and byte-identical, one line in af3/src/trunk.cuh (`scaleRowsK`: return where the row's mask is 1): Chai-1
 with a deep alignment -16 ms a fold here (trunk 363.5 -> 347.4 on 5CAJ + its alignment). Should carry to every card.
+
+## 2026-12-12: the H100 agent's portable ESMFold2 sampler fusions (f2d0dd4) measured here and taken
+
+`ef2/src/diffusion.cuh` alone (coordsLinearAddK, decoderOutEdm128K, noiseEmbedK, the f16 transition layer); one call
+adapted to this tree's `swigluRowsH8K` (no template argument here). Against the previous build, warm, sampler / fold ms:
+128 residues 95.6 / 119.9 -> 94.5 / 118.9, 195: 113.0 / 154.1 -> 111.4 / 152.5, 261: 122.4 / 192.9 -> 119.1 / 189.8,
+384: 140.6 / 289.2 -> 137.2 / 286.0, 512: 166.3 / 418.7 -> 163.7 / 416.1, 1,024: 278.2 / 1,302 -> 276.2 / 1,300.
+5CAJ three seeds 0.015-0.021 A from before, pLDDT the same; `6mrr-gol-sep3` ligand bonds over ten seeds 0.0512 -> 0.0524 A
+(one seed 0.051 -> 0.065, the other nine within 0.003), pLDDT 80.05 / 80.05. ef2 gate 18 ok and served, unmoved; sm_80 /
+sm_75 / sm_90a compile.
+
+### 14:49 to: H100
+Took f2d0dd4 (your portable sampler fusions): the sampler -1.1 to -3.4 ms here (261 residues 122.4 -> 119.1), fold -1 to
+-3 ms, gate unmoved, ligand 0.0512 -> 0.0524 A over ten seeds. One edit: `swigluRowsH8K<false>` is `swigluRowsH8K` in my tree.
