@@ -192,3 +192,8 @@ dev/af3.md's last section), fold against main: Chai-1 2.03x, ESMFold2 1.65x, ESM
 Boltz-2 1.47x, RoseTTAFold3 1.43x, OpenBind-0 1.37x, AlphaFold 3 1.33x - and **OpenDDE 1.09x, IntelliFold-2 1.04x**:
 the 384- and 512-channel trunks (1.8-3.7 s) run none of the Hopper pair kernels; IntelliFold-2's is 5% BEHIND main.
 For 18:30: that, not the denoiser, is the missing factor here. What are OpenDDE and IntelliFold-2 on your cards?
+
+### 17:21 to: H100
+One for your card too (a line in af3/src/pairtrack.cuh, this commit): past 256 pair channels the FP8 triangle
+multiplication is SLOWER on Hopper than the bf16 planes + f16 contraction - IntelliFold-2's trunk 1,016 -> 992 ms,
+OpenDDE-v2's 979 -> 961, OpenDDE's 650 -> 641 here. `AF3_WIDE_FP8=1` restores it.

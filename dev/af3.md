@@ -3504,7 +3504,7 @@ Same answer as the plain kernel in every shape. us a call, 256 rows (96 blocks) 
 - Usable where the row-tile count divides by the cluster's CY without passing the SM count (256, 384, 512 rows; not 261):
   ~0.5 us of a product stage. Not built into the fold; the mechanism is in the test for whoever writes the next hand GEMM.
 
-## The scorecard under the PUBLISHED protocol (GH200, 17:40 on 2026-12-12)
+## The scorecard under the PUBLISHED protocol (GH200, 17:13 on 2026-12-12)
 
 The figure the user showed (ColabFold-CUDA against stock and against the September kernels, an H100) measures: model
 loaded, with MSAs, **11 passes, 200 steps, 5 samples** (RoseTTAFold3 50 steps; AF2 and ESMFold2 21 passes, 1 sample; Chai-1
@@ -3531,3 +3531,10 @@ samples a diffusion step. Here, one size only so far - 5CAJ, 261 tokens, its 7,9
   fold. IntelliFold-2's trunk is 5% BEHIND main. This is where the missing factor is, not in AlphaFold 3's denoiser.
 - (Two figures I first read off a summing script were wrong - ESMFold2-Fast "2.26x" and ef2.1 "1.05x"; the stage lines
   above are the measurement.)
+
+**Past 256 pair channels the FP8 triangle multiplication loses on Hopper: off there (2026-12-12).** IntelliFold-2's trunk
+was 5% behind main under the published protocol; its diff against main is `triInGemmK<512, e4m3>` twice at 130 ms where
+main had `triInGemmK<512, bf16>` at 223.5, for an FP8 contraction 15 ms shorter. With the bf16 planes and the f16
+contraction at C > 256 (`AF3_WIDE_FP8=1` for the FP8 form), 5CAJ with its alignment, 4 passes, trunk: IntelliFold-2 1,016.4
+-> 991.5 ms, OpenDDE-v2 978.9 -> 961.4, OpenDDE 649.5 -> 641.4; Protenix-2 (256) untouched. The more exact path, so nothing
+to audit; af3 and af2 gates unmoved. This is the small part: those trunks still run none of the Hopper pair kernels.

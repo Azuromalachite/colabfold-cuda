@@ -1214,7 +1214,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       // FP8 operands where the card has FP8 tensor instructions (fp8Tensor, at 128 and 256 channels): both directions in
       // the outgoing layout - the incoming one's input kernel reading the pair transposed (RectMap's T) - through an e4m3
       // GEMM into the bf16 product, on a plane padded to 16 (an FP8 GEMM's leading dimensions)
-      const bool f8 = bf16Tensor() && (fp8Tensor() || fp8TriHopper());
+      // (a Hopper card past 256 channels - OpenDDE's 384, IntelliFold-2's and OpenDDE-v2's 512: the e4m3 planes cost triInGemmK
+      // more than the FP8 contraction gives back - IntelliFold-2's trunk 1,019.5 / 994.6 ms with and without on 5CAJ with its
+      // alignment, OpenDDE-v2's 979.3 / 959.1, OpenDDE's 646.6 / 641.2 - so the bf16 planes and the f16 contraction there.
+      // AF3_WIDE_FP8=1 for the FP8 form)
+      static const bool wideFp8 = getenv("AF3_WIDE_FP8") && atoi(getenv("AF3_WIDE_FP8"));
+      const bool f8 = bf16Tensor() && (fp8Tensor() || fp8TriHopper()) && !(fp8TriHopper() && C > 256 && !wideFp8);
       // (...a Hopper card: to the next 32 at the padded sizes where cuBLASLt's FP8 contraction is 7%+ faster there than on the
       // odd 16 below - ef2/src/trunk.cuh's table, the same sizes at 128 planes as at 256 (us a call, 128: 272 20 / 288 18, 304
       // 25 / 320 21, 528 81 / 544 65, 688 151 / 704 105). AF3_LP32=0 for 16)
