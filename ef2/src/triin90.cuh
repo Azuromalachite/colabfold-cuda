@@ -808,14 +808,19 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ Pa
               gB0 = i2f(acc[base + 4 * q + 2]) * (riB * ciG.x); gB1 = i2f(acc[base + 4 * q + 3]) * (riB * ciG.y);
               pA0 = i2f(acc[base + 4 * (q + 4) + 0]) * (riAm * ciP.x); pA1 = i2f(acc[base + 4 * (q + 4) + 1]) * (riAm * ciP.y);
               pB0 = i2f(acc[base + 4 * (q + 4) + 2]) * (riBm * ciP.x); pB1 = i2f(acc[base + 4 * (q + 4) + 3]) * (riBm * ciP.y);
+              gA0 = sigm(gA0); gA1 = sigm(gA1); gB0 = sigm(gB0); gB1 = sigm(gB1);
             } else {
-              gA0 = acc[base + 4 * q + 0] * p.inv; gA1 = acc[base + 4 * q + 1] * p.inv;
-              gB0 = acc[base + 4 * q + 2] * p.inv; gB1 = acc[base + 4 * q + 3] * p.inv;
-              pA0 = acc[base + 4 * (q + 4) + 0] * invA; pA1 = acc[base + 4 * (q + 4) + 1] * invA;
-              pB0 = acc[base + 4 * (q + 4) + 2] * invB; pB1 = acc[base + 4 * (q + 4) + 3] * invB;
+              // p.inv is a power of two (pack8K below). Fold it into the sigmoid's argument
+              // and result so the projection needs no separate rescale. The unmasked path's
+              // padding contributes a zero scale, and a general mask still applies last.
+              const float hi = 0.5f * p.inv, ha = 0.5f * invA, hb = 0.5f * invB;
+              gA0 = fmaf(tanhf_(acc[base + 4 * q + 0] * hi), ha, ha); gA1 = fmaf(tanhf_(acc[base + 4 * q + 1] * hi), ha, ha);
+              gB0 = fmaf(tanhf_(acc[base + 4 * q + 2] * hi), hb, hb); gB1 = fmaf(tanhf_(acc[base + 4 * q + 3] * hi), hb, hb);
+              pA0 = acc[base + 4 * (q + 4) + 0]; pA1 = acc[base + 4 * (q + 4) + 1];
+              pB0 = acc[base + 4 * (q + 4) + 2]; pB1 = acc[base + 4 * (q + 4) + 3];
             }
-            float a0 = __fmul_rn(sigm(gA0), pA0), a1 = __fmul_rn(sigm(gA1), pA1);
-            float b0 = __fmul_rn(sigm(gB0), pB0), b1 = __fmul_rn(sigm(gB1), pB1);
+            float a0 = __fmul_rn(gA0, pA0), a1 = __fmul_rn(gA1, pA1);
+            float b0 = __fmul_rn(gB0, pB0), b1 = __fmul_rn(gB1, pB1);
             if constexpr (HAS_MASK) { a0 = __fmul_rn(a0, mA); a1 = __fmul_rn(a1, mA); b0 = __fmul_rn(b0, mB); b1 = __fmul_rn(b1, mB); }
             pk[q] = pack_e4m3x4(a0, b0, a1, b1);
           }
