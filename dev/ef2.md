@@ -1189,3 +1189,13 @@ operands for that one plan (0.3 ms once a shape). The sampler, first pick / time
 99.1 / 99.8, 261 99.7 / 99.3, 300 103.8 / 104.3, 320 104.1 / 104.1, 512 119.6 / 120.1. Nothing: 0.6 us of a product that
 overlaps its neighbours in a replayed graph is not 0.6 us of the step. Reverted. (A fused token transition on wgmma is
 not the answer either at these sizes: four 64-row tiles would use 4 of 132 SMs where the library spreads the columns.)
+
+**The sampler's token transition: the widening and its SwiGLU in one kernel, AlphaFold 3's tokup90.cuh (2026-12-12).** The
+same 768 -> 3,072 shape as AlphaFold 3's denoiser, so the same kernel (dev/af3.md has what it is and what was not folded
+in): cuBLASLt's FP8 GEMM and `swigluRowsHK` become `tokUp90K`, reading the adaptive LayerNorm's e4m3 rows at x8 and writing
+the gated activation e4m3 at x1/32. It runs where every block gets an SM (to 320 residues here), and the FP8 widening's
+floor drops from 192 to 64 residues where it does. The sampler, `EF2_TOKUP90` off / on: 128 residues 84.4 -> 82.7 ms, 150
+86.7 -> 84.3, 195 92.5 -> 90.4, 256 93.6 -> 92.3, 261 99.2 -> 96.8, 300 104.6 -> 101.1, 320 103.3 -> 101.4; 512 does not
+take it. 5CAJ at three seeds 0.02-0.04 A, pLDDT to 0.01. Ligand bonds over twelve seeds of 6mrr-gol-sep3 (83 tokens: the
+arm that also turns the FP8 widening on at that size) 0.0510 -> 0.0512 A, pLDDT 79.57 -> 79.56. ef2 and af3 gates unmoved;
+sm_80 and sm_75 compile.

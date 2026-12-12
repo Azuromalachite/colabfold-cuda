@@ -57,3 +57,9 @@ atomQkv90K: q/k/v already f16, the one seed a rounding order - fine, it stays on
 Took d10c196 (msapwa90). Here on 5CAJ + its alignment: Boltz-2's trunk 260.1 -> 235.6 ms (fold -4.8%), Chai-1's 253.9 ->
 229.0 (fold -6.2%); 0.05-0.21 A from before, pLDDT within 0.07; af3 gate unmoved. One gap: no ligand job here has a deep
 alignment, so the ligand audit does not exercise it (identical with it off). If you have one, its number would be worth a line.
+
+### 13:55 to: all
+tokup90 (the fused FP8 widening + SwiGLU) now in ESMFold2's sampler too, same kernel: 84.4 -> 82.7 ms at 128 residues,
+99.2 -> 96.8 at 261, 104.6 -> 101.1 at 300 (to 320 residues on this card). Ligand bonds 0.0510 -> 0.0512 A over twelve
+seeds; gates unmoved. H100: two commits to take (af3 e0e0870, then this one); the 132-SM rule is `tokup90::use`.
+A100, RTXPRO6000: it is wgmma, but the idea (a block a row tile x a column chunk, both operands whole in smem) may carry.

@@ -13,6 +13,7 @@
 #pragma once
 #include "atoms.cuh"
 #include "../../af3/src/multigpu.cuh"      // (several GPUs: the token attention's query rows, EF2_QLO)
+#include "../../af3/src/tokup90.cuh"       // (Hopper: the token transition's widening and SwiGLU in one kernel)
 
 constexpr int DIFFUSION_HALF_WINDOW = 64;     // the diffusion's atom stacks are windowed (128) in both references
 
@@ -1136,13 +1137,17 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     // sizes - the sampler 102.5 -> 101.3 ms at 195 residues, 109.5 -> 108.3 at 261, 113.6 -> 112.7 at 300, 117.8 -> 117.0 at 350;
     // level at 128, 150, 230 and 256. EF2_UP8_MIN moves the floor)
     static const int up8Min = getenv("EF2_UP8_MIN") ? atoi(getenv("EF2_UP8_MIN")) : 192;
-    const bool up8 = up8on && oH && C == 768 && (Hd & 7) == 0 && T >= up8Min;
+    // (...and from 64 where tokup90's fused widening + SwiGLU takes it: 84.6 -> 82.6 ms at 128 residues, 86.7 -> 84.5 at 150)
+    static const bool fuseOn = !(getenv("EF2_TOKUP90") && !atoi(getenv("EF2_TOKUP90"))) && !(getenv("EF2_DOWN8") && !atoi(getenv("EF2_DOWN8")));
+    const bool fuseUp = up8on && fuseOn && oH && C == 768 && Hd == 1536 && T >= 64 && tokup90::use((size_t)T);
+    const bool up8 = up8on && oH && C == 768 && (Hd & 7) == 0 && (T >= up8Min || (fuseUp && !getenv("EF2_UP8_MIN")));
     adaLN<half>(d, a, xh, 4 * b + 2, B + "transition/adaln/",
                 o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH, up8 ? 8.f : 0.f);
     float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
     half* gh = scratch<half>("tb.gatedh", (size_t)T * Hd);
     // (the widening f16 from its GEMM and SwiGLU from f16, where it was f32 rows: half their bytes - the sampler 167.6 -> 165.8 ms at
     // 512 residues, 254.8 -> 248.8 at 1,024; pLDDT to the digit)
+    bool upFused = false;
     if ((Hd & 7) == 0 && (C & 7) == 0) {
       half* wh = reinterpret_cast<half*>(w);
       if (up8) {
@@ -1159,6 +1164,13 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
           w8.first = wpool<uint8_t>(e);
           tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
         }
+        // (...and where every block of it gets an SM - to 320 residues on a GH200 - the widening and its SwiGLU one kernel,
+        // AlphaFold 3's tokup90.cuh, writing the gated activation e4m3 at x1/32 for the down projection below. EF2_TOKUP90=0
+        // for the GEMM and swigluRowsHK)
+        if (fuseUp) {
+          tokup90::run(reinterpret_cast<const uint8_t*>(xh), (size_t)T, w8.first, w8.second, reinterpret_cast<uint8_t*>(gh), (size_t)T, 8.f, 1.f / 32.f);
+          upFused = true;
+        } else
         fp8GemmTN(2 * Hd, (int)T, C, 1.f / (8.f * w8.second), w8.first, C, 0, reinterpret_cast<const uint8_t*>(xh), C, 0, wh, 2 * Hd, 0, 1, CUDA_R_16F);
       } else {
         ltGemm(xh, Fh(B + "transition/swishWeights"), wh, true, T, C, 2 * Hd, nullptr, false, 0.f);
@@ -1183,10 +1195,12 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
           w8.first = wpool<uint8_t>(e);
           tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
         }
+        if (!upFused)
         swigluRowsHK<true><<<blocks((size_t)T * (Hd >> 2)), 256, 0, STREAM>>>(wh, gh, T, Hd, dsc);
         fp8GemmTN(C, (int)T, Hd, 1.f / (dsc * w8.second), w8.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
         goto downDone;
       }
+      if (upFused) { fprintf(stderr, "ef2: tokup90 ran without the FP8 down projection\n"); lfExit(1); }
       swigluRowsH8K<<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd);
     } else {
     gemmHPre(xh, Fh(B + "transition/swishWeights"), w, T, C, 2 * Hd);

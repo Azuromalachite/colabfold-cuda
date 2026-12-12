@@ -107,7 +107,7 @@ inline void run(const uint8_t* rows8, size_t rowsAlloc, const uint8_t* w8, float
   (void)hook;
   uint8_t*& wp = packed[w8];
   if (!wp) {
-    wp = tri90_wpool8((size_t)2 * I * C);
+    wp = wpool<uint8_t>((size_t)2 * I * C);
     packK<<<(unsigned)(((size_t)2 * I * C + 255) / 256), 256, 0, STREAM>>>(w8, wp);
   }
   Params p;
