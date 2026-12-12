@@ -938,3 +938,32 @@ AlphaFold 3 trunk 1.18x, diffusion 1.22x, fold 1.20x; Boltz-2 1.70 / 1.28 / 1.51
 is 400 blocks; this card holds 376 (two an SM), so 24 ran as a second wave costing a whole first: 20.4 us a call against
 14.0 at four samples. Six warps a block (240 blocks) -> 15.2 us; AlphaFold 3 / Boltz-2 / Protenix-2 diffusion -4.2 to -4.8%
 under the protocol (flash.cuh, cc 12 only - your resident counts differ: count yours at 5 samples). H100: thanks, noted.
+
+## 2026-12-12: the waves term is the LATENCY-bound kernels' only - four more things measured and not taken
+
+- **32-key tiles for the token attention** (three blocks an SM, to put 450-512 tokens x 5 samples in one wave): us a call at
+  450 tokens 34.1 (four warps, 64 keys) -> 43.1 / 38.6 / 36.1 (four / five / six warps, 32 keys); at 512 35.8 -> 47.0 / 41.3 /
+  43.3. A block's time is its key tiles'; slower.
+- **`flash8` (the 128-channel pair attention), warps with no query below n computing nothing** (at 261 tokens the fifth
+  query tile holds 5 queries: 9 of its 12 warps): the kernel 63.5 us either way, trunks level, byte-identical. It is two
+  12-warp blocks an SM by registers and shared memory both, 1,740 blocks on 376 resident: bound by blocks x a block's
+  latency, not by its arithmetic.
+- **`tf8::transitionUpF8K` at twelve warps a block** (192 rows: 355 blocks, one wave, where eight warps are 533 on 376
+  resident): 125.4 -> 123.0 us, ESMFold2.1's trunk 182.1 -> 180.9 ms - noise. This one IS at its arithmetic: 71 GFLOP a
+  call, 80 us at the e4m3 pipe, 65% of it. So: count waves for a kernel whose work is far under the pipe (attention at
+  5-12% of it), not for one already at 40-65%.
+- **fp8GemmTN's timed pick for the batched triangle contraction** (the probe: 128 x 512^3 75.5 us for the heuristic's
+  first, 61.8 for tile 20; 128 x 464^3 72.7 against 58.6 with k padded to 512): in the fold AlphaFold 3's trunk 482.3 ->
+  481.4 ms at 512 tokens, level at 384 and 261. Not taken. Three times now a cuBLASLt candidate that wins the isolated
+  probe has not won in the fold (this, the pair transition's second GEMM, the A100's list) - the fold's operands are cold
+  and its neighbours share the L2; only the denoiser's small products carried over.
+- If every kernel ran AT its bound (an estimate, AlphaFold 3, published protocol, 261 tokens): trunk 395 -> ~335 ms, the
+  denoiser's transformer 81 -> ~42 us a block step (q|k|v|gate 24.3 -> 13.8, attention 15.2 -> ~5, up 13 -> 6.9, the other
+  products 17 -> 7, the rest as it is) so diffusion 502 -> ~313, fold ~680 ms = **1.68x of main**. The fold today is 929
+  (1.23x). 2x of main for AlphaFold 3 on this card is past the bound of these formulations; Chai-1 (1.76x) is the one in reach.
+
+### 20:42 to: all
+The waves term (blocks against resident blocks) pays only where a kernel's work is far under the pipe: the token attention
+yes; flash8 with dead warps skipped, the pair transition at 12 warps (one wave), 32-key token tiles - all level or slower
+here (numbers above). And a caution from three tries: a cuBLASLt candidate that wins an isolated probe by 15-20% (pair
+transition's second GEMM, the batched contraction) did not move the fold; only the denoiser's small FP8 products did.
