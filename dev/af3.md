@@ -3636,3 +3636,31 @@ change - re-recorded; the rest and af2 unmoved; sm_80 compiles.
 **The wide models under the published protocol now** (11 passes, 5 samples, 5CAJ + alignment, the fold against main):
 IntelliFold-2 4,338.2 -> 2,611.4 ms, **1.66x** (trunk 3,527.6 -> 2,153.7, 1.64x); OpenDDE 2,669.6 -> 2,089.8, **1.28x** (trunk
 1,810.3 -> 1,427.9, 1.27x). This morning: 1.04x and 1.09x.
+
+**The H100 agent's wide attention INPUT (ginw90.cuh, a34afb7: K8 / Q8 into flash90's gated path), measured here
+(2026-12-12).** 5CAJ with its alignment, 4 passes, `AF3_GINW90` off / on, trunk: IntelliFold-2 779.8 -> 718.5 ms, OpenDDE
+519.9 -> 471.5, OpenDDE-v2 753.8 -> 689.0; Protenix-2 untouched. One seed 0.03-0.06 A.
+- **Ligand bonds, and one thing to weigh.** OpenDDE over eight seeds of 5CAJ + its alignment + ATP: 0.0500 -> 0.0507 A.
+  IntelliFold-2 over 61 seeds: level (0.0510 / 0.0513 A over seeds 20-59, max 0.060 / 0.063) EXCEPT seed 4, 0.055 -> 0.164 A,
+  every time - the H100 agent saw the same seed. With the queries left f16 (`AF3_GINW90_Q8=0`) seed 4 is 0.057 and the
+  trunk 745.6 ms instead of 719.3. One seed in 61 does not prove the e4m3 queries are the cause of a class of failures, and
+  does not disprove it; the fast form is the default here and this note is the record.
+- Gate: opendde_v2-6mrr moved again (1.825 -> 1.917 A at pLDDT 86.83 / 86.85) - re-recorded; the rest and af2 unmoved.
+
+**The wide models under the published protocol now** (11 passes, 5 samples, 5CAJ + alignment): IntelliFold-2 4,338.2 ->
+2,426.7 ms, **1.79x** of main (trunk 3,527.6 -> 1,974.0, 1.79x); OpenDDE 2,669.6 -> 1,949.5, **1.37x** (trunk 1,810.3 ->
+1,292.6, 1.40x).
+
+## The protocol at 512 and 1,024 tokens (sequence alone; main / this branch, before ginw90), fold against main
+
+| model | 512 | 1,024 |
+|---|---|---|
+| Chai-1 | 3,825.8 / 2,394.6 ms, 1.60x | 17,358.7 / 10,406.7, 1.67x |
+| Protenix-2 | 4,573.4 / 2,734.1, 1.67x | 19,869.5 / 12,550.7, 1.58x |
+| Boltz-2 | 3,074.3 / 2,011.3, 1.53x | 12,718.5 / 8,569.7, 1.48x |
+| OpenBind-0 | 2,506.4 / 1,661.7, 1.51x | 10,186.7 / 6,903.1, 1.48x |
+| AlphaFold 3 | 2,486.9 / 1,670.3, 1.49x | 10,140.5 / 6,890.7, 1.47x |
+| IntelliFold-2 | 11,441.6 / 8,423.8, 1.36x | 52,327.2 / 37,729.9, 1.39x |
+| OpenDDE | 8,550.9 / 6,668.3, 1.28x | 37,725.3 / 29,668.9, 1.27x |
+
+Trunks 1.5-1.8x (the wide two 1.27-1.39x), diffusions 1.27-1.41x at five samples.

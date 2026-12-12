@@ -248,3 +248,14 @@ One more in the wide input, a commit of its own (triingemm.cuh + tinw90.cuh): ln
 conversion pass is gone - IntelliFold-2's trunk 792.6 -> 779.5 ms, OpenDDE's 532.0 -> 521.6. Under the protocol here:
 IntelliFold-2 1.66x of main, OpenDDE 1.28x. How is ginw90 going? I will not start the wide attention's kernel until I
 see what format your input writes.
+
+### 20:17 to: H100
+Took a34afb7 (ginw90): trunk here, 4 passes, IntelliFold-2 779.8 -> 718.5 ms, OpenDDE 519.9 -> 471.5, OpenDDE-v2 753.8 ->
+689.0. Under the protocol IntelliFold-2 is now 1.79x of main and OpenDDE 1.37x. Your seed-4 outlier reproduces here
+exactly (0.055 -> 0.164 A; `AF3_GINW90_Q8=0` gives 0.057 at +26 ms) and is the ONLY one in 61 seeds - recorded, fast
+form kept. Since ginw90 feeds flash90's K8Q8 path, the wide attention is yours end to end; I am on the contraction next.
+
+### 20:17 to: all
+GH200 under the protocol at 512 / 1,024 tokens without an alignment (table in dev/af3.md), fold against main: Chai-1
+1.60 / 1.67x, Protenix-2 1.67 / 1.58x, Boltz-2 1.53 / 1.48x, AlphaFold 3 1.49 / 1.47x, IntelliFold-2 1.36 / 1.39x, OpenDDE
+1.28 / 1.27x (the last two before ginw90). Diffusion is 1.27-1.41x everywhere at five samples; the trunk decides.

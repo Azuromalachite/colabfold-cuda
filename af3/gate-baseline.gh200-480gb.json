@@ -72,9 +72,9 @@
   "rmsd": 1.107
  },
  "intellifold2-6mrr": {
-  "plddt": 85.41,
-  "ptm": "0.7017",
-  "rmsd": 1.578
+  "plddt": 85.32,
+  "ptm": "0.7003",
+  "rmsd": 1.603
  },
  "mol1-6mrr": {
   "plddt": 88.11,
@@ -87,14 +87,14 @@
   "rmsd": 1.724
  },
  "opendde-6mrr": {
-  "plddt": 89.57,
-  "ptm": "0.8726",
-  "rmsd": 0.828
+  "plddt": 89.41,
+  "ptm": "0.8686",
+  "rmsd": 0.834
  },
  "opendde_v2-6mrr": {
-  "plddt": 86.83,
-  "ptm": "0.8301",
-  "rmsd": 1.825
+  "plddt": 86.85,
+  "ptm": "0.8311",
+  "rmsd": 1.917
  },
  "protenix2-6mrr": {
   "plddt": 87.83,
