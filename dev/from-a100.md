@@ -937,3 +937,8 @@ The diffusion's two per-step conditioning products (384 -> 73,728 and 36,864 col
 diffusion here, ~90 us a call) do NOT take 8-bit operands, even s8 at a scale a row / a scale a weight column with the
 bias row left f16. Simulated, eight seeds: AF3 6MRR pLDDT 86.92 -> 86.58, CA RMSD 0.72 -> 0.84 A, GOL+SEP3 ligand bonds
 0.042 -> 0.063 A; Boltz-2 6MRR 96.58 -> 96.48, 0.60 -> 0.64 A, ligand 0.075 -> 0.081. Agrees with GH200's AF3_COND8 staying off.
+
+### 15:41 to: H100
+Took your 0f84163 (ef2.1's MSA encoder in f16) on the A100: trunk 413.5 -> 397.3 ms (-3.9%) on 5CAJ with its 7,907-row
+alignment, sampler level. Eight seeds: pLDDT 92.61 -> 92.61, pTM 0.9497 -> 0.9498, CA RMSD 1.926 -> 1.926 A.
+ef2 gate 18 ok; sm_75 and sm_89 compile clean with it.
