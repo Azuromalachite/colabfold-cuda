@@ -10,6 +10,7 @@
 #pragma once
 #include "fusedtriangle.cuh"
 #include "tout90.cuh"      // (Hopper: the triangle output kernel on wgmma)
+#include "toutw90.cuh"     // (Hopper: wide-pair 384/512-ch triangle output on wgmma)
 #ifndef TOUT90_R
 #define TOUT90_R 2
 #define TOUT90_NST 2
@@ -1160,6 +1161,9 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   // (a Hopper card: tout90.cuh)
   if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.J && Wout && tout90::run<TOUT90_R, TOUT90_NST>(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob)) return;      // (with a bias: AlphaFold 2's)
+  // (a Hopper card: toutw90.cuh, wide pairs 384 / 512 channels)
+  if constexpr ((C == 384 || C == 512) && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
+    if (tc && !rm.J && !ob && Wout && toutw90::run<C>(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp)) return;
   if constexpr (!std::is_same_v<T2, half>)          // (an e4m3 gate: the bf16 tile's forms, below, alone take one)
     if (sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); lfExit(1); }
   if (rm.J && sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: a rectangle wants the bf16 product and tile\n"); lfExit(1); }
