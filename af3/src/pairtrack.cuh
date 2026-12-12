@@ -1443,6 +1443,30 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     tri90::transition(x, rows, pre + ".", true, into(x), I);  // (chai-1's parallel update: the residual into(x); its hidden width 512)
     return;
   }
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use8(C, I, rows)) {
+    // Hopper, a bf16 wide pair with FP8 on: LN->e4m3 + persistent ping-pong wgmma m64n256k32 SwiGLU.
+    // Default writes e4m3 gated at x2 (max +-224, no clipping) -> fp8GemmTN; AF3_GLU90_DOWN8=0 keeps bf16 down-projection.
+    using B16 = __nv_bfloat16;
+    const size_t rowsPer = std::max<size_t>(glu90::BM, std::min<size_t>(rows, ((size_t)1 << 29) / I) / glu90::BM * glu90::BM);
+    const size_t chunk = std::min(rowsPer, rows);
+    uint8_t* x8 = scratch<uint8_t>("tr.x8", chunk * C);
+    if (glu90::down8On()) {
+      uint8_t* gated8 = scratch<uint8_t>("tr.gated8", chunk * I);
+      for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+        size_t r = std::min(rowsPer, rows - r0);
+        glu90::upDown8(reinterpret_cast<const B16*>(pairRow(x, r0, C)), reinterpret_cast<B16*>(pairRow(into(x), r0, C)),
+                       r, C, I, pre, x8, gated8);
+      }
+    } else {
+      B16* gated = scratch<B16>("tr.gatedbf", chunk * I);
+      for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+        size_t r = std::min(rowsPer, rows - r0);
+        glu90::up8Bf16(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, x8, gated);
+        linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
+      }
+    }
+    return;
+  }
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use(C, I, rows)) {
     // Hopper, a bf16 pair: the widening as a wgmma GEMM with the LayerNorm folded into it (glu90.cuh), then the second GEMM into the
     // pair as below. Rows a chunk within the same 512M-element budget for the [rows, I] gated activation
