@@ -346,16 +346,16 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   dim3 grid = rowTiles <= 65535 ? dim3(NT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * NT), 1);
   if (tr) {
     WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
-    if constexpr (sizeof(TA) == 2 && (C == 384 || C == 512)) {
-      if (tinw90::run<C>(X, Wg, pre, mask, reinterpret_cast<__nv_bfloat16*>(a), reinterpret_cast<__nv_bfloat16*>(b), t2, n, np, cs, true)) return true;
+    if constexpr (C == 384 || C == 512) {
+      if (tinw90::run<C>(X, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1)) return true;
     }
     static LF_TLS bool attrT = false;
     if (!attrT) { smemAttr((triInGemmK<C, TA, true>), (int)smem); attrT = true; }
     triInGemmK<C, TA, true><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs);
   } else {
     WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
-    if constexpr (sizeof(TA) == 2 && (C == 384 || C == 512)) {
-      if (tinw90::run<C>(X, Wg, pre, mask, reinterpret_cast<__nv_bfloat16*>(a), reinterpret_cast<__nv_bfloat16*>(b), t2, n, np, cs, false)) return true;
+    if constexpr (C == 384 || C == 512) {
+      if (tinw90::run<C>(X, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1)) return true;
     }
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((triInGemmK<C, TA, false>), (int)smem); attr = true; }

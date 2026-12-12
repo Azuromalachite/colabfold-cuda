@@ -3607,3 +3607,11 @@ a 6MRR case that flips with any rounding change - re-recorded; the rest and af2 
 **The wide models under the published protocol after today's three changes** (11 passes, 5 samples, 5CAJ + alignment, fold
 against main): IntelliFold-2 4,338.2 -> 2,698.9 ms, **1.04x -> 1.61x** (trunk 3,527.6 -> 2,238.4); OpenDDE 2,669.6 -> 2,168.4,
 1.09x -> 1.23x (trunk 1,810.3 -> 1,502.7).
+
+**tinw90K with e4m3 planes (opt-in, `AF3_WIDE_FP8=1`): right, and not the win it should be (2026-12-12).** With the planes
+written e4m3 by the kernel itself the FP8 contraction comes back for the wide pairs at no conversion pass: IntelliFold-2's
+contraction 41.9 -> 26.2 ms a fold, 0.02-0.04 A from the bf16 path. But `tinw90K<512, e4m3>` is 162 ms where the bf16 form
+is 137, so the trunk is 820 against 811 (OpenDDE 552 / 547, OpenDDE-v2 792 / 784). Not the staging (a word a channel and an
+unpick at the store, in place of single bytes: no change). What differs is the FP8 path's incoming direction: half the calls
+read the mask and write the gating output at TRANSPOSED rows - 64 scattered rows a tile where the outgoing direction's are
+one run. Left opt-in; the default is unchanged (byte-identical to the gated build). af3 gate unmoved.

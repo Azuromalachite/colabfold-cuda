@@ -22,7 +22,7 @@ struct Params {
   CUtensorMap mx;            // X e4m3 [ppAlloc][C]: dims {C, ppAlloc, 1}, box {128, 64, 1}, 128B swizzle
   CUtensorMap mw;            // the weight tiles e4m3 [NT x 128 (n)][C (k)]: dims {C, NT x 128, 1}, box {128, 128, 1}, 128B swizzle
   const float* mask;         // [n][n] or null
-  __nv_bfloat16* a; __nv_bfloat16* b; half* t2;
+  void* a; void* b; half* t2;      // the planes: bf16, or (E8) e4m3 - a byte an element, for the FP8 contraction
   int n, np; long long pp, cs; int rowTiles; bool T;
   const unsigned* mxBits;    // the weight tiles' largest magnitude (a positive float's bits): the e4m3 scale is made from it
 };
@@ -70,10 +70,11 @@ template <int C, int S> __device__ __forceinline__ void slabs(float (&acc)[64], 
     slabs<C, S + 1>(acc, aU, wU);
   }
 }
+__device__ __forceinline__ uint32_t e8x2(float lo, float hi) { unsigned short r; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(hi), "f"(lo)); return r; }
 __device__ __forceinline__ uint32_t packB2(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
 #endif
 
-template <int C>
+template <int C, bool E8 = false>
 __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
@@ -153,20 +154,40 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
           const float ga1 = sigmH(acc[4 * (jj + 4) + 2] * inv), gb1 = sigmH(acc[4 * (jj + 4) + 3] * inv);
           const uint32_t x0 = packB2(acc[4 * jj] * inv * ga0 * m0, acc[4 * jj + 1] * inv * gb0 * m0);
           const uint32_t x1 = packB2(acc[4 * jj + 2] * inv * ga1 * m1, acc[4 * jj + 3] * inv * gb1 * m1);
+          if constexpr (E8) {
+            const uint32_t e0 = e8x2(acc[4 * jj] * inv * ga0 * m0, acc[4 * jj + 1] * inv * gb0 * m0);
+            const uint32_t e1 = e8x2(acc[4 * jj + 2] * inv * ga1 * m1, acc[4 * jj + 3] * inv * gb1 * m1);
+            // (one word a channel: [a(r0), b(r0), a(r0 + 8), b(r0 + 8)] - four single bytes each cost the kernel 25 ms a fold)
+            reinterpret_cast<uint32_t*>(sOa)[ch * 32 + 8 * warp + g] = e0 | (e1 << 16);
+          } else {
           sOa[ch * 64 + r0] = (uint16_t)x0; sOb[ch * 64 + r0] = (uint16_t)(x0 >> 16);
           sOa[ch * 64 + r0 + 8] = (uint16_t)x1; sOb[ch * 64 + r0 + 8] = (uint16_t)(x1 >> 16);
+          }
         }
       }
       barSync(1 + wg);
+      if constexpr (E8) {                 // a thread a (channel, sixteen rows): its eight words unpicked into a's and b's 16 bytes
+        const int ch = wt >> 2, w16 = wt & 3;
+        const long long qq = row0 + w16 * 16;
+        const uint4 lo = *reinterpret_cast<const uint4*>(reinterpret_cast<const uint32_t*>(sOa) + ch * 32 + 8 * w16);
+        const uint4 hi = *reinterpret_cast<const uint4*>(reinterpret_cast<const uint32_t*>(sOa) + ch * 32 + 8 * w16 + 4);
+        auto pick = [](const uint4& v, int sh) { return ((v.x >> sh) & 0xffu) | (((v.y >> sh) & 0xffu) << 8) | (((v.z >> sh) & 0xffu) << 16) | (((v.w >> sh) & 0xffu) << 24); };
+        if (qq < p.cs) {
+          const size_t at = (size_t)(t * 32 + ch) * (size_t)p.cs + (size_t)qq;
+          *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.a) + at) = make_uint4(pick(lo, 0), pick(hi, 0), pick(lo, 16), pick(hi, 16));
+          *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.b) + at) = make_uint4(pick(lo, 8), pick(hi, 8), pick(lo, 24), pick(hi, 24));
+        }
+      } else {
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
         const int idx = wt + 128 * i, ch = idx >> 3, piece = idx & 7;
         const long long qq = row0 + piece * 8;
         if (qq < p.cs) {
           const size_t at = (size_t)(t * 32 + ch) * (size_t)p.cs + (size_t)qq;
-          *reinterpret_cast<uint4*>(p.a + at) = *reinterpret_cast<const uint4*>(sOa + ch * 64 + piece * 8);
-          *reinterpret_cast<uint4*>(p.b + at) = *reinterpret_cast<const uint4*>(sOb + ch * 64 + piece * 8);
+          *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(p.a) + at) = *reinterpret_cast<const uint4*>(sOa + ch * 64 + piece * 8);
+          *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(p.b) + at) = *reinterpret_cast<const uint4*>(sOb + ch * 64 + piece * 8);
         }
+      }
       }
       barSync(1 + wg);
     } else {
@@ -190,9 +211,10 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
 }
 
 // where it runs: a Hopper card, C 384 or 512 (AF3_TINW90=0 for triInGemmK). X: the LayerNorm'd plane f16 [pp][C]; wTiles: triInGemmK's
+// e8: the planes e4m3 (a byte an element, unscaled - what the FP8 contraction takes) where they are bf16 otherwise
 template <int C>
-inline bool run(const half* X, const half* wTiles, const std::string& key, const float* mask, __nv_bfloat16* a, __nv_bfloat16* b, half* t2,
-                int n, int np, size_t cs, bool tr) {
+inline bool run(const half* X, const half* wTiles, const std::string& key, const float* mask, void* a, void* b, half* t2,
+                int n, int np, size_t cs, bool tr, bool e8) {
   static const bool on = hopperKernels() && !(getenv("AF3_TINW90") && !atoi(getenv("AF3_TINW90")));
   if (!on || (C != 384 && C != 512)) return false;
   using LY = Lay<C>;
@@ -219,9 +241,14 @@ inline bool run(const half* X, const half* wTiles, const std::string& key, const
   p.mxBits = w8.second; p.T = tr;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int G = std::max(1, sms / LY::NT);
-  static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed((tinw90K<C>), (size_t)LY::SMEM, "tinw90::tinw90K"); attr = true; }
-  tinw90K<C><<<(unsigned)(G * LY::NT), NTHR, LY::SMEM, STREAM>>>(p);
+  static LF_TLS bool attr = false, attr8 = false;
+  if (e8) {
+    if (!attr8) { smemAttrNamed((tinw90K<C, true>), (size_t)LY::SMEM, "tinw90::tinw90K<e4m3>"); attr8 = true; }
+    tinw90K<C, true><<<(unsigned)(G * LY::NT), NTHR, LY::SMEM, STREAM>>>(p);
+  } else {
+    if (!attr) { smemAttrNamed((tinw90K<C>), (size_t)LY::SMEM, "tinw90::tinw90K"); attr = true; }
+    tinw90K<C><<<(unsigned)(G * LY::NT), NTHR, LY::SMEM, STREAM>>>(p);
+  }
   return true;
 }
 }  // namespace tinw90
