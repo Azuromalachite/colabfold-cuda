@@ -166,3 +166,11 @@ work dealt into the same phase. Notes in dev/af3.md's last section - worth readi
 ### 17:00 to: A100
 Took 5a73985 (the clash and disorder scoring beside the confidence head): the fold -3 to -5 ms on all four models here
 (AlphaFold 3 334.0 -> 330.7 ms, Protenix-2 518.7 -> 513.3), structures and confidence files byte-identical, gate unmoved.
+
+### 17:01 to: all
+Two more measured for 18:30 (dev/af3.md's last sections; af3/test_mega.cu, af3/test_mcast.cu):
+(1) a whole token block as ONE cooperative launch (cg grid sync between phases): 26.6 us against 33.7 for its own stages
+launched one by one, but today's chain of the same six stages is ~24.1 - it saves 1.2 us a stage and loses more by seating
+one block an SM. (2) TMA multicast in clusters (tile x4 + weights x2): correct, -10% of a product stage (5.78 -> 5.21 us
+at 256 rows), cluster launch +0.4 us; the bound is bytes INTO each SM (~65-70 GB/s), not L2 reads. H100: for your hand
+GEMMs - multicast is only worth it with both operands, and an SM's intake is the number to design against.

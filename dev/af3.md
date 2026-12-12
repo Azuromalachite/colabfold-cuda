@@ -3477,3 +3477,29 @@ stage here is 5.5-7.2 us launched, cuBLASLt's and upSwiglu90K's are 4.0-5.7.
   a block against 30, AlphaFold 3 1.29x -> ~1.4x. Measured from two directions now; not 2x at this size.
 - **The lever this points at instead: the redundancy of those reads.** TMA can MULTICAST one L2 read into several blocks
   of a cluster. Tried next.
+
+**TMA multicast within a cluster, measured (af3/test_mcast.cu, 2026-12-12): right, and worth ~10% of a stage where the
+shapes allow.** The fused widening + SwiGLU, the grid 2-D (x a column chunk, y a row tile), blocks launched in clusters of
+CX x CY (`cudaLaunchKernelEx`, `cudaLaunchAttributeClusterDimension`): a row tile read from L2 once a cluster row and
+multicast into its CX blocks, a weight chunk once a cluster column into its CY (`cp.async.bulk.tensor ...
+.multicast::cluster` with a CTA mask; every block's mbarrier up and expecting behind one `barrier.cluster` before anyone
+issues; no trailing barrier needed - a block's own mbarrier holds it until every byte multicast into it has landed).
+Same answer as the plain kernel in every shape. us a call, 256 rows (96 blocks) / 261 rows:
+
+| form | 256 | 261 |
+|---|---|---|
+| no cluster | 5.78 | 5.75 |
+| cluster 1 x 1 (the cluster launch alone, no multicast) | 6.16 | 6.44 |
+| tile x2 / x4 / x8 | 6.00 / 5.84 / 5.80 | 6.23 / 5.89 / 5.84 |
+| weights x2 | 5.88 | 8.18 * |
+| tile x2 + weights x2 | 5.38 | 7.83 * |
+| **tile x4 + weights x2** | **5.21** | 7.62 * |
+| tile x2 + weights x4 | 5.24 | 8.50 * |
+
+(* five row tiles padded to six or eight for the cluster: 144 or 192 blocks, a second wave.)
+- A cluster launch costs ~0.4-0.7 us by itself, so the tile alone (x4, x8) only gets back to level.
+- With both operands multicast the stage's L2 reads fall from 17.6 MB to ~7.4 and the call is 0.57 us shorter (-10%):
+  **the reads are not most of it.** The same bytes still land in every block's shared memory; that delivery, ~65-70 GB/s
+  an SM, is the bound, and multicast does not change it.
+- Usable where the row-tile count divides by the cluster's CY without passing the SM count (256, 384, 512 rows; not 261):
+  ~0.5 us of a product stage. Not built into the fold; the mechanism is in the test for whoever writes the next hand GEMM.
