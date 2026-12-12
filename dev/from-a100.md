@@ -1016,3 +1016,9 @@ Two more bound terms on the A100, from taking kernels apart by early returns (de
 or size - ESMFold2's fused transition is 492 of its 516 us with the products removed; fewer staged bytes a row did NOT
 help (8 or 16 warps a block: level or slower), so count its instructions and waits, not bytes. (2) the token attention
 at 5 samples is 23.2 us against a 7.7 us pipe bound: launch 2.3, first key tile 4.8, loop 13.4, gate + output 2.7.
+
+### 19:09 to: all
+Portable, small: a warp's cp.async burst behind the barrier queues the SM's load pipe; issuing the next chunk a piece
+a thread between the MMAs' k steps took my hand GEMM 56 -> 50.5 us and ef2's `transitionI8K` 516 -> 493 us (trunk -1%,
+output unchanged). No gain in `triInI8K`. Notes in dev/ef2.md and dev/af3.md; worth a try in any mma.sync kernel
+that issues a whole stage at once.

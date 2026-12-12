@@ -1064,3 +1064,17 @@ The transition, by parts (ef2/test_transi8f.cu's harness, the kernel edited in a
   its instructions and waits a chunk, not its bytes.
 A realistic floor for this design is ~360 us (pipe + fixed); the 150 us above it is spread over the gate (40), the
 staging (115) and their imperfect overlap. No change here pays for itself.
+
+### The fused transition's loads spread between its products (A100, 2026-12-12): trunk -1%
+
+`ti8f::transitionI8K` issued the next chunk's weights in one burst behind the barrier. The hand-GEMM probe
+(dev/af3.md, "The hand GEMM again") showed a warp waits in its cp.async for the SM's load pipe, so a burst from every
+warp queues them all ahead of their products. The loads now go a piece a thread at a time between the widening's k
+steps: the same bytes into the same stage, output unchanged (the harness's relRMS and guard count identical).
+- kernel alone: 516 -> 493 us a call at 261 tokens (68,121 rows; arithmetic bound 237, so 2.2x -> 2.1x); 150-512
+  tokens 0.5-4% (227 -> 218 at 150, 1,362 -> 1,356 at 450), never behind.
+- whole fold, 5CAJ, 21 passes: ESMFold2.1 with the alignment trunk 2,080-2,086 -> 2,063-2,071 ms; the fast model
+  773-777 -> 765-768. pLDDT / pTM unchanged (92.10 / 0.9428; 91.60 / 0.9457). ef2 gate all ok.
+- not taken: spreading the loads over both products (INTER 2: 511 us, and behind at 384+ tokens); the same change in
+  `tri8::triInI8K` (229 -> 231 us at 261, level or behind at 150-512) - its step already interleaves two tiles' loads
+  with eight MMAs a k step.

@@ -335,6 +335,24 @@ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, con
     }
     cpCommit();
   };
+  // ...and the chunks after the first, a piece a thread at a time BETWEEN the widening's k steps rather than in one burst
+  // behind the barrier: a warp waits in its cp.async for the SM's load pipe, and every warp issuing eight at once queues
+  // them all ahead of their products. The same bytes into the same stage; 516 -> 493 us a call at 261 tokens (68,121
+  // rows), 1% at 150-512, never behind (A100; the triangle input's kernel, tried the same way, gains nothing)
+  constexpr int P1 = (2 * NC * C / 16) / (WARPS * 32), P2 = (C * NC * 2 / 16) / (WARPS * 32);
+  static_assert((2 * NC * C / 16) % (WARPS * 32) == 0 && (C * NC * 2 / 16) % (WARPS * 32) == 0, "whole pieces a thread");
+  auto piece = [&](int j, int st, int sl) {
+    const unsigned char* src = Wq + (size_t)j * CHUNK;
+    unsigned char* dst = stages + st * STAGE;
+    if (sl < P1) {
+      const int pc = threadIdx.x + sl * WARPS * 32, row = pc / (C / 16), col = (pc % (C / 16)) * 16;
+      cpAsync16(dst + row * LDW + col, src + (size_t)row * C + col, true);
+      if (sl == 0 && threadIdx.x < INVB / 16) cpAsync16(dst + W1B + threadIdx.x * 16, src + (size_t)2 * NC * C + threadIdx.x * 16, true);
+    } else {
+      const int pc = threadIdx.x + (sl - P1) * WARPS * 32;
+      cpAsync16(dst + W1B + INVB + (pc / (NC / 8)) * LD2 + ((pc % (NC / 8)) ^ swz(pc / (NC / 8))) * 16, src + (size_t)2 * NC * C + INVB + (size_t)pc * 16, true);
+    }
+  };
   issue(0, 0);
   uint32_t xa[C / 32][4];
   float invA = 0.f, invB = 0.f;
@@ -372,7 +390,7 @@ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, con
     const int st = j & 1;
     cpWait<0>();
     __syncthreads();
-    if (j + 1 < chunks) issue(j + 1, st ^ 1);
+    const bool more = j + 1 < chunks;
     const unsigned char* Wa = stages + st * STAGE;
     const unsigned char* Wb = Wa + NC * LDW;
     const float* inv = reinterpret_cast<const float*>(Wa + W1B);
@@ -388,7 +406,12 @@ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, con
         ti8::mmaS8(ha[nt], xa[ks], f[0], f[1]);
         ti8::mmaS8(hb[nt], xa[ks], f[2], f[3]);
       }
+      if (more) {
+#pragma unroll
+        for (int sl = 0; sl < P1 + P2; ++sl) if (sl * (C / 32) / (P1 + P2) == ks) piece(j + 1, st ^ 1, sl);
+      }
     }
+    cpCommit();
     // the chunk gated: an m16n8k16 A fragment (rows g and g + 8; hidden columns 2 tig.., 8 + 2 tig..)
     uint32_t ga[NC / 16][4];
 #pragma unroll
