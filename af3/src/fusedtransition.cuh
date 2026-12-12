@@ -682,10 +682,13 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
   return true;
 }
 inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::string& pre) {
-  // (64 channels - the MSA's transition: the one-tile 4-warp SwiGLU form, AF2's MSA kernel with AF3's gate)
-  if (C == 64 && !PAIR16 && ccMajor() >= 8)
+  // (64 channels - the MSA's transition: Hopper resident-weight wgmma kernel, else the one-tile 4-warp SwiGLU form)
+  if (C == 64 && !PAIR16 && ccMajor() >= 8) {
+    if (tr90::run64(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                    Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
     return fusedTransitionRaw<false>(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                                      Wh(pre + ".transition1"), Wh(pre + ".transition2"));
+  }
   if (C != 128 || I % FT_NC) return false;
   // a B200: the AF3 form on tcgen05 (pair_tc5.cuh)
   if (ptc::transTcRun(PAIR16, x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
@@ -693,9 +696,6 @@ inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::stri
   // a Hopper card: the AF3 form on wgmma and TMA (trans90.cuh)
   if (tr90::run(PAIR16, x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                 Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
-  // (a Hopper card, f32 rows - the MSA track at 128 channels: the same kernel reading and writing the rows where they lie)
-  if (!PAIR16 && tr90::runF32(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
-                              Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
   // (a small pair: four warp sets - transitionSets)
   if (transitionSets<false>(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                             Wh(pre + ".transition1"), Wh(pre + ".transition2"), nullptr, nullptr)) return true;
