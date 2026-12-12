@@ -1922,6 +1922,7 @@ __global__ void addMsaColsK(float* msa, const float* x, int S, int n, int i0, in
   msa[((size_t)s * n + i0 + ii) * Cm + c] += x[t];
 }
 #include "msapwa.cuh"
+#include "msapwa8.cuh"
 template <class T>
 void msaAttentionSharded(Trunk& t, const std::string& pre) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
@@ -2072,6 +2073,34 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     wT = wh;
   }
   int Sc = blocked ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * std::max(Wd, Cm)))) : S;
+  // (an sm_12x card, Boltz-2's shape: the values, the gate and the gated sums as bytes - msapwa8.cuh)
+  if constexpr (std::is_same_v<T, half>) {
+    if (!blocked && ln && S > OPM_SHALLOW && pwa8::has(d, heads, Cm)) {      // (a deep alignment: below it nothing is gained)
+      static const float vs = getenv("PWA8_VS") ? (float)atof(getenv("PWA8_VS")) : 1.f, os = getenv("PWA8_OS") ? (float)atof(getenv("PWA8_OS")) : 4.f;
+      // (the values at 1 - |v| to 448; 47 on 5CAJ under Boltz-2, 115 under Chai-1 - and the gated sums at 4, to 112: 13 and 30)
+      static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight: forgotten with it)
+      static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+      (void)hook;
+      std::string wvg = concatColumns(pre + ".vg~stack", 1, {{pre + ".vProjection", Cm * Wd, false},
+                                                             {pre + ".gatingQuery", Cm * Wd, false}});
+      const half* wv = Wh(wvg);
+      const half* wo = Wh(pre + ".outputProjection");
+      auto& w8 = packed8[wo];
+      if (!w8.first) {                                   // [Cm (n)][Wd (k)] e4m3 at a power of two
+        const half* km = ptc::kMajor(wo, Wd, Cm);
+        const size_t e = (size_t)Wd * Cm;
+        const float mx = tri90::absMaxH(km, e);
+        w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+        w8.first = tri90_wpool8(e);
+        tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+      }
+      uint8_t* out8 = scratch<uint8_t>("msaatt.out8", rows * Wd);
+      pwa8::run(ln, ptc::kMajor(wv, Cm, Wd), wv + (size_t)Cm * Wd, chaiMask ? t.msaMask : nullptr, wT, ldw, out8, S, n, heads, vs, os);
+      fp8GemmTN(Cm, (int)rows, Wd, 1.f / (os * w8.second), w8.first, Wd, 0, out8, Wd, 0, t.msa, Cm, 0, 1, CUDA_R_32F, 1.f);
+      if (shortPair(pairs, C)) releaseScratch({ "msaatt." });
+      return;
+    }
+  }
   T* lnBlock = lnBlocked ? scratch<T>("msaatt.ln", (size_t)Sc * n * Cm) : nullptr;
   T* vg = scratch<T>("msaatt.vg", 2 * (size_t)Sc * n * Wd);
   T* v = vg;

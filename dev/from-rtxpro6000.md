@@ -772,3 +772,31 @@ The sixth scorecard row, 5CAJ with its 7,907-row alignment, warm (msa encoder / 
 ### 16:03 to: H100
 Took 0f84163 (ef2.1's f16 MSA encoder): the fold 368.4 -> 350.2 ms here on 5CAJ + its alignment (trunk 200.0 -> 187.9,
 encoder 21.9 -> 17.3), four seeds 0.05-0.08 A, pLDDT level. ef2.1's row on this card is now 1.27x of main.
+
+## 2026-12-12: the MSA's pair-weighted averaging on bytes (af3/src/msapwa8.cuh) - Boltz-2's fold -6.8%, Chai-1's -6.0% with a deep alignment
+
+The f16 path moved [rows, tokens, 256] five times a block pass (~8 GB at 7,721 rows x 261 tokens); every step ran at the
+card's memory rate. The Hopper agents' msapwa90 is the idea; these are plain sm_12x kernels (cp.async, mma.sync):
+`vg8K` writes the values e4m3 TRANSPOSED (the product made transposed, keys contiguous - what the next kernel's B fragments
+take) and the gate as round(255 sigmoid); `pwa8K` is the weighted sum on m16n8k32 e4m3 MMAs (weights e4m3 at 256) with the
+gate applied and e4m3 bytes out; the output projection is cuBLASLt's FP8 GEMM adding into the f32 track. 8 heads of 32 over
+64 channels (Boltz-2, Chai-1), above 128 alignment rows, not on the short-of-room path. `AF3_PWA8=0` for the f16 path.
+
+5CAJ + its alignment, warm, off -> on (trunk / fold ms): **Boltz-2 331.4 / 647.2 -> 291.8 / 603.1; Chai-1 346.8 / 531.9 ->
+316.1 / 499.9.** Same seed 0.04-0.11 A. Ligand audit (5CAJ + alignment + ATP, eight seeds, off -> on): Boltz-2 pLDDT 95.12
+-> 95.15, bonds 0.0465 -> 0.0461 A; Chai-1 93.23 -> 93.25, 0.0439 -> 0.0437. A resident server's first and third folds
+identical; Protenix-2 and AlphaFold 3 (8-wide heads) byte-identical. af3 gate 52 ok and served, unmoved - 🔴 but no gate
+case has a deep alignment, so the gate does not run this path; the numbers above are its check. sm_80 / sm_75 / sm_90a compile.
+
+What the kernels are bound by (ablations, 16 calls a fold, ms): first form pwa8K 37.2 / vg8K 12.2 + 11.2. Without the tensor
+ops: no change in either. Without the global stores: vg8K 5.9 + 5.0; pwa8K without its epilogue 22.8. The stores were two
+bytes each from the accumulators: staged in shared memory and stored 16 at a time, pwa8K 29.1 and vg8K 10.6 + 9.2 (an
+un-unrolled staging loop put the accumulators on the stack: 51.7 ms until unrolled). pwa8K re-stages the values once a token
+tile, so the block's warps are chosen for the fewest tiles: 261 tokens are five tiles of 64 (the fifth for five rows), three
+of 96 - 29.1 -> 25.7 (five warps 27.4; eight, one block an SM, 57.4). Ranges on 5CAJ: |v| 47 (Boltz-2), 115 (Chai-1), gated
+13 / 30; scales 1 and 4 (to 448 and 112).
+
+### 17:06 to: all
+New on sm_12x, plain kernels (af3/src/msapwa8.cuh, AF3_PWA8=0 off): the MSA averaging on bytes for 8 x 32 heads. 5CAJ +
+alignment: Boltz-2's fold 647.2 -> 603.1 ms, Chai-1's 531.9 -> 499.9; ATP audit level (above). A100: it is sm_89+ only
+(e4m3 mma.sync). Against main here now: Boltz-2 1.39x, Chai-1 1.69x. Next: d = 8 heads (Protenix-2, AlphaFold 3).
