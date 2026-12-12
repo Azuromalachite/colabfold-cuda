@@ -3466,3 +3466,17 @@ Also checked: cuBLASLt's candidates that ask for a workspace (1 KB) at these sha
 `ti8w::transitionUpI8WK<512>` stores its gated chunk as four 4-byte pairs a thread; through a shared tile and out as
 one 16-byte piece a lane (the grid input's form) the kernel is 595.4 -> 592.8 ms over IntelliFold-2's protocol fold,
 the fold 5,527 -> 5,543 (noise). The store is not what it waits on either. Byte-identical; not kept.
+
+### The triangle planes padded to a multiple of 16 from 640 tokens (A100, 2026-12-12): the trunk -0.3 to -1.5% at long lengths
+
+cuBLAS's batched bf16 contraction (128x128 tiles) is slower on a width that is an odd multiple of 8 than on the next
+multiple of 16, doing less work: us a call nt / tn, 128 planes - 648: 440 / 480 against 656: 415 / 434; 776: 686 / 805
+against 784: 642 / 721; 904: 1,022 / 1,225 against 912: 945 / 1,063; 1,048: 1,491 / 1,856 against 1,056: 1,332 /
+1,439; 1,416: 3,726 / 4,229 against 1,424: 3,322 / 3,547. (520 / 536 against 528 / 544: 4-15%; 264 against 272: 1-3%.)
+The wider planes cost the fused kernels that read and write them, so everywhere it loses below ~640 tokens: AlphaFold
+3's trunk, 11 passes, 431.5 -> 443.0 ms at 195 tokens, 817.6 -> 823.3 at 261, 1,616 -> 1,625 at 390, 2,156 -> 2,166 at
+450. From 640 (the rule): 4,786 -> 4,771 at 645, 7,392 -> 7,353 at 773, 10,563 -> 10,436 at 901, 15,779 -> 15,542 at
+1,044 (pLDDT 85.91 -> 85.86 there). At 901 tokens Protenix-2's trunk 21,763 -> 21,580, Boltz-2's 13,293 -> 13,154,
+Chai-1's 19,064 -> 18,849. af3 gate 52 ok and served (its cases are all under 640 tokens: unmoved).
+Tried beside it and not kept: the contraction as a main block of whole 128-tiles plus two edge strips (three batched
+calls) - the strips cost ~250 us each at 1,048 where the cliff is ~300; 1,790 / 2,147 us against 1,491 / 1,856 whole.

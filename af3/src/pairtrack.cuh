@@ -1173,7 +1173,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
   // size (1044: 5.4 against 2.7 ms the pair of them; 522 the same). A multiple of 8 is enough for
   // the GEMM, and 32 padded the fused kernels' rows too (68 tokens: 96^2 against 72^2): trunk
   // 76.6 -> 72.3 ms at 68 tokens, 442 -> 438 at 261, 1617 -> 1606 at 522, flat at 150 and 1044
-  int np = (n + 7) / 8 * 8;
+  // (from 640 tokens a multiple of 16: cuBLAS's batched bf16 kernel is 6-16% slower on an odd multiple of 8 - 1,048: 1.49 / 1.86 ms the
+  // two directions against 1.33 / 1.44 at 1,056 - and below 640 the wider planes cost the fused kernels more than that returns:
+  // AlphaFold 3's trunk, 11 passes, 10,563 -> 10,436 ms at 901 tokens, 15,779 -> 15,542 at 1,044; +0.5% at 390-450 were it taken there)
+  int np = n >= 640 ? (n + 15) / 16 * 16 : (n + 7) / 8 * 8;
   size_t cs = (size_t)np * np;
   // on a card short of room, in blocks of the output (triangleBlocked): no whole a, product or
   // LayerNorm'd plane - whichever kernels the device would otherwise run
