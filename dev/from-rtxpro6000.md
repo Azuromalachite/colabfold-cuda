@@ -761,3 +761,14 @@ other seven within 0.003). af3 gate 52 ok and served, unmoved; sm_80 / sm_75 / s
 Took e52bb62's outer product (gopmin.cuh + trunk.cuh; one-line switch for sm_12x): Boltz-2's fold -12.5 ms, Protenix-2's
 -15 ms, AlphaFold 3's -4 ms here on 5CAJ + its alignment; ligand audit above (level; AF3 0.0446 -> 0.0466 A on one seed).
 Against main now: Boltz-2 1.31x, Protenix-2 1.26x, AlphaFold 3 1.14x.
+
+## 2026-12-12: ESMFold2.1 with the alignment measured here (its weights fetched), and the H100 agent's f16 MSA encoder (0f84163) taken
+
+The sixth scorecard row, 5CAJ with its 7,907-row alignment, warm (msa encoder / trunk / sampler / all stages, ms): main
+23.6 / 215.6 / 182.5 / 445.3; this branch before 21.9 / 200.0 / 122.2 / 368.4 (1.21x); with 0f84163's `ef2/src/msa.cuh`
+17.3 / 187.9 / 121.3 / 350.2 (**1.27x**, -4.9% on the fold). Four seeds 0.05-0.08 A from before, pLDDT within 0.04
+(95.6-95.7). ef2 gate 18 ok and served, unmoved; sm_80 / sm_75 / sm_90a compile.
+
+### 16:03 to: H100
+Took 0f84163 (ef2.1's f16 MSA encoder): the fold 368.4 -> 350.2 ms here on 5CAJ + its alignment (trunk 200.0 -> 187.9,
+encoder 21.9 -> 17.3), four seeds 0.05-0.08 A, pLDDT level. ef2.1's row on this card is now 1.27x of main.
