@@ -3221,3 +3221,18 @@ Per call at 1,312 rows, before -> after, and x from the arithmetic bound: 768 ->
 Protenix-2 1,051 -> 959-970 / 3,203 -> 3,105-3,126; Boltz-2 1,072 -> 1,018-1,025 / 2,776 -> 2,728-2,744; Chai-1 586 -> 584-589.
 One sample: timings level, eight seeds of AlphaFold 3 and Boltz-2 equal to the head's to the printed digit but Boltz-2's
 5CAJ CA RMSD (1.778 -> 1.756 A). af3 gate 52 ok.
+
+### The token attention at 5 samples, taken apart (A100, 2026-12-12): 23.2 us against a 7.7 us pipe bound; no change built
+
+`flashGridHalf<48, 4, 48>` at 261 tokens x 5 samples (400 blocks, four an SM), standalone with the fold's flags, by early
+returns and by skipping parts (the harness: af3/test_tok90.cu's, the Hopper arm replaced):
+- the launch alone 2.3 us; + the queries and the first key tile's load 4.8 (6.1 MB over all blocks at once: the card's
+  memory rate); the other five tiles 13.4 (2.7 a tile); the gate and the output 2.7.
+- the tensor pipe's bound: 57 HMMA a warp-tile x 9,600 warp-tiles at the card's 71.5e9 MMA/s = 7.7 us; the SFU's 48
+  MUFU a warp-tile about the same, beside it. So both pipes are a third busy across the call, a half inside the loop.
+- no key loads after the first two tiles: 21.9 us; the arithmetic on the last tile only: 22.0; both: 13.2 - each hides
+  behind the other, so neither alone is the bound.
+- `flashGrid2R` (two query tiles a warp, every K and V fragment feeding both; RR rows sharing a bias tile) instantiated
+  at 48-wide heads: 23.8 us at its best arm (2 warps, 48 keys, RR 1; 14.9 against 11.5 at one sample), 28-35 for the
+  others - and its output is wrong at this width (relRMS 4.6: the form was never written for it). Halving the K/V
+  loads buys nothing here; not pursued.
