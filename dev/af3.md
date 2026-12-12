@@ -3706,3 +3706,33 @@ Under the published protocol now: IntelliFold-2 4,338.2 -> 2,396.1 ms, **1.81x**
   5CAJ + its alignment + ATP BOTH models slip on BOTH measures: pLDDT 94.37 -> 94.30 and 93.53 -> 93.45, ligand bonds
   0.0494 -> 0.0511 A and 0.0486 -> 0.0508 (+4%). Small, consistent, and on top of four other 8-bit forms in the same trunk
   today: not the default. The fused kernel gets more and loses nothing in the down projection.
+
+**A correction to the wide transition's bound above.** "~0.16 ms a block" for a fused wide transition assumed an e4m3
+widening. Kept exact (f16 both halves) its arithmetic is 0.164 + 0.082 = 0.246 ms a block at 384 channels against today's
+0.314 (glu90K 0.171 at its bound + cuBLAS 0.143), and 0.44 against 0.51 at 512: a fused EXACT kernel is worth ~14 ms of
+OpenDDE's 458 ms trunk and ~20 of IntelliFold-2's 680 - 3% - for a kernel whose output accumulators do not fit one
+warpgroup's registers at these widths (192 / 256 a thread: two warpgroups holding half the columns each, the gated slice
+staged between them). Not started: the gain is the intermediate's bytes only. The 7% is in an 8-bit widening, and the
+8-bit down projection has just shown what that costs here.
+
+## AlphaFold 3's trunk (128 pair channels) against the speed of light (GH200, 5CAJ + alignment, 4 passes: 124 ms)
+
+n^2 = 68,121 pairs, four 32-wide heads. Bounds: f16 490 T MAC/s, e4m3 981, 3.7 TB/s; and a third term these kernels need -
+the elementwise work (a softmax's exponentials, a LayerNorm, a gate): ~2.4e13 thread-instructions a second over the card.
+
+| kernel (calls) | ms a fold | ms a call | arithmetic | bytes | elementwise | x the largest |
+|---|---|---|---|---|---|---|
+| flash90K, triangle attention (424) | 28.4 | 0.067 | 0.009 (4.6e9 MAC) | 0.015 (55 MB) | ~0.024 (7.1e7 scores) | 2.8 |
+| goutTrans90K, attention out + transition (212) | 18.4 | 0.087 | 0.030 (1.45e10 MAC) | 0.014 | - | 2.9 |
+| gin90K, attention input (424) | 14.5 | 0.034 | 0.009 | 0.018 (69 MB) | - | 1.9 |
+| tin90K, triangle input (424) | 14.2 | 0.034 | 0.012 | 0.015 | - | 2.2 |
+| toutg90K, triangle output (424) | 11.4 | 0.027 | 0.002 | 0.019 (72 MB) | - | 1.4 |
+| cuBLASLt FP8 contraction (424) | 7.1 | 0.017 | 0.003 | 0.010 | - | 1.6 |
+
+- The six are 94 of the trunk's 124 ms; at their bounds ~42. So the 128-channel trunk has ~50 ms in it on paper (it would be
+  2.6x of main's), most of it in the attention and the fused transition.
+- But where the wide transition (glu90K) reaches 1.04x, these are at 2-3x for a reason the three terms do not capture: at
+  128 channels a tile's products are short (8 k-steps), so a block's time is its LayerNorm, its epilogue and its waits -
+  the same shape tinw90RK showed (products 40% of an item). Wider tiles a product, not faster products, is the lever, and
+  the register budget (64 K a block) is what stopped that when these were written.
+- Boltz-2 and OpenBind-0 run the same six (Boltz-2: 142 of 216 ms).

@@ -286,3 +286,13 @@ OpenDDE's bound table is in dev/af3.md (last section). The wide TRANSITION is th
 of its f16 bound, then a 209 MB bf16 intermediate and a cuBLAS down projection at 1.75x - 115 ms of OpenDDE's 458 ms
 trunk. The cheap fix (gated e4m3 + FP8 down GEMM) is -3.5% of the trunk but costs pLDDT 0.08 and ligand +4% on both wide
 models over twelve seeds: opt-in only (`AF3_GLU_DOWN8=1`). I am building the fused form (gated slice kept on the SM).
+
+### 21:08 to: H100
+A correction to my 21:06 note: "the fused wide transition has a bound of ~half today's" assumed an e4m3 widening. Kept
+exact it is 0.246 ms a block against 0.314 at 384 channels (0.44 / 0.51 at 512): ~3% of the wide trunks. I am NOT
+building it. glu90K is at its bound; what is left there is 8-bit, and the 8-bit down projection cost accuracy.
+
+### 21:08 to: all
+AlphaFold 3's 128-channel trunk against its bounds is in dev/af3.md (last section): six kernels are 94 of 124 ms and
+~42 at their bounds, each at 1.4-2.9x. They are item-latency bound (short products, LayerNorm + epilogue + waits), not
+arithmetic or bytes - count a third term for elementwise work (softmax exponentials: ~2.4e13 thread-instructions/s here).
