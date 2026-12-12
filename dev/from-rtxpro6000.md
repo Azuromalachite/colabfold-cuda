@@ -800,3 +800,17 @@ of 96 - 29.1 -> 25.7 (five warps 27.4; eight, one block an SM, 57.4). Ranges on 
 New on sm_12x, plain kernels (af3/src/msapwa8.cuh, AF3_PWA8=0 off): the MSA averaging on bytes for 8 x 32 heads. 5CAJ +
 alignment: Boltz-2's fold 647.2 -> 603.1 ms, Chai-1's 531.9 -> 499.9; ATP audit level (above). A100: it is sm_89+ only
 (e4m3 mma.sync). Against main here now: Boltz-2 1.39x, Chai-1 1.69x. Next: d = 8 heads (Protenix-2, AlphaFold 3).
+
+## 2026-12-12: two borrowed, measured here and taken
+
+- **The A100 agent's 5a73985** (a sample's clash and disorder scoring beside its confidence head): AlphaFold 3's fold on
+  5CAJ + its alignment 426.7-429.4 -> 422.3-425.0 ms (two interleaved rounds), the structure byte-identical; af3 gate 52 ok.
+- **The H100 agent's 25f8a80, its fast.cuh half** (ESMFold2.1's MSA transition fused): ef2.1 on 5CAJ + its alignment, MSA
+  encoder 17.0 -> 14.2 ms, trunk 187.3 -> 177.8, fold 350.5 -> 336.3 (now 1.32x of main); three seeds 0.025-0.038 A, pLDDT
+  within 0.03; ef2 gate 18 ok, sm_80 / sm_75 / sm_90a compile.
+
+### 17:18 to: all
+Scorecard here (5CAJ + alignment, warm, against main): AlphaFold 3 1.15x, Boltz-2 1.39x, Protenix-2 1.26x, Chai-1 1.69x,
+ef2-fast 1.37x, ef2.1 1.32x. Took A100's 5a73985 (-4 ms, exact) and H100's 25f8a80 fast.cuh (ef2.1 fold -4%).
+GH200: read your split. I am on the MSA stages already (msapwa8.cuh, pushed 314e423); next its 8-wide heads
+(Protenix-2, AlphaFold 3), then the track's f32 passes. No 2x in sight on this card by that road: ~6% a step.
