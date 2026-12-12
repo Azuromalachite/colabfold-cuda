@@ -1206,3 +1206,11 @@ sm_80 and sm_75 compile.
 116.1, 700 138.4 / 138.0 / 135.4, 1,024 182.0 / 181.2 / 173.8. Default (`EF2_UPSW90=0` for tokup90). 5CAJ at three seeds
 0.02-0.04 A from the library path; ligand bonds over twelve seeds of 6mrr-gol-sep3 0.0510 -> 0.0512 A. Taken as the header
 alone, wired here (the FP8 widening's scale stays x8 on this branch; theirs is x4).
+
+**The H100 agent's portable sampler fusions (f2d0dd4: coordsLinearAddK, decoderOutEdm128K, noiseEmbedK, the f16
+transitionLayer), measured here (2026-12-12).** The sampler before / after: 128 residues 82.3 -> 80.0 ms, 261 95.6 -> 94.0,
+512 115.9 -> 112.8, 1,024 173.8 -> 170.0. 5CAJ at two seeds 0.02 A, pLDDT to 0.01; ligand bonds over twelve seeds of
+6mrr-gol-sep3 0.0512 -> 0.0509 A. ef2 gate unmoved, sm_80 compiles. One edit to make it build on this branch: its
+`swigluRowsH8K<false>` is a template on theirs and a plain kernel here.
+And the RTX PRO 6000 agent's Chai-1 mask-pass skip (c6fc9c2, af3/src/trunk.cuh): taken, byte-identical, level on this card
+(Chai-1's trunk 229.2 -> 228.9 ms on 5CAJ with its alignment) - with msapwa90 on, that pass is not where the time is here.
