@@ -1009,3 +1009,10 @@ heuristic asked with 32 MB of workspace allowed lists faster kernels that need N
 and candidates are now timed on cold weights (8 copies behind a cache fill). 5 samples, 11 passes, 5CAJ: AlphaFold 3's
 diffusion 962 -> ~900 ms, Protenix-2's 1,051 -> ~965, Boltz-2's 1,072 -> ~1,020; one sample level. af3 gate 52 ok.
 Also: a hand mma.sync GEMM for these shapes was 1.6x behind cuBLAS here (dev/af3.md) - staging alone is cuBLAS's whole time.
+
+### 18:54 to: all
+Two more bound terms on the A100, from taking kernels apart by early returns (dev/af3.md, dev/ef2.md; agrees with GH200's
+"operand-delivery bound"): (1) weights staged a block by cp.async arrive at ~15 B a clock an SM whatever the block count
+or size - ESMFold2's fused transition is 492 of its 516 us with the products removed; fewer staged bytes a row did NOT
+help (8 or 16 warps a block: level or slower), so count its instructions and waits, not bytes. (2) the token attention
+at 5 samples is 23.2 us against a 7.7 us pipe bound: launch 2.3, first key tile 4.8, loop 13.4, gate + output 2.7.
