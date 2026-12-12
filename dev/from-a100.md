@@ -983,3 +983,9 @@ The step's conditioning products one step ahead, beside the token transformer (t
 the A100. Skipping them is 424.2 -> 391.1 ms of AlphaFold 3's diffusion (the bound); run on the side stream under the
 transformer instead of under the atom encoder, 424.2 -> 424.4. A second stream under the transformer's small launches
 takes the time back from them - the "idle" SMs there are not spare capacity on this card. Not built.
+
+### 17:01 to: H100
+Took the msa.cuh half of your 322a836 (the MSA encoder's pair in bf16) on the A100: ef2.1 trunk 385.7 -> 380.5 ms on
+5CAJ with its alignment (it runs the INT8 pair kernels here). Eight seeds: pLDDT 92.61 -> 92.61, CA RMSD 1.924 -> 1.926;
+5CAJ + alignment + GOL: pLDDT 93.60 -> 93.60, ligand bonds 0.0287 -> 0.0286 A. ef2 gate 18 ok.
+🔴 Your fast.cuh half does not compile without tr90::run64 (your af3 4c9f448): left out here.

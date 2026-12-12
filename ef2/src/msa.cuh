@@ -110,12 +110,34 @@ __global__ void opmAddClampedV(float* __restrict__ pair, const float* __restrict
   pv.z += (xv.z * scale + bv.z) * inv; pv.w += (xv.w * scale + bv.w) * inv;
   reinterpret_cast<float4*>(pair)[at * C4 + c4] = pv;
 }
+__global__ void opmAddClampedBf16V(__nv_bfloat16* __restrict__ pair, const float* __restrict__ X,
+                                   const float* __restrict__ b, const float* __restrict__ count,
+                                   int i0, int bi, int T, int C, float scale) {
+  const unsigned C4 = (unsigned)C >> 2;
+  const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (unsigned)bi * T * C4) return;
+  const unsigned c4 = t % C4, ij = t / C4;
+  const size_t at = (size_t)i0 * T + ij;
+  const float inv = 1.f / fmaxf(__ldg(count + at), 1.f);
+  const float4 xv = reinterpret_cast<const float4*>(X)[t];
+  const float4 bv = __ldg(reinterpret_cast<const float4*>(b) + c4);
+  const uint2 raw = reinterpret_cast<const uint2*>(pair)[at * C4 + c4];
+  const float2 p01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+  const float2 p23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+  const __nv_bfloat162 b01 = __floats2bfloat162_rn(p01.x + (xv.x * scale + bv.x) * inv, p01.y + (xv.y * scale + bv.y) * inv);
+  const __nv_bfloat162 b23 = __floats2bfloat162_rn(p23.x + (xv.z * scale + bv.z) * inv, p23.y + (xv.w * scale + bv.w) * inv);
+  reinterpret_cast<uint2*>(pair)[at * C4 + c4] = make_uint2(*reinterpret_cast<const uint32_t*>(&b01), *reinterpret_cast<const uint32_t*>(&b23));
+}
 inline bool msaUseF16() {
   static const bool on = !(getenv("EF2_MSA16") && !atoi(getenv("EF2_MSA16")));
   return FAST && on;
 }
+inline bool msaUseZ16() {
+  static const bool on = !(getenv("EF2_MSA_Z16") && !atoi(getenv("EF2_MSA_Z16")));
+  return FAST && on;
+}
 inline void msaOuterProductMean(float* pair, const float* m, const float* mask, int S, int T, int Cm, int C,
-                                const std::string& Bn) {
+                                const std::string& Bn, bool pair16 = false) {
   const int Hh = (int)M.meta("meta/opmHidden");
   size_t rows = (size_t)S * T;
   const bool f16 = msaUseF16() && (Hh & 3) == 0;
@@ -150,7 +172,9 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
       opmPermuteEf2VH<<<blocks((size_t)bi * T * Hh * (Hh >> 2)), 256, 0, STREAM>>>(P, Pph, bi, T, Hh);
       ltGemm(Pph, Fh(Bn + "output"), X, false, (size_t)bi * T, Hh * Hh, C, nullptr, false, 0.f);
       const size_t g = (size_t)bi * T * (C >> 2);
-      if ((C & 3) == 0 && g < (1ull << 32)) opmAddClampedV<<<blocks(g), 256, 0, STREAM>>>(pair, X, F(Bn + "outputBias"), count, i0, bi, T, C, scaleS);
+      if (pair16 && (C & 3) == 0 && g < (1ull << 32))
+        opmAddClampedBf16V<<<blocks(g), 256, 0, STREAM>>>(reinterpret_cast<__nv_bfloat16*>(pair), X, F(Bn + "outputBias"), count, i0, bi, T, C, scaleS);
+      else if ((C & 3) == 0 && g < (1ull << 32)) opmAddClampedV<<<blocks(g), 256, 0, STREAM>>>(pair, X, F(Bn + "outputBias"), count, i0, bi, T, C, scaleS);
       else opmAddClampedK<<<blocks((size_t)bi * T * C), 256, 0, STREAM>>>(pair, X, F(Bn + "outputBias"), count, i0, bi, T, C, scaleS);
     }
   } else {
@@ -247,7 +271,7 @@ __global__ void pwaFromHeadsHV(const half* __restrict__ o, const half* __restric
   reinterpret_cast<uint4*>(out)[t] = rv;
 }
 __global__ void pwaWeightsHK(const float* w, half* wh, int T, int Tp, size_t rowsN);
-inline void msaPairWeightedAveraging(float* m, const float* pair, int S, int T, int Cm, int C, const std::string& Bn) {
+inline void msaPairWeightedAveraging(float* m, const float* pair, int S, int T, int Cm, int C, const std::string& Bn, bool pair16 = false) {
   const int heads = (int)M.meta("meta/msaHeads"), d = (int)M.meta("meta/msaHeadWidth"), Wd = heads * d;
   size_t rows = (size_t)S * T, P = (size_t)T * T;
   if (msaUseF16() && (d & 7) == 0) {
@@ -258,7 +282,10 @@ inline void msaPairWeightedAveraging(float* m, const float* pair, int S, int T, 
     half* plnh = scratch<half>("msa.hpln", chunk * C);
     for (size_t r0 = 0; r0 < P; r0 += chunk) {
       size_t r = std::min(chunk, P - r0);
-      layerNormH(pair + r0 * C, plnh, r, C, F(Bn + "pairNormScale"), F(Bn + "pairNormOffset"));
+      if (pair16 && C == 256)
+        layerNormVK<256, __nv_bfloat16, half><<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
+            reinterpret_cast<const __nv_bfloat16*>(pair) + r0 * C, plnh, r, F(Bn + "pairNormScale"), F(Bn + "pairNormOffset"));
+      else layerNormH(pair + r0 * C, plnh, r, C, F(Bn + "pairNormScale"), F(Bn + "pairNormOffset"));
       ltGemm(plnh, Fh(Bn + "pairLogits"), flat + r0 * heads, false, r, C, heads, nullptr, false, 0.f);
     }
     float* w = scratch<float>("msa.w", (size_t)heads * P);
@@ -599,14 +626,33 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
   float* pmask = scratch<float>("msak.pmask", P);
   fillK<<<blocks(P), 256, 0, STREAM>>>(pmask, 1.f, P);
   const int blocksN = (int)M.meta("meta/msaBlocks");
+  // Keep the MSA encoder's pair in bf16 across its 4 blocks when ef2Pair16 applies (so its trunkBlocks run the same
+  // fused/FP8 bf16 triangle+transition kernels as the main trunk instead of unfused f32/f16; EF2_MSA_Z16=0 off).
+  const bool msaZ16 = !deterministic && msaUseZ16() && msaUseF16() && C == 256 && ef2Pair16(T, C) && ((int)M.meta("meta/opmHidden") & 3) == 0;
+  __nv_bfloat16* p16 = nullptr;
+  const size_t pn = P * C;
+  if (msaZ16) {
+    p16 = scratch<__nv_bfloat16>("msak.p16", pn);
+    ef2ToBf16K<<<blocks((pn & 3) == 0 ? (pn >> 2) : pn), 256, 0, STREAM>>>(zi, p16, pn);
+  }
+  float* zp = msaZ16 ? reinterpret_cast<float*>(p16) : zi;
   for (int b = 0; b < blocksN; ++b) {
     std::string Bn = "msaEncoder/blocks/" + std::to_string(b) + "/";
-    msaOuterProductMean(zi, m, maskD, S, T, Cm, C, Bn + "outerProductMean/");
+    msaOuterProductMean(zp, m, maskD, S, T, Cm, C, Bn + "outerProductMean/", msaZ16);
     if (M.has("f/" + Bn + "pairWeightedAveraging/value")) {
-      msaPairWeightedAveraging(m, zi, S, T, Cm, C, Bn + "pairWeightedAveraging/");
+      msaPairWeightedAveraging(m, zp, S, T, Cm, C, Bn + "pairWeightedAveraging/", msaZ16);
       rowsTransition(m, R, Cm, Bn + "msaTransition/");
     }
-    trunkBlock(zi, pmask, T, C, "msaEncoder/blocks", b);
+    if (msaZ16) {
+      const bool was16 = PAIR16; PAIR16 = true;
+      const float* wasOnes = tri90::ONES_MASK; tri90::ONES_MASK = pmask;
+      trunkBlock(zp, pmask, T, C, "msaEncoder/blocks", b);
+      tri90::ONES_MASK = wasOnes;
+      PAIR16 = was16;
+    } else {
+      trunkBlock(zi, pmask, T, C, "msaEncoder/blocks", b);
+    }
   }
+  if (msaZ16) ef2FromBf16K<<<blocks((pn & 3) == 0 ? (pn >> 2) : pn), 256, 0, STREAM>>>(p16, zi, pn);
   releaseScratch({ "msa.", "msak." });
 }
