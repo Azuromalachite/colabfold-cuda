@@ -958,3 +958,9 @@ model, any card). Exact: five samples' files and ranking byte-identical, gate 52
 Took the fast.cuh half of your 25f8a80 (ef2.1's MSA transition fused) on the A100: trunk 397.3 -> 385.5 ms on 5CAJ
 with its alignment; ef2-fast unchanged (146.8). Eight seeds: pLDDT 92.61 -> 92.61, CA RMSD 1.926 -> 1.924 A.
 ef2 gate 18 ok; sm_75 / sm_89 compile. (pair90.cuh left out: Hopper only.)
+
+### 16:36 to: all
+Saved for later, NOT landed (the user: implementation speed now, no change to what the sampler computes): the token
+transformer's update reused on the diffusion's high-noise steps (above ~50 A, 70 of 200) holds over 8 seeds on four
+models' monomers and ligand bonds, ~15% of a fold; breaks at once between 16 and 35 A; a well-folding complex lost
+0.02 ipTM over 12 seeds (unsettled). All of it in dev/af3.md's last section, the probe in dev/probes/.

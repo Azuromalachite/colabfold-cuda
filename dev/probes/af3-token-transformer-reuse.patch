@@ -1,0 +1,48 @@
+diff --git a/dev/shm/a100-scratch/af3-diffusion.cuh.keep b/dev/shm/a100-scratch/af3-diffusion.cuh.txskip-probe
+index 61ea6ca..39ad1bd 100644
+--- a/dev/shm/a100-scratch/af3-diffusion.cuh.keep
++++ b/dev/shm/a100-scratch/af3-diffusion.cuh.txskip-probe
+@@ -2091,6 +2091,9 @@ __global__ void gatherAtomRowsK(PeerAct pa, float* __restrict__ x, int n, int de
+   const size_t at = (size_t)token * dense * 3 + t % ((size_t)dense * 3);
+   x[at] = pa.p[r][at];
+ }
++inline bool SIM_SKIP = false;      // (PROBE)
++__global__ void simDeltaK(float* buf, const float* act, size_t n) { size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (i < n) buf[i] = act[i] - buf[i]; }
++__global__ void simAddK(float* act, const float* buf, size_t n) { size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (i < n) act[i] += buf[i]; }
+ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float noiseLevel) {
+   int n = f.n, dense = (int)M.meta("batch.dense");
+   size_t atoms = (size_t)n * dense, total = atoms * NS;
+@@ -2155,8 +2158,15 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
+     copyAddBroadcastK<<<blocks((np & 3) == 0 ? (rp >> 2) : rp), 256, 0, STREAM>>>(f.enc.tokenAct, snProj, act, np, rp);
+   }
+   dtap("transformer.act", act, rp);
++  static const bool simOn = getenv("TXSKIP_P") != nullptr;
++  float* simBuf = simOn ? scratch<float>("sim.delta", rp) : nullptr;
++  if (simOn && SIM_SKIP) simAddK<<<blocks(rp), 256, 0, STREAM>>>(act, simBuf, rp);
++  else {
++  if (simOn) CK(cudaMemcpyAsync(simBuf, act, rp * 4, cudaMemcpyDeviceToDevice, STREAM));
+   if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
+   else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
++  if (simOn) simDeltaK<<<blocks(rp), 256, 0, STREAM>>>(simBuf, act, rp);
++  }
+   DT_PHASE = 0; DT_FORK = false;
+   stage("d.transformer");
+   dtap("transformer.out", act, rows * perToken);
+@@ -2231,7 +2241,16 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
+   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
+   // size's capture died asking for dn.scaled)
+   const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs;
+-  if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
++  static const int simP = getenv("TXSKIP_P") ? atoi(getenv("TXSKIP_P")) : 0;
++  static const float simMax = getenv("TXSKIP_MAX") ? atof(getenv("TXSKIP_MAX")) : 1e30f, simMin = getenv("TXSKIP_MIN") ? atof(getenv("TXSKIP_MIN")) : 0.f;
++  static int simStep = 0; static float simPrev = 0; static int simSkipped = 0;
++  if (simP) {
++    if (noiseLevel > simPrev) { if (simSkipped) fprintf(stderr, "sim: skipped %d of %d\n", simSkipped, simStep); simStep = 0; simSkipped = 0; }
++    simPrev = noiseLevel;
++    SIM_SKIP = simStep > 0 && simStep % simP != 0 && noiseLevel < simMax && noiseLevel > simMin;
++    simSkipped += SIM_SKIP; ++simStep;
++  }
++  if (simP || !GRAPHS || STAGES || f.calls++ == 0 || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
+     f.eagerInput = positionsNoisy; f.eagerNs = NS;
+     return denoiseCore(f, positionsNoisy, noiseLevel);
+   }

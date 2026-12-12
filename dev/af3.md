@@ -3094,3 +3094,59 @@ Where AlphaFold 3's time is at 450 tokens (a profile, whole fold 1,424 ms of ker
 (`flashGrid2R`, 94 TFLOP/s), the diffusion's cuBLAS GEMMs 267, its token attention 105, and the 128-channel pair kernels
 at 53-102 ms each - `gridInK` 0.243 ms a call of which the 259 MB it reads and writes is ~0.19 at this card's 1.4 TB/s.
 The 128-channel pair stack is at the memory's rate here; the diffusion GEMMs were taken apart on 2026-10-19 (README).
+
+## SAVED FOR LATER: reusing the token transformer's update on the high-noise diffusion steps (2026-12-12, A100)
+
+Not landed - it changes what the sampler computes, and the work now is implementation speed. Logged so it can be picked
+up. The probe is `dev/probes/af3-token-transformer-reuse.patch` (against `af3/src/diffusion.cuh`; env `TXSKIP_P`,
+`TXSKIP_MIN`, `TXSKIP_MAX`, graphs off - a simulation, never built into a fold).
+
+**The idea.** The token transformer is ~318 of AlphaFold 3's 424 ms of diffusion at 261 tokens (24 blocks, each ~66 us of
+small latency-bound launches, the card 100% busy in time and a third used in space). On a step that reuses, the
+transformer is not run: `act = encoder's tokenAct + (out - in of the last step that ran it)`; the atom encoder and
+decoder run every step as before. `TXSKIP_P=N` runs it every Nth step, between noise levels MIN and MAX (in A, the
+sampler's tHat; 2,560 down to 0.0064).
+
+**Where it holds, AlphaFold 3, 5CAJ with its alignment (pLDDT; head 95.35-95.49):**
+
+| reuse on | steps reused of 200 | pLDDT |
+|---|---|---|
+| every other step, all levels | 100 | 62.7 |
+| every other step, levels 16-100 | 14 | 68.5 |
+| every other step, above 30 | 39 | 60.3 |
+| every other step, below 1 | few | 92.9 |
+| all but the first, above 100 | 59 | 95.31 |
+| all but the first, above 50 | 70 | 95.41 |
+| all but the first, above 45 / 40 / 35 (3 seeds) | - | 95.24-95.43 |
+
+So above ~35-50 A the transformer's update is close to the same from step to step (computed once, reused for 70 steps);
+the fold is decided between ~16 and ~35 A and breaks at once there; the last steps (below 1 A) need it exactly.
+🔴 The 30 A arm was every-other-step and the 35-45 arms all-but-the-first: where the cliff is between 16 and 35 was not
+pinned with one form.
+
+**Eight seeds, all-but-the-first above 50 A, head -> reuse** (pLDDT / CA RMSD; ligand = bond error of GOL + SEP):
+
+| model | 5CAJ + alignment | 6MRR | 6MRR + GOL + SEP3 | ligand |
+|---|---|---|---|---|
+| AlphaFold 3 | 95.27 / 1.89 -> 95.28 / 1.92 | 86.92 / 0.72 -> 87.33 / 0.68 | 89.01 -> 89.68 | 0.042 -> 0.041 |
+| Boltz-2 | 95.12 / 1.76 -> 95.15 / 1.74 | 96.58 / 0.60 -> 96.58 / 0.56 | 91.51 -> 91.27 | 0.075 -> 0.083 |
+| Protenix-2 | 94.81 / 1.86 -> 94.81 / 1.85 | 87.58 / 1.29 -> 87.57 / 1.44 | 92.46 -> 92.46 | 0.055 -> 0.054 |
+| Chai-1 | 93.70 / 1.69 -> 93.70 / 1.77 | 85.13 / 1.74 -> 85.11 / 1.79 | 84.64 -> 84.63 | 0.051 -> 0.051 |
+
+(AlphaFold 3 above 100 A: 95.26 / 1.93, 87.01 / 0.82, 88.76, ligand 0.043.)
+
+**Complexes, AlphaFold 3 (the open question).** The kitchen sink (`fixtures/af3-jobs/alphafold_input.json`, 331 tokens,
+the one complex here that folds well), ipTM: seeds 1-4 0.784 -> 0.781; seeds 5-12 0.825 -> 0.798 (refreshed every 8th
+step: 0.801); pLDDT 80.76 -> 79.05. Twelve seeds together 0.811 -> 0.792: a small loss or seed spread, not settled.
+KRAS + sotorasib (4 seeds) ipTM 0.699 -> 0.700 (above 80 A: 0.644). tetR dimer + DNA, which folds badly either way
+(pLDDT 39): 39.7 -> 37.4, all four seeds lower. Barnase-barstar from the sequence alone does not fold (ipTM < 0.1).
+
+**What it would be worth.** 70 of 200 transformer passes: ~110 ms of AlphaFold 3's 424 ms diffusion at 261 tokens
+(~15% of the fold), the same share for the family. Not measured as a built form (the probe runs without graphs).
+
+**To pick it up:** (1) a complex set that folds well (alignments for 1BRS / 1TIM, or templates) at 16+ seeds, ipTM and
+interface contacts - chain placement is plausibly what the high-noise steps decide; (2) pin the threshold with one form
+and choose it in units of sigma_data, per family (their schedules differ; the step counter in the probe resets where a
+sampler's level rises); (3) lengths past 512 and ligands with many atoms; (4) build it: two captured graphs (with and
+without the transformer), one [tokens, 768] f32 buffer; (5) it re-records every baseline, so it wants a flag and the
+user's word, not a default.
