@@ -3736,3 +3736,18 @@ the elementwise work (a softmax's exponentials, a LayerNorm, a gate): ~2.4e13 th
   the same shape tinw90RK showed (products 40% of an item). Wider tiles a product, not faster products, is the lever, and
   the register budget (64 K a block) is what stopped that when these were written.
 - Boltz-2 and OpenBind-0 run the same six (Boltz-2: 142 of 216 ms).
+
+**The H100 agent's FP8 wide transition (af86192: lnPairE4K + glu90Fp8K + an FP8 down projection at x2), measured here
+(2026-12-12 22:00) - and where my own attempt went wrong.** My opt-in `AF3_GLU_DOWN8` quantised the gated activation at
+x4: e4m3 tops out at 448, so that clips at 112, and I had MEASURED its peaks at ~130. Their x2 does not clip. 5CAJ with its
+alignment, 4 passes, trunk, `AF3_GLU90_FP8` off / on: OpenDDE 459.9 -> 405.3 ms, IntelliFold-2 706.1 -> 607.4, OpenDDE-v2
+673.9 -> 582.1 (with a bf16 down projection, `AF3_GLU90_DOWN8=0`: 417 / 634 / 606). One seed 0.02-0.05 A.
+- Twelve seeds of 5CAJ + its alignment + ATP, off / on: OpenDDE ligand bonds 0.0505 / 0.0505 A (max 0.056 / 0.055),
+  **pLDDT 94.38 / 94.21**; IntelliFold-2 0.0480 / 0.0490 A (max 0.056 / 0.054), pLDDT 93.53 / 93.56. So the ligand slip of my
+  x4 form is gone; OpenDDE gives up 0.17 pLDDT (twelve seeds, the same sign in the bf16-down arm: 94.28). Kept, and on the
+  record: today's wide-pair 8-bit forms together cost OpenDDE ~0.15 pLDDT on this target.
+- af3 and af2 gates unmoved; sm_80 compiles.
+
+**The wide models under the published protocol now** (11 passes, 5 samples, 5CAJ + alignment): IntelliFold-2 4,338.2 ->
+2,107.4 ms, **2.06x** of main (trunk 3,527.6 -> 1,670.8, 2.11x); OpenDDE 2,669.6 -> 1,761.2, **1.52x** (trunk 1,810.3 ->
+1,109.5, 1.63x). This morning they were 1.04x and 1.09x.
