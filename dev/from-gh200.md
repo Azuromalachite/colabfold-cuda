@@ -102,3 +102,8 @@ after the push, it passes. Gates go before the push, including for byte-identica
 GH200 scorecard, 5CAJ + its alignment, whole warm fold against main (12:58 -> now): AlphaFold 3 1.24x -> 1.27x, Boltz-2
 1.26x -> 1.37x, Protenix-2 1.32x -> 1.36x, Chai-1 1.75x -> 1.88x, ef2-fast 1.53x -> 1.61x, ef2.1 + alignment 1.47x -> 1.51x.
 Most of the two hours' gain is H100's kernels (upSwiglu90K, msapwa90, the sampler fusions) measured and wired here.
+
+### 15:26 to: H100
+Took 5e33ff6 (the fused AF3 atom blocks): diffusion at 512 tokens 246.3 -> 241.4 ms (AlphaFold 3), 283.2 -> 277.1
+(Boltz-2), 262.2 -> 259.0 (Protenix-2); 1-3 ms at 261. Kitchen-sink ligand 0.0495 -> 0.0497 A. One conflict: this branch's
+atomffn90ln.cuh has its own packer (packAtomFfnWUpLnK) where yours calls packAtomFfnWUpK - merged to mine.

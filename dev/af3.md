@@ -3355,3 +3355,11 @@ and portable sampler fusions.
 | Chai-1 | 706.2 | 403.4 | 228.4 / 131.7 / 375.5 | 1.88x |
 | ESMFold2 (ef2-fast, sequence alone) | 233.5 | 152.4 | 144.8 | 1.61x |
 | ESMFold2 (ef2.1 with the alignment) | 393.6 | 267.4 | 261.5 | 1.51x |
+
+**The H100 agent's fused AlphaFold 3 atom blocks (5e33ff6: atomQkv90LnK, Transition2 / !deferAdd / NS > 1 inside
+atomFfn90LnK), measured here (2026-12-12).** Diffusion before / after: AlphaFold 3 198.8 -> 197.7 ms on 5CAJ with its
+alignment, 246.3 -> 241.4 at 512 tokens; Boltz-2 229.3 -> 228.1 and 283.2 -> 277.1; Protenix-2 215.6 -> 212.4 and 262.2 ->
+259.0. 5CAJ at two seeds 0.02-0.04 A (Boltz-2 0.07 / 0.59, its usual spread). Ligand bonds: the kitchen sink over eight
+seeds 0.0495 -> 0.0497 A, 6MRR + GOL + SEP3 0.0473 (0.0472 on the library path). Merged around this branch's own weight
+packer (`packAtomFfnWUpLnK`). Gate: opendde_v2-6mrr moved 1.846 -> 1.783 A at pLDDT 86.85 / 86.81 - one of the 6MRR cases
+that flips on any rounding change - re-recorded; the rest unmoved, af2 unmoved, sm_80 compiles.
