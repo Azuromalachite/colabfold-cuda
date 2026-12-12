@@ -3500,3 +3500,10 @@ Single-sequence folds level. pLDDT 95.14 both. Eight seeds of 5CAJ + alignment +
 0.0471 -> 0.0478 A (max 0.051 both). af3 gate 52 ok and served; sm_75 / sm_89 compile. Not for 8-wide heads (AlphaFold 3,
 Protenix-2: eight times the products); Chai-1 has the shape but zeroes values by its row mask - not wired yet.
 af3/test_msapwal.cu holds the kernel to a float64 reference (8e-5 relative, odd rows and unaligned tokens included).
+
+### msapwal.cuh for Chai-1 (its values' row mask as keys not read): trunk -1.2% (A100, 2026-12-12)
+
+Chai-1 zeroes the VALUES of masked alignment rows (the gate reads every row): in the sum on the normed rows that is a key
+whose row is not staged (cp.async of zero bytes). 5CAJ + alignment, 10 passes, 5 samples: trunk 1,997.1 / 2,002.8 ->
+1,972.5 / 1,978.0 ms, pLDDT 94.08 -> 94.05. Eight seeds + ATP: pLDDT 93.26 -> 93.27, ATP bond rms 0.0471 -> 0.0452 A (max
+0.055 / 0.056). af3 gate 52 ok and served; sm_75 / sm_89 compile.

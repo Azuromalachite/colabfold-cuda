@@ -43,7 +43,7 @@ template <int D> __global__ void packK(const half* __restrict__ Wv, const half* 
 }
 template <int D>
 __global__ void __launch_bounds__(HW * 32, 2) pwalK(const half* __restrict__ ln, const half* __restrict__ w, const uint2* __restrict__ Pv,
-    const uint2* __restrict__ Pg, const uint2* __restrict__ Po, float* __restrict__ msa, int S, int n, int ldw) {
+    const uint2* __restrict__ Pg, const uint2* __restrict__ Po, float* __restrict__ msa, int S, int n, int ldw, const float* __restrict__ mask) {
   using G = Geo<D>;
   constexpr int LDG = G::LDG, WD = G::WD;
   constexpr size_t STAGE = G::STAGE;
@@ -64,7 +64,8 @@ __global__ void __launch_bounds__(HW * 32, 2) pwalK(const half* __restrict__ ln,
 #pragma unroll
     for (int p = threadIdx.x; p < SG * KC * CM / 8; p += HW * 32) {
       const int q = p % (CM / 8), row = p / (CM / 8), j = k0 + row % KC, s = s0 + row / KC;
-      const bool ok = s < S && j < n;
+      // (mask [S][n], or null: a value row it zeroes - chai-1's - is a key not read)
+      const bool ok = s < S && j < n && (!mask || mask[(size_t)s * n + j] != 0.f);
       cpAsync16(db + row * LDB + q * 16, ln + ((size_t)(ok ? s : 0) * n + (ok ? j : 0)) * CM + q * 8, ok);
     }
     cpCommit();
@@ -175,7 +176,7 @@ inline bool has(int Cm, int heads, int d, int n) {
   return smHolds(2, d == 32 ? Geo<32>::smem() : Geo<64>::smem());
 }
 template <int D>
-inline void launch(const half* ln, const half* w, const half* Wv, const half* Wg, const half* Wo, float* msa, int S, int n, int ldw) {
+inline void launch(const half* ln, const half* w, const half* Wv, const half* Wg, const half* Wo, float* msa, int S, int n, int ldw, const float* mask) {
   using G = Geo<D>;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((pwalK<D>), (int)G::smem()); attr = true; }
@@ -183,11 +184,13 @@ inline void launch(const half* ln, const half* w, const half* Wv, const half* Wg
   packK<D><<<blocks(std::max(G::PV, G::PO), 256), 256, 0, STREAM>>>(Wv, Wg, Wo, P, P + G::PV, P + 2 * G::PV);
   const size_t nb = (size_t)((n + R - 1) / R) * ((S + SG - 1) / SG);
   if (nb >= (1ull << 31)) { fprintf(stderr, "pwal: %zu blocks\n", nb); lfExit(1); }
-  pwalK<D><<<(unsigned)nb, HW * 32, G::smem(), STREAM>>>(ln, w, P, P + G::PV, P + 2 * G::PV, msa, S, n, ldw);
+  pwalK<D><<<(unsigned)nb, HW * 32, G::smem(), STREAM>>>(ln, w, P, P + G::PV, P + 2 * G::PV, msa, S, n, ldw, mask);
 }
-// ln [S][n][64]; w [8][n][ldw], its columns from n zero; Wv, Wg [64][8 d]; Wo [8 d][64]; msa [S][n][64] f32, added to
-inline void run(const half* ln, const half* w, const half* Wv, const half* Wg, const half* Wo, float* msa, int S, int n, int ldw, int d) {
-  if (d == 32) launch<32>(ln, w, Wv, Wg, Wo, msa, S, n, ldw);
-  else launch<64>(ln, w, Wv, Wg, Wo, msa, S, n, ldw);
+// ln [S][n][64]; w [8][n][ldw], its columns from n zero; Wv, Wg [64][8 d]; Wo [8 d][64]; msa [S][n][64] f32, added to;
+// mask: null, or [S][n] of 0 / 1 - the rows whose VALUES count (the gate reads every row)
+inline void run(const half* ln, const half* w, const half* Wv, const half* Wg, const half* Wo, float* msa, int S, int n, int ldw, int d,
+                const float* mask = nullptr) {
+  if (d == 32) launch<32>(ln, w, Wv, Wg, Wo, msa, S, n, ldw, mask);
+  else launch<64>(ln, w, Wv, Wg, Wo, msa, S, n, ldw, mask);
 }
 }  // namespace pwal

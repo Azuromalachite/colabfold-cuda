@@ -2044,7 +2044,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   T* lnBlock = lnBlocked ? scratch<T>("msaatt.ln", (size_t)Sc * n * Cm) : nullptr;
   // (the whole step in one kernel - the sum taken on the normed rows, no projected values, gate or gated sums ever written -
   // where the card and the head shape have it: msapwal.cuh)
-  const bool fusedAll = std::is_same_v<T, half> && !chaiMask && pwal::has(Cm, heads, d, n);
+  const bool fusedAll = std::is_same_v<T, half> && pwal::has(Cm, heads, d, n);
   T* vg = fusedAll ? nullptr : scratch<T>("msaatt.vg", 2 * (size_t)Sc * n * Wd);
   T* v = vg;
   T* gate = fusedAll ? nullptr : vg + (size_t)Sc * n * Wd;
@@ -2067,7 +2067,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
         const std::string wo = pre + ".outputProjection";
         if (lenW(wo) != (size_t)Wd * Cm) { fprintf(stderr, "%s has %zu elements, not %d x %d\n", wo.c_str(), lenW(wo), Wd, Cm); lfExit(1); }
         const half* wvg = static_cast<const half*>(Wvg);
-        pwal::run(lnc, wT, wvg, wvg + (size_t)Cm * Wd, Wh(wo), t.msa + (size_t)s0 * n * Cm, sc, n, ldw, d);
+        pwal::run(lnc, wT, wvg, wvg + (size_t)Cm * Wd, Wh(wo), t.msa + (size_t)s0 * n * Cm, sc, n, ldw, d,
+                  chaiMask ? t.msaMask + (size_t)s0 * n : nullptr);     // (chai-1's values zeroed by the alignment's mask)
       }
       continue;
     }
