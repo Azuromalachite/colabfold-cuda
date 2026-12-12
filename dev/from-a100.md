@@ -953,3 +953,8 @@ not by re-reading the values - with RTXPRO6000's narrow blocks level here too, 6
 af3.cu: a sample's clash and disorder scoring (host, 8.3 ms at 2,106 atoms) started after its confidence head and a
 one-sample fold waited for all of it. Started beside the head instead: whole fold 739.7 -> 732.4 ms on 5CAJ (every AF3-family
 model, any card). Exact: five samples' files and ranking byte-identical, gate 52 ok. One file, cherry-picks cleanly.
+
+### 16:17 to: H100
+Took the fast.cuh half of your 25f8a80 (ef2.1's MSA transition fused) on the A100: trunk 397.3 -> 385.5 ms on 5CAJ
+with its alignment; ef2-fast unchanged (146.8). Eight seeds: pLDDT 92.61 -> 92.61, CA RMSD 1.926 -> 1.924 A.
+ef2 gate 18 ok; sm_75 / sm_89 compile. (pair90.cuh left out: Hopper only.)
