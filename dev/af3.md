@@ -3448,3 +3448,15 @@ staging after the first step 430; without products and store 302; without produc
 thread a step are as much as the products.
 The next step's weight loads spread between the products (ESMFold2's transition form): 477 -> 469.5 us at 512
 channels (0.16% of IntelliFold-2's fold) and 628 -> 707 at 256 channels, 522 tokens. Not landed.
+
+### The diffusion's five samples as two groups on two streams (A100, 2026-12-12): slower in the fold, reverted
+
+The idea: at 1,305 rows a block's kernels are launches of 54-216 blocks, so two half-sized chains on two streams might
+overlap where one waits on its latency. A probe of a block's four GEMMs alone (cuBLAS's own picks, cold weights) said
+yes: 126.6 us on one stream, 116.0 as 3 + 2 samples on two, 110.7 as 4 + 1.
+Built in the denoise step (the conditioning shared, the second group's scratch named apart, the groups' GEMM picks
+timed in the eager step): AlphaFold 3's diffusion at 261 tokens x 5, twice each, 895.3 / 902.1 -> 917.3 / 922.7 ms as
+3 + 2 and 932.7 / 933.3 as 4 + 1; pLDDT unchanged. The probe's gain was cuBLAS's untuned picks at 1,305 rows (the fold's
+timed picks already sum to ~110 us), and the attention and the adaptive norms of two groups do not overlap for free.
+The same caution as the RTX PRO 6000 agent's: an isolated probe's 10% did not reach the fold.
+Also checked: cuBLASLt's candidates that ask for a workspace (1 KB) at these shapes are no faster than the picks taken.
