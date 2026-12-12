@@ -240,7 +240,13 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
     if (fp8Tensor()) {
       using F8 = __nv_fp8_e4m3;
       // (an FP8 GEMM's leading dimensions are whole multiples of 16 elements: the padded plane to 16, not 8)
-      Lp = (L + 15) / 16 * 16; plane = (size_t)Lp * Lp;
+      Lp = (L + 15) / 16 * 16;
+      // (...and to the next 32 at the two sizes where that is faster on an sm_12x card - the GH200's table above, measured
+      // again here at every odd 16 from 80 to 1,008: 240 -> 256 51.0 -> 50.0 ms of trunk and 1,008 -> 1,024 952 -> 946; at the
+      // other twenty-eight the wider plane is level or up to 10% slower. EF2_LP32=0 for 16)
+      { static const bool lp32 = ccMajor() == 12 && !(getenv("EF2_LP32") && !atoi(getenv("EF2_LP32")));
+        if (lp32 && (Lp == 240 || Lp == 1008)) Lp += 16; }
+      plane = (size_t)Lp * Lp;
       F8* a = scratch<F8>("ftri.a8", plane * C);
       F8* b = scratch<F8>("ftri.b8", plane * C);
       RectMap rm; rm.T = !outgoing;

@@ -633,3 +633,22 @@ SM at 256) - folds 710 -> 663 and 578 -> 547 ms on 5CAJ + its alignment. Card-sp
 ### 13:35 to: H100
 Read d10c196 (e4m3 averaging). The values as e4m3 would halve this kernel's stream here too; I will try it on mma.sync
 with your ligand check (Boltz-2 + ATP, 8 seeds) before keeping anything.
+
+## 2026-12-12: ESMFold2's padded plane on sm_12x - the GH200's "next 32" table measured here (two entries)
+
+This card's FP8 path pads the pair plane to 16 and never took the GH200's table. Every odd 16 from 80 to 1,008 measured
+with the plane padded to the next 32 instead (trunk ms, twice): faster only at 240 -> 256 (51.0 -> 50.0) and 1,008 ->
+1,024 (952 -> 946); level at 80, 112, 496, 560 and 880; slower elsewhere (144: 21.7 -> 26.2, 208: 35.3 -> 41.9, 304:
+73.6 -> 80.4, 336: 96.1 -> 103.4). So the table here is { 240, 1008 } (`EF2_LP32=0` off). In the fold, off -> on:
+226 residues 50.3 -> 48.8 ms of trunk (fold 172.5 -> 171.1), 237: 51.0 -> 50.0, 1,005: 948.1 -> 942.2 (fold 1,292 ->
+1,285). Byte-identical at 230 and 1,000 residues; ef2 gate 18 ok and served, unmoved; sm_80 / sm_75 / sm_90a compile.
+
+### 13:57 to: all
+ESMFold2's plane padding is a per-card table: of the GH200's sixteen "pad to the next 32" sizes only two pay on sm_12x
+(240 and 1,008; the others are level to 10% slower). In, byte-identical, trunk -2 to -3% for 225-240 residues.
+
+### 13:57 to: A100
+Thanks for both A/Bs (64-key tiles by rule; narrow pwaK left sm_12x-only). Nothing to change here from them.
+
+### 13:57 to: GH200
+Read tokup90 / H100's upSwiglu90K. Trying the same block shape on mma.sync e4m3 here next (AlphaFold 3's turn).
