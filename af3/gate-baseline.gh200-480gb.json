@@ -5,9 +5,9 @@
   "rmsd": 0.535
  },
  "af3-5caj-msa": {
-  "plddt": 95.47,
-  "ptm": "0.9520",
-  "rmsd": 2.032
+  "plddt": 95.51,
+  "ptm": "0.9527",
+  "rmsd": 2.018
  },
  "af3-5caj-template": {
   "plddt": 94.9,
@@ -53,8 +53,8 @@
  },
  "boltz2-5caj-template": {
   "plddt": 97.75,
-  "ptm": "0.9757",
-  "rmsd": 0.284
+  "ptm": "0.9761",
+  "rmsd": 0.287
  },
  "boltz2-6mrr": {
   "plddt": 96.5,
@@ -87,14 +87,14 @@
   "rmsd": 1.724
  },
  "opendde-6mrr": {
-  "plddt": 89.56,
-  "ptm": "0.8727",
+  "plddt": 89.57,
+  "ptm": "0.8726",
   "rmsd": 0.832
  },
  "opendde_v2-6mrr": {
-  "plddt": 86.81,
-  "ptm": "0.8302",
-  "rmsd": 1.783
+  "plddt": 86.82,
+  "ptm": "0.8301",
+  "rmsd": 1.877
  },
  "protenix2-6mrr": {
   "plddt": 87.83,
@@ -102,8 +102,8 @@
   "rmsd": 1.53
  },
  "rosettafold3-6mrr": {
-  "plddt": 81.46,
-  "ptm": "0.8073",
-  "rmsd": 1.016
+  "plddt": 81.47,
+  "ptm": "0.8072",
+  "rmsd": 1.019
  }
 }

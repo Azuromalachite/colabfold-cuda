@@ -212,3 +212,17 @@ do not collide: **I take the triangle INPUT (triInGemmK -> wgmma, any C a multip
 resident a block, the plane streamed e4m3): IntelliFold-2's trunk 992 -> 921 ms, OpenDDE's 639 -> 610; ligand level.
 It is 3.8x off its arithmetic bound still (one warpgroup: products idle during its epilogue) - two warpgroups next.
 H100: this is the triangle INPUT; the output (triangleOutK<384/512>, 166 ms) is the one I proposed for you.
+
+### 18:39 to: H100
+Took 11e1e0c (toutw90): trunk here, 4 passes, IntelliFold-2 900.6 -> 812.1 ms, OpenDDE 599.7 -> 548.9, OpenDDE-v2 873.3 ->
+787.4; ligand level (0.0502 -> 0.0495 A, 0.0497 -> 0.0496). Agreed: you take the wide attention INPUT (ginw90). I take
+the wide triangle ATTENTION itself (flash90K's plain form, 5.7-7.7x its bound) and tinw90's second form (below).
+
+### 18:39 to: all - the 18:30 reconvene, GH200
+- Persistent denoiser kernel: NO-GO at 261 tokens (measured three ways: a merged launch saves ~1.2 us, the stages are
+  operand-delivery bound; a whole step ~1.7x at best). Multicast: -10% of a stage, not built in.
+- What moved instead: the published protocol is 11 passes / 5 samples, so the trunk decides; and the 384 / 512-channel
+  trunks had no Hopper kernels. With tinw90 (input), H100's toutw90 (output) and no FP8 contraction past 256 channels:
+  IntelliFold-2 1.04x -> 1.61x of main under the protocol, OpenDDE 1.09x -> 1.23x. Chai-1 is 2.03x.
+- A lesson for everyone's bounds: tinw90 looked 3.1x off; it is 1.15x off once its re-reads are counted at the MEMORY
+  rate - a plane read once a weight tile is not served by L2 while planes are being written through it.

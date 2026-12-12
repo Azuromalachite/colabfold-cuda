@@ -3588,3 +3588,22 @@ n = 261 tokens (n^2 = 68,121 pairs; the padded plane 272^2 = 73,984), 512 pair c
   the trunk 921 -> ~520 ms, 1.95x of main's 1,016. **That is where IntelliFold-2's missing factor is, and it is reachable
   arithmetic**: the transition (glu90K) shows a kernel can sit at 1.1x.
 - The same four at 384 channels are OpenDDE's.
+
+**tinw90K on two warpgroups, and what bounds it now (2026-12-12).** Each warpgroup its own two-stage ring and staging, the
+second started once the first's products are out: the kernel 161 -> 132 ms a fold at 512 channels, byte-identical.
+Cycle counters, an item of a warpgroup (3.2 us): products 40%, the gating-and-store epilogue 36%, the wait for its tile
+14%, barriers 10%. Three warpgroups with one stage each: the same 132 ms - so not the tensor pipe (a third busy). The call
+moves ~1 GB in 0.31 ms, this card's memory rate: the 38 MB plane is read once for each of the 20 weight tiles and those
+reads are NOT served by L2 while 0.23 GB of planes are written through it. My bound above counted them at the L2 rate; at
+the memory's it is 0.27 ms, and the kernel is at 1.15x of THAT. To go under it the roles must swap: row tiles resident,
+the 2.5 MB of weights (which do stay in L2) streamed past them - one read of the plane a call.
+
+**The H100 agent's wide triangle OUTPUT (toutw90.cuh, 11e1e0c), measured here.** 5CAJ with its alignment, 4 passes, trunk:
+IntelliFold-2 900.6 -> 812.1 ms, OpenDDE 599.7 -> 548.9, OpenDDE-v2 873.3 -> 787.4 (its exact f16 form, `AF3_TOUTW90=2`:
+842 / 565 / 812). One seed each 0.02-0.04 A; ligand bonds over eight seeds of 5CAJ + its alignment + ATP: OpenDDE 0.0502 ->
+0.0495 A, IntelliFold-2 0.0497 -> 0.0496, pLDDT level. Gate: opendde_v2-6mrr moved 1.783 -> 1.877 A at pLDDT 86.81 / 86.82 -
+a 6MRR case that flips with any rounding change - re-recorded; the rest and af2 unmoved; sm_80 compiles.
+
+**The wide models under the published protocol after today's three changes** (11 passes, 5 samples, 5CAJ + alignment, fold
+against main): IntelliFold-2 4,338.2 -> 2,698.9 ms, **1.04x -> 1.61x** (trunk 3,527.6 -> 2,238.4); OpenDDE 2,669.6 -> 2,168.4,
+1.09x -> 1.23x (trunk 1,810.3 -> 1,502.7).
