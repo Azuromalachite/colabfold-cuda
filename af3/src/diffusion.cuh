@@ -6,6 +6,7 @@
 #include "sharded.cuh"
 #include "tokup90.cuh"    // (Hopper: the token transition's widening and SwiGLU in one kernel)
 #include "upswiglu90.cuh" // (the H100 agent's form of the same: a 32-pair chunk a block, every length)
+#include "denoisegemm90.cuh"   // (the H100 agent's hand GEMMs for the denoiser's q/k/v, output and down projections)
 
 constexpr float SIGMA_DATA = 16.f;
 
@@ -1510,7 +1511,18 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
-    { std::string wq = qkvgWeight(B, C, Wd, false); if (grows) linear<T, T>(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq); }
+    { std::string wq = qkvgWeight(B, C, Wd, false);
+      if (grows) {
+        bool qDone = false;
+        if constexpr (std::is_same_v<T, half>) {
+          if (!tok && dgemm90::useF16Qkv((int)grows, C, 4 * Wd)) {
+            dgemm90::runF16Qkv(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows);
+            qDone = true;
+          }
+        }
+        if (!qDone) linear<T, T>(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq);
+      }
+    }
     bool kqNorm = hasW(B + ".queryLayerNormScale");
     if (kqNorm && krows) {
       if (Wd == 768)
@@ -1596,7 +1608,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           w8.first = tri90_wpool8(e);
           tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
         }
-        fp8GemmTN(C, (int)grows, Wd, (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second), w8.first, Wd, 0, o8, Wd, 0, att, C, 0, 1, CUDA_R_16F);
+        const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
+        if (dgemm90::useFp8Out((int)grows, Wd, C))
+          dgemm90::runFp8Out(o8, w8.first, att, (int)grows, outAlpha);
+        else
+          fp8GemmTN(C, (int)grows, Wd, outAlpha, w8.first, Wd, 0, o8, Wd, 0, att, C, 0, 1, CUDA_R_16F);
       }
     } else
     if (grows) linear<T, T>(at(o, Wd), at(att, C), grows, Wd, C, B + ".Transition2", false, 0.f, ADA_RAW ? 2.f : 1.f);
@@ -1688,7 +1704,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             swiglu<T>(wide, gated, krows, I, up);
             SWIGLU_E8 = 0.f;
           }
-          fp8GemmTN(C, (int)grows, I, 1.f / (4.f * w8.second), w8.first, I, 0, gated, I, 0, proj, C, 0, 1, CUDA_R_16F);
+          const float downAlpha = 1.f / (4.f * w8.second);
+          if (dgemm90::useFp8Down((int)grows, I, C))
+            dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
+          else
+            fp8GemmTN(C, (int)grows, I, downAlpha, w8.first, I, 0, gated, I, 0, proj, C, 0, 1, CUDA_R_16F);
           down8 = true;
         }
       }
