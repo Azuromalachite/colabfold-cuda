@@ -3305,3 +3305,16 @@ Nothing built. What would move it is fewer, longer blocks without the register s
 template arm that exists.
 - (added) fewer, larger blocks by rows a block: 2 warps x 3 rows 154.6, 2 x 4 rows 207.7, 1 warp x 4 rows 189.1
   (bit-identical to the shipped form) - the larger stage costs blocks an SM faster than it saves dispatch.
+
+### Boltz-2's MSA stack under the protocol, and pwaK's block order (A100, 2026-12-12): no change, reverted
+
+Boltz-2, 5CAJ with its alignment, 11 passes and 5 samples: fold 2,730 ms, trunk 1,624. The MSA stack is ~576 ms of it:
+`pwa::pwaK<32>` 203 (44 calls, 4.6 ms), the outer product's contraction 180 (88 calls, 2.05 ms), the v|gate and output
+GEMMs 67, the MSA transition 66, `gopm::inK` 35, the LayerNorm 25.
+pwaK's bounds at 7,907 rows x 261 tokens x 8 heads of 32: arithmetic 0.94 ms at 293 TFLOP/s; bytes read once and
+written once (v, gate, out: 3.17 GB) 2.29 ms at 1,387 GB/s - so 2.0x. It reads each row's values five times (one a
+64-token tile); GH200's note says such re-reads can come from memory while outputs stream through L2. Tested here by
+block order: the five tiles of one (rows, head) adjacent in the launch instead of eight blocks apart, so they run
+together - 204.6 / 205.3 ms against 203.3-203.6 as shipped. The re-reads are already served from L2 on this card
+(13 MB in flight of 40); the order changes nothing. Reverted. RTXPRO6000's msapwa8 (the stack on one-byte e4m3
+intermediates, Boltz-2 -7.9% there) has no A100 form: INT8 cannot hold softmax weights (0.5 LSB at 261 keys).
