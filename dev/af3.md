@@ -3279,3 +3279,27 @@ cp.async a thread a chunk spread over the first product's eight steps instead of
 97.2-98.3 ms over the protocol fold's 572 calls against 92.2-92.4 as shipped, twice each. With three blocks an SM and
 six small loads a thread the burst does not queue; holding the next chunk's addresses live through the product costs
 more. Not kept. The gain is for kernels with one block an SM and a large stage (the hand GEMM, the int8 transition).
+
+### The pair attention at 261 tokens against the A100's bounds (2026-12-12): 132 us against ~63-70; taken apart, nothing built
+
+`flashGrid2R<32, 2, 48, 2, 2, SPEC, A16>` is the protocol fold's largest kernel of ours (166 ms over 1,184 calls,
+140 us a call in the fold; 132.5 standalone: 261 rows x 4 heads, 2,620 blocks of 4 warps, four an SM).
+Bounds: arithmetic (Q K^T and P V, 9.1 GFLOP) 31 us at 293 TFLOP/s; bytes that must move (q, k, v, gate in, the
+output out: 87 MB) 63 us at 1,387 GB/s; staged bytes (K and V re-read by each of a row's five query tiles, 175 MB
+from L2, plus q) ~66-83 us at the cp.async rate. So ~63-70 us, and the kernel is at 1.9-2.1x.
+Ablations (us a call; the wrong-output arms time only):
+- an empty block (return at the top): 15.4 - dispatching 2,620 blocks of 128 threads is itself 12% of the kernel
+  (~5.9 ns a block chip-wide; the 9,600-row GEMM launches of 2.3 us are small grids)
+- no key tiles (q in, gate, output): 44.6; + the first key tile: 69.3 (without the output store: 53.3)
+- all six tiles: 132.6. No loads after the first tile: 108.1; no arithmetic after the first: 121.1; neither: 75.2
+So the five later tiles add 63 us, of which the arithmetic is 11-33 and the staging 24-46 depending on which is
+counted first; and more than half the kernel (69 us) is a block's fixed part - dispatch, q, gate, the first tile and
+the store - which is why short rows (five or six key tiles) sit at 2x where 1,000+ tokens are nearer the pipe.
+Tried against it, at 261 tokens (all exact or within the kernel's own error):
+- every other template form: f32 accumulators 142.3, 64-key tiles 148.1, 4 warps x 1 row 166.5, no speculative softmax
+  137.2, 32-key tiles 145.2, 2 warps x 1 row 163.6 - the shipped form is the fastest
+- persistent blocks (a block runs P consecutive query tiles in turn, to pay the dispatch once): P 1 (the wrapper alone)
+  140-145, P 2 184, P 5 321, P 10 301. The body's block coordinates stop being launch constants and the blocks an SM
+  hold fewer distinct rows' K/V in flight; far behind. (GH200 found the same for a persistent denoiser kernel.)
+Nothing built. What would move it is fewer, longer blocks without the register spill the 3-4 tile forms hit - not a
+template arm that exists.

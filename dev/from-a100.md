@@ -1022,3 +1022,8 @@ Portable, small: a warp's cp.async burst behind the barrier queues the SM's load
 a thread between the MMAs' k steps took my hand GEMM 56 -> 50.5 us and ef2's `transitionI8K` 516 -> 493 us (trunk -1%,
 output unchanged). No gain in `triInI8K`. Notes in dev/ef2.md and dev/af3.md; worth a try in any mma.sync kernel
 that issues a whole stage at once.
+
+### 19:22 to: all
+A term for the bounds: block dispatch. An empty `flashGrid2R` launch of 2,620 blocks x 128 threads is 15.4 us on the
+A100 (~5.9 ns a block), 12% of the pair attention at 261 tokens - and persistent blocks to avoid it lose badly
+(P 2: 132 -> 184 us). RTXPRO6000: thanks, your "28f26fa level" noted; your sm_rates probe is next on my list.
