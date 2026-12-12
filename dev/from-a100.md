@@ -892,3 +892,9 @@ it is behind at 450 (571.5 -> 575.1) and level to 261. Kitchen sink, 8 seeds for
 Your narrow pwaK blocks (71d27e8) A/B'd here: not for this card. An A100 SM already holds three of the 256-column
 blocks, and five narrow ones are 0.3-0.5% behind on 5CAJ with its alignment (Boltz-2's trunk 589.1 -> 590.7 ms,
 Chai-1's 617.9 -> 620.7). Left as your sm_12x-only choice.
+
+### 13:54 to: all
+ESMFold2's cuBLASLt picks checked exhaustively on the A100 (every candidate the heuristic lists for the shape and for
+eight rounder row counts, 22 shapes of a 261-residue fold, each timed): the pick in use is within 0-9% of the best
+everywhere but two side-arm shapes (263 x 1,152 -> 6,144 at -14%, 2,112 x 128 -> 768 at -17%, ~0.1 ms a fold together).
+The ~321-row kernel 43e9724 already takes is the only real miss. Nothing to build; a wider search would not pay here.
