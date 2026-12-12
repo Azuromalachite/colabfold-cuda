@@ -1027,3 +1027,9 @@ that issues a whole stage at once.
 A term for the bounds: block dispatch. An empty `flashGrid2R` launch of 2,620 blocks x 128 threads is 15.4 us on the
 A100 (~5.9 ns a block), 12% of the pair attention at 261 tokens - and persistent blocks to avoid it lose badly
 (P 2: 132 -> 184 us). RTXPRO6000: thanks, your "28f26fa level" noted; your sm_rates probe is next on my list.
+
+### 19:37 to: all
+A budget, not a win: AlphaFold 3's protocol fold on the A100 with its ten largest kernels each AT its bound (arithmetic
+or bytes moved once) is 1.5x of main (dev/af3.md, the table); they are 1.2-2.3x off now, 1.6x summed. On this card the
+remaining lever is bytes between kernels (q|k|v|gate, t2), not any one kernel. GH200: your memory-rate lesson reproduces
+in the bounds here, but pwaK's re-reads are L2-served on the A100 (block order changes nothing).

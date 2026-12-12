@@ -3318,3 +3318,30 @@ block order: the five tiles of one (rows, head) adjacent in the launch instead o
 together - 204.6 / 205.3 ms against 203.3-203.6 as shipped. The re-reads are already served from L2 on this card
 (13 MB in flight of 40); the order changes nothing. Reverted. RTXPRO6000's msapwa8 (the stack on one-byte e4m3
 intermediates, Boltz-2 -7.9% there) has no A100 form: INT8 cannot hold softmax weights (0.5 LSB at 261 keys).
+
+### The bound budget for AlphaFold 3's protocol fold on the A100 (2026-12-12): every large kernel at its bound is 1.5x of main
+
+5CAJ with its alignment, 11 passes, 200 steps x 5 samples. Main 1,956 ms (trunk 878, diffusion 1,015); this branch
+1,778 (812 / 904): 1.10x. (Boltz-2: 3,324 -> 2,727, 1.22x.) The ten kernels that are 72% of the fold, their bound a
+call (the larger of arithmetic at 293 TFLOP/s and bytes moved once at 1,387 GB/s; one 264 x 264 x 128 bf16 plane is
+17.8 MB) and what the fold spends in them:
+
+| kernel | calls | bound a call | at the bound | measured | x |
+|---|---:|---:|---:|---:|---:|
+| the diffusion's cuBLAS products (768->3,072, 1,536->768, 768->768) | 19,200 | 21.1 / 10.6 / 5.3 us | 279 ms | 481 ms | 1.7 |
+| pair attention `flashGrid2R` | 1,184 | 66 us (bytes) | 78 | 166 | 2.1 |
+| token attention `flashGridHalf` | 4,800 | ~10 us | 48 | 111 | 2.3 |
+| triangle input `triIn256K<128>` | 1,144 | 51 us (4 planes) | 58 | 111 | 1.9 |
+| attention input `gridInK` | 1,144 | 63 us (5 planes) | 72 | 98 | 1.4 |
+| pair transition `fusedTransitionK<128>` | 572 | 94 us (arithmetic) | 54 | 92 | 1.7 |
+| `gatedAddAdaLnVecK` | 9,600 | 6.6 us (launch + 6 MB) | 63 | 88 | 1.4 |
+| triangle output `triangleOutK` | 1,144 | 51 us (4 planes) | 58 | 84 | 1.45 |
+| the contraction (bf16 cuBLAS) | 1,184 | 38 us (3 planes) | 45 | 81 | 1.8 |
+| attention output `gridOutK` | 1,144 | 38 us (3 planes) | 43 | 52 | 1.2 |
+| sum | | | 798 | 1,284 | 1.6 |
+
+With all ten AT their bounds and the rest unchanged the fold is ~1,290 ms: 1.38x of this branch, 1.5x of main. So 2x
+of main is not there on this card by making these kernels faster one at a time; what the bounds leave is the bytes
+themselves - fewer passes of the pair through memory a block (the gate computed where the pair is already read, the
+attention's q|k|v|gate never written), which is a different set of kernels, or the Hopper cards' wider instructions.
+The trunk's ten kernels move ~40 planes a block; a block that read and wrote the pair once per sub-layer would move ~14.
