@@ -97,6 +97,12 @@ FL90_DEVI void mmaS8(uint32_t (&d)[16], const uint32_t* a, uint64_t b) {
                  "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+// A short final tile still consumes one whole TMA stage, but only the first 16 keys enter the softmax.
+FL90_DEVI void mmaS8Tail(uint32_t (&d)[4], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n16k32.f16.e4m3.e4m3 {%0,%1,%2,%3}, {%4,%5,%6,%7}, %8, 1, 1, 1;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
 // S[64 x 64, f16] += A[64 x 16 f16, registers] B[16 x 64 f16, K-major]
 FL90_DEVI void mmaS(uint32_t (&d)[16], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n64k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, %20, 1, 1, 1, 0;\n"
@@ -178,7 +184,7 @@ static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=64 Q8/G8 gated) smem");
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false>
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED>;
@@ -431,21 +437,25 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
 #pragma unroll
     for (int i = 0; i < 4; ++i) l[i] = 0.f;
     float mx0 = -INFINITY, mx1 = -INFINITY;
-    for (int t = 0; t < tiles; ++t, ++u) {
+    // Peel a short key tile off the end so the main loop also loses its mask. Keep the same
+    // running max, accumulation order, and producer/consumer phase for every live key.
+    static_assert(!SHORT_K || (K8 && D == 32), "short keys need the 32-wide e4m3 score product");
+    auto attend = [&](int t, auto width) {
+      constexpr int N = decltype(width)::value;
       const int s = u % NST;
       barWait(full + s, (u / NST) & 1);
       const uint32_t st = su(smem) + s * STG;
       const uint32_t bt = RB ? su(smem) + (uint32_t)(L::O_BIASR + (wq * tiles + t) * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
-      uint32_t S[16];
+      uint32_t S[N / 4];
 #pragma unroll
-      for (int nb = 0; nb < 8; nb += 2) {
+      for (int nb = 0; nb < N / 8; nb += 2) {
         uint32_t r4[4];
         ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
         S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
       }
-      if (t == tiles - 1) {                 // keys past n: -inf
+      if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
 #pragma unroll
-        for (int nb = 0; nb < 8; ++nb) {
+        for (int nb = 0; nb < N / 8; ++nb) {
           const int jg = t * BK + nb * 8 + tig * 2;
           if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
           if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
@@ -454,7 +464,9 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       const uint32_t kS = st + (RB ? 0 : TQ * BIAS_B) + wr * KV_ROW, vS = kS + K_B;
       fenceR(S);
       wgFence();
-      if constexpr (K8) {
+      if constexpr (N == 16) {
+        mmaS8Tail(S, qa[0], desc32(kS));
+      } else if constexpr (K8) {
 #pragma unroll
         for (int ks = 0; ks < D / 32; ++ks) mmaS8(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
       } else {
@@ -467,7 +479,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       // the speculative softmax (flashGrid2R's SPEC): a tile whose rows stay within 2^8 of the warp's running maximum keeps it
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
-      for (int nb = 1; nb < 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+      for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
       float t0 = fmaxf(__low2float(x0), __high2float(x0)), t1 = fmaxf(__low2float(x1), __high2float(x1));
       bool fullStep = true;
       __half2 hn0, hn1;
@@ -491,14 +503,14 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
       }
 #pragma unroll
-      for (int nb = 0; nb < 8; ++nb) {
+      for (int nb = 0; nb < N / 8; ++nb) {
         S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
         S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
       }
       fenceR(S); fenceF(o); fenceF(l);
       wgFence();
 #pragma unroll
-      for (int kk = 0; kk < 4; ++kk) {
+      for (int kk = 0; kk < N / 16; ++kk) {
         if constexpr (D == 64) mmaO64(o, S + 4 * kk, desc128(vS + kk * 2048));
         else if constexpr (D == 32) mmaO(o, S + 4 * kk, desc64(vS + kk * 1024)); else mmaO16(o, S + 4 * kk, desc32(vS + kk * 512));
         mmaL(l, S + 4 * kk, dOnes);
@@ -507,6 +519,13 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       wgWait0();
       fenceF(o); fenceF(l);
       if (lane == 0) barArrive(empty + s);
+    };
+    if constexpr (SHORT_K) {
+      for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
+      attend(tiles - 1, std::integral_constant<int, 16>{});
+      ++u;
+    } else {
+      for (int t = 0; t < tiles; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
     }
     if constexpr (RB && SPLIT_TAIL) {
       int nqt, nrow0, nh, ncmb;
@@ -569,6 +588,12 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
 // blocks (at 70 tokens flashGrid2R's many small blocks are ahead: 13 against 15 us)
 inline bool use(int n, size_t rows) { static const bool on = hopperKernels(); return on && n >= h90Min() && rows >= 64; }
 
+// (the H100A agent's shortened last key tile - 1 to 16 live keys on m64n16k32 - where it was measured: its H100 PCIe's 114 SMs,
+// and a GH200's 132. AF3_FLASH_TAIL=0 / 1 forces it off / on)
+inline bool shortTail(int sms) {
+  static const int forced = getenv("AF3_FLASH_TAIL") ? atoi(getenv("AF3_FLASH_TAIL")) : -1;
+  return forced >= 0 ? forced != 0 : (sms == 114 || sms == 132);
+}
 template <int R, int NST, class OT, int MB = 1, int D = 32>
 void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
           size_t ors, size_t ops) {
@@ -606,20 +631,33 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
             p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
             if (rb && n <= 512) {
+              // Measured on H100 PCIe. Both schedules use the same TMA boxes for a short final
+              // key tile. Keep a separate dynamic shared-memory attribute for each specialization.
+              auto resident = [&](auto paired, unsigned blocks) {
+                constexpr bool two = decltype(paired)::value;
+                constexpr int stages = two ? 4 : 3;
+                using Layout = RBLay<4, stages, 32, true, two, true, true>;
+                auto launch = [&](auto shortKeys) {
+                  constexpr bool tail = decltype(shortKeys)::value;
+                  auto kernel = flash90K<4, stages, OT, 1, 32, true, two, true, true, !two, false, tail>;
+                  static LF_TLS bool ready = false;
+                  if (!ready) {
+                    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+                    ready = true;
+                  }
+                  kernel<<<blocks, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+                };
+                if (shortTail(sms) && n >= 128 && (n - 1) % BK < 16) launch(std::true_type{});
+                else launch(std::false_type{});
+              };
               // odd query-tile counts (e.g. 261 -> qt=5): 1Q RB eliminates the 20% padded tile (SPLIT_TAIL balances SMs)
               const int g1 = std::min(heads * rg4, sms / qt1);
               if ((qt1 & 1) && qt1 >= 3 && g1 >= heads && heads * rg4 >= g1) {
-                using L1 = RBLay<4, 3, 32, true, false, true, true>;
-                static LF_TLS bool attrRB1 = false;
-                if (!attrRB1) { CK(cudaFuncSetAttribute((flash90K<4, 3, OT, 1, 32, true, false, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L1::BYTES)); attrRB1 = true; }
-                flash90K<4, 3, OT, 1, 32, true, false, true, true, true><<<(unsigned)(g1 * qt1), L1::THREADS, L1::BYTES, STREAM>>>(p);
+                resident(std::false_type{}, (unsigned)(g1 * qt1));
                 continue;
               }
               if (nc <= sms && rg2 >= 1) {
-                using L4 = RBLay<4, 4, 32, true, true, true, true>;
-                static LF_TLS bool attrRB4 = false;
-                if (!attrRB4) { CK(cudaFuncSetAttribute((flash90K<4, 4, OT, 1, 32, true, true, true, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L4::BYTES)); attrRB4 = true; }
-                flash90K<4, 4, OT, 1, 32, true, true, true, true, false><<<(unsigned)std::min((long long)nc * rg2, (long long)sms), L4::THREADS, L4::BYTES, STREAM>>>(p);
+                resident(std::true_type{}, (unsigned)std::min((long long)nc * rg2, (long long)sms));
                 continue;
               }
             }
