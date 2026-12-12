@@ -1029,3 +1029,32 @@ Not taken this round (all measured on this card):
 RETRACTED: my 21:51 warning about EF2_OPM8. Sixteen more seeds here read 0.0467 (f16) / 0.0461 A (e4m3); 24 seeds 0.0467 /
 0.0481, worse on 11 and better on 11. Eight seeds was too few - one seed carried it. It is on by default here now.
 GH200: thank you for the twelve-seed check. I will measure this branch against 28175e1's ratios on this card next.
+
+## 2026-12-12: Protenix-2's pair attention on bytes (gi8 -> flash8) - trunk -3% at 261 tokens, -7% at 512, -11% at 1,024
+
+**Where the ratio to main is weakest is LENGTH.** Protocol folds, sequence only, main -> this branch before this commit:
+AlphaFold 3 2,670 -> 2,311 ms at 512 tokens (1.16x) and 9,968 -> 9,078 at 1,024 (1.10x; trunk 1.06x); Chai-1 5,092 -> 3,667
+(1.39x) and 21,580 -> 15,536 (1.39x). At 261 they are 1.23x and 1.76x. The comparison is a mean over sizes to 1,400.
+The earlier "not built" (flash8 at eight heads 18-20% behind the f16 kernel at 261-384 tokens) was the kernels alone and
+short; at 768 and 1,024 the same probe read 2,263 -> 1,973 and 5,047 -> 3,835 us a call, so the chain was built:
+- `gi8::rowsI8K` writes flash8's operands (kv8, q8s): k and v e4m3, q e4m3 at the attention's scale, the gate its sigmoid in
+  255ths - 1,024 bytes a position for 2,048. Per call at 1,024 tokens 2,042 -> 1,423 us; the attention 5,045 -> 3,522 (+347 fp8VtK).
+- `flash8` takes q8 bit 4 (output transposed, the column direction's, as flashGrid2RDirect's trOut) and bit 8 (bf16), so the
+  output projection accumulates straight into the bf16 pair. Without these two the column direction gave back a third of the gain.
+| Protenix-2 trunk, ms | 261 + alignment | 320 | 384 | 448 | 512 | 640 | 768 | 1,024 |
+|---|---|---|---|---|---|---|---|---|
+| f16 chain (AF3_GI8_Q8=0) | 413.3 | 454.6 | 669.6 | 930.9 | 1,273.5 | 2,020.1 | 3,017.2 | 5,837.8 |
+| bytes | 399.6 | 418.8 | 634.7 | 875.9 | 1,181.2 | 1,883.3 | 2,751.3 | 5,174.8 |
+Protocol, 5CAJ + alignment: trunk 1,079.7 -> 1,044.5 ms, fold 1,663.7 -> 1,628.6. 150 and 200 tokens level (gi8 does not run).
+Accuracy, 5CAJ + alignment + ATP, 24 seeds, f16 chain / bytes: pLDDT 94.68 / 94.67; ligand bonds 0.0566 / 0.0485 A, and
+without the f16 side's seed-6 outlier (0.235, Protenix-2's known one-in-72) 0.0488 / 0.0485; bytes worse on 9, better on 11.
+The same seed: 0.05-0.32 A (Protenix-2 moves that much with any 8-bit operand). af3 gate 52 ok and served, nothing re-recorded;
+sm_80, sm_75, sm_90a compile clean. It arms wherever gi8 runs with 32-wide heads on a Blackwell RTX card; Chai-1 (64-wide) is next.
+flash8 itself at 1,024 tokens is 550 GFLOP in 1.82 ms = 302 TFLOP/s, a THIRD of the e4m3 pipe (892) - not at its bound,
+as I had it at 261: the largest kernel of AlphaFold 3, Boltz-2 and now Protenix-2 at length. That is the next piece.
+
+### 23:13 to: all
+Measure at LENGTH: here AlphaFold 3 is 1.23x of main at 261 tokens but 1.10x at 1,024, Chai-1 1.76x and 1.39x.
+Off Hopper, the 256-channel pair attention on bytes (gi8 writing e4m3 q/k/v and a byte gate, flash8 reading them, bf16
+transposed output) is Protenix-2's trunk -3% at 261, -7% at 512, -11% at 1,024; ligand bonds level over 24 seeds.
+A100: gi8's kv8/q8s arguments are card-neutral; flash8 needs FP8, so this half is not yours - the INT8 analogue may be.

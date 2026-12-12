@@ -1857,15 +1857,19 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
       int e = et * 8 + tig * 2;
       if (q8 & 2) {
         constexpr float u = 1.f / 255.f;
+        // (q8 bit 4: the output transposed, at [i][rl] - the column direction's, whole pair, as flashGrid2RDirect's trOut; bit 8: bf16)
+        auto put = [&](int i, float x, float y) {
+          half* dst = out + ((q8 & 4) ? (size_t)i * n + rl : rl * n + i) * (size_t)W + h * D + e;
+          if (q8 & 8) { *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(x, y); }
+          else { *reinterpret_cast<half2*>(dst) = __floats2half2_rn(x, y); }
+        };
         if (live && i0 < n) {
           const uint8_t* gp = reinterpret_cast<const uint8_t*>(qkvg + (rl * n + i0) * (size_t)(4 * W) + 3 * W) + h * D + e;
-          *reinterpret_cast<half2*>(out + (rl * n + i0) * (size_t)W + h * D + e) =
-            __floats2half2_rn(o[mt][et][0] / l0 * (gp[0] * u), o[mt][et][1] / l0 * (gp[1] * u));
+          put(i0, o[mt][et][0] / l0 * (gp[0] * u), o[mt][et][1] / l0 * (gp[1] * u));
         }
         if (live && i1 < n) {
           const uint8_t* gp = reinterpret_cast<const uint8_t*>(qkvg + (rl * n + i1) * (size_t)(4 * W) + 3 * W) + h * D + e;
-          *reinterpret_cast<half2*>(out + (rl * n + i1) * (size_t)W + h * D + e) =
-            __floats2half2_rn(o[mt][et][2] / l1 * (gp[0] * u), o[mt][et][3] / l1 * (gp[1] * u));
+          put(i1, o[mt][et][2] / l1 * (gp[0] * u), o[mt][et][3] / l1 * (gp[1] * u));
         }
         continue;
       }
@@ -1921,6 +1925,7 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
     fp8VtK<<<dim3(NK / 64, (unsigned)rows), 256, 65 * W, STREAM>>>(V8, vt, n, NK, W);
     Vt8 = vt;
   }
+  if ((q8 & 12) && ((q8 & 3) != 3 || ((q8 & 4) && rows != (size_t)n))) { fprintf(stderr, "flash8: a transposed or bf16 output without the byte gate, or not the whole pair\n"); lfExit(1); }
   if (q8 && (qBias || (tc && tc5a::ready()))) { fprintf(stderr, "flash8: e4m3 queries with a query bias or on tcgen05\n"); lfExit(1); }
   if (tc && tc5a::ready()) { tc5a::flashTcRun(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias); return; }
   const int bytes = 2 * (RR * (BK * 32 + 32 * BK) + BQ * (BK + 8) * 2);

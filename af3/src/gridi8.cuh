@@ -22,7 +22,10 @@ template <class PT, int C = 256, int WARPS = 4>
 __global__ void __launch_bounds__(32 * WARPS, minBlocks<C>())
 rowsI8K(const float* __restrict__ pair, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
         const unsigned char* __restrict__ Wq, half* __restrict__ out, float* __restrict__ raw, int heads, int n, int tr,
-        unsigned q0, unsigned count, unsigned w0, unsigned w1, int N) {
+        unsigned q0, unsigned count, unsigned w0, unsigned w1, int N, uint8_t* __restrict__ kv8 = nullptr, float q8s = 0.f) {
+  // kv8 (with q8s): the 8-bit attention's operands instead of f16 (flash8's, as gridInK's GRID_Q8 writes them) - k and v e4m3
+  // into kv8 ([w1 - w0][N / 4] each, k then v), q e4m3 at q8s and the gate as sigmoid in 255ths, bytes at the head of
+  // their quarters of `out`: 1,024 bytes a position where the f16 form writes 2,048
   constexpr int LDX = Sz<C>::LDX, LDW = Sz<C>::LDW, R = Sz<C, WARPS>::R, NTH = Sz<C, WARPS>::NTH, XR = Sz<C, WARPS>::XR;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
   static_assert(C % 32 == 0 && (NC * C / 16) % NTH == 0 && TILE % 16 == 0 && TSM % 16 == 0, "whole k32 steps; whole 16-byte pieces a thread");
@@ -146,7 +149,40 @@ rowsI8K(const float* __restrict__ pair, const float* __restrict__ lnScale, const
       for (int i = 0; i < 2; ++i) {
         int r = i * 8 + g, c = tig * 8, csw = (tig ^ sw0) * 8;
         unsigned q = row0 + (warp * MT + mt) * 16 + r;
-        if (q >= w0 && q < w1 && q < qEnd) *reinterpret_cast<uint4*>(out + (size_t)(q - w0) * N + j * 32 + c) = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
+        if (q >= w0 && q < w1 && q < qEnd) {
+          const uint4 hv = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
+          if (!kv8) { *reinterpret_cast<uint4*>(out + (size_t)(q - w0) * N + j * 32 + c) = hv; }
+          else {
+            const int WQ = N / 4, col = j * 32 + c;
+            const size_t row = q - w0;
+            if (col >= WQ && col < 3 * WQ) {                 // k or v: e4m3
+              auto e2 = [](uint32_t h) -> uint32_t {
+                __half2_raw rr; rr.x = (unsigned short)(h & 0xFFFF); rr.y = (unsigned short)(h >> 16);
+                return __nv_cvt_halfraw2_to_fp8x2(rr, __NV_SATFINITE, __NV_E4M3);
+              };
+              const bool isV = col >= 2 * WQ;
+              *reinterpret_cast<uint2*>(kv8 + (isV ? (size_t)(w1 - w0) * WQ : (size_t)0) + row * WQ + col % WQ) =
+                make_uint2(e2(hv.x) | e2(hv.y) << 16, e2(hv.z) | e2(hv.w) << 16);
+            } else if (col < WQ) {                           // q: e4m3 at the attention's scale
+              auto q2 = [q8s](uint32_t h) -> uint32_t {
+                const float2 a = __half22float2(*reinterpret_cast<const half2*>(&h));
+                const half2 b = __floats2half2_rn(a.x * q8s, a.y * q8s);
+                __half2_raw rr = *reinterpret_cast<const __half2_raw*>(&b);
+                return __nv_cvt_halfraw2_to_fp8x2(rr, __NV_SATFINITE, __NV_E4M3);
+              };
+              *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out + row * N) + col) =
+                make_uint2(q2(hv.x) | q2(hv.y) << 16, q2(hv.z) | q2(hv.w) << 16);
+            } else {                                         // the gate: its sigmoid in 255ths
+              auto s2 = [](uint32_t h) -> uint32_t {
+                const float2 a = __half22float2(*reinterpret_cast<const half2*>(&h));
+                const uint32_t lo = (uint32_t)__float2int_rn(255.f / (1.f + __expf(-a.x))), hi = (uint32_t)__float2int_rn(255.f / (1.f + __expf(-a.y)));
+                return lo | hi << 8;
+              };
+              *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out + row * N + 3 * WQ) + (col - 3 * WQ)) =
+                make_uint2(s2(hv.x) | s2(hv.y) << 16, s2(hv.z) | s2(hv.w) << 16);
+            }
+          }
+        }
       }
       __syncwarp();
     }
@@ -179,12 +215,12 @@ template <int C = 256> inline void pack(const half* W, int N, const half* Wb, un
 }
 template <class PT, int C = 256>
 inline void run(const float* pair, const float* lnScale, const float* lnOffset, const unsigned char* Wq, half* out, float* raw,
-                int heads, int n, bool tr, size_t q0, size_t count, size_t w0, size_t w1, int N) {
+                int heads, int n, bool tr, size_t q0, size_t count, size_t w0, size_t w1, int N, uint8_t* kv8 = nullptr, float q8s = 0.f) {
   static LF_TLS bool attr = false;
   constexpr int bytes = (int)Sz<C, 4>::smem;
   if (!attr) { smemAttr((rowsI8K<PT, C, 4>), bytes); attr = true; }
   rowsI8K<PT, C, 4><<<(unsigned)((count + Sz<C, 4>::R - 1) / Sz<C, 4>::R), Sz<C, 4>::NTH, bytes, STREAM>>>(
-    pair, lnScale, lnOffset, Wq, out, raw, heads, n, tr ? 1 : 0, (unsigned)q0, (unsigned)count, (unsigned)w0, (unsigned)w1, N);
+    pair, lnScale, lnOffset, Wq, out, raw, heads, n, tr ? 1 : 0, (unsigned)q0, (unsigned)count, (unsigned)w0, (unsigned)w1, N, kv8, q8s);
 }
 // a launch of at least one full wave of blocks: below it the f16 path is ahead (Protenix-2's trunk at 128 tokens 188 ms
 // against 194, Chai-1's 136 against 142), from 256 tokens this one (575 against 581, 2161 against 2253 at 512)
