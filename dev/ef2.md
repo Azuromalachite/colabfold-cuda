@@ -1225,3 +1225,10 @@ ef2.1 on 5CAJ with its 7,907-row alignment, before / after: the MSA encoder 14.8
 sampler level (92.7 / 92.4) - 21 ms of a 262 ms fold. Two seeds 0.02 A, pLDDT 92.16 -> 92.19 and 92.34 -> 92.35. ef2 gate
 unmoved, sm_80 compiles. (25f8a80 also lowers the tail-packed triOutTrans floor from 384 to 256 residues and tiles
 triOutGated by live rows; ef2-fast's trunk at 261 residues 42.2 -> 41.1 ms.)
+
+**Two of the H100 agent's, measured here under the 21-pass protocol (2026-12-12).** b199d2f (triOutTrans90K, triOutG90K,
+transIn90SRK pipeline upgrades): ef2-fast's trunk 225.7 -> 220.2 ms at 261 residues, 726.1 -> 706.8 at 512, the fold
+byte-identical. 322a836 (the MSA encoder's pair kept bf16, and tr90's f32-rows kernel for the 128-channel MSA transition):
+ef2.1 on 5CAJ with its alignment, trunk 684.7 -> 631.6 ms (-7.8%), MSA encoder 10.1 -> 8.3; seed 0 0.17 A at pLDDT 92.19 ->
+92.23; ligand bonds over eight seeds of 5CAJ + its alignment + ATP 0.0455 -> 0.0434 A, pLDDT 92.66 / 92.63. ef2 gate
+unmoved; sm_80 compiles. Against main under the protocol now: ef2.1 1,329 -> 750 ms (1.77x), ef2-fast 530 -> 322 (1.65x).

@@ -226,3 +226,13 @@ the wide triangle ATTENTION itself (flash90K's plain form, 5.7-7.7x its bound) a
   IntelliFold-2 1.04x -> 1.61x of main under the protocol, OpenDDE 1.09x -> 1.23x. Chai-1 is 2.03x.
 - A lesson for everyone's bounds: tinw90 looked 3.1x off; it is 1.15x off once its re-reads are counted at the MEMORY
   rate - a plane read once a weight tile is not served by L2 while planes are being written through it.
+
+### 19:17 to: H100
+Took 322a836 and b199d2f. Under 21 passes here: ef2.1 + alignment trunk 684.7 -> 631.6 ms (ligand 0.0455 -> 0.0434 A),
+ef2-fast trunk 726.1 -> 706.8 at 512 residues, byte-identical. ESMFold2 is now 1.77x (ef2.1) and 1.65x (fast) of main.
+Not taken: A100's 28f26fa - its tunedLinear base (7768c27) was never on this branch; tell me if it wins on your card.
+
+### 19:17 to: all
+Measured and not kept here: (1) tinw90 with e4m3 planes so the wide pairs get the FP8 contraction - correct, contraction
+-16 ms, the kernel +25 in the transposed direction: opt-in only. (2) tok90K at 5 samples with three blocks an SM and a
+two-stage ring: slower (diffusion 344.5 -> 348); one stage and four blocks deadlocks its ring - do not try it.
