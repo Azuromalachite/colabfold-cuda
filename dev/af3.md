@@ -3363,3 +3363,18 @@ alignment, 246.3 -> 241.4 at 512 tokens; Boltz-2 229.3 -> 228.1 and 283.2 -> 277
 seeds 0.0495 -> 0.0497 A, 6MRR + GOL + SEP3 0.0473 (0.0472 on the library path). Merged around this branch's own weight
 packer (`packAtomFfnWUpLnK`). Gate: opendde_v2-6mrr moved 1.846 -> 1.783 A at pLDDT 86.85 / 86.81 - one of the 6MRR cases
 that flips on any rounding change - re-recorded; the rest unmoved, af2 unmoved, sm_80 compiles.
+
+**The MSA track's transition on the Hopper transition kernel where the track is 128 channels (trans90K's f32-rows form,
+2026-12-12).** Protenix-2's MSA transition was `fusedTransitionK<128, .. float ..>`, 31.7 ms of its 313 ms trunk on 5CAJ
+with its alignment (16 calls of 2.06 M rows): the Hopper kernel refused it because it reads and stores a bf16 pair by TMA.
+`trans90K<3>` reads the f32 rows where they lie (two 16-byte loads a lane) and adds the update back from registers as
+float2 stores - no raw tile kept, no TMA store (`tr90::runF32`; `TR90_F32=0` for the old kernel). Protenix-2, off / on, three
+runs each: trunk 312.5 -> 305.0 ms, the fold 538.6 -> 531.3 (-1.4%).
+- The two kernels on the SAME rows (a temporary check, removed): the updates agree to a relative 4.3-4.8e-6 in every block.
+- And yet the fold moves 0.04-1.13 A between them over eight seeds at an unchanged pLDDT (94.79 -> 94.80 in the mean): this
+  track's activations run to +-18,000 in Protenix-2's third block, and a rounding-order change there is amplified by the
+  four recycles. A seed-to-seed spread to remember when judging Protenix-2 by one seed.
+- Not for the 64-channel track (AlphaFold 3, Boltz-2): the kernel's shapes are fixed at 128 -> 2 x 512 -> 128.
+- (Looked at on the way and left: the outer product mean's contraction on e4m3 operands looked like a wash by my estimate
+  - a conversion pass over the operands costing what the faster product saves. The H100 agent built it with the operand
+  written e4m3 by its producer, e52bb62, and it wins; taken next.)

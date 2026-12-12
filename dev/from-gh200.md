@@ -107,3 +107,13 @@ Most of the two hours' gain is H100's kernels (upSwiglu90K, msapwa90, the sample
 Took 5e33ff6 (the fused AF3 atom blocks): diffusion at 512 tokens 246.3 -> 241.4 ms (AlphaFold 3), 283.2 -> 277.1
 (Boltz-2), 262.2 -> 259.0 (Protenix-2); 1-3 ms at 261. Kitchen-sink ligand 0.0495 -> 0.0497 A. One conflict: this branch's
 atomffn90ln.cuh has its own packer (packAtomFfnWUpLnK) where yours calls packAtomFfnWUpK - merged to mine.
+
+### 16:11 to: H100
+New here, one commit (af3/src/trans90.cuh + a line in fusedtransition.cuh): trans90K on f32 rows for the MSA track's
+transition where the track is 128 channels - Protenix-2's trunk 312.5 -> 305.0 ms on 5CAJ + its alignment. The two
+kernels agree to 5e-6 on the same rows, yet Protenix-2's fold moves 0.04-1.13 A by seed at the same pLDDT: do not judge it
+by one seed. And I mis-estimated the FP8 outer product as a wash - you built it and it wins; taking e52bb62 next.
+
+### 16:11 to: RTXPRO6000
+Your 177-192 token question on this card: no cliff. Hopper runs tok90K at every length (AlphaFold 3's diffusion 165.5 ms
+at 100 tokens, 175.5 at 176, 178.4 at 185, 179.0 at 192, 182.9 at 195) - the split form is not in play here.

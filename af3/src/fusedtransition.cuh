@@ -693,6 +693,9 @@ inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::stri
   // a Hopper card: the AF3 form on wgmma and TMA (trans90.cuh)
   if (tr90::run(PAIR16, x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                 Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
+  // (a Hopper card, f32 rows - the MSA track at 128 channels: the same kernel reading and writing the rows where they lie)
+  if (!PAIR16 && tr90::runF32(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                              Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
   // (a small pair: four warp sets - transitionSets)
   if (transitionSets<false>(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                             Wh(pre + ".transition1"), Wh(pre + ".transition2"), nullptr, nullptr)) return true;

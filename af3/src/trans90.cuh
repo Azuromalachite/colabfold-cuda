@@ -126,7 +126,7 @@ TR90_DEVI float silu(float a) { float t; asm("tanh.approx.f32 %0, %1;\n" : "=f"(
 template <int MODE>
 __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Params p) {
 #if LF_TR90
-  constexpr bool W8 = MODE == 1, RELU = MODE == 2;
+  constexpr bool W8 = MODE == 1, RELU = MODE == 2, F32 = MODE == 3;     // (F32: f32 rows - the MSA track's - read and written where they lie)
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
   uint8_t* sX = smem;                 // [2 slabs][128 rows][128 B] f16, swizzled rows
@@ -185,21 +185,34 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
       const long long nrow0 = row0 + (long long)gridDim.x * BM;
       if (nrow0 < p.rows) {
         const long long rows = (p.rows - nrow0) < BM ? (p.rows - nrow0) : BM;
+        if constexpr (F32) asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" :: "l"(reinterpret_cast<const float*>(p.x) + nrow0 * C), "r"((uint32_t)(rows * C * 4)) : "memory");
+        else
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" :: "l"(p.x + nrow0 * C), "r"((uint32_t)(rows * C * 2)) : "memory");
       }
     }
     // ---- LayerNorm of this warp's 16 rows, two a pass (a half-warp a row, 8 channels a lane), every row's load in flight at once
     {
-      uint4 raw[8];
+      uint4 raw[8], rawB[8];
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
         const long long row = row0 + 64 * cw + 16 * wiw + 2 * u + half_;
-        raw[u] = row < p.rows ? *reinterpret_cast<const uint4*>(p.x + row * C + 8 * l16) : make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (F32) {
+          const float* xr = reinterpret_cast<const float*>(p.x) + row * C + 8 * l16;
+          raw[u] = row < p.rows ? *reinterpret_cast<const uint4*>(xr) : make_uint4(0u, 0u, 0u, 0u);
+          rawB[u] = row < p.rows ? *reinterpret_cast<const uint4*>(xr + 4) : make_uint4(0u, 0u, 0u, 0u);
+        } else {
+          raw[u] = row < p.rows ? *reinterpret_cast<const uint4*>(p.x + row * C + 8 * l16) : make_uint4(0u, 0u, 0u, 0u);
+        }
       }
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
         const uint4 x = raw[u];
         float v[8] = {bflo(x.x), bfhi(x.x), bflo(x.y), bfhi(x.y), bflo(x.z), bfhi(x.z), bflo(x.w), bfhi(x.w)};
+        if constexpr (F32) {
+          const uint4 y = rawB[u];
+          v[0] = __uint_as_float(x.x); v[1] = __uint_as_float(x.y); v[2] = __uint_as_float(x.z); v[3] = __uint_as_float(x.w);
+          v[4] = __uint_as_float(y.x); v[5] = __uint_as_float(y.y); v[6] = __uint_as_float(y.z); v[7] = __uint_as_float(y.w);
+        }
         float s = 0.f;
 #pragma unroll
         for (int e = 0; e < 8; ++e) s += v[e];
@@ -230,7 +243,7 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
         h.w = packH(fmaf((v[6] - mean) * r, gm[6], bt[6]), fmaf((v[7] - mean) * r, gm[7], bt[7]));
         *reinterpret_cast<uint4*>(sX + (l16 >> 3) * 16384 + swz(trow, (uint32_t)((l16 & 7) * 16))) = h;
         }
-        *reinterpret_cast<uint4*>(sR + (l16 >> 3) * 16384 + swz(trow, (uint32_t)((l16 & 7) * 16))) = x;
+        if constexpr (!F32) { *reinterpret_cast<uint4*>(sR + (l16 >> 3) * 16384 + swz(trow, (uint32_t)((l16 & 7) * 16))) = x; }
       }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // the tile's writes before the wgmma's reads of them
@@ -371,6 +384,21 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
     // ---- the residual into the raw rows in shared memory (this thread rows g and g + 8, columns 8 nb + 2 q and one more; the rows'
     //      16-byte pieces swizzled as TMA's 128B mode has them, so the 4-byte updates spread over every bank), then this
     //      warpgroup's 64 finished rows stored by TMA, a 64-channel half a store
+    if constexpr (F32) {      // (f32 rows: x += update where the rows lie - this thread's two rows, a float2 a column pair)
+      const long long ra = row0 + 64 * cw + 16 * wiw + g, rb = ra + 8;
+      float* xf = reinterpret_cast<float*>(p.x);
+      float2 xa[16], xb[16];
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        xa[nb] = ra < p.rows ? *reinterpret_cast<const float2*>(xf + ra * C + 8 * nb + 2 * q) : make_float2(0.f, 0.f);
+        xb[nb] = rb < p.rows ? *reinterpret_cast<const float2*>(xf + rb * C + 8 * nb + 2 * q) : make_float2(0.f, 0.f);
+      }
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        if (ra < p.rows) { *reinterpret_cast<float2*>(xf + ra * C + 8 * nb + 2 * q) = make_float2(xa[nb].x + out[4 * nb], xa[nb].y + out[4 * nb + 1]); }
+        if (rb < p.rows) { *reinterpret_cast<float2*>(xf + rb * C + 8 * nb + 2 * q) = make_float2(xb[nb].x + out[4 * nb + 2], xb[nb].y + out[4 * nb + 3]); }
+      }
+    } else {
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
       const uint32_t trow = 64 * cw + 16 * wiw + g;
@@ -382,9 +410,10 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
       *r0 = packB(bflo(x0) + (out[4 * nb] + b2.x), bfhi(x0) + (out[4 * nb + 1] + b2.y));
       *r1 = packB(bflo(x1) + (out[4 * nb + 2] + b2.x), bfhi(x1) + (out[4 * nb + 3] + b2.y));
     }
+    }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + cw);
-    if (wiw == 0 && lane == 0) {
+    if (!F32 && wiw == 0 && lane == 0) {
 #pragma unroll
       for (int sl = 0; sl < 2; ++sl)
         asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
@@ -394,7 +423,7 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
     }
     barSync(1 + cw);
   }
-  if (wiw == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+  if (!F32 && wiw == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
 
@@ -462,6 +491,26 @@ inline bool run(bool pair16, float* x, size_t rows, int Cin, int Iin, const floa
   };
   static LF_TLS bool attr8 = false, attr16 = false;
   if (w8) launch(trans90K<1>, attr8); else launch(trans90K<0>, attr16);
+  return true;
+}
+// The same on f32 rows - the MSA track's transition where the track is 128 channels (Protenix-2, OpenDDE, Helico): the rows
+// read and written where they lie, no bf16 tile kept. TR90_F32=0 for fusedTransitionK
+inline bool runF32(float* x, size_t rows, int Cin, int Iin, const float* lnScale, const float* lnOffset, const half* W1, const half* W2) {
+  static const bool on = hopperKernels() && !(getenv("TR90_F32") && !atoi(getenv("TR90_F32")));
+  if (!on || Cin != C || Iin != I || rows < 4096) return false;
+  Params p;
+  p.m1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W1, C, 2 * I), { (uint64_t)C, (uint64_t)2 * I, 1 }, { (uint64_t)C * 2, (uint64_t)2 * I * C * 2 },
+                    { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.inv = 1.f;
+  p.m2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(W2, I, C), { (uint64_t)I, (uint64_t)C, 1 }, { (uint64_t)I * 2, (uint64_t)C * I * 2 },
+                    { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mx = p.m2;                 // (unused: no TMA store of the rows)
+  p.x = reinterpret_cast<__nv_bfloat16*>(x); p.gamma = lnScale; p.beta = lnOffset;
+  p.rows = (long long)rows; p.tiles = (int)((rows + BM - 1) / BM); p.eps = 1e-5f;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttrNamed((trans90K<3>), (size_t)SMEM, "tr90::trans90K<f32>"); attr = true; }
+  trans90K<3><<<(unsigned)std::min(p.tiles, sms), NTHR, SMEM, STREAM>>>(p);
   return true;
 }
 // AlphaFold 2's: x += relu(LN(x) W1 + b1) W2 + b2, W1 [C][I] and W2 [I][C] f16 row-major
