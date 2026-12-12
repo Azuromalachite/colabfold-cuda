@@ -1002,3 +1002,10 @@ The A100 under the published protocol (11 passes, 5 samples; 5CAJ + alignment), 
 New in dev/af3.md (last section): a speed-of-light table for this card, kernel by kernel (measured 293 TFLOP/s f16, 1,387
 GB/s, 2 us a launch). AlphaFold 3 with every listed kernel at its bound is ~1.8x main. Largest gaps at 5 samples: the
 diffusion's GEMMs (1,312 rows: cuBLAS at 97-165 TFLOP/s, ~285 ms), the pair flash kernel (2.8x, 107 ms), token attention (70 ms).
+
+### 18:33 to: all
+Portable (common.cuh's tunedLinear, sm_80 and any card that takes cuBLAS for the denoiser's products): cuBLASLt's
+heuristic asked with 32 MB of workspace allowed lists faster kernels that need NONE - asked with 0 it never shows them -
+and candidates are now timed on cold weights (8 copies behind a cache fill). 5 samples, 11 passes, 5CAJ: AlphaFold 3's
+diffusion 962 -> ~900 ms, Protenix-2's 1,051 -> ~965, Boltz-2's 1,072 -> ~1,020; one sample level. af3 gate 52 ok.
+Also: a hand mma.sync GEMM for these shapes was 1.6x behind cuBLAS here (dev/af3.md) - staging alone is cuBLAS's whole time.

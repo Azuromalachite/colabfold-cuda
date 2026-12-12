@@ -2926,43 +2926,60 @@ inline bool tunedLinear(const half* X, TY* Y, size_t rows, int in, int out, cons
     CB(cublasLtMatrixLayoutCreate(&p.a, CUDA_R_16F, out, in, out));
     CB(cublasLtMatrixLayoutCreate(&p.b, CUDA_R_16F, in, rows, in));
     CB(cublasLtMatrixLayoutCreate(&p.c, cudaType<TY>(), out, rows, out));
-    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
-    size_t ws = 0;     // (no workspace: the call is captured in the denoiser's graph as it is)
-    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-    cublasLtMatmulHeuristicResult_t res[4]; int got = 0, gotUp = 0;
-    if (cublasLtMatmulAlgoGetHeuristic(lt, p.op, p.a, p.b, p.c, p.c, pref, 1, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
+    // (no workspace: the call is captured in the denoiser's graph as it is - the heuristic's own pick asked with none, and
+    // the eight it ranks first when allowed 32 MB, of which those that turn out to need none are kept (the check below):
+    // asked with none it never lists them. At 5 samples' 1,312 rows one of those is 768 -> 3,072 at 34.0 us against the
+    // 39.1 of both cuBLAS's pick and the heuristic's - AlphaFold 3's diffusion 961.5 -> 936.8 ms there, A100)
+    constexpr int CAND = 18;
+    cublasLtMatmulHeuristicResult_t res[CAND]; int got = 0, gotUp = 0;
     const uint64_t up = (rows + 127) / 128 * 128;
-    if (up != rows) {
-      cublasLtMatrixLayout_t b2, c2;
-      CB(cublasLtMatrixLayoutCreate(&b2, CUDA_R_16F, in, up, in));
-      CB(cublasLtMatrixLayoutCreate(&c2, cudaType<TY>(), out, up, out));
-      if (cublasLtMatmulAlgoGetHeuristic(lt, p.op, p.a, b2, c2, c2, pref, 1, res + got, &gotUp) != CUBLAS_STATUS_SUCCESS) gotUp = 0;
-      CB(cublasLtMatrixLayoutDestroy(b2)); CB(cublasLtMatrixLayoutDestroy(c2));
+    for (const size_t ws : {(size_t)0, (size_t)32 << 20}) {
+      cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+      const int ask = ws ? 8 : 1; int n = 0;
+      if (cublasLtMatmulAlgoGetHeuristic(lt, p.op, p.a, p.b, p.c, p.c, pref, ask, res + got + gotUp, &n) == CUBLAS_STATUS_SUCCESS) got += n;
+      if (up != rows) {
+        cublasLtMatrixLayout_t b2, c2;
+        CB(cublasLtMatrixLayoutCreate(&b2, CUDA_R_16F, in, up, in));
+        CB(cublasLtMatrixLayoutCreate(&c2, cudaType<TY>(), out, up, out));
+        n = 0;
+        if (cublasLtMatmulAlgoGetHeuristic(lt, p.op, p.a, b2, c2, c2, pref, ask, res + got + gotUp, &n) == CUBLAS_STATUS_SUCCESS) gotUp += n;
+        CB(cublasLtMatrixLayoutDestroy(b2)); CB(cublasLtMatrixLayoutDestroy(c2));
+      }
+      CB(cublasLtMatmulPreferenceDestroy(pref));
     }
-    CB(cublasLtMatmulPreferenceDestroy(pref));
     auto config = [](cublasLtMatmulAlgo_t& al) {
       int v[3] = {0, 0, 0}; size_t sz = 0; int k = 0;
       for (auto attr : {CUBLASLT_ALGO_CONFIG_ID, CUBLASLT_ALGO_CONFIG_TILE_ID, CUBLASLT_ALGO_CONFIG_STAGES_ID})
         cublasLtMatmulAlgoConfigGetAttribute(&al, attr, &v[k++], sizeof(int), &sz);
       return std::make_tuple(v[0], v[1], v[2]);
     };
+    // (timed as the fold runs it: the weights COLD - a block's 13 MB are out of the 40 MB L2 by the time its turn comes
+    // again. Eight copies of the weight, one a call, behind a 64 MB fill that empties the cache. Timed warm - eight calls
+    // on the one weight - a candidate that was the fastest warm cost Chai-1's diffusion 9 ms at 5 samples)
+    constexpr int COPIES = 8;
+    const size_t wBytes = (size_t)in * out * sizeof(half), flushBytes = (size_t)64 << 20;
+    char* cold = nullptr;
+    CK(cudaMalloc(&cold, COPIES * wBytes + flushBytes));
+    for (int k = 0; k < COPIES; ++k) CK(cudaMemcpyAsync(cold + k * wBytes, Wp, wBytes, cudaMemcpyDeviceToDevice, STREAM));
     auto timeOf = [&](auto run) {
-      run();                                           // (loads the kernel)
+      run(Wp);                                         // (loads the kernel)
       double best = 1e30;
-      for (int rep = 0; rep < 2; ++rep) {
+      for (int rep = 0; rep < 3; ++rep) {
+        CK(cudaMemsetAsync(cold + COPIES * wBytes, rep, flushBytes, STREAM));
         CK(cudaStreamSynchronize(STREAM));
         const auto t0 = std::chrono::steady_clock::now();
-        for (int k = 0; k < 8; ++k) run();
+        for (int k = 0; k < COPIES; ++k) run(reinterpret_cast<const half*>(cold + k * wBytes));
         CK(cudaStreamSynchronize(STREAM));
         best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
       }
       return best;
     };
-    const double tEx = timeOf([&] {
-      CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &alpha, Wp, CUDA_R_16F, out, X, CUDA_R_16F, in, &zero,
+    const double tEx = timeOf([&](const half* Wt) {
+      CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &alpha, Wt, CUDA_R_16F, out, X, CUDA_R_16F, in, &zero,
                       Y, cudaType<TY>(), out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     });
-    double tLt[4]; bool live[4] = {}; double bestLt = 1e30;
+    double tLt[CAND]; bool live[CAND] = {}; double bestLt = 1e30;
     for (int i = 0; i < got + gotUp; ++i) {
       cublasLtMatmulHeuristicResult_t chk;
       if (cublasLtMatmulAlgoCheck(lt, p.op, p.a, p.b, p.c, p.c, &res[i].algo, &chk) != CUBLAS_STATUS_SUCCESS ||
@@ -2971,13 +2988,14 @@ inline bool tunedLinear(const half* X, TY* Y, size_t rows, int in, int out, cons
       for (int j = 0; j < i; ++j) seen = seen || (live[j] && config(res[j].algo) == config(res[i].algo));
       if (seen) continue;
       bool ok = true;
-      tLt[i] = timeOf([&] {
-        ok = ok && cublasLtMatmul(lt, p.op, &alpha, Wp, p.a, X, p.b, &zero, Y, p.c, Y, p.c, &res[i].algo, nullptr, 0, STREAM) == CUBLAS_STATUS_SUCCESS;
+      tLt[i] = timeOf([&](const half* Wt) {
+        ok = ok && cublasLtMatmul(lt, p.op, &alpha, Wt, p.a, X, p.b, &zero, Y, p.c, Y, p.c, &res[i].algo, nullptr, 0, STREAM) == CUBLAS_STATUS_SUCCESS;
       });
       if (!ok) continue;
       live[i] = true; bestLt = std::min(bestLt, tLt[i]);
     }
-    if (bestLt < 0.9 * tEx)
+    CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(cold));
+    if (bestLt < 0.95 * tEx)
       for (int i = 0; i < got + gotUp && !p.lt; ++i) if (live[i] && tLt[i] <= 1.03 * bestLt) { p.algo = res[i].algo; p.lt = true; }
     it = plans.emplace(std::make_tuple(rows, in, out, yHalf), p).first;
   }

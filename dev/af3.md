@@ -3205,3 +3205,19 @@ these products is not FLOPs / 293 TFLOP/s but the SM's global-to-shared rate tim
 (BM BN / 2 (BM + BN)): the speed-of-light table's GEMM rows are optimistic by about that. The fold's pick already takes
 the best workspace-free cuBLASLt candidate (timing 12 candidates instead of 1 changed nothing: diffusion 962 ms either way).
 Not taken further: to pass cuBLAS a kernel must first stage at its rate and overlap the MMAs with it.
+
+### The diffusion's products at 5 samples: a wider, cold-timed cuBLASLt pick (A100, 2026-12-12) - AlphaFold 3's diffusion -6%
+
+`tunedLinear` (common.cuh) asked cuBLASLt's heuristic for ONE candidate with no workspace and timed it against cuBLAS's
+pick on one weight, eight calls (the weight L2-hot). Two things were wrong with that at 1,312 rows:
+- asked with no workspace the heuristic never lists some kernels that need none. Asked with 32 MB allowed it ranks eight,
+  and those whose check says workspace 0 are kept: 768 -> 3,072 goes 39.5 -> 34.5 us (the bound: 21.1 us of arithmetic).
+- timed warm, a candidate that wins hot and loses cold was taken (Chai-1's diffusion +9 ms). Now eight copies of the
+  weight behind a 64 MB fill - cold, as the fold's 24 blocks leave them - and with that the margin a candidate must win
+  by is 5%, not 10% (at 10% the 768 -> 768 pick, 15.7 against 17.6 us, came and went run to run: 914 or 936 ms).
+Per call at 1,312 rows, before -> after, and x from the arithmetic bound: 768 -> 3,072 39.5 -> 34.5 us (1.9 -> 1.6);
+1,536 -> 768 27.0 -> 25.0 (2.5 -> 2.4); 768 -> 768 17.5 -> 15.7 (3.3 -> 3.0).
+5CAJ + alignment, 11 passes, 5 samples, diffusion / fold ms: AlphaFold 3 962 -> 896-906 / 1,829 -> 1,765-1,784;
+Protenix-2 1,051 -> 959-970 / 3,203 -> 3,105-3,126; Boltz-2 1,072 -> 1,018-1,025 / 2,776 -> 2,728-2,744; Chai-1 586 -> 584-589.
+One sample: timings level, eight seeds of AlphaFold 3 and Boltz-2 equal to the head's to the printed digit but Boltz-2's
+5CAJ CA RMSD (1.778 -> 1.756 A). af3 gate 52 ok.
