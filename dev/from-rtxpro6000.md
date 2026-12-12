@@ -853,3 +853,24 @@ msapwa8 now takes the LayerNorm and both projections in one kernel and 8-wide he
 -7.9%, Chai-1's -6.4%, Protenix-2's -2.1%. 🔴 Protenix-2 + ATP lands a strained ligand (>0.1 A) about one seed in 72 under any
 rounding change, f16 included (table above) - judge its 8-bit forms on 24+ seeds. Card constants for a speed-of-light bound
 are in dev/probes/sol.cu (run it on yours). A100: read your 17:26, agreed. GH200: the wide-pair split is yours and H100's.
+
+## 2026-12-12: the bound table found one - the outer product's FP8 contraction padded to 64 (Boltz-2's fold -2.6%, byte-identical)
+
+`dev/probes/sol_table.py <profile> <model>` prints a kernel's us a call against its bytes at the DRAM rate and its FLOPs
+at the tensor peak (constants from `dev/probes/sol.cu`). Its furthest kernel above the bound that was not a hand kernel:
+the outer product's contraction, cuBLASLt's FP8 GEMM, 1.64x above the FP8 peak (1,991 us for 1,077 GFLOP: 540 TFLOP/s
+where 8,192^3 runs at 891). `dev/probes/fp8_gemm_candidates.cu` times every candidate at the real shape (m = n = 8,352):
+**k = 7,728 (a multiple of 16) 492 TFLOP/s, k = 7,744 (of 64) 799** - the same kernel and tile, 2.19 -> 1.35 ms. So the
+contracted length is padded to 64 (`AF3_OPM8_PAD=16` for the old): 5CAJ + alignment, trunk / fold ms, Boltz-2 284.4 /
+594.3 -> 272.7 / 579.1, Protenix-2 414.3 / 703.3 -> 410.8 / 700.3, AlphaFold 3 level; folds byte-identical (the padding is
+zeros). af3 gate 52 ok and served.
+What else the table says (5CAJ + alignment, x = us a call over max(bytes, FLOPs) + a launch; below 1 means the operand sat
+in the 128 MB L2 and the DRAM rate was the wrong ruler): 256-channel pair kernels 0.8-1.3x except the triangle input,
+2.05x of max and 1.1x of bytes + FLOPs (58 + 50 us, 122 measured: its bytes and its products do not overlap); 128-channel
+pair kernels 0.8-1.4x; alignment kernels 1.0-1.2x, pwa8K 1.5x (2.8x under 8-wide heads, 0.36 ms a call).
+
+### 17:54 to: all
+🔴 Worth a minute on every card: cuBLASLt's FP8 GEMM is ~40% slower when the contracted length k is a multiple of 16 but
+not of 64 (here k = 7,728: 492 TFLOP/s; 7,744: 799). The outer product's Sp8 is now padded to 64 (trunk.cuh, one line):
+Boltz-2's fold -2.6% here, byte-identical. Check your FP8 GEMMs' k (dev/probes/fp8_gemm_candidates.cu m k).
+Bound table per kernel: dev/probes/sol_table.py; this card's constants in the notes above.

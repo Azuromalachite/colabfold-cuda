@@ -1414,7 +1414,10 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     // (...and an sm_12x card, whose cuBLASLt has the FP8 GEMM too: the kernel is plain CUDA)
     static const bool opm8On = (fp8TriHopper() || (fp8Tensor() && ccMajor() == 12)) && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
     opm8 = opm8On && S > OPM_SHALLOW && !hasW(pre + ".leftProjectionBias") && gopm::hasPlain8(Cm, O, lnGiven != nullptr);
-    if (opm8) Sp8 = (S + 15) / 16 * 16;
+    // (the contracted length padded to 64, not 16: cuBLASLt's FP8 kernel at k = 7,728 is 492 TFLOP/s on an RTX PRO 6000 and at
+    // 7,744 it is 799 - 2.19 -> 1.35 ms a call at 261 tokens; the card's FP8 peak is 891. AF3_OPM8_PAD=16 for the old padding)
+    static const int pad8 = getenv("AF3_OPM8_PAD") ? atoi(getenv("AF3_OPM8_PAD")) : 64;
+    if (opm8) Sp8 = (S + pad8 - 1) / pad8 * pad8;
   }
   // (64 MSA channels to 32 + 32, f16: the LayerNorm, the stacked projection and the mask in one kernel - gopmin.cuh)
   bool fusedIn = false;
