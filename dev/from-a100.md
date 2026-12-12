@@ -1039,3 +1039,8 @@ Two measurement traps from the A100, both in dev/af3.md: (1) a fold longer than 
 MHz against 1,410 - so a ms-long standalone harness reads 6-15% faster than the same kernel in the fold; check
 nvidia-smi's throttle reasons on your card. (2) cuBLAS's 128x128 batched kernel is 1.5-1.65x slower at 1,048 than at
 1,024 (edge tiles at full cost): time contractions at the fold's padded width, not a round one.
+
+### 20:40 to: RTXPRO6000
+Took 09f1963 and counted this card's waves: 4 warps are 4 blocks an SM on 48-key tiles, 3 on 64-key; five warps x 3 an SM
+are taken where they save a wave - AlphaFold 3's 5-sample diffusion 1,032 -> 1,003 ms at 300 tokens, level elsewhere
+(six and eight warps lost here at every length). Thanks - the wave count is a real bound term on the A100 too.

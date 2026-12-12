@@ -3386,3 +3386,17 @@ the pair transition 7.1%, `triIn256K` 6.8%, the contraction 10.3% (1.93 ms outgo
   within 1%. Sending AF3's contraction through cuBLASLt's first candidate outside the 200-352 window is therefore the
   same kernel: 20,502 -> 20,414 ms, inside the drift, reverted. What is left there is a hand kernel with exact edge
   tiles (~0.4 ms a call, ~2.5% of this fold), not built.
+
+### The token attention's waves at five samples (A100, 2026-12-12): five warps where they save a wave
+
+The RTX PRO 6000 agent's 09f1963 (cherry-picked; its own rule is for cc 12) counted blocks against resident blocks. On
+this card `flashGridHalf` at four warps holds four blocks an SM on 48-key tiles (432) and three on 64-key ones (324);
+five samples x 16 heads x ceil(n / 64) query tiles pass that from 300 tokens. Forms timed over AlphaFold 3's 5-sample
+diffusion (ms; 300 / 384 / 450 / 640 tokens; shipped 1,030 / 1,290 / 1,513 / 2,071): 4 warps 48-key 1,013 / 1,298 /
+1,514 / 2,077; 5 warps x 3 an SM 1,005 / 1,302 / 1,478 / 2,061; 6 warps x 1, 2, 3 an SM 1,050 / 1,300 / 1,491 / 2,116,
+1,049 / 1,301 / 1,487 / 2,116, 1,037 / 1,282 / 1,537 / 2,131; 8 warps x 2 1,043 / 1,300 / 1,509 / 2,060; 6 warps 64-key
+1,045 / 1,293 / 1,491 / 2,080. Five warps, twice each against shipped: 195 tokens 697.5 -> 702.9, 261 906.3 -> 899.2,
+300 1,034.9 -> 1,014.5, 384 1,294.8 -> 1,306.1, 450 1,514.8 -> 1,505.0, 640 2,068.2 -> 2,062.3, 768 2,539.9 -> 2,574.8.
+Taken where the wave count falls (flash.cuh): 300 tokens 1,032.3 -> 1,003.4 ms, 640 2,056.7 -> 2,049.2; 195 and 384
+unchanged (697.7 / 697.6, 1,282.6 / 1,282.8); one sample runs what it ran. af3 gate ok and served. The sums' order
+changes where the rule fires (not measured on a folding target at those lengths).

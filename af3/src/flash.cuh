@@ -2008,7 +2008,29 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
     // at 1,024; level at 128, 195 and 261, and behind at 450 (571.5 -> 575.1: 512 keys' work for 480), which the rule leaves
     // on 48. From 1,700 tokens the held form below, as before.
     const bool bk64 = ccOf() == 90 || (ccOf() == 80 && n < 1700 && (n + 63) / 64 * 64 <= (n + 47) / 48 * 48);
+    // an A100, several samples: the blocks against the RESIDENT blocks (the RTX PRO 6000 agent's 09f1963, below, counted for
+    // this card). Four warps a block are four an SM on 48-key tiles and three on 64-key ones; where five warps (80 queries,
+    // 48-key tiles, three an SM) take the call in fewer waves they are taken: 300 tokens x 5 samples, 400 blocks on 324
+    // resident -> 320, AlphaFold 3's diffusion 1,034.9 -> 1,014.5 ms; 640 tokens (three waves -> two) 2,068.2 -> 2,062.3.
+    // Where the waves are the same five warps lose (195 tokens +0.8%, 384 +0.9%, 768 +1.4%) and are not taken.
+    if (ccOf() == 80 && warps == 4 && stages == 2 && !FLASH_QHI && rows > 1 && n < 1700) {
+      static const size_t sms = [] { int dev, v; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return (size_t)v; }();
+      const bool k64 = FA_BK == 64 && bk64;
+      auto waves = [&](int q, int perSm) { return ((size_t)((n + q - 1) / q) * rows * heads + perSm * sms - 1) / (perSm * sms); };
+      if (waves(80, 3) < waves(64, k64 ? 3 : 4)) { flashGridHalfRun<D, 5, 48, false, 3>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias); return; }
+    }
     if (FA_BK == 64 && bk64 && warps == 4 && stages == 2 && !FLASH_QHI) {
+      // ONE WAVE OF BLOCKS: two of these blocks an SM are resident on an RTX Blackwell card, so five samples of 261 tokens -
+      // 5 query tiles x 80 (sample, head) = 400 blocks on 188 SMs - leave 24 blocks to a second wave that costs as much as
+      // the first: a call 9.3 us at one sample, 14.0 at four (320 blocks), 20.4 at five. Five or six warps a block (80 or
+      // 96 queries, 48-key tiles so two still fit an SM) put it back in one wave: 320 blocks, 15.3 us (six: 240, 15.2;
+      // eight, one block an SM: 19.0). Taken where it lowers the number of waves. TOK_W=4 keeps four warps.
+      static const int tokW = getenv("TOK_W") ? atoi(getenv("TOK_W")) : 0;
+      static const size_t resident = [] { int dev, v; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return (size_t)2 * v; }();
+      auto waves = [&](int w) { return ((size_t)((n + 16 * w - 1) / (16 * w)) * rows * heads + resident - 1) / resident; };
+      const int w = tokW ? tokW : ccMajor() != 12 || waves(4) == 1 ? 4 : waves(6) < waves(4) ? 6 : 4;
+      if (w == 5 && fitsSmem(2 * faStage<D, 5, 48>())) { flashGridHalfRun<D, 5, 48, false, 1>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias); return; }
+      if (w == 6 && fitsSmem(2 * faStage<D, 6, 48>())) { flashGridHalfRun<D, 6, 48, false, 1>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias); return; }
       if (rows * (size_t)n >= 4096) flashGridHalfRun<D, 4, 64, false, 4>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
       else flashGridHalfRun<D, 4, 64, false, 1>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
       return;
