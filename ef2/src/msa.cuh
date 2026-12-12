@@ -31,6 +31,47 @@ __global__ void msaEmbedEf2K(const int* rows, const float* del, const float* mas
   v += 1.57079632679489662f * atanf(d / 3.f) * E[(size_t)34 * C + c];
   m[t] = v + fromInputs[(size_t)token * C + c];
 }
+// Vectorized 4-channel/thread MSA embed writing bf16 directly (C % 4 == 0; skips atanf/e34 when d == 0)
+__global__ void msaEmbedEf2Bf16V(const int* __restrict__ rows, const float* __restrict__ del, const float* __restrict__ mask,
+                                 const float* __restrict__ E, const float* __restrict__ fromInputs,
+                                 __nv_bfloat16* __restrict__ m, size_t count, int T, int C) {
+  const unsigned C4 = (unsigned)C >> 2;
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= count * C4) return;
+  const unsigned c4 = (unsigned)(t % C4);
+  const size_t row = t / C4;
+  const int token = (int)(row % T);
+  const float d = __ldg(del + row);
+  float4 v = __ldg(mask + row) > 0.f
+      ? __ldg(reinterpret_cast<const float4*>(E) + (size_t)__ldg(rows + row) * C4 + c4)
+      : make_float4(0.f, 0.f, 0.f, 0.f);
+  if (d > 0.f) {
+    const float4 e33 = __ldg(reinterpret_cast<const float4*>(E) + (size_t)33 * C4 + c4);
+    v.x += e33.x; v.y += e33.y; v.z += e33.z; v.w += e33.w;
+  }
+  if (d != 0.f) {
+    const float s34 = 1.57079632679489662f * atanf(d / 3.f);
+    const float4 e34 = __ldg(reinterpret_cast<const float4*>(E) + (size_t)34 * C4 + c4);
+    v.x = fmaf(s34, e34.x, v.x); v.y = fmaf(s34, e34.y, v.y);
+    v.z = fmaf(s34, e34.z, v.z); v.w = fmaf(s34, e34.w, v.w);
+  }
+  const float4 fi = __ldg(reinterpret_cast<const float4*>(fromInputs) + (size_t)token * C4 + c4);
+  const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x + fi.x, v.y + fi.y);
+  const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z + fi.z, v.w + fi.w);
+  reinterpret_cast<uint2*>(m)[t] = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+}
+inline const __nv_bfloat16* Fbf(const std::string& name) {
+  static std::map<const float*, __nv_bfloat16*> copies;
+  static const bool hook = (FORGET_HOOKS.push_back([] { copies.clear(); }), true);
+  (void)hook;
+  const float* f = F(name);
+  auto it = copies.find(f);
+  if (it != copies.end()) return it->second;
+  const size_t n = M.len("f/" + name);
+  __nv_bfloat16* b = wpool<__nv_bfloat16>(n);
+  ef2ToBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(f, b, n);
+  return copies[f] = b;
+}
 // x [rows][a | b] (2H) times the row's mask, split into a [rows][H] and b [rows][H]
 // (a, b in f16: the product's operands on the f16 tensor-core kernel, its sum over the alignment and P f32)
 __global__ void opmSplitK(const float* x, const float* mask, half* a, half* b, size_t rows, int Hh) {
@@ -82,6 +123,14 @@ __global__ void opmPermuteEf2VH(const float* __restrict__ P, half* __restrict__ 
   const __half2 h0 = __floats2half2_rn(v.x, v.y), h1 = __floats2half2_rn(v.z, v.w);
   reinterpret_cast<uint2*>(Pp)[t] = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
 }
+// Vectorized f16 -> f16 permute (16B/thread = 8 halves, Hh % 8 == 0): P [(i,c)][(j,e)] -> Pp [(i,j)][(c,e)]
+__global__ void opmPermuteEf2HH(const half* __restrict__ P, half* __restrict__ Pp, int bi, int T, int Hh) {
+  const unsigned H8 = (unsigned)Hh >> 3;
+  const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (unsigned)bi * T * Hh * H8) return;
+  const unsigned e8 = t % H8; unsigned r = t / H8; const unsigned c = r % Hh; r /= Hh; const unsigned j = r % T, i = r / T;
+  reinterpret_cast<uint4*>(Pp)[t] = reinterpret_cast<const uint4*>(P)[(((size_t)i * Hh + c) * T + j) * H8 + e8];
+}
 inline void opmPermuteEf2(const float* P, float* Pp, int bi, int T, int Hh) {
   const size_t g = (size_t)bi * T * Hh * (Hh >> 2);
   if ((Hh & 3) == 0 && g < (1ull << 32)) opmPermuteEf2V<<<blocks(g), 256, 0, STREAM>>>(P, Pp, bi, T, Hh);
@@ -128,6 +177,82 @@ __global__ void opmAddClampedBf16V(__nv_bfloat16* __restrict__ pair, const float
   const __nv_bfloat162 b23 = __floats2bfloat162_rn(p23.x + (xv.z * scale + bv.z) * inv, p23.y + (xv.w * scale + bv.w) * inv);
   reinterpret_cast<uint2*>(pair)[at * C4 + c4] = make_uint2(*reinterpret_cast<const uint32_t*>(&b01), *reinterpret_cast<const uint32_t*>(&b23));
 }
+__global__ void opmAddClampedBf16HV(__nv_bfloat16* __restrict__ pair, const half* __restrict__ X,
+                                    const float* __restrict__ b, const float* __restrict__ count,
+                                    int i0, int bi, int T, int C, float scale) {
+  const unsigned C4 = (unsigned)C >> 2;
+  const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (unsigned)bi * T * C4) return;
+  const unsigned c4 = t % C4, ij = t / C4;
+  const size_t at = (size_t)i0 * T + ij;
+  const float inv = 1.f / fmaxf(__ldg(count + at), 1.f);
+  const uint2 xraw = reinterpret_cast<const uint2*>(X)[t];
+  const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&xraw.x));
+  const float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&xraw.y));
+  const float4 bv = __ldg(reinterpret_cast<const float4*>(b) + c4);
+  const uint2 raw = reinterpret_cast<const uint2*>(pair)[at * C4 + c4];
+  const float2 p01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+  const float2 p23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+  const __nv_bfloat162 b01 = __floats2bfloat162_rn(p01.x + (x01.x * scale + bv.x) * inv, p01.y + (x01.y * scale + bv.y) * inv);
+  const __nv_bfloat162 b23 = __floats2bfloat162_rn(p23.x + (x23.x * scale + bv.z) * inv, p23.y + (x23.y * scale + bv.w) * inv);
+  reinterpret_cast<uint2*>(pair)[at * C4 + c4] = make_uint2(*reinterpret_cast<const uint32_t*>(&b01), *reinterpret_cast<const uint32_t*>(&b23));
+}
+__global__ void opmAddClampedF32HV(float* __restrict__ pair, const half* __restrict__ X,
+                                   const float* __restrict__ b, const float* __restrict__ count,
+                                   int i0, int bi, int T, int C, float scale) {
+  const unsigned C4 = (unsigned)C >> 2;
+  const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (unsigned)bi * T * C4) return;
+  const unsigned c4 = t % C4, ij = t / C4;
+  const size_t at = (size_t)i0 * T + ij;
+  const float inv = 1.f / fmaxf(__ldg(count + at), 1.f);
+  const uint2 xraw = reinterpret_cast<const uint2*>(X)[t];
+  const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&xraw.x));
+  const float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&xraw.y));
+  const float4 bv = __ldg(reinterpret_cast<const float4*>(b) + c4);
+  float4 pv = reinterpret_cast<const float4*>(pair)[at * C4 + c4];
+  pv.x += (x01.x * scale + bv.x) * inv; pv.y += (x01.y * scale + bv.y) * inv;
+  pv.z += (x23.x * scale + bv.z) * inv; pv.w += (x23.y * scale + bv.w) * inv;
+  reinterpret_cast<float4*>(pair)[at * C4 + c4] = pv;
+}
+// Transpose + mask + e4m3 quantize for FP8 OPM contraction (S % 16 == 0, Hh % 4 == 0):
+// x [S][T][2*Hh] -> a8 [T*Hh][S], b8 [T*Hh][S] (scaled by OPM8_SC = 8.f -> covers [-56, +56] without clipping)
+constexpr float OPM8_SC = 8.f;
+__global__ void opmSplitE4TK(const half* __restrict__ x, const float* __restrict__ mask,
+                             uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, int S, int T, int Hh) {
+  __shared__ uint8_t sA[32][33], sB[32][33];
+  const int s0 = (int)blockIdx.x * 32, th0 = (int)blockIdx.y * 32;
+  const int tx = threadIdx.x, ty = threadIdx.y;
+  const int TH = T * Hh;
+  const int thIn = th0 + tx;
+  const int tIn = thIn / Hh, cIn = thIn - tIn * Hh;
+#pragma unroll
+  for (int ry = ty; ry < 32; ry += 8) {
+    const int s = s0 + ry;
+    uint8_t va = 0, vb = 0;
+    if (s < S && thIn < TH) {
+      const float k = __ldg(mask + (size_t)s * T + tIn) * OPM8_SC;
+      const size_t base = ((size_t)s * T + tIn) * (2 * Hh) + cIn;
+      const __nv_fp8_e4m3 ea(__half2float(__ldg(x + base)) * k);
+      const __nv_fp8_e4m3 eb(__half2float(__ldg(x + base + Hh)) * k);
+      va = ea.__x; vb = eb.__x;
+    }
+    sA[ry][tx] = va; sB[ry][tx] = vb;
+  }
+  __syncthreads();
+  const int sOut = s0 + tx;
+  if (sOut < S) {
+#pragma unroll
+    for (int cy = ty; cy < 32; cy += 8) {
+      const int thOut = th0 + cy;
+      if (thOut < TH) {
+        const size_t at = (size_t)thOut * S + sOut;
+        a8[at] = sA[tx][cy];
+        b8[at] = sB[tx][cy];
+      }
+    }
+  }
+}
 inline bool msaUseF16() {
   static const bool on = !(getenv("EF2_MSA16") && !atoi(getenv("EF2_MSA16")));
   return FAST && on;
@@ -136,18 +261,38 @@ inline bool msaUseZ16() {
   static const bool on = !(getenv("EF2_MSA_Z16") && !atoi(getenv("EF2_MSA_Z16")));
   return FAST && on;
 }
+inline bool msaUseM16() {
+  static const bool on = !(getenv("EF2_MSA_M16") && !atoi(getenv("EF2_MSA_M16")));
+  return FAST && on;
+}
 inline void msaOuterProductMean(float* pair, const float* m, const float* mask, int S, int T, int Cm, int C,
-                                const std::string& Bn, bool pair16 = false) {
+                                const std::string& Bn, bool pair16 = false, bool m16 = false) {
   const int Hh = (int)M.meta("meta/opmHidden");
   size_t rows = (size_t)S * T;
   const bool f16 = msaUseF16() && (Hh & 3) == 0;
-  half* a = scratch<half>("msa.opma", rows * Hh); half* b = scratch<half>("msa.opmb", rows * Hh);
+  static const bool opmF16 = !(getenv("EF2_OPM_F16") && !atoi(getenv("EF2_OPM_F16")));
+  static const bool opm8On = (fp8TriHopper() || fp8Tensor()) && !(getenv("EF2_OPM8") && !atoi(getenv("EF2_OPM8")));
+  static const size_t opmL2MB = getenv("EF2_OPM_L2_MB") ? (size_t)std::max(4, atoi(getenv("EF2_OPM_L2_MB"))) : 256;
+  const bool useOpmF16 = f16 && opmF16 && (Hh & 7) == 0 && (C & 3) == 0 && (size_t)T * T * Hh * (Hh >> 3) < (1ull << 32);
+  const bool useOpm8 = useOpmF16 && opm8On && (S & 15) == 0;
+  half* a = useOpm8 ? nullptr : scratch<half>("msa.opma", rows * Hh);
+  half* b = useOpm8 ? nullptr : scratch<half>("msa.opmb", rows * Hh);
+  uint8_t *a8 = nullptr, *b8 = nullptr;
   if (f16) {
     half* lnh = scratch<half>("msa.lnh", rows * Cm);
-    layerNormH(m, lnh, rows, Cm, F(Bn + "normScale"), F(Bn + "normOffset"));
+    if (m16 && Cm == 128)
+      layerNormVK<128, __nv_bfloat16, half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(
+          reinterpret_cast<const __nv_bfloat16*>(m), lnh, rows, F(Bn + "normScale"), F(Bn + "normOffset"));
+    else layerNormH(m, lnh, rows, Cm, F(Bn + "normScale"), F(Bn + "normOffset"));
     half* xh = scratch<half>("msa.opmxh", rows * 2 * Hh);
     ltGemm(lnh, Fh(Bn + "projection"), xh, true, rows, Cm, 2 * Hh, nullptr, false, 0.f);
-    opmSplitHV<<<blocks(rows * (Hh >> 2)), 256, 0, STREAM>>>(xh, mask, a, b, rows, Hh);
+    if (useOpm8) {
+      a8 = scratch<uint8_t>("msa.opma8", rows * Hh);
+      b8 = scratch<uint8_t>("msa.opmb8", rows * Hh);
+      opmSplitE4TK<<<dim3((unsigned)((S + 31) / 32), (unsigned)((T * Hh + 31) / 32)), dim3(32, 8), 0, STREAM>>>(xh, mask, a8, b8, S, T, Hh);
+    } else {
+      opmSplitHV<<<blocks(rows * (Hh >> 2)), 256, 0, STREAM>>>(xh, mask, a, b, rows, Hh);
+    }
   } else {
     float* ln = scratch<float>("msa.ln", rows * Cm);
     layerNorm(m, ln, rows, Cm, F(Bn + "normScale"), F(Bn + "normOffset"));
@@ -158,6 +303,32 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
   const float one = 1.f, zero = 0.f;
   float* count = scratch<float>("msa.count", (size_t)T * T);      // count[i][j] = sum_s mask[s][i] mask[s][j]
   CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, T, T, S, &one, mask, T, mask, T, &zero, count, T));
+  if (useOpmF16) {
+    const size_t per16 = (size_t)T * (2 * Hh * Hh + C) * 2;
+    const int Bi = (int)std::max<size_t>(1, std::min<size_t>(T, (opmL2MB << 20) / per16));
+    half* Ph = scratch<half>("msa.opmPh", (size_t)Bi * T * Hh * Hh);
+    half* Pph = scratch<half>("msa.opmPph", (size_t)Bi * T * Hh * Hh);
+    half* Xh = scratch<half>("msa.opmXh", (size_t)Bi * T * C);
+    const float invS = 1.f / (float)S, scaleS = (float)S;
+    const float invS8 = invS / (OPM8_SC * OPM8_SC);
+    for (int i0 = 0; i0 < T; i0 += Bi) {
+      const int bi = std::min(Bi, T - i0);
+      if (useOpm8) {
+        fp8GemmTN(T * Hh, bi * Hh, S, invS8, b8, S, 0, a8 + (size_t)i0 * Hh * S, S, 0, Ph, T * Hh, 0, 1, CUDA_R_16F);
+      } else {
+        CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, T * Hh, bi * Hh, S, &invS, b, CUDA_R_16F, T * Hh, a + (size_t)i0 * Hh, CUDA_R_16F,
+                        T * Hh, &zero, Ph, CUDA_R_16F, T * Hh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      }
+      opmPermuteEf2HH<<<blocks((size_t)bi * T * Hh * (Hh >> 3)), 256, 0, STREAM>>>(Ph, Pph, bi, T, Hh);
+      ltGemm(Pph, Fh(Bn + "output"), Xh, true, (size_t)bi * T, Hh * Hh, C, nullptr, false, 0.f);
+      const size_t g = (size_t)bi * T * (C >> 2);
+      if (pair16)
+        opmAddClampedBf16HV<<<blocks(g), 256, 0, STREAM>>>(reinterpret_cast<__nv_bfloat16*>(pair), Xh, F(Bn + "outputBias"), count, i0, bi, T, C, scaleS);
+      else
+        opmAddClampedF32HV<<<blocks(g), 256, 0, STREAM>>>(pair, Xh, F(Bn + "outputBias"), count, i0, bi, T, C, scaleS);
+    }
+    return;
+  }
   size_t per = (size_t)T * (2 * Hh * Hh + C) * 4;                  // a query row's outer products and its update
   int Bi = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)256 << 20) / per));
   float* P = scratch<float>("msa.opmP", (size_t)Bi * T * Hh * Hh);
@@ -270,13 +441,24 @@ __global__ void pwaFromHeadsHV(const half* __restrict__ o, const half* __restric
   }
   reinterpret_cast<uint4*>(out)[t] = rv;
 }
+__global__ void msaAddHalfToBf16K(__nv_bfloat16* __restrict__ y, const half* __restrict__ x, size_t n) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < n) y[t] = __float2bfloat16(__bfloat162float(y[t]) + __half2float(x[t]));
+}
 __global__ void pwaWeightsHK(const float* w, half* wh, int T, int Tp, size_t rowsN);
-inline void msaPairWeightedAveraging(float* m, const float* pair, int S, int T, int Cm, int C, const std::string& Bn, bool pair16 = false) {
+template <int D, bool OUT_BF16 = false>
+__global__ void __launch_bounds__(128) pwaHeadK(const half* __restrict__ vg, int ldv, const half* __restrict__ wh,
+                                                half* __restrict__ out, int S, int T, int Tp, int Wd);
+inline void msaPairWeightedAveraging(float* m, const float* pair, int S, int T, int Cm, int C, const std::string& Bn,
+                                     bool pair16 = false, bool m16 = false) {
   const int heads = (int)M.meta("meta/msaHeads"), d = (int)M.meta("meta/msaHeadWidth"), Wd = heads * d;
   size_t rows = (size_t)S * T, P = (size_t)T * T;
   if (msaUseF16() && (d & 7) == 0) {
     half* lnh = scratch<half>("msa.lnh", rows * Cm);
-    layerNormH(m, lnh, rows, Cm, F(Bn + "normScale"), F(Bn + "normOffset"));
+    if (m16 && Cm == 128)
+      layerNormVK<128, __nv_bfloat16, half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(
+          reinterpret_cast<const __nv_bfloat16*>(m), lnh, rows, F(Bn + "normScale"), F(Bn + "normOffset"));
+    else layerNormH(m, lnh, rows, Cm, F(Bn + "normScale"), F(Bn + "normOffset"));
     float* flat = scratch<float>("msa.flat", P * heads);
     size_t chunk = std::min<size_t>(P, ((size_t)64 << 20) / (2 * (size_t)C));
     half* plnh = scratch<half>("msa.hpln", chunk * C);
@@ -293,6 +475,52 @@ inline void msaPairWeightedAveraging(float* m, const float* pair, int S, int T, 
     const int Tp = (T + 7) / 8 * 8;
     half* wh = scratch<half>("msa.hw", (size_t)heads * T * Tp);
     pwaWeightsHK<<<blocks((size_t)heads * T * Tp), 256, 0, STREAM>>>(w, wh, T, Tp, (size_t)heads * T);
+    static const bool pwaFused = !(getenv("EF2_PWA_FUSED") && !atoi(getenv("EF2_PWA_FUSED")));
+    static const int pwaScEnv = getenv("EF2_PWA_SC") ? std::max(16, atoi(getenv("EF2_PWA_SC"))) : 256;
+    constexpr size_t PH_SMEM_B = std::max<size_t>(4 * (32 * 128 + 64 * 32) * 2, (size_t)64 * 136 * 2);
+    if (pwaFused && (d == 16 || d == 32) && (Wd & 7) == 0 && fitsSmem(PH_SMEM_B)) {
+      const int maxSc = (int)std::max<size_t>(1, std::min<size_t>(S, ((size_t)128 << 20) / ((size_t)T * 2 * Wd * 2)));
+      const int Sc = std::min(maxSc, std::min(S, pwaScEnv));
+      half* vg = scratch<half>("msa.hvg", (size_t)Sc * T * 2 * Wd);
+      half* v = scratch<half>("msa.hv", (size_t)Sc * T * Wd);
+      const std::string vgKey = concatColumns("f/" + Bn + "valueGate~", Cm,
+                                              {{"f/" + Bn + "value", Wd, false}, {"f/" + Bn + "gate", Wd, false}});
+      const half* Wvg = Wh(vgKey);
+      const float one = 1.f;
+      for (int s0 = 0; s0 < S; s0 += Sc) {
+        const int sc = std::min(Sc, S - s0); const size_t cr = (size_t)sc * T;
+        const half* lnc = lnh + (size_t)s0 * T * Cm;
+        ltGemm(lnc, Wvg, vg, true, cr, Cm, 2 * Wd, nullptr, false, 0.f);
+        const int sq = 128 / d;
+        const dim3 grid((unsigned)((T + 63) / 64), (unsigned)((sc + sq - 1) / sq), (unsigned)heads);
+        if (d == 16) {
+          if (m16) {
+            static bool a = false; if (!a) { smemAttr((pwaHeadK<16, true>), (int)PH_SMEM_B); a = true; }
+            pwaHeadK<16, true><<<grid, 128, PH_SMEM_B, STREAM>>>(vg, 2 * Wd, wh, v, sc, T, Tp, Wd);
+          } else {
+            static bool a = false; if (!a) { smemAttr((pwaHeadK<16, false>), (int)PH_SMEM_B); a = true; }
+            pwaHeadK<16, false><<<grid, 128, PH_SMEM_B, STREAM>>>(vg, 2 * Wd, wh, v, sc, T, Tp, Wd);
+          }
+        } else {
+          if (m16) {
+            static bool a = false; if (!a) { smemAttr((pwaHeadK<32, true>), (int)PH_SMEM_B); a = true; }
+            pwaHeadK<32, true><<<grid, 128, PH_SMEM_B, STREAM>>>(vg, 2 * Wd, wh, v, sc, T, Tp, Wd);
+          } else {
+            static bool a = false; if (!a) { smemAttr((pwaHeadK<32, false>), (int)PH_SMEM_B); a = true; }
+            pwaHeadK<32, false><<<grid, 128, PH_SMEM_B, STREAM>>>(vg, 2 * Wd, wh, v, sc, T, Tp, Wd);
+          }
+        }
+        if (m16) {
+          CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Cm, (int)cr, Wd, &one, Fbf(Bn + "output"), CUDA_R_16BF, Cm,
+                          reinterpret_cast<const __nv_bfloat16*>(v), CUDA_R_16BF, Wd, &one,
+                          reinterpret_cast<__nv_bfloat16*>(m) + (size_t)s0 * T * Cm, CUDA_R_16BF, Cm,
+                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        } else {
+          ltGemm(v, Fh(Bn + "output"), m + (size_t)s0 * T * Cm, false, cr, Wd, Cm, nullptr, false, 1.f);
+        }
+      }
+      return;
+    }
     int Sc = (int)std::max<size_t>(1, std::min<size_t>(S, ((size_t)128 << 20) / ((size_t)Tp * Wd * 2)));
     half* v = scratch<half>("msa.hv", (size_t)Sc * T * Wd);
     half* vh = scratch<half>("msa.hvh", (size_t)Sc * Tp * Wd);
@@ -309,7 +537,13 @@ inline void msaPairWeightedAveraging(float* m, const float* pair, int S, int T, 
                                     sc * d, (long long)T * sc * d, heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
       ltGemm(lnc, Fh(Bn + "gate"), g, true, cr, Cm, Wd, nullptr, false, 0.f);
       pwaFromHeadsHV<<<blocks(cr * (Wd >> 3)), 256, 0, STREAM>>>(oh, g, v, sc, T, heads, d);
-      ltGemm(v, Fh(Bn + "output"), m + (size_t)s0 * T * Cm, false, cr, Wd, Cm, nullptr, false, 1.f);
+      if (m16) {
+        half* mtmp = scratch<half>("msa.mtmp", cr * Cm);
+        ltGemm(v, Fh(Bn + "output"), mtmp, true, cr, Wd, Cm, nullptr, false, 0.f);
+        msaAddHalfToBf16K<<<blocks(cr * Cm), 256, 0, STREAM>>>(reinterpret_cast<__nv_bfloat16*>(m) + (size_t)s0 * T * Cm, mtmp, cr * Cm);
+      } else {
+        ltGemm(v, Fh(Bn + "output"), m + (size_t)s0 * T * Cm, false, cr, Wd, Cm, nullptr, false, 1.f);
+      }
     }
     return;
   }
@@ -370,24 +604,25 @@ constexpr int PH_LDO = PH_BM + 8;
 constexpr size_t PH_SMEM = std::max(PH_STAGES * PH_STAGE, (size_t)PH_BN * PH_LDO * 2);
 __device__ __forceinline__ int phA(int r, int c) { return r * PH_BM + ((((c >> 3) ^ r) & 7) | ((c >> 3) & 8)) * 8 + (c & 7); }   // [32][128]
 __device__ __forceinline__ int phB(int r, int c) { return r * PH_KT + ((((c >> 3) ^ (r >> 1)) & 3) << 3) + (c & 7); }          // [64][32]
+template <int D, bool OUT_BF16>
 __global__ void __launch_bounds__(PH_NTH) pwaHeadK(const half* __restrict__ vg, int ldv, const half* __restrict__ wh,
                                                    half* __restrict__ out, int S, int T, int Tp, int Wd) {
-  constexpr int d = 32;
+  constexpr int SQ = PH_BM / D, D8 = D / 8;
   extern __shared__ __align__(16) unsigned char smem[];
   auto As = [&](int st) { return (half*)(smem + st * PH_STAGE); };
   auto Bs = [&](int st) { return As(st) + PH_KT * PH_BM; };
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, wm = warp & 1, wn = warp >> 1;
-  const int i0 = blockIdx.x * PH_BN, s0 = blockIdx.y * PH_SQ, h = blockIdx.z;
+  const int i0 = blockIdx.x * PH_BN, s0 = blockIdx.y * SQ, h = blockIdx.z;
   const int tiles = (T + PH_KT - 1) / PH_KT;
   const half* W = wh + (size_t)h * T * Tp;
-  // the copies: A 512 chunks (j 32 x 4 sequences x 4), B 256 (i 64 x 4), every offset once
+  // the copies: A 512 chunks (j 32 x 16 = SQ*D8), B 256 (i 64 x 4), every offset once
   constexpr int AIT = PH_KT * PH_BM / 8 / PH_NTH, BIT = PH_BN * PH_KT / 8 / PH_NTH;
   int aDst[AIT], aJ[AIT], bDst[BIT], bK[BIT]; const half* aSrc[AIT]; const half* bSrc[BIT]; bool aOk[AIT], bOk[BIT];
 #pragma unroll
   for (int it = 0; it < AIT; ++it) {
-    const int q = it * PH_NTH + threadIdx.x, jr = q / 16, rem = q % 16, sl = rem / 4, ec = (rem % 4) * 8;
-    aDst[it] = phA(jr, sl * 32 + ec); aJ[it] = jr; aOk[it] = s0 + sl < S;
-    aSrc[it] = vg + ((size_t)(aOk[it] ? s0 + sl : 0) * T + jr) * ldv + h * d + ec;
+    const int q = it * PH_NTH + threadIdx.x, jr = q / 16, rem = q % 16, sl = rem / D8, ec = (rem % D8) * 8;
+    aDst[it] = phA(jr, sl * D + ec); aJ[it] = jr; aOk[it] = s0 + sl < S;
+    aSrc[it] = vg + ((size_t)(aOk[it] ? s0 + sl : 0) * T + jr) * ldv + h * D + ec;
   }
 #pragma unroll
   for (int it = 0; it < BIT; ++it) {
@@ -472,18 +707,25 @@ __global__ void __launch_bounds__(PH_NTH) pwaHeadK(const half* __restrict__ vg, 
     }
   __syncthreads();
 #pragma unroll
-  for (int it = 0; it < PH_BN * PH_SQ * 4 / PH_NTH; ++it) {
-    const int q = it * PH_NTH + threadIdx.x, il = q / 16, rem = q % 16, sl = rem / 4, ec = (rem % 4) * 8;
+  for (int it = 0; it < PH_BN * 16 / PH_NTH; ++it) {
+    const int q = it * PH_NTH + threadIdx.x, il = q / 16, rem = q % 16, sl = rem / D8, ec = (rem % D8) * 8;
     const int s = s0 + sl, i = i0 + il;
-    if (s >= S || i >= T) continue;
-    uint4 ov = *reinterpret_cast<const uint4*>(o + il * PH_LDO + sl * 32 + ec);
+    if (s >= S || i >= T) { continue; }
+    uint4 ov = *reinterpret_cast<const uint4*>(o + il * PH_LDO + sl * D + ec);
     const size_t row = (size_t)s * T + i;
-    uint4 gv = *reinterpret_cast<const uint4*>(vg + row * ldv + Wd + h * d + ec);
+    uint4 gv = *reinterpret_cast<const uint4*>(vg + row * ldv + Wd + h * D + ec);
     const half *op = reinterpret_cast<const half*>(&ov), *gp = reinterpret_cast<const half*>(&gv);
-    uint4 rv; half* rp = reinterpret_cast<half*>(&rv);
+    if constexpr (OUT_BF16) {
+      uint4 rv; __nv_bfloat16* rp = reinterpret_cast<__nv_bfloat16*>(&rv);
 #pragma unroll
-    for (int e = 0; e < 8; ++e) rp[e] = __float2half(__half2float(op[e]) * sigmH(__half2float(gp[e])));
-    *reinterpret_cast<uint4*>(out + row * Wd + h * d + ec) = rv;
+      for (int e = 0; e < 8; ++e) rp[e] = __float2bfloat16(__half2float(op[e]) * sigmH(__half2float(gp[e])));
+      *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(out) + row * Wd + h * D + ec) = rv;
+    } else {
+      uint4 rv; half* rp = reinterpret_cast<half*>(&rv);
+#pragma unroll
+      for (int e = 0; e < 8; ++e) rp[e] = __float2half(__half2float(op[e]) * sigmH(__half2float(gp[e])));
+      *reinterpret_cast<uint4*>(out + row * Wd + h * D + ec) = rv;
+    }
   }
 }
 // B: variants side by side - m [B][S][T][Cm], pair [B][T][T][C] (MSA Pairformer's batched passes); the LayerNorm runs over
@@ -508,7 +750,7 @@ inline void msaPairWeightedAveragingFast(float* m, const float* pair, int S, int
   half* vg = scratch<half>("msah.vg", (size_t)Sc * T * 2 * Wd);
   half* v = scratch<half>("msah.v", (size_t)Sc * T * Wd);
   static bool attr = false;
-  if (!attr) { smemAttr(pwaHeadK, (int)PH_SMEM); attr = true; }
+  if (!attr) { smemAttr((pwaHeadK<32, false>), (int)PH_SMEM); attr = true; }
   for (int b = 0; b < B; ++b) {
     const float* pb = pair16 ? reinterpret_cast<const float*>(reinterpret_cast<const __nv_bfloat16*>(pair) + (size_t)b * P * C)
                              : pair + (size_t)b * P * C;
@@ -527,7 +769,7 @@ inline void msaPairWeightedAveragingFast(float* m, const float* pair, int S, int
       int sc = std::min(Sc, S - s0); size_t cr = (size_t)sc * T;
       const half* lnc = ln + (size_t)s0 * T * Cm;
       ltGemm(lnc, Fh(Bn + "valueGate"), vg, true, cr, Cm, 2 * Wd, nullptr, false, 0.f);
-      pwaHeadK<<<dim3((T + PH_BN - 1) / PH_BN, (sc + PH_SQ - 1) / PH_SQ, heads), PH_NTH, PH_SMEM, STREAM>>>(vg, 2 * Wd, wh, v, sc, T, Tp, Wd);
+      pwaHeadK<32, false><<<dim3((T + PH_BN - 1) / PH_BN, (sc + PH_SQ - 1) / PH_SQ, heads), PH_NTH, PH_SMEM, STREAM>>>(vg, 2 * Wd, wh, v, sc, T, Tp, Wd);
       ltGemm(v, Fh(Bn + "output"), mb + (size_t)s0 * T * Cm, false, cr, Wd, Cm, nullptr, false, 1.f);
     }
   }
@@ -621,8 +863,16 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
   CK(cudaMemcpyAsync(maskD, mask.data(), R * 4, cudaMemcpyHostToDevice, STREAM));
   float* fromInputs = scratch<float>("msak.fromInputs", (size_t)T * Cm);
   gemm(sInputs, F("msaEncoder/projectInputs"), fromInputs, T, Si, Cm);
-  float* m = scratch<float>("msak.m", R * Cm);
-  msaEmbedEf2K<<<blocks(R * Cm), 256, 0, STREAM>>>(rowsD, delD, maskD, F("msaEncoder/embed"), fromInputs, m, R, T, Cm);
+  const bool msaM16 = !deterministic && msaUseM16() && msaUseF16() && Cm == 128;
+  float* m = nullptr;
+  if (msaM16) {
+    __nv_bfloat16* m16 = scratch<__nv_bfloat16>("msak.m16", R * Cm);
+    msaEmbedEf2Bf16V<<<blocks(R * (Cm >> 2)), 256, 0, STREAM>>>(rowsD, delD, maskD, F("msaEncoder/embed"), fromInputs, m16, R, T, Cm);
+    m = reinterpret_cast<float*>(m16);
+  } else {
+    m = scratch<float>("msak.m", R * Cm);
+    msaEmbedEf2K<<<blocks(R * Cm), 256, 0, STREAM>>>(rowsD, delD, maskD, F("msaEncoder/embed"), fromInputs, m, R, T, Cm);
+  }
   float* pmask = scratch<float>("msak.pmask", P);
   fillK<<<blocks(P), 256, 0, STREAM>>>(pmask, 1.f, P);
   const int blocksN = (int)M.meta("meta/msaBlocks");
@@ -638,10 +888,10 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
   float* zp = msaZ16 ? reinterpret_cast<float*>(p16) : zi;
   for (int b = 0; b < blocksN; ++b) {
     std::string Bn = "msaEncoder/blocks/" + std::to_string(b) + "/";
-    msaOuterProductMean(zp, m, maskD, S, T, Cm, C, Bn + "outerProductMean/", msaZ16);
+    msaOuterProductMean(zp, m, maskD, S, T, Cm, C, Bn + "outerProductMean/", msaZ16, msaM16);
     if (M.has("f/" + Bn + "pairWeightedAveraging/value")) {
-      msaPairWeightedAveraging(m, zp, S, T, Cm, C, Bn + "pairWeightedAveraging/", msaZ16);
-      rowsTransition(m, R, Cm, Bn + "msaTransition/");
+      msaPairWeightedAveraging(m, zp, S, T, Cm, C, Bn + "pairWeightedAveraging/", msaZ16, msaM16);
+      rowsTransition(m, R, Cm, Bn + "msaTransition/", msaM16);
     }
     if (msaZ16) {
       const bool was16 = PAIR16; PAIR16 = true;

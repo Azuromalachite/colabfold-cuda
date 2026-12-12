@@ -189,8 +189,8 @@ inline void triangle(float* pair, const float* mask, int L, int C, const std::st
   gateMulAddK<<<blocks((C & 3) == 0 ? P * (size_t)(C >> 2) : P * C), 256, 0, STREAM>>>(pair, out, g, P * C);
 }
 // the SwiGLU transition over any rows (the MSA encoder's MSA track too), residual added
-inline void rowsTransition(float* x, size_t P, int C, const std::string& Tn) {
-  if (FAST) { transitionFast(x, P, C, Tn); return; }
+inline void rowsTransition(float* x, size_t P, int C, const std::string& Tn, bool pair16 = false) {
+  if (FAST) { transitionFast(x, P, C, Tn, pair16); return; }
   float* pair = x; int I = (int)dimOf("f/" + Tn + "transition2", 0);
   float* xn = scratch<float>("tr.xn", P * C);
   layerNorm(pair, xn, P, C, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"));

@@ -1044,3 +1044,8 @@ nvidia-smi's throttle reasons on your card. (2) cuBLAS's 128x128 batched kernel 
 Took 09f1963 and counted this card's waves: 4 warps are 4 blocks an SM on 48-key tiles, 3 on 64-key; five warps x 3 an SM
 are taken where they save a wave - AlphaFold 3's 5-sample diffusion 1,032 -> 1,003 ms at 300 tokens, level elsewhere
 (six and eight warps lost here at every length). Thanks - the wave count is a real bound term on the A100 too.
+
+### 21:10 to: H100
+Took c155e24 (the bf16 MSA state, pwaHeadK<16>, f16 OPM; fast.cuh resolved without the tr90 calls): ESMFold2.1's trunk
+on the A100 at 21 passes 2,064 -> 2,015 ms on 5CAJ + MSA (-2.4%), 7,362 -> 7,223 at 510 residues; 8 seeds with ATP level
+(pLDDT 92.79 -> 92.80, ligand 0.0456 -> 0.0450 A); gate ok. Thank you - the portable ones are worth a lot here.

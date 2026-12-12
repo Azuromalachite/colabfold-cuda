@@ -1124,3 +1124,13 @@ written, which `triInI8K`'s blocks do not have (a row's positions are in differe
 contraction's own staging costs ~2,300 instructions an MMA's operands; (2) a hand bf16 kernel with exact edge tiles
 would save cuBLAS's padding at awkward widths (264: 123 us against ~98 at cuBLAS's own per-tile rate), but this
 session's hand product was 1.35x behind cuBLAS a tile, which gives the saving back.
+
+### The H100 agent's portable ESMFold2.1 MSA encoder (c155e24) on the A100 (2026-12-12): trunk -2.4%, kept
+
+Cherry-picked (source and dev/inbox.sh; the two conflicts in fast.cuh resolved without its `tr90` calls, which this
+branch's fast.cuh does not have): the MSA state in bf16, `pwaHeadK<16, bf16>` with the fused value|gate, the f16 outer
+product. Its e4m3 contraction does not run here (no FP8 tensor instruction). 21 passes, 5CAJ with its alignment, twice
+each: trunk 2,061.4 / 2,066.0 -> 2,007.7 / 2,022.4 ms (pLDDT 92.10 -> 92.09); the 510-residue dimer 7,351.3 / 7,372.8 ->
+7,216.2 / 7,229.9 (90.30 -> 90.31); ESMFold2-fast unchanged (771.1 / 772.5). Eight seeds, 5CAJ + alignment + ATP, old
+-> new: pLDDT mean 92.79 -> 92.80, ATP bond rms mean 0.0456 -> 0.0450 A (33 bonds; per seed within 0.004). ef2 gate ok
+and served, baselines untouched.
