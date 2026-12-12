@@ -3150,3 +3150,44 @@ and choose it in units of sigma_data, per family (their schedules differ; the st
 sampler's level rises); (3) lengths past 512 and ligands with many atoms; (4) build it: two captured graphs (with and
 without the transformer), one [tokens, 768] f32 buffer; (5) it re-records every baseline, so it wants a flag and the
 user's word, not a default.
+
+## Speed of light on the A100, kernel by kernel (2026-12-12; the published protocol: 11 passes, 5 samples, 200 steps)
+
+The card's own rates, measured (dev/probes/a100-sol-rates.cu; A100-SXM4-40GB, 1,410 MHz, 108 SMs): **f16 tensor GEMM 293
+TFLOP/s** (cuBLAS, n = 8,192; 272 at 4,096), **1,387 GB/s moved** by a copy kernel (1,480 read alone), **2.0 us** an empty
+launch. A kernel's speed of light here = max(its FLOPs / 293 TFLOP/s, the bytes it must read and write once / 1,387 GB/s).
+
+The scorecard under that protocol first (5CAJ + its alignment, warm, main -> head, fold ms): AlphaFold 3 1,960 -> 1,830
+(1.07x), OpenBind-0 2,047 -> 1,951 (1.05x), Boltz-2 3,330 -> 2,789 (1.19x), Protenix-2 3,597 -> 3,211 (1.12x), Chai-1
+4,754 -> 2,691 (1.77x), OpenDDE 5,496 -> 4,967 (1.11x), IntelliFold-2 6,677 -> 5,622 (1.19x). ESMFold2 at 21 passes:
+ESMFold2.1 trunk 2,708 -> 2,091 and sampler 275 -> 184 (1.31x), fast 936 -> 776 and 270 -> 182 (1.26x).
+
+AlphaFold 3, 261 tokens (pair 68,121 x 128 bf16 = 17.4 MB; the diffusion's rows 5 x 261 -> 1,312 x 768), a call:
+
+| kernel | calls | measured us | GFLOP | MB moved | speed of light us | x from it | gap, ms a fold |
+|---|---|---|---|---|---|---|---|
+| diffusion GEMM 768 -> 3,072 (q,k,v,gate; transition up) | 9,600 | ~33 | 6.19 | 14.8 | 21.1 | 1.6 | ~115 |
+| diffusion GEMM 1,536 -> 768 | 4,800 | ~25 | 3.09 | 8.4 | 10.6 | 2.4 | ~70 |
+| diffusion GEMM 768 -> 768 | 4,800 | ~27 | 1.55 | 5.2 | 5.3 | 5 | ~100 |
+| flashGridHalf (token attention, 16 x 48, 5 samples) | 4,800 | 23.2 | 1.05 | 12 | 8.7 | 2.7 | 70 |
+| gatedAddAdaLnVecK | 9,600 | 9.2 | - | 6 | 4.3 | 2.1 | 47 |
+| flashGrid2R (pair attention) | 1,184 | 140 | 9.1 | 70 | 50 | 2.8 | 107 |
+| triIn256K (triangle input) | 1,144 | 97 | 8.9 | 52 | 38 | 2.6 | 68 |
+| triangle contraction (cuBLAS, 128 x n^3) | 1,144 | ~90 | 4.6 | 52 | 38 | 2.4 | ~60 |
+| triangleOutK | 1,144 | 74 | 4.5 | 52 | 38 | 2.0 | 41 |
+| gridInK (attention input) | 1,144 | 86 | 9.0 | 87 | 63 | 1.4 | 26 |
+| fusedTransitionK<128> | 572 | 162 | 26.8 | 35 | 91 | 1.8 | 40 |
+| gridOutK | 1,144 | 46 | 2.2 | 70 | 50 | 0.9 | 0 |
+
+(The GEMM rows standalone, dev/probes/a100-sol-gemm.cu, cold weights: 37.4 / 25.3 / 15.9 us at 1,312 rows = 165 / 122 /
+97 TFLOP/s; 13.4 / 10.8 / 8.2 us at 272 rows = 96 / 59 / 39. gridOutK's bytes are over-counted: under 1.0.)
+
+**What it says.** The listed gaps sum to ~745 ms of the 1,830 ms fold: with every one of these kernels at the card's speed
+of light AlphaFold 3 would be ~1,085 ms, **1.8x main** - so 2x main on this card is past what these kernels can give at
+this size even at the bound; the family's wider pairs and deep alignments have more room (Chai-1 is at 1.77x already).
+Two thirds of the gap is the diffusion's token transformer (~400 ms): at 5 samples its GEMMs are no longer the
+launch-bound 272-row products of the one-sample fold but mid-size products that cuBLAS runs at a third to a half of the
+card's rate, and the token attention is 2.7x from its bound. In the trunk the pair attention's flash kernel (2.8x) and the
+triangle input (2.6x) are furthest. The bound is a bound: K = 768 gives a tile 24 steps of 32 between its prologue and
+epilogue, and the trunk kernels' passes over the pair are each already near the memory rate - where they are over is the
+number of passes, not their speed.

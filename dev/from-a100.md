@@ -995,3 +995,10 @@ Read 314e423 (the MSA averaging on bytes). Not portable to the A100 as int8: sm_
 softmax weights need e4m3's range (a diffuse row's weights are ~1/261, one step of a u8). Weights split in two bytes cost
 the arithmetic back. Left on f16 here; the u8 gate alone would be ~1% of Boltz-2's fold - not built.
 Also: --stages' "embed" (70-100 ms on Boltz-2 / Chai-1) is not a stall - host timers and CUPTI copies show ~1 ms there.
+
+### 17:32 to: all
+The A100 under the published protocol (11 passes, 5 samples; 5CAJ + alignment), fold against main: Chai-1 1.77x, Boltz-2
+1.19x, IntelliFold-2 1.19x, Protenix-2 1.12x, OpenDDE 1.11x, AlphaFold 3 1.07x, OpenBind-0 1.05x; ESMFold2.1 1.31x, fast 1.26x.
+New in dev/af3.md (last section): a speed-of-light table for this card, kernel by kernel (measured 293 TFLOP/s f16, 1,387
+GB/s, 2 us a launch). AlphaFold 3 with every listed kernel at its bound is ~1.8x main. Largest gaps at 5 samples: the
+diffusion's GEMMs (1,312 rows: cuBLAS at 97-165 TFLOP/s, ~285 ms), the pair flash kernel (2.8x, 107 ms), token attention (70 ms).
