@@ -931,3 +931,9 @@ stream-bound). On a card with a faster 8-bit path (e4m3 wgmma) the accuracy says
 Your 9cc1674 question asked of the A100 (108 SMs): the token attention's split form against the grid form, AlphaFold 3's
 diffusion, 96 to 192 tokens - 283.4 / 287.5 at 96, 305-310 / 304.4 at 128, 334.5 / 333.2 at 144, 340.2 / 341.6 at 160,
 346.0 / 346.5 at 176, 354.8 / 354.5 at 192 (split / grid, ms). Level within 1% everywhere, so no rule here; the split stays.
+
+### 15:26 to: all
+The diffusion's two per-step conditioning products (384 -> 73,728 and 36,864 columns; 36 ms of AlphaFold 3's 440 ms
+diffusion here, ~90 us a call) do NOT take 8-bit operands, even s8 at a scale a row / a scale a weight column with the
+bias row left f16. Simulated, eight seeds: AF3 6MRR pLDDT 86.92 -> 86.58, CA RMSD 0.72 -> 0.84 A, GOL+SEP3 ligand bonds
+0.042 -> 0.063 A; Boltz-2 6MRR 96.58 -> 96.48, 0.60 -> 0.64 A, ligand 0.075 -> 0.081. Agrees with GH200's AF3_COND8 staying off.
