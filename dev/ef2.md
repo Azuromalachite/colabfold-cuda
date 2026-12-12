@@ -1021,3 +1021,10 @@ for it is "uncertain inputs", not "a real complex lost two points", and e4m3 is 
 on the trunk's own Hopper kernels (the fused output + transition 8.4 ms, the triangle input 7.5, the FP8 contraction 3.7,
 the outgoing triangle's output 3.0), then seventeen f32 GEMMs (1.7) and the head's own small kernels. Nothing in it that
 the trunk does not already have.
+
+- **The sampler's per-step conditioning made ahead of the loop (A100, 2026-12-12, probes only):** it depends on the noise
+  level alone (two transitions of single + the level's embedding, then every block's projections). Bounds at 261 tokens,
+  sampler 180.6 ms: all of it skipped 159.5 (21 ms is the most there is); the two transitions skipped and the projections
+  left in line 179.8 - the transitions are free beside the atom encoder (the second stream), the projections are the cost
+  (20.4 ms of kernel time, 268 GEMMs). Made for several steps at once they would run nearer the card's rate but lose the
+  encoder's shadow (the second stream is worth 11 ms: 191.7 -> 180.5) and hold 29 MB a step: 8 ms at best. Not built.
