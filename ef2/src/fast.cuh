@@ -173,6 +173,47 @@ inline void swigluH(const half* h, half* g, size_t rows, int I) {
 }
 inline void transitionFast(float* pair, size_t P, int C, const std::string& Tn) {
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
+  // Fused SwiGLU transition for C == 64 or C == 128 (ef2.1's MSA transition: 128 -> 512 -> 128 over S*T f32 rows;
+  // eliminates ~7.4 GB of intermediate h/g HBM traffic per fold on 5CAJ+MSA; EF2_FUSE_TRANS=0 off)
+  static const bool fuseMsa = !(getenv("EF2_FUSE_TRANS") && !atoi(getenv("EF2_FUSE_TRANS")));
+  if (fuseMsa && (C == 64 || C == 128) && (I % 16 == 0)) {
+    constexpr int WARPS = 4, NC = 16, NST = 2;
+    if (C == 128) {
+      constexpr int R2 = 16 * WARPS * 2, R1 = 16 * WARPS;
+      const size_t sm2 = (size_t)R2 * (128 + 8) * 2 + NST * ftStage<128, NC, false>();
+      const size_t sm1 = (size_t)R1 * (128 + 8) * 2 + NST * ftStage<128, NC, false>();
+      if ((P + R2 - 1) / R2 >= MIN_BLOCKS && fitsSmem(sm2)) {
+        const half* w1t = transitionW1Tiles<false>(Fh(Tn + "transition1"), 128, I, NC);
+        static LF_TLS bool attr2 = false;
+        if (!attr2) { smemAttr((fusedTransitionK<128, WARPS, false, 2, NC, float, NST>), (int)sm2); attr2 = true; }
+        fusedTransitionK<128, WARPS, false, 2, NC, float, NST><<<(unsigned)((P + R2 - 1) / R2), 32 * WARPS, sm2, STREAM>>>(
+            pair, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, Fh(Tn + "transition2"),
+            P, I, nullptr, nullptr);
+        return;
+      }
+      if (fitsSmem(sm1)) {
+        const half* w1t = transitionW1Tiles<false>(Fh(Tn + "transition1"), 128, I, NC);
+        static LF_TLS bool attr1 = false;
+        if (!attr1) { smemAttr((fusedTransitionK<128, WARPS, false, 1, NC, float, NST>), (int)sm1); attr1 = true; }
+        fusedTransitionK<128, WARPS, false, 1, NC, float, NST><<<(unsigned)((P + R1 - 1) / R1), 32 * WARPS, sm1, STREAM>>>(
+            pair, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, Fh(Tn + "transition2"),
+            P, I, nullptr, nullptr);
+        return;
+      }
+    } else {
+      constexpr int R = 16 * WARPS;
+      const size_t smem = (size_t)R * (64 + 8) * 2 + NST * ftStage<64, NC, false>();
+      if (fitsSmem(smem)) {
+        const half* w1t = transitionW1Tiles<false>(Fh(Tn + "transition1"), 64, I, NC);
+        static LF_TLS bool attr = false;
+        if (!attr) { smemAttr((fusedTransitionK<64, WARPS, false, 1, NC, float, NST>), (int)smem); attr = true; }
+        fusedTransitionK<64, WARPS, false, 1, NC, float, NST><<<(unsigned)((P + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
+            pair, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, Fh(Tn + "transition2"),
+            P, I, nullptr, nullptr);
+        return;
+      }
+    }
+  }
   size_t chunk = std::max<size_t>(1, ((size_t)128 << 20) / (3 * (size_t)I));
   // the LayerNorm whole, or - on a card short of room - a chunk of rows at a time, as the GEMMs already go: it
   // is per row, so the same values (the whole f16 normalised pair was 2.95 GB at 2400 tokens, where a simulated
