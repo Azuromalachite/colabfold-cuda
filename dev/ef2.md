@@ -1137,3 +1137,9 @@ and served, baselines untouched.
 
 ESMFold2.1 against main (1063c96) after that commit, measured directly, 21 passes with the alignment, trunk + sampler +
 confidence: 255 residues 2,988.0 -> 2,200.7 ms (1.36x), the 510-residue dimer 10,091.1 -> 7,526.0 ms (1.34x).
+
+### The mask folded into the gate's fma (the GH200 agent's 3d530b4) in `tri8::triInI8K` on the A100: level, reverted
+
+`p sigmoid(q) m` as `p fma(tanh(q / 2), m / 2, m / 2)`, one multiply fewer an element. ESMFold2.1's trunk, 21 passes,
+three times each: 1,999.0 / 2,010.6 / 2,019.7 -> 2,004.0 / 2,015.3 / 2,017.1 ms; the kernel's share unchanged (24.7 ->
+24.6%). The epilogue here is not what the kernel waits on (its split: dev/ef2.md, "ESMFold2 as a 510-residue dimer").
