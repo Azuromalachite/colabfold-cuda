@@ -1089,3 +1089,23 @@ What it costs is the tile: 256 -> 89 us, 264 -> 123, 272 -> 120, 288 -> 122, 320
 tokens past a multiple of 128 cost 34 us a product - a third 128-wide tile row and column that is 6% full. A hand
 kernel with an 88-wide tile would have to run within 25% of cuBLAS's per-tile rate to gain anything at this size and
 would lose at multiples of 128; not built.
+
+### The triangle's kernels against the memory bound, and an 8-bit gate between them (A100, 2026-12-12): not kept
+
+The bounds I had for the INT8 triangle kernels were arithmetic only. At 264-wide planes of 256 channels each of the
+pair, a, b, t2 and the product is 35.7 MB, and what a kernel must move sets its bound at 1,387 GB/s:
+- `triInI8K`: reads the pair, writes a, b and t2 - 143 MB, 103 us; measured 223-229 -> 2.2x
+- the contraction: reads a and b, writes the product - 107 MB, 77 us; measured 123 -> 1.6x
+- `triOutI8K`: reads the product, t2 and the pair, writes the pair - 143 MB, 103 us; measured 159 -> 1.55x
+- `transitionI8K`: the pair in and out, 71 MB, 51 us - there the arithmetic's 237 us is the bound (493 -> 2.1x)
+So a triangle moves 393 MB, 71 MB of it the gate's argument t2 written by one kernel to be read by the next. Halving
+that with an 8-bit t2 (the generic kernels' e4m3 t2 exists for FP8 cards), measured in the two harnesses:
+- e4m3 on this card: `triOutI8K` 159 -> 203 us (the decode is software without the sm_89 cvt)
+- the gate itself as u8 (sigmoid in the input kernel): out 159 -> 152, in 229 -> 244 (two exps a pair land in the
+  input kernel's latency-bound gating steps)
+- the argument as s8 at 1/16 (no exp moved; gate within 0.008): us a call, in / out, 16-bit -> 8-bit:
+  150 tokens 99 -> 99 / 60 -> 55; 261: 228 -> 234 / 159 -> 154; 384: 396 -> 404 / 302 -> 281; 512: 656 -> 671 / 485 -> 457
+  - a net 0 at 261 tokens and under 2% of the two kernels elsewhere (under 1% of the trunk), for an approximation and
+  a second gate type through two launch conditions that must agree. Reverted.
+What the bound says is left: the gate computed in the output kernel from the pair it already reads (no t2 at all, the
+Hopper path's form) - 71 MB a triangle, but `triOutI8K` is at its register limit (four blocks an SM spill).
