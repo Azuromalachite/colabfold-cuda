@@ -271,11 +271,10 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
   size_t rows = (size_t)S * T;
   const bool f16 = msaUseF16() && (Hh & 3) == 0;
   static const bool opmF16 = !(getenv("EF2_OPM_F16") && !atoi(getenv("EF2_OPM_F16")));
-  // (off a Hopper card the e4m3 contraction is OPT-IN, EF2_OPM8=1: on an RTX PRO 6000 it is 12 ms of a 21-pass trunk (915 -> 902)
-  // and ESMFold2.1's ATP bonds on 5CAJ deviate 0.0467 -> 0.0521 A in the mean over eight seeds, worse on six - bonds.py sees
-  // it, the pLDDT and the CA trace do not)
-  static const int opm8Env = getenv("EF2_OPM8") ? atoi(getenv("EF2_OPM8")) : -1;
-  static const bool opm8On = opm8Env >= 0 ? opm8Env != 0 && (fp8TriHopper() || fp8Tensor()) : fp8TriHopper();
+  // (an RTX PRO 6000: 12 ms of a 21-pass trunk, 915 -> 902. ESMFold2.1's ATP bonds on 5CAJ over 24 seeds, f16 / e4m3: 0.0467 /
+  // 0.0481 A in the mean, worse on 11 and better on 11 - the first eight seeds alone read 0.0467 / 0.0521 and were a draw.
+  // EF2_OPM8=0 is the f16 contraction)
+  static const bool opm8On = (fp8TriHopper() || fp8Tensor()) && !(getenv("EF2_OPM8") && !atoi(getenv("EF2_OPM8")));
   static const size_t opmL2MB = getenv("EF2_OPM_L2_MB") ? (size_t)std::max(4, atoi(getenv("EF2_OPM_L2_MB"))) : 256;
   const bool useOpmF16 = f16 && opmF16 && (Hh & 7) == 0 && (C & 3) == 0 && (size_t)T * T * Hh * (Hh >> 3) < (1ull << 32);
   const bool useOpm8 = useOpmF16 && opm8On && (S & 15) == 0;

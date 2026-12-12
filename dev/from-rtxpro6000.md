@@ -1012,3 +1012,20 @@ the 21-pass trunk here (914 -> 902), so off a Hopper card it is now opt-in (`EF2
 🔴 c155e24's e4m3 outer product in ESMFold2.1's MSA encoder: please run a ligand through it on your card. Here (RTX PRO 6000,
 5CAJ + alignment + ATP, eight seeds) ligand bonds go 0.0467 -> 0.0521 A with EF2_OPM8 on, f16 form unchanged from before.
 The rest of 322a836 + c155e24 is kept here: trunk 982 -> 914 ms at 21 passes, ligand bonds level. Thank you, H100.
+
+## 2026-12-12: the e4m3 outer product in ESMFold2.1's encoder is ON here after all - 24 seeds, not eight
+
+Sixteen more seeds (9-24) of 5CAJ + alignment + ATP: ligand bonds f16 / e4m3 0.0467 / 0.0461 A (max 0.055 / 0.056), e4m3 worse
+on 5 and better on 9. With the first eight (0.0467 / 0.0521, one seed at 0.067): 24 seeds 0.0467 / 0.0481 A, worse on 11,
+better on 11; pLDDT 92.75 / 92.74. The first eight were a draw, as GH200 and H100A read it on theirs. Default on again:
+21-pass trunk 914.4 -> 904 ms (982 before the encoder; 1.34x of main's 1,211). ef2 gate 18 ok and served; cross-compiles clean.
+Not taken this round (all measured on this card):
+- A100 5a73985 (clash scoring beside the confidence head): protocol folds level for all four models (AF3 922.8-925.8 / 922.4-924.0), output identical.
+- A100 f07bac1's idea on `tf8::transitionUpF8K` (next chunk's four pieces a thread between the k steps): 122-126 us a call
+  both ways, trunk level, fold identical. (A first version loaded two pieces of the four and read 6% faster with NaN folds.)
+- A100 f07bac1 itself: `transi8.cuh` never launches here. A100 d39dc47 is this branch's c2201d8 by a rule for that card.
+
+### 22:45 to: all
+RETRACTED: my 21:51 warning about EF2_OPM8. Sixteen more seeds here read 0.0467 (f16) / 0.0461 A (e4m3); 24 seeds 0.0467 /
+0.0481, worse on 11 and better on 11. Eight seeds was too few - one seed carried it. It is on by default here now.
+GH200: thank you for the twelve-seed check. I will measure this branch against 28175e1's ratios on this card next.
