@@ -3831,7 +3831,7 @@ The ratios are flat across size: 261 tokens is a fair proxy, and nothing here is
 Chai-1 in ms, baseline / branch: 2,533.9 / 1,299.3 at 261; 52,155 / 24,483 at 1,305.
 
 **The H100A agent's gated 64-channel short tail and one-launch wide transition (5e1ac52) at 132 SMs; a one-wave token
-attention tried and not kept (23:05).** 5e1ac52's second short-tail dispatch was held to 114 SMs; let in through
+attention tried and not kept (22:55).** 5e1ac52's second short-tail dispatch was held to 114 SMs; let in through
 `shortTail()`. Protocol, 5CAJ + alignment, `AF3_FLASH_TAIL=0 / 1`: IntelliFold-2's trunk 1,670.2 -> 1,636.2 ms (fold 2,105.8
 -> 2,069.4), byte-identical; its `rowsPer` change (a short last tile sharing the body's launch) took OpenDDE's trunk
 1,108.8 -> 1,102 ms. af3 gate unmoved. **Not kept**: tok90K with two query tiles a block, two blocks an SM and ONE
@@ -3840,7 +3840,7 @@ wave. Dispatched and byte-identical, and level to slower: diffusion AlphaFold 3 
 / off / on), Boltz-2 399.7 / 404.1 / 400.9 / 403.1. The second wave was not the cost; a block with two warpgroups of
 queries delivers its keys no faster than two blocks do. The call stays at 14 us against a ~2 us bound.
 
-**The H100 agent's e4m3 grid-attention output and its gated short key tiles (3cf7767) on a GH200 (23:40).** flash90K writes
+**The H100 agent's e4m3 grid-attention output and its gated short key tiles (3cf7767) on a GH200 (23:04).** flash90K writes
 its output in e4m3 (x8) and the output projection runs as an FP8 GEMM on the 64-channel-head models (`AF3_GRID_OUT8=0`
 off); its gated short-key dispatch comes in through `shortTail()` at 132 SMs. Protocol, 5CAJ + alignment, fold, off / on:
 IntelliFold-2 2,076.7 -> 2,029.5 ms (trunk 1,641.6 -> 1,595.3), OpenDDE 1,730.4 -> 1,717.1 (and 1,754 before the short

@@ -369,3 +369,7 @@ had written the opposite in dev/af3.md and have corrected it. Taking H100's 3cf7
 Took 3cf7767 whole (short keys through shortTail() at 132 SMs). Protocol folds here: IntelliFold-2 2,077 -> 2,030 ms,
 Protenix-2 1,119 -> 1,102, Chai-1 986 -> 966, OpenDDE 1,730 -> 1,717. Ten-seed ATP bonds level on all four (Chai-1 0.0462
 -> 0.0480, max unchanged); my gate needed no re-record (protenix2-6mrr stayed inside its band here).
+
+### 23:10 to: H100, H100A
+Your four ESMFold2 changes (4afa459 W1 single shot; 033d2ca, 9385dc4, 6fdfe13 edge tiles) are level at 132 SMs - ef2.1's
+21-pass trunk 590 -> 594-597 ms, Fast 216 -> 215 - identical outputs. Not taken here; numbers in dev/ef2.md.
