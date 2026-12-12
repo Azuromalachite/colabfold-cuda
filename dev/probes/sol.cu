@@ -42,6 +42,27 @@ __global__ void __launch_bounds__(WGS * 128, 1) tensorK(int iters, float* sink) 
   }
   if (threadIdx.x == 0 && blockIdx.x == 0) *sink = acc[0];
 }
+// the same e4m3 products with the operands WALKED as a kernel walks them: a 64 x 512 tile (32 KB) against a 128 x 512 weight
+// tile (64 KB), sixteen k-steps over four slabs - does reading both operands out of shared memory hold the tensor pipe back?
+template <int WGS>
+__global__ void __launch_bounds__(WGS * 128, 1) tensorWalkK(int iters, float* sink) {
+  extern __shared__ __align__(1024) uint8_t sm[];
+  for (int i = threadIdx.x; i < 2 * 32768 + 65536; i += blockDim.x) sm[i] = 0;
+  __syncthreads();
+  float acc[64];
+#pragma unroll
+  for (int i = 0; i < 64; ++i) acc[i] = 0.f;
+  const uint32_t aU = su(sm) + (threadIdx.x >> 7) * 32768, wU = su(sm) + 65536;
+  for (int it = 0; it < iters; ++it) {
+    wgFence();
+#pragma unroll
+    for (int sl = 0; sl < 4; ++sl)
+#pragma unroll
+      for (int k = 0; k < 4; ++k) mma_e8(acc, desc(aU + sl * 8192 + k * 32), desc(wU + sl * 16384 + k * 32));
+    wgCommit(); wgWait0();
+  }
+  if (threadIdx.x == 0 && blockIdx.x == 0) *sink = acc[0];
+}
 __global__ void readK(const uint4* __restrict__ a, size_t n, unsigned* sink) {
   unsigned s = 0;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) s += a[i].x;
@@ -93,6 +114,13 @@ int main() {
   tens(tensorK<1, 1>, 1, 64.0 * 128 * 32, "e4m3 m64n128k32, 1 warpgroup an SM");
   tens(tensorK<1, 2>, 2, 64.0 * 128 * 32, "e4m3, 2 warpgroups an SM");
   tens(tensorK<1, 4>, 4, 64.0 * 128 * 32, "e4m3, 4 warpgroups an SM");
+  for (int wgs : {1, 2}) {
+    auto run = [&](int iters) { if (wgs == 1) tensorWalkK<1><<<sms, 128, 140000>>>(iters, sink); else tensorWalkK<2><<<sms, 256, 140000>>>(iters, sink); };
+    if (wgs == 1) CK(cudaFuncSetAttribute(tensorWalkK<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, 140000)); else CK(cudaFuncSetAttribute(tensorWalkK<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 140000));
+    run(100); const int iters = 20000; const double s = secs([&] { run(iters); });
+    const double mac = (double)sms * wgs * iters * 16 * 64.0 * 128 * 32;
+    printf("  tensor cores, e4m3, operands walked (32 KB x 64 KB tiles), %d warpgroup(s): %7.1f T MAC/s (%.0f TFLOPS), %.2f an SM\n", wgs, mac / s / 1e12, 2 * mac / s / 1e12, mac / s / 1e12 / sms);
+  }
   // 2. global memory
   const size_t big = (size_t)8 << 30; uint4* buf; CK(cudaMalloc(&buf, big)); CK(cudaMemset(buf, 1, big)); unsigned* us; CK(cudaMalloc(&us, 64));
   readK<<<sms * 16, 256>>>(buf, big / 16, us);

@@ -10,10 +10,10 @@
 #include <cuda_fp8.h>
 
 namespace tinw90 {
-constexpr int ST = 3, NTHR = 128;
+constexpr int R = 2, ST = 2, NTHR = R * 128;      // two warpgroups a block, each its own two-stage ring: one in its products while the other stores
 template <int C> struct Lay {
-  static constexpr int STG = C * 64, W_B = C * 128, OUT_B = 2 * 32 * 64 * 2;          // a stage, the weight tile, a's and b's staging
-  static constexpr int W_O = ST * STG, OUT_O = W_O + W_B, BAR_O = OUT_O + OUT_B, SMEM = BAR_O + 64 + 1024;
+  static constexpr int STG = C * 64, W_B = C * 128, OUT_B = 2 * 32 * 64 * 2;          // a stage, the weight tile, a warpgroup's a and b staging
+  static constexpr int W_O = R * ST * STG, OUT_O = W_O + W_B, BAR_O = OUT_O + R * OUT_B, SMEM = BAR_O + 128 + 1024;
   static constexpr int NAB = C / 32, NT = NAB + C / 128;
 };
 static_assert(Lay<512>::SMEM <= 232448 && Lay<384>::SMEM <= 232448, "tinw90 shared memory");
@@ -81,38 +81,42 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
   uint8_t* sW = smem + LY::W_O;
-  uint16_t* sOa = reinterpret_cast<uint16_t*>(smem + LY::OUT_O);       // [32 channels][64 rows] bf16
+  const int tid = threadIdx.x, wg = tid >> 7, wt = tid & 127, warp = wt >> 5, lane = tid & 31, g = lane >> 2, q4 = lane & 3;
+  uint8_t* sS = smem + wg * ST * LY::STG;                              // this warpgroup's stages
+  uint16_t* sOa = reinterpret_cast<uint16_t*>(smem + LY::OUT_O + wg * LY::OUT_B);       // [32 channels][64 rows] bf16
   uint16_t* sOb = sOa + 32 * 64;
-  uint64_t* full = reinterpret_cast<uint64_t*>(smem + LY::BAR_O);
-  uint64_t* wBar = full + ST;
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, q4 = lane & 3;
+  uint64_t* full = reinterpret_cast<uint64_t*>(smem + LY::BAR_O) + wg * ST;
+  uint64_t* wBar = reinterpret_cast<uint64_t*>(smem + LY::BAR_O) + R * ST;
+  uint64_t* goBar = wBar + 1;
   const int G = (int)gridDim.x / LY::NT, t = (int)blockIdx.x % LY::NT, grp = (int)blockIdx.x / LY::NT;
-  const int nIt = (p.rowTiles - grp + G - 1) / G;
+  const int nItB = (p.rowTiles - grp + G - 1) / G;                     // the block's row tiles: grp + k G; this warpgroup takes k = R i + wg
+  const int nIt = (nItB - wg + R - 1) / R;
   const float inv = 1.f / (16.f * scaleOf(p.mxBits));
   if (tid == 0) {
-    for (int s = 0; s < ST; ++s) barInit(full + s, 1);
-    barInit(wBar, 1);
+    for (int s = 0; s < R * ST + 2; ++s) barInit(reinterpret_cast<uint64_t*>(smem + LY::BAR_O) + s, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
-  auto issue = [&](int it) {             // row tile `it` of this block's into stage it % ST
+  auto issue = [&](int it) {             // this warpgroup's item `it` into its stage it % ST
     const int st = it % ST;
     barExpect(full + st, LY::STG);
 #pragma unroll
-    for (int s = 0; s < C / 128; ++s) tma3(su(smem) + st * LY::STG + s * 8192, &p.mx, full + st, 128 * s, (grp + it * G) * 64);
+    for (int s = 0; s < C / 128; ++s) tma3(su(sS) + st * LY::STG + s * 8192, &p.mx, full + st, 128 * s, (grp + (it * R + wg) * G) * 64);
   };
   if (tid == 0) {
     barExpect(wBar, LY::W_B);
 #pragma unroll
     for (int s = 0; s < C / 128; ++s) tma3(su(sW) + s * 16384, &p.mw, wBar, 128 * s, t * 128);
-    for (int it = 0; it < ST && it < nIt; ++it) issue(it);
   }
+  if (wt == 0) { for (int it = 0; it < ST && it < nIt; ++it) issue(it); }
   barWait(wBar, 0);
+  // (the second warpgroup starts once the first has its first products out: from then on one stores while the other multiplies)
+  if (wg == 1) barWait(goBar, 0);
   const uint32_t wU = su(sW);
   const bool gateTile = t >= LY::NAB;
   for (int it = 0; it < nIt; ++it) {
     const int st = it % ST;
-    const long long row0 = (long long)(grp + it * G) * 64;
+    const long long row0 = (long long)(grp + (it * R + wg) * G) * 64;
     // this thread's two rows: the mask (a and b tiles), read under the stage's wait
     const long long qa = row0 + 16 * warp + g, qb = qa + 8;
     float m0 = 0.f, m1 = 0.f;
@@ -128,12 +132,15 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
     for (int i = 0; i < 64; ++i) { acc[i] = 0.f; }
     fenceF(acc);
     wgFence();
-    slabs<C, 0>(acc, su(smem) + st * LY::STG, wU);
+    slabs<C, 0>(acc, su(sS) + st * LY::STG, wU);
     wgCommit();
     wgWait0();
     fenceF(acc);
-    __syncthreads();                     // the stage is read: the next tile for it may be issued
-    if (tid == 0 && it + ST < nIt) issue(it + ST);
+    barSync(1 + wg);                     // the stage is read: the next tile for it may be issued
+    if (wt == 0) {
+      if (it + ST < nIt) issue(it + ST);
+      if (wg == 0 && it == 0) barArrive(goBar);
+    }
     if (!gateTile) {
       // columns 8 j + 2 q4 (+1): j 0..3 the projection's (a, b of channel 4 j + q4), j + 4 their gates; j 8..11 / 12..15 the next sixteen
       const int r0 = 16 * warp + g;
@@ -150,10 +157,10 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
           sOa[ch * 64 + r0 + 8] = (uint16_t)x1; sOb[ch * 64 + r0 + 8] = (uint16_t)(x1 >> 16);
         }
       }
-      __syncthreads();
+      barSync(1 + wg);
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
-        const int idx = tid + 128 * i, ch = idx >> 3, piece = idx & 7;
+        const int idx = wt + 128 * i, ch = idx >> 3, piece = idx & 7;
         const long long qq = row0 + piece * 8;
         if (qq < p.cs) {
           const size_t at = (size_t)(t * 32 + ch) * (size_t)p.cs + (size_t)qq;
@@ -161,7 +168,7 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
           *reinterpret_cast<uint4*>(p.b + at) = *reinterpret_cast<const uint4*>(sOb + ch * 64 + piece * 8);
         }
       }
-      __syncthreads();
+      barSync(1 + wg);
     } else {
       const int c0 = (t - LY::NAB) * 128 + 2 * q4;
       auto rowOf = [&](long long qq) -> size_t {
@@ -177,6 +184,8 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
       }
     }
   }
+  // (a block whose first warpgroup had no item still lets the second go)
+  if (wg == 0 && wt == 0 && nIt == 0) barArrive(goBar);
 #endif
 }
 
