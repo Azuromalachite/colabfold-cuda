@@ -3345,3 +3345,20 @@ of main is not there on this card by making these kernels faster one at a time; 
 themselves - fewer passes of the pair through memory a block (the gate computed where the pair is already read, the
 attention's q|k|v|gate never written), which is a different set of kernels, or the Hopper cards' wider instructions.
 The trunk's ten kernels move ~40 planes a block; a block that read and wrote the pair once per sub-layer would move ~14.
+
+### The fused row attention the budget points at, costed before building (A100, 2026-12-12): not started
+
+The budget's lever is the attention's intermediates: gridInK writes q|k|v|gate (4 planes), the flash kernel reads them
+and writes its output (1), gridOutK reads that and the pair. One kernel a (row, head) that norms the row, projects and
+attends would move the pair once in and one plane out. Costed from what is already measured here:
+- its arithmetic: the projection is 9.2 GFLOP a call (31 us at the pipe, ~55 at the 1.7-2x these kernels reach) on top
+  of the attention's; the flash kernel without its q and gate loads is ~112 of its 132 us. ~167 us against 226 for the
+  two kernels today: 60 us a call, 3-4% of the fold, if nothing else is lost.
+- but k and v must be projected once a row, not once a query tile, so the block is a whole (row, head): nine warps or
+  more and ~80-100 KB of shared memory, one or two blocks an SM. Every larger-block form of this attention measured
+  on this card today lost: three rows a block 155 us, four rows 208, four warps x one row 166, persistent blocks 184+
+  (against 132). The kernel is latency-bound and wants many small blocks; the fused form is a large block by
+  construction.
+So the expected gain is the 60 us minus an occupancy loss that has measured at 20-75 us for milder changes. Not built.
+The Hopper ports make this trade work with TMA and wgmma (operands delivered without a warp's issue slots); mma.sync
+with cp.async on this card does not have that.
