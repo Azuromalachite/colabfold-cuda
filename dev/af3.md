@@ -3664,3 +3664,12 @@ IntelliFold-2 4,338.2 -> 2,611.4 ms, **1.66x** (trunk 3,527.6 -> 2,153.7, 1.64x)
 | OpenDDE | 8,550.9 / 6,668.3, 1.28x | 37,725.3 / 29,668.9, 1.27x |
 
 Trunks 1.5-1.8x (the wide two 1.27-1.39x), diffusions 1.27-1.41x at five samples.
+
+**One small job, launch to exit (the figure's start-up panel: 512 tokens, no alignment, 4 passes, 1 sample), GH200, s:**
+AlphaFold 3 1.46 -> 1.14, Boltz-2 1.65 -> 1.27, OpenBind-0 1.44 -> 1.14, OpenDDE 3.70 -> 2.82, ESMFold2-Fast 0.95 -> 0.76
+(main -> this branch, two runs each, within 0.1 s). The first-use weight packing the new kernels do does not show: the cold
+job is 1.24-1.31x faster.
+
+**tinw90RK's epilogue with the scale folded in (2026-12-12).** sigmoid(x inv) m inv written as fma(tanh(x hi), mh, mh), the
+scale in the gate's argument and the mask: two multiplies fewer a value. The kernel 110 -> 106 ms a fold at 512 channels;
+IntelliFold-2's trunk 718.5 -> 716.5 ms, OpenDDE's level; one seed each 0.00 A. af3 gate unmoved. Against its bound: 2.5x.

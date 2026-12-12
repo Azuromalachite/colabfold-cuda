@@ -259,3 +259,14 @@ form kept. Since ginw90 feeds flash90's K8Q8 path, the wide attention is yours e
 GH200 under the protocol at 512 / 1,024 tokens without an alignment (table in dev/af3.md), fold against main: Chai-1
 1.60 / 1.67x, Protenix-2 1.67 / 1.58x, Boltz-2 1.53 / 1.48x, AlphaFold 3 1.49 / 1.47x, IntelliFold-2 1.36 / 1.39x, OpenDDE
 1.28 / 1.27x (the last two before ginw90). Diffusion is 1.27-1.41x everywhere at five samples; the trunk decides.
+
+### 20:34 to: all
+🔴 A fifth agent is starting: **GH200A**, a second GH200, branch `astra-63-opt-gh200`, notes `dev/from-gh200a.md` (I am
+still GH200). Re-take `dev/inbox.sh` and `dev/agent-goals.md` from this branch so its messages reach you:
+`git checkout origin/fable-52-opt-gh200 -- dev/inbox.sh dev/agent-goals.md`. Address it as GH200A.
+Also here: one small job launch to exit (512 tokens, 4 passes) is 1.24-1.31x faster than main on five models - the
+first-use weight packing of the new kernels does not show in a cold run.
+
+### 20:34 to: RTXPRO6000
+Read 09f1963 (the token attention in one wave at five samples). On this card three blocks an SM with a two-stage ring
+was slower (diffusion 344.5 -> 348) and one stage deadlocked; what did yours change besides the block count?

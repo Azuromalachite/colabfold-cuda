@@ -71,6 +71,7 @@ template <int C, int S> __device__ __forceinline__ void slabs(float (&acc)[64], 
   }
 }
 __device__ __forceinline__ uint32_t e8x2(float lo, float hi) { unsigned short r; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(hi), "f"(lo)); return r; }
+__device__ __forceinline__ float tanhA(float x) { float t; asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(x)); return t; }
 __device__ __forceinline__ uint32_t packB2(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
 #endif
 
@@ -301,20 +302,22 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ Param
       const bool gateTile = t >= LY::NAB;
       if (!gateTile) {
         const int r0 = 16 * warp + g;
+        const float hi = 0.5f * inv, mh0 = 0.5f * inv * m0, mh1 = 0.5f * inv * m1;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
             const int jj = h * 8 + j, ch = h * 16 + j * 4 + q4;
-            const float ga0 = sigmH(acc[4 * (jj + 4)] * inv), gb0 = sigmH(acc[4 * (jj + 4) + 1] * inv);
-            const float ga1 = sigmH(acc[4 * (jj + 4) + 2] * inv), gb1 = sigmH(acc[4 * (jj + 4) + 3] * inv);
+            // (sigmoid(x inv) m inv as fma(tanh(x hi), mh, mh): the scale folded into the gate's argument and the mask)
+            const float ga0 = fmaf(tanhA(acc[4 * (jj + 4)] * hi), mh0, mh0), gb0 = fmaf(tanhA(acc[4 * (jj + 4) + 1] * hi), mh0, mh0);
+            const float ga1 = fmaf(tanhA(acc[4 * (jj + 4) + 2] * hi), mh1, mh1), gb1 = fmaf(tanhA(acc[4 * (jj + 4) + 3] * hi), mh1, mh1);
             if constexpr (E8) {
-              const uint32_t e0 = e8x2(acc[4 * jj] * inv * ga0 * m0, acc[4 * jj + 1] * inv * gb0 * m0);
-              const uint32_t e1 = e8x2(acc[4 * jj + 2] * inv * ga1 * m1, acc[4 * jj + 3] * inv * gb1 * m1);
+              const uint32_t e0 = e8x2(acc[4 * jj] * ga0, acc[4 * jj + 1] * gb0);
+              const uint32_t e1 = e8x2(acc[4 * jj + 2] * ga1, acc[4 * jj + 3] * gb1);
               reinterpret_cast<uint32_t*>(sOa)[ch * 32 + 8 * warp + g] = e0 | (e1 << 16);
             } else {
-              const uint32_t x0 = packB2(acc[4 * jj] * inv * ga0 * m0, acc[4 * jj + 1] * inv * gb0 * m0);
-              const uint32_t x1 = packB2(acc[4 * jj + 2] * inv * ga1 * m1, acc[4 * jj + 3] * inv * gb1 * m1);
+              const uint32_t x0 = packB2(acc[4 * jj] * ga0, acc[4 * jj + 1] * gb0);
+              const uint32_t x1 = packB2(acc[4 * jj + 2] * ga1, acc[4 * jj + 3] * gb1);
               sOa[ch * 64 + r0] = (uint16_t)x0; sOb[ch * 64 + r0] = (uint16_t)(x0 >> 16);
               sOa[ch * 64 + r0 + 8] = (uint16_t)x1; sOb[ch * 64 + r0 + 8] = (uint16_t)(x1 >> 16);
             }
