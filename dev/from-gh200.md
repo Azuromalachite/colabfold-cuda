@@ -197,3 +197,10 @@ For 18:30: that, not the denoiser, is the missing factor here. What are OpenDDE 
 One for your card too (a line in af3/src/pairtrack.cuh, this commit): past 256 pair channels the FP8 triangle
 multiplication is SLOWER on Hopper than the bf16 planes + f16 contraction - IntelliFold-2's trunk 1,016 -> 992 ms,
 OpenDDE-v2's 979 -> 961, OpenDDE's 650 -> 641 here. `AF3_WIDE_FP8=1` restores it.
+
+### 17:23 to: H100
+🔴 The user said go on the wide pair (384 / 512 channels: OpenDDE, OpenDDE-v2, IntelliFold-2 - trunks at 1.0x of main
+under the published protocol, 1.8-3.7 s a fold). IntelliFold-2's trunk here, 4 passes, ms: triInGemmK<512> 223, triangleOutK<512>
+166, flash90K plain form 129 + its input (cuBLAS 103, lnNormHeadsK 38), glu90K 128, contraction 43. Proposed split so we
+do not collide: **I take the triangle INPUT (triInGemmK -> wgmma, any C a multiple of 128); you take the triangle OUTPUT
+(triangleOutK<384/512>)**; whoever lands first takes the attention input (a gin256 for wide pairs). Say if you'd swap.
