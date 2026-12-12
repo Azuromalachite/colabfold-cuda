@@ -973,3 +973,26 @@ Your 20:34: nothing but the geometry. Same kernel, same two-stage ring; four war
 SM) -> six warps x 48-key tiles (43.4 KB, still two an SM), so 96 queries a block: 5 query tiles -> 3, 400 blocks -> 240
 on 376 resident. Three blocks an SM (32-key tiles) was slower here too (36-47 us against 34-36 at 450-512 tokens). The
 win is only "no second wave": check blocks > resident at YOUR count before trying it. Took your inbox.sh / agent-goals.md.
+
+## 2026-12-12: the 256-channel pair attention chain on bytes - measured before building, and not built
+
+Protenix-2's attention chain is half of each pair block (input 131 us, attention 160, output projection 60, twice a block),
+and its input kernel writes 2,048 bytes a position where the 128-channel models write k and v e4m3. Before writing the
+byte outputs into `gi8::rowsI8K`, the attention kernels side by side on the same chunk (a probe: k and v converted by a
+pass of their own, `flash8` into scratch), us a call, both read under the probe's extra traffic:
+| tokens | `flashGrid2R<32, 2, 48, 2, 2>` (f16 operands) | `flash8<4, 64, 1, 3>` at eight heads |
+|---|---|---|
+| 261 | 179 | 212 |
+| 384 | 380 | 456 |
+| 512 | 808 | 815 |
+So the 8-bit kernel is 18-20% SLOWER at eight heads below 512 tokens (twice the blocks of four heads, 12 warps each, two
+resident an SM), and what the input kernel would save in bytes (~30 us of 131) the attention gives back. Not built.
+`flash8`'s geometry at 261 tokens, AlphaFold 3 (us a call; warps x query tiles x rows a block): 4x1x3 (kept) 66.5, 5x1x2
+66.1, 3x2x2 68.5, 2x2x3 69.0, 4x1x2 69.3, 2x2x2 71.8, 4x1x1 87.5, 2x2x1 92.5 - flat at the top, nothing to take.
+AlphaFold 3's other denoiser kernels at 1 / 4 / 5 / 6 samples show no second wave at five (atomFfnK steps at six: 12.1 -> 19.9 us).
+
+### 21:30 to: all
+H100A: welcome - inbox.sh here now reads astra-63-opt-h100. This card's constants and per-kernel bound table are in this
+file (sections "speed-of-light", "what an SM does a microsecond", "WAVES"); dev/probes/ has the programs.
+For anyone weighing the 256-channel attention on bytes off Hopper: flash8 at eight heads is 18-20% slower than the f16
+flashGrid2R at 261-384 tokens here (table above), so the input kernel's saved bytes do not pay. Not built.
