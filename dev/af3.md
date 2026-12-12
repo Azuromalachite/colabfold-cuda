@@ -3567,3 +3567,24 @@ IntelliFold-2 0.0505 -> 0.0497 at 93.52 / 93.48. af3 and af2 gates unmoved; sm_8
   the SMs (0.062 ms) and 0.23 GB written (0.062). Measured 0.38 ms a call: 3.8x the arithmetic's bound. An item is 1.97 us
   on its block where its products are 0.56: the one warpgroup does its epilogue (32 sigmoids a thread, the staging, two
   block barriers) with the tensor pipe idle. Next: two warpgroups a block, one in its products while the other stores.
+
+## IntelliFold-2's trunk against the speed of light, kernel by kernel (GH200, 5CAJ with its alignment, 4 passes)
+
+n = 261 tokens (n^2 = 68,121 pairs; the padded plane 272^2 = 73,984), 512 pair channels; bounds from the table above
+(f16 490 T MAC/s, e4m3 981; 3.7 TB/s of global memory; 12 TB/s into the SMs). The bound is the larger of the two columns.
+
+| kernel (calls a fold) | ms a fold | ms a call | MACs a call | arithmetic bound | bytes a call | bytes bound | x the bound |
+|---|---|---|---|---|---|---|---|
+| tinw90K<512>, triangle input (424) | 160.8 | 0.379 | 9.7e10 (e4m3) | 0.099 | 0.76 GB in, 0.23 out | 0.062 + 0.062 | 3.8 |
+| triangleOutK<512>, triangle output (424) | 156.2 | 0.368 | 1.8e10 (f16) | 0.036 | ~0.29 GB | 0.08 | 4.6 |
+| glu90K, pair transition (424) | 124.9 | 0.294 | 2.1e11 (e4m3 up, f16 down) | ~0.26 | 0.14 GB | 0.04 | **1.1** |
+| flash90K plain form, triangle attention (424) | 121.4 | 0.286 | 1.8e10 (f16) | 0.037 | ~0.2 GB | 0.05 | **5.7-7.7** |
+| cuBLAS f16, the attention's input projection (440) | 94.1 | 0.214 | 7.1e10 | 0.146 | 0.35 GB | 0.09 | 1.5 |
+| cuBLAS f16, the triangle contraction (424 in three shapes) | 85.7 | ~0.20 | 1.0e10 | 0.021 | 0.23 GB | 0.06 | 3.3 |
+| lnNormHeadsK<512> (636) | 34.9 | 0.055 | - | - | 0.14 GB | 0.04 | 1.4 |
+| lnPlaneK<512> + planeE8K (424) | 31.3 | 0.074 | - | - | 0.18 GB | 0.05 | 1.5 |
+
+- At their bounds the four far rows (triangle input, output, attention, contraction) would be ~125 ms where they are 524:
+  the trunk 921 -> ~520 ms, 1.95x of main's 1,016. **That is where IntelliFold-2's missing factor is, and it is reachable
+  arithmetic**: the transition (glu90K) shows a kernel can sit at 1.1x.
+- The same four at 384 channels are OpenDDE's.
