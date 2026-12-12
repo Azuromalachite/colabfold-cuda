@@ -3306,3 +3306,15 @@ done in registers and written e4m3 at x4 for the FP8 down projection. Same opera
 Boltz-2 0.10 / 0.21 A from before, pLDDT 95.14 -> 95.21 and 95.10 -> 95.04; Chai-1 0.05 / 0.10 A, pLDDT to 0.02. The ligand
 audit says nothing about it: the only ligand jobs here have a two-row alignment and the kernel does not run on them (eight
 seeds identical to three places) - a ligand case WITH a deep alignment is the fixture this branch lacks. af3 gate unmoved.
+
+**tokup90 against the H100 agent's upSwiglu90K (af3/src/upswiglu90.cuh, neon-opt-h100 87b5514), the same idea built the
+same hour - theirs is ahead at every size and is the default (2026-12-12).** Theirs is a 32-pair chunk a block (64 weight
+rows, 48 KB, several blocks an SM) with a two-warpgroup form past 448 rows, so it has no "an SM a block" ceiling. Diffusion,
+library / tokup90 / upSwiglu90K: AlphaFold 3 on 5CAJ with its alignment 209.2 / 203.4 / 198.9 ms, 390 tokens 233.9 / 234.1 /
+225.0, 512 254.8 / 254.8 / 247.2, 1,024 408.2 / 408.0 / 390.1; Protenix-2 227.6 / 220.7 / 215.5, 252.3 / 252.4 / 241.8,
+272.7 / 272.6 / 263.7, 424.9 / 425.9 / 405.1. Against the library path: 5CAJ 0.02 A (AlphaFold 3) and 0.03-0.06 A
+(Protenix-2) at two seeds, pLDDT to 0.02; ligand bonds over eight seeds of the kitchen sink (which it now reaches) 0.0499
+-> 0.0495 A. `AF3_UPSW90=0` falls back to tokup90 (to 320 rows), `AF3_TOKUP90=0` as well to the GEMM and swigluK. The
+wiring here is mine around their header (their diffusion.cuh has diverged from this branch's).
+(Gate: af3-kitchen-sink moved at its one seed, pLDDT 84.43 -> 83.70, ligand 0.045 -> 0.048 - over eight seeds it is 77.31 ->
+77.52 with a per-seed spread of 67 to 82, and ligand 0.0499 -> 0.0495 A; re-recorded. ef2 and af2 unmoved.)

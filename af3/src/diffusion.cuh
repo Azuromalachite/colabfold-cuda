@@ -5,6 +5,7 @@
 #include "atom.cuh"
 #include "sharded.cuh"
 #include "tokup90.cuh"    // (Hopper: the token transition's widening and SwiGLU in one kernel)
+#include "upswiglu90.cuh" // (the H100 agent's form of the same: a 32-pair chunk a block, every length)
 
 constexpr float SIGMA_DATA = 16.f;
 
@@ -1605,6 +1606,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         // (...and where every block of it gets an SM, the widening and its SwiGLU one kernel - tokup90.cuh - writing the gated
         // activation e4m3 at x4 as the FP8 down projection below wants it)
         static const bool down8on = !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
+        static const int upsw = getenv("AF3_UPSW90") ? atoi(getenv("AF3_UPSW90")) : 1;   // (the H100 agent's upSwiglu90K first: ahead of tokup90 at every size, dev/af3.md)
+        if (upsw && !up && I == 1536 && down8on && upsw90::use(krows, C, I)) {
+          auto wUp = upsw90::packUpW8(wu, C, I);
+          upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), krows, C, I, 1.f / (16.f * wUp.second), 4.f);
+          upFused = true;
+        } else
         if (!up && I == 1536 && down8on && tokup90::use((size_t)krows)) {   // (grows is krows padded to 16: the same rows)
           tokup90::run(tn8, prows, w8.first, w8.second, reinterpret_cast<uint8_t*>(gated), (size_t)krows, 16.f, 4.f);
           upFused = true;

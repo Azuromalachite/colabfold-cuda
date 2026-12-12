@@ -14,6 +14,7 @@
 #include "atoms.cuh"
 #include "../../af3/src/multigpu.cuh"      // (several GPUs: the token attention's query rows, EF2_QLO)
 #include "../../af3/src/tokup90.cuh"       // (Hopper: the token transition's widening and SwiGLU in one kernel)
+#include "../../af3/src/upswiglu90.cuh"    // (the H100 agent's form of the same: a 32-pair chunk a block, every length)
 
 constexpr int DIFFUSION_HALF_WINDOW = 64;     // the diffusion's atom stacks are windowed (128) in both references
 
@@ -1139,7 +1140,11 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     static const int up8Min = getenv("EF2_UP8_MIN") ? atoi(getenv("EF2_UP8_MIN")) : 192;
     // (...and from 64 where tokup90's fused widening + SwiGLU takes it: 84.6 -> 82.6 ms at 128 residues, 86.7 -> 84.5 at 150)
     static const bool fuseOn = !(getenv("EF2_TOKUP90") && !atoi(getenv("EF2_TOKUP90"))) && !(getenv("EF2_DOWN8") && !atoi(getenv("EF2_DOWN8")));
-    const bool fuseUp = up8on && fuseOn && oH && C == 768 && Hd == 1536 && T >= 64 && tokup90::use((size_t)T);
+    // (EF2_UPSW90: 1, the default - the H100 agent's upSwiglu90K (neon-opt-h100 87b5514: a 32-pair chunk a block, any length),
+    // ahead of tokup90 at every length here - the sampler 82.6 / 82.2 ms at 128 residues, 96.2 / 95.5 at 261, 101.2 / 99.3 at
+    // 300, and where tokup90 does not run 112.6 -> 107.9 at 390, 120.0 -> 116.1 at 512, 182.0 -> 173.8 at 1,024; 0 for tokup90)
+    static const int upsw = getenv("EF2_UPSW90") ? atoi(getenv("EF2_UPSW90")) : 1;
+    const bool fuseUp = up8on && fuseOn && oH && C == 768 && Hd == 1536 && T >= 64 && (upsw ? upsw90::use((int)T, C, Hd) : tokup90::use((size_t)T));
     const bool up8 = up8on && oH && C == 768 && (Hd & 7) == 0 && (T >= up8Min || (fuseUp && !getenv("EF2_UP8_MIN")));
     adaLN<half>(d, a, xh, 4 * b + 2, B + "transition/adaln/",
                 o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH, up8 ? 8.f : 0.f);
@@ -1167,6 +1172,11 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
         // (...and where every block of it gets an SM - to 320 residues on a GH200 - the widening and its SwiGLU one kernel,
         // AlphaFold 3's tokup90.cuh, writing the gated activation e4m3 at x1/32 for the down projection below. EF2_TOKUP90=0
         // for the GEMM and swigluRowsHK)
+        if (fuseUp && upsw) {
+          auto wUp = upsw90::packUpW8(w1, C, Hd);
+          upsw90::run(reinterpret_cast<const uint8_t*>(xh), wUp.first, reinterpret_cast<uint8_t*>(gh), (int)T, C, Hd, 1.f / (8.f * wUp.second), 1.f / 32.f);
+          upFused = true;
+        } else
         if (fuseUp) {
           tokup90::run(reinterpret_cast<const uint8_t*>(xh), (size_t)T, w8.first, w8.second, reinterpret_cast<uint8_t*>(gh), (size_t)T, 8.f, 1.f / 32.f);
           upFused = true;

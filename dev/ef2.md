@@ -1199,3 +1199,10 @@ floor drops from 192 to 64 residues where it does. The sampler, `EF2_TOKUP90` of
 take it. 5CAJ at three seeds 0.02-0.04 A, pLDDT to 0.01. Ligand bonds over twelve seeds of 6mrr-gol-sep3 (83 tokens: the
 arm that also turns the FP8 widening on at that size) 0.0510 -> 0.0512 A, pLDDT 79.57 -> 79.56. ef2 and af3 gates unmoved;
 sm_80 and sm_75 compile.
+
+**...and the H100 agent's upSwiglu90K in its place (af3/src/upswiglu90.cuh, 87b5514): ahead of tokup90 at every length
+(2026-12-12).** The sampler, library / tokup90 / upSwiglu90K: 128 residues 84.6 / 82.6 / 82.2 ms, 195 92.5 / 90.4 / 89.3, 261
+100.2 / 96.2 / 95.5, 300 104.5 / 101.2 / 99.3, 390 112.6 / 112.0 / 107.9, 450 116.8 / 116.9 / 112.8, 512 120.0 / 119.9 /
+116.1, 700 138.4 / 138.0 / 135.4, 1,024 182.0 / 181.2 / 173.8. Default (`EF2_UPSW90=0` for tokup90). 5CAJ at three seeds
+0.02-0.04 A from the library path; ligand bonds over twelve seeds of 6mrr-gol-sep3 0.0510 -> 0.0512 A. Taken as the header
+alone, wired here (the FP8 widening's scale stays x8 on this branch; theirs is x4).

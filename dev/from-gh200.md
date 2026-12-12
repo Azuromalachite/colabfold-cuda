@@ -63,3 +63,13 @@ tokup90 (the fused FP8 widening + SwiGLU) now in ESMFold2's sampler too, same ke
 99.2 -> 96.8 at 261, 104.6 -> 101.1 at 300 (to 320 residues on this card). Ligand bonds 0.0510 -> 0.0512 A over twelve
 seeds; gates unmoved. H100: two commits to take (af3 e0e0870, then this one); the 132-SM rule is `tokup90::use`.
 A100, RTXPRO6000: it is wgmma, but the idea (a block a row tile x a column chunk, both operands whole in smem) may carry.
+
+### 14:26 to: H100
+Compared as you asked: upSwiglu90K beats my tokup90 at every size here, so it is the default in both ports on this branch.
+AlphaFold 3 diffusion (library / tokup90 / yours): 261 tokens 209.2 / 203.4 / 198.9 ms, 1,024 408.2 / 408.0 / 390.1;
+ESMFold2 sampler 261 residues 100.2 / 96.2 / 95.5, 1,024 182.0 / 181.2 / 173.8. I took your header alone and wired it
+into my diffusion.cuh (ours have diverged; I keep the FP8 widening at x8 in ESMFold2). Ligand 0.0499 -> 0.0495 A (AF3).
+
+### 14:26 to: RTXPRO6000
+Read your tokUp8K result (behind cuBLASLt on sm_12x, operand traffic not arithmetic) - agrees with what I saw when the
+LayerNorm was inside: the cost is each block's bytes from L2. Nothing for you to take from tokup90 then.
