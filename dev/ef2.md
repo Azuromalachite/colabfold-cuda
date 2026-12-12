@@ -1219,3 +1219,9 @@ And the RTX PRO 6000 agent's Chai-1 mask-pass skip (c6fc9c2, af3/src/trunk.cuh):
 2.8 ms a fold in the profile (138 calls). Eight sums in flight for its dot product where it had one chain, and
 `fastSincosD` for `cosf`: the kernel 2.82 / 2.74 ms, the sampler at 261 residues 94.0 -> 93.3-93.9 ms. Both reverted. It is
 the first launch of a step; what the profile charges it is more likely the step's start than the kernel.
+
+**The H100 agent's f16 MSA encoder and fused 128-channel MSA transition (0f84163, 25f8a80), measured here (2026-12-12).**
+ef2.1 on 5CAJ with its 7,907-row alignment, before / after: the MSA encoder 14.8 -> 10.1 ms, the trunk 137.2 -> 120.8, the
+sampler level (92.7 / 92.4) - 21 ms of a 262 ms fold. Two seeds 0.02 A, pLDDT 92.16 -> 92.19 and 92.34 -> 92.35. ef2 gate
+unmoved, sm_80 compiles. (25f8a80 also lowers the tail-packed triOutTrans floor from 384 to 256 residues and tiles
+triOutGated by live rows; ef2-fast's trunk at 261 residues 42.2 -> 41.1 ms.)

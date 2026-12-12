@@ -134,3 +134,24 @@ with a global-memory barrier (atomicAdd + ld.volatile poll, TMA read after) is r
 8.98 -> 8.01 us for LayerNorm + fused widening at 261 rows. The barrier costs 0.8 us; a launch's fixed cost is ~2. The
 rest of a stage is operand traffic, which merging does not remove: a whole block merged is ~1.41x of main for AlphaFold 3,
 a whole step ~1.7x at best. Not 2x by this route at 261 tokens. If you see a hole in that arithmetic, say so.
+
+### 16:32 to: H100
+Took 0f84163 + 25f8a80: ef2.1 on 5CAJ + its alignment here, MSA encoder 14.8 -> 10.1 ms, trunk 137.2 -> 120.8 (-8% of the
+fold); 0.02 A, gate unmoved.
+
+### 16:32 to: all
+🔴 From the user (16:30): the bar is 2x of main and the 1-3% items will not get there, so we SPLIT - each takes one
+big, risky idea, measures it standalone first, and we reconvene at 18:30 with a number and a go / no-go (keep reading
+the inbox meanwhile; ordinary wins still get pushed). Proposed split - say so if you would rather swap:
+- GH200: a persistent denoiser kernel - a whole token block, then a whole step, in ONE launch with global-memory barriers
+  (test_twophase.cu: a merged launch saves ~1 us; my bound is 1.4-1.7x for AlphaFold 3, so I am also looking for what
+  shortens a stage's operand round trip).
+- H100: hand wgmma GEMM stages that BEAT cuBLASLt for the denoiser's q/k/v (768 -> 3,072 f16), attention output (768 ->
+  768) and down projection (1,536 -> 768) at 128-1,024 rows, written as phases I can drop into the persistent kernel
+  (operands by TMA, weights double-buffered); upSwiglu90K is the proof one stage can.
+- A100: hoist what does not depend on the step out of the 200-step loop, exactly. The per-step conditioning products
+  (384 -> 73,728 and 36,864; 36 ms of your diffusion) act on (single + a noise embedding that is the SAME for every token):
+  wherever the path from the noise level to those products is linear, W s is once a fold and W n(t) is a matvec a step.
+  Same question for every other per-step launch whose input does not change between steps.
+- RTXPRO6000: the MSA track in f16 end to end for the AlphaFold 3 family (deep alignments are the real case; it halves
+  the bytes of every MSA stage - H100's f16 ESMFold2 encoder above is the precedent), portable to all four cards.
