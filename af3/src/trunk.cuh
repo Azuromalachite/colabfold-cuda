@@ -1890,6 +1890,7 @@ __global__ void addMsaColsK(float* msa, const float* x, int S, int n, int i0, in
   msa[((size_t)s * n + i0 + ii) * Cm + c] += x[t];
 }
 #include "msapwa.cuh"
+#include "msapwal.cuh"
 template <class T>
 void msaAttentionSharded(Trunk& t, const std::string& pre) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
@@ -2041,14 +2042,17 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   }
   int Sc = blocked ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * std::max(Wd, Cm)))) : S;
   T* lnBlock = lnBlocked ? scratch<T>("msaatt.ln", (size_t)Sc * n * Cm) : nullptr;
-  T* vg = scratch<T>("msaatt.vg", 2 * (size_t)Sc * n * Wd);
+  // (the whole step in one kernel - the sum taken on the normed rows, no projected values, gate or gated sums ever written -
+  // where the card and the head shape have it: msapwal.cuh)
+  const bool fusedAll = std::is_same_v<T, half> && !chaiMask && pwal::has(Cm, heads, d, n);
+  T* vg = fusedAll ? nullptr : scratch<T>("msaatt.vg", 2 * (size_t)Sc * n * Wd);
   T* v = vg;
-  T* gate = vg + (size_t)Sc * n * Wd;
+  T* gate = fusedAll ? nullptr : vg + (size_t)Sc * n * Wd;
   // (the weighted sums, their permutes and the gate in one kernel where the card has it: msapwa.cuh)
   const bool fusedSum = std::is_same_v<T, half> && pwa::has(d);
-  T* vh = fusedSum ? nullptr : scratch<T>("msaatt.vh", (size_t)Sc * ldw * Wd);
-  T* oh = fusedSum ? nullptr : scratch<T>("msaatt.oh", (size_t)Sc * n * Wd);
-  T* gated = scratch<T>("msaatt.gated", (size_t)Sc * n * Wd);
+  T* vh = fusedSum || fusedAll ? nullptr : scratch<T>("msaatt.vh", (size_t)Sc * ldw * Wd);
+  T* oh = fusedSum || fusedAll ? nullptr : scratch<T>("msaatt.oh", (size_t)Sc * n * Wd);
+  T* gated = fusedAll ? nullptr : scratch<T>("msaatt.gated", (size_t)Sc * n * Wd);
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   std::string wvg = concatColumns(pre + ".vg~stack", 1, {{pre + ".vProjection", Cm * Wd, false},
@@ -2058,6 +2062,15 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     int sc = std::min(Sc, S - s0); size_t cr = (size_t)sc * n;
     const T* lnc = lnBlocked ? lnBlock : ln + (size_t)s0 * n * Cm;
     if (lnBlocked) layerNorm2<float, T>(t.msa + (size_t)s0 * n * Cm, lnBlock, cr, Cm, pre + ".actNormScale", pre + ".actNormOffset");
+    if (fusedAll) {
+      if constexpr (std::is_same_v<T, half>) {
+        const std::string wo = pre + ".outputProjection";
+        if (lenW(wo) != (size_t)Wd * Cm) { fprintf(stderr, "%s has %zu elements, not %d x %d\n", wo.c_str(), lenW(wo), Wd, Cm); lfExit(1); }
+        const half* wvg = static_cast<const half*>(Wvg);
+        pwal::run(lnc, wT, wvg, wvg + (size_t)Cm * Wd, Wh(wo), t.msa + (size_t)s0 * n * Cm, sc, n, ldw, d);
+      }
+      continue;
+    }
     CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
        (long long)Cm * Wd, lnc, cudaType<T>(), Cm, 0, &zero, vg, cudaType<T>(), Wd, (long long)Sc * n * Wd, 2,
        CUBLAS_COMPUTE_32F, std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));

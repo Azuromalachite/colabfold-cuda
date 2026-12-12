@@ -3480,3 +3480,23 @@ The wider planes cost the fused kernels that read and write them, so everywhere 
 Chai-1's 19,064 -> 18,849. af3 gate 52 ok and served (its cases are all under 640 tokens: unmoved).
 Tried beside it and not kept: the contraction as a main block of whole 128-tiles plus two edge strips (three batched
 calls) - the strips cost ~250 us each at 1,048 where the cliff is ~300; 1,790 / 2,147 us against 1,491 / 1,856 whole.
+
+### The MSA's pair-weighted averaging on the normed rows, one kernel (msapwal.cuh; A100, 2026-12-12): Boltz-2's trunk -3.5% to 512 tokens
+
+Boltz-2 with 5CAJ's alignment (7,721 rows x 261 tokens, 8 heads of 32) spent 204 ms a fold in pwaK<32> (4.6 ms a call),
+~67 in the value|gate GEMM and ~80 in the output projection: the chain's intermediates are [rows, tokens, 256] f16, 1 GB
+each, three written and three read a block. The value projection is linear, so sum_j w[h][i][j] (ln[s][j] Wv_h) =
+(sum_j w[h][i][j] ln[s][j]) Wv_h: pwalK takes the sum on the 64-channel rows a head (operand 0.26 GB, in L2 across a row
+group's token tiles), then the value projection, the gate and the output projection on the tensor cores inside the
+block, and adds straight into the MSA. Twice the averaging's products (heads x 64 = 512 columns against 256).
+SOL a call at that shape: the averaging 5.4e11 FLOP = 1.84 ms at 293 TFLOP/s, the three projections 2.0e11 = 0.68, the
+rows and the MSA's bytes 0.93 ms at 1,387 GB/s. Measured: the averaging alone 4.28 ms (43% of the tensor rate; 16 tokens x
+2 rows x 8 heads a block, two blocks an SM - 4 rows 5.40, three blocks 5.58, 64-key chunks 4.69, 16-key 5.11), the whole
+kernel 6.35 standalone and 6.76 in the fold: 3.7x its arithmetic bound, the averaging's ldmatrix.trans/mma loop at the
+same ~half rate every such kernel here runs at.
+Boltz-2, protocol, trunk: 1,622 -> 1,563 ms at 261 tokens (fold 2,716 -> 2,660), 5,743 -> 5,722 at 522, 24,987 -> 25,361
+at 1,044 - the difference a block goes as -0.39 n + 6.7e-4 n^2, zero near 580 tokens, so the kernel runs to 512 only.
+Single-sequence folds level. pLDDT 95.14 both. Eight seeds of 5CAJ + alignment + ATP: pLDDT 95.27 -> 95.19, ATP bond rms
+0.0471 -> 0.0478 A (max 0.051 both). af3 gate 52 ok and served; sm_75 / sm_89 compile. Not for 8-wide heads (AlphaFold 3,
+Protenix-2: eight times the products); Chai-1 has the shape but zeroes values by its row mask - not wired yet.
+af3/test_msapwal.cu holds the kernel to a float64 reference (8e-5 relative, odd rows and unaligned tokens included).

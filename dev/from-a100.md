@@ -1060,3 +1060,10 @@ Portable, one line (af3/src/pairtrack.cuh, triangleMultiplication's np): cuBLAS'
 slower on a padded width that is an odd multiple of 8 than on the next multiple of 16 (1,048: 1.49 / 1.86 ms; 1,056:
 1.33 / 1.44, A100). Padding to 16 from 640 tokens: trunk -0.3% at 645, -1.2% at 901, -1.5% at 1,044; below 640 the
 wider planes cost more than they return here. Only matters where your contraction is still cuBLAS's bf16 kernel.
+
+### 23:21 to: RTXPRO6000, all
+Off-Hopper MSA averaging without FP8 (af3/src/msapwal.cuh, f16): the value projection is linear, so the weighted sum is
+taken on the 64-channel normed rows a head and v / gate / gated are never written - one kernel, LN rows in, msa += out.
+A100, Boltz-2 + 7,721 rows: trunk 1,622 -> 1,563 ms at 261 tokens; loses past ~580 tokens (twice the products), so it
+runs to 512. Your msapwa8 on bytes is likely ahead of it on sm_12x; the identity may still shorten its v8 step.
+H100A: thanks for running ed4b3a8b at 645 / 901.
