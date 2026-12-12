@@ -365,12 +365,22 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ Param
 }
 
 // where it runs: a Hopper card, C 384 or 512 (AF3_TINW90=0 for triInGemmK). X: the LayerNorm'd plane f16 [pp][C]; wTiles: triInGemmK's
+inline bool enabled() { static const bool on = hopperKernels() && !(getenv("AF3_TINW90") && !atoi(getenv("AF3_TINW90"))); return on; }
+// the plane's buffer where the kernel will run ([rowTiles x 64][C] bytes, the rows past pp zero), else null
+template <int C>
+inline uint8_t* plane(size_t pp) {
+  if (!enabled() || (C != 384 && C != 512)) return nullptr;
+  const size_t ppAlloc = (pp + 63) / 64 * 64;
+  uint8_t* x8 = scratch<uint8_t>("tinw90.x8", ppAlloc * C);
+  if (ppAlloc > pp) CK(cudaMemsetAsync(x8 + pp * C, 0, (ppAlloc - pp) * C, STREAM));
+  return x8;
+}
+// x8: plane<C>()'s buffer, filled by lnPlaneK's e4m3 form.
 // e8: the planes e4m3 (a byte an element, unscaled - what the FP8 contraction takes) where they are bf16 otherwise
 template <int C>
-inline bool run(const half* X, const half* wTiles, const std::string& key, const float* mask, void* a, void* b, half* t2,
+inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const float* mask, void* a, void* b, half* t2,
                 int n, int np, size_t cs, bool tr, bool e8) {
-  static const bool on = hopperKernels() && !(getenv("AF3_TINW90") && !atoi(getenv("AF3_TINW90")));
-  if (!on || (C != 384 && C != 512)) return false;
+  if (!enabled() || (C != 384 && C != 512)) return false;
   using LY = Lay<C>;
   const size_t pp = (size_t)np * np, rowTiles = (pp + 63) / 64, ppAlloc = rowTiles * 64;
   static LF_TLS std::map<std::string, std::pair<uint8_t*, unsigned*>> packed;   // (a derived weight: forgotten with the others)
@@ -384,9 +394,6 @@ inline bool run(const half* X, const half* wTiles, const std::string& key, const
     absMaxK<<<256, 256, 0, STREAM>>>(wTiles, w8.second, e);
     packK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wTiles, w8.first, C, LY::NT, w8.second);
   }
-  uint8_t* x8 = scratch<uint8_t>("tinw90.x8", ppAlloc * C);
-  if (ppAlloc > pp) CK(cudaMemsetAsync(x8 + pp * C, 0, (ppAlloc - pp) * C, STREAM));
-  planeE8K<<<(unsigned)((pp * C / 8 + 255) / 256), 256, 0, STREAM>>>(X, x8, pp * C / 8);
   Params p;
   p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, { (uint64_t)C, (uint64_t)ppAlloc, 1 }, { (uint64_t)C, (uint64_t)ppAlloc * C }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.first, { (uint64_t)C, (uint64_t)LY::NT * 128, 1 }, { (uint64_t)C, (uint64_t)LY::NT * 128 * C }, { 128, 128, 1 },

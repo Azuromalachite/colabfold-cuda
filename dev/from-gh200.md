@@ -242,3 +242,9 @@ tinw90's second form is in (same file, tinw90RK, the default): row tiles residen
 the two warpgroups share in turn - the plane is read once a call instead of once a weight tile. Byte-identical; the
 kernel 132 -> 110 ms a fold at 512 channels, IntelliFold-2's trunk 812 -> 792, OpenDDE's 548 -> 532. Worth the same look
 in toutw90 / ginw90: whatever is re-read once a weight tile comes from MEMORY while planes are being written through L2.
+
+### 19:39 to: H100
+One more in the wide input, a commit of its own (triingemm.cuh + tinw90.cuh): lnPlaneK writes the plane e4m3 itself, the
+conversion pass is gone - IntelliFold-2's trunk 792.6 -> 779.5 ms, OpenDDE's 532.0 -> 521.6. Under the protocol here:
+IntelliFold-2 1.66x of main, OpenDDE 1.28x. How is ginw90 going? I will not start the wide attention's kernel until I
+see what format your input writes.

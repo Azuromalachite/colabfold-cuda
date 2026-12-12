@@ -20,7 +20,8 @@
 // TR: read pair transposed (row (i, j) takes pair (j, i), for the incoming FP8/TN triangle contraction);
 // 8/16-byte vectorised loads and stores for K % 4 == 0 (C 384/512 in bf16 or float: opendde lnPlaneK<384> 9.3 -> 7.7 ms,
 // intellifold2 lnPlaneK<512> 43.7 -> 41.4 ms on 5CAJ)
-template <int C, class PT, bool TR = false>
+// E8 (C a multiple of 128): the plane written e4m3 at x16, a byte an element - tinw90's operand, with no f16 plane between
+template <int C, class PT, bool TR = false, bool E8 = false>
 __global__ void __launch_bounds__(256, 6)
 lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, const float* __restrict__ sc,
          const float* __restrict__ of) {
@@ -74,9 +75,19 @@ lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, 
         float4 sc4 = __ldg(reinterpret_cast<const float4*>(sc + ch + 4 * e));
         float4 of4 = __ldg(reinterpret_cast<const float4*>(of + ch + 4 * e));
         int b = kk * VEC + 4 * e;
+        if constexpr (E8) {
+          const __nv_fp8x2_e4m3 q0(make_float2(((v[b] - mean) * inv * sc4.x + of4.x) * 16.f, ((v[b + 1] - mean) * inv * sc4.y + of4.y) * 16.f));
+          const __nv_fp8x2_e4m3 q1(make_float2(((v[b + 2] - mean) * inv * sc4.z + of4.z) * 16.f, ((v[b + 3] - mean) * inv * sc4.w + of4.w) * 16.f));
+          reinterpret_cast<uint32_t*>(&o4)[e] = (uint32_t)(*reinterpret_cast<const uint16_t*>(&q0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&q1)) << 16);
+        } else {
         oh[2 * e]     = __floats2half2_rn((v[b] - mean) * inv * sc4.x + of4.x, (v[b + 1] - mean) * inv * sc4.y + of4.y);
         oh[2 * e + 1] = __floats2half2_rn((v[b + 2] - mean) * inv * sc4.z + of4.z, (v[b + 3] - mean) * inv * sc4.w + of4.w);
+        }
       }
+      if constexpr (E8) {
+        if constexpr (VEC == 8) *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out) + q * C + ch) = make_uint2(reinterpret_cast<uint32_t*>(&o4)[0], reinterpret_cast<uint32_t*>(&o4)[1]);
+        else *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(out) + q * C + ch) = reinterpret_cast<uint32_t*>(&o4)[0];
+      } else
       *reinterpret_cast<OutVT*>(yp + ch) = o4;
     }
     return;
@@ -345,18 +356,26 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   half* X = scratch<half>("tri.lnplane", pp * C);
   dim3 grid = rowTiles <= 65535 ? dim3(NT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * NT), 1);
   if (tr) {
-    WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
     if constexpr (C == 384 || C == 512) {
-      if (tinw90::run<C>(X, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1)) return true;
+      if (uint8_t* x8 = tinw90::plane<C>(pp)) {      // (a Hopper card: the plane e4m3 straight from the LayerNorm)
+        WITH_PAIR_T(lnPlaneK<C, PT, true, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, reinterpret_cast<half*>(x8), n, np, sc, of));
+        tinw90::run<C>(x8, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1);
+        return true;
+      }
     }
+    WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
     static LF_TLS bool attrT = false;
     if (!attrT) { smemAttr((triInGemmK<C, TA, true>), (int)smem); attrT = true; }
     triInGemmK<C, TA, true><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs);
   } else {
-    WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
     if constexpr (C == 384 || C == 512) {
-      if (tinw90::run<C>(X, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1)) return true;
+      if (uint8_t* x8 = tinw90::plane<C>(pp)) {      // (a Hopper card: the plane e4m3 straight from the LayerNorm)
+        WITH_PAIR_T(lnPlaneK<C, PT, false, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, reinterpret_cast<half*>(x8), n, np, sc, of));
+        tinw90::run<C>(x8, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1);
+        return true;
+      }
     }
+    WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((triInGemmK<C, TA, false>), (int)smem); attr = true; }
     triInGemmK<C, TA, false><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs);

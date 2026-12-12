@@ -3625,3 +3625,14 @@ byte-identical to the first form. 512 channels: the kernel 132 -> 110 ms a fold 
 - Against the bound now: memory is out of the way (38 MB of plane, the weights from L2), so the arithmetic's 0.099 ms is
   the bound again and the kernel is at 2.6x. An item of a warpgroup is ~3.0 us: 0.6 of products, ~1.15 of epilogue, the
   rest waits. Next there: the conversion pass (14 ms a fold) into lnPlaneK, and the epilogue's arithmetic.
+
+**The wide plane e4m3 straight from the LayerNorm (lnPlaneK's E8), 2026-12-12.** tinw90's operand was an f16 plane and a
+conversion pass (14 ms a fold at 512 channels, and 76 MB written and read back a call). lnPlaneK writes it e4m3 at x16
+itself where tinw90 will run. 5CAJ with its alignment, 4 passes, trunk: IntelliFold-2 792.6 -> 779.5 ms, OpenDDE 532.0 ->
+521.6, OpenDDE-v2 751.7 (784.7 before today's second form). One seed 0.01-0.03 A (the plane is now rounded once, from f32).
+Gate: opendde_v2-6mrr moved again, 1.877 -> 1.825 A at pLDDT 86.82 / 86.83 - the 6MRR case that flips with any rounding
+change - re-recorded; the rest and af2 unmoved; sm_80 compiles.
+
+**The wide models under the published protocol now** (11 passes, 5 samples, 5CAJ + alignment, the fold against main):
+IntelliFold-2 4,338.2 -> 2,611.4 ms, **1.66x** (trunk 3,527.6 -> 2,153.7, 1.64x); OpenDDE 2,669.6 -> 2,089.8, **1.28x** (trunk
+1,810.3 -> 1,427.9, 1.27x). This morning: 1.04x and 1.09x.
