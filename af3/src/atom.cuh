@@ -785,6 +785,20 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   T* xq = xqBase + r0 * C;
   T* xk = xqBase + qRows * C + r0 * C;
   T* tn = (st.noResidual ? scratch<T>("ab.tn", qRows * C) : xqBase) + r0 * C;
+  T* qgBase = scratch<T>("ab.qgkv", 2 * qRows * 2 * Wd);
+  T* qg = qgBase + r0 * 2 * Wd;
+  T* kvAtomAll = qgBase + qRows * 2 * Wd;        // (the key gather reads it by absolute row)
+  T* kvAtom = kvAtomAll + r0 * 2 * Wd;
+  bool fusedQkv = false;
+  if constexpr (std::is_same_v<T, half>) {
+    if (!st.noResidual && !bc.chained && !part && affn90::useQkvLn(C, Wd, R)) {
+      affn90::runQkvLn(act, prevY, prevGate, prevMask, qScale, qShift, kScale, kShift, xq, xk, qg, kvAtom,
+                       Wh(B + ".qProjection"), Wh(B + ".gatingQuery"), Wh(B + ".kProjection"), Wh(B + ".vProjection"),
+                       (int)R, (int)q1, ADA_RAW ? 0.1f : 1e-5f, preNormed);
+      fusedQkv = true;
+    }
+  }
+  if (!fusedQkv) {
   if (!preNormed) {
     if (bc.chained) {         // xk = adaLN_k(adaLN_q(x)): the queries normalised in f32 first
       if (C == 128) {
@@ -808,10 +822,6 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
                                                                   R, C, q1, prevY, prevGate, prevMask, s3, h3, o3, prevAtt, prevAttGate);
     }
   }
-  T* qgBase = scratch<T>("ab.qgkv", 2 * qRows * 2 * Wd);
-  T* qg = qgBase + r0 * 2 * Wd;
-  T* kvAtomAll = qgBase + qRows * 2 * Wd;        // (the key gather reads it by absolute row)
-  T* kvAtom = kvAtomAll + r0 * 2 * Wd;
   {
     std::string w = concatColumns(B + ".qgkv~stack", 1, {{pairedWeight(B + ".qProjection", B + ".gatingQuery", C, Wd), C * 2 * Wd, false},
                                                          {pairedWeight(B + ".kProjection", B + ".vProjection", C, Wd), C * 2 * Wd, false}});
@@ -821,6 +831,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
        (long long)C * 2 * Wd, xq, cudaType<T>(), C, (long long)qRows * C, &zero, qg, cudaType<T>(), 2 * Wd,
        (long long)qRows * 2 * Wd, 2, CUBLAS_COMPUTE_32F,
        std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  }
   }
   const float* qBias = W(B + ".qBias");
   if (hasW(B + ".queryLayerNormScale")) {       // rf3: normalised per atom row, the q bias inside
@@ -848,37 +859,38 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       qMask, kMask, pairLogits, gathered, sh.queries, sh.keys, heads, D, st.keyMasked, subs, outScale);
   }
   T* attention = gathered;
-  if (hasTr2) {
-    attention = scratch<T>("ab.attention", qRows * C) + r0 * C;
-    linear<T, T>(gathered, attention, R, Wd, C, B + ".Transition2");
-  }
   int I = C * 2;
   bool up; std::string w1 = upGatedTransition1(B, C, I, up);
-  // (a Hopper card: the attention's gated add, the adaptive LayerNorm, the widening, SwiGLU and the narrowing in ONE kernel -
-  // atomffn90ln.cuh, a port of the H100 agent's ESMFold2 kernel - where the block's update is deferred to the next block's
-  // normalisation, as five of an AlphaFold 3 step's six blocks have it. AF3_AFFN90=0 for the four kernels)
+  // (a Hopper card: optional Transition2 + gated add + adaptive LayerNorm + widening + SwiGLU + narrowing
+  //  + optional in-place !deferAdd epilogue in ONE kernel; AF3_AFFN90=0 for the separate kernels)
   bool fusedFfn = false;
   if constexpr (std::is_same_v<T, half>) {
     static const bool upOn = !(getenv("AF3_AFFN90_UP") && !atoi(getenv("AF3_AFFN90_UP")));
-    if (!st.noResidual && deferAdd && (!up || upOn) && !part && NS == 1 && R == q1 && affn90::useLn(C, I, R)) {
-      affn90::runLn(act, attention, zg, ffwScale, ffwShift, projected, Wh(w1), Wh(B + ".ffwTransition2"), (int)R, I, ADA_RAW ? 0.1f : 1e-5f, up);
+    if (!st.noResidual && (!up || upOn) && !part && Wd == 128 && affn90::useLn(C, I, R)) {
+      affn90::runLn(act, gathered, zg, ffwScale, ffwShift, deferAdd ? projected : nullptr,
+                    hasTr2 ? Wh(B + ".Transition2") : nullptr, Wh(w1), Wh(B + ".ffwTransition2"),
+                    tg, postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up);
       fusedFfn = true;
     }
   }
   if (!fusedFfn) {
-  if (!st.noResidual) {
-    if (ADA_RAW) gatedAddAdaLnRowsK<T, true, T><<<(unsigned)((R + 3) / 4), 128, 0, STREAM>>>(act, attention, zg, ffwScale, ffwShift,
-                                                                          tn, R, C, q1);
-    else gatedAddAdaLnRowsK<T, false, T><<<(unsigned)((R + 3) / 4), 128, 0, STREAM>>>(act, attention, zg, ffwScale, ffwShift,
-                                                                          tn, R, C, q1);
+    if (hasTr2) {
+      attention = scratch<T>("ab.attention", qRows * C) + r0 * C;
+      linear<T, T>(gathered, attention, R, Wd, C, B + ".Transition2");
+    }
+    if (!st.noResidual) {
+      if (ADA_RAW) gatedAddAdaLnRowsK<T, true, T><<<(unsigned)((R + 3) / 4), 128, 0, STREAM>>>(act, attention, zg, ffwScale, ffwShift,
+                                                                            tn, R, C, q1);
+      else gatedAddAdaLnRowsK<T, false, T><<<(unsigned)((R + 3) / 4), 128, 0, STREAM>>>(act, attention, zg, ffwScale, ffwShift,
+                                                                            tn, R, C, q1);
+    }
+    T* wide = scratch<T>("ab.wide", qRows * (up ? 3 : 2) * I) + r0 * (up ? 3 : 2) * I;
+    T* gated = scratch<T>("ab.gated", qRows * I) + r0 * I;
+    linear<T, T>(tn, wide, R, C, up ? 3 * I : 2 * I, w1);
+    swiglu<T>(wide, gated, R, I, up);
+    linear<T, T>(gated, projected, R, I, C, B + ".ffwTransition2");
   }
-  T* wide = scratch<T>("ab.wide", qRows * (up ? 3 : 2) * I) + r0 * (up ? 3 : 2) * I;
-  T* gated = scratch<T>("ab.gated", qRows * I) + r0 * I;
-  linear<T, T>(tn, wide, R, C, up ? 3 * I : 2 * I, w1);
-  swiglu<T>(wide, gated, R, I, up);
-  linear<T, T>(gated, projected, R, I, C, B + ".ffwTransition2");
-  }
-  if (!deferAdd) {
+  if (!deferAdd && !fusedFfn) {
     if (st.noResidual) addSigmoidGated<T>(act, attention, zg, R * C, q1 * C, postMask, C, projected, tg);
     else addSigmoidGated<T>(act, projected, tg, R * C, q1 * C, postMask, C);
   }
