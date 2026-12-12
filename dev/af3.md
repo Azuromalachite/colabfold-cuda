@@ -3430,3 +3430,28 @@ ceiling of this approach at this size, and it is not 2x: the step is ~170 stages
 cannot be shorter than a round trip of its operands between the SMs.
 - A hazard to carry if it is built: every block must be resident at once (grid <= SMs x blocks an SM), or the residents
   spin on a barrier the others can never reach.
+
+**The first production piece of it, built and NOT kept: the adaptive LayerNorm as a phase of upSwiglu90K (2026-12-12).**
+The normalisation written into the widening kernel as phase A (three warps a row, the kernel's blocks sharing the rows), a
+64-bit counter a grid as the barrier, the grid held to `cudaOccupancyMaxActiveBlocksPerMultiprocessor x SMs` so every block
+is seated. Byte-identical folds (AlphaFold 3 and Protenix-2, 0.00 A), and SLOWER: AlphaFold 3's diffusion 197.6 -> 204.9 ms
+at 261 tokens and 241.7 -> 254.8 at 512; with the weight loads issued before phase A instead of behind the barrier, 203.8
+and 254.0. Reverted. What differs from the standalone test that won (8.98 -> 8.01 us): that had ONE 384-thread block an SM;
+upSwiglu90K seats four 128-thread blocks an SM (240 at 261 rows), and a block spinning on the barrier takes issue slots
+from the three beside it that are still in phase A. So a barrier kernel wants one block an SM, which is the shape of the
+reference below and not of this kernel.
+
+**The megakernel the user pointed to (github.com/mirditalab/colabfold-cuda-kernels, MIT, read 2026-12-12).** Its
+diffusion sampler is every step and every sample of a fold in ONE cooperative launch (`cudaLaunchCooperativeKernel`, the
+grid = occupancy x SMs, 128 threads a block). What it does that this port's launch chain does not:
+- **The barrier is `cg::this_grid().sync()`** between phases, and the cooperative launch is the residency guarantee I was
+  building by hand.
+- **A phase holds everything independent**, dealt round-robin over the grid (`Deal`: item i to block (start + i) mod
+  grid): the single conditioning beside the atom encoder, the pair-logit GEMM beside a LayerNorm, and for blocks whose
+  transition reads the block's input the q/k/v AND widening GEMMs in one phase, the down projection beside the attention.
+- **One generic GEMM engine** for every product (bf16 operands, 128 x 128 / 128 x 96 / 96 x 96 / 64 x 64 tiles chosen by
+  whole rounds over the grid, row gathers and SwiGLU / f32 epilogues inside), k streamed 32 a stage.
+- An AlphaFold 3 token block is still seven phases there (adaLN | q/k/v | attention | out | adaLN | widening | down).
+- No timings are in the repository. Mine for the mechanism: a barrier 0.8 us, a product phase ~3.5 us, a LayerNorm phase
+  1.2: ~25 us a token block against today's ~30 by that arithmetic. Whether the whole sampler does better than that on
+  this card needs it RUN here, not estimated.
