@@ -830,6 +830,7 @@ template <class T> T* wpool(size_t n) {
 #endif
 #include "../../ef2/src/pair90.cuh"
 #include "gin256.cuh"      // (Hopper: the grid attention's input projection at 256 channels)
+#include "ginw90.cuh"      // (Hopper: the grid attention's input projection at 384 / 512 channels)
 inline uint8_t* tri90_wpool8(size_t n) { return wpool<uint8_t>(n); }
 
 // ---------------------------------------------------------------- the triangle multiplication in blocks
@@ -2015,16 +2016,20 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const bool streamNorm = shortPair(pairs, C);
   // (a Hopper card at 256 channels: gin256.cuh makes the bias and each chunk's q, k, v and gate from the pair itself - no normed
   // copy, no bias layout pass, no transposed gather, no GEMM)
-  bool g256 = false;
+  bool g256 = false, gw90 = false;
   // (...short of room too: it needs no normed copy at all and already takes its rows a chunk, so the chunked LayerNorm and
   // GEMM the short-of-room path ran instead - and the f16 keys and queries flash90 then had to take - were the whole of
   // Protenix-2's fall from 1.52x of main at 2,048 tokens to 1.31x at 3,072 on a GH200. AF3_G256_STREAM=0 for that path)
   static const bool g256Stream = !(getenv("AF3_G256_STREAM") && !atoi(getenv("AF3_G256_STREAM")));
-  if constexpr (std::is_same_v<T, half>) g256 = C == tri90::CZ && (!streamNorm || g256Stream) && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
-  T* norm = streamNorm || g256 ? nullptr : scratch<T>("grid.norm", pairs * C);
-  float* raw = g256 ? nullptr : scratch<float>("grid.rawbias", pairs * heads);
+  if constexpr (std::is_same_v<T, half>) {
+    g256 = C == tri90::CZ && (!streamNorm || g256Stream) && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
+    gw90 = !g256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && ginw90::use(C, 4 * Wd, pairs, heads);
+  }
+  const bool gFused = g256 || gw90;
+  T* norm = streamNorm || gFused ? nullptr : scratch<T>("grid.norm", pairs * C);
+  float* raw = gFused ? nullptr : scratch<float>("grid.rawbias", pairs * heads);
   bool headMajor = false, normTransposed = false;
-  if (g256) {
+  if (gFused) {
   } else if (!streamNorm) {
     if constexpr (std::is_same_v<T, half>) {
       normTransposed = tr;
@@ -2048,7 +2053,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   int stride = (n + 7) / 8 * 8;
   constexpr bool fast = std::is_same_v<T, half>;
   T* bias = scratch<T>("grid.bias", (size_t)heads * n * stride);
-  if (g256) {}
+  if (gFused) {}
   else if (headMajor)
     biasLayoutHeadMajorK<T><<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(
       raw, bias, n, stride, heads, tr && swapBias, fast ? LOG2E : 1.f);
@@ -2070,8 +2075,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);            // (multi-GPU: this rank's rows or columns)
   for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
     size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
-    const T* act = streamNorm || g256 ? nullptr : norm + r0 * n * C;
-    if (streamNorm && !g256) {
+    const T* act = streamNorm || gFused ? nullptr : norm + r0 * n * C;
+    if (streamNorm && !gFused) {
       T* g = scratch<T>("grid.act", prs * C);
       // (a bf16 pair's rows, or the column direction's gathered in the pair's own element - 2 bytes or 4 - and
       // normed by the kernel that reads that element)
@@ -2089,7 +2094,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       act = g;
     }
     T* qkvgOut = scratch<T>("grid.qkvg", (prs + 128) * 4 * Wd);   // padding: the last query block
-    if (tr && !streamNorm && !normTransposed && !g256) {
+    if (tr && !streamNorm && !normTransposed && !gFused) {
       // (read transposed in place by a strided-batched GEMM instead: 41.6 against 35 ms for the gather and
       // one GEMM, Chai-1 at 255 tokens - not taken)
       T* g = scratch<T>("grid.act", prs * C);
@@ -2099,18 +2104,27 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     }
     bool made = false, g256K8 = false;
     if constexpr (std::is_same_v<T, half>) {
-      if (g256) {                // (the first chunk's launch makes every pair's bias; the window is the chunk's rows)
+      if (gFused) {                // (the first chunk's launch makes every pair's bias; the window is the chunk's rows)
         static const bool g256Q8On = !(getenv("AF3_G256_Q8") && !atoi(getenv("AF3_G256_Q8")));
-        g256K8 = g256Q8On && (D == 32 || D == 64) && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
+        static const bool gw90Q8On = !(getenv("AF3_GINW90_Q8") && !atoi(getenv("AF3_GINW90_Q8")));
+        const bool q8On = g256 ? g256Q8On : gw90Q8On;
+        g256K8 = q8On && (D == 32 || D == 64) && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
         fl90::GATE_OUT = fl90::GateOut{};
         if (g256K8) { fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true; }
         const bool first = r0 == 0;
         const std::string bp = pre + ".pairBiasProjection";
-        const std::string wbn = heads == 16 ? bp : concatColumns(bp + "~pad16", C, {{bp, heads, false}, {"", 16 - heads, false}});
-        made = tri90::gridIn256(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), 4 * Wd, gateBias, qkvgOut, n,
-                                first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(wbn), first ? bias : nullptr, heads, stride,
-                                tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f);
-        if (!made) { fprintf(stderr, "grid attention: gin256 refused a chunk it had taken\n"); lfExit(1); }
+        if (g256) {
+          const std::string wbn = heads == 16 ? bp : concatColumns(bp + "~pad16", C, {{bp, heads, false}, {"", 16 - heads, false}});
+          made = tri90::gridIn256(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), 4 * Wd, gateBias, qkvgOut, n,
+                                  first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(wbn), first ? bias : nullptr, heads, stride,
+                                  tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f);
+          if (!made) { fprintf(stderr, "grid attention: gin256 refused a chunk it had taken\n"); lfExit(1); }
+        } else {
+          made = ginw90::run(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), C, 4 * Wd, gateBias, qkvgOut, n,
+                             first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(bp), first ? bias : nullptr, heads, stride,
+                             tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f);
+          if (!made) { fprintf(stderr, "grid attention: ginw90 refused a chunk it had taken\n"); lfExit(1); }
+        }
       }
     }
     auto endG256K8 = [&]() {
