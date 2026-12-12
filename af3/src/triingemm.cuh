@@ -14,6 +14,7 @@
 // ch, 2ch + 1 b's (the [projection | gate] matrix's interleave, as triIn256K reads it).
 #pragma once
 #include "fused256.cuh"
+#include "tinw90.cuh"       // (Hopper: the wide pair's input on wgmma - a weight tile resident a block)
 
 // LN of the padded plane's rows into f16 (a padding row is LN(0) = the offset, as triIn256K computes it);
 // TR: read pair transposed (row (i, j) takes pair (j, i), for the incoming FP8/TN triangle contraction);
@@ -345,11 +346,17 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   dim3 grid = rowTiles <= 65535 ? dim3(NT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * NT), 1);
   if (tr) {
     WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
+    if constexpr (sizeof(TA) == 2 && (C == 384 || C == 512)) {
+      if (tinw90::run<C>(X, Wg, pre, mask, reinterpret_cast<__nv_bfloat16*>(a), reinterpret_cast<__nv_bfloat16*>(b), t2, n, np, cs, true)) return true;
+    }
     static LF_TLS bool attrT = false;
     if (!attrT) { smemAttr((triInGemmK<C, TA, true>), (int)smem); attrT = true; }
     triInGemmK<C, TA, true><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs);
   } else {
     WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
+    if constexpr (sizeof(TA) == 2 && (C == 384 || C == 512)) {
+      if (tinw90::run<C>(X, Wg, pre, mask, reinterpret_cast<__nv_bfloat16*>(a), reinterpret_cast<__nv_bfloat16*>(b), t2, n, np, cs, false)) return true;
+    }
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((triInGemmK<C, TA, false>), (int)smem); attr = true; }
     triInGemmK<C, TA, false><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs);

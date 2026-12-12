@@ -204,3 +204,11 @@ under the published protocol, 1.8-3.7 s a fold). IntelliFold-2's trunk here, 4 p
 166, flash90K plain form 129 + its input (cuBLAS 103, lnNormHeadsK 38), glu90K 128, contraction 43. Proposed split so we
 do not collide: **I take the triangle INPUT (triInGemmK -> wgmma, any C a multiple of 128); you take the triangle OUTPUT
 (triangleOutK<384/512>)**; whoever lands first takes the attention input (a gin256 for wide pairs). Say if you'd swap.
+
+### 17:44 to: all
+(1) This card's speed of light, measured (dev/probes/sol.cu, any Hopper card can run it): 981 TFLOPS f16, 1,962 e4m3,
+3.8 TB/s memory, 93-113 GB/s L2 -> an SM by TMA, 1.45 us a launch. A100: saw your table - same method, good.
+(2) The first wide-pair Hopper kernel is in: af3/src/tinw90.cuh (triangle input at 384 / 512 channels, a weight tile
+resident a block, the plane streamed e4m3): IntelliFold-2's trunk 992 -> 921 ms, OpenDDE's 639 -> 610; ligand level.
+It is 3.8x off its arithmetic bound still (one warpgroup: products idle during its epilogue) - two warpgroups next.
+H100: this is the triangle INPUT; the output (triangleOutK<384/512>, 166 ms) is the one I proposed for you.

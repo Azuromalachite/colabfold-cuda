@@ -1,0 +1,218 @@
+// tinw90.cuh - the WIDE pair's triangle-multiplication input on Hopper (sm_90a): triInGemmK's contract (triingemm.cuh) at 384 and
+// 512 channels on wgmma. The LayerNorm'd padded plane X [pp][C] comes e4m3 at x16, the weights e4m3 in triInGemmK's tiles laid
+// [NT][128 (n)][C (k)]. A block holds ONE weight tile for its whole life (C x 128 bytes: 64 KB at 512 channels) and streams
+// 64-row tiles of the plane past it through a three-stage ring (C x 64 bytes a stage) - so a (row tile, weight tile) item costs
+// one 32 KB load and C / 32 m64n128k32 products, where triInGemmK stages a 128 x 128 f16 tile of BOTH operands an item. A thread's
+// accumulators hold a projection column and its gate (columns c and c + 32), so a = proj sigmoid(gate) mask is formed in
+// registers, staged channel-major and stored 16 bytes a piece; the gating linear's tiles are stored f16 where they lie.
+#pragma once
+#include "gin90.cuh"
+#include <cuda_fp8.h>
+
+namespace tinw90 {
+constexpr int ST = 3, NTHR = 128;
+template <int C> struct Lay {
+  static constexpr int STG = C * 64, W_B = C * 128, OUT_B = 2 * 32 * 64 * 2;          // a stage, the weight tile, a's and b's staging
+  static constexpr int W_O = ST * STG, OUT_O = W_O + W_B, BAR_O = OUT_O + OUT_B, SMEM = BAR_O + 64 + 1024;
+  static constexpr int NAB = C / 32, NT = NAB + C / 128;
+};
+static_assert(Lay<512>::SMEM <= 232448 && Lay<384>::SMEM <= 232448, "tinw90 shared memory");
+
+struct Params {
+  CUtensorMap mx;            // X e4m3 [ppAlloc][C]: dims {C, ppAlloc, 1}, box {128, 64, 1}, 128B swizzle
+  CUtensorMap mw;            // the weight tiles e4m3 [NT x 128 (n)][C (k)]: dims {C, NT x 128, 1}, box {128, 128, 1}, 128B swizzle
+  const float* mask;         // [n][n] or null
+  __nv_bfloat16* a; __nv_bfloat16* b; half* t2;
+  int n, np; long long pp, cs; int rowTiles; bool T;
+  const unsigned* mxBits;    // the weight tiles' largest magnitude (a positive float's bits): the e4m3 scale is made from it
+};
+
+// f16 [pp][C] -> e4m3 at x16 (the LayerNorm'd plane; the rows past pp zero)
+__global__ void planeE8K(const half* __restrict__ x, uint8_t* __restrict__ out, size_t e8) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= e8) return;
+  const uint4 v = __ldg(reinterpret_cast<const uint4*>(x) + i);
+  const half2* h = reinterpret_cast<const half2*>(&v);
+  uint32_t w[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) { const float2 f = __half22float2(h[k]); const __nv_fp8x2_e4m3 q(make_float2(f.x * 16.f, f.y * 16.f)); w[k] = *reinterpret_cast<const uint16_t*>(&q); }
+  reinterpret_cast<uint2*>(out)[i] = make_uint2(w[0] | (w[1] << 16), w[2] | (w[3] << 16));
+}
+// the largest power of two that keeps the weights inside e4m3 (448), from their largest magnitude
+__device__ __forceinline__ float scaleOf(const unsigned* mxBits) {
+  const float mx = __uint_as_float(__ldg(mxBits));
+  return mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+}
+__global__ void absMaxK(const half* __restrict__ w, unsigned* __restrict__ mxBits, size_t e) {
+  float m = 0.f;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < e; i += (size_t)gridDim.x * blockDim.x) m = fmaxf(m, fabsf(__half2float(w[i])));
+  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
+  if ((threadIdx.x & 31) == 0) atomicMax(mxBits, __float_as_uint(m));
+}
+// triInGemmK's f16 tiles [NT][C (k)][128 (n)] -> e4m3 [NT][128 (n)][C (k)] at that scale
+__global__ void packK(const half* __restrict__ w, uint8_t* __restrict__ out, int C, int NT, const unsigned* __restrict__ mxBits) {
+  const float scale = scaleOf(mxBits);
+  const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= (size_t)NT * 128 * C) return;
+  const int k = (int)(e % C); const size_t r = e / C; const int nn = (int)(r % 128), t = (int)(r / 128);
+  const __nv_fp8_e4m3 v(__half2float(w[((size_t)t * C + k) * 128 + nn]) * scale);
+  out[e] = *reinterpret_cast<const uint8_t*>(&v);
+}
+
+#if LF_GIN90
+template <int... Ks> __device__ __forceinline__ void slab(float (&acc)[64], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
+  (tr90::mmaSS8<Ks * 32>(acc, alo, ahi, blo, bhi), ...);
+}
+template <int C, int S> __device__ __forceinline__ void slabs(float (&acc)[64], uint32_t aU, uint32_t wU) {
+  if constexpr (S < C / 128) {
+    const uint64_t da = tr90::desc(aU + S * 8192), db = tr90::desc(wU + S * 16384);
+    slab<0, 1, 2, 3>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
+    slabs<C, S + 1>(acc, aU, wU);
+  }
+}
+__device__ __forceinline__ uint32_t packB2(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
+#endif
+
+template <int C>
+__global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Params p) {
+#if LF_GIN90
+  using namespace tr90;
+  using LY = Lay<C>;
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
+  uint8_t* sW = smem + LY::W_O;
+  uint16_t* sOa = reinterpret_cast<uint16_t*>(smem + LY::OUT_O);       // [32 channels][64 rows] bf16
+  uint16_t* sOb = sOa + 32 * 64;
+  uint64_t* full = reinterpret_cast<uint64_t*>(smem + LY::BAR_O);
+  uint64_t* wBar = full + ST;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, q4 = lane & 3;
+  const int G = (int)gridDim.x / LY::NT, t = (int)blockIdx.x % LY::NT, grp = (int)blockIdx.x / LY::NT;
+  const int nIt = (p.rowTiles - grp + G - 1) / G;
+  const float inv = 1.f / (16.f * scaleOf(p.mxBits));
+  if (tid == 0) {
+    for (int s = 0; s < ST; ++s) barInit(full + s, 1);
+    barInit(wBar, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  auto issue = [&](int it) {             // row tile `it` of this block's into stage it % ST
+    const int st = it % ST;
+    barExpect(full + st, LY::STG);
+#pragma unroll
+    for (int s = 0; s < C / 128; ++s) tma3(su(smem) + st * LY::STG + s * 8192, &p.mx, full + st, 128 * s, (grp + it * G) * 64);
+  };
+  if (tid == 0) {
+    barExpect(wBar, LY::W_B);
+#pragma unroll
+    for (int s = 0; s < C / 128; ++s) tma3(su(sW) + s * 16384, &p.mw, wBar, 128 * s, t * 128);
+    for (int it = 0; it < ST && it < nIt; ++it) issue(it);
+  }
+  barWait(wBar, 0);
+  const uint32_t wU = su(sW);
+  const bool gateTile = t >= LY::NAB;
+  for (int it = 0; it < nIt; ++it) {
+    const int st = it % ST;
+    const long long row0 = (long long)(grp + it * G) * 64;
+    // this thread's two rows: the mask (a and b tiles), read under the stage's wait
+    const long long qa = row0 + 16 * warp + g, qb = qa + 8;
+    float m0 = 0.f, m1 = 0.f;
+    if (!gateTile) {
+      if (qa < p.pp) { const unsigned u = (unsigned)qa, i = u / (unsigned)p.np, j = u - i * (unsigned)p.np;
+        if (i < (unsigned)p.n && j < (unsigned)p.n) m0 = p.mask ? __ldg(p.mask + (p.T ? ((size_t)j * p.n + i) : ((size_t)i * p.n + j))) : 1.f; }
+      if (qb < p.pp) { const unsigned u = (unsigned)qb, i = u / (unsigned)p.np, j = u - i * (unsigned)p.np;
+        if (i < (unsigned)p.n && j < (unsigned)p.n) m1 = p.mask ? __ldg(p.mask + (p.T ? ((size_t)j * p.n + i) : ((size_t)i * p.n + j))) : 1.f; }
+    }
+    barWait(full + st, (it / ST) & 1);
+    float acc[64];
+#pragma unroll
+    for (int i = 0; i < 64; ++i) { acc[i] = 0.f; }
+    fenceF(acc);
+    wgFence();
+    slabs<C, 0>(acc, su(smem) + st * LY::STG, wU);
+    wgCommit();
+    wgWait0();
+    fenceF(acc);
+    __syncthreads();                     // the stage is read: the next tile for it may be issued
+    if (tid == 0 && it + ST < nIt) issue(it + ST);
+    if (!gateTile) {
+      // columns 8 j + 2 q4 (+1): j 0..3 the projection's (a, b of channel 4 j + q4), j + 4 their gates; j 8..11 / 12..15 the next sixteen
+      const int r0 = 16 * warp + g;
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int jj = h * 8 + j, ch = h * 16 + j * 4 + q4;
+          const float ga0 = sigmH(acc[4 * (jj + 4)] * inv), gb0 = sigmH(acc[4 * (jj + 4) + 1] * inv);
+          const float ga1 = sigmH(acc[4 * (jj + 4) + 2] * inv), gb1 = sigmH(acc[4 * (jj + 4) + 3] * inv);
+          const uint32_t x0 = packB2(acc[4 * jj] * inv * ga0 * m0, acc[4 * jj + 1] * inv * gb0 * m0);
+          const uint32_t x1 = packB2(acc[4 * jj + 2] * inv * ga1 * m1, acc[4 * jj + 3] * inv * gb1 * m1);
+          sOa[ch * 64 + r0] = (uint16_t)x0; sOb[ch * 64 + r0] = (uint16_t)(x0 >> 16);
+          sOa[ch * 64 + r0 + 8] = (uint16_t)x1; sOb[ch * 64 + r0 + 8] = (uint16_t)(x1 >> 16);
+        }
+      }
+      __syncthreads();
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int idx = tid + 128 * i, ch = idx >> 3, piece = idx & 7;
+        const long long qq = row0 + piece * 8;
+        if (qq < p.cs) {
+          const size_t at = (size_t)(t * 32 + ch) * (size_t)p.cs + (size_t)qq;
+          *reinterpret_cast<uint4*>(p.a + at) = *reinterpret_cast<const uint4*>(sOa + ch * 64 + piece * 8);
+          *reinterpret_cast<uint4*>(p.b + at) = *reinterpret_cast<const uint4*>(sOb + ch * 64 + piece * 8);
+        }
+      }
+      __syncthreads();
+    } else {
+      const int c0 = (t - LY::NAB) * 128 + 2 * q4;
+      auto rowOf = [&](long long qq) -> size_t {
+        if (!p.T) return (size_t)qq;
+        const unsigned u = (unsigned)qq, iq = u / (unsigned)p.np;
+        return (size_t)(u - iq * (unsigned)p.np) * (unsigned)p.np + iq;
+      };
+      const size_t ra = rowOf(qa), rb = rowOf(qb);
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        if (qa < p.pp) *reinterpret_cast<half2*>(p.t2 + ra * C + c0 + j * 8) = __floats2half2_rn(acc[4 * j] * inv, acc[4 * j + 1] * inv);
+        if (qb < p.pp) *reinterpret_cast<half2*>(p.t2 + rb * C + c0 + j * 8) = __floats2half2_rn(acc[4 * j + 2] * inv, acc[4 * j + 3] * inv);
+      }
+    }
+  }
+#endif
+}
+
+// where it runs: a Hopper card, C 384 or 512 (AF3_TINW90=0 for triInGemmK). X: the LayerNorm'd plane f16 [pp][C]; wTiles: triInGemmK's
+template <int C>
+inline bool run(const half* X, const half* wTiles, const std::string& key, const float* mask, __nv_bfloat16* a, __nv_bfloat16* b, half* t2,
+                int n, int np, size_t cs, bool tr) {
+  static const bool on = hopperKernels() && !(getenv("AF3_TINW90") && !atoi(getenv("AF3_TINW90")));
+  if (!on || (C != 384 && C != 512)) return false;
+  using LY = Lay<C>;
+  const size_t pp = (size_t)np * np, rowTiles = (pp + 63) / 64, ppAlloc = rowTiles * 64;
+  static LF_TLS std::map<std::string, std::pair<uint8_t*, unsigned*>> packed;   // (a derived weight: forgotten with the others)
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : packed) { CK(cudaFreeAsync(v.first, STREAM)); CK(cudaFreeAsync(v.second, STREAM)); } packed.clear(); }); hooked = true; }
+  auto& w8 = packed[key];
+  if (!w8.first) {
+    const size_t e = (size_t)LY::NT * 128 * C;
+    w8.first = poolAllocT<uint8_t>(e); w8.second = poolAllocT<unsigned>(16);
+    CK(cudaMemsetAsync(w8.second, 0, 64, STREAM));
+    absMaxK<<<256, 256, 0, STREAM>>>(wTiles, w8.second, e);
+    packK<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wTiles, w8.first, C, LY::NT, w8.second);
+  }
+  uint8_t* x8 = scratch<uint8_t>("tinw90.x8", ppAlloc * C);
+  if (ppAlloc > pp) CK(cudaMemsetAsync(x8 + pp * C, 0, (ppAlloc - pp) * C, STREAM));
+  planeE8K<<<(unsigned)((pp * C / 8 + 255) / 256), 256, 0, STREAM>>>(X, x8, pp * C / 8);
+  Params p;
+  p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, { (uint64_t)C, (uint64_t)ppAlloc, 1 }, { (uint64_t)C, (uint64_t)ppAlloc * C }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.first, { (uint64_t)C, (uint64_t)LY::NT * 128, 1 }, { (uint64_t)C, (uint64_t)LY::NT * 128 * C }, { 128, 128, 1 },
+                    CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mask = mask; p.a = a; p.b = b; p.t2 = t2; p.n = n; p.np = np; p.pp = (long long)pp; p.cs = (long long)cs; p.rowTiles = (int)rowTiles;
+  p.mxBits = w8.second; p.T = tr;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  const int G = std::max(1, sms / LY::NT);
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttrNamed((tinw90K<C>), (size_t)LY::SMEM, "tinw90::tinw90K"); attr = true; }
+  tinw90K<C><<<(unsigned)(G * LY::NT), NTHR, LY::SMEM, STREAM>>>(p);
+  return true;
+}
+}  // namespace tinw90

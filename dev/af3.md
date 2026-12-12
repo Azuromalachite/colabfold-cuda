@@ -3538,3 +3538,32 @@ main had `triInGemmK<512, bf16>` at 223.5, for an FP8 contraction 15 ms shorter.
 contraction at C > 256 (`AF3_WIDE_FP8=1` for the FP8 form), 5CAJ with its alignment, 4 passes, trunk: IntelliFold-2 1,016.4
 -> 991.5 ms, OpenDDE-v2 978.9 -> 961.4, OpenDDE 649.5 -> 641.4; Protenix-2 (256) untouched. The more exact path, so nothing
 to audit; af3 and af2 gates unmoved. This is the small part: those trunks still run none of the Hopper pair kernels.
+
+## This card's speed of light, measured (dev/probes/sol.cu, GH200, 2026-12-12)
+
+The user's suggestion: bound each kernel by the hardware and look at the distance. The bounds, measured here:
+
+| what | measured |
+|---|---|
+| tensor cores, f16 (wgmma m64n128k16, operands resident) | 490 T MAC/s = 981 TFLOPS (929 with one warpgroup an SM) |
+| tensor cores, e4m3 (m64n128k32) | 981 T MAC/s = 1,962 TFLOPS (1,859 with one warpgroup an SM) |
+| global memory | read 3.8 TB/s, write 3.65 TB/s |
+| L2 -> shared memory by TMA | 93-113 GB/s an SM, 12.3 TB/s over 132 SMs |
+| a launch (an empty kernel after another) | 1.45 us |
+
+A kernel's bound is the larger of (its MACs / the tensor rate) and (its bytes / the rate of where they come from or go).
+
+## The wide pair's triangle input on wgmma: tinw90K (af3/src/tinw90.cuh, 2026-12-12)
+
+The first Hopper pair kernel for 384 and 512 channels (OpenDDE, OpenDDE-v2, IntelliFold-2). triInGemmK stages a 128 x 128
+f16 tile of BOTH operands for every (row tile, weight tile); tinw90K keeps ONE e4m3 weight tile (C x 128 bytes) in a block
+for its whole life and streams 64-row tiles of the LayerNorm'd plane (e4m3 at x16) past it through a three-stage TMA ring,
+C / 32 `m64n128k32` products an item, a = proj sigmoid(gate) mask formed in registers and stored bf16 channel-major.
+5CAJ with its alignment, 4 passes, old / new: IntelliFold-2's trunk 991.9 -> 920.8 ms (the kernel 223.5 -> 161.2 ms plus a
+14.3 ms conversion pass still to fold into lnPlaneK), OpenDDE's 638.7 -> 610.0. Two seeds 0.02-0.04 A, pLDDT within 0.04;
+ligand bonds over eight seeds of 5CAJ + its alignment + ATP: OpenDDE 0.0490 -> 0.0502 A at pLDDT 94.30 / 94.36,
+IntelliFold-2 0.0505 -> 0.0497 at 93.52 / 93.48. af3 and af2 gates unmoved; sm_80 and sm_75 compile. `AF3_TINW90=0`.
+- **Against the bound** (512 channels, 272 x 272 plane): 9.7e10 MAC a call = 0.099 ms at the e4m3 rate; bytes ~0.76 GB into
+  the SMs (0.062 ms) and 0.23 GB written (0.062). Measured 0.38 ms a call: 3.8x the arithmetic's bound. An item is 1.97 us
+  on its block where its products are 0.56: the one warpgroup does its epilogue (32 sigmoids a thread, the staging, two
+  block barriers) with the tensor pipe idle. Next: two warpgroups a block, one in its products while the other stores.
