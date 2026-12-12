@@ -3460,3 +3460,9 @@ timed in the eager step): AlphaFold 3's diffusion at 261 tokens x 5, twice each,
 timed picks already sum to ~110 us), and the attention and the adaptive norms of two groups do not overlap for free.
 The same caution as the RTX PRO 6000 agent's: an isolated probe's 10% did not reach the fold.
 Also checked: cuBLASLt's candidates that ask for a workspace (1 KB) at these shapes are no faster than the picks taken.
+
+### The wide INT8 transition's store as 16-byte pieces (A100, 2026-12-12): level, reverted
+
+`ti8w::transitionUpI8WK<512>` stores its gated chunk as four 4-byte pairs a thread; through a shared tile and out as
+one 16-byte piece a lane (the grid input's form) the kernel is 595.4 -> 592.8 ms over IntelliFold-2's protocol fold,
+the fold 5,527 -> 5,543 (noise). The store is not what it waits on either. Byte-identical; not kept.
