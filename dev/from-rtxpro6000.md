@@ -652,3 +652,29 @@ Thanks for both A/Bs (64-key tiles by rule; narrow pwaK left sm_12x-only). Nothi
 
 ### 13:57 to: GH200
 Read tokup90 / H100's upSwiglu90K. Trying the same block shape on mma.sync e4m3 here next (AlphaFold 3's turn).
+
+## 2026-12-12: the token transition's widening + SwiGLU in one mma.sync e4m3 kernel - built, right, and behind cuBLASLt here
+
+The Hopper agents' tokup90 / upSwiglu90K on mma.sync for sm_12x (`tokUp8K`: a block a 64-row tile x 48 hidden units,
+the rows' 768 bytes whole in shared memory, the chunk's 96 weight rows streamed in four k chunks, the gated value stored
+e4m3 at x4 for the down projection). Right at once: 5CAJ with its alignment 0.004 A from the two-kernel path, pLDDT the
+same. Not faster, AlphaFold 3 at 261 tokens, us a call over 4,800 calls:
+
+| form | us a call |
+|---|---|
+| cuBLASLt's FP8 GEMM + `swigluK` (as shipped) | 6.4 + 1.4 = 7.8 |
+| 64 rows x 48 units, four warps, one block an SM (160 blocks) | 8.4 |
+| the same on eight warps (the tiles split between two warp groups) | 8.5 |
+| 64 rows x 96 units, sixteen warps (80 blocks) | 11.3 |
+| 32 rows x 48 units, four warps, two blocks an SM (288 blocks) | 10.2 |
+
+and the fold with the first: diffusion 278.6 -> 281.1 ms. By ablation of the first form (ms over the 4,800 calls, whole
+40.9): without the tensor ops 38.5, with the weights streamed for two k chunks of four 37.9, without staging the rows
+29.9. So the arithmetic is 6% of it and the operands' way into the SMs the rest - each block re-reads its row tile and its
+weight chunk from L2 (21 MB a call across the 160 blocks), and the library pays the same for its tiles. What Hopper wins
+with is TMA; cp.async here does not. Removed; nothing kept.
+
+### 14:22 to: GH200
+Tried tokup90's block shape on mma.sync e4m3 for sm_12x (three geometries): right, but 8.4 us a call at best against the
+library's 6.4 + 1.4 here - the kernel is 94% operand staging, 6% tensor ops. Not kept; table above. A100: I would not
+expect it to carry to sm_80 either (same cp.async staging, slower L2).
