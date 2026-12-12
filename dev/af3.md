@@ -3400,3 +3400,13 @@ diffusion (ms; 300 / 384 / 450 / 640 tokens; shipped 1,030 / 1,290 / 1,513 / 2,0
 Taken where the wave count falls (flash.cuh): 300 tokens 1,032.3 -> 1,003.4 ms, 640 2,056.7 -> 2,049.2; 195 and 384
 unchanged (697.7 / 697.6, 1,282.6 / 1,282.8); one sample runs what it ran. af3 gate ok and served. The sums' order
 changes where the rule fires (not measured on a folding target at those lengths).
+
+### The family at 522 tokens under the protocol, and the five-warp rule's accuracy (A100, 2026-12-12)
+
+5CAJ as a homodimer with both alignments, 11 passes, 200 steps x 5, fold ms main -> this branch: AlphaFold 3 5,325 ->
+5,133 (1.04x), Boltz-2 9,131 -> 8,000 (1.14x), Protenix-2 11,131 -> 9,656 (1.15x), IntelliFold-2 24,651 -> 20,009
+(1.23x), Chai-1 (10 passes) 15,766 -> 8,571 (1.84x). At 261 tokens the same five are 1.10 / 1.22 / 1.15 / 1.20 / 1.76x.
+The diffusion's share of the gain is gone at 522 (2-3%; 10% at 261): what it gained was launch-bound.
+The five-warp token attention (9b66c30) on a target where it fires: 5CAJ with its alignment and ATP (292 tokens), five
+samples, seeds 1-4, AlphaFold 3: best sample pLDDT 94.53 / 94.71 / 94.13 / 94.54, mainchain bond rms 0.033-0.035 A,
+side chain 0.044, ATP 0.046 / 0.048 / 0.052 / 0.047 (33 bonds).
