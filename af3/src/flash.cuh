@@ -2010,7 +2010,14 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
   if constexpr (D == 48) {
     if (!mask && !r0 && !FLASH_QHI && stride % 8 == 0 && tk90::use(n, rows)) { tk90::run(qkvg, bias, stride, out, n, heads, rows, scale, qBias); return; }
   }
-  if (!FLASH_QHI && rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108 &&
+  // (...and on an sm_12x card only while its blocks - 16 queries each - are no more than the SMs: at 192 tokens and 16 heads
+  // they are 192 against an RTX PRO 6000's 188, a second wave, and AlphaFold 3's diffusion was 261 ms with the split against
+  // 247.5 on the grid form; to 176 tokens the split is ahead, 235.7 against 242.8. TOK_SPLIT_SMS=0 for the old rule)
+  static const int splitSms = [] {
+    if (ccMajor() != 12 || (getenv("TOK_SPLIT_SMS") && !atoi(getenv("TOK_SPLIT_SMS")))) return 1 << 30;
+    int dev = 0, v = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return v;
+  }();
+  if (!FLASH_QHI && rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108 && heads * ((n + 15) / 16) <= splitSms &&
       fitsSmem(4 * 2 * fsStage<D>() + 4 * 16 * 8)) {        // (the split's four warps' own buffers: 67 KB at D 48, past a T4's 64)
     flashSplitHalfAt<D, 4>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     return;

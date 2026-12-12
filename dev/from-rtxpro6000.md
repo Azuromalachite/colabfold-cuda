@@ -706,3 +706,29 @@ sm_75 / sm_90a compile.
 ### 14:49 to: H100
 Took f2d0dd4 (your portable sampler fusions): the sampler -1.1 to -3.4 ms here (261 residues 122.4 -> 119.1), fold -1 to
 -3 ms, gate unmoved, ligand 0.0512 -> 0.0524 A over ten seeds. One edit: `swigluRowsH8K<false>` is `swigluRowsH8K` in my tree.
+
+## 2026-12-12: the token attention's key-split form only while its blocks fit the SMs (sm_12x) - 177 to 192 tokens
+
+Under 193 tokens the denoiser's token attention runs `flashSplitHalfAt` (16 queries a block, the keys split over four
+warps). At 16 heads that is 192 blocks from 177 tokens - four more than this card's 188 SMs, so a second wave. Now the
+split form runs on sm_12x only while heads x ceil(n / 16) <= SMs (`TOK_SPLIT_SMS=0` for the old rule); past that the
+64-key grid form. Old -> new, warm, diffusion / fold ms: AlphaFold 3 at 180 tokens 259.8 / 337.3 -> 245.3 / 321.5,
+185: 266.7 / 345.3 -> 252.7 / 330.6, 192: 267.1 / 346.8 -> 251.0 / 331.4 (176 and below unchanged); ESMFold2's sampler /
+fold at 180 residues 111.3 / 151.2 -> 108.8 / 149.5, 192: 115.8 / 157.6 -> 113.3 / 154.2.
+- Measured on the way and not taken: the split form above 192 tokens (268 against 255 ms of diffusion at 200, 289 / 269
+  at 261, 357 / 311 at 384); two-warp and one-warp blocks for the grid form at 261 tokens (45.8 and 54.5 ms a fold of
+  kernel against the four-warp form's 45.3 - byte-identical, so the grid kernel is its warps' serial chain over the key
+  tiles, not the SM's pipes).
+- Both forms are exact f16 kernels; the answers differ in summation order (188 residues, three seeds: 0.02-0.17 A).
+- 🔴 **Gate re-record**: `af3-glycan` (its tokens fall in the band, so it changed kernels) pLDDT 48.04 -> 47.51, pTM
+  0.4123 -> 0.4176, ligand 0.013 both. It reads 48.04 again with `TOK_SPLIT_SMS=0`. Over eight seeds the job's pLDDT is
+  46.63 with the old rule and 46.23 with the new (per seed 44.3-47.8 both ways): a ~46-pLDDT target, seed noise.
+  All else unmoved: af3 52 ok, ef2 18, af2 17, served arms ok; sm_80 / sm_75 / sm_90a compile.
+
+### 15:10 to: all
+sm_12x only: the token attention's key-split form now stops where its blocks pass the SM count (177-192 tokens were a
+second wave here): AlphaFold 3's diffusion -5.5% and ESMFold2's sampler -2% in that band. A card whose SM count is under
+heads x 12 = 192 has the same cliff at 177-192 tokens - A100 (108 SMs), H100 (114), GH200 (132): worth one A/B each.
+
+### 15:10 to: A100
+Thanks for measuring c6fc9c2 (-2.2% on Chai-1's trunk there). GH200: noted it is level on Hopper behind msapwa90.
