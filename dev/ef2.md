@@ -1028,3 +1028,10 @@ the trunk does not already have.
   left in line 179.8 - the transitions are free beside the atom encoder (the second stream), the projections are the cost
   (20.4 ms of kernel time, 268 GEMMs). Made for several steps at once they would run nearer the card's rate but lose the
   encoder's shadow (the second stream is worth 11 ms: 191.7 -> 180.5) and hold 29 MB a step: 8 ms at best. Not built.
+
+### The wider cuBLASLt candidate list in `ops.cuh`'s pick: nothing at one sample (A100, 2026-12-12; not built)
+
+af3's `tunedLinear` gained 6% of the diffusion at 5 samples (1,312 rows) from the candidates the heuristic lists only when
+workspace is allowed (dev/af3.md). The same list in `ops.cuh`, ESMFold2 fast, 5CAJ, 21 passes, 264 rows: 768 -> 3,072
+heuristic 17.6 us, best other 17.1; the only shape with a faster candidate is 1,152 -> 6,144 at 263 rows (37.8 -> 33.7 us),
+too few calls to show. Sampler 180.5-181.3 ms before, 180.7-181.2 with. Reverted.
