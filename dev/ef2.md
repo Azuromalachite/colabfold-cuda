@@ -1260,7 +1260,7 @@ its alignment + ATP: 0.0434 -> 0.0466 A at pLDDT 92.63 both - inside the 0.043-0
 encoder have given on those seeds (0.0455 before any of them), so not read as a cost. ef2 gate unmoved; sm_80 compiles.
 Under the protocol ESMFold2 (ef2.1 + alignment) is now 1,329 -> 722 ms, **1.84x** of main.
 
-**Four ESMFold2 changes from the Hopper H100 agents, measured at 132 SMs and not taken (23:20 on 2026-12-12).** H100's
+**Four ESMFold2 changes from the Hopper H100 agents, measured at 132 SMs and not taken (23:13 on 2026-12-12).** H100's
 single-shot m64n128k32 W1 (4afa459) and H100A's short right-edge forms (033d2ca, 9385dc4, 6fdfe13; their 114-SM rule
 opened by a switch for the A/B). 21 passes, 5CAJ, edges off / on / off / on, trunk: ef2.1 594.3 / 596.3 / 595.8 / 596.7 ms
 (590.4 before any of the four), ESMFold2-Fast at 261 216.7 / 214.8 / 216.2 / 215.1 (215.6 before), at 512 679.4 (678.3

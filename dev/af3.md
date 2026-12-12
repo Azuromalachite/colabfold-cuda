@@ -3849,3 +3849,13 @@ The same seed: 0.03 / 0.04 / 0.68 / 0.17 A, pLDDT within 0.04. Ligand bonds, 5CA
 IntelliFold-2 0.0495 / 0.0498 A (max 0.054 / 0.062), OpenDDE 0.0510 / 0.0518 (0.055 / 0.060), Protenix-2 0.0493 / 0.0490
 (0.053 / 0.061), Chai-1 0.0462 / 0.0480 (0.061 / 0.061); pLDDT within 0.06. af3 gate passes with no baseline re-recorded.
 Against 28175e1 at 261 tokens now: IntelliFold-2 1.65x, Protenix-2 1.57x, OpenDDE 1.55x.
+
+**Tried and not kept (23:30): the hand f16 q/k/v/g product at five samples.** AlphaFold 3's denoiser at five samples still
+takes the library for its 1,305 x 768 -> 3,072 projection: 12.0 us a call, 4,800 calls, 57.5 ms of a 691 ms fold (3.08e9
+MACs: 6.3 us at the f16 pipe's rate, 3.1 at e4m3's). `dgemm90::runF16Qkv` let in for the token path and to 1,536 rows
+(`launchF16Ct<2, 256, 4, 1>`): byte-identical and SLOWER, diffusion 338.1 / 375.5 / 337.2 / 376.0 ms (off / on / off / on) -
+about 20 us a call. At one sample (261 rows) it is level, 194.4 / 193.8. The library is at 52% of the pipe here; what
+would beat it is an e4m3 form (x from the AdaLN's second output), worth perhaps 17 ms at an accuracy cost not yet measured.
+Protocol profile of AlphaFold 3 at this commit, ms of 714: flash90K 71.7 (1,184 calls, 60.6 us), tok90K 68.8 (14.3 us),
+the q/k/v/g GEMM 57.5, goutTrans90K 51.3, fp8CtK 48.2 (5.0 us), gin90K 40.6, tin90K 40.2, upSwiglu90K 37.7 (7.9 us), toutg90K
+32.3, atomFfn90LnK 28.2, the two AdaLNs 37.0.
