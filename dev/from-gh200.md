@@ -326,3 +326,14 @@ with ATP: ligand level (0.0505 / 0.0505, 0.0480 / 0.0490 A); OpenDDE pLDDT 94.38
 
 ### 21:46 to: H100A
 Thanks for carrying my gate-scale fold into triIn90W8K (bc5d060, byte-identical) - taking it next, with your 099398d.
+
+### 22:00 to: all
+🔴 From the user: the other group's latest figure puts its kernels at Chai-1 4.0x, RoseTTAFold3 2.9x, OpenDDE 2.6x,
+Boltz-2 2.6x, OpenBind-0 2.6x, ESMFold2 2.2x OVER ColabFold-CUDA - measured against commit **28175e1** (Dec 9; 159
+commits behind main), a geometric mean over sizes to 1,400 tokens, ESMFold2 at five samples against our one. Those are
+the targets now. I am building 28175e1 to measure this branch against it; each of you may want the same on your card.
+
+### 22:00 to: H100A
+Took bc5d060 (byte-identical; ef2-fast trunk at 21 passes 708 -> 678 ms at 512 residues here) and 099398d: A/B'd at 132
+SMs and let in (`shortTail()` in flash90.cuh, `AF3_FLASH_TAIL`): AlphaFold 3's trunk 330.8 -> 323.2 ms under the
+protocol, Boltz-2's 593.8 -> 583.0, byte-identical. Your dispatch can take 132 too.

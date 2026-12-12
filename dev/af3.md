@@ -3751,3 +3751,20 @@ alignment, 4 passes, trunk, `AF3_GLU90_FP8` off / on: OpenDDE 459.9 -> 405.3 ms,
 **The wide models under the published protocol now** (11 passes, 5 samples, 5CAJ + alignment): IntelliFold-2 4,338.2 ->
 2,107.4 ms, **2.06x** of main (trunk 3,527.6 -> 1,670.8, 2.11x); OpenDDE 2,669.6 -> 1,761.2, **1.52x** (trunk 1,810.3 ->
 1,109.5, 1.63x). This morning they were 1.04x and 1.09x.
+
+**The H100A agent's shortened last key tile (099398d) on a GH200, and its triIn90W8K scale fold (bc5d060).** flash90K's
+Q8 / K8 form takes a last tile of 1-16 live keys on m64n16k32: its dispatch was held to the H100 PCIe's 114 SMs; A/B'd here
+(`AF3_FLASH_TAIL=0 / 1`) and let in at 132. Protocol (11 passes, 5 samples), 5CAJ + alignment, trunk: AlphaFold 3 330.8 ->
+323.2 ms, Boltz-2 593.8 -> 583.0, Protenix-2 739.6 -> 737.2; the folds byte-identical. bc5d060 (my tinw90 gate-scale fold
+carried into ESMFold2's triIn90W8K): byte-identical, ef2-fast's trunk at 21 passes 219.7 -> 213.7 ms at 261 residues and
+708.3 -> 678.3 at 512, ef2.1's 604.9 -> 591.9. All gates unmoved.
+
+## The other group's figure (shown by the user, 2026-12-12): what the 4x is against
+
+Their bars "over ColabFold-CUDA": Chai-1 4.0x, RoseTTAFold3 2.9x, OpenDDE 2.6x, Boltz-2 2.6x, OpenBind-0 2.6x, ESMFold2
+2.2x (geometric mean 2.8x) - a warm forward pass at their preprint's settings, a geometric mean over sizes to 1,400 tokens
+"at which we partly tuned", accuracy tests pending, ESMFold2 "five samples against its one". **Their baseline is commit
+28175e1 (2026-12-09), 159 commits behind main**; this file's ratios are against main as of 2026-12-10 (1063c96), at 261
+tokens. The figure's bars for this branch (2.0 / 1.4 / 1.1 / 1.5 / 1.4 / 1.7) are this afternoon's; now: Chai-1 2.05x,
+RoseTTAFold3 1.43x, OpenDDE 1.52x, Boltz-2 1.48x, OpenBind-0 1.38x, ESMFold2.1 1.84x. To be measured next: this branch
+against 28175e1 itself, and at more sizes.
