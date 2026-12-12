@@ -15,6 +15,7 @@
 #include "../../af3/src/multigpu.cuh"      // (several GPUs: the token attention's query rows, EF2_QLO)
 #include "../../af3/src/tokup90.cuh"       // (Hopper: the token transition's widening and SwiGLU in one kernel)
 #include "../../af3/src/upswiglu90.cuh"    // (the H100 agent's form of the same: a 32-pair chunk a block, every length)
+#include "../../af3/src/denoisegemm90.cuh" // (the H100 agent's hand GEMMs for the token blocks' q/k/v/g, output and down projections)
 
 constexpr int DIFFUSION_HALF_WINDOW = 64;     // the diffusion's atom stacks are windowed (128) in both references
 
@@ -1209,6 +1210,10 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
                                                                      {"f/" + B + "attention/gateWeights", C, false}});
     // (the projection written f16 by the GEMM itself: it was f32 rows and a conversion pass, 2.7 us a block of every step)
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
+    // (the H100 agent's denoisegemm90 - neon-opt-h100 77ef1a7 / 0eddbb6 - for the three token GEMMs. EF2_DGEMM90=0 for cuBLASLt)
+    static const bool dgemm90On = !(getenv("EF2_DGEMM90") && !atoi(getenv("EF2_DGEMM90")));
+    if (dgemm90On && (C & 7) == 0 && dgemm90::useF16Qkv((int)T, C, 4 * C)) dgemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, (int)T);
+    else
     if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
     else {
       float* qkvg = scratch<float>("tb.qkvg", (size_t)T * 4 * C);
@@ -1251,6 +1256,8 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
                     F(B + "attention/queryBias"));
     FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
     if (ohS) mg::allGather(*ohS, (size_t)EF2_QLO * C * 2, (size_t)EF2_QROWS * C * 2);   // (every rank's query rows)
+    if (oH && dgemm90On && dgemm90::useF16Out((int)T, C, C)) dgemm90::runF16Out(oh, ptc::kMajor(Fh(B + "attention/outWeights"), C, C), reinterpret_cast<half*>(o), (int)T);
+    else
     if (oH) ltGemm(oh, Fh(B + "attention/outWeights"), o, true, T, C, C, nullptr, false, 0.f);
     else gemmHPre(oh, Fh(B + "attention/outWeights"), o, T, C, C);
     }
@@ -1336,6 +1343,8 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
         }
         if (!upFused)
         swigluRowsHK<true><<<blocks((size_t)T * (Hd >> 2)), 256, 0, STREAM>>>(wh, gh, T, Hd, dsc);
+        if (dgemm90On && dgemm90::useFp8Down((int)T, Hd, C)) dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gh), w8.first, reinterpret_cast<half*>(o), (int)T, 1.f / (dsc * w8.second));
+        else
         fp8GemmTN(C, (int)T, Hd, 1.f / (dsc * w8.second), w8.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
         goto downDone;
       }
