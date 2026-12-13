@@ -152,7 +152,10 @@ template <int CW, int WARPS, int NC> struct Geo {
   static constexpr int R = 16 * WARPS, XR = 32, ROUNDS = R / XR, LDX = CW + 8, LDW = CW + 16;
   static constexpr size_t XS = (size_t)XR * LDX * 2, WBYTES = (size_t)2 * NC * LDW, STAGE = WBYTES + (size_t)2 * NC * 4;
   static constexpr size_t CHUNK = (size_t)2 * NC * CW + (size_t)2 * NC * 4;
-  static constexpr size_t smem() { return STAGE + (XS > STAGE ? XS : STAGE); }
+  // (...and, after the stages and the rows, a warp's 16 x NC output tile staged for the e4m3 rows' 16-byte stores)
+  static constexpr int LDO = NC + 16;
+  static constexpr size_t OUT = STAGE + (XS > STAGE ? XS : STAGE);
+  static constexpr size_t smem() { return OUT + (size_t)WARPS * 16 * LDO; }
 };
 // W1q: [I / NC chunks] of CHUNK bytes (above). PT: the pair's type (bf16 under PAIR16); TG: the gated rows' (bf16 or f16)
 template <class PT, class TG, int CW, int WARPS, int NC, int MINB>
@@ -252,13 +255,33 @@ transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale,
         if (r0 < rows) *reinterpret_cast<uint32_t*>(gated + r0 * I + c) = pack2(gate(0), gate(1));
         if (r1 < rows) *reinterpret_cast<uint32_t*>(gated + r1 * I + c) = pack2(gate(2), gate(3));
       } else if constexpr (sizeof(TG) == 1) {            // (e4m3, unscaled, for an FP8 second GEMM - as ESMFold2's tf8)
+#ifdef TI8W_E8_SCATTER
         if (r0 < rows) *reinterpret_cast<__nv_fp8x2_e4m3*>(gated + r0 * I + c) = __nv_fp8x2_e4m3(make_float2(gate(0), gate(1)));
         if (r1 < rows) *reinterpret_cast<__nv_fp8x2_e4m3*>(gated + r1 * I + c) = __nv_fp8x2_e4m3(make_float2(gate(2), gate(3)));
+#else
+        // (through the warp's staged tile and one 16-byte store a lane below: these were two-byte stores, rows x I / 2 of
+        // them a call - 268 million at 512 tokens and 512 channels. The same bytes. TI8W_E8_SCATTER at build for that form)
+        unsigned char* Os = sm + G::OUT + (size_t)warp * 16 * G::LDO;
+        *reinterpret_cast<__nv_fp8x2_e4m3*>(Os + g * G::LDO + cn) = __nv_fp8x2_e4m3(make_float2(gate(0), gate(1)));
+        *reinterpret_cast<__nv_fp8x2_e4m3*>(Os + (g + 8) * G::LDO + cn) = __nv_fp8x2_e4m3(make_float2(gate(2), gate(3)));
+#endif
       } else {
         if (r0 < rows) *reinterpret_cast<__nv_bfloat162*>(gated + r0 * I + c) = __floats2bfloat162_rn(gate(0), gate(1));
         if (r1 < rows) *reinterpret_cast<__nv_bfloat162*>(gated + r1 * I + c) = __floats2bfloat162_rn(gate(2), gate(3));
       }
     }
+#ifndef TI8W_E8_SCATTER
+    if constexpr (sizeof(TG) == 1) {
+      static_assert(NC == 16 || NC == 32, "a lane stores 16 bytes: a whole row of 16 columns or half a row of 32");
+      __syncwarp();
+      const unsigned char* Os = sm + G::OUT + (size_t)warp * 16 * G::LDO;
+      const int orow = NC == 32 ? lane >> 1 : lane, ocol = NC == 32 ? (lane & 1) * 16 : 0;
+      const size_t row = row0 + warp * 16 + orow;
+      if (orow < 16 && row < rows)
+        *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(gated) + row * I + j * NC + ocol) = *reinterpret_cast<const uint4*>(Os + orow * G::LDO + ocol);
+      __syncwarp();
+    }
+#endif
   }
 }
 

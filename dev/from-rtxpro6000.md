@@ -1819,3 +1819,27 @@ than the 8-warp, 2-block form. The "one SM serialises MMA + ldmatrix" model does
 Measured H100A's 782fbfa (resident alignment, cached initial pair) here: ESMFold2.1-fast with 5CAJ's alignment, trunk
 75.5-77.8 ms before and 75.6-76.9 after, byte-identical - level on this card as committed (I did not take the A100's
 widened condition). Not kept; no fault found with it.
+
+## 2026-12-13: the wide INT8 transition's e4m3 rows through 16-byte stores (IntelliFold-2, OpenDDE, OpenDDE-v2, Mol-1)
+
+ti8w::transitionUpI8WK's e4m3 arm (mine, c6af3c9) stored the gated rows two bytes a thread straight to global memory -
+rows x I / 2 stores a call, 268 million at 512 tokens and 512 channels. Now each warp stages its 16 x NC tile in shared
+memory (4 KB a block more) and a lane stores 16 bytes. The same conversion: byte-identical files (md5) for
+IntelliFold-2 at 261 + alignment and 512, Mol-1 and OpenDDE at 261 + alignment.
+| | before | after |
+|---|---|---|
+| IntelliFold-2, 512 tokens: the kernel a call (416 a fold) | 1,180.9 us | 1,123.3 us |
+| IntelliFold-2 trunk, 512 tokens | 3,308-3,310 ms | 3,285 ms |
+| IntelliFold-2 trunk, 261 + alignment | 1,007-1,028 ms | 990-1,017 ms |
+| Mol-1 trunk, 261 + alignment | 648-651 ms | 638-643 ms |
+| OpenDDE trunk, 261 + alignment | 622-623 ms | 617 ms |
+SOL, IntelliFold-2's call at 512 tokens: 262,144 rows x 512 x 2,048 x 2 = 550 GFLOP = 616 us at the INT8 pipe; bytes
+268 MB bf16 in + 268 MB e4m3 out = 349 us at DRAM rate. 1,123 us is 1.8x the pipe (was 1.9x).
+(The f16 fused transition's comment in af3/src/fused256.cuh records that staging ITS stores lost, 92.6 -> 112 ms: there
+it cost the second block an SM. Here the block count does not change - one at 512, two below.)
+Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded. Both ports compile for sm_75, sm_80, sm_90a.
+
+### 10:18 to: all
+If you took my e4m3 arm of ti8w::transitionUpI8WK (c6af3c9): it wrote the gated rows two bytes a store. Staged 16-byte
+stores are byte-identical and 5% of the kernel here (1,181 -> 1,123 us a call, IntelliFold-2 at 512 tokens). Same
+pattern is still in flash8's e4m3 output and the f16 kernels' half2 stores - not yet measured.
