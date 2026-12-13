@@ -2403,8 +2403,10 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
   const uint32_t stOff = (uint32_t)lane * 64u + (((uint32_t)wiw ^ (((uint32_t)lane >> 1) & 3u)) << 4);
   const float hinvG = 0.5f * p.invG, hinvP = 0.5f * p.invP;
   int sw = 0, sph = 0;
+  KB_CLK_DECL;
 
   for (int t = 0; t < nIter; ++t) {
+    KB_CLK_START;
     const int tile = (int)blockIdx.x + t * (int)gridDim.x;
     bool isEdge = false;
     int j0, i0;
@@ -2421,6 +2423,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
     // ---- Phase 1: outgoing triOutG (P8) -> updates sZ in-place & TMA-stores updated pair
     {
       mbar_wait(xFull, t & 1);
+      KB_CLK_MARK(4);
       uint32_t ex[KS / 2][4];
 #pragma unroll
       for (int k = 0; k < KS / 2; ++k) {
@@ -2432,9 +2435,15 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
       fence_proxy_async();
       __syncwarp();
       if (lane == 0) mbar_arrive(xEmpty);
+#if defined(KB_ABL) && (KB_ABL == 2 || KB_ABL == 4)     // (dev/kbench ablation: no LayerNorm of the product - what overlapping it could save at most)
+      for (int k = 0; k < KS / 2; ++k) for (int q = 0; q < 4; ++q) ex[k][q] ^= 0x01010101u;
+#else
       ln_regs8_p8(ex, sGo, sBo, lane, p.epsX);
+#endif
 
+      KB_CLK_MARK(5);
       mbar_wait(zFull, t & 1);
+      KB_CLK_MARK(6);
       uint32_t ez[KS / 2][4];
       {
         uint32_t fzTmp[KS][4];
@@ -2442,8 +2451,13 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks)
           ldsm_x4(fzTmp[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
+#if defined(KB_ABL) && (KB_ABL == 3 || KB_ABL == 4)     // (and none of the pair's)
+        for (int k = 0; k < KS / 2; ++k) for (int q = 0; q < 4; ++q) ez[k][q] = fzTmp[2 * k][q] ^ fzTmp[2 * k + 1][q];
+#else
         ln_regs8(ez, fzTmp, sGi, sBi, lane, p.eps);
+#endif
       }
+      KB_CLK_MARK(7);
 
 #pragma unroll 1
       for (int b = 0; b < 4; ++b) {
@@ -2494,6 +2508,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
 
     // ---- Phase 2: pipelined incoming triIn (W8) directly from updated sZ (zero pair DRAM read!)
     {
+      KB_CLK_MARK(0);
       uint32_t fe[KS / 2][4];
       {
         uint32_t fa[KS][4];
@@ -2503,6 +2518,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
           ldsm_x4(fa[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
         ln_regs8(fe, fa, sGin, sBin, lane, p.eps);
       }
+      KB_CLK_MARK(1);
 
       const int jA = isEdge ? (jw + wiw) : jw;
       const int iA = i0 + (isEdge ? g : (rowA & 63)), iB = iA + 8;
@@ -2582,6 +2598,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
       }
 #pragma unroll
       for (int ks = 0; ks < KS / 2; ++ks) fence_regs(fe[ks]);
+      KB_CLK_MARK(2);
     }
   }
   if (elect) tma_wait_all();
@@ -2639,7 +2656,17 @@ inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int
     p.tm_abe = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {np, np, (uint64_t)2 * CZ}, {np, np * np}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
     static bool attrE = false;
     if (!attrE) { smemAttrNamed(triOutIn90K<OIEParams>, (size_t)OI_SMEM, "tri90::triOutIn90K<edge>"); attrE = true; }
+    static const bool dumping = getenv("LF_DUMP_DIR") != nullptr;      // (dev/kbench: this launch's operands, once)
+    if (dumping) {
+      lfDump("toi.prod8", prod8, (size_t)np * np * CZ); lfDump("toi.pairIn", pair, (size_t)L * L * CZ * 2);
+      lfDump("toi.w8", ow.w8, (size_t)2 * CZ * CZ); lfDump("toi.w8in", w8In.first, (size_t)NAB * 64 * CZ);
+      lfDump("toi.gi", p.gi, CZ * 4); lfDump("toi.bi", p.bi, CZ * 4); lfDump("toi.go", p.go, CZ * 4);
+      lfDump("toi.bo", p.bo, CZ * 4); lfDump("toi.gin", p.gin, CZ * 4); lfDump("toi.bin", p.bin, CZ * 4);
+      char note[256]; snprintf(note, sizeof note, "L=%d Lp=%d pScale=%.9g sg=%.9g sp=%.9g sin=%.9g", L, Lp, pScale, ow.sg, ow.sp, w8In.second);
+      lfDumpNote("toi", note);
+    }
     triOutIn90K<OIEParams><<<(unsigned)std::min(p.num_tiles, sms), NTHR, OI_SMEM, STREAM>>>(p);
+    if (dumping) { lfDump("toi.pairOut", pair, (size_t)L * L * CZ * 2); lfDump("toi.abOut", ab, (size_t)np * np * 2 * CZ); }
     return true;
   }
   OIParams p{};

@@ -1385,3 +1385,14 @@ producer warpgroup's 128 threads idle through them), and the gate/output product
 kernel (f16 accumulators, two blocks an SM) was dropped at 57-60% of the e4m3 pipe the same day. Open, in order: the
 producer warpgroup taking one of the phase-1 LayerNorms beside the consumers; the phase-1 weights fetched before the
 previous tile ends (they wait on m2Done). The same split is owed for triOutIn90K and triIn90W8K.
+
+**`triOutIn90K` alone** (dev/kbench/ef2_trioutin.cu; pair byte-identical to the fold's; 314 us, 683 TFLOPS = 35% of the FP8
+rate), its clock a phase per 128-pair tile (19 us): wait for the product / pair tile 3.7% / 1.1%; product rows to registers
+(LayerNorm) 10.5%; pair rows (LayerNorm) 8.5%; gate + output products, residual and pair store 23.0%; LayerNorm of the updated
+pair 9.0%; the 8 input steps (product, gate, e4m3, plane store) 44.4%. Built without the product's LayerNorm it is 7.1%
+faster, without the pair's 7.8%, without both 12.7% - the most that hiding them behind tensor work could give (3% of the
+trunk). **The LayerNorms' arithmetic, tried three ways** (`LF_LN_FAST`, off by default): the variance from the summing pass
+(E[x^2] - mean^2) and the normalised value as one fused step: triOutIn90K -2.6%, triOutTrans90K -0.7%, 99.99% of values
+identical; keeping the product's converted values between passes: level, and slower in triOutTrans90K (registers). So the
+arithmetic is about a third of a LayerNorm's time here - the rest is its loads, lane shuffles and conversions - and the
+whole is ~1% of the trunk: left off until a change that re-records baselines anyway.

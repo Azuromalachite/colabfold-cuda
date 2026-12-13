@@ -370,9 +370,38 @@ T90_DEVI void ln_regs(uint32_t (&fa)[KS][4], const float* sG, const float* sB, i
 // one row, and this thread's eight values of a 32-k step - k = 2 q, 2 q + 1 and those + 8, + 16, + 24 - go to it in that order. So
 // the hardware's k position 16 h + 4 t + j holds channel 16 h + 8 (j >> 1) + 2 t + (j & 1) of the step: W8's k axis is packed in
 // the same order (pack8K), and a dot product does not care
+// LF_LN_FAST (default 0: a port's build is the two-pass form, bit for bit; -DLF_LN_FAST=1): the register LayerNorms with fewer instructions a value - the variance as E[x^2] - mean^2 from the
+// one pass that sums the row (no second pass of differences), and the normalised value as fma(x, r, -mean r) (one fused
+// step where it was a subtraction and a product). Not the bits of the two-pass form: last-place differences before the
+// e4m3 rounding (relative rms 1e-5 on a mid-fold pair tile, 99.99% of values identical). Measured alone (dev/kbench, 522
+// residues): triOutIn90K 313.6 -> 305.6 us, triOutTrans90K 484 -> 481 - about 1% of ESMFold2's trunk, so it waits for the
+// next change that re-records baselines anyway. (Keeping the product's converted values between its passes: level and
+// slower.) The LayerNorms are 21-28% of the fused pair kernels' time, but only a third of that is this arithmetic.
+#ifndef LF_LN_FAST
+#define LF_LN_FAST 0
+#endif
+#if LF_LN_FAST
+#define LF_LNV(x, m, r, n) fmaf((x), (r), (n))
+#else
+#define LF_LNV(x, m, r, n) (((x) - (m)) * (r))
+#endif
 T90_DEVI void ln_regs8(uint32_t (&fe)[KS / 2][4], const uint32_t (&fa)[KS][4], const float* sG, const float* sB, int lane, float eps) {
   const int q = lane & 3;
   float sa = 0.f, sb = 0.f;
+#if LF_LN_FAST
+  float qa = 0.f, qb = 0.f;
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) {
+    const float a0 = bflo(fa[ks][0]), a1 = bfhi(fa[ks][0]), a2 = bflo(fa[ks][2]), a3 = bfhi(fa[ks][2]);
+    const float b0 = bflo(fa[ks][1]), b1 = bfhi(fa[ks][1]), b2 = bflo(fa[ks][3]), b3 = bfhi(fa[ks][3]);
+    sa += (a0 + a1) + (a2 + a3); qa = fmaf(a3, a3, fmaf(a2, a2, fmaf(a1, a1, fmaf(a0, a0, qa))));
+    sb += (b0 + b1) + (b2 + b3); qb = fmaf(b3, b3, fmaf(b2, b2, fmaf(b1, b1, fmaf(b0, b0, qb))));
+  }
+  const float mA = quad_sum(sa) * (1.f / CZ), mB = quad_sum(sb) * (1.f / CZ);
+  const float rA = 16.f * rsqrtf_(fmaxf(fmaf(-mA, mA, quad_sum(qa) * (1.f / CZ)), 0.f) + eps);
+  const float rB = 16.f * rsqrtf_(fmaxf(fmaf(-mB, mB, quad_sum(qb) * (1.f / CZ)), 0.f) + eps);
+  const float nA = -mA * rA, nB = -mB * rB;
+#else
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) {
     sa += (bflo(fa[ks][0]) + bfhi(fa[ks][0])) + (bflo(fa[ks][2]) + bfhi(fa[ks][2]));
@@ -389,6 +418,8 @@ T90_DEVI void ln_regs8(uint32_t (&fe)[KS / 2][4], const uint32_t (&fa)[KS][4], c
     d = bflo(fa[ks][3]) - mB; vb = fmaf(d, d, vb); d = bfhi(fa[ks][3]) - mB; vb = fmaf(d, d, vb);
   }
   const float rA = 16.f * rsqrtf_(quad_sum(va) * (1.f / CZ) + eps), rB = 16.f * rsqrtf_(quad_sum(vb) * (1.f / CZ) + eps);
+  const float nA = 0.f, nB = 0.f; (void)nA; (void)nB;
+#endif
   auto e2 = [](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x, y)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) {
@@ -396,10 +427,10 @@ T90_DEVI void ln_regs8(uint32_t (&fe)[KS / 2][4], const uint32_t (&fa)[KS][4], c
     const float2 g0 = lds64f(smem_u32(sG) + 4u * k0), c0 = lds64f(smem_u32(sB) + 4u * k0);
     const float2 g1 = lds64f(smem_u32(sG) + 4u * k0 + 32u), c1 = lds64f(smem_u32(sB) + 4u * k0 + 32u);
     // (the offset times 16 with the rest: x16 is the fragment's scale)
-    const uint32_t a = e2(fmaf((bflo(fa[ks][0]) - mA) * rA, g0.x, 16.f * c0.x), fmaf((bfhi(fa[ks][0]) - mA) * rA, g0.y, 16.f * c0.y)) |
-                       (e2(fmaf((bflo(fa[ks][2]) - mA) * rA, g1.x, 16.f * c1.x), fmaf((bfhi(fa[ks][2]) - mA) * rA, g1.y, 16.f * c1.y)) << 16);
-    const uint32_t b = e2(fmaf((bflo(fa[ks][1]) - mB) * rB, g0.x, 16.f * c0.x), fmaf((bfhi(fa[ks][1]) - mB) * rB, g0.y, 16.f * c0.y)) |
-                       (e2(fmaf((bflo(fa[ks][3]) - mB) * rB, g1.x, 16.f * c1.x), fmaf((bfhi(fa[ks][3]) - mB) * rB, g1.y, 16.f * c1.y)) << 16);
+    const uint32_t a = e2(fmaf(LF_LNV(bflo(fa[ks][0]), mA, rA, nA), g0.x, 16.f * c0.x), fmaf(LF_LNV(bfhi(fa[ks][0]), mA, rA, nA), g0.y, 16.f * c0.y)) |
+                       (e2(fmaf(LF_LNV(bflo(fa[ks][2]), mA, rA, nA), g1.x, 16.f * c1.x), fmaf(LF_LNV(bfhi(fa[ks][2]), mA, rA, nA), g1.y, 16.f * c1.y)) << 16);
+    const uint32_t b = e2(fmaf(LF_LNV(bflo(fa[ks][1]), mB, rB, nB), g0.x, 16.f * c0.x), fmaf(LF_LNV(bfhi(fa[ks][1]), mB, rB, nB), g0.y, 16.f * c0.y)) |
+                       (e2(fmaf(LF_LNV(bflo(fa[ks][3]), mB, rB, nB), g1.x, 16.f * c1.x), fmaf(LF_LNV(bfhi(fa[ks][3]), mB, rB, nB), g1.y, 16.f * c1.y)) << 16);
     fe[ks >> 1][(ks & 1) * 2] = a; fe[ks >> 1][(ks & 1) * 2 + 1] = b;
   }
 }
@@ -413,7 +444,7 @@ T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const floa
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
     return __half22float2(*reinterpret_cast<const __half2*>(&h2));
   };
-  float sa = 0.f, sb = 0.f;
+  float sa = 0.f, sb = 0.f, qa = 0.f, qb = 0.f; (void)qa; (void)qb;
 #pragma unroll
   for (int k = 0; k < KS / 2; ++k) {
 #pragma unroll
@@ -422,9 +453,17 @@ T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const floa
       const float2 a = e4f2(__byte_perm(u, 0u, 0x0020u));
       const float2 b = e4f2(__byte_perm(u, 0u, 0x0031u));
       sa += a.x + a.y; sb += b.x + b.y;
+#if LF_LN_FAST
+      qa = fmaf(a.y, a.y, fmaf(a.x, a.x, qa)); qb = fmaf(b.y, b.y, fmaf(b.x, b.x, qb));
+#endif
     }
   }
   const float mA = quad_sum(sa) * (1.f / CZ), mB = quad_sum(sb) * (1.f / CZ);
+#if LF_LN_FAST
+  const float rA = 16.f * rsqrtf_(fmaxf(fmaf(-mA, mA, quad_sum(qa) * (1.f / CZ)), 0.f) + epsX);
+  const float rB = 16.f * rsqrtf_(fmaxf(fmaf(-mB, mB, quad_sum(qb) * (1.f / CZ)), 0.f) + epsX);
+  const float nA = -mA * rA, nB = -mB * rB;
+#else
   float va = 0.f, vb = 0.f;
 #pragma unroll
   for (int k = 0; k < KS / 2; ++k) {
@@ -440,6 +479,8 @@ T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const floa
   }
   const float rA = 16.f * rsqrtf_(quad_sum(va) * (1.f / CZ) + epsX);
   const float rB = 16.f * rsqrtf_(quad_sum(vb) * (1.f / CZ) + epsX);
+  const float nA = 0.f, nB = 0.f; (void)nA; (void)nB;
+#endif
   auto e2 = [](float x, float y) { const __nv_fp8x2_e4m3 e(make_float2(x, y)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
   const int srcA = ((g >> 1) << 2) | q;
   const int srcB = srcA + 16;
@@ -453,10 +494,10 @@ T90_DEVI void ln_regs8_p8(uint32_t (&fe)[KS / 2][4], const float* sG, const floa
       const uint32_t u0 = fe[k][2 * h], u1 = fe[k][2 * h + 1];
       const float2 a0 = e4f2(__byte_perm(u0, 0u, 0x0020u)), a1 = e4f2(__byte_perm(u1, 0u, 0x0020u));
       const float2 b0 = e4f2(__byte_perm(u0, 0u, 0x0031u)), b1 = e4f2(__byte_perm(u1, 0u, 0x0031u));
-      const uint32_t ev = e2(fmaf((a0.x - mA) * rA, g0.x, 16.f * c0.x), fmaf((a0.y - mA) * rA, g0.y, 16.f * c0.y)) |
-                         (e2(fmaf((a1.x - mA) * rA, g1.x, 16.f * c1.x), fmaf((a1.y - mA) * rA, g1.y, 16.f * c1.y)) << 16);
-      const uint32_t od = e2(fmaf((b0.x - mB) * rB, g0.x, 16.f * c0.x), fmaf((b0.y - mB) * rB, g0.y, 16.f * c0.y)) |
-                         (e2(fmaf((b1.x - mB) * rB, g1.x, 16.f * c1.x), fmaf((b1.y - mB) * rB, g1.y, 16.f * c1.y)) << 16);
+      const uint32_t ev = e2(fmaf(LF_LNV(a0.x, mA, rA, nA), g0.x, 16.f * c0.x), fmaf(LF_LNV(a0.y, mA, rA, nA), g0.y, 16.f * c0.y)) |
+                         (e2(fmaf(LF_LNV(a1.x, mA, rA, nA), g1.x, 16.f * c1.x), fmaf(LF_LNV(a1.y, mA, rA, nA), g1.y, 16.f * c1.y)) << 16);
+      const uint32_t od = e2(fmaf(LF_LNV(b0.x, mB, rB, nB), g0.x, 16.f * c0.x), fmaf(LF_LNV(b0.y, mB, rB, nB), g0.y, 16.f * c0.y)) |
+                         (e2(fmaf(LF_LNV(b1.x, mB, rB, nB), g1.x, 16.f * c1.x), fmaf(LF_LNV(b1.y, mB, rB, nB), g1.y, 16.f * c1.y)) << 16);
       const uint32_t sAe = __shfl_sync(0xffffffffu, ev, srcA), sAo = __shfl_sync(0xffffffffu, od, srcA);
       const uint32_t sBe = __shfl_sync(0xffffffffu, ev, srcB), sBo = __shfl_sync(0xffffffffu, od, srcB);
       fe[k][2 * h]     = (g & 1) ? sAo : sAe;
