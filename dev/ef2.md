@@ -1301,3 +1301,12 @@ ESMFold2.1, 5CAJ + alignment, 21 passes, previous build -> this one, twice: trun
 ESMFold2-fast level (202.5 / 204.0 -> 203.1 / 203.7). Its 02709f2 (four short triangle rows a tile, af3) is a 114-SM
 dispatch and level here; 3df31fd, 4aeb352 and d39ef08 do not apply over this branch's pair90.cuh, which is the H100
 agent's.
+
+**The 114-SM rules checked at 132 (03:35 on 2026-12-13): they are right to exclude this card.** The three-slot triOutG90K forms
+and triIn90W8K's edge form, forced on by a switch for the A/B: ESMFold2.1's 21-pass trunk at 261 residues 557.5 / 557.7 ms
+as shipped, 560.1 / 555.5 with the three-slot forms, 560.5 / 560.4 with the edge form, 559.0 with both; at 522 residues
+1,913.5 / 1,906.2, 1,918.4 / 1,914.9, 1,922.8 / 1,910.2, 1,930.5; ESMFold2-fast 203.5-204.5 throughout; outputs identical.
+Level: not taken. ESMFold2's trunk at 261 residues is now four kernels for 85% - triOutTrans90K 36.7% (167 us a call;
+its products are 6.2e10 MACs = 64 us of the e4m3 pipe, its three LayerNorms and the SwiGLU ~60 us of arithmetic, its
+105 MB ~28 us of memory: ~1.8x of the sum's overlap), triIn90W8K 23.1% (52.6 us), triOutG90K 12.8% (58 us), cuBLASLt's
+contraction 12.6% (28.7 us).
