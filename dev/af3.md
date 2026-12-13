@@ -4105,3 +4105,16 @@ conditioning's s8 rows (diffusion.cuh). Protocol flags, 5 samples:
 
 Every operand is scaled by 127 over its own row's (or column's) maximum, so this is what the code promises; the weights'
 bytes are packed once on the host side of the same rule and were not counted.
+
+### The whole branch against 28175e1 by the seed-spread test (A100, 2026-12-13, 8 seeds, protocol flags, 5 samples)
+
+| fold | median CA to anchor, 28175e1 -> branch | mean pLDDT | result |
+|---|---|---|---|
+| AlphaFold 3, 261 | 0.601 -> 0.597 A | 97.16 -> 97.16 | pass |
+| AlphaFold 3, 783 | 17.5 -> 18.2 A (chains alone 0.948 -> 0.966) | 90.95 -> 90.91 | pass |
+| Boltz-2, 522 | 14.3 -> 20.9 A (chains alone 0.828 -> 0.762) | 93.45 -> 93.49 | pass |
+| Protenix-2, 522 | 19.7 -> 19.4 A (chains alone 0.469 -> 0.412) | 93.52 -> 93.53 | pass |
+| Chai-1, 522 (`--recycles=11 --chai-second-order`) | 18.7 -> 12.1 A (chains alone 0.838 -> 0.840) | 93.70 -> 92.98 | structure passes; pLDDT -0.72 |
+
+(The 522 / 783 inputs are 5CAJ twice / three times over, so the whole-complex distance is the chains' placement and
+wide in both columns.) Chai-1's pLDDT shift is the largest on the branch and has not been bisected.

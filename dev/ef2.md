@@ -1302,3 +1302,23 @@ weight staging) 427 -> 484 ms at 261 and 1,514 -> 1,698 at 522; 8 warps 521 and 
 above (also resident rows, one block an SM: 1.4x slower) that is twice the same answer on this card: three small blocks
 an SM out-run one large one even at three times the weight traffic, because the fragment loads and barriers of a block
 are serial and only more blocks overlap them.
+
+### Three unconventional tries at the 16-bit pair stack, none taken (A100, 2026-12-13)
+
+1. **Peel the contraction to a tile-aligned core** (dev/probes/a100-contraction-peel.cu). cuBLAS's batched bf16 product
+   (256 channels, n x n x n) pays for whole tiles: 256 -> 264 is 96 -> 145 us, 512 -> 528 331 -> 486, 768 -> 784 952 ->
+   1,303 (and a leading dimension that is not a multiple of 8 is 3-4x slower: 261 361 us, 783 4,266 - the ports pad to 8).
+   Core (n0 = 256 / 512 / 768) + a k tail + a row tail + a column tail as four library calls: 266 us at 264, 854 at 528,
+   2,019 at 784 - slower, each thin product costing 55-350 us for under 3% of the arithmetic. A hand kernel for the three
+   tails would have to do them in ~40 / 150 / 350 us to break even; not written.
+2. **Every cuBLASLt algorithm x tile x stage count** for the same product (dev/probes/a100-contraction-lt-enumerate.cu,
+   113 configurations that need no workspace): best 117 us at 264 (in the fold: 124), 255 at 392, 476 at 528, 1,262 at
+   784 - algo 6, tile 20, 11 stages every time, within 6% of what the ports already run. The library has no tile that
+   fits these shapes.
+3. **The transition's hidden rows kept inside L2** (up kernel + down GEMM a chunk of rows at a time, chunk under 40 MB;
+   a temporary probe): one wave of the up kernel (108 SMs x 2 blocks x 128 rows) already writes 56 MB of hidden rows, so
+   a chunk that fits L2 is less than one wave. The smallest chunk the code takes (one wave) against the default 1 GB:
+   transitionUpK 442 -> 472 ms and the down GEMM 217 -> 236 at 261 residues, 1,778 -> 1,893 and 746 -> 968 at 522.
+   Slower: the GEMM loses its larger tile and nothing stays in cache.
+(Strassen for the contraction, by arithmetic only: one level at 784 saves 1/8 of 1.3 ms and costs 18 half-size plane
+additions over 256 channels, ~4 GB of traffic, ~1.5 ms.)
