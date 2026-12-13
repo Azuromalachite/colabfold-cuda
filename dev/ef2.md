@@ -1342,3 +1342,20 @@ lanes each. Now a row pair a group of 8 lanes (16 past 256 channels), a lane C /
 1,633 and 5,979 -> 5,951); Protenix-2 182 -> 164 and 620 -> 586; OpenDDE (384) 338 -> 311 and 1,135 -> 1,052;
 IntelliFold-2 (512) 496 -> 477 and 1,696 -> 1,638. (Eight lanes at 512 channels is 128 floats a lane and spills:
 592 and 2,300.) The sums are taken in another order; both gates pass with nothing moved.
+
+### triInI8K a term at a time, and two tries at its epilogue: nothing taken (2026-12-13)
+
+The same harness over the real kernel (256 channels, bf16 pair and planes), us a call at 261 / 522 / 783 tokens:
+the kernel 226 / 714 / 1,493; no MMAs 178 / 563 / 1,180 (21%); the pair rows from 16 KB 224 / 729 / 1,536 and the
+planes' and t2's stores into 4 MB 229 / 716 / 1,494 (its traffic is free); no weight staging 203 / 647 / 1,354; no
+LayerNorm of the rows 189 / 613 / 1,292 (14%); no epilogue at all (the accumulators folded into a register) 145 / 468 /
+985 (35%), of which the arithmetic alone is 24% (stores, barrier and copy-out dropped, arithmetic kept: 199 / 641 /
+1,346). Two rewrites of that arithmetic, neither faster: the mask and the sigmoid's halves folded into the output scales
+(p + p tanh(q): ten operations a value to seven) 228 / 719 / 1,487; a round's sixteen values scaled at a time instead
+of both rounds' 714 -> 707 at 522. The kernel is at its 128 registers either way (ptxas: no spill).
+
+### The contraction's planes at a 64-byte row stride: 3-4%, not taken (2026-12-13)
+
+The H100 agent's finding (their 16:08 note) on this card's library contraction, 256 channels bf16, the leading dimension
+padded past n: n 528 at ld 528 / 544 / 576: 477 / 472 / 457 us; n 784 at 784 / 800 / 832: 1,264 / 1,252 / 1,229;
+n 264: 145 / 141 / 141. About 0.5% of an ESMFold2.1 trunk for a second stride through every plane kernel.
