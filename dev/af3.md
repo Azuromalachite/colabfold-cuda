@@ -4056,3 +4056,18 @@ resident harness for the short range.
 (Mol-1 -116 ms, Chai-1 -77, Protenix-2 -51 of the trunk at 261 since). Everything landed on this branch since the table is
 byte-identical to before it (PDBs compared a model), so no new 8-bit operand and no new seed-spread case came with it;
 the one approximation measured - an s8 triangle contraction, emulated - is in the section above and did not land.
+
+### An INT8 pair attention on the A100: the fold tolerates 8-bit q, k, v; the arithmetic says it cannot pay; not built (2026-12-13)
+
+Accuracy first, emulated (temporary: every (position, head) q, k and v vector of AlphaFold 3's D = 32 pair attention
+rounded to 127 levels of its own maximum before flashGrid2R; reverted): seed-spread, 8 seeds, PASS at 261 tokens (pLDDT
++0.00, CA median 0.599 against 0.598 A) and at 783 (pLDDT -0.02, chains alone 0.748 against 0.725 A, p 0.52). So the
+operands are not the obstacle (the probabilities were not emulated).
+Why it was not built: INT8 here doubles the MMA rate but needs an int->float conversion and two scale multiplies an
+OUTPUT, and this kernel's products are shallow. Q K^T at D = 32 is two m16n8k16 a (16 x 8) score tile in f16 against one
+m16n8k32 in s8 - one MMA saved (~1.5 ns an SM) for 4 conversions + 8 multiplies a lane; P V a 48-key tile is 3 k-steps
+against 2 (keys padded to 64), with P scaled by each key's V scale and rounded (24 values a lane) and 16 conversions a lane
+a tile, since a tile's probabilities carry their own scale. In the contraction harness (section above) the conversions
+alone cost as much as the products at a depth of ~261; at depths of 32 and 48 they cost several times them. e4m3 on
+Hopper/Blackwell has no such step, which is why flash8 pays there (and only -3 to -11% of a trunk). The int32 score
+accumulators would also take the kernel from 168 to ~192 registers: two blocks an SM in place of three.

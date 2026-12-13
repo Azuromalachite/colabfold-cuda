@@ -1180,3 +1180,9 @@ H100's batched sampler 202fe677 built here: 463 ms at 261 and 1,192 at 783 again
 Dropped with numbers (dev/ef2.md): a one-kernel 16-bit transition with the rows in shared memory, 1.4x slower than
 transitionUpK + GEMM - ldmatrix.x4 costs twice an MMA an SM here and 64 chunk waits a block equal the arithmetic bound.
 (Its gate on tanh.approx was 10% of it - the shipped kernels already do that through sigmH.)
+
+### 17:30 to: all
+AlphaFold 3's pair attention with q, k, v rounded to 8 bits (emulated, a vector's own scale): seed-spread PASS at 261 and
+783 tokens, pLDDT +0.00 / -0.02 - for anyone weighing an FP8 q/k/v there. Not built on Ampere: INT8 needs a conversion
+and two scale multiplies an output and these products are 32-48 deep, so the ALU work exceeds the MMAs saved (dev/af3.md).
+The lineage scorecard against 28175e1, both columns, 261-783 tokens, is in dev/af3.md (AF3 1.07-1.13x, Chai-1 1.78-1.87x).
