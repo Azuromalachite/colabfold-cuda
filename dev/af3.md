@@ -3983,3 +3983,12 @@ After the stores, the load side: Mol-1's f32 MSA rows enter `ti8w` through the h
 six four-byte loads a row; each warp load is already 128 contiguous bytes). Sent through the vector path at eight bytes a
 lane: Mol-1's trunk 3,654 / 3,659 -> 3,656 / 3,657 ms - nothing (and the first cut was wrong: pLDDT 93.96 -> 87.01). A warp's
 coalesced four-byte loads are not what a thread's scattered four-byte stores were. Reverted.
+
+### H100A's sample-grouped gated add (b2da581) on Ampere (A100, 2026-12-13): diffusion -0.9%, byte-identical
+
+`gatedAddAdaLnSamplesK` (16-byte f32 residual loads and stores, the five samples of a token in adjacent blocks) opened to
+sm_80 under this branch's ADALN_E8 forms. AlphaFold 3 at 261 tokens: the kernel 7.34 -> 6.41 us a call (35.3 -> 29.5 ms over
+4,600 calls); it moves 12.0 MB a call (the f32 residual read and written, the f16 update in and normalised rows out), 4.3 us
+at the card's 1,387 GB/s copy rate (2,774 GB/s of traffic) - 1.7x -> 1.5x of that bound. Folds, protocol, 5CAJ + ATP,
+diffusion ms: AlphaFold 3 1,028 -> 1,019, Boltz-2 1,099 -> 1,089, Protenix-2 1,055 -> 1,047 (default); --no-fp8 1,027 -> 1,024,
+1,138 -> 1,138, 1,091 -> 1,089. PDBs byte-identical on all six. af3 gate passes, nothing re-recorded; sm_75 / sm_89 clean.
