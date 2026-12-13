@@ -4208,3 +4208,24 @@ pLDDT, default / --no-fp8, at 261, 522, 783, 1,044, 1,305: Chai-1 94.00 / 93.99,
 92.74 / 92.56; RoseTTAFold3 87.52 / 87.61, 82.84 / 82.81, 82.58 / 82.57, 82.42 / 82.42, 82.25 / 82.24; OpenBind-0 92.12 / 91.87,
 88.64 / 88.56, 86.65 / 86.65, 86.13 / 85.85, 84.89 / 85.28. The 8-bit forms cost ESMFold2 0.1-0.3 and OpenDDE 0.1-0.5 (it
 grows with length: the next accuracy item); the rest are within their seed noise.
+
+## The 16-bit column made honest, and the H100 agent's 16-bit fused widening (482dcfd) (09:13 on 2026-12-13)
+
+**🔴 My --no-fp8 figures for the wide models were not 16-bit.** `tinw90::enabled()` asked `hopperKernels()`, not
+`fp8TriHopper()`, so under --no-fp8 the 384- and 512-channel triangle input still multiplied an e4m3 plane by e4m3 weights
+(tinw90RK, 9% of OpenDDE's fold there); and 482dcfd's own fix does the same for the wide triangle OUTPUT (toutw90) and the
+denoiser's dgemm90. With both, `LF_E8_SAT=1 --no-fp8` reaches no 8-bit operand on any model and the profile holds no e4m3
+kernel. The honest 16-bit column at 261 tokens, protocol folds against 28175e1: OpenDDE 2,669.7 -> 2,417.6 ms (**1.10x**,
+where I had reported 1.21x), IntelliFold-2 3,351.7 -> 3,045.1 (**1.10x**, not 1.26x), OpenDDE-v2 3,298.6 ms. The other
+models' 16-bit paths never took those kernels.
+**482dcfd's 16-bit fused widening + SwiGLU (upSwigluF16Pers1K)**, --no-fp8, 261 tokens, 40ed605 -> this, fold ms: AlphaFold
+3 784.5 -> 771.0 (diffusion 401.6 -> 388.4), Boltz-2 1,228.8 -> 1,201.3, OpenBind-0 812.2 -> 774.4, Protenix-2 1,570.3 ->
+1,533.5, ESMFold2.1 1,070.5 -> 1,063.1; Chai-1 level, RoseTTAFold3 +1.5 ms. The default column level on all nine.
+**The wide triangle input's plane clipped too** (the probe's new site, tinw90.x8): the LayerNorm'd plane was written e4m3
+at x16 (28) and 214-249 values a million sat at the ceiling for OpenDDE at 261-783 tokens, ~30 for IntelliFold-2 and
+OpenDDE-v2. Now x4 (`tinw90::XSC`): none. It is NOT what costs OpenDDE its 0.1-0.5 pLDDT on the 8-bit path - protocol
+pLDDT x16 / x4: 96.30 / 96.30, 91.10 / 90.87, 89.15 / 89.10 at 261 / 522 / 783 tokens (--no-fp8 96.41 / 91.27 / 89.53) -
+that is the forms' own 3-bit mantissa (glu90Fp8's -0.17 was measured on 12-12). ATP bonds over twelve seeds, x16 / x4:
+OpenDDE 0.0501 / 0.0504 A, IntelliFold-2 0.0583 / 0.0488 (its seed-4 outlier of 0.164 gone), OpenDDE-v2 0.0539 / 0.0605
+(a seed at 0.146 where x16 had one at 0.083): an outlier a dozen seeds either way on these models, the means level.
+af3, ef2 and af2 gates pass unmoved.

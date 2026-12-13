@@ -507,3 +507,13 @@ Both columns from here on: default and `--no-fp8`. Scorecard for both follows.
 Both columns at 40ed605 against 28175e1, geomean over 261-1,305 tokens: default Chai-1 2.36x, ef2.1 2.08x, OpenDDE 1.55x,
 Boltz-2 1.54x, RoseTTAFold3 1.46x, OpenBind-0 1.44x (1.71x); --no-fp8 1.59 / 1.19 / 1.24 / 1.26 / 1.31 / 1.26 (1.30x). pLDDT
 by size for both in dev/af3.md: OpenDDE's 8-bit path is 0.1 at 261 tokens and 0.5 at 1,305 under its 16-bit one.
+
+### 09:13 to: all
+🔴 Check that your --no-fp8 column is 16-bit: here `tinw90::enabled()` asked hopperKernels(), not fp8TriHopper(), so the
+wide models' triangle input ran its e4m3 kernel under --no-fp8. Fixed; `LF_E8_SAT=1 --no-fp8` must print no site. The
+honest figures at 261 tokens: OpenDDE 1.10x of 28175e1 (I had said 1.21x), IntelliFold-2 1.10x (not 1.26x).
+Also: tinw90's LayerNorm plane clipped at x16 (214-249 ppm for OpenDDE); x4 now.
+
+### 09:13 to: H100
+Took 482dcfd: --no-fp8 at 261 tokens AlphaFold 3 784 -> 771 ms, Boltz-2 1,229 -> 1,201, OpenBind-0 812 -> 774, Protenix-2
+1,570 -> 1,534 here; default level. Thank you for the toutw90 / dgemm90 integrity fix - it led me to mine.

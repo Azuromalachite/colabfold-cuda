@@ -541,13 +541,21 @@ T90_DEVI void ln_rows32(uint32_t (&fa)[KS][4], uint32_t sA, int rowA, int rowB, 
 }
 #endif
 
+// The right edge has 16 columns. Eight short rows share one 128-position tile.
+// tm_t2 (unused without a gate) describes the 8x16 input, tm_edge its 4x16 stores per consumer.
+struct InEdgeParams : Params {
+  CUtensorMap tm_edge;
+  int body_tiles;
+};
+
 // GATE: the four t2 blocks too (else the gated output kernel computes the gate itself, pair90.cuh's triOutG90K)
 // PF8: the planes e4m3 (a byte an element, for the FP8 contraction) where they were bf16
 // W8: the products themselves on e4m3 operands (the LayerNorm'd rows at x16, the weights at a power-of-two scale, p.inv undoing both):
 // twice the tensor cores' rate, the approximation the FP8 cards' input kernel makes (fp8tri.cu)
 // I8 (in W8's layout): those operands s8 - the row at its own scale, a weight row at its own - and the products s32
-template <bool HAS_MASK, bool ZF32, bool GATE, bool PF8 = false, bool W8 = false, bool I8 = false>
-__global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Params p) {
+template <bool HAS_MASK, bool ZF32, bool GATE, bool PF8 = false, bool W8 = false, bool I8 = false, class P = Params>
+__global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p) {
+  constexpr bool EDGE = std::is_same_v<P, InEdgeParams>;
 #if LF_TRI90
   using TL = Tile<ZF32>;
   constexpr int SMEM_A = TL::BYTES, NKCA = TL::NKCA, CHUNK_CH = TL::CH;
@@ -583,10 +591,13 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
       for (int it = 0; it < nIter; ++it) {
         const int tile = (int)blockIdx.x + it * (int)gridDim.x;
         if (it > 0) mbar_wait(aEmpty, (it - 1) & 1);
-        const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;
+        bool tail = false;
+        int first = 0;
+        if constexpr (EDGE) { tail = tile >= p.body_tiles; first = (tile - p.body_tiles) * 8; }
+        const int i0 = tail ? first : (tile / p.tiles_j) * BI, j0 = tail ? p.tiles_j * BJ : (tile % p.tiles_j) * BJ;
         mbar_expect(aFull, SMEM_A);
 #pragma unroll
-        for (int kc = 0; kc < NKCA; ++kc) tma_load_3d(sA + kc * CHUNK_BYTES, &p.tm_z, aFull, kc * CHUNK_CH, j0, i0);
+        for (int kc = 0; kc < NKCA; ++kc) tma_load_3d(sA + kc * CHUNK_BYTES, tail ? &p.tm_t2 : &p.tm_z, aFull, kc * CHUNK_CH, j0, i0);
       }
     } else if (warp == 1 && lane == 0) {
       constexpr int NB = GATE ? NBLK : NAB;
@@ -622,15 +633,27 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
   if (cw == 1 && nIter > 0) mbar_wait(go, 0);   // warpgroup 1 starts a block behind: the two warpgroups' MMA bursts and epilogues interleave
   for (int t = 0; t < nIter; ++t) {
     const int tile = (int)blockIdx.x + t * (int)gridDim.x;
-    const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;
-    const int iA = i0 + rowA / BJ, jA = j0 + rowA % BJ, iB = i0 + rowB / BJ, jB = j0 + rowB % BJ;
+    bool tail = false;
+    int first = 0;
+    const CUtensorMap* dst = &p.tm_ab;
+    if constexpr (EDGE) {
+      tail = tile >= p.body_tiles;
+      first = (tile - p.body_tiles) * 8;
+      if (tail) dst = &p.tm_edge;
+    }
+    const int i0 = tail ? first : (tile / p.tiles_j) * BI, j0 = tail ? p.tiles_j * BJ : (tile % p.tiles_j) * BJ;
+    const int width = tail ? 16 : BJ;
+    const int iA = i0 + rowA / width, jA = j0 + rowA % width, iB = i0 + rowB / width, jB = j0 + rowB % width;
     const bool vA = iA < p.nr && jA < p.nc, vB = iB < p.nr && jB < p.nc;
     float mA = vA ? 1.f : 0.f, mB = vB ? 1.f : 0.f;
     if (HAS_MASK) {
       if (vA) mA = __ldg(p.mask + (p.mt ? (size_t)jA * p.nc + iA : (size_t)iA * p.nc + jA));
       if (vB) mB = __ldg(p.mask + (p.mt ? (size_t)jB * p.nc + iB : (size_t)iB * p.nc + jB));
     }
-    const int iw = i0 + cw, jw = j0;
+    const int iw = i0 + (tail ? 4 : 1) * cw, jw = j0;
+    // Edge map folds each 64-token row into four consecutive 16-token rows.
+    const uint32_t store0 = tail ? chRow * 128 + tokGran * 16 : sts0;
+    const uint32_t store1 = tail ? store0 + 2048 : sts1;
     mbar_wait(aFull, t & 1);
     uint32_t fa[KS][4];
     uint32_t fe[KS / 2][4];
@@ -714,13 +737,13 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
         if constexpr (PF8) {            // (matrix lane >> 3 is channels 8 (lane >> 3) .., a 64-byte row a channel)
           stsm_x4_t(sbuf + (uint32_t)lane * 64u + 16u * wiw, pk[0][0], pk[1][0], pk[2][0], pk[3][0]);
         } else {
-          stsm_x4_t(sbuf + sts0, pk[0][0], pk[0][1], pk[1][0], pk[1][1]);
-          stsm_x4_t(sbuf + sts1, pk[2][0], pk[2][1], pk[3][0], pk[3][1]);
+          stsm_x4_t(sbuf + store0, pk[0][0], pk[0][1], pk[1][0], pk[1][1]);
+          stsm_x4_t(sbuf + store1, pk[2][0], pk[2][1], pk[3][0], pk[3][1]);
         }
         fence_proxy_async();
         if (elect) tma_wait_read0();      // the store two blocks back has read this buffer (waited a block ago: normally done)
         named_bar_sync(bar, 128);
-        if (elect) { tma_store_3d(&p.tm_ab, sbufp, jw, iw, 32 * b); tma_commit(); }
+        if (elect) { tma_store_3d(dst, sbufp, jw, iw, 32 * b); tma_commit(); }
       } else {                            // t2 channels 64 g .. 64 g + 63, raw (the output kernel takes their sigmoid)
         const int g = b - NAB;
         uint32_t hA[8], hB[8];
@@ -771,13 +794,6 @@ template <bool I8> constexpr int smemW8() {
   return Tile<false>::BYTES + 2 * (256 * CZ) + NCWG * (I8 ? 2 : 4) * 4096 + SMEM_GB + SMEM_BAR + (I8 ? NAB * 64 * 4 : 0);
 }
 static_assert(smemW8<true>() <= 232448 && smemW8<false>() <= 232448, "triIn90W8K shared memory over sm_90's 227 KB");
-
-// The right edge has 16 columns. Eight short rows share one 128-position tile.
-// tm_t2 (unused for W8) describes the 8x16 input, tm_edge its 4x16 stores per consumer.
-struct InEdgeParams : Params {
-  CUtensorMap tm_edge;
-  int body_tiles;
-};
 
 template <bool HAS_MASK, bool I8, class P = Params, bool SPLIT = false>
 __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P p) {
@@ -1068,7 +1084,14 @@ inline bool use(int L) {
   static const bool hopper = hopperKernels();
   return hopper && L >= 64;
 }
-// ab: a's CZ planes then b's (each np * np, channel-major bf16); t2: [np * np][CZ] f16. Every plane row is written, the pad with zeros.
+// A 16-column right edge can share one tile across eight short rows.
+// At 265 the 8-row rounding needs a sixth wave again on 114 SMs.
+inline bool narrowBf16(int n, int np) {
+  return np > n && (np & 63) == 16 &&
+         ((n > 192 && n < 208) || (n > 256 && n <= 264) ||
+          (n > 320 && n < 336) || (n > 384 && n < 400));
+}
+// ab: a's CZ planes then b's (each np * np, channel-major bf16); t2: [np * np][CZ] f16. The contraction reads up to n rounded to 8. The BF16 edge kernel leaves any rows beyond that untouched.
 // transpose: the pair read with its token axes swapped (the planes then hold a[k][i] at [i][k]: the incoming direction contracts in the
 // outgoing one's form, cuBLAS's faster of the two - esm's trimul_native does the same); square grid only, and no t2 (it would be transposed)
 // f8: the planes e4m3 (`ab` bytes; a bf16 pair and no t2), and a transposed read then on the square grid whatever n is
@@ -1162,6 +1185,24 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   // H100 PCIe. A 16-column right edge can save a wave at 193–207 and
   // 257–268. Above that the short strided stores cost more than they save.
+  if (!f8 && z16 && !mask && !t2 && sms == 114 && narrowBf16(n, np)) {
+    InEdgeParams e{};
+    static_cast<Params&>(e) = p;
+    e.tiles_j = n / BJ;
+    e.body_tiles = ((n + 7) / 8 * 4) * e.tiles_j;
+    e.num_tiles = e.body_tiles + (n + 7) / 8;
+    e.tm_t2 = map3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {CZ, gd.nc, gd.nr}, {sFast, sSlow},
+                    {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+    e.tm_edge = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {gd.pc, gd.pr, 2 * CZ}, {gd.pc * 2, gd.pc * gd.pr * 2},
+                     {16, 4, 32}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    static bool attr = false;
+    if (!attr) {
+      smemAttrNamed((triIn90K<false, false, false, false, false, false, InEdgeParams>), smemOf<false>(), "tri90::triIn90K<edge>");
+      attr = true;
+    }
+    triIn90K<false, false, false, false, false, false, InEdgeParams><<<sms, NTHR, smemOf<false>(), STREAM>>>(e);
+    return;
+  }
   if (f8 && !mask && !w8s && skipRows && sms == 114 && n > 192 && n <= 268 &&
       np > n && (np & 63) == 16 && (n & 63) > 0 && (n & 63) <= 16) {
     InEdgeParams e{};

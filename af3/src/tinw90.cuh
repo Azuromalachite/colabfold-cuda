@@ -27,7 +27,13 @@ struct Params {
   const unsigned* mxBits;    // the weight tiles' largest magnitude (a positive float's bits): the e4m3 scale is made from it
 };
 
-// f16 [pp][C] -> e4m3 at x16 (the LayerNorm'd plane; the rows past pp zero)
+// THE PLANE'S SCALE. The LayerNorm'd plane was written e4m3 at x16 - saturation at 28 - and 30 (IntelliFold-2, OpenDDE-v2)
+// to 214 (OpenDDE) of its values a million sat at the ceiling (LF_E8_SAT, 261 tokens). x4 holds 112
+#ifndef LF_TINW_XSC
+#define LF_TINW_XSC 4.f
+#endif
+constexpr float XSC = LF_TINW_XSC;
+// f16 [pp][C] -> e4m3 at XSC (the LayerNorm'd plane; the rows past pp zero)
 __global__ void planeE8K(const half* __restrict__ x, uint8_t* __restrict__ out, size_t e8) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= e8) return;
@@ -35,7 +41,7 @@ __global__ void planeE8K(const half* __restrict__ x, uint8_t* __restrict__ out, 
   const half2* h = reinterpret_cast<const half2*>(&v);
   uint32_t w[4];
 #pragma unroll
-  for (int k = 0; k < 4; ++k) { const float2 f = __half22float2(h[k]); const __nv_fp8x2_e4m3 q(make_float2(f.x * 16.f, f.y * 16.f)); w[k] = *reinterpret_cast<const uint16_t*>(&q); }
+  for (int k = 0; k < 4; ++k) { const float2 f = __half22float2(h[k]); const __nv_fp8x2_e4m3 q(make_float2(f.x * XSC, f.y * XSC)); w[k] = *reinterpret_cast<const uint16_t*>(&q); }
   reinterpret_cast<uint2*>(out)[i] = make_uint2(w[0] | (w[1] << 16), w[2] | (w[3] << 16));
 }
 // the largest power of two that keeps the weights inside e4m3 (448), from their largest magnitude
@@ -96,7 +102,7 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
   const int G = (int)gridDim.x / LY::NT, t = (int)blockIdx.x % LY::NT, grp = (int)blockIdx.x / LY::NT;
   const int nItB = (p.rowTiles - grp + G - 1) / G;                     // the block's row tiles: grp + k G; this warpgroup takes k = R i + wg
   const int nIt = (nItB - wg + R - 1) / R;
-  const float inv = 1.f / (16.f * scaleOf(p.mxBits));
+  const float inv = 1.f / (XSC * scaleOf(p.mxBits));
   if (tid == 0) {
     for (int s = 0; s < R * ST + 2; ++s) barInit(reinterpret_cast<uint64_t*>(smem + LY::BAR_O) + s, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -248,7 +254,7 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p) 
   const int nIt1 = p.rowTiles > me + G ? (p.rowTiles - me - G + 2 * G - 1) / (2 * G) : 0;
   const int nItMe = wg == 0 ? nIt0 : nIt1;
   const int L = nIt0 * LY::NT;       // weight loads this block makes
-  const float inv = 1.f / (16.f * scaleOf(p.mxBits));
+  const float inv = 1.f / (XSC * scaleOf(p.mxBits));
   if (tid == 0) {
     for (int s = 0; s < 6; ++s) barInit(bars + s, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -449,7 +455,9 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p) 
 }
 
 // where it runs: a Hopper card, C 384 or 512 (AF3_TINW90=0 for triInGemmK). X: the LayerNorm'd plane f16 [pp][C]; wTiles: triInGemmK's
-inline bool enabled() { static const bool on = hopperKernels() && !(getenv("AF3_TINW90") && !atoi(getenv("AF3_TINW90"))); return on; }
+// (fp8TriHopper, not hopperKernels: the kernel multiplies an e4m3 plane by e4m3 weights whatever its output planes are, and
+// under --no-fp8 it ran all the same - the 16-bit column of the wide models was not 16-bit until 2026-12-13)
+inline bool enabled() { static const bool on = fp8TriHopper() && !(getenv("AF3_TINW90") && !atoi(getenv("AF3_TINW90"))); return on; }
 // the plane's buffer where the kernel will run ([rowTiles x 64][C] bytes, the rows past pp zero), else null
 template <int C>
 inline uint8_t* plane(size_t pp) {

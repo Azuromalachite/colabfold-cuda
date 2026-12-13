@@ -566,7 +566,7 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
   static const int mode = [] {
     if (!hopperKernels()) return 0;
     if (const char* e = getenv("AF3_TOUTW90")) return atoi(e);
-    return 1;
+    return fp8TriHopper() ? 1 : 2;
   }();
   if (!mode || !pair16 || (C != 384 && C != 512) || L < h90TriMin() || (Lp % 8)) return false;
 

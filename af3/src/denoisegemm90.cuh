@@ -691,7 +691,7 @@ inline void makeMap2D(CUtensorMap* m, CUtensorMapDataType dt, const void* ptr,
 
 inline int stageMask() {
   static const int m = [] {
-    if (!fp8TriHopper()) return 0;
+    if (!hopperKernels()) return 0;
     if (const char* e = getenv("AF3_DGEMM90"); e && !atoi(e)) return 0;
     if (const char* e = getenv("AF3_DGEMM90_MASK")) return atoi(e);
     return 15;
@@ -762,7 +762,7 @@ inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, in
 
 // --- Stage 1: FP8 outProj (M x 768 @ 768 x 768^T -> f16[M, 768]) ---
 inline bool useFp8Out(int M, int K, int N) {
-  return (stageMask() & 1) && K == 768 && N == 768 && M >= 64 && M <= 1536;
+  return fp8TriHopper() && (stageMask() & 1) && K == 768 && N == 768 && M >= 64 && M <= 1536;
 }
 inline void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
   if (M <= 128)       launchFp8Tile<1, 32, 6, 2>(x8, w8, out, M, 768, 768, alpha);
@@ -773,7 +773,7 @@ inline void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, fl
 
 // --- Stage 2: FP8 downProj (M x 1536 @ 768 x 1536^T -> f16[M, 768]) ---
 inline bool useFp8Down(int M, int K, int N) {
-  return (stageMask() & 2) && K == 1536 && N == 768 && M >= 192 && M <= 1536;
+  return fp8TriHopper() && (stageMask() & 2) && K == 1536 && N == 768 && M >= 192 && M <= 1536;
 }
 inline void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
   if (M <= 512)       launchFp8Tile<1, 64, 12, 1>(x8, w8, out, M, 768, 1536, alpha);
@@ -796,13 +796,14 @@ inline void runF16Qkv(const half* x, const half* wKMajor, half* out, int M) {
   else                launchF16Ct<2, 256,  4, 1>(x, wKMajor, out, M, 3072, 768);
 }
 
-// --- Stage 4: FP16 outProj (M x 768 @ 768 x 768^T -> f16[M, 768], ESMFold2) ---
+// --- Stage 4: FP16 outProj (M x 768 @ 768 x 768^T -> f16[M, 768], ESMFold2 & AF3 --no-fp8) ---
 inline bool useF16Out(int M, int K, int N) {
-  return (stageMask() & 8) && K == 768 && N == 768 && ((M >= 160 && M <= 512) || (M > 768 && M <= 1024));
+  return (stageMask() & 8) && K == 768 && N == 768 && ((M >= 160 && M <= 512) || (M > 768 && M <= 1536));
 }
 inline void runF16Out(const half* x, const half* wKMajor, half* out, int M) {
-  if (M <= 512) launchF16Ct<1,  64, 12, 1>(x, wKMajor, out, M, 768, 768);
-  else          launchF16Ct<1, 128,  6, 1>(x, wKMajor, out, M, 768, 768);
+  if (M <= 512)       launchF16Ct<1,  64, 12, 1>(x, wKMajor, out, M, 768, 768);
+  else if (M <= 1024) launchF16Ct<1, 128,  6, 1>(x, wKMajor, out, M, 768, 768);
+  else                launchF16Ct<1, 192,  5, 1>(x, wKMajor, out, M, 768, 768);
 }
 
 } // namespace dgemm90

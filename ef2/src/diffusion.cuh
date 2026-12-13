@@ -1252,6 +1252,10 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
         dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gh), wDn.first, reinterpret_cast<half*>(o), T, 32.f / wDn.second);
       else
         fp8GemmTN(C, T, Hd, 32.f / wDn.second, wDn.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
+    } else if (!useUp8 && !down8 && oH && upSw90 && upsw90::useF16(T, C, Hd)) {
+      const half* wUp = upsw90::packUpW16(Fh(B + "transition/swishWeights"), C, Hd);
+      upsw90::runF16(xh, wUp, gh, T, C, Hd);
+      ltGemm(gh, Fh(B + "transition/outWeights"), o, true, T, Hd, C, nullptr, false, 0.f);
     } else {
       float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
       // (the widening f16 from its GEMM and SwiGLU from f16, where it was f32 rows: half their bytes)

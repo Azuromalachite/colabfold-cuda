@@ -1143,6 +1143,32 @@ inline int trianglePlaneSize(int n) {
   }
   return np8;
 }
+
+// The 16-bit path uses ESMFold2's Hopper kernels without the intermediate
+// gate tensor. A padded square grid can transpose the incoming operands
+// on load, so both directions contract with the same GEMM layout. (H100A f047871)
+inline bool hopperTriangle16(int n) {
+  return PAIR16 && !fp8TriHopper() && tri90::use(n) && tri90::smCount() == 114;
+}
+inline void triangle256Bf16(float* pair, const float* mask, int n, int np, const std::string& pre,
+                            bool outgoing, float alpha, float* residual, float* output = nullptr) {
+  constexpr int C = tri90::CZ;
+  const size_t plane = (size_t)np * np;
+  auto* a = scratch<__nv_bfloat16>("tri.abf", 2 * plane * C);
+  auto* b = a + plane * C;
+  auto* prod = scratch<__nv_bfloat16>("tri.pbf", plane * C);
+  const bool transpose = !outgoing && np != n;
+  tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", a, nullptr, n, np, transpose);
+  if (np == n) {
+    triContractBf16(outgoing, np, plane, C, alpha, a, b, prod);
+  } else {
+    const int le = (n + 7) / 8 * 8;
+    bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, le, le, le, alpha, transpose ? a : b, np, plane,
+              transpose ? b : a, np, plane, prod, np, plane, C);
+  }
+  tri90::triOutGated(prod, pair, n, np, pre + ".", residual, output);
+}
+
 // For the first update of a parallel block, read the residual from the input
 // but store the result in a different buffer. Later updates add in place there.
 inline void triangle256(float* pair, const float* mask, int n, int np8, const std::string& pre, bool outgoing,
@@ -1251,6 +1277,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       // 25 / 320 21, 528 81 / 544 65, 688 151 / 704 105). AF3_LP32=0 for 16)
       const int np8 = trianglePlaneSize(n);
       const size_t cs8 = (size_t)np8 * np8;
+      if (C == tri90::CZ && hopperTriangle16(n)) {
+        triangle256Bf16(pair, mask, n, np8, pre, outgoing, alpha, into(pair));
+        return;
+      }
       if (f8) {
         using F8 = __nv_fp8_e4m3;
         __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
