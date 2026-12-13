@@ -1870,7 +1870,8 @@ __global__ void __launch_bounds__(WARPS * RR * 32, MINB) flash8(const half* __re
       if (q8 & 2) {
         constexpr float u = 1.f / 255.f;
         // (q8 bit 4: the output transposed, at [i][rl] - the column direction's, whole pair, as flashGrid2RDirect's trOut; bit 8: bf16)
-        auto put = [&](int i, float x, float y) {
+#ifdef FLASH8_OUT_SCATTER
+        auto put = [&](int i, int, float x, float y) {
           if (q8 & 16) {       // (bit 16: the output e4m3 at FLASH8_OUT_SCALE, a byte an element - the output projection then an FP8 GEMM)
             const half2 hh = __floats2half2_rn(x * FLASH8_OUT_SCALE, y * FLASH8_OUT_SCALE);
             *reinterpret_cast<unsigned short*>(reinterpret_cast<uint8_t*>(out) + ((q8 & 4) ? (size_t)i * n + rl : rl * n + i) * (size_t)W + h * D + e) =
@@ -1881,13 +1882,27 @@ __global__ void __launch_bounds__(WARPS * RR * 32, MINB) flash8(const half* __re
           if (q8 & 8) { *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(x, y); }
           else { *reinterpret_cast<half2*>(dst) = __floats2half2_rn(x, y); }
         };
+#else
+        // (staged a warp's 16 rows, then 16 bytes a store below: these were two- and four-byte stores. The same bytes.
+        // FLASH8_OUT_SCATTER at build for that form)
+        auto put = [&](int, int lr, float x, float y) {
+          uint8_t* Os = smem + (size_t)(rg * WARPS + warp) * 16 * (2 * D + 16) + lr * (2 * D + 16);
+          if (q8 & 16) {
+            const half2 hh = __floats2half2_rn(x * FLASH8_OUT_SCALE, y * FLASH8_OUT_SCALE);
+            *reinterpret_cast<unsigned short*>(Os + e) = (unsigned short)e4m3x2(*reinterpret_cast<const uint32_t*>(&hh));
+            return;
+          }
+          if (q8 & 8) { *reinterpret_cast<__nv_bfloat162*>(Os + 2 * e) = __floats2bfloat162_rn(x, y); }
+          else { *reinterpret_cast<half2*>(Os + 2 * e) = __floats2half2_rn(x, y); }
+        };
+#endif
         if (live && i0 < n) {
           const uint8_t* gp = reinterpret_cast<const uint8_t*>(qkvg + (rl * n + i0) * (size_t)(4 * W) + 3 * W) + h * D + e;
-          put(i0, o[mt][et][0] / l0 * (gp[0] * u), o[mt][et][1] / l0 * (gp[1] * u));
+          put(i0, g, o[mt][et][0] / l0 * (gp[0] * u), o[mt][et][1] / l0 * (gp[1] * u));
         }
         if (live && i1 < n) {
           const uint8_t* gp = reinterpret_cast<const uint8_t*>(qkvg + (rl * n + i1) * (size_t)(4 * W) + 3 * W) + h * D + e;
-          put(i1, o[mt][et][2] / l1 * (gp[0] * u), o[mt][et][3] / l1 * (gp[1] * u));
+          put(i1, g + 8, o[mt][et][2] / l1 * (gp[0] * u), o[mt][et][3] / l1 * (gp[1] * u));
         }
         continue;
       }
@@ -1902,6 +1917,21 @@ __global__ void __launch_bounds__(WARPS * RR * 32, MINB) flash8(const half* __re
           __floats2half2_rn(o[mt][et][2] / l1 / (1.f + __expf(-a.x)), o[mt][et][3] / l1 / (1.f + __expf(-a.y)));
       }
     }
+#ifndef FLASH8_OUT_SCATTER
+    if (q8 & 2) {
+      static_assert((size_t)RR * WARPS * 16 * (2 * D + 16) <= 2 * STAGE, "the staged output rows fit the stages' memory");
+      __syncwarp();
+      const uint8_t* Os = smem + (size_t)(rg * WARPS + warp) * 16 * (2 * D + 16);
+      const int rowBytes = (q8 & 16) ? D : 2 * D, pieces = rowBytes / 16;
+      for (int u = lane; u < 16 * pieces; u += 32) {
+        const int lr = u / pieces, c = (u % pieces) * 16, i = q0 + warp * 16 * MT + mt * 16 + lr;
+        if (live && i < n)
+          *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(out) + (((q8 & 4) ? (size_t)i * n + rl : rl * n + i) * (size_t)W + h * D) * ((q8 & 16) ? 1 : 2) + c) =
+            *reinterpret_cast<const uint4*>(Os + lr * (2 * D + 16) + c);
+      }
+      __syncwarp();
+    }
+#endif
   }
 #endif
 }

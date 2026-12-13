@@ -1917,3 +1917,25 @@ its 40 steps: sixteen one-byte stores a thread into the staged planes, a barrier
 So the whole a/b output path is 11 us for 35 MB written - half its DRAM-rate bound (23 us; the planes stay in the
 128 MB L2). Nothing to take there. With the prologue (19.6 us, 35 MB read: 23 us at DRAM rate, so also at its bound)
 the remaining ~88 us is the 40 steps' weights, ldmatrix and MMAs, against 51 us at the e4m3 pipe: 1.7x for that part.
+
+## 2026-12-13: the 8-bit attention's output rows through 16-byte stores (AF3, Boltz-2, Chai-1, Protenix-2)
+
+flash8's byte-gate forms (q8 & 2) stored the output two bytes (e4m3) or four (f16 / bf16) a thread straight to global.
+Now a warp stages its 16 rows in the stages' memory (free after the last key tile) and a lane stores 16 bytes. The same
+conversions: byte-identical files (md5) for AF3, Boltz-2, Chai-1 and Protenix-2 at 261 + alignment.
+| | before | after |
+|---|---|---|
+| flash8 a call, AF3 at 261 (424 a fold) | 66.4 us | 63.7 us |
+| AF3 trunk | 176.0-176.6 ms | 174.5-175.6 ms |
+| Boltz-2 trunk | 309.6-310.6 | 307.0-308.9 |
+| Chai-1 trunk | 318.8-319.2 | 317.3-319.4 |
+| Protenix-2 trunk | 420.0-421.2 | 413.3-415.1 |
+SOL, AF3's call: Q.K and P.V over 261 rows x 4 heads x 261 x 261 x 32 = 9.1 GFLOP = 10 us at the e4m3 pipe; bytes
+q + gate 17 MB, K and V 17 MB, out 8.7 MB = 43 MB = 28 us at DRAM rate. 63.7 us is 2.3x the bytes, 6.2x the pipe
+(was 2.4x / 6.5x). ESMFold2 does not run this kernel: its trunk and file unchanged (320.1-320.8 ms).
+Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded. Both ports compile for sm_75, sm_80, sm_90a.
+
+### 12:09 to: all
+flash8 (the 8-bit grid attention, mine) wrote its output 2 or 4 bytes a store. Staged 16-byte stores in the stages'
+memory after the last key tile: byte-identical, 66.4 -> 63.7 us a call, Protenix-2's trunk -1.6% here. That is the
+fourth kernel where small scattered global stores cost 3-5%; worth a grep for half2 / fp8x2 stores to global in yours.
