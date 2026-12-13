@@ -516,6 +516,8 @@ static int foldMain(int argc, char** argv) {
   {   // (pairtrack.cuh's F8_256_HOLD: set every fold - a resident server folds other models and lengths after this one)
     static const int f8Max = getenv("AF3_F8_256_MAX") ? atoi(getenv("AF3_F8_256_MAX")) : 300;
     F8_256_HOLD = M.flag("trunk.dialect.protenixScores") && t.n > f8Max;
+    static const int g8Max = getenv("AF3_TI8W_F8_MAX") ? atoi(getenv("AF3_TI8W_F8_MAX")) : 300;
+    TI8W_F8_HOLD = M.flag("trunk.dialect.structuralTokens") && t.C == 384 && t.n > g8Max;
   }
   printf("trunk: %d tokens, %d MSA rows, pair %d, single %d, msa %d; %s path\n", t.n, t.S, t.C, t.Cs, t.Cm,
          fast ? "f16" : "f32");

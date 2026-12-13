@@ -845,6 +845,10 @@ inline uint8_t* tri90_wpool8(size_t n) { return wpool<uint8_t>(n); }
 // its homotrimer, 783 tokens: 87.85 / 88.57 / 88.56. Chai-1 holds with them at 783 (89.54 with its 8-bit attention output
 // off, main 89.55). The trunk gives back 11-12% there. AF3_F8_256_MAX: the tokens to which Protenix-2 keeps them (300)
 inline bool F8_256_HOLD = false;
+// ...and OpenDDE's (384 channels) e4m3 gated rows in the wide INT8 transition, held off past 300 tokens: level with main at
+// 261 (96.35 / 96.36), -0.18 pLDDT on every seed at 522 and 783 (91.39 / 91.57, 89.64 / 89.82), and with these rows f16
+// again 91.55 and 89.79. OpenDDE-v2, IntelliFold-2 and Mol-1 are level at 522 with it and keep it. Set by af3.cu a fold
+inline bool TI8W_F8_HOLD = false;
 namespace f8t256 {
 struct W { const __nv_fp8_e4m3* wt = nullptr; float inv = 1.f; };
 // the e4m3 tiles of a triangle's f16 tiles (triInTiles' at 16 columns), at a power-of-two scale that fills e4m3's range - once a
@@ -1657,7 +1661,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
       // 3,158 ms, OpenDDE-v2 3,414 -> 3,246, OpenDDE 2,517 -> 2,427; ligand bonds of 5CAJ + ATP level over 24 seeds each,
       // OpenDDE's pLDDT -0.08 (94.34 -> 94.26). AF3_TI8W_F8=0 off)
       static const bool g8On = !(getenv("AF3_TI8W_F8") && !atoi(getenv("AF3_TI8W_F8")));
-      if (g8On && fp8Tensor() && ccMajor() == 12) {
+      if (g8On && !TI8W_F8_HOLD && fp8Tensor() && ccMajor() == 12) {
         static std::map<const half*, std::pair<uint8_t*, float>> packed8;
         static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
         (void)hook;

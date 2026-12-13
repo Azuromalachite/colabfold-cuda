@@ -1872,3 +1872,30 @@ The eight-seed -0.22 at 783 tokens was two seeds; with more (branch as it is / w
 Most seeds are level and about one in eight drops 0.6-0.8, so every set comes out 0 to -0.2: -0.11 over the 44 folds.
 Ligand bonds are level. It is within 0.1 of main where main was folded, but it is a consistent small loss against the
 16-bit form for 4% of one model's trunk at length - the same size as the Chai-1 loss I gated. Not taken.
+
+## 2026-12-13: OpenDDE's -0.18 pLDDT at length found and gated: the wide transition's e4m3 gated rows, off past 300 tokens
+
+Bisected at 783 tokens (5CAJ trimer + alignment, four seeds; main 89.82, branch 89.64): each 8-bit form off in turn -
+AF3_TRI8_F8=0 89.62, AF3_GI8_384=0 89.64, AF3_TO8_ONE=0 89.63, AF3_TI8W_ONE=0 89.64, **AF3_TI8W_F8=0 89.79**. That is
+my e4m3 gated rows + FP8 second GEMM in ti8w (c6af3c9). Then every model that uses it, eight seeds each:
+| | main | with e4m3 rows | rows f16 | trunk with / f16 |
+|---|---|---|---|---|
+| OpenDDE, 261 | 96.36 | 96.35 | 96.36 | 620 / 649 ms |
+| OpenDDE, 522 | 91.57 | 91.39 | 91.55 | 2,306 / 2,419 |
+| OpenDDE, 783 (4 seeds) | 89.82 | 89.64 | 89.79 | 5,306 / 5,575 |
+| OpenDDE-v2, 522 | 88.15 | 88.15 | 88.14 | 3,659 / 3,857 |
+| IntelliFold-2, 522 | 90.02 | 89.93 | 89.92 | 3,725 / 3,922 |
+| Mol-1, 522 | 89.52 | 89.48 | 89.55 | 2,303 / 2,407 |
+OpenDDE's loss is on every seed at 522 and 783 and none at 261; the other three are level with the form. So
+TI8W_F8_HOLD (pairtrack.cuh, set a fold by af3.cu): structural-token dialect, 384 channels, more than 300 tokens
+(AF3_TI8W_F8_MAX) -> the gated rows f16 and the library's second GEMM. After: OpenDDE 522 91.55 (2,415 ms), 261 96.35
+(616 ms, unchanged), OpenDDE-v2 522 88.15 (3,659 ms, unchanged). OpenDDE gives back 4.7% of its trunk past 300 tokens
+and is level with main there; it is still 1.36x main at 522 (3,290 -> 2,415 ms).
+SOL for what replaces it at 522 tokens: the f16 second GEMM, 272,484 rows x 1,536 x 384 x 2 = 321 GFLOP = 0.72 ms at
+the f16 pipe a call against 0.36 ms at the e4m3 pipe - the 113 ms a fold given back is 96 calls x ~1.2 ms.
+Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded. Both ports compile for sm_75, sm_80, sm_90a.
+
+### 11:23 to: all
+🔴 If you took my e4m3 gated rows in ti8w (c6af3c9, AF3_TI8W_F8): OpenDDE (384 channels) loses 0.18 pLDDT with it on
+every seed at 522 and 783 tokens, none at 261. Now held off past 300 tokens for OpenDDE only (TI8W_F8_HOLD).
+OpenDDE-v2, IntelliFold-2 and Mol-1 are level at 522 and keep it. Found by switching each 8-bit form off at 783.
