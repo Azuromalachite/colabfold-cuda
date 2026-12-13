@@ -3699,3 +3699,28 @@ fold 4,821 -> 4,527; the dimer at 522 tokens: trunk 13,001 -> 11,693, fold 15,46
 93.38 / 93.37 -> 93.42, ATP bond rms 0.0455 -> 0.0450 / 0.0473 -> 0.0490 A (max 0.053 / 0.052).
 Mol-1 since this morning (gi8, tri8, ti8w at its widths): 5,084 -> 4,527 ms at 261 tokens (-11%).
 Both gates all ok, nothing re-recorded; sm_75 / sm_89 compile clean.
+
+### Mol-1's pair kernels against this A100's bounds (SOL), after gi8 / tri8 / ti8w at its widths (2026-12-13)
+
+Card (A100-SXM4-40GB, measured here): f16 tensor GEMM 293 TFLOP/s, INT8 MMA ~620 TOP/s, copy 1,387 GB/s, an empty launch
+2.0-2.3 us. 261 tokens: 68,121 pair rows; a C-wide bf16 plane is 43.6 MB at 320 and 61.0 MB at 448. Bound = the larger of
+arithmetic at the peak and the bytes that must move at the copy rate; us a call from the 20-step profile's trunk.
+The transition's hidden width is INFERRED as 2C (the second GEMM at 4C would run at 338 TFLOP/s, past the card's peak).
+
+| kernel | measured | arithmetic | bytes | bound | x of bound |
+|---|---:|---:|---:|---:|---:|
+| `tri8::triInI8K<320>` (K 320 -> 5C outputs, s8) | 351 | 69.8 GOP = 113 | 174 MB = 126 | 126 | 2.8 |
+| `tri8::triInI8K<448>` | 594 | 136.7 GOP = 221 | 244 MB = 176 | 221 | 2.7 |
+| `gi8::rowsI8K<320>` (q, k, v, gate: 4C outputs, s8) | 264 | 55.8 GOP = 90 | 218 MB = 157 | 157 | 1.7 |
+| `ti8w<320>` (4C outputs, s8) | 260 | 55.8 GOP = 90 | 131 MB = 94 | 94 | 2.8 |
+| `ti8w<448>` | 412 | 109.4 GOP = 176 | 183 MB = 132 | 176 | 2.3 |
+| transition's second GEMM at 320 (library, bf16) | 165 | 27.9 GFLOP = 95 | 131 MB = 94 | 95 | 1.7 |
+| `triangleOutK<320>` (f16) | 211 | 13.9 GFLOP = 48 | 174 MB = 126 | 126 | 1.7 |
+| `triangleOutK<448>` (f16) | 406 | 27.3 GFLOP = 93 | 244 MB = 176 | 176 | 2.3 |
+| `flashGrid2R` (pair attention, as AlphaFold 3's) | 341 | - | - | not recomputed at these widths; 1.9-2.1x at 128 channels |
+
+Sum of the rows with a bound, a pass's worth of calls weighted: measured 1,293 ms of the trunk's 3,674 against 596 at the
+bounds - 2.2x. The two widest gaps are the INT8 triangle input and the widening (2.7-2.8x): both are 128-row blocks whose
+fixed part (LayerNorm of the rows, weight tiles re-staged a block) was sized at 256 / 512 channels; nothing was retuned
+for 320 / 448 beyond making them run. Mol-1's unfused MSA transition (192 channels, f32 rows: LN 45 us + two library
+GEMMs + `swigluK` 158 us a call, ~500 ms of the trunk) is the largest piece with no fused form on this card.
