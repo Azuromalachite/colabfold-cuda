@@ -4035,3 +4035,41 @@ taken.** Whole file swapped in; protocol, 5CAJ + alignment, trunk, previous / th
 -> 1,587.2 / 1,591.4 ms, OpenDDE 1,055.8 / 1,055.2 -> 1,064.1 / 1,057.7, OpenDDE-v2 1,518.4 / 1,521.9 -> 1,524.8 / 1,523.5;
 outputs identical. Its 51-67 ms on an H100 PCIe are on the bf16 planes; this branch's wide models write e4m3 planes
 (the default since tinw90RK), which that path does not touch.
+
+## 🔴 The user's rule restated, and an audit of this branch against it (04:54 on 2026-12-13)
+
+**"Make sure we are not cheating and changing settings nor skipping any calculations."** An experiment I had built minutes
+before (AF3_DCACHE: the middle blocks of the denoiser's token transformer carried from one step to the next) IS skipping
+calculations; it was removed unmeasured and never committed. No such form is to be built, opt-in or not. The audit:
+
+1. **Settings.** `--help` of 28175e1 and of this branch differ only in main's own additions (Helico, a chain index for
+   --modify, wording): every default is the same (3 recycles, 200 steps, 1 sample, --max-msa=1024, the sampler, no recycle
+   tolerance). Under the protocol each model's own report of its work is identical on both builds - tokens, MSA rows read,
+   "11 passes", "200 steps x 5" (RoseTTAFold3 50), ESMFold2 "1024 rows" and "134 steps" - for AlphaFold 3, Boltz-2,
+   OpenBind-0, OpenDDE, RoseTTAFold3, Chai-1 and ESMFold2.1.
+2. **Skipped work.** Every added line since 28175e1 that says skip / omit / bypass, read: padding rows and columns past the
+   sequence (skipRows, the short key tiles), Chai-1's mask pass leaving rows whose mask is 1 untouched (byte-identical),
+   atan(0) in the MSA embedding, and `converged()`, which returns false unless --recycle-tolerance is given. Nothing that
+   a real token, row, pass, step, sample or block would have computed is left out.
+3. **What IS different is the arithmetic's precision, and it is about half of the gain.** On this card 28175e1 runs
+   16-bit operands only (its default and its `--no-fp8` are the same time and the same fold); this branch by default runs
+   many products on 8-bit (e4m3) operands. 5CAJ + alignment, the other group's protocol, 261 tokens, ms and the ratio to
+   28175e1; the last column is the same-seed CA RMSD from the float32 fold (`--exact`), 28175e1 / branch / branch --no-fp8:
+
+| model | 28175e1 | branch (default, 8-bit forms) | branch --no-fp8 (16-bit only) | A from --exact |
+|---|---|---|---|---|
+| Chai-1 (11 passes, two calls) | 2,533.0 | 1,162.4 (2.18x) | 1,736.7 (1.46x) | 0.03 / 0.76 / 0.03 |
+| ESMFold2.1 | 1,353.0 | 665.2 (2.03x) | 1,068.2 (1.27x) | 0.02 / 0.08 / 0.03 |
+| OpenDDE | 2,673.6 | 1,700.7 (1.57x) | 2,190.4 (1.22x) | 0.02 / 0.20 / 0.02 |
+| Boltz-2 | 1,530.8 | 983.8 (1.56x) | 1,266.0 (1.21x) | 0.02 / 0.40 / 0.25 |
+| RoseTTAFold3 | 683.7 | 463.9 (1.47x) | 544.9 (1.25x) | |
+| OpenBind-0 | 971.6 | 692.9 (1.40x) | 841.8 (1.15x) | |
+| AlphaFold 3 | 942.7 | 687.1 (1.37x) | 810.7 (1.16x) | 0.02 / 0.03 / 0.02 |
+
+   pLDDT, 28175e1 / branch / branch --no-fp8 / --exact: Chai-1 94.09 / 93.88 / 93.99 / 93.97; ESMFold2.1 92.11 / 92.07 / 92.12 /
+   92.22; OpenDDE 96.39 / 96.32 / 96.41 / 96.29; Boltz-2 95.15 / 95.13 / 95.13 / 95.18; AlphaFold 3 95.38 / 95.41 / 95.38 / 95.39.
+   (Boltz-2's 0.25 A with no 8-bit form is 16-bit rounding order: it moves that much on any such change.)
+So: no setting changed, no calculation skipped; with the baseline's own precision this branch is 1.15-1.46x, and the rest
+of each ratio is 8-bit operands - an approximation of the kind the goal allowed ("small ... if it holds"), audited for
+ligand bonds form by form, but an approximation. Whether that counts is the user's to say; both columns are reported
+from now on.
