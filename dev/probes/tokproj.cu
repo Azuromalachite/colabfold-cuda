@@ -128,6 +128,16 @@ int main(int argc, char** argv) {
   run<8, 96, 64, 2>(X, W, out, rows, K, N, ref, "8 warps x 96 columns, k 64");
   run<8, 64, 128, 2>(X, W, out, rows, K, N, ref, "8 warps x 64 columns, k 128");
   run<2, 192, 64, 3>(X, W, out, rows, K, N, ref, "2 warps x 192 columns, k 64");
+  // (five samples in ONE WAVE of one block an SM - the token attention's rule: 144-192 blocks on 188 SMs)
+  run<16, 96, 64, 1>(X, W, out, rows, K, N, ref, "16 warps x 96 columns, k 64");
+  run<16, 128, 64, 1>(X, W, out, rows, K, N, ref, "16 warps x 128 columns, k 64");
+  run<12, 128, 64, 1>(X, W, out, rows, K, N, ref, "12 warps x 128 columns, k 64");
+  run<11, 128, 64, 1>(X, W, out, rows, K, N, ref, "11 warps x 128 columns, k 64");
+  run<9, 192, 64, 1>(X, W, out, rows, K, N, ref, "9 warps x 192 columns, k 64");
+  run<12, 128, 128, 1>(X, W, out, rows, K, N, ref, "12 warps x 128 columns, k 128");
+  run<16, 96, 128, 1>(X, W, out, rows, K, N, ref, "16 warps x 96 columns, k 128");
+  run<8, 192, 64, 1>(X, W, out, rows, K, N, ref, "8 warps x 192 columns, k 64");
+  run<12, 96, 64, 1>(X, W, out, rows, K, N, ref, "12 warps x 96 columns, k 64");
   // (one sample's shapes - 264 rows: fewer rounds of k, more blocks an SM)
   run<4, 64, 256, 3>(X, W, out, rows, K, N, ref, "4 warps x 64 columns, k 256");
   run<4, 32, 256, 4>(X, W, out, rows, K, N, ref, "4 warps x 32 columns, k 256");

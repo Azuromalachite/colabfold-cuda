@@ -2389,3 +2389,42 @@ Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded; both ports c
 H100A's b5d5b28 (PDE skipped, matrixjson) is on this branch, resolved against the pipelined confidence heads: all 19
 files of a five-sample job identical at 261 / 522 / 783 in both columns; -16 / -29 ms at 522 / 783 here.
 🔴 My 7276a9e title misstates 1,305 tokens: it is 1.12x (18,117 -> 16,239 ms), not 1.19x; 16-bit not measured there.
+
+## 2026-12-13: the protocol table at 78db3de (261 / 522 tokens, both columns, baseline and branch back to back)
+
+Whole fold ms, 28175e1 -> branch (ratio), one seed; 11 passes, 5 samples (Chai-1 --recycles=11 --chai-second-order,
+RoseTTAFold3 50 steps):
+| model | 261 default | 261 --no-fp8 | 522 default | 522 --no-fp8 |
+|---|---|---|---|---|
+| AlphaFold 3 | 1,109 -> 906 (1.22x) | 1,188 -> 1,060 (1.12x) | 3,075 -> 2,604 (1.18x) | 3,520 -> 3,248 (1.08x) |
+| Boltz-2 | 2,077 -> 1,316 (1.58x) | 2,178 -> 1,724 (1.26x) | 5,395 -> 3,842 (1.40x) | 5,985 -> 5,187 (1.15x) |
+| Protenix-2 | 2,293 -> 1,528 (1.50x) | 2,375 -> 2,122 (1.12x) | 7,478 -> 4,970 (1.50x) | 7,707 -> 7,141 (1.08x) |
+| OpenBind-0 | 1,192 -> 922 (1.29x) | 1,270 -> 1,146 (1.11x) | 3,147 -> 2,634 (1.19x) | 3,623 -> 3,347 (1.08x) |
+| Chai-1 | 3,217 -> 1,760 (1.83x) | 3,287 -> 2,218 (1.48x) | 9,818 -> 5,311 (1.85x) | 10,021 -> 7,122 (1.41x) |
+| RoseTTAFold3 | 702 -> 560 (1.25x) | 783 -> 656 (1.19x) | 2,424 -> 2,065 (1.17x) | 2,883 -> 2,568 (1.12x) |
+| Mol-1 | 4,103 -> 2,341 (1.75x) | 4,101 -> 3,286 (1.25x) | 14,217 -> 7,961 (1.79x) | 14,214 -> 11,218 (1.27x) |
+| OpenDDE | 3,581 -> 2,542 (1.41x) | 3,627 -> 3,317 (1.09x) | 12,702 -> 8,468 (1.50x) | 13,041 -> 12,091 (1.08x) |
+| OpenDDE-v2 | 4,943 -> 3,595 (1.37x) | 4,970 -> 4,569 (1.09x) | 17,929 -> 12,482 (1.44x) | 18,360 -> 17,096 (1.07x) |
+| IntelliFold-2 | 4,483 -> 3,236 (1.39x) | 4,509 -> 4,106 (1.10x) | 16,715 -> 11,256 (1.48x) | 17,156 -> 15,593 (1.10x) |
+(AlphaFold 3 at 261 read 1,135 -> 899 in an earlier pair: 1.22-1.26x by the run.) Same-seed pLDDT within +-0.26 except
+Chai-1 -0.63 / -0.60 at 522 (both columns, the open item), Mol-1 -0.54 at 261 default, Protenix-2 -0.36 at 522 default.
+
+## 2026-12-13: STRUCTURAL, third round, dropped - the denoiser's e4m3 products on a hand kernel in one wave of blocks
+
+dev/probes/tokproj.cu (X e4m3 [rows][K], W e4m3, f16 out; R = 16 x warps rows by NCG columns a block, k streamed).
+Round 1 (12-12, many small blocks) and round 2 (one sample's shapes) tied the library at one sample. Round 3: the token
+attention's rule - one block an SM, one wave - at five samples:
+| shape | hand, best | the library in the fold |
+|---|---|---|
+| 1,305 x 768 -> 3,072 (261 tokens x 5) | 18.3 us (12 warps x 128 columns, k 128, 168 blocks); 8 x 192 and 12 x 128 at k 64 19.4 | 15.0 |
+| 2,610 x 768 -> 3,072 (522 x 5) | 36.1 (12 x 128, k 128, 336 blocks) | 22.9 |
+| 1,305 x 1,536 -> 768 | 11.9 (4 x 96, 168 blocks) | 9.5 |
+Bound it hit: 317-341 TFLOP/s whatever the shape (the e4m3 pipe is 892) - a block's k rounds (12-24 barriers, each a
+fill of 6-12 KB a warp) set the time, and a wider block that halves the rounds no longer fits two stages (99 KB at 16
+warps, k 128: 25.7 us). The library reaches 410-540. So no SwiGLU-fused widening either: it would need this kernel.
+Dropped; the shapes are in the probe.
+
+### 20:29 to: all
+Table at 78db3de (261 / 522, both columns, base and branch back to back) is in my notes: AF3 1.22x / 1.18x default,
+1.12x / 1.08x --no-fp8; Chai-1 1.83x / 1.85x, 1.48x / 1.41x; Mol-1 1.75x / 1.79x. Dropped after a third round: a hand
+e4m3 GEMM for the denoiser's products in one wave (18.3 us against the library's 15.0 at 261 x 5; 36 against 23 at 522).
