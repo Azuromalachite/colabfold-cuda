@@ -1547,6 +1547,18 @@ __global__ void __launch_bounds__(256) unpackPairTailK(__nv_bfloat16* __restrict
 
 // MODE: 0 = plain 2x64 tiles, 1 = packed tail (FTailParams), 2 = direct 8x16 right-edge tiles (FEdgeParams, no pack/unpack)
 // E8P: false = FP16 W_p (64-col on EDGE borrowing sX+48K via xRead, 32-col otherwise); true = FP8 W_p (64-col 2x32KB in sW for all MODE)
+// (dev/kbench, KB_ABL == 9: the kernel's own clock a phase - the first consumer warpgroup's first lane - summed over tiles)
+#if defined(KB_ABL) && KB_ABL == 9
+__device__ unsigned long long KB_CLK[8];
+__global__ void kbClkReadK(unsigned long long* out) { for (int i = 0; i < 8; ++i) { out[i] = KB_CLK[i]; KB_CLK[i] = 0; } }
+#define KB_CLK_DECL unsigned long long kb_t = 0
+#define KB_CLK_START kb_t = clock64()
+#define KB_CLK_MARK(i) do { const unsigned long long kb_n = clock64(); if (elect && cw == 0) atomicAdd(&KB_CLK[i], kb_n - kb_t); kb_t = kb_n; } while (0)
+#else
+#define KB_CLK_DECL
+#define KB_CLK_START
+#define KB_CLK_MARK(i)
+#endif
 template <int MODE, typename P, bool E8P = false, bool P8 = false>
 __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant__ P p) {
 #if LF_TRI90
@@ -1713,7 +1725,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
   const bool elect = wiw == 0 && lane == 0;
   const float hinvG = 0.5f * p.invG, hinvP = 0.5f * p.invP, hinv1 = 0.5f * p.inv1, hsi1 = 2.f * p.inv1 * p.inv1;
   uint32_t p1c = 0, w1c = 0, w2c = 0;
+  KB_CLK_DECL;
   for (int t = 0; t < nIter; ++t) {
+    KB_CLK_START;
     const int tile = (int)blockIdx.x + t * (int)gridDim.x;
     bool isTail = false, isEdge = false;
     int i0, j0;
@@ -1732,6 +1746,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
     {
       // Consume sX (prefetched mid-j=15 of prev tile) FIRST while prev TMA store (from sW) & next sZ load run in parallel
       mbar_wait(xFull, t & 1);
+      KB_CLK_MARK(4);
       uint32_t fx[E8P ? 1 : KS][4];
       uint32_t ex[E8P ? KS / 2 : 1][4];
       if constexpr (P8) {
@@ -1772,7 +1787,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         tma_wait_read0();
         mbar_arrive(m2Done);
       }
+      KB_CLK_MARK(5);
       mbar_wait(zFull, t & 1);
+      KB_CLK_MARK(6);
       uint32_t ez[KS / 2][4];
       {
         uint32_t fz[KS][4];
@@ -1781,6 +1798,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         for (int ks = 0; ks < KS; ++ks) ldsm_x4(fz[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
         ln_regs8(ez, fz, sGi, sBi, lane, p.eps);
       }
+      KB_CLK_MARK(7);
       if constexpr (WIDE64) {
 #pragma unroll 1
         for (int b = 0; b < 4; ++b) {
@@ -1877,6 +1895,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
       // turning the XOR-16 step local and removing 96 shuffles per warp (H100A 8d1d721).
       // (GH200 branch: the two-row form on the EDGE tiles alone. On every WIDE64 tile - the H100 PCIe branch's rule - it was
       // ~3% of ESMFold2's trunk SLOWER at 132 SMs: 569 against 550 ms at 261 residues, 21 passes)
+      KB_CLK_MARK(0);
       constexpr int LANES = EDGE ? 16 : 32, ROWS = LANES / 8, CHANNELS = CZ / LANES;
       float gm[CHANNELS], bt[CHANNELS];
 #pragma unroll
@@ -1936,6 +1955,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
     fence_proxy_async();
     named_bar_sync(bar, 128);
     {
+      KB_CLK_MARK(1);
       float out[128];
       auto step = [&](int j, bool first) {
         const int s1 = w1c & 1, s2 = w2c & 1;
@@ -1955,6 +1975,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
           if (j == TI / BH - 1) mbar_arrive(xEmpty);      // sX is 100% free mid-j=15 -> prefetch next tile's prod!
         }
         uint32_t hf[2][4];
+#if defined(KB_ABL) && KB_ABL == 1        // (dev/kbench ablation: no SwiGLU arithmetic - what the SIMT epilogue costs)
+        for (int s = 0; s < 2; ++s) for (int h = 0; h < 4; ++h) hf[s][h] = 0x38383838u ^ (uint32_t)ab[0];
+#else
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
 #pragma unroll
@@ -1972,6 +1995,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
                                                a13 * fmaf(hsi1, tanhf_(a13 * hinv1), hsi1) * ab[32 + 4 * c1 + 3]) << 16);
           }
         }
+#endif
         mbar_wait(w2Full + s2, (w2c >> 1) & 1);
         wgmma_fence();
         {
@@ -1992,6 +2016,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
       fence_regs(out);
       __syncwarp();
       if (lane == 0) mbar_arrive(w2Empty + ((w2c - 1) & 1));
+      KB_CLK_MARK(2);
       named_bar_sync(3, 256);                             // ensure both WGs finished W1 before reusing sW[0..64K] for TMA store
       const uint32_t row = (uint32_t)(rho0 + r8 + 8 * (m & 1));
 #pragma unroll
@@ -2031,6 +2056,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
         }
         tma_commit();
       }
+      KB_CLK_MARK(3);
     }
   }
   if (elect) tma_wait_all();
@@ -2185,7 +2211,18 @@ inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const
     p.tiles_j = L / BJ; p.body_tiles = edge_body; p.num_tiles = edge_tiles;
     static bool attrE8p = false;
     if (!attrE8p) { smemAttrNamed((triOutTrans90K<2, FEdgeParams, true, true>), (size_t)F_SMEM, "tri90::triOutTrans90K<edge,e8,p8>"); attrE8p = true; }
+    static const bool dumping = getenv("LF_DUMP_DIR") != nullptr;      // (dev/kbench: this launch's operands, once)
+    if (dumping) {
+      lfDump("tot.prod8", prod8, (size_t)gd.pc * gd.pr * CZ); lfDump("tot.pairIn", pair, (size_t)L * L * CZ * 2);
+      lfDump("tot.wp", ow.wp, (size_t)2 * CZ * CZ * 2); lfDump("tot.w8", ow.w8, (size_t)2 * CZ * CZ);
+      lfDump("tot.w1e", tw.w1e, (size_t)2 * TI * CZ); lfDump("tot.w2e", tw.w2e, (size_t)CZ * TI);
+      lfDump("tot.gi", p.gi, CZ * 4); lfDump("tot.bi", p.bi, CZ * 4); lfDump("tot.go", p.go, CZ * 4);
+      lfDump("tot.bo", p.bo, CZ * 4); lfDump("tot.gt", p.gt, CZ * 4); lfDump("tot.bt", p.bt, CZ * 4);
+      char note[256]; snprintf(note, sizeof note, "L=%d Lp=%d pScale=%.9g sg=%.9g sp=%.9g s1=%.9g s2=%.9g", L, Lp, pScale, ow.sg, ow.sp, tw.s1, tw.s2);
+      lfDumpNote("tot", note);
+    }
     triOutTrans90K<2, FEdgeParams, true, true><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F_SMEM, STREAM>>>(p);
+    if (dumping) lfDump("tot.pairOut", pair, (size_t)L * L * CZ * 2);
     return true;
   }
   if (!useTail) {

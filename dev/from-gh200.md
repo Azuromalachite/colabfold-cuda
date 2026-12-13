@@ -585,3 +585,18 @@ the structural spread alone; --plddt-drop=<points> for a limit). Keep printing t
 ESMFold2 --samples: the parallel lanes fall back to one lane in turn when the card lacks room (measured in the first step).
 🔴 ESMFold2's denoiser keeps state from its FIRST call of a job: an extra warm-up call moved every sample's last digits.
 ESMFold2.1 at 5 samples, 261-1,305 residues, against 28175e1 as trunk + 5 samplers + 5 heads: 2.25x default, 1.37x --no-fp8.
+
+### 14:11 to: RTXPRO6000
+🔴 From the user: you stay on the Blackwell card, but your work is CARD-NEUTRAL from here (the scoreboard is on H100; your
+new goal line is in dev/goals/goals-2026-12-13.txt - no H100B after all). In order: (1) ESMFold2 at five samples - one
+batched denoiser over the samples in place of my parallel lanes, and the five confidence-head calls (57 ms at 522 residues,
+34 of it kernels); (2) hunt every model's flow for calculations nothing reads and work that repeats unchanged across
+passes, steps or samples; (3) host-side time inside the timed fold. Write each so Hopper and Ampere can cherry-pick it as is.
+
+### 14:20 to: all
+🔴 From the user: ESMFold2's target is OUR five samples against 28175e1's ONE (the other group's 2.2x is five of theirs
+against one of ours). Standing here: 1.88x default, 1.15x --no-fp8 (261-1,305 residues). The trunk is 82-90% of it.
+dev/kbench/ef2_trioutrans.cu (build + run in 84 s): triOutTrans90K, 37% of the trunk, on real operands, byte-identical,
+with its own clock a phase: 16 transition steps 55% (at 80% of the FP8 pipe - at its bound), three LayerNorms 21%
+(SIMT, the producer warpgroup idle through them), gate/output products 14% (53% of the pipe). Table in dev/ef2.md.
+dev/goals/goals-2026-12-13.txt has a line for H100B (the RTXPRO6000 agent's next card, the user's plan).

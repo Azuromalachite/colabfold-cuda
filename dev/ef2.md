@@ -1335,3 +1335,53 @@ before 38d461b), pLDDT 79.64 -> 79.73, ligand 0.047 -> 0.043.
 (09:25 on 2026-12-13).** Byte-identical folds (checksums) in both columns at 261 / 522 / 783 residues. ESMFold2.1, all stages,
 1764631 -> this: default 634.6 / 1,944.4 / 4,209.6 -> 635.3 / 1,951.7 / 4,167.0 ms (783: -1.0%); --no-fp8 1,063.2 / 3,399.4 /
 7,616.4 -> 1,059.1 / 3,382.5 / 7,607.7 (-0.4 / -0.5 / -0.1%). Chai-1 and Protenix-2 at 522 tokens level in both columns.
+
+## 2026-12-13, GH200: the five-sample clock, and where the trunk's biggest kernel's time goes
+
+**The objective, from the user:** the other group ran FIVE samples of ESMFold2 against this code's ONE and report 2.2x. So the
+target is this build at `--samples=5` (21 passes) against 28175e1 at one sample. Standing, 261 / 522 / 783 / 1,044 / 1,305
+residues with a 1,024-row alignment: **1.79 / 1.86 / 1.97 / 1.88 / 1.93x (geomean 1.88x) with the 8-bit forms, 1.15x on the
+16-bit path**. (Against 28175e1 taken at five samples - its trunk + five samplers + five heads - it is 2.25x and 1.37x.)
+
+**`--samples=N`** (ef2.cu, sampler.cuh `sampleMany`): the samples are parallel branches of one captured graph - a stream, a
+cuBLAS handle and private scratch each (`SCRATCH_PRIVATE`: lanes that run at the same time must not be handed a shared
+slot) - with the level's conditioning once a step (`DN_PART`). Every sample is byte-identical to its sequential self, cold
+and warm. Sampler at five samples: 440 -> 192 ms at 261 residues, 572 -> 306 at 522, 925 -> 599 at 1,044. Without room for
+every lane's scratch (measured in the first real step) the samples go through one lane in turn. Three things learned:
+- one `std::normal_distribution` shared by the samples' generators mixes their draws (it holds a value back);
+- a second confidence-head call in a job found the 8-bit planes' once-a-job zeroed padding dirty (`zeroedPlanes` is keyed
+  on the buffer; "msa." shares its slot) - NaN on every sample after the first until re-zeroed;
+- the denoiser's first call of a job sets state the fold keeps: a warm-up call on other coordinates moved every sample's
+  last digits. Do not add one.
+At five samples the trunk is still 82-90% of the fold, the sampler 14% and the five heads 3% (522 residues: 1,794 / 304 /
+57 ms). The head's 57 ms is 34 ms of kernels; the rest is host work a sample.
+
+**Accuracy** (dev/seedspread.py, against MAIN's build, 12 seeds): the default path's structures are inside main's own
+seed-to-seed spread at 261 and 522 residues (each chain alone: 0.62 A against 0.68). Mean pLDDT is 0.29 lower at 522 on
+every seed (0.08 at 261); `--no-fp8` is level (+0.02). `EF2_CONF16=1` (a probe: the head's own blocks in 16-bit forms)
+recovers 0.03 of it, so the shift is the trunk's 8-bit pair, not the head. Ablating one 8-bit form at a time (EF2_PROD8,
+EF2_OUT8, EF2_OPM8, EF2_FUSE_OUT_IN, EF2_COND8 = 0) recovers none of it singly.
+
+**The trunk by kernel, 522 residues, default** (`--profile`; 1,174 block launches = 21 passes x 56 blocks; 97% busy):
+`triOutTrans90K` (incoming triangle output + pair transition) 37.3%, 554 us a call; `triOutIn90K` 23.4%, 347 us;
+cuBLASLt's FP8 contraction 14.4%, 107 us x 2; `triIn90W8K` 12.8%, 190 us. Tensor work a block ~1.0e12 FLOP in 1.3 ms.
+
+**`triOutTrans90K` alone** (dev/kbench/ef2_trioutrans.cu on a mid-fold call's operands: byte-identical to the fold, 484 us,
+1,030 TFLOPS of e4m3 tensor work = 52% of the card's FP8 rate). Its own clock a phase (KB_ABL=9), per 128-pair tile (30 us):
+
+| phase | share |
+|---|---|
+| wait for the product tile / the pair tile | 3.3% / 1.4% |
+| product rows to registers (LayerNorm) / pair rows to registers (LayerNorm) | 6.8% / 6.0% |
+| gate + output products (4 weight slices) | 14.0% - 53% of the SM's FP8 rate |
+| LayerNorm of the updated pair to e4m3 | 8.5% |
+| 16 transition steps (W1a/W1b, SwiGLU, W2) | 54.9% - **80% of the SM's FP8 rate** |
+| residual + store | 5.1% |
+
+So: the transition steps are at their bound (80% of the tensor pipe; removing ALL the SwiGLU arithmetic, KB_ABL=1, saves
+5%); a third consumer warpgroup does not fit (2 x 128 threads x 240 registers + 128 x 24 is the SM's register file). What is
+left is **the three LayerNorms, 21% of the kernel, instruction-bound SIMT on two of the block's three warpgroups** (the
+producer warpgroup's 128 threads idle through them), and the gate/output products at 53%. The RTXPRO6000 agent's v2 of this
+kernel (f16 accumulators, two blocks an SM) was dropped at 57-60% of the e4m3 pipe the same day. Open, in order: the
+producer warpgroup taking one of the phase-1 LayerNorms beside the consumers; the phase-1 weights fetched before the
+previous tile ends (they wait on m2Done). The same split is owed for triOutIn90K and triIn90W8K.

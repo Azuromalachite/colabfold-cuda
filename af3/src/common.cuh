@@ -2215,6 +2215,9 @@ inline void lfDump(const char* site, const void* dev, size_t bytes) {
 inline void lfDumpNote(const char* site, const std::string& text) {
   static const char* dir = getenv("LF_DUMP_DIR");
   if (!dir) return;
+  static const int want = getenv("LF_DUMP_CALL") ? atoi(getenv("LF_DUMP_CALL")) : 0;
+  static std::map<std::string, int> calls;
+  if (calls[site]++ != want) return;
   if (FILE* f = fopen((std::string(dir) + "/" + site + ".txt").c_str(), "w")) { fprintf(f, "%s\n", text.c_str()); fclose(f); }
 }
 inline LF_TLS const char* SCRATCH_NS = nullptr;
