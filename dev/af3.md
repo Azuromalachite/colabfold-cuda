@@ -4238,3 +4238,6 @@ switches and without the Hopper launch plumbing it sits beside, through dev/a100
 840.9 ms; --no-fp8 913.0 / 915.0 -> 910.2 / 915.7. Their H100 had -5..-14 ms of 553; on this card the per-step
 conditioning products are not on the step's critical path. Their 5e44dd05 (the decoder's entry in f16) builds on it
 and on f16 forms this branch measured out (d3cc2102's class, two gate cases moved): not applied.
+(Checked that the batched path is the one that ran: a temporary print in it reports it on for all 52,200 rows - 200
+levels x 261 tokens - of each fold, diffusion 836.7 / 839.7 ms against the dev baseline's 840.3 / 840.7. Level it is.
+The applied form, print included: dev/probes/a100-opus-preg-with-probe.patch.)
