@@ -3939,3 +3939,20 @@ measured on 2026-12-11 (tri8 1.01-1.05x; ti8f 0.596 against 0.66 ms at relRMS 8.
 by each of 13 query tiles; 98 MB is the pair bias staged once a SAMPLE though the five share it. A block holding one query
 tile of several samples would stage the bias once (the pair stack's two-row kernel is that shape, and is not valid at 48-wide
 heads - above); worth at most ~30% of this kernel, 1.6% of the fold at 783 tokens and less at 261. Not built.
+
+### The wide INT8 widening's 16-bit rows through staged 16-byte stores (A100, 2026-12-13): Mol-1's trunk -3.0%, byte-identical
+
+The RTX PRO 6000 agent's 3cd92b7 (its e4m3 rows) applied to `ti8w::transitionUpI8WK`'s bf16 and f16 arms, which this card
+runs: a thread stored each gated pair with a four-byte store (rows x I / 2 of them a call); a warp now writes its 16 x 16
+tile to shared memory (6 KB a block more) and each lane stores 16 bytes. The same values.
+Mol-1 under the protocol, 5CAJ with its alignment: trunk 3,209 / 3,201 -> 3,106 / 3,107 ms (-3.0%) at 261 tokens;
+11,077 -> 10,901 (-1.6%) at 522; 25,962 -> 25,473 (-1.9%) at 783. IntelliFold-2 4,418 / 4,428 -> 4,413 / 4,413 (-0.2%);
+OpenDDE-v2 level (4,168 / 4,195 -> 4,171 / 4,182). PDBs byte-identical old against new at a fixed seed with ATP (Mol-1,
+OpenDDE-v2, IntelliFold-2). The kernels in Mol-1's trunk, and their bounds a call at 261 tokens:
+| form | before | after | arithmetic (620 TOP/s) | bytes once (1,387 GB/s) | x of the larger |
+|---|---:|---:|---:|---:|---:|
+| 192 f32 MSA rows -> f16 (1,836 chunk calls; a transition of ~1 M rows) | 5.5 ms | 4.0 ms | 1.0 ms | 2.35 GB = 1.7 ms | 2.3 |
+| 320 bf16 pair -> bf16 (880 calls) | 259 us | 226 us | 55.8 GOP = 90 us | 218 MB = 157 us | 1.4 |
+| 448 bf16 pair -> bf16 (264 calls) | 413 us | 411 us | 109 GOP = 176 us | 305 MB = 220 us | 1.9 |
+(The 192 form gains most: its rows are the smallest, so the stores were the largest share. The 448 form does not move.)
+af3 and ef2 gates pass, nothing re-recorded; sm_75 / sm_89 builds of both clean.

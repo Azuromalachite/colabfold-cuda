@@ -151,7 +151,11 @@ template <int CW, int WARPS, int NC> struct Geo {
   static constexpr int R = 16 * WARPS, XR = 32, ROUNDS = R / XR, LDX = CW + 8, LDW = CW + 16;
   static constexpr size_t XS = (size_t)XR * LDX * 2, WBYTES = (size_t)2 * NC * LDW, STAGE = WBYTES + (size_t)2 * NC * 4;
   static constexpr size_t CHUNK = (size_t)2 * NC * CW + (size_t)2 * NC * 4;
-  static constexpr size_t smem() { return STAGE + (XS > STAGE ? XS : STAGE); }
+  // (...and, after the stages and the rows, a warp's 16 x NC output tile of 16-bit gated values, staged for 16-byte stores -
+  // the RTX PRO 6000 agent's 3cd92b7 for its e4m3 rows, here for the 16-bit ones)
+  static constexpr int LDO = 2 * NC + 16;
+  static constexpr size_t OUT = STAGE + (XS > STAGE ? XS : STAGE);
+  static constexpr size_t smem() { return OUT + (size_t)WARPS * 16 * LDO; }
 };
 // W1q: [I / NC chunks] of CHUNK bytes (above). PT: the pair's type (bf16 under PAIR16); TG: the gated rows' (bf16 or f16)
 template <class PT, class TG, int CW, int WARPS, int NC, int MINB>
@@ -247,13 +251,26 @@ transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale,
         return va * sigmH(va) * vb;
       };
       const int c = j * NC + cn;
+      // (through the warp's staged tile and two 16-byte stores a row below: these were four-byte stores, rows x I / 2 a call)
+      unsigned char* Os = sm + G::OUT + (size_t)warp * 16 * G::LDO;
+      (void)c; (void)r0; (void)r1;
       if constexpr (std::is_same_v<TG, half>) {
-        if (r0 < rows) *reinterpret_cast<uint32_t*>(gated + r0 * I + c) = pack2(gate(0), gate(1));
-        if (r1 < rows) *reinterpret_cast<uint32_t*>(gated + r1 * I + c) = pack2(gate(2), gate(3));
+        *reinterpret_cast<uint32_t*>(Os + g * G::LDO + cn * 2) = pack2(gate(0), gate(1));
+        *reinterpret_cast<uint32_t*>(Os + (g + 8) * G::LDO + cn * 2) = pack2(gate(2), gate(3));
       } else {
-        if (r0 < rows) *reinterpret_cast<__nv_bfloat162*>(gated + r0 * I + c) = __floats2bfloat162_rn(gate(0), gate(1));
-        if (r1 < rows) *reinterpret_cast<__nv_bfloat162*>(gated + r1 * I + c) = __floats2bfloat162_rn(gate(2), gate(3));
+        *reinterpret_cast<__nv_bfloat162*>(Os + g * G::LDO + cn * 2) = __floats2bfloat162_rn(gate(0), gate(1));
+        *reinterpret_cast<__nv_bfloat162*>(Os + (g + 8) * G::LDO + cn * 2) = __floats2bfloat162_rn(gate(2), gate(3));
       }
+    }
+    {
+      static_assert(NC == 16, "a lane stores 16 bytes: half a row of 16 columns");
+      __syncwarp();
+      const unsigned char* Os = sm + G::OUT + (size_t)warp * 16 * G::LDO;
+      const int orow = lane >> 1, ocol = (lane & 1) * 16;
+      const size_t row = row0 + warp * 16 + orow;
+      if (row < rows)
+        *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(gated) + (row * I + j * NC) * 2 + ocol) = *reinterpret_cast<const uint4*>(Os + orow * G::LDO + ocol);
+      __syncwarp();
     }
   }
 }
