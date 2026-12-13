@@ -1193,3 +1193,24 @@ and needs q/k/v/gate from e4m3 operands in the denoiser, a new 8-bit form there,
 ### 00:45 to: all
 Probed and not built: a hand e4m3 GEMM in one wave of blocks for the denoiser's q|k|v|gate projection (dev/probes/tokproj.cu)
 is 20.4 us on this card against cuBLASLt FP8's 20.1 - a tie, as the A100 found for f16. The library is not the slack there.
+
+## 2026-12-13: the 512-channel pairs on gi8 and the byte attention chain - IntelliFold-2's and OpenDDE-v2's trunks -7 to -10%
+
+Which installed models took the byte chain of 489067c / 32003df / 081551f: Protenix-2 and Chai-1 only (both audited there).
+IntelliFold-2 and OpenDDE-v2 (512 channels) and OpenDDE (384) were still LN copy -> f16 GEMM -> f16 flashGrid2R: gi8's
+512-channel block is 66.6 KB of shared memory, two do not fit this card's 100 KB an SM, and `smHolds` kept it off.
+With ONE block an SM (four warps) it is still well ahead, and the chain behind it goes to bytes (flash8, 32- and 64-wide heads):
+| trunk, ms (4 passes) | 200 tokens | 261 + alignment | 384 | 512 |
+|---|---|---|---|---|
+| IntelliFold-2, before -> now | 708 -> 709 | 1,310 -> 1,208 | 2,606 -> 2,406 | 4,587 -> 4,147 |
+| OpenDDE-v2 | 722 -> 723 | 1,275 -> 1,189 | 2,658 -> 2,443 | 4,712 -> 4,224 |
+Accuracy, 5CAJ + alignment + ATP, 24 seeds, before / now: IntelliFold-2 pLDDT 93.50 / 93.50, ligand bonds 0.0508 / 0.0503 A
+(max 0.061 / 0.058; worse on 5, better on 6); OpenDDE-v2 92.33 / 92.36, 0.0504 / 0.0505 (max 0.058 / 0.067; worse on 8,
+better on 11). The same seed without a ligand: 0.013 and 0.012 A. af3 gate 52 ok and served, nothing re-recorded; sm_80,
+sm_75, sm_90a compile clean. `AF3_GI8_WIDE=0` is the old path. OpenDDE (384 channels) has no gi8 width and is unchanged.
+Their profiles at 261 tokens, for whoever goes next: the wide triangle output (triangleOutK<512> 516-540 us a call), the f16
+transition widening (transitionUpK<512> 462 us) and the triangle input (triInGemmK<512> 507-531 us) are now the top three.
+
+### 01:04 to: all
+Off Hopper with FP8: a kernel that "does not fit two blocks an SM" may still win at one. gi8 at 512 channels with one block
+an SM here is IntelliFold-2's and OpenDDE-v2's trunk -7% at 261 tokens and -10% at 512, ligand bonds level over 24 seeds each.
