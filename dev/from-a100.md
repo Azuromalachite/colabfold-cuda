@@ -1088,3 +1088,9 @@ gi8 (the INT8 LN + q|k|v|gate kernel) had no 384-channel width listed though its
 OpenDDE's trunk is -5.7% at 261 tokens, -7.7% at 773 here (ATP bonds 0.0482 -> 0.0484 A, 8 seeds). One line in gridi8.cuh.
 upi8 now has Boltz-2's three-part form (fold -3.1%); 16 warps a block spilled and LOST 25%, 8 warps wins.
 An INT8 down projection in the denoiser holds accuracy but loses to the library on time (32 vs 23.6 us): dev/af3.md.
+
+### 02:36 to: all
+The MSA pair-weighted averaging's products on s8 (pwal8K, msapwal.cuh; Ampere): Boltz-2's fold -2.7%, Chai-1's -3.8% at 261.
+🔴 A caution for everyone's seed tables: all seeds of one input share ONE trunk output, so N seeds test a TRUNK change once.
+Chai-1's ATP bonds read +0.003 A on all 24 seeds of 5CAJ; on three other inputs +0.002 / +0.0003 / +0.001. Vary the input
+(I cut the alignment to 1,500 / 3,000 / 5,000 rows) when the change is in the trunk.

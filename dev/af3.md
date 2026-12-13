@@ -3628,3 +3628,24 @@ already written. With 384 listed, `gi8::rowsI8K<384>` is 317 us a call for both.
 Eight seeds x five samples, 5CAJ + alignment + ATP, head -> this: pLDDT 94.29 -> 94.29, ATP bond rms 0.0482 -> 0.0484 A
 (max 0.057 both); the same seed 0.007-0.015 A apart in CA on six seeds, 0.28 and 0.56 on two. af3 gate all ok and
 served, nothing re-recorded; sm_75 and sm_89 compile clean.
+
+### The MSA averaging's products on INT8, `pwal8K` (A100, 2026-12-13): Boltz-2's fold -2.7%, Chai-1's -3.8% at 261 tokens
+
+`pwalK`'s averaging (sum_j w[h][i][j] ln[s][j], 5.4e11 FLOP a call at 7,721 x 261) ran at 4.28 ms of the kernel's 6.7:
+43% of the f16 tensor rate (bound 1.84 ms). On s8 m16n8k32 the same loads cover twice the keys: standalone the averaging
+alone is 2.53 ms (bound at 620 TOP/s 0.87: 2.9x; 16 tokens x 2 rows x 8 heads a block, 64-key chunks, three stages, two
+blocks an SM - 32-key chunks 4.79, 4 rows 4.39, 32 tokens 2.97-5.64, three blocks an SM 3.32).
+- operands: `lnS8K` writes a row s as ln8 [s][c][j] - a channel's keys along its bytes, so the B fragments are plain
+  ldmatrix - on a grid at that (s, c)'s own maximum (exact scale: the sum over j keeps a scale that is constant in j);
+  `wS8K` the weight rows at a row's maximum. The first `lnS8K` (strided half loads, single-byte stores) was 4.1 ms a call
+  and made the fold SLOWER (trunk 1,565 -> 1,646); through shared memory with 16-byte loads and stores it is 0.33 ms.
+- in the fold: `pwal8K` 4.9 ms a call + 0.33 against `pwalK`'s 6.7. Protocol, 5CAJ + alignment, head -> this:
+  Boltz-2 trunk 1,565 -> 1,495 ms, fold 2,572 -> 2,503 (-2.7%); Chai-1 trunk 1,974 -> 1,875, fold 2,656 -> 2,555 (-3.8%).
+- accuracy, + ATP, five samples. Boltz-2, 8 seeds: pLDDT 95.22 -> 95.25, ATP bond rms 0.0491 -> 0.0490 A (max 0.054 /
+  0.058). Chai-1, 24 seeds: pLDDT 93.28 -> 93.25, ATP 0.0447 -> 0.0477 A (max 0.056 / 0.055; higher or level on every
+  seed). 🔴 Every seed of one input shares ONE trunk output, so 24 seeds are one draw of a trunk change, not 24 - the
+  same holds for every earlier seed table of a trunk kernel here. Chai-1 on three other inputs (the alignment's first
+  1,500 / 3,000 / 5,000 rows, 4 seeds each): 0.0448 -> 0.0468, 0.0467 -> 0.0470, 0.0488 -> 0.0500, pLDDT level, the
+  seeds going both ways. So Chai-1's ligand bonds lean ~0.001-0.003 A up with it (all under 0.06); kept, and written
+  here so the next audit knows. (Emulated first in the f16 kernel: Boltz-2 0.0491 -> 0.0497, Chai-1 0.0452 -> 0.0457.)
+test_msapwal ok (1.5e-3 from float64); af3 gate all ok and served, nothing re-recorded; sm_75 / sm_89 compile clean.
