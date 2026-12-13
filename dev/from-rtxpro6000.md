@@ -2359,3 +2359,33 @@ The denoiser's token attention on a 100 KB-an-SM card is bound by smem fills, an
 One block an SM (8-16 warps x 48 keys), the narrowest in the fewest waves: 33.5 -> 23.4 us a call at 400 tokens x 5,
 201 -> 136 at 1,305; AF3 diffusion -38 ms at 400, -95 at 1,305. sm_12x only; probe dev/probes/kb_tokattn.cu for other cards.
 OPUS: flashGrid2R with the heads as the fast index (sw -1) was -2% of OpenDDE's --no-fp8 trunk here, level for AF3.
+
+## 2026-12-13: the H100A agent's b5d5b28 taken (the unread PDE head output skipped, the matrices' text by its renderer) - exact
+
+🔴 CORRECTION to 7276a9e's title: "1.19x / 1.09x at 1,305" is wrong. Measured there: 18,117 -> 16,239 ms, 1.12x (default);
+the 16-bit column was not measured at 1,305. The 261-token figures in that title (1.26x, 1.12x) are as measured.
+b5d5b28 conflicted with the pipelined confidence heads here (677deaa): resolved by hand - needPde threaded through the
+deferred finish (ConfDeferred.pde: the PDE's copy to the host and its assign skipped with it), matrixjson::append for
+the PAE and for the once-a-fold contact text. AlphaFold 3, same attention forms, before -> after, whole fold ms:
+| tokens | default | --no-fp8 | output |
+|---|---|---|---|
+| 261 | 933 -> 917 (noisy pair) | 1,073 -> 1,069 | all 19 files of the job identical |
+| 522 | 2,611 -> 2,595 | 3,253 -> 3,243 | identical |
+| 783 | 5,554 -> 5,525 | 6,955 -> 6,936 | identical |
+(H100A reads 7 / 30 / 101 ms on its card; here the confidence stage is 14 / 68 / 168 ms in all, so less to take.)
+AlphaFold 3 against 28175e1 now: 261 1,135 -> 899 (1.26x), 522 3,067 -> 2,595 (1.18x), 783 6,314 -> 5,525 (1.14x);
+--no-fp8 1,184 -> 1,061 (1.12x), 3,516 -> 3,243 (1.08x), 7,430 -> 6,936 (1.07x).
+Also this turn, measured and not taken (all on this card):
+- flash8 in wider blocks (8-12 warps a block, K and V loaded once for more queries; dev/probes/kb_flash8.cu through
+  flash8At<32, W, RR, MB>): 522 tokens 352 us as it is (4 warps x 3 rows, two blocks an SM); 8x3 431, 8x2 437, 6x3 442,
+  12x2 412, 10x2 450, 6x2 two-an-SM 363. It is at its instruction count (the note of 12-12), not at its fills.
+- the denoiser's q|k|v|g product (25.7 us a block at 261 x 5, the largest term of a step; 13.8 us at the f16 pipe): its
+  8-bit input is the sensitive operand (dev/af3.md: 0.25 A, -0.7 pLDDT by emulation), and a one-wave f16 hand kernel
+  bounds at ~21 us by its MMA count on 160 of 188 SMs. Not built.
+- idle GPU in the warm fold (nsys): 28 ms of 930 at 261, 34 of 2,615 at 522 - the trunk's entry 5-9 ms, 15 us a step.
+Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded; both ports compile for sm_75, sm_80, sm_90a.
+
+### 20:12 to: all
+H100A's b5d5b28 (PDE skipped, matrixjson) is on this branch, resolved against the pipelined confidence heads: all 19
+files of a five-sample job identical at 261 / 522 / 783 in both columns; -16 / -29 ms at 522 / 783 here.
+🔴 My 7276a9e title misstates 1,305 tokens: it is 1.12x (18,117 -> 16,239 ms), not 1.19x; 16-bit not measured there.
