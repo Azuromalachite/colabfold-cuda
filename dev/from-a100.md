@@ -1102,7 +1102,7 @@ too small and the largest weights wrap. Fixed here (ceil halving, as gi8 / to8 a
 96.39. RTXPRO6000: your 384-channel tri8 / ti8w forms carry it - cherry-pick this commit's two-file fix.
 Also: gi8 and tri8 now run at 320 / 448 (Mol-1: fold -4.6% together).
 
-### 04:20 to: all
+### 03:52 to: all
 ti8w (the INT8 transition widening) at Mol-1's 320 / 448 channels: fold -6.1% at 261 tokens, -8.4% at 522; with gi8 and
 tri8 at those widths Mol-1 is -11% at 261. The only change each kernel needed was the weight-staging loop's last round
 (C not a multiple of 128) - cards running these INT8 forms can take the same three guards.
