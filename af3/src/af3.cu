@@ -702,7 +702,7 @@ static int foldMain(int argc, char** argv) {
       for (auto& sv : draftSaved) CK(cudaMemcpy(sv.first, sv.second.data(), sv.second.size() * 4, cudaMemcpyHostToDevice));
       draftSaved.clear();
       forgetDerivedWeights();
-      GRAPHS = graphsWere;
+      (void)graphsWere;       // (graphs stay off for the rest of the process: a capture cannot rebuild the forgotten weight views)
     };
     for (int pass = 0; pass <= lastPass; ++pass) {
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs

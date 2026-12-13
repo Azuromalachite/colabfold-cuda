@@ -67,3 +67,9 @@ approximation passes `dev/seedspread.py` against main at 261 and 500+ tokens wit
 - 2026-12-13 night, #12: AF3_DRAFT_NOISE (noise after every pass but the last) - AlphaFold 3 keeps its final structure inside
   the seed spread up to 20% of rms a pass at 261 and 522 tokens and breaks at 50%. AF3_DRAFT_SPARSE (weights pruned 2:4
   for every pass but the last, a control, an all-passes arm) is built; results next.
+- 2026-12-13 night, #12 / #11: AF3_DRAFT_SPARSE - all trunk weights pruned 2:4 for passes 1-10, the last pass exact:
+  AlphaFold 3 stays inside the seed spread at 261 tokens (0.19 A, pLDDT -0.9) and is marginal at 522 (each chain 0.63 A
+  against a 0.5-1.2 A spread; seed-spread p = 0.045, pLDDT -0.6); pruned on every pass it is destroyed (pLDDT 85 / 81).
+  So sparse products are usable in the early recycles with a slightly gentler schedule. Upside sized at ~6-7% of a fold
+  (only weight-operand products can be sparse) for a rebuild of every product kernel with the weight as the sparse A
+  operand. Next: one sparse product in a harness, to see whether the instruction delivers twice the rate here.

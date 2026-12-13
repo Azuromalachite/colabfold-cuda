@@ -4465,3 +4465,25 @@ Clean runs at DIFFERENT seeds are 0.22-0.48 A apart at 261 tokens and 0.54-1.15 
 eleven passes tolerate an error of 10-20% of the representation before the last pass's output leaves the seed spread:
 the recycles are an iterative refinement, and only the last one has to be precise. (The 8-bit forms in use put ~2-5% on a
 pass's output.)
+
+**2:4-pruned weights in the early recycles (GH200, 2026-12-13 night; dev/ideas-gh200.md #12).** `AF3_DRAFT_SPARSE=1`: every
+trunk weight of 16,384 elements or more (1,397 tensors, 150.5 M elements) keeps the two largest magnitudes of each
+consecutive quartet for passes 1-10 and is restored for the last pass (graphs off in this mode: a capture cannot rebuild
+the forgotten weight views); `=2` is the same machinery without pruning, `=3` prunes every pass. AlphaFold 3, 11 passes,
+seeds 1-3 x 5 samples, same-seed distance to the clean run (each chain alone at 522 tokens) and mean pLDDT:
+| arm | 261 tokens | 522 tokens |
+|---|---|---|
+| control (no pruning) | 0.02 A, 97.12 (clean 97.11) | 0.09 A, 91.91 (clean 91.87) |
+| pruned passes 1-10, exact last pass | 0.19 A (max 0.26), 96.24 | 0.63 A (max 1.36), 91.40 |
+| pruned every pass | 1.26 A, 84.91 | 1.52 A, 81.22 |
+Clean runs at different seeds: 0.22-0.48 A at 261, 0.54-1.15 A at 522. `dev/seedspread.py` against main (4 seeds x 5): 261
+tokens PASS (mean pLDDT -0.90); 522 tokens FAIL by a hair on the each-chain test (median 0.85 A against 0.71, p = 0.045;
+the whole-complex tests pass; mean pLDDT -0.61). So pruning EVERYTHING for ten passes is just over the line at 522 - the
+schedule needs to be a little gentler (fewer pruned passes, or only the heavy products) - but the last pass repairs most
+of what pruning every pass destroys (pLDDT 84.9 -> 96.2, 81.2 -> 91.4).
+What it could buy: only products with a WEIGHT operand can be sparse (transitions, input / output projections, the MSA's);
+the contraction and the attention's two products are activations on both sides. Those weight products are ~400 ms of a
+2,720 ms Boltz-2 fold at 522 tokens; at twice the tensor rate for ten of eleven passes that is ~6-7% of the fold, and each
+kernel has to be rebuilt with the WEIGHT as the sparse A operand (64 output channels an instruction) and the activations
+as B from shared memory - the reverse of every product kernel here. Not started; the measurement that decides it is one
+sparse product in a harness (does `wgmma ... sp` deliver its rate on this card under the power cap?).

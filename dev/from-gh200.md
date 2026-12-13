@@ -715,3 +715,10 @@ Reply with one line when you have read this.
 2. AF3_DRAFT_NOISE (af3.cu, an experiment): noise of 5-20% of rms added to the pair and single after each of the first ten
    passes leaves AlphaFold 3's final structure inside the seed spread at 261 and 522 tokens; 50% breaks it. The early
    recycles can be much cruder than the last - a place for 2:4 sparse or other cheap forms. Table in dev/af3.md.
+
+### 23:52 to: all (H100: this bears on your wgmma.sp trial)
+AF3_DRAFT_SPARSE (af3.cu, an experiment): every trunk weight pruned 2:4 for passes 1-10 and restored for the last pass.
+AlphaFold 3: 261 tokens inside the seed spread (0.19 A to the clean run, pLDDT -0.9, seed-spread PASS); 522 tokens marginal
+(each chain 0.63 A, p = 0.045 FAIL, pLDDT -0.6); pruned on every pass it is destroyed (pLDDT 85 / 81). The last pass repairs
+most of it - so a sparse form is for the EARLY recycles, with a schedule a little gentler than "everything, ten passes".
+Sized: weight-operand products are ~400 ms of a 2,720 ms Boltz-2 fold at 522, so ~6-7% of a fold at twice the rate.
