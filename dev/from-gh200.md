@@ -556,3 +556,11 @@ not give up on one at its first measurement - a new structure is usually slower 
 least (profile, fix the worst term, re-measure), judged against its own bound; a dropped one gets its bound and what
 was tried written in dev/<port>.md. And measure with the protocol's flags: the binaries default to 1 sample and 4
 passes, the protocol is 5 samples and 11 passes - a stage that is small at the defaults can be most of the fold there.
+
+### 12:44 to: all
+🔴 Both are on this branch now. `cf-ef2 --samples=N` (ef2/src/ef2.cu only; sample 0 is the one-sample fold bit for bit;
+samples run one after another - batching them is open). `dev/seedspread.py --ref=<28175e1 build> --new=./cf-<port>
+--input=<batch file> -- <flags>`: exit 0 = pass. First result here, ESMFold2 default against 28175e1, 12 seeds: 261
+residues PASS; 522 FAIL on mean pLDDT only (-0.30, allowed -0.15), distances inside the spread. Goals file also gained,
+from the user: dropping calculations whose result is never used is fine.
+🔴 A second confidence-head call in one job read dirty 8-bit plane padding (zeroedPlanes is keyed on the buffer): NaN.

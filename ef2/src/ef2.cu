@@ -69,6 +69,7 @@ static std::string writeWarmInput(int T, int A) {
 
 // one input, loaded: the whole fold. warm: the same launches on a synthetic input, nothing printed or
 // written - every weight conversion, cuBLAS plan and kernel module loaded while the real input is exported
+static int EF2_SAMPLES_N();
 struct Opts { std::string dir, oracle, out; uint64_t seed; SamplerSettings sampler; bool profile; bool stepsGiven = false;
               int passes = 0; };     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
 // --frames=DIR: the trunk's contact map (contacts-00-of-01.u8, a byte a pair) and every sampler step's
@@ -460,7 +461,10 @@ static int foldInput(const Opts& o, bool warm) {
     };
   }
   if (profile) { prof::start(); }               // (--profile: the sampler's kernels, a second table - the A100 branch's 4714700)
+  const int NSAMP = (warm || check || split || !FRAMES_DIR.empty()) ? 1 : std::max(1, EF2_SAMPLES_N());
   std::vector<float> coords = sample(dn, sampler, seed, &stepsRun);
+  std::vector<std::vector<float>> moreCoords;                      // (samples 1 ..: the same trunk, the sampler's seed + (k << 32))
+  for (int k = 1; k < NSAMP; ++k) moreCoords.push_back(sample(dn, sampler, seed + ((uint64_t)k << 32)));
   if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(25); }
   FRAME_HOOK = nullptr;
   if (!FRAMES_DIR.empty()) TAP().drain();
@@ -470,6 +474,8 @@ static int foldInput(const Opts& o, bool warm) {
   // the sharded confidence head, which was 0.6 GB short at 16,549 tokens on 8 x 40 GB)
   if (split) mg::release({ "ef2.tok.oh" }, mg::FREE);
   e8SatReport();
+  if (NSAMP > 1) say("sampler %.1f ms (%d steps x %d)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), stepsRun, NSAMP);
+  else
   say("sampler %.1f ms (%d steps)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), stepsRun);
   if (!M.has("f/confidence/pae")) {
     fprintf(stderr, "the weights carry no confidence head: export them from model-esmfold2-conf-f32 (see dev/ef2.md)\n");
@@ -491,8 +497,45 @@ static int foldInput(const Opts& o, bool warm) {
     mg::finish();
     mg::WORLD = 1; SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr; EF2_SPLIT = false;
   } else {
+    // (several samples: the head once a sample, not consuming the trunk's pair until the last - which is sample 0, so
+    // the one-sample fold's call is unchanged; the best by the ranking score becomes `coords` / `conf`)
+    bool chainsR = false;
+    if (NSAMP > 1) { std::vector<int> asym(T); CK(cudaMemcpy(asym.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost)); for (int t = 1; t < T; ++t) chainsR |= asym[t] != asym[0]; }
+    auto rank = [&](const Confidence& c) { return chainsR ? 0.8 * c.iptm + 0.2 * c.ptm : c.ptm; };
+    std::vector<Confidence> moreConf;
+    // (the head builds its own pair over the kept bf16 trunk pair IN PLACE: a second call found it gone - NaN. So a copy of
+    // it, put back before every call after the first)
+    __nv_bfloat16* z16Copy = nullptr; const size_t z16Bytes = (size_t)T * T * C * sizeof(__nv_bfloat16);
+    if (NSAMP > 1 && z16Kept) { CK(cudaMalloc(&z16Copy, z16Bytes)); CK(cudaMemcpyAsync(z16Copy, z16Kept, z16Bytes, cudaMemcpyDeviceToDevice, STREAM)); }
+    if (NSAMP > 1 && EF2_Z16 && !z16Kept) { fprintf(stderr, "--samples: the trunk pair is parked off the device on this card - one sample only there for now\n"); lfExit(1); }
+    for (int k = 1; k < NSAMP; ++k) {
+      CK(cudaMemcpy(xd, moreCoords[k - 1].data(), (size_t)A * 12, cudaMemcpyHostToDevice));
+      if (z16Copy && k > 1) CK(cudaMemcpyAsync(z16Kept, z16Copy, z16Bytes, cudaMemcpyDeviceToDevice, STREAM));
+      if (k > 1) tri90::invalidateZeroPlane();       // (the 8-bit planes' padding is zeroed once a job, keyed on the buffer: a head call leaves it dirty)
+      moreConf.push_back(confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, false, z16Kept));
+    }
+    if (NSAMP > 1) CK(cudaMemcpy(xd, coords.data(), (size_t)A * 12, cudaMemcpyHostToDevice));
+    if (NSAMP > 1) tri90::invalidateZeroPlane();
+    if (z16Copy) { CK(cudaMemcpyAsync(z16Kept, z16Copy, z16Bytes, cudaMemcpyDeviceToDevice, STREAM)); CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(z16Copy)); }
     if (EF2_Z16) releaseScratch();              // (the head reads the parked bf16 pair itself: zTrunk null)
     conf = confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept);   // (z is read by nothing after)
+    if (NSAMP > 1) {
+      int best = 0; double bestScore = rank(conf);
+      say("  sample 0: mean pLDDT %.2f  pTM %.4f  ipTM %.4f  ranking %.4f\n", 100 * conf.meanPlddt, conf.ptm, conf.iptm, rank(conf));
+      for (int k = 1; k < NSAMP; ++k) {
+        const Confidence& c = moreConf[k - 1];
+        say("  sample %d: mean pLDDT %.2f  pTM %.4f  ipTM %.4f  ranking %.4f\n", k, 100 * c.meanPlddt, c.ptm, c.iptm, rank(c));
+        if (rank(c) > bestScore) { bestScore = rank(c); best = k; }
+      }
+      say("  best: sample %d\n", best);
+      if (!warm) for (int k = 0; k < NSAMP; ++k) {
+        const std::vector<float>& xk = k ? moreCoords[k - 1] : coords; const Confidence& ck = k ? moreConf[k - 1] : conf;
+        std::vector<float> bk(A); for (int a = 0; a < A; ++a) bk[a] = 100.f * ck.plddtAtom[a];
+        std::string nm = out; const size_t dot = nm.rfind('.'); nm.insert(dot == std::string::npos ? nm.size() : dot, "_sample" + std::to_string(k));
+        try { writeStructure(o.dir, nm, xk, bk, T); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+      }
+      if (best) { coords = moreCoords[best - 1]; conf = moreConf[best - 1]; }
+    }
   }
   mem("confidence");
   if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(20); }
@@ -514,6 +557,12 @@ static int foldInput(const Opts& o, bool warm) {
   return 0;
 }
 
+// --samples=N: N diffusion samples a fold (biohub's fold() takes num_diffusion_samples; the other group's benchmark of this
+// model draws five). Sample k is the sampler run again from the same trunk with seed + (k << 32) - sample 0 is the one
+// sample of before, bit for bit - each scored by the confidence head; the structure written is the best by 0.8 ipTM +
+// 0.2 pTM (pTM for one chain), the others beside it as <out>_sampleK.pdb. One after another: the denoiser is one sample wide
+static int EF2_SAMPLES = 1;
+static int EF2_SAMPLES_N() { return EF2_SAMPLES; }
 // --detach-output: on success the last line is "ef2: done" and stdout closes, so a caller reading it to
 // its end returns while the driver releases this process's device (0.14 s of exit; ef2/fold does)
 static bool DETACH = false;
@@ -598,6 +647,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;   // stream the trunk's contacts and the sampler's frames
     else if (!strncmp(argv[i], "--seed=", 7)) seed = strtoull(argv[i] + 7, nullptr, 10);
     else if (!strncmp(argv[i], "--steps=", 8)) { sampler.steps = atoi(argv[i] + 8); stepsGiven = true; }
+    else if (!strncmp(argv[i], "--samples=", 10)) { EF2_SAMPLES = atoi(argv[i] + 10); if (EF2_SAMPLES < 1 || EF2_SAMPLES > 64) { fprintf(stderr, "--samples=N takes 1 <= N <= 64\n"); return 1; } }
     else if (!strcmp(argv[i], "--defaults")) defaults = true;         // biohub's fold(): 21 passes (RUN_DEFAULT_PASSES)
     else if (!strncmp(argv[i], "--passes=", 9)) {                     // the trunk's passes (the bundle's when absent)
       passes = atoi(argv[i] + 9);
