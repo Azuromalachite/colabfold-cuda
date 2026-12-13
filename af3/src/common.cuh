@@ -2204,6 +2204,7 @@ inline void lfDump(const char* site, const void* dev, size_t bytes) {
   if (!dir) return;
   static const int want = getenv("LF_DUMP_CALL") ? atoi(getenv("LF_DUMP_CALL")) : 0;
   static std::map<std::string, int> calls;
+  if (capturingNow()) return;                 // (a stage being captured into a graph cannot be read back: its eager run is counted)
   if (calls[site]++ != want) return;
   if (cudaStreamSynchronize(STREAM) != cudaSuccess) return;
   std::vector<char> host(bytes);
@@ -2217,6 +2218,7 @@ inline void lfDumpNote(const char* site, const std::string& text) {
   if (!dir) return;
   static const int want = getenv("LF_DUMP_CALL") ? atoi(getenv("LF_DUMP_CALL")) : 0;
   static std::map<std::string, int> calls;
+  if (capturingNow()) return;
   if (calls[site]++ != want) return;
   if (FILE* f = fopen((std::string(dir) + "/" + site + ".txt").c_str(), "w")) { fprintf(f, "%s\n", text.c_str()); fclose(f); }
 }

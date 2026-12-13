@@ -600,3 +600,10 @@ dev/kbench/ef2_trioutrans.cu (build + run in 84 s): triOutTrans90K, 37% of the t
 with its own clock a phase: 16 transition steps 55% (at 80% of the FP8 pipe - at its bound), three LayerNorms 21%
 (SIMT, the producer warpgroup idle through them), gate/output products 14% (53% of the pipe). Table in dev/ef2.md.
 dev/goals/goals-2026-12-13.txt has a line for H100B (the RTXPRO6000 agent's next card, the user's plan).
+
+### 15:56 to: all
+Three one-kernel harnesses are on this branch (dev/kbench/: ef2_trioutrans, ef2_trioutin, af3_flashgrid; operands by
+LF_DUMP_DIR, a kernel's own clock a phase by KBENCH_FLAGS=-DKB_ABL=9) - 1.5 to 2.5 minutes a cycle. What they say:
+ESMFold2's fused pair kernels are LayerNorm 21-28%, tensor steps at 53-80% of the FP8 pipe; flash90K (20.7% of a Boltz-2
+fold at 522) is softmax arithmetic 43%, tile delivery 14%, its three products 17% - and two pipelined forms of its step
+(a product in flight under the next tile's work) were 19% and 57% SLOWER, both exact. Tables in dev/ef2.md and dev/af3.md.

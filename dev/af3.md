@@ -4335,3 +4335,24 @@ the single-item grid is the fix. Byte-identical in both columns; `TOK90_MB4=0 / 
 OpenBind-0 343.4 / 691.7 -> 332.6 / 680.6 and Protenix-2 353.1 / 1,052 -> 346.2 / 1,044 at 261 tokens; 200 tokens -1.8%; 128
 tokens and OpenDDE (ten rows a step) do not take it. This is the one-wave form my three-block trials of 12-12 and 00:5x
 missed: they kept the output staging and so had two stages for three blocks, where this has two for four.
+
+**flash90K in a one-kernel harness, and two pipelined forms of its step that lost (GH200, 2026-12-13 afternoon).**
+`dev/kbench/af3_flashgrid.cu` runs the 128-channel models' grid attention alone on a real call's operands (Boltz-2, 522
+tokens: `LF_DUMP_DIR`, sites `flg.*` in pairtrack.cuh; a pass being captured into a graph cannot be dumped, so
+`LF_DUMP_CALL` must fall in the eager pass) and gives the fold's output (551 of 34.9 M values differ, none by more than
+0.002). 343 us a call, 1.66e12 scores a second. In the whole fold's profile flash90K is 20.7% of Boltz-2 at 522 tokens
+(563 of 2,720 ms; gin90K 6.9%, goutTrans90K 8.9%, goutg90K 2.0%). Built without one part at a time (`KB_ABL`): no
+exponential 245 us (-28%); no score product 322 (-6%); no value product AND no exponential (the weights are then dead) 215
+(-37%, so the value product is ~9%); no row-sum product 336 (-1.6%). Its own clock a phase (`KB_ABL=9`, which costs 10%):
+running maximum + exponential 43.5%, value product 17.3%, bias rows + score product 16.8%, wait for the key/value tile
+13.9%, an item's end 6.6%, its start 1.9%. On these operands only 0.7% of warp-steps (16 queries x a key tile) have every
+weight flush to zero and 6.8% sit 8 bits under the running maximum (`KB_ABL=8`): the attention is diffuse, so no exact
+skip of dead tiles exists. Two structural forms of the step, three rounds (`FL90_PIPE`, off):
+1. the value product left in flight through the next tile's bias load and score product (two register banks, the stage
+   released a step later): 343 -> 408 us; with the stage released at once (wrong output, timing only) 402; 90 registers,
+   no spills - so neither the late release nor register pressure;
+2. the next tile's score product issued before this tile's softmax, this tile's value product in flight through the next
+   tile's softmax (three banks, `wait_group 1`): 537 us.
+Both reproduce the fold's output. The tensor products are 6% + 9% + 1.6% of the kernel - there is nothing worth hiding
+behind the softmax, and more commit groups in flight cost more than the waits they remove. This agrees with the 01:24
+note above: the kernel is its softmax arithmetic plus tile delivery, each near its own rate.

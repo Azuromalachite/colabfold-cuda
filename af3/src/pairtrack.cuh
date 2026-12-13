@@ -2105,7 +2105,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias);
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
-        else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
+        else {
+          static const bool dumping = getenv("LF_DUMP_DIR") != nullptr;      // (dev/kbench: this launch's operands, once)
+          if (dumping && MASK_ALL_ONES) {
+            lfDump("flg.qkvg", qkvgOut, prs * 4 * Wd * 2); lfDump("flg.bias", bias, (size_t)heads * n * stride * 2);
+            char note[320]; snprintf(note, sizeof note, "n=%d heads=%d rows=%zu D=%d stride=%d scale=%.9g r0=%zu tr=%d Wd=%d want=%d in=%d att=%d out=%d qs=%.9g q8=%d k8=%d",
+                                     n, heads, (size_t)rows, D, stride, scale, (size_t)r0, (int)tr, Wd, (int)fl90::GATE_OUT.want, (int)fl90::GATE_OUT.in,
+                                     (int)fl90::GATE_OUT.att, (int)fl90::GATE_OUT.out, fl90::GATE_OUT.qs, (int)fl90::GATE_OUT.q8, (int)fl90::GATE_OUT.k8);
+            lfDumpNote("flg", note);
+          }
+          flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
+          if (dumping && MASK_ALL_ONES) lfDump("flg.out", gathered, prs * Wd * 2);
+        }
         if (!tr && !PAIR16 && !outBias) linear<half, float>(gathered, into(pair) + r0 * n * C, prs, Wd, C, pre + ".outputProjection", false, 1.f);
         else if (r0 == 0 && prs == pairs && C == 128 && Wd == 128 &&
                  gridOutSets<128>(gathered, Wh(pre + ".outputProjection"), outBias, into(pair), n, 0, prs, tr)) {}
@@ -2255,8 +2266,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           uint8_t* g8 = scratch<uint8_t>("grid.gathered8", prs * Wd);
           const size_t ors = trOut ? (size_t)Wd : (size_t)n * Wd;
           const size_t ops = trOut ? (size_t)n * Wd : (size_t)Wd;
+          static const bool dumping = getenv("LF_DUMP_DIR") != nullptr;      // (dev/kbench: this launch's operands, once)
+          if (dumping) {
+            lfDump("fl8.qkvg", qkvgOut, prs * 4 * Wd * 2); lfDump("fl8.bias", bias, (size_t)heads * n * stride * 2);
+            char note[256]; snprintf(note, sizeof note, "n=%d heads=%d rows=%zu D=%d stride=%d scale=%.9g ors=%zu ops=%zu outSc=%.9g qs=%.9g",
+                                     n, heads, (size_t)rows, D, stride, scale, ors, ops, gridOut8Sc, fl90::GATE_OUT.qs);
+            lfDumpNote("fl8", note);
+          }
           if (D == 64) fl90::runGated8<64>(qkvgOut, bias, stride, g8, n, heads, rows, scale, ors, ops, gridOut8Sc);
           else fl90::runGated8<32>(qkvgOut, bias, stride, g8, n, heads, rows, scale, ors, ops, gridOut8Sc);
+          if (dumping) lfDump("fl8.out", g8, prs * Wd);
           e8Sat("trunk: grid attention output (gridOut8Sc)", g8, prs * Wd);
           endG256K8();
           static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> outW8;
