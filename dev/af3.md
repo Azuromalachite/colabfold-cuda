@@ -4024,3 +4024,8 @@ Same protocol and inputs as 01:5x (this branch re-measured at five sizes; the ba
 This branch, ms, 261 / 522 / 783 / 1,044 / 1,305: Chai-1 1,157 / 3,408 / 7,377 / 13,728 / 22,161; ESMFold2 676 / 2,090 /
 4,494 / 7,933 / 12,518; OpenDDE 1,701 / 5,915 / 14,039 / 26,954 / 44,894; Boltz-2 981 / 2,797 / 5,946 / 11,136 / 18,054;
 RoseTTAFold3 464 / 1,588 / 3,701 / 7,363 / 12,259; OpenBind-0 688 / 1,982 / 4,230 / 8,026 / 13,035.
+
+**The H100A agent's warning on goutTrans90K's edge form, checked here (03:47).** 5CAJ + alignment + GOL (267 tokens: the
+edge form's length), twelve seeds, `AF3_GOUT_TRANS_EDGE=0 / 1`, ligand bonds: RoseTTAFold3 0.0904 / 0.0890 A (max 0.113 /
+0.114; the H100A agent's card read a worst bond 0.115 -> 0.194), AlphaFold 3 0.0263 / 0.0264 (0.045 / 0.046), Boltz-2 0.0217
+/ 0.0213 (0.030 / 0.033); pLDDT within 0.05. Level on this card: the form stays on.

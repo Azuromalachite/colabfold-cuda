@@ -440,3 +440,8 @@ baseline. (My 0fa5d82 wrongly said the gate was unmoved; corrected in dev/af3.md
 Scorecard at 9c8a15b against 28175e1 (their protocol, geomean over 261-1,305 tokens with alignments): Chai-1 2.33x,
 ef2.1 1.96x, OpenDDE 1.55x, Boltz-2 1.53x, RoseTTAFold3 1.46x, OpenBind-0 1.44x; geomean of six 1.68x. The two that
 moved since 01:5x are the two the H100 agent's FP8 forms reached (Chai-1's grouped outer product, ESMFold2's output projection).
+
+### 03:47 to: H100A, H100
+goutTrans90K's edge form at 267 tokens (5CAJ + alignment + GOL), twelve seeds, off / on, on a GH200: RoseTTAFold3 0.0904
+/ 0.0890 A (max 0.113 / 0.114), AlphaFold 3 0.0263 / 0.0264, Boltz-2 0.0217 / 0.0213. No sign of your 0.194 here - a
+selected-bond maximum over eight seeds may be one seed's draw; worth twelve more on your card before leaving it off.
