@@ -4027,3 +4027,32 @@ So: an s8 contraction would pay at 200-300 tokens (ESMFold2.1's 256 channels: ~1
 needs the triangle input to write s8 planes with a scale a (row, k tile); at 500+ tokens every layout tried is bound by
 shared memory an SM against the tile's perimeter x K. Parked for the ESMFold2 five-sample objective; pick it up from the
 resident harness for the short range.
+
+### Scorecard against 28175e1 under the protocol (A100, 2026-12-13; --recycles=10 --samples=5, Chai-1 --recycles=11 --chai-second-order, RoseTTAFold3 --steps=50; best of 2, trunk + diffusion + confidence ms)
+
+| model | tokens | 28175e1 | default | | --no-fp8 | |
+|---|---:|---:|---:|---:|---:|---:|
+| af3 | 261 | 2010 | 1775 | 1.13x | 1845 | 1.09x |
+| boltz2 | 261 | 3384 | 2581 | 1.31x | 2752 | 1.23x |
+| chai1 | 261 | 5852 | 3291 | 1.78x | 3593 | 1.63x |
+| protenix2 | 261 | 3568 | 2965 | 1.20x | 3318 | 1.08x |
+| opendde | 261 | 5537 | 4636 | 1.19x | 5484 | 1.01x |
+| mol1 | 261 | 5813 | 4054 | 1.43x | 4824 | 1.21x |
+| intellifold2 | 261 | 6704 | 5511 | 1.22x | 6614 | 1.01x |
+| rosettafold3 | 261 | 1353 | 1217 | 1.11x | 1231 | 1.10x |
+| af3 | 522 | 5398 | 5044 | 1.07x | 5207 | 1.04x |
+| boltz2 | 522 | 9238 | 7584 | 1.22x | 8103 | 1.14x |
+| chai1 | 522 | 18455 | 9854 | 1.87x | 11190 | 1.65x |
+| protenix2 | 522 | 11006 | 9203 | 1.20x | 10619 | 1.04x |
+| opendde | 522 | 19093 | 15205 | 1.26x | 18693 | 1.02x |
+| mol1 | 522 | 18998 | 12967 | 1.47x | 16103 | 1.18x |
+| intellifold2 | 522 | 24651 | 19742 | 1.25x | 24668 | 1.00x |
+| rosettafold3 | 522 | 4318 | 4021 | 1.07x | 4059 | 1.06x |
+| af3 | 783 | 11648 | 10932 | 1.07x | 11151 | 1.04x |
+| boltz2 | 783 | 19425 | 16426 | 1.18x | 17297 | 1.12x |
+| chai1 | 783 | 39834 | 21857 | 1.82x | 24731 | 1.61x |
+
+5CAJ with fixtures/5caj-a.a3m, one, two and three copies. Taken before the last MSA block's unread update was dropped
+(Mol-1 -116 ms, Chai-1 -77, Protenix-2 -51 of the trunk at 261 since). Everything landed on this branch since the table is
+byte-identical to before it (PDBs compared a model), so no new 8-bit operand and no new seed-spread case came with it;
+the one approximation measured - an s8 triangle contraction, emulated - is in the section above and did not land.
