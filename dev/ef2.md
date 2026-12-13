@@ -1289,3 +1289,16 @@ Bound hit: with the rows out of the registers every product pair needs two share
 64 chunk waits are a global load's latency each; a third round (three stages, or 32-column chunks) can halve the waits at
 most, which leaves it above the two-kernel form. The two-kernel form keeps the rows' fragments in registers for this reason.
 (The existing kernels' gates already use tanh.approx - common.cuh's sigmH - so that round found nothing new for them.)
+
+### The 16-bit pair stack is 28175e1's at every length; larger triangle-output blocks measured slower (A100, 2026-12-13)
+
+Without an alignment the --no-fp8 trunk's kernels are the baseline's to the millisecond (261 residues 2,011 against
+2,019 ms of kernels; 522: 7,473 against 7,492): the earlier 261 gain was the MSA encoder's. A call at 261, against f16
+arithmetic at 292 TFLOP/s: triIn256K 296 us (122: 2.4x), transitionUpK + GEMM 601 (367: 1.6x), triangleOutK 195 (61:
+3.2x; with its 136 MB of weight staging a call - 128 KB a 64-row block - and 105 MB of pair/product traffic ~160),
+contraction 124 (31: 4.0x).
+Tried for triangleOutK<256, 4, bf16, 16> (64 rows a block, three an SM): 12 warps (192 rows, one block, a third of the
+weight staging) 427 -> 484 ms at 261 and 1,514 -> 1,698 at 522; 8 warps 521 and 1,976. With the one-kernel transition
+above (also resident rows, one block an SM: 1.4x slower) that is twice the same answer on this card: three small blocks
+an SM out-run one large one even at three times the weight traffic, because the fragment loads and barriers of a block
+are serial and only more blocks overlap them.
