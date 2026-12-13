@@ -1,0 +1,54 @@
+diff --git a/ef2/src/fp8tri.cu b/ef2/src/fp8tri.cu
+index f8a48e5..2efe858 100644
+--- a/ef2/src/fp8tri.cu
++++ b/ef2/src/fp8tri.cu
+@@ -61,8 +61,24 @@ __device__ __forceinline__ uint32_t h2e4(uint32_t h) {    // two f16 (a half2 wo
+   __half2_raw r; r.x = (unsigned short)(h & 0xFFFF); r.y = (unsigned short)(h >> 16);
+   return __nv_cvt_halfraw2_to_fp8x2(r, __NV_SATFINITE, __NV_E4M3);
+ }
++// float -> e4m3, round to nearest even, saturating at 448 - the bytes __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3)
++// gives for every finite x (checked on the host over every code, every midpoint and 200,000 random values), without its
++// branches and 64-bit arithmetic: that routine runs once an output value, and these kernels' blocks are bound by such
++// per-value work, not by their MMAs (a block of triIn8K256 takes ~30 us of an SM alone or beside two others, its MMAs 17.7).
++// Normal range: the float's own exponent and top three mantissa bits, rounded in place (a carry runs into the exponent);
++// below 2^-6: the count of 2^-9 steps. A NaN gives 448 (the library's gives 0x7F). EF2_F8_LIBCVT at build restores the library's
++__device__ __forceinline__ uint32_t e4m3Of(float x) {
++#ifdef EF2_F8_LIBCVT
++  return (uint32_t)__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
++#else
++  const uint32_t u = __float_as_uint(x), a = min(u & 0x7fffffffu, 0x43E00000u);
++  const uint32_t nrm = ((a + 0x7FFFFu + ((a >> 20) & 1u)) >> 20) - 960u;
++  const uint32_t sub = (uint32_t)__float2int_rn(__uint_as_float(a) * 512.f);
++  return ((u >> 24) & 0x80u) | (a < 0x3C800000u ? sub : nrm);
++#endif
++}
+ __device__ __forceinline__ void t2St(F8* p, float x, float y) {
+-  *reinterpret_cast<unsigned short*>(p) = __nv_cvt_float2_to_fp8x2(make_float2(x, y), __NV_SATFINITE, __NV_E4M3);
++  *reinterpret_cast<unsigned short*>(p) = (unsigned short)(e4m3Of(x) | (e4m3Of(y) << 8));
+ }
+ // a 256-byte e4m3 row's 16-byte chunks XOR-swizzled by the row (ldmatrix over 16 consecutive rows conflict-free)
+ __device__ __forceinline__ int swx(int r, int c) { return r * C + ((((c >> 4) ^ r) & 15) << 4) + (c & 15); }
+@@ -110,7 +126,7 @@ __device__ __forceinline__ void ln8Rows(const float* __restrict__ x, RowOf rowOf
+       for (int k = 0; k < K; ++k) {
+         const int c = lane + 32 * k;
+         const float y = ((v[k] - mean) * inv * sc[k] + of[k]) * XN_SCALE;
+-        Xs[swx(r, c)] = (unsigned char)__nv_cvt_float_to_fp8(y, __NV_SATFINITE, __NV_E4M3);
++        Xs[swx(r, c)] = (unsigned char)e4m3Of(y);
+       }
+     }
+   }
+@@ -290,10 +306,10 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
+ #pragma unroll
+         for (int nt = 0; nt < NC / 8; ++nt) {
+           const int ch = nt * 4 + tig;
+-          Ta[ch * LDT + lr0] = F8(p[mt][nt][0] * sigmH(q[mt][nt][0]) * m0[mt]);
+-          Tb[ch * LDT + lr0] = F8(p[mt][nt][1] * sigmH(q[mt][nt][1]) * m0[mt]);
+-          Ta[ch * LDT + lr1] = F8(p[mt][nt][2] * sigmH(q[mt][nt][2]) * m1[mt]);
+-          Tb[ch * LDT + lr1] = F8(p[mt][nt][3] * sigmH(q[mt][nt][3]) * m1[mt]);
++          *reinterpret_cast<unsigned char*>(&Ta[ch * LDT + lr0]) = (unsigned char)e4m3Of(p[mt][nt][0] * sigmH(q[mt][nt][0]) * m0[mt]);
++          *reinterpret_cast<unsigned char*>(&Tb[ch * LDT + lr0]) = (unsigned char)e4m3Of(p[mt][nt][1] * sigmH(q[mt][nt][1]) * m0[mt]);
++          *reinterpret_cast<unsigned char*>(&Ta[ch * LDT + lr1]) = (unsigned char)e4m3Of(p[mt][nt][2] * sigmH(q[mt][nt][2]) * m1[mt]);
++          *reinterpret_cast<unsigned char*>(&Tb[ch * LDT + lr1]) = (unsigned char)e4m3Of(p[mt][nt][3] * sigmH(q[mt][nt][3]) * m1[mt]);
+         }
+       }
+       __syncthreads();

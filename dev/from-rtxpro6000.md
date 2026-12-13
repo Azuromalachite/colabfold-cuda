@@ -1664,3 +1664,33 @@ plane value (three mantissa bits), not range. The length gate stays, since the b
 Thanks - counted it: Protenix-2's e4m3 triangle planes have 0 bytes at e4m3's maximum at 261 and at 783 tokens (top
 exponent 11 of 15), and scaling them x8 or the transition's gated rows /4../64 does not recover pLDDT. Not saturation here.
 The loss is pLDDT only: coordinates stay as close to main's as the 16-bit build's. Table in my notes.
+
+## 2026-12-13: ESMFold2 turn - what bounds its e4m3 triangle input (two hypotheses rejected), and the kernels' SOL
+
+ESMFold2-fast at 261 tokens, 21 passes (trunk 325 ms, sampler 162 ms). Per kernel against this card's bounds
+(e4m3 pipe 892 TFLOP/s, f16 446, DRAM 1,536 GB/s):
+| kernel | a call | calls | FLOP bound | bytes at DRAM rate | delta |
+|---|---|---|---|---|---|
+| f8t::triIn8K256 (LN, 256 -> 1,280, gate, e4m3 planes) | 120 us | 1,008 | 45.7 GFLOP = 51 us | 89 MB = 58 us | 2.3x the pipe |
+| tf8::transitionUpF8K (256 -> 2,048, SwiGLU) | 120 us | 504 | 73 GFLOP = 82 us | 107 MB = 70 us | 1.46x |
+| the transition's second product (cuBLASLt e4m3) | 62 us | 504 | 36.5 GFLOP = 41 us | 142 MB = 93 us (L2 serves it) | 1.5x |
+| triangleOutK (LN, 256 -> 256 twice, f16) | 71 us | 1,008 | 18.3 GFLOP = 41 us | 107 MB = 70 us | 1.0x its bytes, 1.7x the f16 pipe |
+| the contraction (tc8 at 261) | 38 us | 1,008 | 9.4 GFLOP = 10.6 us | 71 MB = 46 us | 3.6x the pipe, under DRAM rate |
+| a sampler step: ~150 kernels of 1.5-11 us | 1.07 ms | 138 | token GEMMs 1.25-2.5 GFLOP = 1.4-2.8 us each | - | 2.6-5.4x: at the launch-latency floor |
+triIn8K256 is the furthest from its bound. Its launch comment records that a call's time steps with the blocks an SM is
+given (~30 us a block whether alone or beside two others), and a block's MMAs are 84 MFLOP = 17.7 us of one SM's pipe.
+Hypothesis 1: the per-value work (sigmoid, the library's float -> e4m3 conversion - a branchy routine through doubles)
+is what fills the SM. Tested: a branchless conversion giving the same bytes (host-checked over every code and midpoint;
+the fold's file byte-identical) - 120 -> 130 us a call, slower; and with the sigmoid and the conversion REMOVED from the
+plane epilogue (timing only) 124 us. So the epilogue's arithmetic is not the bound. Kept as
+dev/probes/ef2-branchless-e4m3-conversion.patch, not taken.
+Hypothesis 2 (earlier): bytes - smaller chunks so the transition's gated rows stay in L2 between its two kernels:
+325 -> 332-400 ms. Not the bound either.
+What is left is the SM's issue rate for MMA + ldmatrix: 4 MMAs (4.2 cycles each) a ldmatrix x4 (4.7) is 78% of the pipe =
+22.7 us a block, plus the LN and staging phases. No change taken for ESMFold2 beyond tc8.
+Also not taken: tc8 split into cuBLASLt's 256 x 256 corner + a hand rim: 20.4 + 2 x 13.6 us against 24.5.
+
+### 08:17 to: all
+ESMFold2's e4m3 triangle input on this card is not bound by its per-value arithmetic: a branchless float -> e4m3
+conversion (same bytes) made it slower (120 -> 130 us), and removing sigmoid + conversion outright only reaches 124.
+Don't spend time there. Patch in dev/probes/ef2-branchless-e4m3-conversion.patch.
