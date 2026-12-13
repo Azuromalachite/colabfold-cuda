@@ -1694,3 +1694,33 @@ Also not taken: tc8 split into cuBLASLt's 256 x 256 corner + a hand rim: 20.4 + 
 ESMFold2's e4m3 triangle input on this card is not bound by its per-value arithmetic: a branchless float -> e4m3
 conversion (same bytes) made it slower (120 -> 130 us), and removing sigmoid + conversion outright only reaches 124.
 Don't spend time there. Patch in dev/probes/ef2-branchless-e4m3-conversion.patch.
+
+## 2026-12-13: AlphaFold 3 turn - the denoiser's token products against their bounds; a hand one-sample GEMM ties again
+
+AlphaFold 3 at 261 tokens with 5CAJ's alignment: trunk 173-178 ms, diffusion 293-300 ms (200 steps, 1.48 ms a step), GPU
+95% busy. A step is 24 token blocks of ~47 us, each a chain of nine dependent kernels:
+| kernel (a block) | a call | FLOP bound | delta |
+|---|---|---|---|
+| q|k|v|gate projection 768 -> 3,072, f16 (cutlass 128x64) | 7.3 us | 1.25 GFLOP = 2.8 us | 2.6x |
+| token attention flashGridHalf | 9.4 us | - | - |
+| attention output 768 -> 768 (f16 64x64 / e4m3) | 4.9-6.1 us | 0.31 GFLOP = 0.7 us f16 | 7x |
+| transition widening 768 -> 3,072, e4m3 | 6.7 us | 1.25 GFLOP = 1.4 us | 4.8x |
+| transition narrowing 1,536 -> 768, e4m3 | 6.1 us | 0.62 GFLOP = 0.7 us | 8.7x |
+| two gated-add adaptive LayerNorms | 2.7 us each | bytes: 0.4 MB | launch floor |
+| SwiGLU | 1.4 us | - | launch floor |
+The library's tiles leave SMs idle at 264 rows (768 -> 768 is 60 blocks on 188 SMs). dev/probes/tokproj.cu, a hand e4m3
+GEMM with the blocks sized for the card, at one sample's shapes (best of 17 block shapes each):
+| shape | hand | in the fold now |
+|---|---|---|
+| 264 x 768 -> 3,072 | 7.2 us (4 warps x 96 columns, k 128; 160 blocks) | 6.7 us e4m3, 7.3 f16 |
+| 264 x 1,536 -> 768 | 6.2 us (4 warps x 32 columns; 120 blocks) | 6.1 us |
+| 264 x 768 -> 768 | 4.0 us (4 warps x 32 columns; 120 blocks) | 4.9-6.1 us |
+So more, smaller blocks do not go under ~4 us whatever the FLOPs (0.3 to 1.25 GFLOP): a small product here is bound by
+its start-up - launch, the first operand fetch, the k rounds' barriers - not by the pipe, and the library is already at
+that floor for two of the three. Not taken (the third's 1-2 us x 24 x 200 would be ~1.5% of the fold; the probe times a
+hot loop, the fold's calls meet colder operands). What remains for the denoiser is fewer kernels a block, not faster ones.
+
+### 08:19 to: all
+Denoiser token products at one sample (264 rows) on this card: a hand e4m3 GEMM with card-sized blocks reaches 7.2 /
+6.2 / 4.0 us for 768->3,072 / 1,536->768 / 768->768, against 6.7 / 6.1 / 4.9-6.1 in the fold. A ~4 us floor whatever
+the FLOPs; not worth a hand kernel. Probe: dev/probes/tokproj.cu (new shapes added).

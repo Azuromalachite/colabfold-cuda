@@ -128,5 +128,15 @@ int main(int argc, char** argv) {
   run<8, 96, 64, 2>(X, W, out, rows, K, N, ref, "8 warps x 96 columns, k 64");
   run<8, 64, 128, 2>(X, W, out, rows, K, N, ref, "8 warps x 64 columns, k 128");
   run<2, 192, 64, 3>(X, W, out, rows, K, N, ref, "2 warps x 192 columns, k 64");
+  // (one sample's shapes - 264 rows: fewer rounds of k, more blocks an SM)
+  run<4, 64, 256, 3>(X, W, out, rows, K, N, ref, "4 warps x 64 columns, k 256");
+  run<4, 32, 256, 4>(X, W, out, rows, K, N, ref, "4 warps x 32 columns, k 256");
+  run<4, 96, 256, 2>(X, W, out, rows, K, N, ref, "4 warps x 96 columns, k 256");
+  run<4, 48, 128, 3>(X, W, out, rows, K, N, ref, "4 warps x 48 columns, k 128");
+  run<4, 32, 128, 4>(X, W, out, rows, K, N, ref, "4 warps x 32 columns, k 128");
+  run<2, 64, 256, 4>(X, W, out, rows, K, N, ref, "2 warps x 64 columns, k 256");
+  run<2, 32, 256, 6>(X, W, out, rows, K, N, ref, "2 warps x 32 columns, k 256");
+  run<1, 64, 256, 8>(X, W, out, rows, K, N, ref, "1 warp x 64 columns, k 256");
+  run<1, 32, 256, 8>(X, W, out, rows, K, N, ref, "1 warp x 32 columns, k 256");
   return 0;
 }
