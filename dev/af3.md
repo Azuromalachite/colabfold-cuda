@@ -3649,3 +3649,13 @@ blocks an SM - 32-key chunks 4.79, 4 rows 4.39, 32 tokens 2.97-5.64, three block
   seeds going both ways. So Chai-1's ligand bonds lean ~0.001-0.003 A up with it (all under 0.06); kept, and written
   here so the next audit knows. (Emulated first in the f16 kernel: Boltz-2 0.0491 -> 0.0497, Chai-1 0.0452 -> 0.0457.)
 test_msapwal ok (1.5e-3 from float64); af3 gate all ok and served, nothing re-recorded; sm_75 / sm_89 compile clean.
+
+### `pwal8K` past 512 tokens (A100, 2026-12-13): Boltz-2 and Chai-1 folds -3.1% at 522, Boltz-2 -2.7% at 1,044
+
+The f16 `pwalK` stopped at 512 tokens (its doubled products overtake the bytes saved near 580). The s8 averaging does
+not: protocol, 5CAJ x 2 / x 4 with the alignment, head -> this: Boltz-2 trunk 5,701 -> 5,447 ms and fold 7,751 -> 7,511
+at 522 tokens, 24,967 -> 24,166 and 30,157 -> 29,347 at 1,044; Chai-1 trunk 7,051 -> 6,783, fold 8,527 -> 8,262 at 522.
+The limit is now what the card holds (`has8`: two `pwal8K` blocks an SM and `lnS8K`'s row of n x 64 halves in one
+block's shared memory - ~1,270 tokens at 164 KB); a card without that keeps the f16 kernel to 512.
+522 tokens + ATP, four seeds x five samples, head -> this: Boltz-2 pLDDT 93.39 -> 93.31, ATP bond rms 0.0508 -> 0.0538 A
+(max 0.055 / 0.056); Chai-1 89.91 -> 89.92, 0.0405 -> 0.0385. af3 gate all ok and served; sm_75 / sm_89 compile clean.

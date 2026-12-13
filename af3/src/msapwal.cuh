@@ -351,11 +351,17 @@ __global__ void __launch_bounds__(HW * 32, 2) pwal8K(const half* __restrict__ ln
 }
 // whether this card, MSA width and head shape have the kernel: an Ampere-class card, eight heads over 64 channels, and heads
 // of 32 or wider (narrower, the sum on the rows is four or more times the products of the sum on the values)
+// (the s8 averaging: two of its blocks an SM, and lnS8K's row of n x 64 halves in one block's shared memory)
+inline bool has8(int d, int n) {
+  return smHolds(2, d == 32 ? Geo<32>::smem8() : Geo<64>::smem8()) && smHolds(1, (size_t)n * CM * 2 + 256 * 4);
+}
 inline bool has(int Cm, int heads, int d, int n) {
-  // (and to 512 tokens: against msapwa.cuh's chain its time a block goes as -0.39 n + 6.7e-4 n^2 us on an A100 at 7,721 rows -
-  // Boltz-2's trunk -56 ms at 261 tokens, -21 at 522, +374 at 1,044: the doubled products overtake the bytes saved near 580)
-  if (ccMajor() != 8 || hopperKernels() || Cm != CM || heads != HW || (d != 32 && d != 64) || n > 512) return false;
-  return smHolds(2, d == 32 ? Geo<32>::smem() : Geo<64>::smem());
+  if (ccMajor() != 8 || hopperKernels() || Cm != CM || heads != HW || (d != 32 && d != 64)) return false;
+  // (the f16 averaging to 512 tokens: against msapwa.cuh's chain its time a block goes as -0.39 n + 6.7e-4 n^2 us on an A100 at
+  // 7,721 rows - Boltz-2's trunk -56 ms at 261 tokens, -21 at 522, +374 at 1,044: the doubled products overtake the bytes
+  // saved near 580. The s8 averaging stays ahead: Boltz-2's trunk -4.8% at 522 tokens and -3.2% at 1,044)
+  if (has8(d, n)) return true;
+  return n <= 512 && smHolds(2, d == 32 ? Geo<32>::smem() : Geo<64>::smem());
 }
 template <int D>
 inline void launch(const half* ln, const half* w, const half* Wv, const half* Wg, const half* Wo, float* msa, int S, int n, int ldw, const float* mask) {
@@ -366,7 +372,7 @@ inline void launch(const half* ln, const half* w, const half* Wv, const half* Wg
   packK<D><<<blocks(std::max(G::PV, G::PO), 256), 256, 0, STREAM>>>(Wv, Wg, Wo, P, P + G::PV, P + 2 * G::PV);
   const size_t nb = (size_t)((n + R - 1) / R) * ((S + SG - 1) / SG);
   if (nb >= (1ull << 31)) { fprintf(stderr, "pwal: %zu blocks\n", nb); lfExit(1); }
-  if (smHolds(2, G::smem8())) {      // (the averaging on the INT8 tensor cores: 2.5 ms against 4.3 at 7,721 x 261)
+  if (has8(D, n)) {      // (the averaging on the INT8 tensor cores: 2.5 ms against 4.3 at 7,721 x 261)
     static LF_TLS bool attr8 = false;
     if (!attr8) { smemAttr((pwal8K<D>), (int)G::smem8()); attr8 = true; }
     const int ldj = (n + KC8 - 1) / KC8 * KC8;
@@ -374,8 +380,7 @@ inline void launch(const half* ln, const half* w, const half* Wv, const half* Wg
     int8_t* w8 = scratch<int8_t>("msaatt.w8", (size_t)HW * n * ldj);
     float* sc = scratch<float>("msaatt.s8", (size_t)S * CM + (size_t)HW * n);
     const size_t lsm = (size_t)n * CM * 2 + 256 * 4;
-    static LF_TLS bool attrQ = false;
-    if (!attrQ) { smemAttr(lnS8K, (int)((size_t)512 * CM * 2 + 256 * 4)); attrQ = true; }      // (has(): to 512 tokens)
+    smemAttr(lnS8K, (int)lsm);                               // (raised only: a longer fold's row)
     lnS8K<<<(unsigned)S, 256, lsm, STREAM>>>(ln, mask, ln8, sc, n, ldj);
     wS8K<<<(unsigned)(HW * n), 32, 0, STREAM>>>(w, w8, sc + (size_t)S * CM, n, ldw, ldj);
     pwal8K<D><<<(unsigned)nb, HW * 32, G::smem8(), STREAM>>>(ln, ln8, sc, w8, sc + (size_t)S * CM, P, P + G::PV, P + 2 * G::PV, msa, S, n, ldj);
