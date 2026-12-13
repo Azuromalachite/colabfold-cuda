@@ -4375,3 +4375,19 @@ code: a tensor's largest weights under its one scale, the same before the merge)
 (4 seeds x 5 samples): at 261 tokens Chai-1, Boltz-2, OpenDDE, RoseTTAFold3 and OpenBind-0 all pass, mean pLDDT +0.01 /
 +0.01 / -0.05 / -0.06 / +0.08; at 522 Chai-1 --no-fp8 passes (-0.01) and Boltz-2 default passes (-0.11); the 522-token
 default results of this afternoon (Chai-1 -0.07, OpenDDE -0.16, RF3 0.00, OB-0 -0.03) stand, those outputs being byte-identical.
+
+**Four rows a block on one streamed bias tile above 832 tokens - three rounds, dropped (GH200, 2026-12-13 night).** The
+H100A agent's 82bbbee (four rows x one query tile, the streamed bias tile shared by the four rows; with its joined value /
+row-sum product and trimmed tails it saves ~3% of a fold at 1,044 tokens on 114 SMs) does not apply to this branch's
+flash90.cuh, so the launch form alone was built on this kernel's plain step: `flash90K<4, NST, half, 1, 32, K8, one query
+tile, Q8, streamed bias>` for 833-1,400 tokens. Byte-identical every time; trunk ms at 1,044 / 1,305 tokens against the
+two-row, two-query-tile form this card runs there:
+| | Boltz-2 | AlphaFold 3 |
+|---|---|---|
+| two rows x two query tiles, four stages (kept) | 8,757 / 14,620 | 6,074 / 10,280 |
+| four rows x one query tile, five stages | 8,845 / 14,800 | 6,134 / 10,389 |
+| ... four stages | 8,861 / 14,846 | 6,130 / 10,411 |
+| ... three stages | 8,813 / 14,826 | 6,106 / 10,399 |
+So 0.5-1.5% slower at every stage count: at 132 SMs the two-query-tile form already amortises a key/value stage over two
+query tiles, and halving the bias traffic does not pay for doubling the key/value tiles a block walks. What H100A gains is
+most likely its joined product and its tails, which need its kernel; to be taken through the H100 branch when it lands there.
