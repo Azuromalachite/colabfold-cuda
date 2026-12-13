@@ -76,7 +76,6 @@ FL90_DEVI void tma3(uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, i
 FL90_DEVI void wgFence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
 FL90_DEVI void wgCommit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
 FL90_DEVI void wgWait0() { asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory"); }
-FL90_DEVI void wgWait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
 template <int N> FL90_DEVI void fenceR(uint32_t (&a)[N]) {
 #pragma unroll
   for (int i = 0; i < N; ++i) asm volatile("" : "+r"(a[i]) :: "memory");
@@ -191,22 +190,6 @@ static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=64 Q8/G8 gated) smem");
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
-// (dev/kbench, KB_ABL == 9: the kernel's own clock a phase - thread 0, the first row warpgroup's first lane - summed over its tiles)
-#if defined(KB_ABL) && KB_ABL == 9
-__device__ unsigned long long FL_CLK[8];
-__global__ void flClkReadK(unsigned long long* out) { for (int i = 0; i < 8; ++i) { out[i] = FL_CLK[i]; FL_CLK[i] = 0; } }
-#define FL_CLK_DECL unsigned long long fl_t = 0
-#define FL_CLK_START fl_t = clock64()
-#define FL_CLK_MARK(i) do { const unsigned long long fl_n = clock64(); if (threadIdx.x == 0) atomicAdd(&FL_CLK[i], fl_n - fl_t); fl_t = fl_n; } while (0)
-#else
-#define FL_CLK_DECL
-#define FL_CLK_START
-#define FL_CLK_MARK(i)
-#endif
-#if defined(KB_ABL) && KB_ABL == 8
-__device__ unsigned long long KB_CNT[4];
-__global__ void kbCntReadK(unsigned long long* out) { for (int i = 0; i < 4; ++i) { out[i] = KB_CNT[i]; KB_CNT[i] = 0; } }
-#endif
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0>
 __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
@@ -379,12 +362,10 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   uint32_t u = 0, k = 0, bPhase = 0;
   int curCmb = -1;
   bool biasIn = false;
-  FL_CLK_DECL;
   for (;; ++k) {
     const int wr = wg % RR, wq = wg / RR;                              // this warpgroup's row and query tile of the item
     int qt, row0, h, cmb;
     if (!itemAt(k, qt, row0, h, cmb)) break;
-    FL_CLK_START;
     if constexpr (RB && SPLIT_TAIL) {
       if (cmb != curCmb) { barWait(bBar, bPhase & 1u); curCmb = cmb; ++bPhase; }
     } else if constexpr (RB) {
@@ -466,158 +447,17 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
     for (int i = 0; i < (D / 2 < 16 ? 16 : D / 2); ++i) o[i] = 0.f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) l[i] = 0.f;
-    float mx0 = -INFINITY, mx1 = -INFINITY;
+    __half2 hn0 = __float2half2_rn(-INFINITY), hn1 = hn0, th0{}, th1{};
     // Peel a short key tile off the end so the main loop also loses its mask. Keep the same
     // running max, accumulation order, and producer/consumer phase for every live key.
     static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
-    // FL90_PIPE (experiments, off). 1: a step's value product left in flight through the next step's bias load and score
-    // product (two register banks) - SLOWER, 343 -> 408 us a call at 522 tokens (not the stage's later release: 402 with it
-    // given back at once; no spills). 2: the NEXT tile's score product issued before this tile's softmax, and this tile's
-    // value product left in flight through the next tile's softmax - tensor work under the SIMT exponential (three banks):
-    // SLOWER STILL, 537 us. Both give the fold's output. The products are 6% and 9% of the kernel and the row sum 1.6%
-    // (dev/kbench/af3_flashgrid.cu, KB_ABL 6 / 7 / 12): there is no tensor time worth hiding, and more groups in flight
-    // cost more than their waits. Kept for the record; dev/af3.md, 2026-12-13.
-#ifndef FL90_PIPE
-#define FL90_PIPE 0
-#endif
-#if FL90_PIPE == 2
-    uint32_t Sa[BK / 4], Sb[BK / 4], Sc[BK / 4], St[4];
-    const auto u0 = u;
-    auto scoreIssue = [&](int t, auto width, auto& S) {
-      constexpr int N = decltype(width)::value;
-      const int s = (int)((u0 + t) % NST);
-      barWait(full + s, ((u0 + t) / NST) & 1);
-      const uint32_t st = su(smem) + s * STG;
-      const uint32_t bt = RB ? su(smem) + (uint32_t)(L::O_BIASR + (wq * tiles + t) * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
-#pragma unroll
-      for (int nb = 0; nb < N / 8; nb += 2) {
-        uint32_t r4[4];
-        ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
-        S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
-      }
-      if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
-#pragma unroll
-        for (int nb = 0; nb < N / 8; ++nb) {
-          const int jg = t * BK + nb * 8 + tig * 2;
-          if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
-          if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
-        }
-      }
-      const uint32_t kS = st + (RB ? 0 : TQ * BIAS_B) + wr * KV_ROW, vS = kS + K_B;
-      fenceR(S);
-      wgFence();
-      if constexpr (N == 16 && !K8) {
-#pragma unroll
-        for (int ks = 0; ks < D / 16; ++ks)
-          mmaSTail(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : desc64(kS + ks * 32));
-      } else if constexpr (N == 16) {
-#pragma unroll
-        for (int ks = 0; ks < D / 32; ++ks) mmaS8Tail(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
-      } else if constexpr (K8) {
-#pragma unroll
-        for (int ks = 0; ks < D / 32; ++ks) mmaS8(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
-      } else {
-#pragma unroll
-        for (int ks = 0; ks < D / 16; ++ks) mmaS(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : D == 32 ? desc64(kS + ks * 32) : desc32(kS + ks * 32));
-      }
-      wgCommit();
-    };
-    auto softValue = [&](int t, auto width, auto& S) {
-      constexpr int N = decltype(width)::value;
-      const int s = (int)((u0 + t) % NST);
-      const uint32_t st = su(smem) + s * STG;
-      const uint32_t kS = st + (RB ? 0 : TQ * BIAS_B) + wr * KV_ROW, vS = kS + K_B;
-      (void)kS; (void)vS;
-      // the speculative softmax (flashGrid2R's SPEC): a tile whose rows stay within 2^8 of the warp's running maximum keeps it
-      __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-      for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-      float t0 = fmaxf(__low2float(x0), __high2float(x0)), t1 = fmaxf(__low2float(x1), __high2float(x1));
-      bool fullStep = true;
-      __half2 hn0, hn1;
-      if (t > 0) {
-        fullStep = __any_sync(~0u, t0 > mx0 + 8.f || t1 > mx1 + 8.f);
-        if (!fullStep) { hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1); }
-      }
-      if (fullStep) {
-        t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
-        t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
-        if (t == 0) {
-          mx0 = __half2float(__float2half(t0)); mx1 = __half2float(__float2half(t1));
-        } else {
-          const float n0 = __half2float(__float2half(fmaxf(mx0, t0))), n1 = __half2float(__float2half(fmaxf(mx1, t1)));
-          const float c0 = exp2f(mx0 - n0), c1 = exp2f(mx1 - n1);
-          mx0 = n0; mx1 = n1;
-#pragma unroll
-          for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
-          l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
-        }
-        hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
-      }
-#if defined(KB_ABL) && KB_ABL == 8      // (dev/kbench: how many warp-steps have every weight flush to zero - scores 14 bits under the running maximum)
-      { const bool dead = __all_sync(~0u, t0 < mx0 - 14.f && t1 < mx1 - 14.f), near = __all_sync(~0u, t0 < mx0 - 8.f && t1 < mx1 - 8.f);
-        if (lane == 0) { atomicAdd(&KB_CNT[0], 1ull); if (dead) atomicAdd(&KB_CNT[1], 1ull); if (near) atomicAdd(&KB_CNT[2], 1ull); } }
-#endif
-#if !(defined(KB_ABL) && KB_ABL == 5)
-#pragma unroll
-      for (int nb = 0; nb < N / 8; ++nb) {
-        S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
-        S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
-      }
-#endif
-      fenceR(S); fenceF(o); fenceF(l);
-      wgFence();
-#pragma unroll
-      for (int kk = 0; kk < N / 16; ++kk) {
-        if constexpr (D == 64) mmaO64(o, S + 4 * kk, desc128(vS + kk * 2048));
-        else if constexpr (D == 32) mmaO(o, S + 4 * kk, desc64(vS + kk * 1024)); else mmaO16(o, S + 4 * kk, desc32(vS + kk * 512));
-#if !(defined(KB_ABL) && KB_ABL == 12)     // (12, a timing probe: no row-sum product)
-        mmaL(l, S + 4 * kk, dOnes);
-#endif
-      }
-      wgCommit();
-    };
-    auto stageOf = [&](int t) { return (int)((u0 + t) % NST); };
-    const int last = tiles - 1;
-    auto issue = [&](int t) {
-      if constexpr (SHORT_K) { if (t == last) { scoreIssue(t, std::integral_constant<int, 16>{}, St); return; } }
-      const int b = t % 3;
-      if (b == 0) scoreIssue(t, std::integral_constant<int, BK>{}, Sa); else if (b == 1) scoreIssue(t, std::integral_constant<int, BK>{}, Sb); else scoreIssue(t, std::integral_constant<int, BK>{}, Sc);
-    };
-    auto finish = [&](int t) {
-      if constexpr (SHORT_K) { if (t == last) { fenceR(St); softValue(t, std::integral_constant<int, 16>{}, St); return; } }
-      const int b = t % 3;
-      if (b == 0) { fenceR(Sa); softValue(t, std::integral_constant<int, BK>{}, Sa); }
-      else if (b == 1) { fenceR(Sb); softValue(t, std::integral_constant<int, BK>{}, Sb); }
-      else { fenceR(Sc); softValue(t, std::integral_constant<int, BK>{}, Sc); }
-    };
-    issue(0);
-    for (int t = 0; t < tiles; ++t) {
-      if (t < last) { issue(t + 1); wgWait1(); } else wgWait0();        // (tile t's scores and tile t - 1's values are in)
-      if (t > 0) { fenceF(o); fenceF(l); if (lane == 0) barArrive(empty + stageOf(t - 1)); }
-      finish(t);
-    }
-    wgWait0();
-    fenceF(o); fenceF(l);
-    if (lane == 0) barArrive(empty + stageOf(last));
-    u += tiles;
-#else
-#if FL90_PIPE
-    uint32_t Sa[BK / 4], Sb[BK / 4], St[4];        // (St: the short last tile's)
-    int pend = -1;
-    auto attend = [&](int t, auto width, auto& S) {
-#else
     auto attend = [&](int t, auto width) {
-#endif
       constexpr int N = decltype(width)::value;
       const int s = u % NST;
       barWait(full + s, (u / NST) & 1);
-      FL_CLK_MARK(0);
       const uint32_t st = su(smem) + s * STG;
       const uint32_t bt = RB ? su(smem) + (uint32_t)(L::O_BIASR + (wq * tiles + t) * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
-#if !FL90_PIPE
       uint32_t S[N / 4];
-#endif
 #pragma unroll
       for (int nb = 0; nb < N / 8; nb += 2) {
         uint32_t r4[4];
@@ -633,7 +473,6 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         }
       }
       const uint32_t kS = st + (RB ? 0 : TQ * BIAS_B) + wr * KV_ROW, vS = kS + K_B;
-#if !(defined(KB_ABL) && KB_ABL == 6)     // (dev/kbench ablations - 6: no Q K^T product, the scores the bias alone; 5: no exponential; 7: no value product)
       fenceR(S);
       wgFence();
       if constexpr (N == 16 && !K8) {
@@ -653,25 +492,19 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       wgCommit();
       wgWait0();
       fenceR(S);
-      FL_CLK_MARK(1);
-#if FL90_PIPE
-      if (pend >= 0) { fenceF(o); fenceF(l); if (lane == 0) barArrive(empty + pend); pend = -1; }
-#endif
-#endif
-      // the speculative softmax (flashGrid2R's SPEC): a tile whose rows stay within 2^8 of the warp's running maximum keeps it
+      // Speculative softmax with packed half2 running maxima (H100A 38a2f23 generalized to all D & FP8/FP16):
+      // scores are half, so strict > against round-down half(mx + 8) is exact; keep maxima packed in hn0/hn1.
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
       for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-      float t0 = fmaxf(__low2float(x0), __high2float(x0)), t1 = fmaxf(__low2float(x1), __high2float(x1));
       bool fullStep = true;
-      __half2 hn0, hn1;
-      if (t > 0) {
-        fullStep = __any_sync(~0u, t0 > mx0 + 8.f || t1 > mx1 + 8.f);
-        if (!fullStep) { hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1); }
-      }
+      if (t > 0) fullStep = __any_sync(~0u, __hgt2_mask(x0, th0) | __hgt2_mask(x1, th1));
       if (fullStep) {
-        t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
-        t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
+        __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+        both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+        both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+        const float t0 = __low2float(both), t1 = __high2float(both);
+        float mx0 = __low2float(hn0), mx1 = __low2float(hn1);
         if (t == 0) {
           mx0 = __half2float(__float2half(t0)); mx1 = __half2float(__float2half(t1));
         } else {
@@ -682,62 +515,51 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
           for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
           l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
         }
+        th0 = __half2half2(__float2half_rd(mx0 + 8.f));
+        th1 = __half2half2(__float2half_rd(mx1 + 8.f));
         hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
       }
-#if defined(KB_ABL) && KB_ABL == 8      // (dev/kbench: how many warp-steps have every weight flush to zero - scores 14 bits under the running maximum)
-      { const bool dead = __all_sync(~0u, t0 < mx0 - 14.f && t1 < mx1 - 14.f), near = __all_sync(~0u, t0 < mx0 - 8.f && t1 < mx1 - 8.f);
-        if (lane == 0) { atomicAdd(&KB_CNT[0], 1ull); if (dead) atomicAdd(&KB_CNT[1], 1ull); if (near) atomicAdd(&KB_CNT[2], 1ull); } }
-#endif
-#if !(defined(KB_ABL) && KB_ABL == 5)
+      // 4-way SFU (ex2h2) / Tensor (mmaO + mmaL) overlap: issue each 16-key wgmma group as soon as its 4 S regs
+      // finish ex2h2 so SFU and Tensor pipes run concurrently (bit-exact, 0 spills, 9-11 fewer regs).
+      if constexpr (N == 64) {
+        fenceF(o); fenceF(l);
 #pragma unroll
-      for (int nb = 0; nb < N / 8; ++nb) {
-        S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
-        S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
-      }
-#endif
-      FL_CLK_MARK(2);
-#if !(defined(KB_ABL) && KB_ABL == 7)
-      fenceR(S); fenceF(o); fenceF(l);
-      wgFence();
+        for (int kk = 0; kk < 4; ++kk) {
+          S[4 * kk + 0] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 0]), hn0)));
+          S[4 * kk + 1] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 1]), hn1)));
+          S[4 * kk + 2] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 2]), hn0)));
+          S[4 * kk + 3] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + 3]), hn1)));
+          asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
+          wgFence();
+          if constexpr (D == 64) mmaO64(o, S + 4 * kk, desc128(vS + kk * 2048));
+          else if constexpr (D == 32) mmaO(o, S + 4 * kk, desc64(vS + kk * 1024));
+          else mmaO16(o, S + 4 * kk, desc32(vS + kk * 512));
+          mmaL(l, S + 4 * kk, dOnes);
+          wgCommit();
+        }
+        wgWait0();
+        fenceF(o); fenceF(l);
+      } else {
 #pragma unroll
-      for (int kk = 0; kk < N / 16; ++kk) {
-        if constexpr (D == 64) mmaO64(o, S + 4 * kk, desc128(vS + kk * 2048));
-        else if constexpr (D == 32) mmaO(o, S + 4 * kk, desc64(vS + kk * 1024)); else mmaO16(o, S + 4 * kk, desc32(vS + kk * 512));
-#if !(defined(KB_ABL) && KB_ABL == 12)     // (12, a timing probe: no row-sum product)
-        mmaL(l, S + 4 * kk, dOnes);
-#endif
+        for (int nb = 0; nb < N / 8; ++nb) {
+          S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
+          S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
+        }
+        fenceR(S); fenceF(o); fenceF(l);
+        wgFence();
+#pragma unroll
+        for (int kk = 0; kk < N / 16; ++kk) {
+          if constexpr (D == 64) mmaO64(o, S + 4 * kk, desc128(vS + kk * 2048));
+          else if constexpr (D == 32) mmaO(o, S + 4 * kk, desc64(vS + kk * 1024));
+          else mmaO16(o, S + 4 * kk, desc32(vS + kk * 512));
+          mmaL(l, S + 4 * kk, dOnes);
+        }
+        wgCommit();
+        wgWait0();
+        fenceF(o); fenceF(l);
       }
-      wgCommit();
-#if FL90_PIPE && defined(KB_ABL) && KB_ABL == 11     // (a timing probe, wrong output: the stage given back at once - is the late release what costs?)
       if (lane == 0) barArrive(empty + s);
-#elif FL90_PIPE
-      pend = s;
-#else
-      wgWait0();
-      fenceF(o); fenceF(l);
-      FL_CLK_MARK(3);
-#endif
-#else
-      o[0] += (float)(S[0] & 1u);
-#endif
-#if !FL90_PIPE
-      if (lane == 0) barArrive(empty + s);
-#endif
     };
-#if FL90_PIPE
-    if constexpr (SHORT_K) {
-      for (int t = 0; t < tiles - 1; ++t, ++u) { if (t & 1) attend(t, std::integral_constant<int, BK>{}, Sb); else attend(t, std::integral_constant<int, BK>{}, Sa); }
-      attend(tiles - 1, std::integral_constant<int, 16>{}, St);
-      ++u;
-    } else {
-      for (int t = 0; t < tiles; ++t, ++u) { if (t & 1) attend(t, std::integral_constant<int, BK>{}, Sb); else attend(t, std::integral_constant<int, BK>{}, Sa); }
-    }
-    wgWait0();
-    fenceF(o); fenceF(l);
-    if (pend >= 0 && lane == 0) barArrive(empty + pend);
-    pend = -1;
-#else
-    FL_CLK_MARK(4);
     if constexpr (SHORT_K) {
       for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
       attend(tiles - 1, std::integral_constant<int, 16>{});
@@ -745,8 +567,6 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
     } else {
       for (int t = 0; t < tiles; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
     }
-#endif
-#endif
     if constexpr (RB && SPLIT_TAIL) {
       int nqt, nrow0, nh, ncmb;
       if (!itemAt(k + 1, nqt, nrow0, nh, ncmb) || ncmb != curCmb) {
@@ -809,7 +629,6 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
             *reinterpret_cast<const uint4*>(Ys + r * D + c);
     }
     __syncwarp();
-    FL_CLK_MARK(5);
   }
 #endif
 }

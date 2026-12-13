@@ -483,18 +483,26 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q1
     const size_t row0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * Q16_BM;
     const size_t wg0 = row0 + 128 * cw;
     if (t > 0) named_bar_sync(bar, 128);
-#pragma unroll 1
-    for (int u4 = 0; u4 < 16; u4 += 2) {
-      float v[2][16], s[2];
+    uint4 pref[2][2];
+    auto fetch = [&](int u) {
 #pragma unroll
       for (int k = 0; k < 2; ++k) {
-        const size_t qq = wg0 + 32 * wiw + 2 * (u4 + k) + half_;
+        const size_t qq = wg0 + 32 * wiw + 2 * (u + k) + half_;
         size_t src = p.q0 + qq;
         if (p.tr) { const unsigned U = (unsigned)src, a = U / n; src = (size_t)(U - a * n) * n + a; }
         const uint4* rp = reinterpret_cast<const uint4*>(p.pair + src * CZ + 16 * l16);
         const bool ok = qq < p.rows;
-        const uint4 r0 = ok ? __ldg(rp) : make_uint4(0u, 0u, 0u, 0u);
-        const uint4 r1 = ok ? __ldg(rp + 1) : make_uint4(0u, 0u, 0u, 0u);
+        pref[k][0] = ok ? __ldg(rp) : make_uint4(0u, 0u, 0u, 0u);
+        pref[k][1] = ok ? __ldg(rp + 1) : make_uint4(0u, 0u, 0u, 0u);
+      }
+    };
+    fetch(0);
+#pragma unroll 2
+    for (int u4 = 0; u4 < 16; u4 += 2) {
+      float v[2][16], s[2];
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const uint4 r0 = pref[k][0], r1 = pref[k][1];
         v[k][0] = bflo(r0.x); v[k][1] = bfhi(r0.x); v[k][2] = bflo(r0.y); v[k][3] = bfhi(r0.y);
         v[k][4] = bflo(r0.z); v[k][5] = bfhi(r0.z); v[k][6] = bflo(r0.w); v[k][7] = bfhi(r0.w);
         v[k][8] = bflo(r1.x); v[k][9] = bfhi(r1.x); v[k][10] = bflo(r1.y); v[k][11] = bfhi(r1.y);
@@ -504,6 +512,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q1
         for (int e = 0; e < 16; ++e) sm += v[k][e];
         s[k] = sm;
       }
+      if (u4 < 14) fetch(u4 + 2);
 #pragma unroll
       for (int o = 8; o; o >>= 1) {
         s[0] += __shfl_xor_sync(0xffffffffu, s[0], o);

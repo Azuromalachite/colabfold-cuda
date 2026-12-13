@@ -143,7 +143,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
 #pragma unroll
     for (int i = 0; i < 8; ++i) o1[i] = 0.f;
     float l0 = 0.f, l1 = 0.f;
-    float mx0 = -INFINITY, mx1 = -INFINITY;
+    __half2 hn0 = __float2half2_rn(-INFINITY), hn1 = hn0, th0{}, th1{};
 
     auto loadAndQK = [&](uint32_t (&S)[16], uint32_t st, int t) {
       const uint32_t bS = st + wg * BIAS_B, kS = st + R * BIAS_B;
@@ -173,16 +173,14 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
       for (int nb = 1; nb < 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-      float t0 = fmaxf(__low2float(x0), __high2float(x0)), t1 = fmaxf(__low2float(x1), __high2float(x1));
       bool fullStep = true;
-      __half2 hn0, hn1;
-      if (t > 0) {
-        fullStep = __any_sync(~0u, t0 > mx0 + 8.f || t1 > mx1 + 8.f);
-        if (!fullStep) { hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1); }
-      }
+      if (t > 0) fullStep = __any_sync(~0u, __hgt2_mask(x0, th0) | __hgt2_mask(x1, th1));
       if (fullStep) {
-        t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
-        t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
+        __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+        both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+        both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+        const float t0 = __low2float(both), t1 = __high2float(both);
+        float mx0 = __low2float(hn0), mx1 = __low2float(hn1);
         if (t == 0) {
           mx0 = __half2float(__float2half(t0)); mx1 = __half2float(__float2half(t1));
         } else {
@@ -195,6 +193,8 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
           for (int et = 0; et < 2; ++et) { o1[4 * et] *= c0; o1[4 * et + 1] *= c0; o1[4 * et + 2] *= c1; o1[4 * et + 3] *= c1; }
           l0 *= c0; l1 *= c1;
         }
+        th0 = __half2half2(__float2half_rd(mx0 + 8.f));
+        th1 = __half2half2(__float2half_rd(mx1 + 8.f));
         hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
       }
 #pragma unroll
@@ -287,21 +287,21 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       mmaSTail(St, qa[0], desc64(kS)); mmaSTail(St, qa[1], desc64(kS + 32)); mmaSTail(St, qa[2], desc32(kS + PL32));
       wgCommit(); wgWait0(); fenceR(St);
       __half2 x0 = __hmax2(asH2(St[0]), asH2(St[2])), x1 = __hmax2(asH2(St[1]), asH2(St[3]));
-      float t0 = fmaxf(__low2float(x0), __high2float(x0)), t1 = fmaxf(__low2float(x1), __high2float(x1));
-      const bool fullStep = __any_sync(~0u, t0 > mx0 + 8.f || t1 > mx1 + 8.f);
-      __half2 hn0 = __float2half2_rn(mx0), hn1 = __float2half2_rn(mx1);
+      const bool fullStep = __any_sync(~0u, __hgt2_mask(x0, th0) | __hgt2_mask(x1, th1));
       if (fullStep) {
-        t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
-        t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
+        __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+        both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+        both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+        const float t0 = __low2float(both), t1 = __high2float(both);
+        const float mx0 = __low2float(hn0), mx1 = __low2float(hn1);
         const float n0 = __half2float(__float2half(fmaxf(mx0, t0))), n1 = __half2float(__float2half(fmaxf(mx1, t1)));
         const float c0 = exp2f(mx0 - n0), c1 = exp2f(mx1 - n1);
-        mx0 = n0; mx1 = n1;
 #pragma unroll
         for (int et = 0; et < 4; ++et) { o0[4 * et] *= c0; o0[4 * et + 1] *= c0; o0[4 * et + 2] *= c1; o0[4 * et + 3] *= c1; }
 #pragma unroll
         for (int et = 0; et < 2; ++et) { o1[4 * et] *= c0; o1[4 * et + 1] *= c0; o1[4 * et + 2] *= c1; o1[4 * et + 3] *= c1; }
         l0 *= c0; l1 *= c1;
-        hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
+        hn0 = __float2half2_rn(n0); hn1 = __float2half2_rn(n1);
       }
       St[0] = ex2h2(asU32(__hsub2(asH2(St[0]), hn0))); St[1] = ex2h2(asU32(__hsub2(asH2(St[1]), hn1)));
       St[2] = ex2h2(asU32(__hsub2(asH2(St[2]), hn0))); St[3] = ex2h2(asU32(__hsub2(asH2(St[3]), hn1)));

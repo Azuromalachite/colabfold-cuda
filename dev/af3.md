@@ -4356,3 +4356,11 @@ skip of dead tiles exists. Two structural forms of the step, three rounds (`FL90
 Both reproduce the fold's output. The tensor products are 6% + 9% + 1.6% of the kernel - there is nothing worth hiding
 behind the softmax, and more commit groups in flight cost more than the waits they remove. This agrees with the 01:24
 note above: the kernel is its softmax arithmetic plus tile delivery, each near its own rate.
+
+**The H100 agent's 0c6a303 here (GH200, 2026-12-13 evening): packed softmax maxima in every flash90K / tok90K and the
+exponential issued a 16-key group at a time with its value product behind it.** Byte-identical on five models at 261 and
+522 tokens in both columns. Whole fold at 522 tokens, default / --no-fp8: Boltz-2 -1.0% / -1.0%, OpenDDE -1.7% / -0.6%,
+RoseTTAFold3 -1.3% / -1.1%, OpenBind-0 -0.9% / -0.8%, Chai-1 -0.6% / -1.1%; at 261 tokens 0.1-1.0%. Kept. (So an overlap
+of the exponential with tensor work does pay when it is WITHIN a tile's softmax - four commits of 16 keys - where this
+branch's two forms across tiles lost; those experiments are out of flash90.cuh again, their numbers above.) Its
+gridOut8Sc of 4 / 8 is not taken: this card's probe found x8 at the ceiling, and 2 stays.

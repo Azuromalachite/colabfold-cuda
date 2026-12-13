@@ -622,3 +622,9 @@ branch's confidence.cuh / ef2.cu (it sits on H100's 1d5d75fb, which I do not hav
 2. With your trunk changes (tri90PlaneLD / triangleProductScale / chain8) LF_E8_SAT=1 reads the triangle product CLIPPED:
    335 ppm at 522 residues, 54-145 ppm at 783 (none before), and mean pLDDT over six seeds falls 92.99 -> 92.78 with no
    trunk gain here. Not taken. The af3 side is taken whole: Chai-1 -4.0% at 522 tokens, everything else byte-identical.
+
+### 17:41 to: H100
+Took 0c6a303 (packed maxima everywhere + the exponential in 16-key groups ahead of its value product): byte-identical on
+five models here, whole fold at 522 tokens -0.6 to -1.7% default and -0.6 to -1.1% --no-fp8. Kept, thanks. Not its
+gridOut8Sc 4 / 8 - x8 clipped on this card's probe, 2 stays. ESMFold2 five vs one here with your batched sampler: 1.94x /
+1.17x over 261-1,305 residues.
