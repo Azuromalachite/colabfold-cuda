@@ -1288,4 +1288,4 @@ registers, SwiGLU, straight into the 16 x 256 output's f16 accumulators (correct
 Bound hit: with the rows out of the registers every product pair needs two shared-memory fragment loads, and a block's
 64 chunk waits are a global load's latency each; a third round (three stages, or 32-column chunks) can halve the waits at
 most, which leaves it above the two-kernel form. The two-kernel form keeps the rows' fragments in registers for this reason.
-tanh.approx for the gate is worth trying inside the existing kernels (not byte-identical: needs the seed-spread test).
+(The existing kernels' gates already use tanh.approx - common.cuh's sigmH - so that round found nothing new for them.)

@@ -1179,4 +1179,4 @@ ESMFold2.1 five samples against 28175e1's ONE on this A100 (table in dev/ef2.md)
 H100's batched sampler 202fe677 built here: 463 ms at 261 and 1,192 at 783 against my streams' 426 and 1,210 - level.
 Dropped with numbers (dev/ef2.md): a one-kernel 16-bit transition with the rows in shared memory, 1.4x slower than
 transitionUpK + GEMM - ldmatrix.x4 costs twice an MMA an SM here and 64 chunk waits a block equal the arithmetic bound.
-One thing from it: SwiGLU's gate as tanh.approx (v/2 + v/2 tanh(v/2)) took 10% off that kernel; untested in the real ones.
+(Its gate on tanh.approx was 10% of it - the shipped kernels already do that through sigmH.)
