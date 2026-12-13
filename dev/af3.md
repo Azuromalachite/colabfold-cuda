@@ -3732,3 +3732,32 @@ GEMMs + `swigluK` 158 us a call, ~500 ms of the trunk) is the largest piece with
 448 at three: 157 -> 202; `ti8w<320>` at three: 228 -> 326. Folds: Mol-1 4,522 -> 4,492 ms, OpenDDE 4,584 -> 4,568 at 261
 and 11,349 -> 11,244 at 450; pLDDT identical (occupancy only). ESMFold2.1 (256 channels) unchanged, 2,007 ms.
 Both gates all ok, nothing re-recorded; sm_75 / sm_89 compile clean.
+
+### Two structural ideas measured in harnesses and not built (A100, 2026-12-13)
+
+Asked for something more radical than retuning; both were tested for their premise before any fold code changed.
+
+**1. The pair attention as one block a row (keys and values staged once, the first step of a fused LN + q/k/v/gate +
+attention + output kernel).** `flashGrid2R` in the standalone harness at 261 tokens, RR 1 with wider blocks, us a call
+(the shipped 2 warps x 2 rows: 143): 5 warps 207, 6: 210, 8: 341, 9: 255 (64-key tiles 262). Those blocks' stages are
+80-120 KB, so an SM holds one: 9 warps an SM against the shipped form's 16, and 255 x 9 / 16 = 143 - the SAME time a
+warp, with a fifth of the key and value bytes staged. So the kernel is bound by its warps' instruction issue, not by what
+it stages (the half-MMA ablation said the same of its arithmetic), and a fused kernel would add the projections'
+products to those same warps while saving only `gridInK`'s writes (it is at 1.4x of its bytes already). Not built.
+
+**2. The triangle contraction on the INT8 cores** (`dev/probes/a100-int8-contraction.cu`; the library's batched bf16 GEMM
+is 123 us at 264 x 256 planes, 3.8x of its arithmetic and 1.6x of its bytes). A block a (channel, 128 x 96 tile), s8
+m16n8k32:
+- quantising the bf16 operands as they are staged (a row's own maximum): 389 us, of which the products are 6 - with
+  them removed 383. The arithmetic is free; scalar quantising of 136 M values a call is the whole cost.
+- operands ALREADY s8 at a (row, k-tile) maximum, staged by cp.async, the tile's int32 sums scaled into float between
+  k-tiles: 261 tokens 143 us (library 123), 256: 128 (89), 384: 368 (183), 150: 53; 128 channels at 261: 77 (68).
+  Behind the library at every size, with 157 MB staged a call and 4-byte stores; relRMS 1.2e-2 on heavy-tailed rows.
+- and the operands could not arrive that way cheaply: a scale must be constant along k for a row, the triangle input's
+  128-pair blocks cut a row at offsets that differ row to row (264 is not a multiple of 128), and the incoming
+  direction's k is the pair's slow index. A whole channel resident in one block (39 MB staged) fits an SM only to 264
+  tokens. Not built.
+What both say: on this card the pair kernels' remaining gap is instruction issue and staging a block, not arithmetic
+and not the bytes between kernels - which is also why INT8's k32 products (twice the work an instruction) are what has
+paid, kernel by kernel. What paid tonight was coverage: existing INT8 forms at widths they did not run (Mol-1 -11%,
+OpenDDE -4 to -6%) and the packer bug that work exposed.

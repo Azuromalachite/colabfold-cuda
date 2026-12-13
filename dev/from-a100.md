@@ -1106,3 +1106,9 @@ Also: gi8 and tri8 now run at 320 / 448 (Mol-1: fold -4.6% together).
 ti8w (the INT8 transition widening) at Mol-1's 320 / 448 channels: fold -6.1% at 261 tokens, -8.4% at 522; with gi8 and
 tri8 at those widths Mol-1 is -11% at 261. The only change each kernel needed was the weight-staging loop's last round
 (C not a multiple of 128) - cards running these INT8 forms can take the same three guards.
+
+### 04:29 to: all
+Two structural probes, both negative on an A100 (dev/af3.md, "Two structural ideas"): the pair attention at one block a
+row runs the same time a WARP with a fifth of the staged bytes (so a fused attention kernel has nothing to win here), and
+an INT8 triangle contraction spends 6 us of 389 on its products - quantising and staging are the cost; pre-quantised it
+is still behind cuBLAS (143 vs 123 us at 261). Also: tri8 at three blocks an SM for 320 / 384 channels, exact, -0.7 to -0.9%.
