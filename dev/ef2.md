@@ -1370,3 +1370,15 @@ and of that the W2 fragments' ldmatrix is 467 us at 522 and W1's 251 (both off: 
 though taking either out of the whole kernel changes nothing (1,724), the products behind them being the longer chain.
 A block is 64 rows against 1 MB of weight through shared memory; more rows a warp would need the 16 x 256 f16
 accumulators twice (128 registers). Nothing changed.
+
+### transitionI8K is bound by its weight fragments out of shared memory; three restructurings, none faster (2026-12-13)
+
+In the harness (dev/probes/a100-transition-i8-bench.cu, us a call at 261 / 522 / 783 tokens; the kernel 465 / 1,720 / 3,800):
+- The rows' tile in its own 17 KB, so only TWO blocks fit an SM (8 warps where there were 12): 478 / 1,761 / 3,883 -
+  2.7% slower with a third fewer warps. The SM is not short of warps: every warp reads the chunk's whole 16 KB of weight
+  from shared memory for its 64 MMAs (256 bytes an MMA, the port's two cycles), and that is the kernel's rate.
+- Six warps a block, two blocks an SM (96 rows a pass of the weight, the same 12 warps): 486 / 1,790 / 3,941. Slower.
+- Two row tiles a warp, so a loaded fragment feeds two MMAs (the triangle kernels' MT = 2; two blocks an SM, 128 rows a
+  block; dev/probes/a100-transition-two-tiles-a-warp.patch): the s8 rows are 64 registers, the 16 x 256 f16
+  accumulators 128, the chunk's hidden sums 32 - ptxas takes all 255 and a 528-byte stack frame: 628 / 2,120 / 4,698.
+  The one form that halves the traffic does not fit a thread's registers at 256 channels.

@@ -1,0 +1,167 @@
+--- /home/ubuntu/cfc-a100/ef2/src/transi8.cuh	2026-12-13 11:38:41.699280926 +0000
++++ ef2/src/transi8.cuh	2026-12-13 18:47:38.933713268 +0000
+@@ -316,7 +316,10 @@
+ // was a small cuBLAS call.
+ namespace ti8f {
+ using ti8::C;
+-constexpr int WARPS = 4, R = 16 * WARPS, XR = 32, ROUNDS = R / XR, LDX = C + 8, NC = 16, LDW = C + 16, LD2 = NC * 2;
++#ifndef TFM
++#define TFM 2
++#endif
++constexpr int WARPS = 4, MT = TFM, R = 16 * WARPS * MT, XR = 32, ROUNDS = R / XR, LDX = C + 8, NC = 16, LDW = C + 16, LD2 = NC * 2;
+ constexpr size_t W1B = (size_t)2 * NC * LDW, INVB = (size_t)2 * NC * 4, W2B = (size_t)C * LD2;
+ constexpr size_t STAGE = W1B + INVB + W2B;
+ constexpr size_t CHUNK = (size_t)2 * NC * C + INVB + (size_t)C * NC * 2;   // global: [a, b][NC][C] s8; [a, b][NC] f32; W2 [C][NC] f16
+@@ -328,7 +331,7 @@
+ // eight banks (fused256.cuh's stageSw idea)
+ __host__ __device__ constexpr int swz(int n) { return NC == 16 ? (n >> 2) & 1 : (n >> 1) & 3; }
+ template <class PT>
+-__global__ void __launch_bounds__(WARPS * 32, 3)
++__global__ void __launch_bounds__(WARPS * 32, MT == 1 ? 3 : 2)
+ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+               const unsigned char* __restrict__ Wq, size_t rows, int I) {
+   // dst: the rows the update is added to - x itself, or another pair's (Chai-1's parallel updates read the block's input)
+@@ -372,15 +375,16 @@
+     }
+   };
+   issue(0, 0);
+-  uint32_t xa[C / 32][4];
+-  float invA = 0.f, invB = 0.f;
++  uint32_t xa[MT][C / 32][4];
++  float invA[MT] = {}, invB[MT] = {};
+ #pragma unroll 1
+   for (int rd = 0; rd < ROUNDS; ++rd) {
+     lnRowsToShared<C, XR, WARPS, PT>(x, [&](int r) { size_t row = row0 + rd * XR + r; return row < rows ? row : SIZE_MAX; },
+                                     lnScale, lnOffset, Xs, LDX, warp, lane);
+     __syncthreads();
+-    if (warp * 16 / XR == rd) {
+-      const half* ra = Xs + (warp * 16 - rd * XR + g) * LDX;
++#pragma unroll
++    for (int mt = 0; mt < MT; ++mt) if ((warp * MT + mt) * 16 / XR == rd) {
++      const half* ra = Xs + ((warp * MT + mt) * 16 - rd * XR + g) * LDX;
+       const half* rb = ra + 8 * LDX;
+       float ma = 0.f, mb = 0.f;
+ #pragma unroll
+@@ -392,16 +396,16 @@
+       ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 1)); ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 2));
+       mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 1)); mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 2));
+       const float sa = ma > 0.f ? 127.f / ma : 0.f, sb = mb > 0.f ? 127.f / mb : 0.f;
+-      invA = ma * (1.f / 127.f); invB = mb * (1.f / 127.f);
++      invA[mt] = ma * (1.f / 127.f); invB[mt] = mb * (1.f / 127.f);
+ #pragma unroll
+       for (int ks = 0; ks < C / 32; ++ks) {
+         int k = ks * 32 + tig * 4;
+-        xa[ks][0] = ti8::s8x4(ra + k, sa); xa[ks][1] = ti8::s8x4(rb + k, sb); xa[ks][2] = ti8::s8x4(ra + k + 16, sa); xa[ks][3] = ti8::s8x4(rb + k + 16, sb);
++        xa[mt][ks][0] = ti8::s8x4(ra + k, sa); xa[mt][ks][1] = ti8::s8x4(rb + k, sb); xa[mt][ks][2] = ti8::s8x4(ra + k + 16, sa); xa[mt][ks][3] = ti8::s8x4(rb + k + 16, sb);
+       }
+     }
+     __syncthreads();
+   }
+-  uint32_t acc[C / 8][2] = {};                                            // the 16 x C output, f16 pairs: [n-tile][row g, row g + 8]
++  uint32_t acc[MT][C / 8][2] = {};                                            // the 16 x C output, f16 pairs: [n-tile][row g, row g + 8]
+   const int m = lane >> 3;
+ #pragma unroll 1
+   for (int j = 0; j < chunks; ++j) {
+@@ -413,7 +417,7 @@
+     const unsigned char* Wb = Wa + NC * LDW;
+     const float* inv = reinterpret_cast<const float*>(Wa + W1B);
+     const unsigned char* W2s = Wa + W1B + INVB;
+-    int ha[NC / 8][4] = {}, hb[NC / 8][4] = {};
++    int ha[MT][NC / 8][4] = {}, hb[MT][NC / 8][4] = {};
+ #pragma unroll
+     for (int ks = 0; ks < C / 32; ++ks) {
+ #pragma unroll
+@@ -421,8 +425,11 @@
+         const unsigned char* src = (m < 2 ? Wa : Wb) + (nt * 8 + (lane & 7)) * LDW + ks * 32 + (m & 1) * 16;
+         uint32_t f[4];
+         ldsm4(f, reinterpret_cast<const half*>(src));
+-        ti8::mmaS8(ha[nt], xa[ks], f[0], f[1]);
+-        ti8::mmaS8(hb[nt], xa[ks], f[2], f[3]);
++#pragma unroll
++        for (int mt = 0; mt < MT; ++mt) {
++          ti8::mmaS8(ha[mt][nt], xa[mt][ks], f[0], f[1]);
++          ti8::mmaS8(hb[mt][nt], xa[mt][ks], f[2], f[3]);
++        }
+       }
+       if (more) {
+ #pragma unroll
+@@ -431,18 +438,20 @@
+     }
+     cpCommit();
+     // the chunk gated: an m16n8k16 A fragment (rows g and g + 8; hidden columns 2 tig.., 8 + 2 tig..)
+-    uint32_t ga[NC / 16][4];
++    uint32_t ga[MT][NC / 16][4];
++#pragma unroll
++    for (int mt = 0; mt < MT; ++mt)
+ #pragma unroll
+     for (int nt = 0; nt < NC / 8; ++nt) {
+       const int cn = nt * 8 + tig * 2;
+       const float2 ia = *reinterpret_cast<const float2*>(inv + cn), ib = *reinterpret_cast<const float2*>(inv + NC + cn);
+       auto gate = [&](int e) {
+-        const float ri = e < 2 ? invA : invB;
++        const float ri = e < 2 ? invA[mt] : invB[mt];
+         auto fi = [](int n) { return __uint_as_float((uint32_t)(n + 0x400000) | 0x4B000000u) - 12582912.f; };
+-        const float va = fi(ha[nt][e]) * (ri * ((e & 1) ? ia.y : ia.x)), vb = fi(hb[nt][e]) * (ri * ((e & 1) ? ib.y : ib.x));
++        const float va = fi(ha[mt][nt][e]) * (ri * ((e & 1) ? ia.y : ia.x)), vb = fi(hb[mt][nt][e]) * (ri * ((e & 1) ? ib.y : ib.x));
+         return va * sigmH(va) * vb;
+       };
+-      ga[nt / 2][(nt & 1) * 2] = pack2(gate(0), gate(1)); ga[nt / 2][(nt & 1) * 2 + 1] = pack2(gate(2), gate(3));
++      ga[mt][nt / 2][(nt & 1) * 2] = pack2(gate(0), gate(1)); ga[mt][nt / 2][(nt & 1) * 2 + 1] = pack2(gate(2), gate(3));
+     }
+ #pragma unroll
+     for (int t = 0; t < C / 8; t += 2) {
+@@ -450,8 +459,11 @@
+ #pragma unroll
+       for (int k2 = 0; k2 < NC / 16; ++k2) {
+         ldsm4(f, reinterpret_cast<const half*>(W2s + ((t + (m >> 1)) * 8 + (lane & 7)) * LD2 + ((k2 * 2 + (m & 1)) ^ swz(lane & 7)) * 16));
+-        mma16816h(acc[t], ga[k2], f[0], f[1]);
+-        mma16816h(acc[t + 1], ga[k2], f[2], f[3]);
++#pragma unroll
++        for (int mt = 0; mt < MT; ++mt) {
++          mma16816h(acc[mt][t], ga[mt][k2], f[0], f[1]);
++          mma16816h(acc[mt][t + 1], ga[mt][k2], f[2], f[3]);
++        }
+       }
+     }
+   }
+@@ -462,17 +474,19 @@
+     static_assert((size_t)WARPS * 16 * LDO <= 2 * STAGE, "the update's tiles fit in the stages");
+     __syncthreads();
+     unsigned char* Os = sm + (size_t)warp * 16 * LDO;
++#pragma unroll 1
++    for (int mt = 0; mt < MT; ++mt) {
+ #pragma unroll
+     for (int t = 0; t < C / 8; ++t) {
+       const int c = t * 8 + tig * 2;
+-      *reinterpret_cast<uint32_t*>(Os + g * LDO + c * 2) = *reinterpret_cast<const uint32_t*>(&acc[t][0]);
+-      *reinterpret_cast<uint32_t*>(Os + (g + 8) * LDO + c * 2) = *reinterpret_cast<const uint32_t*>(&acc[t][1]);
++      *reinterpret_cast<uint32_t*>(Os + g * LDO + c * 2) = *reinterpret_cast<const uint32_t*>(&acc[mt][t][0]);
++      *reinterpret_cast<uint32_t*>(Os + (g + 8) * LDO + c * 2) = *reinterpret_cast<const uint32_t*>(&acc[mt][t][1]);
+     }
+     __syncwarp();
+     static_assert(C * 2 == 32 * 16, "a lane 16 bytes of a row");
+ #pragma unroll 4
+     for (int k = 0; k < 16; ++k) {
+-      const size_t row = row0 + warp * 16 + k;
++      const size_t row = row0 + (warp * MT + mt) * 16 + k;
+       if (row >= rows) continue;
+       const uint4 u = *reinterpret_cast<const uint4*>(Os + k * LDO + lane * 16);
+       uint4* pp = reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(dst) + row * C * 2 + lane * 16);
+@@ -485,13 +499,16 @@
+       v.x = add(v.x, u.x); v.y = add(v.y, u.y); v.z = add(v.z, u.z); v.w = add(v.w, u.w);
+       *pp = v;
+     }
++    __syncwarp();
++    }
+     return;
+   }
++  static_assert(MT == 1 || std::is_same_v<PT, __nv_bfloat16>, "two tiles a warp: a bf16 pair");
+   const size_t r0 = row0 + warp * 16 + g, r1 = r0 + 8;
+ #pragma unroll
+   for (int t = 0; t < C / 8; ++t) {
+     const int c = t * 8 + tig * 2;
+-    const float2 a0 = __half22float2(*reinterpret_cast<half2*>(&acc[t][0])), a1 = __half22float2(*reinterpret_cast<half2*>(&acc[t][1]));
++    const float2 a0 = __half22float2(*reinterpret_cast<half2*>(&acc[0][t][0])), a1 = __half22float2(*reinterpret_cast<half2*>(&acc[0][t][1]));
+     if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
+       __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(dst);
+       if (r0 < rows) { const float2 v = __bfloat1622float2(p[(r0 * C + c) >> 1]); p[(r0 * C + c) >> 1] = __floats2bfloat162_rn(v.x + a0.x, v.y + a0.y); }
