@@ -232,7 +232,11 @@ inline bool run(const __nv_bfloat16* prod, const float* sc, const float* of, con
   // (an RTX PRO 6000 with an e4m3 gate - ESMFold2's: triangleOutK at 32-column stages is ahead, the trunk 232.7 against 237.6 ms at
   // 512 residues, 953.8 against 957.7 at 1,024; with the f16 gate - Protenix-2, Chai-1 - this form is, 170 -> 164 ms of a 512-token fold)
   if (i8AtTwo() && !std::is_same_v<T2, half>) return false;
-  if (!PAIR16 || !int8Tensor() || (size_t)perSm < (i8AtTwo() ? 2 : C <= 256 ? 3 : 2) * ((size_t)bytes + 1024) || (plane + R - 1) / R * 2 < (size_t)sms * (C <= 256 ? 3 : 1)) return false;
+  // (384 / 512 channels on an RTX PRO 6000 at ONE block an SM, the f16 gate: still ahead of triangleOutK<512>, which was 3x
+  // from its bytes there - trunk at 512 tokens: IntelliFold-2 3,668 -> 3,323 ms, OpenDDE-v2 3,758 -> 3,414, OpenDDE 2,590 -> 2,519;
+  // ligand bonds of 5CAJ + ATP level over 24 seeds each. AF3_TO8_ONE=0 off)
+  static const bool one = !(getenv("AF3_TO8_ONE") && !atoi(getenv("AF3_TO8_ONE")));
+  if (!PAIR16 || !int8Tensor() || (size_t)perSm < (i8AtTwo() ? (one && C > 256 ? 1 : 2) : C <= 256 ? 3 : 2) * ((size_t)bytes + 1024) || (plane + R - 1) / R * 2 < (size_t)sms * (C <= 256 ? 3 : 1)) return false;
   using PT = __nv_bfloat16;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((triOutI8K<PT, T2, C>), bytes); attr = true; }

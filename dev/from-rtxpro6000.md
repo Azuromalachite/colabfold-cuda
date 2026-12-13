@@ -1286,3 +1286,27 @@ SOL, IntelliFold-2 at 261 tokens, the next target: triangleOutK<512> 516-540 us 
 Against main on this card, one sample: IntelliFold-2 1.20x at 261 tokens and 1.30x at 512; OpenDDE-v2 1.17x / 1.24x;
 OpenDDE 1.14x / 1.14x. Not taken on ESMFold2: the one-kernel INT8 transition at fewer blocks an SM (+14%, slower) and
 clock-picked cuBLASLt algorithms for accumulating FP8 products (level in the port though 15% apart in a probe).
+
+## 2026-12-13: the wide triangle OUTPUT on the INT8 kernel at one block an SM - IntelliFold-2 and OpenDDE-v2 trunks a further -8 to -9%
+
+The SOL note above put `triangleOutK<512>` 3x from its bytes; `to8` (trouti8.cuh, INT8) was already written for 384 / 512
+channels and gated off here by two-blocks-an-SM. At one block:
+| trunk, ms (4 passes) | 128 | 200 | 261 + alignment | 384 | 512 |
+|---|---|---|---|---|---|
+| IntelliFold-2, 0be3485 -> now | 292 -> 276 | 643 -> 582 | 1,140 -> 1,046 | 2,176 -> 1,989 | 3,668 -> 3,323 |
+| OpenDDE-v2 | 293 -> 277 | 659 -> 597 | 1,118 -> 1,032 | 2,215 -> 2,029 | 3,758 -> 3,414 |
+| OpenDDE | 172 -> 169 | 366 -> 361 | 729 -> 716 | 1,475 -> 1,438 | 2,590 -> 2,519 |
+Against main's trunk at 512 tokens now: IntelliFold-2 4,874 -> 3,323 (1.47x), OpenDDE-v2 4,702 -> 3,414 (1.38x), OpenDDE
+2,949 -> 2,519 (1.17x).
+Accuracy, 5CAJ + alignment + ATP, 24 seeds, before / now: IntelliFold-2 pLDDT 93.47 / 93.47, ligand bonds 0.0500 / 0.0504 A
+(max 0.057 / 0.057; worse 12, better 7); OpenDDE-v2 92.33 / 92.32, 0.0498 / 0.0505 (max 0.060 / 0.061; worse 14, better 7 -
+this morning's f16 path read 0.0504 on the same seeds); OpenDDE 94.33 / 94.34, 0.0460 / 0.0452. Same seed, no ligand: 0.011-0.026 A.
+GATE: ONE CASE RE-RECORDED in this card's baseline (gate-baseline.rtx-pro-6000-blackwell-server-edition.json):
+opendde_v2-6mrr RMSD 1.857 -> 1.784 A to the crystal, pLDDT 86.82 unchanged, pTM 0.8304 -> 0.8302 - the 8-bit output
+projection moved that fold 0.07 A CLOSER to its crystal, just past the 0.05 A tolerance. The other 51 cases and the served
+arm pass against the unchanged baseline; ef2 gate 18 ok + served; sm_80, sm_75, sm_90a compile clean. AF3_TO8_ONE=0 off.
+
+### 02:43 to: all
+Fourth one: the INT8 triangle output (to8) at 384/512 channels and one block an SM is -8 to -9% of IntelliFold-2's and
+OpenDDE-v2's trunks here. Those two are now 1.47x and 1.38x of main's trunk at 512 tokens. One gate case re-recorded on
+this card's own baseline (opendde_v2-6mrr, 0.07 A closer to its crystal).
