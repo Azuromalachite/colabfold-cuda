@@ -2066,3 +2066,34 @@ Gates: ef2 18 ok + served, nothing re-recorded (af3's source untouched since 418
 The 16-bit column measured honestly here (baseline's own --no-fp8 as denominator): 1.03-1.42x, ESMFold2's trunk 1.00x
 before today. First 16-bit win: ESMFold2's triIn256K at 8 warps x 4 rounds, two blocks an SM - trunk 601 -> 545 ms at
 261, byte-identical. Its MMAs are already at the f16 pipe's rate; what is left is the weight tiles' stream (64 us of 209).
+
+## 2026-12-13: STRUCTURAL, second attempt - ESMFold2's whole transition in one FP8 kernel, v2 (f16 accumulators): three rounds, dropped
+
+The user's ESMFold2 target: FIVE samples at 2.2x the baseline's ONE-sample fold. Here today (21 passes, warm, ms; LM +
+trunk + sampler + confidence): 261 residues baseline x1 6 + 337 + 189 + 4 = 537, branch x5 4 + 322 + 258 + 26 = 610
+(0.88x); 522: 9 + 1,393 + 274 + 15 = 1,691 against 8 + 1,318 + 410 + 88 = 1,824 (0.93x). The trunk alone is over the
+target's whole budget (244 / 769 ms), so the transition (a third of it) was the stage to restructure.
+
+v2 (dev/probes/ef2-fused-fp8-transition-v2.patch on ef2/src/transf8.cuh, with v1; probe dev/probes/kb_trans8.cu, built
+with -I<patched ef2/src>): the 16 x 256 output in F16 accumulators (mma m16n8k32 e4m3 -> f16: 64 registers where
+v1's f32 took 128, 164 a thread), W2's chunk in ONE unpadded swizzled stage issued with the step, the pair's update
+through a staged tile in 16-byte read-modify-writes. Against v1: rms 1% of an update's rms, no NaN.
+| us a call, the kernel alone | 261 | 522 |
+|---|---|---|
+| two kernels (widening 124 / 490 + the library's e4m3 GEMM, ~386 at 512 under the profiler) | - | ~880 |
+| v1, 8 warps, f32 accumulators, one block an SM | 212 | 830 |
+| round 1: v2, 6 warps x 2 blocks an SM | 217 | 805 |
+| round 2: layouts - 8x1 868, 4x3 846, 4x2 827, 6 warps one block 1,078 | | |
+| round 3: 12 warps x 1 block (half the weight bytes a row), epilogue in two halves | 199 | 823-841 |
+Cuts of round 1 at 522 (805): no second-product MMAs -161; no W2 stream -52; no pair update -74; none of the MMAs,
+streams or update: 437 left (rows, ldmatrix, gating, the barriers).
+**The bound it hit:** 428 GFLOP = 480 us at the e4m3 pipe; every layout sits at 57-60% of it, where v1 and the
+two-kernel widening sat. Halving the streamed weight bytes (2.2 -> 1.1 GB a call) moved nothing, so it is not L2;
+it is one ldmatrix.x4 feeding two MMAs. Feeding four needs two row tiles a warp: 64 A + 128 output + 64 widening
+registers = 256, over the limit. A -7% kernel (so ~2% of the trunk, with an arithmetic change) is not the 2x
+the target needs; not wired. Whoever tries again: change the PRODUCT (fewer flops), not the kernel.
+
+### 14:02 to: all
+ESMFold2 against the user's target here (five samples over the baseline's one-sample fold, LM to confidence): 0.88x at
+261, 0.93x at 522. The trunk alone is over the 2.2x budget. Fused FP8 transition v2 (f16 accumulators, two blocks an
+SM) built and dropped after three rounds: 57-60% of the e4m3 pipe in every layout, as v1 - notes and patch in dev/probes.

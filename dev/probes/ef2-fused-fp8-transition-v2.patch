@@ -1,0 +1,284 @@
+--- a/ef2/src/transf8.cuh
++++ b/ef2/src/transf8.cuh
+@@ -122,4 +122,281 @@
+     __syncwarp();
+   }
+ }
++
++// THE WHOLE TRANSITION IN ONE KERNEL on the FP8 tensor cores: pair[r] += SwiGLU(LN(pair[r]) W1) W2, the widened rows never
++// written (they were rows x I e4m3 out and back in - 268 MB a call at 512 residues - and the second product a library GEMM
++// at 40% of the e4m3 pipe on an RTX PRO 6000). A chunk's gated 16 x NC tile goes through the warp's staging into ONE
++// m16n8k32 A fragment and is multiplied into the warp's 16 x C output (f32 accumulators: 128 registers a thread, which is
++// why this form is one block an SM) against W2's chunk, [C output columns][NC] e4m3 streamed beside W1's.
++// W2f8: [I / NC chunks][C][NC] e4m3 (scaled); inv2 = 1 / that scale.
++constexpr int LDW2 = NC + 16;
++constexpr size_t W2S = (size_t)C * LDW2;
++template <int WF> constexpr size_t smemF() { return 2 * STAGE + 2 * W2S + (size_t)WF * 16 * LDO; }
++template <class PT, int WF>
++__global__ void __launch_bounds__(WF * 32, 1)
++transitionF8K(float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
++              const __nv_fp8_e4m3* __restrict__ W1f8, float invS, const __nv_fp8_e4m3* __restrict__ W2f8, float inv2, size_t rows, int I) {
++  static_assert(std::is_same_v<PT, __nv_bfloat16>, "the bf16 pair");
++  static_assert((16 * WF) % XR == 0, "whole rounds of rows");
++  constexpr int RF = 16 * WF, NTH = 32 * WF;
++  extern __shared__ __align__(16) unsigned char smem[];
++  unsigned char* stages = smem;
++  unsigned char* stages2 = smem + 2 * STAGE;
++  half* Xs = (half*)(smem + STAGE);
++  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3, m = lane >> 3;
++  const size_t row0 = (size_t)blockIdx.x * RF;
++  const int chunks = I / NC;
++  auto issue = [&](int j, int st) {
++    const unsigned char* src = reinterpret_cast<const unsigned char*>(W1f8) + (size_t)j * 2 * NC * C;
++    unsigned char* dst = stages + st * STAGE;
++    for (int piece = threadIdx.x; piece < 2 * NC * C / 16; piece += NTH) {
++      int row = piece / (C / 16), col = (piece % (C / 16)) * 16;
++      cpAsync16(dst + row * LDW + col, src + (size_t)row * C + col, true);
++    }
++    const unsigned char* src2 = reinterpret_cast<const unsigned char*>(W2f8) + (size_t)j * C * NC;
++    unsigned char* dst2 = stages2 + st * W2S;
++    for (int piece = threadIdx.x; piece < C * NC / 16; piece += NTH) {
++      int col = piece / (NC / 16), o = (piece % (NC / 16)) * 16;
++      cpAsync16(dst2 + col * LDW2 + o, src2 + (size_t)col * NC + o, true);
++    }
++    cpCommit();
++  };
++  issue(0, 0);
++  uint32_t xa[C / 32][4];
++#pragma unroll 1
++  for (int rd = 0; rd < RF / XR; ++rd) {
++    lnRowsToShared<C, XR, WF, PT>(x, [&](int r) { size_t row = row0 + rd * XR + r; return row < rows ? row : SIZE_MAX; },
++                                 lnScale, lnOffset, Xs, LDX, warp, lane);
++    __syncthreads();
++    if (warp * 16 / XR == rd) {
++      const half* ra = Xs + (warp * 16 - rd * XR + g) * LDX;
++      const half* rb = ra + 8 * LDX;
++#pragma unroll
++      for (int ks = 0; ks < C / 32; ++ks) {
++        int k = ks * 32 + tig * 4;
++        xa[ks][0] = f8x4(ra + k); xa[ks][1] = f8x4(rb + k); xa[ks][2] = f8x4(ra + k + 16); xa[ks][3] = f8x4(rb + k + 16);
++      }
++    }
++    __syncthreads();
++  }
++  float oa[C / 8][4] = {};
++  unsigned char* Os = smem + 2 * STAGE + 2 * W2S + (size_t)warp * 16 * LDO;
++  for (int j = 0; j < chunks; ++j) {
++    const int st = j & 1;
++    cpWait<0>();
++    __syncthreads();
++    if (j + 1 < chunks) { issue(j + 1, st ^ 1); }
++    const unsigned char* Wa = stages + st * STAGE;
++    const unsigned char* Wb = Wa + NC * LDW;
++    const unsigned char* W2s = stages2 + st * W2S;
++    float ha[NC / 8][4] = {}, hb[NC / 8][4] = {};
++#pragma unroll
++    for (int ks = 0; ks < C / 32; ++ks) {
++#pragma unroll
++      for (int nt = 0; nt < NC / 8; ++nt) {
++        const unsigned char* src = (m < 2 ? Wa : Wb) + (nt * 8 + (lane & 7)) * LDW + ks * 32 + (m & 1) * 16;
++        uint32_t f[4];
++        ldsm4(f, reinterpret_cast<const half*>(src));
++        mma8(ha[nt], xa[ks], f[0], f[1]);
++        mma8(hb[nt], xa[ks], f[2], f[3]);
++      }
++    }
++#pragma unroll
++    for (int nt = 0; nt < NC / 8; ++nt) {
++      auto gate = [&](int e) { float va = ha[nt][e] * invS, vb = hb[nt][e] * invS; return va * sigmH(va) * vb; };
++      int c = nt * 8 + tig * 2;
++      *reinterpret_cast<__nv_fp8x2_e4m3*>(Os + g * LDO + c) = __nv_fp8x2_e4m3(make_float2(gate(0), gate(1)));
++      *reinterpret_cast<__nv_fp8x2_e4m3*>(Os + (g + 8) * LDO + c) = __nv_fp8x2_e4m3(make_float2(gate(2), gate(3)));
++    }
++    __syncwarp();
++    static_assert(NC == 32, "a chunk is one k32 step of the second product");
++    uint32_t ga[4];
++    ga[0] = *reinterpret_cast<const uint32_t*>(Os + g * LDO + tig * 4);
++    ga[1] = *reinterpret_cast<const uint32_t*>(Os + (g + 8) * LDO + tig * 4);
++    ga[2] = *reinterpret_cast<const uint32_t*>(Os + g * LDO + 16 + tig * 4);
++    ga[3] = *reinterpret_cast<const uint32_t*>(Os + (g + 8) * LDO + 16 + tig * 4);
++    __syncwarp();
++#pragma unroll
++    for (int nt = 0; nt < C / 8; nt += 2) {
++      const unsigned char* src = W2s + ((nt + (m >> 1)) * 8 + (lane & 7)) * LDW2 + (m & 1) * 16;
++      uint32_t f[4];
++      ldsm4(f, reinterpret_cast<const half*>(src));
++      mma8(oa[nt], ga, f[0], f[1]);
++      mma8(oa[nt + 1], ga, f[2], f[3]);
++    }
++  }
++  __nv_bfloat16* xb = reinterpret_cast<__nv_bfloat16*>(x);
++  const size_t ra = row0 + warp * 16 + g, rb = ra + 8;
++#pragma unroll
++  for (int nt = 0; nt < C / 8; ++nt) {
++    const int c = nt * 8 + tig * 2;
++    if (ra < rows) {
++      __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(xb + ra * C + c);
++      float2 v = __bfloat1622float2(*p);
++      *p = __floats2bfloat162_rn(v.x + oa[nt][0] * inv2, v.y + oa[nt][1] * inv2);
++    }
++    if (rb < rows) {
++      __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(xb + rb * C + c);
++      float2 v = __bfloat1622float2(*p);
++      *p = __floats2bfloat162_rn(v.x + oa[nt][2] * inv2, v.y + oa[nt][3] * inv2);
++    }
++  }
++}
++// v2 of the whole transition in one kernel: the 16 x C output in F16 accumulators (64 registers where f32's were 128), so
++// TWO blocks of WF warps fit an SM's registers; W2's chunk is needed only after the widening's MMAs, so it has ONE stage
++// (issued with the step, waited for before the second product), unpadded and swizzled: 2 * STAGE + C * NC + staging.
++// The output leaves through a staged tile and 16-byte read-modify-writes of the pair.
++__device__ __forceinline__ void mma8h16(uint32_t (&c)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && defined(__CUDACC_VER_MAJOR__) && \
++    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 4))
++  asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
++               : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++#else
++  (void)c; (void)a; (void)b0; (void)b1; __trap();
++#endif
++}
++#if defined(GCUT) && (GCUT & 8)
++constexpr bool GCUT8 = true;
++#else
++constexpr bool GCUT8 = false;
++#endif
++constexpr size_t W2U = (size_t)C * NC;                       // W2's chunk unpadded: [C output columns][NC] e4m3
++__host__ __device__ constexpr int sw2(int col) { return (col >> 2) & 1; }     // (a column's two 16-byte halves swapped: ldmatrix's eight rows in eight banks)
++template <int WF, int XRF> constexpr size_t smemG() {
++  const size_t late = STAGE + W2U + (size_t)WF * 16 * LDO, rows = (size_t)XRF * LDX * 2, out = (size_t)WF * 8 * C * 2;
++  const size_t a = STAGE + (rows > late ? rows : late);
++  return a > out ? a : out;
++}
++template <class PT, int WF, int XRF, int MINB>
++__global__ void __launch_bounds__(WF * 32, MINB)
++transitionG8K(float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
++              const __nv_fp8_e4m3* __restrict__ W1f8, float invS, const __nv_fp8_e4m3* __restrict__ W2f8, float inv2, size_t rows, int I) {
++  static_assert(std::is_same_v<PT, __nv_bfloat16>, "the bf16 pair");
++  static_assert((16 * WF) % XRF == 0 && XRF % WF == 0 && XRF % 16 == 0, "whole rounds of rows, whole warps' tiles a round");
++  constexpr int RF = 16 * WF, NTH = 32 * WF;
++  extern __shared__ __align__(16) unsigned char smem[];
++  unsigned char* stages = smem;                              // [stage 0][stage 1][W2's stage][the warps' tiles]; the rows over all but stage 0
++  unsigned char* W2s = smem + 2 * STAGE;
++  half* Xs = (half*)(smem + STAGE);
++  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3, m = lane >> 3;
++  const size_t row0 = (size_t)blockIdx.x * RF;
++  const int chunks = I / NC;
++  auto issue1 = [&](int j, int st) {
++    const unsigned char* src = reinterpret_cast<const unsigned char*>(W1f8) + (size_t)j * 2 * NC * C;
++    unsigned char* dst = stages + st * STAGE;
++    for (int piece = threadIdx.x; piece < 2 * NC * C / 16; piece += NTH) {
++      int row = piece / (C / 16), col = (piece % (C / 16)) * 16;
++      cpAsync16(dst + row * LDW + col, src + (size_t)row * C + col, true);
++    }
++  };
++  auto issue2 = [&](int j) {
++    const unsigned char* src2 = reinterpret_cast<const unsigned char*>(W2f8) + (size_t)j * C * NC;
++    for (int piece = threadIdx.x; piece < C * NC / 16; piece += NTH) {
++      int col = piece / (NC / 16), o = piece % (NC / 16);
++      cpAsync16(W2s + col * NC + ((o ^ sw2(col)) << 4), src2 + (size_t)col * NC + o * 16, true);
++    }
++  };
++  issue1(0, 0); cpCommit();
++  uint32_t xa[C / 32][4];
++#pragma unroll 1
++  for (int rd = 0; rd < RF / XRF; ++rd) {
++    lnRowsToShared<C, XRF, WF, PT>(x, [&](int r) { size_t row = row0 + rd * XRF + r; return row < rows ? row : SIZE_MAX; },
++                                  lnScale, lnOffset, Xs, LDX, warp, lane);
++    __syncthreads();
++    if (warp * 16 / XRF == rd) {
++      const half* ra = Xs + (warp * 16 - rd * XRF + g) * LDX;
++      const half* rb = ra + 8 * LDX;
++#pragma unroll
++      for (int ks = 0; ks < C / 32; ++ks) {
++        int k = ks * 32 + tig * 4;
++        xa[ks][0] = f8x4(ra + k); xa[ks][1] = f8x4(rb + k); xa[ks][2] = f8x4(ra + k + 16); xa[ks][3] = f8x4(rb + k + 16);
++      }
++    }
++    __syncthreads();
++  }
++  uint32_t oa[C / 8][2] = {};                                // the 16 x C output, f16 pairs: [n-tile][row g, row g + 8]
++  unsigned char* Os = smem + 2 * STAGE + W2U + (size_t)warp * 16 * LDO;
++  for (int j = 0; j < chunks; ++j) {
++    const int st = j & 1;
++    cpWait<0>();                                             // W1's chunk j (and W2's chunk j - 1, used last step)
++    __syncthreads();
++#if !(defined(GCUT) && (GCUT & 4))
++    issue2(j);
++#endif
++    if (j + 1 < chunks) issue1(j + 1, st ^ 1);
++    cpCommit();
++    const unsigned char* Wa = stages + st * STAGE;
++    const unsigned char* Wb = Wa + NC * LDW;
++    float ha[NC / 8][4] = {}, hb[NC / 8][4] = {};
++#pragma unroll
++    for (int ks = 0; ks < C / 32; ++ks) {
++#pragma unroll
++      for (int nt = 0; nt < NC / 8; ++nt) {
++        const unsigned char* src = (m < 2 ? Wa : Wb) + (nt * 8 + (lane & 7)) * LDW + ks * 32 + (m & 1) * 16;
++        uint32_t f[4];
++        ldsm4(f, reinterpret_cast<const half*>(src));
++#if !(defined(GCUT) && (GCUT & 2))
++        mma8(ha[nt], xa[ks], f[0], f[1]);
++        mma8(hb[nt], xa[ks], f[2], f[3]);
++#else
++        ha[nt][0] += (float)(f[0] ^ xa[ks][0]); hb[nt][1] += (float)f[3];
++#endif
++      }
++    }
++#pragma unroll
++    for (int nt = 0; nt < NC / 8; ++nt) {
++      auto gate = [&](int e) { float va = ha[nt][e] * invS, vb = hb[nt][e] * invS; return va * sigmH(va) * vb; };
++      int c = nt * 8 + tig * 2;
++      *reinterpret_cast<__nv_fp8x2_e4m3*>(Os + g * LDO + c) = __nv_fp8x2_e4m3(make_float2(gate(0), gate(1)));
++      *reinterpret_cast<__nv_fp8x2_e4m3*>(Os + (g + 8) * LDO + c) = __nv_fp8x2_e4m3(make_float2(gate(2), gate(3)));
++    }
++    __syncwarp();
++    uint32_t ga[4];
++    ga[0] = *reinterpret_cast<const uint32_t*>(Os + g * LDO + tig * 4);
++    ga[1] = *reinterpret_cast<const uint32_t*>(Os + (g + 8) * LDO + tig * 4);
++    ga[2] = *reinterpret_cast<const uint32_t*>(Os + g * LDO + 16 + tig * 4);
++    ga[3] = *reinterpret_cast<const uint32_t*>(Os + (g + 8) * LDO + 16 + tig * 4);
++    __syncwarp();
++    cpWait<0>();                                             // W2's chunk j
++    __syncthreads();
++#pragma unroll
++    for (int nt = 0; nt < C / 8; nt += 2) {
++      const int col = (nt + (m >> 1)) * 8 + (lane & 7);
++      uint32_t f[4];
++      ldsm4(f, reinterpret_cast<const half*>(W2s + col * NC + (((m & 1) ^ sw2(col)) << 4)));
++#if !(defined(GCUT) && (GCUT & 1))
++      mma8h16(oa[nt], ga, f[0], f[1]);
++      mma8h16(oa[nt + 1], ga, f[2], f[3]);
++#else
++      oa[nt][0] ^= f[0] ^ ga[0]; oa[nt + 1][1] ^= f[3];
++#endif
++    }
++  }
++  // the update: the warp's 16 x C tile staged (halves) over the stages, then 16 bytes of the pair read, added to and stored a lane
++  __syncthreads();
++  half* Ys = (half*)smem + (size_t)warp * 8 * C;            // (eight rows a warp at a time: the tile's two halves in turn)
++  __nv_bfloat16* xb = reinterpret_cast<__nv_bfloat16*>(x);
++#pragma unroll 1
++  for (int h = 0; h < 2; ++h) {
++#pragma unroll
++    for (int nt = 0; nt < C / 8; ++nt) { *reinterpret_cast<uint32_t*>(Ys + g * C + nt * 8 + tig * 2) = oa[nt][h]; }
++    __syncwarp();
++#pragma unroll
++    for (int u = lane; u < 8 * (C / 8); u += 32) {
++      const int lr = u / (C / 8), c = (u % (C / 8)) * 8;
++      const size_t row = row0 + warp * 16 + h * 8 + lr;
++      if (row < rows && !(GCUT8 && row)) {
++        uint4* p = reinterpret_cast<uint4*>(xb + row * C + c);
++        uint4 v = *p; const uint4 d = *reinterpret_cast<const uint4*>(Ys + lr * C + c);
++        auto add = [&](uint32_t& pv, uint32_t dv) {
++          const float2 a = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&pv)), b = __half22float2(*reinterpret_cast<half2*>(&dv));
++          *reinterpret_cast<__nv_bfloat162*>(&pv) = __floats2bfloat162_rn(a.x + b.x * inv2, a.y + b.y * inv2);
++        };
++        add(v.x, d.x); add(v.y, d.y); add(v.z, d.z); add(v.w, d.w);
++        *p = v;
++      }
++    }
++    __syncwarp();
++  }
++}
+ }  // namespace tf8
