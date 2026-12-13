@@ -531,6 +531,7 @@ static int foldInput(const Opts& o, bool warm) {
     }
   }
   mem("confidence");
+  e8SatReport();
   if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(20); }
   say("confidence %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   std::vector<float> bf(A);

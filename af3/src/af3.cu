@@ -1259,6 +1259,7 @@ static int foldMain(int argc, char** argv) {
     catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
                                              conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
+    e8SatReport();
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
     if (STAGES) {
       double total = 0; for (auto& [k, v] : STAGE_MS) total += v;

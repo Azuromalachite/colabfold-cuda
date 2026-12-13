@@ -257,6 +257,7 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       // fragments and stage bytes), the f16-MMA kernel where that form does not apply
       if (!f8t::triIn(Tn, pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), a, b, t2q, L, Lp, plane, rm, C))
         triIn256<F8, F8>(pair, mask, Tn, a, b, t2q, L, Lp, plane, rm);
+      e8Sat("ef2 trunk: triangle output gate (t2q)", t2q, plane * C);
       TP* prod = scratch<TP>("ftri.prod", plane * C);
       // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with a', b' the transposed operands, sum_k b'[i][k] a'[j][k])
       if (outgoing) triContractTN(Lp, plane, C, 1.f, a, b, prod, true);

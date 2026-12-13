@@ -352,6 +352,10 @@ inline void run(const float* msa, const half* ln, const float* lnS, const float*
     if (ln) launchVg<128, 64, 8, true>(msa, ln, lnS, lnO, wvt, wg, mask, v8, sig8, S, n, np, vs, SB);
     else launchVg<128, 64, 8, false>(msa, ln, lnS, lnO, wvt, wg, mask, v8, sig8, S, n, np, vs, SB);
   }
+  if (e8SatOn()) {
+    e8Sat("MSA averaging: weights (w8, at 256)", w8, (size_t)heads * n * np); e8Sat("MSA averaging: values (v8)", v8, (size_t)heads * S * d * np);
+    e8Sat("MSA averaging: gate (sig8)", sig8, (size_t)S * n * Wd);
+  }
   // the warps a block: the fewest (tiles x bytes staged a tile-chunk: the weights' 32 W rows and the values' 256 columns)
   // (eight warps, one block an SM: 57 ms where six are 26)
   static const int wEnv = getenv("PWA8_WARPS") ? atoi(getenv("PWA8_WARPS")) : 0;

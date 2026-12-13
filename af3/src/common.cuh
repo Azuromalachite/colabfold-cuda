@@ -2387,6 +2387,46 @@ inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / 
 // (Not for af3 as it stands: TCACHE folds its conditioning weights once per process and keeps
 // the names, and OpenDDE's structural.cuh registers VIEWS into a file's copy, which this would free.)
 inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --multi thread's hooks clear its own caches)
+// LF_E8_SAT=1 (a probe, off otherwise; the GH200 agent's, fable-52-opt-gh200 62bbeb0, with an INT8 arm): how many bytes of an
+// 8-bit operand sit at the format's ceiling - e4m3's +-448 (0x7E / 0xFE), INT8's +-127 / -128? Every 8-bit form writes its
+// operand at a scale, and a value past the ceiling is clipped without a word. Called after a kernel has written the operand
+// (fp8GemmTN counts both of its own, so every library 8-bit product is covered without a call); counted on the device, so a
+// replayed graph counts too; e8SatReport() prints the sites at the end of a fold. A WEIGHT scaled to 448 / max|w| has its
+// largest element exactly at the ceiling: a few bytes there are the scale, not clipping.
+// (plane > 0: the operand is planes of rows of rowLen bytes of which the first liveRows were written)
+__global__ void e8SatK(const uint8_t* __restrict__ p, size_t n, unsigned long long* __restrict__ out, size_t plane, size_t rowLen, size_t liveRows, bool int8) {
+  unsigned long long c = 0, t = 0, sub = 0, zero = 0;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    if (plane && (i % plane) / rowLen >= liveRows) { continue; }
+    const unsigned b = p[i];
+    ++t;
+    if (int8) { c += (b == 0x7Fu || b == 0x80u || b == 0x81u); zero += (b == 0u); }
+    else { const unsigned a = b & 0x7Fu; c += (a == 0x7Eu); sub += (a != 0u && a < 0x08u); zero += (a == 0u); }
+  }
+  if (c) { atomicAdd(out, c); }
+  if (t) { atomicAdd(out + 1, t); }
+  if (sub) { atomicAdd(out + 2, sub); }
+  if (zero) { atomicAdd(out + 3, zero); }
+}
+inline std::map<std::string, unsigned long long*>& e8SatSites() { static std::map<std::string, unsigned long long*> m; return m; }
+inline bool e8SatOn() { static const bool on = getenv("LF_E8_SAT") && atoi(getenv("LF_E8_SAT")); return on; }
+inline void e8Sat(const std::string& site, const void* p, size_t n, size_t plane = 0, size_t rowLen = 1, size_t liveRows = 0, bool int8 = false) {
+  if (!e8SatOn() || !p || !n) return;
+  unsigned long long*& d = e8SatSites()[site];
+  if (!d) { CK(cudaMalloc(&d, 32)); CK(cudaMemset(d, 0, 32)); }
+  e8SatK<<<(unsigned)std::min<size_t>((n + 255) / 256, 4096), 256, 0, STREAM>>>(reinterpret_cast<const uint8_t*>(p), n, d, plane, rowLen, liveRows, int8);
+}
+inline void e8SatReport() {
+  if (!e8SatOn()) return;
+  CK(cudaStreamSynchronize(STREAM));
+  for (auto& [site, d] : e8SatSites()) {
+    unsigned long long v[4] = { 0, 0, 0, 0 };
+    CK(cudaMemcpy(v, d, 32, cudaMemcpyDeviceToHost));
+    fprintf(stderr, "e8sat %-58s %12llu of %14llu bytes at the ceiling (%.3g ppm), %.1f%% below the smallest normal, %.1f%% zero\n", site.c_str(), v[0], v[1],
+            v[1] ? 1e6 * (double)v[0] / (double)v[1] : 0.0, v[1] ? 100.0 * (double)v[2] / (double)v[1] : 0.0, v[1] ? 100.0 * (double)v[3] / (double)v[1] : 0.0);
+    CK(cudaMemset(d, 0, 32));
+  }
+}
 inline LF_TLS std::map<std::string, float*> WF;
 inline LF_TLS std::map<std::string, half*> WH;
 inline LF_TLS std::map<std::string, size_t> WLEN;

@@ -207,6 +207,14 @@ inline bool run(int m, int n, int k, float alpha, const void* A, int lda, long l
 // (TN) an FP8 GEMM takes, batched over `batch` at the given strides; f32 accumulation. A plan a shape, cached
 inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
                       long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f) {
+  if (e8SatOn()) {            // (LF_E8_SAT: both operands of every library 8-bit product, a site a shape; the ld's padding not counted)
+    char nm[96]; snprintf(nm, sizeof nm, "fp8 gemm m %d n %d k %d batch %d", m, n, k, batch);
+    const bool packed = batch > 1 && sA == (long long)lda * m && sB == (long long)ldb * n;     // (the triangle's planes: one count)
+    for (int bi = 0; bi < (packed ? 1 : batch) && bi < 512; ++bi) {
+      e8Sat(std::string(nm) + ": A [k][m]", (const uint8_t*)A + (size_t)bi * sA, (size_t)lda * m * (packed ? batch : 1), lda, 1, k);
+      e8Sat(std::string(nm) + ": B [k][n]", (const uint8_t*)B + (size_t)bi * sB, (size_t)ldb * n * (packed ? batch : 1), ldb, 1, k);
+    }
+  }
   if (tc8::run(m, n, k, alpha, A, lda, sA, B, ldb, sB, Cm, ldc, sC, batch, ct, beta)) return;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; size_t ws; };
   static LF_TLS cublasLtHandle_t lt = nullptr;

@@ -1991,6 +1991,7 @@ inline void flash8At(const half* qkvg, const uint8_t* K8, const uint8_t* V8, con
   // tcgen05 would run (a B200), which --bench-grid and test_flash_tc5 compare it against
   constexpr int BK = 64, MT = 1, BQ = 16 * MT * WARPS;
   const int W = heads * D, NK = (n + 63) / 64 * 64;
+  if (e8SatOn()) { e8Sat("flash8: keys (K8)", K8, rows * (size_t)n * heads * D); e8Sat("flash8: values (V8)", V8, rows * (size_t)n * heads * D); }
   const uint8_t* Vt8 = V8;
   if (!vtDone) {
     uint8_t* vt = scratch<uint8_t>("attn.vt8", rows * (size_t)W * NK);
