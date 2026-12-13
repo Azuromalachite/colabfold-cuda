@@ -4007,3 +4007,20 @@ is 0.10 / 0.10 / 0.14 A apart, pLDDT 77.65 -> 78.90, 77.55 -> 78.81, 75.71 -> 76
 0.051 / 0.052 - a rounding-order difference of the edge form (byte-identical at 261 tokens, not at 329), no defect.
 **af3 baseline re-recorded** for that reason; the gate passes against it. The rule from now on is mechanical: the gate's
 exit code is read before `git commit` runs, in the same command.
+
+## The scorecard at 9c8a15b (03:45 on 2026-12-13): 1.68x of 28175e1 over the other group's six
+
+Same protocol and inputs as 01:5x (this branch re-measured at five sizes; the baseline's figures of 22:15 / 01:5x reused):
+
+| model | 261 | 522 | 783 | 1,044 | 1,305 | geomean | at efdf927 | their bar |
+|---|---|---|---|---|---|---|---|---|
+| Chai-1 (11 passes, two calls) | 2.19 | 2.31 | 2.45 | 2.38 | 2.35 | **2.33x** | 2.21x | 4.0x |
+| ESMFold2 (ef2.1) | 2.00 | 1.96 | 1.99 | 1.94 | 1.93 | **1.96x** | 1.89x | 2.2x |
+| OpenDDE | 1.57 | 1.57 | 1.56 | 1.53 | 1.51 | **1.55x** | 1.55x | 2.6x |
+| Boltz-2 | 1.56 | 1.55 | 1.55 | 1.51 | 1.50 | **1.53x** | 1.52x | 2.6x |
+| RoseTTAFold3 | 1.47 | 1.45 | 1.47 | 1.44 | 1.44 | **1.46x** | 1.45x | 2.9x |
+| OpenBind-0 | 1.41 | 1.43 | 1.46 | 1.44 | 1.44 | **1.44x** | 1.43x | 2.6x |
+
+This branch, ms, 261 / 522 / 783 / 1,044 / 1,305: Chai-1 1,157 / 3,408 / 7,377 / 13,728 / 22,161; ESMFold2 676 / 2,090 /
+4,494 / 7,933 / 12,518; OpenDDE 1,701 / 5,915 / 14,039 / 26,954 / 44,894; Boltz-2 981 / 2,797 / 5,946 / 11,136 / 18,054;
+RoseTTAFold3 464 / 1,588 / 3,701 / 7,363 / 12,259; OpenBind-0 688 / 1,982 / 4,230 / 8,026 / 13,035.

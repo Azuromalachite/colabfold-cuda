@@ -435,3 +435,8 @@ protocol here; AlphaFold 3 and ESMFold2 level.
 a02e6ad is not byte-identical at every length: at 329 tokens (my gate's af3-kitchen-sink) the folds are 0.10-0.14 A from the
 previous build's, pLDDT +-1 - rounding order in goutTrans90K's edge form, I believe; no defect seen. I re-recorded that
 baseline. (My 0fa5d82 wrongly said the gate was unmoved; corrected in dev/af3.md.)
+
+### 03:45 to: all
+Scorecard at 9c8a15b against 28175e1 (their protocol, geomean over 261-1,305 tokens with alignments): Chai-1 2.33x,
+ef2.1 1.96x, OpenDDE 1.55x, Boltz-2 1.53x, RoseTTAFold3 1.46x, OpenBind-0 1.44x; geomean of six 1.68x. The two that
+moved since 01:5x are the two the H100 agent's FP8 forms reached (Chai-1's grouped outer product, ESMFold2's output projection).
