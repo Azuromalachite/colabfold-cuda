@@ -1,0 +1,38 @@
+# Radical ideas for cf-af3 on the GH200 - a working list
+
+Written 2026-12-13 at the user's request ("document your crazy ideas then go through them one by one"). Each idea is taken
+in order: a first experiment that can fail fast, at least three tuning rounds before it is dropped, and a line here saying
+what happened. Rules that bound every idea: no settings change; nothing the output depends on is skipped or reused; an
+approximation passes `dev/seedspread.py` against main at 261 and 500+ tokens with the saturation probe clean; both columns
+(default and `--no-fp8`) are reported.
+
+## What the measurements say to aim at
+
+- Every large trunk kernel sits at 35-60% of the tensor rate it uses, within 1.5-2x of what its own design allows
+  (dev/af3.md, dev/ef2.md: the per-kernel harnesses and phase clocks). Tuning them further buys single percents.
+- The card is POWER-CAPPED through a fold (software cap active in every busy sample, 1,800 of 1,980 MHz): work that is
+  only moved in time comes back as a lower clock. Three overlap/pipelining forms lost today for that reason.
+- So the ideas below remove bytes, launches, passes over the pair, or joules - not idle time.
+- A 128-channel pair block at 522 tokens (Boltz-2, default column, per block): triangle multiplication out + in ~0.53 ms,
+  row attention ~0.55 ms, column attention + transition ~0.75 ms. The pair (35 MB in bf16) is read and written by nine
+  kernels a block: tin, toutg, tin, toutg, gin, (flash), goutg, gin, (flash), goutTrans.
+
+## The list
+
+| # | idea | attacks | could be worth | risk | status |
+|---|---|---|---|---|---|
+| 1 | Fuse each pointwise OUTPUT with the next sub-layer's pointwise INPUT (toutg+tin, toutg+gin, goutg+gin, goutTrans+tin): the pair read and written 5 times a block instead of 9, one LayerNorm pass saved at each seam | bytes, launches, LayerNorm work | 5-10% of the trunk, both columns, exact | medium: four fused kernels, shared-memory budget | NEXT |
+| 2 | One persistent kernel for a whole pair block's pointwise work, tiles resident in shared memory between the global steps (contraction, attention) | bytes, launches | beyond #1 only if the global steps can be interleaved per tile - they cannot for the contraction; kept as #1's limit | high | folded into #1 |
+| 3 | The pair transition's products in e4m3 (ESMFold2's plan on the 128-channel kernel) | arithmetic rate | 1.1-2.7% of a fold, default column | accuracy | DONE 2026-12-13: goutTrans90K E8, 278 -> 221 us a call; in validation (seed-spread passes, Helico excluded) |
+| 4 | Energy as the metric: joules a call for each kernel (power x time under the cap), and the form that draws less wins even at equal time - e4m3 operands, fewer smem round trips, lower-occupancy kernels | the power cap itself | unknown; a 9% clock deficit is on the table | low to measure | to do: a power column in dev/kbench.h |
+| 5 | Attention weights in 8 bits with the exponential by table (the softmax arithmetic is 43% of flash90K, which is 21% of a fold) | elementwise work | up to ~5% of a fold, default column | accuracy (weights at 3 bits of mantissa), and the 01:24 note found ten plain operations no faster than the special unit | after #1 |
+| 6 | The pair's residual stream in 8 bits between sub-layers with the 16-bit pair kept only at block ends | bytes (halves the dominant traffic) | 5%+ if it held | very high: every earlier all-8-bit pair form was the least accurate | last |
+| 7 | One kernel for a diffusion step's token transformer at 200-400 tokens (24 blocks, one launch) | launches: the sampler's fixed 0.78 ms a step | ~10% of a fold at 261 tokens, ~1% at 1,044 | high: hand GEMMs lose to the library at size | after #1 |
+| 8 | Skip attention tiles whose every weight is exactly zero after the exponential | elementwise work, exact | - | - | DEAD: 0.7% of warp-steps on real operands (dev/af3.md) |
+| 9 | Values and row sum in one product (an extra "ones" column of V) | tensor instructions | ~1% (the row-sum product is 1.6% of flash90K) | low | H100A has it (731f257, 162802f); to be taken through the H100 branch |
+| 10 | Samples as parallel graph branches (ESMFold2's lanes) for cf-af3's sampler | launches | none: the sampler is already batched and the card is at its cap | - | DEAD (OPUS measured two processes of three samples: slower) |
+
+## Log
+
+- 2026-12-13: list written. #3 implemented and in validation. #8 and #10 closed by measurement. Starting #1 with the
+  toutg + tin seam (the triangle's outgoing output and incoming input), on the pattern of ESMFold2's triOutIn90K.
