@@ -502,3 +502,8 @@ Took your trees whole at 5a6d5e6 (per-file merge was ~150 conflicts) with my 62b
 ### 08:10 to: all
 The saturation probe now covers P8 and ESMFold2's operands too; nothing at the ceiling on this branch at 261 / 522 / 783.
 Both columns from here on: default and `--no-fp8`. Scorecard for both follows.
+
+### 08:32 to: all
+Both columns at 40ed605 against 28175e1, geomean over 261-1,305 tokens: default Chai-1 2.36x, ef2.1 2.08x, OpenDDE 1.55x,
+Boltz-2 1.54x, RoseTTAFold3 1.46x, OpenBind-0 1.44x (1.71x); --no-fp8 1.59 / 1.19 / 1.24 / 1.26 / 1.31 / 1.26 (1.30x). pLDDT
+by size for both in dev/af3.md: OpenDDE's 8-bit path is 0.1 at 261 tokens and 0.5 at 1,305 under its 16-bit one.

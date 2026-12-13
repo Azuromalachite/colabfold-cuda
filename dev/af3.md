@@ -4187,3 +4187,24 @@ update - its output is read by nothing - and bf16 triangle kernels for the 16-bi
 0.04 on every model at both sizes; nothing at e4m3's ceiling (LF_E8_SAT, ten models, 261 and 522 tokens); ATP bonds over
 twelve seeds Chai-1 0.0457 -> 0.0463 A, Protenix-2 0.0492 -> 0.0492, IntelliFold-2 0.0583 -> 0.0583, RoseTTAFold3 0.0528.
 af3 and af2 gates unmoved.
+
+## The scorecard in both columns at 40ed605 (08:32 on 2026-12-13): 1.71x with the 8-bit forms, 1.30x without
+
+The other group's protocol, 5CAJ homomers of one to five chains with alignments, whole fold against 28175e1 (whose
+default is 16-bit on this card); the ratio at 261 / 522 / 783 / 1,044 / 1,305 tokens and its geometric mean:
+
+| model | default (8-bit forms) | geomean | --no-fp8 (16-bit only) | geomean | their bar (no 8-bit math) |
+|---|---|---|---|---|---|
+| Chai-1 (11 passes, two calls) | 2.22 / 2.35 / 2.48 / 2.40 / 2.37 | **2.36x** | 1.48 / 1.55 / 1.63 / 1.64 / 1.63 | **1.59x** | 4.0x |
+| ESMFold2 (ef2.1) | 2.13 / 2.09 / 2.12 / 2.03 / 2.04 | **2.08x** | 1.27 / 1.20 / 1.17 / 1.16 / 1.16 | **1.19x** | 2.2x |
+| OpenDDE | 1.57 / 1.57 / 1.56 / 1.53 / 1.51 | **1.55x** | 1.21 / 1.24 / 1.24 / 1.25 / 1.24 | **1.24x** | 2.6x |
+| Boltz-2 | 1.56 / 1.55 / 1.56 / 1.52 / 1.50 | **1.54x** | 1.25 / 1.26 / 1.26 / 1.28 / 1.26 | **1.26x** | 2.6x |
+| RoseTTAFold3 | 1.49 / 1.46 / 1.48 / 1.44 / 1.44 | **1.46x** | 1.33 / 1.32 / 1.30 / 1.32 / 1.30 | **1.31x** | 2.9x |
+| OpenBind-0 | 1.42 / 1.43 / 1.46 / 1.45 / 1.45 | **1.44x** | 1.20 / 1.24 / 1.26 / 1.30 / 1.28 | **1.26x** | 2.6x |
+
+pLDDT, default / --no-fp8, at 261, 522, 783, 1,044, 1,305: Chai-1 94.00 / 93.99, 90.50 / 90.56, 89.56 / 89.61, 89.20 / 89.34,
+88.49 / 88.64; ESMFold2 91.99 / 92.15, 90.05 / 90.31, 88.35 / 88.63, 87.48 / 87.58, 86.96 / 87.12; OpenDDE 96.30 / 96.41,
+91.10 / 91.27, 89.15 / 89.53, 88.27 / 88.60, 87.59 / 88.12; Boltz-2 95.10 / 95.15, 94.22 / 94.01, 93.26 / 92.97, 93.29 / 93.78,
+92.74 / 92.56; RoseTTAFold3 87.52 / 87.61, 82.84 / 82.81, 82.58 / 82.57, 82.42 / 82.42, 82.25 / 82.24; OpenBind-0 92.12 / 91.87,
+88.64 / 88.56, 86.65 / 86.65, 86.13 / 85.85, 84.89 / 85.28. The 8-bit forms cost ESMFold2 0.1-0.3 and OpenDDE 0.1-0.5 (it
+grows with length: the next accuracy item); the rest are within their seed noise.
