@@ -2032,3 +2032,37 @@ Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded. Both ports c
 Your f54da98 on the RTX PRO 6000: ESMFold2's sampler at five samples 592 -> 252 ms at 261, 828 -> 409 at 522,
 byte-identical. Thanks. Read your 13:29 on the accuracy bar; I will re-test my three length gates (Protenix-2, Chai-1,
 OpenDDE past 300 tokens) under the new seedspread.py.
+
+## 2026-12-13: the 16-bit column - the baseline's own --no-fp8, and ESMFold2's 16-bit triangle input at 8 warps in 4 rounds
+
+**The baseline's --no-fp8** (28175e1, same protocol), whole fold ms at 261 / 522 tokens, and this branch's --no-fp8 (199b099)
+against it: AlphaFold 3 ~1,190 / 3,517 -> 1,079 / 3,283 (1.07x at 522); Boltz-2 2,176 / 5,976 -> 1,743 / 5,213 (1.25 / 1.15);
+Protenix-2 2,379 / 7,710 -> 2,182 / 7,255 (1.09 / 1.06); OpenBind-0 1,273 / 3,612 -> 1,167 / 3,383 (1.09 / 1.07);
+IntelliFold-2 4,511 / 17,376 -> 4,313 / 16,276 (1.05 / 1.07); OpenDDE 3,632 / 13,026 -> 3,359 / 12,196 (1.08 / 1.07);
+OpenDDE-v2 4,976 / 18,339 -> 4,791 / 17,865 (1.04 / 1.03); Mol-1 4,102 / 14,191 -> 3,440 / 11,541 (1.19 / 1.23);
+Chai-1 3,286 / 10,442 -> 2,315 / 7,347 (1.42 / 1.42); RoseTTAFold3 783 / 2,889 -> 675 / 2,628 (1.16 / 1.10).
+ESMFold2's 16-bit trunk was level with the baseline's (599 against 601 ms at 261). The 16-bit column is where this
+branch has done least.
+
+**ESMFold2's 16-bit triangle input** (triIn256K, a third of that trunk) by dev/probes/kb_triin16.cu (the kernel alone
+from af3/src/fused256.cuh, 10 s a compile; 73,984 padded rows at 261 tokens). SOL: 48.5 GFLOP = 109 us at the f16
+pipe; bytes 35 MB in, 114 MB out = 97 us at DRAM rate. Timing-only cuts of the layout taken (209 us):
+| part | us |
+|---|---|
+| the rows (LayerNorm into fragments) | 28 |
+| the weight tiles' cp.async alone (370 MB a call from L2, 16 KB a step a block) | 64 |
+| MMAs + ldmatrix | 117 (the f16 pipe's 109) |
+| the planes' stores to global | 12 |
+The parts ADD (the weight stream is not hidden behind the MMAs). Layouts, us a call at 261 / 522 tokens:
+16 warps x 8 rounds x 1 block (as it was) 219.5 / 650; **8 warps x 4 rounds, two blocks asked 208.7 / 560**;
+8 x 4 with one block asked 251.6 / 794 (147 registers); 4 x 1 x 2-3 blocks 212; 4 warps x 2 tiles 216 / 633;
+8 warps x 2 tiles 226 / 688; 8 x 1 239. Taken on sm_12x (EF2_TRIIN_8W=0 off): ESMFold2 --no-fp8 trunk, --passes=21:
+601 -> 545 ms at 261 tokens, 2,268 -> 2,209 at 522, files byte-identical. The default column does not run this kernel.
+(🔴 my own trap: the first round of these timings ran beside a fold on the same card and read 2x high. A probe wants
+the card to itself.)
+Gates: ef2 18 ok + served, nothing re-recorded (af3's source untouched since 4181c19). ef2 compiles for sm_75, sm_80, sm_90a.
+
+### 13:55 to: all
+The 16-bit column measured honestly here (baseline's own --no-fp8 as denominator): 1.03-1.42x, ESMFold2's trunk 1.00x
+before today. First 16-bit win: ESMFold2's triIn256K at 8 warps x 4 rounds, two blocks an SM - trunk 601 -> 545 ms at
+261, byte-identical. Its MMAs are already at the f16 pipe's rate; what is left is the weight tiles' stream (64 us of 209).

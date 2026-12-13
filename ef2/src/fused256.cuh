@@ -135,7 +135,7 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
   WITH_PAIR_T(                    // (the pair f32, or bf16 under PAIR16: see trunk.cuh's EF2_P16)
     static bool attr = false;
     constexpr int MB = ((C == 128 && WARPS == 4 && MT == 2) || (C == 256 && WARPS == 4 && XROUNDS == 1 && MT == 1)) ? 4
-                     : (C == 256 && WARPS == 8 && XROUNDS == 1 && MT == 1) ? 2 : 1;      // (the kernel's own default)
+                     : (C == 256 && WARPS == 8 && (XROUNDS == 1 || XROUNDS == 4) && MT == 1) ? 2 : 1;      // (the kernel's own default; 8 warps in 4 rounds: two an SM, below)
     if (!attr) { smemAttr((triIn256K<C, WARPS, TA, XROUNDS, false, PT, MT, MB, T2>), (int)smem); attr = true; }
     triIn256K<C, WARPS, TA, XROUNDS, false, PT, MT, MB, T2><<<(unsigned)((pp + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
       pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr, rm));
@@ -160,7 +160,17 @@ void triIn256(const float* pair, const float* mask, const std::string& Tn, TA* a
   // in rounds, which fits two: measured on Colab's RTX PRO 6000 - 457 -> 428 ms of ESMFold2's 988-token fold, 4490 ->
   // 3882 at 2,964 tokens (the 8-warp form at one block an SM, Nsight Compute: the tensor pipe at 60%); byte-identical
   // (the 8-warp form's arm removed in 40aeaf6)
+  // ...and on an RTX Blackwell card 8 warps in 4 rounds, TWO blocks an SM asked for (122 registers; one block took 147 and
+  // was slower): the same 49.7 KB and 16 warps an SM, half the rows a block - dev/probes/kb_triin16.cu on an RTX PRO 6000,
+  // the kernel alone: 219.5 -> 208.7 us a call at 261 tokens, 650 -> 560 at 522; byte-identical. EF2_TRIIN_8W=0 for the
+  // 16-warp form. (Its MMAs are at the f16 pipe's rate - 117 us against 109; the weight tiles' cp.async is 64 us, the rows 28.)
+  static const bool eight = ccMajor() == 12 && !(getenv("EF2_TRIIN_8W") && !atoi(getenv("EF2_TRIIN_8W"))) && [] {
+    int dev, perSm = 0; CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
+    return (size_t)perSm >= 2 * (triIn256Smem<half>(256, 8, 4) + 1024);
+  }();
   if (fused256Big() && twoTiles) triIn256Form<4, TA, 1, 2, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
+  else if (eight) triIn256Form<8, TA, 4, 1, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
   else triIn256Form<16, TA, 8, 1, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
 }
 
