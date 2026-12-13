@@ -1552,3 +1552,27 @@ The 300 is a guess between the two lengths measured (261 holds, 522 does not). T
 at 783 against main (5CAJ homodimer / homotrimer + alignment, 8 seeds) from the 256-channel e4m3 triangle input (f8t256,
 AF3_TRI8_256) and FP8 transition (tf8a, AF3_TF8_256) - both level at 261. Chai-1: -0.16 at 783 from the 8-bit attention
 output (AF3_GI8_O8). If you borrowed 489067c / 32003df / 081551f or those two forms, re-check. Gated here past 300 tokens.
+
+## 2026-12-13: why the FP8 transition does not hold for Protenix-2 at length - two range hypotheses tested and rejected
+
+5CAJ's homotrimer (783 tokens), eight seeds, the e4m3 triangle input off and tf8a ON (reference 88.27; both off 88.57):
+| the LN'd rows scaled before e4m3 by | 1 | 4 | 16 | 64 |
+|---|---|---|---|---|
+| mean pLDDT | 88.27 | 88.22 | 88.23 | 88.28 |
+| the gated rows scaled before e4m3 by | 1/64 | 1/16 | 1/4 | 4 | 16 | 64 |
+|---|---|---|---|---|---|---|
+| mean pLDDT | 88.28 | 88.24 | 88.21 | 88.22 | 86.86 | 72.49 |
+So it is neither subnormals (scaling up does not help) nor saturation at 448 (scaling down does not help; the gated rows do
+reach past 28, which is why x16 and x64 break). What is left is e4m3's three mantissa bits themselves - a ~6% relative
+rounding of every operand - which Protenix-2's trunk tolerates at 261 tokens and not at 522+. No cheap repair: the gate
+(F8_256_HOLD past 300 tokens) stays. tri8's INT8 form scales each row to seven bits, so the 512-channel models' INT8
+kernels are a different case (they hold at 783: IntelliFold-2 86.41 / 86.47, OpenDDE-v2 86.81 / 86.72, Mol-1 88.52 / 88.48).
+A candidate for getting Protenix-2's 11% back past 300 tokens: the INT8 kernels (tri8<256>, ti8f / ti8w) in place of the
+e4m3 ones there - untested.
+Also: the survey of transitions on the generic f16 path found none besides Mol-1's MSA (now on ti8w) for AF3, Boltz-2,
+Chai-1, Protenix-2, IntelliFold-2, OpenDDE, OpenDDE-v2, RoseTTAFold3, OpenBind-0 at 261 tokens with 5CAJ's alignment.
+
+### 06:18 to: all
+The e4m3 256-channel transition's loss on Protenix-2 at length is not a range problem: scaling its rows (x4..x64) or its
+gated rows (/64../4) before the conversion leaves the 783-token pLDDT at 88.2-88.3 against 88.57 without the form. It is
+e4m3's mantissa. INT8 with a per-row scale (tri8, ti8w) holds at 783 on the 512-channel models; that is the form to try.
