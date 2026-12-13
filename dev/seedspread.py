@@ -11,17 +11,20 @@ reference's seed-42 structure must fall, AS A WHOLE, inside the spread the refer
 and the candidate PASSES when all three hold:
   1. a one-sided Mann-Whitney test does not find new's distances larger than ref's (p >= 0.05);
   2. new's median distance is no more than ref's 90th percentile;
-  3. new's mean pLDDT is not lower than ref's by more than max(0.1, twice the standard error of the difference).
+  3. new's mean pLDDT is not lower than ref's by more than --plddt-drop (1.0: the user's bar, 2026-12-13 - "losing 1-5 pLDDT
+     is not a big deal"; the conservative end, and a TOTAL for a build against the reference, not a form's own allowance).
+     The shift is printed either way: on these targets it is systematic, the same on every seed (sd of the mean 0.1-0.3).
   4. several chains: the same as 1-2 with each chain superposed alone (a homomer's arrangement can vary by 10+ A between
      the reference's own seeds - ESMFold2 on a 522-residue homodimer: 13-28 A - which hides a change to the fold itself).
 (1-2 are our reading of "as a whole"; 3 is the size of the pLDDT shifts the paper reports, 0.05-0.11; 4 is ours.)
 
-  python3 dev/seedspread.py --ref=<baseline cf-af3> --new=./cf-af3 --input=<batch file> [--seeds=1-12] [--anchor=42]
+  python3 dev/seedspread.py --ref=<main's cf-af3> --new=./cf-af3 --input=<batch file> [--seeds=1-12] [--anchor=42]
                             [--ref-args="..."] [--new-args="..."] -- --model=boltz2 --recycles=10 --samples=5
 
 With --keep=<dir> the reference's folds are made once and read back after (a quick screen: --seeds=1-4 at one size; the
 full test before a push that changes the arithmetic - a byte-identical change needs neither, compare checksums).
---input is a --batch file; its LAST line's input flags are the job (its output path is replaced). Everything after
+--input is a --batch file; its LAST line's input flags are the job (its output path is replaced). THE REFERENCE FOR ACCURACY IS MAIN'S BUILD, not the speed baseline 28175e1: main carries Chai-1 fixes (its confidence head's
+weights among them) that move Chai-1's pLDDT by 0.6 at 522 tokens with no approximation involved. Everything after
 `--` goes to both binaries. cf-ef2: a structure a seed. cf-af3: one job over all the seeds, every sample of every seed a
 structure (--samples=5 and --seeds=1-4 are twenty), the anchor seed 42's sample 0. Equal-length chains
 (a homomer of 2-4) are matched to the anchor's in the order that fits best. Exit status 0 = pass, 1 = fail,
@@ -139,7 +142,7 @@ def main():
     argv = sys.argv[1:]
     shared = []
     if "--" in argv: k = argv.index("--"); shared = argv[k + 1:]; argv = argv[:k]
-    opt = {"seeds": "1-12", "anchor": "42", "ref-args": "", "new-args": "", "keep": ""}
+    opt = {"seeds": "1-12", "anchor": "42", "ref-args": "", "new-args": "", "keep": "", "plddt-drop": "1.0"}
     for a in argv:
         if not a.startswith("--") or "=" not in a: raise SystemExit(__doc__)
         k, v = a[2:].split("=", 1); opt[k] = v
@@ -166,7 +169,7 @@ def main():
     p = mann_whitney_greater(d_new, d_ref)
     dpl = mean(pl_new) - mean(pl_ref)
     se = math.sqrt(sd(pl_new) ** 2 / n + sd(pl_ref) ** 2 / len(d_ref))
-    tol = max(0.1, 2 * se)
+    tol = float(opt["plddt-drop"])
     c1 = p >= 0.05
     c2 = pct(d_new, 0.5) <= pct(d_ref, 0.9)
     multi = len(ref[0].chains) > 1
@@ -181,7 +184,7 @@ def main():
               % (name, pct(d, 0.5), mean(d), pct(d, 0.1), pct(d, 0.9), max(d), mean(pl), sd(pl)))
     print("  1. new not farther than ref (Mann-Whitney, one-sided p = %.3f, needs >= 0.05): %s" % (p, "ok" if c1 else "FAIL"))
     print("  2. new's median %.3f <= ref's 90th percentile %.3f: %s" % (pct(d_new, 0.5), pct(d_ref, 0.9), "ok" if c2 else "FAIL"))
-    print("  3. mean pLDDT new - ref = %+.2f (allowed -%.2f): %s" % (dpl, tol, "ok" if c3 else "FAIL"))
+    print("  3. mean pLDDT new - ref = %+.2f +- %.2f (allowed -%.2f): %s" % (dpl, 2 * se, tol, "ok" if c3 else "FAIL"))
     ok = c1 and c2 and c3
     if multi:
         print("  4. each chain alone (%d chains): ref median %.3f p90 %.3f, new median %.3f p90 %.3f A, p = %.3f: %s"

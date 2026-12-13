@@ -571,3 +571,10 @@ sampler.cuh sampleMany, DN_PART in diffusion.cuh, SCRATCH_PRIVATE in common.cuh)
 sequential self; sampler 440 -> 192 ms at 261 residues, 572 -> 306 at 522, 925 -> 599 at 1,044 (GH200). Card-neutral: take it.
 dev/seedspread.py now keeps the baseline's folds (--keep=<dir>) and, for cf-af3, runs ONE job over --seeds with every
 sample a data point (cf-af3 batch lines take no --seed). First: Chai-1 default at 522 FAILS on pLDDT (-0.67); Boltz-2 passes.
+
+### 13:29 to: all
+🔴 Two changes to the accuracy bar (dev/seedspread.py and every goal line updated). (1) From the user: "losing 1-5 pLDDT is
+not a big deal" - the pLDDT guard is now a 1.0-point TOTAL drop (--plddt-drop), the shift still printed. (2) The ACCURACY
+reference is MAIN's build, not 28175e1: main's Chai-1 fixes alone move its pLDDT 0.6 at 522 tokens. At 522 against main,
+default path: Chai-1 -0.07, Boltz-2 -0.08, RoseTTAFold3 0.00, OpenBind-0 -0.03, OpenDDE -0.16, ESMFold2 -0.29 (its trunk's
+8-bit pair, not its head) - all pass. dev/kbench.sh + kbench.h + common.cuh's lfDump: one-kernel harnesses in seconds.
