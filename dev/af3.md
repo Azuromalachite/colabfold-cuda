@@ -3576,3 +3576,18 @@ a and the 128 of b they gate - and the epilogue swish(a) * b in f16. The 3,072-w
   inside its own seed spread. The first version failed `served seeds`: the weight was packed only outside a graph's
   capture and the call fell back to f16 inside one, so a fold depended on what the process had folded before; the pack
   now runs on a stream of its own. sm_75 and sm_89 compile clean (sm_89+ cards keep their FP8 form).
+
+### `upi8.cuh` for Boltz-2's three-part widening (A100, 2026-12-13): its diffusion -8%, the fold -3%; not for Chai-1 / RoseTTAFold3
+
+Boltz-2's conditioned transition widens to [a | b | u] (768 -> 3 x 1,536; swish(a) * b * u). `upK<3>`: a warp's 48
+columns are 16 of each part, a block eight warps x 64 output columns (216 blocks, two waves of one an SM).
+- sixteen warps a block (128 output columns, one wave) was 25% SLOWER than the f16 chain (diffusion 1,012 -> 1,266 ms):
+  512 threads x 120 accumulators is past the SM's registers. Eight warps: 1,012 / 1,020 -> 927 / 929 ms, the fold 2,657 ->
+  2,575 (-3.1%), 5CAJ + alignment, protocol.
+- accuracy, eight seeds x five samples with ATP, head -> this: pLDDT 95.23 -> 95.22, ATP bond rms 0.0477 -> 0.0491 A (max
+  0.051 / 0.054); the same seed 0.02-0.03 A apart in CA on six seeds, 0.16 and 0.74 on two.
+- the blocks whose transition reads the block's INPUT (Chai-1, RoseTTAFold3) were built too (the first adaptive
+  LayerNorm writing its second output s8) and are level: Chai-1's diffusion 588 -> 586 ms, 1,169 -> 1,159 at second
+  order, RoseTTAFold3's 211 -> 218 at 50 steps. Their transition already runs beside the attention on a second stream,
+  so a kernel that takes every SM for itself buys nothing. Removed.
+af3 gate all ok and served, nothing re-recorded; sm_75 and sm_89 compile clean.

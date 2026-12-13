@@ -9,13 +9,18 @@
 #include "../../ef2/src/i8mma.cuh"
 
 namespace upi8 {
-constexpr int K = 768, I = 1536, N = 2 * I, LDX = K + 16;
-constexpr int WM = 2, WN = 4, RM = 5, CN = 8, KC = 64, ST = 3;
-constexpr int BM = WM * RM * 16, BN = WN * CN * 8, TH = WM * WN * 32, LD = KC + 16;
-constexpr size_t STAGE = (size_t)(BM + BN) * LD, SMEM = ST * STAGE;
+constexpr int K = 768, I = 1536, LDX = K + 16;
+constexpr int WM = 2, RM = 5, KC = 64, ST = 3, BM = WM * RM * 16, LD = KC + 16;
+// P parts a row: [a | b], or [a | b | u] (Boltz-2's conditioned up-gate: swish(a) * b * u). A warp's columns are CN / P
+// n-tiles of each part: a block is eight warps (sixteen spill their 120 accumulators), 128 columns of the output or 64.
+template <int P> struct Geo {
+  static constexpr int N = P * I, CN = P == 2 ? 8 : 6, WN = 4, CP = CN / P;
+  static constexpr int BN = WN * CN * 8, TH = WM * WN * 32;
+  static constexpr size_t STAGE = (size_t)(BM + BN) * LD, SMEM = ST * STAGE;
+};
 
 // W f16 [k][n] -> s8 [n][k] at 127 / the column's maximum, and the column's step after the bytes (float [N])
-__global__ void packK(const half* __restrict__ W, int8_t* __restrict__ Q) {
+__global__ void packK(const half* __restrict__ W, int8_t* __restrict__ Q, int N) {
   const int n = blockIdx.x * 128 + threadIdx.x;
   if (n >= N) return;
   float mx = 0.f;
@@ -25,11 +30,15 @@ __global__ void packK(const half* __restrict__ W, int8_t* __restrict__ Q) {
   reinterpret_cast<float*>(Q + (size_t)N * K)[n] = mx / 127.f;
 }
 
-__global__ void __launch_bounds__(TH, 1) upK(const int8_t* __restrict__ X, const int8_t* __restrict__ W, half* __restrict__ Y, int M) {
+template <int P>
+__global__ void __launch_bounds__(Geo<P>::TH, 1) upK(const int8_t* __restrict__ X, const int8_t* __restrict__ W, half* __restrict__ Y, int M) {
+  using G = Geo<P>;
+  constexpr int N = G::N, CN = G::CN, WN = G::WN, CP = G::CP, BN = G::BN, TH = G::TH;
+  constexpr size_t STAGE = G::STAGE;
   extern __shared__ __align__(16) unsigned char sm[];
   constexpr int NT = (N + BN - 1) / BN;
   const int bn = blockIdx.x % NT, bm = blockIdx.x / NT;
-  const int m0 = bm * BM, i0 = bn * (BN / 2);
+  const int m0 = bm * BM, i0 = bn * (BN / P);
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   const int wm = warp / WN, wn = warp % WN;
   constexpr int Q = KC / 16, PA = (BM * Q + TH - 1) / TH, PB = (BN * Q + TH - 1) / TH;
@@ -47,7 +56,8 @@ __global__ void __launch_bounds__(TH, 1) upK(const int8_t* __restrict__ X, const
       const int p = threadIdx.x + (sl - PA) * TH;
       if (p < BN * Q) {
         const int bc = p / Q, q = p % Q;
-        const int n = ((bc >> 5) & 1) * I + i0 + (bc >> 6) * 32 + (bc & 31);
+        const int wc = bc % (CN * 8);
+        const int n = (wc / (CP * 8)) * I + i0 + (bc / (CN * 8)) * (CP * 8) + wc % (CP * 8);
         cpAsync16(dst + (BM + bc) * LD + q * 16, W + (size_t)n * K + k0 + q * 16, true);
       }
     }
@@ -102,23 +112,31 @@ __global__ void __launch_bounds__(TH, 1) upK(const int8_t* __restrict__ X, const
     const float s0 = r0 < M ? *reinterpret_cast<const float*>(X + (size_t)r0 * LDX + K) : 0.f;
     const float s1 = r1 < M ? *reinterpret_cast<const float*>(X + (size_t)r1 * LDX + K) : 0.f;
 #pragma unroll
-    for (int nt = 0; nt < CN / 2; ++nt) {
-      const int c = i0 + wn * (CN * 4) + nt * 8 + tig * 2;
+    for (int nt = 0; nt < CP; ++nt) {
+      const int c = i0 + wn * (CP * 8) + nt * 8 + tig * 2;
       const float2 ca = __ldg(reinterpret_cast<const float2*>(cs + c)), cb = __ldg(reinterpret_cast<const float2*>(cs + I + c));
       const float a0 = (float)acc[r][nt][0] * (s0 * ca.x), a1 = (float)acc[r][nt][1] * (s0 * ca.y);
       const float a2 = (float)acc[r][nt][2] * (s1 * ca.x), a3 = (float)acc[r][nt][3] * (s1 * ca.y);
-      const float b0 = (float)acc[r][nt + CN / 2][0] * (s0 * cb.x), b1 = (float)acc[r][nt + CN / 2][1] * (s0 * cb.y);
-      const float b2 = (float)acc[r][nt + CN / 2][2] * (s1 * cb.x), b3 = (float)acc[r][nt + CN / 2][3] * (s1 * cb.y);
+      float b0 = (float)acc[r][nt + CP][0] * (s0 * cb.x), b1 = (float)acc[r][nt + CP][1] * (s0 * cb.y);
+      float b2 = (float)acc[r][nt + CP][2] * (s1 * cb.x), b3 = (float)acc[r][nt + CP][3] * (s1 * cb.y);
+      if constexpr (P == 3) {
+        const float2 cu = __ldg(reinterpret_cast<const float2*>(cs + 2 * I + c));
+        b0 *= (float)acc[r][nt + 2 * CP][0] * (s0 * cu.x); b1 *= (float)acc[r][nt + 2 * CP][1] * (s0 * cu.y);
+        b2 *= (float)acc[r][nt + 2 * CP][2] * (s1 * cu.x); b3 *= (float)acc[r][nt + 2 * CP][3] * (s1 * cu.y);
+      }
       if (r0 < M) *reinterpret_cast<half2*>(Y + (size_t)r0 * I + c) = __floats2half2_rn(a0 * sigmH(a0) * b0, a1 * sigmH(a1) * b1);
       if (r1 < M) *reinterpret_cast<half2*>(Y + (size_t)r1 * I + c) = __floats2half2_rn(a2 * sigmH(a2) * b2, a3 * sigmH(a3) * b3);
     }
   }
 }
 
-inline bool has() { static const bool on = ccMajor() == 8 && !fp8TriHopper() && smHolds(1, SMEM); return on; }
-inline void run(const int8_t* X, const int8_t* W, half* Y, size_t rows) {
+inline bool has() { static const bool on = ccMajor() == 8 && !fp8TriHopper() && smHolds(1, Geo<3>::SMEM); return on; }
+template <int P> inline void launch(const int8_t* X, const int8_t* W, half* Y, size_t rows) {
+  using G = Geo<P>;
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttr(upK, (int)SMEM); attr = true; }
-  upK<<<(unsigned)((rows + BM - 1) / BM * ((N + BN - 1) / BN)), TH, SMEM, STREAM>>>(X, W, Y, (int)rows);
+  if (!attr) { smemAttr(upK<P>, (int)G::SMEM); attr = true; }
+  upK<P><<<(unsigned)((rows + BM - 1) / BM * ((G::N + G::BN - 1) / G::BN)), G::TH, G::SMEM, STREAM>>>(X, W, Y, (int)rows);
 }
+inline void run(const int8_t* X, const int8_t* W, half* Y, size_t rows, bool up) { if (up) launch<3>(X, W, Y, rows); else launch<2>(X, W, Y, rows); }
+inline size_t packedBytes(bool up) { const size_t N = (up ? 3 : 2) * (size_t)I; return N * K + N * 4; }
 }  // namespace upi8

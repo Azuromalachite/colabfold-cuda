@@ -620,10 +620,9 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
     o2[2] = __floats2half2_rn(sc2_.x * n1x + sh2_.x, sc2_.y * n1y + sh2_.y);
     o2[3] = __floats2half2_rn(sc3.x * n1z + sh3.x, sc3.y * n1w + sh3.y);
     if constexpr (E8) {    // (the output e4m3 at that scale, a byte an element at the element's index: the FP8 up projection's operand)
-      if (e8 < 0.f) {      // (...or s8 at the row's own maximum, its step after the row: upi8.cuh's operand, upi8::LDX bytes a row)
-        __shared__ float mx3[3];
-        const float v0 = sc0.x * n0x + sh0.x, v1 = sc0.y * n0y + sh0.y, v2 = sc1.x * n0z + sh1.x, v3 = sc1.y * n0w + sh1.y;
-        const float v4 = sc2_.x * n1x + sh2_.x, v5 = sc2_.y * n1y + sh2_.y, v6 = sc3.x * n1z + sh3.x, v7 = sc3.y * n1w + sh3.y;
+      // (...or, e8 < 0, s8 at the row's own maximum, its step after the row: upi8.cuh's operand, upi8::LDX bytes a row)
+      __shared__ float mx3[3];
+      auto rowS8 = [&](uint8_t* base, float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7) {
         float mx = fmaxf(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))), fmaxf(fmaxf(fabsf(v4), fabsf(v5)), fmaxf(fabsf(v6), fabsf(v7))));
         for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
         if ((threadIdx.x & 31) == 0) mx3[threadIdx.x >> 5] = mx;
@@ -631,9 +630,13 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
         mx = fmaxf(mx3[0], fmaxf(mx3[1], mx3[2]));
         const float q = mx > 0.f ? 127.f / mx : 0.f;
         auto rb = [q](float v) { return __float_as_uint(v * q + 12582912.f) & 255u; };
-        uint8_t* o8s = (uint8_t*)out + (size_t)r * upi8::LDX;
+        uint8_t* o8s = base + (size_t)r * upi8::LDX;
         *(uint2*)(o8s + c) = make_uint2(rb(v0) | (rb(v1) << 8) | (rb(v2) << 16) | (rb(v3) << 24), rb(v4) | (rb(v5) << 8) | (rb(v6) << 16) | (rb(v7) << 24));
         if (threadIdx.x == 0) *(float*)(o8s + 768) = mx * (1.f / 127.f);
+      };
+      if (e8 < 0.f) {
+        rowS8((uint8_t*)out, sc0.x * n0x + sh0.x, sc0.y * n0y + sh0.y, sc1.x * n0z + sh1.x, sc1.y * n0w + sh1.y,
+              sc2_.x * n1x + sh2_.x, sc2_.y * n1y + sh2_.y, sc3.x * n1z + sh3.x, sc3.y * n1w + sh3.y);
         return;
       }
       auto q2 = [&](float a, float b) { const __nv_fp8x2_e4m3 e(make_float2(a * e8, b * e8)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
@@ -1465,6 +1468,28 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const T* zPrevAtt = b > 0 ? gRaw + (size_t)(b - 1) * 2 * C : nullptr;
     const T* zPrev = b > 0 ? gRaw + (size_t)(b - 1) * 2 * C + C : nullptr;
     if (tok) qkvg = (T*)qS[b % 2]->local;
+    // (an Ampere card's INT8 transition: the widening and SwiGLU one s8 kernel, upi8.cuh, its rows written s8 by the adaptive
+    // LayerNorm below. Not the blocks whose transition reads the block's input - Chai-1, RoseTTAFold3: theirs already runs
+    // beside the attention on a second stream, and the s8 form was level there, 588 -> 586 and 211 -> 218 ms)
+    const int8_t* upW8 = nullptr; int8_t* tn8 = nullptr;
+    if constexpr (std::is_same_v<T, half>) {
+      if (!tok && !noResidual && C == upi8::K && I == upi8::I && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0 && upi8::has() && !fp8TriHopper()) {
+        bool up3; const std::string wn = upGatedTransition1(B, C, I, up3);
+        const half* wu = Wh(wn);
+        // (the pack on a stream of its own, waited for: inside a graph's capture a pack on STREAM would replay with the graph,
+        // and a call that fell back to f16 there would make a fold depend on what the process had folded before)
+        upW8 = (const int8_t*)i8Packed(wn + "~upi8", upi8::packedBytes(up3), [&](unsigned char* d) {
+          static LF_TLS cudaStream_t side = nullptr;
+          if (!side) CK(cudaStreamCreate(&side));
+          cudaStreamCaptureStatus cap; CK(cudaStreamIsCapturing(STREAM, &cap));
+          if (cap == cudaStreamCaptureStatusNone) CK(cudaStreamSynchronize(STREAM));   // (the weight's own derivation, if it is queued)
+          const int N8 = (up3 ? 3 : 2) * upi8::I;
+          upi8::packK<<<(N8 + 127) / 128, 128, 0, side>>>(wu, (int8_t*)d, N8);
+          CK(cudaStreamSynchronize(side));
+        });
+        tn8 = scratch<int8_t>("dt.tns8", prows * upi8::LDX);
+      }
+    }
     if (krows) {
       if (noResidual)
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(att, C) : nullptr, zPrevAtt ? at(zPrevAtt, ldr) : nullptr, ldr,
@@ -1597,36 +1622,18 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         up8 = true;
       }
     }
-    // (an Ampere card's INT8 form: the widening and SwiGLU one s8 kernel, upi8.cuh - the adaptive LayerNorm writes its rows s8)
-    bool upS8 = false;
-    if constexpr (std::is_same_v<T, half>) {
-      if (!up8 && !up && !tok && !noResidual && C == upi8::K && I == upi8::I && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0 && upi8::has()) {
-        const half* wu = Wh(w1);
-        // (the pack on a stream of its own, waited for: inside a graph's capture a pack on STREAM would replay with the graph,
-        // and a call that fell back to f16 there would make a fold depend on what the process had folded before)
-        const int8_t* w8 = (const int8_t*)i8Packed(w1 + "~upi8", (size_t)upi8::N * upi8::K + (size_t)upi8::N * 4, [&](unsigned char* d) {
-          static LF_TLS cudaStream_t side = nullptr;
-          if (!side) CK(cudaStreamCreate(&side));
-          cudaStreamCaptureStatus cap; CK(cudaStreamIsCapturing(STREAM, &cap));
-          if (cap == cudaStreamCaptureStatusNone) CK(cudaStreamSynchronize(STREAM));   // (the weight's own derivation, if it is queued)
-          upi8::packK<<<(upi8::N + 127) / 128, 128, 0, side>>>(wu, (int8_t*)d);
-          CK(cudaStreamSynchronize(side));
-        });
-        {
-          int8_t* tn8 = scratch<int8_t>("dt.tns8", prows * upi8::LDX);
-          ADALN_E8 = -1.f;
-          gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
-          ADALN_E8 = 0.f;
-          upi8::run(tn8, w8, gated, krows);              // (the padded rows past krows: products nobody reads)
-          upS8 = true;
-        }
-      }
+    const bool upS8 = upW8 != nullptr && !up8;
+    if (upS8) {
+      ADALN_E8 = -1.f;
+      gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
+      ADALN_E8 = 0.f;
     }
     if (krows && !noResidual && !up8 && !upS8) {
       gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
     }
     Side side = bfork ? Side(sideStream().ev[2], sideStream().ev[3]) : Side();      // (joined at the end of the block)
     if (grows) {
+      if constexpr (std::is_same_v<T, half>) { if (upS8) upi8::run(tn8, upW8, gated, krows, up); }   // (the padded rows past krows: products nobody reads)
       if (!up8 && !upS8) { TuneLinear tune; linear<T, T>(at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1); }
       // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 at x4 by the SwiGLU, the
       // weight e4m3. Emulated, both are free in the fold - 5CAJ 0.00-0.02 A from the exact one at the same seed, dev/af3.md - and
