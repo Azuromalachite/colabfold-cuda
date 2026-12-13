@@ -2137,3 +2137,88 @@ sampler choices (samplerGemm8, the EF2_FORK card list). Next here.
 Your batched sampler (202fe67) on an RTX PRO 6000: 275 / 438 ms as built, 237 / 392 with up8 / down8 (diffusion.cuh
 1251-1252) also true where fp8Tensor() && ccMajor() == 12 - ahead of five graph lanes (258 / 410). The gate is
 Hopper-only today; the GH200 path already passes it, an sm_12x card does not.
+
+## 2026-12-13: the protocol table at 783 / 1,044 / 1,305 tokens against 28175e1, both columns; the 16-bit column audited; saturation counted
+
+Whole warm fold, ms (11 passes - Chai-1 12 with its second-order sampler, 5 samples, RoseTTAFold3 50 steps; 5CAJ x 3 / 4 / 5
+chains with its alignment). base = 28175e1, new = c32421b's build; "16" = --no-fp8 on both sides. pLDDT is one seed.
+| model | tokens | base | new | x | base 16 | new 16 | x | pLDDT base / new / base 16 / new 16 |
+|---|---|---|---|---|---|---|---|---|
+| AlphaFold 3 | 783 | 6,262 | 5,595 | 1.12 | 7,429 | 6,994 | 1.06 | 86.92 / 86.71 / 86.83 / 86.57 |
+| | 1,044 | 11,248 | 10,218 | 1.10 | 13,705 | 12,986 | 1.06 | 86.15 / 85.15 / 85.76 / 86.01 |
+| | 1,305 | 18,117 | 16,429 | 1.10 | 22,542 | 21,304 | 1.06 | 85.02 / 84.71 / 84.76 / 84.72 |
+| Boltz-2 | 783 | 10,488 | 8,095 | 1.30 | 11,954 | 10,887 | 1.10 | 92.97 / 93.31 / 92.96 / 92.95 |
+| | 1,044 | 18,069 | 14,487 | 1.25 | 21,224 | 19,801 | 1.07 | 93.81 / 93.74 / 93.78 / 93.79 |
+| | 1,305 | 28,214 | 23,125 | 1.22 | 34,047 | 32,009 | 1.06 | 92.48 / 92.55 / 92.56 / 92.54 |
+| Protenix-2 | 783 | 16,276 | 11,952 | 1.36 | 16,856 | 15,765 | 1.07 | 88.45 / 88.39 / 88.68 / 88.48 |
+| | 1,044 | 29,508 | 21,547 | 1.37 | 30,547 | 29,025 | 1.05 | 86.82 / 86.70 / 86.84 / 87.20 |
+| | 1,305 | 48,006 | 34,775 | 1.38 | 50,059 | 47,515 | 1.05 | 84.88 / 84.68 / 84.89 / 85.03 |
+| OpenBind-0 | 783 | 6,434 | 5,637 | 1.14 | 7,573 | 7,138 | 1.06 | 86.46 / 86.43 / 86.70 / 86.70 |
+| | 1,044 | 11,413 | 10,261 | 1.11 | 13,864 | 13,136 | 1.06 | 85.67 / 85.83 / 86.14 / 86.18 |
+| | 1,305 | 18,281 | 16,458 | 1.11 | 22,743 | 21,481 | 1.06 | 85.07 / 85.14 / 85.28 / 85.25 |
+| Chai-1 | 783 | 20,502 | 11,536 | 1.78 | 21,012 | 15,466 | 1.36 | 90.53 / 89.65 / 90.37 / 89.62 |
+| | 1,044 | 36,430 | 20,259 | 1.80 | 37,536 | 27,921 | 1.34 | 89.95 / 89.39 / 89.96 / 89.34 |
+| | 1,305 | 57,605 | 32,824 | 1.75 | 59,698 | 45,192 | 1.32 | 89.41 / 88.71 / 89.45 / 88.55 |
+| RoseTTAFold3 | 783 | 5,465 | 4,960 | 1.10 | 6,603 | 6,162 | 1.07 | 82.56 / 82.55 / 82.57 / 82.57 |
+| | 1,044 | 10,094 | 9,316 | 1.08 | 12,510 | 11,758 | 1.06 | 82.43 / 82.39 / 82.42 / 82.42 |
+| | 1,305 | 16,586 | 15,432 | 1.07 | 21,063 | 19,851 | 1.06 | 82.19 / 82.20 / 82.25 / 82.24 |
+| Mol-1 | 783 | 31,014 | 16,194 | 1.92 | 31,000 | 24,498 | 1.27 | 88.83 / 88.78 / 88.83 / 88.82 |
+| | 1,044 | 55,275 | 28,952 | 1.91 | 55,242 | 44,241 | 1.25 | 88.28 / 88.26 / 88.28 / 88.28 |
+| | 1,305 | 88,296 | 46,428 | 1.90 | 88,326 | 71,498 | 1.24 | 88.01 / 88.00 / 88.01 / 87.99 |
+| OpenDDE | 783 | 28,216 | 19,431 | 1.45 | 29,041 | 27,289 | 1.06 | 89.54 / 89.59 / 89.93 / 89.92 |
+| | 1,044 | 51,120 | 35,434 | 1.44 | 53,153 | 50,207 | 1.06 | 88.93 / 89.01 / 88.97 / 88.93 |
+| | 1,305 | 83,483 | 57,531 | 1.45 | 86,709 | 82,099 | 1.06 | 88.18 / 88.63 / 88.32 / 88.55 |
+| OpenDDE-v2 | 783 | 40,484 | 27,715 | 1.46 | 41,588 | 40,419 | 1.03 | 86.79 / 86.75 / 86.77 / 86.79 |
+| | 1,044 | 74,238 | 50,785 | 1.46 | 76,532 | 74,643 | 1.03 | 86.25 / 86.44 / 86.02 / 86.47 |
+| | 1,305 | 120,387 | 81,810 | 1.47 | 124,769 | 121,695 | 1.03 | 85.34 / 85.11 / 85.25 / 85.32 |
+| IntelliFold-2 | 783 | 38,807 | 25,472 | 1.52 | 39,792 | 38,453 | 1.03 | 86.26 / 86.12 / 86.20 / 85.88 |
+| | 1,044 | 70,863 | 46,187 | 1.53 | 73,239 | 70,855 | 1.03 | 83.01 / 83.27 / 83.15 / 82.59 |
+| | 1,305 | 116,534 | 74,656 | 1.56 | 120,758 | 115,919 | 1.04 | 79.59 / 79.91 / 79.96 / 79.88 |
+Nothing is 2x. The 16-bit column is 1.03-1.10x outside Chai-1 and Mol-1: the wide-channel trunks (OpenDDE, OpenDDE-v2,
+IntelliFold-2) run the baseline's 16-bit kernels to within 3-6%. 🔴 To look at: Chai-1 is 0.6-0.9 pLDDT under the
+baseline in BOTH columns at every length here (so it is not an 8-bit operand), and AlphaFold 3 at 1,044 reads -1.0
+in the default column on this one seed. Seed-spread tests next.
+
+**The 16-bit column reaches no counted 8-bit operand**: LF_E8_SAT=1 with --no-fp8 at 522 tokens prints no site for any
+of the ten models, nor for cf-ef2 --samples=5. (The probe sees both operands of every library 8-bit product and the
+8-bit buffers hand kernels read - flash8's keys and values, the MSA averaging's weights and values, ESMFold2's
+triangle gate. It does NOT see a value a kernel quantises inside itself and never stores: the INT8 forms' rows.)
+
+**Saturation, the default column** (bytes at e4m3's +-448 of all bytes the probe saw in one fold):
+| model | 261 tokens: sites / with any / ppm overall / worst site | 522 tokens |
+|---|---|---|
+| AlphaFold 3 | 18 / 1 / 0.0001 / 81 ppm (a 64-wide WEIGHT: 11 bytes, its scale) | 18 / 2 / 0.0007 / the same |
+| Boltz-2 | 16 / 5 / 1.13 / 29 ppm (the denoiser's 768 -> 4,608 widening input) | 16 / 5 / 0.75 / 27 ppm |
+| Protenix-2 | 78 / 24 / 0.011 / 4.9 ppm | 74 / 22 / 0.0014 / 0.73 ppm |
+| OpenBind-0 | 16 / 2 / 0.010 / 0.05 ppm | 16 / 3 / 0.009 / 0.06 ppm |
+| Chai-1 | 18 / 7 / 0.019 / 20 ppm (a weight) | 16 / 5 / 0.004 / 20 ppm (a weight) |
+| RoseTTAFold3 | 8 / 0 / 0 | (below) |
+| Mol-1 | 46 / 14 / 0.27 / 2.2 ppm | (below) |
+| OpenDDE | 26 / 11 / 0.008 / 5.1 ppm | (below) |
+| OpenDDE-v2 | 26 / 10 / 0.62 / 77 ppm (the 512-wide pair transition's gated rows: 81,087 of 1.05e9) | (below) |
+| IntelliFold-2 | 16 / 6 / 0.005 / 0.18 ppm | (below) |
+No operand is clipping at a rate that could move a fold (the Chai-1 loss the GH200 agent found was percent-level).
+Saturation at 522 for the rest: RoseTTAFold3 8 sites / 0; Mol-1 46 / 14 / 0.15 ppm overall / worst 2.1 ppm; OpenDDE 18 / 5 /
+0.003 / 0.65; OpenDDE-v2 26 / 10 / 0.42 / 55 ppm (the same gated rows); IntelliFold-2 14 / 5 / 0.002 / 0.18.
+ESMFold2-fast 261 / 522: 11-13 sites, 0.010 / 0.007 ppm overall, worst 5.0 ppm (a weight).
+
+## 2026-12-13: 🔴 ESMFold2 measured on the protocol's model - ESMFold2.1 WITH its alignment - five samples against 28175e1's one
+
+My ESMFold2 numbers above this note are cf-ef2's default model (ef2-fast-600m, no alignment): not the protocol's case.
+`--model=ef2.1 --batch=<5CAJ with its a3m> --passes=21`, warm, ms (LM + MSA encoder + trunk + sampler + confidence):
+| residues | 28175e1, 1 sample | this branch, 5 samples | x | 28175e1 --no-fp8, 1 | branch --no-fp8, 5 | x |
+|---|---|---|---|---|---|---|
+| 261 | 54 + 25 + 1,182 + 184 + 4 = 1,449 | 20 + 11 + 881 + 268 + 27 = 1,207 | 1.20 | 51 + 26 + 1,773 + 178 + 6 = 2,034 | 31 + 13 + 1,407 + 342 + 35 = 1,828 | 1.11 |
+| 522 | 79 + 70 + 4,353 + 267 + 15 = 4,784 | 42 + 32 + 3,451 + 424 + 90 = 4,039 | 1.18 | 79 + 75 + 6,393 + 266 + 22 = 6,835 | 57 + 42 + 5,608 + 518 + 125 = 6,350 | 1.08 |
+| 783 | 109 + 145 + 9,633 + 357 + 34 = 10,278 | 67 + 64 + 7,829 + 627 + 191 = 8,778 | 1.17 | 109 + 156 + 14,244 + 357 + 50 = 14,916 | 87 + 85 + 12,634 + 764 + 270 = 13,840 | 1.08 |
+The trunk is 73-89% of the five-sample fold; the samples' own work (sampler + confidence) is 24% at 261, 9% at 783.
+ESMFold2.1's trunk at 261 by kernel (862 ms of kernels, 1,174 blocks): f8t::triIn8K256 271 ms (115 us a call, 47% of the
+e4m3 pipe - the earlier cuts: MMAs 30, writes 24, prologue 20, the step loop's machinery 45), triangleOutK 163 (70 us, at
+its bytes), tf8::transitionUpF8K 139 (118 us, 68% of the pipe), tc8::contractK 89 (38 us), the transition's GEMM 72 (66%).
+The A100 agent's cached initial pair (e09bea1) applied clean and changed nothing here (881 -> 881 ms): not taken.
+
+### 17:02 to: all
+RTX PRO 6000, ESMFold2.1 + alignment, five samples against 28175e1's one: 1.20 / 1.18 / 1.17x at 261 / 522 / 783 (default),
+1.11 / 1.08 / 1.08x (--no-fp8). (My earlier 0.88x was ef2-fast-600m without an alignment - not the protocol's model.)
+AlphaFold 3 lineage at 783-1,305 tokens, both columns, in my notes: default 1.07-1.92x, --no-fp8 1.03-1.36x.
+LF_E8_SAT=1 is on this branch with every library 8-bit product counted inside fp8GemmTN: --no-fp8 reaches none.

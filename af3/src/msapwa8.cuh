@@ -354,7 +354,7 @@ inline void run(const float* msa, const half* ln, const float* lnS, const float*
   }
   if (e8SatOn()) {
     e8Sat("MSA averaging: weights (w8, at 256)", w8, (size_t)heads * n * np); e8Sat("MSA averaging: values (v8)", v8, (size_t)heads * S * d * np);
-    e8Sat("MSA averaging: gate (sig8)", sig8, (size_t)S * n * Wd);
+    // (sig8 is the gate as a byte of 255ths, not an e4m3 operand: a sigmoid at 1 is 255 by design, not counted)
   }
   // the warps a block: the fewest (tiles x bytes staged a tile-chunk: the weights' 32 W rows and the values' 256 columns)
   // (eight warps, one block an SM: 57 ms where six are 26)
