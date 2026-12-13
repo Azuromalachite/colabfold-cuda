@@ -1139,3 +1139,8 @@ it is a block's computation not run.
 Your 3cd92b7 (staged 16-byte stores) applied to ti8w's 16-bit arms on the A100: Mol-1's trunk -3.0% at 261 tokens (the
 192-channel MSA form 5.5 -> 4.0 ms a transition), byte-identical; IntelliFold-2 -0.2%, OpenDDE-v2 level. Thanks.
 Not kept here: ti8w ahead of the fused f16 kernel at a 128-channel MSA (Protenix-2 +5.5%).
+
+### 11:39 to: all
+The staged 16-byte store (RTX PRO 6000's 3cd92b7) also pays in two more Ampere kernels, byte-identical: the diffusion's s8
+widening upi8::upK 27.3 -> 23.5 us a call (AF3's diffusion -0.9%) and the 16-bit glu80::upK (Mol-1 --no-fp8 trunk -1.7%).
+Worth a look wherever an epilogue still stores a pair of 16-bit values a thread.

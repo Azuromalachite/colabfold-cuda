@@ -127,6 +127,12 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
   cp_wait<0>();
   // the epilogue: n8 tiles 0-3 the a columns, 4-7 their b; rows g and g + 8 of each m16, columns 2 (lane % 4) and + 1
   const int g = lane / 4, q = 2 * (lane % 4);
+  // (the gated rows through a warp's 16 x 32 tile in the finished stages' memory and 16-byte stores - ti8w's form, the RTX
+  // PRO 6000 agent's 3cd92b7 - where a thread stored each pair with a four-byte store)
+  __syncthreads();
+  constexpr int LDO = 80;
+  static_assert((NTHR / 32) * 16 * LDO <= SMEM, "the output tiles fit in the stages");
+  uint8_t* Os = smem + (size_t)(threadIdx.x >> 5) * 16 * LDO;
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
     const long long r0 = m0 + wm * 32 + i * 16 + g;
@@ -150,10 +156,19 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
           h[e] = ya * sigm(ya) * yb;
         }
       }
-      const int hc = blockIdx.x * (BN / 2) + wn * 32 + j * 8 + q;
-      if (r0 < rows) *reinterpret_cast<uint32_t*>(out + r0 * I + hc) = pack2<OT>(h[0], h[1]);
-      if (r0 + 8 < rows) *reinterpret_cast<uint32_t*>(out + (r0 + 8) * I + hc) = pack2<OT>(h[2], h[3]);
+      *reinterpret_cast<uint32_t*>(Os + g * LDO + (j * 8 + q) * 2) = pack2<OT>(h[0], h[1]);
+      *reinterpret_cast<uint32_t*>(Os + (g + 8) * LDO + (j * 8 + q) * 2) = pack2<OT>(h[2], h[3]);
     }
+    __syncwarp();
+    const long long rb = r0 - g;
+    const int hc0 = blockIdx.x * (BN / 2) + wn * 32;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int p = lane + k * 32, orow = p / 4, oc = (p % 4) * 16;
+      if (rb + orow < rows)
+        *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(out) + ((size_t)(rb + orow) * I + hc0) * 2 + oc) = *reinterpret_cast<const uint4*>(Os + orow * LDO + oc);
+    }
+    __syncwarp();
   }
 }
 

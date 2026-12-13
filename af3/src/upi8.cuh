@@ -16,7 +16,10 @@ constexpr int WM = 2, RM = 5, KC = 64, ST = 3, BM = WM * RM * 16, LD = KC + 16;
 template <int P> struct Geo {
   static constexpr int N = P * I, CN = P == 2 ? 8 : 6, WN = 4, CP = CN / P;
   static constexpr int BN = WN * CN * 8, TH = WM * WN * 32;
-  static constexpr size_t STAGE = (size_t)(BM + BN) * LD, SMEM = ST * STAGE;
+  // (...and, after the stages, a warp's 16 x CP * 8 output tile of f16 staged for 16-byte stores: ti8w's form - the RTX PRO
+  // 6000 agent's 3cd92b7 - where a thread stored each gated pair with a four-byte store)
+  static constexpr int LDO = CP * 16 + 16;
+  static constexpr size_t STAGE = (size_t)(BM + BN) * LD, OUT = ST * STAGE, SMEM = OUT + (size_t)WM * WN * 16 * LDO;
 };
 
 // W f16 [k][n] -> s8 [n][k] at 127 / the column's maximum, and the column's step after the bytes (float [N])
@@ -124,8 +127,22 @@ __global__ void __launch_bounds__(Geo<P>::TH, 1) upK(const int8_t* __restrict__ 
         b0 *= (float)acc[r][nt + 2 * CP][0] * (s0 * cu.x); b1 *= (float)acc[r][nt + 2 * CP][1] * (s0 * cu.y);
         b2 *= (float)acc[r][nt + 2 * CP][2] * (s1 * cu.x); b3 *= (float)acc[r][nt + 2 * CP][3] * (s1 * cu.y);
       }
-      if (r0 < M) *reinterpret_cast<half2*>(Y + (size_t)r0 * I + c) = __floats2half2_rn(a0 * sigmH(a0) * b0, a1 * sigmH(a1) * b1);
-      if (r1 < M) *reinterpret_cast<half2*>(Y + (size_t)r1 * I + c) = __floats2half2_rn(a2 * sigmH(a2) * b2, a3 * sigmH(a3) * b3);
+      unsigned char* Os = sm + G::OUT + (size_t)warp * 16 * G::LDO;
+      const int ob = (nt * 8 + tig * 2) * 2;
+      *reinterpret_cast<half2*>(Os + g * G::LDO + ob) = __floats2half2_rn(a0 * sigmH(a0) * b0, a1 * sigmH(a1) * b1);
+      *reinterpret_cast<half2*>(Os + (g + 8) * G::LDO + ob) = __floats2half2_rn(a2 * sigmH(a2) * b2, a3 * sigmH(a3) * b3);
+    }
+    {
+      __syncwarp();
+      const unsigned char* Os = sm + G::OUT + (size_t)warp * 16 * G::LDO;
+      const int rb = m0 + (wm * RM + r) * 16, cb0 = i0 + wn * (CP * 8);
+#pragma unroll
+      for (int k = 0; k < CP / 2; ++k) {
+        const int p = lane + k * 32, orow = p / CP, oc = (p % CP) * 16;
+        if (rb + orow < M)
+          *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(Y) + ((size_t)(rb + orow) * I + cb0) * 2 + oc) = *reinterpret_cast<const uint4*>(Os + orow * G::LDO + oc);
+      }
+      __syncwarp();
     }
   }
 }

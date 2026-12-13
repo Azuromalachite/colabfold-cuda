@@ -3956,3 +3956,15 @@ OpenDDE-v2, IntelliFold-2). The kernels in Mol-1's trunk, and their bounds a cal
 | 448 bf16 pair -> bf16 (264 calls) | 413 us | 411 us | 109 GOP = 176 us | 305 MB = 220 us | 1.9 |
 (The 192 form gains most: its rows are the smallest, so the stores were the largest share. The 448 form does not move.)
 af3 and ef2 gates pass, nothing re-recorded; sm_75 / sm_89 builds of both clean.
+
+### The same staged 16-byte stores in the diffusion's widening and the 16-bit SwiGLU kernel (A100, 2026-12-13): byte-identical
+
+- `upi8::upK` (the token transformer's s8 widening, every AF3-family model): a warp's 16-row tile of gated f16 through shared
+  memory (10 KB a block more; one block an SM as before) and 16-byte stores. 27.3 -> 23.5 us a call (131.1 -> 112.7 ms over
+  4,800 calls); against its bounds (12.0 us of arithmetic, table above) 2.3x -> 2.0x. AlphaFold 3 with ATP, protocol:
+  diffusion 1,035 / 1,037 -> 1,028 / 1,027 ms (-0.9%); Boltz-2 (the three-part form) 1,100 -> 1,098.
+- `glu80::upK` (the 16-bit widening: the `--no-fp8` column, and the default's below the INT8 forms' sizes): its tiles go
+  in the finished stages' memory after one barrier, so the block stays 80 KB and two an SM. Mol-1 `--no-fp8` trunk
+  4,547 / 4,567 -> 4,474 / 4,487 ms (-1.7%); Chai-1 and Protenix-2 `--no-fp8` level (2,616 -> 2,616 / 2,620; 2,752 -> 2,755 / 2,759).
+PDBs byte-identical old against new at a fixed seed with ATP on all of these. af3 and ef2 gates pass, nothing re-recorded;
+sm_75 / sm_89 builds clean.
