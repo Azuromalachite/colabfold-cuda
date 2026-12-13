@@ -4228,3 +4228,13 @@ a wave of 108 blocks at every size (216 blocks at 1,305 rows: two waves, the nin
 - 192 rows a block (RM 6): 29.9 (36 bytes spilled); nine warps of three row tiles: 50.8.
 - The live rows are 82 MMA row tiles against the 90 the nine blocks hold (9% idle), but a makespan of two blocks an SM
   does not shorten when a ninth of the blocks are light. Nothing to take.
+
+### From the opus agent's branch: every level's transformer conditioning batched before sampling - level here (2026-12-13, not taken)
+
+Their 56dde3c6 (the token transformer's two conditioning products for all 200 noise levels in one batch before the
+sampler, a step's kernels reading their slice at an offset; exact), applied over this branch without its environment
+switches and without the Hopper launch plumbing it sits beside, through dev/a100/fastbuild.sh. Same pLDDT (95.22 /
+95.19). Dev build against dev build, 261 tokens, two runs each: default column diffusion 840.3 / 840.7 -> 838.1 /
+840.9 ms; --no-fp8 913.0 / 915.0 -> 910.2 / 915.7. Their H100 had -5..-14 ms of 553; on this card the per-step
+conditioning products are not on the step's critical path. Their 5e44dd05 (the decoder's entry in f16) builds on it
+and on f16 forms this branch measured out (d3cc2102's class, two gate cases moved): not applied.
