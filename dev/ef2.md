@@ -1197,3 +1197,18 @@ already bound by instruction issue); the contraction on the INT8 cores (dev/af3.
 library at 256 channels at every length); `tri8` at other block counts (256 channels already runs four an SM). The
 sampler (202 ms) and the MSA side (~190 ms of the trunk) are as profiled on 2026-12-12; nothing new there.
 No ESMFold2 change landed this session.
+
+### The H100A agent's resident alignment and cached initial pair (782fbfa) on Ampere (A100, 2026-12-13): trunk -0.5 to -1%, byte-identical
+
+Borrowed by cherry-pick (source only; it merged clean) and its condition widened from the 114-SM Hopper card to Ampere cards
+(compute capability 8.x off the Hopper kernels) - nothing else changed. Each of the 21 passes reads its drawn rows from the
+alignment the bundle already put on the card (slot indices, token groups and one column mask uploaded: 1.16 MB a fold where
+21 draws were 67 MB), and the pair every pass starts from is kept as bf16 and copied, not rebuilt and rounded 20 times. Every
+draw still runs the whole encoder.
+ESMFold2.1, 5CAJ with its alignment, 21 passes: trunk 2,007 / 2,012 / 2,014 / 2,025 -> 1,984 / 1,996 / 1,998 / 2,002 ms (-0.9%),
+the encoder's first pass 18.6 -> 16.9 ms; the homodimer (522) at the default passes 1,340 -> 1,333 (-0.5%). PDBs byte-identical
+old against new (261 residues; 522 at seed 3). Both ef2 gate runs pass, nothing re-recorded; sm_75 / sm_89 build clean.
+Against bounds: what it removes is transfer and copy, not arithmetic - 66 MB over PCIe (~12 GB/s: 5.5 ms a fold) and 20
+rebuilds of a 261 x 261 x 256 f32 pair with its rounding (70 MB written + 35 MB read each: ~76 us at 1,387 GB/s, 1.5 ms a
+fold); the ~15 ms measured is more than both, the rest being the host's per-pass draw and its launches. The four pair kernels
+that are 88% of this trunk are untouched (table above: 1.0-2.2x of their bounds).

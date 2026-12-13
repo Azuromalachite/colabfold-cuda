@@ -818,21 +818,22 @@ __global__ void decayUpdateK(float* __restrict__ z, const float* __restrict__ y,
   if (z16Out) z16Out[t] = __float2bfloat16(v);
 }
 // Fused bf16->f32 + add(zInit) + LayerNorm(recycle/norm) for C == 256, a warp per row, the normed rows f16
+template <class Z>
 __global__ void __launch_bounds__(256, 4)
-recycleNormBf16K(const __nv_bfloat16* __restrict__ p16, const float* __restrict__ zInit,
+recycleNormBf16K(const __nv_bfloat16* __restrict__ p16, const Z* __restrict__ zInit,
                  half* __restrict__ out, size_t rows,
                  const float* __restrict__ scale, const float* __restrict__ offset) {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
   if (row >= rows) return;
   int lane = threadIdx.x & 31;
   const __nv_bfloat16* pr = p16 + row * 256;
-  const float* zr = zInit + row * 256;
+  const Z* zr = zInit + row * 256;
   float xv[8];
   float s = 0.f;
   #pragma unroll
   for (int k = 0; k < 8; ++k) {
     int c = k * 32 + lane;
-    float v = __bfloat162float(__ldg(pr + c)) + __ldg(zr + c);
+    float v = __bfloat162float(__ldg(pr + c)) + (float)__ldg(zr + c);
     xv[k] = v;
     s += v;
   }
@@ -992,7 +993,7 @@ static std::function<void(float*, int)> EF2_PASS_MSA;
 // deterministic: no random draw (grad/test_ef2trunk.cu's comparison against af3-any-model; a fold never sets it)
 inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops, bool check,
                          const float* lmZ = nullptr, uint64_t seed = 0, const float* lmHost = nullptr,
-                         bool deterministic = false) {
+                         bool deterministic = false, bool cachedMsa = false) {
   size_t P = (size_t)T * T;
   float* mask = scratch<float>("trunk.mask", P);
   fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);      // every token is real (the token mask is all ones)
@@ -1052,7 +1053,11 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
         // they were f32 rows on TF32 - an approximation at the trunk's own activation precision)
         if (p16Lm) {
           half* xnh = reinterpret_cast<half*>(xn);
-          recycleNormBf16K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
+          if (cachedMsa)
+            recycleNormBf16K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
+                lmBuf16 + r0 * C, reinterpret_cast<const __nv_bfloat16*>(zInitP) + r0 * C, xnh, r,
+                F("recycle/norm/scale"), F("recycle/norm/offset"));
+          else recycleNormBf16K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
               lmBuf16 + r0 * C, zInitP + r0 * C, xnh, r, F("recycle/norm/scale"), F("recycle/norm/offset"));
           gemmHPre(xnh, Fh("recycle/projection"), y, r, C, C);
         } else {
