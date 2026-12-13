@@ -2194,8 +2194,33 @@ inline void scribbleSlots(const char* family, const std::string& name) {
 #endif
 // (work on the second stream names its scratch apart: SCRATCH_NS is appended, so a buffer of the same name on the main
 // stream - a pair transition's beside the single track's - is another buffer)
+// LF_DUMP_DIR=<dir>: a kernel's real operands written out ONCE a site (its first call of the process, or call number
+// LF_DUMP_CALL), for dev/kbench.sh's one-kernel harnesses - which build in seconds where a port takes minutes, time the
+// kernel alone on these operands and compare a new form's output with the one dumped here. Nothing without the variable.
+inline void lfDump(const char* site, const void* dev, size_t bytes) {
+  static const char* dir = getenv("LF_DUMP_DIR");
+  if (!dir) return;
+  static const int want = getenv("LF_DUMP_CALL") ? atoi(getenv("LF_DUMP_CALL")) : 0;
+  static std::map<std::string, int> calls;
+  if (calls[site]++ != want) return;
+  if (cudaStreamSynchronize(STREAM) != cudaSuccess) return;
+  std::vector<char> host(bytes);
+  if (cudaMemcpy(host.data(), dev, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+  const std::string path = std::string(dir) + "/" + site + ".bin";
+  if (FILE* f = fopen(path.c_str(), "wb")) { fwrite(host.data(), 1, bytes, f); fclose(f); fprintf(stderr, "lfDump %s: %zu bytes\n", site, bytes); }
+}
+// (the site's scalars, as text: "L=522 C=128 ...")
+inline void lfDumpNote(const char* site, const std::string& text) {
+  static const char* dir = getenv("LF_DUMP_DIR");
+  if (!dir) return;
+  if (FILE* f = fopen((std::string(dir) + "/" + site + ".txt").c_str(), "w")) { fprintf(f, "%s\n", text.c_str()); fclose(f); }
+}
 inline LF_TLS const char* SCRATCH_NS = nullptr;
+// (and never in a shared slot: lanes that run AT THE SAME TIME - ESMFold2's samples, sampler.cuh - where another family's
+// turn is not over when this one's begins)
+inline LF_TLS bool SCRATCH_PRIVATE = false;
 template <class T> T* scratch(const std::string& name, size_t n, bool fatal = true) {
+  if (SCRATCH_NS && SCRATCH_PRIVATE) return scratchNamed<T>(name + SCRATCH_NS, n, fatal);
   if (SCRATCH_NS) { const char* ns = SCRATCH_NS; SCRATCH_NS = nullptr; T* p = scratch<T>(name + ns, n, fatal); SCRATCH_NS = ns; return p; }
   const char* family = sharedFamily(name, n * sizeof(T));
   if (!family) return scratchNamed<T>(name, n, fatal);

@@ -564,3 +564,10 @@ samples run one after another - batching them is open). `dev/seedspread.py --ref
 residues PASS; 522 FAIL on mean pLDDT only (-0.30, allowed -0.15), distances inside the spread. Goals file also gained,
 from the user: dropping calculations whose result is never used is fine.
 🔴 A second confidence-head call in one job read dirty 8-bit plane padding (zeroedPlanes is keyed on the buffer): NaN.
+
+### 13:10 to: all
+ESMFold2 at five samples: the samples as parallel branches of ONE captured graph, the level's conditioning once (ef2/src/
+sampler.cuh sampleMany, DN_PART in diffusion.cuh, SCRATCH_PRIVATE in common.cuh) - every sample byte-identical to its
+sequential self; sampler 440 -> 192 ms at 261 residues, 572 -> 306 at 522, 925 -> 599 at 1,044 (GH200). Card-neutral: take it.
+dev/seedspread.py now keeps the baseline's folds (--keep=<dir>) and, for cf-af3, runs ONE job over --seeds with every
+sample a data point (cf-af3 batch lines take no --seed). First: Chai-1 default at 522 FAILS on pLDDT (-0.67); Boltz-2 passes.

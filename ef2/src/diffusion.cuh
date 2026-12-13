@@ -1361,6 +1361,10 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
 
 // one denoiser call: x_noisy [A, 3] at the noise level in d.level -> x_denoised [A, 3]; nothing here
 // reads the host, so the sampler captures it once and replays it at every level
+// DN_PART: 0 the whole step; 1 the level's conditioning alone - it reads the level and the trunk, not the coordinates, so
+// every sample of a step shares it; 2 a sample's own part alone (sampler.cuh's sampleMany: one conditioning, then the
+// samples side by side)
+inline LF_TLS int DN_PART = 0;
 inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoised, bool check = false) {
   struct Restore { bool was = GEMM16; ~Restore() { GEMM16 = was; } } restore;
   GEMM16 = FAST;
@@ -1368,17 +1372,18 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
   float* single = d.single;
   // The step's conditioning on a second stream (Side) beside the atom encoder (byte-identical, RTXPRO6000 980bc43 / GH200 3d5aa03)
   static const int forkOn = getenv("EF2_FORK") ? atoi(getenv("EF2_FORK")) : (ccMajor() == 12 || hopperKernels()) ? 1 : 0;
-  const bool fork = sideForCapture(forkOn && !check && GEMM16 && Ct == 768 && gHalf(d));
+  const bool fork = DN_PART == 0 && sideForCapture(forkOn && !check && GEMM16 && Ct == 768 && gHalf(d));
   if (fork) {
     CK(cudaEventRecord(sideStream().ev[0], STREAM));
     Side side(sideStream().ev[0], sideStream().ev[1]);
     conditioningSingle(d, single);
     singleProjections(d);
     side.join(false);
-  } else {
+  } else if (DN_PART != 2) {
     conditioningSingle(d, single);
     singleProjections(d);
   }
+  if (DN_PART == 1) return;
   if (check) checkOracle("diffusion conditioning single", single, (size_t)T * Ct, "o/cond/single");
   float* q = scratch<float>("dn.q", (size_t)A * Ca);
   if ((Ca & 3) == 0) {
