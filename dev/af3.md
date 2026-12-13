@@ -4003,3 +4003,27 @@ Protenix-2 2,372 -> 2,321 (-2.2%), OpenBind-0 1,062 -> 1,050, RoseTTAFold3 1,093
 IntelliFold-2 5,613 -> 5,575; Boltz-2, OpenDDE and OpenDDE-v2 level. PDBs byte-identical on all ten. The work removed had no
 bound to be measured against: its bound is zero. af3 gate passes, nothing re-recorded; sm_75 / sm_89 clean. (455ab5b's
 Chai-1 deferral is Hopper's `mpwa90` and is not taken here.)
+
+### The triangle contraction on the INT8 cores, four more rounds in harnesses (A100, 2026-12-13): wins only to ~300 tokens; parked
+
+Chosen from the scorecard against 28175e1 (AlphaFold 3 1.13x at 261 tokens, 1.07x at 522 and 783: the contraction is 10% of
+the fold at 783 and the library's batched bf16 GEMM is 4.2x / 2.0x / 1.6x of its arithmetic at 264 / 528 / 784). Harness
+loop: 11-17 s a compile (dev/probes/a100-int8-contraction-{resident,streamed}.cu, a100-int8-mma-rate.cu).
+- the INT8 pipe itself: 600 TOP/s from 8 warps an SM with 12 accumulators a warp (1.47 ns an m16n8k32 an SM); a warp count
+  that is not a multiple of 4 loses 15% (17 warps: 511). The products are never what binds below.
+- round 3, A resident (a block a (channel, 16 W rows), the 96-row B tile staged a pass): staging alone 30.7 -> 10.8 us at
+  261 tokens x 108 channels, 176 -> 89 us at 512 x 128. Whole kernel without its stores, 256 tokens x 108 channels, 16
+  warps: 30.6 us = staging 10 + int->float and scales 9 + products 9 + ldmatrix 3; the library is ~56 us for that work.
+  4-byte output stores add 31 us (staged 16-byte ones not yet written). 512 x 128: 251 us without stores against the
+  library's ~182 - A no longer fits beside B (176 rows at most), one block an SM, 11 warps.
+- round 4, k streamed 64 bytes a stage, 256 x 192 or 128 x 384 tiles of 32 warps: staging alone 1,054 us at 783 x 128
+  (its bytes: 780 MB, 339 us at 2.3 TB/s) - fourteen dependent stage waits a block, each a global load's latency; 128 x 192
+  tiles 905 us. The library is 670 us. Bound for any resident tile at K = 784: (TI + TJ) K <= 164 KB gives 0.019 bytes a
+  product, 513 us of staging - already no better than the library's f16.
+- accuracy, emulated in the fold (operands rounded to 127 levels of a (channel, row, ~261-k tile) maximum before the
+  existing bf16 product; temporary, reverted): seed-spread, 8 seeds, structures inside the baseline's spread at all three -
+  AlphaFold 3 261 tokens pLDDT -0.04, 783 tokens -0.21, Protenix-2 522 tokens -0.11.
+So: an s8 contraction would pay at 200-300 tokens (ESMFold2.1's 256 channels: ~123 -> ~75 us a call, ~5% of its trunk) and
+needs the triangle input to write s8 planes with a scale a (row, k tile); at 500+ tokens every layout tried is bound by
+shared memory an SM against the tile's perimeter x K. Parked for the ESMFold2 five-sample objective; pick it up from the
+resident harness for the short range.
