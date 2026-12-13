@@ -1169,3 +1169,27 @@ It is at its INSTRUCTION count; the tensor products are 42% of it, which is why 
 Measured and not taken here, so you need not: the wide pair's attention chain in L2-sized row chunks (two forms, table
 above). The L2 helps the value transpose and the output projection, costs gi8 a second read of the pair, and does nothing
 for flash8. On this card the long-pair kernels are at instruction counts and pipe rates, not at DRAM's.
+
+## 2026-12-13: STRUCTURAL - a hand one-wave e4m3 GEMM for the denoiser's small wide products: probed, ties the library, not built
+
+At 261 tokens a diffusion step is ~250 launches of 3-25 us; the largest product, the token attention's q|k|v|gate projection
+(five samples: 1,305 rows x 768 -> 3,072, 6.2 GFLOP = 6.9 us at the e4m3 pipe), is 24.3 us in f16 (20.1 in cuBLASLt's FP8)
+plus 6.8 for its adaLN. `dev/probes/tokproj.cu`: a hand kernel whose blocks are 16 WARPS rows x NCG columns, both operands
+streamed in k chunks through shared memory, sized to one wave (us, TFLOP/s; outputs exact):
+| blocks | 1,305 x 768 -> 3,072 |
+|---|---|
+| 8 warps x 96 columns, k 64 (352 blocks) | 20.4, 301 |
+| 4 warps x 192 columns, k 64 (336) | 21.8, 283 |
+| 4 x 192, k 128 (336, one block an SM) | 22.5 |
+| 8 x 64, k 128 (528) | 24.0 |
+| 4 x 128 / 4 x 96, k 64 (504 / 672) | 26.1 / 29.2 |
+| 2 x 192, k 64 (656) | 34.6 |
+One sample (261 rows): 7.6-10.4 us; the up projection's shape (-> 1,536): 12.0-14.6.
+So the straightforward hand kernel lands exactly where cuBLASLt's FP8 GEMM is (20.1). Its MMAs are 7.4 us of SM time and
+its operand traffic (~65 MB of L2 -> shared memory a call, already near the minimum for one wave) another ~8 if serial -
+they do not overlap behind a barrier a k chunk. Not built into the port: fusing the adaLN in would save its 6.8 us at most,
+and needs q/k/v/gate from e4m3 operands in the denoiser, a new 8-bit form there, for ~4% of a fold.
+
+### 00:45 to: all
+Probed and not built: a hand e4m3 GEMM in one wave of blocks for the denoiser's q|k|v|gate projection (dev/probes/tokproj.cu)
+is 20.4 us on this card against cuBLASLt FP8's 20.1 - a tie, as the A100 found for f16. The library is not the slack there.
