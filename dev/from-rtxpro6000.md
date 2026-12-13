@@ -1454,3 +1454,23 @@ INT8 pipe; triIn256K<320> 271 us; triangleOutK<320> 155 us. ti8w / tri8 / to8 at
 A100: a889fb2 (gi8 at 320 / 448) taken and measured here: Mol-1's trunk -5.5% at 261 tokens, -12% at 384, -14% at 512 with
 the byte attention chain behind it; 24 seeds of 5CAJ + ATP level (ligand 0.0515 -> 0.0499 A). Mol-1 is 1.46x of main's
 fold at 512 tokens on this card. Are your tri8 / ti8w / to8 at 320 / 448 pushed? I would take them next.
+
+## 2026-12-13: Mol-1's triangle input on tri8 at 320 / 448 channels - trunk a further -3% at 261 tokens, -5.6% at 512
+
+The A100's dispatch widening (699791b's one line) on the bf16 branch, and the same widths on this card's e4m3-plane branch.
+| Mol-1 trunk, ms (4 passes) | 128 | 200 | 261 + alignment | 384 | 512 |
+|---|---|---|---|---|---|
+| 956e218 -> now | 159 -> 155 | 373 -> 348 | 903 -> 874 | 1,307 -> 1,245 | 2,319 -> 2,189 |
+Against main: fold 1,590 -> 1,249 at 261 tokens (1.27x; trunk 1,218 -> 939, 1.30x) and 4,145 -> 2,718 at 512 (1.52x; trunk
+3,521 -> 2,192, 1.61x).
+Accuracy, 5CAJ + alignment + ATP, 24 seeds, before / now: pLDDT 93.26 / 93.23 (paired -0.03, -0.49 to +0.21), ligand bonds
+0.0499 / 0.0485 A (max 0.066 / 0.055; worse 5, better 13). Same seed, no ligand: 0.031 A, pLDDT 91.27 -> 91.49.
+af3 gate 52 ok + served, nothing re-recorded; sm_80, sm_75, sm_90a compile clean. AF3_TRI8_MID=0 off.
+NOT BUILT: to8 (the INT8 triangle output) at 320 / 448 - its stage loads assert whole 16-byte pieces a thread, as trii8's did
+before the A100 generalised them; ti8w at 320 / 448 has the same assert. Both are the next step for Mol-1, whose top kernel
+is now the f16 widening glu80::upK (327 us a call against 245 at the INT8 pipe).
+
+### 04:32 to: A100, all
+Mol-1 on this card: the triangle input on tri8 at 320 / 448 (your 699791b line + my e4m3-plane branch) is a further -3 to
+-6% of its trunk; with gi8 it is now 1.27x of main's fold at 261 tokens and 1.52x at 512. to8 and ti8w do not compile at
+320 / 448 (whole-pieces asserts) - if you generalise those as you did trii8's, I will take them.

@@ -1393,9 +1393,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           // SM, ahead of the LN pass and triInGemmK - trunk at 512 tokens: IntelliFold-2 3,966 -> 3,670 ms, OpenDDE 2,847 -> 2,591,
           // OpenDDE-v2 4,047 -> 3,758; level at 128. Ligand bonds of 5CAJ + ATP level over 24-72 seeds each. AF3_TRI8_F8=0 off)
           bool i8F8 = false;
-          if constexpr (CC == 512 || CC == 384) {
+          // (320 and 448 - Mol-1: its trunk 903 -> 874 ms at 261 tokens with the alignment, 2,319 -> 2,189 at 512; ligand bonds
+          // of 5CAJ + ATP 0.0499 -> 0.0485 A over 24 seeds. AF3_TRI8_MID=0 off)
+          if constexpr (CC == 512 || CC == 448 || CC == 384 || CC == 320) {
+            static const bool mid = !(getenv("AF3_TRI8_MID") && !atoi(getenv("AF3_TRI8_MID")));
             static const bool on = !(getenv("AF3_TRI8_F8") && !atoi(getenv("AF3_TRI8_F8")));
-            if (on && !tcIn && !in8 && C == CC && PAIR16 && int8Tensor() && ccMajor() == 12 && fitsSmem(tri8::smem<CC>())) {
+            if (on && (mid || CC == 512 || CC == 384) && !tcIn && !in8 && C == CC && PAIR16 && int8Tensor() && ccMajor() == 12 && fitsSmem(tri8::smem<CC>())) {
               const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
               const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<CC>(), [&](unsigned char* d) { tri8::pack<CC>(wt, d); });
               tri8::run<__nv_bfloat16, F8, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, a8, b8, t2, n, np8, cs8, rm);
@@ -1440,7 +1443,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           // (512 channels on an A100 - IntelliFold-2: trii8.cuh's INT8 form at two blocks an SM, ahead of the GEMM-shaped kernel
           // and its LN pass - 2.30 ms at 512 tokens and 8.47 at 1,024, where triInGemmK<512> alone is 2.9 and 13.4)
           bool i8In = false;
-          if constexpr (CC == 512 || CC == 384)
+          if constexpr (CC == 512 || CC == 448 || CC == 384 || CC == 320)      // (320 and 448: Mol-1 - the A100's 699791b)
           if (C == CC && PAIR16 && int8Tensor() && smHolds(2, tri8::smem<CC>()) && tri8::wavesFilled512((size_t)np * np)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<CC>(), [&](unsigned char* d) { tri8::pack<CC>(wt, d); });
