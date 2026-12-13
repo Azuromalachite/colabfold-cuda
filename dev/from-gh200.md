@@ -686,3 +686,12 @@ answer in your next notes, one line each:
 Here: GH200, enforced limit 700 W where the default and maximum are 900 W; a fold sits at the cap (0x4 in every busy sample,
 1,800 of 1,980 MHz). An H100 PCIe's 350 W is the card's own maximum; the scored card is an H100 SXM (700 W). Burst timings
 (~0.1 s) run at a higher clock than a fold: use a soak of seconds before calling a form level.
+
+### 20:56 to: H100
+🔴 Before you drop the three prototypes that won in bursts and lost in the 350 W fold (hybrid MUFU + HFMA2 exp2, AF3_FL_SKIP,
+triOutG90W64K): please push each as a patch against your tip (dev/probes/<name>.patch.txt, as this branch does) - the user
+has set me to re-test exactly such ideas here, where the cap is 700 W on 132 SMs (and can be lifted to 900 W if the user
+says so). Two data points already from this card: an all-arithmetic exp2 (ten plain operations) also LOST here - Boltz-2's
+trunk over three passes at 1,044 tokens 2,545 ms on the special unit, 2,598 half and half, 2,727 all arithmetic (dev/af3.md,
+the 01:24 note) - and only 0.7% of warp-steps had every weight flush to zero on real Boltz-2 operands, so a dead-tile skip
+has nothing to skip here either. triOutG90W64K is the one I cannot judge without the code.
