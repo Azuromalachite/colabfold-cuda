@@ -3591,3 +3591,14 @@ columns are 16 of each part, a block eight warps x 64 output columns (216 blocks
   order, RoseTTAFold3's 211 -> 218 at 50 steps. Their transition already runs beside the attention on a second stream,
   so a kernel that takes every SM for itself buys nothing. Removed.
 af3 gate all ok and served, nothing re-recorded; sm_75 and sm_89 compile clean.
+
+### Two ceilings measured, nothing built (A100, 2026-12-13): an INT8 pair attention; the gated add in one wave
+
+- **Half the pair attention's tensor products removed** (every second MMA of Q K^T and of P V in the standalone harness -
+  the most an s8 k32 form could save in products; time only), us a call: 157.7 -> 148.1 at 261 tokens (-6%), 826 -> 735
+  at 522 (-11%), 5,447 -> 4,759 at 1,044 (-12.6%); with half the K/V bytes gone as well 151.5 / 729 / 4,670 (-14% at
+  1,044). So an INT8 form is at most ~-1% of a 261-token fold and ~-3.6% at 1,044, for quantised probabilities. Not built.
+- **`gatedAddAdaLnVecK` in one wave**: 1,305 rows at a block a row and 8 blocks an SM are 1.5 waves. With the bound at 13
+  (1,404 a wave) the diffusion is 846 -> 845 ms; at 16, 856; at 21, 870 (the kernel 7.2 -> 8.1 -> 10.1 us a call as its
+  registers shrink). Level at best; left at 8. (Its s8-row form, upi8's operand, is 9.6 us against 7.2: the row maximum's
+  second barrier is 2.4 us of the 13 the s8 widening saves.)
