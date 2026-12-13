@@ -3925,3 +3925,17 @@ pair stack's `flashGrid2R` (two rows a block, f16 accumulators) instantiated at 
 (162.6 ms against 111.3 over 4,800 calls) with either accumulator form, and the fold wrong (pLDDT 94.96 -> 83.6 / 81.1) -
 the kernel's staging assumes 32-wide heads. Five samples x 16 heads x 5 query tiles is 400 blocks at four an SM, one wave
 already; not pursued. Source reverted.
+
+### AlphaFold 3 at 783 tokens: where the fold is, and the diffusion attention's staged bound (A100, 2026-12-13)
+
+Homotrimer of 5CAJ with alignments, protocol: fold 10,858 ms (trunk 7,948, diffusion 2,473). Top kernels: the triangle
+attention `flashGrid2R<32>` 2,617 ms (24%: 1,105 us a call against 246 GFLOP = 840 us at 293 TFLOP/s - 1.3x), `gridInK<128>`
+862, `fusedTransitionK<128>` 801 (1,401 us a call against 242 GFLOP = 825 us: 1.7x), `triIn256K<128>` 774,
+`triangleOutK<128>` 646, the diffusion's `flashGridHalf<48, 4>` 587. The 8-bit forms of the 128-channel pair kernels were
+measured on 2026-12-11 (tri8 1.01-1.05x; ti8f 0.596 against 0.66 ms at relRMS 8.7e-2) and not built.
+`flashGridHalf<48, 4>`: 122 us a call here against 9.4 GFLOP = 32 us and 50 MB once = 36 us - 3.4x, where 261 tokens is
+2.6x. Its third bound explains it: 1,040 blocks (13 query tiles x 16 heads x 5 samples) each stage every key tile's K and V
+(9.2 KB) and bias (6 KB) - 268 MB a call, 117 us at the card's ~2.3 TB/s of staging. 163 MB of that is K and V staged again
+by each of 13 query tiles; 98 MB is the pair bias staged once a SAMPLE though the five share it. A block holding one query
+tile of several samples would stage the bias once (the pair stack's two-row kernel is that shape, and is not valid at 48-wide
+heads - above); worth at most ~30% of this kernel, 1.6% of the fold at 783 tokens and less at 261. Not built.
