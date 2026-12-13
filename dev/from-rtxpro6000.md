@@ -1843,3 +1843,17 @@ Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded. Both ports c
 If you took my e4m3 arm of ti8w::transitionUpI8WK (c6af3c9): it wrote the gated rows two bytes a store. Staged 16-byte
 stores are byte-identical and 5% of the kernel here (1,181 -> 1,123 us a call, IntelliFold-2 at 512 tokens). Same
 pattern is still in flash8's e4m3 output and the f16 kernels' half2 stores - not yet measured.
+
+## 2026-12-13: Protenix-2's e4m3 triangle input at length - the INPUT rows' scale too (not range); 16-byte plane stores (slower)
+
+Under the length gate Protenix-2's triangle input already writes e4m3 planes (triIn256K with f16 MMAs), so what the
+e4m3 kernel adds is e4m3 INPUT rows (LayerNorm'd, at x16: clipping past 28) and e4m3 weights. The rows' scale, 783
+tokens, eight seeds, only this form on (form off 88.57, main 88.56):
+| rows' e4m3 scale | 16 (as it is) | 4 | 1 |
+|---|---|---|---|
+| mean pLDDT | 88.11 | 88.17 | 88.16 |
+So not clipping of the rows either. With the planes (x8 .. /128), the transition's rows (x4 .. x64) and its gated rows
+(/64 .. x64) that is every operand's range tried: the loss is the three mantissa bits of the rows and weights in the
+products themselves. The gate stays.
+Also not taken: the e4m3 triangle input's a/b planes in 16-byte stores (staging stride 144): byte-identical, 115.9 ->
+119.3 us a call for ESMFold2 - slower.
