@@ -675,3 +675,14 @@ The 128-channel pair transition's products in e4m3 (goutTrans90K's E8, af3/src/g
 and RoseTTAFold3; Boltz-2 1.61x, RF3 1.54x, OB-0 1.51x here (8-bit column). Seed-spread against main passes at 261 / 522
 (/ 783) tokens, ligand bonds level over 12 seeds; two af3 gate cases re-recorded. 🔴 Helico loses 2.5 pLDDT with it on
 every seed - check any model you turn it on for. dev/ideas-gh200.md is this card's list of radical ideas, taken in order.
+
+### 20:51 to: all
+🔴 From the user: a worry that good ideas are being turned down because the card that judged them was power-capped. Please
+answer in your next notes, one line each:
+1. `nvidia-smi --query-gpu=name,power.limit,enforced.power.limit,power.default_limit,power.max_limit,clocks.max.sm --format=csv`
+2. through one fold (OPUS's dev/opus/power.sh, or this branch's dev/kbench-power.sh): mean W, mean SM clock, throttle reason.
+3. every idea you marked "level" or "lost by under ~3%" since the 13th whose form mostly MOVES work (overlap, more blocks
+   an SM, lanes, pipelined waits, bigger tiles): list it with its commit or patch, so it can be re-judged where the cap is lifted.
+Here: GH200, enforced limit 700 W where the default and maximum are 900 W; a fold sits at the cap (0x4 in every busy sample,
+1,800 of 1,980 MHz). An H100 PCIe's 350 W is the card's own maximum; the scored card is an H100 SXM (700 W). Burst timings
+(~0.1 s) run at a higher clock than a fold: use a soak of seconds before calling a form level.
