@@ -1172,3 +1172,28 @@ the 256 x 256 main block alone is 103 / 111: a third of the call is the 8 edge r
 cuBLAS cost more than they save (209 / 194 in all; the same at 272, 392, 520, 528 and at 128 planes). A hand strip
 kernel cannot win either: a row strip needs every row of b and a column strip every row of a - 2 x 36 MB read again,
 52 us at 1,387 GB/s, against the 44-50 us the tiles waste. Not built.
+
+### ESMFold2.1's trunk kernels against three bounds, as it stands (A100, 2026-12-13)
+
+5CAJ with its alignment, 21 passes, `--model=ef2.1`: trunk 2,007 ms, of which the four pair kernels are 1,765 (88%).
+Bounds a call at 68,121 pair rows and 256 channels (a bf16 plane 35.7 MB): arithmetic at the card's peak (s8 620 TOP/s,
+f16 293 TFLOP/s - re-measured today at 292 on a 65,536 x 4,096 x 4,096 GEMM), bytes moved once at 1,387 GB/s, and - new
+here, from dev/af3.md's INT8 down-GEMM probe - the bytes a call STAGES into shared memory at ~2.3 TB/s over the card.
+
+| kernel | calls | measured | arithmetic | bytes once | staged | x of the largest |
+|---|---:|---:|---:|---:|---:|---:|
+| `ti8f::transitionI8K` | 1,174 | 493 us | 237 | 71 MB = 51 | 1.13 GB = 491 | 1.0 (2.1 of arithmetic) |
+| `tri8::triInI8K<256>` | 2,348 | 223 | 44.6 GOP = 72 | 143 MB = 103 | 188 MB = 82 | 2.2 |
+| `to8::triOutI8K<256>` | 2,348 | 159 | 8.9 GOP = 14 | 143 MB = 103 | 35 MB = 15 | 1.55 |
+| the contraction (library bf16, two calls a triangle pair) | 2,348 | 123 | 9.4 GFLOP = 32 | 107 MB = 77 | - | 1.6 |
+
+At the larger of the first two bounds a call the four are 951 ms against 1,765 measured (1.86x); the trunk would be
+~1,190 ms, 1.69x of now. With the staged term the transition has nothing left (it re-stages 1.06 MB of weights for
+every 64-row block, and its larger-block forms lost to registers and occupancy - "The transition, by parts" above), and
+the four are 1,249 ms at their bounds: 1.41x, a trunk of ~1,490 ms.
+What was looked at this session for ESMFold2 and not built: the transition's second product in s8 (halves its W2 bytes
+and MMAs, but a scale a (row, 32 columns) needs 128 conversions and multiply-adds a thread a step in a loop that is
+already bound by instruction issue); the contraction on the INT8 cores (dev/af3.md, "Two structural ideas": behind the
+library at 256 channels at every length); `tri8` at other block counts (256 channels already runs four an SM). The
+sampler (202 ms) and the MSA side (~190 ms of the trunk) are as profiled on 2026-12-12; nothing new there.
+No ESMFold2 change landed this session.
