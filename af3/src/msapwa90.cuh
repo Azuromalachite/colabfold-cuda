@@ -259,7 +259,7 @@ __global__ void msaWeights8K(const float* __restrict__ flat, const float* __rest
 // Kernel 1: msaVg8K<CM, FROM_LN, HAS_MASK>
 // Persistent 2-WG CTA; W_v and W_g stay resident in SMEM.
 // Writes v8 [8][S*32][n_pad] e4m3 (masked by msaMask when HAS_MASK) + sig8 [8][S][n][32] uint8.
-template <int CM, bool FROM_LN, bool HAS_MASK>
+template <int CM, bool FROM_LN, bool HAS_MASK, bool CHAI_LN = false>
 __global__ void __launch_bounds__(256, CM == 64 ? 2 : 1)
 msaVg8K(const float* __restrict__ msa, const half* __restrict__ lnIn,
         const float* __restrict__ gamma, const float* __restrict__ beta,
@@ -328,6 +328,44 @@ msaVg8K(const float* __restrict__ msa, const half* __restrict__ lnIn,
 #pragma unroll
           for (int q = 0; q < 4; ++q)
             *reinterpret_cast<uint4*>(xDst + sw128(lnRow, lnHalf * 4 + q)) = z;
+        }
+      }
+    } else if constexpr (CHAI_LN) {
+      static_assert(CM == 64 && HAS_MASK);
+      constexpr int LANES = 8;
+      // Preserve layerNormK<...,64>'s xor tree, including the per-lane sum of squares.
+      constexpr int N = 64 / LANES;
+      const int col = lane % LANES;
+#pragma unroll
+      for (int i = 0; i < LANES/2; ++i) {
+        const int row = wiw * 16 + i * (32 / LANES) + lane / LANES;
+        const bool valid = j0 + row < n;
+        float v[N], sum[N/2], ss[N/2];
+#pragma unroll
+        for (int k = 0; k < N; ++k)
+          v[k] = valid ? msa[((size_t)s * n + j0 + row) * 64 + col + k * LANES] : 0.f;
+#pragma unroll
+        for (int k = 0; k < N/2; ++k) {
+          sum[k] = v[k] + v[k + N/2];
+          ss[k] = fmaf(v[k + N/2], v[k + N/2], v[k] * v[k]);
+        }
+#pragma unroll
+        for (int d = N/4; d; d >>= 1) {
+#pragma unroll
+          for (int k = 0; k < d; ++k) { sum[k] += sum[k+d]; ss[k] += ss[k+d]; }
+        }
+#pragma unroll
+        for (int d = LANES/2; d; d >>= 1) {
+          sum[0] += __shfl_xor_sync(~0u, sum[0], d);
+          ss[0] += __shfl_xor_sync(~0u, ss[0], d);
+        }
+        const float mean = sum[0] / 64;
+        const float inv = rsqrtf(ss[0] / 64 - mean * mean + 1e-5f);
+#pragma unroll
+        for (int k = 0; k < N; ++k) {
+          const int c = col + k * LANES;
+          const float x = fmaf((v[k] - mean) * inv, sG[c], sB[c]);
+          *reinterpret_cast<half*>(myX + sw128(row, c >> 3) + 2 * (c & 7)) = __float2half_rn(valid ? x : 0.f);
         }
       }
     } else {
@@ -874,9 +912,10 @@ inline void makeMap2D128(CUtensorMap* m, void* ptr, int rows, int cols, int boxR
   if (r != CUDA_SUCCESS) { fprintf(stderr, "mpwa90: cuTensorMapEncodeTiled err %d\n", (int)r); lfExit(1); }
 }
 
+template <class Transition>
 inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMask,
                 const float* flat, const float* keyMask, bool headMajor,
-                int S, int n, int Cm, int Sc, const std::string& pre) {
+                int S, int n, int Cm, int Sc, const std::string& pre, bool defer, Transition transition) {
   const int heads = 8, D = 32, Wd = 256;
   const int n_pad = (n + 31) & ~31;
   const float* Wv = W(pre + ".vProjection");
@@ -916,6 +955,7 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
   const int smemOut64 = 16384 + 32768, smemOut128 = 32768 + 32768;
   const int smemStream = 2 * (128 * 128 + 128 * 128) + 64;
   if (!attrSet) {
+    CK(cudaFuncSetAttribute(msaVg8K<64, false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg64));
     CK(cudaFuncSetAttribute(msaVg8K<64, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg64));
     CK(cudaFuncSetAttribute(msaVg8K<64, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg64));
     CK(cudaFuncSetAttribute(msaVg8K<64, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg64));
@@ -946,7 +986,12 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
     const bool fromLn = (lnC != nullptr);
 
     if (Cm == 64) {
-      if (!fromLn && !chaiMask) msaVg8K<64, false, false><<<gridVg, 256, smemVg64, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad);
+      if (defer) {
+        msaVg8K<64, false, true, true><<<gridVg, 256, smemVg64, STREAM>>>(msaC, nullptr, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad);
+        // All reads of the original MSA are complete. Apply the transition
+        // before the attention residual so both additions retain their order.
+        transition();
+      } else if (!fromLn && !chaiMask) msaVg8K<64, false, false><<<gridVg, 256, smemVg64, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad);
       else if (!fromLn && chaiMask) msaVg8K<64, false, true><<<gridVg, 256, smemVg64, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad);
       else if (fromLn && !chaiMask) msaVg8K<64, true, false><<<gridVg, 256, smemVg64, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad);
       else                          msaVg8K<64, true, true><<<gridVg, 256, smemVg64, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad);

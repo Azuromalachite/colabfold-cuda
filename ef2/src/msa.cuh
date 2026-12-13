@@ -7,10 +7,8 @@
 //                                                  each row's values, gated; m += SwiGLU transition(m)
 //               pair += tri out, tri in, pair transition      (the trunk's pair-only block)
 //
-// Its input pair is z_init and its answer REPLACES the injection every pass (msa_encoder_overwrite) - and
-// since neither the alignment nor z_init changes between passes (the subsample and the column mask are drawn
-// once a fold here, where biohub draws the column mask once a fold and the subsample every pass), it runs ONCE
-// a fold, in place over z_init. Layout [row][token][channel] (af3's), which no einsum here minds.
+// Each pass with a fresh draw encodes over z_init. The column mask is shared by
+// the fold. Layout [row][token][channel].
 #pragma once
 #include "trunk.cuh"
 #include "opm90.cuh"
@@ -34,18 +32,25 @@ __global__ void msaEmbedEf2K(const int* rows, const float* del, const float* mas
   m[t] = v + fromInputs[(size_t)token * C + c];
 }
 // Vectorized 4-channel/thread MSA embed writing bf16 directly (C % 4 == 0; skips atanf/e34 when d == 0)
+template <bool INDIRECT = false>
 __global__ void msaEmbedEf2Bf16V(const int* __restrict__ rows, const float* __restrict__ del, const float* __restrict__ mask,
                                  const float* __restrict__ E, const float* __restrict__ fromInputs,
-                                 __nv_bfloat16* __restrict__ m, size_t count, int T, int C) {
+                                 __nv_bfloat16* __restrict__ m, size_t count, int T, int C,
+                                 const int* chain = nullptr, const int* source = nullptr, int S = 0) {
   const unsigned C4 = (unsigned)C >> 2;
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= count * C4) return;
   const unsigned c4 = (unsigned)(t % C4);
   const size_t row = t / C4;
   const int token = (int)(row % T);
-  const float d = __ldg(del + row);
+  size_t src = row;
+  if constexpr (INDIRECT) {
+    const int slot = (int)(row / T);
+    src = (size_t)source[chain[token] * S + slot] * T + token;
+  }
+  const float d = __ldg(del + src);
   float4 v = __ldg(mask + row) > 0.f
-      ? __ldg(reinterpret_cast<const float4*>(E) + (size_t)__ldg(rows + row) * C4 + c4)
+      ? __ldg(reinterpret_cast<const float4*>(E) + (size_t)__ldg(rows + src) * C4 + c4)
       : make_float4(0.f, 0.f, 0.f, 0.f);
   if (d > 0.f) {
     const float4 e33 = __ldg(reinterpret_cast<const float4*>(E) + (size_t)33 * C4 + c4);
@@ -849,7 +854,13 @@ inline bool msaDrawFlag(const char* f) {
 inline uint64_t msaPassSeed(uint64_t seed, int pass) { return seed ^ 0x4d5341ull ^ ((uint64_t)pass * 0x9e3779b97f4a7c15ull); }
 // the pass's rows of the alignment as the encoder reads them: the row draw, the slot fill and the column mask
 struct MsaDraw { int S; std::vector<int> rows; std::vector<float> del, mask; };
-inline MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass) {
+// Source indices, in sorted chain order. A slot can come from different
+// rows on different chains. Native draws use a single group of columns.
+struct MsaSelection {
+  std::map<int, std::vector<int>> cols;
+  std::vector<int> source;
+};
+inline MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass, MsaSelection* plan = nullptr) {
   const int depth = (int)M.meta("meta/msa_depth");
   const int maxDepth = (int)M.meta("meta/msaMaxDepth");
   const float rate = deterministic ? 0.f : (float)M.meta("meta/msaColumnMaskRate");
@@ -864,8 +875,13 @@ inline MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass) {
   }
   const int S = (int)keep.size();
   const int* rowsH = M.i("msa/rows"); const float* delH = M.f("msa/deletion");
-  std::vector<int> rows((size_t)S * T); std::vector<float> del((size_t)S * T), mask((size_t)S * T, 1.f);
-  for (int s = 0; s < S; ++s)
+  const size_t count = plan ? 0 : (size_t)S * T;
+  std::vector<int> rows(count);
+  std::vector<float> del(count), mask(plan && pass ? 0 : (size_t)S * T, 1.f);
+  if (plan) {
+    for (size_t c = 0; c < plan->cols.size(); ++c)
+      std::copy(keep.begin(), keep.end(), plan->source.begin() + (pass * plan->cols.size() + c) * S);
+  } else for (int s = 0; s < S; ++s)
     for (int t = 0; t < T; ++t) { rows[(size_t)s * T + t] = rowsH[(size_t)keep[s] * T + t]; del[(size_t)s * T + t] = delH[(size_t)keep[s] * T + t]; }
   // --msa-draw=slot (EF2_MSA_DRAW, the default): the alignment is each chain's a3m stacked row for row, so a chain
   // shallower than the deepest is all gap past its own depth - and the 1,024 drawn rows keep that ratio (12ER's 886-row
@@ -875,53 +891,127 @@ inline MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass) {
   // 200 steps): top-ranked lDDT 0.678 -> 0.739, TM 0.450 -> 0.510, DockQ 0.380 -> 0.405; a case with no shallow chain
   // folds byte-identical. --msa-draw=native keeps biohub's stack as drawn
   if (EF2_MSA_DRAW == "slot" && S < depth) {
-    std::vector<int> asym(T);
-    CK(cudaMemcpy(asym.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
-    std::map<int, std::vector<int>> cols;
-    for (int t = 0; t < T; ++t) cols[asym[t]].push_back(t);
+    std::map<int, std::vector<int>> local;
+    if (!plan) {
+      std::vector<int> asym(T);
+      CK(cudaMemcpy(asym.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
+      for (int t = 0; t < T; ++t) local[asym[t]].push_back(t);
+    }
+    const auto& cols = plan ? plan->cols : local;
+    size_t group = pass * cols.size();
     std::vector<char> drawn(depth, 0);
     for (int k : keep) drawn[k] = 1;
     std::mt19937_64 slotRng(msaPassSeed(seed, pass) ^ 0x534c4f54ull);
     auto holds = [&](const int* r, const std::vector<int>& cs) { for (int t : cs) if (r[t] >= 2) return true; return false; };
     for (auto& [chain, cs] : cols) {
+      int* indices = plan ? plan->source.data() + group++ * S : nullptr;
       std::vector<int> donors;
       for (int s = 1; s < depth; ++s) if (!drawn[s] && holds(rowsH + (size_t)s * T, cs)) donors.push_back(s);
       std::shuffle(donors.begin(), donors.end(), slotRng);
       size_t next = 0;
       for (int k = 0; k < S && next < donors.size(); ++k) {
-        if (keep[k] == 0 || holds(rows.data() + (size_t)k * T, cs)) continue;
+        if (keep[k] == 0 || holds(rowsH + (size_t)keep[k] * T, cs)) continue;
         const int d = donors[next++];
-        for (int t : cs) { rows[(size_t)k * T + t] = rowsH[(size_t)d * T + t]; del[(size_t)k * T + t] = delH[(size_t)d * T + t]; }
+        if (indices) indices[k] = d;
+        else for (int t : cs) { rows[(size_t)k * T + t] = rowsH[(size_t)d * T + t]; del[(size_t)k * T + t] = delH[(size_t)d * T + t]; }
       }
     }
   }
-  if (S > 1 && rate > 0.f) {
+  if (!mask.empty() && S > 1 && rate > 0.f) {
     std::uniform_real_distribution<float> u(0.f, 1.f);
     for (int t = 0; t < T; ++t)
       if (u(colRng) < rate) for (int s = 1; s < S; ++s) mask[(size_t)s * T + t] = 0.f;
   }
   return { S, std::move(rows), std::move(del), std::move(mask) };
 }
+// Independent of scratch lifetime. The trunk recycles the scratch pool
+// between encodings, including immediately after the first pass.
+struct ResidentMsa {
+  int S = 0, stride = 0;
+  bool pairCache = false;
+  const int* rows = nullptr;
+  const float* del = nullptr;
+  int *chain = nullptr, *source = nullptr;
+  float *mask = nullptr, *projected = nullptr;
+  std::vector<int> groups, indices;
+  std::vector<float> columns;
+
+  // Prepare the pass-specific source table while the tower is running.
+  void draw(int T, int passes, uint64_t seed) {
+    const int depth = (int)M.meta("meta/msa_depth"), limit = (int)M.meta("meta/msaMaxDepth");
+    if (depth <= limit || limit <= 0 || passes < 2 || !msaUseM16() || !msaUseF16() ||
+        M.meta("meta/msaChannels") != 128 || !hopperKernels() || tri90::smCount() != 114) return;
+    MsaSelection plan;
+    const int* ids = EF2_MSA_DRAW == "slot" ? M.i("asym_id") : nullptr;
+    for (int t = 0; t < T; ++t) plan.cols[ids ? ids[t] : 0].push_back(t);
+    const size_t count = plan.cols.size() * limit * passes;
+    if (count + (size_t)limit * T > (64u << 20)) return;
+    groups.resize(T);
+    int group = 0;
+    for (const auto& entry : plan.cols) {
+      for (int t : entry.second) groups[t] = group;
+      ++group;
+    }
+    S = limit;
+    stride = group * S;
+    plan.source.resize(count);
+    columns = msaDraw(T, seed, false, 0, &plan).mask;
+    for (int pass = 1; pass < passes; ++pass) msaDraw(T, seed, false, pass, &plan);
+    indices.swap(plan.source);
+  }
+
+  void upload(int T, int Si, const float* inputs) {
+    if (!S) return;
+    auto pad = [](size_t n) { return (n + 63) & ~size_t(63); };
+    const size_t words = pad(T) + pad(indices.size()) + pad(columns.size()) + (size_t)T * 128;
+    if (!roomFor(words * 4)) return;
+    // The feature segment already owns the full alignment. Only the
+    // selections and shared column mask need to cross the bus.
+    rows = Idev("msa/rows");
+    del = M.dev("msa/deletion");
+    chain = dallocT<int>(words);
+    source = chain + pad(T);
+    mask = reinterpret_cast<float*>(source + pad(indices.size()));
+    projected = mask + pad(columns.size());
+    CK(cudaMemcpyAsync(chain, groups.data(), T * 4, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(source, indices.data(), indices.size() * 4, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(mask, columns.data(), columns.size() * 4, cudaMemcpyHostToDevice, STREAM));
+    gemm(inputs, F("msaEncoder/projectInputs"), projected, T, Si, 128);
+  }
+};
 inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uint64_t seed, bool deterministic = false,
-                      int pass = 0) {
+                      int pass = 0, const ResidentMsa* resident = nullptr) {
   const int Cm = (int)M.meta("meta/msaChannels");
-  MsaDraw dr = msaDraw(T, seed, deterministic, pass);
+  MsaDraw dr = resident ? MsaDraw{resident->S, {}, {}, {}} : msaDraw(T, seed, deterministic, pass);
   const int S = dr.S; const std::vector<int>& rows = dr.rows; const std::vector<float>& del = dr.del; const std::vector<float>& mask = dr.mask;
   size_t R = (size_t)S * T, P = (size_t)T * T;
   // 🔴 msak.: the encoder's state, live around every block's trunkBlock - so never in a shared family ("msa." is one,
   // and its slots are the trunk's too: with msa.m there, ftr./ftri. wrote over the MSA between blocks, and at 1,211
   // tokens ftri.t2 grew the slot from under it - an illegal address. Only msa.'s per-stage temporaries share)
-  int* rowsD = scratch<int>("msak.rows", R); float* delD = scratch<float>("msak.del", R); float* maskD = scratch<float>("msak.mask", R);
-  CK(cudaMemcpyAsync(rowsD, rows.data(), R * 4, cudaMemcpyHostToDevice, STREAM));
-  CK(cudaMemcpyAsync(delD, del.data(), R * 4, cudaMemcpyHostToDevice, STREAM));
-  CK(cudaMemcpyAsync(maskD, mask.data(), R * 4, cudaMemcpyHostToDevice, STREAM));
-  float* fromInputs = scratch<float>("msak.fromInputs", (size_t)T * Cm);
-  gemm(sInputs, F("msaEncoder/projectInputs"), fromInputs, T, Si, Cm);
+  const int* rowsD;
+  const float* delD;
+  float *maskD, *fromInputs;
+  if (resident) {
+    rowsD = resident->rows; delD = resident->del; maskD = resident->mask; fromInputs = resident->projected;
+  } else {
+    int* rowBuf = scratch<int>("msak.rows", R);
+    float* delBuf = scratch<float>("msak.del", R);
+    maskD = scratch<float>("msak.mask", R);
+    CK(cudaMemcpyAsync(rowBuf, rows.data(), R * 4, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(delBuf, del.data(), R * 4, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(maskD, mask.data(), R * 4, cudaMemcpyHostToDevice, STREAM));
+    rowsD = rowBuf; delD = delBuf;
+    fromInputs = scratch<float>("msak.fromInputs", (size_t)T * Cm);
+    gemm(sInputs, F("msaEncoder/projectInputs"), fromInputs, T, Si, Cm);
+  }
   const bool msaM16 = !deterministic && msaUseM16() && msaUseF16() && Cm == 128;
   float* m = nullptr;
   if (msaM16) {
     __nv_bfloat16* m16 = scratch<__nv_bfloat16>("msak.m16", R * Cm);
-    msaEmbedEf2Bf16V<<<blocks(R * (Cm >> 2)), 256, 0, STREAM>>>(rowsD, delD, maskD, F("msaEncoder/embed"), fromInputs, m16, R, T, Cm);
+    if (resident)
+      msaEmbedEf2Bf16V<true><<<blocks(R * (Cm >> 2)), 256, 0, STREAM>>>(rowsD, delD, maskD, F("msaEncoder/embed"), fromInputs,
+          m16, R, T, Cm, resident->chain, resident->source + (size_t)pass * resident->stride, S);
+    else msaEmbedEf2Bf16V<false><<<blocks(R * (Cm >> 2)), 256, 0, STREAM>>>(rowsD, delD, maskD, F("msaEncoder/embed"), fromInputs, m16, R, T, Cm);
     m = reinterpret_cast<float*>(m16);
   } else {
     m = scratch<float>("msak.m", R * Cm);
@@ -935,7 +1025,18 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
   const bool msaZ16 = !deterministic && msaUseZ16() && msaUseF16() && C == 256 && ef2Pair16(T, C) && ((int)M.meta("meta/opmHidden") & 3) == 0;
   __nv_bfloat16* p16 = nullptr;
   const size_t pn = P * C;
-  if (msaZ16) {
+  const bool cache = resident && resident->pairCache;
+  if (cache) {
+    // Reuse the two halves of the FP32 allocation. The second holds
+    // the initial BF16 pair, the first is the current encoder result.
+    p16 = reinterpret_cast<__nv_bfloat16*>(zi);
+    if (!pass) {
+      auto* tmp = scratch<__nv_bfloat16>("msak.p16", pn);
+      ef2ToBf16K<<<blocks(pn >> 2), 256, 0, STREAM>>>(zi, tmp, pn);
+      CK(cudaMemcpyAsync(p16 + pn, tmp, pn * 2, cudaMemcpyDeviceToDevice, STREAM));
+    }
+    CK(cudaMemcpyAsync(p16, p16 + pn, pn * 2, cudaMemcpyDeviceToDevice, STREAM));
+  } else if (msaZ16) {
     p16 = scratch<__nv_bfloat16>("msak.p16", pn);
     ef2ToBf16K<<<blocks((pn & 3) == 0 ? (pn >> 2) : pn), 256, 0, STREAM>>>(zi, p16, pn);
   }
@@ -950,6 +1051,7 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
     if (msaZ16) {
       const bool was16 = PAIR16; PAIR16 = true;
       const float* wasOnes = tri90::ONES_MASK; tri90::ONES_MASK = pmask;
+      tri90::invalidateZeroPlane(); // msa. shares scratch slots with ftri.ab90f8
       trunkBlock(zp, pmask, T, C, "msaEncoder/blocks", b);
       tri90::ONES_MASK = wasOnes;
       PAIR16 = was16;
@@ -957,6 +1059,7 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
       trunkBlock(zi, pmask, T, C, "msaEncoder/blocks", b);
     }
   }
-  if (msaZ16) ef2FromBf16K<<<blocks((pn & 3) == 0 ? (pn >> 2) : pn), 256, 0, STREAM>>>(p16, zi, pn);
-  releaseScratch({ "msa.", "msak." });
+  if (msaZ16 && !cache) ef2FromBf16K<<<blocks((pn & 3) == 0 ? (pn >> 2) : pn), 256, 0, STREAM>>>(p16, zi, pn);
+  // Stream order suffices for reuse. Avoid a device fence between passes.
+  if (!cache) releaseScratch({ "msa.", "msak." });
 }

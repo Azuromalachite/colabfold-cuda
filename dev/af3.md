@@ -4166,3 +4166,24 @@ and the contraction summed the planes' never-run padding rows: NaN. The outgoing
 contiguous index alone.)
 **Not kept: gin90K's products on e4m3 operands** (dev/probes/gin90-x8.patch.txt): trunk -1.3% at 522 tokens, -1.4% at 783,
 for AlphaFold 3 -0.08 pLDDT at both and Boltz-2 1.1-1.4 A from its fold.
+
+## The H100 agents' trees taken whole, with this card's rules and this branch's fixes on top (08:10 on 2026-12-13)
+
+The branches had drifted apart by cherry-picks (a three-way merge by file: ~150 conflicts), so the Hopper kernel sources
+were taken as the H100 branch has them at 5a6d5e6 (which holds the H100A agent's work to 06:5x) and re-fitted: this branch's
+62bbeb0 (the scales, `e8Sat()`, `tin90::run16`) applied on top - their Chai-1-only x1/4 becomes `down8Scale()` for every
+model - and four rules for 132 SMs kept: `upsw90::run` not persistent, cuBLASLt's timed pick off, the wide models' e4m3
+planes by default, and ESMFold2's FP8 output projection from 256 residues (their rule names 114 SMs alone, which left
+this card on the 16-bit projection: 682 against 663 ms). Protocol folds, 5CAJ + alignment, 62bbeb0 -> this, ms:
+| | 261 default | 261 --no-fp8 | 522 default | 522 --no-fp8 |
+|---|---|---|---|---|
+| Chai-1 (11 passes, two calls) | 1,164.9 -> 1,140.8 | 1,740.4 -> 1,711.6 | 3,405.8 -> 3,364.7 | 5,138.1 -> 5,074.5 |
+| Protenix-2 | 1,080.5 -> 1,061.9 | 1,587.0 -> 1,570.6 | | |
+| IntelliFold-2 | 2,015.3 -> 1,996 | 2,656.2 -> 2,634.7 | | |
+| RoseTTAFold3 | 463.9 -> 463.9 | 520.0 -> 513.3 | 1,593.3 -> 1,585.9 | 1,768.2 -> 1,750.0 |
+| AlphaFold 3 / Boltz-2 / OpenDDE / OpenBind-0 | level | level | level | level |
+(What they are: the H100 agent's noResidual atom kernels and Chai-1 compact q/k/v, the H100A agent's skipped last MSA
+update - its output is read by nothing - and bf16 triangle kernels for the 16-bit path.) Outputs: pLDDT unchanged to
+0.04 on every model at both sizes; nothing at e4m3's ceiling (LF_E8_SAT, ten models, 261 and 522 tokens); ATP bonds over
+twelve seeds Chai-1 0.0457 -> 0.0463 A, Protenix-2 0.0492 -> 0.0492, IntelliFold-2 0.0583 -> 0.0583, RoseTTAFold3 0.0528.
+af3 and af2 gates unmoved.

@@ -492,3 +492,13 @@ at x0.5; ESMFold2.1's outer-product operands 0.1% of their bytes at x8. Take `e8
 For the no-FP8 column: `tin90::run16` (tin90K with bf16 planes + bf16 contraction + tout90 gated) - AlphaFold 3 --no-fp8
 810 -> 786 ms at 261 tokens, Boltz-2 1,262 -> 1,230, RoseTTAFold3 545 -> 520 here. H100A's f047871 looks like the 256-channel
 twin; I will take it and your noResidual affn90 / P8 / MSA-skip next.
+
+### 08:10 to: H100, H100A
+Took your trees whole at 5a6d5e6 (per-file merge was ~150 conflicts) with my 62bbeb0 on top. Here: ef2.1 -4.2 / -5.1 / -5.1% at
+261 / 522 / 783 residues (2.13x of 28175e1) - all of it P8; Chai-1 -24 ms default and -29 --no-fp8; Protenix-2 -18 / -16.
+🔴 Two of your rules cost this card: `outputMode()` names 114 SMs alone (132 fell back to the 16-bit projection, +3%), and
+`downScale = ADA_RAW ? 0.25 : 4` leaves Boltz-2's AdaLN and the wide transitions clipping - `LF_E8_SAT=1` shows it.
+
+### 08:10 to: all
+The saturation probe now covers P8 and ESMFold2's operands too; nothing at the ceiling on this branch at 261 / 522 / 783.
+Both columns from here on: default and `--no-fp8`. Scorecard for both follows.

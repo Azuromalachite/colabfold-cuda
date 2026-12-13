@@ -13,9 +13,8 @@
 #pragma once
 #include "atoms.cuh"
 #include "../../af3/src/multigpu.cuh"      // (several GPUs: the token attention's query rows, EF2_QLO)
-#include "../../af3/src/tokup90.cuh"       // (Hopper: the token transition's widening and SwiGLU in one kernel)
-#include "../../af3/src/upswiglu90.cuh"    // (the H100 agent's form of the same: a 32-pair chunk a block, every length)
-#include "../../af3/src/denoisegemm90.cuh" // (the H100 agent's hand GEMMs for the token blocks' q/k/v/g, output and down projections)
+#include "../../af3/src/upswiglu90.cuh"    // (Hopper fused e4m3 up-projection + SwiGLU -> e4m3)
+#include "../../af3/src/denoisegemm90.cuh" // (Hopper TMA+wgmma denoiser GEMMs: q/k/v/g, f16 outProj, fp8 downProj)
 
 constexpr int DIFFUSION_HALF_WINDOW = 64;     // the diffusion's atom stacks are windowed (128) in both references
 
@@ -114,7 +113,7 @@ inline void transitionLayer(float* x, size_t rows, int C, const std::string& B) 
         size_t r = std::min(chunk, rows - r0);
         layerNorm<half>(x + r0 * C, xnh, r, C, F(B + "norm/scale"), F(B + "norm/offset"));
         ltGemm(xnh, Wh(ab), abOutH, true, r, C, 2 * Hd, nullptr, false, 0.f);
-        swigluRowsH8K<<<blocks(r * (size_t)(Hd >> 3)), 256, 0, STREAM>>>(abOutH, gh, r, Hd);
+        swigluRowsH8K<false><<<blocks(r * (size_t)(Hd >> 3)), 256, 0, STREAM>>>(abOutH, gh, r, Hd);
         gemmHPre(gh, Fh(B + "outProjection"), x + r0 * C, r, Hd, C, 1.f);
       }
       return;
@@ -706,11 +705,12 @@ __global__ void buildAdaOutWeightsK(const void* const* __restrict__ ptrs, half* 
 
 // Fused LayerNorm(single) + stepNorm + raw half copy for C == 768 (1 warp per row):
 // writes snH [T, 768], snStepH [T, 768], singleH [T, 768] (only 3 copies instead of 26).
-// (E8: also the first copy at x s0 and the raw one at x s2 as e4m3 bytes, [2][T][768] - the FP8 conditioning products' operands)
+// (E8: also writes normed at x s0 and raw at x s2 as e4m3 bytes, [2][T][768])
 template <bool E8 = false>
 __global__ void __launch_bounds__(256, 2)
 singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepScale,
-              const float* __restrict__ stepOffset, half* __restrict__ outH, int T, uint8_t* __restrict__ out8 = nullptr, float s0 = 0.f, float s2 = 0.f) {
+              const float* __restrict__ stepOffset, half* __restrict__ outH, int T,
+              uint8_t* __restrict__ out8 = nullptr, float s0 = 0.f, float s2 = 0.f) {
   int row = blockIdx.x * 8 + (threadIdx.x >> 5);
   if (row >= T) return;
   int lane = threadIdx.x & 31;
@@ -731,7 +731,8 @@ singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepSc
     rawDst4[idx] = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
     if constexpr (E8) {
       const __nv_fp8x2_e4m3 e0(make_float2(v.x * s2, v.y * s2)), e1(make_float2(v.z * s2, v.w * s2));
-      reinterpret_cast<uint32_t*>(out8 + (size_t)(T + row) * 768)[idx] = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
+      reinterpret_cast<uint32_t*>(out8 + (size_t)(T + row) * 768)[idx] =
+          (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
     }
   }
   #pragma unroll
@@ -759,7 +760,8 @@ singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepSc
     snDst4[idx] = make_uint2(*reinterpret_cast<const unsigned*>(&nh0), *reinterpret_cast<const unsigned*>(&nh1));
     if constexpr (E8) {
       const __nv_fp8x2_e4m3 e0(make_float2(n0 * s0, n1 * s0)), e1(make_float2(n2 * s0, n3 * s0));
-      reinterpret_cast<uint32_t*>(out8 + (size_t)row * 768)[idx] = (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
+      reinterpret_cast<uint32_t*>(out8 + (size_t)row * 768)[idx] =
+          (uint32_t)(*reinterpret_cast<const uint16_t*>(&e0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&e1)) << 16);
     }
     float4 sc = __ldg(stepSc4 + idx);
     float4 of = __ldg(stepOf4 + idx);
@@ -767,6 +769,23 @@ singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepSc
     __half2 sh1 = __floats2half2_rn(n2 * sc.z + of.z, n3 * sc.w + of.w);
     stepDst4[idx] = make_uint2(*reinterpret_cast<const unsigned*>(&sh0), *reinterpret_cast<const unsigned*>(&sh1));
   }
+}
+
+// Cache K-major e4m3 weights [N][K] for Hopper FP8 sampler GEMMs (cleared with the weight pool).
+inline std::pair<uint8_t*, float> packSamplerW8(const half* w, int K, int N) {
+  static std::map<const half*, std::pair<uint8_t*, float>> packed8;
+  static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+  (void)hook;
+  auto& w8 = packed8[w];
+  if (!w8.first) {
+    const half* km = tri90::transposed(w, K, N);
+    const size_t e = (size_t)K * N;
+    const float mx = tri90::absMaxH(km, e);
+    w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+    w8.first = wpool<uint8_t>(e);
+    tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+  }
+  return w8;
 }
 
 // (--fast: the denoiser's GEMMs on f16 tensor cores, GEMM16 below, and the token blocks' attention flash)
@@ -873,8 +892,7 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
     d.sBase = dalloc((size_t)T * d.Ct);
     size_t acVec = (Ca & 3) == 0 ? (size_t)A * (Ca >> 2) : (size_t)A * Ca;
     size_t modStride = (size_t)A * 6 * Ca;
-    static const bool atomH = !(getenv("EF2_ATOM_H") && !atoi(getenv("EF2_ATOM_H")));
-    d.modHalf = GEMM16 && Ca == 128 && atomH;
+    d.modHalf = GEMM16 && Ca == 128;
     d.encMod = dalloc(d.modHalf ? (ab * modStride + 1) / 2 : ab * modStride);
     d.decMod = dalloc(d.modHalf ? (ab * modStride + 1) / 2 : ab * modStride);
     if (GEMM16) {
@@ -1021,40 +1039,14 @@ inline void singleProjections(const Denoiser& d) {
   int T = d.T, C = d.Ct, n = 2 * d.tokenBlocks;
   const float one = 1.f, zero = 0.f;
   if (GEMM16 && C == 768 && d.wAda && d.wOut) {
-    // (a Hopper card's FP8 forms: the step's two conditioning products - every block's adaLN parameters, 768 -> 36,864 and
-    // 18,432 columns, the largest GEMMs of a step - as e4m3 GEMMs. The normed copy at x4; the raw single at a scale from its
-    // own range, measured at the fold's first (eager) step with a factor of eight to spare. OFF unless EF2_COND8=1: the sampler
-    // is 1.6-2.5% faster with it and pLDDT does not move, but the same seed's structure does - 0.15 A on 5CAJ where the other
-    // 8-bit forms are 0.05 - and three gate cases cross their tolerance (6mrr 1.578 -> 1.671 A))
-    // 🔴 (an RTX Blackwell card: the SECOND product alone - wOut, from the raw single - by default, and never the first by
-    // default anywhere. What moved the structure above is wAda, the scale-and-shift product from the normed copy, and what it
-    // costs is LIGAND BOND GEOMETRY, which pLDDT and CA RMSD do not show: 6mrr-gol-sep3's ligand bond deviation over ten seeds
-    // 0.0529 A with both products f16, 0.0630 with wAda e4m3, 0.0625 with both, 0.0512 with wOut alone. wOut alone: the sampler
-    // 96.1 -> 94.6 ms at 128 residues, 141.2 -> 139.8 at 384, 280.7 -> 277.8 at 1,024. EF2_COND8=1 both (as it was), =2 wOut
-    // alone, =0 neither.)
+    // EF2_COND8=2 (default on Hopper / sm_12x): wOut e4m3 alone (preserves ligand bond geometry; wAda stays f16).
     static const int c8env = getenv("EF2_COND8") ? atoi(getenv("EF2_COND8")) : -1;
-    // (...and on a Hopper card by default too, the same half: on a GH200 6mrr-gol-sep3's ligand bonds over eight seeds 0.0506 A
-    // with both f16, 0.0494 with wOut e4m3, 0.0645 with both; the sampler 126.6 -> 125.7 ms at 512 residues, 187.3 -> 185.7 at
-    // 1,024, level below)
     static const int c8part = c8env == 1 ? 3 : c8env == 2 ? 2 : c8env < 0 && ((fp8Tensor() && ccMajor() == 12) || fp8TriHopper()) ? 2 : 0;
-    static const bool c8on = (fp8TriHopper() || (fp8Tensor() && ccMajor() == 12)) && c8part;      // (samplerGemm8() on the RTX branch)
+    static const bool c8on = (fp8TriHopper() || (fp8Tensor() && ccMajor() == 12)) && c8part;
     if (c8on && gHalf(d) && T >= 64) {
-      static std::map<const half*, std::pair<uint8_t*, float>> packed8;
       static std::map<const half*, float> rawScale;
-      static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); rawScale.clear(); }), true);
+      static const bool hook = (FORGET_HOOKS.push_back([] { rawScale.clear(); }), true);
       (void)hook;
-      auto pack = [&](const half* w, int N) -> std::pair<uint8_t*, float>& {
-        auto& w8 = packed8[w];
-        if (!w8.first) {                                   // [N (n)][C (k)] e4m3 at a power of two
-          const half* km = tri90::transposed(w, C, N);
-          const size_t e = (size_t)N * C;
-          const float mx = tri90::absMaxH(km, e);
-          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-          w8.first = wpool<uint8_t>(e);
-          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
-        }
-        return w8;
-      };
       float& s2 = rawScale[d.wAda];
       cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
       CK(cudaStreamIsCapturing(STREAM, &cap));
@@ -1063,10 +1055,10 @@ inline void singleProjections(const Denoiser& d) {
             d.single, F("diffusion/stepNorm/scale"), F("diffusion/stepNorm/offset"), d.snScaledH, T);
         const float mx = tri90::absMaxH(d.snScaledH + (size_t)2 * T * C, (size_t)T * C);
         s2 = mx > 0 ? exp2f(floorf(log2f(56.f / mx))) : 1.f;
-        pack(d.wAda, 2 * n * C); pack(d.wOut, n * C);
+        packSamplerW8(d.wAda, C, 2 * n * C); packSamplerW8(d.wOut, C, n * C);
       }
       if (s2 > 0.f) {
-        auto& wa = pack(d.wAda, 2 * n * C); auto& wo = pack(d.wOut, n * C);
+        auto wa = packSamplerW8(d.wAda, C, 2 * n * C); auto wo = packSamplerW8(d.wOut, C, n * C);
         uint8_t* c8 = scratch<uint8_t>("dn.cond8", (size_t)2 * T * C);
         singlePrep3HK<true><<<(unsigned)((T + 7) / 8), 256, 0, STREAM>>>(
             d.single, F("diffusion/stepNorm/scale"), F("diffusion/stepNorm/offset"), d.snScaledH, T, c8, 4.f, s2);
@@ -1098,13 +1090,12 @@ inline void singleProjections(const Denoiser& d) {
                          CUDA_R_32F, C, &zero, (void* const*)(d.ptrs + 2 * d.entries), CUDA_R_32F, d.entries * C,
                          d.entries, ct, FAST ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT));
 }
-// (E8: the output e4m3 at x e8, a byte an element where `out` points - the FP8 widening's operand)
 template <bool HAS_O, bool GH = false, bool TANH = false, bool OH = false, bool E8 = false>
 __global__ void __launch_bounds__(192, 8)
 adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* __restrict__ gb,
               const float* __restrict__ sh, half* __restrict__ out, int ld,
               const float* __restrict__ o = nullptr, const float* __restrict__ og = nullptr,
-              const float* __restrict__ ogb = nullptr, float e8 = 0.f) {
+              const float* __restrict__ ogb = nullptr) {
   __shared__ float2 warpStat[6];
   size_t row = blockIdx.x;
   float* xr = a + row * 768;
@@ -1144,7 +1135,7 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
   float y2 = TANH ? __fadd_rn(((x4.z - mean) * inv) * sg(g4.z + gb4.z), sh4.z) : __fadd_rn(((x4.z - mean) * inv) / (1.f + expf(-(g4.z + gb4.z))), sh4.z);
   float y3 = TANH ? __fadd_rn(((x4.w - mean) * inv) * sg(g4.w + gb4.w), sh4.w) : __fadd_rn(((x4.w - mean) * inv) / (1.f + expf(-(g4.w + gb4.w))), sh4.w);
   if constexpr (E8) {
-    const __nv_fp8x2_e4m3 q0(make_float2(y0 * e8, y1 * e8)), q1(make_float2(y2 * e8, y3 * e8));
+    const __nv_fp8x2_e4m3 q0(make_float2(y0 * 4.f, y1 * 4.f)), q1(make_float2(y2 * 4.f, y3 * 4.f));
     reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(out) + row * 768)[tid] =
         (uint32_t)(*reinterpret_cast<const uint16_t*>(&q0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&q1)) << 16);
     return;
@@ -1157,18 +1148,21 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
 // adaLN: sigmoid(LN(s; scale) @ gate + gateBias) * LN(a) + LN(s; scale) @ shift, the projections from G
 template <class TY = float>
 inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string& B,
-                  const float* o = nullptr, const float* og = nullptr, const float* ogb = nullptr, bool oHalf = false, float e8 = 0.f) {
+                  const float* o = nullptr, const float* og = nullptr, const float* ogb = nullptr, bool oHalf = false,
+                  bool e8 = false) {
   int T = d.T, C = d.Ct, ld = d.entries * C;
   if constexpr (std::is_same_v<TY, half>) {
     if (C == 768) {
       // (G f16 - gHalf: an entry is C halves, so the f32-typed pointers sit at half the byte offset)
       if (gHalf(d)) {
         auto hp = [&](const float* q) { return reinterpret_cast<const float*>(reinterpret_cast<const half*>(d.G) + (q - d.G)); };
-        // (TANH: the two sigmoids as (1 + tanh(v / 2)) / 2, one special-function instruction each where 1 / (1 + e^-v) is an exponential
-        // and a division - the sampler 119.3 -> 117.2 ms at 256 residues, 153.5 -> 151.5 at 512, 224.2 -> 222.5 at 1,024; 5CAJ over
-        // four seeds the same to 0.01 pLDDT and 0.004 A. A warp a row with six float4s a lane, measured first, was 25 ms BEHIND.)
-        if (o && oHalf && e8 > 0.f) adaLNHalf768K<true, true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb, e8);
-        else if (o && oHalf) adaLNHalf768K<true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb);
+        if (e8) {
+          if (o && oHalf) adaLNHalf768K<true, true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb);
+          else if (o) adaLNHalf768K<true, true, true, false, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb);
+          else adaLNHalf768K<false, true, true, false, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld);
+          return;
+        }
+        if (o && oHalf) adaLNHalf768K<true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb);
         else if (o) adaLNHalf768K<true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb);
         else adaLNHalf768K<false, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld);
         return;
@@ -1195,9 +1189,13 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     half* xh = scratch<half>("tb.xh", (size_t)T * C);
     // oH: the block's two updates (the attention's and the transition's output projections) written f16 by their GEMMs and read so
     // by the adaptive LayerNorm's fused residual add - f32 rows before
-    // (the sampler 115.6 -> 114.7 ms at 256 residues, 149.5 -> 149.0 at 512, 219.5 -> 217.9 at 1,024; 5CAJ over four seeds the same to
-    // 0.01 pLDDT and 0.005 A)
     const bool oH = gHalf(d) && (C & 7) == 0 && ((int)dimOf("f/" + B + "transition/outWeights", 0) & 7) == 0;
+    // Hopper FP8 token-block GEMMs (matching AF3's UP8/DOWN8; attOut8 off by default per GH200 04534fe ligand bond audit):
+    static const bool attOut8 = fp8TriHopper() && getenv("EF2_ATTOUT8") && atoi(getenv("EF2_ATTOUT8"));
+    static const bool up8 = fp8TriHopper() && !(getenv("EF2_UP8") && !atoi(getenv("EF2_UP8")));
+    static const bool down8 = fp8TriHopper() && !(getenv("EF2_DOWN8") && !atoi(getenv("EF2_DOWN8")));
+    static const bool upSw90 = !(getenv("EF2_UPSW90") && !atoi(getenv("EF2_UPSW90")));
+    static const bool dgemm90On = !(getenv("EF2_DGEMM90") && !atoi(getenv("EF2_DGEMM90")));
     if (b == 0) {
       adaLN<half>(d, a, xh, 4 * b, B + "attention/adaln/");
     } else {
@@ -1210,11 +1208,8 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
                                                                      {"f/" + B + "attention/gateWeights", C, false}});
     // (the projection written f16 by the GEMM itself: it was f32 rows and a conversion pass, 2.7 us a block of every step)
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
-    // (the H100 agent's denoisegemm90 - neon-opt-h100 77ef1a7 / 0eddbb6 - for the three token GEMMs. EF2_DGEMM90=0 for cuBLASLt)
-    static const bool dgemm90On = !(getenv("EF2_DGEMM90") && !atoi(getenv("EF2_DGEMM90")));
-    if (dgemm90On && (C & 7) == 0 && dgemm90::useF16Qkv((int)T, C, 4 * C)) dgemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, (int)T);
-    else
-    if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
+    if (dgemm90On && dgemm90::useF16Qkv(T, C, 4 * C)) dgemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
+    else if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
     else {
       float* qkvg = scratch<float>("tb.qkvg", (size_t)T * 4 * C);
       gemmHPre(xh, Wh(wq), qkvg, T, C, 4 * C);
@@ -1222,143 +1217,71 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     }
     mg::Shared* ohS = EF2_QROWS ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
     half* oh = ohS ? (half*)ohS->local : scratch<half>("tb.oh", (size_t)T * C);
-    if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
-    // (a Hopper card's FP8 forms, the H100 agent's (neon-opt-h100 ca7232a): the attention's OUTPUT projection an e4m3 GEMM -
-    // tok90 writes its output e4m3 at x4, as AlphaFold 3's denoiser has it. EF2_ATTOUT8=0 for f16)
-    // 🔴 OFF unless EF2_ATTOUT8=1 since the ligand audit (2026-12-12): it keeps pLDDT and the CA trace and costs LIGAND BOND
-    // GEOMETRY. The gate's 6mrr-gol-sep3 over eight seeds, mean ligand bond deviation (af3/bonds.py): 0.0474 A exact, 0.0581
-    // with the sampler's three FP8 products, 0.0506 with this one alone f16 (the other two on), 0.0575 with the down
-    // projection alone f16, 0.0506 with all three f16. So this product is the whole of the sampler's cost, and the down
-    // projection and the widening are free
-    static const bool attOut8 = fp8TriHopper() && getenv("EF2_ATTOUT8") && atoi(getenv("EF2_ATTOUT8"));
-    if (attOut8 && oH && !EF2_QROWS && D == 48 && (d.stride & 7) == 0 && tk90::use(T, 1) && T >= 64) {
-      static std::map<const half*, std::pair<uint8_t*, float>> packedAtt;     // (by the weight: forgotten with it)
-      static const bool hookAtt = (FORGET_HOOKS.push_back([] { packedAtt.clear(); }), true);
-      (void)hookAtt;
-      const half* wo = Fh(B + "attention/outWeights");
-      auto& w8 = packedAtt[wo];
-      if (!w8.first) {
-        const half* km = tri90::transposed(wo, C, C);
-        const size_t e = (size_t)C * C;
-        const float mx = tri90::absMaxH(km, e);
-        w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-        w8.first = wpool<uint8_t>(e);
-        tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
-      }
+    const bool useAttOut8 = oH && !EF2_QROWS && D == 48 && (d.stride & 7) == 0 && tk90::use(T, 1) && T >= 64 && attOut8;
+    if (useAttOut8) {
       tk90::TOK90_E8 = 4.f; tk90::TOK90_RAN = false;
       flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
                       F(B + "attention/queryBias"));
       tk90::TOK90_E8 = 0.f;
       if (!tk90::TOK90_RAN) { fprintf(stderr, "ef2: tok90 did not take the attention asked to write e4m3\n"); lfExit(1); }
       e8Sat("ef2 sampler: attention output x4", oh, (size_t)T * C);
-      fp8GemmTN(C, (int)T, C, 1.f / (4.f * w8.second), w8.first, C, 0, reinterpret_cast<const uint8_t*>(oh), C, 0, o, C, 0, 1, CUDA_R_16F);
+      auto w8 = packSamplerW8(Fh(B + "attention/outWeights"), C, C);
+      fp8GemmTN(C, T, C, 1.f / (4.f * w8.second), w8.first, C, 0, oh, C, 0, o, C, 0, 1, CUDA_R_16F);
     } else {
-    flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
-                    F(B + "attention/queryBias"));
-    FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
-    if (ohS) mg::allGather(*ohS, (size_t)EF2_QLO * C * 2, (size_t)EF2_QROWS * C * 2);   // (every rank's query rows)
-    if (oH && dgemm90On && dgemm90::useF16Out((int)T, C, C)) dgemm90::runF16Out(oh, ptc::kMajor(Fh(B + "attention/outWeights"), C, C), reinterpret_cast<half*>(o), (int)T);
-    else
-    if (oH) ltGemm(oh, Fh(B + "attention/outWeights"), o, true, T, C, C, nullptr, false, 0.f);
-    else gemmHPre(oh, Fh(B + "attention/outWeights"), o, T, C, C);
+      if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
+      flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
+                      F(B + "attention/queryBias"));
+      FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
+      if (ohS) mg::allGather(*ohS, (size_t)EF2_QLO * C * 2, (size_t)EF2_QROWS * C * 2);   // (every rank's query rows)
+      if (oH && dgemm90On && dgemm90::useF16Out(T, C, C))
+        dgemm90::runF16Out(oh, ptc::kMajor(Fh(B + "attention/outWeights"), C, C), reinterpret_cast<half*>(o), T);
+      else if (oH) ltGemm(oh, Fh(B + "attention/outWeights"), o, true, T, C, C, nullptr, false, 0.f);
+      else gemmHPre(oh, Fh(B + "attention/outWeights"), o, T, C, C);
     }
-    int Hd = (int)dimOf("f/" + B + "transition/outWeights", 0);
-    // (a Hopper card's FP8 forms: the transition's WIDENING an e4m3 GEMM too - its operand, the adaptive LayerNorm's output,
-    // written e4m3 at x8 by that kernel (it runs to ~7 at a block's first step; 448 / 8 = 56 holds it). 5CAJ over six seeds
-    // 0.02 A from the f16 product, pLDDT -0.00; the two-barnase pair 75.94 / 76.20 for 75.93 / 76.20. 🔴 NOT the attention's
-    // q/k/v/gate projection, the same shape from the same kind of operand: 0.31 A at every scale tried (4, 8, 16) - the
-    // attention's scores want their bits. EF2_UP8=0 for f16)
-    static const bool up8on = fp8TriHopper() && gHalf(d) && !(getenv("EF2_UP8") && !atoi(getenv("EF2_UP8")));
-    // (from 384 residues: the sampler level below - 98.2 / 98.5 ms at 128, 110.0 / 109.8 at 256 - then 139.7 -> 138.8 at 512
-    // and 204.7 -> 201.3 at 1,024)
-    // (...from 192 since the odd lengths were measured: the f16 product it replaces is cuBLASLt's slower pick off the round
-    // sizes - the sampler 102.5 -> 101.3 ms at 195 residues, 109.5 -> 108.3 at 261, 113.6 -> 112.7 at 300, 117.8 -> 117.0 at 350;
-    // level at 128, 150, 230 and 256. EF2_UP8_MIN moves the floor)
-    static const int up8Min = getenv("EF2_UP8_MIN") ? atoi(getenv("EF2_UP8_MIN")) : 192;
-    // (...and from 64 where tokup90's fused widening + SwiGLU takes it: 84.6 -> 82.6 ms at 128 residues, 86.7 -> 84.5 at 150)
-    static const bool fuseOn = !(getenv("EF2_TOKUP90") && !atoi(getenv("EF2_TOKUP90"))) && !(getenv("EF2_DOWN8") && !atoi(getenv("EF2_DOWN8")));
-    // (EF2_UPSW90: 1, the default - the H100 agent's upSwiglu90K (neon-opt-h100 87b5514: a 32-pair chunk a block, any length),
-    // ahead of tokup90 at every length here - the sampler 82.6 / 82.2 ms at 128 residues, 96.2 / 95.5 at 261, 101.2 / 99.3 at
-    // 300, and where tokup90 does not run 112.6 -> 107.9 at 390, 120.0 -> 116.1 at 512, 182.0 -> 173.8 at 1,024; 0 for tokup90)
-    static const int upsw = getenv("EF2_UPSW90") ? atoi(getenv("EF2_UPSW90")) : 1;
-    const bool fuseUp = up8on && fuseOn && oH && C == 768 && Hd == 1536 && T >= 64 && (upsw ? upsw90::use((int)T, C, Hd) : tokup90::use((size_t)T));
-    const bool up8 = up8on && oH && C == 768 && (Hd & 7) == 0 && (T >= up8Min || (fuseUp && !getenv("EF2_UP8_MIN")));
+    const bool useUp8 = oH && T >= 64 && up8;
     adaLN<half>(d, a, xh, 4 * b + 2, B + "transition/adaln/",
-                o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH, up8 ? 8.f : 0.f);
-    float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
+                o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH, useUp8);
+    int Hd = (int)dimOf("f/" + B + "transition/outWeights", 0);
     half* gh = scratch<half>("tb.gatedh", (size_t)T * Hd);
-    // (the widening f16 from its GEMM and SwiGLU from f16, where it was f32 rows: half their bytes - the sampler 167.6 -> 165.8 ms at
-    // 512 residues, 254.8 -> 248.8 at 1,024; pLDDT to the digit)
-    bool upFused = false;
-    if ((Hd & 7) == 0 && (C & 7) == 0) {
-      half* wh = reinterpret_cast<half*>(w);
-      if (up8) {
-        static std::map<const half*, std::pair<uint8_t*, float>> packedUp;      // (by the weight: forgotten with it)
-        static const bool hookUp = (FORGET_HOOKS.push_back([] { packedUp.clear(); }), true);
-        (void)hookUp;
-        const half* w1 = Fh(B + "transition/swishWeights");
-        auto& w8 = packedUp[w1];
-        if (!w8.first) {                                   // [2 Hd (n)][C (k)] e4m3 at a power of two
-          const half* km = tri90::transposed(w1, C, 2 * Hd);
-          const size_t e = (size_t)2 * Hd * C;
-          const float mx = tri90::absMaxH(km, e);
-          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-          w8.first = wpool<uint8_t>(e);
-          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
-        }
-        // (...and where every block of it gets an SM - to 320 residues on a GH200 - the widening and its SwiGLU one kernel,
-        // AlphaFold 3's tokup90.cuh, writing the gated activation e4m3 at x1/32 for the down projection below. EF2_TOKUP90=0
-        // for the GEMM and swigluRowsHK)
-        e8Sat("ef2 sampler: transition input x8", xh, (size_t)T * C);
-        if (fuseUp && upsw) {
-          auto wUp = upsw90::packUpW8(w1, C, Hd);
-          upsw90::run(reinterpret_cast<const uint8_t*>(xh), wUp.first, reinterpret_cast<uint8_t*>(gh), (int)T, C, Hd, 1.f / (8.f * wUp.second), 1.f / 32.f);
-          upFused = true;
-        } else
-        if (fuseUp) {
-          tokup90::run(reinterpret_cast<const uint8_t*>(xh), (size_t)T, w8.first, w8.second, reinterpret_cast<uint8_t*>(gh), (size_t)T, 8.f, 1.f / 32.f);
-          upFused = true;
-        } else
-        fp8GemmTN(2 * Hd, (int)T, C, 1.f / (8.f * w8.second), w8.first, C, 0, reinterpret_cast<const uint8_t*>(xh), C, 0, wh, 2 * Hd, 0, 1, CUDA_R_16F);
-      } else {
-        ltGemm(xh, Fh(B + "transition/swishWeights"), wh, true, T, C, 2 * Hd, nullptr, false, 0.f);
-      }
-      // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM, as AlphaFold 3's denoiser has it - the SwiGLU writes its
-      // gated output e4m3, the weight e4m3, cuBLASLt multiplies them. 🔴 The scale is 1/32: this sampler's gated activations run
-      // to the thousands, and at AlphaFold 3's x4 (a clip at 112) the fold flew apart - 162 A from the f16 one on 5CAJ; x1 82 A,
-      // x1/4 3.8 A, x1/16 and x1/64 0.05-0.07 A with pLDDT to 0.01. EF2_DOWN8=0 for the f16 GEMM)
-      static const bool on8 = fp8TriHopper() && !(getenv("EF2_DOWN8") && !atoi(getenv("EF2_DOWN8")));
-      if (on8 && oH && T >= 64) {
-        constexpr float dsc = 1.f / 32.f;
-        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight: forgotten with it)
-        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
-        (void)hook;
-        const half* w2 = Fh(B + "transition/outWeights");
-        auto& w8 = packed8[w2];
-        if (!w8.first) {                                   // [C (n)][Hd (k)] e4m3 at a power of two
-          const half* km = tri90::transposed(w2, Hd, C);
-          const size_t e = (size_t)Hd * C;
-          const float mx = tri90::absMaxH(km, e);
-          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-          w8.first = wpool<uint8_t>(e);
-          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
-        }
-        if (!upFused)
-        swigluRowsHK<true><<<blocks((size_t)T * (Hd >> 2)), 256, 0, STREAM>>>(wh, gh, T, Hd, dsc);
-        e8Sat("ef2 sampler: gated x1/32", gh, (size_t)T * Hd);
-        if (dgemm90On && dgemm90::useFp8Down((int)T, Hd, C)) dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gh), w8.first, reinterpret_cast<half*>(o), (int)T, 1.f / (dsc * w8.second));
-        else
-        fp8GemmTN(C, (int)T, Hd, 1.f / (dsc * w8.second), w8.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
-        goto downDone;
-      }
-      if (upFused) { fprintf(stderr, "ef2: tokup90 ran without the FP8 down projection\n"); lfExit(1); }
-      swigluRowsH8K<<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd);
+    if (useUp8 && down8 && upSw90 && upsw90::use(T, C, Hd)) {
+      auto wUp = upsw90::packUpW8(Fh(B + "transition/swishWeights"), C, Hd);
+      auto wDn = packSamplerW8(Fh(B + "transition/outWeights"), Hd, C);
+      upsw90::run(reinterpret_cast<const uint8_t*>(xh), wUp.first, reinterpret_cast<uint8_t*>(gh),
+                  T, C, Hd, 1.f / (4.f * wUp.second), 1.f / 32.f);
+      if (dgemm90On && dgemm90::useFp8Down(T, Hd, C))
+        dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gh), wDn.first, reinterpret_cast<half*>(o), T, 32.f / wDn.second);
+      else
+        fp8GemmTN(C, T, Hd, 32.f / wDn.second, wDn.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
     } else {
-    gemmHPre(xh, Fh(B + "transition/swishWeights"), w, T, C, 2 * Hd);
-    swigluK<half><<<blocks((Hd & 3) == 0 ? (size_t)T * (Hd >> 2) : (size_t)T * Hd), 256, 0, STREAM>>>(w, gh, T, Hd);
+      float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
+      // (the widening f16 from its GEMM and SwiGLU from f16, where it was f32 rows: half their bytes)
+      if ((Hd & 7) == 0 && (C & 7) == 0) {
+        half* wh = reinterpret_cast<half*>(w);
+        if (useUp8) {
+          auto w8 = packSamplerW8(Fh(B + "transition/swishWeights"), C, 2 * Hd);
+          fp8GemmTN(2 * Hd, T, C, 1.f / (4.f * w8.second), w8.first, C, 0, xh, C, 0, wh, 2 * Hd, 0, 1, CUDA_R_16F);
+        } else {
+          ltGemm(xh, Fh(B + "transition/swishWeights"), wh, true, T, C, 2 * Hd, nullptr, false, 0.f);
+        }
+        // (Hopper FP8 down projection: SwiGLU writes e4m3 at 1/32, GH200 f08f3cb; EF2_DOWN8=0 for f16)
+        if (oH && T >= 64 && down8) {
+          auto w8 = packSamplerW8(Fh(B + "transition/outWeights"), Hd, C);
+          swigluRowsH8K<true><<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd, 1.f / 32.f);
+          e8Sat("ef2 sampler: gated x1/32", gh, (size_t)T * Hd);
+          if (dgemm90On && dgemm90::useFp8Down(T, Hd, C))
+            dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gh), w8.first, reinterpret_cast<half*>(o), T, 32.f / w8.second);
+          else
+            fp8GemmTN(C, T, Hd, 32.f / w8.second, w8.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);
+          goto downDone;
+        }
+        swigluRowsH8K<false><<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd);
+      } else {
+      gemmHPre(xh, Fh(B + "transition/swishWeights"), w, T, C, 2 * Hd);
+      swigluK<half><<<blocks((Hd & 3) == 0 ? (size_t)T * (Hd >> 2) : (size_t)T * Hd), 256, 0, STREAM>>>(w, gh, T, Hd);
+      }
+      if (oH) ltGemm(gh, Fh(B + "transition/outWeights"), o, true, T, Hd, C, nullptr, false, 0.f);
+      else gemmHPre(gh, Fh(B + "transition/outWeights"), o, T, Hd, C);
     }
-    if (oH) ltGemm(gh, Fh(B + "transition/outWeights"), o, true, T, Hd, C, nullptr, false, 0.f);
-    else gemmHPre(gh, Fh(B + "transition/outWeights"), o, T, Hd, C);
     downDone:;
     if (b + 1 == nb) {
       if (oH && (C & 3) == 0 && (ld & 3) == 0)
@@ -1437,13 +1360,7 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
   GEMM16 = FAST;
   int T = d.T, A = d.A, Ct = d.Ct; const AtomCtx& ac = d.atoms.ctx; int Ca = ac.C;
   float* single = d.single;
-  // The step's conditioning - the single at this noise level and every block's projections of it, the largest GEMMs of a
-  // step - on a SECOND STREAM (af3/src/common.cuh's Side) beside the atom encoder, which reads none of it; the two meet
-  // where the tokens take the single. The same kernels on the same numbers: the fold is byte-identical. On an RTX PRO 6000
-  // the sampler 104.5 -> 96.2 ms at 128 residues, 130.5 -> 120.0 at 256, 150.2 -> 142.2 at 384, 182.9 -> 170.2 at 512,
-  // 298.6 -> 285.8 at 1,024. On by default on sm_12x - measured there only; EF2_FORK=0/1 on any card.
-  // (...and on a Hopper card: a GH200's sampler 92.6 -> 87.2 ms at 128 residues, 108.3 -> 104.6 at 261, 130.1 -> 124.8 at 512,
-  // 192.6 -> 186.8 at 1,024, folds byte-identical)
+  // The step's conditioning on a second stream (Side) beside the atom encoder (byte-identical, RTXPRO6000 980bc43 / GH200 3d5aa03)
   static const int forkOn = getenv("EF2_FORK") ? atoi(getenv("EF2_FORK")) : (ccMajor() == 12 || hopperKernels()) ? 1 : 0;
   const bool fork = sideForCapture(forkOn && !check && GEMM16 && Ct == 768 && gHalf(d));
   if (fork) {

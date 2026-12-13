@@ -221,6 +221,9 @@ static int foldInput(const Opts& o, bool warm) {
                   if (check) gatherStateK<<<blocks((size_t)T * e.model), 256, 0, STREAM>>>(x, Idev("lm/token_to_row"),
                                                                                          hidden, T, states, k, e.model);
                 });
+  const int passes = o.passes > 0 ? o.passes : M.has("meta/loops") ? (int)M.meta("meta/loops") + 1 : 4;
+  ResidentMsa resident;
+  if (!check && !split && parcae && hasMsaEncoder()) resident.draw(T, passes, seed);
   CK(cudaStreamSynchronize(STREAM));
   say("language model %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   // the resident tower is idle until the next fold: on a card without room beside it for the trunk's three pairs
@@ -289,13 +292,18 @@ static int foldInput(const Opts& o, bool warm) {
     zInit(T, C, sInputs, Si, parcae ? nullptr : lmZ, zi, check);
     if (hasMsaEncoder()) {            // the full ESMFold2: the alignment's encoder over z_init, which it replaces
       auto m0 = std::chrono::steady_clock::now();
-      msaEncode(zi, sInputs, T, C, Si, seed, check);     // (an oracle check: every row, no column mask - oracle_full.py's)
+      resident.upload(T, Si, sInputs);
+      resident.pairCache = resident.rows && !lmHost && M.meta("meta/lmEncoderBlocks") > 0 &&
+          msaUseZ16() && ef2Pair16(T, C) && ((int)M.meta("meta/opmHidden") & 3) == 0 &&
+          !shortPair((size_t)T * T, C);
+      const ResidentMsa* plan = resident.rows ? &resident : nullptr;
+      msaEncode(zi, sInputs, T, C, Si, seed, check, 0, plan);     // (an oracle check: every row, no column mask - oracle_full.py's)
       // biohub's encoder runs every pass on a fresh row draw: past msaMaxDepth rows each pass rebuilds z_init and
       // encodes its own (msa.cuh, msaEncode's pass); within it every draw is the whole alignment and pass 0's serves all
       if (!check && (int)M.meta("meta/msa_depth") > (int)M.meta("meta/msaMaxDepth"))
         EF2_PASS_MSA = [=](float* z0, int pass) {
-          zInit(T, C, sInputs, Si, nullptr, z0, false);
-          msaEncode(z0, sInputs, T, C, Si, seed, false, pass);
+          if (!plan || !plan->pairCache) zInit(T, C, sInputs, Si, nullptr, z0, false);
+          msaEncode(z0, sInputs, T, C, Si, seed, false, pass, plan);
         };
       CK(cudaStreamSynchronize(STREAM));
       say("msa encoder %.1f ms (%d rows)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m0).count(),
@@ -322,7 +330,6 @@ static int foldInput(const Opts& o, bool warm) {
   t0 = std::chrono::steady_clock::now();
   // --profile times the trunk's kernels
   if (profile) { prof::init(); prof::start(); }
-  const int passes = o.passes > 0 ? o.passes : M.has("meta/loops") ? (int)M.meta("meta/loops") + 1 : 4;
   if (split) {
     const int world = mg::WORLD;
     // (the language model's freed scratch handed back to the device first: its attention scores, 20 GB at 16,549 tokens,
@@ -332,8 +339,10 @@ static int foldInput(const Opts& o, bool warm) {
     EF2_MG_SINPUTS = sInputs; EF2_MG_SI = Si;      // (the full model's alignment encoder: mgtrunk.cuh)
     z = shardedTrunkEf2(T, C, passes, seed);         // (this rank's rows, bf16, indexed by the global pair: EF2_ZS)
     if (world > 1) say("trunk across %d GPUs\n", world);
-  } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost, check);   // (an oracle check: zero start, no dropout)
+  } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost, check, resident.pairCache);   // (an oracle check: zero start, no dropout)
   EF2_PASS_MSA = nullptr;
+  if (resident.pairCache) releaseScratch({ "msa.", "msak." });
+  if (resident.chain) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(resident.chain)); }
   if (lmZ) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(lmZ)); lmZ = nullptr; }
   if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(25); }
   CK(cudaStreamSynchronize(STREAM));

@@ -285,8 +285,10 @@ opmIn90Ef2K(const __nv_bfloat16* __restrict__ m, const float* __restrict__ gamma
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
       const int c0 = k * 8 + tig * 2;
-      const uint16_t p0 = pack_e4m3x2(acc[4 * k + 0] * m0, acc[4 * k + 1] * m0);
-      const uint16_t p1 = pack_e4m3x2(acc[4 * k + 2] * m1, acc[4 * k + 3] * m1);
+      const uint16_t p0 = pack_e4m3x2(__half2float(__float2half(acc[4 * k + 0])) * m0,
+                                      __half2float(__float2half(acc[4 * k + 1])) * m0);
+      const uint16_t p1 = pack_e4m3x2(__half2float(__float2half(acc[4 * k + 2])) * m1,
+                                      __half2float(__float2half(acc[4 * k + 3])) * m1);
       myOut[(c0 + 0) * 80 + r0] = p0 & 0xffu; myOut[(c0 + 1) * 80 + r0] = p0 >> 8;
       myOut[(c0 + 0) * 80 + r1] = p1 & 0xffu; myOut[(c0 + 1) * 80 + r1] = p1 >> 8;
     }

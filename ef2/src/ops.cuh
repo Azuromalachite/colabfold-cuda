@@ -470,9 +470,7 @@ __global__ void swigluK(const float* __restrict__ h, TY* __restrict__ g, size_t 
 }
 
 // SwiGLU of f16 rows - the widening written f16 by its GEMM (ltGemm's yHalf), half the bytes of the f32 rows it was: [rows][2F] -> [rows][F]
-// (E8: the result e4m3 at `e8` instead, a byte an element at the element's index - the FP8 down projection's operand)
-template <bool E8 = false>
-__global__ void swigluRowsHK(const half* __restrict__ h, half* __restrict__ g, size_t rows, int F, float e8 = 0.f) {
+__global__ void swigluRowsHK(const half* __restrict__ h, half* __restrict__ g, size_t rows, int F) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const unsigned f4 = (unsigned)F >> 2;
   if (t >= rows * (size_t)f4) return;
@@ -484,22 +482,31 @@ __global__ void swigluRowsHK(const half* __restrict__ h, half* __restrict__ g, s
   // (the swish's sigmoid as (1 + tanh(x / 2)) / 2: one special-function instruction where x / (1 + e^-x) is two, its error below
   // the f16 this result is rounded to)
   auto sl = [](float x) { return x * sigmH(x); };
-  if constexpr (E8) {
-    const __nv_fp8x2_e4m3 q0(make_float2(sl(a0.x) * b0.x * e8, sl(a0.y) * b0.y * e8)), q1(make_float2(sl(a1.x) * b1.x * e8, sl(a1.y) * b1.y * e8));
-    reinterpret_cast<uint32_t*>(g)[t] = (uint32_t)(*reinterpret_cast<const uint16_t*>(&q0)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&q1)) << 16);
-    return;
-  }
   const __half2 h0 = __floats2half2_rn(sl(a0.x) * b0.x, sl(a0.y) * b0.y), h1 = __floats2half2_rn(sl(a1.x) * b1.x, sl(a1.y) * b1.y);
   reinterpret_cast<uint2*>(g)[t] = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
 }
 // 16-byte vectorised SwiGLU of f16 rows (8 halves/thread, bit-exact with swigluRowsHK): [rows][2F] -> [rows][F], (F & 7) == 0
-__global__ void swigluRowsH8K(const half* __restrict__ h, half* __restrict__ g, size_t rows, int F) {
+// (E8: writes e4m3 at `e8` as a uint2 of 8 bytes/thread - the FP8 down projection's operand)
+template <bool E8 = false>
+__global__ void swigluRowsH8K(const half* __restrict__ h, half* __restrict__ g, size_t rows, int F, float e8 = 0.f) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const unsigned f8 = (unsigned)F >> 3;
   if (t >= rows * (size_t)f8) return;
   const size_t r = t / f8; const unsigned c8 = (unsigned)(t - r * f8);
   const uint4* hr = reinterpret_cast<const uint4*>(h + r * 2 * F);
   const uint4 a = __ldg(hr + c8), b = __ldg(hr + f8 + c8);
+  if constexpr (E8) {
+    auto pair8 = [e8](uint32_t ax, uint32_t bx) -> uint32_t {
+      const float2 af = __half22float2(*reinterpret_cast<const __half2*>(&ax));
+      const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(&bx));
+      const __nv_fp8x2_e4m3 q(make_float2(af.x * sigmH(af.x) * bf.x * e8, af.y * sigmH(af.y) * bf.y * e8));
+      return (uint32_t)(*reinterpret_cast<const uint16_t*>(&q));
+    };
+    const uint32_t lo = pair8(a.x, b.x) | (pair8(a.y, b.y) << 16);
+    const uint32_t hi = pair8(a.z, b.z) | (pair8(a.w, b.w) << 16);
+    reinterpret_cast<uint2*>(g)[t] = make_uint2(lo, hi);
+    return;
+  }
   auto pair = [](uint32_t ax, uint32_t bx) -> uint32_t {
     const float2 af = __half22float2(*reinterpret_cast<const __half2*>(&ax));
     const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(&bx));

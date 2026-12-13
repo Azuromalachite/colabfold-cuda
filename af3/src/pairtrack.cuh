@@ -1240,13 +1240,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       // the outgoing layout - the incoming one's input kernel reading the pair transposed (RectMap's T) - through an e4m3
       // GEMM into the bf16 product, on a plane padded to 16 (an FP8 GEMM's leading dimensions)
       // (a Hopper card past 256 channels - OpenDDE's 384, IntelliFold-2's and OpenDDE-v2's 512: the e4m3 planes cost triInGemmK
-      // more than the FP8 contraction gives back - IntelliFold-2's trunk 1,019.5 / 994.6 ms with and without on 5CAJ with its
-      // alignment, OpenDDE-v2's 979.3 / 959.1, OpenDDE's 646.6 / 641.2 - so the bf16 planes and the f16 contraction there.
-      // AF3_WIDE_FP8=1 for the FP8 form)
-      // (...until tinw90RK: with the planes written e4m3 by the input kernel itself, at no cost over bf16 - rows resident, so
-      // the transposed direction is no slower - the FP8 contraction is a gain again: IntelliFold-2's trunk 715.3 -> 704.7 ms,
-      // OpenDDE's 471.0 -> 458.2, OpenDDE-v2's 686.2 -> 672.7. On where tinw90 runs; AF3_WIDE_FP8=0 for the f16 contraction)
-      static const bool wideFp8 = getenv("AF3_WIDE_FP8") ? atoi(getenv("AF3_WIDE_FP8")) != 0 : tinw90::enabled();
+      // more than the FP8 contraction gives back, so the bf16 planes and f16 contraction there; AF3_WIDE_FP8=1 restores FP8)
+      // (132 SMs: the e4m3 planes by default, as this card's branch had them - OpenDDE's trunk 1,057 against 1,091 ms with bf16
+      // planes at 261 tokens, 4,354 / 4,479 at 522)
+      static const bool wideFp8 = getenv("AF3_WIDE_FP8") ? atoi(getenv("AF3_WIDE_FP8")) != 0
+          : (tinw90::enabled() && [] { int dev, sm; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev)); return sm == 132; }());
       const bool f8 = bf16Tensor() && (fp8Tensor() || fp8TriHopper()) && !(fp8TriHopper() && C > 256 && !wideFp8);
       // (...a Hopper card: to the next 32 at the padded sizes where cuBLASLt's FP8 contraction is 7%+ faster there than on the
       // odd 16 below - ef2/src/trunk.cuh's table, the same sizes at 128 planes as at 256 (us a call, 128: 272 20 / 288 18, 304
@@ -1510,29 +1508,6 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
     for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
       size_t r = std::min(rowsPer, rows - r0);
-      // (...the second GEMM e4m3 where the card's FP8 forms are on: the gated activation written e4m3 at x4 by glu90K itself
-      // - it runs to ~0.1-0.4 rms, ~130 at most - and W2 e4m3 at its power of two: half the bytes of the [rows, I] intermediate
-      // and cuBLASLt's FP8 GEMM where it was a bf16 one. OPT-IN, AF3_GLU_DOWN8=1: the wide trunks -3 to -3.7%, and over twelve
-      // seeds pLDDT -0.07 / -0.08 and ligand bonds +4% on OpenDDE and IntelliFold-2 both - a cost, not noise)
-      static const bool down8 = fp8TriHopper() && getenv("AF3_GLU_DOWN8") && atoi(getenv("AF3_GLU_DOWN8"));     // (OPT-IN: see dev/af3.md)
-      if (down8 && into(x) == x && (r % 16) == 0) {
-        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight: forgotten with it)
-        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
-        (void)hook;
-        const half* w2 = Wh(pre + ".transition2");
-        auto& w8 = packed8[w2];
-        if (!w8.first) {                                   // [C (n)][I (k)] e4m3 at a power of two
-          const half* km = ptc::kMajor(w2, I, C);
-          const size_t e = (size_t)I * C;
-          const float mx = tri90::absMaxH(km, e);
-          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-          w8.first = tri90_wpool8(e);
-          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
-        }
-        glu90::up(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, gated, 4.f);
-        fp8GemmTN(C, (int)r, I, 1.f / (4.f * w8.second), w8.first, I, 0, gated, I, 0, pairRow(x, r0, C), C, 0, 1, CUDA_R_16BF, 1.f);
-        continue;
-      }
       glu90::up(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, gated);
       linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
     }

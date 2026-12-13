@@ -789,12 +789,16 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   T* qg = qgBase + r0 * 2 * Wd;
   T* kvAtomAll = qgBase + qRows * 2 * Wd;        // (the key gather reads it by absolute row)
   T* kvAtom = kvAtomAll + r0 * 2 * Wd;
+  int I = C * 2;
+  bool up; std::string w1 = upGatedTransition1(B, C, I, up);
+  static const bool upOn = !(getenv("AF3_AFFN90_UP") && !atoi(getenv("AF3_AFFN90_UP")));
+  const bool canFuseFfn = std::is_same_v<T, half> && (!up || upOn) && (!st.noResidual || !up) && !part && Wd == 128 && affn90::useLn(C, I, R);
   bool fusedQkv = false;
   if constexpr (std::is_same_v<T, half>) {
-    if (!st.noResidual && !bc.chained && !part && affn90::useQkvLn(C, Wd, R)) {
+    if ((!st.noResidual || canFuseFfn) && !bc.chained && !part && affn90::useQkvLn(C, Wd, R)) {
       affn90::runQkvLn(act, prevY, prevGate, prevMask, qScale, qShift, kScale, kShift, xq, xk, qg, kvAtom,
                        Wh(B + ".qProjection"), Wh(B + ".gatingQuery"), Wh(B + ".kProjection"), Wh(B + ".vProjection"),
-                       (int)R, (int)q1, ADA_RAW ? 0.1f : 1e-5f, preNormed);
+                       (int)R, (int)q1, ADA_RAW ? 0.1f : 1e-5f, preNormed, prevAtt, prevAttGate);
       fusedQkv = true;
     }
   }
@@ -859,17 +863,15 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       qMask, kMask, pairLogits, gathered, sh.queries, sh.keys, heads, D, st.keyMasked, subs, outScale);
   }
   T* attention = gathered;
-  int I = C * 2;
-  bool up; std::string w1 = upGatedTransition1(B, C, I, up);
   // (a Hopper card: optional Transition2 + gated add + adaptive LayerNorm + widening + SwiGLU + narrowing
   //  + optional in-place !deferAdd epilogue in ONE kernel; AF3_AFFN90=0 for the separate kernels)
   bool fusedFfn = false;
   if constexpr (std::is_same_v<T, half>) {
-    static const bool upOn = !(getenv("AF3_AFFN90_UP") && !atoi(getenv("AF3_AFFN90_UP")));
-    if (!st.noResidual && (!up || upOn) && !part && Wd == 128 && affn90::useLn(C, I, R)) {
+    if (canFuseFfn) {
+      half* attOut = (st.noResidual && hasTr2 && deferAdd) ? (scratch<T>("ab.attention", qRows * C) + r0 * C) : nullptr;
       affn90::runLn(act, gathered, zg, ffwScale, ffwShift, deferAdd ? projected : nullptr,
                     hasTr2 ? Wh(B + ".Transition2") : nullptr, Wh(w1), Wh(B + ".ffwTransition2"),
-                    tg, postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up);
+                    tg, postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up, st.noResidual, attOut);
       fusedFfn = true;
     }
   }

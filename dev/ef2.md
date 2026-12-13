@@ -1318,3 +1318,15 @@ the MSA stack alone over this branch's pair90.cuh: 558.9 / 558.6 -> 551.8 / 548.
 4,226 -> 4,206 / 4,193 at 783. So its pair-side changes (the two-row LayerNorm on the wide tile, the L >= 256 guard on
 EF2_OUT8=3) cost ~3% of the trunk at 132 SMs and the MSA stack returns 1.6%. Ligand bonds, 5CAJ + alignment, twelve
 seeds, before / after: ATP 0.0435 / 0.0447 A (max 0.053 / 0.055), GOL 0.0285 / 0.0234 (max 0.085 / 0.034); pLDDT within 0.03.
+
+**The H100 agent's e4m3 triangle product (P8) and its ESMFold2 tree at 5a6d5e6 on a GH200 (08:10 on 2026-12-13).** With the sources
+taken whole (see dev/af3.md) and the FP8 output projection allowed at 132 SMs from 256 residues, ESMFold2.1 + alignment,
+21 passes, all stages, 62bbeb0 -> this: 662.5 -> 634.5 ms at 261 residues (-4.2%), 2,060 -> 1,955 at 522 (-5.1%), 4,432 ->
+4,207 at 783 (-5.1%); ESMFold2-fast 306.2 -> 292.5 (-4.5%); --no-fp8 level (1,067 / 1,070). Against 28175e1 (1,353 /
+4,087 / 8,939): **2.13x / 2.09x / 2.12x**. With P8 off (EF2_PROD8=0) this tree is level with 62bbeb0: the whole gain is
+the product kept in e4m3 through the output kernels. pLDDT 92.00 / 90.06 / 88.10 -> 91.99 / 90.05 / 88.35. Nothing at the
+ceiling at any probed site, the product included (LF_E8_SAT, 261 / 522 / 783 residues). Ligand bonds, 5CAJ + alignment,
+24 seeds, 9c8a15b / this: GOL 0.0260 / 0.0249 A (one seed past 0.06 each; 0.0285 with P8 off), ATP 0.0443 / 0.0452.
+**ef2 baseline re-recorded**: 6mrr-gol-sep3 (83 residues) is back on the 16-bit output projection - the H100A agent's
+24-seed audit of that input keeps short folds off the FP8 form - and returns to RMSD 1.608 A (1.669 with it; 1.606
+before 38d461b), pLDDT 79.64 -> 79.73, ligand 0.047 -> 0.043.

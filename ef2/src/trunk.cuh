@@ -210,6 +210,21 @@ inline void pairTransition(float* pair, int L, int C, const std::string& Tn) { r
 #include "../../af3/src/tricontract.cuh"
 #include "fp8tri.cuh"
 #include "pair90.cuh"      // (Hopper: the triangle's input and output kernels and the pair transition on wgmma and TMA)
+inline int tri90PlaneSize(int L) {
+  static const bool lp32 = !(getenv("EF2_LP32") && !atoi(getenv("EF2_LP32")));
+  // (H100 PCIe has 50 MB L2 vs GH200's 60 MB: 272..432 and 624 spill L2 in triOutG90K on 114 SMs and lose 1.5-1.8 ms,
+  // while 528 and 688..1008 win -2.1 to -23.5 ms; smCount() >= 120 keeps GH200's full 16-entry table.)
+  static const int faster32_gh[] = { 80, 112, 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008 };
+  static const int faster32_h100[] = { 528, 688, 752, 784, 816, 848, 880, 976, 1008 };
+  int Lp = (L + 15) / 16 * 16;
+  if (lp32 && PAIR16 && fp8TriHopper()) {
+    const bool gh = tri90::smCount() >= 120;
+    const int* tbl = gh ? faster32_gh : faster32_h100;
+    const int nt = gh ? (int)(sizeof(faster32_gh) / sizeof(int)) : (int)(sizeof(faster32_h100) / sizeof(int));
+    for (int ti = 0; ti < nt; ++ti) if (tbl[ti] == Lp) { Lp += 16; break; }
+  }
+  return Lp;
+}
 template <class TA, class TP>
 inline bool triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
                           cudaDataType ta, cudaDataType tp, const std::string& fuseTrans = "") {
@@ -218,23 +233,7 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
   // 1,410 MHz: 3,000 tokens 21.64 ms a call on 3,000-wide planes, 20.50 on 3,008; 2,500: 12.43 on 2,504, 12.19 on 2,512)
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
     if (C == tri90::CZ && tri90::use(L) && !fp8Tensor()) {
-      // (...and to the next 32 at the sizes where cuBLASLt's FP8 contraction is faster on it than on the 16 below - measured on
-      // a GH200 over every 16 from 64 to 1,040, 256 planes, us a call: 272 37 / 288 33, 304 44 / 320 37, 400 82 / 416 68, 432 92 /
-      // 448 75, 528 154 / 544 120, 688 296 / 704 203, 784 319 / 800 276, 1,008 491 / 1,024 440; at the others (464 / 480 79 / 79,
-      // 336 / 352, 208 / 224) the wider plane buys nothing and costs its bytes - 450 residues were 2% slower padded to 480. The
-      // library's tiles decide, so it is a table, not a rule. The input kernel does not run the padding rows. EF2_LP32=0 for 16)
-      static const bool lp32 = !(getenv("EF2_LP32") && !atoi(getenv("EF2_LP32")));
-      // (H100 PCIe has 50 MB L2 vs GH200's 60 MB: 272..432 and 624 spill L2 in triOutG90K on 114 SMs and lose 1.5-1.8 ms,
-      // while 528 and 688..1008 win -2.1 to -23.5 ms; smCount() >= 120 keeps GH200's full 16-entry table.)
-      static const int faster32_gh[] = { 80, 112, 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008 };
-      static const int faster32_h100[] = { 528, 688, 752, 784, 816, 848, 880, 976, 1008 };
-      Lp = (L + 15) / 16 * 16;
-      if (lp32 && PAIR16 && fp8TriHopper()) {
-        const bool gh = tri90::smCount() >= 120;
-        const int* tbl = gh ? faster32_gh : faster32_h100;
-        const int nt = gh ? (int)(sizeof(faster32_gh) / sizeof(int)) : (int)(sizeof(faster32_h100) / sizeof(int));
-        for (int ti = 0; ti < nt; ++ti) if (tbl[ti] == Lp) { Lp += 16; break; }
-      }
+      Lp = tri90PlaneSize(L);
       plane = (size_t)Lp * Lp;
     }
   }
@@ -280,6 +279,21 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       uint8_t* a8 = scratch<uint8_t>("ftri.ab90f8", 2 * plane * C); uint8_t* b8 = a8 + plane * C;
       tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a8, nullptr, L, Lp, !outgoing, true);
       e8Sat("ef2 trunk: triangle planes", a8, 2 * plane * C, plane, (size_t)Lp, (size_t)L);
+#ifdef LF_EF2_BUILD
+      static const bool prod8On = !(getenv("EF2_PROD8") && !atoi(getenv("EF2_PROD8")));
+#else
+      static const bool prod8On = getenv("EF2_PROD8") && atoi(getenv("EF2_PROD8"));
+#endif
+      if (prod8On && tri90::outputMode(L) == 3) {
+        const float pScale = exp2f(-floorf(log2f((float)std::max(L, 256))) - 3.f);
+        uint8_t* prod8 = scratch<uint8_t>("ftri.prod8", plane * C);
+        if (outgoing) triContractTN8(Lp, plane, C, pScale, a8, b8, prod8);
+        else triContractTN8(Lp, plane, C, pScale, b8, a8, prod8);
+        e8Sat("ef2 trunk: triangle product (P8)", prod8, plane * C, plane, (size_t)Lp, (size_t)L);
+        if (!fuseTrans.empty() && tri90::triOutTrans8(prod8, pair, L, Lp, Tn, fuseTrans, pScale)) return true;
+        tri90::triOutGated8(prod8, pair, L, Lp, Tn, pScale);
+        return false;
+      }
       TP* prod8 = scratch<TP>("ftri.prod", plane * C);
       if (outgoing) triContractTN(Lp, plane, C, 1.f, a8, b8, prod8, true);
       else triContractTN(Lp, plane, C, 1.f, b8, a8, prod8, true);
@@ -690,6 +704,29 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
   // 4 passes - 68 tokens 43.2 ms unfused against 52.7 fused; 92: 71.5 / 58.3; 195: 201 / 190;
   // 261: 368 / 320; 476: 1131 / 953
   if (FAST && C == 256 && L >= fused256MinTokens() && fused256Fits()) {
+    static const bool prod8On = !(getenv("EF2_PROD8") && !atoi(getenv("EF2_PROD8")));
+    static const bool fuseOutIn = !(getenv("EF2_FUSE_OUT_IN") && !atoi(getenv("EF2_FUSE_OUT_IN")));
+    static const bool triI8 = getenv("EF2_TRI_I8") && atoi(getenv("EF2_TRI_I8"));
+    if (fuseOutIn && prod8On && !triI8 && PAIR16 && bf16Mma() && fp8TriHopper() && !fp8Tensor() &&
+        tri90::use(L) && tri90::outputMode(L) == 3 && mask == tri90::ONES_MASK) {
+      const int Lp = tri90PlaneSize(L);
+      const size_t plane = (size_t)Lp * Lp;
+      const float pScale = exp2f(-floorf(log2f((float)std::max(L, 256))) - 3.f);
+      uint8_t* a8 = scratch<uint8_t>("ftri.ab90f8", 2 * plane * C); uint8_t* b8 = a8 + plane * C;
+      uint8_t* prod8 = scratch<uint8_t>("ftri.prod8", plane * C);
+      const std::string tOut = B + "triangleMultiplicationOutgoing/";
+      const std::string tIn  = B + "triangleMultiplicationIncoming/";
+      const std::string tTr  = B + "pairTransition/";
+      tri90::triIn(pair, nullptr, tOut, a8, nullptr, L, Lp, false, true);
+      triContractTN8(Lp, plane, C, pScale, b8, a8, prod8);     // swapped (b8,a8) -> Q_out[c][j][i] = P_out[c][i][j]
+      tri90::triOutIn8(prod8, pair, a8, L, Lp, tOut, tIn, pScale);
+      triContractTN8(Lp, plane, C, pScale, b8, a8, prod8);     // incoming contraction -> P_in[c][i][j]
+      if (!tri90::triOutTrans8(prod8, pair, L, Lp, tIn, tTr, pScale)) {
+        tri90::triOutGated8(prod8, pair, L, Lp, tIn, pScale);
+        transition256(pair, (size_t)L * L, C, tTr);
+      }
+      return;
+    }
     triangle256(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
     if (!triangle256(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false, B + "pairTransition/"))
       transition256(pair, (size_t)L * L, C, B + "pairTransition/");
@@ -773,21 +810,22 @@ __global__ void decayUpdateK(float* __restrict__ z, const float* __restrict__ y,
   if (z16Out) z16Out[t] = __float2bfloat16(v);
 }
 // Fused bf16->f32 + add(zInit) + LayerNorm(recycle/norm) for C == 256, a warp per row, the normed rows f16
+template <class Z>
 __global__ void __launch_bounds__(256, 4)
-recycleNormBf16K(const __nv_bfloat16* __restrict__ p16, const float* __restrict__ zInit,
+recycleNormBf16K(const __nv_bfloat16* __restrict__ p16, const Z* __restrict__ zInit,
                  half* __restrict__ out, size_t rows,
                  const float* __restrict__ scale, const float* __restrict__ offset) {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
   if (row >= rows) return;
   int lane = threadIdx.x & 31;
   const __nv_bfloat16* pr = p16 + row * 256;
-  const float* zr = zInit + row * 256;
+  const Z* zr = zInit + row * 256;
   float xv[8];
   float s = 0.f;
   #pragma unroll
   for (int k = 0; k < 8; ++k) {
     int c = k * 32 + lane;
-    float v = __bfloat162float(__ldg(pr + c)) + __ldg(zr + c);
+    float v = __bfloat162float(__ldg(pr + c)) + (float)__ldg(zr + c);
     xv[k] = v;
     s += v;
   }
@@ -947,7 +985,8 @@ static std::function<void(float*, int)> EF2_PASS_MSA;
 // deterministic: no random draw (grad/test_ef2trunk.cu's comparison against af3-any-model; a fold never sets it)
 inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops, bool check,
                          const float* lmZ = nullptr, uint64_t seed = 0, const float* lmHost = nullptr,
-                         bool deterministic = false) {
+                         bool deterministic = false, bool cachedMsa = false) {
+  tri90::invalidateZeroPlane();
   size_t P = (size_t)T * T;
   float* mask = scratch<float>("trunk.mask", P);
   fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);      // every token is real (the token mask is all ones)
@@ -1007,7 +1046,11 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
         // they were f32 rows on TF32 - an approximation at the trunk's own activation precision)
         if (p16Lm) {
           half* xnh = reinterpret_cast<half*>(xn);
-          recycleNormBf16K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
+          if (cachedMsa)
+            recycleNormBf16K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
+                lmBuf16 + r0 * C, reinterpret_cast<const __nv_bfloat16*>(zInitP) + r0 * C, xnh, r,
+                F("recycle/norm/scale"), F("recycle/norm/offset"));
+          else recycleNormBf16K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
               lmBuf16 + r0 * C, zInitP + r0 * C, xnh, r, F("recycle/norm/scale"), F("recycle/norm/offset"));
           gemmHPre(xnh, Fh("recycle/projection"), y, r, C, C);
         } else {
