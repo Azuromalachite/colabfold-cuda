@@ -1382,3 +1382,11 @@ In the harness (dev/probes/a100-transition-i8-bench.cu, us a call at 261 / 522 /
   block; dev/probes/a100-transition-two-tiles-a-warp.patch): the s8 rows are 64 registers, the 16 x 256 f16
   accumulators 128, the chunk's hidden sums 32 - ptxas takes all 255 and a 528-byte stack frame: 628 / 2,120 / 4,698.
   The one form that halves the traffic does not fit a thread's registers at 256 channels.
+
+### --use_fast_math for ef2, as af3 and af2 build with: 0.25%, not taken (A100, 2026-12-13)
+
+build.sh compiles af3 and af2 with --use_fast_math (2% of an AlphaFold 3 fold, measured by leaving it out) and ef2
+without. ESMFold2.1 with it, protocol flags, the pushed build -> with the flag, two runs each: 261 tokens trunk
+1,934 / 1,938 -> 1,932 / 1,934 ms, sampler 430 / 431 -> 426 / 426; --no-fp8 trunk 2,392 -> 2,385, sampler 431 -> 427;
+522 tokens trunk 7,007 / 7,024 -> 7,001 / 7,009, sampler 844 -> 838. pLDDT 97.16 -> 97.18 and 89.93 -> 90.03. Six
+milliseconds of 2,420 for different rounding in every fold of five ports' shared code: not taken.

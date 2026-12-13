@@ -11,7 +11,7 @@ mkdir -p $B/tree
 rsync -a --delete --exclude .git --exclude 'cf-*' --exclude '*.o' --exclude fixtures --exclude docs --exclude bench "$here/" $B/tree/
 python3 "$here/dev/a100/stub.py" "$here/dev/a100/keep_kernels.txt" $(find $B/tree/af3/src $B/tree/ef2/src $B/tree/cpp/af3 $B/tree/plm \( -name '*.cu*' -o -name '*.h' \) 2>/dev/null | sort)
 cd $B/tree/af3
-F="${OPT:--O0} -std=c++17 -arch=sm_80 --split-compile 0 --default-stream per-thread -I$(dirname "$(dirname "$(command -v nvcc)")")/extras/CUPTI/include $NVFLAGS"
+F="${OPT:--O0} -std=c++17 -arch=sm_80 --split-compile 0 --default-stream per-thread --use_fast_math -I$(dirname "$(dirname "$(command -v nvcc)")")/extras/CUPTI/include $NVFLAGS"
 nvcc $F -c src/fp8pair.cu -o $B/dev.fp8pair.o 2>$B/dev.fp8pair.log &
 nvcc $F -c src/af3.cu -o $B/dev.af3.o 2>$B/dev.af3.log || { grep -B2 -A3 " error" $B/dev.af3.log | head -40; exit 1; }
 wait

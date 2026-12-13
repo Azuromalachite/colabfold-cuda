@@ -4241,3 +4241,11 @@ and on f16 forms this branch measured out (d3cc2102's class, two gate cases move
 (Checked that the batched path is the one that ran: a temporary print in it reports it on for all 52,200 rows - 200
 levels x 261 tokens - of each fold, diffusion 836.7 / 839.7 ms against the dev baseline's 840.3 / 840.7. Level it is.
 The applied form, print included: dev/probes/a100-opus-preg-with-probe.patch.)
+
+### The dev build was missing --use_fast_math: that flag is 2% of an AlphaFold 3 fold (2026-12-13)
+
+dev/a100/fastbuild.sh now passes build.sh's --use_fast_math for af3: its fold is the full build's to the tenth of a
+millisecond (1,671.6 / 1,672.3 against 1,671.4 / 1,671.6 ms at 261 tokens), where without the flag it read 1,704.
+The standalone harnesses of this section were compiled without it too; the pair attention's rewrites re-timed with
+it: the kernel 137 / 665 / 2,018 us, gate rows staged 150 / 761 / 2,294, query rows staged 142 / 710 / 2,141, both 146
+/ 747 / 2,270, queries pre-scaled 136 / 688 / 2,118 - the same verdicts.
