@@ -37,3 +37,15 @@ approximation passes `dev/seedspread.py` against main at 261 and 500+ tokens wit
 - 2026-12-13: list written. #3 implemented and in validation. #8 and #10 closed by measurement. Starting #1 with the
   toutg + tin seam (the triangle's outgoing output and incoming input), on the pattern of ESMFold2's triOutIn90K.
 - 2026-12-13 night: #3 committed (dev/af3.md has its three rounds and every check).
+- 2026-12-13 night, #1 sized before any code. The seam toutg90K + tin90K (the outgoing triangle's output, the incoming
+  triangle's input) is 90 + 115 us a pair at 522 tokens, 1,576 pairs a Boltz-2 fold: 12.4% of the fold between them.
+  A fused kernel saves one pair read (35 MB), one tile wait and one launch a seam, and the second kernel's operands are
+  already in shared memory. ESMFold2's precedent: its triOutIn90K switched off (EF2_FUSE_OUT_IN=0) costs 3.4% of that
+  trunk. Estimate here: 25-35 us a seam, 1.5-2% of a fold a seam, four seams a block.
+  The constraint is SHARED MEMORY, not arithmetic: tin90K keeps its 512-640-column f16 weight resident (128-160 KB) and
+  toutg90K keeps Wout + Wg (64 KB) beside 128 KB of stages - together 320 KB against 227. So the fused form must either
+  (a) hold the input weights e4m3 (64 KB: the default column only) with one stage a warpgroup, ~224 KB, or
+  (b) stream the weights through a ring as ESMFold2's fused kernels do (both columns, ~1 MB of weight traffic a tile).
+  First build: (a), on toutg90K's skeleton with tin90K's product step grafted after the residual, E8 planes as tin90K
+  writes them; harness = the two kernels' dumps back to back, byte-compared to toutg90K + tin90K's outputs (the fused
+  form must be EXACT against the pair of them). Then (b) for --no-fp8.
