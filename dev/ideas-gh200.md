@@ -32,6 +32,7 @@ approximation passes `dev/seedspread.py` against main at 261 and 500+ tokens wit
 | 9 | Values and row sum in one product (an extra "ones" column of V) | tensor instructions | ~1% (the row-sum product is 1.6% of flash90K) | low | H100A has it (731f257, 162802f); to be taken through the H100 branch |
 | 10 | Samples as parallel graph branches (ESMFold2's lanes) for cf-af3's sampler | launches | none: the sampler is already batched and the card is at its cap | - | DEAD (OPUS measured two processes of three samples: slower) |
 | 11 | Sparse tensor-core products (mma.sp / wgmma ... sp): 2x the 16-bit rate for an operand with 2:4 structured sparsity (the user's question, 2026-12-13) | arithmetic rate, the 16-bit column | 2x on a stage's products IF its weights can be 2:4 | our operands are dense; an exact split into two 2:4 halves costs the same instructions; pruning weights to 2:4 drops half of each product's terms - an approximation of the MODEL, against the no-skipping rule unless the user allows it | OPEN: a software test (prune one stage's weights 2:4, no new kernel, seed-spread) would settle it in an hour - waiting for the user's word |
+| 12 | A precision schedule across the recycles: the first ten passes on far cruder (cheaper) arithmetic than is accepted today, the last pass as it is - every pass and operation still runs | arithmetic rate of 10/11 of the trunk | whatever the cheap forms give: 2:4 sparse products at twice the rate are the candidate | accuracy; needs forms that ARE cheaper | MEASURED 2026-12-13: 10-20% noise a pass is tolerated (dev/af3.md); the 2:4 pruning test is next |
 
 ## Log
 
@@ -63,3 +64,6 @@ approximation passes `dev/seedspread.py` against main at 261 and 500+ tokens wit
   weights (128 KB) beside toutg's 192 KB of stages and weights, so it must be rebuilt on ESMFold2's pattern - a producer
   warpgroup streaming weight slices to two consumer warpgroups in lockstep - not grafted onto toutg90K. That is a new
   ~600-line kernel a seam; started as its own piece of work, nothing built yet.
+- 2026-12-13 night, #12: AF3_DRAFT_NOISE (noise after every pass but the last) - AlphaFold 3 keeps its final structure inside
+  the seed spread up to 20% of rms a pass at 261 and 522 tokens and breaks at 50%. AF3_DRAFT_SPARSE (weights pruned 2:4
+  for every pass but the last, a control, an all-passes arm) is built; results next.

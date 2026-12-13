@@ -23,6 +23,32 @@
 #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
 #include "profile.cuh"
 
+// (AF3_DRAFT_NOISE's two kernels: a tensor's sum of squares, and Gaussian noise added to it - counter-based, so a fold is
+// the same fold for the same seed)
+template <class T> __global__ void draftSumSqK(const T* x, size_t n, double* acc) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  float v = i < n ? (float)x[i] : 0.f; v *= v;
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  if ((threadIdx.x & 31) == 0) atomicAdd(acc, (double)v);
+}
+// (AF3_DRAFT_SPARSE: every quartet of a weight keeps its two largest magnitudes - what a 2:4 sparse tensor-core product takes)
+__global__ void draftPrune24K(float* w, size_t n) {
+  const size_t q = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (4 * q + 3 >= n) return;
+  float* v = w + 4 * q;
+  int lo0 = 0; for (int i = 1; i < 4; ++i) if (fabsf(v[i]) < fabsf(v[lo0])) lo0 = i;
+  int lo1 = lo0 == 0 ? 1 : 0; for (int i = 0; i < 4; ++i) if (i != lo0 && fabsf(v[i]) < fabsf(v[lo1])) lo1 = i;
+  v[lo0] = 0.f; v[lo1] = 0.f;
+}
+template <class T> __global__ void draftNoiseK(T* x, size_t n, float sd, uint64_t salt) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  auto mix = [](uint64_t z) { z += 0x9E3779B97F4A7C15ull; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; return z ^ (z >> 31); };
+  const uint64_t h = mix(salt ^ mix(i));
+  const float u1 = fmaxf((float)(h >> 40) * (1.f / 16777216.f), 1e-7f), u2 = (float)((h >> 16) & 0xFFFFFF) * (1.f / 16777216.f);
+  x[i] = (T)((float)x[i] + sd * sqrtf(-2.f * logf(u1)) * cospif(2.f * u2));
+}
+
 // Whether the fold's pair stays bf16 PAST the trunk too (af3.cu's TRUNK_PAIR16): on a card short of room, where
 // every reader after the trunk takes bf16 rows - the distogram's contacts, the streamed diffusion preparation and the
 // confidence head - so the f32 pair is never made. Not for OpenDDE (its expander reads f32). foldFits sizes a
@@ -593,6 +619,24 @@ static int foldMain(int argc, char** argv) {
     const int lastPass = M.flag("trunk.dialect.recycleFromInit") ? std::max(1, recycles) - 1 : recycles;
     if (tapContacts) TAP().reserve(lastPass + 1, (size_t)t.n * t.n);
     auto afterPass = [&](int pass) {
+      // AF3_DRAFT_NOISE=<relative rms> (an EXPERIMENT, dev/ideas-gh200.md #12): Gaussian noise of that fraction of the tensor's
+      // rms added to the pair and the single after every pass but the last - how crude may the early recycles be before the
+      // last one's output moves? Nothing without the variable.
+      static const float draftNoise = getenv("AF3_DRAFT_NOISE") ? (float)atof(getenv("AF3_DRAFT_NOISE")) : 0.f;
+      if (draftNoise > 0.f && pass < lastPass) {
+        static double* acc = nullptr; if (!acc) CK(cudaMalloc(&acc, 8));
+        auto perturb = [&](void* x, size_t cnt, bool bf, uint64_t salt) {
+          double sum = 0; CK(cudaMemsetAsync(acc, 0, 8, STREAM));
+          if (bf) draftSumSqK<__nv_bfloat16><<<blocks(cnt), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(x), cnt, acc);
+          else draftSumSqK<float><<<blocks(cnt), 256, 0, STREAM>>>(reinterpret_cast<const float*>(x), cnt, acc);
+          CK(cudaMemcpyAsync(&sum, acc, 8, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
+          const float sd = draftNoise * (float)sqrt(sum / (double)cnt);
+          if (bf) draftNoiseK<__nv_bfloat16><<<blocks(cnt), 256, 0, STREAM>>>(reinterpret_cast<__nv_bfloat16*>(x), cnt, sd, salt);
+          else draftNoiseK<float><<<blocks(cnt), 256, 0, STREAM>>>(reinterpret_cast<float*>(x), cnt, sd, salt);
+        };
+        perturb(t.pair, (size_t)t.n * t.n * t.C, t.p16, 0x9E3779B97F4A7C15ull * (uint64_t)(pass + 1));
+        perturb(t.single, (size_t)t.n * t.Cs, false, 0xC2B2AE3D27D4EB4Full * (uint64_t)(pass + 1));
+      }
       if (!tapContacts) return;
       int bins = (int)M.meta("trunk.distogram.bins");
       size_t pairs = (size_t)t.n * t.n;
@@ -626,6 +670,40 @@ static int foldMain(int argc, char** argv) {
     LEVER_FLOOR = SCRATCH_DIRECT ? (size_t)t.n * t.n * t.C * 2 : 0;
     ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
+    // AF3_DRAFT_SPARSE (an EXPERIMENT, dev/ideas-gh200.md #12; nothing without the variable): 1 - every trunk weight of 16,384
+    // elements or more pruned 2:4 for every pass but the LAST, which runs on the weights as they are; 2 - the same
+    // machinery without the pruning (the control: must reproduce the plain fold); 3 - pruned for every pass. The passes
+    // run eagerly (no captured graph: its kernels would keep the derived copies of the pruned weights).
+    static const int draftSparse = getenv("AF3_DRAFT_SPARSE") ? atoi(getenv("AF3_DRAFT_SPARSE")) : 0;
+    std::vector<std::pair<float*, std::vector<float>>> draftSaved;
+    const bool graphsWere = GRAPHS;
+    if (draftSparse) {
+      GRAPHS = false;
+      size_t total = 0;
+      CK(cudaStreamSynchronize(STREAM));
+      for (auto& kv : M.index) {
+        const std::string& name = kv.first;
+        if (name.compare(0, 6, "trunk.") || !M.has(name) || M.len(name) < 16384 || (M.len(name) & 3)) continue;
+        float* d = const_cast<float*>(M.dev(name));
+        if (!d) continue;
+        std::vector<float> host(M.len(name));
+        CK(cudaMemcpy(host.data(), d, host.size() * 4, cudaMemcpyDeviceToHost));
+        if (draftSparse != 2) draftPrune24K<<<blocks(host.size() / 4), 256, 0, STREAM>>>(d, host.size());
+        total += host.size();
+        draftSaved.emplace_back(d, std::move(host));
+      }
+      CK(cudaStreamSynchronize(STREAM));
+      forgetDerivedWeights();
+      fprintf(stderr, "draft-sparse %d: %zu trunk weights, %.1f M elements%s\n", draftSparse, draftSaved.size(), total / 1e6, draftSparse == 2 ? " (control: not pruned)" : " pruned 2:4");
+    }
+    auto draftRestore = [&] {
+      if (draftSaved.empty()) return;
+      CK(cudaStreamSynchronize(STREAM));
+      for (auto& sv : draftSaved) CK(cudaMemcpy(sv.first, sv.second.data(), sv.second.size() * 4, cudaMemcpyHostToDevice));
+      draftSaved.clear();
+      forgetDerivedWeights();
+      GRAPHS = graphsWere;
+    };
     for (int pass = 0; pass <= lastPass; ++pass) {
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
       // no host code - so from the second replay on every pass drew the CAPTURED pass's rows again (passes 4-9 of a
@@ -633,6 +711,7 @@ static int foldMain(int argc, char** argv) {
       // tokens) lost its later passes' fresh MSA draws; against genuine OpenDDE on CASP17 30zr seed 106 (same draws,
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
       t.pass = pass;
+      if (draftSparse && draftSparse != 3 && pass == lastPass) draftRestore();      // (the last pass on the weights as they are)
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);

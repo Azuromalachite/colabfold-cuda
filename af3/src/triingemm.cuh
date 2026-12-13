@@ -362,7 +362,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
     static const bool h100 = [] {
       if (!hopperKernels()) return false;
       int dev, sms; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-      return sms == 114;
+      return sms == 114 || sms == 132;      // (132: the GH200 - measured 2026-12-13, dev/af3.md)
     }();
     if (h100 && !tr && !tinw90::enabled() && np % 8 == 0 && cs == (size_t)np * np && n >= h90TriMin()) {
       const half* w = triInGemmWeights(pre, C, true);

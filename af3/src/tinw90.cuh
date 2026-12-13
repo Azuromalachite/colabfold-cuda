@@ -658,7 +658,7 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
   const int G = std::max(1, sms / LY::NT);
   // (AF3_TINW_FORM=1: the first form - a weight tile resident, the plane streamed)
   static const int form = getenv("AF3_TINW_FORM") ? atoi(getenv("AF3_TINW_FORM")) : 2;
-  const bool direct = sms == 114 && form == 2 && !e8 && pp == cs && pp % 64 == 0;
+  const bool direct = (sms == 114 || sms == 132) && form == 2 && !e8 && pp == cs && pp % 64 == 0;
   auto& w8 = packed[direct ? key + ".gate8" : key];
   if (!w8.first) {
     const size_t e = (size_t)LY::NT * 128 * C;

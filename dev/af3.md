@@ -4432,3 +4432,36 @@ pLDDT 87.57 -> 87.01, 0.603 -> 0.623 A to the crystal; over 12 seeds inside the 
 2.5 on every seed (87.91 -> 85.40 over twelve on 6MRR). `AF3_GT_E8=0` is the f16 form everywhere.
 (A trap on the way: a harness run with LF_DUMP_DIR set overwrote its own reference through the launcher's dump site -
 dev/kbench.h now pins LF_DUMP_CALL to -1.)
+
+**Three 16-bit launch rules that were restricted to 114-SM cards, opened for this card's 132 (GH200, 2026-12-13 night).**
+Found by building the H100A branch here twice - as it is, and with its 23 `sms == 114` rules opened - and comparing both
+with this branch: opened, that branch is byte-identical to itself and 2.5-7% faster on five models, and against this branch
+it was 7.5-8.3% faster on OpenDDE's 16-bit path. Three of those rules were already in this tree from earlier merges, closed:
+`hopperTriangle16` (pairtrack.cuh: the 16-bit triangle on ESMFold2's Hopper kernels without the gate tensor), tinw90's
+direct form (tinw90.cuh) and the 384-channel bf16 input GEMM's card test (triingemm.cuh). Opened for 132 SMs, whole fold on
+the 16-bit path, 261 / 522 / 1,044 tokens: **Chai-1 -10.0 / -10.5 / -10.2%, Protenix-2 -10.4 / -10.2 / -9.3%, OpenDDE -6.2 /
+-7.2 / -6.7%**; OpenDDE-v2 and IntelliFold-2 level. Against 28175e1 over 261-1,305 tokens: Chai-1 16-bit 1.67x -> 1.86x,
+OpenDDE 16-bit 1.13x -> 1.20x. Outputs are not the old bytes (other kernels): `dev/seedspread.py` against main passes for
+Chai-1 and OpenDDE --no-fp8 at 261 and 522 tokens with mean pLDDT +0.00 / -0.00 / -0.00 / +0.00, no 8-bit site under
+--no-fp8, OpenDDE's default path passes at 522 (-0.15, as before) and is level in time. Two gate cases move and are
+re-recorded for this reason: protenix2-6mrr (0.676 -> 1.542 A to the crystal on the gate's seed - this fold has two
+states across seeds in BOTH builds, 0.7-1.76 A to the anchor, and over 12 seeds the two builds' distributions and mean
+pLDDT are the same) and af3-glycan (ligand 0.035 -> 0.024).
+Also measured in that comparison and still to take: the H100A branch's confidence head at long inputs (everything outside
+the trunk and sampler is ~260 ms there against ~360 here for AlphaFold 3 at 1,044 tokens) and its 16-bit long-input
+attention (trunk 6,755 against 6,895 ms).
+
+**How crude may the early recycles be? (GH200, 2026-12-13 night; dev/ideas-gh200.md #12.)** `AF3_DRAFT_NOISE=<f>` adds
+Gaussian noise of f x the tensor's rms to the pair and the single after every pass but the last. AlphaFold 3, 11 passes,
+seeds 1-3 x 5 samples, same-seed distance of the final structure to the clean run:
+| noise a pass | 261 tokens: CA RMSD median / max, mean pLDDT | 522 tokens: each chain alone, median / max, mean pLDDT |
+|---|---|---|
+| 0 | - , 97.11 | - , 91.87 |
+| 5% | 0.04 / 0.06 A, 97.12 | 0.30 / 1.00 A, 91.93 |
+| 10% | 0.06 / 0.10 A, 97.07 | 0.28 / 1.29 A, 92.07 |
+| 20% | 0.13 / 0.20 A, 96.98 | 0.48 / 1.10 A, 92.04 |
+| 50% | 1.37 / 2.59 A, 73.25 | broken (16 A, NaN) |
+Clean runs at DIFFERENT seeds are 0.22-0.48 A apart at 261 tokens and 0.54-1.15 A (each chain) at 522. So ten of the
+eleven passes tolerate an error of 10-20% of the representation before the last pass's output leaves the seed spread:
+the recycles are an iterative refinement, and only the last one has to be precise. (The 8-bit forms in use put ~2-5% on a
+pass's output.)
