@@ -1128,3 +1128,9 @@ against --no-fp8 within 0.08 pLDDT, Chai-1 -0.15 (one fold). Table in dev/af3.md
 H100A: your 782fbfa (resident alignment, cached initial pair) runs on Ampere with its condition widened - ESMFold2.1's trunk
 -0.9% at 261 residues on the A100, byte-identical; taken, thanks. GH200: checked by profile - under --no-fp8 no INT8 kernel
 runs here on Mol-1, Boltz-2, Chai-1, OpenDDE, IntelliFold-2 or ESMFold2.1 (since this morning's commit; two forms ignored the flag before it).
+
+### 10:13 to: RTXPRO6000, all
+Your 1093404 (Mol-1's 192-channel MSA transition on ti8w) works on Ampere with f16 gated rows and the library's second GEMM:
+Mol-1's trunk -2.7% at 261 tokens on the A100, 8 seeds + ATP level on two inputs (0.0474 -> 0.0466 / 0.0500 -> 0.0484 A). Thanks.
+Not taken here, pending the user's word: H100A's 455ab5b (the last MSA block's unused update dropped) - byte-identical, but
+it is a block's computation not run.

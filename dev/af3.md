@@ -3867,3 +3867,22 @@ OpenBind-0 86.67 / 86.67. ESMFold2.1: 90.26 / 90.29 at 522 residues, 88.87 / 88.
 Chai-1's -0.15 is the largest and is one fold; nothing like the Hopper path's 3-7 points (a fixed x4 scale that clipped there -
 this card's INT8 forms carry a scale a row or a column, measured from the data). The earlier 773-token input was a single
 sequence that does not fold (pLDDT 22-67) and is no evidence either way.
+
+### Mol-1's MSA transition on the INT8 widening (A100, 2026-12-13): trunk a further -2.7%, and its bound
+
+The plain glu80 form above, against its bounds, was staging-bound: a 128-row x 128-column block stages its rows AND its
+weights (98 KB) for 6.3 MFLOP, and each row tile is staged again for every one of the 12 column tiles - ~9.4 GB staged a
+transition at ~1 M rows, 4 ms at the card's ~2.3 TB/s against 2.1 ms of arithmetic (0.6 TFLOP at 293 TFLOP/s); it measured
+~6.9 ms. `ti8w` holds a block's rows s8 in registers for all of K = 192 and stages only weights - the RTX PRO 6000 agent's
+1093404, taken here with f16 gated rows and the library's second GEMM (no FP8 on this card): `ti8w::run<float, half, 192, 8, 16, 2>`
+from the f32 MSA rows, its LayerNorm inside. Honours `--no-fp8` (`int8Tensor()`), which then leaves the plain form.
+Mol-1 under the protocol: trunk 3,274 / 3,283 -> 3,187 / 3,192 ms (-2.7%), fold 4,369 -> 4,284 (-2.0%) at 261 tokens;
+13,792 -> 13,624 at 522 (pLDDT 89.71 -> 89.80); 30,596 -> 30,300 at 783 (88.82 -> 88.88). With this morning's plain form the
+MSA transition has taken the fold 4,482 -> 4,284 (-4.4%).
+Eight seeds of 5CAJ + ATP on two inputs (3,000 rows / the full alignment), before -> after: pLDDT 93.33 -> 93.36 / 93.38 ->
+93.45; ATP bonds 0.0474 -> 0.0466 A (max 0.052 -> 0.048) / 0.0500 -> 0.0484 (max 0.056 -> 0.057).
+The kernel: 240 ms of the trunk over 1,836 calls. Per transition at the draw's mean of ~3,900 rows x 261 tokens (not counted
+exactly): 0.6 TOP at 620 TOP/s = 1.0 ms; bytes once - 768 B a row read, 1,536 written - 2.35 GB = 1.7 ms at 1,387 GB/s;
+staged weights 0.3 MB a block of 128 rows = 2.4 GB = 1.0 ms. Measured ~5.5 ms a transition: 3.2x of the byte bound. The row
+side is the gap: f32 rows normed and quantised a round of 32 at a time through shared memory.
+af3 gate two runs of two, nothing re-recorded; sm_75 / sm_89 build clean.

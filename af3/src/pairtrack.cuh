@@ -1613,6 +1613,27 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     }
     return;
   }
+  // (an f32 tensor 192 wide - Mol-1's MSA - on the INT8 widening on an Ampere card: the RTX PRO 6000 agent's 1093404 with f16
+  // gated rows and the library's second GEMM. The LayerNorm, the widening and its SwiGLU in ti8w's one kernel, the rows s8 in
+  // registers for all of K = 192; glu80's plain form below re-staged the rows for each of its 12 column tiles)
+  if constexpr (std::is_same_v<T, half>) {
+    using G1 = ti8w::Geo<192, 8, 16>;
+    static const bool msa192 = ccMajor() == 8 && int8Tensor() && smHolds(2, G1::smem());
+    if (msa192 && !xnGiven && !PAIR16 && !RESIDUAL_INTO && C == 192 && I % 16 == 0 && rows >= 16384) {
+      const unsigned char* wq = i8Packed(pre + ".ti8w", (size_t)(I / 16) * G1::CHUNK,
+                                         [&](unsigned char* d) { ti8w::quantiseW1<192, 16>(Wh(pre + ".transition1"), d, I); });
+      static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+      const size_t wave = (size_t)sms * 2 * G1::R;
+      const size_t rowsPer = std::max<size_t>(wave, (CHUNK / 2) / I / wave * wave);
+      half* gated = scratch<half>("tr.gated", std::min(rowsPer, rows) * I);
+      for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+        const size_t r = std::min(rowsPer, rows - r0);
+        ti8w::run<float, half, 192, 8, 16, 2>(x + r0 * C, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, gated, r, I);
+        linearIntoPairRows<T>(gated, into(x), r0, r, I, C, pre + ".transition2", "tr.x");
+      }
+      return;
+    }
+  }
   // every row in one pass where the card has the room (OpenDDE at 255 tokens: the trunk's transitions 370 -> 353
   // ms for 0.6 GB; chunks of 1-8k rows, small enough for L2 to hold the widening, are 397-615 - the GEMMs lose more)
   size_t rowsPer = std::max<size_t>(1, CHUNK / (2 * I));
