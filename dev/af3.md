@@ -3856,3 +3856,14 @@ At length (5CAJ's homodimer, 522 tokens, with its alignment; mean pLDDT of two f
 88.54, Boltz-2 93.91 / 93.90, Chai-1 90.66 / 90.64, Protenix-2 90.62 / 90.64, OpenDDE 91.34 / 91.50, Mol-1 89.75 / 89.81,
 IntelliFold-2 89.55 / 89.53, OpenDDE-v2 88.41 / 88.44, RoseTTAFold3 82.82 / 82.82, OpenBind-0 88.52 / 88.53. The 8-bit forms
 hold at 522 on this card (OpenDDE -0.16 and Mol-1 -0.06 are the largest); 783 tokens is being run.
+
+### The 8-bit forms at 783 tokens (A100, 2026-12-13): they hold
+
+5CAJ's homotrimer with its alignment, protocol, one fold's mean pLDDT over 5 samples, default / `--no-fp8` (and the fold's ms):
+AlphaFold 3 86.55 / 86.54 (10,861 / 11,082), Boltz-2 92.97 / 92.95 (16,356 / 17,191), Chai-1 89.84 / 89.99 (18,910 / 21,542),
+Protenix-2 88.55 / 88.54 (21,241 / 24,409), OpenDDE 89.60 / 89.57 (34,887 / 42,657), Mol-1 88.82 / 88.82 (30,599 / 37,645),
+IntelliFold-2 86.34 / 86.26 (45,562 / 57,442), OpenDDE-v2 86.80 / 86.81 (49,724 / 61,304), RoseTTAFold3 82.56 / 82.56,
+OpenBind-0 86.67 / 86.67. ESMFold2.1: 90.26 / 90.29 at 522 residues, 88.87 / 88.85 at 783.
+Chai-1's -0.15 is the largest and is one fold; nothing like the Hopper path's 3-7 points (a fixed x4 scale that clipped there -
+this card's INT8 forms carry a scale a row or a column, measured from the data). The earlier 773-token input was a single
+sequence that does not fold (pLDDT 22-67) and is no evidence either way.
