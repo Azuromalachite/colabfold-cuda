@@ -3602,3 +3602,16 @@ af3 gate all ok and served, nothing re-recorded; sm_75 and sm_89 compile clean.
   (1,404 a wave) the diffusion is 846 -> 845 ms; at 16, 856; at 21, 870 (the kernel 7.2 -> 8.1 -> 10.1 us a call as its
   registers shrink). Level at best; left at 8. (Its s8-row form, upi8's operand, is 9.6 us against 7.2: the row maximum's
   second barrier is 2.4 us of the 13 the s8 widening saves.)
+
+### Not taken: the denoiser's DOWN projection as an INT8 kernel (A100, 2026-12-13) - the accuracy holds, the time does not
+
+1,305 x 1,536 -> 768, the library's f16 product 23.6 us a call (3.08 G multiply-adds: 10.5 us at 293 TFLOP/s, 5.0 us
+at the s8 rate).
+- **accuracy (emulated, eight seeds x five samples, 5CAJ + alignment + ATP)**: the gated rows on an s8 grid at a
+  128-column span's maximum or at the whole row's, the weights at a column's: pLDDT 94.24 / 94.24 against 94.24, ATP bond
+  rms 0.0465 / 0.0466 against 0.0464 A, side chains 0.0440 all three, the same seed 0.01-0.08 A apart in CA. Fine.
+- **time (standalone kernel, a scale a 64-wide span, cp.async stages, s8 m16n8k32)**: best 32.4 us (80 x 128 tiles, 8
+  warps), 33.0 (80 x 64, 4 warps, two an SM), 34.8 (160 x 64), 52.8 (160 x 128). A whole-row scale is `upi8`'s own loop
+  over the same count of products, 27 us there. Neither beats 23.6: the widening won because it replaced a product AND
+  the SwiGLU pass over 8 MB; here there is only the product, and the library's is already at 2.2x of its bound.
+Nothing built in the port.
