@@ -73,3 +73,6 @@ approximation passes `dev/seedspread.py` against main at 261 and 500+ tokens wit
   So sparse products are usable in the early recycles with a slightly gentler schedule. Upside sized at ~6-7% of a fold
   (only weight-operand products can be sparse) for a rebuild of every product kernel with the weight as the sparse A
   operand. Next: one sparse product in a harness, to see whether the instruction delivers twice the rate here.
+- 2026-12-13 night, #11: dev/probes/wgmma_sp.cu - the sparse instruction assembles and runs on this card; e4m3 2:4 sparse
+  1,657 TFLOPS-equivalent against e4m3 dense 939 and f16 dense 511-782. The weight is the sparse A operand (registers +
+  metadata), activations B in shared memory. Next: the pair transition's products rebuilt that way for the early passes.

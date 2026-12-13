@@ -4487,3 +4487,19 @@ the contraction and the attention's two products are activations on both sides. 
 kernel has to be rebuilt with the WEIGHT as the sparse A operand (64 output channels an instruction) and the activations
 as B from shared memory - the reverse of every product kernel here. Not started; the measurement that decides it is one
 sparse product in a harness (does `wgmma ... sp` deliver its rate on this card under the power cap?).
+
+**The sparse tensor-core instruction on this card (GH200, 2026-12-13 night; dev/probes/wgmma_sp.cu).** One warpgroup an SM,
+A in registers, B in shared memory, eight chained products an iteration covering K = 128 of an m64 n128 product,
+`wgmma.mma_async.sp.sync.aligned.m64n128k32.f32.f16.f16 d, a, b-desc, meta, 0, 1, 1, 1, 0` (and `...k64.f32.e4m3.e4m3 d, a,
+b-desc, meta, 0, 1, 1, 1`) - both assemble and run on sm_90a. Dense-equivalent rate (the K covered, as if dense):
+| form | TFLOPS-equivalent |
+|---|---|
+| f16 dense, k16 x 8 | 511-782 (by code layout; 782 alone in its binary) |
+| f16 2:4 sparse, k32 x 4 | 880-957 |
+| e4m3 dense, k32 x 4 | 939 |
+| **e4m3 2:4 sparse, k64 x 2** | **1,657** |
+So the instruction does deliver: e4m3 sparse is 1.76x e4m3 dense and 2.1-3.2x f16 dense. The sparse operand is A - here
+the WEIGHT, in registers with its metadata word - and the activations are B from shared memory: the reverse of this
+port's product kernels (activations in registers, weights streamed through shared memory), with 64 OUTPUT channels an
+instruction. With the early-recycle result above (ten pruned passes + an exact last one inside or at the seed spread),
+this is a real form for the first ten passes of the weight-operand products; each such kernel has to be rebuilt for it.
