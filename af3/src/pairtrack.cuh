@@ -2353,6 +2353,33 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const bool trOut = tr && !RESIDUAL_UNTRANSPOSED && r0 == 0 && rows == (size_t)n;
       if (b8 && PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {      // (flash8 into bf16, transposed for the column direction)
         using B16 = __nv_bfloat16;
+        // (the attention's output e4m3 too - at FLASH8_OUT_SCALE, a byte an element - and the output projection an FP8 GEMM into
+        // the bf16 pair: half the bytes out of flash8 and into the projection. Chai-1's trunk 301 -> 298 ms at 261 tokens, 792 ->
+        // 770 at 512, 3,529 -> 3,464 at 1,024; ligand bonds over 24 seeds 0.0435 -> 0.0432 A (Protenix-2 0.0485 -> 0.0485).
+        // AF3_GI8_O8=0: the bf16 output and GEMM)
+        static const bool o8On = !(getenv("AF3_GI8_O8") && !atoi(getenv("AF3_GI8_O8")));
+        if (o8On) {
+          static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
+          static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+          (void)hook;
+          const half* wo = Wh(pre + ".outputProjection");
+          auto& w8 = packed8[wo];
+          if (!w8.first) {                                   // [C (n)][Wd (k)] e4m3 at a power of two
+            const half* km = ptc::kMajor(wo, Wd, C);
+            const size_t e = (size_t)Wd * C;
+            const float mx = tri90::absMaxH(km, e);
+            w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+            w8.first = tri90_wpool8(e);
+            tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+          }
+          uint8_t* g8 = scratch<uint8_t>("grid.gathered8", prs * Wd);
+          flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, reinterpret_cast<half*>(g8), n, heads, rows, scale, nullptr, -1, false, true,
+                    3 | 16 | (trOut ? 4 : 0), D);
+          endG256K8();
+          fp8GemmTN(C, (int)prs, Wd, 1.f / (w8.second * FLASH8_OUT_SCALE), w8.first, Wd, 0, g8, Wd, 0, pairRow(into(pair), r0 * n, C), C, 0, 1,
+                    CUDA_R_16BF, 1.f);
+          continue;
+        }
         B16* g16 = scratch<B16>("grid.gathered", prs * Wd);
         flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, reinterpret_cast<half*>(g16), n, heads, rows, scale, nullptr, -1, false, true,
                   3 | 8 | (trOut ? 4 : 0), D);

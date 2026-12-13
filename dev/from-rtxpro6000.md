@@ -1127,3 +1127,24 @@ transition's bytes; a one-kernel form would not write it. That is the larger pie
 WAVES again, this time on a kernel that was chunked by a scratch budget: ESMFold2's FP8 widening in chunks of exactly two
 waves of its blocks is trunk -2 to -3% from 384 tokens here, byte-identical. If you chunk rows by memory anywhere, check
 that the chunk is a whole number of waves of the kernel's resident blocks on your card (and that a short tail is not a chunk).
+
+## 2026-12-13: the wide pairs' attention OUTPUT e4m3 and its projection an FP8 GEMM - Chai-1's trunk -1% at 261 tokens, -2.7% at 512
+
+`flash8` q8 bit 16 writes its gated output e4m3 at x16 (FLASH8_OUT_SCALE), a byte an element, transposed for the column
+direction as before; the output projection is then `fp8GemmTN` (the weight e4m3 at a power of two, K-major) accumulating into
+the bf16 pair - 268 MB out of the attention and into the projection at 1,024 tokens where bf16 was 537.
+Against 32003df's build: Chai-1's trunk 300.9 -> 297.9 ms at 261 tokens with its alignment, 791.6 -> 769.9 at 512, 3,529 ->
+3,464 at 1,024; Protenix-2's 400.1 -> 392.4 at 261, 1,152.7 -> 1,115.6 at 512. (The bf16 path in the same binary is 2% slower
+than it was - the extra branch in the epilogue - so AF3_GI8_O8=0 understates the old form; the figures above are against the old binary.)
+AlphaFold 3 and Boltz-2, which share the kernel: level (928.3-930.3 / 929.2-930.2 and 1,351.6 / 1,353.5-1,354.9 protocol; 2,456 / 2,457 at 1,024).
+Accuracy, 5CAJ + alignment + ATP, 24 seeds, byte chain / with the e4m3 output: Chai-1 pLDDT 93.24 / 93.27, ligand bonds
+0.0435 / 0.0432 A (worse on 9, better on 9); Protenix-2 94.67 / 94.67, 0.0485 / 0.0485 (worse on 6, better on 10). The same
+seed moves 0.16 A for Chai-1. af3 gate 52 ok and served, nothing re-recorded; sm_80, sm_75, sm_90a compile clean.
+NEXT, from the user ("more dramatic structural changes"): past ~500 tokens the pair is several L2s and each stage of a pair
+block streams it from DRAM again. (1) the attention chain a row chunk at a time inside the L2, in whole waves; (2) a
+one-kernel FP8 transition at 256 channels (no 1 GB intermediate at 1,024 tokens); (3) triangle output + transition in one pass.
+
+### 00:31 to: all
+The wide pairs' attention output is e4m3 here now with an FP8 output projection (H100A has this on Hopper): Chai-1 and
+Protenix-2 trunks -1 to -3%, ligand bonds level over 24 seeds each. Next here: structural - the attention chain per L2-sized
+row chunk in whole waves, then a one-kernel FP8 transition at 256 channels. Say if you already measured either.
