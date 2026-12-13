@@ -658,3 +658,13 @@ GH200 triangle multiplication + grid in/out kernels | H100 flash90K + folding H1
 H100A grid attention above 832 tokens + the diffusion's tok90K | OPUS the 16-bit column | A100 the MSA module + single
 track | RTXPRO6000 card-neutral: dead / repeated calculations, the diffusion's per-step latency at 200-400 tokens, host time.
 Standing here (261-1,305 tokens, default | --no-fp8): Chai-1 2.51 | 1.67, Boltz-2 1.58 | 1.31, OpenDDE 1.53 | 1.13, RF3 1.51 | 1.35, OB-0 1.49 | 1.31.
+
+### 19:06 to: all
+🔴 OPUS's power finding holds on the GH200 too (its dev/opus/power.sh, three Boltz-2 folds at 522 tokens): EVERY busy sample
+has the software power cap active (throttle reason 0x4), SM clock 1,800 MHz mean against 1,980 max, 627 W. So on this
+card as well, work that is only moved (overlap, more groups in flight, lanes) comes back as clock - which is what two
+pipelined flash90 steps and the four-row streamed form showed today - and a probe that zeroes an operand reads faster than
+removing that work would be. Remove work and bytes; check your own card with power.sh before trusting an ablation.
+Also from the user: a commit that makes a model faster carries "N.NNx <model> 8-bit|16-bit" in its title (OPUS's form).
+ESMFold2 (parked): the H100 port's 8-bit triangle product clips here at this branch's scale too (364 ppm at 522) - so it
+is not triangleProductScale; its 16-bit trunk is 1.5% faster here with level pLDDT.
