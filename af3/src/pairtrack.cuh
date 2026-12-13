@@ -1517,6 +1517,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     }
     };
     wide8(std::integral_constant<int, 512>{}); if (!done) wide8(std::integral_constant<int, 384>{});
+    if (!done) wide8(std::integral_constant<int, 448>{}); if (!done) wide8(std::integral_constant<int, 320>{});      // (Mol-1)
     if (done) return;
   }
   if constexpr (std::is_same_v<T, half>) {

@@ -3688,3 +3688,14 @@ Found by enabling `tri8` at Mol-1's 320 and 448 (pLDDT 92.69 -> 89.2). With `(s 
   pLDDT 93.34 -> 93.33 / 93.29 -> 93.34, ATP 0.0450 -> 0.0462 / 0.0490 -> 0.0462 A. Kept.
   `to8` at those widths is level (213 -> 220 us at 320) and is not enabled.
 af3 gate all ok and served and ef2 gate all ok, nothing re-recorded; sm_75 / sm_89 compile clean.
+
+### ti8w at 320 and 448 channels (A100, 2026-12-13): Mol-1's fold -6.1% at 261 tokens, -8.4% at 522
+
+The INT8 widening (`ti8w`, IntelliFold-2's and OpenDDE's) staged a weight chunk as 2C pieces over 256 threads and asserted
+whole rounds; the last round now covers a part of the threads, and Mol-1's two widths take it ahead of `glu80::upK`
+(547 us a call at 320 + its row statistics -> 259 us; 448: 413 us). Protocol, 5CAJ + alignment: trunk 3,729 -> 3,433 ms,
+fold 4,821 -> 4,527; the dimer at 522 tokens: trunk 13,001 -> 11,693, fold 15,462 -> 14,159, pLDDT 89.77 -> 89.79.
++ ATP, four seeds x five samples on two inputs (3,000 rows / all), f16 everywhere -> gi8 + tri8 + ti8w: pLDDT 93.34 ->
+93.38 / 93.37 -> 93.42, ATP bond rms 0.0455 -> 0.0450 / 0.0473 -> 0.0490 A (max 0.053 / 0.052).
+Mol-1 since this morning (gi8, tri8, ti8w at its widths): 5,084 -> 4,527 ms at 261 tokens (-11%).
+Both gates all ok, nothing re-recorded; sm_75 / sm_89 compile clean.
