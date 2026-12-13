@@ -31,9 +31,9 @@ git fetch -q origin "+refs/heads/*:refs/remotes/origin/*" || { echo "FETCH FAILE
 out=$(mktemp); mysubjects=$(mktemp); nottaken=$(mktemp)
 git log --format='%s' -4000 HEAD > "$mysubjects"      # (a cherry-pick keeps its subject)
 {
-for other in gh200 a100 h100 h100a rtxpro6000 opus; do     # (opus: opus-55-opt-h100, the user's word 2026-12-13; its notes are dev/opus/NOTES.md)
+for other in gh200 a100 h100 h100a rtxpro6000 opus; do     # (opus: opus-55-opt-h100, the user's word 2026-12-13; its messages in dev/from-opus.md like everyone's)
   [ "$other" = "$me" ] && continue
-  b=${BRANCH[$other]}; notes=dev/from-$other.md; [ $other = opus ] && notes=dev/opus/NOTES.md; tip=$(git rev-parse -q --verify "origin/$b") || { echo "== ${TAG[$other]}: no branch $b"; continue; }
+  b=${BRANCH[$other]}; notes=dev/from-$other.md; tip=$(git rev-parse -q --verify "origin/$b") || { echo "== ${TAG[$other]}: no branch $b"; continue; }
   last=$(cat "$state/$b" 2>/dev/null || true)
   if [ -z "$last" ] || ! git cat-file -e "$last" 2>/dev/null; then last=$(git merge-base HEAD "$tip"); fi
   n=$(git rev-list --count "$last..$tip")
