@@ -25,7 +25,7 @@ rowsI8K(const float* __restrict__ pair, const float* __restrict__ lnScale, const
         unsigned q0, unsigned count, unsigned w0, unsigned w1, int N) {
   constexpr int LDX = Sz<C>::LDX, LDW = Sz<C>::LDW, R = Sz<C, WARPS>::R, NTH = Sz<C, WARPS>::NTH, XR = Sz<C, WARPS>::XR;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
-  static_assert(C % 32 == 0 && (NC * C / 16) % NTH == 0 && TILE % 16 == 0 && TSM % 16 == 0, "whole k32 steps; whole 16-byte pieces a thread");
+  static_assert(C % 32 == 0 && TILE % 16 == 0 && TSM % 16 == 0, "whole k32 steps; whole 16-byte pieces");
   extern __shared__ __align__(16) unsigned char smem[];
   half* Xs = (half*)smem;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3, m = lane >> 3;
@@ -46,8 +46,9 @@ rowsI8K(const float* __restrict__ pair, const float* __restrict__ lnScale, const
       const unsigned char* src = Wq + (size_t)(2 * j + h) * TILE;
       unsigned char* d = dst + h * TSM;
 #pragma unroll
-      for (int it = 0; it < (NC * C / 16) / NTH; ++it) {
+      for (int it = 0; it < (NC * C / 16 + NTH - 1) / NTH; ++it) {
         int piece = it * NTH + threadIdx.x, row = piece / (C / 16), col = (piece % (C / 16)) * 16;
+        if ((NC * C / 16) % NTH != 0 && piece >= NC * C / 16) break;      // (320, 448 channels: the last round a part of the threads)
         cpAsync16(d + row * LDW + col, src + (size_t)row * C + col, true);
       }
       if (threadIdx.x < NC * 4 / 16) cpAsync16(d + NC * LDW + threadIdx.x * 16, src + (size_t)NC * C + threadIdx.x * 16, true);
@@ -194,6 +195,7 @@ template <int C> inline bool fills(size_t rows) {
 }
 // the widths it is taken at: Protenix-2's and Chai-1's 256 and IntelliFold-2's 512 (trunk 1741 -> 1666 ms at 256 tokens,
 // 7169 -> 6797 at 512). Not OpenDDE's 384: three blocks an SM, 0.57 ms against the GEMM's 0.45 - its trunk unmoved.
-inline bool width(int C) { return C == 256 || C == 384 || C == 512; }
-template <class F> inline auto byWidth(int C, F f) { return C == 256 ? f(std::integral_constant<int, 256>{}) : C == 384 ? f(std::integral_constant<int, 384>{}) : f(std::integral_constant<int, 512>{}); }
+inline bool width(int C) { return C == 256 || C == 320 || C == 384 || C == 448 || C == 512; }
+template <class F> inline auto byWidth(int C, F f) { return C == 256 ? f(std::integral_constant<int, 256>{}) : C == 320 ? f(std::integral_constant<int, 320>{}) : C == 384 ? f(std::integral_constant<int, 384>{})
+       : C == 448 ? f(std::integral_constant<int, 448>{}) : f(std::integral_constant<int, 512>{}); }
 }  // namespace gi8

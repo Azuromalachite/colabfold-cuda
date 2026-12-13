@@ -3659,3 +3659,16 @@ The limit is now what the card holds (`has8`: two `pwal8K` blocks an SM and `lnS
 block's shared memory - ~1,270 tokens at 164 KB); a card without that keeps the f16 kernel to 512.
 522 tokens + ATP, four seeds x five samples, head -> this: Boltz-2 pLDDT 93.39 -> 93.31, ATP bond rms 0.0508 -> 0.0538 A
 (max 0.055 / 0.056); Chai-1 89.91 -> 89.92, 0.0405 -> 0.0385. af3 gate all ok and served; sm_75 / sm_89 compile clean.
+
+### gi8 at 320 and 448 channels (A100, 2026-12-13): Mol-1's trunk -4.0%, fold -3.1% at 261 tokens
+
+Mol-1's pairs are 448 wide in its MSA stack and 320 in its pairformer; `gi8` staged a weight tile as C 16-byte pieces
+over 128 threads and asserted C % 128 == 0, so those ran LN copy -> the library's f16 q|k|v|gate GEMM (231 us a call at
+320). The last staging round now covers a part of the threads; `rowsI8K<320>` is 266 us for both steps (the LN copy 61 +
+GEMM 231 before). Protocol, 5CAJ + alignment: trunk 3,991 -> 3,829 ms, fold 5,084 -> 4,925.
++ ATP, four seeds x five samples on two inputs (the alignment's first 3,000 rows / all of it), head -> this: pLDDT 93.34
+-> 93.34 / 93.37 -> 93.29, ATP bond rms 0.0455 -> 0.0450 / 0.0473 -> 0.0490 A (max 0.053 / 0.051). af3 gate all ok and
+served, nothing re-recorded; sm_75 / sm_89 compile clean.
+Still on f16 forms at those widths: the triangle input (`triIn256K<320>` 405 us, `triInGemmK<448>` 664), the triangle
+output (`triangleOutK<320>` 213, `<448>` 411) and the transition (`glu80::upK` 547 us + a library GEMM) - `tri8`, `to8`
+and `ti8w` carry the same C % 128 staging.
