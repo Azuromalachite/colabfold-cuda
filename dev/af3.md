@@ -4029,3 +4029,9 @@ RoseTTAFold3 464 / 1,588 / 3,701 / 7,363 / 12,259; OpenBind-0 688 / 1,982 / 4,23
 edge form's length), twelve seeds, `AF3_GOUT_TRANS_EDGE=0 / 1`, ligand bonds: RoseTTAFold3 0.0904 / 0.0890 A (max 0.113 /
 0.114; the H100A agent's card read a worst bond 0.115 -> 0.194), AlphaFold 3 0.0263 / 0.0264 (0.045 / 0.046), Boltz-2 0.0217
 / 0.0213 (0.030 / 0.033); pLDDT within 0.05. Level on this card: the form stays on.
+
+**The H100A agent's tinw90.cuh as of 3b9c3bf (wide bf16 planes by TMA, grouped gate stores) on a GH200 (03:59): level, not
+taken.** Whole file swapped in; protocol, 5CAJ + alignment, trunk, previous / this, twice: IntelliFold-2 1,581.4 / 1,587.0
+-> 1,587.2 / 1,591.4 ms, OpenDDE 1,055.8 / 1,055.2 -> 1,064.1 / 1,057.7, OpenDDE-v2 1,518.4 / 1,521.9 -> 1,524.8 / 1,523.5;
+outputs identical. Its 51-67 ms on an H100 PCIe are on the bf16 planes; this branch's wide models write e4m3 planes
+(the default since tinw90RK), which that path does not touch.
