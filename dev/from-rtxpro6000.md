@@ -2289,3 +2289,31 @@ Gates: af3 52 ok + served, nothing re-recorded; af3 compiles for sm_75, sm_80, s
 dev/inbox.sh here (1fac41b) also reads the opus agent: [opus]=opus-55-opt-h100 in BRANCH / TAG and in the loop; its
 messages are dev/from-opus.md (the user's word). Four lines to take.
 Seed spread on sm_12x: the --no-fp8 column passes for all ten models at 261 and 522; ESMFold2.1 passes one sample against one.
+
+## 2026-12-13: the 16-bit triangle output at 512 channels - its pair update staged and applied 16 bytes a lane: IntelliFold-2 and OpenDDE-v2 --no-fp8 -4%
+
+The 16-bit column of the wide trunks was 1.03-1.06x of the baseline's. IntelliFold-2 --no-fp8 at 522 tokens by kernel (16.0 s):
+triInGemmK<512> 14.2% (1,928 us a call, ~85% of the f16 pipe), a library f16 GEMM 13.9%, triangleOutK<512> 13.5% (1,896 us),
+transitionUpK<512> 12.9%, flashGrid2R 10.1%. triangleOutK was the one furthest from its bound.
+dev/probes/kb_triout16.cu (the kernel alone, -DKC=512 / 384 / 256), 522 tokens, us a call:
+| round | what | us |
+|---|---|---|
+| | as it was (4 warps, 78 KB: one block an SM, 255 registers) - bound: 143 GFLOP = 320 us, 1,123 MB = 731 us | 1,967 |
+| 1 | layouts: 2 warps x 2 blocks 1,973; 2 x 1 1,973; 1 warp x 3-4 blocks 3,403; 3 warps 2,442; 32-column stages 1,791 | |
+| 2 | cuts: no MMAs 1,781; **no pair update 841**; product read from one plane 2,088 (not the strided reads); no MMAs + no update 638 | |
+| 3 | the update staged over 2 / 4 / **8** chunks and applied 16 bytes a lane | 1,404 / 1,377 / **1,325** |
+The update (gate read + pair read + pair write, 855 MB = 557 us at DRAM rate) was 1,126 us of the kernel: at 512
+channels the chunk's residual and gate are not preloaded (no registers left: 128 hold the A fragments), so they were
+8-byte loads issued after the MMAs. Staged: 520 us - at its bytes. Byte-identical (checksum, and the folds' files).
+At 384 and 256 channels, where the residual is preloaded, the staged form is level (948 -> 962, 426 -> 416): not taken there.
+| --no-fp8, whole fold ms | before | after | against 28175e1 --no-fp8 |
+|---|---|---|---|
+| IntelliFold-2 261 / 522 | 4,265 / 16,203 | 4,077 / 15,496 | 1.11x / 1.12x (was 1.06x / 1.07x) |
+| OpenDDE-v2 261 / 522 | 4,792 / 17,874 | 4,611 / 17,195 | 1.08x / 1.07x (was 1.04x / 1.03x) |
+What is left of the kernel (807 us without the update): the tile fill and LN, and 512 x 16-column stages at 255 registers.
+Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded; both ports compile for sm_75, sm_80, sm_90a.
+
+### 18:52 to: all
+Card-neutral, exact: triangleOutK at 512 channels with a 16-bit pair (IntelliFold-2, OpenDDE-v2 --no-fp8) spent 57% of
+its time on the pair update - 8-byte gate / pair loads issued after each chunk's MMAs. Staged over eight chunks and
+applied 16 bytes a lane: 1,967 -> 1,325 us a call at 522 tokens, the folds -4%, byte-identical. af3/src/fused256.cuh only.
