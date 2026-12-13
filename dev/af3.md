@@ -3761,3 +3761,24 @@ What both say: on this card the pair kernels' remaining gap is instruction issue
 and not the bytes between kernels - which is also why INT8's k32 products (twice the work an instruction) are what has
 paid, kernel by kernel. What paid tonight was coverage: existing INT8 forms at widths they did not run (Mol-1 -11%,
 OpenDDE -4 to -6%) and the packer bug that work exposed.
+
+### Correction to Mol-1's bound table: the transition's hidden width is 4C, read from the weights (A100, 2026-12-13)
+
+The table above inferred 2C from a profile row; a temporary print in the dispatch (reverted) gives I = 1,280 at 320
+channels and 1,792 at 448 (OpenDDE: 1,536 at 384). The profile row I had taken for the whole second GEMM (165 us) is not
+all of it: `dev/probes/a100-transition-down-gemm.cu` times the library's f16 GEMM alone at these shapes - 68,121 x 1,280
+-> 320 in 259 us (216 TFLOP/s), x 1,792 -> 448 in 469 us (233), and 65,536 x 4,096 x 4,096 at 292 TFLOP/s, the card's peak
+as used here. (Its first run printed 1,749 TFLOP/s: float scalars handed to an f16 GEMM - a number past the peak, and
+it was the probe that was broken.) The transition's rows, corrected, us a call:
+
+| kernel | measured | arithmetic | bytes | bound | x of bound |
+|---|---:|---:|---:|---:|---:|
+| `ti8w<320>` (320 -> 2 x 1,280, s8) | 260 | 111.6 GOP = 180 | 218 MB = 157 | 180 | 1.44 |
+| `ti8w<448>` (448 -> 2 x 1,792, s8) | 412 | 218.8 GOP = 353 | 305 MB = 220 | 353 | 1.17 |
+| second GEMM at 320 (1,280 -> 320, library f16) | 259 | 55.8 GFLOP = 190 | 218 MB = 157 | 190 | 1.36 |
+| second GEMM at 448 (1,792 -> 448, library f16) | 469 | 109.4 GFLOP = 373 | 305 MB = 220 | 373 | 1.26 |
+
+With these and `triInI8K<320>` at 306 us (three blocks an SM), the table's kernels are ~1,640 ms of Mol-1's trunk against
+982 at the bounds: 1.7x, not 2.2x. The transition is the largest part (689 ms) and is ARITHMETIC-bound at 1.2-1.4x: its
+second GEMM is the one large product still in f16 on the wide models (Mol-1, OpenDDE, IntelliFold-2, OpenDDE-v2), and its
+bound in s8 is half - 95 us at 320. That, not a fused kernel, is the structural piece the bounds point at.
