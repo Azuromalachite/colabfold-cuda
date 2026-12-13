@@ -3719,7 +3719,7 @@ The transition's hidden width is INFERRED as 2C (the second GEMM at 4C would run
 | `triangleOutK<448>` (f16) | 406 | 27.3 GFLOP = 93 | 244 MB = 176 | 176 | 2.3 |
 | `flashGrid2R` (pair attention, as AlphaFold 3's) | 341 | - | - | not recomputed at these widths; 1.9-2.1x at 128 channels |
 
-Sum of the rows with a bound, a pass's worth of calls weighted: measured 1,293 ms of the trunk's 3,674 against 596 at the
+Sum of the rows with a bound, a pass's worth of calls weighted: measured 1,472 ms of the trunk's 3,674 against 677 at the
 bounds - 2.2x. The two widest gaps are the INT8 triangle input and the widening (2.7-2.8x): both are 128-row blocks whose
 fixed part (LayerNorm of the rows, weight tiles re-staged a block) was sized at 256 / 512 channels; nothing was retuned
 for 320 / 448 beyond making them run. Mol-1's unfused MSA transition (192 channels, f32 rows: LN 45 us + two library
