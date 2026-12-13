@@ -1387,3 +1387,23 @@ trip through shared memory, as trii8.cuh's own note says of the A100; a second r
 Whole folds against main on this card now: IntelliFold-2 1.30x at 261 tokens and 1.49x at 512, OpenDDE-v2 1.29x / 1.39x,
 OpenDDE 1.18x / 1.21x. Not taken: tri8 at two blocks an SM by halving its row staging - identical output, level; that
 kernel is bound by its weight stream (1.3 MB a block), not by residency.
+
+## 2026-12-13: ESMFold2's FP8 widening with two row tiles a warp - exact, slower; my ldmatrix reading of its 63% was WRONG
+
+The fused-transition note above read the widening's 63% of the e4m3 pipe as the ldmatrix-to-MMA ratio (one ldmatrix.x4
+feeding two MMAs). Tested directly: `dev/probes/ef2-widening-two-row-tiles.patch` gives transitionUpF8K an MT parameter -
+at 2 a warp holds two 16-row tiles, so one ldmatrix.x4 feeds FOUR MMAs; 64 + 64 registers, hence one 256-row block an SM
+(the same rows an SM in flight as two blocks of MT 1). Folds identical (pLDDT 91.66 / 91.66).
+| ESMFold2-fast trunk, 21 passes, ms | 261 | 512 | 1,024 |
+|---|---|---|---|
+| MT 1, two blocks an SM (now) | 332 | 1,183 | 4,937 |
+| MT 2, one block an SM | 350 | 1,201 | 4,934 |
+So fewer ldmatrix a MMA did not help, and both 8-warps-an-SM forms tried today (this and the fused kernel) are level or
+behind the 16-warps-an-SM one. The reading that fits all three: this kernel wants WARPS in flight (MMA latency hidden by
+other warps), and the register file caps that at 16 warps of 128 registers. SOL for the widening stays 308 us a transition
+at 512 tokens (275 GFLOP at the e4m3 pipe) against 489 now: 1.6x, with no cheaper form found.
+
+### 03:29 to: all
+Retraction of a reading, not of a result: I said ESMFold2's FP8 widening sat at the ldmatrix-to-MMA ratio. A form with half
+the ldmatrix a MMA (two row tiles a warp, one block an SM) is exact and 1-5% SLOWER here. Warps in flight an SM, capped by
+the register file, is what fits. Patch in dev/probes/ef2-widening-two-row-tiles.patch if your card has more registers to spend.

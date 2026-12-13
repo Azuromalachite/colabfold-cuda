@@ -1,0 +1,141 @@
+diff --git a/ef2/src/transf8.cuh b/ef2/src/transf8.cuh
+index 73863fb..429f1a4 100644
+--- a/ef2/src/transf8.cuh
++++ b/ef2/src/transf8.cuh
+@@ -42,18 +42,23 @@ __device__ __forceinline__ uint32_t f8x4(const half* p) {
+ }
+ 
+ // W1f8: [I / NC chunks][a, b][NC][C] e4m3 (scaled); invS = 1 / that scale. PT: the pair's type (bf16 under PAIR16)
+-template <class PT>
+-__global__ void __launch_bounds__(WARPS * 32, 2)
++// MT: the 16-row tiles a warp holds. At 2 a block is 256 rows and one ldmatrix.x4 of W1 feeds FOUR MMAs where it fed two
++// (the kernel sat at the ldmatrix-to-MMA ratio, ~63% of the e4m3 pipe); 64 + 64 registers of fragments and accumulators,
++// so one block an SM - the same rows an SM in flight as two blocks of MT 1.
++template <int MT> constexpr size_t smemMT() { return 2 * STAGE + (size_t)WARPS * MT * 16 * LDO; }
++template <class PT, int MT = 1>
++__global__ void __launch_bounds__(WARPS * 32, MT == 1 ? 2 : 1)
+ transitionUpF8K(const float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+                 const __nv_fp8_e4m3* __restrict__ W1f8, float invS, __nv_fp8_e4m3* __restrict__ gated, size_t rows, int I) {
++  constexpr int RB = R * MT;
+   extern __shared__ __align__(16) unsigned char smem[];
+   unsigned char* stages = smem;
+   half* Xs = (half*)(smem + STAGE);
+   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+-  const size_t row0 = (size_t)blockIdx.x * R;
++  const size_t row0 = (size_t)blockIdx.x * RB;
+   const int chunks = I / NC;
+   auto issue = [&](int j, int st) {
+-    // a chunk is 2 * NC rows of C bytes: C / 16 pieces a row, 2 * NC * C / 16 = 512 pieces, two a thread
++    // a chunk is 2 * NC rows of C bytes: C / 16 pieces a row, 2 * NC * C / 16 = 1,024 pieces, four a thread
+     const unsigned char* src = reinterpret_cast<const unsigned char*>(W1f8) + (size_t)j * 2 * NC * C;
+     unsigned char* dst = stages + st * STAGE;
+ #pragma unroll
+@@ -64,19 +69,23 @@ transitionUpF8K(const float* __restrict__ x, const float* __restrict__ lnScale,
+     cpCommit();
+   };
+   issue(0, 0);
+-  uint32_t xa[C / 32][4];
++  uint32_t xa[MT][C / 32][4];
+ #pragma unroll 1
+-  for (int rd = 0; rd < ROUNDS; ++rd) {
++  for (int rd = 0; rd < RB / XR; ++rd) {
+     lnRowsToShared<C, XR, WARPS, PT>(x, [&](int r) { size_t row = row0 + rd * XR + r; return row < rows ? row : SIZE_MAX; },
+                                     lnScale, lnOffset, Xs, LDX, warp, lane);
+     __syncthreads();
+-    if (warp * 16 / XR == rd) {
+-      const half* ra = Xs + (warp * 16 - rd * XR + g) * LDX;
+-      const half* rb = ra + 8 * LDX;
+ #pragma unroll
+-      for (int ks = 0; ks < C / 32; ++ks) {
+-        int k = ks * 32 + tig * 4;
+-        xa[ks][0] = f8x4(ra + k); xa[ks][1] = f8x4(rb + k); xa[ks][2] = f8x4(ra + k + 16); xa[ks][3] = f8x4(rb + k + 16);
++    for (int mt = 0; mt < MT; ++mt) {
++      const int tr = (mt * WARPS + warp) * 16;                 // (the tile's first row in the block)
++      if (tr / XR == rd) {
++        const half* ra = Xs + (tr - rd * XR + g) * LDX;
++        const half* rb = ra + 8 * LDX;
++#pragma unroll
++        for (int ks = 0; ks < C / 32; ++ks) {
++          int k = ks * 32 + tig * 4;
++          xa[mt][ks][0] = f8x4(ra + k); xa[mt][ks][1] = f8x4(rb + k); xa[mt][ks][2] = f8x4(ra + k + 16); xa[mt][ks][3] = f8x4(rb + k + 16);
++        }
+       }
+     }
+     __syncthreads();
+@@ -85,10 +94,10 @@ transitionUpF8K(const float* __restrict__ x, const float* __restrict__ lnScale,
+     const int st = j & 1;
+     cpWait<0>();
+     __syncthreads();
+-    if (j + 1 < chunks) issue(j + 1, st ^ 1);
++    if (j + 1 < chunks) { issue(j + 1, st ^ 1); }
+     const unsigned char* Wa = stages + st * STAGE;
+     const unsigned char* Wb = Wa + NC * LDW;
+-    float ha[NC / 8][4] = {}, hb[NC / 8][4] = {};
++    float ha[MT][NC / 8][4] = {}, hb[MT][NC / 8][4] = {};
+ #pragma unroll
+     for (int ks = 0; ks < C / 32; ++ks) {
+ #pragma unroll
+@@ -99,25 +108,33 @@ transitionUpF8K(const float* __restrict__ x, const float* __restrict__ lnScale,
+         const unsigned char* src = (m < 2 ? Wa : Wb) + (nt * 8 + (lane & 7)) * LDW + ks * 32 + (m & 1) * 16;
+         uint32_t f[4];
+         ldsm4(f, reinterpret_cast<const half*>(src));
+-        mma8(ha[nt], xa[ks], f[0], f[1]);
+-        mma8(hb[nt], xa[ks], f[2], f[3]);
++#pragma unroll
++        for (int mt = 0; mt < MT; ++mt) {
++          mma8(ha[mt][nt], xa[mt][ks], f[0], f[1]);
++          mma8(hb[mt][nt], xa[mt][ks], f[2], f[3]);
++        }
+       }
+     }
+-    // the chunk's gated 16 x NC tile through the warp's staging, then one 16-byte store a lane (rows of NC bytes)
+-    unsigned char* Os = smem + 2 * STAGE + (size_t)warp * 16 * LDO;
++    // the chunk's gated 16 x NC tiles through the warp's staging, then one 16-byte store a lane (rows of NC bytes)
++#pragma unroll
++    for (int mt = 0; mt < MT; ++mt) {
++      unsigned char* Os = smem + 2 * STAGE + (size_t)(warp * MT + mt) * 16 * LDO;
+ #pragma unroll
+-    for (int nt = 0; nt < NC / 8; ++nt) {
+-      auto gate = [&](int e) { float va = ha[nt][e] * invS, vb = hb[nt][e] * invS; return va * sigmH(va) * vb; };
+-      int c = nt * 8 + tig * 2;
+-      *reinterpret_cast<__nv_fp8x2_e4m3*>(Os + g * LDO + c) = __nv_fp8x2_e4m3(make_float2(gate(0), gate(1)));
+-      *reinterpret_cast<__nv_fp8x2_e4m3*>(Os + (g + 8) * LDO + c) = __nv_fp8x2_e4m3(make_float2(gate(2), gate(3)));
++      for (int nt = 0; nt < NC / 8; ++nt) {
++        auto gate = [&](int e) { float va = ha[mt][nt][e] * invS, vb = hb[mt][nt][e] * invS; return va * sigmH(va) * vb; };
++        int c = nt * 8 + tig * 2;
++        *reinterpret_cast<__nv_fp8x2_e4m3*>(Os + g * LDO + c) = __nv_fp8x2_e4m3(make_float2(gate(0), gate(1)));
++        *reinterpret_cast<__nv_fp8x2_e4m3*>(Os + (g + 8) * LDO + c) = __nv_fp8x2_e4m3(make_float2(gate(2), gate(3)));
++      }
+     }
+     __syncwarp();
+-    {
++#pragma unroll
++    for (int mt = 0; mt < MT; ++mt) {
+       static_assert(NC == 32, "a lane stores 16 of a row's 32 bytes");
++      const unsigned char* Os = smem + 2 * STAGE + (size_t)(warp * MT + mt) * 16 * LDO;
+       const int orow = lane >> 1, ocol = (lane & 1) * 16;
+-      const size_t row = row0 + warp * 16 + orow;
+-      if (row < rows) *reinterpret_cast<uint4*>(gated + row * I + j * NC + ocol) = *reinterpret_cast<const uint4*>(Os + orow * LDO + ocol);
++      const size_t row = row0 + (mt * WARPS + warp) * 16 + orow;
++      if (row < rows) { *reinterpret_cast<uint4*>(gated + row * I + j * NC + ocol) = *reinterpret_cast<const uint4*>(Os + orow * LDO + ocol); }
+     }
+     __syncwarp();
+   }
+diff --git a/ef2/src/trunk.cuh b/ef2/src/trunk.cuh
+index ac9c2be..38b421c 100644
+--- a/ef2/src/trunk.cuh
++++ b/ef2/src/trunk.cuh
+@@ -489,6 +489,13 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
+       for (size_t r0 = 0; r0 < P; r0 += chunkM) {
+         size_t r = std::min(chunkM, P - r0);
+         B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
++        static const bool mt2 = getenv("EF2_TF8_MT2") && atoi(getenv("EF2_TF8_MT2"));
++        if (w1q.w && mt2) {
++          static bool attr2 = false;
++          if (!attr2) { smemAttr((tf8::transitionUpF8K<B16, 2>), (int)tf8::smemMT<2>()); attr2 = true; }
++          tf8::transitionUpF8K<B16, 2><<<(unsigned)((r + 2 * tf8::R - 1) / (2 * tf8::R)), 32 * tf8::WARPS, tf8::smemMT<2>(), STREAM>>>(
++            reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1q.w, w1q.invS, gm, r, I);
++        } else
+         if (w1q.w)
+           tf8::transitionUpF8K<B16><<<(unsigned)((r + tf8::R - 1) / tf8::R), 32 * tf8::WARPS, tf8::smem(), STREAM>>>(
+             reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1q.w, w1q.invS, gm, r, I);
