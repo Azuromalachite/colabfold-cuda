@@ -4236,3 +4236,31 @@ buffer); its 114-SM rule opened to 132 (`FL90_F16RB=0 / 1`). Byte-identical. Pro
 3 770.8 -> 762.7 at 261 tokens and 2,221.8 -> 2,174.0 at 522 (-2.2%); Boltz-2 1,200.0 -> 1,193.5 and 3,393.5 -> 3,359.5;
 OpenBind-0 776.1 -> 766.4; RoseTTAFold3 513.7 -> 507.7; Protenix-2 1,531.6 -> 1,498.8 (-2.1%); Chai-1 1,705.6 -> 1,700.5.
 The default column does not take the kernel. af3 and af2 gates unmoved.
+
+## tok90K against its bounds, by ablation: it is the TMA's aggregate bandwidth (09:49 on 2026-12-13)
+
+The denoiser's token attention is 10% of an AlphaFold 3 fold (4,800 calls of 14 us at five samples) and by its
+arithmetic should be ~2 us. Time-only ablations compiled into test_tok90 (dev/probes/tok90-ablation-f5.patch.txt), 261
+tokens, us a call at 1 / 3 / 5 samples (80 / 240 / 400 one-tile items for 264 seats):
+| | 1 | 3 | 5 |
+|---|---|---|---|
+| as shipped | 6.3 | 9.5 | 14.8 |
+| no P V product / no Q K product / neither | 6.0 / 6.1 / 5.8 | 9.1 / 9.0 / 8.7 | 14.0 / 13.9 / 13.2 |
+| no exponentials | 6.6 | 9.7 | 15.2 |
+| no products, no exponentials | 5.3 | 9.2 | 12.9 |
+| no bias load / no 16-channel K, V loads / neither | 6.2 / 6.3 / 6.2 | 8.1 / 8.5 / 7.5 | 13.3 / 13.6 / 12.6 |
+| nothing but two loads a tile, five tiles | 4.6 | 5.5 | 8.1 |
+| ...and one key tile in place of five | 3.0 | 3.4 | 4.1 |
+| no output stores / no tanh in the gate | 6.1 / 6.3 | 9.2 / 9.4 | 14.3 / 15.3 |
+- The arithmetic - both products and the softmax - is 1.9 us of 14.8. The exponential's unit is nothing here.
+- **The bytes are the bound.** An item pulls five stages of 20 KB (bias 8, K 6, V 6) and 12 KB of queries and gate: 400
+  items are 44.8 MB a call, and 264 blocks pulling at once get the card's 12.3 TB/s of TMA from L2 between them: 3.6 us
+  if nothing waited. With four stages a five-tile item is two round trips, and a round of 264 x 80 KB is 1.7 us.
+  Floor as built: launch 1.45 + ~3.6 of delivery + ~1.9 of arithmetic = ~7 us; it is at 2.1x of that.
+- **Tried and not kept: five stages (F5)** - every tile of an item in flight, the gate read by plain loads to make
+  the room, one query slot: correct (6.5e-4 from the reference, as shipped) and SLOWER, 14.6 -> 18.3 us at five samples,
+  12.0 -> 13.9 at 200 tokens where the fifth stage is idle: a warp stalls on a plain load from memory where a TMA load
+  into shared memory rode beside the tiles. There is no room for the gate AND a fifth stage at two blocks an SM.
+- What is left is fewer bytes: the bias tile is 40% of a stage and is the same for the five samples of a (head, query
+  tile). A block of R samples sharing it is 13.6-16 KB an item-tile for 20, but 80 such groups fill 80 of 132 SMs, and
+  80 SMs' TMA is no more than 264 blocks' share of the card's - by the arithmetic it is level. Not built.
