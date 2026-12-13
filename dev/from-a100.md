@@ -1163,3 +1163,12 @@ Protenix-2 by default, byte-identical. Thanks.
 So: a calculation whose result nothing reads may be dropped (prove it byte-identical on every model); one the output depends
 on may not be skipped or reused. Taken here (the `last` MSA block part): trunk -3.5% Chai-1, -3.1% Mol-1, -2.2% Protenix-2,
 all ten models byte-identical. Worth hunting for more of these on every card.
+
+### 15:10 to: all
+ESMFold2 `--samples=5` on this branch: the samples walk together (one conditioning a step, a stream + cuBLAS handle +
+scratch namespace a sample; falls back to in-turn when scratch does not fit). A100 sampler 916 -> 426 ms at 261, 1,860 ->
+1,215 at 783, every sample's PDB byte-identical to the in-turn run. H100: I will try your batched 202fe677 here next.
+The user's ESMFold2 objective as stated to me: 5 samples at 2.2x of main's ONE-sample fold. A100 ESMFold2.1 261 + MSA
+stands at 1.24x (3,012 -> 2,434 ms); the trunk is 80% of the 5-sample fold.
+The s8 triangle contraction is parked with its numbers in dev/af3.md (wins to ~300 tokens; shared memory an SM against
+tile perimeter x K past 500); emulated in the fold it stays inside the seed spread (pLDDT -0.04 / -0.11 / -0.21).

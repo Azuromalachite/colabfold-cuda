@@ -461,9 +461,11 @@ static int foldInput(const Opts& o, bool warm) {
   }
   if (profile) { prof::start(); }               // (--profile: the sampler's kernels, a second table - the A100 branch's 4714700)
   const int NSAMP = (warm || check || split || !FRAMES_DIR.empty()) ? 1 : std::max(1, EF2_SAMPLES_N());
-  std::vector<float> coords = sample(dn, sampler, seed, &stepsRun);
-  std::vector<std::vector<float>> moreCoords;                      // (samples 1 ..: the same trunk, the sampler's seed + (k << 32))
-  for (int k = 1; k < NSAMP; ++k) moreCoords.push_back(sample(dn, sampler, seed + ((uint64_t)k << 32)));
+  std::vector<uint64_t> sampleSeeds;                               // (samples 1 ..: the same trunk, the sampler's seed + (k << 32))
+  for (int k = 0; k < NSAMP; ++k) sampleSeeds.push_back(seed + ((uint64_t)k << 32));
+  std::vector<std::vector<float>> moreCoords = sampleMany(dn, sampler, sampleSeeds, &stepsRun);
+  std::vector<float> coords = moreCoords[0];
+  moreCoords.erase(moreCoords.begin());
   if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(25); }
   FRAME_HOOK = nullptr;
   if (!FRAMES_DIR.empty()) TAP().drain();

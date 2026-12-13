@@ -1238,7 +1238,9 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
 
 // one denoiser call: x_noisy [A, 3] at the noise level in d.level -> x_denoised [A, 3]; nothing here
 // reads the host, so the sampler captures it once and replays it at every level
-inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoised, bool check = false) {
+// part: 0 the whole step; 1 its conditioning alone (the single at this noise level and every block's projections of it:
+// no coordinate enters, so the samples of one trunk share it); 2 the rest, for one sample's coordinates
+inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoised, bool check = false, int part = 0) {
   struct Restore { bool was = GEMM16; ~Restore() { GEMM16 = was; } } restore;
   GEMM16 = FAST;
   int T = d.T, A = d.A, Ct = d.Ct; const AtomCtx& ac = d.atoms.ctx; int Ca = ac.C;
@@ -1249,8 +1251,9 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
   // the sampler 104.5 -> 96.2 ms at 128 residues, 130.5 -> 120.0 at 256, 150.2 -> 142.2 at 384, 182.9 -> 170.2 at 512,
   // 298.6 -> 285.8 at 1,024. On by default on sm_12x and sm_8x (measured on an RTX PRO 6000 and an A100); EF2_FORK=0/1 on any card.
   static const int forkOn = getenv("EF2_FORK") ? atoi(getenv("EF2_FORK")) : (ccMajor() == 12 || ccMajor() == 8) ? 1 : 0;
-  const bool fork = sideForCapture(forkOn && !check && GEMM16 && Ct == 768 && gHalf(d));
-  if (fork) {
+  const bool fork = part == 0 && sideForCapture(forkOn && !check && GEMM16 && Ct == 768 && gHalf(d));
+  if (part == 2) {
+  } else if (fork) {
     CK(cudaEventRecord(sideStream().ev[0], STREAM));
     Side side(sideStream().ev[0], sideStream().ev[1]);
     conditioningSingle(d, single);
@@ -1260,6 +1263,7 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
     conditioningSingle(d, single);
     singleProjections(d);
   }
+  if (part == 1) return;
   if (check) checkOracle("diffusion conditioning single", single, (size_t)T * Ct, "o/cond/single");
   float* q = scratch<float>("dn.q", (size_t)A * Ca);
   if ((Ca & 3) == 0) {

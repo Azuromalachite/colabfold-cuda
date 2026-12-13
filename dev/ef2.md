@@ -1243,3 +1243,19 @@ RTX PRO 6000 agent's 3cd92b7), on a read-modify-write. The same values.
 (eight columns; two items a lane a tile where there were four), byte-identical: the kernel 373 -> 368 ms over 2,348 calls
 (159 -> 157 us; bytes bound 103), ESMFold2.1's trunk 1,950 / 1,954 -> 1,948 / 1,952 ms - inside the noise. Four bytes to
 sixteen paid in `ti8f` (493 -> 469 us); eight to sixteen does not. Reverted.
+
+### The samples of one trunk walked together (A100, 2026-12-13): the 5-sample sampler 916 -> 426 ms at 261 residues, the same bytes
+
+`--samples=N` ran the sampler N times in turn. sampleMany (sampler.cuh): a step's conditioning (the single at the noise
+level and every block's projections of it - no coordinate enters) once for all samples, then each sample's denoiser body,
+alignment and update on a stream of its own (its own cuBLAS handle and scratch names, "@s1".. through SCRATCH_NS), each a
+captured graph. Every sample's every step is computed by the kernels sample() runs; each sample's PDB is byte-identical to
+the sequential run on every case below. Short of room for the other samples' scratch (measured after the first body:
+(N-1) x one sample's scratch + a 20th of the card against free memory) it runs them in turn as before (path forced once:
+same bytes).
+Sampler ms, 21 passes, 5 samples, before -> after: ESMFold2.1 261 + alignment 916 -> 426 (--no-fp8 916 -> 431), + ATP
+945 -> 468, 522 residues 1,402 -> 841, 783 residues 1,860 -> 1,215; the fast model 261 residues 906 -> 406, + ATP 919 -> 443.
+One sample alone is 190 ms at 261: five together cost 2.2 of them. The gain falls with length as one sample fills the card.
+Against 28175e1 at ONE sample (the user's target: 5 samples at 2.2x of that), ESMFold2.1 261 + alignment: baseline trunk
+2,725 + sampler 278 + confidence 9 = 3,012 ms; now 1,952 + 426 + 56 = 2,434 ms at five samples (1.24x); target 1,370.
+The trunk is 80% of it. Not tried here yet: H100's 202fe677 (one batched denoiser over S x T tokens, weights read once).

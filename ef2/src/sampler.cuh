@@ -209,6 +209,124 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
   return x;
 }
 
+// K samples of one trunk, walked together: a step's conditioning once (it reads the noise level alone), then each sample's
+// own denoiser body, alignment and update on a stream of its own (its own cuBLAS handle and scratch names), so the K
+// bodies - small kernels, a few SMs each - overlap on the card. Every sample's every step is computed, by the same
+// kernels on the same numbers as sample() one after another: the coordinates are the same bytes.
+struct SampleLane { cudaStream_t s = nullptr; cublasHandle_t h = nullptr; cudaEvent_t ev[2] = {}; };
+inline SampleLane& sampleLane(int k) {
+  static std::vector<SampleLane> lanes;
+  while ((int)lanes.size() <= k) {
+    SampleLane x;
+    if (lanes.empty()) { x.s = STREAM; x.h = H; }
+    else {
+      CK(cudaStreamCreateWithFlags(&x.s, cudaStreamNonBlocking)); CB(cublasCreate(&x.h)); CB(cublasSetStream(x.h, x.s));
+      cublasMath_t mode; if (cublasGetMathMode(H, &mode) == CUBLAS_STATUS_SUCCESS) cublasSetMathMode(x.h, mode);
+      void* ws = nullptr; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(x.h, ws, 64 << 20));
+    }
+    for (auto& e : x.ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    lanes.push_back(x);
+  }
+  return lanes[k];
+}
+inline std::vector<std::vector<float>> sampleMany(const Denoiser& d, const SamplerSettings& s, const std::vector<uint64_t>& seeds, int* stepsRun = nullptr) {
+  const int K = (int)seeds.size(), A = d.A;
+  std::vector<double> sched = noiseSchedule(s, d.sigma);
+  const int steps = (int)sched.size() - 1;
+  static const char* NS[8] = {nullptr, "@s1", "@s2", "@s3", "@s4", "@s5", "@s6", "@s7"};
+  std::vector<std::vector<float>> out;
+  if (K == 1 || K > 8 || FRAME_HOOK || EF2_SPLIT || steps <= 0) {
+    for (int k = 0; k < K; ++k) out.push_back(sample(d, s, seeds[k], k == 0 ? stepsRun : nullptr));
+    return out;
+  }
+  std::vector<std::mt19937_64> rng; std::vector<std::normal_distribution<double>> N(K, std::normal_distribution<double>(0, 1));
+  for (int k = 0; k < K; ++k) rng.emplace_back(seeds[k]);
+  out.assign(K, std::vector<float>(A * 3));
+  static float* pinned = nullptr; static size_t pinnedN = 0;
+  const size_t need = (size_t)K * steps * A * 3;
+  if (need > pinnedN) { if (pinned) CK(cudaFreeHost(pinned)); CK(cudaMallocHost(&pinned, need * 4)); pinnedN = need; }
+  const cudaStream_t mainS = STREAM; const cublasHandle_t mainH = H;
+  float *dx[8], *dd[8], *dn[8];
+  for (int k = 0; k < K; ++k) {
+    for (auto& v : out[k]) v = (float)(sched[0] * N[k](rng[k]));
+    SCRATCH_NS = NS[k];
+    dx[k] = scratch<float>("samp.dx", (size_t)A * 3); dd[k] = scratch<float>("samp.dd", (size_t)A * 3); dn[k] = scratch<float>("samp.noise", (size_t)A * 3);
+    SCRATCH_NS = nullptr;
+    CK(cudaMemcpyAsync(dx[k], out[k].data(), (size_t)A * 12, cudaMemcpyHostToDevice, mainS));
+  }
+  CK(cudaStreamSynchronize(mainS));
+  static cudaEvent_t evC[2] = {};
+  if (!evC[0]) for (auto& e : evC) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+  cudaGraphExec_t gC = nullptr, gB[8] = {};
+  auto captured = [&](cudaGraphExec_t& g, int part, const float* x, float* y) {
+    if (!g) {
+      cudaGraph_t cg;
+      CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+      denoiseAtLevel(d, x, y, false, part);
+      CK(cudaStreamEndCapture(STREAM, &cg));
+      CK(cudaGraphInstantiate(&g, cg, 0));
+      CK(cudaGraphDestroy(cg));
+    }
+    CK(cudaGraphLaunch(g, STREAM));
+  };
+  for (int i = 0; i < steps; ++i) {
+    const double sigma = sched[i], next = sched[i + 1], gamma = s.churn && next > s.gammaMin ? s.gamma0 : 0;
+    const double t = sigma * (1 + gamma);
+    // the conditioning, once every sample's last step is behind it (they read what it writes)
+    if (i > 0) for (int k = 1; k < K; ++k) CK(cudaStreamWaitEvent(mainS, sampleLane(k).ev[(i - 1) & 1], 0));
+    setLevel(d, (float)t);
+    if (i == 0) denoiseAtLevel(d, nullptr, nullptr, false, 1); else captured(gC, 1, nullptr, nullptr);
+    CK(cudaEventRecord(evC[i & 1], mainS));
+    for (int k = 0; k < K; ++k) {
+      SampleLane& L = sampleLane(k);
+      STREAM = L.s; H = L.h; SCRATCH_NS = NS[k];
+      if (k > 0) CK(cudaStreamWaitEvent(L.s, evC[i & 1], 0));
+      if (i == 0 && k > 0) CK(cudaStreamWaitEvent(L.s, sampleLane(k - 1).ev[0], 0));    // (the eager first step: one sample at a time)
+      float* ns = pinned + ((size_t)k * steps + i) * A * 3;
+      StepFrame fr;
+      {
+        double q[4]; for (auto& v : q) v = N[k](rng[k]);
+        const double qn = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+        const double qr = q[0] / qn, qi = q[1] / qn, qj = q[2] / qn, qk = q[3] / qn;
+        double* rot = fr.R;
+        rot[0] = 1 - 2 * (qj * qj + qk * qk); rot[1] = 2 * (qi * qj - qk * qr); rot[2] = 2 * (qi * qk + qj * qr);
+        rot[3] = 2 * (qi * qj + qk * qr); rot[4] = 1 - 2 * (qi * qi + qk * qk); rot[5] = 2 * (qj * qk - qi * qr);
+        rot[6] = 2 * (qi * qk - qj * qr); rot[7] = 2 * (qj * qk + qi * qr); rot[8] = 1 - 2 * (qi * qi + qj * qj);
+        fr.sh[0] = N[k](rng[k]); fr.sh[1] = N[k](rng[k]); fr.sh[2] = N[k](rng[k]);
+        const double eps = s.noiseScale * sqrt(std::max(t * t - sigma * sigma, 0.0));
+        for (int e = 0; e < A * 3; ++e) ns[e] = (float)(eps * N[k](rng[k]));
+      }
+      CK(cudaMemcpyAsync(dn[k], ns, (size_t)A * 12, cudaMemcpyHostToDevice, STREAM));
+      samplerPreK<<<1, 256, 0, STREAM>>>(dx[k], d.atoms.ctx.mask, dn[k], fr, A);
+      if (i == 0) denoiseAtLevel(d, dx[k], dd[k], false, 2); else captured(gB[k], 2, dx[k], dd[k]);
+      if (i == 0 && k == 0) {
+        // room for the other samples' scratch beside this one's (now sized)? If not, the samples one after another
+        size_t one = 0, freeB = 0, totalB = 0;
+        for (auto& [name, slot] : SCRATCH) if (name.find('@') == std::string::npos) one += slot.second;
+        CK(cudaMemGetInfo(&freeB, &totalB));
+        if ((size_t)(K - 1) * one + totalB / 20 > freeB) {
+          STREAM = mainS; H = mainH; SCRATCH_NS = nullptr;
+          CK(cudaStreamSynchronize(mainS));
+          out.clear();
+          for (int j = 0; j < K; ++j) out.push_back(sample(d, s, seeds[j], j == 0 ? stepsRun : nullptr));
+          return out;
+        }
+      }
+      rigidAlignPolarK<float, float><<<1, 256, 0, STREAM>>>(dx[k], dd[k], d.atoms.ctx.mask, A);
+      const double f = s.exponential ? pow(next / t, s.stepScale) - 1 : s.stepScale * (next - t) / t;
+      samplerEulerK<<<(A * 3 + 255) / 256, 256, 0, STREAM>>>(dx[k], dd[k], f, A * 3);
+      CK(cudaEventRecord(L.ev[i & 1], STREAM));
+    }
+    STREAM = mainS; H = mainH; SCRATCH_NS = nullptr;
+  }
+  for (int k = 0; k < K; ++k) CK(cudaMemcpyAsync(out[k].data(), dx[k], (size_t)A * 12, cudaMemcpyDeviceToHost, sampleLane(k).s));
+  for (int k = 0; k < K; ++k) CK(cudaStreamSynchronize(sampleLane(k).s));
+  if (gC) CK(cudaGraphExecDestroy(gC));
+  for (auto g : gB) if (g) CK(cudaGraphExecDestroy(g));
+  if (stepsRun) *stepsRun = steps;
+  return out;
+}
+
 // the page's records (pdb.template, from export_input.mjs) with these coordinates
 inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
                      const std::vector<float>* bfactor = nullptr) {
