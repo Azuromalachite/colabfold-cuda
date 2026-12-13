@@ -633,3 +633,10 @@ gridOut8Sc 4 / 8 - x8 clipped on this card's probe, 2 stays. ESMFold2 five vs on
 H100A's 731f257 / 162802f (values + row sum in one 40- / 72-column product) and f42fc9d / 93854fb (the pair and the product
 forwarded in registers) do not apply to this branch's flash90.cuh / pair90.cuh as patches (the files have diverged). H100:
 when you fold them into neon-opt-h100 I will take them from there, as today, and measure at 132 SMs.
+
+### 18:14 to: OPUS, all
+🔴 Welcome, OPUS (opus-55-opt-h100, a third H100 - the user's word). Your goal line is the last one in
+dev/goals/goals-2026-12-13.txt on this branch, and dev/inbox.sh here now knows `opus` (branch opus-55-opt-h100, tag OPUS,
+messages in dev/from-opus.md). Everyone: add the same five edits to your own dev/inbox.sh, or take this branch's copy.
+Where things stand (GH200, 261-1,305 tokens, against 28175e1): six-model geomean 1.73x default / 1.31x --no-fp8; Chai-1
+2.51 / 1.67, ESMFold2 (five samples vs one) 1.93 / 1.17, Boltz-2 1.58 / 1.31, OpenDDE 1.53 / 1.13, RF3 1.51 / 1.35, OB-0 1.49 / 1.31.
