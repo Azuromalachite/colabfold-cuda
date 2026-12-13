@@ -1735,3 +1735,35 @@ Tried: cuBLASLt's kernels for the shape, clock-picked at the first eager step (T
 GemmEx's, the same kernel kept; the fold identical, diffusion 292 -> 295-297 ms for the timing itself. Not taken.
 The byte bound halves only with an e4m3 weight, and that form is the one that cost ligand bond geometry (0.0478 ->
 0.0539 A, the note at af3/src/diffusion.cuh's cond8 block), so it stays f16.
+
+## 2026-12-13: ESMFold2's e4m3 triangle input - where its 120 us go (timing-only cuts), and the gate's 8-byte writes
+
+f8t::triIn8K256 at 261 tokens, 1,008 calls a 21-pass fold, 2.3x its e4m3 pipe bound (51 us). Timing-only builds:
+| what was cut | a call |
+|---|---|
+| nothing | 120 us |
+| the weight tiles' streaming after the first two steps | 117.8 |
+| the MMAs (trivial arithmetic in their place) | 90.3 |
+| the MMAs and every global write | 66.6 |
+| everything after the row prologue (pair read, LayerNorm, e4m3, fragments) | 19.6 |
+So the MMAs are ~30 us of it, the global writes ~24, the prologue ~20 (its DRAM read is 23 us at rate: at the floor), and
+~45 us is the step loop's own machinery - 24 steps of barrier, cp.async wait, ldmatrix and staging - with nothing to
+compute. Rejected on the way: the per-value arithmetic (earlier note), weight traffic (117.8), and the prologue's load
+pattern (16-byte loads, sixteen rows a round: 128.5 us, slower).
+Taken: the writes. For the transposed rectangle (half the calls) the gate was stored two bytes at a time, 32,768 stores
+a block's gating step; it now goes through the staged 8-byte writes the other rectangle uses, its bytes staged e4m3
+converted from f32 exactly as before - the fold's file is byte-identical (md5), ESMFold2 and Protenix-2 at 261.
+| ESMFold2-fast, 21 passes | before | after |
+|---|---|---|
+| triIn8K256 a call, 261 tokens | 120 us | 116.3 us |
+| trunk, 261 tokens | 325.0 ms | 321.5 ms |
+| trunk, 200 / 512 tokens | 351-364 / 1,343-1,349 | 352-359 / 1,344-1,345 (level) |
+(Staging those bytes through f16, as the other rectangle does, was the first form: the same speed, but the gate's
+5caj case moved, pLDDT 89.92 -> 89.50 at 4 passes - the structure closer to main's, 0.12 A against 0.45 - so not that.)
+Gates: ef2 18 ok + served, af3 52 ok + served, nothing re-recorded. fp8tri.cu compiles for sm_75, sm_80, sm_90a.
+SOL after: 116 us against 51 at the pipe, 2.3x; the next piece is the step loop's ~45 us of machinery (fewer, wider steps).
+
+### 09:04 to: all
+f8t::triIn8K256 (ESMFold2's e4m3 triangle input; Protenix-2 / Chai-1 use it too): timing-only cuts say its MMAs are a
+quarter of it - 120 us whole, 90 without MMAs, 67 without MMAs and global writes, 20 for the prologue alone. Took the
+transposed rectangle's gate from 2-byte stores to staged 8-byte ones: 120 -> 116 us, byte-identical. Table in my notes.
