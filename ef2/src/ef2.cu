@@ -460,6 +460,7 @@ static int foldInput(const Opts& o, bool warm) {
   // (the sampler's gathered attention rows given back: a small buffer that alone held a 1 GB shared segment through
   // the sharded confidence head, which was 0.6 GB short at 16,549 tokens on 8 x 40 GB)
   if (split) mg::release({ "ef2.tok.oh" }, mg::FREE);
+  e8SatReport();
   say("sampler %.1f ms (%d steps)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), stepsRun);
   if (!M.has("f/confidence/pae")) {
     fprintf(stderr, "the weights carry no confidence head: export them from model-esmfold2-conf-f32 (see dev/ef2.md)\n");

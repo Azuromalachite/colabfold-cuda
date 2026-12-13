@@ -1262,6 +1262,7 @@ static int foldMain(int argc, char** argv) {
       char ip[32] = ""; if (conf.iptm == conf.iptm) snprintf(ip, sizeof ip, "  ipTM %.4f", conf.iptm);
       printf("mean pLDDT %.2f  pTM %.4f%s  -> %s\n", conf.meanPlddt, conf.ptm, ip, out.c_str());
     }
+    e8SatReport();
     printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms\n",
            trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, steps, samples,
            seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3));

@@ -1320,6 +1320,15 @@ inline void diffusionSharedBuffers(int n) {
 // DT_PHASE 1: the conditioning's projections alone (gNorm, gRaw - what the step can make on a second stream beside the atom
 // encoder, which reads neither); 2: everything after them; 0: both
 inline LF_TLS int DT_PHASE = 0;
+// The scale the transition's gated activation (silu(a) b, 1,536 wide) is written e4m3 at for the FP8 down projection.
+// e4m3 saturates at 448: at x4 that is 112, and Chai-1's activations pass it from ~500 tokens - 5 pLDDT lost at 522 and 783
+// tokens (bd2a234, found by the other group on the H100 branch). AF3_DOWN8_SC overrides
+// (x0.25: saturation at 1,792. Against the f16 down projection at the same seed it is as close as x4 or closer on eight
+// models at 261 tokens and four at 522 - e4m3 is a floating format, the scale only moves where it under- and overflows)
+// ...and the scale the adaptive LayerNorm's output is written e4m3 at for the FP8 widening (AF3_ADALN8_SC). It was x16
+// (saturation at 28): Boltz-2's passed it on 26-29 values a million (LF_E8_SAT, dev/af3.md); x4 is clean on ten models
+inline float adaln8Scale() { static const float s = getenv("AF3_ADALN8_SC") ? (float)atof(getenv("AF3_ADALN8_SC")) : 4.f; return s; }
+inline float down8Scale() { static const float s = getenv("AF3_DOWN8_SC") ? (float)atof(getenv("AF3_DOWN8_SC")) : 0.25f; return s; }
 // DT_FORK: a block whose transition reads the block's INPUT (noResidual: Chai-1, RoseTTAFold 3) runs it on the second
 // stream beside its attention
 inline LF_TLS bool DT_FORK = false;
@@ -1498,12 +1507,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
     if (krows) {
       if (noResidual) {
-        if (nr8) ADALN_E8B = 16.f;
+        if (nr8) ADALN_E8B = adaln8Scale();
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(att, C) : nullptr, zPrevAtt ? at(zPrevAtt, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n, false,
                          at(g + 2 * C, ldn), at(g + 3 * C, ldn), nr8 ? reinterpret_cast<T*>(nrTn8) : at(tn, C),
                          b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr);
         ADALN_E8B = 0.f;
+        if (nr8) e8Sat("denoiser: transition AdaLN (adaln8Scale, input-fed)", nrTn8, (size_t)krows * C);
       }
       else
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
@@ -1608,6 +1618,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           w8.first = tri90_wpool8(e);
           tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
         }
+        e8Sat("denoiser: attention output x2", o8, (size_t)krows * Wd);
         const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
         if (dgemm90::useFp8Out((int)grows, Wd, C))
           dgemm90::runFp8Out(o8, w8.first, att, (int)grows, outAlpha);
@@ -1639,30 +1650,31 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
         uint8_t* tn8 = scratch<uint8_t>("dt.tn8", prows * C);
         zeroOnce(tn8, prows * C);
-        ADALN_E8 = 16.f;
+        ADALN_E8 = adaln8Scale();
         gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
         ADALN_E8 = 0.f;
+        e8Sat("denoiser: transition AdaLN (adaln8Scale)", tn8, (size_t)krows * C);
         // (...and where every block of it gets an SM, the widening and its SwiGLU one kernel - tokup90.cuh - writing the gated
         // activation e4m3 at x4 as the FP8 down projection below wants it)
         static const bool down8on = !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
         static const int upsw = getenv("AF3_UPSW90") ? atoi(getenv("AF3_UPSW90")) : 1;   // (the H100 agent's upSwiglu90K first: ahead of tokup90 at every size, dev/af3.md)
         if (upsw && !up && I == 1536 && down8on && upsw90::use(krows, C, I)) {
           auto wUp = upsw90::packUpW8(wu, C, I);
-          upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), krows, C, I, 1.f / (16.f * wUp.second), 4.f);
+          upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), krows, C, I, 1.f / (adaln8Scale() * wUp.second), down8Scale());
           upFused = true;
         } else
         // (...and the three-part widening - Boltz-2's conditioned transition, silu(a) b u - on its n96 form. AF3_UPSW3=0 for
         // the GEMM and swigluK)
         if (upsw && up && I == 1536 && down8on && upsw90::use(krows, C, I) && !(getenv("AF3_UPSW3") && !atoi(getenv("AF3_UPSW3")))) {
           auto wUp = upsw90::packUpW8(wu, C, I, 3);
-          upsw90::run3(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), krows, C, I, 1.f / (16.f * wUp.second), 4.f);
+          upsw90::run3(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), krows, C, I, 1.f / (adaln8Scale() * wUp.second), down8Scale());
           upFused = true;
         } else
         if (!up && I == 1536 && down8on && tokup90::use((size_t)krows)) {   // (grows is krows padded to 16: the same rows)
-          tokup90::run(tn8, prows, w8.first, w8.second, reinterpret_cast<uint8_t*>(gated), (size_t)krows, 16.f, 4.f);
+          tokup90::run(tn8, prows, w8.first, w8.second, reinterpret_cast<uint8_t*>(gated), (size_t)krows, adaln8Scale(), down8Scale());
           upFused = true;
         } else
-        fp8GemmTN(N, (int)grows, C, 1.f / (16.f * w8.second), w8.first, C, 0, tn8, C, 0, wide, N, 0, 1, CUDA_R_16F);
+        fp8GemmTN(N, (int)grows, C, 1.f / (adaln8Scale() * w8.second), w8.first, C, 0, tn8, C, 0, wide, N, 0, 1, CUDA_R_16F);
         up8 = true;
       }
     }
@@ -1674,7 +1686,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>) {
         if (nr8) {
           auto wUp = upsw90::packUpW8(Wh(w1), C, I);
-          upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), 4.f, !bfork);
+          upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), down8Scale(), !bfork);
           up8 = upFused = true;
         }
       }
@@ -1700,11 +1712,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
           }
           if (!upFused) {
-            SWIGLU_E8 = 4.f;
+            SWIGLU_E8 = down8Scale();
             swiglu<T>(wide, gated, krows, I, up);
             SWIGLU_E8 = 0.f;
           }
-          const float downAlpha = 1.f / (4.f * w8.second);
+          e8Sat("denoiser: transition gated (down8Scale)", gated, (size_t)krows * I);
+          const float downAlpha = 1.f / (down8Scale() * w8.second);
           if (dgemm90::useFp8Down((int)grows, I, C))
             dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
           else

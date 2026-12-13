@@ -2338,7 +2338,41 @@ inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / 
 // from the finished copy on their next use. A port's own caches of derived weights register here.
 // (Not for af3 as it stands: TCACHE folds its conditioning weights once per process and keeps
 // the names, and OpenDDE's structural.cuh registers VIEWS into a file's copy, which this would free.)
-inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --multi thread's hooks clear its own caches)
+inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;
+// LF_E8_SAT=1 (a probe, off otherwise): how many bytes of an e4m3 operand sit at the format's ceiling (+-448: 0x7E / 0xFE)?
+// Every 8-bit form writes its operand at a scale, and a value past 448 / scale is clipped without a word - Chai-1's
+// transition activations at a fixed x4 lost 5 pLDDT above 500 tokens and no 261-token audit saw it. Called after a kernel
+// has written the operand; counted on the device (so a replayed graph counts too); e8SatReport() prints the sites.
+// (plane > 0: the operand is planes of rows of rowLen bytes of which the first liveRows were written - the triangle's padding
+// rows are never run and hold whatever shared the slot)
+__global__ void e8SatK(const uint8_t* __restrict__ p, size_t n, unsigned long long* __restrict__ out, size_t plane, size_t rowLen, size_t liveRows) {
+  unsigned long long c = 0, t = 0;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    if (plane && (i % plane) / rowLen >= liveRows) continue;
+    ++t; c += ((p[i] & 0x7Fu) == 0x7Eu);
+  }
+  if (c) atomicAdd(out, c);
+  if (t) atomicAdd(out + 1, t);
+}
+inline std::map<std::string, unsigned long long*>& e8SatSites() { static std::map<std::string, unsigned long long*> m; return m; }
+inline bool e8SatOn() { static const bool on = getenv("LF_E8_SAT") && atoi(getenv("LF_E8_SAT")); return on; }
+inline void e8Sat(const char* site, const void* p, size_t n, size_t plane = 0, size_t rowLen = 1, size_t liveRows = 0) {
+  if (!e8SatOn() || !p || !n) return;
+  unsigned long long*& d = e8SatSites()[site];
+  if (!d) { CK(cudaMalloc(&d, 16)); CK(cudaMemsetAsync(d, 0, 16, STREAM)); }
+  e8SatK<<<(unsigned)std::min<size_t>((n + 255) / 256, 4096), 256, 0, STREAM>>>(reinterpret_cast<const uint8_t*>(p), n, d, plane, rowLen, liveRows);
+}
+inline void e8SatReport() {
+  if (!e8SatOn()) return;
+  CK(cudaStreamSynchronize(STREAM));
+  for (auto& [site, d] : e8SatSites()) {
+    unsigned long long v[2] = { 0, 0 };
+    CK(cudaMemcpy(v, d, 16, cudaMemcpyDeviceToHost));
+    fprintf(stderr, "e8sat %-44s %12llu of %14llu bytes at the ceiling (%.3g ppm)%s\n", site.c_str(), v[0], v[1], v[1] ? 1e6 * (double)v[0] / (double)v[1] : 0.0,
+            v[0] ? "  <-- CLIPPED" : "");
+    CK(cudaMemsetAsync(d, 0, 16, STREAM));
+  }
+}   // (each --multi thread's hooks clear its own caches)
 inline LF_TLS std::map<std::string, float*> WF;
 inline LF_TLS std::map<std::string, half*> WH;
 inline LF_TLS std::map<std::string, size_t> WLEN;

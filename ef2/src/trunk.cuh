@@ -279,6 +279,7 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
     if (C == tri90::CZ && tri90::use(L) && PAIR16 && fp8TriHopper()) {
       uint8_t* a8 = scratch<uint8_t>("ftri.ab90f8", 2 * plane * C); uint8_t* b8 = a8 + plane * C;
       tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a8, nullptr, L, Lp, !outgoing, true);
+      e8Sat("ef2 trunk: triangle planes", a8, 2 * plane * C, plane, (size_t)Lp, (size_t)L);
       TP* prod8 = scratch<TP>("ftri.prod", plane * C);
       if (outgoing) triContractTN(Lp, plane, C, 1.f, a8, b8, prod8, true);
       else triContractTN(Lp, plane, C, 1.f, b8, a8, prod8, true);

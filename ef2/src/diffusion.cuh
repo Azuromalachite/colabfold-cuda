@@ -1250,6 +1250,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
                       F(B + "attention/queryBias"));
       tk90::TOK90_E8 = 0.f;
       if (!tk90::TOK90_RAN) { fprintf(stderr, "ef2: tok90 did not take the attention asked to write e4m3\n"); lfExit(1); }
+      e8Sat("ef2 sampler: attention output x4", oh, (size_t)T * C);
       fp8GemmTN(C, (int)T, C, 1.f / (4.f * w8.second), w8.first, C, 0, reinterpret_cast<const uint8_t*>(oh), C, 0, o, C, 0, 1, CUDA_R_16F);
     } else {
     flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
@@ -1308,6 +1309,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
         // (...and where every block of it gets an SM - to 320 residues on a GH200 - the widening and its SwiGLU one kernel,
         // AlphaFold 3's tokup90.cuh, writing the gated activation e4m3 at x1/32 for the down projection below. EF2_TOKUP90=0
         // for the GEMM and swigluRowsHK)
+        e8Sat("ef2 sampler: transition input x8", xh, (size_t)T * C);
         if (fuseUp && upsw) {
           auto wUp = upsw90::packUpW8(w1, C, Hd);
           upsw90::run(reinterpret_cast<const uint8_t*>(xh), wUp.first, reinterpret_cast<uint8_t*>(gh), (int)T, C, Hd, 1.f / (8.f * wUp.second), 1.f / 32.f);
@@ -1343,6 +1345,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
         }
         if (!upFused)
         swigluRowsHK<true><<<blocks((size_t)T * (Hd >> 2)), 256, 0, STREAM>>>(wh, gh, T, Hd, dsc);
+        e8Sat("ef2 sampler: gated x1/32", gh, (size_t)T * Hd);
         if (dgemm90On && dgemm90::useFp8Down((int)T, Hd, C)) dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gh), w8.first, reinterpret_cast<half*>(o), (int)T, 1.f / (dsc * w8.second));
         else
         fp8GemmTN(C, (int)T, Hd, 1.f / (dsc * w8.second), w8.first, Hd, 0, gh, Hd, 0, o, C, 0, 1, CUDA_R_16F);

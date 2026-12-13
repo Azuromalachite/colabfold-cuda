@@ -1151,6 +1151,7 @@ inline void triangle256(float* pair, const float* mask, int n, int np8, const st
   const size_t cs8 = (size_t)np8 * np8;
   uint8_t* ab8 = scratch<uint8_t>("tri.ab90f8", 2 * cs8 * C);
   tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", ab8, nullptr, n, np8, !outgoing, true);
+  e8Sat("trunk: triangle planes, 256 channels", ab8, 2 * cs8 * C, cs8, (size_t)np8, (size_t)n);
   if (outgoing) triContractTN(np8, cs8, C, 1.f, ab8, ab8 + cs8 * C, pb, true);
   else triContractTN(np8, cs8, C, 1.f, ab8 + cs8 * C, ab8, pb, true);
   tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output);
@@ -1269,6 +1270,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         if (C == 128 && PAIR16 && fp8TriHopper() && into(pair) == pair &&
             tin90::run(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                        Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing)) {
+          e8Sat("trunk: triangle planes x1, 128 channels", a8, cs8 * C, cs8, (size_t)np8, (size_t)n); e8Sat("trunk: triangle planes x1, 128 channels", b8, cs8 * C, cs8, (size_t)np8, (size_t)n);
           if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, true);
           else triContractTN(np8, cs8, C, alpha, b8, a8, pb, true);
           tout90::runGated(true, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
@@ -1324,6 +1326,24 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       }
       half* t2 = scratch<half>("tri.t2whole", cs * C);
       if (bf16Tensor()) {
+        // (a Hopper card at 128 channels WITHOUT the 8-bit forms: tin90's bf16-plane form, the bf16 contraction, tout90's gated
+        // output - where this path ran triIn256K, 9% of a 261-token fold with --no-fp8)
+        if (C == 128 && PAIR16 && into(pair) == pair && hopperKernels()) {
+          __nv_bfloat16* a16 = scratch<__nv_bfloat16>("tri.abf16", cs8 * C);
+          __nv_bfloat16* b16 = scratch<__nv_bfloat16>("tri.bbf16", cs8 * C);
+          if (tin90::run16(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                           Wh(pre + ".projection"), Wh(pre + ".gate"), a16, b16, n, np8, !outgoing)) {
+            __nv_bfloat16* pb16 = scratch<__nv_bfloat16>("tri.pbf16", cs8 * C);
+            if (outgoing) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);
+            else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false);
+            if (!tout90::runGated(true, pb16, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                  W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                  Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8)) {
+              fprintf(stderr, "tin90::run16 ran and tout90::runGated did not\n"); lfExit(1);
+            }
+            return;
+          }
+        }
         // as the 128-channel path: a, b and the product in bf16, the product half the bytes both ways
         __nv_bfloat16* ab = scratch<__nv_bfloat16>("tri.abf", cs * C);
         __nv_bfloat16* bb = scratch<__nv_bfloat16>("tri.bbf", cs * C);
@@ -1470,6 +1490,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
         size_t r = std::min(rowsPer, rows - r0);
         glu90::upDown8(reinterpret_cast<const B16*>(pairRow(x, r0, C)), reinterpret_cast<B16*>(pairRow(into(x), r0, C)),
                        r, C, I, pre, x8, gated8);
+        e8Sat("trunk: pair transition LN (tr.x8)", x8, r * C); e8Sat("trunk: pair transition gated (tr.gated8)", gated8, r * I);
       }
     } else {
       B16* gated = scratch<B16>("tr.gatedbf", chunk * I);
@@ -2204,13 +2225,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const bool trOut = tr && !RESIDUAL_UNTRANSPOSED && r0 == 0 && rows == (size_t)n;
       if (PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {
         static const bool gridOut8 = fp8TriHopper() && !(getenv("AF3_GRID_OUT8") && !atoi(getenv("AF3_GRID_OUT8")));
-        static const float gridOut8Sc = getenv("AF3_GRID_OUT8_SC") ? (float)atof(getenv("AF3_GRID_OUT8_SC")) : 8.f;
+        static const float gridOut8Sc = getenv("AF3_GRID_OUT8_SC") ? (float)atof(getenv("AF3_GRID_OUT8_SC")) : 2.f;      // (x8 clipped 40-160 values a fold on Chai-1 and OpenDDE-v2)
         if (gridOut8 && g256K8 && !m && (D == 32 || D == 64) && (C % 16) == 0 && (Wd % 16) == 0 && prs <= (size_t)INT_MAX) {
           uint8_t* g8 = scratch<uint8_t>("grid.gathered8", prs * Wd);
           const size_t ors = trOut ? (size_t)Wd : (size_t)n * Wd;
           const size_t ops = trOut ? (size_t)n * Wd : (size_t)Wd;
           if (D == 64) fl90::runGated8<64>(qkvgOut, bias, stride, g8, n, heads, rows, scale, ors, ops, gridOut8Sc);
           else fl90::runGated8<32>(qkvgOut, bias, stride, g8, n, heads, rows, scale, ors, ops, gridOut8Sc);
+          e8Sat("trunk: grid attention output (gridOut8Sc)", g8, prs * Wd);
           endG256K8();
           static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> outW8;
           static LF_TLS bool outW8Hook = false;

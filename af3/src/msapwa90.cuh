@@ -972,6 +972,8 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
 
     if (Cm == 64) msaOut8K<64><<<gridOut, 256, smemOut64, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, sc, n);
     else          msaOut8K<128><<<gridOut, 256, smemOut128, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, sc, n);
+    e8Sat("trunk: MSA averaging values (v8)", v8, (size_t)heads * sc * D * n_pad);
+    e8Sat("trunk: MSA averaging output (out8)", out8, (size_t)sc * n * Wd);
   }
 }
 

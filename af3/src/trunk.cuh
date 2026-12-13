@@ -1422,6 +1422,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     fusedIn = !opm8 && !lnGiven && gopm::hasPlain(Cm, O) && !hasW(pre + ".leftProjectionBias");
   T* ln = (lnGiven || fusedIn || opm8) ? lnGiven : scratch<T>("opm.ln", brows * Cm);
   uint8_t* Lt8 = nullptr; uint8_t* Rt8 = nullptr;
+  static const float opm8Sc = getenv("AF3_OPM8_SC") ? (float)atof(getenv("AF3_OPM8_SC")) : 1.f;      // (the operands' e4m3 scale: x4 clipped 27-50 values a Protenix-2 fold)
   T* lr = opm8 ? nullptr : scratch<T>("opm.lr", 2 * rows * O);
   T* L = lr; T* R = lr ? lr + rows * O : nullptr;
   if (opm8) {
@@ -1433,7 +1434,8 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
       gopm::runPlain8(t.msa, lnGiven,
                       lnGiven ? nullptr : W(pre + ".layerNormInputScale"),
                       lnGiven ? nullptr : W(pre + ".layerNormInputOffset"),
-                      Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, 4.f);
+                      Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, opm8Sc);
+      e8Sat("trunk: outer product operands (opm8Sc)", lr8, (size_t)2 * n * O * Sp8);
     }
   } else if (fusedIn) {
     if constexpr (std::is_same_v<T, half>) {
@@ -1512,7 +1514,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     // row-major P (bi*O x n*O) = L_blk^T R where L_blk is [S][bi*O] with row stride n*O.
     // col-major: P^T (n*O x bi*O) = R^T(op N on R as (n*O x S), ld n*O) * L_blk (op T)
     if (opm8) {
-      fp8GemmTN(n * O, bi * O, Sp8, down * (1.f / 16.f), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P, n * O, 0, 1, CUDA_R_16F);
+      fp8GemmTN(n * O, bi * O, Sp8, down / (opm8Sc * opm8Sc), Rt8, Sp8, 0, Lt8 + (size_t)i0 * O * Sp8, Sp8, 0, P, n * O, 0, 1, CUDA_R_16F);
     } else {
       CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
                       L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
@@ -1682,6 +1684,7 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
     if (gopm8) Sp8 = (S + pad8 - 1) / pad8 * pad8;
   }
   uint8_t* Lt8 = nullptr; uint8_t* Rt8 = nullptr;
+  static const float opm8Sc = getenv("AF3_OPM8_SC") ? (float)atof(getenv("AF3_OPM8_SC")) : 1.f;      // (the operands' e4m3 scale: x4 clipped 27-50 values a Protenix-2 fold)
   half* Lg = nullptr; half* Rg = nullptr;
   if (gopm8) {
     lever("gopm.whole", 2 * (size_t)(t.Smax + 64) * n * O, {"gopm.lr8"});
@@ -1690,7 +1693,8 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
     uint8_t* lr8 = scratch<uint8_t>("gopm.lr8", (size_t)2 * n * O * Sp8);
     Lt8 = lr8; Rt8 = lr8 + (size_t)n * O * Sp8;
     gopm::runGrouped8(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
-                      Wh(pre + ".leftProjection"), Wh(pre + ".rightProjection"), t.msaMask, Lt8, Rt8, S, Sp8, n, 4.f);
+                      Wh(pre + ".leftProjection"), Wh(pre + ".rightProjection"), t.msaMask, Lt8, Rt8, S, Sp8, n, opm8Sc);
+    e8Sat("trunk: grouped outer product operands (opm8Sc)", lr8, (size_t)2 * n * O * Sp8);
   } else {
     // (its two whole group-major buffers a lever, so the MSA transition's whole-rows lever - decided after it in the first
     // block - leaves them their room: near the card's limit they are given back after each block, and on a 40 GB A100
@@ -1735,7 +1739,7 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
     int bi = std::min(Bi, n - i0);
     // per group, row-major P_g [(i,k)][(j,l)] = sum_s L_g[s,i,k] R_g[s,j,l]: col-major P^T = R_g (n*K x S) L_blk^T
     if (gopm8) {
-      fp8GemmTN(n * K, bi * K, Sp8, 1.f / 16.f, Rt8, Sp8, sG8, Lt8 + (size_t)i0 * K * Sp8, Sp8, sG8,
+      fp8GemmTN(n * K, bi * K, Sp8, 1.f / (opm8Sc * opm8Sc), Rt8, Sp8, sG8, Lt8 + (size_t)i0 * K * Sp8, Sp8, sG8,
                 P, n * K, (long long)bi * K * n * K, G, CUDA_R_32F, 0.f, false);
     } else {
       CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * K, bi * K, S, &one, Rg, CUDA_R_16F, n * K, (long long)S * n * K,

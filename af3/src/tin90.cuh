@@ -13,11 +13,17 @@
 #include <cuda_fp8.h>
 
 namespace tin90 {
+__device__ __forceinline__ uint32_t packB2(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
 constexpr int C = 128, KS = C / 16, R = 2, NTHR = R * 128, STG = 16384;
-template <bool GATE = true, int NST = 2> struct Lay {
+// (P16: the planes bf16 - the path without the 8-bit forms. A 64-channel block of a and b is then 16 KB, a whole stage: the
+// first block is staged in the tile's own stage and the second in 16 KB a warpgroup of its own, PL_O)
+template <bool GATE = true, int NST = 2, bool P16 = false> struct Lay {
   static constexpr int NB = GATE ? 5 : 4, WCH = NB * 128 * 128;      // (a 64-channel k-chunk of the weight: 80 KB with gate, 64 KB without)
-  static constexpr int W_O = R * NST * STG, GB_O = W_O + 2 * WCH, BAR_O = GB_O + 2 * C * 4, SMEM = BAR_O + (R * NST + 1) * 8 + 1024;
+  static constexpr int W_O = R * NST * STG, GB_O = W_O + 2 * WCH, BAR_O = GB_O + 2 * C * 4;
+  static constexpr int PL_O = (BAR_O + (R * NST + 1) * 8 + 1023) / 1024 * 1024, PL_B = P16 ? R * STG : 0;
+  static constexpr int SMEM = P16 ? PL_O + PL_B + 1024 : BAR_O + (R * NST + 1) * 8 + 1024;
 };
+static_assert(Lay<false, 2, true>::SMEM <= 232448, "tin90 P16 shared memory");
 static_assert(Lay<true, 2>::SMEM <= 232448 && Lay<false, 2>::SMEM <= 232448 && Lay<false, 3>::SMEM <= 232448, "tin90 shared memory");
 
 struct Params {
@@ -41,11 +47,12 @@ __device__ __forceinline__ void prod(float (&acc)[64], const uint32_t (&fa)[KS][
 }
 #endif
 
-template <bool GATE = true, int NST = 2>
+template <bool GATE = true, int NST = 2, bool P16 = false>
 __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
-  using LY = Lay<GATE, NST>;
+  using LY = Lay<GATE, NST, P16>;
+  static_assert(!(P16 && GATE), "tin90 P16: the form without the gating linear");
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* smem = reinterpret_cast<uint8_t*>(((uintptr_t)smem_raw + 1023) & ~(uintptr_t)1023);
   uint8_t* sW = smem + LY::W_O;
@@ -151,6 +158,39 @@ __global__ void __launch_bounds__(NTHR, 1) tin90K(const __grid_constant__ Params
     // ---- the planes, 64 channels of a and of b a pass: the projection's 128 columns and their gates'
     auto planes = [&](int blk) {
       fenceF(accP); fenceF(accG);
+      if constexpr (P16) {
+        // bf16 planes: a 16-bit element is ONE token, so a channel's sixteen tokens of the warp are two matrices (rows g, then
+        // rows g + 8) laid side by side - the tokens in their natural order. [64 channels][64 positions] bf16 a (8 KB), then b:
+        // the first block in the tile's stage (its pair rows are in registers), the second in the warpgroup's own 16 KB -
+        // whose last store must have been read before it is written again
+        if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        barSync(1 + wg);
+        const uint32_t sP = blk ? su(smem) + (uint32_t)(LY::PL_O + wg * STG) : st;
+        const uint32_t mrow = lane & 7, mch = mrow >> 1;
+#pragma unroll
+        for (int n4 = 0; n4 < 16; n4 += 4) {
+          uint32_t pA[4], pB[4];
+#pragma unroll
+          for (int m = 0; m < 4; ++m) {
+            const int nb = n4 + m;
+            float2 bp = make_float2(0.f, 0.f), bg = bp;
+            if (p.bias) { bp = __ldg(reinterpret_cast<const float2*>(p.bias + blk * 128 + 8 * nb + 2 * q)); bg = __ldg(reinterpret_cast<const float2*>(p.bias + 256 + blk * 128 + 8 * nb + 2 * q)); }
+            pA[m] = packB2((accP[4 * nb] + bp.x) * sg(accG[4 * nb] + bg.x) * mA, (accP[4 * nb + 1] + bp.y) * sg(accG[4 * nb + 1] + bg.y) * mA);
+            pB[m] = packB2((accP[4 * nb + 2] + bp.x) * sg(accG[4 * nb + 2] + bg.x) * mB, (accP[4 * nb + 3] + bp.y) * sg(accG[4 * nb + 3] + bg.y) * mB);
+          }
+          const uint32_t ch = 4u * (uint32_t)(n4 + (lane >> 3)) + mch;
+          const uint32_t at = sP + ((mrow & 1) ? 8192u : 0u) + ch * 128u + 32u * wiw;
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(at), "r"(pA[0]), "r"(pA[1]), "r"(pA[2]), "r"(pA[3]) : "memory");
+          asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n" :: "r"(at + 16u), "r"(pB[0]), "r"(pB[1]), "r"(pB[2]), "r"(pB[3]) : "memory");
+        }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        barSync(1 + wg);
+        if (issuer) {
+          store3(&p.ma, sP, j0, i, 64 * blk); store3(&p.mb, sP + 8192u, j0, i, 64 * blk);
+          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        }
+        return;
+      }
       uint8_t* sA = stp + blk * 8192;      // [64 channels][64 positions] a, then b
       // a 16-bit element is one channel's two tokens (rows g and g + 8), so stmatrix.trans lays the warp's 16 tokens of a channel
       // down at once, in the order (0, 8, 1, 9, ...): the planes' token axis is the one the contraction sums over and a and b take
@@ -284,6 +324,40 @@ inline const half* packedConcat(const half* wpg, const half* Wg) {
   half* d; CK(cudaMalloc(&d, (size_t)640 * C * 2));
   packConcatK<<<(640 * C + 255) / 256, 256, 0, STREAM>>>(wpg, Wg, d);
   return made[wpg] = d;
+}
+// The bf16-plane form (the path without the 8-bit forms: --no-fp8, where this card's fold fell back to triIn256K): the planes in
+// the OUTGOING layout for either direction, as the e4m3 form's (T: the pair read transposed) - the contraction then sums over the
+// contiguous index alone, so the padding rows, zeroed once and never run, are never summed. The gate is tout90::runGated's.
+// TIN90_P16=0 for triIn256K
+inline bool run16(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
+                  __nv_bfloat16* a, __nv_bfloat16* b, int L, int Lp, bool T) {
+  static const bool on = hopperKernels() && !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
+  if (!on || !pair16 || L < h90TriMin() || Lp % 16) return false;
+  const uint64_t plane = (uint64_t)Lp * Lp;
+  Params p;
+  p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
+                    T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  p.mt = p.ma;
+  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, packed4(Wp, Wgate), { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
+                    { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = nullptr; p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = Lp * p.tilesRow; p.T = T;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  static LF_TLS bool attr = false;
+  constexpr int SM = Lay<false, 2, true>::SMEM;
+  if (!attr) { smemAttrNamed((tin90K<false, 2, true>), (size_t)SM, "tin90::tin90K<false,2,P16>"); attr = true; }
+  if (L < Lp) {                              // (the padding rows are not tiles: zeroed once a buffer, as run's)
+    static std::set<std::tuple<const void*, const void*, int, int>> zeroed;
+    static const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
+    (void)hookZ;
+    if (zeroed.insert(std::make_tuple((const void*)a, (const void*)b, L, Lp)).second) {
+      CK(cudaMemsetAsync(a, 0, plane * C * 2, STREAM)); CK(cudaMemsetAsync(b, 0, plane * C * 2, STREAM));
+    }
+    p.tiles = L * p.tilesRow;
+  }
+  tin90K<false, 2, true><<<(unsigned)std::min((p.tiles + R - 1) / R, sms), NTHR, SM, STREAM>>>(p);
+  return true;
 }
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, planes padded to 16 (the FP8 contraction's)
 // (t2 == nullptr skips the gating linear so tout90::runGated computes it; packedW: [640][C] if t2 else [512][C]; bias: Params' bias)

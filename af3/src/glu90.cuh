@@ -690,7 +690,9 @@ inline void up8Bf16(const __nv_bfloat16* x, size_t rows, int C, int I, const std
 
 inline void upDown8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int C, int I, const std::string& pre,
                     uint8_t* x8, uint8_t* gated8) {
-  static const float hsc = getenv("AF3_GLU90_HSC") ? (float)atof(getenv("AF3_GLU90_HSC")) : 2.f;
+  // (x0.25, saturation at 1,792: at x2 the 384- and 512-channel models clipped 1,300-7,500 values a 261-token fold and at
+  // x0.5 OpenDDE still 70 - the gated activation has a long tail. LF_E8_SAT=1 counts them)
+  static const float hsc = getenv("AF3_GLU90_HSC") ? (float)atof(getenv("AF3_GLU90_HSC")) : 0.25f;
   const Packed8 w = packed8(pre, C, I, true);
   const float* gamma = W(pre + ".inputLayerNormScale");
   const float* beta = W(pre + ".inputLayerNormOffset");

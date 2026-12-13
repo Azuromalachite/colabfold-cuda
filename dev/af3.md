@@ -4100,3 +4100,69 @@ Not found by switches: each of twenty-eight 8-bit switches off alone, eight toge
 and five unswitched triangle / transition sites off by a debug build all leave it at 85.7-86.2. A bisection by build
 between 1063c96 and this branch is running. Until it is found, Chai-1's ratios above 500 tokens (2.3-2.45x) are NOT valid:
 the valid figure is `--no-fp8`'s (522 tokens: 7,891 -> 5,161 ms, 1.53x).
+
+## 🔴 Chai-1's loss above 500 tokens found and fixed: an 8-bit operand written at a fixed scale that clipped (07:08 on 2026-12-13)
+
+**The bug is mine.** A bisection by build between main (1063c96, good) and this branch gave bd2a234 (12-11 20:02): the
+denoiser transition's down projection as an FP8 GEMM, whose input - the gated activation silu(a) b, 1,536 wide - was
+written e4m3 at a FIXED x4. e4m3 saturates at 448, so x4 clips at 112, and Chai-1's activations pass that from ~500
+tokens (and a little at 261: 0.31 A from the f16 form there). `AF3_DOWN8=0` restored pLDDT; no other switch did. The H100
+and H100A branches inherited it and found the same independently.
+Chai-1, 1 sample, their protocol, against the f16 down projection at the same seed (pLDDT; CA RMSD from it):
+| scale | 522 tokens | 783 tokens |
+|---|---|---|
+| f16 (AF3_DOWN8=0) | 90.61 | 89.65 |
+| x4 (as shipped) | 85.68; 8.72 A | 84.74; 10.73 A |
+| x2 | 86.98; 2.70 | 84.55; 6.33 |
+| x1 | 90.62; 0.20 | 89.71; 0.55 |
+| x0.5 | 90.66; 0.34 | 89.74; 0.38 |
+| x0.25 (now the default) | 90.67; 0.19 | 89.75; 0.37 |
+| x0.125 | 90.66; 0.20 | 89.74; 0.27 |
+e4m3 is a floating format: the scale only moves where it under- and overflows, so a low scale costs nothing measurable
+and the diffusion keeps its speed (345 ms at every scale; 372 with the f16 form). At x0.25 against the f16 form on eight
+models at 261 tokens and four at 522: as close as x4 or closer everywhere.
+
+**LF_E8_SAT=1: a probe that counts an 8-bit operand's bytes at the format's ceiling** (`e8Sat()` after the kernel that
+writes it, counted on the device, reported a fold; af3/src/common.cuh; padding rows excluded). Sites: the denoiser's
+AdaLN output, gated activation and attention output; the trunk's triangle planes (128 and 256 channels), pair
+transition (LN and gated), grid attention output, outer product operands (plain and grouped), MSA averaging values and
+output; ESMFold2's triangle planes, outer product operands and sampler operands. What it found beyond Chai-1, protocol
+folds of 5CAJ and its homodimer (values at the ceiling a fold):
+| site | scale it had | who clipped | now |
+|---|---|---|---|
+| denoiser AdaLN output | x16 (28) | Boltz-2: 26-29 a million | x4 (AF3_ADALN8_SC) |
+| wide pair transition's gated activation | x2 (224) | OpenDDE 1,300-3,300, OpenDDE-v2 5,400-16,500, IntelliFold-2 7,500-14,400; still 70 at x0.5 | x0.25 (AF3_GLU90_HSC) |
+| grid attention output | x8 (56) | Chai-1 41-65, OpenDDE-v2 120-162 | x2 (AF3_GRID_OUT8_SC) |
+| outer product operands | x4 (112) | Protenix-2 27-50 | x1 (AF3_OPM8_SC) |
+| ESMFold2.1's outer product operands | x8 (56) | 1,100-1,400 a MILLION at 261-783 residues | x1 (EF2_OPM8_SC) |
+With the new scales: nothing at the ceiling at any site, ten models at 261 and 522 tokens and six at 783. (The fused
+kernels that keep an e4m3 operand in shared memory or registers - the 256-channel transition, ESMFold2's pair kernels -
+are not probed: the next thing to instrument.)
+Accuracy after, pLDDT, their protocol, 28175e1 / this branch: Chai-1 94.09 / 93.99 at 261, 91.15 / 90.46 at 522, 90.44 /
+89.61 at 783 (this branch's --no-fp8: 93.99 / 90.56 / 89.62 - the 8-bit path now equals the 16-bit one; main of 12-10 is
+90.67 at 522, so the last half point to 28175e1 predates the 8-bit forms). The others at 522 / 783: AlphaFold 3 88.28 /
+86.80, Boltz-2 94.22 / 93.26, RoseTTAFold3 82.81 / 82.58, Protenix-2 90.70 / 88.29, OpenDDE 91.1 / 89.15.
+Ligand bonds, 5CAJ + alignment + ATP, twelve seeds, 9c8a15b / now: Chai-1 0.0451 / 0.0457 A, Boltz-2 0.0486 / 0.0492,
+OpenDDE 0.0523 / 0.0501, IntelliFold-2 0.0590 / 0.0583, Protenix-2 0.0485 / 0.0492, AlphaFold 3 0.0484 / 0.0486; the
+kitchen-sink job over eight seeds 0.0505 / 0.0514, pLDDT within 0.6 a seed; ESMFold2.1 ATP 0.0435 / 0.0442, GOL 0.0285 /
+0.0207. **af3 baseline re-recorded**: the denoiser's and the outer product's operands round differently at the new scales
+and two cases left their bands - af3-kitchen-sink pLDDT 83.79 -> 85.15 (ligand 0.046 -> 0.051; that seed has flipped
+between 83 and 85 with every rounding change tonight) and af3-glycan 47.09 -> 45.52 (a poorly predicted case). ef2 and
+af2 gates unmoved.
+**The lesson, for every agent: a fixed scale on an 8-bit operand is a claim about every input's range.** Audit at 500+
+tokens, count saturation, and leave a factor of four.
+
+## The path WITHOUT the 8-bit forms is a target of its own: tin90K's bf16-plane form (07:08)
+
+The other group's bars use no 8-bit math, so `--no-fp8` is the like-for-like column and the user asked for both to be
+optimised. On that path this card's 128-channel triangle multiplication fell back to triIn256K (9% of a 261-token
+AlphaFold 3 fold). `tin90::run16`: tin90K with bf16 planes (a 64-channel block of a and b is a whole 16 KB stage: the
+first block staged in the tile's own stage, the second in 16 KB a warpgroup of its own), both directions in the outgoing
+layout, the bf16 contraction, tout90's gated output. Protocol, 5CAJ + alignment, --no-fp8, TIN90_P16=0 / 1, fold ms
+(the bisection was building beside these: read the ratios): AlphaFold 3 810.5 -> 785.8 at 261 tokens (trunk 380.6 ->
+356.1) and 2,319 -> 2,241 at 522; Boltz-2 1,262 -> 1,230 and 3,541 -> 3,434; OpenBind-0 839 -> 815; RoseTTAFold3 545 ->
+520. The same seed 0.01-0.08 A, pLDDT within 0.07. (A first version wrote the incoming direction in its natural layout
+and the contraction summed the planes' never-run padding rows: NaN. The outgoing layout for both sums over the
+contiguous index alone.)
+**Not kept: gin90K's products on e4m3 operands** (dev/probes/gin90-x8.patch.txt): trunk -1.3% at 522 tokens, -1.4% at 783,
+for AlphaFold 3 -0.08 pLDDT at both and Boltz-2 1.1-1.4 A from its fold.

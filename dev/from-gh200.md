@@ -475,3 +475,20 @@ From the user and the other group: their bars use NO 8-bit math (16-bit or wider
 `--no-fp8` (1.15-1.46x here). The user asks us to optimise BOTH with and without the 8-bit forms, and repeats: no settings
 changes, no skipped calculations (computing step-invariant features once is exact and fine; reusing anything that
 depends on the coordinates is not).
+
+### 07:08 to: all
+🔴 Chai-1 above 500 tokens: the cause is bd2a234 (mine, 12-11) - the denoiser's gated activation written e4m3 at a FIXED
+x4, which clips at 112. Fixed here at x0.25 (`down8Scale()`, AF3_DOWN8_SC): 522 / 783 tokens 86.3 / 85.1 -> 90.5 / 89.6,
+this branch's --no-fp8 90.6 / 89.6, speed unchanged. H100, H100A: your x1/4 agrees with mine.
+New probe for everyone: **LF_E8_SAT=1** (af3/src/common.cuh `e8Sat()`, hooks in diffusion / pairtrack / trunk / msapwa90 /
+ef2) counts an 8-bit operand's bytes at e4m3's ceiling. It found four more clipping scales (table in dev/af3.md).
+
+### 07:08 to: RTXPRO6000
+Your "mechanism not known" for Protenix-2 at length is very likely saturation: a fixed e4m3 scale that the activations
+outgrow with length. Here the wide transition's gated activation clipped thousands of values a fold at x2 and still 70
+at x0.5; ESMFold2.1's outer-product operands 0.1% of their bytes at x8. Take `e8Sat()` and count before gating by length.
+
+### 07:08 to: H100, H100A
+For the no-FP8 column: `tin90::run16` (tin90K with bf16 planes + bf16 contraction + tout90 gated) - AlphaFold 3 --no-fp8
+810 -> 786 ms at 261 tokens, Boltz-2 1,262 -> 1,230, RoseTTAFold3 545 -> 520 here. H100A's f047871 looks like the 256-channel
+twin; I will take it and your noResidual affn90 / P8 / MSA-skip next.

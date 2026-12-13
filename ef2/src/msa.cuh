@@ -244,9 +244,11 @@ __global__ void opmAddClampedF32HV(float* __restrict__ pair, const half* __restr
 }
 // Transpose + mask + e4m3 quantize for FP8 OPM contraction (S % 16 == 0, Hh % 4 == 0):
 // x [S][T][2*Hh] -> a8 [T*Hh][S], b8 [T*Hh][S] (scaled by OPM8_SC = 8.f -> covers [-56, +56] without clipping)
-constexpr float OPM8_SC = 8.f;
+// (EF2_OPM8_SC: x8 was thought to cover the operands and did not - 1,100-1,400 bytes a million sat at e4m3's ceiling at
+// 261-783 residues, LF_E8_SAT=1)
+inline float opm8ScEf2() { static const float s = getenv("EF2_OPM8_SC") ? (float)atof(getenv("EF2_OPM8_SC")) : 1.f; return s; }      // (x1: none at the ceiling; x4 50 a million, x2 a handful)
 __global__ void opmSplitE4TK(const half* __restrict__ x, const float* __restrict__ mask,
-                             uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, int S, int T, int Hh) {
+                             uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, int S, int T, int Hh, float sc8) {
   __shared__ uint8_t sA[32][33], sB[32][33];
   const int s0 = (int)blockIdx.x * 32, th0 = (int)blockIdx.y * 32;
   const int tx = threadIdx.x, ty = threadIdx.y;
@@ -258,7 +260,7 @@ __global__ void opmSplitE4TK(const half* __restrict__ x, const float* __restrict
     const int s = s0 + ry;
     uint8_t va = 0, vb = 0;
     if (s < S && thIn < TH) {
-      const float k = __ldg(mask + (size_t)s * T + tIn) * OPM8_SC;
+      const float k = __ldg(mask + (size_t)s * T + tIn) * sc8;
       const size_t base = ((size_t)s * T + tIn) * (2 * Hh) + cIn;
       const __nv_fp8_e4m3 ea(__half2float(__ldg(x + base)) * k);
       const __nv_fp8_e4m3 eb(__half2float(__ldg(x + base + Hh)) * k);
@@ -310,7 +312,8 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
     a8 = scratch<uint8_t>("msa.opma8", rows * Hh);
     b8 = scratch<uint8_t>("msa.opmb8", rows * Hh);
     ef2mpwa90::runOpmIn(reinterpret_cast<const __nv_bfloat16*>(m), F(Bn + "normScale"), F(Bn + "normOffset"),
-                        mask, F(Bn + "projection"), a8, b8, S, T, OPM8_SC);
+                        mask, F(Bn + "projection"), a8, b8, S, T, opm8ScEf2());
+    e8Sat("ef2 msa: outer product operands", a8, rows * Hh); e8Sat("ef2 msa: outer product operands", b8, rows * Hh);
   } else if (f16) {
     half* lnh = scratch<half>("msa.lnh", rows * Cm);
     if (m16 && Cm == 128)
@@ -322,7 +325,8 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
     if (useOpm8) {
       a8 = scratch<uint8_t>("msa.opma8", rows * Hh);
       b8 = scratch<uint8_t>("msa.opmb8", rows * Hh);
-      opmSplitE4TK<<<dim3((unsigned)((S + 31) / 32), (unsigned)((T * Hh + 31) / 32)), dim3(32, 8), 0, STREAM>>>(xh, mask, a8, b8, S, T, Hh);
+      opmSplitE4TK<<<dim3((unsigned)((S + 31) / 32), (unsigned)((T * Hh + 31) / 32)), dim3(32, 8), 0, STREAM>>>(xh, mask, a8, b8, S, T, Hh, opm8ScEf2());
+      e8Sat("ef2 msa: outer product operands", a8, rows * Hh); e8Sat("ef2 msa: outer product operands", b8, rows * Hh);
     } else {
       opmSplitHV<<<blocks(rows * (Hh >> 2)), 256, 0, STREAM>>>(xh, mask, a, b, rows, Hh);
     }
@@ -344,7 +348,7 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
     half* Pph = direct ? nullptr : scratch<half>("msa.opmPph", (size_t)Bi * T * Hh * Hh);
     half* Xh = direct ? nullptr : scratch<half>("msa.opmXh", (size_t)Bi * T * C);
     const float invS = 1.f / (float)S, scaleS = (float)S;
-    const float invS8 = invS / (OPM8_SC * OPM8_SC);
+    const float invS8 = invS / (opm8ScEf2() * opm8ScEf2());
     for (int i0 = 0; i0 < T; i0 += Bi) {
       const int bi = std::min(Bi, T - i0);
       if (useOpm8) {
