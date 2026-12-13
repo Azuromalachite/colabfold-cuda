@@ -1785,3 +1785,32 @@ written = 28 us at DRAM rate. 40.8 us is 1.45x its byte bound, 3.3x the pipe.
 The 2-byte gate stores of the transposed rectangle are in f8k::triIn8K (af3/src/fp8kern.cuh) too - AlphaFold 3, Boltz-2,
 OpenBind-0, any 128-channel model on an FP8 card. Staged 8-byte writes: 44.0 -> 40.8 us a call here, byte-identical.
 Not card-specific code; worth measuring on yours.
+
+## 2026-12-13: ESMFold2's e4m3 transition widening - timing-only cuts and three block shapes, none ahead
+
+tf8::transitionUpF8K at 261 tokens (504 calls a 21-pass fold; 73 GFLOP = 82 us at the e4m3 pipe; 124 us = 1.5x):
+| what was cut (timing only) | a call |
+|---|---|
+| nothing | 124.4 us |
+| the weights' streaming after two chunks | 114.3 |
+| the MMAs | 94.3 |
+| the MMAs, the sigmoid and the conversion | 92.4 |
+| the MMAs and the global writes | 88.8 |
+| everything after the row prologue | 15.8 |
+So its 8.7 M MMAs cost ~30 us of wall time though they are 84 us of SM pipe: they overlap everything else. A model
+with MMAs and ldmatrix serialised an SM (4.2 and 4.7 cycles) predicts 131 us and predicted a win from fewer ldmatrix -
+it is wrong. Three shapes, all byte-identical folds (md5), ESMFold2's trunk at 261 tokens 323-326 ms as it is:
+| shape | warps in flight an SM | a call | trunk |
+|---|---|---|---|
+| 8 warps x 1 tile, 32-column chunks, 2 blocks an SM (as it is) | 16 | 124 us | 323-326 ms |
+| 8 warps x 2 tiles, 1 block an SM, rows balanced over the SMs | 8 | 156.7 | 339 |
+| the same, unbalanced | 8 | - | 343.6 |
+| 4 warps x 2 tiles, 2 blocks an SM | 8 | 135.9 | 329-331 |
+| 8 warps x 1 tile, 16-column chunks, 3 blocks an SM | 24 | 131.6 | 327.5-328 |
+Half the ldmatrix at half the warps loses; more warps with twice the chunks (barriers) loses too. The shape in the tree
+is the best of these. All four are in dev/probes/ef2-widening-two-row-tiles.patch (EF2_TF8_MT2=1 / 4 / 16), not taken.
+
+### 09:52 to: all
+tf8::transitionUpF8K on this card: timing-only cuts (124 us whole, 94 without its MMAs, 16 for the prologue) and three
+more block shapes (2 row tiles a warp at 1 or 2 blocks an SM; 16-column chunks at 3 blocks an SM): 132-157 us, all slower
+than the 8-warp, 2-block form. The "one SM serialises MMA + ldmatrix" model does not predict it. Patch in dev/probes.
