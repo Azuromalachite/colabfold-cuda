@@ -1635,7 +1635,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     // ATP, IntelliFold-2: medians equal, one strained ligand (seed 20, 0.343 A) where the f16 widening had none. AF3_TI8W_ONE=0 off)
     static const bool one512 = !(getenv("AF3_TI8W_ONE") && !atoi(getenv("AF3_TI8W_ONE")));
     const bool two = smHolds(2, G5::smem());
-    if (!xnGiven && PAIR16 && C == CW && I % 16 == 0 && int8Tensor() && (two || (one512 && CW == 512 && ccMajor() == 12 && fitsSmem(G5::smem()))) &&
+    if (!xnGiven && PAIR16 && C == CW && I % 16 == 0 && int8Tensor() && (two || (one512 && CW > 384 && ccMajor() == 12 && fitsSmem(G5::smem()))) &&
         rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS) {
       using B16 = __nv_bfloat16;
       const unsigned char* wq = i8Packed(pre + ".ti8w", (size_t)(I / 16) * G5::CHUNK,
@@ -1684,6 +1684,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     }
     };
     wide8(std::integral_constant<int, 512>{}); if (!done) wide8(std::integral_constant<int, 384>{});
+    if (!done && mid8On()) { wide8(std::integral_constant<int, 448>{}); if (!done) wide8(std::integral_constant<int, 320>{}); }
     if (done) return;
   }
   if constexpr (std::is_same_v<T, half>) {

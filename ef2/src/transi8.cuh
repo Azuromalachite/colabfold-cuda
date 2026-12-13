@@ -162,7 +162,7 @@ transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale,
   using G = Geo<CW, WARPS, NC>;
   constexpr int C = CW, R = G::R, XR = G::XR, ROUNDS = G::ROUNDS, LDX = G::LDX, LDW = G::LDW;
   constexpr size_t STAGE = G::STAGE, CHUNK = G::CHUNK, WBYTES = G::WBYTES;
-  static_assert(R % XR == 0 && XR % WARPS == 0 && (2 * NC * C / 16) % (WARPS * 32) == 0 && CHUNK % 16 == 0 && STAGE % 16 == 0, "whole rounds; whole pieces a thread");
+  static_assert(R % XR == 0 && XR % WARPS == 0 && CHUNK % 16 == 0 && STAGE % 16 == 0, "whole rounds; whole 16-byte pieces");
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* stages = sm;
   half* Xs = (half*)(sm + STAGE);
@@ -174,8 +174,9 @@ transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale,
     const unsigned char* src = W1q + (size_t)j * CHUNK;
     unsigned char* dst = stages + st * STAGE;
 #pragma unroll
-    for (int it = 0; it < (2 * NC * C / 16) / (WARPS * 32); ++it) {
+    for (int it = 0; it < (2 * NC * C / 16 + WARPS * 32 - 1) / (WARPS * 32); ++it) {
       int piece = it * WARPS * 32 + threadIdx.x, row = piece / (C / 16), col = (piece % (C / 16)) * 16;
+      if ((2 * NC * C / 16) % (WARPS * 32) != 0 && piece >= 2 * NC * C / 16) break;      // (320, 448 channels: the last round a part of the threads)
       cpAsync16(dst + row * LDW + col, src + (size_t)row * C + col, true);
     }
     // ...and the 2 NC inverse scales, 16 pieces

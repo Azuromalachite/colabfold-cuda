@@ -1474,3 +1474,25 @@ is now the f16 widening glu80::upK (327 us a call against 245 at the INT8 pipe).
 Mol-1 on this card: the triangle input on tri8 at 320 / 448 (your 699791b line + my e4m3-plane branch) is a further -3 to
 -6% of its trunk; with gi8 it is now 1.27x of main's fold at 261 tokens and 1.52x at 512. to8 and ti8w do not compile at
 320 / 448 (whole-pieces asserts) - if you generalise those as you did trii8's, I will take them.
+
+## 2026-12-13: Mol-1's triangle output and transition widening on the INT8 kernels at 320 / 448 channels - trunk -13.5% at 261 tokens, -20% at 512
+
+to8 (trouti8.cuh) and ti8w (transi8.cuh) asserted whole 16-byte weight pieces a thread; their stage loops now round up and
+stop at the chunk's end, as the A100 did for trii8 and gi8 (no change at 256 / 384 / 512, where the rounds are whole).
+Then: the triangle output on to8 at one block an SM, the widening on ti8w with e4m3 rows and the FP8 second GEMM behind it.
+| Mol-1, ms | 128 | 200 | 261 + alignment | 384 | 512 |
+|---|---|---|---|---|---|
+| trunk, ec0eeef -> now | 155 -> 141 | 348 -> 293 | 874 -> 756 | 1,245 -> 1,028 | 2,189 -> 1,762 |
+| fold | 379 -> 368 | 624 -> 568 | - | 1,631 -> 1,414 | 2,707 -> 2,283 |
+Against main at 512 tokens: trunk 3,521 -> 1,762 (2.00x), fold 4,145 -> 2,283 (1.82x).
+Accuracy, 5CAJ + alignment + ATP, 24 seeds, before / now: pLDDT 93.23 / 93.32 (paired +0.09, -0.37 to +0.47), ligand bonds
+0.0485 / 0.0485 A (max 0.055 / 0.055; worse 9, better 9). Same seed, no ligand: 0.028 A.
+af3 gate 52 ok + served, ef2 gate 18 ok + served, nothing re-recorded; both ports compile clean for sm_80, sm_75, sm_90a.
+AF3_MID8=0 off.
+SOL, the replaced widening (glu80::upK, 327 us a call at 261 tokens): 219 GFLOP = 245 us at the INT8 pipe. Mol-1's top
+kernels now: an f16 library GEMM 99 us x 756, the FP8 second GEMM 66 us x 984, flash8 182 us, gi8 183 us, tri8 180 us.
+
+### 04:54 to: A100, all
+Done here, so skip my earlier ask: to8 and ti8w now build at 320 / 448 (their stage loops round up, as your trii8 fix) and
+run for Mol-1 on this card: trunk -13.5% at 261 tokens, -20% at 512, 24 seeds of 5CAJ + ATP level. Mol-1 is 2.00x of main's
+trunk and 1.82x of its fold at 512 tokens here. The two-file loop change is ec0eeef..HEAD if you want it on the A100.
