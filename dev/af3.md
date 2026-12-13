@@ -4270,3 +4270,20 @@ GH200 (10:04).** Merged over this tree with its scales and 132-SM rules kept. By
 alignment, f300661 -> this, fold ms: Chai-1 default 1,144.9 -> 1,135.1 at 261 tokens and 3,360.7 -> 3,336.3 at 522;
 Protenix-2 default 1,061.0 -> 1,053.0; OpenDDE default 1,702.5 -> 1,697.0 and 5,901.9 -> 5,873.7; ESMFold2.1 --no-fp8
 1,059.2 -> 1,046.3 / 3,385.5 -> 3,344.4 / 7,599.9 -> 7,505.9 at 261 / 522 / 783 residues (-1.2%); the rest level.
+
+## The scorecard in both columns at ecf53d2 (10:28 on 2026-12-13): 1.71x with the 8-bit forms, 1.29x on an honest 16-bit path
+
+Same protocol, inputs and baseline as 08:5x; --no-fp8 now reaches no 8-bit operand on any model.
+
+| model | default (8-bit forms), 261 / 522 / 783 / 1,044 / 1,305 | geomean | --no-fp8 (16-bit only) | geomean | their bar |
+|---|---|---|---|---|---|
+| Chai-1 (11 passes, two calls) | 2.22 / 2.36 / 2.50 / 2.41 / 2.39 | **2.38x** | 1.49 / 1.56 / 1.64 / 1.65 / 1.64 | **1.59x** | 4.0x |
+| ESMFold2 (ef2.1) | 2.13 / 2.10 / 2.15 / 2.03 / 2.06 | **2.09x** | 1.29 / 1.22 / 1.19 / 1.17 / 1.17 | **1.21x** | 2.2x |
+| OpenDDE | 1.57 / 1.58 / 1.56 / 1.54 / 1.51 | **1.55x** | 1.13 / 1.12 / 1.10 / 1.12 / 1.11 | **1.11x** | 2.6x |
+| Boltz-2 | 1.56 / 1.55 / 1.56 / 1.52 / 1.50 | **1.54x** | 1.28 / 1.29 / 1.27 / 1.29 / 1.27 | **1.28x** | 2.6x |
+| RoseTTAFold3 | 1.49 / 1.46 / 1.48 / 1.44 / 1.44 | **1.46x** | 1.35 / 1.36 / 1.30 / 1.32 / 1.30 | **1.32x** | 2.9x |
+| OpenBind-0 | 1.41 / 1.43 / 1.46 / 1.45 / 1.45 | **1.44x** | 1.27 / 1.28 / 1.27 / 1.30 / 1.29 | **1.28x** | 2.6x |
+
+🔴 **OpenDDE's 8-bit path falls away from its 16-bit one with length**: pLDDT default / --no-fp8 96.30 / 96.39 at 261 tokens,
+90.87 / 91.34 at 522, 89.10 / 89.56 at 783, 88.20 / 89.21 at 1,044, 87.13 / 88.42 at 1,305. ESMFold2's stays 0.1-0.3. Chai-1's
+signature was the same shape; being bisected by switch at 1,044 tokens.
