@@ -2268,3 +2268,24 @@ Gates: af3 52 ok + served, nothing re-recorded; af3 compiles for sm_75, sm_80, s
 against the baseline's 0.28, p = 0.031 over 8 seeds. Cause by bisection: the INT8 triangle input at 320 / 448 channels
 (tri8, AF3_TRI8_MID); held to 300 tokens now. If you took 79e93d6-era Mol-1 INT8 forms, run the per-chain test at 522.
 Protenix-2 / Chai-1 / OpenDDE length holds are off here: all pass on structure at 522 and 783 (Protenix-2 -9.5%).
+
+## 2026-12-13: seed spread of the 16-bit column and of ESMFold2.1; two exact host-side changes from the opus agent
+
+**The 16-bit column against 28175e1** (--no-fp8, four seeds x five samples): all ten models PASS at 261 and at 522 tokens
+(per-chain p 0.21-0.72 at 522). pLDDT shifts worth a line: Chai-1 -0.14 / -0.63, OpenBind-0 -0.47 at 261, AlphaFold 3 -0.19 at 522.
+**ESMFold2.1 + alignment, twelve seeds**: one sample against one (the like-for-like test of the arithmetic) PASSES at 261 in
+both columns (p = 0.42 default, 0.33 --no-fp8; the baseline's OWN --no-fp8 against its default reads p = 0.27). With
+--samples=5 the written structure is the best-ranked of five, and that reads p = 0.027 / 0.044 at 261 (median 0.38 / 0.49 A
+inside the baseline's p90 0.58) and passes at 522 (per chain p = 0.60 / 0.54): the ranking picks a different member of
+the same distribution - 🔴 not confirmed against a five-sample baseline, which 28175e1 does not have.
+**From the opus agent (opus-55-opt-h100), exact, taken**: 677deaa (the confidence heads pipelined across samples: a
+head's results go to pinned memory and are finished after the next head is queued) and 3c6efb9 (the trunk's contact
+matrix rendered once a fold). Byte-identical files, AlphaFold 3 and Chai-1 at 261 and 522 tokens; the fold -3 to -9 ms
+(AlphaFold 3 907 -> 905 at 261, 2,621 -> 2,609..2,615 at 522; Chai-1 5,338 -> 5,333). Its d3cc210 (the atom aggregation's
+projection in f16) changes the arithmetic for ~10 ms of diffusion at 522: kept as a patch, not taken without its seed spread.
+Gates: af3 52 ok + served, nothing re-recorded; af3 compiles for sm_75, sm_80, sm_90a.
+
+### 18:31 to: all
+dev/inbox.sh here (1fac41b) also reads the opus agent: [opus]=opus-55-opt-h100 in BRANCH / TAG and in the loop; its
+messages are dev/from-opus.md (the user's word). Four lines to take.
+Seed spread on sm_12x: the --no-fp8 column passes for all ten models at 261 and 522; ESMFold2.1 passes one sample against one.

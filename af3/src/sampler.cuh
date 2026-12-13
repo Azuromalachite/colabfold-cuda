@@ -738,6 +738,21 @@ struct FrameStreamer {
   void finish() { FRAME_HOOK = nullptr; TAP().drain(); }
 };
 
+// an n x n matrix as writeConfidences renders it ("%.2f" numbers, a row a line)
+inline std::string renderMatrix2(const std::vector<float>& m, int n) {
+  std::string j; j.reserve((size_t)n * n * 7 + 64);
+  j += "[";
+  for (int i = 0; i < n; ++i) {
+    j += i ? ",\n  [" : "[";
+    for (int c = 0; c < n; ++c) {
+      if (c) j += ", ";
+      char b[64]; auto r = std::to_chars(b, b + sizeof b, m[(size_t)i * n + c], std::chars_format::fixed, 2); j.append(b, r.ptr);
+    }
+    j += "]";
+  }
+  j += "]";
+  return j;
+}
 // AlphaFold 3's confidence files beside a structure: <stem>_confidences.json (atom_plddts in the
 // PDB's atom order, pae, token_chain_ids, token_res_ids) and <stem>_summary_confidences.json
 // (ptm, iptm, ranking_score with AF3's disorder and clash terms - src/scores.cuh).
@@ -749,7 +764,9 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
                              const std::vector<float>& plddt, const std::vector<float>& pae,
                              const std::vector<float>& tmTerm, const std::vector<float>& contact,
                              double ptm, double iptm, double ranking, double meanPlddt,
-                             bool hasClash, double fractionDisordered) {
+                             bool hasClash, double fractionDisordered, const std::string* contactText = nullptr) {
+  // contactText: the contact matrix already rendered (renderMatrix2 below) - the distogram's, the same for every sample
+  // of a trunk, so af3.cu renders it once a fold rather than once a sample (opus-55-opt-h100: the same bytes)
   std::string stem = pdbPath.size() > 4 && (pdbPath.substr(pdbPath.size() - 4) == ".pdb" ||
                                             pdbPath.substr(pdbPath.size() - 4) == ".cif")
     ? pdbPath.substr(0, pdbPath.size() - 4) : pdbPath;
@@ -779,7 +796,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   j += "],\n \"atom_plddts\": [";
   for (size_t k = 0; k < order.size(); ++k) { if (k) j += ", "; fixed2(plddt[order[k]]); }
   j += "],\n";
-  if (!contact.empty()) { j += " \"contact_probs\": "; matrix(contact); j += ",\n"; }
+  if (!contact.empty()) { j += " \"contact_probs\": "; if (contactText) j += *contactText; else matrix(contact); j += ",\n"; }
   j += " \"pae\": "; matrix(pae);
   j += ",\n \"token_chain_ids\": [";
   for (int i = 0; i < n; ++i) { if (i) j += ", "; j += "\"" + chainId(asym[i]) + "\""; }
