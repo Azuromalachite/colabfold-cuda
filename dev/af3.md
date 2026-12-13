@@ -3917,3 +3917,11 @@ from this session's probes: the three library products are already the fastest c
 f16 GEMM ran 1.35x behind the library a tile; an s8 down product measured behind the library at every width; the s8
 widening is staging-bound. An s8 q/k/v/gate product (the widening's shape: ~25 us against 31.5) would be ~1% of the fold
 for 8-bit attention logits - not built.
+
+### The trunk's two-row attention kernel on the diffusion's 48-wide heads (A100, 2026-12-13): slower, and not valid there
+
+`flashGridHalf<48, 4>` is the transformer's furthest kernel from its bound (23.2 us against 8.8: 2.6x, table above). The
+pair stack's `flashGrid2R` (two rows a block, f16 accumulators) instantiated at D = 48 for it: 33.9 us a call against 23.2
+(162.6 ms against 111.3 over 4,800 calls) with either accumulator form, and the fold wrong (pLDDT 94.96 -> 83.6 / 81.1) -
+the kernel's staging assumes 32-wide heads. Five samples x 16 heads x 5 query tiles is 400 blocks at four an SM, one wave
+already; not pursued. Source reverted.
