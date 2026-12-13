@@ -1270,3 +1270,16 @@ before); outputs identical throughout. Level on this card: 132 SMs leave no wave
 ESMFold2.1, 5CAJ + alignment, 21 passes, with FAST_ACCUM already in: trunk 583-588 -> 577.0 ms at 261 residues (MSA encoder
 6.8 -> 6.5), 4,525 -> 4,453 at 783. pLDDT unchanged; ef2 gate unmoved. Its 9c9ac0c (the wider fused triangle output) did
 not apply over this branch's pair90.cuh, which lacks the edge forms measured level here; left out.
+
+**A hand FP8 contraction against cuBLASLt's on a GH200: built, correct, and slower (02:26 on 2026-12-13; the kernel kept as
+dev/probes/tricon90.cuh.txt).** The library's batched FP8 GEMM is the one large kernel of ESMFold2's trunk never
+challenged on Hopper (10.6% of the trunk at 261 residues, 12.3% at 783), and by its products it is far from the pipe: 29 us a
+call at 261 (2.3e9 MACs = 2.3 us), 241 us at 783 (6.1e10 = 63 us; 506 TFLOP/s, 26% of 1,962). `triCon90K`: fp8CtPhase's
+stages and products over three-dimensional TMA maps (k and both row indices zero-filled and clipped by TMA), a block a
+64 x BM tile of one channel over k in chunks of 128, the blocks channel-major so re-reads are the L2's, bf16 out through
+a TMA store. Byte-for-byte the library's fold (0.00 A, pLDDT 92.01). ESMFold2.1's 21-pass trunk, 261 / 783 residues:
+cuBLASLt 578.4 / 4,438.8 ms; 64 x 192 one block an SM 635.9 / 4,819.6; 64 x 128 two an SM 614.5 / 4,826.4; 64 x 192 three
+stages two an SM 603.7 / 4,821.1; 64 x 64 three an SM 609.0 / 4,915.2; four an SM 604.0 / 4,928.1. Every form is 4-10%
+of the trunk behind - so the library's kernel is nearer its real bound than the MAC count says, and that bound is the
+traffic of a tiled product (each operand row re-read once a tile of the other: 958 MB a call at 783, 252 us at the
+memory's rate). Beating it needs operand rows resident across a channel's tiles, not a tile kernel. cuBLASLt stays.
