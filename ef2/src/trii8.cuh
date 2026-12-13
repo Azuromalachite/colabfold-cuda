@@ -26,7 +26,7 @@ template <int C = 256, int WARPS = 4> constexpr size_t smem() { return Sz<C, WAR
 // ONE: a launch that writes one plane (a or b null - the blocked triangle's): Wq is that plane's own tiles (packOne: a tile's
 // 16 columns sixteen of ITS channels, column 2c channel 16 j + c and 2c + 1 channel 16 j + 8 + c), half the a/b steps
 template <class PT, class TA, int C = 256, int WARPS = 4, bool ONE = false>
-__global__ void __launch_bounds__(32 * WARPS, C <= 256 ? 4 : 2)      // (512 channels: the rows' fragments alone are 128 registers)
+__global__ void __launch_bounds__(32 * WARPS, C <= 256 ? 4 : C <= 384 ? 3 : 2)      // (512: the rows' fragments alone are 128 registers; 320 / 384 at three: -13% / -6% of the kernel, four and 448 at three behind)
 triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const float* __restrict__ lnScale,
          const float* __restrict__ lnOffset, const unsigned char* __restrict__ Wq, TA* __restrict__ a, TA* __restrict__ b,
          half* __restrict__ t2, int n, int np, size_t cs, RectMap rm) {

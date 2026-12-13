@@ -3724,3 +3724,11 @@ bounds - 2.2x. The two widest gaps are the INT8 triangle input and the widening 
 fixed part (LayerNorm of the rows, weight tiles re-staged a block) was sized at 256 / 512 channels; nothing was retuned
 for 320 / 448 beyond making them run. Mol-1's unfused MSA transition (192 channels, f32 rows: LN 45 us + two library
 GEMMs + `swigluK` 158 us a call, ~500 ms of the trunk) is the largest piece with no fused form on this card.
+
+### `tri8::triInI8K` at three blocks an SM for 320 / 384 channels (A100, 2026-12-13): exact, Mol-1 -0.7%, OpenDDE -0.9% at 450
+
+`__launch_bounds__(128, C <= 256 ? 4 : C <= 384 ? 3 : 2)` (was 2 above 256). Kernel time in the 20-step profile:
+320: 309 -> 270 ms (351 -> 306 us a call, 2.8x -> 2.4x of its bound); 384: 545 -> 513; four blocks at 320: 330 (spills);
+448 at three: 157 -> 202; `ti8w<320>` at three: 228 -> 326. Folds: Mol-1 4,522 -> 4,492 ms, OpenDDE 4,584 -> 4,568 at 261
+and 11,349 -> 11,244 at 450; pLDDT identical (occupancy only). ESMFold2.1 (256 channels) unchanged, 2,007 ms.
+Both gates all ok, nothing re-recorded; sm_75 / sm_89 compile clean.
