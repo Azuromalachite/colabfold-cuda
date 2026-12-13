@@ -3903,3 +3903,21 @@ flash8 also read. af3 and af2 gates pass unmoved (neither has a case past 512 to
 form `launchPers<192, 3>`), OpenDDE's fold 1,718 -> 1,710; IntelliFold-2, Chai-1 (two calls) and RoseTTAFold3 level; and
 AlphaFold 3's two-part form `launchPers<128, 4>` 2 ms SLOWER (diffusion 338.4 -> 340.3, twice), so at 132 SMs `run` keeps
 `launch<2, 128, 3, 2>` and only `run3` goes persistent. ESMFold2's sampler level. af3 and ef2 gates pass unmoved.
+
+**What bounds flash90K: three experiments, none kept (01:25 on 2026-12-13).** Boltz-2, protocol, the kernel's share of the
+trunk in brackets.
+- *Ablation* (time only, a flag in the kernel's parameters; the flag's own branches cost the kernel ~20%, so read the
+  ratios, not the times): 1,044 tokens - no value product -19% of the kernel, no score product -6%; 261 tokens -11% and -3%.
+  The tensor pipe is a quarter of this kernel; an all-e4m3 value product (the RTX PRO 6000 agent's flash8 route) could
+  return at most half of the 19%, before the cost of putting the probabilities in bytes. Not built.
+- *The running maximum subtracted by the tensor pipe* (from the second tile S += (-max / 16) x ones[16 x 64], a k16 f16
+  product on the score product's commit; the 16 subtractions a tile and thread go, 52 instructions -> 36): SLOWER - trunk
+  580-585 -> 597 ms at 261 tokens, 2,054 -> 2,152 at 522, 9,300 -> 9,863 at 1,044 (+6%). One more product on the commit
+  costs more than sixteen subtractions save: the tile's time is the wgmma issue-commit-wait chain, not instruction count.
+- *Three blocks an SM for tok90K* (two stages; 396 seats for five samples' 400 items, one wave): AlphaFold 3's diffusion
+  337.7 / 341.8 / 339.8 / 342.9 ms (off / on / off / on). With the two-query-tile form of 22:55, three trials now say the
+  token attention at five samples is not waiting for seats.
+So both attention kernels are bound by the latency of their product chain a tile (issue, commit, wait, then arithmetic that
+cannot start earlier), which more blocks, fewer instructions and fewer delivered bytes (the resident bias: -3.5% of a
+trunk) each move only a little. What is left is fewer tiles: wider key tiles a product (m64n128 scores, half the chain
+links a key) - the one form not yet tried.
