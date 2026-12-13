@@ -43,7 +43,13 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
   auto pairOf = [&](unsigned q) -> size_t {
     if (q >= pp) return SIZE_MAX;
     unsigned iq = q / Jr, i = rm.i0 + iq, j = rm.j0 + (q - iq * Jr);
+    if (rm.T) { unsigned x = i; i = j; j = x; }                 // (the incoming direction's transposed read, as triIn256K)
     return i < (unsigned)n && j < (unsigned)n ? (size_t)i * n + j : SIZE_MAX;
+  };
+  // (a t2 row's place: its own pair's padded row - transposed under rm.T)
+  auto t2Row = [&](unsigned q) -> size_t {
+    if (!rm.T) return q;
+    unsigned iq = q / Jr; return (size_t)(q - iq * Jr) * (pp / Jr) + iq;
   };
   constexpr int abSteps = ONE ? C / NC : C / CH;
   TA* const one = a ? a : b;
@@ -161,7 +167,7 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
         for (int i = 0; i < 2; ++i) {
           int r = i * 8 + g, c = tig * 8, csw = (tig ^ sw0) * 8;
           unsigned qa = row0 + (warp * MT + mt) * 16 + r;
-          if (qa < pp) *reinterpret_cast<uint4*>(t2 + (size_t)qa * C + c0 + c) = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
+          if (qa < pp) *reinterpret_cast<uint4*>(t2 + t2Row(qa) * C + c0 + c) = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
         }
         __syncwarp();
       }
@@ -185,12 +191,17 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
         unsigned row = row0 + r8;
         if (row < cs) {
           size_t at = (size_t)(j * CH + ch) * cs + row;
+          // (eight rows of a channel a thread: 16 bytes of an f16 or bf16 plane, 8 of an e4m3 one)
+          auto put8 = [](TA* d, const TA* s_) {
+            if constexpr (sizeof(TA) == 1) { *reinterpret_cast<unsigned long long*>(d) = *reinterpret_cast<const unsigned long long*>(s_); }
+            else { *reinterpret_cast<uint4*>(d) = *reinterpret_cast<const uint4*>(s_); }
+          };
           if constexpr (ONE) {
-            *reinterpret_cast<uint4*>(one + (size_t)(j * NC + ch) * cs + row) = *reinterpret_cast<const uint4*>(Ta + ch * LDT + r8);
-            *reinterpret_cast<uint4*>(one + (size_t)(j * NC + CH + ch) * cs + row) = *reinterpret_cast<const uint4*>(Tb + ch * LDT + r8);
+            put8(one + (size_t)(j * NC + ch) * cs + row, Ta + ch * LDT + r8);
+            put8(one + (size_t)(j * NC + CH + ch) * cs + row, Tb + ch * LDT + r8);
           } else {
-            if (a) *reinterpret_cast<uint4*>(a + at) = *reinterpret_cast<const uint4*>(Ta + ch * LDT + r8);
-            if (b) *reinterpret_cast<uint4*>(b + at) = *reinterpret_cast<const uint4*>(Tb + ch * LDT + r8);
+            if (a) { put8(a + at, Ta + ch * LDT + r8); }
+            if (b) { put8(b + at, Tb + ch * LDT + r8); }
           }
         }
       }

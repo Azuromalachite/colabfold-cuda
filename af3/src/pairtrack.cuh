@@ -1389,7 +1389,20 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool in90 = !tcIn && !in8 && CC == 128 &&
             tin90::run(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                        Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, !outgoing);
-          if (!tcIn && !in8 && !in90 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+          // (512 and 384 channels on an RTX Blackwell card: trii8.cuh's INT8 input kernel writing the e4m3 planes, at ONE block an
+          // SM, ahead of the LN pass and triInGemmK - trunk at 512 tokens: IntelliFold-2 3,966 -> 3,670 ms, OpenDDE 2,847 -> 2,591,
+          // OpenDDE-v2 4,047 -> 3,758; level at 128. Ligand bonds of 5CAJ + ATP level over 24-72 seeds each. AF3_TRI8_F8=0 off)
+          bool i8F8 = false;
+          if constexpr (CC == 512 || CC == 384) {
+            static const bool on = !(getenv("AF3_TRI8_F8") && !atoi(getenv("AF3_TRI8_F8")));
+            if (on && !tcIn && !in8 && C == CC && PAIR16 && int8Tensor() && ccMajor() == 12 && fitsSmem(tri8::smem<CC>())) {
+              const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+              const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<CC>(), [&](unsigned char* d) { tri8::pack<CC>(wt, d); });
+              tri8::run<__nv_bfloat16, F8, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, a8, b8, t2, n, np8, cs8, rm);
+              i8F8 = true;
+            }
+          }
+          if (!tcIn && !in8 && !in90 && !i8F8 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             wideWarps<CC>(C, [&](auto warps) {

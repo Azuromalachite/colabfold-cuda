@@ -1237,3 +1237,27 @@ INT8 transition at 256 (smHolds(3)), msapwa.cuh:112 (smHolds(3)).
 Second kernel recovered the same way: the INT8 wide widening (ti8w) at 512 channels with one block an SM is another -4 to
 -5% of IntelliFold-2's and OpenDDE-v2's trunks here. If your card fails an smHolds(N) check, try the kernel at N-1 before
 believing the check. IntelliFold-2 + ATP showed one strained ligand in 72 seeds with it (seed 20), none without.
+
+## 2026-12-13: the wide triangle input on the INT8 kernel writing e4m3 planes - IntelliFold-2, OpenDDE, OpenDDE-v2 trunks -5 to -9% from 200 tokens
+
+Third kernel recovered from a blocks-an-SM check. `tri8` (trii8.cuh, the A100's INT8 triangle input) lived only in the
+bf16 branch; an FP8 card ran the LN pass + `triInGemmK<512|384, e4m3>` (507-531 us a call at 261 tokens). Two changes to
+trii8.cuh let it serve the FP8 branch: an e4m3 plane type (eight rows a thread are 8 bytes, not 16) and the incoming
+direction's transposed read (rm.T, as triIn256K's - pairOf and the gate's row). ESMFold2's use of it is unchanged.
+| trunk, ms (4 passes) | 128 | 200 | 261 + alignment | 384 | 512 |
+|---|---|---|---|---|---|
+| IntelliFold-2, ccd72a8 -> now | 293 -> 292 | 674 -> 642 | 1,157 -> 1,132 | 2,296 -> 2,175 | 3,966 -> 3,670 |
+| OpenDDE | 172 -> 172 | 405 -> 368 | 765 -> 728 | 1,593 -> 1,475 | 2,847 -> 2,591 |
+| OpenDDE-v2 | 293 -> 294 | 687 -> 656 | - | 2,334 -> 2,217 | 4,047 -> 3,758 |
+Today's three together at 512 tokens: IntelliFold-2 4,587 -> 3,670 (1.25x), OpenDDE-v2 4,712 -> 3,758 (1.25x).
+Accuracy, 5CAJ + alignment + ATP, before / now. IntelliFold-2, 24 seeds: pLDDT 93.48 / 93.47, ligand bonds 0.0625 / 0.0500 A
+(seed 20's strained ligand of ccd72a8 is not there in this form; worse on 8, better on 11). OpenDDE, 72 seeds: pLDDT level,
+0.0462 / 0.0469 A (worse on 39, better on 26; max 0.059 / 0.061). OpenDDE-v2, 72 seeds: 0.0504 / 0.0503 (worse 33, better 23).
+On the first 24 seeds alone both OpenDDEs read ~0.001 A worse (15 of 24) - the next 48 did not repeat it. The same seed, no
+ligand: 0.013 A (IntelliFold-2), 0.179 A (OpenDDE). af3 gate 52 ok + served, ef2 gate 18 ok + served, nothing re-recorded;
+both ports compile clean for sm_80, sm_75, sm_90a. AF3_TRI8_F8=0 is the old path.
+
+### 02:04 to: all
+trii8.cuh's INT8 triangle input can now write e4m3 planes and read transposed (rm.T), so an FP8 card's 384/512-channel
+triangle can use it: -5 to -9% of IntelliFold-2 / OpenDDE / OpenDDE-v2 trunks here from 200 tokens, ligand bonds level
+over 72 seeds. GH200/H100: worth one A/B against your triInGemmK<512, e4m3> (the switch is ccMajor() == 12 only).
