@@ -86,11 +86,13 @@ inline void runPlain(const float* msa, const float* lnS, const float* lnO, const
   CK(cudaGetLastError());
 }
 
-// Transposed FP8 e4m3 front-end for outerProductMean: produces Lt8[n*O][Sp] and Rt8[n*O][Sp] directly
-// (scale8 = 4.f covers |v| <= 112.0 with full e4m3 mantissa; zero-padded past S up to Sp = ceil16(S)).
+// Transposed FP8 e4m3 front-end for outerProductMean & groupedOuterProduct:
+// GROUP_K == 0: produces Lt8[n*O][Sp] and Rt8[n*O][Sp] directly.
+// GROUP_K > 0 (Chai-1 grouped OPM, O=64, GROUP_K=8): produces Lt8[G][n*GROUP_K][Sp] and Rt8[G][n*GROUP_K][Sp].
+// (scale8 = 4.f covers |v| <= 112.0 with full e4m3 mantissa; zero-padded past S up to Sp).
 // Supports CM=64 (!LN_GIVEN or LN_GIVEN) and CM=128 (LN_GIVEN, e.g. Protenix-2 / OpenDDE).
 template <int CM8, int O> constexpr size_t SMEM8 = (size_t)R * (CM8 * 2 + 16) + (size_t)CM8 * (2 * O * 2 + 16);
-template <int CM8, int O, bool LN_GIVEN>
+template <int CM8, int O, bool LN_GIVEN, int GROUP_K = 0>
 __global__ void __launch_bounds__(128, 4)
 inK8(const float* __restrict__ msa, const half* __restrict__ lnIn,
      const float* __restrict__ lnS, const float* __restrict__ lnO,
@@ -164,7 +166,7 @@ inK8(const float* __restrict__ msa, const half* __restrict__ lnIn,
     }
   }
   __syncthreads();
-  // Stage transposed e4m3 into sT[2][O][80] inside sm (5120 B <= R*LDA8; 80 % 16 == 0 for uint4 stores)
+  // Stage transposed e4m3 into sT[2][O][80] inside sm (5120 B for O=32, 10240 B for O=64 <= SMEM8)
   constexpr int TSTR = 80;
   uint8_t* sT = sm;
   const int sa = warp * 16 + g, sb = sa + 8;
@@ -182,15 +184,27 @@ inK8(const float* __restrict__ msa, const half* __restrict__ lnIn,
     base[TSTR + sb] = q8(acc[nt][3] * mb);
   }
   __syncthreads();
-  const int col = threadIdx.x >> 2, seg = (threadIdx.x & 3) * 16;
+  const int colBase = threadIdx.x >> 2, seg = (threadIdx.x & 3) * 16;
   if (s0 + seg < Sp) {
-    const size_t dstRow = (size_t)(tok * O + col) * Sp + s0 + seg;
-    *reinterpret_cast<uint4*>(Lt8 + dstRow) = *reinterpret_cast<const uint4*>(sT + col * TSTR + seg);
-    *reinterpret_cast<uint4*>(Rt8 + dstRow) = *reinterpret_cast<const uint4*>(sT + (O + col) * TSTR + seg);
+#pragma unroll
+    for (int col = colBase; col < O; col += 32) {
+      size_t dstRow;
+      if constexpr (GROUP_K > 0) {
+        const int gg = col / GROUP_K, kk = col % GROUP_K;
+        dstRow = (((size_t)gg * n + tok) * GROUP_K + kk) * Sp + s0 + seg;
+      } else {
+        dstRow = (size_t)(tok * O + col) * Sp + s0 + seg;
+      }
+      *reinterpret_cast<uint4*>(Lt8 + dstRow) = *reinterpret_cast<const uint4*>(sT + col * TSTR + seg);
+      *reinterpret_cast<uint4*>(Rt8 + dstRow) = *reinterpret_cast<const uint4*>(sT + (O + col) * TSTR + seg);
+    }
   }
 }
 inline bool hasPlain8(int Cm, int o, bool lnGiven) {
   return ccMajor() >= 9 && o == 32 && (Cm == 64 || (Cm == 128 && lnGiven));
+}
+inline bool hasGrouped8(int Cm, int o, int k) {
+  return ccMajor() >= 9 && Cm == CM && o == 64 && k == K;
 }
 inline void runPlain8(const float* msa, const half* lnIn, const float* lnS, const float* lnO,
                       const half* wl, const half* wr, const float* mask,
@@ -203,6 +217,13 @@ inline void runPlain8(const float* msa, const half* lnIn, const float* lnS, cons
   } else {
     inK8<64, 32, false><<<grid, 128, SMEM8<64, 32>, STREAM>>>(msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
   }
+  CK(cudaGetLastError());
+}
+inline void runGrouped8(const float* msa, const float* lnS, const float* lnO,
+                        const half* wl, const half* wr, const float* mask,
+                        uint8_t* Lt8, uint8_t* Rt8, int S, int Sp, int n, float scale8) {
+  const dim3 grid((unsigned)n, (unsigned)((Sp + R - 1) / R));
+  inK8<64, 64, false, K><<<grid, 128, SMEM8<64, 64>, STREAM>>>(msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
   CK(cudaGetLastError());
 }
 }  // namespace gopm

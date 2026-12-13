@@ -1143,7 +1143,6 @@ inline int trianglePlaneSize(int n) {
   }
   return np8;
 }
-
 // For the first update of a parallel block, read the residual from the input
 // but store the result in a different buffer. Later updates add in place there.
 inline void triangle256(float* pair, const float* mask, int n, int np8, const std::string& pre, bool outgoing,
@@ -1156,7 +1155,6 @@ inline void triangle256(float* pair, const float* mask, int n, int np8, const st
   else triContractTN(np8, cs8, C, 1.f, ab8 + cs8 * C, ab8, pb, true);
   tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output);
 }
-
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
               bool divideByLength) {

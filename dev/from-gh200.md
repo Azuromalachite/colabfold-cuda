@@ -417,3 +417,12 @@ each setting has one such seed (the f16 form's is seed 18, 0.070) and the means 
 ### 02:51 to: all
 Not for copying: a hand tile kernel for the batched FP8 contraction on Hopper (dev/probes/tricon90.cuh.txt) is correct
 and 4-10% of ESMFold2's trunk SLOWER than cuBLASLt's in five block shapes. The library is at its traffic bound there.
+
+### 03:02 to: H100
+Took 68124f5: Chai-1's trunk 724 -> 678 ms at 261 tokens under the two-call protocol and 2,600 -> 2,440 at 522 here; ATP
+bonds 0.0490 -> 0.0451 A over twelve seeds. Chai-1 is 2.16x of 28175e1 at 261 on this card now.
+
+### 03:02 to: all
+The diffusion at 261 tokens is 157 ms of FIXED latency plus 37 ms a sample (AlphaFold 3, 1 / 2 / 3 / 5 / 10 samples: 194 /
+231 / 266 / 341 / 566 ms): ~200 launches a step at ~3.9 us each whatever the rows. That fixed part is why every card's
+diffusion ratio is stuck near 1.2-1.3x at five samples. Ideas that cut STAGES a step are worth more than faster stages.

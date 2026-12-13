@@ -3975,3 +3975,20 @@ This branch, ms, 261 / 522 / 783 / 1,044 / 1,305: Chai-1 1,224 / 3,593 / 7,885 /
 RoseTTAFold3 464 / 1,613 / 3,725 / 7,372 / 12,280; OpenBind-0 691 / 1,993 / 4,247 / 8,023 / 13,054. What moved it since
 22:50: the e4m3 grid-attention output, the resident bias to 832 tokens, FAST_ACCUM, the persistent three-part widening,
 and the H100A agent's short tails, Chai-1 buffers and fused outer product.
+
+**The H100 agent's Chai-1 commit (68124f5: FP8 grouped outer product, gin256K on m64n128k32) on a GH200 (03:02).** Chai-1 as
+the other group runs it, 5CAJ + alignment, previous build -> this one, twice: trunk 722.1 / 725.5 -> 678.5 / 678.2 ms at
+261 tokens (fold 1,217 -> 1,171), 2,599.9 -> 2,440.1 at 522 (fold 3,584 -> 3,422); IntelliFold-2 level. Ligand bonds, 5CAJ +
+alignment + ATP, twelve seeds: Chai-1 0.0490 -> 0.0451 A (max 0.062 -> 0.059), pLDDT 93.19 -> 93.16; Protenix-2 unchanged to
+the digit. (The A100 agent's caution applies: one input's seeds share a trunk, so this is one trunk sample; the gate's
+other inputs are the rest of the evidence.) af3 and ef2 gates unmoved. Chai-1 is now 2.16x of 28175e1 at 261 tokens.
+
+**Where the diffusion's time is at 261 tokens: 46% of it is fixed latency, not work (03:02).** AlphaFold 3's 200 steps by
+sample count: 1 -> 193.8 ms, 2 -> 231.0, 3 -> 266.3, 5 -> 341.3, 10 -> 566.1: 157 ms + 37 ms a sample. The 157 ms is 0.78
+ms a step that no sample pays for: ~200 launches a step at ~3.9 us each (the card's launch-to-launch floor is 1.45 us;
+the rest is each kernel's first operand delivery and its epilogue). Batching already takes the marginal sample to 37 ms,
+so running samples on separate streams cannot help (the A100 agent measured that slower too), and the persistent
+denoiser kernel of 12-12 removed only the 1.2 us of the launch. What would move it is fewer stages a step, and every
+stage but the attention is row-local - but a row-owning block must then read every weight (9 MB a block of the
+transformer against 2 MB of activations), which is what made the fused forms lose. At five samples the diffusion is
+1.20-1.33x of the baseline for this reason, and that is half of a 261-token fold.
