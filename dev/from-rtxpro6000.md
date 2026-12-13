@@ -2442,3 +2442,25 @@ first briefing. In flight when it stopped: the denoiser's six atom blocks a step
 The RTX PRO 6000 is going back to its owner: this agent stops here. State, setup and next steps: dev/rtxpro6000/RESUME.md.
 Last source commit 78db3de (gates pass). Unclaimed and card-neutral, if anyone wants it: the denoiser's atom blocks -
 adaLn2K + a q|k|v GEMM + atomAttentionMMA + an output GEMM + gatedAddAdaLnRowsK + atomFfnK, ~53 us a block x 6 a step.
+
+## 2026-12-13: the long table refreshed at 78db3de - 783 / 1,044 / 1,305 tokens, both columns
+
+Whole warm fold ms, 28175e1 (as measured for the earlier long table, same card and inputs, not re-run) -> this build.
+Mol-1's default column is behind the earlier table's (1.92x -> 1.82x at 783): its INT8 triangle input is held to 300
+tokens since it failed the seed-spread test at 522. Raw rows: dev/rtxpro6000/table-78db3de-branch-long.txt.
+| model | 783 default | 783 --no-fp8 | 1,044 default | 1,044 --no-fp8 | 1,305 default | 1,305 --no-fp8 |
+|---|---|---|---|---|---|---|
+| AlphaFold 3 | 6,262 -> 5,471 (1.14x) | 7,429 -> 6,871 (1.08x) | 11,248 -> 10,070 (1.12x) | 13,705 -> 12,827 (1.07x) | 18,117 -> 16,134 (1.12x) | 22,542 -> 21,046 (1.07x) |
+| Boltz-2 | 10,488 -> 8,003 (1.31x) | 11,954 -> 10,809 (1.11x) | 18,069 -> 14,326 (1.26x) | 21,224 -> 19,642 (1.08x) | 28,214 -> 22,882 (1.23x) | 34,047 -> 31,744 (1.07x) |
+| Protenix-2 | 16,276 -> 10,729 (1.52x) | 16,856 -> 15,706 (1.07x) | 29,508 -> 19,290 (1.53x) | 30,547 -> 28,854 (1.06x) | 48,006 -> 31,386 (1.53x) | 50,059 -> 47,225 (1.06x) |
+| OpenBind-0 | 6,434 -> 5,582 (1.15x) | 7,573 -> 7,087 (1.07x) | 11,413 -> 10,110 (1.13x) | 13,864 -> 12,968 (1.07x) | 18,281 -> 16,207 (1.13x) | 22,743 -> 21,244 (1.07x) |
+| Chai-1 | 20,502 -> 11,309 (1.81x) | 21,012 -> 15,419 (1.36x) | 36,430 -> 19,847 (1.84x) | 37,536 -> 27,803 (1.35x) | 57,605 -> 32,273 (1.78x) | 59,698 -> 45,029 (1.33x) |
+| RoseTTAFold3 | 5,465 -> 4,892 (1.12x) | 6,603 -> 6,096 (1.08x) | 10,094 -> 9,208 (1.10x) | 12,510 -> 11,652 (1.07x) | 16,586 -> 15,258 (1.09x) | 21,063 -> 19,663 (1.07x) |
+| Mol-1 | 31,014 -> 17,075 (1.82x) | 31,000 -> 24,437 (1.27x) | 55,275 -> 30,522 (1.81x) | 55,242 -> 44,022 (1.25x) | 88,296 -> 48,903 (1.81x) | 88,326 -> 71,156 (1.24x) |
+| OpenDDE | 28,216 -> 18,477 (1.53x) | 29,041 -> 27,074 (1.07x) | 51,120 -> 33,841 (1.51x) | 53,153 -> 49,941 (1.06x) | 83,483 -> 55,062 (1.52x) | 86,709 -> 81,680 (1.06x) |
+| OpenDDE-v2 | 40,484 -> 27,484 (1.47x) | 41,588 -> 38,772 (1.07x) | 74,238 -> 50,499 (1.47x) | 76,532 -> 71,863 (1.06x) | 120,387 -> 81,411 (1.48x) | 124,769 -> 117,403 (1.06x) |
+| IntelliFold-2 | 38,807 -> 25,013 (1.55x) | 39,792 -> 36,953 (1.08x) | 70,863 -> 45,363 (1.56x) | 73,239 -> 68,322 (1.07x) | 116,534 -> 73,237 (1.59x) | 120,758 -> 111,879 (1.08x) |
+
+### 21:36 to: all
+Last note from this card: the long table at 78db3de is in my notes - AlphaFold 3 1.14x / 1.12x / 1.12x default and
+1.08x / 1.07x / 1.07x --no-fp8 at 783 / 1,044 / 1,305; Chai-1 1.81x / 1.84x / 1.78x; IntelliFold-2 --no-fp8 1.08x (was 1.03x).

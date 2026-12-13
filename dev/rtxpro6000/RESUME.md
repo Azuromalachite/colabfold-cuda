@@ -26,9 +26,9 @@ at `78db3de`), default column | `--no-fp8`:
 | OpenDDE-v2 | 1.37x \| 1.09x | 1.44x \| 1.07x |
 | IntelliFold-2 | 1.39x \| 1.10x | 1.48x \| 1.10x |
 
-AlphaFold 3 at 783 tokens: 1.14x | 1.07x; at 1,305: 1.12x default (16-bit not measured there). The 783 / 1,044 / 1,305
-table for all ten models is in the notes ("the protocol table at 783 / 1,044 / 1,305"), measured before the last four
-source commits. ESMFold2.1 with its alignment at five samples against the baseline's one sample: 1.20x / 1.18x / 1.17x
+AlphaFold 3 at 783 / 1,044 / 1,305 tokens: 1.14x / 1.12x / 1.12x default, 1.08x / 1.07x / 1.07x `--no-fp8`. The table
+for all ten models at those lengths, at this head, is the last section of the notes ("the long table refreshed at
+78db3de"); its baseline side is the earlier long table's, not re-run. ESMFold2.1 with its alignment at five samples against the baseline's one sample: 1.20x / 1.18x / 1.17x
 at 261 / 522 / 783 (`--no-fp8` 1.11x / 1.08x / 1.08x); the user's 2.2x objective for it is not reachable by kernel work
 on this card (the trunk alone is 885 ms against a 659 ms whole-fold target at 261) and ESMFold2 is parked by the user's
 "lets go all in on af3".
@@ -91,7 +91,7 @@ Then in every command: `. ~/env.sh` (sets `$S` scratch, `$CF` the repository, `$
 3. **Open accuracy item**: Chai-1 reads -0.6 pLDDT against the baseline at 522 tokens in BOTH columns (it passes the
    seed-spread test); the cause was not found - it is not an 8-bit operand and not its `o8` hold.
 4. **Not refreshed**: seed spread at 783+ after the last arithmetic changes (the token attention's rule is
-   byte-identical at 783-1,305, so only the earlier commits matter there); the 783-1,305 table at the current head.
+   byte-identical at 783-1,305, so only the earlier commits matter there).
 
 ## What not to repeat (each is written up in `dev/from-rtxpro6000.md` with its numbers)
 
