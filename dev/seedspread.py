@@ -19,8 +19,11 @@ and the candidate PASSES when all three hold:
   python3 dev/seedspread.py --ref=<baseline cf-af3> --new=./cf-af3 --input=<batch file> [--seeds=1-12] [--anchor=42]
                             [--ref-args="..."] [--new-args="..."] -- --model=boltz2 --recycles=10 --samples=5
 
+With --keep=<dir> the reference's folds are made once and read back after (a quick screen: --seeds=1-4 at one size; the
+full test before a push that changes the arithmetic - a byte-identical change needs neither, compare checksums).
 --input is a --batch file; its LAST line's input flags are the job (its output path is replaced). Everything after
-`--` goes to both binaries. One structure a seed: the one the binary writes (its best-ranked sample). Equal-length chains
+`--` goes to both binaries. cf-ef2: a structure a seed. cf-af3: one job over all the seeds, every sample of every seed a
+structure (--samples=5 and --seeds=1-4 are twenty), the anchor seed 42's sample 0. Equal-length chains
 (a homomer of 2-4) are matched to the anchor's in the order that fits best. Exit status 0 = pass, 1 = fail,
 2 = a run that did not produce its structures. Run it at 261 AND at 500+ tokens: 8-bit forms have failed only at length.
 """
@@ -103,19 +106,33 @@ def pct(v, q):
 
 
 def run(binary, extra, shared, job, seeds, tag, work):
-    batch = os.path.join(work, tag + ".txt"); outs = []
+    """every structure of every seed, as {seed: [Structure, ...]} - cf-ef2: a batch line a seed (its line takes --seed), one
+    structure each; any other binary (cf-af3): ONE job with --seeds=..., whose every sample is written as
+    <out>_seed<N>_sample<k>.pdb (so --samples=5 gives five structures a seed for one trunk each)"""
+    import glob
+    ef2 = "ef2" in os.path.basename(binary)
+    batch = os.path.join(work, tag + ".txt")
+    base = os.path.join(work, tag)
+    files = lambda sd: [os.path.join(work, "%s-seed%d.pdb" % (tag, sd))] if ef2 else sorted(glob.glob("%s_seed%d_sample*.pdb" % (base, sd)))
     with open(batch, "w") as f:
-        for s in seeds:
-            o = os.path.join(work, "%s-seed%d.pdb" % (tag, s)); outs.append(o)
-            f.write("%s %s --seed=%d\n" % (o, job, s))
-    cmd = [binary] + shared + extra + ["--batch=" + batch]
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    open(os.path.join(work, tag + ".log"), "w").write(r.stdout)
-    missing = [o for o in outs if not os.path.exists(o)]
-    if r.returncode or missing:
-        sys.stderr.write("%s: exit %d, %d structures missing; log %s\n" % (" ".join(cmd), r.returncode, len(missing), os.path.join(work, tag + ".log")))
-        sys.exit(2)
-    return [read_ca(o) for o in outs]
+        if ef2:
+            for sd in seeds: f.write("%s %s --seed=%d\n" % (files(sd)[0], job, sd))
+        else: f.write("%s.pdb %s\n" % (base, job))
+    cmd = [binary] + shared + extra + ([] if ef2 else ["--seeds=" + ",".join(map(str, seeds))]) + ["--batch=" + batch]
+    # the reference's folds do not change: kept in --keep, they are read back when the same command made them
+    stamp = os.path.join(work, tag + ".cmd"); key = " ".join(cmd) + "\n" + job + "\n" + ",".join(map(str, seeds))
+    have = lambda: all(files(sd) and all(os.path.exists(o) for o in files(sd)) for sd in seeds)
+    if not (tag == "ref" and os.path.exists(stamp) and open(stamp).read() == key and have()):
+        for sd in seeds:
+            for o in files(sd):
+                if os.path.exists(o): os.remove(o)
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        open(os.path.join(work, tag + ".log"), "w").write(r.stdout)
+        if r.returncode or not have():
+            sys.stderr.write("%s: exit %d, structures missing; log %s\n" % (" ".join(cmd), r.returncode, os.path.join(work, tag + ".log")))
+            sys.exit(2)
+        open(stamp, "w").write(key)
+    return {sd: [read_ca(o) for o in files(sd)] for sd in seeds}
 
 
 def main():
@@ -136,17 +153,19 @@ def main():
     os.makedirs(work, exist_ok=True)
     ref = run(opt["ref"], shlex.split(opt["ref-args"]), shared, job, [anchor] + seeds, "ref", work)
     new = run(opt["new"], shlex.split(opt["new-args"]), shared, job, seeds, "new", work)
-    a_xyz = ref[0][0]
+    anchor_s = ref[anchor][0]; a_xyz = anchor_s[0]
+    ref = [anchor_s] + [x for sd in seeds for x in ref[sd]]
+    new = [x for sd in seeds for x in new[sd]]
     d_ref = [distance(x, ref[0]) for x in ref[1:]]
     d_new = [distance(x, ref[0]) for x in new]
     pl_ref = [sum(b) / len(b) for _, b in ref[1:]]
     pl_new = [sum(b) / len(b) for _, b in new]
-    n = len(seeds)
+    n = len(d_new)
     mean = lambda v: sum(v) / len(v)
     sd = lambda v: math.sqrt(sum((x - mean(v)) ** 2 for x in v) / max(1, len(v) - 1))
     p = mann_whitney_greater(d_new, d_ref)
     dpl = mean(pl_new) - mean(pl_ref)
-    se = math.sqrt(sd(pl_new) ** 2 / n + sd(pl_ref) ** 2 / n)
+    se = math.sqrt(sd(pl_new) ** 2 / n + sd(pl_ref) ** 2 / len(d_ref))
     tol = max(0.1, 2 * se)
     c1 = p >= 0.05
     c2 = pct(d_new, 0.5) <= pct(d_ref, 0.9)
@@ -156,7 +175,7 @@ def main():
         pk = mann_whitney_greater(k_new, k_ref)
         c4 = pk >= 0.05 and pct(k_new, 0.5) <= pct(k_ref, 0.9)
     c3 = dpl >= -tol
-    print("seed-spread test: %d tokens' CA atoms, %d seeds, anchor seed %d (%s)" % (len(a_xyz), n, anchor, work))
+    print("seed-spread test: %d tokens' CA atoms, %d seeds, %d structures, anchor seed %d (%s)" % (len(a_xyz), len(seeds), n, anchor, work))
     for name, d, pl in (("ref", d_ref, pl_ref), ("new", d_new, pl_new)):
         print("  %s  CA RMSD to anchor: median %.3f  mean %.3f  p10 %.3f  p90 %.3f  max %.3f A   mean pLDDT %.2f (sd %.2f)"
               % (name, pct(d, 0.5), mean(d), pct(d, 0.1), pct(d, 0.9), max(d), mean(pl), sd(pl)))

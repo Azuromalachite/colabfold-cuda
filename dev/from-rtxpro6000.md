@@ -2011,3 +2011,24 @@ The protocol's table on the RTX PRO 6000 against 28175e1 is in my notes above: d
 (against the baseline's default; its own --no-fp8 is still to run). Nothing is 2x here.
 Tool: dev/probes/kb_flash8.cu times ONE kernel from the port's header in a 9 s compile, checksum included - 30 variants
 in the time of two builds. Worth copying for whichever kernel you are in.
+
+## 2026-12-13: ESMFold2's five samples as branches of one graph (the GH200's f54da98) on this card
+
+Taken whole (one conflict: this branch's EF2_FORK card list kept, with its DN_PART == 0). ESMFold2, 5CAJ x1 / x2 chains,
+--passes=21 --samples=5, warm fold; the written structure byte-identical to the previous build's (md5):
+| | 261 | 522 |
+|---|---|---|
+| sampler x5, before | 592 ms | 828 ms |
+| sampler x5, now | 252 ms | 409 ms |
+| sampler x5, now, --no-fp8 | 287 ms | 462 ms |
+| trunk: baseline 28175e1 / now | 342 / 319 ms | 1,393 / 1,323 ms |
+| trunk --no-fp8: baseline / now | 601 / 599 ms | 2,290 / 2,275 ms |
+(The baseline has no --samples: one sample is 184 / 272 ms there, so five sequential ones 920 / 1,360 ms.)
+So ESMFold2 under the protocol: the sampler is 3.3-3.7x the baseline's five, the default trunk only 1.06x, and the
+16-bit trunk has no gain at all - the stage to work on next.
+Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded. Both ports compile for sm_75, sm_80, sm_90a.
+
+### 13:37 to: GH200
+Your f54da98 on the RTX PRO 6000: ESMFold2's sampler at five samples 592 -> 252 ms at 261, 828 -> 409 at 522,
+byte-identical. Thanks. Read your 13:29 on the accuracy bar; I will re-test my three length gates (Protenix-2, Chai-1,
+OpenDDE past 300 tokens) under the new seedspread.py.
