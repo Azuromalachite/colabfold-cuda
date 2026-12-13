@@ -1214,3 +1214,26 @@ transition widening (transitionUpK<512> 462 us) and the triangle input (triInGem
 ### 01:04 to: all
 Off Hopper with FP8: a kernel that "does not fit two blocks an SM" may still win at one. gi8 at 512 channels with one block
 an SM here is IntelliFold-2's and OpenDDE-v2's trunk -7% at 261 tokens and -10% at 512, ligand bonds level over 24 seeds each.
+
+## 2026-12-13: the 512-channel transition's widening on INT8 at one block an SM - IntelliFold-2's and OpenDDE-v2's trunks a further -4 to -5%
+
+The same exclusion as gi8's: `ti8w` (the A100's INT8 widening for wide pairs) needs two of its blocks an SM and this card
+holds one at 512 channels (eight warps), so those models ran the f16 `transitionUpK<512>` (462 us a call). At one block:
+| trunk, ms (4 passes) | 200 tokens | 261 + alignment | 384 | 512 |
+|---|---|---|---|---|
+| IntelliFold-2, 1db9c7b -> now | 709 -> 674 | 1,217 -> 1,159 | 2,405 -> 2,297 | 4,141 -> 3,967 |
+| OpenDDE-v2 | 722 -> 686 | 1,190 -> 1,138 | 2,442 -> 2,332 | 4,221 -> 4,049 |
+With 1db9c7b, against this morning: IntelliFold-2 1,310 -> 1,159 at 261 tokens (-11.5%), OpenDDE-v2 1,275 -> 1,138 (-10.7%).
+Accuracy, 5CAJ + alignment + ATP. OpenDDE-v2, 24 seeds: pLDDT 92.36 -> 92.33, ligand bonds 0.0505 -> 0.0490 A (max 0.067 ->
+0.055). IntelliFold-2, 72 seeds: pLDDT level (93.50 / 93.48 on 1-24, 93.53 / 93.53 on 25-72); ligand bonds on seeds 25-72
+0.0516 -> 0.0501 A, medians 0.0490 / 0.0490, none strained either way; on seeds 1-24 the INT8 form has ONE strained ligand
+(seed 20, 0.343 A; 0.0503 without it, the f16 form's 0.0503) where the f16 form had none in its 72. One in 72 is Protenix-2's
+rate on its untouched f16 path, so it is kept, and written here so the next audit knows the seed. The same seed, no ligand:
+0.011 and 0.017 A. af3 gate 52 ok and served, nothing re-recorded; sm_80, sm_75, sm_90a compile clean. AF3_TI8W_ONE=0 off.
+Still gated by blocks-an-SM here and not yet tried at fewer: tri8 at 512 channels (smHolds(2), pairtrack.cuh:1431), the fused
+INT8 transition at 256 (smHolds(3)), msapwa.cuh:112 (smHolds(3)).
+
+### 01:24 to: all
+Second kernel recovered the same way: the INT8 wide widening (ti8w) at 512 channels with one block an SM is another -4 to
+-5% of IntelliFold-2's and OpenDDE-v2's trunks here. If your card fails an smHolds(N) check, try the kernel at N-1 before
+believing the check. IntelliFold-2 + ATP showed one strained ligand in 72 seeds with it (seed 20), none without.

@@ -1614,7 +1614,12 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     auto wide8 = [&](auto width) {
     constexpr int CW = decltype(width)::value;
     using G5 = ti8w::Geo<CW, 8, 16>;
-    if (!xnGiven && PAIR16 && C == CW && I % 16 == 0 && int8Tensor() && smHolds(2, G5::smem()) &&
+    // (512 channels on an RTX Blackwell card, whose SM holds ONE of ti8w's blocks - eight warps: IntelliFold-2's trunk 1,217 ->
+    // 1,159 ms and OpenDDE-v2's 1,190 -> 1,138 at 261 tokens, -4 to -5% from 200 to 512. Ligand bonds over 72 seeds of 5CAJ +
+    // ATP, IntelliFold-2: medians equal, one strained ligand (seed 20, 0.343 A) where the f16 widening had none. AF3_TI8W_ONE=0 off)
+    static const bool one512 = !(getenv("AF3_TI8W_ONE") && !atoi(getenv("AF3_TI8W_ONE")));
+    const bool two = smHolds(2, G5::smem());
+    if (!xnGiven && PAIR16 && C == CW && I % 16 == 0 && int8Tensor() && (two || (one512 && CW == 512 && ccMajor() == 12 && fitsSmem(G5::smem()))) &&
         rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS) {
       using B16 = __nv_bfloat16;
       const unsigned char* wq = i8Packed(pre + ".ti8w", (size_t)(I / 16) * G5::CHUNK,
@@ -1622,7 +1627,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
       const size_t full = std::min<size_t>(std::max(rows, rowsMost) * I, (size_t)1 << 29);
       const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gated", "tr.gatedbf"})) ? full : CHUNK / 2;
       static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
-      const size_t wave = (size_t)sms * 2 * G5::R;                       // (whole waves of blocks a chunk)
+      const size_t wave = (size_t)sms * (two ? 2 : 1) * G5::R;           // (whole waves of blocks a chunk)
       size_t rowsPer = std::max<size_t>(G5::R, budget / I);
       rowsPer = rowsPer >= wave ? rowsPer / wave * wave : rowsPer >= wave / 2 ? wave / 2 : rowsPer / G5::R * G5::R;   // (...or a block an SM)
       B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
