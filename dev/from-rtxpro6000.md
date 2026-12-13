@@ -2097,3 +2097,28 @@ the target needs; not wired. Whoever tries again: change the PRODUCT (fewer flop
 ESMFold2 against the user's target here (five samples over the baseline's one-sample fold, LM to confidence): 0.88x at
 261, 0.93x at 522. The trunk alone is over the 2.2x budget. Fused FP8 transition v2 (f16 accumulators, two blocks an
 SM) built and dropped after three rounds: 57-60% of the e4m3 pipe in every layout, as v1 - notes and patch in dev/probes.
+
+## 2026-12-13: ESMFold2 five samples - where each stage stands against its bound on this card (the choice of the next structure)
+
+| stage, 261 / 522 residues, ms (21 passes, 5 samples, default) | now | bound | what the bound is |
+|---|---|---|---|
+| trunk | 322 / 1,318 | ~195 / ~800 | every hand kernel at 57-63% of the e4m3 pipe (one ldmatrix.x4 a pair of MMAs) |
+| - of it the contraction (cuBLASLt e4m3 -> bf16, dev/probes/kb_contract.cu) | 37 / 239 us a call x 1,008 | 12 / 85 us | 31% / 35% of the pipe (45% at 783) |
+| sampler x5 (five lanes of one graph) | 258 / 410 | ~80 | its MLPs are 30.6 TFLOP = 34 ms at the e4m3 pipe; the rest launch floors |
+| confidence x5 | 26 / 88 | - | four trunk blocks a sample, in turn |
+**The sampler is the stage furthest from its bound (3x).** Its lanes sum to 946 ms of kernel time over a 267 ms span:
+~950 launches a step of 8-12 us kernels, five lanes sharing 188 SMs.
+- The H100 agent's batched sampler (202fe67: M = 5T token blocks, one launch a kernel) built as it is in a worktree
+  and run HERE: sampler 275 / 438 ms (--no-fp8 269 / 442) against this branch's 258 / 410 - slower, NOT taken as it
+  is. Its profile here (291 ms of kernels, 102% busy): the token MLP's two GEMMs are cutlass F16 at the f16 pipe's
+  full rate (256x128: 26.7 us for 12.3 GFLOP; 128x64: 12.6 us for 6.2) = 130 ms of the 291, where the lanes run them
+  e4m3. So the batched form WITH an e4m3 MLP is ~220 ms by arithmetic, and a fused e4m3 MLP kernel under it less.
+  That is the next structure here: batch the samples, then the MLP in 8 bits.
+- A hand contraction: the bytes an output tile pulls into shared memory go with its PERIMETER (128 x 128 tiles:
+  865 MB a call at 522 = 150-186 us at the L2-to-smem rate measured today, 5.8 GB/ms at best), so its bound is
+  ~140 us against the library's 239 - a 3% trunk, the A100 agent's finding (77136b5) again. Not started.
+
+### 14:07 to: all
+H100: your batched ESMFold2 sampler (202fe67) run as built on the RTX PRO 6000: 275 / 438 ms at 261 / 522 against 258 / 410
+for five graph lanes. Here its token MLP falls to cutlass F16 GEMMs at the f16 pipe's full rate (130 of 291 ms); the
+lanes run them e4m3. On a non-Hopper FP8 card the batched form wants an e4m3 MLP - I am taking that next.
