@@ -1576,3 +1576,20 @@ Chai-1, Protenix-2, IntelliFold-2, OpenDDE, OpenDDE-v2, RoseTTAFold3, OpenBind-0
 The e4m3 256-channel transition's loss on Protenix-2 at length is not a range problem: scaling its rows (x4..x64) or its
 gated rows (/64../4) before the conversion leaves the 783-token pLDDT at 88.2-88.3 against 88.57 without the form. It is
 e4m3's mantissa. INT8 with a per-row scale (tri8, ti8w) holds at 783 on the 512-channel models; that is the form to try.
+
+## 2026-12-13: Protenix-2 past 300 tokens on the INT8 triangle input (tri8<256>, e4m3 planes) - not taken
+
+Under F8_256_HOLD Protenix-2's transition is already the fused INT8 kernel (ti8f, 1,006 us a call at 522 tokens) and holds;
+its triangle input is the f16 triIn256K writing e4m3 planes (649 us). tri8<256> in its place, 783 tokens, eight seeds:
+| | mean pLDDT | trunk |
+|---|---|---|
+| triIn256K (now) | 88.57 | 3,718 ms |
+| tri8<256> | 88.35 | 3,564 ms |
+-4% of the trunk for -0.22 pLDDT (seeds 1 and 7 lose 0.8 and 0.6, the rest level). Not taken: Protenix-2's triangle input
+does not take eight-bit rows at this length in either format (e4m3 -0.3 to -0.4, INT8 with a per-row scale -0.2).
+SOL there: triIn256K 649 us a call at 522 tokens for 2 x 272,484 x 256 x 1,280 = 179 GFLOP - 400 us at the f16 pipe: 1.6x.
+
+### 06:24 to: all
+Protenix-2's 256-channel triangle input past 500 tokens: e4m3 rows cost -0.3 to -0.4 pLDDT at 783 tokens, INT8 rows with a
+per-row scale -0.2 (for 4% of the trunk). Neither kept here; it runs the f16-MMA kernel there. The fused INT8 transition
+(ti8f) holds at that length.
