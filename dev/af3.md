@@ -4073,3 +4073,30 @@ So: no setting changed, no calculation skipped; with the baseline's own precisio
 of each ratio is 8-bit operands - an approximation of the kind the goal allowed ("small ... if it holds"), audited for
 ligand bonds form by form, but an approximation. Whether that counts is the user's to say; both columns are reported
 from now on.
+
+## 🔴 Chai-1 loses 5 pLDDT above 500 tokens on the 8-bit path, and what the other group said (05:26 on 2026-12-13)
+
+**The other group's reply, relayed by the user.** Their bars use NO FP8 or int8 math - 16-bit formats or wider, with some
+small numerical approximations that lower the precision of some values; an 8-bit version is being tested separately. They
+skip calculations that are redundant or contribute effectively nothing, but run every recycle, diffusion step and sample,
+and each model passes an accuracy test against stock. Computing the pair conditioning and the reference atom features once
+(they do not depend on the coordinates) is exact, and they do it; reusing features that depend on the coordinates would
+not be. (This port already computes those once: a step's launches are the token blocks and the atom blocks alone.)
+So the like-for-like column for their 2.6-4x is this branch's `--no-fp8`: 1.15-1.46x. **The user: optimise with and
+without the 8-bit forms** - both columns are targets now.
+
+**Their bug report, reproduced here.** "Chai-1 on neon-opt-h100 loses 3-7 pLDDT on inputs above 500 tokens; --no-fp8 fixes
+it." On this branch, 5CAJ homomers with alignments, their protocol (11 passes, two calls, 5 samples), pLDDT / ipTM:
+| tokens | 28175e1 | this branch | this branch --no-fp8 |
+|---|---|---|---|
+| 261 | 94.09 | 93.88 | 93.99 |
+| 522 | 91.15 / 0.306 | **86.33 / 0.088** | 90.56 / 0.137 |
+| 783 | 90.44 / 0.292 | **85.14 / 0.120** | 89.62 / 0.152 |
+main of 12-10 (1063c96) is 90.67 at 522 tokens (its default is 16-bit on this card). The other seven models and ESMFold2.1
+at 522 tokens are within 0.3 pLDDT of 28175e1 (AlphaFold 3 88.63 / 88.41, Boltz-2 94.04 / 94.13, OpenBind-0 88.55 / 88.76,
+OpenDDE 91.33 / 91.12, RoseTTAFold3 82.79 / 82.82, Protenix-2 90.81 / 90.74, IntelliFold-2 90.02 / 90.20, ESMFold2.1 90.33 /
+90.06): it is Chai-1's alone. **Every accuracy audit I ran tonight was at 261-267 tokens, which is why none saw it.**
+Not found by switches: each of twenty-eight 8-bit switches off alone, eight together, the Hopper kernels' two size floors,
+and five unswitched triangle / transition sites off by a debug build all leave it at 85.7-86.2. A bisection by build
+between 1063c96 and this branch is running. Until it is found, Chai-1's ratios above 500 tokens (2.3-2.45x) are NOT valid:
+the valid figure is `--no-fp8`'s (522 tokens: 7,891 -> 5,161 ms, 1.53x).
