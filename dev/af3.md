@@ -4287,3 +4287,36 @@ Same protocol, inputs and baseline as 08:5x; --no-fp8 now reaches no 8-bit opera
 🔴 **OpenDDE's 8-bit path falls away from its 16-bit one with length**: pLDDT default / --no-fp8 96.30 / 96.39 at 261 tokens,
 90.87 / 91.34 at 522, 89.10 / 89.56 at 783, 88.20 / 89.21 at 1,044, 87.13 / 88.42 at 1,305. ESMFold2's stays 0.1-0.3. Chai-1's
 signature was the same shape; being bisected by switch at 1,044 tokens.
+
+## OpenDDE's loss at length on the 8-bit path: the wide transition's gated activation in three bits (11:49 on 2026-12-13)
+
+The scorecard's pLDDT column showed OpenDDE's 8-bit path falling away from its 16-bit one with length. Measured by the
+mean pLDDT of all ten samples of a protocol run (two folds of five; the best-ranked sample's alone moves +-0.3 at these
+lengths), 5CAJ homomers with alignments:
+| OpenDDE | 261 | 522 | 783 | 1,044 |
+|---|---|---|---|---|
+| all 16-bit (--no-fp8) | 96.38 | 91.45 | 89.53 | 89.03 |
+| 8-bit path as it was (ecf53d2) | 96.30 | 91.00 | 89.00 | 88.10 |
+| ...the wide transition 16-bit (AF3_GLU90_FP8=0) | 96.38 | 91.32 | 89.39 | 88.54 |
+| ...the wide triangle input 16-bit (AF3_TINW90=0) | 96.27 | 91.13 | 89.33 | 88.36 |
+| ...both | 96.35 | 91.38 | 89.66 | 88.88 |
+| **now** | 96.36 | 91.29 | 89.47 | 88.57 |
+IntelliFold-2 (93.73 / 93.74 at 261, 89.52 / 89.63 at 522, 86.01 / 86.10 at 783, default / 16-bit) and OpenDDE-v2 (88.34 /
+88.27, 86.76 / 86.65) show nothing: it is OpenDDE's alone.
+- **Not clipping, and not the scales**: nothing at the ceiling at any probed site; the transition at x2 or x0.25 is the same
+  pLDDT; its e4m3 weights sit in the normal range (a third are exact zeros in the checkpoint itself).
+- **The mechanism: a heavy tail in three bits.** OpenDDE's gated activation (silu(a) b, the down projection's operand)
+  reaches past 896. e4m3 keeps three bits of mantissa: a value of hundreds carries an absolute error of tens into every
+  output it feeds. `AF3_GLU90_DOWN8=0` - the widening still FP8, the gated activation bf16 and cuBLAS's bf16 down
+  projection - gives back the whole of the transition's loss (783 tokens: 89.42 against 89.39 with the transition all
+  16-bit) for 3.5% of the trunk where the all-16-bit transition costs 12%. **Now the rule at 384 channels**
+  (`glu90::down8On(C)`). Cost: OpenDDE's fold +2.3% at 261 tokens (1,694 -> 1,733 ms), +2.0% at 522, +3.1% at 783, +3.0%
+  at 1,044 - its default ratio 1.55x -> ~1.51x.
+- **The probe's other end** (`e8low`: values below e4m3's smallest normal, and zeros): tinw90's a and b planes, written
+  unscaled, had 23% of OpenDDE's values below 2^-6 and a third exact zeros. At x4 (`tinw90::planeScale()`, the
+  contraction dividing by 16) 12%, none at the ceiling; pLDDT at 783 tokens 89.00 -> 89.09 (x16: 89.13 with 40 values a
+  million clipped; x64: 88.80). The rest of that kernel's 0.1-0.3 is its e4m3 input plane and weights.
+- What remains: 0.46 at 1,044 tokens, from tinw90 (16-bit there is +20% of the trunk). Left, and recorded.
+ATP bonds over twelve seeds, before / after: OpenDDE 0.0504 / 0.0509 A (pLDDT 94.12 / 94.27), IntelliFold-2 0.0488 / 0.0488.
+**af3 baseline re-recorded**: opendde_v2-6mrr, the bistable case (1.892 <-> 1.731 A, pLDDT 86.86 / 86.85), flipped with the
+planes' new scale.

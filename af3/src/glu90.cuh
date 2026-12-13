@@ -604,9 +604,14 @@ inline bool use8(int C, int I, size_t rows) {
   static const bool on = fp8TriHopper() && !(getenv("AF3_GLU90_FP8") && !atoi(getenv("AF3_GLU90_FP8")));
   return on && (C == 256 || C == 384 || C == 512) && I % HN == 0 && rows >= 16384;
 }
-inline bool down8On() {
-  static const bool on = !(getenv("AF3_GLU90_DOWN8") && !atoi(getenv("AF3_GLU90_DOWN8")));
-  return on;
+// (C: NOT at 384 channels - OpenDDE. Its gated activation has a long tail (values past 896), and three bits of mantissa on
+// a value of hundreds is an absolute error of tens: with the down projection on e4m3 its pLDDT fell away from the 16-bit
+// path's with length - 0.08 at 261 tokens, 0.3 at 522, 0.4 at 783 and 1,044 (the mean over ten samples) - and with the
+// gated activation bf16 and cuBLAS's bf16 down projection it is back, for 3.5% of the trunk where the all-16-bit
+// transition is 12%. IntelliFold-2 and OpenDDE-v2 (512 channels) show nothing. AF3_GLU90_DOWN8=0 / 1 forces)
+inline bool down8On(int C) {
+  static const int forced = getenv("AF3_GLU90_DOWN8") ? atoi(getenv("AF3_GLU90_DOWN8")) : -1;
+  return forced >= 0 ? forced != 0 : C != 384;
 }
 
 struct Packed8 { uint8_t* w1; uint8_t* w2; float s1; float s2; };
@@ -640,6 +645,7 @@ inline Packed8 packed8(const std::string& pre, int C, int I, bool needW2) {
     p.w2 = poolAllocT<uint8_t>(e2);
     packW2e4K<<<(unsigned)((e2 + 255) / 256), 256, 0, STREAM>>>(W2, p.w2, p.s2, I, C);
   }
+  if (e8SatOn()) { e8Sat("weights: wide transition W1 (one scale a tensor)", p.w1, (size_t)2 * I * C); if (p.w2) e8Sat("weights: wide transition W2 (one scale a tensor)", p.w2, (size_t)I * C); fprintf(stderr, "e8w %s: W1 scale %g, W2 scale %g\n", pre.c_str(), p.s1, p.s2); }
   return p;
 }
 

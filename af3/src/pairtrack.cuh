@@ -1329,6 +1329,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool in90 = !tcIn && !in8 && CC == 128 &&
             tin90::run(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                        Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, !outgoing);
+          tinw90::LAST_PSC = 1.f;
           if (!tcIn && !in8 && !in90 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
@@ -1342,9 +1343,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                   pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a8, b8, t2, n, np8, cs8, nullptr, rm));
             });
           }
+          e8Sat("trunk: triangle planes (the general path)", a8, cs8 * C, cs8, (size_t)np8, (size_t)n); e8Sat("trunk: triangle planes (the general path)", b8, cs8 * C, cs8, (size_t)np8, (size_t)n);
           // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with the transposed operands, sum_k b'[i][k] a'[j][k])
-          if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, f8);
-          else triContractTN(np8, cs8, C, alpha, b8, a8, pb, f8);
+          const float alphaP = alpha / (tinw90::LAST_PSC * tinw90::LAST_PSC);      // (the planes' e4m3 scale, where tinw90 wrote them)
+          if (outgoing) triContractTN(np8, cs8, C, alphaP, a8, b8, pb, f8);
+          else triContractTN(np8, cs8, C, alphaP, b8, a8, pb, f8);
           if (in8) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                                         Wh(pre + ".outputProjection"), t2q, into(pair), n, np8);
           else triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
@@ -1529,7 +1532,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     const size_t rowsPer = std::max<size_t>(glu90::BM, ((size_t)1 << 29) / I / glu90::BM * glu90::BM);
     const size_t chunk = std::min(rowsPer, rows);
     uint8_t* x8 = scratch<uint8_t>("tr.x8", chunk * C);
-    if (glu90::down8On()) {
+    if (glu90::down8On(C)) {
       uint8_t* gated8 = scratch<uint8_t>("tr.gated8", chunk * I);
       for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
         size_t r = std::min(rowsPer, rows - r0);

@@ -89,12 +89,12 @@
  "opendde-6mrr": {
   "plddt": 89.44,
   "ptm": "0.8699",
-  "rmsd": 0.824
+  "rmsd": 0.843
  },
  "opendde_v2-6mrr": {
-  "plddt": 86.86,
-  "ptm": "0.8322",
-  "rmsd": 1.892
+  "plddt": 86.85,
+  "ptm": "0.8323",
+  "rmsd": 1.731
  },
  "protenix2-6mrr": {
   "plddt": 87.78,
@@ -102,8 +102,8 @@
   "rmsd": 0.676
  },
  "rosettafold3-6mrr": {
-  "plddt": 81.47,
-  "ptm": "0.8075",
-  "rmsd": 1.012
+  "plddt": 81.46,
+  "ptm": "0.8066",
+  "rmsd": 1.025
  }
 }

@@ -25,6 +25,7 @@ struct Params {
   void* a; void* b; half* t2;      // the planes: bf16, or (E8) e4m3 - a byte an element, for the FP8 contraction
   int n, np; long long pp, cs; int rowTiles; bool T;
   const unsigned* mxBits;    // the weight tiles' largest magnitude (a positive float's bits): the e4m3 scale is made from it
+  float psc;                 // E8: the scale the a and b planes are written e4m3 at (planeScale(): the contraction divides by its square)
 };
 
 // THE PLANE'S SCALE. The LayerNorm'd plane was written e4m3 at x16 - saturation at 28 - and 30 (IntelliFold-2, OpenDDE-v2)
@@ -165,8 +166,8 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
           const uint32_t x0 = packB2(acc[4 * jj] * inv * ga0 * m0, acc[4 * jj + 1] * inv * gb0 * m0);
           const uint32_t x1 = packB2(acc[4 * jj + 2] * inv * ga1 * m1, acc[4 * jj + 3] * inv * gb1 * m1);
           if constexpr (E8) {
-            const uint32_t e0 = e8x2(acc[4 * jj] * inv * ga0 * m0, acc[4 * jj + 1] * inv * gb0 * m0);
-            const uint32_t e1 = e8x2(acc[4 * jj + 2] * inv * ga1 * m1, acc[4 * jj + 3] * inv * gb1 * m1);
+            const uint32_t e0 = e8x2(acc[4 * jj] * inv * ga0 * m0 * p.psc, acc[4 * jj + 1] * inv * gb0 * m0 * p.psc);
+            const uint32_t e1 = e8x2(acc[4 * jj + 2] * inv * ga1 * m1 * p.psc, acc[4 * jj + 3] * inv * gb1 * m1 * p.psc);
             // (one word a channel: [a(r0), b(r0), a(r0 + 8), b(r0 + 8)] - four single bytes each cost the kernel 25 ms a fold)
             reinterpret_cast<uint32_t*>(sOa)[ch * 32 + 8 * warp + g] = e0 | (e1 << 16);
           } else {
@@ -376,8 +377,8 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p) 
             const float ga0 = sigmH(acc[4 * (jj + 4)] * inv), gb0 = sigmH(acc[4 * (jj + 4) + 1] * inv);
             const float ga1 = sigmH(acc[4 * (jj + 4) + 2] * inv), gb1 = sigmH(acc[4 * (jj + 4) + 3] * inv);
             if constexpr (E8) {
-              const uint32_t e0 = e8x2(acc[4 * jj] * inv * ga0 * m0, acc[4 * jj + 1] * inv * gb0 * m0);
-              const uint32_t e1 = e8x2(acc[4 * jj + 2] * inv * ga1 * m1, acc[4 * jj + 3] * inv * gb1 * m1);
+              const uint32_t e0 = e8x2(acc[4 * jj] * inv * ga0 * m0 * p.psc, acc[4 * jj + 1] * inv * gb0 * m0 * p.psc);
+              const uint32_t e1 = e8x2(acc[4 * jj + 2] * inv * ga1 * m1 * p.psc, acc[4 * jj + 3] * inv * gb1 * m1 * p.psc);
               reinterpret_cast<uint32_t*>(sOa)[ch * 32 + 8 * warp + g] = e0 | (e1 << 16);
             } else {
               const uint32_t x0 = packB2(acc[4 * jj] * inv * ga0 * m0, acc[4 * jj + 1] * inv * gb0 * m0);
@@ -459,6 +460,12 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p) 
 // under --no-fp8 it ran all the same - the 16-bit column of the wide models was not 16-bit until 2026-12-13)
 inline bool enabled() { static const bool on = fp8TriHopper() && !(getenv("AF3_TINW90") && !atoi(getenv("AF3_TINW90"))); return on; }
 // the plane's buffer where the kernel will run ([rowTiles x 64][C] bytes, the rows past pp zero), else null
+// THE e4m3 PLANES' SCALE. Written unscaled, a third of OpenDDE's plane values were exact zeros and a fifth sat below e4m3's
+// smallest normal (2^-6): LF_E8_SAT's low end. AF3_TINW_PSC; LAST_PSC tells the caller what the planes it holds were written at
+// (x4: OpenDDE at 783 tokens, the mean pLDDT of ten samples 89.00 at x1, 89.09 at x4, 89.13 at x16 - where 40 values a
+// million reach the ceiling - and 88.80 at x64; below the smallest normal 23% / 12% / 6% / 3%)
+inline float planeScale() { static const float s = getenv("AF3_TINW_PSC") ? (float)atof(getenv("AF3_TINW_PSC")) : 4.f; return s; }
+inline LF_TLS float LAST_PSC = 1.f;
 template <int C>
 inline uint8_t* plane(size_t pp) {
   if (!enabled() || (C != 384 && C != 512)) return nullptr;
@@ -497,6 +504,7 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
                     CU_TENSOR_MAP_SWIZZLE_128B);
   p.mask = mask; p.a = a; p.b = b; p.t2 = t2; p.n = n; p.np = np; p.pp = (long long)pp; p.cs = (long long)cs; p.rowTiles = (int)rowTiles;
   p.mxBits = w8.second; p.T = tr;
+  p.psc = e8 ? planeScale() : 1.f; LAST_PSC = p.psc;
   if (form == 2) {
     using LR = LayR<C>;
     static LF_TLS bool attrR = false, attrR8 = false;

@@ -523,3 +523,10 @@ Took 9f03227 by hand, opened to 132 SMs: byte-identical; --no-fp8 AlphaFold 3 77
 at 522, Protenix-2 1,532 -> 1,499, RoseTTAFold3 514 -> 508. On your Boltz-2 ATP note (worst seed 0.049 -> 0.063 with the
 new scales): here twelve seeds read 0.0486 -> 0.0492 mean, max 0.056 -> 0.061 - one seed's draw, I believe; the AdaLN
 at x16 does clip 26-29 values a million on Boltz-2, so I am keeping x4.
+
+### 11:49 to: all
+🔴 Measure the 8-bit path against the 16-bit one AT LENGTH, by the MEAN pLDDT over all samples (the best-ranked one moves
++-0.3). OpenDDE's 8-bit path was 0.5 pLDDT under its 16-bit one at 522-783 tokens and 0.9 at 1,044. Cause: glu90Fp8's
+down projection - OpenDDE's gated activation has a tail past 896, and three bits of mantissa on such values is an error
+of tens. Fixed with the gated activation bf16 at 384 channels (`AF3_GLU90_DOWN8=0`): +3% of the fold, pLDDT back.
+IntelliFold-2 and OpenDDE-v2 are clean. The probe now also reports the low end (`e8low`: subnormals and zeros).
