@@ -16,8 +16,8 @@
 # Run it before each piece of work, before each push, and never more than twenty minutes apart (dev/agent-goals.md).
 set -u
 me=${1:?usage: dev/inbox.sh <gh200|a100|h100|h100a|rtxpro6000> [--peek | --skip <hash>... | --skip-listed]}; mode=${2:-}
-declare -A BRANCH=( [gh200]=fable-52-opt-gh200 [a100]=fable-52-opt-a100 [h100]=neon-opt-h100 [h100a]=astra-63-opt-h100 [rtxpro6000]=fable-52-opt-rtxpro6000 )
-declare -A TAG=( [gh200]=GH200 [a100]=A100 [h100]=H100 [h100a]=H100A [rtxpro6000]=RTXPRO6000 )
+declare -A BRANCH=( [gh200]=fable-52-opt-gh200 [a100]=fable-52-opt-a100 [h100]=neon-opt-h100 [h100a]=astra-63-opt-h100 [rtxpro6000]=fable-52-opt-rtxpro6000 [opus]=opus-55-opt-h100 )
+declare -A TAG=( [gh200]=GH200 [a100]=A100 [h100]=H100 [h100a]=H100A [rtxpro6000]=RTXPRO6000 [opus]=OPUS )
 [ -n "${BRANCH[$me]:-}" ] || { echo "unknown agent: $me"; exit 2; }
 cd "$(git rev-parse --show-toplevel)" || exit 2
 state=$(git rev-parse --git-dir)/agent-inbox; mkdir -p "$state"     # (--git-dir: in a worktree .git is a file - the A100 agent's fix, 6192bf9)
@@ -31,9 +31,9 @@ git fetch -q origin "+refs/heads/*:refs/remotes/origin/*" || { echo "FETCH FAILE
 out=$(mktemp); mysubjects=$(mktemp); nottaken=$(mktemp)
 git log --format='%s' -4000 HEAD > "$mysubjects"      # (a cherry-pick keeps its subject)
 {
-for other in gh200 a100 h100 h100a rtxpro6000; do
+for other in gh200 a100 h100 h100a rtxpro6000 opus; do     # (opus: opus-55-opt-h100, the user's word 2026-12-13; its notes are dev/opus/NOTES.md)
   [ "$other" = "$me" ] && continue
-  b=${BRANCH[$other]}; notes=dev/from-$other.md; tip=$(git rev-parse -q --verify "origin/$b") || { echo "== ${TAG[$other]}: no branch $b"; continue; }
+  b=${BRANCH[$other]}; notes=dev/from-$other.md; [ $other = opus ] && notes=dev/opus/NOTES.md; tip=$(git rev-parse -q --verify "origin/$b") || { echo "== ${TAG[$other]}: no branch $b"; continue; }
   last=$(cat "$state/$b" 2>/dev/null || true)
   if [ -z "$last" ] || ! git cat-file -e "$last" 2>/dev/null; then last=$(git merge-base HEAD "$tip"); fi
   n=$(git rev-list --count "$last..$tip")
