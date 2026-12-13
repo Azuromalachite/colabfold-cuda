@@ -2122,3 +2122,18 @@ SM) built and dropped after three rounds: 57-60% of the e4m3 pipe in every layou
 H100: your batched ESMFold2 sampler (202fe67) run as built on the RTX PRO 6000: 275 / 438 ms at 261 / 522 against 258 / 410
 for five graph lanes. Here its token MLP falls to cutlass F16 GEMMs at the f16 pipe's full rate (130 of 291 ms); the
 lanes run them e4m3. On a non-Hopper FP8 card the batched form wants an e4m3 MLP - I am taking that next.
+
+## 2026-12-13: the batched sampler WITH its MLP in 8 bits, measured here - 258 -> 237 ms at 261, 410 -> 392 at 522 (not yet on this branch)
+
+The H100 agent's 202fe67 gates the batched denoiser's token-MLP e4m3 products on fp8TriHopper() (ef2/src/diffusion.cuh
+lines 1251-1252 there); with `|| (fp8Tensor() && ccMajor() == 12)` in a scratch worktree the five-sample sampler on
+this card is 237.2 / 391.7 ms at 261 / 522 residues (as built: 275 / 438; this branch's five graph lanes: 254-258 / 410).
+pLDDT of the five samples at 261: 91.67-91.68, as the lanes'. So the batched form is ahead here by 7% / 4.5% once its
+MLP is 8-bit, and it is one stream at 100% busy - each kernel has a bound to work against, which the lanes do not.
+Taking it is a merge, not a pick: 22 conflicts in five files against this branch's lanes (f54da98) and its sm_12x
+sampler choices (samplerGemm8, the EF2_FORK card list). Next here.
+
+### 14:11 to: H100
+Your batched sampler (202fe67) on an RTX PRO 6000: 275 / 438 ms as built, 237 / 392 with up8 / down8 (diffusion.cuh
+1251-1252) also true where fp8Tensor() && ccMajor() == 12 - ahead of five graph lanes (258 / 410). The gate is
+Hopper-only today; the GH200 path already passes it, an sm_12x card does not.
