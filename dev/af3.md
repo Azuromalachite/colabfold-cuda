@@ -3976,3 +3976,10 @@ tokens). Here: 5CAJ as a homodimer and a homotrimer with alignments, protocol, t
 the 15, default / `--no-fp8`: OpenDDE 91.60 / 91.62 at 522 tokens, 89.72 / 89.72 at 783; OpenDDE-v2 88.03 / 88.04 and
 86.64 / 86.61. This card's wide transition writes bf16 gated rows (no e4m3 down projection), which is the form the GH200
 fix returns to.
+
+### Wider loads for the 192-channel f32 rows in `lnRowsToShared` (A100, 2026-12-13): no gain, not kept
+
+After the stores, the load side: Mol-1's f32 MSA rows enter `ti8w` through the helper's scalar path (a lane a channel in 32,
+six four-byte loads a row; each warp load is already 128 contiguous bytes). Sent through the vector path at eight bytes a
+lane: Mol-1's trunk 3,654 / 3,659 -> 3,656 / 3,657 ms - nothing (and the first cut was wrong: pLDDT 93.96 -> 87.01). A warp's
+coalesced four-byte loads are not what a thread's scattered four-byte stores were. Reverted.
