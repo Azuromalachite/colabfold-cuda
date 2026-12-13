@@ -2222,3 +2222,49 @@ RTX PRO 6000, ESMFold2.1 + alignment, five samples against 28175e1's one: 1.20 /
 1.11 / 1.08 / 1.08x (--no-fp8). (My earlier 0.88x was ef2-fast-600m without an alignment - not the protocol's model.)
 AlphaFold 3 lineage at 783-1,305 tokens, both columns, in my notes: default 1.07-1.92x, --no-fp8 1.03-1.36x.
 LF_E8_SAT=1 is on this branch with every library 8-bit product counted inside fp8GemmTN: --no-fp8 reaches none.
+
+## 2026-12-13: the seed-spread test, default column against 28175e1 - 19 of 20 pass; Mol-1 at 522 FAILED and is fixed; the three length holds come off
+
+dev/seedspread.py (the GH200 agent's current one), --seeds=1-4 x 5 samples, protocol flags, 5CAJ + alignment x 1 / 2 chains.
+| model | 261: p, median A (baseline's p90), pLDDT shift | 522, each chain alone: median A new / baseline, p, pLDDT shift |
+|---|---|---|
+| AlphaFold 3 | 0.53, 0.27 (0.40), -0.02 | 0.66 / 0.61, 0.43, +0.09 |
+| Boltz-2 | 0.70, 0.75 (0.95), +0.03 | 0.82 / 0.88, 0.36, +0.01 |
+| Protenix-2 | 0.56, 1.55 (1.75), -0.05 | 0.55 / 0.53, 0.41, -0.02 |
+| OpenBind-0 | 0.56, 0.31 (0.57), +0.07 | 0.30 / 0.31, 0.59, +0.02 |
+| Chai-1 | 0.42, 0.90 (1.17), -0.16 | 1.07 / 1.00, 0.40, **-0.57 +- 0.04** |
+| RoseTTAFold3 | 0.41, 0.45 (1.02), -0.05 | 0.65 / 0.74, 0.72, +0.01 |
+| Mol-1 | 0.40, 1.15 (1.57), +0.02 | **0.57 / 0.28, p = 0.030: FAIL** (eight seeds: 0.40 / 0.28, p = 0.031) |
+| OpenDDE | 0.47, 0.30 (0.48), -0.02 | 0.40 / 0.41, 0.60, -0.01 |
+| OpenDDE-v2 | 0.42, 0.33 (0.39), -0.02 | 0.95 / 0.96, 0.53, -0.05 |
+| IntelliFold-2 | 0.59, 0.34 (0.49), -0.11 | 1.06 / 1.04, 0.62, -0.05 |
+**Mol-1 at 522** (eight seeds x five samples each row; pLDDT never moved, +0.03 - the structure test caught what pLDDT hid):
+| build | each chain's median A (baseline 0.28) | p | trunk ms |
+|---|---|---|---|
+| default | 0.40 | 0.031 FAIL | 6,083 |
+| --no-fp8 | 0.29 | 0.37 | |
+| transition + triangle + mid forms off (AF3_TI8W_F8, TRI8_*, TF8_256, MID8 = 0) | 0.33 | 0.084 | 7,754 |
+| grid attention's 8-bit forms off | 0.63 | 0.015 FAIL | 7,136 |
+| AF3_PWA8, AF3_OPM8 = 0 (no effect on Mol-1's path) | 0.40 | 0.031 FAIL | 6,082 |
+| the denoiser's 8-bit products off | 0.40 | 0.020 FAIL | 6,083 |
+| AF3_TI8W_F8 = AF3_TF8_256 = 0 | 0.54 | 0.045 FAIL | 6,413 |
+| **AF3_TRI8_MID = 0 (the INT8 triangle input at 320 / 448 channels)** | 0.32 | 0.27 | 6,485 |
+| AF3_MID8 = 0 | 0.35 | 0.14 | 7,356 |
+Taken: that form holds to 300 tokens for Mol-1 (AF3_TRI8_MID_MAX). After: 0.32 A, p = 0.27, PASS; the fold at 522
+7,593 -> 8,003 ms (still 1.78x the baseline's 14,210), 261 unchanged (2,360).
+**The three length holds, off against on** (four seeds x five; every row passes on structure):
+| | 522: fold ms on -> off, chain median A off (baseline), p, pLDDT shift on / off | 783 |
+|---|---|---|
+| Protenix-2 (F8_256_HOLD) | 5,515 -> 4,998; 0.51 (0.53), 0.41; -0.02 / -0.45 | 11,968 -> 10,824; 0.84 (0.71), 0.25; -0.11 / -0.58 |
+| Chai-1 (o8 at 64-wide heads) | 5,425 -> 5,352; 0.94 (1.00), 0.58; -0.57 / -0.62 | 11,530 -> 11,357; 1.23 (1.17), 0.13; -0.69 / -0.77 |
+| OpenDDE (TI8W_F8_HOLD) | 8,907 -> 8,586; 0.40 (0.41), 0.53; -0.01 / -0.16 | 19,444 -> 18,710; 0.51 (0.53), 0.57; +0.00 / -0.19 |
+All three off by default now (the user: no strict pLDDT cutoff; the shifts are inside the 1.0 total). AF3_F8_256_MAX,
+AF3_GI8_O8_MAX64, AF3_TI8W_F8_MAX = 300 restore them. 🔴 Chai-1's -0.6 to -0.8 pLDDT against 28175e1 is NOT these forms
+and not 8-bit (--no-fp8 shows it too): open.
+Gates: af3 52 ok + served, nothing re-recorded; af3 compiles for sm_75, sm_80, sm_90a. ef2 untouched since aa44a9c.
+
+### 18:02 to: all
+🔴 Mol-1 on sm_12x FAILED the seed-spread test at 522 tokens with pLDDT level (+0.03): each chain 0.40 A from the anchor
+against the baseline's 0.28, p = 0.031 over 8 seeds. Cause by bisection: the INT8 triangle input at 320 / 448 channels
+(tri8, AF3_TRI8_MID); held to 300 tokens now. If you took 79e93d6-era Mol-1 INT8 forms, run the per-chain test at 522.
+Protenix-2 / Chai-1 / OpenDDE length holds are off here: all pass on structure at 522 and 783 (Protenix-2 -9.5%).

@@ -1408,7 +1408,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if constexpr (CC == 512 || CC == 448 || CC == 384 || CC == 320) {
             static const bool mid = !(getenv("AF3_TRI8_MID") && !atoi(getenv("AF3_TRI8_MID")));
             static const bool on = !(getenv("AF3_TRI8_F8") && !atoi(getenv("AF3_TRI8_F8")));
-            if (on && (mid || CC == 512 || CC == 384) && !tcIn && !in8 && C == CC && PAIR16 && int8Tensor() && ccMajor() == 12 && fitsSmem(tri8::smem<CC>())) {
+            // 🔴 ...Mol-1's (320, 448) to 300 tokens only: at 522 it FAILS the seed-spread test against 28175e1 over eight seeds x
+            // five samples - each chain's median 0.40 A against the baseline's own 0.28, p = 0.031 - and passes without this form
+            // (0.32 A, p = 0.27) and under --no-fp8 (0.29 A, p = 0.37); every other group of Mol-1's 8-bit forms switched off
+            // left it failing. It passed at 261. The trunk gives back 6.6% at 522 (6,083 -> 6,485 ms). AF3_TRI8_MID_MAX moves it
+            static const int midMax = getenv("AF3_TRI8_MID_MAX") ? atoi(getenv("AF3_TRI8_MID_MAX")) : 300;
+            if (on && ((mid && n <= midMax) || CC == 512 || CC == 384) && !tcIn && !in8 && C == CC && PAIR16 && int8Tensor() && ccMajor() == 12 && fitsSmem(tri8::smem<CC>())) {
               const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
               const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<CC>(), [&](unsigned char* d) { tri8::pack<CC>(wt, d); });
               tri8::run<__nv_bfloat16, F8, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, a8, b8, t2, n, np8, cs8, rm);
@@ -2461,7 +2466,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // (not at 64-wide heads - Chai-1 - past 300 tokens: 5CAJ's homotrimer, 783 tokens, eight seeds: pLDDT 89.38 with the
         // 8-bit output, 89.54 without, main 89.55; level at 261. Protenix-2's 32-wide heads hold: 87.85 / 87.87 there.
         // AF3_GI8_O8_MAX64: the tokens to which 64-wide heads keep it)
-        static const int o8Max64 = getenv("AF3_GI8_O8_MAX64") ? atoi(getenv("AF3_GI8_O8_MAX64")) : 300;
+        // (...off by default since 2026-12-13, on the seed-spread test against 28175e1 at 522 / 783 tokens: Chai-1 passes with
+        // the 8-bit output at every length - each chain's median 0.94 / 1.23 A against the baseline's 1.00 / 1.17, p = 0.58 /
+        // 0.13; pLDDT -0.05 / -0.08 beyond the hold's - for 5,425 -> 5,352 ms at 522 and 11,530 -> 11,357 at 783.
+        // AF3_GI8_O8_MAX64=300 is the hold as it was)
+        static const int o8Max64 = getenv("AF3_GI8_O8_MAX64") ? atoi(getenv("AF3_GI8_O8_MAX64")) : 1 << 30;
         if (o8On && (D != 64 || n <= o8Max64)) {
           static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
           static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);

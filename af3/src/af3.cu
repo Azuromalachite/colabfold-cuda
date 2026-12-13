@@ -514,9 +514,15 @@ static int foldMain(int argc, char** argv) {
   memReport("trunk built");
   MEM_PHASE = "trunk";
   {   // (pairtrack.cuh's F8_256_HOLD: set every fold - a resident server folds other models and lengths after this one)
-    static const int f8Max = getenv("AF3_F8_256_MAX") ? atoi(getenv("AF3_F8_256_MAX")) : 300;
+    // (both holds OFF by default since 2026-12-13: they were set over 0.2-0.5 pLDDT at 522+ tokens, and the acceptance
+    // rule is the seed-spread test - dev/seedspread.py against 28175e1, four seeds x five samples, at 522 and 783 tokens:
+    // Protenix-2 passes without its hold (each chain's median 0.51 / 0.84 A against the baseline's 0.53 / 0.71, p = 0.41 /
+    // 0.25; pLDDT -0.45 / -0.58) and OpenDDE without its (0.40 / 0.51 A against 0.41 / 0.53, p = 0.53 / 0.57; pLDDT
+    // -0.16 / -0.19). The fold: Protenix-2 5,515 -> 4,998 ms at 522 and 11,968 -> 10,824 at 783; OpenDDE 8,907 -> 8,586
+    // and 19,444 -> 18,710. AF3_F8_256_MAX=300 / AF3_TI8W_F8_MAX=300 are the holds as they were)
+    static const int f8Max = getenv("AF3_F8_256_MAX") ? atoi(getenv("AF3_F8_256_MAX")) : 1 << 30;
     F8_256_HOLD = M.flag("trunk.dialect.protenixScores") && t.n > f8Max;
-    static const int g8Max = getenv("AF3_TI8W_F8_MAX") ? atoi(getenv("AF3_TI8W_F8_MAX")) : 300;
+    static const int g8Max = getenv("AF3_TI8W_F8_MAX") ? atoi(getenv("AF3_TI8W_F8_MAX")) : 1 << 30;
     TI8W_F8_HOLD = M.flag("trunk.dialect.structuralTokens") && t.C == 384 && t.n > g8Max;
   }
   printf("trunk: %d tokens, %d MSA rows, pair %d, single %d, msa %d; %s path\n", t.n, t.S, t.C, t.Cs, t.Cm,
