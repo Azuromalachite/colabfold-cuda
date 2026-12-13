@@ -1643,6 +1643,34 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
       const size_t wave = (size_t)sms * (two ? 2 : 1) * G5::R;           // (whole waves of blocks a chunk)
       size_t rowsPer = std::max<size_t>(G5::R, budget / I);
       rowsPer = rowsPer >= wave ? rowsPer / wave * wave : rowsPer >= wave / 2 ? wave / 2 : rowsPer / G5::R * G5::R;   // (...or a block an SM)
+      // (an RTX Blackwell card: the gated rows written e4m3 and the second GEMM in FP8, the weight [C][I] e4m3 at a power of
+      // two - the f16 GEMM was the trunk's largest kernel after the INT8 forms. Trunk at 512 tokens: IntelliFold-2 3,323 ->
+      // 3,158 ms, OpenDDE-v2 3,414 -> 3,246, OpenDDE 2,517 -> 2,427; ligand bonds of 5CAJ + ATP level over 24 seeds each,
+      // OpenDDE's pLDDT -0.08 (94.34 -> 94.26). AF3_TI8W_F8=0 off)
+      static const bool g8On = !(getenv("AF3_TI8W_F8") && !atoi(getenv("AF3_TI8W_F8")));
+      if (g8On && fp8Tensor() && ccMajor() == 12) {
+        static std::map<const half*, std::pair<uint8_t*, float>> packed8;
+        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+        (void)hook;
+        const half* w2 = Wh(pre + ".transition2");
+        auto& w8 = packed8[w2];
+        if (!w8.first) {
+          const half* km = ptc::kMajor(w2, I, C);
+          const size_t e = (size_t)I * C;
+          const float mx = tri90::absMaxH(km, e);
+          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+          w8.first = tri90_wpool8(e);
+          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+        }
+        __nv_fp8_e4m3* gated8 = scratch<__nv_fp8_e4m3>("tr.gated8", std::min(rowsPer, rows) * I);
+        for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+          const size_t r = std::min(rowsPer, rows - r0);
+          ti8w::run<B16, __nv_fp8_e4m3, CW, 8, 16, 2>(pairRow(x, r0, C), W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, gated8, r, I);
+          fp8GemmTN(C, (int)r, I, 1.f / w8.second, w8.first, I, 0, gated8, I, 0, pairRow(into(x), r0, C), C, 0, 1, CUDA_R_16BF, 1.f);
+        }
+        done = true;
+        return;
+      }
       B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
       for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
         const size_t r = std::min(rowsPer, rows - r0);

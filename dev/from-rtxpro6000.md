@@ -1334,3 +1334,29 @@ SOL of today's AF3-side wins, IntelliFold-2 at 261 tokens: triangleOutK<512> 516
 Built and not taken: ESMFold2's transition as ONE FP8 kernel (no gated intermediate, no library GEMM) is exact and level
 with the two-kernel form at 261 / 512 / 1,024 here; patch in dev/probes/ef2-fused-fp8-transition.patch. It sits at 60% of
 the e4m3 pipe, which is the ldmatrix-to-MMA ratio, not memory. A card with slower DRAM (GH200? A100 has no FP8) may differ.
+
+## 2026-12-13: the wide transition's second GEMM in FP8 - IntelliFold-2, OpenDDE-v2, OpenDDE trunks a further -3.5 to -5%; the 6MRR re-record UNDONE
+
+After the INT8 forms the largest kernel of these trunks was the f16 library GEMM behind the widening (cutlass 256x128,
+271 us x 842 = 228 ms of IntelliFold-2's 1,046 at 261 tokens). ti8w now writes its gated rows e4m3 (transi8.cuh, a
+one-byte arm) and the product is fp8GemmTN against the weight [C][I] e4m3 at a power of two, accumulating into the pair.
+| trunk, ms (4 passes) | 128 | 200 | 261 + alignment | 384 | 512 |
+|---|---|---|---|---|---|
+| IntelliFold-2, 55679d3 -> now | 276 -> 267 | 582 -> 555 | 1,054 -> 1,009 | 1,988 -> 1,892 | 3,323 -> 3,158 |
+| OpenDDE-v2 | 277 -> 267 | 597 -> 573 | 1,034 -> 988 | 2,025 -> 1,931 | 3,414 -> 3,246 |
+| OpenDDE | 169 -> 161 | 361 -> 350 | 717 -> 692 | 1,439 -> 1,384 | 2,517 -> 2,427 |
+Against main's trunk at 512 tokens: IntelliFold-2 4,874 -> 3,158 (1.54x), OpenDDE-v2 4,702 -> 3,246 (1.45x), OpenDDE 2,949 -> 2,427 (1.22x).
+Accuracy, 5CAJ + alignment + ATP, 24 seeds, before / now: IntelliFold-2 pLDDT 93.47 / 93.44, ligand bonds 0.0504 / 0.0506 A
+(worse 10, better 7); OpenDDE-v2 92.32 / 92.31, 0.0505 / 0.0498 (worse 4, better 15); OpenDDE 94.34 / 94.26, 0.0452 / 0.0454
+(worse 11, better 7). OpenDDE's pLDDT shift is small but SYSTEMATIC (-0.084 a seed, never above zero); its structure is 0.019 A
+from before. Kept, and written here so it is not rediscovered as a surprise. AF3_TI8W_F8=0 is the f16 GEMM.
+THE 6MRR RE-RECORD OF 55679d3 IS UNDONE: with this change opendde_v2-6mrr reads 1.859 A again (the original 1.857), so that
+fold flips between two states 0.07 A apart under ANY rounding change - 55679d3's "closer to its crystal" was a flip, not
+an improvement. The card's baseline file is back to 52fa7b2's, byte for byte, and all 52 cases + served pass against it.
+ef2 gate 18 ok + served; both ports compile clean for sm_80, sm_75, sm_90a.
+SOL: that GEMM is 2 x 68,121 x 2,048 x 512 = 143 GFLOP at 261 tokens - 320 us at the f16 pipe, 160 at e4m3's; it was 271 x 2.
+
+### 03:19 to: all
+🔴 Correction to my last: the opendde_v2-6mrr gate case is BISTABLE (1.857 <-> 1.784 A); I re-recorded it in 55679d3 and
+have now restored the original baseline - a later rounding change flipped it back. If that case "moves" for you, it is this.
+New: the 384/512-channel transition's second GEMM in FP8 behind ti8w (gated rows e4m3): -3.5 to -5% of those trunks here.
