@@ -4071,3 +4071,14 @@ a tile, since a tile's probabilities carry their own scale. In the contraction h
 alone cost as much as the products at a depth of ~261; at depths of 32 and 48 they cost several times them. e4m3 on
 Hopper/Blackwell has no such step, which is why flash8 pays there (and only -3 to -11% of a trunk). The int32 score
 accumulators would also take the kernel from 168 to ~192 registers: two blocks an SM in place of three.
+
+### Saturation of the 8-bit operands on this branch: none can occur, by construction (audit, 2026-12-13)
+
+Every float -> s8 conversion in the default column's INT8 kernels (ef2/src/trii8.cuh, transi8.cuh; af3/src/trouti8.cuh,
+gridi8.cuh, upi8.cuh, msapwal.cuh - the ten `__float2int_rn` / `rintf` sites and the rows packed in registers) multiplies by
+127 / max|x| of the very vector it converts: a LayerNormed row by its own maximum (two shuffles a quad of lanes), a
+weight by its output column's, an MSA plane by its row's. The largest element maps to +-127 exactly and nothing clips:
+the count of saturated operands is zero at every length and for every model, with no calibrated or fixed scale anywhere
+(the Hopper/Blackwell e4m3 paths, which do have fixed shifts, are not compiled into an sm_80 build). The int32
+accumulators: at most 512 products of 127^2 (8.3e6) between conversions, far inside int32. --no-fp8 (int8Tensor() false)
+reaches none of these kernels: its profile at 261 and 522 tokens (dev/ef2.md's table run) lists only f16/bf16 kernels.
