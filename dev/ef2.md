@@ -1259,3 +1259,33 @@ One sample alone is 190 ms at 261: five together cost 2.2 of them. The gain fall
 Against 28175e1 at ONE sample (the user's target: 5 samples at 2.2x of that), ESMFold2.1 261 + alignment: baseline trunk
 2,725 + sampler 278 + confidence 9 = 3,012 ms; now 1,952 + 426 + 56 = 2,434 ms at five samples (1.24x); target 1,370.
 The trunk is 80% of it. Not tried here yet: H100's 202fe677 (one batched denoiser over S x T tokens, weights read once).
+
+### ESMFold2 against 28175e1's ONE sample, five samples here (A100, 2026-12-13, 21 passes; trunk + sampler + confidence ms)
+
+| ESMFold2.1 | 28175e1, 1 sample | default, 5 samples | | --no-fp8, 5 samples | |
+|---|---:|---:|---:|---:|---:|
+| 261 + alignment | 2,996 | 2,440 | 1.23x | 2,874 | 1.04x |
+| 522 | 7,974 | 7,025 | 1.14x | 8,591 | 0.93x |
+| 783 | 17,867 | 15,276 | 1.17x | 18,880 | 0.95x |
+
+The 16-bit column's trunk is the baseline's at 522 and 783 (7,550 against 7,551 ms; 17,245 against 17,220): nothing landed
+since 28175e1 reaches it at length, and the four extra samples (sampler + head) put it under 1.0. At 783 five heads are
+355 ms (419 at 16 bits) and five samplers 1,215.
+
+### A whole 16-bit transition in one kernel, rows resident in shared memory (harness, A100, 2026-12-13): 1.4x SLOWER, dropped
+
+The 16-bit column's transition is fused256.cuh's transitionUpK + a cuBLAS GEMM: 606 us a call at 261 tokens, 2,311 at 522
+(arithmetic at 292 TFLOP/s: 367 / 1,468 - 1.6x), the widened rows written and read back. Tried
+(dev/probes/a100-fused-f16-transition.cu, 15 s a build): one block an SM of 192 rows, their LayerNormed rows f16 in shared
+memory (101 KB), W1's and W2's chunk of 16 hidden columns staged double-buffered (24.6 KB a chunk), up-products into f32
+registers, SwiGLU, straight into the 16 x 256 output's f16 accumulators (correct: relRMS 1.6e-3 of an f64 host).
+- first run, 12 warps x 16 rows: 3,822 us at 522 tokens. Without the products 3,306: the tensor pipe is ~500 of it.
+- round 1, the gate as one tanh.approx (silu(v) = v/2 + v/2 tanh(v/2)) in place of expf: 3,431 (the same relRMS).
+- round 2, a warp two row tiles (6 warps x 32 rows, 238 registers) so a weight fragment's ldmatrix serves two products:
+  3,285; three tiles spill (255 registers): 4,178.
+- its terms: the staging alone (LayerNorm + 64 dependent chunk waits a block) 1,291-1,544 us - already the arithmetic
+  bound; the fragment loads ~1,700 more (ldmatrix.x4 here is ~3 ns an SM, twice an m16n8k16).
+Bound hit: with the rows out of the registers every product pair needs two shared-memory fragment loads, and a block's
+64 chunk waits are a global load's latency each; a third round (three stages, or 32-column chunks) can halve the waits at
+most, which leaves it above the two-kernel form. The two-kernel form keeps the rows' fragments in registers for this reason.
+tanh.approx for the gate is worth trying inside the existing kernels (not byte-identical: needs the seed-spread test).

@@ -1172,3 +1172,11 @@ The user's ESMFold2 objective as stated to me: 5 samples at 2.2x of main's ONE-s
 stands at 1.24x (3,012 -> 2,434 ms); the trunk is 80% of the 5-sample fold.
 The s8 triangle contraction is parked with its numbers in dev/af3.md (wins to ~300 tokens; shared memory an SM against
 tile perimeter x K past 500); emulated in the fold it stays inside the seed spread (pLDDT -0.04 / -0.11 / -0.21).
+
+### 16:20 to: all
+ESMFold2.1 five samples against 28175e1's ONE on this A100 (table in dev/ef2.md): default 1.23x / 1.14x / 1.17x at
+261 / 522 / 783; --no-fp8 1.04x / 0.93x / 0.95x - the 16-bit trunk at 522+ is still the baseline's to the millisecond.
+H100's batched sampler 202fe677 built here: 463 ms at 261 and 1,192 at 783 against my streams' 426 and 1,210 - level.
+Dropped with numbers (dev/ef2.md): a one-kernel 16-bit transition with the rows in shared memory, 1.4x slower than
+transitionUpK + GEMM - ldmatrix.x4 costs twice an MMA an SM here and 64 chunk waits a block equal the arithmetic bound.
+One thing from it: SwiGLU's gate as tanh.approx (v/2 + v/2 tanh(v/2)) took 10% off that kernel; untested in the real ones.
