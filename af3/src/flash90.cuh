@@ -103,6 +103,11 @@ FL90_DEVI void mmaS8Tail(uint32_t (&d)[4], const uint32_t* a, uint64_t b) {
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+FL90_DEVI void mmaSTail(uint32_t (&d)[4], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n16k16.f16.f16.f16 {%0,%1,%2,%3}, {%4,%5,%6,%7}, %8, 1, 1, 1, 0;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
 // S[64 x 64, f16] += A[64 x 16 f16, registers] B[16 x 64 f16, K-major]
 FL90_DEVI void mmaS(uint32_t (&d)[16], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n64k16.f16.f16.f16 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, %20, 1, 1, 1, 0;\n"
@@ -439,7 +444,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
     float mx0 = -INFINITY, mx1 = -INFINITY;
     // Peel a short key tile off the end so the main loop also loses its mask. Keep the same
     // running max, accumulation order, and producer/consumer phase for every live key.
-    static_assert(!SHORT_K || (K8 && (D == 32 || D == 64)), "short keys need the 32- or 64-wide e4m3 score product");
+    static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
     auto attend = [&](int t, auto width) {
       constexpr int N = decltype(width)::value;
       const int s = u % NST;
@@ -464,7 +469,11 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       const uint32_t kS = st + (RB ? 0 : TQ * BIAS_B) + wr * KV_ROW, vS = kS + K_B;
       fenceR(S);
       wgFence();
-      if constexpr (N == 16) {
+      if constexpr (N == 16 && !K8) {
+#pragma unroll
+        for (int ks = 0; ks < D / 16; ++ks)
+          mmaSTail(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : desc64(kS + ks * 32));
+      } else if constexpr (N == 16) {
 #pragma unroll
         for (int ks = 0; ks < D / 32; ++ks) mmaS8Tail(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
       } else if constexpr (K8) {
@@ -787,6 +796,39 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         static LF_TLS bool attr64S = false;
         if (!attr64S) { CK(cudaFuncSetAttribute((flash90K<2, 4, OT, 1, 64, true, false, true, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L64S::BYTES)); attr64S = true; }
         flash90K<2, 4, OT, 1, 64, true, false, true, false, false, true><<<(unsigned)std::min(p.items, sms), L64S::THREADS, L64S::BYTES, STREAM>>>(p);
+        continue;
+      }
+    }
+    if constexpr ((D == 32 || D == 64) && R * D == 128 && NST == 3 && MB == 1) {
+      // The even D32 query counts through 512 already use the two-query
+      // schedule above. For odd counts, pin one query tile's bias across
+      // rows. A single query buffer leaves room for ten 8 KiB bias tiles.
+      // Partial row chunks can leave too few reuses to cover the preload.
+      // D64 shares less bias per load, so only shorten its final product.
+      constexpr bool resident = D == 32;
+      constexpr int capacity = 10;
+      static const bool rb = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
+      const int qt = (n + BK - 1) / BK;
+      const int groups = std::min(heads * (int)((r + R - 1) / R), sms / qt);
+      const bool shortKeys = (n - 1) % BK < 16;
+      // (FL90_F16RB=0 / 1 forces it off / on; by default where it was measured: 114 SMs - and 132, dev/af3.md)
+      static const int f16rb = getenv("FL90_F16RB") ? atoi(getenv("FL90_F16RB")) : -1;
+      if ((f16rb >= 0 ? f16rb != 0 : (sms == 114 || sms == 132)) && r == (size_t)n && n >= 193 && qt <= capacity &&
+          (resident ? (rb && groups >= heads) : shortKeys)) {
+        auto launch = [&](auto tail) {
+          using Layout = RBLay<R, NST, D, false, false, false, resident, false, capacity>;
+          static_assert(Layout::BYTES <= 232448, "flash90 FP16 shared memory");
+          auto kernel = flash90K<R, NST, OT, MB, D, false, false, false, resident, resident, false, decltype(tail)::value, capacity>;
+          static LF_TLS bool ready = false;
+          if (!ready) {
+            CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+            ready = true;
+          }
+          const int blocks = resident ? groups * qt : std::min(p.items, sms);
+          kernel<<<(unsigned)blocks, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+        };
+        if (shortKeys) launch(std::true_type{});
+        else if constexpr (resident) launch(std::false_type{});
         continue;
       }
     }

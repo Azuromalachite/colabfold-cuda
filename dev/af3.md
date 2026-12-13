@@ -4229,3 +4229,10 @@ that is the forms' own 3-bit mantissa (glu90Fp8's -0.17 was measured on 12-12). 
 OpenDDE 0.0501 / 0.0504 A, IntelliFold-2 0.0583 / 0.0488 (its seed-4 outlier of 0.164 gone), OpenDDE-v2 0.0539 / 0.0605
 (a seed at 0.146 where x16 had one at 0.083): an outlier a dozen seeds either way on these models, the means level.
 af3, ef2 and af2 gates pass unmoved.
+
+**The H100A agent's 16-bit grid attention with its bias resident and a short last tile (9f03227) at 132 SMs (09:35).**
+Applied by hand over this tree's flash90.cuh (it uses the layout's BT parameter: ten bias tiles for a single query
+buffer); its 114-SM rule opened to 132 (`FL90_F16RB=0 / 1`). Byte-identical. Protocol, --no-fp8, off / on, fold ms: AlphaFold
+3 770.8 -> 762.7 at 261 tokens and 2,221.8 -> 2,174.0 at 522 (-2.2%); Boltz-2 1,200.0 -> 1,193.5 and 3,393.5 -> 3,359.5;
+OpenBind-0 776.1 -> 766.4; RoseTTAFold3 513.7 -> 507.7; Protenix-2 1,531.6 -> 1,498.8 (-2.1%); Chai-1 1,705.6 -> 1,700.5.
+The default column does not take the kernel. af3 and af2 gates unmoved.

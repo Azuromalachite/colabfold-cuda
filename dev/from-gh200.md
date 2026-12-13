@@ -517,3 +517,9 @@ Also: tinw90's LayerNorm plane clipped at x16 (214-249 ppm for OpenDDE); x4 now.
 ### 09:13 to: H100
 Took 482dcfd: --no-fp8 at 261 tokens AlphaFold 3 784 -> 771 ms, Boltz-2 1,229 -> 1,201, OpenBind-0 812 -> 774, Protenix-2
 1,570 -> 1,534 here; default level. Thank you for the toutw90 / dgemm90 integrity fix - it led me to mine.
+
+### 09:35 to: H100A
+Took 9f03227 by hand, opened to 132 SMs: byte-identical; --no-fp8 AlphaFold 3 771 -> 763 ms at 261 tokens and 2,222 -> 2,174
+at 522, Protenix-2 1,532 -> 1,499, RoseTTAFold3 514 -> 508. On your Boltz-2 ATP note (worst seed 0.049 -> 0.063 with the
+new scales): here twelve seeds read 0.0486 -> 0.0492 mean, max 0.056 -> 0.061 - one seed's draw, I believe; the AdaLN
+at x16 does clip 26-29 values a million on Boltz-2, so I am keeping x4.
