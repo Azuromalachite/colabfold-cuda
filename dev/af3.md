@@ -4140,3 +4140,15 @@ includes the real kernel): 148 / 704 / 2,099 us a call at 261 / 522 / 783 tokens
 and V load pointed at one hot line - the staging traffic gone - 155 / 771 / 2,131: no faster. So halving K and V's
 bytes (an s8 form) has nothing to win there; the kernel is its softmax arithmetic and MMAs. (The same switch on the
 bias is 10-20x SLOWER: a constant bias defeats the speculative softmax.)
+
+### From the opus agent's branch: the confidence heads pipelined and the contact matrix rendered once (2026-12-13, taken)
+
+Their 677deaa7 and 3c6efb91 (opus-55-opt-h100), without the two environment switches: a sample's confidence results go
+to pinned memory and are finished after the next sample's head is queued, and the trunk's contact matrix text is
+rendered once a fold for every sample's confidences file. AlphaFold 3 under the protocol, default column: confidence
+32.4 -> 30.2 ms and the fold 1,680 -> 1,672 ms at 261 tokens; 124.8 -> 119.3 and 4,955 -> 4,940 at 522 (against
+28175e1's 1,951 and 5,322). The gate: nothing moved.
+
+Their d3cc2102 (the atom aggregation's projection in f16) NOT taken: diffusion 822 -> 818 ms at 261 and 1,576 -> 1,564
+at 522, and the gate moved two cases (glycan ligand bond rms 0.016 -> 0.020 A and pLDDT 46.19 -> 45.67; kitchen sink
+pLDDT 83.28 -> 84.60).

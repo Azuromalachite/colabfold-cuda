@@ -558,6 +558,16 @@ inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std
   out.ptm = reduce(false); out.iptm = familyIptm(reduce(true));     // (protenix's: one chain's ipTM is 0, scores.cuh)
   out.tmTerm = std::move(chain);
 }
+// (opus-55-opt-h100) deferred results: with CONF_DEFER set, confidenceHead queues its results' copies into this slot's
+// pinned memory and returns at once; confidenceFinish waits for them and does the host part. af3.cu queues the next
+// sample's head before it finishes this one, so the host's scoring of a sample runs beside the next one's GPU work
+// (12 ms of a 32 ms five-sample head was the card idle between samples).
+struct ConfDeferred {
+  float* pin = nullptr; size_t cap = 0; cudaEvent_t ev = nullptr;
+  size_t pairs = 0, plddtN = 0; int n = 0, dense = 0; const float* seqMask = nullptr;
+};
+inline LF_TLS ConfDeferred* CONF_DEFER = nullptr;
+inline LF_TLS const float* CONF_PLDDT_DEV = nullptr;
 // pLDDT off the head's single (and its mean over real atoms); headNorm the head's LayerNorm-or-none
 template <class HN>
 inline void confidencePlddt(ConfidenceOut& out, const float* single, int n, int Cs, HN&& headNorm) {
@@ -580,6 +590,7 @@ inline void confidencePlddt(ConfidenceOut& out, const float* single, int n, int 
     linear<float, float>(sln, pl, n, Cs, dense * PB, P + ".plddtLogits");
   float* plddt = scratch<float>("conf.plddt", (size_t)n * dense);
   expectationK<<<blocks((size_t)n * dense), 256, 0, STREAM>>>(pl, plddt, nullptr, (size_t)n * dense, PB, dpc, 0, 100.f);
+  if (CONF_DEFER) { CONF_PLDDT_DEV = plddt; return; }     // (copied by confidenceHead into the slot)
   out.plddt.resize((size_t)n * dense);
   CK(cudaMemcpyAsync(out.plddt.data(), plddt, (size_t)n * dense * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
 }
@@ -824,7 +835,22 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   }
   // pTM and ipTM off the PAE logits: per pair the expected TM term, then the best anchor's
   // mean over the pairs it selects (ipTM: other chains only). shared/heads/tm-score.js.
+  if (CONF_DEFER && tmOthers) { fprintf(stderr, "confidenceHead: no deferred form with chai-1's own ipTM term\n"); lfExit(1); }
   confidencePlddt(out, single, n, Cs, headNorm);
+  if (CONF_DEFER) {
+    ConfDeferred& d = *CONF_DEFER;
+    const size_t pd = (size_t)n * std::min(dense, 24), need = 4 * pairs + pd;
+    if (d.cap < need) { if (d.pin) CK(cudaFreeHost(d.pin)); CK(cudaMallocHost(reinterpret_cast<void**>(&d.pin), need * 4)); d.cap = need; }
+    if (!d.ev) CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
+    CK(cudaMemcpyAsync(d.pin, tmTerm, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(d.pin + pairs, tmChain, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(d.pin + 2 * pairs, pae, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(d.pin + 3 * pairs, pde, pairs * 4, cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(d.pin + 4 * pairs, CONF_PLDDT_DEV, pd * 4, cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaEventRecord(d.ev, STREAM));
+    d.pairs = pairs; d.plddtN = pd; d.n = n; d.dense = dense; d.seqMask = seqMask;
+    return out;
+  }
   std::vector<float> tmHost(pairs), chainHost(pairs);
   out.pae.resize(pairs);
   out.pde.resize(pairs);
@@ -839,6 +865,18 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   return out;
 }
 
+inline ConfidenceOut confidenceFinish(ConfDeferred& d) {
+  CK(cudaEventSynchronize(d.ev));
+  ConfidenceOut out;
+  const size_t p = d.pairs;
+  out.plddt.assign(d.pin + 4 * p, d.pin + 4 * p + d.plddtN);
+  out.pae.assign(d.pin + 2 * p, d.pin + 3 * p);
+  out.pde.assign(d.pin + 3 * p, d.pin + 4 * p);
+  std::vector<float> tmHost(d.pin, d.pin + p), chainHost(d.pin + p, d.pin + 2 * p);
+  finishConfidencePlddt(out, d.n, d.dense);
+  confidenceTm(out, tmHost, std::move(chainHost), d.seqMask, d.n);
+  return out;
+}
 // Several GPUs on a sharded pair (sharded.cuh): the head on this rank's rows - its pair a copy of the trunk's slab, its
 // blocks sh::pairUpdates and the sharded single track, its PAE and PDE heads over held rows (the PDE's transposed
 // rows the same rows of z^T, one all-to-all transpose), every rank's rows of PAE, PDE and the TM terms read onto rank 0

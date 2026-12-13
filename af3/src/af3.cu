@@ -1087,6 +1087,39 @@ static int foldMain(int argc, char** argv) {
     std::vector<std::unique_ptr<SampleDone>> done;
     std::vector<std::future<void>> hostWork;
     foldAtoms();                     // (built here, before any thread reads it)
+    // the contact matrix's text, the same in every sample's confidences file of this trunk: rendered once, beside the
+    // first head
+    std::shared_future<std::string> contactText;
+    if (many && !contact.empty())
+      contactText = std::async(std::launch::async, [&contact, n = t.n] { return renderMatrix2(contact, n); }).share();
+    static LF_TLS ConfDeferred confSlots[2];
+    std::unique_ptr<SampleDone> pendD; ConfDeferred* pendSlot = nullptr;
+    auto post = [&](std::unique_ptr<SampleDone> d, ConfidenceOut ck) {
+      d->ck = std::move(ck);
+      if (many) {
+        std::string tag = (seedList.size() > 1 ? "_seed" + std::to_string(d->sd) : std::string()) + "_sample" + std::to_string(d->sk);
+        d->path = out == "/dev/null" ? out : stem + tag + ext;
+      }
+      SampleDone* dp = d.get(); done.push_back(std::move(d));
+      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, contactText] {
+        dp->ss = dp->scoring.get();                    // AF3's clash and disorder terms, this sample's
+        dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
+        if (!many) return;
+        auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
+        if (dp->path != "/dev/null")
+          writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
+                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
+                           contactText.valid() ? &contactText.get() : nullptr);
+      }));
+    };
+    auto finishPending = [&] {
+      if (!pendD) return;
+      auto c0 = clock();
+      ConfidenceOut pc = confidenceFinish(*pendSlot);
+      confMs += ms(c0, clock());
+      post(std::move(pendD), std::move(pc));
+      pendD = nullptr; pendSlot = nullptr;
+    };
     for (int k = 0; k < (int)cn; ++k) {
       const uint64_t sd = runs[c0 + k].first; const int sk = runs[c0 + k].second;
       auto d = std::make_unique<SampleDone>();
@@ -1107,6 +1140,7 @@ static int foldMain(int argc, char** argv) {
       float* dBeta = scratch<float>("conf.beta", beta.size());
       CK(cudaMemcpyAsync(dBeta, beta.data(), beta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
       ConfidenceOut ck;
+      bool deferHere = false;
       if (structural) {
         // OpenDDE's head on the RESIDUES (native OpenDDE v1's pair_output_space "residue": select_pair_output_branch hands
         // the confidence head the trunk's residue single and pair from before the structural expansion, the residue
@@ -1175,6 +1209,8 @@ static int foldMain(int argc, char** argv) {
         bool last = c0 + k + 1 == runs.size();
         const bool shortHere = shortPair((size_t)t.n * t.n, t.C);
         const size_t trunkPairB = (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4);
+        deferHere = !shortHere && !(M.flag("trunk.dialect.chaiConfidence"));
+        CONF_DEFER = deferHere ? &confSlots[k & 1] : nullptr;
         ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, last && shortHere,
                             [&] {     // (only where what the head still makes - its triangle's b, a whole bf16 pair - would not fit
                                       // beside it: parked where it was not needed, 4,096 tokens on an A100 spent 4.8 s more in the head)
@@ -1182,6 +1218,7 @@ static int foldMain(int argc, char** argv) {
                               size_t f, tt; deviceMemInfo(&f, &tt);
                               if (f < (size_t)t.n * t.n * t.C * 2 + spareKept(tt, 20)) parkToHost(t.pair, trunkPairB);
                             });
+        CONF_DEFER = nullptr;
         // ...and short of room, the head's own pair goes once its sample is scored, or the next sample's call holds it
         // beside the unparked trunk pair and its triangle's b: 7,936 tokens on a 40 GB A100 ran out there, "trib.bbf
         // wants 16.12 GB" with conf.pair's 16.12 still held from the sample before (2026-12-01)
@@ -1192,22 +1229,16 @@ static int foldMain(int argc, char** argv) {
         }
       }
       confMs += ms(s1, clock());
-      d->ck = std::move(ck); d->sd = sd; d->sk = sk; d->k = k;
-      if (many) {
-        std::string tag = (seedList.size() > 1 ? "_seed" + std::to_string(sd) : std::string()) + "_sample" + std::to_string(sk);
-        d->path = out == "/dev/null" ? out : stem + tag + ext;
+      d->sd = sd; d->sk = sk; d->k = k;
+      if (deferHere) {                 // (queued: the sample before is finished while this one runs)
+        finishPending();
+        pendD = std::move(d); pendSlot = &confSlots[k & 1];
+        continue;
       }
-      SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact] {
-        dp->ss = dp->scoring.get();                    // AF3's clash and disorder terms, this sample's
-        dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
-        if (!many) return;
-        auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
-        if (dp->path != "/dev/null")
-          writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
-                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered);
-      }));
+      finishPending();
+      post(std::move(d), std::move(ck));
     }
+    finishPending();
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
     for (auto& w : hostWork) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)

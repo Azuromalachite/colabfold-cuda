@@ -1359,3 +1359,14 @@ of both rounds' 714 -> 707 at 522. The kernel is at its 128 registers either way
 The H100 agent's finding (their 16:08 note) on this card's library contraction, 256 channels bf16, the leading dimension
 padded past n: n 528 at ld 528 / 544 / 576: 477 / 472 / 457 us; n 784 at 784 / 800 / 832: 1,264 / 1,252 / 1,229;
 n 264: 145 / 141 / 141. About 0.5% of an ESMFold2.1 trunk for a second stride through every plane kernel.
+
+### transitionI8K a term at a time: nothing found (2026-12-13)
+
+The harness over the real ti8f kernel (256 channels, hidden 1,024, a bf16 pair), us a call at 261 / 522 / 783 tokens:
+the kernel 465 / 1,728 / 3,794; no s8 MMAs 425 / 1,528 / 3,366; no f16 MMAs 406 / 1,367 / 2,949; neither 389 / 1,315 /
+2,842 (24%); no weight staging 365 / 1,386 / 3,055 (20%); a linear gate 451 / 1,657 / 3,657; no LayerNorm 465 / 1,699 /
+3,762; the pair from 1 MB 469 / 1,719 / 3,810 (its traffic is free). With all of those off 233 / 880 / 1,944 remain,
+and of that the W2 fragments' ldmatrix is 467 us at 522 and W1's 251 (both off: 258; the per-chunk barrier 51 more) -
+though taking either out of the whole kernel changes nothing (1,724), the products behind them being the longer chain.
+A block is 64 rows against 1 MB of weight through shared memory; more rows a warp would need the 16 x 256 f16
+accumulators twice (128 registers). Nothing changed.
