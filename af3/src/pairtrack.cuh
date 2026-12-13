@@ -839,6 +839,12 @@ inline uint8_t* tri90_wpool8(size_t n) { return wpool<uint8_t>(n); }
 // ...and on an FP8 card (fp8Tensor: an RTX PRO 6000) ESMFold2's e4m3 triangle input kernel (ef2/src/fp8tri.cu, a unit of its own
 // that build.sh links into cf-af3): f8t::triIn8K256, the rows and the weight tiles e4m3, a, b and the gate written e4m3
 #include "../../ef2/src/fp8tri.h"
+// Set a fold (af3.cu, at the trunk's start): the 256-channel e4m3 triangle input (f8t256) and FP8 transition (tf8a) are left
+// off. PROTENIX-2 PAST ~300 TOKENS: both audit level at 261 tokens (pLDDT 94.80 / 94.80 / main 94.79 over eight seeds of 5CAJ
+// with its alignment) and do NOT hold at length - 5CAJ's homodimer, 522 tokens: 90.32 with them, 90.78 without, main 90.70;
+// its homotrimer, 783 tokens: 87.85 / 88.57 / 88.56. Chai-1 holds with them at 783 (89.54 with its 8-bit attention output
+// off, main 89.55). The trunk gives back 11-12% there. AF3_F8_256_MAX: the tokens to which Protenix-2 keeps them (300)
+inline bool F8_256_HOLD = false;
 namespace f8t256 {
 struct W { const __nv_fp8_e4m3* wt = nullptr; float inv = 1.f; };
 // the e4m3 tiles of a triangle's f16 tiles (triInTiles' at 16 columns), at a power-of-two scale that fills e4m3's range - once a
@@ -867,7 +873,7 @@ inline const W& tiles(const std::string& key, const half* wt16, int C) {
 }
 inline bool applies(int C) {
   static const bool on = fp8Tensor() && !(getenv("AF3_TRI8_256") && !atoi(getenv("AF3_TRI8_256"))) && fitsSmem(f8t::triIn8Smem256((int)f8t::TILES4));
-  return on && C == 256;
+  return on && !F8_256_HOLD && C == 256;
 }
 }  // namespace f8t256
 // ...and ESMFold2's e4m3 transition (ef2/src/transf8.cuh's widening, the gated rows e4m3, cuBLASLt's FP8 GEMM into the pair - as
@@ -910,7 +916,7 @@ inline const W& weights(const std::string& key, const half* w1h, const half* w2h
 }
 inline bool applies(int C, int I) {
   static const bool on = tf8::BUILT && fp8Tensor() && !(getenv("AF3_TF8_256") && !atoi(getenv("AF3_TF8_256"))) && fitsSmem(tf8::smem());
-  return on && C == tf8::C && I % tf8::NC == 0;
+  return on && !F8_256_HOLD && C == tf8::C && I % tf8::NC == 0;
 }
 }  // namespace tf8a
 // a weight packed s8 once, by name (forgotten with the derived weights)
@@ -2448,7 +2454,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // 770 at 512, 3,529 -> 3,464 at 1,024; ligand bonds over 24 seeds 0.0435 -> 0.0432 A (Protenix-2 0.0485 -> 0.0485).
         // AF3_GI8_O8=0: the bf16 output and GEMM)
         static const bool o8On = !(getenv("AF3_GI8_O8") && !atoi(getenv("AF3_GI8_O8")));
-        if (o8On) {
+        // (not at 64-wide heads - Chai-1 - past 300 tokens: 5CAJ's homotrimer, 783 tokens, eight seeds: pLDDT 89.38 with the
+        // 8-bit output, 89.54 without, main 89.55; level at 261. Protenix-2's 32-wide heads hold: 87.85 / 87.87 there.
+        // AF3_GI8_O8_MAX64: the tokens to which 64-wide heads keep it)
+        static const int o8Max64 = getenv("AF3_GI8_O8_MAX64") ? atoi(getenv("AF3_GI8_O8_MAX64")) : 300;
+        if (o8On && (D != 64 || n <= o8Max64)) {
           static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
           static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
           (void)hook;

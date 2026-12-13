@@ -513,6 +513,10 @@ static int foldMain(int argc, char** argv) {
   }
   memReport("trunk built");
   MEM_PHASE = "trunk";
+  {   // (pairtrack.cuh's F8_256_HOLD: set every fold - a resident server folds other models and lengths after this one)
+    static const int f8Max = getenv("AF3_F8_256_MAX") ? atoi(getenv("AF3_F8_256_MAX")) : 300;
+    F8_256_HOLD = M.flag("trunk.dialect.protenixScores") && t.n > f8Max;
+  }
   printf("trunk: %d tokens, %d MSA rows, pair %d, single %d, msa %d; %s path\n", t.n, t.S, t.C, t.Cs, t.Cm,
          fast ? "f16" : "f32");
   if (t.native && t.drawn) printf("trunk: protenix's MSA draw - a count of 1 to %d rows afresh each pass\n", t.Smax);

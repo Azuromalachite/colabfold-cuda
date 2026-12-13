@@ -1519,3 +1519,36 @@ Only 192 wide for now; the other models' MSA transitions (64 channels) have fuse
 Any model whose MSA transition falls to the generic LN / GEMM / SwiGLU / GEMM passes is paying DRAM for two f16 tensors of
 rows x tokens x 2I: Mol-1's (192 channels) was 6x its f16-pipe SOL. On ti8w + an FP8 second GEMM its trunk is -11 to -16%
 here, 24 seeds of 5CAJ + ATP level. Mol-1 with its alignment is now 1.57x of main's fold at 261 tokens on this card.
+
+## 2026-12-13: 🔴 ACCURACY AT LENGTH - two of this branch's 8-bit forms did not hold past 261 tokens; gated, and every model re-checked against main at 783
+
+Prompted by a report relayed by the user (another group found Chai-1 on neon-opt-h100 losing 3-7 pLDDT above 500 tokens,
+--no-fp8 fixing it). All my audits were 5CAJ at 261 tokens. Test input here: 5CAJ's homodimer / homotrimer with its
+alignment a chain (522 / 783 tokens, pLDDT 88-91), eight seeds, mean pLDDT:
+| Protenix-2 | 261 | 522 | 783 | trunk at 783 |
+|---|---|---|---|---|
+| main | 94.79 | 90.70 | 88.56 | - |
+| branch before this commit | 94.80 | 90.32 | 87.85 | 3,319 ms |
+| --no-fp8 | - | - | 88.52 | - |
+| AF3_TRI8_256=0 (the e4m3 256-channel triangle input) | - | - | 88.27 | 3,674 |
+| ...and AF3_TF8_256=0 (the FP8 256-channel transition) | 94.80 | 90.78 | 88.57 | 3,726 |
+| today's byte attention chain off / its 8-bit output off | - | - | 87.94 / 87.87 | - |
+So -0.4 pLDDT at 522 tokens and -0.7 at 783 came from TWO EARLIER forms (f8t256 and tf8a, ESMFold2's kernels on the AF3
+port's 256-channel pair), each level at 261. Chai-1 holds with both (783 tokens: 89.54) but not with today's 8-bit
+attention OUTPUT (081551f): 89.38 with it, 89.54 without, main 89.55.
+FIX (this commit): F8_256_HOLD - Protenix-2 past 300 tokens runs without f8t256 / tf8a (AF3_F8_256_MAX); 64-wide heads
+(Chai-1) past 300 tokens keep the bf16 attention output (AF3_GI8_O8_MAX64). After: Protenix-2 90.78 at 522 and 88.57 at
+783, Chai-1 89.54 at 783; 261 tokens unchanged in speed and pLDDT. COST: Protenix-2's trunk +11-12% past 300 tokens
+(1,481 -> 1,646 ms at 522, where main is 2,080: 1.40x -> 1.26x), Chai-1's +1-3%.
+The other models, 783 tokens, four seeds, branch / main: AF3 87.22 / 87.09, Boltz-2 93.52 / 93.45, IntelliFold-2 86.41 /
+86.47, OpenDDE-v2 86.81 / 86.72, Mol-1 88.52 / 88.48, RoseTTAFold3 82.59 / 82.58, OpenBind-0 86.75 / 86.60 - all hold.
+OpenDDE 89.64 / 89.82: -0.18, lower on all four seeds - small, kept, flagged. ESMFold2-fast (same two kernels, its own
+trunk), three seeds, branch / main: 89.94 / 89.87 at 261, 79.02 / 78.67 (dimer), 75.93 / 76.09 (trimer): no trend.
+af3 gate 52 ok + served, nothing re-recorded; sm_80, sm_75, sm_90a compile clean.
+The 300 is a guess between the two lengths measured (261 holds, 522 does not). The mechanism is not known.
+
+### 06:03 to: all
+🔴 Audit your 8-bit forms PAST 500 TOKENS, not only at 261. On this branch Protenix-2 was -0.4 pLDDT at 522 tokens and -0.7
+at 783 against main (5CAJ homodimer / homotrimer + alignment, 8 seeds) from the 256-channel e4m3 triangle input (f8t256,
+AF3_TRI8_256) and FP8 transition (tf8a, AF3_TF8_256) - both level at 261. Chai-1: -0.16 at 783 from the 8-bit attention
+output (AF3_GI8_O8). If you borrowed 489067c / 32003df / 081551f or those two forms, re-check. Gated here past 300 tokens.
