@@ -2148,6 +2148,33 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
       static const int tokW = getenv("TOK_W") ? atoi(getenv("TOK_W")) : 0;
       static const size_t resident = [] { int dev, v; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return (size_t)2 * v; }();
       auto waves = [&](int w) { return ((size_t)((n + 16 * w - 1) / (16 * w)) * rows * heads + resident - 1) / resident; };
+      // ...AND ONE BLOCK AN SM, THE FEWEST WAVES OF THEM: a block of 8 to 16 warps (128 to 256 queries a load of K and V; 51 to
+      // 79 KB, so one resident an SM) - the narrowest whose blocks make the fewest waves on the card's SMs. The kernel is
+      // bound by its fills of shared memory from L2 (15 KB a 4-warp block a key tile, 61 KB an SM a round: ~2 us of a
+      // round's ~3.8), and a wider block loads K and V once for more queries. dev/probes/kb_tokattn.cu, five samples, us a
+      // call, the rule before (4 warps of 64 keys, or 6) / this one, byte-identical between the 48-key forms:
+      //   261 tokens 16.6 / 14.6 (10 warps), 320 18.6 / 16.2 (10), 384 20.8 / 19.4 (12), 400 33.5 / 23.4 (13-14), 450 35.4 /
+      //   25.9 (15-16), 512 38.9 / 28.9 (16), 600 57.9 / 47.4 (10), 700 70.5 / 54.9 (11), 783 85.2 / 77.3 (13), 900 110.9 /
+      //   85.5 (15-16), 1,044 130.6 / 109.6 (10), 1,305 201.0 / 136.3 (12); 522 43.9 / 40.7 (9).
+      // Taken where four warps' blocks are more than the SMs (the samples as rows: one sample's are few). TOK_WAVE=0 off.
+      static const bool tokWave = ccMajor() == 12 && !(getenv("TOK_WAVE") && !atoi(getenv("TOK_WAVE")));
+      const size_t sms = resident / 2;
+      if (tokWave && !tokW && !mask && (size_t)((n + 63) / 64) * rows * heads > sms) {
+        auto wavesOne = [&](int w) { return ((size_t)((n + 16 * w - 1) / (16 * w)) * rows * heads + sms - 1) / sms; };
+        int best = 8;
+        for (int w = 9; w <= 16; ++w) if (wavesOne(w) < wavesOne(best)) best = w;
+        // (...but not a block of 13+ warps in as many waves as the six-warp form's two an SM: 783 tokens, 13 warps 77.3 us
+        // against six's 73.4, and AlphaFold 3's diffusion 1,315 -> 1,341 ms with it)
+        bool ran = !(best >= 13 && wavesOne(best) >= waves(6));
+        if (ran) switch (best) {
+#define TOK_WAVE_CASE(W) case W: if (fitsSmem(2 * faStage<D, W, 48>())) flashGridHalfRun<D, W, 48, false, 1>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias); else ran = false; break;
+          TOK_WAVE_CASE(8) TOK_WAVE_CASE(9) TOK_WAVE_CASE(10) TOK_WAVE_CASE(11) TOK_WAVE_CASE(12) TOK_WAVE_CASE(13)
+          TOK_WAVE_CASE(14) TOK_WAVE_CASE(15) TOK_WAVE_CASE(16)
+#undef TOK_WAVE_CASE
+          default: ran = false;
+        }
+        if (ran) return;
+      }
       const int w = tokW ? tokW : ccMajor() != 12 || waves(4) == 1 ? 4 : waves(6) < waves(4) ? 6 : 4;
       if (w == 5 && fitsSmem(2 * faStage<D, 5, 48>())) { flashGridHalfRun<D, 5, 48, false, 1>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias); return; }
       if (w == 6 && fitsSmem(2 * faStage<D, 6, 48>())) { flashGridHalfRun<D, 6, 48, false, 1>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias); return; }

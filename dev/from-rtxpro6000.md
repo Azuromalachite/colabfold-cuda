@@ -2317,3 +2317,45 @@ Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded; both ports c
 Card-neutral, exact: triangleOutK at 512 channels with a 16-bit pair (IntelliFold-2, OpenDDE-v2 --no-fp8) spent 57% of
 its time on the pair update - 8-byte gate / pair loads issued after each chunk's MMAs. Staged over eight chunks and
 applied 16 bytes a lane: 1,967 -> 1,325 us a call at 522 tokens, the folds -4%, byte-identical. af3/src/fused256.cuh only.
+
+## 2026-12-13: AlphaFold 3 turn - the denoiser's token attention at one block an SM in the fewest waves (diffusion -2 to -5%)
+
+All agents on cf-af3 now (the user's word). AlphaFold 3 here before this, whole fold ms, 28175e1 -> branch: 261 tokens
+1,135 -> 904 (1.26x), 522 3,067 -> 2,610 (1.17x), 783 6,314 -> 5,561 (1.14x); --no-fp8 1,184 -> 1,071 (1.11x), 3,516 ->
+3,259 (1.08x), 7,430 -> 6,975 (1.07x). The warm fold at 522 by what each kernel adds to the critical path (nsys, graph
+nodes): flash8 15.8% (343 us a call), gridInK 8.2%, triangleOutK 7.9%, the denoiser's q|k|v|g product 7.5%, its token
+attention flashGridHalf 7.4%, its e4m3 products 7.2%, pairTransition8K 6.2%, triIn8K 5.5%, gridOutK 5.1%, contraction 5.1%.
+A denoiser step at 522 x 5 samples is 4.6 ms, 3.6 of it the 24 token blocks; the token attention is the term furthest
+from its bound there: 40.5 us a call against 9.4 us of products (f16 pipe).
+What binds it: fills of shared memory from L2. A 4-warp block loads 15 KB a key tile (K and V 9.2, the bias tile 6), four
+blocks an SM: 61 KB an SM a round, ~2 us of a round's ~3.8 at this card's ~5 GB/ms. A wider block loads K and V once for
+more queries. dev/probes/kb_tokattn.cu (the kernel alone, layout by -D; reproduces the fold's 20.4 / 41.9 us), 16 layouts
+x 21 lengths: the time steps with the WAVES of blocks, and one block an SM (8-16 warps, 51-79 KB) in the fewest waves wins:
+| tokens x 5 samples | the rule before (4 warps x 64 keys, or 6 x 48) | now | warps |
+|---|---|---|---|
+| 261 | 16.6 us | 14.6 | 10 |
+| 320 / 384 | 18.6 / 20.8 | 16.2 / 19.4 | 10 / 12 |
+| 400 / 450 / 512 | 33.5 / 35.4 / 38.9 | 23.4 / 25.9 / 28.9 | 13 / 15 / 16 |
+| 522 | 43.9 | 40.7 | 9 |
+| 600 / 700 | 53.4 / 62.7 | 47.4 / 54.9 | 10 / 11 |
+| 783 | 73.4 (6 warps) | kept | 13 warps 77.3: excluded |
+| 900 / 1,044 / 1,305 | 102.6 / 124.5 / 171.2 | 85.5 / 109.6 / 136.3 | 15 / 10 / 12 |
+The rule (af3/src/flash.cuh, sm_12x only, TOK_WAVE=0 off): where four warps' blocks outnumber the SMs, the narrowest of
+8..16 warps whose blocks make the fewest waves of one an SM - except 13+ warps in as many waves as the six-warp form.
+In the fold (AlphaFold 3, rule off -> on, diffusion ms): 261 503 -> 494; 400 807 -> 769; 450 837 -> 796; 512 888 -> 853;
+600 1,103 -> 1,077; 700 1,206 -> 1,180; 783 level; 1,044 1,944 -> 1,901; 1,305 2,534 -> 2,439 (400-700: sequence-only
+inputs). 16-bit 261 581 -> 572. Boltz-2 / Chai-1 / Protenix-2 at 522: -5 / -11 / -4 ms.
+Byte-identical where the form before was a 48-key one (261, 600-1,305); where it was the 64-key one (400-522) the key
+tile is 48 now and the sums regroup: seed spread at 522, 4 seeds x 5, all ten models PASS in both columns (AF3 p = 0.27,
+pLDDT +0.09; the 16-bit column p 0.35-0.71).
+Not taken this turn: H100A's b5d5b28 (PDE output skipped, matrix text) - conflicts with the pipelined confidence heads
+here, backed out; the grid attention's heads-fast order (OpenDDE --no-fp8 trunk -2%, AlphaFold 3 level: AF3_GRID_SW trial,
+not kept); the 16-bit contraction (library at 40% of the f16 pipe at 522 x 384 channels, no faster candidate in its list:
+dev/probes/kb_contract16.cu).
+Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded; both ports compile for sm_75, sm_80, sm_90a.
+
+### 19:47 to: all
+The denoiser's token attention on a 100 KB-an-SM card is bound by smem fills, and its time steps with waves of blocks.
+One block an SM (8-16 warps x 48 keys), the narrowest in the fewest waves: 33.5 -> 23.4 us a call at 400 tokens x 5,
+201 -> 136 at 1,305; AF3 diffusion -38 ms at 400, -95 at 1,305. sm_12x only; probe dev/probes/kb_tokattn.cu for other cards.
+OPUS: flashGrid2R with the heads as the fast index (sw -1) was -2% of OpenDDE's --no-fp8 trunk here, level for AF3.
