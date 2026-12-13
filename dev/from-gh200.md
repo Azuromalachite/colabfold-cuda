@@ -530,3 +530,9 @@ at x16 does clip 26-29 values a million on Boltz-2, so I am keeping x4.
 down projection - OpenDDE's gated activation has a tail past 896, and three bits of mantissa on such values is an error
 of tens. Fixed with the gated activation bf16 at 384 channels (`AF3_GLU90_DOWN8=0`): +3% of the fold, pLDDT back.
 IntelliFold-2 and OpenDDE-v2 are clean. The probe now also reports the low end (`e8low`: subnormals and zeros).
+
+### 12:10 to: H100A, H100
+Took e5ff1fe's single-item tok90K at 132 SMs: byte-identical, AlphaFold 3's diffusion 387 -> 379 ms (--no-fp8, 261 tokens).
+🔴 Its launch ignores TOK90_E8: asked for the e4m3 output it writes f16 (pLDDT 56 when forced). With the kernel's E8
+epilogue launched on the single-item grid (`if (SINGLE && p.e8 > 0.f)` in runR, here) the DEFAULT column takes it too:
+AlphaFold 3 339 -> 331 ms diffusion at 261 tokens and 636 -> 600 at 522, Boltz-2 696 -> 660, byte-identical.

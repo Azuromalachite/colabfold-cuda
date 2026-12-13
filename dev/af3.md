@@ -4320,3 +4320,18 @@ IntelliFold-2 (93.73 / 93.74 at 261, 89.52 / 89.63 at 522, 86.01 / 86.10 at 783,
 ATP bonds over twelve seeds, before / after: OpenDDE 0.0504 / 0.0509 A (pLDDT 94.12 / 94.27), IntelliFold-2 0.0488 / 0.0488.
 **af3 baseline re-recorded**: opendde_v2-6mrr, the bistable case (1.892 <-> 1.731 A, pLDDT 86.86 / 86.85), flipped with the
 planes' new scale.
+
+**tok90K at four blocks an SM, one item a block (the H100A agent's e5ff1fe) - and its e4m3-output launch, this branch's
+(12:10 on 2026-12-13).** e5ff1fe's single-item form puts the output where the queries were (they are in registers by then),
+so four blocks of two stages fit an SM and five samples of 193-384 tokens are one wave; three blocks of three stages
+at 513-576. It was launched for the f16 output only: with the e4m3 output asked for (the default path) the same launch
+wrote f16 into bytes read as e4m3 - forced on here it read 2% "faster" at pLDDT 56. The kernel's own E8 epilogue under
+the single-item grid is the fix. Byte-identical in both columns; `TOK90_MB4=0 / 2`, protocol folds, diffusion / fold ms:
+| | 261 default | 261 --no-fp8 | 522 default | 522 --no-fp8 |
+|---|---|---|---|---|
+| AlphaFold 3 | 339.3 / 684.9 -> 331.1 / 677.3 | 387.1 / 762.8 -> 379.4 / 756.7 | 636.1 / 1,971 -> 600.3 / 1,931 | 728.3 / 2,168 -> 690.1 / 2,131 |
+| Boltz-2 | 383.5 / 980.8 -> 374.8 / 972.9 | 439.0 / 1,197 -> 432.9 / 1,188 | 695.9 / 2,791 -> 660.0 / 2,760 | 809.5 / 3,360 -> 773.5 / 3,322 |
+| Chai-1 (two calls) | 461.4 / 1,133 -> 455.1 / 1,129 | 544.3 / 1,697 -> 539.9 / 1,692 | 853.2 / 3,334 -> 833.1 / 3,315 | 968.3 / 5,018 -> 949.5 / 5,003 |
+OpenBind-0 343.4 / 691.7 -> 332.6 / 680.6 and Protenix-2 353.1 / 1,052 -> 346.2 / 1,044 at 261 tokens; 200 tokens -1.8%; 128
+tokens and OpenDDE (ten rows a step) do not take it. This is the one-wave form my three-block trials of 12-12 and 00:5x
+missed: they kept the output staging and so had two stages for three blocks, where this has two for four.
