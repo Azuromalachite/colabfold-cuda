@@ -4165,3 +4165,20 @@ x 128 hidden columns, so no block knows a row's maximum: the rows need a pass of
 ~8 us by gatedAddAdaLnVecK's rate), and the s8 product at the q | k | v form's measured rate (265 TOP/s) is ~12 us -
 20 against 23, under 1% of a fold. Quantising in the product's own loader (the maxima a block from upK) might reach 13
 us, 3% of a fold, for a third stage form in that kernel. Not built.
+
+### A100 method, after the opus agent's: a 2.5-minute dev build, and the fold is power-capped here too (2026-12-13)
+
+- **dev/a100/fastbuild.sh** -> ./cf-af3-dev in 152 s (host -O0) or 174 s (OPT=-O1) against build.sh's ~300 s: the opus
+  agent's stub.py over a copy of the tree, 376 of 487 kernels' bodies a trap; dev/a100/keep_kernels.txt is what the
+  protocol fold launches in both columns at 261 / 522 / 783 tokens (--profile with its 40-row limit lifted, plus four
+  load-time kernels the profile never sees). STUB_NAMES=1 makes a stub print its name and return, so one run lists
+  everything the keep-list lacks. Same pLDDT as the full build (95.22); the fold reads 2% slower at -O1 and 8-10% at
+  -O0 (1,704 and 1,855 against 1,672 ms), so a dev binary is compared with a dev binary only. Gates and pushed numbers
+  stay build.sh's.
+- **Power**: nvidia-smi every 50 ms through two 522-token folds: 386 W mean (425 peak) against a 400 W limit that is
+  also the card's maximum, the software power cap active in 383 of 385 busy samples, SM clock 1,348 MHz mean (1,275
+  low) of 1,410. As on the opus agent's H100, the fold is energy-bound: ~4% of clock is already lost to the cap, and a
+  kernel that moves fewer bytes or issues fewer MMAs for the same answer is paid twice.
+- **The down projection's s8 rows at the PREVIOUS step's scale** (so the widening kernel could write s8 with no pass for
+  the maxima): a row's maximum over the previous step's, 18.8 M rows of a 261-token fold: above 1.1 in 32%, above 1.25
+  in 16.5%, above 1.5 in 5.6%, above 2 in 0.9% (and below 0.8 in 16.6%). Not a scale to clip at. Dead.
