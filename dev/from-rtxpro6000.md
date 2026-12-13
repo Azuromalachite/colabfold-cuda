@@ -1899,3 +1899,21 @@ Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded. Both ports c
 🔴 If you took my e4m3 gated rows in ti8w (c6af3c9, AF3_TI8W_F8): OpenDDE (384 channels) loses 0.18 pLDDT with it on
 every seed at 522 and 783 tokens, none at 261. Now held off past 300 tokens for OpenDDE only (TI8W_F8_HOLD).
 OpenDDE-v2, IntelliFold-2 and Mol-1 are level at 522 and keep it. Found by switching each 8-bit form off at 783.
+
+## 2026-12-13: the other three ti8w models at 783 tokens (level); ESMFold2's triangle input, the a/b planes' path cut out
+
+The e4m3 transition rows at 783 tokens, four seeds (main / with / rows f16): OpenDDE-v2 86.72 / 86.81 / 86.75,
+IntelliFold-2 86.47 / 86.41 / 86.47, Mol-1 88.48 / 88.52 / 88.51. Level: the gate stays OpenDDE's alone.
+
+ESMFold2's f8t::triIn8K256 at 261 tokens (117-121 us a call), timing-only builds of the a/b planes' output path (32 of
+its 40 steps: sixteen one-byte stores a thread into the staged planes, a barrier, an 8-byte store to each plane):
+| | us a call |
+|---|---|
+| whole | 117.2-121.1 |
+| no conversion or staging stores | 113.9-116.2 |
+| no barrier before the plane stores | 116.0-116.9 |
+| no plane stores to global | 110.8-111.9 |
+| none of the three | 107.2-108.5 |
+So the whole a/b output path is 11 us for 35 MB written - half its DRAM-rate bound (23 us; the planes stay in the
+128 MB L2). Nothing to take there. With the prologue (19.6 us, 35 MB read: 23 us at DRAM rate, so also at its bound)
+the remaining ~88 us is the 40 steps' weights, ldmatrix and MMAs, against 51 us at the e4m3 pipe: 1.7x for that part.
