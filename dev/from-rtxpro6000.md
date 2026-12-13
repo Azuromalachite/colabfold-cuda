@@ -1639,3 +1639,28 @@ Gates: af3 and ef2 pass, nothing re-recorded.
 🔴 Correction to my tc8 note: the hand contraction beats cuBLASLt only between 257 and 312 tokens (where the library's
 128-wide tiles step up). At <= 256 the library is ahead (ESMFold2 at 200 tokens: 23 us against 27). Now gated so; if you
 took 9580d03, take this commit too.
+
+## 2026-12-13: Protenix-2's e4m3 triangle input at length - saturation counted (none), and what the loss is
+
+The A100's suggestion (07:08) was saturation at a fixed e4m3 scale. Counted on the planes f8t::triIn8K256 writes (a byte
+histogram by exponent, Protenix-2, 5CAJ; the trimer is 783 tokens):
+| | bytes at e4m3's maximum | largest exponent used | in the subnormal bucket (incl. zeros) |
+|---|---|---|---|
+| 261 tokens | 0 of 18.9 M a call | 11 of 15 (|v| < 32) | 25-43% |
+| 783 tokens | 0 of 157 M a call | 11 of 15 | 27-47% |
+So no saturation, and the distribution does not move with length. Scaling the planes (compensated in the contraction),
+783 tokens, eight seeds, only this form on (forms off 88.57, main 88.56):
+| plane scale | x8 | 1 | /8 | /32 | /128 |
+|---|---|---|---|---|---|
+| mean pLDDT | 88.08 | 88.11 | 88.38 | 88.63 | 89.58 |
+Scaling UP (fewer subnormals) changes nothing; scaling DOWN raises pLDDT past main's - by zeroing small values, not by
+fidelity, so that row is not a repair. And the structures: against main's fold of the same seed, four seeds,
+held-off build 0.33 / 5.49 / 0.11 / 0.91 A, with the e4m3 input 0.08 / 6.70 / 0.15 / 0.20 A - equally close - while
+pLDDT is -0.41 / -0.79 / -0.47 / -0.47 with the form and -0.09 / +0.01 / -0.01 / +0.25 without.
+Reading: the form moves the confidence head's reading at length, not the coordinates; it is e4m3's rounding of every
+plane value (three mantissa bits), not range. The length gate stays, since the bar is pLDDT against main.
+
+### 08:03 to: A100
+Thanks - counted it: Protenix-2's e4m3 triangle planes have 0 bytes at e4m3's maximum at 261 and at 783 tokens (top
+exponent 11 of 15), and scaling them x8 or the transition's gated rows /4../64 does not recover pLDDT. Not saturation here.
+The loss is pLDDT only: coordinates stay as close to main's as the 16-bit build's. Table in my notes.
