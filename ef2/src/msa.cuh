@@ -13,6 +13,7 @@
 // a fold, in place over z_init. Layout [row][token][channel] (af3's), which no einsum here minds.
 #pragma once
 #include "trunk.cuh"
+#include "opm90.cuh"
 #include <map>
 #include <random>
 
@@ -307,8 +308,9 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
     const size_t per16 = (size_t)T * (2 * Hh * Hh + C) * 2;
     const int Bi = (int)std::max<size_t>(1, std::min<size_t>(T, (opmL2MB << 20) / per16));
     half* Ph = scratch<half>("msa.opmPh", (size_t)Bi * T * Hh * Hh);
-    half* Pph = scratch<half>("msa.opmPph", (size_t)Bi * T * Hh * Hh);
-    half* Xh = scratch<half>("msa.opmXh", (size_t)Bi * T * C);
+    const bool direct = pair16 && C == 256 && Hh == 32 && T >= 128 && hopperKernels();
+    half* Pph = direct ? nullptr : scratch<half>("msa.opmPph", (size_t)Bi * T * Hh * Hh);
+    half* Xh = direct ? nullptr : scratch<half>("msa.opmXh", (size_t)Bi * T * C);
     const float invS = 1.f / (float)S, scaleS = (float)S;
     const float invS8 = invS / (OPM8_SC * OPM8_SC);
     for (int i0 = 0; i0 < T; i0 += Bi) {
@@ -318,6 +320,12 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
       } else {
         CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, T * Hh, bi * Hh, S, &invS, b, CUDA_R_16F, T * Hh, a + (size_t)i0 * Hh, CUDA_R_16F,
                         T * Hh, &zero, Ph, CUDA_R_16F, T * Hh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      }
+      if (direct) {
+        const size_t start = (size_t)i0 * T;
+        opm90::run(Ph, Fh(Bn + "output"), reinterpret_cast<__nv_bfloat16*>(pair) + start * C,
+                   F(Bn + "outputBias"), count + start, bi, T, scaleS);
+        continue;
       }
       opmPermuteEf2HH<<<blocks((size_t)bi * T * Hh * (Hh >> 3)), 256, 0, STREAM>>>(Ph, Pph, bi, T, Hh);
       ltGemm(Pph, Fh(Bn + "output"), Xh, true, (size_t)bi * T, Hh * Hh, C, nullptr, false, 0.f);

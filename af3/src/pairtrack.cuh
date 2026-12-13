@@ -1133,6 +1133,30 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
   releaseScratch({ "trib." });
   if (mg::splitting(pair)) mg::exchange(!outgoing, n, C, PAIR16 ? 2 : 4, np, 8);
 }
+inline int trianglePlaneSize(int n) {
+  int np8 = (n + 15) / 16 * 16;
+  {
+    static const bool lp32 = !(getenv("AF3_LP32") && !atoi(getenv("AF3_LP32")));
+    static const int faster32[] = { 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008 };
+    if (lp32 && fp8TriHopper())
+      for (int v : faster32) if (v == np8) { np8 += 16; break; }
+  }
+  return np8;
+}
+
+// For the first update of a parallel block, read the residual from the input
+// but store the result in a different buffer. Later updates add in place there.
+inline void triangle256(float* pair, const float* mask, int n, int np8, const std::string& pre, bool outgoing,
+                        __nv_bfloat16* pb, float* residual, float* output = nullptr) {
+  constexpr int C = tri90::CZ;
+  const size_t cs8 = (size_t)np8 * np8;
+  uint8_t* ab8 = scratch<uint8_t>("tri.ab90f8", 2 * cs8 * C);
+  tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", ab8, nullptr, n, np8, !outgoing, true);
+  if (outgoing) triContractTN(np8, cs8, C, 1.f, ab8, ab8 + cs8 * C, pb, true);
+  else triContractTN(np8, cs8, C, 1.f, ab8 + cs8 * C, ab8, pb, true);
+  tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output);
+}
+
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
               bool divideByLength) {
@@ -1228,13 +1252,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       // (...a Hopper card: to the next 32 at the padded sizes where cuBLASLt's FP8 contraction is 7%+ faster there than on the
       // odd 16 below - ef2/src/trunk.cuh's table, the same sizes at 128 planes as at 256 (us a call, 128: 272 20 / 288 18, 304
       // 25 / 320 21, 528 81 / 544 65, 688 151 / 704 105). AF3_LP32=0 for 16)
-      int np8 = (n + 15) / 16 * 16;
-      {
-        static const bool lp32 = !(getenv("AF3_LP32") && !atoi(getenv("AF3_LP32")));
-        static const int faster32[] = { 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008 };
-        if (lp32 && fp8TriHopper())
-          for (int v : faster32) if (v == np8) { np8 += 16; break; }
-      }
+      const int np8 = trianglePlaneSize(n);
       const size_t cs8 = (size_t)np8 * np8;
       if (f8) {
         using F8 = __nv_fp8_e4m3;
@@ -1245,11 +1263,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         // with its alignment, the old kernels against these: Protenix-2 pLDDT 94.90 / 94.89 and 0.04 A apart, Chai-1 93.76 / 93.77
         // and 0.04 A)
         if (C == tri90::CZ && PAIR16 && fp8TriHopper() && tri90::use(n)) {      // (chai-1's parallel update: the residual into(pair))
-          uint8_t* ab8 = scratch<uint8_t>("tri.ab90f8", 2 * cs8 * C);
-          tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", ab8, nullptr, n, np8, !outgoing, true);
-          if (outgoing) triContractTN(np8, cs8, C, 1.f, ab8, ab8 + cs8 * C, pb, true);
-          else triContractTN(np8, cs8, C, 1.f, ab8 + cs8 * C, ab8, pb, true);
-          tri90::triOutGated(pb, pair, n, np8, pre + ".", into(pair));
+          triangle256(pair, mask, n, np8, pre, outgoing, pb, into(pair));
           return;
         }
         F8* a8 = scratch<F8>("tri.a8", cs8 * C); F8* b8 = scratch<F8>("tri.b8", cs8 * C);

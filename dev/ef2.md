@@ -1265,3 +1265,8 @@ single-shot m64n128k32 W1 (4afa459) and H100A's short right-edge forms (033d2ca,
 opened by a switch for the A/B). 21 passes, 5CAJ, edges off / on / off / on, trunk: ef2.1 594.3 / 596.3 / 595.8 / 596.7 ms
 (590.4 before any of the four), ESMFold2-Fast at 261 216.7 / 214.8 / 216.2 / 215.1 (215.6 before), at 512 679.4 (678.3
 before); outputs identical throughout. Level on this card: 132 SMs leave no wave to remove at these lengths.
+
+**The H100A agent's fused outer-product permutation, projection and residual (a443e13) on a GH200 (01:54 on 2026-12-13).**
+ESMFold2.1, 5CAJ + alignment, 21 passes, with FAST_ACCUM already in: trunk 583-588 -> 577.0 ms at 261 residues (MSA encoder
+6.8 -> 6.5), 4,525 -> 4,453 at 783. pLDDT unchanged; ef2 gate unmoved. Its 9c9ac0c (the wider fused triangle output) did
+not apply over this branch's pair90.cuh, which lacks the edge forms measured level here; left out.

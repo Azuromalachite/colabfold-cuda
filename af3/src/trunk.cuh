@@ -2572,18 +2572,8 @@ inline void singleTrackJoin() {
   ST_PENDING = false;
 }
 template <class T>
-void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
-                       int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr) {
-  if (M.flag("trunk.dialect.parallelPairformer")) {
-    // the single track reads the pair ENTERING the block: kept in par.base by the pair updates
-    parallelPairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, { PairUpdate::TriOut, PairUpdate::TriIn,
-      PairUpdate::GridRow, PairUpdate::GridCol, PairUpdate::Transition });
-    // (par.base at the size parallelPairUpdates made it - the pair's own width - or it is reallocated, and lost)
-    singleTrack<T>(single, scratch<float>("par.base", ((size_t)n * n * C * (PAIR16 ? 2 : 4) + 3) / 4), seqMask, n, C, Cs, B,
-                   extraBias); stage("single");
-    return;
-  }
-  pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortPair((size_t)n * n, C));
+void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n, int C, int Cs,
+                         const std::string& B, const float* extraBias) {
   // (on a Hopper card only inside a CAPTURED pass: a kernel launched eagerly on the second stream - any kernel, one is enough -
   // makes every later graph-replayed diffusion step of the fold 83 us longer there (AlphaFold 3 at 256 tokens: 198 -> 214.5 ms),
   // while the same launches recorded into a graph do not. The eager pass makes the stream and its handle and runs unforked)
@@ -2615,6 +2605,21 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
     return;
   }
   singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias); stage("single");
+}
+template <class T>
+void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
+                       int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr) {
+  if (M.flag("trunk.dialect.parallelPairformer")) {
+    // the single track reads the pair ENTERING the block: kept in par.base by the pair updates
+    parallelPairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, { PairUpdate::TriOut, PairUpdate::TriIn,
+      PairUpdate::GridRow, PairUpdate::GridCol, PairUpdate::Transition });
+    // (par.base at the size parallelPairUpdates made it - the pair's own width - or it is reallocated, and lost)
+    singleTrack<T>(single, scratch<float>("par.base", ((size_t)n * n * C * (PAIR16 ? 2 : 4) + 3) / 4), seqMask, n, C, Cs, B,
+                   extraBias); stage("single");
+    return;
+  }
+  pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortPair((size_t)n * n, C));
+  scheduleSingleTrack<T>(pair, single, seqMask, n, C, Cs, B, extraBias);
 }
 template <class T>
 void pairformerBlock(Trunk& t, int k) {
@@ -2969,7 +2974,36 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   // diffusion 17 ms a fold there. Whole folds on a GH200, off / on: AlphaFold 3 337.6 / 335.7 ms at 261 tokens, 640.7 / 639.4 at
   // 512; Boltz-2 401.7 / 398.0 and 783.8 / 782.2; nothing below 200 tokens, where the pass is not captured)
   ST_FORK = !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12 || hopperKernels()));
-  for (int k = 0; k < blocks_; ++k) pairformerBlock<T>(t, k);
+  int k = 0;
+  if constexpr (std::is_same_v<T, half>) {
+    // Chai-1 reads the block input five times. Preserve it until singleTrack
+    // finishes and accumulate into the other buffer. An even number of blocks
+    // puts the result back in t.pair without any full-pair copies.
+    if (blocks_ >= 2 && M.flag("trunk.dialect.parallelPairformer") && !sharded(t) && PAIR16 &&
+        t.C == tri90::CZ && !TIGHT_STACK && !shortPair(pairs, t.C) && t.n >= FUSED_WIDE_MIN_TOKENS &&
+        fp8TriHopper() && tri90::use(t.n) && fitsSmem(wideTriFitsSmem(t.C))) {
+      float* src = t.pair;
+      float* dst = scratch<float>("par.base", pairs * t.C / 2);
+      const int np = trianglePlaneSize(t.n);
+      for (; k < (blocks_ & ~1); ++k) {
+        const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
+        // The input is ready now. Only the single track's pair logits read
+        // it, so the rest of the track can run alongside this block.
+        scheduleSingleTrack<T>(src, t.single, t.seqMask, t.n, t.C, t.Cs, B, nullptr);
+        auto* prod = scratch<__nv_bfloat16>("tri.pbf", (size_t)np * np * t.C);
+        triangle256(src, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing", true, prod, src, dst);
+        RESIDUAL_INTO = dst;
+        for (auto u : {PairUpdate::TriIn, PairUpdate::GridRow, PairUpdate::GridCol, PairUpdate::Transition}) {
+          RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;
+          runPairUpdate<T>(u, src, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
+        }
+        RESIDUAL_INTO = nullptr;
+        std::swap(src, dst);
+      }
+      singleTrackJoin();
+    }
+  }
+  for (; k < blocks_; ++k) pairformerBlock<T>(t, k);
   ST_FORK = false; singleTrackJoin();
   PAIR16 = false;
   memReport("  trunk: pairformer");

@@ -398,3 +398,8 @@ What bounds the Hopper pair attention at length (dev/af3.md, 01:24; dev/probes/s
 operations' time on a GH200, yet the exponentials are only 18% of flash90K at 1,044 tokens, the value product 19%, bias
 delivery 10%, the score product 6%. An arithmetic exponential, the maximum by the tensor pipe and two tiles a commit all
 measured slower. No single bound is left in it.
+
+### 01:54 to: H100A
+Took 1c27657 (Chai-1's trunk 755 -> 728 ms under the two-call protocol here) and a443e13 (ef2.1's 21-pass trunk 583-588
+-> 577 ms; 4,525 -> 4,453 at 783). 8ddfc9f and 9c9ac0c conflict with my tinw90.cuh / pair90.cuh (I left your edge forms
+out as level at 132 SMs) - not taken yet.

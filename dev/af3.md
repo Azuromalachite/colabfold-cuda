@@ -3950,3 +3950,8 @@ their bands - protenix2-6mrr 1.53 -> 0.655 A (its known two basins), openbind0-6
 opendde_v2-6mrr 1.852 -> 1.913 (the case that flips on any rounding change), af3-kitchen-sink pLDDT 83.24 -> 84.46 (ligand
 0.048 -> 0.044), af3-glycan pLDDT 46.35 -> 47.09 and af2's 5caj-seq pLDDT 30.86 -> 31.44 (two poorly predicted cases).
 None is worse in a way the ligand audits or pLDDT see. ef2 gate unmoved.
+
+**The H100A agent's alternating pair buffers and single-track overlap for Chai-1 (1c27657) on a GH200 (01:54).** Chai-1 as
+the other group runs it (11 passes, two calls a step, 5 samples), 5CAJ + alignment: trunk 754.7 -> 727-730 ms, fold 1,248
+-> 1,224 (FAST_ACCUM is ~4 ms of that); at 522 tokens 3,804 (the 22:50 scorecard) -> 3,586. af3 gate unmoved. Its 8ddfc9f
+(512-channel triangle outputs paired through shared memory) conflicts with this branch's tinw90.cuh and is not taken yet.
