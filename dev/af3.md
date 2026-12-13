@@ -4182,3 +4182,37 @@ us, 3% of a fold, for a third stage form in that kernel. Not built.
 - **The down projection's s8 rows at the PREVIOUS step's scale** (so the widening kernel could write s8 with no pass for
   the maxima): a row's maximum over the previous step's, 18.8 M rows of a 261-token fold: above 1.1 in 32%, above 1.25
   in 16.5%, above 1.5 in 5.6%, above 2 in 0.9% (and below 0.8 in 16.6%). Not a scale to clip at. Dead.
+
+### The pair attention a term at a time at 261 tokens: its arithmetic is 4% of it (A100, 2026-12-13, nothing taken)
+
+flashGrid2R<32, 2, 48, 2, 2> (166 ms of a 261-token fold, its largest kernel) in the standalone harness, one term
+removed at a time (dev/probes/a100-pair-attention-term-ablation.patch over flash.cuh; us a call at 261 / 522 / 783):
+
+| arm | 261 | 522 | 783 |
+|---|---|---|---|
+| the kernel | 148 | 704 | 2,100 |
+| no Q K MMAs | 146 | 684 | 2,017 |
+| no exponentials | 154 | 705 | 2,043 |
+| no row-sum MMA | 148 | 707 | 2,113 |
+| no P V MMAs | 162 | 762 | 2,218 |
+| no row maxima | 147 | 689 | 2,053 |
+| all five of those | 142 | 601 | 1,688 |
+| the query's global loads a constant | 134 | 684 | 2,088 |
+| the gate's global loads a constant | 140 | 688 | 2,096 |
+| no output stores | 143 | 698 | 2,099 |
+| query + gate + output | 123 | 645 | 2,012 |
+| no barrier, wait or copies after the first key tile | 119 | 555 | 1,646 |
+| everything above | 75 | 333 | 953 |
+
+At 261 tokens the products, exponentials and maxima together are 4% of the kernel (20% at 783); the block's fixed
+work is the rest - its 4-byte query and gate loads from global memory 9% and 5%, the tile turn (barrier, wait, the next
+tile's copies) 19%, and half the time left with everything removed (2,620 blocks of 128 threads, six key tiles each).
+Two exact rewrites of the fixed part, both SLOWER, because the kernel sits at 128 registers a thread for four blocks an
+SM and already spills 16 bytes:
+- the gate rows staged into the idle stage under the last tile (GATE_SM, as the 8-wide form has it): 164 / 803 / 2,379
+  (40 bytes spilled);
+- the query rows through stage 1 with the first key tile, read behind the first barrier: 152 / 744 / 2,211 (24 bytes);
+  both: 160 / 788 / 2,361.
+- queries stored pre-scaled by the projection (loaded as stored, no conversion): 145 / 713 / 2,153 (44 bytes spilled).
+A wider key tile (64) does not fit four blocks an SM. The kernel's remaining cost at this length is its block count
+and tile turns, and every form with fewer of either was measured on 2026-12-12 (one block a row, wider blocks).

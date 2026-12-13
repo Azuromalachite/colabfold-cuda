@@ -1,0 +1,173 @@
+--- /home/ubuntu/cfc-a100/af3/src/flash.cuh	2026-12-13 14:59:42.917755369 +0000
++++ af3/src/flash.cuh	2026-12-13 19:39:56.425349550 +0000
+@@ -1129,7 +1129,29 @@
+   // (only where it measured faster: the 8-wide heads (the extra stack, 68 -> 63 ms of a 261-residue fold) and the
+   // bias-free column attention (294 -> 290 at 600); the 64-key 32-wide forms already sit at the register cap and
+   // spilled more with the copy loop - the MSA row attention 366 -> 396 ms at 600)
++#ifdef N_GS
++  constexpr bool GATE_SM = !ONE && G_OFF + (size_t)RR * BQ * D * 2 <= STAGE && D % 8 == 0 && (D <= 16 || NB || (A16 && D == 32 && BK == 48 && MT == 2 && WARPS * RR == 4));
++#else
+   constexpr bool GATE_SM = !ONE && G_OFF + (size_t)RR * BQ * D * 2 <= STAGE && D % 8 == 0 && (D <= 16 || NB);
++#endif
++#ifdef N_QS
++  constexpr bool Q_SM = !ONE && D == 32 && (size_t)RR * BQ * D * 2 <= STAGE;
++#else
++  constexpr bool Q_SM = false;
++#endif
++  // (Q_SM: the block's query rows through stage 1 with the first key tile - read into the A fragments behind the first
++  // barrier, and a second barrier before the next tile's copies take the stage)
++  if constexpr (Q_SM) {
++    half* Qs = (half*)(smem + STAGE) + (size_t)rg * BQ * D;
++    constexpr int CH = BQ * (D / 8);
++#pragma unroll
++    for (int k = 0; k < (CH + NTR - 1) / NTR; ++k) {
++      const int u = k * NTR + tr;
++      if (CH % NTR != 0 && u >= CH) break;
++      const int qi = u / (D / 8), c = (u % (D / 8)) * 8, i = q0 + qi;
++      cpAsync16(Qs + qi * D + c, i < n ? base + (size_t)i * posStride + c : base, i < n);
++    }
++  }
+   auto issueGate = [&](int s) {
+     half* G = (half*)(smem + (size_t)s * STAGE + G_OFF) + (size_t)rg * BQ * D;
+     constexpr int CH = BQ * (D / 8);
+@@ -1184,7 +1206,15 @@
+   };
+   auto q2 = [&](int i, int e) -> uint32_t {
+     if (i >= n) return 0u;
++#ifdef N_PRE
++    return *reinterpret_cast<const uint32_t*>(base + (size_t)i * posStride + e);
++#endif
++#ifdef A_Q
++    half2 v = __floats2half2_rn((float)(i & 7) * 0.1f, (float)(e & 7) * 0.1f);
++#else
+     half2 v = *reinterpret_cast<const half2*>(base + (size_t)i * posStride + e);
++#endif
++    if constexpr (Q_SM) v = *reinterpret_cast<const half2*>((const half*)(smem + STAGE) + (size_t)rg * BQ * D + (size_t)(i - q0) * D + e);
+     float2 f = __half22float2(v);
+     if (qBias) { f.x += qBias[h * D + e]; f.y += qBias[h * D + e + 1]; }
+     return pack2(f.x * scale * LOG2E, f.y * scale * LOG2E);
+@@ -1194,6 +1224,7 @@
+   // D 8: one m16n8k8 A fragment a tile (rows g and g + 8, k 2 tig and one more) in qa[mt][0][0..1]
+   static_assert(D != 8 || BK % 32 == 0, "an 8-wide head's K and V are read four key tiles an ldmatrix");
+   uint32_t qa[MT][(D + 15) / 16][4];
++  auto buildQ = [&]() {
+   if constexpr (D == 8) {
+ #pragma unroll
+     for (int mt = 0; mt < MT; ++mt) { qa[mt][0][0] = q2(ib(mt), tig * 2); qa[mt][0][1] = q2(ib(mt) + 8, tig * 2); }
+@@ -1208,6 +1239,8 @@
+       }
+     }
+   }
++  };
++  if constexpr (!Q_SM) buildQ();
+   constexpr bool ACC16 = A16 && D == 32 && !ONE;
+   using OA = std::conditional_t<ACC16, uint32_t, float>;
+   OA o[MT][D / 8][ACC16 ? 2 : 4] = {};
+@@ -1217,15 +1250,24 @@
+   int tiles = (n + BK - 1) / BK;
+   if constexpr (ONE) { loadR(0); storeR(); }
+   for (int tile = 0; tile < tiles; ++tile) {
++#ifdef A_SYNC
++    int st = 0;
++#else
+     int st = ONE ? 0 : tile & 1;
++#endif
+     if constexpr (ONE) {
+       if (tile + 1 < tiles) loadR((tile + 1) * BK);
+       __syncthreads();
+     } else {
++#ifdef A_SYNC
++      if (tile == 0) { cpWait<0>(); __syncthreads(); }
++#else
+       cpWait<0>();
+       __syncthreads();
++      if constexpr (Q_SM) { if (tile == 0) { buildQ(); __syncthreads(); } }
+       if (tile + 1 < tiles) issue((tile + 1) * BK, st ^ 1);
+       else if constexpr (GATE_SM) issueGate(st ^ 1);
++#endif
+     }
+     // a warp whose query rows all lie past n (the last query tile's padding: at 261 tokens one warp-tile in ten) takes
+     // the loads and the barriers and nothing else - warp-uniform, so a live warp's arithmetic is the same
+@@ -1284,8 +1326,12 @@
+         if (nt + 1 < BK / 8) ldsm4(kb[cur ^ 1], K + fa2Kv<D>((nt + 1) * 8 + (lane & 7), (lane >> 3) * 8));
+ #pragma unroll
+         for (int mt = 0; mt < MT; ++mt) {
++#ifndef A_QK
+           mma16816h(sh[mt][nt], qa[mt][0], kb[cur][0], kb[cur][1]);
+           mma16816h(sh[mt][nt], qa[mt][1], kb[cur][2], kb[cur][3]);
++#else
++          sh[mt][nt][0] ^= (qa[mt][0][0] ^ kb[cur][0]) & 0x00010001u; sh[mt][nt][1] ^= (qa[mt][1][1] ^ kb[cur][2]) & 0x00010001u;
++#endif
+         }
+       }
+     } else if constexpr (D == 16) {
+@@ -1351,7 +1397,11 @@
+       __half2 x0 = asH2(sh[mt][0][0]), x1 = asH2(sh[mt][0][1]);
+ #pragma unroll
+       for (int nt = 1; nt < BK / 8; ++nt) { x0 = __hmax2(x0, asH2(sh[mt][nt][0])); x1 = __hmax2(x1, asH2(sh[mt][nt][1])); }
++#ifndef A_MAX
+       t0_[mt] = fmaxf(__low2float(x0), __high2float(x0)); t1_[mt] = fmaxf(__low2float(x1), __high2float(x1));
++#else
++      t0_[mt] = 0.f; t1_[mt] = 0.f;
++#endif
+     }
+     bool full = true;
+     if constexpr (SPEC) {
+@@ -1404,11 +1454,20 @@
+         // the exponent; relRMS 3.5-4.0e-4 from the f32 reference against 3.3e-4 - was measured 1-14% SLOWER at 1,000
+         // and 4,000 tokens: the MUFU is busy as often as the tensor pipe, but neither binds, and the cubic's nine
+         // instructions a pair cost more issue than the MUFU's waits)
++#ifndef A_EXP
+         pa[mt][0] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t][0]), hn[mt][0])));
+         pa[mt][1] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t][1]), hn[mt][1])));
+         pa[mt][2] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t + 1][0]), hn[mt][0])));
+         pa[mt][3] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t + 1][1]), hn[mt][1])));
++#else
++        pa[mt][0] = asU32(__hsub2(asH2(sh[mt][2 * t][0]), hn[mt][0])); pa[mt][1] = asU32(__hsub2(asH2(sh[mt][2 * t][1]), hn[mt][1]));
++        pa[mt][2] = asU32(__hsub2(asH2(sh[mt][2 * t + 1][0]), hn[mt][0])); pa[mt][3] = asU32(__hsub2(asH2(sh[mt][2 * t + 1][1]), hn[mt][1]));
++#endif
++#ifndef A_LS
+         mma16816_lsum(lsum0[mt], lsum2[mt], pa[mt], ONES_H2, ONES_H2);
++#else
++        lsum0[mt] += (float)(pa[mt][0] & 1u); lsum2[mt] += (float)(pa[mt][3] & 1u);
++#endif
+       }
+       if constexpr (D == 8) {
+         if (t % 2 == 0) ldsm4t(v8, V + fa2Kv<D>((t + (lane >> 4)) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), 0));
+@@ -1422,6 +1481,9 @@
+         else if (t + 1 < BK / 16) ldsm4t(vb[cur ^ 1], V + fa2Kv<D>((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
+ #pragma unroll
+         for (int mt = 0; mt < MT; ++mt) {
++#ifdef A_PV
++          if constexpr (ACC16) { o[mt][et][0] ^= (pa[mt][0] ^ vb[cur][0]) & 0x00010001u; o[mt][et + 1][1] ^= (pa[mt][3] ^ vb[cur][2]) & 0x00010001u; } else
++#endif
+           if constexpr (ACC16) { mma16816h(o[mt][et], pa[mt], vb[cur][0], vb[cur][1]); mma16816h(o[mt][et + 1], pa[mt], vb[cur][2], vb[cur][3]); }
+           else { mma16816(o[mt][et], pa[mt], vb[cur][0], vb[cur][1]); mma16816(o[mt][et + 1], pa[mt], vb[cur][2], vb[cur][3]); }
+         }
+@@ -1451,8 +1513,12 @@
+ #pragma unroll
+       for (int et = 0; et < D / 8; ++et) {
+         int e = et * 8 + tig * 2;
++#ifdef A_G
++        ga[mt][et] = __floats2half2_rn((float)(i0 & 7) * 0.1f, (float)(e & 7) * 0.1f); gb[mt][et] = ga[mt][et];
++#else
+         ga[mt][et] = i0 < n ? *reinterpret_cast<const half2*>(base + (size_t)i0 * posStride + 3 * Wd + e) : half2{};
+         gb[mt][et] = i1 < n ? *reinterpret_cast<const half2*>(base + (size_t)i1 * posStride + 3 * Wd + e) : half2{};
++#endif
+       }
+     }
+   }
+@@ -1492,7 +1558,12 @@
+     for (int r0 = 0; r0 < 16 * MT; r0 += ROWS_AT) {
+       int r = r0 + lane / PER, c = (lane % PER) * 8;
+       int i = q0 + warp * 16 * MT + r;
+-      if (live && i < n) *reinterpret_cast<uint4*>(out + rl * outRowStride + (size_t)i * outPosStride + h * D + c) = *reinterpret_cast<const uint4*>(Ys + r * (D + 8) + c);
++#ifdef A_OUT
++      if (live && i < n && h == 0 && rl == 0 && i == 0)
++#else
++      if (live && i < n)
++#endif
++        *reinterpret_cast<uint4*>(out + rl * outRowStride + (size_t)i * outPosStride + h * D + c) = *reinterpret_cast<const uint4*>(Ys + r * (D + 8) + c);
+     }
+   }
+ }
