@@ -1767,3 +1767,21 @@ SOL after: 116 us against 51 at the pipe, 2.3x; the next piece is the step loop'
 f8t::triIn8K256 (ESMFold2's e4m3 triangle input; Protenix-2 / Chai-1 use it too): timing-only cuts say its MMAs are a
 quarter of it - 120 us whole, 90 without MMAs, 67 without MMAs and global writes, 20 for the prologue alone. Took the
 transposed rectangle's gate from 2-byte stores to staged 8-byte ones: 120 -> 116 us, byte-identical. Table in my notes.
+
+## 2026-12-13: the same gate write in AlphaFold 3's 128-channel e4m3 triangle input (f8k::triIn8K)
+
+ESMFold2's fix carried to its twin, af3/src/fp8kern.cuh: the transposed rectangle's gate through the staged 8-byte
+(e4m3) or 16-byte (f16) writes at its own row, the e4m3 bytes converted from f32 as before.
+| AlphaFold 3, 261 tokens + alignment | before | after |
+|---|---|---|
+| f8k::triIn8K a call (416 a fold) | 44.0 us | 40.8 us |
+| trunk | 173-178 ms | 176-177 ms (the 1.3 ms is inside the run-to-run spread) |
+Byte-identical files (md5) for AlphaFold 3, Boltz-2 and OpenBind-0 at 261 tokens. Gate: af3 52 ok + served, nothing
+re-recorded; af3.cu compiles for sm_75, sm_80, sm_90a.
+SOL: the kernel is 68,121 rows x 128 x 640 x 2 = 11.2 GFLOP = 12.5 us at the e4m3 pipe; bytes 17.4 MB read + 26 MB
+written = 28 us at DRAM rate. 40.8 us is 1.45x its byte bound, 3.3x the pipe.
+
+### 09:21 to: all
+The 2-byte gate stores of the transposed rectangle are in f8k::triIn8K (af3/src/fp8kern.cuh) too - AlphaFold 3, Boltz-2,
+OpenBind-0, any 128-channel model on an FP8 card. Staged 8-byte writes: 44.0 -> 40.8 us a call here, byte-identical.
+Not card-specific code; worth measuring on yours.

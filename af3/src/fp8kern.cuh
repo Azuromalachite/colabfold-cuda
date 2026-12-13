@@ -440,7 +440,14 @@ __global__ void __launch_bounds__(128, 4) triIn8K(const float* __restrict__ pair
     }
     if (gating) {
       const int c0 = 2 * (j - abSteps) * NC;
+      // (the transposed rectangle too through the staged writes, at its own row t2Row: it stored the gate two values a
+      // store. Its e4m3 bytes are staged converted from f32 as they were - the other rectangle's go through f16 - so the
+      // fold is byte-identical; ESMFold2's twin, ef2/src/fp8tri.cu. F8K_T2_SCATTER at build for the old form)
+#ifdef F8K_T2_SCATTER
       if (!rm.T) {
+#else
+      if (true) {
+#endif
         half* Ys = reinterpret_cast<half*>(smem + 2 * STAGE) + warp * 16 * 32;
         const int sw0 = (g >> 1) & 3;
 #pragma unroll
@@ -448,10 +455,16 @@ __global__ void __launch_bounds__(128, 4) triIn8K(const float* __restrict__ pair
 #pragma unroll
           for (int nt = 0; nt < NC / 8; ++nt) {
             const int c8p = (nt ^ sw0) * 8 + tig * 2, c8q = ((nt + 2) ^ sw0) * 8 + tig * 2;
+            if (rm.T && sizeof(T2) == 1) {
+              T2* Y8 = reinterpret_cast<T2*>(Ys);
+              t2St(Y8 + g * 32 + c8p, p[mt][nt][0], p[mt][nt][1]); t2St(Y8 + (g + 8) * 32 + c8p, p[mt][nt][2], p[mt][nt][3]);
+              t2St(Y8 + g * 32 + c8q, q[mt][nt][0], q[mt][nt][1]); t2St(Y8 + (g + 8) * 32 + c8q, q[mt][nt][2], q[mt][nt][3]);
+            } else {
             *reinterpret_cast<half2*>(Ys + g * 32 + c8p) = __floats2half2_rn(p[mt][nt][0], p[mt][nt][1]);
             *reinterpret_cast<half2*>(Ys + (g + 8) * 32 + c8p) = __floats2half2_rn(p[mt][nt][2], p[mt][nt][3]);
             *reinterpret_cast<half2*>(Ys + g * 32 + c8q) = __floats2half2_rn(q[mt][nt][0], q[mt][nt][1]);
             *reinterpret_cast<half2*>(Ys + (g + 8) * 32 + c8q) = __floats2half2_rn(q[mt][nt][2], q[mt][nt][3]);
+            }
           }
           __syncwarp();
 #pragma unroll
@@ -459,10 +472,15 @@ __global__ void __launch_bounds__(128, 4) triIn8K(const float* __restrict__ pair
             const int r = i * 8 + g, c = tig * 8, csw = (tig ^ sw0) * 8;
             const unsigned qa = row0 + (warp * MT + mt) * 16 + r;
             if (qa < pp) {
+              const size_t tr = t2Row(qa);
+              if (rm.T && sizeof(T2) == 1) {
+                *reinterpret_cast<uint2*>(t2 + tr * C + c0 + c) = *reinterpret_cast<const uint2*>(reinterpret_cast<const unsigned char*>(Ys) + r * 32 + csw);
+              } else {
               const uint4 h = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
               if constexpr (sizeof(T2) == 1)
-                *reinterpret_cast<uint2*>(t2 + (size_t)qa * C + c0 + c) = make_uint2(h2e4(h.x) | h2e4(h.y) << 16, h2e4(h.z) | h2e4(h.w) << 16);
-              else *reinterpret_cast<uint4*>(t2 + (size_t)qa * C + c0 + c) = h;
+                *reinterpret_cast<uint2*>(t2 + tr * C + c0 + c) = make_uint2(h2e4(h.x) | h2e4(h.y) << 16, h2e4(h.z) | h2e4(h.w) << 16);
+              else *reinterpret_cast<uint4*>(t2 + tr * C + c0 + c) = h;
+              }
             }
           }
           __syncwarp();
