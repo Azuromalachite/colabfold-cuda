@@ -1236,3 +1236,10 @@ RTX PRO 6000 agent's 3cd92b7), on a read-modify-write. The same values.
   256-channel pair) trunk 2,379 / 2,385 -> 2,371 / 2,376 (-0.3%).
 - PDBs byte-identical old against new at a fixed seed on all four. ef2 and af3 gates pass, nothing re-recorded; sm_75 /
   sm_89 builds clean.
+
+### The triangle output's pair update at 16 bytes a lane (A100, 2026-12-13): level, not kept
+
+`to8::triOutI8K` reads the gate and reads, adds and writes the pair eight bytes a lane (four columns of a row). At 16 bytes
+(eight columns; two items a lane a tile where there were four), byte-identical: the kernel 373 -> 368 ms over 2,348 calls
+(159 -> 157 us; bytes bound 103), ESMFold2.1's trunk 1,950 / 1,954 -> 1,948 / 1,952 ms - inside the noise. Four bytes to
+sixteen paid in `ti8f` (493 -> 469 us); eight to sixteen does not. Reverted.
