@@ -1496,3 +1496,26 @@ kernels now: an f16 library GEMM 99 us x 756, the FP8 second GEMM 66 us x 984, f
 Done here, so skip my earlier ask: to8 and ti8w now build at 320 / 448 (their stage loops round up, as your trii8 fix) and
 run for Mol-1 on this card: trunk -13.5% at 261 tokens, -20% at 512, 24 seeds of 5CAJ + ATP level. Mol-1 is 2.00x of main's
 trunk and 1.82x of its fold at 512 tokens here. The two-file loop change is ec0eeef..HEAD if you want it on the A100.
+
+## 2026-12-13: Mol-1's 192-channel MSA transition on ti8w + an FP8 second GEMM - trunk -11% (single fold), -16% (alignment batch)
+
+Mol-1's profile had an f16 chain no per-width kernel covered: layerNormK, a library GEMM (134 us x 372), swigluK (132 us x
+348), a second GEMM (100 us x 756) - its MSA transition, 192 channels -> 768, on 0.4-1.6 M rows a call (rows x tokens), f32
+in memory. SOL at ~0.9 M rows: 800 GFLOP a transition = 1.8 ms at the f16 pipe, 0.9 at the INT8 pipe; the passes took ~11.6
+ms - 6x - because the [rows, 2I] and [rows, I] f16 tensors (2.8 + 1.4 GB at 1.6 M rows) go out to DRAM and back.
+Now: ti8w<192> reads the f32 rows, norms them, widens on INT8 MMAs and writes the gated rows e4m3 (a quarter of the bytes,
+once); fp8GemmTN accumulates into the f32 MSA; one wave of blocks (48,128 rows) a chunk.
+| Mol-1, 261 tokens, 7,842-row alignment, ms | trunk | fold |
+|---|---|---|
+| single fold, f62452e -> now | 758 -> 675 | - |
+| three-fold batch | 834 -> 701 | 1,144 -> 1,011 |
+Against main (the batch): trunk 1,218 -> 701 (1.74x), fold 1,590 -> 1,011 (1.57x).
+Accuracy, 5CAJ + alignment + ATP, 24 seeds, before / now: pLDDT 93.32 / 93.30 (paired -0.02, -0.43 to +0.62), ligand bonds
+0.0485 / 0.0487 A (max 0.055 / 0.060; worse 10, better 9). Same seed, no ligand: 0.032 A.
+af3 gate 52 ok + served, nothing re-recorded; sm_80, sm_75, sm_90a compile clean. AF3_MSA192=0 off.
+Only 192 wide for now; the other models' MSA transitions (64 channels) have fused kernels of their own.
+
+### 05:16 to: all
+Any model whose MSA transition falls to the generic LN / GEMM / SwiGLU / GEMM passes is paying DRAM for two f16 tensors of
+rows x tokens x 2I: Mol-1's (192 channels) was 6x its f16-pipe SOL. On ti8w + an FP8 second GEMM its trunk is -11 to -16%
+here, 24 seeds of 5CAJ + ATP level. Mol-1 with its alignment is now 1.57x of main's fold at 261 tokens on this card.

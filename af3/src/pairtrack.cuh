@@ -1685,6 +1685,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     };
     wide8(std::integral_constant<int, 512>{}); if (!done) wide8(std::integral_constant<int, 384>{});
     if (!done && mid8On()) { wide8(std::integral_constant<int, 448>{}); if (!done) wide8(std::integral_constant<int, 320>{}); }
+
     if (done) return;
   }
   if constexpr (std::is_same_v<T, half>) {
@@ -1779,6 +1780,41 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
       linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
     }
     return;
+  }
+  // (an f32 tensor 192 wide - Mol-1's MSA, up to 1.6 M rows a transition - on the INT8 widening (ti8w, e4m3 rows out) and an
+  // FP8 second GEMM accumulating into it, an RTX Blackwell card. The LN / GEMM / SwiGLU / GEMM passes below were ~46 ms a
+  // pass at 261 tokens and 7,842 rows against 7 at the f16 pipe: their [rows, 2I] and [rows, I] f16 tensors out and back.
+  // Mol-1's trunk 758 -> 675 ms; pLDDT 93.32 / 93.30 and ligand bonds 0.0485 / 0.0487 A over 24 seeds of 5CAJ + ATP. AF3_MSA192=0 off)
+  if constexpr (std::is_same_v<T, half>) {
+    static const bool msa192 = ccMajor() == 12 && !(getenv("AF3_MSA192") && !atoi(getenv("AF3_MSA192")));
+    using G1 = ti8w::Geo<192, 8, 16>;
+    if (msa192 && !xnGiven && !PAIR16 && !RESIDUAL_INTO && C == 192 && I % 16 == 0 && rows >= 16384 && int8Tensor() && fp8Tensor() && smHolds(2, G1::smem())) {
+      const unsigned char* wq = i8Packed(pre + ".ti8w", (size_t)(I / 16) * G1::CHUNK,
+                                         [&](unsigned char* d) { ti8w::quantiseW1<192, 16>(Wh(pre + ".transition1"), d, I); });
+      static std::map<const half*, std::pair<uint8_t*, float>> packed8;
+      static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+      (void)hook;
+      const half* w2 = Wh(pre + ".transition2");
+      auto& w8 = packed8[w2];
+      if (!w8.first) {
+        const half* km = ptc::kMajor(w2, I, C);
+        const size_t e = (size_t)I * C;
+        const float mx = tri90::absMaxH(km, e);
+        w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+        w8.first = tri90_wpool8(e);
+        tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+      }
+      static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+      const size_t wave = (size_t)sms * 2 * G1::R;
+      size_t rowsPer = std::max<size_t>(wave, (CHUNK / 2) / I / wave * wave);
+      __nv_fp8_e4m3* gated8 = scratch<__nv_fp8_e4m3>("tr.gated8", std::min(rowsPer, rows) * I);
+      for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+        const size_t r = std::min(rowsPer, rows - r0);
+        ti8w::run<float, __nv_fp8_e4m3, 192, 8, 16, 2>(x + r0 * C, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, gated8, r, I);
+        fp8GemmTN(C, (int)r, I, 1.f / w8.second, w8.first, I, 0, gated8, I, 0, x + r0 * C, C, 0, 1, CUDA_R_32F, 1.f);
+      }
+      return;
+    }
   }
   // every row in one pass where the card has the room (OpenDDE at 255 tokens: the trunk's transitions 370 -> 353
   // ms for 0.6 GB; chunks of 1-8k rows, small enough for L2 to hold the widening, are 397-615 - the GEMMs lose more)
