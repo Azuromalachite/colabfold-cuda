@@ -3782,3 +3782,27 @@ With these and `triInI8K<320>` at 306 us (three blocks an SM), the table's kerne
 982 at the bounds: 1.7x, not 2.2x. The transition is the largest part (689 ms) and is ARITHMETIC-bound at 1.2-1.4x: its
 second GEMM is the one large product still in f16 on the wide models (Mol-1, OpenDDE, IntelliFold-2, OpenDDE-v2), and its
 bound in s8 is half - 95 us at 320. That, not a fused kernel, is the structural piece the bounds point at.
+
+### The wide transition's second GEMM on the INT8 cores (A100, 2026-12-13): behind the library, not built
+
+The piece the corrected bounds pointed at. `dev/probes/a100-int8-down-gemm.cu`: out[r][c] += sum_k g8[r][k] w8[c][k]
+with a row's scale and a column's, s8 m16n8k32, both operands streamed through two cp.async stages 64 k at a time
+(exact against the integer product, relRMS 1.6e-3 from the bf16 store). 68,121 rows, us a call against the library's
+f16 GEMM at the same shape:
+
+| C (I = 4C) | library f16 | 64 rows x 8 warps, two an SM | 128 rows x 32 warps, one an SM |
+|---|---:|---:|---:|
+| 320 | 259 (216 TFLOP/s) | 340 (164 TOP/s) | 286 |
+| 384 | 329 (244) | 407 | 400 |
+| 448 | 469 (233) | 603 | 853 (spills) |
+| 512 | 530 (270) | 772 at one an SM | 2,736 (spills) |
+
+The library is at 74-92% of the f16 peak at these shapes; the hand s8 kernel reaches 26-32% of the INT8 peak. Its
+ceiling is not its products but what it stages: a 64-row block streams the whole weight (C x I bytes) and its rows,
+491 KB at 320 - 523 MB a call - and an SM moves ~15 B a clock from global to shared (2.3 TB/s over the card, the figure
+the hand GEMM and `transitionI8K` gave): 229 us before a product is issued. `ti8w` reaches 429 TOP/s on the same
+cores because its rows stay in registers for the whole of K = C and each staged chunk is finished outputs; with K = 4C
+and N = C the accumulators for every output must be held (80-160 registers a thread) and the rows streamed too.
+So the bound to use for a hand kernel here is three terms - arithmetic at the peak, bytes moved once at 1,387 GB/s, and
+bytes STAGED a call at 2.3 TB/s - and for this product the third is above the library's time. The s8 form would also
+have needed the widening to write s8 rows at a per-(row, k-tile) scale. Not built.
