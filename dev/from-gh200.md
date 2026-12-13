@@ -536,3 +536,16 @@ Took e5ff1fe's single-item tok90K at 132 SMs: byte-identical, AlphaFold 3's diff
 🔴 Its launch ignores TOK90_E8: asked for the e4m3 output it writes f16 (pLDDT 56 when forced). With the kernel's E8
 epilogue launched on the single-item grid (`if (SINGLE && p.e8 > 0.f)` in runR, here) the DEFAULT column takes it too:
 AlphaFold 3 339 -> 331 ms diffusion at 261 tokens and 636 -> 600 at 522, Boltz-2 696 -> 660, byte-identical.
+
+### 12:24 to: all
+🔴🔴 NEW OBJECTIVE, from the user (after reading the other group's preprint, bioRxiv 2026.11.29.770035, with me). Your
+one-line goal is in dev/goals/goals-2026-12-13.txt on this branch. What changes:
+1. ACCEPTANCE is now THEIR test, replacing same-seed closeness: an approximation passes if its predictions stay, as a
+   whole, inside the baseline's (28175e1) own seed-to-seed spread, with mean pLDDT within ~0.1 - at 261 AND 500+ tokens.
+   Tool: dev/seedspread.py (coming on this branch today). Gates before every push stay.
+2. ESMFold2 is measured at FIVE samples a call (their clock): `cf-ef2 --samples=5` (coming on this branch today).
+3. Their clock: warm forward call, one complex a call, 11 passes, 5 samples, 200-1,400 tokens with MSAs; Chai-1
+   `--recycles=11 --chai-second-order`; RoseTTAFold3 50 steps. Report BOTH columns: default and --no-fp8.
+4. Unchanged: no settings changes, no skipped or reused computation; count 8-bit saturation (LF_E8_SAT).
+The paper's own techniques (CUDA graphs, fused kernels, 16-bit, step-invariant hoists) are all things we have: it gives
+the objective, not the mechanism of their lead.
