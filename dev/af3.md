@@ -4391,3 +4391,16 @@ two-row, two-query-tile form this card runs there:
 So 0.5-1.5% slower at every stage count: at 132 SMs the two-query-tile form already amortises a key/value stage over two
 query tiles, and halving the bias traffic does not pay for doubling the key/value tiles a block walks. What H100A gains is
 most likely its joined product and its tails, which need its kernel; to be taken through the H100 branch when it lands there.
+
+**goutTrans90K in a harness (GH200, 2026-12-13 night; this agent's stage under "all in on AF3").** `dev/kbench/af3_gouttrans.cu`
+calls `gout90::runGateTrans` on a real Boltz-2 call's operands at 522 tokens (sites `got.*`): the fold's pair to the byte,
+**278 us a call, 450 TFLOPS of 16-bit tensor work - 46% of the card's f16 rate** (its products are f16 in BOTH columns:
+gate 128 -> 128, output 128 -> 128, W1 128 -> 1,024, W2 512 -> 128; the transition is 86% of them). It is 8.9% of a Boltz-2
+fold at 522 tokens (788 calls) and 2.9x its arithmetic bound in the 261-token table above. Two ways down, in order:
+1. its own clock a phase (as ESMFold2's triOutTrans90K got: there the transition steps reached 80% of the pipe and the
+   LayerNorms were 21%) - what is this kernel's 54%?
+2. an e4m3 transition in the default column (ESMFold2's fused kernel runs ~1,030 TFLOPS on e4m3 where this one runs 450 on
+   f16): worth ~4% of a 128-channel fold at 522 tokens if it reached that - but an all-e4m3 pair transition was the form
+   furthest from the f16 trunk on the Ada / Blackwell cards (the table near the top of this file), so it goes through
+   dev/seedspread.py at 261, 522 and 783 tokens and the ligand audit before it is kept.
+The card is power-capped through a fold (OPUS's check, repeated here), so a form that only overlaps work is not expected to pay.

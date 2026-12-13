@@ -813,6 +813,23 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     p.gmT = ft.gmT; p.btT = ft.btT; p.b1 = ft.b1; p.b2 = ft.b2;
     p.n = n; p.a0 = (int)(q0 / n); p.tilesRow = tRow; p.tiles = nTiles; p.pairs = (nTiles + 1) / 2; p.eps = 1e-5f; p.tr = tr;
   };
+  static const bool dumping = getenv("LF_DUMP_DIR") != nullptr;      // (dev/kbench: this launch's operands, once - a whole-pair call)
+  if (dumping && q0 == 0 && rows == (size_t)n * n) {
+    const int n1d = ft.relu ? tr90::I : 2 * tr90::I;
+    lfDump("got.gathered", gathered, rows * C * 2); lfDump("got.pairIn", pair, (size_t)n * n * C * 2);
+    lfDump("got.wout", Wout, (size_t)C * C * 2); lfDump("got.wq", go.Wq, (size_t)C * gin90::NQ * 2);
+    lfDump("got.w1", ft.W1, (size_t)C * n1d * 2); lfDump("got.w2", ft.W2, (size_t)tr90::I * C * 2);
+    lfDump("got.gmG", go.gamma, C * 4); lfDump("got.btG", go.beta, C * 4); lfDump("got.gmT", ft.gmT, C * 4); lfDump("got.btT", ft.btT, C * 4);
+    if (ob) lfDump("got.ob", ob, C * 4);
+    if (go.qb) lfDump("got.qb", go.qb, gin90::NQ * 4);
+    if (ft.b1) lfDump("got.b1", ft.b1, n1d * 4);
+    if (ft.b2) lfDump("got.b2", ft.b2, C * 4);
+    char note[256]; snprintf(note, sizeof note, "n=%d tr=%d relu=%d ob=%d qb=%d b1=%d b2=%d I=%d NQ=%d", n, (int)tr, (int)ft.relu, ob != nullptr, go.qb != nullptr,
+                             ft.b1 != nullptr, ft.b2 != nullptr, tr90::I, gin90::NQ);
+    lfDumpNote("got", note);
+  }
+  struct DumpOut { const float* pair; size_t bytes; bool on; ~DumpOut() { if (on) lfDump("got.pairOut", pair, bytes); } }
+      dumpOut{ pair, (size_t)n * n * C * 2, dumping && q0 == 0 && rows == (size_t)n * n };
   if (ft.useEdge) {
     ParamsTE p{};
     const int bodyTiles = rowCount * bodyTilesRow, edgeTiles = (rowCount + 3) / 4;
