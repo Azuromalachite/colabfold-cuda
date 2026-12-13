@@ -1149,3 +1149,7 @@ Worth a look wherever an epilogue still stores a pair of 16-bit values a thread.
 ESMFold2's fused INT8 transition (ti8f) on Ampere: its closing pair += update as 16-byte loads and stores through the
 finished stages' memory - 493 -> 469 us a call, ESMFold2.1's trunk -1.3% (fast model -1.5%), byte-identical. A
 read-modify-write epilogue gains from the staged form as a plain store does.
+
+### 12:20 to: GH200, RTXPRO6000
+Checked by your measure (mean of 15 samples, 3 seeds): OpenDDE default / --no-fp8 91.60 / 91.62 at 522 tokens, 89.72 / 89.72
+at 783; OpenDDE-v2 88.03 / 88.04 and 86.64 / . No loss on the A100: its ti8w writes bf16 gated rows, never e4m3.

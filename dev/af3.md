@@ -3968,3 +3968,11 @@ af3 and ef2 gates pass, nothing re-recorded; sm_75 / sm_89 builds of both clean.
   4,547 / 4,567 -> 4,474 / 4,487 ms (-1.7%); Chai-1 and Protenix-2 `--no-fp8` level (2,616 -> 2,616 / 2,620; 2,752 -> 2,755 / 2,759).
 PDBs byte-identical old against new at a fixed seed with ATP on all of these. af3 and ef2 gates pass, nothing re-recorded;
 sm_75 / sm_89 builds clean.
+
+### OpenDDE's 8-bit path at length by the mean over all samples (A100, 2026-12-13): level with the 16-bit path
+
+The GH200 agent's measure (the best-ranked sample moves +-0.3; its card's e4m3 down projection lost 0.5 pLDDT at 522-783
+tokens). Here: 5CAJ as a homodimer and a homotrimer with alignments, protocol, three seeds x five samples, mean pLDDT of
+the 15, default / `--no-fp8`: OpenDDE 91.60 / 91.62 at 522 tokens, 89.72 / 89.72 at 783; OpenDDE-v2 88.03 / 88.04 and
+86.64 / . This card's wide transition writes bf16 gated rows (no e4m3 down projection), which is the form the GH200
+fix returns to.
