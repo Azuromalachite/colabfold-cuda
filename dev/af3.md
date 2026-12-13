@@ -3886,3 +3886,12 @@ exactly): 0.6 TOP at 620 TOP/s = 1.0 ms; bytes once - 768 B a row read, 1,536 wr
 staged weights 0.3 MB a block of 128 rows = 2.4 GB = 1.0 ms. Measured ~5.5 ms a transition: 3.2x of the byte bound. The row
 side is the gap: f32 rows normed and quantised a round of 32 at a time through shared memory.
 af3 gate two runs of two, nothing re-recorded; sm_75 / sm_89 build clean.
+
+### The INT8 MSA widening at 128 channels (A100, 2026-12-13): slower than the fused f16 kernel, not kept
+
+The 192-channel form above generalised over the width and put ahead of `fusedTransitionK<128, ..., float>` (2.7 ms a
+transition in Protenix-2: 5.3% of its trunk, 3x of its byte bound of 0.75 ms + 0.9 ms of arithmetic). Protenix-2's trunk
+2,030 / 2,040 -> 2,143 / 2,146 ms (+5.5%); OpenDDE-v2 4,189 / 4,199 -> 4,224 / 4,233 (+0.8%); Mol-1 level (its 192 path is
+the same code). The fused kernel never writes the [rows, 4C] gated rows; ti8w does, and the library reads them back - at 128
+channels that round trip (1 GB a transition at ~1 M rows) costs more than the s8 widening saves. A fused s8 form (`ti8f`) at
+128 channels from f32 rows is what would have to beat it; not built. Source reverted.
