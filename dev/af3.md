@@ -3938,7 +3938,7 @@ of it. The kernel's time by part at 1,044 tokens: exponentials 18%, value produc
 6%, and the other half is key/value delivery, the max/subtract arithmetic and the stage barriers - no one bound, and each
 part already at or near its own rate. flash90K is finished at this design; a larger step needs fewer scores, not faster ones.
 
-**cuBLASLt's FAST_ACCUM on the FP8 products (the H100 agent's bcb4ec6, its tricontract.cuh half) on a GH200 (02:10).**
+**cuBLASLt's FAST_ACCUM on the FP8 products (the H100 agent's bcb4ec6, its tricontract.cuh half) on a GH200 (01:46).**
 `LF_FP8_FA=0 / 1`, protocol, 5CAJ + alignment, trunk ms: Boltz-2 581.2 -> 569.2 at 261 tokens and 2,057.0 -> 2,025.1 at
 522, ESMFold2.1 (21 passes) 592.6 -> 583.1, OpenDDE 1,064.0 -> 1,057.5, Chai-1 687.9 -> 683.3, AlphaFold 3 322.8 -> 320.6.
 Its timed heuristic pick (`LF_FP8_PICK`) is level to slower here (Boltz-2 581 / 583, 2,057 / 2,069 at 522; ESMFold2-fast
