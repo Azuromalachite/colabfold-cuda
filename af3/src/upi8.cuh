@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(Geo<P>::TH, 1) upK(const int8_t* __restrict__ 
   }
 }
 
-inline bool has() { static const bool on = ccMajor() == 8 && !fp8TriHopper() && smHolds(1, Geo<3>::SMEM); return on; }
+inline bool has() { static const bool on = int8Tensor() && ccMajor() == 8 && !fp8TriHopper() && smHolds(1, Geo<3>::SMEM); return on; }
 template <int P> inline void launch(const int8_t* X, const int8_t* W, half* Y, size_t rows) {
   using G = Geo<P>;
   static LF_TLS bool attr = false;

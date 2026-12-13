@@ -2962,24 +2962,27 @@ inline bool tunedLinear(const half* X, TY* Y, size_t rows, int in, int out, cons
     char* cold = nullptr;
     CK(cudaMalloc(&cold, COPIES * wBytes + flushBytes));
     for (int k = 0; k < COPIES; ++k) CK(cudaMemcpyAsync(cold + k * wBytes, Wp, wBytes, cudaMemcpyDeviceToDevice, STREAM));
-    auto timeOf = [&](auto run) {
-      run(Wp);                                         // (loads the kernel)
-      double best = 1e30;
-      for (int rep = 0; rep < 3; ++rep) {
-        CK(cudaMemsetAsync(cold + COPIES * wBytes, rep, flushBytes, STREAM));
-        CK(cudaStreamSynchronize(STREAM));
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int k = 0; k < COPIES; ++k) run(reinterpret_cast<const half*>(cold + k * wBytes));
-        CK(cudaStreamSynchronize(STREAM));
-        best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-      }
-      return best;
+    // 🔴 THE CONTEST IS AMONG cuBLASLt's CANDIDATES ALONE, each timed in every round and the least of its rounds kept; cuBLAS's own
+    // call is not a contender (it runs only where no candidate is live). It was one, timed first: in 1 process start in 80 every
+    // cublasGemmEx call costs ~13 us on the host whatever its shape (8.6, 10.7 and 12.4 us otherwise; the candidates' times do
+    // not move), so in those starts a candidate 3% faster read as 8-35% faster, was taken, and that fold's atoms differed from
+    // every other start's - 1-2% of cold folds of every family, which the gate's served arm reported as a server that had moved.
+    // Interleaving the rounds did not cure it (the slow mode lasts the process). The candidates' own times repeat to ~1%, and
+    // the first listed within 3% of the best is taken, so a start's pick does not depend on it.
+    auto once = [&](int rep, auto run) {
+      CK(cudaMemsetAsync(cold + COPIES * wBytes, rep, flushBytes, STREAM));
+      CK(cudaStreamSynchronize(STREAM));
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int k = 0; k < COPIES; ++k) run(reinterpret_cast<const half*>(cold + k * wBytes));
+      CK(cudaStreamSynchronize(STREAM));
+      return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     };
-    const double tEx = timeOf([&](const half* Wt) {
+    auto runEx = [&](const half* Wt) {
       CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &alpha, Wt, CUDA_R_16F, out, X, CUDA_R_16F, in, &zero,
                       Y, cudaType<TY>(), out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    });
-    double tLt[CAND]; bool live[CAND] = {}; double bestLt = 1e30;
+    };
+    double tEx = 1e30, tLt[CAND]; bool live[CAND] = {}; double bestLt = 1e30;
+    runEx(Wp);                                         // (loads the kernel)
     for (int i = 0; i < got + gotUp; ++i) {
       cublasLtMatmulHeuristicResult_t chk;
       if (cublasLtMatmulAlgoCheck(lt, p.op, p.a, p.b, p.c, p.c, &res[i].algo, &chk) != CUBLAS_STATUS_SUCCESS ||
@@ -2987,15 +2990,19 @@ inline bool tunedLinear(const half* X, TY* Y, size_t rows, int in, int out, cons
       bool seen = false;
       for (int j = 0; j < i; ++j) seen = seen || (live[j] && config(res[j].algo) == config(res[i].algo));
       if (seen) continue;
-      bool ok = true;
-      tLt[i] = timeOf([&](const half* Wt) {
-        ok = ok && cublasLtMatmul(lt, p.op, &alpha, Wt, p.a, X, p.b, &zero, Y, p.c, Y, p.c, &res[i].algo, nullptr, 0, STREAM) == CUBLAS_STATUS_SUCCESS;
-      });
-      if (!ok) continue;
-      live[i] = true; bestLt = std::min(bestLt, tLt[i]);
+      live[i] = cublasLtMatmul(lt, p.op, &alpha, Wp, p.a, X, p.b, &zero, Y, p.c, Y, p.c, &res[i].algo, nullptr, 0, STREAM) == CUBLAS_STATUS_SUCCESS;
+      tLt[i] = 1e30;
     }
+    for (int rep = 0; rep < 4; ++rep) {
+      for (int i = 0; i < got + gotUp; ++i) if (live[i])
+        tLt[i] = std::min(tLt[i], once(rep, [&](const half* Wt) {
+          CB(cublasLtMatmul(lt, p.op, &alpha, Wt, p.a, X, p.b, &zero, Y, p.c, Y, p.c, &res[i].algo, nullptr, 0, STREAM));
+        }));
+    }
+    for (int i = 0; i < got + gotUp; ++i) if (live[i]) bestLt = std::min(bestLt, tLt[i]);
     CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(cold));
-    if (bestLt < 0.95 * tEx)
+    (void)tEx;
+    if (bestLt < 1e29)
       for (int i = 0; i < got + gotUp && !p.lt; ++i) if (live[i] && tLt[i] <= 1.03 * bestLt) { p.algo = res[i].algo; p.lt = true; }
     it = plans.emplace(std::make_tuple(rows, in, out, yHalf), p).first;
   }

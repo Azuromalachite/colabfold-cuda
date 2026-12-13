@@ -48,6 +48,14 @@ G80_DEVI void mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b
   (void)c; (void)a; (void)b0; (void)b1; __trap();     // (launched only from compute capability 8.0: use())
 #endif
 }
+G80_DEVI void mmaH(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  (void)c; (void)a; (void)b0; (void)b1; __trap();
+#endif
+}
 G80_DEVI float sigm(float g) { return 1.f / (1.f + __expf(-g)); }
 template <class OT> G80_DEVI uint32_t pack2(float lo, float hi);
 template <> G80_DEVI uint32_t pack2<__nv_bfloat16>(float lo, float hi) {
@@ -57,7 +65,9 @@ template <> G80_DEVI uint32_t pack2<half>(float lo, float hi) { __half2 v = __fl
 
 // x [rows][C] the bf16 pair, wt [2I][C] gamma W1 bf16 in the kernel's column order, st [rows] (mean, rstd), cs/bs [2I] the columns'
 // sums (of the bf16 values the GEMM reads) and beta W1; out [rows][I]
-template <class OT>
+// PLAIN: x is ALREADY the normed rows, as f16, and wt W1 itself as f16 in the same column order - no statistics, no correction
+// (the MSA's transition: its rows are f32, and folding from them rounded to 16 bits is the form the header says was not taken)
+template <class OT, bool PLAIN = false>
 __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ wt,
                                                const float2* __restrict__ st, const float* __restrict__ cs, const float* __restrict__ bs,
                                                OT* __restrict__ out, long long rows, int C, int I) {
@@ -107,7 +117,10 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
         uint32_t b[4];
         ldsm4(b, su32(sB + (wn * 64 + jj * 16 + (lane % 8) + 8 * (lane / 16)) * LDS + kk + ((lane / 8) % 2) * 8));
 #pragma unroll
-        for (int i = 0; i < 2; ++i) { mma(acc[i][2 * jj], a[i], b[0], b[1]); mma(acc[i][2 * jj + 1], a[i], b[2], b[3]); }
+        for (int i = 0; i < 2; ++i) {
+          if constexpr (PLAIN) { mmaH(acc[i][2 * jj], a[i], b[0], b[1]); mmaH(acc[i][2 * jj + 1], a[i], b[2], b[3]); }
+          else { mma(acc[i][2 * jj], a[i], b[0], b[1]); mma(acc[i][2 * jj + 1], a[i], b[2], b[3]); }
+        }
       }
     }
   }
@@ -117,19 +130,25 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
     const long long r0 = m0 + wm * 32 + i * 16 + g;
-    const float2 s0 = r0 < rows ? st[r0] : make_float2(0.f, 0.f), s1 = r0 + 8 < rows ? st[r0 + 8] : make_float2(0.f, 0.f);
+    float2 s0 = make_float2(0.f, 1.f), s1 = s0;
+    if constexpr (!PLAIN) { s0 = r0 < rows ? st[r0] : make_float2(0.f, 0.f); s1 = r0 + 8 < rows ? st[r0 + 8] : make_float2(0.f, 0.f); }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int na = n0 + wn * 64 + j * 8 + q, nb = na + 32;
-      const float2 ca = *reinterpret_cast<const float2*>(cs + na), cb = *reinterpret_cast<const float2*>(cs + nb);
-      const float2 ba = *reinterpret_cast<const float2*>(bs + na), bb = *reinterpret_cast<const float2*>(bs + nb);
       float h[4];
+      if constexpr (PLAIN) {
 #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const float2 s = e < 2 ? s0 : s1;
-        const float ya = fmaf(s.y, acc[i][j][e] - s.x * ((e & 1) ? ca.y : ca.x), (e & 1) ? ba.y : ba.x);
-        const float yb = fmaf(s.y, acc[i][j + 4][e] - s.x * ((e & 1) ? cb.y : cb.x), (e & 1) ? bb.y : bb.x);
-        h[e] = ya * sigm(ya) * yb;
+        for (int e = 0; e < 4; ++e) { const float ya = acc[i][j][e]; h[e] = ya * sigm(ya) * acc[i][j + 4][e]; }
+      } else {
+        const float2 ca = *reinterpret_cast<const float2*>(cs + na), cb = *reinterpret_cast<const float2*>(cs + nb);
+        const float2 ba = *reinterpret_cast<const float2*>(bs + na), bb = *reinterpret_cast<const float2*>(bs + nb);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const float2 s = e < 2 ? s0 : s1;
+          const float ya = fmaf(s.y, acc[i][j][e] - s.x * ((e & 1) ? ca.y : ca.x), (e & 1) ? ba.y : ba.x);
+          const float yb = fmaf(s.y, acc[i][j + 4][e] - s.x * ((e & 1) ? cb.y : cb.x), (e & 1) ? bb.y : bb.x);
+          h[e] = ya * sigm(ya) * yb;
+        }
       }
       const int hc = blockIdx.x * (BN / 2) + wn * 32 + j * 8 + q;
       if (r0 < rows) *reinterpret_cast<uint32_t*>(out + r0 * I + hc) = pack2<OT>(h[0], h[1]);
@@ -220,5 +239,42 @@ inline void up(const __nv_bfloat16* x, size_t rows, int C, int I, const std::str
   if (!attr) { smemAttrNamed(upK<OT>, (size_t)SMEM, "glu80::upK"); attr = true; }
   upK<OT><<<dim3((unsigned)(2 * I / BN), (unsigned)((rows + BM - 1) / BM)), NTHR, SMEM, STREAM>>>(x, f.w, st, f.cs, f.bs, gated,
                                                                                                   (long long)rows, C, I);
+}
+
+// PLAIN's weight: W1 [C][2I] f16 into the kernel's column order [2I][C] (foldK's, with no scale)
+__global__ void plainK(const half* __restrict__ W1, int C, int I, half* __restrict__ wt) {
+  const int n = blockIdx.x * blockDim.x + threadIdx.x;
+  if (n >= 2 * I) return;
+  const int tile = n / BN, wcol = (n % BN) / 64, r = n % 64;
+  const int h = tile * (BN / 2) + wcol * 32 + (r % 32);
+  const int col = r < 32 ? h : I + h;
+  for (int k = 0; k < C; ++k) wt[(size_t)n * C + k] = W1[(size_t)k * 2 * I + col];
+}
+// an Ampere card (compute capability 8.x), the K chunks and hidden halves whole
+inline bool usePlain(int C, int I) {
+  static const int cc = ccMajor();
+  return bf16Kernels() && cc == 8 && C % 64 == 0 && I % 64 == 0;
+}
+inline const half* plainWeight(const std::string& pre, int C, int I) {
+  static LF_TLS std::map<std::string, half*> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { for (auto& kv : cache) CK(cudaFreeAsync(kv.second, STREAM)); cache.clear(); });
+    hooked = true;
+  }
+  auto it = cache.find(pre);
+  if (it != cache.end()) return it->second;
+  half* w = poolAllocT<half>((size_t)2 * I * C);
+  plainK<<<(unsigned)((2 * I + 127) / 128), 128, 0, STREAM>>>(Wh(pre + ".transition1"), C, I, w);
+  return cache[pre] = w;
+}
+// gated [rows][I] = silu(xn W1a) * (xn W1b), xn the normed rows [rows][C] as f16
+template <class OT>
+inline void upPlain(const half* xn, size_t rows, int C, int I, const std::string& pre, OT* gated) {
+  const half* w = plainWeight(pre, C, I);
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttrNamed((upK<OT, true>), (size_t)SMEM, "glu80::upK plain"); attr = true; }
+  upK<OT, true><<<dim3((unsigned)(2 * I / BN), (unsigned)((rows + BM - 1) / BM)), NTHR, SMEM, STREAM>>>(
+    reinterpret_cast<const __nv_bfloat16*>(xn), reinterpret_cast<const __nv_bfloat16*>(w), nullptr, nullptr, nullptr, gated, (long long)rows, C, I);
 }
 }  // namespace glu80

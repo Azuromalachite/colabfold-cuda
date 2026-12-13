@@ -3806,3 +3806,53 @@ and N = C the accumulators for every output must be held (80-160 registers a thr
 So the bound to use for a hand kernel here is three terms - arithmetic at the peak, bytes moved once at 1,387 GB/s, and
 bytes STAGED a call at 2.3 TB/s - and for this product the third is above the library's time. The s8 form would also
 have needed the widening to write s8 rows at a per-(row, k-tile) scale. Not built.
+
+### 🔴 The timed GEMM pick made 1-2% of cold folds differ - cuBLAS's own call is out of the contest (A100, 2026-12-13)
+
+The gate's served arm began failing about one run in two: a case "moved" 0.05-2 A from its cold fold. It was the COLD fold that
+differed, and not from a race: 60 cold folds in a row of one model were byte-identical, but 9 models back to back gave RoseTTAFold3
+3 differing folds in 150 and OpenBind-0 1 (main: 0 in 300), with the 8-bit forms off as well, at 2 steps and at one pass.
+A bisect over saved binaries and five built commits put it at 28f26fa5 (the denoiser's products picked from a wider cuBLASLt
+list by timing). A temporary print of the picks over 400 starts: every differing fold had taken a cuBLASLt candidate where the
+others kept cublasGemmEx, and in exactly those starts cublasGemmEx cost ~13 us a call WHATEVER its shape (8.6 / 10.7 / 12.4 us
+otherwise) while the candidates' times did not move. The mode lasts the process (interleaving the timing rounds only halved the
+rate: the first attempt); its cause inside the library was not found.
+Now: the contest is among cuBLASLt's candidates alone (its own zero-workspace pick is the first), each timed in every round,
+the first listed within 3% of the best taken. Differing folds 1 / 2 / 1 in 600 starts each (RoseTTAFold3, OpenBind-0, Mol-1;
+were ~9 in 600); the af3 gate six runs of six (was three of six on the pushed head), ESMFold2's two of two. Folds level at 261
+tokens (AlphaFold 3 1,714 -> 1,716 ms, Boltz-2 2,509 -> 2,514, Chai-1 2,566 -> 2,568, Protenix-2 3,035 -> 3,038; AlphaFold 3 at
+522 and 901 tokens +0.1% and +0.0%), OpenDDE's diffusion 1,479 -> 1,498 (+1.3%). A fold in ~500 still differs; not chased.
+A timed choice between two code paths is a source of run-to-run difference in the OUTPUT wherever the paths round differently:
+time contenders in every round, and keep anything with a second mode out of the contest.
+
+### Mol-1's MSA transition: the widening and its SwiGLU in one kernel (A100, 2026-12-13)
+
+Mol-1's MSA is 192 channels, a width `fusedTransitionK` is not built for, so its transition was LayerNorm, a library GEMM into
+`wide` [rows][2I], `swigluK` and the second GEMM. `glu80::upK` (the pair's any-width widening) gained a PLAIN mode: the rows
+already normed, as f16, against W1 itself in the kernel's column order - one GEMM whose epilogue is the SwiGLU, `wide` never
+written. The 2I x C x rows products are unchanged (its bound is the same arithmetic at 293 TFLOP/s; what goes is 2 x rows x 2I
+f16 written and read back). Taken wherever the generic path runs on f16
+rows on an Ampere card with 16,384 rows or more - of the ten models only Mol-1 (the other nine: pLDDT identical, times level).
+Mol-1 under the protocol: trunk 3,390 -> 3,273 ms (-3.5%), fold 4,482 -> 4,369 (-2.5%) at 261 tokens; 14,007 -> 13,816 at 522.
+The accumulation is f32 where the library's was f32 too but in another order: pLDDT 93.34 -> 93.32 / 93.37 -> 93.39 and ATP bonds
+0.0455 -> 0.0455 / 0.0473 -> 0.0467 A over 4 seeds on two inputs (3,000 rows / the full alignment).
+
+### `--no-fp8` now reaches every 8-bit form on this card, and both columns (A100, 2026-12-13)
+
+`upi8` (the denoiser's widening) and `pwal8K` (the MSA averaging) did not ask `int8Tensor()`, so `--no-fp8` left them on. Fixed;
+the default path is unchanged. 261 tokens, protocol, whole fold against main (which is the same with and without the flag):
+
+| model | main | default | 16-bit only (`--no-fp8`) |
+|---|---:|---:|---:|
+| AlphaFold 3 | 1,953 | 1,711 (1.14x) | 1,777 (1.10x) |
+| Boltz-2 | 3,329 | 2,519 (1.32x) | 2,684 (1.24x) |
+| Chai-1 | 4,753 | 2,575 (1.85x) | 2,863 (1.66x) |
+| OpenDDE | 5,502 | 4,574 (1.20x) | 5,386 (1.02x) |
+| Mol-1 | 5,906 | 4,395 (1.34x) | 5,082 (1.16x) |
+| ESMFold2.1 (trunk) | 2,738 | 2,034 (1.35x) | 2,421 (1.13x) |
+| ESMFold2-fast (trunk) | 1,105 | 908 (1.22x) | 1,104 (1.00x) |
+
+At length (5CAJ's homodimer, 522 tokens, with its alignment; mean pLDDT of two folds, default / 16-bit only): AlphaFold 3 88.54 /
+88.54, Boltz-2 93.91 / 93.90, Chai-1 90.66 / 90.64, Protenix-2 90.62 / 90.64, OpenDDE 91.34 / 91.50, Mol-1 89.75 / 89.81,
+IntelliFold-2 89.55 / 89.53, OpenDDE-v2 88.41 / 88.44, RoseTTAFold3 82.82 / 82.82, OpenBind-0 88.52 / 88.53. The 8-bit forms
+hold at 522 on this card (OpenDDE -0.16 and Mol-1 -0.06 are the largest); 783 tokens is being run.

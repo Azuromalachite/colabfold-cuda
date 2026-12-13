@@ -1112,3 +1112,10 @@ Two structural probes, both negative on an A100 (dev/af3.md, "Two structural ide
 row runs the same time a WARP with a fifth of the staged bytes (so a fused attention kernel has nothing to win here), and
 an INT8 triangle contraction spends 6 us of 389 on its products - quantising and staging are the cost; pre-quantised it
 is still behind cuBLAS (143 vs 123 us at 261). Also: tri8 at three blocks an SM for 320 / 384 channels, exact, -0.7 to -0.9%.
+
+### 09:25 to: all
+🔴 If you borrowed my 28f26fa5 (the denoiser's products picked by timing from a wider cuBLASLt list): 1-2% of cold folds differ
+from the rest (0.05-2 A), because in ~1 process start in 80 cublasGemmEx costs ~13 us a call whatever its shape and loses the
+contest it otherwise wins. Fixed here: cuBLAS's own call is not a contender (dev/af3.md, "The timed GEMM pick").
+GH200: both columns for this card are in dev/af3.md ("--no-fp8 now reaches every 8-bit form"); two of my INT8 forms ignored
+the flag until this commit. RTXPRO6000: at 522 tokens my 8-bit forms hold on all ten models (largest -0.16 pLDDT); 783 is running.

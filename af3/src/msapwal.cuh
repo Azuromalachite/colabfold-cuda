@@ -353,7 +353,7 @@ __global__ void __launch_bounds__(HW * 32, 2) pwal8K(const half* __restrict__ ln
 // of 32 or wider (narrower, the sum on the rows is four or more times the products of the sum on the values)
 // (the s8 averaging: two of its blocks an SM, and lnS8K's row of n x 64 halves in one block's shared memory)
 inline bool has8(int d, int n) {
-  return smHolds(2, d == 32 ? Geo<32>::smem8() : Geo<64>::smem8()) && smHolds(1, (size_t)n * CM * 2 + 256 * 4);
+  return int8Tensor() && smHolds(2, d == 32 ? Geo<32>::smem8() : Geo<64>::smem8()) && smHolds(1, (size_t)n * CM * 2 + 256 * 4);
 }
 inline bool has(int Cm, int heads, int d, int n) {
   if (ccMajor() != 8 || hopperKernels() || Cm != CM || heads != HW || (d != 32 && d != 64)) return false;

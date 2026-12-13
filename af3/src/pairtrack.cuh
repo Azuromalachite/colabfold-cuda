@@ -1623,8 +1623,15 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
     size_t r = std::min(rowsPer, rows - r0);
     if (!xnGiven) lnPairRows<T>(x, r0, xn, r, C, pre + ".inputLayerNormScale", pre + ".inputLayerNormOffset");
-    linear<T, T>(xnGiven ? xnGiven + r0 * C : xn, wide, r, C, 2 * I, pre + ".transition1");
-    swiglu<T>(wide, gated, r, I);
+    // (f16 rows on an Ampere card - the MSA's transition at a width with no fused kernel, Mol-1's 192: the widening and its SwiGLU
+    // in one kernel, glu80's with the rows already normed - `wide` never written)
+    bool plain = false;
+    if constexpr (std::is_same_v<T, half>)
+      if (rows >= 16384 && glu80::usePlain(C, I)) { glu80::upPlain<half>(xnGiven ? xnGiven + r0 * C : xn, r, C, I, pre, gated); plain = true; }
+    if (!plain) {
+      linear<T, T>(xnGiven ? xnGiven + r0 * C : xn, wide, r, C, 2 * I, pre + ".transition1");
+      swiglu<T>(wide, gated, r, I);
+    }
     linearIntoPairRows<T>(gated, into(x), r0, r, I, C, pre + ".transition2", "tr.x");
   }
 }
