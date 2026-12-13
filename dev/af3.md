@@ -4364,3 +4364,14 @@ RoseTTAFold3 -1.3% / -1.1%, OpenBind-0 -0.9% / -0.8%, Chai-1 -0.6% / -1.1%; at 2
 of the exponential with tensor work does pay when it is WITHIN a tile's softmax - four commits of 16 keys - where this
 branch's two forms across tiles lost; those experiments are out of flash90.cuh again, their numbers above.) Its
 gridOut8Sc of 4 / 8 is not taken: this card's probe found x8 at the ceiling, and 2 stays.
+
+**Standing and checks at 191fff5 (GH200, 2026-12-13 evening).** Scorecard, 261 / 522 / 783 / 1,044 / 1,305 tokens against
+28175e1, protocol settings, default | --no-fp8: Chai-1 2.27 / 2.50 / 2.63 / 2.55 / 2.65 = **2.51x** | **1.67x**; ESMFold2
+(five samples against 28175e1's one) **1.93x** | **1.17x**; OpenDDE **1.53x** | **1.13x**; Boltz-2 **1.58x** | **1.31x**;
+RoseTTAFold3 **1.51x** | **1.35x**; OpenBind-0 **1.49x** | **1.31x**; six-model geomean **1.73x | 1.31x** (1.68 | 1.29 at
+49bd741). `LF_E8_SAT=1` on all six at 261 and 522 tokens: no activation at the ceiling on the default path and no 8-bit
+site at all under --no-fp8; the one flagged site is OpenDDE's wide-transition W1 WEIGHTS (44 of 677 M bytes at the top
+code: a tensor's largest weights under its one scale, the same before the merge). `dev/seedspread.py` against MAIN's build
+(4 seeds x 5 samples): at 261 tokens Chai-1, Boltz-2, OpenDDE, RoseTTAFold3 and OpenBind-0 all pass, mean pLDDT +0.01 /
++0.01 / -0.05 / -0.06 / +0.08; at 522 Chai-1 --no-fp8 passes (-0.01) and Boltz-2 default passes (-0.11); the 522-token
+default results of this afternoon (Chai-1 -0.07, OpenDDE -0.16, RF3 0.00, OB-0 -0.03) stand, those outputs being byte-identical.
