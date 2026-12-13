@@ -3921,3 +3921,19 @@ So both attention kernels are bound by the latency of their product chain a tile
 cannot start earlier), which more blocks, fewer instructions and fewer delivered bytes (the resident bias: -3.5% of a
 trunk) each move only a little. What is left is fewer tiles: wider key tiles a product (m64n128 scores, half the chain
 links a key) - the one form not yet tried.
+
+**The exponential's unit is not flash90K's bound either (02:25 on 2026-12-13; dev/probes/sfu.cu).** A probe of this card:
+plain f16x2 arithmetic 3.2e13 instructions a second (2.5e11 an SM); `ex2.approx.f16x2` 2.2e12 (1.7e10 an SM, 14.6 plain
+operations' time) and `ex2.approx.f32` 4.8e12 - so per score the packed form is no faster than the f32 one, and a call's
+2.3e9 packed exponentials at 1,044 tokens would be 1.03 ms of its 1.26 if nothing else ran. In the kernel they are not:
+- two key tiles a link of the product chain (both score products under one commit, one softmax step, both value products
+  under one more): trunk 580-585 -> 610 ms at 261 tokens, 2,054 -> 2,189 at 522, 9,300 -> 9,233 at 1,044 (-0.7%, the
+  four-stage streamed form only; the three-stage resident forms lose a stage they need);
+- the exponential in ten plain operations (`ex2a`: round by 1545 - x, a cubic for 512 2^f, the exponent by an integer
+  subtract; 6.5e-4 relative against 2^x in f16, exactly 0 for a masked key), Boltz-2's trunk over three passes at 1,044
+  tokens: all on the special unit 2,545 ms (today's), half and half 2,598, all arithmetic 2,727, and NO exponentials at
+  all (time only) 2,384.
+So the exponentials are 6% of that trunk, 18% of the kernel, and the special unit runs beside the arithmetic, not instead
+of it. The kernel's time by part at 1,044 tokens: exponentials 18%, value product 19%, bias delivery 10%, score product
+6%, and the other half is key/value delivery, the max/subtract arithmetic and the stage barriers - no one bound, and each
+part already at or near its own rate. flash90K is finished at this design; a larger step needs fewer scores, not faster ones.
