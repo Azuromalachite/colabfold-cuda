@@ -1939,3 +1939,26 @@ Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded. Both ports c
 flash8 (the 8-bit grid attention, mine) wrote its output 2 or 4 bytes a store. Staged 16-byte stores in the stages'
 memory after the last key tile: byte-identical, 66.4 -> 63.7 us a call, Protenix-2's trunk -1.6% here. That is the
 fourth kernel where small scattered global stores cost 3-5%; worth a grep for half2 / fp8x2 stores to global in yours.
+
+## 2026-12-13: the 8-bit attention's GATE bytes through 16-byte loads - worth more than the output's stores
+
+flash8's epilogue read the gate two bytes a thread from global (sigmoid already in bytes, q8 & 2). Now a warp loads
+its 16 rows 16 bytes a lane into the stages' memory and reads them there. Byte-identical files (md5) for AF3 (261 and
+512), Boltz-2, Chai-1, Protenix-2, OpenBind-0.
+| | before (ac99293) | after |
+|---|---|---|
+| flash8 a call, AF3 at 261 | 64.8 us | 58.3 us |
+| AF3 trunk, 261 + alignment | 173.4-174.2 ms | 171.0-171.4 ms |
+| AF3 trunk, 512 | 509.3-509.5 | 496.9-497.1 |
+| Boltz-2 trunk | 311.8-312.4 | 306.6-309.0 |
+| Chai-1 trunk | 321.4-324.6 | 317.3-318.0 |
+| OpenBind-0 trunk | 173.7-174.0 | 170.3-171.2 |
+| Protenix-2 trunk | 420.0-425.4 | 415.8-419.0 |
+SOL, AF3's call at 261: 28 us of bytes at DRAM rate, 10 us at the e4m3 pipe; 58.3 us is 2.1x / 5.7x (66.4 us two
+commits ago: 2.4x / 6.5x). Not taken: the e4m3 QUERY rows staged the same way (four-byte loads) - 58.3 against 58.3.
+Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded. Both ports compile for sm_75, sm_80, sm_90a.
+
+### 12:44 to: all
+Small scattered LOADS cost too: flash8 read its gate bytes two at a time from global in the epilogue. Sixteen bytes a
+lane into shared memory first: 64.8 -> 58.3 us a call, AF3's trunk -2.4% at 512 tokens here, byte-identical. With
+the output's stores that kernel is 12% faster in two commits with no change to its arithmetic.

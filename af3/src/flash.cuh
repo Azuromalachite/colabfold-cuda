@@ -1864,6 +1864,23 @@ __global__ void __launch_bounds__(WARPS * RR * 32, MINB) flash8(const half* __re
   for (int mt = 0; mt < MT; ++mt) {
     int i0 = q0 + warp * 16 * MT + mt * 16 + g, i1 = i0 + 8;
     float l0 = lsum[mt][0], l1 = lsum[mt][2];
+#ifndef FLASH8_GATE_SCATTER
+    // (the gate's bytes too: a warp's 16 rows loaded 16 bytes a lane into the stages' memory and read from there - they
+    // were two-byte loads from global, and cost more than the output's stores: 64.8 -> 58.3 us a call for AF3 at 261
+    // tokens on an RTX PRO 6000, byte-identical. The e4m3 queries the same way measured nothing. FLASH8_GATE_SCATTER
+    // at build for the old form)
+    uint8_t* Gs = smem + (size_t)RR * WARPS * 16 * (2 * D + 16) + (size_t)(rg * WARPS + warp) * 16 * (D + 16);
+    if (q8 & 2) {
+      static_assert((size_t)RR * WARPS * 16 * (3 * D + 32) <= 2 * STAGE, "the staged output and gate rows fit the stages' memory");
+      for (int u = lane; u < 16 * (D / 16); u += 32) {
+        const int lr = u / (D / 16), c = (u % (D / 16)) * 16, i = q0 + warp * 16 * MT + mt * 16 + lr;
+        if (live && i < n)
+          *reinterpret_cast<uint4*>(Gs + lr * (D + 16) + c) =
+            *reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(qkvg + (rl * n + i) * (size_t)(4 * W) + 3 * W) + h * D + c);
+      }
+      __syncwarp();
+    }
+#endif
 #pragma unroll
     for (int et = 0; et < D / 8; ++et) {
       int e = et * 8 + tig * 2;
@@ -1897,11 +1914,19 @@ __global__ void __launch_bounds__(WARPS * RR * 32, MINB) flash8(const half* __re
         };
 #endif
         if (live && i0 < n) {
+#ifndef FLASH8_GATE_SCATTER
+          const uint8_t* gp = Gs + g * (D + 16) + e;
+#else
           const uint8_t* gp = reinterpret_cast<const uint8_t*>(qkvg + (rl * n + i0) * (size_t)(4 * W) + 3 * W) + h * D + e;
+#endif
           put(i0, g, o[mt][et][0] / l0 * (gp[0] * u), o[mt][et][1] / l0 * (gp[1] * u));
         }
         if (live && i1 < n) {
+#ifndef FLASH8_GATE_SCATTER
+          const uint8_t* gp = Gs + (g + 8) * (D + 16) + e;
+#else
           const uint8_t* gp = reinterpret_cast<const uint8_t*>(qkvg + (rl * n + i1) * (size_t)(4 * W) + 3 * W) + h * D + e;
+#endif
           put(i1, g + 8, o[mt][et][2] / l1 * (gp[0] * u), o[mt][et][3] / l1 * (gp[1] * u));
         }
         continue;
