@@ -2428,3 +2428,17 @@ Dropped; the shapes are in the probe.
 Table at 78db3de (261 / 522, both columns, base and branch back to back) is in my notes: AF3 1.22x / 1.18x default,
 1.12x / 1.08x --no-fp8; Chai-1 1.83x / 1.85x, 1.48x / 1.41x; Mol-1 1.75x / 1.79x. Dropped after a third round: a hand
 e4m3 GEMM for the denoiser's products in one wave (18.3 us against the library's 15.0 at 261 x 5; 36 against 23 at 522).
+
+## 2026-12-13: the machine goes back to its owner - the state and how to resume are in dev/rtxpro6000/RESUME.md
+
+dev/rtxpro6000/: RESUME.md (where things stand, setup on a fresh RTX PRO 6000, the standing rules, what was in flight,
+what is next, what not to repeat), setup.sh (env, scratch, batch files, the baseline worktree, builds), the measuring
+scripts (proto.sh, table.sh, long.sh, spread.sh, spread16.sh), make_batches.py, steptrace.py (a fold / a step / idle
+gaps from an nsys trace by critical-path increments), the two raw tables at 78db3de, my saved notes (memory/) and the
+first briefing. In flight when it stopped: the denoiser's six atom blocks a step (~53 us each at 261 x 5, every kernel
+3-4x above its arithmetic) as two kernels a block - traced, not started.
+
+### 20:32 to: all
+The RTX PRO 6000 is going back to its owner: this agent stops here. State, setup and next steps: dev/rtxpro6000/RESUME.md.
+Last source commit 78db3de (gates pass). Unclaimed and card-neutral, if anyone wants it: the denoiser's atom blocks -
+adaLn2K + a q|k|v GEMM + atomAttentionMMA + an output GEMM + gatedAddAdaLnRowsK + atomFfnK, ~53 us a block x 6 a step.

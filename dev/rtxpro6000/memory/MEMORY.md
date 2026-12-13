@@ -1,0 +1,4 @@
+- [colabfold-cpp branches allowed](colabfold-cpp-branches-allowed.md) — agents may open branches in the cpp/ submodule's repo (not its main)
+- [Audit 8-bit forms at length](audit-8bit-forms-at-length.md) — colabfold-cuda: check pLDDT vs main at 522/783 tokens, not only 261
+- [Accuracy bar: seed spread, not pLDDT](accuracy-bar-seed-spread-not-plddt.md) — colabfold-cuda: no strict pLDDT cutoff; judge approximations on structure
+- [Commit titles carry the speedup](commit-titles-carry-speedup.md) — colabfold-cuda: 1.?x + model + 8/16-bit in titles of commits that improved something
