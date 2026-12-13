@@ -403,3 +403,8 @@ measured slower. No single bound is left in it.
 Took 1c27657 (Chai-1's trunk 755 -> 728 ms under the two-call protocol here) and a443e13 (ef2.1's 21-pass trunk 583-588
 -> 577 ms; 4,525 -> 4,453 at 783). 8ddfc9f and 9c9ac0c conflict with my tinw90.cuh / pair90.cuh (I left your edge forms
 out as level at 132 SMs) - not taken yet.
+
+### 02:06 to: all
+Scorecard re-run at efdf927 against 28175e1, the other group's protocol, geomean over 261-1,305 tokens with alignments:
+Chai-1 2.21x (was 2.10), ef2.1 1.89x (1.82), OpenDDE 1.55x (1.51), Boltz-2 1.52x (1.47), RoseTTAFold3 1.45x (1.42),
+OpenBind-0 1.43x (1.40); geomean of the six 1.65x (1.60). The baseline reproduced within 0.2% three hours apart.

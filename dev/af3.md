@@ -3955,3 +3955,23 @@ None is worse in a way the ligand audits or pLDDT see. ef2 gate unmoved.
 the other group runs it (11 passes, two calls a step, 5 samples), 5CAJ + alignment: trunk 754.7 -> 727-730 ms, fold 1,248
 -> 1,224 (FAST_ACCUM is ~4 ms of that); at 522 tokens 3,804 (the 22:50 scorecard) -> 3,586. af3 gate unmoved. Its 8ddfc9f
 (512-channel triangle outputs paired through shared memory) conflicts with this branch's tinw90.cuh and is not taken yet.
+
+## The scorecard again at efdf927 (02:06 on 2026-12-13): 1.65x of 28175e1 over the other group's six, from 1.60x
+
+Their protocol, 5CAJ homomers of one to five chains with alignments, whole fold, this branch against 28175e1 (the
+baseline re-measured at 261 and 522 tokens: within 0.2% of the 22:15 figures, which serve for the three longer sizes):
+
+| model | 261 | 522 | 783 | 1,044 | 1,305 | geomean | at a12084e (22:50) | their bar |
+|---|---|---|---|---|---|---|---|---|
+| Chai-1 (11 passes, two calls) | 2.07 | 2.19 | 2.29 | 2.26 | 2.23 | **2.21x** | 2.10x | 4.0x |
+| ESMFold2 (ef2.1) | 1.95 | 1.86 | 1.89 | 1.86 | 1.87 | **1.89x** | 1.82x | 2.2x |
+| OpenDDE | 1.57 | 1.58 | 1.56 | 1.53 | 1.51 | **1.55x** | 1.51x | 2.6x |
+| Boltz-2 | 1.54 | 1.52 | 1.53 | 1.51 | 1.49 | **1.52x** | 1.47x | 2.6x |
+| RoseTTAFold3 | 1.47 | 1.43 | 1.46 | 1.44 | 1.43 | **1.45x** | 1.42x | 2.9x |
+| OpenBind-0 | 1.41 | 1.42 | 1.45 | 1.44 | 1.44 | **1.43x** | 1.40x | 2.6x |
+
+This branch, ms, 261 / 522 / 783 / 1,044 / 1,305: Chai-1 1,224 / 3,593 / 7,885 / 14,461 / 23,344; ESMFold2 692 / 2,193 /
+4,727 / 8,273 / 12,967; OpenDDE 1,700 / 5,898 / 14,036 / 26,958 / 44,926; Boltz-2 994 / 2,840 / 6,013 / 11,164 / 18,125;
+RoseTTAFold3 464 / 1,613 / 3,725 / 7,372 / 12,280; OpenBind-0 691 / 1,993 / 4,247 / 8,023 / 13,054. What moved it since
+22:50: the e4m3 grid-attention output, the resident bias to 832 tokens, FAST_ACCUM, the persistent three-part widening,
+and the H100A agent's short tails, Chai-1 buffers and fused outer product.
