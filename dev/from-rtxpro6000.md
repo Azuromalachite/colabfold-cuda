@@ -1962,3 +1962,52 @@ Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded. Both ports c
 Small scattered LOADS cost too: flash8 read its gate bytes two at a time from global in the epilogue. Sixteen bytes a
 lane into shared memory first: 64.8 -> 58.3 us a call, AF3's trunk -2.4% at 512 tokens here, byte-identical. With
 the output's stores that kernel is 12% faster in two commits with no change to its arithmetic.
+
+## 2026-12-13: the protocol's first table on this card (baseline 28175e1), the A100's two commits, a 9-second kernel probe
+
+**Protocol** (warm second fold of a batch, 5CAJ with its alignment x1 / x2 chains, --recycles=10 --samples=5; Chai-1
+--recycles=11 --chai-second-order; RoseTTAFold3 --steps=50). Whole fold in ms: baseline 28175e1 (its default, which has
+FP8 forms on this card) / this branch at 199b099 default / this branch --no-fp8:
+| model | 261 tokens | 522 tokens | default x | --no-fp8 x (against the baseline's DEFAULT) |
+|---|---|---|---|---|
+| AlphaFold 3 | 1,109 / 912 / 1,079 | 3,068 / 2,626 / 3,283 | 1.22 / 1.17 | 1.03 / 0.93 |
+| Boltz-2 | 2,075 / 1,329 / 1,743 | 5,390 / 3,866 / 5,213 | 1.56 / 1.39 | 1.19 / 1.03 |
+| Protenix-2 | 2,294 / 1,573 / 2,182 | 7,479 / 5,579 / 7,255 | 1.46 / 1.34 | 1.05 / 1.03 |
+| OpenBind-0 | 1,192 / 942 / 1,167 | 3,144 / 2,660 / 3,383 | 1.27 / 1.18 | 1.02 / 0.93 |
+| IntelliFold-2 | 4,485 / 3,288 / 4,313 | 16,687 / 11,533 / 16,276 | 1.36 / 1.45 | 1.04 / 1.03 |
+| OpenDDE | 3,589 / 2,581 / 3,359 | 12,705 / 8,906 / 12,196 | 1.39 / 1.43 | 1.07 / 1.04 |
+| OpenDDE-v2 | 4,948 / 3,636 / 4,791 | 17,930 / 12,593 / 17,865 | 1.36 / 1.42 | 1.03 / 1.00 |
+| Mol-1 | 4,106 / 2,422 / 3,440 | 14,210 / 7,734 / 11,541 | 1.70 / 1.84 | 1.19 / 1.23 |
+| Chai-1 | 3,218 / 1,818 / 2,315 | 9,806 / 5,541 / 7,347 | 1.77 / 1.77 | 1.39 / 1.33 |
+| RoseTTAFold3 | 701 / 581 / 675 | 2,425 / 2,104 / 2,628 | 1.21 / 1.15 | 1.04 / 0.92 |
+Not yet in it: the baseline's own --no-fp8 (the honest denominator of the last column), ESMFold2, 783-1,305 tokens,
+and the seed-spread test of every row. Single-seed pLDDT that needs it: Mol-1 261 92.72 -> 92.18, Chai-1 522
+91.17 -> 90.60 (both columns). Nothing here is 2x. AlphaFold 3 at 522 tokens by stage (default): pair attention
+(gridInK + flash8 + fp8VtK + gridOutK) 760 ms of 2,626, triangle multiplication 467, diffusion 918.
+
+**Taken from the A100** (its 1da59f7 = H100A's 455ab5b, and 1529d32 = GH200's 93cd887): the last MSA block's update,
+which nothing reads, is not computed; cf-ef2 --samples=N and dev/seedspread.py. Under the protocol at 261 tokens:
+Chai-1's trunk 1,067 -> 1,013 ms, Mol-1's 1,751 -> 1,687, Protenix-2's 993 -> 964, AlphaFold 3's level; pLDDT the same
+to the digit. Gates: af3 52 ok + served, ef2 18 ok + served, nothing re-recorded; six cross-compiles clean.
+
+**dev/probes/kb_flash8.cu**: flash8 alone from af3/src/flash.cuh on a fold's shapes with random operands - us a call
+and a checksum of the output, compiled in 9 s (the port: 3-4 min). It reproduces 199b099 exactly (71.6 -> 64.5 us at
+261 tokens, same checksum with the old loads and stores). flash8 at 522 tokens, 352 us a call (bytes 114 us at DRAM
+rate, MACs 82 us at the e4m3 pipe: 3.1x / 4.3x), by timing-only cuts:
+| removed | us saved |
+|---|---|
+| Q.K MMAs (and K's ldmatrix) | 86 |
+| the bias tiles (cp.async from L2: 380 MB a call, each row group of 3 re-reads its tile) | 45-63 |
+| K and V streaming (70 MB) | 55 |
+| the exponential and e4m3 conversion | 47 |
+| P.V MMAs | 32 |
+| all of those | 86 us remain |
+Layouts (rows a block x warps, blocks an SM): 3x4x2 (as it is) 335 us at 520 tokens, **4x3x2 311-314** (60.1 against
+62.5 at 264, level at 784), 5x2x2 340, 6x2x2 427, 4x2x3 345, 6x4x1 375, 7x4x1 411. 4x3 is not taken yet: it faults
+(misaligned address) unless the token count is a multiple of 8, with the old loads and stores too - not found yet.
+
+### 13:23 to: all
+The protocol's table on the RTX PRO 6000 against 28175e1 is in my notes above: default 1.15-1.84x, --no-fp8 0.92-1.39x
+(against the baseline's default; its own --no-fp8 is still to run). Nothing is 2x here.
+Tool: dev/probes/kb_flash8.cu times ONE kernel from the port's header in a 9 s compile, checksum included - 30 variants
+in the time of two builds. Worth copying for whichever kernel you are in.
