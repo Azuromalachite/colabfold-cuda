@@ -4249,3 +4249,28 @@ millisecond (1,671.6 / 1,672.3 against 1,671.4 / 1,671.6 ms at 261 tokens), wher
 The standalone harnesses of this section were compiled without it too; the pair attention's rewrites re-timed with
 it: the kernel 137 / 665 / 2,018 us, gate rows staged 150 / 761 / 2,294, query rows staged 142 / 710 / 2,141, both 146
 / 747 / 2,270, queries pre-scaled 136 / 688 / 2,118 - the same verdicts.
+
+### AlphaFold 3's triangle input kernel a term at a time: its weight fragments out of shared memory (A100, 2026-12-13, nothing taken)
+
+triIn256K<128, 4, bf16, 1, false, bf16, 2> (111 ms of a 261-token fold) alone, compiled as the fold is
+(dev/probes/a100-triangle-input-128-bench.cu with a100-triangle-input-128-ablation.patch; us a call at 261 / 522 / 783):
+
+| arm | 261 | 522 | 783 |
+|---|---|---|---|
+| the kernel | 99.8 | 311 | 650 |
+| no MMAs | 97.0 | 307 | 643 |
+| no weight copies after the first step | 92.9 | 290 | 606 |
+| no a / b plane stores | 95.6 | 296 | 617 |
+| no epilogue (sigmoid, mask, staging) | 91.2 | 285 | 594 |
+| no gating-output stores | 96.3 | 297 | 622 |
+| weight fragments constants (no ldmatrix) | 88.6 | 276 | 578 |
+| MMAs, copies, epilogue and all stores off | 79.2 | 253 | 527 |
+| ... and no ldmatrix | 35.5 | 115 | 239 |
+| the rows' LayerNorm and fragments alone | 27.9 | 91 | 189 |
+
+The 320 ldmatrix a thread (two a k-step, twenty steps) are 44 of the stripped kernel's 79 us; the MMAs they feed are 3.
+Tried on that:
+- three or four row tiles a warp (each fragment feeding 6 or 8 MMAs, two blocks an SM): 115 / 376 / 794 and 122 / 376 /
+  765 - slower: eight warps an SM lose more than the halved loads return (the transition kernel's verdict again);
+- the a / b staging stored a 32-bit word a row pair (the even row's lane stores its neighbour's half, by a shuffle; the
+  same bytes): 106.8 / 332 / 692 - the two-byte stores sharing a word were not the cost, the shuffles are.

@@ -1,0 +1,115 @@
+--- /home/ubuntu/cfc-a100/af3/src/fused256.cuh	2026-12-13 16:27:09.127381208 +0000
++++ af3/src/fused256.cuh	2026-12-13 20:10:13.343677308 +0000
+@@ -707,6 +707,9 @@
+       __syncthreads();                  // the round's warps have their fragments: the next round's rows go there
+     }
+   }
++#ifdef A_LNONLY
++  if (true) { if (threadIdx.x == 0 && blockIdx.x == 0) a[0] = TA((float)(xa[0][0][0] & 1u)); return; }
++#endif
+   const int lrBase = warp * (16 * MT) + g;
+   const int ch0 = (int)threadIdx.x / (R / 8), r8 = ((int)threadIdx.x % (R / 8)) * 8;
+   float m0[MT], m1[MT];
+@@ -725,25 +728,43 @@
+ #if LF_REG_STAGES
+     __syncthreads();
+ #else
++#ifdef A_W
++    if (it < 2) { cpWait<0>(); __syncthreads(); if (it == 0) issue(stepOf(1), 1); }
++#else
+     cpWait<0>();
+     __syncthreads();
+     if (it + 1 < steps) issue(stepOf(it + 1), st ^ 1);
+ #endif
++#endif
+     const half *w0 = W0(st), *w1 = W1(st);
+     float p[MT][NC / 8][4] = {}, q[MT][NC / 8][4] = {};
+     const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+     // each k step's weight fragment loaded ahead of the previous half-step's MMAs (8 regs instead of 16,
+     // keeping 4-warp MT=2 at C=128 and 16-warp XROUNDS=8 at C=256 inside 128 registers); each sum's k order unchanged
+     uint32_t f0[4], f1[4];
++#ifdef A_LD
++    f0[0] = f0[1] = f0[2] = f0[3] = 0x3c003c00u; f1[0] = f1[1] = f1[2] = f1[3] = 0x3c003c00u;
++#else
+     ldsm4t(f0, w0 + sw(kl, cl));
++#endif
+ #pragma unroll
+     for (int ks = 0; ks < KS; ++ks) {
++#ifndef A_LD
+       ldsm4t(f1, w1 + sw(ks * 16 + kl, cl));
++#endif
+ #pragma unroll
++#ifdef A_MMA
++      for (int mt = 0; mt < MT; ++mt) { p[mt][0][0] += (float)((xa[mt][ks][0] ^ f0[0]) & 3u); p[mt][1][3] += (float)((xa[mt][ks][3] ^ f0[2]) & 3u); q[mt][0][1] += (float)((xa[mt][ks][1] ^ f1[0]) & 3u); q[mt][1][2] += (float)((xa[mt][ks][2] ^ f1[3]) & 3u); }
++#else
+       for (int mt = 0; mt < MT; ++mt) { mma16816(p[mt][0], xa[mt][ks], f0[0], f0[1]); mma16816(p[mt][1], xa[mt][ks], f0[2], f0[3]); }
++#endif
++#ifndef A_LD
+       if (ks + 1 < KS) ldsm4t(f0, w0 + sw((ks + 1) * 16 + kl, cl));
++#endif
+ #pragma unroll
++#ifndef A_MMA
+       for (int mt = 0; mt < MT; ++mt) { mma16816(q[mt][0], xa[mt][ks], f1[0], f1[1]); mma16816(q[mt][1], xa[mt][ks], f1[2], f1[3]); }
++#endif
+     }
+     if constexpr (BIAS) {
+ #pragma unroll
+@@ -789,7 +810,12 @@
+                 *reinterpret_cast<uint2*>(t2 + (size_t)qa * C + c0 + c) = *reinterpret_cast<const uint2*>(e);
+               }
+             } else {
+-              if (qa < pp) *reinterpret_cast<uint4*>(t2 + (size_t)qa * C + c0 + c) = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
++#ifdef A_T2
++              if (qa < pp && qa == 0 && c == 0)
++#else
++              if (qa < pp)
++#endif
++                *reinterpret_cast<uint4*>(t2 + (size_t)qa * C + c0 + c) = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
+             }
+           }
+           __syncwarp();
+@@ -819,10 +845,32 @@
+ #pragma unroll
+         for (int nt = 0; nt < NC / 8; ++nt) {
+           int ch = nt * 4 + tig;
++#ifdef N_PAIR
++          // (rows g and g ^ 1 are the two halves of one 32-bit word of the staging: the even row's lane stores both -
++          // 16 words in 16 banks where 32 two-byte stores shared them two a word)
++          if constexpr (sizeof(TA) == 2) {
++            auto bits = [](TA v) { return (uint32_t)*reinterpret_cast<const uint16_t*>(&v); };
++            const uint32_t v0 = bits(TA(p[mt][nt][0] * sigmH(q[mt][nt][0]) * m0[mt])), v1 = bits(TA(p[mt][nt][1] * sigmH(q[mt][nt][1]) * m0[mt]));
++            const uint32_t v2 = bits(TA(p[mt][nt][2] * sigmH(q[mt][nt][2]) * m1[mt])), v3 = bits(TA(p[mt][nt][3] * sigmH(q[mt][nt][3]) * m1[mt]));
++            const uint32_t w01 = __shfl_xor_sync(~0u, v0 | (v1 << 16), 4), w23 = __shfl_xor_sync(~0u, v2 | (v3 << 16), 4);
++            if (!(g & 1)) {
++              *reinterpret_cast<uint32_t*>(Ta + ch * LDT + lr0) = v0 | (w01 << 16);
++              *reinterpret_cast<uint32_t*>(Tb + ch * LDT + lr0) = v1 | (w01 & 0xFFFF0000u);
++              *reinterpret_cast<uint32_t*>(Ta + ch * LDT + lr1) = v2 | (w23 << 16);
++              *reinterpret_cast<uint32_t*>(Tb + ch * LDT + lr1) = v3 | (w23 & 0xFFFF0000u);
++            }
++          } else
++#endif
++          {
++#ifdef A_EP
++          if (g == 0 && tig == 0) Ta[ch * LDT + lr0] = TA(p[mt][nt][0] + q[mt][nt][0] + p[mt][nt][1] + q[mt][nt][1] + p[mt][nt][2] + q[mt][nt][2] + p[mt][nt][3] + q[mt][nt][3]);
++#else
+           Ta[ch * LDT + lr0] = TA(p[mt][nt][0] * sigmH(q[mt][nt][0]) * m0[mt]);
+           Tb[ch * LDT + lr0] = TA(p[mt][nt][1] * sigmH(q[mt][nt][1]) * m0[mt]);
+           Ta[ch * LDT + lr1] = TA(p[mt][nt][2] * sigmH(q[mt][nt][2]) * m1[mt]);
+           Tb[ch * LDT + lr1] = TA(p[mt][nt][3] * sigmH(q[mt][nt][3]) * m1[mt]);
++#endif
++          }
+         }
+       }
+       __syncthreads();
+@@ -831,7 +879,11 @@
+         if ((CH * (R / 8)) % NTH != 0 && it_ * NTH + (int)threadIdx.x >= CH * (R / 8)) break;
+         int ch = ch0 + it_ * (NTH / (R / 8));
+         unsigned row = row0 + r8;
++#ifdef A_OUT
++        if (row < cs && row == 0 && ch == 0 && j == 0) {
++#else
+         if (row < cs) {
++#endif
+           size_t at = (size_t)(j * CH + ch) * cs + row;
+           // (8 rows: 16 bytes of a 16-bit operand, 8 of an FP8 one)
+           using V8 = std::conditional_t<sizeof(TA) == 1, uint2, uint4>;
