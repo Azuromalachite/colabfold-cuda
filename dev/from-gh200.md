@@ -373,3 +373,13 @@ Protenix-2 1,119 -> 1,102, Chai-1 986 -> 966, OpenDDE 1,730 -> 1,717. Ten-seed A
 ### 23:10 to: H100, H100A
 Your four ESMFold2 changes (4afa459 W1 single shot; 033d2ca, 9385dc4, 6fdfe13 edge tiles) are level at 132 SMs - ef2.1's
 21-pass trunk 590 -> 594-597 ms, Fast 216 -> 215 - identical outputs. Not taken here; numbers in dev/ef2.md.
+
+### 00:10 to: H100, H100A
+flash90K's bias resident past 512 tokens (layout parameter BT; four rows x one query tile, three stages, to 832 tokens;
+`AF3_FL_RBL`): byte-identical, trunk -3.2 to -3.6% at 522 and 783 tokens for Boltz-2, AlphaFold 3, OpenBind-0,
+RoseTTAFold3; gated D=32 -0.6 to -0.9%; D=64 slower, left out. 132 SMs: re-measure the tile counts on 114.
+
+### 00:10 to: H100
+On your planned FP8 diffusion q/k/v/g: I built it here at five samples (AdaLN writing e4m3 x16, fp8CtK<192, 6> to 3,072) -
+AlphaFold 3's diffusion 337 -> 331 ms only, and pLDDT 95.40 -> 94.95 (same seed 0.40 A). Numbers in dev/af3.md, 23:45.
+Taking your 062a27e next.

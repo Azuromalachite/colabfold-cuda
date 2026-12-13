@@ -150,7 +150,8 @@ FL90_DEVI void ldsm4x(uint32_t (&r)[4], uint32_t a) {
 // all tiles >= 2 KB aligned) lets RB run NST = 4 stages for both AF3 (Q8) and AF2 (f16 Q, noGate), and 1-slot QG lets gated
 // D = 32 models (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1) run RB too. SPLIT_TAIL handles odd query-tile counts (QQ = false,
 // e.g. 5CAJ n = 261, qt = 5) with 4-head lockstep + tail-steal so zero padded query tiles are computed.
-template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB, bool GATED = false>
+// (BT: the resident bias's key tiles a query tile - 8 to 512 tokens; 18 with two stages holds 1,152 tokens' bias, 147 KB)
+template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB, bool GATED = false, int BT = 8>
 struct RBLay {
   static constexpr int KV_B = BK * D * 2;
   static constexpr int K_B = K8 ? (BK * D) : KV_B;
@@ -167,7 +168,7 @@ struct RBLay {
   static constexpr int O_QGS = O_ONES + 2048;
   static constexpr int O_YS = O_QGS + QSLOTS * QGB;
   static constexpr int O_BIASR = O_YS + R * BQ * D * 2;
-  static constexpr int BIASR_T = TQ * 8;
+  static constexpr int BIASR_T = TQ * BT;
   static constexpr int O_BARS = RB ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
   static constexpr int BYTES = O_BARS + (2 * NST + 2 * QSLOTS + 2) * 8;
   static constexpr int THREADS = R * 128 + 32;
@@ -184,10 +185,10 @@ static_assert(RBLay<4, 4, 32, true, true, true, false, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "flash90 RB 4s 2Q (D=64 Q8/G8 gated) smem");
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false>
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8>
 __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
-  using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED>;
+  using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT>;
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
   constexpr int RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -671,6 +672,23 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 continue;
               }
             }
+            // (THE BIAS RESIDENT PAST 512 TOKENS. The streamed form delivers two 8 KB bias tiles with every 12 KB of keys and
+            // values - at 1,044 tokens 9 GB of bias a call against 7 GB of keys and values, and the call (1.26 ms) is what
+            // 16 GB cost through 132 TMA ports. A (head, query tile)'s bias is the same for every row: four rows x one
+            // query tile a block with two stages leaves 147 KB, 18 key tiles = 1,152 tokens. AF3_FL_RBL=0 for the streamed)
+            static const bool rbLong = !(getenv("AF3_FL_RBL") && !atoi(getenv("AF3_FL_RBL")));
+            if (rb && rbLong && n > 512 && n <= 13 * BK) {
+              const int g1 = std::min(heads * rg4, sms / qt1);
+              if (g1 >= heads && heads * rg4 >= g1) {
+                using LL = RBLay<4, 3, 32, true, false, true, true, false, 13>;
+                static_assert(LL::BYTES <= 232448, "flash90 RB long smem");
+                auto kernel = flash90K<4, 3, OT, 1, 32, true, false, true, true, true, false, false, 13>;
+                static LF_TLS bool ready = false;
+                if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LL::BYTES)); ready = true; }
+                kernel<<<(unsigned)(g1 * qt1), LL::THREADS, LL::BYTES, STREAM>>>(p);
+                continue;
+              }
+            }
             // n > 512 (or AF3_FL_RB=0): 2 rows x 2 qt, 4 stages (tightened K8 slot + 0 dead gate regs)
             p.items = qtp * rg2 * heads;
             using LS = RBLay<4, 4, 32, true, true, true, false>;
@@ -852,6 +870,20 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
           continue;
         }
       }
+      // (the bias resident past 512 tokens, as the ungated form's: four rows x one query tile, three stages, 13 key tiles)
+      static const bool rbLongG = !(getenv("AF3_FL_RBL") && !atoi(getenv("AF3_FL_RBL")));
+      if (rb && rbLongG && n > 512 && n <= 13 * BK) {
+        const int g1 = std::min(heads * rg4, sms / qt1);
+        if (g1 >= heads && heads * rg4 >= g1) {
+          using LL = RBLay<4, 3, 32, true, false, true, true, true, 13>;
+          static_assert(LL::BYTES <= 232448, "flash90 RB long gated smem");
+          auto kernel = flash90K<4, 3, uint8_t, 1, 32, true, false, true, true, true, true, false, 13>;
+          static LF_TLS bool ready = false;
+          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LL::BYTES)); ready = true; }
+          kernel<<<(unsigned)(g1 * qt1), LL::THREADS, LL::BYTES, STREAM>>>(p);
+          continue;
+        }
+      }
       p.items = qtp * rg2 * heads;
       using LGS = RBLay<4, 4, 32, true, true, true, false, true>;
       auto launchS = [&](auto shortKeys) {
@@ -878,6 +910,8 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
           continue;
         }
       }
+      // (the same past 512 tokens for the 64-wide heads, two rows x one query tile, was SLOWER: Chai-1's trunk +1.9% at 522
+      // tokens, IntelliFold-2's +1.3% - half the warps a block for the same bias)
       using L64S = RBLay<2, 4, 64, true, false, true, false, true>;
       auto launchS = [&](auto shortKeys) {
         constexpr bool tail = decltype(shortKeys)::value;

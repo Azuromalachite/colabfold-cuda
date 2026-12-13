@@ -3859,3 +3859,41 @@ would beat it is an e4m3 form (x from the AdaLN's second output), worth perhaps 
 Protocol profile of AlphaFold 3 at this commit, ms of 714: flash90K 71.7 (1,184 calls, 60.6 us), tok90K 68.8 (14.3 us),
 the q/k/v/g GEMM 57.5, goutTrans90K 51.3, fp8CtK 48.2 (5.0 us), gin90K 40.6, tin90K 40.2, upSwiglu90K 37.7 (7.9 us), toutg90K
 32.3, atomFfn90LnK 28.2, the two AdaLNs 37.0.
+
+**Tried and not kept (23:45): an e4m3 q/k/v/g product in the denoiser at five samples.** The AdaLN writes its output e4m3
+at 16 (`ADALN_E8`; only this projection reads it) and `fp8CtK<192, 6>` takes 1,305 x 768 -> 3,072. AlphaFold 3 under the
+protocol, off / on / off / on: diffusion 337.3 / 332.2 / 337.3 / 330.8 ms - 1.2 us of the library's 12 a call, not the 6 the
+MAC count offers (the kernel's twelve k-steps a block are its latency, as for the down projection at 5.0 us) - and pLDDT
+95.40 -> 94.95, the same seed 0.40 A. Six milliseconds for half a point: no.
+
+## The pair attention's bias resident past 512 tokens (GH200, 00:10 on 2026-12-13)
+
+**Where length is decided.** Boltz-2 at 1,044 tokens under the protocol (5CAJ x 4 with alignments): 11,416 ms, of which the
+streamed flash90K (two rows x two query tiles a block, four stages) is 3,985 ms - 35.5%, 1.26 ms a call. Its speed of light
+on this card, per call at 1,044 tokens:
+- products: scores 1.46e11 MACs e4m3 (148 us at 981 T MAC/s), values 1.46e11 f16 (297 us), the row sums ~74: ~520 us of the
+  tensor pipe;
+- arithmetic: per 64-key tile and thread 8 bias loads, 16 max, 16 subtract, 16 f16x2 exponentials = 52 instructions; 302 K
+  stages x 512 threads x 52 = 8.0e9 thread-instructions = ~335 us at 2.4e13 a second;
+- delivery: 9.1 GB of bias and 7.1 GB of keys and values through TMA from L2 (12.3 TB/s over 132 ports: 1.3 ms if it were
+  the only path - it is not: the ablation below says the bias's bytes are a small part).
+The pipe and the arithmetic share a warp's time, so ~0.85 ms is the floor of this design; the kernel is at 1.5x of it.
+
+**The change.** A (head, query tile)'s bias is the same for every row, and to 512 tokens a block already keeps it (RB). The
+layout takes its bias tiles as a parameter (`BT`): four rows x one query tile, three stages, 13 key tiles = 832 tokens in
+231 KB. Byte-identical. Protocol folds, 5CAJ homomers with alignments, `AF3_FL_RBL=0 / 1`, trunk ms:
+
+| | 522 tokens | 783 tokens |
+|---|---|---|
+| Boltz-2 | 2,124.3 -> 2,056.2 (-3.2%; fold 2,977 -> 2,905) | 4,966.4 -> 4,787.0 (-3.6%; fold 6,375 -> 6,184) |
+| AlphaFold 3 | 1,328.9 -> 1,283.4 (-3.4%) | |
+| OpenBind-0 | 1,332.3 -> 1,285.3 (-3.5%) | |
+| RoseTTAFold3 | 1,418.5 -> 1,370.4 (-3.4%) | |
+| Protenix-2 (gated form) | 2,737.9 -> 2,722.5 (-0.6%) | |
+| OpenDDE (gated form) | 4,458.5 -> 4,420.6 (-0.9%) | |
+
+Measured and not kept: two stages and 18 key tiles (1,152 tokens) - 783 tokens -1.6% where three stages give -3.6%, and
+1,044 tokens +1.6% (119 blocks for 132 SMs there, and two stages starve the ring); the 64-wide gated heads at two rows a
+block - Chai-1's trunk +1.9% at 522 tokens, IntelliFold-2's +1.3%. So the bias is ~3.5% of the kernel's fold share, not the
+57% its bytes suggested: flash90K at length is bound by its products and arithmetic, as the RTX PRO 6000 agent's ablations of
+flash8 also read. af3 and af2 gates pass unmoved (neither has a case past 512 tokens: the eight models above are the check).
