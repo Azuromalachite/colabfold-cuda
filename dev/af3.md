@@ -4118,3 +4118,25 @@ bytes are packed once on the host side of the same rule and were not counted.
 
 (The 522 / 783 inputs are 5CAJ twice / three times over, so the whole-complex distance is the chains' placement and
 wide in both columns.) Chai-1's pLDDT shift is the largest on the branch and has not been bisected.
+
+### The diffusion attention's q | k | v | gate projection in INT8: faster, dropped for ligand geometry (A100, 2026-12-13)
+
+The diffusion transformer's 768 -> 3,072 projection as upi8's kernel in a plain form (P = 1: no epilogue but the
+scales), its rows written s8 at the row's own maximum by the block's first adaptive LayerNorm - the transition's
+arrangement, one block earlier (dev/probes/a100-diffusion-qkv-int8.patch; every residual-form model with a 768-wide
+transformer takes it: AlphaFold 3, Boltz-2, Protenix-2, OpenDDE, Mol-1, IntelliFold-2). Speed: the product 152 -> 112
+ms of a 261-token fold (31.6 -> 23.4 us a call), diffusion 822 -> 787 ms at 261 and 1,566 -> 1,475 at 522, the fold
+-2.3% / -1.7%. `--no-fp8` reaches none of it.
+Accuracy: seed-spread (8 seeds, against the head) passes on structure everywhere - AlphaFold 3 at 261 median 0.598 ->
+0.591 A with pLDDT -0.17, at 522 chains 0.812 -> 0.808 with pLDDT -0.14, Protenix-2 at 522 pLDDT -0.01 - but the gate's
+ligand cases lose bond geometry: glycerol + phosphoserine bond rms 0.036 -> 0.048 A, the kitchen sink 0.043 -> 0.059,
+the glycan 0.016 -> 0.034 (its pLDDT 46.2 -> 43.5), and single-sequence 6MRR's pLDDT 87.8 -> 86.7. The transition's s8
+rows cost none of that; the attention's queries and keys do. Not taken: 2% of a fold for twice a glycan's bond error.
+
+### The pair attention is not bound by its staging (A100, 2026-12-13)
+
+flashGrid2R<32, 2, 48, 2, 2> timed alone on random operands (dev/probes/a100-pair-attention-staging-ablation.cu, which
+includes the real kernel): 148 / 704 / 2,099 us a call at 261 / 522 / 783 tokens, the fold's own figures. With every K
+and V load pointed at one hot line - the staging traffic gone - 155 / 771 / 2,131: no faster. So halving K and V's
+bytes (an s8 form) has nothing to win there; the kernel is its softmax arithmetic and MMAs. (The same switch on the
+bias is 10-20x SLOWER: a constant bias defeats the speculative softmax.)

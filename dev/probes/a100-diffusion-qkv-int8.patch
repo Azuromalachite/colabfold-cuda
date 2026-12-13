@@ -1,0 +1,127 @@
+diff --git a/af3/src/diffusion.cuh b/af3/src/diffusion.cuh
+index d8f77574..0f2d0ed1 100644
+--- a/af3/src/diffusion.cuh
++++ b/af3/src/diffusion.cuh
+@@ -1546,7 +1546,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int
+     // (an Ampere card's INT8 transition: the widening and SwiGLU one s8 kernel, upi8.cuh, its rows written s8 by the adaptive
+     // LayerNorm below. Not the blocks whose transition reads the block's input - Chai-1, RoseTTAFold3: theirs already runs
+     // beside the attention on a second stream, and the s8 form was level there, 588 -> 586 and 211 -> 218 ms)
+-    const int8_t* upW8 = nullptr; int8_t* tn8 = nullptr;
++    const int8_t* upW8 = nullptr; int8_t* tn8 = nullptr; const int8_t* qkW8 = nullptr; int8_t* x8 = nullptr;
+     if constexpr (std::is_same_v<T, half>) {
+       if (!tok && !noResidual && C == upi8::K && I == upi8::I && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0 && upi8::has() && !fp8TriHopper()) {
+         bool up3; const std::string wn = upGatedTransition1(B, C, I, up3);
+@@ -1564,6 +1564,23 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int
+         });
+         tn8 = scratch<int8_t>("dt.tns8", prows * upi8::LDX);
+       }
++      // (...and the attention's q | k | v | gate projection the same way: its rows s8 from the block's first adaptive
++      // LayerNorm, the product upi8's plain form)
++      if (!tok && !noResidual && C == upi8::K && Wd == upi8::K && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0 &&
++          upi8::hasPlain() && !fp8TriHopper()) {
++        const std::string wq8 = qkvgWeight(B, C, Wd, false);
++        const half* wqh = Wh(wq8);
++        qkW8 = (const int8_t*)i8Packed(wq8 + "~upi8", upi8::packedBytesPlain(), [&](unsigned char* d) {
++          static LF_TLS cudaStream_t side = nullptr;
++          if (!side) CK(cudaStreamCreate(&side));
++          cudaStreamCaptureStatus cap; CK(cudaStreamIsCapturing(STREAM, &cap));
++          if (cap == cudaStreamCaptureStatusNone) CK(cudaStreamSynchronize(STREAM));
++          upi8::packK<<<(4 * upi8::K + 127) / 128, 128, 0, side>>>(wqh, (int8_t*)d, 4 * upi8::K);
++          CK(cudaStreamSynchronize(side));
++        });
++        x8 = scratch<int8_t>("dt.xs8", prows * upi8::LDX);
++        zeroOnce(x8, prows * upi8::LDX);      // (the padded rows past krows: zero rows at a zero step, zero products)
++      }
+     }
+     if (krows) {
+       if (noResidual)
+@@ -1571,13 +1588,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int
+                          at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n, false,
+                          at(g + 2 * C, ldn), at(g + 3 * C, ldn), at(tn, C),
+                          b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr);
+-      else
++      else {
++        if (x8) ADALN_E8 = -1.f;
+         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
+-                         at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n);
++                         at(g, ldn), at(g + C, ldn), ldn, x8 ? reinterpret_cast<T*>(x8) : at(x, C), krows, C, n);
++        ADALN_E8 = 0.f;
++      }
+     }
+     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
+     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
+-    { std::string wq = qkvgWeight(B, C, Wd, false); if (grows) { TuneLinear tune; linear<T, T>(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq); } }
++    if (x8) { if constexpr (std::is_same_v<T, half>) upi8::runPlain(x8, qkW8, qkvg, grows); }
++    else { std::string wq = qkvgWeight(B, C, Wd, false); if (grows) { TuneLinear tune; linear<T, T>(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq); } }
+     bool kqNorm = hasW(B + ".queryLayerNormScale");
+     if (kqNorm && krows) {
+       if (Wd == 768)
+diff --git a/af3/src/upi8.cuh b/af3/src/upi8.cuh
+index e1ba594f..acdf3a7c 100644
+--- a/af3/src/upi8.cuh
++++ b/af3/src/upi8.cuh
+@@ -14,7 +14,8 @@ constexpr int WM = 2, RM = 5, KC = 64, ST = 3, BM = WM * RM * 16, LD = KC + 16;
+ // P parts a row: [a | b], or [a | b | u] (Boltz-2's conditioned up-gate: swish(a) * b * u). A warp's columns are CN / P
+ // n-tiles of each part: a block is eight warps (sixteen spill their 120 accumulators), 128 columns of the output or 64.
+ template <int P> struct Geo {
+-  static constexpr int N = P * I, CN = P == 2 ? 8 : 6, WN = 4, CP = CN / P;
++  // (P = 1: a plain product, no epilogue but the scales - the attention's q | k | v | gate projection, 768 -> 3,072)
++  static constexpr int IW = P == 1 ? 4 * K : I, N = P * IW, CN = P == 3 ? 6 : 8, WN = 4, CP = CN / P;
+   static constexpr int BN = WN * CN * 8, TH = WM * WN * 32;
+   // (...and, after the stages, a warp's 16 x CP * 8 output tile of f16 staged for 16-byte stores: ti8w's form - the RTX PRO
+   // 6000 agent's 3cd92b7 - where a thread stored each gated pair with a four-byte store)
+@@ -60,7 +61,7 @@ __global__ void __launch_bounds__(Geo<P>::TH, 1) upK(const int8_t* __restrict__
+       if (p < BN * Q) {
+         const int bc = p / Q, q = p % Q;
+         const int wc = bc % (CN * 8);
+-        const int n = (wc / (CP * 8)) * I + i0 + (bc / (CN * 8)) * (CP * 8) + wc % (CP * 8);
++        const int n = (wc / (CP * 8)) * G::IW + i0 + (bc / (CN * 8)) * (CP * 8) + wc % (CP * 8);
+         cpAsync16(dst + (BM + bc) * LD + q * 16, W + (size_t)n * K + k0 + q * 16, true);
+       }
+     }
+@@ -117,7 +118,14 @@ __global__ void __launch_bounds__(Geo<P>::TH, 1) upK(const int8_t* __restrict__
+ #pragma unroll
+     for (int nt = 0; nt < CP; ++nt) {
+       const int c = i0 + wn * (CP * 8) + nt * 8 + tig * 2;
+-      const float2 ca = __ldg(reinterpret_cast<const float2*>(cs + c)), cb = __ldg(reinterpret_cast<const float2*>(cs + I + c));
++      const float2 ca = __ldg(reinterpret_cast<const float2*>(cs + c));
++      unsigned char* Os = sm + G::OUT + (size_t)warp * 16 * G::LDO;
++      const int ob = (nt * 8 + tig * 2) * 2;
++      if constexpr (P == 1) {
++        *reinterpret_cast<half2*>(Os + g * G::LDO + ob) = __floats2half2_rn((float)acc[r][nt][0] * (s0 * ca.x), (float)acc[r][nt][1] * (s0 * ca.y));
++        *reinterpret_cast<half2*>(Os + (g + 8) * G::LDO + ob) = __floats2half2_rn((float)acc[r][nt][2] * (s1 * ca.x), (float)acc[r][nt][3] * (s1 * ca.y));
++      } else {
++      const float2 cb = __ldg(reinterpret_cast<const float2*>(cs + I + c));
+       const float a0 = (float)acc[r][nt][0] * (s0 * ca.x), a1 = (float)acc[r][nt][1] * (s0 * ca.y);
+       const float a2 = (float)acc[r][nt][2] * (s1 * ca.x), a3 = (float)acc[r][nt][3] * (s1 * ca.y);
+       float b0 = (float)acc[r][nt + CP][0] * (s0 * cb.x), b1 = (float)acc[r][nt + CP][1] * (s0 * cb.y);
+@@ -127,10 +135,9 @@ __global__ void __launch_bounds__(Geo<P>::TH, 1) upK(const int8_t* __restrict__
+         b0 *= (float)acc[r][nt + 2 * CP][0] * (s0 * cu.x); b1 *= (float)acc[r][nt + 2 * CP][1] * (s0 * cu.y);
+         b2 *= (float)acc[r][nt + 2 * CP][2] * (s1 * cu.x); b3 *= (float)acc[r][nt + 2 * CP][3] * (s1 * cu.y);
+       }
+-      unsigned char* Os = sm + G::OUT + (size_t)warp * 16 * G::LDO;
+-      const int ob = (nt * 8 + tig * 2) * 2;
+       *reinterpret_cast<half2*>(Os + g * G::LDO + ob) = __floats2half2_rn(a0 * sigmH(a0) * b0, a1 * sigmH(a1) * b1);
+       *reinterpret_cast<half2*>(Os + (g + 8) * G::LDO + ob) = __floats2half2_rn(a2 * sigmH(a2) * b2, a3 * sigmH(a3) * b3);
++      }
+     }
+     {
+       __syncwarp();
+@@ -140,7 +147,7 @@ __global__ void __launch_bounds__(Geo<P>::TH, 1) upK(const int8_t* __restrict__
+       for (int k = 0; k < CP / 2; ++k) {
+         const int p = lane + k * 32, orow = p / CP, oc = (p % CP) * 16;
+         if (rb + orow < M)
+-          *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(Y) + ((size_t)(rb + orow) * I + cb0) * 2 + oc) = *reinterpret_cast<const uint4*>(Os + orow * G::LDO + oc);
++          *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(Y) + ((size_t)(rb + orow) * G::IW + cb0) * 2 + oc) = *reinterpret_cast<const uint4*>(Os + orow * G::LDO + oc);
+       }
+       __syncwarp();
+     }
+@@ -155,5 +162,8 @@ template <int P> inline void launch(const int8_t* X, const int8_t* W, half* Y, s
+   upK<P><<<(unsigned)((rows + BM - 1) / BM * ((G::N + G::BN - 1) / G::BN)), G::TH, G::SMEM, STREAM>>>(X, W, Y, (int)rows);
+ }
+ inline void run(const int8_t* X, const int8_t* W, half* Y, size_t rows, bool up) { if (up) launch<3>(X, W, Y, rows); else launch<2>(X, W, Y, rows); }
++inline bool hasPlain() { static const bool on = has() && smHolds(1, Geo<1>::SMEM); return on; }
++inline void runPlain(const int8_t* X, const int8_t* W, half* Y, size_t rows) { launch<1>(X, W, Y, rows); }
++inline size_t packedBytesPlain() { const size_t N = Geo<1>::N; return N * K + N * 4; }
+ inline size_t packedBytes(bool up) { const size_t N = (up ? 3 : 2) * (size_t)I; return N * K + N * 4; }
+ }  // namespace upi8
