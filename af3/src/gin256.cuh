@@ -219,13 +219,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
         const uint32_t sb_u = smem_u32(sbuf);
         const bool isK = !IS_G && (b >= NB / 4);
         const float sc = IS_G ? (p.inv * 16.f) : (isK ? p.invK : p.invQ);
-        const int src0 = (lane & ~3) | ((q & 1) << 1);
-        const uint32_t sel = (q & 2) ? 0x7632u : 0x5410u;
-        auto pack4 = [&](uint32_t v) {
-          const uint32_t u0 = __shfl_sync(0xffffffffu, v, src0);
-          const uint32_t u1 = __shfl_sync(0xffffffffu, v, src0 | 1);
-          return __byte_perm(u0, u1, sel);
-        };
+        // The two register pairs are adjacent bytes in output order (H100A 081b0ca).
         const int mtx = lane >> 3, srow = 16 * wiw + (lane & 7) + 8 * (mtx & 1);
         const uint32_t sw = (uint32_t)(srow & 7);
 #pragma unroll
@@ -237,9 +231,8 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
             float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
             if constexpr (IS_G) {
               if (p.qb) {
-                const float2 bv0 = *reinterpret_cast<const float2*>(p.qb + (128 * b - p.gate0) + 8 * c0 + 2 * q);
-                const float2 bv1 = *reinterpret_cast<const float2*>(p.qb + (128 * b - p.gate0) + 8 * (c0 + 1) + 2 * q);
-                b0 = bv0.x * 16.f; b1 = bv0.y * 16.f; b2 = bv1.x * 16.f; b3 = bv1.y * 16.f;
+                const float4 bv = *reinterpret_cast<const float4*>(p.qb + (128 * b - p.gate0) + 8 * c0 + 4 * q);
+                b0 = bv.x * 16.f; b1 = bv.y * 16.f; b2 = bv.z * 16.f; b3 = bv.w * 16.f;
               }
             }
             const uint32_t eA0 = cvt_e4x2_q(fmaf(acc[4 * c0], sc, b0), fmaf(acc[4 * c0 + 1], sc, b1));
@@ -253,7 +246,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
           for (int c2 = 0; c2 < 2; ++c2) {
             const uint32_t gran = (uint32_t)(4 * h + 2 * c2 + (mtx >> 1));
             stsm_x4(sb_u + (uint32_t)srow * 128u + ((gran ^ sw) << 4),
-                    pack4(pA[2 * c2]), pack4(pB[2 * c2]), pack4(pA[2 * c2 + 1]), pack4(pB[2 * c2 + 1]));
+                    pA[2 * c2], pB[2 * c2], pA[2 * c2 + 1], pB[2 * c2 + 1]);
           }
         }
         fence_proxy_async();
@@ -387,6 +380,19 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
 #endif
 }
 
+// A WGMMA lane owns two columns in each group of eight. For byte outputs,
+// give it four consecutive channels across two such groups (H100A 081b0ca).
+__device__ inline int gridByteColumn(int c, int nq) {
+  const bool value = c >= nq / 2 && c < 3 * nq / 4;
+  return value ? c : (c & ~15) + 2 * (c & 6) + ((c & 8) >> 2) + (c & 1);
+}
+__global__ void packGridBytesK(const half* w, uint8_t* out, float scale, int nq) {
+  const int c = blockIdx.x, k = threadIdx.x;
+  const int src = gridByteColumn(c, nq);
+  const __nv_fp8_e4m3 v(__half2float(w[src * CZ + k]) * scale);
+  out[c * CZ + k] = *reinterpret_cast<const uint8_t*>(&v);
+}
+
 // where it runs: a Hopper card whose FP8 forms are on, a bf16 pair of 256 channels, 512 or 1,024 projected columns, the window from its first row, enough rows to fill the persistent blocks. Wq [CZ][NQ] and Wb [CZ][16] as the GEMMs take them
 inline bool gridIn256Use(int NQ, size_t rows, int heads) {
   static const bool on = fp8TriHopper();
@@ -396,10 +402,11 @@ inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOf
                       int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi,
                       float qScaleLog2e = 0.f) {
   if ((NQ != 512 && NQ != 1024) || (q0 + rows) >> 32) return false;   // (gridIn256Use says whether the card and the build have it)
-  static std::map<const half*, std::pair<uint8_t*, float>> packed8;       // (by the weight, as ptc::kMajor's: forgotten with it)
-  static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+  static std::map<const half*, std::pair<uint8_t*, float>> packed8[2];       // (by the weight, as ptc::kMajor's: forgotten with it)
+  static const bool hook = (FORGET_HOOKS.push_back([] { packed8[0].clear(); packed8[1].clear(); }), true);
   (void)hook;
-  auto& w8 = packed8[Wq];
+  const bool k8q8 = qScaleLog2e > 0.f;
+  auto& w8 = packed8[k8q8][Wq];
   if (!w8.first) {                 // [NQ + 128][CZ]: Wq's rows, the bias heads' 16, zeros - one scale
     const half* km = ptc::kMajor(Wq, CZ, NQ);
     const half* kb = ptc::kMajor(Wb, CZ, 16);
@@ -408,14 +415,14 @@ inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOf
     w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
     w8.first = wpool<uint8_t>(e + (size_t)128 * CZ);
     CK(cudaMemsetAsync(w8.first + e, 0, (size_t)128 * CZ, STREAM));
-    transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+    if (k8q8) packGridBytesK<<<NQ, CZ, 0, STREAM>>>(km, w8.first, w8.second, NQ);
+    else transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
     transW1e4K<<<(unsigned)((eb + 255) / 256), 256, 0, STREAM>>>(kb, w8.first + e, w8.second, eb);
   }
   using tc5a::map3;
   QParams p;
   p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.first, {(uint64_t)CZ, (uint64_t)NQ + 128, 1}, {(uint64_t)CZ, (uint64_t)(NQ + 128) * CZ}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.inv = 1.f / (16.f * w8.second);
-  const bool k8q8 = qScaleLog2e > 0.f;
   p.invQ = p.inv * (qScaleLog2e * 0.25f);
   p.invK = p.inv * 4.f;
   const size_t wRows = whi < rows ? whi : rows;

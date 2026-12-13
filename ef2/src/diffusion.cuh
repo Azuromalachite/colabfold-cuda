@@ -1244,10 +1244,12 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
     int Hd = (int)dimOf("f/" + B + "transition/outWeights", 0);
     half* gh = scratch<half>("tb.gatedh", (size_t)T * Hd);
     if (useUp8 && down8 && upSw90 && upsw90::use(T, C, Hd)) {
+      e8Sat("ef2 sampler: transition input x4", xh, (size_t)T * C);
       auto wUp = upsw90::packUpW8(Fh(B + "transition/swishWeights"), C, Hd);
       auto wDn = packSamplerW8(Fh(B + "transition/outWeights"), Hd, C);
       upsw90::run(reinterpret_cast<const uint8_t*>(xh), wUp.first, reinterpret_cast<uint8_t*>(gh),
                   T, C, Hd, 1.f / (4.f * wUp.second), 1.f / 32.f);
+      e8Sat("ef2 sampler: gated x1/32", gh, (size_t)T * Hd);
       if (dgemm90On && dgemm90::useFp8Down(T, Hd, C))
         dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gh), wDn.first, reinterpret_cast<half*>(o), T, 32.f / wDn.second);
       else

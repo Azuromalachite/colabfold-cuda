@@ -331,9 +331,8 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K(const __grid_constant__ Param
       for (int c = 0; c < 16; c += 2) {
         float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
         if (kind == 2 && p.qb) {
-          const float2 bv0 = *reinterpret_cast<const float2*>(p.qb + gateOff + 8 * c + 2 * q);
-          const float2 bv1 = *reinterpret_cast<const float2*>(p.qb + gateOff + 8 * (c + 1) + 2 * q);
-          b0 = bv0.x * 16.f; b1 = bv0.y * 16.f; b2 = bv1.x * 16.f; b3 = bv1.y * 16.f;
+          const float4 bv = *reinterpret_cast<const float4*>(p.qb + gateOff + 8 * c + 4 * q);
+          b0 = bv.x * 16.f; b1 = bv.y * 16.f; b2 = bv.z * 16.f; b3 = bv.w * 16.f;
         }
         const uint32_t eA0 = cvt_e4x2(fmaf(acc[4 * c], sc, b0), fmaf(acc[4 * c + 1], sc, b1));
         const uint32_t eB0 = cvt_e4x2(fmaf(acc[4 * c + 2], sc, b0), fmaf(acc[4 * c + 3], sc, b1));
@@ -342,20 +341,14 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K(const __grid_constant__ Param
         pA[c >> 1] = eA0 | (eA1 << 16);
         pB[c >> 1] = eB0 | (eB1 << 16);
       }
-      const int src0 = (lane & ~3) | ((q & 1) << 1);
-      const uint32_t sel = (q & 2) ? 0x7632u : 0x5410u;
-      auto pack4 = [&](uint32_t v) {
-        const uint32_t u0 = __shfl_sync(0xffffffffu, v, src0);
-        const uint32_t u1 = __shfl_sync(0xffffffffu, v, src0 | 1);
-        return __byte_perm(u0, u1, sel);
-      };
+      // gridByteColumn placed both pairs on the lane that stores them (H100A 081b0ca).
       const int mtx = lane >> 3, srow = 16 * wiw + (lane & 7) + 8 * (mtx & 1);
       const uint32_t sw = (uint32_t)(srow & 7);
 #pragma unroll
       for (int c2 = 0; c2 < 4; ++c2) {
         const uint32_t gran = (uint32_t)(2 * c2 + (mtx >> 1));
         stsm_x4(sb_u + (uint32_t)srow * 128u + ((gran ^ sw) << 4),
-                pack4(pA[2 * c2]), pack4(pB[2 * c2]), pack4(pA[2 * c2 + 1]), pack4(pB[2 * c2 + 1]));
+                pA[2 * c2], pB[2 * c2], pA[2 * c2 + 1], pB[2 * c2 + 1]);
       }
       fence_proxy_async();
       if (elect) tma_wait_read1();
@@ -452,12 +445,13 @@ __global__ void absMaxK(const half* __restrict__ w, size_t n, unsigned* __restri
   if ((threadIdx.x & 31) == 0 && m > 0.f) atomicMax(out, __float_as_uint(m));
 }
 
-__global__ void packTransposeE4K(const half* __restrict__ src, uint8_t* __restrict__ dst, int C, int N, const unsigned* __restrict__ mxBits) {
+__global__ void packTransposeE4K(const half* __restrict__ src, uint8_t* __restrict__ dst, int C, int N, const unsigned* __restrict__ mxBits, bool bytes = false) {
   const float sc = scaleOf(mxBits);
   const size_t tot = (size_t)N * C;
   for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < tot; idx += (size_t)gridDim.x * blockDim.x) {
     const int n = (int)(idx / C), k = (int)(idx - (size_t)n * C);
-    __nv_fp8_e4m3 e(__half2float(src[(size_t)k * N + n]) * sc);
+    const int col = bytes ? tri90::gridByteColumn(n, N) : n;
+    __nv_fp8_e4m3 e(__half2float(src[(size_t)k * N + col]) * sc);
     dst[idx] = e.__x;
   }
 }
@@ -477,10 +471,11 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
                 const float* gateBias, half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias,
                 int heads, int stride, bool swap, size_t whi, float qScaleLog2e = 0.f) {
   if ((C != 384 && C != 512) || NQ != 4 * C || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) return false;
-  static std::map<std::pair<const half*, const half*>, PackedW> packed;
-  static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
+  static std::map<std::pair<const half*, const half*>, PackedW> packed[2];
+  static const bool hook = (FORGET_HOOKS.push_back([] { packed[0].clear(); packed[1].clear(); }), true);
   (void)hook;
-  auto& pw = packed[{Wq, Wb}];
+  const bool k8q8 = qScaleLog2e > 0.f;
+  auto& pw = packed[k8q8][{Wq, Wb}];
   if (!pw.w8) {
     const size_t eQ = (size_t)NQ * C, eB = (size_t)heads * C;
     pw.w8 = wpool<uint8_t>(eQ + (size_t)128 * C);
@@ -489,11 +484,10 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     CK(cudaMemsetAsync(pw.w8 + eQ, 0, (size_t)128 * C, STREAM));
     absMaxK<<<std::min<unsigned>(256u, (unsigned)((eQ + 255) / 256)), 256, 0, STREAM>>>(Wq, eQ, pw.mx);
     absMaxK<<<std::min<unsigned>(64u, (unsigned)((eB + 255) / 256)), 256, 0, STREAM>>>(Wb, eB, pw.mx + 1);
-    packTransposeE4K<<<std::min<unsigned>(512u, (unsigned)((eQ + 255) / 256)), 256, 0, STREAM>>>(Wq, pw.w8, C, NQ, pw.mx);
+    packTransposeE4K<<<std::min<unsigned>(512u, (unsigned)((eQ + 255) / 256)), 256, 0, STREAM>>>(Wq, pw.w8, C, NQ, pw.mx, k8q8);
     packTransposeE4K<<<std::min<unsigned>(64u, (unsigned)((eB + 255) / 256)), 256, 0, STREAM>>>(Wb, pw.w8 + eQ, C, heads, pw.mx + 1);
   }
   const size_t wRows = whi < rows ? whi : rows;
-  const bool k8q8 = qScaleLog2e > 0.f;
   Params p{};
   p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pw.w8, {(uint64_t)C, (uint64_t)(NQ + 128), 1},
                       {(uint64_t)C, (uint64_t)(NQ + 128) * C}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);

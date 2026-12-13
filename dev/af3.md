@@ -4264,3 +4264,9 @@ tokens, us a call at 1 / 3 / 5 samples (80 / 240 / 400 one-tile items for 264 se
 - What is left is fewer bytes: the bias tile is 40% of a stage and is the same for the five samples of a (head, query
   tile). A block of R samples sharing it is 13.6-16 KB an item-tile for 20, but 80 such groups fill 80 of 132 SMs, and
   80 SMs' TMA is no more than 264 blocks' share of the card's - by the arithmetic it is level. Not built.
+
+**The H100 agent's 4b9c479 (lane-ordered grid weights, wider bf16 triangle input, Chai-1's bf16 residual by TMA) on a
+GH200 (10:04).** Merged over this tree with its scales and 132-SM rules kept. Byte-identical in both columns. Protocol, 5CAJ +
+alignment, f300661 -> this, fold ms: Chai-1 default 1,144.9 -> 1,135.1 at 261 tokens and 3,360.7 -> 3,336.3 at 522;
+Protenix-2 default 1,061.0 -> 1,053.0; OpenDDE default 1,702.5 -> 1,697.0 and 5,901.9 -> 5,873.7; ESMFold2.1 --no-fp8
+1,059.2 -> 1,046.3 / 3,385.5 -> 3,344.4 / 7,599.9 -> 7,505.9 at 261 / 522 / 783 residues (-1.2%); the rest level.

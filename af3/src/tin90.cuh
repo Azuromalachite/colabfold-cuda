@@ -325,9 +325,7 @@ inline const half* packedConcat(const half* wpg, const half* Wg) {
   packConcatK<<<(640 * C + 255) / 256, 256, 0, STREAM>>>(wpg, Wg, d);
   return made[wpg] = d;
 }
-// The bf16-plane form (the path without the 8-bit forms: --no-fp8, where this card's fold fell back to triIn256K): the planes in
-// the OUTGOING layout for either direction, as the e4m3 form's (T: the pair read transposed) - the contraction then sums over the
-// contiguous index alone, so the padding rows, zeroed once and never run, are never summed. The gate is tout90::runGated's.
+// The bf16-plane form (the path without the 8-bit forms: --no-fp8, GH200 62bbeb0 / H100A a8ee80f):
 // TIN90_P16=0 for triIn256K
 inline bool run16(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
                   __nv_bfloat16* a, __nv_bfloat16* b, int L, int Lp, bool T) {
@@ -348,8 +346,8 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   constexpr int SM = Lay<false, 2, true>::SMEM;
   if (!attr) { smemAttrNamed((tin90K<false, 2, true>), (size_t)SM, "tin90::tin90K<false,2,P16>"); attr = true; }
   if (L < Lp) {                              // (the padding rows are not tiles: zeroed once a buffer, as run's)
-    static std::set<std::tuple<const void*, const void*, int, int>> zeroed;
-    static const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
+    static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;
+    static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
     (void)hookZ;
     if (zeroed.insert(std::make_tuple((const void*)a, (const void*)b, L, Lp)).second) {
       CK(cudaMemsetAsync(a, 0, plane * C * 2, STREAM)); CK(cudaMemsetAsync(b, 0, plane * C * 2, STREAM));
