@@ -1212,3 +1212,11 @@ Against bounds: what it removes is transfer and copy, not arithmetic - 66 MB ove
 rebuilds of a 261 x 261 x 256 f32 pair with its rounding (70 MB written + 35 MB read each: ~76 us at 1,387 GB/s, 1.5 ms a
 fold); the ~15 ms measured is more than both, the rest being the host's per-pass draw and its launches. The four pair kernels
 that are 88% of this trunk are untouched (table above: 1.0-2.2x of their bounds).
+
+### The resident alignment at 783 residues (A100, 2026-12-13): level, byte-identical
+
+The check missing from the entry above, against a rebuild of the commit before it: ESMFold2.1, the 5CAJ homotrimer with
+its alignments, 21 passes - trunk 16,274 / 16,410 -> 16,281 / 16,329 ms (level inside the run-to-run 0.8%), pLDDT 88.96 both,
+PDBs byte-identical. So the change is -0.9% at 261, -0.5% at 522 and nothing at 783: what it removes (a 1.2 MB-a-pass
+upload and a pair rebuild) grows as L and L^2 where the trunk grows as L^3. Per kernel it touches none of the four pair
+kernels (1.0-2.2x of their bounds, table above); the encoder's first pass went 18.6 -> 16.9 ms at 261.
