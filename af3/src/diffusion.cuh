@@ -562,6 +562,21 @@ __global__ void gatedAddAdaLnWarpK(float* act, const float* y, const float* gate
 // scale and shift (f16 on the fast path - half the bytes of a kernel that is all bytes).
 // (E8: the 768-wide f16 form's e4m3 `out` - a template parameter, not a runtime test)
 // (E8B: the SECOND output e4m3 at `e8` instead - the transition's operand where a block's transition reads the block's input)
+// EVERY STEP'S TRANSFORMER CONDITIONING PRECOMPUTED (opus-55-opt-h100): the token transformer's two conditioning products (every
+// block's adaptive-LN scale/shift and gates, 384 -> 73,728 and 36,864 columns) read only the step's noise level, never the
+// coordinates - so they are made for all the schedule's levels in one batch before sampling (precomputeNow), the same products
+// in the same precision, and a step's kernels read their slice at these element offsets, which the step's pre-copy writes
+// ([0]: into gNorm - scale / shift; [1]: into gRaw - gates). Zero unless that path runs. AF3_PRE_G=0: the per-step GEMMs.
+__device__ unsigned long long LF_DT_OFF[2];
+struct DtLastRes { const half* y; const half* g; int ld; int period; bool pending; };
+inline LF_TLS DtLastRes DT_LAST_RES{};
+inline LF_TLS bool DT_DEFER_LAST = false;
+inline LF_TLS bool DT_PRE_ON = false;
+inline LF_TLS half *DT_PRE_GN = nullptr, *DT_PRE_GR = nullptr;
+inline void dtCondOffZero() {
+  static const unsigned long long z[2] = {0, 0};
+  CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, z, sizeof z, 0, cudaMemcpyHostToDevice, STREAM));
+}
 template <class TO, class TI, bool RAW = false, int NW = 0, bool E8 = false, bool E8B = false>
 __global__ void __launch_bounds__((NW == 6 && std::is_same_v<TO, half> && std::is_same_v<TI, half>) ? 96 : (NW ? NW * 32 : 1024),
                                   (NW == 6 || NW == 3) ? 8 : 1)
@@ -570,6 +585,8 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
                   int C, int period, bool noRes = false,
                   const TI* __restrict__ scale2 = nullptr, const TI* __restrict__ shift2 = nullptr, TO* __restrict__ out2 = nullptr,
                   const TI* __restrict__ y2 = nullptr, const TI* __restrict__ gate2 = nullptr, float e8 = 0.f) {
+  { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
+    if (oN | oR) { scale += oN; shift += oN; if (scale2) { scale2 += oN; shift2 += oN; } if (gate) gate += oR; if (gate2) gate2 += oR; } }
   if constexpr (NW == 6 && std::is_same_v<TO, half> && std::is_same_v<TI, half>) {
     __shared__ float2 red3[3];
     unsigned r = blockIdx.x, pr = r < (unsigned)period ? r : r % (unsigned)period;
@@ -725,6 +742,9 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
                       const half* scale, const half* shift, int lds, half* out, int period,
                       const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2) {
   constexpr int B = Dual ? 2 : 1;
+  PDL_WAIT(); PDL_TRIGGER();
+  { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
+    if (oN | oR) { scale += oN; shift += oN; if (scale2) { scale2 += oN; shift2 += oN; } if (gate) gate += oR; if (gate2) gate2 += oR; } }
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int c = warp * 256 + lane * 4;
   const size_t token = blockIdx.y, base = (blockIdx.x * (size_t)period + token) * 768 + c;
@@ -803,8 +823,8 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
               rows == 5 * period && hopperKernels() && tri90::smCount() >= 114) {
             auto kernel = out2 ? gatedAddAdaLnSamplesK<R, true> : gatedAddAdaLnSamplesK<R, false>;
-            kernel<<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period,
-                                                       scale2, shift2, out2, y2, gate2);
+            pdlLaunch(kernel, dim3(5, period), dim3(th), 0, act, y, gate, ldg, scale, shift, lds, out, period,
+                      scale2, shift2, out2, y2, gate2);
             return;
           }
         }
@@ -823,6 +843,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
 template <class TI>
 __global__ void addGatedStridedK(float* x, const TI* y, const TI* gate, int ld, size_t rows, int C, int period,
                                  const TI* y2 = nullptr, const TI* gate2 = nullptr) {
+  { const unsigned long long oR = LF_DT_OFF[1]; if (oR) { gate += oR; if (gate2) gate2 += oR; } }
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (ld & 3) == 0 && rows * C < (1ull << 32)) {
     unsigned c4 = (unsigned)(C >> 2), u = (unsigned)t;
@@ -1428,9 +1449,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   int tlo = 0, thi = n; if (tok) sh::rowsOf(n, mg::RANK, tlo, thi);
   const int held = tok ? sh::DROWS : n;              // this rank's real rows
   auto at = [&](auto* p, size_t ld) { return tok ? p + (size_t)tlo * ld : p; };
-  T* gNorm = scratch<T>("dt.gNorm", (size_t)n * ldn);
-  T* gRaw = scratch<T>("dt.gRaw", (size_t)n * ldr);
-  if (held && DT_PHASE != 2) {
+  bool preG = false;
+  if constexpr (std::is_same_v<T, half>) preG = DT_PRE_ON && DT_PRE_GN && !tok;
+  T* gNorm; T* gRaw;
+  if constexpr (std::is_same_v<T, half>) { if (preG) { gNorm = DT_PRE_GN; gRaw = DT_PRE_GR; } }
+  if (!preG) { gNorm = scratch<T>("dt.gNorm", (size_t)n * ldn); gRaw = scratch<T>("dt.gRaw", (size_t)n * ldr); }
+  if (held && DT_PHASE != 2 && !preG) {
     T* cn = scratch<T>("dt.cn", (size_t)n * Ca);
     T* condT = scratch<T>("dt.condT", (size_t)n * Ca);
     layerNormPlainOnesK<T><<<(unsigned)((held + 7) / 8), 256, 0, STREAM>>>(at(cond, Cc), at(cn, Ca), at(condT, Ca), held, Cc, Ca);
@@ -1511,7 +1535,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         cond8 = sc > 0.f;
       }
     }
-    if (!cond8) {
+    static const bool timingNoCond = getenv("AF3_TIMING_NOCOND") && atoi(getenv("AF3_TIMING_NOCOND"));   // DEV ONLY: wrong output
+    if (!cond8 && !timingNoCond) {
     linear<T, T>(ADA_RAW ? at(condT, Ca) : at(cn, Ca), at(gNorm, ldn), held, Ca, ldn, tc.wNorm);      // (chai: the raw conditioning)
     linear<T, T>(at(condT, Ca), at(gRaw, ldr), held, Ca, ldr, tc.wRaw);
     }
@@ -1838,6 +1863,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     if (noResidual)
       addGatedStridedK<T><<<blocks(gw), 256, 0, STREAM>>>(at(act, C), at(att, C), at(zLastAtt, ldr),
                                                           ldr, krows, C, n, at(proj, C), at(zLast, ldr));
+    else if (std::is_same_v<T, half> && DT_DEFER_LAST && !tok && C == 768)
+      DT_LAST_RES = { reinterpret_cast<const half*>(proj), reinterpret_cast<const half*>(zLast), (int)ldr, n, true };
     else
       addGatedStridedK<T><<<blocks(gw), 256, 0, STREAM>>>(at(act, C), at(proj, C), at(zLast, ldr),
                                                           ldr, krows, C, n);
@@ -1851,6 +1878,56 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     for (int r = 0; r < mg::WORLD; ++r) { int a, e; sh::rowsOf(n, r, a, e); pa.lo[r] = a; pa.p[r] = (const float*)aS.local; }
     gatherActK<<<blocks((size_t)n * (C / 4)), 256, 0, STREAM>>>(pa, act, n, C);
     mg::fence();                // (no rank rewrites its rows before every other has read them)
+  }
+}
+
+// (opus-55-opt-h100) the decoder's entry in f16: the transformer's last transition residual (deferred here from
+// diffusionTransformer), the output LayerNorm and its f16 rows in one pass - the residual itself is never read again (the
+// f32 LN ran in place over it) - then the token projection as an f16 GEMM in place of TF32 + split-K. AF3_DEC16=0: off
+// (DtLastRes, DT_LAST_RES, DT_DEFER_LAST: beside LF_DT_OFF)
+inline bool dec16On() { static const bool on = !(getenv("AF3_DEC16") && !atoi(getenv("AF3_DEC16"))); return on; }
+template <bool ADD>
+__global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x, const half* __restrict__ y, const half* gate, int ld,
+                                                     int period, size_t rows, const float* __restrict__ scale,
+                                                     const float* __restrict__ offset, half* __restrict__ out) {
+  if (ADD) { const unsigned long long oR = LF_DT_OFF[1]; if (oR) gate += oR; }
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const size_t r = (size_t)blockIdx.x * 8 + warp;
+  if (r >= rows) return;
+  const size_t pr = r % (size_t)period;
+  float4 v[6];
+  float s = 0.f;
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const int c = i * 128 + lane * 4;
+    v[i] = *reinterpret_cast<const float4*>(x + r * 768 + c);
+    if (ADD) {
+      const float4 yv = load4(y + r * 768 + c), gv = load4(gate + pr * ld + c);
+      v[i].x += yv.x * sigm(gv.x); v[i].y += yv.y * sigm(gv.y); v[i].z += yv.z * sigm(gv.z); v[i].w += yv.w * sigm(gv.w);
+    }
+    s += (v[i].x + v[i].y) + (v[i].z + v[i].w);
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  const float mean = s * (1.f / 768.f);
+  float q = 0.f;
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    v[i].x -= mean; v[i].y -= mean; v[i].z -= mean; v[i].w -= mean;
+    q += (v[i].x * v[i].x + v[i].y * v[i].y) + (v[i].z * v[i].z + v[i].w * v[i].w);
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
+  const float inv = rsqrtf(q * (1.f / 768.f) + 1e-5f);
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const int c = i * 128 + lane * 4;
+    const float4 sc = *reinterpret_cast<const float4*>(scale + c);
+    const float4 of = offset ? *reinterpret_cast<const float4*>(offset + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+    __half2 h0 = __floats2half2_rn(v[i].x * inv * sc.x + of.x, v[i].y * inv * sc.y + of.y);
+    __half2 h1 = __floats2half2_rn(v[i].z * inv * sc.z + of.z, v[i].w * inv * sc.w + of.w);
+    uint2 u; u.x = *reinterpret_cast<uint32_t*>(&h0); u.y = *reinterpret_cast<uint32_t*>(&h1);
+    *reinterpret_cast<uint2*>(out + r * 768 + c) = u;
   }
 }
 
@@ -2013,14 +2090,15 @@ inline DecoderCache prepareDecoder(const EncoderOut& enc) {
     d.blocks.push_back(prepareAtomBlock(Dd + ".blocks." + std::to_string(b), cond, qRows, d.C, logits[b]));
   return d;
 }
-inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const DecoderCache& d) {
+inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const DecoderCache& d, const half* tokenActH = nullptr) {
   const std::string Dd = "diffusion.decoder";
   AtomShape sh = atomShape();
   int C = d.C;
   size_t atoms = (size_t)sh.tokens * sh.dense, q1 = (size_t)sh.subsets * sh.queries, qRows = q1 * NS;
   Gather t2q = gatherOf("batch.tokenAtomsToQueries"), q2t = gatherOf("batch.queriesToTokenAtoms");
   float* proj = scratch<float>("dec.proj", (size_t)sh.tokens * NS * C);
-  linear<float, float>(tokenAct, proj, (size_t)sh.tokens * NS, d.perToken, C, Dd + ".projectTokenFeaturesForBroadcast");
+  if (tokenActH) linear<half, float>(tokenActH, proj, (size_t)sh.tokens * NS, d.perToken, C, Dd + ".projectTokenFeaturesForBroadcast");
+  else linear<float, float>(tokenAct, proj, (size_t)sh.tokens * NS, d.perToken, C, Dd + ".projectTokenFeaturesForBroadcast");
   // broadcast to token atoms, gather to queries, add the skip and mask: one pass, nothing between
   float* act = scratch<float>("dec.act", qRows * C);
   // (the diffusion's tokens split: this rank's subsets and their halo only - ATOM_S0/S1)
@@ -2130,6 +2208,7 @@ struct DiffusionFold {
   // sampling (precomputeConditioning) - a step only copies its slices in
   std::vector<float> preLevels; float *preSingle = nullptr, *preSnProj = nullptr; bool usePre = false;
   std::vector<float> preWanted;     // (asked for before the first step: made before the second - precomputeConditioning)
+  bool preG = false; int preLdn = 0, preLdr = 0;     // (every level's transformer conditioning precomputed: LF_DT_OFF)
 };
 inline LF_TLS bool GRAPHS = true;
 // the denoiser's seams against a stage oracle (oracle.stages.stages.<name>), when one was exported
@@ -2261,6 +2340,31 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   releaseScratch({ "pre.lv", "pre.e", "pre.en", "pre.proj", "pre.sn" });
   scratch<float>("dc.single", (size_t)n * Cs); scratch<float>("dn.snProj", (size_t)n * perToken);   // a step's slices land here
   f.preLevels = levels; f.usePre = true;
+  // ...and every level's token-transformer conditioning products (LF_DT_OFF): one batch of the schedule's rows, in chunks of
+  // levels so each GEMM stays a few thousand rows wide
+  f.preG = false; DT_PRE_GN = DT_PRE_GR = nullptr;
+  static const bool preGOn = !(getenv("AF3_PRE_G") && !atoi(getenv("AF3_PRE_G")));
+  TransformerCache& tc = TCACHE;
+  const std::string Tn = "diffusion.transformer";
+  if (preGOn && DIFF_HALF && tc.ready && !splitTokens() && sh::DLO < 0 && !ADA_RAW) {
+    const int C = (int)M.meta(Tn + ".channels"), Cc = (int)M.meta(Tn + ".condChannels");
+    const int ldn = tc.nblocks * 4 * C, ldr = tc.nblocks * 2 * C, Ca = (Cc + 1 + 7) / 8 * 8;
+    const size_t bytes = rows * (size_t)(ldn + ldr) * 2 + rows * (size_t)Ca * 4;
+    if (Cc == Cs && lever("diff.preG", bytes, { "pre.gN", "pre.gR", "pre.cn", "pre.condT" })) {
+      DT_PRE_GN = scratch<half>("pre.gN", rows * ldn);
+      DT_PRE_GR = scratch<half>("pre.gR", rows * ldr);
+      half* cn = scratch<half>("pre.cn", rows * Ca);
+      half* condT = scratch<half>("pre.condT", rows * Ca);
+      layerNormPlainOnesK<half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(f.preSingle, cn, condT, rows, Cc, Ca);
+      const size_t per = (size_t)std::max(1, 4096 / n) * n;
+      for (size_t r0 = 0; r0 < rows; r0 += per) {
+        const size_t r = std::min(per, rows - r0);
+        linear<half, half>(cn + r0 * Ca, DT_PRE_GN + r0 * ldn, r, Ca, ldn, tc.wNorm);
+        linear<half, half>(condT + r0 * Ca, DT_PRE_GR + r0 * ldr, r, Ca, ldr, tc.wRaw);
+      }
+      f.preG = true; f.preLdn = ldn; f.preLdr = ldr;
+    }
+  }
   // 🔴 NOT the transformer's two conditioning GEMMs over every step too: held for the schedule they
   // were rows x 24 blocks x 6C halves - 3.0 GB at 68 tokens x 200 steps, 2.3 at 525 x 25 - for 2% of
   // the diffusion at 68 x 200 (308.8 against 315.6 ms), 1% at 68 x 25, and a LOSS at 262 and 525
@@ -2368,18 +2472,31 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     copyAddBroadcastK<<<blocks((np & 3) == 0 ? (rp >> 2) : rp), 256, 0, STREAM>>>(f.enc.tokenAct, snProj, act, np, rp);
   }
   dtap("transformer.act", act, rp);
+  const bool dec16 = DIFF_HALF && !needTap && !tok && perToken == 768 && dec16On();
+  DT_LAST_RES = {}; DT_DEFER_LAST = dec16;
   if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
   else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
+  DT_DEFER_LAST = false;
   DT_PHASE = 0; DT_FORK = false;
   stage("d.transformer");
   dtap("transformer.out", act, rows * perToken);
   float* actn = needTap ? scratch<float>("dn.actn", rows * perToken) : act;
+  half* actH = nullptr;
+  if (dec16) {
+    actH = scratch<half>("dn.actH", rows * perToken);
+    const DtLastRes lr = DT_LAST_RES;
+    if (lr.pending) addLnHalf768K<true><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(act, lr.y, lr.g, lr.ld, lr.period, rows,
+        W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+    else addLnHalf768K<false><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(act, nullptr, nullptr, 0, 1, rows,
+        W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"), actH);
+    DT_LAST_RES = {};
+  } else
   layerNormSlow(act, actn, rows, perToken, W("diffusion.outputNormScale"), Wopt("diffusion.outputNormOffset"));
   if (tok) {
     const int halo = ar.reach * (int)f.dec.blocks.size(), subsets = atomShape().subsets;
     ATOM_S0 = std::max(0, ar.s0 - halo); ATOM_S1 = std::min(subsets, ar.s1 + halo);
   }
-  float* upd = atomDecoder(actn, f.enc, f.dec);
+  float* upd = atomDecoder(actn, f.enc, f.dec, actH);
   ATOM_S0 = ATOM_S1 = 0;
   if (tok) {                     // every rank's tokens' atoms' updates
     mg::Shared& uS = mg::shared("sh.dn.upd", atoms * 3 * 4);
@@ -2400,9 +2517,11 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
 }
 __global__ void stepPreCopyK(float* __restrict__ dstNoise, const float* __restrict__ srcNoise,
                              float4* __restrict__ dstSingle, const float4* __restrict__ srcSingle, size_t nSingle4,
-                             float4* __restrict__ dstSnProj, const float4* __restrict__ srcSnProj, size_t nSnProj4) {
+                             float4* __restrict__ dstSnProj, const float4* __restrict__ srcSnProj, size_t nSnProj4,
+                             unsigned long long offN, unsigned long long offR) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t == 0 && srcNoise) *dstNoise = *srcNoise;
+  if (t == 0) { LF_DT_OFF[0] = offN; LF_DT_OFF[1] = offR; }
   if (t < nSingle4) dstSingle[t] = srcSingle[t];
   if (t < nSnProj4) dstSnProj[t] = srcSnProj[t];
 }
@@ -2427,8 +2546,11 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
       stepPreCopyK<<<blocks(mx4), 256, 0, STREAM>>>(
         noiseParams, deviceLevel,
         reinterpret_cast<float4*>(dcSingle), reinterpret_cast<const float4*>(f.preSingle + s * nSingle), nS4,
-        reinterpret_cast<float4*>(dnSnProj), reinterpret_cast<const float4*>(f.preSnProj + s * nSnProj), nP4);
+        reinterpret_cast<float4*>(dnSnProj), reinterpret_cast<const float4*>(f.preSnProj + s * nSnProj), nP4,
+        f.preG ? (unsigned long long)s * n * f.preLdn : 0ull, f.preG ? (unsigned long long)s * n * f.preLdr : 0ull);
     } else {
+      { const unsigned long long o[2] = { f.preG ? (unsigned long long)s * n * f.preLdn : 0ull, f.preG ? (unsigned long long)s * n * f.preLdr : 0ull };
+        CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, o, sizeof o, 0, cudaMemcpyHostToDevice, STREAM)); }
       if (deviceLevel) {
         if (!noiseParams) setNoise(noiseLevel);
         CK(cudaMemcpyAsync(noiseParams, deviceLevel, 4, cudaMemcpyDeviceToDevice, STREAM));
@@ -2439,7 +2561,9 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   } else if (deviceLevel) {
     if (!noiseParams) setNoise(noiseLevel);
     CK(cudaMemcpyAsync(noiseParams, deviceLevel, 4, cudaMemcpyDeviceToDevice, STREAM));
-  } else setNoise(noiseLevel);
+    dtCondOffZero();
+  } else { setNoise(noiseLevel); dtCondOffZero(); }
+  DT_PRE_ON = f.usePre && f.preG;
   // A shape's first call runs eagerly and allocates; only a shape that has run so is captured, since a capture can
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)

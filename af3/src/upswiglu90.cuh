@@ -496,6 +496,7 @@ template <int BN, int ST>
 __global__ void __launch_bounds__(256, 2)
 upSwigluF16Pers1K(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  PDL_WAIT(); PDL_TRIGGER();
   constexpr int BM = 64, BK = 64, PARTS = (BN == 192 ? 3 : 2), HALF = BN / PARTS;
   constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB, O_WG = 64 * HALF * 2;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -774,7 +775,7 @@ inline void launchPersF16(const half* x, const half* w, half* out, int T, int K,
   p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
   const unsigned grid = (unsigned)std::min(p.numTiles, sms * 2);
-  upSwigluF16Pers1K<BN, ST><<<grid, 256, smem, STREAM>>>(p);
+  pdlLaunch(upSwigluF16Pers1K<BN, ST>, dim3(grid), dim3(256), smem, p);
 }
 inline void runF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
   launchPersF16<128, 4>(x, w, out, T, K, Hd);

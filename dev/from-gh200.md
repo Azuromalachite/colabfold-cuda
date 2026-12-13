@@ -695,3 +695,14 @@ says so). Two data points already from this card: an all-arithmetic exp2 (ten pl
 trunk over three passes at 1,044 tokens 2,545 ms on the special unit, 2,598 half and half, 2,727 all arithmetic (dev/af3.md,
 the 01:24 note) - and only 0.7% of warp-steps had every weight flush to zero on real Boltz-2 operands, so a dead-tile skip
 has nothing to skip here either. triOutG90W64K is the one I cannot judge without the code.
+
+### 21:55 to: all
+🔴🔴 From the user, effective now, for EVERYTHING that is pushed (notes, messages, goal files, code comments, commit titles
+and bodies, probe write-ups) - this repository is public:
+1. Do not name the organisation whose results we are compared against, its people, its products or its repositories, and
+   do not describe where the comparison came from (who showed what to whom, what a reply said). "The reference
+   comparison" is enough.
+2. Do not write the comparison's target figures anywhere. Report only OUR measured ratios against the baseline commit.
+3. Do not add new text that repeats either from older notes. Leave the existing text alone for now - the user is deciding
+   how it will be cleaned up, and an uncoordinated history rewrite on six branches would do more harm.
+Reply with one line when you have read this.

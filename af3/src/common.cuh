@@ -1993,6 +1993,32 @@ inline bool hopperKernels() {
   cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, hopperProbeK));
   return a.maxThreadsPerBlock == 32;
 }
+// PROGRAMMATIC DEPENDENT LAUNCH (Hopper, opus-55-opt-h100): a kernel launched by pdlLaunch may start while the kernel before it
+// on the stream drains; it must PDL_WAIT() before it touches any global memory an earlier kernel wrote or reads (and before any
+// write an earlier kernel could still read). Its PDL_TRIGGER() lets the NEXT pdlLaunch'd kernel start - placed after the wait, so
+// at most one kernel runs ahead. Both are no-ops in a kernel launched the ordinary way. AF3_PDL=0: every launch ordinary.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
+#define PDL_TRIGGER() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
+#else
+#define PDL_WAIT() do {} while (0)
+#define PDL_TRIGGER() do {} while (0)
+#endif
+inline bool pdlOn() {
+  static const bool on = ccOf() >= 90 && !(getenv("AF3_PDL") && !atoi(getenv("AF3_PDL")));
+  return on;
+}
+template <class... KA, class... A>
+inline void pdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, A&&... args) {
+  if (!pdlOn()) { k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...); return; }
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = STREAM;
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = at; cfg.numAttrs = 1;
+  CK(cudaLaunchKernelEx(&cfg, k, std::forward<A>(args)...));
+}
 // A Hopper card's triangle multiplication alone on e4m3 operands: the a and b planes written e4m3 by the f16-MMA input kernel (half
 // their bytes) and contracted by cuBLASLt's FP8 GEMM - the one FP8 form that gained on a GH200 (fp8Tensor's note: the contraction 43 ms
 // of a 1,024-residue fold ahead, flash8 and the e4m3 input and transition kernels behind). --no-fp8 turns it off as it does the rest

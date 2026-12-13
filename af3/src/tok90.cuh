@@ -51,6 +51,7 @@ FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
 template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, bool SHORT_K = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant__ Params p) {
 #if LF_FL90
+  PDL_WAIT(); PDL_TRIGGER();
   constexpr bool SINGLE = MB >= 3;
   using L = Lay<R, NST, QKV, SINGLE>;
   extern __shared__ uint8_t smem_raw[];
@@ -389,7 +390,7 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
       auto kernel = tok90K<R, NST, MB, E8, QKV, PIPE, SK>;
       static LF_TLS bool ready = false;
       if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
-      kernel<<<grid, L::THREADS, L::BYTES, STREAM>>>(p);
+      pdlLaunch(kernel, dim3(grid), dim3(L::THREADS), (size_t)L::BYTES, p);      // (programmatic dependent launch: OPUS's 26289a4)
     };
     if (useShort) go(std::true_type{}); else go(std::false_type{});
   };

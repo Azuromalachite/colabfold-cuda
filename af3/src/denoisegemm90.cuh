@@ -671,6 +671,7 @@ template <int NW, int BM, int ST, int CTA_SM>
 __global__ void __launch_bounds__(128 * NW, CTA_SM)
 f16CtK(const __grid_constant__ CtP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  PDL_WAIT(); PDL_TRIGGER();
   extern __shared__ __align__(1024) uint8_t sm[];
   f16CtPhase<NW, BM, ST>(sm, p, blockIdx.x * (64 * NW), blockIdx.y * BM);
 #endif
@@ -757,7 +758,7 @@ inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, in
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
   p.M = M; p.N = N; p.K = K; p.alpha = 1.f;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
-  f16CtK<NW, BM, ST, CTA_SM><<<gr, 128 * NW, smem, STREAM>>>(p);
+  pdlLaunch(f16CtK<NW, BM, ST, CTA_SM>, gr, dim3(128 * NW), smem, p);
 }
 
 // --- Stage 1: FP8 outProj (M x 768 @ 768 x 768^T -> f16[M, 768]) ---
