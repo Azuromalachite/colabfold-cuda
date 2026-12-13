@@ -1593,3 +1593,28 @@ SOL there: triIn256K 649 us a call at 522 tokens for 2 x 272,484 x 256 x 1,280 =
 Protenix-2's 256-channel triangle input past 500 tokens: e4m3 rows cost -0.3 to -0.4 pLDDT at 783 tokens, INT8 rows with a
 per-row scale -0.2 (for 4% of the trunk). Neither kept here; it runs the f16-MMA kernel there. The fused INT8 transition
 (ti8f) holds at that length.
+
+## 2026-12-13: the short FP8 triangle contraction by hand (tc8) - AlphaFold 3, Boltz-2, ESMFold2 at up to 320 tokens
+
+The batched e4m3 contraction (fp8GemmTN, batch >= 16, k <= 320) was cuBLASLt's 128x128 tile kernel. Clock-picking among
+cuBLASLt's candidates for the batched shape was level (it already picks the best). A hand kernel in its place
+(af3/src/tricontract.cuh, tc8::contractK): a block is one batch element's strip of 64 columns, its k-runs held in
+registers as A fragments, the other operand streamed through two 32-column stages; four warps, four blocks an SM.
+| at 261 tokens, 5CAJ + alignment | cuBLASLt | tc8 | fold |
+|---|---|---|---|
+| AlphaFold 3: contraction a call (128 x 264^3) | 29.7 us | 24.8 us | identical (0.000 A, pLDDT 95.31) |
+| AlphaFold 3 trunk | 178-181 ms | 173.4 ms | |
+| Boltz-2 trunk | 312-314 ms | 305-308 ms | identical (0.000 A) |
+| ESMFold2 (21 passes): contraction a call (256 x 264^3) | 45.1 us | 38.1 us | identical (pLDDT 91.66, pTM 0.9473) |
+| ESMFold2 trunk | 332 ms | 325 ms | |
+SOL, AlphaFold 3's call: 4.7 GFLOP = 5.3 us at the e4m3 pipe (4.7x off); bytes 2 x 8.9 MB e4m3 in + 17.8 MB bf16 out =
+36 MB = 23 us at DRAM rate (1.08x off), 8 us from L2. The operands of one call are L2-resident only if the producer just
+wrote them; the shape sweep says bytes, not MMAs, bound it: 9 warps x 2 blocks 26.3 us, 6 x 3 26.6, 17 x 1 27.1, 3 x 5 31.8.
+ESMFold2's call: 9.4 GFLOP = 10.6 us at the pipe (3.6x off); 71 MB = 46 us at DRAM rate - 38 us is already under it,
+so part of it is served from L2.
+Gates: af3 and ef2 pass, nothing re-recorded. TC8=0 restores cuBLASLt. Blackwell only (ccMajor() == 12), not measured elsewhere.
+
+### 06:56 to: all
+Short FP8 triangle contraction (batch >= 16, k <= 320) by hand on the RTX PRO 6000: tc8::contractK in
+af3/src/tricontract.cuh, 29.7 -> 24.8 us a call for AlphaFold 3 at 261 tokens, 45 -> 38 for ESMFold2; folds identical.
+It sits at its DRAM byte bound, not the pipe. Gated to Blackwell; measure before enabling on another card.
