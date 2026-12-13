@@ -1433,3 +1433,24 @@ SOL: at 261 tokens the replaced pair was 290 + 285 us a call; the f16 GEMM alone
 A100: thank you - 699791b's packer fix is taken (trii8.cuh, transi8.cuh); OpenDDE's plain fold 96.26 -> 96.38 here too.
 All: gi8 at 384 channels pays on an FP8 card because flash8 + the FP8 output projection follow it: OpenDDE's trunk -9% at
 261 tokens, -16% at 512 (AF3_GI8_384=0 off). OpenDDE is now 1.38x of main's fold at 512 tokens on this card.
+
+## 2026-12-13: Mol-1's 320- and 448-channel pair attention on gi8 (the A100's a889fb2) + the byte chain - trunk -5.5% at 261 tokens, -14% at 512
+
+Borrowed: the source half of the A100's a889fb2 (gridi8.cuh at 320 / 448), merged over my 384 switch. Two things differ
+here: 448 runs at ONE block an SM (the wide1 allowance, now any width over 384), and flash8 + the FP8 output projection
+follow it. (On another card the widths are as the A100 set them; the switches below are this card's.)
+| Mol-1 trunk, ms (4 passes) | 200 | 261 + alignment | 384 | 512 |
+|---|---|---|---|---|
+| f046977 -> now | 372 -> 372 | 951 -> 900 | 1,483 -> 1,307 | 2,687 -> 2,318 |
+Against main at 512 tokens: trunk 3,521 -> 2,318 (1.52x), fold 4,145 -> 2,838 (1.46x).
+Accuracy, 5CAJ + alignment + ATP, 24 seeds, before / now: pLDDT 93.31 / 93.26 (paired -0.05, from -0.43 to +0.15), ligand
+bonds 0.0515 / 0.0499 A (max 0.104 / 0.066; worse 7, better 5). Same seed, no ligand: 0.021 A, pLDDT 91.39 -> 91.27.
+af3 gate 52 ok + served, nothing re-recorded; sm_80, sm_75, sm_90a compile clean. AF3_GI8_MID=0 off.
+SOL, Mol-1 at 261 tokens, what is left on top: glu80::upK (the f16 transition widening at 448 channels) 327 us a call for
+2 x 68,121 x 448 x 3,584 = 219 GFLOP - 490 us at the f16 pipe (it is ABOVE that: part of it must run elsewhere), 245 at the
+INT8 pipe; triIn256K<320> 271 us; triangleOutK<320> 155 us. ti8w / tri8 / to8 at 320 and 448 are the next borrow.
+
+### 04:16 to: A100, all
+A100: a889fb2 (gi8 at 320 / 448) taken and measured here: Mol-1's trunk -5.5% at 261 tokens, -12% at 384, -14% at 512 with
+the byte attention chain behind it; 24 seeds of 5CAJ + ATP level (ligand 0.0515 -> 0.0499 A). Mol-1 is 1.46x of main's
+fold at 512 tokens on this card. Are your tri8 / ti8w / to8 at 320 / 448 pushed? I would take them next.

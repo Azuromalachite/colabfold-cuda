@@ -2266,7 +2266,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
              // the f16 GEMM, and it puts the attention on bytes - IntelliFold-2's trunk 1,310 -> 1,208 ms and OpenDDE-v2's
              // 1,275 -> 1,189 at 261 tokens with the alignment, the folds 0.013 A from before. AF3_GI8_WIDE=0 off)
              static const bool wide1 = ccMajor() == 12 && !(getenv("AF3_GI8_WIDE") && !atoi(getenv("AF3_GI8_WIDE")));
-             return (smHolds(gi8::minBlocks<CW>(), gi8::smem<CW>()) || (wide1 && CW == 512 && fitsSmem(gi8::smem<CW>()))) && gi8::fills<CW>(pairs); });
+             return (smHolds(gi8::minBlocks<CW>(), gi8::smem<CW>()) || (wide1 && CW > 384 && fitsSmem(gi8::smem<CW>()))) && gi8::fills<CW>(pairs); });
   const unsigned char* wq8 = nullptr;
   T* norm = streamNorm || g256 || i8In ? nullptr : scratch<T>("grid.norm", pairs * C);
   float* raw = g256 ? nullptr : scratch<float>("grid.rawbias", pairs * heads);
