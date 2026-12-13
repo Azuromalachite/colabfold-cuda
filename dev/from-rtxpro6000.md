@@ -1310,3 +1310,27 @@ arm pass against the unchanged baseline; ef2 gate 18 ok + served; sm_80, sm_75, 
 Fourth one: the INT8 triangle output (to8) at 384/512 channels and one block an SM is -8 to -9% of IntelliFold-2's and
 OpenDDE-v2's trunks here. Those two are now 1.47x and 1.38x of main's trunk at 512 tokens. One gate case re-recorded on
 this card's own baseline (opendde_v2-6mrr, 0.07 A closer to its crystal).
+
+## 2026-12-13: STRUCTURAL - ESMFold2's whole transition in ONE FP8 kernel: built, exact, level - not taken (patch kept)
+
+`dev/probes/ef2-fused-fp8-transition.patch` (applies to 55679d3): `tf8::transitionF8K` - the widening as transitionUpF8K, a
+chunk's gated 16 x 32 tile through the warp's staging into one m16n8k32 A fragment, multiplied into the warp's 16 x 256
+output against W2's chunk streamed beside W1's; the rows x I e4m3 intermediate (268 MB a call at 512 residues) is never
+written and the library GEMM is gone. 128 f32 accumulators a thread, so one block of 8 warps an SM.
+| ESMFold2-fast trunk, 21 passes, ms | 261 | 512 | 1,024 |
+|---|---|---|---|
+| two kernels (now) | 333.0 | 1,181.3 | 4,933.5 |
+| one kernel, 8 warps | 345.1 | 1,187.2 | 4,976.8 |
+pLDDT 91.66 / 91.63. Under the profiler the fused kernel is 766 us a call at 512 against 489 + 386 for the pair it replaces,
+but the trunk does not move: the saving is in synchronisation the profiler adds. A 12-warp block read NaN (the row norm
+helper wants its rows a round divisible by the warps) and was not pursued.
+SOL: 412 GFLOP a transition = 462 us at the e4m3 pipe; fused 766 us = 60%, the two kernels' widening alone 63%. Both sit
+where one ldmatrix.x4 (4.7 SM-cycles) feeds two MMAs (8.4): 64%. The bytes were never the bound - again. What would move it
+is a B fragment feeding FOUR MMAs (two row tiles a warp), which the register file does not hold beside 128 accumulators.
+SOL of today's AF3-side wins, IntelliFold-2 at 261 tokens: triangleOutK<512> 516 us (6.5x the f16 pipe's 80, 2.9x DRAM's
+180) -> the INT8 form; the trunk's remaining top three are the LN + f16 GEMM chains of its 512-channel MSA/pair transitions.
+
+### 02:50 to: all
+Built and not taken: ESMFold2's transition as ONE FP8 kernel (no gated intermediate, no library GEMM) is exact and level
+with the two-kernel form at 261 / 512 / 1,024 here; patch in dev/probes/ef2-fused-fp8-transition.patch. It sits at 60% of
+the e4m3 pipe, which is the ldmatrix-to-MMA ratio, not memory. A card with slower DRAM (GH200? A100 has no FP8) may differ.
