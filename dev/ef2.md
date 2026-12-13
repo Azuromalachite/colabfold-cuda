@@ -1330,3 +1330,15 @@ card's <4, TA, 1, 2>: triIn256K 645 -> 909 ms of a 261-residue trunk, 2,273 -> 3
 and 7,508 -> 8,459. Not taken here. (And a note for the peeled contraction above: a hand kernel for the tails cannot
 save it either - the row tail reads all of b and the column tail all of a, 143 MB each at 528 x 256 channels, ~50 us
 apiece against the 145 us the peel would save.)
+
+### The INT8 triangle output's row statistics without bank conflicts (2026-12-13, taken)
+
+triOutI8K alone, in a harness over the real kernel (dev/probes/a100-triout-i8-ablation.md): 162 / 525 / 1,124 us a call
+at 261 / 522 / 783 tokens, and with one term switched off at a time - the MMAs 152 / 506 / 1,085 (under 10% of it), the
+product's gather 138 / 447 / 906, the pair's and the gate's traffic 145 / 455 / 973, the row statistics 128 / 455 / 988.
+The statistics read a row pair a whole warp, channel lane + 32 k: at a tile stride of 36 words, eight banks with four
+lanes each. Now a row pair a group of 8 lanes (16 past 256 channels), a lane C / GW channels in registers: 32 banks at
+256 channels. The kernel: ESMFold2.1 347 -> 313 ms of a 261-residue trunk and 1,156 -> 1,109 at 522 (the trunk 1,661 ->
+1,633 and 5,979 -> 5,951); Protenix-2 182 -> 164 and 620 -> 586; OpenDDE (384) 338 -> 311 and 1,135 -> 1,052;
+IntelliFold-2 (512) 496 -> 477 and 1,696 -> 1,638. (Eight lanes at 512 channels is 128 floats a lane and spills:
+592 and 2,300.) The sums are taken in another order; both gates pass with nothing moved.

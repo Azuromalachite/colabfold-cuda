@@ -74,28 +74,34 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
     }
     cpCommit(); cpWait<0>();
     __syncthreads();
-    // the centre norm's mean and 1/sd and the normed row's |max|, a warp two rows at a time (triangleOutK's sums)
-    for (int r = 2 * warp; r < XR; r += 2 * WARPS) {
-      float v[2][C / 32], s[2] = {0.f, 0.f};
+    // the centre norm's mean and 1/sd and the normed row's |max| (triangleOutK's sums)
+    // a row pair a group of GW lanes (32 / GW pairs a warp at once), a lane C / GW <= 32 channels of each row in registers:
+    // its channels are (lane % GW) + GW k. At 256 channels a warp's 32 loads fall in 32 banks (word 36 c + row pair),
+    // where a row pair a whole warp read channel lane + 32 k - eight banks, four lanes each; wider, two lanes a bank.
+    constexpr int GW = C <= 256 ? 8 : 16, GP = 32 / GW, NV = C / GW;
+    static_assert(C % GW == 0 && NV <= 32 && XR % (2 * GP * WARPS) == 0, "whole groups, 64 values a lane");
+    for (int it = 0; it < XR / (2 * GP * WARPS); ++it) {
+      const int r = 2 * (it * GP * WARPS + warp * GP + lane / GW), c0 = lane % GW;
+      float v[2][NV], s[2] = {0.f, 0.f};
 #pragma unroll
-      for (int k = 0; k < C / 32; ++k) {
-        uint32_t w = *reinterpret_cast<const uint32_t*>(Ps + (lane + 32 * k) * LDP + r);
+      for (int k = 0; k < NV; ++k) {
+        uint32_t w = *reinterpret_cast<const uint32_t*>(Ps + (c0 + GW * k) * LDP + r);
         v[0][k] = (float)reinterpret_cast<const B16*>(&w)[0]; v[1][k] = (float)reinterpret_cast<const B16*>(&w)[1];
         s[0] += v[0][k]; s[1] += v[1][k];
       }
 #pragma unroll
       for (int e = 0; e < 2; ++e) {
         float sum = s[e];
-        for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+        for (int o = GW / 2; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
         float mean = sum / C, q = 0.f;
 #pragma unroll
-        for (int k = 0; k < C / 32; ++k) { float d = v[e][k] - mean; q += d * d; }
-        for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
+        for (int k = 0; k < NV; ++k) { float d = v[e][k] - mean; q += d * d; }
+        for (int o = GW / 2; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
         float inv = rsqrtf(q / C + 1e-5f), mx = 0.f;
 #pragma unroll
-        for (int k = 0; k < C / 32; ++k) mx = fmaxf(mx, fabsf((v[e][k] - mean) * inv * nsc[lane + 32 * k] + nsc[C + lane + 32 * k]));
-        for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
-        if (lane == 0) { stat[r + e] = mean; stat[XR + r + e] = inv; stat[2 * XR + r + e] = mx; }
+        for (int k = 0; k < NV; ++k) mx = fmaxf(mx, fabsf((v[e][k] - mean) * inv * nsc[c0 + GW * k] + nsc[C + c0 + GW * k]));
+        for (int o = GW / 2; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+        if (c0 == 0) { stat[r + e] = mean; stat[XR + r + e] = inv; stat[2 * XR + r + e] = mx; }
       }
     }
     __syncthreads();
