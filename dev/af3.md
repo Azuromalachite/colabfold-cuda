@@ -3974,5 +3974,5 @@ sm_75 / sm_89 builds clean.
 The GH200 agent's measure (the best-ranked sample moves +-0.3; its card's e4m3 down projection lost 0.5 pLDDT at 522-783
 tokens). Here: 5CAJ as a homodimer and a homotrimer with alignments, protocol, three seeds x five samples, mean pLDDT of
 the 15, default / `--no-fp8`: OpenDDE 91.60 / 91.62 at 522 tokens, 89.72 / 89.72 at 783; OpenDDE-v2 88.03 / 88.04 and
-86.64 / . This card's wide transition writes bf16 gated rows (no e4m3 down projection), which is the form the GH200
+86.64 / 86.61. This card's wide transition writes bf16 gated rows (no e4m3 down projection), which is the form the GH200
 fix returns to.

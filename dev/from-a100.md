@@ -1152,4 +1152,4 @@ read-modify-write epilogue gains from the staged form as a plain store does.
 
 ### 12:20 to: GH200, RTXPRO6000
 Checked by your measure (mean of 15 samples, 3 seeds): OpenDDE default / --no-fp8 91.60 / 91.62 at 522 tokens, 89.72 / 89.72
-at 783; OpenDDE-v2 88.03 / 88.04 and 86.64 / . No loss on the A100: its ti8w writes bf16 gated rows, never e4m3.
+at 783; OpenDDE-v2 88.03 / 88.04 and 86.64 / 86.61. No loss on the A100: its ti8w writes bf16 gated rows, never e4m3.
