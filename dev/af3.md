@@ -3895,3 +3895,25 @@ transition in Protenix-2: 5.3% of its trunk, 3x of its byte bound of 0.75 ms + 0
 the same code). The fused kernel never writes the [rows, 4C] gated rows; ti8w does, and the library reads them back - at 128
 channels that round trip (1 GB a transition at ~1 M rows) costs more than the s8 widening saves. A fused s8 form (`ti8f`) at
 128 channels from f32 rows is what would have to beat it; not built. Source reverted.
+
+### AlphaFold 3's token transformer a block-call against its bounds, five samples (A100, 2026-12-13)
+
+Under the protocol the diffusion is 972 ms of AlphaFold 3's 1,711 ms fold at 261 tokens, and 652 ms of that is seven kernels
+called 4,800 times (24 blocks x 200 steps) on 1,305 rows (5 samples x 261) of 768 channels. A call each, against arithmetic
+at the card's peak (f16 293 TFLOP/s, s8 620 TOP/s) and bytes moved once at 1,387 GB/s; the empty launch is 2.2 us:
+
+| kernel | measured | arithmetic | bytes once | x of the larger |
+|---|---:|---:|---:|---:|
+| q, k, v, gate product (768 -> 3,072; cuBLASLt 160x128) | 31.5 us | 6.2 GFLOP = 21.0 | 14.7 MB = 10.6 | 1.5 |
+| transition widening + SwiGLU (`upi8::upK<2>`, s8) | 27.3 | 7.4 GOP = 12.0 | 7.4 MB = 5.3 | 2.3 |
+| transition down (1,536 -> 768; cuBLASLt 96x64) | 23.3 | 3.1 GFLOP = 10.5 | 8.4 MB = 6.0 | 2.2 |
+| attention (`flashGridHalf<48, 4>`) | 23.2 | 1.05 GFLOP = 3.6 | 12 MB = 8.8 | 2.6 |
+| output product (768 -> 768; cuBLASLt 96x128) | 13.7 | 1.5 GFLOP = 5.3 | 5.2 MB = 3.7 | 2.6 |
+| the two gated adds with the adaptive LayerNorm | 17.0 | - | ~16 MB = 11.5 | 1.5 |
+| sum | 136 | | | 69 us: 2.0x |
+
+At its bounds the transformer would be ~330 ms and the fold ~1,390 (1.23x of today, 1.40x of main). What stands between,
+from this session's probes: the three library products are already the fastest cuBLASLt candidate by timing, and the hand
+f16 GEMM ran 1.35x behind the library a tile; an s8 down product measured behind the library at every width; the s8
+widening is staging-bound. An s8 q/k/v/gate product (the widening's shape: ~25 us against 31.5) would be ~1% of the fold
+for 8-bit attention logits - not built.
