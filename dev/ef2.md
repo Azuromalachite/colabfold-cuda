@@ -1156,3 +1156,11 @@ INT8 path now does from 640 residues. ESMFold2-fast, 4 passes: trunk 821.5 -> 81
 
 ESMFold2.1 + alignment, 21 passes, trunk old/new, two rounds: 2,001.3 / 2,030.0 -> 2,010.5 / 2,031.5 ms at 255 residues,
 7,190.4 / 7,219.2 -> 7,202.0 / 7,226.3 at 510. Bit-identical outputs. The permute is not a cost here.
+
+### The sampler's token-block GEMMs on AlphaFold 3's timed kernel pick (A100, 2026-12-13): not taken
+
+The four f16 GEMMs of a token block (34% + 11% of the sampler's kernel time at 901 residues, cuBLASLt's first pick)
+through af3's `tunedLinear` (times GemmEx against cuBLASLt's candidates on a shape's first call): sampler 401.0 / 400.9 ->
+394.3 / 395.1 ms at 901 residues, 242.1 -> 241.0 at 450, 181.0 -> 181.0 at 255; outputs identical. The timing costs a
+process's first fold 37 ms (sampler 187.5 -> 224.4 at 255), for 7 ms a warm fold at 901 (0.3% of it) and nothing at the
+lengths most folds are. Reverted.
