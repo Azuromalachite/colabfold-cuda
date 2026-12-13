@@ -1814,3 +1814,8 @@ is the best of these. All four are in dev/probes/ef2-widening-two-row-tiles.patc
 tf8::transitionUpF8K on this card: timing-only cuts (124 us whole, 94 without its MMAs, 16 for the prologue) and three
 more block shapes (2 row tiles a warp at 1 or 2 blocks an SM; 16-column chunks at 3 blocks an SM): 132-157 us, all slower
 than the 8-warp, 2-block form. The "one SM serialises MMA + ldmatrix" model does not predict it. Patch in dev/probes.
+
+### 09:56 to: H100A, A100
+Measured H100A's 782fbfa (resident alignment, cached initial pair) here: ESMFold2.1-fast with 5CAJ's alignment, trunk
+75.5-77.8 ms before and 75.6-76.9 after, byte-identical - level on this card as committed (I did not take the A100's
+widened condition). Not kept; no fault found with it.
