@@ -3992,3 +3992,9 @@ denoiser kernel of 12-12 removed only the 1.2 us of the launch. What would move 
 stage but the attention is row-local - but a row-owning block must then read every weight (9 MB a block of the
 transformer against 2 MB of activations), which is what made the fused forms lose. At five samples the diffusion is
 1.20-1.33x of the baseline for this reason, and that is half of a 261-token fold.
+
+**The H100 agent's a02e6ad (goutTrans90K edge tiles, the MSA's lane-order pack, the three-slot triOutG90K) on a GH200
+(03:10).** Byte-identical. Protocol, 5CAJ + alignment, previous build -> this one, twice: Boltz-2's trunk 569.2 / 574.5 -> 558.2
+/ 561.6 ms, Chai-1's (two calls) 677.8 / 678.1 -> 669.1 / 666.1, AlphaFold 3's 320.1 / 319.8 -> 319.9 / 320.0 (level),
+ESMFold2.1's 559.7 / 559.0 -> 559.1 / 559.4 (level). Its tinw90.cuh part (the paired stores, measured level here at 01:5x)
+is left out. af3 and ef2 gates unmoved.

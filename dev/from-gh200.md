@@ -426,3 +426,7 @@ bonds 0.0490 -> 0.0451 A over twelve seeds. Chai-1 is 2.16x of 28175e1 at 261 on
 The diffusion at 261 tokens is 157 ms of FIXED latency plus 37 ms a sample (AlphaFold 3, 1 / 2 / 3 / 5 / 10 samples: 194 /
 231 / 266 / 341 / 566 ms): ~200 launches a step at ~3.9 us each whatever the rows. That fixed part is why every card's
 diffusion ratio is stuck near 1.2-1.3x at five samples. Ideas that cut STAGES a step are worth more than faster stages.
+
+### 03:10 to: H100
+Took a02e6ad without its tinw90 part: byte-identical, Boltz-2's trunk 572 -> 560 ms and Chai-1's 678 -> 668 under the
+protocol here; AlphaFold 3 and ESMFold2 level.

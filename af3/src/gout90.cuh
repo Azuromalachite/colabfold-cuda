@@ -309,6 +309,7 @@ struct FuseTrans {
   size_t doneRows = 0;
   const float *gmT = nullptr, *btT = nullptr, *b1 = nullptr, *b2 = nullptr;
   const half *W1 = nullptr, *W2 = nullptr;
+  bool useEdge = false;
 };
 inline LF_TLS FuseTrans FUSE_TRANS;
 
@@ -325,6 +326,10 @@ struct ParamsT {
   int n, a0, tilesRow, tiles, pairs;
   float eps;
   bool tr;
+};
+struct ParamsTE : ParamsT {
+  CUtensorMap mxEdge, mpEdge;
+  int bodyTiles;
 };
 
 #if LF_GIN90
@@ -345,11 +350,12 @@ TR90_DEVI void chainRS64(float (&acc)[32], const uint32_t (&af)[8][4], uint64_t 
 }
 #endif
 
-template <bool RELU>
-__global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_constant__ ParamsT p) {
+template <bool RELU, typename PT = ParamsT>
+__global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   using namespace tr90;
   using L = LayT;
+  constexpr bool EDGE = std::is_same_v<PT, ParamsTE>;
   constexpr int NHC = tr90::I / tr90::BH, PER = RELU ? 2 : 3;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem + L::X_O;
@@ -398,8 +404,34 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll
         for (int c = 0; c < L::NCWG; ++c) {
           const int t = min(2 * pr + c, p.tiles - 1);
-          const int ar = t / p.tilesRow, b0 = (t % p.tilesRow) * 64;
           const uint32_t dst = su(sP) + (uint32_t)((ps * L::NCWG + c) * L::HTILE);
+          bool isEdge = false;
+          int ar = 0, b0 = 0;
+          if constexpr (EDGE) {
+            if (t >= p.bodyTiles) { isEdge = true; ar = (t - p.bodyTiles) * 4; b0 = p.tilesRow * 64; }
+            else { ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64; }
+          } else {
+            ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64;
+          }
+          if constexpr (EDGE) {
+            if (isEdge) {
+              if (p.tr) {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                  for (int sl = 0; sl < 2; ++sl)
+                    asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
+                                 :: "r"(dst + sl * 8192 + r * 2048), "l"(&p.mpEdge), "r"(su(pFull + ps)), "r"(64 * sl), "r"(p.a0 + ar + r), "r"(b0) : "memory");
+                }
+              } else {
+#pragma unroll
+                for (int sl = 0; sl < 2; ++sl)
+                  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
+                               :: "r"(dst + sl * 8192), "l"(&p.mpEdge), "r"(su(pFull + ps)), "r"(64 * sl), "r"(b0), "r"(p.a0 + ar) : "memory");
+              }
+              continue;
+            }
+          }
 #pragma unroll
           for (int sl = 0; sl < 2; ++sl)
             asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
@@ -414,8 +446,18 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll
         for (int c = 0; c < L::NCWG; ++c) {
           const int t = min(2 * pr + c, p.tiles - 1);
-          const int ar = t / p.tilesRow, b0 = (t % p.tilesRow) * 64;
           const uint32_t dst = su(sX) + (uint32_t)(c * L::HTILE);
+          if constexpr (EDGE) {
+            if (t >= p.bodyTiles) {
+              const int ar = (t - p.bodyTiles) * 4, b0 = p.tilesRow * 64;
+#pragma unroll
+              for (int sl = 0; sl < 2; ++sl)
+                asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
+                             :: "r"(dst + sl * 8192), "l"(&p.mxEdge), "r"(su(xFull)), "r"(64 * sl), "r"(b0), "r"(ar) : "memory");
+              continue;
+            }
+          }
+          const int ar = t / p.tilesRow, b0 = (t % p.tilesRow) * 64;
           tma3(dst, &p.mx, xFull, 0, ar * p.n + b0);
           tma3(dst + 8192, &p.mx, xFull, 64, ar * p.n + b0);
         }
@@ -454,7 +496,14 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     const int ps = it & 1, pr = first + it * stride, tIdx = 2 * pr + cw;
     const bool valid = tIdx < p.tiles;
     const int tUse = valid ? tIdx : (p.tiles - 1);
-    const int ar = tUse / p.tilesRow, b0 = (tUse % p.tilesRow) * 64;
+    bool isEdge = false;
+    int ar = 0, b0 = 0;
+    if constexpr (EDGE) {
+      if (tUse >= p.bodyTiles) { isEdge = true; ar = (tUse - p.bodyTiles) * 4; b0 = p.tilesRow * 64; }
+      else { ar = tUse / p.tilesRow; b0 = (tUse % p.tilesRow) * 64; }
+    } else {
+      ar = tUse / p.tilesRow; b0 = (tUse % p.tilesRow) * 64;
+    }
     uint8_t* sPw = sP + (ps * L::NCWG + cw) * L::HTILE;
 
     barWait(pFull + ps, (it >> 1) & 1);
@@ -688,10 +737,34 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + cw);
     if (elect && valid) {
+      if constexpr (EDGE) {
+        if (isEdge) {
+          if (p.tr) {
 #pragma unroll
-      for (int sl = 0; sl < 2; ++sl)
-        asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                     :: "l"(&p.mp), "r"(su(sPw) + sl * 8192), "r"(64 * sl), "r"(p.tr ? p.a0 + ar : b0), "r"(p.tr ? b0 : p.a0 + ar) : "memory");
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+              for (int sl = 0; sl < 2; ++sl)
+                asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                             :: "l"(&p.mpEdge), "r"(su(sPw) + sl * 8192 + r * 2048), "r"(64 * sl), "r"(p.a0 + ar + r), "r"(b0) : "memory");
+            }
+          } else {
+#pragma unroll
+            for (int sl = 0; sl < 2; ++sl)
+              asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                           :: "l"(&p.mpEdge), "r"(su(sPw) + sl * 8192), "r"(64 * sl), "r"(b0), "r"(p.a0 + ar) : "memory");
+          }
+        } else {
+#pragma unroll
+          for (int sl = 0; sl < 2; ++sl)
+            asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                         :: "l"(&p.mp), "r"(su(sPw) + sl * 8192), "r"(64 * sl), "r"(p.tr ? p.a0 + ar : b0), "r"(p.tr ? b0 : p.a0 + ar) : "memory");
+        }
+      } else {
+#pragma unroll
+        for (int sl = 0; sl < 2; ++sl)
+          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                       :: "l"(&p.mp), "r"(su(sPw) + sl * 8192), "r"(64 * sl), "r"(p.tr ? p.a0 + ar : b0), "r"(p.tr ? b0 : p.a0 + ar) : "memory");
+      }
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
   }
@@ -703,43 +776,73 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 
 inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool enabled = !getenv("AF3_FUSE_GOUT_TRANS") || atoi(getenv("AF3_FUSE_GOUT_TRANS")) != 0;
+  static const bool edgeEnabled = !getenv("AF3_GOUT_TRANS_EDGE") || atoi(getenv("AF3_GOUT_TRANS_EDGE")) != 0;
   if (!enabled) return false;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  const int tilesRow = (n + 63) / 64, tiles = (int)(rows / n) * tilesRow, pairs = (tiles + 1) / 2;
+  const int rowCount = (int)(rows / n), rem = n & 63, bodyTilesRow = n / 64;
+  const int tilesRow = (n + 63) / 64;
   if (q0 == 0) {
     const size_t chunkR = rows / n, remR = (size_t)n % chunkR;
     if (remR != 0 && (remR < 64 || remR * (size_t)n < (size_t)h90Min() * h90Min())) return false;
     const int fullPairs = (n * tilesRow + 1) / 2;
     const int transTiles = (int)(((size_t)n * n + tr90::BM - 1) / tr90::BM);
     const int fWaves = (fullPairs + sms - 1) / sms, tWaves = (transTiles + sms - 1) / sms;
-    // SM-count-aware wave ratio: only fuse when 2D column-tile padding doesn't push us into >10% more waves than linear trans90
-    if (fWaves * 100 > tWaves * 110) return false;
+    const int fullEdgePairs = (n * bodyTilesRow + (n + 3) / 4 + 1) / 2;
+    const int edgeWaves = (fullEdgePairs + sms - 1) / sms;
+    const bool useEdge = edgeEnabled && rem > 0 && rem <= 16 && n >= 64 && edgeWaves < fWaves && edgeWaves * 100 <= tWaves * 110;
+    if (!useEdge && fWaves * 100 > tWaves * 110) return false;
     FUSE_TRANS.active = true;
+    FUSE_TRANS.useEdge = useEdge;
   } else if (!FUSE_TRANS.active) return false;
   const fl90::GateOut& go = fl90::GATE_OUT;
   const FuseTrans& ft = FUSE_TRANS;
-  ParamsT p;
-  p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
-                    tr ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
-                    { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(go.Wq, C, gin90::NQ), { (uint64_t)C, (uint64_t)gin90::NQ, 1 },
-                     { (uint64_t)C * 2, (uint64_t)gin90::NQ * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  const int n1 = ft.relu ? tr90::I : 2 * tr90::I;
-  p.m1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(ft.W1, C, n1), { (uint64_t)C, (uint64_t)n1, 1 },
-                    { (uint64_t)C * 2, (uint64_t)n1 * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.m2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(ft.W2, tr90::I, C), { (uint64_t)tr90::I, (uint64_t)C, 1 },
-                    { (uint64_t)tr90::I * 2, (uint64_t)C * tr90::I * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.ob = ob; p.qb = go.qb; p.gmG = go.gamma; p.btG = go.beta;
-  p.gmT = ft.gmT; p.btT = ft.btT; p.b1 = ft.b1; p.b2 = ft.b2;
-  p.n = n; p.a0 = (int)(q0 / n); p.tilesRow = tilesRow; p.tiles = tiles; p.pairs = pairs; p.eps = 1e-5f; p.tr = tr;
+  auto fillBase = [&](ParamsT& p, int tRow, int nTiles) {
+    p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
+                      tr ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
+                      { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(go.Wq, C, gin90::NQ), { (uint64_t)C, (uint64_t)gin90::NQ, 1 },
+                       { (uint64_t)C * 2, (uint64_t)gin90::NQ * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    const int n1 = ft.relu ? tr90::I : 2 * tr90::I;
+    p.m1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(ft.W1, C, n1), { (uint64_t)C, (uint64_t)n1, 1 },
+                      { (uint64_t)C * 2, (uint64_t)n1 * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.m2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(ft.W2, tr90::I, C), { (uint64_t)tr90::I, (uint64_t)C, 1 },
+                      { (uint64_t)tr90::I * 2, (uint64_t)C * tr90::I * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.ob = ob; p.qb = go.qb; p.gmG = go.gamma; p.btG = go.beta;
+    p.gmT = ft.gmT; p.btT = ft.btT; p.b1 = ft.b1; p.b2 = ft.b2;
+    p.n = n; p.a0 = (int)(q0 / n); p.tilesRow = tRow; p.tiles = nTiles; p.pairs = (nTiles + 1) / 2; p.eps = 1e-5f; p.tr = tr;
+  };
+  if (ft.useEdge) {
+    ParamsTE p{};
+    const int bodyTiles = rowCount * bodyTilesRow, edgeTiles = (rowCount + 3) / 4;
+    fillBase(p, bodyTilesRow, bodyTiles + edgeTiles);
+    p.bodyTiles = bodyTiles;
+    p.mxEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered,
+                          { (uint64_t)C, (uint64_t)n, (uint64_t)rowCount },
+                          { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 16, 4 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.mpEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair,
+                          tr ? std::array<uint64_t, 3>{ (uint64_t)C, (uint64_t)(p.a0 + rowCount), (uint64_t)n }
+                             : std::array<uint64_t, 3>{ (uint64_t)C, (uint64_t)n, (uint64_t)(p.a0 + rowCount) },
+                          { (uint64_t)C * 2, (uint64_t)n * C * 2 },
+                          tr ? std::array<uint32_t, 3>{ 64, 1, 16 } : std::array<uint32_t, 3>{ 64, 16, 4 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    auto launchE = [&](auto kern, bool& attr) {
+      if (!attr) { smemAttrNamed(kern, (size_t)LayT::SMEM, "gout90::goutTrans90K<edge>"); attr = true; }
+      kern<<<(unsigned)std::min(p.pairs, sms), LayT::NTHR, LayT::SMEM, STREAM>>>(p);
+    };
+    static LF_TLS bool attrSE = false, attrRE = false;
+    if (ft.relu) launchE(goutTrans90K<true, ParamsTE>, attrRE); else launchE(goutTrans90K<false, ParamsTE>, attrSE);
+    FUSE_TRANS.doneRows += rows;
+    return true;
+  }
+  ParamsT p{};
+  fillBase(p, tilesRow, rowCount * tilesRow);
   auto launch = [&](auto kern, bool& attr) {
     if (!attr) { smemAttrNamed(kern, (size_t)LayT::SMEM, "gout90::goutTrans90K"); attr = true; }
-    kern<<<(unsigned)std::min(pairs, sms), LayT::NTHR, LayT::SMEM, STREAM>>>(p);
+    kern<<<(unsigned)std::min(p.pairs, sms), LayT::NTHR, LayT::SMEM, STREAM>>>(p);
   };
   static LF_TLS bool attrS = false, attrR = false;
-  if (ft.relu) launch(goutTrans90K<true>, attrR); else launch(goutTrans90K<false>, attrS);
+  if (ft.relu) launch(goutTrans90K<true, ParamsT>, attrR); else launch(goutTrans90K<false, ParamsT>, attrS);
   FUSE_TRANS.doneRows += rows;
   return true;
 }

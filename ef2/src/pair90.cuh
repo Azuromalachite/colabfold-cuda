@@ -810,10 +810,17 @@ struct GEdgeParams : GParams {
   CUtensorMap xEdge, zEdge;
   int body;
 };
+// Separate residual pair staged via TMA into sZ after raw LN(pair) loads (H100A 4aeb352).
+struct GResidualParams : GParams {
+  CUtensorMap tm_r;
+};
 
-template <int E8M = 0, class GP = GParams>            // (bit 0: the gate's product e4m3, bit 1: the projection's)
+template <int E8M = 0, class GP = GParams, bool THREE = false>   // (bit 0: gate e4m3, bit 1: proj e4m3)
 __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP p) {
-  constexpr bool E8G = E8M & 1, E8P = E8M & 2, DBL_O = E8G, EDGE = std::is_same_v<GP, GEdgeParams>;
+  constexpr bool E8G = E8M & 1, E8P = E8M & 2, EDGE = std::is_same_v<GP, GEdgeParams>;
+  constexpr bool SEPARATE = std::is_same_v<GP, GResidualParams>;
+  constexpr bool DBL_O = E8G && (!THREE || E8P);
+  constexpr int SLOTS = THREE ? 3 : 2;
   constexpr int WG_BYTES = E8G ? 8192 : 16384, WP_BYTES = E8P ? 8192 : 16384, PAIR_BYTES = WG_BYTES + WP_BYTES;
   constexpr int O_SLOTS = DBL_O ? 2 : 1;
 #if LF_TRI90
@@ -828,12 +835,12 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;                                     // per warpgroup [256 ch][64 tok] bf16 (4 boxes of [64 ch][64 tok])
   uint8_t* sZ = sX + 2 * 64 * CZ * 2;                     // the pair tile [128 tok][256 ch] bf16 as 4 chunks of [128 tok][64 ch]
-  uint8_t* sW = sZ + BMT * CZ * 2;                        // 2-slot paired ring: each slot holds (W_og, W_o) for one 32-ch output block
-  uint8_t* sO = sW + 2 * PAIR_BYTES;                      // output staging: O_SLOTS x 2 KB per consumer warp (1 KB-aligned)
+  uint8_t* sW = sZ + BMT * CZ * 2;                        // paired ring: each slot holds (W_og, W_o) for one 32-ch output block
+  uint8_t* sO = sW + SLOTS * PAIR_BYTES;                  // output staging: O_SLOTS x 2 KB per consumer warp (1 KB-aligned)
   float* sGi = reinterpret_cast<float*>(sO + 8 * O_SLOTS * G_OUT);
   float *sBi = sGi + CZ, *sGo = sBi + CZ, *sBo = sGo + CZ;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sBo + CZ);
-  uint64_t *xFull = bars, *xEmpty = bars + 1, *zFull = bars + 2, *zEmpty = bars + 6, *wFull = bars + 10, *wEmpty = bars + 12;
+  uint64_t *xFull = bars, *xEmpty = bars + 1, *zFull = bars + 2, *zEmpty = bars + 6, *wFull = bars + 10, *wEmpty = wFull + SLOTS;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
@@ -841,10 +848,11 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
   if (tid == 0) {
     mbar_init(xFull, 1); mbar_init(xEmpty, 4 * NCWG);
     for (int c = 0; c < 4; ++c) { mbar_init(zFull + c, 1); mbar_init(zEmpty + c, 4 * NCWG); }
-    for (int s = 0; s < 2; ++s) { mbar_init(wFull + s, 1); mbar_init(wEmpty + s, 4 * NCWG); }
+    for (int s = 0; s < SLOTS; ++s) { mbar_init(wFull + s, 1); mbar_init(wEmpty + s, 4 * NCWG); }
     fence_barrier_init();
     prefetch_map(&p.tm_x); prefetch_map(&p.tm_z); prefetch_map(&p.tm_w); prefetch_map(&p.tm_o);
     if constexpr (EDGE) { prefetch_map(xe); prefetch_map(ze); }
+    if constexpr (SEPARATE) { prefetch_map(&p.tm_r); }
   }
   __syncthreads();
   if (wg == 0) {
@@ -865,15 +873,22 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
         int i0, j0;
         const bool edge = locate(tile, i0, j0);
         for (int kc = 0; kc < 4; ++kc) {
-          if (it > 0) mbar_wait(zEmpty + kc, (it - 1) & 1);
+          if (it > 0) mbar_wait(zEmpty + kc, SEPARATE ? 1 : ((it - 1) & 1));
           mbar_expect(zFull + kc, CHUNK_BYTES);
           tma_load_3d(sZ + kc * CHUNK_BYTES, edge ? ze : &p.tm_z, zFull + kc, 64 * kc, j0, i0);
+        }
+        if constexpr (SEPARATE) {
+          for (int kc = 0; kc < 4; ++kc) {
+            mbar_wait(zEmpty + kc, 0);
+            mbar_expect(zFull + kc, CHUNK_BYTES);
+            tma_load_3d(sZ + kc * CHUNK_BYTES, &p.tm_r, zFull + kc, 64 * kc, j0, i0);
+          }
         }
       }
     } else if (warp == 1 && lane == 0) {                  // per output block b: W_og and W_o packed in one pair slot
       const uint32_t total = (uint32_t)nIter * 8;
       for (uint32_t w = 0; w < total; ++w) {
-        const int s = w & 1; const uint32_t u = w >> 1;
+        const int s = w % SLOTS; const uint32_t u = w / SLOTS;
         if (u > 0) mbar_wait(wEmpty + s, (u - 1) & 1);
         const int b = w & 7;
         uint8_t* dst = sW + s * PAIR_BYTES;
@@ -908,13 +923,18 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
     const bool vA = i < p.nr && jA < p.nc, vB = i < p.nr && jB < p.nc;
     uint32_t fz[E8G ? 1 : KS][4];
 #pragma unroll
-    for (int kc = 0; kc < 4; ++kc) mbar_wait(zFull + kc, t & 1);
+    for (int kc = 0; kc < 4; ++kc) mbar_wait(zFull + kc, SEPARATE ? 0 : (t & 1));
     uint32_t ez[KS / 2][4], ex[KS / 2][4];
     if constexpr (E8G) {                                  // (the raw bf16 fragments, as triIn90K's W8 reads them, then their LayerNorm e4m3)
       uint32_t fzTmp[KS][4];
       const int row = rho0 + r8 + ((m & 1) ? 8 : 0);
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) ldsm_x4(fzTmp[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
+      if constexpr (SEPARATE) {
+        fence_proxy_async();
+        __syncwarp();
+        if (lane == 0) { for (int kc = 0; kc < 4; ++kc) mbar_arrive(zEmpty + kc); }
+      }
       ln_regs8(ez, fzTmp, sGi, sBi, lane, p.eps);
     } else {
       ln_frag(fz, sZ_u, rho0, sGi, sBi, lane, p.eps);     // LN_in(z): the gate's operand
@@ -950,9 +970,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
     (void)vA; (void)vB;
 #pragma unroll 1
     for (int b = 0; b < 8; ++b, ++w) {
-      const int sw = w & 1;
+      const int sw = w % SLOTS;
       float ag[16], ap[16];
-      mbar_wait(wFull + sw, (w >> 1) & 1);
+      mbar_wait(wFull + sw, (w / SLOTS) & 1);
       wgmma_fence();
       if constexpr (E8G) chain32e(ag, ez, smem_desc(sW_u + sw * PAIR_BYTES)); else chain32(ag, fz, smem_desc(sW_u + sw * PAIR_BYTES));
       wgmma_commit();
@@ -961,6 +981,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
       wgmma_commit();
       // the residual from the pair tile, read under the MMAs in the accumulator's layout (rows g and g + 8 of this warp's 16, columns
       // 32 b + 8 c + 2 q): two ldmatrix of four 8x8 matrices - (rows 0-7, c), (rows 8-15, c), (rows 0-7, c + 1), (rows 8-15, c + 1)
+      if constexpr (SEPARATE) { if (!(b & 1)) mbar_wait(zFull + (b >> 1), 1); }
       uint32_t rA[4], rB[4];
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
@@ -969,13 +990,15 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
         ldsm_x4(r4, sZ_u + (uint32_t)(col >> 6) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)((col & 63) * 2)));
         rA[2 * h] = r4[0]; rB[2 * h] = r4[1]; rA[2 * h + 1] = r4[2]; rB[2 * h + 1] = r4[3];
       }
-      if (p.dst) {                                        // (the residual is another pair's: its values straight from memory, zeros past the grid)
-        const bool okA = i < p.nr && jA < p.nc, okB = i < p.nr && jB < p.nc;
+      if constexpr (!SEPARATE) {
+        if (p.dst) {                                        // (the residual is another pair's: its values straight from memory, zeros past the grid)
+          const bool okA = i < p.nr && jA < p.nc, okB = i < p.nr && jB < p.nc;
 #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-          const int col = 32 * b + 8 * c + 2 * q;
-          rA[c] = okA ? *reinterpret_cast<const uint32_t*>(p.dst + ((size_t)i * p.nc + jA) * CZ + col) : 0u;
-          rB[c] = okB ? *reinterpret_cast<const uint32_t*>(p.dst + ((size_t)i * p.nc + jB) * CZ + col) : 0u;
+          for (int c = 0; c < 4; ++c) {
+            const int col = 32 * b + 8 * c + 2 * q;
+            rA[c] = okA ? *reinterpret_cast<const uint32_t*>(p.dst + ((size_t)i * p.nc + jA) * CZ + col) : 0u;
+            rB[c] = okB ? *reinterpret_cast<const uint32_t*>(p.dst + ((size_t)i * p.nc + jB) * CZ + col) : 0u;
+          }
         }
       }
       wgmma_wait1();
@@ -1226,6 +1249,32 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
         if (!attrE) { smemAttrNamed((triOutG90K<1, GEdgeParams>), (size_t)G_SMEM, "triOutG90K<edge>"); attrE = true; }
         triOutG90K<1, GEdgeParams><<<(unsigned)std::min(e.num_tiles, sms), NTHR, G_SMEM, STREAM>>>(e);
       }
+      return;
+    }
+    if (e8 == 1 && sms == 114 && (L >= 256 || (dst && L >= 192))) {
+      constexpr size_t bytes = G_SMEM - G_NSLOT * G_SLOT + 3 * 24576;
+      static_assert(bytes <= 232448, "triOutG90K<1, three> shared memory");
+      if (dst) {
+        GResidualParams r{};
+        static_cast<GParams&>(r) = p;
+        r.dst = nullptr;
+        r.tm_r = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, dst, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2},
+                      {64, BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B);
+        static bool attrR = false;
+        if (!attrR) { smemAttrNamed((triOutG90K<1, GResidualParams, true>), bytes, "triOutG90K<residual>"); attrR = true; }
+        triOutG90K<1, GResidualParams, true><<<grid, NTHR, bytes, STREAM>>>(r);
+        return;
+      }
+      static bool attr3 = false;
+      if (!attr3) { smemAttrNamed((triOutG90K<1, GParams, true>), bytes, "triOutG90K<three>"); attr3 = true; }
+      triOutG90K<1, GParams, true><<<grid, NTHR, bytes, STREAM>>>(p);
+      return;
+    }
+    if (e8 == 3 && !dst && sms == 114 && L >= 256) {
+      constexpr size_t bytes = G_SMEM;   // 3*16KB sW + 32KB sO = 80KB == 4*16KB + 16KB
+      static bool attr3e = false;
+      if (!attr3e) { smemAttrNamed((triOutG90K<3, GParams, true>), bytes, "triOutG90K<3,three>"); attr3e = true; }
+      triOutG90K<3, GParams, true><<<grid, NTHR, bytes, STREAM>>>(p);
       return;
     }
     auto launch = [&](auto kernel) {

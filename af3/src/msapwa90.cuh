@@ -63,22 +63,6 @@ MP90_DEVI uint32_t pack_h2(float lo, float hi) {
 }
 MP90_DEVI int sw128(int r, int q) { return r * 128 + ((q ^ (r & 7)) << 4); }
 
-MP90_DEVI uint2 xpose4x4_u16(uint32_t lo, uint32_t hi, int tig, uint32_t mask) {
-  uint32_t send2 = (tig & 2) ? lo : hi;
-  uint32_t recv2 = __shfl_xor_sync(mask, send2, 2);
-  uint32_t a0 = (tig & 2) ? recv2 : lo;
-  uint32_t a1 = (tig & 2) ? hi    : recv2;
-  uint32_t s0 = (tig & 1) ? (a0 & 0xffffu) : (a0 >> 16);
-  uint32_t s1 = (tig & 1) ? (a1 & 0xffffu) : (a1 >> 16);
-  uint32_t r0 = __shfl_xor_sync(mask, s0, 1);
-  uint32_t r1 = __shfl_xor_sync(mask, s1, 1);
-  uint32_t k0 = (tig & 1) ? (a0 >> 16) : (a0 & 0xffffu);
-  uint32_t k1 = (tig & 1) ? (a1 >> 16) : (a1 & 0xffffu);
-  uint32_t out0 = (tig & 1) ? (r0 | (k0 << 16)) : (k0 | (r0 << 16));
-  uint32_t out1 = (tig & 1) ? (r1 | (k1 << 16)) : (k1 | (r1 << 16));
-  return make_uint2(out0, out1);
-}
-
 template <int SD>
 MP90_DEVI void wgmma_ss_n128k16_f16(float (&d)[64], uint64_t da, uint64_t db) {
   asm volatile(
@@ -139,7 +123,6 @@ __global__ void packMsaWeightsK(const float* __restrict__ Wv, const float* __res
                                 half* __restrict__ WvSw, half* __restrict__ WgSw,
                                 uint8_t* __restrict__ WoutSw, float* __restrict__ dInvScale) {
 #if LF_MPWA90
-  __shared__ float sColScale[256];
   __shared__ float sRed[8];
   const int c = threadIdx.x; // 0..255
   float s2 = 0.f, maxW = 0.f;
@@ -153,14 +136,16 @@ __global__ void packMsaWeightsK(const float* __restrict__ Wv, const float* __res
   float scV = (stdc > 1e-4f) ? (16.f / stdc) : 1.f;
   // Cap scV so Wv * scV stays well inside f16 range (<= 64) and Wout / scV keeps tight dynamic range
   scV = fminf(fmaxf(scV, 0.25f), fminf(256.f, 64.f / fmaxf(maxW, 1e-4f)));
-  sColScale[c] = scV;
+  // WGMMA gives lane t of each quad pairs at 2*t + 8*j. Swap t and j once in both input projections
+  // so gate and weighted value fragments store in lane order without runtime cross-lane shuffles (H100A 1f9bf0d).
+  const int dst = (c & ~30) | ((c & 6) << 2) | ((c & 24) >> 2);
   for (int kb = 0; kb < CM / 64; ++kb) {
-    half* dstV = WvSw + kb * (256 * 64) + c * 64;
-    half* dstG = WgSw + kb * (256 * 64) + c * 64;
+    half* dstV = WvSw + kb * (256 * 64) + dst * 64;
+    half* dstG = WgSw + kb * (256 * 64) + dst * 64;
     for (int kl = 0; kl < 64; ++kl) {
       int k = kb * 64 + kl;
       int q = kl >> 3, off = kl & 7;
-      int swIdx = ((q ^ (c & 7)) << 3) + off;
+      int swIdx = ((q ^ (dst & 7)) << 3) + off;
       dstV[swIdx] = __float2half_rn(Wv[k * 256 + c] * scV);
       dstG[swIdx] = __float2half_rn(Wg[k * 256 + c]);
     }
@@ -294,7 +279,6 @@ msaVg8K(const float* __restrict__ msa, const half* __restrict__ lnIn,
 
   const int tid = threadIdx.x, wg = tid >> 7, ltid = tid & 127, wiw = ltid >> 5, lane = ltid & 31;
   const int g = lane >> 2, tig = lane & 3;
-  const uint32_t gmask = 0xfu << (g * 4);
 
   for (int i = tid; i < WBYTES / 16; i += 256)
     reinterpret_cast<uint4*>(sWv)[i] = reinterpret_cast<const uint4*>(WvSw)[i];
@@ -491,7 +475,7 @@ msaVg8K(const float* __restrict__ msa, const half* __restrict__ lnIn,
           uint32_t s1 = (uint32_t)__float2uint_rn(sigm255(acc[b+4]))  | ((uint32_t)__float2uint_rn(sigm255(acc[b+5]))  << 8);
           uint32_t s2 = (uint32_t)__float2uint_rn(sigm255(acc[b+8]))  | ((uint32_t)__float2uint_rn(sigm255(acc[b+9]))  << 8);
           uint32_t s3 = (uint32_t)__float2uint_rn(sigm255(acc[b+12])) | ((uint32_t)__float2uint_rn(sigm255(acc[b+13])) << 8);
-          uint2 out = xpose4x4_u16(s0 | (s1 << 16), s2 | (s3 << 16), tig, gmask);
+          uint2 out = make_uint2(s0 | (s1 << 16), s2 | (s3 << 16));
           *reinterpret_cast<uint2*>(sig8 + (((size_t)h * S + s) * n + iAbs0) * D + tig * 8) = out;
         }
         if (ok1) {
@@ -499,7 +483,7 @@ msaVg8K(const float* __restrict__ msa, const half* __restrict__ lnIn,
           uint32_t s1 = (uint32_t)__float2uint_rn(sigm255(acc[b+6]))  | ((uint32_t)__float2uint_rn(sigm255(acc[b+7]))  << 8);
           uint32_t s2 = (uint32_t)__float2uint_rn(sigm255(acc[b+10])) | ((uint32_t)__float2uint_rn(sigm255(acc[b+11])) << 8);
           uint32_t s3 = (uint32_t)__float2uint_rn(sigm255(acc[b+14])) | ((uint32_t)__float2uint_rn(sigm255(acc[b+15])) << 8);
-          uint2 out = xpose4x4_u16(s0 | (s1 << 16), s2 | (s3 << 16), tig, gmask);
+          uint2 out = make_uint2(s0 | (s1 << 16), s2 | (s3 << 16));
           *reinterpret_cast<uint2*>(sig8 + (((size_t)h * S + s) * n + iAbs1) * D + tig * 8) = out;
         }
       }
@@ -532,7 +516,6 @@ pwa90ResV_K(const __grid_constant__ PwaParams p, int chunks) {
 
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
-  const uint32_t gmask = 0xfu << (g * 4);
   const int it = (p.n + BM - 1) / BM;
   const int h = blockIdx.x % p.heads;
   const int sg = blockIdx.x / p.heads;
@@ -633,24 +616,22 @@ pwa90ResV_K(const __grid_constant__ PwaParams p, int chunks) {
       const int b = ss * 16;
       if (r0 < p.n) {
         const size_t baseOff = (((size_t)h * p.S + sAbs) * p.n + r0) * D;
-        const uint2 sgT = xpose4x4_u16(sgR0[ss].x, sgR0[ss].y, tig, gmask);
-        uint32_t g0 = sgT.x, g1 = sgT.y;
+        uint32_t g0 = sgR0[ss].x, g1 = sgR0[ss].y;
         uint16_t p0 = pack_e4m3x2(acc[b + 0]  * sc * (float)(g0 & 0xffu),        acc[b + 1]  * sc * (float)((g0 >> 8) & 0xffu));
         uint16_t p1 = pack_e4m3x2(acc[b + 4]  * sc * (float)((g0 >> 16) & 0xffu), acc[b + 5]  * sc * (float)(g0 >> 24));
         uint16_t p2 = pack_e4m3x2(acc[b + 8]  * sc * (float)(g1 & 0xffu),        acc[b + 9]  * sc * (float)((g1 >> 8) & 0xffu));
         uint16_t p3 = pack_e4m3x2(acc[b + 12] * sc * (float)((g1 >> 16) & 0xffu), acc[b + 13] * sc * (float)(g1 >> 24));
-        uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, gmask);
+        uint2 out = make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
         *reinterpret_cast<uint2*>(p.out8 + baseOff + tig * 8) = out;
       }
       if (r1 < p.n) {
         const size_t baseOff = (((size_t)h * p.S + sAbs) * p.n + r1) * D;
-        const uint2 sgT = xpose4x4_u16(sgR1[ss].x, sgR1[ss].y, tig, gmask);
-        uint32_t g0 = sgT.x, g1 = sgT.y;
+        uint32_t g0 = sgR1[ss].x, g1 = sgR1[ss].y;
         uint16_t p0 = pack_e4m3x2(acc[b + 2]  * sc * (float)(g0 & 0xffu),        acc[b + 3]  * sc * (float)((g0 >> 8) & 0xffu));
         uint16_t p1 = pack_e4m3x2(acc[b + 6]  * sc * (float)((g0 >> 16) & 0xffu), acc[b + 7]  * sc * (float)(g0 >> 24));
         uint16_t p2 = pack_e4m3x2(acc[b + 10] * sc * (float)(g1 & 0xffu),        acc[b + 11] * sc * (float)((g1 >> 8) & 0xffu));
         uint16_t p3 = pack_e4m3x2(acc[b + 14] * sc * (float)((g1 >> 16) & 0xffu), acc[b + 15] * sc * (float)(g1 >> 24));
-        uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, gmask);
+        uint2 out = make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
         *reinterpret_cast<uint2*>(p.out8 + baseOff + tig * 8) = out;
       }
     }
@@ -671,7 +652,6 @@ pwa90StreamK(const __grid_constant__ PwaParams p, int chunks) {
 
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3;
-  const uint32_t gmask = 0xfu << (g * 4);
   const int it = (p.n + BM - 1) / BM;
   const int h = blockIdx.x % p.heads;
   const int ti = (blockIdx.x / p.heads) % it;
@@ -747,24 +727,22 @@ pwa90StreamK(const __grid_constant__ PwaParams p, int chunks) {
     const int b = ss * 16;
     if (r0 < p.n) {
       const size_t baseOff = (((size_t)h * p.S + sAbs) * p.n + r0) * D;
-      const uint2 sgT = xpose4x4_u16(sgR0[ss].x, sgR0[ss].y, tig, gmask);
-      uint32_t g0 = sgT.x, g1 = sgT.y;
+      uint32_t g0 = sgR0[ss].x, g1 = sgR0[ss].y;
       uint16_t p0 = pack_e4m3x2(acc[b + 0]  * sc * (float)(g0 & 0xffu),        acc[b + 1]  * sc * (float)((g0 >> 8) & 0xffu));
       uint16_t p1 = pack_e4m3x2(acc[b + 4]  * sc * (float)((g0 >> 16) & 0xffu), acc[b + 5]  * sc * (float)(g0 >> 24));
       uint16_t p2 = pack_e4m3x2(acc[b + 8]  * sc * (float)(g1 & 0xffu),        acc[b + 9]  * sc * (float)((g1 >> 8) & 0xffu));
       uint16_t p3 = pack_e4m3x2(acc[b + 12] * sc * (float)((g1 >> 16) & 0xffu), acc[b + 13] * sc * (float)(g1 >> 24));
-      uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, gmask);
+      uint2 out = make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
       *reinterpret_cast<uint2*>(p.out8 + baseOff + tig * 8) = out;
     }
     if (r1 < p.n) {
       const size_t baseOff = (((size_t)h * p.S + sAbs) * p.n + r1) * D;
-      const uint2 sgT = xpose4x4_u16(sgR1[ss].x, sgR1[ss].y, tig, gmask);
-      uint32_t g0 = sgT.x, g1 = sgT.y;
+      uint32_t g0 = sgR1[ss].x, g1 = sgR1[ss].y;
       uint16_t p0 = pack_e4m3x2(acc[b + 2]  * sc * (float)(g0 & 0xffu),        acc[b + 3]  * sc * (float)((g0 >> 8) & 0xffu));
       uint16_t p1 = pack_e4m3x2(acc[b + 6]  * sc * (float)((g0 >> 16) & 0xffu), acc[b + 7]  * sc * (float)(g0 >> 24));
       uint16_t p2 = pack_e4m3x2(acc[b + 10] * sc * (float)(g1 & 0xffu),        acc[b + 11] * sc * (float)((g1 >> 8) & 0xffu));
       uint16_t p3 = pack_e4m3x2(acc[b + 14] * sc * (float)((g1 >> 16) & 0xffu), acc[b + 15] * sc * (float)(g1 >> 24));
-      uint2 out = xpose4x4_u16((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16), tig, gmask);
+      uint2 out = make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
       *reinterpret_cast<uint2*>(p.out8 + baseOff + tig * 8) = out;
     }
   }
