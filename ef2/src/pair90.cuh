@@ -1686,50 +1686,67 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
     if (lane == 0) mbar_arrive(m1Done);
     named_bar_sync(3, 256);
     {
-      float gm[8], bt[8];
+      // On the direct edge path each half-warp owns two rows, with
+      // channels c and c+128 in the same lane. The original XOR-16
+      // addition becomes local for both the mean and the variance.
+      constexpr int LANES = EDGE ? 16 : 32, ROWS = LANES / 8;
+      constexpr int CHANNELS = CZ / LANES;
+      float gm[CHANNELS], bt[CHANNELS];
 #pragma unroll
-      for (int e = 0; e < 8; ++e) { gm[e] = sGt[8 * lane + e]; bt[e] = sBt[8 * lane + e]; }
+      for (int e = 0; e < CHANNELS; ++e) {
+        const int c = 8 * (lane % LANES) + (e % 8) + (e / 8) * (8 * LANES);
+        gm[e] = sGt[c]; bt[e] = sBt[c];
+      }
 #pragma unroll
       for (int u4 = 0; u4 < 16; u4 += 4) {
         float v[4][8], s[4];
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-          const int trow = rho0 + u4 + k;
-          const uint4 x = lds128(sZ_u + (uint32_t)(lane >> 3) * 16384u + swz128((uint32_t)trow, (uint32_t)((lane & 7) * 16)));
+          const int trow = rho0 + u4 + (k % ROWS) * (32 / LANES) + lane / LANES;
+          const int col = (lane % LANES) + (k / ROWS) * LANES;
+          const uint4 x = lds128(sZ_u + (uint32_t)(col >> 3) * 16384u + swz128((uint32_t)trow, (uint32_t)((col & 7) * 16)));
           v[k][0] = bflo(x.x); v[k][1] = bfhi(x.x); v[k][2] = bflo(x.y); v[k][3] = bfhi(x.y);
           v[k][4] = bflo(x.z); v[k][5] = bfhi(x.z); v[k][6] = bflo(x.w); v[k][7] = bfhi(x.w);
           s[k] = (v[k][0] + v[k][1]) + (v[k][2] + v[k][3]) + (v[k][4] + v[k][5]) + (v[k][6] + v[k][7]);
         }
+        if constexpr (EDGE) {
+          s[0] += s[2]; s[1] += s[3];
+        }
 #pragma unroll
-        for (int o = 16; o; o >>= 1) {
+        for (int o = LANES / 2; o; o >>= 1) {
 #pragma unroll
-          for (int k = 0; k < 4; ++k) s[k] += __shfl_xor_sync(0xffffffffu, s[k], o);
+          for (int k = 0; k < ROWS; ++k) s[k] += __shfl_xor_sync(0xffffffffu, s[k], o);
         }
         float mean[4], ss[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-          mean[k] = s[k] * (1.f / CZ);
+          mean[k] = s[k % ROWS] * (1.f / CZ);
 #pragma unroll
           for (int e = 0; e < 8; ++e) { const float d = v[k][e] - mean[k]; ss[k] = fmaf(d, d, ss[k]); }
         }
+        if constexpr (EDGE) {
+          ss[0] += ss[2]; ss[1] += ss[3];
+        }
 #pragma unroll
-        for (int o = 16; o; o >>= 1) {
+        for (int o = LANES / 2; o; o >>= 1) {
 #pragma unroll
-          for (int k = 0; k < 4; ++k) ss[k] += __shfl_xor_sync(0xffffffffu, ss[k], o);
+          for (int k = 0; k < ROWS; ++k) ss[k] += __shfl_xor_sync(0xffffffffu, ss[k], o);
         }
         float r[4];
 #pragma unroll
-        for (int k = 0; k < 4; ++k) r[k] = rsqrtf_(ss[k] * (1.f / CZ) + p.eps);
+        for (int k = 0; k < 4; ++k) r[k] = rsqrtf_(ss[k % ROWS] * (1.f / CZ) + p.eps);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-          const int trow = rho0 + u4 + k;
-          const uint32_t h0 = pack_h2(fmaf((v[k][0] - mean[k]) * r[k], gm[0], bt[0]), fmaf((v[k][1] - mean[k]) * r[k], gm[1], bt[1]));
-          const uint32_t h1 = pack_h2(fmaf((v[k][2] - mean[k]) * r[k], gm[2], bt[2]), fmaf((v[k][3] - mean[k]) * r[k], gm[3], bt[3]));
-          const uint32_t h2 = pack_h2(fmaf((v[k][4] - mean[k]) * r[k], gm[4], bt[4]), fmaf((v[k][5] - mean[k]) * r[k], gm[5], bt[5]));
-          const uint32_t h3 = pack_h2(fmaf((v[k][6] - mean[k]) * r[k], gm[6], bt[6]), fmaf((v[k][7] - mean[k]) * r[k], gm[7], bt[7]));
+          const int trow = rho0 + u4 + (k % ROWS) * (32 / LANES) + lane / LANES;
+          const int col = (lane % LANES) + (k / ROWS) * LANES;
+          const int off = (k / ROWS) * 8;
+          const uint32_t h0 = pack_h2(fmaf((v[k][0] - mean[k]) * r[k], gm[off + 0], bt[off + 0]), fmaf((v[k][1] - mean[k]) * r[k], gm[off + 1], bt[off + 1]));
+          const uint32_t h1 = pack_h2(fmaf((v[k][2] - mean[k]) * r[k], gm[off + 2], bt[off + 2]), fmaf((v[k][3] - mean[k]) * r[k], gm[off + 3], bt[off + 3]));
+          const uint32_t h2 = pack_h2(fmaf((v[k][4] - mean[k]) * r[k], gm[off + 4], bt[off + 4]), fmaf((v[k][5] - mean[k]) * r[k], gm[off + 5], bt[off + 5]));
+          const uint32_t h3 = pack_h2(fmaf((v[k][6] - mean[k]) * r[k], gm[off + 6], bt[off + 6]), fmaf((v[k][7] - mean[k]) * r[k], gm[off + 7], bt[off + 7]));
           const uint32_t lo8 = h2_x16_to_e4m3x2(h0) | (h2_x16_to_e4m3x2(h1) << 16);
           const uint32_t hi8 = h2_x16_to_e4m3x2(h2) | (h2_x16_to_e4m3x2(h3) << 16);
-          asm volatile("st.shared.v2.b32 [%0], {%1,%2};\n" :: "r"(sX_u + (uint32_t)(lane >> 4) * 16384u + swz128((uint32_t)trow, (uint32_t)(((lane & 15) >> 1) * 16)) + (uint32_t)((lane & 1) * 8)), "r"(lo8), "r"(hi8) : "memory");
+          asm volatile("st.shared.v2.b32 [%0], {%1,%2};\n" :: "r"(sX_u + (uint32_t)(col >> 4) * 16384u + swz128((uint32_t)trow, (uint32_t)(((col & 15) >> 1) * 16)) + (uint32_t)((col & 1) * 8)), "r"(lo8), "r"(hi8) : "memory");
         }
       }
     }

@@ -1295,3 +1295,9 @@ and 0.029 at 2). Twenty-four more GOL seeds (12-35), EF2_OUT8=0 / 3: 0.0256 / 0.
 has its own outlier there (seed 18). One seed in 36 either way: glycerol's own scatter, not the bytes. **ef2 baseline
 re-recorded**: 6mrr-gol-sep3 left its band, RMSD 1.606 -> 1.669 A, pLDDT 79.70 -> 79.64, ligand 0.048 -> 0.047 - the
 8-bit projection's rounding on a case that sits near 1.6 A. af3 gate unmoved.
+
+**The H100A agent's 8d1d721 (two LayerNorm rows a warp fewer in the direct pair transition) on a GH200 (03:25 on 2026-12-13).**
+ESMFold2.1, 5CAJ + alignment, 21 passes, previous build -> this one, twice: trunk 562.5 / 562.5 -> 558.3 / 558.3 ms;
+ESMFold2-fast level (202.5 / 204.0 -> 203.1 / 203.7). Its 02709f2 (four short triangle rows a tile, af3) is a 114-SM
+dispatch and level here; 3df31fd, 4aeb352 and d39ef08 do not apply over this branch's pair90.cuh, which is the H100
+agent's.
