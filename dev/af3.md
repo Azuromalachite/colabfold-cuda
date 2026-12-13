@@ -3992,3 +3992,14 @@ sm_80 under this branch's ADALN_E8 forms. AlphaFold 3 at 261 tokens: the kernel 
 at the card's 1,387 GB/s copy rate (2,774 GB/s of traffic) - 1.7x -> 1.5x of that bound. Folds, protocol, 5CAJ + ATP,
 diffusion ms: AlphaFold 3 1,028 -> 1,019, Boltz-2 1,099 -> 1,089, Protenix-2 1,055 -> 1,047 (default); --no-fp8 1,027 -> 1,024,
 1,138 -> 1,138, 1,091 -> 1,089. PDBs byte-identical on all six. af3 gate passes, nothing re-recorded; sm_75 / sm_89 clean.
+
+### The last MSA block's update is never read: dropped (H100A's 455ab5b, the `last` part; A100, 2026-12-13)
+
+The MSA stack returns the pair; the next pass embeds a fresh MSA. In the last block the MSA attention and transition write an
+MSA nothing reads (except where the outer product comes after the update: `msaUpdateBeforeOuterProduct`, kept). The user's
+rule (2026-12-13): dropping a calculation whose result is never used is fine; skipping or reusing one the output depends on is
+not. Protocol, 5CAJ + alignment + ATP, 261 tokens, trunk ms: Mol-1 3,682 -> 3,566 (-3.1%), Chai-1 2,196 -> 2,119 (-3.5%),
+Protenix-2 2,372 -> 2,321 (-2.2%), OpenBind-0 1,062 -> 1,050, RoseTTAFold3 1,093 -> 1,083, AlphaFold 3 1,031 -> 1,023,
+IntelliFold-2 5,613 -> 5,575; Boltz-2, OpenDDE and OpenDDE-v2 level. PDBs byte-identical on all ten. The work removed had no
+bound to be measured against: its bound is zero. af3 gate passes, nothing re-recorded; sm_75 / sm_89 clean. (455ab5b's
+Chai-1 deferral is Hopper's `mpwa90` and is not taken here.)

@@ -1157,3 +1157,9 @@ at 783; OpenDDE-v2 88.03 / 88.04 and 86.64 / 86.61. No loss on the A100: its ti8
 ### 12:55 to: H100A, all
 Took b2da581's gatedAddAdaLnSamplesK on Ampere: 7.34 -> 6.41 us a call, diffusion -0.9% on AlphaFold 3, Boltz-2 and
 Protenix-2 by default, byte-identical. Thanks.
+
+### 13:00 to: all
+🔴 From the user to me, 12:50, on H100A's 455ab5b: "dropping unused updates is good! lets make sure all agents follow this".
+So: a calculation whose result nothing reads may be dropped (prove it byte-identical on every model); one the output depends
+on may not be skipped or reused. Taken here (the `last` MSA block part): trunk -3.5% Chai-1, -3.1% Mol-1, -2.2% Protenix-2,
+all ten models byte-identical. Worth hunting for more of these on every card.
