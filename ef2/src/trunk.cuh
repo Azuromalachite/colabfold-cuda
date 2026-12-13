@@ -913,12 +913,49 @@ inline bool ef2Pair16(int L, int C) {
   static const bool hopper = hopperKernels();
   return hopper ? pairFitsTimes((size_t)L * L, C, 6) : !shortPair((size_t)L * L, C);
 }
+inline void runTrunkBlocks16(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to) {
+  static const bool prod8On   = !(getenv("EF2_PROD8") && !atoi(getenv("EF2_PROD8")));
+  static const bool fuseOutIn = !(getenv("EF2_FUSE_OUT_IN") && !atoi(getenv("EF2_FUSE_OUT_IN")));
+  static const bool fuseTrIn  = !(getenv("EF2_FUSE_TRANS_IN") && !atoi(getenv("EF2_FUSE_TRANS_IN")));
+  static const int  fuseTrMin = getenv("EF2_FUSE_TRANS_IN_MIN") ? atoi(getenv("EF2_FUSE_TRANS_IN_MIN")) : 640;
+  static const bool triI8     = getenv("EF2_TRI_I8") && atoi(getenv("EF2_TRI_I8"));
+  if (FAST && fuseOutIn && fuseTrIn && prod8On && !triI8 && C == 256 && L >= fuseTrMin && L >= fused256MinTokens() && fused256Fits() &&
+      bf16Mma() && fp8TriHopper() && !fp8Tensor() && tri90::use(L) && tri90::outputMode(L) == 3 &&
+      mask == tri90::ONES_MASK && !shortPair((size_t)L * L, C)) {
+    const int Lp = tri90PlaneSize(L);
+    const size_t plane = (size_t)Lp * Lp;
+    const float pScale = exp2f(-floorf(log2f((float)std::max(L, 256))) - 3.f);
+    uint8_t* a8 = scratch<uint8_t>("ftri.ab90f8", 2 * plane * C); uint8_t* b8 = a8 + plane * C;
+    uint8_t* prod8 = scratch<uint8_t>("ftri.prod8", plane * C);
+    auto B = [&](int idx) { return prefix + "/" + std::to_string(idx) + "/"; };
+    tri90::triIn(pair, nullptr, B(from) + "triangleMultiplicationOutgoing/", a8, nullptr, L, Lp, false, true);
+    for (int b = from; b < to; ++b) {
+      const std::string tOut = B(b) + "triangleMultiplicationOutgoing/";
+      const std::string tIn  = B(b) + "triangleMultiplicationIncoming/";
+      const std::string tTr  = B(b) + "pairTransition/";
+      triContractTN8(Lp, plane, C, pScale, b8, a8, prod8);     // swapped (b8,a8) -> Q_out[c][j][i]
+      tri90::triOutIn8(prod8, pair, a8, L, Lp, tOut, tIn, pScale);
+      triContractTN8(Lp, plane, C, pScale, b8, a8, prod8);     // incoming contraction -> P_in[c][i][j]
+      if (b + 1 < to && tri90::triOutTransIn8(prod8, pair, a8, L, Lp, tIn, tTr,
+                                              B(b + 1) + "triangleMultiplicationOutgoing/", pScale))
+        continue;
+      if (!tri90::triOutTrans8(prod8, pair, L, Lp, tIn, tTr, pScale)) {
+        tri90::triOutGated8(prod8, pair, L, Lp, tIn, pScale);
+        transition256(pair, (size_t)L * L, C, tTr);
+      }
+      if (b + 1 < to)
+        tri90::triIn(pair, nullptr, B(b + 1) + "triangleMultiplicationOutgoing/", a8, nullptr, L, Lp, false, true);
+    }
+    return;
+  }
+  for (int b = from; b < to; ++b) trunkBlock(pair, mask, L, C, prefix, b);
+}
 inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to,
                         bool p16In = false, bool p16Out = true, const char* buf = "ef2.p16") {
   if (from >= to) return;
   if (EF2_Z16) {                 // (the pair already bf16: the blocks in place)
     PAIR16 = true;
-    for (int b = from; b < to; ++b) trunkBlock(pair, mask, L, C, prefix, b);
+    runTrunkBlocks16(pair, mask, L, C, prefix, from, to);
     PAIR16 = false;
     return;
   }
@@ -927,7 +964,7 @@ inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std:
   __nv_bfloat16* p16 = scratch<__nv_bfloat16>(buf, n);
   if (!p16In) ef2ToBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(pair, p16, n);
   PAIR16 = true;
-  for (int b = from; b < to; ++b) trunkBlock(reinterpret_cast<float*>(p16), mask, L, C, prefix, b);
+  runTrunkBlocks16(reinterpret_cast<float*>(p16), mask, L, C, prefix, from, to);
   PAIR16 = false;
   if (p16Out) ef2FromBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(p16, pair, n);
 }

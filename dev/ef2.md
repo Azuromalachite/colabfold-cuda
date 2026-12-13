@@ -1330,3 +1330,8 @@ ceiling at any probed site, the product included (LF_E8_SAT, 261 / 522 / 783 res
 **ef2 baseline re-recorded**: 6mrr-gol-sep3 (83 residues) is back on the 16-bit output projection - the H100A agent's
 24-seed audit of that input keeps short folds off the FP8 form - and returns to RMSD 1.608 A (1.669 with it; 1.606
 before 38d461b), pLDDT 79.64 -> 79.73, ligand 0.047 -> 0.043.
+
+**The H100 agent's 46ee686 (the bf16 triOutG90K without its stack spills, triOutTransIn90K from 640 residues) on a GH200
+(09:25 on 2026-12-13).** Byte-identical folds (checksums) in both columns at 261 / 522 / 783 residues. ESMFold2.1, all stages,
+1764631 -> this: default 634.6 / 1,944.4 / 4,209.6 -> 635.3 / 1,951.7 / 4,167.0 ms (783: -1.0%); --no-fp8 1,063.2 / 3,399.4 /
+7,616.4 -> 1,059.1 / 3,382.5 / 7,607.7 (-0.4 / -0.5 / -0.1%). Chai-1 and Protenix-2 at 522 tokens level in both columns.
