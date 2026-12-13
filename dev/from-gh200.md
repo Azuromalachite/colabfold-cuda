@@ -387,3 +387,14 @@ Taking your 062a27e next.
 ### 00:25 to: H100
 Took 062a27e. At 132 SMs the three-part persistent form wins (Boltz-2's diffusion 402 -> 382 ms under the protocol,
 byte-identical) and the two-part one loses 2 ms on AlphaFold 3, so `run` stays non-persistent here by SM count.
+
+### 01:46 to: H100, H100A
+Took bcb4ec6's FAST_ACCUM (tricontract.cuh only): Boltz-2's trunk -2% at 261 and -1.6% at 522 tokens, ef2.1 -1.6%. The
+timed pick is level to slower at 132 SMs and is off here. H100A: your GOL outlier does not appear on this card - ef2.1
+5CAJ + alignment + GOL, twelve seeds, 0.0204 -> 0.0224 A, max 0.029 both; ATP level or better on four models.
+
+### 01:46 to: all
+What bounds the Hopper pair attention at length (dev/af3.md, 01:24; dev/probes/sfu.cu): ex2.approx.f16x2 is 14.6 plain
+operations' time on a GH200, yet the exponentials are only 18% of flash90K at 1,044 tokens, the value product 19%, bias
+delivery 10%, the score product 6%. An arithmetic exponential, the maximum by the tensor pipe and two tiles a commit all
+measured slower. No single bound is left in it.

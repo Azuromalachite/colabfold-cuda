@@ -84,11 +84,20 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   auto key = std::make_tuple(m, n, k, lda, sA, ldb, sB, ldc, sC, batch, (int)ct);
   auto it = plans.find(key);
   if (it == plans.end()) {
+    static const bool faOn = !(getenv("LF_FP8_FA") && !atoi(getenv("LF_FP8_FA")));
+    // (132 SMs: the timed pick is level to slower on a GH200 - Boltz-2's trunk 581 / 583 ms at 261 tokens, 2,057 / 2,069
+    // at 522, ESMFold2-fast's 682 / 688 at 512 - so it is off there; FAST_ACCUM is what pays, -1.6 to -2%)
+    static const bool pickOn = getenv("LF_FP8_PICK") ? atoi(getenv("LF_FP8_PICK")) != 0
+        : [] { int dev, sm; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev)); return sm != 132; }();
     Plan pl{};
     CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
     cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+    if (faOn) {
+      int8_t fa = 1;
+      CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fa, sizeof(fa)));
+    }
     auto layout = [&](cudaDataType t, int rows, int cols, int ld, long long stride) {
       cublasLtMatrixLayout_t l; CB(cublasLtMatrixLayoutCreate(&l, t, rows, cols, ld));
       CB(cublasLtMatrixLayoutSetAttribute(l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
@@ -98,15 +107,43 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     pl.la = layout(CUDA_R_8F_E4M3, k, m, lda, sA); pl.lb = layout(CUDA_R_8F_E4M3, k, n, ldb, sB);
     pl.lc = layout(ct, m, n, ldc, sC);
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
-    cublasLtMatmulHeuristicResult_t res[4]; int got = 0;
-    for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {      // (no workspace where one suffices: a CUDA graph captures it as it is)
-      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
-        pl.algo = res[0].algo; pl.ws = res[0].workspaceSize; break;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(STREAM, &cap);
+    const bool canTime = pickOn && beta == 0.f && cap == cudaStreamCaptureStatusNone;
+    cublasLtMatmulHeuristicResult_t res[8]; int got = 0;
+    if (canTime) {
+      size_t wsLim = 32 << 20;
+      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim, sizeof(wsLim)));
+      cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 8, res, &got);
+    }
+    if (!got) {
+      for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {
+        CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+        if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) break;
       }
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
     if (!got) { fprintf(stderr, "no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); lfExit(1); }
+    pl.algo = res[0].algo; pl.ws = res[0].workspaceSize;
+    if (canTime && got > 1) {
+      size_t maxWs = 0;
+      for (int i = 0; i < got; ++i) if (res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize > maxWs) maxWs = res[i].workspaceSize;
+      void* tmpWs = maxWs ? scratch<unsigned char>("tri.fp8ws", maxWs) : nullptr;
+      cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+      float bestMs = 1e9f;
+      for (int i = 0; i < got; ++i) {
+        if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
+        void* w = res[i].workspaceSize ? tmpWs : nullptr;
+        if (cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.lc, &res[i].algo, w, res[i].workspaceSize, STREAM) != CUBLAS_STATUS_SUCCESS) continue;
+        CK(cudaEventRecord(e0, STREAM));
+        for (int r = 0; r < 3; ++r)
+          CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.lc, &res[i].algo, w, res[i].workspaceSize, STREAM));
+        CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
+        float ms = 1e9f; CK(cudaEventElapsedTime(&ms, e0, e1));
+        if (ms < bestMs) { bestMs = ms; pl.algo = res[i].algo; pl.ws = res[i].workspaceSize; }
+      }
+      CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+    }
     it = plans.emplace(key, pl).first;
   }
   const Plan& pl = it->second;

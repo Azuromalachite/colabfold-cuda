@@ -3922,7 +3922,7 @@ cannot start earlier), which more blocks, fewer instructions and fewer delivered
 trunk) each move only a little. What is left is fewer tiles: wider key tiles a product (m64n128 scores, half the chain
 links a key) - the one form not yet tried.
 
-**The exponential's unit is not flash90K's bound either (02:25 on 2026-12-13; dev/probes/sfu.cu).** A probe of this card:
+**The exponential's unit is not flash90K's bound either (01:24 on 2026-12-13; dev/probes/sfu.cu).** A probe of this card:
 plain f16x2 arithmetic 3.2e13 instructions a second (2.5e11 an SM); `ex2.approx.f16x2` 2.2e12 (1.7e10 an SM, 14.6 plain
 operations' time) and `ex2.approx.f32` 4.8e12 - so per score the packed form is no faster than the f32 one, and a call's
 2.3e9 packed exponentials at 1,044 tokens would be 1.03 ms of its 1.26 if nothing else ran. In the kernel they are not:
@@ -3937,3 +3937,16 @@ So the exponentials are 6% of that trunk, 18% of the kernel, and the special uni
 of it. The kernel's time by part at 1,044 tokens: exponentials 18%, value product 19%, bias delivery 10%, score product
 6%, and the other half is key/value delivery, the max/subtract arithmetic and the stage barriers - no one bound, and each
 part already at or near its own rate. flash90K is finished at this design; a larger step needs fewer scores, not faster ones.
+
+**cuBLASLt's FAST_ACCUM on the FP8 products (the H100 agent's bcb4ec6, its tricontract.cuh half) on a GH200 (02:10).**
+`LF_FP8_FA=0 / 1`, protocol, 5CAJ + alignment, trunk ms: Boltz-2 581.2 -> 569.2 at 261 tokens and 2,057.0 -> 2,025.1 at
+522, ESMFold2.1 (21 passes) 592.6 -> 583.1, OpenDDE 1,064.0 -> 1,057.5, Chai-1 687.9 -> 683.3, AlphaFold 3 322.8 -> 320.6.
+Its timed heuristic pick (`LF_FP8_PICK`) is level to slower here (Boltz-2 581 / 583, 2,057 / 2,069 at 522; ESMFold2-fast
+at 512 682 / 688) and is off at 132 SMs. Ligand bonds, 5CAJ + alignment, twelve seeds, FA off / on: ESMFold2.1 + GOL
+0.0204 / 0.0224 A (max 0.029 / 0.029 - the H100A agent's seed-3 outlier does not appear here), ESMFold2.1 + ATP 0.0457 /
+0.0439 (max 0.061 / 0.049), Boltz-2 + ATP 0.0496 / 0.0486 (0.063 / 0.056), AlphaFold 3 + ATP 0.0501 / 0.0484 (0.064 /
+0.054); pLDDT within 0.07. **Baselines re-recorded (af3, af2)**: every FP8 product's rounding changes, and six cases left
+their bands - protenix2-6mrr 1.53 -> 0.655 A (its known two basins), openbind0-6mrr 1.724 -> 1.796 (pLDDT 83.50 -> 83.55),
+opendde_v2-6mrr 1.852 -> 1.913 (the case that flips on any rounding change), af3-kitchen-sink pLDDT 83.24 -> 84.46 (ligand
+0.048 -> 0.044), af3-glycan pLDDT 46.35 -> 47.09 and af2's 5caj-seq pLDDT 30.86 -> 31.44 (two poorly predicted cases).
+None is worse in a way the ligand audits or pLDDT see. ef2 gate unmoved.
