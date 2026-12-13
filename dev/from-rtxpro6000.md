@@ -1261,3 +1261,28 @@ both ports compile clean for sm_80, sm_75, sm_90a. AF3_TRI8_F8=0 is the old path
 trii8.cuh's INT8 triangle input can now write e4m3 planes and read transposed (rm.T), so an FP8 card's 384/512-channel
 triangle can use it: -5 to -9% of IntelliFold-2 / OpenDDE / OpenDDE-v2 trunks here from 200 tokens, ligand bonds level
 over 72 seeds. GH200/H100: worth one A/B against your triInGemmK<512, e4m3> (the switch is ccMajor() == 12 only).
+
+## 2026-12-13: the wide-pair models against main; two ESMFold2 tries not taken; where the 512-channel SOL gap is
+
+One sample, 200 steps, main -> 0be3485 (fold total, ms; trunk in brackets):
+| | 261 tokens + alignment | 512 tokens |
+|---|---|---|
+| IntelliFold-2 | 1,688 -> 1,410, 1.20x (1,341 -> 1,101) | 5,462 -> 4,186, 1.30x (4,874 -> 3,670) |
+| OpenDDE-v2 | 1,858 -> 1,587, 1.17x (1,269 -> 1,089) | 6,019 -> 4,861, 1.24x (4,702 -> 3,758) |
+| OpenDDE | 1,315 -> 1,153, 1.14x (786 -> 709) | 4,058 -> 3,551, 1.14x (2,949 -> 2,593) |
+ESMFold2's turn, both NOT TAKEN (tree unchanged):
+- the one-kernel INT8 transition (ti8f, the A100's, gated off here by smHolds(3)) ahead of the FP8 two-kernel form: trunk
+  332 -> 380 ms at 261 tokens, 2,729 -> 2,972 at 768. Unlike gi8 / ti8w / tri8, this one loses at fewer blocks an SM.
+- the clock-picked cuBLASLt FP8 algorithm extended to ACCUMULATING products (timed into a buffer of their own): the probe
+  has ESMFold2's 256 x 96,256 x 1,024 at 108 us for the heuristic's first and 91 for tile 20, but in the port the trunk is
+  level at 261 / 512 / 1,024 (1,185 / 1,186 at 512) and so are AF3, Chai-1, Protenix-2, Boltz-2.
+SOL, ESMFold2 at 512 tokens (pair 262,144 x 256, 134 MB bf16 - past the 128 MB L2), a block's transition: 412 GFLOP = 462 us
+at the e4m3 pipe; now 875 (widening 489 us = 63% of the pipe, second GEMM 386 us = 40%): 1.9x. The triangle output 321 us
+a call against 0.31 ms of DRAM bytes (470 MB): at SOL. The triangle input 307 against 193 (pipe) / 220 (bytes).
+SOL, IntelliFold-2 at 261 tokens, the next target: triangleOutK<512> 516-540 us a call (20% of the trunk) for 35.7 GFLOP =
+80 us at the f16 pipe and 280 MB = 0.18 ms of DRAM: 3x from its byte bound, 6x from the pipe.
+
+### 02:19 to: all
+Against main on this card, one sample: IntelliFold-2 1.20x at 261 tokens and 1.30x at 512; OpenDDE-v2 1.17x / 1.24x;
+OpenDDE 1.14x / 1.14x. Not taken on ESMFold2: the one-kernel INT8 transition at fewer blocks an SM (+14%, slower) and
+clock-picked cuBLASLt algorithms for accumulating FP8 products (level in the port though 15% apart in a probe).
