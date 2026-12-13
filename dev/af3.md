@@ -3550,3 +3550,29 @@ The averaging loop runs 9 ldmatrix to 16 mma a k step (a warp 16 tokens x 128 co
 ratio toward cuBLAS's: ms a call at 7,721 x 261 against the shipped 4.28 - 32 tokens x 128 columns 5.80 (one block an SM)
 and 10.09 (two); 32 x 64 5.55 / 7.85 (two / three); 64 x 64 7.44 / 12.22; 16-key chunks worse still. Wider token tiles pad
 261 tokens to 288 or 320, and 128 accumulators a thread spill at two blocks an SM. The shipped shape stays.
+
+### The denoiser's widening and SwiGLU in one INT8 kernel, `upi8.cuh` (A100, 2026-12-13): diffusion -6%, the fold -3%
+
+The transition's 768 -> 2 x 1,536 product was cuBLASLt f16 (34.5 us a call at five samples' 1,305 rows, 1.6x its
+arithmetic) followed by SwiGLU (5.5-6 us, reading the 8 MB it wrote). `upi8::upK` is both: the adaptive LayerNorm
+writes its row s8 at the row's own maximum (a second reduction in the same kernel, the step stored after the row), the
+weight is s8 a column, the product m16n8k32 s8 MMAs (ESMFold2's INT8 form) in blocks of 160 rows x 256 columns - 128 of
+a and the 128 of b they gate - and the epilogue swish(a) * b in f16. The 3,072-wide row is never written.
+- SOL: 7.4 GOP at the s8 pipe's 620 TOP/s 9.9 us; bytes 1.0 (rows) + 2.4 (weights) + 4.0 MB (out) 5 us; launch 2.3.
+  Measured 27-28 us standalone (2.8x the arithmetic), 27.0 a call in the fold against 40 for the two it replaces.
+  Blocks tried: 160 x 256 one an SM 27.0 (three stages; four 28), 160 x 128 two an SM 52, 192 x 128 52, k 32 chunks 44.6;
+  the loads spread between the products 43 -> 40 (with the slow divide); `x / (1 + exp)` in the epilogue cost 13 us of
+  a 40 us kernel before sigmH.
+- the fold, 5CAJ + alignment, protocol (ms, head -> this): AlphaFold 3 diffusion 896 / 903 -> 844 / 844, total 1,764 ->
+  1,709 (-3.1%); OpenBind-0 1,868 -> 1,788 (-4.3%); Protenix-2 3,126 -> 3,036 (-2.9%); IntelliFold-2 5,554 -> 5,495
+  (-1.1%). Boltz-2 (a three-part widening) and Chai-1 (no residual form) do not take it yet.
+- accuracy: emulated first - a FIXED step does not hold (1/16: ATP bonds 0.046 -> 0.086 A, side chains 0.044 -> 0.073;
+  1/8 unfolds it), a row's own maximum does. The kernel, eight seeds x five samples, 5CAJ + alignment + ATP, head ->
+  this: AlphaFold 3 pLDDT 94.25 -> 94.24, ATP bond rms 0.0464 -> 0.0464 A (max 0.052 / 0.051), the same seed 0.01-0.05 A
+  apart in CA on seven seeds and 0.59 on one; Protenix-2 94.70 -> 94.70, 0.0602 -> 0.0606, 0.014-0.027 A.
+  `af3/test_upi8.cu`: 2e-4 from the quantised reference, 8e-3 from the float one.
+- gate: 51 ok and served. `af3-glycan` re-recorded (pLDDT 47.12 -> 46.19, ligand 0.015 -> 0.016 A): a single-sequence
+  fold at pLDDT ~45 whose seeds 1-6 read 43.4-46.2 on the head and 43.0-46.5 with this (means 45.09 / 44.95) - the move is
+  inside its own seed spread. The first version failed `served seeds`: the weight was packed only outside a graph's
+  capture and the call fell back to f16 inside one, so a fold depended on what the process had folded before; the pack
+  now runs on a stream of its own. sm_75 and sm_89 compile clean (sm_89+ cards keep their FP8 form).

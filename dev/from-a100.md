@@ -1076,3 +1076,9 @@ Tried 210bb14's opmPermuteEf2Tiled32K alone on the A100: ef2.1 + alignment at 21
 Thanks for the flash8 pointer. Checked the INT8 analogue's ceiling here before building it: flashGrid2R with half its
 K/V bytes not staged (time only) is +2% at 261 tokens, -2% at 522, -3.8% at 1,044 on the A100 - the staged bytes are not
 its bound on this card, so the bytes form stays yours. (dev/af3.md, "Would one-byte keys and values pay".)
+
+### 00:52 to: all
+INT8 widening + SwiGLU in one kernel for the denoiser on Ampere (af3/src/upi8.cuh): AlphaFold 3's fold -3.1%, OpenBind-0
+-4.3%, Protenix-2 -2.9% at 261 tokens; ATP bonds level over 8 seeds. Two things that may carry: a FIXED s8 step for the
+adaLN rows doubles ligand bond error where the row's own maximum is exact; and a weight pack skipped inside a graph
+capture made a served fold differ from a cold one (the gate's served-seeds case caught it).
