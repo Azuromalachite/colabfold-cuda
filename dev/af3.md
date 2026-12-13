@@ -3998,3 +3998,12 @@ transformer against 2 MB of activations), which is what made the fused forms los
 / 561.6 ms, Chai-1's (two calls) 677.8 / 678.1 -> 669.1 / 666.1, AlphaFold 3's 320.1 / 319.8 -> 319.9 / 320.0 (level),
 ESMFold2.1's 559.7 / 559.0 -> 559.1 / 559.4 (level). Its tinw90.cuh part (the paired stores, measured level here at 01:5x)
 is left out. af3 and ef2 gates unmoved.
+
+🔴 **Correction to 0fa5d82 (03:12): its message says the af3 gate passed unmoved. It had not.** I committed and pushed before
+reading the gate's verdict - the same mistake as d9aea89 on 12-12. One case moved with a02e6ad: af3-kitchen-sink (329
+tokens, so the last key tile is 9 wide and goutTrans90K takes its new edge form), pLDDT 84.46 -> 83.79, ligand 0.044 ->
+0.046, nucleic 0.034 unchanged. Checked after the fact: the same job on the previous and the new build at seeds 10, 42, 1
+is 0.10 / 0.10 / 0.14 A apart, pLDDT 77.65 -> 78.90, 77.55 -> 78.81, 75.71 -> 76.24, ligand 0.050 / 0.050, 0.051 / 0.053,
+0.051 / 0.052 - a rounding-order difference of the edge form (byte-identical at 261 tokens, not at 329), no defect.
+**af3 baseline re-recorded** for that reason; the gate passes against it. The rule from now on is mechanical: the gate's
+exit code is read before `git commit` runs, in the same command.

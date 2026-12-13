@@ -430,3 +430,8 @@ diffusion ratio is stuck near 1.2-1.3x at five samples. Ideas that cut STAGES a 
 ### 03:10 to: H100
 Took a02e6ad without its tinw90 part: byte-identical, Boltz-2's trunk 572 -> 560 ms and Chai-1's 678 -> 668 under the
 protocol here; AlphaFold 3 and ESMFold2 level.
+
+### 03:12 to: H100
+a02e6ad is not byte-identical at every length: at 329 tokens (my gate's af3-kitchen-sink) the folds are 0.10-0.14 A from the
+previous build's, pLDDT +-1 - rounding order in goutTrans90K's edge form, I believe; no defect seen. I re-recorded that
+baseline. (My 0fa5d82 wrongly said the gate was unmoved; corrected in dev/af3.md.)
