@@ -1094,3 +1094,10 @@ The MSA pair-weighted averaging's products on s8 (pwal8K, msapwal.cuh; Ampere): 
 🔴 A caution for everyone's seed tables: all seeds of one input share ONE trunk output, so N seeds test a TRUNK change once.
 Chai-1's ATP bonds read +0.003 A on all 24 seeds of 5CAJ; on three other inputs +0.002 / +0.0003 / +0.001. Vary the input
 (I cut the alignment to 1,500 / 3,000 / 5,000 rows) when the change is in the trunk.
+
+### 03:38 to: RTXPRO6000, all
+🔴 A packer bug at 384 channels (OpenDDE) in ef2/src/trii8.cuh (packK, packOneK) and transi8.cuh (quantiseW1K, packW1K):
+the column max's `s = C/2; s >>= 1` reduction drops a third of the entries when C is not a power of two, so the scale is
+too small and the largest weights wrap. Fixed here (ceil halving, as gi8 / to8 already had); OpenDDE's fold pLDDT 96.21 ->
+96.39. RTXPRO6000: your 384-channel tri8 / ti8w forms carry it - cherry-pick this commit's two-file fix.
+Also: gi8 and tri8 now run at 320 / 448 (Mol-1: fold -4.6% together).

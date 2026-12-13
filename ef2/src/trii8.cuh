@@ -33,7 +33,7 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
     constexpr int LDX = Sz<C>::LDX, LDW = Sz<C>::LDW, R = Sz<C, WARPS>::R, NTH = Sz<C, WARPS>::NTH, LDT = Sz<C, WARPS>::LDT, XR = Sz<C, WARPS>::XR;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
   static_assert(CH * R / 8 == NTH, "a 16-byte piece of a and b a thread");
-  static_assert(C % 32 == 0 && (NC * C / 16) % NTH == 0 && Sz<C>::TILE % 16 == 0 && Sz<C>::TSM % 16 == 0, "whole k32 steps; whole 16-byte pieces a thread");
+  static_assert(C % 32 == 0 && Sz<C>::TILE % 16 == 0 && Sz<C>::TSM % 16 == 0, "whole k32 steps; whole 16-byte pieces a thread");
   extern __shared__ __align__(16) unsigned char smem[];
   half* Xs = (half*)smem;
   TA* Ta = (TA*)(smem + 2 * STAGE);
@@ -57,8 +57,9 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
       const unsigned char* src = Wq + (size_t)(h ? tq : tp) * TILE;
       unsigned char* d = dst + h * TSM;
 #pragma unroll
-      for (int it = 0; it < (NC * C / 16) / NTH; ++it) {
+      for (int it = 0; it < (NC * C / 16 + NTH - 1) / NTH; ++it) {
         int piece = it * NTH + threadIdx.x, row = piece / (C / 16), col = (piece % (C / 16)) * 16;
+        if ((NC * C / 16) % NTH != 0 && piece >= NC * C / 16) break;      // (320, 448 channels: the last round a part of the threads)
         cpAsync16(d + row * LDW + col, src + (size_t)row * C + col, true);
       }
       if (threadIdx.x < NC * 4 / 16) cpAsync16(d + NC * LDW + threadIdx.x * 16, src + (size_t)NC * C + threadIdx.x * 16, true);
@@ -206,7 +207,7 @@ __global__ void packK(const half* __restrict__ wt, unsigned char* __restrict__ q
   const float w = __half2float(wt[((size_t)T * C + k) * NC + nn]);
   mx_[k] = fabsf(w);
   __syncthreads();
-  for (int s = C / 2; s > 0; s >>= 1) { if (k < s) mx_[k] = fmaxf(mx_[k], mx_[k + s]); __syncthreads(); }
+  for (int s = C; s > 1;) { const int h = (s + 1) / 2; if (k < s - h) mx_[k] = fmaxf(mx_[k], mx_[k + h]); __syncthreads(); s = h; }      // (any C: a halving that keeps the odd one)
   const float mx = mx_[0], sc = mx > 0.f ? 127.f / mx : 0.f;
   unsigned char* t = q + (size_t)T * Sz<C>::TILE;
   t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
@@ -224,7 +225,7 @@ __global__ void packOneK(const half* __restrict__ wt, unsigned char* __restrict_
   const float w = __half2float(wt[((size_t)srcT * C + k) * NC + srcN]);
   mx_[k] = fabsf(w);
   __syncthreads();
-  for (int s = C / 2; s > 0; s >>= 1) { if (k < s) mx_[k] = fmaxf(mx_[k], mx_[k + s]); __syncthreads(); }
+  for (int s = C; s > 1;) { const int h = (s + 1) / 2; if (k < s - h) mx_[k] = fmaxf(mx_[k], mx_[k + h]); __syncthreads(); s = h; }      // (any C: a halving that keeps the odd one)
   const float mx = mx_[0], sc = mx > 0.f ? 127.f / mx : 0.f;
   unsigned char* t = q + (size_t)T * Sz<C>::TILE;
   t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);

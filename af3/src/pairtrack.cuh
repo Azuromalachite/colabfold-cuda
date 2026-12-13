@@ -1327,7 +1327,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           // (512 channels on an A100 - IntelliFold-2: trii8.cuh's INT8 form at two blocks an SM, ahead of the GEMM-shaped kernel
           // and its LN pass - 2.30 ms at 512 tokens and 8.47 at 1,024, where triInGemmK<512> alone is 2.9 and 13.4)
           bool i8In = false;
-          if constexpr (CC == 512 || CC == 384)
+          if constexpr (CC == 512 || CC == 448 || CC == 384 || CC == 320)      // (320 and 448: Mol-1)
           if (C == CC && PAIR16 && int8Tensor() && smHolds(2, tri8::smem<CC>()) && tri8::wavesFilled512((size_t)np * np)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<CC>(), [&](unsigned char* d) { tri8::pack<CC>(wt, d); });

@@ -3672,3 +3672,19 @@ served, nothing re-recorded; sm_75 / sm_89 compile clean.
 Still on f16 forms at those widths: the triangle input (`triIn256K<320>` 405 us, `triInGemmK<448>` 664), the triangle
 output (`triangleOutK<320>` 213, `<448>` 411) and the transition (`glu80::upK` 547 us + a library GEMM) - `tri8`, `to8`
 and `ti8w` carry the same C % 128 staging.
+
+### 🔴 The INT8 packers' column maximum dropped elements at any width that is not a power of two (A100, 2026-12-13): fixed
+
+`tri8::packK` / `packOneK` (trii8.cuh) and `quantiseW1K` / `packW1K` (transi8.cuh) took a weight column's max |w| by
+`for (s = C / 2; s > 0; s >>= 1) m[k] = max(m[k], m[k + s])`. At C = 384 that is 192, 96, 48, 24, 12, 6, 3, 1 - the step
+from 3 to 1 never folds element 2, so a third of a column's entries were left out of its maximum; the scale came out
+too small where the maximum sat among them, and `(signed char)round(w * scale)` WRAPPED the largest weights. OpenDDE
+(384 channels) has run `tri8` and `ti8w` with it since they were enabled; 256 and 512 (ESMFold2, Protenix-2, Chai-1,
+IntelliFold-2, OpenDDE-v2) are powers of two and unaffected; `gi8` and `to8` already had the right halving.
+Found by enabling `tri8` at Mol-1's 320 and 448 (pLDDT 92.69 -> 89.2). With `(s + 1) / 2` halving:
+- OpenDDE, protocol fold, pLDDT 96.21 -> 96.39 (its f16 path's 96.35 in the note that enabled the kernels, which read the
+  loss as the 8-bit form's); eight seeds + ATP pLDDT 94.29 -> 94.31, ATP bond rms 0.0484 -> 0.0485 A (max 0.057 -> 0.054).
+- Mol-1 with `tri8` at 320 / 448: trunk 3,817 -> 3,735 ms, fold 4,911 -> 4,831 (-1.6%); + ATP on two inputs, four seeds,
+  pLDDT 93.34 -> 93.33 / 93.29 -> 93.34, ATP 0.0450 -> 0.0462 / 0.0490 -> 0.0462 A. Kept.
+  `to8` at those widths is level (213 -> 220 us at 320) and is not enabled.
+af3 gate all ok and served and ef2 gate all ok, nothing re-recorded; sm_75 / sm_89 compile clean.
