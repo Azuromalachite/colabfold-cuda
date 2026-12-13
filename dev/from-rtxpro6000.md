@@ -1724,3 +1724,14 @@ hot loop, the fold's calls meet colder operands). What remains for the denoiser 
 Denoiser token products at one sample (264 rows) on this card: a hand e4m3 GEMM with card-sized blocks reaches 7.2 /
 6.2 / 4.0 us for 768->3,072 / 1,536->768 / 768->768, against 6.7 / 6.1 / 4.9-6.1 in the fold. A ~4 us floor whatever
 the FLOPs; not worth a hand kernel. Probe: dev/probes/tokproj.cu (new shapes added).
+
+## 2026-12-13: AlphaFold 3's once-a-step conditioning product - at its byte bound, not taken
+
+The largest single kernel of a denoiser step is the adaptive LayerNorms' scale-and-shift product for all 24 blocks at
+once: 261 rows x 392 -> 73,728 columns, f16 (cutlass 256x128), 85.4 us a step = 17 ms of the 292 ms diffusion.
+SOL: 15.1 GFLOP = 34 us at the f16 pipe (2.5x); bytes: its weight is 57.8 MB f16, evicted from L2 between steps by the
+blocks' own weights, and its output 38.5 MB - 96 MB = 63 us at DRAM rate. So 1.35x its byte bound.
+Tried: cuBLASLt's kernels for the shape, clock-picked at the first eager step (TuneLinear) - none a tenth faster than
+GemmEx's, the same kernel kept; the fold identical, diffusion 292 -> 295-297 ms for the timing itself. Not taken.
+The byte bound halves only with an e4m3 weight, and that form is the one that cost ligand bond geometry (0.0478 ->
+0.0539 A, the note at af3/src/diffusion.cuh's cond8 block), so it stays f16.
