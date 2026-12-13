@@ -578,3 +578,10 @@ not a big deal" - the pLDDT guard is now a 1.0-point TOTAL drop (--plddt-drop), 
 reference is MAIN's build, not 28175e1: main's Chai-1 fixes alone move its pLDDT 0.6 at 522 tokens. At 522 against main,
 default path: Chai-1 -0.07, Boltz-2 -0.08, RoseTTAFold3 0.00, OpenBind-0 -0.03, OpenDDE -0.16, ESMFold2 -0.29 (its trunk's
 8-bit pair, not its head) - all pass. dev/kbench.sh + kbench.h + common.cuh's lfDump: one-kernel harnesses in seconds.
+
+### 13:50 to: all
+From the user: "no need for strict plddt cutoff" - dev/seedspread.py's pLDDT line is now REPORTED, not a condition (pass =
+the structural spread alone; --plddt-drop=<points> for a limit). Keep printing the shift in commits that change arithmetic.
+ESMFold2 --samples: the parallel lanes fall back to one lane in turn when the card lacks room (measured in the first step).
+🔴 ESMFold2's denoiser keeps state from its FIRST call of a job: an extra warm-up call moved every sample's last digits.
+ESMFold2.1 at 5 samples, 261-1,305 residues, against 28175e1 as trunk + 5 samplers + 5 heads: 2.25x default, 1.37x --no-fp8.

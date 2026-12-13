@@ -256,6 +256,13 @@ inline std::vector<std::vector<float>> sampleMany(const Denoiser& d, const Sampl
     CK(cudaMemcpyAsync(dx[k], x[k].data(), A3 * 4, cudaMemcpyHostToDevice, STREAM));
   }
   CK(cudaStreamSynchronize(STREAM));                      // (x is pageable)
+  // ROOM: every lane holds a denoiser's scratch of its own. What lane 0 takes of the device in the first step (run as it
+  // is, sample 0 first) is what each other lane would: without room for them and a margin, every sample goes through lane 0
+  // in turn instead - the same structures (the conditioning still once a step), a sample's time each. (Not measured by a
+  // call of its own before the walk: the denoiser's first call of a job sets state the fold then keeps - a warm-up call on
+  // other coordinates moved every sample by a last digit.)
+  int lanesUsed = NS; size_t free0 = 0, memTotal = 0; bool measure = true;
+  CK(cudaMemGetInfo(&free0, &memTotal));
   auto drawStep = [&](int k, int idx, double* rot, double* shift, float* ns) {      // (sample()'s, on sample k's stream of draws)
     double sig = sched[idx], nxt = sched[idx + 1], gam = s.churn && nxt > s.gammaMin ? s.gamma0 : 0;
     double q[4]; for (auto& v : q) v = Nk[k](rng[k]);
@@ -276,13 +283,26 @@ inline std::vector<std::vector<float>> sampleMany(const Denoiser& d, const Sampl
     CK(cudaEventRecord(ev0, mainS));
     SCRATCH_PRIVATE = true;
     for (int k = 0; k < NS; ++k) {
-      CK(cudaStreamWaitEvent(L[k].s, ev0, 0));
-      STREAM = L[k].s; H = L[k].h; SCRATCH_NS = L[k].ns;
+      SampleLane& ln = L[k % lanesUsed];
+      if (k < lanesUsed) CK(cudaStreamWaitEvent(ln.s, ev0, 0));
+      STREAM = ln.s; H = ln.h; SCRATCH_NS = ln.ns;
       denoiseAtLevel(d, dx[k], dd[k]);
-      CK(cudaEventRecord(L[k].done, L[k].s));
+      if (measure) {                              // (the first step's first sample, not in a capture)
+        measure = false;
+        CK(cudaStreamSynchronize(STREAM));
+        size_t free1 = 0; CK(cudaMemGetInfo(&free1, &memTotal));
+        const size_t lane = free0 > free1 ? free0 - free1 : 0;
+        static const size_t forced = getenv("EF2_SAMPLE_LANES_ROOM") ? (size_t)atoll(getenv("EF2_SAMPLE_LANES_ROOM")) << 20 : 0;   // (a test: as though this many MB were free)
+        const size_t have = forced ? forced : free1;
+        if (have < (size_t)(NS - 1) * (lane + lane / 4) + ((size_t)2 << 30)) {
+          lanesUsed = 1;
+          fprintf(stderr, "sampler: %d samples through one lane in turn (a lane holds %.2f GB, %.2f GB free)\n", NS, lane / 1e9, have / 1e9);
+        }
+      }
     }
+    for (int k = 0; k < lanesUsed; ++k) CK(cudaEventRecord(L[k].done, L[k].s));
     STREAM = mainS; H = mainH; SCRATCH_NS = nullptr; SCRATCH_PRIVATE = false; DN_PART = 0;
-    for (int k = 0; k < NS; ++k) CK(cudaStreamWaitEvent(mainS, L[k].done, 0));
+    for (int k = 0; k < lanesUsed; ++k) CK(cudaStreamWaitEvent(mainS, L[k].done, 0));
   };
   cudaGraphExec_t graph = nullptr;
   for (int i = 0; i < steps; ++i) {

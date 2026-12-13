@@ -2004,9 +2004,11 @@ inline bool hopperKernels() {
 // are at 64 too, the trunk 38.7 / 41.1 / 59.8 ms.)
 inline int h90TriMin() { static const int m = getenv("AF3_TRI_MIN") ? atoi(getenv("AF3_TRI_MIN")) : 64; return m; }
 inline int h90Min() { static const int m = getenv("AF3_H90_MIN") ? atoi(getenv("AF3_H90_MIN")) : 64; return m; }
+// FP8_TRI_HOLD: a stage that keeps the 16-bit forms while the rest of the fold has the 8-bit ones (ESMFold2's confidence head)
+inline LF_TLS bool FP8_TRI_HOLD = false;
 inline bool fp8TriHopper() {
   static const bool on = !proc().noFp8 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
-  return on;
+  return on && !FP8_TRI_HOLD;
 }
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {

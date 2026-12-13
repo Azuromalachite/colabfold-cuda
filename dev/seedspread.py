@@ -11,9 +11,9 @@ reference's seed-42 structure must fall, AS A WHOLE, inside the spread the refer
 and the candidate PASSES when all three hold:
   1. a one-sided Mann-Whitney test does not find new's distances larger than ref's (p >= 0.05);
   2. new's median distance is no more than ref's 90th percentile;
-  3. new's mean pLDDT is not lower than ref's by more than --plddt-drop (1.0: the user's bar, 2026-12-13 - "losing 1-5 pLDDT
-     is not a big deal"; the conservative end, and a TOTAL for a build against the reference, not a form's own allowance).
-     The shift is printed either way: on these targets it is systematic, the same on every seed (sd of the mean 0.1-0.3).
+  3. REPORTED, NOT A CONDITION (the user, 2026-12-13: "no need for strict plddt cutoff"): new's mean pLDDT minus ref's, with
+     twice its standard error. --plddt-drop=<points> makes it one. On these targets the shift is systematic - the same on
+     every seed, sd of the mean 0.1-0.3 - so read it: a point is ten seeds' spread.
   4. several chains: the same as 1-2 with each chain superposed alone (a homomer's arrangement can vary by 10+ A between
      the reference's own seeds - ESMFold2 on a 522-residue homodimer: 13-28 A - which hides a change to the fold itself).
 (1-2 are our reading of "as a whole"; 3 is the size of the pLDDT shifts the paper reports, 0.05-0.11; 4 is ours.)
@@ -142,7 +142,7 @@ def main():
     argv = sys.argv[1:]
     shared = []
     if "--" in argv: k = argv.index("--"); shared = argv[k + 1:]; argv = argv[:k]
-    opt = {"seeds": "1-12", "anchor": "42", "ref-args": "", "new-args": "", "keep": "", "plddt-drop": "1.0"}
+    opt = {"seeds": "1-12", "anchor": "42", "ref-args": "", "new-args": "", "keep": "", "plddt-drop": ""}
     for a in argv:
         if not a.startswith("--") or "=" not in a: raise SystemExit(__doc__)
         k, v = a[2:].split("=", 1); opt[k] = v
@@ -169,7 +169,7 @@ def main():
     p = mann_whitney_greater(d_new, d_ref)
     dpl = mean(pl_new) - mean(pl_ref)
     se = math.sqrt(sd(pl_new) ** 2 / n + sd(pl_ref) ** 2 / len(d_ref))
-    tol = float(opt["plddt-drop"])
+    tol = float(opt["plddt-drop"]) if opt["plddt-drop"] else None
     c1 = p >= 0.05
     c2 = pct(d_new, 0.5) <= pct(d_ref, 0.9)
     multi = len(ref[0].chains) > 1
@@ -177,14 +177,14 @@ def main():
         k_ref = [chain_distance(x, ref[0]) for x in ref[1:]]; k_new = [chain_distance(x, ref[0]) for x in new]
         pk = mann_whitney_greater(k_new, k_ref)
         c4 = pk >= 0.05 and pct(k_new, 0.5) <= pct(k_ref, 0.9)
-    c3 = dpl >= -tol
+    c3 = tol is None or dpl >= -tol
     print("seed-spread test: %d tokens' CA atoms, %d seeds, %d structures, anchor seed %d (%s)" % (len(a_xyz), len(seeds), n, anchor, work))
     for name, d, pl in (("ref", d_ref, pl_ref), ("new", d_new, pl_new)):
         print("  %s  CA RMSD to anchor: median %.3f  mean %.3f  p10 %.3f  p90 %.3f  max %.3f A   mean pLDDT %.2f (sd %.2f)"
               % (name, pct(d, 0.5), mean(d), pct(d, 0.1), pct(d, 0.9), max(d), mean(pl), sd(pl)))
     print("  1. new not farther than ref (Mann-Whitney, one-sided p = %.3f, needs >= 0.05): %s" % (p, "ok" if c1 else "FAIL"))
     print("  2. new's median %.3f <= ref's 90th percentile %.3f: %s" % (pct(d_new, 0.5), pct(d_ref, 0.9), "ok" if c2 else "FAIL"))
-    print("  3. mean pLDDT new - ref = %+.2f +- %.2f (allowed -%.2f): %s" % (dpl, 2 * se, tol, "ok" if c3 else "FAIL"))
+    print("  3. mean pLDDT new - ref = %+.2f +- %.2f (%s)" % (dpl, 2 * se, "reported, not a condition" if tol is None else "allowed -%.2f: %s" % (tol, "ok" if c3 else "FAIL")))
     ok = c1 and c2 and c3
     if multi:
         print("  4. each chain alone (%d chains): ref median %.3f p90 %.3f, new median %.3f p90 %.3f A, p = %.3f: %s"

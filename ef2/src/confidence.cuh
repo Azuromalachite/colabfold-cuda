@@ -339,6 +339,10 @@ struct Confidence { std::vector<float> plddtAtom, plddtToken, pae, atomMask; std
 // consume: the trunk's z is read by nothing after this call - on a card short of room the head then works in it
 inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float* sInputs, int Si, const float* xDevice,
                                  bool check, bool consume = false, __nv_bfloat16* z16Kept = nullptr) {
+  // EF2_CONF16=1: the head's own pair blocks in the 16-bit forms (the trunk's stay 8-bit)
+  static const bool conf16 = getenv("EF2_CONF16") && atoi(getenv("EF2_CONF16"));
+  struct Hold { bool was = FP8_TRI_HOLD; ~Hold() { FP8_TRI_HOLD = was; } } hold;
+  if (conf16) FP8_TRI_HOLD = true;
   // z16Kept: EF2_Z16's trunk pair, kept on the device through the sampler (ef2.cu, where there was the room) - the
   // head builds its own pair over it in place; null where it is parked in PARK_HOST
   int C = (int)dimOf("f/confidence/sToZ", 1), Cs = (int)dimOf("f/confidence/poolingOutput", 1);
