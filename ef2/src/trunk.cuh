@@ -224,10 +224,17 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       // 336 / 352, 208 / 224) the wider plane buys nothing and costs its bytes - 450 residues were 2% slower padded to 480. The
       // library's tiles decide, so it is a table, not a rule. The input kernel does not run the padding rows. EF2_LP32=0 for 16)
       static const bool lp32 = !(getenv("EF2_LP32") && !atoi(getenv("EF2_LP32")));
-      static const int faster32[] = { 80, 112, 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008 };
+      // (H100 PCIe has 50 MB L2 vs GH200's 60 MB: 272..432 and 624 spill L2 in triOutG90K on 114 SMs and lose 1.5-1.8 ms,
+      // while 528 and 688..1008 win -2.1 to -23.5 ms; smCount() >= 120 keeps GH200's full 16-entry table.)
+      static const int faster32_gh[] = { 80, 112, 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008 };
+      static const int faster32_h100[] = { 528, 688, 752, 784, 816, 848, 880, 976, 1008 };
       Lp = (L + 15) / 16 * 16;
-      if (lp32 && PAIR16 && fp8TriHopper())
-        for (int v : faster32) if (v == Lp) { Lp += 16; break; }
+      if (lp32 && PAIR16 && fp8TriHopper()) {
+        const bool gh = tri90::smCount() >= 120;
+        const int* tbl = gh ? faster32_gh : faster32_h100;
+        const int nt = gh ? (int)(sizeof(faster32_gh) / sizeof(int)) : (int)(sizeof(faster32_h100) / sizeof(int));
+        for (int ti = 0; ti < nt; ++ti) if (tbl[ti] == Lp) { Lp += 16; break; }
+      }
       plane = (size_t)Lp * Lp;
     }
   }

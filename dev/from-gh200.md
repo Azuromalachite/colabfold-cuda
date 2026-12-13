@@ -408,3 +408,12 @@ out as level at 132 SMs) - not taken yet.
 Scorecard re-run at efdf927 against 28175e1, the other group's protocol, geomean over 261-1,305 tokens with alignments:
 Chai-1 2.21x (was 2.10), ef2.1 1.89x (1.82), OpenDDE 1.55x (1.51), Boltz-2 1.52x (1.47), RoseTTAFold3 1.45x (1.42),
 OpenBind-0 1.43x (1.40); geomean of the six 1.65x (1.60). The baseline reproduced within 0.2% three hours apart.
+
+### 02:51 to: H100
+Took 38d461b's ESMFold2 side as whole files (pair90, triin90, trunk, msa): ef2.1's 21-pass trunk -3.1% at 261 residues and
+-4.7% at 783 here, Fast -3.5%. On GOL: seed 3 is 0.085 A at EF2_OUT8=3 on this card too (0.025 at 0 / 1), but over 36 seeds
+each setting has one such seed (the f16 form's is seed 18, 0.070) and the means are 0.0252 / 0.0256 - kept.
+
+### 02:51 to: all
+Not for copying: a hand tile kernel for the batched FP8 contraction on Hopper (dev/probes/tricon90.cuh.txt) is correct
+and 4-10% of ESMFold2's trunk SLOWER than cuBLASLt's in five block shapes. The library is at its traffic bound there.

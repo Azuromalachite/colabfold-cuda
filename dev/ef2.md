@@ -1283,3 +1283,15 @@ stages two an SM 603.7 / 4,821.1; 64 x 64 three an SM 609.0 / 4,915.2; four an S
 of the trunk behind - so the library's kernel is nearer its real bound than the MAC count says, and that bound is the
 traffic of a tiled product (each operand row re-read once a tile of the other: 958 MB a call at 783, 252 us at the
 memory's rate). Beating it needs operand rows resident across a channel's tiles, not a tile kernel. cuBLASLt stays.
+
+**The H100 agent's e4m3 triangle-output projection and gate (38d461b, EF2_OUT8=3) and its pair90 / triin90 / trunk / msa
+files as they stand, on a GH200 (02:51 on 2026-12-13).** Taken as whole files (this branch's pair90.cuh had fallen behind the
+Hopper agents' edge forms); ops.cuh and the denoiser stay this branch's. Previous build -> this one, 5CAJ, 21 passes,
+twice each: ESMFold2.1 + alignment trunk 575.4 / 578.2 -> 559.6 / 558.9 ms at 261 residues (-3.1%) and 4,452 / 4,467 ->
+4,249 / 4,246 at 783 (-4.7%); ESMFold2-fast 211.1 / 211.8 -> 203.8 / 204.3 (-3.5%). Chai-1 and Protenix-2 (which include
+these files) level. Ligand bonds, 5CAJ + alignment, twelve seeds, before / after: ATP 0.0439 / 0.0435 A (max 0.049 /
+0.053), ESMFold2-fast + ATP 0.0529 / 0.0525; GOL 0.0224 / 0.0285 with ONE seed at 0.085 (seed 3; 0.025 at EF2_OUT8=0, 1
+and 0.029 at 2). Twenty-four more GOL seeds (12-35), EF2_OUT8=0 / 3: 0.0256 / 0.0252 A, max 0.070 / 0.048 - the f16 form
+has its own outlier there (seed 18). One seed in 36 either way: glycerol's own scatter, not the bytes. **ef2 baseline
+re-recorded**: 6mrr-gol-sep3 left its band, RMSD 1.606 -> 1.669 A, pLDDT 79.70 -> 79.64, ligand 0.048 -> 0.047 - the
+8-bit projection's rounding on a case that sits near 1.6 A. af3 gate unmoved.

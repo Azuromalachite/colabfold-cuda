@@ -132,6 +132,31 @@ __global__ void opmPermuteEf2HH(const half* __restrict__ P, half* __restrict__ P
   const unsigned e8 = t % H8; unsigned r = t / H8; const unsigned c = r % Hh; r /= Hh; const unsigned j = r % T, i = r / T;
   reinterpret_cast<uint4*>(Pp)[t] = reinterpret_cast<const uint4*>(P)[(((size_t)i * Hh + c) * T + j) * H8 + e8];
 }
+// Coalesced SMEM-tiled f16 -> f16 permute for Hh=32 (100% coalesced 512B warp reads & writes, XOR-swizzled 0 bank conflicts).
+__global__ void __launch_bounds__(256) opmPermuteEf2Tiled32K(const half* __restrict__ P, half* __restrict__ Pp, int bi, int T) {
+  __shared__ uint4 smem[32][32];
+  const int j0 = (int)blockIdx.x * 8, i = (int)blockIdx.y;
+  if (i >= bi) return;
+  const int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
+  const int jLoc = lane >> 2, e8 = lane & 3, jIn = j0 + jLoc;
+  const uint4* P4 = reinterpret_cast<const uint4*>(P);
+#pragma unroll
+  for (int cg = 0; cg < 4; ++cg) {
+    const int c = cg * 8 + warp;
+    if (jIn < T) smem[c][((jLoc ^ (c & 7)) << 2) | e8] = P4[(((size_t)i * 32 + c) * T + jIn) * 4 + e8];
+  }
+  __syncthreads();
+  const int jOut = j0 + warp;
+  if (jOut < T) {
+    uint4* Pp4 = reinterpret_cast<uint4*>(Pp) + ((size_t)i * T + jOut) * 128;
+    const int cSub = lane >> 2;
+#pragma unroll
+    for (int cg = 0; cg < 4; ++cg) {
+      const int c = cg * 8 + cSub;
+      Pp4[c * 4 + e8] = smem[c][((warp ^ (c & 7)) << 2) | e8];
+    }
+  }
+}
 inline void opmPermuteEf2(const float* P, float* Pp, int bi, int T, int Hh) {
   const size_t g = (size_t)bi * T * Hh * (Hh >> 2);
   if ((Hh & 3) == 0 && g < (1ull << 32)) opmPermuteEf2V<<<blocks(g), 256, 0, STREAM>>>(P, Pp, bi, T, Hh);
@@ -272,7 +297,8 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
   size_t rows = (size_t)S * T;
   const bool f16 = msaUseF16() && (Hh & 3) == 0;
   static const bool opmF16 = !(getenv("EF2_OPM_F16") && !atoi(getenv("EF2_OPM_F16")));
-  static const bool opm8On = (fp8TriHopper() || fp8Tensor()) && !(getenv("EF2_OPM8") && !atoi(getenv("EF2_OPM8")));
+  // Default on Hopper (ATP ligand audit level on H100/GH200); opt-in via EF2_OPM8=1 off Hopper (Blackwell e973221 saw +0.005 A)
+  static const bool opm8On = getenv("EF2_OPM8") ? (atoi(getenv("EF2_OPM8")) != 0 && (fp8TriHopper() || fp8Tensor())) : fp8TriHopper();
   static const size_t opmL2MB = getenv("EF2_OPM_L2_MB") ? (size_t)std::max(4, atoi(getenv("EF2_OPM_L2_MB"))) : 256;
   const bool useOpmF16 = f16 && opmF16 && (Hh & 7) == 0 && (C & 3) == 0 && (size_t)T * T * Hh * (Hh >> 3) < (1ull << 32);
   const bool useOpm8 = useOpmF16 && opm8On && (S & 15) == 0;
@@ -327,7 +353,10 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
                    F(Bn + "outputBias"), count + start, bi, T, scaleS);
         continue;
       }
-      opmPermuteEf2HH<<<blocks((size_t)bi * T * Hh * (Hh >> 3)), 256, 0, STREAM>>>(Ph, Pph, bi, T, Hh);
+      if (Hh == 32)
+        opmPermuteEf2Tiled32K<<<dim3((unsigned)((T + 7) / 8), (unsigned)bi), 256, 0, STREAM>>>(Ph, Pph, bi, T);
+      else
+        opmPermuteEf2HH<<<blocks((size_t)bi * T * Hh * (Hh >> 3)), 256, 0, STREAM>>>(Ph, Pph, bi, T, Hh);
       ltGemm(Pph, Fh(Bn + "output"), Xh, true, (size_t)bi * T, Hh * Hh, C, nullptr, false, 0.f);
       const size_t g = (size_t)bi * T * (C >> 2);
       if (pair16)
