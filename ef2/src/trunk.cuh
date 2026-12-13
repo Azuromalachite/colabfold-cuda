@@ -477,6 +477,15 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
         }
         w1q = qit->second;
       }
+      // (the FP8 widening in chunks of exactly TWO WAVES of its blocks - two a SM resident, tf8::R rows each: 96,256 rows on an
+      // RTX PRO 6000 - where the pair is longer than that. A chunk the scratch budget alone sized left a tail of blocks to run
+      // as a wave of their own, and the down projection reads back a third of the pair at once; ESMFold2-fast's trunk, 21
+      // passes: 709 -> 686 ms at 384 tokens, 1,223 -> 1,188 at 512, 1,983 -> 1,947 at 640, 2,804 -> 2,759 at 768, 5,083 -> 4,981 at 1,024, the folds byte-identical.
+      // One wave 1,953 / 2,768 / 5,008; three and four waves behind. EF2_TR_ROWS: the rows a chunk, 0 the budget's)
+      static const size_t trRows = getenv("EF2_TR_ROWS") ? (size_t)atoll(getenv("EF2_TR_ROWS")) : [] {
+        int dev, v; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev));
+        return ccMajor() == 12 ? (size_t)2 * 2 * v * tf8::R : (size_t)0; }();
+      if (trRows && w1q.w && P > trRows + trRows / 4) chunkM = std::min(chunkM, trRows);      // (a short tail is not worth a chunk: 320 tokens level)
       for (size_t r0 = 0; r0 < P; r0 += chunkM) {
         size_t r = std::min(chunkM, P - r0);
         B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;

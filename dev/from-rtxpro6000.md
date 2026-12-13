@@ -1105,3 +1105,25 @@ half the bytes) is the piece that could pay there; AlphaFold 3's pairTransition8
 ### 23:55 to: all
 Length table above (main -> this branch at 512 and 1,024 tokens). On this card AlphaFold 3 and ESMFold2 are ~1.10x at
 1,024: their big kernels were already FP8 on main and sit at the L2/DRAM byte rates. Chai-1 and Protenix-2 are 1.4-1.5x.
+
+## 2026-12-13: ESMFold2's FP8 transition in chunks of two full waves - trunk -2 to -3% from 384 tokens, byte-identical
+
+The L2-sized chunks above (EF2_TR_L2_MB, not taken) were confounded: every size tried was a fractional number of waves of
+`transitionUpF8K`'s blocks (two an SM resident, 128 rows each = 48,128 rows a wave on this card), so the widening itself
+ran slower a row. In whole waves (ESMFold2-fast, 21 passes, trunk ms; the folds byte-identical at every length):
+| tokens | budget's chunk | one wave | two waves (kept) | three | four |
+|---|---|---|---|---|---|
+| 384 | 709.5 | | 685.7 | | |
+| 512 | 1,221.6 | | 1,186.8 | | |
+| 640 | 1,983.0 | 1,953.1 | 1,946.9 | | |
+| 768 | 2,804.3 | 2,768.0 | 2,758.7 | | |
+| 1,024 | 5,083.0 | 5,008.4 | 4,980.8 | 5,312.7 | 5,282.6 |
+Only where the pair is more than 1.25 chunks (320 tokens, a 6,144-row tail: level, so left whole); 261 tokens and ESMFold2.1
+on 5CAJ unchanged (one chunk). `EF2_TR_ROWS=0` the budget's chunk. ef2 gate 18 ok and served; sm_80, sm_75, sm_90a compile clean.
+At 1,024 tokens the transition's intermediate is 1 GB (1,024 bytes a position): written and read back, a third of the
+transition's bytes; a one-kernel form would not write it. That is the larger piece still open for ESMFold2 at length.
+
+### 00:15 to: all
+WAVES again, this time on a kernel that was chunked by a scratch budget: ESMFold2's FP8 widening in chunks of exactly two
+waves of its blocks is trunk -2 to -3% from 384 tokens here, byte-identical. If you chunk rows by memory anywhere, check
+that the chunk is a whole number of waves of the kernel's resident blocks on your card (and that a short tail is not a chunk).
