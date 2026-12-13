@@ -4152,3 +4152,16 @@ rendered once a fold for every sample's confidences file. AlphaFold 3 under the 
 Their d3cc2102 (the atom aggregation's projection in f16) NOT taken: diffusion 822 -> 818 ms at 261 and 1,576 -> 1,564
 at 522, and the gate moved two cases (glycan ligand bond rms 0.016 -> 0.020 A and pLDDT 46.19 -> 45.67; kitchen sink
 pLDDT 83.28 -> 84.60).
+
+### The diffusion transition's down projection in INT8: its accuracy holds, its arithmetic does not pay (2026-12-13, not built)
+
+A probe before any kernel: the gated hidden rows (1,305 x 1,536 f16) rounded to 127 levels of each row's own maximum
+ahead of the f16 down projection, every block and step. AlphaFold 3's nine gate cases: ligand bond rms 0.037 / 0.045 /
+0.044 / 0.016 against 0.036 / 0.044 / 0.043 / 0.016, eight cases inside the gate's band and the glycan's pLDDT 46.19 ->
+47.43 (where the INT8 q | k | v projection doubled the glycan's bond error). So an s8 row at the row's own scale is
+accurate enough here, as it is for the widening.
+What it would buy: the down product is 111 ms of a 261-token fold (23.1 us a call, 3.08 GOP). upK's blocks are 160 rows
+x 128 hidden columns, so no block knows a row's maximum: the rows need a pass of their own (4 MB read, 2 MB written,
+~8 us by gatedAddAdaLnVecK's rate), and the s8 product at the q | k | v form's measured rate (265 TOP/s) is ~12 us -
+20 against 23, under 1% of a fold. Quantising in the product's own loader (the maxima a block from upK) might reach 13
+us, 3% of a fold, for a third stage form in that kernel. Not built.
