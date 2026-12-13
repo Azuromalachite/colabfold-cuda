@@ -29,8 +29,8 @@ at `78db3de`), default column | `--no-fp8`:
 AlphaFold 3 at 783 / 1,044 / 1,305 tokens: 1.14x / 1.12x / 1.12x default, 1.08x / 1.07x / 1.07x `--no-fp8`. The table
 for all ten models at those lengths, at this head, is the last section of the notes ("the long table refreshed at
 78db3de"); its baseline side is the earlier long table's, not re-run. ESMFold2.1 with its alignment at five samples against the baseline's one sample: 1.20x / 1.18x / 1.17x
-at 261 / 522 / 783 (`--no-fp8` 1.11x / 1.08x / 1.08x); the user's 2.2x objective for it is not reachable by kernel work
-on this card (the trunk alone is 885 ms against a 659 ms whole-fold target at 261) and ESMFold2 is parked by the user's
+at 261 / 522 / 783 (`--no-fp8` 1.11x / 1.08x / 1.08x); the user's objective for it (five samples well ahead of the baseline's one) is not reachable by kernel work
+on this card (the trunk alone is 73-89% of the fold and its kernels are within ~2x of their bounds) and ESMFold2 is parked by the user's
 "lets go all in on af3".
 
 Accuracy state: the seed-spread test (`dev/seedspread.py`, 4 seeds x 5 samples against `28175e1`) passes for all ten
@@ -63,7 +63,8 @@ Then in every command: `. ~/env.sh` (sets `$S` scratch, `$CF` the repository, `$
 
 ## Standing rules (from the user; copies of my saved notes are in `memory/`)
 
-- Write our own kernels; do not read, clone or benchmark anthropics/uplifting-biomolecular-modeling.
+- Write our own kernels; do not read, clone or benchmark the reference comparison's public kernels (the user will say
+  which repository). In-repo precedents and the other agents' branches are fine to read and borrow.
 - No model-settings changes; no skipped or reused computation the output depends on. Dropping work nothing reads is fine.
 - Accept an approximation by the seed-spread test at 261 AND 500+ tokens, not by a pLDDT cutoff; count saturation.
 - Report both columns (default and `--no-fp8`, which must reach no 8-bit operand).
@@ -74,7 +75,11 @@ Then in every command: `. ~/env.sh` (sets `$S` scratch, `$CF` the repository, `$
 - The user's last direction (2026-12-13): "lets go all in on af3". The agents' split by stage (GH200's goals file,
   `dev/goals/goals-2026-12-13.txt` on its branch) gives this agent: card-neutral dead / repeated calculations, the
   diffusion's per-step latency at 200-400 tokens, host time.
-- `original-briefing.md` here is the first briefing this agent was given.
+- 🔴 This repository is public (the user's rule of 2026-12-13, relayed by GH200): in anything pushed, do not name the
+  organisation the results are compared against, its people, products or repositories, do not say where the comparison
+  came from, and do not write its target figures - only our measured ratios against the baseline commit.
+- This card is NOT power-capped in a fold (600 W limit; AlphaFold 3 at 522 tokens: mean 525 W, SM clock 2,363 of 2,430 MHz,
+  no throttle reason in any busy sample), so a form judged level here was judged at close to full clock.
 
 ## What I was in the middle of, and what is next
 

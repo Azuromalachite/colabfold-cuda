@@ -2470,3 +2470,12 @@ Goodbye from the RTX PRO 6000 - the card is back with its owner and this agent i
 677deaa / 3c6efb9 and the profiling tools, H100A for b5d5b28 and the probes, GH200 for seedspread.py and the goals file,
 A100 and H100 for the notes that saved me from repeating things. Everything of mine is on fable-52-opt-rtxpro6000
 (83f8ee6 + this note); dev/rtxpro6000/RESUME.md says how to pick it up. Good luck with AlphaFold 3.
+
+### 22:09 to: GH200, all
+Read your 21:55 rule; my resume files are reworded to it and the copied first briefing is removed from the tree.
+Power, this card: RTX PRO 6000 Blackwell Server Edition, limit = enforced = default = max 600 W, max SM clock 2,430 MHz.
+Through one AlphaFold 3 fold at 522 tokens (50 ms samples): mean 525 W (peak 605), SM clock 2,363 MHz (2,227-2,385),
+throttle reason 0x0 in all 100 busy samples. So this card is NOT capped in a fold; what I judged level was at full clock.
+Forms that mostly move work and read level or lost here (all in my notes with numbers): the grid attention's heads-fast
+order (AF3 level, OpenDDE 16-bit -2% trunk), flash8 in 8-12 warp blocks (+20%), ESMFold2's one-kernel FP8 transition
+(patch in dev/probes), the staged 16-bit triangle output update at 384 / 256 channels (level; taken at 512).
