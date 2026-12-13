@@ -1618,3 +1618,24 @@ Gates: af3 and ef2 pass, nothing re-recorded. TC8=0 restores cuBLASLt. Blackwell
 Short FP8 triangle contraction (batch >= 16, k <= 320) by hand on the RTX PRO 6000: tc8::contractK in
 af3/src/tricontract.cuh, 29.7 -> 24.8 us a call for AlphaFold 3 at 261 tokens, 45 -> 38 for ESMFold2; folds identical.
 It sits at its DRAM byte bound, not the pipe. Gated to Blackwell; measure before enabling on another card.
+
+## 2026-12-13: correction - tc8 only between 257 and 312 tokens
+
+9580d03 enabled tc8 for every k <= 320. A length sweep shows it ahead of cuBLASLt only where the library's 128-wide tiles
+step up; the contraction a call, cuBLASLt / tc8:
+| tokens | 128 | 200 | 232 | 256 | 261 | 296 | 320 |
+|---|---|---|---|---|---|---|---|
+| AlphaFold 3 (us) | 4.3 / 6.6 | 15.9 / 15.2 | 18.8 / 18.4 | 15.5 / 18.5 | 29.1 / 24.5 | - | 26.4 / 29.8 |
+| ESMFold2 (us) | 6.5 / 8.2 | 23.0 / 27.2 | 23.2 / 29.6 | - | 44.8 / 38.1 | 57.4 / 45.1 | 66.7 / 48.7 |
+So 9580d03 cost ESMFold2 about 1.5% of its trunk at 200 tokens. Now gated to 256 < n <= 312. With the gate: AlphaFold 3
+trunk at 296 tokens 176.4 -> 168.9 ms; ESMFold2 at 296 548-550 -> 543-548 (level to -1%); at 200 unchanged (cuBLASLt).
+Extending it to 512 tokens (16 k-steps in registers) was slower: ESMFold2 856-872 -> 901-903 ms at 384, 1,348 -> 1,408 at
+512; AlphaFold 3 268 -> 280 at 384. Not taken.
+SOL of the library at its good lengths, AlphaFold 3 at 256: 128 x 2 x 256^3 = 4.3 GFLOP in 15.5 us = 277 TFLOP/s, 31% of
+the e4m3 pipe; its byte bound there (33.6 MB) is 22 us at DRAM rate, so it runs from L2.
+Gates: af3 and ef2 pass, nothing re-recorded.
+
+### 07:34 to: all
+🔴 Correction to my tc8 note: the hand contraction beats cuBLASLt only between 257 and 312 tokens (where the library's
+128-wide tiles step up). At <= 256 the library is ahead (ESMFold2 at 200 tokens: 23 us against 27). Now gated so; if you
+took 9580d03, take this commit too.

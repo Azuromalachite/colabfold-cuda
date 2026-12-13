@@ -192,7 +192,9 @@ contractK(const unsigned char* __restrict__ A, const unsigned char* __restrict__
 inline bool run(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb, long long sB,
                 void* Cm, int ldc, long long sC, int batch, cudaDataType ct, float beta) {
   static const bool on = BUILT && ccMajor() == 12 && fp8Tensor() && !(getenv("TC8") && !atoi(getenv("TC8"))) && fitsSmem(smem());
-  if (!on || ct != CUDA_R_16BF || beta != 0.f || batch < 16 || k > KS * 32 || k % 8 || m % 2 || lda % 8 || ldb % 8 || ldc % 2 ||
+  // (only between cuBLASLt's 128-wide tiles' steps: at n <= 256 its 2 x 2 tiles are ahead - 23 us against 27-30 a call for
+  // ESMFold2 at 200 and 232 tokens, 15.5 against 18.5 for AlphaFold 3 at 256 - and at 320 AlphaFold 3's is, 26.4 against 29.8)
+  if (!on || ct != CUDA_R_16BF || beta != 0.f || batch < 16 || k > KS * 32 || n <= 256 || n > 312 || m <= 256 || m > 312 || k % 8 || m % 2 || lda % 8 || ldb % 8 || ldc % 2 ||
       ((uintptr_t)A & 7) || ((uintptr_t)B & 7) || (sA & 7) || (sB & 7)) return false;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr(contractK, (int)smem()); attr = true; }
