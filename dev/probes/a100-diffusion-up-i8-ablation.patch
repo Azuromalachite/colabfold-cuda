@@ -1,0 +1,93 @@
+--- /home/ubuntu/cfc-a100/af3/src/upi8.cuh	2026-12-13 16:21:46.335203371 +0000
++++ af3/src/upi8.cuh	2026-12-13 19:43:05.698155955 +0000
+@@ -8,13 +8,26 @@
+ #pragma once
+ #include "../../ef2/src/i8mma.cuh"
+ 
++#ifdef A_SIG
++#define SG(x) (0.5f)
++#else
++#define SG(x) sigmH(x)
++#endif
+ namespace upi8 {
+ constexpr int K = 768, I = 1536, LDX = K + 16;
+-constexpr int WM = 2, RM = 5, KC = 64, ST = 3, BM = WM * RM * 16, LD = KC + 16;
++#ifndef G_RM
++#define G_RM 5
++#define G_WM 2
++#endif
++constexpr int WM = G_WM, RM = G_RM, KC = 64, ST = 3, BM = WM * RM * 16, LD = KC + 16;
+ // P parts a row: [a | b], or [a | b | u] (Boltz-2's conditioned up-gate: swish(a) * b * u). A warp's columns are CN / P
+ // n-tiles of each part: a block is eight warps (sixteen spill their 120 accumulators), 128 columns of the output or 64.
+ template <int P> struct Geo {
+-  static constexpr int N = P * I, CN = P == 2 ? 8 : 6, WN = 4, CP = CN / P;
++#ifndef G_CN
++#define G_CN 8
++#define G_WN 4
++#endif
++  static constexpr int N = P * I, CN = P == 2 ? G_CN : 6, WN = P == 2 ? G_WN : 4, CP = CN / P;
+   static constexpr int BN = WN * CN * 8, TH = WM * WN * 32;
+   // (...and, after the stages, a warp's 16 x CP * 8 output tile of f16 staged for 16-byte stores: ti8w's form - the RTX PRO
+   // 6000 agent's 3cd92b7 - where a thread stored each gated pair with a four-byte store)
+@@ -53,7 +66,11 @@
+       if (p < BM * Q) {
+         const int r = p / Q, q = p % Q;
+         const bool ok = m0 + r < M;
++#ifdef A_LD
++        cpAsync16(dst + r * LD + q * 16, X + (size_t)((ok ? m0 + r : 0) & 7) * LDX + (k0 & 63) + q * 16, ok);
++#else
+         cpAsync16(dst + r * LD + q * 16, X + (size_t)(ok ? m0 + r : 0) * LDX + k0 + q * 16, ok);
++#endif
+       }
+     } else {
+       const int p = threadIdx.x + (sl - PA) * TH;
+@@ -61,7 +78,11 @@
+         const int bc = p / Q, q = p % Q;
+         const int wc = bc % (CN * 8);
+         const int n = (wc / (CP * 8)) * I + i0 + (bc / (CN * 8)) * (CP * 8) + wc % (CP * 8);
++#ifdef A_LD
++        cpAsync16(dst + (BM + bc) * LD + q * 16, W + (size_t)(n & 63) * K + (k0 & 63) + q * 16, true);
++#else
+         cpAsync16(dst + (BM + bc) * LD + q * 16, W + (size_t)n * K + k0 + q * 16, true);
++#endif
+       }
+     }
+   };
+@@ -97,7 +118,13 @@
+ #pragma unroll
+       for (int r = 0; r < RM; ++r) {
+ #pragma unroll
+-        for (int nt = 0; nt < CN; nt += 2) { ti8::mmaS8(acc[r][nt], a[r], vb[nt / 2][0], vb[nt / 2][1]); ti8::mmaS8(acc[r][nt + 1], a[r], vb[nt / 2][2], vb[nt / 2][3]); }
++        for (int nt = 0; nt < CN; nt += 2) {
++#ifdef A_MMA
++          acc[r][nt][0] += (int)((a[r][0] ^ vb[nt / 2][0]) & 3u); acc[r][nt + 1][3] += (int)((a[r][3] ^ vb[nt / 2][2]) & 3u);
++#else
++          ti8::mmaS8(acc[r][nt], a[r], vb[nt / 2][0], vb[nt / 2][1]); ti8::mmaS8(acc[r][nt + 1], a[r], vb[nt / 2][2], vb[nt / 2][3]);
++#endif
++        }
+         // (the next chunk's loads a piece between the products: issued in one burst behind the barrier every warp queues for
+         // the SM's load pipe ahead of its products - 43 -> 40 us here, as in ESMFold2's fused transition)
+         if (more) {
+@@ -129,8 +156,8 @@
+       }
+       unsigned char* Os = sm + G::OUT + (size_t)warp * 16 * G::LDO;
+       const int ob = (nt * 8 + tig * 2) * 2;
+-      *reinterpret_cast<half2*>(Os + g * G::LDO + ob) = __floats2half2_rn(a0 * sigmH(a0) * b0, a1 * sigmH(a1) * b1);
+-      *reinterpret_cast<half2*>(Os + (g + 8) * G::LDO + ob) = __floats2half2_rn(a2 * sigmH(a2) * b2, a3 * sigmH(a3) * b3);
++      *reinterpret_cast<half2*>(Os + g * G::LDO + ob) = __floats2half2_rn(a0 * SG(a0) * b0, a1 * SG(a1) * b1);
++      *reinterpret_cast<half2*>(Os + (g + 8) * G::LDO + ob) = __floats2half2_rn(a2 * SG(a2) * b2, a3 * SG(a3) * b3);
+     }
+     {
+       __syncwarp();
+@@ -139,7 +166,11 @@
+ #pragma unroll
+       for (int k = 0; k < CP / 2; ++k) {
+         const int p = lane + k * 32, orow = p / CP, oc = (p % CP) * 16;
++#ifdef A_OUT
++        if (rb + orow < M && rb + orow == 0 && cb0 == 0)
++#else
+         if (rb + orow < M)
++#endif
+           *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(Y) + ((size_t)(rb + orow) * I + cb0) * 2 + oc) = *reinterpret_cast<const uint4*>(Os + orow * G::LDO + oc);
+       }
+       __syncwarp();

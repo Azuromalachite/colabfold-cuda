@@ -4216,3 +4216,15 @@ SM and already spills 16 bytes:
 - queries stored pre-scaled by the projection (loaded as stored, no conversion): 145 / 713 / 2,153 (44 bytes spilled).
 A wider key tile (64) does not fit four blocks an SM. The kernel's remaining cost at this length is its block count
 and tile turns, and every form with fewer of either was measured on 2026-12-12 (one block a row, wider blocks).
+
+### The diffusion's INT8 widening kernel a term at a time, and one wave of blocks instead of two (A100, 2026-12-13, nothing taken)
+
+upi8::upK<2> alone (dev/probes/a100-diffusion-up-i8-bench.cu with a100-diffusion-up-i8-ablation.patch; us a call at
+1,305 / 2,610 / 3,915 rows; 113 ms of a 261-token fold at 23.5 us): the kernel 24.3 / 45.5 / 66.7; no MMAs 20.0 /
+36.0 / 52.3 (18%); the sigmoid a constant 23.0 / 42.7 / 62.3; no output stores 24.0 / 45.1 / 66.3. The time is ~12 us
+a wave of 108 blocks at every size (216 blocks at 1,305 rows: two waves, the ninth row tile 25 rows of 160).
+- One wave: 16 warps a block, 128 output columns of each part (CN 4, WN 8; 108 blocks, 128 registers, no spill):
+  25.4 / 47.4 / 69.6. A block of twice the work takes twice as long - the SM's rate, not the blocks' latency, binds.
+- 192 rows a block (RM 6): 29.9 (36 bytes spilled); nine warps of three row tiles: 50.8.
+- The live rows are 82 MMA row tiles against the 90 the nine blocks hold (9% idle), but a makespan of two blocks an SM
+  does not shorten when a ninth of the blocks are light. Nothing to take.
