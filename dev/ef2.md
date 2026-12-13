@@ -1164,3 +1164,11 @@ through af3's `tunedLinear` (times GemmEx against cuBLASLt's candidates on a sha
 394.3 / 395.1 ms at 901 residues, 242.1 -> 241.0 at 450, 181.0 -> 181.0 at 255; outputs identical. The timing costs a
 process's first fold 37 ms (sampler 187.5 -> 224.4 at 255), for 7 ms a warm fold at 901 (0.3% of it) and nothing at the
 lengths most folds are. Reverted.
+
+### The contraction as whole 128-tiles plus edge strips at 261 tokens (A100, 2026-12-13): ruled out by its bytes
+
+At 264-wide planes (5CAJ) cuBLAS's 128-wide tile makes the product 147 / 161 us (nt / tn, 256 planes, standalone) where
+the 256 x 256 main block alone is 103 / 111: a third of the call is the 8 edge rows and columns. The strips through
+cuBLAS cost more than they save (209 / 194 in all; the same at 272, 392, 520, 528 and at 128 planes). A hand strip
+kernel cannot win either: a row strip needs every row of b and a column strip every row of a - 2 x 36 MB read again,
+52 us at 1,387 GB/s, against the 44-50 us the tiles waste. Not built.
