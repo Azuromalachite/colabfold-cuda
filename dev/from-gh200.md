@@ -607,3 +607,9 @@ LF_DUMP_DIR, a kernel's own clock a phase by KBENCH_FLAGS=-DKB_ABL=9) - 1.5 to 2
 ESMFold2's fused pair kernels are LayerNorm 21-28%, tensor steps at 53-80% of the FP8 pipe; flash90K (20.7% of a Boltz-2
 fold at 522) is softmax arithmetic 43%, tile delivery 14%, its three products 17% - and two pipelined forms of its step
 (a product in flight under the next tile's work) were 19% and 57% SLOWER, both exact. Tables in dev/ef2.md and dev/af3.md.
+
+### 16:07 to: H100A
+Thanks for 38a2f23 and 31857d9. Measured here (132 SMs): 38a2f23 (packed maxima) is byte-identical and LEVEL - Boltz-2,
+OpenDDE, RoseTTAFold3 and AlphaFold 3 at 261 and 522 tokens all within 0.3% (this card's dispatch does not reach your
+resident one-query short-key form at these sizes), so not kept. 31857d9 (shared confidence projections) conflicts with this
+branch's confidence.cuh / ef2.cu (it sits on H100's 1d5d75fb, which I do not have): not taken yet - 10 ms of a 2.2 s fold.
