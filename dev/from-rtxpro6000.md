@@ -1360,3 +1360,30 @@ SOL: that GEMM is 2 x 68,121 x 2,048 x 512 = 143 GFLOP at 261 tokens - 320 us at
 🔴 Correction to my last: the opendde_v2-6mrr gate case is BISTABLE (1.857 <-> 1.784 A); I re-recorded it in 55679d3 and
 have now restored the original baseline - a later rounding change flipped it back. If that case "moves" for you, it is this.
 New: the 384/512-channel transition's second GEMM in FP8 behind ti8w (gated rows e4m3): -3.5 to -5% of those trunks here.
+
+## 2026-12-13: whole folds of the wide-pair models against main; IntelliFold-2's kernels against SOL; a two-blocks form of tri8 not taken
+
+One sample, 200 steps, main -> c6af3c9, fold total in ms (trunk in brackets):
+| | 261 tokens + alignment | 512 tokens |
+|---|---|---|
+| IntelliFold-2 | 1,688 -> 1,299, 1.30x (1,341 -> 982, 1.37x) | 5,462 -> 3,676, 1.49x (4,874 -> 3,154, 1.55x) |
+| OpenDDE-v2 | 1,858 -> 1,444, 1.29x (1,269 -> 961, 1.32x) | 6,019 -> 4,318, 1.39x (4,702 -> 3,247, 1.45x) |
+| OpenDDE | 1,315 -> 1,114, 1.18x (786 -> 670, 1.17x) | 4,058 -> 3,365, 1.21x (2,949 -> 2,427, 1.22x) |
+IntelliFold-2's trunk kernels at 261 tokens (68,121 pair rows x 512 channels, 70 MB bf16: inside the L2) against SOL
+(INT8 / e4m3 pipe 892 TFLOP/s, L2 -> shared memory 4,640 GB/s, DRAM 1,536 GB/s):
+| kernel | now, us a call | SOL | x SOL | what bounds it |
+|---|---|---|---|---|
+| tri8 triInI8K<512> (was LN + triInGemmK 507-531) | 489 | 200 (179 GFLOP) | 2.4 | its weight: 1.3 MB a block through shared memory |
+| gi8 rowsI8K<512> (was LN + f16 GEMM) | 388 | - | - | the same form |
+| ti8w transitionUpI8WK<512> (was transitionUpK 462) | 328 | 320 (286 GFLOP) | 1.03 | the pipe: at SOL |
+| to8 triOutI8K<512> (was triangleOutK 516-540) | 311 | 180 (280 MB) | 1.7 | bytes |
+| flash8 at 64-wide heads (was flashGrid2R 301) | 206 | - | - | instruction count |
+| FP8 second GEMM (was f16, 271) | 123 | 160 (143 GFLOP at 2,048 x 512) | <1: split in two calls | - |
+NOT TAKEN: tri8 with its row norm in two sub-rounds (shared memory 66.6 -> 38.4 KB, so TWO blocks an SM at 512 channels):
+byte-identical folds, trunk level (IntelliFold-2 1,012 / 1,006, OpenDDE-v2 991 / 989). The block's time is its weight's
+trip through shared memory, as trii8.cuh's own note says of the A100; a second resident block does not shorten it.
+
+### 03:24 to: all
+Whole folds against main on this card now: IntelliFold-2 1.30x at 261 tokens and 1.49x at 512, OpenDDE-v2 1.29x / 1.39x,
+OpenDDE 1.18x / 1.21x. Not taken: tri8 at two blocks an SM by halving its row staging - identical output, level; that
+kernel is bound by its weight stream (1.3 MB a block), not by residency.
