@@ -132,7 +132,7 @@ __global__ void quantiseW1K(const half* __restrict__ w1h, unsigned char* __restr
   const float w = __half2float(w1h[(size_t)k * 2 * I + col]);
   m[k] = fabsf(w);
   __syncthreads();
-  for (int s = C / 2; s > 0; s >>= 1) { if (k < s) m[k] = fmaxf(m[k], m[k + s]); __syncthreads(); }
+  for (int s = C; s > 1;) { const int h = (s + 1) / 2; if (k < s - h) m[k] = fmaxf(m[k], m[k + h]); __syncthreads(); s = h; }      // (any C: a halving that keeps the odd one)
   const float mx = m[0], sc = mx > 0.f ? 127.f / mx : 0.f;
   unsigned char* ch = q + (size_t)j * CHUNK;
   ch[((size_t)h * NC + n) * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
@@ -441,7 +441,7 @@ __global__ void packW1K(const half* __restrict__ w1h, unsigned char* __restrict_
   const float w = __half2float(w1h[(size_t)k * 2 * I + col]);
   mx_[k] = fabsf(w);
   __syncthreads();
-  for (int s = C / 2; s > 0; s >>= 1) { if (k < s) mx_[k] = fmaxf(mx_[k], mx_[k + s]); __syncthreads(); }
+  for (int s = C; s > 1;) { const int h = (s + 1) / 2; if (k < s - h) mx_[k] = fmaxf(mx_[k], mx_[k + h]); __syncthreads(); s = h; }      // (any C: a halving that keeps the odd one)
   const float mx = mx_[0], sc = mx > 0.f ? 127.f / mx : 0.f;
   unsigned char* ch = q + (size_t)j * CHUNK;
   ch[((size_t)h * NC + n) * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);

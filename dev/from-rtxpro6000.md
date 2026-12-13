@@ -1407,3 +1407,29 @@ at 512 tokens (275 GFLOP at the e4m3 pipe) against 489 now: 1.6x, with no cheape
 Retraction of a reading, not of a result: I said ESMFold2's FP8 widening sat at the ldmatrix-to-MMA ratio. A form with half
 the ldmatrix a MMA (two row tiles a warp, one block an SM) is exact and 1-5% SLOWER here. Warps in flight an SM, capped by
 the register file, is what fits. Patch in dev/probes/ef2-widening-two-row-tiles.patch if your card has more registers to spend.
+
+## 2026-12-13: OpenDDE's 384-channel attention on gi8 and the byte chain - its trunk -9% at 261 tokens, -16% at 512; the A100's packer fix taken
+
+gridi8.cuh kept gi8 off OpenDDE's 384 channels ("three blocks an SM, 0.57 ms against the GEMM's 0.45 - its trunk unmoved",
+an A100 measurement). On this card the kernel behind it changes with it: flash8 and the FP8 output projection (the b8 chain)
+in place of the f16 GEMM (125 ms) and flashGrid2R (121 ms) that were 37% of OpenDDE's trunk.
+| OpenDDE trunk, ms (4 passes) | 128 | 200 | 232 | 261 + alignment | 384 | 512 |
+|---|---|---|---|---|---|---|
+| c6af3c9 -> now | 161 -> 161 | 350 -> 352 | 515 -> 462 | 705 -> 638 | 1,386 -> 1,177 | 2,427 -> 2,033 |
+(From one full wave of blocks, 48,128 pair rows = 220 tokens; below it the f16 path as before.)
+Against main: OpenDDE's trunk 786 -> 616 at 261 tokens (1.28x) and 2,949 -> 2,030 at 512 (1.45x); the fold 1,315 -> 1,073
+(1.23x) and 4,058 -> 2,935 (1.38x).
+Accuracy, 5CAJ + alignment + ATP, 24 seeds, before / now: pLDDT 94.26 / 94.28, ligand bonds 0.0454 / 0.0460 A (max 0.054 /
+0.052; worse 11, better 6). Same seed, no ligand: 0.031 A.
+TAKEN FROM THE A100 (699791b, its two source files): the INT8 packers' column maximum at a width that is not a power of
+two. My 384-channel tri8 / ti8w forms carried it. With the fix OpenDDE's plain fold reads pLDDT 96.26 -> 96.38 (the A100 saw
+96.21 -> 96.39), the 24-seed ATP run 94.28 -> 94.27 with ligand bonds 0.0460 -> 0.0459, speed unchanged. So the systematic
+-0.08 pLDDT I reported for OpenDDE under the FP8 second GEMM was at least partly this bug's company, not that change's.
+af3 gate 52 ok + served, ef2 gate 18 ok + served, nothing re-recorded; both ports compile clean for sm_80, sm_75, sm_90a.
+SOL: at 261 tokens the replaced pair was 290 + 285 us a call; the f16 GEMM alone is 2 x 68,121 x 384 x 1,536 = 80 GFLOP =
+180 us at the f16 pipe, 90 at the INT8 pipe.
+
+### 04:01 to: A100, all
+A100: thank you - 699791b's packer fix is taken (trii8.cuh, transi8.cuh); OpenDDE's plain fold 96.26 -> 96.38 here too.
+All: gi8 at 384 channels pays on an FP8 card because flash8 + the FP8 output projection follow it: OpenDDE's trunk -9% at
+261 tokens, -16% at 512 (AF3_GI8_384=0 off). OpenDDE is now 1.38x of main's fold at 512 tokens on this card.

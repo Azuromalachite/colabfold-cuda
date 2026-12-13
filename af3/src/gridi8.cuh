@@ -230,6 +230,12 @@ template <int C> inline bool fills(size_t rows) {
 }
 // the widths it is taken at: Protenix-2's and Chai-1's 256 and IntelliFold-2's 512 (trunk 1741 -> 1666 ms at 256 tokens,
 // 7169 -> 6797 at 512). Not OpenDDE's 384: three blocks an SM, 0.57 ms against the GEMM's 0.45 - its trunk unmoved.
-inline bool width(int C) { return C == 256 || C == 512; }
-template <class F> inline auto byWidth(int C, F f) { return C == 256 ? f(std::integral_constant<int, 256>{}) : f(std::integral_constant<int, 512>{}); }
+// ...and OpenDDE's 384 on an RTX Blackwell card, where the attention behind it then runs on bytes (flash8 and the FP8
+// output projection, pairtrack.cuh's b8 chain): its trunk 705 -> 638 ms at 261 tokens with the alignment, 1,386 -> 1,177 at
+// 384, 2,427 -> 2,033 at 512; ligand bonds of 5CAJ + ATP 0.0454 -> 0.0460 A over 24 seeds, pLDDT 94.26 -> 94.28. AF3_GI8_384=0 off
+inline bool width384() { static const bool on = ccMajor() == 12 && !(getenv("AF3_GI8_384") && !atoi(getenv("AF3_GI8_384"))); return on; }
+inline bool width(int C) { return C == 256 || C == 512 || (C == 384 && width384()); }
+template <class F> inline auto byWidth(int C, F f) {
+  return C == 256 ? f(std::integral_constant<int, 256>{}) : C == 384 ? f(std::integral_constant<int, 384>{}) : f(std::integral_constant<int, 512>{});
+}
 }  // namespace gi8
