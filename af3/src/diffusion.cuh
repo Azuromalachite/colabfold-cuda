@@ -1674,7 +1674,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>) {
         if (nr8) {
           auto wUp = upsw90::packUpW8(Wh(w1), C, I);
-          upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), krows, C, I, 1.f / (16.f * wUp.second), 4.f);
+          upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), 4.f, !bfork);
           up8 = upFused = true;
         }
       }

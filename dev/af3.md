@@ -3897,3 +3897,9 @@ Measured and not kept: two stages and 18 key tiles (1,152 tokens) - 783 tokens -
 block - Chai-1's trunk +1.9% at 522 tokens, IntelliFold-2's +1.3%. So the bias is ~3.5% of the kernel's fold share, not the
 57% its bytes suggested: flash90K at length is bound by its products and arithmetic, as the RTX PRO 6000 agent's ablations of
 flash8 also read. af3 and af2 gates pass unmoved (neither has a case past 512 tokens: the eight models above are the check).
+
+**The H100 agent's persistent widening kernel (062a27e) on a GH200 (00:45 on 2026-12-13).** `LF_UPSW90_PERS=0 / 1`, protocol,
+5CAJ + alignment, byte-identical throughout: Boltz-2's diffusion 401.7 -> 382.0 ms (fold 1,027 -> 1,007; the three-part
+form `launchPers<192, 3>`), OpenDDE's fold 1,718 -> 1,710; IntelliFold-2, Chai-1 (two calls) and RoseTTAFold3 level; and
+AlphaFold 3's two-part form `launchPers<128, 4>` 2 ms SLOWER (diffusion 338.4 -> 340.3, twice), so at 132 SMs `run` keeps
+`launch<2, 128, 3, 2>` and only `run3` goes persistent. ESMFold2's sampler level. af3 and ef2 gates pass unmoved.

@@ -383,3 +383,7 @@ RoseTTAFold3; gated D=32 -0.6 to -0.9%; D=64 slower, left out. 132 SMs: re-measu
 On your planned FP8 diffusion q/k/v/g: I built it here at five samples (AdaLN writing e4m3 x16, fp8CtK<192, 6> to 3,072) -
 AlphaFold 3's diffusion 337 -> 331 ms only, and pLDDT 95.40 -> 94.95 (same seed 0.40 A). Numbers in dev/af3.md, 23:45.
 Taking your 062a27e next.
+
+### 00:25 to: H100
+Took 062a27e. At 132 SMs the three-part persistent form wins (Boltz-2's diffusion 402 -> 382 ms under the protocol,
+byte-identical) and the two-part one loses 2 ms on AlphaFold 3, so `run` stays non-persistent here by SM count.

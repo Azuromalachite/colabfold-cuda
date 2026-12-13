@@ -1153,7 +1153,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
   // size (1044: 5.4 against 2.7 ms the pair of them; 522 the same). A multiple of 8 is enough for
   // the GEMM, and 32 padded the fused kernels' rows too (68 tokens: 96^2 against 72^2): trunk
   // 76.6 -> 72.3 ms at 68 tokens, 442 -> 438 at 261, 1617 -> 1606 at 522, flat at 150 and 1044
-  int np = (n + 7) / 8 * 8;
+  // (from 640 tokens a multiple of 16: cuBLAS's batched bf16 kernel is 6-16% slower on an odd multiple of 8 - A100 ed4b3a8 / H100A a2144cb)
+  int np = n >= 640 ? (n + 15) / 16 * 16 : (n + 7) / 8 * 8;
   size_t cs = (size_t)np * np;
   // on a card short of room, in blocks of the output (triangleBlocked): no whole a, product or
   // LayerNorm'd plane - whichever kernels the device would otherwise run
@@ -1447,8 +1448,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     // Hopper, a bf16 wide pair with FP8 on: LN->e4m3 + persistent ping-pong wgmma m64n256k32 SwiGLU.
     // Default writes e4m3 gated at x2 (max +-224, no clipping) -> fp8GemmTN; AF3_GLU90_DOWN8=0 keeps bf16 down-projection.
     using B16 = __nv_bfloat16;
-    // Align only the chunk limit. TMA masks the final partial tile, so a
-    // short last tile can share its launch and down projection with the body.
+    // Align only the chunk limit: TMA masks the final partial tile so it shares the body launch and down-proj (H100A 5e1ac52).
     const size_t rowsPer = std::max<size_t>(glu90::BM, ((size_t)1 << 29) / I / glu90::BM * glu90::BM);
     const size_t chunk = std::min(rowsPer, rows);
     uint8_t* x8 = scratch<uint8_t>("tr.x8", chunk * C);

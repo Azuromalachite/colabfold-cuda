@@ -387,7 +387,7 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
 // In-place bf16 + W8 transition keeping raw bf16 rows in sR (64 KB) alongside e4m3 sX (32 KB) and a 4-slot weight ring (128 KB):
 // eliminates the second HBM read of the pair in the epilogue (134 MB/call at 512, 537 MB/call at 1,024) and writes back by TMA store.
 // Bit-identical to transIn90K<true, true> (matches its f16 intermediate in LN -> e4m3).
-template <int TIK = TI>
+template <int TIK = TI, bool HAS_DST = false>
 __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ TParams p) {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -470,7 +470,13 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ 
         for (int k = 0; k < 4; ++k) {
           const uint4 x = raw[u4 + k];
           const int trow = 64 * cw + 16 * wiw + u4 + k;
-          sts128(sR_u + (uint32_t)(lane >> 3) * 16384u + swz128((uint32_t)trow, (uint32_t)((lane & 7) * 16)), x);
+          if constexpr (HAS_DST) {
+            const long long row = row0 + trow;
+            const uint4 d = row < p.P ? *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(p.dst) + row * CZ + 8 * lane) : make_uint4(0u, 0u, 0u, 0u);
+            sts128(sR_u + (uint32_t)(lane >> 3) * 16384u + swz128((uint32_t)trow, (uint32_t)((lane & 7) * 16)), d);
+          } else {
+            sts128(sR_u + (uint32_t)(lane >> 3) * 16384u + swz128((uint32_t)trow, (uint32_t)((lane & 7) * 16)), x);
+          }
           v[k][0] = bflo(x.x); v[k][1] = bfhi(x.x); v[k][2] = bflo(x.y); v[k][3] = bfhi(x.y);
           v[k][4] = bflo(x.z); v[k][5] = bfhi(x.z); v[k][6] = bflo(x.w); v[k][7] = bfhi(x.w);
           s[k] = (v[k][0] + v[k][1]) + (v[k][2] + v[k][3]) + (v[k][4] + v[k][5]) + (v[k][6] + v[k][7]);
@@ -1022,10 +1028,14 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
     if (attrs.insert((const void*)kernel).second) smemAttrNamed(kernel, (size_t)T_SMEM, "tri90::transIn90K");
     kernel<<<grid, NTHR, T_SMEM, STREAM>>>(p);
   };
-  if (w8 && !p.dst && P < ((size_t)1 << 31)) {
-    p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, (uint64_t)P, 1}, {(uint64_t)CZ * 2, (uint64_t)P * CZ * 2},
+  if (w8 && P < ((size_t)1 << 31)) {
+    p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p.dst ? p.dst : pair, {(uint64_t)CZ, (uint64_t)P, 1}, {(uint64_t)CZ * 2, (uint64_t)P * CZ * 2},
                   {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-    if (TI == 512) launch(transIn90SRK<512>); else launch(transIn90SRK<1024>);
+    if (p.dst) {
+      if (TI == 512) launch(transIn90SRK<512, true>); else launch(transIn90SRK<1024, true>);
+    } else {
+      if (TI == 512) launch(transIn90SRK<512, false>); else launch(transIn90SRK<1024, false>);
+    }
     return;
   }
   if (TI == 512) {                                         // (chai-1; a bf16 pair)
