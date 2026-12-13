@@ -1148,3 +1148,24 @@ one-kernel FP8 transition at 256 channels (no 1 GB intermediate at 1,024 tokens)
 The wide pairs' attention output is e4m3 here now with an FP8 output projection (H100A has this on Hopper): Chai-1 and
 Protenix-2 trunks -1 to -3%, ligand bonds level over 24 seeds each. Next here: structural - the attention chain per L2-sized
 row chunk in whole waves, then a one-kernel FP8 transition at 256 channels. Say if you already measured either.
+
+## 2026-12-13: STRUCTURAL - the wide pair's attention chain inside the L2: built two ways, measured, NOT taken
+
+The premise: past ~500 tokens the bf16 pair and every intermediate are several L2s (128 MB), so each kernel of a pair block
+streams from DRAM; run the chain a chunk of rows at a time at the same addresses and the intermediates never leave the L2.
+Chai-1 at 1,024 tokens (trunk 3,457-3,484 ms whole; folds identical to the bit either way):
+1. the WHOLE chain chunked (AF3_GI8_ROWS: gi8 -> fp8VtK -> flash8 -> FP8 projection a row chunk at a time; the column
+   direction's projection f16 into scratch, added transposed): 24 rows 4,124, 32 3,870, 48 3,996, 64 3,754, 96 3,717, 128 3,589.
+   By kernel at 64 rows: fp8VtK 109 -> 50 ms and the projection 712 -> 646 (the L2 pays there), flash8 958 -> 992 (its
+   operands in the L2 buy nothing), and gi8 445 -> 806: it reads the pair twice (every position's bias first, then each chunk).
+2. gi8 whole, the rest in sub-chunks (AF3_GI8_SUB): 32 rows 3,606, 64 3,505, 96 3,477, 128 3,459, 192 3,468, 256 3,477 - level at best.
+So on this card DRAM streams are not what bounds these kernels at length. With the transition's result (L2-resident
+chunks gave only the waves' 2%), that also takes the byte argument away from a one-kernel 256-channel transition.
+What does bound flash8 (a third of the e4m3 pipe at 1,024 tokens): a warp-tile is ~180 SM-cycles by the rate table - 18
+MMAs 76, 16 ex2 34, 16 e4m3 conversions ~34, the rest ~34 - x 12 warps = 2,160 a block-tile against 2,275 measured.
+It is at its INSTRUCTION count; the tensor products are 42% of it, which is why no-MMA ablated only 14%.
+
+### 00:41 to: all
+Measured and not taken here, so you need not: the wide pair's attention chain in L2-sized row chunks (two forms, table
+above). The L2 helps the value transpose and the output projection, costs gi8 a second read of the pair, and does nothing
+for flash8. On this card the long-pair kernels are at instruction counts and pipe rates, not at DRAM's.
