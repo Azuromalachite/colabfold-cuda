@@ -31,12 +31,12 @@ struct Params {
 
 struct QkvParams {
   CUtensorMap tm_w;    // [128 k][128 n][4] f16 (0=Q, 1=K, 2=V, 3=G)
-  const float* x;      // [A, 128] f32
+  const float* x;      // [S, A, 128] f32
   const half* mod;     // [A, 6 * 128] f16
   const float* cosT;   // [A, 16] f32
   const float* sinT;   // [A, 16] f32
-  uint16_t* qkv16;     // [A, 3, 128] bf16
-  half* gate;          // [A, 128] f16
+  uint16_t* qkv16;     // [S, A, 3, 128] bf16
+  half* gate;          // [S, A, 128] f16
   int A;
 };
 
@@ -179,7 +179,10 @@ __global__ void __launch_bounds__(512, 1) atomQkv90K(const __grid_constant__ Qkv
       tma3(st + 16384u, &p.tm_w, full + s, 64, 0, s);
     }
   }
-  const int a0 = (int)blockIdx.x * 64;
+  const int a0 = (int)blockIdx.x * 64, samp = (int)blockIdx.y;
+  const float* xs = p.x + (size_t)samp * p.A * 128;
+  uint16_t* qkv16s = p.qkv16 + (size_t)samp * p.A * 3 * 128;
+  half* gates = p.gate + (size_t)samp * p.A * 128;
   const uint32_t sX_u = su(sX);
   {
     const uint32_t slab = (uint32_t)(lane >> 4), col8 = (uint32_t)(lane & 15);
@@ -189,7 +192,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90K(const __grid_constant__ Qkv
     for (int r = 0; r < 4; ++r) {
       const int row = a0 + warp * 4 + r;
       if (row < p.A) {
-        xr4[r] = __ldg(reinterpret_cast<const float4*>(p.x + (size_t)row * 128) + lane);
+        xr4[r] = __ldg(reinterpret_cast<const float4*>(xs + (size_t)row * 128) + lane);
         const half* mr = p.mod + (size_t)row * 6 * 128;
         m04[r] = __ldg(reinterpret_cast<const uint2*>(mr) + lane);
         m14[r] = __ldg(reinterpret_cast<const uint2*>(mr + 128) + lane);
@@ -309,8 +312,8 @@ __global__ void __launch_bounds__(512, 1) atomQkv90K(const __grid_constant__ Qkv
     const int row = a0 + srow;
     if (row < p.A) {
       const uint2 v = myOutU2[srow * 32 + (lane ^ (srow & 7))];
-      if (wg < 3) reinterpret_cast<uint2*>(p.qkv16 + ((size_t)row * 3 + wg) * 128)[lane] = v;
-      else reinterpret_cast<uint2*>(p.gate + (size_t)row * 128)[lane] = v;
+      if (wg < 3) reinterpret_cast<uint2*>(qkv16s + ((size_t)row * 3 + wg) * 128)[lane] = v;
+      else reinterpret_cast<uint2*>(gates + (size_t)row * 128)[lane] = v;
     }
   }
 #else
@@ -354,7 +357,9 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
   }
   asm volatile("setmaxnreg.inc.sync.aligned.u32 240;\n" ::: "memory");
   const int wg = wg_all - 1, cwarp = warp - 4;
-  const int a0 = (int)blockIdx.x * 64;
+  const int a0 = (int)blockIdx.x * 64, samp = (int)blockIdx.y;
+  float* xs = p.x + (size_t)samp * p.A * 128;
+  const half* ctxhs = p.ctxh + (size_t)samp * p.A * 128;
   const uint32_t sX_u = su(sX);
   const uint32_t slab = (uint32_t)(lane >> 4), col8 = (uint32_t)(lane & 15);
   const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
@@ -364,7 +369,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
       const int row = a0 + cwarp * 8 + r;
-      ch8[r] = (row < p.A) ? __ldg(reinterpret_cast<const uint2*>(p.ctxh + (size_t)row * 128) + lane) : make_uint2(0u, 0u);
+      ch8[r] = (row < p.A) ? __ldg(reinterpret_cast<const uint2*>(ctxhs + (size_t)row * 128) + lane) : make_uint2(0u, 0u);
     }
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
@@ -401,7 +406,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
   for (int r = 0; r < 8; ++r) {
     const int row = a0 + cwarp * 8 + r;
     if (row < p.A) {
-      xr8[r] = __ldg(reinterpret_cast<const float4*>(p.x + (size_t)row * 128) + lane);
+      xr8[r] = __ldg(reinterpret_cast<const float4*>(xs + (size_t)row * 128) + lane);
       const half* mr = p.mod + (size_t)row * 6 * 128;
       m28[r] = __ldg(reinterpret_cast<const uint2*>(mr + 2 * 128) + lane);
       m38[r] = __ldg(reinterpret_cast<const uint2*>(mr + 3 * 128) + lane);
@@ -533,7 +538,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
       const float4 mv = u2f4(m5_save[r]);
       const float4 o0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
       const float4 o1 = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
-      reinterpret_cast<float4*>(p.x + (size_t)row * 128)[lane] = make_float4(
+      reinterpret_cast<float4*>(xs + (size_t)row * 128)[lane] = make_float4(
           xv.x + mv.x * (o0.x + o1.x), xv.y + mv.y * (o0.y + o1.y),
           xv.z + mv.z * (o0.z + o1.z), xv.w + mv.w * (o0.w + o1.w));
     }
@@ -554,7 +559,7 @@ inline bool useQkv(int C, size_t A) {
 }
 
 inline void runQkv(const float* x, const half* mod, const float* cosT, const float* sinT,
-                   const half* wqkvg, uint16_t* qkv16, half* gate, int A) {
+                   const half* wqkvg, uint16_t* qkv16, half* gate, int A, int S = 1) {
   static std::map<const half*, half*> packedQkv;
   static const bool hook = (FORGET_HOOKS.push_back([] { packedQkv.clear(); }), true);
   (void)hook;
@@ -568,10 +573,10 @@ inline void runQkv(const float* x, const half* mod, const float* cosT, const flo
   QkvParams p;
   p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pw, {128, 128, 4}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.x = x; p.mod = mod; p.cosT = cosT; p.sinT = sinT; p.qkv16 = qkv16; p.gate = gate; p.A = A;
-  atomQkv90K<<<(unsigned)((A + 63) / 64), 512, Q4_SMEM, STREAM>>>(p);
+  atomQkv90K<<<dim3((unsigned)((A + 63) / 64), (unsigned)S), 512, Q4_SMEM, STREAM>>>(p);
 }
 
-inline void run(float* x, const half* ctxh, const half* mod, const half* wao, const half* wup, const half* wdn, int A, int H) {
+inline void run(float* x, const half* ctxh, const half* mod, const half* wao, const half* wup, const half* wdn, int A, int H, int S = 1) {
   static std::map<const half*, std::pair<half*, half*>> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
@@ -589,6 +594,6 @@ inline void run(float* x, const half* ctxh, const half* mod, const half* wao, co
   p.tm_up = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.first, {128, 128, (uint64_t)(nChunks + 1)}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_dn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.second, {64, 128, (uint64_t)nChunks}, {128, 16384}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.x = x; p.ctxh = ctxh; p.mod = mod; p.A = A; p.nChunks = nChunks;
-  atomFfn90K<<<(unsigned)((A + 63) / 64), 384, SMEM_B, STREAM>>>(p);
+  atomFfn90K<<<dim3((unsigned)((A + 63) / 64), (unsigned)S), 384, SMEM_B, STREAM>>>(p);
 }
 }  // namespace affn90

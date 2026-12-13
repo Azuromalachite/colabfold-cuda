@@ -393,14 +393,303 @@ __global__ void packGridBytesK(const half* w, uint8_t* out, float scale, int nq)
   out[c * CZ + k] = *reinterpret_cast<const uint8_t*>(&v);
 }
 
-// where it runs: a Hopper card whose FP8 forms are on, a bf16 pair of 256 channels, 512 or 1,024 projected columns, the window from its first row, enough rows to fill the persistent blocks. Wq [CZ][NQ] and Wb [CZ][16] as the GEMMs take them
+// ---------------- 100% 16-bit (--no-fp8) 256-row fused grid-attention input projection ----------------
+// Keeps 256 normalized FP16 rows in sX (128 KB: 4 slabs of [256][64] 32 KB apart), 2 x 32 KB FP16 weight
+// slots in sW (64 KB), and 2 WGs x 2 x 8 KB output staging in sStage (32 KB) -> 231,552 B <= 232,448 B.
+// Amortizes the 512 KB FP16 weights over 256 rows (2 KB/row, matching 128-row e4m3) and eliminates
+// lnNormHeadsK, transposed gather, bias layout, and gate-bias passes with zero 8-bit operands.
+constexpr int Q16_BM = 256, Q16_NSLOT = 2, Q16_SLOT = 32768, Q16_STAGE = NCWG * 2 * 8192;
+constexpr int Q16_SMEM = Q16_BM * CZ * 2 + Q16_NSLOT * Q16_SLOT + Q16_STAGE + 2 * CZ * 4 + 128;
+static_assert(Q16_SMEM <= 232448, "gin256F16 shared memory");
+
+struct Q16Params {
+  CUtensorMap tm_w, tm_o;
+  const __nv_bfloat16* pair;
+  const float *gamma, *beta, *qb;
+  half* bias;
+  size_t q0, rows, wRows;
+  int n, heads, stride, tiles, gate0;
+  bool tr, swap;
+};
+
+#if LF_TRI90
+template <int... Is>
+T90_DEVI void chainSS32K_(float (&acc)[32], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi, std::integer_sequence<int, Is...>) {
+  (mma64s_sd<(Is >> 2) * 32768 + (Is & 3) * 32, (Is >> 2) * 8192 + (Is & 3) * 32, Is == 0 ? 0 : 1>(acc, alo, ahi, blo, bhi), ...);
+}
+T90_DEVI void chainSS32K(float (&acc)[32], uint64_t da, uint64_t db) {
+  chainSS32K_(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32), std::make_integer_sequence<int, KS>{});
+}
+#endif
+
+template <int NB>
+__global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q16Params p) {
+#if LF_TRI90
+  extern __shared__ __align__(1024) uint8_t smem[];
+  uint8_t* sX = smem;                                     // 128 KB: 4 slabs of [256 rows][64 ch] fp16 (32 KB/slab)
+  uint8_t* sW = sX + Q16_BM * CZ * 2;                     // 64 KB: 2 slots of [64 n][256 k] fp16 (32 KB/slot)
+  uint8_t* sStage = sW + Q16_NSLOT * Q16_SLOT;            // 32 KB: 2 WGs x 2 slots x 8 KB [64][64] fp16
+  float* sG = reinterpret_cast<float*>(sStage + Q16_STAGE);
+  float* sB = sG + CZ;
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sB + CZ);
+  uint64_t *wFull = bars, *wEmpty = bars + Q16_NSLOT;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
+  const int nIter = (p.tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
+  for (int i = tid; i < CZ; i += NTHR) { sG[i] = p.gamma[i]; sB[i] = p.beta[i]; }
+  if (tid == 0) {
+    for (int s = 0; s < Q16_NSLOT; ++s) { mbar_init(wFull + s, 1); mbar_init(wEmpty + s, 4 * NCWG); }
+    fence_barrier_init();
+    prefetch_map(&p.tm_w); prefetch_map(&p.tm_o);
+  }
+  __syncthreads();
+  if (wg == 0) {
+    setmaxnreg_dec<24>();
+    if (warp == 0 && lane == 0) {
+      uint32_t w = 0;
+      for (int t = 0; t < nIter; ++t) {
+        const size_t row0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * Q16_BM;
+        const int b0 = row0 < p.wRows ? 0 : NB, b1 = p.bias ? NB + 1 : NB;
+        for (int b = b0; b < b1; ++b, ++w) {
+          const int s = w & 1; const uint32_t u = w >> 1;
+          if (u > 0) mbar_wait(wEmpty + s, (u - 1) & 1);
+          mbar_expect(wFull + s, Q16_SLOT);
+#pragma unroll
+          for (int kc = 0; kc < 4; ++kc) tma_load_3d(sW + s * Q16_SLOT + kc * 8192, &p.tm_w, wFull + s, 64 * kc, 64 * b, 0);
+        }
+      }
+    }
+    __syncwarp();
+    return;
+  }
+  setmaxnreg_inc<240>();
+  const int cw = wg - 1, wiw = warp & 3, g = lane >> 2, q = lane & 3, mtx = lane >> 3;
+  const uint32_t sX_u = smem_u32(sX), sW_u = smem_u32(sW);
+  const uint64_t dxa0 = smem_desc(sX_u + (uint32_t)((2 * cw) * 8192));
+  const uint64_t dxa1 = smem_desc(sX_u + (uint32_t)((2 * cw + 1) * 8192));
+  const int bar = 1 + cw;
+  const bool elect = (wiw == 0 && lane == 0);
+  const unsigned n = (unsigned)p.n;
+  const int l16 = lane & 15, half_ = lane >> 4;
+  float gm[16], bt[16];
+#pragma unroll
+  for (int e = 0; e < 16; ++e) { gm[e] = sG[16 * l16 + e]; bt[e] = sB[16 * l16 + e]; }
+  const uint32_t xSlab = (uint32_t)(l16 >> 2) * 32768u;
+  const uint32_t xGran = (uint32_t)((l16 & 3) * 32);
+  const int srow = 16 * wiw + (lane & 7) + 8 * (mtx & 1);
+  uint32_t w = 0;
+
+  for (int t = 0; t < nIter; ++t) {
+    const size_t row0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * Q16_BM;
+    const size_t wg0 = row0 + 128 * cw;
+    if (t > 0) named_bar_sync(bar, 128);
+#pragma unroll 1
+    for (int u4 = 0; u4 < 16; u4 += 2) {
+      float v[2][16], s[2];
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const size_t qq = wg0 + 32 * wiw + 2 * (u4 + k) + half_;
+        size_t src = p.q0 + qq;
+        if (p.tr) { const unsigned U = (unsigned)src, a = U / n; src = (size_t)(U - a * n) * n + a; }
+        const uint4* rp = reinterpret_cast<const uint4*>(p.pair + src * CZ + 16 * l16);
+        const bool ok = qq < p.rows;
+        const uint4 r0 = ok ? __ldg(rp) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 r1 = ok ? __ldg(rp + 1) : make_uint4(0u, 0u, 0u, 0u);
+        v[k][0] = bflo(r0.x); v[k][1] = bfhi(r0.x); v[k][2] = bflo(r0.y); v[k][3] = bfhi(r0.y);
+        v[k][4] = bflo(r0.z); v[k][5] = bfhi(r0.z); v[k][6] = bflo(r0.w); v[k][7] = bfhi(r0.w);
+        v[k][8] = bflo(r1.x); v[k][9] = bfhi(r1.x); v[k][10] = bflo(r1.y); v[k][11] = bfhi(r1.y);
+        v[k][12] = bflo(r1.z); v[k][13] = bfhi(r1.z); v[k][14] = bflo(r1.w); v[k][15] = bfhi(r1.w);
+        float sm = 0.f;
+#pragma unroll
+        for (int e = 0; e < 16; ++e) sm += v[k][e];
+        s[k] = sm;
+      }
+#pragma unroll
+      for (int o = 8; o; o >>= 1) {
+        s[0] += __shfl_xor_sync(0xffffffffu, s[0], o);
+        s[1] += __shfl_xor_sync(0xffffffffu, s[1], o);
+      }
+      float mean[2], ss[2] = {0.f, 0.f};
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        mean[k] = s[k] * (1.f / CZ);
+#pragma unroll
+        for (int e = 0; e < 16; ++e) { const float d = v[k][e] - mean[k]; ss[k] = fmaf(d, d, ss[k]); }
+      }
+#pragma unroll
+      for (int o = 8; o; o >>= 1) {
+        ss[0] += __shfl_xor_sync(0xffffffffu, ss[0], o);
+        ss[1] += __shfl_xor_sync(0xffffffffu, ss[1], o);
+      }
+      float r[2];
+      r[0] = rsqrtf_(ss[0] * (1.f / CZ) + 1e-5f);
+      r[1] = rsqrtf_(ss[1] * (1.f / CZ) + 1e-5f);
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const uint32_t trow = (uint32_t)(128 * cw + 32 * wiw + 2 * (u4 + k) + half_);
+        uint4 h0, h1;
+        h0.x = pack_h2(fmaf((v[k][0] - mean[k]) * r[k], gm[0], bt[0]), fmaf((v[k][1] - mean[k]) * r[k], gm[1], bt[1]));
+        h0.y = pack_h2(fmaf((v[k][2] - mean[k]) * r[k], gm[2], bt[2]), fmaf((v[k][3] - mean[k]) * r[k], gm[3], bt[3]));
+        h0.z = pack_h2(fmaf((v[k][4] - mean[k]) * r[k], gm[4], bt[4]), fmaf((v[k][5] - mean[k]) * r[k], gm[5], bt[5]));
+        h0.w = pack_h2(fmaf((v[k][6] - mean[k]) * r[k], gm[6], bt[6]), fmaf((v[k][7] - mean[k]) * r[k], gm[7], bt[7]));
+        h1.x = pack_h2(fmaf((v[k][8] - mean[k]) * r[k], gm[8], bt[8]), fmaf((v[k][9] - mean[k]) * r[k], gm[9], bt[9]));
+        h1.y = pack_h2(fmaf((v[k][10] - mean[k]) * r[k], gm[10], bt[10]), fmaf((v[k][11] - mean[k]) * r[k], gm[11], bt[11]));
+        h1.z = pack_h2(fmaf((v[k][12] - mean[k]) * r[k], gm[12], bt[12]), fmaf((v[k][13] - mean[k]) * r[k], gm[13], bt[13]));
+        h1.w = pack_h2(fmaf((v[k][14] - mean[k]) * r[k], gm[14], bt[14]), fmaf((v[k][15] - mean[k]) * r[k], gm[15], bt[15]));
+        sts128(sX_u + xSlab + swz128(trow, xGran), h0);
+        sts128(sX_u + xSlab + swz128(trow, xGran + 16u), h1);
+      }
+    }
+    fence_proxy_async();
+    named_bar_sync(bar, 128);
+
+    auto epilogue = [&](float (&acc)[32], int rh, int b) {
+      fence_regs(acc);
+      uint8_t* sbuf = sStage + cw * 16384 + rh * 8192;
+      const uint32_t sb_u = smem_u32(sbuf);
+      const bool gate = p.qb && 64 * b >= p.gate0;
+      uint32_t hA[8], hB[8];
+#pragma unroll
+      for (int c = 0; c < 8; ++c) {
+        float b0 = 0.f, b1 = 0.f;
+        if (gate) {
+          const float2 bv = *reinterpret_cast<const float2*>(p.qb + (64 * b - p.gate0) + 8 * c + 2 * q);
+          b0 = bv.x; b1 = bv.y;
+        }
+        hA[c] = pack_h2(acc[4 * c] + b0, acc[4 * c + 1] + b1);
+        hB[c] = pack_h2(acc[4 * c + 2] + b0, acc[4 * c + 3] + b1);
+      }
+      if (elect) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+      named_bar_sync(bar, 128);
+#pragma unroll
+      for (int c2 = 0; c2 < 4; ++c2) {
+        const uint32_t gran = (uint32_t)(2 * c2 + (mtx >> 1));
+        stsm_x4(sb_u + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4),
+                hA[2 * c2], hB[2 * c2], hA[2 * c2 + 1], hB[2 * c2 + 1]);
+      }
+      fence_proxy_async();
+      named_bar_sync(bar, 128);
+      if (elect && wg0 + 64 * rh < p.wRows) {
+        tma_store_3d(&p.tm_o, sbuf, 64 * b, (int)(wg0 + 64 * rh), 0);
+        tma_commit();
+      }
+    };
+    auto storeBias = [&](float (&acc)[32], int rh) {
+      fence_regs(acc);
+#pragma unroll
+      for (int rr = 0; rr < 2; ++rr) {
+        const size_t row = wg0 + 64 * rh + 16 * wiw + g + 8 * rr;
+        if (row >= p.rows) continue;
+        const unsigned Q = (unsigned)(p.q0 + row), qa = Q / n, qb_ = Q - qa * n;
+        const unsigned a = p.tr ? qb_ : qa, b_ = p.tr ? qa : qb_;
+        const size_t i = p.swap ? b_ : a, jj = p.swap ? a : b_;
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            const int h = 8 * c + 2 * q + e;
+            if (h < p.heads) { p.bias[((size_t)h * n + i) * p.stride + jj] = __float2half(1.4426950408889634f * acc[4 * c + 2 * rr + e]); }
+          }
+        }
+      }
+    };
+
+    if (row0 < p.wRows) {
+#pragma unroll 1
+      for (int b = 0; b < NB; ++b, ++w) {
+        const int s = w & 1;
+        const uint64_t dw = smem_desc(sW_u + s * Q16_SLOT);
+        float acc0[32], acc1[32];
+        mbar_wait(wFull + s, (w >> 1) & 1);
+        wgmma_fence();
+        chainSS32K(acc0, dxa0, dw);
+        wgmma_commit();
+        wgmma_fence();
+        chainSS32K(acc1, dxa1, dw);
+        wgmma_commit();
+        wgmma_wait1();
+        epilogue(acc0, 0, b);
+        wgmma_wait0();
+        __syncwarp();
+        if (lane == 0) mbar_arrive(wEmpty + s);
+        epilogue(acc1, 1, b);
+      }
+    }
+    if (p.bias) {
+      const int s = w & 1;
+      const uint64_t dw = smem_desc(sW_u + s * Q16_SLOT);
+      float acc0[32], acc1[32];
+      mbar_wait(wFull + s, (w >> 1) & 1);
+      wgmma_fence();
+      chainSS32K(acc0, dxa0, dw);
+      wgmma_commit();
+      wgmma_fence();
+      chainSS32K(acc1, dxa1, dw);
+      wgmma_commit();
+      wgmma_wait1();
+      storeBias(acc0, 0);
+      wgmma_wait0();
+      __syncwarp();
+      if (lane == 0) mbar_arrive(wEmpty + s);
+      storeBias(acc1, 1);
+      ++w;
+    }
+  }
+  if (elect) tma_wait_all();
+#else
+  if (threadIdx.x == 0) __trap();
+#endif
+}
+
+inline bool gridIn256F16(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
+                         int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi) {
+  if ((NQ != 512 && NQ != 1024) || (q0 + rows) >> 32) return false;
+  static LF_TLS std::map<const half*, half*> packed16;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { packed16.clear(); }); hooked = true; }
+  half*& w16 = packed16[Wq];
+  if (!w16) {
+    const half* km = ptc::kMajor(Wq, CZ, NQ);
+    const half* kb = ptc::kMajor(Wb, CZ, 16);
+    const size_t e = (size_t)NQ * CZ, eb = (size_t)16 * CZ;
+    w16 = wpool<half>(e + (size_t)64 * CZ);
+    CK(cudaMemcpyAsync(w16, km, e * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
+    CK(cudaMemcpyAsync(w16 + e, kb, eb * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
+    CK(cudaMemsetAsync(w16 + e + eb, 0, (size_t)48 * CZ * sizeof(half), STREAM));
+  }
+  using tc5a::map3;
+  Q16Params p{};
+  p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)CZ, (uint64_t)NQ + 64, 1}, {(uint64_t)CZ * 2, (uint64_t)(NQ + 64) * CZ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  const size_t wRows = whi < rows ? whi : rows;
+  p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, {(uint64_t)NQ, wRows, 1}, {(uint64_t)NQ * 2, wRows * NQ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.pair = reinterpret_cast<const __nv_bfloat16*>(pair); p.gamma = lnScale; p.beta = lnOffset; p.qb = gateBias; p.bias = bias;
+  p.q0 = q0; p.rows = rows; p.wRows = wRows;
+  p.n = n; p.heads = heads; p.stride = stride; p.tr = tr; p.swap = swap; p.gate0 = 3 * (NQ / 4);
+  p.tiles = (int)((rows + Q16_BM - 1) / Q16_BM);
+  if (NQ == 512) {
+    static LF_TLS bool attr8 = false;
+    if (!attr8) { smemAttrNamed(gin256F16K<8>, (size_t)Q16_SMEM, "tri90::gin256F16K<8>"); attr8 = true; }
+    gin256F16K<8><<<(unsigned)std::min(p.tiles, smCount()), NTHR, Q16_SMEM, STREAM>>>(p);
+  } else {
+    static LF_TLS bool attr16 = false;
+    if (!attr16) { smemAttrNamed(gin256F16K<16>, (size_t)Q16_SMEM, "tri90::gin256F16K<16>"); attr16 = true; }
+    gin256F16K<16><<<(unsigned)std::min(p.tiles, smCount()), NTHR, Q16_SMEM, STREAM>>>(p);
+  }
+  return true;
+}
+
+// where it runs: a Hopper card (FP8 via gin256K from h90Min^2 rows, or 100% 16-bit via 256-row gin256F16K from >=140k rows / ~375 tokens where the normed pair spills L2), a bf16 pair of 256 channels, 512 or 1,024 projected columns. Wq [CZ][NQ] and Wb [CZ][16] as the GEMMs take them
 inline bool gridIn256Use(int NQ, size_t rows, int heads) {
-  static const bool on = fp8TriHopper();
-  return on && PAIR16 && (NQ == 512 || NQ == 1024) && rows >= (size_t)h90Min() * h90Min() && heads <= Q_HEADS && !(rows >> 32);
+  static const bool f16On = !(getenv("AF3_G256_F16") && !atoi(getenv("AF3_G256_F16")));
+  const bool fp8 = fp8TriHopper();
+  const size_t minRows = fp8 ? (size_t)h90Min() * h90Min() : (size_t)140000;
+  const bool on = fp8 || (hopperKernels() && f16On);
+  return on && PAIR16 && (NQ == 512 || NQ == 1024) && rows >= minRows && heads <= Q_HEADS && !(rows >> 32);
 }
 inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
                       int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi,
                       float qScaleLog2e = 0.f) {
+  if (!fp8TriHopper()) return gridIn256F16(pair, lnScale, lnOffset, Wq, NQ, gateBias, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, whi);
   if ((NQ != 512 && NQ != 1024) || (q0 + rows) >> 32) return false;   // (gridIn256Use says whether the card and the build have it)
   static std::map<const half*, std::pair<uint8_t*, float>> packed8[2];       // (by the weight, as ptc::kMajor's: forgotten with it)
   static const bool hook = (FORGET_HOOKS.push_back([] { packed8[0].clear(); packed8[1].clear(); }), true);

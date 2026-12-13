@@ -2229,7 +2229,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         static const bool g256Q8On = !(getenv("AF3_G256_Q8") && !atoi(getenv("AF3_G256_Q8")));
         static const bool gw90Q8On = !(getenv("AF3_GINW90_Q8") && !atoi(getenv("AF3_GINW90_Q8")));
         const bool q8On = g256 ? g256Q8On : gw90Q8On;
-        g256K8 = q8On && (D == 32 || D == 64) && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
+        g256K8 = fp8TriHopper() && q8On && (D == 32 || D == 64) && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
         fl90::GATE_OUT = fl90::GateOut{};
         if (g256K8) { fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true; }
         const bool first = r0 == 0;

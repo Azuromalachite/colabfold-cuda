@@ -1396,3 +1396,19 @@ trunk). **The LayerNorms' arithmetic, tried three ways** (`LF_LN_FAST`, off by d
 identical; keeping the product's converted values between passes: level, and slower in triOutTrans90K (registers). So the
 arithmetic is about a third of a LayerNorm's time here - the rest is its loads, lane shuffles and conversions - and the
 whole is ~1% of the trunk: left off until a change that re-records baselines anyway.
+
+**The H100 branch to its 16:13 commit, measured here and taken in part (GH200, 2026-12-13 evening).**
+- TAKEN: its batched five-sample denoiser (`sampleBatch`: one conditioning, S x T token rows, S x A atom stacks) and batched
+  confidence head. Against this branch's parallel lanes, five samples: sampler 192 -> 146 ms at 261 residues (16-bit 231
+  -> 163), 304 -> 265 at 522 (372 -> 285); the heads 58 -> 51 ms at 522. Every sample byte-identical to the lanes' at 261
+  and 522 in both columns ONCE its 8-bit q/k/v projection is off (below). `EF2_SAMPLE_BATCH=0` is the lanes.
+- NOT TAKEN: its 8-bit q/k/v projection in the token blocks from 2,000 rows (`EF2_QKV8`, which five samples of 522
+  residues reach): per-sample pLDDT 90.06 90.08 90.00 90.15 90.09 became 89.81 89.88 88.33 90.07 89.59, for 12 ms.
+- NOT TAKEN: its trunk changes (separate plane row stride `tri90PlaneLD`, `triangleProductScale`, the early product
+  half, chain8): on this card the triangle product then sits at e4m3's ceiling - 335 ppm at 522 residues, 54-145 ppm at
+  783 (`LF_E8_SAT=1`; none before) - mean pLDDT over six seeds at 522 falls 92.99 -> 92.78, and the trunk is not faster
+  (1,777 -> 1,783 ms). trunk.cuh, pair90.cuh, triin90.cuh and af3's tricontract.cuh stay this branch's.
+- af3 side taken whole (shared D=64 key/value tiles across query tiles, the short tok90 tail): Chai-1 at 522 tokens 3,305
+  -> 3,174 ms (16-bit 4,952 -> 4,830), 261 tokens -0.8%; Boltz-2, OpenDDE, RoseTTAFold3 and OpenBind-0 level and
+  byte-identical in both columns; Chai-1 byte-identical on the default path (its 16-bit 522-token output moves, pLDDT 90.66
+  -> 90.65).

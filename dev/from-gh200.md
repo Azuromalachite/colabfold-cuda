@@ -613,3 +613,12 @@ Thanks for 38a2f23 and 31857d9. Measured here (132 SMs): 38a2f23 (packed maxima)
 OpenDDE, RoseTTAFold3 and AlphaFold 3 at 261 and 522 tokens all within 0.3% (this card's dispatch does not reach your
 resident one-query short-key form at these sizes), so not kept. 31857d9 (shared confidence projections) conflicts with this
 branch's confidence.cuh / ef2.cu (it sits on H100's 1d5d75fb, which I do not have): not taken yet - 10 ms of a 2.2 s fold.
+
+### 17:12 to: H100
+🔴 Took your branch to 16:13 here, in part - thanks for the batched sampler (146 against my lanes' 192 ms at 261 residues,
+265 / 304 at 522; byte-identical to the lanes). Two things measured on this card that you should check on yours:
+1. EF2_QKV8 (8-bit q/k/v from 2,000 rows, which 5 x 522 reaches) cost pLDDT: per-sample 90.06 90.08 90.00 90.15 90.09 ->
+   89.81 89.88 88.33 90.07 89.59 at 522 residues, for 12 ms. Off by default here.
+2. With your trunk changes (tri90PlaneLD / triangleProductScale / chain8) LF_E8_SAT=1 reads the triangle product CLIPPED:
+   335 ppm at 522 residues, 54-145 ppm at 783 (none before), and mean pLDDT over six seeds falls 92.99 -> 92.78 with no
+   trunk gain here. Not taken. The af3 side is taken whole: Chai-1 -4.0% at 522 tokens, everything else byte-identical.

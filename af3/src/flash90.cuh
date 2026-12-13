@@ -156,19 +156,20 @@ FL90_DEVI void ldsm4x(uint32_t (&r)[4], uint32_t a) {
 // all tiles >= 2 KB aligned) lets RB run NST = 4 stages for both AF3 (Q8) and AF2 (f16 Q, noGate), and 1-slot QG lets gated
 // D = 32 models (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1) run RB too. SPLIT_TAIL handles odd query-tile counts (QQ = false,
 // e.g. 5CAJ n = 261, qt = 5) with 4-head lockstep + tail-steal so zero padded query tiles are computed.
-template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB, bool GATED = false, int BT = 8>
+template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB, bool GATED = false, int BT = 8, int TQ_OV = 0>
 struct RBLay {
   static constexpr int KV_B = BK * D * 2;
   static constexpr int K_B = K8 ? (BK * D) : KV_B;
   static constexpr int KV_ROW = K_B + KV_B;
-  static constexpr int RR = QQ ? R / 2 : R;
-  static constexpr int TQ = QQ ? 2 : 1;
+  // TQ_OV > 0 overrides the query-tile sharing factor (e.g. 3 or 4 query tiles sharing one row's K/V on D=64).
+  static constexpr int TQ = TQ_OV > 0 ? TQ_OV : (QQ ? (R == 3 ? 3 : 2) : 1);
+  static constexpr int RR = R / TQ;
   static constexpr int STG = (RB ? 0 : TQ * BIAS_B) + RR * KV_ROW;
   static constexpr int Q_B = Q8 ? (BQ * D) : KV_B;
   static constexpr int G_B = (GATED && K8 && Q8) ? (BQ * D) : KV_B;
   static constexpr int QSTR = (GATED || !K8) ? (Q_B + G_B) : Q_B;
   static constexpr int QGB = R * QSTR;
-  static constexpr int QSLOTS = (RB && !K8) ? 1 : 2;
+  static constexpr int QSLOTS = ((RB || TQ >= 3) && !K8) ? 1 : 2;
   static constexpr int O_ONES = NST * STG;
   static constexpr int O_QGS = O_ONES + 2048;
   static constexpr int O_YS = O_QGS + QSLOTS * QGB;
@@ -206,10 +207,10 @@ __global__ void flClkReadK(unsigned long long* out) { for (int i = 0; i < 8; ++i
 __device__ unsigned long long KB_CNT[4];
 __global__ void kbCntReadK(unsigned long long* out) { for (int i = 0; i < 4; ++i) { out[i] = KB_CNT[i]; KB_CNT[i] = 0; } }
 #endif
-template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8>
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0>
 __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
-  using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT>;
+  using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, TQ_OV>;
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
   constexpr int RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -287,7 +288,12 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       const long long it = (long long)blockIdx.x + (long long)kk * (long long)gridDim.x;
       if (it >= p.items) return false;
       qt = (int)(it % QT); const int rest = (int)(it / QT);
-      row0 = (rest % RG) * RR; h = rest / RG; cmb = h * QT + qt;
+      if constexpr (ROW_HEADS) {
+        row0 = (rest / p.heads) * RR; h = rest % p.heads;
+      } else {
+        row0 = (rest % RG) * RR; h = rest / RG;
+      }
+      cmb = h * QT + qt;
       return true;
     }
   };
@@ -904,12 +910,18 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 continue;
               }
             }
-            // n > 512 (or AF3_FL_RB=0): 2 rows x 2 qt, 4 stages (tightened K8 slot + 0 dead gate regs)
+            // n > 512 (or AF3_FL_RB=0): 2 rows x 2 qt, 4 stages, ROW_HEADS=true + shortTail (bit-exact)
             p.items = qtp * rg2 * heads;
             using LS = RBLay<4, 4, 32, true, true, true, false>;
-            static LF_TLS bool attrQ8S = false;
-            if (!attrQ8S) { CK(cudaFuncSetAttribute((flash90K<4, 4, OT, 1, 32, true, true, true, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LS::BYTES)); attrQ8S = true; }
-            flash90K<4, 4, OT, 1, 32, true, true, true, false, false><<<(unsigned)std::min(p.items, sms), LS::THREADS, LS::BYTES, STREAM>>>(p);
+            auto launchS = [&](auto shortKeys) {
+              constexpr bool tail = decltype(shortKeys)::value;
+              auto kernel = flash90K<4, 4, OT, 1, 32, true, true, true, false, false, false, tail, 8, true>;
+              static LF_TLS bool ready = false;
+              if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LS::BYTES)); ready = true; }
+              kernel<<<(unsigned)std::min(p.items, sms), LS::THREADS, LS::BYTES, STREAM>>>(p);
+            };
+            if (shortTail(sms) && n >= 128 && (n - 1) % BK < 16) launchS(std::true_type{});
+            else launchS(std::false_type{});
             continue;
           }
           // K8 with f16 queries (AF2, or AF3_Q8=0): RB 4-stage to 512 tokens at even query-tile counts, else 2 rows x 2 qt 4-stage
@@ -980,9 +992,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         }
         p.items = qtp * rg2 * heads;
         using LGS = RBLay<4, 4, 32, true, true, true, false, true>;
-        static LF_TLS bool attrGS = false;
-        if (!attrGS) { CK(cudaFuncSetAttribute((flash90K<4, 4, OT, 1, 32, true, true, true, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LGS::BYTES)); attrGS = true; }
-        flash90K<4, 4, OT, 1, 32, true, true, true, false, false, true><<<(unsigned)std::min(p.items, sms), LGS::THREADS, LGS::BYTES, STREAM>>>(p);
+        auto launchGS = [&](auto shortKeys) {
+          constexpr bool tail = decltype(shortKeys)::value;
+          auto kernel = flash90K<4, 4, OT, 1, 32, true, true, true, false, false, true, tail, 8, true>;
+          static LF_TLS bool ready = false;
+          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LGS::BYTES)); ready = true; }
+          kernel<<<(unsigned)std::min(p.items, sms), LGS::THREADS, LGS::BYTES, STREAM>>>(p);
+        };
+        if (shortTail(sms) && n >= 128 && (n - 1) % BK < 16) launchGS(std::true_type{});
+        else launchGS(std::false_type{});
         continue;
       }
       // Gated f16 D=32 models (OpenDDE / Mol-1 / etc., both half and bf16 out): resident bias to 512 tokens at EVEN query-tile counts (GH200 f2d33b1)
@@ -996,6 +1014,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     }
     if constexpr (D == 64 && R == 2 && NST == 3 && MB == 1) {
       static const bool rb = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
+      static const bool group64 = !(getenv("AF3_FL_GROUP64") && !atoi(getenv("AF3_FL_GROUP64")));
       const int qt1 = (n + BQ - 1) / BQ, rg2 = (int)((r + 1) / 2);
       if (!p.noGate && GATE_OUT.k8 && GATE_OUT.q8) {
         if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: gated D=64 e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
@@ -1004,6 +1023,37 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         const std::array<uint64_t, 2> strides8 = { (uint64_t)8 * W, (uint64_t)n * 8 * W };
         p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
         p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+        const bool useShort = shortTail(sms) && n >= 128 && (n - 1) % BK < 16;
+        // Share K8+V16 across 3 query tiles (qt=5,6,8,9,12,...) or 2 rows x 2 query tiles (qt=4,7,10,13,17,...) with ROW_HEADS=true.
+        if (sms >= 114 && group64 && qt1 >= 4) {
+          const bool use3Q = (qt1 % 3 == 0) || (qt1 == 5) || (qt1 == 8);
+          if (use3Q) {
+            p.items = ((qt1 + 2) / 3) * (int)r * heads;
+            using L3 = RBLay<3, 4, 64, true, true, true, false, true, 8, 3>;
+            static_assert(L3::BYTES <= 232448, "flash90 D=64 FP8 3Q smem");
+            auto launch = [&](auto shortKeys) {
+              constexpr bool tail = decltype(shortKeys)::value;
+              auto kernel = flash90K<3, 4, OT, 1, 64, true, true, true, false, false, true, tail, 8, true, 3>;
+              static LF_TLS bool ready = false;
+              if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L3::BYTES)); ready = true; }
+              kernel<<<(unsigned)std::min(p.items, sms), L3::THREADS, L3::BYTES, STREAM>>>(p);
+            };
+            if (useShort) launch(std::true_type{}); else launch(std::false_type{});
+          } else {
+            p.items = ((qt1 + 1) / 2) * rg2 * heads;
+            using L2 = RBLay<4, 3, 64, true, true, true, false, true, 8, 2>;
+            static_assert(L2::BYTES <= 232448, "flash90 D=64 FP8 2x2 smem");
+            auto launch = [&](auto shortKeys) {
+              constexpr bool tail = decltype(shortKeys)::value;
+              auto kernel = flash90K<4, 3, OT, 1, 64, true, true, true, false, false, true, tail, 8, true, 2>;
+              static LF_TLS bool ready = false;
+              if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L2::BYTES)); ready = true; }
+              kernel<<<(unsigned)std::min(p.items, sms), L2::THREADS, L2::BYTES, STREAM>>>(p);
+            };
+            if (useShort) launch(std::true_type{}); else launch(std::false_type{});
+          }
+          continue;
+        }
         if (rb && n <= 512) {
           const int g1 = std::min(heads * rg2, sms / qt1);
           if (g1 >= heads && heads * rg2 >= g1) {
@@ -1015,8 +1065,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L64R::BYTES)); ready = true; }
               kernel<<<(unsigned)(g1 * qt1), L64R::THREADS, L64R::BYTES, STREAM>>>(p);
             };
-            if (shortTail(sms) && n >= 128 && (n - 1) % BK < 16) launch(std::true_type{});
-            else launch(std::false_type{});
+            if (useShort) launch(std::true_type{}); else launch(std::false_type{});
             continue;
           }
         }
@@ -1024,6 +1073,35 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         static LF_TLS bool attr64S = false;
         if (!attr64S) { CK(cudaFuncSetAttribute((flash90K<2, 4, OT, 1, 64, true, false, true, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L64S::BYTES)); attr64S = true; }
         flash90K<2, 4, OT, 1, 64, true, false, true, false, false, true><<<(unsigned)std::min(p.items, sms), L64S::THREADS, L64S::BYTES, STREAM>>>(p);
+        continue;
+      }
+      // D=64 FP16 (--no-fp8 Chai-1, H100A f074383): share K/V across 3 query tiles when qt >= 6 (else 2R) with ROW_HEADS=true.
+      if (sms >= 114 && group64 && n >= 193) {
+        const bool shortKeys = (n - 1) % BK < 16;
+        const bool triple = qt1 >= 6 && (qt1 % 3 != 1 || qt1 >= 12);
+        if (triple) {
+          p.items = ((qt1 + 2) / 3) * (int)r * heads;
+          using L3F = RBLay<3, 3, 64, false, true, false, false, false, 8, 3>;
+          static_assert(L3F::BYTES <= 232448, "flash90 D=64 FP16 3Q smem");
+          auto launch = [&](auto shortTailTag) {
+            constexpr bool tail = decltype(shortTailTag)::value;
+            auto kernel = flash90K<3, 3, OT, 1, 64, false, true, false, false, false, false, tail, 8, true, 3>;
+            static LF_TLS bool ready = false;
+            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L3F::BYTES)); ready = true; }
+            kernel<<<(unsigned)std::min(p.items, sms), L3F::THREADS, L3F::BYTES, STREAM>>>(p);
+          };
+          if (shortKeys) launch(std::true_type{}); else launch(std::false_type{});
+        } else {
+          using L2F = RBLay<2, 3, 64, false, false, false, false, false, 8>;
+          auto launch = [&](auto shortTailTag) {
+            constexpr bool tail = decltype(shortTailTag)::value;
+            auto kernel = flash90K<2, 3, OT, 1, 64, false, false, false, false, false, false, tail, 8, true>;
+            static LF_TLS bool ready = false;
+            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L2F::BYTES)); ready = true; }
+            kernel<<<(unsigned)std::min(p.items, sms), L2F::THREADS, L2F::BYTES, STREAM>>>(p);
+          };
+          if (shortKeys) launch(std::true_type{}); else launch(std::false_type{});
+        }
         continue;
       }
     }
@@ -1153,13 +1231,43 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
       using LGS = RBLay<4, 4, 32, true, true, true, false, true>;
       auto launchS = [&](auto shortKeys) {
         constexpr bool tail = decltype(shortKeys)::value;
-        auto kernel = flash90K<4, 4, uint8_t, 1, 32, true, true, true, false, false, true, tail>;
+        auto kernel = flash90K<4, 4, uint8_t, 1, 32, true, true, true, false, false, true, tail, 8, true>;
         static LF_TLS bool ready = false;
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LGS::BYTES)); ready = true; }
         kernel<<<(unsigned)std::min(p.items, sms), LGS::THREADS, LGS::BYTES, STREAM>>>(p);
       };
       if (useShort) launchS(std::true_type{}); else launchS(std::false_type{});
     } else {
+      static const bool group64 = !(getenv("AF3_FL_GROUP64") && !atoi(getenv("AF3_FL_GROUP64")));
+      if (sms >= 114 && group64 && qt1 >= 4) {
+        const bool use3Q = (qt1 % 3 == 0) || (qt1 == 5) || (qt1 == 8);
+        if (use3Q) {
+          p.items = ((qt1 + 2) / 3) * (int)r * heads;
+          using L3 = RBLay<3, 4, 64, true, true, true, false, true, 8, 3>;
+          static_assert(L3::BYTES <= 232448, "flash90 D=64 FP8 3Q smem");
+          auto launch = [&](auto shortKeys) {
+            constexpr bool tail = decltype(shortKeys)::value;
+            auto kernel = flash90K<3, 4, uint8_t, 1, 64, true, true, true, false, false, true, tail, 8, true, 3>;
+            static LF_TLS bool ready = false;
+            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L3::BYTES)); ready = true; }
+            kernel<<<(unsigned)std::min(p.items, sms), L3::THREADS, L3::BYTES, STREAM>>>(p);
+          };
+          if (useShort) launch(std::true_type{}); else launch(std::false_type{});
+        } else {
+          p.items = ((qt1 + 1) / 2) * rg2 * heads;
+          using L2 = RBLay<4, 3, 64, true, true, true, false, true, 8, 2>;
+          static_assert(L2::BYTES <= 232448, "flash90 D=64 FP8 2x2 smem");
+          auto launch = [&](auto shortKeys) {
+            constexpr bool tail = decltype(shortKeys)::value;
+            auto kernel = flash90K<4, 3, uint8_t, 1, 64, true, true, true, false, false, true, tail, 8, true, 2>;
+            static LF_TLS bool ready = false;
+            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L2::BYTES)); ready = true; }
+            kernel<<<(unsigned)std::min(p.items, sms), L2::THREADS, L2::BYTES, STREAM>>>(p);
+          };
+          if (useShort) launch(std::true_type{}); else launch(std::false_type{});
+        }
+        continue;
+      }
       if (rb && n <= 512) {
         const int g1 = std::min(heads * rg2, sms / qt1);
         if (g1 >= heads && heads * rg2 >= g1) {

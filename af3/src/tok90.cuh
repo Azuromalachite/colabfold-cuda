@@ -48,7 +48,7 @@ FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
 #endif
 
 // (E8: the output e4m3 at p.e8 - a template parameter: tested at run time it cost every launch)
-template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false>
+template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, bool SHORT_K = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant__ Params p) {
 #if LF_FL90
   constexpr bool SINGLE = MB >= 3;
@@ -153,7 +153,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         ldsm4x(r4, bS + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
         S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
       }
-      if (t == tiles - 1) {                 // keys past n: -inf
+      if (!SHORT_K && t == tiles - 1) {                 // keys past n: -inf
 #pragma unroll
         for (int nb = 0; nb < 8; ++nb) {
           const int jg = t * BK + nb * 8 + tig * 2;
@@ -223,6 +223,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       l1 += (fb0.x + fb0.y) + (fb1.x + fb1.y);
     };
 
+    const int fullTiles = SHORT_K ? (tiles - 1) : tiles;
     if constexpr (R == 1 || QKV || PIPE) {
       // Pipelined PV(t) + QK(t+1): overlaps tile t+1's bias ldmatrix + Q K^T with tile t's P V (zero C751x, zero spills)
       int sCur = u % NST;
@@ -232,9 +233,9 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       loadAndQK(Scur, stCur, 0);
       wgWait0();
       softmaxAndScale(Scur, 0);
-      for (int t = 0; t < tiles; ++t, ++u) {
+      for (int t = 0; t < fullTiles; ++t, ++u) {
         issuePVAndSumL(Scur, stCur);
-        if (t + 1 < tiles) {
+        if (t + 1 < fullTiles) {
           const int sNxt = (u + 1) % NST;
           barWait(full + sNxt, ((u + 1) / NST) & 1);
           const uint32_t stNxt = su(smem) + sNxt * L::STAGE;
@@ -255,7 +256,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         }
       }
     } else {
-      for (int t = 0; t < tiles; ++t, ++u) {
+      for (int t = 0; t < fullTiles; ++t, ++u) {
         const int s = u % NST;
         barWait(full + s, (u / NST) & 1);
         const uint32_t st = su(smem) + s * L::STAGE;
@@ -268,6 +269,52 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         fenceF(o0); fenceF(o1);
         if (lane == 0) barArrive(empty + s);
       }
+    }
+    if constexpr (SHORT_K) {
+      const int t = tiles - 1, s = u % NST;
+      barWait(full + s, (u / NST) & 1);
+      const uint32_t st = su(smem) + s * L::STAGE;
+      const uint32_t bS = st + wg * BIAS_B, kS = st + R * BIAS_B, vS = kS + KV_B;
+      uint32_t St[4];
+      ldsm4x(St, bS + brow * 128 + (((bkb ^ (brow & 7))) << 4));
+#pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        const int jg = t * BK + nb * 8 + tig * 2;
+        if (jg >= n) { St[2 * nb] = (St[2 * nb] & 0xFFFF0000u) | 0xFC00u; St[2 * nb + 1] = (St[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
+        if (jg + 1 >= n) { St[2 * nb] = (St[2 * nb] & 0xFFFFu) | 0xFC000000u; St[2 * nb + 1] = (St[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+      }
+      fenceR(St); wgFence();
+      mmaSTail(St, qa[0], desc64(kS)); mmaSTail(St, qa[1], desc64(kS + 32)); mmaSTail(St, qa[2], desc32(kS + PL32));
+      wgCommit(); wgWait0(); fenceR(St);
+      __half2 x0 = __hmax2(asH2(St[0]), asH2(St[2])), x1 = __hmax2(asH2(St[1]), asH2(St[3]));
+      float t0 = fmaxf(__low2float(x0), __high2float(x0)), t1 = fmaxf(__low2float(x1), __high2float(x1));
+      const bool fullStep = __any_sync(~0u, t0 > mx0 + 8.f || t1 > mx1 + 8.f);
+      __half2 hn0 = __float2half2_rn(mx0), hn1 = __float2half2_rn(mx1);
+      if (fullStep) {
+        t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
+        t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
+        const float n0 = __half2float(__float2half(fmaxf(mx0, t0))), n1 = __half2float(__float2half(fmaxf(mx1, t1)));
+        const float c0 = exp2f(mx0 - n0), c1 = exp2f(mx1 - n1);
+        mx0 = n0; mx1 = n1;
+#pragma unroll
+        for (int et = 0; et < 4; ++et) { o0[4 * et] *= c0; o0[4 * et + 1] *= c0; o0[4 * et + 2] *= c1; o0[4 * et + 3] *= c1; }
+#pragma unroll
+        for (int et = 0; et < 2; ++et) { o1[4 * et] *= c0; o1[4 * et + 1] *= c0; o1[4 * et + 2] *= c1; o1[4 * et + 3] *= c1; }
+        l0 *= c0; l1 *= c1;
+        hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
+      }
+      St[0] = ex2h2(asU32(__hsub2(asH2(St[0]), hn0))); St[1] = ex2h2(asU32(__hsub2(asH2(St[1]), hn1)));
+      St[2] = ex2h2(asU32(__hsub2(asH2(St[2]), hn0))); St[3] = ex2h2(asU32(__hsub2(asH2(St[3]), hn1)));
+      fenceR(St); fenceF(o0); fenceF(o1); wgFence();
+      mmaO(o0, St, desc64(vS));
+      mmaO16(o1, St, desc32(vS + PL32));
+      wgCommit();
+      float2 fa = __half22float2(__hadd2(asH2(St[0]), asH2(St[2])));
+      float2 fb = __half22float2(__hadd2(asH2(St[1]), asH2(St[3])));
+      l0 += fa.x + fa.y; l1 += fb.x + fb.y;
+      wgWait0(); fenceF(o0); fenceF(o1);
+      if (lane == 0) barArrive(empty + s);
+      ++u;
     }
     if constexpr (SINGLE) loadGate();
     l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
@@ -334,35 +381,30 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; TOK90_RAN = true;
   const int QT = (n + BQ - 1) / BQ;
   p.items = (int)((size_t)((QT + R - 1) / R) * heads * rows);
-  if (SINGLE && p.e8 > 0.f) {            // (the single-item form writing e4m3: the kernel's E8 epilogue, the grid an item a block)
-    static LF_TLS bool attrS8 = false;
-    if (!attrS8) { CK(cudaFuncSetAttribute((tok90K<R, NST, MB, true, QKV>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attrS8 = true; }
-    tok90K<R, NST, MB, true, QKV><<<(unsigned)p.items, L::THREADS, L::BYTES, STREAM>>>(p);
-    return;
-  }
+  const bool useShort = shortTail(sms) && n >= 128 && (n - 1) % BK < 16;
+  auto launch = [&](auto e8Tag, auto pipeTag, unsigned grid) {
+    constexpr bool E8 = decltype(e8Tag)::value, PIPE = decltype(pipeTag)::value;
+    auto go = [&](auto skTag) {
+      constexpr bool SK = decltype(skTag)::value;
+      auto kernel = tok90K<R, NST, MB, E8, QKV, PIPE, SK>;
+      static LF_TLS bool ready = false;
+      if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
+      kernel<<<grid, L::THREADS, L::BYTES, STREAM>>>(p);
+    };
+    if (useShort) go(std::true_type{}); else go(std::false_type{});
+  };
+  if (SINGLE && p.e8 > 0.f) { launch(std::true_type{}, std::false_type{}, (unsigned)p.items); return; }
   if (!SINGLE && p.e8 > 0.f) {
     if constexpr (R == 2 && !QKV) {
-      if (sms == 114 && rows == 5 && n >= 321 && n <= 800) {
-        static LF_TLS bool attr8 = false;
-        if (!attr8) { CK(cudaFuncSetAttribute((tok90K<R, NST, MB, true, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attr8 = true; }
-        tok90K<R, NST, MB, true, false, true><<<(unsigned)std::min(p.items, sms * MB), L::THREADS, L::BYTES, STREAM>>>(p);
-        return;
-      }
+      if (sms == 114 && rows == 5 && n >= 321 && n <= 800) { launch(std::true_type{}, std::true_type{}, (unsigned)std::min(p.items, sms * MB)); return; }
     }
-    static LF_TLS bool attr8 = false;
-    if (!attr8) { CK(cudaFuncSetAttribute((tok90K<R, NST, MB, true, QKV>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attr8 = true; }
-    tok90K<R, NST, MB, true, QKV><<<(unsigned)std::min(p.items, sms * MB), L::THREADS, L::BYTES, STREAM>>>(p);
+    launch(std::true_type{}, std::false_type{}, (unsigned)std::min(p.items, sms * MB));
     return;
   }
   if constexpr (R == 2 && !QKV) {
-    if (sms == 114 && rows == 5 && heads == 16 && n >= 385 && n <= 800) {
-      static LF_TLS bool attr16 = false;
-      if (!attr16) { CK(cudaFuncSetAttribute((tok90K<R, NST, MB, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attr16 = true; }
-      tok90K<R, NST, MB, false, false, true><<<(unsigned)std::min(p.items, sms * MB), L::THREADS, L::BYTES, STREAM>>>(p);
-      return;
-    }
+    if (sms == 114 && rows == 5 && heads == 16 && n >= 385 && n <= 800) { launch(std::false_type{}, std::true_type{}, (unsigned)std::min(p.items, sms * MB)); return; }
   }
-  tok90K<R, NST, MB, false, QKV><<<(unsigned)(SINGLE ? p.items : std::min(p.items, sms * MB)), L::THREADS, L::BYTES, STREAM>>>(p);
+  launch(std::false_type{}, std::false_type{}, (unsigned)(SINGLE ? p.items : std::min(p.items, sms * MB)));
 }
 // the shipped forms, by test_tok90 on a GH200 (us a call over 24 back to back, against flashGridHalf's 64-key form; one sample):
 // one query tile a block and two blocks an SM - 256 tokens 6.0 / 9.1, 384 7.5 / 11.7, 512 8.8 / 13.9, 768 13.8 / 23.8,
@@ -372,13 +414,9 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
 template <bool QKV = false>
 inline void run(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  // Five samples at 16 heads give 80 items per query tile. Four blocks
-  // per SM cover five tiles in one wave. At nine tiles a third
-  // K/V stage pays for the repeated reads.
-  // (TOK90_MB4: 0 off, 1 the f16-output form, 2 the e4m3-output form too; by default where measured - 114 SMs, f16 output)
-  // (132 SMs, both outputs - byte-identical: five samples of 261 tokens, AlphaFold 3's diffusion 339.3 -> 331.1 ms with the
-  // e4m3 output and 387.1 -> 379.4 with f16; the e4m3 single-item launch is this branch's, dev/af3.md)
-  static const int mb4 = getenv("TOK90_MB4") ? atoi(getenv("TOK90_MB4")) : (sms == 114 ? 1 : sms == 132 ? 2 : 0);
+  // H100A e5ff1fe + GH200 cb21237: 5 samples x 16 heads -> 4 blocks/SM at 193..384, 3 blocks/SM at 513..576.
+  // TOK90_MB4: 0 off, 1 f16-output only, 2 both f16 and e4m3 outputs (default 2 on >=114 SMs).
+  static const int mb4 = getenv("TOK90_MB4") ? atoi(getenv("TOK90_MB4")) : (sms >= 114 ? 2 : 0);
   if (mb4 && rows == 5 && heads == 16 && (TOK90_E8 == 0.f || mb4 == 2)) {
     if (n >= 193 && n <= 384) return runR<1, 2, 4, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     if (n >= 513 && n <= 576) return runR<1, 3, 3, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);

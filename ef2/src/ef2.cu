@@ -466,8 +466,13 @@ static int foldInput(const Opts& o, bool warm) {
   std::vector<std::vector<float>> moreCoords;                      // (samples 1 ..: the same trunk, the sampler's seed + (k << 32))
   if (NSAMP == 1) coords = sample(dn, sampler, seed, &stepsRun);
   else {
-    std::vector<uint64_t> seeds; for (int k = 0; k < NSAMP; ++k) seeds.push_back(seed + ((uint64_t)k << 32));
-    moreCoords = sampleMany(dn, sampler, seeds, &stepsRun);
+    // EF2_SAMPLE_BATCH (default 1): the H100 agent's batched denoiser over the samples; 0: this branch's parallel lanes
+    static const bool batch = !(getenv("EF2_SAMPLE_BATCH") && !atoi(getenv("EF2_SAMPLE_BATCH")));
+    if (batch) moreCoords = sampleBatch(dn, sampler, seed, NSAMP, &stepsRun);
+    else {
+      std::vector<uint64_t> seeds; for (int k = 0; k < NSAMP; ++k) seeds.push_back(seed + ((uint64_t)k << 32));
+      moreCoords = sampleMany(dn, sampler, seeds, &stepsRun);
+    }
     coords = moreCoords[0]; moreCoords.erase(moreCoords.begin());
   }
   if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(25); }
@@ -508,22 +513,37 @@ static int foldInput(const Opts& o, bool warm) {
     if (NSAMP > 1) { std::vector<int> asym(T); CK(cudaMemcpy(asym.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost)); for (int t = 1; t < T; ++t) chainsR |= asym[t] != asym[0]; }
     auto rank = [&](const Confidence& c) { return chainsR ? 0.8 * c.iptm + 0.2 * c.ptm : c.ptm; };
     std::vector<Confidence> moreConf;
-    // (the head builds its own pair over the kept bf16 trunk pair IN PLACE: a second call found it gone - NaN. So a copy of
-    // it, put back before every call after the first)
-    __nv_bfloat16* z16Copy = nullptr; const size_t z16Bytes = (size_t)T * T * C * sizeof(__nv_bfloat16);
-    if (NSAMP > 1 && z16Kept) { CK(cudaMalloc(&z16Copy, z16Bytes)); CK(cudaMemcpyAsync(z16Copy, z16Kept, z16Bytes, cudaMemcpyDeviceToDevice, STREAM)); }
-    if (NSAMP > 1 && EF2_Z16 && !z16Kept) { fprintf(stderr, "--samples: the trunk pair is parked off the device on this card - one sample only there for now\n"); lfExit(1); }
-    for (int k = 1; k < NSAMP; ++k) {
-      CK(cudaMemcpy(xd, moreCoords[k - 1].data(), (size_t)A * 12, cudaMemcpyHostToDevice));
-      if (z16Copy && k > 1) CK(cudaMemcpyAsync(z16Kept, z16Copy, z16Bytes, cudaMemcpyDeviceToDevice, STREAM));
-      if (k > 1) tri90::invalidateZeroPlane();       // (the 8-bit planes' padding is zeroed once a job, keyed on the buffer: a head call leaves it dirty)
-      moreConf.push_back(confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, false, z16Kept));
+    bool batchedConf = false;
+    if (NSAMP > 1 && !EF2_Z16 && z) {
+      std::vector<const float*> allCoords;
+      allCoords.reserve(NSAMP);
+      allCoords.push_back(coords.data());
+      for (int k = 1; k < NSAMP; ++k) allCoords.push_back(moreCoords[k - 1].data());
+      auto allConf = confidenceHeadBatch(T, A, z, sInputs, Si, allCoords);
+      if ((int)allConf.size() == NSAMP) {
+        conf = std::move(allConf[0]);
+        moreConf.assign(std::make_move_iterator(allConf.begin() + 1), std::make_move_iterator(allConf.end()));
+        batchedConf = true;
+      }
     }
-    if (NSAMP > 1) CK(cudaMemcpy(xd, coords.data(), (size_t)A * 12, cudaMemcpyHostToDevice));
-    if (NSAMP > 1) tri90::invalidateZeroPlane();
-    if (z16Copy) { CK(cudaMemcpyAsync(z16Kept, z16Copy, z16Bytes, cudaMemcpyDeviceToDevice, STREAM)); CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(z16Copy)); }
-    if (EF2_Z16) releaseScratch();              // (the head reads the parked bf16 pair itself: zTrunk null)
-    conf = confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept);   // (z is read by nothing after)
+    if (!batchedConf) {
+      // (the head builds its own pair over the kept bf16 trunk pair IN PLACE: a second call found it gone - NaN. So a copy of
+      // it, put back before every call after the first)
+      __nv_bfloat16* z16Copy = nullptr; const size_t z16Bytes = (size_t)T * T * C * sizeof(__nv_bfloat16);
+      if (NSAMP > 1 && z16Kept) { CK(cudaMalloc(&z16Copy, z16Bytes)); CK(cudaMemcpyAsync(z16Copy, z16Kept, z16Bytes, cudaMemcpyDeviceToDevice, STREAM)); }
+      if (NSAMP > 1 && EF2_Z16 && !z16Kept) { fprintf(stderr, "--samples: the trunk pair is parked off the device on this card - one sample only there for now\n"); lfExit(1); }
+      for (int k = 1; k < NSAMP; ++k) {
+        CK(cudaMemcpy(xd, moreCoords[k - 1].data(), (size_t)A * 12, cudaMemcpyHostToDevice));
+        if (z16Copy && k > 1) CK(cudaMemcpyAsync(z16Kept, z16Copy, z16Bytes, cudaMemcpyDeviceToDevice, STREAM));
+        tri90::invalidateZeroPlane();       // (refresh 8-bit planes' padding before every sample, including warm 2nd jobs)
+        moreConf.push_back(confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, false, z16Kept));
+      }
+      if (NSAMP > 1) CK(cudaMemcpy(xd, coords.data(), (size_t)A * 12, cudaMemcpyHostToDevice));
+      tri90::invalidateZeroPlane();
+      if (z16Copy) { CK(cudaMemcpyAsync(z16Kept, z16Copy, z16Bytes, cudaMemcpyDeviceToDevice, STREAM)); CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(z16Copy)); }
+      if (EF2_Z16) releaseScratch();              // (the head reads the parked bf16 pair itself: zTrunk null)
+      conf = confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept);   // (z is read by nothing after)
+    }
     if (NSAMP > 1) {
       int best = 0; double bestScore = rank(conf);
       say("  sample 0: mean pLDDT %.2f  pTM %.4f  ipTM %.4f  ranking %.4f\n", 100 * conf.meanPlddt, conf.ptm, conf.iptm, rank(conf));

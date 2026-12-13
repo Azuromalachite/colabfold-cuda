@@ -10,7 +10,9 @@
 // The draws are this port's own (a seeded mt19937), so a fold is a different sample from the
 // reference's; the denoiser is held to the reference's own recorded inputs instead.
 #pragma once
+#include <atomic>
 #include <random>
+#include <thread>
 #include "diffusion.cuh"
 
 // geometric, exponential, churn: the discretisation options af3/src/sampler.cuh's DiffusionOptions has (after
@@ -63,6 +65,36 @@ __global__ void __launch_bounds__(256) samplerPreK(float* __restrict__ x, const 
                                                     StepFrame f, int A) {
   __shared__ double red[8][4];
   __shared__ double cen[3];
+  const int tx = threadIdx.x, warp = tx >> 5, lane = tx & 31;
+  double tot = 0, c0 = 0, c1 = 0, c2 = 0;
+  for (int a = tx; a < A; a += 256) { const double m = mask[a]; tot += m; c0 += m * x[a * 3]; c1 += m * x[a * 3 + 1]; c2 += m * x[a * 3 + 2]; }
+  for (int o = 16; o; o >>= 1) {
+    tot += __shfl_xor_sync(~0u, tot, o); c0 += __shfl_xor_sync(~0u, c0, o); c1 += __shfl_xor_sync(~0u, c1, o); c2 += __shfl_xor_sync(~0u, c2, o);
+  }
+  if (lane == 0) { red[warp][0] = tot; red[warp][1] = c0; red[warp][2] = c1; red[warp][3] = c2; }
+  __syncthreads();
+  if (tx == 0) {
+    double t = 0, s0 = 0, s1 = 0, s2 = 0;
+    for (int k = 0; k < 8; ++k) { t += red[k][0]; s0 += red[k][1]; s1 += red[k][2]; s2 += red[k][3]; }
+    if (t < 1.0) t = 1.0;
+    cen[0] = s0 / t; cen[1] = s1 / t; cen[2] = s2 / t;
+  }
+  __syncthreads();
+  const double c[3] = {cen[0], cen[1], cen[2]};
+  for (int a = tx; a < A; a += 256) {
+    const double p0 = x[a * 3] - c[0], p1 = x[a * 3 + 1] - c[1], p2 = x[a * 3 + 2] - c[2];
+#pragma unroll
+    for (int k = 0; k < 3; ++k) x[a * 3 + k] = (float)(p0 * f.R[k] + p1 * f.R[3 + k] + p2 * f.R[6 + k] + f.sh[k]) + noise[a * 3 + k];
+  }
+}
+__global__ void __launch_bounds__(256) samplerPreBatchK(float* __restrict__ xAll, const float* __restrict__ mask,
+                                                        const float* __restrict__ noiseAll, const StepFrame* __restrict__ frames, int A) {
+  __shared__ double red[8][4];
+  __shared__ double cen[3];
+  const int s = (int)blockIdx.x;
+  float* x = xAll + (size_t)s * A * 3;
+  const float* noise = noiseAll + (size_t)s * A * 3;
+  const StepFrame f = frames[s];
   const int tx = threadIdx.x, warp = tx >> 5, lane = tx & 31;
   double tot = 0, c0 = 0, c1 = 0, c2 = 0;
   for (int a = tx; a < A; a += 256) { const double m = mask[a]; tot += m; c0 += m * x[a * 3]; c1 += m * x[a * 3 + 1]; c2 += m * x[a * 3 + 2]; }
@@ -339,6 +371,109 @@ inline std::vector<std::vector<float>> sampleMany(const Denoiser& d, const Sampl
   if (graph) CK(cudaGraphExecDestroy(graph));
   if (stepsRun) *stepsRun = steps;
   return x;
+}
+
+// Batched S-sample EDM sampler: runs conditioning ONCE per step (identical noise level t across samples),
+// batches all S samples through atom encoder/decoder (S*A) and token transformer (S*T, S rows in tok90),
+// and captures one CUDA graph for the whole S-sample denoiser. Sample k uses seed + (k << 32) with its own
+// RNG + normal_distribution so every sample draws the exact same noise stream as sequential sample().
+inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const SamplerSettings& s, uint64_t seed, int S, int* stepsRun = nullptr) {
+  static const bool batchOn = !(getenv("EF2_BATCH_SAMP") && !atoi(getenv("EF2_BATCH_SAMP")));
+  const int A = d.A;
+  std::vector<double> sched = noiseSchedule(s, d.sigma);
+  const int steps = (int)sched.size() - 1;
+  // Estimate extra device scratch needed for S samples vs 1 (~48 * S * A * 4 + 32 * S * T * 4 bytes)
+  const size_t estBytes = (size_t)S * ((size_t)A * 192 + (size_t)d.T * 64 * 1024);
+  if (!batchOn || S <= 1 || !FAST || !d.flashBias || FRAME_HOOK || EF2_SPLIT || steps <= 0 || !roomFor(estBytes)) {
+    std::vector<std::vector<float>> out;
+    out.reserve(S);
+    for (int k = 0; k < S; ++k) out.push_back(sample(d, s, seed + ((uint64_t)k << 32), k == 0 ? stepsRun : nullptr));
+    return out;
+  }
+  static float* pinned = nullptr; static size_t pinnedN = 0;
+  static StepFrame* pinnedFr = nullptr; static size_t pinnedFrN = 0;
+  const size_t need = (size_t)(steps + 1) * S * A * 3;  // slot 0..steps-1 = step noise; slot steps = initial x
+  if (need > pinnedN) { if (pinned) CK(cudaFreeHost(pinned)); CK(cudaMallocHost(&pinned, need * 4)); pinnedN = need; }
+  const size_t needFr = (size_t)steps * S;
+  if (needFr > pinnedFrN) { if (pinnedFr) CK(cudaFreeHost(pinnedFr)); CK(cudaMallocHost(&pinnedFr, needFr * sizeof(StepFrame))); pinnedFrN = needFr; }
+
+  // Parallel per-sample RNG workers produce each step's frame + noise ahead of the GPU queue
+  std::vector<std::atomic<int>> ready(S);
+  for (int k = 0; k < S; ++k) ready[k].store(0, std::memory_order_relaxed);
+  std::vector<std::thread> workers;
+  workers.reserve(S);
+  float* initX = pinned + (size_t)steps * S * A * 3;
+  for (int k = 0; k < S; ++k) {
+    workers.emplace_back([&, k] {
+      std::mt19937_64 rng(seed + ((uint64_t)k << 32));
+      std::normal_distribution<double> N(0, 1);
+      float* x0 = initX + (size_t)k * A * 3;
+      for (int a = 0; a < A * 3; ++a) x0[a] = (float)(sched[0] * N(rng));
+      ready[k].store(1, std::memory_order_release);
+      for (int i = 0; i < steps; ++i) {
+        double sig = sched[i], nxt = sched[i + 1], gam = s.churn && nxt > s.gammaMin ? s.gamma0 : 0;
+        double q[4]; for (auto& v : q) v = N(rng);
+        double qn = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+        double qr = q[0] / qn, qi = q[1] / qn, qj = q[2] / qn, qk = q[3] / qn;
+        StepFrame& fr = pinnedFr[(size_t)i * S + k];
+        fr.R[0] = 1 - 2 * (qj * qj + qk * qk); fr.R[1] = 2 * (qi * qj - qk * qr); fr.R[2] = 2 * (qi * qk + qj * qr);
+        fr.R[3] = 2 * (qi * qj + qk * qr);     fr.R[4] = 1 - 2 * (qi * qi + qk * qk); fr.R[5] = 2 * (qj * qk - qi * qr);
+        fr.R[6] = 2 * (qi * qk - qj * qr);     fr.R[7] = 2 * (qj * qk + qi * qr);     fr.R[8] = 1 - 2 * (qi * qi + qj * qj);
+        fr.sh[0] = N(rng); fr.sh[1] = N(rng); fr.sh[2] = N(rng);
+        double t = sig * (1 + gam);
+        double eps = s.noiseScale * sqrt(std::max(t * t - sig * sig, 0.0));
+        float* ns = pinned + ((size_t)i * S + k) * A * 3;
+        for (int a = 0; a < A * 3; ++a) ns[a] = (float)(eps * N(rng));
+        ready[k].store(i + 2, std::memory_order_release);
+      }
+    });
+  }
+  auto waitReady = [&](int target) {
+    for (int k = 0; k < S; ++k)
+      while (ready[k].load(std::memory_order_acquire) < target) std::this_thread::yield();
+  };
+
+  float* dx = scratch<float>("samp.dx", (size_t)S * A * 3);
+  float* dd = scratch<float>("samp.dd", (size_t)S * A * 3);
+  float* dn = scratch<float>("samp.noise", (size_t)S * A * 3);
+  StepFrame* dfr = scratch<StepFrame>("samp.frames", (size_t)S);
+  waitReady(1);
+  CK(cudaMemcpyAsync(dx, initX, (size_t)S * A * 12, cudaMemcpyHostToDevice, STREAM));
+  cudaGraphExec_t graph = nullptr;
+  for (int i = 0; i < steps; ++i) {
+    double sigma = sched[i], next = sched[i + 1], gamma = s.churn && next > s.gammaMin ? s.gamma0 : 0;
+    waitReady(i + 2);
+    CK(cudaMemcpyAsync(dn, pinned + (size_t)i * S * A * 3, (size_t)S * A * 12, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(dfr, pinnedFr + (size_t)i * S, (size_t)S * sizeof(StepFrame), cudaMemcpyHostToDevice, STREAM));
+    samplerPreBatchK<<<(unsigned)S, 256, 0, STREAM>>>(dx, d.atoms.ctx.mask, dn, dfr, A);
+    double t = sigma * (1 + gamma);
+    setLevel(d, (float)t);
+    if (i == 0) denoiseAtLevel(d, dx, dd, false, S);
+    else {
+      if (!graph) {
+        cudaGraph_t g;
+        CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+        denoiseAtLevel(d, dx, dd, false, S);
+        CK(cudaStreamEndCapture(STREAM, &g));
+        CK(cudaGraphInstantiate(&graph, g, 0));
+        CK(cudaGraphDestroy(g));
+      }
+      CK(cudaGraphLaunch(graph, STREAM));
+    }
+    rigidAlignPolarK<float, float><<<(unsigned)S, 256, 0, STREAM>>>(dx, dd, d.atoms.ctx.mask, A);
+    double f = s.exponential ? pow(next / t, s.stepScale) - 1 : s.stepScale * (next - t) / t;
+    samplerEulerK<<<(unsigned)(((size_t)S * A * 3 + 255) / 256), 256, 0, STREAM>>>(dx, dd, f, S * A * 3);
+  }
+  for (auto& th : workers) th.join();
+  std::vector<float> flat((size_t)S * A * 3);
+  CK(cudaMemcpyAsync(flat.data(), dx, (size_t)S * A * 12, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  if (graph) CK(cudaGraphExecDestroy(graph));
+  if (stepsRun) *stepsRun = steps;
+  std::vector<std::vector<float>> out(S);
+  for (int k = 0; k < S; ++k)
+    out[k].assign(flat.begin() + (size_t)k * A * 3, flat.begin() + (size_t)(k + 1) * A * 3);
+  return out;
 }
 
 // the page's records (pdb.template, from export_input.mjs) with these coordinates

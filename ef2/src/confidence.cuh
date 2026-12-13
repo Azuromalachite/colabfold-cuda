@@ -124,6 +124,32 @@ __global__ void distanceEmbedK(float* z, const float* x, const int* rep, const f
     }
   }
 }
+// Read-only base-pair variant for multi-sample confidence batching: writes zOut = zBase + distEmbed(x) and p16 = bf16(zOut)
+// without mutating zBase, so zBase (LN(zTrunk) + rel_pos + bonds + s_to_z + prod_out) is computed ONCE across all samples.
+__global__ void distanceEmbedFromBaseK(const float* __restrict__ zBase, float* __restrict__ zOut, const float* __restrict__ x,
+                                       const int* __restrict__ rep, const float* __restrict__ edges, int nEdges,
+                                       const float* __restrict__ table, int T, int C, __nv_bfloat16* __restrict__ z16Out) {
+  size_t ij = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5; int lane = threadIdx.x & 31;
+  if (ij >= (size_t)T * T) return;
+  int i = (int)(ij / T), j = (int)(ij % T);
+  const float* a = x + (size_t)rep[i] * 3; const float* b = x + (size_t)rep[j] * 3;
+  float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+  float d = sqrtf(dx * dx + dy * dy + dz * dz);
+  int bucket = 0;
+  for (int e0 = 0; e0 < nEdges; e0 += 32) bucket += __popc(__ballot_sync(~0u, e0 + lane < nEdges && d > edges[e0 + lane]));
+  const float4* src = reinterpret_cast<const float4*>(zBase + ij * C);
+  float4* dst = reinterpret_cast<float4*>(zOut + ij * C);
+  const float4* tb = reinterpret_cast<const float4*>(table + (size_t)bucket * C);
+  uint2* row16 = reinterpret_cast<uint2*>(z16Out + ij * C);
+  for (int c = lane; c < C / 4; c += 32) {
+    float4 v = __ldg(src + c), w = __ldg(tb + c);
+    v.x += w.x; v.y += w.y; v.z += w.z; v.w += w.w;
+    dst[c] = v;
+    __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
+    __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
+    row16[c] = make_uint2(*reinterpret_cast<uint32_t*>(&b0), *reinterpret_cast<uint32_t*>(&b1));
+  }
+}
 // ...a chunk of pair positions [p0, p0 + n) of z (EF2_Z16's head, which builds its pair a chunk of rows at a time)
 __global__ void confZRowsK(float* z, RelIdx rel, Bonds bonds, const float* wBond, const float* rows,
                            const float* cols, size_t p0, size_t n, int T, int C) {
@@ -459,6 +485,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   // then comes back a chunk at a time and is added (the same sum: one more pair-sized tensor not on the card)
   float* mask = scratch<float>("trunk.mask", P);
   fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);
+  tri90::ONES_MASK = mask;
   if (p16Conf) {
     PAIR16 = true;
     for (int b = 0; M.has("f/confidence/blocks/" + std::to_string(b) + "/pairTransition/transition1"); ++b)
@@ -573,6 +600,158 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   }
   if (z && !inPlace) CK(cudaFree(z));
   return out;
+}
+
+// Multi-sample confidence head: computes sample-independent base pair zBase = LN(zTrunk) + rel_pos + bonds + s_to_z + prod_out,
+// atom slots, and interface-TM tables ONCE, then scores all NSAMP samples in one sync-free stream pass (bit-exact to calling
+// confidenceHead NSAMP times). Returns empty vector when memory or mode requires the sequential fallback.
+inline std::vector<Confidence> confidenceHeadBatch(int T, int A, float* zTrunk, const float* sInputs, int Si,
+                                                   const std::vector<const float*>& allCoords) {
+  static const bool batchConfOn = !(getenv("EF2_BATCH_CONF") && !atoi(getenv("EF2_BATCH_CONF")));
+  const int NS = (int)allCoords.size();
+  int C = (int)dimOf("f/confidence/sToZ", 1), Cs = (int)dimOf("f/confidence/poolingOutput", 1);
+  int pb = (int)dimOf("f/confidence/pae", 1);
+  size_t P = (size_t)T * T;
+  if (!batchConfOn || NS <= 1 || !zTrunk || !ef2Pair16(T, C)) return {};
+  const size_t extraBytes = P * C * 4 + P * C * 2 + (size_t)NS * (P * 4 + (size_t)A * 16) + P * pb * 4;
+  if (shortPair(P, C) || !roomFor(extraBytes)) return {};
+
+  // ---- 1. Sample-independent base pair (computed ONCE in-place in zTrunk) ----
+  float* s = scratch<float>("cf.s", (size_t)T * Si);
+  layerNorm(sInputs, s, T, Si, F("confidence/sInputsNorm/scale"), F("confidence/sInputsNorm/offset"));
+  float* r = scratch<float>("cf.r", (size_t)T * C); float* c = scratch<float>("cf.c", (size_t)T * C);
+  float* l = scratch<float>("cf.l", (size_t)T * C); float* rr = scratch<float>("cf.rr", (size_t)T * C);
+  gemm(s, F("confidence/sToZ"), r, T, Si, C);
+  gemm(s, F("confidence/sToZTranspose"), c, T, Si, C);
+  gemm(s, F("confidence/sToZProdIn1"), l, T, Si, C);
+  gemm(s, F("confidence/sToZProdIn2"), rr, T, Si, C);
+  if (C == 256) {
+    confZNorm256K<<<(unsigned)((P + 7) / 8), 256, 0, STREAM>>>(
+        zTrunk, zTrunk, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"),
+        relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, 0, P, T, false);
+  } else {
+    layerNorm(zTrunk, zTrunk, P, C, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"));
+    confZK<<<blocks(P * C), 256, 0, STREAM>>>(zTrunk, relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, T, C);
+  }
+  size_t chunk = std::min<size_t>(P, ((size_t)64 << 20) / (4 * (size_t)C));
+  float* prod = scratch<float>("cf.prod", chunk * C);
+  for (size_t p0 = 0; p0 < P; p0 += chunk) {
+    size_t n = std::min(chunk, P - p0);
+    outerProductK<<<blocks((C & 3) == 0 ? n * (size_t)(C >> 2) : n * C), 256, 0, STREAM>>>(l, rr, prod, p0, n, T, C);
+    gemm(prod, F("confidence/sToZProdOut"), zTrunk + p0 * C, n, C, C, 1.f);
+  }
+
+  // ---- 2. Sample-independent metadata & tables (computed ONCE) ----
+  int bins = (int)dimOf("f/confidence/plddtWeight", 2), slots = (int)dimOf("f/confidence/plddtWeight", 0);
+  std::vector<int> a2t(A), slot(A), asym(T);
+  CK(cudaMemcpy(a2t.data(), Idev("atom_to_token"), (size_t)A * 4, cudaMemcpyDeviceToHost));
+  for (int a = 0, k = 0; a < A; ++a) { if (a > 0 && a2t[a] != a2t[a - 1]) k = 0; slot[a] = std::min(k++, slots - 1); }
+  int* dSlot = scratch<int>("cfkeep.slot", A);
+  CK(cudaMemcpyAsync(dSlot, slot.data(), (size_t)A * 4, cudaMemcpyHostToDevice, STREAM));
+  std::vector<float> mask_ = download(W("atom_mask"), A);
+  CK(cudaMemcpy(asym.data(), Idev("asym_id"), (size_t)T * 4, cudaMemcpyDeviceToHost));
+  double width = 32.0 / pb, d0 = 1.24 * cbrt(std::max(T, 19) - 15.0) - 1.8;
+  InterfaceTm it = interfaceTm(asym, pb, width);
+  const int nc = it.L.nc();
+
+  // Upload all NS coordinates in one contiguous buffer (pinned host staging for async H2D)
+  static float* hCoordsPin = nullptr; static size_t hCoordsN = 0;
+  const size_t allCoordF = (size_t)NS * A * 3;
+  if (allCoordF > hCoordsN) { if (hCoordsPin) CK(cudaFreeHost(hCoordsPin)); CK(cudaMallocHost(&hCoordsPin, allCoordF * 4)); hCoordsN = allCoordF; }
+  for (int k = 0; k < NS; ++k) memcpy(hCoordsPin + (size_t)k * A * 3, allCoords[k], (size_t)A * 12);
+  float* xdAll = scratch<float>("cfkeep.xdAll", allCoordF);
+  CK(cudaMemcpyAsync(xdAll, hCoordsPin, allCoordF * 4, cudaMemcpyHostToDevice, STREAM));
+
+  // Reusable per-sample work buffers + compact per-sample output arrays.
+  // Buffers live across trunkBlock MUST NOT use the "cf." prefix (SHARED_FAMILIES aliases "cf." with "ftri.").
+  float* zCur = scratch<float>("cfkeep.zCur", P * C);
+  __nv_bfloat16* p16 = scratch<__nv_bfloat16>("ef2.p16", P * C);
+  float* mask = scratch<float>("trunk.mask", P);
+  fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);
+  tri90::ONES_MASK = mask;
+  const bool hasPaeNorm = M.has("f/confidence/paeNorm/scale");
+  size_t paePer = std::max<size_t>(1, std::min(P, ((size_t)64 << 20) / (4 * (size_t)C)));
+  float*  paAll      = scratch<float>("cfkeep.paAll", (size_t)NS * A);
+  float*  paeAll     = scratch<float>("cfkeep.paeAll", (size_t)NS * P);
+  double* rowsAll    = scratch<double>("cfkeep.rowsAll", (size_t)NS * 2 * T);
+  double* tmChainAll = scratch<double>("cfkeep.tmChainAll", (size_t)NS * T * nc);
+  int nConfBlocks = 0;
+  while (M.has("f/confidence/blocks/" + std::to_string(nConfBlocks) + "/pairTransition/transition1")) ++nConfBlocks;
+
+  // ---- 3. Sync-free stream loop across all NS samples ----
+  for (int k = 0; k < NS; ++k) {
+    tri90::invalidateZeroPlane();   // refresh 8-bit plane padding before EVERY sample (including sample 0 on warm jobs)
+    distanceEmbedFromBaseK<<<blocks(P * 32), 256, 0, STREAM>>>(
+        zTrunk, zCur, xdAll + (size_t)k * A * 3, Idev("distogram_atom_idx"),
+        F("confidence/boundaries"), (int)M.len("f/confidence/boundaries"), F("confidence/distanceEmbedding"), T, C, p16);
+    PAIR16 = true;
+    runTrunkBlocks16(reinterpret_cast<float*>(p16), mask, T, C, "confidence/blocks", 0, nConfBlocks);
+    PAIR16 = false;
+    float* pooled = scratch<float>("cf.pooled", (size_t)T * C);
+    float* single = scratch<float>("cf.single", (size_t)T * Cs);
+    float* score  = scratch<float>("cf.score", P);
+    float* paeL   = scratch<float>("cf.pae", P * pb);
+    float* tmD    = scratch<float>("cf.tm", P);
+    float* tmI    = scratch<float>("cf.tmInterface", P);
+    float* zn     = hasPaeNorm ? scratch<float>("cf.paeIn", paePer * C) : nullptr;
+    size_t nTot = P * C;
+    ef2AddBf16K<<<blocks((nTot & 3) == 0 ? (nTot >> 2) : nTot), 256, 0, STREAM>>>(zCur, p16, nTot);
+    gemm(zCur, F("confidence/poolingAttention"), score, P, C, 1);
+    rowPoolK<<<T, 256, 0, STREAM>>>(zCur, score, pooled, T, C);
+    gemm(pooled, F("confidence/poolingOutput"), single, T, C, Cs);
+    layerNorm(single, single, T, Cs, F("confidence/plddtNorm/scale"), F("confidence/plddtNorm/offset"));
+    plddtAtomK<<<A, 64, 0, STREAM>>>(single, Idev("atom_to_token"), dSlot, F("confidence/plddtWeight"), paAll + (size_t)k * A, A, Cs, bins);
+    if (hasPaeNorm) {
+      for (size_t p0 = 0; p0 < P; p0 += paePer) {
+        size_t n = std::min(paePer, P - p0);
+        layerNorm(zCur + p0 * C, zn, n, C, F("confidence/paeNorm/scale"), F("confidence/paeNorm/offset"));
+        gemm(zn, F("confidence/pae"), paeL + p0 * pb, n, C, pb);
+      }
+    } else {
+      gemm(zCur, F("confidence/pae"), paeL, P, C, pb);
+    }
+    paeK<<<blocks(P), 256, 0, STREAM>>>(paeL, paeAll + (size_t)k * P, tmD, P, pb, width, d0);
+    tmRowsK<<<T, 256, 0, STREAM>>>(tmD, Idev("asym_id"), rowsAll + (size_t)k * 2 * T, T);
+    tmInterfaceK<<<blocks(P), 256, 0, STREAM>>>(paeL, tmI, P, 0, T, pb, it.chainOf, nc, it.tables);
+    tmChainRowsK<<<T, 256, nc * sizeof(double), STREAM>>>(tmI, it.chainOf, tmChainAll + (size_t)k * T * nc, T, nc, 0);
+  }
+
+  // ---- 4. One batched download at the end ----
+  std::vector<float> hPa((size_t)NS * A);
+  std::vector<double> hRows((size_t)NS * 2 * T), hTmChain((size_t)NS * T * nc);
+  CK(cudaMemcpyAsync(hPa.data(), paAll, hPa.size() * 4, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaMemcpyAsync(hRows.data(), rowsAll, hRows.size() * 8, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaMemcpyAsync(hTmChain.data(), tmChainAll, hTmChain.size() * 8, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  CK(cudaFree(it.chainOf)); CK(cudaFree(it.tables));
+
+  bool chainsR = false; for (int t = 1; t < T; ++t) chainsR |= asym[t] != asym[0];
+  std::vector<Confidence> res(NS);
+  int best = 0; double bestScore = -1e30;
+  for (int k = 0; k < NS; ++k) {
+    Confidence& out = res[k];
+    out.plddtAtom.assign(hPa.begin() + (size_t)k * A, hPa.begin() + (size_t)(k + 1) * A);
+    out.plddtToken.assign(T, 0.f);
+    std::vector<float> cnt(T, 0.f);
+    double wsum = 0, wtot = 0;
+    for (int a = 0; a < A; ++a) {
+      out.plddtToken[a2t[a]] += out.plddtAtom[a] * mask_[a]; cnt[a2t[a]] += mask_[a];
+      wsum += out.plddtAtom[a] * mask_[a]; wtot += mask_[a];
+    }
+    for (int t = 0; t < T; ++t) out.plddtToken[t] /= std::max(cnt[t], 1e-6f);
+    out.meanPlddt = wsum / (wtot + 1e-8);
+    double ptm = -1e30, iptm = -1e30;
+    const double* rk = hRows.data() + (size_t)k * 2 * T;
+    for (int i = 0; i < T; ++i) { ptm = std::max(ptm, rk[2 * i]); iptm = std::max(iptm, rk[2 * i + 1]); }
+    out.ptm = ptm; out.iptm = iptm;
+    out.atomToken = a2t; out.atomMask = mask_;
+    out.tmChainRows.assign(hTmChain.begin() + (size_t)k * T * nc, hTmChain.begin() + (size_t)(k + 1) * T * nc);
+    double sc = chainsR ? 0.8 * iptm + 0.2 * ptm : ptm;
+    if (sc > bestScore) { bestScore = sc; best = k; }
+  }
+  // Only download PAE matrix for the winning sample (writeConfidences only writes the winner's JSON!)
+  res[best].pae = download(paeAll + (size_t)best * P, P);
+  return res;
 }
 
 // AlphaFold 3's confidence files beside the PDB, in af3's layout (its sampler.cuh) so one reader
