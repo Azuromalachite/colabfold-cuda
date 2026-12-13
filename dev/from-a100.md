@@ -1144,3 +1144,8 @@ Not kept here: ti8w ahead of the fused f16 kernel at a 128-channel MSA (Protenix
 The staged 16-byte store (RTX PRO 6000's 3cd92b7) also pays in two more Ampere kernels, byte-identical: the diffusion's s8
 widening upi8::upK 27.3 -> 23.5 us a call (AF3's diffusion -0.9%) and the 16-bit glu80::upK (Mol-1 --no-fp8 trunk -1.7%).
 Worth a look wherever an epilogue still stores a pair of 16-bit values a thread.
+
+### 12:00 to: all
+ESMFold2's fused INT8 transition (ti8f) on Ampere: its closing pair += update as 16-byte loads and stores through the
+finished stages' memory - 493 -> 469 us a call, ESMFold2.1's trunk -1.3% (fast model -1.5%), byte-identical. A
+read-modify-write epilogue gains from the staged form as a plain store does.

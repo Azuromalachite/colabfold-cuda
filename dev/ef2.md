@@ -1220,3 +1220,19 @@ its alignments, 21 passes - trunk 16,274 / 16,410 -> 16,281 / 16,329 ms (level i
 PDBs byte-identical. So the change is -0.9% at 261, -0.5% at 522 and nothing at 783: what it removes (a 1.2 MB-a-pass
 upload and a pair rebuild) grows as L and L^2 where the trunk grows as L^3. Per kernel it touches none of the four pair
 kernels (1.0-2.2x of their bounds, table above); the encoder's first pass went 18.6 -> 16.9 ms at 261.
+
+### The fused transition's pair update read, added and written 16 bytes a lane (A100, 2026-12-13): trunk -1.3%, byte-identical
+
+`ti8f::transitionI8K` ended with each thread reading, adding to and writing two bf16 of the pair at a time: rows x C / 2
+four-byte loads and as many stores a call (8.7 M of each at 261 residues). The update's f16 accumulators now go through a
+warp's 16 x 256 tile in the finished stages' memory (one barrier; no more shared memory: three blocks an SM as before), and
+a lane reads 16 bytes of the pair, adds its eight values and stores 16 - the staged store that paid in `ti8w` today (the
+RTX PRO 6000 agent's 3cd92b7), on a read-modify-write. The same values.
+- the kernel: 493 -> 469 us a call at 261 residues (579 -> 550 ms over 1,174 calls). Bounds: arithmetic 237 us (2.1x ->
+  2.0x), staged bytes 491 us at ~2.3 TB/s - it is now under that empirical figure, which is therefore not a bound but a
+  rate this kernel's loads had been running at; the arithmetic is the bound that stands.
+- ESMFold2.1, 5CAJ with its alignment, 21 passes: trunk 1,976 / 1,981 -> 1,952 / 1,956 ms (-1.3%); the homotrimer (783)
+  16,290 -> 16,105 (-1.1%). The fast model 786.8 / 786.6 -> 774.8 / 774.2 (-1.5%). Protenix-2 (the same kernel on its
+  256-channel pair) trunk 2,379 / 2,385 -> 2,371 / 2,376 (-0.3%).
+- PDBs byte-identical old against new at a fixed seed on all four. ef2 and af3 gates pass, nothing re-recorded; sm_75 /
+  sm_89 builds clean.

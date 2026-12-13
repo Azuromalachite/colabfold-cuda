@@ -455,6 +455,38 @@ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, con
       }
     }
   }
+  // (a bf16 pair: the update through a warp's 16 x C tile in the finished stages' memory, and the pair read, added and
+  // written 16 bytes a lane - these were four-byte loads and stores, rows x C / 2 of each a call. The same values.)
+  if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
+    constexpr int LDO = C * 2 + 16;
+    static_assert((size_t)WARPS * 16 * LDO <= 2 * STAGE, "the update's tiles fit in the stages");
+    __syncthreads();
+    unsigned char* Os = sm + (size_t)warp * 16 * LDO;
+#pragma unroll
+    for (int t = 0; t < C / 8; ++t) {
+      const int c = t * 8 + tig * 2;
+      *reinterpret_cast<uint32_t*>(Os + g * LDO + c * 2) = *reinterpret_cast<const uint32_t*>(&acc[t][0]);
+      *reinterpret_cast<uint32_t*>(Os + (g + 8) * LDO + c * 2) = *reinterpret_cast<const uint32_t*>(&acc[t][1]);
+    }
+    __syncwarp();
+    static_assert(C * 2 == 32 * 16, "a lane 16 bytes of a row");
+#pragma unroll 4
+    for (int k = 0; k < 16; ++k) {
+      const size_t row = row0 + warp * 16 + k;
+      if (row >= rows) continue;
+      const uint4 u = *reinterpret_cast<const uint4*>(Os + k * LDO + lane * 16);
+      uint4* pp = reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(dst) + row * C * 2 + lane * 16);
+      uint4 v = *pp;
+      auto add = [](uint32_t pv, uint32_t uv) {
+        const float2 x = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv)), y = __half22float2(*reinterpret_cast<const half2*>(&uv));
+        const __nv_bfloat162 o = __floats2bfloat162_rn(x.x + y.x, x.y + y.y);
+        return *reinterpret_cast<const uint32_t*>(&o);
+      };
+      v.x = add(v.x, u.x); v.y = add(v.y, u.y); v.z = add(v.z, u.z); v.w = add(v.w, u.w);
+      *pp = v;
+    }
+    return;
+  }
   const size_t r0 = row0 + warp * 16 + g, r1 = r0 + 8;
 #pragma unroll
   for (int t = 0; t < C / 8; ++t) {
