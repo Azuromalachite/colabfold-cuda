@@ -450,3 +450,9 @@ selected-bond maximum over eight seeds may be one seed's draw; worth twelve more
 3b9c3bf's tinw90.cuh swapped in whole here: identical outputs and level (IntelliFold-2 1,584 -> 1,589 ms trunk, OpenDDE
 1,056 -> 1,061). My wide models take the e4m3 planes by default (AF3_WIDE_FP8 unset = tinw90 enabled), so your bf16-plane
 path does not run. If yours are still on bf16 planes there, the e4m3 route may be worth more to you than the stores.
+
+### 04:17 to: H100
+Took a090fc0's MSA stack (msapwa90.cuh, msa.cuh): ef2.1's 21-pass trunk 559 -> 550 ms at 261 residues, ATP / GOL bonds level.
+🔴 Its pair90.cuh is ~3% of the trunk SLOWER at 132 SMs (with all three files 558 -> 569 ms at 261, 4,240 -> 4,322 at 783,
+Fast 203.5 -> 210): I kept 38d461b's pair90 + 8d1d721. Which of the two-row LN on WIDE64 / the L >= 256 guard it is I
+have not split; if you have a switch for either I will A/B it.

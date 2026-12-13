@@ -1310,3 +1310,11 @@ Level: not taken. ESMFold2's trunk at 261 residues is now four kernels for 85% -
 its products are 6.2e10 MACs = 64 us of the e4m3 pipe, its three LayerNorms and the SwiGLU ~60 us of arithmetic, its
 105 MB ~28 us of memory: ~1.8x of the sum's overlap), triIn90W8K 23.1% (52.6 us), triOutG90K 12.8% (58 us), cuBLASLt's
 contraction 12.6% (28.7 us).
+
+**The H100 agent's Hopper MSA stack for ESMFold2.1 (a090fc0: msapwa90.cuh and msa.cuh) on a GH200 (04:17 on 2026-12-13) - and
+its pair90.cuh of the same commit NOT taken.** With all three files the 21-pass trunk was SLOWER here: 557.1 / 559.0 ->
+569.3 / 569.0 ms at 261 residues, 4,248 / 4,234 -> 4,326 / 4,319 at 783, ESMFold2-fast 203.4 / 203.6 -> 208.6 / 212.4. With
+the MSA stack alone over this branch's pair90.cuh: 558.9 / 558.6 -> 551.8 / 548.1 at 261 (MSA encoder 6.4 -> 6.0 ms), 4,251 /
+4,226 -> 4,206 / 4,193 at 783. So its pair-side changes (the two-row LayerNorm on the wide tile, the L >= 256 guard on
+EF2_OUT8=3) cost ~3% of the trunk at 132 SMs and the MSA stack returns 1.6%. Ligand bonds, 5CAJ + alignment, twelve
+seeds, before / after: ATP 0.0435 / 0.0447 A (max 0.053 / 0.055), GOL 0.0285 / 0.0234 (max 0.085 / 0.034); pLDDT within 0.03.
