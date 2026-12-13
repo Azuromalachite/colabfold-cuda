@@ -1857,3 +1857,18 @@ So not clipping of the rows either. With the planes (x8 .. /128), the transition
 products themselves. The gate stays.
 Also not taken: the e4m3 triangle input's a/b planes in 16-byte stores (staging stride 144): byte-identical, 115.9 ->
 119.3 us a call for ESMFold2 - slower.
+
+## 2026-12-13: Protenix-2 past 300 tokens on the INT8 triangle input, at 44 folds - still not taken
+
+The eight-seed -0.22 at 783 tokens was two seeds; with more (branch as it is / with tri8<256> past 300 tokens):
+| | folds | as it is | INT8 input | main |
+|---|---|---|---|---|
+| 783 tokens, seeds 1-8 | 8 | 88.57 | 88.35 | 88.56 |
+| 783 tokens, seeds 9-24 | 16 | 88.54 | 88.54 | - |
+| 522 tokens | 8 | 90.78 | 90.68 | 90.70 |
+| 522 tokens + ATP (pLDDT) | 12 | 90.29 | 90.09 | - |
+| 522 tokens + ATP, ligand bond deviation | 12 | 0.0330 A | 0.0328 A | - |
+| trunk at 522 tokens | | 1,650 ms | 1,578 ms (-4.3%) | 2,080 |
+Most seeds are level and about one in eight drops 0.6-0.8, so every set comes out 0 to -0.2: -0.11 over the 44 folds.
+Ligand bonds are level. It is within 0.1 of main where main was folded, but it is a consistent small loss against the
+16-bit form for 4% of one model's trunk at length - the same size as the Chai-1 loss I gated. Not taken.
