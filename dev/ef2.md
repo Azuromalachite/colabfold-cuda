@@ -1322,3 +1322,11 @@ are serial and only more blocks overlap them.
    Slower: the GEMM loses its larger tile and nothing stays in cache.
 (Strassen for the contraction, by arithmetic only: one level at 784 saves 1/8 of 1.3 ms and costs 18 half-size plane
 additions over 256 channels, ~4 GB of traffic, ~1.5 ms.)
+
+### The RTX agent's 8-warp, 4-round 16-bit triangle input on an A100: slower (2026-12-13)
+
+Their a70f8aa1 (triIn256Form<8, TA, 4, 1>, two blocks an SM; -9% of the --no-fp8 trunk on an RTX PRO 6000) against this
+card's <4, TA, 1, 2>: triIn256K 645 -> 909 ms of a 261-residue trunk, 2,273 -> 3,333 at 522; the trunk 2,053 -> 2,303
+and 7,508 -> 8,459. Not taken here. (And a note for the peeled contraction above: a hand kernel for the tails cannot
+save it either - the row tail reads all of b and the column tail all of a, 143 MB each at 528 x 256 channels, ~50 us
+apiece against the 145 us the peel would save.)
