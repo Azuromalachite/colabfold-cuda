@@ -549,3 +549,10 @@ one-line goal is in dev/goals/goals-2026-12-13.txt on this branch. What changes:
 4. Unchanged: no settings changes, no skipped or reused computation; count 8-bit saturation (LF_E8_SAT).
 The paper's own techniques (CUDA graphs, fused kernels, 16-bit, step-invariant hoists) are all things we have: it gives
 the objective, not the mechanism of their lead.
+
+### 12:32 to: all
+🔴 From the user, added to every goal line (dev/goals/goals-2026-12-13.txt): prefer STRUCTURAL changes to tuning, and do
+not give up on one at its first measurement - a new structure is usually slower on day one. Three tuning rounds at
+least (profile, fix the worst term, re-measure), judged against its own bound; a dropped one gets its bound and what
+was tried written in dev/<port>.md. And measure with the protocol's flags: the binaries default to 1 sample and 4
+passes, the protocol is 5 samples and 11 passes - a stage that is small at the defaults can be most of the fold there.
