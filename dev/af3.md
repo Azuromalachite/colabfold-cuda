@@ -4082,3 +4082,26 @@ the count of saturated operands is zero at every length and for every model, wit
 (the Hopper/Blackwell e4m3 paths, which do have fixed shifts, are not compiled into an sm_80 build). The int32
 accumulators: at most 512 products of 127^2 (8.3e6) between conversions, far inside int32. --no-fp8 (int8Tensor() false)
 reaches none of these kernels: its profile at 261 and 522 tokens (dev/ef2.md's table run) lists only f16/bf16 kernels.
+
+### 8-bit operands: counted at run time, none saturates (A100, 2026-12-13)
+
+A temporary build (never committed) counted every activation as it is packed to a signed byte and how many fell
+outside +-127.5 before the pack: `s8x4` (ef2/src/i8mma.cuh: the transition, the triangle input and the grid rows), the
+triangle output's normed rows (trouti8.cuh), the MSA pair-weighted average's rows (msapwal.cuh) and the diffusion
+conditioning's s8 rows (diffusion.cuh). Protocol flags, 5 samples:
+
+| fold | values packed | past +-127.5 |
+|---|---:|---:|
+| AlphaFold 3, 261 / 783 tokens | 1.44e10 / 2.89e10 | 0 |
+| Chai-1, 522 | 5.83e11 | 0 |
+| Boltz-2, 522 | 4.21e10 | 0 |
+| Protenix-2, 522 | 5.85e11 | 0 |
+| OpenDDE, 522 | 9.09e11 | 0 |
+| Mol-1, 522 | 5.55e11 | 0 |
+| IntelliFold-2, 522 | 1.15e12 | 0 |
+| RoseTTAFold3, 522 | 2.40e9 | 0 |
+| ESMFold2.1, 261 + MSA / 522 / 783 | 1.09e11 / 3.97e11 / 8.79e11 | 0 |
+| ESMFold2 fast, 522 / 783 | 1.86e11 / 4.12e11 | 0 |
+
+Every operand is scaled by 127 over its own row's (or column's) maximum, so this is what the code promises; the weights'
+bytes are packed once on the host side of the same rule and were not counted.
