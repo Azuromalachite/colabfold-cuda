@@ -194,6 +194,6 @@ template <int C> inline bool fills(size_t rows) {
 }
 // the widths it is taken at: Protenix-2's and Chai-1's 256 and IntelliFold-2's 512 (trunk 1741 -> 1666 ms at 256 tokens,
 // 7169 -> 6797 at 512). Not OpenDDE's 384: three blocks an SM, 0.57 ms against the GEMM's 0.45 - its trunk unmoved.
-inline bool width(int C) { return C == 256 || C == 512; }
-template <class F> inline auto byWidth(int C, F f) { return C == 256 ? f(std::integral_constant<int, 256>{}) : f(std::integral_constant<int, 512>{}); }
+inline bool width(int C) { return C == 256 || C == 384 || C == 512; }
+template <class F> inline auto byWidth(int C, F f) { return C == 256 ? f(std::integral_constant<int, 256>{}) : C == 384 ? f(std::integral_constant<int, 384>{}) : f(std::integral_constant<int, 512>{}); }
 }  // namespace gi8

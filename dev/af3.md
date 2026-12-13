@@ -3615,3 +3615,16 @@ at the s8 rate).
   over the same count of products, 27 us there. Neither beats 23.6: the widening won because it replaced a product AND
   the SwiGLU pass over 8 MB; here there is only the product, and the library's is already at 2.2x of its bound.
 Nothing built in the port.
+
+### gi8 at 384 channels (A100, 2026-12-13): OpenDDE's trunk -5.7% at 261 tokens, -6.8% at 450, -7.7% at 773
+
+`gi8::width` listed 256 and 512 only, so OpenDDE's pair attention ran LN copy (`lnNormHeadsK<384>`, 81 us) -> the
+library's f16 q|k|v|gate product (363 us a call, 8.7% of its fold) while `minBlocks<384>` (three blocks an SM) was
+already written. With 384 listed, `gi8::rowsI8K<384>` is 317 us a call for both.
+| OpenDDE, protocol, ms | 261 + alignment | 450 | 773 |
+|---|---|---|---|
+| trunk, head -> this | 3,056 -> 2,881 | 8,512 -> 7,930 | 28,333 -> 26,159 |
+| fold | 4,756 -> 4,577 (-3.8%) | 11,956 -> 11,355 (-5.0%) | 36,063 -> 33,894 (-6.0%) |
+Eight seeds x five samples, 5CAJ + alignment + ATP, head -> this: pLDDT 94.29 -> 94.29, ATP bond rms 0.0482 -> 0.0484 A
+(max 0.057 both); the same seed 0.007-0.015 A apart in CA on six seeds, 0.28 and 0.56 on two. af3 gate all ok and
+served, nothing re-recorded; sm_75 and sm_89 compile clean.

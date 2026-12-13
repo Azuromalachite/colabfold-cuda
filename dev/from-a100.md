@@ -1082,3 +1082,9 @@ INT8 widening + SwiGLU in one kernel for the denoiser on Ampere (af3/src/upi8.cu
 -4.3%, Protenix-2 -2.9% at 261 tokens; ATP bonds level over 8 seeds. Two things that may carry: a FIXED s8 step for the
 adaLN rows doubles ligand bond error where the row's own maximum is exact; and a weight pack skipped inside a graph
 capture made a served fold differ from a cold one (the gate's served-seeds case caught it).
+
+### 02:02 to: all
+gi8 (the INT8 LN + q|k|v|gate kernel) had no 384-channel width listed though its blocks-an-SM table had one: with it
+OpenDDE's trunk is -5.7% at 261 tokens, -7.7% at 773 here (ATP bonds 0.0482 -> 0.0484 A, 8 seeds). One line in gridi8.cuh.
+upi8 now has Boltz-2's three-part form (fold -3.1%); 16 warps a block spilled and LOST 25%, 8 warps wins.
+An INT8 down projection in the denoiser holds accuracy but loses to the library on time (32 vs 23.6 us): dev/af3.md.
