@@ -54,5 +54,20 @@ template <class T, class Dec> void compare(const char* what, const T* a, const T
   }
   printf("%s: %s  relative rms %.3e  max |d| %.3e  (%zu of %zu identical)\n", what, same == n ? "BYTE-IDENTICAL" : "differs", sr > 0 ? std::sqrt(se / sr) : 0.0, mx, same, n);
 }
+// KB_SECONDS=<s>: after its timings a harness runs the call for that long (dev/kbench-power.sh samples the card's power and
+// clock meanwhile and prints joules a call) - the card is power-capped through a fold, so a form that draws less at the
+// same time is the faster one in the fold
+template <class F> void soak(const char* what, F&& call) {
+  const double secs = getenv("KB_SECONDS") ? atof(getenv("KB_SECONDS")) : 0;
+  if (secs <= 0) return;
+  cudaDeviceSynchronize();
+  const auto t0 = std::chrono::steady_clock::now(); long long n = 0; double el = 0;
+  do {
+    for (int i = 0; i < 200; ++i) call();
+    cudaDeviceSynchronize(); n += 200;
+    el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  } while (el < secs);
+  printf("SOAK %s: %lld calls in %.3f s (%.1f us a call)\n", what, n, el, 1e6 * el / n);
+}
 inline float bf16(uint16_t v) { uint32_t u = (uint32_t)v << 16; float f; memcpy(&f, &u, 4); return f; }
 }  // namespace kb

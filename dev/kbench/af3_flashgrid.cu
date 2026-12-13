@@ -40,5 +40,6 @@ int main() {
   printf("warp-steps (16 queries x a key tile): %llu; every weight flushes to zero (14 bits under the running maximum) in %.1f%%; 8 bits under in %.1f%%\n",
          hc[0], 100.0 * hc[1] / hc[0], 100.0 * hc[2] / hc[0]);
 #endif
+  kb::soak("af3_flashgrid", call);
   return 0;
 }

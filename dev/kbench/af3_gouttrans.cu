@@ -48,5 +48,6 @@ int main() {
                           "residual + LayerNorm of the updated pair", "transition (W1, SwiGLU, W2)", "residual + store"};
   for (int i = 0; i < 6; ++i) printf("  %5.1f%%  %s\n", 100 * hc[i] / tot, names[i]);
 #endif
+  kb::soak("af3_gouttrans", call);
   return 0;
 }

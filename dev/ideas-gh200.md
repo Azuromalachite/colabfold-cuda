@@ -24,13 +24,14 @@ approximation passes `dev/seedspread.py` against main at 261 and 500+ tokens wit
 | 1 | Fuse each pointwise OUTPUT with the next sub-layer's pointwise INPUT (toutg+tin, toutg+gin, goutg+gin, goutTrans+tin): the pair read and written 5 times a block instead of 9, one LayerNorm pass saved at each seam | bytes, launches, LayerNorm work | 5-10% of the trunk, both columns, exact | medium: four fused kernels, shared-memory budget | NEXT |
 | 2 | One persistent kernel for a whole pair block's pointwise work, tiles resident in shared memory between the global steps (contraction, attention) | bytes, launches | beyond #1 only if the global steps can be interleaved per tile - they cannot for the contraction; kept as #1's limit | high | folded into #1 |
 | 3 | The pair transition's products in e4m3 (ESMFold2's plan on the 128-channel kernel) | arithmetic rate | 1.1-2.7% of a fold, default column | accuracy | KEPT 2026-12-13: goutTrans90K E8, 278 -> 221 us a call; Boltz-2 1.58 -> 1.61x, RF3 1.51 -> 1.54x, OB-0 1.49 -> 1.51x (8-bit column); not Helico |
-| 4 | Energy as the metric: joules a call for each kernel (power x time under the cap), and the form that draws less wins even at equal time - e4m3 operands, fewer smem round trips, lower-occupancy kernels | the power cap itself | unknown; a 9% clock deficit is on the table | low to measure | to do: a power column in dev/kbench.h |
+| 4 | Energy as the metric: joules a call for each kernel (power x time under the cap), and the form that draws less wins even at equal time - e4m3 operands, fewer smem round trips, lower-occupancy kernels | the power cap itself | unknown; a 9% clock deficit is on the table | low to measure | TOOL DONE (dev/kbench-power.sh, kb::soak): see the log |
 | 5 | Attention weights in 8 bits with the exponential by table (the softmax arithmetic is 43% of flash90K, which is 21% of a fold) | elementwise work | up to ~5% of a fold, default column | accuracy (weights at 3 bits of mantissa), and the 01:24 note found ten plain operations no faster than the special unit | after #1 |
 | 6 | The pair's residual stream in 8 bits between sub-layers with the 16-bit pair kept only at block ends | bytes (halves the dominant traffic) | 5%+ if it held | very high: every earlier all-8-bit pair form was the least accurate | last |
 | 7 | One kernel for a diffusion step's token transformer at 200-400 tokens (24 blocks, one launch) | launches: the sampler's fixed 0.78 ms a step | ~10% of a fold at 261 tokens, ~1% at 1,044 | high: hand GEMMs lose to the library at size | after #1 |
 | 8 | Skip attention tiles whose every weight is exactly zero after the exponential | elementwise work, exact | - | - | DEAD: 0.7% of warp-steps on real operands (dev/af3.md) |
 | 9 | Values and row sum in one product (an extra "ones" column of V) | tensor instructions | ~1% (the row-sum product is 1.6% of flash90K) | low | H100A has it (731f257, 162802f); to be taken through the H100 branch |
 | 10 | Samples as parallel graph branches (ESMFold2's lanes) for cf-af3's sampler | launches | none: the sampler is already batched and the card is at its cap | - | DEAD (OPUS measured two processes of three samples: slower) |
+| 11 | Sparse tensor-core products (mma.sp / wgmma ... sp): 2x the 16-bit rate for an operand with 2:4 structured sparsity (the user's question, 2026-12-13) | arithmetic rate, the 16-bit column | 2x on a stage's products IF its weights can be 2:4 | our operands are dense; an exact split into two 2:4 halves costs the same instructions; pruning weights to 2:4 drops half of each product's terms - an approximation of the MODEL, against the no-skipping rule unless the user allows it | OPEN: a software test (prune one stage's weights 2:4, no new kernel, seed-spread) would settle it in an hour - waiting for the user's word |
 
 ## Log
 
@@ -49,3 +50,16 @@ approximation passes `dev/seedspread.py` against main at 261 and 500+ tokens wit
   First build: (a), on toutg90K's skeleton with tin90K's product step grafted after the residual, E8 planes as tin90K
   writes them; harness = the two kernels' dumps back to back, byte-compared to toutg90K + tin90K's outputs (the fused
   form must be EXACT against the pair of them). Then (b) for --no-fp8.
+- 2026-12-13 night, #4: `dev/kbench-power.sh <harness>` soaks a harness's call for four seconds while nvidia-smi samples
+  power and clock. goutTrans90K at 522 tokens, sustained: the f16 form 345.6 us a call (with the pair's reset copy) at
+  1,795 MHz and 650 W = 224.6 mJ a call; the e4m3 form 270.6 us at 1,902 MHz = 176.2 mJ (-21.5%). Two lessons: a BURST
+  timing (kb::timeUs, ~0.1 s) runs at a higher clock than a fold does - the f16 form reads 321 us in a burst and 346
+  sustained - so judge forms by the soak; and at the cap, time a call IS joules a call over ~650 W, so the lighter form
+  also lifts the clock for whatever runs beside it.
+  Tried under this lens and closed: sleeping between failed barrier checks (`nanosleep` 200 ns and 1,000 ns in
+  tr90::barWait): 175.0 / 175.6 / 174.4 mJ a call, level - `mbarrier.try_wait` already blocks in hardware, the waits
+  burn nothing worth saving.
+- 2026-12-13 night, #1: read both halves of the first seam. An EXACT fused toutg + tin needs the input kernel's f16
+  weights (128 KB) beside toutg's 192 KB of stages and weights, so it must be rebuilt on ESMFold2's pattern - a producer
+  warpgroup streaming weight slices to two consumer warpgroups in lockstep - not grafted onto toutg90K. That is a new
+  ~600-line kernel a seam; started as its own piece of work, nothing built yet.
