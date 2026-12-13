@@ -716,6 +716,74 @@ __global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, f
   const __nv_fp8_e4m3 v(k < K ? __half2float(w[n * K + k]) * scale : 0.f);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+// Adjacent CTAs process the same token across samples, reusing its conditioning in cache.
+// Each warp covers 256 channels. Each load spans 128 consecutive channels so the FP32
+// residual uses full sectors on both reads and writes.
+template <bool RAW, bool Dual>
+__global__ void __launch_bounds__(96)
+gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, int ldg,
+                      const half* scale, const half* shift, int lds, half* out, int period,
+                      const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2) {
+  constexpr int B = Dual ? 2 : 1;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int c = warp * 256 + lane * 4;
+  const size_t token = blockIdx.y, base = (blockIdx.x * (size_t)period + token) * 768 + c;
+  float4 v[2];
+  uint2 update[B][2], cond[B][3][2];
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    v[h] = *reinterpret_cast<const float4*>(act + base + h * 128);
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      update[b][h] = *reinterpret_cast<const uint2*>((b ? y2 : y) + base + h * 128);
+      const int col = c + h * 128;
+      cond[b][0][h] = *reinterpret_cast<const uint2*>((b ? gate2 : gate) + token * ldg + col);
+      cond[b][1][h] = *reinterpret_cast<const uint2*>((b ? scale2 : scale) + token * lds + col);
+      cond[b][2][h] = *reinterpret_cast<const uint2*>((b ? shift2 : shift) + token * lds + col);
+    }
+  }
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float g = __half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j]);
+        reinterpret_cast<float*>(&v[h])[j] += __half2float(reinterpret_cast<const half*>(&update[b][h])[j]) * sigm(g);
+      }
+    }
+    *reinterpret_cast<float4*>(act + base + h * 128) = v[h];
+  }
+  // Reconstruct the original groups of eight before combining halves (old XOR 16).
+  // Adjacent lanes now hold identical partials, so the remaining XORs stop at 2.
+  auto adjacent = [](float x) { return x + __shfl_xor_sync(~0u, x, 1); };
+  auto sum = [](float4 x) { return x.x + x.y + x.z + x.w; };
+  auto sq = [](float4 x) { return x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w; };
+  float s = adjacent(sum(v[0])) + adjacent(sum(v[1]));
+  float ss = adjacent(sq(v[0])) + adjacent(sq(v[1]));
+  for (int o = 16; o > 1; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
+  __shared__ float2 red[3];
+  if (!lane) red[warp] = make_float2(s, ss);
+  __syncthreads();
+  float mean = (red[0].x + red[1].x + red[2].x) * (1.f / 768.f);
+  float inv = rsqrtf(fmaxf((red[0].y + red[1].y + red[2].y) * (1.f / 768.f) - mean * mean, 0.f) + ADA_EPS);
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+      uint2 packed;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
+        float sc = __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]);
+        float sh = __half2float(reinterpret_cast<const half*>(&cond[b][2][h])[j]);
+        reinterpret_cast<half*>(&packed)[j] = __float2half((RAW ? sc : sigmH(sc)) * norm + sh);
+      }
+      *reinterpret_cast<uint2*>((b ? out2 : out) + base + h * 128) = packed;
+    }
+  }
+}
+
 inline LF_TLS float ADALN_E8B = 0.f;       // (set around a call: the 768-wide f16 form writes `out2` e4m3 at this scale)
 inline LF_TLS float ADALN_E8 = 0.f;        // (set around a call: the 768-wide f16 form writes `out` e4m3 at this scale)
 // (gate, scale and shift shared by the samples: row r reads row r % period)
@@ -732,6 +800,13 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
         if constexpr (std::is_same_v<TO, half> && std::is_same_v<TI, half>) {
           if (ADALN_E8 > 0.f) { gatedAddAdaLnVecK<TO, TI, R, 6, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8); return; }
           if (ADALN_E8B > 0.f && out2) { gatedAddAdaLnVecK<TO, TI, R, 6, false, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B); return; }
+          if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
+              rows == 5 * period && hopperKernels() && tri90::smCount() >= 114) {
+            auto kernel = out2 ? gatedAddAdaLnSamplesK<R, true> : gatedAddAdaLnSamplesK<R, false>;
+            kernel<<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period,
+                                                       scale2, shift2, out2, y2, gate2);
+            return;
+          }
         }
         gatedAddAdaLnVecK<TO, TI, R, 6><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2);
       } else if (C == 384) gatedAddAdaLnVecK<TO, TI, R, 3><<<rows, 96, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 384, period, noRes, scale2, shift2, out2, y2, gate2);

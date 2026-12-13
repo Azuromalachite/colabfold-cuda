@@ -331,6 +331,149 @@ inline void runOpmIn(const __nv_bfloat16* m, const float* gamma, const float* be
   opmIn90Ef2K<<<(unsigned)grid, 256, smem, STREAM>>>(m, gamma, beta, mask, wsw, a8, b8, S, T, opmSc);
 }
 
+// 100% 16-bit (--no-fp8) fused OPM input: bf16 LayerNorm<128> + 128->64 FP16 wgmma + mask -> half a/b [S][T][32]
+__global__ void __launch_bounds__(256, 2)
+opmIn90Ef2F16K(const __nv_bfloat16* __restrict__ m, const float* __restrict__ gamma, const float* __restrict__ beta,
+               const float* __restrict__ mask, const half* __restrict__ Wsw,
+               half* __restrict__ a, half* __restrict__ b, int S, int T) {
+#if LF_EF2_MPWA90
+  // SMEM: sW (16 KB) + 2*sX (32 KB) + 2*sOut (2*64*72*2 = 18,432 B) + sG/sB (1024 B) = 68,608 B (3 CTAs/SM)
+  extern __shared__ __align__(128) uint8_t sm[];
+  uint8_t* sW   = sm;
+  uint8_t* sX   = sW + 16384;
+  half*    sOut = reinterpret_cast<half*>(sX + 32768);
+  float*   sG   = reinterpret_cast<float*>(sOut + 2 * 64 * 72);
+  float*   sB   = sG + 128;
+
+  const int tid = threadIdx.x, wg = tid >> 7, ltid = tid & 127, wiw = ltid >> 5, lane = ltid & 31;
+  const int g = lane >> 2, tig = lane & 3;
+
+  for (int i = tid; i < 16384 / 16; i += 256)
+    reinterpret_cast<uint4*>(sW)[i] = reinterpret_cast<const uint4*>(Wsw)[i];
+  if (tid < 128) { sG[tid] = gamma[tid]; sB[tid] = beta[tid]; }
+  fence_proxy_async();
+  __syncthreads();
+
+  uint8_t* myX = sX + wg * 16384;
+  half*  myOut = sOut + wg * (64 * 72);
+  const uint32_t x0U = smem_u32(myX), x1U = x0U + 8192u;
+  const uint32_t w0U = smem_u32(sW),  w1U = w0U + 8192u;
+
+  const int st = (S + 63) >> 6;
+  const int totalTiles = T * st;
+  const int nWGs = gridDim.x * 2;
+  const int wgId = blockIdx.x * 2 + wg;
+
+  const int lnCol = lane & 15, lnHalf = lane >> 4, kb = lnCol >> 3, qIdx = lnCol & 7;
+  float gm[8], bt[8];
+#pragma unroll
+  for (int e = 0; e < 8; ++e) { gm[e] = sG[8 * lnCol + e]; bt[e] = sB[8 * lnCol + e]; }
+
+  const int r0 = wiw * 16 + g, r1 = r0 + 8;
+  const int rSt = ltid >> 2, qSt = ltid & 3; // 32 rows x 4 granules (8 halves = 16 B)
+
+  for (int tile = wgId; tile < totalTiles; tile += nWGs) {
+    const int t = tile / st, s0 = (tile % st) * 64;
+
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+      const int r = wiw * 16 + it * 2 + lnHalf;
+      const int sAbs = s0 + r;
+      const bool ok = sAbs < S;
+      const uint4 raw = ok ? __ldg(reinterpret_cast<const uint4*>(m + ((size_t)sAbs * T + t) * 128) + lnCol) : make_uint4(0, 0, 0, 0);
+      float v0 = bflo(raw.x), v1 = bfhi(raw.x), v2 = bflo(raw.y), v3 = bfhi(raw.y);
+      float v4 = bflo(raw.z), v5 = bfhi(raw.z), v6 = bflo(raw.w), v7 = bfhi(raw.w);
+      float sum = (v0 + v1) + (v2 + v3) + (v4 + v5) + (v6 + v7);
+#pragma unroll
+      for (int o = 8; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+      const float mean = sum * (1.f / 128.f);
+      float ss = (v0 - mean) * (v0 - mean) + (v1 - mean) * (v1 - mean)
+               + (v2 - mean) * (v2 - mean) + (v3 - mean) * (v3 - mean)
+               + (v4 - mean) * (v4 - mean) + (v5 - mean) * (v5 - mean)
+               + (v6 - mean) * (v6 - mean) + (v7 - mean) * (v7 - mean);
+#pragma unroll
+      for (int o = 8; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+      const float inv = rsqrtf(ss * (1.f / 128.f) + 1e-5f);
+      uint4 h = make_uint4(0, 0, 0, 0);
+      if (ok) {
+        h.x = pack_h2(fmaf((v0 - mean) * inv, gm[0], bt[0]), fmaf((v1 - mean) * inv, gm[1], bt[1]));
+        h.y = pack_h2(fmaf((v2 - mean) * inv, gm[2], bt[2]), fmaf((v3 - mean) * inv, gm[3], bt[3]));
+        h.z = pack_h2(fmaf((v4 - mean) * inv, gm[4], bt[4]), fmaf((v5 - mean) * inv, gm[5], bt[5]));
+        h.w = pack_h2(fmaf((v6 - mean) * inv, gm[6], bt[6]), fmaf((v7 - mean) * inv, gm[7], bt[7]));
+      }
+      *reinterpret_cast<uint4*>(myX + kb * 8192 + sw128(r, qIdx)) = h;
+    }
+    fence_proxy_async();
+    named_bar_sync(1 + wg, 128);
+
+    float acc[32];
+    wgmma_fence();
+    wgmma_ss_n64k16_f16<0>(acc, desc_sw128(x0U),      desc_sw128(w0U));
+    wgmma_ss_n64k16_f16<1>(acc, desc_sw128(x0U + 32), desc_sw128(w0U + 32));
+    wgmma_ss_n64k16_f16<1>(acc, desc_sw128(x0U + 64), desc_sw128(w0U + 64));
+    wgmma_ss_n64k16_f16<1>(acc, desc_sw128(x0U + 96), desc_sw128(w0U + 96));
+    wgmma_ss_n64k16_f16<1>(acc, desc_sw128(x1U),      desc_sw128(w1U));
+    wgmma_ss_n64k16_f16<1>(acc, desc_sw128(x1U + 32), desc_sw128(w1U + 32));
+    wgmma_ss_n64k16_f16<1>(acc, desc_sw128(x1U + 64), desc_sw128(w1U + 64));
+    wgmma_ss_n64k16_f16<1>(acc, desc_sw128(x1U + 96), desc_sw128(w1U + 96));
+    wgmma_commit();
+
+    const bool ok0 = (s0 + r0) < S, ok1 = (s0 + r1) < S;
+    const float m0 = ok0 ? __ldg(mask + (size_t)(s0 + r0) * T + t) : 0.f;
+    const float m1 = ok1 ? __ldg(mask + (size_t)(s0 + r1) * T + t) : 0.f;
+    wgmma_wait0();
+
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int c0 = k * 8 + tig * 2;
+      *reinterpret_cast<uint32_t*>(myOut + r0 * 72 + c0) = pack_h2(__half2float(__float2half(acc[4 * k + 0])) * m0,
+                                                                   __half2float(__float2half(acc[4 * k + 1])) * m0);
+      *reinterpret_cast<uint32_t*>(myOut + r1 * 72 + c0) = pack_h2(__half2float(__float2half(acc[4 * k + 2])) * m1,
+                                                                   __half2float(__float2half(acc[4 * k + 3])) * m1);
+    }
+    named_bar_sync(1 + wg, 128);
+
+#pragma unroll
+    for (int hr = 0; hr < 2; ++hr) {
+      const int r = hr * 32 + rSt;
+      if (s0 + r < S) {
+        const size_t dstOff = ((size_t)(s0 + r) * T + t) * 32 + qSt * 8;
+        *reinterpret_cast<uint4*>(a + dstOff) = *reinterpret_cast<const uint4*>(myOut + r * 72 + qSt * 8);
+        *reinterpret_cast<uint4*>(b + dstOff) = *reinterpret_cast<const uint4*>(myOut + r * 72 + 32 + qSt * 8);
+      }
+    }
+    named_bar_sync(1 + wg, 128);
+  }
+#endif
+}
+
+inline bool opmInEnabled16(int S, int T, int Cm, int Hh, bool m16) {
+  static const bool on = hopperKernels() && !(getenv("EF2_OPMIN90_F16") && !atoi(getenv("EF2_OPMIN90_F16")));
+  return on && m16 && Cm == 128 && Hh == 32 && S >= 32 && T >= 16;
+}
+
+inline void runOpmIn16(const __nv_bfloat16* m, const float* gamma, const float* beta, const float* mask,
+                       const float* Wproj, half* a, half* b, int S, int T) {
+  static std::map<const float*, half*> cache;
+  static const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
+  (void)hook;
+  half*& wsw = cache[Wproj];
+  if (!wsw) {
+    wsw = wpool<half>(128 * 64);
+    packOpmW128x64K<<<1, 64, 0, STREAM>>>(Wproj, wsw);
+  }
+  constexpr int smem = 16384 + 32768 + 2 * 64 * 72 * 2 + 1024;
+  static LF_TLS bool attr = false;
+  if (!attr) {
+    CK(cudaFuncSetAttribute(opmIn90Ef2F16K, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    attr = true;
+  }
+  const int sm = tri90::smCount();
+  const int totalTiles = T * ((S + 63) >> 6);
+  const int grid = std::min((totalTiles + 1) >> 1, sm * 3);
+  opmIn90Ef2F16K<<<(unsigned)grid, 256, smem, STREAM>>>(m, gamma, beta, mask, wsw, a, b, S, T);
+}
+
 // =========================================================================
 // Part 2: Hopper FP8 MSA Pair-Weighted Averaging (Cm=128, heads=8, D=16, bf16 msa)
 // =========================================================================

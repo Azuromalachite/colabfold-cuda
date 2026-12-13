@@ -339,8 +339,10 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
   }
   if constexpr (std::is_same_v<TP, __nv_bfloat16>) {
     if (done) {
-      if (PAIR16) tri90::triOutGated(prod, pair, L, Lp, Tn);
-      else tri90::triOut(prod, t2, pair, L, Lp, Tn);
+      if (PAIR16) {
+        if (!fuseTrans.empty() && tri90::triOutTrans16(prod, pair, L, Lp, Tn, fuseTrans)) return true;
+        tri90::triOutGated(prod, pair, L, Lp, Tn);
+      } else tri90::triOut(prod, t2, pair, L, Lp, Tn);
       return false;
     }
   }

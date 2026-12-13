@@ -2074,7 +2074,9 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // whole; chai-1's 11,431 rows at 839 tokens wanted 9.8 GB for msaatt.vg alone) - decided against the most rows a pass
   // reads (t.Smax), and then the LayerNorm too is taken a block at a time (Mol-1's 16,383 x 1,456 x 192 is 9 GB), except
   // under chai-1's parallel transition, which reads the normalised MSA whole
-  const bool use90 = std::is_same_v<T, half> && mpwa90::enabled(S, n, Cm, heads, d);
+  const bool use90_8  = std::is_same_v<T, half> && mpwa90::enabled(S, n, Cm, heads, d);
+  const bool use90_16 = std::is_same_v<T, half> && !use90_8 && mpwa90::enabled16(S, n, Cm, heads, d);
+  const bool use90    = use90_8 || use90_16;
   const size_t ldwPlan = std::is_same_v<T, float> ? (size_t)n : (size_t)(n + 7) / 8 * 8;
   const size_t wholeBytes = (size_t)t.Smax * ((size_t)4 * n + ldwPlan) * Wd * sizeof(T);
   // (held to the trunk's end, so the weight caches that the later blocks make must fit beside it)
@@ -2082,11 +2084,12 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // Chai-1's parallel branches share the original MSA. When the value
   // projection fits in one chunk, consume it before updating the MSA
   // in place, avoiding the full normalized half copy.
-  const size_t np90 = (size_t)((n + 31) & ~31);
-  const size_t whole90 = (size_t)t.Smax * (np90 + (size_t)2 * n) * Wd;
+  const size_t elem90 = use90_16 ? 2u : 1u;
+  const size_t np90 = use90_16 ? (size_t)((n + 63) & ~63) : (size_t)((n + 31) & ~31);
+  const size_t whole90 = (size_t)t.Smax * (np90 + (size_t)2 * n) * Wd * elem90;
   const bool defer = use90 && !lnGiven && !parallelTransition.empty() && Cm == 64 &&
                      M.flag("trunk.dialect.chaiMsaFeatures") && tri90::smCount() == 114 &&
-                     !blocked && roomFor(whole90 + FOLD_CACHE_BYTES, {"msaatt.v8"});
+                     !blocked && roomFor(whole90 + FOLD_CACHE_BYTES, {use90_16 ? "msaatt.v16" : "msaatt.v8"});
   const bool lnBlocked = (use90 && !lnGiven && parallelTransition.empty())
                          || (blocked && !lnGiven && parallelTransition.empty()
                              && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"}));
@@ -2128,9 +2131,10 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   if (!chaiMask) keyMaskK<<<blocks((size_t)n * 32, 128), 128, 0, STREAM>>>(t.msaMask, const_cast<float*>(keyMask), S, n);
   if constexpr (std::is_same_v<T, half>) {
     if (use90) {
-      const bool blk90 = !defer && (shortPair(pairs, C) || !roomFor(whole90 + FOLD_CACHE_BYTES, {"msaatt.v8"}));
-      int Sc90 = blk90 ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / (np90 * Wd))) : S;
-      mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
+      const bool blk90 = !defer && (shortPair(pairs, C) || !roomFor(whole90 + FOLD_CACHE_BYTES, {use90_16 ? "msaatt.v16" : "msaatt.v8"}));
+      int Sc90 = blk90 ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / (np90 * Wd * elem90))) : S;
+      if (use90_16) mpwa90::runF16(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
+      else          mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
       if (shortPair(pairs, C)) releaseScratch({ "msaatt." });
       return;
     }

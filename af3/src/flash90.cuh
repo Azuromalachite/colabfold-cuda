@@ -687,10 +687,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               if (g1 >= heads && heads * rg4 >= g1) {
                 using LL = RBLay<4, 3, 32, true, false, true, true, false, 13>;
                 static_assert(LL::BYTES <= 232448, "flash90 RB long smem");
-                auto kernel = flash90K<4, 3, OT, 1, 32, true, false, true, true, true, false, false, 13>;
-                static LF_TLS bool ready = false;
-                if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LL::BYTES)); ready = true; }
-                kernel<<<(unsigned)(g1 * qt1), LL::THREADS, LL::BYTES, STREAM>>>(p);
+                auto launch = [&](auto shortKeys) {
+                  constexpr bool tail = decltype(shortKeys)::value;
+                  auto kernel = flash90K<4, 3, OT, 1, 32, true, false, true, true, true, false, tail, 13>;
+                  static LF_TLS bool ready = false;
+                  if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LL::BYTES)); ready = true; }
+                  kernel<<<(unsigned)(g1 * qt1), LL::THREADS, LL::BYTES, STREAM>>>(p);
+                };
+                if (shortTail(sms) && (n - 1) % BK < 16) launch(std::true_type{});
+                else launch(std::false_type{});
                 continue;
               }
             }
@@ -747,6 +752,24 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           }
           if (nc <= sms && rg2 >= 1) {
             residentG(std::true_type{}, (unsigned)std::min((long long)nc * rg2, (long long)sms));
+            continue;
+          }
+        }
+        static const bool rbLongG = !(getenv("AF3_FL_RBL") && !atoi(getenv("AF3_FL_RBL")));
+        if (rb && rbLongG && n > 512 && n <= 13 * BK) {
+          const int g1 = std::min(heads * rg4, sms / qt1);
+          if (g1 >= heads && heads * rg4 >= g1) {
+            using LLG = RBLay<4, 3, 32, true, false, true, true, true, 13>;
+            static_assert(LLG::BYTES <= 232448, "flash90 RB long gated smem");
+            auto launch = [&](auto shortKeys) {
+              constexpr bool tail = decltype(shortKeys)::value;
+              auto kernel = flash90K<4, 3, OT, 1, 32, true, false, true, true, true, true, tail, 13>;
+              static LF_TLS bool ready = false;
+              if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LLG::BYTES)); ready = true; }
+              kernel<<<(unsigned)(g1 * qt1), LLG::THREADS, LLG::BYTES, STREAM>>>(p);
+            };
+            if (shortTail(sms) && (n - 1) % BK < 16) launch(std::true_type{});
+            else launch(std::false_type{});
             continue;
           }
         }
@@ -910,10 +933,14 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
         if (g1 >= heads && heads * rg4 >= g1) {
           using LL = RBLay<4, 3, 32, true, false, true, true, true, 13>;
           static_assert(LL::BYTES <= 232448, "flash90 RB long gated smem");
-          auto kernel = flash90K<4, 3, uint8_t, 1, 32, true, false, true, true, true, true, false, 13>;
-          static LF_TLS bool ready = false;
-          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LL::BYTES)); ready = true; }
-          kernel<<<(unsigned)(g1 * qt1), LL::THREADS, LL::BYTES, STREAM>>>(p);
+          auto launch = [&](auto shortKeys) {
+            constexpr bool tail = decltype(shortKeys)::value;
+            auto kernel = flash90K<4, 3, uint8_t, 1, 32, true, false, true, true, true, true, tail, 13>;
+            static LF_TLS bool ready = false;
+            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LL::BYTES)); ready = true; }
+            kernel<<<(unsigned)(g1 * qt1), LL::THREADS, LL::BYTES, STREAM>>>(p);
+          };
+          if (useShort) launch(std::true_type{}); else launch(std::false_type{});
           continue;
         }
       }

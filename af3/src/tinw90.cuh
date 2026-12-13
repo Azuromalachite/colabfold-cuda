@@ -234,6 +234,175 @@ template <int C> struct LayR {
 static_assert(LayR<512>::SMEM <= 232448 && LayR<384>::SMEM <= 232448, "tinw90R shared memory");
 
 struct PlaneParams : Params { CUtensorMap ma, mb; };
+#if LF_GIN90
+// A projection tile yields 32 channels per plane. The last three
+// tiles instead write the raw gate in contiguous groups of eight.
+__device__ __forceinline__ void store16(const PlaneParams& p, const float (&acc)[64], float m0, float m1,
+                                        int row0, int t, int wg, uint32_t out) {
+  using namespace tr90;
+  constexpr int C = 384;
+  const int wt = threadIdx.x & 127, warp = wt >> 5, lane = wt & 31;
+  if (t < 12) {
+    // Alternate two 8 KiB buffers per warpgroup. Only the issuer
+    // tracks bulk stores. Synchronize before reusing its older slot.
+    const uint32_t base = out + (2 * wg + (t & 1)) * 8192;
+    if (wt == 0) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+    barSync(1 + wg);
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      uint32_t r[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int j = (h / 2) * 8 + (h % 2) * 2 + i / 2;
+        const int u = 4 * j + (i & 1) * 2;
+        const float m = i & 1 ? m1 : m0;
+        r[i] = packB2(acc[u] * sigmH(acc[u+16]) * m,
+                      acc[u+1] * sigmH(acc[u+17]) * m);
+      }
+      // stmatrix.trans sends alternating columns to the two planes.
+      // Each group of eight lanes addresses one 8x8 matrix.
+      const int ch = 8 * h + (lane >> 4) * 4 + ((lane & 7) >> 1);
+      const uint32_t dst = base + (lane & 1) * 4096 + swz(ch, 32 * warp + (lane & 8) * 2);
+      asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                   :: "r"(dst), "r"(r[0]), "r"(r[1]), "r"(r[2]), "r"(r[3]) : "memory");
+    }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    barSync(1 + wg);
+    if (wt == 0) {
+      auto store = [&](const CUtensorMap* map, uint32_t src) {
+        asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, 0}], [%1];\n"
+                     :: "l"(map), "r"(src), "r"((int)row0), "r"(t * 32) : "memory");
+      };
+      store(&p.ma, base); store(&p.mb, base + 4096);
+      asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+    }
+  } else {
+    const int c0 = (t - 12) * 128 + 8 * (lane & 3);
+    const size_t qa = row0 + 16 * warp + (lane >> 2), qb = qa + 8;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      uint4 va, vb;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int u = 16 * j + 4 * i;
+        reinterpret_cast<half2*>(&va)[i] = __floats2half2_rn(acc[u], acc[u+1]);
+        reinterpret_cast<half2*>(&vb)[i] = __floats2half2_rn(acc[u+2], acc[u+3]);
+      }
+      if (qa < (size_t)p.pp) *reinterpret_cast<uint4*>(p.t2 + qa * C + c0 + j * 32) = va;
+      if (qb < (size_t)p.pp) *reinterpret_cast<uint4*>(p.t2 + qb * C + c0 + j * 32) = vb;
+    }
+  }
+}
+#endif
+
+// FP16 at C=384. Each CTA keeps 128 normalized rows in registers
+// for all 15 projections. Stream 16 tiles through two 96 KiB slots.
+// Tile zero is the input, tiles 1..15 are weights. The two consumers
+// store through separate double buffers in the remaining 32 KiB.
+constexpr int SLOT16 = 128 * 384 * 2, SMEM16 = 2 * SLOT16 + 32768 + 128;
+#if LF_GIN90
+template <int... I>
+__device__ __forceinline__ void product16(float (&acc)[64], const uint32_t (&a)[24][4], uint64_t d, std::integer_sequence<int, I...>) {
+  (tr90::mmaRS<(I / 4) * 16384 + (I % 4) * 32>(acc, a[I], (uint32_t)d, (uint32_t)(d >> 32)), ...);
+}
+#endif
+__global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ PlaneParams p) {
+#if LF_GIN90
+  using namespace tr90;
+  constexpr int C = 384;
+  extern __shared__ __align__(1024) uint8_t smem[];
+  uint64_t* full = reinterpret_cast<uint64_t*>(smem + 2 * SLOT16 + 32768);
+  uint64_t* empty = full + 2;
+  const int tid = threadIdx.x, group = __shfl_sync(0xffffffffu, tid >> 7, 0);
+  const int count = (p.rowTiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
+  if (tid == 0) {
+    for (int s = 0; s < 2; ++s) { barInit(full + s, 1); barInit(empty + s, 8); }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  if (group == 0) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n");
+    if (tid == 0) {
+      for (int i = 0; i < count * 16; ++i) {
+        const int s = i & 1, col = i & 15;
+        if (i >= 2) barWait(empty + s, ((i >> 1) - 1) & 1);
+        barExpect(full + s, SLOT16);
+        int row = col ? col - 1 : (int)blockIdx.x + (i >> 4) * (int)gridDim.x;
+#pragma unroll
+        for (int k = 0; k < 6; ++k)
+          tma3(su(smem) + s * SLOT16 + k * 16384, col ? &p.mw : &p.mx, full + s, k * 64, row * 128);
+      }
+    }
+    return;
+  }
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n");
+  const int wg = group - 1, wt = tid & 127, warp = wt >> 5, lane = wt & 31;
+  for (int it = 0; it < count; ++it) {
+    const int row0 = ((int)blockIdx.x + it * (int)gridDim.x) * 128 + wg * 64;
+    auto maskAt = [&](int q) {
+      int i = q / p.np, j = q - i * p.np;
+      return i < p.n && j < p.n ? (p.mask ? __ldg(p.mask + i * p.n + j) : 1.f) : 0.f;
+    };
+    float m0 = maskAt(row0 + warp * 16 + (lane >> 2)), m1 = maskAt(row0 + warp * 16 + (lane >> 2) + 8);
+    uint32_t a[24][4];
+    barWait(full, 0);
+    const int row = wg * 64 + 16 * warp + (lane & 15);
+#pragma unroll
+    for (int k = 0; k < 24; ++k) {
+      uint32_t chunk = 2 * (k & 3) + (lane >> 4);
+      uint32_t addr = su(smem) + (k >> 2) * 16384 + row * 128 + ((chunk ^ (row & 7)) << 4);
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                   : "=r"(a[k][0]), "=r"(a[k][1]), "=r"(a[k][2]), "=r"(a[k][3]) : "r"(addr) : "memory");
+    }
+    // Finish the generic shared loads before the TMA producer overwrites
+    // their slot. Keep the A fragments live across every async product.
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    barSync(1 + wg);
+    if (lane == 0) barArrive(empty);
+#pragma unroll 1
+    for (int t = 0; t < 15; ++t) {
+      int s = (t + 1) & 1;
+      barWait(full + s, ((t + 1) >> 1) & 1);
+      float acc[64] = {};
+      fenceF(acc);
+#pragma unroll
+      for (int k = 0; k < 24; ++k) fenceR4(a[k]);
+      wgFence();
+      product16(acc, a, desc(su(smem) + s * SLOT16), std::make_integer_sequence<int, 24>{});
+      wgCommit();
+      wgWait0();
+      fenceF(acc);
+#pragma unroll
+      for (int k = 0; k < 24; ++k) fenceR4(a[k]);
+      barSync(1 + wg);
+      if (lane == 0) barArrive(empty + s);
+      store16(p, acc, m0, m1, row0, t, wg, su(smem) + 2 * SLOT16);
+    }
+  }
+  if (wt == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
+#endif
+}
+
+inline void run16(const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np) {
+  constexpr int C = 384;
+  const size_t pp = (size_t)np * np;
+  PlaneParams d{};
+  auto input = [](const half* ptr, size_t rows) {
+    return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptr, {384, rows, 1}, {768, rows * 768},
+                      {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  };
+  auto plane = [&](void* dst) {
+    return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, dst, {pp, C, 1}, {pp * 2, pp * C * 2},
+                      {64, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  };
+  d.mx = input(x, pp); d.mw = input(w, 5 * C);
+  d.ma = plane(a); d.mb = plane(b);
+  d.mask = mask; d.t2 = t2; d.n = n; d.np = np; d.pp = pp; d.rowTiles = (int)((pp + 127) / 128);
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttrNamed(tinw90F16K, SMEM16, "tinw90F16K"); attr = true; }
+  tinw90F16K<<<std::min(d.rowTiles, 114), 384, SMEM16, STREAM>>>(d);
+}
+
 template <int C, bool E8 = false, class P = Params>
 __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p) {
 #if LF_GIN90

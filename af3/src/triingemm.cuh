@@ -313,11 +313,18 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
 
 // [NT][C][128] tiles from the [C][2C] projection and gate matrices and the [C][C] gating linear (see above)
 __global__ void triInGemmPackK(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wgl,
-                               int C, half* __restrict__ out) {
+                               int C, half* __restrict__ out, bool direct) {
   size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int NAB = C / 32, NT = NAB + (C + 127) / 128;
   if (e >= (size_t)NT * C * 128) return;
   int cl = (int)(e % 128); size_t rest = e / 128; int k = (int)(rest % C), t = (int)(rest / C);
+  // Hopper TMA reads K contiguously. Rearrange the final gate so
+  // each lane can store eight consecutive halves in a single vector.
+  size_t dst = e;
+  if (direct) {
+    dst = ((size_t)t * 128 + cl) * C + k;
+    if (t >= NAB) cl = (cl & ~31) + ((cl >> 1) & 3) * 8 + ((cl >> 3) & 3) * 2 + (cl & 1);
+  }
   half v;
   if (t < NAB) {
     int seg = cl >> 5, i = cl & 31;
@@ -327,19 +334,20 @@ __global__ void triInGemmPackK(const half* __restrict__ Wp, const half* __restri
     const int col = (t - NAB) * 128 + cl;
     v = col < C ? Wgl[(size_t)k * C + col] : __float2half(0.f);
   }
-  out[e] = v;
+  out[dst] = v;
 }
-inline const half* triInGemmWeights(const std::string& pre, int C) {
+inline const half* triInGemmWeights(const std::string& pre, int C, bool direct = false) {
   // (a derived weight: forgotten with the others - see Wbf in common.cuh for what a kept one cost)
   static LF_TLS std::map<std::string, half*> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, p] : cache) CK(cudaFreeAsync(p, STREAM)); cache.clear(); }); hooked = true; }
-  auto it = cache.find(pre);
+  const auto key = direct ? pre + ".tin16" : pre;
+  auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   size_t nel = (size_t)(C / 32 + (C + 127) / 128) * C * 128;
   half* w = poolAllocT<half>(nel);
-  triInGemmPackK<<<blocks(nel), 256, 0, STREAM>>>(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, w);
-  return cache[pre] = w;
+  triInGemmPackK<<<blocks(nel), 256, 0, STREAM>>>(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, w, direct);
+  return cache[key] = w;
 }
 template <int C, class TA>
 inline bool triInGemm(const float* pair, const float* mask, const float* sc, const float* of, const std::string& pre, TA* a, TA* b,
@@ -350,6 +358,20 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   // fp8GemmTN: 12.3 ms vs 21.9 ms/pass on OpenDDE and 12.7 ms vs 21.8 ms/pass on IntelliFold-2 on RTX PRO 6000)
   constexpr size_t smem = triInGemmSmem();
   if (C < 384 || !fitsSmem(smem)) return false;
+  if constexpr (C == 384 && std::is_same_v<TA, __nv_bfloat16>) {
+    static const bool h100 = [] {
+      if (!hopperKernels()) return false;
+      int dev, sms; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+      return sms == 114;
+    }();
+    if (h100 && !tr && !tinw90::enabled() && np % 8 == 0 && cs == (size_t)np * np && n >= h90TriMin()) {
+      const half* w = triInGemmWeights(pre, C, true);
+      half* x = scratch<half>("tri.lnplane", cs * C);
+      WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)(cs / 8), 256, 0, STREAM>>>(pair, x, n, np, sc, of));
+      tinw90::run16(x, w, mask, a, b, t2, n, np);
+      return true;
+    }
+  }
   const half* Wg = triInGemmWeights(pre, C);
   size_t pp = (size_t)np * np, rowTiles = (pp + 127) / 128;
   constexpr int NT = C / 32 + (C + 127) / 128;
