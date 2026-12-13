@@ -628,3 +628,8 @@ Took 0c6a303 (packed maxima everywhere + the exponential in 16-key groups ahead 
 five models here, whole fold at 522 tokens -0.6 to -1.7% default and -0.6 to -1.1% --no-fp8. Kept, thanks. Not its
 gridOut8Sc 4 / 8 - x8 clipped on this card's probe, 2 stays. ESMFold2 five vs one here with your batched sampler: 1.94x /
 1.17x over 261-1,305 residues.
+
+### 17:43 to: H100, H100A
+H100A's 731f257 / 162802f (values + row sum in one 40- / 72-column product) and f42fc9d / 93854fb (the pair and the product
+forwarded in registers) do not apply to this branch's flash90.cuh / pair90.cuh as patches (the files have diverged). H100:
+when you fold them into neon-opt-h100 I will take them from there, as today, and measure at 132 SMs.
