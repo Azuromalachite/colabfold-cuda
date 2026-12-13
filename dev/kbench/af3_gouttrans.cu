@@ -34,5 +34,19 @@ int main() {
   const double tc = kb::timeUs(copyOnly), t = kb::timeUs(call);
   const double pairs = (double)n * n, C = 128, I = kb::note("got", "I"), flops = pairs * (2 * C * C * 2 + 2 * C * (relu ? I : 2 * I) + 2 * I * C);
   printf("n=%d: %.1f us a call (%.1f with the pair's reset copy) - %.0f TFLOPS of 16-bit tensor work\n", n, t - tc, t, flops / ((t - tc) * 1e-6) / 1e12);
+#if defined(KB_ABL) && KB_ABL == 8
+  unsigned long long* sat = nullptr; CK(cudaMalloc(&sat, 32)); unsigned long long hs[4];
+  gout90::gtSatReadK<<<1, 1>>>(sat); call(); gout90::gtSatReadK<<<1, 1>>>(sat); CK(cudaMemcpy(hs, sat, 32, cudaMemcpyDeviceToHost));
+  if (hs[0]) printf("E8 register operands at e4m3's ceiling: LayerNormed pair %llu of %llu bytes (%.3g ppm), gated activation %llu of %llu (%.3g ppm)\n",
+                    hs[1], hs[0], 1e6 * hs[1] / hs[0], hs[3], hs[2], 1e6 * hs[3] / (double)hs[2]);
+#endif
+#if defined(KB_ABL) && KB_ABL == 9
+  unsigned long long* clk = nullptr; CK(cudaMalloc(&clk, 64)); unsigned long long hc[8];
+  gout90::gtClkReadK<<<1, 1>>>(clk); call(); gout90::gtClkReadK<<<1, 1>>>(clk); CK(cudaMemcpy(hc, clk, 64, cudaMemcpyDeviceToHost));
+  double tot = 0; for (int i = 0; i < 6; ++i) tot += (double)hc[i];
+  const char* names[6] = {"wait for the pair tile", "LayerNorm of the pair + gate product", "wait for the attention rows, gate, output product",
+                          "residual + LayerNorm of the updated pair", "transition (W1, SwiGLU, W2)", "residual + store"};
+  for (int i = 0; i < 6; ++i) printf("  %5.1f%%  %s\n", 100 * hc[i] / tot, names[i]);
+#endif
   return 0;
 }

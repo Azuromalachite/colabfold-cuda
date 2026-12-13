@@ -9,6 +9,9 @@
 #include <string>
 #include <vector>
 namespace kb {
+// (a harness must never WRITE dumps: the launchers it calls carry the dump sites, and LF_DUMP_DIR is set to read them -
+// an 8-bit trial once overwrote its own reference this way. No call index matches -1.)
+static const int noDumps = (setenv("LF_DUMP_CALL", "-1", 1), 0);
 inline std::string DIR = getenv("LF_DUMP_DIR") ? getenv("LF_DUMP_DIR") : ".";
 // a dumped operand on the device (bytes: its size, when wanted)
 template <class T = void> T* load(const std::string& site, size_t* bytes = nullptr) {

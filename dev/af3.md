@@ -4404,3 +4404,31 @@ fold at 522 tokens (788 calls) and 2.9x its arithmetic bound in the 261-token ta
    furthest from the f16 trunk on the Ada / Blackwell cards (the table near the top of this file), so it goes through
    dev/seedspread.py at 261, 522 and 783 tokens and the ligand audit before it is kept.
 The card is power-capped through a fold (OPUS's check, repeated here), so a form that only overlaps work is not expected to pay.
+
+**The 128-channel pair transition's products in e4m3 - goutTrans90K's E8 (GH200, 2026-12-13 night; idea 3 of
+dev/ideas-gh200.md). KEPT for the default column.** The fused column-attention output + transition kernel's own clock a
+phase (`KB_ABL=9`, f16 form, 278 us a call at 522 tokens): the transition 63.9%, LayerNorm of the pair + gate product 9.7%,
+attention rows + output product 9.0%, residual + second LayerNorm 9.8%, residual + store 4.9%, the pair tile's wait 2.6%.
+Three rounds:
+1. e4m3 operands at the f16 form's step (64 hidden a step): the LayerNormed pair at x16 and the gated activation at x4 as
+   e4m3 REGISTER fragments (four k a register - the weights' k axis packed in the fragment's order, `packE8K`), W1 / W2
+   e4m3 at one power-of-two scale a tensor: 278 -> 243 us.
+2. two hidden slices a step (m64n128k32 chains, 128 hidden into W2, every weight stage a full 16 KB): four steps a tile
+   where the f16 form takes eight: **221 us (-20%)**; with it on the transition is 57.7% of the kernel.
+3. the two register operands counted at e4m3's ceiling inside the kernel on a real Boltz-2 call (`KB_ABL=8`; LF_E8_SAT's
+   scan cannot see registers): 0 of 35 M and 0 of 141 M bytes.
+Against the f16 form on the same operands the pair after the kernel differs by 2.3e-3 relative rms. Whole fold, off -> on,
+five samples: Boltz-2 -2.1% at 261 tokens and -2.7% at 522, AlphaFold 3 -1.4 / -2.3%, OpenBind-0 -1.1 / -2.3%,
+RoseTTAFold3 -2.6 / -2.7%. Scorecard (261-1,305 tokens against 28175e1, default column): **Boltz-2 1.58 -> 1.61x,
+RoseTTAFold3 1.51 -> 1.54x, OpenBind-0 1.49 -> 1.51x**; six-model geomean 1.74x | 1.31x. `--no-fp8` is untouched.
+Accuracy: `dev/seedspread.py` against main (4 seeds x 5 samples) passes for Boltz-2, AlphaFold 3, OpenBind-0 and
+RoseTTAFold3 at 261 and 522 tokens and Boltz-2 at 783; mean pLDDT Boltz-2 -0.05 / -0.17 / -0.23, AlphaFold 3 -0.01 /
++0.01, RoseTTAFold3 -0.10 / -0.01, OpenBind-0 +0.71 / +0.11 (its confidence moves UP at 261 tokens - unexplained). Ligand
+bonds, 5CAJ + ATP + GOL over 12 seeds, off -> on: Boltz-2 0.0508 -> 0.0503 A, AlphaFold 3 0.0442 -> 0.0451, OpenBind-0
+0.0503 -> 0.0533 (the one to watch). Two gate cases moved and are re-recorded for this reason: af3-6mrr (no alignment:
+pLDDT 87.57 -> 87.01, 0.603 -> 0.623 A to the crystal; over 12 seeds inside the spread, pLDDT -0.29) and af3-glycan
+(ligand 0.018 -> 0.035 on the gate's seed; over 12 other seeds 0.0196 against 0.0193, none above 0.025).
+**NOT Helico** (recognised by its contact table, each call): its structures stay inside the spread but its mean pLDDT falls
+2.5 on every seed (87.91 -> 85.40 over twelve on 6MRR). `AF3_GT_E8=0` is the f16 form everywhere.
+(A trap on the way: a harness run with LF_DUMP_DIR set overwrote its own reference through the launcher's dump site -
+dev/kbench.h now pins LF_DUMP_CALL to -1.)

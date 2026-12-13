@@ -23,7 +23,7 @@ approximation passes `dev/seedspread.py` against main at 261 and 500+ tokens wit
 |---|---|---|---|---|---|
 | 1 | Fuse each pointwise OUTPUT with the next sub-layer's pointwise INPUT (toutg+tin, toutg+gin, goutg+gin, goutTrans+tin): the pair read and written 5 times a block instead of 9, one LayerNorm pass saved at each seam | bytes, launches, LayerNorm work | 5-10% of the trunk, both columns, exact | medium: four fused kernels, shared-memory budget | NEXT |
 | 2 | One persistent kernel for a whole pair block's pointwise work, tiles resident in shared memory between the global steps (contraction, attention) | bytes, launches | beyond #1 only if the global steps can be interleaved per tile - they cannot for the contraction; kept as #1's limit | high | folded into #1 |
-| 3 | The pair transition's products in e4m3 (ESMFold2's plan on the 128-channel kernel) | arithmetic rate | 1.1-2.7% of a fold, default column | accuracy | DONE 2026-12-13: goutTrans90K E8, 278 -> 221 us a call; in validation (seed-spread passes, Helico excluded) |
+| 3 | The pair transition's products in e4m3 (ESMFold2's plan on the 128-channel kernel) | arithmetic rate | 1.1-2.7% of a fold, default column | accuracy | KEPT 2026-12-13: goutTrans90K E8, 278 -> 221 us a call; Boltz-2 1.58 -> 1.61x, RF3 1.51 -> 1.54x, OB-0 1.49 -> 1.51x (8-bit column); not Helico |
 | 4 | Energy as the metric: joules a call for each kernel (power x time under the cap), and the form that draws less wins even at equal time - e4m3 operands, fewer smem round trips, lower-occupancy kernels | the power cap itself | unknown; a 9% clock deficit is on the table | low to measure | to do: a power column in dev/kbench.h |
 | 5 | Attention weights in 8 bits with the exponential by table (the softmax arithmetic is 43% of flash90K, which is 21% of a fold) | elementwise work | up to ~5% of a fold, default column | accuracy (weights at 3 bits of mantissa), and the 01:24 note found ten plain operations no faster than the special unit | after #1 |
 | 6 | The pair's residual stream in 8 bits between sub-layers with the 16-bit pair kept only at block ends | bytes (halves the dominant traffic) | 5%+ if it held | very high: every earlier all-8-bit pair form was the least accurate | last |
@@ -36,3 +36,4 @@ approximation passes `dev/seedspread.py` against main at 261 and 500+ tokens wit
 
 - 2026-12-13: list written. #3 implemented and in validation. #8 and #10 closed by measurement. Starting #1 with the
   toutg + tin seam (the triangle's outgoing output and incoming input), on the pattern of ESMFold2's triOutIn90K.
+- 2026-12-13 night: #3 committed (dev/af3.md has its three rounds and every check).

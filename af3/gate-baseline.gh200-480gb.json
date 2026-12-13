@@ -1,35 +1,35 @@
 {
  "af3-1brs-template": {
-  "plddt": 94.72,
-  "ptm": "0.9383",
-  "rmsd": 0.545
+  "plddt": 94.73,
+  "ptm": "0.9376",
+  "rmsd": 0.54
  },
  "af3-5caj-msa": {
-  "plddt": 95.43,
-  "ptm": "0.9510",
-  "rmsd": 2.029
+  "plddt": 95.55,
+  "ptm": "0.9528",
+  "rmsd": 2.015
  },
  "af3-5caj-template": {
-  "plddt": 94.93,
-  "ptm": "0.9510",
-  "rmsd": 0.486
+  "plddt": 94.77,
+  "ptm": "0.9485",
+  "rmsd": 0.491
  },
  "af3-6mrr": {
-  "plddt": 87.57,
-  "ptm": "0.7652",
-  "rmsd": 0.603
+  "plddt": 87.01,
+  "ptm": "0.7495",
+  "rmsd": 0.623
  },
  "af3-6mrr-gol-sep3": {
-  "ligand": 0.04,
-  "plddt": 89.89,
-  "ptm": "0.8432",
-  "rmsd": 1.515
+  "ligand": 0.038,
+  "plddt": 89.81,
+  "ptm": "0.8397",
+  "rmsd": 1.507
  },
  "af3-dna-5cm": {
-  "ligand": 0.043,
-  "nucleic": 0.045,
-  "plddt": 93.69,
-  "ptm": "0.8076",
+  "ligand": 0.045,
+  "nucleic": 0.044,
+  "plddt": 93.7,
+  "ptm": "0.8143",
   "rmsd": null
  },
  "af3-dna-duplex": {
@@ -39,27 +39,27 @@
   "rmsd": null
  },
  "af3-glycan": {
-  "ligand": 0.018,
-  "plddt": 45.52,
-  "ptm": "0.4101",
+  "ligand": 0.035,
+  "plddt": 44.78,
+  "ptm": "0.3889",
   "rmsd": null
  },
  "af3-kitchen-sink": {
-  "ligand": 0.051,
-  "nucleic": 0.034,
-  "plddt": 85.15,
-  "ptm": "0.8647",
+  "ligand": 0.047,
+  "nucleic": 0.035,
+  "plddt": 85.47,
+  "ptm": "0.8929",
   "rmsd": null
  },
  "boltz2-5caj-template": {
-  "plddt": 97.73,
-  "ptm": "0.9755",
-  "rmsd": 0.309
+  "plddt": 97.75,
+  "ptm": "0.9746",
+  "rmsd": 0.306
  },
  "boltz2-6mrr": {
-  "plddt": 96.49,
-  "ptm": "0.8138",
-  "rmsd": 0.583
+  "plddt": 96.45,
+  "ptm": "0.8188",
+  "rmsd": 0.571
  },
  "helico-5caj-contacts": {
   "plddt": 90.86,
@@ -82,9 +82,9 @@
   "rmsd": 1.499
  },
  "openbind0-6mrr": {
-  "plddt": 83.39,
-  "ptm": "0.7884",
-  "rmsd": 1.747
+  "plddt": 83.77,
+  "ptm": "0.7950",
+  "rmsd": 1.768
  },
  "opendde-6mrr": {
   "plddt": 89.44,
@@ -102,8 +102,8 @@
   "rmsd": 0.676
  },
  "rosettafold3-6mrr": {
-  "plddt": 81.46,
-  "ptm": "0.8066",
-  "rmsd": 1.025
+  "plddt": 81.32,
+  "ptm": "0.8035",
+  "rmsd": 1.026
  }
 }

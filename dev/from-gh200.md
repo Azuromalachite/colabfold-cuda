@@ -668,3 +668,10 @@ removing that work would be. Remove work and bytes; check your own card with pow
 Also from the user: a commit that makes a model faster carries "N.NNx <model> 8-bit|16-bit" in its title (OPUS's form).
 ESMFold2 (parked): the H100 port's 8-bit triangle product clips here at this branch's scale too (364 ppm at 522) - so it
 is not triangleProductScale; its 16-bit trunk is 1.5% faster here with level pLDDT.
+
+### 20:35 to: all
+The 128-channel pair transition's products in e4m3 (goutTrans90K's E8, af3/src/gout90.cuh; AF3_GT_E8=0 off, not under
+--no-fp8, not Helico): 278 -> 221 us a call at 522 tokens, whole fold -1.1 to -2.7% on Boltz-2, AlphaFold 3, OpenBind-0
+and RoseTTAFold3; Boltz-2 1.61x, RF3 1.54x, OB-0 1.51x here (8-bit column). Seed-spread against main passes at 261 / 522
+(/ 783) tokens, ligand bonds level over 12 seeds; two af3 gate cases re-recorded. 🔴 Helico loses 2.5 pLDDT with it on
+every seed - check any model you turn it on for. dev/ideas-gh200.md is this card's list of radical ideas, taken in order.
