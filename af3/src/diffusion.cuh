@@ -1588,9 +1588,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   int I = C * factor;
   bool anyUp = hasW(Tn + ".superBlocks.0.blocks.0.ffwAToB");
   // In these two windows the half output and down projections each
-  // occupy 6 x 19 CTAs. Keep the larger QKV projection on cuBLAS.
+  // occupy 6 x 19 CTAs.
   const bool wave104 = grows > 18 * 104 && grows <= 19 * 104;
   const bool wave144 = grows > 18 * 144 && grows <= 14 * 192;
+  // Sixteen channel tiles per row. Only use the measured, nearly
+  // full 2-, 3- and 5-wave grids on the 114-SM H100.
+  const int qkvRows = (int)((grows + 191) / 192);
+  const bool persistentQkv = (qkvRows == 14 || qkvRows == 21 || qkvRows == 34) &&
+                             NS == 5 && C == 768 && Wd == 768 && !tok && !shardedQ &&
+                             !ADA_RAW && !noResidual && !anyUp && handQkv &&
+                             (dgemm90::stageMask() & 4) && hopperKernels() && tri90::smCount() == 114;
   const bool wideChain = (wave104 || wave144) && std::is_same_v<T, half> && NS == 5 &&
                          C == 768 && Wd == 768 && I == 1536 && !tok && !shardedQ &&
                          !ADA_RAW && !noResidual && !anyUp && !fp8TriHopper() &&
@@ -1660,6 +1667,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (chain) {
             const half* w = ptc::kMajor(Wh(wq), C, 4 * Wd);
             dgemm90::launchF16Ct<3, 192, 4, 1>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+            qDone = true;
+          } else if (persistentQkv) {
+            const half* w = ptc::kMajor(Wh(wq), C, 4 * Wd);
+            dgemm90::launchQkvPersist(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
             qDone = true;
           } else if (!tok && dgemm90::useF16Qkv((int)grows, C, 4 * Wd)) {
             dgemm90::runF16Qkv(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows);

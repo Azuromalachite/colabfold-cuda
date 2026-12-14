@@ -5,6 +5,8 @@ are from a 350 W card with CUDA 12.8 and `sm_90a`. Start with the
 [probe catalogue](../probes/tri90.md) for a specific kernel or the
 [AF3 experiment log](../af3.md) for complete timing tables. To compare
 two builds, go straight to [the warm A/B test](#4-measure-the-warm-forward).
+The [Hopper guide review](HOPPER.md) covers grid sizing, occupancy,
+multicast, shared memory and compression experiments on this card.
 
 **The most useful question is how much of a kernel's saving survives
 the next consumer and the rest of the fold.** At 558 tokens, trimming

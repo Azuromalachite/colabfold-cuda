@@ -10928,3 +10928,87 @@ tensor floor. The corresponding graph times were 19.06 vs 19.44 /
 19.76 / 19.56 µs. All output checks matched. Keep contiguous
 channels. See CHAIN_VARIANT in dev/probes/tri90.md for repeating
 the standalone and graph comparisons with a scratch header.
+
+### H100 PCIe, persistent half QKVG at two, three and five waves
+
+[Guide review and reproduction](astra/HOPPER.md). Start with the
+producer/consumer split from da55884f. Its original 128 × 256
+persistent tile needed 252 blocks here at 522. With only 114 SMs,
+the last 24 blocks turned a two-wave projection into three. It took
+39.84 µs against 31.25 for cuBLAS and 41.33 for a nonpersistent
+version. At 390 tokens it also lost, 28.56 against 25.06. Kept
+the existing cuBLAS dispatch at 390.
+
+* Retiled X and W for 128 × 192, 192 × 192 and 192 × 128.
+  At 522 the three grids took 34.47, 34.45 and 33.95 µs against
+  34.30 for cuBLAS in the same sweep. At 783 the square tile
+  took 50.62 against 54.52. At 1,305 it took 83.65 against 87.66.
+* Replaced four rounds of shuffle exchange and global stores
+  with stmatrix and independent TMA writes per 64-row group.
+  Reduced four stages to three on the square tile to fit its
+  output. At 522 this gave 33.60, 34.35 and 33.04 µs vs 34.88.
+  At 783 the square tile was fastest at 50.93, vs 54.53.
+* With 416 threads and a single producer warp the square tile
+  spilled. The 512-thread version moves register capacity from
+  producers to consumers and has no spills. Changing the traversal
+  to share X between neighbors reduced 1,305-token time from
+  84.10 to 80.26 µs and 84.43 to 79.79 on repeat. The three
+  groups wait for their own prior output only on buffer reuse.
+* Tested multicast to two adjacent blocks with the producer signal
+  after W, before W and with both ranks sharing half the X loads.
+  At 783 these took 61.90, 56.66 and 64.20 µs vs 48.31 for
+  independent TMA. The guide review includes the other shapes.
+  An initial split-load scratch probe timed out because it also
+  halved the W transfer while expecting the original byte count.
+  Fixed the weight descriptor before measuring.
+
+Same reduction order, FP32 accumulation and half output. The
+five-sample path takes the new kernel for 14, 21 or 34 row tiles,
+with 16 output tiles per row. This covers 500–537, 769–806 and
+1,268–1,305 tokens. It requires an unsharded residual block with a 768 × 3072 projection. AF3_DIFF_QKV=0 restores the
+library path at these sizes. No new arithmetic approximation.
+
+The production-header probe compared the entire half plane at
+all 36 multiples of 16 rows in 2512–2688, 3856–4032 and 6352–6528.
+All matched cuBLAS. The persistent path won 35 of the 36 initial
+timings. At 2528 it lost 30.46 → 32.00 µs, then won five alternating
+retests. At 2624, 3920 and 6528 the integrated kernel measured
+32.76 / 49.82 / 79.97 µs against useful tensor floors of
+16.66 / 24.89 / 41.45 µs. Compare within each sweep. Clocks
+on this card vary with the preceding workload.
+
+A separate scratch half SwiGLU epilogue uses the same producer
+with interleaved eight-channel gate and value groups. Standalone
+ABBA means at 522, 783 and 1,305 were 30.03 → 27.54,
+52.70 → 44.48 and 86.37 → 73.82 µs. The 522 graph with adjacent
+projections moved 73.10 → 71.24. A second sweep measured
+73.20, 73.65 with prefetched weights, 73.16 after reversing
+traversal and 72.18 after separating the first three input
+transfers, vs 74.70 for the bracketing controls. Activation bytes
+matched. This is a separate candidate for full forward testing.
+
+Warm AF3 forward medians in ms on one complex per call with MSA,
+11 passes and 200 steps × five samples. Compared ec4bb13e with
+the new build at seed zero in three ABBA rounds at 522 and two
+at 783 and 1,305 after warmup. Ratios divide previously measured
+default 28175e1d medians by the new time in each column. Each
+fixture repeats the same 261-token sequence and MSA two, three
+or five times.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 522 | 4217.00 | 2500.20 → 2501.60 | 1.69× | 2868.95 → 2866.25 | 1.47× |
+| 783 | 9491.30 | 5707.25 → 5682.95 | 1.67× | 6587.45 → 6563.35 | 1.45× |
+| 1,305 | 28802.10 | 18246.45 → 18199.95 | 1.58× | 19652.25 → 19620.85 | 1.47× |
+
+The geometric mean across just these three lengths is 1.65×
+default and 1.46× half. At 522 the full result is neutral. Median
+diffusion time fell by 1.95 / 0.75 ms at 522, 17.45 / 15.85 ms at
+783 and 24.00 / 28.15 ms at 1,305, default / half. Recompilation
+also changed the machine code of twelve triangle kernels. The
+full forward differences include both this and clock variation.
+All 1,254 PDB, JSON and CSV comparisons matched. AF3, EF2 and AF2
+passed their gates with local CCD records for the AF3 bond check.
+The three --no-fp8 traces resolved all 172,006 launches with
+zero narrow arithmetic or conversions. Each trace showed 4,800
+calls to qkvPersistK.

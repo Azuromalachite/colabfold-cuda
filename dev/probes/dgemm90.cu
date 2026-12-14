@@ -1,5 +1,6 @@
 // H100 AF3 diffusion projection probe, microseconds per call.
 // nvcc -arch=sm_90a -O2 --use_fast_math -std=c++17 dev/probes/dgemm90.cu -lcuda -lcublas -o /tmp/dg
+// Add -DPROBE_QKV to compare persistent QKVG against cuBLAS at 2624, 3920 and 6528 rows.
 // for shape in '768 768' '768 1536' '3072 768'; do /tmp/dg 1312 $shape; done
 // M = round_up(5 * tokens, 16). Labels give warpgroups x rows and pipeline stages.
 // Floors use the local 114-SM F16 MAC and HBM rates, excluding launch time.
@@ -15,9 +16,9 @@
 #include <cstring>
 #define CK(op)                                                               \
   do {                                                                       \
-    cudaError_t status = (op);                                               \
-    if (status) {                                                            \
-      fprintf(stderr, "line %d %s\n", __LINE__, cudaGetErrorString(status)); \
+    cudaError_t cudaRc = (op);                                               \
+    if (cudaRc) {                                                            \
+      fprintf(stderr, "line %d %s\n", __LINE__, cudaGetErrorString(cudaRc)); \
       exit(2);                                                               \
     }                                                                        \
   } while (0)
@@ -35,6 +36,10 @@ static cudaStream_t STREAM;
 static bool hopperKernels() { return true; }
 static bool fp8TriHopper() { return false; }
 #define lfExit exit
+#ifdef PROBE_QKV
+#define LF_TLS
+#include "../../af3/src/diffpdl.cuh"
+#endif
 #include "../../af3/src/denoisegemm90.cuh"
 #ifdef PROBE_HALF_ACC
 #include "half.cuh"
@@ -66,7 +71,38 @@ int main(int argc, char** argv) {
   CK(cudaStreamCreate(&STREAM));
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
-#ifdef PROBE_HALF_ACC
+#ifdef PROBE_QKV
+  int sms = 0;
+  CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+  if (N != 3072 || K != 768 || sms != 114) return 2;
+  if (getenv("PROBE_OCCUPANCY")) {
+    constexpr int bytes = 3 * 384 * 128 + 2 * 192 * 192 + 128;
+    CK(cudaFuncSetAttribute(qkvPersistK, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    cudaFuncAttributes attr{};
+    CK(cudaFuncGetAttributes(&attr, qkvPersistK));
+    int blocks;
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, qkvPersistK, 512, bytes));
+    printf("registers %d, dynamic bytes %d, active blocks/SM %d\n", attr.numRegs, bytes, blocks);
+    for (unsigned size : {1, 2, 4, 8}) {
+      cudaLaunchConfig_t cfg{};
+      cfg.gridDim = dim3(sms * 8);
+      cfg.blockDim = dim3(512);
+      cfg.dynamicSmemBytes = bytes;
+      cudaLaunchAttribute cluster{};
+      cluster.id = cudaLaunchAttributeClusterDimension;
+      cluster.val.clusterDim = {size, 1, 1};
+      cfg.attrs = &cluster;
+      cfg.numAttrs = 1;
+      int active;
+      CK(cudaOccupancyMaxActiveClusters(&active, qkvPersistK, &cfg));
+      printf("%u blocks/cluster, %d active clusters, %u active blocks\n", size, active, size * active);
+    }
+  }
+  auto persist = [](const half* x, const half* w, half* y, int rows, int, int) {
+    launchQkvPersist(x, w, y, rows);
+  };
+  std::vector<Arm> arms = {{"cublas", ref}, {"persist192", persist}};
+#elif defined(PROBE_HALF_ACC)
 #define HARM(a, b, c, mb) {"h" #a "x" #b "s" #c, hgemm90::launchF16Ct<a, b, c, mb>}
   std::vector<Arm> arms = {{"cublas", ref}, ARM(1, 152, 8), HARM(1, 152, 8, 1),
                            ARM(1, 192, 5), HARM(1, 192, 5, 1), ARM(2, 256, 4), HARM(2, 256, 4, 1),

@@ -840,6 +840,120 @@ inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, in
 }
 
 #ifdef LF_AF3_DIFF_PDL
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+__device__ __forceinline__ void qkvRelease(uint64_t* b) {
+  asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.shared::cta.b64 st, [%0];\n}\n"
+               :: "r"(smem_u32(b)) : "memory");
+}
+#endif
+// QKVG at five samples on 114 SMs. Adapted from the persistent
+// producer/consumer schedule in da55884f. A 192-row tile gives
+// 224, 336 or 544 tiles at 522, 783 and 1305 tokens.
+__global__ void __launch_bounds__(512, 1)
+qkvPersistK(const __grid_constant__ CtP p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int M = 192, N = 192, ST = 3;
+  constexpr int A = M * 128, B = N * 128, Y = 2 * M * N;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  auto x = sm;
+  auto w = x + ST * A;
+  auto y = w + ST * B;
+  auto full = reinterpret_cast<uint64_t*>(y + Y);
+  auto empty = full + ST;
+  const int tid = threadIdx.x, wg = tid / 128, warp = tid / 32 % 4, lane = tid % 32;
+  const int rows = (p.M + M - 1) / M, count = rows * (3072 / N);
+  if (tid == 384) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      mbar_init(full + s, 1);
+      mbar_init(empty + s, 12);
+    }
+    fence_barrier_init();
+  }
+  __syncthreads();
+  if (wg == 3) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 32;");
+    if (tid != 384) return;
+    int u = 0;
+    for (int tile = blockIdx.x; tile < count; tile += gridDim.x) {
+      const int m = tile / (3072 / N);
+      const int n = tile % (3072 / N);
+#pragma unroll 1
+      for (int ch = 0; ch < 12; ++ch, ++u) {
+        const int s = u % ST;
+        if (u >= ST) mbar_wait(empty + s, (u / ST - 1) & 1);
+        mbar_expect(full + s, A + B);
+        tma_load_2d(x + s * A, &p.tmX, full + s, ch * 64, m * M);
+        tma_load_2d(w + s * B, &p.tmW, full + s, ch * 64, n * N);
+      }
+    }
+    return;
+  }
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 160;");
+  const uint32_t ax = smem_u32(x + wg * 8192), aw = smem_u32(w);
+  // Twelve K panels cycle through three slots four times per tile.
+  // The full barriers therefore start every tile at parity zero.
+  constexpr int phase = 0;
+  for (int tile = blockIdx.x; tile < count; tile += gridDim.x) {
+    const int m0 = M * (tile / (3072 / N));
+    const int n0 = N * (tile % (3072 / N));
+    float acc[N / 2];
+    mbar_wait(full, phase);
+    stepF16<N, 0>(acc, ax, aw);
+#pragma unroll
+    for (int ch = 1; ch < 12; ++ch) {
+      const int s = ch % ST;
+      mbar_wait(full + s, phase ^ ((ch / ST) & 1));
+      stepF16<N, 1>(acc, ax + s * A, aw + s * B);
+      wgmma_wait<1>();
+      if (lane == 0) qkvRelease(empty + (ch - 1) % ST);
+    }
+    wgmma_wait<0>();
+    if (lane == 0) qkvRelease(empty + ST - 1);
+
+    // Each consumer group owns a 64 x 192 output panel. Delay the
+    // reuse fence until after the next tile's matrix products.
+    uint8_t* base = y + wg * 64 * N * 2;
+    const int srow = 16 * warp + (lane & 15);
+    if (warp == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+    asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
+#pragma unroll
+    for (int col = 0; col < N / 64; ++col) {
+      const uint32_t addr = smem_u32(base + 8192 * col + srow * 128);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float* a = acc + 32 * col + 8 * j;
+        stsm_x4(addr + (((2 * j + (lane >> 4)) ^ (srow & 7)) << 4),
+                pack_h2(a[0], a[1]), pack_h2(a[2], a[3]), pack_h2(a[4], a[5]), pack_h2(a[6], a[7]));
+      }
+    }
+    asm volatile("fence.proxy.async.shared::cta; bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
+    if (warp == 0 && lane == 0) {
+#pragma unroll
+      for (int col = 0; col < N / 64; ++col)
+        tma_store_2d(&p.tmOut64, base + col * 8192, n0 + col * 64, m0 + wg * 64);
+      asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+    }
+  }
+  if (warp == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
+#endif
+}
+
+inline void launchQkvPersist(const half* x, const half* w, half* out, int rows) {
+  constexpr int smem = 3 * 384 * 128 + 2 * 192 * 192 + 128;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(qkvPersistK, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    ready = true;
+  }
+  CtP p{};
+  p.M = rows;
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, 768, rows, 1536, 64, 192);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, 768, 3072, 1536, 64, 192);
+  makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, 3072, rows, 6144, 64, 64);
+  qkvPersistK<<<114, 512, smem, STREAM>>>(p);
+}
+
 // Six output-channel tiles by up to 19 row tiles on a 114-SM H100.
 // All blocks use the same K, so unroll the ring and preload six
 // weight panels while the preceding graph node finishes.
