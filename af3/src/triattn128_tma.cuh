@@ -2210,11 +2210,7 @@ inline bool use(int n) {
 
 struct Packed { half* wv_t = nullptr; half* wb_t = nullptr; half* wo_t = nullptr; };
 
-template <class PairT>
-inline void runT(const PairT* pair_in, PairT* pair_out, const float* ln_s, const float* ln_o,
-                 const half* wq, const half* wk, const half* wv, const half* wg, const float* gb,
-                 const half* wb, const half* wo, const float* ob,
-                 int n, bool tr, bool swapBias, bool use_fp8_mma = false) {
+inline const Packed& getPacked(const half* wq, const half* wv, const half* wb, const half* wo) {
   static std::map<const half*, Packed> cache;
   static const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
   (void)hook;
@@ -2227,13 +2223,27 @@ inline void runT(const PairT* pair_in, PairT* pair_out, const float* ln_s, const
     triattn128bf16::packBiasWK<<<8, 128, 0, STREAM>>>(wb, pk.wb_t);
     triattn128bf16::transpose128K<<<128, 128, 0, STREAM>>>(wo, pk.wo_t);
   }
+  return pk;
+}
 
-  const int n_pad = (n + 63) / 64 * 64;
-  const int stride = (n + 63) / 64 * 64;
-  static const bool use_kv8 = [] {
+inline bool useKv8() {
+  static const bool ok = [] {
     if (const char* e = getenv("AF3_TRIATTN128_KV8")) return atoi(e) != 0;
     return true;
   }();
+  return ok;
+}
+
+template <class PairT>
+inline void runT(const PairT* pair_in, PairT* pair_out, const float* ln_s, const float* ln_o,
+                 const half* wq, const half* wk, const half* wv, const half* wg, const float* gb,
+                 const half* wb, const half* wo, const float* ob,
+                 int n, bool tr, bool swapBias, bool use_fp8_mma = false) {
+  const auto& pk = getPacked(wq, wv, wb, wo);
+
+  const int n_pad = (n + 63) / 64 * 64;
+  const int stride = (n + 63) / 64 * 64;
+  const bool use_kv8 = useKv8();
   static const bool use_rr3_16 = [] {
     if (const char* e = getenv("AF3_TRIATTN128_RR3_16")) return atoi(e) != 0;
     return true;
@@ -2261,8 +2271,18 @@ inline void runT(const PairT* pair_in, PairT* pair_out, const float* ln_s, const
   if (use_fp8_mma || use_kv8 || !std::is_same_v<PairT, bf16>) {
     uint8_t* K_buf = scratch<uint8_t>("ta128.k8", (size_t)n * 4 * n_pad * 32);
     uint8_t* V_buf = scratch<uint8_t>("ta128.v8", (size_t)n * 4 * n_pad * 32);
-    kvBias128E4m3K<PairT><<<(unsigned)((pairs + 127) / 128), 256, 49152, STREAM>>>(
-        pair_in, ln_s, ln_o, wk, pk.wv_t, pk.wb_t, K_buf, V_buf, B_buf, n, n_pad, stride, tr, tr && swapBias);
+    const bool skipKvBias = !tr &&
+        pairfuse120::FUSE_KVBIAS.done &&
+        pairfuse120::FUSE_KVBIAS.K_out == K_buf &&
+        pairfuse120::FUSE_KVBIAS.V_out == V_buf &&
+        pairfuse120::FUSE_KVBIAS.B_out == B_buf &&
+        pairfuse120::FUSE_KVBIAS.n == n;
+    if (skipKvBias) {
+      pairfuse120::FUSE_KVBIAS = {};
+    } else {
+      kvBias128E4m3K<PairT><<<(unsigned)((pairs + 127) / 128), 256, 49152, STREAM>>>(
+          pair_in, ln_s, ln_o, wk, pk.wv_t, pk.wb_t, K_buf, V_buf, B_buf, n, n_pad, stride, tr, tr && swapBias);
+    }
 
     const bool rr3 = use_fp8_mma || use_rr3_16 || !std::is_same_v<PairT, bf16>;
     TmaParams tp;
