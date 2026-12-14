@@ -90,3 +90,7 @@ approximation passes `dev/seedspread.py` against main at 261 and 500+ tokens wit
   at 261 the sampler is half the fold and its kernels sit at the launch floor (tok90K 12.3 us for ~2 us of products,
   q/k/v GEMM 12.0 us AT the f16 tensor rate, 4-5 us for each projection and gated add). No kernel is far from its
   bound and none is a large share: an exact change is single digits each.
+- 2026-12-14, host idle time CLOSED by measurement (a per-pass host clock, not kept): on a warm AlphaFold 3 fold the MSA
+  draw is 0.5-0.8 ms of host work a pass (the rest of its 27 / 105 ms is waiting for the previous pass), the graph capture
+  7-8 ms and it overlaps a running pass; 11 passes x 27.1 ms = 298 of the trunk's 305 ms at 261 tokens. The device is
+  never waiting for the host: the "89-94% busy" of --profile is the profiler's own overhead.
