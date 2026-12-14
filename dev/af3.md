@@ -7680,3 +7680,99 @@ total lost 1.25 ms. All 2,698 PDB, JSON and CSV comparisons were
 byte-identical. AF3, EF2 and AF2 gates passed.
 The five --no-fp8 traces resolved all 298,910 launches and
 found no kernels with narrow instructions.
+
+### H100 PCIe, transposed atom projections at 80 and 96 columns
+
+Adapted OPUS 401b8269 to 114 SMs. Transpose each product to
+Wᵀ Xᵀ so the atom count becomes the WGMMA N dimension. Keep
+the same K order, weight packing, half operands, FP32 sums,
+SwiGLU, LayerNorm and residual order. stmatrix.trans writes
+the intermediate in the down projection's input layout.
+At 261, 10,560 atoms occupy 110 blocks instead of 165, one
+wave instead of two. At 390, 15,680 atoms occupy 196 instead
+of 245, two waves instead of three. A simple estimate based
+on rows processed by the busiest SM gives 128/96 = 1.33×
+and 192/160 = 1.20×. Fixed per-block work and partial waves
+limit that estimate.
+
+Use 80 columns at 7,297–9,120 and 15,360–18,240 atoms, 96 at
+9,121–10,944. At 14,593 the third wave was nearly empty and
+the two schedules were close. Larger cases gave mixed results.
+Keep 64 rows elsewhere, including other SM counts. The extra
+UP projection still uses the original FFN. AF3_AQKVT and
+AF3_AFFNT independently accept 0 for original, 1 for auto,
+80 or 96 to force a width.
+
+Run bash dev/probes/atom_tiles.sh 10560 15680 to compare just
+these kernels. ATOM_TILE=80 or 96 forces a tile. Use separate
+weight allocations for the two FFN layouts because the pack
+cache keys on the up-projection pointer. Reset both buffers
+on the test stream before comparing all bytes. Medians in µs
+over the last 60 of 160 alternating pairs of 40 graph calls.
+
+| Path | 10,560 original → 96 | 15,680 original → 80 |
+|---|---:|---:|
+| Pre-normalized QKV | 11.91 → 9.34 | 15.85 → 13.61 |
+| Residual QKV | 18.89 → 14.75 | 27.22 → 25.06 |
+| FFN | 27.40 → 20.08 | 39.82 → 33.85 |
+| FFN deferred | 22.85 → 16.55 | 32.71 → 27.94 |
+| Attention + FFN | 28.02 → 21.31 | 40.83 → 36.35 |
+| Attention + FFN deferred | 23.54 → 17.84 | 33.96 → 30.19 |
+
+All six paths matched at 17 sizes, including both sides of each
+dispatch boundary. At 10,560 the deferred attention FFN took
+17.82 µs with two-way unrolling and three weight stages. Four-way
+and one-way gave 17.88 and 18.06 µs. A two-stage ring requires
+waiting for the down projection before releasing its slot to
+the producer. This took 18.29 µs. Keep three stages. The
+96-column FFN with attention takes 222,976 B of shared memory.
+
+**Channel split experiment.** At 112 columns the original
+two-accumulator QKV incurred 1,936 bytes each of spill stores
+and loads per thread, taking 64.29 / 78.54 µs for 12,480 atoms.
+At 128 columns the pre-normalized path took 90.37 µs for 14,240.
+Finish 64 channels at a time and stage them in the two 8 KiB
+weight slabs just consumed by that warpgroup. Swizzle each
+128-byte row. At 112 this brought spills to zero. At 24,160 atoms
+the two QKV times dropped from 23.25 / 49.45 µs for the 64-row
+control to 19.25 / 46.66. Unrolling the two halves gave 18.45 /
+46.13, removing the swizzle gave 26.20 / 56.03 and rolling up
+the final stores gave 19.20 / 46.91. The unrolled version reached
+1.25× / 1.07× against the wave estimate of 256/224 = 1.14×.
+For 15,680 atoms width 112 lost 11% on the residual path.
+
+The channel split remains probe-only. Run
+`ATOM_SPLIT=112 bash dev/probes/atom_tiles.sh 12480 24160`.
+This replaces only the QKV projection and store in a temporary
+header and tests both QKV paths. Widths 80, 96, 112 and 128
+matched in all 56 tests at 10,560, 12,480, 14,240, 15,680,
+21,120, 24,160 and 31,680 atoms.
+
+**Full fold.** CUPTI counted 1,200 attention FFN calls, 800
+residual QKV calls and 400 pre-normalized QKV calls per arm.
+One default profiled pair gave 61.79 → 52.25 ms summed over
+these calls at 261 (96 columns), 93.36 → 88.59 at 390 (80).
+The initial 96-only build at 261 gave 935.15 → 925.55 ms
+default and 1068.10 → 1057.30 half. The table below uses the
+combined 80/96 binary, separate from the profiling runs.
+
+Warm 5CAJ-A with MSA, seed 0, 11 passes, 200 steps and five
+samples. Three ABBA groups after warmup. Old is 536e8580.
+Both ratios use 28175e1d default. The last three lengths
+retain the 64-row dispatch and serve as controls.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 937.85 → 931.85 | 1.472× | 1069.60 → 1062.30 | 1.291× |
+| 390 | 2588.4 | 1723.60 → 1719.90 | 1.505× | 1932.90 → 1926.20 | 1.344× |
+| 522 | 4217.0 | 2764.90 → 2764.40 | 1.525× | 3105.65 → 3107.00 | 1.357× |
+| 600 | 5464.4 | 3551.65 → 3549.75 | 1.539× | 4010.05 → 4010.70 | 1.362× |
+| 783 | 9491.3 | 6142.15 → 6142.50 | 1.545× | 6969.05 → 6971.20 | 1.362× |
+
+Geometric means were 1.517× and 1.343× against baseline,
+1.00185× and 1.00188× against 536e8580. All 12 ABBA groups at
+261 and 390 improved. The controls moved by at most 2.15 ms,
+a loss at 783 half. No consistent board energy saving.
+All 2,698 PDB, JSON and CSV comparisons matched byte for byte.
+All five --no-fp8 traces resolved all kernels, 298,910 launches
+with zero narrow instructions. AF3, EF2 and AF2 gates passed.

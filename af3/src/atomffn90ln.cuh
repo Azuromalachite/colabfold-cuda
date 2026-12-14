@@ -573,6 +573,8 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
 #endif
 }
 
+#include "atomffn90t.cuh"
+
 inline bool useQkvLn(int C, int Wd, size_t A) {
   static const bool on = hopperKernels() && !(getenv("AF3_AQKV90") && !atoi(getenv("AF3_AQKV90")));
   return on && C == 128 && Wd == 128 && A >= 64;
@@ -602,6 +604,10 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   p.act = act; p.prevY = prevY; p.prevGate = prevGate; p.prevMask = prevMask;
   p.qScale = qScale; p.qShift = qShift; p.kScale = kScale; p.kShift = kShift;
   p.xqIn = xqIn; p.xkIn = xkIn; p.qg = qg; p.kv = kv; p.A = A; p.q1 = q1; p.eps = eps;
+  static const int tOn = getenv("AF3_AQKVT") ? atoi(getenv("AF3_AQKVT")) : 1;
+  const int tile = atomTile(A, tOn);
+  if (tile == 80) return launchQkvT<80>(p, preNormed);
+  if (tile == 96) return launchQkvT<96>(p, preNormed);
   if (preNormed) atomQkv90LnK<true><<<(unsigned)((A + 63) / 64), 512, Q4LN_SMEM, STREAM>>>(p);
   else           atomQkv90LnK<false><<<(unsigned)((A + 63) / 64), 512, Q4LN_SMEM, STREAM>>>(p);
 }
@@ -666,6 +672,10 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   p.act = act; p.y = y; p.gate = gate; p.scale = scale; p.shift = shift;
   p.out = out; p.tg = tg; p.postMask = postMask;
   p.A = A; p.q1 = q1; p.nChunks = nChunks; p.eps = eps;
+  static const int tOn = getenv("AF3_AFFNT") ? atoi(getenv("AF3_AFFNT")) : 1;
+  const int tile = up ? 0 : atomTile(A, tOn);
+  if (tile == 80) return launchFfnT<80>(p, hasTr2);
+  if (tile == 96) return launchFfnT<96>(p, hasTr2);
   const unsigned grid = (unsigned)((A + 63) / 64);
   if (up) {
     if (hasTr2) atomFfn90LnK<true, true><<<grid, 384, SM1_1, STREAM>>>(p);

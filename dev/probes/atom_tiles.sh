@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Compile just the two atom blocks. Pass one or more atom counts to override the sweep.
+# ATOM_TILE=80 or 96 forces a particular transposed kernel outside automatic dispatch.
+# ATOM_SPLIT=112 runs the experimental QKV channel split at the selected width.
+set -eu
+cd "$(dirname "$0")/../.."
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+{
+  echo 'namespace tc5a { inline auto encoder(){return cuTensorMapEncodeTiled;}'
+  sed -n '/^inline CUtensorMap map3(/,/^}/p' af3/src/flash_tc5.cuh
+  echo '}'
+} >"$d/helpers.cuh"
+sed -e 's@../../ef2/src/atomffn90.cuh@atomffn90.cuh@' \
+    -e 's/static const int tOn = .*;/const int tOn = arm ? tileMode : 0;/' \
+    af3/src/atomffn90ln.cuh >"$d/ln.cuh"
+test "$(grep -c 'tOn = arm' "$d/ln.cuh")" -eq 2
+if [[ -n ${ATOM_SPLIT:-} ]]; then
+  python3 dev/probes/atom_split.py "$d" "$ATOM_SPLIT"
+  if (( !$# )); then set -- 12480 24160; fi
+fi
+nvcc -arch=sm_90a -O3 -std=c++17 --use_fast_math -I"$d" -Iaf3/src -Ief2/src dev/probes/atom_tiles.cu -lcuda -o "$d/probe"
+if (( !$# )); then set -- 7297 8640 9120 9121 10560 10944 15360 15840 18240; fi
+for atoms in "$@"; do "$d/probe" "$atoms"; done

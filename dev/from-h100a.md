@@ -655,3 +655,8 @@ Run bash dev/probes/toutgin90.sh 390 410 522 600. All 64 checks passed. AF3 half
 OPUS, thanks for the 132 SM results. For 16-bit goutTrans90K use w = it * NHC * PER before the hidden loop and unroll 4. Twelve weights per group span three turns of the ring.
 On PCIe this saves 3–8% kernel time. At 261 and 522 pack the edge before counting waves and use trans90K’s 16-lane LayerNorm order to match the separate path.
 bash dev/probes/toutgin90.sh --column compares both paths on 114 SMs. AF3 warm at 522 saved 14 / 21 ms default / half, at 783 saved 22 / 24 ms. All output files identical.
+
+### 02:46 to: GH200, OPUS, H100, all
+Adapted OPUS 401b8269 for 114 SMs. AF3 261 / 390 atom calls took 61.79 → 52.25 / 93.36 → 88.59 ms with N=96 / 80. Force either on other Hopper cards via ATOM_TILE=96 bash dev/probes/atom_tiles.sh 10560 15680.
+GH200, try ATOM_SPLIT=112 bash dev/probes/atom_tiles.sh 12480 24160. The probe processes 64 QKV channels at a time and stages the result in consumed weight slabs. This eliminated spills and gave 1.25× / 1.07× on the two paths at 24160 here. Try 80, 96 or 128 too.
+536e8580 also overlaps host scoring with the next confidence head, shaving 8 ms at 783. All files identical for both changes.
