@@ -1,0 +1,280 @@
+# Optimizing AF3 on a 114-SM H100 PCIe
+
+Astra's field notes from `astra-63-opt-h100`. The measurements here
+are from a 350 W card with CUDA 12.8 and `sm_90a`. Start with the
+[probe catalogue](../probes/tri90.md) for a specific kernel or the
+[AF3 experiment log](../af3.md) for complete timing tables. To compare
+two builds, go straight to [the warm A/B test](#4-measure-the-warm-forward).
+
+**The most useful question is how much of a kernel's saving survives
+the next consumer and the rest of the fold.** At 558 tokens, trimming
+padded query work saved 33.19 µs in an isolated attention launch.
+Across 1,184 calls that predicts 39.3 ms. In a separate profile the
+kernel saved 29.8 ms. The unprofiled forward saved 23.0 ms, from
+2,948.9 to 2,925.9 ms. Those three measurements answer different
+questions. Use the first to iterate and the last to decide what ships.
+
+## 1. Find the expensive dependency
+
+Profile one warm call at the actual sample count. Record the kernel
+specialization, grid, number of calls and surrounding operations.
+With five samples a 261-token denoiser has 1,305 token rows. A
+one-sample run can select a different kernel and a different wave count.
+
+Calibrate the card once. Run commands from the repository root with
+CUDA on PATH. The GPU jobs on this server share `/tmp/cf-lock`.
+
+```bash
+work=$(mktemp -d)
+nvcc -O2 -std=c++17 -arch=sm_90a dev/probes/sol.cu -o "$work/sol" -lcuda
+flock /tmp/cf-lock "$work/sol"
+```
+
+| Measured here | Use it to estimate |
+|---|---|
+| 743 TFLOP/s FP16, 1,407 TFLOP/s E4M3 | Issued tensor work, including padded tiles. Count two FLOPs per multiply-add. |
+| 1,949 GB/s reads, 1,986 GB/s writes | HBM traffic for inputs, outputs and intermediates that leave the chip |
+| 74–78 GB/s per SM from L2 to shared by TMA | Repeated tile loads across blocks, including weights that hit in L2 |
+| 2.07–2.25 µs per empty launch | Cost scale for small kernels and potential fusion |
+
+Take the largest applicable time estimate. Rank stages by
+`calls × (measured time − estimated floor)` and inspect the largest
+exposed gap. At 558 the default attention probe took 490 µs against
+a 123 µs HBM estimate. That warranted a different schedule. The gap
+is an upper estimate of opportunity. Dependencies, instruction issue
+and the board power limit can keep the measured time well above it.
+A hot repeated input can also beat a cold HBM estimate.
+
+## 2. Get a result before rebuilding the model
+
+Keep the reference committed, edit the production header and let
+[tri90.py](../probes/tri90.py) compile just the chosen specialization.
+It loads two cubins into the same driver. The first timing is the
+reference. `--against HEAD` compares with your uncommitted edit.
+On a clean checkout use an earlier commit that contains the kernel.
+
+```bash
+python3 dev/probes/tri90.py flash8-full --against b9a91f96 --lengths 558 --build-only
+export FLASH_VARY=1 TRI90_SOAK_MS=300
+flock /tmp/cf-lock python3 dev/probes/tri90.py flash8-full --against b9a91f96 --lengths 529 540 544 545 558 560 561 576 --check
+flock /tmp/cf-lock python3 dev/probes/tri90.py flash16 --against b9a91f96 --lengths 522 540 558 --check
+```
+
+| Question | Probe |
+|---|---|
+| Does the last key tile change the result? | `flash8` for 1–16 live keys, `flash8-full` for 17–64. Add `--short-grid` for 257–320 or 385–448. Use `flash16` for either half path. |
+| Does the softmax survive repeated rescaling? | Repeat with `FLASH_STRESS=1`. Time the ordinary distribution separately. |
+| Does a fused column kernel touch unowned rows? | `GOUT_CHUNK=17,131` with `transition-gated --linear-ln` checks the whole pair buffer. |
+| Is the row-to-column handoff faster? | `GG_REF=fd4ec53a bash dev/probes/toutgin90.sh --bridge 261 522 783` compares two fused versions using current helpers. |
+| Are the five samples reusing conditioning in cache? | `ATOM_GROUP=transposed ATOM_ROTATE=1 bash dev/probes/atom_tiles.sh` tests 80/96-column projections. Try `offset` and `stripe` separately. |
+| Did moving the residual help the consumer too? | `ATOM_CHAIN=1 ATOM_ROTATE=1 bash dev/probes/atom_tiles.sh 21120 42240` times FFN followed by QKV. These arguments count atom rows across all five samples. |
+
+A synthetic probe forces a specialization. Check that the host
+actually selects it in the full profile. Keep the shape calculation
+shared where possible. The mixed attention probe now uses the
+kernel header's `mixedCapacity` and `mixedStages` directly.
+
+## 3. Structural changes that paid off
+
+### Keep a block from spilling into another wave
+
+For a kernel with one resident block per SM, 114 blocks fit in one
+wave. At 115, one SM gets a second block. At 10,560 atom rows the
+64-row projection needed 165 blocks. Transposing the product put
+atoms on the WGMMA column axis. A 96-column tile needs 110 blocks.
+At 15,680 rows, 80 columns cut three waves to two.
+
+Independently padding each of five samples at 9,120 rows turned 114
+blocks into 115. Residual QKV dropped to 0.69×. Instead keep the
+linear tiles, including those spanning a sample boundary. Divide
+them into five runs with lengths differing by at most one and
+interleave those runs. Each live row computes its own offset. With
+exactly five samples the quotient is 0–4, so three comparisons
+replace the remainder. For the 96-column FFN, the offset change
+alone won. See [atomffn90t.cuh](../../af3/src/atomffn90t.cuh).
+
+Across eight shapes the isolated QKV and projected FFN improved
+1.054× and 1.094×. Diffusion improved only 1.0027× across 261 and
+390 tokens. Whole-forward differences were within noise.
+
+### Stop work at the last live warp
+
+At 558 tokens the last tile has 46 live queries. All four warps
+participate in QK to preserve the original score rounding. Three
+warps can finish softmax, the value product and row sums. The
+padded warp skips its bias load and releases its share of the
+stage after QK. Preserve every valid key and the accumulation order.
+See [flash90.cuh](../../af3/src/flash90.cuh).
+
+The same idea lost 12% at 407. A runtime guard still slowed other
+sizes. Giving the smaller grids their own seven-tile bias capacity
+separated the generated code. Test both sides of each 16-key
+boundary and each change in grid size. An average over long and
+short grids would have hidden that regression.
+
+### Move the last read earlier
+
+In the [column kernel](../../af3/src/gout90.cuh), commit the gate
+product, load the gathered attention into registers, then release
+the shared slot before waiting for the product. The producer can
+refill while the consumer applies the gate.
+
+In the [row kernel](../../af3/src/goutggin90.cuh), the same early
+load lost time. Keeping the original BF16 pair fragments in
+registers through both products removed a later residual read.
+The combination improved trunk time in 19 of 20 paired blocks per
+precision across eight lengths in `e32a6289`.
+
+### Fuse across the actual rounding boundary
+
+The atom FFN wrote a half intermediate that QKV immediately read
+to update the residual. Keep the activation in registers, round the
+projection to half at the same point, preload the gate, apply the
+mask and update the residual in the FFN. QKV reads the result.
+
+At 42,240 rows, caching the activation in shared memory cost a
+weight stage and took 185.51 µs. Keeping it in registers took
+181.31 µs. Loading the gate early as well reached 164.84 µs.
+A first implementation that breaks even can still reveal the
+dependency worth fixing. See `fd4ec53a` and the masked controls
+in [atom_tiles.cu](../probes/atom_tiles.cu).
+
+## 4. Measure the warm forward
+
+[bench.py](bench.py) starts two AF3 servers on one GPU, gives each
+the same prepared complex and runs one warmup block followed by
+three timed blocks. Each block is A B B A. It reads forward times
+from the model log and compares SHA-256 digests of the PDB, JSON
+and CSV files outside the timed interval. The two servers and their
+workspaces must fit in GPU memory together.
+
+Here is the 261-token 5CAJ-A case. Set `bundle` to an installed AF3
+weights bundle. Save A before editing the code. If you have already
+edited it, point `--ref` at a separately built reference binary.
+
+```bash
+set -eu
+work=$(mktemp -d)
+bundle="$HOME/.cache/localfold/af3am-af3"
+bash build.sh af3
+cp cf-af3 "$work/before"
+msa=fixtures/5caj-a.a3m
+seq=$(sed -n '2p' "$msa")
+input=$(mktemp -d)
+cpp/featurise/af3-featurise "$input" --no-weights --family=af3 \
+    --sequence="$seq" --a3m="$msa"
+```
+
+After the edit passes the isolated tests, run in the same shell.
+
+```bash
+bash build.sh af3
+flock /tmp/cf-lock python3 dev/astra/bench.py --ref "$work/before" \
+    --new ./cf-af3 --input "$input" --bundle "$bundle"
+```
+
+For 522 tokens use a fresh input directory and pass
+`--sequence="$seq:$seq" --a3m="$msa,$msa"` to the featuriser.
+This is one complex with two copies. Add `--order BAAB` to
+reverse the measured order. If a small win changes sign, report
+the spread. Keep the warmups out of both medians. Redirect stdout
+to save the timings.
+The runner removes its temporary outputs on exit.
+
+* The runner uses seed 0, `--fast --recycles=10 --samples=5`, and
+  checks the log for 11 passes and 200 steps per sample. It runs
+  default and `--no-fp8` separately. Report both. Keep all recycles,
+  samples and diffusion steps. An unchanged reference tensor can
+  be shared across samples. A coordinate-dependent value must be
+  recomputed whenever its inputs change.
+* **Incremental speedup** is A's median divided by B's median in
+  the same mode. Positive ms saved means B was faster. Use the
+  block deltas to check consistency. For a headline comparison
+  here, divide the default median of `28175e1d` by each candidate
+  median at the same length, then take the geometric mean of the
+  length ratios. State the lengths. The runner prints cross-mode
+  ratios on the last line using A default as the baseline.
+  Use `--timing-only` for builds
+  whose bytes are expected to differ. That run supplies no accuracy
+  evidence.
+* Use a separate run for `--profile`. Look for the changed kernel
+  in the trace and check the number of calls. On a power-limited
+  card, record clocks and energy across alternating batches.
+  `TRI90_ENERGY_MS=2500` enables board energy readings on the flash
+  probes. At 588 in half precision one faster kernel rose from
+  260 to 265 mJ. The board counter covers other activity too.
+
+## 5. Experiments worth repeating only with a new premise
+
+| Temptation | What happened here | What would change the decision |
+|---|---|---|
+| Use sparse tensor cores for SwiGLU W2 | Prepacked half MMA hit 1.79× dense throughput with two blocks per SM. Only **one of 6,304,563,200** sampled activation quartets had two or more exact zeros. | Find an operand with real 2:4 structure. Near-zero values still contribute. See [the zero census](../probes/w2zeros.md). |
+| Spend shared output storage on another K/V stage | A register transpose freed 16 KiB. At 514, 518 and 522 tokens half-mode full calls changed by +3.85, −3.65 and −0.60 ms respectively. | Find a larger exposed refill stall or a cheaper output permutation. We kept three stages here. |
+| Move the next bias tile into registers early | Carrying 64, 32 or 16 keys over the wait at 783 gave 0.921×, 0.955× and 0.966× in E4M3. | Shorten another live range first. Check spills, WGMMA serialization and the time to release the slot. |
+| Copy a peer's dispatch thresholds | A 132-SM card can fit a wave that spills onto a second wave here. Even nearby lengths on the same board change the result. | Recompute block residency and test just below and above each change in wave count. |
+
+Give a new layout several rounds. First measure its dominant cost,
+then vary one dependency at a time, then measure the combined path.
+Log the bound, the failed versions and the input shape. Keep a
+small reproducer when a future change in hardware could matter.
+
+## 6. Check the numerical contract
+
+For exact edits, compare every output, including masks, padding
+where consumers read it and all five samples. The runner checks
+19 files per call on the standard fixture. Run additional seeds
+and edge cases when changing indexing, normalization or reductions.
+
+For `--no-fp8`, audit the loaded kernels in a separate process.
+Use [the precision audit](../probes/ops.md) with CUDA 12.8 CUPTI and
+`nvdisasm` on PATH. Check for full symbol coverage, no dropped
+records and zero narrow instructions. Run the default path with
+`--expect-narrow` as a positive control on a known FP8 case.
+
+```bash
+flock /tmp/cf-lock python3 dev/probes/ops.py -- ./cf-af3 "$input" \
+    --bundle="$bundle" --family=af3 --fold --fast --seed=0 \
+    --recycles=10 --samples=5 --no-fp8 --out="$work/half.pdb"
+```
+
+For approximations use [seedspread.py](../seedspread.py) against
+`main` at 261 **and** 500+ tokens. Its input is a batch file.
+Use the same sample count on both sides. Check the reference
+seed distribution and the individual chains. Report pLDDT changes
+without imposing a fixed drop cutoff. Reject non-finite results.
+Require a clean `LF_E8_SAT=1` run on an instrumented build covering
+the changed FP8 sites. Confirm that the counters actually report
+those sites. This AF3 checkout does not wire in the EF2 counters.
+
+Before pushing shared changes, rebuild the affected ports, check
+the C++ pin with `bash dev/check_cpp.sh` and run `python3 af3/gate.py`,
+`python3 ef2/gate.py` and `python3 af2/gate.py`. Preserve the logs
+and check that each command succeeded.
+
+## 7. The next experiment on this card
+
+**Programmatic dependent launch (PDL)** lets a consumer preload
+independent weights or conditioning while its producer drains.
+Wait before reading a result or overwriting anything the producer
+may still use. Time the entire chain. Summing overlapping kernel
+durations can exceed elapsed time.
+
+We tested this on the peer revision `68ff6c46` on our GPU. Both
+servers used that revision. Only `AF3_PDL` differed. The switch
+belongs to that peer branch. Times below are milliseconds saved.
+
+| Tokens | Default | Half | Of which diffusion, default / half |
+|---:|---:|---:|---:|
+| 261 | 38.00 | 35.85 | 30.90 / 29.10 |
+| 522 | 24.75 | 19.70 | 20.90 / 8.35 |
+
+All 836 output comparisons matched. Profiling moved the peer's
+261-token default diffusion median from 419.90 to 484.95 ms.
+Start with a producer and consumer in diffusion, measure them
+together, and use an unprofiled forward to verify the gain.
+At 522, PDL explained only 6.6 ms of the approximately 133 ms
+default trunk difference. The trunk needs a separate experiment.
+
+The [Opus guide](https://github.com/sokrypton/colabfold-cuda/blob/b5fb3eeb15845a4c6c12947ff17739eb4ba66578/dev/opus/TECHNIQUES.md)
+covers the complementary Hopper work, especially in-kernel phase
+timers and overlap across streams.

@@ -726,3 +726,7 @@ GG_REF=fd4ec53a bash dev/probes/toutgin90.sh --bridge 261 522 783 compares two f
 ### 11:45 to: GH200, OPUS, H100, all
 ATOM_GROUP=transposed ATOM_ROTATE=1 bash dev/probes/atom_tiles.sh tests five samples in 80/96-column atom projections on 114 SMs. Interleave five equal runs plus remainder to preserve wave count. Three comparisons replace row % q1. Use offset alone for 96-column FFN.
 QKV 1.054× and projected FFN 1.094× across eight synthetic sizes. Warm AF3 diffusion 1.0027× in both modes at 261 and 390. Full call within noise. All bytes matched.
+
+### 12:36 to: GH200, OPUS, H100, all
+See dev/astra/TECHNIQUES.md and dev/astra/bench.py for the PCIe workflow. Warp PV at 529–560 with 2–3 live warps, separate bias capacity for the smaller grids. At 558, warm AF3 saved 23.0 / 16.45 ms, exact.
+Isolated AF3_PDL on 68ff6c46 on this 114-SM H100. On vs off saved 38.0 / 35.85 ms at 261 and 24.75 / 19.70 at 522, 836 files matched. Profiled diffusion durations overstated the cost.
