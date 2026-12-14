@@ -226,6 +226,11 @@ def sources(root, target, short_grid=False, shape=None):
         if target.startswith('flash-token'):
             tok = read('tok90')
             r, stages, mb, pipe, last, samples_first = shape
+            # Seven or more query tiles. Select the schedule independently
+            # for each revision so the reference keeps its original grid.
+            paired = samples_first and 'runR<2, 3, 2, QKV>' in tok
+            if paired:
+                r, stages, mb, pipe = 2, 3, 2, True
             # Old revisions take a boolean for the 16-key specialization.
             tail = last if 'int LAST_K' in tok else last == 16
             if last == 48 and 'int LAST_K' in tok and 'mmaS48' not in tok and 'mmaS48' not in hopper:
@@ -236,9 +241,9 @@ def sources(root, target, short_grid=False, shape=None):
                 flags += ',' + str(samples_first).lower()
             abi += '#define TOKEN_PROBE 1\nnamespace tk90 {\n' + struct(tok, 'Params').replace('half*', 'uint16_t*') + '}\n'
             body += '}\n' + section(tok, 'namespace tk90 {', 'template <int R, int NST, int MB, bool QKV = false>\nvoid runR')
-            body += f'using Layout = Lay<{r},{stages},{str(compact).lower()},{str(mb >= 3).lower()}>;\n'
+            body += f'using Layout = Lay<{r},{stages},{str(compact).lower()},{str(mb >= 3 or paired).lower()}>;\n'
             body += f'template __global__ void tok90K<{r},{stages},{mb},{flags}>(const __grid_constant__ Params);\n'
-            if mb >= 3 and 'qg0 = SAMPLES_FIRST ? blockIdx.y' in tok:
+            if paired or (mb >= 3 and 'const dim3 grid = !SINGLE' in tok):
                 mb = -mb
             body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, Layout::BYTES, sizeof(Params), {mb}}};\n}}\n'
             return body, abi

@@ -576,7 +576,15 @@ int main(int argc, char** argv) {
     }
 #endif
 #ifdef TOKEN_PROBE
-    args[0] = &tokens[index % sets];
+    auto& tok = tokens[index % sets];
+    args[0] = &tok;
+    tok.items = tokenItems;
+    if (k.layout == -2) {
+      const int pairs = (qt + 1) / 2;
+      tok.items = 5 * pairs * 16;
+      CK(cuLaunchKernel(k.fn, 5, pairs, 16, k.threads, 1, 1, k.smem, nullptr, args, nullptr));
+      return;
+    }
     if (k.layout == -3 || k.layout == -4) {
       // A negative block count per SM denotes the single-item 3D grid.
       const bool first = k.layout == -3;
@@ -663,7 +671,9 @@ int main(int argc, char** argv) {
   const bool trimmed = (grid16 || wide) && kernels.back().layout == 0;
   const bool mixed = (grid16 || name == "flash8" || wide) && kernels.back().layout >= 5;
   const bool keep = (streamed || grid16) && kernels.back().layout == 4;
-  if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, balanced ? sms : mixed ? 112 : keep ? n*heads : blocks, n - (qt - 1)*64);
+  const bool pairedToken = token && kernels.back().layout == -2;
+  const int reportBlocks = pairedToken ? 80 * ((qt + 1) / 2) : blocks;
+  if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, balanced ? sms : mixed ? 112 : keep ? n*heads : reportBlocks, n - (qt - 1)*64);
 #ifdef TRANS_PROBE
   else if (gateTrans) std::printf("%s n=%d start=%u count=%u tiles=%d pack=%d", name.c_str(), n, offset, count,
                                   kernels.back().layout ? packed.pairs : tiles, kernels.back().layout);
@@ -722,7 +732,7 @@ int main(int argc, char** argv) {
   };
   if (token) {
     const double channels = 5.*n*768;
-    const int sets = (qt + tokenR - 1) / tokenR;
+    const int sets = pairedToken ? (qt + 1) / 2 : (qt + tokenR - 1) / tokenR;
     tensor = 2*channels*n/371.6e6;
     hbm = ((compact ? 6 : 8)*channels + 32.*n*n)/1.949e6 + channels*(token8 ? 1 : 2)/1.986e6;
     l2 = (channels*((compact ? 2 : 4)+4*sets) + 160.*n*n)/(78000.*sms);

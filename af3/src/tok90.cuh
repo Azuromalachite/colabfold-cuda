@@ -17,11 +17,10 @@ template <int R, int NST, bool QKV = false, bool SINGLE = false> struct Lay {
   static constexpr int QG = R * (QKV ? 1 : 2) * KV_B;                                   // an item's queries and gates: Q r, G r ... (96-byte rows, two slots)
   // One work item per block needs no next query buffer. Each warp
   // stages its result over its own 16 query rows after consuming Q.
-  static_assert(!SINGLE || R == 1);
   static constexpr int QGS = NST * STAGE, YS = QGS + (SINGLE ? 0 : 2 * QG);
   static constexpr int BARS = YS + (SINGLE ? QG : R * BQ * D * 2);
   static constexpr int BYTES = BARS + (2 * NST + 4 + (R == 2 && !QKV ? NST : 0)) * 8 + 1024;
-  static constexpr int THREADS = R * 128 + (SINGLE && NST == 3 ? 128 : 32);
+  static constexpr int THREADS = R * 128 + (SINGLE && R == 2 ? 128 : 32);
 };
 
 struct Params {
@@ -49,7 +48,7 @@ FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
 
 // (E8: the output e4m3 at p.e8 - a template parameter: tested at run time it cost every launch)
 template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, int LAST_K = BK, bool SAMPLES_FIRST = false, bool Early = false>
-__global__ void __launch_bounds__(R * 128 + (MB == 3 ? 128 : 32), MB) tok90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) tok90K(const __grid_constant__ Params p) {
 #if LF_FL90
 #ifdef LF_AF3_DIFF_PDL
   if constexpr (Early) diffpdl::depend();
@@ -59,9 +58,10 @@ __global__ void __launch_bounds__(R * 128 + (MB == 3 ? 128 : 32), MB) tok90K(con
   // neither query group can lose V before its final PV completes.
   constexpr bool SPLIT_V = R == 2 && SAMPLES_FIRST && !PIPE && !QKV;
   constexpr bool SHORT_K = LAST_K < BK;
-  constexpr bool SINGLE = MB >= 3;
+  constexpr bool paired = R == 2 && MB == 2;
+  constexpr bool SINGLE = MB == 4 || paired;
   using L = Lay<R, NST, QKV, SINGLE>;
-  static_assert(L::THREADS == R * 128 + (MB == 3 ? 128 : 32));
+  static_assert(L::THREADS == R * 128 + (R == 2 && MB == 2 ? 128 : 32));
   extern __shared__ uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
@@ -72,18 +72,24 @@ __global__ void __launch_bounds__(R * 128 + (MB == 3 ? 128 : 32), MB) tok90K(con
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, n = p.n;
   const int QT = (n + BQ - 1) / BQ, QGN = (QT + R - 1) / R;
   const int tiles = (n + BK - 1) / BK, Wd = p.heads * D;
+  // A pair with no second query tile needs just four empty-barrier
+  // arrivals. Its second consumer exits after shared initialization.
+  static_assert(!paired || (SAMPLES_FIRST && PIPE));
+  const int group = SAMPLES_FIRST ? blockIdx.y : blockIdx.x;
+  const int live = paired && (group * 2 + 1) * BQ >= n ? 1 : R;
   if (tid == 0) {
-    for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * R); }
+    for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * live); }
     if constexpr (SPLIT_V) for (int s = 0; s < NST; ++s) barInit(vFull + s, 1);
     for (int s = 0; s < 2; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 4 * R); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
+  if (paired && wg == 1 && live == 1) return;
   // Group the five samples of a query tile so they fetch the same
   // bias together. Keep adjacent query groups on the same head for K/V.
   auto locate = [&](int item, int& qg0, int& h, int& row) {
     if constexpr (SINGLE) {
-      qg0 = SAMPLES_FIRST ? blockIdx.y : blockIdx.x;
+      qg0 = group * R;
       h = SAMPLES_FIRST ? blockIdx.z : blockIdx.y;
       row = SAMPLES_FIRST ? blockIdx.x : blockIdx.z;
     } else if constexpr (SAMPLES_FIRST) {
@@ -99,9 +105,9 @@ __global__ void __launch_bounds__(R * 128 + (MB == 3 ? 128 : 32), MB) tok90K(con
     }
   };
   if (wg == R) {                          // ---- the loads
-    // With three blocks per SM, a full loader warpgroup can donate
-    // registers to the consumer (32 + 128 per thread across the two groups).
-    if constexpr (MB == 3) asm volatile("setmaxnreg.dec.sync.aligned.u32 32;" ::: "memory");
+    // Two resident blocks, 80 registers per thread on average.
+    // The full loader group gives each consumer 24 more (32 + 104 + 104).
+    if constexpr (paired) asm volatile("setmaxnreg.dec.sync.aligned.u32 32;" ::: "memory");
     if (tid == R * 128) {
       uint32_t u = 0, k = 0;
       auto issueQG = [&](int item, uint32_t kk) {
@@ -109,11 +115,14 @@ __global__ void __launch_bounds__(R * 128 + (MB == 3 ? 128 : 32), MB) tok90K(con
         locate(item, qg0, h, row);
         if (kk >= 2) barWait(qEmpty + (kk & 1), ((kk >> 1) - 1) & 1);
         const uint32_t qg = su(smem) + L::QGS + (kk & 1) * L::QG;
-        barExpect(qFull + (kk & 1), L::QG);
+        // Paired blocks reuse the second Q slot's barrier for the gate.
+        // Only Q must be ready before starting the first score tile.
+        barExpect(qFull + (kk & 1), live * (QKV || paired ? 1 : 2) * KV_B);
+        if constexpr (paired && !QKV) barExpect(qFull + 1, live * KV_B);
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
+        for (int r = 0; r < R; ++r) if (r < live) {
           tma3(qg + r * (QKV ? 1 : 2) * KV_B, &p.mg, qFull + (kk & 1), h * D, (qg0 + r) * BQ, row);
-          if constexpr (!QKV) tma3(qg + r * 2 * KV_B + KV_B, &p.mg, qFull + (kk & 1), 3 * Wd + h * D, (qg0 + r) * BQ, row);
+          if constexpr (!QKV) tma3(qg + r * 2 * KV_B + KV_B, &p.mg, qFull + (paired ? 1 : (kk & 1)), 3 * Wd + h * D, (qg0 + r) * BQ, row);
         }
       };
       if ((int)blockIdx.x < p.items) issueQG(blockIdx.x, 0);
@@ -126,7 +135,7 @@ __global__ void __launch_bounds__(R * 128 + (MB == 3 ? 128 : 32), MB) tok90K(con
           if (u >= NST) barWait(empty + s, ((u / NST) - 1) & 1);
           const uint32_t st = su(smem) + s * L::STAGE;
           uint64_t* vReady = (SPLIT_V ? vFull : full) + s;
-          barExpect(full + s, L::STAGE - (SPLIT_V ? KV_B : 0));
+          barExpect(full + s, L::STAGE - (R - live) * BIAS_B - (SPLIT_V ? KV_B : 0));
           if constexpr (SPLIT_V) barExpect(vReady, KV_B);
           auto loadK = [&] {
             tma3(st + R * BIAS_B,               &p.mq32, full + s, Wd + h * D,          t * BK, row);
@@ -134,7 +143,7 @@ __global__ void __launch_bounds__(R * 128 + (MB == 3 ? 128 : 32), MB) tok90K(con
           };
           if constexpr (SPLIT_V) loadK();
 #pragma unroll
-          for (int r = 0; r < R; ++r) tma3(st + r * BIAS_B, &p.mb, full + s, t * BK, (qg0 + r) * BQ, h);
+          for (int r = 0; r < R; ++r) if (r < live) tma3(st + r * BIAS_B, &p.mb, full + s, t * BK, (qg0 + r) * BQ, h);
           if constexpr (!SPLIT_V) loadK();
           tma3(st + R * BIAS_B + KV_B,        &p.mq32, vReady, 2 * Wd + h * D,      t * BK, row);
           tma3(st + R * BIAS_B + KV_B + PL32, &p.mq,   vReady, 2 * Wd + h * D + 32, t * BK, row);
@@ -145,11 +154,12 @@ __global__ void __launch_bounds__(R * 128 + (MB == 3 ? 128 : 32), MB) tok90K(con
     return;
   }
   // ---- query tile wg's softmax: this thread rows g and g + 8 of the warp's 16 queries, columns 2 tig (+1) of each 8-key block
-  if constexpr (MB == 3) asm volatile("setmaxnreg.inc.sync.aligned.u32 128;" ::: "memory");
+  if constexpr (paired) asm volatile("setmaxnreg.inc.sync.aligned.u32 104;" ::: "memory");
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const float qs = p.scale * LOG2E;
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
-  half* Ys = reinterpret_cast<half*>(smem + L::YS) + (size_t)(wg * 4 + warp) * 16 * D;
+  // With two consumers, leave the gate plane between the two reused Q planes.
+  half* Ys = reinterpret_cast<half*>(smem + L::YS) + (size_t)(wg * (SINGLE && !QKV ? 8 : 4) + warp) * 16 * D;
   uint32_t u = 0, k = 0;
   for (int item = blockIdx.x; item < p.items; item += gridDim.x, ++k) {
     int qg0, h, row;
@@ -308,7 +318,7 @@ __global__ void __launch_bounds__(R * 128 + (MB == 3 ? 128 : 32), MB) tok90K(con
 
     // Start the short QK while the preceding PV is in flight. Keeping
     // both in this loop was faster than carrying PV across the exit.
-    constexpr bool overlapTail = SHORT_K && (MB == 3 || (R == 2 && (QKV || PIPE)));
+    constexpr bool overlapTail = SHORT_K && (R == 2 && (QKV || PIPE));
     const int fullTiles = tiles - int(SHORT_K);
     if constexpr (R == 1 || QKV || PIPE) {
       // Pipelined PV(t) + QK(t+1): overlaps tile t+1's bias ldmatrix + Q K^T with tile t's P V (zero C751x, zero spills)
@@ -390,6 +400,7 @@ __global__ void __launch_bounds__(R * 128 + (MB == 3 ? 128 : 32), MB) tok90K(con
       if (lane == 0) barArrive(empty + s);
       ++u;
     }
+    if constexpr (paired && !QKV) barWait(qFull + 1, 0);
     if constexpr (SINGLE) loadGate();
     l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
     l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
@@ -434,7 +445,8 @@ __global__ void __launch_bounds__(R * 128 + (MB == 3 ? 128 : 32), MB) tok90K(con
 
 template <int R, int NST, int MB, bool QKV = false>
 void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
-  constexpr bool SINGLE = MB >= 3;
+  constexpr bool paired = R == 2 && MB == 2;
+  constexpr bool SINGLE = MB == 4 || paired;
   using L = Lay<R, NST, QKV, SINGLE>;
   static_assert(L::BYTES * MB <= 232448, "tok90 shared memory");
   const size_t W = (size_t)heads * D;
@@ -458,7 +470,7 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
     constexpr bool E8 = decltype(e8Tag)::value, PIPE = decltype(pipeTag)::value;
     auto dispatch = [&](auto tail, auto samplesFirst) {
       const dim3 grid = !SINGLE ? dim3(std::min(p.items, sms * MB)) :
-          (decltype(samplesFirst)::value ? dim3(rows, QT, heads) : dim3(QT, heads, rows));
+          (decltype(samplesFirst)::value ? dim3(rows, (QT + R - 1) / R, heads) : dim3(QT, heads, rows));
       auto kernel = tok90K<R, NST, MB, E8, QKV, PIPE, decltype(tail)::value, decltype(samplesFirst)::value>;
 #ifdef LF_AF3_DIFF_PDL
       if constexpr (R == 1 && MB == 4 && !QKV) {
@@ -475,16 +487,20 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
       kernel<<<grid, L::THREADS, L::BYTES, STREAM>>>(p);
     };
     auto go = [&](auto tail) {
-      if constexpr (R == 2 || MB == 3) {
-        if (sms == 114 && rows == 5 && heads == 16 && n >= 385)
-          return dispatch(tail, std::true_type{});
+      if constexpr (paired) {
+        dispatch(tail, std::true_type{});
+      } else {
+        if constexpr (R == 2) {
+          if (sms == 114 && rows == 5 && heads == 16 && n >= 385)
+            return dispatch(tail, std::true_type{});
+        }
+        dispatch(tail, std::false_type{});
       }
-      dispatch(tail, std::false_type{});
     };
     if (sms == 114 && n >= 128) {
       const int last = (n - 1) % BK + 1;
       if (last <= 16) return go(std::integral_constant<int, 16>{});
-      if constexpr (!QKV && MB != 2) {
+      if constexpr (!QKV && (MB != 2 || paired)) {
         if (last <= 32 && rows == 5 && heads == 16) return go(std::integral_constant<int, 32>{});
         if (last <= 48 && rows == 5 && heads == 16) return go(std::integral_constant<int, 48>{});
       }
@@ -497,8 +513,8 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
       if (p.e8 <= 0.f && heads == 16 && n >= 385) return launch(std::false_type{}, std::true_type{});
     }
   }
-  if (p.e8 > 0.f) launch(std::true_type{}, std::false_type{});
-  else launch(std::false_type{}, std::false_type{});
+  if (p.e8 > 0.f) launch(std::true_type{}, std::bool_constant<paired>{});
+  else launch(std::false_type{}, std::bool_constant<paired>{});
 }
 // the shipped forms, by test_tok90 on a GH200 (us a call over 24 back to back, against flashGridHalf's 64-key form; one sample):
 // one query tile a block and two blocks an SM - 256 tokens 6.0 / 9.1, 384 7.5 / 11.7, 512 8.8 / 13.9, 768 13.8 / 23.8,
@@ -509,11 +525,12 @@ template <bool QKV = false>
 inline void run(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   // Five samples at 16 heads give 80 items per query tile. Four blocks
-  // per SM cover five tiles in one wave. At nine tiles a third
-  // K/V stage pays for the repeated reads.
+  // per SM cover five tiles in one wave. From seven tiles, two
+  // independent blocks per SM each share three K/V stages across
+  // two queries. Adjacent samples fetch the same bias from L2.
   if (sms == 114 && rows == 5 && heads == 16) {
     if (n >= 193 && n <= 384) return runR<1, 2, 4, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
-    if (n >= 513 && n <= 576) return runR<1, 3, 3, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+    if (n >= 385) return runR<2, 3, 2, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   }
   if (n <= 1024 && rows * heads * ((n + BQ - 1) / BQ) <= (size_t)4 * sms) runR<1, 4, 2, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   else runR<2, 4, 1, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);

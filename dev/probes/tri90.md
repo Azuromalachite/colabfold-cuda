@@ -301,6 +301,16 @@ python3 dev/probes/tri90.py flash-token --against f83dc534 --lengths 208 209 219
 FLASH_VARY=1 FLASH_STRESS=1 TOKEN_ROTATE=1 python3 dev/probes/tri90.py flash-token8 --against 1167a854 --lengths 261 390 522 783 1044 1305 --check
 ```
 
+At 385 tokens and above, the paired layout uses a grid of five
+samples × ceil(tokens / 128) query pairs × 16 heads. Each pair
+fetches K/V once. The displayed block count and L2 floor refer
+to the candidate. At 522 this changes both quantities relative
+to the older grid of individual query tiles.
+
+```sh
+TOKEN_ROTATE=1 FLASH_VARY=1 python3 dev/probes/tri90.py flash-token8 --against b8a9be97 --lengths 384 385 522 783 1305 --check
+```
+
 The tensor estimate counts QK and PV on live tokens. HBM counts
 each input once, including one pair bias and five outputs. L2
 counts K/V per query group and the pair bias per sample. The

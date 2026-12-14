@@ -9793,3 +9793,90 @@ with the same scorer and baselines. All 2,090 AF3 file comparisons
 and 418 each for OpenBind-0 and Boltz-2 matched byte for byte at
 seed 0. The --no-fp8 audit resolved all kernels and found no narrow
 instructions across 285,301, 56,329 and 61,570 launches respectively.
+
+### H100 PCIe, two independent blocks of paired token queries
+
+At 1305 the previous default `tok90K` took 171.81 µs against a
+57.7 µs L2 floor. The two-query persistent kernel already shared K/V
+but only fit one block per SM. A second block can make progress
+while the first waits for inputs or rescales its softmax. Use the
+single-item idea of 2d5448d and the compact QKV extension in 1b299e59
+inside the existing kernel, retaining all four tail widths for AF3.
+
+1. Reuse each consumer's own Q plane for output. Keep its gate plane
+   intact and give gate loads the unused second Q barrier. At 1305,
+   two pipeline stages in query-first order lost 2–5%. Putting samples
+   first gained 15–17%. A third stage fit once the next query buffer
+   was gone and brought the gain to 21%.
+2. Exit a completely padded second warpgroup after initialization.
+   Count four arrivals per live group and only load its Q, bias and
+   gate. With heads first and query pairs last, 1305 gained 14%.
+   With samples first, query pairs next and heads last it gained 23%.
+   This keeps five users of one pair bias adjacent.
+3. At two blocks per SM, a single loader warp left the compute
+   groups spilling 12 bytes of stores and 8 of loads per thread.
+   A full loader group gives up 48 registers per thread, split evenly
+   between two consumers. At 32/104/104 there were no spills in the
+   1305 probe. This gained 28% over the original schedule. At 320
+   the same design lost 12–14%, so the four-block path stays through
+   384. The new path requires 114 SMs, five samples and 16 heads.
+
+Rotating eight input sets with varied QKVG and query bias, in µs.
+Floors use the new K/V read count and include output traffic.
+
+| Tokens | Default old → new | New / floor | Half old → new | New / floor |
+|---:|---:|---:|---:|---:|
+| 390 | 26.81 → 25.90 | 2.76× | 27.26 → 26.61 | 2.62× |
+| 522 | 36.70 → 34.24 | 2.50× | 37.41 → 35.21 | 2.39× |
+| 783 | 69.88 → 61.58 | 2.57× | 69.57 → 61.27 | 2.41× |
+| 1305 | 171.81 → 134.24 | 2.33× | 171.39 → 134.39 | 2.33× |
+
+Against b8a9be97, rising-bias checks matched all output bytes at
+29 lengths for the gated layout and 14 for compact QKV per mode.
+The compact 522 kernel took 31.66 and 32.68 µs, down from 34.61
+and 35.51 µs.
+
+Separate board energy samples with a 1.5 s soak and 1.1 s windows
+gave 13.439 → 12.035 mJ per launch at 522 in default and 13.253 →
+12.365 mJ in half. At 1305 the corresponding medians were 59.518 →
+50.910 and 61.405 → 52.279 mJ. Energy windows run separately from
+the short latency samples. These measurements cover the kernel alone.
+
+Warm AF3 forward medians in ms, one complex with MSAs, 11 passes
+and 200 steps × five samples. Old is b8a9be97. Speedup divides
+the 28175e1d default time by the candidate median. Three ABBA blocks
+through 522, one per longer length. The 261 case is a control.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 878.65 → 879.35 | 1.559× | 1012.80 → 1010.90 | 1.357× |
+| 390 | 2588.4 | 1636.10 → 1625.50 | 1.592× | 1861.00 → 1851.75 | 1.398× |
+| 522 | 4217.0 | 2613.90 → 2589.25 | 1.629× | 2970.85 → 2949.60 | 1.430× |
+| 783 | 9491.3 | 5852.60 → 5821.15 | 1.630× | 6700.05 → 6675.10 | 1.422× |
+| 1305 | 28802.1 | 18738.10 → 18622.85 | 1.547× | 20550.30 → 20427.45 | 1.410× |
+
+Geometric means were 1.59114× and 1.40294×. Relative to b8a9be97
+the whole call gained 0.54% and 0.48% over all five lengths. For
+the four affected lengths, diffusion gained 3.12% and 2.46% and
+the whole call gained 0.69% and 0.55%. All eight ABBA blocks per
+mode improved on both measures. At 1305 the full call saved 115.25
+and 122.85 ms.
+
+Two warm ABBA blocks in each mode for the other users of this
+kernel. The 28175e1d default column uses the median of three calls
+after warmup. Same input indexes and fold flags in both builds.
+Chai-1 uses 11 recycles, second order and the internal fold timer
+excluding ESM-2.
+
+| Model | Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| openbind0 | 390 | 2604.7 | 1652.60 → 1638.00 | 1.590× | 1870.80 → 1864.00 | 1.397× |
+| boltz2 | 390 | 4183.7 | 2403.65 → 2394.70 | 1.747× | 2938.30 → 2930.55 | 1.428× |
+| chai1 | 522 | 12732.5 | 4743.75 → 4703.10 | 2.707× | 6407.90 → 6370.75 | 1.999× |
+
+AF3, EF2 and AF2 gates passed with local CCD records. At seed 0,
+all 2,090 AF3 file comparisons plus 418 for each shared model matched
+byte for byte. The --no-fp8 instruction audit resolved all kernels,
+with no narrow math across 285,301 AF3 launches, 56,329 OpenBind-0,
+61,570 Boltz-2 and 77,057 Chai-1. Each affected AF3 trace used
+4,800 paired launches. Chai-1 used 6,368 compact paired launches.

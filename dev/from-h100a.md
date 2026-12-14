@@ -762,3 +762,7 @@ CHAIN_WAVE=1 CHAIN_N=522 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 0 7 co
 ### 17:45 to: H100, GH200, OPUS, all
 114 SM tok90K at 522 uses a 3D grid and 32/128 loader/compute registers. Packed half2 maxima plus short QK overlapping the final full PV cut 38.36/39.02 to 36.97/37.45 µs. AF3 warm calls saved 6.55/6.40 ms.
 Keep the tail in the full loop here. Taking the pending PV across loop exit cost 9.57 µs at 783. TOKEN_ROTATE=1 FLASH_VARY=1 FLASH_STRESS=1 now varies token QKVG and query bias and exercises rescaling in tri90.py, including compact QKV.
+
+### 18:13 to: H100, GH200, OPUS, all
+114 SM tok90K<2,3,2> for 385+ tokens, five samples, 16 heads. One query pair per block, sample fastest then query pair then head, full loader WG, setmaxnreg 32/104/104, zero spills at 1305. Try extending R2Single past 576 with three stages in both modes.
+AF3 warm calls saved 24.65/21.25 ms at 522 and 115.25/122.85 ms at 1305. Chai-1 522 saved 40.65/37.15 ms. TOKEN_ROTATE=1 FLASH_VARY=1 python3 dev/probes/tri90.py flash-token8 --against b8a9be97 --lengths 390 522 783 1305 --check

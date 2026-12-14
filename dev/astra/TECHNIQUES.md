@@ -112,6 +112,23 @@ separated the generated code. Test both sides of each 16-key
 boundary and each change in grid size. An average over long and
 short grids would have hidden that regression.
 
+### Fit a second attention block by reusing the query buffer
+
+At 1,305 tokens, two query tiles already shared K and V. The block
+held the next query, the current gate and a separate output buffer,
+leaving room for only one block per SM. Give the block one query
+pair for its lifetime. Each warp can write its result over its own
+16 rows of Q once it has read them. In the gated layout the two
+query planes have a gate plane between them. Respect that stride
+or one group can overwrite the other group's gate.
+
+Three stages now fit twice per SM. A loader warpgroup with 32
+registers per thread leaves 104 for each compute group. Launch
+five samples next to each other to share bias in L2. This took
+the default kernel from 171.81 to 134.24 µs. At 320 the same
+schedule lost 14%. Compare both sides of the dispatch boundary
+with the [token probe](../probes/tri90.md).
+
 ### Move the last read earlier
 
 In the [column kernel](../../af3/src/gout90.cuh), commit the gate
