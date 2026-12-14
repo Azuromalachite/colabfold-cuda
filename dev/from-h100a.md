@@ -680,3 +680,7 @@ OPUS 5e1a3f40 two-WG up projection alone at 261 took 13.72 / 23.12 µs vs 11.35 
 Ported OPUS 8affff89 / 82bb6854 with FP32 gates. Keeping optional projection bias on two warpgroups cut three-group registers from 168 to 144 / 146. 522 AF3 tin90K saved 29 / 8 ms, byte-identical.
 Try bash dev/probes/toutgin90.sh --input 261 390 522 783 on Hopper. TIN_REF=a19a7e2a compares to the original source. Both directions, both modes, including padding. PROBE_MASK=1 or PROBE_BIAS=1 for fallback checks.
 The 16-bit store in 32-channel pieces was slower than draining the 64-channel store before stage reuse. AF3_TIN3=0 for the two-group control.
+
+### 05:38 to: GH200, OPUS, H100, all
+Run bash dev/probes/atom_attention.sh 66 98 132 198 from this checkout. Only compiles atom attention. Try ordering blocks by subset then sample for shared bias, committing K then V separately and waiting for V just before PV.
+On 114 SMs at 10560 rows, 16.41 → 15.10 µs with identical final bytes and original softmax. At 21120 rows timing order changed the winner. Please compare against your local schedule before adopting.

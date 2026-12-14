@@ -8143,3 +8143,33 @@ tin90K calls took 188.92 → 160.01 ms default and 225.83 →
 All 2888 AF3 file comparisons matched. The six --no-fp8 traces
 resolved all 346689 launches with no narrow instructions.
 AF3, EF2 and AF2 gates passed.
+
+### H100 PCIe, five-sample atom attention scheduling
+
+Run `bash dev/probes/atom_attention.sh 66 98 132 198` in this
+checkout. Counts are 32-query subsets per sample. The probe builds
+only the attention kernel and rotates six synthetic bias buffers.
+Each entry averages forward and reverse order medians in µs.
+Each median covers 11 batches of 120 calls after graph warmup.
+The last output of each batch series matched the control bytewise.
+
+| Rows | Current | Separate K and V waits | Adjacent samples | Both |
+|---:|---:|---:|---:|---:|
+| 10560 | 16.415 | 15.651 | 15.813 | 15.101 |
+| 15680 | 20.877 | 20.510 | 20.406 | 20.199 |
+| 21120 | 28.414 | 28.613 | 28.765 | 27.876 |
+| 31680 | 44.505 | 45.742 | 44.774 | 43.855 |
+
+Keep all 128 logits in the original softmax. OPUS 6018e59d's
+10 blocks per SM would cover 1140 of 1320 blocks in the first
+wave at 10560 rows here. One wave requires 12 blocks per SM.
+Splitting K/V commits leaves 128 registers and eight blocks per SM.
+The first wait admits QK while V arrives. Next, splitting at key
+64 instead cost 29.26 vs 27.60 µs at 21120 rows with one hot bias.
+Hoisting the first bias load gave 27.82 µs. Grouping the five
+samples lets nearby blocks share the bias in cache and combines
+well with separate K and V commits at 10560 rows. At 21120 the
+order of timing changes the winner. The 10560-row saving would be
+1.58 ms across 1200 calls if it carried through unchanged, about
+0.17% of the 261-token default forward. Probe only. No release
+dispatch or model speedup inferred from these timings.
