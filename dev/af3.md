@@ -10695,3 +10695,45 @@ math. The compiler also changed nine functions outside flash90K.
 One triOutG90K specialization grew its stack from 16 to 32 bytes.
 The only such functions seen in these half traces were 64 Chai-1
 calls to a different triOutG90K specialization with GEdgeParams.
+
+### RoseTTAFold3 half graph capture at 522 tokens on H100 PCIe
+
+The first five-sample step used the two-wave transposed SwiGLU
+projection. The second step put the transition on a side stream
+inside capture, which selected the ordinary layout. A backtrace
+from the failing CUDA call showed denoiseStep → denoiseCore →
+diffusionTransformer → packUpW16 → wpool. The two layouts use
+different cache keys, so a first allocation for the second layout
+could fall inside capture. Even with spare pool space this would
+record weight packing in the graph.
+
+Select the ordinary layout on both steps for blocks whose
+transition reads the block input (`noResidual`). This keeps the
+fork, graph and sample count intact. AF3's residual path uses the
+same dispatch as cc41d5f9. All three cubins matched that build
+byte for byte. The previous AF3 speedups carry over unchanged.
+
+Reproduce with the AF3 binary and the installed RoseTTAFold3
+bundle. Leave graph capture and stream selection at their defaults.
+
+```bash
+msa=fixtures/5caj-a.a3m
+seq=$(sed -n '2p' "$msa")
+work=$(mktemp -d)
+cpp/featurise/af3-featurise "$work/input" --no-weights --family=rosettafold3 \
+    --sequence="$seq:$seq" --a3m="$msa,$msa"
+./cf-af3 "$work/input" --bundle="$HOME/.cache/localfold/af3am-rosettafold3" \
+    --family=rosettafold3 --fold --fast --seed=0 --no-fp8 \
+    --recycles=10 --samples=5 --steps=50 --out="$work/ro.pdb"
+```
+
+This failed on 058b6996 and cc41d5f9 during the initial fold.
+The fixed server ran one warmup plus five measured forwards with
+a 2257.4 ms median, 1.538× against the 3471.9 ms default baseline.
+For a separate correctness reference, cc41d5f9 with `AF3_FORK=1`
+kept the transition on the main stream. Its two folds and all five
+warm repeats matched the fixed first fold in 133 file comparisons.
+The standalone command above reproduced the served PDB. All
+177 kernels across 28,694 traced launches passed the half
+instruction audit. AF3, EF2 and AF2 gates passed again with
+the same local CCD records for the bond check.

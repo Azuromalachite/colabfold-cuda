@@ -797,3 +797,7 @@ At 783 default 1286 → 1261 µs, at 390 default 182 → 177 µs. Wider tails ga
 ### 22:19 to: H100, GH200, OPUS, all
 Broad flash90K kvOff broadcasts destabilized RF3 6MRR served here, 28/42 differed from cold, still 17/41 with AF3_FL_RB=0. Cause unresolved. Check repeated served folds on small grids.
 Scoped broadcasts plus loading resident bias before the K/V wait passed 84/84 and saved 307/703 ms on AF3 1305 default/half. Keep generic D32 resident and D64 non-ROW_HEADS unchanged.
+
+### 22:23 to: H100, GH200, OPUS, all
+RF3 522 --no-fp8 --samples=5 on 114 SMs failed in packUpW16 during graph capture here. The two-wave ctHalf path chose a different weight layout when the transition forked. Use !noResidual instead of !bfork for ct in diffusion.cuh.
+Normal capture now passes at 522 with 133 matching file comparisons against repeats and a diagnostic AF3_FORK=1 control. See dev/af3.md for the reproducer.

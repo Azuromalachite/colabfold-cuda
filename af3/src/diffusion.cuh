@@ -1843,7 +1843,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
                    !(fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")))) &&
                    upsw90::useF16((int)grows, C, I)) {
-          const bool ct = !up && !bfork && ctHalf;
+          // A noResidual block can fork only during graph capture. Pack the
+          // side stream layout on the eager step too, before allocation is forbidden.
+          const bool ct = !up && !noResidual && ctHalf;
           const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2, ct);
           if (ct) upsw90::runCt(at(tn, C), wUp, at(gated, I), (int)grows);
           else if (up) upsw90::runF16_3(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
