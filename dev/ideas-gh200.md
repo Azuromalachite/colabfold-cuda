@@ -76,3 +76,17 @@ approximation passes `dev/seedspread.py` against main at 261 and 500+ tokens wit
 - 2026-12-13 night, #11: dev/probes/wgmma_sp.cu - the sparse instruction assembles and runs on this card; e4m3 2:4 sparse
   1,657 TFLOPS-equivalent against e4m3 dense 939 and f16 dense 511-782. The weight is the sparse A operand (registers +
   metadata), activations B in shared memory. Next: the pair transition's products rebuilt that way for the early passes.
+- 2026-12-14, #11 / #12 CLOSED by the user's rule: a precision schedule across recycles or steps (cruder early passes,
+  2:4-pruned weights for passes 1-10) is cheating - every pass and step is the same arithmetic as the baseline's.
+  AF3_DRAFT_NOISE / AF3_DRAFT_SPARSE stay research switches, never on in a timed or gated run.
+- 2026-12-14, #7 (the sampler as one persistent kernel) CLOSED by measurement. AlphaFold 3 at 261 tokens: the sampler is
+  388 of 786 ms, 187 launches a step, 309 ms in kernels and 79 ms between them (2.1 us a launch under the profiler).
+  dev/probes/launch_vs_barrier.cu: 168 dependent small kernels in a graph cost 1.03 us a phase; ONE persistent kernel
+  whose 132 blocks pass a grid-wide barrier a phase costs 1.03 us a phase - a barrier is a launch. And fusing the
+  row-local run between two attentions (out projection, gated add, adaLN, SwiGLU up and down, the next q/k/v) into one
+  kernel is bound by weight traffic: 6.5 MB of weights a block of rows, 64 rows a tensor instruction, so 21 blocks x
+  6.5 MB = 136 MB a layer (~60 us) against the 51 us the seven kernels take now.
+- 2026-12-14, the profile (AlphaFold 3, 5 samples, 11 passes): at 522 tokens flash90K 21%, then twelve kernels at 2-8%;
+  at 261 the sampler is half the fold and its kernels sit at the launch floor (tok90K 12.3 us for ~2 us of products,
+  q/k/v GEMM 12.0 us AT the f16 tensor rate, 4-5 us for each projection and gated add). No kernel is far from its
+  bound and none is a large share: an exact change is single digits each.
