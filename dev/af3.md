@@ -10276,3 +10276,116 @@ Final gate binary vs f0461d30, four more ABBA blocks after warmup.
 At 390 the median change was 2.40 ms slower default and 0.40 ms
 faster half. At 522 the trunk saved 3.30/3.75 ms and the full
 forward saved 3.60/2.70 ms. Another 1,444 file comparisons matched.
+
+### H100 PCIe, column transition weight lifetime and LayerNorm
+
+At 522 tokens on b6616263 the 592 calls to `goutTrans90K` took
+249.76/255.69 ms (9.4/7.9% of the default/half forward). The
+standalone probe gives tensor, HBM and L2 floors of 170.2, 106.9
+and 111.8 µs per call. Three changes worked together.
+
+* Load both the BF16 residual and gathered half attention directly
+  into MMA lane order with eight x4 matrix loads per warp per tile
+  per input. This follows the matrix load work in d0cd26ed and
+  2aabfed8. Keep the existing sigmoid and rounding.
+* For linear LayerNorm, assign each row to its four output lanes.
+  Each lane forms four of the original sixteen eight-channel sums.
+  Reduce offsets 8 and 4 locally and shuffle only for 2 and 1.
+  Adjacent rows start on opposite 64-byte halves to spread bank
+  traffic. This exchanges the two inputs to the offset-4 add on odd
+  rows. Use the same tree for variance, including the original FMAs.
+* The four weight slots serve three projections per hidden slice.
+  After committing W1a, wait for all but the newest group. The
+  preceding W2 is now done and its slot can be refilled before W1b
+  is ready. After committing W1b, release W1a as before. No change
+  to accumulation order or the first and last W2 lifetimes beyond
+  the earlier refill when there is a following slice.
+
+At 522, ratios below compare b6616263 time to candidate time.
+The two orders refer to the LayerNorm reduction, independent of FP8.
+
+| Experiment | Linear | Native four-lane |
+|---|---:|---:|
+| Matrix load residual | 0.986x | 1.000x |
+| Load both inputs | 0.997x | 1.007x |
+| Also matrix store intermediate | 1.004x | 0.990x |
+| Also matrix load and store final residual | 0.985x | 0.985x |
+| Move reload into output projection | 0.993x | 0.993x |
+| Release W2 after W1b commit with wait_group 2 | 0.998x | 1.031x |
+| Add both matrix loads | 1.026x | 1.027x |
+| Add four-lane linear reduction with alternating halves | 1.033x | 1.027x |
+| Split the weight producer across warps | 1.037x | 1.024x |
+| Single producer, release W2 after W1a commit | 1.055x | 1.044x |
+
+Keeping the rounded residual live across the transition spilled
+100 bytes each way in linear order (0.987x). Matrix loads, adding
+an intermediate matrix store and then a final matrix store gave
+100, 32 and 56 bytes each way (0.992/0.998/0.979x). Keep the
+shared reload. In isolation, four lanes, alternating halves on
+four lanes and eight lanes gave 1.011/1.013/1.009x for linear LN.
+
+A folded TMA descriptor fetched both slabs of W1 in one instruction
+with a 64×64×2 box and no weight repack. Extending that to attention
+and then the resident gate and output weights gave 1.002/1.002/1.005x
+across the three variants in linear order. With the earlier W2
+release, ordinary, folded W1 and folded all gave 1.054/1.053/1.051x
+linear and 1.041/1.043/1.045x native. Keep the existing maps. The
+result still takes 2.30/2.29 times the tensor floor at 522.
+
+Reproduce with `TRI90_SOAK_MS=300 python3 dev/probes/tri90.py transition-gated --linear-ln --against b6616263 --lengths 261 390 522 783 1305 --check`.
+Omit `--linear-ln` for native order. All 19 full and 19 chunked
+(`GOUT_CHUNK=17,131`) comparisons were byte-identical. The separate
+column reference matched at seven sizes both with and without bias.
+
+| Tokens | Linear µs | Gain | Native µs | Gain |
+|---:|---:|---:|---:|---:|
+| 261 | 102.30 | 1.055x | 101.96 | 1.042x |
+| 390 | 234.65 | 1.049x | 230.44 | 1.041x |
+| 522 | 392.03 | 1.052x | 388.90 | 1.040x |
+| 783 | 875.49 | 1.052x | 860.12 | 1.044x |
+| 1305 | 2366.82 | 1.063x | 2267.25 | 1.047x |
+
+The six compiled variants use 168 registers with zero stack and
+local memory. Of 1,296 device functions one other text section
+changed (a same-size triOutTrans90K specialization). It appeared
+in none of the 16 launch traces. AF3 used linear order at 261 and
+522, native at 390 and 783 (592 calls each). At 1305 the default
+ran 2,368 single-tile calls and half ran 592 packed calls. Use
+the forward measurements for that chunked default case.
+
+Warm AF3 forward medians in ms on one MSA complex per call, 11
+passes and 200 steps × five samples. Inputs use 5CAJ A, two copies
+of the first 195 columns at 390 and whole copies elsewhere.
+Three ABBA blocks through 522, one per longer length after warmup.
+Old is b6616263. Both speedups use the default 28175e1d median.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 869.95 → 867.05 | 1.582× | 1003.45 → 998.15 | 1.374× |
+| 390 | 2588.4 | 1605.15 → 1602.85 | 1.615× | 1830.70 → 1831.30 | 1.413× |
+| 522 | 4217.0 | 2578.05 → 2564.40 | 1.644× | 2917.75 → 2909.10 | 1.450× |
+| 783 | 9491.3 | 5815.15 → 5797.85 | 1.637× | 6669.25 → 6649.00 | 1.427× |
+| 1305 | 28802.1 | 18585.85 → 18590.90 | 1.549× | 20433.00 → 20388.95 | 1.413× |
+
+Geometric means were 1.60504× default and 1.41518× half. Relative
+to b6616263 the full forward gained 0.256/0.263% and the trunk
+0.452/0.397%. Forward times improved in 9/11 blocks per mode and
+trunk times in 10/11 and 11/11. Small losses at 1305 default and
+390 half were 5.05 and 0.60 ms. Measured energy per call fell
+0.09% default and rose 0.54% half.
+
+Two ABBA blocks per mode for the other models. Chai-1 uses 11
+recycles, second order and the internal fold timer excluding ESM-2.
+It never launched this kernel in either mode, so treat its change
+as timing noise. OpenBind-0 and Boltz-2 made 592 and 788 calls.
+
+| Model | Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| openbind0 | 390 | 2604.7 | 1627.75 → 1625.20 | 1.603× | 1842.35 → 1839.80 | 1.416× |
+| boltz2 | 390 | 4183.7 | 2378.90 → 2377.95 | 1.759× | 2916.60 → 2910.95 | 1.437× |
+| chai1 | 522 | 12732.5 | 4694.70 → 4693.05 | 2.713× | 6361.85 → 6355.45 | 2.003× |
+
+All 3,344 seed-zero PDB, JSON and CSV comparisons matched the
+previous binary within each mode. The half instruction audit
+resolved 480,257 launches with zero narrow math. AF3, EF2 and
+AF2 gates passed using local CCD records for the bond check.

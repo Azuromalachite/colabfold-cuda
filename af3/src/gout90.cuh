@@ -495,6 +495,21 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
   const uint32_t sWu = su(sW);
   const bool elect = wiw == 0 && lane == 0;
 
+  // A warp owns 16 rows, with two 64-channel slabs per row.
+  // Four 8x8 matrices map directly to the two rows per MMA lane.
+  auto matrixAddr = [&](const uint8_t* tile, int u) {
+    const int row = 16 * wiw + (lane & 15);
+    const int col = 32 * (u & 3) + 16 * (lane >> 4);
+    return su(tile) + (u >> 2) * 8192 + swz(row, col);
+  };
+  auto loadTile = [&](const uint8_t* tile, uint32_t* lo, uint32_t* hi) {
+#pragma unroll
+    for (int u = 0; u < 8; ++u)
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(lo[2 * u]), "=r"(hi[2 * u]), "=r"(lo[2 * u + 1]), "=r"(hi[2 * u + 1])
+                   : "r"(matrixAddr(tile, u)) : "memory");
+  };
+
   barWait(wRes, 0);
   for (int it = 0; it < nIter; ++it) {
     const int ps = it & 1, pr = first + it * stride, tIdx = 2 * pr + cw;
@@ -512,12 +527,11 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     uint32_t af[8][4];
     // Reuse the initial BF16 loads for the residual after the output projection.
     uint32_t x0[16], x1[16];
+    loadTile(sPw, x0, x1);
     {
       float s0 = 0.f, s1 = 0.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sPw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-        x0[nb] = r0[0]; x1[nb] = r0[8 * 128 / 4];
         s0 += bflo(x0[nb]) + bfhi(x0[nb]); s1 += bflo(x1[nb]) + bfhi(x1[nb]);
       }
       s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
@@ -552,13 +566,8 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     // Load the gathered tile while the gate product runs. Release it
     // before waiting so TMA can start the next tile during the sigmoid.
     barWait(xFull, it & 1);
-    __half2 px[16], py[16];
-#pragma unroll
-    for (int nb = 0; nb < 16; ++nb) {
-      const __half2* r0 = reinterpret_cast<const __half2*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-      px[nb] = r0[0];
-      py[nb] = r0[8 * 128 / 4];
-    }
+    uint32_t px[16], py[16];
+    loadTile(sXw, px, py);
     __syncwarp();
     if (lane == 0) barArrive(xEmpty);
     wgWait0();
@@ -571,8 +580,8 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
       const float2 qb = p.qb ? __ldg(reinterpret_cast<const float2*>(p.qb + 384 + 8 * nb + 2 * q)) : make_float2(0.f, 0.f);
-      const float2 a = __half22float2(px[nb]);
-      const float2 b = __half22float2(py[nb]);
+      const float2 a = __half22float2(*reinterpret_cast<const half2*>(&px[nb]));
+      const float2 b = __half22float2(*reinterpret_cast<const half2*>(&py[nb]));
       af[nb >> 1][(nb & 1) * 2] = packH(a.x * sg(acc[4 * nb] + qb.x), a.y * sg(acc[4 * nb + 1] + qb.y));
       af[nb >> 1][(nb & 1) * 2 + 1] = packH(b.x * sg(acc[4 * nb + 2] + qb.x), b.y * sg(acc[4 * nb + 3] + qb.y));
     }
@@ -609,39 +618,45 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       }
       float m0, m1, i0, i1;
       if constexpr (LINEAR_LN) {
-        // Match trans90K on grids that previously ran it separately.
-        // Each warp owns 16 complete rows. Read the updated BF16 values
-        // eight at a time and distribute the statistics back to the
-        // four lanes holding each row's register fragments.
+        // Reproduce trans90K's sixteen 8-channel sums with the same
+        // four lanes that own each output row. Reduce offsets 8 and
+        // 4 locally before exchanging offsets 2 and 1 across lanes.
         __syncwarp();
-        const int l16 = lane & 15;
-        float savedM = 0.f, savedR = 0.f;
 #pragma unroll
-        for (int u = 0; u < 8; ++u) {
-          const int row = 16 * wiw + u + (lane >> 4) * 8;
-          const uint32_t off = (l16 >> 3) * 8192 + swz(row, (l16 & 7) * 16);
-          const uint4 x = *reinterpret_cast<const uint4*>(sPw + off);
-          const float v[8] = {bflo(x.x), bfhi(x.x), bflo(x.y), bfhi(x.y),
-                              bflo(x.z), bfhi(x.z), bflo(x.w), bfhi(x.w)};
-          float sum = 0.f;
+        for (int side = 0; side < 2; ++side) {
+          const int row = rl + 8 * side;
+          float v[4][8], part[4] = {};
 #pragma unroll
-          for (int e = 0; e < 8; ++e) sum += v[e];
+          for (int k = 0; k < 4; ++k) {
+            // Adjacent rows start on opposite 64-byte halves. Swapping
+            // the two terms of the offset-4 addition preserves its value.
+            const int chunk = (q + k * 4) ^ ((g & 1) << 2);
+            const uint32_t off = (chunk >> 3) * 8192 + swz(row, (chunk & 7) * 16);
+            const uint4 x = *reinterpret_cast<const uint4*>(sPw + off);
+            v[k][0] = bflo(x.x); v[k][1] = bfhi(x.x); v[k][2] = bflo(x.y); v[k][3] = bfhi(x.y);
+            v[k][4] = bflo(x.z); v[k][5] = bfhi(x.z); v[k][6] = bflo(x.w); v[k][7] = bfhi(x.w);
 #pragma unroll
-          for (int delta = 8; delta; delta >>= 1) sum += __shfl_xor_sync(~0u, sum, delta);
-          const float mean = sum * (1.f / 128);
-          float ss = 0.f;
-#pragma unroll
-          for (int e = 0; e < 8; ++e) {
-            const float d = v[e] - mean;
-            ss = fmaf(d, d, ss);
+            for (int e = 0; e < 8; ++e) part[k] += v[k][e];
           }
+          auto reduce = [&]() {
+            float sum = (part[0] + part[2]) + (part[1] + part[3]);
+            sum += __shfl_xor_sync(~0u, sum, 2);
+            sum += __shfl_xor_sync(~0u, sum, 1);
+            return sum;
+          };
+          const float mean = reduce() * (1.f / 128);
 #pragma unroll
-          for (int delta = 8; delta; delta >>= 1) ss += __shfl_xor_sync(~0u, ss, delta);
-          const float inv = rsqrtf(ss * (1.f / 128) + p.eps);
-          if (l16 == u) { savedM = mean; savedR = inv; }
+          for (int k = 0; k < 4; ++k) {
+            part[k] = 0.f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+              const float d = v[k][e] - mean;
+              part[k] = fmaf(d, d, part[k]);
+            }
+          }
+          const float inv = rsqrtf(reduce() * (1.f / 128) + p.eps);
+          if (side == 0) { m0 = mean; i0 = inv; } else { m1 = mean; i1 = inv; }
         }
-        m0 = __shfl_sync(~0u, savedM, g); m1 = __shfl_sync(~0u, savedM, g + 16);
-        i0 = __shfl_sync(~0u, savedR, g); i1 = __shfl_sync(~0u, savedR, g + 16);
       } else {
         s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
         s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
@@ -714,6 +729,13 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         wgFence();
         chainRS64(a, af, desc(sWu + s1 * 16384));
         wgCommit();
+        // Release the previous down-projection slot as soon as the
+        // first up projection is in flight, before waiting for W1b.
+        if (j > 0) {
+          wgWait1();
+          __syncwarp();
+          if (lane == 0) barArrive(wEmpty + (w - 1) % L::NSLOT);
+        }
         barWait(wFull + s2, ((w + 1) / L::NSLOT) & 1);
         wgFence();
         chainRS64(b, af, desc(sWu + s2 * 16384));
@@ -721,7 +743,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         wgWait1();
         fenceF(a);
         __syncwarp();
-        if (lane == 0) { barArrive(wEmpty + s1); if (j > 0) barArrive(wEmpty + (w - 1) % L::NSLOT); }
+        if (lane == 0) barArrive(wEmpty + s1);
         float sl[32];
 #pragma unroll
         for (int e = 0; e < 32; ++e) sl[e] = silu(a[e]);
