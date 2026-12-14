@@ -8656,3 +8656,43 @@ and 3044.20 → 3044.80 ms half.
 All 5776 AF3 file comparisons matched. Six --no-fp8 traces
 resolved all 345101 launches with no narrow instructions.
 The C++ pin, AF3, EF2 and AF2 gates passed.
+
+### H100 PCIe, five samples with partial atom tiles
+
+The grouped schedule can also handle odd numbers of 32-row subsets.
+Start each sample at its actual offset, launch a final 64-row tile
+per sample and mask loads and stores at that sample’s end. This
+costs two extra blocks when each last tile has 32 valid rows.
+It keeps the five blocks reading the same conditioning tile adjacent.
+There is no change to the sample-major layout or to the arithmetic.
+
+```bash
+export ATOM_ROTATE=1 ATOM_GROUP=partial
+bash dev/probes/atom_tiles.sh 24160 18720 21120 31520 42400 57440
+bash dev/probes/atom_tiles.sh 57440 42400 31520 24160 18720 18565 18875
+```
+
+Standalone speedups against the ungrouped 64-row path in the first
+and second sweeps. Six rotating sets as in the whole-tile probe.
+The 21120 control has whole tiles. The synthetic 18565 and 18875
+cases have one and 63 valid rows respectively in each final tile.
+
+| Total rows | Residual QKV | Projected FFN | Deferred projected FFN |
+|---:|---:|---:|---:|
+| 18565 | 1.080 | 1.006 | 1.052 |
+| 18720 | 1.083 / 1.082 | 1.013 / 1.013 | 1.056 / 1.055 |
+| 18875 | 1.080 | 1.013 | 1.059 |
+| 21120 | 1.071 | 1.030 | 1.079 |
+| 24160 | 1.011 / 1.013 | 1.044 / 1.045 | 1.062 / 1.061 |
+| 31520 | 1.046 / 1.047 | 1.049 / 1.049 | 1.032 / 1.032 |
+| 42400 | 1.230 / 1.227 | 1.026 / 1.026 | 1.027 / 1.026 |
+| 57440 | 1.329 / 1.335 | 1.092 / 1.091 | 1.068 / 1.068 |
+
+All 78 comparisons matched byte for byte. At 57440 rows the
+22-byte-per-channel streaming estimate is 83.0 µs at 1.949 TB/s
+for residual QKV. The two measurements of 116.90 and 116.10 µs
+are 1.40–1.41× that estimate. At 24160 rows (600 tokens in the
+previous forward test) QKV saved only 0.60 µs on the first sweep.
+Keep pre-normalized QKV as a negative control because it has no
+conditioning to share. The partial schedule is probe-only pending
+a warm forward comparison in both modes.

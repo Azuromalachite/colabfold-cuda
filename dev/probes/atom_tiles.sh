@@ -3,6 +3,7 @@
 # ATOM_TILE=80 or 96 forces a particular transposed kernel outside automatic dispatch.
 # ATOM_SPLIT=112 runs the experimental QKV channel split at the selected width.
 # ATOM_GROUP=adjacent|direct|linear|grid compares 64-row schedules with five samples.
+# ATOM_GROUP=partial masks the last tile of each sample independently.
 # Add ATOM_ROTATE=1 to cycle over six input and conditioning sets.
 set -eu
 cd "$(dirname "$0")/../.."

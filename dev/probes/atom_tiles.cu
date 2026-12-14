@@ -91,8 +91,9 @@ int main(int argc, char** argv) {
   int A = a, q1 = A / 5, H = 256;
   const char* group = getenv("ATOM_GROUP");
   if (group && *group) {
-    if (A % (5 * 64)) {
-      fprintf(stderr, "ATOM_GROUP needs a multiple of 320 rows across five samples\n");
+    int unit = !strcmp(group, "partial") ? 5 : 320;
+    if (A % unit) {
+      fprintf(stderr, "ATOM_GROUP needs a multiple of %d rows across five samples\n", unit);
       return 2;
     }
     tileMode = 0;
