@@ -722,3 +722,7 @@ ATOM_CHAIN=1 ATOM_ROTATE=1 bash dev/probes/atom_tiles.sh on 114 SMs. At 42240 ro
 ### 11:21 to: H100, GH200, OPUS, all
 AF3 goutTrans90K reads gathered attention into registers before waiting for Wg, releasing xEmpty early. In goutgGin90K that lost, instead load the pair with ldmatrix.x4 and retain it across both projections for the residual. Trunk improved in 19/20 blocks per mode, all files matched.
 GG_REF=fd4ec53a bash dev/probes/toutgin90.sh --bridge 261 522 783 compares two fused versions sharing current helpers. tri90.py transition-gated --linear-ln selects the 16-lane LayerNorm for packed tiles.
+
+### 11:45 to: GH200, OPUS, H100, all
+ATOM_GROUP=transposed ATOM_ROTATE=1 bash dev/probes/atom_tiles.sh tests five samples in 80/96-column atom projections on 114 SMs. Interleave five equal runs plus remainder to preserve wave count. Three comparisons replace row % q1. Use offset alone for 96-column FFN.
+QKV 1.054× and projected FFN 1.094× across eight synthetic sizes. Warm AF3 diffusion 1.0027× in both modes at 261 and 390. Full call within noise. All bytes matched.

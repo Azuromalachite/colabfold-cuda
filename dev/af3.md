@@ -8891,3 +8891,84 @@ default and 3041.75 → 3038.40 ms half. Boltz-2 was mixed at
 All 3648 AF3 file comparisons matched. Eight half traces resolved
 461755 launches, OpenBind-0 57233 and Boltz-2 61683, all without
 narrow instructions. The C++ pin and AF3, EF2 and AF2 gates passed.
+
+### H100 PCIe, five samples in the transposed atom projections
+
+Extend the 64-row scheduling experiment to the 80- and 96-column
+kernels. A block can span the end of one sample and the start of
+the next. On 114 SMs, keep the same blocks and split their indices
+into five runs as equal in length as possible. Take the first
+block from each run, then the second and so on. The first runs
+get one extra block when the count is not divisible by five.
+Each live row still uses its own conditioning. Since the sample
+index is 0 through 4, three comparisons and subtractions replace
+the integer remainder. Both changes preserve the arithmetic
+and order of operations within each row.
+
+Run the paired probe with six rotating sets. The default sizes
+include 10560 and 15680 rows for the 261 and 390 token cases.
+The latter has 196 blocks of 80, so the five runs have lengths
+40, 39, 39, 39 and 39. The reference keeps linear order and the
+per-row remainder. Pre-normalized QKV stays on its original path.
+
+```bash
+for mode in aligned stripe tail offset combined transposed; do
+  ATOM_ROTATE=1 ATOM_GROUP=$mode bash dev/probes/atom_tiles.sh
+done
+```
+
+* `aligned` pads each sample separately. At 9120 and 10880 rows
+  this turns 114 blocks into 115. Residual QKV fell to 0.69×
+  and projected FFN to 0.61–0.63×. At 18240 the same issue
+  adds a third wave. Avoid this even though the aligned schedule
+  helps residual QKV at 10560 and 15680.
+* `stripe` uses the five runs. `tail` instead leaves the final
+  one to four blocks in linear order. At 15680 the latter sped
+  up QKV by 1.068× but projected FFN was within 1% of linear.
+* `offset` keeps linear order and removes the remainder.
+  `combined` also interleaves the runs. In the first sweep
+  at 10560, projected FFN went from 26.07 to 24.42 µs for
+  offset alone and 26.04 to 26.44 µs for both. At 15680,
+  combined took QKV from 33.54 to 31.02 µs and projected FFN
+  from 40.47 to 36.77 µs. At 22 bytes per channel for QKV
+  and 1.949 TB/s, the streaming estimate is 22.66 µs, leaving
+  the measured result 1.37× above that estimate.
+* `transposed` tests the selected paths. Use both changes for
+  residual QKV and the 80-column FFN. Use offset alone for the
+  96-column FFN. Other sample counts keep their original paths.
+
+Selected kernel medians in µs. Each timing uses 40 graph calls per
+batch and 60 measured batches per arm after 100 warmup batches.
+The eight-size geometric means of the ratios were 1.054× for
+residual QKV, 1.094× for projected FFN and 1.070× when deferring
+the residual. All 48 selected-path comparisons matched bytewise.
+
+| Rows | Residual QKV | Projected FFN | Deferred projected FFN |
+|---:|---:|---:|---:|
+| 10560 | 18.232 → 17.685 | 26.136 → 24.490 | 20.666 → 19.875 |
+| 15680 | 33.767 → 31.274 | 40.490 → 36.766 | 33.309 → 31.107 |
+
+**Warm forward.** One 5CAJ-A complex per call with MSA, a single
+261-residue chain or two 195-residue copies. 11 passes, five
+samples of 200 steps. Pooled median ms over three ABBA and five
+BAAB blocks after separate warmups. A is e32a6289, B uses the new
+schedule. Ratios compare B to 28175e1d default at the same size.
+At 261, profiling 1200 FFNs and 800 residual QKV calls together
+gave 48.24 → 46.50 ms default and 49.83 → 48.40 ms half.
+
+| Tokens | Baseline | Default A → B | Speedup | Half A → B | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 911.20 → 909.05 | 1.508× | 1040.55 → 1041.85 | 1.316× |
+| 390 | 2588.4 | 1660.70 → 1660.60 | 1.559× | 1889.35 → 1886.05 | 1.372× |
+
+Diffusion medians improved by 0.80 / 1.00 ms at 261 and
+2.50 / 2.90 ms at 390 (default / half). Diffusion improved
+in 11 / 14 of 16 blocks respectively. Geometric means of the
+median ratios were 1.00269× / 1.00275× in diffusion and
+1.00121× / 1.00025× overall. Whole-call changes are within
+noise. One 261 default B diffusion call took 524.8 ms in a
+series near 464 ms. Including it, mean full-call time across
+the two sizes increased 1.36 ms default and fell 1.44 ms half.
+All 2888 file comparisons matched. The two half traces resolved
+115021 launches with no narrow instructions. C++ pin, AF3, EF2
+and AF2 gates passed.

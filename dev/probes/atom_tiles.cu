@@ -90,8 +90,11 @@ int main(int argc, char** argv) {
   if (a < 64 || a > 1048576) return 2;
   int A = a, q1 = A / 5, H = 256;
   const char* group = getenv("ATOM_GROUP");
+  bool transposed = group && (!strcmp(group, "aligned") || !strcmp(group, "stripe") || !strcmp(group, "tail") ||
+                               !strcmp(group, "offset") || !strcmp(group, "combined") || !strcmp(group, "transposed"));
+  if (transposed && !affn90::atomTile(A, 1)) return 2;
   if (group && *group) {
-    int unit = !strcmp(group, "partial") ? 5 : 320;
+    int unit = transposed || !strcmp(group, "partial") ? 5 : 320;
     if (A % unit) {
       fprintf(stderr, "ATOM_GROUP needs a multiple of %d rows across five samples\n", unit);
       return 2;
@@ -159,7 +162,7 @@ int main(int argc, char** argv) {
     CK(cudaDeviceSynchronize());
     auto n = diff(z[0].act, z[1].act, N * 4) + diff(z[0].q, z[1].q, N * 4) + diff(z[0].v, z[1].v, N * 4);
     if (!tileMode) printf("group=%s sets=%d ", group, rotate);
-    int tile = split ? split : (tileMode ? affn90::atomTile(A, tileMode) : 64);
+    int tile = transposed ? affn90::atomTile(A, 1) : split ? split : (tileMode ? affn90::atomTile(A, tileMode) : 64);
     printf("A=%d tile=%d path=%d diff=%zu ", A, tile, path, n);
     fflush(stdout);
     if (n) {
