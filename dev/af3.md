@@ -7980,3 +7980,91 @@ OpenDDE and Boltz-2 varied by less than 0.5% in both modes.
 All 292,074 launches in the five AF3 --no-fp8 traces resolved
 with zero narrow instructions reported by dev/probes/ops.py.
 The AF3, EF2 and AF2 gates passed.
+
+### H100 PCIe, keeping a single projection grid through both attentions
+
+At 783 the standalone 524288-pair limit cuts the grid into
+669 and 114 rows, disabling both projection fusions. Reserve
+the complete incoming projection, bias, padding and gathered
+attention output as one memory decision. Reuse the consumed
+projection and bias for the column input. The request is
+789,795,968 bytes at 783 and 2,193,700,352 at 1305. The previous
+chunks remain available under memory pressure and where their
+last rows would take another gate or precision path. Set
+AF3_GRID_CHAIN=0 to retain the previous dispatch.
+
+Compare dev/probes/toutgin90.sh with and without --bridge at
+783, 900, 1305 and 1400. All 16 synthetic cases matched. At
+783 the two fused stages took 565 and 533 µs default, 619
+and 622 µs half. Each touches at least 1288 / 1544 bytes per
+pair, for 405 / 486 µs at 1.949 TB/s. The first 783 profile
+reduced D32 attention launches from 2368 to 1184. The trunk
+went from 4316 to 4216 ms.
+
+**Long streamed attention.** Extending both paths to 1305
+saved 262 ms in half but lost 181 ms default. In the default
+profile the projections saved 366 ms and the D32 attention
+kernel grew from 7813 to 8203 ms. Try keeping full projection
+buffers while slicing attention alone, using tri90.py
+--slice-rows. The 1305 grid has an estimated L2 floor of
+2070 µs default and 2609 µs in half. With varying QKV and
+rising bias, 400 rows at a time took 6289 vs 6502 µs default,
+7000 vs 6663 µs half. 256 rows took 6390 / 6951 µs. 128 rows
+took 6566 / 7105. 648 and 320 rows gave at most 1% default
+and lost speed in half. With ordinary constant bias the
+400-row default comparison reversed to 5965 vs 5839 µs.
+Trying 380, 456, 304, 228 and 332 rows left it behind at
+1305 too. Keep the existing default chunks above 13 bias
+tiles. Allow a full half grid through 1400.
+
+Final AF3 warm medians in ms on repeated 5CAJ-A with MSAs,
+11 passes and five samples of 200 steps. Three ABBA blocks
+at 783 and one at 1305 after warming both arms. Old is e747255e.
+Both speedups use 28175e1d default.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 783 | 9491.3 | 6045.55 → 5947.40 | 1.596× | 6892.45 → 6761.05 | 1.404× |
+| 1305 | 28802.1 | 18953.00 → 18940.55 | 1.521× | 20992.70 → 20744.70 | 1.388× |
+
+Geometric means across these two lengths were 1.558× and
+1.396×. At 783 the three paired blocks saved 95, 98 and 68 ms
+default and 128, 130 and 132 ms half. NVML mean request energy
+fell by 32 and 53 J. Treat the 1305 default difference as noise
+on the unchanged path. At 832 a single ABBA block saved 86 /
+111 ms. At 960 half saved 219 ms. The 744 profile kept the
+short 40-row chunk on gin90K with half queries and keys.
+
+Across these runs including profiles all 1,159 PDB, JSON and
+CSV comparisons matched. The 783 and 1305 --no-fp8 traces
+resolved all 117,154 launches with zero narrow instructions.
+AF3, EF2 and AF2 gates passed.
+
+### H100 PCIe, two consumer warpgroups in diffusion SwiGLU
+
+Isolate the 128-row kernels from OPUS 5e1a3f40 with dependent
+launch disabled. Compare with the local persistent 64-row
+kernels in a CUDA graph of 100 back-to-back calls. Alternate
+order for 100 rounds and take the median of the final 30.
+Synthetic 768 inputs and 1536 hidden channels, five samples,
+identical output bytes. This isolates the projection and
+excludes scheduling with adjacent kernels.
+
+At 261 tokens the 264 blocks occupy two waves here, with
+36 blocks left for the second wave at two blocks per SM.
+On 132 SMs they fit in one. The 1305-row tensor floor is
+4.38 / 8.29 µs at 703.3 / 371.6 trillion FMAs per second.
+Times below are µs per projection, default / half.
+
+| Schedule | 261 | 522 |
+|---|---:|---:|
+| Persistent control | 11.35 / 19.73 | 18.68 / 35.20 |
+| Two consumer groups | 13.72 / 23.12 | 25.24 / 42.45 |
+| Unroll six or twelve K stages | 13.51 / 22.14 | 25.02 / 41.29 |
+| Also traverse output channels first | 13.96 / 22.39 | 24.53 / 42.02 |
+| Also dedicate a ninth warp to TMA | 14.03 / 22.77 | 24.57 / 40.33 |
+
+The producer waited for eight warp arrivals before refilling a
+stage. No spills at 90 / 96 registers. The best 261 result
+still took 3.09× / 2.67× the arithmetic floor. Keep the
+persistent control on this board.

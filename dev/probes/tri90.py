@@ -297,6 +297,8 @@ def main():
     parser.add_argument('--lengths', nargs='+', type=int, default=[522])
     parser.add_argument('--grid-rows', type=int,
                         help='probe a 96+ row chunk of flash8 or flash8-full at 721–832 tokens')
+    parser.add_argument('--slice-rows', type=int,
+                        help='split only candidate flash-stream or flash16 launches, retaining the whole grid')
     parser.add_argument('--short-grid', action='store_true',
                         help='use the H100 flash8 dispatch for odd tile counts up to 512 tokens')
     parser.add_argument('--h100a', action='store_true',
@@ -304,6 +306,12 @@ def main():
     parser.add_argument('--build-only', action='store_true')
     parser.add_argument('--check', action='store_true', help='compare synthetic output bytes after timing')
     args = parser.parse_args()
+    if args.slice_rows is not None and (
+            args.kernel not in ('flash-stream', 'flash16') or not args.against or
+            min(args.lengths) <= 1024 or args.slice_rows % 4 or
+            not 64 <= args.slice_rows <= min(args.lengths)):
+        parser.error('--slice-rows needs --against and flash-stream or flash16 above 1024 tokens, '
+                     'with a multiple of four between 64 and n')
     if args.grid_rows is not None and (
             args.kernel not in ('flash8', 'flash8-full') or
             not 96 <= args.grid_rows <= min(args.lengths) or
@@ -461,6 +469,8 @@ def compare(parser, args, lengths, shape=None):
                  ['g++', '-std=c++17', '-O2', '-I' + str(inc), '-Wl,--no-as-needed', '-lcuda', '-ldl'], '')
     for length in lengths:
         env = None
+        if args.slice_rows is not None:
+            env = dict(os.environ, TRI90_FLASH_SLICE=str(args.slice_rows))
         if args.grid_rows is not None:
             env = dict(os.environ, TRI90_GRID_ROWS=str(args.grid_rows))
         if args.h100a:

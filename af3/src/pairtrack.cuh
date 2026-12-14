@@ -2397,6 +2397,24 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         // costs more than the saved pair read.
         const int tail = n % 64;
         const bool shortTile = n < 512 && tail > 16 && tail < 40;
+        // A complete incoming projection lets row and column attention
+        // share one QKV allocation and one bias. The old row limit was
+        // sized for standalone projections. Preserve chunks if their
+        // last slice would not run the same Hopper gate and Q/K formats.
+        static const bool chain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
+        // Long streamed E4M3 attention slowed down when grouped in a
+        // single launch. Extend Q8 only through the resident bias path.
+        const bool extend = k8 ? q8 && n <= 13 * fl90::BK : n <= 1400;
+        if (chain && extend && R == maxR && R < (size_t)n) {
+          const size_t last = n % R ? n % R : R;
+          const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +
+                               (size_t)heads * n * ((n + 7) / 8 * 8) * sizeof(half);
+          if (last >= 64 && last * n >= (size_t)h90Min() * h90Min() &&
+              !hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
+              !hasW(pre + ".pairAttention2.gatingQueryBias") &&
+              lever("grid.chain", bytes, {"tg.qkvg", "tg.bias", "grid.gathered"}))
+            R = n;
+        }
         if (R == (size_t)n && n >= 320 && (!k8 || (q8 && n >= 384 && !shortTile))) {
           const int stride = (n + 7) / 8 * 8;
           const std::string gPre = pre + ".pairAttention1";

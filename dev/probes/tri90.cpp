@@ -243,6 +243,7 @@ int main(int argc, char** argv) {
     return bias;
   };
   fl90::Params att{};
+  std::vector<fl90::Params> slices;
 #ifdef TOKEN_PROBE
   // Rotating inputs approximate the footprint of successive diffusion blocks.
   const char* rotate = std::getenv("TOKEN_ROTATE");
@@ -320,6 +321,26 @@ int main(int argc, char** argv) {
     att.scale = d64 ? 0.125f : 0.1767766953f;
     att.outSc = gated ? (d64 ? 4.f : 8.f) : 1.f;
     att.noGate = !d64 && !gated;
+    // Retain full QKV and output storage. Slice only the candidate's
+    // attention launches so both arms visit all rows of the same grid.
+    if (const char* chunk = std::getenv("TRI90_FLASH_SLICE")) {
+      const int cap = std::atoi(chunk);
+      if (cap < 64 || cap > n || cap % 4 || n <= 1024 || !(grid16 || name == "flash-stream") || argc - compare != 5)
+        return 2;
+      for (unsigned first = 0; first < L; first += cap) {
+        auto part = att;
+        const unsigned r = std::min(unsigned(cap), L - first);
+        const auto start = qkvg + size_t(first)*L*8*W;
+        part.mq = tiled(start, hf, {4*W,L,r}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_64B);
+        part.mg = tiled(start, hf, {4*W,L,r}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+        part.mk8 = tiled(start, u8, {8*W,L,r}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_32B);
+        part.mq8 = tiled(start, u8, {8*W,L,r}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+        part.out = static_cast<char*>(att.out) + size_t(first)*L*W*2;
+        part.rows = r;
+        part.items = qt * ((r+3)/4) * heads;
+        slices.push_back(part);
+      }
+    }
     param = &att;
     size = sizeof(att);
   } else
@@ -557,6 +578,15 @@ int main(int argc, char** argv) {
       f.tm_w = k.layout == 64 ? map64 : map32;
     }
 #ifdef FLASH_PROBE
+    if (!slices.empty() && &k == &kernels.back()) {
+      if (k.layout != 1) std::exit(2);
+      for (auto& part : slices) {
+        args[0] = &part;
+        CK(cuLaunchKernel(k.fn, std::min(part.items, sms),1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
+      }
+      args[0] = param;
+      return;
+    }
     if ((grid16 || name == "flash8" || wide) && k.layout >= 5) {
       if (sms != 114 || qt != k.layout) std::exit(1);
     } else if (streamed || (grid16 && k.layout != 0) || ((wide || name == "flash8") && k.layout < 0)) {
@@ -733,8 +763,15 @@ int main(int argc, char** argv) {
     l2 = (channels*(1+gated+3*qt) + bias) / (78000.*(balanced ? sms : tiles));
   }
   if (gridRows != n) std::printf(" rows=%d", gridRows);
-  const double floor = std::max({tensor, hbm, l2, 2.07});
-  std::printf("  floors(us) tensor=%.1f HBM=%.1f L2=%.1f launch=2.07", tensor, hbm, l2);
+  double launchFloor = 2.07;
+#ifdef FLASH_PROBE
+  if (!slices.empty()) {
+    std::printf(" slice_rows=%d launches=%zu", slices.front().rows, slices.size());
+    launchFloor *= slices.size();
+  }
+#endif
+  const double floor = std::max({tensor, hbm, l2, launchFloor});
+  std::printf("  floors(us) tensor=%.1f HBM=%.1f L2=%.1f launch=%.2f", tensor, hbm, l2, launchFloor);
   if (compare) {
     // One untimed invocation per module from the same initial state.
     // Keep a device snapshot and compare on the CPU in bounded chunks.

@@ -150,6 +150,22 @@ for rows in 669 114; do
 done
 ```
 
+For streamed grids above 1024 tokens, compare one full attention
+launch with a sequence of launches over disjoint rows. Both arms
+keep the full QKV and output allocations. The candidate splits
+only the attention work. Select a multiple of four from 64 to n
+to keep the same number of four-row groups. Use the same revision
+on both sides to isolate scheduling. Compare both ordinary and
+rising bias. The launch floor counts all candidate launches.
+
+```sh
+for stress in 0 1; do
+  for kernel in flash-stream flash16; do
+    FLASH_VARY=1 FLASH_STRESS=$stress TRI90_SOAK_MS=300 python3 dev/probes/tri90.py "$kernel" --against HEAD --lengths 1305 --slice-rows 400 --check
+  done
+done
+```
+
 Set FLASH_VARY=1 to vary Q/K/V on these ungated paths.
 FLASH_STRESS=1 supplies rising bias to force repeated softmax
 rescaling. Set it to 0 for ordinary inputs. The separate
