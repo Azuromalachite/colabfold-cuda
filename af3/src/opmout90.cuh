@@ -1,7 +1,7 @@
 // opmout90.cuh - fused outerProductMean tail on Hopper (sm_90a): replaces opmPermuteHK + linear(Pp -> X) + scaleK + opmAddK.
 // Reads P[bi][O=32][n][O=32] (half) directly via 3D TMA box {32, 64, 4} (64B swizzle, 4 c-planes = 16 KB per K-step),
-// runs SS-mode wgmma m64n128k16 against a 3-slot 32 KB ring of kMajor(outputW) [128][1024], applies up / norm + outputB,
-// and updates bf16 pair[i0..i0+bi][n][128] in place via 128B-swizzled TMA load/store. Eliminates Pp, X, and 3 extra passes.
+// runs SS-mode wgmma m64n128k16 against a 3-slot 32 KB ring of kMajor(outputW) [channels][1024], applies up / norm + outputB,
+// and updates bf16 pair[i0..i0+bi][n][channels] in place via 128B-swizzled TMA load/store. Eliminates Pp, X, and 3 extra passes.
 #pragma once
 #include "gout90.cuh"
 
@@ -19,8 +19,8 @@ struct Lay {
 
 struct Params {
   CUtensorMap mpIn;          // P half [bi*32][n][32]: dims {32, n, bi*32}, box {32, 64, 4}, 64B swizzle
-  CUtensorMap mw;            // kMajor(outputW) half [128][1024]: dims {1024, 128, 1}, box {64, 128, 1}, 128B swizzle
-  CUtensorMap mp;            // pair bf16 [n][n][128]: dims {128, n, n}, box {64, 64, 1}, 128B swizzle
+  CUtensorMap mw;            // kMajor(outputW) half [channels][1024]: dims {1024, channels, 1}, box {64, 128, 1}, 128B swizzle
+  CUtensorMap mp;            // pair bf16 [n][n][channels]: dims {channels, n, n}, box {64, 64, 1}, 128B swizzle
   const float* bias;
   const float* norm;
   int i0, bi, n, tilesRow, tiles, pairs;
@@ -76,6 +76,9 @@ TR90_DEVI void mmaSS128(float (&d)[64], uint32_t alo, uint32_t ahi, uint32_t blo
 }
 #endif
 
+// Assign one block row per 128 output channels. At 384 channels
+// the three rows walk the same input tiles in parallel via L2.
+template <int Groups>
 __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
@@ -91,10 +94,11 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
+  const int ch = Groups == 1 ? 0 : opmOut90::C * (int)blockIdx.y;
   const int stride = (int)gridDim.x, first = (int)blockIdx.x;
   const int nIter = first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0;
 
-  for (int i = tid; i < opmOut90::C; i += NTHR) sBias[i] = p.bias[i];
+  for (int i = tid; i < opmOut90::C; i += NTHR) sBias[i] = p.bias[ch + i];
   if (tid == 0) {
     for (int s = 0; s < 2; ++s) {
       barInit(pFull + s, 1); barInit(pEmpty + s, NCWG);
@@ -121,9 +125,9 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
           const int gi = p.i0 + t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
           const uint32_t dst = su(sP) + (uint32_t)((ps * NCWG + c) * 16384);
           asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
-                       :: "r"(dst), "l"(&p.mp), "r"(su(pFull + ps)), "r"(0), "r"(j0), "r"(gi) : "memory");
+                       :: "r"(dst), "l"(&p.mp), "r"(su(pFull + ps)), "r"(ch), "r"(j0), "r"(gi) : "memory");
           asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
-                       :: "r"(dst + 8192), "l"(&p.mp), "r"(su(pFull + ps)), "r"(64), "r"(j0), "r"(gi) : "memory");
+                       :: "r"(dst + 8192), "l"(&p.mp), "r"(su(pFull + ps)), "r"(ch + 64), "r"(j0), "r"(gi) : "memory");
         }
       }
     } else if (warp == 1 && lane == 0) {
@@ -153,8 +157,8 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
         const int cg = (int)(u & 7);
         const uint32_t dst = su(sW) + (uint32_t)(ws * 32768);
         barExpect(wFull + ws, 32768);
-        tma3(dst, &p.mw, wFull + ws, 128 * cg, 0);
-        tma3(dst + 16384, &p.mw, wFull + ws, 128 * cg + 64, 0);
+        tma3(dst, &p.mw, wFull + ws, 128 * cg, ch);
+        tma3(dst + 16384, &p.mw, wFull + ws, 128 * cg + 64, ch);
       }
     }
     __syncwarp();
@@ -236,9 +240,9 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
     barSync(1 + cw);
     if (elect && valid) {
       asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                   :: "l"(&p.mp), "r"(su(sPw)), "r"(0), "r"(j0), "r"(gi) : "memory");
+                   :: "l"(&p.mp), "r"(su(sPw)), "r"(ch), "r"(j0), "r"(gi) : "memory");
       asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                   :: "l"(&p.mp), "r"(su(sPw) + 8192), "r"(64), "r"(j0), "r"(gi) : "memory");
+                   :: "l"(&p.mp), "r"(su(sPw) + 8192), "r"(ch + 64), "r"(j0), "r"(gi) : "memory");
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
   }
@@ -251,18 +255,20 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
 inline bool canRun(bool pair16, int n, int oCh, int cCh) {
   static const bool hopper = hopperKernels();
   static const bool on = !(getenv("AF3_OPM_OUT90") && !atoi(getenv("AF3_OPM_OUT90")));
-  return on && hopper && pair16 && n >= 64 && oCh == O && cCh == C;
+  return on && hopper && pair16 && n >= 64 && oCh == O && (cCh == C || cCh == 3 * C);
 }
 
+template <int Groups = 1>
 inline void run(const half* P, const half* Wout, const float* bias, const float* norm, float* pair,
                 int i0, int bi, int n, float up, bool after) {
   Params p{};
   p.mpIn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, P, { (uint64_t)O, (uint64_t)n, (uint64_t)(bi * O) },
                       { (uint64_t)O * 2, (uint64_t)n * O * 2 }, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_64B);
-  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, O * O, C), { (uint64_t)(O * O), (uint64_t)C, 1 },
-                    { (uint64_t)(O * O) * 2, (uint64_t)C * O * O * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
-                    { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  constexpr int channels = Groups * C;
+  p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, O * O, channels), { (uint64_t)(O * O), (uint64_t)channels, 1 },
+                    { (uint64_t)(O * O) * 2, (uint64_t)channels * O * O * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)channels, (uint64_t)n, (uint64_t)n },
+                    { (uint64_t)channels * 2, (uint64_t)n * channels * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.bias = bias; p.norm = norm;
   p.i0 = i0; p.bi = bi; p.n = n;
   p.tilesRow = (n + 63) / 64;
@@ -271,7 +277,8 @@ inline void run(const half* P, const half* Wout, const float* bias, const float*
   p.up = up; p.after = after;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed(opmOut90K, (size_t)Lay::SMEM, "opmOut90::opmOut90K"); attr = true; }
-  opmOut90K<<<(unsigned)std::min(p.pairs, sms), NTHR, Lay::SMEM, STREAM>>>(p);
+  if (!attr) { smemAttrNamed(opmOut90K<Groups>, (size_t)Lay::SMEM, "opmOut90::opmOut90K"); attr = true; }
+  const dim3 grid(std::min(p.pairs, std::max(1, sms / Groups)), Groups);
+  opmOut90K<Groups><<<grid, NTHR, Lay::SMEM, STREAM>>>(p);
 }
 }  // namespace opmOut90

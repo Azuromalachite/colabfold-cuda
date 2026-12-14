@@ -20,7 +20,10 @@ sed '/^int main(/,$d' dev/probes/toutgin90.cu >"$d/setup.cuh"
   sed -n '/^__global__ void opmAddK(/,/^}/p' af3/src/elementwise.cuh
 } >"$d/control.cuh"
 flags=()
-if [[ ${1:-} == --chunks ]]; then
+if [[ ${1:-} == --wide ]]; then
+  shift
+  flags=(-DCHECK_WIDE)
+elif [[ ${1:-} == --chunks ]]; then
   shift
   flags=(-DCHECK_CHUNKS)
   sed -n '/^inline void fp8GemmTN(/,/^}/p' af3/src/tricontract.cuh >"$d/fp8.cuh"
@@ -33,7 +36,7 @@ nvcc -DCHECK_COLUMN "${flags[@]}" -arch=sm_90a -O3 --use_fast_math -std=c++17 -I
   dev/probes/opmout90.cu -lcuda -lcublas -lcublasLt -o "$d/probe"
 if (( !$# )); then set -- 64 65 261 390 522 600 783 1400; fi
 for n in "$@"; do
-  if (( ${#flags[@]} )); then
+  if [[ ${flags[0]:-} == -DCHECK_CHUNKS ]]; then
     for b in 8 16; do "$d/probe" "$n" "$b"; done
   else
     "$d/probe" "$n"

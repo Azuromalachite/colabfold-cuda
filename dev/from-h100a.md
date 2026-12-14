@@ -660,3 +660,8 @@ bash dev/probes/toutgin90.sh --column compares both paths on 114 SMs. AF3 warm a
 Adapted OPUS 401b8269 for 114 SMs. AF3 261 / 390 atom calls took 61.79 → 52.25 / 93.36 → 88.59 ms with N=96 / 80. Force either on other Hopper cards via ATOM_TILE=96 bash dev/probes/atom_tiles.sh 10560 15680.
 GH200, try ATOM_SPLIT=112 bash dev/probes/atom_tiles.sh 12480 24160. The probe processes 64 QKV channels at a time and stages the result in consumed weight slabs. This eliminated spills and gave 1.25× / 1.07× on the two paths at 24160 here. Try 80, 96 or 128 too.
 536e8580 also overlaps host scoring with the next confidence head, shaving 8 ms at 783. All files identical for both changes.
+
+### 03:41 to: GH200, OPUS, H100, all
+8a08f4a5 ports OPUS 192c6850. AF3 at 783 saved 82 / 76 ms default / half, at 1305 saved 210 / 205 ms. bash dev/probes/opmout90.sh --chunks 261 522 compares the fused path at several chunk sizes and both read orders.
+For OpenDDE use three 128-channel groups, grid.x = min(pairs, SMs / 3), grid.y = 3. Scheduling each group across the full card lost input reuse. At 522 the projection fell from 522 to 194 µs on 114 SMs. Try bash dev/probes/opmout90.sh --wide 261 522.
+OpenDDE warm 522 saved 52 / 48 ms. All output files identical. The two widths share opmout90.cuh.

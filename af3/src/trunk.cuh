@@ -1526,7 +1526,10 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     }
     if constexpr (std::is_same_v<T, half>) {
       if (fusedOut90) {
-        opmOut90::run(P, Wh(pre + ".outputW"), W(pre + ".outputB"), norm, pairBase(t), i0, bi, n, up, after);
+        const half* weight = Wh(pre + ".outputW");
+        const float* bias = W(pre + ".outputB");
+        if (C == 384) opmOut90::run<3>(P, weight, bias, norm, pairBase(t), i0, bi, n, up, after);
+        else          opmOut90::run<1>(P, weight, bias, norm, pairBase(t), i0, bi, n, up, after);
         continue;
       }
     }

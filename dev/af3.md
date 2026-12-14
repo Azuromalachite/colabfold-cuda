@@ -7866,3 +7866,45 @@ half 21180.10 → 20974.90 (1.373×). The five-length sweep
 and the long check matched all 2,698 + 190 file comparisons.
 All six --no-fp8 traces resolved all kernels, 365,633 launches
 with zero narrow instructions. AF3, EF2 and AF2 gates passed.
+
+### H100 PCIe, three output groups for a 384-channel pair
+
+OpenDDE has the same 32 × 32 contraction output, projected
+onto three times as many channels. Assign one row of blocks
+to each 128-channel slice. The three rows process the same
+input tiles concurrently, allowing L2 reuse. One group keeps
+the AF3 layout. All kernel output stores are disjoint.
+
+At 522 with 65,250 pairs per full chunk, the original separate
+projection took 524.98 µs. Interleaving three adjacent blocks
+per input tile took 209.42. Assigning three rows of 38 blocks
+each took 200.56. Giving each channel group 114 or 228 blocks
+cost 301.15 or 304.22. The channel groups then run in different
+waves. All 96 comparisons at six lengths matched. With perfect
+input reuse, HBM would read 2,820 and write 768 bytes per pair,
+about 120 µs at 522. With three independent HBM reads the
+estimate is 257 µs. The useful tensor floor is 69 µs.
+
+Run `bash dev/probes/opmout90.sh --wide` to test the actual
+two-dimensional grid against the separate operations. At 522
+this gave 521.58 → 193.79 µs. All 32 cases matched, including
+both bias orders, as did 32 regular-width cases and 64 regular
+chunk comparisons at 261 and 522.
+
+OpenDDE warm median ms, 5CAJ-A with MSA, seed 0, 11 passes,
+five samples, 200 steps, two ABBA groups after warmup. Old is
+8a08f4a5. Both ratios use 28175e1d default (three warm calls).
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 4002.50 | 2570.05 → 2556.50 | 1.566× | 3360.10 → 3341.35 | 1.198× |
+| 522 | 14429.20 | 9225.50 → 9173.95 | 1.573× | 11971.50 → 11923.85 | 1.210× |
+
+Geometric means were 1.569× and 1.204× over baseline. At the
+same lengths and in both modes a single warm ABBA group for
+AF3 moved by at most 2.35 ms. The AF3 and OpenDDE comparisons
+matched all 532 and 836 files respectively. Repeated all six
+AF3 --no-fp8 traces and compared 114 output files with 8a08f4a5.
+All matched. Those six traces and the two OpenDDE traces resolved
+all 499,627 launches with zero narrow instructions. AF3, EF2
+and AF2 gates passed.

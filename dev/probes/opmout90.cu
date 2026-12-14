@@ -119,29 +119,34 @@ int main(int argc, char** argv) {
            suite[0].t[15] / v.t[15]);
   }
 #else
+#ifdef CHECK_WIDE
+  constexpr int channels = 384;
+#else
+  constexpr int channels = 128;
+#endif
   const int n = length, bi = std::min(n, 65536 / n), i0 = n - bi, rows = bi * n;
-  const size_t size = size_t(n) * n * 128;
+  const size_t size = size_t(n) * n * channels;
   using bf = __nv_bfloat16;
   cublasHandle_t h;
   checkBlas(cublasCreate(&h));
   CK(cudaStreamCreate(&STREAM));
   checkBlas(cublasSetStream(h, STREAM));
-  auto P = alloc<half>(rows * 1024, 1), Pp = alloc<half>(rows * 1024), W = alloc<half>(128 * 1024, .05);
-  auto x = alloc<float>(rows * 128), bias = alloc<float>(128, .1), norm = alloc<float>(n * n, 32, 32);
+  auto P = alloc<half>(rows * 1024, 1), Pp = alloc<half>(rows * 1024), W = alloc<half>(channels * 1024, .05);
+  auto x = alloc<float>(rows * channels), bias = alloc<float>(channels, .1), norm = alloc<float>(n * n, 32, 32);
   auto base = alloc<bf>(size, .15);
   bf* pair[] = {alloc<bf>(size), alloc<bf>(size)};
   const float one = 1, zero = 0;
   auto run = [&](int arm, bool after, float up) {
     auto out = reinterpret_cast<float*>(pair[arm]);
     if (arm) {
-      opmOut90::run(P, W, bias, norm, out, i0, bi, n, up, after);
+      opmOut90::run<channels / 128>(P, W, bias, norm, out, i0, bi, n, up, after);
       return;
     }
     opmPermuteHK<<<(rows * 128 + 255) / 256, 256, 0, STREAM>>>(P, Pp, bi, n, 32);
-    checkBlas(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, 128, rows, 1024, &one, W, CUDA_R_16F, 1024, Pp, CUDA_R_16F,
-                           1024, &zero, x, CUDA_R_32F, 128, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    if (up != 1) scaleK<<<(rows * 32 + 255) / 256, 256, 0, STREAM>>>(x, up, rows * 128);
-    opmAddK<bf><<<(rows * 32 + 255) / 256, 256, 0, STREAM>>>(out, x, bias, norm, i0, bi, n, 128, after);
+    checkBlas(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, channels, rows, 1024, &one, W, CUDA_R_16F, 1024, Pp, CUDA_R_16F,
+                           1024, &zero, x, CUDA_R_32F, channels, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    if (up != 1) scaleK<<<(rows * (channels / 4) + 255) / 256, 256, 0, STREAM>>>(x, up, rows * channels);
+    opmAddK<bf><<<(rows * (channels / 4) + 255) / 256, 256, 0, STREAM>>>(out, x, bias, norm, i0, bi, n, channels, after);
   };
   for (bool after : {false, true})
     for (float up : {1.f, 32.f}) {
@@ -172,8 +177,8 @@ int main(int argc, char** argv) {
       if (i >= 40) t[arm].push_back(ms * 250);
     }
   for (auto& v : t) std::sort(v.begin(), v.end());
-  printf("n=%d rows=%d matched=4 old=%.2f new=%.2f us %.3fx useful=%.1f TF/s\n", n, rows, t[0][30], t[1][30],
-         t[0][30] / t[1][30], 2. * rows * 1024 * 128 / t[1][30] / 1e6);
+  printf("C=%d n=%d rows=%d matched=4 old=%.2f new=%.2f us %.3fx useful=%.1f TF/s\n", channels, n, rows, t[0][30], t[1][30],
+         t[0][30] / t[1][30], 2. * rows * 1024 * channels / t[1][30] / 1e6);
 #endif
   checkBlas(cublasDestroy(h));
 }
