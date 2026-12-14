@@ -874,6 +874,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   return true;
 }
 
+#include "goutggin90.cuh"
+
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, whole grid rows of at least 64 positions, enough of
 // them to fill the persistent blocks. (A tile's positions past the row's end are the next row's in `gathered` and outside the pair's
 // map: computed, never stored.)

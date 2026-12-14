@@ -1,5 +1,5 @@
 // Compare separate and fused incoming triangle + grid input or
-// column attention output + transition.
+// column attention output + transition, or row output + column input.
 // Synthetic K-major weights, no model files. See toutgin90.sh.
 #include <cstdio>
 #include <cstring>
@@ -37,7 +37,7 @@ namespace ptc {
 const half* kMajor(const half* w, int, int) { return w; }
 }  // namespace ptc
 #include "helpers.cuh"
-#ifdef CHECK_COLUMN
+#if defined(CHECK_COLUMN) || defined(CHECK_BRIDGE)
 #include <map>
 #include <functional>
 std::vector<std::function<void()>> FORGET_HOOKS;
@@ -121,7 +121,14 @@ int main(int argc, char** argv) {
 #else
   const int np = trianglePlaneSize(n), stride = (n + 7) / 8 * 8;
   const size_t qsize = (count + 128) * 512, bsize = size_t(n) * stride * 4;
-  bf *prod = alloc<bf>(size_t(np) * np * 128, 2), *x = alloc<bf>(count * 128, 2);
+  bf* x = alloc<bf>(count * 128, 2);
+#ifdef CHECK_BRIDGE
+  half* gathered = alloc<half>(count * 128, 1);
+  half* rowW = alloc<half>(128 * 512, .08);
+  const bool swap = getenv("PROBE_SWAP") != nullptr;
+#else
+  bf* prod = alloc<bf>(size_t(np) * np * 128, 2);
+#endif
   float *g = alloc<float>(128, .5, 1), *b = alloc<float>(128, .125);
   half *wo = alloc<half>(128 * 128, .05), *wg = alloc<half>(128 * 128, .08), *wq = alloc<half>(512 * 128, .1),
        *wb = alloc<half>(16 * 128, .1);
@@ -138,15 +145,27 @@ int main(int argc, char** argv) {
   auto run = [&](int f) {
     auto a = arm[f];
     float* pair = (float*)a.pair;
+#ifdef CHECK_BRIDGE
+    fl90::GATE_OUT.att = true;
+    fl90::GATE_OUT.Wq = rowW;
+    fl90::GATE_OUT.gamma = g;
+    fl90::GATE_OUT.beta = b;
+    gin90::FuseGin col{true, false, false, false, g, b, wq, wb, a.out, a.bias, 4, stride, qs};
+    if (f ? !gout90::runGateGin(gathered, wo, pair, n, swap, col)
+          : !gout90::run(true, gathered, wo, nullptr, pair, n, 0, count, false)) exit(3);
+    const bool tr = true;
+#else
+    const bool tr = false, swap = false;
     tout90::FuseGin gg{true, false, fp8, fp8, g, b, wq, wb, a.out, a.bias, 4, stride, qs};
     if (!tout90::runGated(true, prod, g, b, g, b, wo, wg, pair, n, np, nullptr, nullptr, f ? &gg : nullptr) ||
         gg.done != bool(f))
       exit(3);
+#endif
     if (!f) {
       CK(cudaMemsetAsync(a.bias, 0, bsize * sizeof(half), STREAM));
       fl90::GATE_OUT.want = true;
-      fl90::GATE_OUT.qs = qs;
-      if (!gin90::run(true, pair, g, b, wq, nullptr, a.out, n, 0, count, false, wb, a.bias, 4, stride, false, nullptr,
+      fl90::GATE_OUT.qs = (tr && getenv("AF3_Q8") && !atoi(getenv("AF3_Q8"))) ? 0.f : qs;
+      if (!gin90::run(true, pair, g, b, wq, nullptr, a.out, n, 0, count, tr, wb, a.bias, 4, stride, swap, nullptr,
                       nullptr, 0, count))
         exit(4);
     }

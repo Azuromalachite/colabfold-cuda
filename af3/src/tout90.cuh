@@ -406,14 +406,7 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
 // runs Wq, Wk, Wv (m64n128k16 RS) and 4-head Wb (m64n8k16 RS, 2 KB resident), stages Q/K/V in the dead
 // sProd buffer (16 KB/WG), and hides next-tile sP/sProd TMA loads behind Wk/Wv/Wb and LN_in+Wg.
 // Packs 4x16 right-edge tiles when 1 <= L % 64 <= 16 (261, 522, 783, ...).
-struct FuseGin {
-  bool want = false, done = false, k8 = false, q8 = false;
-  const float *g_gin = nullptr, *b_gin = nullptr;
-  const half *Wq = nullptr, *Wb = nullptr;
-  half *out = nullptr, *bias = nullptr;
-  int heads = 0, stride = 0;
-  float qs = 0.f;
-};
+using gin90::FuseGin;
 
 struct LayTG {
   static constexpr int R = 2, STG = 32768;          // per WG: 16 KB sProd/sY + 16 KB sP
@@ -436,22 +429,6 @@ struct ParamsTG {
 };
 
 #if LF_GIN90
-template <int OFF, int SD = 1>
-__device__ __forceinline__ void mmaRS8(float (&d)[4], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
-  if constexpr (SD == 0) {
-    asm volatile(
-      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %8, %10;\nmov.b64 ds, {l, %9};\n"
-      "wgmma.mma_async.sync.aligned.m64n8k16.f32.f16.f16 {%0, %1, %2, %3}, {%4, %5, %6, %7}, ds, 0, 1, 1, 0;\n}\n"
-      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
-  } else {
-    asm volatile(
-      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %8, %10;\nmov.b64 ds, {l, %9};\n"
-      "wgmma.mma_async.sync.aligned.m64n8k16.f32.f16.f16 {%0, %1, %2, %3}, {%4, %5, %6, %7}, ds, 1, 1, 1, 0;\n}\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
-  }
-}
 template <int BLK, int WS>
 __device__ __forceinline__ void chainRS(float (&acc)[64], const uint32_t (&ax)[KS][4], uint32_t lo, uint32_t hi) {
   using tr90::mmaRS;
@@ -464,16 +441,6 @@ __device__ __forceinline__ void chainRS(float (&acc)[64], const uint32_t (&ax)[K
   mmaRS<WS + BLK * 16384 + 32>(acc, ax[5], lo, hi);
   mmaRS<WS + BLK * 16384 + 64>(acc, ax[6], lo, hi);
   mmaRS<WS + BLK * 16384 + 96>(acc, ax[7], lo, hi);
-}
-__device__ __forceinline__ void chainRS8(float (&ab)[4], const uint32_t (&ax)[KS][4], uint32_t lo, uint32_t hi) {
-  mmaRS8<0, 0>(ab, ax[0], lo, hi);
-  mmaRS8<32>(ab, ax[1], lo, hi);
-  mmaRS8<64>(ab, ax[2], lo, hi);
-  mmaRS8<96>(ab, ax[3], lo, hi);
-  mmaRS8<1024>(ab, ax[4], lo, hi);
-  mmaRS8<1024 + 32>(ab, ax[5], lo, hi);
-  mmaRS8<1024 + 64>(ab, ax[6], lo, hi);
-  mmaRS8<1024 + 96>(ab, ax[7], lo, hi);
 }
 #endif
 
@@ -851,7 +818,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     wgWait1();
     epi(1, accB, !(K8 && Q8));
     wgFence();
-    chainRS8(ab, ax, wblo, wbhi); wgCommit();
+    gin90::chainRS8(ab, ax, wblo, wbhi); wgCommit();
     wgWait1();
     epi(2, accA, true);
     wgWait0();

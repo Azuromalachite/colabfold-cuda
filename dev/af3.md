@@ -7908,3 +7908,75 @@ AF3 --no-fp8 traces and compared 114 output files with 8a08f4a5.
 All matched. Those six traces and the two OpenDDE traces resolved
 all 499,627 launches with zero narrow instructions. AF3, EF2
 and AF2 gates passed.
+
+### H100 PCIe, row attention output and column attention input
+
+Adapted the OPUS a1dabfd9 / H100 821ae354 fusion. After row
+attention, overwrite its consumed QKV and bias buffers with the
+column projections. Keep the updated BF16 pair in shared memory
+while writing it back. The next LayerNorm reads the rounded
+values in gin90's original half-warp order. Reuse the incoming
+triangle fusion's m64n8k16 bias projection and clear the padding
+columns. The two warpgroups share 231,488 bytes including the
+extra 1 KiB of bias weights. No spills. AF3_FUSE_GOUTG_GIN=0
+disables this path. Split grids and biased gating fall back.
+
+Run bash dev/probes/toutgin90.sh --bridge 261 390 522 600 783.
+The probe compares every pair, QKV and bias byte, with poisoned
+bias padding, before timing. Additional checks at 320, 416 and
+1400, PROBE_SWAP=1 at 522 in half and AF3_Q8=0 at 390 with
+E4M3 keys all passed. Times below in microseconds.
+
+| Tokens | Default separate → fused | Half separate → fused |
+|---:|---:|---:|
+| 261 | 80.59 → 69.88 | 86.77 → 78.28 |
+| 390 | 172.79 → 144.88 | 188.00 → 163.24 |
+| 522 | 294.57 → 242.59 | 322.20 → 283.99 |
+| 600 | 384.12 → 322.98 | 420.77 → 370.54 |
+| 783 | 631.62 → 531.65 | 715.87 → 621.63 |
+
+Counting just gathered input, pair read and write, QKV and four
+bias values gives 1288 / 1544 bytes per pair. At 1.949 TB/s the
+522 streaming estimate is 180 / 216 µs. The kernel takes 1.35× /
+1.31× that estimate. In a separate scheduling sweep at 522 the
+original independent V and bias groups took 241.05 / 283.17 µs.
+Combining them to save a wait took 244.31 / 283.70. Starting
+the gathered prefetch before bias stores took 245.02 / 283.22.
+Traversing columns first to group transposed writes took 244.03 /
+282.61 but slowed 600 from 322.42 / 370.81 to 330.41 / 382.23.
+Keep independent groups and row traversal.
+
+AF3 warm forward times in ms. One 5CAJ-A MSA complex per call,
+cropped or repeated, 11 passes and 200 diffusion steps with five
+samples. Three ABBA blocks after warmup, median of six per arm.
+Compare 74b6deea to this change. Both ratios use 28175e1d default.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 923.40 → 915.85 | 1.497× | 1055.55 → 1051.35 | 1.304× |
+| 390 | 2588.4 | 1702.35 → 1688.45 | 1.533× | 1912.45 → 1899.80 | 1.362× |
+| 522 | 4217.0 | 2730.20 → 2709.50 | 1.556× | 3070.40 → 3047.75 | 1.384× |
+| 600 | 5464.4 | 3499.05 → 3475.75 | 1.572× | 3967.65 → 3934.95 | 1.389× |
+| 783 | 9491.3 | 6049.20 → 6055.40 | 1.567× | 6880.75 → 6886.90 | 1.378× |
+
+The five-length geometric means were 1.545× / 1.363×. The
+incremental gains were 0.60% / 0.51%. All 2,698 PDB, JSON and
+CSV comparisons matched. At 522 the default profile replaced
+592 pairs of launches taking 95.35 + 69.38 ms with 592 calls
+taking 145.20 ms. Mean board energy saved per request from NVML
+was 23.87 / 5.90 J there, but 0.40 / −8.58 J at 261. No uniform
+energy improvement. OpenBind-0 at 522 went from 2723.00 to
+2702.85 ms default and 3069.40 to 3049.15 ms in half.
+
+The 783 grid uses two chunks. Profiles in both arms showed 2,368
+gin90K and 1,184 goutg90K launches and no fused row-to-column
+launch. A column can only start after every row contributes.
+A chunked version needs a separate destination for the column
+projections or a way to schedule those writes around live row
+inputs. The whole-grid microbenchmark at 783 does not measure
+the shipping path. At 522 the warm medians for Chai-1, RF3,
+OpenDDE and Boltz-2 varied by less than 0.5% in both modes.
+
+All 292,074 launches in the five AF3 --no-fp8 traces resolved
+with zero narrow instructions reported by dev/probes/ops.py.
+The AF3, EF2 and AF2 gates passed.

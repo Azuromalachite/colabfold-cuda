@@ -16,6 +16,15 @@ namespace gin90 {
 #define LF_GIN90 0
 #endif
 constexpr int C = 128, NQ = 512, KS = C / 16, WB_B = 16 * C * 2;
+struct FuseGin {
+  bool want = false, done = false, k8 = false, q8 = false;
+  const float *g_gin = nullptr, *b_gin = nullptr;
+  const half *Wq = nullptr, *Wb = nullptr;
+  half *out = nullptr, *bias = nullptr;
+  int heads = 0, stride = 0;
+  float qs = 0.f;
+};
+
 // RW warpgroups a block (64 rows each: a tile is 64 RW rows) and NB resident weight blocks of 128 columns: four (q, k, v and the
 // gate), or three where the gate is gout90's (fl90::GATE_OUT). Two warpgroups either way: a third fits the shared memory once the
 // gate's quarter of the weight is gone, and was BEHIND - 384 threads are 170 registers each, and with two products in flight the
@@ -41,6 +50,34 @@ struct Params {
 
 #define GIN90_DEVI __device__ __forceinline__
 #if LF_GIN90
+// Four-head bias projection shared by both fused grid inputs.
+template <int OFF, int SD = 1>
+__device__ __forceinline__ void mmaRS8(float (&d)[4], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %8, %10;\nmov.b64 ds, {l, %9};\n"
+      "wgmma.mma_async.sync.aligned.m64n8k16.f32.f16.f16 {%0, %1, %2, %3}, {%4, %5, %6, %7}, ds, 0, 1, 1, 0;\n}\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %8, %10;\nmov.b64 ds, {l, %9};\n"
+      "wgmma.mma_async.sync.aligned.m64n8k16.f32.f16.f16 {%0, %1, %2, %3}, {%4, %5, %6, %7}, ds, 1, 1, 1, 0;\n}\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
+}
+__device__ __forceinline__ void chainRS8(float (&ab)[4], const uint32_t (&ax)[KS][4], uint32_t lo, uint32_t hi) {
+  mmaRS8<0, 0>(ab, ax[0], lo, hi);
+  mmaRS8<32>(ab, ax[1], lo, hi);
+  mmaRS8<64>(ab, ax[2], lo, hi);
+  mmaRS8<96>(ab, ax[3], lo, hi);
+  mmaRS8<1024>(ab, ax[4], lo, hi);
+  mmaRS8<1024 + 32>(ab, ax[5], lo, hi);
+  mmaRS8<1024 + 64>(ab, ax[6], lo, hi);
+  mmaRS8<1024 + 96>(ab, ax[7], lo, hi);
+}
+
 // D[64 x 128 f32] += A[64 x 16] B[16 x 128], both shared-memory descriptors given as (lo, hi) and an immediate byte offset each
 template <int OFFA, int OFFB, int SD = 1>
 GIN90_DEVI void mmaSS(float (&d)[64], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {

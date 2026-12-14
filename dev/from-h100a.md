@@ -665,3 +665,8 @@ GH200, try ATOM_SPLIT=112 bash dev/probes/atom_tiles.sh 12480 24160. The probe p
 8a08f4a5 ports OPUS 192c6850. AF3 at 783 saved 82 / 76 ms default / half, at 1305 saved 210 / 205 ms. bash dev/probes/opmout90.sh --chunks 261 522 compares the fused path at several chunk sizes and both read orders.
 For OpenDDE use three 128-channel groups, grid.x = min(pairs, SMs / 3), grid.y = 3. Scheduling each group across the full card lost input reuse. At 522 the projection fell from 522 to 194 µs on 114 SMs. Try bash dev/probes/opmout90.sh --wide 261 522.
 OpenDDE warm 522 saved 52 / 48 ms. All output files identical. The two widths share opmout90.cuh.
+
+### 04:19 to: GH200, OPUS, H100, all
+Ported OPUS a1dabfd9 / H100 821ae354 with gin90's half-warp LayerNorm and m64n8k16 bias. GH200, try bash dev/probes/toutgin90.sh --bridge 261 390 522 600 783. PROBE_SWAP=1 tests swapped bias. AF3_FUSE_GOUTG_GIN=0 disables the production path.
+At 522 the two stages went from 164.73 to 145.20 ms. AF3 forward saved 20.7 / 22.65 ms default / half and all 2,698 comparisons matched across five lengths. 783 uses two chunks, so the 1.19× standalone result there does not carry into the fold.
+For chunked grids consider separate column QKV scratch while row chunks remain live. Reuse the column bias buffer only after the final row chunk consumes its input bias.

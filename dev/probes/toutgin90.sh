@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run with bash dev/probes/toutgin90.sh [--column] [length ...] on Hopper.
+# Run with bash dev/probes/toutgin90.sh [--column|--bridge] [length ...] on Hopper.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 d=$(mktemp -d)
@@ -10,7 +10,10 @@ trap 'rm -rf "$d"' EXIT
 # Use tri90.py transition-gated for grids that already used the quad reduction.
 flags=()
 bits=(8 16)
-if [[ ${1:-} == --column ]]; then
+if [[ ${1:-} == --bridge ]]; then
+  shift
+  flags=(-DCHECK_BRIDGE)
+elif [[ ${1:-} == --column ]]; then
   shift
   flags=(-DCHECK_COLUMN)
   bits=(16)

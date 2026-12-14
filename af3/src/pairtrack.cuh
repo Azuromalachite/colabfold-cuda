@@ -2009,7 +2009,8 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
 // Grid attention over the pair, rows (tr = false) or columns (tr = true), residual added.
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
-                   const std::string& pre, bool tr, bool swapBias, const tout90::FuseGin* grid = nullptr) {
+                   const std::string& pre, bool tr, bool swapBias, const tout90::FuseGin* grid = nullptr,
+                   gin90::FuseGin* next = nullptr) {
   size_t pairs = (size_t)n * n; int Wd = heads * D;
   if constexpr (std::is_same_v<T, half>) {
     // three fused kernels (fusedtriangle.cuh): LN + the bias projection (head-major), then per
@@ -2093,6 +2094,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
+        // The row attention just consumed QKV and bias. Its gated output can
+        // overwrite both buffers with the column inputs, including padding.
+        if (next && !tr && whole && !outBias && fl90::GATE_OUT.att) {
+          next->out = qkvgOut;
+          next->bias = bias;
+          next->stride = stride;
+          if (gout90::runGateGin(gathered, Wh(pre + ".outputProjection"), pair, n, swapBias, *next)) {
+            fl90::GATE_OUT = {};
+            continue;
+          }
+        }
         if (!tr && !PAIR16 && !outBias) linear<half, float>(gathered, into(pair) + r0 * n * C, prs, Wd, C, pre + ".outputProjection", false, 1.f);
         else if (r0 == 0 && prs == pairs && C == 128 && Wd == 128 &&
                  gridOutSets<128>(gathered, Wh(pre + ".outputProjection"), outBias, into(pair), n, 0, prs, tr)) {}
@@ -2407,7 +2419,22 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   bool transDone = false;
   if (M.has(pre + ".pairAttention1.heads")) {
     int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
-    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap, &grid); stage("grid.row");
+    gin90::FuseGin col{};
+    if constexpr (std::is_same_v<T, half>) {
+      static const bool bridge = hopperKernels() && !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));
+      if (bridge && PAIR16 && C == 128 && heads == 4 && D == 32 && MASK_ALL_ONES && !fp8Attn() &&
+          !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !mg::splitting(pair) && !TIGHT_STACK &&
+          !shortPair((size_t)n * n, C) && gridFusedFits() && n >= h90Min()) {
+        const std::string cp = pre + ".pairAttention2";
+        if (!hasW(cp + ".gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias")) {
+          const std::string qkvg = qkvgWeight(cp, C, C, true);
+          const std::string wb = paddedColumns(cp + ".pairBiasProjection", C, heads, 16);
+          col = {true, false, false, false, W(cp + ".actNormScale"), W(cp + ".actNormOffset"),
+                 Wh(qkvg), Wh(wb), nullptr, nullptr, heads, 0, 1.f / sqrtf((float)D) * LOG2E};
+        }
+      }
+    }
+    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap, &grid, col.want ? &col : nullptr); stage("grid.row");
     if constexpr (std::is_same_v<T, half>) {
       const std::string trP = pre + ".pairTransition";
       if (!mg::splitting(pair) && PAIR16 && C == 128 && !RESIDUAL_INTO && hasW(trP + ".transition1") &&
@@ -2416,7 +2443,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                                nullptr, nullptr, Wh(trP + ".transition1"), Wh(trP + ".transition2") };
       }
     }
-    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap); stage("grid.col");
+    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap, &col); stage("grid.col");
     transDone = gout90::FUSE_TRANS.doneRows == (size_t)n * n;
     if (gout90::FUSE_TRANS.doneRows && !transDone) { fprintf(stderr, "pairUpdates: partial goutTrans90 fusion\n"); lfExit(1); }
     gout90::FUSE_TRANS = {};
