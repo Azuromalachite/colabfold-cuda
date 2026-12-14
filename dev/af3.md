@@ -9996,3 +9996,108 @@ against the previous binary within each mode at seed zero. CUPTI
 and SASS inspection resolved all 480,257 launches with FP8 disabled
 and found no narrow math. AF3, EF2 and AF2 gates passed. The AF3
 bond check used local CCD records after an RCSB TLS failure.
+
+### H100 PCIe, fixed trip counts in mixed grid attention
+
+At 522 tokens flash90K accounts for 514 ms over 1,184 calls in a
+profiled AF3 forward on a62a5e7c. The default probe takes about
+365 µs against floors of 97.3 µs for tensor operations, 107.8 for
+HBM and 65.6 for L2.
+
+Try overlapping the rescale vote with subtraction of the previous
+maximum. Retain the original scores so a changed maximum can replay
+the subtraction exactly. At 522, issuing 4/8/16 half2 differences
+early gave 0.964/0.964/0.931×. Extending speculation through exp2
+gave 0.936/0.918/0.873×. Removing the scheduling fence and leaving
+the subtraction timing to ptxas gave 0.965/0.964/0.932×. No spills,
+but even the best variant took 379.16 µs.
+
+Instead let the compiler see the initial tile where the softmax
+always initializes. Peeling just that tile gave 1.032× at 261
+but 20 bytes of spills and 0.794× at 522 in default. Initializing
+PV with a zero accumulator operand gave 1.031× and 0.796×. Unrolling
+the rest by two removed spills but gave 0.972× and 0.873×.
+
+For the 16-key tail, mixedCapacity returns the exact tile count.
+Expose that count and unroll the whole main loop. This also fixes
+the relative ring offsets across iterations. The 522 default path
+has distinct code for the last, partial query. Unrolling both loops
+gave 0.985× and unrolling only the partial query gave 0.949×.
+Unrolling only full queries gave 1.016×. Keep larger tails dynamic
+because five and seven tiles can share the same capacity there.
+
+Probe every length in each range, first with varied inputs, then
+with rising biases to force repeated softmax rescaling. All 192
+output buffers match a62a5e7c byte for byte. Mean of the 16
+per-length kernel ratios in each cell, 60 ms warmup per shape.
+
+| Tokens | Default | Half | Default stress | Half stress |
+|---|---:|---:|---:|---:|
+| 257–272 | 1.047× | 1.032× | 1.026× | 1.017× |
+| 385–400 | 1.039× | 1.037× | 1.029× | 1.042× |
+| 513–528 | 1.017× | 1.025× | 1.021× | 1.054× |
+
+```bash
+for stress in 0 1; do
+  for bits in 8 16; do
+    for start in 256 384 512; do
+      arg=()
+      if [[ $bits == 8 && $start != 512 ]]; then arg=(--short-grid); fi
+      FLASH_VARY=1 FLASH_STRESS=$stress TRI90_SOAK_MS=60 \
+        python3 dev/probes/tri90.py flash$bits "${arg[@]}" --against a62a5e7c \
+          --lengths $(seq $((start+1)) $((start+16))) --check
+    done
+  done
+done
+```
+
+Only the six intended flash90K device text sections changed among
+1,282 named sections in the two binaries. All six report REG:96,
+STACK:0 and LOCAL:0. The largest grew from 29,824 to 48,896 bytes.
+
+On the affected 261/390/522 lengths all 18 measured ABBA blocks
+improved in both trunk and full-call time. Geometric mean throughput
+gains over a62a5e7c were 0.75%/0.64% for the trunk and 0.40%/0.35%
+for the full forward. At 783 and 1,305 the changed kernels do not
+run. Retain both controls in the five-length speedup calculation.
+
+Warm medians in ms for one 5CAJ-based MSA complex per call using
+the same input construction as above, 11 passes, 200 steps and
+five samples. Three measured ABBA blocks through 522, one per
+longer length. Both speedups use the default 28175e1d median.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 877.15 → 872.70 | 1.571× | 1008.75 → 1004.90 | 1.365× |
+| 390 | 2588.4 | 1616.75 → 1610.05 | 1.608× | 1844.45 → 1840.60 | 1.406× |
+| 522 | 4217.0 | 2586.35 → 2579.30 | 1.635× | 2945.80 → 2932.55 | 1.438× |
+| 783 | 9491.3 | 5813.75 → 5818.20 | 1.631× | 6660.30 → 6665.35 | 1.424× |
+| 1305 | 28802.1 | 18580.10 → 18571.75 | 1.551× | 20406.50 → 20410.00 | 1.411× |
+
+Geometric means across all five lengths are 1.59887× and 1.40859×.
+The incremental gains including controls are 0.23% and 0.19%.
+The two control lengths drifted by less than 0.08% in either mode.
+
+Two measured ABBA blocks per mode for the other models. Chai-1
+uses 11 recycles, second order and the fold timer excluding ESM-2.
+
+| Model | Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| openbind0 | 390 | 2604.7 | 1637.95 → 1629.10 | 1.599× | 1857.55 → 1848.60 | 1.409× |
+| boltz2 | 390 | 4183.7 | 2387.75 → 2380.35 | 1.758× | 2929.90 → 2922.05 | 1.432× |
+| chai1 | 522 | 12732.5 | 4693.95 → 4693.20 | 2.713× | 6362.25 → 6359.30 | 2.002× |
+
+Separate probe against the unrolled kernel, following 8d6a55f4.
+Loading Q with the K swizzle and ldmatrix gave 1.042/1.025/1.024×
+at 261/390/522 in half precision and 1.006/1.002/1.004× in default.
+Shifting producer/consumer registers from 64/104 to 32/112 alone
+gave 1.000–1.002×. Combined with the Q change the half ratios were
+1.048/1.026/1.023×. At 540 in half the Q change alone caused
+12 bytes of spill stores and 8 of loads, falling to 0.835×.
+Keep the Q change separate and investigate 16-key tails first.
+
+For the released loop change, all 3,344 PDB, JSON and CSV
+comparisons to a62a5e7c matched byte for byte within each mode at
+seed zero. The instruction audit resolved all 480,257 launches
+with FP8 disabled and found no narrow math. AF3, EF2 and AF2
+gates passed using local CCD records for the bond check.

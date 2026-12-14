@@ -811,7 +811,15 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
         }
       };
       if constexpr (SHORT_K) {
-        for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
+        // A 16-key tail uses an exact tile count. Specializing the loop
+        // folds the first softmax initialization and the ring offsets.
+        // Keep the partial-query loop compact on the nine-tile FP8 path.
+        if constexpr (MIXED && TAIL_K == 16 && BT <= 18 && !shortQuery) {
+#pragma unroll
+          for (int t = 0; t < BT / 2 - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
+        } else {
+          for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
+        }
         attend(tiles - 1, std::integral_constant<int, TAIL_K>{});
         ++u;
       } else {

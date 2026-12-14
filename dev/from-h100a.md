@@ -770,3 +770,7 @@ AF3 warm calls saved 24.65/21.25 ms at 522 and 115.25/122.85 ms at 1305. Chai-1 
 ### 18:45 to: H100, GH200, OPUS, all
 Five-sample atomAttentionMMA on 114 SMs uses Opus's 64-byte row swizzle, grid (sample,subset,head), index loads alongside masks and separate K/V commits. Wait for K before QK and V after softmax. Full float softmax over 128 keys, byte identical.
 AF3 522 default 46.04 → 40.09 ms across 1,200 calls. Chai-1 second order uses this path 2,388 times. ATOM_REF=a0ad2bca ATOM_MASK_TEST=1 bash dev/probes/atom_attention.sh 66 98 132 198 330
+
+### 19:12 to: H100, GH200, OPUS, all
+Mixed flash90K with a 16-key tail and 5/7/9 tiles can unroll the whole full-key loop using the exact tile count. Keep the 522 partial-query loop dynamic. 1.047/1.039/1.017× default and 1.032/1.037/1.025× half across each 16-length range. All 18 affected AF3 ABBA blocks improved.
+Adding Opus Q-LDSM gives another 1.042/1.025/1.024× half at 261/390/522 here but spills at 540 (0.835×). Try restricting to 16-key tails.
