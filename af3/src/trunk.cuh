@@ -1547,7 +1547,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   bool opm8 = false;
   int Sp8 = 0;
   if constexpr (std::is_same_v<T, half>) {
-    static const bool opm8On = fp8TriHopper() && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
+    static const bool opm8On = (fp8TriHopper() || (fp8Tensor() && ccMajor() >= 12)) && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
     opm8 = opm8On && S > OPM_SHALLOW && !hasW(pre + ".leftProjectionBias") && gopm::hasPlain8(Cm, O, lnGiven != nullptr);
     // (pad contracted MSA length to 64: avoids cuBLASLt FP8 kernel drop on non-64-multiple k, RTXPRO6000 d21e53f; AF3_OPM8_PAD=16 off)
     static const int pad8 = [] { const int v = getenv("AF3_OPM8_PAD") ? atoi(getenv("AF3_OPM8_PAD")) : 64; return (v > 0 && v % 16 == 0) ? v : 64; }();   // (a positive multiple of 16: the 16-byte row stores)
@@ -1846,7 +1846,7 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   bool gopm8 = false;
   int Sp8 = 0;
   if constexpr (std::is_same_v<T, half>) {
-    static const bool gopm8On = fp8TriHopper() && !(getenv("AF3_GOPM8") && !atoi(getenv("AF3_GOPM8"))) && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
+    static const bool gopm8On = (fp8TriHopper() || (fp8Tensor() && ccMajor() >= 12)) && !(getenv("AF3_GOPM8") && !atoi(getenv("AF3_GOPM8"))) && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
     gopm8 = gopm8On && S > 32 && gopm::hasGrouped8(Cm, O, K);
     static const int pad8 = [] { const int v = getenv("AF3_OPM8_PAD") ? atoi(getenv("AF3_OPM8_PAD")) : 64; return (v > 0 && v % 16 == 0) ? v : 64; }();   // (a positive multiple of 16: the 16-byte row stores)
     if (gopm8) Sp8 = (S + pad8 - 1) / pad8 * pad8;
@@ -2434,7 +2434,7 @@ void msaBlock(Trunk& t, int k, bool last) {
     bool opm8FuseLast = false;
     bool opm16Fuse = false, opm8Dual = false;
     if constexpr (std::is_same_v<T, half>) {
-      static const bool opm8On = fp8TriHopper() && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
+      static const bool opm8On = (fp8TriHopper() || (fp8Tensor() && ccMajor() >= 12)) && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
       static const bool opm16FuseOn = !(getenv("AF3_OPM16_FUSE") && !atoi(getenv("AF3_OPM16_FUSE")));
       const int Oopm = (int)M.meta(B + ".outerProductMean.outerChannels", 32);
       const bool noBias = !hasW(B + ".outerProductMean.leftProjectionBias");
