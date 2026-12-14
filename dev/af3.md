@@ -7776,3 +7776,93 @@ a loss at 783 half. No consistent board energy saving.
 All 2,698 PDB, JSON and CSV comparisons matched byte for byte.
 All five --no-fp8 traces resolved all kernels, 298,910 launches
 with zero narrow instructions. AF3, EF2 and AF2 gates passed.
+
+### H100 PCIe, outer product projection directly from the contraction layout
+
+Ported OPUS 192c6850. For a deep MSA with O=32 and a 128-channel
+BF16 pair, use a 3D TMA box spanning 32 contiguous values, 64
+positions and four planes of the contraction result. Each of two
+consumer warpgroups projects 64 pairs with FP16 inputs and FP32
+accumulation. Apply the power-of-two scale, bias and normalization
+in the original order, add to the pair and store BF16. This removes
+the permuted copy Pp and projected float matrix X. Shallow MSAs,
+sharded pairs and other layouts retain the prior path. Set
+AF3_OPM_OUT90=0 to disable the fusion.
+
+**Transfer estimate.** At 522 tokens the old projection read
+5,380 bytes and wrote 3,328 per pair when scaling was needed.
+The fusion reads 2,308 and writes 256. Count each intermediate
+once per pass, one norm per pair, and assume resident weights
+and bias. For a 65,250-pair chunk at 1.949 / 1.986 TB/s read /
+write the cold HBM estimates are 289.5 → 85.7 µs. The useful
+arithmetic floor is 23.0 µs at 371.6 TMAC/s. The isolated test
+gave 312.14 → 104.73 µs, 1.22× the new HBM estimate.
+
+**Reproduce on Hopper.** Run `bash dev/probes/opmout90.sh`
+for both bias placements and scales 1 and 32. It compares all
+BF16 output bytes, including the prefix outside the chunk, against
+permute, cuBLAS on prepacked weights, scale and add. All 32 cases
+matched. At 261–1,400 tokens, 2.89–3.00× for the old full chunk
+size. At 64 and 65 tokens, 1.61–1.62×. Each time is the median
+of the final 60 of 100 alternating groups of four calls per side.
+
+Use `bash dev/probes/opmout90.sh --chunks` to include the
+contraction at depth 1,024 and all rows, with a synthetic
+E4M3 or half input. Compare against fusion with 65,536 pairs
+per chunk, rounded down to whole rows. Timings are medians
+of the last 30 of 50 sweeps in alternating order. All 160
+outputs matched the reference for their precision and length.
+Smaller chunks targeting L2 lost throughput, 0.737–0.854×
+at 16,384 pairs and 0.821–0.950× at 32,768. Reading back
+the last tiles first gave 0.998–1.021× at 65,536 pairs.
+Allow 131,072 pairs using the eliminated permutation's space,
+subject to roomFor. This gave 1.031–1.098×. Reversing the
+larger chunks gave 1.038–1.103×, balancing the last chunk
+across the calls (negative limits) gave 1.017–1.090×.
+Keep ordinary order and fill each chunk before the next.
+
+**Full folds.** First change the projection alone and preserve
+the contraction shape. This saved 8.90 / 7.10 ms at 261 and
+30.35 / 33.70 at 522 (default / half). With larger chunks
+a profiled default fold at 522 went from 220 opmPermuteHK and
+220 opmAddK calls (26.45 and 6.39 ms) plus projection and
+scale to 132 opmOut90K calls (18.10 ms). All 44 input
+projections remain.
+
+Other models at 522 tokens, warm median ms before → after,
+two ABBA groups after warmup. Same input and 11 passes, five
+samples, 50 steps for RoseTTAFold3. All 1,672 comparisons
+matched byte for byte. OpenDDE has 384 channels and served as
+a control here. Boltz-2 default was also within timing noise.
+
+| Model | Default | Half |
+|---|---:|---:|
+| OpenBind-0 | 2770.50 → 2733.85 | 3107.95 → 3079.20 |
+| RoseTTAFold3 | 2196.45 → 2155.15 | 2441.50 → 2405.95 |
+| Boltz-2 | 3974.90 → 3974.00 | 4837.10 → 4797.55 |
+| OpenDDE | 9238.65 → 9232.70 | 11975.30 → 11980.55 |
+
+AF3 warm medians in ms on 5CAJ-A with MSA, seed 0, 11 passes,
+200 steps and five samples. Three ABBA groups after warmup.
+Old is 9956020e. Both ratios use the 28175e1d default.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 942.90 → 932.85 | 1.470× | 1070.35 → 1060.60 | 1.293× |
+| 390 | 2588.4 | 1714.60 → 1695.60 | 1.527× | 1928.90 → 1913.85 | 1.352× |
+| 522 | 4217.0 | 2764.45 → 2729.05 | 1.545× | 3094.15 → 3061.55 | 1.377× |
+| 600 | 5464.4 | 3551.20 → 3506.60 | 1.558× | 4002.95 → 3957.25 | 1.381× |
+| 783 | 9491.3 | 6144.05 → 6062.05 | 1.566× | 6975.60 → 6899.45 | 1.376× |
+
+Geometric means were 1.533× and 1.355× against baseline,
+1.01224× and 1.01006× over 9956020e. All 30 paired groups
+improved. At 783 the NVML energy between submission and
+completion fell by 28.02 / 21.38 J on average.
+
+Separate check at 1,305 tokens with five copies of the input
+chain and MSA. One warm ABBA group, excluded from the means.
+Baseline 28802.10 ms, default 19147.55 → 18937.05 (1.521×),
+half 21180.10 → 20974.90 (1.373×). The five-length sweep
+and the long check matched all 2,698 + 190 file comparisons.
+All six --no-fp8 traces resolved all kernels, 365,633 launches
+with zero narrow instructions. AF3, EF2 and AF2 gates passed.

@@ -1495,10 +1495,18 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   }
   // in blocks of query rows i: P[(i,c),(j,e)] = sum_s L[s,i,c] R[s,j,e]
   size_t per = (size_t)n * O * O;
-  int Bi = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / per));
+  bool fusedOut90 = false;
+  if constexpr (std::is_same_v<T, half>) fusedOut90 = !sharded(t) && opmOut90::canRun(t.p16, n, O, C);
+  int Bi = (int)biPlan;
+  if (fusedOut90 && Bi < n) {
+    // Reinvest the eliminated permute buffer in the contraction. Its
+    // storage stays within the original plan, even for partial rows.
+    const int wide = std::min(n, (int)(2 * CHUNK / per));
+    if (roomFor((size_t)wide * per * sizeof(T), {"opm.Pt"})) Bi = wide;
+  }
   T* P = scratch<T>("opm.Pt", (size_t)Bi * per);     // in T: the permute rounded it to T anyway
-  T* Pp = scratch<T>("opm.Pp", (size_t)Bi * per);
-  float* X = scratch<float>("opm.X", (size_t)Bi * n * C);
+  T* Pp = fusedOut90 ? nullptr : scratch<T>("opm.Pp", (size_t)Bi * per);
+  float* X = fusedOut90 ? nullptr : scratch<float>("opm.X", (size_t)Bi * n * C);
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   // 🔴 THE SUM OVER ROWS IS HELD IN T BEFORE THE NORMALISER DIVIDES IT, and in f16 past ~4,700 rows of protenix2's
   // 128-channel MSA it passed 65504: one token's sums went inf, its pair row NaN, and every row's attention to it NaN in
@@ -1515,6 +1523,12 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     } else {
       CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
                       L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
+    }
+    if constexpr (std::is_same_v<T, half>) {
+      if (fusedOut90) {
+        opmOut90::run(P, Wh(pre + ".outputW"), W(pre + ".outputB"), norm, pairBase(t), i0, bi, n, up, after);
+        continue;
+      }
     }
     // (16 bytes a thread where the type and width allow: af2's opmPermuteHK)
     if constexpr (std::is_same_v<T, half>) {
