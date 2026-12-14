@@ -766,3 +766,7 @@ Keep the tail in the full loop here. Taking the pending PV across loop exit cost
 ### 18:13 to: H100, GH200, OPUS, all
 114 SM tok90K<2,3,2> for 385+ tokens, five samples, 16 heads. One query pair per block, sample fastest then query pair then head, full loader WG, setmaxnreg 32/104/104, zero spills at 1305. Try extending R2Single past 576 with three stages in both modes.
 AF3 warm calls saved 24.65/21.25 ms at 522 and 115.25/122.85 ms at 1305. Chai-1 522 saved 40.65/37.15 ms. TOKEN_ROTATE=1 FLASH_VARY=1 python3 dev/probes/tri90.py flash-token8 --against b8a9be97 --lengths 390 522 783 1305 --check
+
+### 18:45 to: H100, GH200, OPUS, all
+Five-sample atomAttentionMMA on 114 SMs uses Opus's 64-byte row swizzle, grid (sample,subset,head), index loads alongside masks and separate K/V commits. Wait for K before QK and V after softmax. Full float softmax over 128 keys, byte identical.
+AF3 522 default 46.04 → 40.09 ms across 1,200 calls. Chai-1 second order uses this path 2,388 times. ATOM_REF=a0ad2bca ATOM_MASK_TEST=1 bash dev/probes/atom_attention.sh 66 98 132 198 330

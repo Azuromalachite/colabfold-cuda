@@ -6,7 +6,7 @@ d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 python3 - >"$d/attention.cuh" <<'PY'
 from pathlib import Path
-import re
+import os, re, subprocess
 
 src = Path("af3/src")
 for name in ("mma16816", "pack2", "cpAsync16", "cpCommit", "cpWait", "ldsm4", "ldsm4t", "sigmH"):
@@ -16,25 +16,21 @@ for name in ("mma16816", "pack2", "cpAsync16", "cpCommit", "cpWait", "ldsm4", "l
 code = (src / "atom.cuh").read_text()
 start = code.rindex("template <int D", 0, code.index("\natomAttentionMMA("))
 base = code[start:code.index("\n}", code.index("\natomAttentionMMA(")) + 2]
+if ref := os.environ.get("ATOM_REF"):
+    old = subprocess.check_output(["git", "show", ref + ":af3/src/atom.cuh"], text=True)
+    pos = old.index("\natomAttentionMMA(")
+    print(old[old.rindex("template <int D", 0, pos):old.index("\n}", pos) + 2].replace("atomAttentionMMA", "reference"))
+else:
+    print(base.replace("atomAttentionMMA", "reference"))
 print(base)
 
-def replace(s, old, new):
-    assert s.count(old) == 1, old
-    return s.replace(old, new)
-
-# Retain the original subset/sample calculation after permuting the CTA index.
-grouped = replace(base, "int s = blockIdx.x,", "int s = blockIdx.x / 5 + blockIdx.x % 5 * subsets,")
-for i, kernel in enumerate((base, grouped)):
-    a = kernel.index("#pragma unroll")
-    b = kernel.index("  int q0", a)
-    loop = replace(kernel[a:b], "    cpAsync16(Ks", "    if (!pass) cpAsync16(Ks")
-    loop = replace(loop, "    cpAsync16(Vs", "    else cpAsync16(Vs")
-    # Wait only for K before QK. Both warps must finish staging V before PV.
-    split = kernel[:a] + "#pragma unroll\n  for (int pass=0; pass<2; ++pass) {\n" + loop + "  }\n" + kernel[b:]
-    split = replace(split, "cpWait<0>();", "cpWait<1>();")
-    split = replace(split, "  uint32_t vb0", "  cpWait<0>();\n  __syncthreads();\n  uint32_t vb0")
-    print(replace(split, "atomAttentionMMA", "groupSplit" if i else "splitKV"))
-print(replace(grouped, "atomAttentionMMA", "groupBias"))
+# Separate the shared-memory permutation from the sample grid and K/V waits.
+assert "constexpr int shift = FIVE ? 1 : 0;" in base
+assert "constexpr bool split = FIVE;" in base
+swizzle = base.replace("constexpr int shift = FIVE ? 1 : 0;", "constexpr int shift = 1;")
+print(swizzle.replace("atomAttentionMMA", "swizzleOnly"))
+print(base.replace("constexpr bool split = FIVE;", "constexpr bool split = false;")
+          .replace("atomAttentionMMA", "groupBias"))
 PY
 nvcc -arch=sm_90a -O3 --use_fast_math -std=c++17 -I"$d" dev/probes/atom_attention.cu -o "$d/probe"
 if (( !$# )); then set -- 66 98 132 198; fi

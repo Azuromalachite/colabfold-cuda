@@ -2,6 +2,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <cstdint>
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <vector>
@@ -37,8 +38,15 @@ int main(int argc, char** argv) {
   const int rows = n * 32 * 5, stride = n * 4 * 4096;
   auto q = init<half>(rows * 256), k = init<half>(rows * 256), out = init<half>(rows * 128);
   auto b = init<float>(128), mask = init<float>(n * 128), bias = init<float>(6 * stride);
+  const char* test = std::getenv("ATOM_MASK_TEST");
+  const bool masked = test && std::atoi(test);
   std::vector<int> idx(n * 128);
   for (int i = 0; i < n * 128; ++i) idx[i] = (i / 128 * 32 + i % 128) % (n * 32);
+  if (masked) {
+    std::vector<float> live(idx.size(), 1.f);
+    for (size_t i = 0; i < idx.size(); i += 7) { live[i] = 0.f; idx[i] = -1; }
+    CK(cudaMemcpy(mask, live.data(), live.size() * sizeof(float), cudaMemcpyHostToDevice));
+  }
   int* indices;
   CK(cudaMalloc(&indices, idx.size() * sizeof(int)));
   CK(cudaMemcpy(indices, idx.data(), idx.size() * sizeof(int), cudaMemcpyHostToDevice));
@@ -47,9 +55,12 @@ int main(int argc, char** argv) {
   cudaEvent_t a, z;
   CK(cudaEventCreate(&a));
   CK(cudaEventCreate(&z));
-  const auto kernels = std::array{atomAttentionMMA<32,128>, splitKV<32,128>, groupBias<32,128>, groupSplit<32,128>};
+  const auto kernels = std::array{reference<32,128>, swizzleOnly<32,128>, groupBias<32,128,true>, atomAttentionMMA<32,128,true>};
   std::vector<half> ref(rows * 128), check(ref.size());
-  printf("%d rows, us per call, base / split KV / group bias / both\n", rows);
+  // Cold, distinct inputs. Count Q/G and K/V once, logits once per
+  // subset across the samples, and one write of the 128 output halves.
+  const double cold = (rows * 1024. + stride * 4.) / 1.949e6 + rows * 256. / 1.986e6;
+  printf("%d rows, cold HBM %.2f us, base / swizzle / + grouped grid / + split KV\n", rows, cold);
   for (int id : {0, 1, 2, 3, 3, 2, 1, 0}) {
     auto kernel = kernels[id];
     cudaGraphExec_t exe;
@@ -58,8 +69,8 @@ int main(int argc, char** argv) {
     CK(cudaStreamSynchronize(st));
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
     for (int i = 0; i < 30; ++i)
-      kernel<<<dim3(n * 5, 4), 64, 0, st>>>(q, b, k, indices, mask, n * 32, nullptr, nullptr,
-          bias + i % 6 * stride, out, 32, 4, false, 0.176776695f, n, 1.f);
+      kernel<<<id >= 2 ? dim3(5, n, 4) : dim3(n * 5, 4), 64, 0, st>>>(q, masked ? nullptr : b, k, indices, mask, n * 32, nullptr, nullptr,
+          bias + i % 6 * stride, out, 32, 4, false, 0.176776695f, n, masked ? 2.f : 1.f);
     CK(cudaStreamEndCapture(st, &graph));
     CK(cudaGraphInstantiate(&exe, graph, 0));
     CK(cudaGraphLaunch(exe, st));

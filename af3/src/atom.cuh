@@ -572,7 +572,7 @@ __global__ void atomAttentionFusedK(const T* qg, const float* qBias, const T* kv
 // two warps of 16 queries a (subset, head); S = Q K^T in registers (mma.sync m16n8k16), the pair
 // logits and mask added there, the softmax over the 128 keys in registers, O = P V with P's
 // accumulators reused as the A operand, the gate applied on the way out.
-template <int D, int KEYS>
+template <int D, int KEYS, bool FIVE = false>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(64, 4)
 #else
@@ -587,21 +587,33 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
   constexpr int LD = 32;
   __shared__ __align__(16) half Ks[KEYS * LD];
   __shared__ __align__(16) half Vs[KEYS * LD];
-  int s = blockIdx.x, h = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
-  unsigned su = (unsigned)s, subu = (unsigned)subsets, sample = su < subu ? 0u : su / subu, ss = su - sample * subu;
+  // Neighboring blocks share the subset's logits across five samples.
+  const unsigned sample = FIVE ? blockIdx.x : (blockIdx.x < subsets ? 0u : blockIdx.x / (unsigned)subsets);
+  const unsigned ss = FIVE ? blockIdx.y : blockIdx.x - sample * subsets;
+  const int s = FIVE ? blockIdx.y + sample * subsets : blockIdx.x;
+  const int h = FIVE ? blockIdx.z : blockIdx.y;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   const int Wd = heads * D, W2 = 2 * Wd;
-  // every load issued before anything waits: K and V gathered asynchronously from kvAtomAll (XOR-swizzled at LD = 32
-  // so both cp.async writes and ldmatrix reads are conflict-free), then Q and S's starting value while they land
+  // A 64-byte row already alternates bank halves. Use the next
+  // two key bits to select a 16-byte segment within that half.
+  constexpr int shift = FIVE ? 1 : 0;
+  constexpr bool split = FIVE;
 #pragma unroll
-  for (int i = 0; i < KEYS / 16; ++i) {
-    int key = i * 16 + (threadIdx.x >> 2), c = (threadIdx.x & 3) * 8, cs = c ^ ((key & 3) * 8);
-    size_t gk = (size_t)ss * KEYS + key;
-    bool live = __ldg(q2kMask + gk) != 0.f;
-    const half* src = kvAtomAll + (live ? (size_t)__ldg(q2kIdx + gk) + (size_t)sample * q1 : 0) * W2 + h * D + c;
-    cpAsync16(Ks + key * LD + cs, src, live);
-    cpAsync16(Vs + key * LD + cs, src + Wd, live);
+  for (int pass = 0; pass < (split ? 2 : 1); ++pass) {
+#pragma unroll
+    for (int i = 0; i < KEYS / 16; ++i) {
+      const int key = i * 16 + (threadIdx.x >> 2), c = (threadIdx.x & 3) * 8;
+      const int cs = c ^ (((key >> shift) & 3) * 8);
+      const size_t gk = (size_t)ss * KEYS + key;
+      // Fetch the index alongside the mask. Only live indices form addresses.
+      const int index = __ldg(q2kIdx + gk);
+      const bool live = __ldg(q2kMask + gk) != 0.f;
+      const half* src = kvAtomAll + (live ? (size_t)index + (size_t)sample * q1 : 0) * W2 + h * D + c;
+      if (!pass) cpAsync16(Ks + key * LD + cs, src, live);
+      if (!split || pass) cpAsync16(Vs + key * LD + cs, src + Wd, live);
+    }
+    cpCommit();
   }
-  cpCommit();
   int q0 = warp * 16, r0 = q0 + g, r1 = r0 + 8;
   size_t i0 = (size_t)s * queries + r0, i1 = (size_t)s * queries + r1;
   float qs = scale * LOG2E;
@@ -619,19 +631,19 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
   }
   const float4* pl4 = reinterpret_cast<const float4*>(pairLogits) + (((size_t)ss * heads + h) * 32 + warp * 16) * 32 + lane;
   float4 b4 = __ldg(pl4);
-  cpWait<0>();
+  cpWait<split ? 1 : 0>();
   __syncthreads();
   float sv[KEYS / 8][4];
   float m0 = -1e30f, m1 = -1e30f;
   uint32_t kb[2][4];
-  ldsm4(kb[0], Ks + (lane & 7) * LD + ((lane >> 3) ^ (lane & 3)) * 8);
+  ldsm4(kb[0], Ks + (lane & 7) * LD + ((lane >> 3) ^ ((lane >> shift) & 3)) * 8);
 #pragma unroll
   for (int nt = 0; nt < KEYS / 8; ++nt) {
     const int cur = nt & 1;
     sv[nt][0] = b4.x; sv[nt][1] = b4.y;
     sv[nt][2] = b4.z; sv[nt][3] = b4.w;
     if (nt + 1 < KEYS / 8) {
-      ldsm4(kb[cur ^ 1], Ks + ((nt + 1) * 8 + (lane & 7)) * LD + ((lane >> 3) ^ (lane & 3)) * 8);
+      ldsm4(kb[cur ^ 1], Ks + ((nt + 1) * 8 + (lane & 7)) * LD + ((lane >> 3) ^ ((lane >> shift) & 3)) * 8);
       b4 = __ldg(pl4 + (nt + 1) * 32);
     }
     mma16816(sv[nt], qa[0], kb[cur][0], kb[cur][1]);
@@ -666,15 +678,20 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
   l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
   l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
   float o[D / 8][4] = {};
+  // QK and the full softmax can run while V is in flight.
+  if constexpr (split) {
+    cpWait<0>();
+    __syncthreads();
+  }
   uint32_t vb0[2][4], vb1[2][4];
-  ldsm4t(vb0[0], Vs + (((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ (lane & 3)) * 8);
-  ldsm4t(vb1[0], Vs + (((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
+  ldsm4t(vb0[0], Vs + (((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ ((lane >> shift) & 3)) * 8);
+  ldsm4t(vb1[0], Vs + (((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ ((lane >> shift) & 3)) * 8);
 #pragma unroll
   for (int t = 0; t < KEYS / 16; ++t) {
     const int cur = t & 1;
     if (t + 1 < KEYS / 16) {
-      ldsm4t(vb0[cur ^ 1], Vs + ((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ (lane & 3)) * 8);
-      ldsm4t(vb1[cur ^ 1], Vs + ((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ (lane & 3)) * 8);
+      ldsm4t(vb0[cur ^ 1], Vs + ((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((lane >> 4) ^ ((lane >> shift) & 3)) * 8);
+      ldsm4t(vb1[cur ^ 1], Vs + ((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * LD + ((2 + (lane >> 4)) ^ ((lane >> shift) & 3)) * 8);
     }
     const uint32_t* pa = reinterpret_cast<const uint32_t*>(sv[t]);
     mma16816(o[0], pa, vb0[cur][0], vb0[cur][1]);
@@ -845,11 +862,13 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   size_t smem = ((size_t)sh.keys * (D + 1) * 2 + (size_t)warps * sh.keys + (size_t)warps * D) * 4;
   dim3 grid((unsigned)nS, heads);
   if constexpr (std::is_same_v<T, half>) {
-    if (D == 32 && sh.keys == 128 && sh.queries == 32)
-      atomAttentionMMA<32, 128><<<grid, 64, 0, STREAM>>>(
+    if (D == 32 && sh.keys == 128 && sh.queries == 32) {
+      const bool five = NS == 5 && subs <= 65535 && affn90::atomSms() == 114;
+      auto kernel = five ? atomAttentionMMA<32, 128, true> : atomAttentionMMA<32, 128>;
+      kernel<<<five ? dim3(5, subs, heads) : grid, 64, 0, STREAM>>>(
         qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
         qMask, kMask, pairLogits, gathered, sh.queries, heads, st.keyMasked, 1.f / sqrtf((float)D), subs, outScale);
-    else
+    } else
       atomAttentionFusedK<T><<<grid, warps * 32, smem, STREAM>>>(
         qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
         qMask, kMask, pairLogits, gathered, sh.queries, sh.keys, heads, D, st.keyMasked, subs, outScale);

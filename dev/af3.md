@@ -9880,3 +9880,119 @@ byte for byte. The --no-fp8 instruction audit resolved all kernels,
 with no narrow math across 285,301 AF3 launches, 56,329 OpenBind-0,
 61,570 Boltz-2 and 77,057 Chai-1. Each affected AF3 trace used
 4,800 paired launches. Chai-1 used 6,368 compact paired launches.
+
+### H100 PCIe, mixed grid attention producer experiments
+
+The 112-block resident-bias schedule fits 56 pairs on this device.
+Two-block clusters with ordinary loads gave 0.997–1.002× over three
+lengths (261, 390, 522) and two precisions. Following 777ded71,
+multicast the bias once after initializing the barriers. A cluster
+crossing a head boundary at 261 kept ordinary loads. Split alternate
+key tiles across producers, assign all tiles to one producer, then
+assign a whole query plane to each producer. Default 522 gave
+0.995/0.993/0.996×. The last variant took 367.73 µs against the
+107.8 µs HBM estimate. At 390 all three lost 1.4–1.6% in default.
+In half they ranged from 0.994 to 1.006× over all three lengths.
+
+Retest 2838f7e2's interleaving with the current four-stage overlap.
+Issue a joined value and row-sum product every 16 or 32 probabilities.
+Default 261 gained 2.2% or 0.6%, but at 522 the ratios were 1.002
+and 0.984×. Packing the threshold across both rows with these
+schedules reduced 522 to 0.943 and 0.947×. The 16-wide version
+took 391.34 µs against the same 107.8 µs estimate.
+
+Finally give Q and bias a producer warp each. Issue K/V from one
+warp, then two warps on alternating slots, then have each warp step
+directly by two tiles. Default 522 gave 0.989/0.990/0.991×. Half
+gave 1.006/1.004/1.005×, the last at 432.61 µs against 143.6 µs
+for HBM. Neither multiple issuers nor fewer bias transfers produced
+a consistent gain. Keep the existing grid kernel. All these probe
+comparisons matched the previous bytes with varied inputs.
+
+### H100 PCIe, bank layout and five-sample atom gathers
+
+For 32 channels the half rows are 64 bytes apart. Each column
+segment occupies four banks. The old XOR with key bits 0–1
+visited 16 distinct banks in an eight-lane matrix load. Following
+77783d4d, use bits 1–2 on both stores and reads to reach all 32.
+Keep the full 128-key float softmax and all the original rounding
+points. Read the gather index alongside the validity mask and form
+a row address only for valid entries. Put the sample on grid x,
+the subset on y and the head on z. Commit K and V separately so
+the first wait only needs K. Both warps rendezvous again before PV.
+
+Run the graph probe twice, once with ordinary inputs and once
+with every seventh key masked and its index set to −1, null query
+bias and doubled output scale.
+
+```sh
+ATOM_REF=a0ad2bca flock /tmp/cf-lock bash dev/probes/atom_attention.sh 66 98 132 198 330
+ATOM_REF=a0ad2bca ATOM_MASK_TEST=1 flock /tmp/cf-lock bash dev/probes/atom_attention.sh 66 98 132 198 330
+```
+
+All ten comparisons matched byte for byte. Times below are µs
+for ordinary inputs, averaging forward and reverse order medians.
+The first variant includes the index load change. Cold HBM counts
+each input once and one output write. Repeated launches can reuse
+data from cache, especially on smaller grids.
+
+| Rows | Cold HBM | a0ad2bca | Swizzle | + grouped grid | + split waits | Final / cold |
+|---:|---:|---:|---:|---:|---:|---:|
+| 10560 | 9.13 | 16.24 | 13.34 | 12.63 | 12.10 | 1.33× |
+| 15680 | 13.55 | 21.28 | 18.66 | 17.60 | 17.24 | 1.27× |
+| 21120 | 18.26 | 28.57 | 26.62 | 25.30 | 24.68 | 1.35× |
+| 31680 | 27.39 | 44.79 | 42.34 | 40.28 | 40.09 | 1.46× |
+| 52800 | 45.64 | 68.83 | 67.09 | 65.32 | 65.95 | 1.45× |
+
+With 10,560 rows, moving the first bias load earlier took 13.56 µs
+against 13.32. Staging output through shared memory with stmatrix
+and uint4 stores reached 13.06 µs but took 14.76 with direct sample
+indexing. At 21,120 rows, hoisting all eight indices with a −1
+sentinel took 25.49 µs against 24.75 when issued alongside the mask.
+Both compiled variants use 128 registers and zero stack bytes.
+
+In a separate warmed ABBA profile, the 1,200 diffusion launches at
+261 tokens fell from 27.63 to 22.82 ms in default mode and 26.92
+to 22.11 ms with FP8 disabled. At 522 tokens they fell from 46.04
+to 40.09 ms and 43.71 to 38.93 ms respectively. The forward times
+below exclude profiling.
+
+Warm AF3 forward medians in ms on one complex with MSAs, 11 passes
+and 200 steps × five samples. Inputs use 5CAJ chain A, with two
+195-token copies at 390 and full copies elsewhere. Three ABBA blocks
+through 522, one per longer length. Old is a0ad2bca. Both speedups
+use the default 28175e1d median as the numerator.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 879.55 → 874.50 | 1.568× | 1012.45 → 1007.05 | 1.362× |
+| 390 | 2588.4 | 1613.90 → 1612.45 | 1.605× | 1847.55 → 1846.55 | 1.402× |
+| 522 | 4217.0 | 2588.70 → 2585.70 | 1.631× | 2949.05 → 2947.00 | 1.431× |
+| 783 | 9491.3 | 5825.40 → 5817.25 | 1.632× | 6676.15 → 6670.45 | 1.423× |
+| 1305 | 28802.1 | 18612.80 → 18600.30 | 1.548× | 20427.70 → 20443.80 | 1.409× |
+
+Geometric mean speedups are 1.59651× and 1.40502×. The change alone
+adds 0.20% and 0.13% to throughput. Diffusion improved in 11/11
+and 9/11 blocks, the full call in 10/11 and 7/11. At 1,305 tokens
+in half precision the 3.60 ms diffusion saving was smaller than
+the 12.55 ms trunk and 2.40 ms confidence slowdowns. Treat small
+single-block differences cautiously.
+
+Shared models used two ABBA blocks per mode. Chai-1 uses 11
+recycles, second order and the fold timer excluding ESM-2.
+
+| Model | Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| openbind0 | 390 | 2604.7 | 1638.75 → 1633.65 | 1.594× | 1861.30 → 1854.15 | 1.405× |
+| boltz2 | 390 | 4183.7 | 2393.70 → 2392.35 | 1.749× | 2927.50 → 2929.60 | 1.428× |
+| chai1 | 522 | 12732.5 | 4701.45 → 4699.35 | 2.709× | 6376.45 → 6369.65 | 1.999× |
+
+Boltz-2 diffusion saved 2.50/2.75 ms by paired medians. Its full
+call was within 0.1% in both modes, with the default result changing
+sign between paired differences and the difference of medians.
+
+All 3,344 PDB, JSON and CSV comparisons matched byte for byte
+against the previous binary within each mode at seed zero. CUPTI
+and SASS inspection resolved all 480,257 launches with FP8 disabled
+and found no narrow math. AF3, EF2 and AF2 gates passed. The AF3
+bond check used local CCD records after an RCSB TLS failure.
