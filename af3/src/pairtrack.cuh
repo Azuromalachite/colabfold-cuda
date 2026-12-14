@@ -1572,6 +1572,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #include "glu90.cuh"
 #include "glu80.cuh"
 #include "glu256_bf16.cuh"
+#include "triattn128_bf16.cuh"
 template <class T>
 // rowsMost: the most rows this call site is ever handed (an MSA's trunk.Smax x tokens) - its whole-rows levers are
 // decided against that, so a pass with few rows cannot take room a later pass with more needs elsewhere; NEVER_WHOLE
@@ -2222,6 +2223,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     // chunk LN + q/k/v/gate (reading the column direction's rows transposed in place, with gatingQueryBias
     // on the gate quarter), the flash kernel, and the output projection (with outputProjectionBias) added into
     // the pair (RoseTTAFold3 on 5CAJ: trunk 385.5 -> 295.2 ms warm / 428.4 -> 344.3 ms cold, -90.3 ms / -23.4%)
+    if (C == 128 && Wd == 128 && heads == 4 && D == 32 && PAIR16 &&
+        !fp8Attn() && !RESIDUAL_UNTRANSPOSED && (MASK_ALL_ONES || !mask) &&
+        !mg::splitting(pair) && !shortPair(pairs, C) && triattn128bf16::use(n)) {
+      const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
+      const float* outBias = hasW(pre + ".outputProjectionBias") ? W(pre + ".outputProjectionBias") : nullptr;
+      triattn128bf16::run(
+          reinterpret_cast<const __nv_bfloat16*>(pairRow(pair, 0, C)),
+          reinterpret_cast<__nv_bfloat16*>(pairRow(into(pair), 0, C)),
+          W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+          Wh(pre + ".qProjection"), Wh(pre + ".kProjection"), Wh(pre + ".vProjection"),
+          Wh(pre + ".gatingQuery"), gateBias,
+          Wh(pre + ".pairBiasProjection"), Wh(pre + ".outputProjection"), outBias,
+          n, tr, swapBias);
+      return;
+    }
     if (C == 128 && Wd == 128 && heads <= 16 && gridFusedFits() && !RESIDUAL_UNTRANSPOSED) {
       int stride = (n + 7) / 8 * 8;
       half* bias = scratch<half>("grid.bias", (size_t)heads * n * stride);
