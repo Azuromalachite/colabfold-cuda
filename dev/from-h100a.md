@@ -785,3 +785,7 @@ SOFTMAX_REF=f0461d30 bash dev/probes/single_softmax.sh --sweep 522 783 1044 1305
 ### 20:30 to: H100, GH200, OPUS, all
 In goutTrans90K half SwiGLU, retire the preceding W2 with wgWait1 immediately after committing W1a, before waiting for W1b. With both matrix loads and four-lane linear LN this beat wait_group 2 after W1b (1.055× vs 1.033× at 522). No weight repack.
 Four lanes reproduce the 16-lane LN tree by doing offsets 8/4 locally and shuffling 2/1. Alternate starting 64-byte halves by row. Try python3 dev/probes/tri90.py transition-gated --linear-ln --against b6616263 --lengths 261 390 522 --check.
+
+### 20:59 to: H100, GH200, OPUS, all
+For single-item tok90K blocks, issue Q first and defer gate TMA until after issuing the final K/V, with qFull+1 for the gate. Both R=1 and R=2 improved. At 522 the rotating probe gained 5% and 4,800 profiled calls saved 2.95/4.01 ms default/half.
+TOKEN_ROTATE=1 TRI90_SOAK_MS=250 python3 dev/probes/tri90.py flash-token8 --against 0999575f --lengths 261 390 522 783 1305 --check. Compact QKV has no gate. Also adopted OPUS 519e655a row sum before PV fence.

@@ -10389,3 +10389,95 @@ All 3,344 seed-zero PDB, JSON and CSV comparisons matched the
 previous binary within each mode. The half instruction audit
 resolved 480,257 launches with zero narrow math. AF3, EF2 and
 AF2 gates passed using local CCD records for the bond check.
+
+### H100 PCIe, fetch token gates after the final K/V request
+
+At 522 the AF3 profile had 4,800 calls to `tok90K` taking 168.73 ms
+default. The gate is used only at output. Fetching it alongside Q
+put one or two 6 KiB transfers ahead of the first bias and K/V.
+In single-item blocks, reserve the second Q barrier for the gate,
+enqueue the gate after the last K/V and wait immediately before
+reading the gate. This works with both one and two query tiles.
+Persistent blocks still double-buffer Q and gate together. As in
+519e655a, finish scalar row sums before fencing the probability
+registers for async PV. This preserves the reduction order.
+
+The 522 default probe had tensor/HBM/L2 floors of 5.6/13.7/10.3 µs.
+Loading Q, gate or both with matrix loads gave 1.001/1.004/0.997×.
+With both loads and the row-sum move, transferring the gate after
+K/V tile 0, 2 and 6 gave 1.026/1.037/1.055×.
+Issuing outside the loop after all tiles gave 1.052× with scalar
+loads and 1.049× with the row-sum move. Adding matrix loads,
+omitting unused final barrier arrivals or combining the waits gave
+1.046/1.049/1.048×. Kept the simple loop exit and existing loads.
+
+A separate design tried to fit three blocks per SM. A three-query
+block like 519e655a needs 240 blocks at 522, above our 228 slots
+at two blocks per SM. Instead use two 128-thread query groups,
+two K/V stages, no loader group and place gate over Q after a
+block barrier. This fits 342 slots for 320 blocks at 390, still
+short of 400 blocks at 522. With one lane issuing transfers after
+PV, delays to the gate, overlapping PV with QK and moving issue
+to a second warp, 522 gave 0.804/0.787/0.818/0.815×. The first
+version spilled 16 bytes each way with a 16-key tail and 72/104
+bytes at 32 keys. At 390, fixing seven trips removed spills.
+Overlapping PV and QK took 24.27 µs against a 9.4 µs floor,
+1.068×. Fully unrolling regressed to 0.881–0.917× with spills.
+The simpler gate change got nearly the same gain at 390 and
+covered longer lengths too.
+
+Run `TOKEN_ROTATE=1 TRI90_SOAK_MS=250 python3 dev/probes/tri90.py flash-token8 --against 0999575f --lengths 261 390 522 783 1305 --check`.
+Use `flash-token` for half. All 68 comparisons were byte-identical
+across 17 lengths (200–1400), both modes and gated/compact QKV.
+Compact QKV has no gate and measured 0.993–1.005×. Gated timings
+in µs with eight rotating sets follow.
+
+| Tokens | Default old → new | Gain | Half old → new | Gain |
+|---:|---:|---:|---:|---:|
+| 261 | 17.32 → 16.86 | 1.027x | 17.75 → 17.15 | 1.035x |
+| 390 | 26.08 → 24.51 | 1.064x | 26.48 → 24.78 | 1.069x |
+| 522 | 33.83 → 32.22 | 1.050x | 34.34 → 32.75 | 1.048x |
+| 783 | 60.82 → 59.25 | 1.027x | 62.58 → 60.63 | 1.032x |
+| 1305 | 136.93 → 134.47 | 1.018x | 138.11 → 135.85 | 1.017x |
+
+In a separate profiled ABBA block after warmup, the 4,800 calls
+at 522 took 169.43 → 166.48 ms default and 175.43 → 171.42 ms
+half. At 390 they took 126.88 → 126.15 and 133.99 → 130.65 ms.
+The rotating probe overestimated the in-model benefit. Stack
+sizes were unchanged across all 1,296 compiled device functions.
+
+Warm forward medians in ms on one 5CAJ A MSA complex per call,
+same lengths and inputs as the preceding column transition test.
+11 passes and 200 steps × five samples. Three measured ABBA blocks
+through 522 and one per longer length per mode. Old is 0999575f.
+Both speedups use the default 28175e1d median.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 869.95 → 869.30 | 1.577× | 999.90 → 998.70 | 1.373× |
+| 390 | 2588.4 | 1603.30 → 1603.35 | 1.614× | 1828.65 → 1829.10 | 1.415× |
+| 522 | 4217.0 | 2562.40 → 2559.55 | 1.648× | 2905.35 → 2903.40 | 1.452× |
+| 783 | 9491.3 | 5787.20 → 5783.60 | 1.641× | 6639.30 → 6637.65 | 1.430× |
+| 1305 | 28802.1 | 18551.50 → 18548.30 | 1.553× | 20375.25 → 20379.55 | 1.413× |
+
+AF3 geometric means were 1.60624× default and 1.41653× half.
+Versus 0999575f the forward gained 0.052/0.033% and diffusion
+0.152/0.144%. Forward times improved in 10/11 and 6/11 blocks,
+diffusion in 7/11 and 9/11. Both medians at 390 and the half
+median at 1305 were slower. The full call differences are small
+relative to run variability, especially in half.
+
+Two measured ABBA blocks for the shared models in each mode.
+Chai-1 uses 11 recycles, second order and the internal fold timer
+excluding ESM-2. Its compact QKV path has no gate transfer.
+
+| Model | Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| openbind0 | 390 | 2604.7 | 1627.40 → 1621.60 | 1.606× | 1841.90 → 1838.40 | 1.417× |
+| boltz2 | 390 | 4183.7 | 2371.50 → 2372.20 | 1.764× | 2900.15 → 2897.55 | 1.444× |
+| chai1 | 522 | 12732.5 | 4690.05 → 4692.25 | 2.714× | 6357.00 → 6355.95 | 2.003× |
+
+All 3,344 seed-zero PDB, JSON and CSV comparisons matched the
+previous binary within each mode. The half instruction audit
+resolved 480,257 launches with zero narrow math. AF3, EF2 and
+AF2 gates passed using local CCD records for the bond check.

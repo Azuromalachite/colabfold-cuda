@@ -115,14 +115,14 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
         locate(item, qg0, h, row);
         if (kk >= 2) barWait(qEmpty + (kk & 1), ((kk >> 1) - 1) & 1);
         const uint32_t qg = su(smem) + L::QGS + (kk & 1) * L::QG;
-        // Paired blocks reuse the second Q slot's barrier for the gate.
+        // Single-item blocks reuse the second Q slot's barrier for the gate.
         // Only Q must be ready before starting the first score tile.
-        barExpect(qFull + (kk & 1), live * (QKV || paired ? 1 : 2) * KV_B);
-        if constexpr (paired && !QKV) barExpect(qFull + 1, live * KV_B);
+        barExpect(qFull + (kk & 1), live * (QKV || SINGLE ? 1 : 2) * KV_B);
+        if constexpr (SINGLE && !QKV) barExpect(qFull + 1, live * KV_B);
 #pragma unroll
         for (int r = 0; r < R; ++r) if (r < live) {
           tma3(qg + r * (QKV ? 1 : 2) * KV_B, &p.mg, qFull + (kk & 1), h * D, (qg0 + r) * BQ, row);
-          if constexpr (!QKV) tma3(qg + r * 2 * KV_B + KV_B, &p.mg, qFull + (paired ? 1 : (kk & 1)), 3 * Wd + h * D, (qg0 + r) * BQ, row);
+          if constexpr (!QKV && !SINGLE) tma3(qg + r * 2 * KV_B + KV_B, &p.mg, qFull + (kk & 1), 3 * Wd + h * D, (qg0 + r) * BQ, row);
         }
       };
       if ((int)blockIdx.x < p.items) issueQG(blockIdx.x, 0);
@@ -147,6 +147,13 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
           if constexpr (!SPLIT_V) loadK();
           tma3(st + R * BIAS_B + KV_B,        &p.mq32, vReady, 2 * Wd + h * D,      t * BK, row);
           tma3(st + R * BIAS_B + KV_B + PL32, &p.mq,   vReady, 2 * Wd + h * D + 32, t * BK, row);
+        }
+        // Keep the gate off the critical path of every score tile.
+        // Its own barrier lets the transfer overlap the final PV.
+        if constexpr (SINGLE && !QKV) {
+#pragma unroll
+          for (int r = 0; r < R; ++r) if (r < live)
+            tma3(su(smem) + L::QGS + (2 * r + 1) * KV_B, &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + r) * BQ, row);
         }
         if constexpr (SINGLE) break;
       }
@@ -274,14 +281,6 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
     auto issuePVAndSumL = [&](auto& S, uint32_t st) {
       constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
       const uint32_t vS = st + R * BIAS_B + KV_B;
-      fenceR(S); fenceF(o0); fenceF(o1);
-      wgFence();
-#pragma unroll
-      for (int kk = 0; kk < keys / 16; ++kk) {
-        mmaO(o0,   S + 4 * kk, desc64(vS + kk * 1024));
-        mmaO16(o1, S + 4 * kk, desc32(vS + PL32 + kk * 512));
-      }
-      wgCommit();
       if constexpr (keys == 16) {
         // The three omitted 16-key groups have zero probability.
         const float2 a = __half22float2(__hadd2(asH2(S[0]), asH2(S[2])));
@@ -314,6 +313,15 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
         l0 += (fa0.x + fa0.y) + (fa1.x + fa1.y);
         l1 += (fb0.x + fb0.y) + (fb1.x + fb1.y);
       }
+      // Finish the scalar reads of S before handing it to asynchronous PV.
+      fenceR(S); fenceF(o0); fenceF(o1);
+      wgFence();
+#pragma unroll
+      for (int kk = 0; kk < keys / 16; ++kk) {
+        mmaO(o0,   S + 4 * kk, desc64(vS + kk * 1024));
+        mmaO16(o1, S + 4 * kk, desc32(vS + PL32 + kk * 512));
+      }
+      wgCommit();
     };
 
     // Start the short QK while the preceding PV is in flight. Keeping
@@ -400,7 +408,7 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
       if (lane == 0) barArrive(empty + s);
       ++u;
     }
-    if constexpr (paired && !QKV) barWait(qFull + 1, 0);
+    if constexpr (SINGLE && !QKV) barWait(qFull + 1, 0);
     if constexpr (SINGLE) loadGate();
     l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
     l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
