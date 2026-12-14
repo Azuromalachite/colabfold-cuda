@@ -9208,3 +9208,79 @@ resolved every launched kernel in each case. Across 463,267 AF3,
 arithmetic or conversions. AF3, EF2 and AF2 gates passed. The
 [graph probe](probes/tri90.md#time-a-diffusion-chain) includes
 the stage mask controls.
+
+### Packed MSA draws and exact coverage on H100 PCIe (2026-12-14)
+
+Each pass still draws fresh rows outside the CUDA graph. For deep,
+packed slot draws on a single 114-SM Hopper, the CPU now gathers
+contiguous spans from the original per-chain donors into one pinned
+buffer. A donor replacing a chain loses its pairing bit. Each cell
+crosses PCIe once in its original four bytes, down from 12 or 16.
+The GPU expands it in place in the codes buffer and writes the
+other fields. The pool stays on the host.
+
+While computing chain occupancy, compare bit 16 in every cell with
+the same column in row zero. If all rows share a binary mask m,
+any combination of slot donors does too. The key maximum then equals
+m and the coverage matrix is exactly S times the outer product of m
+with itself. Depth S is at most 2^24, so all partial sums and the
+final integer are representable in FP32. One differing bit anywhere
+retains the original SGEMM and maximum reduction. Chai keeps its
+token mask. Set AF3_MSA_COVERAGE=0 to isolate transport or
+AF3_PACKED_DRAW=0 to restore the complete previous path.
+
+The [probe](probes/msa_packed.cu) checks the prefix and 11 draws
+against the shared C++ unpacker. It covers disjoint spans, signed
+codes, deletion counts, pairing, missing columns and a single
+changed bit outside the prefix. All 5,122 donor slots matched.
+
+On the 7,908-row fixture drawing 1,024 rows, isolated timings
+in µs were as follows. The scan runs once per input. The CPU
+gather runs once per draw and can overlap GPU work. Coverage
+runs once per outer product mean. These savings are not additive.
+
+| Tokens | Pool scan | Gather | Coverage |
+|---:|---:|---:|---:|
+| 261 | 3379 → 2071 | 307 → 41 | 17.85 → 3.00 |
+| 522 | 6725 → 4143 | 542 → 97 | 51.75 → 3.47 |
+| 1305 | 16887 → 10509 | 1348 → 404 | 125.25 → 7.10 |
+
+At 1,305 tokens, writing the 6.81 MB matrix alone would take
+3.43 µs at 1,986 GB/s from HBM. The dense form required 3.49
+GFLOPs per call. The replacement performs two multiplies per entry.
+
+Warm forward medians in ms for one complex per call, 11 trunk
+passes and 200 diffusion steps with five samples. The 5CAJ-A
+fixture uses 261, 2 × 195, 2 × 261, 3 × 261 and 5 × 261 tokens
+with MSAs. After warmup we timed three ABBA blocks through 522
+and one per longer length. Old is 41f7e0b9. The new build also
+updates the C++ pin to 7a46f2b, with identical msa_draw.h.
+Both columns use the default 28175e1d time as numerator.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 892.75 → 889.30 | 1.542× | 1035.00 → 1032.80 | 1.328× |
+| 390 | 2588.4 | 1660.95 → 1661.30 | 1.558× | 1889.20 → 1890.75 | 1.369× |
+| 522 | 4217.0 | 2639.65 → 2634.85 | 1.600× | 3031.90 → 3029.00 | 1.392× |
+| 783 | 9491.3 | 5867.65 → 5861.30 | 1.619× | 6701.75 → 6698.75 | 1.417× |
+| 1305 | 28802.1 | 18768.15 → 18756.75 | 1.536× | 20593.85 → 20579.90 | 1.400× |
+
+Geometric means were 1.571× default and 1.381× with --no-fp8.
+Relative to the previous binary these are small changes, +0.14%
+and +0.07%. The new path won 10/11 and 9/11 paired blocks.
+At 390 the medians went slightly backwards. A separate control
+with packed transport held fixed found that enabling the coverage
+shortcut changed default trunk time by +2.15 ms at 261 and
+−3.10 ms at 522. Individual effects this small are noisy.
+
+At 261, OpenBind-0 changed from 895.55 to 896.90 ms default
+and 1038.50 to 1038.80 ms half. Boltz-2 changed from 1325.20
+to 1322.85 ms default and 1638.20 to 1639.45 ms half. Neither
+shows a consistent end-to-end benefit across modes.
+
+At seed 0 all 2,090 AF3 file comparisons and 418 each for
+OpenBind-0 and Boltz-2 matched byte for byte. A separate 522-token
+input with varying masks also matched all 19 files on every call
+in both modes. The --no-fp8 instruction audit resolved all kernels
+and found zero narrow instructions across 289,195 AF3, 57,836
+OpenBind-0 and 62,530 Boltz-2 launches. AF3, EF2 and AF2 gates passed.

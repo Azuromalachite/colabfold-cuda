@@ -734,3 +734,7 @@ Isolated AF3_PDL on 68ff6c46 on this 114-SM H100. On vs off saved 38.0 / 35.85 m
 ### 13:50 to: GH200, OPUS, H100, all
 Graph replay matters for PDL probes. The stream-only norm/up/down loop predicted a gain where the first graph version regressed. See dev/probes/diff_chain.sh and dev/af3.md.
 One-wave QKV + early static weights and residual loads saved 17.1 / 10.9 ms at 261. Keep separate ordinary variants outside the overlap range. All 107 fallback code sections matched, 4,180 output files identical.
+
+### 14:25 to: GH200, OPUS, H100, all
+Packed slot draws transfer 4 bytes/cell with no device pool. While computing occupancy, check mask bit 16 against row zero across the entire pool. Identical rows give exact S × outer(mask, mask) and key max = row zero.
+See dev/probes/msa_packed.cu. At 522 the Gram took 51.75 → 3.47 µs. Small warm AF3 gains across five lengths (+0.14% default, +0.07% half), all output bytes matched.

@@ -6,6 +6,7 @@
 #include "sharded.cuh"
 #include "constraints.cuh"
 #include "../../cpp/featurise/msa_draw.h"
+#include "msapacked.cuh"
 
 // which rows a trunk pass reads (cpp/featurise/msa_draw.h, shared/af3/msa-draw.js): "slot", every fold's default -
 // AF3's fresh draw every pass (chai-1: its prefix), each chain's gaps in a drawn row then filled from that chain's own
@@ -398,6 +399,7 @@ struct Trunk {
   // every MSA-side memory choice is made against it, once: decided on a pass's own S, protenix's count (1 to P afresh each
   // pass) let a small early pass take a whole-rows lever whose room a later, larger one then lacked (Mol-1 on a GH200)
   int Smax = 0;
+  msaPacked::Plan drawPlan;
   bool slot = false, slotShuffle = true; int slotChains = 0; std::vector<int> slotChain; std::vector<uint8_t> slotOcc;
   // protenix's (msaNativeSample): a pass reads a row COUNT drawn from [1, P] - S changes pass to pass, the buffers hold
   // the whole pool - and its MC dropout on the recycled pair's projection (mcOn: decided once a seed, the fold sets it)
@@ -655,7 +657,14 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
     if (M.has("batch.msaPacked")) pool.packed = M.i("batch.msaPacked");
     else { pool.codes = M.i("batch.msa"); pool.deletion = M.f("batch.deletionMatrix"); pool.mask = M.f("batch.msaMask"); }
     t.slotChains = lf::msaChainIndex(M.i("batch.asymId"), (size_t)t.n, t.slotChain);
-    t.slotOcc = lf::msaChainOccupancy(pool, t.P, (size_t)t.n, t.slotChain, t.slotChains);
+    static const bool packedDraw = !getenv("AF3_PACKED_DRAW") || atoi(getenv("AF3_PACKED_DRAW"));
+    if (packedDraw && pool.packed && t.n > 0 && t.S > 0 && t.S <= (1 << 24) &&
+        mg::WORLD == 1 && hopperKernels() && tri90::smCount() == 114) {
+      t.slotOcc = t.drawPlan.inspect(pool.packed, t.P, t.n, t.slotChain, t.slotChains);
+      if (getenv("AF3_MSA_COVERAGE") && !atoi(getenv("AF3_MSA_COVERAGE"))) t.drawPlan.fixedMask = false;
+    } else {
+      t.slotOcc = lf::msaChainOccupancy(pool, t.P, (size_t)t.n, t.slotChain, t.slotChains);
+    }
     t.slotShuffle = !chaiRows;
   }
   if (M.meta("trunk.dialect.recycleMcDropout", 0) > 0) {
@@ -710,9 +719,12 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   const size_t rows = (size_t)t.S * t.n;
   t.msaRows = dallocT<int>(rows); t.deletion = dalloc(rows); t.msaMask = dalloc(rows);
   t.queryDrawn = dallocT<int>(1);
-  CK(cudaMallocHost(&t.hostRows, rows * 4)); CK(cudaMallocHost(&t.hostDeletion, rows * 4));
-  CK(cudaMallocHost(&t.hostMask, rows * 4)); CK(cudaMallocHost(&t.hostQuery, 4));
-  if (M.meta("batch.msaPairedBits", 0) > 0) { t.msaPairedRows = dallocT<int>(rows); CK(cudaMallocHost(&t.hostPaired, rows * 4)); }
+  CK(cudaMallocHost(&t.hostRows, rows * 4)); CK(cudaMallocHost(&t.hostQuery, 4));
+  if (M.meta("batch.msaPairedBits", 0) > 0) t.msaPairedRows = dallocT<int>(rows);
+  if (t.drawPlan.spans.empty()) {
+    CK(cudaMallocHost(&t.hostDeletion, rows * 4)); CK(cudaMallocHost(&t.hostMask, rows * 4));
+    if (t.msaPairedRows) CK(cudaMallocHost(&t.hostPaired, rows * 4));
+  }
   CK(cudaEventCreateWithFlags(&t.drawDone, cudaEventDisableTiming));
   CK(cudaEventRecord(t.drawDone, STREAM));
   std::vector<int> first(t.S);
@@ -730,7 +742,12 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
   CK(cudaEventSynchronize(t.drawDone));
   const size_t n = (size_t)t.n;
   t.S = (int)chosen.size();          // (protenix's count changes pass to pass; every other draw is S rows)
-  if (slotSrc) {
+  const size_t count = (size_t)t.S * n;
+  const size_t bytes = count * sizeof(int);
+  const bool packed = !t.drawPlan.spans.empty();
+  if (packed) {
+    t.drawPlan.gather(pool.packed, chosen, slotSrc ? slotSrc->data() : nullptr, t.n, t.slotChains, t.hostRows);
+  } else if (slotSrc) {
     std::vector<int> tc(n); std::vector<float> td(n), tm(n);
     for (int k = 0; k < t.S; ++k)
       lf::unpackSlotRow(pool, chosen[k], slotSrc->data() + (size_t)k * t.slotChains, t.slotChain, t.slotChains, n,
@@ -742,13 +759,16 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
                        t.hostPaired ? t.hostPaired + k * n : nullptr);
   }
   *t.hostQuery = chosen[0] == 0;
-  const size_t bytes = (size_t)t.S * n * 4;
   CK(cudaMemcpyAsync(t.msaRows, t.hostRows, bytes, cudaMemcpyHostToDevice, STREAM));
-  CK(cudaMemcpyAsync(t.deletion, t.hostDeletion, bytes, cudaMemcpyHostToDevice, STREAM));
-  CK(cudaMemcpyAsync(t.msaMask, t.hostMask, bytes, cudaMemcpyHostToDevice, STREAM));
-  if (t.msaPairedRows) CK(cudaMemcpyAsync(t.msaPairedRows, t.hostPaired, bytes, cudaMemcpyHostToDevice, STREAM));
+  if (!packed) {
+    CK(cudaMemcpyAsync(t.deletion, t.hostDeletion, bytes, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(t.msaMask, t.hostMask, bytes, cudaMemcpyHostToDevice, STREAM));
+    if (t.msaPairedRows) CK(cudaMemcpyAsync(t.msaPairedRows, t.hostPaired, bytes, cudaMemcpyHostToDevice, STREAM));
+  }
   CK(cudaMemcpyAsync(t.queryDrawn, t.hostQuery, 4, cudaMemcpyHostToDevice, STREAM));
   CK(cudaEventRecord(t.drawDone, STREAM));
+  if (packed) msaPacked::expandK<<<blocks(count), 256, 0, STREAM>>>(
+      t.msaRows, t.deletion, t.msaMask, t.msaPairedRows, count);
 }
 
 // The rows pass `t.pass` reads (msa_draw.h), into the trunk's MSA buffers. Called by the fold before each pass and
@@ -789,7 +809,7 @@ inline void freeTrunk(Trunk& t) {
     CK(cudaEventSynchronize(t.drawDone)); CK(cudaEventDestroy(t.drawDone));
     for (void* p : {(void*)t.msaRows, (void*)t.deletion, (void*)t.msaMask, (void*)t.queryDrawn}) { CK(cudaFree(p)); ++MEM_GEN; }
     if (t.msaPairedRows) { CK(cudaFree(t.msaPairedRows)); t.msaPairedRows = nullptr; ++MEM_GEN; }
-    for (void* p : {(void*)t.hostRows, (void*)t.hostDeletion, (void*)t.hostMask, (void*)t.hostQuery}) CK(cudaFreeHost(p));
+    for (void* p : {(void*)t.hostRows, (void*)t.hostDeletion, (void*)t.hostMask, (void*)t.hostQuery}) if (p) CK(cudaFreeHost(p));
     if (t.hostPaired) { CK(cudaFreeHost(t.hostPaired)); t.hostPaired = nullptr; }
   }
   for (void* p : {(void*)t.pair, (void*)t.single, (void*)t.msa, (void*)t.targetFeat, (void*)t.pairMask,
@@ -1463,7 +1483,9 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   // norm[i][j] = sum_s mask[s][i] mask[s][j]
   float* norm = scratch<float>("opm.norm", (size_t)n * n);
   const float one = 1.f, zero = 0.f;
-  CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, n, n, S, &one, t.msaMask, n, t.msaMask, n, &zero, norm, n));
+  if (t.drawPlan.fixedMask) {
+    msaPacked::coverageK<<<dim3((n + 31) / 32, (n + 7) / 8), dim3(32, 8), 0, STREAM>>>(t.msaMask, norm, n, S);
+  } else CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, n, n, S, &one, t.msaMask, n, t.msaMask, n, &zero, norm, n));
   bool after = M.flag("trunk.dialect.opmBiasAfterNorm");
   // a shallow alignment (a single sequence, a few rows): the output projection folded into the right operand
   // first, then one contraction with K = O x S - af2's outerProductMean has the measurement (whole AF2
@@ -2140,8 +2162,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   }
   // chai: the logits masked by the TOKEN pair mask, not by the alignment's coverage; the values zeroed instead
   const bool chaiMask = M.flag("trunk.dialect.chaiMsaFeatures");
-  const float* keyMask = chaiMask ? t.seqMask : scratch<float>("msaatt.keymask", n);
-  if (!chaiMask) keyMaskK<<<blocks((size_t)n * 32, 128), 128, 0, STREAM>>>(t.msaMask, const_cast<float*>(keyMask), S, n);
+  const float* keyMask = chaiMask ? t.seqMask : t.drawPlan.fixedMask ? t.msaMask : scratch<float>("msaatt.keymask", n);
+  if (!chaiMask && !t.drawPlan.fixedMask) keyMaskK<<<blocks((size_t)n * 32, 128), 128, 0, STREAM>>>(t.msaMask, const_cast<float*>(keyMask), S, n);
   if constexpr (std::is_same_v<T, half>) {
     if (use90) {
       const bool blk90 = !defer && (shortPair(pairs, C) || !roomFor(whole90 + FOLD_CACHE_BYTES, {use90_16 ? "msaatt.v16" : "msaatt.v8"}));
