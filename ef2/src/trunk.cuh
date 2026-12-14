@@ -242,6 +242,7 @@ inline float triangleProductScale(int L) {
   while (L > span + span / 8) span *= 2;
   return 1.f / (16.f * span);
 }
+#include "../../af3/src/glu256_bf16.cuh"      // (sm_80+ non-Hopper: single-kernel fused C=256 SwiGLU pair transition)
 template <class TA, class TP>
 inline bool triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
                           cudaDataType ta, cudaDataType tp, const std::string& fuseTrans = "") {
@@ -395,6 +396,13 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
   // an H100/H200 from 256 x 256 rows: the whole transition in one kernel, its hidden rows never written (pair90.cuh)
   if (C == tri90::CZ && tri90::useTrans(P, I)) { tri90::transition(pair, P, Tn); return; }
+  if (PAIR16 && !fp8Tensor() && glu256bf16::use(C, I)) {
+    glu256bf16::run(reinterpret_cast<const __nv_bfloat16*>(pair),
+                    F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"),
+                    Fh(Tn + "transition1"), Fh(Tn + "transition2"),
+                    reinterpret_cast<__nv_bfloat16*>(pair), P, I);
+    return;
+  }
   // whole waves of transitionUpK within ~64 MB of widened rows (see transitionUpWaveRows) - or 1 GB where the card
   // has the room: fewer, larger down-projection GEMMs, which cuBLAS runs on a faster kernel past ~100k rows. The
   // trunk at 988 tokens 2556 -> 2485 ms (-2.8%), at 494 601 -> 598, at 261 194 -> 193, byte-identical on all three

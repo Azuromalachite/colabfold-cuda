@@ -1493,6 +1493,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #include "fusedtransition.cuh"
 #include "glu90.cuh"
 #include "glu80.cuh"
+#include "glu256_bf16.cuh"
 template <class T>
 // rowsMost: the most rows this call site is ever handed (an MSA's trunk.Smax x tokens) - its whole-rows levers are
 // decided against that, so a pass with few rows cannot take room a later pass with more needs elsewhere; NEVER_WHOLE
@@ -1560,6 +1561,13 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   if constexpr (std::is_same_v<T, half>) {
     // 256 channels: LN, the widening and SwiGLU in one kernel (fused256.cuh), then the second GEMM with the
     // residual as its beta - the [rows, 2I] widening never written
+    if (!xnGiven && PAIR16 && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS && glu256bf16::use(C, I)) {
+      glu256bf16::run(reinterpret_cast<const __nv_bfloat16*>(pairRow(x, 0, C)),
+                      W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                      Wh(pre + ".transition1"), Wh(pre + ".transition2"),
+                      reinterpret_cast<__nv_bfloat16*>(pairRow(into(x), 0, C)), rows, I);
+      return;
+    }
     if (!xnGiven && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS && wideFits(C)) {
       const half* w1t = transitionW1Tiles<false>(Wh(pre + ".transition1"), C, I, 32);
       wideWidth(C, [&](auto width) {
