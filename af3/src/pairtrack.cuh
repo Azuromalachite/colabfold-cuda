@@ -815,6 +815,7 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #include "triingemm.cuh"
 #include "fp8host.cuh"
 #include "tin90.cuh"       // (Hopper: the triangle input kernel on wgmma)
+#include "trimul_tma_kv8.cuh"  // (sm_90+: TMA 8-bit e4m3fn a/b -> 16-bit MMA batched contraction for --no-fp8)
 // ...and, for the family's 256-channel models (Protenix-2, Chai-1, IntelliFold-2, OpenDDE, Mol-1), ESMFold2's: its trunk is this
 // pairformer at 256 channels, the weights under the same names. Its headers find their weights through these, and its pool
 // (ESMFold2's own build has both already - ef2/src/ops.cuh, included ahead of this file there - and never takes this file's branch)
@@ -1384,6 +1385,34 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           }
           return;
         }
+      }
+      if (bf16Tensor() && !hopperKernels() && (C == 128 || C == 256) && trimul_kv8::use(n)) {
+        using F8 = __nv_fp8_e4m3;
+        int np64 = (n + 63) / 64 * 64;
+        size_t cs64 = (size_t)np64 * np64;
+        F8* a8 = scratch<F8>("tri.a8", cs64 * C);
+        F8* b8 = scratch<F8>("tri.b8", cs64 * C);
+        __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs64 * C);
+        half* t2 = scratch<half>("tri.t2whole", cs64 * C);
+        RectMap rm; rm.T = !outgoing;
+        wideWidth(C, [&](auto width) {
+          constexpr int CC = decltype(width)::value, WO = 4;
+          const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+          wideWarps<CC>(C, [&](auto warps) {
+            constexpr int WI = decltype(warps)::value;
+            WITH_PAIR_T(
+              static LF_TLS bool attr = false;
+              constexpr auto kern = triIn256For<CC, WI, F8, PT>();
+              if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
+              kern<<<(unsigned)((cs64 + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
+                pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a8, b8, t2, n, np64, cs64, nullptr, rm));
+          });
+          if (outgoing) trimul_kv8::contract(np64, C, alpha, a8, b8, pb);
+          else trimul_kv8::contract(np64, C, alpha, b8, a8, pb);
+          triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                Wh(pre + ".outputProjection"), t2, into(pair), n, np64);
+        });
+        return;
       }
       half* t2 = scratch<half>("tri.t2whole", cs * C);
       if (bf16Tensor()) {
