@@ -98,6 +98,12 @@ int main(int argc, char** argv) {
     }
     tileMode = 0;
   }
+  const bool chain = getenv("ATOM_CHAIN") && atoi(getenv("ATOM_CHAIN"));
+  if (chain) {
+    if (group || split || tileMode != 1 || !affn90::groupAtomTiles(A, q1, 1)) return 2;
+    tileMode = 0;
+    group = "chain";
+  }
   int rotate = !tileMode && getenv("ATOM_ROTATE") && atoi(getenv("ATOM_ROTATE")) ? 6 : 1;
   size_t N = A * 128, cond = size_t(q1) * 128;
   size_t pool = std::max(N, cond * rotate);
@@ -121,12 +127,23 @@ int main(int argc, char** argv) {
   cudaEvent_t t0, t1;
   CK(cudaEventCreate(&t0));
   CK(cudaEventCreate(&t1));
-  for (int path = 0; path < (split ? 2 : 6); path++) {
+  auto prev = chain ? alloc<half>(N) : nullptr;
+  for (int path = 0; path < (split || chain ? 2 : 6); path++) {
     auto run = [&](int f, int i) {
       size_t off = (i % rotate) * cond, row = (i % rotate) * N;
       arm = f;
       auto r = z[f];
-      if (path < 2)
+      if (chain) {
+        // Both arms use grouped tiles. Only the trial can apply the
+        // rounded residual before QKV. Paths 0 and 1 toggle the mask.
+        const float* mask = path ? m : nullptr;
+        bool folded = false;
+        affn90::runLn(r.act, y + row, g + off, s + off, b + off, prev, w, wAtt, w2, tg + off, nullptr,
+                      A, q1, H, 1e-5, false, f ? &folded : nullptr, mask);
+        if (folded != bool(f)) exit(2);
+        affn90::runQkvLn(r.act, folded ? nullptr : prev, tg + off, mask, s + off, b + off, ks + off, kb + off,
+                         y + row, xk + row, r.q, r.v, w, w1, w1 + 128 * 128, w2, A, q1, 1e-5, false);
+      } else if (path < 2)
         affn90::runQkvLn(r.act, y + row, g + off, m, s + off, b + off, ks + off, kb + off, y + row, xk + row,
                          r.q, r.v, w, w1, w1 + 128 * 128, w2, A, q1, 1e-5, path == 0);
       else

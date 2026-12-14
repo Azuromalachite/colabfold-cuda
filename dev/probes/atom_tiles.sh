@@ -4,6 +4,7 @@
 # ATOM_SPLIT=112 runs the experimental QKV channel split at the selected width.
 # ATOM_GROUP=adjacent|direct|linear|grid compares 64-row schedules with five samples.
 # ATOM_GROUP=partial masks the last tile of each sample independently.
+# ATOM_CHAIN=1 times a projected FFN followed by residual QKV, with and without a mask.
 # Add ATOM_ROTATE=1 to cycle over six input and conditioning sets.
 set -eu
 cd "$(dirname "$0")/../.."
@@ -18,6 +19,11 @@ sed -e 's@../../ef2/src/atomffn90.cuh@atomffn90.cuh@' \
     -e 's/static const int tOn = .*;/const int tOn = arm ? tileMode : 0;/' \
     af3/src/atomffn90ln.cuh >"$d/ln.cuh"
 test "$(grep -c 'tOn = arm' "$d/ln.cuh")" -eq 2
+if [[ ${ATOM_CHAIN:-0} == 1 ]]; then
+  [[ -z ${ATOM_GROUP:-} && -z ${ATOM_SPLIT:-} && -z ${ATOM_TILE:-} ]] || exit 2
+  sed -i 's/arm ? tileMode : 0/1/g' "$d/ln.cuh"
+  if (( !$# )); then set -- 21120 24160 36000 42240 57440; fi
+fi
 if [[ -n ${ATOM_GROUP:-} ]]; then
   [[ -z ${ATOM_SPLIT:-} && -z ${ATOM_TILE:-} ]] || exit 2
   python3 dev/probes/atom_group.py "$d" "$ATOM_GROUP"

@@ -13,16 +13,13 @@ tile, local = {
     "linear": ("blockIdx.x", "blockIdx.x % (gridDim.x / 5)"),
 }[mode]
 src = path.read_text().replace("arm ? tileMode : 0", "0")
-assert src.count("GROUP ? blockIdx.x * gridDim.y + blockIdx.y") == 2
-if mode == "partial":
-    # Mask each sample separately so extra lanes cannot update the next
-    # sample or index past the conditioning.
-    src = src.replace("row < p.A", "row < (GROUP ? (int)(blockIdx.x + 1) * p.q1 : p.A)")
-    start = "const int a0 = (int)(GROUP ? blockIdx.x * gridDim.y + blockIdx.y : blockIdx.x) * 64;"
-    assert src.count(start) == 2
-    src = src.replace(start, "const int a0 = GROUP ? (int)blockIdx.x * p.q1 + (int)blockIdx.y * 64 : (int)blockIdx.x * 64;")
-else:
-    src = src.replace("GROUP ? blockIdx.x * gridDim.y + blockIdx.y", f"GROUP ? ({tile})")
+start = "const int a0 = GROUP ? (int)blockIdx.x * p.q1 + (int)blockIdx.y * 64 : (int)blockIdx.x * 64;"
+end = "const int rowEnd = GROUP ? (int)(blockIdx.x + 1) * p.q1 : p.A;"
+assert src.count(start) == src.count(end) == 2
+if mode != "partial":
+    # The whole-tile controls can use a single bound for the full batch.
+    src = src.replace(start, f"const int a0 = (int)(GROUP ? ({tile}) : blockIdx.x) * 64;")
+    src = src.replace(end, "const int rowEnd = p.A;")
 pr = "GROUP ? (int)blockIdx.y * 64 + (row - a0) : "
 assert src.count(pr) == 4
 src = src.replace(pr, f"GROUP ? (int)({local}) * 64 + (row - a0) : " if local else "")

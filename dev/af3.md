@@ -8696,3 +8696,98 @@ previous forward test) QKV saved only 0.60 µs on the first sweep.
 Keep pre-normalized QKV as a negative control because it has no
 conditioning to share. The partial schedule is probe-only pending
 a warm forward comparison in both modes.
+
+### H100 PCIe, per-sample atom bounds in the forward
+
+Use 64-row grouped tiles for whole and half final tiles with 32
+queries per subset, 18560–57600 rows across five samples on 114 SMs.
+Index the first row from the actual stride of the sample and end the
+last block at that sample’s boundary. Keep the unconditioned,
+transposed and unprojected paths unchanged.
+
+**Partial tiles alone.** Against d5a7aac1, the 480, 518, 600 and
+896 token cases exercise the new half tiles. Geometric mean ratios
+were 1.00395× default and 1.00305× half in diffusion, 1.00118× and
+1.00155× overall. Ten of twelve full forward ABBA blocks improved in
+each mode. Whole tiles at 783 slowed by 2.8 and 1.1 ms in diffusion.
+261 kept its transposed schedule. All 3458 file comparisons matched.
+Seven half traces resolved 402493 launches without narrow instructions.
+The partial-only build passed 90 standalone comparisons and the C++
+pin, AF3, EF2 and AF2 gates.
+
+### H100 PCIe, applying the deferred atom residual in the FFN
+
+The intermediate encoder and decoder blocks used to write an updated
+FP32 activation and a half projection. QKV in the next block read
+both, applied the gate and optional mask, wrote the activation again
+and normalized it. For grouped 64-row projected FFNs with 256 hidden
+channels, keep the activation in registers and fetch the gate before
+starting the transition. Round the projection to half in registers
+exactly where the store used to round it. Apply the gate and mask in
+the FFN and let QKV read the completed activation. The final block
+of each stack keeps its own output contract.
+
+**Isolated FFN followed by QKV.** Six rotating sets as in the tile
+probe. The matched control already groups the tiles. In the 42240-row
+unmasked case, moving the update to the FFN while still reloading the
+activation took 180.41 vs 181.58 µs. Caching the activation in shared
+memory cost a weight stage and took 185.51 µs. Removing the runtime
+output branch took 184.23 µs. Holding the activation in registers
+restored the fourth stage at 181.31 µs. Loading the gate early as
+well gave 164.84 µs. A separate QKV specialization with no previous
+update gave 164.21 µs, too little to justify another specialization.
+All 60 comparisons matched.
+
+Assuming one read of the conditioning shared by five samples,
+the streaming estimate is 13.2 bytes per channel for the FFN and
+15.2 for QKV, excluding weights and masks. At 1.949 TB/s, 42240
+rows give 78.8 µs. The release probe reached 161.52 µs, 2.05×
+that estimate. The two kernels have serial dependencies and the
+intermediate can remain in L2, so this is a traffic estimate.
+
+```bash
+ATOM_CHAIN=1 ATOM_ROTATE=1 bash dev/probes/atom_tiles.sh 18560 19360 20960 21120 24160 31680 36000 42240 52800 57600
+```
+
+All 20 comparisons of the activation and both projection buffers
+matched, including the masked paths. At 21120 rows, unmasked and
+masked speedups were 1.080× and 1.063×. At 42240 they were 1.127×
+and 1.111×.
+
+**Combined forward.** One cropped or repeated 5CAJ-A complex with
+MSAs, 11 passes and five samples of 200 steps. Median ms after
+warmup over three ABBA blocks for each length and mode except one
+at 261 and 1305. Old is d5a7aac1. Both ratios use 28175e1d default.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 903.50 → 903.80 | 1.517× | 1036.70 → 1039.10 | 1.320× |
+| 480 | 3518.8 | 2261.55 → 2257.80 | 1.559× | 2571.90 → 2557.85 | 1.376× |
+| 518 | 4178.2 | 2635.20 → 2626.50 | 1.591× | 3029.55 → 3016.65 | 1.385× |
+| 522 | 4217.0 | 2652.05 → 2646.35 | 1.594× | 3036.25 → 3027.85 | 1.393× |
+| 600 | 5464.4 | 3438.45 → 3425.70 | 1.595× | 3933.65 → 3921.55 | 1.393× |
+| 783 | 9491.3 | 5875.60 → 5869.75 | 1.617× | 6729.35 → 6725.35 | 1.411× |
+| 896 | 11973.9 | 7498.80 → 7480.70 | 1.601× | 8597.55 → 8571.20 | 1.397× |
+| 1044 | 17593.3 | 11675.80 → 11663.40 | 1.508× | 12851.80 → 12839.50 | 1.370× |
+| 1305 | 28802.1 | 18718.90 → 18715.60 | 1.539× | 20635.30 → 20598.20 | 1.398× |
+
+Across the eight affected lengths, diffusion improved by 1.00887×
+default and 1.00788× half. Full forward improved by 1.00194× and
+1.00276×, winning 20 of 22 default and 22 of 22 half blocks. The
+261 control was 0.30 and 2.40 ms slower. Across all nine lengths
+the geometric means were 1.56846× and 1.38237× vs baseline, or
+1.00169× and 1.00219× vs d5a7aac1. The default 1305 gain was
+only 3.3 ms in one block and is within timing noise.
+
+At 522 the 800 residual QKV calls took 31.43 → 26.17 ms default
+and 32.27 → 26.72 ms half. The projected FFN went from 1200
+ordinary calls to 800 folded plus 400 ordinary. Their combined
+time went from 63.50 → 66.07 ms and 63.08 → 65.55 ms. In two
+ABBA blocks on OpenBind-0 at 522 the full forward took 2657.75
+→ 2655.80 ms and 3030.60 → 3027.65 ms.
+
+All 4142 AF3 file comparisons matched. Nine half traces resolved
+529435 launches with no narrow instructions, and the OpenBind-0
+trace resolved 57233 clean launches. The final build also passed
+48 standalone dispatch and schedule comparisons, the C++ pin, and
+the AF3, EF2 and AF2 gates.

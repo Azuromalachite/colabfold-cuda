@@ -2082,12 +2082,14 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   };
   if (ATOM_HALF) launchSkip(half{}); else launchSkip(0.f);
   bool maskPerBlock = M.flag(Dd + ".blocks.0.maskAtomActPerBlock");
+  bool folded = false;
   for (size_t b = 0; b < d.blocks.size(); ++b) {
-    const float* prevGate = b > 0 ? d.blocks[b - 1].tg : nullptr;
+    const float* prevGate = b > 0 && !folded ? d.blocks[b - 1].tg : nullptr;
     const float* prevAttGate = (b > 0 && st.noResidual) ? d.blocks[b - 1].zg : nullptr;
+    folded = false;
     crossAttentionBlock(act, st, d.blocks[b], sh, C, d.heads, d.D, Dd + ".blocks." + std::to_string(b),
                         prevGate, maskPerBlock ? enc.qMask : nullptr, true, nullptr,
-                        prevAttGate, b == 0 && preNorm0);
+                        prevAttGate, b == 0 && preNorm0, b + 1 < d.blocks.size() ? &folded : nullptr);
   }
   float* upd = scratch<float>("dec.upd", qRows * 3);
   if (lenW(Dd + ".atomFeaturesToPositionUpdate") != (size_t)C * 3) { fprintf(stderr, "decoder: position update is not C x 3\n"); lfExit(1); }

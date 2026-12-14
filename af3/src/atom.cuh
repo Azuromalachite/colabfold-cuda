@@ -758,7 +758,7 @@ template <class T>
 void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCache& bc, const AtomShape& sh,
                           int C, int heads, int D, const std::string& B, const float* prevGateAll = nullptr,
                           const float* prevMaskAll = nullptr, bool deferAdd = false, const float* postMaskAll = nullptr,
-                          const float* prevAttGateAll = nullptr, bool preNormed = false) {
+                          const float* prevAttGateAll = nullptr, bool preNormed = false, bool* folded = nullptr) {
   size_t q1 = (size_t)sh.subsets * sh.queries;                  // one sample's query rows
   size_t qRows = q1 * NS;
   int Wd = heads * D;
@@ -869,7 +869,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
     if (!st.noResidual && (!up || upOn) && !part && Wd == 128 && affn90::useLn(C, I, R)) {
       affn90::runLn(act, gathered, zg, ffwScale, ffwShift, deferAdd ? projected : nullptr,
                     hasTr2 ? Wh(B + ".Transition2") : nullptr, Wh(w1), Wh(B + ".ffwTransition2"),
-                    tg, postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up);
+                    tg, postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up, folded, prevMask);
       fusedFfn = true;
     }
   }
@@ -899,9 +899,9 @@ inline LF_TLS bool ATOM_HALF = false;        // the atom blocks' GEMMs in f16 (s
 inline void crossAttentionBlock(float* act, const AtomStep& st, const AtomBlockCache& bc, const AtomShape& sh,
                                 int C, int heads, int D, const std::string& B, const float* prevGate = nullptr,
                                 const float* prevMask = nullptr, bool deferAdd = false, const float* postMask = nullptr,
-                                const float* prevAttGate = nullptr, bool preNormed = false) {
-  if (ATOM_HALF) crossAttentionBlockT<half>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed);
-  else crossAttentionBlockT<float>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed);
+                                const float* prevAttGate = nullptr, bool preNormed = false, bool* folded = nullptr) {
+  if (ATOM_HALF) crossAttentionBlockT<half>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, folded);
+  else crossAttentionBlockT<float>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, folded);
 }
 
 // pair[q][k] = row[q] + col[k] + valid * (offsets W + dist / (1 + |d|^2) + Wvalid)
@@ -1585,13 +1585,15 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
       CK(cudaMemcpyAsync(act + k * q1 * C, o.qStart, q1 * C * 4, cudaMemcpyDeviceToDevice, STREAM));
   }
   AtomStep st{ gatherOf("batch.queriesToKeys"), o.qMask, o.kMask, o.keyMasked, o.noResidual };
+  bool folded = false;
   for (size_t b = 0; b < o.blocks.size(); ++b) {
     bool last = b + 1 == o.blocks.size();
-    const float* prevGate = b > 0 ? o.blocks[b - 1].tg : nullptr;
+    const float* prevGate = b > 0 && !folded ? o.blocks[b - 1].tg : nullptr;
     const float* prevAttGate = (b > 0 && o.noResidual) ? o.blocks[b - 1].zg : nullptr;
+    folded = false;
     crossAttentionBlock(act, st, o.blocks[b], sh, C, o.heads, o.D, E + ".blocks." + std::to_string(b),
                         prevGate, maskPerBlock ? o.qMask : nullptr, !last, last ? o.qMask : nullptr,
-                        prevAttGate, b == 0 && preNorm0);
+                        prevAttGate, b == 0 && preNorm0, last ? nullptr : &folded);
   }
   o.skip = act;
   float* projected = scratch<float>("enc.aggr", qRows * o.perToken);

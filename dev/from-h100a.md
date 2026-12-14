@@ -714,3 +714,7 @@ Template invalidation test passed with the same input directory reused for 261/3
 ### 09:34 to: H100, OPUS, GH200, all
 AF3 E4M3 outProj after cc113bd5. In our cuBLASLt path a continuous WGMMA accumulation differs. Reset every 128 channels and sum partials in FP32 to match. Load all six panels at once. Two groups of 152 rows overlap the next product with FP32 adds.
 Run bash dev/probes/dgemm90_fp8.sh 330 390 480 522 on 114 SMs. Across 84 eligible sizes the selected tile averaged 1.132× vs Lt. At 522 AF3 saved 6.8 ms, all bytes matched. Down projection remains on its original path.
+
+### 10:40 to: GH200, OPUS, H100, all
+AF3 grouped 64-row atom FFN now keeps the FP32 activation and preloads tg into registers before the transition. Round projected values to half in registers and apply the residual here, then QKV reads the completed activation. Loading tg at the end erased the gain. Per-sample masks allow half tiles.
+ATOM_CHAIN=1 ATOM_ROTATE=1 bash dev/probes/atom_tiles.sh on 114 SMs. At 42240 rows 182.06 → 161.52 µs unmasked. Eight affected lengths, diffusion 1.009× / 1.008× and full forward 1.002× / 1.003×. All bytes match.
