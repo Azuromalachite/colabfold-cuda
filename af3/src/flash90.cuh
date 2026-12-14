@@ -276,6 +276,9 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, TAIL_K>;
+  // Reuse the swizzled K map for Q on the short mixed grids.
+  // Wider tails can spill with this layout (notably 540 in half).
+  constexpr bool matrixQ = MIXED && SHORT_K && TAIL_K == 16 && BT <= 18;
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
   constexpr int RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -454,8 +457,8 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
 #pragma unroll
         for (int r = 0; r < R; ++r) {
           const int dq = paired ? r / 2 : r / RR, dr = paired ? r % 2 : r % RR;
-          if constexpr (Q8) tma3(qg + r * QSTR, &p.mq8, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
-          else tma3(qg + r * QSTR, &p.mg, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
+          if constexpr (Q8) tma3(qg + r * QSTR, matrixQ ? &p.mk8 : &p.mq8, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
+          else tma3(qg + r * QSTR, matrixQ ? &p.mq : &p.mg, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
           if constexpr (GATED && K8 && Q8) {
             tma3(qg + r * QSTR + L::Q_B, &p.mq8, qFull + qs, 6 * Wd + h * D, q0 + dq * BQ, row0 + dr);
           } else if constexpr (GATED) {
@@ -549,13 +552,34 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
       barWait(qFull + qsl, (k / (uint32_t)QSLOTS) & 1u);
       const half* Qs = reinterpret_cast<const half*>(smem + L::O_QGS + qsl * QGB + wg * QSTR);
       const int ql = warp * 16 + g;
-      auto q2 = [&](int r, int e) -> uint32_t {
-        float2 f = __half22float2(*reinterpret_cast<const half2*>(Qs + r * D + e));
+      auto scaleQ = [&](half2 q, int e) -> uint32_t {
+        float2 f = __half22float2(q);
         if (p.qBias) { f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1]; }
         return pack2(f.x * qs, f.y * qs);
       };
+      auto q2 = [&](int r, int e) {
+        return scaleQ(*reinterpret_cast<const half2*>(Qs + r * D + e), e);
+      };
       uint32_t qa[K8 ? (D / 32) : (D / 16)][4];
-      if constexpr (K8) {            // (a register four k of one row: position 16 hh + 4 tig + j of each 32-byte chunk)
+      if constexpr (matrixQ) {
+        // Each group of eight lanes addresses one 8x8 matrix. Match
+        // the 32-byte (FP8) or 64-byte (half) TMA row swizzle.
+        const int row = warp * 16 + (lane & 15);
+        if constexpr (K8) {
+          const int col = (lane >> 4) ^ ((row >> 2) & 1);
+          ldsm4x(qa[0], su(Qs) + row * 32 + col * 16);
+        } else {
+#pragma unroll
+          for (int ks = 0; ks < D / 16; ++ks) {
+            uint32_t v[4];
+            const int col = (2 * ks + (lane >> 4)) ^ ((row >> 1) & 3);
+            ldsm4x(v, su(Qs) + row * 64 + col * 16);
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+              qa[ks][j] = scaleQ(asH2(v[j]), ks * 16 + tig * 2 + (j >= 2 ? 8 : 0));
+          }
+        }
+      } else if constexpr (K8) {            // (a register four k of one row: position 16 hh + 4 tig + j of each 32-byte chunk)
         if constexpr (Q8) {          // (the bytes as gin90 / gin256 wrote them: a register four k of one row)
           const uint8_t* Q8s = reinterpret_cast<const uint8_t*>(Qs);
 #pragma unroll

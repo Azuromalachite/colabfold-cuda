@@ -10101,3 +10101,73 @@ comparisons to a62a5e7c matched byte for byte within each mode at
 seed zero. The instruction audit resolved all 480,257 launches
 with FP8 disabled and found no narrow math. AF3, EF2 and AF2
 gates passed using local CCD records for the bond check.
+
+### H100 PCIe, swizzled matrix loads for short query tails
+
+Revisit the earlier Q experiment at 09e9f39b after changing the
+output exchange and unrolling the key loop. Following Opus 8d6a55f4,
+reuse the existing K tensor map for Q. Address each 8×8 matrix with
+eight lanes. One ldmatrix.x4 supplies a 32-byte FP8 row fragment.
+Two supply half precision, retaining the original float query bias,
+scaling and conversion. No extra shared memory or synchronization.
+
+Restrict this to mixed grids with a 16-key tail and five, seven or
+nine tiles. Use the preceding sweep with --against e29aded4 and
+FLASH_QBIAS=$stress to vary the float query bias in half during
+rescaling. All 192 comparisons matched byte for byte. Another 38
+checks on wider tails matched, including 540 where half precision
+now takes 449.30 vs 448.69 µs (0.999×).
+
+| Tokens | Default | Half | Default stress | Half stress with query bias |
+|---|---:|---:|---:|---:|
+| 257–272 | 1.009× | 1.042× | 1.010× | 1.028× |
+| 385–400 | 1.006× | 1.024× | 1.003× | 1.028× |
+| 513–528 | 1.004× | 1.020× | 1.005× | 1.024× |
+
+At 522 in half the ordinary 250 ms warmup probe measured 428.71 →
+419.51 µs against the 143.6 µs HBM estimate. In default the same
+probe gave 336.89 → 335.35 µs against 107.8 µs.
+
+Binary check against e29aded4 found differences in 41 of 1,282
+named device text sections. All 41 were flash90K with zero stack
+and local memory. At 540 in half, only three destination register
+numbers changed. Factoring out the common scaleQ also changed
+scheduling on the 705–768 resident K/V kernels. Eleven additional
+varied, biased half probes at 705–783 matched byte for byte and
+measured 0.999–1.005×.
+
+Warm AF3 forward medians in ms on one 5CAJ-based complex with MSA.
+Use the same inputs as above, 11 passes and 200 steps × five
+samples. Three ABBA blocks through 522, one per longer length.
+Old is e29aded4. Speedups use default 28175e1d in both columns.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 871.70 → 870.80 | 1.575× | 1003.90 → 1002.60 | 1.368× |
+| 390 | 2588.4 | 1610.85 → 1610.85 | 1.607× | 1840.95 → 1835.65 | 1.410× |
+| 522 | 4217.0 | 2572.05 → 2571.80 | 1.640× | 2929.85 → 2923.15 | 1.443× |
+| 783 | 9491.3 | 5805.60 → 5809.10 | 1.634× | 6692.90 → 6657.20 | 1.426× |
+| 1305 | 28802.1 | 18573.30 → 18580.75 | 1.550× | 20433.40 → 20418.00 | 1.411× |
+
+Geometric means across all lengths are 1.60069× and 1.41114×.
+At the three affected lengths the 16-bit trunk improved in all
+nine blocks and the full forward in seven, with gains of 0.44%
+and 0.22% respectively. The 0.04% default forward change is too
+small to separate from noise. The 783 half control saved 32.15 ms
+in diffusion alone, unrelated to the grid change.
+
+Other models used two measured ABBA blocks. Chai-1 uses 11 recycles,
+second order and the internal fold timer excluding ESM-2.
+
+| Model | Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| openbind0 | 390 | 2604.7 | 1629.05 → 1629.50 | 1.598× | 1846.65 → 1843.85 | 1.413× |
+| boltz2 | 390 | 4183.7 | 2378.75 → 2378.10 | 1.759× | 2922.75 → 2913.50 | 1.436× |
+| chai1 | 522 | 12732.5 | 4684.25 → 4688.95 | 2.715× | 6353.75 → 6353.50 | 2.004× |
+
+The half trace shows 1,184 affected launches for AF3 at each
+short length and OpenBind-0 at 390, 1,576 for Boltz-2 at 390.
+Chai-1 uses 64-wide heads. All 480,257 launches with FP8 disabled
+resolved with no narrow math. All 3,344 PDB, JSON and CSV
+comparisons to e29aded4 matched byte for byte within each mode.
+AF3, EF2 and AF2 gates passed using local CCD records for bonds.

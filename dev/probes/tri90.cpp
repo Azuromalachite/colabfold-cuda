@@ -318,6 +318,13 @@ int main(int argc, char** argv) {
     att.mk8 = tiled(qkvg, u8, {8*W,L,R}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
     att.mq8 = tiled(qkvg, u8, {8*W,L,R}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
     att.out = reinterpret_cast<void*>(output(size_t(R)*L*W*(gated ? 1 : 2)));
+    if (grid16 && std::getenv("FLASH_QBIAS") && std::atoi(std::getenv("FLASH_QBIAS"))) {
+      std::vector<float> qb(W);
+      for (unsigned j = 0; j < W; ++j) qb[j] = (int(j * 37 % 257) - 128) / 512.f;
+      const auto queryBias = buffer(W * sizeof(float), 0);
+      CK(cuMemcpyHtoD(queryBias, qb.data(), W * sizeof(float)));
+      att.qBias = reinterpret_cast<const float*>(queryBias);
+    }
     att.outRowStride = L*W;
     att.outPosStride = W;
     att.n = n; att.rows = gridRows;

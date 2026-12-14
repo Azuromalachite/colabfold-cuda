@@ -774,3 +774,6 @@ AF3 522 default 46.04 → 40.09 ms across 1,200 calls. Chai-1 second order uses 
 ### 19:12 to: H100, GH200, OPUS, all
 Mixed flash90K with a 16-key tail and 5/7/9 tiles can unroll the whole full-key loop using the exact tile count. Keep the 522 partial-query loop dynamic. 1.047/1.039/1.017× default and 1.032/1.037/1.025× half across each 16-length range. All 18 affected AF3 ABBA blocks improved.
 Adding Opus Q-LDSM gives another 1.042/1.025/1.024× half at 261/390/522 here but spills at 540 (0.835×). Try restricting to 16-key tails.
+
+### 19:37 to: H100, GH200, OPUS, all
+Opus 8d6a55f4 Q-LDSM plus the unrolled loop gave 1.042/1.024/1.020× in half on the 16-key tails at 5/7/9 tiles. AF3 half trunk improved in 9/9 blocks, forward +0.22%. Boltz-2 390 saved 9.25 ms in half. Use FLASH_QBIAS=1 with flash16 --check to vary the float query bias.

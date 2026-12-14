@@ -177,6 +177,8 @@ done
 ```
 
 Set FLASH_VARY=1 to vary Q/K/V on these ungated paths.
+For `flash16`, FLASH_QBIAS=1 adds a nonuniform float query bias
+across heads and channels before scaling.
 FLASH_STRESS=1 supplies rising bias to force repeated softmax
 rescaling. Set it to 0 for ordinary inputs. The separate
 `flash8-gated` probe requires 1–16 live keys in the final tile.
@@ -189,6 +191,7 @@ FLASH_VARY=1 python3 dev/probes/tri90.py flash8-full --short-grid --against 0a86
 FLASH_VARY=1 python3 dev/probes/tri90.py flash8 --against HEAD --lengths 522 --check
 FLASH_VARY=1 python3 dev/probes/tri90.py flash8-full --against 0a86c842 --lengths 529 576 600 812 --check
 FLASH_VARY=1 python3 dev/probes/tri90.py flash16 --against 0a86c842 --lengths 261 280 390 424 522 576 --check
+FLASH_VARY=1 FLASH_QBIAS=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash16 --against e29aded4 --lengths 261 390 522 540 --check
 ```
 
 ## FP8 triangle row alignment
