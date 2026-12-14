@@ -2877,12 +2877,22 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   // a bf16 pair (PAIR16) is read here only for the pair logits; everything else is the f32 single
   const bool pair16 = PAIR16;
   struct F32Scope { bool was; F32Scope() : was(PAIR16) { PAIR16 = false; } ~F32Scope() { PAIR16 = was; } } f32Scope;
+  const bool deadAtt = isDeadSingleAttention(B);
+  const bool deadTr = isDeadTransition(B + ".singleTransition");
+  if (deadAtt && deadTr) return nullptr;
+  if (deadAtt) {
+    if (phase == 1) return nullptr;
+    if (M.flag("trunk.dialect.singleTransitionF32")) { transition<float>(single, n, Cs, 4, B + ".singleTransition"); return nullptr; }
+    transition<T>(single, n, Cs, 4, B + ".singleTransition", nullptr);
+    return nullptr;
+  }
   // chai-1's parallel block: the gate is sigmoid(g + 1) (its gating linear's bias, a constant) and the
   // transition reads the block's INPUT single, s = s0 + attention(s0) + transition(s0)
   const bool parallel = M.flag("trunk.dialect.parallelPairformer");
   const float gateBias = parallel ? 1.f : 0.f;
-  T* trn = parallel ? scratch<T>("st.trn", (size_t)n * Cs) : nullptr;
+  T* trn = (parallel && !deadTr) ? scratch<T>("st.trn", (size_t)n * Cs) : nullptr;
   auto singleTransition = [&]() {
+    if (deadTr) return;
     // (Mol-1's single outgrows f16 - 3e5 on 6MRR - and its transition's f16 widening overflows: dialect.js)
     if (!trn && M.flag("trunk.dialect.singleTransitionF32")) { transition<float>(single, n, Cs, 4, B + ".singleTransition"); return; }
     transition<T>(single, n, Cs, 4, B + ".singleTransition", trn);
@@ -2905,7 +2915,7 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
     T* qkvg = scratch<T>("st.qkvg", (size_t)n * 4 * Wd);
     mg::Shared* oS = sharded ? &mg::shared("sh.st.o", (size_t)n * Wd * sizeof(T)) : nullptr;
     T* o = sharded ? (T*)oS->local : scratch<T>("st.o", (size_t)n * Wd);
-    if (parallel)
+    if (trn)
       layerNormDual2<float, T>(single, nrm, trn, n, Cs, A + ".layerNormScale", A + ".layerNormOffset",
                                B + ".singleTransition.inputLayerNormScale", B + ".singleTransition.inputLayerNormOffset");
     else
@@ -3012,7 +3022,7 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   T* qkvg = scratch<T>("st.qkvg", (size_t)ldn * 4 * Wd);
   const bool vecQ = std::is_same_v<T, half> && (Wd & 7) == 0;
   if (ldn != n && !vecQ) CK(cudaMemsetAsync(qkvg + (size_t)n * 4 * Wd, 0, (size_t)(ldn - n) * 4 * Wd * sizeof(T), STREAM));
-  if (parallel)
+  if (trn)
     layerNormDual2<float, T>(single, nrm, trn, n, Cs, A + ".layerNormScale", A + ".layerNormOffset",
                              B + ".singleTransition.inputLayerNormScale", B + ".singleTransition.inputLayerNormOffset");
   else
@@ -3081,6 +3091,7 @@ inline void singleTrackJoin() {
 template <class T>
 void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n, int C, int Cs,
                          const std::string& B, const float* extraBias) {
+  if (isDeadSingleAttention(B) && isDeadTransition(B + ".singleTransition")) return;
   // (on a Hopper card only inside a CAPTURED pass: a kernel launched eagerly on the second stream - any kernel, one is enough -
   // makes every later graph-replayed diffusion step of the fold 83 us longer there (AlphaFold 3 at 256 tokens: 198 -> 214.5 ms),
   // while the same launches recorded into a graph do not. The eager pass makes the stream and its handle and runs unforked)

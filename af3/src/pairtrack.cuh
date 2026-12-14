@@ -1185,6 +1185,7 @@ inline void triangle256(float* pair, const float* mask, int n, int np8, const st
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
               bool divideByLength) {
+  if (isDeadTriangle(pre)) return;
   if (MASK_ALL_ONES) mask = nullptr;     // every token real: the mask multiplies by one - skipped, in both paths
   size_t pairs = (size_t)n * n;
   // the hidden width H: the projection's 2H columns over two - C in every model but one, Protenix v1's (Helico's) template
@@ -1501,6 +1502,7 @@ template <class T>
 // decided against that, so a pass with few rows cannot take room a later pass with more needs elsewhere; NEVER_WHOLE
 // for a call site that always takes its rows in chunks
 void transition(float* x, size_t rows, int C, int factor, const std::string& pre, T* xnGiven = nullptr, size_t rowsMost = 0) {
+  if (isDeadTransition(pre)) return;
   const bool neverWhole = rowsMost == NEVER_WHOLE;
   if (neverWhole) rowsMost = rows;
   // the width is the weight's (OpenDDE's refiner is factor 2 where its trunk is 4)
@@ -2037,6 +2039,7 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
                    const std::string& pre, bool tr, bool swapBias) {
+  if (isDeadGridAttention(pre)) return;
   size_t pairs = (size_t)n * n; int Wd = heads * D;
   if constexpr (std::is_same_v<T, half>) {
     // three fused kernels (fusedtriangle.cuh): LN + the bias projection (head-major), then per
@@ -2552,7 +2555,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     gout90::FUSE_GIN.want = false;
     if constexpr (std::is_same_v<T, half>) {
       const std::string trP = pre + ".pairTransition";
-      if (!mg::splitting(pair) && PAIR16 && C == 128 && !RESIDUAL_INTO && hasW(trP + ".transition1") &&
+      if (!isDeadGridAttention(pre + ".pairAttention2") && !isDeadTransition(trP) &&
+          !mg::splitting(pair) && PAIR16 && C == 128 && !RESIDUAL_INTO && hasW(trP + ".transition1") &&
           lenW(trP + ".transition1") == (size_t)2 * 128 * 512) {
         gout90::FUSE_TRANS = { true, false, false, 0, W(trP + ".inputLayerNormScale"), W(trP + ".inputLayerNormOffset"),
                                nullptr, nullptr, Wh(trP + ".transition1"), Wh(trP + ".transition2") };
