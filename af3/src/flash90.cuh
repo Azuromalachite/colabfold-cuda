@@ -240,12 +240,17 @@ struct RBLay {
   // Paired queries use two K/V rows and two bias planes. A singleton
   // uses four rows but only one plane. Put the bias immediately after
   // the live rows and keep the ones above V for the joined P[V|1] MMA.
-  static constexpr int MIXED_RING = NST * 2 * KV_ROW + BT * BIAS_B + (BT == 10 && !K8 ? 8192 : 0);
+  static constexpr int PAIRED_BYTES = NST * 2 * KV_ROW + BT * BIAS_B;
+  static constexpr int SINGLE_BYTES = NST * 4 * KV_ROW + BT / 2 * BIAS_B;
+  static constexpr int MIXED_RING = PAIRED_BYTES > SINGLE_BYTES ? PAIRED_BYTES : SINGLE_BYTES;
   static_assert(!MIXED || NST * 4 * KV_ROW + BT / 2 * BIAS_B <= MIXED_RING);
   static constexpr int O_ONES = MIXED ? MIXED_RING : NST * STG + (KEEP_KV ? BT * KV_ROW : 0);
   static constexpr int O_QGS = O_ONES + 2048;
   static constexpr int O_YS = O_QGS + QSLOTS * QGB;
-  static constexpr int O_BIASR = O_YS + R * BQ * D * (LONG_BIAS && !K8 ? 1 : 2);
+  static constexpr bool REG_OUT = MIXED && D == 32 && !GATED && (K8 || NO_GATE) && BT <= 18 &&
+                                  !(K8 && BT == 18 && NST == 3);
+  static constexpr int Y_BYTES = REG_OUT ? 0 : R * BQ * D * (LONG_BIAS && !K8 ? 1 : 2);
+  static constexpr int O_BIASR = O_YS + Y_BYTES;
   static constexpr int BIASR_T = TQ * BT;
   static constexpr int O_BARS = RB && !MIXED ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
   static constexpr int BYTES = O_BARS + (2 * NST + 2 * QSLOTS + 2) * 8;
@@ -517,7 +522,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   // would also tax the eight full query tiles.
   auto consume = [&](auto shortTag) {
     constexpr bool shortQuery = decltype(shortTag)::value;
-    OT* Ys = reinterpret_cast<OT*>(smem + L::O_YS) + (size_t)(wg * 4 + warp) * (LONG_BIAS && !K8 ? 8 : 16) * D;
+    OT* Ys = L::REG_OUT ? nullptr : reinterpret_cast<OT*>(smem + L::O_YS) + (size_t)(wg * 4 + warp) * (LONG_BIAS && !K8 ? 8 : 16) * D;
     uint32_t u = 0, k = 0, bPhase = 0;
     int curCmb = -1;
     bool biasIn = false;
@@ -806,7 +811,32 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       // o / l under the gate, staged in the warp's slice and stored as whole 16-byte pieces
       const float inv0 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[0];
       const float inv1 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[2];
-      if constexpr (LONG_BIAS && !K8) {
+      if constexpr (L::REG_OUT) {
+        // One exchange per 16 channels. Adjacent lanes split two
+        // eight-channel fragments and each writes four contiguous
+        // halves. This frees 16 KiB for the K/V ring without a full
+        // four-lane transpose. Padded lanes still join the shuffle.
+        static_assert(std::is_same_v<OT, half>);
+#pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          const float inv = side ? inv1 : inv0;
+          const int i = q0 + warp * 16 + side * 8 + g;
+          uint32_t r[4];
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const int pos = 4 * j + 2 * side;
+            r[j] = pack2(o[pos] * inv, o[pos + 1] * inv);
+          }
+          const size_t dst = (size_t)(row0 + wr) * p.outRowStride + (size_t)i * p.outPosStride + h * D;
+#pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            const bool odd = tig & 1;
+            const uint32_t other = __shfl_xor_sync(~0u, odd ? r[2 * j] : r[2 * j + 1], 1);
+            const uint2 pair = odd ? make_uint2(other, r[2 * j + 1]) : make_uint2(r[2 * j], other);
+            if (live && i < n) *reinterpret_cast<uint2*>(reinterpret_cast<half*>(p.out) + dst + j * 16 + (tig & 1) * 8 + (tig & 2) * 2) = pair;
+          }
+        }
+      } else if constexpr (LONG_BIAS && !K8) {
         // Stage eight rows per warp at a time. The saved 8 KiB holds
         // the thirteenth bias tile while all three K/V stages stay live.
 #pragma unroll
@@ -824,59 +854,59 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
                 *reinterpret_cast<const uint4*>(Ys + g * D + tig * 8);
           __syncwarp();
         }
-        continue;
-      }
+      } else {
 #pragma unroll
-      for (int et = 0; et < D / 8; ++et) {
-        const int e = et * 8 + tig * 2;
-        auto cv = [](float x, float y) {
-          if constexpr (std::is_same_v<OT, uint8_t>) {
-            uint16_t r;
-            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(y), "f"(x));
-            return r;
-          } else if constexpr (std::is_same_v<OT, half>) return __floats2half2_rn(x, y);
-          else return __floats2bfloat162_rn(x, y);
-        };
-        using OT2 = decltype(cv(0.f, 0.f));
-        if constexpr ((K8 && !GATED) || NO_GATE) {
-          *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0, o[4 * et + 1] * inv0);
-          *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1, o[4 * et + 3] * inv1);
-        } else if constexpr (GATED && K8 && Q8) {
-          auto e4toF2 = [](uint32_t u16) -> float2 {
-            uint32_t h2;
-            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
-            return __half22float2(asH2(h2));
+        for (int et = 0; et < D / 8; ++et) {
+          const int e = et * 8 + tig * 2;
+          auto cv = [](float x, float y) {
+            if constexpr (std::is_same_v<OT, uint8_t>) {
+              uint16_t r;
+              asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(y), "f"(x));
+              return r;
+            } else if constexpr (std::is_same_v<OT, half>) return __floats2half2_rn(x, y);
+            else return __floats2bfloat162_rn(x, y);
           };
-          auto sg16 = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * v)); return fmaf(0.5f, th, 0.5f); };
-          const float2 a = e4toF2(ga[et]), b = e4toF2(gb[et]);
-          *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0 * sg16(a.x), o[4 * et + 1] * inv0 * sg16(a.y));
-          *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1 * sg16(b.x), o[4 * et + 3] * inv1 * sg16(b.y));
-        } else {
-          // (the gate's sigmoid one special-function operation, (1 + tanh(g / 2)) / 2, where 1 / (1 + e^-g) is two: the softmax's
-          // exponentials have that unit to themselves otherwise, and a 64-key tile's worth of them is what a block's gates cost)
-          auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
-          if (!GATED && p.noGate) {
+          using OT2 = decltype(cv(0.f, 0.f));
+          if constexpr ((K8 && !GATED) || NO_GATE) {
             *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0, o[4 * et + 1] * inv0);
             *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1, o[4 * et + 3] * inv1);
+          } else if constexpr (GATED && K8 && Q8) {
+            auto e4toF2 = [](uint32_t u16) -> float2 {
+              uint32_t h2;
+              asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
+              return __half22float2(asH2(h2));
+            };
+            auto sg16 = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * v)); return fmaf(0.5f, th, 0.5f); };
+            const float2 a = e4toF2(ga[et]), b = e4toF2(gb[et]);
+            *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0 * sg16(a.x), o[4 * et + 1] * inv0 * sg16(a.y));
+            *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1 * sg16(b.x), o[4 * et + 3] * inv1 * sg16(b.y));
           } else {
-            const float2 a = __half22float2(asH2(ga[et])), b = __half22float2(asH2(gb[et]));
-            *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0 * sg(a.x), o[4 * et + 1] * inv0 * sg(a.y));
-            *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1 * sg(b.x), o[4 * et + 3] * inv1 * sg(b.y));
+            // (the gate's sigmoid one special-function operation, (1 + tanh(g / 2)) / 2, where 1 / (1 + e^-g) is two: the softmax's
+            // exponentials have that unit to themselves otherwise, and a 64-key tile's worth of them is what a block's gates cost)
+            auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
+            if (!GATED && p.noGate) {
+              *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0, o[4 * et + 1] * inv0);
+              *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1, o[4 * et + 3] * inv1);
+            } else {
+              const float2 a = __half22float2(asH2(ga[et])), b = __half22float2(asH2(gb[et]));
+              *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0 * sg(a.x), o[4 * et + 1] * inv0 * sg(a.y));
+              *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1 * sg(b.x), o[4 * et + 3] * inv1 * sg(b.y));
+            }
           }
         }
-      }
-      __syncwarp();
-      constexpr int ELEMS16 = 16 / (int)sizeof(OT);
-      constexpr int PIECES = D / ELEMS16;
-      constexpr int ITERS = (16 * PIECES) / 32;
+        __syncwarp();
+        constexpr int ELEMS16 = 16 / (int)sizeof(OT);
+        constexpr int PIECES = D / ELEMS16;
+        constexpr int ITERS = (16 * PIECES) / 32;
 #pragma unroll
-      for (int kk = 0; kk < ITERS; ++kk) {        // (a row is PIECES pieces of 16 bytes)
-        const int uu = kk * 32 + lane, r = uu / PIECES, c = (uu % PIECES) * ELEMS16, i = q0 + warp * 16 + r;
-        if (live && i < n)
-          *reinterpret_cast<uint4*>(reinterpret_cast<OT*>(p.out) + (size_t)(row0 + wr) * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
-              *reinterpret_cast<const uint4*>(Ys + r * D + c);
+        for (int kk = 0; kk < ITERS; ++kk) {        // (a row is PIECES pieces of 16 bytes)
+          const int uu = kk * 32 + lane, r = uu / PIECES, c = (uu % PIECES) * ELEMS16, i = q0 + warp * 16 + r;
+          if (live && i < n)
+            *reinterpret_cast<uint4*>(reinterpret_cast<OT*>(p.out) + (size_t)(row0 + wr) * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
+                *reinterpret_cast<const uint4*>(Ys + r * D + c);
+        }
+        __syncwarp();
       }
-      __syncwarp();
     }
   };
   if constexpr (MIXED && SHORT_K && BT == 18 && (K8 || TAIL_K > 16)) {
@@ -896,10 +926,13 @@ constexpr int mixedCapacity(int tiles, int last) {
 }
 
 constexpr int mixedStages(bool e8, int capacity, int last) {
-  // Eleven tiles leave room for two stages. At capacity nine the
-  // extra stage helps the smallest and largest tails.
+  // The register output path frees the fourth stage at nine
+  // tiles in half precision. Eleven tiles retain shared output.
   if (capacity == 11) return 2;
-  return capacity == 9 && e8 && (last == 16 || last == BK) ? 4 : 3;
+  // The nine-tile E4M3 48-key tail retains its shared output
+  // and three-stage layout. The register path lost at 558.
+  if (e8 && ((capacity == 7 && last == 16) || (capacity == 9 && last == 48))) return 3;
+  return 4;
 }
 
 // where it runs: a compute capability 9.0 card in a build that holds the kernels, and a grid big enough to fill the persistent

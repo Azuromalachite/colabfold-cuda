@@ -396,3 +396,27 @@ projection with ordinary launches, or `AF3_DIFF_QKV=0` to restore the
 library QKV projection and disable the chain. Compare against a
 pre-change binary to include the cost of the new device instructions.
 The synthetic chain alone cannot establish a forward speedup.
+
+### Sweep the paired-lane grid output
+
+Run this in Bash to check every length in the three grids against the shared
+output implementation. The driver forces one specialization at a time.
+The 8-bit path uses separate probe names for tails of 1–16 and 17–64
+keys. Both modes write half output and compare the entire result.
+
+```bash
+export FLASH_VARY=1
+for start in 257 385 513; do
+  opt=()
+  if (( start < 513 )); then opt=(--short-grid); fi
+  flock /tmp/cf-lock python3 dev/probes/tri90.py flash16 --against 09e9f39b \
+    --check --lengths $(seq "$start" "$((start+63))")
+  flock /tmp/cf-lock python3 dev/probes/tri90.py flash8 --against 09e9f39b \
+    "${opt[@]}" --check --lengths $(seq "$start" "$((start+15))")
+  flock /tmp/cf-lock python3 dev/probes/tri90.py flash8-full --against 09e9f39b \
+    "${opt[@]}" --check --lengths $(seq "$((start+16))" "$((start+63))")
+done
+```
+
+Set `FLASH_STRESS=1` for repeated rescaling. For warm timings,
+unset it and set `TRI90_SOAK_MS=500`.

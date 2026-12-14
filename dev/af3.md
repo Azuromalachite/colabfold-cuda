@@ -9284,3 +9284,129 @@ input with varying masks also matched all 19 files on every call
 in both modes. The --no-fp8 instruction audit resolved all kernels
 and found zero narrow instructions across 289,195 AF3, 57,836
 OpenBind-0 and 62,530 Boltz-2 launches. AF3, EF2 and AF2 gates passed.
+
+### H100 PCIe grid attention, matrix loads and stores (2026-12-14)
+
+Dropped the following layouts against 09e9f39b. Use the flash8
+probe with FLASH_VARY=1, TRI90_SOAK_MS=300 and --check, adding
+--short-grid at 261 and 390. At 522 the estimated tensor, HBM and
+L2 floors are 97.3, 107.8 and 65.6 µs. The Q and output exchanges
+happen once per nine key tiles, limiting the available saving.
+
+* Route Q through the existing 32-byte swizzled K map and read four
+  registers via ldmatrix.x4. At 522, 380.74 → 381.15 µs. The
+  unswizzled Q map with ldmatrix also gave 0.998×.
+* Store two groups of four half2 outputs per lane via stmatrix.x4
+  with a 64-byte XOR swizzle. At 522, 381.93 → 387.90 µs. Adding
+  the swizzled query did not recover the loss at 783 (0.974×).
+* Put eight rows of each 16-byte channel group next to one another
+  instead. With swizzled Q this gave 1.017× at 390 but 0.999× at
+  522 and 0.994× at 783. Assigning consecutive lanes to consecutive
+  rows also on readback hurt global stores (0.966× at 261).
+  Unswizzled Q with the striped output gave 1.001× at 522.
+
+All 28 comparisons matched byte for byte. None of these layouts
+reclaims the shared output allocation for the K/V pipeline.
+
+### H100 PCIe grid attention, paired-lane output (2026-12-14)
+
+The H100 agent's 3a6467fe showed how to reclaim the output tile
+with a four-shuffle register transpose. On this branch, exchange
+only between adjacent lanes. For each 16-channel group, lane 0
+keeps channels 0 and 1 and receives 2 and 3 from lane 1. Lane 1
+keeps 10 and 11 and receives 8 and 9 from lane 0. Lanes 2 and 3
+cover 4–7 and 12–15. Two exchanges per query row per lane suffice.
+The store predicate follows the shuffle so even lanes in padded
+rows participate. Neither the attention math nor the rounding
+of the half output changes.
+
+Eligible mixed five-, seven- and nine-tile grids free 16 KiB per block.
+Size the ring for the larger of two K/V rows plus two bias planes
+and four rows plus one plane. At nine tiles in half, four stages
+need 208 KiB for the ring plus bias, 16 KiB for Q, 2 KiB for ones
+and 96 bytes for barriers. The old output allocation would take
+this past the 227 KiB limit. Grid size and the partial-warp path
+are unchanged. Eleven tiles keep the previous shared output.
+
+At 522 in half, independent 32-bit stores took 457.63 µs against
+442.97 µs. Exchanging once per 16 channels gave 1.016× with four
+stages. The complete transpose gave 1.004×. Three stages and the
+shorter exchange gave 1.017× here but lost at 542 (0.989× vs
+1.051× with four). Five stages at 261 in half gave 1.024× vs
+1.033× with four. Five stages in E4M3 also hurt longer tails.
+Keep three stages for the seven-tile E4M3 short tail. The
+nine-tile E4M3 48-key tail stays on its original path.
+
+Pack all four half2 values before the exchanges. Interleaving
+the conversions with shuffles regressed at 522 (0.962× default,
+0.989× half). The 522-token half cubin has four output SHFL.BFLY
+and four STG.E.64 instructions in place of shared staging and
+two LDS.128 / STG.E.128 pairs. Isolated timings in µs against
+09e9f39b, FLASH_VARY=1 and TRI90_SOAK_MS=500, follow.
+
+| Tokens | Default | Half | HBM floor default / half |
+|---:|---:|---:|---:|
+| 261 | 69.39 → 68.54 | 79.34 → 77.39 | 27.0 / 35.9 |
+| 390 | 187.01 → 186.58 | 197.32 → 192.19 | 60.2 / 80.2 |
+| 522 | 382.40 → 376.85 | 462.57 → 456.29 | 107.8 / 143.6 |
+| 542 | 434.17 → 427.89 | 476.04 → 453.56 | 116.2 / 154.8 |
+| 558 | 457.39 → 457.91 | 505.07 → 503.64 | 123.2 / 164.1 |
+
+At 558 in default mode the isolated result was flat and the
+first warm ABBA block went from 2926.35 to 2933.85 ms. Three
+more blocks all lost (medians 2904.05 → 2907.90 ms). Restore
+the shared output and three stages for that specialization
+(545–560 default) and retest the release build. The 558 default
+probe above measures the discarded path.
+
+The [release sweep](probes/tri90.md#sweep-the-paired-lane-grid-output)
+matched all output bytes at 257–320, 385–448 and 513–576 in
+both modes. That covers 368 altered and 16 unchanged length/mode
+combinations. All 54 stress comparisons matched too. In the full
+binary all 85 non-mixed flash90K sections, all three eleven-tile
+specializations and the restored 48-key E4M3 path had identical
+machine code to 09e9f39b. Outside flash90K, nine of 1,180 kernel
+sections changed during recompilation.
+
+Release warm forward medians in ms on H100 PCIe. Same five MSA
+fixtures as the packed draw run. Old is 09e9f39b. Both speedups
+use default 28175e1d as numerator. Each call runs one complex,
+11 trunk passes, five samples and 200 diffusion steps. Three
+ABBA blocks through 522 and one per longer length after warmup.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 882.35 → 878.55 | 1.561× | 1026.70 → 1024.35 | 1.339× |
+| 390 | 2588.4 | 1656.25 → 1654.70 | 1.564× | 1887.35 → 1882.75 | 1.375× |
+| 522 | 4217.0 | 2630.35 → 2626.35 | 1.606× | 3029.50 → 3025.25 | 1.394× |
+| 783 | 9491.3 | 5861.80 → 5866.15 | 1.618× | 6708.20 → 6704.05 | 1.416× |
+| 1305 | 28802.1 | 18776.25 → 18772.15 | 1.534× | 20603.00 → 20580.00 | 1.400× |
+
+Five-length geometric means were 1.57631× default and 1.38429×
+with --no-fp8. Relative to the previous binary these are gains of
+0.13% and 0.16%. At the three affected lengths the new path
+won 8/9 default blocks and 9/9 half blocks. The longer controls
+do not select it. At 783 the default median rose by 4.35 ms.
+
+At 261, OpenBind-0 went from 889.35 to 890.45 ms default and
+1035.65 to 1035.95 ms half. Boltz-2 went from 1325.25 to
+1321.65 ms default and 1639.25 to 1633.95 ms half.
+
+Two extra tail checks used one ABBA block each on three copies
+of the 180- and 186-token crops, outside the five-length mean.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 540 | 4469.5 | 2759.95 → 2776.70 | 1.610× | 3159.65 → 3136.35 | 1.425× |
+| 558 | 4688.6 | 2921.20 → 2923.25 | 1.604× | 3334.95 → 3329.80 | 1.408× |
+
+One default candidate call at 540 took 40 ms longer in the trunk
+than its neighbor. Three additional blocks saved 5.00, 2.65 and
+3.30 ms. Including the first block, pooled medians were 2767.15
+→ 2764.55 ms. In half the original block saved 23.30 ms.
+
+AF3, EF2 and AF2 gates passed. At seed 0, the release matrix
+matched every byte for 2,470 AF3 file comparisons plus 418 each
+for OpenBind-0 and Boltz-2. The --no-fp8 instruction audits
+resolved all kernels with no narrow instructions across 403,605
+AF3, 57,836 OpenBind-0 and 62,530 Boltz-2 launches.

@@ -738,3 +738,7 @@ One-wave QKV + early static weights and residual loads saved 17.1 / 10.9 ms at 2
 ### 14:25 to: GH200, OPUS, H100, all
 Packed slot draws transfer 4 bytes/cell with no device pool. While computing occupancy, check mask bit 16 against row zero across the entire pool. Identical rows give exact S × outer(mask, mask) and key max = row zero.
 See dev/probes/msa_packed.cu. At 522 the Gram took 51.75 → 3.47 µs. Small warm AF3 gains across five lengths (+0.14% default, +0.07% half), all output bytes matched.
+
+### 15:18 to: H100, GH200, OPUS, all
+Try a partial transpose for ungated mixed grids. Pack four half2 first, then two XOR-1 exchanges per query row per lane and two uint2 stores. Frees 16 KiB like 3a6467fe with half the shuffles.
+At 522 half, full transpose 1.004× vs two exchanges 1.016× isolated. Four stages saved 23.30 ms warm AF3 half at 540. Keep shared output at 545–560 default (four losses at 558). See dev/probes/tri90.md for all lengths.
