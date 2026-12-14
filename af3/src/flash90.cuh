@@ -536,14 +536,56 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
     uint32_t u = 0, k = 0, bPhase = 0;
     int curCmb = -1;
     bool biasIn = false;
+
+    // Mask each resident bias plane once after TMA completes. The
+    // four consumer groups cover 32 rows x 16 keys twice per plane.
+    // The producer group never joins this barrier.
+    auto maskBias = [&] {
+      const int valid = n - (tiles - 1) * BK;
+      const int r = tid / 16;
+      // At 833-896 tokens the full-width variant also covers 33-48
+      // live keys. Other dispatches round up to a multiple of 16.
+      constexpr int span = LONG_BIAS && K8 && TAIL_K == BK ? 32 : 16;
+#pragma unroll
+      for (int j = 0; j < span; j += 16) {
+        const int c = TAIL_K - span + j + (tid & 15);
+        const int off = biasOffset + (tiles - 1) * BIAS_B + r * 128 + ((c * 2) ^ ((r & 7) << 4));
+        if (c >= valid) {
+          // Rows r and r+32 have identical 128-byte swizzle phases.
+          *reinterpret_cast<uint16_t*>(smem + off) = 0xfc00;
+          *reinterpret_cast<uint16_t*>(smem + off + BIAS_B / 2) = 0xfc00;
+          if (paired) {
+            *reinterpret_cast<uint16_t*>(smem + off + tiles * BIAS_B) = 0xfc00;
+            *reinterpret_cast<uint16_t*>(smem + off + tiles * BIAS_B + BIAS_B / 2) = 0xfc00;
+          }
+        }
+      }
+      asm volatile("bar.sync 1, 512;" ::: "memory");
+    };
+    // Hoist the initial wait out of the item loop on short-key
+    // E4M3 grids and nine-tile half grids. All 112 mixed blocks
+    // have work. Smaller half grids ran better with the first-item wait.
+    constexpr bool earlyMask = MIXED && SHORT_K && (K8 || BT == 18);
+    if constexpr (earlyMask) {
+      barWait(bBar, 0);
+      maskBias();
+    }
     for (;; ++k) {
       const int wr = paired ? wg % 2 : wg % RR, wq = paired ? wg / 2 : wg / RR;                              // this warpgroup's row and query tile of the item
       int qt, row0, h, cmb;
       if (!itemAt(k, qt, row0, h, cmb)) break;
       if constexpr (RB && SPLIT_TAIL) {
-        if (cmb != curCmb) { barWait(bBar, bPhase & 1u); curCmb = cmb; ++bPhase; }
-      } else if constexpr (RB) {
-        if (!biasIn) { barWait(bBar, 0); biasIn = true; }
+        if (cmb != curCmb) {
+          barWait(bBar, bPhase & 1u);
+          if constexpr (LONG_BIAS) maskBias();
+          curCmb = cmb; ++bPhase;
+        }
+      } else if constexpr (RB && !earlyMask) {
+        if (!biasIn) {
+          barWait(bBar, 0);
+          if constexpr (MIXED) maskBias();
+          biasIn = true;
+        }
       }
       const int q0 = (qt * TQ + wq) * BQ;
       const bool live = row0 + wr < p.rows;
@@ -668,7 +710,7 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
             ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
             S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
           }
-          if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
+          if (!MIXED && !LONG_BIAS && (N < BK || (!SHORT_K && t == tiles - 1))) {
 #pragma unroll
             for (int nb = 0; nb < N / 8; ++nb) {
               const int jg = t * BK + nb * 8 + tig * 2;

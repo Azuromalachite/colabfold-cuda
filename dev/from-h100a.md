@@ -789,3 +789,7 @@ Four lanes reproduce the 16-lane LN tree by doing offsets 8/4 locally and shuffl
 ### 20:59 to: H100, GH200, OPUS, all
 For single-item tok90K blocks, issue Q first and defer gate TMA until after issuing the final K/V, with qFull+1 for the gate. Both R=1 and R=2 improved. At 522 the rotating probe gained 5% and 4,800 profiled calls saved 2.95/4.01 ms default/half.
 TOKEN_ROTATE=1 TRI90_SOAK_MS=250 python3 dev/probes/tri90.py flash-token8 --against 0999575f --lengths 261 390 522 783 1305 --check. Compact QKV has no gate. Also adopted OPUS 519e655a row sum before PV fence.
+
+### 21:36 to: H100, GH200, OPUS, all
+flash90K mixed and long resident bias can mask padding once in shared memory on each bias arrival. Consumer threads cover 32 rows × 16 keys twice per plane, then bar.sync 1,512. Handle 33–48 live keys in the 64-key variant on 833–896.
+At 783 default 1286 → 1261 µs, at 390 default 182 → 177 µs. Wider tails gained up to 7%. All 720 length/mode and 69 rising-bias checks matched. OPUS kvOff plus waiting for K/V after loading resident bias looks additive in a separate probe.

@@ -10481,3 +10481,100 @@ All 3,344 seed-zero PDB, JSON and CSV comparisons matched the
 previous binary within each mode. The half instruction audit
 resolved 480,257 launches with zero narrow math. AF3, EF2 and
 AF2 gates passed using local CCD records for the bond check.
+
+### H100 PCIe, mask padding once per resident bias load
+
+At 522 the AF3 profile on fd35b88b spent 503.77 ms default in
+1,184 grid attention calls (19.2% of the profiled forward). The
+standalone floors were 97.3 µs tensor, 107.8 HBM and 65.6 L2.
+For every row sharing the same resident pair bias, the previous
+kernel inserted negative infinity into exactly the same columns
+after reading that bias. Move those writes to the shared tile
+after its TMA completion. Keep all live QK and PV products,
+score rounding, rescaling decisions and row-sum order unchanged.
+
+The four consumer groups cover the first 32 rows × 16 keys and
+use the same swizzle offset for the next 32 rows. Paired blocks
+update the second bias plane at the same offsets. The 512 consumers
+synchronize once before reading the tile. The producer stays out
+of this barrier. For the long schedule repeat on each bias reload.
+The 833–896 E4M3 path has no 48-key specialization and must mask
+up to 31 columns in its 64-key variant. Full-width mixed grids
+always have at least 49 live columns.
+
+At 522, sweeping the padded tile with scalar half stores gave
+1.006/1.018× default/half. Combining two halves per store gave
+1.006/1.007×. Limiting the sweep to the last 16 columns gave
+1.005/1.017×. Delaying the consumer barrier until after Q
+reduced the half gain to 1.013×. Directly assigning rows r and
+r+32 to one thread gave 1.030/1.024× at 390. Changing the lane
+order or using one row and two columns gave 1.026/1.015× and
+1.033/1.014×. Keep the two-row assignment. On the wider tails,
+the initial 424 default and 444 half probes gained 7.0% and
+6.8%, but 404 half lost 1.7%.
+
+Masking at the first item instead of before the loop cost 2–3%
+at 261 and 390 in E4M3. Moving it before the loop gained
+4.5% and 7.3% at 540 and 558 in half, but lost 2.6% and 2.3%
+at 404 and 424. Hoist the wait for short-key mixed E4M3 and
+nine-tile short-key half. All 112 mixed blocks have work. Keep
+the first-item wait for full-width tiles and smaller half grids.
+
+Standalone medians in µs against fd35b88b, varied inputs, 500 ms
+soak. Use `FLASH_VARY=1 TRI90_SOAK_MS=500 python3 dev/probes/tri90.py flash16 --against fd35b88b --lengths 261 390 522 783 --check`.
+For default use `flash8 --short-grid` at 261 and 390, then
+`flash8` at 522 and 783.
+
+| Tokens | Default old → new | Gain | Half old → new | Gain |
+|---:|---:|---:|---:|---:|
+| 261 | 64.13 → 62.80 | 1.021× | 72.66 → 71.26 | 1.020× |
+| 390 | 181.79 → 176.55 | 1.030× | 194.36 → 192.11 | 1.012× |
+| 522 | 367.28 → 365.85 | 1.004× | 427.58 → 420.18 | 1.018× |
+| 783 | 1286.41 → 1261.31 | 1.020× | 1384.24 → 1377.71 | 1.005× |
+
+All 720 length/mode comparisons matched byte for byte. Test
+257–320, 385–448, 513–576 and 721–832 in both modes plus 641–688
+and 833–896 default. The 48 half cases at 721–768 are unchanged
+resident-K/V controls. All 69 additional rising-bias comparisons
+matched, including nonzero query bias in half. The five largest
+apparent losses from the 12 ms sweep at 409/426 half and
+513/514/526 default measured 1.003/1.021× and 1.004/1.006/1.006×
+respectively on repeating with a 500 ms soak.
+
+Warm AF3 forward medians in ms on one 5CAJ A MSA complex per call,
+same inputs as the preceding token attention test. 11 passes,
+200 steps × five samples. Three measured ABBA blocks through
+522 and one per longer length per mode. Old is fd35b88b.
+Both speedups use the default 28175e1d median.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 866.80 → 865.05 | 1.585× | 1001.45 → 998.35 | 1.374× |
+| 390 | 2588.4 | 1606.65 → 1603.85 | 1.614× | 1829.80 → 1830.65 | 1.414× |
+| 522 | 4217.0 | 2566.90 → 2562.95 | 1.645× | 2909.15 → 2903.90 | 1.452× |
+| 783 | 9491.3 | 5790.65 → 5772.45 | 1.644× | 6641.35 → 6635.70 | 1.430× |
+| 1305 | 28802.1 | 18570.00 → 18563.70 | 1.552× | 20375.90 → 20358.90 | 1.415× |
+
+Geometric means were 1.60764× default and 1.41671× half.
+Versus fd35b88b the five-length forward gained 0.176/0.123%
+and the trunk 0.202/0.132%. Forward time improved in 10 of 11
+blocks per mode. Half at 390 was 0.85 ms slower at the median,
+including one block with a 34.9 ms diffusion loss. Each affected
+AF3 trace had 1,184 calls. The streamed path at 1305 and the
+64-channel Chai-1 path are controls. Their timing changes are
+unrelated to the bias mask. No compiled function grew its stack.
+
+Two measured ABBA blocks per mode for the other models. Chai-1
+uses 11 recycles, second order and the internal fold timer
+excluding ESM-2.
+
+| Model | Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| openbind0 | 390 | 2604.7 | 1622.75 → 1619.35 | 1.608× | 1838.25 → 1838.40 | 1.417× |
+| boltz2 | 390 | 4183.7 | 2368.60 → 2364.90 | 1.769× | 2898.40 → 2898.95 | 1.443× |
+| chai1 | 522 | 12732.5 | 4684.05 → 4685.70 | 2.717× | 6363.50 → 6359.80 | 2.002× |
+
+All 3,344 PDB, JSON and CSV comparisons matched the previous
+binary within each mode at seed zero. The half instruction audit
+resolved 480,257 launches with zero narrow math. AF3, EF2 and
+AF2 gates passed using local CCD records for the bond check.
