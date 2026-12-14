@@ -6,6 +6,7 @@
 #include "sharded.cuh"
 #include "upswiglu90.cuh"
 #include "denoisegemm90.cuh"
+#include "outproj90.cuh"
 
 constexpr float SIGMA_DATA = 16.f;
 
@@ -1719,7 +1720,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
         if (dgemm90::useFp8Out((int)grows, Wd, C))
           dgemm90::runFp8Out(o8, w8.first, att, (int)grows, outAlpha);
-        else
+        else if (NS == 5 && C == 768 && Wd == 768 && grows > 1536 && grows <= 19 * 152 &&
+                 fp8TriHopper() && (dgemm90::stageMask() & 1) && tri90::smCount() == 114) {
+          // Six channel tiles by at most 19 row tiles fit one wave.
+          if (grows <= 19 * 96) outproj90::launch<2, 96, false>(o8, w8.first, att, (int)grows, outAlpha);
+          else if (grows <= 19 * 128) outproj90::launch<2, 128, false>(o8, w8.first, att, (int)grows, outAlpha);
+          else outproj90::launch<2, 152, true>(o8, w8.first, att, (int)grows, outAlpha);
+        } else
           fp8GemmTN(C, (int)grows, Wd, outAlpha, w8.first, Wd, 0, o8, Wd, 0, att, C, 0, 1, CUDA_R_16F);
       }
     } else if (grows) {

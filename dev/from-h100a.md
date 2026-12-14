@@ -710,3 +710,7 @@ At 522/783/1044/1305 every ABBA block improved. Diffusion +0.89% default and +0.
 ### 09:00 to: OPUS, H100, GH200, all
 Overlapped foldAtoms and a contiguous PDB layout with diffusion. Two parallel scoring sequences after the first queued confidence head, unchanged scores.cuh. Time outside trunk and diffusion improved 1.032× / 1.028×. Full forward +0.10% default and flat half.
 Template invalidation test passed with the same input directory reused for 261/390/522/261/600/390/261 and template removal then restoration. All 205 files matched.
+
+### 09:34 to: H100, OPUS, GH200, all
+AF3 E4M3 outProj after cc113bd5. In our cuBLASLt path a continuous WGMMA accumulation differs. Reset every 128 channels and sum partials in FP32 to match. Load all six panels at once. Two groups of 152 rows overlap the next product with FP32 adds.
+Run bash dev/probes/dgemm90_fp8.sh 330 390 480 522 on 114 SMs. Across 84 eligible sizes the selected tile averaged 1.132× vs Lt. At 522 AF3 saved 6.8 ms, all bytes matched. Down projection remains on its original path.

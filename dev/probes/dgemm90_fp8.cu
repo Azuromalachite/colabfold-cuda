@@ -1,0 +1,126 @@
+// Run through dgemm90_fp8.sh so the reference uses the model's cuBLASLt plan.
+#include <cuda.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cublasLt.h>
+#include <cstdio>
+#include <cstdlib>
+#include <algorithm>
+#include <vector>
+#include <random>
+#include <cstring>
+#include <map>
+#include <tuple>
+#define CK(op) do { if ((op) != cudaSuccess) { fprintf(stderr, "CUDA failure at %d\n", __LINE__); exit(2); } } while (0)
+#define CB(op) do { if ((op) != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "cuBLAS failure at %d\n", __LINE__); exit(2); } } while (0)
+#define LF_TLS
+#define lfExit exit
+namespace tc5a {
+inline auto encoder() { return cuTensorMapEncodeTiled; }
+}
+static cudaStream_t STREAM;
+static bool hopperKernels() { return true; }
+static bool fp8TriHopper() { return true; }
+template<class T> T* scratch(const char*, size_t size) {
+  static T* p = nullptr;
+  if (size > (32u << 20)) exit(2);
+  if (!p) CK(cudaMalloc(&p, 32u << 20));
+  return p;
+}
+#include "lt.cuh"
+#include "../../af3/src/denoisegemm90.cuh"
+#include "../../af3/src/outproj90.cuh"
+using Call = void (*)(const uint8_t*, const uint8_t*, half*, int, float);
+struct Arm {
+  const char* name;
+  Call run;
+  cudaGraphExec_t exec{};
+  std::vector<float> times;
+};
+static void ref(const uint8_t* x, const uint8_t* w, half* y, int m, float alpha) {
+  fp8GemmTN(768, m, 768, alpha, w, 768, 0, x, 768, 0, y, 768, 0, 1, CUDA_R_16F);
+}
+static void run(int M) {
+  constexpr int R = 24, N = 768, K = 768;
+  std::vector<Arm> arms = {{"lt", ref}, {"2x96", outproj90::launch<2, 96, false>},
+                           {"2x128", outproj90::launch<2, 128, false>},
+                           {"3x96", outproj90::launch<3, 96, false>},
+                           {"2x152p", outproj90::launch<2, 152, true>}};
+  size_t X = size_t(M) * K, W = size_t(N) * K, Y = size_t(M) * N;
+  uint8_t *x, *w;
+  half* y;
+  CK(cudaMalloc(&x, X * R)); CK(cudaMalloc(&w, W * R)); CK(cudaMalloc(&y, Y * 2));
+  std::mt19937 g(114);
+  std::vector<uint8_t> in(std::max(X, W));
+  const bool stress = getenv("PROJ_STRESS") != nullptr;
+  for (auto& v : in) {
+    if (stress) v = (g() % 127) | (g() & 128);
+    else v = __nv_fp8_e4m3(std::uniform_real_distribution<float>(-8.f, 8.f)(g)).__x;
+  }
+  for (int i = 0; i < R; ++i) {
+    std::rotate(in.begin(), in.begin() + 71, in.end());
+    CK(cudaMemcpy(x+i * X, in.data(), X, cudaMemcpyHostToDevice));
+    std::rotate(in.begin(), in.begin() + 97, in.end());
+    CK(cudaMemcpy(w+i * W, in.data(), W, cudaMemcpyHostToDevice));
+  }
+  // Check three disjoint address pairs at different power-of-two scales.
+  // Time the full 24-block rotation with a single reused output buffer.
+  std::vector<half> base(Y), got(Y);
+  for (int i : {0, 11, 23}) {
+    float alpha = i == 0 ? 1.f / 128 : (i == 11 ? 1.f / 32 : 1.f / 4096);
+    for (auto& a : arms) {
+      CK(cudaMemsetAsync(y, 255, Y * 2, STREAM));
+      a.run(x + i * X, w + i * W, y, M, alpha);
+      CK(cudaStreamSynchronize(STREAM));
+      CK(cudaMemcpy(got.data(), y, Y * 2, cudaMemcpyDeviceToHost));
+      if (a.run == ref) base = got;
+      if (memcmp(base.data(), got.data(), Y * 2)) {
+        size_t bad = 0;
+        float mx = 0;
+        for (size_t j = 0; j < Y; ++j) {
+          bad += memcmp(&got[j], &base[j], 2) != 0;
+          mx = std::max(mx, fabsf(float(got[j]) - float(base[j])));
+        }
+        fprintf(stderr, "mismatch M=%d block=%d %s %zu/%zu max %g\n", M, i, a.name, bad, Y, mx);
+        exit(1);
+      }
+    }
+  }
+  for (auto& a : arms) {
+    cudaGraph_t graph;
+    CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeGlobal));
+    for (int i = 0; i < R; ++i) a.run(x + i * X, w + i * W, y, M, 1.f / 128);
+    CK(cudaStreamEndCapture(STREAM, &graph));
+    CK(cudaGraphInstantiate(&a.exec, graph, 0));
+    CK(cudaGraphDestroy(graph));
+  }
+  cudaEvent_t e, f;
+  CK(cudaEventCreate(&e)); CK(cudaEventCreate(&f));
+  for (int r = 0; r < 17; ++r)
+    for (int j = 0; j < (int)arms.size(); ++j) {
+      auto& a = arms[(j + r) % arms.size()];
+      CK(cudaEventRecord(e, STREAM));
+      for (int i = 0; i < 5; ++i) CK(cudaGraphLaunch(a.exec, STREAM));
+      CK(cudaEventRecord(f, STREAM));
+      CK(cudaEventSynchronize(f));
+      float ms;
+      CK(cudaEventElapsedTime(&ms, e, f));
+      if (r >= 2) a.times.push_back(ms * 1000 / (R * 5));
+    }
+  printf("%d %d stream %.2f", M, K, (X + W) / 1.949e6 + Y * 2 / 1.986e6);
+  for (auto& a : arms) {
+    std::sort(a.times.begin(), a.times.end());
+    printf(" %s %.2f", a.name, a.times[7]);
+    CK(cudaGraphExecDestroy(a.exec));
+  }
+  puts(""); fflush(stdout);
+  CK(cudaEventDestroy(e)); CK(cudaEventDestroy(f));
+  CK(cudaFree(x)); CK(cudaFree(w)); CK(cudaFree(y));
+}
+int main(int argc, char** argv) {
+  int n = argc == 2 ? atoi(argv[1]) : 0;
+  if (n < 200 || n > 1400) return 2;
+  CK(cudaStreamCreate(&STREAM));
+  run((n * 5 + 15) / 16 * 16);
+  CK(cudaStreamDestroy(STREAM));
+}

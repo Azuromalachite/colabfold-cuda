@@ -8555,3 +8555,104 @@ slowed at 783. OpenBind-0 at 522 in two ABBA blocks went from
 All 3382 file comparisons matched. The seven --no-fp8 traces
 resolved all 414280 launches and found no narrow instructions.
 The C++ pin and AF3, EF2 and AF2 gates passed.
+
+### H100 PCIe, six-panel E4M3 diffusion output projection
+
+The 522-token AF3 profile showed 104.76 ms over 9600 calls to
+the cuBLASLt kernel used by the output and down projections.
+The output projection reads 768 channels, writes 768 half values
+and runs 4800 times. At 2624 padded rows a single read and write
+of all operands costs 3.37 µs at 1.949/1.986 TB/s. The cuBLASLt
+probe took 7.78 µs. A 128-channel by 152-row tile fits the entire
+reduction in shared memory (215040 bytes plus 256 for barriers).
+Six channel tiles and 18 row tiles use 108 of 114 SMs.
+
+Started from H100 cc113bd5. In isolated trials on this branch,
+one producer warp, three consumer warpgroups and six stages of
+104 rows took 7.84 µs against 7.64 for cuBLASLt. A continuous
+WGMMA accumulation matched the existing small-row hand kernel
+but differed from this cuBLASLt path in 911921 of 2015232 half
+values. Keep the existing dispatch through 1536 padded rows.
+
+* Pair each weight load with its input load. At 2624 rows, three
+  groups of 96 went from 7.71 to 6.85 µs in the continuous version.
+* Restart WGMMA every 128 channels and add partials in FP32.
+  This matched cuBLASLt bytes. At 2624 rows three groups of 96
+  took 7.40 µs. With six fixed panels, remove the producer and
+  all slot recycling. This brought it to 6.87 µs.
+* With two groups of 152, issue the next product while adding
+  the previous one. At 2624 rows this took 6.60 µs vs 7.87 µs
+  for one live product. Distributing TMA launches across warps
+  cost 7.39 µs and distributing barrier setup too cost 7.74 µs.
+  Retain one issuing thread. Smaller 96 and 128 tiles use one
+  product at a time and finish earlier for shorter projections.
+
+Run the standalone comparison on every eligible padded shape.
+
+```bash
+tokens=$(python3 -c 'print(*[i//5 for i in range(1552,2881,16)])')
+bash dev/probes/dgemm90_fp8.sh $tokens
+PROJ_STRESS=1 bash dev/probes/dgemm90_fp8.sh $tokens
+```
+
+All 2016 comparisons matched. Two input distributions, 84 sizes,
+four kernels and three block/scale pairs. The stress set samples
+all finite E4M3 encodings. Each graph rotates 24 input and weight
+addresses. Median µs per call over 15 batches of 120 calls. The
+selected tile won at all 84 sizes with geometric means of 1.132×
+ordinary and 1.133× stress. Ordinary results follow.
+
+| Padded rows | Row tile | Stream | cuBLASLt | Trial | Trial / stream |
+|---:|---:|---:|---:|---:|---:|
+| 1664 | 96 | 2.25 | 6.55 | 5.56 | 2.47× |
+| 1952 | 128 | 2.58 | 7.09 | 6.27 | 2.43× |
+| 2400 | 128 | 3.10 | 6.93 | 6.40 | 2.06× |
+| 2624 | 152 | 3.37 | 7.78 | 6.66 | 1.98× |
+| 2880 | 152 | 3.66 | 7.84 | 6.74 | 1.84× |
+
+**Down projection follow-up.** With 1536 channels, recycle each
+slot once. At 2624 rows the streaming estimate is 4.70 µs.
+Pipelining two 128-row products and reloading from thread zero
+took 14.98 µs with a partial second wave. A producer warp cut
+the register budget from 239 used to 168 available, spilling
+2444 bytes each way per thread. This cost 48.52 µs. Two-way
+loop unrolling cost 59.77 µs and moving initial loads to the
+producer cost 48.27 µs. With three 96-row groups and no producer
+the two-product version spilled 652 bytes each way and took
+18.84 µs. One product took 10.79 µs vs 11.10 for cuBLASLt, still
+2.30× the streaming estimate. Two 128-row groups without the
+producer or spills did show promise at 1952 and 2400 rows
+(8.16 vs 9.26 and 9.24 vs 9.97 µs). Leave down dispatch alone
+for this output-only comparison.
+
+**Warm forward.** One cropped or repeated 5CAJ-A complex with
+MSAs, 11 passes and five samples of 200 steps. Median ms pooled
+after warmup over three ABBA and three BAAB blocks per affected
+length, one ABBA plus three BAAB at 261 and one of each at 783.
+Old is 53640fbc. Both ratios use 28175e1d default.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 909.40 → 908.90 | 1.509× | 1033.10 → 1034.65 | 1.325× |
+| 330 | 1922.3 | 1286.50 → 1283.25 | 1.498× | 1469.25 → 1472.80 | 1.305× |
+| 390 | 2588.4 | 1662.85 → 1662.35 | 1.557× | 1890.05 → 1890.20 | 1.369× |
+| 480 | 3518.8 | 2265.50 → 2260.65 | 1.557× | 2572.90 → 2571.55 | 1.368× |
+| 522 | 4217.0 | 2658.50 → 2651.70 | 1.590× | 3038.30 → 3037.85 | 1.388× |
+| 783 | 9491.3 | 5880.90 → 5871.70 | 1.616× | 6730.75 → 6729.80 | 1.410× |
+
+The 522 profile showed 105.97 ms combined before, 60.51 ms for
+the remaining 4800 cuBLASLt calls and 39.04 ms for the 4800 new
+calls. Across 330, 390, 480 and 522, default diffusion improved
+in 23 of 24 blocks and the full forward in 18. Incremental ratios
+were 1.00515× diffusion and 1.00189× total. In the first sweep
+alone the full forward ratio was 1.00053× at those four lengths
+and 0.99977× including the controls. Both orders pooled across
+all six lengths gave 1.00161× default and 0.99947× half, or
+1.55396× and 1.36066× against baseline. Half never selects this
+kernel. Its largest slowdown was 3.55 ms at 330. OpenBind-0
+at 522 in two ABBA blocks took 2650.20 → 2648.50 ms default
+and 3044.20 → 3044.80 ms half.
+
+All 5776 AF3 file comparisons matched. Six --no-fp8 traces
+resolved all 345101 launches with no narrow instructions.
+The C++ pin, AF3, EF2 and AF2 gates passed.
