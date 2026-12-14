@@ -610,29 +610,55 @@ inline size_t templateSpill(const std::string& line) {
   while (at < line.size() && (isdigit((unsigned char)line[at]) || line[at] == '.')) ++at;
   return at > 38 ? at - 38 : 0;
 }
-// Returns the dense slot of every ATOM/HETATM record, in file order.
-inline std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& x, const float* bfactors = nullptr) {
-  std::vector<size_t> order;
-  std::ifstream tf(DATA_DIR + "/template.pdb");
-  if (tf) {
-    FILE* f = openOut(path, "w");
-    if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
+// A fold's writers share the literal bytes between coordinate fields.
+// Each offset marks a field in the output, including any preceding remarks.
+// The driver resets this before a new request, even for the same DATA_DIR.
+struct PdbLayout {
+  std::string text;
+  std::vector<size_t> offsets, order;
+  bool present = false;
+
+  void read() {
+    std::ifstream tf(DATA_DIR + "/template.pdb");
+    if (!tf) return;
+    present = true;
     std::string line;
     while (std::getline(tf, line)) {
       if (line.size() >= 66 && (!line.compare(0, 4, "ATOM") || !line.compare(0, 6, "HETATM"))) {
         const size_t spill = templateSpill(line);
-        size_t slot = (size_t)std::lround(std::stod(line.substr(30, 8 + spill)));
-        order.push_back(slot);
-        char coords[64];
-        snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f%6.2f%6.2f", x[slot * 3], x[slot * 3 + 1], x[slot * 3 + 2],
-                 1.0, bfactors ? bfactors[slot] : 0.0);
-        line = line.substr(0, 30) + coords + (line.size() > 66 + spill ? line.substr(66 + spill) : std::string());
-      }
-      fprintf(f, "%s\n", line.c_str());
+        order.push_back((size_t)std::lround(std::stod(line.substr(30, 8 + spill))));
+        text.append(line, 0, 30);
+        offsets.push_back(text.size());
+        if (line.size() > 66 + spill) text.append(line, 66 + spill);
+      } else text += line;
+      text += '\n';
     }
-    fclose(f);
-    return order;
   }
+};
+inline LF_TLS PdbLayout pdbLayout;
+
+// Returns the dense slot of every ATOM/HETATM record, in file order.
+inline std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& x, const float* bfactors = nullptr) {
+  if (pdbLayout.present) {
+    std::string out;
+    out.reserve(pdbLayout.text.size() + 36 * pdbLayout.order.size());
+    size_t pos = 0;
+    for (size_t i = 0; i < pdbLayout.order.size(); ++i) {
+      size_t slot = pdbLayout.order[i];
+      out.append(pdbLayout.text, pos, pdbLayout.offsets[i] - pos);
+      pos = pdbLayout.offsets[i];
+      char coords[64];
+      snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f%6.2f%6.2f", x[slot * 3], x[slot * 3 + 1], x[slot * 3 + 2],
+               1.0, bfactors ? bfactors[slot] : 0.0);
+      out += coords;
+    }
+    out.append(pdbLayout.text, pos);
+    FILE* f = openOut(path, "w");
+    fwrite(out.data(), 1, out.size(), f);
+    fclose(f);
+    return pdbLayout.order;
+  }
+  std::vector<size_t> order;
   static const char* RES[20] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
                                 "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL"};
   static const char* ELEM[] = {"X", "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si",

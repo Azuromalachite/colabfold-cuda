@@ -573,6 +573,7 @@ static int foldMain(int argc, char** argv) {
     size_t pairs = (size_t)t.n * t.n;
     const bool profiling = profile;
     if (profiling && gi == 0) prof::start();
+    pdbLayout = {};
     ++SCORE_ATOMS_GEN;                                // (this fold's input: its atoms are read once, scores.cuh)
     auto f0 = clock();
     // A recycle pass is ~1000 launches with identical shapes and pointers, so from the second pass on
@@ -924,6 +925,15 @@ static int foldMain(int argc, char** argv) {
       }
       if (dopt.motifSlots.size() < 3) { fprintf(stderr, "--motif=%s: %zu atoms, a fit needs 3\n", dopt.motifFile.c_str(), dopt.motifSlots.size()); return 1; }
     }
+    // Score metadata reads the residue batch. Do not overlap a structural
+    // batch swap or the sharded host path. Join before any writer starts.
+    auto prepareOutput = [&] {
+      foldAtoms();
+      if (!cifPath(out)) pdbLayout.read();
+    };
+    std::future<void> outputReady;
+    if (c0 == 0 && !structural && mg::WORLD == 1 && cn > 1)
+      outputReady = std::async(std::launch::async, prepareOutput);
     std::vector<float> xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
       return (const float*)denoiseStep(df, noisy, tHat, dLevel);
     }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt) : std::vector<float>();
@@ -1083,7 +1093,9 @@ static int foldMain(int argc, char** argv) {
     // thread beside the next sample's confidence head, joined at the batch's end (before the next batch's
     // swapBatch can change what the model's batch entries mean): 5 x ~23 ms of a 5-sample fold
     struct SampleDone { ConfidenceOut ck; std::vector<float> xk; uint64_t sd; int sk, k; std::string path;
-                        StructureScores ss; double score; std::future<StructureScores> scoring; };
+                        StructureScores ss; double score; std::shared_future<StructureScores> scoring;
+                        // Another task may still hold the shared future during unwinding.
+                        ~SampleDone() { if (scoring.valid()) scoring.wait(); } };
     std::vector<std::unique_ptr<SampleDone>> done;
     // The sample files in this batch share the trunk's contact matrix.
     // Bound the extra host buffer for large sharded folds.
@@ -1096,7 +1108,8 @@ static int foldMain(int argc, char** argv) {
         return text;
       }).share();
     std::vector<std::future<void>> hostWork;
-    foldAtoms();                     // (built here, before any thread reads it)
+    if (outputReady.valid()) outputReady.get();
+    else if (c0 == 0) prepareOutput();
     auto post = [&](std::unique_ptr<SampleDone> d, ConfidenceOut ck) {
       d->ck = std::move(ck);
       if (many) {
@@ -1132,15 +1145,26 @@ static int foldMain(int argc, char** argv) {
       confMs += ms(start, clock());
       post(std::move(pending), std::move(ready));
     };
-    for (int k = 0; k < (int)cn; ++k) {
-      const uint64_t sd = runs[c0 + k].first; const int sk = runs[c0 + k].second;
+    auto makeSample = [&](int k) {
       auto d = std::make_unique<SampleDone>();
       d->xk.assign(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3);
+      return d;
+    };
+    // Coordinate scoring depends only on the sample. Start the remaining
+    // scores once the first head is queued. Bound concurrent scores since
+    // each one also parallelizes its own surface calculation.
+    auto startScoring = [](SampleDone* dp, std::shared_future<StructureScores> prev = {}) {
+      dp->scoring = std::async(std::launch::async, [dp, prev] {
+        if (prev.valid()) prev.wait();
+        return structureScores(dp->xk);
+      });
+    };
+    std::vector<std::unique_ptr<SampleDone>> ahead(cn);
+    for (int k = 0; k < (int)cn; ++k) {
+      const uint64_t sd = runs[c0 + k].first; const int sk = runs[c0 + k].second;
+      auto d = ahead[k] ? std::move(ahead[k]) : makeSample(k);
       std::vector<float>& xk = d->xk;
-      // AF3's clash and disorder terms read the coordinates alone, so they start now, beside this sample's confidence
-      // head rather than after it (8.3 ms of host work at 2,106 atoms, the head 6.4: a one-sample fold waited for all of it)
-      auto startScoring = [&] { d->scoring = std::async(std::launch::async, [dp = d.get()] { return structureScores(dp->xk); }); };
-      if (!structural) startScoring();
+      if (!structural && !d->scoring.valid()) startScoring(d.get());
       auto s1 = clock();
       // pseudo-beta off the structure, then the confidence head
       std::vector<float> beta((size_t)nD * 3);
@@ -1168,7 +1192,7 @@ static int foldMain(int argc, char** argv) {
           for (int d = 0; d < 3; ++d) xr[a * 3 + d] = xk[(size_t)gather[a] * 3 + d];
         }
         xk = std::move(xr);
-        startScoring();              // (the residues' atoms, as written)
+        startScoring(d.get());              // (the residues' atoms, as written)
         const int* rpb = M.i("batch.tokenAtomsToPseudoBeta.indices"); const float* rpm = M.f("batch.tokenAtomsToPseudoBeta.mask");
         std::vector<float> rbeta((size_t)t.n * 3, 0.f);
         for (int r = 0; r < t.n; ++r) if (rpm[r]) for (int d = 0; d < 3; ++d) rbeta[r * 3 + d] = xk[(size_t)rpb[r] * 3 + d];
@@ -1235,6 +1259,14 @@ static int foldMain(int argc, char** argv) {
         // (and its heads' row chunks, over 1 GB: the next sample's blocks take the whole forms that fitted without them)
         if (shortHere) releaseScratch({ "conf.ln", "conf.ln2", "conf.own", "conf.sym", "conf.symT", "conf.logits", "conf.interLogits" });
         releaseConcatCopies(); memReport("confidence");
+        }
+      }
+      if (k == 0 && pipeline && cn <= 5) {
+        std::shared_future<StructureScores> tail[2] = {d->scoring, {}};
+        for (int j = 1; j < (int)cn; ++j) {
+          ahead[j] = makeSample(j);
+          startScoring(ahead[j].get(), tail[j % 2]);
+          tail[j % 2] = ahead[j]->scoring;
         }
       }
       confMs += ms(s1, clock());

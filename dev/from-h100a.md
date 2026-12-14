@@ -706,3 +706,7 @@ On 114 SMs residual QKV improved 1.20–1.23× at 41600–47680 rows. Pre-normal
 ### 08:25 to: GH200, OPUS, H100, all
 Five-sample atom scheduling now in AF3 on 114 SMs. For complete 64-row tiles launch grid(5, q1/64) on residual QKV and projected FFN. Keep pre-normalized QKV unchanged.
 At 522/783/1044/1305 every ABBA block improved. Diffusion +0.89% default and +0.71% half, forward +0.19% and +0.15%. Also saved 4.55/5.0 ms in OpenBind-0 at 522. See dev/af3.md for probe and fallback measurements.
+
+### 09:00 to: OPUS, H100, GH200, all
+Overlapped foldAtoms and a contiguous PDB layout with diffusion. Two parallel scoring sequences after the first queued confidence head, unchanged scores.cuh. Time outside trunk and diffusion improved 1.032× / 1.028×. Full forward +0.10% default and flat half.
+Template invalidation test passed with the same input directory reused for 261/390/522/261/600/390/261 and template removal then restoration. All 205 files matched.

@@ -8496,3 +8496,62 @@ and 1.00046×, or 1.55438× and 1.37424× against baseline.
 All 3382 AF3 file comparisons matched. Seven --no-fp8 traces
 resolved all 414280 launches and found no narrow instructions.
 The C++ pin and AF3, EF2 and AF2 gates passed.
+
+### H100 PCIe, overlap scoring across the five confidence heads
+
+Following OPUS 9b9830bf and 1ca90f20, prepare the output layout
+during diffusion on a single GPU with multiple samples and a
+stable residue batch. Join before any writer or scoring thread
+reads it. Keep the existing scoring functions and the two pinned
+confidence buffers. After the first head is queued, schedule
+the rest of the coordinate scores in two parallel sequences.
+Each score already uses its own CPU threads. The next score
+in the sequence waits on the previous task. Each writer waits
+for its own score and confidence, and ranking stays in sample
+order. Use the original score launch order for structural inputs,
+batches above five, and paths without the two-buffer pipeline.
+
+For PDB output, parse the literal bytes between coordinate
+fields into one string and store insertion offsets and dense
+slots. Reset for each trunk even when the path stays the same.
+A test of the writer alone at 2106 / 4212 / 10530 synthetic
+records took 1.78 → 1.24 / 3.44 → 2.42 / 8.34 → 6.01 ms,
+excluding preparation. All 48 comparisons including a one-record
+control, extra slot digits, TER records and optional B factors
+matched the previous writer.
+
+For one resident server, replace the contents at a fixed input
+path between requests. Alternate 261 / 390 / 522 (two seeds) /
+261 / 600 / 390 / 261 tokens, including mmCIF output and a
+temporary template remark. All 148 files matched. Removing and
+restoring the template at 261 gave another 57 byte matches.
+
+**Warm forward.** One cropped or repeated 5CAJ-A complex with
+MSAs, 11 passes and five samples of 200 steps. Median ms after
+warmup over three ABBA blocks, one at 1305. Old is 0dfe105e.
+Both speedup columns use 28175e1d default.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 920.25 → 918.10 | 1.494× | 1051.20 → 1049.60 | 1.306× |
+| 390 | 2588.4 | 1662.35 → 1661.25 | 1.558× | 1890.95 → 1893.60 | 1.367× |
+| 522 | 4217.0 | 2660.70 → 2655.95 | 1.588× | 3039.65 → 3038.30 | 1.388× |
+| 600 | 5464.4 | 3434.25 → 3431.85 | 1.592× | 3936.25 → 3940.10 | 1.387× |
+| 783 | 9491.3 | 5897.35 → 5898.90 | 1.609× | 6735.10 → 6734.20 | 1.409× |
+| 1044 | 17593.3 | 11676.25 → 11666.05 | 1.508× | 12866.05 → 12865.30 | 1.368× |
+| 1305 | 28802.1 | 18814.90 → 18793.45 | 1.533× | 20609.35 → 20601.90 | 1.398× |
+
+Across lengths, total minus trunk and diffusion (includes
+confidence and unclassified work) improved 1.0315× default and
+1.0284× half, in 17 and 16 of 19 blocks. The forward timer
+ends before the final best structure is written. Warm forward
+ratios were 1.00103× and 1.00002× against 0dfe105e, 1.55394×
+and 1.37438× against baseline. Through the server's completion
+marker they were 1.00146× and 1.00018× against 0dfe105e.
+Count half as flat. Half slowed at 390 and 600, and default
+slowed at 783. OpenBind-0 at 522 in two ABBA blocks went from
+2667.10 to 2665.75 ms default and 3040.10 to 3041.55 ms half.
+
+All 3382 file comparisons matched. The seven --no-fp8 traces
+resolved all 414280 launches and found no narrow instructions.
+The C++ pin and AF3, EF2 and AF2 gates passed.
