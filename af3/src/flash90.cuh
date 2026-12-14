@@ -328,8 +328,8 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   static_assert(!MIXED || (R == 4 && D == 32 && !QQ && RB && !SPLIT_TAIL &&
                            !GATED && Q8 == K8 && (BT == 10 || BT == 14 || BT == 18 || (BT == 22 && K8 && NST == 2)) &&
                            SHORT_K == (TAIL_K < BK) && !LONG_BIAS && !KEEP_KV));
-  // Keep the 16-key specializations. Wider tails share one kernel
-  // per key width across the three grid sizes, reserving nine tiles.
+  // Only 16-key specializations always have one grid size. Other
+  // widths can share the same bias capacity across several grids.
   const int queries = TAIL_K == 16 ? BT / 2 : QT;
   const int boundary = BT == 22 ? 100 : queries == 5 ? 88 : 96;
   const bool paired = MIXED && blockIdx.x < boundary;
@@ -624,19 +624,24 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         const uint32_t st = su(smem) + s * stageBytes;
         const uint32_t bt = RB ? su(smem) + (uint32_t)(biasOffset + (wq * tiles + t) * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
         uint32_t S[N / 4];
+        if (!shortQuery || warp < TAIL_K / 16) {
 #pragma unroll
-        for (int nb = 0; nb < N / 8; nb += 2) {
-          uint32_t r4[4];
-          ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
-          S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
-        }
-        if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
-#pragma unroll
-          for (int nb = 0; nb < N / 8; ++nb) {
-            const int jg = t * BK + nb * 8 + tig * 2;
-            if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
-            if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+          for (int nb = 0; nb < N / 8; nb += 2) {
+            uint32_t r4[4];
+            ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+            S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
           }
+          if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
+#pragma unroll
+            for (int nb = 0; nb < N / 8; ++nb) {
+              const int jg = t * BK + nb * 8 + tig * 2;
+              if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
+              if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+            }
+          }
+        } else {
+#pragma unroll
+          for (int j = 0; j < N / 4; ++j) S[j] = 0;
         }
         const uint32_t kS = KEEP_KV ? su(smem) + NST * STG + t * KV_ROW
                                     : st + (RB ? 0 : TQ * BIAS_B) + wr * KV_ROW;
@@ -672,9 +677,9 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         wgWait0();
         fenceR(S);
         // QK always runs on the warpgroup to preserve FP8 score rounding.
-        // The three padded warps release their share of the stage after QK.
+        // Padded warps release their share of the stage after QK.
         if constexpr (shortQuery) {
-          if (warp != 0) {
+          if (warp >= TAIL_K / 16) {
             if (lane == 0) barArrive(empty + s);
             return;
           }
@@ -797,7 +802,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
           if (lane == 0) barArrive(bEmpty);
         }
       }
-      if constexpr (shortQuery) { if (warp != 0) continue; }
+      if constexpr (shortQuery) { if (warp >= TAIL_K / 16) continue; }
       // o / l under the gate, staged in the warp's slice and stored as whole 16-byte pieces
       const float inv0 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[0];
       const float inv1 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[2];
@@ -874,12 +879,27 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       __syncwarp();
     }
   };
-  if constexpr (MIXED && K8 && SHORT_K && TAIL_K == 16 && BT == 18) {
-    // At 513-528 tokens the ninth tile is alone and has at most 16 queries.
+  if constexpr (MIXED && SHORT_K && BT == 18 && (K8 || TAIL_K > 16)) {
+    // At 513-560 tokens, only the live warps of the ninth tile need P[V|1].
     if (!paired) return consume(std::true_type{});
   }
   consume(std::false_type{});
 #endif
+}
+
+// Reserve seven bias tiles for the smaller grids with 17-48 live
+// queries at the end. Only a nine-tile grid uses warp PV in that range.
+// Full tails can share one kernel for all three grid sizes.
+constexpr int mixedCapacity(int tiles, int last) {
+  if (tiles == 11 || last == 16) return tiles;
+  return tiles < 9 && last < BK ? 7 : 9;
+}
+
+constexpr int mixedStages(bool e8, int capacity, int last) {
+  // Eleven tiles leave room for two stages. At capacity nine the
+  // extra stage helps the smallest and largest tails.
+  if (capacity == 11) return 2;
+  return capacity == 9 && e8 && (last == 16 || last == BK) ? 4 : 3;
 }
 
 // where it runs: a compute capability 9.0 card in a build that holds the kernels, and a grid big enough to fill the persistent
@@ -925,9 +945,7 @@ inline void streamRows8(const Params& p, int sms) {
 
 template <bool E8, int TILES, int LAST = 16>
 inline void mixedQueries(const Params& p) {
-  // Eleven tiles need 176 KiB for the two bias planes. Use two
-  // K/V stages and one Q slot so the full output staging area fits.
-  constexpr int stages = TILES == 11 ? 2 : 3;
+  constexpr int stages = mixedStages(E8, TILES, LAST);
   using Layout = RBLay<4, stages, 32, E8, false, E8, true, false, 2 * TILES, !E8, false, false, true>;
   static_assert(Layout::BYTES <= 232448);
   auto kernel = flash90K<4, stages, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, false, LAST, !E8, false, false, true>;
@@ -942,12 +960,16 @@ inline void mixedQueries(const Params& p) {
 template <bool E8>
 inline void oddQueries(const Params& p, int tiles) {
   const int last = (p.n - 1) % BK + 1;
-  if (last > 48) mixedQueries<E8, 9, BK>(p);
-  else if (last > 32) mixedQueries<E8, 9, 48>(p);
-  else if (last > 16) mixedQueries<E8, 9, 32>(p);
-  else if (tiles == 5) mixedQueries<E8, 5>(p);
-  else if (tiles == 7) mixedQueries<E8, 7>(p);
-  else mixedQueries<E8, 9>(p);
+  auto launch = [&](auto width) {
+    constexpr int k = decltype(width)::value;
+    if (tiles == 5) mixedQueries<E8, mixedCapacity(5, k), k>(p);
+    else if (tiles == 7) mixedQueries<E8, mixedCapacity(7, k), k>(p);
+    else mixedQueries<E8, mixedCapacity(9, k), k>(p);
+  };
+  if (last > 48) launch(std::integral_constant<int, BK>{});
+  else if (last > 32) launch(std::integral_constant<int, 48>{});
+  else if (last > 16) launch(std::integral_constant<int, 32>{});
+  else launch(std::integral_constant<int, 16>{});
 }
 
 template <bool E8, int LAST>

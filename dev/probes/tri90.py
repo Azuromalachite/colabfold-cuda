@@ -200,6 +200,10 @@ def sources(root, target, short_grid=False, shape=None):
             flag, half_q = str(e8).lower(), str(not e8).lower()
             stages = 2 if grid_tiles == 11 else 3
             slots = 2*grid_tiles if last == 16 or grid_tiles == 11 else 18
+            if 'mixedCapacity(' in hopper:
+                capacity = f'mixedCapacity({grid_tiles},{last})'
+                slots = f'2*{capacity}'
+                stages = f'mixedStages({flag},{capacity},{last})'
             layout = f'4,{stages},32,{flag},false,{flag},true,false,{slots},{half_q},false,false,true'
             kernel = f'flash90K<4,{stages},half,1,32,{flag},false,{flag},true,false,false,{str(last < 64).lower()},{slots},false,false,{last},{half_q},false,false,true>'
             query_count = str(grid_tiles)

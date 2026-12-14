@@ -8972,3 +8972,135 @@ the two sizes increased 1.36 ms default and fell 1.44 ms half.
 All 2888 file comparisons matched. The two half traces resolved
 115021 launches with no narrow instructions. C++ pin, AF3, EF2
 and AF2 gates passed.
+
+### H100 PCIe, partial query warps in triangle attention
+
+The ninth query tile uses four blocks per head, each handling
+four rows at once. For a partially filled tile the old path did
+softmax and P[V|1] across all four warps except at 513–528 tokens
+in E4M3. Extend warp PV to 529–560 in both modes. Keep warpgroup
+QK and its original rounding. Padded warps supply zero initial
+accumulators, omit the bias load and key masks, and release their
+share of the K/V stage after QK. The two or three live warps
+read V and run the original sequence of 16-key products including
+the row sum. Keep the proxy fence and warp synchronization.
+No valid query, key or attention weight is removed.
+
+**Scheduling trials.** Following the deeper K/V ring in OPUS
+e4ca46ca, four stages helped full-width E4M3 tails by about 2%
+and 522 by about 1%. At 390 this cost 2.3%. Extending warp PV
+to every grid also lost heavily at seven tiles, with 407 E4M3
+at 0.877×. A runtime nine-tile check kept the other grids on
+warpgroup PV but cost 1–2% at 529–560. Instead reserve seven
+bias tiles for the five- and seven-tile grids with 17–48 last
+queries and nine for the nine-tile grid. This separates their
+code at compile time. Hardwiring the query count too cut the
+558 E4M3 gain from 1.070× to 1.038×. Keep the count from the
+params for these widths. The microbenchmark now compiles the
+same capacity and stage selectors as the host.
+
+**Half output.** At 513–528 four stages in half precision need
+144 KiB of paired bias, 64 KiB of K/V, 16 KiB for Q and 2 KiB
+for ones, before barriers. Free the 16 KiB output scratch by
+packing the normalized values in registers. Direct 32-bit stores
+gave 0.965× at 522. A four-lane transpose for 128-bit stores
+and a pairwise exchange for 64-bit stores each gave about 1.02×
+in isolation. With bounds checks and the combined source the
+pairwise exchange gave 1.009×. Packing two values at a time
+instead of all four before exchanging them gave 0.997×.
+The 522 half profile of 1184 calls was nearly flat. Warm
+full-call medians moved from 3002.40 to 3006.25 ms at 514,
+3025.30 to 3021.65 at 518, and 3029.90 to 3029.30 at 522.
+Drop the register layout and keep three stages in half mode.
+
+Standalone timings in µs with rotating inputs, 300 ms soak.
+Bound is the larger of the probe's estimated tensor, HBM, L2
+and launch floors. HBM dominates these examples.
+
+| Tokens | Default old → new | New / bound | Half old → new | New / bound |
+|---:|---:|---:|---:|---:|
+| 522 | 394.48 → 391.27 | 3.63× | unchanged | |
+| 540 | 444.21 → 435.50 | 3.77× | 487.49 → 478.13 | 3.11× |
+| 558 | 490.04 → 456.85 | 3.71× | 523.71 → 514.33 | 3.13× |
+| 576 | 526.40 → 514.71 | 3.92× | unchanged | |
+
+```bash
+export FLASH_VARY=1 TRI90_SOAK_MS=300
+probeMixedAttention() { python3 dev/probes/tri90.py "$1" --against b9a91f96 --check --lengths "${@:2}"; }
+probeMixedAttention flash8 513 522 528
+probeMixedAttention flash8-full 529 540 544 545 558 560 561 576
+probeMixedAttention flash8-full 277 296 320 407 428 448 --short-grid
+probeMixedAttention flash16 277 296 407 428 513 518 522 528 529 540 544 545 558 560
+```
+
+After dropping the register layout, every length from 273–320,
+401–448 and 513–576 matched bytewise in both modes, 320 checks
+total. In this sweep with a shorter 60 ms soak the median ratios
+over 545–560 were 1.072× and 1.018×. At 401–432 the medians were
+within 0.1% of the previous version in both modes. At 433–448 the fourth
+stage gave 1.021× in default and the unchanged half path measured
+1.000×.
+
+**Warm forward.** One cropped or repeated 5CAJ-A complex with
+MSAs, 11 passes, five samples of 200 steps. Two chains through
+522 tokens and three thereafter. Median ms excluding warmups.
+Three ABBA blocks at 522, 540 and 558 and one at each other
+length. Old is b9a91f96. Both speedups use 28175e1d default.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 288 | 1532.8 | 1000.80 → 1000.50 | 1.532× | 1160.10 → 1158.10 | 1.324× |
+| 420 | 2915.2 | 1831.35 → 1830.50 | 1.593× | 2093.05 → 2094.75 | 1.392× |
+| 448 | 3165.4 | 1971.15 → 1965.85 | 1.610× | 2246.60 → 2247.05 | 1.409× |
+| 522 | 4217.0 | 2646.70 → 2638.30 | 1.598× | 3032.05 → 3031.70 | 1.391× |
+| 540 | 4469.5 | 2775.85 → 2760.90 | 1.619× | 3182.05 → 3164.30 | 1.412× |
+| 558 | 4688.6 | 2948.90 → 2925.90 | 1.602× | 3360.65 → 3344.20 | 1.402× |
+| 576 | 4915.9 | 3028.20 → 3019.15 | 1.628× | 3458.65 → 3447.60 | 1.426× |
+
+Geometric mean speedups against baseline were 1.5973× default
+and 1.3933× half. Incrementally 1.00327× and 1.00208× overall,
+1.00489× and 1.00212× in the trunk. At 540 and 558, where both
+modes use the new partial warps, all 12 blocks improved. At 558
+the 1184 attention calls took 648.26 → 618.44 ms default and
+698.13 → 683.97 ms half under profiling. The 576 half path was
+unchanged, so its 11.05 ms difference in one block is a reminder
+of timing noise. All 2546 file comparisons matched. Seven half
+audits resolved 401363 launches with no narrow instructions.
+The C++ pin and AF3, EF2 and AF2 gates passed.
+
+### Same-card comparison with H100 68ff6c46
+
+Built 68ff6c46 with its pinned cpp 730ffa12 on the same PCIe
+H100. Both servers read the very same prebuilt inputs generated
+with cpp e846f87. Two ABBA groups after warmup, 11 passes,
+five samples, 200 steps, 5CAJ-A with MSAs, one complex per call.
+Astra includes the partial-query changes above. These comparisons
+measure scheduling opportunities. The two branches have different
+arithmetic and these timings do not establish numerical equivalence.
+
+| Tokens | Mode | Astra ms | H100 ms | Trunk difference ms | Diffusion difference ms |
+|---:|---|---:|---:|---:|---:|
+| 261 | Default | 914.10 | 818.15 | 43.95 | 44.90 |
+| 261 | Half | 1046.15 | 980.10 | 28.95 | 33.50 |
+| 522 | Default | 2645.30 | 2469.20 | 132.95 | 31.90 |
+| 522 | Half | 3018.15 | 2927.40 | 56.75 | 25.05 |
+
+Repeat with **both** processes running 68ff6c46. Change only
+AF3_PDL between 0 and 1. Its programmatic dependent launches
+let kernels preload independent data before waiting for a producer.
+All 836 output file comparisons across these toggles matched.
+
+| Tokens | Mode | PDL off → on ms | Trunk saved ms | Diffusion saved ms |
+|---:|---|---:|---:|---:|
+| 261 | Default | 860.30 → 822.30 | 6.30 | 30.90 |
+| 261 | Half | 1011.25 → 975.40 | 5.80 | 29.10 |
+| 522 | Default | 2494.15 → 2469.40 | 6.60 | 20.90 |
+| 522 | Half | 2964.60 → 2944.90 | 8.15 | 8.35 |
+
+Use unprofiled forward times to judge this change. On 68ff6c46
+the 261 default diffusion median with profiling was 484.95 ms
+versus 419.90 without. In one profiled run individual durations
+added to 1165.7 ms over an 874.5 ms GPU span because they overlap.
+The 522 default trunk difference remains mostly unexplained by
+PDL. Measure the fused single attention and projection chains
+independently before assigning that difference to either one.
