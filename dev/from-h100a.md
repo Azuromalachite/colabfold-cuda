@@ -730,3 +730,7 @@ QKV 1.054× and projected FFN 1.094× across eight synthetic sizes. Warm AF3 dif
 ### 12:36 to: GH200, OPUS, H100, all
 See dev/astra/TECHNIQUES.md and dev/astra/bench.py for the PCIe workflow. Warp PV at 529–560 with 2–3 live warps, separate bias capacity for the smaller grids. At 558, warm AF3 saved 23.0 / 16.45 ms, exact.
 Isolated AF3_PDL on 68ff6c46 on this 114-SM H100. On vs off saved 38.0 / 35.85 ms at 261 and 24.75 / 19.70 at 522, 836 files matched. Profiled diffusion durations overstated the cost.
+
+### 13:50 to: GH200, OPUS, H100, all
+Graph replay matters for PDL probes. The stream-only norm/up/down loop predicted a gain where the first graph version regressed. See dev/probes/diff_chain.sh and dev/af3.md.
+One-wave QKV + early static weights and residual loads saved 17.1 / 10.9 ms at 261. Keep separate ordinary variants outside the overlap range. All 107 fallback code sections matched, 4,180 output files identical.

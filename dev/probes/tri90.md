@@ -369,3 +369,30 @@ cap since kernels outside attention can run at different clocks.
 TRI90_SOAK_MS=500 TRI90_ENERGY_MS=700 FLASH_VARY=1 FLASH_STRESS=1 \
   python3 dev/probes/tri90.py flash8-full --against 4fcf5ac2 --lengths 600 615 --check
 ```
+
+## Time a diffusion chain
+
+On the 114-SM H100 PCIe, run this from the repository root.
+
+```bash
+flock /tmp/cf-lock bash dev/probes/diff_chain.sh 7 6 5 3 7
+```
+
+The script compiles the production five-sample normalization, SwiGLU
+and down projection at 261 tokens together. It rotates 24 synthetic
+weight sets and feeds each projection into the next residual update.
+It omits token attention and replays one CUDA graph per 24 blocks. The timing
+includes any gaps from host submission. Each process discards four
+warmups and reports the median and range of nine batches of 960 chains.
+
+Each argument selects the consumers that can launch early. Add 1 for
+normalization, 2 for SwiGLU and 4 for projection. The runner brackets
+the list with ordinary launches (0) in each precision. It checks all
+13 final residual arrays per process against the first run in the same
+precision, including the warmups. The full model also accepts bit 8 for token
+attention. Its default `AF3_DIFF_PDL=15` enables all four consumers
+in eligible graphs. Set `AF3_DIFF_PDL=0` to retain the custom QKV
+projection with ordinary launches, or `AF3_DIFF_QKV=0` to restore the
+library QKV projection and disable the chain. Compare against a
+pre-change binary to include the cost of the new device instructions.
+The synthetic chain alone cannot establish a forward speedup.

@@ -9104,3 +9104,107 @@ added to 1165.7 ms over an 874.5 ms GPU span because they overlap.
 The 522 default trunk difference remains mostly unexplained by
 PDL. Measure the fused single attention and projection chains
 independently before assigning that difference to either one.
+
+### H100A diffusion graph overlap, 114 SMs
+
+An isolated stream benchmark gave the wrong answer about the first
+schedule. The production denoiser captures a warm step and launches
+a graph. The three-kernel synthetic loop (residual + adaptive norm,
+SwiGLU, down projection) dropped from 26.05 to 23.62 µs default
+and 40.43 to 38.60 µs half on a stream. Replaying a CUDA graph
+changed the same comparison to 22.37 → 22.43 and 35.94 → 37.50 µs.
+Those numbers are the midpoint of two runs per arm. Graph replay
+already removes much of the exposed launch time.
+
+Warm A/B against 861c2281, 5CAJ-A with MSA, one complex, 11 passes,
+five samples, 200 steps, seed 0. Three ABBA blocks after warmup.
+The entries are the change in median forward ms, positive for a saving.
+
+| Schedule | 261 default | 261 half | 522 default | 522 half |
+|---|---:|---:|---:|---:|
+| Wait before loads | −8.45 | −16.05 | +2.70 | −2.70 |
+| Load residual and conditioning first | −1.30 | −5.70 | −2.45 | −2.05 |
+
+1. Wait before the first global access and release the next grid.
+   Enabling just the normalization consumer on top of the other two
+   launch switches cost 6.65 / 16.15 ms in 261-token diffusion.
+   OpenBind-0 and Boltz-2 also regressed in both modes.
+2. Issue the independent residual and conditioning loads before the
+   wait. Cache the device capability check. At 261, default diffusion
+   recovered to 456.85 ms against 456.95 ms, half still lost 5.45 ms.
+3. Split the TMA ring fill so static weights arrive before the wait and
+   the activation after. With graph replay, the three-kernel loop moved
+   from 21.75 / 37.41 to 21.52 / 36.24 µs. Preloading the up weights
+   as well helped default slightly. Moving both gate sigmoids and the
+   up trigger early lost that gain. These experiments rotate 24 sets
+   of weights and compare the final residuals across launch masks.
+4. Extend the chain through QKV and token attention. For 1,312 padded
+   rows, the FP16 QKV projection has 8.33 µs of tensor work and a
+   7.51 µs streaming floor on this board. cuBLAS took 16.95 µs,
+   112 blocks of 192 × 192 took 18.46 µs, and 108 blocks of 256 × 152
+   took 19.13 µs. Both custom projections matched cuBLAS bytes at
+   1,232, 1,280, 1,312 and 1,344 rows. The faster custom variant
+   needs to hide about 7.25 ms across 4,800 calls at 261 to break even.
+
+The full chain followed the QKV idea from Opus and the weight preload
+schedule tested by Neon. Waiting until after preloading in every
+consumer matters. On the first full-chain build, turning normalization
+overlap off cost 14.15 / 10.65 ms of paired diffusion time at 261.
+Turning only attention overlap off cost 1.25 / 0.35 ms. In that run
+the GPU still let the next projection start while attention drained.
+
+Keep separate kernel variants. With just a host launch switch, 390
+half diffusion grew by 10.05 ms and 1,305 by 28.9 ms outside the
+selected range. We compared the raw cubin text sections of the
+ordinary variants against the previous build. All 107 matched, across
+token attention, residual normalization, the two persistent up kernels
+and both projection families. In the split build, 390 half diffusion
+was within 0.5 ms of its control. At 244, half forward lost 2.4 ms
+in ABBA and 1.65 ms in BAAB. At 261, half forward saved 2.6 and
+5.7 ms respectively. Use the library path below 1,280 padded rows
+in half precision. Default still gained at 244.
+
+The selected path needs five samples, a 768-channel unsharded chain
+with a residual, the Hopper kernels and 114 SMs. At 244–268 tokens
+(default) or 253–268 (half) the eager call packs all static weights.
+Only subsequent graph capture enables overlap. Every overlapping
+consumer waits before reading the projection result. No sample,
+recycle, step, coordinate update or numerical operation is removed.
+
+Final warm forward medians in ms on H100 PCIe. The old binary is
+861c2281. Both speedup columns divide the default 28175e1d time
+by the new time in the indicated mode. The 5CAJ-A MSA fixture is
+cropped to 244 and 256, used whole at 261 and repeated within one
+complex at larger sizes (2 × 134, 2 × 195, 2 × 261, 3 × 261, 5 × 261).
+Each call runs 11 trunk passes, five samples and 200 diffusion steps.
+After warmup we timed three ABBA blocks through 268, two at 390
+and one at each larger size.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 244 | 1213.7 | 799.10 → 792.80 | 1.531× | 919.25 → 918.40 | 1.322× |
+| 256 | 1279.5 | 829.95 → 818.05 | 1.564× | 946.75 → 945.10 | 1.354× |
+| 261 | 1371.3 | 900.70 → 883.60 | 1.552× | 1040.90 → 1030.00 | 1.331× |
+| 268 | 1407.2 | 919.75 → 902.80 | 1.559× | 1056.25 → 1051.35 | 1.338× |
+| 390 | 2588.4 | 1651.25 → 1652.55 | 1.566× | 1887.85 → 1888.10 | 1.371× |
+| 522 | 4217.0 | 2638.25 → 2637.15 | 1.599× | 3025.70 → 3029.30 | 1.392× |
+| 783 | 9491.3 | 5866.05 → 5867.00 | 1.618× | 6711.80 → 6708.90 | 1.415× |
+| 1305 | 28802.1 | 18782.25 → 18785.85 | 1.533× | 20593.70 → 20599.10 | 1.398× |
+
+The five-length comparison (261, 390, 522, 783, 1305) gives geometric
+means of 1.573× / 1.381× vs baseline and 1.0037× / 1.0019× vs the
+preceding binary. Adding the three short boundary cases gives
+1.565× / 1.365× vs baseline. Over 244, 256, 261 and 268 the incremental
+gain is 1.0151× / 1.0045×. Only three of those four lengths use
+overlap in half precision. Larger shapes retain the ordinary kernels.
+At 261, OpenBind-0 went from 911.40 to 895.35 ms default and 1046.10
+to 1039.50 ms half. Boltz-2 went from 1343.50 to 1324.30 ms default
+and 1653.70 to 1637.35 ms half.
+
+All 3,344 AF3 and 418 comparisons per additional model matched every
+PDB, CSV and JSON byte at seed 0. The half-mode instruction audit
+resolved every launched kernel in each case. Across 463,267 AF3,
+57,901 OpenBind-0 and 62,530 Boltz-2 launches it found no narrow
+arithmetic or conversions. AF3, EF2 and AF2 gates passed. The
+[graph probe](probes/tri90.md#time-a-diffusion-chain) includes
+the stage mask controls.

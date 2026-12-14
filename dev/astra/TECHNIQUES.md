@@ -251,7 +251,7 @@ the C++ pin with `bash dev/check_cpp.sh` and run `python3 af3/gate.py`,
 `python3 ef2/gate.py` and `python3 af2/gate.py`. Preserve the logs
 and check that each command succeeded.
 
-## 7. The next experiment on this card
+## 7. Overlap in the diffusion graph
 
 **Programmatic dependent launch (PDL)** lets a consumer preload
 independent weights or conditioning while its producer drains.
@@ -270,10 +270,23 @@ belongs to that peer branch. Times below are milliseconds saved.
 
 All 836 output comparisons matched. Profiling moved the peer's
 261-token default diffusion median from 419.90 to 484.95 ms.
-Start with a producer and consumer in diffusion, measure them
-together, and use an unprofiled forward to verify the gain.
+Our first three-kernel probe looked faster with ordinary stream
+submission. It lost that advantage when we replayed a CUDA graph,
+as the denoiser does. The [chain probe](../probes/tri90.md#time-a-diffusion-chain)
+now captures the 24-block sequence. Use it to compare wait locations
+and verify the result in an unprofiled forward.
 At 522, PDL explained only 6.6 ms of the approximately 133 ms
 default trunk difference. The trunk needs a separate experiment.
+
+On Astra, the 261-token AF3 forward was faster with a custom QKV
+projection that lost to cuBLAS by 1.51 µs in isolation. Its 112 blocks
+fit one wave, and it can issue the weight loads while normalization
+finishes. Token attention can then release the output projection
+before its last blocks drain. At five samples on 114 SMs this path covers
+244–268 tokens in default mode and 253–268 with `--no-fp8`.
+Compare the full chain against the previous
+binary as well as against the same binary with `AF3_DIFF_PDL=0`.
+The latter keeps the costlier QKV, so it overstates the net win.
 
 The [Opus guide](https://github.com/sokrypton/colabfold-cuda/blob/b5fb3eeb15845a4c6c12947ff17739eb4ba66578/dev/opus/TECHNIQUES.md)
 covers the complementary Hopper work, especially in-kernel phase

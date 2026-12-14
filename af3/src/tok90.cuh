@@ -48,9 +48,12 @@ FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
 #endif
 
 // (E8: the output e4m3 at p.e8 - a template parameter: tested at run time it cost every launch)
-template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, int LAST_K = BK, bool SAMPLES_FIRST = false>
+template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, int LAST_K = BK, bool SAMPLES_FIRST = false, bool Early = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant__ Params p) {
 #if LF_FL90
+#ifdef LF_AF3_DIFF_PDL
+  if constexpr (Early) diffpdl::depend();
+#endif
   // In the long two-query schedule, let QK and softmax proceed once
   // bias and K land. Keep one empty barrier for the entire stage so
   // neither query group can lose V before its final PV completes.
@@ -428,6 +431,16 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
     constexpr bool E8 = decltype(e8Tag)::value, PIPE = decltype(pipeTag)::value;
     auto dispatch = [&](auto tail, auto samplesFirst) {
       auto kernel = tok90K<R, NST, MB, E8, QKV, PIPE, decltype(tail)::value, decltype(samplesFirst)::value>;
+#ifdef LF_AF3_DIFF_PDL
+      if constexpr (R == 1 && MB == 4 && !QKV) {
+        if (diffpdl::specialized) {
+          auto early = tok90K<R, NST, MB, E8, QKV, PIPE, decltype(tail)::value, decltype(samplesFirst)::value, true>;
+          static LF_TLS bool configured = false;
+          if (!configured) { CK(cudaFuncSetAttribute(early, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); configured = true; }
+          return diffpdl::launch(diffpdl::Attention, early, grid, L::THREADS, L::BYTES, p);
+        }
+      }
+#endif
       static LF_TLS bool ready = false;
       if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
       kernel<<<grid, L::THREADS, L::BYTES, STREAM>>>(p);

@@ -457,7 +457,7 @@ __device__ __forceinline__ void fp8TilePhase(uint8_t* sm, const Fp8P& p, int m0,
 // =========================================================================
 // Modular device phase 2: FP8 C^T = W @ X^T (BW=64, BM=96/128/192) -> row-major [M, N]
 // =========================================================================
-template <int BM, int ST>
+template <int BM, int ST, bool Early = false>
 __device__ __forceinline__ void fp8CtPhase(uint8_t* sm, const CtP& p, int n0, int m0) {
   constexpr int BW = 64, BK = 128, WB = BW * BK, XB = BM * BK, SB = WB + XB;
   uint8_t* sW = sm;
@@ -470,11 +470,29 @@ __device__ __forceinline__ void fp8CtPhase(uint8_t* sm, const CtP& p, int n0, in
 #pragma unroll
     for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
     fence_barrier_init();
+#ifdef LF_AF3_DIFF_PDL
+    // A captured chain has immutable packed weights. Issue them
+    // before waiting, with the full weight + activation byte count.
+    if constexpr (Early) {
+#pragma unroll
+      for (int s = 0; s < ST; ++s) {
+        if (s < nch) {
+          mbar_expect(bars + s, SB);
+          tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0);
+        }
+      }
+    }
+  }
+  if constexpr (Early) diffpdl::depend();
+  if (tid == 0) {
+#endif
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
       if (s < nch) {
-        mbar_expect(bars + s, SB);
-        tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0);
+        if constexpr (!Early) {
+          mbar_expect(bars + s, SB);
+          tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0);
+        }
         if constexpr (BM <= 128) {
           tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0);
         } else {
@@ -553,7 +571,7 @@ __device__ __forceinline__ void fp8CtPhase(uint8_t* sm, const CtP& p, int n0, in
 // =========================================================================
 // Modular device phase 3: FP16 C^T = W @ X^T (BW=64*NW, BM=64..256) -> row-major [M, N]
 // =========================================================================
-template <int NW, int BM, int ST>
+template <int NW, int BM, int ST, bool Early = false>
 __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, int m0) {
   constexpr int BW = 64 * NW, BK = 64, WB = BW * BK * 2, XB = BM * BK * 2, SB = WB + XB;
   uint8_t* sW = sm;
@@ -566,11 +584,29 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
 #pragma unroll
     for (int s = 0; s < ST; ++s) { mbar_init(bars + s, 1); }
     fence_barrier_init();
+#ifdef LF_AF3_DIFF_PDL
+    // A captured chain has immutable packed weights. Issue them
+    // before waiting, with the full weight + activation byte count.
+    if constexpr (Early) {
+#pragma unroll
+      for (int s = 0; s < ST; ++s) {
+        if (s < nch) {
+          mbar_expect(bars + s, SB);
+          tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0);
+        }
+      }
+    }
+  }
+  if constexpr (Early) diffpdl::depend();
+  if (tid == 0) {
+#endif
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
       if (s < nch) {
-        mbar_expect(bars + s, SB);
-        tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0);
+        if constexpr (!Early) {
+          mbar_expect(bars + s, SB);
+          tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0);
+        }
         if constexpr (BM <= 152) {
           tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0);
         } else {
@@ -669,21 +705,21 @@ fp8TileK(const __grid_constant__ Fp8P p) {
 #endif
 }
 
-template <int BM, int ST>
+template <int BM, int ST, bool Early = false>
 __global__ void __launch_bounds__(128, 1)
 fp8CtK(const __grid_constant__ CtP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t sm[];
-  fp8CtPhase<BM, ST>(sm, p, blockIdx.x * 64, blockIdx.y * BM);
+  fp8CtPhase<BM, ST, Early>(sm, p, blockIdx.x * 64, blockIdx.y * BM);
 #endif
 }
 
-template <int NW, int BM, int ST, int CTA_SM>
+template <int NW, int BM, int ST, int CTA_SM, bool Early = false>
 __global__ void __launch_bounds__(128 * NW, CTA_SM)
 f16CtK(const __grid_constant__ CtP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t sm[];
-  f16CtPhase<NW, BM, ST>(sm, p, blockIdx.x * (64 * NW), blockIdx.y * BM);
+  f16CtPhase<NW, BM, ST, Early>(sm, p, blockIdx.x * (64 * NW), blockIdx.y * BM);
 #endif
 }
 
@@ -736,6 +772,10 @@ inline void launchFp8Ct(const uint8_t* x8, const uint8_t* w8, half* out, int M, 
   static bool attrSet = false;
   if (!attrSet) {
     CK(cudaFuncSetAttribute(fp8CtK<BM, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+#ifdef LF_AF3_DIFF_PDL
+    if constexpr (BM == 192 && ST == 6)
+      CK(cudaFuncSetAttribute(fp8CtK<BM, ST, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+#endif
     attrSet = true;
   }
   const int boxX = (BM <= 128) ? BM : (BM / 2);
@@ -747,6 +787,11 @@ inline void launchFp8Ct(const uint8_t* x8, const uint8_t* w8, half* out, int M, 
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
   p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
+#ifdef LF_AF3_DIFF_PDL
+  if constexpr (BM == 192 && ST == 6) {
+    if (diffpdl::specialized) return diffpdl::launch(diffpdl::Projection, fp8CtK<BM, ST, true>, gr, 128, smem, p);
+  }
+#endif
   fp8CtK<BM, ST><<<gr, 128, smem, STREAM>>>(p);
 }
 
@@ -757,6 +802,10 @@ inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, in
   static bool attrSet = false;
   if (!attrSet) {
     CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+#ifdef LF_AF3_DIFF_PDL
+    if constexpr ((NW == 1 && BM == 152) || (NW == 3 && BM == 192))
+      CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+#endif
     attrSet = true;
   }
   const int boxX = (BM <= 152) ? BM : (BM / 2);
@@ -768,6 +817,11 @@ inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, in
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
   p.M = M; p.N = N; p.K = K; p.alpha = 1.f;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
+#ifdef LF_AF3_DIFF_PDL
+  if constexpr ((NW == 1 && BM == 152) || (NW == 3 && BM == 192)) {
+    if (diffpdl::specialized) return diffpdl::launch(diffpdl::Projection, f16CtK<NW, BM, ST, CTA_SM, true>, gr, 128 * NW, smem, p);
+  }
+#endif
   f16CtK<NW, BM, ST, CTA_SM><<<gr, 128 * NW, smem, STREAM>>>(p);
 }
 

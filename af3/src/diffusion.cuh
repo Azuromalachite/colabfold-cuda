@@ -4,6 +4,7 @@
 #pragma once
 #include "atom.cuh"
 #include "sharded.cuh"
+#include "diffpdl.cuh"
 #include "upswiglu90.cuh"
 #include "denoisegemm90.cuh"
 #include "outproj90.cuh"
@@ -720,7 +721,7 @@ __global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, f
 // Adjacent CTAs process the same token across samples, reusing its conditioning in cache.
 // Each warp covers 256 channels. Each load spans 128 consecutive channels so the FP32
 // residual uses full sectors on both reads and writes.
-template <bool RAW, bool Dual, bool E8 = false>
+template <bool RAW, bool Dual, bool E8 = false, bool Early = false>
 __global__ void __launch_bounds__(96)
 gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                       const half* scale, const half* shift, int lds, half* out, int period,
@@ -736,13 +737,23 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
     v[h] = *reinterpret_cast<const float4*>(act + base + h * 128);
 #pragma unroll
     for (int b = 0; b < B; ++b) {
-      update[b][h] = *reinterpret_cast<const uint2*>((b ? y2 : y) + base + h * 128);
+      if constexpr (!Early) update[b][h] = *reinterpret_cast<const uint2*>((b ? y2 : y) + base + h * 128);
       const int col = c + h * 128;
       cond[b][0][h] = *reinterpret_cast<const uint2*>((b ? gate2 : gate) + token * ldg + col);
       cond[b][1][h] = *reinterpret_cast<const uint2*>((b ? scale2 : scale) + token * lds + col);
       cond[b][2][h] = *reinterpret_cast<const uint2*>((b ? shift2 : shift) + token * lds + col);
     }
   }
+#ifdef LF_AF3_DIFF_PDL
+  if constexpr (Early) {
+    // The preceding projection writes y. The block residual and token
+    // conditioning are already available, so issue those loads early.
+    static_assert(!Dual);
+    diffpdl::depend();
+#pragma unroll
+    for (int h = 0; h < 2; ++h) update[0][h] = *reinterpret_cast<const uint2*>(y + base + h * 128);
+  }
+#endif
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
 #pragma unroll
@@ -811,14 +822,16 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
               rows == 5 * period && hopperKernels() && tri90::smCount() == 114) {
             if (!out2 && ADALN_E8 > 0.f) {
-              gatedAddAdaLnSamplesK<R, false, true><<<dim3(5, period), th, 0, STREAM>>>(
+              auto kernel = diffpdl::specialized ? gatedAddAdaLnSamplesK<R, false, true, true> : gatedAddAdaLnSamplesK<R, false, true>;
+              diffpdl::launch(diffpdl::Norm, kernel, dim3(5, period), th, 0,
                   act, y, gate, ldg, scale, shift, lds, out, period, nullptr, nullptr, nullptr, nullptr, nullptr, ADALN_E8);
               return;
             }
             if (ADALN_E8 <= 0.f && (!out2 || (ADALN_E8B <= 0.f && !fp8TriHopper()))) {
               auto kernel = out2 ? gatedAddAdaLnSamplesK<R, true> : gatedAddAdaLnSamplesK<R, false>;
-              kernel<<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period,
-                                                         scale2, shift2, out2, y2, gate2, 0.f);
+              if (diffpdl::specialized && !out2) kernel = gatedAddAdaLnSamplesK<R, false, false, true>;
+              diffpdl::launch(out2 ? diffpdl::Serial : diffpdl::Norm, kernel, dim3(5, period), th, 0,
+                              act, y, gate, ldg, scale, shift, lds, out, period, scale2, shift2, out2, y2, gate2, 0.f);
               return;
             }
           }
@@ -1554,6 +1567,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool wave152 = std::is_same_v<T, half> && !tok && !shardedQ && !ADA_RAW && NS == 5 &&
                        C == 768 && grows > 8 * 152 && grows <= 9 * 152 &&
                        dgemm90::stageMask() && tri90::smCount() == 114;
+  // At 5 x 244..268 tokens the 3072-channel projection takes
+  // 16 x 7 CTAs, one wave. Below 1280 padded rows the half path
+  // did not cover the extra QKV work in either timing order at 244.
+  static const bool handQkv = !getenv("AF3_DIFF_QKV") || atoi(getenv("AF3_DIFF_QKV"));
+  const bool chain = wave152 && grows <= 7 * 192 && Wd == 768 && (dgemm90::stageMask() & 4) &&
+                     handQkv && hopperKernels() && (grows >= 1280 || fp8TriHopper()) &&
+                     !M.flag(Tn + ".noResidual");
+  diffpdl::Scope overlap(chain);
   if (shardedQ && (NS > 10 || !std::is_same_v<T, half>)) { fprintf(stderr, "a sharded pair's token attention: the f16 path, ten samples at most\n"); lfExit(1); }
   mg::Shared* oS = shardedQ && !tok ? &mg::shared("sh.dt.o", (std::is_same_v<T, half> ? padRows16((size_t)n * 10) : (size_t)n * 10) * Wd * sizeof(T)) : nullptr;
   T* o = oS ? (T*)oS->local : scratch<T>("dt.o", prows * Wd);
@@ -1624,7 +1645,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (grows) {
         bool qDone = false;
         if constexpr (std::is_same_v<T, half>) {
-          if (!tok && dgemm90::useF16Qkv((int)grows, C, 4 * Wd)) {
+          if (chain) {
+            const half* w = ptc::kMajor(Wh(wq), C, 4 * Wd);
+            dgemm90::launchF16Ct<3, 192, 4, 1>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
+            qDone = true;
+          } else if (!tok && dgemm90::useF16Qkv((int)grows, C, 4 * Wd)) {
             dgemm90::runF16Qkv(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows);
             qDone = true;
           }

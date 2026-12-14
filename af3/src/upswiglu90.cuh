@@ -368,7 +368,7 @@ struct PParams {
   float scIn, scOut;
 };
 
-template <int BN, int ST>
+template <int BN, int ST, bool Early = false>
 __global__ void __launch_bounds__(256, 2)
 upSwigluPers1K(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -392,6 +392,20 @@ upSwigluPers1K(const __grid_constant__ PParams p) {
   }
   __syncthreads();
 
+#ifdef LF_AF3_DIFF_PDL
+  // Only the first tile can overlap the preceding normalization.
+  if (Early && tid == 0) {
+    const int col = (blockIdx.x / p.mTiles) * BN;
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < nch) {
+        mbar_expect(full + s, SB);
+        tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, col);
+      }
+    }
+  }
+  if constexpr (Early) diffpdl::depend();
+#endif
   if (wg == 0) {
     setmaxnreg_dec<24>();
     if (tid == 0) {
@@ -403,6 +417,16 @@ upSwigluPers1K(const __grid_constant__ PParams p) {
         for (int ch = 0; ch < nch; ++ch, ++st) {
           const int s = st % ST; const uint32_t u = st / ST;
           if (u > 0) mbar_wait(empty + s, (u - 1) & 1);
+#ifdef LF_AF3_DIFF_PDL
+          if constexpr (Early) {
+            if (it || ch >= ST) {
+              mbar_expect(full + s, SB);
+              tma_load_2d(sB + s * BB, &p.tmW, full + s, ch * BK, n0);
+            }
+            tma_load_2d(sA + s * AB, &p.tmX, full + s, ch * BK, m0);
+            continue;
+          }
+#endif
           mbar_expect(full + s, SB);
           tma_load_2d(sA + s * AB, &p.tmX, full + s, ch * BK, m0);
           tma_load_2d(sB + s * BB, &p.tmW, full + s, ch * BK, n0);
@@ -492,7 +516,7 @@ upSwigluPers1K(const __grid_constant__ PParams p) {
 //   out[T, Hd] = f16(silu(x @ W_gate^T) * (x @ W_val^T) (* (x @ W_up^T)))
 // 2-WG (1 producer + 1 consumer), BM=64, BK=64 (128B SWIZZLE_128B), BN=128|192, CTA_SM=2, 104 KB SMEM.
 // Eliminates the [T, 2*Hd|3*Hd] f16 intermediate and swigluK launch with zero quantization.
-template <int BN, int ST>
+template <int BN, int ST, bool Early = false>
 __global__ void __launch_bounds__(256, 2)
 upSwigluF16Pers1K(const __grid_constant__ PParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -516,6 +540,20 @@ upSwigluF16Pers1K(const __grid_constant__ PParams p) {
   }
   __syncthreads();
 
+#ifdef LF_AF3_DIFF_PDL
+  // Only the first tile can overlap the preceding normalization.
+  if (Early && tid == 0) {
+    const int col = (blockIdx.x / p.mTiles) * BN;
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      if (s < nch) {
+        mbar_expect(full + s, SB);
+        tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, col);
+      }
+    }
+  }
+  if constexpr (Early) diffpdl::depend();
+#endif
   if (wg == 0) {
     setmaxnreg_dec<24>();
     if (tid == 0) {
@@ -527,6 +565,16 @@ upSwigluF16Pers1K(const __grid_constant__ PParams p) {
         for (int ch = 0; ch < nch; ++ch, ++st) {
           const int s = st % ST; const uint32_t u = st / ST;
           if (u > 0) mbar_wait(empty + s, (u - 1) & 1);
+#ifdef LF_AF3_DIFF_PDL
+          if constexpr (Early) {
+            if (it || ch >= ST) {
+              mbar_expect(full + s, SB);
+              tma_load_2d(sB + s * BB, &p.tmW, full + s, ch * BK, n0);
+            }
+            tma_load_2d(sA + s * AB, &p.tmX, full + s, ch * BK, m0);
+            continue;
+          }
+#endif
           mbar_expect(full + s, SB);
           tma_load_2d(sA + s * AB, &p.tmX, full + s, ch * BK, m0);
           tma_load_2d(sB + s * BB, &p.tmW, full + s, ch * BK, n0);
@@ -703,6 +751,9 @@ inline void launchPers(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
   static LF_TLS bool attrSet = false;
   if (!attrSet) {
     CK(cudaFuncSetAttribute(upSwigluPers1K<BN, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+#ifdef LF_AF3_DIFF_PDL
+    CK(cudaFuncSetAttribute(upSwigluPers1K<BN, ST, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+#endif
     attrSet = true;
   }
   PParams p{};
@@ -712,6 +763,9 @@ inline void launchPers(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
   p.T = T; p.Hd = Hd; p.K = K; p.scIn = scIn; p.scOut = scOut;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
   const unsigned grid = (unsigned)std::min(p.numTiles, sms * 2);
+#ifdef LF_AF3_DIFF_PDL
+  if (diffpdl::specialized) return diffpdl::launch(diffpdl::Up, upSwigluPers1K<BN, ST, true>, grid, 256, smem, p);
+#endif
   upSwigluPers1K<BN, ST><<<grid, 256, smem, STREAM>>>(p);
 }
 
@@ -762,6 +816,9 @@ inline void launchPersF16(const half* x, const half* w, half* out, int T, int K,
   static LF_TLS bool attrSet = false;
   if (!attrSet) {
     CK(cudaFuncSetAttribute(upSwigluF16Pers1K<BN, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+#ifdef LF_AF3_DIFF_PDL
+    CK(cudaFuncSetAttribute(upSwigluF16Pers1K<BN, ST, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+#endif
     attrSet = true;
   }
   PParams p{};
@@ -771,6 +828,9 @@ inline void launchPersF16(const half* x, const half* w, half* out, int T, int K,
   p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
   const unsigned grid = (unsigned)std::min(p.numTiles, sms * 2);
+#ifdef LF_AF3_DIFF_PDL
+  if (diffpdl::specialized) return diffpdl::launch(diffpdl::Up, upSwigluF16Pers1K<BN, ST, true>, grid, 256, smem, p);
+#endif
   upSwigluF16Pers1K<BN, ST><<<grid, 256, smem, STREAM>>>(p);
 }
 inline void runF16(const half* x, const half* w, half* out, int T, int K, int Hd) {

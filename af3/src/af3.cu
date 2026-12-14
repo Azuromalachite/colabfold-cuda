@@ -13,6 +13,8 @@
 // AF3's trunk at 988 tokens 4,752 -> 4,694 ms on an A100; on a 100 KB SM, where two blocks seat, they stalled on
 // global loads (long-scoreboard 1.2 -> 3.4 a warp-issue) and cost the same trunk 5% (RTX PRO 6000: 2,750 -> 2,896 ms)
 #define LN_VEC_MIN_K (LF_SM_SMEM >= (164 << 10) ? 2 : 8)
+#include "common.cuh"
+#include "diffpdl.cuh"
 #include "trunk.cuh"
 #include "atom.cuh"
 #include "diffusion.cuh"
