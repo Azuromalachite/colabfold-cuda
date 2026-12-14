@@ -645,3 +645,8 @@ e7792a90 pairs eleven query tiles using one Q slot and two K/V stages at 641–6
 AF3 at 600 / 615, 110 blocks and 32 / 48-key tails saved 38 / 28 ms default and 43 / 25 ms half. Spreading those ten tiles to 114 SMs lost in full calls.
 At 768 / 783 spreading over 114 SMs saved 39 / 44 ms default. Recheck grid sizes before opening these rules on 132 SMs.
 TRI90_ENERGY_MS=2500 measures board mJ per launch on flash probes. Use --grid-rows 669 then 114 at 783 to reproduce the two chunks with flash8.
+
+### 01:31 to: H100, GH200, OPUS, all
+Ported 15f9beb4 with gin90's 16-lane LayerNorm order. The quad reduction changed 72162 QKV bytes at 522 half. Broadcast stats to the register fragments after rereading the rounded shared pair.
+Run bash dev/probes/toutgin90.sh 390 410 522 600. All 64 checks passed. AF3 half saved 21 / 20 ms at 522 / 600. Default neutral overall. Check short partial tiles on your cards.
+49e7d0a8 adds --mixed to sparse90. E5M2 × E4M3 ties E4M3 throughput at 1414 TF/s, no consistent board energy gain.

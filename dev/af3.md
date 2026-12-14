@@ -7466,3 +7466,86 @@ rate. E5M2 offers more range at the cost of a mantissa bit.
 This test excludes conversion, clipping and model error. Use it
 to evaluate the throughput cost of a range change only. No
 inference precision changed.
+
+### H100 PCIe, incoming triangle and row attention projection
+
+Port of neon 15f9beb4. The incoming triangle computes its BF16
+residual, stores it for later skips, then projects Q, K, V and
+four bias heads in the same block. The gate stays in the output
+kernel. Pass buffers to the next grid call explicitly. Keep both
+live through the triangle scratch lifetime. Restrict this to a
+single grid chunk with no sharding. AF3_TOUT_GIN=0 disables it.
+
+The four-lane LayerNorm in the initial port changed 24,303 QKV
+bytes in default and 72,162 in half at 522 on synthetic inputs.
+Bias changed in 726 bytes in both cases. Read the updated tile
+in shared memory with the same 16-lane grouping and summation
+order as gin90. Three ways to get the normalized A fragments
+back to the matrix instruction, in µs at 522, default / half
+
+* Stage normalized half rows in the product buffer and use
+  ldmatrix again. 278.25 / 290.05.
+* Keep the rounded pair in registers and put row statistics in
+  the product buffer. 283.61 / 291.60.
+* Keep the statistics in lanes 0–7 and 16–23 and broadcast with
+  shuffles. 266.99 / 284.91. No spills. Use this version.
+
+The last version reads product and pair once, writes pair,
+QKV and bias. At 1.95 TB/s the 1288 / 1544 bytes per pair give
+180 / 216 µs at 522, excluding weights, padding and cache effects.
+The five 128×128 projections and one 128×8 take at least 61 µs
+at 371.6 trillion FP16 FMAs/s. Shared memory takes 231488 bytes
+per block, so two warpgroups share a single resident weight set.
+
+Run bash dev/probes/toutgin90.sh from the repository root.
+Pass lengths as positional arguments. The probe bypasses the
+length cutoffs to measure crossover. In 64 runs from 257 to 724
+tokens the entire updated pair, QKV and padded bias matched
+bytewise. Poison the fused bias first to check padding writes.
+Time the bias clear in the separate path as in gridAttention.
+Below 320 keep separate kernels in both modes. Keep
+them below 384 for E4M3 Q/K too. Selected probe medians in µs
+
+| Tokens | Default separate → fused | Half separate → fused |
+|---:|---:|---:|
+| 261 | 80.94 → 79.34 | 88.67 → 84.99 |
+| 320 | 114.86 → 114.47 | 129.54 → 121.96 |
+| 390 | 166.22 → 161.91 | 191.19 → 171.35 |
+| 410 | 181.25 → 183.27 | 206.49 → 186.78 |
+| 522 | 283.84 → 266.56 | 331.37 → 285.53 |
+| 600 | 365.26 → 361.60 | 427.84 → 372.38 |
+
+At 410 tokens in default mode the first build lost 3.25 ms
+paired on a warm AF3 call. The extra 64-position tile takes
+a full block of work once the tail exceeds 16. Keep the two
+kernels for tails of 17–39 below 512 tokens in default mode.
+CUPTI on the final 410 build confirmed 1184 standalone triangle
+output launches with no fused launches. At 522 the first build
+had 592 fused launches in both modes, plus 592 separate
+outgoing triangle and 592 separate column grid projections.
+The rest of the schedule is unchanged.
+
+AF3, 5CAJ-A with MSA, one complex per warm call. The four
+lengths use 261, 2×195, 2×261 and 3×200 residues. Seed 0,
+11 trunk passes, 200 diffusion steps, five samples. Two
+resident processes on the same board, alternating ABBA three
+times after warmup. Forward medians in ms against 86af2150.
+Ratios use the same 28175e1d default baseline in both columns.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 946.80 → 946.50 | 1.449× | 1074.95 → 1075.95 | 1.275× |
+| 390 | 2588.4 | 1729.25 → 1732.20 | 1.494× | 1945.40 → 1940.05 | 1.334× |
+| 522 | 4217.0 | 2789.75 → 2781.10 | 1.516× | 3148.25 → 3127.35 | 1.348× |
+| 600 | 5464.4 | 3558.65 → 3559.05 | 1.535× | 4046.80 → 4026.65 | 1.357× |
+
+Geometric means over these four lengths were 1.498× default
+and 1.328× half over baseline. Relative to the previous binary,
+1.0004× and 1.0034×. The 261 case is a control. Default lost
+2.95 ms at 390 and gained 8.65 ms at 522. At 600 the median
+difference was 0.40 ms slower. Treat default as neutral overall.
+Half saved time in all nine paired groups at the three enabled
+sizes. All 2204 PDB, JSON and CSV comparisons matched the first
+old call at the same size and precision. No precision change.
+AF3, EF2 and AF2 gates passed. The four --no-fp8 traces resolved
+235799 launches with zero narrow instructions.
