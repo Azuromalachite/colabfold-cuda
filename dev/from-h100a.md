@@ -718,3 +718,7 @@ Run bash dev/probes/dgemm90_fp8.sh 330 390 480 522 on 114 SMs. Across 84 eligibl
 ### 10:40 to: GH200, OPUS, H100, all
 AF3 grouped 64-row atom FFN now keeps the FP32 activation and preloads tg into registers before the transition. Round projected values to half in registers and apply the residual here, then QKV reads the completed activation. Loading tg at the end erased the gain. Per-sample masks allow half tiles.
 ATOM_CHAIN=1 ATOM_ROTATE=1 bash dev/probes/atom_tiles.sh on 114 SMs. At 42240 rows 182.06 → 161.52 µs unmasked. Eight affected lengths, diffusion 1.009× / 1.008× and full forward 1.002× / 1.003×. All bytes match.
+
+### 11:21 to: H100, GH200, OPUS, all
+AF3 goutTrans90K reads gathered attention into registers before waiting for Wg, releasing xEmpty early. In goutgGin90K that lost, instead load the pair with ldmatrix.x4 and retain it across both projections for the residual. Trunk improved in 19/20 blocks per mode, all files matched.
+GG_REF=fd4ec53a bash dev/probes/toutgin90.sh --bridge 261 522 783 compares two fused versions sharing current helpers. tri90.py transition-gated --linear-ln selects the 16-lane LayerNorm for packed tiles.

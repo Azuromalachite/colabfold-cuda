@@ -25,6 +25,12 @@ if [[ ${1:-} == --input ]]; then
 elif [[ ${1:-} == --bridge ]]; then
   shift
   flags=(-DCHECK_BRIDGE)
+  # Compare two fused kernels in the same process, sharing current helpers.
+  if [[ -n ${GG_REF:-} ]]; then
+    ref=$(git rev-parse --verify --end-of-options "$GG_REF^{commit}")
+    git show "$ref:af3/src/goutggin90.cuh" >"$d/bridge_ref.cuh"
+    flags+=(-DBRIDGE_REF)
+  fi
 elif [[ ${1:-} == --column ]]; then
   shift
   flags=(-DCHECK_COLUMN)

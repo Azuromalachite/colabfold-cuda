@@ -48,6 +48,12 @@ std::vector<std::function<void()>> FORGET_HOOKS;
 #include <tin90.cuh>
 #else
 #include <gout90.cuh>
+#ifdef BRIDGE_REF
+namespace bridge_ref {
+using namespace gout90;
+#include "bridge_ref.cuh"
+}
+#endif
 #endif
 #else
 #include <tout90.cuh>
@@ -219,9 +225,14 @@ int main(int argc, char** argv) {
     fl90::GATE_OUT.gamma = g;
     fl90::GATE_OUT.beta = b;
     gin90::FuseGin col{true, false, false, false, g, b, wq, wb, a.out, a.bias, 4, stride, qs};
+#ifdef BRIDGE_REF
+    auto launch = f ? gout90::runGateGin : bridge_ref::runGateGin;
+    if (!launch(gathered, wo, pair, n, swap, col)) exit(3);
+#else
     if (f ? !gout90::runGateGin(gathered, wo, pair, n, swap, col)
           : !gout90::run(true, gathered, wo, nullptr, pair, n, 0, count, false)) exit(3);
     const bool tr = true;
+#endif
 #else
     const bool tr = false, swap = false;
     tout90::FuseGin gg{true, false, fp8, fp8, g, b, wq, wb, a.out, a.bias, 4, stride, qs};
@@ -229,6 +240,7 @@ int main(int argc, char** argv) {
         gg.done != bool(f))
       exit(3);
 #endif
+#ifndef BRIDGE_REF
     if (!f) {
       CK(cudaMemsetAsync(a.bias, 0, bsize * sizeof(half), STREAM));
       fl90::GATE_OUT.want = true;
@@ -237,6 +249,7 @@ int main(int argc, char** argv) {
                       nullptr, 0, count))
         exit(4);
     }
+#endif
   };
   bf* pair[2] = {arm[0].pair, arm[1].pair};
 #endif

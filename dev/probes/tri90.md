@@ -28,7 +28,12 @@ on PATH. The probe targets sm_90a and the CUDA driver API.
    The fused probe omits optional biases. It forces the available packed
    specialization for 1–16 or 17–32 columns left in the final tile, even
    when host dispatch would skip fusion or packing. The printed bounds
-   and tile counts use the candidate geometry. Set `GOUT_CHUNK=17,131`
+   and tile counts use the candidate geometry. Add `--linear-ln` when
+   both revisions have the packed specialization that matches the
+   standalone transition’s 16-lane LayerNorm. For example, run
+   `python3 dev/probes/tri90.py transition-gated --linear-ln --against HEAD --lengths 261 522 --check`.
+   Without that flag the fused probe uses four lanes per row.
+   Set `GOUT_CHUNK=17,131`
    to test 131 columns starting at column 17 and compare the entire pair,
    including the columns outside this range. Without it, one chunk
    covers the whole square. For example, run
@@ -39,6 +44,11 @@ on PATH. The probe targets sm_90a and the CUDA driver API.
    The probe checks the 114-SM residual TMA launch in each revision.
    Compare to a checkout from before the launch change with
    `python3 dev/probes/tri90.py transition-chai --against fe1ae679 --lengths 261 522 783 --check`.
+   To compare the fused row output and column input directly with
+   an earlier version of `goutggin90.cuh`, run
+   `GG_REF=HEAD bash dev/probes/toutgin90.sh --bridge 261 522 783`.
+   Both kernels use the current helpers. Omit `GG_REF` to compare against
+   separate kernels. Add `PROBE_SWAP=1` for swapped bias indices.
    For standalone grid output, use `grid-out`. It accepts lengths from
    64 through 1400 and uses a transposed pair map, matching the column
    case of `gout90K`. For example, run

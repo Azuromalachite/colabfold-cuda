@@ -549,25 +549,33 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       mmaRS<16384>(acc, af[4], lo, hi); mmaRS<16384 + 32>(acc, af[5], lo, hi); mmaRS<16384 + 64>(acc, af[6], lo, hi); mmaRS<16384 + 96>(acc, af[7], lo, hi);
     }
     wgCommit();
+    // Load the gathered tile while the gate product runs. Release it
+    // before waiting so TMA can start the next tile during the sigmoid.
+    barWait(xFull, it & 1);
+    __half2 px[16], py[16];
+#pragma unroll
+    for (int nb = 0; nb < 16; ++nb) {
+      const __half2* r0 = reinterpret_cast<const __half2*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
+      px[nb] = r0[0];
+      py[nb] = r0[8 * 128 / 4];
+    }
+    __syncwarp();
+    if (lane == 0) barArrive(xEmpty);
     wgWait0();
     fenceF(acc);
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
 
-    // ---- Phase 1b: gate sX into af[8][4], release xEmpty immediately, mmaRS with Wout
-    barWait(xFull, it & 1);
+    // ---- Phase 1b: apply the gate to the staged tile and project with Wout
     auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
       const float2 qb = p.qb ? __ldg(reinterpret_cast<const float2*>(p.qb + 384 + 8 * nb + 2 * q)) : make_float2(0.f, 0.f);
-      const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(r0));
-      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(r0 + 8 * 128 / 4));
+      const float2 a = __half22float2(px[nb]);
+      const float2 b = __half22float2(py[nb]);
       af[nb >> 1][(nb & 1) * 2] = packH(a.x * sg(acc[4 * nb] + qb.x), a.y * sg(acc[4 * nb + 1] + qb.y));
       af[nb >> 1][(nb & 1) * 2 + 1] = packH(b.x * sg(acc[4 * nb + 2] + qb.x), b.y * sg(acc[4 * nb + 3] + qb.y));
     }
-    __syncwarp();
-    if (lane == 0) barArrive(xEmpty);
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     wgFence();

@@ -8791,3 +8791,103 @@ All 4142 AF3 file comparisons matched. Nine half traces resolved
 trace resolved 57233 clean launches. The final build also passed
 48 standalone dispatch and schedule comparisons, the C++ pin, and
 the AF3, EF2 and AF2 gates.
+
+### H100 PCIe, staging both pair attention outputs
+
+At 522 tokens on fd4ec53a, 592 fused column output and transition
+calls took 250.03 ms. The 592 row output and column input calls
+took 147.38 ms. Both start by computing a gate. The best time to
+read the attention result differs between the two kernels.
+
+**Column.** Load the gathered half pairs into registers after
+committing the gate WGMMA, before waiting for it. Signal xEmpty
+as soon as the warp has all its values. This lets the producer
+start the next TMA load before the sigmoid and output projection.
+No change to the reduction order, weights or gate arithmetic.
+
+At 783 with four-lane LayerNorm, the issued tensor floor was
+378.9 µs. Splitting the gate into two independent 64-channel
+products gave 885.79 vs 888.07 µs. Starting Wout with the first
+half and processing the second while it ran gave 1.009×. Adding
+early attention loads to that schedule gave 1.004×. Matrix loads
+of the input pair and attention combined with matrix stores of
+the result gave 1.018×. Moving the final residual read ahead of
+the W2 wait too gave 0.999×. Matrix loads alone lost 2% at 1305
+with 16-lane LayerNorm. Keep the 128-channel gate and stage just
+the attention. The four-lane 783 case reached 2.37× the tensor
+floor. No spills in the isolated kernels.
+
+**Row.** Early attention loads alone slowed the 522 row kernel
+to 0.990× default and 0.998× half. Matrix loads for both pair
+and attention gave 0.992× and 1.003×. Instead keep the original
+BF16 pair fragments in registers through the gate and output
+products for the residual. With scalar loads this gave 1.009×
+and 1.005×. With eight ldmatrix.x4 loads the direct comparison
+below reached 1.017× and 1.002×. Adding early attention loads
+back gave just 1.009× and 1.002×. Minimum traffic per position
+is 512 bytes read and 776 or 1032 written, including the four
+bias values and half V. Ignoring weights and padding, 522 needs
+178.1 or 213.2 µs at 1.949/1.986 TB/s. The row kernel took 1.36×
+and 1.33× these estimates.
+
+Paired µs per launch. The two column probes force the indicated
+LayerNorm even where the full model picks the other one.
+
+| Tokens | Column, four lanes | Column, 16 lanes | Row default | Row half |
+|---:|---:|---:|---:|---:|
+| 261 | 106.67 → 104.93 | 109.27 → 107.72 | 70.46 → 69.49 | 77.65 → 77.33 |
+| 390 | 242.98 → 240.02 | 246.82 → 244.11 | 146.14 → 143.90 | 164.43 → 162.68 |
+| 480 | 350.60 → 345.34 | — | 212.32 → 208.68 | 242.29 → 240.81 |
+| 522 | 408.65 → 401.00 | 416.34 → 411.38 | 245.49 → 241.28 | 284.38 → 283.74 |
+| 600 | 533.32 → 525.69 | 539.74 → 538.90 | 327.37 → 320.62 | 372.27 → 371.49 |
+| 783 | 912.13 → 896.55 | 933.71 → 926.78 | 535.17 → 527.99 | 621.14 → 618.40 |
+| 896 | 1155.74 → 1147.20 | — | 698.04 → 698.18 | 810.38 → 813.98 |
+| 1044 | 1607.92 → 1571.58 | 1620.84 → 1612.10 | 1007.98 → 982.30 | 1097.60 → 1096.19 |
+| 1305 | 2492.98 → 2435.01 | 2438.10 → 2419.61 | 1476.23 → 1461.87 | 1702.14 → 1703.13 |
+
+```bash
+TRI90_SOAK_MS=500 python3 dev/probes/tri90.py transition-gated --against fd4ec53a --lengths 261 390 522 783 600 1044 1305 480 896 1024 --check
+TRI90_SOAK_MS=500 python3 dev/probes/tri90.py transition-gated --linear-ln --against fd4ec53a --lengths 261 390 522 783 600 1044 1305 --check
+GG_REF=fd4ec53a bash dev/probes/toutgin90.sh --bridge 261 390 480 522 600 783 896 1044 1305
+```
+
+All 17 full column grids and 14 chunks at offset 17 with 131
+columns matched fd4ec53a. The separate column reference matched
+another 14 cases with and without biases. The fused row reference
+matched 24 cases, six with swapped bias indices. The separate
+row kernels matched 36 cases including both bias orders. The
+896 row kernel was flat default and 0.4% slower in half.
+
+**Full AF3 forward.** One cropped or repeated 5CAJ-A complex with
+MSAs, 11 passes and five samples of 200 steps. Median ms after
+warmup in three ABBA blocks per mode, one each at 896 and 1305.
+Old is fd4ec53a. Both speedups use 28175e1d default.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 909.45 → 909.10 | 1.508× | 1047.05 → 1043.75 | 1.314× |
+| 390 | 2588.4 | 1653.90 → 1654.60 | 1.564× | 1890.35 → 1889.60 | 1.370× |
+| 480 | 3518.8 | 2245.05 → 2239.35 | 1.571× | 2558.75 → 2555.95 | 1.377× |
+| 522 | 4217.0 | 2646.50 → 2642.05 | 1.596× | 3023.60 → 3019.90 | 1.396× |
+| 600 | 5464.4 | 3420.70 → 3412.10 | 1.601× | 3921.80 → 3914.65 | 1.396× |
+| 783 | 9491.3 | 5885.35 → 5873.70 | 1.616× | 6714.15 → 6707.80 | 1.415× |
+| 896 | 11973.9 | 7452.90 → 7451.65 | 1.607× | 8565.85 → 8556.35 | 1.399× |
+| 1305 | 28802.1 | 18756.00 → 18749.95 | 1.536× | 20600.60 → 20570.70 | 1.400× |
+
+Across eight lengths the geometric means were 1.57468× default
+and 1.38308× half vs baseline. Incremental ratios were 1.00211×
+and 1.00278× for trunk, 1.00115× and 1.00140× overall. The trunk
+improved in 19 of 20 blocks per mode. Full forward improved in
+17 default and 18 half. At 390 default the median was 0.70 ms
+slower. The 896 and 1305 default gains are within timing noise.
+At 522, profiling the 592 column calls gave 246.72 → 244.66 ms
+default and 256.06 → 253.44 ms half. The row calls took 145.89
+→ 143.49 and 161.76 → 161.19 ms respectively.
+
+Two ABBA blocks at 522 on OpenBind-0 gave 2646.50 → 2640.75 ms
+default and 3041.75 → 3038.40 ms half. Boltz-2 was mixed at
+3897.90 → 3900.25 ms and 4773.90 → 4765.70 ms.
+
+All 3648 AF3 file comparisons matched. Eight half traces resolved
+461755 launches, OpenBind-0 57233 and Boltz-2 61683, all without
+narrow instructions. The C++ pin and AF3, EF2 and AF2 gates passed.

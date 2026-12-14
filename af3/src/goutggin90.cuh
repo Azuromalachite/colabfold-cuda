@@ -158,13 +158,22 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     // ---- Phase 1a: wait for sP, quad-lane LN1(pair) -> af[8][4] -> Wg WGMMA (sX still arriving!)
     barWait(pFull + cw, ph);
     uint32_t af[8][4];
+    // Keep the original pair fragments across both products for the
+    // residual. Each thread owns two channel pairs in two rows.
+    uint32_t x0[16], x1[16];
     {
-      uint32_t x0[16], x1[16];
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const uint32_t row = 16 * wiw + (lane & 15);
+        const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
+        const uint32_t ptr = sPu + (u >> 2) * 8192 + swz(row, col);
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(x0[2 * u]), "=r"(x1[2 * u]), "=r"(x0[2 * u + 1]), "=r"(x1[2 * u + 1])
+                     : "r"(ptr) : "memory");
+      }
       float s0 = 0.f, s1 = 0.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-        x0[nb] = r0[0]; x1[nb] = r0[8 * 128 / 4];
         s0 += bflo(x0[nb]) + bfhi(x0[nb]); s1 += bflo(x1[nb]) + bfhi(x1[nb]);
       }
       s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
@@ -224,9 +233,8 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     for (int nb = 0; nb < 16; ++nb) {
       uint32_t* r0 = reinterpret_cast<uint32_t*>(sP + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
       uint32_t* r1 = r0 + 8 * 128 / 4;
-      const uint32_t x0 = *r0, x1 = *r1;
-      const uint32_t n0 = packB(bflo(x0) + accA[4 * nb],     bfhi(x0) + accA[4 * nb + 1]);
-      const uint32_t n1 = packB(bflo(x1) + accA[4 * nb + 2], bfhi(x1) + accA[4 * nb + 3]);
+      const uint32_t n0 = packB(bflo(x0[nb]) + accA[4 * nb],     bfhi(x0[nb]) + accA[4 * nb + 1]);
+      const uint32_t n1 = packB(bflo(x1[nb]) + accA[4 * nb + 2], bfhi(x1[nb]) + accA[4 * nb + 3]);
       *r0 = n0; *r1 = n1;
       p0[nb] = n0; p1[nb] = n1;
     }

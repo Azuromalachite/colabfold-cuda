@@ -112,9 +112,14 @@ def sources(root, target, short_grid=False, shape=None):
             threads = 'LayT::NTHR'
         kernel, param, smem = TARGETS[target]
         pack = 0
+        if target == 'transition-gated' and shape and shape[1] and 'struct ParamsTE :' not in gout:
+            raise ValueError('no packed column specialization')
         if target == 'transition-gated' and shape and 'struct ParamsTE :' in gout:
-            pack = shape
-            kernel, param = f'goutTrans90K<false,{pack},ParamsTE>', 'ParamsTE'
+            pack, linear = shape
+            if linear and 'bool LINEAR_LN' not in gout:
+                raise ValueError('no linear LayerNorm specialization')
+            extra = ',true' if linear else ''
+            kernel, param = f'goutTrans90K<false,{pack},ParamsTE{extra}>', 'ParamsTE'
         body += f'template __global__ void {kernel}(const __grid_constant__ {param});\n'
         body += f'extern "C" __device__ __constant__ int config[] = {{{threads}, {smem}, sizeof({param}), {pack}}};\n}}\n'
         return body, abi
@@ -299,6 +304,8 @@ def main():
                         help='probe a 96+ row chunk of flash8 or flash8-full at 721–832 tokens')
     parser.add_argument('--slice-rows', type=int,
                         help='split only candidate flash-stream or flash16 launches, retaining the whole grid')
+    parser.add_argument('--linear-ln', action='store_true',
+                        help='use the packed column transition with the standalone LayerNorm reduction order')
     parser.add_argument('--short-grid', action='store_true',
                         help='use the H100 flash8 dispatch for odd tile counts up to 512 tokens')
     parser.add_argument('--h100a', action='store_true',
@@ -306,6 +313,8 @@ def main():
     parser.add_argument('--build-only', action='store_true')
     parser.add_argument('--check', action='store_true', help='compare synthetic output bytes after timing')
     args = parser.parse_args()
+    if args.linear_ln and (args.kernel != 'transition-gated' or any(not 1 <= n % 64 <= 32 for n in args.lengths)):
+        parser.error('--linear-ln needs transition-gated with 1–32 columns in the last tile')
     if args.slice_rows is not None and (
             args.kernel not in ('flash-stream', 'flash16') or not args.against or
             min(args.lengths) <= 1024 or args.slice_rows % 4 or
@@ -344,7 +353,7 @@ def main():
             pack = 4 if 0 < tail <= 16 else 2 if 16 < tail <= 32 else 0
             variants.setdefault(pack, []).append(n)
         for pack, lengths in variants.items():
-            compare(parser, args, lengths, pack)
+            compare(parser, args, lengths, (pack, args.linear_ln) if pack else None)
         return
     if args.kernel.startswith('flash-token'):
         variants = {}
