@@ -1181,6 +1181,7 @@ __global__ void gatherColsStridedK(const float* __restrict__ src, int srcLd, flo
 template <class TI>
 __global__ void addGatedScatterK(float* __restrict__ x, const TI* __restrict__ y, const TI* __restrict__ gate,
                                  int ld, size_t rows, int C, int K, int period, const int16_t* __restrict__ activeIdx) {
+  { const unsigned long long oR = LF_DT_OFF[1]; if (oR) gate += oR; }
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * K) return;
   unsigned r = (unsigned)(t / K);
@@ -3054,7 +3055,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   const std::string Tn = "diffusion.transformer";
   if (preGOn && DIFF_HALF && tc.ready && !splitTokens() && sh::DLO < 0 && !ADA_RAW) {
     const int C = (int)M.meta(Tn + ".channels"), Cc = (int)M.meta(Tn + ".condChannels");
-    const int ldn = tc.nblocks * 4 * C, ldr = tc.nblocks * 2 * C, Ca = (Cc + 1 + 7) / 8 * 8;
+    const int ldn = tc.nblocks * 4 * C, ldr = tc.ldr ? tc.ldr : tc.nblocks * 2 * C, Ca = (Cc + 1 + 7) / 8 * 8;
     const size_t bytes = rows * (size_t)(ldn + ldr) * 2 + rows * (size_t)Ca * 4;
     if (Cc == Cs && lever("diff.preG", bytes, { "pre.gN", "pre.gR", "pre.cn", "pre.condT" })) {
       DT_PRE_GN = scratch<half>("pre.gN", rows * ldn);
