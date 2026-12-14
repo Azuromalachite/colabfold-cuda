@@ -2075,19 +2075,30 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     // chunk LN + q/k/v/gate (reading the column direction's rows transposed in place, with gatingQueryBias
     // on the gate quarter), the flash kernel, and the output projection (with outputProjectionBias) added into
     // the pair (RoseTTAFold3 on 5CAJ: trunk 385.5 -> 295.2 ms warm / 428.4 -> 344.3 ms cold, -90.3 ms / -23.4%)
-    if (C == 128 && Wd == 128 && heads == 4 && D == 32 && PAIR16 &&
+    if (C == 128 && Wd == 128 && heads == 4 && D == 32 &&
         (!fp8Attn() || triattn128tma::useFp8()) && !hopperKernels() && !RESIDUAL_UNTRANSPOSED &&
         (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && !shortPair(pairs, C) && triattn128tma::use(n)) {
       const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
       const float* outBias = hasW(pre + ".outputProjectionBias") ? W(pre + ".outputProjectionBias") : nullptr;
-      triattn128tma::run(
-          reinterpret_cast<const __nv_bfloat16*>(pairRow(pair, 0, C)),
-          reinterpret_cast<__nv_bfloat16*>(pairRow(into(pair), 0, C)),
-          W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
-          Wh(pre + ".qProjection"), Wh(pre + ".kProjection"), Wh(pre + ".vProjection"),
-          Wh(pre + ".gatingQuery"), gateBias,
-          Wh(pre + ".pairBiasProjection"), Wh(pre + ".outputProjection"), outBias,
-          n, tr, swapBias, fp8Attn());
+      if (PAIR16) {
+        triattn128tma::run(
+            reinterpret_cast<const __nv_bfloat16*>(pairRow(pair, 0, C)),
+            reinterpret_cast<__nv_bfloat16*>(pairRow(into(pair), 0, C)),
+            W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+            Wh(pre + ".qProjection"), Wh(pre + ".kProjection"), Wh(pre + ".vProjection"),
+            Wh(pre + ".gatingQuery"), gateBias,
+            Wh(pre + ".pairBiasProjection"), Wh(pre + ".outputProjection"), outBias,
+            n, tr, swapBias, fp8Attn());
+      } else {
+        triattn128tma::run(
+            pairRow(pair, 0, C),
+            pairRow(into(pair), 0, C),
+            W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+            Wh(pre + ".qProjection"), Wh(pre + ".kProjection"), Wh(pre + ".vProjection"),
+            Wh(pre + ".gatingQuery"), gateBias,
+            Wh(pre + ".pairBiasProjection"), Wh(pre + ".outputProjection"), outBias,
+            n, tr, swapBias, fp8Attn());
+      }
       return;
     }
     if (C == 128 && Wd == 128 && heads == 4 && D == 32 && PAIR16 &&
