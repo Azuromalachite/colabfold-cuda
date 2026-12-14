@@ -7445,3 +7445,24 @@ CSV comparisons matched the first old call bytewise within
 each length and precision. AF3, EF2 and AF2 gates passed.
 The four --no-fp8 instruction audits resolved all 247,679
 launches with zero narrow operations.
+
+### H100 PCIe, mixed activation and weight formats
+
+Compile dev/probes/sparse90.cu as in its header and pass --mixed.
+This measures dense FP32 accumulation with prepacked unit inputs,
+E4M3 weights and either E4M3 or E5M2 activations. Medians over two
+runs of six rounds each with alternating order. Compare within rows
+because the block count changes the amount of work.
+
+| Blocks/SM | E4M3 TF/s | Mixed TF/s | E4M3 board J | Mixed board J |
+|---:|---:|---:|---:|---:|
+| 1 | 1182.78 | 1182.62 | 159.12 | 158.78 |
+| 2 | 1414.15 | 1413.90 | 245.77 | 247.27 |
+| 3 | 1413.63 | 1413.43 | 384.66 | 378.42 |
+
+At three blocks the second run alone gave 381.74 and 381.61 J.
+No reproducible energy advantage. Mixed WGMMA sustains the same
+rate. E5M2 offers more range at the cost of a mantissa bit.
+This test excludes conversion, clipping and model error. Use it
+to evaluate the throughput cost of a range change only. No
+inference precision changed.

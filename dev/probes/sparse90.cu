@@ -1,8 +1,10 @@
 // Instruction and board energy probe derived from GH200's wgmma_sp.cu at 32c3037f.
 // nvcc -std=c++17 -O3 -arch=sm_90a dev/probes/sparse90.cu -ldl -o /tmp/sparse90
+// Pass --mixed for dense E5M2 x E4M3 versus E4M3 x E4M3.
 // Run on an idle GPU. No model data, pruning, compression or metadata packing.
 #include <cuda_runtime.h>
 #include <chrono>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -29,6 +31,10 @@ DEVI void dense8(float (&d)[64], const uint32_t (&a)[4], uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 " ACC64 ", {%64,%65,%66,%67}, %68, 1, 1, 1;\n"
                : ACCARGS : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
 }
+DEVI void mixed8(float (&d)[64], const uint32_t (&a)[4], uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n128k32.f32.e5m2.e4m3 " ACC64 ", {%64,%65,%66,%67}, %68, 1, 1, 1;\n"
+               : ACCARGS : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
 DEVI void sparse8(float (&d)[64], const uint32_t (&a)[4], uint64_t b, uint32_t meta) {
   asm volatile("wgmma.mma_async.sp.sync.aligned.m64n128k64.f32.e4m3.e4m3 " ACC64 ", {%64,%65,%66,%67}, %68, %69, 0, 1, 1, 1;\n"
                : ACCARGS : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b), "r"(meta));
@@ -51,7 +57,8 @@ __global__ void probe(int iters, float* out) {
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   __syncthreads();
   float d[64] = {};
-  uint32_t a[4] = {ones, ones, ones, ones};
+  constexpr uint32_t a1 = Mode == 4 ? 0x3c3c3c3cu : ones;
+  uint32_t a[4] = {a1, a1, a1, a1};
   const uint64_t base = desc(su(smem));
   constexpr uint32_t meta = 0x44444444u;
   for (int it = 0; it < iters; ++it) {
@@ -65,6 +72,7 @@ __global__ void probe(int iters, float* out) {
       if constexpr (Mode == 1) sparse(d, a, b, meta);
       if constexpr (Mode == 2) dense8(d, a, b);
       if constexpr (Mode == 3) sparse8(d, a, b, meta);
+      if constexpr (Mode == 4) mixed8(d, a, b);
     }
     asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
     asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
@@ -72,21 +80,25 @@ __global__ void probe(int iters, float* out) {
   if (threadIdx.x == 0 && blockIdx.x == 0) *out = d[0];
 }
 
-int main() {
+int main(int argc, char** argv) {
+  const bool mixed = argc == 2 && !strcmp(argv[1], "--mixed");
+  if (argc != 1 && !mixed) return 2;
+  const int count = mixed ? 2 : 4;
   cudaDeviceProp card{};
   CK(cudaGetDeviceProperties(&card, 0));
   float* out;
   CK(cudaMalloc(&out, sizeof(float)));
-  void (*kernels[])(int, float*) = {probe<0>, probe<1>, probe<2>, probe<3>};
-  const char* names[] = {"f16_dense", "f16_sparse", "e4m3_dense", "e4m3_sparse"};
+  void (*kernels[])(int, float*) = {probe<0>, probe<1>, probe<2>, probe<3>, probe<4>};
+  const char* names[] = {"f16_dense", "f16_sparse", "e4m3_dense", "e4m3_sparse", "e5m2_e4m3_dense"};
   constexpr int bytes = 65536, iters = 3600000;
   for (auto k : kernels) CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
   puts("blocks_per_sm,round,mode,seconds,dense_equivalent_tflops,board_joules");
   for (int waves = 1; waves <= 3; ++waves) {
     int blocks = waves * card.multiProcessorCount;
     for (int round = 0; round < 6; ++round) {
-      for (int i = 0; i < 4; ++i) {
-        int mode = round % 2 ? 3 - i : i;
+      for (int i = 0; i < count; ++i) {
+        const int index = round % 2 ? count - 1 - i : i;
+        const int mode = mixed ? (index ? 4 : 2) : index;
         auto k = kernels[mode];
         k<<<blocks, 128, bytes>>>(96, out);
         float check;
