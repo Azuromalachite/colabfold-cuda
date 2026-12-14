@@ -242,6 +242,27 @@ int main(int argc, char** argv) {
     }
     return bias;
   };
+  const bool varied = std::getenv("FLASH_VARY") && std::atoi(std::getenv("FLASH_VARY"));
+  // Uniform values hide wrong row, head and key indices. Use an odd
+  // period so adjacent tiles sample different data. Both packed E4M3
+  // bytes and the enclosing half must stay finite and moderate.
+  auto vary = [&](CUdeviceptr qkvg, size_t bytes) {
+    std::vector<uint16_t> pattern(std::min<size_t>(bytes / 2, 524287));
+    uint32_t state = 0x1731beef;
+    for (auto& x : pattern) {
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      x = static_cast<uint16_t>(0x3010 | (state & 0x878f) | ((state >> 16) & 0x20));
+    }
+    size_t filled = pattern.size() * 2;
+    CK(cuMemcpyHtoD(qkvg, pattern.data(), filled));
+    while (filled < bytes) {
+      const size_t count = std::min(filled, bytes - filled);
+      CK(cuMemcpyDtoD(qkvg + filled, qkvg, count));
+      filled += count;
+    }
+  };
   fl90::Params att{};
   std::vector<fl90::Params> slices;
 #ifdef TOKEN_PROBE
@@ -256,6 +277,7 @@ int main(int argc, char** argv) {
     for (int set = 0; set < sets; ++set) {
       auto& tok = tokens[set];
       const auto qkvg = buffer(size_t(samples)*L*2*pitch, 0x3800);
+      if (varied) vary(qkvg, size_t(samples)*L*2*pitch);
       const auto bias = makeBias(16, stride);
       const Dims dims{pitch,L,samples};
       tok.mq32 = tiled(qkvg, hf, dims, {32,64,1}, CU_TENSOR_MAP_SWIZZLE_64B);
@@ -273,7 +295,11 @@ int main(int argc, char** argv) {
       tok.items = tokenItems;
       tok.scale = 1.f / std::sqrt(48.f);
       const auto queryBias = buffer(W * sizeof(float), 0);
-      CK(cuMemsetD32(queryBias, 0x3c000000, W));
+      if (varied) {
+        std::vector<float> qb(W);
+        for (int j = 0; j < W; ++j) qb[j] = ((j * 37 + set) % 257 - 128) / 512.f;
+        CK(cuMemcpyHtoD(queryBias, qb.data(), W * sizeof(float)));
+      } else CK(cuMemsetD32(queryBias, 0x3c000000, W));
       tok.qBias = reinterpret_cast<const float*>(queryBias);
     }
     param = tokens;
@@ -284,28 +310,7 @@ int main(int argc, char** argv) {
     const unsigned D = d64 ? 64 : 32, W = D * heads;
     const unsigned stride = (L + 7) / 8 * 8;
     const auto qkvg = buffer(size_t(R)*L*8*W, (grid16 || d64) && !gated ? 0x3800 : 0x2020);
-    // Uniform values hide wrong row, head and key indices. Use an odd
-    // period so adjacent tiles sample different data. Both packed E4M3
-    // bytes and the enclosing half must stay finite and moderate.
-    const char* varied = std::getenv("FLASH_VARY");
-    if (varied && std::atoi(varied) && (grid16 || streamed || name == "flash8" || wide)) {
-      const size_t bytes = size_t(R)*L*8*W;
-      std::vector<uint16_t> pattern(std::min<size_t>(bytes / 2, 524287));
-      uint32_t state = 0x1731beef;
-      for (auto& x : pattern) {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        x = static_cast<uint16_t>(0x3010 | (state & 0x878f) | ((state >> 16) & 0x20));
-      }
-      size_t filled = pattern.size() * 2;
-      CK(cuMemcpyHtoD(qkvg, pattern.data(), filled));
-      while (filled < bytes) {
-        const size_t count = std::min(filled, bytes - filled);
-        CK(cuMemcpyDtoD(qkvg + filled, qkvg, count));
-        filled += count;
-      }
-    }
+    if (varied && (grid16 || streamed || name == "flash8" || wide)) vary(qkvg, size_t(R)*L*8*W);
     const auto bias = makeBias(heads, stride);
     att.mq = tiled(qkvg, hf, {4*W,L,R}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B);
     att.mg = tiled(qkvg, hf, {4*W,L,R}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
@@ -572,6 +577,13 @@ int main(int argc, char** argv) {
 #endif
 #ifdef TOKEN_PROBE
     args[0] = &tokens[index % sets];
+    if (k.layout == -3 || k.layout == -4) {
+      // A negative block count per SM denotes the single-item 3D grid.
+      const bool first = k.layout == -3;
+      CK(cuLaunchKernel(k.fn, first ? 5 : qt, first ? qt : 16, first ? 16 : 5,
+                        k.threads, 1, 1, k.smem, nullptr, args, nullptr));
+      return;
+    }
 #endif
     if (fusion && !fusion8) {
       if (k.layout != 32 && k.layout != 64) std::exit(1);

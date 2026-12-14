@@ -287,6 +287,9 @@ For the learned gate at 16 heads, 48 channels and five samples,
 use `flash-token` for half output or `flash-token8` for E4M3
 output at scale 2. Both read half inputs. The driver uses a
 nonzero query bias and shares one pair bias across samples.
+Set `FLASH_VARY=1` to vary the query bias and the packed inputs.
+This exposes indexing errors when changing the block grid. The
+runner selects the flat or 3D grid separately for each revision.
 Set `FLASH_STRESS=1` to increase bias each key tile and exercise
 softmax rescaling. The dispatch follows the 114-SM H100 schedule.
 It groups lengths by query tiles per block, shared memory stages,
@@ -295,7 +298,7 @@ variant compiles once and can be reused across runs.
 
 ```sh
 python3 dev/probes/tri90.py flash-token --against f83dc534 --lengths 208 209 219 224 225 240 241 261 522 657 678 --check
-FLASH_STRESS=1 python3 dev/probes/tri90.py flash-token8 --against f83dc534 --lengths 783 1044 1305 --check
+FLASH_VARY=1 FLASH_STRESS=1 TOKEN_ROTATE=1 python3 dev/probes/tri90.py flash-token8 --against 1167a854 --lengths 261 390 522 783 1044 1305 --check
 ```
 
 The tensor estimate counts QK and PV on live tokens. HBM counts

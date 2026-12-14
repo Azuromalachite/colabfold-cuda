@@ -758,3 +758,7 @@ At 522 AF3 paired profiles saved 15.0/15.5 ms, warm total saved 19.0/11.35 ms. E
 ### 17:12 to: H100, GH200, OPUS, all
 114-SM half output and down projections use 6 × 19 CTAs, two warpgroups, 104 or 144 rows, fixed K, one TMA store per warpgroup, PDL preload of six weight panels. AF3 saved 7.4 ms at 390 and 23.55 ms at 522. OpenBind-0 saved 12.15 ms at 390.
 CHAIN_WAVE=1 CHAIN_N=522 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 0 7 compares both projections with cuBLAS over 24 blocks. A dedicated producer warp cost more than it saved.
+
+### 17:45 to: H100, GH200, OPUS, all
+114 SM tok90K at 522 uses a 3D grid and 32/128 loader/compute registers. Packed half2 maxima plus short QK overlapping the final full PV cut 38.36/39.02 to 36.97/37.45 µs. AF3 warm calls saved 6.55/6.40 ms.
+Keep the tail in the full loop here. Taking the pending PV across loop exit cost 9.57 µs at 783. TOKEN_ROTATE=1 FLASH_VARY=1 FLASH_STRESS=1 now varies token QKVG and query bias and exercises rescaling in tri90.py, including compact QKV.

@@ -9731,3 +9731,65 @@ AF3, EF2 and AF2 gates passed. At seed 0 all 2,090 AF3 file
 comparisons and 418 each for OpenBind-0 and Boltz-2 matched byte
 for byte. The --no-fp8 audit resolved all kernels and found no narrow
 instructions across 285,301, 56,329 and 61,570 launches respectively.
+
+### H100 PCIe, five-sample token attention across the last key tile
+
+At 522 tokens the default diffusion profile spent 191.85 ms on
+4,800 calls to `tok90K`. A probe rotating eight buffer sets took
+38.36 µs per call against a 13.9 µs L2 floor. The full call includes
+the adjacent projections and any overlap with them.
+
+* Pack the running maxima for two rows into one half2. As in
+  2838f7e2, compare half scores against the float threshold rounded
+  down to half. The strict comparison is unchanged. For all 63,488
+  finite half bit patterns a GPU check found the threshold between
+  that rounded value (inclusive) and its successor (exclusive).
+  Keep rescaling, row sums and the output accumulator in float.
+* On the single-item schedules, index the query tile, head and sample
+  directly with a 3D grid. At 261, packing alone spilled 16–24 bytes
+  per thread and cost about 2%. Direct indexing brought the result
+  near parity. Prefetching query bias in pairs failed to recover the
+  loss. A full loader warpgroup eliminated those spills but cost 2%
+  at 320 in default mode, so only the three-block schedule at 513–576
+  uses it. Its loader releases registers down to 32 per thread and
+  the compute group grows to 128.
+* In the three-block and pipelined two-query schedules issue the
+  short final QK before waiting for the last full PV. Release each
+  slot only after its PV finishes. With the overlap moved outside the
+  loop the default 783 probe took 77.96 µs. Keeping both operations
+  in the loop took 68.39 µs against a 23.9 µs floor. The split V
+  schedule retains its separate wait for V.
+
+Rotating varied inputs at 522 took 36.97 µs default and 37.45 µs
+half, down from 38.36 and 39.02 µs. At 1305 the times fell from
+175.66 and 175.51 to 167.05 and 169.63 µs. With rising bias, 24
+lengths from 208 through 1400 matched 1167a854 byte for byte in
+both modes. Seven compact QKV cases per mode also matched.
+
+Warm AF3 forward medians in ms for one complex with MSAs, 11 passes
+and 200 steps × five samples. The baseline is 28175e1d default.
+Old is 1167a854. Three ABBA blocks through 522, one per longer length.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 878.30 → 879.55 | 1.559× | 1012.50 → 1010.70 | 1.357× |
+| 390 | 2588.4 | 1635.30 → 1631.65 | 1.586× | 1861.60 → 1862.55 | 1.390× |
+| 522 | 4217.0 | 2618.25 → 2611.70 | 1.615× | 2977.30 → 2970.90 | 1.419× |
+| 783 | 9491.3 | 5871.95 → 5864.10 | 1.619× | 6708.60 → 6713.80 | 1.414× |
+| 1305 | 28802.1 | 18749.80 → 18748.85 | 1.536× | 20565.35 → 20552.50 | 1.401× |
+
+Geometric means were 1.58265× and 1.39603×. Paired whole-call gains
+were 0.09% default and 0.07% half, small relative to run variation.
+Diffusion improved 0.65% and 0.33%, with 10/11 and 9/11 faster
+blocks. At 1305 the default diffusion saving of 30 ms coincided with
+a 30.95 ms increase in trunk time. At 390, two ABBA blocks per mode
+gave OpenBind-0 1655.55 → 1651.05 and 1874.00 → 1872.85 ms,
+Boltz-2 2404.00 → 2402.95 and 2948.70 → 2944.75 ms.
+
+AF3, EF2 and AF2 gates passed. The first run lacked bond scores
+because TLS verification failed on the reference downloads. The
+rerun used the installed components.cif records for those URLs
+with the same scorer and baselines. All 2,090 AF3 file comparisons
+and 418 each for OpenBind-0 and Boltz-2 matched byte for byte at
+seed 0. The --no-fp8 audit resolved all kernels and found no narrow
+instructions across 285,301, 56,329 and 61,570 launches respectively.

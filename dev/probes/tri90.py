@@ -238,6 +238,8 @@ def sources(root, target, short_grid=False, shape=None):
             body += '}\n' + section(tok, 'namespace tk90 {', 'template <int R, int NST, int MB, bool QKV = false>\nvoid runR')
             body += f'using Layout = Lay<{r},{stages},{str(compact).lower()},{str(mb >= 3).lower()}>;\n'
             body += f'template __global__ void tok90K<{r},{stages},{mb},{flags}>(const __grid_constant__ Params);\n'
+            if mb >= 3 and 'qg0 = SAMPLES_FIRST ? blockIdx.y' in tok:
+                mb = -mb
             body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, Layout::BYTES, sizeof(Params), {mb}}};\n}}\n'
             return body, abi
         body += f'using Layout = RBLay<{layout}>;\n'

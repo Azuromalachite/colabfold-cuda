@@ -1,5 +1,5 @@
 // tok90.cuh - the diffusion transformer's token attention (48-wide heads, a sample a batch row) on Hopper (sm_90a): flash90.cuh's
-// arithmetic - f16 scores seeded from the pair bias, the speculative softmax in f16 pairs, P's row sums by the tensor cores, O in
+// arithmetic - f16 scores seeded from the pair bias, the speculative softmax in f16 pairs, f32 row sums, O in
 // f32 under the gate - for a grid whose rows are few (the samples) where flash90's are many.
 //
 // A block: one sample, one head, R query tiles of 64 SHARING the K and V tiles (flash90's rows share the bias tile; here every
@@ -21,7 +21,7 @@ template <int R, int NST, bool QKV = false, bool SINGLE = false> struct Lay {
   static constexpr int QGS = NST * STAGE, YS = QGS + (SINGLE ? 0 : 2 * QG);
   static constexpr int BARS = YS + (SINGLE ? QG : R * BQ * D * 2);
   static constexpr int BYTES = BARS + (2 * NST + 4 + (R == 2 && !QKV ? NST : 0)) * 8 + 1024;
-  static constexpr int THREADS = R * 128 + 32;
+  static constexpr int THREADS = R * 128 + (SINGLE && NST == 3 ? 128 : 32);
 };
 
 struct Params {
@@ -49,7 +49,7 @@ FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
 
 // (E8: the output e4m3 at p.e8 - a template parameter: tested at run time it cost every launch)
 template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, int LAST_K = BK, bool SAMPLES_FIRST = false, bool Early = false>
-__global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + (MB == 3 ? 128 : 32), MB) tok90K(const __grid_constant__ Params p) {
 #if LF_FL90
 #ifdef LF_AF3_DIFF_PDL
   if constexpr (Early) diffpdl::depend();
@@ -61,6 +61,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
   constexpr bool SHORT_K = LAST_K < BK;
   constexpr bool SINGLE = MB >= 3;
   using L = Lay<R, NST, QKV, SINGLE>;
+  static_assert(L::THREADS == R * 128 + (MB == 3 ? 128 : 32));
   extern __shared__ uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
@@ -81,7 +82,11 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
   // Group the five samples of a query tile so they fetch the same
   // bias together. Keep adjacent query groups on the same head for K/V.
   auto locate = [&](int item, int& qg0, int& h, int& row) {
-    if constexpr (SAMPLES_FIRST) {
+    if constexpr (SINGLE) {
+      qg0 = SAMPLES_FIRST ? blockIdx.y : blockIdx.x;
+      h = SAMPLES_FIRST ? blockIdx.z : blockIdx.y;
+      row = SAMPLES_FIRST ? blockIdx.x : blockIdx.z;
+    } else if constexpr (SAMPLES_FIRST) {
       const int group = item / 5;
       qg0 = (group % QGN) * R;
       h = group / QGN;
@@ -94,7 +99,10 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
     }
   };
   if (wg == R) {                          // ---- the loads
-    if (lane == 0) {
+    // With three blocks per SM, a full loader warpgroup can donate
+    // registers to the consumer (32 + 128 per thread across the two groups).
+    if constexpr (MB == 3) asm volatile("setmaxnreg.dec.sync.aligned.u32 32;" ::: "memory");
+    if (tid == R * 128) {
       uint32_t u = 0, k = 0;
       auto issueQG = [&](int item, uint32_t kk) {
         int qg0, h, row;
@@ -137,6 +145,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
     return;
   }
   // ---- query tile wg's softmax: this thread rows g and g + 8 of the warp's 16 queries, columns 2 tig (+1) of each 8-key block
+  if constexpr (MB == 3) asm volatile("setmaxnreg.inc.sync.aligned.u32 128;" ::: "memory");
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const float qs = p.scale * LOG2E;
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
@@ -177,7 +186,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
 #pragma unroll
     for (int i = 0; i < 8; ++i) o1[i] = 0.f;
     float l0 = 0.f, l1 = 0.f;
-    float mx0 = -INFINITY, mx1 = -INFINITY;
+    __half2 running = __float2half2_rn(-INFINITY), limit{};
 
     auto loadAndQK = [&](auto& S, uint32_t st, int t) {
       constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
@@ -223,30 +232,29 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
       for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-      float t0 = fmaxf(__low2float(x0), __high2float(x0)), t1 = fmaxf(__low2float(x1), __high2float(x1));
-      bool fullStep = true;
-      __half2 hn0, hn1;
-      if (t > 0) {
-        fullStep = __any_sync(~0u, t0 > mx0 + 8.f || t1 > mx1 + 8.f);
-        if (!fullStep) { hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1); }
-      }
-      if (fullStep) {
-        t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
-        t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
-        if (t == 0) {
-          mx0 = __half2float(__float2half(t0)); mx1 = __half2float(__float2half(t1));
-        } else {
-          const float n0 = __half2float(__float2half(fmaxf(mx0, t0))), n1 = __half2float(__float2half(fmaxf(mx1, t1)));
-          const float c0 = exp2f(mx0 - n0), c1 = exp2f(mx1 - n1);
-          mx0 = n0; mx1 = n1;
+      // Each lane owns scores for two rows. Reduce both in one shuffle
+      // pair and keep the running half maxima packed across tiles.
+      __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+      if (t == 0 || __any_sync(~0u, __hgt2_mask(both, limit))) {
+        both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+        both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+        if (t != 0) {
+          both = __hmax2(both, running);
+          const float c0 = exp2f(__low2float(running) - __low2float(both));
+          const float c1 = exp2f(__high2float(running) - __high2float(both));
 #pragma unroll
           for (int et = 0; et < 4; ++et) { o0[4 * et] *= c0; o0[4 * et + 1] *= c0; o0[4 * et + 2] *= c1; o0[4 * et + 3] *= c1; }
 #pragma unroll
           for (int et = 0; et < 2; ++et) { o1[4 * et] *= c0; o1[4 * et + 1] *= c0; o1[4 * et + 2] *= c1; o1[4 * et + 3] *= c1; }
           l0 *= c0; l1 *= c1;
         }
-        hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
+        running = both;
+        // Scores are half. Rounding the threshold down preserves the
+        // strict comparison against running + 8 evaluated in float.
+        limit = __halves2half2(__float2half_rd(__low2float(both) + 8.f),
+                               __float2half_rd(__high2float(both) + 8.f));
       }
+      const __half2 hn0 = __low2half2(running), hn1 = __high2half2(running);
 #pragma unroll
       for (int nb = 0; nb < keys / 8; ++nb) {
         S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
@@ -298,6 +306,9 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       }
     };
 
+    // Start the short QK while the preceding PV is in flight. Keeping
+    // both in this loop was faster than carrying PV across the exit.
+    constexpr bool overlapTail = SHORT_K && (MB == 3 || (R == 2 && (QKV || PIPE)));
     const int fullTiles = tiles - int(SHORT_K);
     if constexpr (R == 1 || QKV || PIPE) {
       // Pipelined PV(t) + QK(t+1): overlaps tile t+1's bias ldmatrix + Q K^T with tile t's P V (zero C751x, zero spills)
@@ -324,6 +335,22 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
 #pragma unroll
           for (int i = 0; i < 16; ++i) Scur[i] = Snxt[i];
           sCur = sNxt; stCur = stNxt;
+        } else if constexpr (overlapTail) {
+          const int last = (u + 1) % NST;
+          barWait(full + last, ((u + 1) / NST) & 1);
+          const uint32_t st = su(smem) + last * L::STAGE;
+          uint32_t tail[LAST_K / 4];
+          loadAndQK(tail, st, fullTiles);
+          wgWait1();
+          fenceF(o0); fenceF(o1);
+          if (lane == 0) barArrive(empty + sCur);
+          wgWait0();
+          softmaxAndScale(tail, fullTiles);
+          issuePVAndSumL(tail, st);
+          wgWait0();
+          fenceF(o0); fenceF(o1);
+          if (lane == 0) barArrive(empty + last);
+          ++u;  // Count the tail in addition to the loop increment.
         } else {
           wgWait0();
           fenceF(o0); fenceF(o1);
@@ -346,7 +373,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         if (lane == 0) barArrive(empty + s);
       }
     }
-    if constexpr (SHORT_K) {
+    if constexpr (SHORT_K && !overlapTail) {
       // Consume the same ring slot as a full tile. Omitted columns
       // have zero probability, so they contribute nothing to PV or L.
       const int s = u % NST;
@@ -426,10 +453,12 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; TOK90_RAN = true;
   const int QT = (n + BQ - 1) / BQ;
   p.items = (int)((size_t)((QT + R - 1) / R) * heads * rows);
-  const unsigned grid = SINGLE ? p.items : std::min(p.items, sms * MB);
+
   auto launch = [&](auto e8Tag, auto pipeTag) {
     constexpr bool E8 = decltype(e8Tag)::value, PIPE = decltype(pipeTag)::value;
     auto dispatch = [&](auto tail, auto samplesFirst) {
+      const dim3 grid = !SINGLE ? dim3(std::min(p.items, sms * MB)) :
+          (decltype(samplesFirst)::value ? dim3(rows, QT, heads) : dim3(QT, heads, rows));
       auto kernel = tok90K<R, NST, MB, E8, QKV, PIPE, decltype(tail)::value, decltype(samplesFirst)::value>;
 #ifdef LF_AF3_DIFF_PDL
       if constexpr (R == 1 && MB == 4 && !QKV) {
