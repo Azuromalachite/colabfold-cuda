@@ -7633,3 +7633,50 @@ The five --no-fp8 instruction checks resolved all 298910
 launches with no narrow instructions. All 2698 PDB, JSON and
 CSV comparisons matched the first old call per length and
 mode bytewise. AF3, EF2 and AF2 gates passed.
+
+### H100 PCIe, overlap host confidence scoring with the next head
+
+Adapted OPUS a644792b on top of the existing PDE guard. The two
+pinned slots hold three n × n matrices and up to 24 pLDDT values
+per token each. At 1,400 tokens that is 47,308,800 bytes total.
+An event on the original stream protects each slot. Queue the
+next sample before waiting for the previous one, then compute
+its scores and launch its existing writer. The final sample
+drains before the join. This hides up to four of the five host
+waits and reductions. Device copies still run in stream order.
+The ranking and output work stays inside the same timed interval.
+AF3_CONF_DEFER=0 selects synchronous readback. Single samples,
+structural and sharded runs, Chai, low-memory paths and inputs
+above 1,400 tokens retain their original route.
+
+Seven requests to one server alternated 261, 390, 522 (two seeds),
+261, 600, 390 and 261 tokens. All 148 files matched. At 522 the
+shared head saved the following times in ms over two warm ABBA
+groups, five samples, 11 passes and 50 steps for RoseTTAFold3.
+Whole-call differences this small can be noise.
+
+| Model | Head default / half | Total default / half |
+|---|---:|---:|
+| Boltz-2 | 2.85 / 4.20 | 4.90 / 7.15 |
+| RoseTTAFold3 | 4.70 / 5.10 | 0.10 / 3.35 |
+| OpenBind-0 | 3.75 / 4.95 | 1.80 / 3.55 |
+
+AF3 warm medians in ms on 5CAJ-A with MSA, seed 0, 11 passes,
+200 steps and five samples. Three ABBA groups after warmup.
+Old is 7615d8e2. Both ratios use 28175e1d default.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 937.90 → 935.00 | 1.467× | 1073.50 → 1068.85 | 1.283× |
+| 390 | 2588.4 | 1727.30 → 1724.00 | 1.501× | 1931.50 → 1932.75 | 1.339× |
+| 522 | 4217.0 | 2764.25 → 2762.55 | 1.526× | 3110.65 → 3106.95 | 1.357× |
+| 600 | 5464.4 | 3553.95 → 3545.90 | 1.541× | 4014.60 → 4010.30 | 1.363× |
+| 783 | 9491.3 | 6147.05 → 6144.75 | 1.545× | 6977.50 → 6973.95 | 1.361× |
+
+Geometric means were 1.516× and 1.340× against baseline,
+1.00165× and 1.00129× against 7615d8e2. Confidence alone saved
+8.40 / 7.80 ms at 783. At 390 half, the head improved but the
+total lost 1.25 ms. All 2,698 PDB, JSON and CSV comparisons were
+byte-identical. AF3, EF2 and AF2 gates passed.
+The five --no-fp8 traces resolved all 298,910 launches and
+found no kernels with narrow instructions.

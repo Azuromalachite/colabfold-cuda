@@ -536,7 +536,8 @@ inline void foldDualOutputs() {
 // pTM and ipTM off the PAE logits' per-pair GLOBAL TM terms: the best anchor's mean over the pairs it selects (ipTM:
 // other chains only), the anchors the tokens with frames (tokenFrameMask; AF3's pae_single_mask). shared/heads/tm-score.js.
 // out.tmTerm takes the INTERFACE terms (chain): what the chain-level scores are reduced from
-inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std::vector<float> chain, const float* seqMask, int n) {
+template <class Terms>
+inline void confidenceTm(ConfidenceOut& out, const Terms& term, std::vector<float> chain, const float* seqMask, int n) {
   std::vector<float> seqBuf;
   const float* seq = hostSeqMask(seqMask, n, seqBuf);
   const int* asym = M.i("batch.asymId");
@@ -560,7 +561,7 @@ inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std
 }
 // pLDDT off the head's single (and its mean over real atoms); headNorm the head's LayerNorm-or-none
 template <class HN>
-inline void confidencePlddt(ConfidenceOut& out, const float* single, int n, int Cs, HN&& headNorm) {
+inline void confidencePlddt(ConfidenceOut& out, const float* single, int n, int Cs, HN&& headNorm, float* host = nullptr) {
   const std::string P = "confidence";
   const int dense = std::min((int)M.meta("batch.dense"), 24);     // (the head's slots; a wider token: finishConfidencePlddt)
   const int PB = 50;
@@ -580,8 +581,8 @@ inline void confidencePlddt(ConfidenceOut& out, const float* single, int n, int 
     linear<float, float>(sln, pl, n, Cs, dense * PB, P + ".plddtLogits");
   float* plddt = scratch<float>("conf.plddt", (size_t)n * dense);
   expectationK<<<blocks((size_t)n * dense), 256, 0, STREAM>>>(pl, plddt, nullptr, (size_t)n * dense, PB, dpc, 0, 100.f);
-  out.plddt.resize((size_t)n * dense);
-  CK(cudaMemcpyAsync(out.plddt.data(), plddt, (size_t)n * dense * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  if (!host) { out.plddt.resize((size_t)n * dense); host = out.plddt.data(); }
+  CK(cudaMemcpyAsync(host, plddt, (size_t)n * dense * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
 }
 inline void finishConfidencePlddt(ConfidenceOut& out, int n, int dense) {
   if (dense > 24) {           // (boltz2's large modified residues; its pLDDT is the token's, the same in every slot)
@@ -610,10 +611,43 @@ inline void finishConfidencePlddt(ConfidenceOut& out, int n, int dense) {
   for (size_t i = 0; i < out.plddt.size(); ++i) if (mask[i]) { sum += out.plddt[i]; count += 1; }
   out.meanPlddt = sum / std::max(count, 1.0);
 }
+// Two reusable pinned buffers for regular multi-sample folds. The stream
+// copies all results before it reuses the device scratch. Only the owner
+// thread reads the slot, after queueing the next sample's confidence head.
+struct ConfidenceReadback {
+  float* pin = nullptr;
+  size_t capacity = 0;
+  cudaEvent_t ready = nullptr;
+
+  bool reserve(size_t count) {
+    if (count <= capacity) return true;
+    if (pin) { CK(lfFreeHost(pin)); pin = nullptr; capacity = 0; }
+    if (lfMallocHost(&pin, count * sizeof(float)) != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+    capacity = count;
+    if (!ready) CK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+    return true;
+  }
+
+  ConfidenceOut finish(const float* seqMask, int n, int dense) {
+    CK(cudaEventSynchronize(ready));
+    const size_t pairs = (size_t)n * n;
+    const float* pl = pin + 3 * pairs;
+    ConfidenceOut out;
+    out.plddt.assign(pl, pl + (size_t)n * std::min(dense, 24));
+    out.pae.assign(pin + 2 * pairs, pin + 3 * pairs);
+    finishConfidencePlddt(out, n, dense);
+    confidenceTm(out, pin, std::vector<float>(pin + pairs, pin + 2 * pairs), seqMask, n);
+    return out;
+  }
+};
+
 inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSingle, const float* targetFeat,
                                     const float* pseudoBeta, const float* seqMask, const float* pairMask, int n,
                                     bool consumeTrunkPair = false, const std::function<void()>& trunkPairRead = {},
-                                    bool needPde = true) {
+                                    bool needPde = true, ConfidenceReadback* slot = nullptr) {
   // trunkPairRead: called once the trunk's pair has been read for the last time here (copied, or re-embedded), so a
   // caller short of room can move it off the card for the rest of the head (af3.cu parks it in host memory)
   const std::string P = "confidence";
@@ -827,6 +861,17 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   }
   // pTM and ipTM off the PAE logits: per pair the expected TM term, then the best anchor's
   // mean over the pairs it selects (ipTM: other chains only). shared/heads/tm-score.js.
+  if (slot) {
+    // The fold writer consumes PAE, pLDDT and both TM matrices.
+    // Oracle and Chai heads with additional outputs stay synchronous.
+    if (needPde || tmOthers) { fprintf(stderr, "unexpected deferred confidence outputs\n"); lfExit(1); }
+    confidencePlddt(out, single, n, Cs, headNorm, slot->pin + 3 * pairs);
+    CK(cudaMemcpyAsync(slot->pin, tmTerm, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(slot->pin + pairs, tmChain, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(slot->pin + 2 * pairs, pae, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaEventRecord(slot->ready, STREAM));
+    return {};
+  }
   confidencePlddt(out, single, n, Cs, headNorm);
   std::vector<float> tmHost(pairs), chainHost(pairs);
   out.pae.resize(pairs);

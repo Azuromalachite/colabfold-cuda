@@ -1097,6 +1097,41 @@ static int foldMain(int argc, char** argv) {
       }).share();
     std::vector<std::future<void>> hostWork;
     foldAtoms();                     // (built here, before any thread reads it)
+    auto post = [&](std::unique_ptr<SampleDone> d, ConfidenceOut ck) {
+      d->ck = std::move(ck);
+      if (many) {
+        std::string tag = (seedList.size() > 1 ? "_seed" + std::to_string(d->sd) : std::string()) + "_sample" + std::to_string(d->sk);
+        d->path = out == "/dev/null" ? out : stem + tag + ext;
+      }
+      SampleDone* dp = d.get(); done.push_back(std::move(d));
+      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, contactText] {
+        dp->ss = dp->scoring.get();                    // AF3's clash and disorder terms, this sample's
+        dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
+        if (!many) return;
+        auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
+        if (dp->path != "/dev/null")
+          writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
+                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
+                           contactText.valid() ? &contactText.get() : nullptr);
+      }));
+    };
+
+    // Bound locked host memory to two samples, at most 46 MiB total.
+    static LF_TLS ConfidenceReadback slots[2];
+    static const bool defer = !(getenv("AF3_CONF_DEFER") && !atoi(getenv("AF3_CONF_DEFER")));
+    const size_t floats = (size_t)t.n * (3 * t.n + std::min(dense, 24));
+    const bool pipeline = defer && cn > 1 && !structural && shardedConf.empty() && t.n <= 1400 &&
+                          !M.flag("trunk.dialect.chaiConfidence") && !shortPair((size_t)t.n * t.n, t.C) &&
+                          slots[0].reserve(floats) && slots[1].reserve(floats);
+    std::unique_ptr<SampleDone> pending;
+    ConfidenceReadback* pendingSlot = nullptr;
+    auto drain = [&] {
+      if (!pending) return;
+      auto start = clock();
+      ConfidenceOut ready = pendingSlot->finish(t.seqMask, t.n, dense);
+      confMs += ms(start, clock());
+      post(std::move(pending), std::move(ready));
+    };
     for (int k = 0; k < (int)cn; ++k) {
       const uint64_t sd = runs[c0 + k].first; const int sk = runs[c0 + k].second;
       auto d = std::make_unique<SampleDone>();
@@ -1117,6 +1152,7 @@ static int foldMain(int argc, char** argv) {
       float* dBeta = scratch<float>("conf.beta", beta.size());
       CK(cudaMemcpyAsync(dBeta, beta.data(), beta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
       ConfidenceOut ck;
+      ConfidenceReadback* slot = pipeline ? &slots[k & 1] : nullptr;
       if (structural) {
         // OpenDDE's head on the RESIDUES (native OpenDDE v1's pair_output_space "residue": select_pair_output_branch hands
         // the confidence head the trunk's residue single and pair from before the structural expansion, the residue
@@ -1191,7 +1227,7 @@ static int foldMain(int argc, char** argv) {
                               if (last || !shortHere) return;
                               size_t f, tt; deviceMemInfo(&f, &tt);
                               if (f < (size_t)t.n * t.n * t.C * 2 + spareKept(tt, 20)) parkToHost(t.pair, trunkPairB);
-                            }, /*needPde=*/false);
+                            }, /*needPde=*/false, slot);
         // ...and short of room, the head's own pair goes once its sample is scored, or the next sample's call holds it
         // beside the unparked trunk pair and its triangle's b: 7,936 tokens on a 40 GB A100 ran out there, "trib.bbf
         // wants 16.12 GB" with conf.pair's 16.12 still held from the sample before (2026-12-01)
@@ -1202,23 +1238,14 @@ static int foldMain(int argc, char** argv) {
         }
       }
       confMs += ms(s1, clock());
-      d->ck = std::move(ck); d->sd = sd; d->sk = sk; d->k = k;
-      if (many) {
-        std::string tag = (seedList.size() > 1 ? "_seed" + std::to_string(sd) : std::string()) + "_sample" + std::to_string(sk);
-        d->path = out == "/dev/null" ? out : stem + tag + ext;
-      }
-      SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, many, n = t.n, dense, &contact, contactText] {
-        dp->ss = dp->scoring.get();                    // AF3's clash and disorder terms, this sample's
-        dp->score = rankingScore(dp->ck.ptm, dp->ck.iptm, dp->ss);
-        if (!many) return;
-        auto order = writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
-        if (dp->path != "/dev/null")
-          writeConfidences(dp->path, order, n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
-                           dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
-                           contactText.valid() ? &contactText.get() : nullptr);
-      }));
+      d->sd = sd; d->sk = sk; d->k = k;
+      drain();
+      if (slot) {
+        pending = std::move(d);
+        pendingSlot = slot;
+      } else post(std::move(d), std::move(ck));
     }
+    drain();
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
     for (auto& w : hostWork) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
