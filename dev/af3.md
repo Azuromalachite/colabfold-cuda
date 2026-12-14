@@ -8068,3 +8068,78 @@ The producer waited for eight warp arrivals before refilling a
 stage. No spills at 90 / 96 registers. The best 261 result
 still took 3.09× / 2.67× the arithmetic floor. Keep the
 persistent control on this board.
+
+### H100 PCIe, interleaved projection and gate in the triangle input
+
+Adapt OPUS 8affff89 and 82bb6854. Pack alternating 64-column
+groups of projection and gate at weight load. One m64n128
+result now holds both operands of the gated product. Release
+the accumulator after each group of 32 channels of a and b.
+The register savings let three warpgroups share the 128 KiB
+weights, with two stages of input per group. For BF16 output,
+wait for the first 64-channel block to drain before reusing
+the input stage. Preserve the FP32 sigmoid and multiply, the
+two-group path for biased or externally packed weights, and
+the existing packed short edges. AF3_TIN3=0 disables the change.
+
+Use bash dev/probes/toutgin90.sh --input 261 390 522 783 to
+time both layouts with synthetic K-major weights. TIN_REF=a19a7e2a
+selects the previous source as control. Both plane buffers,
+including padding, matched byte for byte in both directions
+at 200, 261, 268, 272, 390, 522, 600, 783, 1305 and 1400 in
+both modes. PROBE_MASK=1 supplies a varying mask. PROBE_BIAS=1
+exercises the default path's two-group bias fallback. Both
+checks passed too.
+
+The initial kernel kept the optional bias path and used 168
+registers per thread. At 522 the outgoing projection went
+from 159.33 to 144.31 µs default but 175.33 to 183.02 µs half.
+Specializing for no bias reduced registers to 144 / 146 with
+no spills. In that sweep the outgoing half kernel took 172.10
+µs. Moving the store wait ahead of the matrix wait gave 175.10.
+Writing 32-channel groups with one store still in flight took
+190.72. Removing the mask branch too gave 177.57 and reduced
+the default gain at 261. Keep the mask and 64-channel stores.
+
+Final isolated times in µs. The HBM estimate counts one BF16
+pair read and both padded plane writes over real rows. At 522
+the tensor estimate is 53.03 µs in both modes. HBM dominates.
+
+| Tokens | Mode | Outgoing old → new | Incoming old → new | HBM |
+|---:|---|---:|---:|---:|
+| 261 | Default | 37.86 → 37.14 | 39.09 → 38.37 | 18.64 |
+| 261 | Half | 50.31 → 48.49 | 52.54 → 50.53 | 27.25 |
+| 522 | Default | 162.31 → 135.15 | 163.74 → 134.61 | 72.39 |
+| 522 | Half | 179.08 → 171.87 | 184.42 → 172.78 | 106.85 |
+| 783 | Default | 342.93 → 281.12 | 343.31 → 277.54 | 161.27 |
+| 783 | Half | 381.19 → 364.96 | 393.89 → 365.89 | 238.79 |
+| 1305 | Default | 915.84 → 741.67 | 924.36 → 741.78 | 444.39 |
+| 1305 | Half | 1040.37 → 977.92 | 1061.67 → 1012.66 | 665.09 |
+
+AF3 warm medians in ms on one complex per call using cropped or
+repeated 5CAJ-A with MSAs, 11 passes and five samples of 200 steps.
+Old is a19a7e2a. Both ratios use 28175e1d default. Three ABBA
+blocks after warmup except at 1305, which used one block.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 916.30 → 914.90 | 1.499× | 1050.60 → 1048.95 | 1.307× |
+| 390 | 2588.4 | 1687.75 → 1674.75 | 1.546× | 1898.30 → 1894.35 | 1.366× |
+| 522 | 4217.0 | 2712.55 → 2687.75 | 1.569× | 3048.15 → 3039.70 | 1.387× |
+| 600 | 5464.4 | 3467.95 → 3444.45 | 1.586× | 3939.25 → 3936.20 | 1.388× |
+| 783 | 9491.3 | 5957.40 → 5912.40 | 1.605× | 6761.15 → 6745.75 | 1.407× |
+| 1305 | 28802.1 | 18960.95 → 18838.40 | 1.529× | 20696.65 → 20670.65 | 1.393× |
+
+Geometric means across all six lengths were 1.5553× and
+1.3745×. Relative to the previous build the gains were
+0.66% and 0.18%. Individual half gains are small. At 600
+the three paired blocks disagreed on direction. At 783 all
+three blocks improved in both modes. Mean NVML board energy
+fell by 13.01 / 2.60 J per request there. At 522 the 1184
+tin90K calls took 188.92 → 160.01 ms default and 225.83 →
+217.46 ms half. OpenBind-0 at 522 went from 2702.25 to
+2683.10 ms and from 3053.95 to 3047.15 ms in two ABBA blocks.
+
+All 2888 AF3 file comparisons matched. The six --no-fp8 traces
+resolved all 346689 launches with no narrow instructions.
+AF3, EF2 and AF2 gates passed.

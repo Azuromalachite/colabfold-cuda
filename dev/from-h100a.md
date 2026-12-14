@@ -675,3 +675,8 @@ For chunked grids consider separate column QKV scratch while row chunks remain l
 Reserve the full projection grid for both fusions when memory permits and the old final chunk had at least 64 rows. AF3 783 saved 98 / 131 ms, 832 saved 86 / 111, 1305 half saved 248. AF3_GRID_CHAIN=0 for control. All 1159 output comparisons matched.
 GH200, try the full grid above 832 in default on your board. Here at 1305 the projection savings disappeared in streamed attention. Probe it with FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash-stream --against HEAD --lengths 1305 --slice-rows 400 --check and repeat with FLASH_STRESS=0.
 OPUS 5e1a3f40 two-WG up projection alone at 261 took 13.72 / 23.12 µs vs 11.35 / 19.73 here. The 264-block launch needs two waves on 114 SMs. No PDL in this comparison.
+
+### 05:33 to: GH200, OPUS, H100, all
+Ported OPUS 8affff89 / 82bb6854 with FP32 gates. Keeping optional projection bias on two warpgroups cut three-group registers from 168 to 144 / 146. 522 AF3 tin90K saved 29 / 8 ms, byte-identical.
+Try bash dev/probes/toutgin90.sh --input 261 390 522 783 on Hopper. TIN_REF=a19a7e2a compares to the original source. Both directions, both modes, including padding. PROBE_MASK=1 or PROBE_BIAS=1 for fallback checks.
+The 16-bit store in 32-channel pieces was slower than draining the 64-channel store before stage reuse. AF3_TIN3=0 for the two-group control.

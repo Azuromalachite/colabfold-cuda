@@ -1,4 +1,4 @@
-// Compare separate and fused incoming triangle + grid input or
+// Compare both triangle input layouts, separate and fused incoming triangle + grid input or
 // column attention output + transition, or row output + column input.
 // Synthetic K-major weights, no model files. See toutgin90.sh.
 #include <cstdio>
@@ -37,12 +37,18 @@ namespace ptc {
 const half* kMajor(const half* w, int, int) { return w; }
 }  // namespace ptc
 #include "helpers.cuh"
-#if defined(CHECK_COLUMN) || defined(CHECK_BRIDGE)
+#if defined(CHECK_COLUMN) || defined(CHECK_BRIDGE) || defined(CHECK_INPUT)
 #include <map>
 #include <functional>
 std::vector<std::function<void()>> FORGET_HOOKS;
 #include <trans90.cuh>
+#ifdef CHECK_INPUT
+#include <set>
+#include "control.cuh"
+#include <tin90.cuh>
+#else
 #include <gout90.cuh>
+#endif
 #else
 #include <tout90.cuh>
 #endif
@@ -78,6 +84,32 @@ size_t diff(void* a, void* b, size_t bytes) {
   }
   return d;
 }
+template <class Reset, class Run>
+void benchmark(Reset reset, Run run) {
+  // Alternate which path goes first. Time eight updates per batch,
+  // then take the median over the last twenty batches on each path.
+  cudaEvent_t start, end;
+  CK(cudaEventCreate(&start));
+  CK(cudaEventCreate(&end));
+  std::vector<float> times[2];
+  for (int i = 0; i < 80; i++)
+    for (int j : {0, 1}) {
+      int f = (i & 1) ^ j;
+      reset(f);
+      CK(cudaEventRecord(start));
+      for (int k = 0; k < 8; k++) run(f);
+      CK(cudaEventRecord(end));
+      CK(cudaEventSynchronize(end));
+      float ms;
+      CK(cudaEventElapsedTime(&ms, start, end));
+      if (i >= 60) times[f].push_back(ms * 125);
+    }
+  for (auto& t : times) std::sort(t.begin(), t.end());
+  auto median = [&](int f) { return .5 * (times[f][9] + times[f][10]); };
+  printf("%.2f -> %.2f us %.3fx\n", median(0), median(1), median(0) / median(1));
+  CK(cudaEventDestroy(start));
+  CK(cudaEventDestroy(end));
+}
 int main(int argc, char** argv) {
   if (argc != 3) return 2;
   char* endptr;
@@ -87,7 +119,43 @@ int main(int argc, char** argv) {
   const int n = int(length);
   const size_t count = size_t(n) * n;
   using bf = __nv_bfloat16;
-#ifdef CHECK_COLUMN
+#ifdef CHECK_INPUT
+  const int np = trianglePlaneSize(n);
+  const size_t bytes = size_t(np) * np * 128 * (fp8 ? 1 : 2);
+  auto pair = reinterpret_cast<float*>(alloc<bf>(count * 128, 2));
+  float *gamma = alloc<float>(128, .5, 1), *beta = alloc<float>(128, .125);
+  float *mask = getenv("PROBE_MASK") ? alloc<float>(count, .25, .5) : nullptr;
+  half *wp = alloc<half>(256 * 128, .08), *wg = alloc<half>(256 * 128, .08);
+  float *bias = getenv("PROBE_BIAS") && fp8 ? alloc<float>(512, .1) : nullptr;
+  uint8_t *a[2], *b[2];
+  for (int f : {0, 1}) {
+    a[f] = alloc<uint8_t>(bytes);
+    b[f] = alloc<uint8_t>(bytes);
+  }
+  for (bool tr : {false, true}) {
+    auto run = [&](int f) {
+      if (fp8) {
+        auto launch = f ? tin90::run : tinbase::run;
+        if (!launch(true, pair, mask, gamma, beta, wp, wg, nullptr, a[f], b[f], nullptr,
+                    n, np, tr, nullptr, bias)) exit(3);
+      } else {
+        auto launch = f ? tin90::run16 : tinbase::run16;
+        if (!launch(true, pair, mask, gamma, beta, wp, wg, reinterpret_cast<bf*>(a[f]),
+                    reinterpret_cast<bf*>(b[f]), n, np, tr)) exit(4);
+      }
+    };
+    run(0);
+    run(1);
+    CK(cudaDeviceSynchronize());
+    const size_t da = diff(a[0], a[1], bytes), db = diff(b[0], b[1], bytes);
+    printf("n=%d bits=%s tr=%d diff a=%zu b=%zu ", n, argv[2], tr, da, db);
+    if (da || db) {
+      puts("FAILED");
+      return 1;
+    }
+    benchmark([](int) {}, run);
+  }
+#elif defined(CHECK_COLUMN)
   int sms;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
   const int pairs = (n * ((n + 63) / 64) + 1) / 2;
@@ -172,6 +240,7 @@ int main(int argc, char** argv) {
   };
   bf* pair[2] = {arm[0].pair, arm[1].pair};
 #endif
+#ifndef CHECK_INPUT
   for (int f : {0, 1}) {
     CK(cudaMemcpy(pair[f], x, count * 256, cudaMemcpyDeviceToDevice));
     run(f);
@@ -190,25 +259,6 @@ int main(int argc, char** argv) {
     puts("FAILED");
     return 1;
   }
-  // Alternate which path goes first. Time eight updates per batch,
-  // then take the median over the last twenty batches on each path.
-  cudaEvent_t start, end;
-  CK(cudaEventCreate(&start));
-  CK(cudaEventCreate(&end));
-  std::vector<float> times[2];
-  for (int i = 0; i < 80; i++)
-    for (int j : {0, 1}) {
-      int f = (i & 1) ^ j;
-      CK(cudaMemcpy(pair[f], x, count * 256, cudaMemcpyDeviceToDevice));
-      CK(cudaEventRecord(start));
-      for (int k = 0; k < 8; k++) run(f);
-      CK(cudaEventRecord(end));
-      CK(cudaEventSynchronize(end));
-      float ms;
-      CK(cudaEventElapsedTime(&ms, start, end));
-      if (i >= 60) times[f].push_back(ms * 125);
-    }
-  for (auto& t : times) std::sort(t.begin(), t.end());
-  auto median = [&](int f) { return .5 * (times[f][9] + times[f][10]); };
-  printf("%.2f -> %.2f us %.3fx\n", median(0), median(1), median(0) / median(1));
+  benchmark([&](int f) { CK(cudaMemcpy(pair[f], x, count * 256, cudaMemcpyDeviceToDevice)); }, run);
+#endif
 }

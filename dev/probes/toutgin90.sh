@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run with bash dev/probes/toutgin90.sh [--column|--bridge] [length ...] on Hopper.
+# Run with bash dev/probes/toutgin90.sh [--column|--bridge|--input] [length ...] on Hopper.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 d=$(mktemp -d)
@@ -10,7 +10,19 @@ trap 'rm -rf "$d"' EXIT
 # Use tri90.py transition-gated for grids that already used the quad reduction.
 flags=()
 bits=(8 16)
-if [[ ${1:-} == --bridge ]]; then
+if [[ ${1:-} == --input ]]; then
+  shift
+  flags=(-DCHECK_INPUT)
+  # Compile a second copy with its own weight cache so the two
+  # layouts can alternate without changing the model or the driver.
+  if [[ -n ${TIN_REF:-} ]]; then
+    git show "$TIN_REF:af3/src/tin90.cuh" | sed 's/tin90/tinbase/g' >"$d/control.cuh"
+  else
+    sed -e 's/tin90/tinbase/g' -e '/^inline bool threeGroups()/,/^}/s/return on;/return false;/' \
+      af3/src/tin90.cuh >"$d/control.cuh"
+    grep -q 'inline bool threeGroups()' "$d/control.cuh"
+  fi
+elif [[ ${1:-} == --bridge ]]; then
   shift
   flags=(-DCHECK_BRIDGE)
 elif [[ ${1:-} == --column ]]; then
