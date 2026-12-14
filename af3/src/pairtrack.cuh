@@ -1133,8 +1133,18 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
   releaseScratch({ "trib." });
   if (mg::splitting(pair)) mg::exchange(!outgoing, n, C, PAIR16 ? 2 : 4, np, 8);
 }
-inline int trianglePlaneSize(int n) {
+#include "tc272.cuh"
+
+inline void pairContract(int np, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p) {
+  if (np == 272 && (C == 128 || C == 256) && tc272::enabled())
+    tc272::contract(C, alpha, a, b, p);
+  else
+    triContractTN(np, (size_t)np * np, C, alpha, a, b, p, true);
+}
+
+inline int trianglePlaneSize(int n, int C) {
   int np8 = (n + 15) / 16 * 16;
+  if (np8 == 272 && (C == 128 || C == 256) && tc272::enabled()) return np8;
   {
     static const bool lp32 = !(getenv("AF3_LP32") && !atoi(getenv("AF3_LP32")));
     static const int faster32[] = { 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008 };
@@ -1177,8 +1187,8 @@ inline void triangle256(float* pair, const float* mask, int n, int np8, const st
   const size_t cs8 = (size_t)np8 * np8;
   uint8_t* ab8 = scratch<uint8_t>("tri.ab90f8", 2 * cs8 * C);
   tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", ab8, nullptr, n, np8, !outgoing, true);
-  if (outgoing) triContractTN(np8, cs8, C, 1.f, ab8, ab8 + cs8 * C, pb, true);
-  else triContractTN(np8, cs8, C, 1.f, ab8 + cs8 * C, ab8, pb, true);
+  const auto* b8 = ab8 + cs8 * C;
+  pairContract(np8, C, 1.f, outgoing ? ab8 : b8, outgoing ? b8 : ab8, pb);
   tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output);
 }
 
@@ -1274,7 +1284,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       // (...a Hopper card: to the next 32 at the padded sizes where cuBLASLt's FP8 contraction is 7%+ faster there than on the
       // odd 16 below - ef2/src/trunk.cuh's table, the same sizes at 128 planes as at 256 (us a call, 128: 272 20 / 288 18, 304
       // 25 / 320 21, 528 81 / 544 65, 688 151 / 704 105). AF3_LP32=0 for 16)
-      const int np8 = trianglePlaneSize(n);
+      const int np8 = trianglePlaneSize(n, C);
       const size_t cs8 = (size_t)np8 * np8;
       if (C == tri90::CZ && hopperTriangle16(n)) {
         triangle256Bf16(pair, mask, n, np8, pre, outgoing, alpha, into(pair));
@@ -1297,8 +1307,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         if (C == 128 && PAIR16 && fp8TriHopper() && into(pair) == pair &&
             tin90::run(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                        Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing)) {
-          if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, true);
-          else triContractTN(np8, cs8, C, alpha, b8, a8, pb, true);
+          pairContract(np8, C, alpha, outgoing ? a8 : b8, outgoing ? b8 : a8, pb);
           tout90::runGated(true, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                            W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                            Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8, nullptr, nullptr, grid);
@@ -1341,8 +1350,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             });
           }
           // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with the transposed operands, sum_k b'[i][k] a'[j][k])
-          if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, f8);
-          else triContractTN(np8, cs8, C, alpha, b8, a8, pb, f8);
+          pairContract(np8, C, alpha, outgoing ? a8 : b8, outgoing ? b8 : a8, pb);
           if (in8) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                                         Wh(pre + ".outputProjection"), t2q, into(pair), n, np8);
           else triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),

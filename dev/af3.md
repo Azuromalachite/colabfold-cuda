@@ -10737,3 +10737,122 @@ The standalone command above reproduced the served PDB. All
 177 kernels across 28,694 traced launches passed the half
 instruction audit. AF3, EF2 and AF2 gates passed again with
 the same local CCD records for the bond check.
+
+### H100 PCIe, overlap consecutive products and split the QK reduction
+
+At c5025aed, the 522-token AF3 grid attention took 489 ms
+over 1,184 calls in a profiled forward. The isolated mixed grid
+took about 354 µs against floors of 97.3 µs tensor, 107.8 HBM
+and 65.6 L2. Use `FLASH_VARY=1 FLASH_QBIAS=1 TRI90_SOAK_MS=300`
+with `flash8` (add `--short-grid` for 261 and 390) and `flash16`.
+
+* Issue QK before retiring the preceding PV. With two commits and
+  wait_group 1, release the previous slot while QK is in flight.
+  At 522 the ratios were 1.001× default and 0.997× half. Waiting
+  for both before releasing the slot gave 1.002/0.997×. Combining
+  the two products into one commit gave 1.002/0.996×. The latter
+  took 353.52/416.67 µs against HBM floors of 107.8/143.6 µs.
+* Instead split each full QK along the key axis. Commit each part
+  independently and start the maximum reduction after wait_group 1.
+  SASS confirmed VHMNMX between the waits. For 32+32, 48+16 and
+  16+48 keys the default ratios were 0.983/0.982/0.975× at 522.
+  Separate maximum chains joined at the end recovered 0.988× and
+  0.983× for the first two splits. Even the faster one took
+  352.73 µs against 348.34 µs in its paired control. None of the
+  splits improved 261 or 390 in either precision.
+
+All 48 comparisons were byte-identical. Keep the existing overlap
+of bias loads with PV and the single QK tile.
+
+### H100 PCIe, resident 272-column triangle products with FP32 partial sums
+
+At 522 the 1,184 FP8 triangle contractions accounted for
+125.89 ms of the profiled forward. At 261 a 288-square product
+on 128 channels spends about 24 µs against a 21.59 µs HBM
+estimate (two FP8 inputs, one BF16 output). Reducing the plane to
+272 lowers that estimate to 19.25 µs. It also removes padding
+from both the producer and consumer.
+
+* With the existing cuBLASLt call, shrinking all dimensions and
+  strides gave 0.923× at 261, 0.844× at 390 and 0.766× at 522.
+  Keeping both strides but trimming only K gave 0.952/0.981/0.980×.
+  Trimming the output rows alone gave 1.045/1.036/0.918×.
+  Trying other cuBLASLt plans recovered 1.080× at 261 with both
+  output axes trimmed and the original strides.
+* The resident-B implementation from 6eba5c3e gave 1.118× at 261
+  and 1.095× at 522, but a single uninterrupted FP8 MMA chain
+  differed from the current product in 652,700 and 4,436,860 live
+  BF16 values respectively on varied inputs. At 390 it also lost
+  time, 60.16 → 73.56 µs against a 41.64 µs HBM estimate.
+* Keep separate accumulators, adding each 128-wide partial sum in
+  FP32. That reproduced the 261 reference. Intervals of 64 or 256
+  did not. Four warpgroups spilled 352 bytes per thread, taking
+  57.18 µs. Two warpgroups took 26.15 µs with no spills. Assign
+  each of the first 114 channels to one block and split the
+  remaining channels into five 64-row blocks each. That brought
+  26.15 down to 22.13 µs. Issuing the first two independent
+  partial products as a group gave 22.03 µs. Three warpgroups
+  covering 96 columns each took 23.30 µs.
+* With two warpgroups the entire pair of input planes fits in
+  shared memory along with two output buffers. Remove the ring
+  and its reuse barriers. Issuing B then A took 21.92 µs, issuing
+  them from separate warps 21.44 µs, issuing one A tile before B
+  21.40 µs. Narrowing each half of B from 144 to 136 columns
+  gave 21.30/21.06/21.60 µs. Keep independent A and B issuers.
+* At 522 the FP32 partial sums with two warpgroups and 176 columns
+  per group gave 108.69 µs against 109.06 µs and a 72.55 µs HBM
+  estimate. Assigning the partial wave whole planes took 116.02 µs,
+  splitting its row work two ways took 110.80 µs. Keep cuBLASLt
+  outside the 272 plane.
+
+Run the commands at the top of `dev/probes/tc272.cu` to test the
+production header against the old 288-plane cuBLASLt call. On
+257–272 tokens at 128 and 256 channels with scales 1 and 1/n,
+all 64 comparisons matched every BF16 bit, including padding.
+Both graph comparisons also matched. At 261, five measured ABBA
+blocks gave 24.69 → 21.47 µs and 55.58 → 50.07 µs respectively.
+These graph replays reuse the buffers, so the HBM calculations
+are traffic estimates for a cold plane.
+
+In a profiled ABBA block at 261 the 1,184 AF3 contractions took
+33.96 → 29.16 ms, the input projection 54.91 → 51.71 ms and
+the gated output 52.63 → 50.58 ms. Chai-1's contractions took
+66.69 → 62.24 ms. Fourteen other device functions changed machine
+code in this build, including Chai-1 triangle projections.
+
+The commit title uses a **direct comparison at 261 tokens**.
+Alternate default 28175e1d with the candidate in four measured
+ABBA blocks per mode after a warmup block. Default AF3 took
+1403.05 → 850.25 ms (1.650×), half took 1405.55 → 997.30 ms
+(1.409×). Only the candidate used `--no-fp8` in the second test.
+These figures describe the affected window only.
+
+Separately, measure the incremental change against c5025aed. The
+table uses independent five-call default 28175e1d baselines.
+The GPU clock varied across runs. For each old/new pair use one
+warmup ABBA then five blocks for default AF3, three for half AF3
+and default Chai-1, two elsewhere. All are warm forward medians
+in ms, one 5CAJ A complex with its MSA, five samples, 11 passes
+and 200 steps except 50 for RoseTTAFold3. Chai-1 uses 11 recycles,
+second order, excluding ESM-2.
+
+| Model | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---|---:|---:|---:|---:|---:|
+| af3 | 1366.8 | 842.45 → 834.30 | 1.638× | 997.25 → 992.95 | 1.377× |
+| chai1 | 3859.9 | 1597.00 → 1577.50 | 2.447× | 2133.05 → 2132.05 | 1.810× |
+| boltz2 | 2341.1 | 1307.55 → 1292.75 | 1.811× | 1616.75 → 1615.10 | 1.450× |
+| openbind0 | 1422.4 | 865.20 → 855.70 | 1.662× | 993.80 → 996.55 | 1.427× |
+| rosettafold3 | 996.6 | 589.50 → 581.55 | 1.714× | 663.85 → 664.25 | 1.500× |
+| opendde | 3987.9 | 2521.75 → 2521.25 | 1.582× | 3324.75 → 3325.30 | 1.199× |
+
+All five default AF3 blocks improved, saving 5.35 to 11.75 ms.
+Half is a control. Its medians ranged from 0.4% faster to 0.3%
+slower. OpenDDE uses BF16 for its 384-channel contraction by
+default. Although the isolated FP8 variant gained 13% at 384
+channels and 5% at 512, keep those precision choices unchanged.
+
+All 2,888 comparisons of PDB, JSON and CSV files matched. Another
+665 matched at 256, 257, 268, 272 and 280 tokens, with two copies
+of sliced inputs for the last three. Six half traces resolved
+351,472 launches without narrow math. AF3, EF2 and AF2 gates
+passed using local CCD records for the AF3 bond check.

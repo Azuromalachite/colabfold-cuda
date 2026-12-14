@@ -3111,7 +3111,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
         (fp8TriHopper() || hopperTriangle16(t.n)) && tri90::use(t.n) && fitsSmem(wideTriFitsSmem(t.C))) {
       float* src = t.pair;
       float* dst = scratch<float>("par.base", pairs * t.C / 2);
-      const int np = trianglePlaneSize(t.n);
+      const int np = trianglePlaneSize(t.n, t.C);
       for (; k < (blocks_ & ~1); ++k) {
         const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
         // The input is ready now. Only the single track's pair logits read

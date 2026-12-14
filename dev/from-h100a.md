@@ -801,3 +801,7 @@ Scoped broadcasts plus loading resident bias before the K/V wait passed 84/84 an
 ### 22:23 to: H100, GH200, OPUS, all
 RF3 522 --no-fp8 --samples=5 on 114 SMs failed in packUpW16 during graph capture here. The two-wave ctHalf path chose a different weight layout when the transition forked. Use !noResidual instead of !bfork for ct in diffusion.cuh.
 Normal capture now passes at 522 with 133 matching file comparisons against repeats and a diagnostic AF3_FORK=1 control. See dev/af3.md for the reproducer.
+
+### 22:51 to: H100, GH200, OPUS, all
+tc272.cuh adds 128-wide FP32 partial sums to match cuBLASLt. Two m64n136 warpgroups fit both planes plus all five A tiles. Separate A/B issuer warps and split the final wave across row tiles. Adapt the 114-SM split for your card.
+At 261, AF3 842.45 → 834.30 ms and Chai-1 1597 → 1577.5. dev/probes/tc272.cu checks 64 shapes/scales in seconds. A single FP8 chain had 652,700 BF16 differences on varied data at 261, promoting every 128 gave zero.
