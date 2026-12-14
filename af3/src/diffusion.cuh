@@ -585,7 +585,9 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
                   const TI* __restrict__ scale, const TI* __restrict__ shift, int lds, TO* __restrict__ out,
                   int C, int period, bool noRes = false,
                   const TI* __restrict__ scale2 = nullptr, const TI* __restrict__ shift2 = nullptr, TO* __restrict__ out2 = nullptr,
-                  const TI* __restrict__ y2 = nullptr, const TI* __restrict__ gate2 = nullptr, float e8 = 0.f) {
+                  const TI* __restrict__ y2 = nullptr, const TI* __restrict__ gate2 = nullptr, float e8 = 0.f,
+                  int yK = 0, const int16_t* __restrict__ yInv = nullptr,
+                  int y2K = 0, const int16_t* __restrict__ y2Inv = nullptr) {
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     if (oN | oR) { scale += oN; shift += oN; if (scale2) { scale2 += oN; shift2 += oN; } if (gate) gate += oR; if (gate2) gate2 += oR; } }
   if constexpr (NW == 6 && std::is_same_v<TO, half> && std::is_same_v<TI, half>) {
@@ -597,25 +599,67 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
     uint4 sc8 = __ldg(reinterpret_cast<const uint4*>(scale + (size_t)pr * lds + c));
     uint4 sh8 = __ldg(reinterpret_cast<const uint4*>(shift + (size_t)pr * lds + c));
     if (y) {
-      uint4 yy8 = __ldg(reinterpret_cast<const uint4*>(y + (size_t)r * 768 + c));
-      uint4 g8 = __ldg(reinterpret_cast<const uint4*>(gate + (size_t)pr * ldg + c));
-      const half2* yh = (const half2*)&yy8; const half2* gh = (const half2*)&g8;
-      float2 y0 = __half22float2(yh[0]), y1 = __half22float2(yh[1]), y2_ = __half22float2(yh[2]), y3 = __half22float2(yh[3]);
-      float2 g0 = __half22float2(gh[0]), g1 = __half22float2(gh[1]), g2_ = __half22float2(gh[2]), g3 = __half22float2(gh[3]);
-      float4 u0 = make_float4(x0.x + y0.x * sigm(g0.x), x0.y + y0.y * sigm(g0.y), x0.z + y1.x * sigm(g1.x), x0.w + y1.y * sigm(g1.y));
-      float4 u1 = make_float4(x1.x + y2_.x * sigm(g2_.x), x1.y + y2_.y * sigm(g2_.y), x1.z + y3.x * sigm(g3.x), x1.w + y3.y * sigm(g3.y));
-      if (y2) {
-        uint4 yy8b = __ldg(reinterpret_cast<const uint4*>(y2 + (size_t)r * 768 + c));
-        uint4 g8b = __ldg(reinterpret_cast<const uint4*>(gate2 + (size_t)pr * ldg + c));
-        const half2* yhb = (const half2*)&yy8b; const half2* ghb = (const half2*)&g8b;
-        float2 yb0 = __half22float2(yhb[0]), yb1 = __half22float2(yhb[1]), yb2 = __half22float2(yhb[2]), yb3 = __half22float2(yhb[3]);
-        float2 gb0 = __half22float2(ghb[0]), gb1 = __half22float2(ghb[1]), gb2 = __half22float2(ghb[2]), gb3 = __half22float2(ghb[3]);
-        u0.x += yb0.x * sigm(gb0.x); u0.y += yb0.y * sigm(gb0.y); u0.z += yb1.x * sigm(gb1.x); u0.w += yb1.y * sigm(gb1.y);
-        u1.x += yb2.x * sigm(gb2.x); u1.y += yb2.y * sigm(gb2.y); u1.z += yb3.x * sigm(gb3.x); u1.w += yb3.y * sigm(gb3.y);
+      float4 u0 = x0, u1 = x1;
+      bool dirty = false;
+      if (yInv) {
+        uint4 iv = __ldg(reinterpret_cast<const uint4*>(yInv + c));
+        if ((iv.x & iv.y & iv.z & iv.w) != 0xffffffffu) {
+          const int16_t* ks = reinterpret_cast<const int16_t*>(&iv);
+          const half* yr = y + (size_t)r * yK;
+          const half* gr = gate + (size_t)pr * ldg;
+          if (ks[0] >= 0) u0.x += __half2float(__ldg(yr + ks[0])) * sigm(__half2float(__ldg(gr + ks[0])));
+          if (ks[1] >= 0) u0.y += __half2float(__ldg(yr + ks[1])) * sigm(__half2float(__ldg(gr + ks[1])));
+          if (ks[2] >= 0) u0.z += __half2float(__ldg(yr + ks[2])) * sigm(__half2float(__ldg(gr + ks[2])));
+          if (ks[3] >= 0) u0.w += __half2float(__ldg(yr + ks[3])) * sigm(__half2float(__ldg(gr + ks[3])));
+          if (ks[4] >= 0) u1.x += __half2float(__ldg(yr + ks[4])) * sigm(__half2float(__ldg(gr + ks[4])));
+          if (ks[5] >= 0) u1.y += __half2float(__ldg(yr + ks[5])) * sigm(__half2float(__ldg(gr + ks[5])));
+          if (ks[6] >= 0) u1.z += __half2float(__ldg(yr + ks[6])) * sigm(__half2float(__ldg(gr + ks[6])));
+          if (ks[7] >= 0) u1.w += __half2float(__ldg(yr + ks[7])) * sigm(__half2float(__ldg(gr + ks[7])));
+          dirty = true;
+        }
+      } else {
+        uint4 yy8 = __ldg(reinterpret_cast<const uint4*>(y + (size_t)r * 768 + c));
+        uint4 g8 = __ldg(reinterpret_cast<const uint4*>(gate + (size_t)pr * ldg + c));
+        const half2* yh = (const half2*)&yy8; const half2* gh = (const half2*)&g8;
+        float2 y0 = __half22float2(yh[0]), y1 = __half22float2(yh[1]), y2_ = __half22float2(yh[2]), y3 = __half22float2(yh[3]);
+        float2 g0 = __half22float2(gh[0]), g1 = __half22float2(gh[1]), g2_ = __half22float2(gh[2]), g3 = __half22float2(gh[3]);
+        u0 = make_float4(x0.x + y0.x * sigm(g0.x), x0.y + y0.y * sigm(g0.y), x0.z + y1.x * sigm(g1.x), x0.w + y1.y * sigm(g1.y));
+        u1 = make_float4(x1.x + y2_.x * sigm(g2_.x), x1.y + y2_.y * sigm(g2_.y), x1.z + y3.x * sigm(g3.x), x1.w + y3.y * sigm(g3.y));
+        dirty = true;
       }
-      *(float4*)(act + (size_t)r * 768 + c) = u0;
-      *(float4*)(act + (size_t)r * 768 + c + 4) = u1;
-      if (!noRes) { x0 = u0; x1 = u1; }
+      if (y2) {
+        if (y2Inv) {
+          uint4 iv2 = __ldg(reinterpret_cast<const uint4*>(y2Inv + c));
+          if ((iv2.x & iv2.y & iv2.z & iv2.w) != 0xffffffffu) {
+            const int16_t* ks = reinterpret_cast<const int16_t*>(&iv2);
+            const half* yr = y2 + (size_t)r * y2K;
+            const half* gr = gate2 + (size_t)pr * ldg;
+            if (ks[0] >= 0) u0.x += __half2float(__ldg(yr + ks[0])) * sigm(__half2float(__ldg(gr + ks[0])));
+            if (ks[1] >= 0) u0.y += __half2float(__ldg(yr + ks[1])) * sigm(__half2float(__ldg(gr + ks[1])));
+            if (ks[2] >= 0) u0.z += __half2float(__ldg(yr + ks[2])) * sigm(__half2float(__ldg(gr + ks[2])));
+            if (ks[3] >= 0) u0.w += __half2float(__ldg(yr + ks[3])) * sigm(__half2float(__ldg(gr + ks[3])));
+            if (ks[4] >= 0) u1.x += __half2float(__ldg(yr + ks[4])) * sigm(__half2float(__ldg(gr + ks[4])));
+            if (ks[5] >= 0) u1.y += __half2float(__ldg(yr + ks[5])) * sigm(__half2float(__ldg(gr + ks[5])));
+            if (ks[6] >= 0) u1.z += __half2float(__ldg(yr + ks[6])) * sigm(__half2float(__ldg(gr + ks[6])));
+            if (ks[7] >= 0) u1.w += __half2float(__ldg(yr + ks[7])) * sigm(__half2float(__ldg(gr + ks[7])));
+            dirty = true;
+          }
+        } else {
+          uint4 yy8b = __ldg(reinterpret_cast<const uint4*>(y2 + (size_t)r * 768 + c));
+          uint4 g8b = __ldg(reinterpret_cast<const uint4*>(gate2 + (size_t)pr * ldg + c));
+          const half2* yhb = (const half2*)&yy8b; const half2* ghb = (const half2*)&g8b;
+          float2 yb0 = __half22float2(yhb[0]), yb1 = __half22float2(yhb[1]), yb2 = __half22float2(yhb[2]), yb3 = __half22float2(yhb[3]);
+          float2 gb0 = __half22float2(ghb[0]), gb1 = __half22float2(ghb[1]), gb2 = __half22float2(ghb[2]), gb3 = __half22float2(ghb[3]);
+          u0.x += yb0.x * sigm(gb0.x); u0.y += yb0.y * sigm(gb0.y); u0.z += yb1.x * sigm(gb1.x); u0.w += yb1.y * sigm(gb1.y);
+          u1.x += yb2.x * sigm(gb2.x); u1.y += yb2.y * sigm(gb2.y); u1.z += yb3.x * sigm(gb3.x); u1.w += yb3.y * sigm(gb3.y);
+          dirty = true;
+        }
+      }
+      if (dirty) {
+        *(float4*)(act + (size_t)r * 768 + c) = u0;
+        *(float4*)(act + (size_t)r * 768 + c + 4) = u1;
+        if (!noRes) { x0 = u0; x1 = u1; }
+      }
     }
     float s = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
     float ss = (x0.x * x0.x + x0.y * x0.y + x0.z * x0.z + x0.w * x0.w) +
@@ -677,11 +721,30 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
   float4 sc, sh;
   if (out) { sc = load4(scale + (size_t)pr * lds + c); sh = load4(shift + (size_t)pr * lds + c); }
   if (y) {
-    float4 yy = load4(y + (size_t)r * CC + c), g = load4(gate + (size_t)pr * ldg + c);
-    float4 u = make_float4(x.x + yy.x * sigm(g.x), x.y + yy.y * sigm(g.y), x.z + yy.z * sigm(g.z), x.w + yy.w * sigm(g.w));
+    float4 u = x;
+    if (yInv) {
+      int16_t k0 = __ldg(yInv + c + 0), k1 = __ldg(yInv + c + 1), k2 = __ldg(yInv + c + 2), k3 = __ldg(yInv + c + 3);
+      const TI* yr = y + (size_t)r * yK; const TI* gr = gate + (size_t)pr * ldg;
+      if (k0 >= 0) u.x += toF(__ldg(yr + k0)) * sigm(toF(__ldg(gr + k0)));
+      if (k1 >= 0) u.y += toF(__ldg(yr + k1)) * sigm(toF(__ldg(gr + k1)));
+      if (k2 >= 0) u.z += toF(__ldg(yr + k2)) * sigm(toF(__ldg(gr + k2)));
+      if (k3 >= 0) u.w += toF(__ldg(yr + k3)) * sigm(toF(__ldg(gr + k3)));
+    } else {
+      float4 yy = load4(y + (size_t)r * CC + c), g = load4(gate + (size_t)pr * ldg + c);
+      u = make_float4(x.x + yy.x * sigm(g.x), x.y + yy.y * sigm(g.y), x.z + yy.z * sigm(g.z), x.w + yy.w * sigm(g.w));
+    }
     if (y2) {
-      float4 yy2 = load4(y2 + (size_t)r * CC + c), g2 = load4(gate2 + (size_t)pr * ldg + c);
-      u.x += yy2.x * sigm(g2.x); u.y += yy2.y * sigm(g2.y); u.z += yy2.z * sigm(g2.z); u.w += yy2.w * sigm(g2.w);
+      if (y2Inv) {
+        int16_t k0 = __ldg(y2Inv + c + 0), k1 = __ldg(y2Inv + c + 1), k2 = __ldg(y2Inv + c + 2), k3 = __ldg(y2Inv + c + 3);
+        const TI* yr = y2 + (size_t)r * y2K; const TI* gr = gate2 + (size_t)pr * ldg;
+        if (k0 >= 0) u.x += toF(__ldg(yr + k0)) * sigm(toF(__ldg(gr + k0)));
+        if (k1 >= 0) u.y += toF(__ldg(yr + k1)) * sigm(toF(__ldg(gr + k1)));
+        if (k2 >= 0) u.z += toF(__ldg(yr + k2)) * sigm(toF(__ldg(gr + k2)));
+        if (k3 >= 0) u.w += toF(__ldg(yr + k3)) * sigm(toF(__ldg(gr + k3)));
+      } else {
+        float4 yy2 = load4(y2 + (size_t)r * CC + c), g2 = load4(gate2 + (size_t)pr * ldg + c);
+        u.x += yy2.x * sigm(g2.x); u.y += yy2.y * sigm(g2.y); u.z += yy2.z * sigm(g2.z); u.w += yy2.w * sigm(g2.w);
+      }
     }
     *(float4*)(act + (size_t)r * CC + c) = u;
     if (!noRes) x = u;
@@ -1017,7 +1080,8 @@ template <class TO, class TI>
 void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* scale, const TI* shift,
                    int lds, TO* out, int rows, int C, int period, bool noRes = false,
                    const TI* scale2 = nullptr, const TI* shift2 = nullptr, TO* out2 = nullptr,
-                   const TI* y2 = nullptr, const TI* gate2 = nullptr) {
+                   const TI* y2 = nullptr, const TI* gate2 = nullptr,
+                   int yK = 0, const int16_t* yInv = nullptr, int y2K = 0, const int16_t* y2Inv = nullptr) {
   if (C % 128 == 0 && C / 4 <= 1024 && ldg % 4 == 0 && lds % 4 == 0) {
     auto launch = [&](auto rawTag) {
       constexpr bool R = decltype(rawTag)::value;
@@ -1026,7 +1090,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
         if constexpr (std::is_same_v<TO, half> && std::is_same_v<TI, half>) {
           static const bool adalnS8 = !(getenv("AF3_ADALN_S8") && !atoi(getenv("AF3_ADALN_S8")));
           static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
-          const bool sampleGridOk = y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
+          const bool sampleGridOk = !yK && !y2K && y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
                                     rows == 5 * period && hopperKernels() && tri90::smCount() >= 114;
           if (ADALN_E8 > 0.f) {
             if (sampleGridOk && !out2 && adalnS8) {
@@ -1051,9 +1115,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                                   scale2, shift2, out2, y2, gate2, ADALN_E8, aProp);
               return;
             }
-            gatedAddAdaLnVecK<TO, TI, R, 6, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8); return;
+            gatedAddAdaLnVecK<TO, TI, R, 6, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8, yK, yInv, y2K, y2Inv); return;
           }
-          if (ADALN_E8B > 0.f && out2) { gatedAddAdaLnVecK<TO, TI, R, 6, false, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B); return; }
+          if (ADALN_E8B > 0.f && out2) { gatedAddAdaLnVecK<TO, TI, R, 6, false, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B, yK, yInv, y2K, y2Inv); return; }
           if (sampleGridOk && (!fp8TriHopper() || adalnS8)) {
             static const bool preCond = !(getenv("AF3_PRECOND") && !atoi(getenv("AF3_PRECOND")));
             static const int preActEnv = getenv("AF3_PREACT") ? atoi(getenv("AF3_PREACT")) : -1;
@@ -1086,9 +1150,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             return;
           }
         }
-        gatedAddAdaLnVecK<TO, TI, R, 6><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2);
-      } else if (C == 384) gatedAddAdaLnVecK<TO, TI, R, 3><<<rows, 96, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 384, period, noRes, scale2, shift2, out2, y2, gate2);
-      else gatedAddAdaLnVecK<TO, TI, R, 0><<<rows, C / 4, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2);
+        gatedAddAdaLnVecK<TO, TI, R, 6><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, 0.f, yK, yInv, y2K, y2Inv);
+      } else if (C == 384) gatedAddAdaLnVecK<TO, TI, R, 3><<<rows, 96, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 384, period, noRes, scale2, shift2, out2, y2, gate2, 0.f, yK, yInv, y2K, y2Inv);
+      else gatedAddAdaLnVecK<TO, TI, R, 0><<<rows, C / 4, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2, 0.f, yK, yInv, y2K, y2Inv);
     };
     if (ADA_RAW) launch(std::true_type{});
     else launch(std::false_type{});
@@ -1096,6 +1160,34 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
     if (ADA_RAW) gatedAddAdaLnK<TO, true><<<rows, 256, C * 4, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2);
     else gatedAddAdaLnK<TO><<<rows, 256, C * 4, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2);
   } else { fprintf(stderr, "gatedAddAdaLn: no f16-input kernel for %d channels\n", C); lfExit(1); }
+}
+// Static output-channel pruning helpers for diffusion TokenTransformer ConditionedTransitionBlocks:
+// compute column L2^2 norms of [I, C] ffwTransition2, slice active columns, and scatter-add final residual.
+__global__ void colNorm2K(const float* __restrict__ W, int I, int C, float* __restrict__ outNorm2) {
+  int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= C) return;
+  float s = 0.f;
+  for (int i = 0; i < I; ++i) { float v = W[(size_t)i * C + c]; s += v * v; }
+  outNorm2[c] = s;
+}
+__global__ void gatherColsStridedK(const float* __restrict__ src, int srcLd, float* __restrict__ dst, int dstLd,
+                                   int rows, int K, const int16_t* __restrict__ activeIdx) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)rows * K) return;
+  int r = (int)(t / K), k = (int)(t % K);
+  int c = activeIdx[k];
+  dst[(size_t)r * dstLd + k] = src[(size_t)r * srcLd + c];
+}
+template <class TI>
+__global__ void addGatedScatterK(float* __restrict__ x, const TI* __restrict__ y, const TI* __restrict__ gate,
+                                 int ld, size_t rows, int C, int K, int period, const int16_t* __restrict__ activeIdx) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * K) return;
+  unsigned r = (unsigned)(t / K);
+  int k = (int)(t - (size_t)r * K);
+  unsigned pr = r < (unsigned)period ? r : r % (unsigned)period;
+  int c = __ldg(activeIdx + k);
+  x[(size_t)r * C + c] += toF(__ldg(y + t)) * sigm(toF(__ldg(gate + (size_t)pr * ld + k)));
 }
 // x += y * sigmoid(gate) with the gate read at a row stride, row r % period
 template <class TI>
@@ -1302,6 +1394,14 @@ inline void addExtraBiasHalf(half* out, int heads, int n, int stride) {
 }
 inline void refreshSuperBlockBias(int sb, int n);
 inline void refreshBlockBias(int b, int n);
+struct PrunedFfw {
+  int K = 0;                           // 0 = unpruned (full C); else active channels padded to multiple of 16 (< C)
+  int zAttOff = 0;                     // column offset of block's attention gate in gRaw
+  int zFfwOff = 0;                     // column offset of block's transition gate in gRaw
+  std::string wDown;                   // synthetic sliced ffwTransition2 weight [I, K]
+  int16_t* activeIdx = nullptr;        // device [K]: sorted active channel indices in [0, C)
+  int16_t* invIdx = nullptr;           // device [C]: invIdx[c] = k if active, else -1
+};
 struct TransformerCache {
   bool ready = false; int n = 0, nblocks = 0;
   // on a card short of room the biases are not kept for all blocks: the LayerNorm'd pair is, in f16, and
@@ -1314,6 +1414,8 @@ struct TransformerCache {
   int stride = 0;
   std::string wNorm, wRaw;             // synthetic weight names
   float *bNorm, *bRaw;                 // the matching biases (zero where none)
+  int ldr = 0;                         // total columns of wRaw / gRaw (shrunk when transition channels are pruned)
+  std::vector<PrunedFfw> ffwPrune;     // per-block static output-channel pruning state
 };
 inline LF_TLS TransformerCache TCACHE;
 
@@ -1332,19 +1434,94 @@ inline void prepareTransformer(const float* pairCond, int n) {
   tc.nblocks = (int)names.size();
   if (tc.wNorm.empty() || (!DIFF_HALF && !WF.count(tc.wNorm)) || (DIFF_HALF && !WH.count(tc.wNorm) && !WF.count(tc.wNorm))) {
     static LF_TLS bool hooked = false;
-    if (!hooked) { FORGET_HOOKS.push_back([] { TCACHE.wNorm.clear(); TCACHE.wRaw.clear(); }); hooked = true; }
+    if (!hooked) {
+      FORGET_HOOKS.push_back([] {
+        TCACHE.wNorm.clear(); TCACHE.wRaw.clear(); TCACHE.ldr = 0;
+        for (auto& pf : TCACHE.ffwPrune) {
+          if (pf.activeIdx) CK(lfFree(pf.activeIdx));
+          if (pf.invIdx) CK(lfFree(pf.invIdx));
+        }
+        TCACHE.ffwPrune.clear();
+      });
+      hooked = true;
+    }
+    for (auto& pf : tc.ffwPrune) {
+      if (pf.activeIdx) CK(lfFree(pf.activeIdx));
+      if (pf.invIdx) CK(lfFree(pf.invIdx));
+    }
+    tc.ffwPrune.assign(tc.nblocks, PrunedFfw{});
+    // Static output-channel pruning for diffusion ConditionedTransitionBlocks (b_to_a + output_projection):
+    // if < 80% of ffwTransition2 output channels have norm >= 0.10 * max_norm, slice to K_b (padded to mult of 16).
+    if (C % 128 == 0 && C / 4 <= 1024 && tc.nblocks > 0) {
+      float* dNorms = nullptr;
+      CK(cudaMalloc(&dNorms, (size_t)tc.nblocks * C * sizeof(float)));
+      for (int b = 0; b < tc.nblocks; ++b) {
+        const std::string wn2 = names[b] + ".ffwTransition2";
+        int Ib = (int)(lenW(wn2) / C);
+        colNorm2K<<<blocks(C), 256, 0, STREAM>>>(W(wn2), Ib, C, dNorms + (size_t)b * C);
+      }
+      std::vector<float> hNorms((size_t)tc.nblocks * C);
+      CK(cudaMemcpyAsync(hNorms.data(), dNorms, (size_t)tc.nblocks * C * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+      CK(cudaStreamSynchronize(STREAM));
+      CK(cudaFree(dNorms));
+      for (int b = 0; b < tc.nblocks; ++b) {
+        const float* n2 = hNorms.data() + (size_t)b * C;
+        float maxN2 = 0.f;
+        for (int c = 0; c < C; ++c) if (n2[c] > maxN2) maxN2 = n2[c];
+        if (!(maxN2 > 0.f)) continue;
+        const float thresh2 = 0.01f * maxN2;   // (0.10 * max_norm)^2
+        int nActive = 0;
+        for (int c = 0; c < C; ++c) if (n2[c] >= thresh2) ++nActive;
+        if (nActive <= 0 || nActive * 10 >= C * 8) continue;
+        int K = (nActive + 15) / 16 * 16;
+        if (K >= C) continue;
+        std::vector<int> order(C);
+        for (int c = 0; c < C; ++c) order[c] = c;
+        std::nth_element(order.begin(), order.begin() + K, order.end(), [&](int a, int d) { return n2[a] > n2[d]; });
+        order.resize(K);
+        std::sort(order.begin(), order.end());
+        std::vector<int16_t> hActive(K), hInv(C, (int16_t)-1);
+        for (int k = 0; k < K; ++k) { hActive[k] = (int16_t)order[k]; hInv[order[k]] = (int16_t)k; }
+        auto& pf = tc.ffwPrune[b];
+        pf.K = K;
+        CK(devMalloc(&pf.activeIdx, (size_t)K * sizeof(int16_t)));
+        CK(devMalloc(&pf.invIdx, (size_t)C * sizeof(int16_t)));
+        CK(cudaMemcpyAsync(pf.activeIdx, hActive.data(), (size_t)K * sizeof(int16_t), cudaMemcpyHostToDevice, STREAM));
+        CK(cudaMemcpyAsync(pf.invIdx, hInv.data(), (size_t)C * sizeof(int16_t), cudaMemcpyHostToDevice, STREAM));
+        const std::string wn2 = names[b] + ".ffwTransition2";
+        int Ib = (int)(lenW(wn2) / C);
+        float* wd = poolAlloc((size_t)Ib * K);
+        CONCAT_POOL.insert(wd);
+        gatherColsStridedK<<<blocks((size_t)Ib * K), 256, 0, STREAM>>>(W(wn2), C, wd, K, Ib, K, pf.activeIdx);
+        pf.wDown = wn2 + ".pruned~";
+        deviceWeight(pf.wDown, wd, (size_t)Ib * K);
+        if (DIFF_HALF) {
+          Wh(pf.wDown);
+          CONCAT_POOL.erase(wd);
+          CK(cudaFreeAsync(wd, STREAM));
+          WF.erase(pf.wDown);
+        }
+      }
+    }
+    size_t rawOff = 0;
+    for (int b = 0; b < tc.nblocks; ++b) {
+      tc.ffwPrune[b].zAttOff = (int)rawOff; rawOff += C;
+      tc.ffwPrune[b].zFfwOff = (int)rawOff; rawOff += tc.ffwPrune[b].K ? tc.ffwPrune[b].K : C;
+    }
+    tc.ldr = (int)rawOff;
     // the folded weights, once per process, built on the device from its copy of the weights (on
     // the host this was 250 ms of every first fold): rows are the conditioning's Cc channels, then
     // the biases (the GEMM's input carries a column of ones - the add after it was 60 us a step at
     // 261 tokens), then zero rows up to a multiple of 8 so the f16 GEMM's leading dimension stays
     // aligned (K = 385 put cuBLAS on a slow kernel and the whole step got slower)
     int Ca = (Cc + 1 + 7) / 8 * 8;
-    size_t ldn = (size_t)tc.nblocks * 4 * C, ldr = (size_t)tc.nblocks * 2 * C;
+    size_t ldn = (size_t)tc.nblocks * 4 * C, ldr = (size_t)tc.ldr;
     float* wn = poolAlloc((size_t)Ca * ldn); float* wr = poolAlloc((size_t)Ca * ldr);
     CONCAT_POOL.insert(wn); CONCAT_POOL.insert(wr);
     CK(cudaMemsetAsync(wn, 0, (size_t)Ca * ldn * 4, STREAM)); CK(cudaMemsetAsync(wr, 0, (size_t)Ca * ldr * 4, STREAM));
     for (int b = 0; b < tc.nblocks; ++b) {
       const std::string& B = names[b];
+      const auto& pf = tc.ffwPrune[b];
       for (int slot = 0; slot < 2; ++slot) {
         std::string pre = B + (slot ? ".ffw" : ".");
         // [scale | shift] for this block's (slot 0) attention or (slot 1) transition LN, the LN
@@ -1359,11 +1536,19 @@ inline void prepareTransformer(const float* pairCond, int n) {
         if (hasW(pre + "SingleCondShift"))
           CK(cudaMemcpyAsync(wn + (size_t)Cc * ldn + (size_t)b * 4 * C + slot * 2 * C + C, W(pre + "SingleCondShift"),
                              C * 4, cudaMemcpyDeviceToDevice, STREAM));
-        // the zero-init gate: raw weights and its bias
-        CK(cudaMemcpy2DAsync(wr + (size_t)b * 2 * C + slot * C, ldr * 4, W(pre + "AdaptiveZeroCondWeights"), C * 4,
-                             C * 4, Cc, cudaMemcpyDeviceToDevice, STREAM));
-        CK(cudaMemcpyAsync(wr + (size_t)Cc * ldr + (size_t)b * 2 * C + slot * C, W(pre + "AdaptiveZeroCondBias"),
-                           C * 4, cudaMemcpyDeviceToDevice, STREAM));
+        // the zero-init gate: raw weights and its bias (sliced to K active channels when pruned)
+        if (slot == 1 && pf.K > 0) {
+          gatherColsStridedK<<<blocks((size_t)Cc * pf.K), 256, 0, STREAM>>>(
+              W(pre + "AdaptiveZeroCondWeights"), C, wr + pf.zFfwOff, (int)ldr, Cc, pf.K, pf.activeIdx);
+          gatherColsStridedK<<<blocks((size_t)pf.K), 256, 0, STREAM>>>(
+              W(pre + "AdaptiveZeroCondBias"), C, wr + (size_t)Cc * ldr + pf.zFfwOff, (int)ldr, 1, pf.K, pf.activeIdx);
+        } else {
+          size_t zOff = slot ? (size_t)pf.zFfwOff : (size_t)pf.zAttOff;
+          CK(cudaMemcpy2DAsync(wr + zOff, ldr * 4, W(pre + "AdaptiveZeroCondWeights"), C * 4,
+                               C * 4, Cc, cudaMemcpyDeviceToDevice, STREAM));
+          CK(cudaMemcpyAsync(wr + (size_t)Cc * ldr + zOff, W(pre + "AdaptiveZeroCondBias"),
+                             C * 4, cudaMemcpyDeviceToDevice, STREAM));
+        }
       }
     }
     tc.wNorm = T + ".condNorm~"; tc.wRaw = T + ".condRaw~";
@@ -1690,7 +1875,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   int heads = (int)M.meta(Tn + ".heads"), D = (int)M.meta(Tn + ".dimension"), Wd = heads * D;
   int perSuper = (int)M.meta(Tn + ".blocksPerSuperBlock"), factor = (int)M.meta(Tn + ".transitionFactor");
   size_t pairs = (size_t)n * n;
-  int ldn = tc.nblocks * 4 * C, ldr = tc.nblocks * 2 * C;
+  int ldn = tc.nblocks * 4 * C, ldr = tc.ldr;
   size_t rows = (size_t)n * NS;                    // every sample's tokens; the conditioning is shared
   // every block's conditioning, two GEMMs over [x | 1] (the biases are the weights' last row)
   int Ca = (Cc + 1 + 7) / 8 * 8;
@@ -1845,10 +2030,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   bool prevFused = false;      // (the previous block's down projection already added its residual and made this block's x: ctln90)
   for (int b = 0; b < tc.nblocks; ++b) {
     std::string B = Tn + ".superBlocks." + std::to_string(b / perSuper) + ".blocks." + std::to_string(b % perSuper);
-    const T* g = gNorm + (size_t)b * 4 * C; const T* z = gRaw + (size_t)b * 2 * C;
+    const auto& pf = tc.ffwPrune[b];
+    const T* g = gNorm + (size_t)b * 4 * C; const T* z = gRaw + pf.zAttOff;
     // the previous block's transition residual, fused with this block's first adaptive LN
-    const T* zPrevAtt = b > 0 ? gRaw + (size_t)(b - 1) * 2 * C : nullptr;
-    const T* zPrev = b > 0 ? gRaw + (size_t)(b - 1) * 2 * C + C : nullptr;
+    const T* zPrevAtt = b > 0 ? gRaw + tc.ffwPrune[b - 1].zAttOff : nullptr;
+    const T* zPrev = b > 0 ? gRaw + tc.ffwPrune[b - 1].zFfwOff : nullptr;
+    const int prevK = b > 0 ? tc.ffwPrune[b - 1].K : 0;
+    const int16_t* prevInv = b > 0 ? tc.ffwPrune[b - 1].invIdx : nullptr;
+    const int prevProjLd = prevK ? prevK : C;
     if (tok) qkvg = (T*)qS[b % 2]->local;
     // (a block whose transition reads the block's INPUT - Chai-1, RoseTTAFold 3 - on a Hopper card: that second output written
     // e4m3 at x16 for upSwiglu90K, the fused FP8 widening + SwiGLU. AF3_NR8=0 for the f16 path)
@@ -1866,11 +2055,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(att, C) : nullptr, zPrevAtt ? at(zPrevAtt, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n, false,
                          at(g + 2 * C, ldn), at(g + 3 * C, ldn), nr8 ? reinterpret_cast<T*>(nrTn8) : at(tn, C),
-                         b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr);
+                         b > 0 ? at(proj, prevProjLd) : nullptr, zPrev ? at(zPrev, ldr) : nullptr,
+                         0, nullptr, prevK, prevInv);
         ADALN_E8B = 0.f;
       } else if (!prevFused)
-        gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
-                         at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n);
+        gatedAddAdaLn<T, T>(at(act, C), b > 0 ? at(proj, prevProjLd) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
+                            at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n, false,
+                            nullptr, nullptr, nullptr, nullptr, nullptr, prevK, prevInv);
     }
     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
@@ -2127,7 +2318,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       bool down8 = false;
       if constexpr (std::is_same_v<T, half>) {
         static const bool on = fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
-        if (on && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
+        if (!pf.K && on && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
           static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
           static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
           (void)hook;
@@ -2158,9 +2349,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (!down8) {
         if (!upSwF16Done) swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
         bool dDone = false;
+        if (pf.K) {
+          linear<T, T>(at(gated, I), at(proj, pf.K), grows, I, pf.K, pf.wDown);
+          dDone = true;
+        }
         if constexpr (std::is_same_v<T, half>) {
           static const bool downOn = getenv("AF3_CTLN") && atoi(getenv("AF3_CTLN")) >= 2;   // (the down projection too: 48-row tiles stream 590 KB of weights a CTA - L2-bound, slower)
-          if (downOn && attLnDone && ctln90::use(krows, I)) {      // this block's transition residual and the next block's first LN
+          if (!dDone && downOn && attLnDone && ctln90::use(krows, I)) {      // this block's transition residual and the next block's first LN
             const bool last = b + 1 == tc.nblocks;
             const T* gN = gNorm + (size_t)(b + 1) * 4 * C;
             ctln90::run(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), krows, I, at(act, C), at(z + C, ldr), ldr,
@@ -2200,10 +2395,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   }
   // the last block's transition residual
   if (krows && !prevFused) {
-    const T* zLastAtt = gRaw + (size_t)(tc.nblocks - 1) * 2 * C;
-    const T* zLast = zLastAtt + C;
+    const auto& pfLast = tc.ffwPrune[tc.nblocks - 1];
+    const T* zLastAtt = gRaw + pfLast.zAttOff;
+    const T* zLast = gRaw + pfLast.zFfwOff;
     size_t gw = (C & 3) == 0 && (ldr & 3) == 0 && (size_t)krows * C < (1ull << 32) ? ((size_t)krows * C) >> 2 : (size_t)krows * C;
-    if (noResidual)
+    if (pfLast.K) {
+      if (noResidual)
+        addGatedStridedK<T><<<blocks(gw), 256, 0, STREAM>>>(at(act, C), at(att, C), at(zLastAtt, ldr),
+                                                            ldr, krows, C, n);
+      addGatedScatterK<T><<<blocks((size_t)krows * pfLast.K), 256, 0, STREAM>>>(
+          at(act, C), at(proj, pfLast.K), at(zLast, ldr), ldr, krows, C, pfLast.K, n, pfLast.activeIdx);
+    } else if (noResidual)
       addGatedStridedK<T><<<blocks(gw), 256, 0, STREAM>>>(at(act, C), at(att, C), at(zLastAtt, ldr),
                                                           ldr, krows, C, n, at(proj, C), at(zLast, ldr));
     else if (std::is_same_v<T, half> && DT_DEFER_LAST && !tok && C == 768)
