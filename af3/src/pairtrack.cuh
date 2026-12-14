@@ -1581,8 +1581,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #include "glu90.cuh"
 #include "glu80.cuh"
 #include "glu256_bf16.cuh"
+#include "glu256_fp8.cuh"
 #include "triattn128_bf16.cuh"
 #include "triattn128_tma.cuh"
+#include "triattn256_tma.cuh"
 template <class T>
 // rowsMost: the most rows this call site is ever handed (an MSA's trunk.Smax x tokens) - its whole-rows levers are
 // decided against that, so a pass with few rows cannot take room a later pass with more needs elsewhere; NEVER_WHOLE
@@ -1651,6 +1653,14 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   if constexpr (std::is_same_v<T, half>) {
     // 256 channels: LN, the widening and SwiGLU in one kernel (fused256.cuh), then the second GEMM with the
     // residual as its beta - the [rows, 2I] widening never written
+    if (!xnGiven && PAIR16 && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS &&
+        !hopperKernels() && fp8Tensor() && glu256fp8::use(C, I)) {
+      glu256fp8::run(reinterpret_cast<const __nv_bfloat16*>(pairRow(x, 0, C)),
+                     W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                     Wh(pre + ".transition1"), Wh(pre + ".transition2"),
+                     reinterpret_cast<__nv_bfloat16*>(pairRow(into(x), 0, C)), rows, I);
+      return;
+    }
     if (!xnGiven && PAIR16 && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS && glu256bf16::use(C, I)) {
       glu256bf16::run(reinterpret_cast<const __nv_bfloat16*>(pairRow(x, 0, C)),
                       W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
@@ -2148,6 +2158,32 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             n, tr, swapBias, fp8Attn());
       } else {
         triattn128tma::run(
+            pairRow(pair, 0, C),
+            pairRow(into(pair), 0, C),
+            W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+            Wh(pre + ".qProjection"), Wh(pre + ".kProjection"), Wh(pre + ".vProjection"),
+            Wh(pre + ".gatingQuery"), gateBias,
+            Wh(pre + ".pairBiasProjection"), Wh(pre + ".outputProjection"), outBias,
+            n, tr, swapBias, fp8Attn());
+      }
+      return;
+    }
+    if (C == 256 && Wd == 256 && heads == 8 && D == 32 &&
+        (!fp8Attn() || triattn256tma::useFp8()) && !hopperKernels() && !RESIDUAL_UNTRANSPOSED &&
+        (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && !shortPair(pairs, C) && triattn256tma::use(n)) {
+      const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
+      const float* outBias = hasW(pre + ".outputProjectionBias") ? W(pre + ".outputProjectionBias") : nullptr;
+      if (PAIR16) {
+        triattn256tma::run(
+            reinterpret_cast<const __nv_bfloat16*>(pairRow(pair, 0, C)),
+            reinterpret_cast<__nv_bfloat16*>(pairRow(into(pair), 0, C)),
+            W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+            Wh(pre + ".qProjection"), Wh(pre + ".kProjection"), Wh(pre + ".vProjection"),
+            Wh(pre + ".gatingQuery"), gateBias,
+            Wh(pre + ".pairBiasProjection"), Wh(pre + ".outputProjection"), outBias,
+            n, tr, swapBias, fp8Attn());
+      } else {
+        triattn256tma::run(
             pairRow(pair, 0, C),
             pairRow(into(pair), 0, C),
             W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
