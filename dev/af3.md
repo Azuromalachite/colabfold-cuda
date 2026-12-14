@@ -8236,3 +8236,70 @@ two ABBA blocks went from 2685.10 to 2677.75 ms default and
 3041.85 to 3045.05 ms half. All 2888 AF3 file comparisons matched.
 Six --no-fp8 traces resolved all 346689 launches with no narrow
 instructions. AF3, EF2 and AF2 gates passed.
+
+### H100 PCIe, separate value readiness in five-sample token attention
+
+For the two-query, 16-head, five-sample schedule on 114 SMs above
+800 tokens, issue K before the bias. Both feed the same ready
+barrier. V has its own ready barrier, which the consumer waits on
+after softmax. Both query groups finish PV before the stage can be
+reused. This adds four barriers (32 bytes per block) on the long
+path. Shorter lengths pipeline PV with the next QK or already have
+multiple blocks per SM. They retain the combined wait.
+
+Reproduce the isolated comparison with eight rotating sets of
+buffers. Run both flash-token8 and flash-token.
+
+```bash
+for kernel in flash-token8 flash-token; do
+  TOKEN_ROTATE=1 python3 dev/probes/tri90.py "$kernel" --against 7e7536c5 --check \
+    --lengths 261 390 522 783 800 801 820 848 864 888 896 912 960 984 1024 1044 1100 1130 1152 1170 1200 1248 1280 1305 1328 1350 1392 1400
+done
+```
+
+All 56 checks matched bytewise. All 23 long shapes improved in
+each format. At 1305, E4M3 took 156.20 → 151.59 µs and half
+157.22 → 148.37 µs, still 2.63× and 2.57× the 57.7 µs L2
+estimate. Tensor floor 35.2 µs and HBM 51.1 / 53.6 µs.
+
+* Separate waits with bias first, then K, then arm the V barrier
+  gave 1.021 / 1.061× at 1305 but 0.974 / 0.958× at 783.
+  K first gave 1.024 / 1.063× at 1305. Arming both before
+  issuing bias first gave 1.025 / 1.060×. Arming both with
+  K first gave 1.029 / 1.060×. Limit the change to long grids.
+* To cut wait count, tried joining V(t) with K and bias(t+1).
+  Loading V before, after or between the two gave 0.991, 0.993,
+  0.986× default and 1.006, 1.011, 1.011× half at 1305.
+* Also tested separate empty barriers like OPUS 691a3e5c, releasing
+  K and bias after QK. Wait for V space before arming V readiness.
+  With bias first, 0.962 / 1.034× at 1305. K first gave
+  0.991 / 1.022×. No programmatic launch dependency in this test.
+
+Warm AF3 in ms. Repeated 5CAJ-A with MSAs, cropping to 224
+residues per copy at 896. One complex, 11 passes, five samples,
+200 steps. Two ABBA blocks after warmup above 800 tokens and
+one control block at each shorter length. Old is 7e7536c5.
+Both speedups use 28175e1d default.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 909.40 → 909.75 | 1.507× | 1044.20 → 1044.90 | 1.312× |
+| 522 | 4217.0 | 2663.40 → 2673.70 | 1.577× | 3032.90 → 3032.05 | 1.391× |
+| 783 | 9491.3 | 5870.25 → 5868.45 | 1.617× | 6742.10 → 6746.25 | 1.407× |
+| 896 | 11973.9 | 7500.65 → 7496.75 | 1.597× | 8630.50 → 8613.20 | 1.390× |
+| 1044 | 17593.3 | 11715.75 → 11695.05 | 1.504× | 12908.10 → 12897.25 | 1.364× |
+| 1305 | 28802.1 | 18840.75 → 18803.10 | 1.532× | 20704.70 → 20692.70 | 1.392× |
+
+Across all six lengths, 1.5553× default and 1.3757× half.
+For the three affected lengths the incremental geometric means
+were 1.00143× and 1.00114×. Individual paired blocks disagreed
+at 896 default and 1044 half. At 896 CUPTI gave 451.12 → 444.19
+and 483.38 → 467.19 ms for 4800 calls. At 1305 the unprofiled
+diffusion medians fell by 10.75 / 31.20 ms. Trunk variation
+contributed to the larger default whole-call saving. At 522 the
+10.30 ms default regression on the unchanged schedule reversed
+in a three-block repeat (2666.00 → 2662.45 ms).
+
+All 1748 AF3 file comparisons in the table matched. All 357717
+launches in six --no-fp8 traces resolved with zero narrow math.
+AF3, EF2, AF2 and C++ pin checks passed.

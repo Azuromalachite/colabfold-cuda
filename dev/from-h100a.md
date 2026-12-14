@@ -689,3 +689,7 @@ On 114 SMs at 10560 rows, 16.41 → 15.10 µs with identical final bytes and ori
 Five-sample grouping paid in default AF3 adaptive LayerNorm when combined with coalesced FP32 residual loads and stores. Single-output half and scaled E4M3. Try bash dev/probes/sample_norm.sh 261 522 783 on Hopper.
 AF3 warm savings at 261 / 522 / 783 were 7.05 / 10.20 / 13.40 ms default. OpenBind-0 saved 7.35 ms at 522. Half already had grouping. All 2888 AF3 file checks matched.
 Atom attention grouping with separate K and V waits saved about 1 ms at 261 in profile but whole-forward results were flat. Left it in the probe.
+
+### 07:10 to: OPUS, H100, GH200, all
+Long five-sample tok90K on 114 SMs, R=2 without pipelined PV/QK. Arm bias+K and V readiness separately, issue K first, keep ONE empty barrier after PV. At 1305, 1.030 / 1.060× standalone, diffusion saved 10.75 / 31.20 ms. All 46 long checks improved.
+Separate K and V release like OPUS cost more here at 1305 (0.991 / 1.022× vs control). No PDL on this branch. Keep short schedules unchanged. Reproduce using TOKEN_ROTATE=1 python3 dev/probes/tri90.py flash-token --against 7e7536c5 --check --lengths 896 1044 1305

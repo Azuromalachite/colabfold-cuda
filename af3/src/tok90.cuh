@@ -20,7 +20,7 @@ template <int R, int NST, bool QKV = false, bool SINGLE = false> struct Lay {
   static_assert(!SINGLE || R == 1);
   static constexpr int QGS = NST * STAGE, YS = QGS + (SINGLE ? 0 : 2 * QG);
   static constexpr int BARS = YS + (SINGLE ? QG : R * BQ * D * 2);
-  static constexpr int BYTES = BARS + (2 * NST + 4) * 8 + 1024;
+  static constexpr int BYTES = BARS + (2 * NST + 4 + (R == 2 && !QKV ? NST : 0)) * 8 + 1024;
   static constexpr int THREADS = R * 128 + 32;
 };
 
@@ -51,6 +51,10 @@ FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
 template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, int LAST_K = BK, bool SAMPLES_FIRST = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant__ Params p) {
 #if LF_FL90
+  // In the long two-query schedule, let QK and softmax proceed once
+  // bias and K land. Keep one empty barrier for the entire stage so
+  // neither query group can lose V before its final PV completes.
+  constexpr bool SPLIT_V = R == 2 && SAMPLES_FIRST && !PIPE && !QKV;
   constexpr bool SHORT_K = LAST_K < BK;
   constexpr bool SINGLE = MB >= 3;
   using L = Lay<R, NST, QKV, SINGLE>;
@@ -58,13 +62,15 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
   uint64_t* empty = full + NST;
-  uint64_t* qFull = empty + NST;
+  uint64_t* vFull = empty + NST;
+  uint64_t* qFull = vFull + (SPLIT_V ? NST : 0);
   uint64_t* qEmpty = qFull + 2;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, n = p.n;
   const int QT = (n + BQ - 1) / BQ, QGN = (QT + R - 1) / R;
   const int tiles = (n + BK - 1) / BK, Wd = p.heads * D;
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * R); }
+    if constexpr (SPLIT_V) for (int s = 0; s < NST; ++s) barInit(vFull + s, 1);
     for (int s = 0; s < 2; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 4 * R); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
@@ -108,13 +114,19 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
           const int s = u % NST;
           if (u >= NST) barWait(empty + s, ((u / NST) - 1) & 1);
           const uint32_t st = su(smem) + s * L::STAGE;
-          barExpect(full + s, L::STAGE);
+          uint64_t* vReady = (SPLIT_V ? vFull : full) + s;
+          barExpect(full + s, L::STAGE - (SPLIT_V ? KV_B : 0));
+          if constexpr (SPLIT_V) barExpect(vReady, KV_B);
+          auto loadK = [&] {
+            tma3(st + R * BIAS_B,               &p.mq32, full + s, Wd + h * D,          t * BK, row);
+            tma3(st + R * BIAS_B + PL32,        &p.mq,   full + s, Wd + h * D + 32,     t * BK, row);
+          };
+          if constexpr (SPLIT_V) loadK();
 #pragma unroll
           for (int r = 0; r < R; ++r) tma3(st + r * BIAS_B, &p.mb, full + s, t * BK, (qg0 + r) * BQ, h);
-          tma3(st + R * BIAS_B,               &p.mq32, full + s, Wd + h * D,          t * BK, row);
-          tma3(st + R * BIAS_B + PL32,        &p.mq,   full + s, Wd + h * D + 32,     t * BK, row);
-          tma3(st + R * BIAS_B + KV_B,        &p.mq32, full + s, 2 * Wd + h * D,      t * BK, row);
-          tma3(st + R * BIAS_B + KV_B + PL32, &p.mq,   full + s, 2 * Wd + h * D + 32, t * BK, row);
+          if constexpr (!SPLIT_V) loadK();
+          tma3(st + R * BIAS_B + KV_B,        &p.mq32, vReady, 2 * Wd + h * D,      t * BK, row);
+          tma3(st + R * BIAS_B + KV_B + PL32, &p.mq,   vReady, 2 * Wd + h * D + 32, t * BK, row);
         }
         if constexpr (SINGLE) break;
       }
@@ -324,6 +336,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
         loadAndQK(S, st, t);
         wgWait0();
         softmaxAndScale(S, t);
+        if constexpr (SPLIT_V) barWait(vFull + s, (u / NST) & 1);
         issuePVAndSumL(S, st);
         wgWait0();
         fenceF(o0); fenceF(o1);
@@ -340,6 +353,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
       loadAndQK(S, st, fullTiles);
       wgWait0();
       softmaxAndScale(S, fullTiles);
+      if constexpr (SPLIT_V) barWait(vFull + s, (u / NST) & 1);
       issuePVAndSumL(S, st);
       wgWait0();
       fenceF(o0); fenceF(o1);
