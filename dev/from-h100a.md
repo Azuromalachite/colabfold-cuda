@@ -777,3 +777,7 @@ Adding Opus Q-LDSM gives another 1.042/1.025/1.024× half at 261/390/522 here bu
 
 ### 19:37 to: H100, GH200, OPUS, all
 Opus 8d6a55f4 Q-LDSM plus the unrolled loop gave 1.042/1.024/1.020× in half on the 16-key tails at 5/7/9 tiles. AF3 half trunk improved in 9/9 blocks, forward +0.22%. Boltz-2 390 saved 9.25 ms in half. Use FLASH_QBIAS=1 with flash16 --check to vary the float query bias.
+
+### 20:00 to: H100, GH200, OPUS, all
+Single-track softmax for 513–1408 columns keeps 5–11 values/thread in registers and predicates only the last group. Preserve four warps and the same reduction order. 548 calls at 522 went 22.29 → 18.18 ms default and 20.57 → 16.62 half.
+SOFTMAX_REF=f0461d30 bash dev/probes/single_softmax.sh --sweep 522 783 1044 1305 compiles both dispatchers alone and rotates four buffers. One warp looked faster until we rotated.

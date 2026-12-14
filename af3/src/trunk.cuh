@@ -2329,7 +2329,7 @@ singleSoftmaxWarpK(const float* __restrict__ logits, const float* __restrict__ p
   }
 }
 
-template <class T>
+template <class T, int K = 0>
 __global__ void __launch_bounds__(128, 16)
 singleSoftmaxK(const float* __restrict__ logits, const float* __restrict__ pairLogits,
                const float* __restrict__ seqMask, T* __restrict__ P,
@@ -2341,13 +2341,15 @@ singleSoftmaxK(const float* __restrict__ logits, const float* __restrict__ pairL
   extern __shared__ float srow[];
   __shared__ float red[8];
   int tx = threadIdx.x;
-  if (n <= 512) {
-    float rv[4];
+  // For bounded rows, keep the full softmax in registers across the
+  // two CTA reductions. Preserve the 128-lane reduction tree.
+  if constexpr (K) {
+    float rv[K];
     float mx = -INFINITY;
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < K; ++k) {
       int j = tx + k * 128;
-      if (j < n) {
+      if (k < K - 1 || j < n) {
         float v = __ldg(L + j) * scale + __ldg(B + j) + 1e9f * (__ldg(seqMask + j) - 1.f);
         rv[k] = v;
         mx = fmaxf(mx, v);
@@ -2359,9 +2361,9 @@ singleSoftmaxK(const float* __restrict__ logits, const float* __restrict__ pairL
     mx = fmaxf(fmaxf(red[0], red[2]), fmaxf(red[1], red[3]));
     float sum = 0.f;
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < K; ++k) {
       int j = tx + k * 128;
-      if (j < n) {
+      if (k < K - 1 || j < n) {
         float e = expf(rv[k] - mx);
         rv[k] = e;
         sum += e;
@@ -2372,9 +2374,9 @@ singleSoftmaxK(const float* __restrict__ logits, const float* __restrict__ pairL
     __syncthreads();
     float inv = 1.f / ((red[4] + red[6]) + (red[5] + red[7]));
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < K; ++k) {
       int j = tx + k * 128;
-      if (j < ld) P[rowId * ld + j] = j < n ? fromF<T>(rv[k] * inv) : fromF<T>(0.f);
+      if (k < K - 1 || j < ld) P[rowId * ld + j] = (k < K - 1 || j < n) ? fromF<T>(rv[k] * inv) : fromF<T>(0.f);
     }
     return;
   }
@@ -2429,8 +2431,21 @@ inline void launchSingleSoftmax(const float* logits, const float* pairLogits, co
     singleSoftmaxWarpK<T, 12><<<g, 256, 0, STREAM>>>(logits, pairLogits, seqMask, P, totalRows, n, scale, ld);
   else if (maxCol <= 512)
     singleSoftmaxWarpK<T, 16><<<g, 256, 0, STREAM>>>(logits, pairLogits, seqMask, P, totalRows, n, scale, ld);
-  else
-    singleSoftmaxK<T><<<(unsigned)totalRows, 128, (n > 512 && n <= 4096 ? n * sizeof(float) : 0), STREAM>>>(logits, pairLogits, seqMask, P, n, scale, ld);
+  else if (n > 512 && maxCol <= 1408 && (n - 1) / 128 == (maxCol - 1) / 128) {
+    auto launch = [&](auto width) {
+      singleSoftmaxK<T, decltype(width)::value><<<(unsigned)totalRows, 128, 0, STREAM>>>(logits, pairLogits, seqMask, P, n, scale, ld);
+    };
+    switch ((n - 1) / 128) {
+      case 4: launch(std::integral_constant<int, 5>{}); break;
+      case 5: launch(std::integral_constant<int, 6>{}); break;
+      case 6: launch(std::integral_constant<int, 7>{}); break;
+      case 7: launch(std::integral_constant<int, 8>{}); break;
+      case 8: launch(std::integral_constant<int, 9>{}); break;
+      case 9: launch(std::integral_constant<int, 10>{}); break;
+      case 10: launch(std::integral_constant<int, 11>{}); break;
+    }
+  } else
+    singleSoftmaxK<T><<<(unsigned)totalRows, 128, (n <= 4096 ? n * sizeof(float) : 0), STREAM>>>(logits, pairLogits, seqMask, P, n, scale, ld);
 }
 template <class T>
 __global__ void addQBiasK(T* qkvg, const float* b, int n, int Wd, int ldn = 0) {

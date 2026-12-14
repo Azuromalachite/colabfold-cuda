@@ -10171,3 +10171,108 @@ Chai-1 uses 64-wide heads. All 480,257 launches with FP8 disabled
 resolved with no narrow math. All 3,344 PDB, JSON and CSV
 comparisons to e29aded4 matched byte for byte within each mode.
 AF3, EF2 and AF2 gates passed using local CCD records for bonds.
+
+### H100 PCIe, register rows for single-track softmax
+
+The 522 profile includes 548 launches of singleSoftmaxK, about
+22 ms. Above 512 columns this kernel staged the scores and then
+the exponentials in dynamic shared memory. For 513–1,408 columns,
+specialize the number of 128-column groups. Hold both values in
+the same registers, fully unroll the three passes and predicate
+only the last group. The sum order across columns and the original
+four-warp reduction stay intact. When padding crosses a group
+boundary use the shared-memory fallback with space for n floats.
+This also covers a short row with an unusually wide stride.
+
+**Trials.** At 522 with one buffer the control took 27.80 µs.
+Four warps with register rows took 25.01. Packing pairs of partial
+sums into each lane of two warps gave 23.87. One warp holding
+four partial sums per lane gave 22.22. It first combined offsets
+16 and 8 locally, then shuffled offsets 4, 2, 1, 16 and 8 to
+reproduce the old tree. Explicit read-only loads slowed it to
+25.80. Giving each lane four columns 32 apart and shuffling each
+sum independently gave 22.66.
+
+Rotating four independent buffers changed the result. At 522
+the four-, two- and one-warp times became 28.09, 28.46 and
+28.10 µs against 30.82. At 1,305 they were 150.42, 152.63 and
+155.95 against 155.37. Keep four warps across the range.
+
+**Reproduce.** The probe compiles just the kernels and their
+production launchers. It checks every length from 512 to 1,409
+for dense float, dense half and padded half, then checks three
+unusual strides and the full timing inputs. Timings are medians
+of 13 graph replays of 64 launches per arm after three warmups.
+The HBM estimate counts both float inputs and a padded half output
+at 1.949 TB/s, with the small common mask cached.
+
+```sh
+SOFTMAX_REF=f0461d30 bash dev/probes/single_softmax.sh --sweep 522 783 1044 1305
+```
+
+| Tokens | HBM µs | Old µs | New µs | Speedup |
+|---:|---:|---:|---:|---:|
+| 522 | 22.42 | 30.54 | 27.76 | 1.100× |
+| 783 | 50.34 | 61.30 | 56.90 | 1.077× |
+| 1044 | 89.55 | 100.96 | 98.15 | 1.029× |
+| 1305 | 139.96 | 155.37 | 150.41 | 1.033× |
+
+The four-buffer probe matched every standard output byte, including
+padding. For 511 columns at stride 520 and 512 at stride 640 it
+requires zero in padding the old kernel did not cover. No model
+caller uses those strides. The fallback now allocates space for
+the valid columns even in that case. The launch guard was added
+after the timing build. The final gate binary has identical device
+code in all 1,296 named sections and uses the same launch parameters
+for all measured inputs.
+
+Separate profiled ABBA after warmup, ms across 548 softmax calls.
+The 522 and 783 token paths use five and seven floats per thread
+for the row respectively. The compiler reports 32 registers and
+zero stack or local memory for all these kernel variants.
+
+| Tokens | Default old → new | Half old → new |
+|---:|---:|---:|
+| 522 | 22.29 → 18.18 | 20.57 → 16.62 |
+| 783 | 38.82 → 32.15 | 39.35 → 32.32 |
+
+Warm unprofiled forward medians in ms for one complex with MSA.
+Use the same 5CAJ-based inputs as above, 11 passes and 200 steps
+× five samples. Three measured ABBA blocks through 522, one per
+longer length. Old is f0461d30. Both ratios use default 28175e1d.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 872.20 → 871.00 | 1.574× | 1003.75 → 1002.35 | 1.368× |
+| 390 | 2588.4 | 1610.55 → 1614.35 | 1.603× | 1834.50 → 1839.30 | 1.407× |
+| 522 | 4217.0 | 2581.20 → 2577.55 | 1.636× | 2921.10 → 2919.40 | 1.444× |
+| 783 | 9491.3 | 5820.95 → 5812.90 | 1.633× | 6619.40 → 6613.60 | 1.435× |
+| 1305 | 28802.1 | 18607.25 → 18573.45 | 1.551× | 20440.65 → 20439.90 | 1.409× |
+
+Across all five lengths, geometric means are 1.59912× and
+1.41256×. Across the three affected lengths the full forward
+improved in four of five blocks per mode, with geometric mean
+gains of 0.15% and 0.05%. At 1,305 only one block was timed in
+each mode. Its 33.8 ms default saving is much larger than the
+probe would predict. The 390 control lost 3.80 and 4.80 ms even
+though that length dispatches the unchanged warp kernel.
+
+Two ABBA blocks per mode for the other models. Chai-1 uses 11
+recycles, second order and the fold timer excluding ESM-2.
+The 390 inputs use the unchanged small-row path.
+
+| Model | Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| openbind0 | 390 | 2604.7 | 1629.85 → 1628.90 | 1.599× | 1843.40 → 1847.40 | 1.410× |
+| boltz2 | 390 | 4183.7 | 2377.60 → 2382.85 | 1.756× | 2915.05 → 2923.80 | 1.431× |
+| chai1 | 522 | 12732.5 | 4692.10 → 4682.55 | 2.719× | 6368.65 → 6364.80 | 2.000× |
+
+All 3,344 PDB, JSON and CSV comparisons matched the previous
+binary within each mode at seed zero. The half instruction audit
+resolved 480,257 launches with zero narrow math. AF3, EF2 and
+AF2 gates passed on both builds with local CCD records for bonds.
+
+Final gate binary vs f0461d30, four more ABBA blocks after warmup.
+At 390 the median change was 2.40 ms slower default and 0.40 ms
+faster half. At 522 the trunk saved 3.30/3.75 ms and the full
+forward saved 3.60/2.70 ms. Another 1,444 file comparisons matched.
