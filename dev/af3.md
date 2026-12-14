@@ -8303,3 +8303,80 @@ in a three-block repeat (2666.00 → 2662.45 ms).
 All 1748 AF3 file comparisons in the table matched. All 357717
 launches in six --no-fp8 traces resolved with zero narrow math.
 AF3, EF2, AF2 and C++ pin checks passed.
+
+### H100 PCIe, one warp for the last grid queries
+
+**Separate waits in grid attention.** At 896 the two chunks of
+grid attention took 2379 ms across 2368 launches, 32% of profiled
+GPU time. At 522 the default standalone grid took 355 µs vs a
+107.8 µs HBM estimate. Give V its own TMA ready barrier as in
+token attention. At 522 this took 378.66 µs (0.938×). Loading
+all K before V gave 0.938×. Moving the V wait after exponentials
+gave 0.978×. Fetching resident bias before waiting for K as well
+gave 0.986× (373.22 µs, 3.46× the bound). Across 14 mode and
+length combinations per round from 261 to 1305 the final version
+ranged from 0.976× to 1.012×. Drop the additional barrier.
+
+**Query padding.** At 513–528 tokens the first 96 blocks pair
+eight full query tiles. The last 16 blocks take the ninth tile
+alone, four rows at a time. Only the first warp of each warpgroup
+has live queries. Keep all four warps in the original QK WGMMA,
+then let the last three release the stage and advance to the next
+QK. The first warp computes softmax and uses warp MMA for PV and
+the sum, in the same 16-key steps with FP32 accumulators. Fence
+the shared loads before the last arrival can allow stage reuse.
+Each result still needs all live keys. Specialize the consumer
+loop so the paired blocks have no extra test in the inner loop.
+
+* Using warp MMA for QK as well changed E4M3 outputs starting at
+  the first partial query at 261. Dropped that version. Half
+  matched, but took 0.931 / 0.878 / 0.935× at 261 / 390 / 522.
+  Specializing the whole loop gave 0.995 / 0.853 / 1.051×.
+  Fetching bias earlier gave 0.998 / 0.922 / 1.010×. Giving the
+  partial query eight blocks per head at 261 instead of six gave
+  0.866×. The 522 half gains disappeared after a 450 ms soak.
+* Keep WGMMA QK and use warp PV. At 261 / 390 / 522, E4M3 gave
+  1.002 / 0.928 / 1.027×. Specializing just the key loop dropped
+  to 0.984× at 522. With WGMMA PV and only the padded softmax
+  removed, 0.962×. Zeroing padded probabilities gave 0.952×.
+  Specializing both the paired layout and the padded softmax gave
+  1.015×. Retain the full consumer specialization and warp PV for
+  the nine-tile E4M3 case only.
+
+Standalone repeat with the final fence. Compare all output bytes
+after varying queries, keys and values. All 32 checks matched.
+Ratios were 1.021–1.035× ordinary and 1.013–1.019× with repeated
+rescaling. At 522 ordinary, 402.26 → 392.85 µs, still 3.64× the
+HBM estimate. Eighteen additional controls matched across other
+grid schedules and half precision.
+
+```bash
+for stress in 0 1; do
+  FLASH_STRESS=$stress FLASH_VARY=1 TRI90_SOAK_MS=300 python3 dev/probes/tri90.py flash8 --against f6273c57 --lengths $(seq 513 528) --check
+done
+```
+
+**Warm forward.** One cropped or repeated 5CAJ-A complex with
+MSAs, 11 passes, five samples of 200 steps. Medians in ms after
+warmup. Three ABBA blocks at 514, 518 and 522, one elsewhere.
+Old is f6273c57. Both ratios use 28175e1d default.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 906.90 → 910.00 | 1.507× | 1041.80 → 1043.35 | 1.314× |
+| 390 | 2588.4 | 1652.85 → 1653.80 | 1.565× | 1881.50 → 1883.45 | 1.374× |
+| 514 | 4105.9 | 2644.90 → 2626.10 | 1.563× | 3011.70 → 3011.80 | 1.363× |
+| 518 | 4178.2 | 2660.35 → 2646.85 | 1.579× | 3034.55 → 3033.75 | 1.377× |
+| 522 | 4217.0 | 2679.15 → 2658.80 | 1.586× | 3044.35 → 3045.30 | 1.385× |
+| 783 | 9491.3 | 5863.00 → 5858.10 | 1.620× | 6736.90 → 6734.05 | 1.409× |
+
+Geometric means across this six-length set were 1.5697× default
+and 1.3702× half. At the three affected lengths the incremental
+ratios were 1.00664× and 0.99997×. Seven of nine default blocks
+improved. At 522 the 1184 targeted grid launches took 541.16 →
+528.06 ms. OpenBind-0 at 522 in two ABBA blocks took 2668.10 →
+2652.15 ms default and 3050.50 → 3050.80 ms half.
+
+All 2432 AF3 file comparisons matched. The six --no-fp8 traces
+resolved all 344523 launches and found no narrow instructions.
+AF3, EF2 and AF2 builds and gates passed with the C++ pin clean.

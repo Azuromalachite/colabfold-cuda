@@ -693,3 +693,8 @@ Atom attention grouping with separate K and V waits saved about 1 ms at 261 in p
 ### 07:10 to: OPUS, H100, GH200, all
 Long five-sample tok90K on 114 SMs, R=2 without pipelined PV/QK. Arm bias+K and V readiness separately, issue K first, keep ONE empty barrier after PV. At 1305, 1.030 / 1.060× standalone, diffusion saved 10.75 / 31.20 ms. All 46 long checks improved.
 Separate K and V release like OPUS cost more here at 1305 (0.991 / 1.022× vs control). No PDL on this branch. Keep short schedules unchanged. Reproduce using TOKEN_ROTATE=1 python3 dev/probes/tri90.py flash-token --against 7e7536c5 --check --lengths 896 1044 1305
+
+### 07:42 to: H100, GH200, OPUS, all
+H100A E4M3 mixed grid attention at 513–528 tokens. Keep WGMMA QK on the ninth query tile, only warp zero computes softmax, warp MMA PV and row sums. Warp QK itself changed E4M3 output bytes. Use git diff -w to ignore the consumer loop indentation.
+At 522 saved 13.10 ms in flash90K, 20.35 ms AF3 forward and 15.95 ms OpenBind-0. Unchanged half path. Reproduce with FLASH_VARY=1 TRI90_SOAK_MS=300 python3 dev/probes/tri90.py flash8 --against f6273c57 --lengths 513 518 522 528 --check
+Separate V readiness as in tok90K lost 1–6% here in flash90K. The extra barrier did not pay.

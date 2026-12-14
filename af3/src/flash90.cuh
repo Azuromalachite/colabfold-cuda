@@ -181,6 +181,32 @@ FL90_DEVI void mmaL(float (&d)[4], const uint32_t* a, uint64_t b) {
 FL90_DEVI void ldsm4x(uint32_t (&r)[4], uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
+
+// One warp computes 16 rows of P [V | 1]. Keep the same FP32
+// accumulation order as mmaOL, including the row sums in l.
+template <int N>
+FL90_DEVI void warpPV16(float* o, float* l, const uint32_t* p, uint32_t vS, int lane) {
+  auto mma = [](float* c, const uint32_t* q, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(q[0]), "r"(q[1]), "r"(q[2]), "r"(q[3]), "r"(b0), "r"(b1));
+  };
+#pragma unroll
+  for (int kk = 0; kk < N / 16; ++kk) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      // Two adjacent eight-column fragments of V in the 64-byte swizzle.
+      uint32_t v[4];
+      const int row = lane % 16, col = 2 * j + lane / 16;
+      const uint32_t addr = vS + kk * 1024 + row * 64 + 16 * (col ^ ((row >> 1) & 3));
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "r"(addr) : "memory");
+      mma(o + 8 * j, p + 4 * kk, v[0], v[1]);
+      mma(o + 8 * j + 4, p + 4 * kk, v[2], v[3]);
+    }
+    mma(l, p + 4 * kk, 0x3c003c00, 0x3c003c00);
+  }
+}
 #endif
 
 // K8 (D 32, no gate): the keys e4m3 from gin90's K8 - a 2 KB tile, one k32 product for the scores, Q e4m3 x1/4 in registers
@@ -487,346 +513,372 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   const uint64_t dOnes = desc128(su(smem + L::O_ONES));
   // the bias tile's rows for ldmatrix: matrix m = lane >> 3 is (rows 8 (m & 1) .., key block m >> 1 of a pair)
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
-  OT* Ys = reinterpret_cast<OT*>(smem + L::O_YS) + (size_t)(wg * 4 + warp) * (LONG_BIAS && !K8 ? 8 : 16) * D;
-  uint32_t u = 0, k = 0, bPhase = 0;
-  int curCmb = -1;
-  bool biasIn = false;
-  for (;; ++k) {
-    const int wr = paired ? wg % 2 : wg % RR, wq = paired ? wg / 2 : wg / RR;                              // this warpgroup's row and query tile of the item
-    int qt, row0, h, cmb;
-    if (!itemAt(k, qt, row0, h, cmb)) break;
-    if constexpr (RB && SPLIT_TAIL) {
-      if (cmb != curCmb) { barWait(bBar, bPhase & 1u); curCmb = cmb; ++bPhase; }
-    } else if constexpr (RB) {
-      if (!biasIn) { barWait(bBar, 0); biasIn = true; }
-    }
-    const int q0 = (qt * TQ + wq) * BQ;
-    const bool live = row0 + wr < p.rows;
-    // the queries (scaled: the A operand of Q K^T) and the gates, out of the item's slot
-    const int qsl = (QSLOTS == 1) ? 0 : (int)(k & 1);
-    barWait(qFull + qsl, (k / (uint32_t)QSLOTS) & 1u);
-    const half* Qs = reinterpret_cast<const half*>(smem + L::O_QGS + qsl * QGB + wg * QSTR);
-    const int ql = warp * 16 + g;
-    auto q2 = [&](int r, int e) -> uint32_t {
-      float2 f = __half22float2(*reinterpret_cast<const half2*>(Qs + r * D + e));
-      if (p.qBias) { f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1]; }
-      return pack2(f.x * qs, f.y * qs);
-    };
-    uint32_t qa[K8 ? (D / 32) : (D / 16)][4];
-    if constexpr (K8) {            // (a register four k of one row: position 16 hh + 4 tig + j of each 32-byte chunk)
-      if constexpr (Q8) {          // (the bytes as gin90 / gin256 wrote them: a register four k of one row)
-        const uint8_t* Q8s = reinterpret_cast<const uint8_t*>(Qs);
+  // Specialize the entire row loop. A branch inside the tile loop
+  // would also tax the eight full query tiles.
+  auto consume = [&](auto shortTag) {
+    constexpr bool shortQuery = decltype(shortTag)::value;
+    OT* Ys = reinterpret_cast<OT*>(smem + L::O_YS) + (size_t)(wg * 4 + warp) * (LONG_BIAS && !K8 ? 8 : 16) * D;
+    uint32_t u = 0, k = 0, bPhase = 0;
+    int curCmb = -1;
+    bool biasIn = false;
+    for (;; ++k) {
+      const int wr = paired ? wg % 2 : wg % RR, wq = paired ? wg / 2 : wg / RR;                              // this warpgroup's row and query tile of the item
+      int qt, row0, h, cmb;
+      if (!itemAt(k, qt, row0, h, cmb)) break;
+      if constexpr (RB && SPLIT_TAIL) {
+        if (cmb != curCmb) { barWait(bBar, bPhase & 1u); curCmb = cmb; ++bPhase; }
+      } else if constexpr (RB) {
+        if (!biasIn) { barWait(bBar, 0); biasIn = true; }
+      }
+      const int q0 = (qt * TQ + wq) * BQ;
+      const bool live = row0 + wr < p.rows;
+      // the queries (scaled: the A operand of Q K^T) and the gates, out of the item's slot
+      const int qsl = (QSLOTS == 1) ? 0 : (int)(k & 1);
+      barWait(qFull + qsl, (k / (uint32_t)QSLOTS) & 1u);
+      const half* Qs = reinterpret_cast<const half*>(smem + L::O_QGS + qsl * QGB + wg * QSTR);
+      const int ql = warp * 16 + g;
+      auto q2 = [&](int r, int e) -> uint32_t {
+        float2 f = __half22float2(*reinterpret_cast<const half2*>(Qs + r * D + e));
+        if (p.qBias) { f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1]; }
+        return pack2(f.x * qs, f.y * qs);
+      };
+      uint32_t qa[K8 ? (D / 32) : (D / 16)][4];
+      if constexpr (K8) {            // (a register four k of one row: position 16 hh + 4 tig + j of each 32-byte chunk)
+        if constexpr (Q8) {          // (the bytes as gin90 / gin256 wrote them: a register four k of one row)
+          const uint8_t* Q8s = reinterpret_cast<const uint8_t*>(Qs);
 #pragma unroll
-        for (int ks = 0; ks < D / 32; ++ks) {
-          const int e0 = ks * 32 + 4 * tig;
-          qa[ks][0] = *reinterpret_cast<const uint32_t*>(Q8s + ql * D + e0);
-          qa[ks][1] = *reinterpret_cast<const uint32_t*>(Q8s + (ql + 8) * D + e0);
-          qa[ks][2] = *reinterpret_cast<const uint32_t*>(Q8s + ql * D + e0 + 16);
-          qa[ks][3] = *reinterpret_cast<const uint32_t*>(Q8s + (ql + 8) * D + e0 + 16);
+          for (int ks = 0; ks < D / 32; ++ks) {
+            const int e0 = ks * 32 + 4 * tig;
+            qa[ks][0] = *reinterpret_cast<const uint32_t*>(Q8s + ql * D + e0);
+            qa[ks][1] = *reinterpret_cast<const uint32_t*>(Q8s + (ql + 8) * D + e0);
+            qa[ks][2] = *reinterpret_cast<const uint32_t*>(Q8s + ql * D + e0 + 16);
+            qa[ks][3] = *reinterpret_cast<const uint32_t*>(Q8s + (ql + 8) * D + e0 + 16);
+          }
+        } else {
+          auto q8 = [&](int r, int e0) -> uint32_t {
+            const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(Qs + r * D + e0)), f1 = __half22float2(*reinterpret_cast<const half2*>(Qs + r * D + e0 + 2));
+            float v[4] = {f0.x, f0.y, f1.x, f1.y};
+            if (p.qBias) { for (int j = 0; j < 4; ++j) v[j] += p.qBias[h * D + e0 + j]; }
+            const float s4 = qs * 0.25f;
+            const __nv_fp8x2_e4m3 a(make_float2(v[0] * s4, v[1] * s4)), b(make_float2(v[2] * s4, v[3] * s4));
+            return (uint32_t)(*reinterpret_cast<const uint16_t*>(&a)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&b)) << 16);
+          };
+#pragma unroll
+          for (int ks = 0; ks < D / 32; ++ks) {
+            const int e0 = ks * 32 + 4 * tig;
+            qa[ks][0] = q8(ql, e0); qa[ks][1] = q8(ql + 8, e0); qa[ks][2] = q8(ql, e0 + 16); qa[ks][3] = q8(ql + 8, e0 + 16);
+          }
         }
       } else {
-        auto q8 = [&](int r, int e0) -> uint32_t {
-          const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(Qs + r * D + e0)), f1 = __half22float2(*reinterpret_cast<const half2*>(Qs + r * D + e0 + 2));
-          float v[4] = {f0.x, f0.y, f1.x, f1.y};
-          if (p.qBias) { for (int j = 0; j < 4; ++j) v[j] += p.qBias[h * D + e0 + j]; }
-          const float s4 = qs * 0.25f;
-          const __nv_fp8x2_e4m3 a(make_float2(v[0] * s4, v[1] * s4)), b(make_float2(v[2] * s4, v[3] * s4));
-          return (uint32_t)(*reinterpret_cast<const uint16_t*>(&a)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&b)) << 16);
-        };
 #pragma unroll
-        for (int ks = 0; ks < D / 32; ++ks) {
-          const int e0 = ks * 32 + 4 * tig;
-          qa[ks][0] = q8(ql, e0); qa[ks][1] = q8(ql + 8, e0); qa[ks][2] = q8(ql, e0 + 16); qa[ks][3] = q8(ql + 8, e0 + 16);
+        for (int ks = 0; ks < D / 16; ++ks) {
+          const int e = ks * 16 + tig * 2;
+          qa[ks][0] = q2(ql, e); qa[ks][1] = q2(ql + 8, e); qa[ks][2] = q2(ql, e + 8); qa[ks][3] = q2(ql + 8, e + 8);
         }
       }
-    } else {
-#pragma unroll
-      for (int ks = 0; ks < D / 16; ++ks) {
-        const int e = ks * 16 + tig * 2;
-        qa[ks][0] = q2(ql, e); qa[ks][1] = q2(ql + 8, e); qa[ks][2] = q2(ql, e + 8); qa[ks][3] = q2(ql + 8, e + 8);
-      }
-    }
-    uint32_t ga[D / 8], gb[D / 8];
-    if constexpr (GATED && K8 && Q8) {
-      const uint8_t* G8s = reinterpret_cast<const uint8_t*>(Qs) + L::Q_B;
-#pragma unroll
-      for (int et = 0; et < D / 8; ++et) {
-        const int e = et * 8 + tig * 2;
-        ga[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + ql * D + e));
-        gb[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + (ql + 8) * D + e));
-      }
-    } else if constexpr (GATED || (!K8 && !NO_GATE)) {
-      if (GATED || !p.noGate) {
-        const half* Gs = reinterpret_cast<const half*>(reinterpret_cast<const uint8_t*>(Qs) + L::Q_B);
+      uint32_t ga[D / 8], gb[D / 8];
+      if constexpr (GATED && K8 && Q8) {
+        const uint8_t* G8s = reinterpret_cast<const uint8_t*>(Qs) + L::Q_B;
 #pragma unroll
         for (int et = 0; et < D / 8; ++et) {
           const int e = et * 8 + tig * 2;
-          ga[et] = *reinterpret_cast<const uint32_t*>(Gs + ql * D + e);
-          gb[et] = *reinterpret_cast<const uint32_t*>(Gs + (ql + 8) * D + e);
+          ga[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + ql * D + e));
+          gb[et] = (uint32_t)(*reinterpret_cast<const uint16_t*>(G8s + (ql + 8) * D + e));
         }
-      }
-    }
-    if constexpr (QSLOTS == 1) {
-      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-      __syncwarp();
-    }
-    if (lane == 0) barArrive(qEmpty + qsl);
-    float o[D / 2 < 16 ? 16 : D / 2], l[4];
+      } else if constexpr (GATED || (!K8 && !NO_GATE)) {
+        if (GATED || !p.noGate) {
+          const half* Gs = reinterpret_cast<const half*>(reinterpret_cast<const uint8_t*>(Qs) + L::Q_B);
 #pragma unroll
-    for (int i = 0; i < (D / 2 < 16 ? 16 : D / 2); ++i) o[i] = 0.f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) l[i] = 0.f;
-    constexpr bool join64 = D == 64 && ROW_HEADS;
-    constexpr bool join32 = D == 32 && K8 && Q8 && RB && !QQ && (SHORT_K || LONG_BIAS || MIXED);
-    // A single P [V | 1] product also works with half Q and K.
-    constexpr bool join16 = D == 32 && !K8 && !GATED;
-    constexpr bool packedMax = join16 || join64 || join32 || (JOIN_LONG && !RB);
-    float mx0 = -INFINITY, mx1 = -INFINITY;
-    __half2 hn0 = __float2half2_rn(-INFINITY), hn1 = hn0, th0{}, th1{};
-    // Peel a short key tile off the end so the main loop also loses its mask. Keep the same
-    // running max, accumulation order, and producer/consumer phase for every live key.
-    static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
-    static_assert(TAIL_K == 16 || D == 32);
-    auto attend = [&](int t, auto width) {
-      constexpr int N = decltype(width)::value;
-      const int s = u % NST;
-      barWait(full + s, (u / NST) & 1);
-      const uint32_t st = su(smem) + s * stageBytes;
-      const uint32_t bt = RB ? su(smem) + (uint32_t)(biasOffset + (wq * tiles + t) * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
-      uint32_t S[N / 4];
-#pragma unroll
-      for (int nb = 0; nb < N / 8; nb += 2) {
-        uint32_t r4[4];
-        ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
-        S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
-      }
-      if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
-#pragma unroll
-        for (int nb = 0; nb < N / 8; ++nb) {
-          const int jg = t * BK + nb * 8 + tig * 2;
-          if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
-          if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
-        }
-      }
-      const uint32_t kS = KEEP_KV ? su(smem) + NST * STG + t * KV_ROW
-                                  : st + (RB ? 0 : TQ * BIAS_B) + wr * KV_ROW;
-      const uint32_t vS = kS + K_B;
-      fenceR(S);
-      wgFence();
-      if constexpr (N == 16 && !K8) {
-#pragma unroll
-        for (int ks = 0; ks < D / 16; ++ks)
-          mmaSTail(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : desc64(kS + ks * 32));
-      } else if constexpr (N == 16) {
-#pragma unroll
-        for (int ks = 0; ks < D / 32; ++ks)
-          mmaS8Tail(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
-      } else if constexpr (N == 32 && !K8) {
-#pragma unroll
-        for (int ks = 0; ks < 2; ++ks) mmaSHalf(S, qa[ks], desc64(kS + ks * 32));
-      } else if constexpr (N == 48 && K8) {
-        mmaS8_48(S, qa[0], desc32(kS));
-      } else if constexpr (N == 48) {
-#pragma unroll
-        for (int ks = 0; ks < 2; ++ks) mmaS48(S, qa[ks], desc64(kS + ks * 32));
-      } else if constexpr (N == 32) {
-        mmaS8Half(S, qa[0], desc32(kS));
-      } else if constexpr (K8) {
-#pragma unroll
-        for (int ks = 0; ks < D / 32; ++ks) mmaS8(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
-      } else {
-#pragma unroll
-        for (int ks = 0; ks < D / 16; ++ks) mmaS(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : D == 32 ? desc64(kS + ks * 32) : desc32(kS + ks * 32));
-      }
-      wgCommit();
-      wgWait0();
-      fenceR(S);
-      // the speculative softmax (flashGrid2R's SPEC): a tile whose rows stay within 2^8 of the warp's running maximum keeps it
-      __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-      for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-      float t0, t1;
-      bool fullStep = true;
-      if constexpr (packedMax) {
-        // Scores are halves. A strict comparison to a float threshold is
-        // exact when the threshold is rounded toward minus infinity.
-        if (t > 0) fullStep = __any_sync(~0u, __hgt2_mask(x0, th0) | __hgt2_mask(x1, th1));
-      } else {
-        t0 = fmaxf(__low2float(x0), __high2float(x0));
-        t1 = fmaxf(__low2float(x1), __high2float(x1));
-        if (t > 0) {
-          fullStep = __any_sync(~0u, t0 > mx0 + 8.f || t1 > mx1 + 8.f);
-          if (!fullStep) { hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1); }
-        }
-      }
-      if (fullStep) {
-        if constexpr (packedMax) {
-          // One lane of the half2 per query row. Only widen when rescaling.
-          __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-          both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
-          both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-          t0 = __low2float(both); t1 = __high2float(both);
-          mx0 = __low2float(hn0); mx1 = __low2float(hn1);
-        } else {
-          t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
-          t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
-        }
-        if (t == 0) {
-          mx0 = __half2float(__float2half(t0)); mx1 = __half2float(__float2half(t1));
-        } else {
-          const float n0 = __half2float(__float2half(fmaxf(mx0, t0))), n1 = __half2float(__float2half(fmaxf(mx1, t1)));
-          const float c0 = exp2f(mx0 - n0), c1 = exp2f(mx1 - n1);
-          mx0 = n0; mx1 = n1;
-#pragma unroll
-          for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
-          l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
-        }
-        if constexpr (packedMax) {
-          th0 = __half2half2(__float2half_rd(mx0 + 8.f));
-          th1 = __half2half2(__float2half_rd(mx1 + 8.f));
-        }
-        hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
-      }
-      if constexpr (join64) {
-        // With the 128-byte swizzle the second N block holds the ones.
-        // Advance V by 2 KiB per K step and decrease its distance to
-        // the ones by the same amount, in 16-byte descriptor units.
-        const uint32_t start = (vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12);
-        fenceF(o); fenceF(l);
-#pragma unroll
-        for (int kk = 0; kk < N / 16; ++kk) {
-          // Issue each product while the next probabilities are computed.
-          uint32_t prob[4];
-#pragma unroll
-          for (int j = 0; j < 4; ++j)
-            prob[j] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + j]), (j & 1) ? hn1 : hn0)));
-          fenceR(prob);
-          wgFence();
-          const uint64_t vd = (1ull << 62) | (64ull << 32) | (start + kk * (128u - (128u << 16)));
-          mmaOL64(l, o, prob, vd);
-        }
-      } else {
-#pragma unroll
-        for (int nb = 0; nb < N / 8; ++nb) {
-          S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
-          S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
-        }
-        fenceR(S); fenceF(o); fenceF(l);
-        wgFence();
-#pragma unroll
-        for (int kk = 0; kk < N / 16; ++kk) {
-          if constexpr ((join32 && !GATED) || JOIN_LONG || join16) {
-            static_assert(D == 32 && !GATED && (join16 || (!QQ && K8 && Q8)));
-            // V is N-major with 64-byte swizzling. Its next 32-column
-            // block starts at the leading dimension offset. Point it at
-            // the shared ones. Both descriptor fields count 16-byte units.
-            // Each K step advances V by 1024 bytes and backs the offset
-            // up by the same amount, keeping the ones fixed.
-            const uint32_t start = (vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12);
-            const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + kk * (64u - (64u << 16)));
-            mmaOL(l, o, S + 4 * kk, vd);
-          } else {
-            if constexpr (D == 64) mmaO64(o, S + 4 * kk, desc128(vS + kk * 2048));
-            else if constexpr (D == 32) mmaO(o, S + 4 * kk, desc64(vS + kk * 1024)); else mmaO16(o, S + 4 * kk, desc32(vS + kk * 512));
-            mmaL(l, S + 4 * kk, dOnes);
+          for (int et = 0; et < D / 8; ++et) {
+            const int e = et * 8 + tig * 2;
+            ga[et] = *reinterpret_cast<const uint32_t*>(Gs + ql * D + e);
+            gb[et] = *reinterpret_cast<const uint32_t*>(Gs + (ql + 8) * D + e);
           }
         }
       }
-      wgCommit();
-      wgWait0();
-      fenceF(o); fenceF(l);
-      if (lane == 0) barArrive(empty + s);
-    };
-    if constexpr (SHORT_K) {
-      for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
-      attend(tiles - 1, std::integral_constant<int, TAIL_K>{});
-      ++u;
-    } else {
-      for (int t = 0; t < tiles; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
-    }
-    if constexpr (RB && SPLIT_TAIL) {
-      int nqt, nrow0, nh, ncmb;
-      if (!itemAt(k + 1, nqt, nrow0, nh, ncmb) || ncmb != curCmb) {
+      if constexpr (QSLOTS == 1) {
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         __syncwarp();
-        if (lane == 0) barArrive(bEmpty);
       }
-    }
-    // o / l under the gate, staged in the warp's slice and stored as whole 16-byte pieces
-    const float inv0 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[0];
-    const float inv1 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[2];
-    if constexpr (LONG_BIAS && !K8) {
-      // Stage eight rows per warp at a time. The saved 8 KiB holds
-      // the thirteenth bias tile while all three K/V stages stay live.
+      if (lane == 0) barArrive(qEmpty + qsl);
+      float o[D / 2 < 16 ? 16 : D / 2], l[4];
 #pragma unroll
-      for (int side = 0; side < 2; ++side) {
-        const float inv = side ? inv1 : inv0;
+      for (int i = 0; i < (D / 2 < 16 ? 16 : D / 2); ++i) o[i] = 0.f;
 #pragma unroll
-        for (int et = 0; et < 4; ++et) {
-          const int pos = 4 * et + 2 * side;
-          *reinterpret_cast<half2*>(Ys + g * D + et * 8 + tig * 2) = __floats2half2_rn(o[pos] * inv, o[pos + 1] * inv);
+      for (int i = 0; i < 4; ++i) l[i] = 0.f;
+      constexpr bool join64 = D == 64 && ROW_HEADS;
+      constexpr bool join32 = D == 32 && K8 && Q8 && RB && !QQ && (SHORT_K || LONG_BIAS || MIXED);
+      // A single P [V | 1] product also works with half Q and K.
+      constexpr bool join16 = D == 32 && !K8 && !GATED;
+      constexpr bool packedMax = join16 || join64 || join32 || (JOIN_LONG && !RB);
+      float mx0 = -INFINITY, mx1 = -INFINITY;
+      __half2 hn0 = __float2half2_rn(-INFINITY), hn1 = hn0, th0{}, th1{};
+      // Peel a short key tile off the end so the main loop also loses its mask. Keep the same
+      // running max, accumulation order, and producer/consumer phase for every live key.
+      static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
+      static_assert(TAIL_K == 16 || D == 32);
+      auto attend = [&](int t, auto width) {
+        constexpr int N = decltype(width)::value;
+        const int s = u % NST;
+        barWait(full + s, (u / NST) & 1);
+        const uint32_t st = su(smem) + s * stageBytes;
+        const uint32_t bt = RB ? su(smem) + (uint32_t)(biasOffset + (wq * tiles + t) * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
+        uint32_t S[N / 4];
+#pragma unroll
+        for (int nb = 0; nb < N / 8; nb += 2) {
+          uint32_t r4[4];
+          ldsm4x(r4, bt + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+          S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
         }
-        __syncwarp();
-        const int i = q0 + warp * 16 + side * 8 + g;
-        if (live && i < n)
-          *reinterpret_cast<uint4*>(reinterpret_cast<OT*>(p.out) + (size_t)(row0 + wr) * p.outRowStride + (size_t)i * p.outPosStride + h * D + tig * 8) =
-              *reinterpret_cast<const uint4*>(Ys + g * D + tig * 8);
-        __syncwarp();
-      }
-      continue;
-    }
+        if (N < BK || (!SHORT_K && t == tiles - 1)) {                 // keys past n: -inf
 #pragma unroll
-    for (int et = 0; et < D / 8; ++et) {
-      const int e = et * 8 + tig * 2;
-      auto cv = [](float x, float y) {
-        if constexpr (std::is_same_v<OT, uint8_t>) {
-          uint16_t r;
-          asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(y), "f"(x));
-          return r;
-        } else if constexpr (std::is_same_v<OT, half>) return __floats2half2_rn(x, y);
-        else return __floats2bfloat162_rn(x, y);
+          for (int nb = 0; nb < N / 8; ++nb) {
+            const int jg = t * BK + nb * 8 + tig * 2;
+            if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
+            if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+          }
+        }
+        const uint32_t kS = KEEP_KV ? su(smem) + NST * STG + t * KV_ROW
+                                    : st + (RB ? 0 : TQ * BIAS_B) + wr * KV_ROW;
+        const uint32_t vS = kS + K_B;
+        fenceR(S);
+        wgFence();
+        if constexpr (N == 16 && !K8) {
+#pragma unroll
+          for (int ks = 0; ks < D / 16; ++ks)
+            mmaSTail(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : desc64(kS + ks * 32));
+        } else if constexpr (N == 16) {
+#pragma unroll
+          for (int ks = 0; ks < D / 32; ++ks)
+            mmaS8Tail(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
+        } else if constexpr (N == 32 && !K8) {
+#pragma unroll
+          for (int ks = 0; ks < 2; ++ks) mmaSHalf(S, qa[ks], desc64(kS + ks * 32));
+        } else if constexpr (N == 48 && K8) {
+          mmaS8_48(S, qa[0], desc32(kS));
+        } else if constexpr (N == 48) {
+#pragma unroll
+          for (int ks = 0; ks < 2; ++ks) mmaS48(S, qa[ks], desc64(kS + ks * 32));
+        } else if constexpr (N == 32) {
+          mmaS8Half(S, qa[0], desc32(kS));
+        } else if constexpr (K8) {
+#pragma unroll
+          for (int ks = 0; ks < D / 32; ++ks) mmaS8(S, qa[ks], D == 64 ? desc64(kS + ks * 32) : desc32(kS));
+        } else {
+#pragma unroll
+          for (int ks = 0; ks < D / 16; ++ks) mmaS(S, qa[ks], D == 64 ? desc128(kS + ks * 32) : D == 32 ? desc64(kS + ks * 32) : desc32(kS + ks * 32));
+        }
+        wgCommit();
+        wgWait0();
+        fenceR(S);
+        // QK always runs on the warpgroup to preserve FP8 score rounding.
+        // The three padded warps release their share of the stage after QK.
+        if constexpr (shortQuery) {
+          if (warp != 0) {
+            if (lane == 0) barArrive(empty + s);
+            return;
+          }
+        }
+        // the speculative softmax (flashGrid2R's SPEC): a tile whose rows stay within 2^8 of the warp's running maximum keeps it
+        __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
+#pragma unroll
+        for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+        float t0, t1;
+        bool fullStep = true;
+        if constexpr (packedMax) {
+          // Scores are halves. A strict comparison to a float threshold is
+          // exact when the threshold is rounded toward minus infinity.
+          if (t > 0) fullStep = __any_sync(~0u, __hgt2_mask(x0, th0) | __hgt2_mask(x1, th1));
+        } else {
+          t0 = fmaxf(__low2float(x0), __high2float(x0));
+          t1 = fmaxf(__low2float(x1), __high2float(x1));
+          if (t > 0) {
+            fullStep = __any_sync(~0u, t0 > mx0 + 8.f || t1 > mx1 + 8.f);
+            if (!fullStep) { hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1); }
+          }
+        }
+        if (fullStep) {
+          if constexpr (packedMax) {
+            // One lane of the half2 per query row. Only widen when rescaling.
+            __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+            both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+            both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+            t0 = __low2float(both); t1 = __high2float(both);
+            mx0 = __low2float(hn0); mx1 = __low2float(hn1);
+          } else {
+            t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
+            t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
+          }
+          if (t == 0) {
+            mx0 = __half2float(__float2half(t0)); mx1 = __half2float(__float2half(t1));
+          } else {
+            const float n0 = __half2float(__float2half(fmaxf(mx0, t0))), n1 = __half2float(__float2half(fmaxf(mx1, t1)));
+            const float c0 = exp2f(mx0 - n0), c1 = exp2f(mx1 - n1);
+            mx0 = n0; mx1 = n1;
+#pragma unroll
+            for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
+            l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+          }
+          if constexpr (packedMax) {
+            th0 = __half2half2(__float2half_rd(mx0 + 8.f));
+            th1 = __half2half2(__float2half_rd(mx1 + 8.f));
+          }
+          hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
+        }
+        if constexpr (join64) {
+          // With the 128-byte swizzle the second N block holds the ones.
+          // Advance V by 2 KiB per K step and decrease its distance to
+          // the ones by the same amount, in 16-byte descriptor units.
+          const uint32_t start = (vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12);
+          fenceF(o); fenceF(l);
+#pragma unroll
+          for (int kk = 0; kk < N / 16; ++kk) {
+            // Issue each product while the next probabilities are computed.
+            uint32_t prob[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+              prob[j] = ex2h2(asU32(__hsub2(asH2(S[4 * kk + j]), (j & 1) ? hn1 : hn0)));
+            fenceR(prob);
+            wgFence();
+            const uint64_t vd = (1ull << 62) | (64ull << 32) | (start + kk * (128u - (128u << 16)));
+            mmaOL64(l, o, prob, vd);
+          }
+        } else {
+#pragma unroll
+          for (int nb = 0; nb < N / 8; ++nb) {
+            S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
+            S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
+          }
+          if constexpr (shortQuery) {
+            warpPV16<N>(o, l, S, vS, lane);
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+            __syncwarp();
+            if (lane == 0) barArrive(empty + s);
+            return;
+          }
+          fenceR(S); fenceF(o); fenceF(l);
+          wgFence();
+#pragma unroll
+          for (int kk = 0; kk < N / 16; ++kk) {
+            if constexpr ((join32 && !GATED) || JOIN_LONG || join16) {
+              static_assert(D == 32 && !GATED && (join16 || (!QQ && K8 && Q8)));
+              // V is N-major with 64-byte swizzling. Its next 32-column
+              // block starts at the leading dimension offset. Point it at
+              // the shared ones. Both descriptor fields count 16-byte units.
+              // Each K step advances V by 1024 bytes and backs the offset
+              // up by the same amount, keeping the ones fixed.
+              const uint32_t start = (vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12);
+              const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + kk * (64u - (64u << 16)));
+              mmaOL(l, o, S + 4 * kk, vd);
+            } else {
+              if constexpr (D == 64) mmaO64(o, S + 4 * kk, desc128(vS + kk * 2048));
+              else if constexpr (D == 32) mmaO(o, S + 4 * kk, desc64(vS + kk * 1024)); else mmaO16(o, S + 4 * kk, desc32(vS + kk * 512));
+              mmaL(l, S + 4 * kk, dOnes);
+            }
+          }
+        }
+        wgCommit();
+        wgWait0();
+        fenceF(o); fenceF(l);
+        if (lane == 0) barArrive(empty + s);
       };
-      using OT2 = decltype(cv(0.f, 0.f));
-      if constexpr ((K8 && !GATED) || NO_GATE) {
-        *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0, o[4 * et + 1] * inv0);
-        *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1, o[4 * et + 3] * inv1);
-      } else if constexpr (GATED && K8 && Q8) {
-        auto e4toF2 = [](uint32_t u16) -> float2 {
-          uint32_t h2;
-          asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
-          return __half22float2(asH2(h2));
-        };
-        auto sg16 = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * v)); return fmaf(0.5f, th, 0.5f); };
-        const float2 a = e4toF2(ga[et]), b = e4toF2(gb[et]);
-        *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0 * sg16(a.x), o[4 * et + 1] * inv0 * sg16(a.y));
-        *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1 * sg16(b.x), o[4 * et + 3] * inv1 * sg16(b.y));
+      if constexpr (SHORT_K) {
+        for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
+        attend(tiles - 1, std::integral_constant<int, TAIL_K>{});
+        ++u;
       } else {
-        // (the gate's sigmoid one special-function operation, (1 + tanh(g / 2)) / 2, where 1 / (1 + e^-g) is two: the softmax's
-        // exponentials have that unit to themselves otherwise, and a 64-key tile's worth of them is what a block's gates cost)
-        auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
-        if (!GATED && p.noGate) {
+        for (int t = 0; t < tiles; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
+      }
+      if constexpr (RB && SPLIT_TAIL) {
+        int nqt, nrow0, nh, ncmb;
+        if (!itemAt(k + 1, nqt, nrow0, nh, ncmb) || ncmb != curCmb) {
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+          __syncwarp();
+          if (lane == 0) barArrive(bEmpty);
+        }
+      }
+      if constexpr (shortQuery) { if (warp != 0) continue; }
+      // o / l under the gate, staged in the warp's slice and stored as whole 16-byte pieces
+      const float inv0 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[0];
+      const float inv1 = (std::is_same_v<OT, uint8_t> ? p.outSc : 1.f) / l[2];
+      if constexpr (LONG_BIAS && !K8) {
+        // Stage eight rows per warp at a time. The saved 8 KiB holds
+        // the thirteenth bias tile while all three K/V stages stay live.
+#pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          const float inv = side ? inv1 : inv0;
+#pragma unroll
+          for (int et = 0; et < 4; ++et) {
+            const int pos = 4 * et + 2 * side;
+            *reinterpret_cast<half2*>(Ys + g * D + et * 8 + tig * 2) = __floats2half2_rn(o[pos] * inv, o[pos + 1] * inv);
+          }
+          __syncwarp();
+          const int i = q0 + warp * 16 + side * 8 + g;
+          if (live && i < n)
+            *reinterpret_cast<uint4*>(reinterpret_cast<OT*>(p.out) + (size_t)(row0 + wr) * p.outRowStride + (size_t)i * p.outPosStride + h * D + tig * 8) =
+                *reinterpret_cast<const uint4*>(Ys + g * D + tig * 8);
+          __syncwarp();
+        }
+        continue;
+      }
+#pragma unroll
+      for (int et = 0; et < D / 8; ++et) {
+        const int e = et * 8 + tig * 2;
+        auto cv = [](float x, float y) {
+          if constexpr (std::is_same_v<OT, uint8_t>) {
+            uint16_t r;
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(y), "f"(x));
+            return r;
+          } else if constexpr (std::is_same_v<OT, half>) return __floats2half2_rn(x, y);
+          else return __floats2bfloat162_rn(x, y);
+        };
+        using OT2 = decltype(cv(0.f, 0.f));
+        if constexpr ((K8 && !GATED) || NO_GATE) {
           *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0, o[4 * et + 1] * inv0);
           *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1, o[4 * et + 3] * inv1);
+        } else if constexpr (GATED && K8 && Q8) {
+          auto e4toF2 = [](uint32_t u16) -> float2 {
+            uint32_t h2;
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"((uint16_t)u16));
+            return __half22float2(asH2(h2));
+          };
+          auto sg16 = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.03125f * v)); return fmaf(0.5f, th, 0.5f); };
+          const float2 a = e4toF2(ga[et]), b = e4toF2(gb[et]);
+          *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0 * sg16(a.x), o[4 * et + 1] * inv0 * sg16(a.y));
+          *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1 * sg16(b.x), o[4 * et + 3] * inv1 * sg16(b.y));
         } else {
-          const float2 a = __half22float2(asH2(ga[et])), b = __half22float2(asH2(gb[et]));
-          *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0 * sg(a.x), o[4 * et + 1] * inv0 * sg(a.y));
-          *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1 * sg(b.x), o[4 * et + 3] * inv1 * sg(b.y));
+          // (the gate's sigmoid one special-function operation, (1 + tanh(g / 2)) / 2, where 1 / (1 + e^-g) is two: the softmax's
+          // exponentials have that unit to themselves otherwise, and a 64-key tile's worth of them is what a block's gates cost)
+          auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
+          if (!GATED && p.noGate) {
+            *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0, o[4 * et + 1] * inv0);
+            *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1, o[4 * et + 3] * inv1);
+          } else {
+            const float2 a = __half22float2(asH2(ga[et])), b = __half22float2(asH2(gb[et]));
+            *reinterpret_cast<OT2*>(Ys + g * D + e) = cv(o[4 * et] * inv0 * sg(a.x), o[4 * et + 1] * inv0 * sg(a.y));
+            *reinterpret_cast<OT2*>(Ys + (g + 8) * D + e) = cv(o[4 * et + 2] * inv1 * sg(b.x), o[4 * et + 3] * inv1 * sg(b.y));
+          }
         }
       }
-    }
-    __syncwarp();
-    constexpr int ELEMS16 = 16 / (int)sizeof(OT);
-    constexpr int PIECES = D / ELEMS16;
-    constexpr int ITERS = (16 * PIECES) / 32;
+      __syncwarp();
+      constexpr int ELEMS16 = 16 / (int)sizeof(OT);
+      constexpr int PIECES = D / ELEMS16;
+      constexpr int ITERS = (16 * PIECES) / 32;
 #pragma unroll
-    for (int kk = 0; kk < ITERS; ++kk) {        // (a row is PIECES pieces of 16 bytes)
-      const int uu = kk * 32 + lane, r = uu / PIECES, c = (uu % PIECES) * ELEMS16, i = q0 + warp * 16 + r;
-      if (live && i < n)
-        *reinterpret_cast<uint4*>(reinterpret_cast<OT*>(p.out) + (size_t)(row0 + wr) * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
-            *reinterpret_cast<const uint4*>(Ys + r * D + c);
+      for (int kk = 0; kk < ITERS; ++kk) {        // (a row is PIECES pieces of 16 bytes)
+        const int uu = kk * 32 + lane, r = uu / PIECES, c = (uu % PIECES) * ELEMS16, i = q0 + warp * 16 + r;
+        if (live && i < n)
+          *reinterpret_cast<uint4*>(reinterpret_cast<OT*>(p.out) + (size_t)(row0 + wr) * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
+              *reinterpret_cast<const uint4*>(Ys + r * D + c);
+      }
+      __syncwarp();
     }
-    __syncwarp();
+  };
+  if constexpr (MIXED && K8 && SHORT_K && TAIL_K == 16 && BT == 18) {
+    // At 513-528 tokens the ninth tile is alone and has at most 16 queries.
+    if (!paired) return consume(std::true_type{});
   }
+  consume(std::false_type{});
 #endif
 }
 
