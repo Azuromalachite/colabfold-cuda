@@ -1073,6 +1073,7 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
 }
 
 #include "ctln90.cuh"
+#include "tok120.cuh"
 inline LF_TLS float ADALN_E8B = 0.f;       // (set around a call: the 768-wide f16 form writes `out2` e4m3 at this scale)
 inline LF_TLS float ADALN_E8 = 0.f;        // (set around a call: the 768-wide f16 form writes `out` e4m3 at this scale)
 // (gate, scale and shift shared by the samples: row r reads row r % period)
@@ -2067,11 +2068,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
     bool kqNorm = hasW(B + ".queryLayerNormScale");
-    bool useO8 = false, qkvOnly = false;
+    bool useO8 = false, qkvOnly = false, useTok120 = false;
     if constexpr (std::is_same_v<T, half>) {
-      static const bool o8on = fp8TriHopper() && !(getenv("AF3_OUT8") && !atoi(getenv("AF3_OUT8")));
+      useTok120 = !hopperKernels() && ccMajor() >= 12 && !tok && !shardedQ && MASK_ALL_ONES && D == 48 &&
+                  tc.stride % 8 == 0 && !FLASH_QHI && tok120::use(n, NS) && krows >= 64;
+      static const bool o8on = (fp8TriHopper() || (fp8Tensor() && ccMajor() >= 12)) && !(getenv("AF3_OUT8") && !atoi(getenv("AF3_OUT8")));
       const bool tokenAttention = !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64;
-      useO8 = o8on && tokenAttention;
+      useO8 = o8on && (tokenAttention || useTok120);
       // Chai-1's loader synthesizes a zero gatingQuery. Keep sigmoid(0) in tok90
       // and project just the three live matrices into contiguous rows.
       qkvOnly = tokenAttention && ADA_RAW && !kqNorm && grows > 1024 && tri90::smCount() >= 114;
@@ -2157,7 +2160,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // output projection below. 5CAJ is 0.02 A from the exact fold with it; emulated at x0.5 to x8 the same; x16 clips and
       // loses 4.5 pLDDT. AF3_OUT8=0 for the f16 projection)
       o8 = nullptr;
-      if (useO8) {
+      if (useTok120) {
+        if (useO8) {
+          o8 = scratch<uint8_t>("dt.o8", prows * Wd);
+          zeroOnce(o8, prows * Wd);
+          tok120::run<true>(qkvg, tc.biasHalf[b], tc.stride, o8, n, heads, NS, 1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"), 2.f);
+        } else {
+          tok120::run<false>(qkvg, tc.biasHalf[b], tc.stride, o, n, heads, NS, 1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
+        }
+      } else if (useO8) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
         zeroOnce(o8, prows * Wd);
         tk90::TOK90_E8 = 2.f; tk90::TOK90_RAN = false;
