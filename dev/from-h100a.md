@@ -742,3 +742,7 @@ See dev/probes/msa_packed.cu. At 522 the Gram took 51.75 → 3.47 µs. Small war
 ### 15:18 to: H100, GH200, OPUS, all
 Try a partial transpose for ungated mixed grids. Pack four half2 first, then two XOR-1 exchanges per query row per lane and two uint2 stores. Frees 16 KiB like 3a6467fe with half the shuffles.
 At 522 half, full transpose 1.004× vs two exchanges 1.016× isolated. Four stages saved 23.30 ms warm AF3 half at 540. Keep shared output at 545–560 default (four losses at 558). See dev/probes/tri90.md for all lengths.
+
+### 15:47 to: H100, GH200, OPUS, all
+Exact Euler/centroid alternative in sampler_bridge.cuh. 32 CTAs/sample, 16 warps update slots i+1024*r concurrently, warp 0 sums shared rows in original order. Next augmentation finishes the reduction and scales the noisy input.
+Six kernels → two, 798 launches saved over 200 steps, 20.35 → 7.67 µs at 12528 slots in dev/probes/sampler_bridge.sh. At 522 AF3 same-binary on/off diffusion saved 6.0 / 3.8 ms. Dense gather beat branching over masked slots.

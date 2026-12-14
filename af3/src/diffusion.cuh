@@ -2061,7 +2061,7 @@ inline DecoderCache prepareDecoder(const EncoderOut& enc) {
     d.blocks.push_back(prepareAtomBlock(Dd + ".blocks." + std::to_string(b), cond, qRows, d.C, logits[b]));
   return d;
 }
-inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const DecoderCache& d) {
+inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const DecoderCache& d, bool queryOrder) {
   const std::string Dd = "diffusion.decoder";
   AtomShape sh = atomShape();
   int C = d.C;
@@ -2135,6 +2135,7 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
       W(Dd + ".atomFeaturesLayerNormScale"), Wopt(Dd + ".atomFeaturesLayerNormOffset"), W(Dd + ".atomFeaturesToPositionUpdate"), upd + r0 * 3,
       prevProj, prevGate, prevAtt, prevAttGate);
   }
+  if (queryOrder) return upd;
   float* out = scratch<float>("dec.out", atoms * NS * 3);
   convert(q2t, upd, out, 3, q1, NS);
   return out;
@@ -2175,6 +2176,7 @@ struct DiffusionFold {
   int n;
   EncoderOut enc; DecoderCache dec;
   cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0;
+  float* graphOutput = nullptr; bool graphBridge = false;
   const float* eagerInput = nullptr; int eagerNs = 0;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
@@ -2352,7 +2354,9 @@ __global__ void gatherAtomRowsK(PeerAct pa, float* __restrict__ x, int n, int de
   const size_t at = (size_t)token * dense * 3 + t % ((size_t)dense * 3);
   x[at] = pa.p[r][at];
 }
-inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float noiseLevel) {
+// The sampler bridge supplies already scaled coordinates and consumes
+// the projected decoder update directly, before the dense gather.
+inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float noiseLevel, bool bridge) {
   int n = f.n, dense = (int)M.meta("batch.dense");
   size_t atoms = (size_t)n * dense, total = atoms * NS;
   stage(nullptr);
@@ -2363,8 +2367,12 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   dtap("conditioning.single", cond.single, (size_t)n * (int)M.meta("diffusion.conditioning.seqChannels"));
   dtap("conditioning.pair", cond.pair, (size_t)n * n * (int)M.meta("diffusion.conditioning.pairChannels"));
   const float* atomMask = Fdev("batch.predDenseAtomMask");
-  float* scaled = scratch<float>("dn.scaled", total * 3);
-  scalePositionsK<<<blocks(total), 256, 0, STREAM>>>(positionsNoisy, atomMask, scaled, total, atoms, noiseParams);
+  const float* scaled = positionsNoisy;
+  if (!bridge) {
+    float* buffer = scratch<float>("dn.scaled", total * 3);
+    scalePositionsK<<<blocks(total), 256, 0, STREAM>>>(positionsNoisy, atomMask, buffer, total, atoms, noiseParams);
+    scaled = buffer;
+  }
   // (the tokens split: the atom blocks on this rank's subsets and their halo - the encoder's wide enough that the
   // decoder's halo is right after it, the decoder's that this rank's own subsets are)
   const bool tok = splitTokens();
@@ -2429,8 +2437,9 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     const int halo = ar.reach * (int)f.dec.blocks.size(), subsets = atomShape().subsets;
     ATOM_S0 = std::max(0, ar.s0 - halo); ATOM_S1 = std::min(subsets, ar.s1 + halo);
   }
-  float* upd = atomDecoder(actn, f.enc, f.dec);
+  float* upd = atomDecoder(actn, f.enc, f.dec, bridge);
   ATOM_S0 = ATOM_S1 = 0;
+  if (bridge) return upd;
   if (tok) {                     // every rank's tokens' atoms' updates
     mg::Shared& uS = mg::shared("sh.dn.upd", atoms * 3 * 4);
     int tlo, thi; sh::rowsOf(n, mg::RANK, tlo, thi); thi = std::min(thi, n);
@@ -2461,7 +2470,7 @@ __global__ void stepPreCopyK(float* __restrict__ dstNoise, const float* __restri
 // With `deviceLevel`, the noise level is read from device memory, so a caller can enqueue steps
 // without waiting on the host.
 inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float noiseLevel,
-                          const float* deviceLevel = nullptr) {
+                          const float* deviceLevel = nullptr, bool bridge = false) {
   if (!f.preWanted.empty() && f.calls >= 1) { std::vector<float> l; l.swap(f.preWanted); precomputeNow(f, l); }
   if (f.usePre) {           // this step's precomputed conditioning, into the buffers the step reads
     auto at = std::find(f.preLevels.begin(), f.preLevels.end(), noiseLevel);
@@ -2494,22 +2503,23 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)
   const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs;
-  if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
+  const bool capture = !f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || bridge != f.graphBridge;
+  if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && capture)) {
     f.eagerInput = positionsNoisy; f.eagerNs = NS;
-    return denoiseCore(f, positionsNoisy, noiseLevel);
+    return denoiseCore(f, positionsNoisy, noiseLevel, bridge);
   }
-  if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs) {     // (a batch of another size: its own graph)
+  if (capture) {     // (a batch of another size: its own graph)
     if (f.graph) CK(cudaGraphExecDestroy(f.graph));
     cudaGraph_t g;
     CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
-    denoiseCore(f, positionsNoisy, noiseLevel);
+    f.graphOutput = denoiseCore(f, positionsNoisy, noiseLevel, bridge);
     CK(cudaStreamEndCapture(STREAM, &g));
     CK(cudaGraphInstantiate(&f.graph, g, 0));
     CK(cudaGraphDestroy(g));
-    f.graphInput = positionsNoisy; f.graphNs = NS;
+    f.graphInput = positionsNoisy; f.graphNs = NS; f.graphBridge = bridge;
   }
   CK(cudaGraphLaunch(f.graph, STREAM));
-  return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);
+  return f.graphOutput;
 }
 inline float* denoise(const float* trunkSingle, const float* trunkPair, const float* targetFeat,
                       const float* seqMask, const float* positionsNoisy, float noiseLevel) {

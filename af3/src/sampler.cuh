@@ -470,13 +470,15 @@ inline const float* inpaintMotif(const float* d, const DiffusionOptions& opt, si
   CK(cudaStreamSynchronize(STREAM));
   return g;
 }
+#include "sampler_bridge.cuh"
+
 // Returns every sample's positions, sample-major [ns][atoms][3].
 inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const std::vector<float>& mask,
                                  const std::function<const float*(const float*, float, const float*)>& denoiseFn,
                                  double gamma0 = 0.8, double gammaMin = 1.0, double noiseScale = 1.003,
                                  double stepScale = 1.5,
                                  const std::function<void(const std::vector<float>&)>& onLevels = {},
-                                 const DiffusionOptions& opt = {}) {
+                                 const DiffusionOptions& opt = {}, DiffusionFold* fold = nullptr) {
   int ns = (int)seeds.size();
   size_t atoms = mask.size(), n3 = atoms * 3, all3 = n3 * ns;
   // a model's own EDM constants where its dialect carries them (boltz2)
@@ -568,19 +570,54 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   if (onLevels) onLevels(tHats);       // every step's noise level, before the first step
   float* dLevels = scratch<float>("sample.levels", steps);
   CK(cudaMemcpyAsync(dLevels, tHats.data(), steps * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  // The direct path owns both sides of the denoiser. Keep the dense
+  // result when a frame hook, alignment, motif or multistep update needs it.
+  static const bool allowBridge = !getenv("AF3_SAMPLER_BRIDGE") || atoi(getenv("AF3_SAMPLER_BRIDGE"));
+  const bool bridge = allowBridge && fold && ns == 5 && NS == ns && mg::WORLD == 1 && GRAPHS &&
+                      !STAGES && !FRAME_HOOK && !realign && !opt.multistep && opt.motifSlots.empty() &&
+                      !M.has("oracle.stages.stages.decoder.update") && hopperKernels() && tri90::smCount() == 114 &&
+                      atoms >= 1536 && atoms <= 65536 && steps >= 2;
+  Gather map{};
+  int queries = 0;
+  float4* parts = nullptr;
+  float* scaled = nullptr;
+  if (bridge) {
+    map = gatherOf("batch.queriesToTokenAtoms");
+    const auto sh = atomShape();
+    queries = sh.subsets * sh.queries;
+    parts = scratch<float4>("sample.parts", ns * 32);
+    scaled = scratch<float>("dn.scaled", all3);
+  }
   for (int step = 1; step <= steps; ++step) {
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
     // Zero nominal churn stays zero after tHat is rounded to float32.
     double injected = (level > gammaMin && gamma0 != 0)
         ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
-    centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, (float)injected, atoms);
-    const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
+    const float* rotation = dRot + (size_t)(step - 1) * ns * 12;
+    const float* noise = dLevels + step - 1;
+    if (bridge && step > 1) {
+      samplerBridge::startK<<<dim3((unsigned)((atoms + 127) / 128), ns), 128, 0, STREAM>>>(
+          dX, dNoisy, scaled, dMask, parts, rotation, dSeeds, step, (float)injected, (int)atoms, noise);
+    } else {
+      centroidAugmentNoise(dX, dNoisy, dMask, dC, rotation, dSeeds, ns, (uint32_t)step, (float)injected, atoms);
+      if (bridge) scalePositionsK<<<blocks(atoms * ns), 256, 0, STREAM>>>(dNoisy, dMask, scaled, atoms * ns, atoms, noise);
+    }
+    const float* d = bridge ? denoiseStep(*fold, scaled, (float)tHat, noise, true) : denoiseFn(dNoisy, (float)tHat, noise);
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
     if (FRAME_HOOK) FRAME_HOOK(d, step, steps);
     // (boltz2: the noisy copy rigid-aligned onto the answer, each sample, before the step - rigid.cuh)
     if (realign) rigidAlignPolarK<<<ns, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
     const double coef = opt.exponential ? std::pow(level / tHat, stepScale) - 1 : stepScale * (level - tHat) / tHat;
+    if (bridge) {
+      if (step < steps)
+        samplerBridge::finishK<false><<<dim3(32, ns), 512, 0, STREAM>>>(
+            map, d, dNoisy, dMask, dX, parts, noise, (float)coef, (int)atoms, queries);
+      else
+        samplerBridge::finishK<true><<<dim3((unsigned)((atoms + 255) / 256), ns), 256, 0, STREAM>>>(
+            map, d, dNoisy, dMask, dX, parts, noise, (float)coef, (int)atoms, queries);
+      continue;
+    }
     // the multistep weight w = 1 / (2 rho), rho the previous gap between evaluated levels over this step's, both in
     // log sigma; the first step, and any whose levels do not fall, is the plain exponential step (w 0)
     double w = 0;

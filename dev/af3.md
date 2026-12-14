@@ -9410,3 +9410,100 @@ matched every byte for 2,470 AF3 file comparisons plus 418 each
 for OpenBind-0 and Boltz-2. The --no-fp8 instruction audits
 resolved all kernels with no narrow instructions across 403,605
 AF3, 57,836 OpenBind-0 and 62,530 Boltz-2 launches.
+
+### H100 PCIe, fusing the Euler step with the next augmentation (2026-12-14)
+
+The sampler used six launches between denoiser calls. Dense gather,
+EDM output scaling and Euler update wrote three consecutive arrays.
+A 1,024-thread block per sample then read the result, summed every
+1,024th atom per thread and reduced 32 warp totals to a centroid.
+Only five SMs could work on that kernel. Augmentation and noise
+injection followed, then input scaling.
+
+The [new kernels](../af3/src/sampler_bridge.cuh) leave the decoder
+projection in query order. Each of 32 blocks per sample takes one
+old warp's work. Its 16 warps update positions from 16 iterations
+in parallel. Warp zero adds them in the original order, then performs
+the original XOR reduction. The next launch finishes the 32-way
+reduction inside each block, augments, injects noise with the same
+counter and writes both noisy and scaled coordinates. The rotated
+copy formerly written back to x is dead on this path. The last
+Euler update still writes every slot, including masked positions.
+
+Five samples on one 114-SM Hopper, 1,536–65,536 dense slots per
+sample and graph replay are required for dispatch. Structural tokens,
+Chai's sampler, realignment, multistep updates, frame consumers,
+motifs and stage checks retain the old path. AF3_SAMPLER_BRIDGE=0
+disables the fusion. No noise draw, denoiser call or sample is shared
+between steps. The first step computes its own initial centroid.
+
+The [probe](probes/sampler_bridge.sh) captures both alternatives as
+graphs. Run `flock /tmp/cf-lock bash dev/probes/sampler_bridge.sh`.
+Five independent inputs, an irregular gather including invalid masked
+indices, three sigma values and nine lengths including both sides
+of 16,384 slots matched every byte of noisy, scaled and final coordinates.
+Times are medians of 11 alternating rounds of 200 graph replays.
+The six-launch and two-launch floors from the 2.07 µs empty kernel
+are 12.42 and 4.14 µs. A graph may overlap launch overhead.
+
+| Slots per sample | Original µs | Fused µs |
+|---:|---:|---:|
+| 1,536 | 13.19 | 6.21 |
+| 6,264 | 16.43 | 6.70 |
+| 12,528 | 20.35 | 7.67 |
+| 31,320 | 33.67 | 11.16 |
+| 65,536 | 59.16 | 17.66 |
+
+Earlier probes used the fixture gather and omitted the final scale
+from both arms. At 12,528 slots, giving each thread the original
+serial sum took 13.40 µs vs 18.42 µs for five launches. Branching
+around masked slots took 16.22 µs. Four-way unrolling took 13.15 µs
+and splitting xyz across separate blocks took 13.02 µs. Parallel
+iterations with a shared buffer brought that down to 9.14, 7.97 and
+7.71 µs with four, eight and sixteen warps per original warp.
+
+For the same-binary control set AF3_SAMPLER_BRIDGE=0 in the
+reference process and 1 in the candidate. Three warm ABBA blocks
+per row, 11 passes and 200 steps × five samples. Medians in ms.
+
+| Tokens | Mode | Diffusion off → on | Whole call off → on |
+|---:|---|---:|---:|
+| 261 | default | 442.15 → 439.40 | 887.15 → 884.15 |
+| 261 | half | 543.65 → 541.50 | 1034.90 → 1032.25 |
+| 522 | default | 894.85 → 888.85 | 2637.65 → 2635.70 |
+| 522 | half | 1044.95 → 1041.15 | 3026.10 → 3022.70 |
+
+Release warm forward medians (ms) compare separate builds. Old
+is 1a09ba05. Both speedups divide the default 28175e1d time by
+the candidate time. Same five MSA fixtures, one complex per call,
+11 passes and 200 steps × five samples. Three ABBA blocks through
+522 and one per longer length.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 870.25 → 871.90 | 1.573× | 1019.70 → 1018.20 | 1.347× |
+| 390 | 2588.4 | 1654.40 → 1653.40 | 1.566× | 1885.70 → 1885.50 | 1.373× |
+| 522 | 4217.0 | 2630.00 → 2624.45 | 1.607× | 3024.15 → 3024.55 | 1.394× |
+| 783 | 9491.3 | 5865.40 → 5866.65 | 1.618× | 6710.60 → 6706.95 | 1.415× |
+| 1305 | 28802.1 | 18756.85 → 18752.30 | 1.536× | 20590.25 → 20554.80 | 1.401× |
+
+Geometric means were 1.57949× and 1.38584×. Incremental diffusion
+speedups were 0.38% default and 0.26% half. Diffusion improved in
+11/11 and 10/11 blocks. Whole-call gains were only 0.02% and
+0.07%, with regressions at 261 and 783 default and 522 half.
+At 1305 in half, 34.10 ms of the 35.45 ms saving was in the
+unchanged trunk, so the overall change is within timing noise.
+
+At 261, OpenBind-0 went from 888.60 to 887.75 ms default and
+1033.80 to 1033.65 ms half. Boltz-2 was a fallback control at
+1326.90 → 1324.90 ms default and 1639.00 → 1638.05 ms half.
+CUPTI traced the first centroid, augmentation and scale, 199
+intermediate finishes and starts, then one final finish on all
+five AF3 lengths and OpenBind-0. That removes 798 launches per
+call. Boltz-2 retained the 200 original updates.
+
+AF3, EF2 and AF2 gates passed. At seed 0, all 2,090 AF3 file
+comparisons and 418 each for OpenBind-0 and Boltz-2 matched every
+byte. The --no-fp8 audit resolved all kernels across 285,205 AF3,
+57,038 OpenBind-0 and 62,530 Boltz-2 launches without a narrow
+instruction.
