@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Compile just the 768-channel, single-output diffusion residual and adaptive LayerNorm.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+{
+  sed -n '/^__device__ .* float sigm(/p; /^__device__ .* float sigmH(/,/^}/p' af3/src/common.cuh
+  grep '^#define ADA_EPS ' af3/src/atom.cuh
+  python3 - <<'PY'
+from pathlib import Path
+src = Path("af3/src/diffusion.cuh").read_text()
+def kernel(name):
+    pos = src.index("\n" + name + "(")
+    return src[src.rindex("template <", 0, pos):src.index("\n}", pos) + 2]
+# Strip the unused generic fallback so this test doesn't pull in load4/store4.
+vec = kernel("gatedAddAdaLnVecK").split("  __shared__ float2 red[NW")[0] + "}"
+print(vec)
+old = "unsigned r = blockIdx.x, pr = r < (unsigned)period ? r : r % (unsigned)period;"
+assert vec.count(old) == 1
+print(vec.replace("gatedAddAdaLnVecK", "groupOnly").replace(old,
+      "unsigned r = blockIdx.x * period + blockIdx.y, pr = blockIdx.y;"))
+print(kernel("gatedAddAdaLnSamplesK"))
+PY
+} >"$d/norm.cuh"
+nvcc -arch=sm_90a -O1 -std=c++17 --use_fast_math -I"$d" dev/probes/sample_norm.cu -o "$d/probe"
+if (( !$# )); then set -- 195 261 390 522 783 1044; fi
+for n in "$@"; do "$d/probe" "$n"; done

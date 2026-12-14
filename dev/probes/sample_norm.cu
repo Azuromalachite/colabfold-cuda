@@ -1,0 +1,116 @@
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <cstdint>
+#include <algorithm>
+#include <array>
+#include <vector>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#define CK(op)                                                          \
+  do {                                                                  \
+    cudaError_t e = (op);                                               \
+    if (e != cudaSuccess) {                                             \
+      fprintf(stderr, "line %d %s\n", __LINE__, cudaGetErrorString(e)); \
+      exit(2);                                                          \
+    }                                                                   \
+  } while (0)
+#include <cuda_fp8.h>
+#include <type_traits>
+#include "norm.cuh"
+
+static unsigned seed = 83;
+template <class T>
+T* init(size_t count) {
+  T* p;
+  CK(cudaMalloc(&p, count * sizeof(T)));
+  std::vector<T> host(count);
+  for (auto& x : host) {
+    seed = 1664525u * seed + 1013904223;
+    x = float(int(seed >> 16) - 32768) / 16384.f;
+  }
+  CK(cudaMemcpy(p, host.data(), count * sizeof(T), cudaMemcpyHostToDevice));
+  return p;
+}
+
+bool equalBytes(void* a, void* b, size_t bytes) {
+  std::vector<char> left(bytes), right(bytes);
+  CK(cudaMemcpy(left.data(), a, bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(right.data(), b, bytes, cudaMemcpyDeviceToHost));
+  return left == right;
+}
+
+template <bool E8>
+void compare(int n) {
+  constexpr int ldg = 48 * 768, lds = 96 * 768;
+  const int rows = 5 * n;
+  const size_t len = rows * 768;
+  auto gate = init<half>(n * ldg), affine = init<half>(n * lds), updates = init<half>(8 * len);
+  auto residual = init<float>(8 * len), trial = init<float>(8 * len);
+  auto ref = init<half>(8 * len), candidate = init<half>(8 * len);
+  auto run = [&](int arm, int i) {
+    size_t off = (i % 8) * len;
+    float* x = (arm ? trial : residual) + off;
+    half* out = (arm ? candidate : ref) + off;
+    half* y = updates + off;
+    half* g = gate + i % 24 * 1536;
+    half* s = affine + i % 24 * 3072;
+    if (arm == 2) {
+      gatedAddAdaLnSamplesK<false, false, E8><<<dim3(5, n), 96>>>(
+          x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+    } else {
+      auto kernel = arm ? groupOnly<half, half, false, 6, E8> : gatedAddAdaLnVecK<half, half, false, 6, E8>;
+      kernel<<<arm ? dim3(5, n) : dim3(rows), 96>>>(
+          x, y, g, ldg, s, s + 768, lds, out, 768, n, false, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+    }
+  };
+  // Each residual receives three updates with different conditioning.
+  for (int arm : {1, 2}) {
+    CK(cudaMemcpy(trial, residual, 8 * len * sizeof(float), cudaMemcpyDeviceToDevice));
+    for (int i = 0; i < 24; ++i) {
+      run(0, i);
+      run(arm, i);
+      size_t off = (i % 8) * len;
+      if (!equalBytes(residual + off, trial + off, len * sizeof(float)) ||
+          !equalBytes(ref + off, candidate + off, len * (E8 ? 1 : 2))) {
+        fprintf(stderr, "mismatch at %d tokens, E8=%d arm=%d update=%d\n", n, E8, arm, i);
+        exit(1);
+      }
+    }
+  }
+  cudaEvent_t start, end;
+  CK(cudaEventCreate(&start));
+  CK(cudaEventCreate(&end));
+  std::vector<float> times[3];
+  for (int r = 0; r < 15; ++r) {
+    for (int j = 0; j < 3; ++j) {
+      int arm = r % 2 ? 2 - j : j;
+      CK(cudaEventRecord(start));
+      for (int i = 0; i < 48; ++i) run(arm, i);
+      CK(cudaEventRecord(end));
+      CK(cudaEventSynchronize(end));
+      float ms;
+      CK(cudaEventElapsedTime(&ms, start, end));
+      times[arm].push_back(ms * 1000 / 48);
+    }
+  }
+  printf("%d %s matched, us original / grouped / grouped and coalesced", n, E8 ? "E4M3" : "half");
+  for (auto& t : times) {
+    std::sort(t.begin(), t.end());
+    printf(" %.3f", t[7]);
+  }
+  puts("");
+  CK(cudaEventDestroy(start));
+  CK(cudaEventDestroy(end));
+  for (auto p : {gate, affine, updates, ref, candidate}) CK(cudaFree(p));
+  for (auto p : {residual, trial}) CK(cudaFree(p));
+}
+
+int main(int argc, char** argv) {
+  int n = argc == 2 ? atoi(argv[1]) : 0;
+  if (n <= 0 || n > 4096) return 2;
+  compare<false>(n);
+  compare<true>(n);
+}

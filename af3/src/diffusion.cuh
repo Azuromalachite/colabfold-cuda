@@ -719,11 +719,11 @@ __global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, f
 // Adjacent CTAs process the same token across samples, reusing its conditioning in cache.
 // Each warp covers 256 channels. Each load spans 128 consecutive channels so the FP32
 // residual uses full sectors on both reads and writes.
-template <bool RAW, bool Dual>
+template <bool RAW, bool Dual, bool E8 = false>
 __global__ void __launch_bounds__(96)
 gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                       const half* scale, const half* shift, int lds, half* out, int period,
-                      const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2) {
+                      const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2, float e8) {
   constexpr int B = Dual ? 2 : 1;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int c = warp * 256 + lane * 4;
@@ -772,14 +772,21 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
 #pragma unroll
     for (int b = 0; b < B; ++b) {
       uint2 packed;
+      float vals[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
         float sc = __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]);
         float sh = __half2float(reinterpret_cast<const half*>(&cond[b][2][h])[j]);
-        reinterpret_cast<half*>(&packed)[j] = __float2half((RAW ? sc : sigmH(sc)) * norm + sh);
+        vals[j] = (RAW ? sc : sigmH(sc)) * norm + sh;
+        if constexpr (!E8) reinterpret_cast<half*>(&packed)[j] = __float2half(vals[j]);
       }
-      *reinterpret_cast<uint2*>((b ? out2 : out) + base + h * 128) = packed;
+      if constexpr (E8) {
+        const __nv_fp8x2_e4m3 lo(make_float2(vals[0] * e8, vals[1] * e8));
+        const __nv_fp8x2_e4m3 hi(make_float2(vals[2] * e8, vals[3] * e8));
+        *reinterpret_cast<uint32_t*>((uint8_t*)out + base + h * 128) =
+            (uint32_t)lo.__x | ((uint32_t)hi.__x << 16);
+      } else *reinterpret_cast<uint2*>((b ? out2 : out) + base + h * 128) = packed;
     }
   }
 }
@@ -798,15 +805,24 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
       if (C == 768) {
         constexpr unsigned th = (std::is_same_v<TO, half> && std::is_same_v<TI, half>) ? 96u : 192u;
         if constexpr (std::is_same_v<TO, half> && std::is_same_v<TI, half>) {
+          // Single-output AF3 has the same five-way conditioning reuse for
+          // the attention input (half) and the transition input (E4M3).
+          if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
+              rows == 5 * period && hopperKernels() && tri90::smCount() == 114) {
+            if (!out2 && ADALN_E8 > 0.f) {
+              gatedAddAdaLnSamplesK<R, false, true><<<dim3(5, period), th, 0, STREAM>>>(
+                  act, y, gate, ldg, scale, shift, lds, out, period, nullptr, nullptr, nullptr, nullptr, nullptr, ADALN_E8);
+              return;
+            }
+            if (ADALN_E8 <= 0.f && (!out2 || (ADALN_E8B <= 0.f && !fp8TriHopper()))) {
+              auto kernel = out2 ? gatedAddAdaLnSamplesK<R, true> : gatedAddAdaLnSamplesK<R, false>;
+              kernel<<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period,
+                                                         scale2, shift2, out2, y2, gate2, 0.f);
+              return;
+            }
+          }
           if (ADALN_E8 > 0.f) { gatedAddAdaLnVecK<TO, TI, R, 6, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8); return; }
           if (ADALN_E8B > 0.f && out2) { gatedAddAdaLnVecK<TO, TI, R, 6, false, true><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2, ADALN_E8B); return; }
-          if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
-              rows == 5 * period && hopperKernels() && tri90::smCount() == 114 && !fp8TriHopper()) {
-            auto kernel = out2 ? gatedAddAdaLnSamplesK<R, true> : gatedAddAdaLnSamplesK<R, false>;
-            kernel<<<dim3(5, period), th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, period,
-                                                       scale2, shift2, out2, y2, gate2);
-            return;
-          }
         }
         gatedAddAdaLnVecK<TO, TI, R, 6><<<rows, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 768, period, noRes, scale2, shift2, out2, y2, gate2);
       } else if (C == 384) gatedAddAdaLnVecK<TO, TI, R, 3><<<rows, 96, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, 384, period, noRes, scale2, shift2, out2, y2, gate2);

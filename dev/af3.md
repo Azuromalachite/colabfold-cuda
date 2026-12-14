@@ -8173,3 +8173,66 @@ order of timing changes the winner. The 10560-row saving would be
 1.58 ms across 1200 calls if it carried through unchanged, about
 0.17% of the 261-token default forward. Probe only. No release
 dispatch or model speedup inferred from these timings.
+
+### Five-sample scheduling in diffusion adaptive LayerNorm, H100 PCIe
+
+**Atom attention follow-up.** Tested both scheduling changes above
+in a full build. The 1200 calls at 261 took 25.00 → 24.01 ms in
+default and 26.07 → 25.09 in half. With 128 registers, occupancy
+remained at eight blocks per SM, two waves at 261. At 261, 390,
+522 and 783 the geometric mean whole-forward ratios were 1.0003×
+and 0.9992×. At 390 all three half blocks were slower. All 2204
+file comparisons matched. Keep atom attention as a probe.
+
+**Adaptive LayerNorm.** For the 768-wide single-output residual
+update on 114 SMs, use adjacent blocks for the five samples of a
+token. Apply the existing coalesced half layout to both the half
+and E4M3 outputs in default mode. Preserve the reduction order and
+convert FP32 directly to the existing scaled E4M3 format. The first
+call without a residual update and the two-output E4M3 case keep
+their existing paths. Half mode already used the grouped kernel.
+
+Run `bash dev/probes/sample_norm.sh` for the standalone test.
+Gate, scale and shift rotate over 24 sets, residuals over eight.
+Check FP32 residual and output bytes on every call. All 576 updates
+matched. Median µs over 15 alternating batches of 48 calls.
+
+| Tokens | Output | Original | Group only | Group and coalesce |
+|---:|---|---:|---:|---:|
+| 261 | Half | 10.464 | 10.660 | 10.389 |
+| 261 | E4M3 | 10.056 | 10.181 | 10.003 |
+| 522 | Half | 18.458 | 18.415 | 18.093 |
+| 522 | E4M3 | 17.287 | 17.234 | 17.141 |
+| 1044 | Half | 35.015 | 34.163 | 33.701 |
+| 1044 | E4M3 | 32.445 | 31.790 | 31.418 |
+
+For the 522 E4M3 case the single-output HBM estimate above gives
+7.2 bytes read and 5 bytes written per element, about 12.45 µs
+for a round trip at 1.949/1.986 TB/s. The measured 17.14 µs is
+1.38× that estimate. At 522 in AF3 the 4800 E4M3 calls took
+60.34 → 59.78 ms. The half output took 49.65 ms for 4800 calls
+before and 41.66 ms for 4600 grouped calls after. The other 200
+calls remain on the original path and fall below the profile cutoff.
+
+**Release comparison.** LayerNorm only against 2962ddc5. One
+5CAJ-A complex per warm call, cropped or repeated with MSAs,
+11 passes and five samples of 200 steps. Medians in ms over
+three ABBA blocks after warmup, one block for 1305. Both speedup
+columns use 28175e1d default.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 911.85 → 904.80 | 1.516× | 1041.15 → 1041.45 | 1.317× |
+| 390 | 2588.4 | 1670.60 → 1660.45 | 1.559× | 1885.70 → 1885.50 | 1.373× |
+| 522 | 4217.0 | 2682.35 → 2672.15 | 1.578× | 3042.35 → 3043.10 | 1.386× |
+| 600 | 5464.4 | 3442.90 → 3435.40 | 1.591× | 3932.25 → 3934.35 | 1.389× |
+| 783 | 9491.3 | 5915.70 → 5902.30 | 1.608× | 6747.45 → 6747.65 | 1.407× |
+| 1305 | 28802.1 | 18832.05 → 18823.85 | 1.530× | 20675.65 → 20659.30 | 1.394× |
+
+All 16 default blocks improved. Across lengths the geometric means
+were 1.5632× default and 1.3772× half, incremental 1.00377× and
+0.99997×. No consistent board energy change. OpenBind-0 at 522 in
+two ABBA blocks went from 2685.10 to 2677.75 ms default and
+3041.85 to 3045.05 ms half. All 2888 AF3 file comparisons matched.
+Six --no-fp8 traces resolved all 346689 launches with no narrow
+instructions. AF3, EF2 and AF2 gates passed.
