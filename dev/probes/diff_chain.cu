@@ -1,6 +1,7 @@
 // Synthetic steady-state probe. Rotate 24 sets of weights, carrying the
 // down projection into the next residual update. No token attention here.
 #include <cuda.h>
+#include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <algorithm>
@@ -48,14 +49,32 @@ T* init(size_t count, float scale) {
   return p;
 }
 
-template<bool E8>
-void bench(FILE* file) {
+static void checkBlas(cublasStatus_t status) {
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    fprintf(stderr, "cuBLAS error %d\n", int(status));
+    exit(2);
+  }
+}
+
+// Convert each block's [K,768] weight matrix to [768,K] for W @ X^T.
+__global__ void packWave(const half* w, half* wt, int k) {
+  int j = blockIdx.x * 256 + threadIdx.x;
+  int base = j / (768 * k) * (768 * k);
+  wt[j] = w[base + (j % k) * 768 + (j / k) % 768];
+}
+
+template<bool E8, bool Wide = false>
+void bench(FILE* file, int mode = 0) {
   constexpr int D = 768, I = 1536;
   const int n = getenv("CHAIN_N") ? atoi(getenv("CHAIN_N")) : 261;
   if (n < 200 || n > 1400) { fprintf(stderr, "expected 200..1400 tokens\n"); exit(2); }
-  const int rows = 5 * n, len = rows * D;
-  const bool ct = getenv("CHAIN_CT") && atoi(getenv("CHAIN_CT"));
-  constexpr int blocks = 24, ldg = 48 * D, lds = 96 * D, reps = 40;
+  const int rows = Wide ? (5 * n + 15) / 16 * 16 : 5 * n, len = rows * D;
+  const bool ct = Wide ? rows > 18 * 144 : getenv("CHAIN_CT") && atoi(getenv("CHAIN_CT"));
+  if (Wide && !(ct ? rows <= 14 * 192 : rows > 18 * 104 && rows <= 19 * 104)) {
+    fprintf(stderr, "wave comparison expects 375..393 or 519..537 tokens\n");
+    exit(2);
+  }
+  constexpr int blocks = 24, ldg = 48 * D, lds = 96 * D, reps = Wide ? 16 : 40;
   using T = std::conditional_t<E8, uint8_t, half>;
   // Start both layouts from the same raw half weights and exercise
   // production packing outside the timed graph.
@@ -71,16 +90,48 @@ void bench(FILE* file) {
   }
   CK(cudaFree(raw));
   auto down = init<T>(blocks * D * I, E8 ? 8.f : 1.f / 32);
+  cublasHandle_t handle{};
+  half *wo = nullptr, *ot = nullptr, *dt = nullptr;
+  if constexpr (Wide) {
+    checkBlas(cublasCreate(&handle));
+    checkBlas(cublasSetStream(handle, STREAM));
+    wo = init<half>(blocks * D * D, 1.f / 32);
+    CK(cudaMalloc(&ot, blocks * D * D * sizeof(half)));
+    CK(cudaMalloc(&dt, blocks * D * I * sizeof(half)));
+    packWave<<<blocks * D * D / 256, 256, 0, STREAM>>>(wo, ot, D);
+    packWave<<<blocks * D * I / 256, 256, 0, STREAM>>>(down, dt, I);
+  }
   auto x = init<T>(len, 0), z = init<T>(len * 2, 0);
   auto y = init<half>(len, 0), gate = init<half>(n * ldg, 2), affine = init<half>(n * lds, 2);
   auto act = init<float>(len, 0), initial = init<float>(len, 2);
   auto run = [&] {
-    diffpdl::Scope overlap(true);
+    diffpdl::Scope overlap(!Wide || mode);
     for (int i = 0; i < blocks; ++i) {
-      half* scale = affine + 4 * i * D;
-      diffpdl::launch(diffpdl::Norm, gatedAddAdaLnSamplesK<false, false, E8, true>, dim3(5, n), 96, 0,
-          act, y, gate + 2 * i * D, ldg, scale, scale + D, lds, reinterpret_cast<half*>(x), n,
-          nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+      auto norm = [&](int r) {
+        half* scale = affine + 2 * r * D;
+        auto kernel = Wide && !mode ? gatedAddAdaLnSamplesK<false, false, E8>
+                                    : gatedAddAdaLnSamplesK<false, false, E8, true>;
+        diffpdl::launch(diffpdl::Norm, kernel, dim3(5, n), 96, 0, act, y, gate + r * D, ldg,
+            scale, scale + D, lds, reinterpret_cast<half*>(x), n, nullptr, nullptr, nullptr,
+            nullptr, nullptr, E8 ? 16.f : 0.f);
+      };
+      auto project = [&](auto width, half* in, half* w, half* wt, bool wave) {
+        constexpr int K = decltype(width)::value;
+        if (wave) {
+          if (ct) dgemm90::launchWave<144, K>(in, wt + i * D * K, y, rows);
+          else dgemm90::launchWave<104, K>(in, wt + i * D * K, y, rows);
+        } else {
+          const float one = 1, zero = 0;
+          checkBlas(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, D, rows, K,
+              &one, w + i * D * K, CUDA_R_16F, D, in, CUDA_R_16F, K, &zero, y, CUDA_R_16F, D,
+              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+      };
+      norm(2 * i);
+      if constexpr (Wide) {
+        project(std::integral_constant<int, D>{}, x, wo, ot, mode & 1);
+        norm(2 * i + 1);
+      }
       if constexpr (E8) {
         if (ct) upsw90::runCt(x, up + i * size, z, rows, 1.f / 4096, 4.f);
         else upsw90::launchPers<128, 4>(x, up + i * 2 * D * I, z, rows, D, I, 1.f / 4096, 4.f);
@@ -88,7 +139,8 @@ void bench(FILE* file) {
       } else {
         if (ct) upsw90::runCt(x, up + i * size, z, rows);
         else upsw90::launchPersF16<128, 4>(x, up + i * 2 * D * I, z, rows, D, I);
-        dgemm90::launchF16Ct<1, 152, 8, 1>(z, down + i * D * I, y, rows, D, I);
+        if constexpr (Wide) project(std::integral_constant<int, I>{}, z, down, dt, mode & 2);
+        else dgemm90::launchF16Ct<1, 152, 8, 1>(z, down + i * D * I, y, rows, D, I);
       }
     }
   };
@@ -124,6 +176,10 @@ void bench(FILE* file) {
   }
   CK(cudaGraphExecDestroy(exec));
   std::sort(times.begin(), times.end());
+  if constexpr (Wide) {
+    checkBlas(cublasDestroy(handle));
+    printf("wave mode %d ", mode);
+  }
   printf("%d tokens %s ", n, ct ? "transposed" : "original");
   printf("%d-bit mask %d median %.3f us/chain [%.3f, %.3f]\n",
          E8 ? 8 : 16, diffpdl::mask(), times[4], times.front(), times.back());
@@ -136,7 +192,8 @@ int main(int argc, char** argv) {
   if (tri90::sms != 114) { fprintf(stderr, "requires 114 SMs\n"); return 2; }
   FILE* file = fopen(argv[2], "wb");
   if (!file) return 4;
-  if (atoi(argv[1]) == 8) bench<true>(file);
+  if (getenv("CHAIN_WAVE") && atoi(getenv("CHAIN_WAVE"))) bench<false, true>(file, atoi(argv[1]));
+  else if (atoi(argv[1]) == 8) bench<true>(file);
   else bench<false>(file);
   return fclose(file) ? 4 : 0;
 }

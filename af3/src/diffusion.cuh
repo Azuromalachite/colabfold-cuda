@@ -1574,7 +1574,6 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool chain = wave152 && grows <= 7 * 192 && Wd == 768 && (dgemm90::stageMask() & 4) &&
                      handQkv && hopperKernels() && (grows >= 1280 || fp8TriHopper()) &&
                      !M.flag(Tn + ".noResidual");
-  diffpdl::Scope overlap(chain);
   // W @ X^T fills one wave in the overlap window. Only half also
   // benefits from a second wave, where the up projection is compute bound.
   const bool ctHalf = chain || (!tok && !shardedQ && !ADA_RAW && NS == 5 && C == 768 &&
@@ -1588,6 +1587,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   T* tn = noResidual ? scratch<T>("dt.tn", prows * C) : x;
   int I = C * factor;
   bool anyUp = hasW(Tn + ".superBlocks.0.blocks.0.ffwAToB");
+  // In these two windows the half output and down projections each
+  // occupy 6 x 19 CTAs. Keep the larger QKV projection on cuBLAS.
+  const bool wave104 = grows > 18 * 104 && grows <= 19 * 104;
+  const bool wave144 = grows > 18 * 144 && grows <= 14 * 192;
+  const bool wideChain = (wave104 || wave144) && std::is_same_v<T, half> && NS == 5 &&
+                         C == 768 && Wd == 768 && I == 1536 && !tok && !shardedQ &&
+                         !ADA_RAW && !noResidual && !anyUp && !fp8TriHopper() &&
+                         (dgemm90::stageMask() & 10) == 10 && tri90::smCount() == 114;
+  diffpdl::Scope overlap(chain || wideChain);
   T* wide = scratch<T>("dt.wide", prows * (anyUp ? 3 : 2) * I);
   T* gated = scratch<T>("dt.gated", prows * I);
   T* proj = scratch<T>("dt.proj", prows * C);
@@ -1761,7 +1769,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     } else if (grows) {
       bool oDone = false;
       if constexpr (std::is_same_v<T, half>) {
-        if (!tok && !ADA_RAW && dgemm90::useF16Out((int)grows, Wd, C)) {
+        if (wideChain) {
+          const half* w = ptc::kMajor(Wh(B + ".Transition2"), Wd, C);
+          if (wave104) dgemm90::launchWave<104, 768>(at(o, Wd), w, at(att, C), (int)grows);
+          else dgemm90::launchWave<144, 768>(at(o, Wd), w, at(att, C), (int)grows);
+          oDone = true;
+        } else if (!tok && !ADA_RAW && dgemm90::useF16Out((int)grows, Wd, C)) {
           const half* w = ptc::kMajor(Wh(B + ".Transition2"), Wd, C);
           if (wave152) dgemm90::launchF16Ct<1, 152, 8, 1>(at(o, Wd), w, at(att, C), (int)grows, C, Wd);
           else dgemm90::runF16Out(at(o, Wd), w, at(att, C), (int)grows);
@@ -1875,7 +1888,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (!downDone) {
         if (!upSwF16Done) swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
         if constexpr (std::is_same_v<T, half>) {
-          if (wave152 && I == 1536 && (dgemm90::stageMask() & 2)) {
+          if (wideChain) {
+            const half* w = ptc::kMajor(Wh(B + ".ffwTransition2"), I, C);
+            if (wave104) dgemm90::launchWave<104, 1536>(at(gated, I), w, at(proj, C), (int)grows);
+            else dgemm90::launchWave<144, 1536>(at(gated, I), w, at(proj, C), (int)grows);
+            downDone = true;
+          } else if (wave152 && I == 1536 && (dgemm90::stageMask() & 2)) {
             const half* w = ptc::kMajor(Wh(B + ".ffwTransition2"), I, C);
             dgemm90::launchF16Ct<1, 152, 8, 1>(at(gated, I), w, at(proj, C), (int)grows, C, I);
             downDone = true;

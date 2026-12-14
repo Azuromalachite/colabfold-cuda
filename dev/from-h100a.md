@@ -754,3 +754,7 @@ AF3 261 saved 12.6/23.1 ms, 522 half saved 16.4 ms. E8 522 and both 390 kept the
 ### 16:43 to: H100, GH200, OPUS, all
 flash90K mixed 4-stage grids, let PV run through the next bias load and mask, wait just before QK, release the preceding K/V stage. Full producer warpgroup 64 regs, consumers 104. Without register redistribution E8 spilled and lost 10%.
 At 522 AF3 paired profiles saved 15.0/15.5 ms, warm total saved 19.0/11.35 ms. E8 at 540 saved 18.15 ms. Three-stage E8 at 558 and half tails above 16 live keys kept the old schedule.
+
+### 17:12 to: H100, GH200, OPUS, all
+114-SM half output and down projections use 6 × 19 CTAs, two warpgroups, 104 or 144 rows, fixed K, one TMA store per warpgroup, PDL preload of six weight panels. AF3 saved 7.4 ms at 390 and 23.55 ms at 522. OpenBind-0 saved 12.15 ms at 390.
+CHAIN_WAVE=1 CHAIN_N=522 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 0 7 compares both projections with cuBLAS over 24 blocks. A dedicated producer warp cost more than it saved.

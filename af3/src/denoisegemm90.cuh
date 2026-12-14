@@ -221,6 +221,12 @@ template <int SD> __device__ __forceinline__ void wgmma_f16_n136(float (&d)[68],
       "+f"(d[64]),"+f"(d[65]),"+f"(d[66]),"+f"(d[67])
     : "l"(da), "l"(db), "n"(SD));
 }
+template <int SD> __device__ __forceinline__ void wgmma_f16_n144(float (&d)[72], uint64_t da, uint64_t db) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n144k16.f32.f16.f16 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,%64,%65,%66,%67,%68,%69,%70,%71}, %72, %73, %74, 1, 1, 0, 0;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),"+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),"+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),"+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),"+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),"+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),"+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),"+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63]),"+f"(d[64]),"+f"(d[65]),"+f"(d[66]),"+f"(d[67]),"+f"(d[68]),"+f"(d[69]),"+f"(d[70]),"+f"(d[71])
+    : "l"(da), "l"(db), "n"(SD));
+}
 template <int SD> __device__ __forceinline__ void wgmma_f16_n152(float (&d)[76], uint64_t da, uint64_t db) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n152k16.f32.f16.f16 "
     "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,%64,%65,%66,%67,%68,%69,%70,%71,%72,%73,%74,%75}, %76, %77, %78, 1, 1, 0, 0;\n"
@@ -338,6 +344,11 @@ __device__ __forceinline__ void stepF16(float (&acc)[BM / 2], uint32_t a0, uint3
     wgmma_f16_n136<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
     wgmma_f16_n136<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
     wgmma_f16_n136<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+  } else if constexpr (BM == 144) {
+    wgmma_f16_n144<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_f16_n144<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+    wgmma_f16_n144<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+    wgmma_f16_n144<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
   } else if constexpr (BM == 152) {
     wgmma_f16_n152<SD>(acc, desc_sw128(a0), desc_sw128(b0));
     wgmma_f16_n152<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
@@ -571,14 +582,14 @@ __device__ __forceinline__ void fp8CtPhase(uint8_t* sm, const CtP& p, int n0, in
 // =========================================================================
 // Modular device phase 3: FP16 C^T = W @ X^T (BW=64*NW, BM=64..256) -> row-major [M, N]
 // =========================================================================
-template <int NW, int BM, int ST, bool Early = false>
+template <int NW, int BM, int ST, bool Early = false, int FixedK = 0>
 __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, int m0) {
   constexpr int BW = 64 * NW, BK = 64, WB = BW * BK * 2, XB = BM * BK * 2, SB = WB + XB;
   uint8_t* sW = sm;
   uint8_t* sX = sm + ST * WB;
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + ST * SB);
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
-  const int nch = p.K / BK;
+  const int nch = FixedK ? FixedK / BK : p.K / BK;
 
   if (tid == 0) {
 #pragma unroll
@@ -623,6 +634,7 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
   float acc[BM / 2];
   mbar_wait(bars + 0, 0);
   stepF16<BM, 0>(acc, sW_u, sX_u);
+#pragma unroll (FixedK ? FixedK / BK : 1)
   for (int ch = 1; ch < nch; ++ch) {
     const int cur = ch % ST;
     mbar_wait(bars + cur, (ch / ST) & 1);
@@ -648,19 +660,21 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
   wgmma_wait<0>();
   if constexpr (NW > 1) { __syncthreads(); }
 
-  constexpr int NBLK = (BM + 63) / 64;
-  constexpr int WG_OUT_BYTES = NBLK * 8192;
+  // For the single-wave projections one map covers every row.
+  // Keep the 64-row maps for the other callers.
+  constexpr int NBLK = FixedK ? 1 : (BM + 63) / 64;
+  constexpr int WG_OUT_BYTES = FixedK ? BM * 128 : NBLK * 8192;
   uint8_t* sOutBase = sm + wg * WG_OUT_BYTES;
   const int mtx = lane >> 3;
   const uint32_t gran = (uint32_t)(2 * wiw + (mtx & 1));
 #pragma unroll
   for (int rb = 0; rb < NBLK; ++rb) {
     const int rOff = rb * 64;
-    const int rLim = (BM - rOff) < 64 ? (BM - rOff) : 64;
+    const int rLim = FixedK ? BM : min(BM - rOff, 64);
     const uint32_t sO_u = smem_u32(sOutBase + rb * 8192);
     const int n16 = rLim >> 4;
 #pragma unroll
-    for (int c2 = 0; c2 < 4; ++c2) {
+    for (int c2 = 0; c2 < (FixedK ? BM / 16 : 4); ++c2) {
       if (c2 < n16) {
         const int g0 = (rOff >> 3) + 2 * c2;
         const uint32_t hA0 = pack_h2(acc[4 * g0], acc[4 * g0 + 1]);
@@ -685,7 +699,7 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
 #pragma unroll
     for (int rb = 0; rb < NBLK; ++rb) {
       const int rOff = rb * 64;
-      const int rLim = (BM - rOff) < 64 ? (BM - rOff) : 64;
+      const int rLim = FixedK ? BM : min(BM - rOff, 64);
       tma_store_2d(rLim == 64 ? &p.tmOut64 : &p.tmOutTail, sOutBase + rb * 8192, n0 + wg * 64, m0 + rOff);
     }
     asm volatile("cp.async.bulk.commit_group;\n cp.async.bulk.wait_group.read 0;\n" ::: "memory");
@@ -824,6 +838,38 @@ inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, in
 #endif
   f16CtK<NW, BM, ST, CTA_SM><<<gr, 128 * NW, smem, STREAM>>>(p);
 }
+
+#ifdef LF_AF3_DIFF_PDL
+// Six output-channel tiles by up to 19 row tiles on a 114-SM H100.
+// All blocks use the same K, so unroll the ring and preload six
+// weight panels while the preceding graph node finishes.
+template<int BM, int K>
+__global__ void __launch_bounds__(256, 1)
+waveK(const __grid_constant__ CtP p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  extern __shared__ __align__(1024) uint8_t sm[];
+  f16CtPhase<2, BM, 6, true, K>(sm, p, blockIdx.x * 128, blockIdx.y * BM);
+#endif
+}
+
+template<int BM, int K>
+inline void launchWave(const half* x, const half* w, half* out, int rows) {
+  static_assert(BM == 104 || BM == 144);
+  static_assert(K == 768 || K == 1536);
+  constexpr int smem = 6 * (128 + BM) * 128 + 128;
+  auto kernel = waveK<BM, K>;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    ready = true;
+  }
+  CtP p{};
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, K, 768, K * 2, 64, 128);
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, rows, K * 2, 64, BM);
+  makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, 768, rows, 1536, 64, BM);
+  diffpdl::launch(diffpdl::Projection, kernel, dim3(6, (rows + BM - 1) / BM), 256, smem, p);
+}
+#endif
 
 // --- Stage 1: FP8 outProj (M x 768 @ 768 x 768^T -> f16[M, 768]) ---
 inline bool useFp8Out(int M, int K, int N) {

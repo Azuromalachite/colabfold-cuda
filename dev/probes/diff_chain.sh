@@ -14,8 +14,17 @@ i = src.index("\ngatedAddAdaLnSamplesK(")
 print(src[src.rindex("template <", 0, i):src.index("\n}", i) + 2])
 PY
 } >"$d/norm.cuh"
-nvcc -arch=sm_90a -O2 -std=c++17 --use_fast_math -I"$d" -Iaf3/src dev/probes/diff_chain.cu -o "$d/probe" -lcuda
+nvcc -arch=sm_90a -O2 -std=c++17 --use_fast_math -I"$d" -Iaf3/src dev/probes/diff_chain.cu -o "$d/probe" -lcuda -lcublas
 if (( !$# )); then set -- 7; fi
+if [[ ${CHAIN_WAVE:-0} == 1 ]]; then
+  for mask in "$@"; do
+    for mode in 0 3 1 2 3 0; do
+      AF3_DIFF_PDL="$mask" "$d/probe" "$mode" "$d/result"
+      if [[ -f $d/ref ]]; then cmp "$d/ref" "$d/result"; else mv "$d/result" "$d/ref"; fi
+    done
+  done
+  exit 0
+fi
 for bits in 8 16; do
   compare() {
     CHAIN_CT="$1" AF3_DIFF_PDL="$2" "$d/probe" "$bits" "$d/result"

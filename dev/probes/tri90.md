@@ -404,9 +404,28 @@ precision, including the warmups. The full model also accepts bit 8 for token
 attention. Its default `AF3_DIFF_PDL=15` enables all four consumers
 in eligible graphs. Set `AF3_DIFF_PDL=0` to retain the custom QKV
 projection with ordinary launches, or `AF3_DIFF_QKV=0` to restore the
-library QKV projection and disable the chain. Compare against a
+library QKV projection in the 261-token window. Compare against a
 pre-change binary to include the cost of the new device instructions.
 The synthetic chain alone cannot establish a forward speedup.
+
+For the half-precision output and down projections, use the five-kernel
+probe below. It runs two normalizations, the attention output projection,
+SwiGLU and the down projection, with five samples padded together to a
+multiple of 16 rows. The first normalization feeds the output projection
+directly. QKV and attention are omitted. Each batch contains 384 chains.
+
+```bash
+CHAIN_WAVE=1 CHAIN_N=390 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 0 7
+CHAIN_WAVE=1 CHAIN_N=522 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 0 7
+```
+
+Wave mode 0 uses cuBLAS and ordinary launches. Modes 1 and 2 substitute
+the output or down projection respectively. Mode 3 substitutes both.
+The script runs modes 0, 3, 1, 2, 3, 0 for each requested launch mask,
+comparing all residuals against the first cuBLAS arm. The original or
+transposed label identifies the SwiGLU layout, held constant within each
+length. Use 375–393 tokens for the 104-row tile and 519–537 for 144 rows.
+The full forward keeps cuBLAS QKV at these lengths in both arms.
 
 ### Sweep the paired-lane grid output
 

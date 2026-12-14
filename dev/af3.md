@@ -9660,3 +9660,74 @@ including 540 and 418 each for OpenBind-0 and Boltz-2 matched byte
 for byte. The --no-fp8 audit resolved all kernels and found no narrow
 instructions across 341,627 AF3, 57,038 OpenBind-0 and 62,530
 Boltz-2 launches.
+
+### H100A one-wave half output and down projections
+
+At 522 tokens the two half projections took 140.76 ms over
+9,600 calls. The output has 768 channels and 2,624 padded rows.
+Opus 8d3b4b2b used 128-row tiles on 132 SMs. On 114 SMs that
+launches 126 blocks in two waves. Using 144 rows gives 19 row
+tiles × 6 channel tiles, filling the card in one wave. The same
+geometry with 104 rows covers the 390-token fixture (1,952 rows).
+Use the transposed W @ Xᵀ product, two consumer warpgroups, six
+stages and one TMA output store per warpgroup. Specialize K at
+768 or 1,536 and preload the first six weight panels before the
+graph dependency wait. QKV stays on cuBLAS.
+
+Dropped a separate load warp with empty barriers signaled by each
+consumer warp. At 2,624 rows the 144-row down projection took
+17.70 µs against cuBLAS at 16.79. Waiting for one outstanding
+group instead of two gave 17.20 vs 16.10. Unrolling six stages
+gave 18.03 vs 17.35. Combining output stores gave 17.60 vs
+16.95. All stayed above twice the 8.33 µs tensor floor. Keeping
+loads on the consumers with fixed K and two outstanding groups
+gave 16.30 vs 16.90. Rotated 24 weight and input sets. All
+compared bitwise against the cuBLAS NN product before capture.
+
+| Padded rows | K | Tensor floor µs | Stream floor µs | cuBLAS → fixed K µs |
+|---:|---:|---:|---:|---:|
+| 1,952 | 768 | 3.10 | 3.65 | 8.04 → 6.97 |
+| 1,952 | 1,536 | 6.20 | 5.80 | 14.09 → 12.56 |
+| 2,624 | 768 | 4.16 | 4.70 | 10.10 → 9.50 |
+| 2,624 | 1,536 | 8.33 | 7.38 | 16.90 → 16.30 |
+
+The CHAIN_WAVE probe in dev/probes/tri90.md uses both projections
+with two residual normalizations and SwiGLU. The mask 7 runs
+averaged 61.48 → 60.33 µs at 390 and 78.10 → 73.74 at 522 across
+the two reference and two combined medians. At 375, 393, 519 and
+537, the edges of the dispatch windows, all four comparisons
+also matched every byte. The probe omits attention and QKV.
+
+In the full binary all 13 previous f16CtK sections matched the
+reference machine code. Each new specialization has one TMA store
+instruction and no local loads or stores. Ten unrelated triangle
+kernel sections compiled differently. Keep controls in both
+precisions to catch timing changes.
+
+Warm forward medians in ms on five MSA fixtures. Old is ddd922af.
+Each speedup divides the default 28175e1d time by the candidate
+time. One complex, 11 passes and 200 steps × five samples. Three
+ABBA blocks through 522, one per longer length.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 880.05 → 880.00 | 1.558× | 1012.65 → 1010.90 | 1.357× |
+| 390 | 2588.4 | 1631.05 → 1630.65 | 1.587× | 1867.50 → 1860.10 | 1.392× |
+| 522 | 4217.0 | 2615.45 → 2614.95 | 1.613× | 2995.00 → 2971.45 | 1.419× |
+| 783 | 9491.3 | 5859.25 → 5856.65 | 1.621× | 6708.80 → 6700.90 | 1.416× |
+| 1305 | 28802.1 | 18752.35 → 18739.10 | 1.537× | 20560.80 → 20544.30 | 1.402× |
+
+Geometric means were 1.58286× and 1.39693×. The half path improved
+0.31% across all lengths. The default control moved 0.03%. Among
+affected lengths, half diffusion improved 1.66% and whole-call time
+improved 0.60%. All six paired blocks saved time in both measures.
+CUPTI traced 4,800 calls to each projection at 390 and 522 in half,
+and none at 261, 783 or 1305. At 390, OpenBind-0 also used both
+projections and went from 1883.60 to 1871.45 ms in half. Its default
+control was 1652.25 → 1651.70. Boltz-2 stayed on the fallback at
+2408.85 → 2411.15 default and 2945.35 → 2942.85 half.
+
+AF3, EF2 and AF2 gates passed. At seed 0 all 2,090 AF3 file
+comparisons and 418 each for OpenBind-0 and Boltz-2 matched byte
+for byte. The --no-fp8 audit resolved all kernels and found no narrow
+instructions across 285,301, 56,329 and 61,570 launches respectively.
