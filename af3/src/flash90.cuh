@@ -218,7 +218,7 @@ FL90_DEVI void warpPV16(float* o, float* l, const uint32_t* p, uint32_t vS, int 
 // D = 32 models (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1) run RB too. SPLIT_TAIL handles odd query-tile counts (QQ = false,
 // e.g. 5CAJ n = 261, qt = 5) with 4-head lockstep + tail-steal so zero padded query tiles are computed.
 // (BT: the resident bias's key tiles a query tile - 8 to 512 tokens; 18 with two stages holds 1,152 tokens' bias, 147 KB)
-template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB, bool GATED = false, int BT = 8, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false>
+template <int R, int NST, int D, bool K8, bool QQ, bool Q8, bool RB, bool GATED = false, int BT = 8, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, int LAST = BK>
 struct RBLay {
   static constexpr int KV_B = BK * D * 2;
   static constexpr int K_B = K8 ? (BK * D) : KV_B;
@@ -254,7 +254,10 @@ struct RBLay {
   static constexpr int BIASR_T = TQ * BT;
   static constexpr int O_BARS = RB && !MIXED ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
   static constexpr int BYTES = O_BARS + (2 * NST + 2 * QSLOTS + 2) * 8;
-  static constexpr int THREADS = R * 128 + 32;
+  // Four stages absorb a delayed K/V release. In half precision
+  // only the short 16-key tail consistently benefits.
+  static constexpr bool PIPE = MIXED && NST == 4 && LAST < BK && (K8 || LAST == 16);
+  static constexpr int THREADS = R * 128 + (PIPE ? 128 : 32);
 };
 static_assert(RBLay<4, 4, 32, true, true, true, true>::BYTES <= 232448, "flash90 RB 4s (Q8) smem");
 static_assert(RBLay<4, 3, 32, true, false, true, true>::BYTES <= 232448, "flash90 RB 1Q (Q8) smem");
@@ -269,10 +272,10 @@ static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, bool JOIN_LONG = false, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false>
-__global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
-  using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, NO_GATE, KEEP_KV, LONG_BIAS, MIXED>;
+  using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, TAIL_K>;
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
   constexpr int RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -434,7 +437,10 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
   // blocks in flight share their rows' K and V - and the ring runs on across them: an item's queries, gates and first tiles
   // are in shared memory before the one ahead of it is done
   if (wg == R) {                          // ---- the loads
-    if (lane == 0) {
+    // A full producer warpgroup gives its consumers eight more
+    // registers each (64 + 4 * 104 = 5 * 96). Only one lane issues TMA.
+    if constexpr (L::PIPE) asm volatile("setmaxnreg.dec.sync.aligned.u32 64;" ::: "memory");
+    if (L::PIPE ? tid == R * 128 : lane == 0) {
       uint32_t u = 0, k = 0, bPhase = 0;
       int curCmb = -1;
       auto issueQG = [&](uint32_t kk) {
@@ -512,6 +518,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
     }
     return;
   }
+  if constexpr (L::PIPE) asm volatile("setmaxnreg.inc.sync.aligned.u32 104;" ::: "memory");
   // ---- row wg's softmax: this thread rows g and g + 8 of the warp's 16 queries, columns 2 tig (+1) of each 8-key block
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const float qs = p.scale * LOG2E;
@@ -622,6 +629,7 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
       // running max, accumulation order, and producer/consumer phase for every live key.
       static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
       static_assert(TAIL_K == 16 || D == 32);
+      constexpr bool overlap = L::PIPE && !shortQuery && SHORT_K;
       auto attend = [&](int t, auto width) {
         constexpr int N = decltype(width)::value;
         const int s = u % NST;
@@ -651,6 +659,13 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
         const uint32_t kS = KEEP_KV ? su(smem) + NST * STG + t * KV_ROW
                                     : st + (RB ? 0 : TQ * BIAS_B) + wr * KV_ROW;
         const uint32_t vS = kS + K_B;
+        // Load the next bias while PV still owns the preceding
+        // stage. Drain it before issuing QK and before rescaling O.
+        if constexpr (overlap) {
+          wgWait0();
+          fenceF(o); fenceF(l);
+          if (t && lane == 0) barArrive(empty + (s ? s - 1 : NST - 1));
+        }
         fenceR(S);
         wgFence();
         if constexpr (N == 16 && !K8) {
@@ -788,9 +803,12 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) flash90K(const __grid_consta
           }
         }
         wgCommit();
-        wgWait0();
-        fenceF(o); fenceF(l);
-        if (lane == 0) barArrive(empty + s);
+        // The narrow final tile has no successor to retire it.
+        if constexpr (!overlap || N < BK) {
+          wgWait0();
+          fenceF(o); fenceF(l);
+          if (lane == 0) barArrive(empty + s);
+        }
       };
       if constexpr (SHORT_K) {
         for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
@@ -979,7 +997,7 @@ inline void streamRows8(const Params& p, int sms) {
 template <bool E8, int TILES, int LAST = 16>
 inline void mixedQueries(const Params& p) {
   constexpr int stages = mixedStages(E8, TILES, LAST);
-  using Layout = RBLay<4, stages, 32, E8, false, E8, true, false, 2 * TILES, !E8, false, false, true>;
+  using Layout = RBLay<4, stages, 32, E8, false, E8, true, false, 2 * TILES, !E8, false, false, true, LAST>;
   static_assert(Layout::BYTES <= 232448);
   auto kernel = flash90K<4, stages, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, false, LAST, !E8, false, false, true>;
   static LF_TLS bool ready = false;

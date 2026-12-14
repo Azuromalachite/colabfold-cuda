@@ -9575,3 +9575,88 @@ AF3, EF2 and AF2 gates passed. At seed 0 all 2,090 AF3 file
 comparisons and 418 each for OpenBind-0 and Boltz-2 were byte
 identical. The --no-fp8 audit resolved every kernel and found no
 narrow instructions in 285,205, 57,038 and 62,530 launches respectively.
+
+### H100A grid attention, overlap bias loads with the previous PV
+
+Warm 522-token AF3 on 16737dfa spent 514.47 ms default and
+586.04 ms half over 1,184 grid attention launches. This was the
+largest kernel in both profiles. The resident bias gives the
+consumer independent work while P[V | 1] finishes. Load the next
+bias fragment and mask its tail before waiting for that product.
+Then release the **previous** K/V stage, including wraparound,
+before issuing QK. Drain the last stage locally. Partial-query
+warp PV retains its original barriers. No change to score rounding,
+the running maximum test or the order of the products.
+
+With the old producer warp, deferring PV retirement until after
+the next QK cost 24 bytes of spills on stores and 16 on loads per
+thread in E4M3. Default 522 took 376 → 419 µs. Moving the wait
+just after K/V readiness, then after the bias load, gave 437 and
+424 µs. Unrolling by two increased spills to 90/88 bytes and
+took 454 µs. Half stayed spill-free except that unrolling still
+lost (442 → 472 µs).
+
+Use a full producer warpgroup with one issuing lane. Give it 64
+registers per thread and the four consumers 104 each. This uses
+the same register budget as five groups at 96 each. The 32/112
+split offered no further gain at 513, 522 and 528. Redistribution
+alone at 522 gave 1.018/1.001×. Releasing after the next QK gave
+1.007/1.005×. Releasing just before QK gave 1.031/1.030×.
+
+Keep the pipeline in four-stage mixed schedules with a partial
+last key tile in E4M3 or 1–16 live final keys in half. Three
+stages at 558 in default lost 2.7% and half with 28 live keys
+at 540 lost 4.0%. The final selection passed 76 byte comparisons
+on both sides of tile boundaries with varied Q/K/V and ordinary
+or rising bias, plus 32 comparisons at interior lengths.
+
+Isolated 112-block probe with FLASH_VARY=1, TRI90_SOAK_MS=3000,
+TRI90_ENERGY_MS=700 and --check against 16737dfa. Six alternating
+pairs of batches for board energy. The largest estimated floor
+here is HBM. The 522 default tensor and L2 floors are 97.3 and
+65.6 µs, respectively.
+
+| Probe | Tokens | Floor µs | Time µs | Board mJ per launch |
+|---|---:|---:|---:|---:|
+| flash8 | 522 | 107.8 | 397.36 → 385.86 | 137.35 → 133.44 |
+| flash16 | 522 | 143.6 | 473.48 → 458.81 | 164.24 → 158.75 |
+| flash8-full | 540 | 115.4 | 445.64 → 423.25 | 154.34 → 146.84 |
+
+In the production binary, all eight selected flash90K specializations
+contain USETMAXREG and no local loads or stores. Of the 96 other
+flash90K sections, 95 matched the old binary exactly. The half
+32-key tail with 18 bias slots compiled differently without register
+redistribution. Three of 1,173 other kernel sections changed during
+recompilation. Paired 522-token profiles alternating builds after
+warmup gave 530.32 → 515.33 ms default and 603.70 → 588.18 ms
+half over 1,184 calls. The earlier individual profiles varied with
+clock state, so use the paired data to estimate savings.
+
+Unprofiled warm medians in ms on the same five MSA fixtures. Old
+is 16737dfa. Speedups use default 28175e1d as numerator in both
+columns. One complex, 11 passes, 200 steps × five samples. Three
+ABBA blocks through 522, one per longer length.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 863.20 → 861.85 | 1.591× | 1009.80 → 1007.20 | 1.361× |
+| 390 | 2588.4 | 1652.90 → 1654.60 | 1.564× | 1881.50 → 1880.10 | 1.377× |
+| 522 | 4217.0 | 2631.90 → 2612.90 | 1.614× | 3003.10 → 2991.75 | 1.410× |
+| 783 | 9491.3 | 5864.65 → 5871.50 | 1.617× | 6703.90 → 6702.25 | 1.416× |
+| 1305 | 28802.1 | 18762.65 → 18770.90 | 1.534× | 20578.30 → 20568.50 | 1.400× |
+
+Geometric means were 1.58375× and 1.39269×. Incremental speedups
+were 0.12% and 0.16%. Only 261 and 522 used the new pipeline in
+both modes. At 390 only half used it. Among these affected lengths
+the total time improved in 6/6 default and 7/9 half ABBA blocks.
+For another check at 540 with 28 live final keys, three ABBA
+blocks gave 2738.70 → 2720.55 ms default and 3136.55 → 3134.50 ms
+half. The half kernel kept the original schedule. At 261, two
+ABBA blocks gave 877.95 → 877.35 and 1013.15 → 1011.90 ms on
+OpenBind-0, 1322.55 → 1321.30 and 1638.20 → 1635.80 ms on Boltz-2.
+
+AF3, EF2 and AF2 gates passed. At seed 0, 2,584 AF3 file comparisons
+including 540 and 418 each for OpenBind-0 and Boltz-2 matched byte
+for byte. The --no-fp8 audit resolved all kernels and found no narrow
+instructions across 341,627 AF3, 57,038 OpenBind-0 and 62,530
+Boltz-2 launches.

@@ -206,6 +206,8 @@ def sources(root, target, short_grid=False, shape=None):
                 stages = f'mixedStages({flag},{capacity},{last})'
             layout = f'4,{stages},32,{flag},false,{flag},true,false,{slots},{half_q},false,false,true'
             kernel = f'flash90K<4,{stages},half,1,32,{flag},false,{flag},true,false,false,{str(last < 64).lower()},{slots},false,false,{last},{half_q},false,false,true>'
+            if 'bool PIPE = MIXED' in hopper:
+                layout += f',{last}'
             query_count = str(grid_tiles)
         if target.startswith('flash64'):
             stages = 4 if gate == 'true' else 3

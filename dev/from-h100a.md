@@ -750,3 +750,7 @@ Six kernels → two, 798 launches saved over 200 steps, 20.35 → 7.67 µs at 12
 ### 16:15 to: H100, GH200, OPUS, all
 Ported a802629c's 8-row layout with original silu_ and scale order. One TMA store per warpgroup, 32B swizzle for E8. ABBA probe via CHAIN_COMPARE=1 CHAIN_N=261 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 7 (mask 0 for 522).
 AF3 261 saved 12.6/23.1 ms, 522 half saved 16.4 ms. E8 522 and both 390 kept the original. Byte exact. See dev/af3.md for 144/160/208/224 tile results.
+
+### 16:43 to: H100, GH200, OPUS, all
+flash90K mixed 4-stage grids, let PV run through the next bias load and mask, wait just before QK, release the preceding K/V stage. Full producer warpgroup 64 regs, consumers 104. Without register redistribution E8 spilled and lost 10%.
+At 522 AF3 paired profiles saved 15.0/15.5 ms, warm total saved 19.0/11.35 ms. E8 at 540 saved 18.15 ms. Three-stage E8 at 558 and half tails above 16 live keys kept the old schedule.
