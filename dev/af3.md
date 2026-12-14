@@ -8380,3 +8380,66 @@ improved. At 522 the 1184 targeted grid launches took 541.16 →
 All 2432 AF3 file comparisons matched. The six --no-fp8 traces
 resolved all 344523 launches and found no narrow instructions.
 AF3, EF2 and AF2 builds and gates passed with the C++ pin clean.
+
+### H100 PCIe, five-sample scheduling in atom QKV and FFN
+
+The 64-row residual QKV projection reads the same gate and two
+pairs of scale and shift arrays for each sample. The FFN also
+shares its conditioning across samples. Place the five blocks
+that need a given tile next to each other in launch order, leaving
+all tensor layouts and arithmetic unchanged. Only use whole tiles,
+so the local row within a sample follows from the block index.
+
+Run from the checkout with total rows divisible by 320. This builds
+the two atom blocks in isolation. Modes compare against the original
+64-row kernel even where automatic dispatch would choose 80 or 96.
+
+```bash
+for mode in adjacent linear direct grid; do
+  ATOM_GROUP=$mode bash dev/probes/atom_tiles.sh
+done
+for mode in linear direct grid; do
+  ATOM_ROTATE=1 ATOM_GROUP=$mode bash dev/probes/atom_tiles.sh
+done
+```
+
+* `adjacent` permutes the blocks and retains the per-row remainder.
+* `linear` keeps the original order and computes the remainder once
+  per tile.
+* `direct` interleaves samples and derives the local tile by dividing
+  the flat block index by five.
+* `grid` uses sample and local tile as the two grid coordinates.
+
+With six sets of input and conditioning buffers, median µs per call
+over the final 60 of 160 alternating graph pairs, 40 calls per graph.
+Masks, weights and residual storage remain fixed. The projected FFN
+either updates the residual immediately or defers it to the next QKV.
+
+| Total rows | Residual QKV, original → direct | Projected FFN | Projected FFN deferred |
+|---:|---:|---:|---:|
+| 21120 | 45.84 → 42.82 | 50.42 → 47.72 | 43.49 → 39.19 |
+| 31680 | 73.13 → 69.50 | 86.32 → 80.63 | 75.45 → 71.19 |
+| 42240 | 106.55 → 87.39 | 111.02 → 106.19 | 96.71 → 92.57 |
+
+At 42240 rows the QKV streaming estimate is 10 bytes read per
+channel (FP32 residual, half update and five shared FP32 arrays
+amortized across samples) plus 12 written (residual and four half
+projections). Ignoring masks and weights, at 1.949/1.986 TB/s that
+gives 60.4 µs. The direct schedule reaches 1.45× that time.
+
+**Controls.** With one hot set at 42240, residual QKV was 1.205×
+adjacent, 1.011× linear, 1.202× direct and 1.202× grid. The order
+of blocks accounts for most of this gain. At 21120 the projected
+FFN was 1.024× adjacent, 1.017× linear and 1.106× direct. At
+42240 this same FFN was 0.923× adjacent and 0.968× direct. The
+six-set grid result at 42240 was 1.218× residual QKV and 1.042×
+projected FFN. Pre-normalized QKV has no shared conditioning to
+reuse and dropped to 0.985–0.989× with the rotating grid.
+
+With six sets, the linear control gave 0.998–1.005× on residual
+QKV. Additional grid tests at 19520, 23040, 41600 and 47680 rows
+gave 1.061×, 1.032×, 1.196× and 1.234× on that path. The final
+residual and output bytes matched for all 150 comparisons across
+the six kernel paths. The original 10560-row probe also passed.
+These are standalone half kernels shared by both precision modes.
+Keep production dispatch unchanged pending a warm forward test.

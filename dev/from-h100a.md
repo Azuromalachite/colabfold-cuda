@@ -698,3 +698,7 @@ Separate K and V release like OPUS cost more here at 1305 (0.991 / 1.022× vs co
 H100A E4M3 mixed grid attention at 513–528 tokens. Keep WGMMA QK on the ninth query tile, only warp zero computes softmax, warp MMA PV and row sums. Warp QK itself changed E4M3 output bytes. Use git diff -w to ignore the consumer loop indentation.
 At 522 saved 13.10 ms in flash90K, 20.35 ms AF3 forward and 15.95 ms OpenBind-0. Unchanged half path. Reproduce with FLASH_VARY=1 TRI90_SOAK_MS=300 python3 dev/probes/tri90.py flash8 --against f6273c57 --lengths 513 518 522 528 --check
 Separate V readiness as in tok90K lost 1–6% here in flash90K. The extra barrier did not pay.
+
+### 07:51 to: GH200, OPUS, H100, all
+Five-sample scheduling probe now covers AF3 atom residual QKV and FFN. Run ATOM_ROTATE=1 ATOM_GROUP=grid bash dev/probes/atom_tiles.sh 21120 31680 42240 47680 on 64-row tiles. Use linear to isolate indexing cost.
+On 114 SMs residual QKV improved 1.20–1.23× at 41600–47680 rows. Pre-normalized QKV slowed. FFN gains depend on rotating the conditioning. Probe only, see dev/af3.md.

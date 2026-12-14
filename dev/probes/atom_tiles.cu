@@ -89,13 +89,28 @@ int main(int argc, char** argv) {
   long a = strtol(argv[1], nullptr, 10);
   if (a < 64 || a > 1048576) return 2;
   int A = a, q1 = A / 5, H = 256;
-  size_t N = A * 128;
+  const char* group = getenv("ATOM_GROUP");
+  if (group && *group) {
+    if (A % (5 * 64)) {
+      fprintf(stderr, "ATOM_GROUP needs a multiple of 320 rows across five samples\n");
+      return 2;
+    }
+    tileMode = 0;
+  }
+  int rotate = !tileMode && getenv("ATOM_ROTATE") && atoi(getenv("ATOM_ROTATE")) ? 6 : 1;
+  size_t N = A * 128, cond = size_t(q1) * 128;
+  size_t pool = std::max(N, cond * rotate);
   auto w = alloc<half>(128 * 128, .05), w1 = alloc<half>(128 * H * 2, .05), w2 = alloc<half>(128 * H, .05);
   // Packing is cached by the up-projection pointer. Attention adds a leading weight tile.
   auto wAtt = alloc<half>(128 * H * 2, .05);
-  auto x = alloc<float>(N, 1), g = alloc<float>(N, .4), s = alloc<float>(N, .1, 1), b = alloc<float>(N, .1),
-       m = alloc<float>(A, .1, 1);
-  auto y = alloc<half>(N, 1);
+  auto x = alloc<float>(N, 1), g = alloc<float>(pool, .4), s = alloc<float>(pool, .1, 1),
+       b = alloc<float>(pool, .1), m = alloc<float>(A, .1, 1);
+  auto y = alloc<half>(N * rotate, 1);
+  // Separate conditioning arrays for the locality comparison.
+  auto ks = tileMode ? g : alloc<float>(cond * rotate, .1, 1);
+  auto kb = tileMode ? s : alloc<float>(cond * rotate, .1);
+  auto tg = tileMode ? g : alloc<float>(cond * rotate, .4);
+  auto xk = tileMode ? y : alloc<half>(N * rotate, 1);
   struct Buf {
     float* act;
     half *q, *v;
@@ -106,25 +121,28 @@ int main(int argc, char** argv) {
   CK(cudaEventCreate(&t0));
   CK(cudaEventCreate(&t1));
   for (int path = 0; path < (split ? 2 : 6); path++) {
-    auto run = [&](int f) {
+    auto run = [&](int f, int i) {
+      size_t off = (i % rotate) * cond, row = (i % rotate) * N;
       arm = f;
       auto r = z[f];
       if (path < 2)
-        affn90::runQkvLn(r.act, y, g, m, s, b, g, s, y, y, r.q, r.v, w, w1, w1 + 128 * 128, w2, A, q1, 1e-5,
-                         path == 0);
+        affn90::runQkvLn(r.act, y + row, g + off, m, s + off, b + off, ks + off, kb + off, y + row, xk + row,
+                         r.q, r.v, w, w1, w1 + 128 * 128, w2, A, q1, 1e-5, path == 0);
       else
-        affn90::runLn(r.act, y, g, s, b, path % 2 ? r.q : nullptr, path >= 4 ? w : nullptr, path >= 4 ? wAtt : w1, w2,
-                      g, m, A, q1, H, 1e-5);
+        affn90::runLn(r.act, y + row, g + off, s + off, b + off, path % 2 ? r.q : nullptr, path >= 4 ? w : nullptr,
+                      path >= 4 ? wAtt : w1, w2, tg + off, m, A, q1, H, 1e-5);
     };
     for (int f : {0, 1}) {
       CK(cudaMemsetAsync(z[f].q, 0, 4 * N, STREAM));
       CK(cudaMemsetAsync(z[f].v, 0, 4 * N, STREAM));
       CK(cudaMemcpyAsync(z[f].act, x, 4 * N, cudaMemcpyDeviceToDevice, STREAM));
-      run(f);
+      for (int i = 0; i < rotate; i++) run(f, i);
     }
     CK(cudaDeviceSynchronize());
     auto n = diff(z[0].act, z[1].act, N * 4) + diff(z[0].q, z[1].q, N * 4) + diff(z[0].v, z[1].v, N * 4);
-    printf("A=%d tile=%d path=%d diff=%zu ", A, split ? split : affn90::atomTile(A, tileMode), path, n);
+    if (!tileMode) printf("group=%s sets=%d ", group, rotate);
+    int tile = split ? split : (tileMode ? affn90::atomTile(A, tileMode) : 64);
+    printf("A=%d tile=%d path=%d diff=%zu ", A, tile, path, n);
     fflush(stdout);
     if (n) {
       puts("mismatch");
@@ -133,7 +151,7 @@ int main(int argc, char** argv) {
     cudaGraphExec_t ge[2];
     for (int f : {0, 1}) {
       CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
-      for (int i = 0; i < 40; i++) run(f);
+      for (int i = 0; i < 40; i++) run(f, i);
       cudaGraph_t graph;
       CK(cudaStreamEndCapture(STREAM, &graph));
       CK(cudaGraphInstantiate(ge + f, graph, 0));

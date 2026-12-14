@@ -2,6 +2,8 @@
 # Compile just the two atom blocks. Pass one or more atom counts to override the sweep.
 # ATOM_TILE=80 or 96 forces a particular transposed kernel outside automatic dispatch.
 # ATOM_SPLIT=112 runs the experimental QKV channel split at the selected width.
+# ATOM_GROUP=adjacent|direct|linear|grid compares 64-row schedules with five samples.
+# Add ATOM_ROTATE=1 to cycle over six input and conditioning sets.
 set -eu
 cd "$(dirname "$0")/../.."
 d=$(mktemp -d)
@@ -15,6 +17,11 @@ sed -e 's@../../ef2/src/atomffn90.cuh@atomffn90.cuh@' \
     -e 's/static const int tOn = .*;/const int tOn = arm ? tileMode : 0;/' \
     af3/src/atomffn90ln.cuh >"$d/ln.cuh"
 test "$(grep -c 'tOn = arm' "$d/ln.cuh")" -eq 2
+if [[ -n ${ATOM_GROUP:-} ]]; then
+  [[ -z ${ATOM_SPLIT:-} && -z ${ATOM_TILE:-} ]] || exit 2
+  python3 dev/probes/atom_group.py "$d" "$ATOM_GROUP"
+  if (( !$# )); then set -- 21120 31680 42240; fi
+fi
 if [[ -n ${ATOM_SPLIT:-} ]]; then
   python3 dev/probes/atom_split.py "$d" "$ATOM_SPLIT"
   if (( !$# )); then set -- 12480 24160; fi
