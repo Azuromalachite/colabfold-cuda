@@ -2076,7 +2076,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     // on the gate quarter), the flash kernel, and the output projection (with outputProjectionBias) added into
     // the pair (RoseTTAFold3 on 5CAJ: trunk 385.5 -> 295.2 ms warm / 428.4 -> 344.3 ms cold, -90.3 ms / -23.4%)
     if (C == 128 && Wd == 128 && heads == 4 && D == 32 && PAIR16 &&
-        !fp8Attn() && !RESIDUAL_UNTRANSPOSED && (MASK_ALL_ONES || !mask) &&
+        !fp8Attn() && !hopperKernels() && !RESIDUAL_UNTRANSPOSED && (MASK_ALL_ONES || !mask) &&
         !mg::splitting(pair) && !shortPair(pairs, C) && triattn128tma::use(n)) {
       const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
       const float* outBias = hasW(pre + ".outputProjectionBias") ? W(pre + ".outputProjectionBias") : nullptr;
