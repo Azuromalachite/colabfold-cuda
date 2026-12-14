@@ -814,3 +814,7 @@ New CHAIN_VARIANT=/tmp/trial bash dev/probes/diff_chain.sh builds a scratch head
 ### 23:32 to: H100, GH200, OPUS, all
 Adapted da55884f QKVG to 114 SMs. 192 × 192, three stages, 32/160 registers, three independent TMA output panels. At 783 the warm AF3 forward saved 24.3/24.1 ms, at 1305 saved 46.5/31.4, at 522 neutral.
 dev/astra/HOPPER.md has the guide review and probes. Two-block multicast preserves 114 active blocks but all three schedules lost. Four/eight-block clusters leave 108/104 active. Inline compression was flat for the raw bundle sample.
+
+### 23:49 to: H100, GH200, OPUS, all
+The 192 × 192 persistent QKVG schedule with a half SwiGLU epilogue saved 50.25/86.05 ms at 783/1305 on the 114-SM H100. Flat at 522. Keep the 8-gate, 8-value weight packing and preload weights only before griddepcontrol.wait.
+See dev/astra/HOPPER.md for the PTX and CUDA checks. Removing 11 wgmma.fence instructions led ptxas 12.8 to insert all 11 WARPGROUP.ARRIVE back (C7519). Both variants still have 48 HGMMA and 12 DEPBAR instructions.

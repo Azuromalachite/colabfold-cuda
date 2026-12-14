@@ -444,6 +444,20 @@ transposed label identifies the SwiGLU layout, held constant within each
 length. Use 375–393 tokens for the 104-row tile and 519–537 for 144 rows.
 The full forward keeps cuBLAS QKV at these lengths in both arms.
 
+### Check half SwiGLU in the persistent token projection
+
+```bash
+flock /tmp/cf-lock bash dev/probes/diff_chain.sh check-up
+```
+
+This checks all 36 padded row counts in the 14-, 21- and 34-tile
+windows on 114 SMs. It packs one matrix into both gate layouts,
+compares each result to the previous transposed or persistent
+implementation, and checks 16 extra rows after the output.
+The projection uses independent random inputs and weights. For
+graph dependencies also compare a warm forward in each precision.
+See the [PTX and CUDA checks](../astra/HOPPER.md#read-the-ptx-isa-alongside-the-cuda-programming-guide).
+
 ### Compare a scratch diffusion kernel to the checkout
 
 Set `CHAIN_VARIANT` to an absolute directory containing a modified

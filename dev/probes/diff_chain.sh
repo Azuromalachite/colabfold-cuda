@@ -18,6 +18,11 @@ build_probe() {
   nvcc -arch=sm_90a -O2 -std=c++17 --use_fast_math -I"$2" -I"$d" -Iaf3/src \
     dev/probes/diff_chain.cu -o "$d/$1" -lcuda -lcublas
 }
+if [[ ${1:-} == check-up ]]; then
+  build_probe probe "${CHAIN_VARIANT:-af3/src}"
+  "$d/probe" check-up
+  exit 0
+fi
 if [[ -n ${CHAIN_VARIANT:-} ]]; then
   # Compare one scratch implementation to the checkout with identical launches.
   [[ -f $CHAIN_VARIANT/upswiglu90.cuh || -f $CHAIN_VARIANT/denoisegemm90.cuh || -f $CHAIN_VARIANT/norm.cuh ]] ||

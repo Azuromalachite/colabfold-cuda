@@ -11012,3 +11012,62 @@ passed their gates with local CCD records for the AF3 bond check.
 The three --no-fp8 traces resolved all 172,006 launches with
 zero narrow arithmetic or conversions. Each trace showed 4,800
 calls to qkvPersistK.
+
+### H100 PCIe, persistent half SwiGLU in the 192 × 192 projection
+
+Reuse the QKVG schedule above for the half up projection, with
+eight gate rows interleaved with eight value rows in packed W.
+The epilogue keeps silu_ and the value multiply in FP32 and
+writes half through three 64 × 96 output panels. The input
+ring occupies 144 KiB. Output and barrier storage bring the total
+to 184,448 bytes, within the 196 KiB carveout. Independent weight
+loads start before the grid dependency wait. X is read only after
+the wait. Use the same row windows and exclude the three-part
+activation and no-residual paths.
+
+[PTX and CUDA review](astra/HOPPER.md#read-the-ptx-isa-alongside-the-cuda-programming-guide)
+covers the synchronization checks and a scratch fence experiment.
+Removing 11 explicit register fences saved no instructions of that
+type. At 3920 rows, QKVG measured 50.44 → 50.05 and 50.80 → 50.80 µs
+against the 24.89 µs tensor floor. The earlier projection and
+graph results explain the choice of three stages and the separate
+initial X transfers. The output and a 16-row guard passed all
+36 shapes with the new implementation in
+`bash dev/probes/diff_chain.sh check-up`.
+
+Compared with 16170d59, the QKVG kernel changed its name and
+retained all 10,624 instruction bytes. The half path runs the
+new SwiGLU kernel. The normal FP8 up projection is unchanged.
+Compilation changed the instruction bytes of eight other kernels,
+so check both columns. The isolated timing build and release
+build matched in all 1,299 GPU code sections. The two executables
+differed only in the temporary file identifiers in the symbol
+string table.
+
+Warm median AF3 forward times in ms. Same fixtures and ABBA
+counts as the preceding projection test, one MSA complex per
+call, 11 passes and five samples × 200 steps. Both ratios use
+the previously measured default 28175e1d median.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---|---:|---:|---:|---:|---:|
+| 522 | 4217.00 | 2534.65 → 2540.10 | 1.66× | 2864.60 → 2864.15 | 1.47× |
+| 783 | 9491.30 | 5699.85 → 5696.40 | 1.67× | 6520.00 → 6469.75 | 1.47× |
+| 1,305 | 28802.10 | 18228.90 → 18224.80 | 1.58× | 19677.55 → 19591.50 | 1.47× |
+
+The geometric mean across these three lengths is 1.64× default
+and 1.47× half. At 522 the default control lost 5.45 ms and the
+half forward was flat. At 783 and 1,305 the half forward saved
+50.25 and 86.05 ms, of which the diffusion medians accounted for
+44.45 and 66.65 ms. The default control gained 3.45 and 4.10 ms,
+small relative to the run variation. No default speedup claimed
+from the SwiGLU change.
+
+All 1,254 warm and cold output comparisons matched byte for byte
+across the PDB, JSON and CSV files. Each half trace recorded
+4,800 calls to each specialization. All 172,006 launches resolved
+with no narrow arithmetic or conversions. The cpp pin advanced
+from 2f82d80 to 4e821d1 during the tests. The sole upstream
+change concerned RFD4P input validation.
+AF3, EF2 and AF2 passed after the pin update. AF3 bonds used
+local CCD records.

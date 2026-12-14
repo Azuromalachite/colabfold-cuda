@@ -160,6 +160,74 @@ end-to-end time.
   other devices. The benchmark uses one GPU, so peer access and
   NVLink do not shorten its critical path.
 
+## Read the PTX ISA alongside the CUDA Programming Guide
+
+Use the [PTX ISA](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html)
+for instruction ordering, then the [CUDA Programming Guide](https://docs.nvidia.com/cuda/cuda-programming-guide/)
+for the launch and graph behavior surrounding the kernel. These
+are the checks for `tokenProductK` in
+[denoisegemm90.cuh](../../af3/src/denoisegemm90.cuh). They also
+identify which waits can move without changing the result.
+
+| Question | Instruction or API | Check in the implementation |
+|---|---|---|
+| Can the grid start early? | `griddepcontrol.launch_dependents` | All blocks can signal. Execution must also work if the scheduler serializes both grids. |
+| Can it read the residual output? | `griddepcontrol.wait` | Preload only read-only weights before waiting. Start the X copies after waiting. |
+| Is the input slot ready? | `mbarrier.try_wait.parity` | One expected arrival and 49,152 bytes for two 192 × 64 half panels. |
+| Can the producer overwrite it? | `wgmma.wait_group 1` and the empty barrier | Each of 12 consumer warps releases the previous slot once, through lane 0. |
+| Can the gate read the accumulators? | `wgmma.wait_group 0` | Finish the last group before the ordinary arithmetic and half conversion. |
+| Can TMA see the shared stores? | `fence.proxy.async.shared::cta` and `bar.sync` | Every writer fences, then all 128 threads owning that panel meet before the issuer copies it. |
+| Can the group overwrite its output panel? | `cp.async.bulk.wait_group.read 0` | The same issuer waits for the previous read, then synchronizes its group before new writes. |
+| Can the kernel finish? | `cp.async.bulk.wait_group 0` | The issuer drains its writes. The next consumer still respects its grid dependency. |
+
+### What can overlap
+
+[Programmatic dependent launch](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/programmatic-dependent-launch.html)
+allows early scheduling. It leaves data visibility to an explicit
+dependency check. In [diffpdl.cuh](../../af3/src/diffpdl.cuh),
+`Scope` enables the launch attribute during eligible stream
+capture. In the half SwiGLU variant, the first three weight panels
+are independent of the preceding normalization. After the wait,
+the producer submits three X transfers and continues at K panel
+three. The next output tile restarts at panel zero. The ordinary
+launch must work with exactly the same data dependencies. Avoid a
+producer that needs a concurrently running successor to make
+progress.
+
+[Asynchronous data copies](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/async-copies.html)
+use different completion mechanisms in the two directions. A
+consumer waiting for input checks the transfer barrier. For an
+output copy, only the submitting thread tracks the bulk group.
+That is why every group has its own issuer and output panel. The
+read wait can move past the next matrix product because that product
+uses separate shared storage. Moving the wait past the next panel
+write would risk overwriting a source still being read.
+
+### Invariants to recheck after changing tile sizes
+
+* **Barrier parity.** The PTX section on `mbarrier` phases requires
+  a successful wait before another arrival advances the reused
+  barrier. Three slots divide 12 panels evenly. Each slot completes
+  four phases per tile, so every tile starts at parity zero. A
+  four-slot version would complete three phases per tile and would
+  have to flip parity. Changing only the stage count is unsafe.
+* **Register budgets.** The PTX section on `setmaxnreg` requires
+  uniform participation across each warp group. All four producer
+  warps donate before the other producer lanes exit. Each consumer
+  group requests 160 registers per thread once. The request can
+  block, so do not make the producer wait on consumers before it
+  has released registers.
+* **Register fences.** The PTX section on `wgmma.fence` distinguishes
+  an uninterrupted sequence of same-shape matrix accumulations
+  from normal register accesses. Tested keeping only the first
+  fence per tile with the existing waits and slot releases. CUDA
+  12.8 ptxas inserted 11 barriers back in each variant (C7519).
+  Disassembly still showed 12 `WARPGROUP.ARRIVE`, 12
+  `WARPGROUP.DEPBAR.LE` and 48 `HGMMA.64x192x16.F32` instructions
+  in each kernel. Keep the explicit fences. Reducing the number
+  of source instructions alone did not reduce these machine
+  instruction counts.
+
 ## Reproduce
 
 Run from the checkout root with CUDA on PATH. The optional file

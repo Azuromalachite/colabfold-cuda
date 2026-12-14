@@ -846,14 +846,15 @@ __device__ __forceinline__ void qkvRelease(uint64_t* b) {
                :: "r"(smem_u32(b)) : "memory");
 }
 #endif
-// QKVG at five samples on 114 SMs. Adapted from the persistent
+// Half QKVG and SwiGLU at five samples on 114 SMs. Adapted from the persistent
 // producer/consumer schedule in da55884f. A 192-row tile gives
 // 224, 336 or 544 tiles at 522, 783 and 1305 tokens.
+template<bool Swi>
 __global__ void __launch_bounds__(512, 1)
-qkvPersistK(const __grid_constant__ CtP p) {
+tokenProductK(const __grid_constant__ CtP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int M = 192, N = 192, ST = 3;
-  constexpr int A = M * 128, B = N * 128, Y = 2 * M * N;
+  constexpr int A = M * 128, B = N * 128, Y = (Swi ? 1 : 2) * M * N;
   extern __shared__ __align__(1024) uint8_t sm[];
   auto x = sm;
   auto w = x + ST * A;
@@ -871,15 +872,32 @@ qkvPersistK(const __grid_constant__ CtP p) {
     fence_barrier_init();
   }
   __syncthreads();
+  if constexpr (Swi) {
+    // Preload all three weight panels before the preceding residual
+    // update publishes X. The producer sets the expected bytes for both operands.
+    if (tid == 384) {
+#pragma unroll
+      for (int s = 0; s < ST; ++s) {
+        mbar_expect(full + s, A + B);
+        tma_load_2d(w + s * B, &p.tmW, full + s, s * 64, (blockIdx.x % 16) * N);
+      }
+    }
+    diffpdl::depend();
+  }
   if (wg == 3) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;");
     if (tid != 384) return;
-    int u = 0;
+    if constexpr (Swi) {
+#pragma unroll
+      for (int s = 0; s < ST; ++s)
+        tma_load_2d(x + s * A, &p.tmX, full + s, s * 64, (blockIdx.x / 16) * M);
+    }
+    int u = Swi ? ST : 0;
     for (int tile = blockIdx.x; tile < count; tile += gridDim.x) {
       const int m = tile / (3072 / N);
       const int n = tile % (3072 / N);
 #pragma unroll 1
-      for (int ch = 0; ch < 12; ++ch, ++u) {
+      for (int ch = Swi && tile == blockIdx.x ? ST : 0; ch < 12; ++ch, ++u) {
         const int s = u % ST;
         if (u >= ST) mbar_wait(empty + s, (u / ST - 1) & 1);
         mbar_expect(full + s, A + B);
@@ -911,27 +929,35 @@ qkvPersistK(const __grid_constant__ CtP p) {
     wgmma_wait<0>();
     if (lane == 0) qkvRelease(empty + ST - 1);
 
-    // Each consumer group owns a 64 x 192 output panel. Delay the
+    // Each consumer group owns a 64 x 192 or 64 x 96 output panel. Delay the
     // reuse fence until after the next tile's matrix products.
-    uint8_t* base = y + wg * 64 * N * 2;
+    constexpr int stride = Swi ? 64 : 128;
+    uint8_t* base = y + wg * 64 * N * (Swi ? 1 : 2);
     const int srow = 16 * warp + (lane & 15);
     if (warp == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
     asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
 #pragma unroll
     for (int col = 0; col < N / 64; ++col) {
-      const uint32_t addr = smem_u32(base + 8192 * col + srow * 128);
+      const uint32_t addr = smem_u32(base + (64 * col + srow) * stride);
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        float* a = acc + 32 * col + 8 * j;
-        stsm_x4(addr + (((2 * j + (lane >> 4)) ^ (srow & 7)) << 4),
-                pack_h2(a[0], a[1]), pack_h2(a[2], a[3]), pack_h2(a[4], a[5]), pack_h2(a[6], a[7]));
+      for (int j = 0; j < stride / 32; ++j) {
+        float* a = acc + 32 * col + (Swi ? 16 : 8) * j;
+        auto pair = [&](int k) {
+          if constexpr (Swi) {
+            // Gate and value groups alternate every eight columns.
+            const int t = k < 4 ? k : k + 4;
+            return pack_h2(upsw90::silu_(a[t]) * a[t + 4], upsw90::silu_(a[t + 1]) * a[t + 5]);
+          } else return pack_h2(a[k], a[k + 1]);
+        };
+        const int swizzle = Swi ? (srow >> 1) & 3 : srow & 7;
+        stsm_x4(addr + (((2 * j + (lane >> 4)) ^ swizzle) << 4), pair(0), pair(2), pair(4), pair(6));
       }
     }
     asm volatile("fence.proxy.async.shared::cta; bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
     if (warp == 0 && lane == 0) {
 #pragma unroll
       for (int col = 0; col < N / 64; ++col)
-        tma_store_2d(&p.tmOut64, base + col * 8192, n0 + col * 64, m0 + wg * 64);
+        tma_store_2d(&p.tmOut64, base + col * 64 * stride, (n0 + col * 64) / (Swi ? 2 : 1), m0 + wg * 64);
       asm volatile("cp.async.bulk.commit_group;" ::: "memory");
     }
   }
@@ -939,19 +965,25 @@ qkvPersistK(const __grid_constant__ CtP p) {
 #endif
 }
 
-inline void launchQkvPersist(const half* x, const half* w, half* out, int rows) {
-  constexpr int smem = 3 * 384 * 128 + 2 * 192 * 192 + 128;
+template<bool Swi>
+inline void launchTokenProduct(const half* x, const half* w, half* out, int rows) {
+  constexpr int smem = 3 * 384 * 128 + (Swi ? 1 : 2) * 192 * 192 + 128;
   static LF_TLS bool ready = false;
   if (!ready) {
-    CK(cudaFuncSetAttribute(qkvPersistK, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CK(cudaFuncSetAttribute(tokenProductK<Swi>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     ready = true;
   }
   CtP p{};
   p.M = rows;
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, 768, rows, 1536, 64, 192);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, 768, 3072, 1536, 64, 192);
-  makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, 3072, rows, 6144, 64, 64);
-  qkvPersistK<<<114, 512, smem, STREAM>>>(p);
+  if constexpr (Swi) {
+    makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, 1536, rows, 3072, 32, 64, CU_TENSOR_MAP_SWIZZLE_64B);
+    diffpdl::launch(diffpdl::Up, tokenProductK<true>, dim3(114), 512, smem, p);
+  } else {
+    makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, 3072, rows, 6144, 64, 64);
+    tokenProductK<false><<<114, 512, smem, STREAM>>>(p);
+  }
 }
 
 // Six output-channel tiles by up to 19 row tiles on a 114-SM H100.

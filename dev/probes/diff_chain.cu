@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <tuple>
 #include <vector>
@@ -210,11 +211,52 @@ void bench(FILE* file, int mode = 0) {
          E8 ? 8 : 16, diffpdl::mask(), times[4], solo ? "up" : "chain", times.front(), times.back());
 }
 
+// Exercise every padded row count in the two-, three- and five-wave
+// windows. Use the same raw weights for both layouts. The short window
+// used the transposed kernel before the persistent schedule was added.
+static void checkPersistentUp() {
+  constexpr int D = 768, I = 1536, W = D * 2 * I, rows = 34 * 192;
+  auto x = init<half>(rows * D, 1.5f);
+  auto raw = init<half>(W, 1.f / 32);
+  half *gate8, *gate32, *reference, *candidate;
+  CK(cudaMalloc(&gate8, W * sizeof(half)));
+  CK(cudaMalloc(&gate32, W * sizeof(half)));
+  CK(cudaMalloc(&reference, (rows + 16) * I * sizeof(half)));
+  CK(cudaMalloc(&candidate, (rows + 16) * I * sizeof(half)));
+  upsw90::packUpW16K<<<W / 256, 256, 0, STREAM>>>(raw, gate8, D, I, 2, true);
+  upsw90::packUpW16K<<<W / 256, 256, 0, STREAM>>>(raw, gate32, D, I, 2, false);
+  std::vector<half> a((rows + 16) * I), b(a.size());
+  for (int tiles : {14, 21, 34}) {
+    for (int m = (tiles - 1) * 192 + 16; m <= tiles * 192; m += 16) {
+      size_t bytes = (m + 16) * I * sizeof(half);
+      CK(cudaMemsetAsync(reference, 0, bytes, STREAM));
+      CK(cudaMemsetAsync(candidate, 0, bytes, STREAM));
+      CK(cudaMemsetAsync(candidate, 0xff, m * I * sizeof(half), STREAM));
+      if (tiles == 14) upsw90::runCt(x, gate8, reference, m);
+      else upsw90::launchPersF16<128, 4>(x, gate32, reference, m, D, I);
+      dgemm90::launchTokenProduct<true>(x, gate8, candidate, m);
+      CK(cudaStreamSynchronize(STREAM));
+      CK(cudaMemcpy(a.data(), reference, bytes, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(b.data(), candidate, bytes, cudaMemcpyDeviceToHost));
+      const unsigned char* guard = reinterpret_cast<const unsigned char*>(b.data() + m * I);
+      if (memcmp(a.data(), b.data(), bytes) ||
+          std::any_of(guard, guard + 16 * I * sizeof(half), [](unsigned char v) { return v != 0; })) {
+        fprintf(stderr, "SwiGLU mismatch at %d rows\n", m);
+        exit(3);
+      }
+    }
+    printf("SwiGLU %d tiles, all 12 row counts matched\n", tiles);
+  }
+  for (half* p : {x, raw, gate8, gate32, reference, candidate}) CK(cudaFree(p));
+}
+
 int main(int argc, char** argv) {
-  if (argc != 3) return 2;
+  const bool checkUp = argc == 2 && !strcmp(argv[1], "check-up");
+  if (!checkUp && argc != 3) return 2;
   CK(cudaStreamCreate(&STREAM));
   CK(cudaDeviceGetAttribute(&tri90::sms, cudaDevAttrMultiProcessorCount, 0));
   if (tri90::sms != 114) { fprintf(stderr, "requires 114 SMs\n"); return 2; }
+  if (checkUp) { checkPersistentUp(); return 0; }
   FILE* file = fopen(argv[2], "wb");
   if (!file) return 4;
   if (getenv("CHAIN_WAVE") && atoi(getenv("CHAIN_WAVE"))) bench<false, true>(file, atoi(argv[1]));

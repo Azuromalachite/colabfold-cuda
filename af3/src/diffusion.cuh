@@ -1670,7 +1670,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             qDone = true;
           } else if (persistentQkv) {
             const half* w = ptc::kMajor(Wh(wq), C, 4 * Wd);
-            dgemm90::launchQkvPersist(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
+            dgemm90::launchTokenProduct<false>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
             qDone = true;
           } else if (!tok && dgemm90::useF16Qkv((int)grows, C, 4 * Wd)) {
             dgemm90::runF16Qkv(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows);
@@ -1856,9 +1856,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                    upsw90::useF16((int)grows, C, I)) {
           // A noResidual block can fork only during graph capture. Pack the
           // side stream layout on the eager step too, before allocation is forbidden.
-          const bool ct = !up && !noResidual && ctHalf;
+          const bool persistentUp = persistentQkv && !up;
+          const bool ct = !up && !noResidual && (ctHalf || persistentUp);
           const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2, ct);
-          if (ct) upsw90::runCt(at(tn, C), wUp, at(gated, I), (int)grows);
+          if (persistentUp) dgemm90::launchTokenProduct<true>(at(tn, C), wUp, at(gated, I), (int)grows);
+          else if (ct) upsw90::runCt(at(tn, C), wUp, at(gated, I), (int)grows);
           else if (up) upsw90::runF16_3(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
           else    upsw90::runF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
           upSwF16Done = true;

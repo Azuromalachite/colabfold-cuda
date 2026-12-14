@@ -38,7 +38,17 @@ static bool fp8TriHopper() { return false; }
 #define lfExit exit
 #ifdef PROBE_QKV
 #define LF_TLS
+#include <cuda_fp8.h>
+#include <map>
+#include <tuple>
+namespace tri90 {
+int smCount() { return 114; }
+float absMaxH(const half*, size_t);
+}
+static std::vector<void(*)()> FORGET_HOOKS;
+template<class T> T* wpool(size_t);
 #include "../../af3/src/diffpdl.cuh"
+#include "../../af3/src/upswiglu90.cuh"
 #endif
 #include "../../af3/src/denoisegemm90.cuh"
 #ifdef PROBE_HALF_ACC
@@ -77,11 +87,11 @@ int main(int argc, char** argv) {
   if (N != 3072 || K != 768 || sms != 114) return 2;
   if (getenv("PROBE_OCCUPANCY")) {
     constexpr int bytes = 3 * 384 * 128 + 2 * 192 * 192 + 128;
-    CK(cudaFuncSetAttribute(qkvPersistK, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    CK(cudaFuncSetAttribute(tokenProductK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
     cudaFuncAttributes attr{};
-    CK(cudaFuncGetAttributes(&attr, qkvPersistK));
+    CK(cudaFuncGetAttributes(&attr, tokenProductK<false>));
     int blocks;
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, qkvPersistK, 512, bytes));
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, tokenProductK<false>, 512, bytes));
     printf("registers %d, dynamic bytes %d, active blocks/SM %d\n", attr.numRegs, bytes, blocks);
     for (unsigned size : {1, 2, 4, 8}) {
       cudaLaunchConfig_t cfg{};
@@ -94,12 +104,12 @@ int main(int argc, char** argv) {
       cfg.attrs = &cluster;
       cfg.numAttrs = 1;
       int active;
-      CK(cudaOccupancyMaxActiveClusters(&active, qkvPersistK, &cfg));
+      CK(cudaOccupancyMaxActiveClusters(&active, tokenProductK<false>, &cfg));
       printf("%u blocks/cluster, %d active clusters, %u active blocks\n", size, active, size * active);
     }
   }
   auto persist = [](const half* x, const half* w, half* y, int rows, int, int) {
-    launchQkvPersist(x, w, y, rows);
+    launchTokenProduct<false>(x, w, y, rows);
   };
   std::vector<Arm> arms = {{"cublas", ref}, {"persist192", persist}};
 #elif defined(PROBE_HALF_ACC)
