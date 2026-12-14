@@ -9507,3 +9507,71 @@ comparisons and 418 each for OpenBind-0 and Boltz-2 matched every
 byte. The --no-fp8 audit resolved all kernels across 285,205 AF3,
 57,038 OpenBind-0 and 62,530 Boltz-2 launches without a narrow
 instruction.
+
+### H100A five-sample diffusion SwiGLU, 114 SMs
+
+At 522 tokens the default up projection took 98.74 ms over 4,800
+calls (20.57 µs each). The useful work is 2 × 5 × tokens × 768 ×
+3072 FLOPs per call. At this card's measured 1,407 and 743 TFLOP/s,
+the tensor floors are 4.38/8.29 µs at 261 and 8.75/16.58 µs at 522.
+They exclude the gate, stores, memory stalls and launch costs.
+
+Adapted the W @ Xᵀ layout from a802629c. Eight adjacent gates and
+eight corresponding values place each pair in one lane. The three
+warpgroups share 192 rows of X, and each writes one 32 × 192 tile.
+The FP8 store uses a 32-byte swizzle. The half store transposes pairs
+with stmatrix. Both retain the original silu_ evaluation, scale order
+and FP32 accumulation. Weight prefetch precedes the graph dependency
+wait. A separate cache key preserves the original 32-row weight
+layout for calls that use other shapes.
+
+The 24-block chain probe rotates weights and includes normalization
+and the down projection. Times below are µs per block, averaging the
+two batch medians for each arm of ABBA. See dev/probes/tri90.md for
+CHAIN_COMPARE. Every replay matched byte for byte.
+
+| Tokens | Precision | Projection alone, old → new | Chain, old → new | Selected |
+|---:|---|---:|---:|---|
+| 261 | default | 11.24 → 10.57 | 21.33 → 19.28 | yes |
+| 261 | half | 20.23 → 17.26 | 35.63 → 31.54 | yes |
+| 522 | default | 19.14 → 19.32 | 40.15 → 40.74 | no |
+| 522 | half | 34.73 → 31.52 | 70.42 → 66.00 | yes |
+
+At 390 the 192-row grid fills 176 of 228 slots. Standalone times
+rose from 15.15 to 18.35 µs default and 27.87 to 29.78 µs half
+(floors 6.54 and 12.38 µs). Tried three warpgroups × 144 rows with
+five stages (224 CTAs), two × 224 with five stages (216 CTAs),
+then the latter with swizzled FP8 output. Default chain times were
+35.31, 34.84 and 34.70 µs against 33.49, 33.93 and 34.13. Half
+gained about 2 µs in the first two trials. Kept the original at 390
+to avoid another WGMMA width for a small, unconfirmed half gain.
+Four warpgroups × 208 rows exceeded the 128-register limit. Four ×
+160 at 261 and four × 144 at 522 trailed the three-group half path.
+
+Full forward medians in ms on five MSA fixtures, one complex per
+warm call, 11 passes and 200 steps × five samples. Old is 3d4767df.
+Both speedups use the default 28175e1d time. Three ABBA blocks per
+length through 522, one each at 783 and 1305.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 875.60 → 863.00 | 1.589× | 1021.60 → 998.50 | 1.373× |
+| 390 | 2588.4 | 1654.00 → 1653.10 | 1.566× | 1879.60 → 1882.20 | 1.375× |
+| 522 | 4217.0 | 2626.05 → 2622.65 | 1.608× | 3017.75 → 3001.35 | 1.405× |
+| 783 | 9491.3 | 5858.40 → 5859.55 | 1.620× | 6697.70 → 6705.35 | 1.415× |
+| 1305 | 28802.1 | 18755.65 → 18765.20 | 1.535× | 20558.70 → 20566.25 | 1.400× |
+
+Geometric means were 1.58318× default and 1.39381× half. The
+incremental speedups across all five were 0.31% and 0.51%. All nine
+ABBA blocks using the new layout improved both diffusion and total
+time. The other lengths are controls. CUPTI confirmed 4,800 calls
+to the new kernel at 261 in both modes and at 522 in half, with
+the old path at 390 and default 522.
+
+At 261, two ABBA blocks on OpenBind-0 gave 886.00 → 873.70 ms
+default and 1031.95 → 1009.25 ms half. Boltz-2 retained its
+three-part projection, 1324.60 → 1323.60 and 1636.70 → 1632.95 ms.
+AF3, EF2 and AF2 gates passed. At seed 0 all 2,090 AF3 file
+comparisons and 418 each for OpenBind-0 and Boltz-2 were byte
+identical. The --no-fp8 audit resolved every kernel and found no
+narrow instructions in 285,205, 57,038 and 62,530 launches respectively.

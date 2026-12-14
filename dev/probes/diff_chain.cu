@@ -50,10 +50,26 @@ T* init(size_t count, float scale) {
 
 template<bool E8>
 void bench(FILE* file) {
-  constexpr int n = 261, rows = 5 * n, D = 768, I = 1536, len = rows * D;
+  constexpr int D = 768, I = 1536;
+  const int n = getenv("CHAIN_N") ? atoi(getenv("CHAIN_N")) : 261;
+  if (n < 200 || n > 1400) { fprintf(stderr, "expected 200..1400 tokens\n"); exit(2); }
+  const int rows = 5 * n, len = rows * D;
+  const bool ct = getenv("CHAIN_CT") && atoi(getenv("CHAIN_CT"));
   constexpr int blocks = 24, ldg = 48 * D, lds = 96 * D, reps = 40;
   using T = std::conditional_t<E8, uint8_t, half>;
-  auto up = init<T>(blocks * 2 * D * I, E8 ? 8.f : 1.f / 32);
+  // Start both layouts from the same raw half weights and exercise
+  // production packing outside the timed graph.
+  constexpr int size = 2 * D * I;
+  auto raw = init<half>(blocks * size, 1.f / 32);
+  T* up;
+  CK(cudaMalloc(&up, blocks * size * sizeof(T)));
+  for (int j = 0; j < blocks * size; j += size) {
+    if constexpr (E8)
+      upsw90::packUpW8K<<<size / 256, 256, 0, STREAM>>>(raw + j, up + j, 256.f, D, I, 2, ct);
+    else
+      upsw90::packUpW16K<<<size / 256, 256, 0, STREAM>>>(raw + j, up + j, D, I, 2, ct);
+  }
+  CK(cudaFree(raw));
   auto down = init<T>(blocks * D * I, E8 ? 8.f : 1.f / 32);
   auto x = init<T>(len, 0), z = init<T>(len * 2, 0);
   auto y = init<half>(len, 0), gate = init<half>(n * ldg, 2), affine = init<half>(n * lds, 2);
@@ -66,10 +82,12 @@ void bench(FILE* file) {
           act, y, gate + 2 * i * D, ldg, scale, scale + D, lds, reinterpret_cast<half*>(x), n,
           nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
       if constexpr (E8) {
-        upsw90::launchPers<128, 4>(x, up + i * 2 * D * I, z, rows, D, I, 1.f / 4096, 4.f);
+        if (ct) upsw90::runCt(x, up + i * size, z, rows, 1.f / 4096, 4.f);
+        else upsw90::launchPers<128, 4>(x, up + i * 2 * D * I, z, rows, D, I, 1.f / 4096, 4.f);
         dgemm90::launchFp8Ct<192, 6>(z, down + i * D * I, y, rows, D, I, 1.f / 1024);
       } else {
-        upsw90::launchPersF16<128, 4>(x, up + i * 2 * D * I, z, rows, D, I);
+        if (ct) upsw90::runCt(x, up + i * size, z, rows);
+        else upsw90::launchPersF16<128, 4>(x, up + i * 2 * D * I, z, rows, D, I);
         dgemm90::launchF16Ct<1, 152, 8, 1>(z, down + i * D * I, y, rows, D, I);
       }
     }
@@ -106,6 +124,7 @@ void bench(FILE* file) {
   }
   CK(cudaGraphExecDestroy(exec));
   std::sort(times.begin(), times.end());
+  printf("%d tokens %s ", n, ct ? "transposed" : "original");
   printf("%d-bit mask %d median %.3f us/chain [%.3f, %.3f]\n",
          E8 ? 8 : 16, diffpdl::mask(), times[4], times.front(), times.back());
 }

@@ -1575,6 +1575,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                      handQkv && hopperKernels() && (grows >= 1280 || fp8TriHopper()) &&
                      !M.flag(Tn + ".noResidual");
   diffpdl::Scope overlap(chain);
+  // W @ X^T fills one wave in the overlap window. Only half also
+  // benefits from a second wave, where the up projection is compute bound.
+  const bool ctHalf = chain || (!tok && !shardedQ && !ADA_RAW && NS == 5 && C == 768 &&
+                               grows > 13 * 192 && grows <= 14 * 192 && tri90::smCount() == 114);
   if (shardedQ && (NS > 10 || !std::is_same_v<T, half>)) { fprintf(stderr, "a sharded pair's token attention: the f16 path, ten samples at most\n"); lfExit(1); }
   mg::Shared* oS = shardedQ && !tok ? &mg::shared("sh.dt.o", (std::is_same_v<T, half> ? padRows16((size_t)n * 10) : (size_t)n * 10) * Wd * sizeof(T)) : nullptr;
   T* o = oS ? (T*)oS->local : scratch<T>("dt.o", prows * Wd);
@@ -1784,8 +1788,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
         ADALN_E8 = 0.f;
         if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
-          auto wUp = upsw90::packUpW8(Wh(w1), C, I);
-          upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale);
+          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, chain);
+          if (chain) upsw90::runCt(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, 1.f / (16.f * wUp.second), downScale);
+          else upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale);
           upSw90Done = true;
         } else if (up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I) && !(getenv("AF3_UPSW3") && !atoi(getenv("AF3_UPSW3")))) {
           auto wUp = upsw90::packUpW8(Wh(w1), C, I, 3);
@@ -1825,8 +1830,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
                    !(fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")))) &&
                    upsw90::useF16((int)grows, C, I)) {
-          const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2);
-          if (up) upsw90::runF16_3(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
+          const bool ct = !up && !bfork && ctHalf;
+          const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2, ct);
+          if (ct) upsw90::runCt(at(tn, C), wUp, at(gated, I), (int)grows);
+          else if (up) upsw90::runF16_3(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
           else    upsw90::runF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
           upSwF16Done = true;
         }

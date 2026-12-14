@@ -3,7 +3,7 @@
 // Shared by ESMFold2 (ef2/src/diffusion.cuh) and AlphaFold 3 family (af3/src/diffusion.cuh).
 // Replaces cuBLASLt fp8GemmTN(x8, W_up -> f16[T, 2*Hd]) + swigluRowsH8K(f16 -> e4m3[T, Hd]),
 // eliminating the [T, 2*Hd] f16 intermediate and keeping silu(gate)*val in FP32 before quantizing to e4m3.
-// Single BN=64-interleaved weight layout ([tile][32 gate, 32 val][K] e4m3) serves both BN=64 (T<=448) and BN=128 (T>448).
+// Default BN=64-interleaved weight layout ([tile][32 gate, 32 val][K] e4m3) serves both BN=64 (T<=448) and BN=128 (T>448).
 #pragma once
 
 namespace upsw90 {
@@ -660,26 +660,28 @@ upSwigluF16Pers1K(const __grid_constant__ PParams p) {
 }
 
 // Transpose [K][parts*Hd] half -> [parts*Hd][K] half interleaved in 32*parts-row tiles (exact, zero quantization)
-__global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, int parts = 2) {
+__global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, int parts = 2, bool ct = false) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)parts * Hd * K;
   if (e >= tot) return;
   const int row = (int)(e / (size_t)K);
   const int k   = (int)(e - (size_t)row * K);
-  const int t = row / (32 * parts), sub = row - t * (32 * parts);
-  const int col = (sub >> 5) * Hd + t * 32 + (sub & 31);
+  const int group = ct ? 8 : 32;
+  const int t = row / (group * parts), sub = row - t * (group * parts);
+  const int col = (sub / group) * Hd + t * group + sub % group;
   dst[e] = w[(size_t)k * (parts * Hd) + col];
 }
 
 // Transpose + quantize [K][2*Hd] half -> [2*Hd][K] e4m3 interleaved in 64-row blocks ([32 gate, 32 val])
-__global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, int parts = 2) {
+__global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, int parts = 2, bool ct = false) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)parts * Hd * K;
   if (e >= tot) return;
   const int row = (int)(e / (size_t)K);
   const int k   = (int)(e - (size_t)row * K);
-  const int t = row / (32 * parts), sub = row - t * (32 * parts);
-  const int col = (sub >> 5) * Hd + t * 32 + (sub & 31);       // (parts 2: [32 swish, 32 gate] a tile; 3: and 32 up-gate)
+  const int group = ct ? 8 : 32;
+  const int t = row / (group * parts), sub = row - t * (group * parts);
+  const int col = (sub / group) * Hd + t * group + sub % group;
   const __nv_fp8_e4m3 v(__half2float(w[(size_t)k * (parts * Hd) + col]) * sc);
   dst[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
@@ -689,17 +691,17 @@ inline bool use(int T, int K, int Hd) {
   return on && T >= 64 && K >= 128 && (K & 127) == 0 && Hd >= 64 && (Hd & 63) == 0;
 }
 
-inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2) {
+inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2, bool ct = false) {
   static LF_TLS std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
-  auto& w8 = cache[std::make_pair(w, parts)];
+  auto& w8 = cache[std::make_pair(w, ct ? -parts : parts)];
   if (!w8.first) {
     const size_t tot = (size_t)parts * Hd * K;
     const float mx = tri90::absMaxH(w, tot);
     w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
     w8.first = wpool<uint8_t>(tot);
-    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, w8.first, w8.second, K, Hd, parts);
+    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, w8.first, w8.second, K, Hd, parts, ct);
   }
   return w8;
 }
@@ -786,15 +788,15 @@ inline bool useF16(int T, int K, int Hd) {
   static const bool on = hopperKernels() && !(getenv("LF_UPSW90_F16") && !atoi(getenv("LF_UPSW90_F16")));
   return on && T >= 64 && K >= 64 && (K & 63) == 0 && Hd >= 64 && (Hd & 63) == 0;
 }
-inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2) {
+inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2, bool ct = false) {
   static LF_TLS std::map<std::pair<const half*, int>, half*> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
-  auto& dst = cache[std::make_pair(w, parts)];
+  auto& dst = cache[std::make_pair(w, ct ? -parts : parts)];
   if (!dst) {
     const size_t tot = (size_t)parts * Hd * K;
     dst = wpool<half>(tot);
-    packUpW16K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, parts);
+    packUpW16K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, parts, ct);
   }
   return dst;
 }
@@ -839,5 +841,138 @@ inline void runF16(const half* x, const half* w, half* out, int T, int K, int Hd
 inline void runF16_3(const half* x, const half* w, half* out, int T, int K, int Hd) {
   launchPersF16<192, 3>(x, w, out, T, K, Hd);
 }
+
+#ifdef LF_AF3_DIFF_PDL
+// Compute W @ X^T. Interleaving eight gate rows with eight value rows puts
+// both operands of each SwiGLU in the same lane. Three warpgroups share X.
+// A 192-row tile gives 16 x 7 CTAs per wave on the 114-SM H100.
+struct CtParams {
+  CUtensorMap tmW, tmX, tmO;
+  float scIn, scOut;
+};
+
+template<bool E8>
+__global__ void __launch_bounds__(384, 1)
+upSwigluCtK(const __grid_constant__ CtParams p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BM = 192, BK = E8 ? 128 : 64, ST = 4;
+  constexpr int bytes = BM * 128, chunks = 768 / BK;
+  extern __shared__ __align__(1024) uint8_t tiles[];
+  auto weights = tiles;
+  auto inputs = tiles + ST * bytes;
+  auto bars = reinterpret_cast<uint64_t*>(inputs + ST * bytes);
+  const int tid = threadIdx.x, wg = tid >> 7, warp = (tid >> 5) & 3, lane = tid & 31;
+  const int n0 = blockIdx.x * BM, m0 = blockIdx.y * BM;
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) mbar_init(bars + s, 1);
+    fence_barrier_init();
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      mbar_expect(bars + s, 2 * bytes);
+      tma_load_2d(weights + s * bytes, &p.tmW, bars + s, s * BK, n0);
+    }
+  }
+  diffpdl::depend();
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) tma_load_2d(inputs + s * bytes, &p.tmX, bars + s, s * BK, m0);
+  }
+  __syncthreads();
+  float acc[96];
+#pragma unroll
+  for (int ch = 0; ch < chunks; ++ch) {
+    const int s = ch % ST;
+    mbar_wait(bars + s, (ch / ST) & 1);
+    wgmma_fence();
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      auto w = desc_sw128(smem_u32(weights + s * bytes + wg * 8192 + k * 32));
+      auto x = desc_sw128(smem_u32(inputs + s * bytes + k * 32));
+      if constexpr (E8) {
+        if (ch || k) wgmma_ss_n192k32_e4m3<1>(acc, w, x);
+        else wgmma_ss_n192k32_e4m3<0>(acc, w, x);
+      } else {
+        if (ch || k) wgmma_ss_n192k16_f16<1>(acc, w, x);
+        else wgmma_ss_n192k16_f16<0>(acc, w, x);
+      }
+    }
+    wgmma_commit();
+    const int next = ch - 1 + ST;
+    if (ch && next < chunks) {
+      wgmma_wait1();
+      __syncthreads();
+      if (tid == 0) {
+        const int r = next % ST;
+        mbar_expect(bars + r, 2 * bytes);
+        tma_load_2d(weights + r * bytes, &p.tmW, bars + r, next * BK, n0);
+        tma_load_2d(inputs + r * bytes, &p.tmX, bars + r, next * BK, m0);
+      }
+    }
+  }
+  wgmma_wait0();
+  __syncthreads();
+  auto out = tiles + wg * BM * (E8 ? 32 : 64);
+  if constexpr (E8) {
+    const float si = p.scIn, so = p.scOut * si;
+    const int q = lane & 3, col = (warp * 8 + (lane >> 2)) ^ ((q & 2) << 3);
+#pragma unroll
+    for (int c = 0; c < BM / 8; ++c) {
+      auto a = acc + 4 * c;
+      const uint16_t pair = pack_e4m3x2(silu_(a[0] * si) * a[2] * so, silu_(a[1] * si) * a[3] * so);
+      out[(8 * c + 2 * q) * 32 + col] = (uint8_t)pair;
+      out[(8 * c + 2 * q + 1) * 32 + col] = (uint8_t)(pair >> 8);
+    }
+  } else {
+#pragma unroll
+    for (int c = 0; c < BM / 16; ++c) {
+      auto a = acc + 8 * c;
+      uint32_t lo = pack_f16x2(silu_(a[0]) * a[2], silu_(a[1]) * a[3]);
+      uint32_t hi = pack_f16x2(silu_(a[4]) * a[6], silu_(a[5]) * a[7]);
+      int row = 16 * c + (lane & 15);
+      uint32_t addr = smem_u32(out + row * 64 + (warp ^ ((row >> 1) & 3)) * 16);
+      asm volatile("stmatrix.sync.aligned.m8n8.x2.trans.shared.b16 [%0], {%1,%2};\n"
+                   :: "r"(addr), "r"(lo), "r"(hi) : "memory");
+    }
+  }
+  fence_proxy_async();
+  named_bar_sync(1 + wg, 128);
+  if (warp == 0 && lane == 0) {
+    tma_store_2d(&p.tmO, out, n0 / 2 + wg * 32, m0);
+    tma_commit();
+    tma_wait_all();
+  }
+#endif
+}
+
+template<class T>
+inline void runCt(const T* x, const T* w, T* out, int rows, float si = 1.f, float so = 1.f) {
+  constexpr bool E8 = sizeof(T) == 1;
+  constexpr int smem = 4 * 2 * 192 * 128 + 256;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(upSwigluCtK<E8>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    ready = true;
+  }
+  CtParams p{};
+  p.scIn = si;
+  p.scOut = so;
+  if constexpr (E8) {
+    makeMap2D128(&p.tmW, w, 3072, 768, 192, 128);
+    makeMap2D128(&p.tmX, x, rows, 768, 192, 128);
+  } else {
+    makeMap2D128F16(&p.tmW, w, 3072, 768, 192, 64);
+    makeMap2D128F16(&p.tmX, x, rows, 768, 192, 64);
+  }
+  cuuint64_t dims[2] = {1536, (cuuint64_t)rows}, strides[1] = {1536 * sizeof(T)};
+  cuuint32_t box[2] = {32, 192}, elem[2] = {1, 1};
+  CUresult r = tc5a::encoder()(&p.tmO, E8 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
+      2, out, dims, strides, box, elem, CU_TENSOR_MAP_INTERLEAVE_NONE,
+      E8 ? CU_TENSOR_MAP_SWIZZLE_32B : CU_TENSOR_MAP_SWIZZLE_64B,
+      CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (r != CUDA_SUCCESS) { fprintf(stderr, "upsw90: output map error %d\n", (int)r); lfExit(1); }
+  diffpdl::launch(diffpdl::Up, upSwigluCtK<E8>, dim3(16, (rows + 191) / 192), 384, smem, p);
+}
+#endif
 
 } // namespace upsw90

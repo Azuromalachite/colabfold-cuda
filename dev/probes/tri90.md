@@ -385,6 +385,17 @@ It omits token attention and replays one CUDA graph per 24 blocks. The timing
 includes any gaps from host submission. Each process discards four
 warmups and reports the median and range of nine batches of 960 chains.
 
+To compare SwiGLU layouts in ABBA order, run the following commands.
+Both layouts pack the same raw weights before timing. The probe fixes
+the down projection to the 261-token variant even when varying length,
+so use this to isolate a layout change within the chain. Check the full
+forward separately for production dispatch and padding.
+
+```bash
+CHAIN_COMPARE=1 CHAIN_N=261 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 7
+CHAIN_COMPARE=1 CHAIN_N=522 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 0
+```
+
 Each argument selects the consumers that can launch early. Add 1 for
 normalization, 2 for SwiGLU and 4 for projection. The runner brackets
 the list with ordinary launches (0) in each precision. It checks all

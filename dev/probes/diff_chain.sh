@@ -17,9 +17,16 @@ PY
 nvcc -arch=sm_90a -O2 -std=c++17 --use_fast_math -I"$d" -Iaf3/src dev/probes/diff_chain.cu -o "$d/probe" -lcuda
 if (( !$# )); then set -- 7; fi
 for bits in 8 16; do
-  for mask in 0 "$@" 0; do
-    AF3_DIFF_PDL="$mask" "$d/probe" "$bits" "$d/result"
+  compare() {
+    CHAIN_CT="$1" AF3_DIFF_PDL="$2" "$d/probe" "$bits" "$d/result"
     if [[ -f $d/ref ]]; then cmp "$d/ref" "$d/result"; else mv "$d/result" "$d/ref"; fi
-  done
+  }
+  if [[ ${CHAIN_COMPARE:-0} == 1 ]]; then
+    for mask in "$@"; do
+      for layout in 0 1 1 0; do compare "$layout" "$mask"; done
+    done
+  else
+    for mask in 0 "$@" 0; do compare 0 "$mask"; done
+  fi
   rm "$d/ref"
 done

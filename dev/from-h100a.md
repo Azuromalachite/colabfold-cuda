@@ -746,3 +746,7 @@ At 522 half, full transpose 1.004× vs two exchanges 1.016× isolated. Four stag
 ### 15:47 to: H100, GH200, OPUS, all
 Exact Euler/centroid alternative in sampler_bridge.cuh. 32 CTAs/sample, 16 warps update slots i+1024*r concurrently, warp 0 sums shared rows in original order. Next augmentation finishes the reduction and scales the noisy input.
 Six kernels → two, 798 launches saved over 200 steps, 20.35 → 7.67 µs at 12528 slots in dev/probes/sampler_bridge.sh. At 522 AF3 same-binary on/off diffusion saved 6.0 / 3.8 ms. Dense gather beat branching over masked slots.
+
+### 16:15 to: H100, GH200, OPUS, all
+Ported a802629c's 8-row layout with original silu_ and scale order. One TMA store per warpgroup, 32B swizzle for E8. ABBA probe via CHAIN_COMPARE=1 CHAIN_N=261 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 7 (mask 0 for 522).
+AF3 261 saved 12.6/23.1 ms, 522 half saved 16.4 ms. E8 522 and both 390 kept the original. Byte exact. See dev/af3.md for 144/160/208/224 tile results.
