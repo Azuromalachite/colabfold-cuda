@@ -85,7 +85,7 @@ __global__ void packAtomFfnWAttUp3K(const half* __restrict__ wao, const half* __
   }
 }
 
-template <bool PRE_NORMED>
+template <bool PRE_NORMED, bool GROUP = false>
 __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ QkvLnParams p) {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -106,7 +106,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
       tma3(st + 16384u, &p.tm_w, full + s, 64, 0, s);
     }
   }
-  const int a0 = (int)blockIdx.x * 64;
+  const int a0 = (int)(GROUP ? blockIdx.x * gridDim.y + blockIdx.y : blockIdx.x) * 64;
   {
     const uint32_t slab = (uint32_t)(lane >> 4), col8 = (uint32_t)(lane & 15);
     const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
@@ -135,7 +135,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
         const int row = a0 + warp * 4 + r;
-        pr4[r] = (row < p.q1) ? row : (row % p.q1);
+        pr4[r] = GROUP ? (int)blockIdx.y * 64 + (row - a0) : (row < p.q1 ? row : row % p.q1);
         v[r] = (row < p.A) ? reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
       }
       if (p.prevY) {
@@ -269,7 +269,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
 }
 
 // (UP: Boltz-2's conditioned transition; HAS_TR2: fuse Transition2 [128->128] into slice 0 of tm_up)
-template <bool UP, bool HAS_TR2>
+template <bool UP, bool HAS_TR2, bool GROUP = false>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ LnParams p) {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -317,7 +317,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
   }
   asm volatile("setmaxnreg.inc.sync.aligned.u32 240;\n" ::: "memory");
   const int wg = wg_all - 1, cwarp = warp - 4;
-  const int a0 = (int)blockIdx.x * 64;
+  const int a0 = (int)(GROUP ? blockIdx.x * gridDim.y + blockIdx.y : blockIdx.x) * 64;
   const uint32_t sX_u = su(sX);
   const uint32_t slab = (uint32_t)(lane >> 4), col8 = (uint32_t)(lane & 15);
   const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
@@ -359,7 +359,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
     for (int r = 0; r < 8; ++r) {
       const int row = a0 + cwarp * 8 + r;
       if (row < p.A) {
-        const int pr = (row < p.q1) ? row : (row % p.q1);
+        const int pr = GROUP ? (int)blockIdx.y * 64 + (row - a0) : (row < p.q1 ? row : row % p.q1);
         xr8[r] = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
         g8[r]  = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
         sc8[r] = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
@@ -414,7 +414,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
     for (int r = 0; r < 8; ++r) {
       const int row = a0 + cwarp * 8 + r;
       if (row < p.A) {
-        const int pr = (row < p.q1) ? row : (row % p.q1);
+        const int pr = GROUP ? (int)blockIdx.y * 64 + (row - a0) : (row < p.q1 ? row : row % p.q1);
         xr8[r] = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
         y8[r] = __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane);
         g8[r] = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
@@ -555,7 +555,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
         reinterpret_cast<uint2*>(p.out + (size_t)row * 128)[lane] =
             make_uint2(*reinterpret_cast<const unsigned*>(&q0), *reinterpret_cast<const unsigned*>(&q1));
       } else {
-        const int pr = (row < p.q1) ? row : (row % p.q1);
+        const int pr = GROUP ? (int)blockIdx.y * 64 + (row - a0) : (row < p.q1 ? row : row % p.q1);
         float4 xv = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
         const float4 tgv = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
         xv.x += (o0.x + o1.x) * tgv.x; xv.y += (o0.y + o1.y) * tgv.y;
@@ -574,6 +574,12 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
 }
 
 #include "atomffn90t.cuh"
+
+// Adjacent CTAs share one conditioning tile across five samples. Keep
+// each tile inside a sample so its conditioning row follows from grid y.
+inline bool groupAtomTiles(int A, int q1, int mode) {
+  return mode == 1 && A >= 18560 && A <= 57600 && q1 % 64 == 0 && A == 5 * q1 && atomSms() == 114;
+}
 
 inline bool useQkvLn(int C, int Wd, size_t A) {
   static const bool on = hopperKernels() && !(getenv("AF3_AQKV90") && !atoi(getenv("AF3_AQKV90")));
@@ -596,6 +602,7 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   static bool attr = false;
   if (!attr) {
     CK(cudaFuncSetAttribute(atomQkv90LnK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
+    CK(cudaFuncSetAttribute(atomQkv90LnK<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
     CK(cudaFuncSetAttribute(atomQkv90LnK<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
     attr = true;
   }
@@ -608,6 +615,10 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   const int tile = atomTile(A, tOn);
   if (tile == 80) return launchQkvT<80>(p, preNormed);
   if (tile == 96) return launchQkvT<96>(p, preNormed);
+  if (!preNormed && groupAtomTiles(A, q1, tOn)) {
+    atomQkv90LnK<false, true><<<dim3(5, q1 / 64), 512, Q4LN_SMEM, STREAM>>>(p);
+    return;
+  }
   if (preNormed) atomQkv90LnK<true><<<(unsigned)((A + 63) / 64), 512, Q4LN_SMEM, STREAM>>>(p);
   else           atomQkv90LnK<false><<<(unsigned)((A + 63) / 64), 512, Q4LN_SMEM, STREAM>>>(p);
 }
@@ -661,6 +672,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   if (!attr) {
     CK(cudaFuncSetAttribute(atomFfn90LnK<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_0));
     CK(cudaFuncSetAttribute(atomFfn90LnK<false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
+    CK(cudaFuncSetAttribute(atomFfn90LnK<false, true, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
     CK(cudaFuncSetAttribute(atomFfn90LnK<true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_0));
     CK(cudaFuncSetAttribute(atomFfn90LnK<true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_1));
     attr = true;
@@ -676,6 +688,10 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   const int tile = up ? 0 : atomTile(A, tOn);
   if (tile == 80) return launchFfnT<80>(p, hasTr2);
   if (tile == 96) return launchFfnT<96>(p, hasTr2);
+  if (!up && hasTr2 && groupAtomTiles(A, q1, tOn)) {
+    atomFfn90LnK<false, true, true><<<dim3(5, q1 / 64), 384, SM0_1, STREAM>>>(p);
+    return;
+  }
   const unsigned grid = (unsigned)((A + 63) / 64);
   if (up) {
     if (hasTr2) atomFfn90LnK<true, true><<<grid, 384, SM1_1, STREAM>>>(p);

@@ -8443,3 +8443,56 @@ residual and output bytes matched for all 150 comparisons across
 the six kernel paths. The original 10560-row probe also passed.
 These are standalone half kernels shared by both precision modes.
 Keep production dispatch unchanged pending a warm forward test.
+
+### H100 PCIe, grouped atom QKV and FFN in the five-sample forward
+
+Enable the two-dimensional grid from the previous probe on 114 SMs
+for whole 64-row tiles, 18560–57600 total rows across five samples.
+The x coordinate selects the sample and y selects the tile in the
+conditioning arrays. Tensors remain sample-major. Each block still
+computes its own residual, projections, normalization and transition.
+The first QKV in each stack has no conditioning to share. Leave that
+path, the FFN without attention projection and the UP variant alone.
+AF3_AQKVT=0 and AF3_AFFNT=0 retain the original 64-row schedule.
+
+The probe now instantiates the same grouped kernels as the release.
+At the two endpoints, rotating six sets gave residual QKV 1.077× and
+1.327×, projected FFN 1.030× and 1.107×, deferred FFN 1.076× and
+1.084×. All 48 schedule comparisons matched. Automatic dispatch
+at 10560, 18240, 18560, 18720, 21120, 57600 and 57920 plus the
+112-column split control at 12480 passed another 44 comparisons.
+
+At 522 tokens, 800 residual QKV calls took 33.85 → 31.42 ms
+default and 34.85 → 32.46 ms half. The 1200 projected FFN calls
+took 64.54 → 62.76 ms and 65.40 → 63.32 ms respectively.
+OpenBind-0 at 522 in two ABBA blocks took 2669.90 → 2665.35 ms
+default and 3046.40 → 3041.40 ms half.
+
+**Warm forward.** One cropped or repeated 5CAJ-A complex with MSAs,
+11 passes and five samples of 200 steps. Median ms after warmup,
+three ABBA blocks per length and mode except one at 1305. Old is
+c412e482. Both speedup columns use 28175e1d default.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 917.50 → 918.80 | 1.492× | 1051.10 → 1052.55 | 1.303× |
+| 390 | 2588.4 | 1659.60 → 1660.20 | 1.559× | 1891.30 → 1894.25 | 1.366× |
+| 522 | 4217.0 | 2666.30 → 2658.60 | 1.586× | 3043.75 → 3037.05 | 1.389× |
+| 600 | 5464.4 | 3434.10 → 3432.70 | 1.592× | 3933.45 → 3933.45 | 1.389× |
+| 783 | 9491.3 | 5894.95 → 5887.50 | 1.612× | 6739.40 → 6726.90 | 1.411× |
+| 1044 | 17593.3 | 11680.75 → 11663.30 | 1.508× | 12887.10 → 12874.40 | 1.367× |
+| 1305 | 28802.1 | 18809.65 → 18770.75 | 1.534× | 20625.35 → 20602.65 | 1.398× |
+
+All ten ABBA blocks in each mode at 522, 783, 1044 and 1305
+improved in both diffusion and total time. At those four lengths
+the geometric mean incremental ratios were 1.00892× and 1.00705×
+for diffusion, 1.00193× and 1.00154× for the full forward. At
+261 and 390 the original transposed kernels remained active and
+both controls slowed by 0.6–2.95 ms. At 600 the 151 subsets
+give a partial tile per sample and keep the original schedule.
+Across all seven lengths the incremental ratios were 1.00091×
+and 1.00046×, or 1.55438× and 1.37424× against baseline.
+
+All 3382 AF3 file comparisons matched. Seven --no-fp8 traces
+resolved all 414280 launches and found no narrow instructions.
+The C++ pin and AF3, EF2 and AF2 gates passed.

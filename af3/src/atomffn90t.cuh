@@ -435,16 +435,21 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
 }
 #undef AFT_DEVI
 
-// An automatic choice is restricted to the two measured bands on PCIe.
-// Override either projection with 0 (original), 80 or 96 for benchmarking.
-inline int atomTile(int A, int mode) {
-  if (mode != 1) return mode == 80 || mode == 96 ? mode : 0;
+inline int atomSms() {
   static const int sms = [] {
     int d, n;
     CK(cudaGetDevice(&d));
     CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d));
     return n;
   }();
+  return sms;
+}
+
+// An automatic choice is restricted to the two measured bands on PCIe.
+// Override either projection with 0 (original), 80 or 96 for benchmarking.
+inline int atomTile(int A, int mode) {
+  if (mode != 1) return mode == 80 || mode == 96 ? mode : 0;
+  const int sms = atomSms();
   if (sms != 114) return 0;
   if (A > 64 * sms && A <= 96 * sms) return A <= 80 * sms ? 80 : 96;
   // At the first partial third wave the 64-row kernel still ties or wins.
