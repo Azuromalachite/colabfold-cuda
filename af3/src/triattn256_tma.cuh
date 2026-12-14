@@ -1066,8 +1066,18 @@ inline void runT(const PairT* pair_in, PairT* pair_out, const float* ln_s, const
   uint8_t* K_buf = scratch<uint8_t>("ta256.k8", (size_t)n * 8 * n_pad * 32);
   uint8_t* V_buf = scratch<uint8_t>("ta256.v8", (size_t)n * 8 * n_pad * 32);
 
-  kvBias256E4m3K<PairT><<<(unsigned)((pairs + 127) / 128), 256, 98304, STREAM>>>(
-      pair_in, ln_s, ln_o, wk, pk.wv_t, pk.wb_t, K_buf, V_buf, B_buf, n, n_pad, stride, tr, tr && swapBias);
+  const bool skipKvBias = !tr &&
+      pairfuse256::FUSE_KVBIAS.done &&
+      pairfuse256::FUSE_KVBIAS.K_out == K_buf &&
+      pairfuse256::FUSE_KVBIAS.V_out == V_buf &&
+      pairfuse256::FUSE_KVBIAS.B_out == B_buf &&
+      pairfuse256::FUSE_KVBIAS.n == n;
+  if (skipKvBias) {
+    pairfuse256::FUSE_KVBIAS = {};
+  } else {
+    kvBias256E4m3K<PairT><<<(unsigned)((pairs + 127) / 128), 256, 98304, STREAM>>>(
+        pair_in, ln_s, ln_o, wk, pk.wv_t, pk.wb_t, K_buf, V_buf, B_buf, n, n_pad, stride, tr, tr && swapBias);
+  }
 
   TmaParams tp;
   const std::array<uint64_t, 3> kv_dims = { 32, (uint64_t)n, (uint64_t)(n * 8) };

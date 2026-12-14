@@ -817,6 +817,7 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #include "tin90.cuh"       // (Hopper: the triangle input kernel on wgmma)
 #include "trimul_tma_kv8.cuh"  // (sm_90+: TMA 8-bit e4m3fn a/b -> 16-bit MMA batched contraction for --no-fp8)
 #include "pair_fuse120.cuh"    // (sm_120+: cross-op pair fusions: triOut+triIn, triOut+kvBias)
+#include "pair_fuse256.cuh"    // (sm_120+: cross-op pair fusions at C=256: triOut+triIn, triOut+kvBias)
 // ...and, for the family's 256-channel models (Protenix-2, Chai-1, IntelliFold-2, OpenDDE, Mol-1), ESMFold2's: its trunk is this
 // pairformer at 256 channels, the weights under the same names. Its headers find their weights through these, and its pool
 // (ESMFold2's own build has both already - ef2/src/ops.cuh, included ahead of this file there - and never takes this file's branch)
@@ -1319,10 +1320,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         RectMap rm; rm.T = !outgoing;
         wideWidth(C, [&](auto width) {
           constexpr int CC = decltype(width)::value, WO = 4;
-          const bool skipTin8 = !outgoing && CC == 128 && pairfuse120::FUSE_TIN.done && pairfuse120::FUSE_TIN.fp8 &&
+          const bool skipTin8_128 = !outgoing && CC == 128 && pairfuse120::FUSE_TIN.done && pairfuse120::FUSE_TIN.fp8 &&
             pairfuse120::FUSE_TIN.a8 == a8 && pairfuse120::FUSE_TIN.b8 == b8 && pairfuse120::FUSE_TIN.t2 == (void*)t2 &&
             pairfuse120::FUSE_TIN.n == n && pairfuse120::FUSE_TIN.np == np8;
-          if (skipTin8) pairfuse120::FUSE_TIN = {};
+          const bool skipTin8_256 = !outgoing && CC == 256 && pairfuse256::FUSE_TIN.done && pairfuse256::FUSE_TIN.fp8 &&
+            pairfuse256::FUSE_TIN.a8 == a8 && pairfuse256::FUSE_TIN.b8 == b8 && pairfuse256::FUSE_TIN.t2 == (void*)t2 &&
+            pairfuse256::FUSE_TIN.n == n && pairfuse256::FUSE_TIN.np == np8;
+          const bool skipTin8 = skipTin8_128 || skipTin8_256;
+          if (skipTin8_128) pairfuse120::FUSE_TIN = {};
+          if (skipTin8_256) pairfuse256::FUSE_TIN = {};
           // (a B200: pair_tc5.cuh's triInTc where it takes this form)
           const bool tcIn = !skipTin8 && CC == 128 &&
             ptc::triInTcRun(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
@@ -1333,16 +1339,16 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           // triangleOutK 81 -> 66 ms at 522 residues on the same card)
           // (in t2's own buffer, which is twice the bytes an e4m3 gate wants: no second allocation, and the next call's
           // f16 path finds it at its own size)
-          const bool t28 = skipTin8 || (!tcIn && CC == 128 && f8a::triIn8Applies(C));
+          const bool t28 = skipTin8_128 || (!tcIn && CC == 128 && f8a::triIn8Applies(C));
           __nv_fp8_e4m3* t2q = t28 ? reinterpret_cast<__nv_fp8_e4m3*>(t2) : nullptr;
-          const bool in8 = skipTin8 || (t28 &&
+          const bool in8 = skipTin8_128 || (t28 &&
             f8a::triIn8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pair, mask,
                         (__nv_fp8_e4m3*)a8, (__nv_fp8_e4m3*)b8, t2q, true, n, np8, cs8, rm, C));
           // (a Hopper card: tin90.cuh - the planes e4m3, the gate f16)
-          const bool in90 = !tcIn && !in8 && CC == 128 &&
+          const bool in90 = !skipTin8 && !tcIn && !in8 && CC == 128 &&
             tin90::run(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                        Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, !outgoing);
-          if (!tcIn && !in8 && !in90 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+          if (!skipTin8 && !tcIn && !in8 && !in90 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             wideWarps<CC>(C, [&](auto warps) {
@@ -1359,10 +1365,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool fuseTin8 = outgoing && CC == 128 && in8 && into(pair) == pair &&
             pairfuse120::FUSE_TIN.want && pairfuse120::FUSE_TIN.fp8 &&
             pairfuse120::FUSE_TIN.n == n && pairfuse120::FUSE_TIN.np == np8;
-          if (outgoing && !fuseTin8) triContractTN(np8, cs8, C, alpha, a8, b8, pb, f8);
+          const bool fuseTin8_256 = outgoing && CC == 256 && into(pair) == pair &&
+            pairfuse256::FUSE_TIN.want && pairfuse256::FUSE_TIN.fp8 &&
+            pairfuse256::FUSE_TIN.n == n && pairfuse256::FUSE_TIN.np == np8;
+          if (outgoing && !fuseTin8 && !fuseTin8_256) triContractTN(np8, cs8, C, alpha, a8, b8, pb, f8);
           else triContractTN(np8, cs8, C, alpha, b8, a8, pb, f8);
           const bool fuseKvB = !outgoing && CC == 128 && in8 && into(pair) == pair &&
             pairfuse120::FUSE_KVBIAS.want && pairfuse120::FUSE_KVBIAS.n == n;
+          const bool fuseKvB_256 = !outgoing && CC == 256 && into(pair) == pair &&
+            pairfuse256::FUSE_KVBIAS.want && pairfuse256::FUSE_KVBIAS.n == n;
           if (fuseTin8) {
             pairfuse120::launchTriOutTriIn8(
                 PAIR16, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"),
@@ -1372,6 +1383,21 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             pairfuse120::FUSE_TIN.b8 = b8;
             pairfuse120::FUSE_TIN.t2 = (void*)t2;
             pairfuse120::FUSE_TIN.done = true;
+          } else if (fuseTin8_256) {
+            if (pairfuse256::FUSE_TIN.Wt8)
+              pairfuse256::launchTriOutTriIn256_8<half, half>(
+                  PAIR16, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"),
+                  t2, t2, pair, pairfuse256::FUSE_TIN.mask, pairfuse256::FUSE_TIN.lnScale, pairfuse256::FUSE_TIN.lnOffset,
+                  pairfuse256::FUSE_TIN.Wt8, pairfuse256::FUSE_TIN.alpha8, a8, b8, n, np8, cs8);
+            else
+              pairfuse256::launchTriOutTriIn256_16(
+                  PAIR16, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"),
+                  t2, pair, pairfuse256::FUSE_TIN.mask, pairfuse256::FUSE_TIN.lnScale, pairfuse256::FUSE_TIN.lnOffset,
+                  pairfuse256::FUSE_TIN.Wt16, a8, b8, n, np8, cs8);
+            pairfuse256::FUSE_TIN.a8 = a8;
+            pairfuse256::FUSE_TIN.b8 = b8;
+            pairfuse256::FUSE_TIN.t2 = (void*)t2;
+            pairfuse256::FUSE_TIN.done = true;
           } else if (fuseKvB) {
             pairfuse120::launchTriOutKvBias<__nv_fp8_e4m3>(
                 PAIR16, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"),
@@ -1380,6 +1406,14 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                 pairfuse120::FUSE_KVBIAS.K_out, pairfuse120::FUSE_KVBIAS.V_out, pairfuse120::FUSE_KVBIAS.B_out,
                 n, np8, cs8, pairfuse120::FUSE_KVBIAS.n_pad, pairfuse120::FUSE_KVBIAS.stride);
             pairfuse120::FUSE_KVBIAS.done = true;
+          } else if (fuseKvB_256) {
+            pairfuse256::launchTriOutKvBias256<half>(
+                PAIR16, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"),
+                t2, pair, pairfuse256::FUSE_KVBIAS.ln_s, pairfuse256::FUSE_KVBIAS.ln_o,
+                pairfuse256::FUSE_KVBIAS.wk, pairfuse256::FUSE_KVBIAS.wv_t, pairfuse256::FUSE_KVBIAS.wb_t,
+                pairfuse256::FUSE_KVBIAS.K_out, pairfuse256::FUSE_KVBIAS.V_out, pairfuse256::FUSE_KVBIAS.B_out,
+                n, np8, cs8, pairfuse256::FUSE_KVBIAS.n_pad, pairfuse256::FUSE_KVBIAS.stride);
+            pairfuse256::FUSE_KVBIAS.done = true;
           } else if (in8) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                                         Wh(pre + ".outputProjection"), t2q, into(pair), n, np8);
           else triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
@@ -1424,10 +1458,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         RectMap rm; rm.T = !outgoing;
         wideWidth(C, [&](auto width) {
           constexpr int CC = decltype(width)::value, WO = 4;
-          const bool skipTin16 = !outgoing && CC == 128 && pairfuse120::FUSE_TIN.done && !pairfuse120::FUSE_TIN.fp8 &&
+          const bool skipTin16_128 = !outgoing && CC == 128 && pairfuse120::FUSE_TIN.done && !pairfuse120::FUSE_TIN.fp8 &&
             pairfuse120::FUSE_TIN.a8 == a8 && pairfuse120::FUSE_TIN.b8 == b8 && pairfuse120::FUSE_TIN.t2 == (void*)t2 &&
             pairfuse120::FUSE_TIN.n == n && pairfuse120::FUSE_TIN.np == np64;
-          if (skipTin16) pairfuse120::FUSE_TIN = {};
+          const bool skipTin16_256 = !outgoing && CC == 256 && pairfuse256::FUSE_TIN.done && !pairfuse256::FUSE_TIN.fp8 &&
+            pairfuse256::FUSE_TIN.a8 == a8 && pairfuse256::FUSE_TIN.b8 == b8 && pairfuse256::FUSE_TIN.t2 == (void*)t2 &&
+            pairfuse256::FUSE_TIN.n == n && pairfuse256::FUSE_TIN.np == np64;
+          const bool skipTin16 = skipTin16_128 || skipTin16_256;
+          if (skipTin16_128) pairfuse120::FUSE_TIN = {};
+          if (skipTin16_256) pairfuse256::FUSE_TIN = {};
           if (!skipTin16) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             wideWarps<CC>(C, [&](auto warps) {
@@ -1443,10 +1482,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool fuseTin16 = outgoing && CC == 128 && into(pair) == pair &&
             pairfuse120::FUSE_TIN.want && !pairfuse120::FUSE_TIN.fp8 &&
             pairfuse120::FUSE_TIN.n == n && pairfuse120::FUSE_TIN.np == np64;
-          if (outgoing && !fuseTin16) trimul_kv8::contract(np64, C, alpha, a8, b8, pb);
+          const bool fuseTin16_256 = outgoing && CC == 256 && into(pair) == pair &&
+            pairfuse256::FUSE_TIN.want && !pairfuse256::FUSE_TIN.fp8 &&
+            pairfuse256::FUSE_TIN.n == n && pairfuse256::FUSE_TIN.np == np64;
+          if (outgoing && !fuseTin16 && !fuseTin16_256) trimul_kv8::contract(np64, C, alpha, a8, b8, pb);
           else trimul_kv8::contract(np64, C, alpha, b8, a8, pb);
           const bool fuseKvB16 = !outgoing && CC == 128 && into(pair) == pair &&
             pairfuse120::FUSE_KVBIAS.want && pairfuse120::FUSE_KVBIAS.n == n;
+          const bool fuseKvB16_256 = !outgoing && CC == 256 && into(pair) == pair &&
+            pairfuse256::FUSE_KVBIAS.want && pairfuse256::FUSE_KVBIAS.n == n;
           if (fuseTin16) {
             pairfuse120::launchTriOutTriIn16(
                 PAIR16, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"),
@@ -1456,6 +1500,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             pairfuse120::FUSE_TIN.b8 = b8;
             pairfuse120::FUSE_TIN.t2 = (void*)t2;
             pairfuse120::FUSE_TIN.done = true;
+          } else if (fuseTin16_256) {
+            pairfuse256::launchTriOutTriIn256_16(
+                PAIR16, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"),
+                t2, pair, pairfuse256::FUSE_TIN.mask, pairfuse256::FUSE_TIN.lnScale, pairfuse256::FUSE_TIN.lnOffset,
+                pairfuse256::FUSE_TIN.Wt16, a8, b8, n, np64, cs64);
+            pairfuse256::FUSE_TIN.a8 = a8;
+            pairfuse256::FUSE_TIN.b8 = b8;
+            pairfuse256::FUSE_TIN.t2 = (void*)t2;
+            pairfuse256::FUSE_TIN.done = true;
           } else if (fuseKvB16) {
             pairfuse120::launchTriOutKvBias<half>(
                 PAIR16, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"),
@@ -1464,6 +1517,14 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                 pairfuse120::FUSE_KVBIAS.K_out, pairfuse120::FUSE_KVBIAS.V_out, pairfuse120::FUSE_KVBIAS.B_out,
                 n, np64, cs64, pairfuse120::FUSE_KVBIAS.n_pad, pairfuse120::FUSE_KVBIAS.stride);
             pairfuse120::FUSE_KVBIAS.done = true;
+          } else if (fuseKvB16_256) {
+            pairfuse256::launchTriOutKvBias256<half>(
+                PAIR16, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"),
+                t2, pair, pairfuse256::FUSE_KVBIAS.ln_s, pairfuse256::FUSE_KVBIAS.ln_o,
+                pairfuse256::FUSE_KVBIAS.wk, pairfuse256::FUSE_KVBIAS.wv_t, pairfuse256::FUSE_KVBIAS.wb_t,
+                pairfuse256::FUSE_KVBIAS.K_out, pairfuse256::FUSE_KVBIAS.V_out, pairfuse256::FUSE_KVBIAS.B_out,
+                n, np64, cs64, pairfuse256::FUSE_KVBIAS.n_pad, pairfuse256::FUSE_KVBIAS.stride);
+            pairfuse256::FUSE_KVBIAS.done = true;
           } else {
             triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                   Wh(pre + ".outputProjection"), t2, into(pair), n, np64);
@@ -2634,10 +2695,37 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         }
       }
     }
+    if (pairfuse256::targetAEnabled() && !hopperKernels() && ccOf() >= 90 && bf16Tensor() &&
+        C == 256 && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
+        !TIGHT_STACK && !shortPair(pairs, C) && n >= FUSED_WIDE_MIN_TOKENS && fitsSmem(pairfuse256::FUSE_SMEM)) {
+      const std::string outPre = pre + ".triangleMultiplicationOutgoing";
+      const std::string inPre = pre + ".triangleMultiplicationIncoming";
+      if (!isDeadTriangle(outPre) && !isDeadTriangle(inPre) &&
+          lenW(inPre + ".projection") == (size_t)2 * C * C) {
+        const half* wtIn = triInTiles(Wh(inPre + ".projection"), Wh(inPre + ".gate"), Wh(inPre + ".gatingLinear"), C, 16);
+        if (fp8Tensor()) {
+          if (pairfuse256::useFp8Tin()) {
+            const f8a::E4& w8 = f8a::triTiles8(inPre + ".triIn#8", wtIn, C);
+            pairfuse256::FUSE_TIN = { true, false, true, false, W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
+                                      MASK_ALL_ONES ? nullptr : mask, w8.wt, w8.inv / f8a::XN_SCALE, nullptr,
+                                      nullptr, nullptr, nullptr, n, trianglePlaneSize(n) };
+          } else {
+            pairfuse256::FUSE_TIN = { true, false, true, false, W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
+                                      MASK_ALL_ONES ? nullptr : mask, nullptr, 1.f, wtIn,
+                                      nullptr, nullptr, nullptr, n, trianglePlaneSize(n) };
+          }
+        } else if (trimul_kv8::use(n)) {
+          pairfuse256::FUSE_TIN = { true, false, false, false, W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
+                                    MASK_ALL_ONES ? nullptr : mask, nullptr, 1.f, wtIn,
+                                    nullptr, nullptr, nullptr, n, (n + 63) / 64 * 64 };
+        }
+      }
+    }
   }
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationOutgoing", true, divide); stage("tri.out");
   if (!tout90::FUSE_TIN16.done) tout90::FUSE_TIN16 = {};
   if (!pairfuse120::FUSE_TIN.done) pairfuse120::FUSE_TIN = {};
+  if (!pairfuse256::FUSE_TIN.done) pairfuse256::FUSE_TIN = {};
   if constexpr (std::is_same_v<T, half>) {
     static const int toutGinMode = getenv("AF3_TOUT_GIN") ? atoi(getenv("AF3_TOUT_GIN")) : 1;
     const size_t pairs = (size_t)n * n;
@@ -2704,12 +2792,37 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                                      K_buf, V_buf, B_buf, n, n_pad, stride };
       }
     }
+    if (pairfuse256::targetBEnabled() && !hopperKernels() && ccOf() >= 90 && bf16Tensor() &&
+        C == 256 && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
+        !TIGHT_STACK && !shortPair(pairs, C) && (MASK_ALL_ONES || !mask) && n >= FUSED_WIDE_MIN_TOKENS &&
+        fitsSmem(pairfuse256::FUSE_SMEM) && triattn256tma::use(n) &&
+        (!fp8Attn() || triattn256tma::useFp8()) && M.has(pre + ".pairAttention1.heads")) {
+      const int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
+      const std::string inPre = pre + ".triangleMultiplicationIncoming";
+      const std::string gPre  = pre + ".pairAttention1";
+      if (heads == 8 && D == 32 && !isDeadTriangle(inPre) && !isDeadGridAttention(gPre) &&
+          lenW(inPre + ".projection") == (size_t)2 * C * C) {
+        const auto& pk = triattn256tma::getPacked(
+            Wh(gPre + ".qProjection"), Wh(gPre + ".vProjection"),
+            Wh(gPre + ".pairBiasProjection"), Wh(gPre + ".outputProjection"));
+        const int n_pad = (n + 63) / 64 * 64;
+        const int stride = n_pad;
+        half*    B_buf = scratch<half>("ta256.b", (size_t)8 * n * stride);
+        uint8_t* K_buf = scratch<uint8_t>("ta256.k8", (size_t)n * 8 * n_pad * 32);
+        uint8_t* V_buf = scratch<uint8_t>("ta256.v8", (size_t)n * 8 * n_pad * 32);
+        pairfuse256::FUSE_KVBIAS = { true, false, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
+                                     Wh(gPre + ".kProjection"), pk.wv_t, pk.wb_t,
+                                     K_buf, V_buf, B_buf, n, n_pad, stride };
+      }
+    }
   }
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide); stage("tri.in");
   tout90::FUSE_TIN16 = {};
   pairfuse120::FUSE_TIN = {};
+  pairfuse256::FUSE_TIN = {};
   if (!tout90::FUSE_GIN.done) tout90::FUSE_GIN = {};
   if (!pairfuse120::FUSE_KVBIAS.done) pairfuse120::FUSE_KVBIAS = {};
+  if (!pairfuse256::FUSE_KVBIAS.done) pairfuse256::FUSE_KVBIAS = {};
   if (releaseBetween) releaseScratch({ "tri.", "trib." });
   // (Mol-1's PairMixer blocks carry no triangle attention, and run without it)
   bool transDone = false;
@@ -2734,6 +2847,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap); stage("grid.row");
     tout90::FUSE_GIN = {};
     pairfuse120::FUSE_KVBIAS = {};
+    pairfuse256::FUSE_KVBIAS = {};
     gout90::FUSE_GIN.want = false;
     if constexpr (std::is_same_v<T, half>) {
       const std::string trP = pre + ".pairTransition";
