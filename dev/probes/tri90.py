@@ -130,9 +130,9 @@ def sources(root, target, short_grid=False, shape=None):
         extra = ',false,true' if full and not short_grid and 'bool JOIN_LONG' in hopper else ''
         kernel = f'flash90K<4,{stages},{output},1,32,true,false,true,true,true,{gate},{tail},{slots}{extra}>'
         layout = f'4,{stages},32,true,false,true,true,{gate},{slots}'
-        odd = 0
+        grid_tiles = 0
         if target in ('flash8', 'flash8-full', 'flash16') and shape and len(shape) == 2:
-            odd, last = shape
+            grid_tiles, last = shape
             if target == 'flash16':
                 shape = (False, True, last == 16, 16, False, False)
         if target == 'flash16':
@@ -174,15 +174,30 @@ def sources(root, target, short_grid=False, shape=None):
                 cap = 14 if e8 else 13
                 layout = f'4,3,32,{flag},false,{flag},true,false,{cap},{half_q},false,true'
                 kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},true,true,false,{tail},{cap},false,{flag},{width},{half_q},false,true>'
-        supports_grid = odd != 11 or 'mixedQueries<true, 11>' in hopper
-        if odd and supports_grid and 'mixedQueries(' in hopper and (last == 16 or 'mmaS8_48(' in hopper):
+        # Ten tiles keep the original grid with a narrower last product.
+        # At twelve or thirteen tiles negative layout selects all SMs.
+        paired_grid = grid_tiles in (5, 7, 9) or (grid_tiles == 11 and last < 64)
+        if grid_tiles == 10 and 'tenTiles(' in hopper:
+            query_count = '0'  # split grid with shortened final tile
             e8 = target != 'flash16'
             flag, half_q = str(e8).lower(), str(not e8).lower()
-            stages = 2 if odd == 11 else 3
-            slots = 2*odd if last == 16 or odd == 11 else 18
+            cap = 13 if e8 else 10
+            layout = f'4,3,32,{flag},false,{flag},true,false,{cap},{half_q}'
+            kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},true,true,false,true,{cap},false,{flag},{last},{half_q}>'
+        if grid_tiles in (12, 13) and 'balancedQueries(' in hopper:
+            query_count = '-Layout::TQ'
+            layout = '4,3,32,true,false,true,true,false,14,false,false,true'
+            kernel = f'flash90K<4,3,half,1,32,true,false,true,true,true,false,{str(last < 64).lower()},14,false,true,{last},false,false,true>'
+        supports_grid = grid_tiles != 11 or 'mixedQueries<true, 11>' in hopper
+        if (paired_grid and supports_grid and 'mixedQueries(' in hopper and
+                (last == 16 or 'mmaS8_48(' in hopper)):
+            e8 = target != 'flash16'
+            flag, half_q = str(e8).lower(), str(not e8).lower()
+            stages = 2 if grid_tiles == 11 else 3
+            slots = 2*grid_tiles if last == 16 or grid_tiles == 11 else 18
             layout = f'4,{stages},32,{flag},false,{flag},true,false,{slots},{half_q},false,false,true'
             kernel = f'flash90K<4,{stages},half,1,32,{flag},false,{flag},true,false,false,{str(last < 64).lower()},{slots},false,false,{last},{half_q},false,false,true>'
-            query_count = str(odd)
+            query_count = str(grid_tiles)
         if target.startswith('flash64'):
             stages = 4 if gate == 'true' else 3
             triple, short_keys = shape
@@ -280,6 +295,8 @@ def main():
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--against', help='reference worktree or git revision from this repository')
     parser.add_argument('--lengths', nargs='+', type=int, default=[522])
+    parser.add_argument('--grid-rows', type=int,
+                        help='probe a 96+ row chunk of flash8 or flash8-full at 721–832 tokens')
     parser.add_argument('--short-grid', action='store_true',
                         help='use the H100 flash8 dispatch for odd tile counts up to 512 tokens')
     parser.add_argument('--h100a', action='store_true',
@@ -287,6 +304,11 @@ def main():
     parser.add_argument('--build-only', action='store_true')
     parser.add_argument('--check', action='store_true', help='compare synthetic output bytes after timing')
     args = parser.parse_args()
+    if args.grid_rows is not None and (
+            args.kernel not in ('flash8', 'flash8-full') or
+            not 96 <= args.grid_rows <= min(args.lengths) or
+            any(not 721 <= n <= 832 for n in args.lengths)):
+        parser.error('--grid-rows needs 96 to n rows of flash8 or flash8-full at 721–832 tokens')
     if args.short_grid and (not args.kernel.startswith('flash8') or
                             any(n > 512 or (n + 63) // 64 % 2 == 0 for n in args.lengths)):
         parser.error('--short-grid needs flash8 or flash8-gated with odd tile counts up to 512 tokens')
@@ -342,8 +364,10 @@ def main():
             match = args.kernel == 'flash16' or (
                 (tiles == 9 or args.short_grid) and
                 (args.kernel == 'flash8') == (last == 16))
-            eleven = 641 <= n <= 688 and args.kernel == ('flash8' if last == 16 else 'flash8-full')
-            if eleven or (tiles in (5, 7, 9) and match):
+            ten = 593 <= n <= 624 and args.kernel in ('flash16', 'flash8-full')
+            extended = (641 <= n <= 688 or 721 <= n <= 832) and args.kernel == (
+                'flash8' if last == 16 else 'flash8-full')
+            if ten or extended or (tiles in (5, 7, 9) and match):
                 variants.setdefault((tiles, last), []).append(n)
             else:
                 other.append(n)
@@ -429,11 +453,16 @@ def compare(parser, args, lengths, shape=None):
     if args.build_only:
         return
     host = Path(__file__).with_suffix('.cpp').read_text().replace('#include "params.h"', schema)
+    # Include the NVML reader in the cache key for the host executable.
+    meter = Path(__file__).with_name('board_energy.cuh').read_text().replace('#pragma once', '')
+    host = host.replace('#include "board_energy.cuh"', meter)
     toolchain += subprocess.check_output(["g++", "-dumpfullversion"]).decode().strip()
     exe = cached(cache, '// ' + toolchain + '\n' + host,
-                 ['g++', '-std=c++17', '-O2', '-I' + str(inc), '-Wl,--no-as-needed', '-lcuda'], '')
+                 ['g++', '-std=c++17', '-O2', '-I' + str(inc), '-Wl,--no-as-needed', '-lcuda', '-ldl'], '')
     for length in lengths:
         env = None
+        if args.grid_rows is not None:
+            env = dict(os.environ, TRI90_GRID_ROWS=str(args.grid_rows))
         if args.h100a:
             # Let the host choose the pitch after applying the logical padding table.
             env = dict(os.environ, TRI90_PLANE_ALIGN='h100a')

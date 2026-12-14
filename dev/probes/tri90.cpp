@@ -19,6 +19,8 @@ static void check(CUresult rc, int line) {
   std::exit(1);
 }
 #define CK(x) check((x), __LINE__)
+#define TRI90_DRIVER
+#include "board_energy.cuh"
 
 using Dims = std::array<cuuint64_t, 3>;
 using Box = std::array<cuuint32_t, 3>;
@@ -78,6 +80,7 @@ struct Kernel {
   CUfunction fn;
   int threads, smem, layout = 0;
   std::vector<float> times;
+  std::vector<double> millijoules;
   Kernel(const char* path, int size) {
     CK(cuModuleLoad(&mod, path));
     unsigned count;
@@ -154,6 +157,13 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "Warning: reported floors are for H100 PCIe (114 SMs) only\n");
   }
   const unsigned L = n;
+  int gridRows = n;
+  if (const char* chunk = std::getenv("TRI90_GRID_ROWS")) {
+    gridRows = std::atoi(chunk);
+    if (gridRows < 96 || gridRows > n || !(wide || name == "flash8") ||
+        !(721 <= n && n <= 832)) return 2;
+  }
+  const unsigned R = gridRows;
   unsigned np = (n + 15) / 16 * 16;
   if (fp8) {
     for (unsigned pad : {528u,688u,752u,784u,816u,848u,880u,976u,1008u}) {
@@ -272,13 +282,13 @@ int main(int argc, char** argv) {
   if (flash) {
     const unsigned D = d64 ? 64 : 32, W = D * heads;
     const unsigned stride = (L + 7) / 8 * 8;
-    const auto qkvg = buffer(size_t(L)*L*8*W, (grid16 || d64) && !gated ? 0x3800 : 0x2020);
+    const auto qkvg = buffer(size_t(R)*L*8*W, (grid16 || d64) && !gated ? 0x3800 : 0x2020);
     // Uniform values hide wrong row, head and key indices. Use an odd
     // period so adjacent tiles sample different data. Both packed E4M3
     // bytes and the enclosing half must stay finite and moderate.
     const char* varied = std::getenv("FLASH_VARY");
     if (varied && std::atoi(varied) && (grid16 || streamed || name == "flash8" || wide)) {
-      const size_t bytes = size_t(L)*L*8*W;
+      const size_t bytes = size_t(R)*L*8*W;
       std::vector<uint16_t> pattern(std::min<size_t>(bytes / 2, 524287));
       uint32_t state = 0x1731beef;
       for (auto& x : pattern) {
@@ -296,17 +306,17 @@ int main(int argc, char** argv) {
       }
     }
     const auto bias = makeBias(heads, stride);
-    att.mq = tiled(qkvg, hf, {4*W,L,L}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B);
-    att.mg = tiled(qkvg, hf, {4*W,L,L}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    att.mq = tiled(qkvg, hf, {4*W,L,R}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B);
+    att.mg = tiled(qkvg, hf, {4*W,L,R}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
     att.mb = tiled(bias, hf, {stride,L,heads}, {64,64,1});
-    att.mk8 = tiled(qkvg, u8, {8*W,L,L}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
-    att.mq8 = tiled(qkvg, u8, {8*W,L,L}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    att.out = reinterpret_cast<void*>(output(size_t(L)*L*W*(gated ? 1 : 2)));
+    att.mk8 = tiled(qkvg, u8, {8*W,L,R}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
+    att.mq8 = tiled(qkvg, u8, {8*W,L,R}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    att.out = reinterpret_cast<void*>(output(size_t(R)*L*W*(gated ? 1 : 2)));
     att.outRowStride = L*W;
     att.outPosStride = W;
-    att.n = att.rows = n;
+    att.n = n; att.rows = gridRows;
     att.heads = heads;
-    att.items = d64 ? tiles : qt * ((n+3)/4) * 4;
+    att.items = d64 ? tiles : qt * ((gridRows+3)/4) * 4;
     att.scale = d64 ? 0.125f : 0.1767766953f;
     att.outSc = gated ? (d64 ? 4.f : 8.f) : 1.f;
     att.noGate = !d64 && !gated;
@@ -549,7 +559,7 @@ int main(int argc, char** argv) {
 #ifdef FLASH_PROBE
     if ((grid16 || name == "flash8" || wide) && k.layout >= 5) {
       if (sms != 114 || qt != k.layout) std::exit(1);
-    } else if (streamed || grid16) {
+    } else if (streamed || (grid16 && k.layout != 0) || ((wide || name == "flash8") && k.layout < 0)) {
       const int q = std::abs(k.layout);
       if (q != 1 && q != 2 && q != 4) std::exit(1);
       if (k.layout < 0 && (sms < heads*qt || sms % (heads*qt) == 0)) {
@@ -560,7 +570,10 @@ int main(int argc, char** argv) {
       att.items = ((qt+q-1)/q) * ((n+rows-1)/rows) * heads;
     }
 #endif
-    CK(cuLaunchKernel(k.fn, (grid16 || name == "flash8" || wide) && k.layout >= 5 ? 112 : (grid16 || streamed) && k.layout == 4 ? n*heads : blocks,1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
+    const int launchBlocks = (grid16 || wide || name == "flash8") && k.layout < 0 ? sms :
+                             (grid16 || name == "flash8" || wide) && k.layout >= 5 ? 112 :
+                             (grid16 || streamed) && k.layout == 4 ? n*heads : blocks;
+    CK(cuLaunchKernel(k.fn, launchBlocks,1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
   };
   // Count GPU time in the same alternating batches as the measurement.
   // Always discard at least one full round, even with no soak requested.
@@ -584,9 +597,31 @@ int main(int argc, char** argv) {
     }
     if (record) ++measured;
   }
+  // Long independent batches avoid quantizing energy to the NVML
+  // counter's update interval. Flash leaves its inputs untouched.
+  if (const char* measure = std::getenv("TRI90_ENERGY_MS")) {
+    const int ms = std::atoi(measure);
+    if (!flash || ms < 250 || ms > 10000) {
+      std::fprintf(stderr, "TRI90_ENERGY_MS needs a flash probe and 250–10000 ms per batch\n");
+      return 2;
+    }
+    for (auto& k : kernels) std::sort(k.times.begin(), k.times.end());
+    for (int round = 0; round < 6; ++round) {
+      for (size_t idx = 0; idx < kernels.size(); ++idx) {
+        auto& k = kernels[round % 2 ? idx : kernels.size() - 1 - idx];
+        const int count = std::max(1, int(ms * 2000. / (k.times[4] + k.times[5])));
+        const double before = energy();
+        for (int j = 0; j < count; ++j) launch(k, j);
+        CK(cuCtxSynchronize());
+        k.millijoules.push_back((energy() - before) / count);
+      }
+    }
+  }
+  const bool balanced = (grid16 || wide || name == "flash8") && kernels.back().layout < 0;
+  const bool trimmed = (grid16 || wide) && kernels.back().layout == 0;
   const bool mixed = (grid16 || name == "flash8" || wide) && kernels.back().layout >= 5;
   const bool keep = (streamed || grid16) && kernels.back().layout == 4;
-  if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, mixed ? 112 : keep ? n*heads : blocks, n - (qt - 1)*64);
+  if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, balanced ? sms : mixed ? 112 : keep ? n*heads : blocks, n - (qt - 1)*64);
 #ifdef TRANS_PROBE
   else if (gateTrans) std::printf("%s n=%d start=%u count=%u tiles=%d pack=%d", name.c_str(), n, offset, count,
                                   kernels.back().layout ? packed.pairs : tiles, kernels.back().layout);
@@ -633,7 +668,7 @@ int main(int argc, char** argv) {
   auto biasBytes = [&](int rows) {
     if (kernels.back().layout >= 0) return double(n)*n*2*heads*((n+rows-1)/rows);
     const int pairs = heads*qt, sets = sms/pairs, spare = sms%pairs;
-    const int rg = (n+rows-1)/rows;
+    const int rg = (gridRows+rows-1)/rows;
     const int chunk = std::min(rg/sets, (rg*pairs+2*spare+sms-1)/sms);
     const int left = rg - chunk*sets;
     int maps = sets*pairs;
@@ -671,13 +706,13 @@ int main(int argc, char** argv) {
     l2 = (channels*(grid16 ? 2+4*sets : 1+3*sets) + bias) / (78000.*112);
   } else if (grid16) {
     const int rows = keep ? 1 : pair16 ? 2 : 4, sets = keep ? 1 : qt * rows / 4;
-    const int last = n > 640 ? ((n-1)%64/16+1)*16 : !pair16 && (n-1)%64 < 16 ? 16 : 64;
+    const int last = (trimmed || n > 640) ? ((n-1)%64/16+1)*16 : !pair16 && (n-1)%64 < 16 ? 16 : 64;
     const double scores = double((n+rows-1)/rows*rows) * heads * qt*64 * ((qt-1)*64+last);
     const double channels = double(n)*n*128;
     tensor = scores * 72/371.6e6;
     hbm = (channels*6 + double(n)*n*8)/1.949e6 + channels*2/1.986e6;
-    const double bias = n <= 640 ? double(blocks)*qt*8192*(4/rows) : biasBytes(rows);
-    l2 = (channels*(2+4*sets) + bias) / (78000.*blocks);
+    const double bias = !balanced && n <= 640 ? double(blocks)*qt*8192*(4/rows) : biasBytes(rows);
+    l2 = (channels*(2+4*sets) + bias) / (78000.*(balanced ? sms : blocks));
   } else if (streamed) {
     // Report the candidate's geometry. The reference can pair queries.
     const int q = std::abs(kernels.back().layout), rows = 4 / q, sets = (qt+q-1)/q;
@@ -689,12 +724,15 @@ int main(int argc, char** argv) {
     hbm = (channels*(4+gated) + double(n)*n*2*heads)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;
     l2 = (channels*(1+gated+3*(keep ? 1 : sets)) + biasBytes(rows)) / (78000.*sms);
   } else if (flash) {
-    const double scores = double((n+3)/4*4) * 4 * qt*64 * ((qt-1)*64+(wide ? 64 : 16));
+    const int width = (balanced || trimmed) ? ((n-1)%64/16+1)*16 : wide ? 64 : 16;
+    const double scores = double((gridRows+3)/4*4) * 4 * qt*64 * ((qt-1)*64+width);
     tensor = scores * (32/703.3e6 + 40/371.6e6);
-    const double channels = double(n)*n*128;
+    const double channels = double(gridRows)*n*128;
     hbm = (channels*(4+gated) + double(n)*n*8)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;
-    l2 = (channels*(1+gated+3*qt) + double(tiles)*qt*8192) / (78000.*tiles);
+    const double bias = balanced ? biasBytes(4) : double(tiles)*qt*8192;
+    l2 = (channels*(1+gated+3*qt) + bias) / (78000.*(balanced ? sms : tiles));
   }
+  if (gridRows != n) std::printf(" rows=%d", gridRows);
   const double floor = std::max({tensor, hbm, l2, 2.07});
   std::printf("  floors(us) tensor=%.1f HBM=%.1f L2=%.1f launch=2.07", tensor, hbm, l2);
   if (compare) {
@@ -737,6 +775,11 @@ int main(int argc, char** argv) {
     std::sort(k.times.begin(), k.times.end());
     float median = (k.times[4] + k.times[5]) * 0.5f;
     std::printf("  %.2f us (%.2fx floor)", median, median / floor);
+    if (!k.millijoules.empty()) {
+      auto& mj = k.millijoules;
+      std::sort(mj.begin(), mj.end());
+      std::printf(" %.3f mJ", (mj[2] + mj[3]) * .5);
+    }
     if (base) std::printf("  %.3fx", base / median);
     base = median;
     CK(cuModuleUnload(k.mod));

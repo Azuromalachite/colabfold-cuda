@@ -134,6 +134,22 @@ FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash8 --against b4b5120
 FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash8-full --against b4b5120b --lengths 657 672 673 688 689 --check
 ```
 
+At 593–624 tokens in half and E4M3, the ten-tile schedule
+retains the original 110 blocks and rounds the final key count
+up to a multiple of 16. At 721–832 in E4M3 the balanced schedule
+uses all 114 SMs and accepts partial chunks of at least 96 rows.
+Use `--grid-rows` to change the number of rows
+while keeping all keys, queries and bias planes. At 783 the
+524,288-pair budget yields 669 rows followed by 114. Benchmark
+the two separately. The printed block count and traffic floors
+apply to the candidate, even when the reference uses fewer SMs.
+
+```sh
+for rows in 669 114; do
+  FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash8 --against 4fcf5ac2 --lengths 783 --grid-rows "$rows" --check
+done
+```
+
 Set FLASH_VARY=1 to vary Q/K/V on these ungated paths.
 FLASH_STRESS=1 supplies rising bias to force repeated softmax
 rescaling. Set it to 0 for ordinary inputs. The separate
@@ -308,4 +324,22 @@ sides of each boundary with
 ```bash
 FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash16 --against 37ba35e7 --lengths 768 769 783 800 816 832 833 --check
 FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash-stream --against 37ba35e7 --lengths 833 848 864 896 897 912 928 960 961 --check
+```
+
+## Board energy for flash probes
+
+Set `TRI90_ENERGY_MS=700` on an idle GPU with NVML energy counters.
+Each arm runs six additional batches in alternating order after
+the normal timing pass. Batch sizes use the median kernel time
+to target the requested duration (250–10,000 ms). The printed
+mJ per launch is the median of the six counter differences
+divided by their launch counts. This includes all board energy
+during those batches. It excludes compilation, initial timing
+and the byte comparison. Increase the duration if short samples
+vary with NVML update timing. Recheck full calls under the power
+cap since kernels outside attention can run at different clocks.
+
+```sh
+TRI90_SOAK_MS=500 TRI90_ENERGY_MS=700 FLASH_VARY=1 FLASH_STRESS=1 \
+  python3 dev/probes/tri90.py flash8-full --against 4fcf5ac2 --lengths 600 615 --check
 ```

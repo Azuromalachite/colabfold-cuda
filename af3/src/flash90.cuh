@@ -912,6 +912,33 @@ inline void longBias(const Params& p, int sms) {
   kernel<<<sms, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
 }
 
+// At ten query tiles, keep the 110-block grid and its original
+// K/V staging. Trim the last product to 32 or 48 live columns.
+template <bool E8, int LAST>
+inline void tenTiles(const Params& p, int sms) {
+  constexpr int cap = E8 ? 13 : 10;
+  using Layout = RBLay<4, 3, 32, E8, false, E8, true, false, cap, !E8>;
+  static_assert(Layout::BYTES <= 232448);
+  auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, true, true, false, true, cap, false, E8, LAST, !E8>;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+    ready = true;
+  }
+  kernel<<<sms / 10 * 10, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+}
+
+// Balance complete (query, head) sets and split the remaining rows.
+// Preserve the full TMA boxes and trim only the final key product.
+template <bool E8>
+inline void balancedQueries(const Params& p, int sms) {
+  const int last = (p.n - 1) % BK + 1;
+  if (last <= 16) longBias<E8, 16>(p, sms);
+  else if (last <= 32) longBias<E8, 32>(p, sms);
+  else if (last <= 48) longBias<E8, 48>(p, sms);
+  else longBias<E8, BK>(p, sms);
+}
+
 // Four query tiles per round. Keep the keys and values from the first
 // round in shared memory and stream only the bias for later rounds.
 template <bool E8, int LAST>
@@ -980,13 +1007,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           oddQueries<false>(p, qt1);
           continue;
         }
+        if (rb && sms == 114 && p.noGate && heads == 4 && r == (size_t)n &&
+            n >= 593 && n <= 624 && !GATE_OUT.k8) {
+          if (n <= 608) tenTiles<false, 32>(p, sms);
+          else tenTiles<false, 48>(p, sms);
+          continue;
+        }
         if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && n <= 1400) {
           const int last = (n - 1) % BK + 1;
           if (n >= 769 && n <= 832) {
-            if (last <= 16) longBias<false, 16>(p, sms);
-            else if (last <= 32) longBias<false, 32>(p, sms);
-            else if (last <= 48) longBias<false, 48>(p, sms);
-            else longBias<false, BK>(p, sms);
+            balancedQueries<false>(p, sms);
             continue;
           }
           if (n >= 705 && n <= 768) {
@@ -1037,6 +1067,18 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             // query tile a block with two stages leaves 147 KB, 18 key tiles = 1,152 tokens. AF3_FL_RBL=0 for the streamed)
             static const bool rbLong = !(getenv("AF3_FL_RBL") && !atoi(getenv("AF3_FL_RBL")));
             if (rb && rbLong && n > 512 && n <= 13 * BK) {
+              if (sms == 114 && heads == 4 && r == (size_t)n && n >= 593 && n <= 624) {
+                if (n <= 608) tenTiles<true, 32>(p, sms);
+                else tenTiles<true, 48>(p, sms);
+                continue;
+              }
+              // Split by (query, head) across all 114 SMs. With 13
+              // query tiles the old grid leaves ten SMs idle. Keep
+              // the small row chunks on the original schedule.
+              if (sms == 114 && heads == 4 && n >= 721 && r >= 96) {
+                balancedQueries<true>(p, sms);
+                continue;
+              }
               const int g1 = std::min(heads * rg4, sms / qt1);
               if (g1 >= heads && heads * rg4 >= g1) {
                 using LL = RBLay<4, 3, 32, true, false, true, true, false, 13>;

@@ -9,7 +9,13 @@ static double energy() {
   static Read readEnergy = nullptr;
   if (!device) {
     char bus[64];
+#ifdef TRI90_DRIVER
+    CUdevice dev;
+    CK(cuCtxGetDevice(&dev));
+    CK(cuDeviceGetPCIBusId(bus, sizeof bus, dev));
+#else
     CK(cudaDeviceGetPCIBusId(bus, sizeof bus, 0));
+#endif
     void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW);
     auto init = lib ? reinterpret_cast<int (*)()>(dlsym(lib, "nvmlInit_v2")) : nullptr;
     auto find = lib ? reinterpret_cast<int (*)(const char*, void**)>(dlsym(lib, "nvmlDeviceGetHandleByPciBusId_v2")) : nullptr;

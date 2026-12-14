@@ -7321,3 +7321,127 @@ prepacked arithmetic with constant metadata, a register operand
 and resident shared memory. It does not measure power-limited
 full inference, dynamic selection, loading metadata, packing, or
 accuracy. The measured W2 zeros still preclude exact 2:4 there.
+
+### H100 PCIe, grid attention issue order and row balance
+
+**Two schedules dropped.** Stress and throughput probes are separate.
+On ordinary inputs at 522 and 783, issue P[V|1] as soon as 16 or
+32 exponentials are available. Also try committing after each group
+of 16, moving resident bias loads before the K/V wait, then combining
+early loads with 16- or 32-key issue. Across these six schedules
+and two precisions, 0.982–1.007× vs 4fcf5ac2. At 522 the first
+E4M3 variant took 371.55 µs vs 366.27 control and 107.8 HBM floor.
+At 783 the same comparison gave 1283.71 vs 1279.81 and 388.3 L2.
+
+Then carry the next resident bias in registers across the wait for
+the current product. After P[V|1] issue, loading 64 / 32 / 16 keys
+at 783 gave 0.921 / 0.955 / 0.966× in E4M3. Moving those loads
+to immediately after QK issue gave 0.902 / 0.963 / 0.971×. The
+64-key version used 96 registers without spills. The extra live
+state and guarded loads cost more than the saved wait. All 48
+comparisons across both experiments matched bytewise.
+
+**Distribute work across the full card.** The previous 10–13
+query tile grid assigned 110 / 110 / 108 / 104 blocks. Assign two
+full sets of (query, head) pairs and partition the remaining rows
+over the other SMs with longBias. Retain the adjacent query grid
+at 641–688. Round final live keys up to 16, 32, 48 or 64 for the
+product. This adds one specialization, E4M3 longBias with 48 keys.
+
+Three probes with complete rows at 600 / 730 / 795. Ratios vs
+4fcf5ac2 with 24 / 26 / 27 live keys respectively.
+
+| Schedule | 600 | 730 | 795 |
+|---|---:|---:|---:|
+| Balanced with two rows of allowance for bias reloads | 1.108 | 1.143 | 1.190 |
+| Old grid with short final product | 1.111 | 1.107 | 1.067 |
+| Balanced without allowance | 1.126 | 1.144 | 1.176 |
+
+Keep the existing allowance to share the 14-tile implementation.
+Leave E4M3 at 577–592 on the original schedule (0.990× at 588).
+First test the balanced E4M3 path at 593–640 with all rows and
+at 689–832 with at least 96 rows per chunk. At 96 rows, 600 and 615 tokens
+gave 0.957× and 0.937×, so limit the ten-tile case to full grids.
+A separate enumeration checked that each partial group appears
+once in the spare blocks for every 10–13 tile grid from 24 groups
+through a full square of rows. See dev/probes/tri90.md for the
+chunk benchmark.
+
+In half, the existing 13-slot layout gave 1.049 / 1.080 / 1.085 /
+1.039× at 588 / 600 / 615 / 640. Removing the allowance gave
+1.067 / 1.118 / 1.076 / 1.048×. Reserving eleven bias slots to
+stage all output rows together gave 1.019 / 1.098 / 1.056 /
+1.021×. Test the existing kernel at 577–640 with all rows.
+At 650 / 672 / 684 / 704 the existing layout measured 0.981 /
+0.988 / 0.982 / 1.006×. Keep streaming there. In the first half
+probe the test driver passed a fixed width of 16 at 600 and
+failed at byte zero. Select the key width from the actual length
+before constructing the new specialization. The final probes
+passed all 59 byte comparisons, including both chunks at 783.
+
+**Board energy probe.** TRI90_ENERGY_MS adds six alternating
+batches per arm after timing. At 783 the E4M3 path took
+542 → 497 mJ per launch with varied Q/K/V and rising bias,
+700 ms batches. At 615 and 768, those batches measured slight
+energy increases despite shorter calls. Rechecking with 2500 ms
+batches gave 269 → 266 and 480 → 456 mJ. At 588 in half the
+longer run gave 260 → 265 mJ even though the kernel was faster.
+These counter deltas include the whole board during each batch.
+
+On a separate profiled ABBA with only the E4M3 change, the
+mean D32 grid attention times at 600 / 768 / 783 were 860 → 834,
+1597 → 1535, and 1859 → 1755 ms. Total forward savings were
+−7 / 50 / 43 ms. At 600 the new arm averaged 1370 MHz vs
+1410 on the old arm. The isolated gains overstate the benefit
+at the 350 W limit. Use unprofiled forward times for decisions.
+
+**Limit the balanced layout by warm forward time.** On the first
+combined build, the half path lost 41 ms at 588 and the two
+precisions lost 15 / 12 ms at 600 and 34 / 28 ms at 615.
+The old 110-block schedule already used most of the SMs.
+At 768 and 783 in E4M3, spreading work over 114 blocks saved
+37 and 44 ms per call. Keep that layout only from 721–832
+in E4M3 on chunks of at least 96 rows. Below 721 there are
+either fewer blocks to recover or no narrower product to try.
+
+For ten tiles, preserve the original grid and trim the final
+product only at 593–624. Also test two queries per block, with
+two K/V stages in half and three in E4M3, then distribute those
+pairs across 114 SMs. With ordinary inputs at 600 / 615:
+
+| Schedule | E4M3 | Half |
+|---|---|---|
+| Original grid, shortened product | 1.112 / 1.074 | 1.077 / 1.074 |
+| Two queries, 110 blocks | 1.108 / 1.073 | 0.941 / 0.921 |
+| Two queries, 114 blocks | 1.124 / 1.097 | 0.978 / 0.937 |
+
+Avoid the two-query change. At 600 the original grid with the
+short product took 658 µs in E4M3 and 750 µs in half with
+rising bias against estimated L2 floors of 168 and 227 µs.
+
+**Final warm test.** Three copies of the first 200, 205, 256
+or 261 alignment columns per complex. One complex per call,
+11 passes and 200 diffusion steps × five samples. The baseline
+is the median of five warm 28175e1d default calls. Compare
+4fcf5ac2 and the new build on the same GPU in three warm
+ABBA groups after one warmup per arm, seed 0. All times in ms.
+
+| Tokens | Baseline | Old default | New default | Speedup | Old --no-fp8 | New --no-fp8 | Speedup |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 600 | 5412.6 | 3578.65 | 3540.65 | 1.529× | 4073.70 | 4030.90 | 1.343× |
+| 615 | 5765.3 | 3756.80 | 3729.05 | 1.546× | 4252.05 | 4226.90 | 1.364× |
+| 768 | 8722.8 | 5668.65 | 5629.90 | 1.549× | 6275.30 | 6277.60 | 1.390× |
+| 783 | 9516.0 | 6206.45 | 6162.05 | 1.544× | 6995.20 | 6997.30 | 1.360× |
+
+Geometric means were 1.542× and 1.364× over baseline, 1.0081×
+and 1.0040× over 4fcf5ac2. The 768 and 783 half paths are
+controls. Default forward time fell in 11 of 12 paired groups,
+with a 0.3 ms loss in one group at 768. NVML estimated mean
+board savings of 19.79, 14.97, 12.06 and 18.21 J per default
+job from submission to completion. The half changes saved 9.04
+and 11.08 J. The unchanged half controls used 2.22 and 3.55 J
+more. All 59 final probe checks passed. All 1,976 PDB, JSON and
+CSV comparisons matched the first old call bytewise within
+each length and precision. AF3, EF2 and AF2 gates passed.
+The four --no-fp8 instruction audits resolved all 247,679
+launches with zero narrow operations.

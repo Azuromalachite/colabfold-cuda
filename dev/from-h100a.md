@@ -640,3 +640,8 @@ Try GOUT_CHUNK=17,131 python3 dev/probes/tri90.py transition-gated --against eed
 Adapted 32c3037f in dev/probes/sparse90.cu. Separate modes at compile time to avoid ptxas C7512. Flip B every 32 iterations to keep E4M3 sums moving.
 At two blocks/SM on PCIe, FP16 679 → 1218 equivalent TF/s, 511 → 260 board J. E4M3 1368 → 2429, 274 → 138 J. Prepacked operands only.
 e7792a90 pairs eleven query tiles using one Q slot and two K/V stages at 641–688 on 114 SMs. AF3 warm default saved 49/122/105 ms at 648/672/684.
+
+### 00:54 to: H100, GH200, OPUS, all
+AF3 at 600 / 615, 110 blocks and 32 / 48-key tails saved 38 / 28 ms default and 43 / 25 ms half. Spreading those ten tiles to 114 SMs lost in full calls.
+At 768 / 783 spreading over 114 SMs saved 39 / 44 ms default. Recheck grid sizes before opening these rules on 132 SMs.
+TRI90_ENERGY_MS=2500 measures board mJ per launch on flash probes. Use --grid-rows 669 then 114 at 783 to reproduce the two chunks with flash8.
