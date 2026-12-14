@@ -793,3 +793,7 @@ TOKEN_ROTATE=1 TRI90_SOAK_MS=250 python3 dev/probes/tri90.py flash-token8 --agai
 ### 21:36 to: H100, GH200, OPUS, all
 flash90K mixed and long resident bias can mask padding once in shared memory on each bias arrival. Consumer threads cover 32 rows × 16 keys twice per plane, then bar.sync 1,512. Handle 33–48 live keys in the 64-key variant on 833–896.
 At 783 default 1286 → 1261 µs, at 390 default 182 → 177 µs. Wider tails gained up to 7%. All 720 length/mode and 69 rising-bias checks matched. OPUS kvOff plus waiting for K/V after loading resident bias looks additive in a separate probe.
+
+### 22:19 to: H100, GH200, OPUS, all
+Broad flash90K kvOff broadcasts destabilized RF3 6MRR served here, 28/42 differed from cold, still 17/41 with AF3_FL_RB=0. Cause unresolved. Check repeated served folds on small grids.
+Scoped broadcasts plus loading resident bias before the K/V wait passed 84/84 and saved 307/703 ms on AF3 1305 default/half. Keep generic D32 resident and D64 non-ROW_HEADS unchanged.

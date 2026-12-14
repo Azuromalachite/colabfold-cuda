@@ -219,6 +219,7 @@ groups lengths by the query schedule and last key tile width,
 compiling just the required specializations. FP8 requires at
 least five query tiles and excludes seven. Each timing covers
 one square grid. A whole call may split the grid into chunks.
+Use `FLASH_VARY=1` to vary Q, K, V and gate data in both 64-channel probes.
 
 ```sh
 python3 dev/probes/tri90.py flash64 --against 7d6a9ee2 --lengths 261 522 600 783 --check

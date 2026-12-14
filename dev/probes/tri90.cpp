@@ -310,7 +310,7 @@ int main(int argc, char** argv) {
     const unsigned D = d64 ? 64 : 32, W = D * heads;
     const unsigned stride = (L + 7) / 8 * 8;
     const auto qkvg = buffer(size_t(R)*L*8*W, (grid16 || d64) && !gated ? 0x3800 : 0x2020);
-    if (varied && (grid16 || streamed || name == "flash8" || wide)) vary(qkvg, size_t(R)*L*8*W);
+    if (varied && (grid16 || streamed || d64 || name == "flash8" || wide)) vary(qkvg, size_t(R)*L*8*W);
     const auto bias = makeBias(heads, stride);
     att.mq = tiled(qkvg, hf, {4*W,L,R}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B);
     att.mg = tiled(qkvg, hf, {4*W,L,R}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);

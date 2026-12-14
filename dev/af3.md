@@ -10578,3 +10578,120 @@ All 3,344 PDB, JSON and CSV comparisons matched the previous
 binary within each mode at seed zero. The half instruction audit
 resolved 480,257 launches with zero narrow math. AF3, EF2 and
 AF2 gates passed using local CCD records for the bond check.
+
+### H100 PCIe, warp-uniform K/V addresses and resident bias scheduling
+
+At 522 the previous default grid attention probe took 365.18 µs
+against floors of 97.3 µs tensor, 107.8 HBM and 65.6 L2. Each
+warpgroup uses a single K/V row, but ptxas calculated descriptors
+in ordinary registers and copied the results into uniform registers
+for WGMMA. Following 6bdf5731 and bfc3bc67, broadcast the row
+offset once and broadcast the shared address of each stage from
+lane zero. On the final 522 default probe this changed 88 R2UR
+instructions to 3 plus 5 SHFL.IDX, retaining 44 matrix instructions
+in the compiled function. The 64-channel gated probe at the same
+length went from 72 to 52 R2UR with 9 matrix instructions. These
+are static counts. No address depends on the lane within a warp.
+
+For mixed grids and the long resident E4M3 path, read the bias
+before waiting for K/V. This is safe because the separate bias
+barrier already completed. Streamed bias still waits before any
+loads. Keep K/V-resident and 16-channel schedules unchanged.
+
+At 522, broadcasting both offsets, just the row, or just the final
+address measured 1.019/1.018/1.019× default and 1.022/1.025/1.019×
+half. Combining both broadcasts with packed running maxima gave
+1.029/1.019×, but the maxima change alone was 1.000/0.991×.
+Combining both broadcasts with the later wait gave 1.026/1.030×.
+The later wait lost 2–4% on the smaller mixed E4M3 grids with
+32/48-key tails, where the broadcast alone gave 0.990–1.001×.
+Keep the previous scheduling and address calculation there.
+
+Standalone µs against 058b6996 with `FLASH_VARY=1 FLASH_QBIAS=1`
+and `TRI90_SOAK_MS=330`. The 64-channel probes now vary Q, K, V
+and gate data too. The 32-channel probes use `flash8 --short-grid`
+at 261/390, `flash8` at 522/783, `flash-stream` at 1305 and
+`flash16` throughout for half. Use `flash64-gated` and `flash64`
+for 64 channels. At 1305 the 32-channel whole-grid launch still
+takes 2.61/2.15 times the estimated L2 floor. The model can split
+the work across launches.
+
+| Head width | Tokens | Default old → new | Gain | Half old → new | Gain |
+|---:|---:|---:|---:|---:|---:|
+| 32 | 261 | 62.96 → 61.50 | 1.024× | 72.42 → 71.33 | 1.015× |
+| 32 | 390 | 175.23 → 167.06 | 1.049× | 199.05 → 191.91 | 1.037× |
+| 32 | 522 | 365.18 → 356.38 | 1.025× | 427.01 → 414.67 | 1.030× |
+| 32 | 783 | 1277.41 → 1262.40 | 1.012× | 1375.09 → 1372.59 | 1.002× |
+| 32 | 1305 | 5704.76 → 5409.40 | 1.055× | 6280.62 → 5622.85 | 1.117× |
+| 64 | 261 | 140.31 → 131.81 | 1.064× | 171.59 → 163.04 | 1.052× |
+| 64 | 522 | 630.29 → 592.60 | 1.064× | 787.97 → 761.58 | 1.035× |
+| 64 | 783 | 2002.67 → 1885.63 | 1.062× | 2360.91 → 2272.93 | 1.039× |
+| 64 | 1305 | 7859.71 → 7321.70 | 1.073× | 9226.59 → 8785.25 | 1.050× |
+
+All 65 ordinary and 65 rising-bias comparisons matched 058b6996
+byte for byte. Another 34 comparisons covered partial row chunks,
+sliced launches, gated output and half tile boundaries. The broad
+first implementation also passed its probes but failed the RF3
+6MRR served gate. Over two fresh servers with 21 jobs each,
+28/42 jobs differed from their respective cold result versus
+0/42 on 058b6996. Switching off resident bias in the diagnostic
+still gave 17/41 discrepancies. A trace identified two changed
+kernels at 68 tokens, generic 32-channel resident attention and
+two-group 64-channel attention. The exact cause is unresolved.
+Limit the change to mixed, long resident, streamed 32-channel
+NO_GATE or JOIN_LONG and grouped 64-channel ROW_HEADS paths.
+
+With this narrower dispatch, none of the kernels in a trace of
+the 68-token RF3 gate changed machine code. Four fresh servers
+produced 84/84 PDBs identical to the cold reference. The 130
+ordinary and rising-bias checks plus 34 additional stress cases
+matched. The AF3, EF2 and AF2 gates passed. The AF3 bond check
+used local CCD records because the HTTPS certificate check failed.
+
+In a separate profiled ABBA at 522 tokens, the 1,184 calls to
+32-channel AF3 grid attention took 506.25 → 488.63 ms default
+and 558.31 → 535.27 ms half. Chai-1's 64-channel calls took
+819.41 → 771.48 ms and 1072.41 → 1043.54 ms respectively.
+
+Warm AF3 forward medians in ms on one complex with MSAs, 11
+passes and 200 steps × five samples. The inputs use 5CAJ A,
+two 195-token slices at 390 and full copies at the other lengths.
+Three measured ABBA blocks through 522, one per longer length.
+Old is 058b6996. Both speedups divide the default 28175e1d median
+by the new median.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 868.55 → 863.65 | 1.588× | 1000.85 → 996.50 | 1.376× |
+| 390 | 2588.4 | 1597.25 → 1592.05 | 1.626× | 1829.40 → 1822.75 | 1.420× |
+| 522 | 4217.0 | 2562.50 → 2547.70 | 1.655× | 2902.10 → 2883.30 | 1.463× |
+| 783 | 9491.3 | 5770.20 → 5719.40 | 1.659× | 6623.00 → 6605.00 | 1.437× |
+| 1305 | 28802.1 | 18546.05 → 18238.70 | 1.579× | 20326.55 → 19624.00 | 1.468× |
+
+Geometric means are 1.621× default and 1.432× half. Relative to
+058b6996 the ratios are 1.0081× and 1.0105× for the forward,
+1.0118× and 1.0143× for the trunk. All 11 blocks in each mode
+improved on both measures. The largest savings at 1305 have only
+one paired block each.
+
+Two measured ABBA blocks per mode for the other models. Chai-1
+uses 11 recycles, second order and the fold timer excluding ESM-2.
+RoseTTAFold3 uses 50 steps.
+
+| Model | Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| openbind0 | 390 | 2604.7 | 1620.20 → 1608.20 | 1.620× | 1836.85 → 1826.00 | 1.426× |
+| boltz2 | 390 | 4183.7 | 2363.80 → 2352.30 | 1.779× | 2901.45 → 2889.25 | 1.448× |
+| chai1 | 522 | 12732.5 | 4684.00 → 4647.65 | 2.740× | 6355.90 → 6326.85 | 2.012× |
+| rosettafold3 | 261 | 981.9 | 591.65 → 585.80 | 1.676× | 662.45 → 662.95 | 1.481× |
+| rosettafold3 | 522 | 3471.9 | 2084.65 → 2068.45 | 1.679× | blocked | — |
+
+RoseTTAFold3 half at 261 was flat to slightly slower. At 522
+both binaries failed during graph capture in packUpW16 before
+a half timing was available. All 3,971 comparisons of PDB, JSON
+and CSV files in the completed runs matched. In separate half
+traces all 509,451 launches resolved to kernels with no narrow
+math. The compiler also changed nine functions outside flash90K.
+One triOutG90K specialization grew its stack from 16 to 32 bytes.
+The only such functions seen in these half traces were 64 Chai-1
+calls to a different triOutG90K specialization with GEdgeParams.

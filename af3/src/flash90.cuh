@@ -528,6 +528,18 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
   const uint64_t dOnes = desc128(su(smem + L::O_ONES));
   // the bias tile's rows for ldmatrix: matrix m = lane >> 3 is (rows 8 (m & 1) .., key block m >> 1 of a pair)
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
+  // Broadcast the row offset once, then the stage address per tile.
+  // This lets ptxas build WGMMA descriptors in uniform registers.
+  // The smaller mixed FP8 grids with 32/48-key tails prefer the
+  // original address calculation and wait order.
+  constexpr bool smallTail = MIXED && K8 && BT == 14 && (TAIL_K == 32 || TAIL_K == 48);
+  // Keep generic schedules on their original path. Broadening this
+  // to the small RF3 kernels made repeated 6MRR folds unstable.
+  constexpr bool stream32 = D == 32 && !RB && !KEEP_KV && (NO_GATE || JOIN_LONG);
+  constexpr bool uniformKV = !smallTail && (MIXED || LONG_BIAS || stream32 || (D == 64 && ROW_HEADS));
+  constexpr bool lateWait = uniformKV && (MIXED || (LONG_BIAS && K8));
+  static_assert(!lateWait || RB, "only resident bias can load before the K/V wait");
+  const uint32_t kvOff = uniformKV ? __shfl_sync(~0u, (uint32_t)((paired ? wg % 2 : wg % RR) * KV_ROW), 0) : 0u;
   // Specialize the entire row loop. A branch inside the tile loop
   // would also tax the eight full query tiles.
   auto consume = [&](auto shortTag) {
@@ -571,7 +583,7 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
       maskBias();
     }
     for (;; ++k) {
-      const int wr = paired ? wg % 2 : wg % RR, wq = paired ? wg / 2 : wg / RR;                              // this warpgroup's row and query tile of the item
+      const int wr = paired ? wg % 2 : wg % RR, wq = paired ? wg / 2 : wg / RR;
       int qt, row0, h, cmb;
       if (!itemAt(k, qt, row0, h, cmb)) break;
       if constexpr (RB && SPLIT_TAIL) {
@@ -699,7 +711,7 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
       auto attend = [&](int t, auto width) {
         constexpr int N = decltype(width)::value;
         const int s = u % NST;
-        barWait(full + s, (u / NST) & 1);
+        if constexpr (!lateWait) barWait(full + s, (u / NST) & 1);
         const uint32_t st = su(smem) + s * stageBytes;
         const uint32_t bt = RB ? su(smem) + (uint32_t)(biasOffset + (wq * tiles + t) * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
         uint32_t S[N / 4];
@@ -722,9 +734,13 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
 #pragma unroll
           for (int j = 0; j < N / 4; ++j) S[j] = 0;
         }
+        const uint32_t addr = st + (RB ? 0 : TQ * BIAS_B) + (uniformKV ? kvOff : wr * KV_ROW);
         const uint32_t kS = KEEP_KV ? su(smem) + NST * STG + t * KV_ROW
-                                    : st + (RB ? 0 : TQ * BIAS_B) + wr * KV_ROW;
+                                    : uniformKV ? __shfl_sync(~0u, addr, 0) : addr;
         const uint32_t vS = kS + K_B;
+        // A resident plane has already passed bBar. Its matrix loads
+        // and padding mask are independent of this stage's K and V.
+        if constexpr (lateWait) barWait(full + s, (u / NST) & 1);
         // Load the next bias while PV still owns the preceding
         // stage. Drain it before issuing QK and before rescaling O.
         if constexpr (overlap) {
