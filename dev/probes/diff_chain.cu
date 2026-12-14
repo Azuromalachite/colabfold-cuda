@@ -66,6 +66,7 @@ __global__ void packWave(const half* w, half* wt, int k) {
 template<bool E8, bool Wide = false>
 void bench(FILE* file, int mode = 0) {
   constexpr int D = 768, I = 1536;
+  const bool solo = getenv("CHAIN_UP_ONLY") && atoi(getenv("CHAIN_UP_ONLY"));
   const int n = getenv("CHAIN_N") ? atoi(getenv("CHAIN_N")) : 261;
   if (n < 200 || n > 1400) { fprintf(stderr, "expected 200..1400 tokens\n"); exit(2); }
   const int rows = Wide ? (5 * n + 15) / 16 * 16 : 5 * n, len = rows * D;
@@ -101,11 +102,20 @@ void bench(FILE* file, int mode = 0) {
     packWave<<<blocks * D * D / 256, 256, 0, STREAM>>>(wo, ot, D);
     packWave<<<blocks * D * I / 256, 256, 0, STREAM>>>(down, dt, I);
   }
-  auto x = init<T>(len, 0), z = init<T>(len * 2, 0);
+  auto x = init<T>(len, solo ? (E8 ? 24.f : 1.5f) : 0.f), z = init<T>(len * 2, 0);
   auto y = init<half>(len, 0), gate = init<half>(n * ldg, 2), affine = init<half>(n * lds, 2);
   auto act = init<float>(len, 0), initial = init<float>(len, 2);
+  auto upProject = [&](int i) {
+    if constexpr (E8) {
+      if (ct) upsw90::runCt(x, up + i * size, z, rows, 1.f / 4096, 4.f);
+      else upsw90::launchPers<128, 4>(x, up + i * 2 * D * I, z, rows, D, I, 1.f / 4096, 4.f);
+    } else {
+      if (ct) upsw90::runCt(x, up + i * size, z, rows);
+      else upsw90::launchPersF16<128, 4>(x, up + i * 2 * D * I, z, rows, D, I);
+    }
+  };
   auto run = [&] {
-    diffpdl::Scope overlap(!Wide || mode);
+    diffpdl::Scope overlap(!solo && (!Wide || mode));
     for (int i = 0; i < blocks; ++i) {
       auto norm = [&](int r) {
         half* scale = affine + 2 * r * D;
@@ -127,18 +137,16 @@ void bench(FILE* file, int mode = 0) {
               CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         }
       };
-      norm(2 * i);
+      if (!solo) norm(2 * i);
       if constexpr (Wide) {
-        project(std::integral_constant<int, D>{}, x, wo, ot, mode & 1);
-        norm(2 * i + 1);
+        if (!solo) project(std::integral_constant<int, D>{}, x, wo, ot, mode & 1);
+        if (!solo) norm(2 * i + 1);
       }
+      upProject(i);
+      if (solo) continue;
       if constexpr (E8) {
-        if (ct) upsw90::runCt(x, up + i * size, z, rows, 1.f / 4096, 4.f);
-        else upsw90::launchPers<128, 4>(x, up + i * 2 * D * I, z, rows, D, I, 1.f / 4096, 4.f);
         dgemm90::launchFp8Ct<192, 6>(z, down + i * D * I, y, rows, D, I, 1.f / 1024);
       } else {
-        if (ct) upsw90::runCt(x, up + i * size, z, rows);
-        else upsw90::launchPersF16<128, 4>(x, up + i * 2 * D * I, z, rows, D, I);
         if constexpr (Wide) project(std::integral_constant<int, I>{}, z, down, dt, mode & 2);
         else dgemm90::launchF16Ct<1, 152, 8, 1>(z, down + i * D * I, y, rows, D, I);
       }
@@ -169,20 +177,37 @@ void bench(FILE* file, int mode = 0) {
     float ms;
     CK(cudaEventElapsedTime(&ms, start, stop));
     if (j >= 4) times.push_back(ms * 1000 / (blocks * reps));
+    if (solo) {
+      std::vector<T> output(2 * len);
+      CK(cudaMemcpy(output.data(), z, output.size() * sizeof(T), cudaMemcpyDeviceToHost));
+      if (fwrite(output.data(), sizeof(T), output.size(), file) != output.size()) exit(4);
+      continue;
+    }
     std::vector<float> result(len);
     CK(cudaMemcpy(result.data(), act, len * sizeof(float), cudaMemcpyDeviceToHost));
     for (float v : result) if (!std::isfinite(v)) exit(3);
     if (fwrite(result.data(), sizeof(float), len, file) != len) exit(4);
   }
   CK(cudaGraphExecDestroy(exec));
+  if (solo) {
+    // All timed launches reuse z. Check each weight set separately as well.
+    std::vector<T> output(2 * len);
+    for (int i = 0; i < blocks; ++i) {
+      upProject(i);
+      CK(cudaMemcpyAsync(output.data(), z, output.size() * sizeof(T), cudaMemcpyDeviceToHost, STREAM));
+      CK(cudaStreamSynchronize(STREAM));
+      if (fwrite(output.data(), sizeof(T), output.size(), file) != output.size()) exit(4);
+    }
+  }
   std::sort(times.begin(), times.end());
   if constexpr (Wide) {
     checkBlas(cublasDestroy(handle));
     printf("wave mode %d ", mode);
   }
+  if (solo) printf("up only (PDL off) ");
   printf("%d tokens %s ", n, ct ? "transposed" : "original");
-  printf("%d-bit mask %d median %.3f us/chain [%.3f, %.3f]\n",
-         E8 ? 8 : 16, diffpdl::mask(), times[4], times.front(), times.back());
+  printf("%d-bit mask %d median %.3f us/%s [%.3f, %.3f]\n",
+         E8 ? 8 : 16, diffpdl::mask(), times[4], solo ? "up" : "chain", times.front(), times.back());
 }
 
 int main(int argc, char** argv) {

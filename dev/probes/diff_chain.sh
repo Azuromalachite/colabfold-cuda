@@ -14,7 +14,37 @@ i = src.index("\ngatedAddAdaLnSamplesK(")
 print(src[src.rindex("template <", 0, i):src.index("\n}", i) + 2])
 PY
 } >"$d/norm.cuh"
-nvcc -arch=sm_90a -O2 -std=c++17 --use_fast_math -I"$d" -Iaf3/src dev/probes/diff_chain.cu -o "$d/probe" -lcuda -lcublas
+build_probe() {
+  nvcc -arch=sm_90a -O2 -std=c++17 --use_fast_math -I"$2" -I"$d" -Iaf3/src \
+    dev/probes/diff_chain.cu -o "$d/$1" -lcuda -lcublas
+}
+if [[ -n ${CHAIN_VARIANT:-} ]]; then
+  # Compare one scratch implementation to the checkout with identical launches.
+  [[ -f $CHAIN_VARIANT/upswiglu90.cuh || -f $CHAIN_VARIANT/denoisegemm90.cuh || -f $CHAIN_VARIANT/norm.cuh ]] ||
+    { echo "CHAIN_VARIANT needs upswiglu90.cuh, denoisegemm90.cuh or norm.cuh" >&2; exit 2; }
+  build_probe A af3/src &
+  pid=$!
+  status=0
+  build_probe B "$CHAIN_VARIANT" || status=$?
+  wait "$pid" || status=$?
+  if (( status )); then exit "$status"; fi
+  export CHAIN_CT=${CHAIN_CT:-1}
+  cases=(8 16)
+  if [[ ${CHAIN_WAVE:-0} == 1 ]]; then cases=(3); fi
+  if (( !$# )); then set -- 15; fi
+  for bits in "${cases[@]}"; do
+    for mask in "$@"; do
+      for arm in A B B A; do
+        printf '%s ' "$arm"
+        AF3_DIFF_PDL="$mask" "$d/$arm" "$bits" "$d/result"
+        if [[ -f $d/ref ]]; then cmp "$d/ref" "$d/result"; else mv "$d/result" "$d/ref"; fi
+      done
+      rm "$d/ref"
+    done
+  done
+  exit 0
+fi
+build_probe probe af3/src
 if (( !$# )); then set -- 7; fi
 if [[ ${CHAIN_WAVE:-0} == 1 ]]; then
   for mask in "$@"; do

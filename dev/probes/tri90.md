@@ -444,6 +444,39 @@ transposed label identifies the SwiGLU layout, held constant within each
 length. Use 375–393 tokens for the 104-row tile and 519–537 for 144 rows.
 The full forward keeps cuBLAS QKV at these lengths in both arms.
 
+### Compare a scratch diffusion kernel to the checkout
+
+Set `CHAIN_VARIANT` to an absolute directory containing a modified
+`upswiglu90.cuh`, `denoisegemm90.cuh` or `norm.cuh`. For normalization
+use the fragment generated at the start of `diff_chain.sh`, including
+the sigmoid helpers and epsilon. The script compiles two small probes
+in parallel. A uses the checkout, B searches the scratch directory first.
+Neither build touches the model executable. For example, after editing
+a copy of `af3/src/upswiglu90.cuh` in `/tmp/trial`, run
+
+```bash
+export CHAIN_VARIANT=/tmp/trial
+CHAIN_UP_ONLY=1 flock /tmp/cf-lock bash dev/probes/diff_chain.sh
+flock /tmp/cf-lock bash dev/probes/diff_chain.sh
+CHAIN_WAVE=1 CHAIN_N=522 flock /tmp/cf-lock bash dev/probes/diff_chain.sh
+unset CHAIN_VARIANT
+```
+
+Each command runs ABBA and stops at the first differing byte.
+The first two use the transposed layout at 261 in both precisions.
+Use `CHAIN_CT=0` for the original layout. The third uses half mode 3
+and selects the layout by length. Variant comparisons default to mask
+15 and take precedence over `CHAIN_COMPARE`. They compare the same
+layout and mask across builds. Check that the selected path actually
+calls the changed kernel.
+
+`CHAIN_UP_ONLY=1` runs only the SwiGLU projection with fixed synthetic
+input, 24 rotating weight sets and dependent launch disabled. It saves
+the final output of each timed batch and runs each weight set separately
+outside timing for a full byte comparison. The chain instead compares
+the residual after each batch, including warmups. Run both before
+promoting an isolated win to a full forward test.
+
 ### Sweep the paired-lane grid output
 
 Run this in Bash to check every length in the three grids against the shared

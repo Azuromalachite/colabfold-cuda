@@ -10856,3 +10856,75 @@ All 2,888 comparisons of PDB, JSON and CSV files matched. Another
 of sliced inputs for the last three. Six half traces resolved
 351,472 launches without narrow math. AF3, EF2 and AF2 gates
 passed using local CCD records for the AF3 bond check.
+
+### H100 PCIe, five-sample normalization in the diffusion chain
+
+Keep the three-warp sample CTA for gatedAddAdaLnSamplesK. At 522
+tokens, counting 7.2 bytes read per element when the five samples
+share conditioning, plus 6 or 5 written, gives a streaming estimate
+of 13.45 µs half and 12.45 µs FP8 at 1.949/1.986 TB/s. The hot
+graph can keep intermediates in cache. Check the effect on adjacent
+projections with dev/probes/diff_chain.cu before rebuilding AF3.
+
+* One warp per sample, five warps per token, removed the shared
+  reduction. The isolated half kernel fell from 18.265 to 17.713 µs.
+  Pairing even and odd lanes for sums and squares gave 17.526 µs.
+  Combining the final exchange gave 17.959 and interleaving adjacent
+  tokens gave 17.605. The paired version preserved reduction order.
+  In the 24-block graph at 522, the mean of two median timings
+  rose from 72.71 to 73.81 µs per block with conditioning prefetched
+  and to 74.14 with the residual also prefetched. At 261, half fell
+  from 31.99 to 31.38 but FP8 rose from 19.81 to 20.92.
+* Sharing the sigmoids in a 96-thread token CTA cost 72.65 µs at
+  522 against 73.22 for the bracketing controls. Loading only
+  conditioning before the dependency wait cost 76.74. Splitting
+  samples 3+2 or 2+2+1 cost 72.62 or 74.67. At 261 all four
+  schedules took at least 19.96 µs FP8 against 19.39.
+* Retaining three warps per sample, tried read-only conditioning
+  loads, moving the gate before the wait, adding a partial residual
+  preload and moving both sigmoids. At 522 the range was 73.45–75.00
+  µs against controls of 73.03 and 74.12. No consistent gain at 390
+  or 261 either.
+
+All four graph cases used five samples and PDL mask 15. Final
+activation bytes matched for all 13 batches of replays per case.
+These are synthetic chain timings with attention excluded.
+
+### H100 PCIe, scheduling the transposed diffusion up projection
+
+The 192 × 192 tile in upSwigluCtK fills 112 of 114 SMs at 261
+and two waves at 522. With 768 input and 3072 projected channels,
+the useful tensor floors are 4.38/8.29 µs at 261 (FP8/half) and
+16.58 µs at 522 half. Earlier standalone medians were 10.57/17.26
+and 31.52 µs. Tested three ways to overlap TMA and compute in
+the five-sample, 24-block graph. Below are µs per block including
+normalization and the down projection. Each cell gives the mean of
+two bracketing control medians followed by three trial medians.
+
+| Load schedule | 261 FP8 | 261 half | 522 half |
+|---|---|---|---|
+| Only issuer waits | 19.13 → 19.38 / 19.50 / 19.24 | 31.93 → 32.25 / 31.36 / 31.67 | 71.47 → 73.17 / 73.33 / 73.77 |
+| Fourth warp group | 19.50 → 19.61 / 19.76 / 19.59 | 32.10 → 32.28 / 32.27 / 32.85 | 74.62 → 74.46 / 74.32 / 74.64 |
+| Parallel first loads | 19.32 → 19.30 / 19.12 / 19.95 | 31.55 → 32.14 / 32.52 / 33.24 | 74.43 → 74.27 / 75.26 / 74.93 |
+
+The first schedule used nonblocking arrivals on a named barrier
+per stage with warp 0, warp 4 or a rotating leader waiting to
+refill. The second used 32 producer and 160 consumer registers,
+one release per consumer warp and 1, 0 or 2 groups outstanding
+at release. No spills. The third assigned four warps to initial
+weight and input loads, then distributed refills too, then spread
+issuers across all three warp groups. All activation comparisons
+matched. Keep the 384-thread CTA and single issuer. The small
+261 half win with warp 4 was within batch variation.
+
+Also tried changing the FP8 weight packing to spread each warp's
+eight output channels four bytes apart in the 32-byte swizzle.
+This reduces collisions between lanes writing the same row.
+To separate rows too, reversed the store order for the top half
+of each warp with a byte permutation, then tried shifts instead.
+At 261, standalone ABBA medians averaged 10.48 µs for the original
+and 10.81 / 10.75 / 10.77 µs for these layouts, against the 4.38 µs
+tensor floor. The corresponding graph times were 19.06 vs 19.44 /
+19.76 / 19.56 µs. All output checks matched. Keep contiguous
+channels. See CHAIN_VARIANT in dev/probes/tri90.md for repeating
+the standalone and graph comparisons with a scratch header.
