@@ -7549,3 +7549,87 @@ sizes. All 2204 PDB, JSON and CSV comparisons matched the first
 old call at the same size and precision. No precision change.
 AF3, EF2 and AF2 gates passed. The four --no-fp8 traces resolved
 235799 launches with zero narrow instructions.
+
+### H100 PCIe, column attention output and linear transition
+
+The old dispatch estimated the fused grid in full 64-position
+tiles before deciding whether to pack tails. At 522 it predicted
+21 waves against 19 standalone. Packing four tails of 16 reduces
+the fused grid to 19. At 261, six becomes five. The fused kernel
+can avoid a full BF16 pair write and read at each of 592 calls.
+The same input and projection math applies in both modes.
+
+The earlier edge trial above changed results. Forcing the original
+four-lane reduction now changed 1387 bytes at 522 on synthetic data.
+For newly eligible grids reread the updated BF16 pair from shared
+memory after a warp barrier, sum eight channels per lane and use
+trans90K's XOR order 8, 4, 2, 1. Retain the rounded pair fragments
+for the affine transform. Keep the four-lane reduction on grids
+that already used it. No change to AF2 ReLU dispatch.
+
+At 522, times in µs for the two kernels together versus fused
+
+* Register fragments and the 16-lane reduction, 454.99 → 450.30.
+  Preloading all eight vectors, 453.13 → 447.44. Unrolling only
+  four rows, 453.18 → 446.60.
+* Give the producer six weight slots by keeping just one pair
+  tile per consumer. 448.41 → 463.94. Unroll two slices to give
+  static slot assignments, 453.96 → 452.84. Four, 454.11 → 459.61.
+  Waiting for the store before loading the next pair hurts.
+* Keep both pair tiles and four weight slots. Recompute the start
+  from the tile index. Two hidden slices, 451.84 → 440.08. Four
+  slices span exactly three laps of the ring and make the slot of
+  every operation a constant, 456.30 → 422.74. Keep this schedule
+  for both SwiGLU paths. No spills.
+
+On 114 SMs allow the new path for one whole chunk only when the
+packed grid fits in at most the standalone wave count. Exclude
+the five-full-tile band where the probe gave 0.988–1.005×.
+Use bash dev/probes/toutgin90.sh --column for newly eligible
+lengths. PROBE_BIAS=1 adds gate and output biases. All 77 lengths
+in 193–208, 257–268, 274–288, 391–400, 457–464, 513–525 and
+643–645 matched the separate path bytewise. Seven bias checks
+also matched. For previously fused grids use tri90.py
+transition-gated --against HEAD --check before committing.
+Seven checks from 390 to 1305 were identical. Median times and
+floors in µs using tri90.cpp's issued tile count and H100 rates.
+Launch floor 2.07 µs.
+
+| Tokens | Old → new | Tensor | HBM | L2 | New / bound |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 118.43 → 113.07 | 43.9 | 26.9 | 29.3 | 2.58× |
+| 280 | 135.15 → 131.40 | 49.8 | 30.9 | 33.2 | 2.64× |
+| 390 | 212.35 → 205.39 | 96.3 | 59.8 | 63.5 | 2.13× |
+| 394 | 255.47 → 247.97 | 97.3 | 61.0 | 64.3 | 2.55× |
+| 458 | 351.65 → 334.19 | 131.2 | 82.4 | 86.4 | 2.55× |
+| 522 | 458.89 → 426.86 | 170.2 | 106.9 | 111.8 | 2.51× |
+| 600 | 540.40 → 509.21 | 225.2 | 141.2 | 147.6 | 2.26× |
+| 645 | 703.79 → 655.86 | 261.2 | 163.2 | 171.0 | 2.51× |
+| 783 | 971.86 → 924.70 | 378.9 | 240.3 | 248.2 | 2.44× |
+| 1024 | 1614.86 → 1515.00 | 647.3 | 410.9 | 423.5 | 2.34× |
+| 1305 | 2561.24 → 2417.75 | 1056.9 | 667.1 | 690.4 | 2.29× |
+
+AF3 warm medians in ms on 5CAJ-A with MSA. Lengths use 261,
+2×195, 2×261, 3×200 and 3×261 residues. One complex, 11 trunk
+passes, 200 steps, five samples, seed 0. Two resident servers,
+three ABBA groups after warmup. Old is 109a823f. Both ratios
+use 28175e1d default.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 946.75 → 945.45 | 1.450× | 1074.55 → 1075.90 | 1.275× |
+| 390 | 2588.4 | 1732.00 → 1726.45 | 1.499× | 1936.85 → 1933.65 | 1.339× |
+| 522 | 4217.0 | 2779.45 → 2765.00 | 1.525× | 3125.70 → 3104.55 | 1.358× |
+| 600 | 5464.4 | 3557.35 → 3548.60 | 1.540× | 4020.80 → 4011.65 | 1.362× |
+| 783 | 9491.3 | 6159.60 → 6137.20 | 1.547× | 6994.55 → 6970.75 | 1.362× |
+
+Geometric means were 1.512× and 1.339× against baseline,
+1.0032× and 1.0026× against 109a823f. At 261, half lost
+1.35 ms despite a 1.15 ms trunk saving. The 783 case saved
+time in all six paired groups. Board energy was noisy across
+lengths. At 522 CUPTI showed 592 fused launches replacing
+592 column output and 592 standalone transition launches.
+The five --no-fp8 instruction checks resolved all 298910
+launches with no narrow instructions. All 2698 PDB, JSON and
+CSV comparisons matched the first old call per length and
+mode bytewise. AF3, EF2 and AF2 gates passed.

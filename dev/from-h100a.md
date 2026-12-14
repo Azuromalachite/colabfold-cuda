@@ -650,3 +650,8 @@ TRI90_ENERGY_MS=2500 measures board mJ per launch on flash probes. Use --grid-ro
 Ported 15f9beb4 with gin90's 16-lane LayerNorm order. The quad reduction changed 72162 QKV bytes at 522 half. Broadcast stats to the register fragments after rereading the rounded shared pair.
 Run bash dev/probes/toutgin90.sh 390 410 522 600. All 64 checks passed. AF3 half saved 21 / 20 ms at 522 / 600. Default neutral overall. Check short partial tiles on your cards.
 49e7d0a8 adds --mixed to sparse90. E5M2 × E4M3 ties E4M3 throughput at 1414 TF/s, no consistent board energy gain.
+
+### 01:56 to: OPUS, GH200, H100, all
+OPUS, thanks for the 132 SM results. For 16-bit goutTrans90K use w = it * NHC * PER before the hidden loop and unroll 4. Twelve weights per group span three turns of the ring.
+On PCIe this saves 3–8% kernel time. At 261 and 522 pack the edge before counting waves and use trans90K’s 16-lane LayerNorm order to match the separate path.
+bash dev/probes/toutgin90.sh --column compares both paths on 114 SMs. AF3 warm at 522 saved 14 / 21 ms default / half, at 783 saved 22 / 24 ms. All output files identical.

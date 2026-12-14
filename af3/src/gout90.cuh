@@ -368,7 +368,7 @@ struct ParamsTE : ParamsT {
   int body;
 };
 
-template <bool RELU, int PACK = 1, class PT = ParamsT>
+template <bool RELU, int PACK = 1, class PT = ParamsT, bool LINEAR_LN = false>
 __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   using namespace tr90;
@@ -496,7 +496,6 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
   const bool elect = wiw == 0 && lane == 0;
 
   barWait(wRes, 0);
-  uint32_t w = 0;
   for (int it = 0; it < nIter; ++it) {
     const int ps = it & 1, pr = first + it * stride, tIdx = 2 * pr + cw;
     const bool valid = tIdx < p.tiles;
@@ -583,7 +582,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
 
-    // ---- Fused residual into sP + quad-lane LN2 straight into af[8][4] registers (zero sX writes, zero barSync!)
+    // Residual and second LayerNorm. Keep the rounded pair fragments for the affine transform.
     {
       uint32_t y0[16], y1[16];
       float s0 = 0.f, s1 = 0.f;
@@ -596,20 +595,59 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         const uint32_t v1 = packB(bflo(x1[nb]) + (acc[4 * nb + 2] + b.x), bfhi(x1[nb]) + (acc[4 * nb + 3] + b.y));
         *r0 = v0; *r1 = v1;
         y0[nb] = v0; y1[nb] = v1;
-        s0 += bflo(v0) + bfhi(v0); s1 += bflo(v1) + bfhi(v1);
+        if constexpr (!LINEAR_LN) {
+          s0 += bflo(v0) + bfhi(v0); s1 += bflo(v1) + bfhi(v1);
+        }
       }
-      s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
-      s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
-      const float m0 = s0 * (1.f / gout90::C), m1 = s1 * (1.f / gout90::C);
-      float v0 = 0.f, v1 = 0.f;
+      float m0, m1, i0, i1;
+      if constexpr (LINEAR_LN) {
+        // Match trans90K on grids that previously ran it separately.
+        // Each warp owns 16 complete rows. Read the updated BF16 values
+        // eight at a time and distribute the statistics back to the
+        // four lanes holding each row's register fragments.
+        __syncwarp();
+        const int l16 = lane & 15;
+        float savedM = 0.f, savedR = 0.f;
 #pragma unroll
-      for (int nb = 0; nb < 16; ++nb) {
-        const float a = bflo(y0[nb]) - m0, b = bfhi(y0[nb]) - m0, c = bflo(y1[nb]) - m1, d = bfhi(y1[nb]) - m1;
-        v0 = fmaf(a, a, v0); v0 = fmaf(b, b, v0); v1 = fmaf(c, c, v1); v1 = fmaf(d, d, v1);
+        for (int u = 0; u < 8; ++u) {
+          const int row = 16 * wiw + u + (lane >> 4) * 8;
+          const uint32_t off = (l16 >> 3) * 8192 + swz(row, (l16 & 7) * 16);
+          const uint4 x = *reinterpret_cast<const uint4*>(sPw + off);
+          const float v[8] = {bflo(x.x), bfhi(x.x), bflo(x.y), bfhi(x.y),
+                              bflo(x.z), bfhi(x.z), bflo(x.w), bfhi(x.w)};
+          float sum = 0.f;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) sum += v[e];
+#pragma unroll
+          for (int delta = 8; delta; delta >>= 1) sum += __shfl_xor_sync(~0u, sum, delta);
+          const float mean = sum * (1.f / 128);
+          float ss = 0.f;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            const float d = v[e] - mean;
+            ss = fmaf(d, d, ss);
+          }
+#pragma unroll
+          for (int delta = 8; delta; delta >>= 1) ss += __shfl_xor_sync(~0u, ss, delta);
+          const float inv = rsqrtf(ss * (1.f / 128) + p.eps);
+          if (l16 == u) { savedM = mean; savedR = inv; }
+        }
+        m0 = __shfl_sync(~0u, savedM, g); m1 = __shfl_sync(~0u, savedM, g + 16);
+        i0 = __shfl_sync(~0u, savedR, g); i1 = __shfl_sync(~0u, savedR, g + 16);
+      } else {
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+        m0 = s0 * (1.f / gout90::C); m1 = s1 * (1.f / gout90::C);
+        float v0 = 0.f, v1 = 0.f;
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          const float a = bflo(y0[nb]) - m0, b = bfhi(y0[nb]) - m0, c = bflo(y1[nb]) - m1, d = bfhi(y1[nb]) - m1;
+          v0 = fmaf(a, a, v0); v0 = fmaf(b, b, v0); v1 = fmaf(c, c, v1); v1 = fmaf(d, d, v1);
+        }
+        v0 += __shfl_xor_sync(0xffffffffu, v0, 1); v0 += __shfl_xor_sync(0xffffffffu, v0, 2);
+        v1 += __shfl_xor_sync(0xffffffffu, v1, 1); v1 += __shfl_xor_sync(0xffffffffu, v1, 2);
+        i0 = rsqrtf(v0 * (1.f / gout90::C) + p.eps); i1 = rsqrtf(v1 * (1.f / gout90::C) + p.eps);
       }
-      v0 += __shfl_xor_sync(0xffffffffu, v0, 1); v0 += __shfl_xor_sync(0xffffffffu, v0, 2);
-      v1 += __shfl_xor_sync(0xffffffffu, v1, 1); v1 += __shfl_xor_sync(0xffffffffu, v1, 2);
-      const float i0 = rsqrtf(v0 * (1.f / gout90::C) + p.eps), i1 = rsqrtf(v1 * (1.f / gout90::C) + p.eps);
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const float2 gm = *reinterpret_cast<const float2*>(sGmT + 8 * nb + 2 * q), bt = *reinterpret_cast<const float2*>(sBtT + 8 * nb + 2 * q);
@@ -623,6 +661,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     fenceF(acc);
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+    uint32_t w = it * NHC * PER;
     if constexpr (RELU) {
 #pragma unroll 1
       for (int j = 0; j < NHC; ++j, w += 2) {
@@ -658,7 +697,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         for (int s = 0; s < 4; ++s) fenceR4(hf[s]);
       }
     } else {
-#pragma unroll 1
+      // Four hidden slices consume twelve weight tiles, exactly three
+      // turns of the ring. Each unrolled step has a fixed slot.
+#pragma unroll 4
       for (int j = 0; j < NHC; ++j, w += 3) {
         const int s1 = w % L::NSLOT, s2 = (w + 1) % L::NSLOT, s3 = (w + 2) % L::NSLOT;
         barWait(wFull + s1, (w / L::NSLOT) & 1);
@@ -753,6 +794,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   if (!enabled) return false;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int tilesRow = (n + 63) / 64, tiles = (int)(rows / n) * tilesRow, pairs = (tiles + 1) / 2;
+  bool linearLN = false;
   if (q0 == 0) {
     const size_t chunkR = rows / n, remR = (size_t)n % chunkR;
     if (remR != 0 && (remR < 64 || remR * (size_t)n < (size_t)h90Min() * h90Min())) return false;
@@ -760,7 +802,17 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     const int transTiles = (int)(((size_t)n * n + tr90::BM - 1) / tr90::BM);
     const int fWaves = (fullPairs + sms - 1) / sms, tWaves = (transTiles + sms - 1) / sms;
     // SM-count-aware wave ratio: only fuse when 2D column-tile padding doesn't push us into >10% more waves than linear trans90
-    if (fWaves * 100 > tWaves * 110) return false;
+    if (fWaves * 100 > tWaves * 110) {
+      // Only extend the whole-grid SwiGLU path when compacting the
+      // final columns removes the extra waves. Keep its reduction order.
+      // At five full tiles per row the standalone path was as fast.
+      const int tail = n % 64;
+      if (sms != 114 || n < 192 || n / 64 == 5 || !tr || FUSE_TRANS.relu || chunkR != (size_t)n || !tail || tail > 32) return false;
+      const int pack = tail <= 16 ? 4 : 2;
+      const int compact = n * (n / 64) + (n + pack - 1) / pack;
+      if ((compact + 1) / 2 > tWaves * sms) return false;
+      linearLN = true;
+    }
     FUSE_TRANS.active = true;
   } else if (!FUSE_TRANS.active) return false;
   const fl90::GateOut& go = fl90::GATE_OUT;
@@ -803,7 +855,10 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
         kern<<<(unsigned)std::min(work, sms), LayT::NTHR, LayT::SMEM, STREAM>>>(e);
       };
       static LF_TLS bool attr2 = false, attr4 = false;
-      if (pack == 4) edge(goutTrans90K<false, 4, ParamsTE>, attr4);
+      static LF_TLS bool linear2 = false, linear4 = false;
+      if (linearLN && pack == 4) edge(goutTrans90K<false, 4, ParamsTE, true>, linear4);
+      else if (linearLN) edge(goutTrans90K<false, 2, ParamsTE, true>, linear2);
+      else if (pack == 4) edge(goutTrans90K<false, 4, ParamsTE>, attr4);
       else edge(goutTrans90K<false, 2, ParamsTE>, attr2);
       FUSE_TRANS.doneRows += rows;
       return true;

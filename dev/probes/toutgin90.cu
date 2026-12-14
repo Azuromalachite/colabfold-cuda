@@ -1,4 +1,5 @@
-// Compare incoming triangle + grid input against the fused path.
+// Compare separate and fused incoming triangle + grid input or
+// column attention output + transition.
 // Synthetic K-major weights, no model files. See toutgin90.sh.
 #include <cstdio>
 #include <cstring>
@@ -21,7 +22,7 @@
   } while (0)
 #define LF_TLS thread_local
 #define lfExit exit
-constexpr float LOG2E = 1.4426950408889634f;
+[[maybe_unused]] constexpr float LOG2E = 1.4426950408889634f;
 cudaStream_t STREAM;
 bool fp8;
 bool hopperKernels() { return true; }
@@ -36,7 +37,15 @@ namespace ptc {
 const half* kMajor(const half* w, int, int) { return w; }
 }  // namespace ptc
 #include "helpers.cuh"
+#ifdef CHECK_COLUMN
+#include <map>
+#include <functional>
+std::vector<std::function<void()>> FORGET_HOOKS;
+#include <trans90.cuh>
+#include <gout90.cuh>
+#else
 #include <tout90.cuh>
+#endif
 template <class T>
 T* alloc(size_t n, float scale = 0, float offset = 0) {
   T* p;
@@ -75,9 +84,43 @@ int main(int argc, char** argv) {
   long length = strtol(argv[1], &endptr, 10);
   if (*endptr || length < 64 || length > 1400 || (strcmp(argv[2], "8") && strcmp(argv[2], "16"))) return 2;
   fp8 = atoi(argv[2]) == 8;
-  const int n = int(length), np = trianglePlaneSize(n), stride = (n + 7) / 8 * 8;
-  size_t count = size_t(n) * n, qsize = (count + 128) * 512, bsize = size_t(n) * stride * 4;
+  const int n = int(length);
+  const size_t count = size_t(n) * n;
   using bf = __nv_bfloat16;
+#ifdef CHECK_COLUMN
+  int sms;
+  CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+  const int pairs = (n * ((n + 63) / 64) + 1) / 2;
+  const int waves = (pairs + sms - 1) / sms;
+  const int linear = ((count + tr90::BM - 1) / tr90::BM + sms - 1) / sms;
+  if (waves * 100 <= linear * 110) {
+    fprintf(stderr, "n=%d already uses fused LayerNorm. Use tri90.py transition-gated.\n", n);
+    return 2;
+  }
+  bf *x = alloc<bf>(count * 128, 2), *pair[2] = {alloc<bf>(count * 128), alloc<bf>(count * 128)};
+  half* gathered = alloc<half>(count * 128, 1);
+  float *g = alloc<float>(128, .5, 1), *b = alloc<float>(128, .125);
+  half *wo = alloc<half>(128 * 128, .05), *w1 = alloc<half>(128 * 1024, .08), *w2 = alloc<half>(512 * 128, .05);
+  fl90::GATE_OUT.att = true;
+  fl90::GATE_OUT.Wq = alloc<half>(128 * 512, .08);
+  fl90::GATE_OUT.gamma = g;
+  fl90::GATE_OUT.beta = b;
+  const bool bias = getenv("PROBE_BIAS") != nullptr;
+  fl90::GATE_OUT.qb = bias ? alloc<float>(512, .1) : nullptr;
+  const float* ob = bias ? alloc<float>(128, .1) : nullptr;
+  auto run = [&](int f) {
+    auto p = reinterpret_cast<float*>(pair[f]);
+    gout90::FUSE_TRANS = {bool(f), false, false, 0, g, b, nullptr, nullptr, w1, w2};
+    if (!gout90::run(true, gathered, wo, ob, p, n, 0, count, true)) exit(3);
+    if (f && gout90::FUSE_TRANS.doneRows != count) {
+      fprintf(stderr, "No column fusion at n=%d on %d SMs.\n", n, sms);
+      exit(4);
+    }
+    if (!f && !tr90::run(true, p, count, 128, 512, g, b, w1, w2)) exit(5);
+  };
+#else
+  const int np = trianglePlaneSize(n), stride = (n + 7) / 8 * 8;
+  const size_t qsize = (count + 128) * 512, bsize = size_t(n) * stride * 4;
   bf *prod = alloc<bf>(size_t(np) * np * 128, 2), *x = alloc<bf>(count * 128, 2);
   float *g = alloc<float>(128, .5, 1), *b = alloc<float>(128, .125);
   half *wo = alloc<half>(128 * 128, .05), *wg = alloc<half>(128 * 128, .08), *wq = alloc<half>(512 * 128, .1),
@@ -108,16 +151,23 @@ int main(int argc, char** argv) {
         exit(4);
     }
   };
+  bf* pair[2] = {arm[0].pair, arm[1].pair};
+#endif
   for (int f : {0, 1}) {
-    CK(cudaMemcpy(arm[f].pair, x, count * 256, cudaMemcpyDeviceToDevice));
+    CK(cudaMemcpy(pair[f], x, count * 256, cudaMemcpyDeviceToDevice));
     run(f);
   }
   CK(cudaDeviceSynchronize());
-  const auto dp = diff(arm[0].pair, arm[1].pair, count * 256);
+  const auto dp = diff(pair[0], pair[1], count * 256);
+#ifdef CHECK_COLUMN
+  printf("n=%d column diff pair=%zu ", n, dp);
+  if (dp) {
+#else
   const auto dq = diff(arm[0].out, arm[1].out, qsize * 2);
   const auto db = diff(arm[0].bias, arm[1].bias, bsize * 2);
   printf("n=%d bits=%s diff pair=%zu qkv=%zu bias=%zu ", n, argv[2], dp, dq, db);
   if (dp || dq || db) {
+#endif
     puts("FAILED");
     return 1;
   }
@@ -130,7 +180,7 @@ int main(int argc, char** argv) {
   for (int i = 0; i < 80; i++)
     for (int j : {0, 1}) {
       int f = (i & 1) ^ j;
-      CK(cudaMemcpy(arm[f].pair, x, count * 256, cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(pair[f], x, count * 256, cudaMemcpyDeviceToDevice));
       CK(cudaEventRecord(start));
       for (int k = 0; k < 8; k++) run(f);
       CK(cudaEventRecord(end));
