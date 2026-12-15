@@ -1,6 +1,6 @@
 // H100 AF3 diffusion projection probe, microseconds per call.
 // nvcc -arch=sm_90a -O2 --use_fast_math -std=c++17 dev/probes/dgemm90.cu -lcuda -lcublas -o /tmp/dg
-// Add -DPROBE_QKV to compare persistent QKVG against cuBLAS at 2624, 3920 and 6528 rows.
+// Add -DPROBE_QKV to compare persistent QKVG against cuBLAS at 1312, 2624, 3920 and 6528 rows.
 // for shape in '768 768' '768 1536' '3072 768'; do /tmp/dg 1312 $shape; done
 // M = round_up(5 * tokens, 16). Labels give warpgroups x rows and pipeline stages.
 // Floors use the local 114-SM F16 MAC and HBM rates, excluding launch time.
@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
   if (N != 3072 || K != 768 || sms != 114) return 2;
   if (getenv("PROBE_OCCUPANCY")) {
-    constexpr int bytes = 3 * 384 * 128 + 2 * 192 * 192 + 128;
+    constexpr int bytes = 4 * 384 * 128 + 128;
     CK(cudaFuncSetAttribute(tokenProductK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
     cudaFuncAttributes attr{};
     CK(cudaFuncGetAttributes(&attr, tokenProductK<false>));
@@ -109,7 +109,10 @@ int main(int argc, char** argv) {
     }
   }
   auto persist = [](const half* x, const half* w, half* y, int rows, int, int) {
-    launchTokenProduct<false>(x, w, y, rows);
+    if (rows > 8 * 152 && rows <= 7 * 192) {
+      diffpdl::Scope overlap(true);
+      launchTokenProduct<false, true>(x, w, y, rows);
+    } else launchTokenProduct<false>(x, w, y, rows);
   };
   std::vector<Arm> arms = {{"cublas", ref}, {"persist192", persist}};
 #elif defined(PROBE_HALF_ACC)
@@ -130,13 +133,23 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&p, count * 2));
     return p;
   };
-  auto x = alloc(X * R), w = alloc(W * R), wt = alloc(W * R), y = alloc(Y);
+  // Catch a direct store escaping the last partially filled tile.
+  const size_t guard = 192 * N;
+  auto x = alloc(X * R), w = alloc(W * R), wt = alloc(W * R), y = alloc(Y + guard);
   std::mt19937 g(114);
   std::vector<half> a(X), b(W), t(W), base(Y), got(Y);
   auto rnd = [&]() { return __float2half(std::uniform_real_distribution<float>(-0.125f, 0.125f)(g)); };
   for (auto& v : a) v = rnd();
   for (int i = 0; i < K; ++i)
-    for (int j = 0; j < N; ++j) t[j * K + i] = b[i * N + j] = rnd();
+    for (int j = 0; j < N; ++j) {
+#ifdef PROBE_QKV
+      // Transpose the four lanes and four output pairs within each group of 32.
+      const int dest = j / 32 * 32 + j % 8 / 2 * 8 + j % 32 / 8 * 2 + j % 2;
+#else
+      const int dest = j;
+#endif
+      t[dest * K + i] = b[i * N + j] = rnd();
+    }
   for (int i = 0; i < R; ++i) {
     CK(cudaMemcpy(x + i * X, a.data(), 2 * X, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(w + i * W, b.data(), 2 * W, cudaMemcpyHostToDevice));
@@ -144,10 +157,16 @@ int main(int argc, char** argv) {
   }
   for (auto& arm : arms) {
     auto call = [&](int i) { arm.run(x + i * X, (arm.run == ref ? w : wt) + i * W, y, M, N, K); };
-    CK(cudaMemsetAsync(y, 0xff, Y * 2, STREAM));
+    CK(cudaMemsetAsync(y, 0xff, (Y + guard) * 2, STREAM));
     call(0);
     CK(cudaStreamSynchronize(STREAM));
     CK(cudaMemcpy(got.data(), y, 2 * Y, cudaMemcpyDeviceToHost));
+    std::vector<unsigned char> tail(guard * 2);
+    CK(cudaMemcpy(tail.data(), y + Y, tail.size(), cudaMemcpyDeviceToHost));
+    for (auto v : tail) if (v != 0xff) {
+      fprintf(stderr, "%s wrote past row %d\n", arm.name, M);
+      return 1;
+    }
     if (arm.run == ref) base = got;
     if (memcmp(base.data(), got.data(), Y * 2)) {
 #ifdef PROBE_HALF_ACC

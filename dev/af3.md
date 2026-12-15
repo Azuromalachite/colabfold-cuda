@@ -11488,3 +11488,80 @@ All 2,432 PDB, JSON and CSV comparisons matched byte for byte.
 All 229,044 half launches resolved with zero narrow instructions.
 AF3, EF2 and AF2 gates passed. The AF3 bond check used local CCD
 records.
+
+### Four input stages and direct QKVG stores on the 114-SM H100
+
+The half projection runs 4,800 times per AF3 forward in both modes.
+At 522 tokens it took 154 ms, against a tensor floor of 80 ms.
+Borrowed the 32-channel permutation idea from Opus a1c52ef6.
+The old 192 × 192 path already avoided register shuffles, staging
+72 KiB of output in shared memory and writing via TMA. Transpose the
+lane and pair bits during the existing weight transpose so that
+each lane can instead write eight adjacent halves per 128-bit store.
+The fourth 48 KiB input stage fits in the space released. The twelve
+K panels now turn every slot three times, so flip the barrier phase
+between tiles. The reduction order and consumer layout stay unchanged.
+
+At seven row tiles, replace W × Xᵀ with the same direct-store path.
+Keep programmatic dependent launch and wait before loading X. The
+112 blocks cover one wave. Preloading four W panels and specializing
+the loop trip count both ran slower at 1312 rows than waiting at
+the end of barrier setup. All eight padded shapes won in isolation.
+
+Longer grids use 114 persistent blocks. At 3920 and 6528 rows the
+three-stage direct store took 49.16 and 80.91 µs. A fourth stage
+gave 47.59 and 77.85. Unrolling the producer gave 48.08 and 78.61,
+waiting for two outstanding groups gave 49.68 and 80.80, and a
+single guard per 16 rows gave 48.36 and 79.31. Keep separate row
+checks. Passing the output pointer inside the grid-constant struct
+added six branches and lost the gain. Moving it to a separate
+argument restored it. With 24 rotating inputs and weights, the final
+isolated comparison against b3a6df4b in µs was
+
+| Tokens | Rows | Tensor floor | Previous | Direct |
+|---:|---:|---:|---:|---:|
+| 261 | 1312 | 8.33 | 17.11 | 16.61 |
+| 522 | 2624 | 16.66 | 32.28 | 30.67 |
+| 783 | 3920 | 24.89 | 49.93 | 47.63 |
+| 1305 | 6528 | 41.45 | 81.06 | 77.65 |
+
+The short probe includes the dependency instructions but times
+projections in isolation. Use the full forward to measure overlap.
+The QKV mode of dev/probes/dgemm90.cu checks cuBLAS bytes and a
+192-row guard after the output. All 44 padded sizes passed.
+Both 10,752-byte specializations matched their release code. A
+separate default 522 profile measured 155.34 → 150.12 ms across
+4,800 calls (two warm calls per arm).
+
+Warm AF3 forward medians in ms on repeated 5CAJ A with MSA,
+11 passes and 200 steps × 5 samples. ABBA counts exclude warmup.
+The 522 half comparison uses six blocks. The other 522 comparison
+uses four. The reference column is the default 28175e1d median.
+
+| Tokens | ABBA default / half | Reference | Default b3a6df4b → direct | Half b3a6df4b → direct |
+|---:|---:|---:|---:|---:|
+| 261 | 6 / 6 | 1371.30 | 836.40 → 834.15 | 980.55 → 977.25 |
+| 522 | 4 / 6 | 4217.00 | 2512.60 → 2511.65 | 2872.40 → 2868.85 |
+| 783 | 2 / 2 | 9491.30 | 5657.40 → 5647.75 | 6548.30 → 6540.45 |
+| 1305 | 2 / 2 | 28802.10 | 18164.60 → 18145.90 | 19551.05 → 19537.80 |
+
+Geometric mean vs 28175e1d was 1.64724× default and 1.44935×
+half. The incremental changes are small. Clock variation and six
+changed code sections in unedited triangle kernels can affect the
+whole call. At 1305 the default diffusion median saved 6.2 ms.
+
+Reproducibility caveat at 522 with --no-fp8. The completed timing
+series matched 2,565 of 2,584 PDB, JSON and CSV comparisons to
+the initial control. All 19 differences came from one control call,
+kept in the timings. Including three interrupted comparisons and a
+32-call stress run, 4/27 control and 1/59 candidate calls differed
+from the same reference. Every divergent call already had 586–828
+different rounded contact probabilities (maximum delta 0.02–0.03).
+On this single GPU af3.cu computes these from the trunk before
+diffusion. The source of that variability is unresolved. The
+unequal counts include stops on first mismatch and cannot establish
+a rate change. No approximation was introduced.
+
+All 229,044 half launches resolved with zero narrow instructions.
+The 522 default positive control found 29,386 narrow launches.
+AF3, EF2 and AF2 gates passed with local CCD records for AF3.

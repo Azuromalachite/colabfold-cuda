@@ -1664,13 +1664,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (grows) {
         bool qDone = false;
         if constexpr (std::is_same_v<T, half>) {
-          if (chain) {
-            const half* w = ptc::kMajor(Wh(wq), C, 4 * Wd);
-            dgemm90::launchF16Ct<3, 192, 4, 1>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows, 4 * Wd, C);
-            qDone = true;
-          } else if (persistentQkv) {
-            const half* w = ptc::kMajor(Wh(wq), C, 4 * Wd);
-            dgemm90::launchTokenProduct<false>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
+          if (chain || persistentQkv) {
+            const half* w = ptc::kMajor<true>(Wh(wq), C, 4 * Wd);
+            if (chain) dgemm90::launchTokenProduct<false, true>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
+            else dgemm90::launchTokenProduct<false>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
             qDone = true;
           } else if (!tok && dgemm90::useF16Qkv((int)grows, C, 4 * Wd)) {
             dgemm90::runF16Qkv(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows);
