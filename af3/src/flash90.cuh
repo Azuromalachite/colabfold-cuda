@@ -708,6 +708,11 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
       static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
       static_assert(TAIL_K == 16 || D == 32);
       constexpr bool overlap = L::PIPE && !shortQuery && SHORT_K;
+      // Two half maxima per register, as in tok90. On nine-tile FP8
+      // grids, vote on the score pairs before merging the two rows.
+      constexpr bool pairMax = MIXED && K8 && BT == 18 && SHORT_K && TAIL_K == 16;
+      static_assert(!pairMax || packedMax);
+      __half2 peaks = __float2half2_rn(-INFINITY), limit{};
       auto attend = [&](int t, auto width) {
         constexpr int N = decltype(width)::value;
         const int s = u % NST;
@@ -790,47 +795,72 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
         __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
         for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-        float t0, t1;
-        bool fullStep = true;
-        if constexpr (packedMax) {
-          // Scores are halves. A strict comparison to a float threshold is
-          // exact when the threshold is rounded toward minus infinity.
-          if (t > 0) fullStep = __any_sync(~0u, __hgt2_mask(x0, th0) | __hgt2_mask(x1, th1));
-        } else {
-          t0 = fmaxf(__low2float(x0), __high2float(x0));
-          t1 = fmaxf(__low2float(x1), __high2float(x1));
-          if (t > 0) {
-            fullStep = __any_sync(~0u, t0 > mx0 + 8.f || t1 > mx1 + 8.f);
-            if (!fullStep) { hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1); }
+        auto rescale = [&](float c0, float c1) {
+#pragma unroll
+          for (int et = 0; et < D / 8; ++et) {
+            o[4 * et] *= c0; o[4 * et + 1] *= c0;
+            o[4 * et + 2] *= c1; o[4 * et + 3] *= c1;
           }
-        }
-        if (fullStep) {
-          if constexpr (packedMax) {
-            // One lane of the half2 per query row. Only widen when rescaling.
+          l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
+        };
+        if constexpr (pairMax) {
+          if (!t || __any_sync(~0u, __hgt2_mask(x0, __low2half2(limit)) | __hgt2_mask(x1, __high2half2(limit)))) {
             __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
             both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
             both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-            t0 = __low2float(both); t1 = __high2float(both);
-            mx0 = __low2float(hn0); mx1 = __low2float(hn1);
-          } else {
-            t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
-            t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
+            both = __hmax2(both, peaks);
+            const float2 next = __half22float2(both);
+            if (t) {
+              const float2 old = __half22float2(peaks);
+              const float c0 = exp2f(old.x - next.x), c1 = exp2f(old.y - next.y);
+              rescale(c0, c1);
+            }
+            limit = __halves2half2(__float2half_rd(next.x + 8.f), __float2half_rd(next.y + 8.f));
+            peaks = both;
           }
-          if (t == 0) {
-            mx0 = __half2float(__float2half(t0)); mx1 = __half2float(__float2half(t1));
-          } else {
-            const float n0 = __half2float(__float2half(fmaxf(mx0, t0))), n1 = __half2float(__float2half(fmaxf(mx1, t1)));
-            const float c0 = exp2f(mx0 - n0), c1 = exp2f(mx1 - n1);
-            mx0 = n0; mx1 = n1;
-#pragma unroll
-            for (int et = 0; et < D / 8; ++et) { o[4 * et] *= c0; o[4 * et + 1] *= c0; o[4 * et + 2] *= c1; o[4 * et + 3] *= c1; }
-            l[0] *= c0; l[1] *= c0; l[2] *= c1; l[3] *= c1;
-          }
+          hn0 = __lows2half2(peaks, peaks);
+          hn1 = __highs2half2(peaks, peaks);
+        } else {
+          float t0, t1;
+          bool fullStep = true;
           if constexpr (packedMax) {
-            th0 = __half2half2(__float2half_rd(mx0 + 8.f));
-            th1 = __half2half2(__float2half_rd(mx1 + 8.f));
+            // Scores are halves. A strict comparison to a float threshold is
+            // exact when the threshold is rounded toward minus infinity.
+            if (t > 0) fullStep = __any_sync(~0u, __hgt2_mask(x0, th0) | __hgt2_mask(x1, th1));
+          } else {
+            t0 = fmaxf(__low2float(x0), __high2float(x0));
+            t1 = fmaxf(__low2float(x1), __high2float(x1));
+            if (t > 0) {
+              fullStep = __any_sync(~0u, t0 > mx0 + 8.f || t1 > mx1 + 8.f);
+              if (!fullStep) { hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1); }
+            }
           }
-          hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
+          if (fullStep) {
+            if constexpr (packedMax) {
+              // One lane of the half2 per query row. Only widen when rescaling.
+              __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
+              both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
+              both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
+              t0 = __low2float(both); t1 = __high2float(both);
+              mx0 = __low2float(hn0); mx1 = __low2float(hn1);
+            } else {
+              t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
+              t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
+            }
+            if (t == 0) {
+              mx0 = __half2float(__float2half(t0)); mx1 = __half2float(__float2half(t1));
+            } else {
+              const float n0 = __half2float(__float2half(fmaxf(mx0, t0))), n1 = __half2float(__float2half(fmaxf(mx1, t1)));
+              const float c0 = exp2f(mx0 - n0), c1 = exp2f(mx1 - n1);
+              mx0 = n0; mx1 = n1;
+              rescale(c0, c1);
+            }
+            if constexpr (packedMax) {
+              th0 = __half2half2(__float2half_rd(mx0 + 8.f));
+              th1 = __half2half2(__float2half_rd(mx1 + 8.f));
+            }
+            hn0 = __float2half2_rn(mx0); hn1 = __float2half2_rn(mx1);
+          }
         }
         if constexpr (join64) {
           // With the 128-byte swizzle the second N block holds the ones.

@@ -11135,3 +11135,62 @@ The default 522 trace recorded 4,800 calls to the new FP8
 specialization. The three half traces resolved 172,006 launches
 with zero narrow instructions. AF3, EF2 and AF2 gates passed.
 The bond check used local CCD records.
+
+### H100 PCIe, keeping two softmax maxima in one register
+
+At 522 tokens the AF3 trunk makes 1,184 calls to grid attention.
+The standalone FP8 grid takes about 360 µs. Its tensor, HBM and
+L2 floors are 97.3, 107.8 and 65.6 µs. Test the two-row state
+used in tok90 and the PEAKS experiment in 6bdf5731. Each lane
+owns two rows. Keep their running maxima in one half2 and the
+two downward-rounded comparison thresholds in another. Scores
+are already half. The strict comparison, FP32 scaling factors,
+product order and warp-wide decision stay the same.
+
+* Packing both rows before the vote cut the static HSET2 count
+  from 20 to 10 but put two permutes and a maximum ahead of the
+  vote. At 522 the ordinary FP8 probe took 361.09 vs 354.07 µs.
+  A balanced reduction tree gave 0.978×. The number of VHMNMX
+  instructions dropped from 65 to 47 and HMNMX2 rose from 46 to 82.
+* Testing the two half predicates directly with ballot, any and
+  all gave 0.981×, 0.983× and 0.983×. The ballot needed an extra
+  integer comparison after the vote. The other versions still
+  had a predicate combine ahead of the vote.
+* Vote on both score pairs first. Merge the rows only if the
+  warp rescales. Separate thresholds gave 1.007× in a 522 repeat
+  but only 0.951× at 390 with rising bias. Using a packed threshold
+  with one half broadcast per row gave 1.008× ordinary and 1.005×
+  with rising bias at 522. Moving the peak broadcast inside the
+  update gave 1.010× and 1.002×. The half path stayed near parity.
+
+For the nine-tile FP8 kernel with a 16-key tail, the final probe
+has 55 → 20 F2FP.F16.F32.PACK_AB, 70 → 42 HADD2.F32 and 222 → 185
+PRMT instructions in the static disassembly. There are still 20
+HSET2 and 10 VOTE.ANY. At 522 it took 355.51 vs 361.47 µs, still
+3.30× the HBM floor. Across 513–528 tokens all 16 ordinary cases
+improved, with mean speedup 1.0103×. Rising bias averaged 1.0021×.
+All 64 comparisons across both precisions and both bias patterns
+matched byte for byte. Use FLASH_VARY=1 FLASH_QBIAS=1 and
+TRI90_SOAK_MS=150 with flash8 and flash16 in dev/probes/tri90.py.
+Set FLASH_STRESS=1 for the rising bias.
+
+The production binary changed one of 1,300 device text sections.
+That section shrank from 48,768 to 46,720 bytes. In a separate
+profiled run at 522 tokens, the median time for the 1,184 calls
+fell from 487.14 to 481.785 ms over three measured ABBA blocks.
+
+Warm AF3 forward on two copies of 5CAJ A in one complex, 1,024
+MSA rows, 11 passes and 200 diffusion steps × five samples. The
+reference is cd40f20f. Speedups use the cached 4,217.0 ms median
+from 28175e1d at 522 tokens.
+
+| Mode | ABBA blocks | Trunk ms | Forward ms | Speedup |
+|---|---:|---:|---:|---:|
+| Default | 6 | 1601.60 → 1597.60 | 2521.65 → 2517.95 | 1.6748× |
+| Half | 4 | 1817.85 → 1818.30 | 2869.20 → 2869.70 | 1.4695× |
+
+Default trunk time improved in all six blocks and forward time
+in five. The half control was flat. All 874 unprofiled PDB, JSON
+and CSV comparisons matched byte for byte. The half trace resolved
+all 56,442 launches with zero narrow instructions. AF3, EF2 and
+AF2 gates passed. The AF3 bond check used local CCD records.
