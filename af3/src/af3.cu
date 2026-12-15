@@ -15,6 +15,7 @@
 #define LN_VEC_MIN_K (LF_SM_SMEM >= (164 << 10) ? 2 : 8)
 #include "common.cuh"
 #include "diffpdl.cuh"
+#define LF_AF3_RING
 #include "trunk.cuh"
 #include "atom.cuh"
 #include "diffusion.cuh"
@@ -224,6 +225,7 @@ static int foldMain(int argc, char** argv) {
   const int esmSeg = (int)M.segs.size();
   if (!esmBundle.empty()) M.loadBundle(esmBundle, "e", nullptr, "", "esm2/blocks/");   // (af3-any-model's lm/esm2.bin.zst)
   const bool haveWeights = !bundleDir.empty();
+  gout90::ring::enabled = family == "af3" && !(getenv("AF3_GT_RING") && !atoi(getenv("AF3_GT_RING")));
   AF3_HYBRID_QKV = family == "af3" && !(getenv("AF3_QKV_HYB") && !atoi(getenv("AF3_QKV_HYB")));
   bool seedGiven = false;
   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;

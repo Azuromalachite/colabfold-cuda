@@ -5,6 +5,10 @@
 // direction's 64 pair rows come and go as one box), the weight resident (K-major, 32 KB), one m64n128 product a tile, the residual
 // formed in the pair tile in shared memory and stored by TMA.
 #pragma once
+#ifdef LF_AF3_RING
+#include <cuda/annotated_ptr>
+#include "../../ef2/src/e8sat.cuh"
+#endif
 #include "gin90.cuh"
 
 namespace gout90 {
@@ -819,6 +823,10 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #endif
 }
 
+#ifdef LF_AF3_RING
+#include "goutring90.cuh"
+#endif
+
 inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool enabled = !getenv("AF3_FUSE_GOUT_TRANS") || atoi(getenv("AF3_FUSE_GOUT_TRANS")) != 0;
   if (!enabled) return false;
@@ -855,6 +863,13 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
                     { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(go.Wq, C, gin90::NQ), { (uint64_t)C, (uint64_t)gin90::NQ, 1 },
                      { (uint64_t)C * 2, (uint64_t)gin90::NQ * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+#ifdef LF_AF3_RING
+  if (ring::enabled && n >= 200 && n <= 1400 && tr && !ft.relu && !go.qb && !ob && !ft.b1 && !ft.b2 &&
+      q0 == 0 && rows == (size_t)n * n && ring::run(p, n, sms, ft, go, pair, gathered)) {
+    FUSE_TRANS.doneRows += rows;
+    return true;
+  }
+#endif
   const int n1 = ft.relu ? tr90::I : 2 * tr90::I;
   p.m1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(ft.W1, C, n1), { (uint64_t)C, (uint64_t)n1, 1 },
                     { (uint64_t)C * 2, (uint64_t)n1 * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);

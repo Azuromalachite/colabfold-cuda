@@ -13455,3 +13455,110 @@ did not produce a repeatable gain across both sizes. Kept the
 production schedule. For a larger opportunity, the 20.0/64.8 µs
 gaps before triangle input at 261/522 would be worth up to
 10.34/33.50 ms across 47 boundaries per pass if fully hidden.
+
+### H100 PCIe, one weight ring for both AF3 transition precisions
+
+Starting point 5eae1992. On this card the Opus 43b1c71b trace
+finished the 261-token column output and transition in 67.2 µs
+vs 104.4 here in default mode. Our two attention spans took
+63.7/64.4 µs vs 76.6/75.1 there. Kept our attention and adapted
+the Opus transition to use the same three 16 KB loads per hidden
+step in both modes. A 128-channel step in e4m3 or a 64-channel
+step in half consumes gate, value, down in that order. Pack the
+immutable weights once on the GPU. Compute power-of-two scales
+for the two e4m3 matrices on device, with no host readback.
+Both paths keep float accumulators and the bf16 residual.
+Half folds the LayerNorm affine into W1 with a 0.25 shift.
+Numerical approximations include packed tanh, one-pass variance
+and the rounding of transformed weights. Only AF3 whole grids
+with the supported shape and no biases use this schedule.
+AF3_GT_RING=0 disables it. The original 17–32 column tail path
+stays in place.
+
+Two warm ABBA blocks, 11 passes including the first, five samples,
+same-mode ratios vs 5eae1992. The initial port used separate weight
+maps in default mode. Its hidden scale failed the register audit.
+
+| Trial | 261 default | 261 half | 522 default | 522 half |
+|---|---:|---:|---:|---:|
+| Initial port without warpgroup alternation | 1.0455 | 1.0254 | 1.0373 | 1.0057 |
+| Initial port without the affine fold, one-pass variance or half-width up products | 1.0143 | 1.0069 | 1.0244 | 1.0086 |
+| Initial port with both | 1.0278 | 1.0100 | 1.0382 | 1.0107 |
+| Shared layout, split W2 on compact edges | 1.0267 | 1.0111 | 1.0374 | 1.0126 |
+| Shared layout, whole W2 | 1.0283 | 1.0162 | 1.0344 | 1.0134 |
+| Shared layout, split W2 everywhere | 1.0262 | 1.0107 | 1.0373 | 1.0101 |
+
+These two lengths both compact their edges, so the first and
+third shared layouts select the same schedule here. Their spread
+gives a sense of measurement variation. Kept the compact-edge split
+to overlap the low half of W2 with the second up product.
+
+CUPTI mean over 592 calls in the warm forward. The lower bound
+charges gate and output at 371.6 TMAC/s and SwiGLU at 703.3 or
+371.6 TMAC/s including scheduled padding. Compared the cubins
+before and after correcting the padding counter. Only the two
+diagnostic specializations differed.
+
+| Tokens | Default µs / floor | Half µs / floor |
+|---|---:|---:|
+| 261 | 70.56 / 26.12 (2.70x) | 92.35 / 43.85 (2.11x) |
+| 522 | 268.09 / 101.39 (2.64x) | 352.71 / 170.19 (2.07x) |
+
+Register audit with LF_E8_SAT=1. The original x4 hidden scale
+hit the ceiling 32,684 times at 261 and 348,954 at 522 in one
+warm call. Use x1 after SwiGLU and x8 before W1. For the 553-token
+ATP case, the last noncompact tile has 23 unused rows. Counting
+those reported 1,148,719 ceiling hits. Excluding them gave zero
+of 741,535,449,088 live hidden bytes, exactly 553² × 512 × 592 × 8.
+The x1, x0.25 and x0.0625 scales were all clean. Mean ligand RMS
+errors were 0.04713, 0.04802 and 0.04784 Å respectively.
+
+Validation against main 704870d2, anchor 42, seeds 1–12, five
+samples. Default / half p values at 261 were 0.364 / 0.499.
+At 522 the full-complex values were 0.705 / 0.424, single-chain
+0.178 / 0.470. All four passed, with mean pLDDT changes
+−0.02 / −0.00 and −0.05 / +0.00 respectively. No LF_E8_SAT
+ceiling hits in either length, including 247,772,971,008 and
+991,091,884,032 live hidden bytes respectively. The diagnostic
+specializations count register fragments immediately before
+use. Weight scales target at most 400 before rounding.
+
+ATP audit over eight seeds, five samples each, 33 bonds. Adding
+ATP to the single chain gives 292 tokens, where wave dispatch
+bypasses this transition. Used the 522-token homodimer plus ATP
+(553 tokens) to exercise the kernel. Mean / maximum ligand RMS
+error in Å, 5eae1992 to candidate, default 0.04674 / 0.06164 to
+0.04713 / 0.06576, half 0.04602 / 0.05361 to 0.04641 / 0.05592.
+
+The first trial without a length guard moved the 185-token AF3 glycan
+fixture's pLDDT from 45.74 to 48.98. Disabling the path restored
+45.74. Restrict dispatch to the tested protocol range 200–1,400
+tokens. No gate thresholds or reference files changed.
+
+Warm forward medians in ms on the 114-SM H100 PCIe. The baseline
+is the cached default 28175e1 run. Each pair of times compares
+5eae1992 and the new schedule in the same precision. One complex
+per call, 1,024 MSA rows, 11 passes, five samples and 200 diffusion
+steps. One warmup block followed by five ABBA blocks at 261, four
+at 522 and two each at 390, 783 and 1,305.
+
+| Tokens | Baseline | Default ms | Half ms | Default x | Half x |
+|---|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 821.75 → 797.85 | 967.05 → 955.65 | 1.7187 | 1.4349 |
+| 390 | 2588.4 | 1589.30 → 1531.65 | 1808.75 → 1787.50 | 1.6899 | 1.4481 |
+| 522 | 4217.0 | 2448.05 → 2357.70 | 2819.55 → 2780.75 | 1.7886 | 1.5165 |
+| 783 | 9491.3 | 5521.10 → 5347.20 | 6358.65 → 6314.55 | 1.7750 | 1.5031 |
+| 1305 | 28802.1 | 18137.40 → 18134.75 | 19514.30 → 19512.70 | 1.5882 | 1.4761 |
+
+Geometric means across 261, 522, 783 and 1,305 were 1.7158x and
+1.4823x. The 390 row is a separate check. All 3,040 hashes
+matched within each arm. Each length through 783 issued 592
+new transitions and 56 weight packs per standalone fold. The
+25-column tail at 1,305 took the original path. All five half
+traces resolved every kernel with zero narrow instructions.
+An additional 783-token default call had zero ceiling hits across
+185,829,728,256 hidden bytes. AF3, EF2 and AF2 gates passed
+with the cached CCD.
+After adding the length guard, all 1,340 GPU function bodies
+matched the timed build. A fresh BAAB comparison at every length
+in both modes matched all 19 output files on every call.
