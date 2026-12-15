@@ -231,6 +231,17 @@ queue immediately, even while the other compilations continue.
 The runner acquires `/tmp/cf-lock` for each benchmark. Run the
 wrapper directly so it can acquire the lock itself.
 
+Repeat `--input` to test more than one length per build, for example
+`--input "$short" --input "$long"`. Put the quickest case first.
+When the GPU becomes available, newly built variants get their
+first measurement before the remaining cases rotate through the
+queue. The first case writes `bench.log`, the second writes
+`bench-2.log`, and so on. A failed measurement leaves the other
+cases scheduled. The runner reads all patches before starting
+workers, so editing a queued patch affects only future invocations.
+Run `python3 -m unittest dev.astra.test_parallel` from the repository
+root to test scheduling and failure handling on CPU.
+
 Use a new output directory on executable storage with room for
 the copies and compiler intermediates. Each subdirectory keeps
 the patch, binary, build.log, compiler.log and bench.log. A failed

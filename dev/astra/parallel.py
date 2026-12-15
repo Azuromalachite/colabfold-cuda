@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Build independent AF3 patches concurrently. Benchmark each as soon as it links."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from queue import Empty, SimpleQueue
 from pathlib import Path
 import os
 import shutil
@@ -26,10 +28,10 @@ def archive(repo, commit, dest, *paths):
             raise RuntimeError(f"git archive failed for {commit}")
 
 
-def build(base, patch):
-    folder = base.parent / patch.stem
+def build(base, name, patch):
+    folder = base.parent / name
     shutil.copytree(base, folder)
-    (folder / "idea.patch").write_bytes(patch.read_bytes())
+    (folder / "idea.patch").write_bytes(patch)
     # git apply from inside another checkout can silently skip paths.
     env = dict(os.environ, TMPDIR=str(folder / "tmp"), GIT_CEILING_DIRECTORIES=str(folder.parent))
     (folder / "tmp").mkdir()
@@ -46,13 +48,36 @@ def summary(log):
     return f"same-mode A/B    default {ratios[0]}    --no-fp8 {ratios[1]}"
 
 
+def trials(futures, inputs):
+    # Collect completions while the GPU is busy. Give new builds their first
+    # measurement before rotating through the remaining inputs.
+    ready = SimpleQueue()
+    for task in futures:
+        task.add_done_callback(ready.put)
+    pending = len(futures)
+    extra = deque()
+    while pending or extra:
+        try:
+            task = ready.get(block=not extra)
+        except Empty:
+            task, index = extra.popleft()
+        else:
+            pending -= 1
+            index = 0
+        yield task, index
+        if task.exception() is None and index + 1 < len(inputs):
+            extra.append((task, index + 1))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("patches", type=Path, nargs="+")
     parser.add_argument("--base", default="HEAD")
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--out", type=Path, required=True, help="new directory on executable storage")
-    for option in ("ref", "input", "bundle"):
+    parser.add_argument("--input", type=Path, action="append", required=True,
+                        help="repeat for multiple inputs per build, fastest first")
+    for option in ("ref", "bundle"):
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument("--blocks", type=int, default=3)
     parser.add_argument("--order", choices=("ABBA", "BAAB"), default="ABBA")
@@ -63,9 +88,10 @@ def main():
         parser.error("use distinct patch names excluding base and revision")
     if args.jobs < 1 or args.blocks < 1:
         parser.error("jobs and blocks must be positive")
-    for path in [args.ref, args.input, args.bundle, *args.patches]:
+    for path in [args.ref, *args.input, args.bundle, *args.patches]:
         if not path.exists():
             parser.error(f"missing {path}")
+    patches = {p.stem: p.read_bytes() for p in args.patches}
     commit = revision(ROOT, args.base + "^{commit}")
     pin = revision(ROOT, commit + ":cpp")
     output = args.out.resolve()
@@ -82,24 +108,28 @@ def main():
     script.write_text(text.replace(marker, 'marker="$here/build.pid" log="$here/compiler.log"'))
     failed = False
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = {pool.submit(build, base, p): p.stem for p in args.patches}
-        for task in as_completed(futures):
+        futures = {pool.submit(build, base, name, data): name for name, data in patches.items()}
+        for task, index in trials(futures, args.input):
             name = futures[task]
+            case = args.input[index]
+            label = name if len(args.input) == 1 else f"{name} [{index + 1}] {case}"
+            log_path = output / name / (f"bench-{index + 1}.log" if index else "bench.log")
             try:
                 folder = task.result()
-                print(f"{name} built, waiting for GPU", flush=True)
+                print(f"{label} waiting for GPU", flush=True)
                 cmd = ["flock", "/tmp/cf-lock", sys.executable, "-u", ROOT / "dev/astra/bench.py",
-                       "--ref", args.ref, "--new", folder / "cf-af3", "--input", args.input,
+                       "--ref", args.ref, "--new", folder / "cf-af3", "--input", case,
                        "--bundle", args.bundle, "--blocks", str(args.blocks), "--order", args.order]
                 if args.timing_only:
                     cmd.append("--timing-only")
-                with (folder / "bench.log").open("w") as log:
+                with log_path.open("w") as log:
                     sp.run(cmd, env=dict(os.environ, TMPDIR=str(folder / "tmp")),
                            stdout=log, stderr=sp.STDOUT, check=True)
-                print(name, summary(folder / "bench.log"), flush=True)
+                print(label, summary(log_path), flush=True)
             except (OSError, ValueError, sp.CalledProcessError) as err:
                 failed = True
-                print(f"{name} failed ({err}), see {output / name}", file=sys.stderr, flush=True)
+                location = output / name if task.exception() else log_path
+                print(f"{label} failed ({err}), see {location}", file=sys.stderr, flush=True)
     return int(failed)
 
 
