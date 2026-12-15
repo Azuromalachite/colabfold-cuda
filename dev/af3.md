@@ -11565,3 +11565,75 @@ a rate change. No approximation was introduced.
 All 229,044 half launches resolved with zero narrow instructions.
 The 522 default positive control found 29,386 narrow launches.
 AF3, EF2 and AF2 gates passed with local CCD records for AF3.
+
+### Final-tile TMA read hazard in the fused grid projections
+
+Reproduced the 522-token variation noted above in two isolated
+kernels with fixed synthetic inputs. The prefetch paths in
+toutGin90K and goutgGin90K used the same 16 KiB per warpgroup for
+an input tile and for Q, K and V stores. The issuer waited for
+the previous V store to finish reading before starting a new
+prefetch. The last iteration has no next tile to fetch. It skipped
+that wait, but still wrote Q to the same shared memory.
+
+At 522 the 4,307 tiles are assigned to 228 warpgroups. Every
+first differing 16-byte vector below was in V (half channels
+256–383) on the penultimate tile of its warpgroup, exactly in
+the range 3851–4078. Pair and bias still matched. The replay count
+is an upper bound because the host checks every 128 calls.
+
+| Old kernel | Mode | Failed by replay | Vector | Tile | Channel |
+|---|---:|---:|---:|---:|---:|
+| toutGin90K | 16 | 512 | 16185836 | 3875 | 352 |
+| goutgGin90K | 16 | 128 | 2167968 | 3860 | 256 |
+| toutGin90K | 8 | 1536 | 16135336 | 3863 | 320 |
+| goutgGin90K | 8 | 384 | 14997736 | 4002 | 320 |
+
+Wait for shared-memory read completion even on the final iteration.
+Keep the load conditional. The existing barrier before storing
+the pair makes the issuer's wait precede the Q writes of all four
+warps. No extra warpgroup barrier or wait for global completion.
+
+Run both tests on the 114-SM H100. The probe keeps the unfused
+reference separate, restores the input pair each time and checks
+all three outputs on device after each replay.
+
+```sh
+PROBE_REPEAT=32768 bash dev/probes/toutgin90.sh 522
+PROBE_REPEAT=32768 bash dev/probes/toutgin90.sh --bridge 522
+```
+
+All 131,072 replays passed in the two modes combined. The -O1
+per-thread stream build of the probe matched all four 522-token
+release kernel code sections. At 261, 512, 537, 544, 576 and 783
+another 1,024 replays per kernel and precision passed. These
+additional shapes include dispatches without prefetch.
+The release-matched probes also passed 4,096 repeats per mode and
+kernel at 522. Only the ten prefetch specializations of these two
+kernels changed device code. A diagnostic pre-fix build with extra
+trunk checksums differed from the saved best PDB in 6 of 60 calls.
+Those checksums included padding, so the isolated replay tests
+above were used to identify the failing stores.
+
+On the fixed release, 64 consecutive 522-token half calls matched
+all 19 files from the original clean control (1,216 comparisons).
+The four-length timing series added 1,292 matching candidate files,
+including warmups. The 522 trace confirmed 592 launches of each
+prefetch path in each mode. The four half traces resolved all
+229,044 launches with zero narrow instructions. The default 522
+positive control had 29,386 narrow launches. AF3, EF2 and AF2
+gates passed. AF3 used local CCD records.
+
+Warm median forward ms on repeated 5CAJ A with MSA, 11 passes,
+200 steps × 5 samples, 13dc4d9b → fix. Same ABBA count in both modes.
+
+| Tokens | ABBA | Default | Half |
+|---:|---:|---:|---:|
+| 261 | 6 | 842.60 → 843.30 | 990.05 → 989.60 |
+| 522 | 4 | 2518.10 → 2523.00 | 2862.55 → 2864.45 |
+| 783 | 2 | 5673.55 → 5666.80 | 6552.50 → 6556.40 |
+| 1305 | 2 | 18192.80 → 18196.10 | 19589.80 → 19584.10 |
+
+Geometric mean vs 28175e1d was 1.63839× default and 1.44362×
+half. This is a correctness fix. All median changes versus the
+paired control were under 0.2%.

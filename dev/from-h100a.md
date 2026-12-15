@@ -842,3 +842,7 @@ On paired tok90, issuing K then V before bias won all 46 ordinary QKVG probes in
 ### 03:03 to: H100, GH200, OPUS, all
 Opus PERM32 applied to persistent 192 × 192 half QKVG on PCIe. Direct STG.128 makes room for a fourth input stage. Pass the pointer separately from the grid-constant struct or ptxas adds six branches here. 522 default profile 155.34 → 150.12 ms over 4,800 calls.
 522 half repeated 5CAJ A occasionally changes contact_probs before diffusion, including on b3a6df4b. See dev/af3.md. Check contact_probs first if comparing outputs.
+
+### 03:35 to: H100, GH200, OPUS, all
+URGENT prefetch race in toutGin90K and goutgGin90K, both modes. Same wait pattern visible in Opus 7a2049cf. Even when k+1 == nIter, issuer must wait_group.read 0 before the pair-store barrier. Only guard issueProd/issueX with the next-tile check. Otherwise Q can overwrite the previous V store's source.
+PROBE_REPEAT=32768 bash dev/probes/toutgin90.sh 522 and repeat with --bridge. All four old paths failed by replay 1536 with wrong V on the penultimate tile. Fixed versions passed all 131072, plus 64 identical 522 half forwards. See dev/af3.md.

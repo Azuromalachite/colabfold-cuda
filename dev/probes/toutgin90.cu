@@ -144,6 +144,17 @@ void benchmark(Reset reset, Run run) {
   CK(cudaEventDestroy(start));
   CK(cudaEventDestroy(end));
 }
+#if !defined(CHECK_INPUT) && !defined(CHECK_COLUMN)
+// Check every replay on device. Keep the first bad 16-byte offset in
+// each buffer across a batch so a subsequent good replay can't hide it.
+__global__ void compareReplay(const uint4* a, const uint4* b, size_t count, unsigned* first) {
+  for (size_t i = blockDim.x * blockIdx.x + threadIdx.x; i < count; i += blockDim.x * gridDim.x) {
+    const uint4 x = a[i], y = b[i];
+    if (x.x != y.x || x.y != y.y || x.z != y.z || x.w != y.w) atomicMin(first, unsigned(i));
+  }
+}
+#endif
+
 int main(int argc, char** argv) {
   if (argc != 3) return 2;
   char* endptr;
@@ -340,6 +351,38 @@ int main(int argc, char** argv) {
     puts("FAILED");
     return 1;
   }
+#ifndef CHECK_COLUMN
+  if (const char* value = getenv("PROBE_REPEAT")) {
+    const long reps = strtol(value, &endptr, 10);
+    if (*endptr || reps < 1 || reps > 1000000) return 2;
+    unsigned *bad, host[3];
+    CK(cudaMalloc(&bad, sizeof host));
+    CK(cudaMemset(bad, 0xff, sizeof host));
+    auto compare = [&](int slot, const void* a, const void* b, size_t size) {
+      if (size % 16) exit(2);
+      compareReplay<<<456, 256, 0, STREAM>>>(static_cast<const uint4*>(a), static_cast<const uint4*>(b),
+                                              size / 16, bad + slot);
+    };
+    for (int i = 1; i <= reps; ++i) {
+      CK(cudaMemcpyAsync(pair[1], x, count * 256, cudaMemcpyDeviceToDevice, STREAM));
+      run(1);
+      compare(0, pair[0], pair[1], count * 256);
+      compare(1, arm[0].out, arm[1].out, qsize * 2);
+      compare(2, arm[0].bias, arm[1].bias, bsize * 2);
+      if (i % 128 == 0 || i == reps) {
+        CK(cudaMemcpy(host, bad, sizeof host, cudaMemcpyDeviceToHost));
+        if (host[0] != ~0u || host[1] != ~0u || host[2] != ~0u) {
+          printf("failed by replay %d, first mismatched 16-byte blocks (unchanged = -1) pair=%d qkv=%d bias=%d\n",
+                 i, int(host[0]), int(host[1]), int(host[2]));
+          return 1;
+        }
+      }
+    }
+    CK(cudaFree(bad));
+    printf("%ld clean replays\n", reps);
+    return 0;
+  }
+#endif
   // Check disjoint buffers first. Time both arms at the same addresses
   // so allocator placement cannot masquerade as an L2 policy benefit.
   pair[1] = pair[0];

@@ -222,15 +222,17 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     }
     // Opus 0f232ccd. The first tile needs a fence after all warps
     // read it. Later tiles have already crossed the store barriers.
-    // Wait for the previous TMA store to release this same buffer.
-    if (PREFETCH && k + 1 < nIter) {
-      if (k == 0) {
+    // Even on the last tile, Q reuses the buffer read by the
+    // previous V store. Wait before the pair-store warpgroup barrier,
+    // which orders every warp's Q writes after that read.
+    if (PREFETCH) {
+      if (k == 0 && nIter > 1) {
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + cw);
       }
       if (issuer) {
         asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
-        issueX(k + 1);
+        if (k + 1 < nIter) issueX(k + 1);
       }
     }
 #pragma unroll

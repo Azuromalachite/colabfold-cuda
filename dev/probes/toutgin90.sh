@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Run with bash dev/probes/toutgin90.sh [--column|--bridge|--input|--chain] [length ...] on Hopper.
+# PROBE_REPEAT=32768 bash dev/probes/toutgin90.sh [--bridge] 522
+# checks every fused output against the reference instead of timing it.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 d=$(mktemp -d)
@@ -8,6 +10,10 @@ trap 'rm -rf "$d"' EXIT
 # Keep production TMA descriptors, shared helpers and output contracts.
 # Column mode compares newly fused grids against the standalone transition.
 # Use tri90.py transition-gated for grids that already used the quad reduction.
+if [[ -n ${PROBE_REPEAT:-} && ${1:-} == --* && $1 != --bridge ]]; then
+  echo 'PROBE_REPEAT supports default and --bridge modes only' >&2
+  exit 2
+fi
 flags=()
 bits=(8 16)
 if [[ ${1:-} == --input ]]; then
