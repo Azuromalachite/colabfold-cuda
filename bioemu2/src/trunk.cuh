@@ -479,16 +479,41 @@ inline void outerProductMean(const float* m, float* z, int l) {
   auto w = [&](const std::string& n) { return PL(p + n, l); };
   const int Co = dimP(p + "proj_ab/weight", 1) / 2;
   size_t R = (size_t)S * T;
+  const size_t TC = (size_t)T * Co;
+  int bi = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)32 << 20) / (Co * TC)));
+  const float one = 1.f, zero = 0.f, inv = 1.f / (float)D_.nValidRows;
+  if (FAST && S > 4) {
+    // The 16-bit run with an alignment: the normed rows and a, b in f16 (a and b projected straight into their
+    // [S][T*Co] layouts, no pack), the contraction over the S rows on the f16 tensor cores with f32 accumulation -
+    // twice TF32's rate, and it ran at 131 TFLOP/s of TF32's 156.
+    half* mnh = scratch<half>("be2.opm.mnh", R * Cm);
+    lnTo<half>(m, mnh, R, Cm, w("norm/weight"), w("norm/bias"));
+    const half* wAB = halfMirror<half>(w("proj_ab/weight"), (size_t)2 * Co * Cm);
+    half* ah = scratch<half>("be2.opm.ah", R * Co); half* bh = scratch<half>("be2.opm.bh", R * Co);
+    linearPre<half, half>(mnh, wAB, ah, R, Cm, Co);
+    linearPre<half, half>(mnh, wAB + (size_t)Co * Cm, bh, R, Cm, Co);
+    float* x = scratch<float>("be2.opm.x", (size_t)bi * Co * TC);
+    half* yh = reinterpret_cast<half*>(scratch<__nv_bfloat16>("ftri.a", (size_t)bi * T * Co * Co));
+    const half* wProjO = halfMirror<half>(w("proj_o/weight"), (size_t)C * Co * Co);
+    for (int i0 = 0; i0 < T; i0 += bi) {
+      int n = std::min(bi, T - i0);
+      CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, (int)TC, n * Co, S, &one, bh, CUDA_R_16F, (int)TC,
+                      ah + (size_t)i0 * Co, CUDA_R_16F, (int)TC, &zero, x, CUDA_R_32F, (int)TC,
+                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      opmPermuteRowsK<half><<<blocks((size_t)n * T * Co * Co), 256, 0, STREAM>>>(x, yh, n, T, Co, inv);
+      float* zr = z + (size_t)i0 * T * C;
+      linearPre<half>(yh, wProjO, zr, (size_t)n * T, Co * Co, C, 1.f);
+      addBiasRows(zr, w("proj_o/bias"), (size_t)n * T, C);
+    }
+    return;
+  }
   float* mn = scratch<float>("be2.opm.mn", R * Cm);
   layerNorm(m, mn, R, Cm, w("norm/weight"), w("norm/bias"));
   float* proj = scratch<float>("be2.opm.proj", R * 2 * Co);
   linear(mn, w("proj_ab/weight"), proj, R, Cm, 2 * Co);
   float* a = scratch<float>("be2.opm.a", R * Co); float* b = scratch<float>("be2.opm.b", R * Co);
   opmPackK<<<blocks(R * 2 * Co), 256, 0, STREAM>>>(proj, a, b, R, T, Co);
-  const size_t TC = (size_t)T * Co;
-  int bi = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)32 << 20) / (Co * TC)));
   float* x = scratch<float>("be2.opm.x", (size_t)bi * Co * TC);
-  const float one = 1.f, zero = 0.f, inv = 1.f / (float)D_.nValidRows;
   if (FAST) {
     half* yh = reinterpret_cast<half*>(scratch<__nv_bfloat16>("ftri.a", (size_t)bi * T * Co * Co));
     const half* wProjO = halfMirror<half>(w("proj_o/weight"), (size_t)C * Co * Co);

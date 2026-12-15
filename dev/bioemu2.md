@@ -224,3 +224,10 @@ server, third job: trunk 822 -> 790 ms (1.04x). Seed-spread PASS (12 seeds, p 0.
 Timing note: a fresh process's trunk carries ~240 ms of first-use scratch cudaMalloc (1,060 against 822 ms on a resident
 server), and a change that adds a buffer adds to it - time a resident server's third job (/dev/shm/a100-scratch/st/serve_time.py
 on this box: one server per binary, the same featurised job N times).
+
+### The outer product mean's contraction in f16 on the 16-bit run (A100, 2026-12-15)
+
+With an alignment (`FAST && S > 4`) the normed rows and a, b are f16 - a and b projected straight into their [S][T*Co]
+layouts (no opmPackK) - and the contraction over the S rows (8,352 x ~4,000 x 4,092 a chunk, 571 GFLOP a layer) runs on the
+f16 tensor cores with f32 accumulation, where TF32 ran it at 131 of 156 TFLOP/s. Resident server, third job: trunk 789 ->
+746 ms (1.06x). Structures 0.066 A (CA, first sample); seed-spread PASS (12 seeds, p 0.443); gate ok; sm_75/89 build.
