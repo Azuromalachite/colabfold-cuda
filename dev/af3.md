@@ -13334,3 +13334,94 @@ narrow instructions. Rebuilding with source comments preserved
 all 1,329 GPU functions and matched 19 files on every comparison
 call at 261 and 522 in both modes. AF3, EF2 and AF2 gates passed
 using the local CCD cache.
+
+### H100 PCIe, single-track attention without full score and probability tensors
+
+Compare 342d0fb6 with Neon d82acff5 and Opus ba47310b on the
+same 114-SM H100. The warm 522 default profile showed 548 calls
+to singleSoftmaxK on Astra and 548 calls to singleAttnFusedK
+on Neon. Profiling perturbs the diffusion timing. Toggling only
+AF3_ST_FUSED on Neon, without profiling, saved 5.65/22.40 ms
+at 261 and 8.65/5.95 ms at 522 (default/half). Four timed calls
+per arm. This explains only part of the gap.
+
+Start with Opus 9c2805c via Neon d82acff5. A block computes 16
+queries for one 24-channel head. The existing head-major pair
+logits and mask feed the online softmax. Fold query bias, both
+matrix products and the gate together. Keep the output projection
+and transition. This changes rounding in the probabilities and
+their accumulation. Fusion removes two launches for matrix
+products plus separate bias, softmax and gate, replacing five
+launches by one. The two intermediates avoided on each call occupy
+6 × 16 × n × roundup(n, 8) bytes.
+
+The first candidate staged every key and value in shared memory.
+The second streamed 64 keys per warp through private shared slots
+with four warps. The third used asynchronous copies. Signed inputs
+with nonuniform pair bias and masked keys produced identical output
+bytes at equal warp counts. Different warp counts change the order
+of the merge.
+
+* At 522 the original eight-warp layout took 33.07 µs. Four warps
+  with private slots took 23.19 µs. Asynchronous copies and eight
+  warps took 34.84 µs. At 261 a five-warp resident block took
+  11.80 µs versus 13.14 µs for four private slots.
+* Loading K directly into registers and staging only V took 33.59
+  µs at 522 with four warps. Clamping excess K/V rows to the
+  final valid row before masking took 34.18 µs. Three warps
+  improved these to 23.15/23.73 µs but slowed 783 to 86.59/86.20.
+* Reusing the K/V slots for the softmax merge saved 6,656 bytes
+  at four warps. The extra barrier left 522 at 22.90 µs and 783
+  at 76.24 µs. Keep separate storage.
+* A common tile loader raised streaming register use from 88 to 102
+  and cost a resident block. Requesting five blocks with 128 threads
+  restored 94 registers and no spills. At six or seven blocks spills
+  raised 522 from 23.61 to 26.32/34.70 µs.
+
+The cold HBM lower estimate for reading pair logits and QKVG
+once and writing the result is (64 n² + 3840 n) / 1,949,000 µs.
+At 261, 522, 783 and 1305 this is 2.75, 9.98, 21.68 and 58.50 µs.
+The final isolated measurements were 11.62, 23.81, 73.62 and
+179.69 µs. At 1305 the resident eight-warp variant took 364.28 µs.
+Most short calls in the captured trunk overlap the next pair update.
+Saving a microsecond in isolation does not save 548 µs per forward.
+
+| Preliminary warm ABBA, ms saved | 261 default | 261 half | 522 default | 522 half |
+|---|---:|---:|---:|---:|
+| All keys resident | 4.25 | 2.75 | −4.60 | −4.10 |
+| Private, four warps | −1.00 | 3.10 | 1.45 | 3.30 |
+| Asynchronous, up to eight warps | 5.95 | 2.35 | −2.60 | −1.25 |
+| Resident through 320, private above | 3.90 | 1.55 | −1.65 | 2.45 |
+
+The unrestricted register variant at 1305 saved 20.80/32.85 ms.
+With a five-block launch bound, BAAB saved 3.60/1.65 ms at 261
+and 3.90/9.00 ms at 522. The timings below use ABBA against
+342d0fb6 with five samples, 11 passes, 200 steps, 1024 MSA rows.
+Each speedup divides the cached 28175e1d default warm time by
+the new time in that mode.
+
+| tokens | baseline | default | half | default x | half x |
+|---|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 823.95 → 820.75 | 972.15 → 964.55 | 1.6708 | 1.4217 |
+| 390 | 2588.4 | 1594.85 → 1589.30 | 1809.70 → 1809.75 | 1.6286 | 1.4303 |
+| 522 | 4217.0 | 2448.65 → 2448.50 | 2827.15 → 2824.95 | 1.7223 | 1.4928 |
+| 783 | 9491.3 | 5528.40 → 5521.15 | 6368.80 → 6366.10 | 1.7191 | 1.4909 |
+| 1305 | 28802.1 | 18151.15 → 18136.80 | 19545.20 → 19516.00 | 1.5880 | 1.4758 |
+
+Geometric means across 261, 522, 783 and 1305 were 1.6742x and
+1.4700x. Compare the timings within each row. Between experiments
+the card varied enough to move the rounded default headline by
+0.01x. The half change at 390 was a 0.05 ms loss. Checked 3,040
+file hashes for repeatability within each build. The ten launch
+traces all show 548 fused calls, replacing 2,740 launches. No
+narrow instructions in the five half traces. Both layouts use
+half inputs and float accumulators.
+
+Seed spread against 704870d2 default, seeds 1–12, anchor 42, five
+samples. At 261, p = 0.592/0.478 and at 522 p = 0.436/0.424
+(chain only 0.226/0.400). All four passed. Mean pLDDT changes
+rounded to at most 0.01 points. LF_E8_SAT=1 reported no clipping.
+The final dispatch guard checks the compiled Hopper target. All
+1,331 GPU function bodies matched the timed build. All 19 files
+matched on every guard comparison call at 261 and 522, both
+modes. AF3, EF2 and AF2 gates passed with the cached CCD.

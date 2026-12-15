@@ -388,3 +388,25 @@ The latter keeps the costlier QKV, so it overstates the net win.
 The [Opus guide](https://github.com/sokrypton/colabfold-cuda/blob/b5fb3eeb15845a4c6c12947ff17739eb4ba66578/dev/opus/TECHNIQUES.md)
 covers the complementary Hopper work, especially in-kernel phase
 timers and overlap across streams.
+
+### Check single-track attention without rebuilding AF3
+
+Run the following command on an idle Hopper with nvcc on PATH.
+
+```bash
+flock /tmp/cf-lock bash dev/probes/single_attention.sh 261 320 321 522 783 1305
+```
+
+The script compiles the checked-out 24-channel kernel. The four-warp
+rows compare both storage layouts at equal reduction order and require
+identical bytes across all outputs. The other resident rows show what
+happens with up to eight warps. At 261, compare the five-warp resident
+time with the four-warp streaming time. At 522 and above, the streaming
+kernel holds 64 keys and values per warp regardless of length.
+
+The probe checks sampled rows against a scalar reference with a
+nonuniform head bias and masked keys. Its reported error is the largest
+absolute difference on those rows. This catches layout mistakes. Use
+seed spread for the change in probability rounding relative to cuBLAS.
+Use a warm forward to measure how much time survives the overlap with
+the next pair update.
