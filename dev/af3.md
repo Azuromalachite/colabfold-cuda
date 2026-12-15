@@ -4393,3 +4393,16 @@ Its pair attention output projection is a bf16 GEMM with the residual (beta 1) i
 attention output read, 35 MB of pair read and written - ~105 MB in 86 us, ~1.2 TB/s. Bandwidth-bound, so an INT8 form
 of the GEMM gains nothing; an s8 attention output would remove at most one stream of three (~17%) and change the flash
 kernel's output. Not built.
+
+### IntelliFold-2's transition down projection on INT8: prototyped, lost (A100, 2026-12-15)
+
+At 512 channels the transition's second GEMM (512 x 68,121 x 2,048, bf16, residual into the bf16 pair; run as 55,296 +
+12,825 rows) is cuBLAS's 256x128 kernel at ~250 TFLOP/s (463 + 122 us, 351 ms a fold of 5,276) - compute-bound, where the
+pair attention's output projection beside it (512 x 68,121 x 512, 191 us) is at ~1.1 TB/s and bandwidth-bound. Ceiling:
+cuBLASLt's s8 x s8 -> s32 on the big chunk 300 us (387 TOPS), 1.54x. A standalone kernel quantising the bf16 gated rows as
+they load (a scale a row per 128-column K group, W2 s8 a scale a column, int32 accumulators, the residual in the epilogue):
+relRMS 7.3e-3 against bf16, but 1,733 / 434 us against 463 / 122 - 238 registers (one block an SM), and each group's row
+maxima and quantisation cost more than its 64 MMAs a warp, redone by each of the four column blocks. Removing that needs
+s8 rows from ti8w, and its 16-column chunks are half the MMA's k32; a 32-column scale costs ~128 conversions per 16 MMAs,
+a 128-column one 32 KB more of ti8w's shared memory (a block an SM), and a separate quantise pass ~280 us a call against
+~170 saved. Not taken.
