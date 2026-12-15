@@ -249,6 +249,14 @@ static int foldInput(const Opts& o, bool warm) {
   // (af3-any-model's tower blob is resident codes too - 6.4 GB under other names than the exported tower's, so this
   //  rule never saw it: it sat idle through the trunk, on one card and on every rank of several, where 23,000 tokens
   //  on 8 x 80 GB ran out 0.13 GB short. Several GPUs fold once and always give it back)
+  // (the tower's kept f16 copies, TOWER_KEEP16, idle until the next fold's language model as the codes are: freed first
+  //  where the trunk's pairs would not fit beside them, and the tower re-expands into scratch from then on)
+  if (!TOWER_W16.empty() && !warm && (split || towerLent || !roomFor(3 * (size_t)T * T * e.pair * 4))) {
+    size_t kept = 0;
+    for (auto& [k, p] : TOWER_W16) { CK(cudaFree(p)); kept += M.residentInt8(M.isResident("c/" + k + "T") ? "c/" + k + "T" : towerKey(k)).elements * 2; }
+    TOWER_W16.clear(); TOWER_KEEP16 = 0; ++MEM_GEN;
+    say("tower's f16 copies off the device: %.2f GB\n", kept / 1e9);
+  }
   if (towerCodes && !warm && (split || towerLent || !roomFor(3 * (size_t)T * T * e.pair * 4, { "tower.w16" }))) {
     releaseScratch({ "tower.", "esmc." });
     if (!streamZ) releaseScratch({ "shim." });     // (a streamed z_init reads shim.tokens later)

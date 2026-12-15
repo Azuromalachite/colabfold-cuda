@@ -348,11 +348,17 @@ __global__ void towerFp8EpilogueK(const float* __restrict__ D, float* __restrict
 }
 struct TowerW8 { const __nv_fp8_e4m3* w; const float* sw; };
 inline std::vector<void*> TOWER_W8_MEM;           // (the copies' own allocations, freed when the model is forgotten)
+// an int8-resident tower on a card without its e4m3 form: each matrix expanded to f16 ONCE and kept, where the card has
+// room for every copy (decided with TOWER_FP8, once a model), in place of re-expanding it into scratch before every GEMM
+// (640 expansions, 29 ms of a 261-residue ESMFold2 fold on an A100) - the same f16 values, byte-identical folds
+inline int TOWER_KEEP16 = -1;                   // -1 undecided, 0 expand before each GEMM, 1 keep the f16 copies
+inline std::map<std::string, __half*> TOWER_W16;
 inline std::map<std::string, TowerW8>& towerW8Cache() {
   static std::map<std::string, TowerW8> cache;
   static const bool hook = (FORGET_HOOKS.push_back([] {
     for (void* p : TOWER_W8_MEM) CK(cudaFree(p));
-    TOWER_W8_MEM.clear(); cache.clear(); TOWER_FP8 = -1;
+    for (auto& [k, p] : TOWER_W16) CK(cudaFree(p));
+    TOWER_W8_MEM.clear(); cache.clear(); TOWER_FP8 = -1; TOWER_W16.clear(); TOWER_KEEP16 = -1;
   }), true);
   (void)hook;
   return cache;
@@ -400,6 +406,7 @@ inline bool towerFp8Decide(int layers, int C, int ffn) {
     // pLDDT 1.5-1.9 on two gate cases for no time, its GEMMs being a sliver of the fold
     const bool int8 = towerResident("blocks/0/qkv/weights");
     TOWER_FP8 = towerFp8Possible() && (int8 || fp8Tensor()) && (C & 15) == 0 && (ffn & 15) == 0 && roomFor(bytes) ? 1 : 0;
+    TOWER_KEEP16 = !TOWER_FP8 && int8 && roomFor(2 * bytes) ? 1 : 0;
   }
   return TOWER_FP8 == 1;
 }
@@ -443,6 +450,19 @@ inline void towerGemmFp8(const half* xh, const std::string& w, float* Y, size_t 
   CB(cublasLtMatmul(lt, pl.op, &one, W8.w, pl.a, x8, pl.b, &zero, D, pl.c, D, pl.c, &pl.algo, ws, pl.ws, STREAM));
   towerFp8EpilogueK<<<blocks((out & 3) == 0 ? rows * (size_t)(out >> 2) : rows * out), 256, 0, STREAM>>>(D, Y, sx, W8.sw, rows, out, alpha, beta);
 }
+// the f16 [.., ..] of a resident matrix: its kept copy (TOWER_KEEP16), made by `expand` the first time, or scratch refilled
+template <class F> inline __half* towerW16(const std::string& w, size_t elements, F expand) {
+  if (TOWER_KEEP16 == 1) {
+    auto it = TOWER_W16.find(w);
+    if (it != TOWER_W16.end()) return it->second;
+    __half* p; CK(devMalloc(&p, elements * sizeof(__half)));
+    expand(p);
+    return TOWER_W16[w] = p;
+  }
+  __half* p = scratch<__half>("tower.w16", elements);
+  expand(p);
+  return p;
+}
 inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t rows, int in, int out, float beta = 0.f,
                          float alpha = 1.f) {
   if (TOWER_FP8 == 1) { towerGemmFp8(xh, w, Y, rows, in, out, beta, alpha); return; }
@@ -450,8 +470,8 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
     ResidentInt8 r = M.residentInt8("c/" + w + "T");
     if (r.scales32) { fprintf(stderr, "c/%sT: the resident ESM-C tower reads int8 codes, a scale a row\n", w.c_str()); exit(1); }
     if (r.elements != (size_t)in * out || r.block != in) { fprintf(stderr, "c/%sT is not [%d, %d] a row a scale\n", w.c_str(), out, in); exit(1); }
-    __half* w16 = scratch<__half>("tower.w16", r.elements);
-    expandRowsInt8K<<<dim3((unsigned)((in + 255) / 256), (unsigned)out), 256, 0, STREAM>>>(r.codes, r.scales, w16, in);
+    __half* w16 = towerW16(w, r.elements, [&](__half* d) {
+      expandRowsInt8K<<<dim3((unsigned)((in + 255) / 256), (unsigned)out), 256, 0, STREAM>>>(r.codes, r.scales, d, in); });
     CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, (int)rows, in, &alpha, w16, CUDA_R_16F, in, xh, CUDA_R_16F, in, &beta,
                     Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     return;
@@ -461,9 +481,8 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
     if (!r.scales32 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
       fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); exit(1);
     }
-    __half* w16 = scratch<__half>("tower.w16", r.elements);
     const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
-    expandColumnsInt8(r.codes, r.scales32, w16, in, out, g);
+    __half* w16 = towerW16(w, r.elements, [&](__half* d) { expandColumnsInt8(r.codes, r.scales32, d, in, out, g); });
     CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &alpha, w16, CUDA_R_16F, out, xh, CUDA_R_16F, in, &beta,
                     Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     return;
