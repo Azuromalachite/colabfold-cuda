@@ -4463,3 +4463,20 @@ Below the noise for a second code path.
   four cudaMallocHost calls for the MSA rows' staging time at 18-26 ms (Protenix-v2, Boltz-2: ~7,800 rows) and 3-5 (AF3). A
   per-thread cache of those buffers across folds: Protenix-v2 2,727.8 / 2,738.4 -> 2,736.4 / 2,745.1 ms, Boltz-2 2,489.1 /
   2,491.8 -> 2,489.6 / 2,492.0. The time was the host waiting on the queue, not the allocation; nothing on the path moved.
+
+### A redesign of the INT8 LayerNorm + projection kernels, sized before building (A100, 2026-12-15): its ceiling is low
+
+The LN + projection kernels (triangle input, attention input, triangle output, transition) are 23-47% of the AF3 family's
+folds, and tri8::triInI8K the largest. ncu (ef2/test_trii8.cu, 261 tokens): 256 channels 282 us, 128 registers, occupancy 25%
+theoretical / 19% achieved, SM 39%, memory 41%, issue slots 43%, L2 hits 90%; 512 channels 904 us, 255 registers, 12.5%,
+SM 42%, memory 34%, issue 31% - latency-bound with nothing saturated, the rows' whole K held as MMA fragments capping
+occupancy. The redesign: LN + s8 rows in one pass, then a pipelined INT8 GEMM with the gating fused in its epilogue.
+Its GEMM alone, before LN and gating (dev/probes/a100-int8-gemm-cutlass.cu; cuBLASLt via a scratch probe), us a call:
+| | the fused kernel (LN + GEMM + gating) | CUTLASS, best of 8 tiles | cuBLASLt, best |
+|---|---|---|---|
+| 512 ch, 68,121 x 2,560 x 512 | 723 | 649 (275 TOP/s, 128x256x128 s3) | 693 (s32 out) |
+| 256 ch, 68,121 x 1,280 x 256 | 230 | 247 (181, 64x256x64 s4) | 311 (s8 out) |
+An INT8 GEMM here tops out near 275 TOP/s (its f16 result, 349 MB at 512, is half its time), not the pipe's 624, so the
+"2x the bound" these kernels were held to is against a rate no form reaches. With the gating fused (3C columns written,
+not 5C) and an LN pass (~70 us at 512) the redesign might reach ~570 us at 512 - ~3% of IntelliFold-2's fold - and
+nothing at 256. Not built.
