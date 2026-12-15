@@ -906,6 +906,19 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
           return;
         }
       }
+      // an Ampere card in 8-bit (no FP8): the whole transition in one kernel on the INT8 tensor cores (transi8.cuh's ti8r) - the
+      // LayerNorm, the widening at s8, its bias and ReLU, and the narrowing in f16 with its bias and the residual, the 1,024-wide
+      // hidden never written (after the single sequence's small-row kernels above, which stay)
+      static const size_t ti8rMin = [] { int dev = 0, n = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return (size_t)n * 3 * ti8r::R * 2; }();
+      // (two whole waves of its blocks at least: a single sequence's rows - or a short alignment's - stay on the GEMMs, faster there)
+      if constexpr (BF) if (int8Tensor() && C == 256 && I == 1024 && rows >= ti8rMin && smHolds(3, ti8r::smem())) {
+        (void)takeEmittedLn(T + "/input_layer_norm", blk, x, rows);
+        const unsigned char* wq = i8Packed(T + "#" + std::to_string(blk) + "/ti8r", ti8r::packedBytes(I),
+                                           [&](unsigned char* d) { ti8r::pack(PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk), d, I); });
+        ti8r::run(x16, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk), wq,
+                  P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk), rows, I);
+        return;
+      }
       B16* xh = scratch<B16>("ftr.xn16", chunk * C);
       B16* mh;
       if constexpr (BF) mh = augmentedInputBf16("ftr.mid16" + std::to_string(I), chunk, I);

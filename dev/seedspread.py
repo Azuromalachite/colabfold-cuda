@@ -16,7 +16,7 @@ and the candidate PASSES when all three hold:
      the reference's own seeds - ESMFold2 on a 522-residue homodimer: 13-28 A - which hides a change to the fold itself).
 (1-2 are our reading of "as a whole"; 3 is the size of the pLDDT shifts the paper reports, 0.05-0.11; 4 is ours.)
 
-  python3 dev/seedspread.py --ref=<baseline cf-af3> --new=./cf-af3 --input=<batch file> [--seeds=1-12] [--anchor=42]
+  python3 dev/seedspread.py --ref=<baseline cf-af3> --new=./cf-af3 --input=<batch file> [--seeds=1-12] [--anchor=42] [--direct=1]
                             [--ref-args="..."] [--new-args="..."] -- --model=boltz2 --recycles=10 --samples=5
 
 --input is a --batch file; its LAST line's input flags are the job (its output path is replaced). Everything after
@@ -102,6 +102,9 @@ def pct(v, q):
     return v[f] + (v[c] - v[f]) * (k - f)
 
 
+DIRECT = False     # --direct=1: the job's flags and --out= on the command line (a binary with no --batch: cf-af2)
+
+
 def run(binary, extra, shared, job, seeds, tag, work):
     # one process a seed, --seed on its command: a batch line takes only its input's flags, so a line's own --seed is refused
     outs = []
@@ -109,7 +112,7 @@ def run(binary, extra, shared, job, seeds, tag, work):
         o = os.path.join(work, "%s-seed%d.pdb" % (tag, s)); outs.append(o)
         batch = os.path.join(work, "%s-seed%d.txt" % (tag, s))
         open(batch, "w").write("%s %s\n" % (o, job))
-        cmd = [binary] + shared + extra + ["--seed=%d" % s, "--batch=" + batch]
+        cmd = [binary] + shared + extra + ["--seed=%d" % s] + (job.split() + ["--out=" + o] if DIRECT else ["--batch=" + batch])
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         log = os.path.join(work, "%s-seed%d.log" % (tag, s))
         open(log, "w").write(r.stdout)
@@ -129,6 +132,8 @@ def main():
         k, v = a[2:].split("=", 1); opt[k] = v
     for need in ("ref", "new", "input"):
         if need not in opt: raise SystemExit(__doc__)
+    global DIRECT
+    DIRECT = opt.pop("direct", "") not in ("", "0")
     seeds = parse_seeds(opt["seeds"]); anchor = int(opt["anchor"])
     if anchor in seeds: raise SystemExit("--anchor must not be one of --seeds")
     lines = [l for l in open(opt["input"]).read().split("\n") if l.strip()]

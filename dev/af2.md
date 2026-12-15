@@ -1019,3 +1019,19 @@ The closing pointer:
 
 Development notes - what was measured, tried, taken and not taken, the kernels, memory, exactness tables and the
 traps: [dev/af2.md](../dev/af2.md).
+
+### The MSA transition whole on the INT8 tensor cores on an Ampere card (ti8r, 2026-12-15): 1.024x with an alignment
+
+On an A100 there is no FP8, so the 8-bit mode's AF2 had no 8-bit kernel at all. The main stack's MSA transition (C 256 -> 1,024
+-> 256, ReLU) was two cuBLAS GEMMs with a 1,024-wide hidden written and read between them; the widening alone is bound by
+those bytes (bf16 215 us a 65,152-row chunk; ti8w's INT8 widening in a ReLU form, tried first, 240 - slower). `ti8r`
+(ef2/src/transi8.cuh) is ESMFold2's fused `ti8f` with its gate replaced: the LayerNorm, the widening at s8 (rows at their own
+scale, columns at theirs), each half's bias and ReLU, and the narrowing in f16 with the second bias and the residual into
+the bf16 MSA - the hidden never leaves the SM. Taken where int8Tensor() (an sm_80-86 card in 8-bit; --no-fp8 unchanged) and
+the rows are at least two waves of its blocks (108 SMs x 3 x 64 x 2 on an A100): a single sequence and a short alignment stay
+on the small-row kernels and the GEMMs, which were faster there (1BRS without a template 176.8 -> 188.8 ms when it took them).
+- 5CAJ with its alignment (512 + 1,024 rows, 4 passes): 1,056 -> 1,032 ms; its homodimer on model_1_multimer_v3, 2,914 -> 2,862.
+- Seed-spread, 12 seeds: PASS on 5CAJ (median 0.109 against 0.111 A, pLDDT -0.00) and on the dimer (per chain 0.077 against
+  0.081 A, p 0.488). af2 gate: every case ok, the single-sequence ones byte-identical to before; served 0.000 A.
+- dev/seedspread.py --direct=1 runs a binary with no --batch (cf-af2). smHolds and i8Packed moved into common.cuh (AF3's
+  outputs byte-identical).

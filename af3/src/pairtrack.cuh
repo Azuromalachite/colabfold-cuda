@@ -836,23 +836,6 @@ inline uint8_t* tri90_wpool8(size_t n) { return wpool<uint8_t>(n); }
 #include "../../ef2/src/trii8.cuh"
 #include "../../ef2/src/transi8.cuh"
 #include "gridi8.cuh"          // (the pair attention's input projection in the same form)
-// a weight packed s8 once, by name (forgotten with the derived weights)
-template <class Pack> inline const unsigned char* i8Packed(const std::string& key, size_t bytes, Pack&& pack) {
-  static LF_TLS std::map<std::string, unsigned char*> made;
-  static LF_TLS bool hooked = false;
-  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
-  auto it = made.find(key);
-  if (it != made.end()) return it->second;
-  unsigned char* d; CK(cudaMalloc(&d, bytes));
-  pack(d);
-  return made.emplace(key, d).first->second;
-}
-// (an SM that holds `blocksAnSm` blocks of `bytes` shared memory each: an A100's 164 KB, not an sm_86 card's 100)
-inline bool smHolds(int blocksAnSm, size_t bytes) {
-  static const int perSm = [] { int dev = 0, v = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return v; }();
-  return (size_t)perSm >= blocksAnSm * (bytes + 1024);
-}
-
 // ---------------------------------------------------------------- the triangle multiplication in blocks
 // A RECTANGLE of the padded pair space - rows [i0, i0 + I), columns [j0, j0 + J) - with q = (i - i0) J
 // + (j - j0) its own index: the operands of one block of the contraction and its output live there.
