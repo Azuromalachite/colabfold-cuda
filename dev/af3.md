@@ -4437,3 +4437,13 @@ Built and measured (not kept): that contraction on a cached cuBLASLt plan (first
 plan). nsys: the kernel 181.2 -> 164.7 ms a fold; seed-spread PASS (p 0.354, pLDDT +0.03). But Boltz-2's trunk, best of
 three, interleaved: 1,513.8 / 1,516.5 -> 1,509.6 / 1,514.2 ms - 0.2%; protenix2, chai1, af3, openbind0 level (+-5 ms).
 Below the noise for a second code path.
+
+### L2 evict-last hints on the A100 (2026-12-15): the denoiser's residual taken, the pair and the 8-bit-output form not
+- Taken (804849a3): gatedAddAdaLnSamplesK's f32 residual through ld/st.global.L2::cache_hint evict_last - AlphaFold 3's
+  diffusion 821 -> 814 ms at 261 tokens, 1,560 -> 1,547 at 522, byte-identical.
+- The same hint in gatedAddAdaLnVecK's 768-wide form (the e4m3-output path, 69 ms at 522): level to worse over it
+  (1,537-1,550 -> 1,546-1,557 ms). Not kept.
+- The bf16 pair itself evict-last in pairLd4 / pairSt4 (every pair update kernel; the H100 astra branch's 26937577 is one
+  kernel's TMA store): trunk 802.2 / 803.6 -> 817.8 / 819.9 ms at 261 tokens, 2% SLOWER - 17 MB pinned in a 40 MB L2
+  pushes out the projections the next kernel reads. Like the persisting window above, a blanket priority costs more than
+  it returns.
