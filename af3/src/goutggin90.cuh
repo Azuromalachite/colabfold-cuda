@@ -54,7 +54,7 @@ TR90_DEVI void chainRS128(float (&acc)[64], const uint32_t (&af)[8][4], uint64_t
 }
 #endif
 
-template <bool K8, bool Q8, typename PT = ParamsGG, bool RETAIN = false>
+template <bool K8, bool Q8, typename PT = ParamsGG, bool RETAIN = false, bool PREFETCH = false>
 __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   using namespace tr90;
@@ -150,6 +150,14 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
   const uint32_t rl = 16 * wiw + g;
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
 
+  uint32_t xr0[16], xr1[16];   // the gathered tile's words, as phase 1b reads them
+  auto loadX = [&] {
+#pragma unroll
+    for (int nb = 0; nb < 16; ++nb) {
+      const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXY + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
+      xr0[nb] = r0[0]; xr1[nb] = r0[8 * 128 / 4];
+    }
+  };
   for (int k = 0; k < nIter; ++k) {
     int ar, b0; bool isEdge;
     tileCoords(k, ar, b0, isEdge);
@@ -208,12 +216,27 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
 
     // ---- Phase 1b: wait for sX (gathered), gate into af[8][4], run Wout WGMMA
-    barWait(xFull + cw, ph);
+    if (!PREFETCH || k == 0) {
+      barWait(xFull + cw, ph);
+      loadX();
+    }
+    // Opus 0f232ccd. The first tile needs a fence after all warps
+    // read it. Later tiles have already crossed the store barriers.
+    // Wait for the previous TMA store to release this same buffer.
+    if (PREFETCH && k + 1 < nIter) {
+      if (k == 0) {
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        barSync(1 + cw);
+      }
+      if (issuer) {
+        asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+        issueX(k + 1);
+      }
+    }
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
-      const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXY + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(r0));
-      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(r0 + 8 * 128 / 4));
+      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&xr0[nb]));
+      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&xr1[nb]));
       af[nb >> 1][(nb & 1) * 2]     = packH(a.x * sg(accA[4 * nb]),     a.y * sg(accA[4 * nb + 1]));
       af[nb >> 1][(nb & 1) * 2 + 1] = packH(b.x * sg(accA[4 * nb + 2]), b.y * sg(accA[4 * nb + 3]));
     }
@@ -396,6 +419,13 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       }
     };
 
+    // Move the prefetched tile into registers before reusing its
+    // shared buffer for Q, K and V stores.
+    if (PREFETCH && k + 1 < nIter) {
+      barWait(xFull + cw, (k + 1) & 1);
+      loadX();
+      barSync(1 + cw);
+    }
     wgWait1();
     epiStore(0, accA, false, true);
 
@@ -429,8 +459,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     }
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
-
-    if (issuer && k + 1 < nIter) {
+    if (!PREFETCH && issuer && k + 1 < nIter) {
       asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
       issueX(k + 1);
     }
@@ -439,14 +468,14 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #endif
 }
 
-template <bool K8, bool Q8, bool RETAIN, class P>
+template <bool K8, bool Q8, bool RETAIN, bool PREFETCH = RETAIN, class P>
 inline void launchGG(const P& p, unsigned grid) {
   static LF_TLS bool attr = false;
   if (!attr) {
-    smemAttrNamed((goutgGin90K<K8, Q8, P, RETAIN>), (size_t)LayGG::SMEM, "gout90::goutgGin90K");
+    smemAttrNamed((goutgGin90K<K8, Q8, P, RETAIN, PREFETCH>), (size_t)LayGG::SMEM, "gout90::goutgGin90K");
     attr = true;
   }
-  goutgGin90K<K8, Q8, P, RETAIN><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
+  goutgGin90K<K8, Q8, P, RETAIN, PREFETCH><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
 }
 
 inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int n, bool swapBias, gin90::FuseGin& col) {
@@ -495,11 +524,15 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
 
   // At 272 tokens the pair takes just over 18 MiB of the 50 MiB L2.
   const bool retain = sms == 114 && n >= 200 && n <= 272;
+  // Gather prefetch wins consistently through 544 tokens on H100 PCIe.
+  const bool look = sms == 114 && n >= 200 && n <= 544;
   auto dispatch = [&](auto& p) {
     const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
     if (k8 && !q8) launchGG<true, false, false>(p, grid);
     else if (retain && k8) launchGG<true, true, true>(p, grid);
     else if (retain) launchGG<false, false, true>(p, grid);
+    else if (look && k8) launchGG<true, true, false, true>(p, grid);
+    else if (look) launchGG<false, false, false, true>(p, grid);
     else if (k8) launchGG<true, true, false>(p, grid);
     else launchGG<false, false, false>(p, grid);
   };

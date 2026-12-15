@@ -11332,3 +11332,159 @@ The standalone control had 16,512 bytes of code versus 14,208 in
 production. The corrected probe imports each driver's settings.
 Its control matched all 14,208 bytes in the 26937577 binary.
 See [how to verify a probe](astra/TECHNIQUES.md#verify-a-probe-against-the-deployed-control).
+
+### H100 PCIe persistent QKVG producer and store schedules, dropped
+
+The five-sample 522-token profile spent 154.15 ms in 4,800 half
+QKVG projections. The 2,624 × 3,072 × 768 product has a 16.66 µs
+tensor floor and a 12.61 µs streaming floor. The graph probe rotates
+24 X and W buffers and checks against cuBLAS bytes. Its control
+matched all 10,624 instruction bytes of the be0f5fcf binary.
+The three sizes below have 2,624, 3,920 and 6,528 padded rows.
+Each entry compares the persistent control with the variant in µs.
+
+| Output schedule | 522 | 783 | 1,305 |
+|---|---:|---:|---:|
+| Give each consumer a dedicated store warp | 31.48 → 32.05 | 49.90 → 50.69 | 79.73 → 81.25 |
+| Three issuing lanes per store warp | 31.63 → 32.00 | 50.09 → 50.96 | 80.13 → 81.86 |
+| One 3D TMA per store warp | 32.10 → 32.71 | 49.15 → 50.10 | 80.97 → 82.47 |
+| One 3D TMA per consumer group | 31.64 → 31.62 | 49.16 → 49.10 | 81.08 → 81.15 |
+| Release each panel to its store warp immediately | 31.64 → 31.79 | 49.95 → 50.11 | 80.55 → 80.98 |
+| One issuing consumer warp per panel | 33.35 → 33.65 | 49.19 → 48.82 | 80.31 → 79.89 |
+
+The three idle producer warps can wait on 160-thread barriers,
+issue stores and signal reuse after wait_group.read. None of the
+handoffs beat the existing delayed reuse fence consistently.
+The 3D map used dimensions [64, rows, 48], strides [6144, 128]
+and a [64, 64, 3] box. It cut the instruction count without
+reducing the data transfer.
+
+On input, putting one producer warp on each of the three slots
+took 34.03 vs 32.73 µs at 522. Rotating slot assignment took
+32.70 vs 31.19. Keeping one producer and unrolling all 12 panels
+or only the inner three took 31.79 vs 31.95 and 32.00 vs 32.01.
+Splitting X and W between two lanes or two warps with two barrier
+arrivals and either unroll depth took 1.000–1.009× the original
+time at 522. The control already reaches about 52% of tensor peak
+here. Moving issue work around did little to close the gap.
+
+### H100 PCIe paired token attention, K and V before bias
+
+At 522 the paired token kernel has floors of 5.6 µs for tensors,
+13.7 µs for HBM and 10.3 µs for L2 in default mode. Five adjacent
+blocks use different K and V but the same bias. Put both private
+reads first and keep one barrier for the whole stage. This only
+changes paired blocks on the 114-SM five-sample grid from 385
+tokens. The partial pair still loads just its live bias rows.
+
+I first combined K and V with two rank-four TMA loads of widths
+32 and 16. The channel planes in shared memory became K32, V32,
+K16, V16. The first 522 probe was flat at 30.54 µs. Combining
+both bias tiles in a 128-row box gave 30.56 vs 30.60. Issuing
+K/V first with that box gave 30.22 vs 30.53. Keeping separate
+bias reads with K/V first gave 30.11 vs 30.47. Over 12 lengths
+from 390 to 1400 the combined K/V transfers averaged 1.0122×
+default and 1.0113× half. Keeping the original descriptors and
+changing just the issue order gave 1.0117× and 1.0110×. Reversing
+K and V gave 1.0102× in both. Keep the existing descriptors.
+
+| Tokens | Default µs | Half µs |
+|---|---:|---:|
+| 522 | 30.55 → 30.08 | 30.68 → 30.37 |
+| 783 | 53.18 → 52.87 | 53.95 → 53.68 |
+| 1305 | 116.36 → 115.02 | 116.98 → 115.77 |
+
+The five-sample probe with `TOKEN_ROTATE=1` matched all output
+bytes at 25 lengths, both output types, both QKVG and compact QKV,
+with ordinary and rising biases. All 12 paired specializations
+matched the binary's instruction bytes in each arm. Eight fallback
+specializations also changed machine code despite the same source
+order. Forced them at 25 lengths and both bias distributions.
+All 100 additional comparisons passed, with instruction bytes
+checked against both binaries.
+
+On 522 the 4,800 calls in a profiled fold went from 168.785 to
+168.340 ms default and 174.705 to 173.665 ms half. The unprofiled
+attention-only change was within 0.15% at every length below.
+All 1,254 file comparisons matched. The three half runs resolved
+172,006 launches with zero narrow instructions.
+
+| Tokens | Default ms, control → attention | Half ms, control → attention |
+|---|---:|---:|
+| 522 | 2497.05 → 2498.35 | 2865.50 → 2865.40 |
+| 783 | 5660.65 → 5652.60 | 6557.75 → 6560.40 |
+| 1305 | 18199.70 → 18180.60 | 19538.25 → 19541.65 |
+
+### H100 PCIe next-tile prefetch in the two grid input fusions
+
+Adapted the lookahead in Opus 0f232ccd to this branch's
+`toutGin90K` and `goutgGin90K`, keeping the existing tile order
+and pair cache policy. The 16 KiB product or gathered input buffer
+also stages outputs. After the first tile lands in registers, the
+warpgroup fences and releases that shared memory for the next
+TMA load. Later iterations wait for the output store to finish
+reading the same buffer. While Q and K are in flight, take the
+next input into registers and synchronize before reusing shared
+memory for the epilogue. The product loader chooses its edge
+layout from the next tile index.
+
+Use `TOUT_REF=be0f5fcf bash dev/probes/toutgin90.sh 261 522 783`
+and `GG_REF=be0f5fcf bash dev/probes/toutgin90.sh --bridge 261 522 783`.
+Add `PROBE_COLD=1` to sweep L2. Initial cold results in µs follow.
+
+| Tokens | Product default | Product half | Gather default | Gather half |
+|---|---:|---:|---:|---:|
+| 261 | 72.48 → 66.91 | 81.49 → 74.26 | 62.24 → 59.44 | 69.36 → 64.91 |
+| 522 | 249.57 → 243.17 | 283.12 → 278.72 | 231.49 → 229.63 | 274.43 → 270.98 |
+| 783 | 550.02 → 532.62 | 616.42 → 625.47 | 527.38 → 527.98 | 613.33 → 615.84 |
+
+The half product prefetch won at 528, 544 and 576, then lost at
+all nine measured lengths from 608 to 1044. At 783 and 1305 a
+repeat measured 0.974× for both. The default product won at
+all 12 intermediate lengths. For gathered input the effect was
+mixed from 576 onward. The initial 544 result was 1.001× and
+1.007×, and a repeat gave 0.999× and 0.994×. Treat the crossover
+as approximate.
+
+The final 114-SM dispatch prefetches product tiles from 200 to
+1400 tokens in the packed grid and 200 to 576 in half. It
+prefetches gathered tiles from 200 to 544, keeping the partial
+K-only packing path on its original schedule. At all other
+sizes the transfer stays at the end of the iteration.
+The new controls are compile-time template arguments.
+
+The final cold probe matched pair, QKVG and bias bytes on all
+102 comparisons. It covered both precisions and both gathered
+bias layouts at 199, 200, 256, 261, 390, 512, 522, 543, 544, 545,
+575, 576, 577, 640, 783, 1305 and 1400. At 261, product took
+71.55 → 66.21 µs default and 81.26 → 73.66 µs half. Gather took
+60.88 → 58.46 and 69.18 → 64.90 µs. At 1305 the default product
+still saved 70.24 µs and the half product was within 0.7%.
+
+Final combined warm medians in ms on H100 PCIe. A is be0f5fcf.
+B includes both prefetch windows and the paired attention load
+order. Each call processes one complex with MSA, 11 passes and
+five samples of 200 diffusion steps. The longer cases repeat the
+261-token input. The baseline column is the previously measured
+default forward at 28175e1d.
+
+| Tokens | ABBA blocks | Baseline | Default A → B | Half A → B |
+|---|---:|---:|---:|---:|
+| 261 | 6 | 1371.30 | 849.65 → 849.20 | 991.75 → 986.90 |
+| 522 | 4 | 4217.00 | 2523.50 → 2522.65 | 2867.75 → 2868.30 |
+| 783 | 2 | 9491.30 | 5683.65 → 5675.80 | 6557.90 → 6551.35 |
+| 1305 | 2 | 28802.10 | 18205.65 → 18204.40 | 19590.50 → 19582.75 |
+
+Geometric mean vs 28175e1d was 1.63476× default and 1.44443×
+half. The incremental full-forward differences are small and
+sensitive to clocks. At 261, the half trace used the gathered
+prefetch but a different product kernel. The longer half traces
+used both prefetch paths at 522 and neither at 783 and 1305.
+The compiler also changed 11 device code sections in unedited
+triangle and grid kernels. The paired attention code matched
+the separately measured build.
+
+All 2,432 PDB, JSON and CSV comparisons matched byte for byte.
+All 229,044 half launches resolved with zero narrow instructions.
+AF3, EF2 and AF2 gates passed. The AF3 bond check used local CCD
+records.

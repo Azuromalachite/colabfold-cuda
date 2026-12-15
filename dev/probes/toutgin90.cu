@@ -62,6 +62,9 @@ using namespace gout90;
 #endif
 #else
 #include <tout90.cuh>
+#ifdef TOUT_REF
+#include "tout_ref.cuh"
+#endif
 #endif
 template <class T>
 T* alloc(size_t n, float scale = 0, float offset = 0) {
@@ -289,13 +292,19 @@ int main(int argc, char** argv) {
     const bool tr = true;
 #endif
 #else
-    const bool tr = false, swap = false;
     tout90::FuseGin gg{true, false, fp8, fp8, g, b, wq, wb, a.out, a.bias, 4, stride, qs};
+#ifdef TOUT_REF
+    auto launch = f ? tout90::runGated<> : toutbase::runGated<>;
+    if (!launch(true, prod, g, b, g, b, wo, wg, pair, n, np, nullptr, nullptr, &gg) || !gg.done)
+      exit(3);
+#else
+    const bool tr = false, swap = false;
     if (!tout90::runGated(true, prod, g, b, g, b, wo, wg, pair, n, np, nullptr, nullptr, f ? &gg : nullptr) ||
         gg.done != bool(f))
       exit(3);
 #endif
-#ifndef BRIDGE_REF
+#endif
+#if !defined(BRIDGE_REF) && !defined(TOUT_REF)
     if (!f) {
       CK(cudaMemsetAsync(a.bias, 0, bsize * sizeof(half), STREAM));
       fl90::GATE_OUT.want = true;

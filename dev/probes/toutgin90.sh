@@ -71,6 +71,13 @@ CPP
     echo '}'
   fi
 } >"$d/helpers.cuh"
+# Default mode normally compares against separate product and grid
+# launches. TOUT_REF measures two fused schedules with shared helpers.
+if (( ${#flags[@]} == 0 )) && [[ -n ${TOUT_REF:-} ]]; then
+  ref=$(git rev-parse --verify --end-of-options "${TOUT_REF}^{commit}")
+  git show "$ref:af3/src/tout90.cuh" | sed 's/tout90/toutbase/g' >"$d/tout_ref.cuh"
+  flags+=(-DTOUT_REF)
+fi
 nvcc "${flags[@]}" -arch=sm_90a -O3 -std=c++17 --use_fast_math -I"$d" -I"${GOUT_SRC:-af3/src}" -Iaf3/src \
   dev/probes/toutgin90.cu -lcuda -o "$d/probe"
 if (( $# == 0 )); then set -- 261 390 522 600; fi

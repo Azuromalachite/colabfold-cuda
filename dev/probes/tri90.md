@@ -49,6 +49,10 @@ on PATH. The probe targets sm_90a and the CUDA driver API.
    `GG_REF=HEAD bash dev/probes/toutgin90.sh --bridge 261 522 783`.
    Both kernels use the current helpers. Omit `GG_REF` to compare against
    separate kernels. Add `PROBE_SWAP=1` for swapped bias indices.
+   For the product-to-grid handoff, compare two versions of `tout90.cuh`
+   with `TOUT_REF=HEAD bash dev/probes/toutgin90.sh 261 522 783`.
+   Both arms must take the fused path. Without `TOUT_REF` the default
+   mode uses separate product and grid kernels as the control.
    For standalone grid output, use `grid-out`. It accepts lengths from
    64 through 1400 and uses a transposed pair map, matching the column
    case of `gout90K`. For example, run

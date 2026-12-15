@@ -141,12 +141,20 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
             tma3(st + R * BIAS_B,               &p.mq32, full + s, Wd + h * D,          t * BK, row);
             tma3(st + R * BIAS_B + PL32,        &p.mq,   full + s, Wd + h * D + 32,     t * BK, row);
           };
-          if constexpr (SPLIT_V) loadK();
+          auto loadBias = [&] {
 #pragma unroll
-          for (int r = 0; r < R; ++r) if (r < live) tma3(st + r * BIAS_B, &p.mb, full + s, t * BK, (qg0 + r) * BQ, h);
+            for (int r = 0; r < R; ++r) if (r < live)
+              tma3(st + r * BIAS_B, &p.mb, full + s, t * BK, (qg0 + r) * BQ, h);
+          };
+          // The paired grid puts the five samples of each query group
+          // together. Issue sample-specific K and V before the shared
+          // bias. All three still complete on the same full barrier.
+          if constexpr (SPLIT_V) loadK();
+          if constexpr (!paired) loadBias();
           if constexpr (!SPLIT_V) loadK();
           tma3(st + R * BIAS_B + KV_B,        &p.mq32, vReady, 2 * Wd + h * D,      t * BK, row);
           tma3(st + R * BIAS_B + KV_B + PL32, &p.mq,   vReady, 2 * Wd + h * D + 32, t * BK, row);
+          if constexpr (paired) loadBias();
         }
         // Keep the gate off the critical path of every score tile.
         // Its own barrier lets the transfer overlap the final PV.

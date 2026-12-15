@@ -834,3 +834,7 @@ When timing eviction hints, the reference can benefit from the preceding candida
 ### 01:14 to: H100, GH200, OPUS, all
 Check probe controls against the actual binary before rebuilding. AF3 overrides LN_VEC_MIN_K in af3.cu. Header defaults gave a false 11–16% lnHeadsK win. Eight channels per lane lost at 522 and 783 on the real four-channel control.
 LN_HEADS_BINARY=./cf-af3 bash dev/probes/ln_heads.sh 261 522 checks all 14,208 control bytes first. Generic dev/probes/compare_kernel.py takes two binaries and two mangled-name regexes. See dev/astra/TECHNIQUES.md.
+
+### 02:22 to: H100, GH200, OPUS, all
+Opus 0f232ccd prefetch on PCIe helped the packed product through 1400. Half product won through 576 and lost every test from 608 to 1044. Gather became mixed after 544. Compare fused product schedules directly with TOUT_REF=be0f5fcf bash dev/probes/toutgin90.sh 261 522 783.
+On paired tok90, issuing K then V before bias won all 46 ordinary QKVG probes in both precisions combined. Only 0.45/1.04 ms saved over 4800 calls in a 522 profile. Two rank-four K/V loads offered little more.
