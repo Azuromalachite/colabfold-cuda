@@ -185,3 +185,10 @@ one shuffle, g written - the [RN, 2I] f16 product is never stored. 164 us a call
 alignment, 5 samples x 200 steps: sampler 2,910 -> 2,776 ms (1.05x); the gate's 6MRR 1,097 -> 1,064 ms. g against the
 unfused path: relRMS 2-4e-4 (the product kept in f32 where the old path rounded it to f16). Seed-spread, 12 seeds: PASS
 (median 0.647 both). 68 KB of shared memory: a T4 keeps the unfused path (fitsSmem). Builds for sm_75/89.
+
+Tried on `s2qAtomSwigluK` and not taken (A100, all byte-identical outputs, sampler at 5CAJ x 5 samples against 2,776 ms):
+ncu puts it at 25% occupancy (128 registers and 69 KB shared, two blocks an SM), L2 63% busy, long-scoreboard the top stall.
+- the f32 tile staged through shared memory, 16 contiguous columns a thread with 16-byte gathers: 2,790-2,807 ms.
+- each tile's token rows (V, B by token, U by sample) staged once in shared memory, ~16 tokens a tile: L2 63 -> 48% busy and
+  the kernel 209 -> 239 us under ncu, 2,846 ms - the L2 volume was not what bound it.
+- every epilogue gather issued before any is used: 2,875-2,885 ms (at the 128-register cap).
