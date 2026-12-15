@@ -4422,3 +4422,7 @@ GEMMs the cuBLASLt kernels TuneLinear already times against cublasGemmEx. A wide
 Protenix-v2's MSA transition on a fused INT8 kernel (ti8f's both GEMMs in one kernel, at 128 channels and f32 rows):
 bounded, not built. ti8f is C = 256 by a namespace constant and its epilogue's 16-byte lane store; at the 227 TOP/s it reaches
 on the pair, the MSA's 285 GOP a call is ~1.26 ms against fusedTransitionK's 2.02 - ~25 ms of 2,738 a fold (0.9%).
+The bf16 MSA's accuracy, emulated (the f32 rows rounded to bf16 after every MSA block, a probe not kept): Protenix-v2, 5CAJ
++ alignment, five samples, seed-spread over 12 seeds against the tip - CA RMSD to the anchor median 1.141 -> 1.194 A,
+Mann-Whitney p 0.557, pLDDT 96.92 -> 96.93: PASS. So the storage is not what stops it; the 1-2% bound above against a
+conversion of every family's MSA path (nine dialects, each held to its own seed-spread) is.
