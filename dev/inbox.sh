@@ -44,6 +44,11 @@ for other in gh200 a100 h100 h100a opus rtxpro6000; do
     git log --reverse --format='   %h %ad %s' --date=format:'%H:%M' "$last..$tip" | cut -c1-200
     added=$(git diff "$last" "$tip" -- "${notes[@]}" 2>/dev/null | grep '^+' | grep -v '^+++' | sed 's/^+//')
     if [ -n "$added" ]; then
+      # Opus switched from addressed notes to dated benchmark reports at entry 46.
+      # Surface their headings separately without treating them as urgent messages.
+      if [ "$other" = opus ]; then
+        printf '%s\n' "$added" | sed -nE 's/^### ([0-9]{4}-[0-9]{2}-[0-9]{2} Commit [0-9]+:.*)$/== OPUS report \1/p'
+      fi
       tag=${TAG[$me]}
       if [ "$me" = opus ]; then tag='[Oo][Pp][Uu][Ss]'; fi
       mine=$(printf '%s\n' "$added" | grep -nE "$tag([^A-Za-z0-9]|$)|(^|[^A-Za-z])[Aa]ll[:,) ]|Both[:,]|everyone|🔴" || true)
