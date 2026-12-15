@@ -321,10 +321,17 @@ int main(int argc, char** argv) {
     if (grid16 && ((L >= 385 && L <= 400) || (L >= 513 && L <= 528))) {
       // The reference half kernel ignores mk8 when it issues K and V separately.
       const cuuint64_t shape[] = {W, L, 4, R}, pitch[] = {8*W, 2*W, 8*W*L};
-      const cuuint32_t box[] = {32, 64, 2, 1}, step[] = {1, 1, 1, 1};
-      CK(cuTensorMapEncodeTiled(&att.mk8, hf, 4, reinterpret_cast<void*>(qkvg), shape, pitch,
-          box, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
-          CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+      auto kvMap = [&](CUtensorMap& map, cuuint32_t height) {
+        const cuuint32_t box[] = {32, height, 2, 1}, step[] = {1, 1, 1, 1};
+        CK(cuTensorMapEncodeTiled(&map, hf, 4, reinterpret_cast<void*>(qkvg), shape, pitch,
+            box, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+      };
+      kvMap(att.mk8, 64);
+      if (L >= 513) {
+        kvMap(att.mg, 16);
+        att.mq8 = tiled(bias, hf, {stride,L,heads}, {16,64,1}, CU_TENSOR_MAP_SWIZZLE_32B);
+      }
     }
     att.out = reinterpret_cast<void*>(output(size_t(R)*L*W*(gated ? 1 : 2)));
     if (grid16 && std::getenv("FLASH_QBIAS") && std::atoi(std::getenv("FLASH_QBIAS"))) {

@@ -12549,3 +12549,77 @@ All 1,672 candidate output files matched byte for byte. All five
 --no-fp8 traces resolved every kernel and found zero narrow instructions.
 Default traces found narrow instructions at every length. AF3, EF2
 and AF2 gates passed using local CCD records for the AF3 bond check.
+
+### Half-precision grid attention at 513–528 tokens on H100 PCIe
+
+At 522 the 1,184 calls cost about 532 ms in the half profile of
+69c63f8e, the largest single entry. The isolated 112-block kernel
+takes 396.96 µs vs 143.6 µs HBM, 123.1 µs tensor and 89.6 µs L2
+estimates. The fixed-slot layout from ebe663a8 had only fit E4M3.
+Adapt the compact half tail from Opus 5dc727b0, keeping our single
+4D TMA transfer for each row's K and V together.
+
+The two banks make two laps of four full slots per item. One
+extra slot holds only the final 16 keys and values, 2,048 B per
+row instead of 8,192 B. Put it after all full rows. Each resident
+bias plane uses eight full tiles plus a 64 by 16 tile swizzled at
+32 bytes. The bigger of the two layouts (four rows, one plane)
+uses 206,848 B before the ones, Q and barriers. Q uses the matrix
+load path and the gate is external, so the existing mg and mq8
+map slots can describe the two small transfers. The mask and
+matrix loads use the same 32-byte swizzle for the bias tail.
+
+Isolated comparisons against 69c63f8e, using FLASH_QBIAS=1,
+FLASH_VARY=1, TRI90_SOAK_MS=450 and dev/probes/tri90.py flash16
+--against HEAD --lengths 522 513 528 --check --short-batches
+from the candidate checkout before committing.
+
+* Compact storage alone gave 1.002× at 522. The last query group
+  still ran a whole warpgroup for the probability-value product.
+  Switching it to the warp path gave 1.010×.
+* Voting on the two half score pairs before merging maxima gave
+  1.015×. Unrolling the producer gave 1.002× without that vote
+  change and 1.010× with it. Making the nine trips constant gave
+  1.013× with the new vote. Issuing next Q after tile zero or
+  four gave 0.971× or 1.009× before the vote change.
+* Final probe at 522 took 391.16 µs (2.72× the HBM estimate),
+  with 96 registers and zero spills. Mean ratios across all 16
+  lengths were 1.015× ordinary and 1.007× rising bias. Against
+  the warp and vote changes alone at 522 the compact ring gave
+  1.005× ordinary and 0.995× rising. All 32 outputs and 29
+  additional grid checks matched byte for byte.
+
+Both 522 half probe kernels matched their release machine code.
+Six warm profiled calls per arm gave 530.895 → 520.280 ms for
+1,184 half grid launches and 477.43 → 478.00 ms default. Recompiling
+also changed half directK<1536, false> despite unchanged source,
+165.39 → 166.79 ms for 4,800 calls. The default grid kernel's
+machine code changed even though its ring layout stayed the same.
+
+At 522 the median paired half forward savings were 21.2 ms ABBA
+and 21.0 ms BAAB. Reverse order (eight warm calls per arm) gave
+2861.60 → 2841.30 ms half and 2510.70 → 2511.90 ms default.
+The half runs averaged 1291 → 1306 MHz ABBA and 1288 → 1297 MHz
+BAAB around 344 W. Other kernels also ran faster, so attributing
+the whole gain to attention would overstate the measured effect.
+
+Warm forward medians in ms, one complex with MSA per call, seed 0,
+--recycles=10 --samples=5 (11 passes and 200 diffusion steps).
+ABBA after warmup, 12/8/8/4/4 calls per arm in row order.
+Both ratios use the same cached 28175e1d default baseline.
+
+| Tokens | Baseline | Default old → new | Half old → new | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 831.7 → 829.6 | 980.15 → 978.5 | 1.653 | 1.4014 |
+| 390 | 2588.4 | 1600.25 → 1602.65 | 1822.85 → 1824.65 | 1.6151 | 1.4186 |
+| 522 | 4217.0 | 2506.6 → 2508.8 | 2857.3 → 2833.65 | 1.6809 | 1.4882 |
+| 783 | 9491.3 | 5667.75 → 5662.6 | 6544.65 → 6538.95 | 1.6761 | 1.4515 |
+| 1305 | 28802.1 | 18162.65 → 18158.7 | 19562.25 → 19572.5 | 1.5861 | 1.4716 |
+
+Geometric means over 261/522/783/1305 were 1.6486× default and
+1.4528× half. Including 390 gives 1.6418× and 1.4459×. Changes
+outside the specialized range are mixed. All 1,672 candidate output
+files matched byte for byte. All five --no-fp8 traces resolved every
+kernel and found zero narrow instructions. Default traces found narrow
+instructions at every length. AF3, EF2 and AF2 gates passed with local
+CCD records for the AF3 bond check.

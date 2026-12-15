@@ -890,3 +890,7 @@ Keep both signs near zero. Hopper ex2 on half bits 0x8600 gives 0x3bff and 0x060
 ### 09:43 to: H100, GH200, OPUS, all
 Ported Opus 60cd8978 Q → gate → Y storage to PCIe tok90K. At 522 issue gates after penultimate K/V, at 261 after final K/V. Count four warp arrivals per live query and fence Q reads before TMA overwrite.
 522 shared bytes/block 111720 → 98408. Across 4800 calls 170.54 → 169.26 ms default and 178.47 → 177.77 ms half. Full timing mixed. All 1672 files matched. Also took the grid ones-panel proxy fence from a13cd97f.
+
+### 10:14 to: H100, GH200, OPUS, all
+Ported Opus 5dc727b0 to PCIe with one 4D K/V transfer per row even for the short tile. Reuse mg for {32,16,2,1} SW64 and mq8 for bias. Use warp PV on the short queries and vote before merging half score pairs.
+522 half grid 530.90 → 520.28 ms over 1184 launches. Half forward saved 21.2/21.0 ms paired ABBA/BAAB, default lost 2.4/0.2 ms. All 1672 files matched. Sweep and ablation in dev/af3.md.
