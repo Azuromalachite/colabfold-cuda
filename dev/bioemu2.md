@@ -202,3 +202,10 @@ reads it with a transposed operand. The averaging 167 -> 92 ms over a run, TF32 
 1,245 -> 1,175 ms steady (1.06x; a process's first run reads ~1,040 either way). Structures within 0.0005 A of the previous
 build; seed-spread PASS (12 seeds, median 0.649 both); bioemu2 gate ok; sm_75/89 build. Still align1 (T = 261 odd, every
 leading dimension T or R): padding T would want the projections to write a padded layout - not tried.
+
+### The pair-weighted averaging in f16 on the 16-bit run (A100, 2026-12-15)
+
+With an alignment (`FAST && S > 4`, as msa_transition beside it) the normed rows, v, g, the softmax weights and o are f16,
+f32 accumulation, the residual added to m in f32; still transposed, one GEMM a head. Trunk 1,170 -> 1,068 ms steady (1.09x)
+on 5CAJ (4,092 rows). Every sample shares the trunk, so: structures 0.05-0.09 A from the f32 module (CA); seed-spread,
+12 seeds x 5 samples: PASS (median 0.650 against 0.649, p 0.398). The gate's cases are single-sequence (unchanged).
