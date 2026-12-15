@@ -240,3 +240,16 @@ mean's contraction in f16), 48 samples each: median 0.017 / 0.016 A, mean 0.030 
 0.344; > 0.1 A: 2 / 4 of 48. Tip not farther: Mann-Whitney one-sided p 0.268, paired Wilcoxon 0.315. The 16-bit path's
 class (0.013-0.014 median in the table above), not FP8's (0.268 median, 0.761 p90). At 16 samples p90 swung 0.032 -> 0.076
 between two builds that differ only in summation order - read this test at 48 samples or more.
+
+### Where a 16-bit alignment job stands on the A100 (2026-12-15, after f08a3f2d)
+
+5CAJ + its alignment, 5 samples x 200 steps, a resident server's 3rd job: trunk **695 ms** (1,170 at the start of the
+day's work, cold), sampler **2,628 ms** (3,350). Measured and not taken today, so nobody repeats them:
+- pwa's gate writing o row-major through a 32 x 32 tile, so proj_o is a plain (T, N) GEMM: the GEMM 1.38 -> 1.17 ms a
+  call, the transposing gate 1.81 -> 2.42 - trunk 706 -> 715 ms.
+- pwaGateUnpadK flat over its output (a block a row left 251 of 256 threads idle on the second pass at T 261): 1.81 ->
+  1.74 ms, ~1 ms a trunk, not worth a commit; eight padded columns a thread in 16-byte loads: 2.70 ms (the unaligned
+  rows of T scatter the stores).
+- glu80's PLAIN widening + SwiGLU on the sampler's transitions (1,305 and 10,560 rows): 2,752 -> 2,795 ms; it pays only
+  on the trunk's 1.07 M-row MSA transition (taken, ec13f483).
+- The sampler is 96.3% GPU-busy (2,499 of 2,595 ms, 78,792 kernels, 1.2 us mean gap): a CUDA graph would buy ~3% at most.
