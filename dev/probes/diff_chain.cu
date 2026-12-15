@@ -36,19 +36,36 @@ template<class T> T* wpool(size_t);
 #include "outproj90.cuh"
 #include "norm.cuh"
 
+// Skip ahead by composing the original LCG's affine map modulo 2^32.
+// Preserve the serial sequence across allocations, including zero-scale ones.
+__host__ __device__ static unsigned advanceSeed(unsigned state, size_t count) {
+  unsigned a = 1664525u, b = 1013904223u;
+  for (; count; count >>= 1) {
+    if (count & 1) state = a * state + b;
+    b *= a + 1;
+    a *= a;
+  }
+  return state;
+}
+
+template<class T>
+__global__ void initValues(T* data, size_t count, float scale, unsigned seed) {
+  size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  unsigned state = advanceSeed(seed, i + 1);
+  float f = float(int(state >> 16) - 32768) * (scale / 32768.f);
+  if constexpr (std::is_same_v<T, uint8_t>) data[i] = __nv_fp8_e4m3(f).__x;
+  else data[i] = f;
+}
+
 static unsigned seed = 83;
 template<class T>
 T* init(size_t count, float scale) {
   T* p;
   CK(cudaMalloc(&p, count * sizeof(T)));
-  std::vector<T> host(count);
-  for (auto& x : host) {
-    seed = 1664525u * seed + 1013904223;
-    float f = float(int(seed >> 16) - 32768) * (scale / 32768.f);
-    if constexpr (std::is_same_v<T, uint8_t>) x = __nv_fp8_e4m3(f).__x;
-    else x = f;
-  }
-  CK(cudaMemcpy(p, host.data(), count * sizeof(T), cudaMemcpyHostToDevice));
+  initValues<<<(count + 255) / 256, 256, 0, STREAM>>>(p, count, scale, seed);
+  CK(cudaGetLastError());
+  seed = advanceSeed(seed, count);
   return p;
 }
 

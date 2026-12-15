@@ -76,6 +76,29 @@ actually selects it in the full profile. Keep the shape calculation
 shared where possible. The mixed attention probe now uses the
 kernel header's `mixedCapacity` and `mixedStages` directly.
 
+### Compile several diffusion schedules at once
+
+Give each idea a directory with a replacement `norm.cuh`,
+`denoisegemm90.cuh` or `upswiglu90.cuh`. For normalization include
+the sigmoid helpers and ADA_EPS, as in the header extraction at the
+top of [diff_chain.sh](../probes/diff_chain.sh). Use absolute paths.
+
+```bash
+CHAIN_LOCK=/tmp/cf-lock CHAIN_N=522 AF3_DIFF_PDL=15 \
+  bash dev/probes/diff_chain.sh batch "$work/pair" "$work/vector"
+```
+
+This launches one compiler per directory plus one for the control.
+As each binary finishes it enters an ABBA comparison in both modes.
+The runner takes the GPU lock for each comparison. Leave CHAIN_LOCK
+unset if an outer command already holds it. A compiler failure
+propagates after other builds finish. A byte mismatch stops timing.
+
+Generating the deterministic inputs on device cut one pass through
+261 and 522 in both modes from 7.84 to 3.66 seconds here. This covers
+four process launches and output dumps, excluding compilation.
+The CUDA event window still covers only graph replays.
+
 ### Verify a probe against the deployed control
 
 A driver macro can change the reduction order even when both builds

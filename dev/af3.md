@@ -13827,3 +13827,45 @@ calls around a 783-token call on a single server returned identical
 sets of 19 files in both modes. All five final half traces resolved
 every launch and contained no narrow operands. AF3, EF2 and AF2
 gates passed using the cached CCD.
+
+### H100 PCIe, split sum and square reductions in diffusion
+
+For five samples at 522 the normalization streaming estimate above
+is 12.45/13.45 µs per call (FP8/half) against the earlier 18.27 µs
+isolated half measurement. The synthetic chain calls it twice per
+block. Test with 24 rotating weight sets, PDL mask 15, CHAIN_CT=1.
+These measurements exclude attention and use synthetic inputs.
+
+1. Split the two statistics between even and odd lanes, retaining the
+   three-warp sample CTA and the order of the FP32 additions. The PDL
+   version used 37 registers against 38. At 261, half fell from 32.37
+   to 31.89 µs per block but FP8 rose from 18.23 to 18.62. Assigning
+   eight consecutive channels to each thread instead took 33.34 µs
+   half. Switching to sample-major traversal hurt short FP8.
+2. Force 128-bit conditioning and update loads on the eight-channel
+   layout. With eight graph replays per timing at 522, FP8 took
+   33.74 µs against 33.24. A linear row traversal with 32-bit offsets
+   took 34.66, or 34.65 with the split reduction. Keep adjacent samples
+   of the same token close together.
+3. Delay the lane split until after adjacent exchanges. Try separate
+   three-element shared arrays for sums and squares with 32-bit
+   indexing. This restored the original 38 registers. Repeat the
+   latter schedule with 40 graph replays per timing, ABBA then BAAB.
+
+| tokens | FP8 control → split, µs | half control → split, µs |
+|---|---:|---:|
+| 261 | 18.702 → 18.771 | 32.365 → 32.252 |
+| 522 | 36.570 → 36.277 | 65.066 → 64.678 |
+
+All compared activation dumps matched byte for byte. The largest
+median saving was 0.39 µs for two calls, about 4% of the estimated
+half gap. Both 522 half arms varied by more than this between runs.
+Keep the production schedule. Revisit when changing the producer
+or eliminating a memory round trip.
+
+The probe now generates the same LCG sequence on device by composing
+affine maps modulo 2^32. Checked 1,000,003 values per type and scale
+against the host generator for float, half and E4M3 at six scales
+including zero. All 13 output dumps matched at both lengths and
+precisions. Four compiled probe invocations took 7.843 seconds before
+and 3.662 seconds after. See dev/astra/TECHNIQUES.md for batch usage.
