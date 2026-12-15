@@ -4380,3 +4380,5 @@ GEMM: trunk 1,828 / 1,837 -> 1,865 / 1,867 ms - the gated rows written and read 
 INT8 widening saves. And gi8::rowsI8K (the 256-channel pair attention's LN + q/k/v/gate, 196 us x 1,149): Nsight Compute
 25% theoretical / 20% achieved occupancy (registers and shared memory each cap it at four blocks), memory 51%, SM 37% -
 latency-bound by its footprint, not by a launch setting.
+Protenix-v2's bf16 triangle contraction (np 264, batch 256): every cuBLASLt candidate timed standalone; the best is tile
+20 (128x128) at 117 us, which triContractBf16's window already takes (121-126 us in the fold). Nothing to gain.
