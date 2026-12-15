@@ -348,6 +348,21 @@ __global__ void pwaToHalfK(const float* __restrict__ x, half* __restrict__ y, si
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = __float2half_rn(x[t]);
 }
+__global__ void pwaToHalfPadK(const float* __restrict__ x, half* __restrict__ y, int T, int Tp, int Hh) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)Hh * Tp * Tp) return;
+  const int j = (int)(t % Tp), i = (int)((t / Tp) % Tp), h = (int)(t / ((size_t)Tp * Tp));
+  y[t] = i < T && j < T ? __float2half_rn(x[((size_t)h * T + i) * T + j]) : __float2half_rn(0.f);
+}
+// o[(hc), s, i] * sigmoid(g[...]) from the padded [(hc)][s][Tp] to the unpadded [(hc)][s][T]: a block a (hc, s) row at a time
+__global__ void pwaGateUnpadK(const half* __restrict__ o, const half* __restrict__ g, half* __restrict__ y,
+                              int T, int Tp, int S, int HC) {
+  for (size_t row = blockIdx.x; row < (size_t)HC * S; row += gridDim.x) {
+    const half* op = o + row * Tp; const half* gp = g + row * Tp; half* yp = y + row * T;
+    for (int i = threadIdx.x; i < T; i += blockDim.x)
+      yp[i] = __float2half_rn(__half2float(op[i]) * sigm(__half2float(__ldg(gp + i))));
+  }
+}
 __global__ void pwaGateHalfK(half2* __restrict__ o, const half2* __restrict__ g, size_t n2) {   // o *= sigmoid(g)
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n2) return;
@@ -362,31 +377,41 @@ inline void pairWeightedAveraging(float* m, const float* z, int l) {
   if (FAST && S > 4) {
     // The 16-bit run with an alignment (as msa_transition beside it): the normed rows, v, g, the weights and o in f16,
     // f32 accumulation, the residual added in f32 - the module's three [S*T, 256] tensors were its cost in f32.
-    // v, g, o transposed, [(h, c)][(s, j)], so a head's averaging is one GEMM (below).
+    // v, g, o transposed, [(h, c)][(s, j)], so a head's averaging is one GEMM; and each row block s padded from T to Tp
+    // (a multiple of 8, the pad rows zero), so every leading dimension is 16-byte aligned - at T odd cuBLAS took an
+    // align-1 kernel for the averaging (4.9 ms a call on 5CAJ).
+    const int Tp = (T + 7) & ~7;
+    const size_t Rp = (size_t)S * Tp;
     half* mnh = scratch<half>("be2.pwa.mnh", R * Cm);
     lnTo<half>(m, mnh, R, Cm, w("norm_m/weight"), w("norm_m/bias"));
-    half* vh = scratch<half>("be2.pwa.vh", R * Hh * Ch); half* gh = scratch<half>("be2.pwa.gh", R * Hh * Ch);
+    half* mnp = scratch<half>("be2.pwa.mnp", Rp * Cm);
+    CK(cudaMemcpy2DAsync(mnp, (size_t)Tp * Cm * 2, mnh, (size_t)T * Cm * 2, (size_t)T * Cm * 2, S, cudaMemcpyDeviceToDevice, STREAM));
+    if (Tp > T) CK(cudaMemset2DAsync(mnp + (size_t)T * Cm, (size_t)Tp * Cm * 2, 0, (size_t)(Tp - T) * Cm * 2, S, STREAM));
+    half* vh = scratch<half>("be2.pwa.vh", Rp * Hh * Ch); half* gh = scratch<half>("be2.pwa.gh", Rp * Hh * Ch);
     const half* Wm = halfMirror<half>(w("proj_m/weight"), (size_t)Hh * Ch * Cm);
     const half* Wg = halfMirror<half>(w("proj_g/weight"), (size_t)Hh * Ch * Cm);
     const half* Wo = halfMirror<half>(w("proj_o/weight"), (size_t)Cm * Hh * Ch);
     const float one = 1.f, zero = 0.f;
-    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, (int)R, Hh * Ch, Cm, &one, mnh, CUDA_R_16F, Cm, Wm, CUDA_R_16F, Cm,
-                    &zero, vh, CUDA_R_16F, (int)R, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, (int)R, Hh * Ch, Cm, &one, mnh, CUDA_R_16F, Cm, Wg, CUDA_R_16F, Cm,
-                    &zero, gh, CUDA_R_16F, (int)R, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, (int)Rp, Hh * Ch, Cm, &one, mnp, CUDA_R_16F, Cm, Wm, CUDA_R_16F, Cm,
+                    &zero, vh, CUDA_R_16F, (int)Rp, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, (int)Rp, Hh * Ch, Cm, &one, mnp, CUDA_R_16F, Cm, Wg, CUDA_R_16F, Cm,
+                    &zero, gh, CUDA_R_16F, (int)Rp, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     float* b = scratch<float>("be2.pwa.b", Pn * Hh);
     pwaNormProjK<<<(unsigned)((Pn + 7) / 8), 256, 0, STREAM>>>(z, w("norm_z/weight"), w("norm_z/bias"), w("proj_z/weight"), b, Pn);
     float* wts = scratch<float>("be2.pwa.w", (size_t)Hh * Pn);
     pwaSoftmaxK<<<(unsigned)(((size_t)Hh * T + 7) / 8), 256, 0, STREAM>>>(b, wts, T, Hh);
-    half* wh = scratch<half>("be2.pwa.wh", (size_t)Hh * Pn);
-    pwaToHalfK<<<blocks((size_t)Hh * Pn), 256, 0, STREAM>>>(wts, wh, (size_t)Hh * Pn);
-    half* oh = scratch<half>("be2.pwa.oh", R * Hh * Ch);
-    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_T, CUBLAS_OP_N, T, Ch * S, T, &one, wh, CUDA_R_16F, T, (long long)Pn,
-                                  vh, CUDA_R_16F, T, (long long)Ch * R, &zero, oh, CUDA_R_16F, T, (long long)Ch * R, Hh,
+    // the weights [h][i][j] padded to [h][Tp][Tp] with zeros: pad keys weigh nothing, pad queries give o = 0
+    half* wh = scratch<half>("be2.pwa.wh", (size_t)Hh * Tp * Tp);
+    pwaToHalfPadK<<<blocks((size_t)Hh * Tp * Tp), 256, 0, STREAM>>>(wts, wh, T, Tp, Hh);
+    half* oh = scratch<half>("be2.pwa.oh", Rp * Hh * Ch);
+    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_T, CUBLAS_OP_N, Tp, Ch * S, Tp, &one, wh, CUDA_R_16F, Tp, (long long)Tp * Tp,
+                                  vh, CUDA_R_16F, Tp, (long long)Ch * Rp, &zero, oh, CUDA_R_16F, Tp, (long long)Ch * Rp, Hh,
                                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    const size_t n2 = R * Hh * Ch / 2;
-    pwaGateHalfK<<<blocks(n2), 256, 0, STREAM>>>(reinterpret_cast<half2*>(oh), reinterpret_cast<const half2*>(gh), n2);
-    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_T, Cm, (int)R, Hh * Ch, &one, Wo, CUDA_R_16F, Hh * Ch, oh, CUDA_R_16F, (int)R,
+    // the gate, writing o back UNPADDED ([(h, c)][(s, i)], i < T), so proj_o is one GEMM into m (batched over s it took
+    // an align-1 kernel, 2.4 ms a call against 0.7)
+    half* og = scratch<half>("be2.pwa.og", R * Hh * Ch);
+    pwaGateUnpadK<<<(unsigned)std::min<size_t>((size_t)Hh * Ch * S, 65535u * 8), 256, 0, STREAM>>>(oh, gh, og, T, Tp, S, Hh * Ch);
+    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_T, Cm, (int)R, Hh * Ch, &one, Wo, CUDA_R_16F, Hh * Ch, og, CUDA_R_16F, (int)R,
                     &one, m, CUDA_R_32F, Cm, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     return;
   }

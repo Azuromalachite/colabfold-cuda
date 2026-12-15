@@ -212,3 +212,15 @@ on 5CAJ (4,092 rows). Every sample shares the trunk, so: structures 0.05-0.09 A 
 - a block walking several 64-column tiles with the atom tile resident, the next weight tile by cp.async (double-buffered)
   and the rows' gathers resolved once a block: byte-identical, and slower at every tile count - 2,859-2,873 ms at 2 tiles
   a block, 2,803-2,811 at 4, 2,897-2,901 at 7, against 2,767-2,777.
+
+### The f16 averaging padded to a multiple of 8 tokens (A100, 2026-12-15)
+
+T = 261 is odd, so every leading dimension of the transposed f16 module was too and cuBLAS took an align-1 kernel for the
+averaging (4.9 ms a call). The normed rows are copied into [S][Tp][128] (Tp = 264, pad rows zero; one cudaMemcpy2DAsync),
+v and g come out [(h, c)][s][Tp], the weights are padded with zeros: the averaging 78 -> 39 ms over a run. o goes back
+unpadded inside the gate kernel, so proj_o stays one GEMM (batched over s it took an align-1 kernel, 22 -> 39 ms). Resident
+server, third job: trunk 822 -> 790 ms (1.04x). Seed-spread PASS (12 seeds, p 0.625); gate ok; sm_75/89 build.
+
+Timing note: a fresh process's trunk carries ~240 ms of first-use scratch cudaMalloc (1,060 against 822 ms on a resident
+server), and a change that adds a buffer adds to it - time a resident server's third job (/dev/shm/a100-scratch/st/serve_time.py
+on this box: one server per binary, the same featurised job N times).
