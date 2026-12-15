@@ -4315,3 +4315,11 @@ At 522 the triangle attention is 28% of the fold (flashGrid2R 830 ms, gridInK 36
   OpenDDE, Helico 1.01-1.02x (their confidence heads); byte-identical.
 - **The 512-channel triangle output's staged update (9012f5ae, the RTX branch's fd13f89e)**: IntelliFold-2 and OpenDDE-v2
   --no-fp8 1.01x at 261, 1.013x at 522; byte-identical.
+- **The deep-MSA outer product is not a target on the A100** (AlphaFold 3, 5CAJ's 1,024 rows at 261 tokens): its
+  contraction is 553 us at ~250 TFLOP/s (cuBLAS's best at that shape, with random data and the fold's alpha), then the
+  permute (189 us, at bandwidth), the projection (152), scaleK (47) and the add (58), ~46 ms a fold in all. Folding
+  scaleK into opmAddK's xs (exact) is within noise; evening the query-row blocks (131 + 130 for 251 + 10) changes
+  cuBLAS's pick - not byte-identical at 261, 0.99x at 522. Padding K (d21e53fb's FP8 gain on Hopper) is level here in
+  16-bit: 7,907 to 8,192 rows all 270-274 TFLOP/s. Not taken.
+- dev/a100/fastbuild.sh's kept-kernel list is stale after the cherry-picks: ./cf-af3-dev dies (unspecified launch
+  failure, common.cuh:2857) on the protocol fold - re-derive the list before trusting a dev-build number.
