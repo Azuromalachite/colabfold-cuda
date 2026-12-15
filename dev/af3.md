@@ -4426,3 +4426,7 @@ The bf16 MSA's accuracy, emulated (the f32 rows rounded to bf16 after every MSA 
 + alignment, five samples, seed-spread over 12 seeds against the tip - CA RMSD to the anchor median 1.141 -> 1.194 A,
 Mann-Whitney p 0.557, pLDDT 96.92 -> 96.93: PASS. So the storage is not what stops it; the 1-2% bound above against a
 conversion of every family's MSA path (nine dialects, each held to its own seed-spread) is.
+And its speed, from kernels that already run both ways: fusedTransitionK<128, x4> on bf16 rows (Boltz-2's pair, 68,121
+rows, 165 us) is 2.42 ns a row against 2.79 on Protenix-v2's f32 MSA rows (725k, 2,023 us) - 13%, ~9 ms of the MSA
+transition's 67 a fold; with the LayerNorm (27 ms) and the residual projection (23) at most ~15 more, ~25 ms of 2,738
+(<1%). Not built.
