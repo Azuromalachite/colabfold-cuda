@@ -369,6 +369,58 @@ __global__ void pwaGateHalfK(half2* __restrict__ o, const half2* __restrict__ g,
   const float2 ov = __half22float2(o[t]), gv = __half22float2(__ldg(g + t));
   o[t] = __floats2half2_rn(ov.x * sigm(gv.x), ov.y * sigm(gv.y));
 }
+// o_h = w_h^T v_h for each head h, as cuBLASLt batched GEMMs [M x M] x [M x N] (f16, f32 accumulation). The library's
+// default pick is poor at some M: at M 264 (5CAJ's 261 tokens padded) cuBLAS takes a 64x64-tile kernel, 2.25 ms a call
+// on the A100 where M 256 takes 0.83 - so the heuristic's first eight candidates are timed on the call's own buffers
+// (beta 0, the output overwritten) and the fastest kept for the shape.
+inline void pwaAverageLt(const half* wts, const half* v, half* o, int M, long long N, int batch, long long sv) {
+  if (!LT) CB(cublasLtCreate(&LT));
+  struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; };
+  static std::map<std::tuple<int, long long, int, long long>, Plan> plans;
+  const float one = 1.f, zero = 0.f;
+  auto key = std::make_tuple(M, N, batch, sv);
+  auto it = plans.find(key);
+  if (it == plans.end()) {
+    Plan p{};
+    CB(cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    CB(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
+    CB(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+    CB(cublasLtMatrixLayoutCreate(&p.a, CUDA_R_16F, M, M, M));
+    CB(cublasLtMatrixLayoutCreate(&p.b, CUDA_R_16F, M, (uint64_t)N, M));
+    CB(cublasLtMatrixLayoutCreate(&p.c, CUDA_R_16F, M, (uint64_t)N, M));
+    const long long sa = (long long)M * M;
+    for (auto L : {p.a, p.b, p.c}) CB(cublasLtMatrixLayoutSetAttribute(L, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+    CB(cublasLtMatrixLayoutSetAttribute(p.a, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sa, sizeof(sa)));
+    CB(cublasLtMatrixLayoutSetAttribute(p.b, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sv, sizeof(sv)));
+    CB(cublasLtMatrixLayoutSetAttribute(p.c, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sv, sizeof(sv)));
+    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+    size_t ws = 0;
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+    cublasLtMatmulHeuristicResult_t res[8]; int got = 0;
+    CB(cublasLtMatmulAlgoGetHeuristic(LT, p.op, p.a, p.b, p.c, p.c, pref, 8, res, &got));
+    CB(cublasLtMatmulPreferenceDestroy(pref));
+    if (got == 0) { fprintf(stderr, "no cuBLASLt algorithm for the pair-weighted averaging at %d x %lld\n", M, N); lfExit(1); }
+    cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    float best = 1e30f; int pick = -1;
+    for (int i = 0; i < got; ++i) {
+      if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
+      if (cublasLtMatmul(LT, p.op, &one, wts, p.a, v, p.b, &zero, o, p.c, o, p.c, &res[i].algo, nullptr, 0, STREAM) !=
+          CUBLAS_STATUS_SUCCESS) continue;                                   // (the first call loads the kernel)
+      CK(cudaEventRecord(e0, STREAM));
+      CB(cublasLtMatmul(LT, p.op, &one, wts, p.a, v, p.b, &zero, o, p.c, o, p.c, &res[i].algo, nullptr, 0, STREAM));
+      CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
+      float ms = 0.f; CK(cudaEventElapsedTime(&ms, e0, e1));
+      if (ms < best) { best = ms; pick = i; }
+    }
+    CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+    if (pick < 0) { fprintf(stderr, "no cuBLASLt algorithm ran for the pair-weighted averaging at %d x %lld\n", M, N); lfExit(1); }
+    p.algo = res[pick].algo;
+    it = plans.emplace(key, p).first;
+  }
+  Plan& p = it->second;
+  CB(cublasLtMatmul(LT, p.op, &one, wts, p.a, v, p.b, &zero, o, p.c, o, p.c, &p.algo, nullptr, 0, STREAM));
+}
 inline void pairWeightedAveraging(float* m, const float* z, int l) {
   const int T = D_.T, S = D_.S, Cm = 128, C = 256, Hh = 8, Ch = 32;
   const std::string p = SE + "msa_module/layers/pair_weighted_averaging/";
@@ -404,9 +456,7 @@ inline void pairWeightedAveraging(float* m, const float* z, int l) {
     half* wh = scratch<half>("be2.pwa.wh", (size_t)Hh * Tp * Tp);
     pwaToHalfPadK<<<blocks((size_t)Hh * Tp * Tp), 256, 0, STREAM>>>(wts, wh, T, Tp, Hh);
     half* oh = scratch<half>("be2.pwa.oh", Rp * Hh * Ch);
-    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_T, CUBLAS_OP_N, Tp, Ch * S, Tp, &one, wh, CUDA_R_16F, Tp, (long long)Tp * Tp,
-                                  vh, CUDA_R_16F, Tp, (long long)Ch * Rp, &zero, oh, CUDA_R_16F, Tp, (long long)Ch * Rp, Hh,
-                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    pwaAverageLt(wh, vh, oh, Tp, (long long)Ch * S, Hh, (long long)Ch * Rp);
     // the gate, writing o back UNPADDED ([(h, c)][(s, i)], i < T), so proj_o is one GEMM into m (batched over s it took
     // an align-1 kernel, 2.4 ms a call against 0.7)
     half* og = scratch<half>("be2.pwa.og", R * Hh * Ch);
