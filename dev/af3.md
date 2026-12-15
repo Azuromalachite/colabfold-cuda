@@ -4430,3 +4430,6 @@ And its speed, from kernels that already run both ways: fusedTransitionK<128, x4
 rows, 165 us) is 2.42 ns a row against 2.79 on Protenix-v2's f32 MSA rows (725k, 2,023 us) - 13%, ~9 ms of the MSA
 transition's 67 a fold; with the LayerNorm (27 ms) and the residual projection (23) at most ~15 more, ~25 ms of 2,738
 (<1%). Not built.
+Boltz-2's outer product mean contraction over its 7,721 rows (8,352 x 8,032 x 7,721 f16 NT, 2.06 ms x 88 a fold, ~181 ms):
+cublasGemmEx 3,784 us (274 TFLOP/s) against cuBLASLt's first heuristic 3,574 (290, 93% of the f16 pipe) - 5.5%, and 1,945 /
+1,840 at half the columns. ~10 ms of a 2,479 ms fold (0.4%); not taken.
