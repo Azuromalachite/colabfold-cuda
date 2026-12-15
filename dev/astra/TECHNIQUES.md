@@ -208,6 +208,35 @@ cpp/featurise/af3-featurise "$input" --no-weights --family=af3 \
     --sequence="$seq" --a3m="$msa"
 ```
 
+### Measure overlapping trunk kernels
+
+When two kernels overlap, summing their runtimes counts some work
+twice. Use GPU timestamps to measure the distance between successive
+transition completions. This example uses CUDA 12.8 and the MSA above.
+
+```bash
+cuda=$(dirname "$(dirname "$(readlink -f "$(command -v nvcc)")")")
+g++ -std=c++17 -O2 -shared -fPIC dev/astra/spans.cpp \
+  -I"$cuda/include" -L"$cuda/lib64" -Wl,-rpath,"$cuda/lib64" \
+  -lcupti -o "$work/spans.so"
+for run in warm timed; do
+  printf '%s --sequence=%s --a3m=%s\n' "$work/$run.pdb" "$seq" "$msa"
+done > "$work/spans.jobs"
+flock /tmp/cf-lock env CUDA_INJECTION64_PATH="$work/spans.so" \
+  LF_SPANS="$work/trace" ./cf-af3 --family=af3 --bundle="$bundle" \
+  --fold --fast --seed=0 --recycles=10 --samples=5 --batch="$work/spans.jobs"
+python3 dev/astra/spans.py "$work/trace"
+```
+
+[spans.py](spans.py) expects the AF3 Hopper fused grid path. It reads
+the last nine graph replays, skips four MSA blocks per pass and averages
+47 intervals across 48 pairformer blocks per replay. All times are in µs.
+The gap runs from transition completion to the next triangle input start
+and can be negative. The remaining columns end at the fused triangle
+output, row attention, grid bridge, column attention and transition
+completions respectively. They include any intervening waits. Use these
+intervals to locate a change, then measure the unprofiled warm forward.
+
 ### Compile independent ideas together
 
 Once several isolated probes look promising, save each idea as a
@@ -218,10 +247,18 @@ or restore the first edit before preparing the second patch. With
 the same input and reference as above, run
 
 ```bash
-python3 dev/astra/parallel.py --base HEAD --jobs 3 \
+python3 dev/astra/parallel.py --base HEAD --jobs 3 --hopper-only --reuse-host \
   --ref "$work/before" --input "$input" --bundle "$bundle" \
   --out "$work/trials" "$work/grid.patch" "$work/prefetch.patch"
 ```
+
+On this H100, `--hopper-only` compiles just the native `sm_90a` image
+in each temporary build. This avoids compiling the extra `compute_90`
+PTX fallback. The binaries carry a separate build stamp. Use the
+normal build for releases. With `--reuse-host`, the runner copies
+local featuriser binaries and their stamps into the temporary tree.
+Each worker checks the source hashes again after applying its patch.
+Omit this flag after changing host compilers or compiler flags.
 
 [parallel.py](parallel.py) exports the committed sources and the
 pinned cpp revision once. It needs that revision available in the

@@ -12,6 +12,35 @@ from dev.astra import parallel
 
 
 class ParallelTest(unittest.TestCase):
+    def test_seed_host(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            base = root / "base"
+            for directory in (root, base):
+                (directory / "cpp/featurise").mkdir(parents=True)
+            obj = Path("cpp/featurise/standalone.o")
+            stamp = Path(str(obj) + ".stamp")
+            (root / obj).write_bytes(b"object")
+            with patch.object(parallel, "ROOT", root):
+                parallel.seed_host(base)
+                self.assertFalse((base / obj).exists())
+                (root / stamp).write_text("hash")
+                parallel.seed_host(base)
+            self.assertEqual((base / stamp).read_text(), "hash")
+            self.assertEqual((base / obj).read_bytes(), b"object")
+            (base / obj).write_bytes(b"changed")
+            self.assertEqual((root / obj).read_bytes(), b"object")
+
+    def test_native_hopper(self):
+        source = 'archflags="-arch=$arch"\necho "$arch $archflags"'
+        script = parallel.native_hopper(source)
+        flags = subprocess.check_output(["bash", "-c", "arch=sm_90a\n" + script], text=True)
+        self.assertEqual(flags.strip(), "sm_90a-bench -gencode=arch=compute_90a,code=sm_90a")
+        fail = subprocess.run(["bash", "-c", "arch=sm_80\n" + script], capture_output=True)
+        self.assertNotEqual(fail.returncode, 0)
+        with self.assertRaises(RuntimeError):
+            parallel.native_hopper("unrecognized")
+
     def test_completion_during_measurement(self):
         first, later, broken = Future(), Future(), Future()
         order = parallel.trials([later, first, broken], range(3))

@@ -13425,3 +13425,33 @@ The final dispatch guard checks the compiled Hopper target. All
 1,331 GPU function bodies matched the timed build. All 19 files
 matched on every guard comparison call at 261 and 522, both
 modes. AF3, EF2 and AF2 gates passed with the cached CCD.
+
+### H100 PCIe, transition warpgroup scheduling and grid launch overlap
+
+On d57040bb, Opus 8c0b26c6 suggested alternating the two consumer
+warpgroups of goutTrans90K. The tensor floors at 261/522/783 are
+43.9/170.2/378.9 µs. A named barrier after the first up issue gave
+1.002/1.000/0.995x in isolation. After the second issue it gave
+1.021/1.017/1.014x. Signalling after the first wait gave
+101.37/388.44/862.86 µs (1.023/1.020/1.016x), still 2.31/2.28/2.28
+times the floor. Eight repeats matched byte for byte.
+
+Measured whole warm AF3 calls with the same MSA, 11 passes, five
+samples and two ABBA blocks. Ratios divide d57040bb by candidate
+time within each mode. All 19 files matched on each call.
+
+| Schedule | 261 default | 261 half | 522 default | 522 half |
+|---|---:|---:|---:|---:|
+| Alternate after first wait | 1.00285 | 1.00099 | 1.00166 | 0.99995 |
+| Also launch dependent kernels early, wait at entry | 0.99905 | 0.99814 | 0.99791 | 0.99711 |
+| Move waits past immutable weights and CTA setup | 0.99945 | 1.00504 | 0.99796 | 0.99913 |
+| Preload without alternating | 0.99637 | 1.00095 | 0.99613 | 0.99762 |
+
+A 2 µs saving across 52 transitions and 11 passes is only 1.14 ms
+per 261-token call. In a separate CUPTI trace, the entire interval
+from column attention completion to transition completion was
+104.4 µs. Early launches over flash90K, goutgGin90K and goutTrans90K
+did not produce a repeatable gain across both sizes. Kept the
+production schedule. For a larger opportunity, the 20.0/64.8 µs
+gaps before triangle input at 261/522 would be worth up to
+10.34/33.50 ms across 47 boundaries per pass if fully hidden.

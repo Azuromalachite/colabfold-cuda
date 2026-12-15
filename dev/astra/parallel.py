@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess as sp
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = ("build.sh", "af3/src", "af2/src", "ef2/src", "plm", "bioemu2/src",
@@ -48,6 +49,32 @@ def summary(log):
     return f"same-mode A/B    default {ratios[0]}    --no-fp8 {ratios[1]}"
 
 
+def native_hopper(text):
+    # -arch=sm_90a also runs cicc for compute_90 PTX. The throwaway
+    # benchmark binary runs only on this GPU. Keep its stamp distinct.
+    flags = 'archflags="-arch=$arch"'
+    if text.count(flags) != 1:
+        raise RuntimeError("check build.sh architecture flags before using --hopper-only")
+    return text.replace(flags, '''[ "$arch" = sm_90a ] || { echo "--hopper-only requires Hopper" >&2; exit 1; }
+archflags="-gencode=arch=compute_90a,code=sm_90a"
+arch="sm_90a-bench"''')
+
+
+def seed_host(base):
+    # build.sh checks these stamps against the patched sources in each
+    # worker. Copy files, never link mutable outputs into the checkout.
+    for relative in ("cpp/featurise/featurise", "cpp/featurise/standalone.o",
+                     "cpp/rfd4p/featurise/rfd4p-featurise"):
+        binary = ROOT / relative
+        stamp = ROOT / (relative + ".stamp")
+        if not binary.is_file() or not stamp.is_file():
+            continue
+        target = base / relative
+        if target.parent.is_dir():
+            shutil.copy2(stamp, str(target) + ".stamp")
+            shutil.copy2(binary, target)
+
+
 def trials(futures, inputs):
     # Collect completions while the GPU is busy. Give new builds their first
     # measurement before rotating through the remaining inputs.
@@ -82,6 +109,10 @@ def main():
     parser.add_argument("--blocks", type=int, default=3)
     parser.add_argument("--order", choices=("ABBA", "BAAB"), default="ABBA")
     parser.add_argument("--timing-only", action="store_true")
+    parser.add_argument("--hopper-only", action="store_true",
+                        help="build sm_90a machine code without fallback PTX in temporary copies")
+    parser.add_argument("--reuse-host", action="store_true",
+                        help="copy stamped local featuriser builds for build.sh to recheck after patching")
     args = parser.parse_args()
     names = {p.stem for p in args.patches}
     if len(names) != len(args.patches) or names & {"base", "revision", "", ".", ".."}:
@@ -100,13 +131,18 @@ def main():
     base = output / "base"
     archive(ROOT, commit, base, *SOURCES)
     archive(ROOT / "cpp", pin, base / "cpp")
+    if args.reuse_host:
+        seed_host(base)
     script = base / "build.sh"
     marker = "marker=/tmp/localfold-cuda-build log=/tmp/localfold-cuda-build.log"
     text = script.read_text()
+    if args.hopper_only:
+        text = native_hopper(text)
     if text.count(marker) != 1:
         raise RuntimeError("check build.sh marker and log locations before concurrent builds")
     script.write_text(text.replace(marker, 'marker="$here/build.pid" log="$here/compiler.log"'))
     failed = False
+    start = time.monotonic()
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = {pool.submit(build, base, name, data): name for name, data in patches.items()}
         for task, index in trials(futures, args.input):
@@ -116,7 +152,7 @@ def main():
             log_path = output / name / (f"bench-{index + 1}.log" if index else "bench.log")
             try:
                 folder = task.result()
-                print(f"{label} waiting for GPU", flush=True)
+                print(f"+{time.monotonic()-start:.1f}s {label} waiting for GPU", flush=True)
                 cmd = ["flock", "/tmp/cf-lock", sys.executable, "-u", ROOT / "dev/astra/bench.py",
                        "--ref", args.ref, "--new", folder / "cf-af3", "--input", case,
                        "--bundle", args.bundle, "--blocks", str(args.blocks), "--order", args.order]
@@ -125,7 +161,7 @@ def main():
                 with log_path.open("w") as log:
                     sp.run(cmd, env=dict(os.environ, TMPDIR=str(folder / "tmp")),
                            stdout=log, stderr=sp.STDOUT, check=True)
-                print(label, summary(log_path), flush=True)
+                print(f"+{time.monotonic()-start:.1f}s", label, summary(log_path), flush=True)
             except (OSError, ValueError, sp.CalledProcessError) as err:
                 failed = True
                 location = output / name if task.exception() else log_path
