@@ -4433,3 +4433,7 @@ transition's 67 a fold; with the LayerNorm (27 ms) and the residual projection (
 Boltz-2's outer product mean contraction over its 7,721 rows (8,352 x 8,032 x 7,721 f16 NT, 2.06 ms x 88 a fold, ~181 ms):
 cublasGemmEx 3,784 us (274 TFLOP/s) against cuBLASLt's first heuristic 3,574 (290, 93% of the f16 pipe) - 5.5%, and 1,945 /
 1,840 at half the columns. ~10 ms of a 2,479 ms fold (0.4%); not taken.
+Built and measured (not kept): that contraction on a cached cuBLASLt plan (first heuristic, no workspace, alignment in the
+plan). nsys: the kernel 181.2 -> 164.7 ms a fold; seed-spread PASS (p 0.354, pLDDT +0.03). But Boltz-2's trunk, best of
+three, interleaved: 1,513.8 / 1,516.5 -> 1,509.6 / 1,514.2 ms - 0.2%; protenix2, chai1, af3, openbind0 level (+-5 ms).
+Below the noise for a second code path.
