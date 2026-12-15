@@ -1046,3 +1046,11 @@ on the small-row kernels and the GEMMs, which were faster there (1BRS without a 
   gate's bias before its sigmoid (gBias). Both 8- and 16-bit. 5CAJ with its alignment 1,018 -> 1,012 ms, its dimer 2,843 ->
   2,831 (0.6%). Seed-spread vs the pre-ti8r build PASS in 8-bit (5CAJ p 0.512, dimer per chain p 0.512) and with --no-fp8
   (p 0.557); af2 gate ok, single-sequence cases byte-identical. Builds for sm_75/89 (the T4's register-staged flash takes it).
+
+### The monomer's library GEMMs at 261 residues, against every cuBLASLt candidate (A100, 2026-12-15)
+
+5CAJ + alignment (512 rows, 1,024 extra, 4 passes), 1,012 ms. The two library GEMMs above 5% of the fold: the MSA row
+attention's q/k/v/gate projection (1,024 x 133,632 x 256 f16, 386 calls x 372 us, 14%) - cublasGemmEx 355 us standalone,
+cuBLASLt's first heuristic 353.6 and the fastest of seven, writing 274 MB a call (~1 TB/s beside ~198 TFLOP/s); and the
+outer product mean's contraction (8,352 x 8,352 x 512 NT, 318 us, ~225 TFLOP/s), within 1% of the best candidate on its
+1,024-row shape. Nothing to gain from the library's choices.
