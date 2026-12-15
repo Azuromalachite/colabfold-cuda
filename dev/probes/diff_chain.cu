@@ -109,8 +109,9 @@ void bench(FILE* file, int mode = 0) {
   if (n < 200 || n > 1400) { fprintf(stderr, "expected 200..1400 tokens\n"); exit(2); }
   const int rows = Wide ? (5 * n + 15) / 16 * 16 : 5 * n, len = rows * D;
   const bool direct = Wide && getenv("CHAIN_DIRECT") && atoi(getenv("CHAIN_DIRECT"));
-  if (direct && (solo || n < 519 || n > 537)) {
-    fprintf(stderr, "direct projection comparison expects a full chain at 519..537 tokens\n");
+  const bool longGrid = direct && rows > 33 * 192 && rows <= 34 * 192;
+  if (direct && (solo || (!longGrid && (n < 519 || n > 537)))) {
+    fprintf(stderr, "direct projection comparison expects a full chain at 519..537 or 1268..1305 tokens\n");
     exit(2);
   }
   const bool quad = E8 && (direct || (solo && getenv("CHAIN_QUAD") && atoi(getenv("CHAIN_QUAD"))));
@@ -179,7 +180,7 @@ void bench(FILE* file, int mode = 0) {
     }
   };
   auto run = [&] {
-    const bool pipeline = direct ? !E8 : !Wide || shortWave || mode;
+    const bool pipeline = direct ? (!E8 && !longGrid) : !Wide || shortWave || mode;
     diffpdl::Scope overlap(!solo && pipeline);
     for (int i = 0; i < blocks; ++i) {
       auto norm = [&](int r) {
@@ -212,7 +213,23 @@ void bench(FILE* file, int mode = 0) {
         auto compare = [&](auto width, T* in, T* perm, bool useDirect) {
           constexpr int K = decltype(width)::value;
           const int offset = i * D * K;
-          if (useDirect) {
+          if (longGrid) {
+            // Force the direct kernel even where the host prefers cuBLAS.
+            if constexpr (E8) {
+              if constexpr (K == D) {
+                if (useDirect) {
+                  dgemm90::launchLongDirect<D>(in, perm + offset, y, rows, 1.f / 1024);
+                  return;
+                }
+              }
+              fp8GemmTN(D, rows, K, 1.f / 1024, (K == D ? out8 : down) + offset,
+                        K, 0, in, K, 0, y, D, 0, 1, CUDA_R_16F);
+            } else if (useDirect) {
+              dgemm90::launchLongDirect<K>(in, perm + offset, y, rows);
+            } else {
+              project(width, in, K == D ? wo : down, nullptr, false);
+            }
+          } else if (useDirect) {
             dgemm90::launchDirect<K>(in, perm + offset, y, rows, E8 ? 1.f / 1024 : 1.f);
           } else if constexpr (!E8) {
             dgemm90::launchWave<144, K>(in, (K == D ? ot : dt) + offset, y, rows);

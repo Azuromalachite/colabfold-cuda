@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
   int A = a, q1 = A / 5, H = 256;
   const char* group = getenv("ATOM_GROUP");
   bool transposed = group && (!strcmp(group, "aligned") || !strcmp(group, "stripe") || !strcmp(group, "tail") ||
-                               !strcmp(group, "offset") || !strcmp(group, "combined") || !strcmp(group, "transposed"));
+                               !strcmp(group, "offset") || !strcmp(group, "combined") || !strcmp(group, "transposed") || !strcmp(group, "bundle"));
   if (transposed && !affn90::atomTile(A, 1)) return 2;
   if (group && *group) {
     int unit = transposed || !strcmp(group, "partial") ? 5 : 320;

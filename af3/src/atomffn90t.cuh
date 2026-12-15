@@ -65,7 +65,31 @@ AFT_DEVI int atomLocalRow(int row, int stride) {
   return row >= 4 * stride ? row - 4 * stride : lo >= stride ? lo - stride : lo;
 }
 
-template <bool HAS_TR2, int NA, bool FIVE = false>
+// Keep all five samples of a position together (Opus 42252ea8).
+// At 96 columns each group has one extra row. Five blocks cover
+// 80 positions from all samples plus 16 tail positions per sample.
+// This preserves the 110-block grid for 10,560 atoms on PCIe.
+template <int NA>
+AFT_DEVI int bundlePosition(int local) {
+  constexpr int runs = NA / 16;
+  const int block = local % runs == 5 ? gridDim.x + blockIdx.x / 5 : blockIdx.x;
+  return block * 16 + local / runs;
+}
+
+template <int NA, bool BUNDLE>
+AFT_DEVI int atomGlobalRow(int local, int base, int stride) {
+  if constexpr (!BUNDLE) return base + local;
+  const int lane = local % (NA / 16);
+  const int sample = lane == 5 ? blockIdx.x % 5 : lane;
+  return sample * stride + bundlePosition<NA>(local);
+}
+
+template <int NA>
+inline bool bundleSamples(int q1) {
+  return q1 % (NA == 96 ? 96 : 16) == 0;
+}
+
+template <bool HAS_TR2, int NA, bool FIVE = false, bool BUNDLE = false>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ LnParams p) {
 #if LF_TRI90
   static_assert(NA == 80 || NA == 96, "unsupported atom tile");
@@ -129,7 +153,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     uint8_t* sAtt = smem + L::O_ATT;
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
-      const int srow = cwarp * RW + r, row = a0 + srow;
+      const int srow = cwarp * RW + r, row = atomGlobalRow<NA, BUNDLE>(srow, a0, p.q1);
       const uint2 y = (row < p.A) ? __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane) : make_uint2(0u, 0u);
       *reinterpret_cast<uint2*>(sX + xoff(srow)) = y;
     }
@@ -162,10 +186,10 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     if (wg == 0 && lane == 0) barArrive(empty);
 #pragma unroll 2
     for (int r = 0; r < RW; ++r) {
-      const int srow = cwarp * RW + r, row = a0 + srow;
+      const int srow = cwarp * RW + r, row = atomGlobalRow<NA, BUNDLE>(srow, a0, p.q1);
       uint2 h2 = make_uint2(0u, 0u);
       if (row < p.A) {
-        const int pr = atomLocalRow<FIVE>(row, p.q1);
+        const int pr = BUNDLE ? bundlePosition<NA>(srow) : atomLocalRow<FIVE>(row, p.q1);
         float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
         const float4 gv = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
         const float4 sc = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
@@ -190,10 +214,10 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   } else {
 #pragma unroll 2
     for (int r = 0; r < RW; ++r) {
-      const int srow = cwarp * RW + r, row = a0 + srow;
+      const int srow = cwarp * RW + r, row = atomGlobalRow<NA, BUNDLE>(srow, a0, p.q1);
       uint2 h2 = make_uint2(0u, 0u);
       if (row < p.A) {
-        const int pr = atomLocalRow<FIVE>(row, p.q1);
+        const int pr = BUNDLE ? bundlePosition<NA>(srow) : atomLocalRow<FIVE>(row, p.q1);
         float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
         const uint2 y = __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane);
         const float4 gv = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
@@ -296,7 +320,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   asm volatile("bar.sync 1, 256;\n" ::: "memory");
 #pragma unroll 2
   for (int r = 0; r < RW; ++r) {
-    const int srow = cwarp * RW + r, row = a0 + srow;
+    const int srow = cwarp * RW + r, row = atomGlobalRow<NA, BUNDLE>(srow, a0, p.q1);
     if (row < p.A) {
       const float4 v0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
       const float4 v1 = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
@@ -305,7 +329,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         reinterpret_cast<uint2*>(p.out + (size_t)row * 128)[lane] =
             make_uint2(*reinterpret_cast<const unsigned*>(&q0), *reinterpret_cast<const unsigned*>(&q1));
       } else {
-        const int pr = atomLocalRow<FIVE>(row, p.q1);
+        const int pr = BUNDLE ? bundlePosition<NA>(srow) : atomLocalRow<FIVE>(row, p.q1);
         float4 xv = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
         const float4 tgv = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
         xv.x += (v0.x + v1.x) * tgv.x; xv.y += (v0.y + v1.y) * tgv.y;
@@ -325,7 +349,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
 
 // atomQkv90LnK transposed the same way: q|g from the q-normed atoms, k|v from the k-normed, each warpgroup one 128-channel
 // slice as two m64nNA products (channels 0-63 / 64-127 of W^T), stmatrix .trans back to [atom][channel], 80- or 96-atom tiles.
-template <bool PRE_NORMED, int NA, bool FIVE = false>
+template <bool PRE_NORMED, int NA, bool FIVE = false, bool BUNDLE = false>
 __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ QkvLnParams p) {
 #if LF_TRI90
   static_assert(NA == 80 || NA == 96, "unsupported atom tile");
@@ -354,14 +378,14 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
     const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
-      const int srow = warp * RW + r, row = a0 + srow;
+      const int srow = warp * RW + r, row = atomGlobalRow<NA, BUNDLE>(srow, a0, p.q1);
       uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
       if (row < p.A) {
         if constexpr (PRE_NORMED) {
           hq = __ldg(reinterpret_cast<const uint2*>(p.xqIn + (size_t)row * 128) + lane);
           hk = __ldg(reinterpret_cast<const uint2*>(p.xkIn + (size_t)row * 128) + lane);
         } else {
-          const int pr = atomLocalRow<FIVE>(row, p.q1);
+          const int pr = BUNDLE ? bundlePosition<NA>(srow) : atomLocalRow<FIVE>(row, p.q1);
           float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
           if (p.prevY) {
             const float4 yy = u2f4(__ldg(reinterpret_cast<const uint2*>(p.prevY + (size_t)row * 128) + lane));
@@ -443,7 +467,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
   const int colOff = (wg & 1) * 128;
 #pragma unroll 4
   for (int r = 0; r < NA / 4; ++r) {
-    const int srow = w4 * (NA / 4) + r, row = a0 + srow;
+    const int srow = w4 * (NA / 4) + r, row = atomGlobalRow<NA, BUNDLE>(srow, a0, p.q1);
     if (row < p.A) {
       reinterpret_cast<uint2*>(dstBase + (size_t)row * 256 + colOff)[lane] = *reinterpret_cast<const uint2*>(sO + srow * OST + lane * 8);
     }
@@ -476,38 +500,44 @@ inline int atomTile(int A, int mode) {
   return 0;
 }
 
-template <int NA, bool FIVE = false>
+template <int NA, bool FIVE = false, bool BUNDLE = false>
 inline void launchQkvT(const QkvLnParams& p, bool preNormed) {
   if constexpr (!FIVE) {
-    if (!preNormed && p.A == 5LL * p.q1 && atomSms() == 114) return launchQkvT<NA, true>(p, preNormed);
+    if (!preNormed && p.A == 5LL * p.q1 && atomSms() == 114) {
+      if (bundleSamples<NA>(p.q1)) return launchQkvT<NA, true, true>(p, preNormed);
+      return launchQkvT<NA, true>(p, preNormed);
+    }
   }
   constexpr int bytes = 4 * NA * 128 + 4 * WUP_B + 256;
   static_assert(4 * NA * 272 <= 4 * WUP_B, "atomQkv90LnTK staging");
   static const bool configured = [] {
-    CK(cudaFuncSetAttribute(atomQkv90LnTK<false, NA, FIVE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    CK(cudaFuncSetAttribute(atomQkv90LnTK<false, NA, FIVE, BUNDLE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
     CK(cudaFuncSetAttribute(atomQkv90LnTK<true, NA>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
     return true;
   }();
   (void)configured;
   const unsigned grid = (p.A + NA - 1) / NA;
   if (preNormed) atomQkv90LnTK<true, NA><<<grid, 512, bytes, STREAM>>>(p);
-  else           atomQkv90LnTK<false, NA, FIVE><<<grid, 512, bytes, STREAM>>>(p);
+  else           atomQkv90LnTK<false, NA, FIVE, BUNDLE><<<grid, 512, bytes, STREAM>>>(p);
 }
 
-template <int NA, bool FIVE = false>
+template <int NA, bool FIVE = false, bool BUNDLE = false>
 inline void launchFfnT(const LnParams& p, bool hasTr2) {
   if constexpr (!FIVE) {
-    if (p.A == 5LL * p.q1 && atomSms() == 114) return launchFfnT<NA, true>(p, hasTr2);
+    if (p.A == 5LL * p.q1 && atomSms() == 114) {
+      if (bundleSamples<NA>(p.q1)) return launchFfnT<NA, true, true>(p, hasTr2);
+      return launchFfnT<NA, true>(p, hasTr2);
+    }
   }
   using L0 = TLay<NA, false>;
   using L1 = TLay<NA, true>;
   static const bool configured = [] {
-    CK(cudaFuncSetAttribute(atomFfn90LnTK<false, NA, FIVE>, cudaFuncAttributeMaxDynamicSharedMemorySize, L0::SMEM));
-    CK(cudaFuncSetAttribute(atomFfn90LnTK<true, NA, FIVE>, cudaFuncAttributeMaxDynamicSharedMemorySize, L1::SMEM));
+    CK(cudaFuncSetAttribute(atomFfn90LnTK<false, NA, FIVE, BUNDLE>, cudaFuncAttributeMaxDynamicSharedMemorySize, L0::SMEM));
+    CK(cudaFuncSetAttribute(atomFfn90LnTK<true, NA, FIVE, BUNDLE>, cudaFuncAttributeMaxDynamicSharedMemorySize, L1::SMEM));
     return true;
   }();
   (void)configured;
   const unsigned grid = (p.A + NA - 1) / NA;
-  if (hasTr2) atomFfn90LnTK<true, NA, FIVE><<<grid, 384, L1::SMEM, STREAM>>>(p);
-  else        atomFfn90LnTK<false, NA, FIVE><<<grid, 384, L0::SMEM, STREAM>>>(p);
+  if (hasTr2) atomFfn90LnTK<true, NA, FIVE, BUNDLE><<<grid, 384, L1::SMEM, STREAM>>>(p);
+  else        atomFfn90LnTK<false, NA, FIVE, BUNDLE><<<grid, 384, L0::SMEM, STREAM>>>(p);
 }

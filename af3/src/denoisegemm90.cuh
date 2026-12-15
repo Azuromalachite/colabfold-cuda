@@ -944,6 +944,27 @@ struct DirectP {
   float alpha;
 };
 
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+template<int N, bool E8>
+__device__ __forceinline__ void storeDirect(const DirectP& p, const float (&acc)[N / 2], int row, int col) {
+  const int tid = threadIdx.x, lane = tid % 32;
+  const float scale = E8 ? p.alpha : 1.f;
+#pragma unroll
+  for (int g = 0; g < N / 32; ++g) {
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      const int r = row + tid / 32 * 16 + lane / 4 + side * 8;
+      if (r < p.rows) {
+        const float* a = acc + g * 16 + side * 2;
+        auto pair = [&](int i) { return pack_h2(a[i] * scale, a[i + 1] * scale); };
+        const int c = col + g * 32 + (lane % 4) * 8;
+        *reinterpret_cast<uint4*>(p.out + r * 768 + c) = make_uint4(pair(0), pair(4), pair(8), pair(12));
+      }
+    }
+  }
+}
+#endif
+
 template<int K, bool E8>
 __global__ void __launch_bounds__(416, 1)
 directK(const __grid_constant__ DirectP p) {
@@ -1015,20 +1036,7 @@ directK(const __grid_constant__ DirectP p) {
     }
   }
   wgmma_wait<0>();
-  const float scale = E8 ? p.alpha : 1.f;
-#pragma unroll
-  for (int g = 0; g < N / 32; ++g) {
-#pragma unroll
-    for (int side = 0; side < 2; ++side) {
-      const int r = row + tid / 32 * 16 + lane / 4 + side * 8;
-      if (r < p.rows) {
-        const float* a = acc + g * 16 + side * 2;
-        auto pair = [&](int i) { return pack_h2(a[i] * scale, a[i + 1] * scale); };
-        const int c = col + g * 32 + (lane % 4) * 8;
-        *reinterpret_cast<uint4*>(p.out + r * 768 + c) = make_uint4(pair(0), pair(4), pair(8), pair(12));
-      }
-    }
-  }
+  storeDirect<N, E8>(p, acc, row, col);
 #endif
 }
 
@@ -1053,6 +1061,92 @@ inline void launchDirect(const T* x, const T* w, half* out, int rows, float alph
   dim3 grid(8, (rows + 191) / 192);
   if constexpr (E8) kernel<<<grid, 416, bytes, STREAM>>>(p);
   else diffpdl::launch(diffpdl::Projection, kernel, grid, 416, bytes, p);
+}
+
+// 34 row tiles in the persistent up projection. At 6528 rows the
+// 256 x 192 half grid takes 104 blocks. A separate producer warp
+// would cap each consumer at 96 registers, all needed by accumulators.
+// Let the first consumer refill the ring once all groups release a slot.
+template<int K, bool E8, int M, int N, int ST>
+__global__ void __launch_bounds__(M * 2, 1)
+longDirectK(const __grid_constant__ DirectP p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int BK = E8 ? 128 : 64, panels = K / BK;
+  constexpr int A = M * 128, B = N * 128;
+  static_assert(panels >= ST && (!E8 || K == 768));
+  extern __shared__ __align__(1024) uint8_t sm[];
+  auto w = sm + ST * A;
+  auto full = reinterpret_cast<uint64_t*>(w + ST * B);
+  const int tid = threadIdx.x, wg = tid / 128;
+  const int row = blockIdx.y * M, col = blockIdx.x * N;
+  if (!tid) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) mbar_init(full + s, 1);
+    fence_barrier_init();
+  }
+  __syncthreads();
+  auto loadPanel = [&](int ch) {
+    const int s = ch % ST;
+    if (!tid) {
+      mbar_expect(full + s, A + B);
+      tma_load_2d(w + s * B, &p.tmW, full + s, ch * BK, col);
+      tma_load_2d(sm + s * A, &p.tmX, full + s, ch * BK, row);
+    }
+  };
+#pragma unroll
+  for (int s = 0; s < ST; ++s) loadPanel(s);
+  const uint32_t ax = smem_u32(sm) + __shfl_sync(~0u, wg, 0) * 8192, aw = smem_u32(w);
+  float acc[N / 2] = {};
+#pragma unroll
+  for (int ch = 0; ch < panels; ++ch) {
+    const int s = ch % ST;
+    mbar_wait(full + s, (ch / ST) & 1);
+    if constexpr (E8) {
+      // cuBLASLt adds independent 128-channel partials in FP32.
+      float part[N / 2];
+      stepFp8<N, 0>(part, ax + s * A, aw + s * B);
+      wgmma_wait<0>();
+      if (ch + ST < panels) {
+        __syncthreads();
+        loadPanel(ch + ST);
+      }
+#pragma unroll
+      for (int i = 0; i < N / 2; ++i) acc[i] += part[i];
+    } else {
+      constexpr int hold = 2;
+      if (!ch) stepF16<N, 0>(acc, ax, aw);
+      else stepF16<N, 1>(acc, ax + s * A, aw + s * B);
+      if (ch >= hold && ch - hold + ST < panels) {
+        wgmma_wait<hold>();
+        __syncthreads();
+        loadPanel(ch - hold + ST);
+      }
+    }
+  }
+  wgmma_wait<0>();
+  storeDirect<N, E8>(p, acc, row, col);
+#endif
+}
+
+template<int K, class T>
+inline void launchLongDirect(const T* x, const T* w, half* out, int rows, float alpha = 1.f) {
+  constexpr bool E8 = sizeof(T) == 1;
+  constexpr int M = E8 ? 192 : 256, N = E8 ? 128 : 192, ST = E8 ? 5 : 4;
+  constexpr auto type = E8 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : CU_TENSOR_MAP_DATA_TYPE_FLOAT16;
+  constexpr int bytes = ST * (M + N) * 128 + 128;
+  auto kernel = longDirectK<K, E8, M, N, ST>;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    ready = true;
+  }
+  DirectP p{};
+  makeMap2D(&p.tmX, type, x, K, rows, K * sizeof(T), 128 / sizeof(T), M);
+  makeMap2D(&p.tmW, type, w, K, 768, K * sizeof(T), 128 / sizeof(T), N);
+  p.out = out;
+  p.rows = rows;
+  p.alpha = alpha;
+  kernel<<<dim3(768 / N, (rows + M - 1) / M), M * 2, bytes, STREAM>>>(p);
 }
 
 struct QkvP {

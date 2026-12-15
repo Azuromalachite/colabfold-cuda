@@ -13953,3 +13953,157 @@ all launched kernels and found zero narrow launches on all five
 --no-fp8 traces. Seed spread against 704870d2 passed both modes
 at 261 and 522 with LF_E8_SAT=1 and no clipping. AF3, EF2 and AF2
 gates passed using the cached CCD.
+
+### H100 PCIe, direct stores for the long diffusion projections
+
+Neon 68229d6f uses a 192 × 192 tile where a single wave covers
+4,801–5,472 padded rows. At 1,305 tokens and five samples, 6,528
+rows take 136 such blocks. A second wave for 22 blocks is expensive.
+A CUPTI trace at 1,305 with 11 passes and 200 diffusion steps
+showed 18.37/27.49 µs for output/down in FP8 and 26.14/42.40 µs
+in half (median before a sampled normalization, including warmup).
+At 4,800 calls the half down projection alone had about 104 ms
+above its 20.72 µs compute floor. Its streaming estimate is
+16.55 µs. The half output floor is 10.80 µs for streaming, 10.36
+for tensor work. FP8 streaming estimates are 7.92 and 10.80 µs.
+
+Used the 522 direct-store weight permutation and varied which
+threads issue the TMA loads. Times below are µs per synthetic
+projection, rotating 24 buffers, checking output bytes against
+cuBLAS. Use dev/probes/diff_chain.sh to check the surrounding work.
+
+* With a dedicated producer warp, 192 × 64/96/128/192 tiles
+  took 51.15/50.90/44.87/55.28 for half down. At 5,232 rows
+  192 × 192 took 31.24 against 31.95. At 6,528 its second wave
+  put it far behind cuBLAS. Switching the grid order and reducing
+  the wait distance gave 58.23. A 128 × 192 tile gave 44.99.
+* Tried one wave with 104 blocks of 256 × 192 or 102 blocks
+  of 192 × 256. The separate producer left 96 or 128 registers
+  per thread. ptxas required at least 122 or 154. Move loads to
+  the first compute warp and have the consumer warps signal a
+  barrier per slot. Both compiled without spills. The first
+  geometry took 40.52–41.59 for down, the second 40.04–40.33.
+* Replace the release counters with one block barrier after
+  waiting on the tensor operations that read the recycled slot.
+  Keep two groups outstanding. Four stages of 256 × 192 used
+  229,504 bytes and took 37.52 against 38.88 in the first
+  comparison. Reversing the grid order with one outstanding
+  group took 40.36 against 42.59. The 192 × 256 version with
+  one outstanding group took 39.52 against 41.58.
+* For FP8 a 192 × 192 projection spilled two live sets of
+  accumulators. Continuing WGMMA accumulation across 128-channel
+  panels changed 2,979,914 of 5,013,504 down outputs on the first
+  test. Keep the FP32 additions between independent panels. A
+  128 × 128 tile took 27.51 for down against 25.40. A 192 × 128
+  tile with compute warps issuing loads took 25.31 against 25.02
+  and 13.73 against 14.39 for output. Five stages and a block
+  barrier took 24.26 against 22.38 and 13.35 against 13.92.
+  Keep cuBLASLt for the down projection.
+
+Swept 13 lengths covering all 12 padded heights at 1,268–1,305.
+Standalone half tests checked the tail guard, FP8 checked three
+scales with ordinary and stress data. With the persistent up
+projection, compare ABBA per length over 24 blocks carrying the
+residual, 16 graph replays per timing. Every output dump matched.
+These are means over the tested lengths, µs per block.
+
+| mode and padded rows | control | direct | faster cases |
+|---|---:|---:|---:|
+| FP8 output only | 133.956 | 132.220 | 13/13 |
+| half, divisible by 32 | 198.311 | 194.089 | 7/7 |
+| half, 16 modulo 32 | 191.789 | 193.773 | 0/6 |
+
+Preserve the cuBLAS half plan on the last row. In the isolated
+measurements half down at 6,512 rows cost 37.45 µs with cuBLAS,
+41.81 with direct stores. At 6,528 it cost 41.76 and 40.19.
+
+Full warm AF3 against 2d2636ec, 11 passes, 1,024 MSA rows, 200
+steps × 5 samples. One BAAB warmup and three timed BAAB blocks
+at 261 and 1,305, one timed block elsewhere. Speedups use the
+same cached 28175e1 default for both columns.
+
+| tokens | 28175e1 ms | default ms | --no-fp8 ms | default × | half × |
+|---|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 775.40 → 776.25 | 929.95 → 931.65 | 1.7666 | 1.4719 |
+| 390 | 2588.4 | 1508.35 → 1509.80 | 1748.95 → 1746.30 | 1.7144 | 1.4822 |
+| 522 | 4217.0 | 2297.55 → 2297.30 | 2723.90 → 2720.80 | 1.8356 | 1.5499 |
+| 783 | 9491.3 | 5220.00 → 5222.60 | 6202.85 → 6196.60 | 1.8174 | 1.5317 |
+| 1305 | 28802.1 | 17942.20 → 17904.80 | 19359.25 → 19352.10 | 1.6086 | 1.4883 |
+
+The new kernels ran only at 1,305 in this table. Default diffusion
+2374.30 → 2372.80 ms, half 2698.50 → 2680.70 ms. Most of the
+default total difference came from trunk timing variation. The
+geometric means excluding 390 are 1.7547× / 1.5101×. All 2,128
+output hashes matched within mode and length. Confirmed 4,800 calls
+per new specialization in the 1,305 traces. No narrow instructions
+in any of the five --no-fp8 traces. The common store helper changed
+code generation for four directK specializations used at 522.
+Rechecked 522 and the 1,302 fallback with the chain probe.
+Seed spread passed at 261 and 522 in both modes with clean
+LF_E8_SAT=1 logs. AF3, EF2 and AF2 gates passed using cached CCD.
+
+### H100 PCIe, five samples inside the 96-column atom tile
+
+Opus 42252ea8 groups five samples for each of 16 positions inside
+an 80-column tile. That geometry would require 132 blocks at 261
+tokens on the 114-SM board. Keep the 96-column grid of 110 blocks.
+Each set of six rows has all five samples of a position, then one
+sample of a tail position. For block b the first 16 positions start
+at 16 b. The tail positions start at 16 (gridDim.x + floor(b / 5))
+and use sample b modulo 5. This covers the 96-column grid exactly
+when the per-sample extent is divisible by 96. Use groups of five
+with no tail at 80 columns when the extent is divisible by 16.
+Otherwise keep the original mapping. Pre-normalized QKV stays linear.
+
+In a host enumeration of the automatic dispatch bands all 60
+eligible 80-column extents and all three 96-column extents covered
+each row once with the correct conditioning index. In the probe
+compare 11 atom counts including fallback sizes, six input sets,
+and six paths. All 66 byte checks passed for bundle, another 132
+for the older transposed and aligned comparisons.
+
+```bash
+ATOM_GROUP=bundle ATOM_ROTATE=1 bash dev/probes/atom_tiles.sh 7360 8640 9120 9130 9600 10080 10560 10880 15360 15680 18240
+```
+
+At 10,560 atoms, residual QKV and projected FFN with a separate
+output cost 17.80/19.90 µs. The new mapping took 17.17/18.81.
+Projected FFN updating the residual took 24.56 → 22.06. At 15,680
+atoms residual QKV went 31.45 → 30.11 and projected FFN with
+separate output 31.62 → 30.99. Tried computing the conditioning
+index from the global row, computing it directly, interleaving two
+positions, and fully unrolling FFN. Interleaving lost on both sizes.
+Full unrolling gave 19.34 vs 18.78 µs for projected FFN with
+separate output at 10,560. In four full ABBA blocks, direct indexing
+with the original loop improved diffusion in all eight comparisons
+across both modes. Full unrolling lost three of four half blocks.
+
+For release, cpp/ advanced from 4e821d1 to 863f116 for the upstream
+defaults of four other models. Rebuilt all three executables and
+repeated gates and timings. The previous long projection results
+above isolate that experiment before adding the atom schedule.
+The following compares the combined binary to 2d2636ec. One warm
+BAAB block then six timed blocks at 261, four at 390 and one at
+each other length. Same flags and cached 28175e1 reference as above.
+
+| tokens | 28175e1 ms | default ms | --no-fp8 ms | default × | half × |
+|---|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 778.00 → 775.75 | 940.70 → 940.40 | 1.7677 | 1.4582 |
+| 390 | 2588.4 | 1514.15 → 1510.60 | 1758.55 → 1753.40 | 1.7135 | 1.4762 |
+| 522 | 4217.0 | 2305.30 → 2301.40 | 2722.90 → 2720.25 | 1.8324 | 1.5502 |
+| 783 | 9491.3 | 5233.85 → 5223.50 | 6185.55 → 6179.10 | 1.8170 | 1.5360 |
+| 1305 | 28802.1 | 17935.50 → 17902.55 | 19343.85 → 19305.40 | 1.6088 | 1.4919 |
+
+Geometric mean excluding 390 was 1.7542× / 1.5087×. The 261 and
+390 traces took the new 96- and 80-column paths respectively, with
+1,200 projected FFNs and 800 residual QKV projections each. At 261
+diffusion saved 1.45/1.50 ms and total saved 2.25/0.30 ms. At 1,305
+half diffusion saved 16.30 ms. Default diffusion was 1.0 ms slower
+despite the lower total. Compiler output changed in several other
+kernels including triangle projections. Treat small total changes
+on the longer lengths as noisy, especially with just one timed block.
+
+All 2,736 output file hashes matched within mode and length. All five
+--no-fp8 traces resolved every launch with zero narrow instructions.
+Both modes passed seed spread at 261 and 522 with LF_E8_SAT=1 clean.
+AF3, EF2 and AF2 gates passed on the rebuilt release with cached CCD.

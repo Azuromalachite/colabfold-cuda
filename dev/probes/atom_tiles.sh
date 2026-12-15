@@ -4,7 +4,7 @@
 # ATOM_SPLIT=112 runs the experimental QKV channel split at the selected width.
 # ATOM_GROUP=adjacent|direct|linear|grid compares 64-row schedules with five samples.
 # ATOM_GROUP=partial masks the last tile of each sample independently.
-# ATOM_GROUP=aligned|stripe|tail|offset|combined|transposed compares transposed 80/96-row schedules.
+# ATOM_GROUP=aligned|stripe|tail|offset|combined|transposed|bundle compares transposed 80/96-row schedules.
 # ATOM_CHAIN=1 times a projected FFN followed by residual QKV, with and without a mask.
 # Add ATOM_ROTATE=1 to cycle over six input and conditioning sets.
 set -eu
@@ -28,7 +28,7 @@ fi
 if [[ -n ${ATOM_GROUP:-} ]]; then
   [[ -z ${ATOM_SPLIT:-} && -z ${ATOM_TILE:-} ]] || exit 2
   case "$ATOM_GROUP" in
-  aligned|stripe|tail|offset|combined|transposed)
+  aligned|stripe|tail|offset|combined|transposed|bundle)
     python3 dev/probes/atom_transpose.py "$d" "$ATOM_GROUP"
     if (( !$# )); then set -- 8640 9120 9280 10560 10880 15360 15680 18240; fi
     ;;

@@ -1636,6 +1636,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                          C == 768 && Wd == 768 && I == 1536 && !tok && !shardedQ &&
                          !ADA_RAW && !noResidual && !anyUp && !fp8TriHopper() &&
                          (dgemm90::stageMask() & 10) == 10 && tri90::smCount() == 114;
+  // For 34 row tiles, cuBLAS selects a faster half kernel when the
+  // padded height is 16 modulo 32. Keep that plan at those heights.
+  const bool longDirect = persistentQkv && qkvRows == 34 && I == 1536 &&
+                          std::is_same_v<T, half> && (grows % 32 == 0 || fp8TriHopper());
   const bool direct8 = persistentQkv && directRows && I == 1536 && fp8TriHopper();
   // A server can alternate between ordinary and direct-store grids.
   // Cache each weight by its layout as well as its source address.
@@ -1835,10 +1839,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     // (chai has no gating query: its zero weights gate by exactly 0.5, undone here)
     if (grows && o8) {
       if constexpr (std::is_same_v<T, half>) {
-        const bool direct = direct8 && (dgemm90::stageMask() & 1);
+        const bool direct = (direct8 || longDirect) && (dgemm90::stageMask() & 1);
         auto w8 = projection8(Wh(B + ".Transition2"), Wd, direct);
         const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
-        if (direct) {
+        if (direct && longDirect) {
+          dgemm90::launchLongDirect<768>(o8, w8.first, att, (int)grows, outAlpha);
+        } else if (direct) {
           dgemm90::launchDirect<768>(o8, w8.first, att, (int)grows, outAlpha);
         } else if (dgemm90::useFp8Out((int)grows, Wd, C)) {
           if (chain) dgemm90::launchWave8<768>(o8, w8.first, att, (int)grows, outAlpha);
@@ -1855,7 +1861,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     } else if (grows) {
       bool oDone = false;
       if constexpr (std::is_same_v<T, half>) {
-        if (wideChain) {
+        if (longDirect && !fp8TriHopper() && (dgemm90::stageMask() & 8)) {
+          const half* w = ptc::kMajor<true>(Wh(B + ".Transition2"), 768, C);
+          dgemm90::launchLongDirect<768>(at(o, 768), w, at(att, C), (int)grows);
+          oDone = true;
+        } else if (wideChain) {
           const half* w = directRows ? ptc::kMajor<true>(Wh(B + ".Transition2"), Wd, C)
                                      : ptc::kMajor(Wh(B + ".Transition2"), Wd, C);
           if (wave104) dgemm90::launchWave<104, 768>(at(o, Wd), w, at(att, C), (int)grows);
@@ -1973,7 +1983,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (!downDone) {
         if (!upSwF16Done) swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
         if constexpr (std::is_same_v<T, half>) {
-          if (wideChain) {
+          if (longDirect && !fp8TriHopper() && (dgemm90::stageMask() & 2)) {
+            const half* w = ptc::kMajor<true>(Wh(B + ".ffwTransition2"), 1536, C);
+            dgemm90::launchLongDirect<1536>(at(gated, 1536), w, at(proj, C), (int)grows);
+            downDone = true;
+          } else if (wideChain) {
             const half* w = directRows ? ptc::kMajor<true>(Wh(B + ".ffwTransition2"), I, C)
                                        : ptc::kMajor(Wh(B + ".ffwTransition2"), I, C);
             if (wave104) dgemm90::launchWave<104, 1536>(at(gated, I), w, at(proj, C), (int)grows);

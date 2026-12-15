@@ -524,6 +524,24 @@ CHAIN_DIRECT=1 CHAIN_WAVE=8 CHAIN_N=522 flock /tmp/cf-lock bash dev/probes/diff_
 CHAIN_DIRECT=1 CHAIN_WAVE=1 CHAIN_N=522 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 15
 ```
 
+### Long direct stores
+
+At 1,268–1,305 tokens CHAIN_DIRECT compares with cuBLAS on the
+two half projections or cuBLASLt on the FP8 output projection.
+FP8 down always uses cuBLASLt. Both arms use the persistent up
+projection, five samples, no PDL. The probe forces the long direct
+kernel even where the host retains the faster library plan.
+Test both sides of each 32-row boundary. At 1,302 tokens there
+are 6,512 padded rows and at 1,305 there are 6,528.
+
+```bash
+for n in 1302 1305; do
+  for w in 1 8; do
+    CHAIN_DIRECT=1 CHAIN_WAVE=$w CHAIN_N=$n flock /tmp/cf-lock bash dev/probes/diff_chain.sh 15
+  done
+done
+```
+
 ### Check the short and persistent SwiGLU projections
 
 ```bash
