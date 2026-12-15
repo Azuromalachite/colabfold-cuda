@@ -1035,3 +1035,8 @@ on the small-row kernels and the GEMMs, which were faster there (1BRS without a 
   0.081 A, p 0.488). af2 gate: every case ok, the single-sequence ones byte-identical to before; served 0.000 A.
 - dev/seedspread.py --direct=1 runs a binary with no --batch (cf-af2). smHolds and i8Packed moved into common.cuh (AF3's
   outputs byte-identical).
+- **...and the column attention emits no LayerNorm'd rows for it** (ti8rTakes, 2026-12-15): ti8r norms its rows itself, so where
+  it runs, outLnK's fused projection + residual + LayerNorm (writing 68 MB a block nothing then read) gives way to the plain
+  projection. 5CAJ with its alignment 1,026 -> 1,015 ms (the two together 1,056 -> 1,015, 1.04x). Seed-spread vs the
+  pre-ti8r build PASS on 5CAJ (median 0.116 against 0.111, p 0.535) and its dimer (per chain 0.081 both, p 0.557; the dimer 2,870 -> 2,855
+  ms, 2,914 before ti8r); af2 gate ok.

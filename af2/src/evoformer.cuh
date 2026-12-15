@@ -640,6 +640,12 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
   float* out = scratch<float>("row.out", rows * C);
   gatedAttention(xn, rowsN, L, C, R + "/attention", blk, H, D, rowOnes ? nullptr : msaMask, bias, out, msa);
 }
+// the MSA transition whole on the INT8 tensor cores (transi8.cuh's ti8r): an Ampere card in 8-bit, rows that fill two waves of
+// its blocks. Where it will run, the column attention emits no LayerNorm'd rows for it (ti8r norms them itself)
+inline bool ti8rTakes(int C, int I, size_t rows) {
+  static const size_t least = [] { int dev = 0, n = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return (size_t)n * 3 * ti8r::R * 2; }();
+  return MSA16 && !MSA16_HALF && int8Tensor() && C == 256 && I == 1024 && rows >= least && smHolds(3, ti8r::smem());
+}
 inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
                                const float* msaMask) {
   int L = t.L; size_t rows = (size_t)rowsN * L;
@@ -737,7 +743,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       half* oh = scratch<half>("fatt.o", rows * Wp);
       flashGridStrided(qkvg, zbias, stride, m, oh, rowsN, w.H, w.Dp, L, 1.f / sqrtf((float)w.D),
                        (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
-      if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
+      if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && !ti8rTakes(C, 4 * C, rows) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
         B16* xt = scratch<B16>(TR_LN, rows * C);
         outLn256<B16, B16, half>(oh, w.out, P(A + "/attention/output_b", blk), m16,
                                  P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
@@ -751,7 +757,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     msaFlash<true>(qkvg, nullptr, stride, o, rowsN, w.H, L, 1.f / sqrtf((float)w.D),
                                                      (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
     // ...and its output projection writes the MSA transition's LayerNorm'd rows (outln.cuh), where room allows them whole
-    if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
+    if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && !ti8rTakes(C, 4 * C, rows) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
       B16* xt = scratch<B16>(TR_LN, rows * C);
       outLn256<B16, B16>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
                          P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
@@ -909,9 +915,8 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
       // an Ampere card in 8-bit (no FP8): the whole transition in one kernel on the INT8 tensor cores (transi8.cuh's ti8r) - the
       // LayerNorm, the widening at s8, its bias and ReLU, and the narrowing in f16 with its bias and the residual, the 1,024-wide
       // hidden never written (after the single sequence's small-row kernels above, which stay)
-      static const size_t ti8rMin = [] { int dev = 0, n = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return (size_t)n * 3 * ti8r::R * 2; }();
       // (two whole waves of its blocks at least: a single sequence's rows - or a short alignment's - stay on the GEMMs, faster there)
-      if constexpr (BF) if (int8Tensor() && C == 256 && I == 1024 && rows >= ti8rMin && smHolds(3, ti8r::smem())) {
+      if constexpr (BF) if (ti8rTakes(C, I, rows)) {
         (void)takeEmittedLn(T + "/input_layer_norm", blk, x, rows);
         const unsigned char* wq = i8Packed(T + "#" + std::to_string(blk) + "/ti8r", ti8r::packedBytes(I),
                                            [&](unsigned char* d) { ti8r::pack(PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk), d, I); });
