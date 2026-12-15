@@ -514,3 +514,38 @@ done
 
 Set `FLASH_STRESS=1` for repeated rescaling. For warm timings,
 unset it and set `TRI90_SOAK_MS=500`.
+
+### Time the column transition and the next triangle input together
+
+Use this when an output layout or cache hint might change the cost
+of the next read. The driver compiles the reference column producer
+from `GOUT_REF` (default HEAD) and the candidate from `GOUT_SRC`
+(default `af3/src`). Both call the same outgoing triangle input on
+the updated BF16 pair. Use a scratch include directory with just
+`gout90.cuh` for a single-header experiment. Use the same triangle
+and transition helpers for both arms.
+
+```bash
+flock /tmp/cf-lock bash dev/probes/toutgin90.sh --chain 261 522 783
+GOUT_SRC=/tmp/candidate GOUT_REF=HEAD flock /tmp/cf-lock bash dev/probes/toutgin90.sh --chain 261 522
+GG_REF=HEAD flock /tmp/cf-lock bash dev/probes/toutgin90.sh --bridge 261 522
+```
+
+The chain requires lengths for which both arms actually fuse the
+column transition. It compares all bytes of the updated pair and
+both padded triangle planes. The bridge tests the earlier row
+output and column input, including QKV and bias. For each check
+the outputs are distinct. For timing, both arms reuse the same
+addresses and restore the initial pair before each timed batch.
+These synthetic timings cover repeated launches and can overstate
+reuse compared with a full forward that interleaves other kernels.
+
+For cache-policy experiments also run with `PROBE_COLD=1`. This
+resets persisting lines to normal priority, reads 128 MiB of
+scratch space from the SMs after each pair reset and
+times one launch sequence per batch instead of eight. This adds
+cache pressure without guaranteeing that every line was evicted.
+A hit on data left by the preceding arm can reverse the apparent
+result. Test both arms against the same source as a control and
+verify the result on interleaved full forwards in separate
+processes.

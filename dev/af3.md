@@ -11194,3 +11194,101 @@ in five. The half control was flat. All 874 unprofiled PDB, JSON
 and CSV comparisons matched byte for byte. The half trace resolved
 all 56,442 launches with zero narrow instructions. AF3, EF2 and
 AF2 gates passed. The AF3 bond check used local CCD records.
+
+### H100 PCIe, cache priority between pair updates
+
+Test the L2 policy from e3d485e9 with separate compile-time
+variants for gathered loads and pair stores. Use a fractional
+policy of 1 for streaming reads or retained writes. Do not
+reserve an L2 partition. The grid outputs are used differently
+in the two directions.
+
+**Column output and transition.** At 522 the standalone fused
+projection takes about 398 µs against floors of 170.2 tensor,
+106.9 HBM and 111.8 L2. On the isolated kernel, streaming
+gathered reads, retaining pair writes, and both together gave
+1.000×, 0.997× and 0.998×. Retaining half or one quarter of
+writes with streaming reads gave 0.993× and 0.997×.
+
+The next outgoing triangle input consumes the pair, so also
+measure it immediately after the transition. The new
+[chain probe](probes/tri90.md#time-the-column-transition-and-the-next-triangle-input-together)
+compares all pair and plane bytes and uses the actual padding
+choice including the 272 plane at 261 tokens on this card.
+These initial scratch runs timed separate buffers for each arm.
+All outputs matched, including both padded planes.
+
+| 522 tokens | Default µs | Half µs |
+|---|---:|---:|
+| Stream gathered | 537.12 → 537.25 | 573.80 → 575.11 |
+| Retain pair | 547.03 → 547.83 | 572.84 → 575.45 |
+| Both | 542.00 → 544.71 | 577.77 → 578.80 |
+| Traverse the body in transposed order | 545.85 → 549.18 | 576.20 → 579.80 |
+| Reverse that order, edge first | 537.92 → 537.62 | 575.57 → 575.69 |
+| Reverse the original order, edge first | 540.26 → 539.23 | 577.37 → 576.31 |
+
+Changing traversal aimed to leave the first rows read by the
+next kernel in L2. No clear win at 522. With both hints at
+783 the chain went from 1169.28 to 1175.23 µs default and
+1252.42 to 1257.11 µs half. Keep the existing column path.
+
+**Row output and column input.** At 522 the fused row projection
+has a 180/216 µs streaming estimate, compared with about 242/283 µs
+actual. Tried placing the bias projection next to V, Q or K in
+shared memory, widening one WGMMA from 128 to 136 columns. Each
+64-channel slab uses 17,408 bytes instead of 16,384. This removes
+the separate eight-column product. All pair, QKV and bias bytes
+matched. At 522, V gave 1.001/1.001×, Q 0.999/0.998× and K
+0.990/1.000×. Q caused C7511 serialization warnings on two
+specializations. Scattering the bias as soon as K completed gave
+0.996/1.001×. The first K run had included a pair-store hint.
+The isolated K timings here use the clean 22143724 producer.
+Keep the separate bias product.
+
+**Cache controls.** At 261, retaining just the updated pair
+with a TMA evict-last hint gave 70.91 → 67.42 µs default and
+79.12 → 75.45 µs half with disjoint output addresses. Streaming
+the gathered input alone gave 69.71 → 69.16 and 77.57 → 77.69.
+Sharing output addresses across the timed arms reversed the apparent
+benefit of retaining the pair. The control could use cache lines
+left by the candidate. A 128 MiB device copy did not eliminate this
+effect. Reading 128 MiB from the SMs still gave 56.29 → 57.92 and
+59.86 → 66.32 µs. With cudaCtxResetPersistingL2Cache before that
+read, the result was 64.85 → 59.07 and 74.02 → 67.90 µs. Identical
+kernels with this reset gave 62.78 → 62.75 and 72.05 → 71.98 µs.
+Use PROBE_COLD=1 for this control. The reset is exclusive to the
+standalone benchmark. The full model uses separate processes for
+A and B and runs with normal cache state.
+
+**Full forward.** Use only the row-to-column pair store hint on
+114 SMs from 200 through 272 tokens, in the default Q8/K8 and
+half paths. The BF16 pair at 272 occupies 18.06 MiB. The load
+hint and the column transition changes stay out. In a separate
+four-block ABBA profile at 261 tokens, 592 row-to-column calls
+took 39.785 → 38.045 ms default and 44.045 → 41.660 ms half.
+Column transition time also fell, from 62.095 to 60.680 ms and
+62.920 to 61.850 ms. Grid attention rose by 0.225 and 0.620 ms.
+The production build also changed 13 unrelated device text
+sections, so the complete timing difference cannot be attributed
+to cache priority alone.
+
+Warm AF3 forward medians in ms on one complex with MSAs, 11
+passes and 200 diffusion steps × five samples. Compare 22143724
+to this change. The 261-token 28175e1d median was 1371.30 ms,
+giving 1.6258× default and 1.3927× half. At 261, default trunk
+medians were 396.10 → 396.15 ms and the median paired saving
+was 1.25 ms. Half trunk medians were 451.60 → 446.85 ms.
+
+| Tokens | ABBA blocks | Default old → new | Half old → new |
+|---:|---:|---:|---:|
+| 200 | 4 | 641.05 → 633.55 | 736.90 → 736.70 |
+| 240 | 4 | 765.25 → 761.80 | 888.75 → 882.75 |
+| 261 | 8 | 845.90 → 843.45 | 992.85 → 984.65 |
+| 522 | 3 | 2529.90 → 2530.25 | 2877.05 → 2874.50 |
+
+The 522 control used the ordinary store. Relative to 4217.00 ms
+at 28175e1d it ran at 1.6666× default and 1.4670× half. All
+3,344 unprofiled PDB, JSON and CSV comparisons matched byte for
+byte. All 228,172 half launches resolved with zero narrow
+instructions. AF3, EF2 and AF2 gates passed. The AF3 bond check
+used local CCD records.

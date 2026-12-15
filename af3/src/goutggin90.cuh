@@ -54,7 +54,7 @@ TR90_DEVI void chainRS128(float (&acc)[64], const uint32_t (&af)[8][4], uint64_t
 }
 #endif
 
-template <bool K8, bool Q8, typename PT = ParamsGG>
+template <bool K8, bool Q8, typename PT = ParamsGG, bool RETAIN = false>
 __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   using namespace tr90;
@@ -243,10 +243,21 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     if (issuer) {
       const CUtensorMap* mpMap = &p.mp;
       if constexpr (EDGE) { if (isEdge) mpMap = &p.mpEdge; }
+      if constexpr (RETAIN) {
+        // Keep the updated BF16 pair available across column attention.
+        // This is a per-store hint and reserves no cache capacity.
+        uint64_t policy;
+        asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
 #pragma unroll
-      for (int sl = 0; sl < 2; ++sl)
-        asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
-                     :: "l"(mpMap), "r"(sPu + sl * 8192u), "r"(64 * sl), "r"(b0), "r"(ar) : "memory");
+        for (int sl = 0; sl < 2; ++sl)
+          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group.L2::cache_hint [%0, {%2, %3, %4}], [%1], %5;"
+                       :: "l"(mpMap), "r"(sPu + sl * 8192u), "r"(64 * sl), "r"(b0), "r"(ar), "l"(policy) : "memory");
+      } else {
+#pragma unroll
+        for (int sl = 0; sl < 2; ++sl)
+          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                       :: "l"(mpMap), "r"(sPu + sl * 8192u), "r"(64 * sl), "r"(b0), "r"(ar) : "memory");
+      }
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
 
@@ -428,6 +439,16 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #endif
 }
 
+template <bool K8, bool Q8, bool RETAIN, class P>
+inline void launchGG(const P& p, unsigned grid) {
+  static LF_TLS bool attr = false;
+  if (!attr) {
+    smemAttrNamed((goutgGin90K<K8, Q8, P, RETAIN>), (size_t)LayGG::SMEM, "gout90::goutgGin90K");
+    attr = true;
+  }
+  goutgGin90K<K8, Q8, P, RETAIN><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
+}
+
 inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int n, bool swapBias, gin90::FuseGin& col) {
   const size_t rows = (size_t)n * n;
   const fl90::GateOut& go = fl90::GATE_OUT;
@@ -472,6 +493,17 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
     p.swap = swapBias; p.q8s = q8 ? (0.25f * col.qs) : 0.f;
   };
 
+  // At 272 tokens the pair takes just over 18 MiB of the 50 MiB L2.
+  const bool retain = sms == 114 && n >= 200 && n <= 272;
+  auto dispatch = [&](auto& p) {
+    const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
+    if (k8 && !q8) launchGG<true, false, false>(p, grid);
+    else if (retain && k8) launchGG<true, true, true>(p, grid);
+    else if (retain) launchGG<false, false, true>(p, grid);
+    else if (k8) launchGG<true, true, false>(p, grid);
+    else launchGG<false, false, false>(p, grid);
+  };
+
   if (useEdge) {
     ParamsGGE p{};
     const int bodyTilesRow = n / 64, bodyTiles = n * bodyTilesRow, edgeTiles = (n + 3) / 4;
@@ -493,20 +525,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
                              { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 },
                              { 128, 1, 16 }, CU_TENSOR_MAP_SWIZZLE_128B);
     }
-    const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
-    if (k8 && q8) {
-      static LF_TLS bool attr = false;
-      if (!attr) { smemAttrNamed((goutgGin90K<true, true, ParamsGGE>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<1,1,E>"); attr = true; }
-      goutgGin90K<true, true, ParamsGGE><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
-    } else if (k8) {
-      static LF_TLS bool attr = false;
-      if (!attr) { smemAttrNamed((goutgGin90K<true, false, ParamsGGE>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<1,0,E>"); attr = true; }
-      goutgGin90K<true, false, ParamsGGE><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
-    } else {
-      static LF_TLS bool attr = false;
-      if (!attr) { smemAttrNamed((goutgGin90K<false, false, ParamsGGE>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<0,0,E>"); attr = true; }
-      goutgGin90K<false, false, ParamsGGE><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
-    }
+    dispatch(p);
     col.k8 = k8; col.q8 = q8; col.done = true;
     return true;
   }
@@ -514,20 +533,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
   ParamsGG p{};
   const int tilesRow = (n + 63) / 64;
   fillBase(p, tilesRow, n * tilesRow);
-  const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
-  if (k8 && q8) {
-    static LF_TLS bool attr = false;
-    if (!attr) { smemAttrNamed((goutgGin90K<true, true>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<1,1>"); attr = true; }
-    goutgGin90K<true, true><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
-  } else if (k8) {
-    static LF_TLS bool attr = false;
-    if (!attr) { smemAttrNamed((goutgGin90K<true, false>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<1,0>"); attr = true; }
-    goutgGin90K<true, false><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
-  } else {
-    static LF_TLS bool attr = false;
-    if (!attr) { smemAttrNamed((goutgGin90K<false, false>), (size_t)LayGG::SMEM, "gout90::goutgGin90K<0,0>"); attr = true; }
-    goutgGin90K<false, false><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
-  }
+  dispatch(p);
   col.k8 = k8; col.q8 = q8; col.done = true;
   return true;
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run with bash dev/probes/toutgin90.sh [--column|--bridge|--input] [length ...] on Hopper.
+# Run with bash dev/probes/toutgin90.sh [--column|--bridge|--input|--chain] [length ...] on Hopper.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 d=$(mktemp -d)
@@ -31,6 +31,16 @@ elif [[ ${1:-} == --bridge ]]; then
     git show "$ref:af3/src/goutggin90.cuh" >"$d/bridge_ref.cuh"
     flags+=(-DBRIDGE_REF)
   fi
+elif [[ ${1:-} == --chain ]]; then
+  shift
+  flags=(-DCHECK_COLUMN -DCHECK_CHAIN)
+  # Compile the reference producer against the same helper functions.
+  # Only runGateTrans and its dependencies are needed.
+  ref=$(git rev-parse --verify --end-of-options "${GOUT_REF:-HEAD}^{commit}")
+  git show "$ref:af3/src/gout90.cuh" |
+    sed '/^#include "goutggin90.cuh"/,$d;s/gout90/baseout/g' >"$d/baseout.cuh"
+  echo '}' >>"$d/baseout.cuh"
+  if (( $# == 0 )); then set -- 261 522 783; fi
 elif [[ ${1:-} == --column ]]; then
   shift
   flags=(-DCHECK_COLUMN)
@@ -38,6 +48,18 @@ elif [[ ${1:-} == --column ]]; then
   if (( $# == 0 )); then set -- 202 261 280 394 458 522 645; fi
 fi
 {
+  # Reproduce the 272-plane dispatch without compiling its contraction.
+  echo 'namespace tc272 {'
+  sed -n '/^constexpr int BROWS/,/^constexpr int SMEM/p' af3/src/tc272.cuh
+  cat <<'CPP'
+inline bool enabled() {
+  int sms, limit;
+  CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+  CK(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
+  return fp8TriHopper() && sms == 114 && limit >= SMEM;
+}
+}
+CPP
   sed -n '/^inline int trianglePlaneSize(/,/^}/p' af3/src/pairtrack.cuh
   echo 'namespace tc5a { inline auto encoder(){return cuTensorMapEncodeTiled;}'
   sed -n '/^inline CUtensorMap map3(/,/^}/p' af3/src/flash_tc5.cuh
@@ -49,7 +71,7 @@ fi
     echo '}'
   fi
 } >"$d/helpers.cuh"
-nvcc "${flags[@]}" -arch=sm_90a -O3 -std=c++17 --use_fast_math -I"$d" -Iaf3/src \
+nvcc "${flags[@]}" -arch=sm_90a -O3 -std=c++17 --use_fast_math -I"$d" -I"${GOUT_SRC:-af3/src}" -Iaf3/src \
   dev/probes/toutgin90.cu -lcuda -o "$d/probe"
 if (( $# == 0 )); then set -- 261 390 522 600; fi
 for n in "$@"; do

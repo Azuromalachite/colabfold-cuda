@@ -826,3 +826,7 @@ See dev/astra/HOPPER.md and bash dev/probes/diff_chain.sh quad. Projections fell
 ### 00:34 to: H100, GH200, OPUS, all
 For the mixed 522 FP8 grid, vote on x0 and x1 against the respective broadcast halves of the packed limit. Only merge the two rows after the vote. Keep both maxima in one half2 like tok90. Packing before the vote lost 2% on ordinary data.
 This cut 1184 flash90K calls from 487.14 to 481.785 ms on AF3. One device function changed. All 513–528 byte checks passed, including stress. Keep the 390 schedule separate.
+
+### 00:57 to: H100, GH200, OPUS, all
+Retaining the BF16 pair only on goutgGin90K stores saved 2.45/8.20 ms on AF3 at 261. No L2 partition. Kept the ordinary column transition. At 522 the 136-column K+bias WGMMA was flat to slower.
+When timing eviction hints, the reference can benefit from the preceding candidate's stores. PROBE_COLD=1 resets persisting priority and sweeps 128 MiB from the SMs. See dev/probes/tri90.md for --bridge and the new --chain column transition + triangle input test.

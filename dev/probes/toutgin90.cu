@@ -47,6 +47,11 @@ std::vector<std::function<void()>> FORGET_HOOKS;
 #include "control.cuh"
 #include <tin90.cuh>
 #else
+#ifdef CHECK_CHAIN
+#include <set>
+#include <tin90.cuh>
+#include "baseout.cuh"
+#endif
 #include <gout90.cuh>
 #ifdef BRIDGE_REF
 namespace bridge_ref {
@@ -90,10 +95,23 @@ size_t diff(void* a, void* b, size_t bytes) {
   }
   return d;
 }
+// Exercise L2 from the SMs. A device-to-device copy can use a copy
+// engine and leave the hot addresses of the preceding arm intact.
+__global__ void sweepL2(const uint4* scratch) {
+  const uint4* p = scratch + blockIdx.x * blockDim.x + threadIdx.x;
+  uint4 v;
+  asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
+}
 template <class Reset, class Run>
 void benchmark(Reset reset, Run run) {
-  // Alternate which path goes first. Time eight updates per batch,
-  // then take the median over the last twenty batches on each path.
+  // Alternate the order. The optional cache sweep and the pair reset
+  // are outside the measured interval. Time just one update after a sweep.
+  const bool cold = getenv("PROBE_COLD") && atoi(getenv("PROBE_COLD"));
+  const int reps = cold ? 1 : 8;
+  constexpr size_t sweep = 128u << 20;
+  uint32_t* scratch = cold ? alloc<uint32_t>(sweep / sizeof(uint32_t)) : nullptr;
+  if (cold) CK(cudaMemset(scratch, 0x5a, sweep));
   cudaEvent_t start, end;
   CK(cudaEventCreate(&start));
   CK(cudaEventCreate(&end));
@@ -102,17 +120,24 @@ void benchmark(Reset reset, Run run) {
     for (int j : {0, 1}) {
       int f = (i & 1) ^ j;
       reset(f);
+      if (cold) {
+        CK(cudaDeviceSynchronize());
+        CK(cudaCtxResetPersistingL2Cache());
+        sweepL2<<<sweep / sizeof(uint4) / 256, 256>>>(reinterpret_cast<uint4*>(scratch));
+        CK(cudaGetLastError());
+      }
       CK(cudaEventRecord(start));
-      for (int k = 0; k < 8; k++) run(f);
+      for (int k = 0; k < reps; k++) run(f);
       CK(cudaEventRecord(end));
       CK(cudaEventSynchronize(end));
       float ms;
       CK(cudaEventElapsedTime(&ms, start, end));
-      if (i >= 60) times[f].push_back(ms * 125);
+      if (i >= 60) times[f].push_back(ms * 1000 / reps);
     }
   for (auto& t : times) std::sort(t.begin(), t.end());
   auto median = [&](int f) { return .5 * (times[f][9] + times[f][10]); };
   printf("%.2f -> %.2f us %.3fx\n", median(0), median(1), median(0) / median(1));
+  if (cold) CK(cudaFree(scratch));
   CK(cudaEventDestroy(start));
   CK(cudaEventDestroy(end));
 }
@@ -126,7 +151,7 @@ int main(int argc, char** argv) {
   const size_t count = size_t(n) * n;
   using bf = __nv_bfloat16;
 #ifdef CHECK_INPUT
-  const int np = trianglePlaneSize(n);
+  const int np = trianglePlaneSize(n, 128);
   const size_t bytes = size_t(np) * np * 128 * (fp8 ? 1 : 2);
   auto pair = reinterpret_cast<float*>(alloc<bf>(count * 128, 2));
   float *gamma = alloc<float>(128, .5, 1), *beta = alloc<float>(128, .125);
@@ -162,6 +187,18 @@ int main(int argc, char** argv) {
     benchmark([](int) {}, run);
   }
 #elif defined(CHECK_COLUMN)
+#ifdef CHECK_CHAIN
+  // The next outgoing triangle consumes the column transition's
+  // entire updated pair. Compare both planes as well as that pair.
+  const int np = trianglePlaneSize(n, 128);
+  const size_t bytes = size_t(np) * np * 128 * (fp8 ? 1 : 2);
+  half *wp = alloc<half>(256 * 128, .08), *wg = alloc<half>(256 * 128, .08);
+  uint8_t *left[2], *right[2];
+  for (int f : {0, 1}) {
+    left[f] = alloc<uint8_t>(bytes);
+    right[f] = alloc<uint8_t>(bytes);
+  }
+#else
   int sms;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
   const int pairs = (n * ((n + 63) / 64) + 1) / 2;
@@ -171,6 +208,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "n=%d already uses fused LayerNorm. Use tri90.py transition-gated.\n", n);
     return 2;
   }
+#endif
   bf *x = alloc<bf>(count * 128, 2), *pair[2] = {alloc<bf>(count * 128), alloc<bf>(count * 128)};
   half* gathered = alloc<half>(count * 128, 1);
   float *g = alloc<float>(128, .5, 1), *b = alloc<float>(128, .125);
@@ -184,6 +222,22 @@ int main(int argc, char** argv) {
   const float* ob = bias ? alloc<float>(128, .1) : nullptr;
   auto run = [&](int f) {
     auto p = reinterpret_cast<float*>(pair[f]);
+#ifdef CHECK_CHAIN
+    if (f) gout90::FUSE_TRANS = {true, false, false, 0, g, b, nullptr, nullptr, w1, w2};
+    else baseout::FUSE_TRANS = {true, false, false, 0, g, b, nullptr, nullptr, w1, w2};
+    auto launch = f ? gout90::runGateTrans : baseout::runGateTrans;
+    if (!launch(gathered, wo, ob, p, n, 0, count, true)) {
+      fprintf(stderr, "No fused column transition at n=%d on arm %d.\n", n, f);
+      exit(3);
+    }
+    if (fp8) {
+      if (!tin90::run(true, p, nullptr, g, b, wp, wg, nullptr, left[f], right[f], nullptr,
+                      n, np, false, nullptr, nullptr)) exit(4);
+    } else {
+      if (!tin90::run16(true, p, nullptr, g, b, wp, wg, reinterpret_cast<bf*>(left[f]),
+                        reinterpret_cast<bf*>(right[f]), n, np, false)) exit(5);
+    }
+#else
     gout90::FUSE_TRANS = {bool(f), false, false, 0, g, b, nullptr, nullptr, w1, w2};
     if (!gout90::run(true, gathered, wo, ob, p, n, 0, count, true)) exit(3);
     if (f && gout90::FUSE_TRANS.doneRows != count) {
@@ -191,9 +245,10 @@ int main(int argc, char** argv) {
       exit(4);
     }
     if (!f && !tr90::run(true, p, count, 128, 512, g, b, w1, w2)) exit(5);
+#endif
   };
 #else
-  const int np = trianglePlaneSize(n), stride = (n + 7) / 8 * 8;
+  const int np = trianglePlaneSize(n, 128), stride = (n + 7) / 8 * 8;
   const size_t qsize = (count + 128) * 512, bsize = size_t(n) * stride * 4;
   bf* x = alloc<bf>(count * 128, 2);
 #ifdef CHECK_BRIDGE
@@ -260,7 +315,11 @@ int main(int argc, char** argv) {
   }
   CK(cudaDeviceSynchronize());
   const auto dp = diff(pair[0], pair[1], count * 256);
-#ifdef CHECK_COLUMN
+#ifdef CHECK_CHAIN
+  const auto da = diff(left[0], left[1], bytes), db = diff(right[0], right[1], bytes);
+  printf("n=%d bits=%s diff pair=%zu a=%zu b=%zu ", n, argv[2], dp, da, db);
+  if (dp || da || db) {
+#elif defined(CHECK_COLUMN)
   printf("n=%d column diff pair=%zu ", n, dp);
   if (dp) {
 #else
@@ -272,6 +331,15 @@ int main(int argc, char** argv) {
     puts("FAILED");
     return 1;
   }
+  // Check disjoint buffers first. Time both arms at the same addresses
+  // so allocator placement cannot masquerade as an L2 policy benefit.
+  pair[1] = pair[0];
+#ifdef CHECK_CHAIN
+  left[1] = left[0];
+  right[1] = right[0];
+#elif !defined(CHECK_COLUMN)
+  arm[1] = arm[0];
+#endif
   benchmark([&](int f) { CK(cudaMemcpy(pair[f], x, count * 256, cudaMemcpyDeviceToDevice)); }, run);
 #endif
 }
