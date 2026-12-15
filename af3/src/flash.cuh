@@ -1019,7 +1019,9 @@ template <int D, int WARPS, int BK, int MT = 2, int RR = 1> __host__ __device__ 
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16>
 __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D == 8 && BK <= 64) ? 4 : (A16 && !ONE && WARPS * RR == 4 && D == 32 && BK == 48 && MT == 2) ? 4 : (!ONE && WARPS * RR == 4 && WARPS * MT <= 4 && (BK <= 48 || (BK == 64 && D <= 32)) && (D <= 32 || (D == 64 && MT == 1))) ? 3 : 1) flashGrid2R(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
-    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw) {
+    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw, const float* gBias = nullptr) {
+  // (gBias: the gate's bias, added before its sigmoid - AF2's MSA attention, whose q/k/v/gate GEMM then runs without a bias
+  // epilogue, 408 -> 357 us at 512 x 261 rows on an A100)
   // strides in elements: a grid row's qkvg, a position's within it, and the output's - the dense layout is
   // (n * 4W, 4W, n * W, W); AF2's attention ACROSS a tensor's leading axis passes its own
   constexpr int BQ = 16 * MT * WARPS, LDK = fa2Ldk<D>(), LDB = BK + 8, NT = WARPS * RR * 32, NTR = WARPS * 32;
@@ -1464,6 +1466,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
     for (int et = 0; et < D / 8; ++et) {
       int e = et * 8 + tig * 2;
       float2 a = __half22float2(ga[mt][et]), b2 = __half22float2(gb[mt][et]);
+      if (gBias) { const float2 gbv = *reinterpret_cast<const float2*>(gBias + h * D + e); a.x += gbv.x; a.y += gbv.y; b2.x += gbv.x; b2.y += gbv.y; }
       float o0, o1, o2, o3;
       if constexpr (ACC16) {
         const float2 f0 = __half22float2(asH2(o[mt][et][0])), f1 = __half22float2(asH2(o[mt][et][1]));
@@ -1522,7 +1525,7 @@ inline int FA2_SW_SMALL = FA2_HEAD_FAST ? -1 : 0;      // (the blocks' order bel
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16>
 void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale,
                     const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0,
-                    size_t outPosStride = 0) {
+                    size_t outPosStride = 0, const float* gBias = nullptr) {
   constexpr int BQ = 16 * MT * WARPS;
   const size_t W = (size_t)heads * D;
   if (!posStride) { rowStride = (size_t)n * 4 * W; posStride = 4 * W; outRowStride = (size_t)n * W; outPosStride = W; }
@@ -1537,7 +1540,7 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
     dim3 grid((n + BQ - 1) / BQ, (unsigned)((r + RR - 1) / RR * heads));
     flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC, A16><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(
       qkvg + at * rowStride, bias, stride, out + at * outRowStride, n, heads, scale, qBias, r,
-      rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_SW_SMALL);
+      rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_SW_SMALL, gBias);
   }
 }
 // 64-key tiles for the dense 32-wide grid attention where an SM holds two of its blocks (an A100, a Hopper part): on

@@ -1040,3 +1040,9 @@ on the small-row kernels and the GEMMs, which were faster there (1BRS without a 
   projection. 5CAJ with its alignment 1,026 -> 1,015 ms (the two together 1,056 -> 1,015, 1.04x). Seed-spread vs the
   pre-ti8r build PASS on 5CAJ (median 0.116 against 0.111, p 0.535) and its dimer (per chain 0.081 both, p 0.557; the dimer 2,870 -> 2,855
   ms, 2,914 before ti8r); af2 gate ok.
+- **...and the MSA attentions' gate bias in the flash kernel's epilogue** (2026-12-15): cuBLASLt's bias epilogue costs the q/k/v/gate
+  GEMM 408 against 357 us at 512 x 261 rows (f16, A100; folding it in as a column of ones, K 264, is 399), and only the gate
+  quarter has a bias - so with no mask and an alignment's rows (msaRowsMany) the GEMM runs bare and flashGrid2R adds the
+  gate's bias before its sigmoid (gBias). Both 8- and 16-bit. 5CAJ with its alignment 1,018 -> 1,012 ms, its dimer 2,843 ->
+  2,831 (0.6%). Seed-spread vs the pre-ti8r build PASS in 8-bit (5CAJ p 0.512, dimer per chain p 0.512) and with --no-fp8
+  (p 0.557); af2 gate ok, single-sequence cases byte-identical. Builds for sm_75/89 (the T4's register-staged flash takes it).

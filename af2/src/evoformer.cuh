@@ -379,17 +379,18 @@ inline const half* zeroBias(int H, int n, int stride) {        // a bias-free at
 // there 545: no bias tile for the wider tile to amortise)
 template <bool NB, class B16>
 inline void msaFlash(const half* qkvg, const half* bias, int stride, B16* o, int n, int heads, size_t rows, float scale,
-                     size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0, size_t outPosStride = 0) {
+                     size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0, size_t outPosStride = 0,
+                     const float* gBias = nullptr) {
   if constexpr (std::is_same_v<B16, half>) {
     if (flashRegStaged()) {   // (a T4: the one-stage register-staged form, its tiles as flash2R1Strided's; MSA16_HALF is true there)
-      flashGrid2RRun<32, 2, NB ? 48 : 32, 2, 2, NB, true, B16>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, rowStride, posStride, outRowStride, outPosStride);
+      flashGrid2RRun<32, 2, NB ? 48 : 32, 2, 2, NB, true, B16>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, rowStride, posStride, outRowStride, outPosStride, gBias);
       return;
     }
   }
   if (!NB && flash2RWideKeysFor(n))
-    flashGrid2RRun<32, 2, 64, 2, 2, NB, false, B16, true>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, rowStride, posStride, outRowStride, outPosStride);
+    flashGrid2RRun<32, 2, 64, 2, 2, NB, false, B16, true>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, rowStride, posStride, outRowStride, outPosStride, gBias);
   else
-    flashGrid2RRun<32, 2, 48, 2, 2, NB, false, B16, true>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, rowStride, posStride, outRowStride, outPosStride);
+    flashGrid2RRun<32, 2, 48, 2, 2, NB, false, B16, true>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, rowStride, posStride, outRowStride, outPosStride, gBias);
 }
 // --fast: from the normalised input xn (f16): one q/k/v/gate GEMM straight into the flash kernel's
 // layout -> flash attention -> the output projection with its bias, added into `residual` (transposed
@@ -500,6 +501,17 @@ inline const half* paddedFeat2dWeight(const float* wf, int C, int H) {
   }
   return it->second;
 }
+// the MSA transition whole on the INT8 tensor cores (transi8.cuh's ti8r): an Ampere card in 8-bit, rows that fill two waves of
+// its blocks. Where it will run, the column attention emits no LayerNorm'd rows for it (ti8r norms them itself)
+// (an alignment's rows, not a single sequence's: 384 rows an SM - two waves of ti8r's blocks. Below it a single sequence and a
+// short alignment keep their kernels and their bytes, where neither form below was faster)
+inline bool msaRowsMany(size_t rows) {
+  static const size_t least = [] { int dev = 0, n = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return (size_t)n * 3 * ti8r::R * 2; }();
+  return rows >= least;
+}
+inline bool ti8rTakes(int C, int I, size_t rows) {
+  return MSA16 && !MSA16_HALF && int8Tensor() && C == 256 && I == 1024 && msaRowsMany(rows) && smHolds(3, ti8r::smem());
+}
 inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
                             const float* msaMask) {
   int L = t.L; size_t pairs = (size_t)L * L, rows = (size_t)rowsN * L;
@@ -529,6 +541,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
       B16* m16 = reinterpret_cast<B16*>(msa);
       AttnW w = attnWeights(R + "/attention", blk, C);
       int Wp = w.H * w.Dp, stride = (L + 7) / 8 * 8;
+      const float* gB = nullptr;     // (the gate's bias, when the flash kernel adds it - below)
       const std::string ln = S + "msa_column_attention/query_norm";
       // the FP8 tensor cores' form (fp8msa.cuh): the LN'd rows e4m3, the q/k/v/gate GEMM e4m3 x e4m3 -> f16, the next LN emitted e4m3
       if constexpr (BF) if (f8m::on()) {
@@ -575,7 +588,9 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
         half* xn = scratch<half>("frow.xn", rows * C);
         layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(R + "/query_norm/scale", blk),
                                                                                   P(R + "/query_norm/offset", blk));
-        ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
+        // (with no mask, the gate's bias added in msaFlash's epilogue: the GEMM without a bias epilogue, 408 -> 357 us on an A100)
+        if (t.msaOnes && w.Dp == w.D && msaRowsMany(rows)) gB = w.qkvgBias + 3 * Wp;
+        ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, gB ? nullptr : w.qkvgBias, false, 0.f);
       }
       if (!t.msaOnes) {
         half* oh = scratch<half>("fatt.o", rows * Wp);
@@ -591,7 +606,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
         return;
       }
       B16* o = scratch<B16>("fatt.o16", rows * Wp);
-      msaFlash<false>(qkvg, bias, stride, o, L, w.H, rowsN, 1.f / sqrtf((float)w.D));
+      msaFlash<false>(qkvg, bias, stride, o, L, w.H, rowsN, 1.f / sqrtf((float)w.D), 0, 0, 0, 0, gB);
       if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM)) {
         // the output projection writes the column attention's LayerNorm'd rows as well (outln.cuh): no LN pass there
         half* xn2 = scratch<half>("fcol.xn", rows * C);
@@ -639,12 +654,6 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
   layerNorm(msa, xn, rows, C, R + "/query_norm", blk);
   float* out = scratch<float>("row.out", rows * C);
   gatedAttention(xn, rowsN, L, C, R + "/attention", blk, H, D, rowOnes ? nullptr : msaMask, bias, out, msa);
-}
-// the MSA transition whole on the INT8 tensor cores (transi8.cuh's ti8r): an Ampere card in 8-bit, rows that fill two waves of
-// its blocks. Where it will run, the column attention emits no LayerNorm'd rows for it (ti8r norms them itself)
-inline bool ti8rTakes(int C, int I, size_t rows) {
-  static const size_t least = [] { int dev = 0, n = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return (size_t)n * 3 * ti8r::R * 2; }();
-  return MSA16 && !MSA16_HALF && int8Tensor() && C == 256 && I == 1024 && rows >= least && smHolds(3, ti8r::smem());
 }
 inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
                                const float* msaMask) {
@@ -735,7 +744,8 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       return;
     }
     half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
-    ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
+    const float* gB = t.msaOnes && w.Dp == w.D && msaRowsMany(rows) ? w.qkvgBias + 3 * Wp : nullptr;     // (the gate's bias in msaFlash's epilogue, as the row attention's)
+    ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, gB ? nullptr : w.qkvgBias, false, 0.f);
     if (!t.msaOnes) {
       float* m = scratch<float>(AF2_TIGHT ? "fcol.mask" : "mask.colMsa", rows);
       if (AF2_TIGHT || blk == 0) swap01(msaMask, m, rowsN, L, 1);
@@ -755,7 +765,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     }
     B16* o = scratch<B16>("fatt.o16", rows * Wp);
     msaFlash<true>(qkvg, nullptr, stride, o, rowsN, w.H, L, 1.f / sqrtf((float)w.D),
-                                                     (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
+                                                     (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp, gB);
     // ...and its output projection writes the MSA transition's LayerNorm'd rows (outln.cuh), where room allows them whole
     if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && !ti8rTakes(C, 4 * C, rows) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
       B16* xt = scratch<B16>(TR_LN, rows * C);
