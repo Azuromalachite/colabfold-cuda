@@ -1254,7 +1254,11 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
   const int I = layer < 0 ? dimP(p + "fc1/weight", 0) : dimP(p + "fc1/weight", 1);
   const int Co = layer < 0 ? dimP(p + "fc3/weight", 0) : dimP(p + "fc3/weight", 1);
   size_t chunk = std::max<size_t>(1, ((size_t)128 << 20) / (4 * (size_t)I * 2));
-  if ((I & 7) != 0 || RN > chunk) {
+  // (the factored form holds its widened atom rows whole - RN x 2I f16 and the gated RN x I - which the 128 MB chunk above
+  // was capping: five samples of 5CAJ (10,560 atom rows) fell to the unfactored form, 896 columns a row where the factored
+  // projects 128. Where the card has room for them it is taken at any row count: A100, 5CAJ, 5 samples x 200 steps,
+  // the sampler 3,350 -> 2,910 ms)
+  if ((I & 7) != 0 || (RN > chunk && !roomFor(RN * (size_t)I * 2 * 3, { "be2.tr.h12", "be2.tr.g" }))) {
     half* sqh = scratch<half>("be2.dn.sqh", RN * C);
     adaLnS2QK<half><<<(unsigned)((RN + 3) / 4), 128, 0, STREAM>>>(a, q, tAtom, gateA, ldgA, atomTok, atomPad,
                                                                   sqh, RN, N, T, alpha, beta, ldc, map);

@@ -166,3 +166,13 @@ the same card (the L4's float32 samples are bit-identical to this A100's):
 pair mask and the incoming direction's transposed gate (t2Row) are handled. The emulation gives a third of the real
 shift; the rest is presumably the input kernel's e4m3 MMAs, not isolated. FP8 is worth 0.5 s of a 47 s job, so it is
 off unless --fp8.
+
+### The factored s_to_q mixer at any row count where the card has room (A100, 2026-12-15)
+
+`s2qMixerHalf` fell to the unfactored mixer (all 896 columns projected per atom row, through the 128 MB-chunked
+`transitionHalf`) whenever the atom rows outgrew that chunk - 9,362 rows at I 1,792, so five samples of 5CAJ (10,560 rows)
+never took the factored form. The factored form holds its widened atom rows whole (RN x 2I f16 + the gated RN x I); it is
+now taken wherever `roomFor` has them. 5CAJ + alignment, 5 samples x 200 steps: sampler 3,350 -> 2,910 ms (1.15x; the
+s_to_q widening was 806 ms of the profile at 252 us a call). Seed-spread, 12 seeds, against the previous build: PASS (median
+0.646 both; ref-vs-new 0.003-0.041 A a seed - the sums' order). bioemu2 gate ok (its cases are under the chunk: unchanged).
+Builds for sm_75/89.
