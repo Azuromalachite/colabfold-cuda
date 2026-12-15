@@ -236,7 +236,8 @@ struct RBLay {
   static constexpr int G_B = (GATED && K8 && Q8) ? (BQ * D) : KV_B;
   static constexpr int QSTR = (GATED || (!K8 && !NO_GATE)) ? (Q_B + G_B) : Q_B;
   static constexpr int QGB = R * QSTR;
-  static constexpr int QSLOTS = ((MIXED && BT == 22) || LONG_BIAS || KEEP_KV || ((RB || TQ == 3) && !K8)) ? 1 : 2;
+  // Five tiles share a single Q plane. Fence all reads before releasing it.
+  static constexpr int QSLOTS = ((MIXED && (BT == 10 || BT == 22)) || LONG_BIAS || KEEP_KV || ((RB || TQ == 3) && !K8)) ? 1 : 2;
   // Paired queries use two K/V rows and two bias planes. A singleton
   // uses four rows but only one plane. Put the bias immediately after
   // the live rows and keep the ones above V for the joined P[V|1] MMA.
@@ -244,17 +245,18 @@ struct RBLay {
   static constexpr int SINGLE_BYTES = NST * 4 * KV_ROW + BT / 2 * BIAS_B;
   static constexpr int MIXED_RING = PAIRED_BYTES > SINGLE_BYTES ? PAIRED_BYTES : SINGLE_BYTES;
   static_assert(!MIXED || NST * 4 * KV_ROW + BT / 2 * BIAS_B <= MIXED_RING);
-  // Nine tiles use two laps of four full slots and a separate tail.
-  // E4M3 banks have five full slots. Half banks have four, followed
-  // by a shared 16-key K/V slot and one or two compact bias planes.
-  static constexpr bool FIXED = MIXED && BT == 18 && LAST == 16;
-  static constexpr bool COMPACT = FIXED && !K8;
-  static constexpr int BANK = NST + (FIXED && K8);
+  // Five and nine tiles make one or two laps of four full slots.
+  // A fifth slot holds the tail. Only nine-tile E4M3 uses a full
+  // slot for it. Half precision also compacts the bias tail.
+  static constexpr bool FIVE = MIXED && BT == 10 && LAST == 16;
+  static constexpr bool FIXED = FIVE || (MIXED && BT == 18 && LAST == 16);
+  static constexpr bool COMPACT = FIVE || (FIXED && !K8);
+  static constexpr int BANK = NST + (FIXED && !COMPACT);
   static constexpr int TAIL_ROW = KV_ROW / 4;
   static constexpr int TAIL_BIAS = BIAS_B / 4;
-  static constexpr int PLANE = 8 * BIAS_B + TAIL_BIAS;
+  static constexpr int PLANE = BT / 2 * BIAS_B - (K8 ? 0 : BIAS_B - TAIL_BIAS);
   static constexpr int COMPACT_BYTES = 4 * (NST * KV_ROW + TAIL_ROW) + PLANE;
-  static_assert(!COMPACT || (NO_GATE && NST == 4 && 2 * (NST * KV_ROW + TAIL_ROW + PLANE) <= COMPACT_BYTES));
+  static_assert(!COMPACT || (NO_GATE != K8 && NST == 4 && 2 * (NST * KV_ROW + TAIL_ROW + PLANE) <= COMPACT_BYTES));
   static constexpr int SLOTS = NST + FIXED;
   static_assert(!FIXED || COMPACT || (NST == 4 && SINGLE_BYTES + 4 * KV_ROW <= PAIRED_BYTES + 2 * KV_ROW));
   static constexpr int O_ONES = COMPACT ? COMPACT_BYTES : FIXED ? PAIRED_BYTES + 2 * KV_ROW : MIXED ? MIXED_RING : NST * STG + (KEEP_KV ? BT * KV_ROW : 0);
@@ -293,8 +295,7 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
   // Wider tails can spill with this layout (notably 540 in half).
   constexpr bool matrixQ = MIXED && SHORT_K && TAIL_K == 16 && BT <= 18;
   // The five-tile half path returns K/V slots with named barriers.
-  // Reserve 0 for CTA setup and 1 for bias masking. Each tile has
-  // a fixed ID even as its shared slot rotates between work items.
+  // Reserve 0 for CTA setup and 1 for bias masking. Tile t uses 2 + t.
   constexpr bool named = matrixQ && !K8 && BT == 10;
   static_assert(!named || (R == 4 && NST == 4 && L::PIPE));
   auto releaseTile = [](int t) {
@@ -306,7 +307,9 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::O_BARS);
   constexpr bool fixed = L::FIXED, compact = L::COMPACT;
-  static_assert(!compact || (matrixQ && NO_GATE && !GATED && !Q8));
+  constexpr bool five = L::FIVE, compactBias = compact && !K8;
+  constexpr int lastTile = BT / 2 - 1;
+  static_assert(!compact || (matrixQ && NO_GATE != K8 && !GATED && Q8 == K8));
   uint64_t* empty = full + L::SLOTS;
   uint64_t* qFull = empty + L::SLOTS;
   uint64_t* qEmpty = qFull + QSLOTS;
@@ -314,7 +317,7 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
   uint64_t* bEmpty = bBar + 1;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, n = p.n;
   const int QT = ((n + BQ - 1) / BQ + TQ - 1) / TQ, RG = (p.rows + RR - 1) / RR;
-  const int tiles = (n + BK - 1) / BK, Wd = p.heads * D;
+  const int tiles = named ? 5 : (n + BK - 1) / BK, Wd = p.heads * D;
   if (tid == 0) {
     for (int s = 0; s < L::SLOTS; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * R); }
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 4 * R); }
@@ -502,7 +505,7 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
         if ((!named || !lane) && itemAt(0, qt, row0, h, cmb)) {
           barExpect(bBar, queryTiles * plane);
           for (int tq = 0; tq < queryTiles; ++tq)
-            for (int t = 0; t < tiles; ++t) tma3(su(smem) + biasOffset + tq * plane + t * BIAS_B, compact && t == 8 ? &p.mq8 : &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
+            for (int t = 0; t < tiles; ++t) tma3(su(smem) + biasOffset + tq * plane + t * BIAS_B, compactBias && t == lastTile ? &p.mq8 : &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
         }
       }
       issueQG(0);
@@ -519,21 +522,19 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
           }
         }
         if constexpr (QSLOTS == 2) issueQG(k + 1);
-#pragma unroll (named ? 1 : 0)
+#pragma unroll (named ? 5 : 1)
         for (int t = 0; t < tiles; ++t, ++u) {
-          const int s = fixed ? (t == 8 ? 4 : t % 4) : u % NST;
-          // Full slots turn twice per item, so their phase repeats.
-          // The tail turns once and follows the parity of k.
-          if (fixed ? (k || (t >= 4 && t < 8)) : u >= NST) {
+          const int s = five ? t : fixed ? (t == 8 ? 4 : t % 4) : u % NST;
+          // At five tiles every slot follows k. At nine tiles only
+          // the tail does, since the four full slots turn twice.
+          if (five ? k != 0 : fixed ? (k || (t >= 4 && t < 8)) : u >= NST) {
             if constexpr (named) {
-              // The slot last belonged to tile (t - NST) mod 5.
-              const int prior = t < NST ? t + 5 - NST : t - NST;
-              asm volatile("barrier.sync %0, 544;" :: "r"(2 + prior) : "memory");
-            } else barWait(empty + s, (fixed ? (t == 8 ? k - 1 : (t < 4)) : (u / NST) - 1) & 1);
+              asm volatile("barrier.sync %0, 544;" :: "r"(2 + t) : "memory");
+            } else barWait(empty + s, (five ? k - 1 : fixed ? (t == 8 ? k - 1 : (t < 4)) : (u / NST) - 1) & 1);
           }
           if (named && lane) continue;
           const uint32_t st = su(smem) + s * (fixed ? 2 * KV_ROW : stageBytes);
-          barExpect(full + s, compact && t == 8 ? rowCount * L::TAIL_ROW : stageBytes + (KEEP_KV && !k ? KV_ROW : 0));
+          barExpect(full + s, compact && t == lastTile ? rowCount * L::TAIL_ROW : stageBytes + (KEEP_KV && !k ? KV_ROW : 0));
           if constexpr (KEEP_KV) {
             if (!k) {
               const uint32_t kv = su(smem) + NST * STG + t * KV_ROW;
@@ -550,18 +551,26 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
 #pragma unroll
           for (int r = 0; r < (KEEP_KV ? 0 : RR); ++r) {
             if (r >= rowCount) continue;
-            if constexpr (MIXED && !K8 && TAIL_K == 16 && (BT == 14 || BT == 18)) {
-              // One head's K and V are adjacent 4 KiB panels in shared
+            if constexpr (matrixQ && !K8) {
+              // One head's K and V are adjacent panels in shared
               // memory. The third map axis steps by Wd halves in QKVG.
               const int row = compact && r >= 2 ? r - 2 + 2 * NST : r;
-              const bool tail = compact && t == 8;
+              const bool tail = compact && t == lastTile;
               const uint32_t dst = tail ? su(smem) + tailOffset + r * L::TAIL_ROW : st + row * KV_ROW;
               asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
                            "[%0], [%1, {%3, %4, %5, %6}], [%2];"
                            :: "r"(dst), "l"(tail ? &p.mg : &p.mk8), "r"(su(full + s)),
                               "r"(h * D), "r"(t * BK), "r"(1), "r"(row0 + r) : "memory");
             } else {
-              const int row = fixed && r >= 2 ? r - 2 + 2 * L::SLOTS : r;
+              if constexpr (five && K8) {
+                if (t == lastTile) {
+                  const uint32_t dst = su(smem) + tailOffset + r * L::TAIL_ROW;
+                  tma3(dst, &p.mg, full + s, 2 * Wd + h * D, t * BK, row0 + r);
+                  tma3(dst + K_B / 4, &p.mq8, full + s, 2 * Wd + h * D, t * BK, row0 + r);
+                  continue;
+                }
+              }
+              const int row = fixed && r >= 2 ? r - 2 + 2 * L::BANK : r;
               if constexpr (K8) tma3(st + KVO + row * KV_ROW, &p.mk8, full + s, 2 * Wd + h * D, t * BK, row0 + r);
               else tma3(st + KVO + row * KV_ROW, &p.mq, full + s, Wd + h * D, t * BK, row0 + r);
               tma3(st + KVO + row * KV_ROW + K_B, &p.mq, full + s, 2 * Wd + h * D, t * BK, row0 + r);
@@ -615,8 +624,8 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
 #pragma unroll
       for (int j = 0; j < span; j += 16) {
         const int c = TAIL_K - span + j + (tid & 15);
-        constexpr int halfTile = (compact ? L::TAIL_BIAS : BIAS_B) / 2;
-        const int off = biasOffset + (tiles - 1) * BIAS_B + (compact ?
+        constexpr int halfTile = (compactBias ? L::TAIL_BIAS : BIAS_B) / 2;
+        const int off = biasOffset + (tiles - 1) * BIAS_B + (compactBias ?
             r * 32 + ((c * 2) ^ (((r >> 2) & 1) << 4)) : r * 128 + ((c * 2) ^ ((r & 7) << 4)));
         if (c >= valid) {
           // Rows r and r+32 have identical 128-byte swizzle phases.
@@ -764,14 +773,14 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
       static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
       static_assert(TAIL_K == 16 || D == 32);
       constexpr bool overlap = L::PIPE && !shortQuery && SHORT_K;
-      // Two half maxima per register, as in tok90. On nine-tile
+      // Two half maxima per register, as in tok90. On fixed-slot
       // grids, vote on the score pairs before merging the two rows.
       constexpr bool pairMax = fixed;
       static_assert(!pairMax || packedMax);
       __half2 peaks = __float2half2_rn(-INFINITY), limit{};
       auto attend = [&](int t, auto width) {
         constexpr int N = decltype(width)::value;
-        const int s = fixed ? (t == 8 ? 4 : t % 4) : u % NST;
+        const int s = five ? t : fixed ? (t == 8 ? 4 : t % 4) : u % NST;
         if constexpr (!lateWait) barWait(full + s, (u / NST) & 1);
         const uint32_t st = su(smem) + s * (fixed ? 2 * KV_ROW : stageBytes);
         const uint32_t bt = RB ? su(smem) + (uint32_t)(biasOffset + wq * plane + t * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
@@ -780,7 +789,7 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
 #pragma unroll
           for (int nb = 0; nb < N / 8; nb += 2) {
             uint32_t r4[4];
-            if constexpr (compact && N == 16) ldsm4x(r4, bt + brow * 32 + ((bkb ^ ((brow >> 2) & 1)) << 4));
+            if constexpr (compactBias && N == 16) ldsm4x(r4, bt + brow * 32 + ((bkb ^ ((brow >> 2) & 1)) << 4));
             else ldsm4x(r4, bt + brow * 128 + (((nb + bkb) ^ (brow & 7)) << 4));
             S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
           }
@@ -803,7 +812,7 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
         const uint32_t vS = kS + (tail ? K_B / 4 : K_B);
         // A resident plane has already passed bBar. Its matrix loads
         // and padding mask are independent of this stage's K and V.
-        if constexpr (lateWait) barWait(full + s, (fixed ? (t == 8 ? k : t / 4) : u / NST) & 1);
+        if constexpr (lateWait) barWait(full + s, (five ? k : fixed ? (t == 8 ? k : t / 4) : u / NST) & 1);
         // Load the next bias while PV still owns the preceding
         // stage. Drain it before issuing QK and before rescaling O.
         if constexpr (overlap) {
@@ -1315,7 +1324,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         const bool mixed = rb && sms == 114 && heads == 4 && r == (size_t)n &&
                            (qt1 == 5 || qt1 == 7 || qt1 == 9);
         if (mixed && p.noGate && !GATE_OUT.k8) {
-          if ((qt1 == 7 || qt1 == 9) && (n - 1) % BK < 16) {
+          if ((n - 1) % BK < 16) {
             // Reuse the otherwise idle K8 map slot on this half-only path.
             // Splitting the channel dimension exposes the projection index
             // without changing the interleaved layout or the 64-byte swizzle.
@@ -1330,7 +1339,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
             };
             kvMap(p.mk8, BK);
-            if (qt1 == 9) {
+            if (qt1 != 7) {
               // Matrix Q reads mq and the gate is external. Reuse mg for the final 16 K/V rows.
               kvMap(p.mg, 16);
               p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias,
@@ -1380,6 +1389,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               continue;
             }
             if (mixed) {
+              if (qt1 == 5 && (n - 1) % BK < 16) {
+                // Matrix Q reads mk8. The unused gate and Q maps cover the final K and V.
+                p.mg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+                p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
+              }
               oddQueries<true>(p, qt1);
               continue;
             }

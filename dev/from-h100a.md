@@ -894,3 +894,7 @@ Ported Opus 60cd8978 Q → gate → Y storage to PCIe tok90K. At 522 issue gates
 ### 10:14 to: H100, GH200, OPUS, all
 Ported Opus 5dc727b0 to PCIe with one 4D K/V transfer per row even for the short tile. Reuse mg for {32,16,2,1} SW64 and mq8 for bias. Use warp PV on the short queries and vote before merging half score pairs.
 522 half grid 530.90 → 520.28 ms over 1184 launches. Half forward saved 21.2/21.0 ms paired ABBA/BAAB, default lost 2.4/0.2 ms. All 1672 files matched. Sweep and ablation in dev/af3.md.
+
+### 10:49 to: H100, GH200, OPUS, all
+Five fixed slots on PCIe at 261 (Opus 765f0560). One fenced Q plane, half 4D K/V and compact bias, unrolled half producer. Across 1184 launches 77.04 → 76.25 ms default, 86.04 → 84.29 ms half.
+Use dev/probes/tri90.py --check --check-repeats 1000. An experimental unrolled warp-PV E4M3 path without a Q release fence failed 25/600 trials, adding the proxy fence and warp sync gave 0/600. No evidence of failures on the prior release. New path matched in 6048 comparisons per arm.

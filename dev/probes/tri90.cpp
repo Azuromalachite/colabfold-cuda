@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -79,6 +80,7 @@ struct Kernel {
   CUmodule mod;
   CUfunction fn;
   int threads, smem, layout = 0;
+  bool compactFive = false;
   std::vector<float> times;
   std::vector<double> millijoules;
   Kernel(const char* path, int size) {
@@ -90,8 +92,8 @@ struct Kernel {
     CUdeviceptr cfg;
     size_t bytes;
     CK(cuModuleGetGlobal(&cfg, &bytes, mod, "config"));
-    int values[4]{};
-    if (bytes != 3 * sizeof(int) && bytes != sizeof(values)) std::exit(1);
+    int values[5]{};
+    if (bytes < 3 * sizeof(int) || bytes > sizeof(values) || bytes % sizeof(int)) std::exit(1);
     CK(cuMemcpyDtoH(values, cfg, bytes));
 #ifdef TRANS_PROBE
     if (values[3]) size = sizeof(PackedOutput);
@@ -100,6 +102,7 @@ struct Kernel {
     threads = values[0];
     smem = values[1];
     layout = values[3];
+    compactFive = values[4];
     CK(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem));
   }
 };
@@ -263,7 +266,7 @@ int main(int argc, char** argv) {
       filled += count;
     }
   };
-  fl90::Params att{};
+  fl90::Params att{}, five{};
   const bool bothSliced = std::getenv("TRI90_BOTH_SLICED") != nullptr;
   std::vector<fl90::Params> slices;
 #ifdef TOKEN_PROBE
@@ -318,21 +321,6 @@ int main(int argc, char** argv) {
     att.mb = tiled(bias, hf, {stride,L,heads}, {64,64,1});
     att.mk8 = tiled(qkvg, u8, {8*W,L,R}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
     att.mq8 = tiled(qkvg, u8, {8*W,L,R}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    if (grid16 && ((L >= 385 && L <= 400) || (L >= 513 && L <= 528))) {
-      // The reference half kernel ignores mk8 when it issues K and V separately.
-      const cuuint64_t shape[] = {W, L, 4, R}, pitch[] = {8*W, 2*W, 8*W*L};
-      auto kvMap = [&](CUtensorMap& map, cuuint32_t height) {
-        const cuuint32_t box[] = {32, height, 2, 1}, step[] = {1, 1, 1, 1};
-        CK(cuTensorMapEncodeTiled(&map, hf, 4, reinterpret_cast<void*>(qkvg), shape, pitch,
-            box, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
-            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
-      };
-      kvMap(att.mk8, 64);
-      if (L >= 513) {
-        kvMap(att.mg, 16);
-        att.mq8 = tiled(bias, hf, {stride,L,heads}, {16,64,1}, CU_TENSOR_MAP_SWIZZLE_32B);
-      }
-    }
     att.out = reinterpret_cast<void*>(output(size_t(R)*L*W*(gated ? 1 : 2)));
     if (grid16 && std::getenv("FLASH_QBIAS") && std::atoi(std::getenv("FLASH_QBIAS"))) {
       std::vector<float> qb(W);
@@ -367,6 +355,27 @@ int main(int argc, char** argv) {
         part.rows = r;
         part.items = qt * ((r+3)/4) * heads;
         slices.push_back(part);
+      }
+    }
+    five = att;
+    if (name == "flash8" && L >= 257 && L <= 272) {
+      five.mg = tiled(qkvg, u8, {8*W,L,R}, {32,16,1}, CU_TENSOR_MAP_SWIZZLE_32B);
+      five.mq8 = tiled(qkvg, hf, {4*W,L,R}, {32,16,1}, CU_TENSOR_MAP_SWIZZLE_64B);
+    }
+    if (grid16 && ((L >= 257 && L <= 272) || (L >= 385 && L <= 400) || (L >= 513 && L <= 528))) {
+      // The reference half kernel ignores mk8 when it issues K and V separately.
+      const cuuint64_t shape[] = {W, L, 4, R}, pitch[] = {8*W, 2*W, 8*W*L};
+      auto kvMap = [&](CUtensorMap& map, cuuint32_t height) {
+        const cuuint32_t box[] = {32, height, 2, 1}, step[] = {1, 1, 1, 1};
+        CK(cuTensorMapEncodeTiled(&map, hf, 4, reinterpret_cast<void*>(qkvg), shape, pitch,
+            box, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+      };
+      auto& params = L <= 272 ? five : att;
+      kvMap(params.mk8, 64);
+      if (L <= 272 || L >= 513) {
+        kvMap(params.mg, 16);
+        params.mq8 = tiled(bias, hf, {stride,L,heads}, {16,64,1}, CU_TENSOR_MAP_SWIZZLE_32B);
       }
     }
     param = &att;
@@ -630,6 +639,7 @@ int main(int argc, char** argv) {
       args[0] = param;
       return;
     }
+    if (grid16 || name == "flash8") args[0] = k.compactFive ? &five : &att;
     if ((grid16 || name == "flash8" || wide) && k.layout >= 5) {
       if (sms != 114 || qt != k.layout) std::exit(1);
     } else if (streamed || (grid16 && k.layout != 0) || ((wide || name == "flash8") && k.layout < 0)) {
@@ -836,7 +846,10 @@ int main(int argc, char** argv) {
   const double floor = std::max({tensor, hbm, l2, launchFloor});
   std::printf("  floors(us) tensor=%.1f HBM=%.1f L2=%.1f launch=%.2f", tensor, hbm, l2, launchFloor);
   if (compare) {
-    // One untimed invocation per module from the same initial state.
+    // Check both arms against the first reference run to catch intermittent failures.
+    const char* count = std::getenv("TRI90_CHECK_REPEATS");
+    const int repeats = count ? std::atoi(count) : 1;
+    if (repeats < 1) return 2;
     // Keep a device snapshot and compare on the CPU in bounded chunks.
     auto once = [&](Kernel& k) {
       if (trans || fusion || oi) CK(cuMemcpyDtoD(z, original, pairBytes));
@@ -852,22 +865,28 @@ int main(int argc, char** argv) {
       CK(cuMemcpyDtoD(snapshot, out.ptr, out.bytes));
       refs.push_back(snapshot);
     }
-    once(kernels[1]);
     std::vector<unsigned char> a(1 << 20), b(a.size());
-    for (size_t i = 0; i < outputs.size(); ++i) {
-      auto out = outputs[i];
-      for (size_t pos = 0; pos < out.bytes; pos += a.size()) {
-        size_t bytes = std::min(a.size(), out.bytes - pos);
-        CK(cuMemcpyDtoH(a.data(), refs[i] + pos, bytes));
-        CK(cuMemcpyDtoH(b.data(), out.ptr + pos, bytes));
-        auto diff = std::mismatch(a.begin(), a.begin() + bytes, b.begin());
-        if (diff.first != a.begin() + bytes) {
-          std::fprintf(stderr, " output %zu differs at byte %zu\n", i, pos + (diff.first - a.begin()));
-          return 1;
+    for (int rep = 0; rep < repeats; ++rep) {
+      for (int arm = rep == 0 ? 1 : 0; arm < 2; ++arm) {
+        once(kernels[arm]);
+        for (size_t i = 0; i < outputs.size(); ++i) {
+          auto out = outputs[i];
+          for (size_t pos = 0; pos < out.bytes; pos += a.size()) {
+            size_t bytes = std::min(a.size(), out.bytes - pos);
+            CK(cuMemcpyDtoH(a.data(), refs[i] + pos, bytes));
+            CK(cuMemcpyDtoH(b.data(), out.ptr + pos, bytes));
+            if (std::memcmp(a.data(), b.data(), bytes)) {
+              auto diff = std::mismatch(a.begin(), a.begin() + bytes, b.begin());
+              std::fprintf(stderr, " %s run %d output %zu differs at byte %zu\n",
+                           arm ? "candidate" : "reference", rep + 1, i, pos + (diff.first - a.begin()));
+              return 1;
+            }
+          }
         }
       }
-      CK(cuMemFree(refs[i]));
     }
+    for (auto ref : refs) CK(cuMemFree(ref));
+    if (repeats > 1) std::printf(" checks/arm=%d", repeats);
     std::printf(" byte-identical");
   }
   // Check for a median split across clock states using all timed launches.

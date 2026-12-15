@@ -256,7 +256,9 @@ def sources(root, target, short_grid=False, shape=None):
             return body, abi
         body += f'using Layout = RBLay<{layout}>;\n'
         body += f'template __global__ void {kernel}(const __grid_constant__ {param});\n'
-        body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, {smem}, sizeof({param}), {query_count}}};\n}}\n'
+        # Older revisions and non-mixed grids still use mg and mq8 for full tiles.
+        tail_config = ', Layout::FIVE' if 'static constexpr bool FIVE =' in hopper else ''
+        body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, {smem}, sizeof({param}), {query_count}{tail_config}}};\n}}\n'
         return body, abi
     if target == 'input':
         body += section(tri, bf, fp8)
@@ -335,6 +337,8 @@ def main():
     parser.add_argument('--h100a', action='store_true',
                         help='match 114-SM out-in8 or fusion8 dispatch and FP8 plane pitch')
     parser.add_argument('--build-only', action='store_true')
+    parser.add_argument('--check-repeats', type=int, default=1,
+                        help='untimed runs per arm for --check, each compared with the first reference output')
     parser.add_argument('--check', action='store_true', help='compare synthetic output bytes after timing')
     args = parser.parse_args()
     if args.linear_ln and (args.kernel != 'transition-gated' or any(not 1 <= n % 64 <= 32 for n in args.lengths)):
@@ -357,6 +361,8 @@ def main():
     if args.short_grid and (not args.kernel.startswith('flash8') or
                             any(n > 512 or (n + 63) // 64 % 2 == 0 for n in args.lengths)):
         parser.error('--short-grid needs flash8 or flash8-gated with odd tile counts up to 512 tokens')
+    if not 1 <= args.check_repeats <= 2**31 - 1 or (args.check_repeats != 1 and not args.check):
+        parser.error('--check-repeats requires --check and a positive 32-bit count')
     if args.check and (not args.against or args.build_only):
         parser.error('--check requires --against and an actual run')
     minimum = 64 if args.kernel == "grid-out" else 193
@@ -519,6 +525,8 @@ def compare(parser, args, lengths, shape=None):
             env['TRI90_BOTH_SLICED'] = '1'
         if args.short_batches:
             env = dict(env or os.environ, TRI90_SHORT_BATCHES='1')
+        if args.check:
+            env = dict(env or os.environ, TRI90_CHECK_REPEATS=str(args.check_repeats))
         subprocess.run([exe, args.kernel, str(length), *modules, *(['--check'] if args.check else [])],
                        check=True, env=env)
 

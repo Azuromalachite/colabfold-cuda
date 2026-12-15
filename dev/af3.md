@@ -12623,3 +12623,88 @@ files matched byte for byte. All five --no-fp8 traces resolved every
 kernel and found zero narrow instructions. Default traces found narrow
 instructions at every length. AF3, EF2 and AF2 gates passed with local
 CCD records for the AF3 bond check.
+
+### Five fixed attention slots on 114 SMs, 257–272 tokens
+
+Extend the nine-tile layout (ebe663a8 and 615b126f) to five tiles,
+following Opus 765f0560. Each item takes one lap of four full slots
+plus a dedicated 16-key K/V slot. All five barriers have the same
+phase. The half path unrolls the producer, transfers K and V in one
+4D TMA per row and compacts the bias plane too. E4M3 uses the idle
+gate and query maps for the short K and V and keeps full bias tiles.
+Both use one query plane. All readers fence before their warp signals
+that the producer can replace Q. The score vote on pairs before
+merging the two rows now applies to both fixed schedules.
+
+At 261, dev/probes/tri90.py flash8 --short-grid or flash16 with
+--against HEAD --lengths 261 272 --check before commit, FLASH_QBIAS=1,
+FLASH_VARY=1 and TRI90_SOAK_MS=450, gave 61.77 → 61.09 µs default
+and 70.98 → 69.57 µs half. HBM estimates are 27.0 and 35.9 µs
+(2.27× and 1.94× left relative to those floors). The tensor estimates
+are 14.0 and 17.7 µs. Both variants have zero spills.
+
+* The first compact version gave 1.010× default and 1.009× half.
+  Grouping the five slot releases behind two named barriers saved
+  arrivals but delayed refill. Splits after two, three or four tiles
+  gave 1.007/0.990/0.895× default and 1.012/1.001/0.943× half.
+  With the paired vote the two-tile split reached 1.008/1.015×.
+* Warp PV for the short query group gave 0.925/0.934×. The unrolled
+  producer with one query plane gave 1.008/1.022×. Keep the loop
+  in E4M3. Half uses one named barrier per tile for release, E4M3
+  one mbarrier per tile. The two-tile split with producer unrolling
+  gave 1.001/1.017×.
+* An experimental E4M3 variant with warp PV, full unrolling and
+  two Q planes without a proxy fence before release failed 25 of
+  600 repetitions at 261. The reference had zero failures. Adding
+  the fence and warp sync alone gave zero failures in 600. This
+  isolates a scheduling hazard in that experiment, without proving
+  the exact instruction responsible. Discard the variant.
+
+Use --check --check-repeats 1000 to alternate both arms after
+timing and compare every output to the first reference snapshot.
+This caught the discarded variant on candidate run four. Each
+module now indicates whether it needs the five-tile tensor maps.
+The old and new maps can coexist in one benchmark process.
+
+Final checks at 261 matched on 1,000 invocations per arm for
+each combination of precision and bias (ordinary or FLASH_STRESS=1).
+The 257–272 sweep added 32 per arm per length and combination.
+All 6,048 comparisons per arm and 29 additional grid cases passed.
+Mean ratios across the sweep were 1.010/0.999× for E4M3 and
+1.020/1.032× for half, ordinary/rising bias respectively.
+
+Only the two intended kernel text sections changed among 1,316.
+Both old and new probes matched the respective release machine
+code. With six warm profiled calls per arm at 261, 1,184 launches
+took 77.035 → 76.250 ms default and 86.035 → 84.285 ms half.
+
+To resolve small gains at 261, supplement the primary measurements
+below with four BAAB, ten ABBA and ten BAAB blocks. In the full
+30 blocks per mode (60 warm pairs including the original six ABBA
+blocks), compare the mean of each arm within each block. Median
+forward savings were 1.525 ms default (23 of 30 blocks faster) and
+2.950 ms half (28 of 30 faster). The initial default run by itself
+lost 0.8 ms by marginal medians. Diffusion also varied despite
+unchanged code. Only the profiled kernel delta is directly attributable
+to the new schedule.
+
+Warm forward medians in ms, one complex with MSA per call, seed 0,
+--recycles=10 --samples=5 (11 passes and 200 diffusion steps).
+ABBA after warmup, 12/8/8/4/4 calls per arm in row order.
+Both ratios use the same cached 28175e1d default baseline.
+
+| Tokens | Baseline | Default old → new | Half old → new | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 830.1 → 830.9 | 977.95 → 975.5 | 1.6504 | 1.4057 |
+| 390 | 2588.4 | 1599.15 → 1600.8 | 1820.4 → 1825.3 | 1.6169 | 1.4181 |
+| 522 | 4217.0 | 2512.0 → 2510.6 | 2834.5 → 2832.55 | 1.6797 | 1.4888 |
+| 783 | 9491.3 | 5663.3 → 5658.05 | 6535.0 → 6537.5 | 1.6775 | 1.4518 |
+| 1305 | 28802.1 | 18149.85 → 18164.9 | 19570.7 → 19571.45 | 1.5856 | 1.4716 |
+
+Geometric means over 261/522/783/1305 were 1.6478× default and
+1.4542× half. Including 390 gives 1.6416× and 1.4469×. Neither
+changed kernel ran above 272 in the traces. All 1,672 candidate
+output files matched byte for byte. All five --no-fp8 traces
+resolved every kernel with zero narrow instructions. Default traces
+found narrow instructions at every length. AF3, EF2 and AF2 gates
+passed using local CCD records for the AF3 bond check.
