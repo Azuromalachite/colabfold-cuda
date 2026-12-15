@@ -1,0 +1,83 @@
+diff --git a/af3/src/flash90.cuh b/af3/src/flash90.cuh
+index ca5bab0b..e8298cd8 100644
+--- a/af3/src/flash90.cuh
++++ b/af3/src/flash90.cuh
+@@ -236,7 +236,12 @@ struct RBLay {
+   static constexpr int G_B = (GATED && K8 && Q8) ? (BQ * D) : KV_B;
+   static constexpr int QSTR = (GATED || (!K8 && !NO_GATE)) ? (Q_B + G_B) : Q_B;
+   static constexpr int QGB = R * QSTR;
+-  static constexpr int QSLOTS = ((MIXED && BT == 22) || LONG_BIAS || KEEP_KV || ((RB || TQ == 3) && !K8)) ? 1 : 2;
++  // Five tiles leave space to evaluate part of each softmax via a
++  // shared table of the same device exponentials. Half uses only
++  // nonpositive arguments from tile zero. E4M3 also covers later tiles.
++  static constexpr bool TABLE = MIXED && BT == 10 && LAST == 16;
++  static constexpr int ENTRIES = TABLE ? (K8 ? 0x9800 : 0x5000) : 0;
++  static constexpr int QSLOTS = ((TABLE && K8) || (MIXED && BT == 22) || LONG_BIAS || KEEP_KV || ((RB || TQ == 3) && !K8)) ? 1 : 2;
+   // Paired queries use two K/V rows and two bias planes. A singleton
+   // uses four rows but only one plane. Put the bias immediately after
+   // the live rows and keep the ones above V for the joined P[V|1] MMA.
+@@ -258,7 +263,8 @@ struct RBLay {
+   static constexpr int O_BIASR = O_YS + Y_BYTES;
+   static constexpr int BIASR_T = TQ * BT;
+   static constexpr int O_BARS = RB && !MIXED ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
+-  static constexpr int BYTES = O_BARS + (2 * SLOTS + 2 * QSLOTS + 2) * 8;
++  static constexpr int O_TABLE = O_BARS + (2 * SLOTS + 2 * QSLOTS + 2) * 8;
++  static constexpr int BYTES = O_TABLE + ENTRIES * 2;
+   // Four stages absorb a delayed K/V release. In half precision
+   // only the short 16-key tail consistently benefits.
+   static constexpr bool PIPE = MIXED && NST == 4 && LAST < BK && (K8 || LAST == 16);
+@@ -614,8 +620,19 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB)
+     };
+     // Hoist the initial wait out of the item loop on short-key
+     // E4M3 grids and nine-tile half grids. All 112 mixed blocks
+-    // have work. Smaller half grids ran better with the first-item wait.
+-    constexpr bool earlyMask = MIXED && SHORT_K && (K8 || BT == 18);
++    // have work. Seven-tile half grids use the first-item wait.
++    constexpr bool earlyMask = MIXED && SHORT_K && (K8 || BT == 18 || L::TABLE);
++    uint16_t* table = reinterpret_cast<uint16_t*>(smem + L::O_TABLE);
++    constexpr unsigned neg = K8 ? 0x4900 : 0;
++    if constexpr (L::TABLE) {
++      // Overlap initialization with the producer's bias transfers.
++      // maskBias synchronizes all 512 readers before the first lookup.
++      static_assert(R == 4 && earlyMask);
++      for (unsigned j = tid * 2; j < L::ENTRIES; j += 2 * 512) {
++        const unsigned v = j >= neg ? j + 0x8000 - neg : j;
++        reinterpret_cast<uint32_t*>(table)[j / 2] = ex2h2(v | ((v + 1) << 16));
++      }
++    }
+     if constexpr (earlyMask) {
+       barWait(bBar, 0);
+       maskBias();
+@@ -921,10 +938,29 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB)
+             mmaOL64(l, o, prob, vd);
+           }
+         } else {
++          if constexpr (L::TABLE && N == BK) {
++            // The first tile always subtracts its maximum. Later tiles
++            // can exceed the reference by at most 8 (half bits 0x4800).
++            // At and below -26 the half exponential rounds to zero.
++            auto lookup = [&](unsigned x) -> unsigned {
++              return table[x <= 0x4800 ? x : min(x - (0x8000 - neg), unsigned(L::ENTRIES - 1))];
++            };
++#pragma unroll
++            for (int j = 0; j < N / 4; ++j) {
++              uint32_t x = asU32(__hsub2(asH2(S[j]), (j & 1) ? hn1 : hn0));
++              if (!t && j < (K8 ? 2 : 4)) {
++                x = asU32(__hmax2(asH2(x), __float2half2_rn(-26.f)));
++                S[j] = table[neg + (x & 0x7fff)] | (uint32_t(table[neg + ((x >> 16) & 0x7fff)]) << 16);
++              } else if (K8 && t && j < 2) {
++                S[j] = lookup(x & 65535) | (lookup(x >> 16) << 16);
++              } else S[j] = ex2h2(x);
++            }
++          } else {
+ #pragma unroll
+-          for (int nb = 0; nb < N / 8; ++nb) {
+-            S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
+-            S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
++            for (int nb = 0; nb < N / 8; ++nb) {
++              S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
++              S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
++            }
+           }
+           if constexpr (shortQuery) {
+             warpPV16<N>(o, l, S, vS, lane);

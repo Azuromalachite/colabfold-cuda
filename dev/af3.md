@@ -12360,3 +12360,99 @@ Including 390 gives 1.6429× and 1.4435×. All 1,672 candidate output
 comparisons matched the archived PDB, JSON and CSV bytes. All five
 no-FP8 traces resolved every launch with zero narrow instructions.
 AF3, EF2 and AF2 gates passed with local CCD records for bond checks.
+
+### Five-tile attention with shared half exponentials, H100 PCIe
+
+The 261-token flash8 probe takes about 62 µs vs 27.0 µs estimated
+HBM, 14.0 µs tensor and 10.9 µs L2. Each packed half exponential
+emits two MUFU.EX2.F16 instructions. Test a different source for a
+subset of those identical values. Use the same device instruction
+to build a table while TMA brings in the resident bias. Preserve
+the maximum, rescaling decision, subtraction, key order and PV math.
+
+* A full 65,536-entry device table in global memory on the nine-tile
+  grid gave 0.922× at 522 for one or two of the 16 pairs, 0.762× for
+  four. Read-only loads gave 0.921×. The two-pair version took
+  379.36 µs, 3.52× the 107.8 µs HBM floor.
+* Five tiles leave more shared memory. Building 76 KiB before the
+  initial CTA barrier gave 0.992× at 261 with one query slot.
+  Compressing to 72.5 KiB with two query slots gave 0.974×.
+  A packed half clamp gave 0.987×. Copying that table in one
+  asynchronous bulk transfer from a precomputed global table gave
+  0.976×. A control that loaded the table but used no lookups gave
+  0.959×. No spills.
+* Do not merge the small positive and negative argument ranges.
+  Device ex2 on half bits 0x8600 returns 0x3bff, while 0x0600
+  returns 0x3c00. The first compression attempt failed on 1,535
+  bit patterns. Keeping both signs near zero and compressing only
+  small positive inputs fixed the bytes but cost extra indexing.
+* Move initialization after the producer split. The 512 consumers
+  build the table during bias TMA and share the existing masking
+  barrier. Two pairs on full tiles gave 1.022× at 261 and 1.025× at
+  272. One pair gave 1.005× and three gave 1.012× at 261.
+  At 390 a first-tile-only table gave 1.000× for two and 0.990×
+  for four. Do not extend the schedule to seven tiles.
+
+On tile zero subtracting the row maximum gives a nonpositive argument.
+Use half absolute bits after clamping at -26. At and below that value
+the device half exponential is zero. On later tiles the speculative
+threshold bounds positive arguments at +8 (0x4800). Keep two pairs
+per full tile in default with a 76 KiB table and a single Q slot.
+In half, keep four pairs on the first tile only with a 40 KiB table.
+A separate GPU test compared every half encoding from negative infinity
+to +8, including both zeros. The later mapping matched 50,178/50,178
+and both first-tile mappings matched 31,746/31,746 through zero.
+
+Probe against ebe663a8 with FLASH_VARY=1, FLASH_QBIAS=1,
+TRI90_SOAK_MS=650, flash8 --short-grid or flash16 and --check.
+Across all 16 lengths from 257 to 272 in both modes with ordinary
+and rising bias, 64/64 outputs matched bytewise.
+
+| Probe | Bias | 261 old → new µs | New / floor | Mean speedup 257–272 |
+|---|---|---:|---:|---:|
+| Default | Ordinary | 62.85 → 61.34 | 2.28× | 1.023× |
+| Default | Rising | 68.30 → 68.86 | 2.55× | 0.986× |
+| Half | Ordinary | 72.13 → 70.97 | 1.98× | 1.017× |
+| Half | Rising | 75.79 → 75.66 | 2.11× | 1.001× |
+
+**Full-model decision.** Keep the original exponential path. Only the
+intended attention kernel changed among the executed sections at 261
+in each mode. The production instruction bytes matched the isolated
+kernels in both builds. With 12 warm profiles per arm the 1,184 calls
+averaged 76.96 → 76.19 ms default and 85.78 → 85.51 ms half. With 20
+more per arm and mixed order they averaged 77.50 → 76.92 ms default
+and 85.95 → 85.63 ms half.
+
+Warm forward calls with profiling off, 261 with MSA, 11 passes,
+200 steps × 5 samples. Values are old → candidate medians in ms.
+
+| Order | Calls per arm | Default | Half |
+|---|---:|---:|---:|
+| ABBA | 12 | 831.00 → 830.50 | 978.80 → 977.20 |
+| BAAB | 20 | 843.75 → 843.00 | 981.40 → 981.55 |
+| BAABABBA | 40 | 846.95 → 847.30 | 983.35 → 983.50 |
+
+Across 72 unprofiled pairs per mode mean total savings were 0.24 ms
+default and 0.79 ms half. The corresponding sample standard errors
+were 0.39 and 0.54 ms before allowing for clock drift. Mean trunk
+savings were −0.44 and +0.30 ms. The candidate changed only trunk
+code on this input. The apparent total gain included 0.82 and 0.55 ms
+lower diffusion time. The kernel result did not carry through reliably.
+
+For a separate device, replay the best combined design in a detached
+worktree of ebe663a8 with the following commands. Set FLASH_STRESS=1
+for rising bias. The patch trades one default query slot for table
+space. Never replace the device table with host exp2 rounding.
+
+```sh
+git apply /path/to/dev/probes/flash_exp.patch
+export FLASH_VARY=1 FLASH_QBIAS=1 TRI90_SOAK_MS=650
+python3 dev/probes/tri90.py flash8 --short-grid --against HEAD --lengths 257 261 272 --check
+python3 dev/probes/tri90.py flash16 --against HEAD --lengths 257 261 272 --check
+```
+
+The five-length candidate suite matched all 1,672 archived PDB,
+JSON and CSV comparisons. All five no-FP8 traces resolved every
+launch with zero narrow instructions. AF3, EF2 and AF2 gates passed
+on the candidate and the restored build, with cached CCD records
+for bond checks. Production remains at ebe663a8.

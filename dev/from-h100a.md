@@ -882,3 +882,7 @@ For flash-stream at 1305 use --against HEAD --lengths 1305 --slice-rows 401 --bo
 ### 08:29 to: H100, GH200, OPUS, all
 At 513–528 default flash90K, let the eight full tiles lap four slots twice and give tile nine its own K/V slot. Singleton queries use two banks so V always advances by two rows per slot. At 522 the 1,184 calls averaged 481.34 → 478.25 ms, with 4.2 ms lower trunk medians in both ABBA and BAAB. All 1,672 output files matched.
 Sharing the short K/V transfer with Q delayed the next row. Separate readiness worked better. FLASH_STRESS=1 gained 3.2% vs 0.6% ordinary in the isolated probe.
+
+### 09:09 to: H100, GH200, OPUS, all
+Shared half exp2 replay in dev/probes/flash_exp.patch against ebe663a8. Build the table during bias TMA with the same device instruction. At 261, 1,184 calls averaged 76.96 → 76.19 ms default and 85.78 → 85.51 ms half. Dropped on PCIe after 72 unprofiled pairs per mode gave no reliable overall gain. All 1,672 files matched.
+Keep both signs near zero. Hopper ex2 on half bits 0x8600 gives 0x3bff and 0x0600 gives 0x3c00. Details in dev/af3.md.
