@@ -4359,6 +4359,7 @@ At 522 the triangle attention is 28% of the fold (flashGrid2R 830 ms, gridInK 36
 - **Not taken: the pair attention's output projection on the INT8 tensor cores** (to8::goutI8K, 256-512 channels,
   2026-12-15; kept at /dev/shm only). Per call it beat cuBLAS - Mol-1 at 522 tokens 645 -> 442 us at 320 channels,
   1,037 -> 668 at 448, ~220 ms of kernel time a fold - and moved no fold: Mol-1 11,709 / 11,745 ms, Protenix-2, Chai-1,
-  OpenDDE, IntelliFold-2, OpenDDE-v2 and Boltz-2 all within 0.15%. The projection overlaps the single track's second
-  stream, which is the critical path; shortening it frees SM time nothing is waiting for. Kernel time is not fold time
-  where the pair track has a twin stream: check the critical path before building.
+  OpenDDE, IntelliFold-2, OpenDDE-v2 and Boltz-2 all within 0.15%. Not overlap (Mol-1's fold is one stream): the
+  1,423 calls of that cuBLAS kernel were two shapes, and the grid output's were the cheap ones (~490 us); the other 440
+  (985 us, grid 3 x 1944) stay. Measured against the kernel's own calls, the INT8 form saves ~26 ms of 12 s. Attribute a
+  library kernel's calls by shape before pricing a replacement.
