@@ -13,7 +13,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = ("build.sh", "af3/src", "af2/src", "ef2/src", "plm", "bioemu2/src",
-           "msap/src", "mfold/src", "rfd4p/src")
+           "msap/src", "mfold/src", "rfd4p/src", "omm/relax")
 
 
 def revision(repo, name):

@@ -2781,7 +2781,11 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
     singleTransition();
     return nullptr;
   }
-  float* pl = phase == 2 ? plGiven : scratch<float>("st.pl", pairs * heads);
+  // A forked logit matrix can outlive the next triangle input. Even
+  // a small job can inherit a shared slot from a larger one on this server.
+  const bool ownLogits = (phase == 1 || phase == 3) && sharedFamily("st.pl", pairs * heads * sizeof(float));
+  float* pl = phase == 2 ? plGiven : ownLogits ? scratchNamed<float>("st.pl.side", pairs * heads)
+                                              : scratch<float>("st.pl", pairs * heads);
   if (phase == 3) return pl;
   bool fused = false, extraFused = false;
   if (phase != 2) {
@@ -2888,8 +2892,14 @@ template <class T>
 void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n, int C, int Cs,
                          const std::string& B, const float* extraBias) {
   static const bool stCaptureOnly = hopperKernels() && !(getenv("AF3_ST_EAGER") && atoi(getenv("AF3_ST_EAGER")));
+  auto canForkLogits = [&]() {
+    if ((size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) return true;
+    // The fused 24-wide consumer needs no second full logit matrix.
+    return std::is_same_v<T, half> && !TIGHT_STACK && lnhTinWanted(n, C, extraBias, B) &&
+           M.meta(B + ".singleAttention.dimension") == 24;
+  };
   if (ST_FORK && stCaptureOnly && !capturingNow() && !shortPair((size_t)n * n, C) && !STAGES &&
-      (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) {
+      canForkLogits()) {
     sideStream();
     if (std::is_same_v<T, half> && lnhTinWanted(n, C, extraBias, B))
       tin90::lnhPacked(Wh(B + ".singlePairLogitsProjection"), W(B + ".singlePairLogitsNormScale"), W(B + ".singlePairLogitsNormOffset"));
@@ -2900,7 +2910,7 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
     return;
   }
   if (ST_FORK && (!stCaptureOnly || capturingNow()) && !shortPair((size_t)n * n, C) && !STAGES &&
-      (size_t)n * (n + 8) * (size_t)M.meta(B + ".singleAttention.heads") * 4 < SHARED_MIN) {
+      canForkLogits()) {
     if (tin90::LNH.want) { fprintf(stderr, "LNH: a block's pair logits were armed and not taken\n"); lfExit(1); }
     singleTrackJoin();
     auto forkRest = [=](float* pl) {

@@ -268,6 +268,14 @@ queue immediately, even while the other compilations continue.
 The runner acquires `/tmp/cf-lock` for each benchmark. Run the
 wrapper directly so it can acquire the lock itself.
 
+For a shared header change, each candidate directory also contains
+AF2's relaxation sources. Once its AF3 build finishes, run
+`bash build.sh ef2 af2` inside that directory to compile the other
+ports during GPU timing. Save the original compiler log first if
+needed, as the build script reuses it. Use the normal architecture
+flags for release validation. The `--hopper-only` worker build is
+for timing probes.
+
 Repeat `--input` to test more than one length per build, for example
 `--input "$short" --input "$long"`. Put the quickest case first.
 When the GPU becomes available, newly built variants get their

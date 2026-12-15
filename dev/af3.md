@@ -13671,3 +13671,159 @@ guard, 18 of 1,354 GPU function bodies differed from the timed
 build. CUPTI recorded zero launches of those 18 functions on all
 ten benchmark calls. All 190 final output files were byte-identical
 to the timed build and all five half traces remained clean.
+
+### H100 PCIe, overlap exponentials and value products on thirteen tiles
+
+Start at 96e631ab. The question was whether squaring exp2(x/2)
+would reduce instruction count enough to help grid attention.
+Clamp the score difference at -26 as in the original cubic.
+For x <= 8, the rounded half argument is in [-13,4]. An FP16
+FMA with 0.5 and 1039 yields the biased exponent in the low bits.
+A second FMA recovers the fractional part. Use the fitted cubic
+from dev/probes/exp2_pair.cu, then square the normal result with
+one packed multiply. Both lanes retain subnormal output rounding.
+On all 50,178 half inputs up to eight, the square differed from
+correctly rounded exp2 on 16,222, by at most two steps. The
+quadratic variant missed by up to seven steps. Both preserved
+zero for masked entries and passed the independent lane check.
+
+At 522 the live nine-tile path already issues a joined value and
+sum product for each 16 keys. Synthetic flash8 and flash16 trials
+used FLASH_VARY=1 and 200 ms soak. The HBM floors are 107.8 and
+143.6 µs.
+
+1. With one square per four packed exponentials the default
+   disassembly shrank from 6,231 to 6,087 lines. HFMA2 counts
+   rose from 99 to 165. Timings were 345.56 → 346.21 and
+   386.32 → 387.98 µs. Moving it first, halving or doubling
+   the fraction gave 0.995–1.005x across both modes.
+2. Shortening the cubic to a quadratic to relieve FMA pressure
+   gave 0.991–1.008x at fractions from 1/8 through 1/2.
+3. Precompute the selected pairs ahead of the first value
+   product to hide the extra dependency. First and fourth
+   positions measured 0.996/0.997 and 0.997/0.994x. The
+   original split scale with the same schedule gave 0.999/1.000x.
+
+Keep the existing nine-tile implementation. At 1,305 the streamed
+path has L2 floors of 2,073 µs default and about 2,600 µs half.
+Interleaving the 16-key products with hardware exponentials alone
+gave median ratios 1.009/1.022x and total ratios 1.009/1.000x.
+Moving one packed pair in four to the original cubic lost time
+at 0.985/0.972x. One in eight gave 1.012/1.005x, and the square
+at one in four gave 0.999/1.017x with totals 1.000/1.004x.
+Leave streamed attention unchanged.
+
+At 783, the 13-tile layout retains bias and has lower bounds
+of 355.0 µs (default) and 478.5 µs (half), both from L2. With
+FLASH_VARY=1, FLASH_QBIAS=1 and 300 ms soak, use flash8 and
+flash16 with 114 blocks. Add --short-batches to flash16. Divide
+the product into 16-key groups. Each group issues three packed
+hardware exponentials and one packed polynomial, then feeds both
+the value product and denominator in one WGMMA before processing
+the next group.
+
+| 783 schedule | Default | Half |
+|---|---:|---:|
+| Interleave hardware only | 1.004 | 0.999 |
+| Original split scale, 1/8 polynomial | 1.056 | 1.031 |
+| Original split scale, 1/4 polynomial | 1.063 | 1.046 |
+| Fitted split scale, 1/4 polynomial | 1.059 | 1.049 |
+| Square, 1/8 polynomial | 1.040 | 1.035 |
+| Square, 1/4 polynomial, first pair | 1.034 | 1.055 |
+| Square, 1/4 polynomial, fourth pair | 1.068 | 1.053 |
+| Square, 3/8 polynomial | 1.061 | 1.046 |
+| Square, 1/2 polynomial | 1.008 | 1.014 |
+
+The fourth-pair square took 1,101.95 µs default. The three
+fourth-pair finalists each used 96 registers without spills.
+With FLASH_STRESS=1, bias rises every tile to trigger frequent
+rescaling. At 769/783/784, the original split scale gave
+1.024/1.026/1.026x default but 0.962/0.949/0.949x half. The
+square gave 1.030/1.027/1.028x and 0.962/0.963/0.963x. Moving
+the rescale behind the first probability group on the square
+path gave 0.954x half at 783. Applying the scale unconditionally
+gave 0.972x and testing for non-unit scale gave 0.950x.
+All three reduced the normal-bias gains.
+
+Two warm ABBA blocks at 783 gave much smaller end-to-end gains
+than the synthetic probe. Ratios were 1.00361/0.99914 for the
+original split scale, 1.00156/1.00154 for the fitted coefficients
+and 1.00309/1.00298 for the square. Only the square saved trunk
+time in both blocks in both modes. SASS changed for two of 1,354
+kernels. CUPTI over 1,184 calls per fold gave 1,321.44 → 1,269.70
+µs (default) and 1,442.03 → 1,380.04 µs (half) for flash90K.
+The time in the triangle stage per pairformer block rose from
+1,900 to 1,935 and from 2,554 to 2,605 µs in the same traces.
+The separate 783-token seed-spread runs for the square passed.
+One-sided p values were 0.638 and 0.197, with per-chain p values
+0.344 and 0.697. Mean pLDDT changes were -0.13 and 0.00.
+
+### H100 PCIe, keeping forked pair logits outside the shared scratch slots
+
+The same 783 trace showed a 290.9/299.5 µs gap after the pair
+transition. The 16-head float matrix of single-track logits at
+783 needs 37.42 MiB. At 1,305 it needs 103.94 MiB. The existing
+32 MiB sharing threshold serialized the single track, including
+the projection, as another operation can reuse shared scratch
+while the single-track stream is still reading it. At 783 the
+47 gaps per pass across 11 passes cost up to 150/155 ms per fold.
+
+Use the normal slot lookup to identify matrices that need separate
+storage as a previous server job can leave st.pl mapped to a slot.
+For the forked phases, allocate such matrices under st.pl.side via
+scratchNamed. The single-track join precedes the next reservation.
+Restrict the extension above the size limit to the AF3 folded
+route with 16 heads of width 24. Its fused consumer needs no second
+full logit matrix. Tight stacks and short-pair mode retain their
+existing fallback. At 1,400 tokens, the extra matrix occupies up to
+119.63 MiB. The projection is still evaluated for every block.
+
+Warm ABBA at 783 vs 96e631ab, two timed blocks in each mode.
+
+| Schedule | Default | Half |
+|---|---:|---:|
+| Side stream with separate logit projection | 0.99967 | 0.99976 |
+| Side stream with logits fused into triangle input | 1.00844 | 1.00449 |
+| Fused logits plus interleaved original split scale | 1.01020 | 1.00564 |
+| Fused logits plus interleaved square | 1.01192 | 1.00768 |
+
+With separate projection, CUPTI measured a residual gap of
+143.8/149.2 µs. With the last schedule it fell to 0.0/2.4 µs.
+The complete block moved from 6,021.9/7,192.8 to 5,871.7/7,079.5
+µs. A longer BAAB run measured 63.20/62.95 ms saved per fold.
+
+On the combined version dev/seedspread.py compared 12 seeds and
+five samples per seed against 704870d2 with anchor 42. The 783
+three-chain case uses the same MSA per copy as the 261 case.
+One-sided whole-complex p values were 0.654/0.209 and per-chain
+p values 0.276/0.824. Mean pLDDT changes were -0.15/-0.01.
+Both modes also passed at 261 and 522 with LF_E8_SAT=1 clean.
+The standalone exponential test in dev/probes/exp2_pair.cu checks
+both packed lanes and the two-step error bound.
+
+Final BAAB timings in ms, 11 passes, 200 steps, five samples,
+one complex per call and 1,024 MSA rows. Four timed blocks at
+261, three at 522 and 783, one at 390 and 1,305. Arrows compare
+96e631ab to the combined version in the same precision. Both
+speedup columns divide the 28175e1 default time by the candidate
+time.
+
+| Tokens | 28175e1 | Default | Half | Default x | Half x |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 780.65 → 781.45 | 936.95 → 937.35 | 1.7548 | 1.4630 |
+| 390 | 2588.4 | 1504.95 → 1504.35 | 1747.40 → 1752.40 | 1.7206 | 1.4771 |
+| 522 | 4217.0 | 2305.85 → 2306.80 | 2731.50 → 2733.85 | 1.8281 | 1.5425 |
+| 783 | 9491.3 | 5312.45 → 5249.25 | 6264.45 → 6201.50 | 1.8081 | 1.5305 |
+| 1305 | 28802.1 | 18066.15 → 17920.50 | 19447.00 → 19373.85 | 1.6072 | 1.4866 |
+
+Geometric means across 261, 522, 783 and 1,305 were 1.7474x and
+1.5053x. The 390 row is separate. Both new paths are inactive at
+261, 390 and 522. All 2,584 file hashes were repeatable within
+each arm and identical between arms at those three sizes.
+After changing the host guard to consult sharedFamily, all 1,354
+GPU function bodies matched the timed binary and the 190 files
+from ten standalone calls matched its outputs. The two 261-token
+calls around a 783-token call on a single server returned identical
+sets of 19 files in both modes. All five final half traces resolved
+every launch and contained no narrow operands. AF3, EF2 and AF2
+gates passed using the cached CCD.

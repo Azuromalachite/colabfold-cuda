@@ -76,6 +76,22 @@ FL90_DEVI uint32_t ex2h2Fma(uint32_t x) {
   const uint32_t r1 = asU32(p) + e1 - 0x3C003C00u;
   return asU32(__hmul2(asH2(r1), asH2(e2)));
 }
+// Square exp2(x/2) so the intermediate scale is always normal.
+// For -26 <= x <= 8 the rounded half argument is in [-13,4].
+// Adding 1039 encodes the biased exponent directly, without a second scale.
+FL90_DEVI uint32_t ex2h2Root(uint32_t x) {
+  const __half2 hx = __hmax2(asH2(x), __float2half2_rn(-26.0f));
+  const __half2 halfScale = __float2half2_rn(0.5f);
+  const __half2 magic = __float2half2_rn(1039.f);
+  const __half2 z = __hfma2(hx, halfScale, magic);
+  const __half2 f = __hfma2(hx, halfScale, __hsub2(magic, z));
+  const uint32_t e = (asU32(z) << 10) & 0x7C007C00u;
+  __half2 p = __hfma2(f, __float2half2_rn(0.0546875f), __float2half2_rn(0.241943359375f));
+  p = __hfma2(f, p, __float2half2_rn(0.693359375f));
+  p = __hfma2(f, p, __float2half2_rn(1.0f));
+  const __half2 root = asH2(asU32(p) + e - 0x3C003C00u);
+  return asU32(__hmul2(root, root));
+}
 FL90_DEVI uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 FL90_DEVI void barInit(uint64_t* b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(c) : "memory"); }
 FL90_DEVI void barArrive(uint64_t* b) { asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.shared::cta.b64 st, [%0];\n}\n" :: "r"(su(b)) : "memory"); }
@@ -986,8 +1002,8 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
             const uint64_t vd = (1ull << 62) | (64ull << 32) | (start + kk * (128u - (128u << 16)));
             mmaOL64(l, o, prob, vd);
           }
-        } else if constexpr (MIXED && BT == 18 && TAIL_K == 16 && !shortQuery && (join32 || join16) && !GATED) {
-          // Nine tiles, 1-16 live keys in the last. Issue P[V|1] every
+        } else if constexpr (((MIXED && BT == 18 && TAIL_K == 16) || long13) && !shortQuery && (join32 || join16) && !GATED) {
+          // Nine or thirteen tiles, 1-16 live keys in the last. Issue P[V|1] every
           // 16 keys and move one packed exponential per group off MUFU.
           fenceF(o); fenceF(l);
 #pragma unroll
@@ -996,7 +1012,8 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
               const uint32_t arg = asU32(__hsub2(asH2(S[4 * kk + j]), (j & 1) ? hn1 : hn0));
-              prob[j] = (j == 3) ? ex2h2Fma(arg) : ex2h2(arg);
+              if constexpr (long13) prob[j] = (j == 3) ? ex2h2Root(arg) : ex2h2(arg);
+              else prob[j] = (j == 3) ? ex2h2Fma(arg) : ex2h2(arg);
             }
             fenceR(prob);
             wgFence();

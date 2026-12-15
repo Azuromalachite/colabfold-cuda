@@ -13,6 +13,7 @@
 struct Coeff { float cubic, quadratic, linear; };
 
 __host__ __device__ Coeff candidate(int index) {
+  if (index == -2) return {0.0546875f, 0.241943359375f, 0.693359375f};
   if (index < 0) return {0.05550411f, 0.24022651f, 0.69314718f};
   return {(1792 + (index & 127)) * 0x1p-15f, (1950 + ((index >> 7) & 63)) * 0x1p-13f,
           (1417 + (index >> 13)) * 0x1p-11f};
@@ -28,8 +29,21 @@ __device__ __half2 lanes(uint32_t x) {
 
 // Opus 8ddb0da9. The low bits of 1566 + x encode round(x) + 30.
 // Split the scale into two normal factors so the final product can be subnormal.
-__device__ uint32_t polynomial(uint32_t x, Coeff c) {
+template <bool square> __device__ uint32_t polynomial(uint32_t x, Coeff c) {
   const __half2 h = __hmax2(lanes(x), __float2half2_rn(-26.f));
+  if constexpr (square) {
+    // flash90.cuh ex2h2Root. The scale of exp2(x/2) is always normal.
+    const __half2 halfScale = __float2half2_rn(0.5f);
+    const __half2 magic = __float2half2_rn(1039.f);
+    const __half2 z = __hfma2(h, halfScale, magic);
+    const __half2 f = __hfma2(h, halfScale, __hsub2(magic, z));
+    const uint32_t e = (bits(z) << 10) & 0x7C007C00u;
+    __half2 p = __hfma2(f, __float2half2_rn(c.cubic), __float2half2_rn(c.quadratic));
+    p = __hfma2(f, p, __float2half2_rn(c.linear));
+    p = __hfma2(f, p, __float2half2_rn(1.f));
+    const __half2 root = lanes(bits(p) + e - 0x3C003C00u);
+    return bits(__hmul2(root, root));
+  }
   const __half2 magic = __float2half2_rn(1566.f);
   const __half2 z = __hadd2(h, magic);
   const __half2 f = __hsub2(h, __hsub2(z, magic));
@@ -45,8 +59,8 @@ struct Stats {
   unsigned tested, changed, hwError, polyError, worstHw, worstRef, badLane;
 };
 
-__global__ void evaluate(Stats *output, bool search) {
-  const Coeff c = candidate(search ? int(blockIdx.x) : -1);
+template <bool square = false> __global__ void evaluate(Stats *output, bool search) {
+  const Coeff c = candidate(square ? -2 : search ? int(blockIdx.x) : -1);
   Stats local = {};
   for (unsigned i = threadIdx.x; i < 65536; i += blockDim.x) {
     const float x = __half2float(__ushort_as_half(i));
@@ -56,8 +70,8 @@ __global__ void evaluate(Stats *output, bool search) {
     unsigned hw;
     asm("ex2.approx.f16x2 %0, %1;" : "=r"(hw) : "r"(a));
     hw &= 65535;
-    const unsigned y = polynomial(a, c) & 65535;
-    const unsigned swapped = polynomial((i << 16) | 0xfc00, c);
+    const unsigned y = polynomial<square>(a, c) & 65535;
+    const unsigned swapped = polynomial<square>((i << 16) | 0xfc00, c);
     ++local.tested;
     local.changed += y != hw;
     local.hwError += hw != ref;
@@ -87,13 +101,18 @@ void report(int index, Stats s) {
 int main() {
   constexpr int count = 128 * 64 * 8;
   Stats *results;
-  CHECK(cudaMallocManaged(&results, (count + 1) * sizeof(Stats)));
-  CHECK(cudaMemset(results, 0, (count + 1) * sizeof(Stats)));
+  CHECK(cudaMallocManaged(&results, (count + 2) * sizeof(Stats)));
+  CHECK(cudaMemset(results, 0, (count + 2) * sizeof(Stats)));
+  evaluate<true><<<1, 256>>>(results + count + 1, false);
+  CHECK(cudaGetLastError());
   evaluate<<<1, 256>>>(results + count, false);
   CHECK(cudaGetLastError());
   evaluate<<<count, 256>>>(results, true);
   CHECK(cudaGetLastError());
   CHECK(cudaDeviceSynchronize());
+  const Stats root = results[count + 1];
+  printf("square ");
+  report(-2, root);
   report(-1, results[count]);
   int best = -1;
   for (int i = 0; i < count; ++i) {
@@ -103,5 +122,5 @@ int main() {
   }
   if (best >= 0) report(best, results[best]);
   CHECK(cudaFree(results));
-  return best < 0;
+  return best < 0 || root.tested != 50178 || root.badLane || root.worstRef > 2 || root.worstHw > 2;
 }
