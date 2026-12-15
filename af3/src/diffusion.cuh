@@ -740,9 +740,21 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
   const size_t token = blockIdx.y, base = (blockIdx.x * (size_t)period + token) * 768 + c;
   float4 v[2];
   uint2 update[B][2], cond[B][3][2];
+  // (the residual stream marked evict-last in L2: 5 x tokens x 768 f32, 8 MB at 522 tokens, read and written once a block
+  // between the denoiser's GEMMs, whose weights would otherwise push it out - AlphaFold 3's diffusion -0.9% at 261 tokens
+  // and 522 on an A100, byte-identical; the H100 branches' e3d485e9. sm_80 instructions: a T4 takes plain accesses.)
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  uint64_t keep;
+  asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(keep));
+#endif
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=f"(v[h].x), "=f"(v[h].y), "=f"(v[h].z), "=f"(v[h].w) : "l"(act + base + h * 128), "l"(keep));
+#else
     v[h] = *reinterpret_cast<const float4*>(act + base + h * 128);
+#endif
 #pragma unroll
     for (int b = 0; b < B; ++b) {
       update[b][h] = *reinterpret_cast<const uint2*>((b ? y2 : y) + base + h * 128);
@@ -762,7 +774,12 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
         reinterpret_cast<float*>(&v[h])[j] += __half2float(reinterpret_cast<const half*>(&update[b][h])[j]) * sigm(g);
       }
     }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(act + base + h * 128), "f"(v[h].x), "f"(v[h].y), "f"(v[h].z), "f"(v[h].w), "l"(keep) : "memory");
+#else
     *reinterpret_cast<float4*>(act + base + h * 128) = v[h];
+#endif
   }
   // Reconstruct the original groups of eight before combining halves (old XOR 16).
   // Adjacent lanes now hold identical partials, so the remaining XORs stop at 2.
