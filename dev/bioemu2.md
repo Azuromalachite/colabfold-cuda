@@ -176,3 +176,12 @@ now taken wherever `roomFor` has them. 5CAJ + alignment, 5 samples x 200 steps: 
 s_to_q widening was 806 ms of the profile at 252 us a call). Seed-spread, 12 seeds, against the previous build: PASS (median
 0.646 both; ref-vs-new 0.003-0.041 A a seed - the sums' order). bioemu2 gate ok (its cases are under the chunk: unchanged).
 Builds for sm_75/89.
+
+### The factored s_to_q mixer's atom GEMM and SwiGLU in one kernel (A100, 2026-12-15)
+
+`s2qAtomSwigluK`: the 128 atom columns' product (K 128, whole in shared memory) for a 128 x 128 tile of fc1|fc2's interleaved
+output, the token rows' parts added in the epilogue as `swigluS2QInterleaved8K` adds them, a and b paired across the quad by
+one shuffle, g written - the [RN, 2I] f16 product is never stored. 164 us a call against 102 (GEMM) + 104 (SwiGLU). 5CAJ +
+alignment, 5 samples x 200 steps: sampler 2,910 -> 2,776 ms (1.05x); the gate's 6MRR 1,097 -> 1,064 ms. g against the
+unfused path: relRMS 2-4e-4 (the product kept in f32 where the old path rounded it to f16). Seed-spread, 12 seeds: PASS
+(median 0.647 both). 68 KB of shared memory: a T4 keeps the unfused path (fitsSmem). Builds for sm_75/89.

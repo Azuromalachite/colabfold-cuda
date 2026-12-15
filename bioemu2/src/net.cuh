@@ -5,6 +5,7 @@
 // LayerNorm and SwiGLU kernels are ef2's.
 #pragma once
 #include "../../ef2/src/ops.cuh"
+#include "../../af3/src/flash.cuh"     // (ldsm4, mma16816: s2qAtomSwigluK)
 
 namespace be2 {
 
@@ -1244,6 +1245,88 @@ swigluS2QInterleaved8K(const uint4* __restrict__ h12Atom, const uint4* __restric
     g[idx] = out;
   }
 }
+// The factored s_to_q mixer's atom half and its SwiGLU in one kernel: the 128 atom columns' product (K 128, whole in shared
+// memory) for a 128-row x 128-column tile of fc1|fc2's interleaved output, the token rows' parts added in the epilogue as
+// swigluS2QInterleaved8K adds them, the a and b halves paired across the quad (a shuffle: lanes 0-1 of a quad hold an n8 tile's
+// a columns, 2-3 its b) and g written - the [RN, 2I] product is never stored. 2I a multiple of 128.
+constexpr int S2Q_LDS = 128 + 8;
+constexpr size_t S2Q_SMEM = (size_t)2 * 128 * S2Q_LDS * 2;
+__global__ void __launch_bounds__(256, 2)
+s2qAtomSwigluK(const half* __restrict__ xa, const half* __restrict__ w12, const half* __restrict__ h12Tok,
+               const float2* __restrict__ atomScale, const int* __restrict__ atomTok, const int* __restrict__ atomPad,
+               half* __restrict__ g, int RN, int N, int T, int RT, int I) {
+  extern __shared__ __align__(16) unsigned char s2qSmem[];
+  half* As = reinterpret_cast<half*>(s2qSmem);
+  half* Ws = As + 128 * S2Q_LDS;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int r0 = blockIdx.y * 128, n0 = blockIdx.x * 128;
+  for (int p = tid; p < 128 * 16; p += 256) {
+    const int row = p >> 4, c = (p & 15) * 8;
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (r0 + row < RN) v = *reinterpret_cast<const uint4*>(xa + (size_t)(r0 + row) * 128 + c);
+    *reinterpret_cast<uint4*>(As + row * S2Q_LDS + c) = v;
+    *reinterpret_cast<uint4*>(Ws + row * S2Q_LDS + c) = *reinterpret_cast<const uint4*>(w12 + (size_t)(n0 + row) * 896 + 768 + c);
+  }
+  __syncthreads();
+  const int wm = warp & 3, wn = warp >> 2;          // 4 x 2 warps, a warp 32 rows x 64 columns
+  float acc[2][8][4] = {};
+#pragma unroll
+  for (int k0 = 0; k0 < 128; k0 += 16) {
+    uint32_t a[2][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) ldsm4(a[mt], As + (wm * 32 + mt * 16 + (lane & 15)) * S2Q_LDS + k0 + (lane >> 4) * 8);
+#pragma unroll
+    for (int nb = 0; nb < 4; ++nb) {
+      uint32_t b[4];
+      ldsm4(b, Ws + (wn * 64 + nb * 16 + (lane & 7) + ((lane >> 4) << 3)) * S2Q_LDS + k0 + ((lane >> 3) & 1) * 8);
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt) { mma16816(acc[mt][2 * nb], a[mt], b[0], b[1]); mma16816(acc[mt][2 * nb + 1], a[mt], b[2], b[3]); }
+    }
+  }
+  const int gq = lane >> 2, tig = lane & 3;
+  const size_t W2 = (size_t)2 * I;
+  constexpr float invS = 1.f / 64.f;
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt) {
+    // the two rows this thread holds: g and g + 8 of the m16 tile
+    int row[2]; float k1[2], k2[2]; const half* U[2]; const half* V[2]; const half* B[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      row[h] = r0 + wm * 32 + mt * 16 + gq + 8 * h;
+      const int r = row[h] < RN ? row[h] : RN - 1, s = r / N, al = r - s * N;
+      const int pad = __ldg(atomPad + al), tok = pad ? __ldg(atomTok + al) : 0, cr = pad ? tok : T;
+      const float2 kk = __ldg(atomScale + r);
+      k1[h] = kk.x; k2[h] = kk.y;
+      U[h] = pad ? h12Tok + (size_t)(s * T + tok) * W2 : nullptr;
+      V[h] = h12Tok + (size_t)(RT + cr) * W2;
+      B[h] = h12Tok + (size_t)(RT + (T + 1) + cr) * W2;
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int col = n0 + wn * 64 + j * 8 + 2 * tig;
+      float2 x[2];
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const float2 vf = __half22float2(*reinterpret_cast<const __half2*>(V[h] + col));
+        const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(B[h] + col));
+        const float2 uf = U[h] ? __half22float2(*reinterpret_cast<const __half2*>(U[h] + col)) : make_float2(0.f, 0.f);
+        x[h] = make_float2(acc[mt][j][2 * h] + k1[h] * uf.x + k2[h] * vf.x + bf.x,
+                           acc[mt][j][2 * h + 1] + k1[h] * uf.y + k2[h] * vf.y + bf.y);
+      }
+      // lanes 0-1 keep row g (their a; the b from lane + 2), lanes 2-3 row g + 8 (their b; the a from lane - 2)
+      const bool lo = tig < 2;
+      const float2 send = lo ? x[1] : x[0];
+      const float2 recv = make_float2(__shfl_xor_sync(~0u, send.x, 2), __shfl_xor_sync(~0u, send.y, 2));
+      const float2 av = lo ? x[0] : recv, bv = lo ? recv : x[1];
+      const int rr = lo ? row[0] : row[1];
+      if (rr < RN) {
+        const int hid = (n0 + wn * 64 + j * 8) / 2 + 2 * (tig & 1);
+        *reinterpret_cast<__half2*>(g + (size_t)rr * I + hid) =
+            __floats2half2_rn(fastSiluF(av.x) * (bv.x * invS), fastSiluF(av.y) * (bv.y * invS));
+      }
+    }
+  }
+}
 inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const float* gateA, int ldgA,
                          const int* atomTok, const int* atomPad, float* dq, size_t RN, int N, int T, size_t RT,
                          const float* alpha, const float* beta, int ldc, const int* map,
@@ -1282,11 +1365,20 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
   prepS2QAtomK<<<(unsigned)((RN + 3) / 4), 128, 0, STREAM>>>(q, tAtom, gateA, ldgA, atomTok, atomPad,
                                                              tokStats, sqhAtom, atomScale, RN, N, T, alpha, beta, ldc, map);
   half* h12Tok = scratch<half>("be2.s2q.h12t", (size_t)Rtok * 2 * I);
-  half* h12Atom = scratch<half>("be2.tr.h12", RN * 2 * I);
   half* g = scratch<half>("be2.tr.g", RN * I);
   const float one = 1.f, zero = 0.f;
   CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, 2 * I, Rtok, 768, &one, w12, CUDA_R_16F, C, uvb, CUDA_R_16F, 768,
                   &zero, h12Tok, CUDA_R_16F, 2 * I, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  // (the atom half and the SwiGLU in one kernel where its 68 KB of shared memory fit - not a T4's 64 - and 2I tiles by 128)
+  if ((2 * I) % 128 == 0 && fitsSmem(S2Q_SMEM)) {
+    static bool attr = false;
+    if (!attr) { smemAttr(s2qAtomSwigluK, S2Q_SMEM); attr = true; }
+    s2qAtomSwigluK<<<dim3((unsigned)(2 * I / 128), (unsigned)((RN + 127) / 128)), 256, S2Q_SMEM, STREAM>>>(
+        sqhAtom, w12, h12Tok, atomScale, atomTok, atomPad, g, (int)RN, N, T, (int)RT, I);
+    linearPre<half>(g, w3, dq, RN, I, Co, 0.f, 0, 64.f);
+    return;
+  }
+  half* h12Atom = scratch<half>("be2.tr.h12", RN * 2 * I);
   CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, 2 * I, (int)RN, 128, &one, w12 + 768, CUDA_R_16F, C, sqhAtom, CUDA_R_16F, 128,
                   &zero, h12Atom, CUDA_R_16F, 2 * I, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   size_t nBase = (size_t)N * (size_t)(I >> 3);
