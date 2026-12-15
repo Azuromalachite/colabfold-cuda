@@ -209,3 +209,6 @@ With an alignment (`FAST && S > 4`, as msa_transition beside it) the normed rows
 f32 accumulation, the residual added to m in f32; still transposed, one GEMM a head. Trunk 1,170 -> 1,068 ms steady (1.09x)
 on 5CAJ (4,092 rows). Every sample shares the trunk, so: structures 0.05-0.09 A from the f32 module (CA); seed-spread,
 12 seeds x 5 samples: PASS (median 0.650 against 0.649, p 0.398). The gate's cases are single-sequence (unchanged).
+- a block walking several 64-column tiles with the atom tile resident, the next weight tile by cp.async (double-buffered)
+  and the rows' gathers resolved once a block: byte-identical, and slower at every tile count - 2,859-2,873 ms at 2 tiles
+  a block, 2,803-2,811 at 4, 2,897-2,901 at 7, against 2,767-2,777.
