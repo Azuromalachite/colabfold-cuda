@@ -4454,3 +4454,7 @@ Below the noise for a second code path.
   and each block stages the whole weight, so a finer block either doubles the weight's staging per row (MT 1) or halves the
   SM's warps (WARPS 2: shared memory already holds four blocks an SM). A rebalanced form needs a persistent kernel holding
   the weight across row tiles - a redesign of the three kernels, not a launch change.
+  Measured (probe, not kept): gi8::rowsI8K at MT 1 (64-row blocks, 1,065 of them, 2.47 waves; shared memory unchanged, so
+  still four blocks an SM) - 195.0 -> 208.4 us a call at 261 tokens, Protenix-v2's trunk 1,903 -> 1,923 ms, output identical.
+  The doubled weight staging costs more than the tail returns; a finer unit only pays if the weight stays resident, and at
+  256 channels (5 x 256 x 256 s8 plus scales, ~330 KB) it does not fit an SM's shared memory. The tail stays.
