@@ -352,8 +352,18 @@ inline void pairWeightedAveraging(float* m, const float* z, int l) {
   float* mn = scratch<float>("be2.pwa.mn", R * Cm);
   layerNorm(m, mn, R, Cm, w("norm_m/weight"), w("norm_m/bias"));
   float* v = scratch<float>("be2.pwa.v", R * Hh * Ch); float* g = scratch<float>("be2.pwa.g", R * Hh * Ch);
-  linear(mn, w("proj_m/weight"), v, R, Cm, Hh * Ch);
-  linear(mn, w("proj_g/weight"), g, R, Cm, Hh * Ch);
+  // With an alignment (S > 1, f32 GEMMs) v, g and o are held TRANSPOSED, [(h, c)][(s, j)]: a head's v is then one
+  // [(c, s)][j] matrix and the averaging one GEMM a head (261 x S*32 x 261) where it was S GEMMs of 32 x 261 x 261 -
+  // 27 TFLOP/s on the A100 in TF32. proj_m and proj_g write that layout directly, proj_o reads it transposed.
+  const bool tr = S > 1 && !GEMM_HALF;
+  if (tr) {
+    const float one = 1.f, zero = 0.f;
+    CB(cublasSgemm(H, CUBLAS_OP_T, CUBLAS_OP_N, (int)R, Hh * Ch, Cm, &one, mn, Cm, w("proj_m/weight"), Cm, &zero, v, (int)R));
+    CB(cublasSgemm(H, CUBLAS_OP_T, CUBLAS_OP_N, (int)R, Hh * Ch, Cm, &one, mn, Cm, w("proj_g/weight"), Cm, &zero, g, (int)R));
+  } else {
+    linear(mn, w("proj_m/weight"), v, R, Cm, Hh * Ch);
+    linear(mn, w("proj_g/weight"), g, R, Cm, Hh * Ch);
+  }
   float* b = scratch<float>("be2.pwa.b", Pn * Hh);
   pwaNormProjK<<<(unsigned)((Pn + 7) / 8), 256, 0, STREAM>>>(z, w("norm_z/weight"), w("norm_z/bias"), w("proj_z/weight"), b, Pn);
   float* wts = scratch<float>("be2.pwa.w", (size_t)Hh * Pn);
@@ -362,7 +372,11 @@ inline void pairWeightedAveraging(float* m, const float* z, int l) {
   const float one = 1.f, zero = 0.f;
   // o[s, i, h, :] = sum_j w[h, i, j] v[s, j, h, :], a batch over the rows s for each head
   // When S == 1, all 8 heads have constant stride (strideA = Ch, strideB = Pn, strideC = Ch), so issue 1 batched GEMM.
-  if (S == 1) {
+  if (tr) {
+    // o_h[(c, s), i] = sum_j w[h, i, j] v_h[(c, s), j]
+    CB(cublasSgemmStridedBatched(H, CUBLAS_OP_T, CUBLAS_OP_N, T, Ch * S, T, &one, wts, T, (long long)Pn,
+                                 v, T, (long long)Ch * R, &zero, o, T, (long long)Ch * R, Hh));
+  } else if (S == 1) {
     CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_N, Ch, T, T, &one,
                                  v, Hh * Ch, Ch, wts, T, (long long)Pn, &zero,
                                  o, Hh * Ch, Ch, Hh));
@@ -373,7 +387,8 @@ inline void pairWeightedAveraging(float* m, const float* z, int l) {
   }
   size_t nrg = R * Hh * Ch;
   sigmoidMulK<<<blocks(((nrg & 3) == 0 && (((uintptr_t)o | (uintptr_t)g) & 15) == 0) ? (nrg >> 2) : nrg), 256, 0, STREAM>>>(o, g, o, nrg);
-  linear(o, w("proj_o/weight"), m, R, Hh * Ch, Cm, 1.f);
+  if (tr) CB(cublasSgemm(H, CUBLAS_OP_T, CUBLAS_OP_T, Cm, (int)R, Hh * Ch, &one, w("proj_o/weight"), Hh * Ch, o, (int)R, &one, m, Cm));
+  else linear(o, w("proj_o/weight"), m, R, Hh * Ch, Cm, 1.f);
 }
 // OuterProductMeanVanilla: the mean is over VALID ROWS (rows with any live entry), not per pair
 __global__ void opmPackK(const float* proj, float* a, float* b, size_t R, int T, int Co) {   // [R, 2Co] -> a, b [S][T*Co]

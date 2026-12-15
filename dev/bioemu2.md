@@ -192,3 +192,13 @@ ncu puts it at 25% occupancy (128 registers and 69 KB shared, two blocks an SM),
 - each tile's token rows (V, B by token, U by sample) staged once in shared memory, ~16 tokens a tile: L2 63 -> 48% busy and
   the kernel 209 -> 239 us under ncu, 2,846 ms - the L2 volume was not what bound it.
 - every epilogue gather issued before any is used: 2,875-2,885 ms (at the 128-register cap).
+
+### The trunk's pair-weighted averaging as one GEMM a head (A100, 2026-12-15)
+
+With an alignment (S > 1) `pairWeightedAveraging` ran, per head, a batch of S GEMMs of 32 x 261 x 261 - 4,092 of them on
+5CAJ, 1.3 ms a head-call at ~14 TFLOP/s TF32. v, g and o are now held transposed, [(h, c)][(s, j)]: proj_m and proj_g write
+that layout (one GEMM each, m = R), a head's averaging is one 261 x S*32 x 261 GEMM (all 8 strided-batched), and proj_o
+reads it with a transposed operand. The averaging 167 -> 92 ms over a run, TF32 GEMMs 315 -> 242 ms; trunk (4 passes)
+1,245 -> 1,175 ms steady (1.06x; a process's first run reads ~1,040 either way). Structures within 0.0005 A of the previous
+build; seed-spread PASS (12 seeds, median 0.649 both); bioemu2 gate ok; sm_75/89 build. Still align1 (T = 261 odd, every
+leading dimension T or R): padding T would want the projections to write a padded layout - not tried.
