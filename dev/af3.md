@@ -4321,5 +4321,6 @@ At 522 the triangle attention is 28% of the fold (flashGrid2R 830 ms, gridInK 36
   scaleK into opmAddK's xs (exact) is within noise; evening the query-row blocks (131 + 130 for 251 + 10) changes
   cuBLAS's pick - not byte-identical at 261, 0.99x at 522. Padding K (d21e53fb's FP8 gain on Hopper) is level here in
   16-bit: 7,907 to 8,192 rows all 270-274 TFLOP/s. Not taken.
-- dev/a100/fastbuild.sh's kept-kernel list is stale after the cherry-picks: ./cf-af3-dev dies (unspecified launch
-  failure, common.cuh:2857) on the protocol fold - re-derive the list before trusting a dev-build number.
+- dev/a100/fastbuild.sh's kept-kernel list went stale with the dead-module skip: its scan, weightNonZeroK, runs at load
+  and was stubbed, so ./cf-af3-dev died at the first fold. Re-derived from nsys at 261 and 522 tokens, 8- and 16-bit:
+  that was the only kernel missing. The dev binary's PDBs and JSON are byte-identical to build.sh's again at both lengths.

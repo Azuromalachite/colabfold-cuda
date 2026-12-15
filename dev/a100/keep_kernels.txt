@@ -14,6 +14,7 @@ augmentNoiseK
 baseplusK
 biasLayoutHeadMajorK
 broadcastSkipK
+bundleDecodeK
 centerNormK
 centroidStepK
 concatIntoK
@@ -26,6 +27,7 @@ contactBinsK
 contactProbsK
 convertClampK
 convertK
+convertTableK
 denoiseOutK
 enable_if
 encoderStartK
@@ -62,6 +64,7 @@ msaWeightsK
 onehotK
 opmAddK
 opmPermuteHK
+outerMaskK
 outerSumK
 packAtomPairLogitsMMAK
 packK
@@ -82,6 +85,7 @@ splitKreduce_kernel
 stepPreCopyK
 swigluK
 symmetriseK
+targetFeatK
 tileColumnsK
 tileTriIn3K
 tmChainK
@@ -90,7 +94,4 @@ triGateK
 triIn256K
 triangleOutK
 upK
-targetFeatK
-outerMaskK
-bundleDecodeK
-convertTableK
+weightNonZeroK
