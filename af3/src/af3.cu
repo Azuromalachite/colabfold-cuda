@@ -294,6 +294,19 @@ static int foldMain(int argc, char** argv) {
     }
   }
   M.load(inputs[which]); DATA_DIR = inputs[which];
+  // The folded triangle path is validated on protein inputs. Recheck
+  // each job since a server can alternate protein and mixed complexes.
+  tin90::af3 = family == "af3";
+  if (tin90::af3) {
+    for (const char* flag : {"batch.isLigand", "batch.isDna", "batch.isRna", "batch.isModified"}) {
+      if (!M.has(flag)) continue;
+      const int* values = M.i(flag);
+      if (std::any_of(values, values + M.len(flag), [](int v) { return v != 0; })) {
+        tin90::af3 = false;
+        break;
+      }
+    }
+  }
   SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
   // OpenDDE reads 1,280 rows a pass (its msa_depth, config/data.py), not AF3's 1,024 - its dialect's msaDepth
   msaCap = M.has("trunk.dialect.msaDepth") ? (int)M.meta("trunk.dialect.msaDepth") : 1024;

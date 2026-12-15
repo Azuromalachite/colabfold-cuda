@@ -13562,3 +13562,112 @@ with the cached CCD.
 After adding the length guard, all 1,340 GPU function bodies
 matched the timed build. A fresh BAAB comparison at every length
 in both modes matched all 19 output files on every call.
+
+### H100 PCIe, overlap the two readers of the pair grid
+
+On d57040bb the gap from the end of the pair transition to the
+next triangle input was 20.0 µs at 261 and 64.8 µs at 522 in
+default mode. Hiding all 47 gaps across 11 passes would save at
+most 10.34 and 33.50 ms respectively. The single-track logits and
+triangle input both read the same pair grid. I moved the logits
+onto the single-track stream and recorded an event immediately
+after the logits, before the rest of the single-track work.
+
+Two warm ABBA blocks per cell, five samples. Each ratio compares
+the same precision against d57040bb. A value above one is faster.
+
+| Wait for logits | 261 default | 261 half | 522 default | 522 half |
+|---|---:|---:|---:|---:|
+| Before updating pair | 0.99988 | 0.99705 | 0.99955 | 1.00055 |
+| Immediately after triangle input | 0.99681 | 1.00375 | 0.99874 | 1.00069 |
+| Before updating pair, also join previous single track before fork | 0.99799 | 1.00248 | 0.99843 | 0.99979 |
+
+No schedule saved time consistently. All three still read and
+normalize the pair grid twice. The next experiment uses a single
+read for both projections.
+
+### H100 PCIe, AF3 single-track logits in the next triangle input
+
+Based on 3c6d50d0, with folded projections and plane layout from
+Neon b26fa14a and the logit projection from Opus da55884f. Kept our
+attention and transition kernels. Protein-only AF3 uses this path at 200–1,400
+tokens on the Hopper three-warpgroup route. Single-track logits
+share the normalized pair fragments with the outgoing triangle
+projections. The last block and unsupported paths still compute
+the logits separately. Folding LayerNorm into the weights changes
+rounding. The two projections have distinct affine parameters.
+The single-track side stream waits for the fused kernel before
+reading the logits. The logits buffer keeps its unpadded stride.
+
+Seven builds in two overlapping batches of four and three on 24
+CPUs. Each binary entered the GPU queue on completion. Timings
+held the same exclusive lock across both batches and the profiler.
+Two warm ABBA blocks, same-mode ratio against 3c6d50d0, 11 trunk
+passes and 200 diffusion steps with five samples. One input per
+call with 1,024 MSA rows.
+
+| Schedule | 261 default | 261 half | 522 default | 522 half |
+|---|---:|---:|---:|---:|
+| Folded triangle, separate logits | 1.00867 | 1.01478 | 1.00932 | 1.01254 |
+| Logits first | 1.01682 | 1.01723 | 1.01783 | 1.01866 |
+| After first projection | 1.01513 | 1.01811 | 1.01899 | 1.01869 |
+| After all triangle projections | 1.01619 | 1.01943 | 1.01845 | 1.01883 |
+| Reload logit weights per tile | 1.01573 | 1.01892 | 1.01753 | 1.01848 |
+| Store two heads together | 1.01509 | 1.01696 | 1.01722 | 1.01938 |
+| Store four heads together | 1.01560 | 1.01660 | 1.01902 | 1.01746 |
+
+The first fused version took the default gap from 19.3/62.7 µs
+to approximately zero at 261/522. With 16-bit operands the gap
+fell from 21.9/66.6 to 2.0/2.2 µs. At 522 the two directions
+each execute 4,307 tiles of 64 positions. At 371.6 TFLOP/s
+the tensor work for the two directions averages 98.75 µs per
+direction including 16 extra columns in the first direction.
+The first fused schedule averaged 136.03/168.53 µs in default
+and 16-bit mode. Moving logits after the products, reloading
+their weights and vectorizing stores all finished within 0.11
+percentage points of each other averaged across the four cases.
+Kept the late projection with scalar stores. With AF3 guards
+and BAAB order it measured 1.01559/1.02112 at 261 and
+1.01772/1.01983 at 522. The early version measured
+1.01256/1.01737 and 1.01792/1.01860. The placement difference
+is small enough to retest on other cards.
+
+Final comparison in ms with both speedups against the cached
+28175e1 default. Each arrow starts at 3c6d50d0 in the same mode.
+Five timed ABBA blocks at 261, four at 522 and two elsewhere.
+
+| Tokens | 28175e1 | Default | Half | Default x | Half x |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 793.30 → 781.25 | 953.95 → 937.70 | 1.7553 | 1.4624 |
+| 390 | 2588.4 | 1532.50 → 1506.10 | 1785.15 → 1750.50 | 1.7186 | 1.4787 |
+| 522 | 4217.0 | 2353.65 → 2312.25 | 2797.05 → 2743.60 | 1.8238 | 1.5370 |
+| 783 | 9491.3 | 5341.75 → 5299.95 | 6309.65 → 6259.05 | 1.7908 | 1.5164 |
+| 1305 | 28802.1 | 18142.30 → 18049.45 | 19562.20 → 19439.70 | 1.5957 | 1.4816 |
+
+Geometric means over 261, 522, 783 and 1,305 were 1.7391x and
+1.4991x. The separate 390 check gained 26.4 and 34.65 ms. All
+3,040 file hashes repeated within their respective arms. The
+five half traces resolved every launch with zero narrow operations.
+
+Seed spread against 704870d2 used seed 42 as anchor and seeds
+1–12 with five samples each. At 261, default and half gave
+one-sided p = 0.277 and 0.522, mean pLDDT changes -0.03 and
++0.02. At 522 the values were 0.633 and 0.505, -0.02 and -0.01.
+Per-chain tests passed. LF_E8_SAT=1 detected no clipping, including
+the two new plane counters covering 247,772,971,008 bytes at 261
+and 991,091,884,032 at 522 combined.
+
+The initial port changed two gate fixtures. Restoring two-pass
+variance and float gate arithmetic on the non-folded path restored
+the glycan result. The 329-token mixed fixture still moved from
+81.76 to 84.40 pLDDT. Disabling folding and swizzled stores in a
+diagnostic run reproduced the original seed 10 PDB byte for byte.
+The final dispatch checks the ligand, DNA, RNA and modification
+flags for each input, including jobs on an existing server.
+
+AF3, EF2 and AF2 gates passed on the final binary set with the
+cached CCD. After restoring the fallback and adding the per-job
+guard, 18 of 1,354 GPU function bodies differed from the timed
+build. CUPTI recorded zero launches of those 18 functions on all
+ten benchmark calls. All 190 final output files were byte-identical
+to the timed build and all five half traces remained clean.

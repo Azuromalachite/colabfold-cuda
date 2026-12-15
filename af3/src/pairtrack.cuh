@@ -1208,6 +1208,13 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
   if (HW != C && (mg::splitting(pair) || TIGHT_STACK)) {
     fprintf(stderr, "%s: a triangle %d wide on a %d-channel pair runs unsharded and with room only\n", pre.c_str(), HW, C); lfExit(1);
   }
+  // (LNH, trunk.cuh: armed single-track pair logits go to tin90's first call here; run standalone unless this surely reaches tin90)
+  if (tin90::LNH.want) {
+    const bool route = outgoing && std::is_same_v<T, half> && HW == C && C == 128 && PAIR16 && into(pair) == pair && hopperKernels() &&
+                       n >= FUSED_WIDE_MIN_TOKENS && n >= h90TriMin() && !TIGHT_STACK && !mg::splitting(pair) && !shortPair(pairs, C) &&
+                       (fp8TriHopper() || !fp8Tensor());
+    if (!route) tin90::lnhStandalone();
+  }
   // a, b and their product live in a PADDED np x np space per channel, np a multiple of 8, the
   // padding zero: the contraction is unchanged and cuBLAS's GEMM runs twice as fast on an aligned
   // size (1044: 5.4 against 2.7 ms the pair of them; 522 the same). A multiple of 8 is enough for
@@ -1308,6 +1315,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         if (C == 128 && PAIR16 && fp8TriHopper() && into(pair) == pair &&
             tin90::run(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                        Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing)) {
+#ifdef LF_AF3_RING
+          if (tin90::useFold(n)) {
+            ef2sat::e8Sat("tin90.a", a8, cs8 * C, cs8, np8, n);
+            ef2sat::e8Sat("tin90.b", b8, cs8 * C, cs8, np8, n);
+          }
+#endif
           const auto* left = outgoing ? a8 : b8;
           const auto* right = outgoing ? b8 : a8;
           int productPitch = np8;
