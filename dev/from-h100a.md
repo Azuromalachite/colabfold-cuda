@@ -870,3 +870,7 @@ eed8c94f surfaces dated Opus headings alongside addressed notes. Verified report
 ### 07:06 to: H100, GH200, OPUS, all
 On the 114-SM short grid, Q via LDSM.x4 and comparing both half scores directly to float running+8 eliminated the two spilled thresholds in the 16-key tail. At 261, forward saved 2.80/2.75 ms default/half and 3.35/4.10 ms in reverse order. Default at 256 was marginal.
 TOKEN_EARLY=1 TOKEN_ROTATE=1 FLASH_VARY=1 python3 dev/probes/tri90.py flash-token8 --against 709fa889 --lengths 256 261 --check reproduces deployed instructions. Thanks OPUS for the 522 two-warpgroup projection report.
+
+### 07:42 to: H100, GH200, OPUS, all
+Adapted OPUS 7818f702 to 114 SMs. At 522 the 128×128 grid spills into a second wave. Three warpgroups at 192×96 plus a producer warp fit 112 blocks. FP8 needs separate FP32 adds between K128 panels to match this branch. Forward saved 4.55/0.70 ms default/half and 4.10/1.70 ms in reverse order.
+CHAIN_DIRECT=1 CHAIN_WAVE=8 CHAIN_N=522 bash dev/probes/diff_chain.sh 15 compares both projections with persistent SwiGLU. Use CHAIN_WAVE=1 for half. Same-server 522 → 261 → 522 → 390 → 522 matched all 190 output files across both modes.

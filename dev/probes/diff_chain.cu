@@ -2,6 +2,7 @@
 // down projection into the next residual update. No token attention here.
 #include <cuda.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <algorithm>
@@ -32,6 +33,7 @@ template<class T> T* wpool(size_t);
 #include "diffpdl.cuh"
 #include "upswiglu90.cuh"
 #include "denoisegemm90.cuh"
+#include "outproj90.cuh"
 #include "norm.cuh"
 
 static unsigned seed = 83;
@@ -57,6 +59,24 @@ static void checkBlas(cublasStatus_t status) {
   }
 }
 
+// Use the production cuBLASLt plan for the original FP8 down projection.
+template<class T> T* scratch(const char*, size_t bytes) {
+  static T* p = nullptr;
+  if (bytes > (32u << 20)) exit(2);
+  if (!p) CK(cudaMalloc(&p, 32u << 20));
+  return p;
+}
+#define CB(op) checkBlas(op)
+#include "lt.cuh"
+#undef CB
+
+template<class T>
+__global__ void permutePairs(const T* w, T* packed, int k) {
+  const int i = blockIdx.x * 256 + threadIdx.x, n = i / k;
+  const int dest = (n & ~31) | ((n & 6) << 2) | ((n >> 2) & 6) | (n & 1);
+  packed[dest * k + i % k] = w[i];
+}
+
 // Convert each block's [K,768] weight matrix to [768,K] for W @ X^T.
 __global__ void packWave(const half* w, half* wt, int k) {
   int j = blockIdx.x * 256 + threadIdx.x;
@@ -71,10 +91,15 @@ void bench(FILE* file, int mode = 0) {
   const int n = getenv("CHAIN_N") ? atoi(getenv("CHAIN_N")) : 261;
   if (n < 200 || n > 1400) { fprintf(stderr, "expected 200..1400 tokens\n"); exit(2); }
   const int rows = Wide ? (5 * n + 15) / 16 * 16 : 5 * n, len = rows * D;
-  const bool quad = E8 && solo && getenv("CHAIN_QUAD") && atoi(getenv("CHAIN_QUAD"));
+  const bool direct = Wide && getenv("CHAIN_DIRECT") && atoi(getenv("CHAIN_DIRECT"));
+  if (direct && (solo || n < 519 || n > 537)) {
+    fprintf(stderr, "direct projection comparison expects a full chain at 519..537 tokens\n");
+    exit(2);
+  }
+  const bool quad = E8 && (direct || (solo && getenv("CHAIN_QUAD") && atoi(getenv("CHAIN_QUAD"))));
   const bool shortWave = Wide && rows >= (E8 ? 1232 : 1280) && rows <= 7 * 192;
   const bool ct = Wide ? shortWave || rows > 18 * 144 : getenv("CHAIN_CT") && atoi(getenv("CHAIN_CT"));
-  if (Wide && !shortWave && (E8 || !(ct ? rows <= 14 * 192 : rows > 18 * 104 && rows <= 19 * 104))) {
+  if (Wide && !direct && !shortWave && (E8 || !(ct ? rows <= 14 * 192 : rows > 18 * 104 && rows <= 19 * 104))) {
     fprintf(stderr, E8 ? "FP8 wave comparison expects 244..268 tokens\n" :
                     "wave comparison expects 253..268, 375..393 or 519..537 tokens\n");
     exit(2);
@@ -108,6 +133,20 @@ void bench(FILE* file, int mode = 0) {
     packWave<<<blocks * D * D / 256, 256, 0, STREAM>>>(wo, ot, D);
     packWave<<<blocks * D * I / 256, 256, 0, STREAM>>>(down, dt, I);
   }
+  T *outPerm = nullptr, *downPerm = nullptr;
+  if (direct) {
+    auto pack = [&](T* w, T*& dest, int k) {
+      CK(cudaMalloc(&dest, blocks * D * k * sizeof(T)));
+      permutePairs<<<blocks * D * k / 256, 256, 0, STREAM>>>(w, dest, k);
+    };
+    if constexpr (E8) {
+      pack(out8, outPerm, D);
+      pack(down, downPerm, I);
+    } else {
+      pack(ot, outPerm, D);
+      pack(dt, downPerm, I);
+    }
+  }
   auto x = init<T>(len, solo ? (E8 ? 24.f : 1.5f) : 0.f), z = init<T>(len * 2, 0);
   auto y = init<half>(len, 0), gate = init<half>(n * ldg, 2), affine = init<half>(n * lds, 2);
   auto act = init<float>(len, 0), initial = init<float>(len, 2);
@@ -117,12 +156,13 @@ void bench(FILE* file, int mode = 0) {
       else if (ct) upsw90::runCt(x, up + i * size, z, rows, 1.f / 4096, 4.f);
       else upsw90::launchPers<128, 4>(x, up + i * 2 * D * I, z, rows, D, I, 1.f / 4096, 4.f);
     } else {
-      if (ct) upsw90::runCt(x, up + i * size, z, rows);
+      if (direct) dgemm90::launchTokenProduct<true>(x, up + i * size, z, rows);
+      else if (ct) upsw90::runCt(x, up + i * size, z, rows);
       else upsw90::launchPersF16<128, 4>(x, up + i * 2 * D * I, z, rows, D, I);
     }
   };
   auto run = [&] {
-    const bool pipeline = !Wide || shortWave || mode;
+    const bool pipeline = direct ? !E8 : !Wide || shortWave || mode;
     diffpdl::Scope overlap(!solo && pipeline);
     for (int i = 0; i < blocks; ++i) {
       auto norm = [&](int r) {
@@ -151,6 +191,26 @@ void bench(FILE* file, int mode = 0) {
         }
       };
       if (!solo) norm(2 * i);
+      if (direct) {
+        auto compare = [&](auto width, T* in, T* perm, bool useDirect) {
+          constexpr int K = decltype(width)::value;
+          const int offset = i * D * K;
+          if (useDirect) {
+            dgemm90::launchDirect<K>(in, perm + offset, y, rows, E8 ? 1.f / 1024 : 1.f);
+          } else if constexpr (!E8) {
+            dgemm90::launchWave<144, K>(in, (K == D ? ot : dt) + offset, y, rows);
+          } else if constexpr (K == D) {
+            outproj90::launch<2, 152, true>(in, out8 + offset, y, rows, 1.f / 1024);
+          } else {
+            fp8GemmTN(D, rows, K, 1.f / 1024, down + offset, K, 0, in, K, 0, y, D, 0, 1, CUDA_R_16F);
+          }
+        };
+        compare(std::integral_constant<int, D>{}, x, outPerm, mode & 1);
+        norm(2 * i + 1);
+        upProject(i);
+        compare(std::integral_constant<int, I>{}, z, downPerm, mode & 2);
+        continue;
+      }
       if constexpr (Wide && E8) {
         if (!solo) {
           auto w = out8 + i * D * D;

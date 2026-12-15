@@ -474,6 +474,20 @@ the down projection and mode 3 switches both. The script runs
 0, 3, 1, 2, 3, 0 for each requested mask, comparing the residuals
 to the first mode 0 run.
 
+For 519–537 tokens, use `CHAIN_DIRECT=1` with the same mode bits
+to compare the 192×96 direct stores with the original projections.
+The control uses 144-row tiles for half. For FP8 it uses 152-row
+tiles for the attention output and the production cuBLASLt plan
+for the down projection. Both arms use the persistent SwiGLU kernel.
+Only the half chain uses programmatic dependent launches. Weight
+packing happens before capture. The script compares the accumulated
+residual bytes after every batch, including warmup.
+
+```bash
+CHAIN_DIRECT=1 CHAIN_WAVE=8 CHAIN_N=522 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 15
+CHAIN_DIRECT=1 CHAIN_WAVE=1 CHAIN_N=522 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 15
+```
+
 ### Check the short and persistent SwiGLU projections
 
 ```bash

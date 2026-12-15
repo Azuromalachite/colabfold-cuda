@@ -1587,10 +1587,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   T* tn = noResidual ? scratch<T>("dt.tn", prows * C) : x;
   int I = C * factor;
   bool anyUp = hasW(Tn + ".superBlocks.0.blocks.0.ffwAToB");
-  // In these two windows the half output and down projections each
-  // occupy 6 x 19 CTAs.
+  // The half output and down projections use 6 x 19 CTAs at 390
+  // and 8 x 14 at 522. The latter grid also fits FP8.
   const bool wave104 = grows > 18 * 104 && grows <= 19 * 104;
-  const bool wave144 = grows > 18 * 144 && grows <= 14 * 192;
+  const bool directRows = grows > 2592 && grows <= 14 * 192;
   // Sixteen channel tiles per row. Only use the measured, nearly
   // full 2-, 3- and 5-wave grids on the 114-SM H100.
   const int qkvRows = (int)((grows + 191) / 192);
@@ -1598,10 +1598,28 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                              NS == 5 && C == 768 && Wd == 768 && !tok && !shardedQ &&
                              !ADA_RAW && !noResidual && !anyUp && handQkv &&
                              (dgemm90::stageMask() & 4) && hopperKernels() && tri90::smCount() == 114;
-  const bool wideChain = (wave104 || wave144) && std::is_same_v<T, half> && NS == 5 &&
+  const bool wideChain = (wave104 || directRows) && std::is_same_v<T, half> && NS == 5 &&
                          C == 768 && Wd == 768 && I == 1536 && !tok && !shardedQ &&
                          !ADA_RAW && !noResidual && !anyUp && !fp8TriHopper() &&
                          (dgemm90::stageMask() & 10) == 10 && tri90::smCount() == 114;
+  const bool direct8 = persistentQkv && directRows && I == 1536 && fp8TriHopper();
+  // A server can alternate between ordinary and direct-store grids.
+  // Cache each weight by its layout as well as its source address.
+  auto projection8 = [&](const half* w, int k, bool direct) {
+    static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> packed[2];
+    static const bool hook = (FORGET_HOOKS.push_back([] { packed[0].clear(); packed[1].clear(); }), true);
+    (void)hook;
+    auto& w8 = packed[direct][w];
+    if (!w8.first) {
+      const half* km = direct ? ptc::kMajor<true>(w, k, C) : ptc::kMajor(w, k, C);
+      const size_t e = (size_t)k * C;
+      const float mx = tri90::absMaxH(km, e);
+      w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+      w8.first = tri90_wpool8(e);
+      tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
+    }
+    return w8;
+  };
   diffpdl::Scope overlap(chain || wideChain);
   T* wide = scratch<T>("dt.wide", prows * (anyUp ? 3 : 2) * I);
   T* gated = scratch<T>("dt.gated", prows * I);
@@ -1749,21 +1767,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     // (chai has no gating query: its zero weights gate by exactly 0.5, undone here)
     if (grows && o8) {
       if constexpr (std::is_same_v<T, half>) {
-        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
-        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
-        (void)hook;
-        const half* wo = Wh(B + ".Transition2");
-        auto& w8 = packed8[wo];
-        if (!w8.first) {                                   // [C (n)][Wd (k)] e4m3 at a power of two
-          const half* km = ptc::kMajor(wo, Wd, C);
-          const size_t e = (size_t)Wd * C;
-          const float mx = tri90::absMaxH(km, e);
-          w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-          w8.first = tri90_wpool8(e);
-          tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
-        }
+        const bool direct = direct8 && (dgemm90::stageMask() & 1);
+        auto w8 = projection8(Wh(B + ".Transition2"), Wd, direct);
         const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
-        if (dgemm90::useFp8Out((int)grows, Wd, C)) {
+        if (direct) {
+          dgemm90::launchDirect<768>(o8, w8.first, att, (int)grows, outAlpha);
+        } else if (dgemm90::useFp8Out((int)grows, Wd, C)) {
           if (chain) dgemm90::launchWave8<768>(o8, w8.first, att, (int)grows, outAlpha);
           else dgemm90::runFp8Out(o8, w8.first, att, (int)grows, outAlpha);
         } else if (NS == 5 && C == 768 && Wd == 768 && grows > 1536 && grows <= 19 * 152 &&
@@ -1779,9 +1788,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       bool oDone = false;
       if constexpr (std::is_same_v<T, half>) {
         if (wideChain) {
-          const half* w = ptc::kMajor(Wh(B + ".Transition2"), Wd, C);
+          const half* w = directRows ? ptc::kMajor<true>(Wh(B + ".Transition2"), Wd, C)
+                                     : ptc::kMajor(Wh(B + ".Transition2"), Wd, C);
           if (wave104) dgemm90::launchWave<104, 768>(at(o, Wd), w, at(att, C), (int)grows);
-          else dgemm90::launchWave<144, 768>(at(o, Wd), w, at(att, C), (int)grows);
+          else dgemm90::launchDirect<768>(at(o, Wd), w, at(att, C), (int)grows);
           oDone = true;
         } else if (!tok && !ADA_RAW && dgemm90::useF16Out((int)grows, Wd, C)) {
           const half* w = ptc::kMajor(Wh(B + ".Transition2"), Wd, C);
@@ -1874,26 +1884,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>) {
         static const bool on = fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")));
         if (on && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
-          static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
-          static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
-          (void)hook;
-          const half* w2 = Wh(B + ".ffwTransition2");
-          auto& w8 = packed8[w2];
-          if (!w8.first) {                                   // [C (n)][I (k)] e4m3 at a power of two
-            const half* km = ptc::kMajor(w2, I, C);
-            const size_t e = (size_t)I * C;
-            const float mx = tri90::absMaxH(km, e);
-            w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-            w8.first = tri90_wpool8(e);
-            tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
-          }
+          const bool direct = direct8 && (dgemm90::stageMask() & 2);
+          auto w8 = projection8(Wh(B + ".ffwTransition2"), I, direct);
           if (!upSw90Done) {
             SWIGLU_E8 = downScale;
             swiglu<T>(wide, gated, krows, I, up);
             SWIGLU_E8 = 0.f;
           }
           const float downAlpha = 1.f / (downScale * w8.second);
-          if (dgemm90::useFp8Down((int)grows, I, C)) {
+          if (direct) {
+            dgemm90::launchDirect<1536>(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
+          } else if (dgemm90::useFp8Down((int)grows, I, C)) {
             if (chain) dgemm90::launchWave8<1536>(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
             else dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
           } else
@@ -1905,9 +1906,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!upSwF16Done) swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
         if constexpr (std::is_same_v<T, half>) {
           if (wideChain) {
-            const half* w = ptc::kMajor(Wh(B + ".ffwTransition2"), I, C);
+            const half* w = directRows ? ptc::kMajor<true>(Wh(B + ".ffwTransition2"), I, C)
+                                       : ptc::kMajor(Wh(B + ".ffwTransition2"), I, C);
             if (wave104) dgemm90::launchWave<104, 1536>(at(gated, I), w, at(proj, C), (int)grows);
-            else dgemm90::launchWave<144, 1536>(at(gated, I), w, at(proj, C), (int)grows);
+            else dgemm90::launchDirect<1536>(at(gated, I), w, at(proj, C), (int)grows);
             downDone = true;
           } else if (wave152 && I == 1536 && (dgemm90::stageMask() & 2)) {
             const half* w = ptc::kMajor(Wh(B + ".ffwTransition2"), I, C);

@@ -878,6 +878,127 @@ __device__ __forceinline__ void qkvRelease(uint64_t* b) {
                :: "r"(smem_u32(b)) : "memory");
 }
 #endif
+// Adapted from 7818f702. On 114 SMs, 14 x 8 tiles fit one wave.
+// The weight packer swaps pairs and lanes within each group of 32,
+// so each lane can store eight contiguous channels without staging Y.
+struct DirectP {
+  CUtensorMap tmX, tmW;
+  half* out;
+  int rows;
+  float alpha;
+};
+
+template<int K, bool E8>
+__global__ void __launch_bounds__(416, 1)
+directK(const __grid_constant__ DirectP p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int M = 192, N = 96, ST = E8 ? 4 : 5, BK = E8 ? 128 : 64;
+  constexpr int panels = K / BK, A = M * 128, B = N * 128;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  auto w = sm + ST * A;
+  auto full = reinterpret_cast<uint64_t*>(sm + ST * (A + B));
+  auto empty = full + ST;
+  const int tid = threadIdx.x, wg = tid / 128, lane = tid % 32;
+  const int row = blockIdx.y * M, col = blockIdx.x * N;
+  if (tid == 384) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      mbar_init(full + s, 1);
+      mbar_init(empty + s, 12);
+    }
+    fence_barrier_init();
+  }
+  __syncthreads();
+  if constexpr (!E8) {
+    // The half chain overlaps launches. Only W is ready before the wait.
+    if (tid == 384) {
+#pragma unroll
+      for (int s = 0; s < ST; ++s) {
+        mbar_expect(full + s, A + B);
+        tma_load_2d(w + s * B, &p.tmW, full + s, s * BK, col);
+      }
+    }
+    diffpdl::depend();
+  }
+  if (wg == 3) {
+    if (tid != 384) return;
+#pragma unroll
+    for (int ch = 0; ch < panels; ++ch) {
+      const int s = ch % ST;
+      if (ch >= ST) mbar_wait(empty + s, (ch / ST - 1) & 1);
+      if (E8 || ch >= ST) {
+        mbar_expect(full + s, A + B);
+        tma_load_2d(w + s * B, &p.tmW, full + s, ch * BK, col);
+      }
+      tma_load_2d(sm + s * A, &p.tmX, full + s, ch * BK, row);
+    }
+    return;
+  }
+  const uint32_t ax = smem_u32(sm) + __shfl_sync(~0u, wg, 0) * 8192, aw = smem_u32(w);
+  float acc[N / 2] = {};
+#pragma unroll
+  for (int ch = 0; ch < panels; ++ch) {
+    const int s = ch % ST;
+    mbar_wait(full + s, (ch / ST) & 1);
+    if constexpr (E8) {
+      // Preserve cuBLASLt's FP32 additions between 128-channel panels.
+      float part[N / 2];
+      stepFp8<N, 0>(part, ax + s * A, aw + s * B);
+      wgmma_wait<0>();
+      if (ch + ST < panels && lane == 0) qkvRelease(empty + s);
+#pragma unroll
+      for (int i = 0; i < N / 2; ++i) acc[i] += part[i];
+    } else {
+      constexpr int hold = K == 768 ? 1 : 2;
+      if (ch == 0) stepF16<N, 0>(acc, ax, aw);
+      else stepF16<N, 1>(acc, ax + s * A, aw + s * B);
+      if (ch >= hold && ch - hold + ST < panels) {
+        wgmma_wait<hold>();
+        if (lane == 0) qkvRelease(empty + (ch - hold) % ST);
+      }
+    }
+  }
+  wgmma_wait<0>();
+  const float scale = E8 ? p.alpha : 1.f;
+#pragma unroll
+  for (int g = 0; g < N / 32; ++g) {
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      const int r = row + tid / 32 * 16 + lane / 4 + side * 8;
+      if (r < p.rows) {
+        const float* a = acc + g * 16 + side * 2;
+        auto pair = [&](int i) { return pack_h2(a[i] * scale, a[i + 1] * scale); };
+        const int c = col + g * 32 + (lane % 4) * 8;
+        *reinterpret_cast<uint4*>(p.out + r * 768 + c) = make_uint4(pair(0), pair(4), pair(8), pair(12));
+      }
+    }
+  }
+#endif
+}
+
+template<int K, class T>
+inline void launchDirect(const T* x, const T* w, half* out, int rows, float alpha = 1.f) {
+  static_assert(K == 768 || K == 1536);
+  constexpr bool E8 = sizeof(T) == 1;
+  constexpr auto type = E8 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : CU_TENSOR_MAP_DATA_TYPE_FLOAT16;
+  constexpr int bytes = (E8 ? 4 : 5) * (192 + 96) * 128 + 128;
+  auto kernel = directK<K, E8>;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    ready = true;
+  }
+  DirectP p{};
+  makeMap2D(&p.tmX, type, x, K, rows, K * sizeof(T), 128 / sizeof(T), 192);
+  makeMap2D(&p.tmW, type, w, K, 768, K * sizeof(T), 128 / sizeof(T), 96);
+  p.out = out;
+  p.rows = rows;
+  p.alpha = alpha;
+  dim3 grid(8, (rows + 191) / 192);
+  if constexpr (E8) kernel<<<grid, 416, bytes, STREAM>>>(p);
+  else diffpdl::launch(diffpdl::Projection, kernel, grid, 416, bytes, p);
+}
+
 struct QkvP {
   CUtensorMap tmW, tmX;
   int M;

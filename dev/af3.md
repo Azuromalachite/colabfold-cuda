@@ -12128,3 +12128,88 @@ the separate 256 and reverse-order runs. The six half audits
 resolved 342,463 launches with zero narrow instructions.
 AF3, EF2 and AF2 gates passed. The AF3 bond check used local CCD
 records.
+
+### H100 PCIe, direct 192×96 output and down projections at 522 tokens
+
+Opus 7818f702 uses two warpgroups per 128×128 tile. At 2,624
+padded rows this launches 126 blocks. On 114 SMs the last twelve
+blocks cost a second wave. Three warpgroups per 192×96 tile
+give 14×8 blocks. A separate warp recycles shared memory after
+all twelve consumer warps have released the panel. The existing
+QKVG weight permutation puts four half pairs in each lane. Each
+lane writes 16 bytes at once, with a row check on the last tile.
+
+* The first half probe gave 15.79 / 31.01 µs at 128×128 versus
+  9.78 / 17.05 with the previous 144×128 transposed grid. Here
+  and below the widths are 768 / 1536. Changing to 192×96 with
+  six stages gave 9.50 / 16.77. With full unrolling the next
+  run took 10.24 / 17.96 versus 10.57 / 18.27. Traversing row
+  tiles first raised these to 10.90 / 21.47.
+* The first FP8 attempt carried one accumulator through all the
+  panels. This was faster but changed synthetic outputs. Discarded.
+  Restart WGMMA at each 128-channel panel and add its result in
+  FP32 in order, as in the previous output projection and cuBLASLt.
+  With two alternating fragments, ptxas spilled over 1,500 bytes
+  per thread for the down projection and it took 30.70 µs. A single
+  fragment with a dedicated producer took 10.39 µs and matched.
+* Move the initial synchronization before weight prefetch. The
+  half producer can issue five weight loads while the previous
+  grid finishes. Each warpgroup keeps one or two groups in flight.
+  The ordinary FP8 launches can issue X and W together. Four stages
+  gave 6.23 / 10.66 µs vs 6.33 / 11.62 at six. Keep four stages
+  for FP8 and five for half. Only use these schedules in the
+  519–537 token five-sample window on 114 SMs. Server caches
+  distinguish ordinary and permuted projection weights.
+
+At 522, the production-header microbench rotated 24 addresses.
+All six padded heights passed byte checks, including three scales
+and stress inputs for FP8. No spills. Times in µs.
+
+| Projection | Tensor | Stream | Control | Direct |
+|---|---:|---:|---:|---:|
+| FP8 output | 2.08 | 3.37 | 6.62 | 6.20 |
+| FP8 down | 4.16 | 4.70 | 10.39 | 9.18 |
+| Half output | 4.16 | 4.70 | 9.21 | 9.05 |
+| Half down | 8.33 | 7.38 | 18.12 | 18.00 |
+
+The five-kernel probe in dev/probes/tri90.md now has a
+`CHAIN_DIRECT=1` comparison with the persistent up projection.
+At 522, mode 0 versus 3 gave 48.19 / 48.78 → 45.52 / 45.45 µs
+for FP8 and 72.40 / 71.50 → 71.21 / 70.98 µs for half. Each
+combination of direct stores gave identical residual bytes.
+
+The standalone and release code sections matched for half output
+and FP8 down. For FP8 output and half down there were differences
+in integer or uniform instructions and padding. I also loaded the
+four kernels from the release cubin through the CUDA driver. All
+six padded heights matched the same references. At 2,624 rows
+default gave 6.65 → 6.52 and 10.65 → 9.59 µs. Half gave 9.42 →
+9.51 and 18.11 → 18.17 µs. Use the complete chain to judge half.
+
+Warm forward medians in ms, f94bc87f to candidate. Baseline is
+28175e1d default. Each call took one complex with MSA through
+11 passes and 200 diffusion steps with five samples.
+
+| Tokens | ABBA blocks | Baseline | Default | --no-fp8 |
+|---|---:|---:|---:|---:|
+| 261 | 6 | 1371.30 | 828.80 → 829.60 | 978.40 → 976.15 |
+| 390 | 4 | 2588.40 | 1603.35 → 1602.40 | 1821.75 → 1823.40 |
+| 522 | 4 | 4217.00 | 2515.50 → 2510.95 | 2854.50 → 2853.80 |
+| 783 | 2 | 9491.30 | 5668.40 → 5668.85 | 6537.55 → 6538.85 |
+| 1305 | 2 | 28802.10 | 18159.95 → 18168.00 | 19525.60 → 19522.55 |
+
+At 522, diffusion fell 840.30 → 834.10 ms default and 958.70 →
+957.35 ms half. Five separate BAAB blocks gave forward 2519.35 →
+2515.25 ms default and 2857.45 → 2855.75 ms half. Comparing
+two-call means per block, diffusion improved in all nine blocks
+per mode and forward in eight default and six half. In the
+profiled default calls, output fell 39.92 → 38.03 ms and down
+61.47 → 51.34 ms. The two projections ran 4,800 times each.
+No changed kernels ran at the four other lengths in either mode.
+
+The primary geometric means were 1.64757× and 1.45203×. Including
+390 gives 1.64107× and 1.44548×. All 1,672 candidate output files
+matched bytewise. Also checked 522, 261, 522, 390, 522 on a single
+server per mode. All 190 files matched. The five half audits
+resolved 285,373 launches with zero narrow instructions. AF3,
+EF2 and AF2 gates passed. The AF3 bond check used local CCD records.

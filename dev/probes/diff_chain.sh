@@ -14,9 +14,10 @@ i = src.index("\ngatedAddAdaLnSamplesK(")
 print(src[src.rindex("template <", 0, i):src.index("\n}", i) + 2])
 PY
 } >"$d/norm.cuh"
+sed -n '/^inline void fp8GemmTN(/,/^}/p' af3/src/tricontract.cuh >"$d/lt.cuh"
 build_probe() {
   nvcc -arch=sm_90a -O2 -std=c++17 --use_fast_math -I"$2" -I"$d" -Iaf3/src \
-    dev/probes/diff_chain.cu -o "$d/$1" -lcuda -lcublas
+    dev/probes/diff_chain.cu -o "$d/$1" -lcuda -lcublas -lcublasLt
 }
 if [[ ${1:-} == check-up ]]; then
   build_probe probe "${CHAIN_VARIANT:-af3/src}"
