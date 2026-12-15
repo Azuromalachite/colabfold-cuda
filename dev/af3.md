@@ -4406,3 +4406,13 @@ maxima and quantisation cost more than its 64 MMAs a warp, redone by each of the
 s8 rows from ti8w, and its 16-column chunks are half the MMA's k32; a 32-column scale costs ~128 conversions per 16 MMAs,
 a 128-column one 32 KB more of ti8w's shared memory (a block an SM), and a separate quantise pass ~280 us a call against
 ~170 saved. Not taken.
+
+### Every family at 261 tokens on this tip, and pwal8K under Nsight Compute (A100, 2026-12-15)
+
+Protocol (5CAJ + its alignment, 10 recycles, 5 x 200 steps, best of 3), trunk / diffusion / total ms: af3 803 / 822 / 1,666;
+openbind0 826 / 868 / 1,735; rosettafold3 862 / 833 / 1,739; boltz2 1,500 / 915 / 2,479; chai1 1,772 / 583 / 2,429;
+protenix2 1,827 / 866 / 2,738; mol1 2,676 / 869 / 3,655; opendde 2,824 / 1,465 / 4,448; intellifold2 4,288 / ~950 / 5,276.
+Boltz-2's trunk over AF3's 128-channel one is its MSA module (7,721 rows): `pwal8K` 4.96 ms x 44 (218 ms), the outer
+product mean's contraction 2.06 ms x 88 (181), the f32 MSA transition 67. pwal8K in Nsight Compute: L2 52% busy at 93% hits,
+DRAM 15%, SM 40%, 25% occupancy (two blocks an SM) and 9.8 cycles an issued instruction - latency-bound, not on its
+projections' weight reads from L2 (~96 KB a block); its geometry was swept on 2026-12-13 (above).
