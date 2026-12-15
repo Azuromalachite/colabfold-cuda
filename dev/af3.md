@@ -12813,3 +12813,88 @@ from alternating 522/261/522/261/522 in both modes. All five
 --no-fp8 traces resolved every kernel with zero narrow instructions.
 Default traces found narrow instructions at each length. AF3, EF2
 and AF2 gates passed with local CCD records for AF3 bonds.
+
+### Four short rows per tile with sector stores in tin90, H100 PCIe
+
+At 522 default the triangle input spent about 163 ms in 1,184 calls.
+Reading the BF16 pair and writing two FP8 planes once costs at least
+71.6 µs per call at 1.949 TB/s, before padding and weight reads.
+Only 10 of the last 64 positions are live. Pack four such rows into
+one tile, reducing 4,698 tiles to 4,307 or 14 waves of 342 workers
+to 13. Reuse the no-gate input stage for a full 32-byte store per
+row as in Opus 52adb320. The first 16 bytes contain the permuted
+projection. The remaining 16 are zeros written in shared memory
+once and reused for the second 64 channels, after the first TMA
+stores finish reading. A separate specialization keeps the existing
+16-byte layout for pitches 208 and 272.
+
+Isolated 522 medians in µs, outgoing and transposed. Each row has
+its own control from c770616e to account for varying clocks.
+
+| Layout | Outgoing | Transposed |
+|---|---:|---:|
+| Short tiles with separate strided zero stores | 132.78 → 139.62 | 139.58 → 145.39 |
+| Omit the high 16 bytes for the bounded tc528 reader | 137.69 → 134.23 | 141.29 → 137.40 |
+| Compile out the whole zero loop | 134.96 → 132.52 | 139.31 → 136.31 |
+| Short tiles first, no zero loop | 132.92 → 145.25 | 136.63 → 147.09 |
+| Column order, no zero loop | 130.64 → 134.00 | 137.29 → 136.67 |
+| Full sector, initial probe | 131.65 → 125.50 | 139.76 → 133.26 |
+
+The full sector avoids partial stores and still zeros all columns for
+other readers. Extending the same layout to 16-byte edges cost about
+6% at 261 and 10% at 193. Runtime selection reduced this to 1% at 261.
+Compile-time selection took 141 registers with no spills. Run
+`TIN_REF=c770616e bash dev/probes/toutgin90.sh --input 261 522`.
+At 522 it gave 138.27 → 131.78 and 138.83 → 132.83, about 1.85× the
+live HBM estimate. Across both directions at all 16 lengths from
+513 to 528 the mean of the medians went from 139.44 to 133.56.
+
+The probe poisons the last sector after first use. A 16-byte store
+without padding writes failed on exactly 522 × 128 × 16 = 1,069,056
+bytes per plane. Check every live byte including the final permuted
+group of 16. The old projection can produce negative zero in padding,
+so allow only zero sign differences beyond that group or in padded
+rows. All 100 comparisons passed, including varying masks, bias,
+AF3_TIN_ROWS=0, AF3_LP32=0, AF3_TIN3=0 and half controls.
+A local control forcing 288 pitch at 257–268 passed 24 additional
+comparisons. At 261 that configuration went from 36.62 to 35.67
+and 38.11 to 37.24 µs. Normal 261 dispatch uses pitch 272.
+
+The standalone build and release had the same register count but
+different code. For a direct check, extract each release cubin with
+cuobjdump -xelf all. In the local probe's launchThree, use cuModuleLoad
+and cuModuleGetFunction for the control's 3-group FP8 Params and
+the candidate's 3-group wide EdgeParams. Set the dynamic shared memory
+attribute and pass the existing by-value argument to cuLaunchKernel
+on the same stream and grid. Both release kernels matched on all 32
+direction/length cases. Their medians averaged 142.88 → 136.73 µs.
+At 522 they gave 142.21 → 136.63 and 142.73 → 136.88.
+
+In six profiled 522 calls per arm, the default projection went from
+161.71 to 155.29 ms over 1,184 calls. The compiler also changed an
+unrelated directK<768,true> binary, 37.85 → 37.69 ms. The half
+projection used identical instructions after accounting for the new
+template argument. Four reverse-order BAAB blocks gave full forward
+medians 2489.35 → 2484.70 ms default, 2839.35 → 2838.95 half.
+
+Warm forward medians in ms on H100 PCIe, c770616e → this build.
+ABBA with 6/4/4/2/2 blocks respectively, one complex, 11 passes,
+200 steps, five samples. Both ratios use default 28175e1d.
+
+| Tokens | Baseline | Default old → new | Half old → new | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 828.2 → 825.95 | 978.35 → 978.0 | 1.6603 | 1.4021 |
+| 390 | 2588.4 | 1603.2 → 1603.65 | 1818.35 → 1823.1 | 1.6141 | 1.4198 |
+| 522 | 4217.0 | 2489.45 → 2484.25 | 2835.85 → 2837.1 | 1.6975 | 1.4864 |
+| 783 | 9491.3 | 5668.85 → 5667.85 | 6538.45 → 6536.8 | 1.6746 | 1.452 |
+| 1305 | 28802.1 | 18177.55 → 18161.05 | 19569.25 → 19579.2 | 1.5859 | 1.4711 |
+
+Geometric means over 261/522/783/1305 were 1.6540× default and
+1.4525× half. Including 390 gives 1.6460× and 1.4459×. The wide
+path ran only at 522 default. Treat changes at other lengths and
+in half as run variation. All 1,672 candidate output files matched
+byte for byte, plus 190 files alternating 522/261/522/261/522 in
+the same process per mode. All five half traces resolved every
+kernel with zero narrow instructions. All five default traces
+found narrow instructions. AF3, EF2 and AF2 gates passed, with
+local CCD records for the AF3 bond check.

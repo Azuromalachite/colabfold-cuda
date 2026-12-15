@@ -53,11 +53,10 @@ __device__ __forceinline__ void prod(float (&acc)[64], const uint32_t (&fa)[KS][
 
 struct EdgeParams : Params {
   CUtensorMap aEdge, bEdge;
-  uint8_t *a, *b;
   int body;
 };
 
-template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R>
+template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool WIDE = false>
 __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p) {
 #if LF_GIN90
   constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
@@ -85,18 +84,6 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
     }
   }
   __syncthreads();
-  if constexpr (EDGE) {
-    // At Lp=288, the contraction reads 16 more columns than the short
-    // tiles write. Scratch may be shared between captured passes.
-    const int pad = p.tilesRow * 64 + 16;
-    if (pad < p.Lp) {
-      for (int k = blockIdx.x * RR * 128 + tid; k < C * p.L; k += gridDim.x * RR * 128) {
-        const int offset = ((k / C) + (k % C) * p.Lp) * p.Lp + pad;
-        *reinterpret_cast<uint4*>(p.a + offset) = make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4*>(p.b + offset) = make_uint4(0, 0, 0, 0);
-      }
-    }
-  }
   const int stride = (int)gridDim.x * RR, first = (int)blockIdx.x * RR + wg;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
   const bool issuer = wiw == 0 && lane == 0;
@@ -233,7 +220,22 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
         }
         return;
       }
-      uint8_t* sA = stp + blk * 8192;      // [64 channels][64 positions] a, then b
+      // Opus 52adb320. Spread four rows across 32-byte sectors.
+      // Zero their high halves once. Block 1 reuses block 0's buffer
+      // after both stores have read it. Keep 16-byte edges packed.
+      const bool wide = WIDE && tail;
+      if (wide) {
+        if constexpr (piece == 0) {
+          barSync(1 + wg);
+#pragma unroll
+          for (int u = 0; u < 4; ++u)
+            *reinterpret_cast<uint4*>(stp + ((u * 128 + (tid & 127)) << 5) + 16) = make_uint4(0, 0, 0, 0);
+        } else if constexpr (blk == 1 && off == 0) {
+          if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+          barSync(1 + wg);
+        }
+      }
+      uint8_t* sA = wide ? stp : stp + blk * 8192;
       // a 16-bit element is one channel's two tokens (rows g and g + 8), so stmatrix.trans lays the warp's 16 tokens of a channel
       // down at once, in the order (0, 8, 1, 9, ...): the planes' token axis is the one the contraction sums over and a and b take
       // the same order, so the product is what it was. A matrix is one 8-column block - four a channels and their four b's - and
@@ -252,15 +254,16 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
           pk[m] = (uint32_t)(*reinterpret_cast<const uint16_t*>(&ea)) | ((uint32_t)(*reinterpret_cast<const uint16_t*>(&eb)) << 16);
         }
         const uint32_t ch = 4u * (uint32_t)(off + n4 + (lane >> 3)) + mch;
+        const uint32_t at = ((mrow & 1) ? 4096u : 0u) + ch * 64u + 16u * wiw;
         asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared.b16 [%0], {%1,%2,%3,%4};\n"
-                     :: "r"(su(sA) + ((mrow & 1) ? 4096u : 0u) + ch * 64u + 16u * wiw), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
+                     :: "r"(su(sA) + (wide ? 2 * at : at)), "r"(pk[0]), "r"(pk[1]), "r"(pk[2]), "r"(pk[3]) : "memory");
       }
       if constexpr (!store) return;
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
       if (issuer) {
         store3(tail ? maEdge : &p.ma, su(sA), j0, i, 64 * blk);
-        store3(tail ? mbEdge : &p.mb, su(sA) + 4096, j0, i, 64 * blk);
+        store3(tail ? mbEdge : &p.mb, su(sA) + (wide ? 8192 : 4096), j0, i, 64 * blk);
         asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
       }
     };
@@ -386,15 +389,15 @@ inline bool threeGroups() {
   static const bool on = !getenv("AF3_TIN3") || atoi(getenv("AF3_TIN3"));
   return on;
 }
-template <bool P16, class P>
+template <bool P16, bool WIDE = false, class P>
 inline bool launchThree(const P& p, int sms) {
   constexpr int bytes = Lay<false, 2, false, 3>::SMEM;
   static LF_TLS bool ready = false;
   if (!ready) {
-    smemAttrNamed((tin90K<false, 2, P, P16, 3>), bytes, "tin90K<3wg>");
+    smemAttrNamed((tin90K<false, 2, P, P16, 3, WIDE>), bytes, "tin90K<3wg>");
     ready = true;
   }
-  tin90K<false, 2, P, P16, 3><<<std::min((p.tiles + 2) / 3, sms), 384, bytes, STREAM>>>(p);
+  tin90K<false, 2, P, P16, 3, WIDE><<<std::min((p.tiles + 2) / 3, sms), 384, bytes, STREAM>>>(p);
   return true;
 }
 
@@ -480,12 +483,13 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
       p.tiles = L * p.tilesRow;
     }
     // Pack the final 1..16 positions of four rows into one 64-position tile.
-    // These lengths save a wave at 228 workers. With no gate, mt is available
+    // At 522 this reduces 14 waves of 342 workers to 13. Reuse mt
     // for the input map, whose strides put the short dimension first.
-    if (skipRows && sms == 114 && L < Lp && Lp <= (L / 64) * 64 + 32 && ((L >= 193 && L <= 207) || (L >= 257 && L <= 268))) {
+    const bool narrow = (L >= 193 && L <= 207 && Lp == 208) || (L >= 257 && L <= 268 && Lp == 272);
+    const bool wide = tin3 && ((L >= 257 && L <= 268 && Lp == 288) || (L >= 513 && L <= 528 && Lp == 544));
+    if (skipRows && sms == 114 && (narrow || wide)) {
       EdgeParams e{};
       static_cast<Params&>(e) = p;
-      e.a = a; e.b = b;
       e.tilesRow = L / 64;
       e.body = L * e.tilesRow;
       e.tiles = e.body + (L + 3) / 4;
@@ -494,9 +498,10 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
                          {T ? slow : fast, T ? fast : slow}, {64, 16, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
       auto edgeMap = [&](uint8_t* v) {
         return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, v, {(uint64_t)Lp, (uint64_t)Lp, C},
-                           {(uint64_t)Lp, plane}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+                           {(uint64_t)Lp, plane}, {wide ? 32u : 16u, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
       };
       e.aEdge = edgeMap(a); e.bEdge = edgeMap(b);
+      if (wide) return launchThree<false, true>(e, sms);
       if (tin3) return launchThree<false>(e, sms);
       static LF_TLS bool attrE = false;
       if (!attrE) { smemAttrNamed((tin90K<false, 3, EdgeParams>), (size_t)SM, "tin90K<edge>"); attrE = true; }
