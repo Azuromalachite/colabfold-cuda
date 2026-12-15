@@ -4480,3 +4480,14 @@ An INT8 GEMM here tops out near 275 TOP/s (its f16 result, 349 MB at 512, is hal
 "2x the bound" these kernels were held to is against a rate no form reaches. With the gating fused (3C columns written,
 not 5C) and an LN pass (~70 us at 512) the redesign might reach ~570 us at 512 - ~3% of IntelliFold-2's fold - and
 nothing at 256. Not built.
+
+### The pair attention against the public attention kernels (A100, 2026-12-15): already ahead, no redesign
+flashGrid2R<32, 2, 48, 2, 2> (pair bias, 4 heads of 32; ~10% of every AF3-family fold) against PyTorch 2.7's SDPA at the same
+shapes (dev/probes/a100-pair-attention-sdpa-reference.py), us a call / TFLOP/s:
+| tokens | flashGrid2R (bias) | FlashAttention-2 (no bias) | cuDNN (bias) | memory-efficient (bias) |
+|---|---|---|---|---|
+| 261 | 148 / 61 | 215 / 42 | 401 / 23 | 767 / 12 |
+| 522 | 704 / 103 | 1,043 / 70 | 1,863 / 39 | 5,295 / 14 |
+| 783 | 2,100 / 117 | 2,890 / 85 | 7,149 / 34 | 17,507 / 14 |
+1.4x ahead of FlashAttention-2 while also adding the bias; 8 and 16 heads scale the same. At head dimension 32 no public form
+approaches the tensor pipe, so the 20-40% of peak this reaches is not a gap a redesign is known to close.
