@@ -323,7 +323,11 @@ def main():
     parser.add_argument('--grid-rows', type=int,
                         help='probe a 96+ row chunk of flash8 or flash8-full at 721–832 tokens')
     parser.add_argument('--slice-rows', type=int,
-                        help='split only candidate flash-stream or flash16 launches, retaining the whole grid')
+                        help='by default split only candidate flash-stream or flash16 launches, retaining the whole grid')
+    parser.add_argument('--both-sliced', action='store_true',
+                        help='apply --slice-rows to the reference too, including partial four-row groups')
+    parser.add_argument('--short-batches', action='store_true',
+                        help='interleave 40 batches of two launches per arm for long flash16 or flash-stream probes')
     parser.add_argument('--linear-ln', action='store_true',
                         help='use the packed column transition with the standalone LayerNorm reduction order')
     parser.add_argument('--short-grid', action='store_true',
@@ -335,12 +339,16 @@ def main():
     args = parser.parse_args()
     if args.linear_ln and (args.kernel != 'transition-gated' or any(not 1 <= n % 64 <= 32 for n in args.lengths)):
         parser.error('--linear-ln needs transition-gated with 1–32 columns in the last tile')
+    if args.short_batches and args.kernel not in ('flash16', 'flash-stream'):
+        parser.error('--short-batches needs flash16 or flash-stream')
+    if args.both_sliced and args.slice_rows is None:
+        parser.error('--both-sliced needs --slice-rows')
     if args.slice_rows is not None and (
             args.kernel not in ('flash-stream', 'flash16') or not args.against or
-            min(args.lengths) <= 1024 or args.slice_rows % 4 or
+            min(args.lengths) <= 1024 or
             not 64 <= args.slice_rows <= min(args.lengths)):
         parser.error('--slice-rows needs --against and flash-stream or flash16 above 1024 tokens, '
-                     'with a multiple of four between 64 and n')
+                     'with 64 to n rows')
     if args.grid_rows is not None and (
             args.kernel not in ('flash8', 'flash8-full') or
             not 96 <= args.grid_rows <= min(args.lengths) or
@@ -507,6 +515,10 @@ def compare(parser, args, lengths, shape=None):
             env = dict(os.environ, TRI90_PLANE_ALIGN='h100a')
             option = 'forward' if args.kernel == 'out-in8' else 'earlyX'
             print(f'h100a {option}={int(shape)}', flush=True)
+        if args.both_sliced:
+            env['TRI90_BOTH_SLICED'] = '1'
+        if args.short_batches:
+            env = dict(env or os.environ, TRI90_SHORT_BATCHES='1')
         subprocess.run([exe, args.kernel, str(length), *modules, *(['--check'] if args.check else [])],
                        check=True, env=env)
 

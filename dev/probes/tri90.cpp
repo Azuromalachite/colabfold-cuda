@@ -264,6 +264,7 @@ int main(int argc, char** argv) {
     }
   };
   fl90::Params att{};
+  const bool bothSliced = std::getenv("TRI90_BOTH_SLICED") != nullptr;
   std::vector<fl90::Params> slices;
 #ifdef TOKEN_PROBE
   // Rotating inputs approximate the footprint of successive diffusion blocks.
@@ -341,11 +342,11 @@ int main(int argc, char** argv) {
     att.scale = d64 ? 0.125f : 0.1767766953f;
     att.outSc = gated ? (d64 ? 4.f : 8.f) : 1.f;
     att.noGate = !d64 && !gated;
-    // Retain full QKV and output storage. Slice only the candidate's
+    // Retain full QKV and output storage. By default slice only the candidate's
     // attention launches so both arms visit all rows of the same grid.
     if (const char* chunk = std::getenv("TRI90_FLASH_SLICE")) {
       const int cap = std::atoi(chunk);
-      if (cap < 64 || cap > n || cap % 4 || n <= 1024 || !(grid16 || name == "flash-stream") || argc - compare != 5)
+      if (cap < 64 || cap > n || n <= 1024 || !(grid16 || name == "flash-stream") || argc - compare != 5)
         return 2;
       for (unsigned first = 0; first < L; first += cap) {
         auto part = att;
@@ -613,7 +614,7 @@ int main(int argc, char** argv) {
       f.tm_w = k.layout == 64 ? map64 : map32;
     }
 #ifdef FLASH_PROBE
-    if (!slices.empty() && &k == &kernels.back()) {
+    if (!slices.empty() && (bothSliced || &k == &kernels.back())) {
       if (k.layout != 1) std::exit(2);
       for (auto& part : slices) {
         args[0] = &part;
@@ -644,21 +645,26 @@ int main(int argc, char** argv) {
   // Always discard at least one full round, even with no soak requested.
   const char* soakEnv = std::getenv("TRI90_SOAK_MS");
   const int soak = soakEnv ? std::atoi(soakEnv) : 0;
+  // Keep the launch count fixed while sampling faster than long power swings.
+  const bool shortBatches = (grid16 || name == "flash-stream") && std::getenv("TRI90_SHORT_BATCHES");
+  const int batch = shortBatches ? 2 : reps;
+  const int rounds = 10 * reps / batch;
+  const int mid = rounds / 2;
   double elapsed = 0;
   int measured = 0;
-  for (int r = 0; measured < 10; ++r) {
+  for (int r = 0; measured < rounds; ++r) {
     const bool record = r && elapsed >= soak;
     for (size_t idx = 0; idx < kernels.size(); ++idx) {
       auto& k = kernels[r % 2 ? idx : kernels.size() - 1 - idx];
       if (trans || fusion || oi) CK(cuMemcpyDtoD(z, original, pairBytes));
       CK(cuEventRecord(start, nullptr));
-      for (int j = 0; j < reps; ++j) launch(k, j);
+      for (int j = 0; j < batch; ++j) launch(k, j);
       CK(cuEventRecord(stop, nullptr));
       CK(cuEventSynchronize(stop));
       float ms;
       CK(cuEventElapsedTime(&ms, start, stop));
       elapsed += ms;
-      if (record) k.times.push_back(ms * 1000 / reps);
+      if (record) k.times.push_back(ms * 1000 / batch);
     }
     if (record) ++measured;
   }
@@ -674,7 +680,7 @@ int main(int argc, char** argv) {
     for (int round = 0; round < 6; ++round) {
       for (size_t idx = 0; idx < kernels.size(); ++idx) {
         auto& k = kernels[round % 2 ? idx : kernels.size() - 1 - idx];
-        const int count = std::max(1, int(ms * 2000. / (k.times[4] + k.times[5])));
+        const int count = std::max(1, int(ms * 2000. / (k.times[mid - 1] + k.times[mid])));
         const double before = energy();
         for (int j = 0; j < count; ++j) launch(k, j);
         CK(cuCtxSynchronize());
@@ -697,6 +703,7 @@ int main(int argc, char** argv) {
 #ifdef TOKEN_PROBE
   if (sets > 1) std::printf(" buffers=%d", sets);
 #endif
+  if (shortBatches) std::printf(" batches=%dx%d", rounds, batch);
   if (soak > 0) std::printf(" soak_ms=%d", soak);
   if (fp8) std::printf(" np=%u pitch=%u", np, pitch);
   // H100 PCIe calibration in dev/ef2.md. Minimum useful HBM traffic,
@@ -730,10 +737,21 @@ int main(int argc, char** argv) {
     l2 = (pairs*128.*512*6 + (gateTrans ? std::min(pairs, sms)*65536. : 0) +
           (gateTrans ? 2. : 1.)*activeBytes) / (78000.*sms);
   }
+  // A partial group in one launch cannot be completed by the next.
+  auto rowGroups = [&](int rows) {
+#ifdef FLASH_PROBE
+    if (!slices.empty()) {
+      int groups = 0;
+      for (const auto& part : slices) groups += (part.rows + rows - 1) / rows;
+      return groups;
+    }
+#endif
+    return (n + rows - 1) / rows;
+  };
   // Count one bias map per (block, head, query tile) visited. Spare
   // blocks can cross more than one such boundary on their final rows.
   auto biasBytes = [&](int rows) {
-    if (kernels.back().layout >= 0) return double(n)*n*2*heads*((n+rows-1)/rows);
+    if (kernels.back().layout >= 0) return double(n)*n*2*heads*rowGroups(rows);
     const int pairs = heads*qt, sets = sms/pairs, spare = sms%pairs;
     const int rg = (gridRows+rows-1)/rows;
     const int chunk = std::min(rg/sets, (rg*pairs+2*spare+sms-1)/sms);
@@ -774,7 +792,7 @@ int main(int argc, char** argv) {
   } else if (grid16) {
     const int rows = keep ? 1 : pair16 ? 2 : 4, sets = keep ? 1 : qt * rows / 4;
     const int last = (trimmed || n > 640) ? ((n-1)%64/16+1)*16 : !pair16 && (n-1)%64 < 16 ? 16 : 64;
-    const double scores = double((n+rows-1)/rows*rows) * heads * qt*64 * ((qt-1)*64+last);
+    const double scores = double(rowGroups(rows)*rows) * heads * qt*64 * ((qt-1)*64+last);
     const double channels = double(n)*n*128;
     tensor = scores * 72/371.6e6;
     hbm = (channels*6 + double(n)*n*8)/1.949e6 + channels*2/1.986e6;
@@ -785,7 +803,7 @@ int main(int argc, char** argv) {
     const int q = std::abs(kernels.back().layout), rows = 4 / q, sets = (qt+q-1)/q;
     const int last = (n-1) % 64 + 1;
     const int tail = q == 2 ? 64 : last <= 16 ? 16 : last <= 32 ? 32 : 64;
-    const double scores = double((n+rows-1)/rows*rows) * heads * sets*q*64 * ((qt-1)*64+tail);
+    const double scores = double(rowGroups(rows)*rows) * heads * sets*q*64 * ((qt-1)*64+tail);
     const double channels = double(n)*n*32*heads;
     tensor = scores * (32/703.3e6 + 40/371.6e6);
     hbm = (channels*(4+gated) + double(n)*n*2*heads)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;
@@ -804,6 +822,7 @@ int main(int argc, char** argv) {
 #ifdef FLASH_PROBE
   if (!slices.empty()) {
     std::printf(" slice_rows=%d launches=%zu", slices.front().rows, slices.size());
+    if (bothSliced) std::printf(" both_sliced");
     launchFloor *= slices.size();
   }
 #endif
@@ -844,10 +863,17 @@ int main(int argc, char** argv) {
     }
     std::printf(" byte-identical");
   }
+  // Check for a median split across clock states using all timed launches.
+  if (shortBatches && kernels.size() == 2) {
+    double ref = 0, test = 0;
+    for (float us : kernels.front().times) ref += us;
+    for (float us : kernels.back().times) test += us;
+    std::printf(" total_ratio=%.3fx", ref / test);
+  }
   float base = 0;
   for (auto& k : kernels) {
     std::sort(k.times.begin(), k.times.end());
-    float median = (k.times[4] + k.times[5]) * 0.5f;
+    float median = (k.times[mid - 1] + k.times[mid]) * 0.5f;
     std::printf("  %.2f us (%.2fx floor)", median, median / floor);
     if (!k.millijoules.empty()) {
       auto& mj = k.millijoules;

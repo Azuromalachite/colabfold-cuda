@@ -12213,3 +12213,71 @@ matched bytewise. Also checked 522, 261, 522, 390, 522 on a single
 server per mode. All 190 files matched. The five half audits
 resolved 285,373 launches with zero narrow instructions. AF3,
 EF2 and AF2 gates passed. The AF3 bond check used local CCD records.
+
+### Long streamed attention timing controls on H100 PCIe, 2026-12-15
+
+Run an unchanged kernel against itself before crediting small changes to
+`flash90K`. On d2b9ac12 the standard ten alternating batches of eight
+launches produced a repeatable false gain at 1,305 and 1,400 tokens and
+a false loss at 1,234. Both arms loaded the same cubin. Each trial used
+`FLASH_VARY=1 FLASH_QBIAS=1 TRI90_SOAK_MS=300` and `--check`.
+
+| Tokens | Three A/A ratios for flash16, median of ten batches |
+|---:|:---|
+| 1234 | 0.963, 0.969, 0.972 |
+| 1305 | 1.030, 1.040, 1.046 |
+| 1400 | 1.064, 1.062, 1.058 |
+
+`--short-batches` keeps 80 timed invocations per arm and interleaves
+40 pairs of two-launch batches. `total_ratio` divides summed CUDA event
+time for the reference by the candidate total. The final ratio still
+compares medians. Check both, reverse the arms and use warm folds for
+acceptance. The tests establish sensitivity to batching. They do not
+isolate the cause.
+
+```sh
+export FLASH_VARY=1 FLASH_QBIAS=1 TRI90_SOAK_MS=300
+python3 dev/probes/tri90.py flash16 --against HEAD --lengths 1234 1305 1400 --check --short-batches
+python3 dev/probes/tri90.py flash-stream --against HEAD --lengths 1305 --check --short-batches --slice-rows 401 --both-sliced
+```
+
+The second command uses the default 524288-pair budget at 1,305.
+Each arm launches 401 + 401 + 401 + 102 rows. Omit `--both-sliced`
+to compare a full reference against the split candidate. Both arms
+use the same input allocation. The probe excludes the projections
+between launches in a fold. The tensor and bias estimates round each
+chunk up to whole row groups separately. The default four launches
+have a 2,073 µs estimated L2 floor and the full half grid 2,609 µs.
+
+#### Schedules tested in isolation
+
+* Split the bias readiness barrier from K/V, then issue bias last,
+  then replace each slot's empty barrier with a 544-thread named
+  barrier. Bias first with named returns gave 1.056× default at 1,305
+  on the first whole-grid trial and 1.016× on repeat. Bias last lost
+  3.9% in throughput there. Moving V alone to a separate barrier after
+  softmax lost 4.9% on default. In half, swapping arms with shorter
+  batches gave ratios 0.989 and 0.987 at 1,305 for separate V.
+* Join half K and V in one rank-four TMA request for one, two or four
+  rows on the existing interleaved projection. At 1,305 these gave
+  1.035×, 1.027× and 1.037× with long batches, all within the A/A
+  effect. Four rows plus separate bias gave 1.002×. Shorter batches
+  with one row gave 6,328 → 6,292 µs (2.41× floor) and 6,426 → 6,406
+  µs with arms reversed. No case for adding another descriptor yet.
+* Grouping two or four heads on adjacent work items gave 0.960× and
+  0.967× in default at 1,305. Interleaving four row groups per query
+  to share bias pushed default to 12,755 µs (6.16× the 2,070 µs
+  whole-grid L2 floor) and half to 8,191 µs (3.14×). Keep adjacent
+  queries on the same K/V rows.
+
+Interleaving eight groups was worse again at 1,305 (7.37× default
+and 5.68× half relative to the whole-grid L2 estimates).
+
+With the final 40 × 2 probe the three A/A total ratios were
+1.001/1.001/1.001 at 1,234, 1.003/1.000/0.999 at 1,305 and
+1.002/0.996/1.000 at 1,400. The corresponding median ratios still
+ranged from 0.981 to 1.025. A full grid and 401-row slices matched
+byte for byte at 1,305 on both paths. With both arms sliced, the
+default total ratios for separate bias, named returns, both and
+separate V were 0.988, 1.000, 1.001 and 0.993. Keep the existing
+ring. These are isolated attention measurements only.
