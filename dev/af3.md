@@ -4339,3 +4339,10 @@ At 522 the triangle attention is 28% of the fold (flashGrid2R 830 ms, gridInK 36
   261 tokens, 12,125 -> 11,920 at 522 (1.017x). Seed-spread vs the f16 form: 261 median 1.208 / 1.203 A, p = 0.557, pLDDT
   +0.09; 522 median 3.147 / 3.559, per chain 0.456 / 0.283 (p = 0.420), pLDDT -0.06 - PASS both. Gate ok (mol1, opendde,
   intellifold2). The confidence head's 448-channel output keeps the f16 form (an f32 pair).
+- **The pair kept bf16 past the trunk on an Ampere card in 8-bit** (keep16 || int8Tensor(), 2026-12-15; Hopper and the
+  B200 already did): the confidence head's blocks then take the INT8 bf16-pair kernels, and the pair is never widened.
+  Protocol fold, ms: Mol-1 3,685 -> 3,661 at 261 tokens, 11,920 -> 11,781 at 522 (confidence 474 -> 334); Protenix-2
+  2,766 -> 2,756 / 8,777 -> 8,746; AlphaFold 3 level; OpenDDE-v2 unchanged (structural tokens: excluded). Seed-spread,
+  12 seeds, all PASS: Mol-1 261 / 522, AlphaFold 3 522, Protenix-2 522 (each p >= 0.31, pLDDT within 0.02), and the
+  af3-glycan job (124 tokens; pLDDT seed sd 1.89, mean +0.41, p = 0.292). Its gate row moved 46.19 -> 47.08 on one seed,
+  within that spread: re-recorded. --no-fp8 unchanged (int8Tensor() is false there).

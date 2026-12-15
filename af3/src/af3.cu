@@ -225,7 +225,7 @@ static int foldMain(int argc, char** argv) {
   bool seedGiven = false;
   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;
   // (...and on Hopper, whose pair kernels - flash90, gin90, gout90, tin90, tout90, trans90, lnh90 - take a bf16 pair alone)
-  const bool keep16 = fast && (ptc::ready() || hopperKernels());   // (pairStays16)
+  const bool keep16 = fast && (ptc::ready() || hopperKernels() || int8Tensor());   // (pairStays16)   // (and an Ampere card in 8-bit: the confidence head on the INT8 bf16-pair kernels - Mol-1 at 522 tokens 474 -> 334 ms)
   if (af3Defaults && modelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
   if (af3Defaults || modelDefaults) {
     bool setR = false, setS = false, setSteps = false;
