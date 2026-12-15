@@ -4356,3 +4356,9 @@ At 522 the triangle attention is 28% of the fold (flashGrid2R 830 ms, gridInK 36
   19,433 -> 19,367; Chai-1 284 -> 225, 8,008 -> 7,951 (1.007x); Boltz-2 229 -> 211, 7,514 -> 7,487; RoseTTAFold3 122 ->
   111, 5,169 -> 5,163; OpenBind-0 116 -> 105, 5,040 -> 5,028. Seed-spread PASS for IntelliFold-2 and Chai-1 at 522 (p
   0.557 / 0.512, per chain 0.602 / 0.488, pLDDT +0.00 both).
+- **Not taken: the pair attention's output projection on the INT8 tensor cores** (to8::goutI8K, 256-512 channels,
+  2026-12-15; kept at /dev/shm only). Per call it beat cuBLAS - Mol-1 at 522 tokens 645 -> 442 us at 320 channels,
+  1,037 -> 668 at 448, ~220 ms of kernel time a fold - and moved no fold: Mol-1 11,709 / 11,745 ms, Protenix-2, Chai-1,
+  OpenDDE, IntelliFold-2, OpenDDE-v2 and Boltz-2 all within 0.15%. The projection overlaps the single track's second
+  stream, which is the critical path; shortening it frees SM time nothing is waiting for. Kernel time is not fold time
+  where the pair track has a twin stream: check the critical path before building.
