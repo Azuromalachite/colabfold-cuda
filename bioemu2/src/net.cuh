@@ -6,6 +6,7 @@
 #pragma once
 #include "../../ef2/src/ops.cuh"
 #include "../../af3/src/flash.cuh"     // (ldsm4, mma16816: s2qAtomSwigluK)
+#include "../../af3/src/glu80.cuh"     // (upPlainW: transitionHalf on an Ampere card)
 
 namespace be2 {
 
@@ -1031,13 +1032,34 @@ inline void tokensToAtoms(const float* tok, float* out, size_t N, int C, int ldo
 // `out` (beta 1). A chunk of rows at a time: the widened rows are 2I a row.
 // GEMM_HALF: the input in f16 (from the caller's kernel, `xh`, or normed/converted here), fc1 | fc2 as ONE GEMM over
 // their stacked mirror, the SwiGLU into fc3's bf16 input
+// fc1 | fc2 (torch [I][C] f32 each) as glu80's PLAIN weight, [2I][C] f16 in its column order: column n is tile n / BN, warp
+// column (n % BN) / 64, then 32 of fc1's rows and the matching 32 of fc2's
+__global__ void be2PlainPackK(const float* __restrict__ w1, const float* __restrict__ w2, int C, int I, half* __restrict__ wt) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)2 * I * C) return;
+  const int n = (int)(t / C), k = (int)(t % C);
+  const int tile = n / glu80::BN, wcol = (n % glu80::BN) / 64, r = n % 64;
+  const int h = tile * (glu80::BN / 2) + wcol * 32 + (r % 32);
+  wt[t] = __float2half_rn((r < 32 ? w1 : w2)[(size_t)h * C + k]);
+}
+inline const half* be2PlainWeight(const float* w1, const float* w2, int C, int I) {
+  static std::map<const float*, half*> m;
+  auto it = m.find(w1);
+  if (it != m.end()) return it->second;
+  half* h = wpool<half>((size_t)2 * I * C);
+  be2PlainPackK<<<blocks((size_t)2 * I * C), 256, 0, STREAM>>>(w1, w2, C, I, h);
+  return m[w1] = h;
+}
 inline void transitionHalf(const float* x, const half* xh, float* out, size_t rows, int C, const std::string& p, int layer,
                            bool residual, bool norm, int ldx) {
   auto w = [&](const std::string& n) { return layer < 0 ? P(p + n) : PL(p + n, layer); };
   const int I = layer < 0 ? dimP(p + "fc1/weight", 0) : dimP(p + "fc1/weight", 1);
   const int Co = layer < 0 ? dimP(p + "fc3/weight", 0) : dimP(p + "fc3/weight", 1);
   const bool useInterleaved8 = ((I & 7) == 0 && (C & 3) == 0);
-  const half* w12 = useInterleaved8 ? interleavedSwigluMirror(w("fc1/weight"), w("fc2/weight"), I, C)
+  // (from 16,384 rows, as AF3's pair track takes it: on the sampler's 1,305- and 10,560-row transitions it lost to cuBLAS
+  // and the SwiGLU, 2,752 -> 2,795 ms of 5 samples of 5CAJ; on the MSA transition's 1.07 M rows it won, 745 -> 707 ms of trunk)
+  const bool plain = rows >= 16384 && glu80::usePlain(C, I);
+  const half* w12 = plain ? nullptr : useInterleaved8 ? interleavedSwigluMirror(w("fc1/weight"), w("fc2/weight"), I, C)
                                     : stackedMirror<half>(w("fc1/weight"), w("fc2/weight"), (size_t)I * C);
   // (a chunk sized for the L2 - 16 MB of widened rows - measured 8% SLOWER at 494 tokens than this: the GEMMs lose more
   // to their smaller M than the SwiGLU gains from the cache)
@@ -1046,7 +1068,7 @@ inline void transitionHalf(const float* x, const half* xh, float* out, size_t ro
   int lx = ldx ? ldx : C;
   // (fc1 | fc2's output in bf16: the SwiGLU reads it once and it is the widest tensor of the layer - written f32 it was
   // 9 ms of an 82 ms step at 494 tokens)
-  half* h12 = scratch<half>("be2.tr.h12", std::min(rows, chunk) * 2 * I);
+  half* h12 = plain ? nullptr : scratch<half>("be2.tr.h12", std::min(rows, chunk) * 2 * I);
   __nv_bfloat16* g = scratch<__nv_bfloat16>("be2.tr.g", std::min(rows, chunk) * I);
   for (size_t r0 = 0; r0 < rows; r0 += chunk) {
     size_t r = std::min(chunk, rows - r0);
@@ -1054,6 +1076,14 @@ inline void transitionHalf(const float* x, const half* xh, float* out, size_t ro
     if (!xh) {
       if (norm) lnTo<half>(x + r0 * lx, c, r, C, w("norm/weight"), w("norm/bias"), ldx);
       else toHalfRows<half>(x + r0 * lx, c, r, C, ldx);
+    }
+    if (plain) {
+      // (on an Ampere card the widening and the SwiGLU in one kernel, glu80's PLAIN form: fc1 | fc2's [r, 2I] output is never
+      // stored, the gated rows written / 64 as swigluInterleaved8K writes them)
+      glu80::upPlainW<half, true>(xChunk, r, C, I, be2PlainWeight(w("fc1/weight"), w("fc2/weight"), C, I), reinterpret_cast<half*>(g));
+      const half* w3h = halfMirror<half>(w("fc3/weight"), (size_t)Co * I);
+      linearPre<half>(reinterpret_cast<const half*>(g), w3h, out + r0 * Co, r, I, Co, residual ? 1.f : 0.f, 0, 64.f);
+      continue;
     }
     {
       const float one = 1.f, zero = 0.f;

@@ -67,7 +67,8 @@ template <> G80_DEVI uint32_t pack2<half>(float lo, float hi) { __half2 v = __fl
 // sums (of the bf16 values the GEMM reads) and beta W1; out [rows][I]
 // PLAIN: x is ALREADY the normed rows, as f16, and wt W1 itself as f16 in the same column order - no statistics, no correction
 // (the MSA's transition: its rows are f32, and folding from them rounded to 16 bits is the form the header says was not taken)
-template <class OT, bool PLAIN = false>
+// BS64 (PLAIN only): the gated rows written as silu(a) * b / 64 - BioEmu2's f16 SwiGLU, whose fc3 takes them back at alpha 64
+template <class OT, bool PLAIN = false, bool BS64 = false>
 __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ wt,
                                                const float2* __restrict__ st, const float* __restrict__ cs, const float* __restrict__ bs,
                                                OT* __restrict__ out, long long rows, int C, int I) {
@@ -144,7 +145,10 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
       float h[4];
       if constexpr (PLAIN) {
 #pragma unroll
-        for (int e = 0; e < 4; ++e) { const float ya = acc[i][j][e]; h[e] = ya * sigm(ya) * acc[i][j + 4][e]; }
+        for (int e = 0; e < 4; ++e) {
+          const float ya = acc[i][j][e];
+          h[e] = ya * sigm(ya) * (BS64 ? acc[i][j + 4][e] * (1.f / 64.f) : acc[i][j + 4][e]);
+        }
       } else {
         const float2 ca = *reinterpret_cast<const float2*>(cs + na), cb = *reinterpret_cast<const float2*>(cs + nb);
         const float2 ba = *reinterpret_cast<const float2*>(bs + na), bb = *reinterpret_cast<const float2*>(bs + nb);
@@ -283,13 +287,16 @@ inline const half* plainWeight(const std::string& pre, int C, int I) {
   plainK<<<(unsigned)((2 * I + 127) / 128), 128, 0, STREAM>>>(Wh(pre + ".transition1"), C, I, w);
   return cache[pre] = w;
 }
-// gated [rows][I] = silu(xn W1a) * (xn W1b), xn the normed rows [rows][C] as f16
+// gated [rows][I] = silu(xn W1a) * (xn W1b), xn the normed rows [rows][C] as f16, w W1 in the kernel's column order
+template <class OT, bool BS64 = false>
+inline void upPlainW(const half* xn, size_t rows, int C, int I, const half* w, OT* gated) {
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttrNamed((upK<OT, true, BS64>), (size_t)SMEM, "glu80::upK plain"); attr = true; }
+  upK<OT, true, BS64><<<dim3((unsigned)(2 * I / BN), (unsigned)((rows + BM - 1) / BM)), NTHR, SMEM, STREAM>>>(
+    reinterpret_cast<const __nv_bfloat16*>(xn), reinterpret_cast<const __nv_bfloat16*>(w), nullptr, nullptr, nullptr, gated, (long long)rows, C, I);
+}
 template <class OT>
 inline void upPlain(const half* xn, size_t rows, int C, int I, const std::string& pre, OT* gated) {
-  const half* w = plainWeight(pre, C, I);
-  static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed((upK<OT, true>), (size_t)SMEM, "glu80::upK plain"); attr = true; }
-  upK<OT, true><<<dim3((unsigned)(2 * I / BN), (unsigned)((rows + BM - 1) / BM)), NTHR, SMEM, STREAM>>>(
-    reinterpret_cast<const __nv_bfloat16*>(xn), reinterpret_cast<const __nv_bfloat16*>(w), nullptr, nullptr, nullptr, gated, (long long)rows, C, I);
+  upPlainW<OT>(xn, rows, C, I, plainWeight(pre, C, I), gated);
 }
 }  // namespace glu80
