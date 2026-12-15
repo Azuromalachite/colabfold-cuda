@@ -29,7 +29,7 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
   constexpr int LDW = Sz<C>::LDW;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
   static_assert(sizeof(PT) == 2, "a 16-bit pair");
-  static_assert(C % 32 == 0 && (NC * C / 16) % NTH == 0 && (C * (XR / 8)) % NTH == 0 && TILE % 16 == 0 && TSM % 16 == 0, "whole pieces a thread");
+  static_assert(C % 32 == 0 && (C * (XR / 8)) % NTH == 0 && TILE % 16 == 0 && TSM % 16 == 0, "whole pieces a thread");
   using B16 = __nv_bfloat16;
   extern __shared__ __align__(16) unsigned char smem[];
   B16* Ps = (B16*)smem;                                       // [C][LDP]: a round's 64 rows, channel-major
@@ -52,9 +52,9 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
       const unsigned char* src = Wq + (size_t)(2 * j + h) * TILE;
       unsigned char* d = dst + h * TSM;
 #pragma unroll
-      for (int it = 0; it < (NC * C / 16) / NTH; ++it) {
+      for (int it = 0; it < (NC * C / 16 + NTH - 1) / NTH; ++it) {    // (320, 448 channels: a part-round of pieces)
         int piece = it * NTH + threadIdx.x, row = piece / (C / 16), col = (piece % (C / 16)) * 16;
-        cpAsync16(d + row * LDW + col, src + (size_t)row * C + col, true);
+        if ((NC * C / 16) % NTH == 0 || piece < NC * C / 16) cpAsync16(d + row * LDW + col, src + (size_t)row * C + col, true);
       }
       if (threadIdx.x < NC * 4 / 16) cpAsync16(d + NC * LDW + threadIdx.x * 16, src + (size_t)NC * C + threadIdx.x * 16, true);
     }

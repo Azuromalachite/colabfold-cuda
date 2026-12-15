@@ -4333,3 +4333,9 @@ At 522 the triangle attention is 28% of the fold (flashGrid2R 830 ms, gridInK 36
   the confidence heads' included (they run pairformerBlockAt and sh::pairUpdates, both covered). Never asked in each:
   the last MSA block's msaAttention1 and msaTransition, which the trunk's own last-block rule already skips - and that is
   all AlphaFold 3 has.
+- **Mol-1's triangle output on INT8 at 320 and 448 channels** (2026-12-15): trouti8.cuh's kernel, its weight-tile copy
+  given a part-round of pieces (C / 128 not whole). In the fold at 261 tokens: 320 channels 185.1 -> 174.2 ms (1.06x),
+  448 107.4 -> 91.9 (1.17x); three blocks an SM at 320 (168 registers) 199.7, so two. Protocol fold 3,705 -> 3,684 ms at
+  261 tokens, 12,125 -> 11,920 at 522 (1.017x). Seed-spread vs the f16 form: 261 median 1.208 / 1.203 A, p = 0.557, pLDDT
+  +0.09; 522 median 3.147 / 3.559, per chain 0.456 / 0.283 (p = 0.420), pLDDT -0.06 - PASS both. Gate ok (mol1, opendde,
+  intellifold2). The confidence head's 448-channel output keeps the f16 form (an f32 pair).
