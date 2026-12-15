@@ -315,6 +315,8 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
   {   // the ones operand (any layout: every element is 1)
     uint32_t* o = reinterpret_cast<uint32_t*>(smem + L::O_ONES);
     for (int i = tid; i < 512; i += L::THREADS) o[i] = 0x3C003C00u;
+    // Publish the ordinary stores to the async proxy used by WGMMA.
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   }
   __syncthreads();
   // the block's k-th work item: (query tile or pair, first row, head)

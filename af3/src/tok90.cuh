@@ -14,12 +14,13 @@ using namespace fl90;
 constexpr int D = 48, PL = BK * 16 * 2, PL32 = BK * 32 * 2, KV_B = 3 * PL;  // 32-ch plane 4 KB + 16-ch plane 2 KB = 6 KB
 template <int R, int NST, bool QKV = false, bool SINGLE = false> struct Lay {
   static constexpr int STAGE = R * BIAS_B + 2 * KV_B;                       // bias r ... | K (32+16) | V (32+16)
-  static constexpr int QG = R * (QKV ? 1 : 2) * KV_B;                                   // an item's queries and gates: Q r, G r ... (96-byte rows, two slots)
-  // One work item per block needs no next query buffer. Each warp
-  // stages its result over its own 16 query rows after consuming Q.
+  // A single-item consumer loads Q into registers, then reuses that
+  // 6 KiB plane for the gate and finally for its own output rows.
+  static constexpr int QSTR = (QKV || SINGLE ? 1 : 2) * KV_B;
+  static constexpr int QG = R * QSTR;
   static constexpr int QGS = NST * STAGE, YS = QGS + (SINGLE ? 0 : 2 * QG);
   static constexpr int BARS = YS + (SINGLE ? QG : R * BQ * D * 2);
-  static constexpr int BYTES = BARS + (2 * NST + 4 + (R == 2 && !QKV ? NST : 0)) * 8 + 1024;
+  static constexpr int BYTES = BARS + (2 * NST + 4 + (R == 2 && !QKV ? NST : 0)) * 8;
   static constexpr int THREADS = R * 128 + (SINGLE && R == 2 ? 128 : 32);
 };
 
@@ -62,8 +63,7 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
   constexpr bool SINGLE = MB == 4 || paired;
   using L = Lay<R, NST, QKV, SINGLE>;
   static_assert(L::THREADS == R * 128 + (R == 2 && MB == 2 ? 128 : 32));
-  extern __shared__ uint8_t smem_raw[];
-  uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);   // (opus: pointer arithmetic keeps it SHARED - through uintptr_t every plain access was a generic LD/ST)
+  extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
   uint64_t* empty = full + NST;
   uint64_t* vFull = empty + NST;
@@ -80,7 +80,7 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * live); }
     if constexpr (SPLIT_V) for (int s = 0; s < NST; ++s) barInit(vFull + s, 1);
-    for (int s = 0; s < 2; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 4 * R); }
+    for (int s = 0; s < 2; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 4 * live); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
@@ -121,7 +121,7 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
         if constexpr (SINGLE && !QKV) barExpect(qFull + 1, live * KV_B);
 #pragma unroll
         for (int r = 0; r < R; ++r) if (r < live) {
-          tma3(qg + r * (QKV ? 1 : 2) * KV_B, &p.mg, qFull + (kk & 1), h * D, (qg0 + r) * BQ, row);
+          tma3(qg + r * L::QSTR, &p.mg, qFull + (kk & 1), h * D, (qg0 + r) * BQ, row);
           if constexpr (!QKV && !SINGLE) tma3(qg + r * 2 * KV_B + KV_B, &p.mg, qFull + (kk & 1), 3 * Wd + h * D, (qg0 + r) * BQ, row);
         }
       };
@@ -130,6 +130,14 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
         int qg0, h, row;
         locate(item, qg0, h, row);
         if (!SINGLE && item + (int)gridDim.x < p.items) issueQG(item + gridDim.x, k + 1);
+        // Only live consumers count toward qEmpty. A paired block
+        // issues its gates before the last tile, a lone query after it.
+        auto issueGate = [&] {
+          barWait(qEmpty, 0);
+#pragma unroll
+          for (int r = 0; r < R; ++r) if (r < live)
+            tma3(su(smem) + L::QGS + r * KV_B, &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + r) * BQ, row);
+        };
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = u % NST;
           if (u >= NST) barWait(empty + s, ((u / NST) - 1) & 1);
@@ -155,14 +163,11 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
           tma3(st + R * BIAS_B + KV_B,        &p.mq32, vReady, 2 * Wd + h * D,      t * BK, row);
           tma3(st + R * BIAS_B + KV_B + PL32, &p.mq,   vReady, 2 * Wd + h * D + 32, t * BK, row);
           if constexpr (paired) loadBias();
+          if constexpr (paired && !QKV) {
+            if (t == max(0, tiles - 2)) issueGate();
+          }
         }
-        // Keep the gate off the critical path of every score tile.
-        // Its own barrier lets the transfer overlap the final PV.
-        if constexpr (SINGLE && !QKV) {
-#pragma unroll
-          for (int r = 0; r < R; ++r) if (r < live)
-            tma3(su(smem) + L::QGS + (2 * r + 1) * KV_B, &p.mg, qFull + 1, 3 * Wd + h * D, (qg0 + r) * BQ, row);
-        }
+        if constexpr (SINGLE && !paired && !QKV) issueGate();
         if constexpr (SINGLE) break;
       }
     }
@@ -173,15 +178,14 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
   const float qs = p.scale * LOG2E;
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
-  // With two consumers, leave the gate plane between the two reused Q planes.
-  half* Ys = reinterpret_cast<half*>(smem + L::YS) + (size_t)(wg * (SINGLE && !QKV ? 8 : 4) + warp) * 16 * D;
+  half* Ys = reinterpret_cast<half*>(smem + L::YS) + (size_t)(wg * 4 + warp) * 16 * D;
   uint32_t u = 0, k = 0;
   for (int item = blockIdx.x; item < p.items; item += gridDim.x, ++k) {
     int qg0, h, row;
     locate(item, qg0, h, row);
     const int q0 = (qg0 + wg) * BQ;
     barWait(qFull + (k & 1), (k >> 1) & 1);
-    const half* Qs = reinterpret_cast<const half*>(smem + L::QGS + (k & 1) * L::QG + wg * (QKV ? 1 : 2) * KV_B);
+    const half* Qs = reinterpret_cast<const half*>(smem + L::QGS + (k & 1) * L::QG + wg * L::QSTR);
     const int ql = warp * 16 + g;
     // On the overlapped short grid, one matrix load gives both rows
     // and both channel pairs in the order required by register QK.
@@ -206,13 +210,20 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
         qa[ks][0] = q2(ql, e); qa[ks][1] = q2(ql + 8, e); qa[ks][2] = q2(ql, e + 8); qa[ks][3] = q2(ql + 8, e + 8);
       }
     }
+    if constexpr (SINGLE && !QKV) {
+      // Publish every Q read before the producer can overwrite it via TMA.
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      __syncwarp();
+      if (lane == 0) barArrive(qEmpty);
+    }
     uint32_t ga[6], gb[6];
+    const half* gate = SINGLE ? Qs : Qs + BQ * D;
     auto loadGate = [&] {
 #pragma unroll
       for (int et = 0; et < 6; ++et) {
         const int e = et * 8 + tig * 2;
-        ga[et] = QKV ? 0u : *reinterpret_cast<const uint32_t*>(Qs + BQ * D + ql * D + e);
-        gb[et] = QKV ? 0u : *reinterpret_cast<const uint32_t*>(Qs + BQ * D + (ql + 8) * D + e);
+        ga[et] = QKV ? 0u : *reinterpret_cast<const uint32_t*>(gate + ql * D + e);
+        gb[et] = QKV ? 0u : *reinterpret_cast<const uint32_t*>(gate + (ql + 8) * D + e);
       }
     };
     if constexpr (!SINGLE) loadGate();
@@ -438,7 +449,11 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
       ++u;
     }
     if constexpr (SINGLE && !QKV) barWait(qFull + 1, 0);
-    if constexpr (SINGLE) loadGate();
+    if constexpr (SINGLE) {
+      loadGate();
+      // Each warp writes only its own 16 rows, after every gate load.
+      if constexpr (!QKV) __syncwarp();
+    }
     l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
     l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
     const float inv0 = (E8 ? p.e8 : 1.f) / l0, inv1 = (E8 ? p.e8 : 1.f) / l1;

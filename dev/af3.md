@@ -12456,3 +12456,96 @@ JSON and CSV comparisons. All five no-FP8 traces resolved every
 launch with zero narrow instructions. AF3, EF2 and AF2 gates passed
 on the candidate and the restored build, with cached CCD records
 for bond checks. Production remains at ebe663a8.
+
+### Token attention with one shared plane per query, H100 PCIe
+
+At 522 with five samples, diffusion makes 4,800 calls to tok90K.
+The default isolated kernel takes 33.19 µs vs 13.7 µs HBM, 10.3 µs
+L2 and 5.6 µs tensor estimates. Adapt the Q, gate and output storage
+reuse from Opus 60cd8978 to the 114-SM schedules. The single-query
+case uses four blocks per SM, and the paired case uses two. Both
+already reused Q for output. Now they can fit the gate there too.
+
+After moving Q into registers, every reader issues an async proxy
+fence and joins its warp before the lane-zero arrival. Count four
+arrivals per live query. The unused second query on an odd grid
+exits before Q and contributes no arrival. TMA waits for all Q
+readers before overwriting the plane. Each warp gathers the 16
+rows of gates it owns, synchronizes, then stages its result over
+those same rows. The compact QKV path uses no gate transfer.
+Static 1,024-byte alignment removes the dynamic alignment reserve.
+Requested bytes per block fall from 54,336 to 47,168 at 261 and
+111,720 to 98,408 at 522.
+
+* The first design put the gate in the next free K/V ring slot.
+  It had to wait for the corresponding PV to retire. Default ratios
+  at 390/522/783/1305 were 0.984/0.994/0.994/1.014×. At 522 the
+  half version also gave 0.994×. Static alignment reached 0.997×
+  default. Using the K/V area above the bias also required the wait.
+* Reusing Q with a separate release signal and aligned storage
+  gave 1.000× default at 522. Issuing the gate before the final
+  tile improved that to 1.012×. Moving it another tile earlier
+  gave 1.016× but lost 1.1% at 390. Keep the penultimate issue
+  on paired grids. Single-query blocks issue after the final tile.
+  At 320 moving up one tile lost 1.7% default and 1.8% half.
+* Relying on the first K/V reuse to order the gate gave 1.009×
+  default at 522. Moving the gate to the first reuse regardless of
+  length gave 0.990×. Retain the explicit Q barrier. Using matrix
+  loads for the gate after the last tile gave 1.003× at 522.
+
+Isolated medians in µs vs c9f344be with FLASH_VARY=1, TOKEN_ROTATE=1,
+TRI90_SOAK_MS=450, flash-token8 and flash-token --check. Use
+TOKEN_EARLY=1 at 261 and 320 only.
+
+| Tokens | Default old → new | Half old → new |
+|---:|---:|---:|
+| 261 | 16.29 → 16.30 | 16.96 → 16.93 |
+| 320 | 16.22 → 16.34 | 16.61 → 16.62 |
+| 390 | 24.32 → 24.17 | 25.11 → 25.03 |
+| 522 | 33.19 → 32.90 | 34.04 → 33.82 |
+| 783 | 60.80 → 60.53 | 62.08 → 61.81 |
+| 1305 | 138.48 → 137.56 | 139.60 → 138.58 |
+
+The 522 probes reached 2.40× and 2.30× their HBM estimates. At
+1,305 the L2 estimate is 57.7 µs and the new times are 2.38×
+and 2.40× that estimate. All 156 byte comparisons passed over 39
+lengths with ordinary and rising bias and both output types. Six
+compact QKV checks also matched.
+
+For grid attention publish the ones panel to the WGMMA async proxy
+before the initialization barrier, as in Opus a13cd97f. The fence
+gave 1.001/1.000× default/half at 522. Unrolling the fixed producer
+gave 1.000/1.000×. Changing the panel stores to 128-bit vectors
+gave 0.996/0.990×. Leave the existing scalar stores in place.
+
+The compiled token kernels matched the isolated GPU code in all ten
+checks per binary. With profiling at 522 (six warm calls per arm),
+4,800 tok90K launches took 170.535 → 169.260 ms default and
+178.465 → 177.770 ms half. Recompilation also changed code generation
+for the default directK<768, true> despite unchanged source, costing
+0.35 ms (37.46 → 37.81). The reverse-order BAAB check with eight
+unprofiled calls per arm gave 2511.90 → 2512.05 ms default and
+2863.50 → 2863.05 ms half. The reduction in shared memory and
+explicit proxy ordering are the reasons to keep this change.
+The full forward timings do not establish a consistent speedup.
+
+Warm forward medians in ms, one complex with MSA per call, seed 0,
+--recycles=10 --samples=5 (11 passes and 200 diffusion steps).
+ABBA after warmup, 12/8/8/4/4 calls per arm in row order.
+Both ratios use the same cached 28175e1d default baseline.
+
+| Tokens | Baseline | Default old → new | Half old → new | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 833.4 → 829.65 | 979.65 → 978.7 | 1.6529 | 1.4011 |
+| 390 | 2588.4 | 1602.2 → 1602.9 | 1821.75 → 1824.7 | 1.6148 | 1.4185 |
+| 522 | 4217.0 | 2506.2 → 2502.4 | 2855.6 → 2855.95 | 1.6852 | 1.4766 |
+| 783 | 9491.3 | 5663.4 → 5664.25 | 6544.8 → 6542.3 | 1.6756 | 1.4508 |
+| 1305 | 28802.1 | 18180.75 → 18169.6 | 19535.95 → 19573.9 | 1.5852 | 1.4715 |
+
+Geometric means over 261/522/783/1305 were 1.6493× default and
+1.4497× half. Including 390 gives 1.6423× and 1.4434×. The longest
+half call lost 37.95 ms overall despite saving 2.40 ms in diffusion.
+All 1,672 candidate output files matched byte for byte. All five
+--no-fp8 traces resolved every kernel and found zero narrow instructions.
+Default traces found narrow instructions at every length. AF3, EF2
+and AF2 gates passed using local CCD records for the AF3 bond check.
