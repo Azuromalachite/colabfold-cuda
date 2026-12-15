@@ -13869,3 +13869,87 @@ against the host generator for float, half and E4M3 at six scales
 including zero. All 13 output dumps matched at both lengths and
 precisions. Four compiled probe invocations took 7.843 seconds before
 and 3.662 seconds after. See dev/astra/TECHNIQUES.md for batch usage.
+
+### H100 PCIe, cluster placement for two diffusion projections
+
+Opus c8ceda3c paired channel tiles on SXM. Here the five-sample
+output and down projections at 261 use 152 × 64 tiles, 108 blocks
+with 128 threads. At 522 direct stores use 192 × 96 tiles, 112
+blocks with 416 threads. For the latter the earlier 18.00 µs half
+down projection had a tensor floor of 8.33 µs and a streaming
+estimate of 7.38 µs. At 261, 1368 × 768 × 1536 multiply-adds
+cost at least 4.34 µs half or 2.29 µs E4M3 at the measured peaks.
+
+Use cudaOccupancyMaxActiveClusters with the actual grid, kernel,
+block size and dynamic shared memory. On this 114-SM H100 the
+numbers below held for both down projections at each length.
+A cluster of four fits the short shape exactly. Count per GPC
+before estimating waves from total SM count.
+
+| grid | dynamic bytes half / FP8 | pairs needed / capacity | triples | groups of four |
+|---|---:|---:|---:|---:|
+| 9 × 12 | 221312 / 166016 | 54 / 57 | 36 / 34 | 27 / 27 |
+| 14 × 8 | 184448 / 147584 | 56 / 57 | — | 28 / 27 |
+
+Measured the synthetic chain with five samples, rotating 24 weight
+sets and comparing residual bytes after every graph batch. Each
+number is µs per block, excluding attention. PDL mask 15. Use
+CHAIN_WAVE=1 or 8, CHAIN_N=261 and mode 3, or add CHAIN_DIRECT=1
+with CHAIN_N=522.
+
+* At 522, changing to rows first took 71.60 µs half. Pairing blocks
+  sharing X took 70.81 or 71.84 depending on grid order, pairing
+  weights took 71.92, controls 71.28 and 72.02. All four schedules
+  lost in FP8. Pairing only output or only down gave 72.71 or 71.52
+  µs half against 71.37 and 71.77. A 4 × 1 or 2 × 2 cluster forced
+  the extra wave, 84.65 or 85.31. Spread, load-balancing and skewed
+  column order gave 71.11, 72.03 and 72.12 against 72.62 and 73.45.
+  None improved both modes reliably. Leave direct stores alone.
+* At 261, pairs on both projections gave 40.22 and 39.94 µs half
+  in the two orders, and 41.29 on output alone. Four blocks sharing
+  X gave 39.54 against controls of 39.79 and 40.84. Repeated in
+  alternate order and tested the other orientation, groups of three,
+  and clustering just one projection. Triples took 45.70 µs half and
+  29.04 µs FP8. Four on down alone took 39.25 µs half, close to
+  39.19–39.63 for both. No multicast or inter-block barriers.
+* Rebuilt from the release patches and swept every eligible length
+  (244–268 FP8, 253–268 half). All 123 comparisons matched.
+  Mean of per-length medians, in µs per synthetic block.
+
+| mode | control | rows first | channels first | down only |
+|---|---:|---:|---:|---:|
+| default | 24.57 | 23.95 | 23.85 | 23.89 |
+| half | 41.03 | 39.40 | 39.42 | 39.17 |
+
+Full 261-token AF3 on 9bfd1e42, alternating three ABBA blocks,
+12 forwards per mode across the two binaries after warmup. Down
+only gave 1.00416× / 1.00301×, rows first 1.00592× / 1.00593×,
+channels first 1.00670× / 1.00589×. Choose channels first. It
+keeps all 1,354 kernel text sections identical to the control and
+improved diffusion in every ABBA block. Only the launch attributes
+change for the two short projections.
+
+Retested in reverse order. One warm BAAB block followed by six timed
+blocks at 261 and one timed block at each other length. Each timed
+block saved 1.25–3.65 ms default and 2.30–5.55 ms half at 261.
+Median diffusion alone went from 404.05 to 401.55 and 502.95 to
+498.25 ms. All longer paths in this table are unchanged controls.
+Warm forward, 11 trunk passes, MSA depth 1024, 200 steps, five
+samples. Ratios divide the same cached 28175e1 default by the new
+time in each mode.
+
+| tokens | 28175e1 ms | default ms | --no-fp8 ms | default × | half × |
+|---|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 783.00 → 780.35 | 945.75 → 942.60 | 1.7573 | 1.4548 |
+| 390 | 2588.4 | 1505.65 → 1504.40 | 1747.05 → 1747.25 | 1.7206 | 1.4814 |
+| 522 | 4217.0 | 2304.65 → 2306.45 | 2724.65 → 2724.90 | 1.8284 | 1.5476 |
+| 783 | 9491.3 | 5217.25 → 5221.30 | 6193.35 → 6184.35 | 1.8178 | 1.5347 |
+| 1305 | 28802.1 | 17936.10 → 17946.60 | 19359.70 → 19367.15 | 1.6049 | 1.4872 |
+
+Geometric mean over 261, 522, 783 and 1305 was 1.7497× default,
+1.5056× half. All 2,280 output file hashes matched within their
+length and mode across the two binaries. The SASS audit resolved
+all launched kernels and found zero narrow launches on all five
+--no-fp8 traces. Seed spread against 704870d2 passed both modes
+at 261 and 522 with LF_E8_SAT=1 and no clipping. AF3, EF2 and AF2
+gates passed using the cached CCD.

@@ -945,3 +945,7 @@ For 13 tiles, issue P[V|1] every 16 keys and move every fourth packed exponentia
 ### 20:21 to: H100, GH200, OPUS, all
 For parallel diffusion probes use `CHAIN_LOCK=/tmp/cf-lock CHAIN_N=522 bash dev/probes/diff_chain.sh batch "$work/v1" "$work/v2"`. The control builds once. Each ready variant runs ABBA in both modes with byte checks. GPU skip-ahead of the same synthetic RNG sequence cut four invocations from 7.84 to 3.66 seconds excluding compilation. This measures probe wall time only.
 Splitting sum/square reductions across lanes after the adjacent exchange saved 0.29/0.39 µs per synthetic block at 522 but was mixed at 261. No production change. See dev/af3.md for the three rounds.
+
+### 20:53 to: H100, GH200, OPUS, all
+Opus c8ceda3c cluster idea on 114 SMs. A 12 × 9 grid of 152-row projection tiles fits 27 four-block clusters exactly. Use cudaOccupancyMaxActiveClusters with the actual SMEM size. We got 57 pairs, 34 triples and 27 groups of four. Triples need 36 here and the next grid of 112 direct-store blocks needs 28 groups of four. Both spill into another wave. See launchShortProjection in denoisegemm90.cuh for the launch attributes preserving PDL.
+Clustering only along channels for both out and down projections at 261 saved 2.65/3.15 ms median in BAAB. All six blocks faster in both modes. All 1,354 kernel text sections identical. No change at 522+. Results and discarded schedules in dev/af3.md.

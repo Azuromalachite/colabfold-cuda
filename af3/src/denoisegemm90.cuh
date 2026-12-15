@@ -1263,6 +1263,28 @@ struct Wave {
   static constexpr int channels = 64 * groups;
 };
 
+// Five short samples fill 9 x 12 blocks on the 114-SM H100. Group four
+// channel tiles reading the same X rows. Each block keeps independent
+// TMA descriptors and barriers, so only launch placement changes.
+template<class Kernel>
+inline void launchShortProjection(Kernel kernel, dim3 grid, int smem, CtP p) {
+  cudaLaunchAttribute attr[2]{};
+  attr[0].id = cudaLaunchAttributeClusterDimension;
+  attr[0].val.clusterDim.x = 4;
+  attr[0].val.clusterDim.y = 1;
+  attr[0].val.clusterDim.z = 1;
+  attr[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[1].val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = grid;
+  cfg.blockDim = dim3(128);
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = STREAM;
+  cfg.attrs = attr;
+  cfg.numAttrs = diffpdl::active && (diffpdl::mask() & diffpdl::Projection) ? 2 : 1;
+  CK(cudaLaunchKernelEx(&cfg, kernel, p));
+}
+
 template<int BM, int K>
 __global__ void __launch_bounds__(128 * Wave<BM>::groups, 1)
 waveK(const __grid_constant__ CtP p) {
@@ -1288,6 +1310,8 @@ inline void launchWave(const half* x, const half* w, half* out, int rows) {
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, K, 768, K * 2, 64, W::channels);
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, rows, K * 2, 64, BM);
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, 768, rows, 1536, 64, BM);
+  if constexpr (BM == 152)
+    return launchShortProjection(kernel, dim3(12, (rows + 151) / 152), smem, p);
   diffpdl::launch(diffpdl::Projection, kernel, dim3(768 / W::channels, (rows + BM - 1) / BM),
                   128 * W::groups, smem, p);
 }
@@ -1321,7 +1345,7 @@ inline void launchWave8(const uint8_t* x, const uint8_t* w, half* out, int rows,
   p.M = rows;
   p.K = K;
   p.N = 768;
-  diffpdl::launch(diffpdl::Projection, kernel, dim3(12, (rows + 151) / 152), 128, smem, p);
+  return launchShortProjection(kernel, dim3(12, (rows + 151) / 152), smem, p);
 }
 #endif
 
