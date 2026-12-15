@@ -257,13 +257,18 @@ struct RBLay {
   static constexpr int PLANE = BT / 2 * BIAS_B - (K8 ? 0 : BIAS_B - TAIL_BIAS);
   static constexpr int COMPACT_BYTES = 4 * (NST * KV_ROW + TAIL_ROW) + PLANE;
   static_assert(!COMPACT || (NO_GATE != K8 && NST == 4 && 2 * (NST * KV_ROW + TAIL_ROW + PLANE) <= COMPACT_BYTES));
-  static constexpr int SLOTS = NST + FIXED;
+  // Thirteen tiles use four laps of a three-stage ring, then
+  // a separate final slot. Half fits by storing just 16 K/V rows.
+  static constexpr bool THIRTEEN = LONG_BIAS && BT == 13 && LAST == 16;
+  static_assert(!THIRTEEN || NST == 3);
+  static constexpr int EXTRA = THIRTEEN ? (K8 ? STG : STG / 4) : 0;
+  static constexpr int SLOTS = NST + FIXED + THIRTEEN;
   static_assert(!FIXED || COMPACT || (NST == 4 && SINGLE_BYTES + 4 * KV_ROW <= PAIRED_BYTES + 2 * KV_ROW));
-  static constexpr int O_ONES = COMPACT ? COMPACT_BYTES : FIXED ? PAIRED_BYTES + 2 * KV_ROW : MIXED ? MIXED_RING : NST * STG + (KEEP_KV ? BT * KV_ROW : 0);
+  static constexpr int O_ONES = COMPACT ? COMPACT_BYTES : FIXED ? PAIRED_BYTES + 2 * KV_ROW : MIXED ? MIXED_RING : NST * STG + EXTRA + (KEEP_KV ? BT * KV_ROW : 0);
   static constexpr int O_QGS = O_ONES + 2048;
   static constexpr int O_YS = O_QGS + QSLOTS * QGB;
-  static constexpr bool REG_OUT = MIXED && D == 32 && !GATED && (K8 || NO_GATE) && BT <= 18 &&
-                                  !(K8 && BT == 18 && NST == 3);
+  static constexpr bool REG_OUT = THIRTEEN || (MIXED && D == 32 && !GATED && (K8 || NO_GATE) && BT <= 18 &&
+                                  !(K8 && BT == 18 && NST == 3));
   static constexpr int Y_BYTES = REG_OUT ? 0 : R * BQ * D * (LONG_BIAS && !K8 ? 1 : 2);
   static constexpr int O_BIASR = O_YS + Y_BYTES;
   static constexpr int BIASR_T = TQ * BT;
@@ -271,7 +276,7 @@ struct RBLay {
   static constexpr int BYTES = O_BARS + (2 * SLOTS + 2 * QSLOTS + 2) * 8;
   // Four stages absorb a delayed K/V release. In half precision
   // only the short 16-key tail consistently benefits.
-  static constexpr bool PIPE = MIXED && NST == 4 && LAST < BK && (K8 || LAST == 16);
+  static constexpr bool PIPE = THIRTEEN || (MIXED && NST == 4 && LAST < BK && (K8 || LAST == 16));
   static constexpr int THREADS = R * 128 + (PIPE ? 128 : 32);
 };
 static_assert(RBLay<4, 4, 32, true, true, true, true>::BYTES <= 232448, "flash90 RB 4s (Q8) smem");
@@ -287,13 +292,13 @@ static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, bool JOIN_LONG = false, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false>
-__global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K == 16) || (MIXED && NST == 4) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, TAIL_K>;
   // Reuse the swizzled K map for Q on the short mixed grids.
   // Wider tails can spill with this layout (notably 540 in half).
-  constexpr bool matrixQ = MIXED && SHORT_K && TAIL_K == 16 && BT <= 18;
+  constexpr bool matrixQ = L::THIRTEEN || (MIXED && SHORT_K && TAIL_K == 16 && BT <= 18);
   // The five-tile half path returns K/V slots with named barriers.
   // Reserve 0 for CTA setup and 1 for bias masking. Tile t uses 2 + t.
   constexpr bool named = matrixQ && !K8 && BT == 10;
@@ -306,9 +311,23 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
   constexpr int RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::O_BARS);
+  constexpr bool long13 = L::THIRTEEN;
   constexpr bool fixed = L::FIXED, compact = L::COMPACT;
   constexpr bool five = L::FIVE, compactBias = compact && !K8;
-  constexpr int lastTile = BT / 2 - 1;
+  constexpr int lastTile = long13 ? 12 : BT / 2 - 1;
+  constexpr bool shortKV = compact || (long13 && !K8);
+  // Fixed grids give the last tile its own slot. Full slots
+  // wrap an even number of times at nine and thirteen tiles.
+  auto slot = [](int t, uint32_t u) {
+    if constexpr (five) return t;
+    if constexpr (long13 || fixed) return t == lastTile ? NST : t % NST;
+    return int(u % NST);
+  };
+  auto phase = [](int t, uint32_t u, uint32_t k) {
+    if constexpr (five) return k;
+    if constexpr (long13 || fixed) return t == lastTile ? k : uint32_t(t / NST);
+    return u / NST;
+  };
   static_assert(!compact || (matrixQ && NO_GATE != K8 && !GATED && Q8 == K8));
   uint64_t* empty = full + L::SLOTS;
   uint64_t* qFull = empty + L::SLOTS;
@@ -317,7 +336,7 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
   uint64_t* bEmpty = bBar + 1;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, n = p.n;
   const int QT = ((n + BQ - 1) / BQ + TQ - 1) / TQ, RG = (p.rows + RR - 1) / RR;
-  const int tiles = named ? 5 : (n + BK - 1) / BK, Wd = p.heads * D;
+  const int tiles = long13 ? 13 : named ? 5 : (n + BK - 1) / BK, Wd = p.heads * D;
   if (tid == 0) {
     for (int s = 0; s < L::SLOTS; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * R); }
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 4 * R); }
@@ -522,19 +541,18 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
           }
         }
         if constexpr (QSLOTS == 2) issueQG(k + 1);
-#pragma unroll (named ? 5 : 1)
+#pragma unroll (long13 ? 13 : named ? 5 : 1)
         for (int t = 0; t < tiles; ++t, ++u) {
-          const int s = five ? t : fixed ? (t == 8 ? 4 : t % 4) : u % NST;
-          // At five tiles every slot follows k. At nine tiles only
-          // the tail does, since the four full slots turn twice.
-          if (five ? k != 0 : fixed ? (k || (t >= 4 && t < 8)) : u >= NST) {
+          const int s = slot(t, u);
+          const bool reuse = fixed || long13 ? k || (t >= NST && t < lastTile) : u >= NST;
+          if (reuse) {
             if constexpr (named) {
               asm volatile("barrier.sync %0, 544;" :: "r"(2 + t) : "memory");
-            } else barWait(empty + s, (five ? k - 1 : fixed ? (t == 8 ? k - 1 : (t < 4)) : (u / NST) - 1) & 1);
+            } else barWait(empty + s, (phase(t, u, k) - 1) & 1);
           }
           if (named && lane) continue;
           const uint32_t st = su(smem) + s * (fixed ? 2 * KV_ROW : stageBytes);
-          barExpect(full + s, compact && t == lastTile ? rowCount * L::TAIL_ROW : stageBytes + (KEEP_KV && !k ? KV_ROW : 0));
+          barExpect(full + s, shortKV && t == lastTile ? rowCount * L::TAIL_ROW : stageBytes + (KEEP_KV && !k ? KV_ROW : 0));
           if constexpr (KEEP_KV) {
             if (!k) {
               const uint32_t kv = su(smem) + NST * STG + t * KV_ROW;
@@ -555,7 +573,7 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
               // One head's K and V are adjacent panels in shared
               // memory. The third map axis steps by Wd halves in QKVG.
               const int row = compact && r >= 2 ? r - 2 + 2 * NST : r;
-              const bool tail = compact && t == lastTile;
+              const bool tail = shortKV && t == lastTile;
               const uint32_t dst = tail ? su(smem) + tailOffset + r * L::TAIL_ROW : st + row * KV_ROW;
               asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
                            "[%0], [%1, {%3, %4, %5, %6}], [%2];"
@@ -775,13 +793,13 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
       constexpr bool overlap = L::PIPE && !shortQuery && SHORT_K;
       // Two half maxima per register, as in tok90. On fixed-slot
       // grids, vote on the score pairs before merging the two rows.
-      constexpr bool pairMax = fixed;
+      constexpr bool pairMax = fixed || long13;
       static_assert(!pairMax || packedMax);
       __half2 peaks = __float2half2_rn(-INFINITY), limit{};
       auto attend = [&](int t, auto width) {
         constexpr int N = decltype(width)::value;
-        const int s = five ? t : fixed ? (t == 8 ? 4 : t % 4) : u % NST;
-        if constexpr (!lateWait) barWait(full + s, (u / NST) & 1);
+        const int s = slot(t, u);
+        if constexpr (!lateWait) barWait(full + s, phase(t, u, k) & 1);
         const uint32_t st = su(smem) + s * (fixed ? 2 * KV_ROW : stageBytes);
         const uint32_t bt = RB ? su(smem) + (uint32_t)(biasOffset + wq * plane + t * BIAS_B) : st + (uint32_t)(wq * BIAS_B);
         uint32_t S[N / 4];
@@ -805,14 +823,14 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
 #pragma unroll
           for (int j = 0; j < N / 4; ++j) S[j] = 0;
         }
-        constexpr bool tail = compact && N == 16;
+        constexpr bool tail = shortKV && N == 16;
         const uint32_t addr = tail ? su(smem) + tailOffset + wr * L::TAIL_ROW : fixed ? su(smem) + kvOff + s * (2 * KV_ROW) : st + (RB ? 0 : TQ * BIAS_B) + (uniformKV ? kvOff : wr * KV_ROW);
         const uint32_t kS = KEEP_KV ? su(smem) + NST * STG + t * KV_ROW
-                                    : uniformKV ? __shfl_sync(~0u, addr, 0) : addr;
+                                    : uniformKV && !long13 ? __shfl_sync(~0u, addr, 0) : addr;
         const uint32_t vS = kS + (tail ? K_B / 4 : K_B);
         // A resident plane has already passed bBar. Its matrix loads
         // and padding mask are independent of this stage's K and V.
-        if constexpr (lateWait) barWait(full + s, (five ? k : fixed ? (t == 8 ? k : t / 4) : u / NST) & 1);
+        if constexpr (lateWait) barWait(full + s, phase(t, u, k) & 1);
         // Load the next bias while PV still owns the preceding
         // stage. Drain it before issuing QK and before rescaling O.
         if constexpr (overlap) {
@@ -1001,9 +1019,9 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
         // A 16-key tail uses an exact tile count. Specializing the loop
         // folds the first softmax initialization and the ring offsets.
         // Keep the partial-query loop compact on the nine-tile FP8 path.
-        if constexpr (MIXED && TAIL_K == 16 && BT <= 18 && !shortQuery) {
+        if constexpr (long13 || (MIXED && TAIL_K == 16 && BT <= 18 && !shortQuery)) {
 #pragma unroll
-          for (int t = 0; t < BT / 2 - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
+          for (int t = 0; t < lastTile; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
         } else {
           for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
         }
@@ -1218,10 +1236,9 @@ inline void oddQueries(const Params& p, int tiles) {
   else launch(std::integral_constant<int, 16>{});
 }
 
-template <bool E8, int LAST>
+template <bool E8, int LAST, int tiles = E8 ? 14 : 13>
 inline void longBias(const Params& p, int sms) {
-  constexpr int tiles = E8 ? 14 : 13;
-  using Layout = RBLay<4, 3, 32, E8, false, E8, true, false, tiles, !E8, false, true>;
+  using Layout = RBLay<4, 3, 32, E8, false, E8, true, false, tiles, !E8, false, true, false, LAST>;
   static_assert(Layout::BYTES <= 232448);
   auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, true, true, false, LAST < BK, tiles, false, E8, LAST, !E8, false, true>;
   static LF_TLS bool ready = false;
@@ -1253,7 +1270,8 @@ inline void tenTiles(const Params& p, int sms) {
 template <bool E8>
 inline void balancedQueries(const Params& p, int sms) {
   const int last = (p.n - 1) % BK + 1;
-  if (last <= 16) longBias<E8, 16>(p, sms);
+  if (p.n >= 769 && p.n <= 784) longBias<E8, 16, 13>(p, sms);
+  else if (last <= 16) longBias<E8, 16>(p, sms);
   else if (last <= 32) longBias<E8, 32>(p, sms);
   else if (last <= 48) longBias<E8, 48>(p, sms);
   else longBias<E8, BK>(p, sms);
@@ -1323,7 +1341,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       if constexpr (std::is_same_v<OT, half>) {
         const bool mixed = rb && sms == 114 && heads == 4 && r == (size_t)n &&
                            (qt1 == 5 || qt1 == 7 || qt1 == 9);
-        if (mixed && p.noGate && !GATE_OUT.k8) {
+        const bool long13 = sms == 114 && heads == 4 && n >= 769 && n <= 784;
+        if ((mixed || long13) && p.noGate && !GATE_OUT.k8) {
           if ((n - 1) % BK < 16) {
             // Reuse the otherwise idle K8 map slot on this half-only path.
             // Splitting the channel dimension exposes the projection index
@@ -1342,12 +1361,13 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             if (qt1 != 7) {
               // Matrix Q reads mq and the gate is external. Reuse mg for the final 16 K/V rows.
               kvMap(p.mg, 16);
-              p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias,
+              if (!long13) p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias,
                   { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                   { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
             }
           }
-          oddQueries<false>(p, qt1);
+          if (long13) balancedQueries<false>(p, sms);
+          else oddQueries<false>(p, qt1);
           continue;
         }
         if (rb && sms == 114 && p.noGate && heads == 4 && r == (size_t)n &&

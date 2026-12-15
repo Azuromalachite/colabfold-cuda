@@ -12898,3 +12898,95 @@ the same process per mode. All five half traces resolved every
 kernel with zero narrow instructions. All five default traces
 found narrow instructions. AF3, EF2 and AF2 gates passed, with
 local CCD records for the AF3 bond check.
+
+### Thirteen attention tiles with four laps of three slots, H100 PCIe
+
+At 783 the grid attention kernel on 448f9cbb took 1,261 µs default
+and 1,398 µs half in isolation. Estimated floors per call in µs
+from dev/probes/tri90.py with 114 blocks follow.
+
+| Mode | Tensor | HBM | L2 | Measured / largest floor |
+|---|---:|---:|---:|---:|
+| Default | 313.3 | 242.6 | 355.0 | 3.55× |
+| Half | 396.3 | 323.1 | 478.5 | 2.92× |
+
+Keep the resident bias and the 114-block split of query/head
+work. Give the first 12 tiles a three-stage ring and give tile 13
+a separate slot. Each full slot turns four times per work item
+and returns to its starting phase. Only the last slot follows item
+parity. Use the same slot and phase functions for five and nine
+tiles, which make one and two laps of four stages respectively.
+For half, put only 16 K/V rows in the fourth slot, 8 KiB for four
+consumers. Load K and V in one 4D TMA transfer per row, using
+the full map for earlier tiles and the unused gate map at the end.
+The default uses a full fourth slot. Both store outputs directly
+from registers. Only 769–784 tokens use the new schedule.
+
+Isolated ratios vs 448f9cbb, 783 tokens. Use the commands in
+dev/probes/tri90.md with FLASH_VARY=1 and FLASH_QBIAS=1.
+The trials below used ordinary bias.
+
+* Register output alone gave 0.986× default and 1.003× half.
+  A separate full slot gave 0.886× and 0.770× with 24/20 bytes
+  of spill stores. Half could only fit two full stages plus that
+  slot. Unrolling one lap gave 0.969× and 0.798×. Unrolling all
+  12 full tiles gave 1.010× and 0.799×.
+* Switch Q to matrix loads, pack the maxima and avoid a repeated
+  descriptor shuffle. Default reached 1.049× without spills.
+  Half with a compact tail regained its third stage and reached
+  0.983×. The warpgroup register redistribution needs to fit the
+  actual allocation of five groups at 96 registers per thread.
+  The isolated experiment requesting 112 per consumer with 64
+  producer registers stalled and was terminated. Use 104, so
+  4 × 104 + 64 = 480. This gave 1.056× and 1.068×.
+* Load the next bias while PV still owns the preceding slot.
+  Release the previous slot after waiting for PV. This gave 1.082×
+  and 1.078×. Unrolling the TMA producer gave 1.101× and 1.099×.
+  Both variants compiled with 96 registers and zero spills.
+
+The final standalone 783 probe took 1260.85 → 1145.79 µs default
+and 1398.08 → 1277.85 µs half, 3.23× and 2.67× their L2 estimates.
+With rising bias the times were 1443.28 → 1302.51 and 1579.69 →
+1401.01 µs. Both arms matched their release kernel machine code
+in both modes. All 64 checks of 769–784 passed with ordinary and
+rising bias. At 769, 783 and 784 each arm matched the reference
+snapshot through 1,024 launches with both patterns in both modes.
+Rechecked 96 shorter five-, seven- and nine-tile cases and 11 controls
+including 96- and 401-row grids, larger tails and token attention.
+An early 522 probe selected the wrong shared memory size because
+it inferred the layout from the expression defining PIPE. The runner
+now detects the declaration and passes the tail size again.
+
+The repeated probe checks now compare on device after a first CPU
+check, preserving the first differing byte. Tested 104 equal and
+mismatch cases including buffers shorter than 16 bytes. Flipping
+the final bit in byte 156,950,783 on candidate run three at 783
+reported exactly that run and offset. See dev/probes/tri90.md.
+
+Six profiled 783 calls per arm showed the 1,184 attention launches
+falling from 1710.79 to 1556.84 ms default, 1872.32 to 1696.95 half.
+Some of the gain went to slower surrounding kernels, including
+goutTrans90K (+5.11/+4.98 ms) and tin90K (+3.81/+4.53 ms).
+Four reversed BAAB blocks gave full forward medians 5684.05 →
+5556.95 ms default, 6552.65 → 6394.85 ms half.
+
+Warm forward medians in ms on H100 PCIe, 448f9cbb → this build.
+ABBA with 6/4/4/2/2 blocks respectively, one complex, 11 passes,
+200 steps, five samples. Both ratios use cached default 28175e1d.
+
+| Tokens | Baseline | Default old → new | Half old → new | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 830.95 → 830.85 | 980.15 → 979.8 | 1.6505 | 1.3996 |
+| 390 | 2588.4 | 1604.05 → 1604.4 | 1825.05 → 1825.8 | 1.6133 | 1.4177 |
+| 522 | 4217.0 | 2477.05 → 2479.5 | 2836.35 → 2834.75 | 1.7007 | 1.4876 |
+| 783 | 9491.3 | 5663.75 → 5535.9 | 6545.6 → 6393.1 | 1.7145 | 1.4846 |
+| 1305 | 28802.1 | 18208.6 → 18192.35 | 19613.1 → 19608.5 | 1.5832 | 1.4689 |
+
+Geometric means over 261/522/783/1305 were 1.6614× default and
+1.4597× half. With 390 included they were 1.6517× and 1.4512×.
+Only 783 uses the new slot. Other lengths moved at most 0.1%.
+All 1,672 candidate output files matched byte for byte, plus 190
+files alternating 783/261/783/522/783 in one process per mode.
+All five half traces resolved every kernel with zero narrow
+instructions. All five default traces found narrow instructions.
+AF3, EF2 and AF2 gates passed with local CCD records for AF3 bonds.

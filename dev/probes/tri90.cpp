@@ -80,7 +80,7 @@ struct Kernel {
   CUmodule mod;
   CUfunction fn;
   int threads, smem, layout = 0;
-  bool compactFive = false;
+  bool alternateMaps = false;
   std::vector<float> times;
   std::vector<double> millijoules;
   Kernel(const char* path, int size) {
@@ -102,7 +102,7 @@ struct Kernel {
     threads = values[0];
     smem = values[1];
     layout = values[3];
-    compactFive = values[4];
+    alternateMaps = values[4];
     CK(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem));
   }
 };
@@ -266,7 +266,7 @@ int main(int argc, char** argv) {
       filled += count;
     }
   };
-  fl90::Params att{}, five{};
+  fl90::Params att{}, alt{};
   const bool bothSliced = std::getenv("TRI90_BOTH_SLICED") != nullptr;
   std::vector<fl90::Params> slices;
 #ifdef TOKEN_PROBE
@@ -357,12 +357,12 @@ int main(int argc, char** argv) {
         slices.push_back(part);
       }
     }
-    five = att;
+    alt = att;
     if (name == "flash8" && L >= 257 && L <= 272) {
-      five.mg = tiled(qkvg, u8, {8*W,L,R}, {32,16,1}, CU_TENSOR_MAP_SWIZZLE_32B);
-      five.mq8 = tiled(qkvg, hf, {4*W,L,R}, {32,16,1}, CU_TENSOR_MAP_SWIZZLE_64B);
+      alt.mg = tiled(qkvg, u8, {8*W,L,R}, {32,16,1}, CU_TENSOR_MAP_SWIZZLE_32B);
+      alt.mq8 = tiled(qkvg, hf, {4*W,L,R}, {32,16,1}, CU_TENSOR_MAP_SWIZZLE_64B);
     }
-    if (grid16 && ((L >= 257 && L <= 272) || (L >= 385 && L <= 400) || (L >= 513 && L <= 528))) {
+    if (grid16 && ((L >= 257 && L <= 272) || (L >= 385 && L <= 400) || (L >= 513 && L <= 528) || (L >= 769 && L <= 784))) {
       // The reference half kernel ignores mk8 when it issues K and V separately.
       const cuuint64_t shape[] = {W, L, 4, R}, pitch[] = {8*W, 2*W, 8*W*L};
       auto kvMap = [&](CUtensorMap& map, cuuint32_t height) {
@@ -371,7 +371,8 @@ int main(int argc, char** argv) {
             box, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
             CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
       };
-      auto& params = L <= 272 ? five : att;
+      // In the 5- and 13-tile cases the old kernel still needs mg for Q.
+      auto& params = (L <= 272 || L >= 769) ? alt : att;
       kvMap(params.mk8, 64);
       if (L <= 272 || L >= 513) {
         kvMap(params.mg, 16);
@@ -639,7 +640,7 @@ int main(int argc, char** argv) {
       args[0] = param;
       return;
     }
-    if (grid16 || name == "flash8") args[0] = k.compactFive ? &five : &att;
+    if (grid16 || name == "flash8") args[0] = k.alternateMaps ? &alt : &att;
     if ((grid16 || name == "flash8" || wide) && k.layout >= 5) {
       if (sms != 114 || qt != k.layout) std::exit(1);
     } else if (streamed || (grid16 && k.layout != 0) || ((wide || name == "flash8") && k.layout < 0)) {
@@ -850,7 +851,17 @@ int main(int argc, char** argv) {
     const char* count = std::getenv("TRI90_CHECK_REPEATS");
     const int repeats = count ? std::atoi(count) : 1;
     if (repeats < 1) return 2;
-    // Keep a device snapshot and compare on the CPU in bounded chunks.
+    // Check the first candidate on the CPU. Keep the same snapshot
+    // for subsequent checks, returning only the byte offset over PCIe.
+    CUmodule checkModule{};
+    CUfunction checkFn{};
+    CUdeviceptr first{};
+    const char* path = std::getenv("TRI90_CHECK_MODULE");
+    if (repeats > 1 && path) {
+      CK(cuModuleLoad(&checkModule, path));
+      CK(cuModuleGetFunction(&checkFn, checkModule, "firstDifference"));
+      CK(cuMemAlloc(&first, sizeof(size_t)));
+    }
     auto once = [&](Kernel& k) {
       if (trans || fusion || oi) CK(cuMemcpyDtoD(z, original, pairBytes));
       for (auto out : outputs) if (out.ptr != z) CK(cuMemsetD8(out.ptr, 0, out.bytes));
@@ -871,6 +882,20 @@ int main(int argc, char** argv) {
         once(kernels[arm]);
         for (size_t i = 0; i < outputs.size(); ++i) {
           auto out = outputs[i];
+          if (rep && checkFn && out.bytes) {
+            static_assert(sizeof(size_t) == 8);
+            size_t pos = out.bytes;
+            CK(cuMemcpyHtoD(first, &pos, sizeof(pos)));
+            void* args[] = {&refs[i], &out.ptr, &out.bytes, &first};
+            CK(cuLaunchKernel(checkFn, (out.bytes + 4095) / 4096, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr));
+            CK(cuMemcpyDtoH(&pos, first, sizeof(pos)));
+            if (pos != out.bytes) {
+              std::fprintf(stderr, " %s run %d output %zu differs at byte %zu\n",
+                           arm ? "candidate" : "reference", rep + 1, i, pos);
+              return 1;
+            }
+            continue;
+          }
           for (size_t pos = 0; pos < out.bytes; pos += a.size()) {
             size_t bytes = std::min(a.size(), out.bytes - pos);
             CK(cuMemcpyDtoH(a.data(), refs[i] + pos, bytes));
@@ -884,6 +909,10 @@ int main(int argc, char** argv) {
           }
         }
       }
+    }
+    if (checkFn) {
+      CK(cuMemFree(first));
+      CK(cuModuleUnload(checkModule));
     }
     for (auto ref : refs) CK(cuMemFree(ref));
     if (repeats > 1) std::printf(" checks/arm=%d", repeats);

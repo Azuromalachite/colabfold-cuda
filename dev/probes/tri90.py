@@ -178,6 +178,8 @@ def sources(root, target, short_grid=False, shape=None):
                 query_count = '-Layout::TQ'
                 cap = 14 if e8 else 13
                 layout = f'4,3,32,{flag},false,{flag},true,false,{cap},{half_q},false,true'
+                if not e8 and 'bool THIRTEEN' in hopper:
+                    layout += f',false,{width}'
                 kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},true,true,false,{tail},{cap},false,{flag},{width},{half_q},false,true>'
         # Ten tiles keep the original grid with a narrower last product.
         # At twelve or thirteen tiles negative layout selects all SMs.
@@ -191,8 +193,11 @@ def sources(root, target, short_grid=False, shape=None):
             kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},true,true,false,true,{cap},false,{flag},{last},{half_q}>'
         if grid_tiles in (12, 13) and 'balancedQueries(' in hopper:
             query_count = '-Layout::TQ'
-            layout = '4,3,32,true,false,true,true,false,14,false,false,true'
-            kernel = f'flash90K<4,3,half,1,32,true,false,true,true,true,false,{str(last < 64).lower()},14,false,true,{last},false,false,true>'
+            cap = 13 if 'bool THIRTEEN' in hopper and grid_tiles == 13 and last == 16 else 14
+            layout = f'4,3,32,true,false,true,true,false,{cap},false,false,true'
+            if cap == 13:
+                layout += ',false,16'
+            kernel = f'flash90K<4,3,half,1,32,true,false,true,true,true,false,{str(last < 64).lower()},{cap},false,true,{last},false,false,true>'
         supports_grid = grid_tiles != 11 or 'mixedQueries<true, 11>' in hopper
         if (paired_grid and supports_grid and 'mixedQueries(' in hopper and
                 (last == 16 or 'mmaS8_48(' in hopper)):
@@ -206,7 +211,7 @@ def sources(root, target, short_grid=False, shape=None):
                 stages = f'mixedStages({flag},{capacity},{last})'
             layout = f'4,{stages},32,{flag},false,{flag},true,false,{slots},{half_q},false,false,true'
             kernel = f'flash90K<4,{stages},half,1,32,{flag},false,{flag},true,false,false,{str(last < 64).lower()},{slots},false,false,{last},{half_q},false,false,true>'
-            if 'bool PIPE = MIXED' in hopper:
+            if 'static constexpr bool PIPE =' in hopper:
                 layout += f',{last}'
             query_count = str(grid_tiles)
         if target.startswith('flash64'):
@@ -258,6 +263,8 @@ def sources(root, target, short_grid=False, shape=None):
         body += f'template __global__ void {kernel}(const __grid_constant__ {param});\n'
         # Older revisions and non-mixed grids still use mg and mq8 for full tiles.
         tail_config = ', Layout::FIVE' if 'static constexpr bool FIVE =' in hopper else ''
+        if 'bool THIRTEEN' in hopper and target == 'flash16':
+            tail_config = ', Layout::FIVE || Layout::THIRTEEN'
         body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, {smem}, sizeof({param}), {query_count}{tail_config}}};\n}}\n'
         return body, abi
     if target == 'input':
@@ -503,6 +510,10 @@ def compare(parser, args, lengths, shape=None):
         modules.append(cached(cache, '// ' + toolchain + '\n' + body, flags, '.cubin'))
     if args.build_only:
         return
+    checker = None
+    if args.check and args.check_repeats > 1:
+        check_src = Path(__file__).with_name('tri90_check.cu').read_text()
+        checker = cached(cache, '// ' + toolchain + '\n' + check_src, flags, '.cubin')
     host = Path(__file__).with_suffix('.cpp').read_text().replace('#include "params.h"', schema)
     # Include the NVML reader in the cache key for the host executable.
     meter = Path(__file__).with_name('board_energy.cuh').read_text().replace('#pragma once', '')
@@ -527,6 +538,8 @@ def compare(parser, args, lengths, shape=None):
             env = dict(env or os.environ, TRI90_SHORT_BATCHES='1')
         if args.check:
             env = dict(env or os.environ, TRI90_CHECK_REPEATS=str(args.check_repeats))
+            if checker:
+                env['TRI90_CHECK_MODULE'] = str(checker)
         subprocess.run([exe, args.kernel, str(length), *modules, *(['--check'] if args.check else [])],
                        check=True, env=env)
 

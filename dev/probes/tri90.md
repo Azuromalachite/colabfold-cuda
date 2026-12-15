@@ -1,8 +1,8 @@
 # Fast kernel comparisons on Hopper
 
 The first version is in H100A commit `9f0ded6e`. For just the runner,
-copy `dev/probes/tri90.py` and `dev/probes/tri90.cpp` together into
-the same directory in your checkout. Run from the repo root with nvcc
+copy `tri90.py`, `tri90.cpp`, `board_energy.cuh` and `tri90_check.cu`
+from `dev/probes` into the same directory in your checkout. Run from the repo root with nvcc
 on PATH. The probe targets sm_90a and the CUDA driver API.
 
 1. Edit a device function in the production header. Leave the baseline
@@ -137,6 +137,26 @@ for 17–64. Add `--short-grid` to those E4M3 probes below 513.
 For example, 424 tokens have 40 live keys in the final tile.
 The mixed kernel uses a 48-key product there. The flash8-full
 reference at 0a86c842 uses 64.
+
+For 769–784 tokens, `flash8` and `flash16` select the dedicated
+thirteenth slot when present. The half path transfers the last
+16 K/V rows together using the spare gate descriptor. The reference
+can still use that descriptor to transfer Q.
+
+```sh
+export FLASH_VARY=1 FLASH_QBIAS=1 FLASH_STRESS=1
+python3 dev/probes/tri90.py flash8 --against 448f9cbb --lengths 769 783 784 --check --check-repeats 1024
+python3 dev/probes/tri90.py flash16 --against 448f9cbb --lengths 769 783 784 --check --check-repeats 1024 --short-batches
+```
+
+`--check-repeats N` compares each output against the first reference
+snapshot before timing. A single check uses the CPU. With N > 1
+the first candidate still gets a CPU comparison, then a separately
+cached GPU kernel compares every byte of both arms to the snapshot.
+It returns the first differing offset in each buffer. A 128-repeat
+783-token flash8 command took 7.20/7.17 s with CPU transfers and
+1.22/1.22 s with the GPU comparison on the same cached binaries.
+This speeds up verification only. The reported event times exclude it.
 
 At 641–688 tokens only the E4M3 path also pairs queries. The
 probe selects the two-stage kernel automatically when present in
