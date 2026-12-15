@@ -139,14 +139,55 @@ template <class TH> inline void toHalfRows(const float* X, TH* xh, size_t rows, 
               ? rows * (size_t)(in >> 2) : rows * in;
   toHalfRowsK<TH><<<blocks(nt), 256, 0, STREAM>>>(X, xh, rows, in, lx);
 }
+// Y [rows][out] (ld ldy) = alpha X W^T + beta Y, X [rows][in] and W [out][in] in f16 / bf16, f32 accumulation, through
+// cuBLASLt's own first pick for the shape: on the A100 cublasGemmEx's default is 1.11-1.23x slower on the sampler's
+// f16-output GEMMs (3,072 x 1,305 x 768 44.2 against 38.0 us; 3,584 x 1,829 x 768 60.0 against 48.6) and level elsewhere.
+// No timing, so the choice - and a seed's fold - is the same in every process. The plan is keyed on the operands'
+// alignment too: the heuristic is told it, so a row-offset pointer never gets a kernel that wants 16 bytes.
+inline void gemmTN(const void* Wh, const void* Xh, cudaDataType t, void* Y, cudaDataType ty, size_t rows, int in, int out,
+                   float alpha, float beta, int ldy, int lda = 0, int ldb = 0) {
+  if (!lda) lda = in;
+  if (!ldb) ldb = in;
+  if (!LT) CB(cublasLtCreate(&LT));
+  auto al = [](const void* q) { const uintptr_t a = (uintptr_t)q; return (uint32_t)(a & 15 ? (a & 7 ? (a & 3 ? (a & 1 ? 1 : 2) : 4) : 8) : 16); };
+  const uint32_t aA = al(Wh), aB = al(Xh), aC = al(Y);
+  struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; };
+  static std::map<std::tuple<size_t, int, int, int, int, int, int, int, uint32_t, uint32_t, uint32_t>, Plan> plans;
+  auto key = std::make_tuple(rows, in, out, (int)t, (int)ty, ldy, lda, ldb, aA, aB, aC);
+  auto it = plans.find(key);
+  if (it == plans.end()) {
+    Plan p{};
+    CB(cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    CB(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
+    CB(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+    CB(cublasLtMatrixLayoutCreate(&p.a, t, in, out, lda));
+    CB(cublasLtMatrixLayoutCreate(&p.b, t, in, (uint64_t)rows, ldb));
+    CB(cublasLtMatrixLayoutCreate(&p.c, ty, out, (uint64_t)rows, ldy));
+    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+    size_t ws = 0;
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &aA, sizeof(aA)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &aB, sizeof(aB)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &aC, sizeof(aC)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &aC, sizeof(aC)));
+    cublasLtMatmulHeuristicResult_t res[1]; int got = 0;
+    CB(cublasLtMatmulAlgoGetHeuristic(LT, p.op, p.a, p.b, p.c, p.c, pref, 1, res, &got));
+    CB(cublasLtMatmulPreferenceDestroy(pref));
+    if (got == 0) { fprintf(stderr, "no cuBLASLt algorithm for %zu x %d x %d\n", rows, in, out); lfExit(1); }
+    p.algo = res[0].algo;
+    it = plans.emplace(key, p).first;
+  }
+  Plan& p = it->second;
+  CB(cublasLtMatmul(LT, p.op, &alpha, Wh, p.a, Xh, p.b, &beta, Y, p.c, Y, p.c, &p.algo, nullptr, 0, STREAM));
+}
 template <class TH> inline void linearHalf(const float* X, const float* Wt, float* Y, size_t rows, int in, int out,
                                            float beta, int ldx, int ldy, float alpha) {
   const TH* wh = halfMirror<TH>(Wt, (size_t)in * out);
   TH* xh = scratch<TH>(std::is_same_v<TH, half> ? "be2.gemm.xh" : "be2.gemm.xb", rows * in);
   toHalfRows<TH>(X, xh, rows, in, ldx);
   const cudaDataType t = std::is_same_v<TH, half> ? CUDA_R_16F : CUDA_R_16BF;
-  CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, (int)rows, in, &alpha, wh, t, in, xh, t, in,
-                  &beta, Y, CUDA_R_32F, ldy ? ldy : out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  gemmTN(wh, xh, t, Y, CUDA_R_32F, rows, in, out, alpha, beta, ldy ? ldy : out);
 }
 inline void linear(const float* X, const float* Wt, float* Y, size_t rows, int in, int out, float beta = 0.f,
                    int ldx = 0, int ldy = 0, float alpha = 1.f, bool wide = false) {
@@ -166,8 +207,7 @@ inline void linearPre(const TH* Xh, const TH* Wh, TY* Y, size_t rows, int in, in
                       float beta = 0.f, int ldy = 0, float alpha = 1.f) {
   const cudaDataType t = std::is_same_v<TH, half> ? CUDA_R_16F : CUDA_R_16BF;
   const cudaDataType ty = std::is_same_v<TY, float> ? CUDA_R_32F : (std::is_same_v<TY, half> ? CUDA_R_16F : CUDA_R_16BF);
-  CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, (int)rows, in, &alpha, Wh, t, in, Xh, t, in,
-                  &beta, Y, ty, ldy ? ldy : out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  gemmTN(Wh, Xh, t, Y, ty, rows, in, out, alpha, beta, ldy ? ldy : out);
 }
 template <class TH>
 inline void linearBatchPre(const TH* Xh, long long strideX, const TH* Wh, long long strideW,
@@ -1087,8 +1127,7 @@ inline void transitionHalf(const float* x, const half* xh, float* out, size_t ro
     }
     {
       const float one = 1.f, zero = 0.f;
-      CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, 2 * I, (int)r, C, &one, w12, CUDA_R_16F, C, xChunk, CUDA_R_16F, C,
-                      &zero, h12, CUDA_R_16F, 2 * I, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      gemmTN(w12, xChunk, CUDA_R_16F, h12, CUDA_R_16F, r, C, 2 * I, one, zero, 2 * I);
     }
     if (useInterleaved8 && (((uintptr_t)h12 | (uintptr_t)g) & 15) == 0) {
       size_t n8 = r * (size_t)(I >> 3);
@@ -1397,8 +1436,7 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
   half* h12Tok = scratch<half>("be2.s2q.h12t", (size_t)Rtok * 2 * I);
   half* g = scratch<half>("be2.tr.g", RN * I);
   const float one = 1.f, zero = 0.f;
-  CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, 2 * I, Rtok, 768, &one, w12, CUDA_R_16F, C, uvb, CUDA_R_16F, 768,
-                  &zero, h12Tok, CUDA_R_16F, 2 * I, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  gemmTN(w12, uvb, CUDA_R_16F, h12Tok, CUDA_R_16F, (size_t)Rtok, 768, 2 * I, one, zero, 2 * I, C, 768);
   // (the atom half and the SwiGLU in one kernel where its 68 KB of shared memory fit - not a T4's 64 - and 2I tiles by 128)
   if ((2 * I) % 128 == 0 && fitsSmem(S2Q_SMEM)) {
     static bool attr = false;
@@ -1409,8 +1447,7 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
     return;
   }
   half* h12Atom = scratch<half>("be2.tr.h12", RN * 2 * I);
-  CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, 2 * I, (int)RN, 128, &one, w12 + 768, CUDA_R_16F, C, sqhAtom, CUDA_R_16F, 128,
-                  &zero, h12Atom, CUDA_R_16F, 2 * I, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  gemmTN(w12 + 768, sqhAtom, CUDA_R_16F, h12Atom, CUDA_R_16F, RN, 128, 2 * I, one, zero, 2 * I, C, 128);
   size_t nBase = (size_t)N * (size_t)(I >> 3);
   swigluS2QInterleaved8K<<<blocks(nBase), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(h12Atom),
                                                             reinterpret_cast<const uint4*>(h12Tok),
