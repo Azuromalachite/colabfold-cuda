@@ -76,6 +76,30 @@ actually selects it in the full profile. Keep the shape calculation
 shared where possible. The mixed attention probe now uses the
 kernel header's `mixedCapacity` and `mixedStages` directly.
 
+### Verify a probe against the deployed control
+
+A driver macro can change the reduction order even when both builds
+include the same header. For the BF16 single-track projection, use
+the matching `cf-af3` binary for the selected reference revision.
+
+```bash
+LN_HEADS_REF=26937577 LN_HEADS_BINARY=./cf-af3 flock /tmp/cf-lock bash dev/probes/ln_heads.sh 261 522 783
+```
+
+With `LN_HEADS_BINARY` set, the script requires `cuobjdump` and
+`readelf`. It compares the control kernel's entire machine code
+section before timing. The probe checks both row bias modes and
+both padded pair bias layouts on the AF3 reduction tree. It forces
+the fallback even at aligned sizes that normally use `lnh90K`.
+
+For other probes, run `python3 dev/probes/compare_kernel.py BINARY
+PROBE BINARY_REGEX PROBE_REGEX`. Each regex must select one mangled
+name in the specified architecture (default `sm_90a`). Different
+toolchains or register allocations can change bytes. Investigate
+any difference before attributing a speedup to the source change.
+Matching instructions still leave launch dimensions, input layout
+and cache state to check.
+
 ## 3. Structural changes that paid off
 
 ### Keep a block from spilling into another wave

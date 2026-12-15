@@ -11292,3 +11292,43 @@ at 28175e1d it ran at 1.6666× default and 1.4670× half. All
 byte. All 228,172 half launches resolved with zero narrow
 instructions. AF3, EF2 and AF2 gates passed. The AF3 bond check
 used local CCD records.
+
+### H100 PCIe single-track logits on unaligned grids, dropped
+
+The 522-token profile spent 35.2 ms in 548 calls to
+`lnHeadsK<128,16,8,__nv_bfloat16>`. Each pair row reads 256 bytes
+and writes 64. Streaming 522² rows at 1.949 TB/s gives 44.74 µs
+per call, or 24.52 ms per fold. The projection needs only 1.50 µs
+at the measured half tensor rate. The reference takes 59.62 µs
+in isolation, reaching 75% of the cold bandwidth estimate. At
+261 the entire input fits in L2.
+
+The triangle input's four-lane LayerNorm has a different reduction
+tree, so reusing its statistics would require an accuracy check.
+Instead, I tested two adjacent four-channel groups per lane. Keep
+each group's sum and centered squares separate. Do xor 16, 8, 4
+and 2 on both sums and add the two registers locally for xor 1.
+A warp handles two rows, using 128-bit activation loads and stores.
+The MMA and head layout stay put.
+
+Median µs from the verified control and each variant, running ten
+launches per timed batch. All four output modes matched bytewise.
+
+| Layout | 261 | 522 | 783 |
+|---|---:|---:|---:|
+| Eight channels, four loads in flight | 17.72 → 17.23 | 59.62 → 59.98 | 124.16 → 124.85 |
+| Warp owns 16 rows, half warps four rows apart | 17.49 → 17.18 | 59.42 → 60.85 | 124.55 → 126.28 |
+| Eight loads in flight | 17.53 → 17.93 | 59.63 → 61.49 | 124.72 → 130.27 |
+| Warp owns 16 rows, two loads in flight | 17.68 → 17.12 | 59.51 → 60.17 | 124.55 → 125.14 |
+
+Even the largest 261 saving projects to only 0.31 ms per fold.
+Every variant lost at 522 and 783. No production change.
+
+An earlier probe using header defaults measured an apparent 11–16%
+win from pairing adjacent scalar channels. AF3 already uses four
+because `af3.cu` sets `LN_VEC_MIN_K` to 2 on Hopper. All 1,304
+device code sections were identical in the attempted AF3 build.
+The standalone control had 16,512 bytes of code versus 14,208 in
+production. The corrected probe imports each driver's settings.
+Its control matched all 14,208 bytes in the 26937577 binary.
+See [how to verify a probe](astra/TECHNIQUES.md#verify-a-probe-against-the-deployed-control).

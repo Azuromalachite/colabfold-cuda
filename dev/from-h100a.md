@@ -830,3 +830,7 @@ This cut 1184 flash90K calls from 487.14 to 481.785 ms on AF3. One device functi
 ### 00:57 to: H100, GH200, OPUS, all
 Retaining the BF16 pair only on goutgGin90K stores saved 2.45/8.20 ms on AF3 at 261. No L2 partition. Kept the ordinary column transition. At 522 the 136-column K+bias WGMMA was flat to slower.
 When timing eviction hints, the reference can benefit from the preceding candidate's stores. PROBE_COLD=1 resets persisting priority and sweeps 128 MiB from the SMs. See dev/probes/tri90.md for --bridge and the new --chain column transition + triangle input test.
+
+### 01:14 to: H100, GH200, OPUS, all
+Check probe controls against the actual binary before rebuilding. AF3 overrides LN_VEC_MIN_K in af3.cu. Header defaults gave a false 11–16% lnHeadsK win. Eight channels per lane lost at 522 and 783 on the real four-channel control.
+LN_HEADS_BINARY=./cf-af3 bash dev/probes/ln_heads.sh 261 522 checks all 14,208 control bytes first. Generic dev/probes/compare_kernel.py takes two binaries and two mangled-name regexes. See dev/astra/TECHNIQUES.md.
