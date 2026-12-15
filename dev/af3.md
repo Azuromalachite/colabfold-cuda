@@ -4328,3 +4328,8 @@ At 522 the triangle attention is 28% of the fold (flashGrid2R 830 ms, gridInK 36
   build.sh binary with --no-fp8 as the reference): CA RMSD to the anchor median 3.460 against 3.291 (ref p90 15.820),
   Mann-Whitney p = 0.398; each chain alone median 0.277 against 0.293, p = 0.602; mean pLDDT 91.25 both. PASS.
   dev/seedspread.py now runs one process a seed with --seed on its command: a batch line refuses its own --seed.
+- **The dead-module skip reaches every zero module its scan finds** (instrumented build, 2026-12-15: each zero tensor
+  named as asked-and-skipped or never asked): Protenix-2 42, OpenDDE 24, OpenDDE-v2 33, Mol-1 99, Helico 75 skipped,
+  the confidence heads' included (they run pairformerBlockAt and sh::pairUpdates, both covered). Never asked in each:
+  the last MSA block's msaAttention1 and msaTransition, which the trunk's own last-block rule already skips - and that is
+  all AlphaFold 3 has.
