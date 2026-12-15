@@ -14107,3 +14107,83 @@ All 2,736 output file hashes matched within mode and length. All five
 --no-fp8 traces resolved every launch with zero narrow instructions.
 Both modes passed seed spread at 261 and 522 with LF_E8_SAT=1 clean.
 AF3, EF2 and AF2 gates passed on the rebuilt release with cached CCD.
+
+### H100A streamed grid attention, separate the first softmax tile
+
+At 1,305 tokens, pre-dcfd8130 traces put the main streamed calls at
+7,384 / 7,691 ms per forward (mean of two calls, including warmup).
+There are 1,184 grids per forward, split into four launches in default
+mode. The L2 floors for one grid are 2,073 / 2,609 µs. Tensor floors
+are 1,422 / 1,788 µs. Compare with dcfd8130 using
+`FLASH_VARY=1 FLASH_QBIAS=1 TRI90_SOAK_MS=300` and
+`python3 dev/probes/tri90.py flash-stream --against dcfd8130 --check --short-batches --slice-rows 401 --both-sliced --lengths 1305`.
+For half use flash16 without the two slicing options. Ratios below
+use total time across 40 two-grid batches per arm.
+
+* Split initialization from steady state. On the first tile the
+  maximum is unconditional and there is no prior output to rescale.
+  SASS for the main loop now goes directly to VOTE.ANY without
+  branching around it on the first iteration. At 1,305, peeling
+  alone gave 1.016/1.029×. Packing both row maxima together without
+  peeling gave 1.009/0.983×. Together they gave 1.020/0.994×.
+  Unrolling the remaining loop twice gave 1.019/1.008×.
+* Overlap the next bias load with PV. Alone 0.960/0.998×, with
+  initialization separated 0.996/0.981×, adding paired maxima
+  1.000/0.996×. Issuing the next QK before retiring PV recovered
+  1.015/0.990×. The extra stage lifetime did not pay.
+* Try more independent maximum chains. Two per row gave
+  1.011/1.027× after peeling. The loop-based tree used 64 bytes
+  of stack per thread and fell to 0.236/0.193×. Explicitly spelling
+  out the balanced tree removed the stack frame and recovered
+  1.012/1.025×. Pairing its maxima gave 1.017/0.993×.
+* Keep the simple maximum chains. Pair the rows only for the
+  streamed FP8 path with a 32-key tail. Keep the same tile order,
+  rounding, vote threshold, rescaling, TMA ring and partial tile.
+  For 1,305 the median went 5,668.78 → 5,551.80 µs and
+  6,060.44 → 5,932.87 µs, still 2.68/2.27× the respective L2
+  floors. Total ratios were 1.022/1.025×. All bytes matched at
+  1,025, 1,040, 1,041, 1,056, 1,057, 1,072, 1,088 and 1,305
+  tokens in both modes. At 1,088 the full-tile control gave
+  1.000/1.000×. At 1,072 the half 48-key tail gave 1.048×.
+
+Three release builds ran concurrently. One warm ABBA block and
+one timed block at 1,305 gave 1.0042/1.0109× for first-tile
+separation with 32-key tails only, 1.0109/1.0102× with paired
+maxima added for FP8. All 19 output files matched on every call.
+The broader version also separates the first tile for 16-key tails
+in both modes and 48-key tails in half. Full tiles keep the old loop.
+
+The broader version vs dcfd8130 follows. One complex, 1,024 MSA
+rows, 11 trunk passes, 200 diffusion steps, five samples. One BAAB
+warmup block and three timed BAAB blocks at 261 and 1,305, one
+timed block elsewhere. Speedups use the cached 28175e1 reference.
+
+| tokens | 28175e1 ms | default ms | --no-fp8 ms | default × | half × |
+|---|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 781.70 → 781.75 | 932.70 → 932.40 | 1.7541 | 1.4707 |
+| 390 | 2588.4 | 1504.50 → 1507.75 | 1743.40 → 1744.45 | 1.7167 | 1.4838 |
+| 522 | 4217.0 | 2298.95 → 2297.00 | 2719.60 → 2733.20 | 1.8359 | 1.5429 |
+| 783 | 9491.3 | 5226.65 → 5222.90 | 6186.25 → 6183.00 | 1.8172 | 1.5351 |
+| 1305 | 28802.1 | 17887.20 → 17723.55 | 19291.15 → 19083.25 | 1.6251 | 1.5093 |
+
+Geometric mean excluding 390 was 1.7561× / 1.5142×. At 1,305
+every block was faster. Block savings were 157, 174 and 191 ms
+in default and 206, 204 and 206 ms in half. The compiler also
+changed the code for projection kernels, including longDirectK
+in half. At 522 in half the only changed kernel launched was
+directK. To check the apparent slowdown there, repeated 390 and
+522 with one warm ABBA block and five timed ABBA blocks. At 522
+default went 2,317.05 → 2,317.45 ms and half 2,725.40 → 2,726.05.
+At 390 default went 1,517.65 → 1,518.70 and half 1,764.55 → 1,764.30.
+All four differences were under 0.07%.
+
+All 2,128 hashes in the sweep and 1,824 in the repeats matched
+within length and precision. No narrow operands in any of the five
+--no-fp8 traces. Seed spread passed at 261 and 522 in both modes
+with LF_E8_SAT=1 clean. The sweep used cpp/ 863f116. After syncing
+the Chai-1 and AF2 defaults at 6b2fa47, all 1,363 AF3 GPU code
+sections matched the tested build. One additional timed ABBA block
+at 1,305 on that build saved 191.90/194.80 ms with matching files.
+The final help-text sync at aecdc4b also preserved all 1,363 GPU
+code sections. AF3, EF2 and AF2 gates passed with cached CCD on
+both rebuilt releases.

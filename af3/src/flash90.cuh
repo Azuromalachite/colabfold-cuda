@@ -828,7 +828,7 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
       constexpr bool overlap = L::PIPE && !shortQuery && SHORT_K;
       // Two half maxima per register, as in tok90. On fixed-slot
       // grids, vote on the score pairs before merging the two rows.
-      constexpr bool pairMax = fixed || long13;
+      constexpr bool pairMax = fixed || long13 || (stream32 && JOIN_LONG && SHORT_K && TAIL_K == 32);
       static_assert(!pairMax || packedMax);
       __half2 peaks = __float2half2_rn(-INFINITY), limit{};
       auto attend = [&](int t, auto width) {
@@ -1080,6 +1080,13 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
         if constexpr (long13 || (MIXED && TAIL_K == 16 && BT <= 18 && !shortQuery)) {
 #pragma unroll
           for (int t = 0; t < lastTile; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
+        } else if constexpr (stream32) {
+          // streamRows8/16 only dispatch long grids here. Initialize the
+          // online maximum once so the steady loop only votes on updates.
+          attend(0, std::integral_constant<int, BK>{});
+          ++u;
+#pragma unroll 1
+          for (int t = 1; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
         } else {
           for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
         }
