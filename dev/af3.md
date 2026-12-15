@@ -4458,3 +4458,8 @@ Below the noise for a second code path.
   still four blocks an SM) - 195.0 -> 208.4 us a call at 261 tokens, Protenix-v2's trunk 1,903 -> 1,923 ms, output identical.
   The doubled weight staging costs more than the tail returns; a finer unit only pays if the weight stays resident, and at
   256 channels (5 x 256 x 256 s8 plus scales, ~330 KB) it does not fit an SM's shared memory. The tail stays.
+- **The trunk's MSA staging kept pinned between folds (A100, 2026-12-15): level, not kept.** Protenix-v2's warm fold is 97.5%
+  GPU-busy (nsys, the second fold of a batch: 68.6 ms idle of 2,791), and its largest gap (24 ms) sits at makeTrunk, where the
+  four cudaMallocHost calls for the MSA rows' staging time at 18-26 ms (Protenix-v2, Boltz-2: ~7,800 rows) and 3-5 (AF3). A
+  per-thread cache of those buffers across folds: Protenix-v2 2,727.8 / 2,738.4 -> 2,736.4 / 2,745.1 ms, Boltz-2 2,489.1 /
+  2,491.8 -> 2,489.6 / 2,492.0. The time was the host waiting on the queue, not the allocation; nothing on the path moved.
