@@ -524,6 +524,48 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
         mma16816(acc[2 * n2 + 1], xa[ks], fb[cur][2], fb[cur][3]);
       }
     }
+    // 512 channels, a 16-bit pair and gate (the --no-fp8 form of IntelliFold-2 and OpenDDE-v2): the update staged over
+    // EIGHT chunks (16 rows x 128 columns a warp, f32, in the dead tile) and applied 16 bytes a lane - a row's 128 columns
+    // are 256 contiguous bytes of the gate and of the pair, where a chunk's were 8-byte loads and stores issued after its
+    // MMAs (this width keeps no residual in registers: 255 a thread). dev/probes/kb_triout16.cu on an RTX PRO 6000, 522
+    // tokens: the kernel 1,967 -> 1,325 us a call, the update itself 1,126 -> 520 us against 557 for its 855 MB at DRAM
+    // rate; byte-identical (the same sums, the same rounding). Flushing every 2 / 4 chunks: 1,404 / 1,377
+    if constexpr (C == 512 && VEC && sizeof(PT) == 2 && sizeof(T2) == 2 && NC == 16) {
+      constexpr int FL = 8, LDW = FL * NC + 4, PCS = FL * NC / 8;       // pieces of 8 columns a row
+      static_assert(2 * STAGE + (size_t)WARPS * 16 * LDW * 4 <= PS, "the staged update fits the dead tile");
+      float* Ow = (float*)(smem + 2 * STAGE) + warp * 16 * LDW;
+      const int cb = (n % FL) * NC;
+#pragma unroll
+      for (int nt = 0; nt < NC / 8; ++nt) {
+        int c = cb + nt * 8 + tig * 2;
+        *reinterpret_cast<float2*>(Ow + g * LDW + c) = make_float2(acc[nt][0], acc[nt][1]);
+        *reinterpret_cast<float2*>(Ow + (g + 8) * LDW + c) = make_float2(acc[nt][2], acc[nt][3]);
+      }
+      if (n % FL == FL - 1) {
+        __syncwarp();
+        const int c0w = (n - (FL - 1)) * NC;
+#pragma unroll
+        for (int it = lane; it < 16 * PCS; it += 32) {
+          const int rl = it / PCS, pc = it % PCS;
+          const size_t row = row0 + warp * 16 + rl, pr = pairAt(row);
+          if (pr == SIZE_MAX) continue;
+          const float4 o0 = *reinterpret_cast<const float4*>(Ow + rl * LDW + pc * 8), o1 = *reinterpret_cast<const float4*>(Ow + rl * LDW + pc * 8 + 4);
+          const uint4 gw = *reinterpret_cast<const uint4*>(t2 + paddedAt(row) * C + c0w + pc * 8);
+          uint4* pp = reinterpret_cast<uint4*>(reinterpret_cast<PT*>(pair) + pr * C + c0w + pc * 8);
+          uint4 pw = *pp;
+          auto upd = [&](uint32_t& p2, uint32_t g2, float ox, float oy) {
+            const float2 gg = __half22float2(*reinterpret_cast<const half2*>(&g2));
+            float2 v = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&p2));
+            v.x += ox * sigmH(gg.x); v.y += oy * sigmH(gg.y);
+            *reinterpret_cast<__nv_bfloat162*>(&p2) = __floats2bfloat162_rn(v.x, v.y);
+          };
+          upd(pw.x, gw.x, o0.x, o0.y); upd(pw.y, gw.y, o0.z, o0.w); upd(pw.z, gw.z, o1.x, o1.y); upd(pw.w, gw.w, o1.z, o1.w);
+          *pp = pw;
+        }
+        __syncwarp();
+      }
+      continue;
+    }
 #pragma unroll
     for (int nt = 0; nt < NC / 8; ++nt) {
       int c = nt * 8 + tig * 2;
