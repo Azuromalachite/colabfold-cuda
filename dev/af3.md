@@ -11998,3 +11998,61 @@ and 1.44372×. All 1,672 candidate output files matched bytewise.
 All 285,373 half launches resolved with zero narrow instructions.
 AF3, EF2 and AF2 gates passed. The AF3 bond check used local CCD
 records.
+
+### H100 PCIe, FP8 output and down projections in one wave
+
+At 261 tokens the two FP8 projections accounted for 175.875 ms
+of overlapping kernel time across 9,600 calls. The old 192×64
+grid used 84 of 114 SMs. With 152×64 tiles it uses 108. Each CTA
+now transfers X once per 128-channel panel and stores one 152×64
+tile. A transposed matrix store handles each full 16-row
+group and the last 8 rows use the same FP32 scale before conversion
+to half. The reduction still issues four K32 operations per panel
+in the original order.
+
+1. Specializing K and combining transfers on the original grid
+   moved 5.40 / 7.10 µs to 5.38 / 7.06. The two widths here and
+   below are 768 and 1536. At 1312 padded rows the single-read
+   streaming bounds were 1.83 / 2.65 µs and the dense tensor bounds
+   were 1.10 / 2.20 µs.
+2. With 152 rows, six stages and two outstanding groups, isolated
+   times fell to 4.91 / 6.28 µs. Seven and eight stages raised the
+   second time to 6.42 and 6.58 µs.
+3. Four stages and one outstanding group helped the first kernel
+   in isolation. Pairing it with six stages on the second took
+   25.41–25.59 µs in the five-kernel chain. Six stages and two
+   outstanding groups on both took 23.96–24.05 µs compared with
+   24.49–24.60 µs for the old grid. Kept the latter schedule on
+   the existing five-sample 244–268 token FP8 chain only.
+
+`CHAIN_WAVE=8 CHAIN_N=261 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 15`
+compares each projection and both together. Residuals matched
+at 244, 254, 261 and 268. The isolated kernels matched bytes for
+all eight padded row counts in the window, including stress inputs.
+The probe and full build had identical machine code for both new
+kernels and for the original control compared to 8e81328d.
+
+At 261, summed projection time fell to 173.315 ms. The two new
+kernels each ran 4,800 times and were the only changed kernels
+observed. Default diffusion fell 414.25 → 410.70 ms. Eight separate
+BAAB blocks gave 422.65 → 420.05 ms diffusion and 847.70 →
+845.70 ms forward. No precision or sampling changes.
+
+Warm forward medians in ms compared with 8e81328d. The baseline
+column uses 28175e1d default. Each call ran one complex with MSA,
+11 passes and 200 diffusion steps for five samples. Only the 261
+default row uses the new projection schedule.
+
+| Tokens | ABBA blocks | Baseline | Default | --no-fp8 |
+|---:|---:|---:|---:|---:|
+| 261 | 6 | 1371.30 | 832.90 → 829.05 | 980.10 → 976.60 |
+| 390 | 4 | 2588.40 | 1596.10 → 1595.45 | 1821.40 → 1822.20 |
+| 522 | 4 | 4217.00 | 2519.25 → 2518.75 | 2857.85 → 2856.75 |
+| 783 | 2 | 9491.30 | 5671.10 → 5668.35 | 6551.00 → 6556.60 |
+| 1305 | 2 | 28802.10 | 18201.50 → 18181.95 | 19527.10 → 19522.15 |
+
+The primary geometric means were 1.64629× and 1.45052×.
+Including 390 gives 1.64147× and 1.44446×. All 1,672 candidate
+outputs matched bytewise. All 285,373 half launches resolved with
+zero narrow instructions. AF3, EF2 and AF2 gates passed. The AF3
+bond check used local CCD records.

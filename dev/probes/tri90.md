@@ -435,19 +435,25 @@ library QKV projection in the 261-token window. Compare against a
 pre-change binary to include the cost of the new device instructions.
 The synthetic chain alone cannot establish a forward speedup.
 
-For the half-precision output and down projections, use the five-kernel
+For the output and down projections, use the five-kernel
 probe below. It runs two normalizations, the attention output projection,
 SwiGLU and the down projection, with five samples padded together to a
 multiple of 16 rows. The first normalization feeds the output projection
 directly. QKV and attention are omitted. Each batch contains 384 chains.
 
 ```bash
+CHAIN_WAVE=8 CHAIN_N=261 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 15
 CHAIN_WAVE=1 CHAIN_N=261 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 15
 CHAIN_WAVE=1 CHAIN_N=390 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 0 7
 CHAIN_WAVE=1 CHAIN_N=522 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 0 7
 ```
 
-For 253–268 tokens, mode 0 uses the original dynamic-K kernel
+With `CHAIN_WAVE=8` (FP8), use 244–268 tokens. Mode 0 uses the
+dynamic-K 192-row projections. The fixed-K projections use 152 rows,
+one activation transfer per panel and one output transfer per tile.
+Both arms use the same FP8 SwiGLU and launch overlap.
+
+With `CHAIN_WAVE=1` (half), at 253–268 tokens mode 0 uses the dynamic-K kernel
 with 152-row tiles. All modes keep the same launch overlap. At
 375–393 and 519–537 tokens, mode 0 uses cuBLAS and ordinary
 launches. The fixed-K kernels use 104 and 144 rows respectively.

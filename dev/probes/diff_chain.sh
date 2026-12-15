@@ -47,7 +47,7 @@ if [[ -n ${CHAIN_VARIANT:-} ]]; then
   if (( status )); then exit "$status"; fi
   export CHAIN_CT=${CHAIN_CT:-1}
   cases=(8 16)
-  if [[ ${CHAIN_WAVE:-0} == 1 ]]; then cases=(3); fi
+  if [[ ${CHAIN_WAVE:-0} =~ ^(1|8)$ ]]; then cases=(3); fi
   if (( !$# )); then set -- 15; fi
   for bits in "${cases[@]}"; do
     for mask in "$@"; do
@@ -63,7 +63,7 @@ if [[ -n ${CHAIN_VARIANT:-} ]]; then
 fi
 build_probe probe af3/src
 if (( !$# )); then set -- 7; fi
-if [[ ${CHAIN_WAVE:-0} == 1 ]]; then
+if [[ ${CHAIN_WAVE:-0} =~ ^(1|8)$ ]]; then
   for mask in "$@"; do
     for mode in 0 3 1 2 3 0; do
       AF3_DIFF_PDL="$mask" "$d/probe" "$mode" "$d/result"

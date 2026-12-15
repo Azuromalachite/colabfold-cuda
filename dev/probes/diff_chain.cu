@@ -72,10 +72,11 @@ void bench(FILE* file, int mode = 0) {
   if (n < 200 || n > 1400) { fprintf(stderr, "expected 200..1400 tokens\n"); exit(2); }
   const int rows = Wide ? (5 * n + 15) / 16 * 16 : 5 * n, len = rows * D;
   const bool quad = E8 && solo && getenv("CHAIN_QUAD") && atoi(getenv("CHAIN_QUAD"));
-  const bool shortWave = Wide && rows >= 1280 && rows <= 7 * 192;
+  const bool shortWave = Wide && rows >= (E8 ? 1232 : 1280) && rows <= 7 * 192;
   const bool ct = Wide ? shortWave || rows > 18 * 144 : getenv("CHAIN_CT") && atoi(getenv("CHAIN_CT"));
-  if (Wide && !shortWave && !(ct ? rows <= 14 * 192 : rows > 18 * 104 && rows <= 19 * 104)) {
-    fprintf(stderr, "wave comparison expects 253..268, 375..393 or 519..537 tokens\n");
+  if (Wide && !shortWave && (E8 || !(ct ? rows <= 14 * 192 : rows > 18 * 104 && rows <= 19 * 104))) {
+    fprintf(stderr, E8 ? "FP8 wave comparison expects 244..268 tokens\n" :
+                    "wave comparison expects 253..268, 375..393 or 519..537 tokens\n");
     exit(2);
   }
   constexpr int blocks = 24, ldg = 48 * D, lds = 96 * D, reps = Wide ? 16 : 40;
@@ -96,7 +97,9 @@ void bench(FILE* file, int mode = 0) {
   auto down = init<T>(blocks * D * I, E8 ? 8.f : 1.f / 32);
   cublasHandle_t handle{};
   half *wo = nullptr, *ot = nullptr, *dt = nullptr;
-  if constexpr (Wide) {
+  T* out8 = nullptr;
+  if constexpr (Wide && E8) out8 = init<T>(blocks * D * D, 8.f);
+  if constexpr (Wide && !E8) {
     checkBlas(cublasCreate(&handle));
     checkBlas(cublasSetStream(handle, STREAM));
     wo = init<half>(blocks * D * D, 1.f / 32);
@@ -148,14 +151,23 @@ void bench(FILE* file, int mode = 0) {
         }
       };
       if (!solo) norm(2 * i);
-      if constexpr (Wide) {
+      if constexpr (Wide && E8) {
+        if (!solo) {
+          auto w = out8 + i * D * D;
+          if (mode & 1) dgemm90::launchWave8<D>(x, w, y, rows, 1.f / 1024);
+          else dgemm90::launchFp8Ct<192, 6>(x, w, y, rows, D, D, 1.f / 1024);
+          norm(2 * i + 1);
+        }
+      } else if constexpr (Wide) {
         if (!solo) project(std::integral_constant<int, D>{}, x, wo, ot, mode & 1);
         if (!solo) norm(2 * i + 1);
       }
       upProject(i);
       if (solo) continue;
       if constexpr (E8) {
-        dgemm90::launchFp8Ct<192, 6>(z, down + i * D * I, y, rows, D, I, 1.f / 1024);
+        auto w = down + i * D * I;
+        if (Wide && (mode & 2)) dgemm90::launchWave8<I>(z, w, y, rows, 1.f / 1024);
+        else dgemm90::launchFp8Ct<192, 6>(z, w, y, rows, D, I, 1.f / 1024);
       } else {
         if constexpr (Wide) project(std::integral_constant<int, I>{}, z, down, dt, mode & 2);
         else dgemm90::launchF16Ct<1, 152, 8, 1>(z, down + i * D * I, y, rows, D, I);
@@ -211,7 +223,7 @@ void bench(FILE* file, int mode = 0) {
   }
   std::sort(times.begin(), times.end());
   if constexpr (Wide) {
-    checkBlas(cublasDestroy(handle));
+    if constexpr (!E8) checkBlas(cublasDestroy(handle));
     printf("wave mode %d ", mode);
   }
   if (solo) printf("up only (PDL off) ");
@@ -289,7 +301,9 @@ int main(int argc, char** argv) {
   if (checkUp) { checkPersistentUp<false>(); checkPersistentUp<true>(); return 0; }
   FILE* file = fopen(argv[2], "wb");
   if (!file) return 4;
-  if (getenv("CHAIN_WAVE") && atoi(getenv("CHAIN_WAVE"))) bench<false, true>(file, atoi(argv[1]));
+  const int wave = getenv("CHAIN_WAVE") ? atoi(getenv("CHAIN_WAVE")) : 0;
+  if (wave == 8) bench<true, true>(file, atoi(argv[1]));
+  else if (wave) bench<false, true>(file, atoi(argv[1]));
   else if (atoi(argv[1]) == 8) bench<true>(file);
   else bench<false>(file);
   return fclose(file) ? 4 : 0;

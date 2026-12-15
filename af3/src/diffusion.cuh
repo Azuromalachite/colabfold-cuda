@@ -1763,9 +1763,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           tri90::transW1e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(km, w8.first, w8.second, e);
         }
         const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
-        if (dgemm90::useFp8Out((int)grows, Wd, C))
-          dgemm90::runFp8Out(o8, w8.first, att, (int)grows, outAlpha);
-        else if (NS == 5 && C == 768 && Wd == 768 && grows > 1536 && grows <= 19 * 152 &&
+        if (dgemm90::useFp8Out((int)grows, Wd, C)) {
+          if (chain) dgemm90::launchWave8<768>(o8, w8.first, att, (int)grows, outAlpha);
+          else dgemm90::runFp8Out(o8, w8.first, att, (int)grows, outAlpha);
+        } else if (NS == 5 && C == 768 && Wd == 768 && grows > 1536 && grows <= 19 * 152 &&
                  fp8TriHopper() && (dgemm90::stageMask() & 1) && tri90::smCount() == 114) {
           // Six channel tiles by at most 19 row tiles fit one wave.
           if (grows <= 19 * 96) outproj90::launch<2, 96, false>(o8, w8.first, att, (int)grows, outAlpha);
@@ -1892,9 +1893,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             SWIGLU_E8 = 0.f;
           }
           const float downAlpha = 1.f / (downScale * w8.second);
-          if (dgemm90::useFp8Down((int)grows, I, C))
-            dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
-          else
+          if (dgemm90::useFp8Down((int)grows, I, C)) {
+            if (chain) dgemm90::launchWave8<1536>(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
+            else dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
+          } else
             fp8GemmTN(C, (int)grows, I, downAlpha, w8.first, I, 0, gated, I, 0, proj, C, 0, 1, CUDA_R_16F);
           downDone = true;
         }
