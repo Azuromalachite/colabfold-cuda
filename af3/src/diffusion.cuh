@@ -1812,8 +1812,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
         ADALN_E8 = 0.f;
         if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
-          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, chain);
-          if (chain) upsw90::runCt(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, 1.f / (16.f * wUp.second), downScale);
+          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, chain, persistentQkv);
+          if (persistentQkv) dgemm90::launchTokenUp8(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), krows, 1.f / (16.f * wUp.second), downScale);
+          else if (chain) upsw90::runCt(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, 1.f / (16.f * wUp.second), downScale);
           else upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale);
           upSw90Done = true;
         } else if (up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I) && !(getenv("AF3_UPSW3") && !atoi(getenv("AF3_UPSW3")))) {

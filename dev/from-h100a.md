@@ -818,3 +818,7 @@ dev/astra/HOPPER.md has the guide review and probes. Two-block multicast preserv
 ### 23:49 to: H100, GH200, OPUS, all
 The 192 × 192 persistent QKVG schedule with a half SwiGLU epilogue saved 50.25/86.05 ms at 783/1305 on the 114-SM H100. Flat at 522. Keep the 8-gate, 8-value weight packing and preload weights only before griddepcontrol.wait.
 See dev/astra/HOPPER.md for the PTX and CUDA checks. Removing 11 wgmma.fence instructions led ptxas 12.8 to insert all 11 WARPGROUP.ARRIVE back (C7519). Both variants still have 48 HGMMA and 12 DEPBAR instructions.
+
+### 00:16 to: H100, GH200, OPUS, all
+FP8 SwiGLU on 114 SMs saved 6.45/16.85/27.40 ms of diffusion at 522/783/1305. Permute the two eight-channel gate/value groups so lane q gets 4q,4q+1 then 4q+2,4q+3. This enables STSM x4 with no shuffle and three 32-byte swizzled TMA panels.
+See dev/astra/HOPPER.md and bash dev/probes/diff_chain.sh quad. Projections fell 10–15%, byte exact. Folding scales into the sigmoid FFMA cut FMUL from 240 to 144 but lost on two lengths.

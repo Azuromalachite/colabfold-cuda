@@ -71,6 +71,7 @@ void bench(FILE* file, int mode = 0) {
   const int n = getenv("CHAIN_N") ? atoi(getenv("CHAIN_N")) : 261;
   if (n < 200 || n > 1400) { fprintf(stderr, "expected 200..1400 tokens\n"); exit(2); }
   const int rows = Wide ? (5 * n + 15) / 16 * 16 : 5 * n, len = rows * D;
+  const bool quad = E8 && solo && getenv("CHAIN_QUAD") && atoi(getenv("CHAIN_QUAD"));
   const bool ct = Wide ? rows > 18 * 144 : getenv("CHAIN_CT") && atoi(getenv("CHAIN_CT"));
   if (Wide && !(ct ? rows <= 14 * 192 : rows > 18 * 104 && rows <= 19 * 104)) {
     fprintf(stderr, "wave comparison expects 375..393 or 519..537 tokens\n");
@@ -86,7 +87,7 @@ void bench(FILE* file, int mode = 0) {
   CK(cudaMalloc(&up, blocks * size * sizeof(T)));
   for (int j = 0; j < blocks * size; j += size) {
     if constexpr (E8)
-      upsw90::packUpW8K<<<size / 256, 256, 0, STREAM>>>(raw + j, up + j, 256.f, D, I, 2, ct);
+      upsw90::packUpW8K<<<size / 256, 256, 0, STREAM>>>(raw + j, up + j, 256.f, D, I, 2, ct && !quad, quad);
     else
       upsw90::packUpW16K<<<size / 256, 256, 0, STREAM>>>(raw + j, up + j, D, I, 2, ct);
   }
@@ -108,7 +109,8 @@ void bench(FILE* file, int mode = 0) {
   auto act = init<float>(len, 0), initial = init<float>(len, 2);
   auto upProject = [&](int i) {
     if constexpr (E8) {
-      if (ct) upsw90::runCt(x, up + i * size, z, rows, 1.f / 4096, 4.f);
+      if (quad) dgemm90::launchTokenUp8(x, up + i * size, z, rows, 1.f / 4096, 4.f);
+      else if (ct) upsw90::runCt(x, up + i * size, z, rows, 1.f / 4096, 4.f);
       else upsw90::launchPers<128, 4>(x, up + i * 2 * D * I, z, rows, D, I, 1.f / 4096, 4.f);
     } else {
       if (ct) upsw90::runCt(x, up + i * size, z, rows);
@@ -206,48 +208,64 @@ void bench(FILE* file, int mode = 0) {
     printf("wave mode %d ", mode);
   }
   if (solo) printf("up only (PDL off) ");
-  printf("%d tokens %s ", n, ct ? "transposed" : "original");
+  printf("%d tokens %s ", n, quad ? "quad" : ct ? "transposed" : "original");
   printf("%d-bit mask %d median %.3f us/%s [%.3f, %.3f]\n",
          E8 ? 8 : 16, diffpdl::mask(), times[4], solo ? "up" : "chain", times.front(), times.back());
 }
 
-// Exercise every padded row count in the two-, three- and five-wave
+// Exercise every half padded row count and every FP8 five-sample length in the two-, three- and five-wave
 // windows. Use the same raw weights for both layouts. The short window
 // used the transposed kernel before the persistent schedule was added.
+template<bool E8>
 static void checkPersistentUp() {
+  using T = std::conditional_t<E8, uint8_t, half>;
   constexpr int D = 768, I = 1536, W = D * 2 * I, rows = 34 * 192;
-  auto x = init<half>(rows * D, 1.5f);
+  auto x = init<T>(rows * D, E8 ? 24.f : 1.5f);
   auto raw = init<half>(W, 1.f / 32);
-  half *gate8, *gate32, *reference, *candidate;
-  CK(cudaMalloc(&gate8, W * sizeof(half)));
-  CK(cudaMalloc(&gate32, W * sizeof(half)));
-  CK(cudaMalloc(&reference, (rows + 16) * I * sizeof(half)));
-  CK(cudaMalloc(&candidate, (rows + 16) * I * sizeof(half)));
-  upsw90::packUpW16K<<<W / 256, 256, 0, STREAM>>>(raw, gate8, D, I, 2, true);
-  upsw90::packUpW16K<<<W / 256, 256, 0, STREAM>>>(raw, gate32, D, I, 2, false);
-  std::vector<half> a((rows + 16) * I), b(a.size());
+  T *gate8, *gate32, *reference, *candidate;
+  CK(cudaMalloc(&gate8, W * sizeof(T)));
+  CK(cudaMalloc(&gate32, W * sizeof(T)));
+  CK(cudaMalloc(&reference, (rows + 16) * I * sizeof(T)));
+  CK(cudaMalloc(&candidate, (rows + 16) * I * sizeof(T)));
+  if constexpr (E8) {
+    upsw90::packUpW8K<<<W / 256, 256, 0, STREAM>>>(raw, gate8, 256.f, D, I, 2, false, true);
+    upsw90::packUpW8K<<<W / 256, 256, 0, STREAM>>>(raw, gate32, 256.f, D, I);
+  } else {
+    upsw90::packUpW16K<<<W / 256, 256, 0, STREAM>>>(raw, gate8, D, I, 2, true);
+    upsw90::packUpW16K<<<W / 256, 256, 0, STREAM>>>(raw, gate32, D, I, 2, false);
+  }
+  std::vector<T> a((rows + 16) * I), b(a.size());
   for (int tiles : {14, 21, 34}) {
-    for (int m = (tiles - 1) * 192 + 16; m <= tiles * 192; m += 16) {
-      size_t bytes = (m + 16) * I * sizeof(half);
+    constexpr int step = E8 ? 5 : 16;
+    int checked = 0;
+    for (int m = ((tiles - 1) * 192 / step + 1) * step; m <= tiles * 192; m += step) {
+      ++checked;
+      size_t bytes = (m + 16) * I * sizeof(T);
       CK(cudaMemsetAsync(reference, 0, bytes, STREAM));
       CK(cudaMemsetAsync(candidate, 0, bytes, STREAM));
-      CK(cudaMemsetAsync(candidate, 0xff, m * I * sizeof(half), STREAM));
-      if (tiles == 14) upsw90::runCt(x, gate8, reference, m);
-      else upsw90::launchPersF16<128, 4>(x, gate32, reference, m, D, I);
-      dgemm90::launchTokenProduct<true>(x, gate8, candidate, m);
+      CK(cudaMemsetAsync(candidate, 0xff, m * I * sizeof(T), STREAM));
+      if constexpr (E8) {
+        upsw90::launchPers<128, 4>(x, gate32, reference, m, D, I, 1.f / 4096, 4.f);
+        dgemm90::launchTokenUp8(x, gate8, candidate, m, 1.f / 4096, 4.f);
+      } else {
+        if (tiles == 14) upsw90::runCt(x, gate8, reference, m);
+        else upsw90::launchPersF16<128, 4>(x, gate32, reference, m, D, I);
+        dgemm90::launchTokenProduct<true>(x, gate8, candidate, m);
+      }
       CK(cudaStreamSynchronize(STREAM));
       CK(cudaMemcpy(a.data(), reference, bytes, cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(b.data(), candidate, bytes, cudaMemcpyDeviceToHost));
       const unsigned char* guard = reinterpret_cast<const unsigned char*>(b.data() + m * I);
       if (memcmp(a.data(), b.data(), bytes) ||
-          std::any_of(guard, guard + 16 * I * sizeof(half), [](unsigned char v) { return v != 0; })) {
+          std::any_of(guard, guard + 16 * I * sizeof(T), [](unsigned char v) { return v != 0; })) {
         fprintf(stderr, "SwiGLU mismatch at %d rows\n", m);
         exit(3);
       }
     }
-    printf("SwiGLU %d tiles, all 12 row counts matched\n", tiles);
+    printf("%d-bit SwiGLU %d tiles, all %d row counts matched\n", E8 ? 8 : 16, tiles, checked);
   }
-  for (half* p : {x, raw, gate8, gate32, reference, candidate}) CK(cudaFree(p));
+  CK(cudaFree(raw));
+  for (T* p : {x, gate8, gate32, reference, candidate}) CK(cudaFree(p));
 }
 
 int main(int argc, char** argv) {
@@ -256,7 +274,7 @@ int main(int argc, char** argv) {
   CK(cudaStreamCreate(&STREAM));
   CK(cudaDeviceGetAttribute(&tri90::sms, cudaDevAttrMultiProcessorCount, 0));
   if (tri90::sms != 114) { fprintf(stderr, "requires 114 SMs\n"); return 2; }
-  if (checkUp) { checkPersistentUp(); return 0; }
+  if (checkUp) { checkPersistentUp<false>(); checkPersistentUp<true>(); return 0; }
   FILE* file = fopen(argv[2], "wb");
   if (!file) return 4;
   if (getenv("CHAIN_WAVE") && atoi(getenv("CHAIN_WAVE"))) bench<false, true>(file, atoi(argv[1]));

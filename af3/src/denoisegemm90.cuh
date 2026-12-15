@@ -846,15 +846,18 @@ __device__ __forceinline__ void qkvRelease(uint64_t* b) {
                :: "r"(smem_u32(b)) : "memory");
 }
 #endif
-// Half QKVG and SwiGLU at five samples on 114 SMs. Adapted from the persistent
+// Half QKVG and half or FP8 SwiGLU at five samples on 114 SMs. Adapted from the persistent
 // producer/consumer schedule in da55884f. A 192-row tile gives
 // 224, 336 or 544 tiles at 522, 783 and 1305 tokens.
-template<bool Swi>
+template<bool Swi, bool E8 = false>
 __global__ void __launch_bounds__(512, 1)
-tokenProductK(const __grid_constant__ CtP p) {
+tokenProductK(const __grid_constant__ CtP p, float si, float so) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int M = 192, N = 192, ST = 3;
-  constexpr int A = M * 128, B = N * 128, Y = (Swi ? 1 : 2) * M * N;
+  static_assert(!E8 || Swi);
+  constexpr int K = E8 ? 128 : 64, panels = 768 / K;
+  static_assert(panels % (2 * ST) == 0);
+  constexpr int A = M * 128, B = N * 128, Y = (Swi ? 1 : 2) * M * N / (E8 ? 2 : 1);
   extern __shared__ __align__(1024) uint8_t sm[];
   auto x = sm;
   auto w = x + ST * A;
@@ -879,7 +882,7 @@ tokenProductK(const __grid_constant__ CtP p) {
 #pragma unroll
       for (int s = 0; s < ST; ++s) {
         mbar_expect(full + s, A + B);
-        tma_load_2d(w + s * B, &p.tmW, full + s, s * 64, (blockIdx.x % 16) * N);
+        tma_load_2d(w + s * B, &p.tmW, full + s, s * K, (blockIdx.x % 16) * N);
       }
     }
     diffpdl::depend();
@@ -890,26 +893,26 @@ tokenProductK(const __grid_constant__ CtP p) {
     if constexpr (Swi) {
 #pragma unroll
       for (int s = 0; s < ST; ++s)
-        tma_load_2d(x + s * A, &p.tmX, full + s, s * 64, (blockIdx.x / 16) * M);
+        tma_load_2d(x + s * A, &p.tmX, full + s, s * K, (blockIdx.x / 16) * M);
     }
     int u = Swi ? ST : 0;
     for (int tile = blockIdx.x; tile < count; tile += gridDim.x) {
       const int m = tile / (3072 / N);
       const int n = tile % (3072 / N);
 #pragma unroll 1
-      for (int ch = Swi && tile == blockIdx.x ? ST : 0; ch < 12; ++ch, ++u) {
+      for (int ch = Swi && tile == blockIdx.x ? ST : 0; ch < panels; ++ch, ++u) {
         const int s = u % ST;
         if (u >= ST) mbar_wait(empty + s, (u / ST - 1) & 1);
         mbar_expect(full + s, A + B);
-        tma_load_2d(x + s * A, &p.tmX, full + s, ch * 64, m * M);
-        tma_load_2d(w + s * B, &p.tmW, full + s, ch * 64, n * N);
+        tma_load_2d(x + s * A, &p.tmX, full + s, ch * K, m * M);
+        tma_load_2d(w + s * B, &p.tmW, full + s, ch * K, n * N);
       }
     }
     return;
   }
   asm volatile("setmaxnreg.inc.sync.aligned.u32 160;");
   const uint32_t ax = smem_u32(x + wg * 8192), aw = smem_u32(w);
-  // Twelve K panels cycle through three slots four times per tile.
+  // Each slot cycles four times per half tile and twice per FP8 tile.
   // The full barriers therefore start every tile at parity zero.
   constexpr int phase = 0;
   for (int tile = blockIdx.x; tile < count; tile += gridDim.x) {
@@ -917,12 +920,14 @@ tokenProductK(const __grid_constant__ CtP p) {
     const int n0 = N * (tile % (3072 / N));
     float acc[N / 2];
     mbar_wait(full, phase);
-    stepF16<N, 0>(acc, ax, aw);
+    if constexpr (E8) stepFp8<N, 0>(acc, ax, aw);
+    else stepF16<N, 0>(acc, ax, aw);
 #pragma unroll
-    for (int ch = 1; ch < 12; ++ch) {
+    for (int ch = 1; ch < panels; ++ch) {
       const int s = ch % ST;
       mbar_wait(full + s, phase ^ ((ch / ST) & 1));
-      stepF16<N, 1>(acc, ax + s * A, aw + s * B);
+      if constexpr (E8) stepFp8<N, 1>(acc, ax + s * A, aw + s * B);
+      else stepF16<N, 1>(acc, ax + s * A, aw + s * B);
       wgmma_wait<1>();
       if (lane == 0) qkvRelease(empty + (ch - 1) % ST);
     }
@@ -931,26 +936,38 @@ tokenProductK(const __grid_constant__ CtP p) {
 
     // Each consumer group owns a 64 x 192 or 64 x 96 output panel. Delay the
     // reuse fence until after the next tile's matrix products.
-    constexpr int stride = Swi ? 64 : 128;
-    uint8_t* base = y + wg * 64 * N * (Swi ? 1 : 2);
+    constexpr int stride = E8 ? 32 : Swi ? 64 : 128;
+    uint8_t* base = y + wg * (Y / 3);
     const int srow = 16 * warp + (lane & 15);
     if (warp == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
     asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
 #pragma unroll
     for (int col = 0; col < N / 64; ++col) {
       const uint32_t addr = smem_u32(base + (64 * col + srow) * stride);
-#pragma unroll
-      for (int j = 0; j < stride / 32; ++j) {
-        float* a = acc + 32 * col + (Swi ? 16 : 8) * j;
-        auto pair = [&](int k) {
-          if constexpr (Swi) {
-            // Gate and value groups alternate every eight columns.
-            const int t = k < 4 ? k : k + 4;
-            return pack_h2(upsw90::silu_(a[t]) * a[t + 4], upsw90::silu_(a[t + 1]) * a[t + 5]);
-          } else return pack_h2(a[k], a[k + 1]);
+      if constexpr (E8) {
+        // The packer places four neighboring outputs in one lane.
+        auto pair = [&](int t) {
+          float* a = acc + 32 * col + t;
+          return upsw90::pack_e4m3x2(upsw90::silu_(a[0] * si) * a[4] * so,
+                                    upsw90::silu_(a[1] * si) * a[5] * so);
         };
-        const int swizzle = Swi ? (srow >> 1) & 3 : srow & 7;
-        stsm_x4(addr + (((2 * j + (lane >> 4)) ^ swizzle) << 4), pair(0), pair(2), pair(4), pair(6));
+        auto word = [&](int t) { return uint32_t(pair(t)) | (uint32_t(pair(t + 8)) << 16); };
+        const int swizzle = (srow >> 2) & 1;
+        stsm_x4(addr + (((lane >> 4) ^ swizzle) << 4), word(0), word(2), word(16), word(18));
+      } else {
+#pragma unroll
+        for (int j = 0; j < stride / 32; ++j) {
+          float* a = acc + 32 * col + (Swi ? 16 : 8) * j;
+          auto pair = [&](int k) {
+            if constexpr (Swi) {
+              // Gate and value groups alternate every eight columns.
+              const int t = k < 4 ? k : k + 4;
+              return pack_h2(upsw90::silu_(a[t]) * a[t + 4], upsw90::silu_(a[t + 1]) * a[t + 5]);
+            } else return pack_h2(a[k], a[k + 1]);
+          };
+          const int swizzle = Swi ? (srow >> 1) & 3 : srow & 7;
+          stsm_x4(addr + (((2 * j + (lane >> 4)) ^ swizzle) << 4), pair(0), pair(2), pair(4), pair(6));
+        }
       }
     }
     asm volatile("fence.proxy.async.shared::cta; bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
@@ -979,11 +996,26 @@ inline void launchTokenProduct(const half* x, const half* w, half* out, int rows
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, 768, 3072, 1536, 64, 192);
   if constexpr (Swi) {
     makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, 1536, rows, 3072, 32, 64, CU_TENSOR_MAP_SWIZZLE_64B);
-    diffpdl::launch(diffpdl::Up, tokenProductK<true>, dim3(114), 512, smem, p);
+    diffpdl::launch(diffpdl::Up, tokenProductK<true>, dim3(114), 512, smem, p, 1.f, 1.f);
   } else {
     makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, 3072, rows, 6144, 64, 64);
-    tokenProductK<false><<<114, 512, smem, STREAM>>>(p);
+    tokenProductK<false><<<114, 512, smem, STREAM>>>(p, 1.f, 1.f);
   }
+}
+
+inline void launchTokenUp8(const uint8_t* x, const uint8_t* w, uint8_t* out, int rows, float si, float scOut) {
+  constexpr int smem = 3 * 384 * 128 + 192 * 96 + 128;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(tokenProductK<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    ready = true;
+  }
+  CtP p{};
+  p.M = rows;
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x, 768, rows, 768, 128, 192);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w, 768, 3072, 768, 128, 192);
+  makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_UINT8, out, 1536, rows, 1536, 32, 64, CU_TENSOR_MAP_SWIZZLE_32B);
+  diffpdl::launch(diffpdl::Up, tokenProductK<true, true>, dim3(114), 512, smem, p, si, si * scOut);
 }
 
 // Six output-channel tiles by up to 19 row tiles on a 114-SM H100.

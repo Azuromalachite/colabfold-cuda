@@ -673,15 +673,19 @@ __global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, i
 }
 
 // Transpose + quantize [K][2*Hd] half -> [2*Hd][K] e4m3 interleaved in 64-row blocks ([32 gate, 32 val])
-__global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, int parts = 2, bool ct = false) {
+__global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, int parts = 2, bool ct = false, bool quad = false) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)parts * Hd * K;
   if (e >= tot) return;
   const int row = (int)(e / (size_t)K);
   const int k   = (int)(e - (size_t)row * K);
-  const int group = ct ? 8 : 32;
+  const int group = (ct || quad) ? 8 : 32;
   const int t = row / (group * parts), sub = row - t * (group * parts);
-  const int col = (sub / group) * Hd + t * group + sub % group;
+  // In two consecutive eight-channel groups, lane q owns channels
+  // 4q, 4q+1 then 4q+2, 4q+3. Keep gate and value in the same order.
+  const int channel = quad ? (t / 2) * 16 + (sub % 8 / 2) * 4 + (t % 2) * 2 + (sub & 1)
+                           : t * group + sub % group;
+  const int col = (sub / group) * Hd + channel;
   const __nv_fp8_e4m3 v(__half2float(w[(size_t)k * (parts * Hd) + col]) * sc);
   dst[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
@@ -691,17 +695,17 @@ inline bool use(int T, int K, int Hd) {
   return on && T >= 64 && K >= 128 && (K & 127) == 0 && Hd >= 64 && (Hd & 63) == 0;
 }
 
-inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2, bool ct = false) {
+inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2, bool ct = false, bool quad = false) {
   static LF_TLS std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
-  auto& w8 = cache[std::make_pair(w, ct ? -parts : parts)];
+  auto& w8 = cache[std::make_pair(w, quad ? parts + 8 : ct ? -parts : parts)];
   if (!w8.first) {
     const size_t tot = (size_t)parts * Hd * K;
     const float mx = tri90::absMaxH(w, tot);
     w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
     w8.first = wpool<uint8_t>(tot);
-    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, w8.first, w8.second, K, Hd, parts, ct);
+    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, w8.first, w8.second, K, Hd, parts, ct, quad);
   }
   return w8;
 }

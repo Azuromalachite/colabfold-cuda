@@ -11071,3 +11071,67 @@ from 2f82d80 to 4e821d1 during the tests. The sole upstream
 change concerned RFD4P input validation.
 AF3, EF2 and AF2 passed after the pin update. AF3 bonds used
 local CCD records.
+
+### H100 PCIe, packing four adjacent FP8 SwiGLU outputs per lane
+
+The previous FP8 kernel used 128 output columns with two resident
+blocks per SM. Reuse the persistent 192 × 192 projection in the
+same five-sample windows as half QKVG. Six 128-byte panels cover
+the 768 input channels. FP32 accumulators, scaling, activation and
+conversion order stay unchanged. A permutation in the weight
+packer lets each lane store four adjacent bytes without a shuffle.
+[Layout and reproduction commands](astra/HOPPER.md#packing-the-fp8-swiglu-output).
+
+The probe compared 24 rotating weight sets with graph replay and
+PDL off. Every byte matched. Separate guard tests covered all 114
+five-sample FP8 lengths and all 36 half padded row counts in the
+three windows. The FP8 projection uses 128 registers per thread
+before redistribution, with no spills. At the measured 703.3
+trillion FP8 MAC/s, the useful math floors are 8.76, 13.13 and
+21.89 µs at 522, 783 and 1,305 tokens.
+
+Three follow-ups stayed in scratch. The 783-token disassembly had
+240 multiplies, 48 FFMA and 48 TANH instructions in the output
+path. Folding the factor of one half into the gate scale gave 192
+multiplies and took 23.76 vs 24.23 µs. Combining both power-of-two
+scales in the sigmoid FFMA gave 144 multiplies and took 23.60 vs
+24.39 µs. Direct 32-bit global stores with that scale combination
+took 26.23 vs 24.81 µs. A reverse-order repeat of the 144-multiply
+TMA version took 17.57 vs 17.42, 23.97 vs 24.23 and 39.30 vs
+38.54 µs. All output bytes matched the probes, but the scale
+changes lost at two lengths. Keep the original arithmetic.
+
+The compiled projection has 24 QGMMA instructions, 24 packed
+conversions, three STSM instructions and three TMA stores in the
+tile loop. The standalone probe gave the following µs per call.
+Each column averages two graph medians. Reversing the order and
+length sweep retained the gain.
+
+| Tokens | Old ABBA | New ABBA | Old BAAB | New BAAB |
+|---:|---:|---:|---:|---:|
+| 522 | 18.84 | 16.93 | 19.02 | 17.12 |
+| 783 | 28.47 | 24.50 | 28.49 | 24.89 |
+| 1,305 | 45.33 | 38.52 | 44.77 | 38.58 |
+
+Warm forward medians in ms on one complex per call, 11 passes,
+five samples and 200 diffusion steps. ABBA compares 5865eb02 to
+this change. The speedup columns use the cached 28175e1d medians
+on the same repeated 261-token fixture with MSAs.
+
+| Tokens | Baseline | Default old → new | Speedup | Half old → new | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 522 | 4217.00 | 2518.40 → 2511.25 | 1.679× | 2864.00 → 2866.20 | 1.471× |
+| 783 | 9491.30 | 5682.35 → 5670.05 | 1.674× | 6552.20 → 6548.00 | 1.449× |
+| 1,305 | 28802.10 | 18217.40 → 18171.55 | 1.585× | 19543.30 → 19538.10 | 1.474× |
+
+The geometric means were 1.64549× default and 1.46494× half.
+Default diffusion saved 6.45, 16.85 and 27.40 ms. The full
+forward saved 7.15, 12.30 and 45.85 ms. Other stages varied
+between runs. The half control changed by less than 0.1% at each
+length. Energy measurements were mixed.
+
+All 1,254 PDB, JSON and CSV comparisons matched byte for byte.
+The default 522 trace recorded 4,800 calls to the new FP8
+specialization. The three half traces resolved 172,006 launches
+with zero narrow instructions. AF3, EF2 and AF2 gates passed.
+The bond check used local CCD records.

@@ -186,7 +186,7 @@ identify which waits can move without changing the result.
 allows early scheduling. It leaves data visibility to an explicit
 dependency check. In [diffpdl.cuh](../../af3/src/diffpdl.cuh),
 `Scope` enables the launch attribute during eligible stream
-capture. In the half SwiGLU variant, the first three weight panels
+capture. In both SwiGLU variants, the first three weight panels
 are independent of the preceding normalization. After the wait,
 the producer submits three X transfers and continues at K panel
 three. The next output tile restarts at panel zero. The ordinary
@@ -207,10 +207,12 @@ write would risk overwriting a source still being read.
 
 * **Barrier parity.** The PTX section on `mbarrier` phases requires
   a successful wait before another arrival advances the reused
-  barrier. Three slots divide 12 panels evenly. Each slot completes
-  four phases per tile, so every tile starts at parity zero. A
-  four-slot version would complete three phases per tile and would
-  have to flip parity. Changing only the stage count is unsafe.
+  barrier. Three slots divide 12 half panels or six FP8 panels
+  evenly. Each slot completes four or two phases per tile, so
+  every tile starts at parity zero. A four-slot half version
+  would complete three phases per tile and would have to flip
+  parity. A four-slot FP8 version must also rotate the start slot.
+  Changing only the stage count is unsafe.
 * **Register budgets.** The PTX section on `setmaxnreg` requires
   uniform participation across each warp group. All four producer
   warps donate before the other producer lanes exit. Each consumer
@@ -228,6 +230,24 @@ write would risk overwriting a source still being read.
   of source instructions alone did not reduce these machine
   instruction counts.
 
+## Packing the FP8 SwiGLU output
+
+Each lane needs four neighboring bytes to use a 32-bit register
+in the matrix store. Within a group of four lanes, lane q handles
+two channels from each of two successive eight-channel groups.
+Place channels 4q and 4q+1 in the first group and 4q+2 and 4q+3
+in the second. Repeat that ordering for the values paired with
+the gates. This moves the permutation into weight packing. The
+kernel can now convert two pairs, combine them locally, and store
+four registers with one matrix store. A 32-byte swizzle matches
+the width of each output stripe. Three 64 × 96 byte output panels
+plus three input slots and barrier space use 166,016 bytes.
+
+The cache key distinguishes this order from both the ordinary
+32-channel groups and the unpermuted eight-channel groups used
+by the transposed kernel. The scales and FP32 operations stay
+in the same order. Only the two-part projection uses this layout.
+
 ## Reproduce
 
 Run from the checkout root with CUDA on PATH. The optional file
@@ -239,4 +259,6 @@ nvcc -arch=sm_90a -O2 --use_fast_math -std=c++17 -DPROBE_QKV \
 PROBE_OCCUPANCY=1 flock /tmp/cf-lock /tmp/qkv 3920 3072 768
 nvcc -arch=sm_90a -O2 -std=c++17 dev/probes/hopper_memory.cu -lcuda -o /tmp/hmem
 flock /tmp/cf-lock /tmp/hmem
+flock /tmp/cf-lock bash dev/probes/diff_chain.sh check-up
+flock /tmp/cf-lock bash dev/probes/diff_chain.sh quad
 ```
