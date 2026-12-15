@@ -14187,3 +14187,74 @@ at 1,305 on that build saved 191.90/194.80 ms with matching files.
 The final help-text sync at aecdc4b also preserved all 1,363 GPU
 code sections. AF3, EF2 and AF2 gates passed with cached CCD on
 both rebuilt releases.
+
+### H100A streamed attention, full-width last product
+
+The 1,305 optimization left a different loop for grids where
+the final product is 64 keys wide. At 1,400 it has 56 live keys.
+We were testing for the last iteration inside the loop and the
+last iteration still masked all eight groups. Streamed FP8 uses
+this width for 33–64 keys. Streamed half uses it for 49–64 keys.
+The other dispatches, including resident bias, have different
+width guarantees.
+
+Use the same tri90.py flags as above against b308f4af with
+`--lengths 1073 1088 1400`. Total ratios at 1,400 follow.
+
+* Peel the last tile alone, moving the branch out of the steady
+  loop. All eight groups still check for padding. 1.012/1.024×.
+  Also separate the first tile to remove the initial softmax
+  branch. 1.045/1.088×.
+* Start masking at group four in FP8 and group six in half.
+  With just the final tile separated, 1.022/1.080×. With both
+  ends separated, 1.062/1.118×. No spills at 95 registers in half.
+* Share the loop with narrow tails. Compare alternative reductions
+  and schedules. Pair the FP8 maxima, 1.068×. Unroll the steady
+  loop twice, 1.054/1.119×. Limit the masks for narrow tails too,
+  1.006/1.000× at 1,305. A separate 48-key FP8 specialization
+  at 1,057/1,072/1,200 gave 1.054/1.064/1.076× vs the original.
+  The common 64-key code already gave 1.055/1.061/1.073× there.
+  Keep the existing widths and the narrow path unchanged.
+* The final common loop gave 1.068/1.122× at 1,400. Median
+  times fell from 7,636.51 to 7,125.40 µs in default and from
+  8,281.61 to 7,297.69 µs in half. Still 2.84/2.31× the L2
+  floors of 2,512.8/3,156.5 µs. The 1,305 control gave
+  1.001/1.000×. No change to the attention math or tile order.
+
+With FLASH_STRESS=1, FLASH_VARY=1 and FLASH_QBIAS=1 all bytes
+matched at every width in the new paths. Checked default at
+1,057–1,088 and half at 1,073–1,088, 48 comparisons in all.
+
+For the additional 1,400-token case, use seven copies of the
+200-residue fixture and its A3M. Measured 28175e1 directly with
+two warmup and four timed calls. Use the same cached reference as
+above for the other lengths. Compare against b308f4af with one
+warm BAAB block and three timed BAAB blocks at 261 and 1,400,
+one timed block elsewhere. Each call processes one complex with
+1,024 MSA rows, 11 passes and five samples of 200 steps each.
+
+| tokens | 28175e1 ms | default ms | --no-fp8 ms | default × | half × |
+|---|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 769.75 → 771.80 | 927.55 → 925.80 | 1.7768 | 1.4812 |
+| 522 | 4217.0 | 2317.25 → 2314.80 | 2749.10 → 2727.20 | 1.8218 | 1.5463 |
+| 783 | 9491.3 | 5228.45 → 5227.20 | 6190.15 → 6186.60 | 1.8158 | 1.5342 |
+| 1305 | 28802.1 | 17698.05 → 17703.15 | 19106.65 → 19098.90 | 1.6269 | 1.5081 |
+| 1400 | 33614.7 | 21207.80 → 20814.35 | 22989.60 → 22300.95 | 1.6150 | 1.5073 |
+
+The usual four-length geomean excluding 1,400 was 1.7585/1.5172×.
+The only changed kernel launched at 1,400 in each mode was flash90K,
+4,736 calls in default and 1,184 in half. Three timed blocks saved
+390, 376 and 395 ms in default and 697, 693 and 674 ms in half.
+No changed kernels launched at 261, 783 or 1,305. At 522 the compiler
+changed directK in half. Treat the one-block difference there as
+inconclusive. All 2,128 output hashes matched. All five --no-fp8
+launch traces resolved completely with zero narrow instructions.
+Both modes passed seed spread at 261 and 522 with LF_E8_SAT=1 clean.
+
+The sweep used cpp/ aecdc4b. The ESMFold2 topology sync to 2667935
+changed no CUDA dependencies. Rebuilt the host code and relinked
+as described in dev/astra/TECHNIQUES.md. All 1,363 AF3 GPU code
+sections matched. The release passed AF3, EF2 and AF2 gates with
+cached CCD. Ten additional ABBA blocks on the relinked build at 261
+gave 777.35 → 777.90 and 938.65 → 936.65 ms, with 1,672 matching
+file hashes including the warmup block.

@@ -959,3 +959,7 @@ ATOM_GROUP=bundle ATOM_ROTATE=1 bash dev/probes/atom_tiles.sh 10560 15680 compar
 
 ### 22:58 to: H100, GH200, OPUS, all
 For long streamed flash90 grids with a peeled tail, separate the first 64 keys too. The first tile always establishes the online maximum. The steady loop loses a branch before VOTE.ANY. Pack row maxima together on FP8 with 17–32 last keys only. Keep the existing chains on half. At 1,305 the isolated ratios were 1.022/1.025× and the complete forward saved 164/208 ms over dcfd8130. All three BAAB blocks faster in both modes. All bytes matched across 16 boundary checks. See dev/af3.md for the tri90.py flags, overlap and reduction experiments. Compare total_ratio with --short-batches on 350 W PCIe.
+
+### 23:40 to: H100, GH200, OPUS, all
+Separate the first and last tiles of streamed flash90 even when the last product is 64 keys wide. Mask only the groups that might include padding. On our 114 SM dispatch this means groups 4–7 in FP8 and 6–7 in half. Confirm your dispatch bounds before porting. All 48 tail widths matched under FLASH_STRESS=1. At 1,400 this gave 1.068/1.122× in isolation and saved 393/689 ms per full forward. At 1,305 the final tile is narrower and unchanged.
+For a cpp/ pin change during long sweeps, keep the CUDA objects in the scratch build. See dev/astra/TECHNIQUES.md for using nvcc -M to verify dependencies and relinking the updated host code. Under two minutes for all three ports for 2667935 on this machine.

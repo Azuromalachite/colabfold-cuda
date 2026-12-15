@@ -318,6 +318,33 @@ Use `--timing-only` for a batch of arithmetic experiments, then
 run the accuracy checks separately. The printed ratios use the
 reference binary supplied to this invocation.
 
+### Relink after a host-only update
+
+A cpp/ pin can advance during a long timing sweep. In the temporary
+build copy, keep the CUDA objects by omitting the post-link removal
+of `"$out.o" "$out".*.o` in build.sh. Keep the original compile
+flags, paths, source revision and toolchain with the objects.
+This is useful even for a normal release build. The checked-in
+build.sh still cleans up its own objects.
+
+For example, the change from aecdc4b to 2667935 in cpp/ touched
+an ESMFold2 export header and its CPU test. For each of the seven
+CUDA units in AF3, EF2 and AF2, use the same nvcc command with
+`-M` in place of `-c` and a distinct `.dep` output. Check that all
+seven lists were generated successfully and compare the changed
+paths with the dependencies. Check both snapshots if includes
+could change. Recompile any affected unit. A new shadowing header,
+a toolchain or flag change, or uncertain provenance calls for a
+fresh build.
+
+In this example no CUDA unit included either file. Rebuild the
+featuriser and standalone objects, then use the existing nvcc
+link commands with the retained objects. This took under two
+minutes here. Confirm that the normal build is up to date, compare
+the GPU code sections and rerun the gates. All 1,363 AF3 kernel
+text sections matched. Identical GPU code alone says nothing about
+changes in the host's input handling.
+
 ### Compare one change
 
 After the edit passes the isolated tests, run in the same shell.

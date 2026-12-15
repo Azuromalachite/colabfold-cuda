@@ -831,7 +831,7 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
       constexpr bool pairMax = fixed || long13 || (stream32 && JOIN_LONG && SHORT_K && TAIL_K == 32);
       static_assert(!pairMax || packedMax);
       __half2 peaks = __float2half2_rn(-INFINITY), limit{};
-      auto attend = [&](int t, auto width) {
+      auto attend = [&](int t, auto width, bool lastStreamTile = false) {
         constexpr int N = decltype(width)::value;
         const int s = slot(t, u);
         if constexpr (!lateWait) barWait(full + s, phase(t, u, k) & 1);
@@ -846,9 +846,13 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
             else ldsm4x(r4, bt + brow * 128 + (((nb + bkb) ^ (brow & 7)) << 4));
             S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
           }
-          if (!MIXED && !LONG_BIAS && (N < BK || (!SHORT_K && t == tiles - 1))) {
+          // streamRows peels even a 64-wide last product. For FP8 it
+          // has 33..64 live keys, for half 49..64. Only the trailing
+          // groups can contain padding. Other grids keep their mask.
+          constexpr int firstMask = stream32 && !SHORT_K ? (K8 ? 4 : 6) : 0;
+          if (!MIXED && !LONG_BIAS && (N < BK || (!SHORT_K && (stream32 ? lastStreamTile : t == tiles - 1)))) {
 #pragma unroll
-            for (int nb = 0; nb < N / 8; ++nb) {
+            for (int nb = firstMask; nb < N / 8; ++nb) {
               const int jg = t * BK + nb * 8 + tig * 2;
               if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
               if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
@@ -1073,7 +1077,7 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
           else if (lane == 0) barArrive(empty + s);
         }
       };
-      if constexpr (SHORT_K) {
+      if constexpr (SHORT_K || stream32) {
         // A 16-key tail uses an exact tile count. Specializing the loop
         // folds the first softmax initialization and the ring offsets.
         // Keep the partial-query loop compact on the nine-tile FP8 path.
@@ -1090,7 +1094,7 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
         } else {
           for (int t = 0; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
         }
-        attend(tiles - 1, std::integral_constant<int, TAIL_K>{});
+        attend(tiles - 1, std::integral_constant<int, TAIL_K>{}, true);
         ++u;
       } else {
         for (int t = 0; t < tiles; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
