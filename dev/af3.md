@@ -4352,3 +4352,7 @@ At 522 the triangle attention is 28% of the fold (flashGrid2R 830 ms, gridInK 36
   918 ms of the fold in all. cuBLASLt's best of every candidate standalone is 0.463 ms (120 TFLOP/s; memory floor ~0.35)
   and 0.674 at 448 - the fold's call shares the card with the single track's second stream. Beating the library here is
   a fused INT8 output kernel at 320 / 448 (gridOut128's idea, wide): ~3% of Mol-1's fold at most. Not built.
+- **...and the other families at 522 tokens** (the same change, ms, confidence and total): IntelliFold-2 804 -> 584,
+  19,433 -> 19,367; Chai-1 284 -> 225, 8,008 -> 7,951 (1.007x); Boltz-2 229 -> 211, 7,514 -> 7,487; RoseTTAFold3 122 ->
+  111, 5,169 -> 5,163; OpenBind-0 116 -> 105, 5,040 -> 5,028. Seed-spread PASS for IntelliFold-2 and Chai-1 at 522 (p
+  0.557 / 0.512, per chain 0.602 / 0.488, pLDDT +0.00 both).
