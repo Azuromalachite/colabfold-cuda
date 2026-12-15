@@ -4296,3 +4296,12 @@ At 522 the triangle attention is 28% of the fold (flashGrid2R 830 ms, gridInK 36
 - **Dev build** (6a99d74e): CUDA 13's ptxas with --split-compile, 147 -> 118 s, the same PDBs. cicc's own
   --split-compile 0 against 1 changes the PTX of 77 functions, so in both this build and build.sh a kernel's code can
   move with an unrelated edit: confirm a dev-build win with build.sh before believing a small number.
+- **The diffusion's three f16 GEMMs at 5 samples are at cuBLASLt's limit, and CUTLASS's sm_80 stream-K does not beat
+  it** (2026-12-15). Shapes and tunedLinear's cold-timed picks at 1,312 rows: 768 -> 3,072 34.2 us (181 TFLOP/s),
+  768 -> 768 16.0 us (97), 1,536 -> 768 25.2 us (123); together ~38 us a block above their arithmetic bounds, ~180 ms of
+  a 261-token fold. Every cuBLASLt algorithm x tile x stages x split-K x swizzle, cold
+  (dev/probes/a100-diffusion-gemm-enumerate.cu): best 33.0 / 15.5 / 23.6 us - algorithm 34, which ignores split-K; the
+  workspace-needing candidates allowed in tunedLinear changed nothing. CUTLASS 3.5.1 (2.x API, ~/uplift/cutlass)
+  data-parallel and stream-K over ten tile shapes (dev/probes/a100-diffusion-gemm-cutlass.cu): best 38.9 / 16.2 / 24.8.
+  The 768-wide outputs are one wave of 66 128x128 tiles on 108 SMs with K = 768-1,536; what is left there is
+  concurrency or fusion into a neighbour, not a better GEMM.
