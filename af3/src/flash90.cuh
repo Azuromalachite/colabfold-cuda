@@ -279,6 +279,15 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
   // Reuse the swizzled K map for Q on the short mixed grids.
   // Wider tails can spill with this layout (notably 540 in half).
   constexpr bool matrixQ = MIXED && SHORT_K && TAIL_K == 16 && BT <= 18;
+  // The five-tile half path returns K/V slots with named barriers.
+  // Reserve 0 for CTA setup and 1 for bias masking. Each tile has
+  // a fixed ID even as its shared slot rotates between work items.
+  constexpr bool named = matrixQ && !K8 && BT == 10;
+  static_assert(!named || (R == 4 && NST == 4 && L::PIPE));
+  auto releaseTile = [](int t) {
+    // All 512 consumers arrive. One producer warp waits before reuse.
+    asm volatile("barrier.arrive %0, 544;" :: "r"(2 + t) : "memory");
+  };
   constexpr int KV_B = L::KV_B, K_B = L::K_B, KV_ROW = L::KV_ROW;
   constexpr int RR = L::RR, TQ = L::TQ, STG = L::STG, QSTR = L::QSTR, QGB = L::QGB, QSLOTS = L::QSLOTS;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -443,7 +452,7 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
     // A full producer warpgroup gives its consumers eight more
     // registers each (64 + 4 * 104 = 5 * 96). Only one lane issues TMA.
     if constexpr (L::PIPE) asm volatile("setmaxnreg.dec.sync.aligned.u32 64;" ::: "memory");
-    if (L::PIPE ? tid == R * 128 : lane == 0) {
+    if (named ? tid < R * 128 + 32 : (L::PIPE ? tid == R * 128 : lane == 0)) {
       uint32_t u = 0, k = 0, bPhase = 0;
       int curCmb = -1;
       auto issueQG = [&](uint32_t kk) {
@@ -451,6 +460,7 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
         if (!itemAt(kk, qt, row0, h, cmb)) return;
         const int q0 = qt * TQ * BQ;
         const int qs = (QSLOTS == 1) ? 0 : (int)(kk & 1);
+        if (named && lane) return;
         if (kk >= (uint32_t)QSLOTS) barWait(qEmpty + qs, ((kk / (uint32_t)QSLOTS) - 1u) & 1u);
         const uint32_t qg = su(smem) + L::O_QGS + qs * QGB;
         barExpect(qFull + qs, (GATED || (!K8 && !NO_GATE && !p.noGate)) ? R * (L::Q_B + L::G_B) : R * L::Q_B);
@@ -470,7 +480,7 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
       };
       int qt, row0, h, cmb;
       if constexpr (RB && !SPLIT_TAIL) {   // the pair's bias, once
-        if (itemAt(0, qt, row0, h, cmb)) {
+        if ((!named || !lane) && itemAt(0, qt, row0, h, cmb)) {
           barExpect(bBar, queryTiles * tiles * BIAS_B);
           for (int tq = 0; tq < queryTiles; ++tq)
             for (int t = 0; t < tiles; ++t) tma3(su(smem) + biasOffset + (tq * tiles + t) * BIAS_B, &p.mb, bBar, t * BK, (qt * TQ + tq) * BQ, h);
@@ -490,9 +500,17 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
           }
         }
         if constexpr (QSLOTS == 2) issueQG(k + 1);
+#pragma unroll (named ? 1 : 0)
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = u % NST;
-          if (u >= NST) barWait(empty + s, ((u / NST) - 1) & 1);
+          if (u >= NST) {
+            if constexpr (named) {
+              // The slot last belonged to tile (t - NST) mod 5.
+              const int prior = t < NST ? t + 5 - NST : t - NST;
+              asm volatile("barrier.sync %0, 544;" :: "r"(2 + prior) : "memory");
+            } else barWait(empty + s, ((u / NST) - 1) & 1);
+          }
+          if (named && lane) continue;
           const uint32_t st = su(smem) + s * stageBytes;
           barExpect(full + s, stageBytes + (KEEP_KV && !k ? KV_ROW : 0));
           if constexpr (KEEP_KV) {
@@ -760,7 +778,8 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
         if constexpr (overlap) {
           wgWait0();
           fenceF(o); fenceF(l);
-          if (t && lane == 0) barArrive(empty + (s ? s - 1 : NST - 1));
+          if constexpr (named) { if (t) releaseTile(t - 1); }
+          else if (t && lane == 0) barArrive(empty + (s ? s - 1 : NST - 1));
         }
         fenceR(S);
         wgFence();
@@ -796,7 +815,8 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
         // Padded warps release their share of the stage after QK.
         if constexpr (shortQuery) {
           if (warp >= TAIL_K / 16) {
-            if (lane == 0) barArrive(empty + s);
+            if constexpr (named) releaseTile(t);
+            else if (lane == 0) barArrive(empty + s);
             return;
           }
         }
@@ -899,7 +919,8 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
             warpPV16<N>(o, l, S, vS, lane);
             asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
             __syncwarp();
-            if (lane == 0) barArrive(empty + s);
+            if constexpr (named) releaseTile(t);
+            else if (lane == 0) barArrive(empty + s);
             return;
           }
           fenceR(S); fenceF(o); fenceF(l);
@@ -928,7 +949,8 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
         if constexpr (!overlap || N < BK) {
           wgWait0();
           fenceF(o); fenceF(l);
-          if (lane == 0) barArrive(empty + s);
+          if constexpr (named) releaseTile(t);
+          else if (lane == 0) barArrive(empty + s);
         }
       };
       if constexpr (SHORT_K) {

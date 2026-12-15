@@ -11754,3 +11754,78 @@ address and relative V offset reduced IMAD to 215 and took
 Broadcasting both absolute addresses, precomputing the K offset
 and deriving V from group parity gave 0.944×, 0.976× and 0.938×.
 Keep the existing per-row K/V transfers in both modes.
+
+### H100 PCIe, returning K/V slots by logical tile number
+
+At 261, half grid attention took 71.53 µs against the 35.9 µs
+HBM estimate. The producer waits for the consumers before reusing
+each of four K/V buffers. Keep the TMA completion barrier and all
+products. Change how the consumers release a buffer.
+
+* First share an empty signal between adjacent slots. Two pairs
+  gave 0.980× default and 0.966× half at 522 (358.76 / 416.25 µs,
+  versus 107.8 / 143.6 µs HBM bounds). Pair only slots 0–1, 2–3
+  or 1–2 and the half ratios were 0.975, 0.973 and 0.975×.
+  Releasing by logical pairs instead let the unrolled loop fold
+  the test. Pair from tile zero, from tile one, just the last two,
+  then just the first two. Half gave 0.976/0.988/0.991/0.973×.
+  The first buffer in each pair must wait for the second.
+* Use a named CTA barrier per slot. Each of the 16 consumer warps
+  arrives without blocking. The producer warp joins with a blocking
+  wait before issuing the next load. Keep a single lane issuing TMA.
+  Applying this to K/V, both K/V and Q, Q only, then rotating the
+  K/V issuer gave 0.997/0.966/0.983/0.999× in default at 522.
+  Keeping the producer loop compact cut static branch instructions
+  from 226 to 142. This gave 1.003× there but 0.956× at 390.
+* Assign barriers 2–6 to the five logical tiles on the half grid
+  with 1–16 live final keys. A given tile uses a different shared
+  slot each work item. After the first four loads the producer
+  waits for tile (t − 4) mod 5. Each consumer releases that ID
+  after its last read, including the padded warps after QK. The
+  next use of the same ID requires five more loads, so the producer
+  has already joined the previous phase. IDs 0 and 1 remain free
+  for setup and bias masking. Keep Q on its original barrier.
+
+Across these schedules all 216 probe comparisons matched bytewise
+at 261, 390 and 522. The three-stage 390 default case was a control
+in the paired-release trials. Keep the change only at 257–272 in
+half. The final sweep matched every byte and improved all 32 cases.
+Ordinary 261 took 70.61 µs and rising bias took 76.35 → 75.80 µs.
+Mean speedups across the 16 lengths were 1.0126× and 1.0092×.
+
+```sh
+for stress in 0 1; do
+  FLASH_VARY=1 FLASH_QBIAS=1 FLASH_STRESS=$stress TRI90_SOAK_MS=200 \
+    python3 dev/probes/tri90.py flash16 --against 4a7673e4 \
+      --lengths {257..272} --check
+done
+```
+
+Wrapping the producer iteration in a lambda changed 78 of 1,310
+release kernels. Use a conditional unroll pragma on the original
+loop instead. Only the intended half kernel changed (28,416 →
+28,160 bytes), and both release versions matched their probe code.
+In four profiled ABBA blocks at 261, the median sum of 1,184 calls
+fell from 84.365 to 83.815 ms. The profiled total rose from 960.95
+to 964.50 ms, mostly in diffusion.
+
+Unprofiled warm forward medians in ms on repeated 5CAJ A with
+MSAs (195-token chains at 390), 11 passes and 200 steps × 5 samples.
+Compare 4a7673e4 with the named barriers against 28175e1d default.
+Only the 261 half case invokes the change. Its trunk median fell
+444.65 → 443.75 ms. The median of paired total differences was
+0.30 ms slower, so the end-to-end effect is inconclusive.
+
+| Tokens | ABBA | Reference | Default | Half |
+|---:|---:|---:|---:|---:|
+| 261 | 6 | 1371.30 | 839.90 → 840.25 | 983.85 → 982.50 |
+| 390 | 4 | 2588.40 | 1592.65 → 1593.60 | 1819.05 → 1822.20 |
+| 522 | 4 | 4217.00 | 2517.05 → 2519.05 | 2856.15 → 2857.55 |
+| 783 | 2 | 9491.30 | 5667.85 → 5670.65 | 6542.85 → 6545.65 |
+| 1305 | 2 | 28802.10 | 18165.40 → 18148.20 | 19539.55 → 19545.10 |
+
+Four-length geometric means were 1.64132× and 1.44841×. Including
+390 gave 1.63789× and 1.44278×. All 1,672 candidate output files
+matched bytewise. All 285,373 half launches resolved with zero
+narrow instructions. AF3, EF2 and AF2 gates passed. The AF3 bond
+check used the local CCD cache.

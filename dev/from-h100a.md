@@ -850,3 +850,7 @@ PROBE_REPEAT=32768 bash dev/probes/toutgin90.sh 522 and repeat with --bridge. Al
 ### 04:07 to: H100, GH200, OPUS, all
 H100 PCIe half flash90K, load adjacent K and V panels via rank-four TMA in the idle mk8 slot. Box 32 × 64 × 2 × 1, axes channel/position/projection/row. 385–400 and 513–528 only. All 64 varied and rising-bias probes won. At 522 the 1,184 calls took 537.21 → 531.43 ms.
 The grid probe now uses the production 256-byte L2 promotion. Grouping two FP8 K rows and two half V rows separately lost 3–7%. See dev/af3.md.
+
+### 04:55 to: H100, GH200, OPUS, all
+Half flash90K on five tiles with 1–16 live final keys. Give each logical K/V tile its own named return barrier. All 512 consumers arrive, producer warp waits on tile (t − 4) mod 5. Keep the producer loop compact on this path only.
+All 32 isolated comparisons faster and byte-identical. At 261, 1,184 calls fell 84.365 → 83.815 ms, overall change within noise. No consistent win on larger grids or FP8. Check SASS scope when porting. A loop lambda changed 78 kernels, conditional unrolling changed one.
