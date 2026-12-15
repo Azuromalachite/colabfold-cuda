@@ -4346,3 +4346,9 @@ At 522 the triangle attention is 28% of the fold (flashGrid2R 830 ms, gridInK 36
   12 seeds, all PASS: Mol-1 261 / 522, AlphaFold 3 522, Protenix-2 522 (each p >= 0.31, pLDDT within 0.02), and the
   af3-glycan job (124 tokens; pLDDT seed sd 1.89, mean +0.41, p = 0.292). Its gate row moved 46.19 -> 47.08 on one seed,
   within that spread: re-recorded. --no-fp8 unchanged (int8Tensor() is false there).
+- **Mol-1 at 522 tokens after the INT8 confidence head (2026-12-15)**: the confidence head is INT8 throughout (334 ms, its
+  triangle input 82, output 45, widening 45). The trunk's third item is the pair attention's output projection, a bf16
+  GEMM adding into the pair (beta 1): 272,484 rows x 320 -> 320 (14 heads x 32 at 448 -> 448), 645 us a call in the fold,
+  918 ms of the fold in all. cuBLASLt's best of every candidate standalone is 0.463 ms (120 TFLOP/s; memory floor ~0.35)
+  and 0.674 at 448 - the fold's call shares the card with the single track's second stream. Beating the library here is
+  a fused INT8 output kernel at 320 / 448 (gridOut128's idea, wide): ~3% of Mol-1's fold at most. Not built.
