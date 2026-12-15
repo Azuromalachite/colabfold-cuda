@@ -4274,3 +4274,25 @@ Tried on that:
   765 - slower: eight warps an SM lose more than the halved loads return (the transition kernel's verdict again);
 - the a / b staging stored a 32-bit word a row pair (the even row's lane stores its neighbour's half, by a shuffle; the
   same bytes): 106.8 / 332 / 692 - the two-byte stores sharing a word were not the cost, the shuffles are.
+
+### Restart from the other branches (A100, 2026-12-15): what was surveyed, what was taken, what lost
+
+Merged main (773ba491). Read NVIDIA's Ampere tuning guide again (its sm_80 facts: 164 KB shared an SM / 163 KB a block,
+carveouts 0/8/16/32/64/100/132/164 KB, 32 blocks and 64 warps an SM, cp.async and the split arrive/wait barrier,
+40 MB L2 with residency controls, BF16 MMAs accumulate in f32 only, native warp reductions integer only) and surveyed
+the H100 (opus-55, neon, astra), GH200 and RTX PRO 6000 branches for what has not reached this one. Most of their
+card-neutral work is already here; most of the rest is wgmma / TMA / FP8 / PDL.
+
+Protocol fold (5CAJ + alignment, --recycles=10 --samples=5, best of 3 warm), build.sh at 773ba491: 261 tokens
+1,670.8 ms (trunk 799.3, diffusion 821.7, confidence 30.6), 522 tokens 4,915.0 (3,176.5 / 1,569.0 / 118.1).
+At 522 the triangle attention is 28% of the fold (flashGrid2R 830 ms, gridInK 369, gridOutK 196).
+
+- **Taken: the unread PDE skipped** (78db3de6 from the RTX branch, 3fc812e7 here): 522 tokens 5,014 -> 4,961 ms
+  (dev build), every output file identical.
+- **Lost: Milot Mirdita's fused 128-channel triangle attention** (d1cfb88e, `triattn128_bf16.cuh`: K/V/bias in one
+  pass, then LN -> Q -> flash -> gate -> output projection -> residual in one kernel; sm_80 code, this branch's default
+  path): trunk 801.8 -> 970.8 ms at 261 tokens (+21%), 3,182 -> 3,993 at 522 (+25%), dev builds. Not kept - the
+  three-kernel form here (gridInK + flashGrid2R + gridOutK) stays.
+- **Dev build** (6a99d74e): CUDA 13's ptxas with --split-compile, 147 -> 118 s, the same PDBs. cicc's own
+  --split-compile 0 against 1 changes the PTX of 77 functions, so in both this build and build.sh a kernel's code can
+  move with an unrelated edit: confirm a dev-build win with build.sh before believing a small number.
