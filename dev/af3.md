@@ -4416,3 +4416,6 @@ Boltz-2's trunk over AF3's 128-channel one is its MSA module (7,721 rows): `pwal
 product mean's contraction 2.06 ms x 88 (181), the f32 MSA transition 67. pwal8K in Nsight Compute: L2 52% busy at 93% hits,
 DRAM 15%, SM 40%, 25% occupancy (two blocks an SM) and 9.8 cycles an issued instruction - latency-bound, not on its
 projections' weight reads from L2 (~96 KB a block); its geometry was swept on 2026-12-13 (above).
+OpenDDE's diffusion (1,465 ms against 822-915 for the others): the same calls (200 steps x 24 blocks = 4,800), each about
+twice AF3's - the widening upK 44.6 us against 23, the token attention (flashGridHalf, 64-wide heads) 51 against 23, its
+GEMMs the cuBLASLt kernels TuneLinear already times against cublasGemmEx. A wider denoiser, not a slower kernel.
