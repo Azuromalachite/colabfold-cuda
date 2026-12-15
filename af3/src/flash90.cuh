@@ -511,9 +511,18 @@ __global__ void __launch_bounds__(R * 128 + (MIXED && NST == 4 ? 128 : 32), MB) 
 #pragma unroll
           for (int r = 0; r < (KEEP_KV ? 0 : RR); ++r) {
             if (r >= rowCount) continue;
-            if constexpr (K8) tma3(st + KVO + r * KV_ROW, &p.mk8, full + s, 2 * Wd + h * D, t * BK, row0 + r);
-            else tma3(st + KVO + r * KV_ROW, &p.mq, full + s, Wd + h * D, t * BK, row0 + r);
-            tma3(st + KVO + r * KV_ROW + K_B, &p.mq, full + s, 2 * Wd + h * D, t * BK, row0 + r);
+            if constexpr (MIXED && !K8 && TAIL_K == 16 && (BT == 14 || BT == 18)) {
+              // One head's K and V are adjacent 4 KiB panels in shared
+              // memory. The third map axis steps by Wd halves in QKVG.
+              asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
+                           "[%0], [%1, {%3, %4, %5, %6}], [%2];"
+                           :: "r"(st + r * KV_ROW), "l"(&p.mk8), "r"(su(full + s)),
+                              "r"(h * D), "r"(t * BK), "r"(1), "r"(row0 + r) : "memory");
+            } else {
+              if constexpr (K8) tma3(st + KVO + r * KV_ROW, &p.mk8, full + s, 2 * Wd + h * D, t * BK, row0 + r);
+              else tma3(st + KVO + r * KV_ROW, &p.mq, full + s, Wd + h * D, t * BK, row0 + r);
+              tma3(st + KVO + r * KV_ROW + K_B, &p.mq, full + s, 2 * Wd + h * D, t * BK, row0 + r);
+            }
           }
           if constexpr (QSLOTS == 1) { if (t == tIssueQ) issueQG(k + 1); }
         }
@@ -1249,6 +1258,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         const bool mixed = rb && sms == 114 && heads == 4 && r == (size_t)n &&
                            (qt1 == 5 || qt1 == 7 || qt1 == 9);
         if (mixed && p.noGate && !GATE_OUT.k8) {
+          if ((qt1 == 7 || qt1 == 9) && (n - 1) % BK < 16) {
+            // Reuse the otherwise idle K8 map slot on this half-only path.
+            // Splitting the channel dimension exposes the projection index
+            // without changing the interleaved layout or the 64-byte swizzle.
+            const cuuint64_t shape[] = {W, (cuuint64_t)n, 4, r};
+            const cuuint64_t pitch[] = {8 * W, 2 * W, 8 * W * n};
+            const cuuint32_t box[] = {32, BK, 2, 1}, step[] = {1, 1, 1, 1};
+            const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
+                const_cast<half*>(qkvg + at * n * 4 * W), shape, pitch, box, step,
+                CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+            if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
+          }
           oddQueries<false>(p, qt1);
           continue;
         }

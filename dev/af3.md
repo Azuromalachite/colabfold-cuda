@@ -11637,3 +11637,90 @@ Warm median forward ms on repeated 5CAJ A with MSA, 11 passes,
 Geometric mean vs 28175e1d was 1.63839× default and 1.44362×
 half. This is a correctness fix. All median changes versus the
 paired control were under 0.2%.
+
+### H100 PCIe, loading a half K/V pair in one grid attention request
+
+At 522, grid attention was 484 ms over 1,184 calls in a default
+profile, the largest kernel. The FP8 probe takes about 355 µs
+vs tensor, HBM and L2 estimates of 97.3, 107.8 and 65.6 µs.
+Half takes about 413 µs vs 123.1, 143.6 and 89.6 µs.
+
+**Scheduling experiments at 522.** Following up on 2838f7e2,
+test issuing the joined P[V|1] products as the exponentials become
+ready. With four groups of 16 keys the first HGMMA in the full
+query path issued after 11 of 32 half exponentials. With two groups
+of 32 it issued after 19. Extra warpgroup fences offset the overlap.
+The two schedules gave 0.986× and 0.989× default. Reusing the
+score array in place gave 0.983× and 0.987×. Fencing a separate
+subtraction stage gave 0.985×. The asymmetric 16+48 split gave
+0.995× ordinary and 1.018× rising bias, still 329.93 µs or 3.06×
+the floor on the ordinary run. Reversing the split or using three
+groups lost in both modes. Keep the existing product schedule.
+
+Keep part of the masked bias in registers across the persistent
+row loop. Caching the final 16 keys, first 64 or first 32 gave
+0.985×, 0.991× and 0.995× default. No spills. Increasing the
+consumer allocation from 104 to 112 registers gave 0.990×, 0.992×
+and 0.995× respectively. Including the partial query in the
+16-key cache reached parity at 354.08 µs, 3.28× the HBM floor,
+but lost 1.1% in half. Drop the register cache.
+
+**Transfer layout.** The half K and V tiles have the same swizzle.
+Expose the projection index as the third axis of a rank-four map,
+with strides 8W, 2W, 8Wn bytes after the channel axis. Start at
+projection 1 and transfer 32 channels × 64 positions × 2 projections
+× 1 row. This cuts the K/V request count in half while preserving
+the two 4 KiB panels, expected barrier bytes and all arithmetic.
+Use the inactive K8 map slot. Combining two rows per request also
+worked, but its 522 speedup was 1.009× vs 1.013× for one row.
+The two-row map with 128-byte promotion gave 1.012×. On the FP8
+path, K and V have different widths. Grouping K for two rows then
+V for two rows gave 0.934×. Issuing V first gave 0.933× and
+broadcasting the adjusted shared offset gave 0.966× (365.69 µs,
+3.39× the HBM floor). Keep the original FP8 layout.
+
+The grid probe now uses the same 256-byte L2 promotion as
+tc5a::map3. Recheck the one-row and two-row half transfers with
+that setting on all operands. The five-tile case was mixed and
+wider last tiles had mixed results in the initial sweep. Use one
+row only on seven- and nine-tile grids with 1–16 live final keys
+(385–400 and 513–528). Every length improved in both sweeps.
+Mean speedup was 1.0112× ordinary and 1.0139× with rising bias.
+All 64 outputs matched bytewise with varying Q/K/V and query bias.
+Ordinary 390 gave 192.09 → 190.28 µs, 522 gave 409.66 → 404.97 µs.
+
+```sh
+export FLASH_VARY=1 FLASH_QBIAS=1 TRI90_SOAK_MS=200
+for stress in 0 1; do
+  FLASH_STRESS=$stress python3 dev/probes/tri90.py flash16 --against b2e85b0c \
+    --lengths {385..400} {513..528} --check
+done
+```
+
+Only two of 1,310 AF3 kernel sections changed. The 7-tile code
+shrank from 34,304 to 33,280 bytes and 9-tile from 40,448 to
+39,424. Both probe binaries matched the corresponding release
+code in both revisions. A separate half profile at 522 (two
+measured ABBA blocks after warmup) gave 537.205 → 531.425 ms
+over 1,184 calls.
+
+Warm AF3 forward medians in ms on repeated 5CAJ A (261 tokens)
+or 195-token chains for 390, with MSAs, 11 passes and 200 steps
+× 5 samples. Reference is 28175e1d default. Compare b2e85b0c
+with the joint K/V load. Only the half runs at 390 and 522
+invoke the new code. Other differences are run variation.
+
+| Tokens | ABBA | Reference | Default | Half |
+|---:|---:|---:|---:|---:|
+| 261 | 6 | 1371.30 | 837.35 → 836.55 | 979.90 → 979.00 |
+| 390 | 4 | 2588.40 | 1589.60 → 1592.90 | 1819.40 → 1818.75 |
+| 522 | 4 | 4217.00 | 2517.90 → 2517.85 | 2863.20 → 2855.25 |
+| 783 | 2 | 9491.30 | 5662.70 → 5664.85 | 6546.60 → 6547.60 |
+| 1305 | 2 | 28802.10 | 18188.95 → 18179.15 | 19551.80 → 19548.00 |
+
+The primary four-length geometric means were 1.64305× default and
+1.44984× half. Including the additional 390 case gave 1.63942×
+and 1.44446×. All 1,672 candidate PDB, JSON and CSV comparisons
+matched the saved controls bytewise. All 285,373 half launches
+resolved with zero narrow instructions. AF3, EF2 and AF2 gates
+passed with local CCD records for the AF3 bond check.

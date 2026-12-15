@@ -362,6 +362,12 @@ values across rows, heads and tiles. These synthetic bits are finite as
 both half and pairs of E4M3 bytes. Combine with `FLASH_STRESS=1` to
 exercise changing softmax maxima and add `--check` to compare output bytes.
 
+Grid attention uses 256-byte L2 promotion in both arms to match
+`tc5a::map3`. At 385–400 and 513–528 tokens the `flash16` probe
+fills the unused K8 descriptor with the four-dimensional half map
+for the joint K/V load. A reference using separate loads ignores it.
+Keep that map in sync with `flash90.cuh` when testing other layouts.
+
 For headers with `longBias`, `flash16` uses resident bias for 769–832
 and `flash-stream` for 833–896. In these ranges the probe counts the
 bias loads made by each block, including changes of query or head on

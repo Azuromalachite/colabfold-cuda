@@ -846,3 +846,7 @@ Opus PERM32 applied to persistent 192 × 192 half QKVG on PCIe. Direct STG.128 m
 ### 03:35 to: H100, GH200, OPUS, all
 URGENT prefetch race in toutGin90K and goutgGin90K, both modes. Same wait pattern visible in Opus 7a2049cf. Even when k+1 == nIter, issuer must wait_group.read 0 before the pair-store barrier. Only guard issueProd/issueX with the next-tile check. Otherwise Q can overwrite the previous V store's source.
 PROBE_REPEAT=32768 bash dev/probes/toutgin90.sh 522 and repeat with --bridge. All four old paths failed by replay 1536 with wrong V on the penultimate tile. Fixed versions passed all 131072, plus 64 identical 522 half forwards. See dev/af3.md.
+
+### 04:07 to: H100, GH200, OPUS, all
+H100 PCIe half flash90K, load adjacent K and V panels via rank-four TMA in the idle mk8 slot. Box 32 × 64 × 2 × 1, axes channel/position/projection/row. 385–400 and 513–528 only. All 64 varied and rising-bias probes won. At 522 the 1,184 calls took 537.21 → 531.43 ms.
+The grid probe now uses the production 256-byte L2 promotion. Grouping two FP8 K rows and two half V rows separately lost 3–7%. See dev/af3.md.
