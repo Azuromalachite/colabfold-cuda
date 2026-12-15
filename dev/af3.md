@@ -4447,3 +4447,10 @@ Below the noise for a second code path.
   kernel's TMA store): trunk 802.2 / 803.6 -> 817.8 / 819.9 ms at 261 tokens, 2% SLOWER - 17 MB pinned in a 40 MB L2
   pushes out the projections the next kernel reads. Like the persisting window above, a blanket priority costs more than
   it returns.
+- **The 256-channel INT8 pair kernels' wave tail at 261 tokens (Protenix-v2, Chai-1; A100, 2026-12-15).** 68,121 rows in
+  128-row blocks are 533 blocks against 432 slots (108 SMs x 4): 1.23 waves. Per wave at 522 tokens (4.93 waves): gi8::rowsI8K
+  130 us, tri8::triInI8K 152, to8::triOutI8K 104; at 261 they take 195 / 224 / 142 against 160 / 187 / 128 at the per-wave rate -
+  a tail round at about half speed, ~100 ms of a 2,878 ms Protenix-v2 fold if it were balanced. Not built: R = 16 x WARPS x MT
+  and each block stages the whole weight, so a finer block either doubles the weight's staging per row (MT 1) or halves the
+  SM's warps (WARPS 2: shared memory already holds four blocks an SM). A rebalanced form needs a persistent kernel holding
+  the weight across row tiles - a redesign of the three kernels, not a launch change.
