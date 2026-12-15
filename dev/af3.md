@@ -4324,3 +4324,7 @@ At 522 the triangle attention is 28% of the fold (flashGrid2R 830 ms, gridInK 36
 - dev/a100/fastbuild.sh's kept-kernel list went stale with the dead-module skip: its scan, weightNonZeroK, runs at load
   and was stubbed, so ./cf-af3-dev died at the first fold. Re-derived from nsys at 261 and 522 tokens, 8- and 16-bit:
   that was the only kernel missing. The dev binary's PDBs and JSON are byte-identical to build.sh's again at both lengths.
+- **Mol-1 8-bit at 522 tokens passes seed-spread** (2026-12-15, 5CAJ homodimer, 12 seeds, anchor 42, the branch tip's
+  build.sh binary with --no-fp8 as the reference): CA RMSD to the anchor median 3.460 against 3.291 (ref p90 15.820),
+  Mann-Whitney p = 0.398; each chain alone median 0.277 against 0.293, p = 0.602; mean pLDDT 91.25 both. PASS.
+  dev/seedspread.py now runs one process a seed with --seed on its command: a batch line refuses its own --seed.

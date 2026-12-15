@@ -103,18 +103,19 @@ def pct(v, q):
 
 
 def run(binary, extra, shared, job, seeds, tag, work):
-    batch = os.path.join(work, tag + ".txt"); outs = []
-    with open(batch, "w") as f:
-        for s in seeds:
-            o = os.path.join(work, "%s-seed%d.pdb" % (tag, s)); outs.append(o)
-            f.write("%s %s --seed=%d\n" % (o, job, s))
-    cmd = [binary] + shared + extra + ["--batch=" + batch]
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    open(os.path.join(work, tag + ".log"), "w").write(r.stdout)
-    missing = [o for o in outs if not os.path.exists(o)]
-    if r.returncode or missing:
-        sys.stderr.write("%s: exit %d, %d structures missing; log %s\n" % (" ".join(cmd), r.returncode, len(missing), os.path.join(work, tag + ".log")))
-        sys.exit(2)
+    # one process a seed, --seed on its command: a batch line takes only its input's flags, so a line's own --seed is refused
+    outs = []
+    for s in seeds:
+        o = os.path.join(work, "%s-seed%d.pdb" % (tag, s)); outs.append(o)
+        batch = os.path.join(work, "%s-seed%d.txt" % (tag, s))
+        open(batch, "w").write("%s %s\n" % (o, job))
+        cmd = [binary] + shared + extra + ["--seed=%d" % s, "--batch=" + batch]
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        log = os.path.join(work, "%s-seed%d.log" % (tag, s))
+        open(log, "w").write(r.stdout)
+        if r.returncode or not os.path.exists(o):
+            sys.stderr.write("%s: exit %d, no structure; log %s\n" % (" ".join(cmd), r.returncode, log))
+            sys.exit(2)
     return [read_ca(o) for o in outs]
 
 
