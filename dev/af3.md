@@ -12056,3 +12056,75 @@ Including 390 gives 1.64147× and 1.44446×. All 1,672 candidate
 outputs matched bytewise. All 285,373 half launches resolved with
 zero narrow instructions. AF3, EF2 and AF2 gates passed. The AF3
 bond check used local CCD records.
+
+### H100 PCIe, matrix Q loads and the lifetime of the token softmax threshold
+
+At 261 tokens the default diffusion profile showed 4,800 calls
+to token attention, the largest entry by overlapping kernel time.
+With eight rotating buffer sets the isolated default kernel took
+17.02 µs against tensor, HBM and L2 floors of 1.4, 5.7 and 3.9 µs.
+The floor counts one copy of the bias across all five samples.
+The half output took 17.23 µs against a 6.2 µs HBM floor.
+
+* Load a warp's 16×16 query fragment with one LDSM.x4. The 96-byte
+  row stride is already aligned. The lane providing an address
+  selects a row with its low four bits and an eight-channel half
+  with its high bit. This supplies both rows in QK register order.
+  At 261, Q alone gave 1.007× in the original default probe.
+  Gate alone gave 0.999× and both together gave 1.004×.
+* Reusing the K/V maps to split Q and gates into swizzled 32+16
+  planes gave 0.997× default and 0.990× half. Moving the gate
+  matrix load inside the output loop left eight bytes of spills.
+  Adding matrix stores for half took 1.001× at 261 and 0.984×
+  at 522. Keep the existing gate loads and output layout.
+* Disassembly of the 16-key tail showed STL.S16 just after the
+  downward conversions of the two softmax thresholds. Packing
+  with a PTX move still spilled. Forming the half thresholds when
+  needed took 1.014× default and 1.013× half. Comparing both half
+  scores in float against the running maxima plus eight eliminated
+  those spills and gave 1.021× and 1.018×. The warp vote is unchanged.
+  For finite half scores the strict comparison to a downward-rounded
+  threshold is equivalent to the strict comparison to the float value.
+  The running maxima and probabilities still use the same arithmetic.
+
+Keep matrix Q loads and direct comparisons together in the short
+overlapped schedule with a 16- or 64-key final tile. Added
+`TOKEN_EARLY=1` to the standalone token probe. All four control
+and four candidate kernels matched their deployed instruction bytes.
+At 261, default and half fell to 16.70 and 16.87 µs. Over 244–268
+both output formats won all 100 comparisons including rising bias.
+The probe forces the early half kernel below 253, where the model
+uses the ordinary schedule. All outputs matched bytewise, including
+64 further tests on ordinary schedules and compact QKV.
+
+Warm forward medians in ms, 709fa889 to candidate. The baseline
+is 28175e1d default. Each call took one complex with MSA through
+11 passes and 200 diffusion steps with five samples.
+
+| Tokens | ABBA blocks | Baseline | Default | --no-fp8 |
+|---:|---:|---:|---:|---:|
+| 256 | 5 | — | 785.85 → 786.00 | 900.00 → 899.50 |
+| 261 | 6 | 1371.30 | 831.55 → 828.75 | 979.60 → 976.85 |
+| 390 | 4 | 2588.40 | 1592.40 → 1596.85 | 1821.65 → 1824.50 |
+| 522 | 4 | 4217.00 | 2516.70 → 2518.30 | 2861.50 → 2858.70 |
+| 783 | 2 | 9491.30 | 5684.75 → 5679.35 | 6547.90 → 6541.55 |
+| 1305 | 2 | 28802.10 | 18177.10 → 18159.95 | 19536.35 → 19527.90 |
+
+Eight reverse-order BAAB blocks at 261 gave 847.00 → 843.65 ms
+default and 983.60 → 979.50 ms half. At 256 the same test gave
+786.50 → 785.85 and 901.00 → 899.00 ms. At 256 default the
+forward gain is marginal, though diffusion improved by 1.85 ms
+and 0.85 ms in opposite orders. In a separate profiled 261 run,
+the sum of overlapping token kernel times rose from 150.995 to
+151.655 ms. The unprofiled forward improved in 12 of 14 blocks
+default and 13 of 14 half, comparing two-call means in each block.
+
+The only changed kernel observed at 256 and 261 was token
+attention, 4,800 calls. At larger sizes no changed kernels ran
+in either mode. The primary geometric means were 1.64621× and
+1.45090×. Including 390 gives 1.64113× and 1.44440×. All 1,672
+candidate files in the five-length suite matched bytewise, as did
+the separate 256 and reverse-order runs. The six half audits
+resolved 342,463 launches with zero narrow instructions.
+AF3, EF2 and AF2 gates passed. The AF3 bond check used local CCD
+records.

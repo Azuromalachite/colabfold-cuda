@@ -183,8 +183,11 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
     barWait(qFull + (k & 1), (k >> 1) & 1);
     const half* Qs = reinterpret_cast<const half*>(smem + L::QGS + (k & 1) * L::QG + wg * (QKV ? 1 : 2) * KV_B);
     const int ql = warp * 16 + g;
-    auto q2 = [&](int r, int e) -> uint32_t {
-      float2 f = __half22float2(*reinterpret_cast<const half2*>(Qs + r * D + e));
+    // On the overlapped short grid, one matrix load gives both rows
+    // and both channel pairs in the order required by register QK.
+    constexpr bool shortGrid = Early && (LAST_K == 16 || LAST_K == 64);
+    auto scaleQ = [&](uint32_t pair, int e) -> uint32_t {
+      float2 f = __half22float2(asH2(pair));
       if (p.qBias) { f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1]; }
       return pack2(f.x * qs, f.y * qs);
     };
@@ -192,7 +195,16 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
 #pragma unroll
     for (int ks = 0; ks < 3; ++ks) {
       const int e = ks * 16 + tig * 2;
-      qa[ks][0] = q2(ql, e); qa[ks][1] = q2(ql + 8, e); qa[ks][2] = q2(ql, e + 8); qa[ks][3] = q2(ql + 8, e + 8);
+      if constexpr (shortGrid) {
+        ldsm4x(qa[ks], su(Qs) + brow * D * 2 + ks * 32 + bkb * 16);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) qa[ks][j] = scaleQ(qa[ks][j], e + (j >> 1) * 8);
+      } else {
+        auto q2 = [&](int r, int col) {
+          return scaleQ(*reinterpret_cast<const uint32_t*>(Qs + r * D + col), col);
+        };
+        qa[ks][0] = q2(ql, e); qa[ks][1] = q2(ql + 8, e); qa[ks][2] = q2(ql, e + 8); qa[ks][3] = q2(ql + 8, e + 8);
+      }
     }
     uint32_t ga[6], gb[6];
     auto loadGate = [&] {
@@ -260,7 +272,15 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
       // Each lane owns scores for two rows. Reduce both in one shuffle
       // pair and keep the running half maxima packed across tiles.
       __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
-      if (t == 0 || __any_sync(~0u, __hgt2_mask(both, limit))) {
+      // Compare in float here to avoid carrying two spilled half
+      // thresholds across PV. Keep the same strict test and warp vote.
+      auto exceeds = [&] {
+        if constexpr (shortGrid)
+          return __low2float(both) > __low2float(running) + 8.f ||
+                 __high2float(both) > __high2float(running) + 8.f;
+        else return __hgt2_mask(both, limit) != 0;
+      };
+      if (t == 0 || __any_sync(~0u, exceeds())) {
         both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
         both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
         if (t != 0) {
@@ -276,8 +296,9 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
         running = both;
         // Scores are half. Rounding the threshold down preserves the
         // strict comparison against running + 8 evaluated in float.
-        limit = __halves2half2(__float2half_rd(__low2float(both) + 8.f),
-                               __float2half_rd(__high2float(both) + 8.f));
+        if constexpr (!shortGrid)
+          limit = __halves2half2(__float2half_rd(__low2float(both) + 8.f),
+                                 __float2half_rd(__high2float(both) + 8.f));
       }
       const __half2 hn0 = __low2half2(running), hn1 = __high2half2(running);
 #pragma unroll

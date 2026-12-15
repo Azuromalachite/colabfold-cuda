@@ -309,6 +309,18 @@ python3 dev/probes/tri90.py flash-token --against f83dc534 --lengths 208 209 219
 FLASH_VARY=1 FLASH_STRESS=1 TOKEN_ROTATE=1 python3 dev/probes/tri90.py flash-token8 --against 1167a854 --lengths 261 390 522 783 1044 1305 --check
 ```
 
+For the 114-SM AF3 short chain, set `TOKEN_EARLY=1` to compile
+the same grid dependency instructions as the captured kernel.
+Use 244–268 tokens for FP8 output and 253–268 for half output.
+The single-kernel timer has no adjacent producer. Measure the
+overlap in a warm forward call. Both revisions must support
+`Early` and provide `af3/src/diffpdl.cuh`.
+
+```sh
+TOKEN_EARLY=1 TOKEN_ROTATE=1 FLASH_VARY=1 python3 dev/probes/tri90.py flash-token8 --against 709fa889 --lengths 244 256 257 261 268 --check
+TOKEN_EARLY=1 TOKEN_ROTATE=1 FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash-token --against 709fa889 --lengths 253 256 257 261 268 --check
+```
+
 At 385 tokens and above, the paired layout uses a grid of five
 samples × ceil(tokens / 128) query pairs × 16 heads. Each pair
 fetches K/V once. The displayed block count and L2 floor refer

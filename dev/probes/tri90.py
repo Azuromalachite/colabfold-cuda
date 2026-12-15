@@ -62,7 +62,7 @@ TARGETS = {
 def sources(root, target, short_grid=False, shape=None):
     """Select device definitions by name, leaving weight loading and host dispatch out."""
     def read(name):
-        path = ('af3/src/' if name in ('gin256', 'gin90', 'flash', 'flash90', 'tok90', 'trans90', 'gout90') else 'ef2/src/') + name + '.cuh'
+        path = ('af3/src/' if name in ('gin256', 'gin90', 'flash', 'flash90', 'tok90', 'diffpdl', 'trans90', 'gout90') else 'ef2/src/') + name + '.cuh'
         if isinstance(root, Path):
             return (root / path).read_text()
         return subprocess.check_output(['git', 'show', root + ':' + path], cwd=ROOT, text=True)
@@ -240,7 +240,14 @@ def sources(root, target, short_grid=False, shape=None):
             if 'bool SAMPLES_FIRST' in tok:
                 flags += ',' + str(samples_first).lower()
             abi += '#define TOKEN_PROBE 1\nnamespace tk90 {\n' + struct(tok, 'Params').replace('half*', 'uint16_t*') + '}\n'
-            body += '}\n' + section(tok, 'namespace tk90 {', 'template <int R, int NST, int MB, bool QKV = false>\nvoid runR')
+            body += '}\n'
+            if os.environ.get('TOKEN_EARLY', '0') == '1':
+                if compact or mb != 4 or 'bool Early' not in tok:
+                    raise ValueError('TOKEN_EARLY needs the single-query AF3 schedule with Early support')
+                flags += ',true'
+                body += '#define LF_AF3_DIFF_PDL\n'
+                body += section(read('diffpdl'), 'namespace diffpdl {', 'enum Stage') + '}\n'
+            body += section(tok, 'namespace tk90 {', 'template <int R, int NST, int MB, bool QKV = false>\nvoid runR')
             body += f'using Layout = Lay<{r},{stages},{str(compact).lower()},{str(mb >= 3 or paired).lower()}>;\n'
             body += f'template __global__ void tok90K<{r},{stages},{mb},{flags}>(const __grid_constant__ Params);\n'
             if paired or (mb >= 3 and 'const dim3 grid = !SINGLE' in tok):
