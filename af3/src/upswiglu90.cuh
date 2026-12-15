@@ -683,8 +683,15 @@ __global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst,
   const int t = row / (group * parts), sub = row - t * (group * parts);
   // In two consecutive eight-channel groups, lane q owns channels
   // 4q, 4q+1 then 4q+2, 4q+3. Keep gate and value in the same order.
-  const int channel = quad ? (t / 2) * 16 + (sub % 8 / 2) * 4 + (t % 2) * 2 + (sub & 1)
-                           : t * group + sub % group;
+  const int q = sub % 8 / 2;
+  int channel = t * group + sub % group;
+  if (quad) channel = (t / 2) * 16 + q * 4 + (t % 2) * 2 + (sub & 1);
+  else if (ct) {
+    // The short FP8 tile computes X @ W^T. Pack twelve pairs per
+    // lane, eight from the first 64 channels and four from the last 32.
+    const int j = t % 12;
+    channel = (t / 12) * 96 + (j < 8 ? q * 16 + 2 * j : 64 + q * 8 + 2 * (j - 8)) + (sub & 1);
+  }
   const int col = (sub / group) * Hd + channel;
   const __nv_fp8_e4m3 v(__half2float(w[(size_t)k * (parts * Hd) + col]) * sc);
   dst[e] = *reinterpret_cast<const uint8_t*>(&v);
@@ -847,9 +854,15 @@ inline void runF16_3(const half* x, const half* w, half* out, int T, int K, int 
 }
 
 #ifdef LF_AF3_DIFF_PDL
-// Compute W @ X^T. Interleaving eight gate rows with eight value rows puts
-// both operands of each SwiGLU in the same lane. Three warpgroups share X.
 // A 192-row tile gives 16 x 7 CTAs per wave on the 114-SM H100.
+// Half shares X across three groups and transposes through shared
+// memory. FP8 shares W and writes the packed rows directly (9b451b55).
+struct DirectParams {
+  CUtensorMap tmW, tmX;
+  uint8_t* out;
+  int rows;
+  float scIn, scOut;
+};
 struct CtParams {
   CUtensorMap tmW, tmX, tmO;
   float scIn, scOut;
@@ -857,7 +870,7 @@ struct CtParams {
 
 template<bool E8>
 __global__ void __launch_bounds__(384, 1)
-upSwigluCtK(const __grid_constant__ CtParams p) {
+upSwigluCtK(const __grid_constant__ std::conditional_t<E8, DirectParams, CtParams> p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BK = E8 ? 128 : 64, ST = 4;
   constexpr int bytes = BM * 128, chunks = 768 / BK;
@@ -866,7 +879,8 @@ upSwigluCtK(const __grid_constant__ CtParams p) {
   auto inputs = tiles + ST * bytes;
   auto bars = reinterpret_cast<uint64_t*>(inputs + ST * bytes);
   const int tid = threadIdx.x, wg = tid >> 7, warp = (tid >> 5) & 3, lane = tid & 31;
-  const int n0 = blockIdx.x * BM, m0 = blockIdx.y * BM;
+  const int n0 = (E8 ? blockIdx.y : blockIdx.x) * BM;
+  const int m0 = (E8 ? blockIdx.x : blockIdx.y) * BM;
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) mbar_init(bars + s, 1);
@@ -891,11 +905,11 @@ upSwigluCtK(const __grid_constant__ CtParams p) {
     wgmma_fence();
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      auto w = desc_sw128(smem_u32(weights + s * bytes + wg * 8192 + k * 32));
-      auto x = desc_sw128(smem_u32(inputs + s * bytes + k * 32));
+      auto w = desc_sw128(smem_u32(weights + s * bytes + (E8 ? 0 : wg * 8192) + k * 32));
+      auto x = desc_sw128(smem_u32(inputs + s * bytes + (E8 ? wg * 8192 : 0) + k * 32));
       if constexpr (E8) {
-        if (ch || k) wgmma_ss_n192k32_e4m3<1>(acc, w, x);
-        else wgmma_ss_n192k32_e4m3<0>(acc, w, x);
+        if (ch || k) wgmma_ss_n192k32_e4m3<1>(acc, x, w);
+        else wgmma_ss_n192k32_e4m3<0>(acc, x, w);
       } else {
         if (ch || k) wgmma_ss_n192k16_f16<1>(acc, w, x);
         else wgmma_ss_n192k16_f16<0>(acc, w, x);
@@ -915,19 +929,25 @@ upSwigluCtK(const __grid_constant__ CtParams p) {
     }
   }
   wgmma_wait0();
-  __syncthreads();
-  auto out = tiles + wg * BM * (E8 ? 32 : 64);
   if constexpr (E8) {
     const float si = p.scIn, so = p.scOut * si;
-    const int q = lane & 3, col = (warp * 8 + (lane >> 2)) ^ ((q & 2) << 3);
+    const int q = lane & 3;
 #pragma unroll
-    for (int c = 0; c < BM / 8; ++c) {
-      auto a = acc + 4 * c;
-      const uint16_t pair = pack_e4m3x2(silu_(a[0] * si) * a[2] * so, silu_(a[1] * si) * a[3] * so);
-      out[(8 * c + 2 * q) * 32 + col] = (uint8_t)pair;
-      out[(8 * c + 2 * q + 1) * 32 + col] = (uint8_t)(pair >> 8);
+    for (int side = 0; side < 2; ++side) {
+      const int row = m0 + wg * 64 + warp * 16 + (lane >> 2) + side * 8;
+      if (row >= p.rows) continue;
+      auto pair = [&](int j) {
+        const float* a = acc + 2 * side + 8 * j;
+        return pack_e4m3x2(silu_(a[0] * si) * a[4] * so, silu_(a[1] * si) * a[5] * so);
+      };
+      auto word = [&](int j) { return uint32_t(pair(j)) | (uint32_t(pair(j + 1)) << 16); };
+      uint8_t* dst = p.out + row * 1536 + n0 / 2;
+      *reinterpret_cast<uint4*>(dst + 16 * q) = make_uint4(word(0), word(2), word(4), word(6));
+      *reinterpret_cast<uint2*>(dst + 64 + 8 * q) = make_uint2(word(8), word(10));
     }
   } else {
+    __syncthreads();
+    auto out = tiles + wg * BM * 64;
 #pragma unroll
     for (int c = 0; c < BM / 16; ++c) {
       auto a = acc + 8 * c;
@@ -938,13 +958,13 @@ upSwigluCtK(const __grid_constant__ CtParams p) {
       asm volatile("stmatrix.sync.aligned.m8n8.x2.trans.shared.b16 [%0], {%1,%2};\n"
                    :: "r"(addr), "r"(lo), "r"(hi) : "memory");
     }
-  }
-  fence_proxy_async();
-  named_bar_sync(1 + wg, 128);
-  if (warp == 0 && lane == 0) {
-    tma_store_2d(&p.tmO, out, n0 / 2 + wg * 32, m0);
-    tma_commit();
-    tma_wait_all();
+    fence_proxy_async();
+    named_bar_sync(1 + wg, 128);
+    if (warp == 0 && lane == 0) {
+      tma_store_2d(&p.tmO, out, n0 / 2 + wg * 32, m0);
+      tma_commit();
+      tma_wait_all();
+    }
   }
 #endif
 }
@@ -958,24 +978,27 @@ inline void runCt(const T* x, const T* w, T* out, int rows, float si = 1.f, floa
     CK(cudaFuncSetAttribute(upSwigluCtK<E8>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     ready = true;
   }
-  CtParams p{};
+  std::conditional_t<E8, DirectParams, CtParams> p{};
   p.scIn = si;
   p.scOut = so;
   if constexpr (E8) {
+    p.out = reinterpret_cast<uint8_t*>(out);
+    p.rows = rows;
     makeMap2D128(&p.tmW, w, 3072, 768, 192, 128);
     makeMap2D128(&p.tmX, x, rows, 768, 192, 128);
   } else {
     makeMap2D128F16(&p.tmW, w, 3072, 768, 192, 64);
     makeMap2D128F16(&p.tmX, x, rows, 768, 192, 64);
+    cuuint64_t dims[2] = {1536, (cuuint64_t)rows}, strides[1] = {1536 * sizeof(T)};
+    cuuint32_t box[2] = {32, 192}, elem[2] = {1, 1};
+    CUresult r = tc5a::encoder()(&p.tmO, CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
+        2, out, dims, strides, box, elem, CU_TENSOR_MAP_INTERLEAVE_NONE,
+        CU_TENSOR_MAP_SWIZZLE_64B,
+        CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (r != CUDA_SUCCESS) { fprintf(stderr, "upsw90: output map error %d\n", (int)r); lfExit(1); }
   }
-  cuuint64_t dims[2] = {1536, (cuuint64_t)rows}, strides[1] = {1536 * sizeof(T)};
-  cuuint32_t box[2] = {32, 192}, elem[2] = {1, 1};
-  CUresult r = tc5a::encoder()(&p.tmO, E8 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
-      2, out, dims, strides, box, elem, CU_TENSOR_MAP_INTERLEAVE_NONE,
-      E8 ? CU_TENSOR_MAP_SWIZZLE_32B : CU_TENSOR_MAP_SWIZZLE_64B,
-      CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  if (r != CUDA_SUCCESS) { fprintf(stderr, "upsw90: output map error %d\n", (int)r); lfExit(1); }
-  diffpdl::launch(diffpdl::Up, upSwigluCtK<E8>, dim3(16, (rows + 191) / 192), 384, smem, p);
+  const int tiles = (rows + 191) / 192;
+  diffpdl::launch(diffpdl::Up, upSwigluCtK<E8>, E8 ? dim3(tiles, 16) : dim3(16, tiles), 384, smem, p);
 }
 #endif
 

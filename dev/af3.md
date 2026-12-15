@@ -11918,3 +11918,83 @@ Four-length geometric means were 1.64113× and 1.45097×. Adding
 in the main sweep matched bytewise. All 285,373 half launches
 resolved with zero narrow instructions. AF3, EF2 and AF2 gates
 passed using the local CCD cache for the AF3 bond check.
+
+### H100 PCIe, direct FP8 SwiGLU stores on the seven-tile grid
+
+Adapt the 64+32 weight permutation from Neon's 9b451b55. At 244–268
+tokens five samples fill seven blocks of 192 rows. Keep 16 blocks
+of 192 projection channels and four stages. Flip W @ Xᵀ to X @ Wᵀ
+so each warpgroup owns 64 token rows. Adjacent blocks traverse
+token rows first. Each lane owns 12 gate/value pairs per row.
+Write 16 contiguous bytes into the first 64 channels of the
+96-channel output, then eight bytes into the last 32. Preserve
+the original scaling, SiLU and conversion order. The last row
+check uses the unpadded five-sample length. No output tensor map,
+shared transpose, store barrier or TMA store on this path.
+
+At 261, the useful tensor floor is 4.38 µs at 703.3 TMAC/s.
+Time 24 different sets of weights, checking all outputs bytewise.
+
+* On the persistent kernel with three stages the 64+32 layout
+  took 11.56 / 18.43 / 26.60 / 43.91 µs at 261 / 522 / 783 / 1305.
+  Three 32-channel groups gave 9.91 / 17.69 / 23.30 / 38.55.
+  Four stages with alternating start slots gave 11.64 / 18.96 /
+  26.69 / 42.59 for 64+32. Traversing token rows first gave
+  10.90 / 18.43 / 25.67 / 41.77. At 522 all lost to the original
+  16.32–17.29 µs (8.76 µs floor). Keep the persistent path.
+* Use the 384-thread short kernel at 261. Direct 64+32 stores
+  gave 9.70 µs. Allowing two outstanding groups or draining
+  before refill gave 9.97 and 9.95. Traversing token rows first
+  gave 9.16, then 9.04 on repeat. Three 32-channel groups gave
+  9.20 µs twice. Prefetching both tensor maps gave 9.21 and 9.36.
+* With the final launch grid and output pointer, two bracketing
+  controls averaged 10.47 µs and the candidate averaged 8.97
+  (2.05× the tensor bound). Three 32-channel groups took 9.22.
+  In the norm, up and down graph with PDL mask 15, the control
+  averaged 19.05 µs per block, 64+32 took 17.73 and three equal
+  groups took 18.20. Registers fell from 156 to 136 without spills.
+  The guard probe passed all 139 FP8 lengths and 36 half heights.
+
+```sh
+bash dev/probes/diff_chain.sh check-up
+variant=$(mktemp -d)
+git show 374708e7:af3/src/upswiglu90.cuh >"$variant/upswiglu90.cuh"
+for solo in 1 0; do
+  CHAIN_CT=1 CHAIN_N=261 CHAIN_UP_ONLY=$solo CHAIN_VARIANT="$variant" \
+    bash dev/probes/diff_chain.sh 15
+done
+```
+
+Repeating with the command above gave 10.42 → 9.00 µs standalone
+and 19.08 → 18.14 µs in the graph. The old and new FP8 probe
+kernels matched their release code. The FP8 projection shrank
+from 16,640 to 14,592 bytes. Half retained identical code under a
+new symbol. Three triangle sections also changed on recompilation.
+None ran in the five half audits or the 261 and 522 default audits.
+The default 261 audit reached the new projection 4,800 times and
+the weight packer 24 times. At 522 only the packer changed.
+Four profiled ABBA blocks gave 59.825 → 53.010 ms for the 4,800
+calls combined.
+
+Warm forward medians in ms on repeated 5CAJ A with MSAs, 11 passes
+and 200 steps × 5 samples. Use 195-token chains at 390. Compare
+374708e7 to direct stores against 28175e1d default. Only 261
+default uses the new projection.
+
+| Tokens | ABBA | Reference | Default | Half |
+|---|---:|---:|---:|---:|
+| 261 | 6 | 1371.30 | 842.30 → 839.35 | 982.40 → 980.85 |
+| 390 | 4 | 2588.40 | 1594.00 → 1594.60 | 1818.80 → 1821.65 |
+| 522 | 4 | 4217.00 | 2515.25 → 2517.90 | 2856.25 → 2856.35 |
+| 783 | 2 | 9491.30 | 5666.00 → 5663.15 | 6541.30 → 6542.30 |
+| 1305 | 2 | 28802.10 | 18180.00 → 18166.75 | 19538.55 → 19538.45 |
+
+Default 261 diffusion fell 422.40 → 418.10 ms. Eight separate
+BAAB blocks gave 425.30 → 421.05 ms diffusion and 848.10 →
+845.05 ms forward. Comparing two-call means within each block,
+13 of 14 blocks favored direct stores. The four-length geometric
+means were 1.64207× and 1.44948×. With 390 included, 1.63829×
+and 1.44372×. All 1,672 candidate output files matched bytewise.
+All 285,373 half launches resolved with zero narrow instructions.
+AF3, EF2 and AF2 gates passed. The AF3 bond check used local CCD
+records.

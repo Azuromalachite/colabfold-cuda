@@ -215,14 +215,14 @@ void bench(FILE* file, int mode = 0) {
     printf("wave mode %d ", mode);
   }
   if (solo) printf("up only (PDL off) ");
-  printf("%d tokens %s ", n, quad ? "quad" : ct ? "transposed" : "original");
+  printf("%d tokens %s ", n, quad ? "quad" : ct ? (E8 ? "short" : "transposed") : "original");
   printf("%d-bit mask %d median %.3f us/%s [%.3f, %.3f]\n",
          E8 ? 8 : 16, diffpdl::mask(), times[4], solo ? "up" : "chain", times.front(), times.back());
 }
 
-// Exercise every half padded row count and every FP8 five-sample length in the two-, three- and five-wave
-// windows. Use the same raw weights for both layouts. The short window
-// used the transposed kernel before the persistent schedule was added.
+// Compare the short FP8 grid and the persistent two-, three- and
+// five-wave grids against the original layout with identical raw weights.
+// Include every eligible five-sample length and padded half row count.
 template<bool E8>
 static void checkPersistentUp() {
   using T = std::conditional_t<E8, uint8_t, half>;
@@ -235,17 +235,21 @@ static void checkPersistentUp() {
   CK(cudaMalloc(&reference, (rows + 16) * I * sizeof(T)));
   CK(cudaMalloc(&candidate, (rows + 16) * I * sizeof(T)));
   if constexpr (E8) {
-    upsw90::packUpW8K<<<W / 256, 256, 0, STREAM>>>(raw, gate8, 256.f, D, I, 2, false, true);
     upsw90::packUpW8K<<<W / 256, 256, 0, STREAM>>>(raw, gate32, 256.f, D, I);
   } else {
     upsw90::packUpW16K<<<W / 256, 256, 0, STREAM>>>(raw, gate8, D, I, 2, true);
     upsw90::packUpW16K<<<W / 256, 256, 0, STREAM>>>(raw, gate32, D, I, 2, false);
   }
   std::vector<T> a((rows + 16) * I), b(a.size());
-  for (int tiles : {14, 21, 34}) {
+  for (int tiles : {7, 14, 21, 34}) {
+    if constexpr (E8) {
+      if (tiles <= 14)
+        upsw90::packUpW8K<<<W / 256, 256, 0, STREAM>>>(raw, gate8, 256.f, D, I, 2, tiles == 7, tiles != 7);
+    } else if (tiles == 7) continue;
     constexpr int step = E8 ? 5 : 16;
     int checked = 0;
-    for (int m = ((tiles - 1) * 192 / step + 1) * step; m <= tiles * 192; m += step) {
+    const int first = tiles == 7 ? 8 * 152 : (tiles - 1) * 192;
+    for (int m = (first / step + 1) * step; m <= tiles * 192; m += step) {
       ++checked;
       size_t bytes = (m + 16) * I * sizeof(T);
       CK(cudaMemsetAsync(reference, 0, bytes, STREAM));
@@ -253,7 +257,8 @@ static void checkPersistentUp() {
       CK(cudaMemsetAsync(candidate, 0xff, m * I * sizeof(T), STREAM));
       if constexpr (E8) {
         upsw90::launchPers<128, 4>(x, gate32, reference, m, D, I, 1.f / 4096, 4.f);
-        dgemm90::launchTokenUp8(x, gate8, candidate, m, 1.f / 4096, 4.f);
+        if (tiles == 7) upsw90::runCt(x, gate8, candidate, m, 1.f / 4096, 4.f);
+        else dgemm90::launchTokenUp8(x, gate8, candidate, m, 1.f / 4096, 4.f);
       } else {
         if (tiles == 14) upsw90::runCt(x, gate8, reference, m);
         else upsw90::launchPersF16<128, 4>(x, gate32, reference, m, D, I);

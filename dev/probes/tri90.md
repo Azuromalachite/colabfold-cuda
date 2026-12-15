@@ -442,28 +442,33 @@ multiple of 16 rows. The first normalization feeds the output projection
 directly. QKV and attention are omitted. Each batch contains 384 chains.
 
 ```bash
+CHAIN_WAVE=1 CHAIN_N=261 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 15
 CHAIN_WAVE=1 CHAIN_N=390 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 0 7
 CHAIN_WAVE=1 CHAIN_N=522 flock /tmp/cf-lock bash dev/probes/diff_chain.sh 0 7
 ```
 
-Wave mode 0 uses cuBLAS and ordinary launches. Modes 1 and 2 substitute
-the output or down projection respectively. Mode 3 substitutes both.
-The script runs modes 0, 3, 1, 2, 3, 0 for each requested launch mask,
-comparing all residuals against the first cuBLAS arm. The original or
-transposed label identifies the SwiGLU layout, held constant within each
-length. Use 375–393 tokens for the 104-row tile and 519–537 for 144 rows.
-The full forward keeps cuBLAS QKV at these lengths in both arms.
+For 253–268 tokens, mode 0 uses the original dynamic-K kernel
+with 152-row tiles. All modes keep the same launch overlap. At
+375–393 and 519–537 tokens, mode 0 uses cuBLAS and ordinary
+launches. The fixed-K kernels use 104 and 144 rows respectively.
+Mode 1 switches the attention output to fixed K, mode 2 switches
+the down projection and mode 3 switches both. The script runs
+0, 3, 1, 2, 3, 0 for each requested mask, comparing the residuals
+to the first mode 0 run.
 
-### Check half SwiGLU in the persistent token projection
+### Check the short and persistent SwiGLU projections
 
 ```bash
 flock /tmp/cf-lock bash dev/probes/diff_chain.sh check-up
 ```
 
-This checks all 36 padded row counts in the 14-, 21- and 34-tile
-windows on 114 SMs. It packs one matrix into both gate layouts,
-compares each result to the previous transposed or persistent
-implementation, and checks 16 extra rows after the output.
+This checks all 36 padded half row counts and all 114 five-sample
+FP8 lengths in the 14-, 21- and 34-tile windows on 114 SMs. It
+also checks the 25 five-sample FP8 lengths at 244–268 tokens.
+The short FP8 kernel packs the first 64 and last 32 channels
+separately for direct global stores. Each candidate uses the
+same raw weights as its reference, and the check covers 16
+guard rows beyond the output.
 The projection uses independent random inputs and weights. For
 graph dependencies also compare a warm forward in each precision.
 See the [PTX and CUDA checks](../astra/HOPPER.md#read-the-ptx-isa-alongside-the-cuda-programming-guide).

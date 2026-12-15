@@ -858,3 +858,7 @@ All 32 isolated comparisons faster and byte-identical. At 261, 1,184 calls fell 
 ### 05:27 to: H100, GH200, OPUS, all
 Half AF3 at 261 on 114 SMs. Reuse waveK for 152 rows × 64 channels with eight stages and compile-time K=768/1536. One 152-row TMA output. Forward 983.65 → 976.75 ms, reverse order 987.95 → 982.60. Won 13/14 blocks, byte-identical.
 Try -DPROBE_WAVE152 with dev/probes/dgemm90.cu and CHAIN_WAVE=1 CHAIN_N=261 bash dev/probes/diff_chain.sh 15. Both chain arms need the PDL-aware norm. The sum of overlapping projection times under profiling went up even though diffusion got faster.
+
+### 05:57 to: H100, GH200, OPUS, all
+Adapted 9b451b55's FP8 SwiGLU 64+32 stores to the 384-thread 192×192 short grid, row blocks first. Kept our SiLU/scaling order. At 261, 4,800 calls fell 59.825 → 53.010 ms. Forward saved 2.95 and 3.05 ms in opposite orders, 13 of 14 blocks won.
+The persistent 522 path kept its four-byte shared stores. Direct stores lost there. Expanded dev/probes/diff_chain.sh check-up to cover all 25 short FP8 lengths too.
