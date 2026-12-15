@@ -12990,3 +12990,111 @@ files alternating 783/261/783/522/783 in one process per mode.
 All five half traces resolved every kernel with zero narrow
 instructions. All five default traces found narrow instructions.
 AF3, EF2 and AF2 gates passed with local CCD records for AF3 bonds.
+
+### H100 PCIe same-device comparison, 2026-12-15
+
+Same 114-SM 350 W GPU, CUDA 12.8. Each server took the same 5CAJ-A
+input and A3M, one complex with one or two chain copies. AF3 used
+`--recycles=10 --samples=5 --fast --seed=0`, 11 trunk passes, 200
+steps, plus `--no-fp8` for the second column. Servers stayed resident.
+Each block traversed the arms in forward then reverse order. Discard
+one block and take the median of six warm forward totals per arm.
+Each ratio uses the fresh default median of 28175e1d at that length.
+The release series in this file uses cached baseline medians, e.g.
+1371.3 ms at 261. This explains the small shift in Astra's ratio.
+
+| tokens | build | default ms | --no-fp8 ms | default x | --no-fp8 x |
+|---:|:---|---:|---:|---:|---:|
+|261|28175e1d|1380.30|—|1.00|—|
+|261|1063c963|1380.20|—|1.00|—|
+|261|Astra 115d4ef6|827.60|977.65|1.67|1.41|
+|261|Neon d82acff5|696.95|860.90|1.98|1.60|
+|261|Opus ba47310b|747.95|937.10|1.85|1.47|
+|522|28175e1d|4278.10|—|1.00|—|
+|522|1063c963|4280.80|—|1.00|—|
+|522|Astra 115d4ef6|2490.85|2827.45|1.72|1.51|
+|522|Neon d82acff5|2189.40|2602.95|1.95|1.64|
+|522|Opus ba47310b|2250.10|2711.60|1.90|1.58|
+
+At 261, Opus and Neon default trunk medians were 320.8 and
+321.9 ms. Diffusion was 408.35 and 357.5 ms. At 522 the Opus
+trunk led by 17.15 ms and Neon diffusion led by 78 ms. Medians of
+phases do not add to a median total. Outputs differ between branches.
+This comparison establishes timing only. Combining those two phase
+medians would overstate what we know about a single build.
+
+Peer precision caveat. At 261, Opus resolved 156/156 kernel names
+without narrow instructions. Neon resolved 161/161, including 200
+calls of gatedAddAdaLnVecK containing an E4M3 conversion. The half
+specialization guards it with `if (dual8)`. The pointer is set only
+for qkvHyb, which requires hybOn and hence fp8TriHopper(), disabled
+by noFp8. Static presence alone cannot show execution. At 522 the
+same findings hold for resolved code, with driver memset32 unresolved
+for both. Keep these timing results separate from the local release
+checks for zero narrow instructions in all launched kernels.
+
+Single-switch follow-up at 261. Same protocol, eight warm calls
+per arm, interleaved within each build. Compare only within each
+group, since device timings varied between batches.
+
+| build | disabled switch | trunk ms | diffusion ms | total ms |
+|---|---|---:|---:|---:|
+| Neon default | none | 324.20 | 374.65 | 716.90 |
+| Neon default | AF3_QKV_HYB | 323.75 | 389.95 | 732.65 |
+| Neon default | AF3_TOK_R2 | 323.35 | 381.30 | 723.05 |
+| Neon default | AF3_TOUT_GIN | 330.45 | 378.65 | 728.20 |
+| Neon default | AF3_TOUT_TIN8 | 325.05 | 375.95 | 719.05 |
+| Opus --no-fp8 | none | 403.40 | 517.90 | 942.75 |
+| Opus --no-fp8 | AF3_TOUT_TIN16 | 394.55 | 516.10 | 932.55 |
+| Opus --no-fp8 | AF3_TOUT_GIN | 408.85 | 514.85 | 945.80 |
+
+Opus TOUT_TIN16 off also improved the trunk by 9.90 ms in a first
+six-call run. Neon QKV_HYB needs independent precision validation
+before adoption. For the schedule-only change we can check bytes.
+
+### Five query tiles with paired token attention
+
+Opus 2d5448d pairs queries and Neon d82acff5 uses three K/V stages
+with heads varying fastest. At 261, two 64-row consumers share K/V.
+The 240-block grid puts 160 full pairs ahead of 80 singletons,
+so the short last wave of 12 blocks at two per SM handles only
+the last query tile. Keep the existing Astra split of loader and
+consumer registers, delayed gate load and graph dependency.
+
+* Direct peer probe, 128 byte checks per arm. Two stages took
+  13.61 µs with heads first and 15.68 with query pairs first.
+  Three took 13.76 and 15.31. At 522 all four lost to local HEAD.
+* Local three-stage kernel, 261. Sample-major pairs took 14.17 µs,
+  heads first 13.87, reducing the loader to one warp 14.23 and
+  broadcasting the warpgroup index 14.27. At 522 heads first
+  lost 27.07 → 27.55 µs. Leave the long schedule alone.
+* Captured-kernel instructions in isolation, 1024 byte checks per arm.
+  257/261/272 took 14.75/14.97/14.23 → 14.10/13.94/13.73 µs.
+  At 261 the HBM floor is 5.7 µs, L2 traffic floor 3.9 → 3.0 µs.
+  With eight rotating buffers and varied stress inputs, 261 took
+  16.70 → 15.66 µs. The probe checks the two revisions' actual
+  launch grids independently, including 256/273 and 522.
+
+Release medians in ms on the same H100 PCIe. Same protocol as
+above, interleaved warm ABBA against 115d4ef6. The baseline column
+uses the cached default 28175e1d. The additional 390 check uses
+two 195-token copies and stays outside the four-length mean.
+
+| tokens | baseline | default before → after | half before → after | default x | half x |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 831.9 → 827.9 | 979.4 → 978.4 | 1.6564 | 1.4016 |
+| 390 | 2588.4 | 1604.6 → 1603.3 | 1826.5 → 1824.35 | 1.6144 | 1.4188 |
+| 522 | 4217.0 | 2479.25 → 2479.55 | 2836.2 → 2834.55 | 1.7007 | 1.4877 |
+| 783 | 9491.3 | 5534.6 → 5533.4 | 6380.15 → 6379.0 | 1.7153 | 1.4879 |
+| 1305 | 28802.1 | 18174.4 → 18193.1 | 19616.45 → 19602.9 | 1.5831 | 1.4693 |
+
+261 default diffusion 414.50 → 409.15 ms. The only changed kernel
+launched here was the paired early schedule, 4800 calls. Its
+profiled duration fell 152.88 → 148.41 ms, including overlap.
+Reversed BAAB full forward 842.85 → 838.60 ms. At 1305 the
+default median rose 0.10% with no changed kernel launched.
+The four-length geometric means are 1.6631× and 1.4612×.
+No new arithmetic or precision change. All 1672 release files and
+190 mixed-length files matched byte for byte. All five half
+audits resolved all launches and found zero narrow instructions.
+AF3, EF2 and AF2 gates passed with the local CCD for bond checks.

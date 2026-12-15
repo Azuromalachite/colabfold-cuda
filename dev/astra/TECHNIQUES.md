@@ -232,10 +232,20 @@ The runner removes its temporary outputs on exit.
   recomputed whenever its inputs change.
 * **Incremental speedup** is A's median divided by B's median in
   the same mode. Positive ms saved means B was faster. Use the
-  block deltas to check consistency. For a headline comparison
-  here, divide the default median of `28175e1d` by each candidate
-  median at the same length, then take the geometric mean of the
-  length ratios. State the lengths. The runner prints cross-mode
+  block deltas to check consistency. For AF3 speedup commits,
+  lead with the 261-token result, then put the geometric mean for
+  261, 522, 783 and 1305 in parentheses. Divide the default median
+  of `28175e1d` by each candidate median at the same length and take
+  the geometric mean of the four unrounded ratios in each mode.
+  Use this format for the measurements at `115d4ef6`
+
+  `1.65x AF3 8-bit, 1.40x AF3 16-bit at 261 (1.66x, 1.46x geomean): give the thirteenth attention tile its own slot`
+
+  Include the GPU, baseline revision, sample count and per-length
+  warm medians in the report. When comparing agents, run their
+  binaries on the same GPU and prepared inputs. A ratio from one
+  device and baseline cannot establish a ranking on another.
+  The runner prints cross-mode
   ratios on the last line using A default as the baseline.
   Use `--timing-only` for builds
   whose bytes are expected to differ. That run supplies no accuracy

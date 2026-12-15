@@ -612,10 +612,11 @@ int main(int argc, char** argv) {
     auto& tok = tokens[index % sets];
     args[0] = &tok;
     tok.items = tokenItems;
-    if (k.layout == -2) {
+    if (k.layout == -2 || k.layout == -5) {
       const int pairs = (qt + 1) / 2;
       tok.items = 5 * pairs * 16;
-      CK(cuLaunchKernel(k.fn, 5, pairs, 16, k.threads, 1, 1, k.smem, nullptr, args, nullptr));
+      const bool headsFirst = k.layout == -5;
+      CK(cuLaunchKernel(k.fn, headsFirst ? 16 : 5, headsFirst ? 5 : pairs, headsFirst ? pairs : 16, k.threads, 1, 1, k.smem, nullptr, args, nullptr));
       return;
     }
     if (k.layout == -3 || k.layout == -4) {
@@ -710,7 +711,7 @@ int main(int argc, char** argv) {
   const bool trimmed = (grid16 || wide) && kernels.back().layout == 0;
   const bool mixed = (grid16 || name == "flash8" || wide) && kernels.back().layout >= 5;
   const bool keep = (streamed || grid16) && kernels.back().layout == 4;
-  const bool pairedToken = token && kernels.back().layout == -2;
+  const bool pairedToken = token && (kernels.back().layout == -2 || kernels.back().layout == -5);
   const int reportBlocks = pairedToken ? 80 * ((qt + 1) / 2) : blocks;
   if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, balanced ? sms : mixed ? 112 : keep ? n*heads : reportBlocks, n - (qt - 1)*64);
 #ifdef TRANS_PROBE

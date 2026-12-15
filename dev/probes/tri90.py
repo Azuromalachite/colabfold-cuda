@@ -230,10 +230,12 @@ def sources(root, target, short_grid=False, shape=None):
         body += section(hopper, '#include <cuda.h>', '// where it runs:')
         if target.startswith('flash-token'):
             tok = read('tok90')
-            r, stages, mb, pipe, last, samples_first = shape
+            r, stages, mb, pipe, last, samples_first, short_pair = shape
             # Seven or more query tiles. Select the schedule independently
             # for each revision so the reference keeps its original grid.
             paired = samples_first and 'runR<2, 3, 2, QKV>' in tok
+            heads_first = short_pair and 'constexpr bool headsFirst' in tok
+            paired |= heads_first
             if paired:
                 r, stages, mb, pipe = 2, 3, 2, True
             # Old revisions take a boolean for the 16-key specialization.
@@ -247,16 +249,16 @@ def sources(root, target, short_grid=False, shape=None):
             abi += '#define TOKEN_PROBE 1\nnamespace tk90 {\n' + struct(tok, 'Params').replace('half*', 'uint16_t*') + '}\n'
             body += '}\n'
             if os.environ.get('TOKEN_EARLY', '0') == '1':
-                if compact or mb != 4 or 'bool Early' not in tok:
-                    raise ValueError('TOKEN_EARLY needs the single-query AF3 schedule with Early support')
+                if compact or (mb != 4 and not heads_first) or 'bool Early' not in tok:
+                    raise ValueError('TOKEN_EARLY needs an AF3 schedule with Early support')
                 flags += ',true'
                 body += '#define LF_AF3_DIFF_PDL\n'
                 body += section(read('diffpdl'), 'namespace diffpdl {', 'enum Stage') + '}\n'
             body += section(tok, 'namespace tk90 {', 'template <int R, int NST, int MB, bool QKV = false>\nvoid runR')
             body += f'using Layout = Lay<{r},{stages},{str(compact).lower()},{str(mb >= 3 or paired).lower()}>;\n'
             body += f'template __global__ void tok90K<{r},{stages},{mb},{flags}>(const __grid_constant__ Params);\n'
-            if paired or (mb >= 3 and 'const dim3 grid = !SINGLE' in tok):
-                mb = -mb
+            if paired or (mb >= 3 and '!SINGLE ? dim3(' in tok):
+                mb = -5 if heads_first else -mb
             body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, Layout::BYTES, sizeof(Params), {mb}}};\n}}\n'
             return body, abi
         body += f'using Layout = RBLay<{layout}>;\n'
@@ -409,7 +411,8 @@ def main():
             last = (n - 1) % 64 + 1
             compact = '-qkv' in args.kernel
             width = 64 if compact and last > 16 else ((last + 15) // 16) * 16
-            shape = r, stages, mb, not compact and r == 2 and n <= 800, width, n >= 385
+            short_pair = args.kernel == 'flash-token8' and 257 <= n <= 272
+            shape = r, stages, mb, not compact and r == 2 and n <= 800, width, n >= 385, short_pair
             variants.setdefault(shape, []).append(n)
         for shape, lengths in variants.items():
             compare(parser, args, lengths, shape)

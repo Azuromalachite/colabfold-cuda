@@ -74,8 +74,9 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
   const int tiles = (n + BK - 1) / BK, Wd = p.heads * D;
   // A pair with no second query tile needs just four empty-barrier
   // arrivals. Its second consumer exits after shared initialization.
-  static_assert(!paired || (SAMPLES_FIRST && PIPE));
-  const int group = SAMPLES_FIRST ? blockIdx.y : blockIdx.x;
+  static_assert(!paired || PIPE);
+  constexpr bool headsFirst = paired && !SAMPLES_FIRST;
+  const int group = headsFirst ? blockIdx.z : SAMPLES_FIRST ? blockIdx.y : blockIdx.x;
   const int live = paired && (group * 2 + 1) * BQ >= n ? 1 : R;
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * live); }
@@ -90,8 +91,8 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
   auto locate = [&](int item, int& qg0, int& h, int& row) {
     if constexpr (SINGLE) {
       qg0 = group * R;
-      h = SAMPLES_FIRST ? blockIdx.z : blockIdx.y;
-      row = SAMPLES_FIRST ? blockIdx.x : blockIdx.z;
+      h = headsFirst ? blockIdx.x : SAMPLES_FIRST ? blockIdx.z : blockIdx.y;
+      row = headsFirst ? blockIdx.y : SAMPLES_FIRST ? blockIdx.x : blockIdx.z;
     } else if constexpr (SAMPLES_FIRST) {
       const int group = item / 5;
       qg0 = (group % QGN) * R;
@@ -521,11 +522,13 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   auto launch = [&](auto e8Tag, auto pipeTag) {
     constexpr bool E8 = decltype(e8Tag)::value, PIPE = decltype(pipeTag)::value;
     auto dispatch = [&](auto tail, auto samplesFirst) {
-      const dim3 grid = !SINGLE ? dim3(std::min(p.items, sms * MB)) :
+      constexpr bool headsFirst = paired && !decltype(samplesFirst)::value;
+      const dim3 grid = headsFirst ? dim3(heads, rows, (QT + 1) / 2) :
+          !SINGLE ? dim3(std::min(p.items, sms * MB)) :
           (decltype(samplesFirst)::value ? dim3(rows, (QT + R - 1) / R, heads) : dim3(QT, heads, rows));
       auto kernel = tok90K<R, NST, MB, E8, QKV, PIPE, decltype(tail)::value, decltype(samplesFirst)::value>;
 #ifdef LF_AF3_DIFF_PDL
-      if constexpr (R == 1 && MB == 4 && !QKV) {
+      if constexpr ((R == 1 && MB == 4 && !QKV) || headsFirst) {
         if (diffpdl::specialized) {
           auto early = tok90K<R, NST, MB, E8, QKV, PIPE, decltype(tail)::value, decltype(samplesFirst)::value, true>;
           static LF_TLS bool configured = false;
@@ -540,6 +543,8 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
     };
     auto go = [&](auto tail) {
       if constexpr (paired) {
+        if constexpr (E8 && !QKV && decltype(tail)::value == 16)
+          if (QT == 5) return dispatch(tail, std::false_type{});
         dispatch(tail, std::true_type{});
       } else {
         if constexpr (R == 2) {
@@ -581,6 +586,12 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
   // independent blocks per SM each share three K/V stages across
   // two queries. Adjacent samples fetch the same bias from L2.
   if (sms == 114 && rows == 5 && heads == 16) {
+    // Opus paired queries with Neon's three-stage pipeline. Put the
+    // short fifth tile last across all heads, after the two full pairs.
+    if constexpr (!QKV) {
+      if (TOK90_E8 > 0.f && n >= 257 && n <= 272)
+        return runR<2, 3, 2, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+    }
     if (n >= 193 && n <= 384) return runR<1, 2, 4, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     if (n >= 385) return runR<2, 3, 2, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   }

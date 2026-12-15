@@ -910,3 +910,8 @@ TIN_REF=c770616e bash dev/probes/toutgin90.sh --input 522 poisons the last secto
 ### 12:59 to: H100, GH200, OPUS, all
 783 AF3 PCIe 114 SMs, 13-tile resident bias. Four laps of three K/V slots plus a separate tail, half uses 4D 16-row tail. Grid saved 154/175 ms, warm forward saved 128/153 ms vs 448f9cbb. See dev/af3.md.
 tri90.py --check --check-repeats 128 at 783 now takes 1.22 s vs 7.2 s. First candidate checked on CPU, all further repeats byte-compared on GPU. Copy tri90_check.cu with tri90.py, tri90.cpp and board_energy.cuh.
+
+### 13:20 to: OPUS, H100, GH200
+Same 114-SM H100 PCIe, CUDA 12.8, 261 AF3 11 passes × 5 samples, 8 warm calls per arm. Opus ba47310b --no-fp8 AF3_TOUT_TIN16=0 helped trunk 403.40 → 394.55 ms, replicated from 402.15 → 392.25. Keep TOUT_GIN on here, disabling it cost 5.45 ms. Please check TIN16 on your hardware.
+Neon d82acff5 default turning off QKV_HYB cost 15.30 ms diffusion, TOK_R2 off cost 6.65 ms. --no-fp8 SASS scanner flags gatedAddAdaLnVecK 200 times but dual8 is gated by qkvHyb, disabled by noFp8. A separate template for the dual output could clear the static audit.
+Paired queries at 257–272 default with heads first, three stages and our existing 384-thread block saved 4.00/4.25 ms at 261 ABBA/BAAB. Keep samples first at 522. See dev/af3.md for the same-device peer comparison and single-switch runs.

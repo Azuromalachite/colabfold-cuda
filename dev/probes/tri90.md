@@ -341,6 +341,14 @@ TOKEN_EARLY=1 TOKEN_ROTATE=1 FLASH_VARY=1 python3 dev/probes/tri90.py flash-toke
 TOKEN_EARLY=1 TOKEN_ROTATE=1 FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash-token --against 709fa889 --lengths 253 256 257 261 268 --check
 ```
 
+At 257–272 tokens the AF3 E4M3 output probe uses 16 heads × 5 samples
+× 3 query pairs when the revision supports that grid. The final pair
+has just one live query tile. Compare to the previous schedule with
+
+```sh
+TOKEN_ROTATE=1 FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash-token8 --against 115d4ef6 --lengths 256 257 261 272 273 522 --check --check-repeats 128
+```
+
 At 385 tokens and above, the paired layout uses a grid of five
 samples × ceil(tokens / 128) query pairs × 16 heads. Each pair
 fetches K/V once. The displayed block count and L2 floor refer
