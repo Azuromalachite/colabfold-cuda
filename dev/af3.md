@@ -11724,3 +11724,33 @@ and 1.44446×. All 1,672 candidate PDB, JSON and CSV comparisons
 matched the saved controls bytewise. All 285,373 half launches
 resolved with zero narrow instructions. AF3, EF2 and AF2 gates
 passed with local CCD records for the AF3 bond check.
+
+### H100 PCIe, grouping query and row transfers after 04b3289e
+
+Keep the four separate query transfers. Probe flash8 and flash16
+at 261, 390 and 522 with varied Q/K/V, half query bias, ordinary
+and rising bias and a 200 ms soak. Use the short grid on the two
+smaller flash8 cases. All 180 comparisons below matched bytewise.
+
+Load Q two rows at a time with a 32 × 64 × 2 box. At 522 this
+took 351.96 µs default and 411.90 µs half (1.000× and 0.997×).
+Move the next Q behind K/V tile two, the penultimate tile, or
+tile zero. Half gave 0.998×, 0.996× and 0.928×. Moving the first
+Q ahead of bias gave 0.995×. A single 32 × 128 × 2 box with
+remapped consumer groups gave 0.998× and 0.996×. A rank-four
+32 × 64 × 2 × 2 box kept the consumer order and took 354.00 µs
+and 406.33 µs, 3.28× and 2.83× the respective HBM bounds.
+Delaying that request yielded at most 1.003× on ordinary 522.
+
+Revisit row grouping with production L2 promotion. A single
+four-row half K/V request on the odd query plus two-row requests
+elsewhere took 403.14 µs at 522 (0.996×). In FP8, grouping
+adjacent K panels and adjacent V panels required separate address
+calculations. At 522 the compiled kernel had 261 IMAD instructions
+versus 194 in the four-axis Q trial. V first, all K first and
+delaying Q gave 0.959×, 0.957× and 0.954×. Broadcasting the K
+address and relative V offset reduced IMAD to 215 and took
+351.11 µs against 343.20 µs (3.26× the 107.8 µs HBM bound).
+Broadcasting both absolute addresses, precomputing the K offset
+and deriving V from group parity gave 0.944×, 0.976× and 0.938×.
+Keep the existing per-row K/V transfers in both modes.
