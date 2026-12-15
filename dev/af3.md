@@ -4491,3 +4491,27 @@ shapes (dev/probes/a100-pair-attention-sdpa-reference.py), us a call / TFLOP/s:
 | 783 | 2,100 / 117 | 2,890 / 85 | 7,149 / 34 | 17,507 / 14 |
 1.4x ahead of FlashAttention-2 while also adding the bias; 8 and 16 heads scale the same. At head dimension 32 no public form
 approaches the tensor pipe, so the 20-40% of peak this reaches is not a gap a redesign is known to close.
+
+### Two kernel redesigns sized and prototyped (A100, 2026-12-15): the pair attention row-resident, the contraction on 96-tiles - neither kept
+
+**The pair attention with a row's K and V resident** (dev/probes/a100-pair-attention-row-resident.cu). The premise, from the
+1,024-token ablation above (loads and barriers 2.94 of 4.50 ms): flashGrid2R re-streams a row's K and V (and the bias) from
+L2 for every 64-query tile. The prototype: a block per (grid row, head) loads the row's K and V into shared memory once; each
+warp walks its own 32-query groups and reads the bias from L2 straight into its score registers - keys permuted within a 32-key
+tile ((n >> 1) * 8 + tile8 * 2 + (n & 1)) so a thread's 8 bias halves are one 16-byte load, and K/V fragments by ldmatrix at the
+permuted rows. No barrier in the main loop. Correct first time (relRMS from an f64 reference 1.85e-3, flashGrid2R's 1.84e-3),
+but us a call against flashGrid2R: 261 tokens 4 heads 257 against 145, 8 heads 430 / 274, 384: 481 / 296, 522: 1,551 / 702.
+Long-scoreboard stalls on the bias (one tile of prefetch does not cover L2), and with no bias load at all still 193 against
+145 - 1,044 long blocks over 432 slots (2.4 waves) and 9 query groups on 3-4 warps. And the premise does not hold at these
+lengths: flashGrid2R with every K/V refill after its first two tiles skipped (timing only) is 145 -> 138 us at 261 and 702 ->
+664 at 522; with the bias refills skipped too, 137 / 656 - so a resident design is bounded at 5-7% of the kernel. Not pursued.
+
+**The triangle contraction on 96x96 tiles** (dev/probes/a100-triangle-contraction-96tile.cu). cuBLAS's best (128x128) pads
+np 264 to 384 in both output dimensions - 1.78x the output tile area. CUTLASS 2.x refuses 96-wide tiles where that dimension
+is contiguous (its pitch-linear thread maps want a power of two). A hand mma.sync batched GEMM (bf16, f32 accumulators, both
+layouts, cp.async stages, relRMS 1.5e-5 against cuBLAS), us at np 264, 256 planes outgoing / incoming: cuBLASLt 122 / 117;
+96x96 4 warps 3 stages 140 / 125 (4 stages 156 / 134; 2 warps of 48x96 152-201); the same kernel at 128x128 183 / 185 - the
+hand core is ~2/3 of cuBLAS's per-instruction rate, and the 96 tile's padding saving does not cover it. The bound that
+decides it: cuBLAS on the exact 256 x 256 core (no padding at all) is 97 / 98 us (53 at 128 planes) - the call moves ~105 MB,
+~1.1 TB/s, so it sits near the memory floor (~76 us) and the padded arithmetic is not what costs time; edge strips beside the
+core would re-read both operands (~50 us). Ceiling for any form ~40 us a call (~1.5% of a fold). Not kept.
