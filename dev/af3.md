@@ -4384,3 +4384,8 @@ Protenix-v2's bf16 triangle contraction (np 264, batch 256): every cuBLASLt cand
 20 (128x128) at 117 us, which triContractBf16's window already takes (121-126 us in the fold). Nothing to gain.
 And its pair attention's bf16 output projection (256 x 68,121 x 256, 86 us x 1,149 in the fold): cublasGemmEx's default
 is cuBLASLt's first heuristic (tile 20) and the fastest of eight, 66.7 us standalone. Nothing to gain.
+The pair is already bf16 there (t.p16: transitionI8K<bf16>, triInI8K<bf16, bf16>). The MSA's rows are f32 for every
+family; a bf16 MSA (AF2's MSA16) is bounded from the same profile: the kernels that move f32 MSA rows - the transition
+66.8 ms (fused, ~148 TFLOP/s), layerNormDual 26.8, the residual projection 22.9, msaEmbed 4.0 - are ~120 ms, so halving
+the bytes is at most ~60 ms of 2,738 (2.2%, realistically 30-40 ms), for a numerics change in every family's MSA stack
+(AF3's whole MSA module is 42 ms). Not built.
