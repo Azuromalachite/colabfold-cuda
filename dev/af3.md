@@ -13234,3 +13234,41 @@ also across builds except for default 261/522. The five half runs
 resolved all 162/163/167/169/178 kernel names and contained zero
 narrow instructions. Default traces at 261 and 522 included 4600
 hybrid launches each. The first block keeps the half projection.
+
+### H100 PCIe, overlap packed exponentials with value products at 522
+
+Adapt Opus 8ddb0da9 to Astra's mixed nine-tile grid, with 112
+blocks and a 16-key final tile. Only full query groups change.
+Use the flash8 and flash16 probes against ebdaf4d6, FLASH_VARY=1,
+length 522. The flash8-gated instantiation selects a different
+kernel. Its timing does not represent the live 522 path.
+
+1. With the whole probability tile materialized before the value
+   product, replacing 1/8, 1/4 or 1/2 of the packed exponentials
+   by the polynomial delivered 1.021/0.994/0.913x in default and
+   1.001/0.951/0.887x in half. The largest fraction made both worse.
+2. Instead feed four packed pairs at a time to the joined value and
+   sum MMA, using a register fence before each product. With hardware
+   exponentials alone the ratios were 0.995/0.997x. Replacing the
+   fourth pair in alternating products yielded 1.053/1.030x. Both
+   kernels used 96 registers and zero spills. Replacing the fourth
+   pair in every product yielded 1.065/1.016x.
+3. Put the polynomial first, or omit it in the final key tile.
+   First in every product gave 1.063/1.020x. Omitting the last
+   tile with the fourth pair gave 1.061/1.007x. After 350 ms soak,
+   the alternating fourth pair measured 357.21 to 338.97 us default
+   and 324.74 to 317.89 us half. HBM estimates are 107.8 and
+   143.6 us. With rising bias the ratios fell to 1.024/1.032x.
+
+All three shortlisted variants change synthetic output bytes in
+both modes with both bias patterns. These are isolated timings.
+The approximation needs independent model checks in each mode.
+
+See dev/probes/exp2_pair.cu for the coefficient sweep. Of 50,178
+half encodings at or below 8, including masked negative infinity,
+the original polynomial differed from double exp2 rounded to half
+2,940 times, at most two steps. The fitted coefficients 0.0546875,
+0.241943359375 and 0.693359375 gave 1,077 differences, at most one
+step. Both differ by at most one step from Hopper's packed ex2.
+The fit differs from hardware more often (19,282 vs 17,265).
+Neither scalar error count establishes model accuracy.
