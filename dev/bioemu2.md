@@ -231,3 +231,12 @@ With an alignment (`FAST && S > 4`) the normed rows and a, b are f16 - a and b p
 layouts (no opmPackK) - and the contraction over the S rows (8,352 x ~4,000 x 4,092 a chunk, 571 GFLOP a layer) runs on the
 f16 tensor cores with f32 accumulation, where TF32 ran it at 131 of 156 TFLOP/s. Resident server, third job: trunk 789 ->
 746 ms (1.06x). Structures 0.066 A (CA, first sample); seed-spread PASS (12 seeds, p 0.443); gate ok; sm_75/89 build.
+
+### The f16 trunk modules against issue #19's paired test (A100, 2026-12-15)
+
+The ensemble test that turned FP8 off - 5CAJ, equilibrium, 200 steps, seed 0, each sample against its --exact twin (Kabsch
+CA RMSD) - for the build before today's trunk changes and c89dcf75 (pair-weighted averaging in f16, padded; outer product
+mean's contraction in f16), 48 samples each: median 0.017 / 0.016 A, mean 0.030 / 0.033, p90 0.036 / 0.061, max 0.364 /
+0.344; > 0.1 A: 2 / 4 of 48. Tip not farther: Mann-Whitney one-sided p 0.268, paired Wilcoxon 0.315. The 16-bit path's
+class (0.013-0.014 median in the table above), not FP8's (0.268 median, 0.761 p90). At 16 samples p90 swung 0.032 -> 0.076
+between two builds that differ only in summation order - read this test at 48 samples or more.
