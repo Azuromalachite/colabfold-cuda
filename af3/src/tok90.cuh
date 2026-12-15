@@ -528,7 +528,8 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
           (decltype(samplesFirst)::value ? dim3(rows, (QT + R - 1) / R, heads) : dim3(QT, heads, rows));
       auto kernel = tok90K<R, NST, MB, E8, QKV, PIPE, decltype(tail)::value, decltype(samplesFirst)::value>;
 #ifdef LF_AF3_DIFF_PDL
-      if constexpr ((R == 1 && MB == 4 && !QKV) || headsFirst) {
+      constexpr bool shortPair = paired && E8 && !QKV && decltype(tail)::value == 16;
+      if constexpr ((R == 1 && MB == 4 && !QKV) || shortPair) {
         if (diffpdl::specialized) {
           auto early = tok90K<R, NST, MB, E8, QKV, PIPE, decltype(tail)::value, decltype(samplesFirst)::value, true>;
           static LF_TLS bool configured = false;

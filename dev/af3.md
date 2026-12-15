@@ -13098,3 +13098,139 @@ No new arithmetic or precision change. All 1672 release files and
 190 mixed-length files matched byte for byte. All five half
 audits resolved all launches and found zero narrow instructions.
 AF3, EF2 and AF2 gates passed with the local CCD for bond checks.
+
+### One grid for two projection precisions, H100 PCIe
+
+Neon d82acff5 made V and gate cheaper without reducing precision on
+Q or K. The useful tensor lower bound for 1312 × 3072 × 768 here
+moves from 8.33 µs at half to 6.25 µs for equal half and E4M3 work.
+The combined grid uses 64 blocks of 168 × 192 for Q/K and 48 of
+224 × 192 for V/gate. Those 112 blocks fit one 114-SM wave.
+2624 rows use 112 blocks of each kind with 192 × 192 tiles.
+
+1. With 24 rotating weight sets at 261 tokens the half projection
+   took 15.33/15.92 µs. Hybrid alone took 14.66/14.86, but adding
+   a separate row quantization took 19.47/17.66. At 522 the same
+   three pairs were 29.01/31.62, 28.65/30.33 and 34.26/32.97.
+   The reference needs the 32-column permutation from kMajor<true>.
+   After mapping the same weights into the two layouts, the Q/K
+   output matched exactly. Synthetic V/gate relative RMS was 0.037.
+2. Write both half and E4M3 during the existing residual and
+   adaptive normalization. Scale V/gate weights per output channel
+   and activations per row, each maximum mapped to 416. The first
+   block lacks the residual update and stays on the original path.
+   Keep the FP8 stores in a separate template instantiation.
+   At 261, normalization plus projection with 1305 live rows took
+   18.67/19.20 µs half, 21.67/21.08 with a separate conversion
+   and 17.90/17.68 with the fused conversion.
+3. Equal 192-row tiles took 19.98/19.51 µs. Reducing the asymmetric
+   pipeline depths from 5/4 to 4/3 took 18.52/18.53. At 522, the
+   isolated gains varied with clock speed. Keep 5/4 on the short
+   grid and judge the large grid on the full forward.
+4. Overlap the first immutable weight panel with the preceding
+   normalization in the half projection. At 261 with hybrid enabled,
+   preloading 1, 2 and 4 panels saved 14.45, 14.45 and 15.60 ms
+   of default diffusion against 060443d6. The half improvements were
+   3.65, 2.70 and −0.90 ms. One panel helped every half timing block.
+   At 522, extending dependency waits to the hybrid normalization
+   and paired token attention gave 832.10 → 813.15 ms and
+   833.60 → 812.75 ms default diffusion in opposing orders.
+
+At 261, switching off only the hybrid path in the first experimental
+binary moved default total 807.30 → 817.70 ms. At 522 it moved
+2455.25 → 2469.00 ms. No block, diffusion step or sample is omitted.
+The approximation is limited to five-sample AF3 on the tested H100
+schedules. The first build passed 12-seed spread at 261 and 522
+against main 704870d2, with no E4M3 saturation in the new operands.
+
+### Start the short fused grid with packed edges
+
+Opus and Neon both fuse the incoming triangle output with the
+first grid projection. Enable our existing fusion for four complete
+64-column tiles and 1–16 live columns on the 114-SM card. Each edge
+tile covers four rows. Reversing the persistent work order puts
+these extra TMA requests early and leaves full tiles at the end.
+The pair, product and prefetched weights must agree on tile order.
+
+At 261 the forward-order fusion saved 6.75 and 5.30 ms of default
+trunk time in two orders. A separate direct comparison with that
+fusion measured 393.90 → 390.60 ms default and 440.30 → 438.25
+half with edges first. The default trunk improved in all five blocks.
+The two schedules matched all 19 files on every call in both modes.
+Turning off look-ahead gave a smaller gain against the release
+(1.00754×/1.00353×) than leading with the edges (1.01163×/1.01011×).
+Leave the long grid order unchanged.
+
+The final template handles 257–272 only on that grid. With
+`TOUT_REF=060443d6 PROBE_REPEAT=64 bash dev/probes/toutgin90.sh {257..272}`,
+all 32 length and precision combinations reproduced pair, QKV and
+bias on every replay. The short and long schedules can alternate
+in the same server.
+
+### Compact token attention tail experiment
+
+Tried Opus 8ddb0da9's 16-key extra slot on the local three-stage
+paired-query schedule. Two 2048-byte bias tiles and two 1536-byte
+K/V tiles take 7168 bytes. The tail has its own arrival barrier.
+The 32-byte bias swizzle needs the row index shifted right by two
+before XOR. Preserve gate issuance and keep the three regular slots.
+
+At 261 and 522 with eight rotating buffers, varied inputs, stress
+bias and early dependencies, all four versions passed 128 byte
+checks per arm. Times are reference → candidate in µs.
+
+| issue tail | 261 | 522 |
+|---|---:|---:|
+| before full tiles | 15.57 → 15.84 | 31.50 → 31.90 |
+| after first | 15.70 → 15.85 | 31.37 → 31.44 |
+| after third | 15.74 → 15.72 | 31.45 → 31.42 |
+| after last | 15.73 → 15.72 | 31.77 → 31.60 |
+
+HBM lower bounds are 5.7 and 13.7 µs. The extra slot saves on-chip
+padding traffic, with little effect on live input bytes. No consistent
+benefit here. Retain the existing ring. Opus's two-stage case has
+different shared memory and occupancy limits.
+
+### Combined release checks against 060443d6
+
+Default AF3 uses the hybrid projection, a new weight preload in
+the first half projection, overlap with token attention and the
+edge-first grid. Half uses the preload throughout and keeps half
+operands. Full forward medians at 261 in reverse order were
+839.10 → 820.10 ms default and 980.80 → 968.20 ms half.
+At 522 they were 2484.35 → 2462.60 and 2842.90 → 2840.75 ms.
+Alternating 261, 783, 522, 261, 522, 783 in one server reproduced
+the corresponding standalone outputs in both modes, 228 files.
+
+Final seed spread against main 704870d2 used anchor 42, seeds
+1–12, five samples each. The 261 median was 0.260 Å against a
+reference p90 of 0.515 Å, one-sided p = 0.566. At 522 the two-chain
+arrangement varied widely, 22.242 Å median against 24.851 Å p90,
+p = 0.520. Chain-only median was 0.679 Å against reference 0.663 Å
+and p90 1.123 Å, p = 0.295. Mean pLDDT changes were −0.01 and
++0.00. With LF_E8_SAT=1, zero of 55,323,648,000 and 110,647,296,000
+new row bytes and zero of 27,131,904 new weight bytes at each
+length reached the ceiling. This counter covers the new operands.
+AF3, EF2 and AF2 gates passed with the local CCD for bond checks.
+
+H100 PCIe, 114 SMs, 350 W. Warm forward medians in ms on one
+complex, 11 passes, five samples, 200 steps and 1024 MSA rows.
+One warmup ABBA then five blocks at 261, four at 522 and two
+elsewhere. Ratios divide cached 28175e1d default by the new median.
+
+| tokens | baseline | default before → after | half before → after | default x | half x |
+|---|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 842.80 → 821.55 | 984.30 → 970.25 | 1.6692 | 1.4133 |
+| 390 | 2588.4 | 1606.20 → 1608.65 | 1814.80 → 1818.05 | 1.6091 | 1.4237 |
+| 522 | 4217.0 | 2478.30 → 2459.60 | 2834.95 → 2834.35 | 1.7145 | 1.4878 |
+| 783 | 9491.3 | 5538.35 → 5535.65 | 6382.40 → 6378.05 | 1.7146 | 1.4881 |
+| 1305 | 28802.1 | 18175.75 → 18193.90 | 19555.70 → 19556.45 | 1.5831 | 1.4728 |
+
+Geometric means at 261, 522, 783 and 1305 were 1.66945× default
+and 1.46519× half. At the extra 390 check both medians rose under
+0.2%. At 1305 default rose 0.10% and half was flat. Neither uses
+hybrid QKV. All 3040 files were hash checked for repeatability,
+also across builds except for default 261/522. The five half runs
+resolved all 162/163/167/169/178 kernel names and contained zero
+narrow instructions. Default traces at 261 and 522 included 4600
+hybrid launches each. The first block keeps the half projection.

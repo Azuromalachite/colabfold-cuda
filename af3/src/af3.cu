@@ -224,6 +224,7 @@ static int foldMain(int argc, char** argv) {
   const int esmSeg = (int)M.segs.size();
   if (!esmBundle.empty()) M.loadBundle(esmBundle, "e", nullptr, "", "esm2/blocks/");   // (af3-any-model's lm/esm2.bin.zst)
   const bool haveWeights = !bundleDir.empty();
+  AF3_HYBRID_QKV = family == "af3" && !(getenv("AF3_QKV_HYB") && !atoi(getenv("AF3_QKV_HYB")));
   bool seedGiven = false;
   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;
   // (...and on Hopper, whose pair kernels - flash90, gin90, gout90, tin90, tout90, trans90, lnh90 - take a bf16 pair alone)
@@ -1334,6 +1335,7 @@ static int foldMain(int argc, char** argv) {
       char ip[32] = ""; if (conf.iptm == conf.iptm) snprintf(ip, sizeof ip, "  ipTM %.4f", conf.iptm);
       printf("mean pLDDT %.2f  pTM %.4f%s  -> %s\n", conf.meanPlddt, conf.ptm, ip, out.c_str());
     }
+    ef2sat::e8SatReport();
     printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms\n",
            trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, steps, samples,
            seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3));

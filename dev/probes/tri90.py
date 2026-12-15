@@ -230,7 +230,7 @@ def sources(root, target, short_grid=False, shape=None):
         body += section(hopper, '#include <cuda.h>', '// where it runs:')
         if target.startswith('flash-token'):
             tok = read('tok90')
-            r, stages, mb, pipe, last, samples_first, short_pair = shape
+            r, stages, mb, pipe, last, samples_first, short_pair, hybrid_pair = shape
             # Seven or more query tiles. Select the schedule independently
             # for each revision so the reference keeps its original grid.
             paired = samples_first and 'runR<2, 3, 2, QKV>' in tok
@@ -249,9 +249,11 @@ def sources(root, target, short_grid=False, shape=None):
             abi += '#define TOKEN_PROBE 1\nnamespace tk90 {\n' + struct(tok, 'Params').replace('half*', 'uint16_t*') + '}\n'
             body += '}\n'
             if os.environ.get('TOKEN_EARLY', '0') == '1':
-                if compact or (mb != 4 and not heads_first) or 'bool Early' not in tok:
+                if compact or (mb != 4 and not heads_first and not (paired and hybrid_pair)) or 'bool Early' not in tok:
                     raise ValueError('TOKEN_EARLY needs an AF3 schedule with Early support')
-                flags += ',true'
+                # The earlier 513–528 path had no dependency wait.
+                if not hybrid_pair or 'constexpr bool shortPair = paired' in tok:
+                    flags += ',true'
                 body += '#define LF_AF3_DIFF_PDL\n'
                 body += section(read('diffpdl'), 'namespace diffpdl {', 'enum Stage') + '}\n'
             body += section(tok, 'namespace tk90 {', 'template <int R, int NST, int MB, bool QKV = false>\nvoid runR')
@@ -412,7 +414,8 @@ def main():
             compact = '-qkv' in args.kernel
             width = 64 if compact and last > 16 else ((last + 15) // 16) * 16
             short_pair = args.kernel == 'flash-token8' and 257 <= n <= 272
-            shape = r, stages, mb, not compact and r == 2 and n <= 800, width, n >= 385, short_pair
+            hybrid_pair = args.kernel == 'flash-token8' and 513 <= n <= 528
+            shape = r, stages, mb, not compact and r == 2 and n <= 800, width, n >= 385, short_pair, hybrid_pair
             variants.setdefault(shape, []).append(n)
         for shape, lengths in variants.items():
             compare(parser, args, lengths, shape)

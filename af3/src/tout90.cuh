@@ -444,7 +444,7 @@ __device__ __forceinline__ void chainRS(float (&acc)[64], const uint32_t (&ax)[K
 }
 #endif
 
-template <bool K8, bool Q8, bool PREFETCH>
+template <bool K8, bool Q8, bool PREFETCH, bool EdgeFirst = false>
 __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
 #if LF_GIN90
   using namespace tr90;
@@ -479,6 +479,12 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
   __syncthreads();
   const int stride = (int)gridDim.x * R, first = (int)blockIdx.x + wg * (int)gridDim.x;
   const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
+  // Issue packed edges first on five-column grids. Use the same
+  // ordering for both TMA streams and the look-ahead weight load.
+  auto tile = [&](int k) {
+    const int t = first + k * stride;
+    return EdgeFirst ? p.tiles - 1 - t : t;
+  };
   const bool issuer = wiw == 0 && lane == 0;
   const uint32_t st = su(smem) + wg * LayTG::STG;
   uint8_t* sY = smem + wg * LayTG::STG;
@@ -488,7 +494,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
                  :: "r"(dst), "l"(m), "r"(su(bar)), "r"(c0), "r"(c1), "r"(c2) : "memory");
   };
   auto issueP = [&](int k) {
-    const int t = first + k * stride;
+    const int t = tile(k);
     barExpect(fullP + wg, 16384);
     if (t >= p.bodyTiles) {
       const int i0 = (t - p.bodyTiles) * 4, j0 = p.bodyCols * 64;
@@ -504,7 +510,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     load3(st + 16384 + 8192, &p.mp, fullP + wg, 64, j0, i);
   };
   auto issueProd = [&](int k) {
-    const int t = first + k * stride;
+    const int t = tile(k);
     barExpect(fullProd + wg, 16384);
     if (t >= p.bodyTiles) {
       const int i0 = (t - p.bodyTiles) * 4, j0 = p.bodyCols * 64;
@@ -547,7 +553,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     }
   };
   for (int k = 0; k < nIter; ++k) {
-    const int t = first + k * stride;
+    const int t = tile(k);
     const bool isEdge = (t >= p.bodyTiles);
     const int i = isEdge ? ((t - p.bodyTiles) * 4) : (t / p.bodyCols);
     const int j0 = isEdge ? (p.bodyCols * 64) : ((t % p.bodyCols) * 64);
@@ -831,7 +837,7 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
     // shared buffer for Q, K and V stores.
     if (PREFETCH && k + 1 < nIter) {
       barWait(fullProd + wg, (k + 1) & 1);
-      loadFa(first + (k + 1) * stride >= p.bodyTiles);
+      loadFa(tile(k + 1) >= p.bodyTiles);
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) fenceR4(fa[ks]);
       barSync(1 + wg);
@@ -930,22 +936,25 @@ inline bool runGatedGin(FuseGin& gin, const __nv_bfloat16* prod, const float* gc
   const unsigned grid = (unsigned)std::min((p.tiles + LayTG::R - 1) / LayTG::R, sms);
   // The half epilogue keeps more data live. On H100 PCIe the
   // extra register lifetime only pays off for smaller half grids.
-  auto launch = [&](auto packed, auto ahead) {
+  auto launch = [&](auto packed, auto ahead, auto edge) {
     constexpr bool fp8 = decltype(packed)::value, look = decltype(ahead)::value;
     static LF_TLS bool ready = false;
     if (!ready) {
-      smemAttrNamed((toutGin90K<fp8, fp8, look>), (size_t)LayTG::SMEM, "tout90::toutGin90K");
+      smemAttrNamed((toutGin90K<fp8, fp8, look, decltype(edge)::value>), (size_t)LayTG::SMEM, "tout90::toutGin90K");
       ready = true;
     }
-    toutGin90K<fp8, fp8, look><<<grid, LayTG::NTHR, LayTG::SMEM, STREAM>>>(p);
+    toutGin90K<fp8, fp8, look, decltype(edge)::value><<<grid, LayTG::NTHR, LayTG::SMEM, STREAM>>>(p);
   };
+  const bool shortGrid = sms == 114 && L >= 257 && L <= 272;
   const bool look = sms == 114 && L >= 200 && L <= 1400;
   if (gin.k8 && gin.q8) {
-    if (look) launch(std::true_type{}, std::true_type{});
-    else launch(std::true_type{}, std::false_type{});
+    if (shortGrid) launch(std::true_type{}, std::true_type{}, std::true_type{});
+    else if (look) launch(std::true_type{}, std::true_type{}, std::false_type{});
+    else launch(std::true_type{}, std::false_type{}, std::false_type{});
   } else {
-    if (look && L <= 576) launch(std::false_type{}, std::true_type{});
-    else launch(std::false_type{}, std::false_type{});
+    if (shortGrid) launch(std::false_type{}, std::true_type{}, std::true_type{});
+    else if (look && L <= 576) launch(std::false_type{}, std::true_type{}, std::false_type{});
+    else launch(std::false_type{}, std::false_type{}, std::false_type{});
   }
   gin.done = true;
   return true;

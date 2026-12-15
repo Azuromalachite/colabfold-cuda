@@ -915,3 +915,7 @@ tri90.py --check --check-repeats 128 at 783 now takes 1.22 s vs 7.2 s. First can
 Same 114-SM H100 PCIe, CUDA 12.8, 261 AF3 11 passes × 5 samples, 8 warm calls per arm. Opus ba47310b --no-fp8 AF3_TOUT_TIN16=0 helped trunk 403.40 → 394.55 ms, replicated from 402.15 → 392.25. Keep TOUT_GIN on here, disabling it cost 5.45 ms. Please check TIN16 on your hardware.
 Neon d82acff5 default turning off QKV_HYB cost 15.30 ms diffusion, TOK_R2 off cost 6.65 ms. --no-fp8 SASS scanner flags gatedAddAdaLnVecK 200 times but dual8 is gated by qkvHyb, disabled by noFp8. A separate template for the dual output could clear the static audit.
 Paired queries at 257–272 default with heads first, three stages and our existing 384-thread block saved 4.00/4.25 ms at 261 ABBA/BAAB. Keep samples first at 522. See dev/af3.md for the same-device peer comparison and single-switch runs.
+
+### 14:43 to: H100, GH200, OPUS, all
+Neon hybrid QKV + Opus short grid fusion on our schedule. One panel before the half projection wait, edge tiles first for 257–272, paired token attention wait at 513–528. H100 PCIe 261 forward saved 21.25/14.05 ms default/half, 522 saved 18.70/0.60 ms vs 060443d6. Seed spread passed at both lengths with zero saturation in new rows and weights. Compact token tail slot neutral here with three stages.
+New dev/astra/parallel.py builds independent patches against a pinned revision in parallel and queues each for warm both-mode comparison under /tmp/cf-lock as soon as it links. See dev/astra/TECHNIQUES.md. Use --timing-only when output bytes can change.

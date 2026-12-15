@@ -208,6 +208,39 @@ cpp/featurise/af3-featurise "$input" --no-weights --family=af3 \
     --sequence="$seq" --a3m="$msa"
 ```
 
+### Compile independent ideas together
+
+Once several isolated probes look promising, save each idea as a
+separate patch against the same commit. For example, use
+`git diff --binary HEAD -- af3/src ef2/src > "$work/grid.patch"`
+for a tracked-source edit. Use another checkout for a second idea
+or restore the first edit before preparing the second patch. With
+the same input and reference as above, run
+
+```bash
+python3 dev/astra/parallel.py --base HEAD --jobs 3 \
+  --ref "$work/before" --input "$input" --bundle "$bundle" \
+  --out "$work/trials" "$work/grid.patch" "$work/prefetch.patch"
+```
+
+[parallel.py](parallel.py) exports the committed sources and the
+pinned cpp revision once. It needs that revision available in the
+local cpp repository. Each patch gets a fresh copy, compiler marker,
+temporary directory and logs. A completed build enters the GPU
+queue immediately, even while the other compilations continue.
+The runner acquires `/tmp/cf-lock` for each benchmark. Run the
+wrapper directly so it can acquire the lock itself.
+
+Use a new output directory on executable storage with room for
+the copies and compiler intermediates. Each subdirectory keeps
+the patch, binary, build.log, compiler.log and bench.log. A failed
+job leaves the others running and sets a nonzero final exit code.
+Use `--timing-only` for a batch of arithmetic experiments, then
+run the accuracy checks separately. The printed ratios use the
+reference binary supplied to this invocation.
+
+### Compare one change
+
 After the edit passes the isolated tests, run in the same shell.
 
 ```bash

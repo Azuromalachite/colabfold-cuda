@@ -2434,7 +2434,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
               lever("grid.chain", bytes, {"tg.qkvg", "tg.bias", "grid.gathered"}))
             R = n;
         }
-        if (R == (size_t)n && n >= 320 && (!k8 || (q8 && n >= 384 && !shortTile))) {
+        // Four full columns plus one packed edge. Both projection
+        // layouts fit in one grid, including the 114-SM short case.
+        const bool fiveTiles = n >= 257 && n <= 272 && tri90::smCount() == 114 && (!k8 || q8);
+        if (R == (size_t)n && (fiveTiles || (n >= 320 && (!k8 || (q8 && n >= 384 && !shortTile))))) {
           const int stride = (n + 7) / 8 * 8;
           const std::string gPre = pre + ".pairAttention1";
           const std::string qkvg = qkvgWeight(gPre, C, Wd, true);

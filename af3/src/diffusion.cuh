@@ -5,6 +5,7 @@
 #include "atom.cuh"
 #include "sharded.cuh"
 #include "diffpdl.cuh"
+#include "../../ef2/src/e8sat.cuh"
 #include "upswiglu90.cuh"
 #include "denoisegemm90.cuh"
 #include "outproj90.cuh"
@@ -718,14 +719,45 @@ __global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, f
   const __nv_fp8_e4m3 v(k < K ? __half2float(w[n * K + k]) * scale : 0.f);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+// Keep the narrow stores out of every half-only specialization.
+// The maximum spans the 768 values of a single normalized sample row.
+inline LF_TLS bool AF3_HYBRID_QKV = false;
+struct VGOutput {
+  uint8_t* bytes;
+  float* invScale;
+  __device__ __forceinline__ void store(float (&v)[2][4], size_t base, int warp, int lane) const {
+    float mx = 0.f;
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+      for (int j = 0; j < 4; ++j) mx = fmaxf(mx, fabsf(v[h][j]));
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+    __shared__ float maxima[3];
+    if (!lane) maxima[warp] = mx;
+    __syncthreads();
+    mx = fmaxf(maxima[0], fmaxf(maxima[1], maxima[2]));
+    const float k = mx > 1.e-6f ? 416.f / mx : 1.f;
+    if (!threadIdx.x) invScale[base / 768] = 1.f / k;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const __nv_fp8x2_e4m3 lo(make_float2(v[h][0] * k, v[h][1] * k));
+      const __nv_fp8x2_e4m3 hi(make_float2(v[h][2] * k, v[h][3] * k));
+      *reinterpret_cast<uint32_t*>(bytes + base + h * 128) = lo.__x | (uint32_t(hi.__x) << 16);
+    }
+  }
+};
+
 // Adjacent CTAs process the same token across samples, reusing its conditioning in cache.
 // Each warp covers 256 channels. Each load spans 128 consecutive channels so the FP32
 // residual uses full sectors on both reads and writes.
-template <bool RAW, bool Dual, bool E8 = false, bool Early = false>
+template <bool RAW, bool Dual, bool E8 = false, bool Early = false, class Output = float>
 __global__ void __launch_bounds__(96)
 gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                       const half* scale, const half* shift, int lds, half* out, int period,
-                      const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2, float e8) {
+                      const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2, Output e8) {
+  constexpr bool mixed = !std::is_same_v<Output, float>;
+  static_assert(!mixed || (!Dual && !E8));
+  float vg[2][4];
   constexpr int B = Dual ? 2 : 1;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int c = warp * 256 + lane * 4;
@@ -791,6 +823,7 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
         float sc = __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]);
         float sh = __half2float(reinterpret_cast<const half*>(&cond[b][2][h])[j]);
         vals[j] = (RAW ? sc : sigmH(sc)) * norm + sh;
+        if constexpr (mixed) vg[h][j] = vals[j];
         if constexpr (!E8) reinterpret_cast<half*>(&packed)[j] = __float2half(vals[j]);
       }
       if constexpr (E8) {
@@ -801,6 +834,7 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
       } else *reinterpret_cast<uint2*>((b ? out2 : out) + base + h * 128) = packed;
     }
   }
+  if constexpr (mixed) e8.store(vg, base, warp, lane);
 }
 
 inline LF_TLS float ADALN_E8B = 0.f;       // (set around a call: the 768-wide f16 form writes `out2` e4m3 at this scale)
@@ -1620,7 +1654,18 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
     return w8;
   };
-  diffpdl::Scope overlap(chain || wideChain);
+  // The first block lacks a previous residual update. Keep its original
+  // projection and use the fused writer for the remaining blocks.
+  const bool useHybrid = AF3_HYBRID_QKV && std::is_same_v<T, half> && fp8TriHopper() &&
+                         (chain || (persistentQkv && qkvRows == 14)) && !noResidual &&
+                         ldr % 4 == 0 && ldn % 4 == 0;
+  uint8_t* hx = useHybrid ? scratch<uint8_t>("dt.hx", prows * C) : nullptr;
+  float* hs = useHybrid ? scratch<float>("dt.hs", prows) : nullptr;
+  if (useHybrid) {
+    zeroOnce(hx, prows * C);
+    zeroOnce(hs, prows * sizeof(float));
+  }
+  diffpdl::Scope overlap(chain || wideChain || useHybrid);
   T* wide = scratch<T>("dt.wide", prows * (anyUp ? 3 : 2) * I);
   T* gated = scratch<T>("dt.gated", prows * I);
   T* proj = scratch<T>("dt.proj", prows * C);
@@ -1649,8 +1694,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             && !hasW(B + ".ffwAToB") && upsw90::use((int)krows, C, I);
       if (nr8) { nrTn8 = scratch<uint8_t>("dt.tn8", prows * C); zeroOnce(nrTn8, prows * C); }
     }
+    const bool hybrid = useHybrid && b > 0;
     if (krows) {
-      if (noResidual) {
+      if (hybrid) {
+        if constexpr (std::is_same_v<T, half>) {
+          auto kernel = gatedAddAdaLnSamplesK<false, false, false, true, VGOutput>;
+          diffpdl::launch(diffpdl::Norm, kernel, dim3(5, n), 96, 0,
+                          at(act, C), at(proj, C), at(zPrev, ldr), ldr, at(g, ldn), at(g + C, ldn), ldn,
+                          at(x, C), n, nullptr, nullptr, nullptr, nullptr, nullptr, VGOutput{hx, hs});
+          ef2sat::e8Sat("QKV VG rows", hx, (size_t)krows * C);
+        }
+      } else if (noResidual) {
         if (nr8) ADALN_E8B = 16.f;
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(att, C) : nullptr, zPrevAtt ? at(zPrevAtt, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n, false,
@@ -1682,7 +1736,21 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (grows) {
         bool qDone = false;
         if constexpr (std::is_same_v<T, half>) {
-          if (chain || persistentQkv) {
+          if (hybrid) {
+            static LF_TLS std::map<const half*, std::pair<uint8_t*, float*>> cache;
+            static const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
+            (void)hook;
+            const half* km = ptc::kMajor(Wh(wq), C, 4 * Wd);
+            auto& w8 = cache[km];
+            if (!w8.first) {
+              w8.first = tri90_wpool8(1536 * 768);
+              w8.second = wpool<float>(1536);
+              dgemm90::packColW8K<<<384, 128, 0, STREAM>>>(km + 1536 * 768, w8.first, w8.second, 1536, 768);
+              ef2sat::e8Sat("QKV VG weights", w8.first, 1536 * 768);
+            }
+            dgemm90::launchQkvHybrid(at(x, C), km, hx, w8.first, hs, w8.second, at(qkvg, 4 * Wd), (int)grows);
+            qDone = true;
+          } else if (chain || persistentQkv) {
             const half* w = ptc::kMajor<true>(Wh(wq), C, 4 * Wd);
             if (chain) dgemm90::launchTokenProduct<false, true>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
             else dgemm90::launchTokenProduct<false>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);

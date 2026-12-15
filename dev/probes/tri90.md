@@ -332,6 +332,14 @@ FLASH_VARY=1 FLASH_STRESS=1 TOKEN_ROTATE=1 python3 dev/probes/tri90.py flash-tok
 For the 114-SM AF3 short chain, set `TOKEN_EARLY=1` to compile
 the same grid dependency instructions as the captured kernel.
 Use 244–268 tokens for FP8 output and 253–268 for half output.
+The hybrid AF3 projection also overlaps token attention at 513–528
+in default mode. At those lengths the probe selects the wait
+independently for each revision. For example, run
+
+```bash
+TOKEN_EARLY=1 TOKEN_ROTATE=1 FLASH_VARY=1 python3 dev/probes/tri90.py flash-token8 --against 060443d6 --lengths 513 522 528 --check
+```
+
 The single-kernel timer has no adjacent producer. Measure the
 overlap in a warm forward call. Both revisions must support
 `Early` and provide `af3/src/diffpdl.cuh`.
