@@ -12281,3 +12281,82 @@ byte for byte at 1,305 on both paths. With both arms sliced, the
 default total ratios for separate bias, named returns, both and
 separate V were 0.988, 1.000, 1.001 and 0.993. Keep the existing
 ring. These are isolated attention measurements only.
+
+### A separate slot for the ninth K/V tile on H100 PCIe
+
+At 522 tokens the AF3 trunk issues 1,184 grid attention calls.
+Eight full key tiles precede ten live keys in a 16-key product.
+The four-stage ring used to rotate by one slot after each row.
+Give the last K/V tile its own slot. Full tiles now make exactly
+two laps per row. Their ready phases are always zero then one,
+and the tail phase follows the row parity. The consumer returns
+the previous full tile after the next bias load and drains the
+tail before returning its slot. All live keys and queries still
+run in their original order with the same score and PV arithmetic.
+
+The first version took 352.75 vs 347.33 µs at 522. Unrolling the
+producer gave 0.983× and returning slots through named barriers
+gave 0.975×. Removing the per-tile address shuffle recovered parity.
+Transferring only the first 16 keys and values through the unused
+query and gate maps gave 0.998× without the shuffle. Issuing that
+transfer after tile four still gave 0.984× with the shuffle.
+
+Use the same two-row stage stride for paired and single queries.
+For a singleton, put rows two and three in a second bank immediately
+after the first five slots. Its one bias plane fits above both banks.
+The V descriptor now has a common origin plus a constant increment
+per slot, including the compensating offset to keep the shared ones
+fixed. Keep the warp broadcast of the K address. Relative to the
+original cubin, static IMAD fell from 202 to 188 and UIADD3 from
+138 to 112. Both use 96 registers before redistribution with zero
+spills. Broadcasting the V descriptor too gave 0.997×, and moving
+another eight registers per consumer from the producer gave 1.007×,
+the same as the standard split. The five-tile version at 261 gained
+only 0.2% default and 0.5% half. Leave it unchanged.
+
+A second design issued compact 16-key K/V transfers with the query,
+shared its ready barrier and returned the query slot after the final
+PV. This blocked the start of the next row. It took 392.55 vs
+345.78 µs with fixed offsets, 3.64× the 107.8 µs HBM floor.
+Delaying the next query until after the first or second full K/V
+issue gave 0.983× or 1.002×. Waiting for three to six issues gave
+1.003×. Keep independent readiness for Q and the final K/V tile.
+
+Standalone probe against c8f8bba8 with FLASH_VARY=1, TRI90_SOAK_MS=500
+and flash8 --check for all 16 lengths from 513 through 528.
+Every output matched bytewise with both ordinary and rising bias
+(FLASH_STRESS=1). Mean ratios were 1.006× and 1.032×. At 522 the
+ordinary probe went from 354.07 to 351.79 µs, 3.26× the HBM floor.
+Rising bias went from 402.51 to 390.14 µs. Swapping the two arms
+at 513, 518, 522 and 528 preserved the direction in both tests.
+
+Both standalone machine code sections matched their respective AF3
+executables. Rebuilding changed 13 of 1,316 sections, including two
+triOut90K variants. Only the intended section changed among kernels
+launched at 522 default. The other observed change was a 783 default
+attention section with a standalone ratio of 1.000×. Eleven neighboring
+attention probes from 408 to 823 matched bytewise at 0.998–1.002×.
+No changed section ran in the five half traces.
+
+At 522 the 1,184 calls averaged 481.34 → 478.25 ms over eight warm
+profiles per arm. Unprofiled ABBA gave 1,597.7 → 1,593.5 ms trunk
+and 2,509.80 → 2,508.55 ms total. Reversed BAAB gave 1,601.0 →
+1,596.8 ms trunk and 2,515.35 → 2,513.45 ms total. The trunk gain
+is small and the total varies with diffusion time.
+
+Warm AF3 forward medians in ms, one complex with MSA per call,
+11 passes and 200 steps × 5 samples, against 28175e1d.
+
+| Tokens | Reference | Default | Speedup | No FP8 | Speedup |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 830.10 | 1.652× | 979.40 | 1.400× |
+| 390 | 2588.4 | 1596.70 | 1.621× | 1822.50 | 1.420× |
+| 522 | 4217.0 | 2508.55 | 1.681× | 2855.75 | 1.477× |
+| 783 | 9491.3 | 5666.70 | 1.675× | 6551.35 | 1.449× |
+| 1305 | 28802.1 | 18147.00 | 1.587× | 19551.60 | 1.473× |
+
+Primary 261/522/783/1305 geometric means were 1.6483× and 1.4493×.
+Including 390 gives 1.6429× and 1.4435×. All 1,672 candidate output
+comparisons matched the archived PDB, JSON and CSV bytes. All five
+no-FP8 traces resolved every launch with zero narrow instructions.
+AF3, EF2 and AF2 gates passed with local CCD records for bond checks.
