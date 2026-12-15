@@ -4305,3 +4305,13 @@ At 522 the triangle attention is 28% of the fold (flashGrid2R 830 ms, gridInK 36
   data-parallel and stream-K over ten tile shapes (dev/probes/a100-diffusion-gemm-cutlass.cu): best 38.9 / 16.2 / 24.8.
   The 768-wide outputs are one wave of 66 128x128 tiles on 108 SMs with K = 768-1,536; what is left there is
   concurrency or fusion into a neighbour, not a better GEMM.
+- **The RTX branch's one-block-an-SM token attention (7276a9e8) does not carry to the A100** (dev/probes/kb_tokattn.cu,
+  five samples, us a call, shipped 4 warps x 48 keys at four blocks an SM / the best other form): 261 tokens 24.9 / 30.1
+  (3 warps), 384 41.3 / 40.0 (64-key), 522 64.3 / 68.9, 783 123.7 / 133.0, 1,044 193.4 / 206.0; the 8-16-warp forms
+  33-40% slower at 261. 108 SMs hold the 4-warp grid in one wave; the RTX card's 188 do not. ncu at 261: occupancy 21%,
+  tensor pipe 16%, stalls led by fixed-latency waits, the shared-memory scoreboard and global loads - latency, not a form.
+- **Dead modules skipped (0ee8c13f, Milot Mirdita's 53ceba95).** A load-time scan of every output projection and transition2
+  found exactly-zero tensors in six families (counts in the commit). Mol-1 1.05x at 261 tokens, 1.04x at 522; Protenix-2,
+  OpenDDE, Helico 1.01-1.02x (their confidence heads); byte-identical.
+- **The 512-channel triangle output's staged update (9012f5ae, the RTX branch's fd13f89e)**: IntelliFold-2 and OpenDDE-v2
+  --no-fp8 1.01x at 261, 1.013x at 522; byte-identical.
