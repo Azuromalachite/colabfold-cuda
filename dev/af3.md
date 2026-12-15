@@ -13272,3 +13272,65 @@ the original polynomial differed from double exp2 rounded to half
 step. Both differ by at most one step from Hopper's packed ex2.
 The fit differs from hardware more often (19,282 vs 17,265).
 Neither scalar error count establishes model accuracy.
+
+#### Whole forward, interleaved exponential at 513–528
+
+The former schedule evaluated a complete tile of probabilities
+before starting the value products. For the nine-tile mixed grid
+with 1–16 live final keys, issue the joined value and sum product
+every 16 keys and compute the fourth packed exponential by FMA.
+Keep the short query group on hardware exponentials. The other
+three candidates below are experiments only. The fitted polynomial
+was tested on alternating products, so compare it to the last row
+to isolate the coefficient change.
+
+| 522 tokens, warm ABBA vs bd77ccd3 | Default ms saved | Half ms saved |
+|---|---:|---:|
+| Fourth pair, every product | 16.50 | 0.80 |
+| First pair, every product | 11.05 | 6.70 |
+| Fourth pair, alternating products, fitted | 8.55 | 7.70 |
+| Fourth pair, alternating products, original | 11.30 | 6.10 |
+
+Three timed ABBA blocks after a warmup block, 11 passes, 200
+steps, five samples. Fourth pair every product also saved 8.50
+and 8.30 ms in BAAB. Select it for the default improvement.
+The half gain is small relative to variation across runs.
+
+Against main 704870d2, anchor 42 and seeds 1–12, five samples
+per seed, same default reference for both candidate modes.
+All applicable seed-spread gates passed. The largest absolute mean
+pLDDT change rounded to 0.01. LF_E8_SAT=1 reported no clipping.
+
+| tokens | default p | half p | chains default p | chains half p |
+|---:|---:|---:|---:|---:|
+| 261 | 0.566 | 0.543 | — | — |
+| 522 | 0.470 | 0.428 | 0.329 | 0.432 |
+
+For the 64-channel specialization NVCC checks the 16-float
+accumulator reference even inside the discarded lambda branch.
+Guard the call itself with D == 32. The reproducer instantiates
+flash90K<2,3,half,1,64> beside the 522 flash8 probe. The ordinary
+flash64 probe uses ROW_HEADS and does not reproduce this error.
+
+Final paired ABBA, same protocol, 1024 MSA rows, cached warm
+28175e1d default baseline. Both columns show bd77ccd3 → candidate
+in ms. Only 522 launched either of the two changed GPU functions,
+1,184 calls per forward in each mode. Other differences are within
+0.31% with identical output files and unchanged GPU instructions.
+
+| tokens | baseline | default | half | default x | half x |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 818.90 → 816.45 | 964.50 → 962.85 | 1.6796 | 1.4242 |
+| 390 | 2588.4 | 1591.40 → 1594.35 | 1811.80 → 1814.15 | 1.6235 | 1.4268 |
+| 522 | 4217.0 | 2460.40 → 2444.60 | 2832.05 → 2825.05 | 1.7250 | 1.4927 |
+| 783 | 9491.3 | 5526.80 → 5528.15 | 6367.85 → 6365.65 | 1.7169 | 1.4910 |
+| 1305 | 28802.1 | 18158.40 → 18170.90 | 19567.40 → 19568.65 | 1.5851 | 1.4718 |
+
+Four-length geometric means excluding 390 are 1.676x and 1.470x.
+3,040 file hashes checked for repeatability, comparing across
+builds as well outside 522. All five half traces resolved every
+kernel with zero narrow instructions. All default traces detected
+narrow instructions. Rebuilding with source comments preserved
+all 1,329 GPU functions and matched 19 files on every comparison
+call at 261 and 522 in both modes. AF3, EF2 and AF2 gates passed
+using the local CCD cache.

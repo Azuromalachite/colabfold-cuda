@@ -57,6 +57,25 @@ struct Params {
 
 #define FL90_DEVI __device__ __forceinline__
 #if LF_FL90
+// Opus 8ddb0da9. The packed maximum bounds each argument by 8.
+// The rounded sum with 1566 encodes round(x) + 30 in its low bits.
+// Split the scale into two normal factors, leaving subnormal rounding to
+// the last multiply. See dev/probes/exp2_pair.cu for exhaustive checks.
+FL90_DEVI uint32_t ex2h2Fma(uint32_t x) {
+  const __half2 hx = __hmax2(asH2(x), __float2half2_rn(-26.0f));
+  const __half2 magic = __float2half2_rn(1566.0f);
+  const __half2 z = __hadd2(hx, magic);
+  const __half2 n = __hsub2(z, magic);
+  const __half2 f = __hsub2(hx, n);
+  const uint32_t zu = asU32(z);
+  const uint32_t e1 = (zu << 9) & 0x7C007C00u;
+  const uint32_t e2 = ((zu + 0x00010001u) << 9) & 0x7C007C00u;
+  __half2 p = __hfma2(f, __float2half2_rn(0.05550411f), __float2half2_rn(0.24022651f));
+  p = __hfma2(f, p, __float2half2_rn(0.69314718f));
+  p = __hfma2(f, p, __float2half2_rn(1.0f));
+  const uint32_t r1 = asU32(p) + e1 - 0x3C003C00u;
+  return asU32(__hmul2(asH2(r1), asH2(e2)));
+}
 FL90_DEVI uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 FL90_DEVI void barInit(uint64_t* b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(c) : "memory"); }
 FL90_DEVI void barArrive(uint64_t* b) { asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.shared::cta.b64 st, [%0];\n}\n" :: "r"(su(b)) : "memory"); }
@@ -966,6 +985,28 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
             wgFence();
             const uint64_t vd = (1ull << 62) | (64ull << 32) | (start + kk * (128u - (128u << 16)));
             mmaOL64(l, o, prob, vd);
+          }
+        } else if constexpr (MIXED && BT == 18 && TAIL_K == 16 && !shortQuery && (join32 || join16) && !GATED) {
+          // Nine tiles, 1-16 live keys in the last. Issue P[V|1] every
+          // 16 keys and move one packed exponential per group off MUFU.
+          fenceF(o); fenceF(l);
+#pragma unroll
+          for (int kk = 0; kk < N / 16; ++kk) {
+            uint32_t prob[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              const uint32_t arg = asU32(__hsub2(asH2(S[4 * kk + j]), (j & 1) ? hn1 : hn0));
+              prob[j] = (j == 3) ? ex2h2Fma(arg) : ex2h2(arg);
+            }
+            fenceR(prob);
+            wgFence();
+            const uint32_t v0 = su(smem) + kvOff + K_B;
+            // A constant two-row stride lets all four stages share a base.
+            const uint32_t start = fixed && !tail
+                ? (v0 >> 4) + ((su(smem + L::O_ONES) - v0) << 12) + s * ((2 * KV_ROW >> 4) - (2 * KV_ROW << 12))
+                : (vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12);
+            const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + kk * (64u - (64u << 16)));
+            if constexpr (D == 32) mmaOL(l, o, prob, vd);
           }
         } else {
 #pragma unroll
