@@ -2868,6 +2868,74 @@ inline const float* Fdev(const std::string& k) {     // non-weight float inputs 
   return W(k);
 }
 
+// Generic static dead-module detection: scan model output-projection weights once at load time
+// for literally-zero tensors (max(|w|) < 1e-12, e.g. subnormal zero-initialised residual blocks).
+__global__ void weightNonZeroK(const float* __restrict__ w, size_t n, int* __restrict__ out) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (; i < n; i += stride) {
+    float v = w[i];
+    if (!(fabsf(v) < 1e-12f)) { *out = 1; return; }
+  }
+}
+inline LF_TLS std::set<std::string> ZERO_WEIGHTS;
+inline LF_TLS bool ZERO_WEIGHTS_SCANNED = false;
+inline void scanZeroWeights() {
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { ZERO_WEIGHTS.clear(); ZERO_WEIGHTS_SCANNED = false; });
+    hooked = true;
+  }
+  ZERO_WEIGHTS.clear();
+  ZERO_WEIGHTS_SCANNED = true;
+  auto endsWith = [](const std::string& s, const char* suf) {
+    size_t n = strlen(suf);
+    return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+  };
+  std::vector<std::string> cand;
+  for (const auto& [name, e] : M.index) {
+    if (e.kind != 't' || e.devOffset == Model::DROPPED || e.length == 0) continue;
+    if (e.seg < 0 || e.seg >= (int)M.segs.size() || !M.segs[e.seg].device) continue;
+    if (endsWith(name, ".outputProjection") || endsWith(name, ".outputProjectionBias") ||
+        endsWith(name, ".transition2"))
+      cand.push_back(name);
+  }
+  if (cand.empty()) return;
+  int* dFlags = nullptr;
+  CK(cudaMalloc(&dFlags, cand.size() * sizeof(int)));
+  CK(cudaMemsetAsync(dFlags, 0, cand.size() * sizeof(int), STREAM));
+  for (size_t idx = 0; idx < cand.size(); ++idx) {
+    const std::string& name = cand[idx];
+    size_t n = M.at(name).length;
+    unsigned grid = (unsigned)std::min<size_t>((n + 255) / 256, 256);
+    weightNonZeroK<<<grid, 256, 0, STREAM>>>(M.dev(name), n, dFlags + idx);
+  }
+  std::vector<int> hFlags(cand.size(), 0);
+  CK(cudaMemcpyAsync(hFlags.data(), dFlags, cand.size() * sizeof(int), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  CK(cudaFree(dFlags));
+  for (size_t idx = 0; idx < cand.size(); ++idx)
+    if (!hFlags[idx]) ZERO_WEIGHTS.insert(cand[idx]);
+}
+inline bool isZeroWeight(const std::string& name) {
+  return ZERO_WEIGHTS.count(name) != 0;
+}
+inline bool isDeadTriangle(const std::string& pre) {
+  return hasW(pre + ".outputProjection") && isZeroWeight(pre + ".outputProjection");
+}
+inline bool isDeadGridAttention(const std::string& pre) {
+  if (!hasW(pre + ".outputProjection") || !isZeroWeight(pre + ".outputProjection")) return false;
+  if (hasW(pre + ".outputProjectionBias") && !isZeroWeight(pre + ".outputProjectionBias")) return false;
+  return true;
+}
+inline bool isDeadTransition(const std::string& pre) {
+  return hasW(pre + ".transition2") && isZeroWeight(pre + ".transition2");
+}
+inline bool isDeadSingleAttention(const std::string& B) {
+  const std::string A = B + ".singleAttention";
+  return hasW(A + ".outputProjection") && isZeroWeight(A + ".outputProjection");
+}
+
 // ---------------------------------------------------------------- precision
 // The activations' storage type is T throughout a stage: float for the precise path that
 // is checked against AF3, half for the fast one. Residual streams stay f32 either way.
