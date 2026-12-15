@@ -4382,3 +4382,5 @@ INT8 widening saves. And gi8::rowsI8K (the 256-channel pair attention's LN + q/k
 latency-bound by its footprint, not by a launch setting.
 Protenix-v2's bf16 triangle contraction (np 264, batch 256): every cuBLASLt candidate timed standalone; the best is tile
 20 (128x128) at 117 us, which triContractBf16's window already takes (121-126 us in the fold). Nothing to gain.
+And its pair attention's bf16 output projection (256 x 68,121 x 256, 86 us x 1,149 in the fold): cublasGemmEx's default
+is cuBLASLt's first heuristic (tile 20) and the fastest of eight, 66.7 us standalone. Nothing to gain.
