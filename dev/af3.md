@@ -4419,3 +4419,6 @@ projections' weight reads from L2 (~96 KB a block); its geometry was swept on 20
 OpenDDE's diffusion (1,465 ms against 822-915 for the others): the same calls (200 steps x 24 blocks = 4,800), each about
 twice AF3's - the widening upK 44.6 us against 23, the token attention (flashGridHalf, 64-wide heads) 51 against 23, its
 GEMMs the cuBLASLt kernels TuneLinear already times against cublasGemmEx. A wider denoiser, not a slower kernel.
+Protenix-v2's MSA transition on a fused INT8 kernel (ti8f's both GEMMs in one kernel, at 128 channels and f32 rows):
+bounded, not built. ti8f is C = 256 by a namespace constant and its epilogue's 16-byte lane store; at the 227 TOP/s it reaches
+on the pair, the MSA's 285 GOP a call is ~1.26 ms against fusedTransitionK's 2.02 - ~25 ms of 2,738 a fold (0.9%).
