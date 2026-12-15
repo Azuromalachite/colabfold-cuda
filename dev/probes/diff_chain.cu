@@ -72,9 +72,10 @@ void bench(FILE* file, int mode = 0) {
   if (n < 200 || n > 1400) { fprintf(stderr, "expected 200..1400 tokens\n"); exit(2); }
   const int rows = Wide ? (5 * n + 15) / 16 * 16 : 5 * n, len = rows * D;
   const bool quad = E8 && solo && getenv("CHAIN_QUAD") && atoi(getenv("CHAIN_QUAD"));
-  const bool ct = Wide ? rows > 18 * 144 : getenv("CHAIN_CT") && atoi(getenv("CHAIN_CT"));
-  if (Wide && !(ct ? rows <= 14 * 192 : rows > 18 * 104 && rows <= 19 * 104)) {
-    fprintf(stderr, "wave comparison expects 375..393 or 519..537 tokens\n");
+  const bool shortWave = Wide && rows >= 1280 && rows <= 7 * 192;
+  const bool ct = Wide ? shortWave || rows > 18 * 144 : getenv("CHAIN_CT") && atoi(getenv("CHAIN_CT"));
+  if (Wide && !shortWave && !(ct ? rows <= 14 * 192 : rows > 18 * 104 && rows <= 19 * 104)) {
+    fprintf(stderr, "wave comparison expects 253..268, 375..393 or 519..537 tokens\n");
     exit(2);
   }
   constexpr int blocks = 24, ldg = 48 * D, lds = 96 * D, reps = Wide ? 16 : 40;
@@ -118,11 +119,12 @@ void bench(FILE* file, int mode = 0) {
     }
   };
   auto run = [&] {
-    diffpdl::Scope overlap(!solo && (!Wide || mode));
+    const bool pipeline = !Wide || shortWave || mode;
+    diffpdl::Scope overlap(!solo && pipeline);
     for (int i = 0; i < blocks; ++i) {
       auto norm = [&](int r) {
         half* scale = affine + 2 * r * D;
-        auto kernel = Wide && !mode ? gatedAddAdaLnSamplesK<false, false, E8>
+        auto kernel = !pipeline ? gatedAddAdaLnSamplesK<false, false, E8>
                                     : gatedAddAdaLnSamplesK<false, false, E8, true>;
         diffpdl::launch(diffpdl::Norm, kernel, dim3(5, n), 96, 0, act, y, gate + r * D, ldg,
             scale, scale + D, lds, reinterpret_cast<half*>(x), n, nullptr, nullptr, nullptr,
@@ -130,7 +132,12 @@ void bench(FILE* file, int mode = 0) {
       };
       auto project = [&](auto width, half* in, half* w, half* wt, bool wave) {
         constexpr int K = decltype(width)::value;
-        if (wave) {
+        if (shortWave) {
+          // Keep the same PDL overlap on both arms. Mode bits select
+          // the fixed-K attention output (1) and down projection (2).
+          if (wave) dgemm90::launchWave<152, K>(in, wt + i * D * K, y, rows);
+          else dgemm90::launchF16Ct<1, 152, 8, 1>(in, wt + i * D * K, y, rows, D, K);
+        } else if (wave) {
           if (ct) dgemm90::launchWave<144, K>(in, wt + i * D * K, y, rows);
           else dgemm90::launchWave<104, K>(in, wt + i * D * K, y, rows);
         } else {

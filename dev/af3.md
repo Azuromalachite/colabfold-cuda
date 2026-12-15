@@ -11829,3 +11829,92 @@ Four-length geometric means were 1.64132× and 1.44841×. Including
 matched bytewise. All 285,373 half launches resolved with zero
 narrow instructions. AF3, EF2 and AF2 gates passed. The AF3 bond
 check used the local CCD cache.
+
+### H100 PCIe, fixed reduction widths for the 152-row diffusion projections
+
+At 261, half f16CtK occupied 239.76 ms over 9,600 calls in a
+profile of 2eb4048c. These timings include overlaps. There are
+4,800 attention outputs of width 768 and 4,800 down projections
+of width 1,536. Both use a grid of 12 × 9 blocks. Each block
+computes 64 channels × 152 rows, with eight stages. The reduction
+length was dynamic and each block issued three TMA output stores
+for 64, 64 and 24 rows.
+
+Use the same fixed-K phase as the longer one-wave grids, here with
+one warpgroup, eight stages and one 64 × 152 output map. Unroll
+the 12 or 24 reduction steps. Retain the existing dispatch criteria,
+FP32 accumulation, PDL dependency and order of all products. Only
+the short overlapped chain changes. Keep the dynamic path for the
+other schedules.
+
+Isolated medians in µs at 1,312 padded rows, first sweep. Each graph
+rotates 24 sets of weights and inputs. Floors count the three dense
+matrices once. Repeating in reverse gave 6.64 → 6.41 and
+10.16 → 9.56 µs. Both sweeps over all five padded heights matched
+cuBLAS bytes, left the output guard intact and improved all 20
+comparisons to the original kernel (mean ratios 1.035× and 1.054×).
+
+| Projection | Tensor | Stream | cuBLAS | Dynamic | Fixed |
+|---|---:|---:|---:|---:|---:|
+| Attention output | 2.08 | 2.65 | 6.79 | 6.65 | 6.42 |
+| Down | 4.16 | 4.29 | 9.91 | 10.08 | 9.53 |
+
+The single output map alone gave 6.72 and 11.85 against 6.71 and
+11.84 in an earlier interleaved sweep. Fixing both reduction widths
+gave 6.48 and 11.22. Assigning initial stages to eight lanes of one
+warp, to two lanes in each warp, then also distributing refills
+gave 6.72/6.56/6.56 and 11.52/11.33/11.60. Separate W/X rings
+with 12/6, 16/5 and 10/7 stages let more weights start before
+the activation dependency. Down took 11.09/12.28/10.88 against
+10.73 with the shared ring. Reducing the number of outstanding
+products from two to one with 12/6 gave 11.10 µs, 2.59× the stream
+bound. Keep the shared ring and single issuer.
+
+The 24-block chain includes two residual normalizations, the two
+projections and the SwiGLU up projection. At 261, the median of
+four run medians fell from 40.61 to 39.82 µs per block. Results
+at other heights were mixed. Activations matched across all 28
+runs at 253, 257, 261, 263 and 268 tokens. In the short comparison
+both arms require the same PDL wait in normalization. A first
+probe omitted it in the control, which changed the output bytes.
+After correcting that probe the control matched the earlier
+independent reference. The model already had the wait.
+
+```sh
+nvcc -arch=sm_90a -O2 --use_fast_math -std=c++17 -DPROBE_WAVE152 \
+  dev/probes/dgemm90.cu -lcuda -lcublas -o /tmp/wave152
+for m in 1280 1296 1312 1328 1344 1344 1328 1312 1296 1280; do
+  for k in 768 1536; do /tmp/wave152 "$m" 768 "$k"; done
+done
+CHAIN_WAVE=1 CHAIN_N=261 bash dev/probes/diff_chain.sh 15
+```
+
+Both new release kernels matched the graph and standalone kernel
+bytes. The compiler also changed ten existing triangle sections.
+None of those ten ran in the five half audits or the 261 and 522
+default audits. Only the half audit at 261 used the two new
+sections, 4,800 calls each. With profiling the sum of overlapping
+projection durations rose 234.730 → 236.055 ms, while diffusion
+fell 495.0 → 493.1 ms. Use unprofiled forwards to judge this path.
+
+Warm forward medians in ms on repeated 5CAJ A with MSAs, 11 passes
+and 200 steps × 5 samples. Use 195-token chains for 390. Compare
+2eb4048c to the fixed-width version. Reference is 28175e1d default.
+
+| Tokens | ABBA | Reference | Default | Half |
+|---|---:|---:|---:|---:|
+| 261 | 6 | 1371.30 | 841.80 → 841.00 | 983.65 → 976.75 |
+| 390 | 4 | 2588.40 | 1592.45 → 1593.85 | 1819.45 → 1818.45 |
+| 522 | 4 | 4217.00 | 2516.15 → 2519.60 | 2858.40 → 2855.50 |
+| 783 | 2 | 9491.30 | 5668.00 → 5664.65 | 6549.40 → 6546.90 |
+| 1305 | 2 | 28802.10 | 18152.20 → 18155.80 | 19538.75 → 19532.10 |
+
+At 261, half diffusion fell 513.3 → 506.4 ms. In a separate
+eight-block BAAB repeat, diffusion fell 516.45 → 510.90 ms and
+the forward fell 987.95 → 982.60 ms. Comparing the two-call means
+within each block, 13 of 14 blocks favored the fixed widths.
+Four-length geometric means were 1.64113× and 1.45097×. Adding
+390 gave 1.63769× and 1.44542×. All 1,672 candidate output files
+in the main sweep matched bytewise. All 285,373 half launches
+resolved with zero narrow instructions. AF3, EF2 and AF2 gates
+passed using the local CCD cache for the AF3 bond check.

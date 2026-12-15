@@ -1,5 +1,6 @@
 // H100 AF3 diffusion projection probe, microseconds per call.
 // nvcc -arch=sm_90a -O2 --use_fast_math -std=c++17 dev/probes/dgemm90.cu -lcuda -lcublas -o /tmp/dg
+// Add -DPROBE_WAVE152 for the half output and down projections at 1280..1344 padded rows.
 // Add -DPROBE_QKV to compare persistent QKVG against cuBLAS at 1312, 2624, 3920 and 6528 rows.
 // for shape in '768 768' '768 1536' '3072 768'; do /tmp/dg 1312 $shape; done
 // M = round_up(5 * tokens, 16). Labels give warpgroups x rows and pipeline stages.
@@ -36,7 +37,7 @@ static cudaStream_t STREAM;
 static bool hopperKernels() { return true; }
 static bool fp8TriHopper() { return false; }
 #define lfExit exit
-#ifdef PROBE_QKV
+#if defined(PROBE_QKV) || defined(PROBE_WAVE152)
 #define LF_TLS
 #include <cuda_fp8.h>
 #include <map>
@@ -81,7 +82,17 @@ int main(int argc, char** argv) {
   CK(cudaStreamCreate(&STREAM));
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
-#ifdef PROBE_QKV
+#if defined(PROBE_WAVE152)
+  if (N != 768 || M < 1280 || M > 1344) return 2;
+  // Select the weight-prefetch kernel on both arms. Leave the
+  // launches serialized here. diff_chain.cu exercises graph overlap.
+  diffpdl::specialized = true;
+  auto fixed = [](const half* x, const half* w, half* y, int rows, int, int k) {
+    if (k == 768) launchWave<152, 768>(x, w, y, rows);
+    else launchWave<152, 1536>(x, w, y, rows);
+  };
+  std::vector<Arm> arms = {{"cublas", ref}, ARM(1, 152, 8), {"fixed152", fixed}};
+#elif defined(PROBE_QKV)
   int sms = 0;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
   if (N != 3072 || K != 768 || sms != 114) return 2;

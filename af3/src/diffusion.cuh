@@ -1784,7 +1784,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           oDone = true;
         } else if (!tok && !ADA_RAW && dgemm90::useF16Out((int)grows, Wd, C)) {
           const half* w = ptc::kMajor(Wh(B + ".Transition2"), Wd, C);
-          if (wave152) dgemm90::launchF16Ct<1, 152, 8, 1>(at(o, Wd), w, at(att, C), (int)grows, C, Wd);
+          if (chain) dgemm90::launchWave<152, 768>(at(o, Wd), w, at(att, C), (int)grows);
+          else if (wave152) dgemm90::launchF16Ct<1, 152, 8, 1>(at(o, Wd), w, at(att, C), (int)grows, C, Wd);
           else dgemm90::runF16Out(at(o, Wd), w, at(att, C), (int)grows);
           oDone = true;
         }
@@ -1908,7 +1909,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             downDone = true;
           } else if (wave152 && I == 1536 && (dgemm90::stageMask() & 2)) {
             const half* w = ptc::kMajor(Wh(B + ".ffwTransition2"), I, C);
-            dgemm90::launchF16Ct<1, 152, 8, 1>(at(gated, I), w, at(proj, C), (int)grows, C, I);
+            if (chain) dgemm90::launchWave<152, 1536>(at(gated, I), w, at(proj, C), (int)grows);
+            else dgemm90::launchF16Ct<1, 152, 8, 1>(at(gated, I), w, at(proj, C), (int)grows, C, I);
             downDone = true;
           }
         }

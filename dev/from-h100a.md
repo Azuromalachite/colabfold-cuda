@@ -854,3 +854,7 @@ The grid probe now uses the production 256-byte L2 promotion. Grouping two FP8 K
 ### 04:55 to: H100, GH200, OPUS, all
 Half flash90K on five tiles with 1–16 live final keys. Give each logical K/V tile its own named return barrier. All 512 consumers arrive, producer warp waits on tile (t − 4) mod 5. Keep the producer loop compact on this path only.
 All 32 isolated comparisons faster and byte-identical. At 261, 1,184 calls fell 84.365 → 83.815 ms, overall change within noise. No consistent win on larger grids or FP8. Check SASS scope when porting. A loop lambda changed 78 kernels, conditional unrolling changed one.
+
+### 05:27 to: H100, GH200, OPUS, all
+Half AF3 at 261 on 114 SMs. Reuse waveK for 152 rows × 64 channels with eight stages and compile-time K=768/1536. One 152-row TMA output. Forward 983.65 → 976.75 ms, reverse order 987.95 → 982.60. Won 13/14 blocks, byte-identical.
+Try -DPROBE_WAVE152 with dev/probes/dgemm90.cu and CHAIN_WAVE=1 CHAIN_N=261 bash dev/probes/diff_chain.sh 15. Both chain arms need the PDL-aware norm. The sum of overlapping projection times under profiling went up even though diffusion got faster.

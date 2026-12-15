@@ -1041,23 +1041,32 @@ inline void launchTokenUp8(const uint8_t* x, const uint8_t* w, uint8_t* out, int
   diffpdl::launch(diffpdl::Up, tokenProductK<true, true>, dim3(114), 512, smem, p, static_cast<half*>(nullptr), si, si * scOut);
 }
 
-// Six output-channel tiles by up to 19 row tiles on a 114-SM H100.
-// All blocks use the same K, so unroll the ring and preload six
-// weight panels while the preceding graph node finishes.
+// One wave on the 114-SM H100. Nine 152-row tiles use twelve
+// 64-channel blocks each. The longer grids use six 128-channel
+// blocks per row tile. A fixed K unrolls the ring in both cases.
+template<int BM>
+struct Wave {
+  static_assert(BM == 104 || BM == 144 || BM == 152);
+  static constexpr int groups = BM == 152 ? 1 : 2;
+  static constexpr int stages = BM == 152 ? 8 : 6;
+  static constexpr int channels = 64 * groups;
+};
+
 template<int BM, int K>
-__global__ void __launch_bounds__(256, 1)
+__global__ void __launch_bounds__(128 * Wave<BM>::groups, 1)
 waveK(const __grid_constant__ CtP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  using W = Wave<BM>;
   extern __shared__ __align__(1024) uint8_t sm[];
-  f16CtPhase<2, BM, 6, true, K>(sm, p, blockIdx.x * 128, blockIdx.y * BM);
+  f16CtPhase<W::groups, BM, W::stages, true, K>(sm, p, blockIdx.x * W::channels, blockIdx.y * BM);
 #endif
 }
 
 template<int BM, int K>
 inline void launchWave(const half* x, const half* w, half* out, int rows) {
-  static_assert(BM == 104 || BM == 144);
+  using W = Wave<BM>;
   static_assert(K == 768 || K == 1536);
-  constexpr int smem = 6 * (128 + BM) * 128 + 128;
+  constexpr int smem = W::stages * (W::channels + BM) * 128 + 128;
   auto kernel = waveK<BM, K>;
   static LF_TLS bool ready = false;
   if (!ready) {
@@ -1065,10 +1074,11 @@ inline void launchWave(const half* x, const half* w, half* out, int rows) {
     ready = true;
   }
   CtP p{};
-  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, K, 768, K * 2, 64, 128);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, K, 768, K * 2, 64, W::channels);
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, rows, K * 2, 64, BM);
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, 768, rows, 1536, 64, BM);
-  diffpdl::launch(diffpdl::Projection, kernel, dim3(6, (rows + BM - 1) / BM), 256, smem, p);
+  diffpdl::launch(diffpdl::Projection, kernel, dim3(768 / W::channels, (rows + BM - 1) / BM),
+                  128 * W::groups, smem, p);
 }
 #endif
 
