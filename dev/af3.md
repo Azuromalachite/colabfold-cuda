@@ -4363,3 +4363,11 @@ At 522 the triangle attention is 28% of the fold (flashGrid2R 830 ms, gridInK 36
   1,423 calls of that cuBLAS kernel were two shapes, and the grid output's were the cheap ones (~490 us); the other 440
   (985 us, grid 3 x 1944) stay. Measured against the kernel's own calls, the INT8 form saves ~26 ms of 12 s. Attribute a
   library kernel's calls by shape before pricing a replacement.
+
+### The MSA's batch-2 projections (outer product mean left|right, pwa v|g) in L2-sized row chunks: lost (A100, 2026-12-15)
+
+Protenix-v2 at 261 tokens with 5CAJ's alignment: the OPM's left|right projection is one batch-2 GEMM over 725,319 rows
+(32 x 128 per set, the input shared, stride 0), 352 us a call on cuBLAS's 64x64 kernel, 98 calls = 34.5 ms. Split into
+sub-chunks so the second set would re-read its rows from L2: 32,768 rows -> cuBLAS takes a 64x128 kernel, 1,946 calls
+43.2 ms; 65,536 rows -> 64x64, 952 calls 40.6 ms; trunk 1,826/1,838 -> 1,845/1,849 ms, output byte-identical. The
+kernel is not bound by the double read (m = 32 fills half its 64-row tile); not taken.
