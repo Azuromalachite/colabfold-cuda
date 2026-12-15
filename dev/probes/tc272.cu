@@ -26,11 +26,11 @@ __global__ void fillPlanes(uint8_t* a, int n, int ld, int channels, unsigned see
   a[i] = col < n && row < n ? ((x & 128) | ((x >> 8) % 127)) : 0;
 }
 
-__global__ void comparePlanes(const uint16_t* ref, const uint16_t* test, int channels, unsigned* errors) {
+__global__ void comparePlanes(const uint16_t* ref, const uint16_t* test, int channels, unsigned* errors, int live) {
   const int i = blockDim.x * blockIdx.x + threadIdx.x;
   if (i >= 272 * 272 * channels) return;
   const int j = (i / (272 * 272) * 288 + i / 272 % 272) * 288 + i % 272;
-  if (test[i] != ref[j]) atomicAdd(errors, 1u);
+  if (i / 272 % 272 >= live ? test[i] != 0xffff : test[i] != ref[j]) atomicAdd(errors, 1u);
 }
 
 int main() {
@@ -60,15 +60,16 @@ int main() {
         fillPlanes<<<grid, 256, 0, STREAM>>>(b[j], n, ld, channels, 423 + n);
       }
       for (float scale : {1.f, 1.f / n}) {
+        int live = 272;
         auto run = [&](int j) {
-          if (j) tc272::contract(channels, scale, a[j], b[j], out[j]);
+          if (j) tc272::contract(channels, scale, a[j], b[j], out[j], live);
           else triContractTN(288, 288 * 288, channels, scale, a[j], b[j], out[j], true);
         };
         auto check = [&]() {
           unsigned bad = 0;
           CK(cudaMemsetAsync(errors, 0, sizeof(unsigned), STREAM));
           comparePlanes<<<channels * 272 * 272 / 256, 256, 0, STREAM>>>(
-              reinterpret_cast<uint16_t*>(out[0]), reinterpret_cast<uint16_t*>(out[1]), channels, errors);
+              reinterpret_cast<uint16_t*>(out[0]), reinterpret_cast<uint16_t*>(out[1]), channels, errors, live);
           CK(cudaMemcpyAsync(&bad, errors, sizeof(unsigned), cudaMemcpyDeviceToHost, STREAM));
           CK(cudaStreamSynchronize(STREAM));
           if (bad) {
@@ -79,6 +80,12 @@ int main() {
         run(0);
         run(1);
         check();
+        if (channels == 128) {
+          live = n;
+          CK(cudaMemsetAsync(out[1], 255, 272 * 272 * channels * 2, STREAM));
+          run(1);
+          check();
+        }
         if (n != 261 || scale != 1.f) continue;
         cudaGraphExec_t exec[2];
         constexpr int calls = 20, repeats = 15;
@@ -113,5 +120,5 @@ int main() {
       }
     }
   }
-  puts("All 64 shape and scale comparisons plus both graph replays matched.");
+  puts("All 64 full and 32 bounded comparisons plus both graph replays matched.");
 }

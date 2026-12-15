@@ -140,10 +140,12 @@ inline bool enabled() {
   return fp8TriHopper() && tri90::smCount() == 114 && fitsSmem(SMEM);
 }
 
-inline void contract(int C, float alpha, const void* a, const void* b, __nv_bfloat16* p) {
+inline void contract(int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, int live = 272) {
   Params pr;
   constexpr std::array<uint64_t, 2> strA = {272, 272 * 272}, strC = {544, 272 * 544};
-  const std::array<uint64_t, 3> dims = {272, 272, (uint64_t)C};
+  // Gated consumers read only live rows. Other callers still get the
+  // full padded plane. Keep complete 32-byte sectors on output.
+  const std::array<uint64_t, 3> dims = {272, (uint64_t)live, (uint64_t)C};
   pr.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dims, strA, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   pr.ma2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, dims, strA, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
   pr.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, dims, strA, { 128, (uint32_t)BROWS, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);

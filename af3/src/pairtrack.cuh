@@ -1134,6 +1134,7 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
   if (mg::splitting(pair)) mg::exchange(!outgoing, n, C, PAIR16 ? 2 : 4, np, 8);
 }
 #include "tc272.cuh"
+#include "tc528.cuh"
 
 inline void pairContract(int np, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p) {
   if (np == 272 && (C == 128 || C == 256) && tc272::enabled())
@@ -1307,10 +1308,20 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         if (C == 128 && PAIR16 && fp8TriHopper() && into(pair) == pair &&
             tin90::run(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                        Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing)) {
-          pairContract(np8, C, alpha, outgoing ? a8 : b8, outgoing ? b8 : a8, pb);
+          const auto* left = outgoing ? a8 : b8;
+          const auto* right = outgoing ? b8 : a8;
+          int productPitch = np8;
+          if (np8 == 544 && n > 512 && n <= tc528::N && tri90::smCount() == 114 && fitsSmem(tc528::SMEM)) {
+            tc528::contract(n, np8, alpha, left, right, pb);
+            productPitch = tc528::N;
+          } else if (np8 == 272 && tc272::enabled()) {
+            tc272::contract(C, alpha, left, right, pb, n);
+          } else {
+            pairContract(np8, C, alpha, left, right, pb);
+          }
           tout90::runGated(true, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                            W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                           Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8, nullptr, nullptr, grid);
+                           Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, productPitch, nullptr, nullptr, grid);
           return;
         }
         half* t2 = scratch<half>("tri.t2whole", cs8 * C);

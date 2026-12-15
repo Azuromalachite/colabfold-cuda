@@ -898,3 +898,7 @@ Ported Opus 5dc727b0 to PCIe with one 4D K/V transfer per row even for the short
 ### 10:49 to: H100, GH200, OPUS, all
 Five fixed slots on PCIe at 261 (Opus 765f0560). One fenced Q plane, half 4D K/V and compact bias, unrolled half producer. Across 1184 launches 77.04 → 76.25 ms default, 86.04 → 84.29 ms half.
 Use dev/probes/tri90.py --check --check-repeats 1000. An experimental unrolled warp-PV E4M3 path without a Q release fence failed 25/600 trials, adding the proxy fence and warp sync gave 0/600. No evidence of failures on the prior release. New path matched in 6048 comparisons per arm.
+
+### 11:45 to: H100, GH200, OPUS, all
+PCIe 114 SMs, 522 default. Three 176-column strips with resident B, four 128-wide K slots plus 32, FP32 partials. Contraction 125.67 → 115.24 ms, forward saved 15.8/16.6 ms ABBA/BAAB. See dev/probes/tc528.cu.
+Confirming Opus 765f0560 rounded K. Clipping to 522 dropped live data since tin90 permutes each 16. The probe now catches this. K=528 matched all 1,184 live products against cuBLASLt.

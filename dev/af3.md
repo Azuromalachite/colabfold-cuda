@@ -12708,3 +12708,108 @@ output files matched byte for byte. All five --no-fp8 traces
 resolved every kernel with zero narrow instructions. Default traces
 found narrow instructions at every length. AF3, EF2 and AF2 gates
 passed using local CCD records for the AF3 bond check.
+
+### Resident B with five fixed reduction slots at 513–528, H100 PCIe
+
+A 522-token default profile at 615b126f spent 126.23 ms on 1,184
+cuBLASLt triangle contractions, about 106.6 µs each. Counting
+two E4M3 inputs and one BF16 product for 128 channels gives
+71.6 µs at 1.949 TB/s for the live square, 77.7 µs at pitch 544
+for the padded square. The actual tiling reads some inputs more
+than once. Keep the current 544 pitch on input so tin90 runs
+unchanged. Use a 528-wide output with three 176-column strips.
+
+Experiments on synthetic finite E4M3 data, comparing live BF16
+cells against the original 544 cuBLASLt plan. Each ratio below
+compares launches in the same process, since the clock varies.
+
+* Clipping tout90's TMA product maps as in Opus 765f0560 saved
+  0.2% on the fused output probe at 522. Reducing the cuBLASLt
+  dimensions to 528 by 528 with K and pitch 544 took 122.63
+  vs 107.39 µs. A 528 by 522 product with pitch 528 and 522
+  physical rows took 119.86 vs 105.38. The GPU had no FP8
+  algorithm for unaligned M=522. At 390 the smaller logical
+  output gained 5–7% but at 783 and 1305 it was neutral.
+* Adapt the resident B partition of neon 7b554438. The initial
+  three consumer warpgroups with one continuous accumulator
+  took 93.84 vs 102.18 µs but changed 3,800,176 of 34,877,952 live
+  values. Use the tc272 reduction order, restarting the tensor
+  accumulator every 128 and adding partials in FP32.
+* Two consumers plus a full producer warpgroup fit the two sets of
+  88 accumulators per thread. A 32-thread producer instead spilled
+  448 bytes per thread with vector stores and 584 bytes with scalar
+  stores, taking 211.48 and 357.52 µs. Redistributing registers
+  (40 producer, 232 consumer) gave zero spills and 101.86 vs
+  100.83 µs, with direct stores. Keep three full waves of 114
+  strips and divide the remaining 42 strips across two blocks each.
+* Give each K slice a slot, so the four 128-wide and final 32-wide
+  tiles have a common phase and the last uses a quarter of the space.
+  The fixed slots gave 100.71 vs 102.74 µs, direct stores. Using
+  TMA stores alone gave 102.04 vs 101.79. Combining them with
+  the fixed slots gave 99.64 vs 103.20 µs with compact output.
+  Grouping the first two WGMMA chains gave 102.86 vs 104.82.
+* Only nine 64-row tiles have live outputs. The second consumer
+  can finish after tile eight. Neither consumer has to signal reuse
+  of the final slots. This gave 98.19 vs 105.10 µs. Independent
+  TMA issuers for A and B gave 97.53 vs 100.92. Keep one issuer.
+  Moving the zero-initialized temporary accumulator inside the K
+  loop caused 352 bytes of spills and C7512, 171.69 vs 105.09 µs.
+  Reuse one register array throughout the loop and start every
+  WGMMA chain with the accumulation flag cleared.
+
+Run the commands in dev/probes/tc528.cu. Release source gave
+101.79 vs 108.22 µs at 522, 1.42× the live HBM estimate, no spills.
+All 32 shape and scale comparisons and graph replay matched. The
+test also checks that padding rows retain their sentinel bytes.
+At 257–272 limit tc272's A/B row extent and product stores to live
+rows for the 128-channel gated path. The default 272 probe still
+checks all 64 full outputs, plus 32 bounded variants and graph replay.
+
+A local combined test ran the contraction immediately before the
+fused output and grid input in the toutgin90 harness. At 261/513/
+522/528 the old → new medians in µs were 99.97 → 99.46,
+359.15 → 352.36, 364.57 → 353.47 and 370.15 → 360.41.
+All live pair, QKV and bias buffers matched in 25 replays at each
+of the 32 lengths. Both gated product readers use live map extents
+and retain the physical strides.
+
+Keep the reduction width rounded up to 16. The transposed store in
+tin90 places columns in groups of 0,8,1,9,...,7,15. At 522 tokens
+physical column 522 can still contain a live value. A first build
+clipped K to n and passed tests using contiguous padding, but a
+shadow comparison on the same cuBLASLt inputs found 21,172,887
+different live BF16 cells on the first contraction. With K=528 all
+1,184 contractions matched in the 522 run. The standalone probe
+now models the permutation. Reverting the fix gave 6,845,710
+mismatches at 514. Opus 765f0560 also retains rounded K.
+
+Warm forward medians in ms on H100 PCIe. Compare 41a445f7 with
+this build in ABBA order, 6/4/4/2/2 blocks respectively, one
+complex per call, 11 passes, 200 steps and five samples. Ratios
+use the cached default 28175e1d median for both columns.
+
+| Tokens | Baseline | Default old → new | Half old → new | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 823.8 → 825.85 | 977.55 → 978.4 | 1.6605 | 1.4016 |
+| 390 | 2588.4 | 1601.6 → 1605.1 | 1822.7 → 1825.95 | 1.6126 | 1.4176 |
+| 522 | 4217.0 | 2505.2 → 2489.4 | 2838.1 → 2833.4 | 1.694 | 1.4883 |
+| 783 | 9491.3 | 5663.8 → 5675.75 | 6546.95 → 6550.5 | 1.6723 | 1.4489 |
+| 1305 | 28802.1 | 18184.2 → 18201.5 | 19579.35 → 19582.05 | 1.5824 | 1.4708 |
+
+Geometric means over 261/522/783/1305 were 1.6517× default and
+1.4521× half. Including 390 gives 1.6438× and 1.4451×. Only
+522 default improved consistently. The four other default medians
+regressed 0.1–0.25%. At 522 four BAAB blocks gave 2510.25 → 2493.65
+default and 2841.55 → 2842.55 half. Across six profiled calls per
+arm the contraction went from 125.67 to 115.24 ms, toutGin90K
+158.79 → 161.93, toutg90K 80.24 → 83.58 and grid attention
+477.76 → 472.46. Avoid attributing the full gain to the contraction.
+The compiler also changed a directK binary in each 522 trace,
+37.77 → 37.85 default and 167.56 → 166.44 half.
+
+The release contraction binaries matched the standalone probes.
+All 1,672 candidate files matched byte for byte, plus 190 files
+from alternating 522/261/522/261/522 in both modes. All five
+--no-fp8 traces resolved every kernel with zero narrow instructions.
+Default traces found narrow instructions at each length. AF3, EF2
+and AF2 gates passed with local CCD records for AF3 bonds.
