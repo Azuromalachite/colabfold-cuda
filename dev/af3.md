@@ -4371,3 +4371,12 @@ Protenix-v2 at 261 tokens with 5CAJ's alignment: the OPM's left|right projection
 sub-chunks so the second set would re-read its rows from L2: 32,768 rows -> cuBLAS takes a 64x128 kernel, 1,946 calls
 43.2 ms; 65,536 rows -> 64x64, 952 calls 40.6 ms; trunk 1,826/1,838 -> 1,845/1,849 ms, output byte-identical. The
 kernel is not bound by the double read (m = 32 fills half its 64-row tile); not taken.
+
+### Protenix-v2's f32 MSA transition on ti8w's INT8 widening at 128 channels: lost (A100, 2026-12-15)
+
+The MSA's transition (128 channels, I 512, ~725k f32 rows at 261 tokens with 5CAJ's alignment) is fusedTransitionK's one
+kernel, 2.02 ms a call x 33. Through ti8w (Mol-1's 192-channel MSA form, generalised to 128) plus the library's second
+GEMM: trunk 1,828 / 1,837 -> 1,865 / 1,867 ms - the gated rows written and read back (~0.8 GB a call) cost more than the
+INT8 widening saves. And gi8::rowsI8K (the 256-channel pair attention's LN + q/k/v/gate, 196 us x 1,149): Nsight Compute
+25% theoretical / 20% achieved occupancy (registers and shared memory each cap it at four blocks), memory 51%, SM 37% -
+latency-bound by its footprint, not by a launch setting.
