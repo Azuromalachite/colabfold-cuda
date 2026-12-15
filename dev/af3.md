@@ -4389,3 +4389,7 @@ family; a bf16 MSA (AF2's MSA16) is bounded from the same profile: the kernels t
 66.8 ms (fused, ~148 TFLOP/s), layerNormDual 26.8, the residual projection 22.9, msaEmbed 4.0 - are ~120 ms, so halving
 the bytes is at most ~60 ms of 2,738 (2.2%, realistically 30-40 ms), for a numerics change in every family's MSA stack
 (AF3's whole MSA module is 42 ms). Not built.
+Its pair attention output projection is a bf16 GEMM with the residual (beta 1) into the bf16 pair: per call 35 MB of
+attention output read, 35 MB of pair read and written - ~105 MB in 86 us, ~1.2 TB/s. Bandwidth-bound, so an INT8 form
+of the GEMM gains nothing; an s8 attention output would remove at most one stream of three (~17%) and change the flash
+kernel's output. Not built.
