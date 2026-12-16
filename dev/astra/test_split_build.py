@@ -1,0 +1,60 @@
+"""CPU checks for splitting the AF3 driver from the Hopper kernels."""
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from dev.astra import split_build as sb
+
+
+class SplitBuildTest(unittest.TestCase):
+    def test_device_edit(self):
+        for name, count in sb.HOT.items():
+            src = (sb.ROOT / 'af3/src' / (name + '.cuh')).read_text()
+            pos = src.index('{', src.index('__global__ void')) + 1
+            header = sb.declarations(src, count)
+            edit = src[:pos] + '\n  // changed kernel\n' + src[pos:]
+            self.assertEqual(header, sb.declarations(edit, count))
+            self.assertNotEqual(header, sb.declarations(src.replace('Params', 'ParamsNew'), count))
+            with self.assertRaises(ValueError):
+                sb.declarations(src, count + 1)
+
+    def test_specializations(self):
+        symbols = """
+                 U void fl90::flash90K<4, 3, __half>(fl90::Params)
+                 U void tk90::tok90K<2, 3, 2, true>(tk90::Params)
+                 U void glu90::lnPairE4K<256>(__nv_bfloat16 const*, float const*, float const*, unsigned char*, long long)
+                 U void glu90::glu90Fp8K<false>(glu90::Params8)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            files = sb.prepare(work)
+            with patch.object(sb, 'output', return_value=symbols):
+                grid, tok, glu = [p.read_text() for p in sb.units(work, files, 'af3.o')]
+            self.assertIn('const __grid_constant__ fl90::Params', grid)
+            self.assertIn('diffpdl::depend()', tok)
+            self.assertNotIn('void flash90K(', tok)
+            self.assertIn('lnPairE4K<256>(__nv_bfloat16 const*', glu)
+            self.assertIn('const __grid_constant__ glu90::Params8', glu)
+            with patch.object(sb, 'output', return_value=''):
+                with self.assertRaises(RuntimeError):
+                    list(sb.units(work, files, 'af3.o'))
+
+    def test_overlay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / 'cache'
+            overlay = Path(tmp) / 'headers'
+            overlay.mkdir()
+            files = sb.prepare(work)
+            driver = work / 'af3/src/flash90.cuh'
+            original = driver.read_bytes()
+            grid = files['flash90']
+            pos = grid.index('{', grid.index('__global__ void')) + 1
+            (overlay / 'flash90.cuh').write_text(grid[:pos] + '\n  __syncwarp();\n' + grid[pos:])
+            changed = sb.prepare(work, overlay)
+            self.assertEqual(driver.read_bytes(), original)
+            old, new = map(sb.device_sources, (files, changed))
+            self.assertEqual([name for name in old if old[name] != new[name]], ['flash90'])
+            (overlay / 'unknown.cuh').touch()
+            with self.assertRaises(ValueError):
+                sb.prepare(work, overlay)

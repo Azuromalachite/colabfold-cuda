@@ -321,6 +321,74 @@ Use `--timing-only` for a batch of arithmetic experiments, then
 run the accuracy checks separately. The printed ratios use the
 reference binary supplied to this invocation.
 
+### Relink a complete AF3 binary after a kernel edit
+
+For Hopper development on Linux with CUDA 12.8, GNU nm and g++,
+use a dedicated empty directory on executable storage. The first
+build compiles the driver once. Reuse the directory for subsequent
+edits to the bodies of flash90K, tok90K or the glu90 kernels.
+
+```bash
+cache=$(mktemp -d)
+python3 dev/astra/split_build.py --cache "$cache"
+# Edit a kernel in af3/src or supply replacements in a scratch directory.
+ideas=$(mktemp -d)
+cp af3/src/flash90.cuh "$ideas/"
+# Edit "$ideas/flash90.cuh" here.
+python3 dev/astra/split_build.py --cache "$cache" --overlay "$ideas"
+# Build the checkout again, without the overlay.
+python3 dev/astra/split_build.py --cache "$cache"
+```
+
+Use `"$cache/cf-af3"` for both arms of a timing comparison, copying
+the control binary to a separate path before the next build. Check
+the exit status first. On failure the last linked binary stays in
+place. The cache keeps one set of objects and takes about 122 MiB
+here. A lock serializes writers. Lower `--jobs` on smaller machines.
+
+The script keeps the host code and launch declarations in a scratch
+copy. It reads the unresolved specializations from af3.o, then
+compiles all of them from the real device bodies in 14 grid, six
+token and one GLU translation units. CUDA flags include -O1,
+--use_fast_math and per-thread default streams. The tool requests
+external template linkage explicitly. No device body is stubbed.
+Driver dependencies come from compiler dependency scans. Changes to
+signatures, host dispatch, shared helpers or layouts can rebuild the
+driver. Use a fresh cache when replacing the toolkit or system headers.
+The extractor assumes the current header structure and kernels with
+a closing brace in column zero. Run the CPU checks after editing it.
+
+```bash
+python3 -m unittest dev.astra.test_split_build
+```
+
+Observed wall times on 24 logical CPUs, including dependency checks
+and linking for the incremental runs, with bf1f792d as the control.
+
+| Build | Seconds |
+|---|---:|
+| Initial driver object alone | 436 |
+| All three device families with cached driver | 8.90 |
+| Reverse the four-head grid schedule | 8.14 |
+| Restore the four-head schedule | 8.17 |
+| Token kernel body edit | 5.67 |
+| GLU kernel body edit | 3.93 |
+| No source change, relink | 1.54 |
+
+The schedule edit changed the same 44 symbols as the production
+edit. The split build itself changed 58 of 1,407 kernel bodies
+relative to the ordinary build, including 12 outside these families.
+All 19 output hashes matched per call at 261 and 1,200 tokens in
+both modes with 11 passes and five samples. Confirm timing and
+accuracy on normal builds before publishing results.
+
+Native sm_90a builds already use --split-compile 0. With eight or
+more CPUs, build.sh also passes --threads 2 during compilation so
+the compute_90 and compute_90a passes can overlap. The link stays
+serial. A three-port build took 517 s compared with 679 s earlier
+under different CPU load. All 1,407 AF3, 667 AF2 and 964 EF2 kernel
+bodies matched, and all three gate suites passed.
+
 ### Relink after a host-only update
 
 A cpp/ pin can advance during a long timing sweep. In the temporary

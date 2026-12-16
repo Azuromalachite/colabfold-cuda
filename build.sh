@@ -55,6 +55,13 @@ if [ -n "$archs" ]; then           # every listed card's SASS, and the newest's 
   archflags+=" -gencode arch=compute_${archs##* },code=compute_${archs##* }"
   arch="sm_${archs// /,sm_}"; cc="multi"
 fi
+# Native sm_90a generates both compute_90 and compute_90a. On larger
+# hosts run those passes concurrently, in addition to splitting work
+# within each pass. Keep --threads off the link and small Colab hosts.
+compileflags="$archflags"
+if [ "$arch" = sm_90a ] && [ -z "$archs" ] && [ "$(nproc 2>/dev/null || echo 1)" -ge 8 ]; then
+  compileflags+=" --threads 2"
+fi
 rpath=(); [ -z "$rpath_dir" ] || rpath=(-Xlinker -rpath -Xlinker "$rpath_dir")
 # CUPTI's header (af3/src/profile.cuh; the library itself is loaded only for --profile): NVIDIA's runfile and .deb
 # toolkits put it in <cuda>/extras/CUPTI/include, which nvcc does not search; a conda toolkit has it in include/.
@@ -174,9 +181,9 @@ for port in "${ports[@]}"; do
   case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own)
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu")
-  ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
+  ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $compileflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
       -o "$out.o" >> "$log" 2>&1 \
-    && for x in ${others[@]+"${others[@]}"}; do $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" \
+    && for x in ${others[@]+"${others[@]}"}; do $prio nvcc -O1 -std=c++17 $compileflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" \
          ${defines[@]+"${defines[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 || exit 1; done \
     && until [ ${#link[@]} = 0 ] || [ "$(cat "$linkstamp" 2>/dev/null)" = "$linkwant" ]; do
          [ "$(cat "$linkstamp" 2>/dev/null)" != failed ] || { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
