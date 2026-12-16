@@ -16966,3 +16966,39 @@ packed guard and the original kernel at nine lengths. Unguarded
 Keep the test. The guarded kernel remains experimental. It duplicates
 the inner loop, requires additional synchronization and changes finite
 rounding. The synthetic timing does not measure end-to-end benefit.
+
+### Guarded token PV in complete forwards, 1000 tokens on H100 PCIe
+
+Built from 728309a8 with dev/astra/split_build.py. Building the
+control took 299.17 s including the driver. Replacing only attention
+took 11.27 s. Branching inside tok90K made 522 and 800 slower by
+5–7% without taking the fast path. Selecting a distinct specialization
+at dispatch fixed this. Synthetic 261/522/800 cases then matched
+output bytes and were within 0.3% in both modes. All eight guarded
+specializations used 80 registers and zero stack. Restricted the
+experiment to paired, noncompact, samples-first dispatch at 900–1400.
+
+One 1000-token complex with 1024 MSA rows, 11 passes, 200 steps,
+five samples, seed 0. Four timed calls per arm and precision in
+A/B/B/A server order with one warmup and two measurements per server.
+The control matched all 19 release output hashes per mode. Candidate
+outputs repeated within each mode but all 19 hashes changed.
+
+| Mode | Control total ms | Guarded total ms | Control diffusion ms | Guarded diffusion ms |
+|---|---:|---:|---:|---:|
+| Default | 8427.90 | 8419.60 | 1734.35 | 1728.40 |
+| --no-fp8 | 9552.10 | 9594.55 | 1987.80 | 1996.15 |
+
+Trunk drift dominated the initial half result. The first control
+trunk averaged 7147 ms and the last 7330 ms. After heat soak, CUPTI
+showed 4800 tok90 calls per forward. Mean kernel time over the last
+two forwards per server fell from 85.73 to 83.76 us default and 88.88
+to 86.20 us half. That saves 9.4 and 12.9 ms per forward, about 0.1%.
+The guarded kernels still took 2.46x and 2.39x the 34.1 and 36.0 us
+probe floors. The main flash90 specialization alone accounted for
+2987 and 2945 ms per forward, roughly seven times the token kernel.
+
+Drop this variant. The small gain on long inputs would require a
+second copy of the pipeline and handling register redistribution
+and barrier reuse on retry. No seed-spread or release validation
+was performed for this rejected prototype.
