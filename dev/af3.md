@@ -15332,3 +15332,87 @@ modes. Geometric means were 1.78087× and 1.52423×.
 | 522 | 4217.0 | 2312.60 → 2310.05 | 2711.65 → 2710.35 | 1.8255 | 1.5559 |
 | 783 | 9491.3 | 5240.40 → 5237.05 | 6151.95 → 6138.95 | 1.8123 | 1.5461 |
 | 1305 | 28802.1 | 16700.05 → 16716.50 | 18954.90 → 18941.00 | 1.7230 | 1.5206 |
+
+### H100A, reuse slot zero for wide 16-bit tails at 785–832
+
+At 800 tokens, a fourth half slot for even 32 live keys would need
+16 KiB. Three full stages take 96 KiB, resident bias 104 KiB, Q
+16 KiB and the ones tile 2 KiB. That leaves less than 9 KiB on
+H100. Return the thirteenth tile to slot zero of the ring. Slot
+zero now turns five times per item, slots one and two four times.
+Only slot zero needs item parity added to the barrier phase. Wait
+for its previous use on tile 13 even in the first item. The 16-key
+half tail and E4M3 keep their separate slot.
+
+Use the 4D K/V transfer from streamed half attention for all four
+rows at once. Each row group still loads Q with the swizzled half
+map. Issue the next Q after tile index 1. The producer waits for
+the previous Q to be read. Consumers can fetch resident bias before
+waiting for K/V. Drain the last value product even at full width.
+
+Paired flash16 probes against 9fc9478c with varied data, query
+bias, 114 blocks and 40×2 batches. First two rounds with 150 ms
+soak, then 250 ms for the final load scheduling comparison.
+
+| Schedule | 800 | 816 | 832 |
+|---|---:|---:|---:|
+| Reuse slot zero, rolled consumer | 0.962 | 0.960 | 0.968 |
+| Unroll the first 12 tiles | 1.040 | 1.031 | 1.036 |
+| Also load K/V for four rows at a time | 1.047 | 1.037 | 1.047 |
+| Load Q for four rows as well | 1.034 | 1.038 | 1.057 |
+| Four-row K/V, overlap full-width PV, wait later | 1.051 | 1.044 | 1.030 |
+| Also move the next Q one tile earlier | 1.058 | 1.052 | 1.056 |
+
+With 60 ms soak and three byte checks per arm, the final schedule
+matched all 48 lengths in both patterns. Geometric means were
+1.052× with ordinary biases and 1.120× with rising biases. At 800
+the ordinary kernel took 1432.11 → 1357.59 µs against floors of
+412.7 µs tensor, 337.3 µs HBM and 499.5 µs L2 (2.72× the largest).
+At 832 it took 1552.06 → 1464.13 µs (2.71× the L2 estimate).
+No spills on any tail. Controls at 769, 783, 784 and 833 matched.
+Both arms matched the reference snapshot through 1024 launches
+each at 785, 800, 801, 816, 817 and 832 with both patterns.
+
+The three standalone kernels on each side matched the release
+machine code. Only the new 32-key tail ran among changed kernels
+in the seven-size traces (1184 calls at 800, half). The compiler
+also changed nine other bodies. Both default and half passed
+seed spread at 261 and 522 against 704870d2 (12 seeds, 5 samples,
+anchor 42). No clipping with LF_E8_SAT=1 on the seven default
+forwards. All seven --no-fp8 traces resolved all kernels and
+reported zero narrow math or conversion hits. AF3, EF2 and AF2
+gates passed.
+
+Warm 800-token half medians in ms. One warmup block, two timed
+blocks per order. 11 passes, 5 samples, 200 steps and 1024 MSA
+rows. All 19 output hashes matched across all calls in each order.
+
+| Order (A = 9fc9478c) | Trunk ms before → after | Forward ms before → after |
+|---|---:|---:|
+| BAAB | 4730.30 → 4563.20 | 6416.65 → 6230.50 |
+| ABBA | 4787.45 → 4625.30 | 6492.50 → 6321.25 |
+
+All 266 sweep hashes matched 9fc9478c. The seven-size geometric
+mean against 28175e1 went from 1.47925× to 1.48444× in half and
+1.70442× to 1.70157× in default. No changed kernel ran in default.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 618.5 | 714.4 | 1.52433 | 1.31971 |
+| 400 | 2683.3 | 1541.6 | 1789.4 | 1.74059 | 1.49955 |
+| 600 | 5493.6 | 3219.6 | 3703.1 | 1.70630 | 1.48351 |
+| 800 | 9790.2 | 5587.2 | 6389.5 | 1.75226 | 1.53223 |
+| 1000 | 15623.0 | 8934.3 | 10273.6 | 1.74865 | 1.52069 |
+| 1200 | 23465.0 | 13834.6 | 15466.6 | 1.69611 | 1.51714 |
+| 1400 | 33648.5 | 19168.9 | 21986.5 | 1.75537 | 1.53042 |
+
+None of the four original sizes executed changed kernels in either
+mode. All outputs matched. The original geometric means were
+1.78339× and 1.52162×.
+
+| Tokens | 28175e1 | Default ms before → after | Half ms before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 767.25 → 768.60 | 930.10 → 929.70 | 1.7842 | 1.4750 |
+| 522 | 4217.0 | 2316.00 → 2315.10 | 2712.95 → 2714.85 | 1.8215 | 1.5533 |
+| 783 | 9491.3 | 5240.25 → 5255.55 | 6162.25 → 6159.40 | 1.8060 | 1.5409 |
+| 1305 | 28802.1 | 16689.55 → 16711.35 | 18938.05 → 18968.50 | 1.7235 | 1.5184 |

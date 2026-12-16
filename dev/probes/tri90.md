@@ -161,6 +161,17 @@ for stress in 0 1; do
 done
 ```
 
+For the half path at 785–832, `flash16` uses the four-row K/V
+descriptor when the kernel wraps its last tile to slot zero.
+The preceding layout reads separate K and V from the Q map.
+
+```sh
+export FLASH_VARY=1 FLASH_QBIAS=1
+for stress in 0 1; do
+  FLASH_STRESS=$stress flock /tmp/cf-lock python3 dev/probes/tri90.py flash16 --against 9fc9478c --short-batches --lengths 785 800 801 816 817 832 --check --check-repeats 1024
+done
+```
+
 `--check-repeats N` compares each output against the first reference
 snapshot before timing. A single check uses the CPU. With N > 1
 the first candidate still gets a CPU comparison, then a separately

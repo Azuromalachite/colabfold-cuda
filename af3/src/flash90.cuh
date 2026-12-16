@@ -292,12 +292,14 @@ struct RBLay {
   static constexpr int PLANE = BT / 2 * BIAS_B - (K8 ? 0 : BIAS_B - TAIL_BIAS);
   static constexpr int COMPACT_BYTES = 4 * (NST * KV_ROW + TAIL_ROW) + PLANE;
   static_assert(!COMPACT || (NO_GATE != K8 && NST == 4 && 2 * (NST * KV_ROW + TAIL_ROW + PLANE) <= COMPACT_BYTES));
-  // Thirteen tiles use four laps of a three-stage ring, then
-  // a separate final slot. Half fits by storing just 16 K/V rows.
-  static constexpr bool THIRTEEN = LONG_BIAS && BT == 13 && (LAST == 16 || K8);
+  // Thirteen tiles use four laps of a three-stage ring. The final
+  // tile fits a separate slot for E4M3 or 16 half rows. Wider
+  // half tails reuse slot zero instead.
+  static constexpr bool THIRTEEN = LONG_BIAS && BT == 13;
+  static constexpr bool WRAP13 = THIRTEEN && !K8 && LAST > 16;
   static_assert(!THIRTEEN || NST == 3);
-  static constexpr int EXTRA = THIRTEEN ? (K8 ? STG : STG / 4) : 0;
-  static constexpr int SLOTS = NST + FIXED + THIRTEEN;
+  static constexpr int EXTRA = THIRTEEN && !WRAP13 ? (K8 ? STG : STG / 4) : 0;
+  static constexpr int SLOTS = NST + FIXED + (THIRTEEN && !WRAP13);
   static_assert(!FIXED || COMPACT || (NST == 4 && SINGLE_BYTES + 4 * KV_ROW <= PAIRED_BYTES + 2 * KV_ROW));
   static constexpr int O_ONES = COMPACT ? COMPACT_BYTES : FIXED ? PAIRED_BYTES + 2 * KV_ROW : MIXED ? MIXED_RING : NST * STG + EXTRA + (KEEP_KV ? BT * KV_ROW : 0);
   static constexpr int O_QGS = O_ONES + 2048;
@@ -331,7 +333,7 @@ static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, bool JOIN_LONG = false, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false>
-__global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP_KV && D == 32 && NST >= 5) || (NO_GATE && !RB && !KEEP_KV) || (LONG_BIAS && BT == 13 && (TAIL_K == 16 || K8)) || (MIXED && NST == 4) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP_KV && D == 32 && NST >= 5) || (NO_GATE && !RB && !KEEP_KV) || (LONG_BIAS && BT == 13) || (MIXED && NST == 4) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, TAIL_K>;
@@ -364,12 +366,13 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
   constexpr int panel = NST == 6 && JOIN_LONG && !RB && !KEEP_KV ? BT : 0;
   static_assert(!panel || (K8 && (panel == 16 || panel == 20)));
   constexpr int lastTile = long13 ? 12 : BT / 2 - 1;
-  constexpr bool shortKV = compact || (long13 && !K8);
+  constexpr bool shortKV = compact || (long13 && !K8 && !L::WRAP13);
   // Fixed grids give the last tile its own slot. Full slots
   // wrap an even number of times at nine and thirteen tiles.
   auto slot = [](int t, uint32_t u) {
     if constexpr (panel) return t < panel ? (t & 3) : t - panel + 4;
     if constexpr (five) return t;
+    if constexpr (L::WRAP13) return t % NST;
     if constexpr (long13 || fixed) return t == lastTile ? NST : t % NST;
     return int(u % NST);
   };
@@ -378,6 +381,9 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
     // opposite phase. Each tail slot advances once per query.
     if constexpr (panel) return t < panel ? uint32_t(t / 4) + k * ((panel / 4) & 1) : k;
     if constexpr (five) return k;
+    // With a wide half tail slot zero turns five times per item.
+    // The other two slots turn four times and keep their phase.
+    if constexpr (L::WRAP13) return uint32_t(t / NST) + (t % NST == 0 ? k : 0);
     if constexpr (long13 || fixed) return t == lastTile ? k : uint32_t(t / NST);
     return u / NST;
   };
@@ -583,7 +589,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
         }
       }
       issueQG(0);
-      const int tIssueQ = (tiles > 2) ? 2 : (tiles - 1);
+      const int tIssueQ = L::WRAP13 ? 1 : (tiles > 2) ? 2 : (tiles - 1);
       for (; itemAt(k, qt, row0, h, cmb); ++k) {
         const int q0 = qt * TQ * BQ;
         if constexpr (RB && SPLIT_TAIL) {
@@ -600,7 +606,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = slot(t, u);
           const bool reuse = panel ? k || (t >= 4 && t < panel)
-                                  : fixed || long13 ? k || (t >= NST && t < lastTile) : u >= NST;
+                                  : fixed || long13 ? k || (t >= NST && (L::WRAP13 || t < lastTile)) : u >= NST;
           if (reuse) {
             if constexpr (named) {
               asm volatile("barrier.sync %0, 544;" :: "r"(2 + t) : "memory");
@@ -624,7 +630,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
           }
 #pragma unroll
           for (int r = 0; r < (KEEP_KV ? 0 : RR); ++r) {
-            if (r >= rowCount || (L::STREAM_HALF && r != 0)) continue;
+            if (r >= rowCount || ((L::STREAM_HALF || L::WRAP13) && r != 0)) continue;
             if constexpr ((matrixQ && !K8 && !ten) || L::STREAM_HALF) {
               // One head's K and V are adjacent panels in shared
               // memory. The third map axis steps by Wd halves in QKVG.
@@ -672,7 +678,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
   // to the small RF3 kernels made repeated 6MRR folds unstable.
   constexpr bool stream32 = D == 32 && !RB && !KEEP_KV && (NO_GATE || JOIN_LONG);
   constexpr bool uniformKV = !smallTail && (ten || MIXED || LONG_BIAS || stream32 || (D == 64 && ROW_HEADS));
-  constexpr bool lateWait = uniformKV && (ten || MIXED || (LONG_BIAS && K8));
+  constexpr bool lateWait = uniformKV && (ten || MIXED || L::WRAP13 || (LONG_BIAS && K8));
   static_assert(!lateWait || RB, "only resident bias can load before the K/V wait");
   const int bankRow = wg % 2 + (!paired && wg >= 2 ? 2 * L::BANK : 0);
   const uint32_t kvOff = fixed ? __shfl_sync(~0u, uint32_t(bankRow * KV_ROW), 0) :
@@ -846,7 +852,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
       // running max, accumulation order, and producer/consumer phase for every live key.
       static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
       static_assert(TAIL_K == 16 || D == 32);
-      constexpr bool overlap = L::PIPE && !shortQuery && SHORT_K;
+      constexpr bool overlap = L::PIPE && !shortQuery && (SHORT_K || L::WRAP13);
       // Two half maxima per register, as in tok90. On fixed-slot
       // grids, vote on the score pairs before merging the two rows.
       constexpr bool pairMax = ten || fixed || long13 || (stream32 && JOIN_LONG && SHORT_K && TAIL_K >= 32);
@@ -1095,8 +1101,8 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
           }
         }
         wgCommit();
-        // The narrow final tile has no successor to retire it.
-        if constexpr (!overlap || N < BK) {
+        // The final tile has no successor to retire it, even at full width.
+        if (!overlap || N < BK || (L::WRAP13 && !SHORT_K && lastStreamTile)) {
           wgWait0();
           fenceF(o); fenceF(l);
           if constexpr (named) releaseTile(t);
@@ -1388,7 +1394,7 @@ template <bool E8>
 inline void balancedQueries(const Params& p, int sms) {
   const int last = (p.n - 1) % BK + 1;
   // The E4M3 stage holds all 64 K/V rows. The compact half stage
-  // holds only 16, so keep its wider tails on the original ring.
+  // holds only 16, so wider half tails wrap to the first slot.
   if constexpr (E8) {
     if (p.n > 784 && p.n <= 13 * BK) {
       if (last <= 32) longBias<true, 32, 13>(p, sms);
@@ -1505,6 +1511,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && n <= 1400) {
           const int last = (n - 1) % BK + 1;
           if (n >= 769 && n <= 832) {
+            // The compact 16-row tail was dispatched above. Transfer
+            // all four rows of the wide half stage with one TMA.
+            kvMap(p.mk8, BK, 4);
             balancedQueries<false>(p, sms);
             continue;
           }

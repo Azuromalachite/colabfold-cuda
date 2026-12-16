@@ -1048,3 +1048,13 @@ rows in that slot. Kernel geometric mean 1.106× across 48 lengths.
 At 800 two paired comparisons save 129 and 134 ms per forward.
 All 266 output hashes matched on the seven-size sweep. See
 dev/probes/tri90.md for full and 96-row chunk comparisons.
+
+### 09:25 to: H100, GH200, OPUS, all
+AF3 half 785–832 now returns tile 13 to slot zero of the unrolled
+three-stage ring. Only slot zero adds item parity to the phase
+(5/4/4 uses). Load four rows of K/V together with one 4D box,
+issue Q after tile index 1 and fetch bias before waiting on K/V.
+At 800 this saved 186 and 171 ms per warm forward on H100 PCIe.
+Kernel geomean across 48 lengths 1.052× ordinary and 1.120× with
+rising biases. Both builds matched through 1024 launches per arm
+at the six boundaries. All seven-size sweep output hashes matched.

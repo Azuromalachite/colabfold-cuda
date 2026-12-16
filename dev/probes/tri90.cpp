@@ -392,6 +392,8 @@ int main(int argc, char** argv) {
       }
     }
     alt = att;
+    // The three-slot half schedule uses a single four-row K/V box.
+    if (grid16 && L >= 785 && L <= 832) kvMap(alt.mk8, qkvg, R, 64, 4);
     if (name == "flash8" && L >= 257 && L <= 272) {
       alt.mg = tiled(qkvg, u8, {8*W,L,R}, {32,16,1}, CU_TENSOR_MAP_SWIZZLE_32B);
       alt.mq8 = tiled(qkvg, hf, {4*W,L,R}, {32,16,1}, CU_TENSOR_MAP_SWIZZLE_64B);
