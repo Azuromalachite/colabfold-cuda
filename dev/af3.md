@@ -14932,3 +14932,103 @@ passed on ae42108.
 | 522 | 4217.0 | 2311.75 → 2311.00 | 2712.55 → 2714.10 | 1.8248 | 1.5537 |
 | 783 | 9491.3 | 5244.50 → 5241.50 | 6152.20 → 6148.85 | 1.8108 | 1.5436 |
 | 1305 | 28802.1 | 17231.85 → 17208.45 | 18959.85 → 18959.10 | 1.6737 | 1.5192 |
+
+### 2026-12-16 H100 PCIe, aligning diffusion attention bias rows
+
+Opus 83265dd7 pairs two samples and two query tiles in one CTA,
+sharing bias across samples and K/V across queries. The same four
+warpgroups cover the fifth sample four queries at a time. On 114 SMs
+the persistent version won at 1,400 tokens but lost at 1,200. Probes
+below compare to 0ce3d792 with five samples and 16 heads.
+
+* Shorten the final products to 16, 32, 48 or 64 keys, reuse Q storage
+  per warp, and replace the persistent queue with one item per CTA.
+  At 1,000 / 1,200 / 1,400 the default ratios went from
+  1.066 / 0.882 / 1.125 to 1.128 / 0.968 / 1.194.
+* Overlap PV with the next bias load or QK. Both lost about 10% at
+  1,400. Redistributing registers with a full producer warpgroup
+  recovered little, even with 104 registers per consumer.
+* Put heads on grid.y, defer loading the gates, and try interleaving
+  sample pairs. Late gates reached 1.153 / 0.976 / 1.201.
+  The one-CTA-per-SM schedule needs 448 blocks at 1,400, almost
+  four full waves, but 400 at 1,200. At 1,400 it took about 145 us
+  against a compulsory HBM estimate of 57 us, about 2.5 times the
+  bound. The existing two-CTA schedule with aligned bias was as fast
+  here and faster at 1,000 and 1,200. Kept the existing schedule.
+
+A sweep across adjacent sizes exposed a separate issue. The old
+kernel took 94.97 us at 1,009 and 82.62 us at 1,020 despite identical
+tile counts and tail widths. A stride rounded to eight half values
+can start a 128-byte TMA row halfway through a 32-byte sector.
+Tested row alignments of 8, 16, 32 and 64 half values. On the old
+kernel at 1,000 they gave 96.14, 83.67, 80.42 and 80.23 us. At 1,200
+they gave 118.08, 117.00, 111.44 and 111.76 us. Chose 32 to limit
+extra storage to 24 half values per row. At 1,000 this costs about
+17.6 MiB over 24 blocks of 16 heads. Both the preparation and the
+full cache estimates include padding. Selection depends on device,
+head count and length (577–1,400), independent of sample count.
+
+The probe repacks the same logical bias rows for each layout.
+Ran flash-token8 and flash-token at 14 sizes, plus the compact QKV
+forms at 600, 1,000 and 1,400. With TOKEN_ROTATE=1, FLASH_VARY=1,
+TRI90_SOAK_MS=100 and FLASH_STRESS both off and on, all 68 cases
+matched byte for byte with --check --check-repeats 3. Selected
+ordinary timings in microseconds follow.
+
+| Tokens | Half elements per row | Default before → after | Half before → after |
+|---:|---:|---:|---:|
+| 600 | 600 → 608 | 39.38 → 36.72 | 40.58 → 38.57 |
+| 783 | 784 → 800 | 59.68 → 59.27 | 61.34 → 60.89 |
+| 1000 | 1000 → 1024 | 96.58 → 80.67 | 97.21 → 81.12 |
+| 1044 | 1048 → 1056 | 104.36 → 92.57 | 104.51 → 93.79 |
+| 1200 | 1200 → 1216 | 119.64 → 114.47 | 124.24 → 117.93 |
+| 1400 | 1400 → 1408 | 176.96 → 146.51 | 174.97 → 145.01 |
+
+Paired end-to-end AF3 comparison with the layout before (A) and
+after (B), 11 trunk passes, five samples, 200 steps, 1,024 MSA
+rows. One BAAB warmup round followed by one measured BAAB round.
+The medians below are milliseconds. All 19 output files matched
+for each length and mode across both processes and every call.
+
+| Tokens | Mode | Diffusion A → B | Forward A → B | Saved ms |
+|---:|---|---:|---:|---:|
+| 600 | 8-bit | 979.30 → 971.40 | 3304.30 → 3297.30 | 7.00 |
+| 600 | 16-bit | 1157.30 → 1147.95 | 3791.35 → 3786.20 | 5.15 |
+| 1000 | 8-bit | 1788.55 → 1729.55 | 9498.10 → 9431.10 | 67.00 |
+| 1000 | 16-bit | 2070.55 → 2016.10 | 10296.60 → 10250.20 | 46.40 |
+| 1200 | 8-bit | 2158.15 → 2135.35 | 14208.40 → 14183.75 | 24.65 |
+| 1200 | 16-bit | 2483.40 → 2457.90 | 15473.05 → 15451.65 | 21.40 |
+| 1400 | 8-bit | 2696.25 → 2580.30 | 20235.50 → 20098.90 | 136.60 |
+| 1400 | 16-bit | 3097.10 → 2974.15 | 22171.60 → 22057.75 | 113.85 |
+
+Using 1.0 at the three unchanged strides (200, 400, 800), the paired
+results estimate a 0.25% / 0.18% improvement in the seven-size mean.
+The independent sweep moved more in default because even 200, where
+the layout is unchanged, varied from 620.4 to 589.3 ms. Treat that
+variation separately. The table uses 28175e1 reference medians
+and one warmup plus three measured forwards on the same local MSA
+fixtures. Geometric means were 1.67071× default and 1.47420× half.
+All 266 prediction hashes matched the previous sweep.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 589.3 | 715.5 | 1.59986 | 1.31768 |
+| 400 | 2683.3 | 1541.6 | 1786.9 | 1.74059 | 1.50165 |
+| 600 | 5493.6 | 3293.4 | 3783.2 | 1.66806 | 1.45210 |
+| 800 | 9790.2 | 5717.5 | 6554.7 | 1.71232 | 1.49362 |
+| 1000 | 15623.0 | 9485.6 | 10261.5 | 1.64702 | 1.52249 |
+| 1200 | 23465.0 | 14171.0 | 15497.9 | 1.65585 | 1.51408 |
+| 1400 | 33648.5 | 20088.5 | 21998.7 | 1.67501 | 1.52957 |
+
+All 1,372 AF3 GPU kernel bodies matched the prior binary. The seven
+--no-fp8 traces resolved all 381,980 launches with zero narrow math
+or conversion instructions. Both modes passed seed spread at 261
+and 522 with LF_E8_SAT=1 clean. AF3, EF2 and AF2 gates passed at
+cpp 5fd2126. The four-size headline comparison follows.
+
+| Tokens | 28175e1 | Default ms before → after | Half ms before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 777.80 → 780.65 | 933.85 → 934.80 | 1.7566 | 1.4669 |
+| 522 | 4217.0 | 2314.95 → 2315.05 | 2712.75 → 2714.90 | 1.8216 | 1.5533 |
+| 783 | 9491.3 | 5235.30 → 5229.65 | 6157.85 → 6140.50 | 1.8149 | 1.5457 |
+| 1305 | 28802.1 | 17203.30 → 17210.30 | 18949.45 → 18944.65 | 1.6735 | 1.5203 |

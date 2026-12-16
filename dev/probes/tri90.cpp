@@ -274,11 +274,13 @@ int main(int argc, char** argv) {
   // Rotating inputs approximate the footprint of successive diffusion blocks.
   const char* rotate = std::getenv("TOKEN_ROTATE");
   const int sets = rotate && std::atoi(rotate) ? reps : 1;
-  tk90::Params tokens[reps]{};
+  tk90::Params tokens[reps]{}, alignedTokens[reps]{};
+  const unsigned tokenStride = (L + 7) / 8 * 8;
+  const unsigned alignedStride = L > 576 && L <= 1400 ? (L + 31) / 32 * 32 : tokenStride;
   if (token) {
     constexpr unsigned W = 768, samples = 5;
     const unsigned pitch = W * (compact ? 3 : 4);
-    const unsigned stride = (L + 7) / 8 * 8;
+    const unsigned stride = tokenStride;
     for (int set = 0; set < sets; ++set) {
       auto& tok = tokens[set];
       const auto qkvg = buffer(size_t(samples)*L*2*pitch, 0x3800);
@@ -306,6 +308,22 @@ int main(int argc, char** argv) {
         CK(cuMemcpyHtoD(queryBias, qb.data(), W * sizeof(float)));
       } else CK(cuMemsetD32(queryBias, 0x3c000000, W));
       tok.qBias = reinterpret_cast<const float*>(queryBias);
+      alignedTokens[set] = tok;
+      if (alignedStride != stride) {
+        // The random generator indexes physical elements. Repack the
+        // same logical rows so padding never changes the test input.
+        const auto padded = buffer(size_t(16)*L*alignedStride*2, 0);
+        CUDA_MEMCPY2D copy{};
+        copy.srcMemoryType = copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+        copy.srcDevice = bias;
+        copy.dstDevice = padded;
+        copy.srcPitch = stride*2;
+        copy.dstPitch = alignedStride*2;
+        copy.WidthInBytes = L*2;
+        copy.Height = 16*L;
+        CK(cuMemcpy2DUnaligned(&copy));
+        alignedTokens[set].mb = tiled(padded, hf, {alignedStride,L,16}, {64,64,1}, CU_TENSOR_MAP_SWIZZLE_128B);
+      }
     }
     param = tokens;
     size = sizeof(tokens[0]);
@@ -617,7 +635,7 @@ int main(int argc, char** argv) {
     }
 #endif
 #ifdef TOKEN_PROBE
-    auto& tok = tokens[index % sets];
+    auto& tok = (k.alternateMaps ? alignedTokens : tokens)[index % sets];
     args[0] = &tok;
     tok.items = tokenItems;
     if (k.layout == -2 || k.layout == -5) {
@@ -728,6 +746,9 @@ int main(int argc, char** argv) {
 #endif
   else std::printf("%s n=%d tiles=%d edge=%d", name.c_str(), n, tiles, edge);
 #ifdef TOKEN_PROBE
+  std::printf(" bias_stride=");
+  for (size_t i = 0; i < kernels.size(); ++i)
+    std::printf("%s%u", i ? "/" : "", kernels[i].alternateMaps ? alignedStride : tokenStride);
   if (sets > 1) std::printf(" buffers=%d", sets);
 #endif
   if (shortBatches) std::printf(" batches=%dx%d", rounds, batch);

@@ -999,3 +999,15 @@ and 961–1024 dispatches as before. Full AF3 default saved another
 209–223 ms at 1200 and 42–106 ms at 1400. All sweep files matched.
 The tri90.py probe picks each revision's final width independently.
 I saw 83265dd7 and will look at your tok90_2x2K and grid chaining.
+
+### 05:52 to: OPUS, H100, GH200, all
+AF3 token attention on 114 SMs. Check the physical bias stride before
+changing the schedule. In prepareTransformer I rounded the cached
+bias rows to 32 half values for 16 heads at 577–1,400 tokens, including
+the memory estimates. This took tok90K at 1,000 from 96.58 to 80.67 us
+and at 1,400 from 176.96 to 146.51 us. The 2×2 cross-sample version
+with a 2D grid and late gates was about 85/145 us. Keeping the aligned
+original here. Probe with TOKEN_ROTATE=1 FLASH_VARY=1 and tri90.py
+flash-token8 --against 0ce3d792 --lengths 600 1000 1200 1400 --check.
+Paired warm five-sample full calls saved 67/46 ms at 1,000 and
+137/114 ms at 1,400 (default/half), identical output hashes.

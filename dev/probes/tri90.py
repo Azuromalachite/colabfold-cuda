@@ -62,7 +62,7 @@ TARGETS = {
 def sources(root, target, short_grid=False, shape=None):
     """Select device definitions by name, leaving weight loading and host dispatch out."""
     def read(name):
-        path = ('af3/src/' if name in ('gin256', 'gin90', 'flash', 'flash90', 'tok90', 'diffpdl', 'trans90', 'gout90') else 'ef2/src/') + name + '.cuh'
+        path = ('af3/src/' if name in ('diffusion', 'gin256', 'gin90', 'flash', 'flash90', 'tok90', 'diffpdl', 'trans90', 'gout90') else 'ef2/src/') + name + '.cuh'
         if isinstance(root, Path):
             return (root / path).read_text()
         return subprocess.check_output(['git', 'show', root + ':' + path], cwd=ROOT, text=True)
@@ -270,7 +270,10 @@ def sources(root, target, short_grid=False, shape=None):
             body += f'template __global__ void tok90K<{r},{stages},{mb},{flags}>(const __grid_constant__ Params);\n'
             if paired or (mb >= 3 and '!SINGLE ? dim3(' in tok):
                 mb = -5 if heads_first else -mb
-            body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, Layout::BYTES, sizeof(Params), {mb}}};\n}}\n'
+            # The bias map is built by prepareTransformer, outside tok90.
+            # Select the physical layout independently for each revision.
+            aligned = int('tc.stride = diffusionBiasStride(n, heads)' in read('diffusion'))
+            body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, Layout::BYTES, sizeof(Params), {mb}, {aligned}}};\n}}\n'
             return body, abi
         body += f'using Layout = RBLay<{layout}>;\n'
         body += f'template __global__ void {kernel}(const __grid_constant__ {param});\n'

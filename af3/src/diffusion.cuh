@@ -1102,6 +1102,15 @@ struct TransformerCache {
 };
 inline LF_TLS TransformerCache TCACHE;
 
+// Token attention reads 64 half values per TMA row. Align the cached
+// rows to 64 bytes on the 114-SM H100 so a tile
+// spans four 32-byte sectors even when n rounds up to an odd multiple
+// of eight. Limit the extra storage to 24 half values per row.
+inline int diffusionBiasStride(int n, int heads) {
+  const bool aligned = n > 576 && n <= 1400 && heads == 16 && hopperKernels() && tri90::smCount() == 114;
+  return aligned ? (n + 31) / 32 * 32 : (n + 7) / 8 * 8;
+}
+
 inline void prepareTransformer(const float* pairCond, int n) {
   const std::string T = "diffusion.transformer";
   int C = (int)M.meta(T + ".channels"), Cc = (int)M.meta(T + ".condChannels"), Cz = (int)M.meta(T + ".pairChannels");
@@ -1161,7 +1170,7 @@ inline void prepareTransformer(const float* pairCond, int n) {
     }
   }
   // the pair logits of every block, from the (fold-constant) pair conditioning
-  tc.stride = (n + 7) / 8 * 8;
+  tc.stride = diffusionBiasStride(n, heads);
   tc.pn16 = nullptr; tc.kept = 0; tc.oneBlock = false;      // (an earlier fold's, in a resident process)
   // (recomputing costs a step time - 2.3 s of a 2096-token fold - so only where every block's biases would
   // not fit with room to spare)
@@ -1220,9 +1229,9 @@ inline void prepareTransformer(const float* pairCond, int n) {
   layerNormSlow(pairCond, pn, pairs, Cz, W(T + ".pairInputLayerNormScale"), nullptr);
   float* flat = scratch<float>("dt.flat", pairs * perSuper * heads);
   // per block: the f32 [h][i][j] logits for the precise path, or (f16 path) only the flash
-  // kernel's form - f16, scaled by log2(e), rows padded to 8 - which is half the bytes and all the
+  // kernel's form - f16, scaled by log2(e), rows padded for attention - which is half the bytes and all the
   // f16 path reads (the f32 set was 6.7 GB at 2088 tokens)
-  tc.stride = n <= 192 ? (n + 31) / 32 * 32 : (n + 7) / 8 * 8;
+  if (n <= 192) tc.stride = (n + 31) / 32 * 32;
   tc.pairLogits.assign(tc.nblocks, nullptr);
   tc.biasHalf.assign(tc.nblocks, nullptr);
   for (int b = 0; b < tc.nblocks; ++b) {
@@ -2321,18 +2330,18 @@ inline void dtap(const char* name, const float* d, size_t n) {
 }
 // what a streamed preparation holds that is pair-sized: the transformer's f16 LayerNorm'd pair, the encoder's pair
 // projection, and the one super block of biases a lazy transformer keeps (a step remakes the rest)
-inline size_t diffusionPrepBytes(size_t pairs) {
+inline size_t diffusionPrepBytes(size_t pairs, int n) {
   const std::string T = "diffusion.transformer";
   size_t Cz = (size_t)M.meta("diffusion.conditioning.pairChannels"), Cp = (size_t)M.meta("diffusion.encoder.pairChannels");
   size_t heads = (size_t)M.meta(T + ".heads"), perSuper = (size_t)M.meta(T + ".blocksPerSuperBlock");
-  return pairs * (Cz * 2 + Cp * 4 + perSuper * heads * 2);
+  return pairs * (Cz * 2 + Cp * 4) + perSuper * heads * n * diffusionBiasStride(n, heads) * 2;
 }
-// every block's pair logits held whole (what diff.biasesHeld asks): bf16, `heads` per block, rows padded to 8
+// every block's pair logits held whole (what diff.biasesHeld asks): f16, `heads` per block, including row padding
 inline size_t diffusionBiasBytes(size_t n) {
   const std::string T = "diffusion.transformer";
   size_t heads = (size_t)M.meta(T + ".heads"), perSuper = (size_t)M.meta(T + ".blocksPerSuperBlock"), nSB = 0;
   while (hasW(T + ".superBlocks." + std::to_string(nSB) + ".pairLogitsProjection")) ++nSB;
-  return nSB * perSuper * heads * n * ((n + 7) / 8 * 8) * 2;
+  return nSB * perSuper * heads * n * diffusionBiasStride(n, heads) * 2;
 }
 inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* trunkPair, const float* targetFeat,
                                       const float* seqMask, int n, bool pair16 = TRUNK_PAIR16) {
