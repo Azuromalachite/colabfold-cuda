@@ -134,6 +134,12 @@ int main(int argc, char** argv) {
   const bool compact = name == "flash-token-qkv" || name == "flash-token-qkv8";
   const bool token8 = name == "flash-token8" || name == "flash-token-qkv8";
   const bool token = compact || token8 || name == "flash-token";
+  const char* plateauEnv = std::getenv("TOKEN_PLATEAU");
+  const int plateau = plateauEnv ? std::atoi(plateauEnv) : 0;
+  if (plateau && (plateau < 1 || plateau > 2 || name != "flash-token" || compare)) {
+    std::fprintf(stderr, "TOKEN_PLATEAU=1 or 2 needs flash-token without --check\n");
+    return 2;
+  }
   const bool grid16 = name == "flash16";
   const bool wide = name == "flash8-full";
   const bool d64 = name == "flash64" || name == "flash64-gated";
@@ -291,7 +297,7 @@ int main(int argc, char** argv) {
 #ifdef TOKEN_PROBE
   // Rotating inputs approximate the footprint of successive diffusion blocks.
   const char* rotate = std::getenv("TOKEN_ROTATE");
-  const int sets = rotate && std::atoi(rotate) ? reps : 1;
+  const int sets = !plateau && rotate && std::atoi(rotate) ? reps : 1;
   tk90::Params tokens[reps]{}, alignedTokens[reps]{}, jointTokens[reps]{};
   const unsigned tokenStride = (L + 7) / 8 * 8;
   const unsigned alignedStride = L > 576 && L <= 1400 ? (L + 31) / 32 * 32 : tokenStride;
@@ -305,6 +311,20 @@ int main(int argc, char** argv) {
       if (varied) vary(qkvg, size_t(samples)*L*2*pitch);
       const auto bias = makeBias(16, stride);
       const Dims dims{pitch,L,samples};
+      if (plateau) {
+        // Q, K and gate are zero. With constant V every gated output
+        // is V/2. At the deferred rescale threshold the middle
+        // plateau can overflow a half accumulator before the final rise.
+        std::vector<uint16_t> q(size_t(samples)*L*pitch, 0), b(size_t(16)*L*stride);
+        for (size_t i = 0; i < q.size(); i += pitch)
+          std::fill_n(q.begin() + i + 2*W, W, plateau == 1 ? 0x5060 : 0x52e0);  // 35 or 55
+        for (size_t i = 0; i < b.size(); ++i) {
+          const unsigned col = i % stride;
+          b[i] = col < 64 ? 0 : col < L-64 ? (plateau == 1 ? 0x4500 : 0x4400) : 0x4e00;  // 0, 5 or 4, 24
+        }
+        CK(cuMemcpyHtoD(qkvg, q.data(), q.size()*2));
+        CK(cuMemcpyHtoD(bias, b.data(), b.size()*2));
+      }
       tok.mq32 = tiled(qkvg, hf, dims, {32,64,1}, CU_TENSOR_MAP_SWIZZLE_64B);
       tok.mq = tiled(qkvg, hf, dims, {16,64,1}, CU_TENSOR_MAP_SWIZZLE_32B);
       tok.mg = tiled(qkvg, hf, dims, {48,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
@@ -325,6 +345,7 @@ int main(int argc, char** argv) {
         for (int j = 0; j < W; ++j) qb[j] = ((j * 37 + set) % 257 - 128) / 512.f;
         CK(cuMemcpyHtoD(queryBias, qb.data(), W * sizeof(float)));
       } else CK(cuMemsetD32(queryBias, 0x3c000000, W));
+      if (plateau) CK(cuMemsetD32(queryBias, 0, W));
       tok.qBias = reinterpret_cast<const float*>(queryBias);
       alignedTokens[set] = tok;
       if (alignedStride != stride) {
@@ -723,7 +744,27 @@ int main(int argc, char** argv) {
                              (grid16 || streamed) && k.layout == 4 ? n*heads : blocks;
     CK(cuLaunchKernel(k.fn, launchBlocks,1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
   };
-  // Count GPU time in the same alternating batches as the measurement.
+  if (plateau) {
+    const auto out = outputs.at(0);
+    std::vector<uint16_t> data(out.bytes / 2);
+    bool failed = false;
+    for (auto& k : kernels) {
+      CK(cuMemsetD8(out.ptr, 0, out.bytes));
+      launch(k);
+      CK(cuCtxSynchronize());
+      CK(cuMemcpyDtoH(data.data(), out.ptr, out.bytes));
+      size_t nonfinite = 0, outside = 0;
+      const int expected = plateau == 1 ? 0x4c60 : 0x4ee0;  // 17.5 or 27.5
+      for (uint16_t bits : data) {
+        if ((bits & 0x7c00) == 0x7c00) ++nonfinite;
+        else if (std::abs(int(bits) - expected) > 16) ++outside;  // +/- 0.25
+      }
+      std::printf("plateau n=%d arm=%td elements=%zu nonfinite=%zu outside=%zu\n",
+                  n, &k - kernels.data(), data.size(), nonfinite, outside);
+      failed |= nonfinite || outside;
+    }
+    return failed ? 1 : 0;
+  }
   // Always discard at least one full round, even with no soak requested.
   const char* soakEnv = std::getenv("TRI90_SOAK_MS");
   const int soak = soakEnv ? std::atoi(soakEnv) : 0;

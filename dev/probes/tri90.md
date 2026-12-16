@@ -803,3 +803,22 @@ done
 
 Repeat with FLASH_STRESS=1. Use TOKEN_EARLY=1 at 200, 261, 320
 and 384 on the first two targets, and also 522 on flash-token8.
+
+### Detect overflow in token attention
+
+```bash
+for test in 1 2; do
+  TOKEN_PLATEAU=$test python3 dev/probes/tri90.py flash-token --lengths 600 1000 1400 || exit 1
+done
+```
+
+This runs one synthetic correctness check per kernel, with timing disabled.
+Use `--against` to check two kernels independently. Leave `--check` off.
+Q, K and gate are zero. The first 64 keys have zero log2 bias and
+the last 64 have +24. Test 1 uses +5 in the middle and V=35 throughout.
+Test 2 uses +4 and V=55. With constant V, normalized attention returns V
+and the sigmoid gate halves it. The probe checks every half output
+against V/2 within 0.25 and reports nonfinite values separately.
+The tolerance allows rounding over many tiles. This test catches
+overflow that propagates to the output. It cannot certify intermediate
+range or substitute for accuracy checks.

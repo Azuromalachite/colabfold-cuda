@@ -16905,3 +16905,29 @@ before that norm started. The atom encoder overlaps this work.
 The epilogue changes rounding. Drop the per-step variant. The
 all-level schedule separately benefits from reusing weights over
 many rows, but uses considerably more scratch.
+
+### Paired token attention with packed FP16 PV, H100 PCIe, Dec 16
+
+Synthetic five-sample flash-token probes against 24670f2e. Two CTAs
+per SM, three stages, two query tiles. Used TOKEN_ROTATE=1, FLASH_VARY=1,
+FLASH_QBIAS=1 and TRI90_SOAK_MS=100. No production change.
+
+* FP16 PV with strict running max took 155.80 vs 145.48 us at 1400.
+  Rescaling more frequently than the FP32 control cost more than
+  shrinking the accumulator saved. A rising bias forcing both arms
+  to rescale reversed this to 1.040x.
+* Adding four to the new max and comparing directly to that value
+  reached 1.048x. NEON's +3.5 with 1.5 extra slack gave 1.035x.
+* Moving one quarter of packed exponents to the quadratic path gave
+  140.73 vs 149.21 us with +4/0, 2.19x the 64.3 us L2 floor.
+  Half of the exponents on that path gave only 1.025x. With FP32 PV,
+  quadratic fractions 1/8, 1/4 and 1/2 gave 1.009x, 1.006x and 0.978x.
+
+Reject unguarded FP16 PV. In TOKEN_PLATEAU=1 the +3.5/1.5 variant
+overflowed at 1000. In WARP's TOKEN_PLATEAU=2 the +4/0 quadratic
+variant overflowed at 1400. A separate instrumented build checked
+packed accumulators after each PV wait. Respectively 25,200 of
+81,920 and 21,120 of 154,880 warp-tile observations contained
+nonfinite values. Every final output was nonfinite in both cases.
+These are constructed inputs. A future FP16 path needs a range bound
+or a tested recovery path including checks before output conversion.
