@@ -80,7 +80,7 @@ struct Kernel {
   CUmodule mod;
   CUfunction fn;
   int threads, smem, layout = 0, streamTail = 0;
-  bool alternateMaps = false;
+  bool alternateMaps = false, alignedGrid = false;
   std::vector<float> times;
   std::vector<double> millijoules;
   Kernel(const char* path, int size) {
@@ -92,7 +92,7 @@ struct Kernel {
     CUdeviceptr cfg;
     size_t bytes;
     CK(cuModuleGetGlobal(&cfg, &bytes, mod, "config"));
-    int values[6]{};
+    int values[7]{};
     if (bytes < 3 * sizeof(int) || bytes > sizeof(values) || bytes % sizeof(int)) std::exit(1);
     CK(cuMemcpyDtoH(values, cfg, bytes));
 #ifdef TRANS_PROBE
@@ -104,6 +104,7 @@ struct Kernel {
     layout = values[3];
     alternateMaps = values[4];
     streamTail = values[5];
+    alignedGrid = values[6];
     CK(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem));
   }
 };
@@ -246,6 +247,21 @@ int main(int argc, char** argv) {
     }
     return bias;
   };
+  auto repackBias = [&](CUdeviceptr bias, unsigned count, unsigned stride, unsigned pitch) {
+    // The random generator indexes physical elements. Repack the
+    // same logical rows so padding never changes the test input.
+    const auto padded = buffer(size_t(count)*L*pitch*2, 0);
+    CUDA_MEMCPY2D copy{};
+    copy.srcMemoryType = copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+    copy.srcDevice = bias;
+    copy.dstDevice = padded;
+    copy.srcPitch = stride*2;
+    copy.dstPitch = pitch*2;
+    copy.WidthInBytes = L*2;
+    copy.Height = count*L;
+    CK(cuMemcpy2DUnaligned(&copy));
+    return padded;
+  };
   const bool varied = std::getenv("FLASH_VARY") && std::atoi(std::getenv("FLASH_VARY"));
   // Uniform values hide wrong row, head and key indices. Use an odd
   // period so adjacent tiles sample different data. Both packed E4M3
@@ -268,6 +284,8 @@ int main(int argc, char** argv) {
     }
   };
   fl90::Params att{}, alt{};
+  CUtensorMap gridBias[2]{};
+  const unsigned gridStride = (L + 7) / 8 * 8, alignedGridStride = (L + 31) / 32 * 32;
   const bool bothSliced = std::getenv("TRI90_BOTH_SLICED") != nullptr;
   std::vector<fl90::Params> slices, pairSlices;
 #ifdef TOKEN_PROBE
@@ -310,18 +328,7 @@ int main(int argc, char** argv) {
       tok.qBias = reinterpret_cast<const float*>(queryBias);
       alignedTokens[set] = tok;
       if (alignedStride != stride) {
-        // The random generator indexes physical elements. Repack the
-        // same logical rows so padding never changes the test input.
-        const auto padded = buffer(size_t(16)*L*alignedStride*2, 0);
-        CUDA_MEMCPY2D copy{};
-        copy.srcMemoryType = copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
-        copy.srcDevice = bias;
-        copy.dstDevice = padded;
-        copy.srcPitch = stride*2;
-        copy.dstPitch = alignedStride*2;
-        copy.WidthInBytes = L*2;
-        copy.Height = 16*L;
-        CK(cuMemcpy2DUnaligned(&copy));
+        const auto padded = repackBias(bias, 16, stride, alignedStride);
         alignedTokens[set].mb = tiled(padded, hf, {alignedStride,L,16}, {64,64,1}, CU_TENSOR_MAP_SWIZZLE_128B);
       }
     }
@@ -331,13 +338,17 @@ int main(int argc, char** argv) {
 #endif
   if (flash) {
     const unsigned D = d64 ? 64 : 32, W = D * heads;
-    const unsigned stride = (L + 7) / 8 * 8;
+    const unsigned stride = gridStride;
     const auto qkvg = buffer(size_t(R)*L*8*W, (grid16 || d64) && !gated ? 0x3800 : 0x2020);
     if (varied && (grid16 || streamed || d64 || name == "flash8" || wide)) vary(qkvg, size_t(R)*L*8*W);
     const auto bias = makeBias(heads, stride);
     att.mq = tiled(qkvg, hf, {4*W,L,R}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B);
     att.mg = tiled(qkvg, hf, {4*W,L,R}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    att.mb = tiled(bias, hf, {stride,L,heads}, {64,64,1});
+    att.mb = gridBias[0] = gridBias[1] = tiled(bias, hf, {stride,L,heads}, {64,64,1});
+    if (L > 832 && (grid16 || name == "flash-stream") && stride != alignedGridStride) {
+      const auto padded = repackBias(bias, heads, stride, alignedGridStride);
+      gridBias[1] = tiled(padded, hf, {alignedGridStride,L,heads}, {64,64,1});
+    }
     att.mk8 = tiled(qkvg, u8, {8*W,L,R}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
     att.mq8 = tiled(qkvg, u8, {8*W,L,R}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
     att.out = reinterpret_cast<void*>(output(size_t(R)*L*W*(gated ? 1 : 2)));
@@ -664,9 +675,11 @@ int main(int argc, char** argv) {
       f.tm_w = k.layout == 64 ? map64 : map32;
     }
 #ifdef FLASH_PROBE
+    if (grid16 || name == "flash-stream") att.mb = alt.mb = gridBias[k.alignedGrid];
     if (!slices.empty() && (bothSliced || &k == &kernels.back())) {
       if (k.layout != 1 && k.layout != 2) std::exit(2);
       for (auto& part : (k.layout == 2 ? pairSlices : slices)) {
+        part.mb = gridBias[k.alignedGrid];
         args[0] = &part;
         CK(cuLaunchKernel(k.fn, std::min(part.items, sms),1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
       }
@@ -759,6 +772,13 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i < kernels.size(); ++i)
     std::printf("%s%u", i ? "/" : "", kernels[i].alternateMaps ? alignedStride : tokenStride);
   if (sets > 1) std::printf(" buffers=%d", sets);
+#endif
+#ifdef FLASH_PROBE
+  if (L > 832 && (grid16 || name == "flash-stream")) {
+    std::printf(" bias_stride=");
+    for (size_t i = 0; i < kernels.size(); ++i)
+      std::printf("%s%u", i ? "/" : "", kernels[i].alignedGrid ? alignedGridStride : gridStride);
+  }
 #endif
   if (shortBatches) std::printf(" batches=%dx%d", rounds, batch);
   if (soak > 0) std::printf(" soak_ms=%d", soak);

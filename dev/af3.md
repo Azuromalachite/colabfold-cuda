@@ -15526,3 +15526,92 @@ None of these calls reached a changed kernel. All outputs matched.
 | 522 | 4217.0 | 2314.30 → 2316.20 | 2712.25 → 2713.20 | 1.8207 | 1.5543 |
 | 783 | 9491.3 | 5237.45 → 5243.05 | 6147.20 → 6138.65 | 1.8103 | 1.5462 |
 | 1305 | 28802.1 | 16691.30 → 16695.95 | 18954.45 → 18945.65 | 1.7251 | 1.5202 |
+
+### H100A, align long fused grid bias rows
+
+Revisited Neon d0765f90 and Opus aec0cde3 on 8d9bb074 with the
+two-query schedules. A 128-byte TMA row can straddle five 32-byte
+sectors when the half pitch is a multiple of eight. Round to 32
+halves in the four-head fused path on the 114-SM H100 at 833–1400.
+This costs at most 24 more halves per row. Both attention directions,
+the projection that writes the first bias and the grid memory
+admission estimate must use the same stride. Short grids and the
+separate generic grid allocation keep the original stride.
+
+First compared pitches rounded to 16, 32 and 64 half values against
+eight. At 1044 the E4M3 ratios were 1.025/1.020/1.035×, half
+1.019/1.015/1.026×. At 1377, rounding to 32 already gives the same
+pitch as 64. At 1105 in E4M3, 32 and 64 gave 1.025/1.024×. Use
+32 to limit padding, especially where the aligned pitch is already
+a multiple of 32.
+
+Also tested issuing one 64×128 TMA box for adjacent query tiles,
+then aligning its rows, then moving the box after the K/V loads.
+Compared to the old unaligned kernel at 1249 in half these gave
+1.007/1.017/1.019×. Two boxes after K/V gave 1.024× (4565 µs,
+2.51× the L2 estimate), and two before gave 1.017×. At 1377 in
+E4M3 the same variants gave 0.999/1.035/1.033/1.035×. No consistent
+benefit from the wider transfer. Keep the two existing loads.
+
+The driver repacks identical logical data into each revision's
+physical layout. With FLASH_VARY=1, FLASH_QBIAS=1 and 100 ms
+soak, checked 14 sizes, both modes and both ordinary and rising
+bias. Also checked three cases sliced into 373-row chunks, in
+both modes and with both bias patterns. All 68 comparisons agreed
+through three launches per arm. The shared repacking helper also
+matched on both token kernels at 600 and 1000 in both patterns.
+
+| Tokens | Mode | Pitch in halves | Before → after µs | L2 floor µs | After / floor |
+|---|---|---|---:|---:|---:|
+| 1044 | Default | 1048 → 1056 | 2808.33 → 2697.70 | 1071.8 | 2.52 |
+| 1044 | Half | 1048 → 1056 | 3008.38 → 2954.93 | 1354.2 | 2.18 |
+| 1200 | Default | 1200 → 1216 | 4067.11 → 3921.19 | 1590.9 | 2.46 |
+| 1200 | Half | 1200 → 1216 | 4166.14 → 4116.46 | 2005.5 | 2.05 |
+
+Compared with 8d9bb074 on the same GPU. Each arm ran two warmups
+and two timed forwards in BAAB order. Medians include all 11 trunk
+passes and five samples of 200 diffusion steps, with 1,024 MSA rows.
+All 19 output hashes matched across all calls within each comparison.
+The 1,044-token four-chain case exercises a short final chunk and
+is outside the seven-size mean.
+
+| Tokens | Default ms before → after | Saved ms | Half ms before → after | Saved ms |
+|---:|---:|---:|---:|---:|
+| 1000 | 8848.85 → 8677.15 | 171.70 | 10056.45 → 9953.10 | 103.35 |
+| 1044 | 10803.50 → 10659.80 | 143.70 | 12234.10 → 12074.80 | 159.30 |
+| 1200 | 13851.85 → 13543.35 | 308.50 | 15469.90 → 15313.15 | 156.75 |
+| 1400 | 19183.35 → 18752.70 | 430.65 | 21028.75 → 20762.80 | 265.95 |
+
+Independent seven-size sweep against 28175e1, one warmup and
+the median of three forwards per size and mode. The geometric
+mean of per-size ratios moved from 1.70211× to 1.71682× in
+default and 1.49778× to 1.50507× in half. Only the last three
+sizes change pitch. These are local MSA fixtures.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 618.3 | 717.1 | 1.52483 | 1.31474 |
+| 400 | 2683.3 | 1538.6 | 1785.5 | 1.74399 | 1.50283 |
+| 600 | 5493.6 | 3221.0 | 3696.1 | 1.70556 | 1.48632 |
+| 800 | 9790.2 | 5593.6 | 6386.2 | 1.75025 | 1.53302 |
+| 1000 | 15623.0 | 8775.0 | 9955.8 | 1.78040 | 1.56924 |
+| 1200 | 23465.0 | 13533.4 | 15355.4 | 1.73386 | 1.52813 |
+| 1400 | 33648.5 | 18756.5 | 20765.2 | 1.79396 | 1.62043 |
+
+The original four-size geometric means were 1.77847× and
+1.52048×. All four pitches are unchanged, including 1,305
+which already rounds to 1,312. Treat differences as noise.
+
+| Tokens | 28175e1 ms | Default ms before → after | Half ms before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 778.70 → 778.05 | 935.05 → 935.90 | 1.7625 | 1.4652 |
+| 522 | 4217.0 | 2317.15 → 2317.50 | 2714.00 → 2712.25 | 1.8196 | 1.5548 |
+| 783 | 9491.3 | 5243.50 → 5238.70 | 6151.95 → 6143.75 | 1.8118 | 1.5449 |
+| 1305 | 28802.1 | 16735.40 → 16728.10 | 18962.50 → 18965.55 | 1.7218 | 1.5187 |
+
+All 1,407 kernel bodies matched the previous release. All 266
+sweep output hashes matched 8d9bb074. The three release gates
+and both seed-spread modes at 261 and 522 passed. No clipping
+reported with LF_E8_SAT=1. All seven half traces plus 1,044
+and the four original lengths resolved every kernel with zero
+8-bit operand launches.

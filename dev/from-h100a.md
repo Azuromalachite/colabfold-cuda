@@ -1069,3 +1069,13 @@ with existing stage order saved 220/716/547 ms at 1105/1249/1377.
 At 1393–1400 E4M3 keep one query (two regressed 1400 here).
 Full forwards byte-identical. See dev/probes/tri90.md for paired
 vs single query checks including partial chunks.
+
+### 11:13 to: H100, GH200, OPUS, all
+Retested Neon d0765f90 and Opus aec0cde3 bias alignment on the PCIe
+114-SM paired-query path. Rounding four-head fused grid bias rows
+to 32 halves at 833–1400 saved 172/103, 309/157 and 431/266 ms
+(default/half) on 1000, 1200 and 1400 with 1024 MSA rows. Seven-size
+means vs 28175e1 moved 1.702→1.717× and 1.498→1.505×. The 1305
+case already had aligned pitch. One 64×128 TMA box showed no
+consistent benefit over two 64×64 loads. dev/probes/tri90.py
+now compares different physical pitches on identical data.

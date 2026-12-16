@@ -2037,6 +2037,15 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
                         int ntr = 0) {
   return lnNormHeads(pair, norm, raw, rows, C, heads, pre + ".actNormScale", pre + ".actNormOffset", pre + ".pairBiasProjection", ntr);
 }
+// Keep each streamed bias row on a 64-byte boundary. The incoming
+// projection, both attention directions and the scratch estimate
+// must agree on this pitch, including when the row grid is split.
+inline int fusedGridBiasStride(int n, int heads) {
+  const bool aligned = heads == 4 && n > 13 * fl90::BK && n <= 1400 &&
+                       hopperKernels() && tri90::smCount() == 114;
+  return aligned ? (n + 31) / 32 * 32 : (n + 7) / 8 * 8;
+}
+
 // the pair's row `row` (of C channels) as a float* base in whichever storage PAIR16 says it has
 // Grid attention over the pair, rows (tr = false) or columns (tr = true), residual added.
 template <class T>
@@ -2050,7 +2059,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     // on the gate quarter), the flash kernel, and the output projection (with outputProjectionBias) added into
     // the pair (RoseTTAFold3 on 5CAJ: trunk 385.5 -> 295.2 ms warm / 428.4 -> 344.3 ms cold, -90.3 ms / -23.4%)
     if (C == 128 && Wd == 128 && heads <= 16 && gridFusedFits() && !RESIDUAL_UNTRANSPOSED) {
-      int stride = (n + 7) / 8 * 8;
+      const int stride = fusedGridBiasStride(n, heads);
       const bool fusedGin = grid && grid->done;
       half* bias = fusedGin ? grid->bias : scratch<half>("grid.bias", (size_t)heads * n * stride);
       std::string qkvg = qkvgWeight(pre, C, Wd, true);
@@ -2441,7 +2450,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         if (chain && extend && R == maxR && R < (size_t)n) {
           const size_t last = n % R ? n % R : R;
           const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +
-                               (size_t)heads * n * ((n + 7) / 8 * 8) * sizeof(half);
+                               (size_t)heads * n * fusedGridBiasStride(n, heads) * sizeof(half);
           if (last >= 64 && last * n >= (size_t)h90Min() * h90Min() &&
               !hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
               !hasW(pre + ".pairAttention2.gatingQueryBias") &&
@@ -2452,7 +2461,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         // layouts fit in one grid, including the 114-SM short case.
         const bool fiveTiles = n >= 257 && n <= 272 && tri90::smCount() == 114 && (!k8 || q8);
         if (R == (size_t)n && (fiveTiles || (n >= 320 && (!k8 || (q8 && n >= 384 && !shortTile))))) {
-          const int stride = (n + 7) / 8 * 8;
+          const int stride = fusedGridBiasStride(n, heads);
           const std::string gPre = pre + ".pairAttention1";
           const std::string qkvg = qkvgWeight(gPre, C, Wd, true);
           const std::string wb = paddedColumns(gPre + ".pairBiasProjection", C, heads, 16);

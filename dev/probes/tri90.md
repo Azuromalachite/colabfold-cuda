@@ -222,6 +222,18 @@ for kernel in flash16 flash-stream; do
 done
 ```
 
+Above 832 tokens the four-head `flash16` and `flash-stream`
+probes report each revision's physical bias stride in half elements.
+The driver copies the live columns of each row so that the rising
+bias pattern stays identical when padding changes.
+
+```sh
+export FLASH_VARY=1 FLASH_QBIAS=1 TRI90_SOAK_MS=100
+for kernel in flash16 flash-stream; do
+  FLASH_STRESS=1 flock /tmp/cf-lock python3 dev/probes/tri90.py "$kernel" --against 8d9bb074 --lengths 897 1000 1044 1200 1377 1400 --check --check-repeats 3
+done
+```
+
 For streamed grids above 1024 tokens, compare one full attention
 launch with a sequence of launches over disjoint rows. Both arms
 keep the full QKV and output allocations. The candidate splits

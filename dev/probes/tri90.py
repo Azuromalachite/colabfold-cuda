@@ -62,7 +62,7 @@ TARGETS = {
 def sources(root, target, short_grid=False, shape=None):
     """Select device definitions by name, leaving weight loading and host dispatch out."""
     def read(name):
-        path = ('af3/src/' if name in ('diffusion', 'gin256', 'gin90', 'flash', 'flash90', 'tok90', 'diffpdl', 'trans90', 'gout90') else 'ef2/src/') + name + '.cuh'
+        path = ('af3/src/' if name in ('diffusion', 'pairtrack', 'gin256', 'gin90', 'flash', 'flash90', 'tok90', 'diffpdl', 'trans90', 'gout90') else 'ef2/src/') + name + '.cuh'
         if isinstance(root, Path):
             return (root / path).read_text()
         return subprocess.check_output(['git', 'show', root + ':' + path], cwd=ROOT, text=True)
@@ -289,6 +289,13 @@ def sources(root, target, short_grid=False, shape=None):
             tail_config = ', Layout::FIVE || Layout::THIRTEEN'
         if target.startswith('flash-stream'):
             tail_config = f', 0, {shape if rows else 64}'
+        # The pitch is chosen by host dispatch. Carry it independently
+        # of the alternate Q/K/V map flag and the last product width.
+        if target in ('flash16', 'flash-stream') and tiles > 13:
+            if 'fusedGridBiasStride(' in read('pairtrack'):
+                if target == 'flash16':
+                    tail_config = ', 0, 0'
+                tail_config += ', 1'
         body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, {smem}, sizeof({param}), {query_count}{tail_config}}};\n}}\n'
         return body, abi
     if target == 'input':
