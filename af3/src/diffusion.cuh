@@ -1946,7 +1946,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           // side stream layout on the eager step too, before allocation is forbidden.
           const bool persistentUp = persistentQkv && !up;
           const bool ct = !up && !noResidual && (ctHalf || persistentUp);
-          const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2, ct);
+          const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2, ct, persistentUp);
           if (persistentUp) dgemm90::launchTokenProduct<true>(at(tn, C), wUp, at(gated, I), (int)grows);
           else if (ct) upsw90::runCt(at(tn, C), wUp, at(gated, I), (int)grows);
           else if (up) upsw90::runF16_3(at(tn, C), wUp, at(gated, I), (int)grows, C, I);

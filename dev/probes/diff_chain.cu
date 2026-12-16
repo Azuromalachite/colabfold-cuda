@@ -109,6 +109,12 @@ void bench(FILE* file, int mode = 0) {
   if (n < 200 || n > 1400) { fprintf(stderr, "expected 200..1400 tokens\n"); exit(2); }
   const int rows = Wide ? (5 * n + 15) / 16 * 16 : 5 * n, len = rows * D;
   const bool direct = Wide && getenv("CHAIN_DIRECT") && atoi(getenv("CHAIN_DIRECT"));
+  const bool persistent = getenv("CHAIN_PERSISTENT") && atoi(getenv("CHAIN_PERSISTENT"));
+  const int tiles = (rows + 191) / 192;
+  if (persistent && (E8 || Wide || !solo || (tiles != 14 && tiles != 21 && tiles != 34))) {
+    fprintf(stderr, "CHAIN_PERSISTENT needs isolated 16-bit up with 14, 21 or 34 row tiles\n");
+    exit(2);
+  }
   const bool longGrid = direct && rows > 33 * 192 && rows <= 34 * 192;
   if (direct && (solo || (!longGrid && (n < 519 || n > 537)))) {
     fprintf(stderr, "direct projection comparison expects a full chain at 519..537 or 1268..1305 tokens\n");
@@ -134,7 +140,7 @@ void bench(FILE* file, int mode = 0) {
     if constexpr (E8)
       upsw90::packUpW8K<<<size / 256, 256, 0, STREAM>>>(raw + j, up + j, 256.f, D, I, 2, ct && !quad, quad);
     else
-      upsw90::packUpW16K<<<size / 256, 256, 0, STREAM>>>(raw + j, up + j, D, I, 2, ct);
+      upsw90::packUpW16K<<<size / 256, 256, 0, STREAM>>>(raw + j, up + j, D, I, 2, ct, direct || persistent);
   }
   CK(cudaFree(raw));
   auto down = init<T>(blocks * D * I, E8 ? 8.f : 1.f / 32);
@@ -174,7 +180,7 @@ void bench(FILE* file, int mode = 0) {
       else if (ct) upsw90::runCt(x, up + i * size, z, rows, 1.f / 4096, 4.f);
       else upsw90::launchPers<128, 4>(x, up + i * 2 * D * I, z, rows, D, I, 1.f / 4096, 4.f);
     } else {
-      if (direct) dgemm90::launchTokenProduct<true>(x, up + i * size, z, rows);
+      if (direct || persistent) dgemm90::launchTokenProduct<true>(x, up + i * size, z, rows);
       else if (ct) upsw90::runCt(x, up + i * size, z, rows);
       else upsw90::launchPersF16<128, 4>(x, up + i * 2 * D * I, z, rows, D, I);
     }
@@ -321,7 +327,7 @@ void bench(FILE* file, int mode = 0) {
     printf("wave mode %d ", mode);
   }
   if (solo) printf("up only (PDL off) ");
-  printf("%d tokens %s ", n, quad ? "quad" : ct ? (E8 ? "short" : "transposed") : "original");
+  printf("%d tokens %s ", n, persistent ? "persistent" : quad ? "quad" : ct ? (E8 ? "short" : "transposed") : "original");
   printf("%d-bit mask %d median %.3f us/%s [%.3f, %.3f]\n",
          E8 ? 8 : 16, diffpdl::mask(), times[4], solo ? "up" : "chain", times.front(), times.back());
 }
@@ -343,7 +349,7 @@ static void checkPersistentUp() {
   if constexpr (E8) {
     upsw90::packUpW8K<<<W / 256, 256, 0, STREAM>>>(raw, gate32, 256.f, D, I);
   } else {
-    upsw90::packUpW16K<<<W / 256, 256, 0, STREAM>>>(raw, gate8, D, I, 2, true);
+    upsw90::packUpW16K<<<W / 256, 256, 0, STREAM>>>(raw, gate8, D, I, 2, true, true);
     upsw90::packUpW16K<<<W / 256, 256, 0, STREAM>>>(raw, gate32, D, I, 2, false);
   }
   std::vector<T> a((rows + 16) * I), b(a.size());
@@ -366,8 +372,7 @@ static void checkPersistentUp() {
         if (tiles == 7) upsw90::runCt(x, gate8, candidate, m, 1.f / 4096, 4.f);
         else dgemm90::launchTokenUp8(x, gate8, candidate, m, 1.f / 4096, 4.f);
       } else {
-        if (tiles == 14) upsw90::runCt(x, gate8, reference, m);
-        else upsw90::launchPersF16<128, 4>(x, gate32, reference, m, D, I);
+        upsw90::launchPersF16<128, 4>(x, gate32, reference, m, D, I);
         dgemm90::launchTokenProduct<true>(x, gate8, candidate, m);
       }
       CK(cudaStreamSynchronize(STREAM));

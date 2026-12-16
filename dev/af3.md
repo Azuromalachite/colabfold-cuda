@@ -14502,3 +14502,112 @@ resolved fully with zero narrow instructions. Both modes passed
 seed spread at 261 and 522 with LF_E8_SAT=1 clean. Those sizes
 serve as controls for the changed kernels. AF3, EF2 and AF2
 passed release gates with cached CCD and cpp/ e9a0817.
+
+### H100A diffusion token attention, output and loader scheduling
+
+Against 31bcd0bd, flash-token8 and flash-token, --check at 261
+and 522, FLASH_VARY=1 TOKEN_ROTATE=1 TRI90_SOAK_MS=300. Set
+TOKEN_EARLY=1 at 261 and for default at 522. With eight rotating
+buffers at 261 the default took about 15.6 µs vs 5.7 µs HBM and
+half took 17.1 vs 6.2 µs. At 522 both were near 33 µs vs 13.7
+and 14.7 µs respectively. All 106 comparisons matched every byte.
+
+* Adapted the final product overlap from Opus 6bae7e9b and Neon
+  0afec360. Normalize before retiring PV, load the gate early, or
+  do both in either order. Tried scalar and matrix gate loads.
+  At 522 early normalization alone gave 1.011× default and 0.987×
+  half. Doing both with matrix loads gave 1.004/0.993×. At 261
+  the best of eight was 1.002/1.003× across the two modes.
+* Split 48-wide writes into 32 and 16 channels. At 261 keeping
+  shared rows intact gave 0.987/0.991×. Splitting shared memory
+  too gave 0.997/0.983×. In half, stmatrix.x4 into two or three
+  planes gave 0.984 or 0.978×. All eight versions including
+  early normalization were slower at 522 too.
+* With the original pitch, three stmatrix.x4 stores gave 0.998×
+  half at 261 and 0.997× at 522. Omitting the output work in
+  wholly padded warps after the last PV gave 0.992/0.999× at
+  261. Direct two-element global stores gave 0.915/0.917× at
+  261 and 0.940/0.953× at 522.
+* Put Q, gate or both on a separate producer warp of the paired
+  schedule. At 522 those gave 1.002/0.999, 0.978/0.962 and
+  0.975/0.968×. With one producer per K/V ring slot they gave
+  0.982/0.974, 0.956/0.952 and 0.957/0.953×. All six lost on
+  default at 261, where half uses a different grid.
+
+Keep the existing kernel. The cost of the new store layouts and
+earlier gate transfers outweighed the work they could hide.
+
+### H100A AF3 diffusion, 16-bit SwiGLU direct stores
+
+Parent 31bcd0bd. The five-sample 14-, 21- and 34-tile grids
+run 4,800 up projections per fold. One lane used to receive
+four pairs interleaved with three other lanes. Permute the
+weights once so it owns eight consecutive output channels.
+Each consumer can now write three 16-byte vectors per row.
+This frees 36 KiB of shared memory and removes the store
+barriers. Use 48 KiB for an extra X and W stage. Preload
+one weight panel before waiting on X. Keep the 261-token
+and FP8 paths separate.
+
+Isolated CUDA graphs with 24 weight sets, PDL off. Means of
+two medians per arm in ABBA order, µs per projection. The
+scheduled tensor floor charges 192 × tiles × 768 × 3072 MAC
+at 371.6 TMAC/s, including the last partial tile.
+
+| Tokens | Parent | Direct | Direct + half accumulators and SiLU | Floor | Direct / floor |
+|---:|---:|---:|---:|---:|---:|
+| 522 | 31.26 | 28.60 | 27.15 | 17.07 | 1.68× |
+| 783 | 45.09 | 41.99 | 39.64 | 25.60 | 1.64× |
+| 1305 | 74.87 | 71.65 | 68.80 | 41.45 | 1.73× |
+
+At 522 the half arithmetic arm had its own parent at 30.36 µs.
+Keeping the TMA stores and changing arithmetic alone gave 28.86
+vs 30.32 µs. Allowing two outstanding product groups in that
+version cost 33.96 vs 30.54 µs. Direct stores with unchanged
+arithmetic took 29.93 µs with three stages, 29.82 with four
+when preloading all weights. At four stages, preloading zero,
+two or three panels took 29.51, 29.23 and 29.48 µs respectively.
+
+The integrated direct version matched the original persistent
+kernel byte for byte with every weight set at all three lengths.
+The independent check-up probe matched the generic reference on
+all 36 half and 139 FP8 row counts including 16 guard rows.
+See dev/probes/tri90.md for both probe commands.
+
+Release uses the exact arithmetic column. Warm forward medians
+in ms, parent → direct, one complex with 1,024 MSA rows, 11 trunk
+passes, 200 diffusion steps, five samples. BAAB after a warmup
+block, three measured blocks at 261 and 522 and one at longer
+lengths. Both ratios use the cached 28175e1 default baseline.
+
+| Tokens | Baseline | Default | --no-fp8 | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 756.45 → 757.10 | 933.20 → 933.15 | 1.8113 | 1.4695 |
+| 522 | 4217.0 | 2322.00 → 2320.30 | 2729.05 → 2723.50 | 1.8174 | 1.5484 |
+| 783 | 9491.3 | 5241.65 → 5247.55 | 6167.15 → 6155.50 | 1.8087 | 1.5419 |
+| 1305 | 28802.1 | 17520.95 → 17519.75 | 18993.00 → 18972.45 | 1.6440 | 1.5181 |
+
+Geometric means 1.7688× and 1.5192×. Default and 261 are
+controls. In half, diffusion saved 4.75, 6.05 and 9.05 ms at
+522, 783 and 1305. The compiler also changed directK at 522
+and longDirectK at 1305. Some variation came from the unchanged
+trunk. The full forward deltas include both effects.
+
+All 1,824 output file hashes matched. Traces resolved every kernel
+and found zero narrow instructions in all four --no-fp8 runs.
+Seed spread passed both modes with LF_E8_SAT=1 clean. At 261 the
+one-sided p values were 0.277/0.455. At 522 the full-complex
+and per-chain values were 0.633/0.491 and 0.420/0.354. The AF3,
+EF2 and AF2 gates passed with local CCD and cpp/ e9a0817.
+
+The packed arithmetic experiment remains separate. It passed
+seed spread at 261 and 522 in half with no ceiling hits. At 531
+tokens (244 + 256 + ATP), eight seeds and five samples each,
+the 33-bond mean/max RMS error was 0.04719/0.08063 Å on the
+parent and 0.04662/0.06501 Å with packed arithmetic. Against
+direct writes alone its 522/783 full calls saved 7.8/8.5 ms.
+The additional arithmetic change needs its own release checks.
+
+The pre-push check then found cpp/ 699f4f6. It adds ESM-C
+300M/600M download entries in featurise/fetch.h. Relinked the
+host objects for this pin and repeated the release checks.

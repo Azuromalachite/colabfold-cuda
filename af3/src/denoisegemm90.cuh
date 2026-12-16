@@ -1162,11 +1162,11 @@ template<bool Swi, bool E8 = false, bool Early = false>
 __global__ void __launch_bounds__(512, 1)
 tokenProductK(const __grid_constant__ TokenP<Swi> p, half* out, float si, float so) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  constexpr int M = 192, N = 192, ST = Swi ? 3 : 4;
+  constexpr int M = 192, N = 192, ST = E8 ? 3 : 4;
   static_assert(!E8 || Swi);
   constexpr int K = E8 ? 128 : 64, panels = 768 / K;
   static_assert(panels % ST == 0);
-  constexpr int A = M * 128, B = N * 128, Y = (Swi ? 1 : 0) * M * N / (E8 ? 2 : 1);
+  constexpr int A = M * 128, B = N * 128, Y = E8 ? M * N / 2 : 0;
   extern __shared__ __align__(1024) uint8_t sm[];
   auto x = sm;
   auto w = x + ST * A;
@@ -1184,9 +1184,9 @@ tokenProductK(const __grid_constant__ TokenP<Swi> p, half* out, float si, float 
     fence_barrier_init();
   }
   __syncthreads();
-  // QKVG needs only the first weight panel in flight. Fill the
+  // Half products need only the first weight panel in flight. Fill the
   // remaining slots with paired X and W requests after the wait.
-  constexpr int pre = Swi ? ST : (Early ? 1 : 0);
+  constexpr int pre = E8 ? ST : (Swi || Early ? 1 : 0);
   if constexpr (Swi || Early) {
     // Preload immutable weights before the preceding residual
     // update publishes X. The producer sets the expected bytes for both operands.
@@ -1224,7 +1224,7 @@ tokenProductK(const __grid_constant__ TokenP<Swi> p, half* out, float si, float 
   }
   asm volatile("setmaxnreg.inc.sync.aligned.u32 160;");
   const uint32_t ax = smem_u32(x + wg * 8192), aw = smem_u32(w);
-  // QKVG cycles each slot three times per tile, SwiGLU two or four.
+  // Half products cycle each slot three times per tile, FP8 twice.
   int phase = 0;
   for (int tile = blockIdx.x; tile < count; tile += gridDim.x) {
     const int m0 = M * (tile / (3072 / N));
@@ -1262,17 +1262,37 @@ tokenProductK(const __grid_constant__ TokenP<Swi> p, half* out, float si, float 
       continue;
     }
 
-    // Each consumer group owns a 64 x 192 or 64 x 96 output panel. Delay the
-    // reuse fence until after the next tile's matrix products.
-    constexpr int stride = E8 ? 32 : 64;
-    uint8_t* base = y + wg * (Y / 3);
-    const int srow = 16 * warp + (lane & 15);
-    if (warp == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
-    asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
+    if constexpr (Swi && !E8) {
+      // The weight permutation makes four pairs contiguous. Store 16 bytes
+      // per lane and spend the former output buffer on a fourth input stage.
+      const int col = n0 / 2 + (lane & 3) * 8;
 #pragma unroll
-    for (int col = 0; col < N / 64; ++col) {
-      const uint32_t addr = smem_u32(base + (64 * col + srow) * stride);
-      if constexpr (E8) {
+      for (int h = 0; h < 2; ++h) {
+        const int row = m0 + wg * 64 + warp * 16 + (lane >> 2) + 8 * h;
+        if (row >= p.M) continue;
+        auto pair = [&](int t) {
+          const float* a = acc + 8 * t + 2 * h;
+          return pack_h2(upsw90::silu_(a[0]) * a[4], upsw90::silu_(a[1]) * a[5]);
+        };
+#pragma unroll
+        for (int j = 0; j < N / 64; ++j) {
+          const int t = 4 * j;
+          *reinterpret_cast<uint4*>(out + row * 1536 + col + j * 32) =
+              make_uint4(pair(t), pair(t + 1), pair(t + 2), pair(t + 3));
+        }
+      }
+    }
+    if constexpr (E8) {
+      // Each group owns a 64 x 96 FP8 output panel. Delay the
+      // reuse fence until after the next tile's matrix products.
+      constexpr int stride = 32;
+      uint8_t* base = y + wg * (Y / 3);
+      const int srow = 16 * warp + (lane & 15);
+      if (warp == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+      asm volatile("bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
+#pragma unroll
+      for (int col = 0; col < N / 64; ++col) {
+        const uint32_t addr = smem_u32(base + (64 * col + srow) * stride);
         // The packer places four neighboring outputs in one lane.
         auto pair = [&](int t) {
           float* a = acc + 32 * col + t;
@@ -1282,35 +1302,23 @@ tokenProductK(const __grid_constant__ TokenP<Swi> p, half* out, float si, float 
         auto word = [&](int t) { return uint32_t(pair(t)) | (uint32_t(pair(t + 8)) << 16); };
         const int swizzle = (srow >> 2) & 1;
         stsm_x4(addr + (((lane >> 4) ^ swizzle) << 4), word(0), word(2), word(16), word(18));
-      } else {
+      }
+      asm volatile("fence.proxy.async.shared::cta; bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
+      if (warp == 0 && lane == 0) {
 #pragma unroll
-        for (int j = 0; j < stride / 32; ++j) {
-          float* a = acc + 32 * col + 16 * j;
-          auto pair = [&](int k) {
-            // Gate and value groups alternate every eight columns.
-            const int t = k < 4 ? k : k + 4;
-            return pack_h2(upsw90::silu_(a[t]) * a[t + 4], upsw90::silu_(a[t + 1]) * a[t + 5]);
-          };
-          const int swizzle = (srow >> 1) & 3;
-          stsm_x4(addr + (((2 * j + (lane >> 4)) ^ swizzle) << 4), pair(0), pair(2), pair(4), pair(6));
-        }
+        for (int col = 0; col < N / 64; ++col)
+          tma_store_2d(&p.tmOut64, base + col * 64 * stride, (n0 + col * 64) / 2, m0 + wg * 64);
+        asm volatile("cp.async.bulk.commit_group;" ::: "memory");
       }
     }
-    asm volatile("fence.proxy.async.shared::cta; bar.sync %0, 128;" :: "r"(wg + 1) : "memory");
-    if constexpr (Swi) if (warp == 0 && lane == 0) {
-#pragma unroll
-      for (int col = 0; col < N / 64; ++col)
-        tma_store_2d(&p.tmOut64, base + col * 64 * stride, (n0 + col * 64) / 2, m0 + wg * 64);
-      asm volatile("cp.async.bulk.commit_group;" ::: "memory");
-    }
   }
-  if (Swi && warp == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
+  if (E8 && warp == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
 #endif
 }
 
 template<bool Swi, bool Early = false>
 inline void launchTokenProduct(const half* x, const half* w, half* out, int rows) {
-  constexpr int smem = (Swi ? 3 : 4) * 384 * 128 + (Swi ? 192 * 192 : 0) + 128;
+  constexpr int smem = 4 * 384 * 128 + 128;
   static LF_TLS bool ready = false;
   if (!ready) {
     CK(cudaFuncSetAttribute(tokenProductK<Swi, false, Early>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
@@ -1321,8 +1329,7 @@ inline void launchTokenProduct(const half* x, const half* w, half* out, int rows
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, 768, rows, 1536, 64, 192);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, 768, 3072, 1536, 64, 192);
   if constexpr (Swi) {
-    makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, 1536, rows, 3072, 32, 64, CU_TENSOR_MAP_SWIZZLE_64B);
-    diffpdl::launch(diffpdl::Up, tokenProductK<true>, dim3(114), 512, smem, p, static_cast<half*>(nullptr), 1.f, 1.f);
+    diffpdl::launch(diffpdl::Up, tokenProductK<true>, dim3(114), 512, smem, p, out, 1.f, 1.f);
   } else if constexpr (Early) {
     // All seven row tiles fit in one wave. Wait for the norm before reading X.
     diffpdl::launch(diffpdl::Projection, tokenProductK<false, false, true>, dim3(112), 512, smem, p, out, 1.f, 1.f);

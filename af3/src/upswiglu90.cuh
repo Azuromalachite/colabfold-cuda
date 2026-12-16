@@ -660,15 +660,19 @@ upSwigluF16Pers1K(const __grid_constant__ PParams p) {
 }
 
 // Transpose [K][parts*Hd] half -> [parts*Hd][K] half interleaved in 32*parts-row tiles (exact, zero quantization)
-__global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, int parts = 2, bool ct = false) {
+__global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, int parts = 2, bool ct = false, bool direct = false) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)parts * Hd * K;
   if (e >= tot) return;
   const int row = (int)(e / (size_t)K);
   const int k   = (int)(e - (size_t)row * K);
-  const int group = ct ? 8 : 32;
+  const int group = (ct || direct) ? 8 : 32;
   const int t = row / (group * parts), sub = row - t * (group * parts);
-  const int col = (sub / group) * Hd + t * group + sub % group;
+  // For direct stores, group four consecutive gate/value pairs in each
+  // lane. Four lanes cover 32 channels without a shared memory transpose.
+  const int channel = direct ? (t / 4) * 32 + (sub % 8 / 2) * 8 + (t % 4) * 2 + (sub & 1)
+                             : t * group + sub % group;
+  const int col = (sub / group) * Hd + channel;
   dst[e] = w[(size_t)k * (parts * Hd) + col];
 }
 
@@ -799,15 +803,15 @@ inline bool useF16(int T, int K, int Hd) {
   static const bool on = hopperKernels() && !(getenv("LF_UPSW90_F16") && !atoi(getenv("LF_UPSW90_F16")));
   return on && T >= 64 && K >= 64 && (K & 63) == 0 && Hd >= 64 && (Hd & 63) == 0;
 }
-inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2, bool ct = false) {
+inline const half* packUpW16(const half* w, int K, int Hd, int parts = 2, bool ct = false, bool direct = false) {
   static LF_TLS std::map<std::pair<const half*, int>, half*> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
-  auto& dst = cache[std::make_pair(w, ct ? -parts : parts)];
+  auto& dst = cache[std::make_pair(w, direct ? parts + 8 : ct ? -parts : parts)];
   if (!dst) {
     const size_t tot = (size_t)parts * Hd * K;
     dst = wpool<half>(tot);
-    packUpW16K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, parts, ct);
+    packUpW16K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(w, dst, K, Hd, parts, ct, direct);
   }
   return dst;
 }

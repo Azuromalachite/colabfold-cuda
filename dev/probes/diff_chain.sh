@@ -24,6 +24,18 @@ if [[ ${1:-} == check-up ]]; then
   "$d/probe" check-up
   exit 0
 fi
+if [[ ${1:-} == persistent ]]; then
+  build_probe probe "${CHAIN_VARIANT:-af3/src}"
+  export CHAIN_CT=0 CHAIN_UP_ONLY=1 CHAIN_WAVE=0
+  for n in 522 783 1305; do
+    for layout in 0 1 1 0; do
+      CHAIN_N="$n" CHAIN_PERSISTENT="$layout" "$d/probe" 16 "$d/result"
+      if [[ -f $d/ref ]]; then cmp "$d/ref" "$d/result"; else mv "$d/result" "$d/ref"; fi
+    done
+    rm "$d/ref"
+  done
+  exit 0
+fi
 if [[ ${1:-} == quad ]]; then
   build_probe probe "${CHAIN_VARIANT:-af3/src}"
   export CHAIN_CT=0 CHAIN_UP_ONLY=1

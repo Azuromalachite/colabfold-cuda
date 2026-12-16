@@ -12,13 +12,13 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
-#define CK(op)                                                          \
-  do {                                                                  \
-    cudaError_t e = (op);                                               \
-    if (e != cudaSuccess) {                                             \
-      fprintf(stderr, "line %d %s\n", __LINE__, cudaGetErrorString(e)); \
-      exit(2);                                                          \
-    }                                                                   \
+#define CK(op)                                                                      \
+  do {                                                                              \
+    cudaError_t probeStatus = (op);                                                 \
+    if (probeStatus != cudaSuccess) {                                               \
+      fprintf(stderr, "line %d %s\n", __LINE__, cudaGetErrorString(probeStatus));   \
+      exit(2);                                                                      \
+    }                                                                               \
   } while (0)
 #define LF_TLS thread_local
 #define lfExit exit
@@ -194,7 +194,7 @@ int main(int argc, char** argv) {
       } else {
         auto launch = f ? tin90::run16 : tinbase::run16;
         if (!launch(true, pair, mask, gamma, beta, wp, wg, reinterpret_cast<bf*>(a[f]),
-                    reinterpret_cast<bf*>(b[f]), n, np, tr)) exit(4);
+                    reinterpret_cast<bf*>(b[f]), n, np, tr, nullptr, nullptr)) exit(4);
       }
     };
     run(0);

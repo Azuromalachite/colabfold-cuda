@@ -573,6 +573,16 @@ The projection uses independent random inputs and weights. For
 graph dependencies also compare a warm forward in each precision.
 See the [PTX and CUDA checks](../astra/HOPPER.md#read-the-ptx-isa-alongside-the-cuda-programming-guide).
 
+To compare 16-bit direct stores against the generic 32-channel packing,
+run the following probe. It checks every weight set byte for byte at
+522, 783 and 1305 tokens. The generic reference uses a different tile
+schedule, so use a binary built from the parent revision for speedups
+against the previous persistent kernel.
+
+```bash
+TMPDIR=/dev/shm flock /tmp/cf-lock bash dev/probes/diff_chain.sh persistent
+```
+
 ### Compare a scratch diffusion kernel to the checkout
 
 Set `CHAIN_VARIANT` to an absolute directory containing a modified
