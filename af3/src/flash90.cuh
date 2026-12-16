@@ -349,16 +349,25 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
   constexpr bool long13 = L::THIRTEEN;
   constexpr bool fixed = L::FIXED, compact = L::COMPACT;
   constexpr bool five = L::FIVE, compactBias = compact && !K8;
+  // With six streamed slots BT counts the full tiles before the
+  // final one or two. Four slots cycle and the last two never wrap
+  // within a query. This makes every full tile address constant.
+  constexpr int panel = NST == 6 && JOIN_LONG && !RB && !KEEP_KV ? BT : 0;
+  static_assert(!panel || (K8 && (panel == 16 || panel == 20)));
   constexpr int lastTile = long13 ? 12 : BT / 2 - 1;
   constexpr bool shortKV = compact || (long13 && !K8);
   // Fixed grids give the last tile its own slot. Full slots
   // wrap an even number of times at nine and thirteen tiles.
   auto slot = [](int t, uint32_t u) {
+    if constexpr (panel) return t < panel ? (t & 3) : t - panel + 4;
     if constexpr (five) return t;
     if constexpr (long13 || fixed) return t == lastTile ? NST : t % NST;
     return int(u % NST);
   };
   auto phase = [](int t, uint32_t u, uint32_t k) {
+    // After an odd number of laps the next query starts on the
+    // opposite phase. Each tail slot advances once per query.
+    if constexpr (panel) return t < panel ? uint32_t(t / 4) + k * ((panel / 4) & 1) : k;
     if constexpr (five) return k;
     if constexpr (long13 || fixed) return t == lastTile ? k : uint32_t(t / NST);
     return u / NST;
@@ -579,7 +588,8 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
 #pragma unroll (long13 ? 13 : named ? 5 : 1)
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = slot(t, u);
-          const bool reuse = fixed || long13 ? k || (t >= NST && t < lastTile) : u >= NST;
+          const bool reuse = panel ? k || (t >= 4 && t < panel)
+                                  : fixed || long13 ? k || (t >= NST && t < lastTile) : u >= NST;
           if (reuse) {
             if constexpr (named) {
               asm volatile("barrier.sync %0, 544;" :: "r"(2 + t) : "memory");
@@ -1081,7 +1091,14 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
         // A 16-key tail uses an exact tile count. Specializing the loop
         // folds the first softmax initialization and the ring offsets.
         // Keep the partial-query loop compact on the nine-tile FP8 path.
-        if constexpr (long13 || (MIXED && TAIL_K == 16 && BT <= 18 && !shortQuery)) {
+        if constexpr (panel) {
+#pragma unroll
+          for (int t = 0; t < panel; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
+          if (tiles > panel + 1) {
+            attend(panel, std::integral_constant<int, BK>{});
+            ++u;
+          }
+        } else if constexpr (long13 || (MIXED && TAIL_K == 16 && BT <= 18 && !shortQuery)) {
 #pragma unroll
           for (int t = 0; t < lastTile; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
         } else if constexpr (stream32) {
@@ -1261,13 +1278,15 @@ inline void resident8(const Params& p, int n, int sms, unsigned blocks) {
 // Above the resident bias limit, share one streamed bias tile over
 // four rows. A single query tile avoids an extra 64 queries when
 // the number of tiles is odd. The TMA ring still transfers full tiles.
-template <bool GATED, int LAST>
+template <bool GATED, int LAST, int PREFIX = 0>
 inline void streamRows8(const Params& p, int sms) {
-  constexpr int stages = GATED ? 4 : 5;
+  constexpr int stages = PREFIX ? 6 : GATED ? 4 : 5;
+  constexpr int cap = PREFIX ? PREFIX : 8;
+  static_assert(!PREFIX || !GATED);
   using OT = std::conditional_t<GATED, uint8_t, half>;
-  using Layout = RBLay<4, stages, 32, true, false, true, false, GATED>;
+  using Layout = RBLay<4, stages, 32, true, false, true, false, GATED, cap>;
   static_assert(Layout::BYTES <= 232448);
-  auto kernel = flash90K<4, stages, OT, 1, 32, true, false, true, false, false, GATED, LAST < BK, 8, false, !GATED, LAST>;
+  auto kernel = flash90K<4, stages, OT, 1, 32, true, false, true, false, false, GATED, LAST < BK, cap, false, !GATED, LAST>;
   static LF_TLS bool ready = false;
   if (!ready) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
@@ -1547,9 +1566,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 else keepKV<true, BK>(p);
                 continue;
               }
-              if (last <= 16) streamRows8<false, 16>(p, sms);
-              else if (last <= 32) streamRows8<false, 32>(p, sms);
-              else streamRows8<false, BK>(p, sms);
+              auto stream = [&](auto prefix) {
+                constexpr int full = decltype(prefix)::value;
+                if (last <= 16) streamRows8<false, 16, full>(p, sms);
+                else if (last <= 32) streamRows8<false, 32, full>(p, sms);
+                else streamRows8<false, BK, full>(p, sms);
+              };
+              if (qt1 == 17 || qt1 == 18) stream(std::integral_constant<int, 16>{});
+              else if (qt1 == 21 || qt1 == 22) stream(std::integral_constant<int, 20>{});
+              else stream(std::integral_constant<int, 0>{});
               continue;
             }
             // n > 512 (or AF3_FL_RB=0): 2 rows x 2 qt, 4 stages (tightened K8 slot + 0 dead gate regs)

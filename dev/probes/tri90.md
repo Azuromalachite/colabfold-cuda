@@ -293,6 +293,20 @@ python3 dev/probes/tri90.py flash-stream --against e6a098f2 --lengths 900 960 10
 FLASH_STRESS=1 python3 dev/probes/tri90.py flash-stream-gated --against e6a098f2 --lengths 980 1044 1305 --check
 ```
 
+For 1,025–1,152 and 1,281–1,400, the separate-gate FP8 probe
+selects the six-slot schedule independently in each revision that
+has it. The first 16 or 20 tiles cycle through four slots. Each
+of the final one or two tiles owns a slot. To test the boundary
+with uneven row groups, use
+
+```sh
+FLASH_VARY=1 FLASH_QBIAS=1 TRI90_SOAK_MS=300 python3 dev/probes/tri90.py flash-stream --against 7d9c4b8d --lengths 1025 1088 1089 1152 1153 1280 1281 1305 1344 1345 1400 --slice-rows 401 --both-sliced --short-batches --check
+```
+
+Here 401 rows matches the default AF3 chunk at 1,305. The same
+chunk elsewhere is a probe control. Add `FLASH_STRESS=1` and
+`--check-repeats 3` to exercise rescaling and repeatability.
+
 The printed floors apply to the candidate. The tensor estimate
 includes padded rows, queries and the executed final score tile.
 The L2 estimate charges a bias read per row group and K/V reads

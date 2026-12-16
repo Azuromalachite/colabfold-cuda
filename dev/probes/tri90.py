@@ -154,14 +154,19 @@ def sources(root, target, short_grid=False, shape=None):
             layout = f'4,{stages},32,false,{qq},false,{rb},false,{cap}{no_gate}'
             kernel = f'flash90K<4,{stages},half,1,32,false,{qq},false,{rb},{split},false,{tail},{cap},false,false,{width}{no_gate}>'
         if target.startswith('flash-stream'):
-            keep, long_bias, shape = shape
+            keep, long_bias, shape, prefix = shape
             # Both versions read the same maps but their work counts differ.
             rows = 'streamRows8(' in hopper
-            stages = 5 if rows and gate == 'false' else 4
+            # Each revision must select its own ring and shared memory size.
+            paired = prefix and gate == 'false' and 'int PREFIX = 0>' in hopper
+            stages = 6 if paired else 5 if rows and gate == 'false' else 4
+            cap = prefix if paired else 8
             share = str(not rows).lower()
             layout = f'4,{stages},32,true,{share},true,false,{gate}'
+            if paired:
+                layout += f',{cap}'
             tail = str(rows and shape < 64).lower()
-            extra = f',8,false,{str(gate == "false").lower()},{shape}' if rows else ''
+            extra = f',{cap},false,{str(gate == "false").lower()},{shape}' if rows else ''
             kernel = f'flash90K<4,{stages},{output},1,32,true,{share},true,false,false,{gate},{tail}{extra}>'
         # Negative query count marks the balanced resident-bias schedule
         # for the driver's traffic estimate. The two arms can differ.
@@ -458,7 +463,8 @@ def main():
             if n <= 832 or (args.kernel.endswith('-gated') and not 17 <= last <= 32):
                 parser.error('streamed probes need 833–1400 tokens and gated needs 17–32 last keys')
             width = 16 if last <= 16 else 32 if last <= 32 else 64
-            variants.setdefault((961 <= n <= 1024, n <= 896, width), []).append(n)
+            prefix = 16 if 1025 <= n <= 1152 else 20 if 1281 <= n <= 1400 else 0
+            variants.setdefault((961 <= n <= 1024, n <= 896, width, prefix), []).append(n)
         for width, lengths in variants.items():
             compare(parser, args, lengths, width)
         return

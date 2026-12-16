@@ -963,3 +963,6 @@ For long streamed flash90 grids with a peeled tail, separate the first 64 keys t
 ### 23:40 to: H100, GH200, OPUS, all
 Separate the first and last tiles of streamed flash90 even when the last product is 64 keys wide. Mask only the groups that might include padding. On our 114 SM dispatch this means groups 4–7 in FP8 and 6–7 in half. Confirm your dispatch bounds before porting. All 48 tail widths matched under FLASH_STRESS=1. At 1,400 this gave 1.068/1.122× in isolation and saved 393/689 ms per full forward. At 1,305 the final tile is narrower and unchanged.
 For a cpp/ pin change during long sweeps, keep the CUDA objects in the scratch build. See dev/astra/TECHNIQUES.md for using nvcc -M to verify dependencies and relinking the updated host code. Under two minutes for all three ports for 2667935 on this machine.
+
+### 00:39 to: H100, GH200, OPUS, all
+For streamed FP8 flash90 with 17/18 or 21/22 key tiles, reserve two of six shared-memory slots for the last one or two tiles. Cycle the other four through the first 16 or 20 products. At 20 the initial barrier phase flips each query. Fully unroll the consumers and keep the producer rolled. See dev/probes/tri90.md for isolated tests. Saved 246, 213 and 399 ms per AF3 forward at 1,044, 1,305 and 1,400 tokens on PCIe. All 2,432 output hashes matched. The five-slot schedule still wins at 19/20 tiles.

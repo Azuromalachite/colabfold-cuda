@@ -14258,3 +14258,86 @@ sections matched. The release passed AF3, EF2 and AF2 gates with
 cached CCD. Ten additional ABBA blocks on the relinked build at 261
 gave 777.35 → 777.90 and 938.65 → 936.65 ms, with 1,672 matching
 file hashes including the warmup block.
+
+### H100A six slots for two adjacent streamed grid sizes
+
+In streamed FP8 grid attention the same query issues a 64 × 64
+score product 20 times at 1,305. Before this change every consumer
+worked out the shared-memory addresses and barrier phases from a
+global tile counter modulo five. The previous timing sweep put
+the main attention calls at roughly 40% of long forward time.
+Measured with tri90.py against 7d9c4b8d, FLASH_VARY=1, FLASH_QBIAS=1,
+TRI90_SOAK_MS=300, --check --short-batches --slice-rows 401
+--both-sliced. Ratios divide total CUDA event times over 40 pairs.
+Use flash16 without slicing for the half controls.
+
+* Replace modulo with a rotating register holding a nibble per slot,
+  each containing the index and barrier phase. This created a loop
+  dependency. Ratios at 1,305 and 1,400 were 0.943/0.990×. Two
+  different wraparound counters gave 0.948/0.984 and 0.958/0.998×.
+  Limiting rotation to the producer recovered 1.001/0.999×. A
+  fixed-point counter using multiply-high on the consumer, producer
+  or both stayed within 0.2% of even.
+* Give the 21st tile its own slot. At 1,305, unrolling one, five,
+  ten and twenty consumer iterations gave 0.955, 1.009, 1.018 and
+  1.042× respectively. Fully unrolling the producer too gave
+  1.037×. Separating the first one, five or ten iterations from a
+  five-way unrolled loop gave 0.959, 1.021 and 1.017×.
+* Fit the same idea in the existing five slots by reusing slot zero
+  for the last tile. This makes the next query wait for the last
+  product. 0.977/0.970× default/half at 1,305. Spreading short
+  reuse distances across the loop gave 1.016/0.994×. In half,
+  adding a fifth slot by spending a Q slot and writing the result
+  from registers gave 1.002×. Delaying Q fetch recovered 1.008×.
+  Staging eight rows of output per warp gave 0.998–1.002×.
+  Keep the existing half schedule.
+* Share a four-slot ring and two tail slots across adjacent lengths.
+  The first 16 or 20 products make four or five laps. At five laps
+  the start phase flips between queries. Each tail slot advances
+  once per query. Both tails still have full capacity. Shared storage
+  fits in 227 KiB without reducing Q buffering or changing output.
+  Unrolling the producer four ways or fully gave 1.019/1.057 and
+  1.027/1.034× at 1,305/1,400 vs 1.023/1.062× with a rolled
+  producer. A three-slot ring with 18 full tiles for 19/20-tile
+  grids gave 0.988–1.000×. Extending the 16-tile ring to handle
+  these lengths gave 0.974–1.032×. Keep five slots at 19/20.
+
+Final probe against the production templates (dev/probes/tri90.md)
+matched at 27 lengths including the two unchanged controls 1,153
+and 1,280. The 25 affected cases gave 1.011–1.064×. At 1,305
+median 5,601.42 → 5,486.38 µs vs 2,073 µs L2 floor. At 1,400
+7,352.27 → 6,920.98 vs 2,512.8. With reversed arms, rising bias
+(FLASH_STRESS=1) and three checks per arm, all 12 lengths matched.
+Two stress timings favored the old code by 2.7% at 1,305 and
+2.8% at 1,376. Repeated rescaling is a different instruction mix.
+
+One warm BAAB block followed by three timed blocks at 261 and
+in default at 1,305 and 1,400, one timed block elsewhere. One
+complex, 1,024 MSA rows, --recycles=10 (11 passes), --samples=5,
+200 steps, --fast --seed=0. Median forward times in ms against
+7d9c4b8d. Both ratios use the same cached 28175e1 default baseline.
+
+| Tokens | Main | Default before → after | --no-fp8 before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 773.05 → 774.70 | 929.70 → 926.95 | 1.7701 | 1.4794 |
+| 522 | 4217.0 | 2320.45 → 2301.95 | 2723.15 → 2722.45 | 1.8319 | 1.5490 |
+| 783 | 9491.3 | 5218.10 → 5218.60 | 6179.75 → 6174.00 | 1.8187 | 1.5373 |
+| 1044 | 17593.3 | 11123.00 → 10877.20 | 12296.15 → 12285.80 | 1.6174 | 1.4320 |
+| 1305 | 28802.1 | 17733.35 → 17519.95 | 19143.15 → 19142.80 | 1.6440 | 1.5046 |
+| 1400 | 33614.7 | 20830.70 → 20431.40 | 22373.85 → 22368.40 | 1.6452 | 1.5028 |
+
+Four-length geomean (261, 522, 783, 1,305) 1.7646/1.5173×.
+The only changed kernels launched in default were the six-slot
+flash90K variants at 1,044, 1,305 and 1,400 (2,368, 4,736 and
+4,736 calls). At 1,305 the three blocks saved 204, 205 and 225 ms.
+At 1,400 they saved 389, 391 and 398 ms. Treat the short cases as
+controls. In half the compiler also changed directK at 522.
+All 2,432 output file hashes matched. Six --no-fp8 traces resolved
+fully with zero narrow instructions. Both modes passed seed spread
+at 261 and 522 with LF_E8_SAT=1 clean.
+
+After the timing sweep, synced cpp/ from 2667935 to e9a0817.
+None of the seven CUDA dependency lists included changed files.
+Rebuilt the host objects, relinked and compared all 1,369 AF3 GPU
+code sections byte for byte. All matched. AF3, EF2 and AF2 gates
+passed on the relinked binaries with the cached CCD.
