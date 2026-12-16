@@ -16931,3 +16931,38 @@ packed accumulators after each PV wait. Respectively 25,200 of
 nonfinite values. Every final output was nonfinite in both cases.
 These are constructed inputs. A future FP16 path needs a range bound
 or a tested recovery path including checks before output conversion.
+
+### Selective retry in the synthetic paired token probe, Dec 16
+
+The previous +4/0 quarter-quadratic trial gains about 6% at 1400
+before checking overflow. Test for any nonfinite packed PV value
+before the gate conversion. Retry the whole affected query pair with
+the original FP32 accumulator and softmax schedule. Same rotating
+five-sample settings as above. Timings include the check.
+
+* An inline second pass following a block vote took 156.35 vs 144.30 us
+  at 1400. The compiler reported up to 188 bytes of spill loads.
+* A separate repair launch reading one flag byte per active warp
+  avoided spills but cost 150.12 vs 149.16 us at 1400. Integer peak
+  reduction and three independent packed peak chains also lost.
+* Restore the producer and consumers to 80 registers before the vote
+  and redistribute on retry. An initial version without a warpgroup
+  barrier before the restore timed out at 600. With separate 128-thread
+  barriers and completed TMA barriers invalidated before reinitialization,
+  the probe ran without spills. The packed NaN-propagating max path took
+  144.59 vs 148.48 us at 1400, 2.25x the 64.3 us floor. Ratios were
+  1.003/1.015/1.034/1.012/1.027x at 600/800/1000/1200/1400.
+  The integer peak version reached 1.023x at 1400.
+
+TOKEN_PLATEAU=3 put the large values in one head of one sample.
+The +24 tail starts in the tile at 1216 for n=1343. At 1344 it
+moves to 1280, exposing the earlier complete tile sum of 67,100.
+Separate counters for both inline guards observed no retries at
+600/1000/1305/1343 and exactly 11 blocks in the intended head and
+sample at 1344/1345/1400. All three plateau checks passed for the
+packed guard and the original kernel at nine lengths. Unguarded
++4/0 produced exactly 67,200 nonfinite elements at 1400 in case 3.
+
+Keep the test. The guarded kernel remains experimental. It duplicates
+the inner loop, requires additional synchronization and changes finite
+rounding. The synthetic timing does not measure end-to-end benefit.

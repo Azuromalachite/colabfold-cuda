@@ -822,3 +822,10 @@ against V/2 within 0.25 and reports nonfinite values separately.
 The tolerance allows rounding over many tiles. This test catches
 overflow that propagates to the output. It cannot certify intermediate
 range or substitute for accuracy checks.
+
+Use `TOKEN_PLATEAU=3` for selective retry. This uses the bias from test 2
+with V=55 only for head zero of sample zero and V=35 elsewhere.
+The checker evaluates each output against its own expected value.
+At 1,400 tokens an unguarded +4/0 half PV failed on 67,200 of
+5,376,000 outputs. Include lengths 1343, 1344 and 1345 to straddle
+the first failing full tile and exercise a single live query group.

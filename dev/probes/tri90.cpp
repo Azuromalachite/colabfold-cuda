@@ -136,8 +136,8 @@ int main(int argc, char** argv) {
   const bool token = compact || token8 || name == "flash-token";
   const char* plateauEnv = std::getenv("TOKEN_PLATEAU");
   const int plateau = plateauEnv ? std::atoi(plateauEnv) : 0;
-  if (plateau && (plateau < 1 || plateau > 2 || name != "flash-token" || compare)) {
-    std::fprintf(stderr, "TOKEN_PLATEAU=1 or 2 needs flash-token without --check\n");
+  if (plateau && (plateau < 1 || plateau > 3 || name != "flash-token" || compare)) {
+    std::fprintf(stderr, "TOKEN_PLATEAU=1, 2 or 3 needs flash-token without --check\n");
     return 2;
   }
   const bool grid16 = name == "flash16";
@@ -317,7 +317,11 @@ int main(int argc, char** argv) {
         // plateau can overflow a half accumulator before the final rise.
         std::vector<uint16_t> q(size_t(samples)*L*pitch, 0), b(size_t(16)*L*stride);
         for (size_t i = 0; i < q.size(); i += pitch)
-          std::fill_n(q.begin() + i + 2*W, W, plateau == 1 ? 0x5060 : 0x52e0);  // 35 or 55
+          std::fill_n(q.begin() + i + 2*W, W, plateau == 2 ? 0x52e0 : 0x5060);  // 55 or 35
+        // Only sample zero, head zero should need recovery in case 3.
+        if (plateau == 3)
+          for (size_t i = 0; i < size_t(L)*pitch; i += pitch)
+            std::fill_n(q.begin() + i + 2*W, 48, 0x52e0);
         for (size_t i = 0; i < b.size(); ++i) {
           const unsigned col = i % stride;
           b[i] = col < 64 ? 0 : col < L-64 ? (plateau == 1 ? 0x4500 : 0x4400) : 0x4e00;  // 0, 5 or 4, 24
@@ -754,8 +758,11 @@ int main(int argc, char** argv) {
       CK(cuCtxSynchronize());
       CK(cuMemcpyDtoH(data.data(), out.ptr, out.bytes));
       size_t nonfinite = 0, outside = 0;
-      const int expected = plateau == 1 ? 0x4c60 : 0x4ee0;  // 17.5 or 27.5
-      for (uint16_t bits : data) {
+      constexpr size_t width = 16 * 48;
+      for (size_t i = 0; i < data.size(); ++i) {
+        const bool high = plateau == 2 || (plateau == 3 && i < width*L && i % width < 48);
+        const int expected = high ? 0x4ee0 : 0x4c60;  // 27.5 or 17.5
+        const uint16_t bits = data[i];
         if ((bits & 0x7c00) == 0x7c00) ++nonfinite;
         else if (std::abs(int(bits) - expected) > 16) ++outside;  // +/- 0.25
       }
