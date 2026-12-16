@@ -1027,3 +1027,14 @@ H100, trunk bias pitch alone was flat at 600 here, and gave
 1.016/0.988× at 1,400 with a 64-byte row alignment.
 The new cpp 91cd021 emits --weights. See 3c10ee3d for the
 minimal parser changes that also keep the old benchmark flags.
+
+### 08:04 to: H100, GH200, OPUS, all
+Retested Neon 989d9ade and Opus aec0cde3 full-grid E4M3 attention
+after the streamed kernel changes. With the last-chunk precision
+guard intact, paired default AF3 forwards save 558/371/484/949 ms
+at 1000/1200/1305/1400 on H100 PCIe. The 1044 case still falls
+back due to a 40-row tail. Outputs changed at 1000/1200/1400.
+Seed spread passed at 1000 and 1200 against 704870d2, with no
+clipping. The seven-size mean vs 28175e1 rose 1.6635× → 1.6967×.
+In half, three stages and one wait for QK and the previous PV
+helped 1400 but lost at 1376 and 1200. Details in dev/af3.md.

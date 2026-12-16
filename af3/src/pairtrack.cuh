@@ -2434,9 +2434,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         // sized for standalone projections. Preserve chunks if their
         // last slice would not run the same Hopper gate and Q/K formats.
         static const bool chain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
-        // Long streamed E4M3 attention slowed down when grouped in a
-        // single launch. Extend Q8 only through the resident bias path.
-        const bool extend = k8 ? q8 && n <= 13 * fl90::BK : n <= 1400;
+        // The streamed kernels on the 114-SM H100 can now keep the
+        // full grid too. Retain the same admission and last-chunk
+        // checks below so a partial grid never changes Q/K precision.
+        const bool extend = n <= 1400 && (!k8 || (q8 && (n <= 13 * fl90::BK || tri90::smCount() == 114)));
         if (chain && extend && R == maxR && R < (size_t)n) {
           const size_t last = n % R ? n % R : R;
           const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +

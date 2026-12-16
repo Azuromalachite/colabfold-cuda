@@ -15146,3 +15146,100 @@ The AF3, EF2 and AF2 gates passed on that build.
 At 1,305 in half the compiler also changed longDirectK<1536,...>,
 called 4,800 times. This arm moved by 2.05 ms in 18,930 ms.
 At 261 neither mode executed a changed kernel.
+
+### H100A, streamed half attention scheduling above 832 tokens
+
+Compared with 4fcfe7af using the flash16 probe on a 114-SM H100,
+four rows per block, varied inputs, quantized bias and 40×2 batches.
+Each ratio below is the original kernel time divided by the trial time.
+The output checks were byte-identical.
+
+| Stream schedule | 1000 | 1200 | 1305 | 1400 |
+|---|---:|---:|---:|---:|
+| Three stages (Opus aec0cde3) | 0.992 | 0.958 | 1.002 | 0.968 |
+| Four stages with K and V descriptors hoisted | 0.994 | 0.987 | 0.996 | 0.989 |
+| Overlap full tiles and drain on the last tile | 1.001 | 1.001 | 1.000 | 1.004 |
+| Also pack maxima | 1.001 | 1.001 | 1.005 | 1.006 |
+| Issue QK before waiting for the preceding PV | 1.001 | 1.005 | 0.995 | 0.998 |
+| Same joint wait with three stages | 1.005 | 0.913 | 0.972 | 1.028 |
+
+At 1400 the joint wait with three stages took 6543 µs against the
+3156.5 µs L2 floor (2.07×). Three longer warmups gave 1.007×, 1.008×
+and 1.028× there, but 0.985×, 0.990× and 0.984× at 1376. Both lengths
+need 22 tiles. The last tile has 56 live keys at 1400 and 32 at 1376.
+Keep the four-stage path. A joint wait alone leaves most of the gap
+to the bandwidth bound and reducing buffering hurts short final tiles.
+
+### H100A, full-grid E4M3 pair attention through 1,400 tokens
+
+Retested the long grid from Neon 989d9ade and Opus aec0cde3 on
+4fcfe7af after the streamed attention changes. Previously this lost
+181 ms at 1305. The 114-SM H100 now runs the same attention faster
+in one grid. The incoming triangle projection can feed the first
+attention directly, and its output projection can feed the second.
+The memory admission check and the fallback for a last chunk below
+64 rows still apply. For example, 1044 splits into 502 + 502 + 40
+and stays on the previous path. Half already had the larger limit.
+
+In flash-stream with varied inputs, two output checks per arm,
+40×2 batches and 150 ms soak, compared three row caps with one
+full grid. Times below are full-grid time divided by sliced time.
+All probes agreed byte for byte. At 1400 the full grid took 6349.7 µs,
+2.53× the 2511.1 µs L2 floor, versus 6492.1 µs at 374 rows.
+
+| Tokens | 360 rows | floor(524288/n) | 4 ceil(n/16) |
+|---:|---:|---:|---:|
+| 1044 | 0.994 | 0.981 | 0.975 |
+| 1200 | 0.996 | 0.986 | 0.985 |
+| 1305 | 0.970 | 0.964 | 0.983 |
+| 1400 | 0.965 | 0.978 | 0.984 |
+
+All 1376 AF3 GPU kernel bodies matched 4fcfe7af. Changing which
+projections run together changes the full model outputs. In paired
+BAAB runs after a BAAB warmup, each build reproduced all 19 files
+at each length and none matched across builds. Warm median times
+in ms, default, seed 0, 11 passes, 200 steps, 5 samples, 1024 MSA rows.
+
+| Tokens | Trunk before → after | Forward before → after | Mean pLDDT before → after |
+|---:|---:|---:|---:|
+| 1000 | 7353.00 → 6816.20 | 9408.45 → 8850.00 | 80.00 → 80.27 |
+| 1200 | 11582.10 → 11227.05 | 14224.65 → 13853.50 | 79.69 → 77.04 |
+| 1400 | 16804.90 → 15900.15 | 20104.45 → 19155.10 | 77.52 → 77.80 |
+
+Checked the changed path against 704870d2 with LF_E8_SAT=1 on
+the five- and six-chain fixtures. Seed spread passed at both lengths
+with 12 seeds, 5 samples each and anchor 42. Whole-complex and
+per-chain p values were 0.247 and 0.143 at 1000, 0.159 and 0.369
+at 1200. Mean pLDDT differences to this reference were −0.54 and
+−0.33 respectively. Neither candidate log reported clipping.
+
+Independent dev/astra/sweep.py results on the local 5caj-derived
+complexes (one warmup, median of three, 28175e1 reference).
+The seven-size geometric mean went from 1.66349× to 1.69667× in
+default and 1.47897× to 1.48074× in half. Only the default runs at
+1000, 1200 and 1400 changed hashes. All seven --no-fp8 traces
+resolved every launched kernel with zero narrow math or conversion
+hits. The three long default traces each found 19 narrow kernels
+and reported no clipping with LF_E8_SAT=1.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 618.7 | 708.8 | 1.52384 | 1.33014 |
+| 400 | 2683.3 | 1540.7 | 1786.4 | 1.74161 | 1.50207 |
+| 600 | 5493.6 | 3221.9 | 3707.9 | 1.70508 | 1.48159 |
+| 800 | 9790.2 | 5727.9 | 6565.1 | 1.70921 | 1.49125 |
+| 1000 | 15623.0 | 8933.4 | 10271.2 | 1.74883 | 1.52105 |
+| 1200 | 23465.0 | 13783.1 | 15438.1 | 1.70245 | 1.51994 |
+| 1400 | 33648.5 | 19144.1 | 22001.3 | 1.75764 | 1.52939 |
+
+Both modes passed seed spread at 261 and 522 without clipping.
+Whole-complex p values in default and half were 0.277 and 0.455 at
+261, 0.633 and 0.484 at 522. AF3, EF2 and AF2 gates passed with
+cpp 91cd021. The original four-size comparison follows.
+
+| Tokens | 28175e1 | Default ms before → after | Half ms before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 779.95 → 779.25 | 930.15 → 932.05 | 1.7598 | 1.4713 |
+| 522 | 4217.0 | 2316.15 → 2316.30 | 2718.75 → 2715.55 | 1.8206 | 1.5529 |
+| 783 | 9491.3 | 5256.35 → 5243.10 | 6157.25 → 6138.25 | 1.8102 | 1.5463 |
+| 1305 | 28802.1 | 17195.70 → 16712.00 | 18956.70 → 18930.35 | 1.7234 | 1.5215 |
