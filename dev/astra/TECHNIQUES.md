@@ -326,7 +326,8 @@ reference binary supplied to this invocation.
 For Hopper development on Linux with CUDA 12.8, GNU nm and g++,
 use a dedicated empty directory on executable storage. The first
 build compiles the driver once. Reuse the directory for subsequent
-edits to the bodies of flash90K, tok90K or the glu90 kernels.
+edits to flash90K, tok90K, their host launchers or glu90 kernel
+bodies. The grid and token tensor maps live in the host launchers.
 
 ```bash
 cache=$(mktemp -d)
@@ -346,14 +347,15 @@ the exit status first. On failure the last linked binary stays in
 place. The cache keeps one set of objects and takes about 122 MiB
 here. A lock serializes writers. Lower `--jobs` on smaller machines.
 
-The script keeps the host code and launch declarations in a scratch
-copy. It reads the unresolved specializations from af3.o, then
-compiles all of them from the real device bodies in 14 grid, six
-token and one GLU translation units. CUDA flags include -O1,
+The script reads the unresolved grid and token entry points from
+af3.o and explicitly instantiates their real host launchers in
+attention.cu. It then reads the kernel references from both
+objects and instantiates them in 14 grid, six token and one GLU
+translation units. CUDA flags include -O1,
 --use_fast_math and per-thread default streams. The tool requests
 external template linkage explicitly. No device body is stubbed.
 Driver dependencies come from compiler dependency scans. Changes to
-signatures, host dispatch, shared helpers or layouts can rebuild the
+entry signatures, GLU host code or shared helpers can rebuild the
 driver. Use a fresh cache when replacing the toolkit or system headers.
 The extractor assumes the current header structure and kernels with
 a closing brace in column zero. Run the CPU checks after editing it.
@@ -374,6 +376,16 @@ and linking for the incremental runs, with bf1f792d as the control.
 | Token kernel body edit | 5.67 |
 | GLU kernel body edit | 3.93 |
 | No source change, relink | 1.54 |
+
+After splitting out the attention launchers, the same driver build
+with parallel architecture passes took 290 s. Reversing the token
+K/V plane layout, including its 4D tensor map on the host, took
+10.61 s including link. Restoring it took 10.51 s. The previous
+script spent 426 s on that edit. The driver object stayed unchanged
+and the split and standard builds changed the same 35 kernel symbols.
+Changing only the token bias map took 6.37 s. Reverting that
+host-only change took 6.29 s. The grid and token device objects
+were reused in both directions.
 
 The schedule edit changed the same 44 symbols as the production
 edit. The split build itself changed 58 of 1,407 kernel bodies

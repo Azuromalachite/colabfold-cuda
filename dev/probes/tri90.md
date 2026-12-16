@@ -756,3 +756,20 @@ flock /tmp/cf-lock python3 dev/probes/tri90.py flash16 --against f19f3c96 --chec
 
 Use total_ratio across 40 batches of two calls. FLASH_STRESS=1
 with --check-repeats 3 exercises repeated maximum changes.
+
+### Token K/V channel planes
+
+The single-item probe reads the mapping from each revision. The
+older layout loads both channel widths of K then both of V.
+The newer one uses a 4D box for each width and 128-byte L2
+promotion on private operands. Both arms share input data, with
+the bias repacked when the two revisions have different pitches.
+
+```bash
+for kernel in flash-token flash-token8 flash-token-qkv flash-token-qkv8; do
+  TOKEN_ROTATE=1 FLASH_VARY=1 FLASH_QBIAS=1 TRI90_SOAK_MS=100 python3 dev/probes/tri90.py "$kernel" --against a3bf60e2 --lengths 193 200 225 256 261 272 319 384 385 400 522 548 600 640 783 800 1000 1044 1200 1305 1400 --check --check-repeats 3
+done
+```
+
+Repeat with FLASH_STRESS=1. Use TOKEN_EARLY=1 at 200, 261, 320
+and 384 on the first two targets, and also 522 on flash-token8.

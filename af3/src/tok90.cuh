@@ -3,8 +3,8 @@
 // f32 under the gate - for a grid whose rows are few (the samples) where flash90's are many.
 //
 // A block: one sample, one head, R query tiles of 64 SHARING the K and V tiles (flash90's rows share the bias tile; here every
-// warpgroup has a bias tile of its own). A 48-wide head splits as 32 + 16 channels (64B + 32B swizzles): 4 TMA loads per key tile
-// instead of 6, Q K^T in three k-steps (two on desc64, one on desc32), P V in four m64n32k16 + four m64n16k16 (half the wgmmas),
+// warpgroup has a bias tile of its own). A 48-wide head splits as 32 + 16 channels (64B + 32B swizzles): 2 joint K/V transfers on
+// the single-item grid or 4 loads on the persistent grid, Q K^T in three k-steps (two on desc64, one on desc32), P V in four m64n32k16 + four m64n16k16,
 // and the row sum l in f32 ALU registers overlapped with P V (no mmaL or ONES buffer), freeing SMEM for NST = 4 stages.
 #pragma once
 #include "flash90.cuh"
@@ -13,7 +13,7 @@ namespace tk90 {
 using namespace fl90;
 constexpr int D = 48, PL = BK * 16 * 2, PL32 = BK * 32 * 2, KV_B = 3 * PL;  // 32-ch plane 4 KB + 16-ch plane 2 KB = 6 KB
 template <int R, int NST, bool QKV = false, bool SINGLE = false> struct Lay {
-  static constexpr int STAGE = R * BIAS_B + 2 * KV_B;                       // bias r ... | K (32+16) | V (32+16)
+  static constexpr int STAGE = R * BIAS_B + 2 * KV_B;                       // bias r ... | K32,V32,K16,V16 when SINGLE
   // A single-item consumer loads Q into registers, then reuses that
   // 6 KiB plane for the gate and finally for its own output rows.
   static constexpr int QSTR = (QKV || SINGLE ? 1 : 2) * KV_B;
@@ -61,6 +61,7 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
   constexpr bool SHORT_K = LAST_K < BK;
   constexpr bool paired = R == 2 && MB == 2;
   constexpr bool SINGLE = MB == 4 || paired;
+  static_assert(!SINGLE || !SPLIT_V);
   using L = Lay<R, NST, QKV, SINGLE>;
   static_assert(L::THREADS == R * 128 + (R == 2 && MB == 2 ? 128 : 32));
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -146,24 +147,33 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
           uint64_t* vReady = (SPLIT_V ? vFull : full) + s;
           barExpect(full + s, L::STAGE - (R - live) * BIAS_B - (SPLIT_V ? KV_B : 0));
           if constexpr (SPLIT_V) barExpect(vReady, KV_B);
-          auto loadK = [&] {
-            tma3(st + R * BIAS_B,               &p.mq32, full + s, Wd + h * D,          t * BK, row);
-            tma3(st + R * BIAS_B + PL32,        &p.mq,   full + s, Wd + h * D + 32,     t * BK, row);
-          };
           auto loadBias = [&] {
 #pragma unroll
             for (int r = 0; r < R; ++r) if (r < live)
               tma3(st + r * BIAS_B, &p.mb, full + s, t * BK, (qg0 + r) * BQ, h);
           };
-          // The paired grid puts the five samples of each query group
-          // together. Issue sample-specific K and V before the shared
-          // bias. All three still complete on the same full barrier.
-          if constexpr (SPLIT_V) loadK();
-          if constexpr (!paired) loadBias();
-          if constexpr (!SPLIT_V) loadK();
-          tma3(st + R * BIAS_B + KV_B,        &p.mq32, vReady, 2 * Wd + h * D,      t * BK, row);
-          tma3(st + R * BIAS_B + KV_B + PL32, &p.mq,   vReady, 2 * Wd + h * D + 32, t * BK, row);
-          if constexpr (paired) loadBias();
+          const uint32_t kv = st + R * BIAS_B;
+          if constexpr (SINGLE) {
+            // One box per channel plane. Axis 2 walks from K to V.
+            auto bothPlanes = [&](uint32_t dst, const CUtensorMap* map, int col) {
+              asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
+                           "[%0], [%1, {%3, %4, %5, %6}], [%2];"
+                           :: "r"(dst), "l"(map), "r"(su(full + s)), "r"(col), "r"(t * BK), "r"(1), "r"(row) : "memory");
+            };
+            bothPlanes(kv, &p.mq32, h * D);
+            loadBias();
+            bothPlanes(kv + 2 * PL32, &p.mq, h * D + 32);
+          } else {
+            auto loadK = [&] {
+              tma3(kv, &p.mq32, full + s, Wd + h * D, t * BK, row);
+              tma3(kv + PL32, &p.mq, full + s, Wd + h * D + 32, t * BK, row);
+            };
+            if constexpr (SPLIT_V) loadK();
+            loadBias();
+            if constexpr (!SPLIT_V) loadK();
+            tma3(kv + KV_B, &p.mq32, vReady, 2 * Wd + h * D, t * BK, row);
+            tma3(kv + KV_B + PL32, &p.mq, vReady, 2 * Wd + h * D + 32, t * BK, row);
+          }
           if constexpr (paired && !QKV) {
             if (t == max(0, tiles - 2)) issueGate();
           }
@@ -259,19 +269,19 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
       if constexpr (keys == 16) {
         mmaSTail(S, qa[0], desc64(kS));
         mmaSTail(S, qa[1], desc64(kS + 32));
-        mmaSTail(S, qa[2], desc32(kS + PL32));
+        mmaSTail(S, qa[2], desc32(kS + (SINGLE ? 2 * PL32 : PL32)));
       } else if constexpr (keys == 32) {
         mmaSHalf(S, qa[0], desc64(kS));
         mmaSHalf(S, qa[1], desc64(kS + 32));
-        mmaSHalf(S, qa[2], desc32(kS + PL32));
+        mmaSHalf(S, qa[2], desc32(kS + (SINGLE ? 2 * PL32 : PL32)));
       } else if constexpr (keys == 48) {
         mmaS48(S, qa[0], desc64(kS));
         mmaS48(S, qa[1], desc64(kS + 32));
-        mmaS48(S, qa[2], desc32(kS + PL32));
+        mmaS48(S, qa[2], desc32(kS + (SINGLE ? 2 * PL32 : PL32)));
       } else {
         mmaS(S, qa[0], desc64(kS));
         mmaS(S, qa[1], desc64(kS + 32));
-        mmaS(S, qa[2], desc32(kS + PL32));
+        mmaS(S, qa[2], desc32(kS + (SINGLE ? 2 * PL32 : PL32)));
       }
       wgCommit();
     };
@@ -321,7 +331,7 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
     };
     auto issuePVAndSumL = [&](auto& S, uint32_t st) {
       constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
-      const uint32_t vS = st + R * BIAS_B + KV_B;
+      const uint32_t vS = st + R * BIAS_B + (SINGLE ? PL32 : KV_B);
       if constexpr (keys == 16) {
         // The three omitted 16-key groups have zero probability.
         const float2 a = __half22float2(__hadd2(asH2(S[0]), asH2(S[2])));
@@ -360,7 +370,7 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
 #pragma unroll
       for (int kk = 0; kk < keys / 16; ++kk) {
         mmaO(o0,   S + 4 * kk, desc64(vS + kk * 1024));
-        mmaO16(o1, S + 4 * kk, desc32(vS + PL32 + kk * 512));
+        mmaO16(o1, S + 4 * kk, desc32(vS + (SINGLE ? KV_B : PL32) + kk * 512));
       }
       wgCommit();
     };
@@ -509,9 +519,26 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   const uint64_t pitch = (QKV ? 3 : 4) * W;
   const std::array<uint64_t, 3> dims = { pitch, (uint64_t)n, rows };
   const std::array<uint64_t, 2> strides = { pitch * 2, n * pitch * 2 };
-  p.mq32 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
-  p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
-  p.mg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  if constexpr (SINGLE) {
+    // A head occupies 96 consecutive bytes. Limit L2 promotion
+    // for the private projections while retaining the shared bias map.
+    auto encode = [&](CUtensorMap& map, unsigned width, CUtensorMapSwizzle swizzle, bool kv) {
+      const cuuint64_t shape[] = {kv ? W : pitch, (cuuint64_t)n, kv ? pitch / W : rows, rows};
+      const cuuint64_t bytes[] = {2 * pitch, kv ? 2 * W : 2 * pitch * n, 2 * pitch * n};
+      const cuuint32_t box[] = {width, BK, kv ? 2u : 1u, 1}, step[] = {1, 1, 1, 1};
+      const CUresult rc = tc5a::encoder()(&map, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, kv ? 4 : 3,
+          const_cast<half*>(qkvg), shape, bytes, box, step, CU_TENSOR_MAP_INTERLEAVE_NONE,
+          swizzle, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+      if (rc != CUDA_SUCCESS) { fprintf(stderr, "tok90 tensor map failed (%d)\n", (int)rc); lfExit(1); }
+    };
+    encode(p.mq32, 32, CU_TENSOR_MAP_SWIZZLE_64B, true);
+    encode(p.mq, 16, CU_TENSOR_MAP_SWIZZLE_32B, true);
+    encode(p.mg, D, CU_TENSOR_MAP_SWIZZLE_NONE, false);
+  } else {
+    p.mq32 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
+    p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+    p.mg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  }
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                     { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;

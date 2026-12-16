@@ -15691,3 +15691,109 @@ Only 1,305 uses this schedule among these four.
 gates and all four seed-spread tests passed at 261 and 522 with
 LF_E8_SAT=1 clean. No half trace used 8-bit operands at any
 sweep, headline or short-chunk check length.
+
+### 2026-12-16, joint token K/V loads on H100 PCIe
+
+At 1,200 tokens AF3 runs token attention 4,800 times. The probe
+estimated a 48.7 µs L2 floor per call. The five-sample kernel
+staged four planes in projection order. Use channel order instead,
+K32, V32, K16, V16. The projection axis in each 4D TMA box
+steps from K to V. Keep the 64-byte and 32-byte swizzles and
+the two original PV products. The separate K and V barriers of
+the persistent fallback retain their original layout.
+
+* First issue both transfers before bias. At 1,200 the probe
+  gave 1.001× in both modes. Reversing the channel planes gave
+  1.004/1.006×. Putting bias between the two transfers reached
+  1.009/1.005×. Combining both query biases into a single
+  64×128 transfer lost at 261 in default (0.968×).
+* The head is 96 bytes wide, so 256-byte L2 promotion can
+  fetch unused sectors. Tested 64 and 128 bytes on K and V.
+  Both gave about 1.04× at 1,200. Use 128 on Q and gates too,
+  retaining 256 for the bias shared across five samples. This
+  gave 1.050/1.048× at 1,200 compared with 1.043/1.038× at 64.
+* Control with the original four loads and 128-byte promotion
+  on the same operands gave 1.041/1.041×. The combined schedule
+  consistently beat this control at 783, 1,200 and 1,305.
+  It reaches 2.27× the L2 floor at 1,200. The same logical bytes
+  still cross the memory hierarchy.
+
+With eight rotating buffers, varying data, query bias and 100 ms
+soak, tested both output types, three and four input projections,
+21 lengths and two bias patterns. Also checked nine early launch
+cases per pattern. All 186 matched a3bf60e2 byte for byte with
+three checks per arm. Ordinary four-projection examples in µs
+follow. The short 272-token default result was 0.993×.
+
+| Tokens | Default before → after | Half before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|
+| 261 | 15.36 → 15.25 | 16.69 → 15.63 | 1.007 | 1.068 |
+| 1200 | 116.42 → 110.67 | 116.07 → 110.77 | 1.052 | 1.048 |
+| 1400 | 147.02 → 144.59 | 148.22 → 145.56 | 1.017 | 1.018 |
+
+Release build against a3bf60e2, 1,024 MSA rows, 11 passes, five
+samples and 200 diffusion steps. Each BAAB comparison used two
+warmups and two timed calls per arm. All 19 output hashes matched.
+Positive savings are faster. Only token attention changed, so the
+diffusion column is useful when trunk noise is larger than the win.
+
+| Tokens | Default ms before → after | Diffusion saved ms | Half ms before → after | Diffusion saved ms |
+|---:|---:|---:|---:|---:|
+| 1000 | 8679.45 → 8664.75 | 3.80 | 9780.60 → 9773.00 | −2.35 |
+| 1044 | 10441.35 → 10430.65 | 0.85 | 11864.75 → 11870.45 | −1.85 |
+| 1200 | 13148.65 → 13116.25 | 11.95 | 15140.40 → 15118.80 | 13.25 |
+| 1400 | 18397.90 → 18383.80 | 9.15 | 20526.70 → 20519.55 | 9.45 |
+
+At 261, a separate 16-timed-call check per arm in ABBA order
+gave 780.70 → 780.40 ms default and 935.50 → 929.70 ms half.
+Diffusion alone moved 401.25 → 400.45 and 495.20 → 491.10.
+Treat the short default result as flat.
+
+After the release build, also tested Opus fa6d67a1's no-promotion
+idea on the new layout. Disabling promotion for private operands
+gave 0.992× at 1,200 in both modes. Disabling it on the shared
+bias alone gave 1.014× on both. Disabling it on both maps gave
+0.999/1.000×. With only bias changed, eight timed split-build
+forwards per arm at 261 moved 778.65 → 779.15 and 931.50 →
+930.60 ms. At 522 the same test gave 2313.70 → 2312.25 and
+2715.40 → 2714.00. No convincing short gain. Kept the shared
+bias map unchanged.
+
+Independent seven-size sweep against 28175e1 with one warmup
+and three timed forwards. The means rose from 1.72884× to
+1.73187× default and 1.51491× to 1.51633× half. At 1,400
+the separate sweep was slower than the previous one, even
+though the interleaved comparison above was slightly faster.
+All 266 sweep output hashes matched.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 611.4 | 713.4 | 1.54203 | 1.32156 |
+| 400 | 2683.3 | 1539.3 | 1784.4 | 1.74319 | 1.50375 |
+| 600 | 5493.6 | 3228.0 | 3705.0 | 1.70186 | 1.48275 |
+| 800 | 9790.2 | 5591.2 | 6363.6 | 1.75100 | 1.53847 |
+| 1000 | 15623.0 | 8760.7 | 9799.7 | 1.78330 | 1.59423 |
+| 1200 | 23465.0 | 13126.3 | 15097.6 | 1.78763 | 1.55422 |
+| 1400 | 33648.5 | 18387.2 | 20506.2 | 1.83000 | 1.64089 |
+
+Original headline fixtures, means 1.79155× and 1.52418×.
+At 1,305 the diffusion stage saved 19.40 and 15.45 ms.
+
+| Tokens | 28175e1 ms | Default ms before → after | Half ms before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 779.40 → 776.00 | 934.85 → 932.70 | 1.7671 | 1.4702 |
+| 522 | 4217.0 | 2320.45 → 2319.85 | 2716.65 → 2714.65 | 1.8178 | 1.5534 |
+| 783 | 9491.3 | 5236.65 → 5234.05 | 6154.55 → 6167.30 | 1.8134 | 1.5390 |
+| 1305 | 28802.1 | 16314.55 → 16285.70 | 18784.85 → 18758.35 | 1.7686 | 1.5354 |
+
+All 35 changed kernels were tok90K. The three release gates and
+both seed-spread modes at 261 and 522 passed. No clipping with
+LF_E8_SAT=1, and all 12 half traces resolved every launch with
+zero 8-bit operands. The split build with separate attention
+launchers also matched production output hashes at 261 and 1,200
+in both modes.
+
+On repeating the 783-token 16-bit comparison, the confidence
+slowdown disappeared (160.90 → 160.65 ms). Diffusion again saved
+3.90 ms. Total forward time was effectively flat at 6,130.30 →
+6,133.85 ms, so we count no overall gain at this length.

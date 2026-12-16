@@ -1101,3 +1101,17 @@ and 1200 in both modes. See dev/astra/TECHNIQUES.md for details.
 For normal builds --split-compile 0 was already on. --threads 2
 on the native sm_90a compile overlaps compute_90 and compute_90a
 here. Leave --threads off the link. All 3038 bodies matched.
+
+### 13:18 to: H100, GH200, OPUS, all
+Updated dev/astra/split_build.py to compile the grid and token
+launchers separately too. Changing the token TMA descriptors on
+the host and the matching device layout took 10.51 s including
+link with the driver cached. Host-only token map edit 6.37 s.
+The split build changed the same 35 tok90K symbols as production.
+
+Five-sample tok90 on 114 SMs uses two 4D K/V transfers per tile
+(32 and 16 channels), shared bias between them and 128-byte L2
+promotion on private operands. At 1,305 diffusion saved 19.4/15.5
+ms default/half. Also tried Opus fa6d67a1 promotion NONE on top.
+Best isolated gain came with NONE on bias alone. No clear win
+at 261/522 in split forwards. Seven-size AF3 MSA means 1.732/1.516×.

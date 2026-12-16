@@ -292,7 +292,7 @@ int main(int argc, char** argv) {
   // Rotating inputs approximate the footprint of successive diffusion blocks.
   const char* rotate = std::getenv("TOKEN_ROTATE");
   const int sets = rotate && std::atoi(rotate) ? reps : 1;
-  tk90::Params tokens[reps]{}, alignedTokens[reps]{};
+  tk90::Params tokens[reps]{}, alignedTokens[reps]{}, jointTokens[reps]{};
   const unsigned tokenStride = (L + 7) / 8 * 8;
   const unsigned alignedStride = L > 576 && L <= 1400 ? (L + 31) / 32 * 32 : tokenStride;
   if (token) {
@@ -331,6 +331,20 @@ int main(int argc, char** argv) {
         const auto padded = repackBias(bias, 16, stride, alignedStride);
         alignedTokens[set].mb = tiled(padded, hf, {alignedStride,L,16}, {64,64,1}, CU_TENSOR_MAP_SWIZZLE_128B);
       }
+      // For single-item blocks, preserve the aligned bias and the
+      // underlying QKVG data. Only the private tensor maps change.
+      auto& joint = jointTokens[set];
+      joint = alignedTokens[set];
+      auto encode = [&](CUtensorMap& m, unsigned channels, CUtensorMapSwizzle swizzle, bool kv) {
+        cuuint64_t shape[] = {kv ? W : pitch, L, kv ? pitch/W : samples, samples};
+        cuuint64_t strides[] = {2*pitch, kv ? 2*W : 2*pitch*L, 2*pitch*L};
+        cuuint32_t box[] = {channels, 64, kv ? 2u : 1u, 1}, unit[] = {1, 1, 1, 1};
+        CK(cuTensorMapEncodeTiled(&m, hf, kv ? 4 : 3, reinterpret_cast<void*>(qkvg), shape, strides, box, unit,
+            CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+      };
+      encode(joint.mq32, 32, CU_TENSOR_MAP_SWIZZLE_64B, true);
+      encode(joint.mq, 16, CU_TENSOR_MAP_SWIZZLE_32B, true);
+      encode(joint.mg, 48, CU_TENSOR_MAP_SWIZZLE_NONE, false);
     }
     param = tokens;
     size = sizeof(tokens[0]);
@@ -652,7 +666,7 @@ int main(int argc, char** argv) {
     }
 #endif
 #ifdef TOKEN_PROBE
-    auto& tok = (k.alternateMaps ? alignedTokens : tokens)[index % sets];
+    auto& tok = (k.streamTail ? jointTokens : k.alternateMaps ? alignedTokens : tokens)[index % sets];
     args[0] = &tok;
     tok.items = tokenItems;
     if (k.layout == -2 || k.layout == -5) {

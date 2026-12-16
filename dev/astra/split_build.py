@@ -20,13 +20,32 @@ HOST = ['g++', '-std=c++17', '-O2', '-ffp-contract=off', '-pthread']
 
 
 def declarations(source, count):
-    # The driver retains the actual host dispatch, argument types and launch bounds.
+    # Retain argument types and launch bounds for the host caller.
     # Require the existing file convention of a closing brace at column zero.
     text, found = re.subn(r'^(__global__ void [^{]+?)\s*\{.*?^\}', r'\1;', source,
                           flags=re.S | re.M)
     if found != count or source.count('__global__ void ') != count:
         raise ValueError('Kernel layout changed. Check the split before rebuilding.')
     return text
+
+
+def driver_header(name, text):
+    """Leave only the shared state and callable interface in the driver."""
+    if name == 'glu90':
+        return declarations(text, HOT[name])
+
+    def prototype(start):
+        return section(text, start, '{').rstrip().replace('inline void run(', 'void run(') + ';\n'
+
+    if name == 'flash90':
+        return (text[:text.index('struct Params {')] +
+                section(text, 'inline bool use(', '\n') + '\n' +
+                prototype('template <class OT, int D = 32>\nvoid run(') +
+                prototype('template <int D>\nvoid runGated8(') + '}\n')
+    return ('#pragma once\nnamespace tk90 {\n' +
+            section(text, 'inline LF_TLS float TOK90_E8', '#if LF_FL90') +
+            prototype('template <bool QKV = false>\ninline void run(') +
+            text[text.index('inline bool use('):])
 
 
 def prepare(work, overlay=None):
@@ -53,13 +72,13 @@ def prepare(work, overlay=None):
         if p.is_file():
             if p.stem in HOT and p.suffix == '.cuh':
                 files[p.stem] = overrides.get(p.stem, p).read_text()
-                (src / p.name).write_text(declarations(files[p.stem], HOT[p.stem]))
+                (src / p.name).write_text(driver_header(p.stem, files[p.stem]))
             else:
                 shutil.copyfile(p, src / p.name)
     for p in src.iterdir():
         if not (ROOT / 'af3/src' / p.name).is_file():
             p.unlink()
-    for name in ('flash', 'diffpdl'):
+    for name in ('flash', 'diffpdl', 'common', 'flash_tc5'):
         files[name] = (src / (name + '.cuh')).read_text()
     return files
 
@@ -101,7 +120,7 @@ def compile_one(work, name, source, flags, version, generated=False):
 
 
 def base(work, version, pool):
-    flags = [*CUDA, '--split-compile', '0']
+    flags = [*CUDA, '--split-compile', '0', '--threads', '2']
     include = Path(shutil.which('nvcc')).resolve().parents[1] / 'extras/CUPTI/include'
     if (include / 'cupti.h').exists():
         flags.append('-I' + str(include))
@@ -117,6 +136,13 @@ def section(text, start, end):
     return text[i:text.index(end, i)]
 
 
+def flash_helpers(flash):
+    prefix = section(flash, 'constexpr float LOG2E', ';') + ';\n'
+    prefix += section(flash, '__device__ __forceinline__ __half2 asH2', '// every one of these')
+    prefix += section(flash, '__device__ __forceinline__ uint32_t ex2h2', '\n}') + '\n}\n'
+    return prefix
+
+
 def device_sources(files):
     common = """#include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -127,10 +153,7 @@ def device_sources(files):
 #define LF_TLS
 """
     # Same shared device helpers as the isolated probes, including the PDL dependency.
-    flash = files['flash']
-    prefix = common + section(flash, 'constexpr float LOG2E', ';') + ';\n'
-    prefix += section(flash, '__device__ __forceinline__ __half2 asH2', '// every one of these')
-    prefix += section(flash, '__device__ __forceinline__ uint32_t ex2h2', '\n}') + '\n}\n'
+    prefix = common + flash_helpers(files['flash'])
     grid = section(files['flash90'], 'namespace fl90 {', 'constexpr int mixedCapacity')
     token = grid[:grid.index('template <int R, int NST, class OT')] + '\n}\n'
     token += '#define LF_AF3_DIFF_PDL\n' + section(files['diffpdl'], 'namespace diffpdl {', '\n}') + '\n}\n}\n'
@@ -141,10 +164,34 @@ def device_sources(files):
     return {'flash90': prefix + grid, 'tok90': prefix + token, 'glu90': common + glu}
 
 
-def units(work, files, core):
+def launch_source(files, symbols):
+    """Compile the real grid and token host dispatch outside the large driver."""
+    matches = sorted(set(re.findall(r' U void ((?:fl90|tk90)::run(?:Gated8)?<.*>\(.*\))$',
+                                    symbols, re.M)))
+    if not all(any(sig.startswith(ns) for sig in matches) for ns in ('fl90::', 'tk90::')):
+        raise RuntimeError('Missing attention entry points in driver')
+    # Share inline STREAM, lfExit and PDL state with the driver. Pull in the
+    # encoder and host helpers without compiling the unrelated tc5 kernels.
+    prefix = section(files['common'], '#include <cublas_v2.h>', 'inline FILE* openOut(')
+    prefix += '\n#include <array>\n#include <cuda_fp8.h>\n' + files['diffpdl']
+    prefix += '\nnamespace tc5a {\n' + section(files['flash_tc5'], 'using EncodeFn =', 'constexpr int TC_GROUP') + '}\n'
+    prefix += flash_helpers(files['flash'])
+    # Keep use() in the driver with the device selection code.
+    grid = declarations(files['flash90'], 1)
+    grid = grid[grid.index('namespace fl90 {'):]
+    dispatch = grid.index('template <int R, int NST, class OT, int D, bool QQ, bool GATED>')
+    grid = grid[:grid.index('inline bool use(')] + grid[dispatch:]
+    token = declarations(files['tok90'], 1)
+    token = section(token, 'namespace tk90 {', 'inline bool use(') + '}\n'
+    token = token.replace('inline void run(', 'void run(')
+    return (prefix + grid + token +
+            ''.join('template void ' + sig + ';\n' for sig in matches))
+
+
+def units(work, files, core, dispatch):
     # Instantiate exactly what the real host caller references. Missing definitions
     # fail at link time. Never use empty kernels or a hand-picked shape list.
-    symbols = output(['nm', '-C', '-u', core], work)
+    symbols = output(['nm', '-C', '-u', core, dispatch], work)
     specs = {'flash90': ('fl90::flash90K', 14), 'tok90': ('tk90::tok90K', 6),
              'glu90': ('glu90::(?:lnPairE4K|glu90Fp8K)', 1)}
     for family, body in device_sources(files).items():
@@ -171,9 +218,12 @@ def build(work, jobs, overlay=None):
         base_jobs = base(work, version, pool)
         core = base_jobs[0].result()
         flags = [*CUDA, '--split-compile', '2']
+        source = work / 'attention.cu'
+        source.write_text(launch_source(files, output(['nm', '-C', '-u', core], work)))
+        dispatch = compile_one(work, 'attention', source, flags, version, True)
         hot = [pool.submit(compile_one, work, p.stem, p, flags, version, True)
-               for p in units(work, files, core)]
-        objects = [task.result() for task in base_jobs + hot]
+               for p in units(work, files, core, dispatch)]
+        objects = [dispatch] + [task.result() for task in base_jobs + hot]
     binary = work / 'cf-af3'
     tmp = work / 'cf-af3.building'
     sp.run(['nvcc', '-arch=sm_90a', *objects, '-lcublas', '-lcublasLt', '-ldl', '-o', tmp],

@@ -30,7 +30,7 @@ class SplitBuildTest(unittest.TestCase):
             work = Path(tmp)
             files = sb.prepare(work)
             with patch.object(sb, 'output', return_value=symbols):
-                grid, tok, glu = [p.read_text() for p in sb.units(work, files, 'af3.o')]
+                grid, tok, glu = [p.read_text() for p in sb.units(work, files, 'af3.o', 'attention.o')]
             self.assertIn('const __grid_constant__ fl90::Params', grid)
             self.assertIn('diffpdl::depend()', tok)
             self.assertNotIn('void flash90K(', tok)
@@ -38,7 +38,7 @@ class SplitBuildTest(unittest.TestCase):
             self.assertIn('const __grid_constant__ glu90::Params8', glu)
             with patch.object(sb, 'output', return_value=''):
                 with self.assertRaises(RuntimeError):
-                    list(sb.units(work, files, 'af3.o'))
+                    list(sb.units(work, files, 'af3.o', 'attention.o'))
 
     def test_overlay(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -58,3 +58,22 @@ class SplitBuildTest(unittest.TestCase):
             (overlay / 'unknown.cuh').touch()
             with self.assertRaises(ValueError):
                 sb.prepare(work, overlay)
+
+    def test_attention_dispatch_edit(self):
+        symbols = """
+                 U void fl90::run<__half, 32>(__half const*, __half const*, int, __half*, int, int, unsigned long, float, float const*, unsigned long, unsigned long)
+                 U void tk90::run<true>(__half const*, __half const*, int, __half*, int, int, unsigned long, float, float const*)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            files = sb.prepare(Path(tmp))
+            source = sb.launch_source(files, symbols)
+            self.assertIn('template void tk90::run<true>', source)
+            self.assertIn('template void fl90::run<__half, 32>', source)
+            for name in ('flash90', 'tok90'):
+                text = files[name]
+                i = text.index('{', text.index('void runR(')) + 1
+                edit = text[:i] + '\n  // changed dispatch\n' + text[i:]
+                self.assertEqual(sb.driver_header(name, text), sb.driver_header(name, edit))
+                changed = dict(files, **{name: edit})
+                self.assertNotEqual(source, sb.launch_source(changed, symbols))
+                self.assertEqual(sb.device_sources(files), sb.device_sources(changed))

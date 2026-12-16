@@ -279,7 +279,8 @@ def sources(root, target, short_grid=False, shape=None):
             # The bias map is built by prepareTransformer, outside tok90.
             # Select the physical layout independently for each revision.
             aligned = int('tc.stride = diffusionBiasStride(n, heads)' in read('diffusion'))
-            body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, Layout::BYTES, sizeof(Params), {mb}, {aligned}}};\n}}\n'
+            joint = int('auto bothPlanes =' in tok and mb < 0)
+            body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, Layout::BYTES, sizeof(Params), {mb}, {aligned}, {joint}}};\n}}\n'
             return body, abi
         body += f'using Layout = RBLay<{layout}>;\n'
         body += f'template __global__ void {kernel}(const __grid_constant__ {param});\n'
