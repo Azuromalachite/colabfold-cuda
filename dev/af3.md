@@ -14341,3 +14341,83 @@ None of the seven CUDA dependency lists included changed files.
 Rebuilt the host objects, relinked and compared all 1,369 AF3 GPU
 code sections byte for byte. All matched. AF3, EF2 and AF2 gates
 passed on the relinked binaries with the cached CCD.
+
+### H100A packed half accumulators for the AF3 SwiGLU expansion
+
+Adapted the gate and value chains from Opus 6bae7e9b to ring::goutTrans90K.
+Each 128-channel dot product now uses eight WGMMA operations with
+packed FP16 accumulators. Each thread holds 16 words per chain
+instead of 32. The packed SiLU takes half of the gate directly in
+FP16 and the packed value goes straight into the multiply. W2
+still accumulates in FP32. This changes rounding in --no-fp8.
+The retained pair stays BF16. No steps or products were removed.
+Only two of 1,369 AF3 GPU code sections changed, both half kernels.
+
+Compiled three choices concurrently. Each passed 261 and 522
+seed spread. The first ABBA runs overlapped CPU builds. Repeated
+with a warm BAAB block and six measured blocks per arm after
+compilation. The table gives savings in ms vs the attention build.
+
+| FP16 accumulator | Trunk 261 | Forward 261 | Trunk 522 | Forward 522 |
+|---|---:|---:|---:|---:|
+| Gate only | 2.20 | 1.25 | 10.50 | 11.45 |
+| Value only | 0.85 | 1.30 | 10.15 | 9.30 |
+| Both | 2.55 | 3.40 | 12.85 | 10.90 |
+
+Kept both for the best trunk times at both sizes. All seven CUDA
+dependency checks were clean across the cpp/ update to e9a0817.
+All 1,369 GPU code sections matched after relinking. Repeated the
+full comparison against d378f349 with the same protocol as above,
+three timed BAAB blocks at 261 and 522 and one at 783 and 1,305.
+Each ratio uses the default 28175e1 reference.
+
+| Tokens | Main | Default before → after | --no-fp8 before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 780.55 → 780.25 | 935.85 → 933.55 | 1.7575 | 1.4689 |
+| 522 | 4217.0 | 2307.20 → 2308.75 | 2730.20 → 2717.70 | 1.8265 | 1.5517 |
+| 783 | 9491.3 | 5239.80 → 5237.60 | 6196.80 → 6165.05 | 1.8121 | 1.5395 |
+| 1305 | 28802.1 | 17523.55 → 17526.95 | 19126.45 → 19132.40 | 1.6433 | 1.5054 |
+
+Geometric means were 1.7584/1.5160×. At 261, 522 and 783 in
+half the changed edge kernel ran 592 times per forward. An
+additional three timed BAAB blocks at 448 exercised the other
+changed kernel 592 times per forward, 2,114.55 → 2,104.70 ms.
+No changed kernels ran at 1,305 or in default. All 912 default
+file hashes matched across arms, and half hashes matched within
+each arm. All five --no-fp8 traces resolved fully with zero
+narrow instructions.
+
+Both modes passed dev/seedspread.py with LF_E8_SAT=1 clean at
+261 and 522 against 704870d2 (anchor seed 42, 12 test seeds,
+five samples each). In half at 261 the median CA RMSD was
+0.268 Å vs 0.265 Å for the reference, one-sided p = 0.455.
+At 522 the dimer had a wide spread. Median 20.594 Å vs a
+reference p90 of 24.851 Å, p = 0.491. Per-chain medians
+were 0.730 vs 0.663 Å, p = 0.354. The relinked build passed
+AF3, EF2 and AF2 gates with the cached CCD.
+
+### H100A matrix stores on 272-wide FP8 planes
+
+Tested the stmatrix idea from Opus 3ffba379 with our tc272::contractK.
+The existing 136 BF16 columns per warpgroup give a 272-byte row
+stride. The start bank already advances by four words each row.
+A scratch copy of dev/probes/tc272.cu compared two 272-wide planes.
+Corrected a leftover 288-wide reference index before measuring.
+All nine variants matched all 64 full, 32 bounded and two graph
+checks per variant. Ratios below are for 128/256 channels at 261.
+
+* Stage 128 columns with stmatrix.x4 and the last eight with scalar
+  stores. 0.985/0.998×, 238 vs 231 registers, zero spills.
+  Using x2 gave 0.997/1.001×. Specializing scale 1 on x4 gave
+  0.998/1.001×.
+* At 256 channels there are 28 planes left after two full waves.
+  Splitting each into five CTAs makes 140 blocks on 114 SMs.
+  With x4 and a runtime split count, using two, three or four CTAs
+  per plane gave 0.980, 0.987 and 0.986× at 256. Even the unchanged
+  five-way partition at 128 slowed to 0.964–0.966×.
+* Use x2 and constant divisors for both paths. The two, three and
+  four CTA choices gave 0.989/0.981, 0.990/0.989 and 1.001/0.990×.
+  Keep the existing stores and tail. The control at 128 already
+  takes 19.87–20.52 µs against the 19.25 µs full-plane HBM estimate
+  (38.5 µs at 256 vs measured 49.06–49.55). Graph replays reuse
+  buffers and the 128-channel case writes only live rows.

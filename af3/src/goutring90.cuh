@@ -1,6 +1,6 @@
 // AF3-specific column attention + SwiGLU. Adapted from Opus 43b1c71b.
-// One 16 KB TMA load per weight slot for either precision. All projections
-// accumulate in float, and the retained pair is always bf16.
+// One 16 KB TMA load per weight slot for either precision. The retained
+// pair is always bf16.
 // Included inside namespace gout90 after the generic transition kernel.
 namespace ring {
 inline LF_TLS bool enabled = false;
@@ -13,6 +13,36 @@ struct Params : ParamsTE {
 };
 
 #if LF_GIN90
+// Opus 6bae7e9b. Keep packed half pairs through the 128-channel
+// widening chains. The down projection accumulates in float.
+template <int OFFB, int SD>
+TR90_DEVI void mmaRS64h(uint32_t (&d)[16], const uint32_t (&a)[4], uint32_t blo, uint32_t bhi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 lb;\n.reg .b64 db;\nadd.u32 lb, %20, %22;\nmov.b64 db, {lb, %21};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k16.f16.f16.f16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, db, 0, 1, 1, 0;\n}\n"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7]), "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(blo), "r"(bhi), "n"(OFFB >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 lb;\n.reg .b64 db;\nadd.u32 lb, %20, %22;\nmov.b64 db, {lb, %21};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k16.f16.f16.f16 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, db, 1, 1, 1, 0;\n}\n"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(blo), "r"(bhi), "n"(OFFB >> 4));
+  }
+}
+TR90_DEVI void chainRS64h(uint32_t (&acc)[16], const uint32_t (&af)[8][4], uint64_t db) {
+  const uint32_t blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+  mmaRS64h<0, 0>(acc, af[0], blo, bhi);       mmaRS64h<32, 1>(acc, af[1], blo, bhi);
+  mmaRS64h<64, 1>(acc, af[2], blo, bhi);      mmaRS64h<96, 1>(acc, af[3], blo, bhi);
+  mmaRS64h<8192, 1>(acc, af[4], blo, bhi);    mmaRS64h<8192 + 32, 1>(acc, af[5], blo, bhi);
+  mmaRS64h<8192 + 64, 1>(acc, af[6], blo, bhi); mmaRS64h<8192 + 96, 1>(acc, af[7], blo, bhi);
+}
+TR90_DEVI void fenceR16(uint32_t (&a)[16]) {
+#pragma unroll
+  for (int i = 0; i < 16; ++i) asm volatile("" : "+r"(a[i]) :: "memory");
+}
+
 TR90_DEVI uint64_t goutL2Pol(uint64_t prop) {
   uint64_t pol;
   asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(pol) : "l"(prop));
@@ -435,7 +465,8 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     }
 
     // ---- Phase 2: pairTransition off register A (af[8][4])
-    float a[32], b[32];
+    uint32_t a[16];
+    uint32_t b[16];
     fenceF(acc);
     if constexpr (!E8) {                // (E8 never reads af again: fenced here and after the transition it held 32 dead
 #pragma unroll                          // registers live through it - ptxas C7512, the wgmma chains serialised)
@@ -571,7 +602,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
           if (cw || j) asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(3 + cw) : "memory");
         }
         wgFence();
-        chainRS64(a, af, desc(sWu + s1 * 16384));
+        chainRS64h(a, af, desc(sWu + s1 * 16384));
         wgCommit();
         {
           if (j > 0) {
@@ -582,26 +613,27 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         }
         barWait(wFull + s2, ((w + 1) / L::NSLOT) & 1);
         wgFence();
-        chainRS64(b, af, desc(sWu + s2 * 16384));
+        chainRS64h(b, af, desc(sWu + s2 * 16384));
         wgCommit();
         {
           if (!cw || j + 1 < NHC) asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(4 - cw) : "memory");
         }
         wgWait1();
-        fenceF(a);
+        fenceR16(a);
         __syncwarp();
         if (lane == 0) barArrive(wEmpty + s1);
         uint32_t sh[16];
         {
 #pragma unroll
           for (int e = 0; e < 16; ++e) {
-            uint32_t h = packH(0.5f * a[2 * e], 0.5f * a[2 * e + 1]), t;
+            uint32_t h, t;
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(h) : "r"(a[e]), "r"(0x38003800u));
             asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(h));
             asm("fma.rn.f16x2 %0, %1, %2, %1;\n" : "=r"(sh[e]) : "r"(h), "r"(t));
           }
         }
         wgWait0();
-        fenceF(b);
+        fenceR16(b);
         __syncwarp();
         if (lane == 0) barArrive(wEmpty + s2);
         uint32_t hf[4][4];
@@ -611,7 +643,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
               const int e2 = 2 * (2 * s + (r >> 1)) + (r & 1);
-              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hf[s][r]) : "r"(sh[e2]), "r"(packH(b[2 * e2], b[2 * e2 + 1])));
+              asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hf[s][r]) : "r"(sh[e2]), "r"(b[e2]));
             }
           }
         }
