@@ -1388,7 +1388,10 @@ inline void launchTokenProduct(const half* x, const half* w, half* out, int rows
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, 768, rows, 1536, 64, 192);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, 768, 3072, 1536, 64, 192);
   if constexpr (Swi) {
-    diffpdl::launch(diffpdl::Up, tokenProductK<true>, dim3(114), 512, smem, p, out, 1.f, 1.f);
+    // Every producer prefetches tile zero before entering the tile loop.
+    // Seven row tiles only have 112 valid first tiles.
+    const int blocks = rows <= 7 * 192 ? 112 : 114;
+    diffpdl::launch(diffpdl::Up, tokenProductK<true>, dim3(blocks), 512, smem, p, out, 1.f, 1.f);
   } else if constexpr (Early) {
     // All seven row tiles fit in one wave. Wait for the norm before reading X.
     diffpdl::launch(diffpdl::Projection, tokenProductK<false, false, true>, dim3(112), 512, smem, p, out, 1.f, 1.f);

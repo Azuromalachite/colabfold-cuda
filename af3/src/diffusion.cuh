@@ -747,11 +747,12 @@ struct VGOutput {
   }
 };
 
-// Adjacent CTAs process the same token across samples, reusing its conditioning in cache.
+// Short five-sample grids can keep a whole token in one CTA. Compute the two
+// sigmoids once per channel while waiting for y. Else use one CTA per sample.
 // Each warp covers 256 channels. Each load spans 128 consecutive channels so the FP32
 // residual uses full sectors on both reads and writes.
-template <bool RAW, bool Dual, bool E8 = false, bool Early = false, class Output = float>
-__global__ void __launch_bounds__(96)
+template <bool RAW, bool Dual, bool E8 = false, bool Early = false, class Output = float, bool Together = false>
+__global__ void __launch_bounds__(Together ? 480 : 96)
 gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                       const half* scale, const half* shift, int lds, half* out, int period,
                       const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2, Output e8) {
@@ -759,9 +760,12 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
   static_assert(!mixed || (!Dual && !E8));
   float vg[2][4];
   constexpr int B = Dual ? 2 : 1;
-  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  static_assert(!Together || (!Dual && !mixed));
+  const int sample = Together ? threadIdx.x / 96 : blockIdx.x;
+  const int warp = (Together ? threadIdx.x % 96 : threadIdx.x) / 32, lane = threadIdx.x % 32;
   const int c = warp * 256 + lane * 4;
-  const size_t token = blockIdx.y, base = (blockIdx.x * (size_t)period + token) * 768 + c;
+  const size_t token = Together ? blockIdx.x : blockIdx.y;
+  const size_t base = (sample * (size_t)period + token) * 768 + c;
   float4 v[2];
   uint2 update[B][2], cond[B][3][2];
 #pragma unroll
@@ -771,9 +775,28 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
     for (int b = 0; b < B; ++b) {
       if constexpr (!Early) update[b][h] = *reinterpret_cast<const uint2*>((b ? y2 : y) + base + h * 128);
       const int col = c + h * 128;
-      cond[b][0][h] = *reinterpret_cast<const uint2*>((b ? gate2 : gate) + token * ldg + col);
-      cond[b][1][h] = *reinterpret_cast<const uint2*>((b ? scale2 : scale) + token * lds + col);
+      if constexpr (!Together) {
+        cond[b][0][h] = *reinterpret_cast<const uint2*>((b ? gate2 : gate) + token * ldg + col);
+        cond[b][1][h] = *reinterpret_cast<const uint2*>((b ? scale2 : scale) + token * lds + col);
+      }
       cond[b][2][h] = *reinterpret_cast<const uint2*>((b ? shift2 : shift) + token * lds + col);
+    }
+  }
+  __shared__ float4 sharedGate[Together ? 192 : 1], sharedScale[Together ? 192 : 1];
+  if constexpr (Together) {
+    // Six warps each for the gate and scale. Leave shift in registers.
+    if (threadIdx.x < 384) {
+      const bool gating = threadIdx.x < 192;
+      int t = gating ? threadIdx.x : threadIdx.x - 192;
+      const half* src = gating ? gate + token * ldg : scale + token * lds;
+      uint2 packed = reinterpret_cast<const uint2*>(src)[t];
+      float4 value;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float x = __half2float(reinterpret_cast<const half*>(&packed)[j]);
+        reinterpret_cast<float*>(&value)[j] = gating ? sigm(x) : (RAW ? x : sigmH(x));
+      }
+      (gating ? sharedGate : sharedScale)[t] = value;
     }
   }
 #ifdef LF_AF3_DIFF_PDL
@@ -786,14 +809,16 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
     for (int h = 0; h < 2; ++h) update[0][h] = *reinterpret_cast<const uint2*>(y + base + h * 128);
   }
 #endif
+  if constexpr (Together) __syncthreads();
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
 #pragma unroll
     for (int b = 0; b < B; ++b) {
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        float g = __half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j]);
-        reinterpret_cast<float*>(&v[h])[j] += __half2float(reinterpret_cast<const half*>(&update[b][h])[j]) * sigm(g);
+        float g = Together ? reinterpret_cast<const float*>(&sharedGate[c / 4 + h * 32])[j]
+                           : sigm(__half2float(reinterpret_cast<const half*>(&cond[b][0][h])[j]));
+        reinterpret_cast<float*>(&v[h])[j] += __half2float(reinterpret_cast<const half*>(&update[b][h])[j]) * g;
       }
     }
     *reinterpret_cast<float4*>(act + base + h * 128) = v[h];
@@ -806,7 +831,8 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
   float s = adjacent(sum(v[0])) + adjacent(sum(v[1]));
   float ss = adjacent(sq(v[0])) + adjacent(sq(v[1]));
   for (int o = 16; o > 1; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-  __shared__ float2 red[3];
+  __shared__ float2 sums[Together ? 5 : 1][3];
+  float2* red = sums[Together ? sample : 0];
   if (!lane) red[warp] = make_float2(s, ss);
   __syncthreads();
   float mean = (red[0].x + red[1].x + red[2].x) * (1.f / 768.f);
@@ -820,9 +846,10 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
-        float sc = __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]);
+        float sc = Together ? reinterpret_cast<const float*>(&sharedScale[c / 4 + h * 32])[j]
+                            : __half2float(reinterpret_cast<const half*>(&cond[b][1][h])[j]);
         float sh = __half2float(reinterpret_cast<const half*>(&cond[b][2][h])[j]);
-        vals[j] = (RAW ? sc : sigmH(sc)) * norm + sh;
+        vals[j] = (Together || RAW ? sc : sigmH(sc)) * norm + sh;
         if constexpr (mixed) vg[h][j] = vals[j];
         if constexpr (!E8) reinterpret_cast<half*>(&packed)[j] = __float2half(vals[j]);
       }
@@ -855,6 +882,17 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           // the attention input (half) and the transition input (E4M3).
           if (y && !noRes && (out2 != nullptr) == (y2 != nullptr) && period >= 195 && period <= 65535 &&
               rows == 5 * period && hopperKernels() && tri90::smCount() == 114) {
+            // Match the half QKVG grid with seven 192-row tiles. At 261
+            // tokens, 261 CTAs fit three per SM alongside the dependency wait.
+            if constexpr (!R) {
+              if (!out2 && diffpdl::specialized && padRows16(rows) >= 1280 && padRows16(rows) <= 7 * 192 &&
+                  ADALN_E8 <= 0.f && !fp8TriHopper()) {
+                auto kernel = gatedAddAdaLnSamplesK<false, false, false, true, float, true>;
+                diffpdl::launch(diffpdl::Norm, kernel, dim3(period), 480, 0,
+                                act, y, gate, ldg, scale, shift, lds, out, period, nullptr, nullptr, nullptr, nullptr, nullptr, 0.f);
+                return;
+              }
+            }
             if (!out2 && ADALN_E8 > 0.f) {
               auto kernel = diffpdl::specialized ? gatedAddAdaLnSamplesK<R, false, true, true> : gatedAddAdaLnSamplesK<R, false, true>;
               diffpdl::launch(diffpdl::Norm, kernel, dim3(5, period), th, 0,
@@ -1953,7 +1991,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                    upsw90::useF16((int)grows, C, I)) {
           // A noResidual block can fork only during graph capture. Pack the
           // side stream layout on the eager step too, before allocation is forbidden.
-          const bool persistentUp = persistentQkv && !up;
+          // The half one-wave grid also fits the direct-store SwiGLU.
+          // Its weights have a separate cache entry from the transposed path.
+          const bool singleWaveUp = chain && !fp8TriHopper() && I == 1536 && qkvRows == 7;
+          const bool persistentUp = (persistentQkv || singleWaveUp) && !up;
           const bool ct = !up && !noResidual && (ctHalf || persistentUp);
           const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2, ct, persistentUp);
           if (persistentUp) dgemm90::launchTokenProduct<true>(at(tn, C), wUp, at(gated, I), (int)grows);

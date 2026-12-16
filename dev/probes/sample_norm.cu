@@ -19,6 +19,9 @@
   } while (0)
 #include <cuda_fp8.h>
 #include <type_traits>
+#define LF_TLS
+static cudaStream_t STREAM;
+#include "../../af3/src/diffpdl.cuh"
 #include "norm.cuh"
 
 static unsigned seed = 83;
@@ -57,7 +60,13 @@ void compare(int n) {
     half* y = updates + off;
     half* g = gate + i % 24 * 1536;
     half* s = affine + i % 24 * 3072;
-    if (arm == 2) {
+    if (arm == 4) {
+      gatedAddAdaLnSamplesK<false, false, E8, true, float, true><<<n, 480>>>(
+          x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+    } else if (arm == 3) {
+      gatedAddAdaLnSamplesK<false, false, E8, false, float, true><<<n, 480>>>(
+          x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+    } else if (arm == 2) {
       gatedAddAdaLnSamplesK<false, false, E8><<<dim3(5, n), 96>>>(
           x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
     } else {
@@ -67,7 +76,7 @@ void compare(int n) {
     }
   };
   // Each residual receives three updates with different conditioning.
-  for (int arm : {1, 2}) {
+  for (int arm : {1, 2, 3, 4}) {
     CK(cudaMemcpy(trial, residual, 8 * len * sizeof(float), cudaMemcpyDeviceToDevice));
     for (int i = 0; i < 24; ++i) {
       run(0, i);
@@ -83,10 +92,11 @@ void compare(int n) {
   cudaEvent_t start, end;
   CK(cudaEventCreate(&start));
   CK(cudaEventCreate(&end));
-  std::vector<float> times[3];
+  // Time the first four arms. The early path needs a preceding projection for useful timings.
+  std::vector<float> times[4];
   for (int r = 0; r < 15; ++r) {
-    for (int j = 0; j < 3; ++j) {
-      int arm = r % 2 ? 2 - j : j;
+    for (int j = 0; j < 4; ++j) {
+      int arm = r % 2 ? 3 - j : j;
       CK(cudaEventRecord(start));
       for (int i = 0; i < 48; ++i) run(arm, i);
       CK(cudaEventRecord(end));
@@ -96,7 +106,7 @@ void compare(int n) {
       times[arm].push_back(ms * 1000 / 48);
     }
   }
-  printf("%d %s matched, us original / grouped / grouped and coalesced", n, E8 ? "E4M3" : "half");
+  printf("%d %s matched, us original / grouped / grouped and coalesced / shared sigmoids", n, E8 ? "E4M3" : "half");
   for (auto& t : times) {
     std::sort(t.begin(), t.end());
     printf(" %.3f", t[7]);

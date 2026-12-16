@@ -400,7 +400,7 @@ void bench(FILE* file, int mode = 0) {
          E8 ? 8 : 16, diffpdl::mask(), times[4], solo ? "up" : "chain", times.front(), times.back());
 }
 
-// Compare the short FP8 grid and the persistent two-, three- and
+// Compare both short grids and the persistent two-, three- and
 // five-wave grids against the original layout with identical raw weights.
 // Include every eligible five-sample length and padded half row count.
 template<bool E8>
@@ -424,10 +424,10 @@ static void checkPersistentUp() {
     if constexpr (E8) {
       if (tiles <= 14)
         upsw90::packUpW8K<<<W / 256, 256, 0, STREAM>>>(raw, gate8, 256.f, D, I, 2, tiles == 7, tiles != 7);
-    } else if (tiles == 7) continue;
+    }
     constexpr int step = E8 ? 5 : 16;
     int checked = 0;
-    const int first = tiles == 7 ? 8 * 152 : (tiles - 1) * 192;
+    const int first = tiles == 7 ? (E8 ? 8 * 152 : 1280 - step) : (tiles - 1) * 192;
     for (int m = (first / step + 1) * step; m <= tiles * 192; m += step) {
       ++checked;
       size_t bytes = (m + 16) * I * sizeof(T);

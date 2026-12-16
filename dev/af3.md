@@ -16745,3 +16745,128 @@ at 261 and 522 in both modes with 12 seeds and five samples.
 LF_E8_SAT=1 reported no clipping. All eleven lengths had complete
 kernel coverage and zero narrow arithmetic or conversion instructions
 in the launched kernels under --no-fp8.
+
+### H100 PCIe, sharing five-sample normalization and filling one SwiGLU wave
+
+Parent 8d2a42d7. AF3 half at 261 tokens pads 1,305 sample rows
+to 1,312. The 192 × 192 SwiGLU grid needs 7 × 16 = 112 blocks on
+114 SMs. Use the existing direct-store half accumulator kernel with
+112 producers, each preloading one weight panel before waiting for
+the normalization output. A 114-block launch would start two
+unnecessary prefetches. Keep the 114-block grid for the longer
+persistent schedules. This changes rounding on the short half path.
+
+For the normalization, group five samples into one 480-thread CTA
+per token, building on the bundled schedule from the other H100
+branches. Each sample still has three warps and its own residual,
+sum and sum of squares. Load the residual and shift before doing
+the two sigmoids on conditioning shared across the five samples.
+Six warps compute the gate, six the scale. Wait for y, start its
+loads, then synchronize before reading the shared values.
+No coordinate-dependent work is shared. Only select the new path
+with the specialized overlap schedule and 1,280–1,344 padded rows.
+
+CUPTI mean duration over 37,600 launches per arm, four forwards at
+261 including warmups. The 13.2 bytes per element streaming estimate
+at 1.949 TB/s is 6.79 µs. Overlapping launches include dependency
+wait time and reuse cached data. Do not sum durations.
+
+| Normalization schedule | µs |
+|---|---:|
+| One CTA per sample | 12.91 |
+| Group all five with one CTA barrier | 12.83 |
+| Separate sample barriers | 12.62 |
+| Stage all three conditioning inputs in shared memory | 13.06 |
+| One warp per sample | 13.24 |
+| One warp, delay affine loads | 15.38 |
+| One warp, share conditioning | 14.22 |
+| Share gate sigmoid | 12.44 |
+| Share gate and scale sigmoids | 12.62 |
+| Also share shift | 13.03 |
+| Load residual first, share gate and scale | 12.38 |
+| Compute both after the wait | 12.86 |
+| Load parameters before wait, compute after | 12.50 |
+
+The best schedule took 1.82× the streaming estimate. Standalone
+without the preceding projection it took 10.89 vs 10.59 µs. The
+full graph is important here. With six warm timed calls per arm,
+the cleaned-up normalization alone at 261 took diffusion from
+485.25 to 477.90 ms half and 396.80 to 397.90 ms default.
+The development version at 200/390/522 half took 418.40/762.70/940.95
+to 419.20/764.00/940.35 ms. Leave these grids and default alone.
+The sample_norm probe checked 24 updates per variant at 253,
+261, 268 and 522 in both formats, including the early load path.
+All residual and normalized output bytes matched.
+
+The scheduled tensor floor for the up projection is 8.53 µs
+at 371.6 TMAC/s. CUPTI means over 19,200 launches and separate
+warm six-call medians for the projection change alone follow.
+
+| SwiGLU weight panels before wait | Kernel µs | Diffusion ms | Forward ms |
+|---|---:|---:|---:|
+| Original transposed projection | 18.84 | 486.70 | 913.90 |
+| Direct, zero | 17.86 | 483.95 | 910.65 |
+| Direct, one | 16.99 | 479.95 | 907.10 |
+| Direct, four | 18.05 | 484.20 | 910.95 |
+
+The one-panel kernel reached 1.99× the tensor floor. The independent
+warp reference in diff_chain.sh check-up matched all 41 half and
+139 FP8 cases, including 16 guard rows. In a separate four-arm
+development comparison the two changes together took 485.50 →
+473.05 ms diffusion and 917.45 → 909.25 ms total. Normalization
+preserved all output hashes against its corresponding arithmetic
+control, both with and without the new projection.
+
+Production comparison on H100 PCIe, warm AF3 forward on one
+complex, 1,024 MSA rows, 11 passes, 200 steps and five samples.
+The 261-token half diffusion fell from 483.50 to 469.90 ms.
+Total fell from 910.20 to 895.30 ms. At 783 the second timed
+candidate call had a diffusion time of 1,525.9 ms. Reversing
+the order and increasing to six timed calls per arm gave
+1,479.05 → 1,480.25 ms diffusion, 6,139.65 → 6,146.00 ms total.
+Keep the original observations in the table.
+
+In the seven-length sweep, one warmup then three timed forwards,
+the geometric means were 1.75724× and 1.53583× against 28175e1.
+This grid excludes the new 253–268 token schedule. Both means were
+within 0.04% of the parent and all 266 output files matched.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 607.9 | 695.2 | 1.55091 | 1.35616 |
+| 400 | 2683.3 | 1528.9 | 1778.4 | 1.75505 | 1.50883 |
+| 600 | 5493.6 | 3223.2 | 3693.2 | 1.70439 | 1.48749 |
+| 800 | 9790.2 | 5602.0 | 6328.4 | 1.74763 | 1.54703 |
+| 1000 | 15623.0 | 8431.4 | 9675.1 | 1.85295 | 1.61476 |
+| 1200 | 23465.0 | 12975.6 | 14642.6 | 1.80839 | 1.60252 |
+| 1400 | 33648.5 | 17668.5 | 20341.0 | 1.90443 | 1.65422 |
+
+AF3, EF2 and AF2 gates passed. Seed spread against 704870d2,
+anchor 42 and seeds 1–12, passed with LF_E8_SAT=1 and no clipping.
+Default and half one-sided p values were 0.277 and 0.445 at 261,
+0.633 and 0.484 at 522. Half mean CA pLDDT changed by +0.02 and
+−0.02. The 230-residue plus ATP case also hits the 261-token path.
+Checked 33 bonds on each of 40 half predictions from eight seeds.
+Mean/max ligand RMS bond error was 0.04766/0.05886 Å in the parent
+and 0.04788/0.05930 Å in the candidate.
+
+The four headline fixtures used interleaved calls, six timed per
+arm for 261 and 522, two for 783 and 1305. The 261 half arm was
+checked for repeatability within each build. The other seven
+cases also checked hashes across builds.
+
+| Tokens | 28175e1 ms | Default ms before → after | Half ms before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 754.70 → 754.40 | 910.20 → 895.30 | 1.8177 | 1.5317 |
+| 522 | 4217.0 | 2314.50 → 2315.00 | 2707.15 → 2709.95 | 1.8216 | 1.5561 |
+| 783 | 9491.3 | 5241.90 → 5239.65 | 6158.10 → 6166.20 | 1.8114 | 1.5392 |
+| 1305 | 28802.1 | 16259.50 → 16260.80 | 18656.35 → 18717.50 | 1.7713 | 1.5388 |
+
+The four geometric means moved from 1.80516× to 1.80540× default
+and 1.53724× to 1.54143× half. At 1,305 the half trunk was 63.65 ms
+slower on two timed calls and diffusion was 2.30 ms faster.
+The eleven-length launch audit resolved every kernel and found no
+narrow math in half. The new normalization launched 9,400 times at
+261 half and nowhere else on this grid. Twelve other GPU functions
+outside normalization changed machine code on rebuild. Only one
+of those ran on the fixtures, longDirectK at 1,305 half.
