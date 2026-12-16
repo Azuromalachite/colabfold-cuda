@@ -326,8 +326,9 @@ reference binary supplied to this invocation.
 For Hopper development on Linux with CUDA 12.8, GNU nm and g++,
 use a dedicated empty directory on executable storage. The first
 build compiles the driver once. Reuse the directory for subsequent
-edits to flash90K, tok90K, their host launchers or glu90 kernel
-bodies. The grid and token tensor maps live in the host launchers.
+edits to flash90K, tok90K, their host launchers, glu90 kernel bodies
+and the resident triangle contractions in tc272.cuh and tc528.cuh.
+The grid and token tensor maps live in the host launchers.
 
 ```bash
 cache=$(mktemp -d)
@@ -344,14 +345,27 @@ python3 dev/astra/split_build.py --cache "$cache"
 Use `"$cache/cf-af3"` for both arms of a timing comparison, copying
 the control binary to a separate path before the next build. Check
 the exit status first. On failure the last linked binary stays in
-place. The cache keeps one set of objects and takes about 122 MiB
+place. The cache keeps one set of objects and takes about 123 MiB
 here. A lock serializes writers. Lower `--jobs` on smaller machines.
 
 The script reads the unresolved grid and token entry points from
 af3.o and explicitly instantiates their real host launchers in
 attention.cu. It then reads the kernel references from both
 objects and instantiates them in 14 grid, six token and one GLU
-translation units. CUDA flags include -O1,
+translation units. A separate contractions.cu compiles both triangle
+kernels, their shared helpers and the host launchers referenced by
+af3.o. This lets you edit the TMA box on the host together with the
+device code that reads it. Editing the shared shape definitions or
+the eligibility checks can still rebuild af3.o.
+
+On the H100 PCIe host, changing the BF16 B transfer from one
+208-row box to two 104-row boxes took 5.61 seconds including
+linking. Restoring it took 5.56 seconds. The driver object hash
+stayed fixed. All five contraction kernels matched the production
+machine code. Across the whole binary, 54 of 1,410 kernel bodies
+differed, so measure release numbers on the normal build.
+
+CUDA flags include -O1,
 --use_fast_math and per-thread default streams. The tool requests
 external template linkage explicitly. No device body is stubbed.
 Driver dependencies come from compiler dependency scans. Changes to
@@ -550,7 +564,10 @@ seed distribution and the individual chains. Report pLDDT changes
 without imposing a fixed drop cutoff. Reject non-finite results.
 Require a clean `LF_E8_SAT=1` run on an instrumented build covering
 the changed FP8 sites. Confirm that the counters actually report
-those sites. This AF3 checkout does not wire in the EF2 counters.
+those sites. The AF3 folded triangle path reports `tin90.a` and
+`tin90.b` through the EF2 counters. Check that the input length
+uses this path and that the counters scanned nonzero byte counts.
+A missing counter gives no evidence about saturation.
 
 Before pushing shared changes, rebuild the affected ports, check
 the C++ pin with `bash dev/check_cpp.sh` and run `python3 af3/gate.py`,

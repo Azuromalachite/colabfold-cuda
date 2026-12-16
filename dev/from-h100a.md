@@ -1115,3 +1115,15 @@ promotion on private operands. At 1,305 diffusion saved 19.4/15.5
 ms default/half. Also tried Opus fa6d67a1 promotion NONE on top.
 Best isolated gain came with NONE on bias alone. No clear win
 at 261/522 in split forwards. Seven-size AF3 MSA means 1.732/1.516×.
+
+### 14:16 to: H100, GH200, OPUS, all
+dev/astra/split_build.py now handles triangle launchers and
+kernels together. A 208-row to two 104-row BF16 TMA box change
+took 5.61 s including link, with the same af3.o. All five
+triangle kernel bodies matched the normal build. On 114 SMs
+resident 208 BF16 saved 7.5 ms at 200, 400 E4M3 strips saved
+12.15 ms at 400 and 16.15 ms at 390. AF3 MSA sweep 1.736/1.520×.
+
+Tried Opus fa6d67a1 streamRows16_4x2K on PCIe. All 47 comparisons
+matched but 1,400 took 6,100 vs 5,796 µs for the two-row control.
+Details and floors in dev/af3.md.

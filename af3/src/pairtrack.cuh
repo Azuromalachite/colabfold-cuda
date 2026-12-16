@@ -1324,9 +1324,13 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const auto* left = outgoing ? a8 : b8;
           const auto* right = outgoing ? b8 : a8;
           int productPitch = np8;
-          if (np8 == 544 && n > 512 && n <= tc528::N && tri90::smCount() == 114 && fitsSmem(tc528::SMEM)) {
-            tc528::contract(n, np8, alpha, left, right, pb);
-            productPitch = tc528::N;
+          if (np8 == 416 && n > 384 && n <= 400 && tri90::smCount() == 114 && fitsSmem(tc528::Shape<400>::SMEM)) {
+            tc528::contract<400>(n, np8, alpha, left, right, pb);
+          } else if (np8 == 544 && n > 512 && n <= 528 && tri90::smCount() == 114 && fitsSmem(tc528::Shape<528>::SMEM)) {
+            tc528::contract<528>(n, np8, alpha, left, right, pb);
+            productPitch = 528;
+          } else if (np8 == 208 && n > 192 && n <= 208 && tc272::enabled<208>()) {
+            tc272::contract<208>(C, alpha, left, right, pb, n);
           } else if (np8 == 272 && tc272::enabled()) {
             tc272::contract(C, alpha, left, right, pb, n);
           } else {
@@ -1389,7 +1393,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         if (tin90::run16(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                          Wh(pre + ".projection"), Wh(pre + ".gate"), a16, b16, n, np8, !outgoing)) {
           __nv_bfloat16* pb16 = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
-          if (outgoing) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);
+          if (np8 == 208 && n > 192 && n <= 208 && tc272::enabled<208, true>())
+            tc272::contract<208, true>(C, alpha, outgoing ? a16 : b16, outgoing ? b16 : a16, pb16, n);
+          else if (outgoing) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);
           else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false);
           if (!tout90::runGated(true, pb16, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                 W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),

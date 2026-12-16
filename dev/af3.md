@@ -15797,3 +15797,222 @@ On repeating the 783-token 16-bit comparison, the confidence
 slowdown disappeared (160.90 → 160.65 ms). Diffusion again saved
 3.90 ms. Total forward time was effectively flat at 6,130.30 →
 6,133.85 ms, so we count no overall gain at this length.
+
+### H100A, four rows and two queries in half grid attention
+
+Keep the current streamed schedules on the 114-SM H100 PCIe.
+Compared a scratch port of Opus fa6d67a1 streamRows16_4x2K with
+8d2e629b using the flash16 probe. Each of four consumer warp
+groups now handles two query tiles. Both operands of QK come from
+shared memory. The 64-byte swizzle lets each group scale Q in
+place. The block uses 215,120 bytes, three K/V stages and two Q
+buffers. Kept native packed exp2, 256-byte K/V promotion and
+queries consecutive within each head of a four-row group.
+
+Median control time divided by candidate time, 40 interleaved
+batches of two launches per arm, full grids and ordinary bias.
+
+| Schedule | 1000 | 1200 | 1400 |
+|---|---:|---:|---:|
+| Four rows, two queries | 0.977 | 0.956 | 0.951 |
+| Group by head before rows | 0.941 | 0.926 | 0.933 |
+| Make head the fastest index | 0.962 | 0.956 | 0.954 |
+| Issue second QK before first softmax | 0.906 | 0.893 | 0.893 |
+| Three rows, four stages, 160 consumer registers | 0.927 | 0.913 | 0.895 |
+| Three rows and early QK | 0.929 | 0.910 | 0.901 |
+| Three rows and fastest head | 0.941 | 0.914 | 0.911 |
+| Disable bias promotion | 0.957 | 0.948 | 0.934 |
+| Disable Q and bias promotion | 0.960 | 0.957 | 0.955 |
+| One Q buffer, three stages, bias promotion off | 0.960 | 0.937 | 0.959 |
+| One Q buffer, four stages, bias promotion off | 0.962 | 0.944 | 0.961 |
+
+Early QK with 112 consumer registers triggered ptxas C7512
+(serialized WGMMA). Three rows cleared that warning. The fourth
+stage with four rows takes 231,504 bytes and gives up prefetch
+of the next pair of query tiles. Neither change closed the gap.
+
+Repeated with varied Q/K/V, query bias, bias promotion off,
+150 ms soak and three byte checks per arm. Corrected the floor
+for two queries sharing one K/V read and four rows sharing two
+bias reads. Count the duplicate query on odd tile counts.
+
+| Tokens | Control → 4×2 µs | Tensor µs | HBM µs | L2 µs | 4×2 / floor |
+|---:|---:|---:|---:|---:|---:|
+| 1000 | 2289 → 2378 | 800 | 527 | 725 | 2.97 |
+| 1200 | 3848 → 4048 | 1429 | 759 | 1291 | 2.83 |
+| 1305 | 5214 → 5412 | 1873 | 898 | 1684 | 2.89 |
+| 1400 | 5796 → 6100 | 2151 | 1033 | 1922 | 2.84 |
+
+All 47 probe comparisons matched byte for byte, including four
+with rising bias. At 1,400 the stage moves 6 KiB per row and
+query per key tile against 8 KiB for the current two-row pair.
+The reduced transfer volume did not translate to lower latency
+even at this even tile count. No production dispatch change.
+
+### H100A, resident triangle contractions at 200 and 400 tokens
+
+Opus fa6d67a1 reported wins on short contractions. Our 114-SM
+branch used cuBLASLt at both lengths. Extend our two existing E4M3
+kernels, sharing their BF16 stores and the reduction that restarts
+the FP32 tensor accumulator each 128 K values. Both changes apply
+to the 128-channel gated path. Neither requires a producer change.
+
+* At pitch 208 the entire plane pair fits in shared memory. Two
+  warpgroups each own 104 columns. One CTA per channel for 114
+  channels, then four CTAs per remaining channel, each handling
+  one row tile. The two 128-wide TMA boxes end at K=256. Hardware
+  fills columns 208 through 255 with zeros, so the final k32
+  instruction has no live inputs. Keep all seven live instructions.
+* At pitch 416, for 385 through 400 tokens, stream A through
+  four fixed slots and keep a 200-column strip of B resident.
+  The last K slot uses the 32-byte swizzle. A starts on a 1 KiB
+  boundary after B. Map K through 400 because tin90 permutes the
+  last group of 16. Keep pitch 416 for the output and limit its
+  stores to the first 400 columns and the live rows. Two waves
+  cover 228 strips, with four CTAs for each of the 28 remaining
+  strips, giving 112 blocks in the last wave.
+
+Isolated CUDA graph comparisons against cuBLASLt. Each row has
+its own control. The first 400-token experiments used compact
+output. The final probes use the dispatch pitches.
+
+| Tokens | Layout | Control µs | Test µs |
+|---:|---|---:|---:|
+| 200 | Both 128-wide slices in full | 13.66 | 13.14 |
+| 200 | Omit zero k32, no tail split | 13.89 | 15.53 |
+| 200 | Two blocks per tail plane | 13.73 | 13.69 |
+| 200 | Four blocks per tail plane | 13.75 | 12.74 |
+| 200 | Two resident blocks per SM, adjacent rows | 13.84 | 13.43 |
+| 200 | Two resident blocks per SM, adjacent channels | 13.82 | 14.44 |
+| 400 | 136 columns, two consumers, split 42 strips | 60.77 | 61.51 |
+| 400 | 136 columns, three consumers | 58.84 | 96.33 |
+| 400 | 104 columns, three consumers | 61.05 | 63.15 |
+| 400 | 200 columns, one consumer | 59.80 | 65.07 |
+| 400 | 200 columns, two consumers, no split | 60.31 | 61.37 |
+| 400 | Split 86 strips in two | 61.00 | 58.97 |
+| 400 | Split 28 strips in four | 61.56 | 58.57 |
+| 400 | Same with output-only initial MMA constraints | 59.63 | 97.33 |
+
+The three-consumer 136-wide kernel spilled 272 bytes per thread.
+At 200 columns, output-only constraints spilled 400 bytes and
+grouping the first two slices still took 96.62 µs. The selected
+layouts had no spills. At 200 the two-block layout triggered C7512.
+The 256-channel 200-token probe took 28.81 vs 28.42 µs, so the
+new 208-wide dispatch stays limited to 128 channels.
+
+Run dev/probes/tc272.cu and dev/probes/tc528.cu as documented in
+their headers. All 128 full and 64 bounded tc272 comparisons and
+64 tc528 comparisons passed, including graph replays. The 416-pitch
+test checks sentinel columns 400 through 415 on every row.
+At 200 the 128-channel path took 12.90 vs 13.82 µs. At 400 it took
+57.58 vs 60.57 µs. The live HBM estimates at 1.949 TB/s for two
+byte planes and one BF16 product are 10.51 and 42.03 µs, giving
+1.23× and 1.37× the bound. The remaining 261 and 522 probes took
+21.42 and 101.06 µs, 1.20× and 1.41× their live HBM estimates.
+
+An initial trial relinked the cached AF3 driver with a scratch
+fp8GemmTN entry point for just the target shape, forwarding every
+other call to the original implementation. At 200 the trunk took
+221.9 → 219.1 ms, and at 400 it took 813.9 → 800.55 ms. All output
+hashes matched. The release build uses normal pairtrack dispatch.
+
+### H100A, BF16 resident planes at 200 tokens
+
+The 208-wide resident kernel can hold 16-bit operands too. A and
+B need 416 bytes per row including the last 16 K positions. Three
+64-element boxes and one 16-element box deliver all K values.
+One warp issues an entire 208-row B slice at a time. Two consumer
+warpgroups perform thirteen BF16 k16 operations per output tile
+with a single FP32 accumulator chain. Each 64×104 result uses the
+same BF16 TMA store as the byte version.
+
+| 200 tokens, 128 channels | cuBLAS µs | Probe µs |
+|---|---:|---:|
+| Two B boxes per slice, one CTA per channel | 15.77 | 16.55 |
+| Split the last 14 channels over two CTAs each | 16.01 | 15.06 |
+| Split those channels over four CTAs each | 15.94 | 14.95 |
+| Separate A issuers per row block | 16.00 | 14.83 |
+| One full B box per slice, separate A issuers | 16.19 | 15.34 |
+| One full B box per slice, single A issuer | 16.17 | 13.94 |
+
+The 30.72 MB of live data fits in L2. A pure DRAM estimate of
+15.76 µs overstates the bound on this back-to-back test. At
+78 GB/s per SM the minimum L2 transfer time is 3.45 µs. Charging
+the extra three B reads for the last 14 planes and counting the
+full 208 columns raises this to about 4.0 µs. Counting all 256
+output rows of tensor work gives 3.82 µs at 371.6 TMAC/s.
+The shared source probe took 14.69 µs (about 3.7× the L2 estimate).
+The 256-channel case lost to cuBLAS and stays on the library.
+
+A cached-driver trial at 200 tokens with --no-fp8 gave 266.25 →
+257.85 ms trunk and 700.15 → 693.45 ms total over twelve timed
+calls per arm. All 19 output hashes matched per call. The integrated
+tc272 probe checks both dtypes, 192 full and 96 bounded comparisons.
+All passed, and the 64 tc528 checks passed again. The initial
+400-only release comparison against 8d2e629b saved 10.95 ms per
+forward at 400 and 14.30 ms at 390 (eight timed calls per arm).
+
+Production comparison with 8d2e629b on the 114-SM H100 PCIe.
+Each arm had eight timed calls at default precision or twelve
+with --no-fp8, after a BAAB warmup. Medians in milliseconds
+for 11 passes and 200 diffusion steps with five samples.
+
+| Tokens | Mode | Trunk before → after | Forward before → after |
+|---:|:---|---:|---:|
+| 200 | default | 220.55 → 218.25 | 588.25 → 586.50 |
+| 200 | --no-fp8 | 270.10 → 261.15 | 709.10 → 701.60 |
+| 390 | default | 804.35 → 791.65 | 1507.20 → 1491.05 |
+| 400 | default | 811.95 → 798.40 | 1512.75 → 1500.60 |
+
+Each changed path launched 1,184 times in its trace. All 19
+output files matched byte for byte per forward. The 200-token
+default gain is small relative to timing variation. The main
+wins here are the BF16 path at 200 and E4M3 near 400.
+Both modes passed seedspread against 704870d2 at 261 and 522,
+outside the changed dispatch ranges. Mean pLDDT changes were
+−0.03/+0.02 and −0.02/−0.02 respectively. LF_E8_SAT was clean.
+
+The shared C++ pin advanced to 082a91e during validation. No
+changed file appeared in the seven CUDA dependency lists. Rebuilt
+the featuriser and relinked against the same production objects.
+All 1,410 AF3, 667 AF2 and 963 EF2 kernel bodies matched before
+and after relinking. Benchmarks above used the d337fd1 link.
+The relink passed the cold and served AF3, AF2 and EF2 gates.
+Rechecked both modes at 200 and default at 400 across the relink,
+with all 19 outputs identical. The seven default saturation traces
+were clean. All seven --no-fp8 traces resolved every launch and
+found no arithmetic or conversions with 8-bit operands.
+
+The split build now includes triangle launchers and kernels in
+contractions.cu. A coupled host/device edit to the BF16 B box
+took 5.61 s including linking (5.56 s to restore). All five
+triangle kernels matched production machine code. A/B smoke
+tests at 200 in both modes and 261, 400, 522 in default produced
+identical files.
+
+Seven-size MSA sweep against 28175e1. All 266 output hashes
+matched 8d2e629b. Geometric means moved from 1.73187/1.51633×
+to 1.73619/1.52035×. Only 200 and 400 have new dispatches in
+this sweep. The small variation at other lengths includes run
+noise and cannot be attributed to the contraction change.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 610.3 | 702.7 | 1.54481 | 1.34168 |
+| 400 | 2683.3 | 1530.0 | 1784.8 | 1.75379 | 1.50342 |
+| 600 | 5493.6 | 3215.7 | 3693.0 | 1.70837 | 1.48757 |
+| 800 | 9790.2 | 5583.4 | 6373.8 | 1.75345 | 1.53601 |
+| 1000 | 15623.0 | 8767.5 | 9794.7 | 1.78192 | 1.59505 |
+| 1200 | 23465.0 | 13091.2 | 15094.4 | 1.79243 | 1.55455 |
+| 1400 | 33648.5 | 18341.8 | 20480.6 | 1.83453 | 1.64295 |
+
+Interleaved headline timings with the same baseline. The
+four-size geometric means were 1.79509× and 1.52939×.
+All files matched the preceding release across these calls.
+
+| Tokens | Reference ms | Default before → after | Half before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 775.45 → 775.95 | 928.60 → 930.00 | 1.7673 | 1.4745 |
+| 522 | 4217.0 | 2306.65 → 2304.40 | 2711.65 → 2710.25 | 1.8300 | 1.5559 |
+| 783 | 9491.3 | 5235.05 → 5237.15 | 6136.35 → 6135.55 | 1.8123 | 1.5469 |
+| 1305 | 28802.1 | 16278.40 → 16257.45 | 18680.40 → 18684.10 | 1.7716 | 1.5415 |

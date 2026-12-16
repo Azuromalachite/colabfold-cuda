@@ -13,7 +13,8 @@ import subprocess as sp
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-HOT = {'flash90': 1, 'tok90': 1, 'glu90': 7}
+CONTRACTIONS = ('tc272', 'tc528')
+HOT = {'flash90': 1, 'tok90': 1, 'glu90': 7, **dict.fromkeys(CONTRACTIONS, 1)}
 CUDA = ['nvcc', '-O1', '-std=c++17', '-arch=sm_90a', '--default-stream', 'per-thread',
         '--use_fast_math', '--static-global-template-stub=false']
 HOST = ['g++', '-std=c++17', '-O2', '-ffp-contract=off', '-pthread']
@@ -31,6 +32,14 @@ def declarations(source, count):
 
 def driver_header(name, text):
     """Leave only the shared state and callable interface in the driver."""
+    if name in CONTRACTIONS:
+        # Keep the actual shape and eligibility checks with pairtrack.
+        prefix = text[:text.index('#if defined(__CUDA_ARCH_FEAT_SM90_ALL)')]
+        if name == 'tc272':
+            prefix += section(text, 'template <int N = 272, bool BF = false> inline bool enabled()', '\n}') + '\n}\n'
+        start = text.rindex('template <', 0, text.index('inline void contract('))
+        signature = section(text[start:], 'template <', '{').rstrip().replace('inline void', 'void')
+        return prefix + signature + ';\n}\n'
     if name == 'glu90':
         return declarations(text, HOT[name])
 
@@ -66,7 +75,7 @@ def prepare(work, overlay=None):
     if overlay is not None:
         overrides = {p.stem: p for p in overlay.glob('*.cuh')}
         if not overrides or overrides.keys() - HOT.keys():
-            raise ValueError('Overlay must contain only flash90, tok90 or glu90 .cuh files')
+            raise ValueError('Allowed .cuh overlays: ' + ', '.join(HOT))
     files = {}
     for p in (ROOT / 'af3/src').iterdir():
         if p.is_file():
@@ -164,6 +173,30 @@ def device_sources(files):
     return {'flash90': prefix + grid, 'tok90': prefix + token, 'glu90': common + glu}
 
 
+def launcher_prefix(files):
+    common = section(files['common'], '#include <cublas_v2.h>', 'inline FILE* openOut(')
+    encoder = section(files['flash_tc5'], 'using EncodeFn =', 'constexpr int TC_GROUP')
+    return common + '\n#include <array>\n#include <cuda_fp8.h>\nnamespace tc5a {\n' + encoder + '}\n'
+
+
+def contraction_source(files, symbols):
+    """Compile both resident contractions with their launchers and shared device helpers."""
+    source = launcher_prefix(files) + '#include <unistd.h>\n'
+    source += section(files['common'], 'inline size_t smemLimit()', '#define smemAttr(')
+    for name in CONTRACTIONS:
+        text = files[name]
+        matches = sorted(set(re.findall(r' U void (' + name + r'::contract<.*>\(.*\))$', symbols, re.M)))
+        if not matches:
+            raise RuntimeError(f'Missing {name} entry points in driver')
+        # The driver owns the GPU eligibility check. It depends on tri90.
+        if name == 'tc272':
+            start = text.index('template <int N = 272, bool BF = false> inline bool enabled()')
+            text = text[:start] + text[text.index('\n}', start) + 2:]
+        source += text[text.index('namespace ' + name + ' {'):] + '\n'
+        source += ''.join('template void ' + sig + ';\n' for sig in matches)
+    return source
+
+
 def launch_source(files, symbols):
     """Compile the real grid and token host dispatch outside the large driver."""
     matches = sorted(set(re.findall(r' U void ((?:fl90|tk90)::run(?:Gated8)?<.*>\(.*\))$',
@@ -172,9 +205,7 @@ def launch_source(files, symbols):
         raise RuntimeError('Missing attention entry points in driver')
     # Share inline STREAM, lfExit and PDL state with the driver. Pull in the
     # encoder and host helpers without compiling the unrelated tc5 kernels.
-    prefix = section(files['common'], '#include <cublas_v2.h>', 'inline FILE* openOut(')
-    prefix += '\n#include <array>\n#include <cuda_fp8.h>\n' + files['diffpdl']
-    prefix += '\nnamespace tc5a {\n' + section(files['flash_tc5'], 'using EncodeFn =', 'constexpr int TC_GROUP') + '}\n'
+    prefix = launcher_prefix(files) + files['diffpdl']
     prefix += flash_helpers(files['flash'])
     # Keep use() in the driver with the device selection code.
     grid = declarations(files['flash90'], 1)
@@ -219,7 +250,11 @@ def build(work, jobs, overlay=None):
         core = base_jobs[0].result()
         flags = [*CUDA, '--split-compile', '2']
         source = work / 'attention.cu'
-        source.write_text(launch_source(files, output(['nm', '-C', '-u', core], work)))
+        symbols = output(['nm', '-C', '-u', core], work)
+        tc = work / 'contractions.cu'
+        tc.write_text(contraction_source(files, symbols))
+        base_jobs.append(pool.submit(compile_one, work, 'contractions', tc, flags, version, True))
+        source.write_text(launch_source(files, symbols))
         dispatch = compile_one(work, 'attention', source, flags, version, True)
         hot = [pool.submit(compile_one, work, p.stem, p, flags, version, True)
                for p in units(work, files, core, dispatch)]
