@@ -81,19 +81,21 @@ class SplitBuildTest(unittest.TestCase):
     def test_contraction_launchers(self):
         symbols = """
                  U void tc272::contract<208, true>(int, float, void const*, void const*, __nv_bfloat16*, int)
+                 U void tc272bf::contract<128>(int, float, void const*, void const*, __nv_bfloat16*)
                  U void tc528::contract<400>(int, int, float, void const*, void const*, __nv_bfloat16*)
 """
         with tempfile.TemporaryDirectory() as tmp:
             files = sb.prepare(Path(tmp))
             source = sb.contraction_source(files, symbols)
             self.assertIn('template void tc272::contract<208, true>', source)
+            self.assertIn('template void tc272bf::contract<128>', source)
             self.assertIn('template void tc528::contract<400>', source)
             self.assertNotIn('tri90::smCount', source)
-            self.assertEqual(source.count('contractK(const __grid_constant__ Params p)'), 2)
+            self.assertEqual(source.count('contractK(const __grid_constant__ Params p)'), len(sb.CONTRACTIONS))
             for name in sb.CONTRACTIONS:
                 text = files[name]
                 header = sb.driver_header(name, text)
-                self.assertIn('struct Shape', header)
+                self.assertIn('struct Params', header)
                 self.assertNotIn('contractK', header)
                 for marker in ('__global__ void', 'inline void contract('):
                     i = text.index('{', text.index(marker)) + 1

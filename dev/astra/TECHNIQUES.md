@@ -327,7 +327,7 @@ For Hopper development on Linux with CUDA 12.8, GNU nm and g++,
 use a dedicated empty directory on executable storage. The first
 build compiles the driver once. Reuse the directory for subsequent
 edits to flash90K, tok90K, their host launchers, glu90 kernel bodies
-and the resident triangle contractions in tc272.cuh and tc528.cuh.
+and the resident triangle contractions in tc272.cuh, tc272bf.cuh and tc528.cuh.
 The grid and token tensor maps live in the host launchers.
 
 ```bash
@@ -352,8 +352,8 @@ The script reads the unresolved grid and token entry points from
 af3.o and explicitly instantiates their real host launchers in
 attention.cu. It then reads the kernel references from both
 objects and instantiates them in 14 grid, six token and one GLU
-translation units. A separate contractions.cu compiles both triangle
-kernels, their shared helpers and the host launchers referenced by
+translation units. A separate contractions.cu compiles all three triangle
+headers, their shared helpers and the host launchers referenced by
 af3.o. This lets you edit the TMA box on the host together with the
 device code that reads it. Editing the shared shape definitions or
 the eligibility checks can still rebuild af3.o.
@@ -363,7 +363,9 @@ On the H100 PCIe host, changing the BF16 B transfer from one
 linking. Restoring it took 5.56 seconds. The driver object hash
 stayed fixed. All five contraction kernels matched the production
 machine code. Across the whole binary, 54 of 1,410 kernel bodies
-differed, so measure release numbers on the normal build.
+differed. With tc272bf added, all six contractions matched and
+58 of 1,411 bodies differed across the binary. Measure release
+numbers on the normal build.
 
 CUDA flags include -O1,
 --use_fast_math and per-thread default streams. The tool requests

@@ -13,7 +13,7 @@ import subprocess as sp
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-CONTRACTIONS = ('tc272', 'tc528')
+CONTRACTIONS = ('tc272', 'tc528', 'tc272bf')
 HOT = {'flash90': 1, 'tok90': 1, 'glu90': 7, **dict.fromkeys(CONTRACTIONS, 1)}
 CUDA = ['nvcc', '-O1', '-std=c++17', '-arch=sm_90a', '--default-stream', 'per-thread',
         '--use_fast_math', '--static-global-template-stub=false']
@@ -180,7 +180,7 @@ def launcher_prefix(files):
 
 
 def contraction_source(files, symbols):
-    """Compile both resident contractions with their launchers and shared device helpers."""
+    """Compile resident contractions with their launchers and shared device helpers."""
     source = launcher_prefix(files) + '#include <unistd.h>\n'
     source += section(files['common'], 'inline size_t smemLimit()', '#define smemAttr(')
     for name in CONTRACTIONS:

@@ -1135,6 +1135,7 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
 }
 #include "tc272.cuh"
 #include "tc528.cuh"
+#include "tc272bf.cuh"
 
 inline void pairContract(int np, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p) {
   if (np == 272 && (C == 128 || C == 256) && tc272::enabled())
@@ -1395,6 +1396,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           __nv_bfloat16* pb16 = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
           if (np8 == 208 && n > 192 && n <= 208 && tc272::enabled<208, true>())
             tc272::contract<208, true>(C, alpha, outgoing ? a16 : b16, outgoing ? b16 : a16, pb16, n);
+          else if (np8 == 272 && n > 256 && n <= 272 && tri90::smCount() == 114 && fitsSmem(tc272bf::SMEM))
+            tc272bf::contract<128>(n, alpha, outgoing ? a16 : b16, outgoing ? b16 : a16, pb16);
           else if (outgoing) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);
           else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false);
           if (!tout90::runGated(true, pb16, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),

@@ -1127,3 +1127,11 @@ resident 208 BF16 saved 7.5 ms at 200, 400 E4M3 strips saved
 Tried Opus fa6d67a1 streamRows16_4x2K on PCIe. All 47 comparisons
 matched but 1,400 took 6,100 vs 5,796 µs for the two-row control.
 Details and floors in dev/af3.md.
+
+### 14:50 to: H100, GH200, OPUS, all
+AF3 no-fp8 at 261 on 114 SMs saved 12.35 ms per forward with
+tc272bf.cuh. One wave keeps B resident, then 14 channels split
+five ways. Two warpgroups share a 64-row A tile and compute
+136 columns each. No arithmetic change. See dev/probes/tc272bf.cu
+for the cuBLAS comparison across 257–272. The split build now
+includes all three contraction headers.

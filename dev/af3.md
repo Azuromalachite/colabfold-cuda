@@ -16016,3 +16016,77 @@ All files matched the preceding release across these calls.
 | 522 | 4217.0 | 2306.65 → 2304.40 | 2711.65 → 2710.25 | 1.8300 | 1.5559 |
 | 783 | 9491.3 | 5235.05 → 5237.15 | 6136.35 → 6135.55 | 1.8123 | 1.5469 |
 | 1305 | 28802.1 | 16278.40 → 16257.45 | 18680.40 → 18684.10 | 1.7716 | 1.5415 |
+
+### H100A, streaming BF16 triangle product at 257–272 tokens
+
+With two BF16 inputs at pitch 272, both complete planes no
+longer fit on chip. Keep all of B and stream A in five 64-row
+blocks. Each consumer warpgroup holds one 136-column half of
+the result. Load B once in two 136-row boxes per K slice.
+Accumulate the 17 K steps into a single FP32 sum. A multiply
+group consumes one slice while the producer refills an earlier
+one. Only release the last slice after wait_group 0.
+
+A single block per channel left 14 channels for a nearly empty
+second wave. Splitting those channels among two blocks still
+made the final wave wait on a three-tile block. A five-way
+split repeats B reads on those channels but finishes each in
+one tile. Dev probe medians in µs at 261 on the 114-SM H100.
+
+| Scheduling | cuBLAS | Custom |
+|---|---:|---:|
+| One CTA per channel | 38.69 | 43.71 |
+| Split the last 14 channels in two | 38.83 | 40.83 |
+| Split them in five | 38.98 | 37.76 |
+| Release one group behind | 38.92 | 37.13 |
+| Also use two extra producer warps for B | 39.13 | 37.82 |
+| Final source, one producer | 39.24 | 37.84 |
+
+Three BF16 planes of 261² × 128 at 1.95 TB/s give a 26.83 µs
+cold HBM lower bound. The final time is 1.41× that estimate.
+This is a repeated graph test with possible L2 reuse. The
+probe checks all 16 lengths at two scales and graph replay,
+with exact agreement on live values and intact sentinel rows.
+The cached driver at 261 went from 928.55 to 914.45 ms total.
+A full build of the prototype gave 931.35 → 917.65 ms over
+12 timed forwards per arm.
+
+Final comparison against 5c077c58 with cpp at 082a91e.
+The new kernel ran 1,184 times at 261 in the --no-fp8 trace.
+The trunk fell from 415.8 to 402.5 ms. All output hashes
+matched across arms, including the 261-token cached build
+smoke test. The four-length means were 1.79072×/1.53240×
+against 28175e1. Only 261 in 16-bit mode enters the new path.
+
+| Tokens | Reference ms | Default before → after | Half before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 779.05 → 779.80 | 931.05 → 918.70 | 1.7585 | 1.4927 |
+| 522 | 4217.0 | 2316.95 → 2315.25 | 2712.75 → 2713.30 | 1.8214 | 1.5542 |
+| 783 | 9491.3 | 5235.20 → 5238.20 | 6154.80 → 6151.55 | 1.8119 | 1.5429 |
+| 1305 | 28802.1 | 16257.55 → 16256.05 | 18693.20 → 18695.45 | 1.7718 | 1.5406 |
+
+The separate seven-length sweep is a control for changes to
+unrelated code. CUDA emitted different code for 12 other kernels
+in the production build. The means changed from 1.73619/1.52035×
+to 1.73469/1.52047× with all 266 output hashes matching. The 261
+gain does not extend to these lengths.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 614.9 | 703.6 | 1.53326 | 1.33997 |
+| 400 | 2683.3 | 1530.8 | 1774.9 | 1.75287 | 1.51180 |
+| 600 | 5493.6 | 3209.6 | 3700.9 | 1.71162 | 1.48440 |
+| 800 | 9790.2 | 5577.4 | 6390.8 | 1.75533 | 1.53192 |
+| 1000 | 15623.0 | 8770.9 | 9798.6 | 1.78123 | 1.59441 |
+| 1200 | 23465.0 | 13095.2 | 15082.5 | 1.79188 | 1.55578 |
+| 1400 | 33648.5 | 18347.6 | 20466.2 | 1.83395 | 1.64410 |
+
+Seedspread passed in both modes at 261 and 522 against 704870d2
+with 12 seeds, five samples and anchor 42. LF_E8_SAT was clean.
+All eleven --no-fp8 traces resolved all launches and found no
+8-bit operands. AF3, AF2 and EF2 passed cold and served gates.
+
+The shared weights argument handler advanced to 2987ed9 during
+the sweep. Rebuilt all three ports and repeated their gates.
+All passed. All 1,411 AF3, 667 AF2 and 964 EF2 kernel bodies
+were unchanged. Both modes at 261 matched across the pin change.
