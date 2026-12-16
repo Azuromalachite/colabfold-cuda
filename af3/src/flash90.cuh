@@ -362,7 +362,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
   // ring at each item so every K/V and bias address is constant.
   constexpr bool stream32 = D == 32 && !RB && !KEEP_KV && (NO_GATE || JOIN_LONG);
   constexpr bool FIXQ = QQ && L::STREAM_HALF;
-  static_assert(!FIXQ || (BT >= 16 && BT <= 22 && BT % 2 == 0));
+  static_assert(!FIXQ || (BT >= 12 && BT <= 22 && BT % 2 == 0));
   constexpr bool fixed = L::FIXED, compact = L::COMPACT;
   constexpr bool five = L::FIVE, compactBias = compact && !K8;
   // With six streamed slots BT counts the full tiles before the
@@ -1321,8 +1321,10 @@ inline void resident8(const Params& p, int n, int sms, unsigned blocks) {
 // gives the exact count. E4M3 keeps the single-query ring geometry.
 template <bool E8, int TILES, int LAST>
 inline void streamPair(const Params& p, int sms) {
-  constexpr int stages = !E8 ? 4 : TILES == 20 ? 5 : 6;
-  constexpr int cap = !E8 ? TILES : TILES == 20 ? 8 : TILES - 2;
+  // Only 18 and 22 tiles need the two reserved slots after the prefix.
+  constexpr bool panel = E8 && (TILES == 18 || TILES == 22);
+  constexpr int stages = E8 ? (panel ? 6 : 5) : 4;
+  constexpr int cap = E8 ? (panel ? TILES - 2 : 8) : TILES;
   using Layout = RBLay<4, stages, 32, E8, true, E8, false, false, cap, !E8>;
   static_assert(Layout::BYTES <= 232448);
   auto kernel = flash90K<4, stages, half, 1, 32, E8, true, E8, false, false, false, LAST < BK, cap, false, E8, LAST, !E8>;
@@ -1336,7 +1338,7 @@ inline void streamPair(const Params& p, int sms) {
 
 template <bool E8, int TILES>
 inline void streamPairGrid(const Params& p, int sms) {
-  static_assert(TILES % 2 == 0 && TILES >= 16 && TILES <= 22);
+  static_assert(TILES % 2 == 0 && TILES >= 12 && TILES <= 22);
   const int last = p.n - (TILES - 1) * BK;
   if (last <= 16) streamPair<E8, TILES, 16>(p, sms);
   else if (last <= 32) streamPair<E8, TILES, 32>(p, sms);
@@ -1393,7 +1395,7 @@ inline void oddQueries(const Params& p, int tiles) {
   else launch(std::integral_constant<int, 16>{});
 }
 
-template <bool E8, int LAST, int tiles = E8 ? 14 : 13>
+template <bool E8, int LAST, int tiles>
 inline void longBias(const Params& p, int sms) {
   using Layout = RBLay<4, 3, 32, E8, false, E8, true, false, tiles, !E8, false, true, false, LAST>;
   static_assert(Layout::BYTES <= 232448);
@@ -1433,42 +1435,12 @@ inline void tenTileGrid(const Params& p, int sms) {
 
 // Balance complete (query, head) sets and split the remaining rows.
 // Preserve the full TMA boxes and trim only the final key product.
-template <bool E8>
 inline void balancedQueries(const Params& p, int sms) {
-  const int last = (p.n - 1) % BK + 1;
-  // The E4M3 stage holds all 64 K/V rows. The compact half stage
-  // holds only 16, so wider half tails wrap to the first slot.
-  if constexpr (E8) {
-    if (p.n > 784 && p.n <= 13 * BK) {
-      if (last <= 32) longBias<true, 32, 13>(p, sms);
-      else if (last <= 48) longBias<true, 48, 13>(p, sms);
-      else longBias<true, BK, 13>(p, sms);
-      return;
-    }
-  }
-  if (p.n >= 769 && p.n <= 784) longBias<E8, 16, 13>(p, sms);
-  else if (last <= 16) longBias<E8, 16>(p, sms);
-  else if (last <= 32) longBias<E8, 32>(p, sms);
-  else if (last <= 48) longBias<E8, 48>(p, sms);
-  else longBias<E8, BK>(p, sms);
-}
-
-// Four query tiles per round. Keep the keys and values from the first
-// round in shared memory and stream only the bias for later rounds.
-template <bool E8, int LAST>
-inline void keepKV(const Params& p) {
-  // Both variants allocate 96 KiB. Only dispatch complete groups of
-  // four query tiles and exactly this many 64-key tiles.
-  constexpr int tiles = E8 ? 16 : 12;
-  using Layout = RBLay<4, 3, 32, E8, false, E8, false, false, tiles, !E8, true>;
-  static_assert(Layout::BYTES <= 232448);
-  auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, false, false, false, LAST < BK, tiles, false, E8, LAST, !E8, true>;
-  static LF_TLS bool ready = false;
-  if (!ready) {
-    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
-    ready = true;
-  }
-  kernel<<<4 * p.rows, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+  const int last = p.n - 12 * BK;
+  if (last <= 16) longBias<true, 16, 13>(p, sms);
+  else if (last <= 32) longBias<true, 32, 13>(p, sms);
+  else if (last <= 48) longBias<true, 48, 13>(p, sms);
+  else longBias<true, BK, 13>(p, sms);
 }
 
 // The output projection owns the gate. Removing its shared memory
@@ -1542,7 +1514,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
             }
           }
-          if (long13) balancedQueries<false>(p, sms);
+          if (long13) longBias<false, 16, 13>(p, sms);
           else oddQueries<false>(p, qt1);
           continue;
         }
@@ -1553,27 +1525,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         }
         if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && n <= 1400) {
           const int last = (n - 1) % BK + 1;
-          if (n >= 769 && n <= 832) {
-            // The compact 16-row tail was dispatched above. Transfer
-            // all four rows of the wide half stage with one TMA.
-            kvMap(p.mk8, BK, 4);
-            balancedQueries<false>(p, sms);
-            continue;
-          }
-          if (n >= 705 && n <= 768) {
-            if (last <= 16) keepKV<false, 16>(p);
-            else if (last <= 32) keepKV<false, 32>(p);
-            else if (last <= 48) keepKV<false, 48>(p);
-            else keepKV<false, BK>(p);
-            continue;
-          }
-          if (qt1 >= 16 && qt1 % 2 == 0) {
+          // Even grids reuse each K/V tile across two adjacent queries.
+          // The compact 769–784 case already ran above.
+          if (qt1 >= 12 && qt1 % 2 == 0) {
             // One Q box per query tile and one K/V box per stage.
             p.items = qtp * rg2 * heads;
             kvMap(p.mk8, BK, 2);
             p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
                                dims, strides, {32, 64, 2}, CU_TENSOR_MAP_SWIZZLE_NONE);
-            if (qt1 == 16) streamPairGrid<false, 16>(p, sms);
+            if (qt1 == 12) streamPairGrid<false, 12>(p, sms);
+            else if (qt1 == 14) streamPairGrid<false, 14>(p, sms);
+            else if (qt1 == 16) streamPairGrid<false, 16>(p, sms);
             else if (qt1 == 18) streamPairGrid<false, 18>(p, sms);
             else if (qt1 == 20) streamPairGrid<false, 20>(p, sms);
             else streamPairGrid<false, 22>(p, sms);
@@ -1630,7 +1592,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             // 16 GB cost through 132 TMA ports. A (head, query tile)'s bias is the same for every row: four rows x one
             // query tile a block with two stages leaves 147 KB, 18 key tiles = 1,152 tokens. AF3_FL_RBL=0 for the streamed)
             static const bool rbLong = !(getenv("AF3_FL_RBL") && !atoi(getenv("AF3_FL_RBL")));
-            if (rb && rbLong && n > 512 && n <= 13 * BK) {
+            // Pair the twelve query tiles once there are enough rows to fill the grid.
+            const bool stream12 = sms == 114 && heads == 4 && qt1 == 12 && n > 720 && r >= 96;
+            if (rb && rbLong && n > 512 && n <= 13 * BK && !stream12) {
               if (sms == 114 && heads == 4 && r == (size_t)n && qt1 == 10) {
                 tenTileGrid<true>(p, sms);
                 continue;
@@ -1638,8 +1602,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               // Split by (query, head) across all 114 SMs. With 13
               // query tiles the old grid leaves ten SMs idle. Keep
               // the small row chunks on the original schedule.
-              if (sms == 114 && heads == 4 && n >= 721 && r >= 96) {
-                balancedQueries<true>(p, sms);
+              if (sms == 114 && heads == 4 && qt1 == 13 && r >= 96) {
+                balancedQueries(p, sms);
                 continue;
               }
               const int g1 = std::min(heads * rg4, sms / qt1);
@@ -1659,21 +1623,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 continue;
               }
             }
-            if (sms == 114 && heads == 4 && n > 13 * BK && n <= 1400) {
+            if (stream12 || (sms == 114 && heads == 4 && n > 13 * BK && n <= 1400)) {
               const int last = (n - 1) % BK + 1;
-              if (n >= 833 && n <= 896) {
-                if (last <= 16) longBias<true, 16>(p, sms);
-                else if (last <= 32) longBias<true, 32>(p, sms);
-                else longBias<true, BK>(p, sms);
-                continue;
-              }
               // At 16 tiles the five-stage stream shares each bias tile
               // across four rows and trims the last product to 16 keys.
               // Keep a single query tile for the full-width 22nd
               // product. Paired queries lost time there on 114 SMs.
-              if (qt1 == 18 || qt1 == 20 || (qt1 == 22 && last <= 48)) {
+              if (stream12 || qt1 == 14 || qt1 == 18 || qt1 == 20 || (qt1 == 22 && last <= 48)) {
                 p.items = qtp * rg2 * heads;
-                if (qt1 == 18) streamPairGrid<true, 18>(p, sms);
+                if (stream12) streamPairGrid<true, 12>(p, sms);
+                else if (qt1 == 14) streamPairGrid<true, 14>(p, sms);
+                else if (qt1 == 18) streamPairGrid<true, 18>(p, sms);
                 else if (qt1 == 20) streamPairGrid<true, 20>(p, sms);
                 else streamPairGrid<true, 22>(p, sms);
                 continue;

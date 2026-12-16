@@ -473,9 +473,8 @@ FLASH_STRESS=1 python3 dev/probes/tri90.py flash16 --against fb5b3fe6 --lengths 
 ```
 
 The resident K/V experiment in [the GH200 handoff](h100a-gh200.md)
-uses four query tiles per group and one block per row and head. For
-`flash16` the runner uses that schedule at 705–768. For `flash-stream`
-at 961–1024, only revisions calling `keepKV<true,...>` use it. The
+uses four query tiles per group and one block per row and head. The runner checks each revision for the old `keepKV` launch at
+705–768 in `flash16` and 961–1024 in `flash-stream`. The
 current five-stage stream rounds the last product to 16 keys, including
 the 48-key case at 1,000 tokens. The runner selects the reference
 and candidate schedules independently. The probe bypasses the host
@@ -492,15 +491,27 @@ fills the unused K8 descriptor with the four-dimensional half map
 for the joint K/V load. A reference using separate loads ignores it.
 Keep that map in sync with `flash90.cuh` when testing other layouts.
 
-For headers with `longBias`, `flash16` uses resident bias for 769–832
-and `flash-stream` for 833–896. In these ranges the probe counts the
-bias loads made by each block, including changes of query or head on
-blocks handling the last rows. The launch uses all 114 SMs. Check both
-sides of each boundary with
+On the 114-SM H100 the four-head paths below stream each K/V tile
+to two adjacent query tiles. The runner reads each revision separately
+so older resident-bias and resident-K/V launches remain comparable.
+
+| Probe | Paired stream | Other cases near this boundary |
+|---|---|---|
+| `flash16` | 705–768 and 833–896 | 769–784 keeps resident bias, 785–832 streams one query at a time |
+| `flash8-full` | 721–768 with at least 96 rows | 769–832 keeps resident bias |
+| `flash-stream` | 833–896 | 897 starts the next grid |
+
+Use `--grid-rows` to exercise a partially filled final group on the
+8-bit twelve-tile path. Check ordinary and high-contrast inputs.
 
 ```bash
-FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash16 --against 37ba35e7 --lengths 768 769 783 800 816 832 833 --check
-FLASH_VARY=1 FLASH_STRESS=1 python3 dev/probes/tri90.py flash-stream --against 37ba35e7 --lengths 833 848 864 896 897 912 928 960 961 --check
+export FLASH_VARY=1 FLASH_QBIAS=1
+for stress in 0 1; do
+  export FLASH_STRESS=$stress
+  python3 dev/probes/tri90.py flash16 --against a5df9666 --lengths 705 768 769 784 785 800 832 833 896 897 --check
+  python3 dev/probes/tri90.py flash8-full --against a5df9666 --lengths 721 747 768 --grid-rows 97 --check
+  python3 dev/probes/tri90.py flash-stream --against a5df9666 --lengths 833 848 864 896 897 --check
+done
 ```
 
 ## Board energy for flash probes

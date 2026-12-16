@@ -142,6 +142,8 @@ def sources(root, target, short_grid=False, shape=None):
                 shape = (False, True, last == 16, 16, False, False, grid_tiles)
         if target == 'flash16':
             pair, resident, short, width, keep, long_bias, tiles = shape
+            if 'streamPairGrid<false, 12>' in hopper:
+                long_bias = long_bias and width == 16
             stream16 = not resident and 'streamRows16(' in hopper
             if stream16:
                 short = width < 64
@@ -160,6 +162,7 @@ def sources(root, target, short_grid=False, shape=None):
             # The half path can still define keepKV after the E4M3
             # dispatch has stopped using it. Decide before rounding.
             keep = keep and 'keepKV<true,' in hopper
+            long_bias = long_bias and 'streamPairGrid<true, 14>' not in hopper
             # Older revisions and the resident schedules round 33–48
             # live keys up to 64. Each cubin must use its own dispatch.
             if shape == 48 and (keep or long_bias or 'streamRows8<false, 48, full>' not in hopper):
@@ -208,7 +211,11 @@ def sources(root, target, short_grid=False, shape=None):
             cap = 13 if e8 else 10
             layout = f'4,3,32,{flag},false,{flag},true,false,{cap},{half_q}'
             kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},true,true,false,true,{cap},false,{flag},{last},{half_q}>'
-        if grid_tiles in (12, 13) and 'balancedQueries(' in hopper:
+        if grid_tiles == 12 and 'streamPairGrid<true, 12>' in hopper:
+            # At 721–768 flash8-full uses the same paired stream as 833–896.
+            layout = '4,5,32,true,true,true,false,false,8'
+            kernel = f'flash90K<4,5,half,1,32,true,true,true,false,false,false,{str(last < 64).lower()},8,false,true,{last}>'
+        elif grid_tiles in (12, 13) and 'balancedQueries(' in hopper:
             query_count = '-Layout::TQ'
             dedicated = 'bool THIRTEEN' in hopper and (last == 16 or 'longBias<true, BK, 13>' in hopper)
             cap = 13 if grid_tiles == 13 and dedicated else 14
@@ -291,6 +298,8 @@ def sources(root, target, short_grid=False, shape=None):
         tail_config = ', Layout::FIVE' if 'static constexpr bool FIVE =' in hopper else ''
         if 'bool THIRTEEN' in hopper and target == 'flash16':
             tail_config = ', Layout::FIVE || Layout::THIRTEEN'
+        if grid_tiles == 12 and 'streamPairGrid<true, 12>' in hopper:
+            tail_config = f', 0, {last}'
         if target.startswith('flash-stream'):
             tail_config = f', 0, {shape if rows else 64}'
         # The pitch is chosen by host dispatch. Carry it independently

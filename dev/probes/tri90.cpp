@@ -390,7 +390,7 @@ int main(int argc, char** argv) {
     };
     // These maps occupy slots ignored by older half stream kernels.
     auto streamMaps = [&](fl90::Params& p, CUdeviceptr data, unsigned rows, unsigned depth = 4) {
-      if (!grid16 || !(L > 832 || (L > 640 && L <= 704))) return;
+      if (!grid16 || L <= 640) return;
       kvMap(p.mk8, data, rows, 64, depth);
       p.mq8 = tiled(data, hf, {4*W,L,rows}, {32,64,depth}, CU_TENSOR_MAP_SWIZZLE_NONE);
     };
@@ -420,7 +420,7 @@ int main(int argc, char** argv) {
       }
     }
     alt = att;
-    if (grid16 && L > 832) streamMaps(alt, qkvg, R, 2);
+    if (grid16 && L > 640) streamMaps(alt, qkvg, R, 2);
     // The three-slot half schedule uses a single four-row K/V box.
     if (grid16 && L >= 785 && L <= 832) kvMap(alt.mk8, qkvg, R, 64, 4);
     if (name == "flash8" && L >= 257 && L <= 272) {
@@ -701,12 +701,12 @@ int main(int argc, char** argv) {
       return;
     }
     if (grid16 || name == "flash8") {
-      const bool pairMaps = grid16 && n > 832 && k.layout == 2;
+      const bool pairMaps = grid16 && n > 640 && k.layout == 2;
       args[0] = k.alternateMaps || pairMaps ? &alt : &att;
     }
     if ((grid16 || name == "flash8" || wide) && k.layout >= 5) {
       if (sms != 114 || qt != k.layout) std::exit(1);
-    } else if (streamed || (grid16 && k.layout != 0) || ((wide || name == "flash8") && k.layout < 0)) {
+    } else if (streamed || (wide && qt == 12 && k.layout == 2) || (grid16 && k.layout != 0) || ((wide || name == "flash8") && k.layout < 0)) {
       const int q = std::abs(k.layout);
       if (q != 1 && q != 2 && q != 4) std::exit(1);
       if (k.layout < 0 && (sms < heads*qt || sms % (heads*qt) == 0)) {
@@ -714,10 +714,11 @@ int main(int argc, char** argv) {
         std::exit(1);
       }
       const int rows = 4 / q;
-      alt.items = att.items = ((qt+q-1)/q) * ((n+rows-1)/rows) * heads;
+      alt.items = att.items = ((qt+q-1)/q) * ((gridRows+rows-1)/rows) * heads;
     }
 #endif
-    const int launchBlocks = (grid16 || wide || name == "flash8") && k.layout < 0 ? sms :
+    const int launchBlocks = wide && qt == 12 && k.layout == 2 ? sms :
+                             (grid16 || wide || name == "flash8") && k.layout < 0 ? sms :
                              (grid16 || name == "flash8" || wide) && k.layout >= 5 ? 112 :
                              (grid16 || streamed) && k.layout == 4 ? n*heads : blocks;
     CK(cuLaunchKernel(k.fn, launchBlocks,1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
@@ -774,7 +775,8 @@ int main(int argc, char** argv) {
   const bool mixed = (grid16 || name == "flash8" || wide) && kernels.back().layout >= 5;
   const bool keep = (streamed || grid16) && kernels.back().layout == 4;
   const bool pairedToken = token && (kernels.back().layout == -2 || kernels.back().layout == -5);
-  const int reportBlocks = pairedToken ? 80 * ((qt + 1) / 2) : blocks;
+  const bool stream12 = wide && qt == 12 && kernels.back().layout == 2;
+  const int reportBlocks = stream12 ? sms : pairedToken ? 80 * ((qt + 1) / 2) : blocks;
   if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, balanced ? sms : mixed ? 112 : keep ? n*heads : reportBlocks, n - (qt - 1)*64);
 #ifdef TRANS_PROBE
   else if (gateTrans) std::printf("%s n=%d start=%u count=%u tiles=%d pack=%d", name.c_str(), n, offset, count,
@@ -837,7 +839,7 @@ int main(int argc, char** argv) {
       return groups;
     }
 #endif
-    return (n + rows - 1) / rows;
+    return (gridRows + rows - 1) / rows;
   };
   // Count one bias map per (block, head, query tile) visited. Spare
   // blocks can cross more than one such boundary on their final rows.
@@ -890,16 +892,18 @@ int main(int argc, char** argv) {
     hbm = (channels*6 + double(n)*n*8)/1.949e6 + channels*2/1.986e6;
     const double bias = !balanced && n <= 640 ? double(blocks)*qt*8192*(4/rows) : biasBytes(rows);
     l2 = (channels*(2+4*sets) + bias) / (78000.*(balanced ? sms : blocks));
-  } else if (streamed) {
+  } else if (streamed || stream12) {
     // Report the candidate's geometry. The reference can pair queries.
     const int q = std::abs(kernels.back().layout), rows = 4 / q, sets = (qt+q-1)/q;
     const int tail = kernels.back().streamTail;
     if (tail < 16 || tail > 64 || tail % 16) return 2;
-    const double scores = double(rowGroups(rows)*rows) * heads * sets*q*64 * ((qt-1)*64+tail);
-    const double channels = double(n)*n*32*heads;
+    const int groups = rowGroups(rows);
+    const double scores = double(groups*rows) * heads * sets*q*64 * ((qt-1)*64+tail);
+    const double channels = double(gridRows)*n*32*heads;
     tensor = scores * (32/703.3e6 + 40/371.6e6);
     hbm = (channels*(4+gated) + double(n)*n*2*heads)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;
-    l2 = (channels*(1+gated+3*(keep ? 1 : sets)) + biasBytes(rows)) / (78000.*sms);
+    const double bias = biasBytes(rows);
+    l2 = (channels*(1+gated+3*(keep ? 1 : sets)) + bias) / (78000.*sms);
   } else if (flash) {
     const int width = (balanced || trimmed) ? ((n-1)%64/16+1)*16 : wide ? 64 : 16;
     const double scores = double((gridRows+3)/4*4) * 4 * qt*64 * ((qt-1)*64+width);

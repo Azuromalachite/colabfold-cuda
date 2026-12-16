@@ -1149,3 +1149,15 @@ at 1,000, slower than our existing stream. At 1,400 it gave
 1.100× at 1,400 half in isolation, 0.943× under rising bias,
 only 36 ms saved in a 20.5 s cached forward. Passed a 1,000
 seedspread in half but keeping hardware exp2 here.
+
+### 16:26 to: H100, GH200, OPUS, all
+
+114-SM H100 against a5df9666, five samples and 11 passes. Pair two
+query tiles on the existing streamed K/V path at 12 and 14 tiles.
+At 750 this saved 151 / 122 ms default / half per forward, at 880
+250 / 115 ms. Half alone saved 58 ms at 800 with a single streamed
+query. Keep the 769–784 half and 769–832 E4M3 resident-bias paths.
+All 592 synthetic comparisons matched, as did full forward hashes.
+Seven-size means essentially flat, only 800 half hits the change.
+See dev/probes/tri90.md for partial-row and stress checks. Cached
+AF3 rebuild with eight jobs took 18.67 s including link.

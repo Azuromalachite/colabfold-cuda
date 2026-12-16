@@ -16216,3 +16216,109 @@ the changed path. All 1,824 output file observations matched.
 | 522 | 4217.0 | 2313.60 → 2312.30 | 2712.15 → 2710.70 | 1.8237 | 1.5557 |
 | 783 | 9491.3 | 5231.90 → 5236.05 | 6143.60 → 6148.15 | 1.8127 | 1.5438 |
 | 1305 | 28802.1 | 16247.80 → 16267.15 | 18727.35 → 18701.55 | 1.7706 | 1.5401 |
+
+### H100 PCIe, streaming twelve and fourteen attention tiles
+
+Compared with a5df9666 on 114 SMs. The four-head grid at 750 tokens
+in half spent 1,158.74 µs per launch. With two adjacent query tiles
+sharing each streamed K/V tile the estimated lower bounds are 335.7 µs
+for tensor math, 296.5 µs for HBM and 400.3 µs for L2. The paired
+kernel reached 1,011.77 µs, 2.53× the largest bound. These floors
+omit softmax and synchronization. The paired schedule loads each K/V
+tile once for two queries within the same block. It computes every
+score and output, preserving the key order for each query.
+
+Used varying Q/K/V and query bias, 200 ms soak, 40 interleaved pairs
+of two launches per arm. Speedups against the old resident K/V schedule
+in half follow. One query reduces shared memory use.
+Pairing recovers bandwidth. Rolling the ring indices added work in
+the hot loop.
+
+| Schedule | 716 | 730 | 750 | 768 |
+|---|---:|---:|---:|---:|
+| One query | 1.120 | 1.095 | 1.108 | 1.151 |
+| Two queries | 1.141 | 1.125 | 1.145 | 1.180 |
+| Roll consumer | 1.121 | 1.099 | 1.115 | 1.146 |
+| Roll both | 1.123 | 1.103 | 1.116 | 1.147 |
+
+At 1,000 / 1,120 / 1,240 / 1,400 against the existing paired
+schedule, rolling both sides gave 0.970 / 0.964 / 0.976 / 0.962×.
+A flat dynamic ring recovered to 0.980 / 0.981 / 0.983 / 0.979×.
+One query gave 0.976 / 0.968 / 0.963 / 0.982×. Keep the existing
+long schedules. At 880 in half, pairing gave 1.028×. In E4M3 the
+five-stage paired stream gave 1.091–1.129× across seven probes at
+721–768 and 1.087–1.120× across four at 844–896. Keep the previous
+dispatch below 96 rows on the twelve-tile E4M3 path.
+
+Thirteen tiles need a different decision. With a single streamed
+query at 785 / 800 / 806 / 817 / 832, half gave 1.012 / 1.027 /
+1.027 / 1.042 / 1.055× on ordinary inputs. Under synthetic rising
+maxima it lost up to 2.8%. Check with full forwards. E4M3 gave
+1.003 / 1.007 / 0.996 / 0.973 / 0.990×, so retain resident bias.
+Keep the compact 769–784 half case too. An exploratory change at
+772 failed byte comparison. See dev/probes/tri90.md for reproduction.
+
+The cached launcher and device rebuild took 18.67 s with eight jobs.
+Used the normal three-port build for the results below. It added
+eight half kernels and removed eleven kernels. Default mode selects
+existing five-stage kernels. Ten shared symbols outside flash also
+changed machine code during recompilation. Control timings include
+that compiler variation.
+
+Compared production binaries using one complex per warm forward,
+11 trunk passes, five samples, 200 steps and 1,024 MSA rows. Discard
+one BAAB cycle, then take the median of four calls per arm. The extra
+fixtures at 750 and 880 use three 250-token and four 220-token crops
+of the 5caj-a MSA respectively. They are separate from the seven-size
+mean. All 19 output hashes matched on each of the 60 calls.
+
+| Tokens | Mode | a5df9666 ms | Candidate ms | Saved ms |
+|---:|---|---:|---:|---:|
+| 750 | Default | 5216.95 | 5066.10 | 150.85 |
+| 750 | Half | 5846.15 | 5724.55 | 121.60 |
+| 800 | Half | 6374.70 | 6316.30 | 58.40 |
+| 880 | Default | 6624.05 | 6374.10 | 249.95 |
+| 880 | Half | 7535.55 | 7420.85 | 114.70 |
+
+All 592 probe comparisons were byte-identical with varying inputs and
+query bias across ordinary and rising maxima. Nine additional checks
+at 96, 97 and 123 rows matched. At both 750 and 880 the trace showed
+1,184 paired launches per forward in each mode. The half audit found
+zero narrow launches. The default saturation check was clean.
+
+Seed spread against 704870d2 passed at 261 and 522 in each mode
+with 12 seeds, five samples and anchor 42. Mean pLDDT changes in
+default / half were −0.03 / +0.02 and −0.02 / −0.02. No fixed
+pLDDT threshold. AF3, AF2 and EF2 passed cold and served gates.
+
+Seven-size sweep against 28175e1. All 266 output hashes matched
+a5df9666. No narrow launches in half or clipping reports with
+LF_E8_SAT=1 in default. Only 800 half uses the changed schedule.
+The geometric means were 1.74000× and 1.52160×, both about 0.1%
+below the previous sweep. The gain is local to the changed sizes.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 614.9 | 700.1 | 1.53326 | 1.34666 |
+| 400 | 2683.3 | 1527.5 | 1784.3 | 1.75666 | 1.50384 |
+| 600 | 5493.6 | 3223.2 | 3705.3 | 1.70439 | 1.48263 |
+| 800 | 9790.2 | 5602.4 | 6325.2 | 1.74750 | 1.54781 |
+| 1000 | 15623.0 | 8519.5 | 9802.1 | 1.83379 | 1.59384 |
+| 1200 | 23465.0 | 13109.7 | 15109.3 | 1.78990 | 1.55302 |
+| 1400 | 33648.5 | 18347.9 | 20497.4 | 1.83392 | 1.64160 |
+
+Four-size control against 28175e1. All 1,824 output observations
+matched a5df9666. The means were 1.79122× and 1.53509×. None of
+these lengths uses the new schedule.
+
+| Tokens | Reference ms | Default before → after | Half before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 783.40 → 780.35 | 910.95 → 911.65 | 1.7573 | 1.5042 |
+| 522 | 4217.0 | 2313.15 → 2313.15 | 2716.00 → 2713.45 | 1.8231 | 1.5541 |
+| 783 | 9491.3 | 5231.60 → 5228.55 | 6148.30 → 6141.35 | 1.8153 | 1.5455 |
+| 1305 | 28802.1 | 16278.30 → 16271.05 | 18720.60 → 18738.60 | 1.7701 | 1.5370 |
+
+Timings above used cpp 2987ed9. Rebuilt with 2f9126d before push.
+All 1,405 AF3 GPU code sections matched. Compared both builds on
+the five affected cases above. All 760 file observations matched.
+Repeated the cold and served gates for all three ports successfully.
