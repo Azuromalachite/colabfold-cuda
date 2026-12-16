@@ -170,14 +170,17 @@ def sources(root, target, short_grid=False, shape=None):
             # Both versions read the same maps but their work counts differ.
             rows = 'streamRows8(' in hopper
             # Each revision must select its own ring and shared memory size.
-            paired = prefix and gate == 'false' and 'int PREFIX = 0>' in hopper
-            stages = 6 if paired else 5 if rows and gate == 'false' else 4
-            cap = prefix if paired else 8
+            # Five-stage fixed streams encode the total tile count in BT.
+            # Older six-stage kernels use BT for the cycling prefix only.
+            exact = gate == 'false' and 'constexpr bool fixedE8 =' in hopper and tiles in (16, 19, 22)
+            panel = not exact and prefix and gate == 'false' and 'int PREFIX = 0>' in hopper
+            stages = 6 if panel else 5 if rows and gate == 'false' else 4
+            cap = tiles if exact else prefix if panel else 8
             two_queries = (gate == 'false' and f'streamPairGrid<true, {tiles}>' in hopper
-                           and (tiles != 22 or shape <= 48))
+                           and (exact or tiles != 22 or shape <= 48))
             share = str(not rows or two_queries).lower()
             layout = f'4,{stages},32,true,{share},true,false,{gate}'
-            if paired:
+            if panel or exact:
                 layout += f',{cap}'
             tail = str(rows and shape < 64).lower()
             extra = f',{cap},false,{str(gate == "false").lower()},{shape}' if rows else ''

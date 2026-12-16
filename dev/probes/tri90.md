@@ -335,37 +335,27 @@ restricted to 17–32 live keys in the last tile. Both time a square
 grid with 32-wide heads. The separate gate uses four heads and
 the fused gate uses twelve as in OpenDDE. The runner reads the query tile count
 from each module to set the correct number of work items for both
-the old two-query and new one-query kernels. Use an earlier revision
-with the same parameter structure for comparisons.
+one-query and two-query kernels. Compare revisions with the same
+parameter structure.
+
+In the 114-SM four-head default path, 16, 19 and 22 query tiles
+(961–1,024, 1,153–1,216 and 1,345–1,400 tokens) use two queries
+and a fixed five-stage ring. The 19-tile case pads the final pair.
+The E4M3 path retains hardware exponential instructions. Its
+schedule can be compared byte for byte with `b9c71202`.
+The runner reads the stage count, tile count and final score width
+from each revision separately. Older revisions can use one query or
+a six-stage ring for the same length. The 17-, 18- and 21-tile
+schedules still use six slots with four cycling prefix slots.
+
+Test row chunks as well as a complete grid. A 401-row cap matches the
+1,305-token default split.
 
 ```sh
-python3 dev/probes/tri90.py flash-stream --against e6a098f2 --lengths 900 960 1044 1305 --check
-FLASH_STRESS=1 python3 dev/probes/tri90.py flash-stream-gated --against e6a098f2 --lengths 980 1044 1305 --check
+FLASH_VARY=1 FLASH_QBIAS=1 TRI90_SOAK_MS=150 flock /tmp/cf-lock python3 dev/probes/tri90.py flash-stream --against b9c71202 --lengths 960 961 1000 1024 1025 1152 1153 1200 1216 1217 1305 1344 1345 1392 1393 1400 --short-batches --check
+FLASH_VARY=1 FLASH_STRESS=1 flock /tmp/cf-lock python3 dev/probes/tri90.py flash-stream --against b9c71202 --lengths 1025 1088 1089 1152 1153 1200 1216 1217 1280 1281 1305 1344 1345 1392 1393 1400 --slice-rows 401 --both-sliced --short-batches --check
+FLASH_STRESS=1 flock /tmp/cf-lock python3 dev/probes/tri90.py flash-stream-gated --against b9c71202 --lengths 980 1044 1305 --check
 ```
-
-For the streamed E4M3 path at 897–960 and 1,025–1,400, each module
-selects its own final score width. The candidate reports that width
-in its config for the tensor estimate. The bias and K/V loads still
-move full tiles. At 1,200 the new module uses 48 keys and 7e005126
-uses 64. Use the same row cap on both arms when comparing schedules.
-
-```sh
-FLASH_VARY=1 TRI90_SOAK_MS=300 python3 dev/probes/tri90.py flash-stream --against 7e005126 --lengths 1200 --slice-rows 436 --both-sliced --short-batches --check --check-repeats 3
-```
-
-For 1,025–1,152 and 1,281–1,400, the separate-gate FP8 probe
-selects the six-slot schedule independently in each revision that
-has it. The first 16 or 20 tiles cycle through four slots. Each
-of the final one or two tiles owns a slot. To test the boundary
-with uneven row groups, use
-
-```sh
-FLASH_VARY=1 FLASH_QBIAS=1 TRI90_SOAK_MS=300 python3 dev/probes/tri90.py flash-stream --against 7d9c4b8d --lengths 1025 1088 1089 1152 1153 1280 1281 1305 1344 1345 1400 --slice-rows 401 --both-sliced --short-batches --check
-```
-
-Here 401 rows matches the default AF3 chunk at 1,305. The same
-chunk elsewhere is a probe control. Add `FLASH_STRESS=1` and
-`--check-repeats 3` to exercise rescaling and repeatability.
 
 The printed floors apply to the candidate. The tensor estimate
 includes padded rows, queries and the executed final score tile.

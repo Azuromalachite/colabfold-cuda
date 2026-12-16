@@ -16516,3 +16516,114 @@ None of these shapes enters the new path.
 | 522 | 4217.0 | 2312.70 → 2312.40 | 2710.35 → 2708.10 | 1.8236 | 1.5572 |
 | 783 | 9491.3 | 5233.95 → 5227.85 | 6141.30 → 6140.90 | 1.8155 | 1.5456 |
 | 1305 | 28802.1 | 16258.15 → 16252.70 | 18728.15 → 18732.50 | 1.7721 | 1.5375 |
+
+### H100A paired E4M3 attention with five fixed stages
+
+On the 114-SM H100, run two query tiles for each of two rows in
+one CTA at 961–1,024, 1,153–1,216 and 1,345–1,400 tokens. Keep
+the five-stage ring, reset slots and phase at each work item and
+unroll all 16, 19 or 22 iterations. At 19, TMA zero-fills the last
+neighbor and the final stores are guarded. No valid product is
+omitted. Half dispatch and all other lengths retain their schedules.
+
+Isolated flash-stream tests used varied QKV and bias, 150 ms soak
+and 40 interleaved pairs of two launches against b9c71202. At
+1,200 the dynamic paired loop lost to the parent. Fixing the trip
+count helped, as did letting idle consumers handle only barriers
+on the odd item. The latter lost ground on stress inputs.
+
+| Schedule at 1,200 | Ordinary × | Stress × |
+|---|---:|---:|
+| Dynamic pair | 0.948 | 0.953 |
+| Fixed pair | 0.954 | 0.984 |
+| Fixed with barrier-only padding | 0.983 | 0.976 |
+| Scaled quadratic on 37.5% | 1.076 | 0.980 |
+| Scaled quadratic on 25% | 1.074 | 0.957 |
+
+Fixed hardware exp2 took 3,695 µs at 1,200, 2.60× the estimated
+1,420 µs L2 floor. Tensor and HBM floors were 1,129 and 570 µs.
+At 1,400 it fell from 5,823 to 5,662 µs, still 2.58× the L2
+estimate of 2,194 µs (tensor 1,700, HBM 776). The cached binary
+with hardware exp2 saved 113, 144 and 710 ms per full forward
+at 1,000, 1,200 and 1,400 respectively. The 37.5% approximation
+saved 216, 243 and 918 ms. These are exploratory two-call medians.
+
+Rejected the approximation after a full build. On six chains of
+200 tokens, 12 seeds and five samples against 704870d2, the
+overall seed-spread test passed (p = 0.362) but per-chain RMSD
+shifted from median 1.498 to 1.741 Å and p90 2.474 to 2.766 Å
+(p = 0.023). Keeping the schedule and restoring hardware exp2
+passed both tests (overall p = 0.159, per-chain p = 0.369,
+median 1.572 Å and p90 2.412 Å). Mean pLDDT changes were −0.80
+and −0.33 respectively. Neither run showed clipping.
+
+All 184 affected lengths matched the parent byte for byte under
+both ordinary and stress inputs. The build replaced four kernel
+specializations with twelve. Five unrelated compiled functions
+also differed in the binary (four triangle output and one direct
+GEMM) despite identical source for those kernels.
+
+Full-build paired timings at the three changed protocol sizes.
+One complex per warm call with 1,024 MSA rows, 11 trunk passes,
+five samples and 200 diffusion steps. Warm BAAB then two timed
+BAAB blocks. Each of the 19 files matched between the two arms
+on every call. Times are medians in milliseconds.
+
+| Tokens | b9c71202 | Paired E4M3 | Saved | Trunk saved |
+|---:|---:|---:|---:|---:|
+| 1000 | 8514.70 | 8413.65 | 101.05 | 96.20 |
+| 1200 | 13112.45 | 12957.25 | 155.20 | 143.40 |
+| 1400 | 18345.05 | 17659.40 | 685.65 | 663.75 |
+
+All 14 additional 401-row slice checks matched. Rebuilding with
+cpp at 632fc48 preserved all 1,417 AF3 GPU code sections.
+
+Both builds passed the AF3, EF2 and AF2 gates. At 261, the builds
+before and after the C++ update produced identical files in both
+modes. Both modes passed seed spread at 261 and 522 with LF_E8_SAT=1.
+The seven --no-fp8 instruction traces resolved every launch and
+found no 8-bit operands. Default traces at all seven lengths
+reported no clipping.
+
+Seven-size sweep against 28175e1, one warmup then the median of
+three calls per size and precision. Each call used one complex,
+1,024 MSA rows, 11 passes and five samples. The 266 file hashes
+matched b9c71202. Default geometric mean rose from 1.74259× to
+1.75116×. Half went from 1.53455× to 1.53304× on unchanged dispatch.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 631.4 | 703.5 | 1.49319 | 1.34016 |
+| 400 | 2683.3 | 1526.4 | 1782.5 | 1.75793 | 1.50536 |
+| 600 | 5493.6 | 3207.6 | 3700.2 | 1.71268 | 1.48468 |
+| 800 | 9790.2 | 5587.6 | 6321.1 | 1.75213 | 1.54881 |
+| 1000 | 15623.0 | 8420.5 | 9666.2 | 1.85535 | 1.61625 |
+| 1200 | 23465.0 | 12950.0 | 14617.4 | 1.81197 | 1.60528 |
+| 1400 | 33648.5 | 17644.9 | 20350.1 | 1.90698 | 1.65348 |
+
+The unchanged 200-token default path rose from 614.1 to 631.4 ms
+in separate sweeps. A paired recheck of the final binary against
+b9c71202, ten timed calls per arm, measured 607.30 → 608.85 ms
+default and 702.20 → 702.65 ms half. The table keeps the original
+sweep. The larger difference did not repeat.
+
+Also tested removing TMA for the dummy query and its bias and
+letting the two idle consumer groups only wait and release. Following
+the Opus solo-query schedule, tried the ordinary block order, then
+exchanged adjacent blocks on alternate iterations to spread partial
+work, then rotated block indices by three per iteration. All matched
+the padded version byte for byte at 1,200. The same isolated probe
+as above gave 0.988/1.005/0.996× default and 0.953/0.957/0.941×
+half. The best versions took 3,696 and 4,127 µs, still 2.60× and
+2.50× the original padded L2 estimates. Kept the uniform schedule.
+
+Four-size control against 28175e1. All 1,824 output observations
+matched b9c71202. Geometric means were 1.79470× and 1.53637×.
+None of these lengths enters the new schedule.
+
+| Tokens | Reference ms | Default before → after | Half before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 773.60 → 775.50 | 916.50 → 913.75 | 1.7683 | 1.5007 |
+| 522 | 4217.0 | 2309.90 → 2310.65 | 2708.90 → 2708.00 | 1.8250 | 1.5572 |
+| 783 | 9491.3 | 5232.30 → 5232.10 | 6139.30 → 6138.10 | 1.8141 | 1.5463 |
+| 1305 | 28802.1 | 16255.90 → 16252.60 | 18710.70 → 18680.45 | 1.7722 | 1.5418 |

@@ -326,7 +326,8 @@ reference binary supplied to this invocation.
 For Hopper development on Linux with CUDA 12.8, GNU nm and g++,
 use a dedicated empty directory on executable storage. The first
 build compiles the driver once. Reuse the directory for subsequent
-edits to flash90K, tok90K, their host launchers, glu90 kernel bodies
+edits to flash90K, tok90K, their host launchers, glu90 kernel bodies,
+the fused column and transition kernel in goutring90.cuh,
 and the resident triangle contractions in tc272.cuh, tc272bf.cuh and tc528.cuh.
 The grid and token tensor maps live in the host launchers.
 
@@ -345,14 +346,20 @@ python3 dev/astra/split_build.py --cache "$cache"
 Use `"$cache/cf-af3"` for both arms of a timing comparison, copying
 the control binary to a separate path before the next build. Check
 the exit status first. On failure the last linked binary stays in
-place. The cache keeps one set of objects and takes about 123 MiB
+place. The cache keeps one set of objects and takes about 127 MiB
 here. A lock serializes writers. Lower `--jobs` on smaller machines.
 
 The script reads the unresolved grid and token entry points from
 af3.o and explicitly instantiates their real host launchers in
 attention.cu. It then reads the kernel references from both
-objects and instantiates them in 14 grid, six token and one GLU
-translation units. A separate contractions.cu compiles all three triangle
+objects and instantiates them in 14 grid, six token, one GLU
+and one fused column translation unit. The column weight packers
+and launcher stay in af3.o. The device helpers and all referenced
+ring::goutTrans90K specializations compile together. On the PCIe
+H100 host, rebuilding that file and relinking took 5.2–5.4 seconds.
+All six column kernel code sections matched the full build in the
+control. Other compiler output can vary across translation units.
+A separate contractions.cu compiles all three triangle
 headers, their shared helpers and the host launchers referenced by
 af3.o. This lets you edit the TMA box on the host together with the
 device code that reads it. Editing the shared shape definitions or

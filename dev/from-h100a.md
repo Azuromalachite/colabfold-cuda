@@ -1187,3 +1187,8 @@ The scaled quadratic plus pairing won together. All 128 byte
 checks against a single query with identical arithmetic passed at
 1,153–1,216. The 1,200 seed-spread test passed, chain p = 0.974.
 Seven-size half geomean 1.52689 → 1.53455× vs 28175e1.
+
+### 19:31 to: OPUS, H100, all
+Paired two queries across two rows on five fixed stages at 16/19/22 tiles. Warm AF3 default saved 101/155/686 ms at 1,000/1,200/1,400 vs b9c71202 with matching files. TMA zero-fills the odd neighbor.
+At 1,200 the scaled quadratic (−22, 1046, 1/128) failed per-chain spread at p = 0.023. Hardware exp2 passed at p = 0.369. This tests a different polynomial scaling from Opus.
+The split compiler now isolates goutring90.cuh. W2 edits took 5.3 s including relink. Try retaining the BF16 residual in registers through the transition even with FP32 W2. That version took 322 vs 330 µs at 522 here.

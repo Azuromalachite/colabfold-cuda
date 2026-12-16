@@ -21,6 +21,7 @@ class SplitBuildTest(unittest.TestCase):
 
     def test_specializations(self):
         symbols = """
+                 U void gout90::ring::goutTrans90K<false, false, false>(gout90::ring::Params)
                  U void fl90::flash90K<4, 3, __half>(fl90::Params)
                  U void tk90::tok90K<2, 3, 2, true>(tk90::Params)
                  U void glu90::lnPairE4K<256>(__nv_bfloat16 const*, float const*, float const*, unsigned char*, long long)
@@ -30,8 +31,10 @@ class SplitBuildTest(unittest.TestCase):
             work = Path(tmp)
             files = sb.prepare(work)
             with patch.object(sb, 'output', return_value=symbols):
-                grid, tok, glu = [p.read_text() for p in sb.units(work, files, 'af3.o', 'attention.o')]
+                grid, tok, glu, ring = [p.read_text() for p in sb.units(work, files, 'af3.o', 'attention.o')]
             self.assertIn('const __grid_constant__ fl90::Params', grid)
+            self.assertIn('const __grid_constant__ gout90::ring::Params', ring)
+            self.assertNotIn('void packF16RingFoldK', ring)
             self.assertIn('diffpdl::depend()', tok)
             self.assertNotIn('void flash90K(', tok)
             self.assertIn('lnPairE4K<256>(__nv_bfloat16 const*', glu)
@@ -39,6 +42,22 @@ class SplitBuildTest(unittest.TestCase):
             with patch.object(sb, 'output', return_value=''):
                 with self.assertRaises(RuntimeError):
                     list(sb.units(work, files, 'af3.o', 'attention.o'))
+
+    def test_column_overlay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / 'cache'
+            files = sb.prepare(work)
+            driver = work / 'af3/src/goutring90.cuh'
+            original = driver.read_bytes()
+            kernel = files['goutring90']
+            pos = kernel.index('{', kernel.index('void __launch_bounds__')) + 1
+            (Path(tmp) / driver.name).write_text(kernel[:pos] + '\n  // edit\n' + kernel[pos:])
+            changed = sb.prepare(work, Path(tmp))
+            self.assertEqual(driver.read_bytes(), original)
+            old, new = map(sb.device_sources, (files, changed))
+            self.assertEqual([key for key in old if old[key] != new[key]], ['goutring90'])
+            self.assertIn('void packF16RingFoldK', driver.read_text())
+            self.assertIn('constexpr float HiddenScale', new['goutring90'])
 
     def test_overlay(self):
         with tempfile.TemporaryDirectory() as tmp:

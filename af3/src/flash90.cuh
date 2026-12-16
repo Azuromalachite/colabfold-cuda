@@ -372,10 +372,11 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::O_BARS);
   constexpr bool long13 = L::THIRTEEN;
-  // Paired half queries have an exact even tile count. Reset the
+  // Paired streams with BT equal to the full tile count reset the
   // ring at each item so every K/V and bias address is constant.
   constexpr bool stream32 = D == 32 && !RB && !KEEP_KV && (NO_GATE || JOIN_LONG);
-  constexpr bool FIXQ = QQ && L::STREAM_HALF;
+  constexpr bool fixedE8 = QQ && L::STREAM_E8 && NST == 5 && BT >= 16;
+  constexpr bool FIXQ = (QQ && L::STREAM_HALF) || fixedE8;
   static_assert(!FIXQ || BT == 19 || (BT >= 12 && BT <= 22 && BT % 2 == 0));
   constexpr bool fixed = L::FIXED, compact = L::COMPACT;
   constexpr bool five = L::FIVE, compactBias = compact && !K8;
@@ -1075,7 +1076,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
               const uint32_t arg = asU32(__hsub2(asH2(S[4 * kk + j]), (j & 1) ? hn1 : hn0));
-              if constexpr (FIXQ) {
+              if constexpr (FIXQ && !K8) {
                 const bool quadratic = (kk & 1) ? (j == 1 || j == 2) : (j == ((kk & 2) ? 2 : 1));
                 prob[j] = quadratic ? ex2h2Quadratic(arg) : ex2h2(arg);
               } else if constexpr (ten || (long13 && TAIL_K > 16) || L::STREAM_HALF || L::STREAM_E8) prob[j] = ex2h2(arg);
@@ -1335,14 +1336,15 @@ inline void resident8(const Params& p, int n, int sms, unsigned blocks) {
   else launch(std::false_type{});
 }
 
-// Two adjacent query tiles share K/V over two rows. In half, BT
-// gives the exact count. E4M3 keeps the single-query ring geometry.
+// Two adjacent query tiles share K/V over two rows. BT gives the
+// exact count for half and for the fixed five-stage E4M3 streams.
 template <bool E8, int TILES, int LAST>
 inline void streamPair(const Params& p, int sms) {
-  // Only 18 and 22 tiles need the two reserved slots after the prefix.
-  constexpr bool panel = E8 && (TILES == 18 || TILES == 22);
+  // The 18-tile E4M3 schedule reserves two slots after a 16-tile prefix.
+  constexpr bool panel = E8 && TILES == 18;
   constexpr int stages = E8 ? (panel ? 6 : 5) : 4;
-  constexpr int cap = E8 ? (panel ? TILES - 2 : 8) : TILES;
+  constexpr bool exactCount = !E8 || TILES == 16 || TILES == 19 || TILES == 22;
+  constexpr int cap = exactCount ? TILES : (panel ? TILES - 2 : 8);
   using Layout = RBLay<4, stages, 32, E8, true, E8, false, false, cap, !E8>;
   static_assert(Layout::BYTES <= 232448);
   auto kernel = flash90K<4, stages, half, 1, 32, E8, true, E8, false, false, false, LAST < BK, cap, false, E8, LAST, !E8>;
@@ -1356,7 +1358,7 @@ inline void streamPair(const Params& p, int sms) {
 
 template <bool E8, int TILES>
 inline void streamPairGrid(const Params& p, int sms) {
-  static_assert(((!E8 && TILES == 19) || TILES % 2 == 0) && TILES >= 12 && TILES <= 22);
+  static_assert((TILES == 19 || TILES % 2 == 0) && TILES >= 12 && TILES <= 22);
   const int last = p.n - (TILES - 1) * BK;
   if (last <= 16) streamPair<E8, TILES, 16>(p, sms);
   else if (last <= 32) streamPair<E8, TILES, 32>(p, sms);
@@ -1646,15 +1648,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             }
             if (stream12 || (sms == 114 && heads == 4 && n > 13 * BK && n <= 1400)) {
               const int last = (n - 1) % BK + 1;
-              // At 16 tiles the five-stage stream shares each bias tile
-              // across four rows and trims the last product to 16 keys.
-              // Keep a single query tile for the full-width 22nd
-              // product. Paired queries lost time there on 114 SMs.
-              if (stream12 || qt1 == 14 || qt1 == 18 || qt1 == 20 || (qt1 == 22 && last <= 48)) {
+              // The 19-tile case uses the same padded query as the half stream.
+              if (stream12 || qt1 % 2 == 0 || qt1 == 19) {
                 p.items = qtp * rg2 * heads;
                 if (stream12) streamPairGrid<true, 12>(p, sms);
                 else if (qt1 == 14) streamPairGrid<true, 14>(p, sms);
+                else if (qt1 == 16) streamPairGrid<true, 16>(p, sms);
                 else if (qt1 == 18) streamPairGrid<true, 18>(p, sms);
+                else if (qt1 == 19) streamPairGrid<true, 19>(p, sms);
                 else if (qt1 == 20) streamPairGrid<true, 20>(p, sms);
                 else streamPairGrid<true, 22>(p, sms);
                 continue;
@@ -1666,8 +1667,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 else if (last <= 48) streamRows8<false, 48, full>(p, sms);
                 else streamRows8<false, BK, full>(p, sms);
               };
-              if (qt1 == 17 || qt1 == 18) stream(std::integral_constant<int, 16>{});
-              else if (qt1 == 21 || qt1 == 22) stream(std::integral_constant<int, 20>{});
+              if (qt1 == 17) stream(std::integral_constant<int, 16>{});
+              else if (qt1 == 21) stream(std::integral_constant<int, 20>{});
               else stream(std::integral_constant<int, 0>{});
               continue;
             }

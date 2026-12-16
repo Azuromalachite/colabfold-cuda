@@ -14,7 +14,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACTIONS = ('tc272', 'tc528', 'tc272bf')
-HOT = {'flash90': 1, 'tok90': 1, 'glu90': 7, **dict.fromkeys(CONTRACTIONS, 1)}
+HOT = {'flash90': 1, 'tok90': 1, 'glu90': 7, 'goutring90': 4, **dict.fromkeys(CONTRACTIONS, 1)}
 CUDA = ['nvcc', '-O1', '-std=c++17', '-arch=sm_90a', '--default-stream', 'per-thread',
         '--use_fast_math', '--static-global-template-stub=false']
 HOST = ['g++', '-std=c++17', '-O2', '-ffp-contract=off', '-pthread']
@@ -40,6 +40,12 @@ def driver_header(name, text):
         start = text.rindex('template <', 0, text.index('inline void contract('))
         signature = section(text[start:], 'template <', '{').rstrip().replace('inline void', 'void')
         return prefix + signature + ';\n}\n'
+    if name == 'goutring90':
+        # The three weight packers still live with the launcher.
+        start = text.index('template <bool E8, bool EDGE, bool CHECK')
+        return (text[:text.index('#if LF_GIN90')] +
+                text[text.index('__global__ void packF16RingFoldK'):start] +
+                declarations(text[start:], 1))
     if name == 'glu90':
         return declarations(text, HOT[name])
 
@@ -87,7 +93,7 @@ def prepare(work, overlay=None):
     for p in src.iterdir():
         if not (ROOT / 'af3/src' / p.name).is_file():
             p.unlink()
-    for name in ('flash', 'diffpdl', 'common', 'flash_tc5'):
+    for name in ('flash', 'diffpdl', 'common', 'flash_tc5', 'trans90', 'gout90'):
         files[name] = (src / (name + '.cuh')).read_text()
     return files
 
@@ -170,7 +176,14 @@ def device_sources(files):
     token += tok[tok.index('namespace tk90 {'):tok.index('\n}', tok.index('__global__ void')) + 2]
     glu = section(files['glu90'], 'namespace glu90 {', 'inline bool use(')
     glu += section(files['glu90'], 'constexpr int F8_KC', 'inline bool use8(')
-    return {'flash90': prefix + grid, 'tok90': prefix + token, 'glu90': common + glu}
+    ring = files['goutring90']
+    column = common + section(files['trans90'], '#include <cuda.h>', '__global__ void __launch_bounds__(NTHR64,')
+    column += '}\n#define LF_GIN90 LF_TR90\nnamespace gout90 {\nconstexpr int C = 128;\n'
+    column += section(files['gout90'], 'struct LayT {', 'template <bool RELU, int PACK')
+    column += 'namespace ring {\n' + section(ring, 'struct Params :', '__global__ void packF16RingFoldK')
+    column += section(ring, 'constexpr float HiddenScale', '__global__ void scalesK')
+    column += section(ring, 'template <bool E8, bool EDGE, bool CHECK', 'inline unsigned long long* counter')
+    return {'flash90': prefix + grid, 'tok90': prefix + token, 'glu90': common + glu, 'goutring90': column + '}\n'}
 
 
 def launcher_prefix(files):
@@ -224,6 +237,7 @@ def units(work, files, core, dispatch):
     # fail at link time. Never use empty kernels or a hand-picked shape list.
     symbols = output(['nm', '-C', '-u', core, dispatch], work)
     specs = {'flash90': ('fl90::flash90K', 14), 'tok90': ('tk90::tok90K', 6),
+             'goutring90': ('gout90::ring::goutTrans90K', 1),
              'glu90': ('glu90::(?:lnPairE4K|glu90Fp8K)', 1)}
     for family, body in device_sources(files).items():
         pattern, shards = specs[family]
