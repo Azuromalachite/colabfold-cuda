@@ -335,12 +335,17 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, TAIL_K>;
-  // Reuse the swizzled K map for Q on the short mixed grids.
-  // Wider tails can spill with this layout (notably 540 in half).
-  constexpr bool matrixQ = L::THIRTEEN || (MIXED && SHORT_K && TAIL_K == 16 && BT <= 18);
+  // longBias also uses split blocks and a dedicated last tile, but
+  // must consume a different number of K/V stages. Only tenTiles
+  // sets these flags on the ordinary split grid.
+  constexpr bool ten = RB && SPLIT_TAIL && !LONG_BIAS && SHORT_K && (JOIN_LONG || NO_GATE);
+  static_assert(!ten || (R == 4 && D == 32 && !GATED && !QQ && NST == 3 && BT == (K8 ? 13 : 10)));
+  // Reuse the swizzled K map for Q. Ten tiles keep separate 3D
+  // loads for K and V because this path has no joint 4D tensor map.
+  constexpr bool matrixQ = ten || L::THIRTEEN || (MIXED && SHORT_K && TAIL_K == 16 && BT <= 18);
   // The five-tile half path returns K/V slots with named barriers.
   // Reserve 0 for CTA setup and 1 for bias masking. Tile t uses 2 + t.
-  constexpr bool named = matrixQ && !K8 && BT == 10;
+  constexpr bool named = !ten && matrixQ && !K8 && BT == 10;
   static_assert(!named || (R == 4 && NST == 4 && L::PIPE));
   auto releaseTile = [](int t) {
     // All 512 consumers arrive. One producer warp waits before reuse.
@@ -620,7 +625,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
 #pragma unroll
           for (int r = 0; r < (KEEP_KV ? 0 : RR); ++r) {
             if (r >= rowCount || (L::STREAM_HALF && r != 0)) continue;
-            if constexpr ((matrixQ && !K8) || L::STREAM_HALF) {
+            if constexpr ((matrixQ && !K8 && !ten) || L::STREAM_HALF) {
               // One head's K and V are adjacent panels in shared
               // memory. The third map axis steps by Wd halves in QKVG.
               const int row = compact && r >= 2 ? r - 2 + 2 * NST : r;
@@ -666,8 +671,8 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
   // Keep generic schedules on their original path. Broadening this
   // to the small RF3 kernels made repeated 6MRR folds unstable.
   constexpr bool stream32 = D == 32 && !RB && !KEEP_KV && (NO_GATE || JOIN_LONG);
-  constexpr bool uniformKV = !smallTail && (MIXED || LONG_BIAS || stream32 || (D == 64 && ROW_HEADS));
-  constexpr bool lateWait = uniformKV && (MIXED || (LONG_BIAS && K8));
+  constexpr bool uniformKV = !smallTail && (ten || MIXED || LONG_BIAS || stream32 || (D == 64 && ROW_HEADS));
+  constexpr bool lateWait = uniformKV && (ten || MIXED || (LONG_BIAS && K8));
   static_assert(!lateWait || RB, "only resident bias can load before the K/V wait");
   const int bankRow = wg % 2 + (!paired && wg >= 2 ? 2 * L::BANK : 0);
   const uint32_t kvOff = fixed ? __shfl_sync(~0u, uint32_t(bankRow * KV_ROW), 0) :
@@ -723,7 +728,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
       if constexpr (RB && SPLIT_TAIL) {
         if (cmb != curCmb) {
           barWait(bBar, bPhase & 1u);
-          if constexpr (LONG_BIAS) maskBias();
+          if constexpr (LONG_BIAS || ten) maskBias();
           curCmb = cmb; ++bPhase;
         }
       } else if constexpr (RB && !earlyMask) {
@@ -844,7 +849,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
       constexpr bool overlap = L::PIPE && !shortQuery && SHORT_K;
       // Two half maxima per register, as in tok90. On fixed-slot
       // grids, vote on the score pairs before merging the two rows.
-      constexpr bool pairMax = fixed || long13 || (stream32 && JOIN_LONG && SHORT_K && TAIL_K >= 32);
+      constexpr bool pairMax = ten || fixed || long13 || (stream32 && JOIN_LONG && SHORT_K && TAIL_K >= 32);
       static_assert(!pairMax || packedMax);
       __half2 peaks = __float2half2_rn(-INFINITY), limit{};
       auto attend = [&](int t, auto width, bool lastStreamTile = false) {
@@ -866,7 +871,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
           // Only the last two groups of eight can have invalid lanes.
           constexpr int firstMask = L::STREAM_E8 ? N / 8 - 2 :
                                     stream32 && !SHORT_K ? (K8 ? 4 : 6) : 0;
-          if (!MIXED && !LONG_BIAS && (N < BK || (!SHORT_K && (stream32 ? lastStreamTile : t == tiles - 1)))) {
+          if (!MIXED && !LONG_BIAS && !ten && (N < BK || (!SHORT_K && (stream32 ? lastStreamTile : t == tiles - 1)))) {
 #pragma unroll
             for (int nb = firstMask; nb < N / 8; ++nb) {
               const int jg = t * BK + nb * 8 + tig * 2;
@@ -1026,7 +1031,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
             const uint64_t vd = (1ull << 62) | (64ull << 32) | (start + kk * (128u - (128u << 16)));
             mmaOL64(l, o, prob, vd);
           }
-        } else if constexpr (((MIXED && BT == 18 && TAIL_K == 16) || long13 || L::STREAM_HALF || L::STREAM_E8) && !shortQuery && (join32 || join16 || L::STREAM_E8) && !GATED) {
+        } else if constexpr ((ten || (MIXED && BT == 18 && TAIL_K == 16) || long13 || L::STREAM_HALF || L::STREAM_E8) && !shortQuery && (join32 || join16 || L::STREAM_E8) && !GATED) {
           // Issue P[V|1] every 16 keys. Only the nine- and thirteen-tile
           // schedules move one packed exponential per group off MUFU.
           fenceF(o); fenceF(l);
@@ -1036,7 +1041,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
               const uint32_t arg = asU32(__hsub2(asH2(S[4 * kk + j]), (j & 1) ? hn1 : hn0));
-              if constexpr (L::STREAM_HALF || L::STREAM_E8) prob[j] = ex2h2(arg);
+              if constexpr (ten || L::STREAM_HALF || L::STREAM_E8) prob[j] = ex2h2(arg);
               else if constexpr (long13) prob[j] = (j == 3) ? ex2h2Root(arg) : ex2h2(arg);
               else prob[j] = (j == 3) ? ex2h2Fma(arg) : ex2h2(arg);
             }
@@ -1109,11 +1114,15 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
             attend(panel, std::integral_constant<int, BK>{});
             ++u;
           }
+        } else if constexpr (ten && (K8 || TAIL_K <= 32)) {
+          // Unroll nine complete tiles. Wider half tails spill with this loop.
+#pragma unroll
+          for (int t = 0; t < 9; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
         } else if constexpr (long13 || (MIXED && TAIL_K == 16 && BT <= 18 && !shortQuery)) {
 #pragma unroll
           for (int t = 0; t < lastTile; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
-        } else if constexpr (stream32) {
-          // streamRows8/16 only dispatch long grids here. Initialize the
+        } else if constexpr (stream32 || ten) {
+          // These grids always have more than one tile. Initialize the
           // online maximum once so the steady loop only votes on updates.
           attend(0, std::integral_constant<int, BK>{});
           ++u;
@@ -1349,7 +1358,7 @@ inline void longBias(const Params& p, int sms) {
 }
 
 // At ten query tiles, keep the 110-block grid and its original
-// K/V staging. Trim the last product to 32 or 48 live columns.
+// K/V staging. Round the final product up to 16 live columns at a time.
 template <bool E8, int LAST>
 inline void tenTiles(const Params& p, int sms) {
   constexpr int cap = E8 ? 13 : 10;
@@ -1362,6 +1371,15 @@ inline void tenTiles(const Params& p, int sms) {
     ready = true;
   }
   kernel<<<sms / 10 * 10, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+}
+
+template <bool E8>
+inline void tenTileGrid(const Params& p, int sms) {
+  const int last = p.n - 9 * BK;
+  if (last <= 16) tenTiles<E8, 16>(p, sms);
+  else if (last <= 32) tenTiles<E8, 32>(p, sms);
+  else if (last <= 48) tenTiles<E8, 48>(p, sms);
+  else tenTiles<E8, BK>(p, sms);
 }
 
 // Balance complete (query, head) sets and split the remaining rows.
@@ -1470,9 +1488,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           continue;
         }
         if (rb && sms == 114 && p.noGate && heads == 4 && r == (size_t)n &&
-            n >= 593 && n <= 624 && !GATE_OUT.k8) {
-          if (n <= 608) tenTiles<false, 32>(p, sms);
-          else tenTiles<false, 48>(p, sms);
+            qt1 == 10 && !GATE_OUT.k8) {
+          tenTileGrid<false>(p, sms);
           continue;
         }
         if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && n <= 1400) {
@@ -1540,9 +1557,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             // query tile a block with two stages leaves 147 KB, 18 key tiles = 1,152 tokens. AF3_FL_RBL=0 for the streamed)
             static const bool rbLong = !(getenv("AF3_FL_RBL") && !atoi(getenv("AF3_FL_RBL")));
             if (rb && rbLong && n > 512 && n <= 13 * BK) {
-              if (sms == 114 && heads == 4 && r == (size_t)n && n >= 593 && n <= 624) {
-                if (n <= 608) tenTiles<true, 32>(p, sms);
-                else tenTiles<true, 48>(p, sms);
+              if (sms == 114 && heads == 4 && r == (size_t)n && qt1 == 10) {
+                tenTileGrid<true>(p, sms);
                 continue;
               }
               // Split by (query, head) across all 114 SMs. With 13

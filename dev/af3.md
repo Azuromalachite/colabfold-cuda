@@ -15032,3 +15032,117 @@ cpp 5fd2126. The four-size headline comparison follows.
 | 522 | 4217.0 | 2314.95 → 2315.05 | 2712.75 → 2714.90 | 1.8216 | 1.5533 |
 | 783 | 9491.3 | 5235.30 → 5229.65 | 6157.85 → 6140.50 | 1.8149 | 1.5457 |
 | 1305 | 28802.1 | 17203.30 → 17210.30 | 18949.45 → 18944.65 | 1.6735 | 1.5203 |
+
+### H100A, ten-tile AF3 trunk attention at 577–640 tokens
+
+The bias stride change in diffusion did little for resident trunk
+attention. At 600, rounding the pitch to 16, 32 or 64 half values
+gave 0.999/0.992/1.000× in E4M3, and 1.001/1.000/1.001× in half.
+Each block already keeps one bias plane per head and query tile.
+The repeated work starts after the load. At 600 the E4M3 probe
+took 610.59 µs against estimates of 143.0 µs tensor, 142.5 HBM,
+167.5 L2. The half probe took 673.36 µs against 226.6 L2.
+
+Keep the 110-block schedule. Use the same packed maxima and
+downward-rounded thresholds as the short mixed grids. Start the
+value product as soon as the probabilities for 16 keys are ready.
+Here every exponential still uses ex2h2. On each change of head
+the 512 consumers wait for the new resident bias, mask its last
+16 columns where needed, then synchronize once. Subsequent rows
+can read bias before waiting for the corresponding K and V.
+
+1. Packing maxima alone gave 1.010/1.001× at 600. Issuing the
+   16-key products early gave 1.008/1.002×. Combining both gave
+   1.007/1.007×, with a larger gain under forced rescaling.
+2. Broadcast K/V addresses from lane zero to let the compiler
+   build matrix descriptors in uniform registers. Alone this gave
+   1.036/1.035×. Combined with the first round, 1.042/1.049×.
+   A full producer warpgroup and delayed retirement of the previous
+   product gave 1.052/1.040×. That path needs a larger launch bound
+   and 640 threads. Left it out.
+3. Mask once per bias load and use the swizzled K map for Q.
+   A first half probe incorrectly selected the mixed grid's 4D
+   K/V load without a matching tensor map. Keep independent 3D K
+   and V loads on this grid. With the initialization peeled out
+   of the main loop, this gave 1.069/1.078× at 600.
+4. Unroll nine complete products, then issue the last one at
+   width 16, 32, 48 or 64. The half 48-key case spilled four
+   bytes each way. Keep the peeled version for half widths 48
+   and 64. The final probes compiled without spills.
+
+Use flash8 for 577–592, flash8-full for 593–640 and flash16
+throughout, against 8775d0ed. With FLASH_VARY=1, FLASH_QBIAS=1,
+TRI90_SOAK_MS=50 and --check --check-repeats 3, all 128 comparisons
+were byte-identical. Kernel ratios ranged from 1.073 to 1.160
+default and 1.071 to 1.145 half. Geometric means were 1.107 and
+1.100. At 180 ms soak, checked both ordinary and FLASH_STRESS=1
+inputs at each end and one interior point of every 16-key interval.
+All 48 comparisons passed. Ordinary timings at 600 were
+610.59 → 557.95 µs default and 673.36 → 617.19 µs half, still
+3.33× and 2.72× the L2 estimates.
+
+**Regression check.** The first full run stalled at 800 in half.
+The longBias grid also sets SPLIT_TAIL and requests a shortened
+last product. Unrolling only nine complete tiles there left K/V
+stages unconsumed. Exclude LONG_BIAS and enforce the expected
+layout at compile time. Discarded the first build and its full
+results. Repeated the probes above and checked 42 additional cases
+across the schedule boundaries, including 783, 800, 816, 832 and
+the first streamed sizes. All matched on three checks per arm.
+
+**Corrected full comparison.** Five samples in 200 steps, 11 trunk
+passes and 1,024 MSA rows at 600 tokens. A is 8775d0ed. Each
+resident pair ran one warmup group and two measured groups of
+four calls. Medians in ms. All 19 files matched between arms.
+
+| Mode | Order | Trunk A → B | Forward A → B | Saved ms |
+|---|---|---:|---:|---:|
+| Default | BAAB | 2168.20 → 2093.05 | 3221.30 → 3144.25 | 77.05 |
+| Default | ABBA | 2220.20 → 2145.05 | 3297.30 → 3217.25 | 80.05 |
+| Half | BAAB | 2516.30 → 2441.40 | 3782.10 → 3701.95 | 80.15 |
+| Half | ABBA | 2523.90 → 2444.55 | 3791.55 → 3707.85 | 83.70 |
+
+At 600 the only changed body executed was the 32-key ten-tile
+specialization, 1,184 calls in each mode. The AF3 build added four
+flash90 kernels and changed four existing ones. All longBias bodies
+matched the reference. Twelve other bodies changed during compilation,
+including directK<768,true> called 4,800 times at 522 in default.
+All 381,980 launches in the seven half traces resolved with zero
+narrow instructions. Seed spread passed at 261 and 522 in both
+modes. LF_E8_SAT=1 was clean there and at 600 in default.
+
+Seven-size sweep against 28175e1 with one warmup and three timed
+forwards. All 266 prediction hashes matched the previous sweep.
+The geometric means were 1.66349× and 1.47897×. At 200, outside
+the dispatch, default timing varied from 589.3 to 618.0 ms.
+Count this as a 600-token win. Both paired orders improved by
+more than 2% there. The default sweep mean fell from 1.67071×.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 618.0 | 716.0 | 1.52557 | 1.31676 |
+| 400 | 2683.3 | 1541.7 | 1784.3 | 1.74048 | 1.50384 |
+| 600 | 5493.6 | 3217.3 | 3705.0 | 1.70752 | 1.48275 |
+| 800 | 9790.2 | 5728.5 | 6560.9 | 1.70903 | 1.49220 |
+| 1000 | 15623.0 | 9487.1 | 10261.8 | 1.64676 | 1.52244 |
+| 1200 | 23465.0 | 14200.4 | 15450.6 | 1.65242 | 1.51871 |
+| 1400 | 33648.5 | 20127.4 | 22022.6 | 1.67178 | 1.52791 |
+
+Timings used cpp 5fd2126. After updating the pin to 91cd021 the
+featuriser emitted --weights, which the previous AF3 parser refused.
+Adopted the upstream weights flag handling in AF3, AF2 and EF2 and
+rebuilt. All 1,376 / 636 / 933 GPU kernel bodies respectively
+matched the timed build. Rechecked 600 with the legacy --bundle
+spelling on the new binary. All 19 hashes matched in each mode.
+The AF3, EF2 and AF2 gates passed on that build.
+
+| Tokens | 28175e1 | Default ms before → after | Half ms before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 772.60 → 773.15 | 932.95 → 933.35 | 1.7737 | 1.4692 |
+| 522 | 4217.0 | 2311.25 → 2311.50 | 2714.30 → 2717.25 | 1.8244 | 1.5519 |
+| 783 | 9491.3 | 5238.05 → 5238.70 | 6149.90 → 6138.85 | 1.8118 | 1.5461 |
+| 1305 | 28802.1 | 17230.95 → 17221.15 | 18929.70 → 18931.75 | 1.6725 | 1.5214 |
+
+At 1,305 in half the compiler also changed longDirectK<1536,...>,
+called 4,800 times. This arm moved by 2.05 ms in 18,930 ms.
+At 261 neither mode executed a changed kernel.

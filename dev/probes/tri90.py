@@ -193,7 +193,8 @@ def sources(root, target, short_grid=False, shape=None):
         # Ten tiles keep the original grid with a narrower last product.
         # At twelve or thirteen tiles negative layout selects all SMs.
         paired_grid = grid_tiles in (5, 7, 9) or (grid_tiles == 11 and last < 64)
-        if grid_tiles == 10 and 'tenTiles(' in hopper:
+        if (grid_tiles == 10 and 'tenTiles(' in hopper and
+                (last in (32, 48) or 'tenTileGrid(' in hopper)):
             query_count = '0'  # split grid with shortened final tile
             e8 = target != 'flash16'
             flag, half_q = str(e8).lower(), str(not e8).lower()
@@ -442,7 +443,8 @@ def main():
             match = args.kernel == 'flash16' or (
                 (tiles == 9 or args.short_grid) and
                 (args.kernel == 'flash8') == (last == 16))
-            ten = 593 <= n <= 624 and args.kernel in ('flash16', 'flash8-full')
+            ten = tiles == 10 and (args.kernel == 'flash16' or args.kernel == (
+                'flash8' if last == 16 else 'flash8-full'))
             extended = (641 <= n <= 688 or 721 <= n <= 832) and args.kernel == (
                 'flash8' if last == 16 else 'flash8-full')
             if ten or extended or (tiles in (5, 7, 9) and match):

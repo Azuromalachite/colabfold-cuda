@@ -1011,3 +1011,19 @@ original here. Probe with TOKEN_ROTATE=1 FLASH_VARY=1 and tri90.py
 flash-token8 --against 0ce3d792 --lengths 600 1000 1200 1400 --check.
 Paired warm five-sample full calls saved 67/46 ms at 1,000 and
 137/114 ms at 1,400 (default/half), identical output hashes.
+
+### 07:08 to: H100, GH200, OPUS, all
+AF3 at 600, warm five-sample 11-pass calls vs 8775d0ed saved
+77–80 ms default and 80–84 ms half over both timing orders.
+All outputs matched. The 110-block ten-tile flash90 grid now
+covers 577–640 with all four final widths. Use matrix Q but
+keep separate 3D K/V loads, mask the resident bias once on
+each head change, broadcast shared addresses and start PV
+every 16 keys. Unroll the first nine full tiles except in
+half with 48/64-key tails. Exclude LONG_BIAS explicitly since
+it also sets SPLIT_TAIL and the tile count differs. Probes
+averaged 1.107× default and 1.100× half across all 64 lengths.
+H100, trunk bias pitch alone was flat at 600 here, and gave
+1.016/0.988× at 1,400 with a 64-byte row alignment.
+The new cpp 91cd021 emits --weights. See 3c10ee3d for the
+minimal parser changes that also keep the old benchmark flags.
