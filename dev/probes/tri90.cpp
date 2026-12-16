@@ -337,6 +337,20 @@ int main(int argc, char** argv) {
     att.scale = d64 ? 0.125f : 0.1767766953f;
     att.outSc = gated ? (d64 ? 4.f : 8.f) : 1.f;
     att.noGate = !d64 && !gated;
+    auto kvMap = [&](CUtensorMap& map, CUdeviceptr data, unsigned rows, unsigned height, unsigned depth) {
+      const cuuint64_t shape[] = {W, L, 4, rows}, pitch[] = {8*W, 2*W, 8*W*L};
+      const cuuint32_t box[] = {32, height, 2, depth}, step[] = {1, 1, 1, 1};
+      CK(cuTensorMapEncodeTiled(&map, hf, 4, reinterpret_cast<void*>(data), shape, pitch,
+          box, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+          CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+    };
+    // These maps occupy slots ignored by older half stream kernels.
+    auto streamMaps = [&](fl90::Params& p, CUdeviceptr data, unsigned rows) {
+      if (!grid16 || !(L > 832 || (L > 640 && L <= 704))) return;
+      kvMap(p.mk8, data, rows, 64, 4);
+      p.mq8 = tiled(data, hf, {4*W,L,rows}, {32,64,4}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    };
+    streamMaps(att, qkvg, R);
     // Retain full QKV and output storage. By default slice only the candidate's
     // attention launches so both arms visit all rows of the same grid.
     if (const char* chunk = std::getenv("TRI90_FLASH_SLICE")) {
@@ -351,6 +365,7 @@ int main(int argc, char** argv) {
         part.mg = tiled(start, hf, {4*W,L,r}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
         part.mk8 = tiled(start, u8, {8*W,L,r}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_32B);
         part.mq8 = tiled(start, u8, {8*W,L,r}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+        streamMaps(part, start, r);
         part.out = static_cast<char*>(att.out) + size_t(first)*L*W*2;
         part.rows = r;
         part.items = qt * ((r+3)/4) * heads;
@@ -363,19 +378,11 @@ int main(int argc, char** argv) {
       alt.mq8 = tiled(qkvg, hf, {4*W,L,R}, {32,16,1}, CU_TENSOR_MAP_SWIZZLE_64B);
     }
     if (grid16 && ((L >= 257 && L <= 272) || (L >= 385 && L <= 400) || (L >= 513 && L <= 528) || (L >= 769 && L <= 784))) {
-      // The reference half kernel ignores mk8 when it issues K and V separately.
-      const cuuint64_t shape[] = {W, L, 4, R}, pitch[] = {8*W, 2*W, 8*W*L};
-      auto kvMap = [&](CUtensorMap& map, cuuint32_t height) {
-        const cuuint32_t box[] = {32, height, 2, 1}, step[] = {1, 1, 1, 1};
-        CK(cuTensorMapEncodeTiled(&map, hf, 4, reinterpret_cast<void*>(qkvg), shape, pitch,
-            box, step, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
-            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
-      };
       // In the 5- and 13-tile cases the old kernel still needs mg for Q.
       auto& params = (L <= 272 || L >= 769) ? alt : att;
-      kvMap(params.mk8, 64);
+      kvMap(params.mk8, qkvg, R, 64, 1);
       if (L <= 272 || L >= 513) {
-        kvMap(params.mg, 16);
+        kvMap(params.mg, qkvg, R, 16, 1);
         params.mq8 = tiled(bias, hf, {stride,L,heads}, {16,64,1}, CU_TENSOR_MAP_SWIZZLE_32B);
       }
     }

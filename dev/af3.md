@@ -14421,3 +14421,84 @@ checks per variant. Ratios below are for 128/256 channels at 261.
   takes 19.87–20.52 µs against the 19.25 µs full-plane HBM estimate
   (38.5 µs at 256 vs measured 49.06–49.55). Graph replays reuse
   buffers and the 128-channel case writes only live rows.
+
+### H100A four-row TMA and overlap in streamed half attention
+
+On the 114-SM half stream each stage used eight separate TMA
+requests for K/V and one for bias. Replace the eight with a single
+rank-four request. The projection axis selects K and V in that
+order within each row. Group four rows in one Q load too. The
+half path reuses the otherwise idle byte-map fields. No extra
+packing or changes to the projection output. This applies at
+641–704 and 833–1,400 tokens.
+
+The earlier separate trials of combined K/V found little benefit.
+This time pair the new producer with a full warpgroup and move
+registers to the consumer groups (64 and 104 per thread). Each
+consumer issues a value product after 16 probabilities, leaving
+more independent work for the tensor and exponential pipelines.
+Short final products allow loading the next bias before waiting
+on the previous product. Keep the existing exponentials, masking,
+reduction order and four slots.
+
+Isolated total time ratios at 1,305 and 1,400 vs f19f3c96.
+See dev/probes/tri90.md for settings.
+
+* K/V with one, two or four rows per request gave 0.997/1.001,
+  0.996/1.009 and 1.005/1.006×. Also grouping Q gave 0.997/1.006,
+  1.004/1.012 and 1.003/1.010×.
+* With four rows and the extra producer warps, grouping both
+  gave 1.005/1.018×. Without grouping Q, 1.004/1.015×.
+  Reversing K/V and bias issue lost 1.7% at 1,400.
+* Issue the value product every 16 or 32 keys with grouped
+  Q and K/V and the full producer group. 1.021/1.018 or
+  1.012/1.016×. With 16 keys and the original loads 1.013/1.003×.
+  With the original producer warp and grouped transfers 1.004/1.005×.
+* Merged the 16-key loop with the existing short-grid code.
+  Waiting immediately on each product gave 1.0267× geometric
+  mean over 22 lengths. Delaying the wait on short-tail grids
+  gave 1.0297× and won all 22. At 1,044, 1,305 and 1,400,
+  1.018/1.021/1.016×. Median times were 3,064/5,788/7,416 µs
+  vs 1,354/2,609/3,157 µs L2 estimates. With reversed arms,
+  FLASH_STRESS=1 and three checks per arm, 1.0322× geometric
+  mean over ten lengths, including a 0.9785× result at 1,400.
+  All bytes matched, including four unchanged controls and
+  401-row slices at 1,044, 1,305 and 1,400.
+
+Also retested the early release idea from Opus 56fc4bd8 on this
+schedule. Issue QK before retiring the preceding value product.
+With two commits, waiting for the older group before returning
+its slot gave 1.003/0.999/0.985/0.957/0.950× at 261, 522, 783,
+1,044 and 1,305. Returning it after both products gave 1.003/
+1.000/0.944/0.996/0.994×. Combining both commits gave 1.001/
+0.999/0.960/0.999/0.992×. All 21 checks matched including 390
+and 833. Keep the four-row schedule as measured above.
+
+Full comparison vs f19f3c96 on H100 PCIe, one complex with
+1,024 MSA rows, --recycles=10 (11 passes), --samples=5, 200
+steps, --fast --seed=0. One BAAB warmup and three timed BAAB
+blocks at 261, one timed block elsewhere. Times are median
+warm forward ms. Both speedups use the cached default 28175e1
+reference. The two extra long lengths test just the changed
+precision.
+
+| Tokens | Main | Default before → after | --no-fp8 before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 768.30 → 766.25 | 933.50 → 932.65 | 1.7896 | 1.4703 |
+| 522 | 4217.0 | 2309.15 → 2307.50 | 2711.60 → 2708.85 | 1.8275 | 1.5567 |
+| 783 | 9491.3 | 5223.60 → 5224.75 | 6152.55 → 6155.60 | 1.8166 | 1.5419 |
+| 1044 | 17593.3 | — | 12284.10 → 12237.45 | — | 1.4377 |
+| 1305 | 28802.1 | 17495.30 → 17480.65 | 19106.25 → 18963.05 | 1.6477 | 1.5189 |
+| 1400 | 33614.7 | — | 22221.65 → 22180.75 | — | 1.5155 |
+
+Geometric means over 261, 522, 783 and 1,305 were 1.7688×
+default and 1.5216× half. Four of 1,369 AF3 GPU code sections
+changed. The only modified kernels launched in this sweep were
+the half stream variants at 1,044, 1,305 and 1,400 (2,368, 1,184
+and 1,184 calls). These three single-block results saved 46.65,
+143.20 and 40.90 ms. Treat the other timings as controls. All
+1,824 output file hashes matched. All six --no-fp8 launch traces
+resolved fully with zero narrow instructions. Both modes passed
+seed spread at 261 and 522 with LF_E8_SAT=1 clean. Those sizes
+serve as controls for the changed kernels. AF3, EF2 and AF2
+passed release gates with cached CCD and cpp/ e9a0817.

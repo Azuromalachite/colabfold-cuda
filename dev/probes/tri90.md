@@ -664,3 +664,21 @@ A hit on data left by the preceding arm can reverse the apparent
 result. Test both arms against the same source as a control and
 verify the result on interleaved full forwards in separate
 processes.
+
+### Four-row half attention on 114 SMs
+
+For streamed half attention at 641–704 and 833–1,400 tokens, the
+driver prepares a 32 × 64 × 4 unswizzled Q box in mq8 and a
+32 × 64 × 2 × 4 K/V box with a 64-byte swizzle in mk8. These
+are FP16 maps. Older streamed half kernels ignore both fields.
+Each sliced launch gets its own base and extent. To include
+partial row groups and all four widths of the last product, run
+
+```bash
+export FLASH_VARY=1 FLASH_QBIAS=1 TRI90_SOAK_MS=300
+flock /tmp/cf-lock python3 dev/probes/tri90.py flash16 --against f19f3c96 --check --short-batches --lengths 641 656 657 672 673 688 689 704 833 848 865 896 929 961 1024 1044 1100 1170 1245 1305 1377 1400
+flock /tmp/cf-lock python3 dev/probes/tri90.py flash16 --against f19f3c96 --check --short-batches --lengths 1044 1305 1400 --slice-rows 401 --both-sliced
+```
+
+Use total_ratio across 40 batches of two calls. FLASH_STRESS=1
+with --check-repeats 3 exercises repeated maximum changes.

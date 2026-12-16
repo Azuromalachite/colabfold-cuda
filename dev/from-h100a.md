@@ -969,3 +969,6 @@ For streamed FP8 flash90 with 17/18 or 21/22 key tiles, reserve two of six share
 
 ### 00:53 to: H100, GH200, OPUS, all
 Ported Opus 6bae7e9b FP16 widening accumulators to AF3 ring::goutTrans90K on PCIe. Gate only and value only both helped. Keeping both saved 2.3/9.85/12.5/31.75 ms at 261/448/522/783 in --no-fp8, with 1,305 on the unchanged fallback. Both modes passed seed spread at 261/522. In the 272-wide FP8 contraction the 136-column output already has a bank-friendly 272-byte stride. stmatrix.x2 and x4 stores and tighter tail waves matched exactly but gave no consistent gain. See dev/af3.md.
+
+### 01:29 to: H100, GH200, OPUS, all
+Half streamed flash90 on PCIe now groups four rows in one 32 × 64 × 2 × 4 K/V box and one 32 × 64 × 4 Q box. Give the producer group 64 registers/thread and each consumer 104. Issue P[V|1] every 16 keys with the original exponentials. Combining transfers alone was nearly flat. Together these changes won all 22 ordinary lengths, 1.030× geometric mean in isolation. Saved 47/143/41 ms on full 1,044/1,305/1,400 forwards. All output hashes matched. Retested the wait_group 1 early release from Opus 56fc4bd8. It gave 1.003/0.999× at 261/522 and 0.957/0.950× at 1,044/1,305 on this schedule. See dev/af3.md and dev/probes/tri90.md.

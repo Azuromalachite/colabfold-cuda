@@ -311,7 +311,10 @@ struct RBLay {
   static constexpr int BYTES = O_BARS + (2 * SLOTS + 2 * QSLOTS + 2) * 8;
   // Four stages absorb a delayed K/V release. In half precision
   // only the short 16-key tail consistently benefits.
-  static constexpr bool PIPE = THIRTEEN || (MIXED && NST == 4 && LAST < BK && (K8 || LAST == 16));
+  // Stream all four rows with a single Q box and a single K/V box.
+  static constexpr bool STREAM_HALF = NO_GATE && !RB && !KEEP_KV;
+  static_assert(!STREAM_HALF || (R == 4 && TQ == 1 && NST == 4));
+  static constexpr bool PIPE = STREAM_HALF || THIRTEEN || (MIXED && NST == 4 && LAST < BK && (K8 || LAST == 16));
   static constexpr int THREADS = R * 128 + (PIPE ? 128 : 32);
 };
 static_assert(RBLay<4, 4, 32, true, true, true, true>::BYTES <= 232448, "flash90 RB 4s (Q8) smem");
@@ -327,7 +330,7 @@ static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, bool JOIN_LONG = false, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false>
-__global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K == 16) || (MIXED && NST == 4) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + ((NO_GATE && !RB && !KEEP_KV) || (LONG_BIAS && BT == 13 && TAIL_K == 16) || (MIXED && NST == 4) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, TAIL_K>;
@@ -552,7 +555,9 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
 #pragma unroll
         for (int r = 0; r < R; ++r) {
           const int dq = paired ? r / 2 : r / RR, dr = paired ? r % 2 : r % RR;
-          if constexpr (Q8) tma3(qg + r * QSTR, matrixQ ? &p.mk8 : &p.mq8, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
+          if constexpr (L::STREAM_HALF) {
+            if (!r) tma3(qg, &p.mq8, qFull + qs, h * D, q0, row0);
+          } else if constexpr (Q8) tma3(qg + r * QSTR, matrixQ ? &p.mk8 : &p.mq8, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
           else tma3(qg + r * QSTR, matrixQ ? &p.mq : &p.mg, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
           if constexpr (GATED && K8 && Q8) {
             tma3(qg + r * QSTR + L::Q_B, &p.mq8, qFull + qs, 6 * Wd + h * D, q0 + dq * BQ, row0 + dr);
@@ -613,13 +618,13 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
           }
 #pragma unroll
           for (int r = 0; r < (KEEP_KV ? 0 : RR); ++r) {
-            if (r >= rowCount) continue;
-            if constexpr (matrixQ && !K8) {
+            if (r >= rowCount || (L::STREAM_HALF && r != 0)) continue;
+            if constexpr ((matrixQ && !K8) || L::STREAM_HALF) {
               // One head's K and V are adjacent panels in shared
               // memory. The third map axis steps by Wd halves in QKVG.
               const int row = compact && r >= 2 ? r - 2 + 2 * NST : r;
               const bool tail = shortKV && t == lastTile;
-              const uint32_t dst = tail ? su(smem) + tailOffset + r * L::TAIL_ROW : st + row * KV_ROW;
+              const uint32_t dst = tail ? su(smem) + tailOffset + r * L::TAIL_ROW : st + KVO + row * KV_ROW;
               asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
                            "[%0], [%1, {%3, %4, %5, %6}], [%2];"
                            :: "r"(dst), "l"(tail ? &p.mg : &p.mk8), "r"(su(full + s)),
@@ -1016,9 +1021,9 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
             const uint64_t vd = (1ull << 62) | (64ull << 32) | (start + kk * (128u - (128u << 16)));
             mmaOL64(l, o, prob, vd);
           }
-        } else if constexpr (((MIXED && BT == 18 && TAIL_K == 16) || long13) && !shortQuery && (join32 || join16) && !GATED) {
-          // Nine or thirteen tiles, 1-16 live keys in the last. Issue P[V|1] every
-          // 16 keys and move one packed exponential per group off MUFU.
+        } else if constexpr (((MIXED && BT == 18 && TAIL_K == 16) || long13 || L::STREAM_HALF) && !shortQuery && (join32 || join16) && !GATED) {
+          // Issue P[V|1] every 16 keys. Only the nine- and thirteen-tile
+          // schedules move one packed exponential per group off MUFU.
           fenceF(o); fenceF(l);
 #pragma unroll
           for (int kk = 0; kk < N / 16; ++kk) {
@@ -1026,7 +1031,8 @@ __global__ void __launch_bounds__(R * 128 + ((LONG_BIAS && BT == 13 && TAIL_K ==
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
               const uint32_t arg = asU32(__hsub2(asH2(S[4 * kk + j]), (j & 1) ? hn1 : hn0));
-              if constexpr (long13) prob[j] = (j == 3) ? ex2h2Root(arg) : ex2h2(arg);
+              if constexpr (L::STREAM_HALF) prob[j] = ex2h2(arg);
+              else if constexpr (long13) prob[j] = (j == 3) ? ex2h2Root(arg) : ex2h2(arg);
               else prob[j] = (j == 3) ? ex2h2Fma(arg) : ex2h2(arg);
             }
             fenceR(prob);
@@ -1430,21 +1436,21 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         const bool mixed = rb && sms == 114 && heads == 4 && r == (size_t)n &&
                            (qt1 == 5 || qt1 == 7 || qt1 == 9);
         const bool long13 = sms == 114 && heads == 4 && n >= 769 && n <= 784;
+        const cuuint64_t shape[] = {W, (cuuint64_t)n, 4, r};
+        const cuuint64_t pitch[] = {8 * W, 2 * W, 8 * W * n};
+        auto kvMap = [&](CUtensorMap& map, cuuint32_t height, cuuint32_t depth = 1) {
+          const cuuint32_t box[] = {32, height, 2, depth}, step[] = {1, 1, 1, 1};
+          const CUresult rc = tc5a::encoder()(&map, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
+              const_cast<half*>(qkvg + at * n * 4 * W), shape, pitch, box, step,
+              CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+              CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+          if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
+        };
         if ((mixed || long13) && p.noGate && !GATE_OUT.k8) {
           if ((n - 1) % BK < 16) {
             // Reuse the otherwise idle K8 map slot on this half-only path.
             // Splitting the channel dimension exposes the projection index
             // without changing the interleaved layout or the 64-byte swizzle.
-            const cuuint64_t shape[] = {W, (cuuint64_t)n, 4, r};
-            const cuuint64_t pitch[] = {8 * W, 2 * W, 8 * W * n};
-            auto kvMap = [&](CUtensorMap& map, cuuint32_t height) {
-              const cuuint32_t box[] = {32, height, 2, 1}, step[] = {1, 1, 1, 1};
-              const CUresult rc = tc5a::encoder()(&map, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
-                  const_cast<half*>(qkvg + at * n * 4 * W), shape, pitch, box, step,
-                  CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
-                  CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-              if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
-            };
             kvMap(p.mk8, BK);
             if (qt1 != 7) {
               // Matrix Q reads mq and the gate is external. Reuse mg for the final 16 K/V rows.
@@ -1477,6 +1483,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             else keepKV<false, BK>(p);
             continue;
           }
+          // The half stream has no packed operands, so both byte-map
+          // slots are available. Q is unswizzled. K/V use the same
+          // swizzle as the single-row map and fill four adjacent pairs.
+          kvMap(p.mk8, BK, 4);
+          p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
+                             dims, strides, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_NONE);
           if (last <= 16) streamRows16<16>(p, sms);
           else if (last <= 32) streamRows16<32>(p, sms);
           else if (last <= 48) streamRows16<48>(p, sms);
