@@ -15416,3 +15416,113 @@ mode. All outputs matched. The original geometric means were
 | 522 | 4217.0 | 2316.00 → 2315.10 | 2712.95 → 2714.85 | 1.8215 | 1.5533 |
 | 783 | 9491.3 | 5240.25 → 5255.55 | 6162.25 → 6159.40 | 1.8060 | 1.5409 |
 | 1305 | 28802.1 | 16689.55 → 16711.35 | 18938.05 → 18968.50 | 1.7235 | 1.5184 |
+
+### H100A, pair neighboring query tiles in streamed attention
+
+Adapted the two-query schedule from Opus f2c31a65 to 114 SMs.
+A block processes two rows and two adjacent query tiles. Each
+pair shares K/V. Each bias tile now serves two rows instead of
+four. Keep single queries on odd tile counts. Leave the existing
+resident bias and resident K/V paths alone.
+
+For half, use the known tile count to reset the four-slot ring
+after every item. Slot s turns floor((tiles + 3 - s)/4) times
+per item. Add this times the item index to the within-item
+barrier phase. The compiler can now fold addresses and unroll
+the producer and consumer. Issue two Q transfers, each two rows
+deep, and one two-row 4D K/V transfer. Compare maxima in pairs
+and overlap PV with the next bias load through the full-width
+tail. Drain the last tile. Only 16, 18, 20 and 22 tiles use this
+layout. With 14 tiles at 833 and 848 the probe gave only 1.005×
+and 1.002×. Keep that range unchanged.
+
+Half probe ratios vs 966e2dd1 at 1000 / 1400, varied data,
+query bias, 40×2 batches and 150 ms soak.
+
+| Schedule | 1000 | 1400 |
+|---|---:|---:|
+| Two queries, three stages | 1.017 | 0.983 |
+| Four stages | 1.023 | 1.027 |
+| Five stages | 1.024 | 1.006 |
+| Four stages, heads of each row together | 1.016 | 0.990 |
+| Four stages, reset slots and unroll | 1.030 | 1.038 |
+| Also overlap full-width PV | 1.046 | 1.041 |
+| Also pack maxima | 1.046 | 1.045 |
+
+E4M3 uses the existing six-stage ring at 18 and 22 tiles and
+five stages at 20. Use two queries for 1089–1152, 1217–1280 and
+1345–1392. Retain four rows at 1393–1400. At 1400 pairing alone
+gave 0.990×. Reordering heads gave 0.993×. Overlapping the last
+product gave 1.010× then 0.984×. Resetting and unrolling the ring
+as in half gave 0.951×, or 0.973× with five stages. At 1280 the
+unrolled version reached 1.070× but at 1217 it gave 0.988×,
+against 1.089× for the existing ring with two queries. Keep
+the existing E4M3 slot order and overlap the full-width product.
+
+At 60 ms soak with three checks per arm, all 33 affected half
+cases and 22 E4M3 cases matched byte for byte with varied inputs
+and both ordinary and rising biases. Half geometric means were
+1.038× and 1.042×, E4M3 1.035× and 1.040×. Also checked 10 half
+and 13 default controls per pattern. With both builds sliced into
+373-row chunks, 1105, 1120, 1249, 1280, 1377 and 1392 all matched
+through 16 repeats per arm and mode. Slicing only the candidate
+cost time at 1120, 1280 and 1376 in aggregate, so this change
+keeps the existing model chunking.
+
+| Mode | Tokens | Before → after µs | Tensor µs | HBM µs | Paired L2 µs | After / floor |
+|---|---:|---:|---:|---:|---:|---:|
+| Half | 1000 | 2621.11 → 2534.03 | 800.0 | 527.1 | 939.3 | 2.70 |
+| Half | 1400 | 6813.85 → 6523.22 | 2151.0 | 1033.0 | 2532.2 | 2.58 |
+| E4M3 | 1249 | 4828.10 → 4498.55 | 1238.9 | 617.3 | 1573.3 | 2.86 |
+
+Some probe kernels differed from release machine code by 4–65
+bytes at equal code size. Use paired release timings for decisions.
+The compiler added 28 specializations and changed 13 other bodies.
+At each length below the only changed kernel in the forward trace
+was the intended paired specialization, called 1184 times. A warmup
+BAAB block preceded one timed BAAB block, A = 966e2dd1. All 19
+output hashes matched throughout each comparison. The protocol
+used 11 trunk passes, 5 samples, 200 steps and 1024 MSA rows.
+
+| Tokens | Mode | Trunk ms before → after | Forward ms before → after | Saved ms |
+|---:|---|---:|---:|---:|
+| 1000 | Half | 7844.45 → 7653.15 | 10196.80 → 9990.65 | 206.15 |
+| 1105 | Default | 9383.35 → 9159.35 | 11776.55 → 11556.95 | 219.60 |
+| 1249 | Default | 12630.05 → 11933.90 | 15421.95 → 14706.05 | 715.90 |
+| 1377 | Default | 15934.30 → 15401.10 | 19133.40 → 18586.15 | 547.25 |
+| 1400 | Half | 18301.10 → 17339.10 | 22036.35 → 21038.35 | 998.00 |
+
+The three additional lengths exercise the new E4M3 path missed by
+the standard sweep. Each repeats the 200-column 5caj alignment
+and adds a final chain cropped from the same alignment to reach
+the stated length. They are excluded from both headline means.
+All ten default traces were clean with LF_E8_SAT=1. All seven
+--no-fp8 traces resolved all kernels and found no narrow arithmetic
+or conversion instructions. Both modes passed seed spread at 261
+and 522 against 704870d2 with 12 seeds and five samples. AF3, EF2
+and AF2 gates passed.
+
+Across the seven-size sweep all 266 output hashes matched 966e2dd1.
+The geometric mean vs 28175e1 rose from 1.48444× to 1.49778× in
+half. Default moved from 1.70157× to 1.70211×. Only 1000 and 1400
+in half used a changed kernel in this sweep.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 617.8 | 716.8 | 1.52606 | 1.31529 |
+| 400 | 2683.3 | 1540.6 | 1784.1 | 1.74172 | 1.50401 |
+| 600 | 5493.6 | 3222.3 | 3703.6 | 1.70487 | 1.48331 |
+| 800 | 9790.2 | 5593.5 | 6387.1 | 1.75028 | 1.53281 |
+| 1000 | 15623.0 | 8931.3 | 10067.4 | 1.74924 | 1.55184 |
+| 1200 | 23465.0 | 13829.3 | 15459.6 | 1.69676 | 1.51783 |
+| 1400 | 33648.5 | 19136.8 | 21081.4 | 1.75831 | 1.59612 |
+
+The original four-size geometric means were 1.77958× and 1.52235×.
+None of these calls reached a changed kernel. All outputs matched.
+
+| Tokens | 28175e1 | Default ms before → after | Half ms before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 778.30 → 777.40 | 931.55 → 932.75 | 1.7640 | 1.4702 |
+| 522 | 4217.0 | 2314.30 → 2316.20 | 2712.25 → 2713.20 | 1.8207 | 1.5543 |
+| 783 | 9491.3 | 5237.45 → 5243.05 | 6147.20 → 6138.65 | 1.8103 | 1.5462 |
+| 1305 | 28802.1 | 16691.30 → 16695.95 | 18954.45 → 18945.65 | 1.7251 | 1.5202 |

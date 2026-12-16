@@ -316,7 +316,7 @@ struct RBLay {
   static constexpr bool STREAM_E8 = K8 && Q8 && !GATED && !RB && !KEEP_KV && D == 32 && NST >= 5;
   // Half streams all four rows with one Q box and one K/V box.
   static constexpr bool STREAM_HALF = NO_GATE && !RB && !KEEP_KV;
-  static_assert(!STREAM_HALF || (R == 4 && TQ == 1 && NST == 4));
+  static_assert(!STREAM_HALF || (R == 4 && (TQ == 1 || TQ == 2) && NST == 4));
   static constexpr bool PIPE = STREAM_E8 || STREAM_HALF || THIRTEEN || (MIXED && NST == 4 && LAST < BK && (K8 || LAST == 16));
   static constexpr int THREADS = R * 128 + (PIPE ? 128 : 32);
 };
@@ -358,6 +358,10 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::O_BARS);
   constexpr bool long13 = L::THIRTEEN;
+  // Paired half queries have an exact even tile count. Reset the
+  // ring at each item so every K/V and bias address is constant.
+  constexpr bool FIXQ = QQ && L::STREAM_HALF;
+  static_assert(!FIXQ || (BT >= 16 && BT <= 22 && BT % 2 == 0));
   constexpr bool fixed = L::FIXED, compact = L::COMPACT;
   constexpr bool five = L::FIVE, compactBias = compact && !K8;
   // With six streamed slots BT counts the full tiles before the
@@ -372,6 +376,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
   auto slot = [](int t, uint32_t u) {
     if constexpr (panel) return t < panel ? (t & 3) : t - panel + 4;
     if constexpr (five) return t;
+    if constexpr (FIXQ) return t % NST;
     if constexpr (L::WRAP13) return t % NST;
     if constexpr (long13 || fixed) return t == lastTile ? NST : t % NST;
     return int(u % NST);
@@ -383,6 +388,9 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
     if constexpr (five) return k;
     // With a wide half tail slot zero turns five times per item.
     // The other two slots turn four times and keep their phase.
+    // A slot turns once per full lap, plus once if it holds a
+    // remainder tile. Only the low bit of the phase is consumed.
+    if constexpr (FIXQ) return uint32_t(t / NST) + k * ((BT + NST - 1 - t % NST) / NST);
     if constexpr (L::WRAP13) return uint32_t(t / NST) + (t % NST == 0 ? k : 0);
     if constexpr (long13 || fixed) return t == lastTile ? k : uint32_t(t / NST);
     return u / NST;
@@ -395,7 +403,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
   uint64_t* bEmpty = bBar + 1;
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31, n = p.n;
   const int QT = ((n + BQ - 1) / BQ + TQ - 1) / TQ, RG = (p.rows + RR - 1) / RR;
-  const int tiles = long13 ? 13 : named ? 5 : (n + BK - 1) / BK, Wd = p.heads * D;
+  const int tiles = FIXQ ? BT : long13 ? 13 : named ? 5 : (n + BK - 1) / BK, Wd = p.heads * D;
   if (tid == 0) {
     for (int s = 0; s < L::SLOTS; ++s) { barInit(full + s, 1); barInit(empty + s, 4 * R); }
     for (int s = 0; s < QSLOTS; ++s) { barInit(qFull + s, 1); barInit(qEmpty + s, 4 * R); }
@@ -568,7 +576,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
         for (int r = 0; r < R; ++r) {
           const int dq = paired ? r / 2 : r / RR, dr = paired ? r % 2 : r % RR;
           if constexpr (L::STREAM_HALF) {
-            if (!r) tma3(qg, &p.mq8, qFull + qs, h * D, q0, row0);
+            if (!dr) tma3(qg + r * QSTR, &p.mq8, qFull + qs, h * D, q0 + dq * BQ, row0);
           } else if constexpr (Q8) tma3(qg + r * QSTR, matrixQ ? &p.mk8 : &p.mq8, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
           else tma3(qg + r * QSTR, matrixQ ? &p.mq : &p.mg, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
           if constexpr (GATED && K8 && Q8) {
@@ -602,7 +610,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
           }
         }
         if constexpr (QSLOTS == 2) issueQG(k + 1);
-#pragma unroll (long13 ? 13 : named ? 5 : 1)
+#pragma unroll (FIXQ ? BT : long13 ? 13 : named ? 5 : 1)
         for (int t = 0; t < tiles; ++t, ++u) {
           const int s = slot(t, u);
           const bool reuse = panel ? k || (t >= 4 && t < panel)
@@ -852,10 +860,10 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
       // running max, accumulation order, and producer/consumer phase for every live key.
       static_assert(!SHORT_K || D == 32 || D == 64, "short keys need 32- or 64-wide heads");
       static_assert(TAIL_K == 16 || D == 32);
-      constexpr bool overlap = L::PIPE && !shortQuery && (SHORT_K || L::WRAP13);
+      constexpr bool overlap = L::PIPE && !shortQuery && (SHORT_K || L::WRAP13 || (QQ && stream32));
       // Two half maxima per register, as in tok90. On fixed-slot
       // grids, vote on the score pairs before merging the two rows.
-      constexpr bool pairMax = ten || fixed || long13 || (stream32 && JOIN_LONG && SHORT_K && TAIL_K >= 32);
+      constexpr bool pairMax = FIXQ || ten || fixed || long13 || (stream32 && JOIN_LONG && SHORT_K && TAIL_K >= 32);
       static_assert(!pairMax || packedMax);
       __half2 peaks = __float2half2_rn(-INFINITY), limit{};
       auto attend = [&](int t, auto width, bool lastStreamTile = false) {
@@ -1080,7 +1088,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
 #pragma unroll
           for (int kk = 0; kk < N / 16; ++kk) {
             if constexpr ((join32 && !GATED) || JOIN_LONG || join16) {
-              static_assert(D == 32 && !GATED && (join16 || (!QQ && K8 && Q8)));
+              static_assert(D == 32 && !GATED && (join16 || L::STREAM_E8 || (!QQ && K8 && Q8)));
               // V is N-major with 64-byte swizzling. Its next 32-column
               // block starts at the leading dimension offset. Point it at
               // the shared ones. Both descriptor fields count 16-byte units.
@@ -1102,7 +1110,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
         }
         wgCommit();
         // The final tile has no successor to retire it, even at full width.
-        if (!overlap || N < BK || (L::WRAP13 && !SHORT_K && lastStreamTile)) {
+        if (!overlap || N < BK || ((L::WRAP13 || (QQ && stream32)) && !SHORT_K && lastStreamTile)) {
           wgWait0();
           fenceF(o); fenceF(l);
           if constexpr (named) releaseTile(t);
@@ -1120,6 +1128,9 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
             attend(panel, std::integral_constant<int, BK>{});
             ++u;
           }
+        } else if constexpr (FIXQ) {
+#pragma unroll
+          for (int t = 0; t < BT - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
         } else if constexpr (ten && (K8 || TAIL_K <= 32)) {
           // Unroll nine complete tiles. Wider half tails spill with this loop.
 #pragma unroll
@@ -1299,6 +1310,33 @@ inline void resident8(const Params& p, int n, int sms, unsigned blocks) {
   };
   if (sms == 114 && n >= 128 && (n - 1) % BK < 16) launch(std::true_type{});
   else launch(std::false_type{});
+}
+
+// Two adjacent query tiles share K/V over two rows. In half, BT
+// gives the exact count. E4M3 keeps the single-query ring geometry.
+template <bool E8, int TILES, int LAST>
+inline void streamPair(const Params& p, int sms) {
+  constexpr int stages = !E8 ? 4 : TILES == 20 ? 5 : 6;
+  constexpr int cap = !E8 ? TILES : TILES == 20 ? 8 : TILES - 2;
+  using Layout = RBLay<4, stages, 32, E8, true, E8, false, false, cap, !E8>;
+  static_assert(Layout::BYTES <= 232448);
+  auto kernel = flash90K<4, stages, half, 1, 32, E8, true, E8, false, false, false, LAST < BK, cap, false, E8, LAST, !E8>;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+    ready = true;
+  }
+  kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+}
+
+template <bool E8, int TILES>
+inline void streamPairGrid(const Params& p, int sms) {
+  static_assert(TILES % 2 == 0 && TILES >= 16 && TILES <= 22);
+  const int last = p.n - (TILES - 1) * BK;
+  if (last <= 16) streamPair<E8, TILES, 16>(p, sms);
+  else if (last <= 32) streamPair<E8, TILES, 32>(p, sms);
+  else if (last <= 48) streamPair<E8, TILES, 48>(p, sms);
+  else streamPair<E8, TILES, BK>(p, sms);
 }
 
 // Above the resident bias limit, share one streamed bias tile over
@@ -1524,6 +1562,18 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             else keepKV<false, BK>(p);
             continue;
           }
+          if (qt1 >= 16 && qt1 % 2 == 0) {
+            // One Q box per query tile and one K/V box per stage.
+            p.items = qtp * rg2 * heads;
+            kvMap(p.mk8, BK, 2);
+            p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
+                               dims, strides, {32, 64, 2}, CU_TENSOR_MAP_SWIZZLE_NONE);
+            if (qt1 == 16) streamPairGrid<false, 16>(p, sms);
+            else if (qt1 == 18) streamPairGrid<false, 18>(p, sms);
+            else if (qt1 == 20) streamPairGrid<false, 20>(p, sms);
+            else streamPairGrid<false, 22>(p, sms);
+            continue;
+          }
           // The half stream has no packed operands, so both byte-map
           // slots are available. Q is unswizzled. K/V use the same
           // swizzle as the single-row map and fill four adjacent pairs.
@@ -1616,6 +1666,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 if (last <= 16) keepKV<true, 16>(p);
                 else if (last <= 32) keepKV<true, 32>(p);
                 else keepKV<true, BK>(p);
+                continue;
+              }
+              // Keep a single query tile for the full-width 22nd
+              // product. Paired queries lost time there on 114 SMs.
+              if (qt1 == 18 || qt1 == 20 || (qt1 == 22 && last <= 48)) {
+                p.items = qtp * rg2 * heads;
+                if (qt1 == 18) streamPairGrid<true, 18>(p, sms);
+                else if (qt1 == 20) streamPairGrid<true, 20>(p, sms);
+                else streamPairGrid<true, 22>(p, sms);
                 continue;
               }
               auto stream = [&](auto prefix) {

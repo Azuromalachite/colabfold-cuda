@@ -269,7 +269,7 @@ int main(int argc, char** argv) {
   };
   fl90::Params att{}, alt{};
   const bool bothSliced = std::getenv("TRI90_BOTH_SLICED") != nullptr;
-  std::vector<fl90::Params> slices;
+  std::vector<fl90::Params> slices, pairSlices;
 #ifdef TOKEN_PROBE
   // Rotating inputs approximate the footprint of successive diffusion blocks.
   const char* rotate = std::getenv("TOKEN_ROTATE");
@@ -364,10 +364,10 @@ int main(int argc, char** argv) {
           CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
     };
     // These maps occupy slots ignored by older half stream kernels.
-    auto streamMaps = [&](fl90::Params& p, CUdeviceptr data, unsigned rows) {
+    auto streamMaps = [&](fl90::Params& p, CUdeviceptr data, unsigned rows, unsigned depth = 4) {
       if (!grid16 || !(L > 832 || (L > 640 && L <= 704))) return;
-      kvMap(p.mk8, data, rows, 64, 4);
-      p.mq8 = tiled(data, hf, {4*W,L,rows}, {32,64,4}, CU_TENSOR_MAP_SWIZZLE_NONE);
+      kvMap(p.mk8, data, rows, 64, depth);
+      p.mq8 = tiled(data, hf, {4*W,L,rows}, {32,64,depth}, CU_TENSOR_MAP_SWIZZLE_NONE);
     };
     streamMaps(att, qkvg, R);
     // Retain full QKV and output storage. By default slice only the candidate's
@@ -389,9 +389,13 @@ int main(int argc, char** argv) {
         part.rows = r;
         part.items = qt * ((r+3)/4) * heads;
         slices.push_back(part);
+        streamMaps(part, start, r, 2);
+        part.items = ((qt+1)/2) * ((r+1)/2) * heads;
+        pairSlices.push_back(part);
       }
     }
     alt = att;
+    if (grid16 && L > 832) streamMaps(alt, qkvg, R, 2);
     // The three-slot half schedule uses a single four-row K/V box.
     if (grid16 && L >= 785 && L <= 832) kvMap(alt.mk8, qkvg, R, 64, 4);
     if (name == "flash8" && L >= 257 && L <= 272) {
@@ -661,15 +665,18 @@ int main(int argc, char** argv) {
     }
 #ifdef FLASH_PROBE
     if (!slices.empty() && (bothSliced || &k == &kernels.back())) {
-      if (k.layout != 1) std::exit(2);
-      for (auto& part : slices) {
+      if (k.layout != 1 && k.layout != 2) std::exit(2);
+      for (auto& part : (k.layout == 2 ? pairSlices : slices)) {
         args[0] = &part;
         CK(cuLaunchKernel(k.fn, std::min(part.items, sms),1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
       }
       args[0] = param;
       return;
     }
-    if (grid16 || name == "flash8") args[0] = k.alternateMaps ? &alt : &att;
+    if (grid16 || name == "flash8") {
+      const bool pairMaps = grid16 && n > 832 && k.layout == 2;
+      args[0] = k.alternateMaps || pairMaps ? &alt : &att;
+    }
     if ((grid16 || name == "flash8" || wide) && k.layout >= 5) {
       if (sms != 114 || qt != k.layout) std::exit(1);
     } else if (streamed || (grid16 && k.layout != 0) || ((wide || name == "flash8") && k.layout < 0)) {
@@ -680,7 +687,7 @@ int main(int argc, char** argv) {
         std::exit(1);
       }
       const int rows = 4 / q;
-      att.items = ((qt+q-1)/q) * ((n+rows-1)/rows) * heads;
+      alt.items = att.items = ((qt+q-1)/q) * ((n+rows-1)/rows) * heads;
     }
 #endif
     const int launchBlocks = (grid16 || wide || name == "flash8") && k.layout < 0 ? sms :
@@ -840,7 +847,8 @@ int main(int argc, char** argv) {
     const double bias = (qt == 5 ? 200 : qt == 11 ? 212 : 208)*qt*8192.;
     l2 = (channels*(grid16 ? 2+4*sets : 1+3*sets) + bias) / (78000.*112);
   } else if (grid16) {
-    const int rows = keep ? 1 : pair16 ? 2 : 4, sets = keep ? 1 : qt * rows / 4;
+    const bool paired = pair16 || kernels.back().layout == 2;
+    const int rows = keep ? 1 : paired ? 2 : 4, sets = keep ? 1 : qt * rows / 4;
     const int last = (trimmed || n > 640) ? ((n-1)%64/16+1)*16 : !pair16 && (n-1)%64 < 16 ? 16 : 64;
     const double scores = double(rowGroups(rows)*rows) * heads * qt*64 * ((qt-1)*64+last);
     const double channels = double(n)*n*128;

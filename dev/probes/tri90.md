@@ -207,6 +207,21 @@ for rows in 669 114; do
 done
 ```
 
+For streamed attention above 960, the probe selects each revision's
+query count independently. Two queries use two rows. A single
+query uses four rows. The paired half kernel uses a separate TMA
+map and specializes on the exact number of tiles. The L2 estimate
+uses the candidate geometry. Compare byte results with a full grid
+and with identical 373-row chunks on both sides to cover odd tails.
+
+```sh
+export FLASH_VARY=1 FLASH_QBIAS=1 TRI90_SOAK_MS=150
+for kernel in flash16 flash-stream; do
+  flock /tmp/cf-lock python3 dev/probes/tri90.py "$kernel" --against 966e2dd1 --lengths 1000 1105 1249 1377 1400 --check --check-repeats 3
+  flock /tmp/cf-lock python3 dev/probes/tri90.py "$kernel" --against 966e2dd1 --lengths 1105 1120 1249 1280 1377 1392 --slice-rows 373 --both-sliced --check --check-repeats 16
+done
+```
+
 For streamed grids above 1024 tokens, compare one full attention
 launch with a sequence of launches over disjoint rows. Both arms
 keep the full QKV and output allocations. The candidate splits

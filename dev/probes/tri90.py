@@ -139,9 +139,9 @@ def sources(root, target, short_grid=False, shape=None):
         if target in ('flash8', 'flash8-full', 'flash16') and shape and len(shape) == 2:
             grid_tiles, last = shape
             if target == 'flash16':
-                shape = (False, True, last == 16, 16, False, False)
+                shape = (False, True, last == 16, 16, False, False, grid_tiles)
         if target == 'flash16':
-            pair, resident, short, width, keep, long_bias = shape
+            pair, resident, short, width, keep, long_bias, tiles = shape
             stream16 = not resident and 'streamRows16(' in hopper
             if stream16:
                 short = width < 64
@@ -149,12 +149,14 @@ def sources(root, target, short_grid=False, shape=None):
                 width = 16
             qq, rb, split, tail = (str(x).lower() for x in (pair, resident, resident and not pair, short))
             cap = 10 if resident and not pair else 8
+            if stream16 and f'streamPairGrid<false, {tiles}>' in hopper:
+                qq, cap = 'true', tiles
             no_gate = ',true' if stream16 else ''
             stages = 4 if stream16 else 3
             layout = f'4,{stages},32,false,{qq},false,{rb},false,{cap}{no_gate}'
             kernel = f'flash90K<4,{stages},half,1,32,false,{qq},false,{rb},{split},false,{tail},{cap},false,false,{width}{no_gate}>'
         if target.startswith('flash-stream'):
-            keep, long_bias, shape, prefix = shape
+            keep, long_bias, shape, prefix, tiles = shape
             # Older revisions and the resident schedules round 33–48
             # live keys up to 64. Each cubin must use its own dispatch.
             if shape == 48 and (keep or long_bias or 'streamRows8<false, 48, full>' not in hopper):
@@ -165,7 +167,9 @@ def sources(root, target, short_grid=False, shape=None):
             paired = prefix and gate == 'false' and 'int PREFIX = 0>' in hopper
             stages = 6 if paired else 5 if rows and gate == 'false' else 4
             cap = prefix if paired else 8
-            share = str(not rows).lower()
+            two_queries = (gate == 'false' and f'streamPairGrid<true, {tiles}>' in hopper
+                           and (tiles != 22 or shape <= 48))
+            share = str(not rows or two_queries).lower()
             layout = f'4,{stages},32,true,{share},true,false,{gate}'
             if paired:
                 layout += f',{cap}'
@@ -464,7 +468,7 @@ def main():
             resident = n <= 640
             short = resident and not pair and (n-1) % 64 < 16
             width = 16 if resident else ((n - 1) % 64 // 16 + 1) * 16
-            variants.setdefault((pair, resident, short, width, 705 <= n <= 768, 769 <= n <= 832), []).append(n)
+            variants.setdefault((pair, resident, short, width, 705 <= n <= 768, 769 <= n <= 832, (n+63)//64), []).append(n)
         for shape, lengths in variants.items():
             compare(parser, args, lengths, shape)
         return
@@ -476,7 +480,7 @@ def main():
                 parser.error('streamed probes need 833–1400 tokens and gated needs 17–32 last keys')
             width = 16 if last <= 16 else 32 if last <= 32 else 48 if last <= 48 else 64
             prefix = 16 if 1025 <= n <= 1152 else 20 if 1281 <= n <= 1400 else 0
-            variants.setdefault((961 <= n <= 1024, n <= 896, width, prefix), []).append(n)
+            variants.setdefault((961 <= n <= 1024, n <= 896, width, prefix, (n+63)//64), []).append(n)
         for width, lengths in variants.items():
             compare(parser, args, lengths, width)
         return
