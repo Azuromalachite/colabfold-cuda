@@ -16870,3 +16870,38 @@ narrow math in half. The new normalization launched 9,400 times at
 261 half and nowhere else on this grid. Twelve other GPU functions
 outside normalization changed machine code on rebuild. Only one
 of those ran on the fixtures, longDirectK at 1,305 half.
+
+### H100 PCIe, per-step conditioning bias epilogue
+
+Parent 24670f2e. Tested the cuBLASLt bias epilogue from the
+all-level conditioning schedule on a single level at a time.
+This keeps scratch independent of the number of steps. For
+half, move the bias out of the concatenated dot product for
+both projections, K=392 → 384. For default, change only the
+half scale/shift product. Keep the FP8 raw product as shipped.
+
+At 261, two half products stream at least 142.88 MB for 384 ×
+110,592 half weights, bias and 261 × 110,592 half outputs.
+At 1.949 TB/s that is about 73.3 µs absent cache reuse.
+The tensor floor is 29.8 µs at 371.6 TMAC/s. The original
+K=392 products have a slightly larger 74.1 µs streaming estimate.
+CUPTI measured 1,600 product launches per arm across four forwards.
+The table reports their sum divided by 800 diffusion steps. Warm
+whole-forward medians use four timed calls per arm in a separate
+run, 11 passes, 200 steps, five samples and 1,024 MSA rows.
+
+| Conditioning | Half product pair µs | Half 261 ms | Half 522 ms | Default 261 ms | Default 522 ms |
+|---|---:|---:|---:|---:|---:|
+| Original | 112.63 | 879.55 | 2702.60 | 766.00 | 2314.55 |
+| Bias epilogue, original stride | 116.11 | 879.90 | 2699.90 | 767.15 | 2313.00 |
+| Compact 384 stride | 115.73 | 880.40 | 2699.25 | — | — |
+| First heuristic instead of preferred tile | 115.92 | 884.30 | 2700.75 | 766.30 | 2312.15 |
+
+The compact path cost 1.58× the streaming estimate. Both choices
+of algorithm selected a 256 × 88 tile. In captured steps where the
+three conditioning launches and the first transformer norm could
+be identified together, the last product ended a median 188–190 µs
+before that norm started. The atom encoder overlaps this work.
+The epilogue changes rounding. Drop the per-step variant. The
+all-level schedule separately benefits from reusing weights over
+many rows, but uses considerably more scratch.
