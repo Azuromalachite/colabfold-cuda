@@ -157,6 +157,9 @@ def sources(root, target, short_grid=False, shape=None):
             kernel = f'flash90K<4,{stages},half,1,32,false,{qq},false,{rb},{split},false,{tail},{cap},false,false,{width}{no_gate}>'
         if target.startswith('flash-stream'):
             keep, long_bias, shape, prefix, tiles = shape
+            # The half path can still define keepKV after the E4M3
+            # dispatch has stopped using it. Decide before rounding.
+            keep = keep and 'keepKV<true,' in hopper
             # Older revisions and the resident schedules round 33–48
             # live keys up to 64. Each cubin must use its own dispatch.
             if shape == 48 and (keep or long_bias or 'streamRows8<false, 48, full>' not in hopper):

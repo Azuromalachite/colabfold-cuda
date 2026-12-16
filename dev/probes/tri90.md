@@ -474,8 +474,10 @@ FLASH_STRESS=1 python3 dev/probes/tri90.py flash16 --against fb5b3fe6 --lengths 
 
 The resident K/V experiment in [the GH200 handoff](h100a-gh200.md)
 uses four query tiles per group and one block per row and head. For
-headers defining `keepKV`, the runner uses that schedule at 705–768
-for `flash16` and 961–1024 for `flash-stream`. It selects the reference
+`flash16` the runner uses that schedule at 705–768. For `flash-stream`
+at 961–1024, only revisions calling `keepKV<true,...>` use it. The
+current five-stage stream rounds the last product to 16 keys, including
+the 48-key case at 1,000 tokens. The runner selects the reference
 and candidate schedules independently. The probe bypasses the host
 SM-count check. The paired full builds in the handoff test dispatch.
 

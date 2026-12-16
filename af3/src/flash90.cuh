@@ -1667,12 +1667,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 else longBias<true, BK>(p, sms);
                 continue;
               }
-              if (n >= 961 && n <= 1024) {
-                if (last <= 16) keepKV<true, 16>(p);
-                else if (last <= 32) keepKV<true, 32>(p);
-                else keepKV<true, BK>(p);
-                continue;
-              }
+              // At 16 tiles the five-stage stream shares each bias tile
+              // across four rows and trims the last product to 16 keys.
               // Keep a single query tile for the full-width 22nd
               // product. Paired queries lost time there on 114 SMs.
               if (qt1 == 18 || qt1 == 20 || (qt1 == 22 && last <= 48)) {

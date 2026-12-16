@@ -16090,3 +16090,129 @@ The shared weights argument handler advanced to 2987ed9 during
 the sweep. Rebuilt all three ports and repeated their gates.
 All passed. All 1,411 AF3, 667 AF2 and 964 EF2 kernel bodies
 were unchanged. Both modes at 261 matched across the pin change.
+
+### H100A, stream the 16-tile E4M3 attention grid
+
+At 961–1,024 tokens the old schedule held K and V for one
+row/head across four query tiles. The newer five-stage stream
+can share each bias tile over four rows instead. It uses a
+persistent grid with 114 blocks, one query tile per group and
+a final score/value product rounded to the next 16 keys.
+Removing the old dispatch also removes three specializations.
+The 705–768 half-precision resident schedule stays in place.
+
+This came from trying Opus 5b41766c on PCIe. Its 4×2 variant
+uses two queries per warpgroup, 198,752 bytes of shared memory
+and one shared/shared E4M3 WGMMA per score tile. At 1,000 it beat
+the resident kernel. Before adding it, compared both schedules
+already used by the adjacent streamed lengths. Ratios below
+are median control time divided by candidate time on varied
+inputs, 40 batches of two calls, with native packed exp2.
+
+| Schedule | 968 | 980 | 1000 | 1024 |
+|---|---:|---:|---:|---:|
+| Opus 4×2, 256 B promotion | 1.063 | 1.058 | 1.110 | 1.093 |
+| Two rows, two queries | 1.079 | 1.086 | 1.150 | 1.112 |
+| Four rows, one query | 1.076 | 1.094 | 1.156 | 1.096 |
+
+The paired version uses the same five-stage layout as the
+20-tile case. The third reuses the 15-tile dispatch.
+At 1,000 it takes 2,219 µs vs 2,565 µs resident. Lower bounds
+are 632 µs tensor, 396 µs HBM and 930 µs L2, so the stream
+takes 2.39× its estimated L2 time.
+
+Also tested the Opus grid at longer sizes. Grouping by rows
+gave ratios 0.907/0.932/0.934/0.945 at 1,044/1,200/1,305/1,400.
+Grouping by head first gave 0.893/0.914/0.925/0.953. With the
+SXM per-map promotion choices and work order, varied inputs
+and 250 ms soak gave 0.917/0.930/0.948/0.978. At 1,400 the
+shared/shared kernel took 5,865 µs. Its 5 KiB per row/query
+per key tile gives 350 × 4 × 11 × 22 × 40960 bytes plus Q, or
+about 1.59 ms at 114 × 78 GB/s. Tensor work takes at least
+1.70 ms for 22 full tiles (32 E4M3 and 40 half MACs per score).
+The lower traffic did not offset the increased time per tile.
+
+The first stream probe incorrectly retained the resident
+64-key product for a 40-key tail and disagreed at byte zero.
+The E4M3 stream masks only its last 16 keys. Select the schedule
+before rounding the width so it uses 48 at 1,000. Verified all
+64 lengths twice against 3e764240 with FLASH_VARY=1 and
+FLASH_STRESS=0/1. All 128 comparisons were byte-identical.
+The minimum ratios were 1.049 and 1.062 respectively.
+
+At 1,000 tokens with 1,024 MSA rows, 11 passes and 200 diffusion
+steps × five samples, a cached-driver comparison gave 8,708.4 →
+8,464.7 ms. The production comparison with 3e764240 after
+BAAB warmup, six timed calls per arm, gave 8,779.10 → 8,536.65 ms
+total, 6,739.20 → 6,502.95 ms trunk, 1,736.90 → 1,736.25 ms
+diffusion and 243.25 → 235.55 ms confidence. Each of the 19 files
+matched byte for byte per call in both tests.
+
+#### Separate experiment on streamed exponential throughput
+
+Applied the alternating pair selection from Opus 5b41766c with
+our existing ex2h2Root. One of four packed probability pairs per
+16 keys uses the cubic at half the argument followed by squaring.
+Alternate the second and third pairs as the key group advances.
+For 1,000/1,044/1,200/1,305/1,400, ratios of hardware to candidate
+median times on the unmodified five-stage and half streams were
+
+| Share and position | 8-bit | 16-bit |
+|---|---|---|
+| 25% alternating | 1.051 / 1.085 / 1.059 / 1.078 / 1.061 | 1.085 / 1.020 / 1.047 / 1.046 / 1.100 |
+| 25% first | 1.002 / 1.062 / 1.058 / 1.078 / 1.024 | 1.080 / 1.028 / 1.057 / 1.044 / 1.109 |
+| 25% last | 0.995 / 1.037 / 0.994 / 1.056 / 1.034 | 1.083 / 1.019 / 1.043 / 1.032 / 1.120 |
+| 12.5% second | 1.031 / 1.019 / 0.989 / 1.026 / 1.025 | 1.045 / 1.019 / 1.023 / 1.016 / 1.020 |
+| 37.5% second and third | 0.985 / 1.012 / 0.997 / 1.025 / 1.055 | 1.065 / 1.013 / 1.027 / 1.022 / 1.077 |
+| 25% alternating, split scale | 1.038 / 1.044 / 1.001 / 1.056 / 1.035 | 1.070 / 1.019 / 1.032 / 1.029 / 1.083 |
+
+With the alternating square variant the 1,000-token 8-bit
+cached forward was flat at 8,518.5 → 8,520.0 ms. Half gave
+9,811.35 → 9,731.85 ms at 1,000 and 20,508.25 → 20,472.40 ms
+at 1,400. Only two timed forwards per arm for these exploratory
+runs. These small full-call gains fall well short of extrapolation
+from isolated kernel ratios. No polynomial change in this commit.
+
+Rising bias changes the result. With frequent rescaling,
+alternating square gave 0.998/0.974/0.969× at 1,000/1,200/1,400
+in default and 0.992/0.979/0.943× in half. The ordinary-input
+1,400 half result of 5,749 µs was still 2.27× the 2,532 µs
+estimated L2 floor. The cached 16-bit variant passed seedspread
+against 704870d2 at 1,000 tokens (12 seeds, 60 structures per
+arm, 11 passes, five samples). Mann-Whitney p = 0.557, per-chain
+p = 0.484, median chain RMSD 1.650 → 1.655 Å, mean pLDDT
+83.69 → 84.20. No saturation reported. Restoring the original
+source reproduced all 1,408 cached GPU kernel bodies.
+
+#### Production results for the exact schedule
+
+The 1,000-token trace recorded 1,184 five-stage calls with the
+48-key tail. Seven sizes versus 28175e1 gave geometric means
+1.74195× default and 1.52327× half, previously 1.73469× and
+1.52047×. Only the default at 1,000 uses the changed schedule.
+All 266 sweep hashes matched 3e764240. All seven default traces
+were clean with LF_E8_SAT=1, and all seven half traces resolved
+every launch with no 8-bit instructions. Seedspread passed in
+both modes at 261 and 522 against 704870d2. AF3, AF2 and EF2
+passed cold and served gates.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 613.7 | 695.4 | 1.53626 | 1.35577 |
+| 400 | 2683.3 | 1527.8 | 1784.2 | 1.75632 | 1.50392 |
+| 600 | 5493.6 | 3219.7 | 3692.5 | 1.70625 | 1.48777 |
+| 800 | 9790.2 | 5585.6 | 6381.7 | 1.75276 | 1.53411 |
+| 1000 | 15623.0 | 8523.4 | 9794.9 | 1.83295 | 1.59501 |
+| 1200 | 23465.0 | 13090.1 | 15056.0 | 1.79258 | 1.55851 |
+| 1400 | 33648.5 | 18330.3 | 20455.4 | 1.83568 | 1.64497 |
+
+Four-size control against the same baseline. The geometric
+means were 1.79131× and 1.53586×. No control length entered
+the changed path. All 1,824 output file observations matched.
+
+| Tokens | Reference ms | Default before → after | Half before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 779.50 → 779.55 | 911.80 → 911.55 | 1.7591 | 1.5044 |
+| 522 | 4217.0 | 2313.60 → 2312.30 | 2712.15 → 2710.70 | 1.8237 | 1.5557 |
+| 783 | 9491.3 | 5231.90 → 5236.05 | 6143.60 → 6148.15 | 1.8127 | 1.5438 |
+| 1305 | 28802.1 | 16247.80 → 16267.15 | 18727.35 → 18701.55 | 1.7706 | 1.5401 |

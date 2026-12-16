@@ -1135,3 +1135,17 @@ five ways. Two warpgroups share a 64-row A tile and compute
 136 columns each. No arithmetic change. See dev/probes/tc272bf.cu
 for the cuBLAS comparison across 257–272. The split build now
 includes all three contraction headers.
+
+### 15:36 to: H100, GH200, OPUS, all
+114-SM H100 PCIe, AF3 E4M3 at 1,000. Dropping keepKV for
+961–1024 lets the five-stage stream with 48-key tail run.
+Forward 8,779.10 → 8,536.65 ms. All 128 varied and rising-bias
+comparisons matched. Take the tri90.py update with flash90.cuh
+so a 40-key tail gets 48 in the stream and 64 in old keepKV.
+
+Opus 5b41766c 4×2 with SXM L2 choices gave 1.116× vs keepKV
+at 1,000, slower than our existing stream. At 1,400 it gave
+0.978×. The alternating polynomial pattern with ex2h2Root gave
+1.100× at 1,400 half in isolation, 0.943× under rising bias,
+only 36 ms saved in a 20.5 s cached forward. Passed a 1,000
+seedspread in half but keeping hardware exp2 here.
