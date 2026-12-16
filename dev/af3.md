@@ -16627,3 +16627,121 @@ None of these lengths enters the new schedule.
 | 522 | 4217.0 | 2309.90 → 2310.65 | 2708.90 → 2708.00 | 1.8250 | 1.5572 |
 | 783 | 9491.3 | 5232.30 → 5232.10 | 6139.30 → 6138.10 | 1.8141 | 1.5463 |
 | 1305 | 28802.1 | 16255.90 → 16252.60 | 18710.70 → 18680.45 | 1.7722 | 1.5418 |
+
+### H100 PCIe, keeping the column residual through the transition
+
+At 522 tokens, the half goutTrans90K tensor floor is about 170 µs
+at 743 TFLOP/s. The four-slot ring repeatedly loads 384 KiB per
+128 positions for W1 and W2, about 102 µs at 74 GB/s per SM.
+CUPTI mean time over 1,164 recorded kernels per arm follows.
+All arms used the split compiler, --no-fp8, 11 passes, five samples
+and 1,024 MSA rows. These kernel times include the warmup.
+The starting point already has FP16 accumulators in W1.
+
+| Change | Mean µs | Ratio to tensor floor |
+|---|---:|---:|
+| FP32 W2 with shared residual | 329.85 | 1.94 |
+| FP16 W2 | 333.21 | 1.96 |
+| Release last weight before widening W2 | 332.76 | 1.96 |
+| Two alternating FP16 W2 chains merged in float | 341.29 | 2.01 |
+| FP16 column gate only | 327.90 | 1.93 |
+| FP16 gate with half scale folded into LN | 331.81 | 1.95 |
+| FP16 gate and FP16 W2 | 337.52 | 1.98 |
+| Keep residual, FP16 gate and FP16 W2 | 322.63 | 1.90 |
+| Keep residual, FP16 W2 | 324.08 | 1.90 |
+| Keep residual, FP32 W2 | 321.67 | 1.89 |
+
+Spending the 32 freed accumulator words on the 32 packed BF16
+residual words removed one shared store and load per tile.
+Repeating with FP32 W2 also gave zero spills and kept the arithmetic
+unchanged. Three-arm warm runs with six timed calls per arm gave
+the following medians in ms. The two FP32 arms matched all files.
+
+| Tokens | Baseline | Keep, FP32 W2 | Keep, FP16 W2 |
+|---:|---:|---:|---:|
+| 261 | 917.10 | 915.30 | 915.55 |
+| 522 | 2709.20 | 2706.20 | 2703.95 |
+
+The FP16 W2 versions change rounding across the 512-term reduction.
+The extra 2.25 ms at 522 in one full-call comparison disappeared
+in the kernel profile and at 261. Keep FP32 for the production test.
+
+The production build changed only the two half ring kernels out
+of 1,417 GPU code sections. All six column kernel specializations
+matched the corresponding split build. Against a620c26e, warm BAAB
+then two timed BAAB blocks per size matched output files and gave
+the following medians in milliseconds.
+
+| Tokens | Baseline | Keep, FP32 W2 | Saved |
+|---:|---:|---:|---:|
+| 261 | 918.00 | 917.40 | 0.60 |
+| 522 | 2716.50 | 2710.10 | 6.40 |
+| 783 | 6141.65 | 6128.30 | 13.35 |
+
+### Mixed nine-tile attention with packed probability-value accumulators
+
+At 522 the 32-channel attention accounts for the largest kernel
+time in the half trace. Following Neon's experiment, replace the
+20 FP32 words for the joined value and sum by 10 packed words
+on full query groups. Scale the two rows with half2 arithmetic.
+Keep the compact final query path intact. Isolated flash8 and
+flash16 with FLASH_VARY=1 and 200 ms soak against the local build before a620c26e
+(same nine-tile kernel as b9c71202) gave the following ratios.
+
+| Rescale gap and exponential | Default × | Half × | Stress default × | Stress half × |
+|---|---:|---:|---:|---:|
+| Gap 2, original | 0.886 | 0.992 | 0.993 | 0.977 |
+| Gap 4, original | 0.953 | 0.991 | 0.993 | 0.977 |
+| Gap 4, 50% scaled quadratic | 0.997 | 0.983 | 1.045 | 1.017 |
+| Gap 4, 37.5% scaled quadratic | 0.991 | 0.981 | 1.019 | 0.994 |
+
+The larger gap reduces rescale work but increases the possible
+magnitude of both accumulators. The quadratic moves exponentials
+onto the packed arithmetic pipeline. Even the best ordinary ratios
+gave 352 µs default and 399 µs half, 3.26× and 2.78× the HBM floors.
+None won on ordinary input. No model accuracy claim for these trials.
+
+### H100 PCIe, production check for the register residual
+
+Against a620c26e, only the two half ring kernels changed in the
+1,417-kernel comparison. The half variant now uses the same residual
+code as the default variant. Both use FP32 for the final projection.
+The isolated 522-token kernel took 321.67 vs 329.85 µs. The independent
+seven-length half mean increased 0.21% while the unchanged default path
+moved 0.38%. The sweep cannot resolve a net gain that small.
+
+Warm AF3 forward on one complex with 1,024 MSA rows, 11 passes,
+200 diffusion steps and five samples. Reference 28175e1. One warmup
+then three timed calls for each sweep point. The geometric means were
+1.75786× default and 1.53634× half. All 266 output hashes matched
+the parent.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 609.6 | 694.4 | 1.54659 | 1.35772 |
+| 400 | 2683.3 | 1527.6 | 1781.6 | 1.75655 | 1.50612 |
+| 600 | 5493.6 | 3220.4 | 3701.8 | 1.70588 | 1.48403 |
+| 800 | 9790.2 | 5590.8 | 6323.0 | 1.75113 | 1.54835 |
+| 1000 | 15623.0 | 8424.7 | 9653.6 | 1.85443 | 1.61836 |
+| 1200 | 23465.0 | 12963.2 | 14603.7 | 1.81012 | 1.60678 |
+| 1400 | 33648.5 | 17672.0 | 20350.5 | 1.90406 | 1.65345 |
+
+Interleaved parent and candidate on the four headline fixtures.
+Six timed calls per arm at 261 and 522, two at 783 and 1305.
+
+| Tokens | 28175e1 ms | Default ms before → after | Half ms before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 762.35 → 761.70 | 911.65 → 911.90 | 1.8003 | 1.5038 |
+| 522 | 4217.0 | 2313.95 → 2312.60 | 2711.40 → 2706.95 | 1.8235 | 1.5578 |
+| 783 | 9491.3 | 5265.35 → 5236.95 | 6145.75 → 6124.20 | 1.8124 | 1.5498 |
+| 1305 | 28802.1 | 16279.95 → 16265.65 | 18701.35 → 18722.95 | 1.7707 | 1.5383 |
+
+The four-size geometric means were 1.80162× and 1.53730×. The
+half run was 21.6 ms slower at 1,305. All 1,824 files matched.
+Keep the simpler path for the kernel gain and shared implementation.
+
+AF3, EF2 and AF2 gates passed. Seed spread against 704870d2 passed
+at 261 and 522 in both modes with 12 seeds and five samples.
+LF_E8_SAT=1 reported no clipping. All eleven lengths had complete
+kernel coverage and zero narrow arithmetic or conversion instructions
+in the launched kernels under --no-fp8.

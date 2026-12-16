@@ -419,7 +419,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
 
-    // ---- Fused residual into sP + quad-lane LN2 straight into af[8][4] registers (zero sX writes, zero barSync!)
+    // Keep the BF16 residual in y0/y1 through the transition for both precisions.
     uint32_t af8[4][4] = {};
     {
       float s0 = 0.f, s1 = 0.f, q0 = 0.f, q1 = 0.f;
@@ -432,7 +432,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         q0 = fmaf(bflo(v0), bflo(v0), q0); q0 = fmaf(bfhi(v0), bfhi(v0), q0);
         q1 = fmaf(bflo(v1), bflo(v1), q1); q1 = fmaf(bfhi(v1), bfhi(v1), q1);
       }
-      if constexpr (!E8) stTile128(su(sPw), y0, y1, wiw, lane);
+
       s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
       s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
       const float m0 = s0 * (1.f / gout90::C), m1 = s1 * (1.f / gout90::C);
@@ -667,22 +667,13 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     }
     __syncwarp();
     if (lane == 0) barArrive(wEmpty + (w - 1) % L::NSLOT);
-    if constexpr (E8) {
+    {
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         y0[nb] = packB(bflo(y0[nb]) + acc[4 * nb],     bfhi(y0[nb]) + acc[4 * nb + 1]);
         y1[nb] = packB(bflo(y1[nb]) + acc[4 * nb + 2], bfhi(y1[nb]) + acc[4 * nb + 3]);
       }
       stTile128(su(sPw), y0, y1, wiw, lane);
-    } else {
-      uint32_t res0[16], res1[16];
-      ldTile128(res0, res1, su(sPw), wiw, lane);
-#pragma unroll
-      for (int nb = 0; nb < 16; ++nb) {
-        res0[nb] = packB(bflo(res0[nb]) + acc[4 * nb],     bfhi(res0[nb]) + acc[4 * nb + 1]);
-        res1[nb] = packB(bflo(res1[nb]) + acc[4 * nb + 2], bfhi(res1[nb]) + acc[4 * nb + 3]);
-      }
-      stTile128(su(sPw), res0, res1, wiw, lane);
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + cw);
