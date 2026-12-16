@@ -463,6 +463,33 @@ Use `flash16` for four 32-wide heads with the gate in the output
 projection. The probe selects the 114-SM H100 schedule. Even query
 tile counts up to 512 tokens share keys and values between two query
 tiles. Other lengths through 640 keep one query tile's bias resident.
+
+### Comparing half precision across the softmax change
+
+After `9b16f6cd` the paired half stream uses a scaled quadratic for
+six of the sixteen packed exponentials in a full key tile. On the
+114-SM four-head schedule this affects 12, 14, 16, 18, 20 and 22
+tiles, from 705 through 1,400 tokens with odd tile counts excluded.
+For a comparison against hardware exponentials, leave off `--check`
+on these lengths. The 1,200-token control uses 19 tiles. When
+reproducing historical byte comparisons below, point `--root` at a
+checkout of `9b16f6cd` for the candidate. Keep `--check` for changes
+that preserve the arithmetic.
+
+```bash
+nvcc -arch=sm_90a -std=c++17 --use_fast_math dev/probes/exp2_pair.cu -o /tmp/exp2_pair
+flock /tmp/cf-lock /tmp/exp2_pair
+FLASH_VARY=1 FLASH_QBIAS=1 TRI90_SOAK_MS=150 flock /tmp/cf-lock python3 dev/probes/tri90.py flash16 --against 9b16f6cd --short-batches --lengths 750 880 1000 1100 1200 1240 1400
+```
+
+The numerical probe covers 50,178 half encodings through +8, including
+both zeros and masked negative infinity. It checks both packed lanes
+and bounds error against the hardware instruction and a double
+reference rounded to half. Verify model accuracy separately at a
+length that actually dispatches the paired stream.
+
+### Streamed bias and resident K/V
+
 Longer inputs stream the bias. For revisions with `streamRows16`, the
 long path uses four stages and rounds the last key count up to a
 multiple of 16. The displayed floors use the candidate geometry.

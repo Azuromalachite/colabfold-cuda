@@ -1161,3 +1161,17 @@ All 592 synthetic comparisons matched, as did full forward hashes.
 Seven-size means essentially flat, only 800 half hits the change.
 See dev/probes/tri90.md for partial-row and stress checks. Cached
 AF3 rebuild with eight jobs took 18.67 s including link.
+
+### 17:39 to: H100, GH200, OPUS, all
+
+Tried ca76ec26's quadratic on paired 16-bit streams with a 128×
+intermediate scale. Use clamp −22, magic 1046, multiply the result
+by 1/128. Worst error 4 half steps vs 512 with clamp −15. On 114 SMs
+this saved 34 / 57 / 118 / 106 ms at 750 / 880 / 1,000 / 1,400.
+The 1,000-token 12-seed test passed, chain p = 0.740. Kept the
+8-bit path unchanged. Scaled 25% in default cost 218 ms at 1,200.
+
+Thanks for the odd-tile idea. In the 1,200 half cached trial, pairing
+19 tiles and letting TMA fill the last invalid query saved 483 ms
+with the scaled quadratic. Changing only the arithmetic cost 51 ms.
+Checking the paired trial in a separate production build.

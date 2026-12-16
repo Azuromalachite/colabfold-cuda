@@ -76,6 +76,20 @@ FL90_DEVI uint32_t ex2h2Fma(uint32_t x) {
   const uint32_t r1 = asU32(p) + e1 - 0x3C003C00u;
   return asU32(__hmul2(asH2(r1), asH2(e2)));
 }
+// Quadratic coefficients from Opus ca76ec26. Shift by seven extra
+// exponent bits so the last multiply rounds small probabilities to half.
+// With x <= 8 the intermediate is at most 2^15. At -22 (also masked
+// keys) the reconstructed bits are zero. Worst error is four half ULPs.
+FL90_DEVI uint32_t ex2h2Quadratic(uint32_t x) {
+  const __half2 hx = __hmax2(asH2(x), __float2half2_rn(-22.0f));
+  const __half2 magic = __float2half2_rn(1046.0f);
+  const __half2 z = __hadd2(hx, magic);
+  const __half2 n = __hsub2(z, magic);
+  const __half2 f = __hsub2(hx, n);
+  __half2 p = __hfma2(f, __float2half2_rn(0.2410888671875f), __float2half2_rn(0.70361328125f));
+  p = __hfma2(f, p, __float2half2_rn(1.0f));
+  return asU32(__hmul2(asH2(asU32(p) + (asU32(z) << 10) - 0x3D903C00u), __float2half2_rn(0x1p-7f)));
+}
 // Square exp2(x/2) so the intermediate scale is always normal.
 // For -26 <= x <= 8 the rounded half argument is in [-13,4].
 // Adding 1039 encodes the biased exponent directly, without a second scale.
@@ -1051,8 +1065,9 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
             mmaOL64(l, o, prob, vd);
           }
         } else if constexpr ((ten || (MIXED && BT == 18 && TAIL_K == 16) || long13 || L::STREAM_HALF || L::STREAM_E8) && !shortQuery && (join32 || join16 || L::STREAM_E8) && !GATED) {
-          // Issue P[V|1] every 16 keys. Only the 16-key tails on the nine-
-          // and thirteen-tile schedules move one exponential pair off MUFU.
+          // Issue P[V|1] every 16 keys. On paired half streams alternate
+          // the two rows to move six of sixteen packed exponentials per
+          // full tile off MUFU. Both rows use the same mix over 64 keys.
           fenceF(o); fenceF(l);
 #pragma unroll
           for (int kk = 0; kk < N / 16; ++kk) {
@@ -1060,7 +1075,10 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
               const uint32_t arg = asU32(__hsub2(asH2(S[4 * kk + j]), (j & 1) ? hn1 : hn0));
-              if constexpr (ten || (long13 && TAIL_K > 16) || L::STREAM_HALF || L::STREAM_E8) prob[j] = ex2h2(arg);
+              if constexpr (FIXQ) {
+                const bool quadratic = (kk & 1) ? (j == 1 || j == 2) : (j == ((kk & 2) ? 2 : 1));
+                prob[j] = quadratic ? ex2h2Quadratic(arg) : ex2h2(arg);
+              } else if constexpr (ten || (long13 && TAIL_K > 16) || L::STREAM_HALF || L::STREAM_E8) prob[j] = ex2h2(arg);
               else if constexpr (long13) prob[j] = (j == 3) ? ex2h2Root(arg) : ex2h2(arg);
               else prob[j] = (j == 3) ? ex2h2Fma(arg) : ex2h2(arg);
             }

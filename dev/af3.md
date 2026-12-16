@@ -16322,3 +16322,107 @@ Timings above used cpp 2987ed9. Rebuilt with 2f9126d before push.
 All 1,405 AF3 GPU code sections matched. Compared both builds on
 the five affected cases above. All 760 file observations matched.
 Repeated the cold and served gates for all three ports successfully.
+
+### H100 PCIe, scaled quadratic for paired half streams
+
+Compared with 9b16f6cd. The 1,400-token paired half kernel took
+6,328.65 µs against floors of 2,151.0 µs tensor, 1,033.0 µs HBM and
+2,532.2 µs L2. It had a bigger gap to its limiting floor than the
+five-stage 8-bit stream. Move part of the exponential work from MUFU
+to half2 FMAs using Opus ca76ec26's minimax coefficients and lane
+pattern. Compute all scores, probabilities and products. In each
+full 64-key tile three of each row's eight packed exponentials use
+the quadratic. Partial tiles take the corresponding prefix.
+
+The unscaled approximation zeros exp2(-15), 512 half steps from
+the correctly rounded result. Shift the exponent by seven, use
+1046 to encode the rounded integer, clamp at −22, reconstruct
+128 times the probability and multiply by 1/128. The speculative
+maximum bounds the argument by +8, so the intermediate fits in
+half. Masked keys stay zero. A larger shift of ten would overflow
+on valid positive arguments and was excluded from forward tests.
+The scaled variant's worst error was four steps against hardware
+and double rounded to half, with zero lane errors across 50,178
+encodings. Squaring a quadratic at half the argument gave seven.
+See dev/probes/exp2_pair.cu for the exhaustive test.
+
+Static disassembly of the isolated 1,400 half specialization gave
+746 → 482 MUFU.EX2 instructions, adding 264 HFMA2 and 132 HMUL2.
+The scaled version grew from 5,320 to 6,136 instructions including
+padding. The final paired version took 5,595.24 µs, 2.21× the L2
+floor. At 750 / 880 / 1,000 / 1,100 / 1,240 / 1,400 the isolated
+speedups were 1.084 / 1.099 / 1.107 / 1.124 / 1.120 / 1.131×.
+1,200 is an unchanged 19-tile control at 1.000×.
+
+Exploration with varying input and query bias, 250 ms soak,
+40 interleaved pairs of two launches. The early variants also
+changed the single-query schedule at 1,200.
+
+| Half exponentials | 1,000 | 1,200 | 1,400 |
+|---|---:|---:|---:|
+| Unscaled 37.5% | 1.130 | 1.067 | 1.159 |
+| Unscaled 25% | 1.115 | 1.095 | 1.119 |
+| Unscaled 50% | 1.112 | 1.061 | 1.131 |
+| Squared 37.5% | 1.103 | 1.047 | 1.126 |
+| Scaled 25% | 1.104 | 1.065 | 1.119 |
+| Scaled 37.5% | 1.106 | 1.047 | 1.147 |
+
+With rising maxima the scaled 37.5% ratios fell to 1.005 / 0.979 /
+0.960×. Real forwards also gained less than the ordinary probes.
+The unscaled half trial saved 185 / 211 ms at 1,000 / 1,400
+versus 131 / 119 ms scaled on the cached build. Both passed
+seed spread at 1,000. Prefer the smaller worst-case numerical
+error. Leave E4M3 alone. The cached 1,000 default trial saved
+only 6.55 ms with the unscaled version. At 1,200, scaled 25%
+cost 217.7 ms in default. Each cached timing used two calls per
+arm after warming up. Rebuilding the driver after the cpp update
+took 287 s, subsequent kernel changes about 18 s including link.
+
+The production build changed 24 paired flash bodies plus a
+same-size directK<768,true> recompilation. The four-size control
+uses none of the new flash paths. At 1,000 in half, seed spread
+against 704870d2 passed on the production binary. Twelve seeds,
+60 structures per arm, seed 42 anchor, overall p = 0.557 and
+chain p = 0.740. Median per-chain RMSD was 1.650 → 1.621 Å.
+Mean pLDDT was 83.69 → 84.15. No clipping reports.
+
+Production warm medians, after a BAAB warmup and two more BAAB
+cycles on the same board. Each arm reproduced all 19 files
+across calls. AF3 used 11 passes, five samples, 200 steps and
+1,024 MSA rows. These ratios compare to the preceding commit.
+
+| Tokens | Half before ms | Half after ms | Saved ms |
+|---:|---:|---:|---:|
+| 750 | 5720.85 | 5686.90 | 33.95 |
+| 880 | 7412.95 | 7355.70 | 57.25 |
+| 1000 | 9797.60 | 9679.55 | 118.05 |
+| 1400 | 20466.80 | 20361.00 | 105.80 |
+
+Seven-size sweep against 28175e1. Geometric means 1.74266× and
+1.52689×, previously 1.74000× and 1.52160×. Only the 1,000
+and 1,400 half outputs changed. Every half trace had zero
+launches with narrow instructions and default had no clipping
+reports. Both modes passed seed spread at 261 and 522 with
+LF_E8_SAT=1. Cold and served AF3, EF2 and AF2 gates passed.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 612.9 | 702.9 | 1.53826 | 1.34130 |
+| 400 | 2683.3 | 1530.0 | 1786.6 | 1.75379 | 1.50190 |
+| 600 | 5493.6 | 3216.2 | 3695.4 | 1.70810 | 1.48660 |
+| 800 | 9790.2 | 5585.6 | 6313.4 | 1.75276 | 1.55070 |
+| 1000 | 15623.0 | 8511.2 | 9653.7 | 1.83558 | 1.61834 |
+| 1200 | 23465.0 | 13096.9 | 15078.7 | 1.79165 | 1.55617 |
+| 1400 | 33648.5 | 18312.4 | 20338.7 | 1.83747 | 1.65441 |
+
+Four-size control against 28175e1. All 1,824 output observations
+matched 9b16f6cd. Geometric means 1.79769× and 1.53403×.
+The 261-token default measurement was faster for both arms
+than in the previous sweep. The paired difference was 0.15 ms.
+
+| Tokens | Reference ms | Default before → after | Half before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 769.95 → 769.80 | 915.65 → 916.15 | 1.7814 | 1.4968 |
+| 522 | 4217.0 | 2313.55 → 2313.00 | 2712.95 → 2710.45 | 1.8232 | 1.5558 |
+| 783 | 9491.3 | 5228.25 → 5233.45 | 6142.05 → 6136.55 | 1.8136 | 1.5467 |
+| 1305 | 28802.1 | 16239.05 → 16243.75 | 18756.95 → 18733.30 | 1.7731 | 1.5375 |
