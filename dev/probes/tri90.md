@@ -149,6 +149,18 @@ python3 dev/probes/tri90.py flash8 --against 448f9cbb --lengths 769 783 784 --ch
 python3 dev/probes/tri90.py flash16 --against 448f9cbb --lengths 769 783 784 --check --check-repeats 1024 --short-batches
 ```
 
+At 785–832 tokens, `flash8-full` checks each revision for the
+dedicated final slot. These queries use the full-size K/V transfer
+with 32, 48 or 64 keys in the last product. To exercise the minimum
+row count for this dispatch, repeat with `--grid-rows 96`.
+
+```sh
+export FLASH_VARY=1 FLASH_QBIAS=1
+for stress in 0 1; do
+  FLASH_STRESS=$stress flock /tmp/cf-lock python3 dev/probes/tri90.py flash8-full --against 7c8ad146 --lengths 785 800 801 816 817 832 --check --check-repeats 1024
+done
+```
+
 `--check-repeats N` compares each output against the first reference
 snapshot before timing. A single check uses the CPU. With N > 1
 the first candidate still gets a CPU comparison, then a separately

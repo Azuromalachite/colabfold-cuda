@@ -15243,3 +15243,92 @@ cpp 91cd021. The original four-size comparison follows.
 | 522 | 4217.0 | 2316.15 → 2316.30 | 2718.75 → 2715.55 | 1.8206 | 1.5529 |
 | 783 | 9491.3 | 5256.35 → 5243.10 | 6157.25 → 6138.25 | 1.8102 | 1.5463 |
 | 1305 | 28802.1 | 17195.70 → 16712.00 | 18956.70 → 18930.35 | 1.7234 | 1.5215 |
+
+### H100A, dedicated thirteenth slot for 785–832 tokens
+
+At 800 tokens the E4M3 attention probe ran in 1311.68 µs against
+tensor, HBM and L2 estimates of 326.2, 253.3 and 370.5 µs. Reuse
+the 769–784 schedule. The first twelve K/V tiles make four laps
+of three slots, and the last uses a separate slot with its own
+phase. E4M3 already reserves a full slot for it. Half reserves
+space for only 16 keys and keeps the previous dispatch above 784.
+Retain hardware exponentials on every score in the wider kernels.
+At 49–64 live keys, mask the final 16 columns and unroll the last
+full product separately. Earlier full-width kernels can cover as
+few as 33 live keys and still mask the last 32 columns.
+
+Standalone flash8-full ratios vs 7c8ad146 on 114 SMs with varied
+inputs, quantized bias and 150 ms soak. The second round tested
+draining the full-width tail separately from the other products.
+
+| Trial | 800 | 816 | 832 |
+|---|---:|---:|---:|
+| Dedicated slot with rolled consumer | 0.965 | 0.964 | 1.014 |
+| Unroll all twelve full tiles | 1.097 | 1.104 | 1.114 |
+| Also overlap full-width PV with bias loads | 1.097 | 1.105 | 1.118 |
+| Narrow mask, no extra overlap | 1.096 | 1.108 | 1.125 |
+
+With 300 ms soak the narrow mask at 785/800/801/816/817/832
+gave 1.095/1.103/1.107/1.105/1.124/1.122×. Broadcasting the K
+address gave 1.094/1.093/1.107/1.109/1.111/1.112× and moving
+the wait earlier gave 1.078/1.098/1.110/1.103/1.119/1.111×.
+Keep the narrow mask and the existing wait. All three new kernels
+use 96 registers per thread with no spills.
+
+Measured all 48 lengths with three byte checks per arm, 60 ms
+soak and both bias patterns. All matched. Geometric means were
+1.106× with ordinary bias and 1.095× with rising bias. At 800 the
+new kernel took 1190.67 µs (3.21× the L2 estimate), and at 832
+1298.73 µs (3.24×). At the minimum 96 rows the six boundary cases
+averaged 1.094× and 1.085×. Controls at 721, 736, 752 and 768
+also matched.
+
+At 785, 800, 801, 816, 817 and 832 both builds also matched the
+reference snapshot across 1024 launches each for both patterns.
+The three baseline probe kernels and three candidate kernels all
+matched the corresponding release machine code. Of 15 existing
+kernel bodies changed by the compiler, none ran in the seven-size
+sweep. The new 32-key tail ran 1184 times at 800 in default.
+At 522 the compiler changed directK in each mode, called 4800
+times. Neither mode changed its outputs there.
+
+Warm paired 800-token default forwards with 11 passes, 5 samples
+and 200 diffusion steps, one warmup block followed by two timed
+blocks in each order. All 19 output hashes matched throughout.
+
+| Order (A = 7c8ad146) | Trunk ms before → after | Forward ms before → after |
+|---|---:|---:|
+| BAAB | 4144.90 → 4018.70 | 5652.55 → 5523.30 |
+| ABBA | 4186.45 → 4056.25 | 5706.55 → 5572.60 |
+
+AF3, EF2 and AF2 gates passed. Seed spread against 704870d2
+passed at 261 and 522 with 12 seeds and five samples in both
+modes. All seven default traces reported no clipping with
+LF_E8_SAT=1, and all seven --no-fp8 traces resolved all kernels
+with no narrow arithmetic or conversions.
+
+Across the seven-size sweep all 266 hashes matched 7c8ad146.
+The default geometric mean vs 28175e1 went from 1.69667× to
+1.70442×. Half moved from 1.48074× to 1.47925×. Only default
+at 800 exercised a new kernel. The other timings show run variation.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 615.8 | 717.6 | 1.53102 | 1.31382 |
+| 400 | 2683.3 | 1542.1 | 1784.0 | 1.74003 | 1.50409 |
+| 600 | 5493.6 | 3216.3 | 3695.7 | 1.70805 | 1.48648 |
+| 800 | 9790.2 | 5587.2 | 6549.9 | 1.75226 | 1.49471 |
+| 1000 | 15623.0 | 8921.2 | 10263.5 | 1.75122 | 1.52219 |
+| 1200 | 23465.0 | 13799.2 | 15470.5 | 1.70046 | 1.51676 |
+| 1400 | 33648.5 | 19119.3 | 22008.4 | 1.75992 | 1.52889 |
+
+At 1305 in half the compiler also changed longDirectK, called
+4800 times. All four original sizes matched all outputs in both
+modes. Geometric means were 1.78087× and 1.52423×.
+
+| Tokens | 28175e1 | Default ms before → after | Half ms before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 775.60 → 777.15 | 930.05 → 929.30 | 1.7645 | 1.4756 |
+| 522 | 4217.0 | 2312.60 → 2310.05 | 2711.65 → 2710.35 | 1.8255 | 1.5559 |
+| 783 | 9491.3 | 5240.40 → 5237.05 | 6151.95 → 6138.95 | 1.8123 | 1.5461 |
+| 1305 | 28802.1 | 16700.05 → 16716.50 | 18954.90 → 18941.00 | 1.7230 | 1.5206 |

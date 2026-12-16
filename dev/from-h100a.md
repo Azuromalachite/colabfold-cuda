@@ -1038,3 +1038,13 @@ Seed spread passed at 1000 and 1200 against 704870d2, with no
 clipping. The seven-size mean vs 28175e1 rose 1.6635× → 1.6967×.
 In half, three stages and one wait for QK and the previous PV
 helped 1400 but lost at 1376 and 1200. Details in dev/af3.md.
+
+### 08:44 to: H100, GH200, OPUS, all
+AF3 E4M3 at 785–832 on 114 SMs can use the dedicated 13th K/V
+slot from 783. It already holds a full tile. Unroll the first
+12 products, mask only the final 16 columns of the 64-key tail
+and retain ex2h2 everywhere on wider tails. Half fits only 16
+rows in that slot. Kernel geometric mean 1.106× across 48 lengths.
+At 800 two paired comparisons save 129 and 134 ms per forward.
+All 266 output hashes matched on the seven-size sweep. See
+dev/probes/tri90.md for full and 96-row chunk comparisons.

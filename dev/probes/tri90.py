@@ -203,10 +203,11 @@ def sources(root, target, short_grid=False, shape=None):
             kernel = f'flash90K<4,3,half,1,32,{flag},false,{flag},true,true,false,true,{cap},false,{flag},{last},{half_q}>'
         if grid_tiles in (12, 13) and 'balancedQueries(' in hopper:
             query_count = '-Layout::TQ'
-            cap = 13 if 'bool THIRTEEN' in hopper and grid_tiles == 13 and last == 16 else 14
+            dedicated = 'bool THIRTEEN' in hopper and (last == 16 or 'longBias<true, BK, 13>' in hopper)
+            cap = 13 if grid_tiles == 13 and dedicated else 14
             layout = f'4,3,32,true,false,true,true,false,{cap},false,false,true'
             if cap == 13:
-                layout += ',false,16'
+                layout += f',false,{last}'
             kernel = f'flash90K<4,3,half,1,32,true,false,true,true,true,false,{str(last < 64).lower()},{cap},false,true,{last},false,false,true>'
         supports_grid = grid_tiles != 11 or 'mixedQueries<true, 11>' in hopper
         if (paired_grid and supports_grid and 'mixedQueries(' in hopper and

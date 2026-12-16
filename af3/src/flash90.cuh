@@ -294,7 +294,7 @@ struct RBLay {
   static_assert(!COMPACT || (NO_GATE != K8 && NST == 4 && 2 * (NST * KV_ROW + TAIL_ROW + PLANE) <= COMPACT_BYTES));
   // Thirteen tiles use four laps of a three-stage ring, then
   // a separate final slot. Half fits by storing just 16 K/V rows.
-  static constexpr bool THIRTEEN = LONG_BIAS && BT == 13 && LAST == 16;
+  static constexpr bool THIRTEEN = LONG_BIAS && BT == 13 && (LAST == 16 || K8);
   static_assert(!THIRTEEN || NST == 3);
   static constexpr int EXTRA = THIRTEEN ? (K8 ? STG : STG / 4) : 0;
   static constexpr int SLOTS = NST + FIXED + THIRTEEN;
@@ -331,7 +331,7 @@ static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, bool JOIN_LONG = false, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false>
-__global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP_KV && D == 32 && NST >= 5) || (NO_GATE && !RB && !KEEP_KV) || (LONG_BIAS && BT == 13 && TAIL_K == 16) || (MIXED && NST == 4) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP_KV && D == 32 && NST >= 5) || (NO_GATE && !RB && !KEEP_KV) || (LONG_BIAS && BT == 13 && (TAIL_K == 16 || K8)) || (MIXED && NST == 4) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, TAIL_K>;
@@ -694,7 +694,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
       const int r = tid / 16;
       // At 833-896 tokens the full-width variant also covers 33-48
       // live keys. Other dispatches round up to a multiple of 16.
-      constexpr int span = LONG_BIAS && K8 && TAIL_K == BK ? 32 : 16;
+      constexpr int span = !long13 && LONG_BIAS && K8 && TAIL_K == BK ? 32 : 16;
 #pragma unroll
       for (int j = 0; j < span; j += 16) {
         const int c = TAIL_K - span + j + (tid & 15);
@@ -1032,8 +1032,8 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
             mmaOL64(l, o, prob, vd);
           }
         } else if constexpr ((ten || (MIXED && BT == 18 && TAIL_K == 16) || long13 || L::STREAM_HALF || L::STREAM_E8) && !shortQuery && (join32 || join16 || L::STREAM_E8) && !GATED) {
-          // Issue P[V|1] every 16 keys. Only the nine- and thirteen-tile
-          // schedules move one packed exponential per group off MUFU.
+          // Issue P[V|1] every 16 keys. Only the 16-key tails on the nine-
+          // and thirteen-tile schedules move one exponential pair off MUFU.
           fenceF(o); fenceF(l);
 #pragma unroll
           for (int kk = 0; kk < N / 16; ++kk) {
@@ -1041,7 +1041,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
               const uint32_t arg = asU32(__hsub2(asH2(S[4 * kk + j]), (j & 1) ? hn1 : hn0));
-              if constexpr (ten || L::STREAM_HALF || L::STREAM_E8) prob[j] = ex2h2(arg);
+              if constexpr (ten || (long13 && TAIL_K > 16) || L::STREAM_HALF || L::STREAM_E8) prob[j] = ex2h2(arg);
               else if constexpr (long13) prob[j] = (j == 3) ? ex2h2Root(arg) : ex2h2(arg);
               else prob[j] = (j == 3) ? ex2h2Fma(arg) : ex2h2(arg);
             }
@@ -1103,7 +1103,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
           else if (lane == 0) barArrive(empty + s);
         }
       };
-      if constexpr (SHORT_K || stream32) {
+      if constexpr (SHORT_K || stream32 || long13) {
         // A 16-key tail uses an exact tile count. Specializing the loop
         // folds the first softmax initialization and the ring offsets.
         // Keep the partial-query loop compact on the nine-tile FP8 path.
@@ -1387,6 +1387,16 @@ inline void tenTileGrid(const Params& p, int sms) {
 template <bool E8>
 inline void balancedQueries(const Params& p, int sms) {
   const int last = (p.n - 1) % BK + 1;
+  // The E4M3 stage holds all 64 K/V rows. The compact half stage
+  // holds only 16, so keep its wider tails on the original ring.
+  if constexpr (E8) {
+    if (p.n > 784 && p.n <= 13 * BK) {
+      if (last <= 32) longBias<true, 32, 13>(p, sms);
+      else if (last <= 48) longBias<true, 48, 13>(p, sms);
+      else longBias<true, BK, 13>(p, sms);
+      return;
+    }
+  }
   if (p.n >= 769 && p.n <= 784) longBias<E8, 16, 13>(p, sms);
   else if (last <= 16) longBias<E8, 16>(p, sms);
   else if (last <= 32) longBias<E8, 32>(p, sms);
