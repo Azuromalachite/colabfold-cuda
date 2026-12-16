@@ -1,37 +1,37 @@
 {
  "1brs-multimer": {
-  "plddt": 38.8,
-  "ptm": "0.1884",
-  "rmsd": 16.338
+  "plddt": 38.12,
+  "ptm": "0.1919",
+  "rmsd": 14.492
  },
  "1brs-multimer-template": {
-  "plddt": 95.42,
-  "ptm": "0.8936",
-  "rmsd": 0.274
+  "plddt": 95.04,
+  "ptm": "0.8933",
+  "rmsd": 0.278
  },
  "5caj-msa": {
-  "plddt": 95.88,
-  "ptm": "0.9141",
-  "rmsd": 1.798
+  "plddt": 96.02,
+  "ptm": "0.9134",
+  "rmsd": 1.816
  },
  "5caj-seq": {
-  "plddt": 31.07,
-  "ptm": "0.2029",
-  "rmsd": 18.389
+  "plddt": 32.26,
+  "ptm": "0.2151",
+  "rmsd": 22.482
  },
  "5caj-template": {
-  "plddt": 97.24,
-  "ptm": "0.9261",
-  "rmsd": 0.219
+  "plddt": 97.46,
+  "ptm": "0.9269",
+  "rmsd": 0.209
  },
  "6mrr": {
-  "plddt": 84.66,
-  "ptm": "0.6107",
-  "rmsd": 1.899
+  "plddt": 85.38,
+  "ptm": "0.6086",
+  "rmsd": 1.886
  },
  "6mrr-x12-monomer": {
-  "plddt": 79.37,
-  "ptm": "0.2399",
-  "rmsd": 0.897
+  "plddt": 81.37,
+  "ptm": "0.2403",
+  "rmsd": 0.933
  }
 }
