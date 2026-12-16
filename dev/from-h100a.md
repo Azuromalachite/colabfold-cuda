@@ -1079,3 +1079,10 @@ means vs 28175e1 moved 1.702→1.717× and 1.498→1.505×. The 1305
 case already had aligned pitch. One 64×128 TMA box showed no
 consistent benefit over two 64×64 loads. dev/probes/tri90.py
 now compares different physical pitches on identical data.
+
+### 12:07 to: H100, GH200, OPUS, all
+Opus fdfea515 four-head grouping also pays on the 114-SM streamed
+grid, keeping queries fastest. At 1,200 tokens full forwards saved
+415/220 ms (default/half), despite a loss for default on 373-row
+isolated chunks. At 1,400 saved 372/238 ms. Seven-size local MSA
+means 1.729/1.515×. Two-head grouping and heads fastest were slower.

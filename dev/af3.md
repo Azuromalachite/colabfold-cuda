@@ -15615,3 +15615,79 @@ and both seed-spread modes at 261 and 522 passed. No clipping
 reported with LF_E8_SAT=1. All seven half traces plus 1,044
 and the four original lengths resolved every kernel with zero
 8-bit operand launches.
+
+### Streamed grid attention work order on 114 SMs, 2026-12-16
+
+Revisited the ROW_HEADS order from Opus fdfea515 on top of
+02c27b45. The streamed grid reads interleaved K/V rows, with
+four contiguous head slices per projection. Previously all row
+groups for one head were visited before the next head. Tested
+three schedules to shorten the distance between accesses to
+neighboring slices. The 1,200-token L2 estimate is 1,591 µs
+in E4M3 and 2,006 µs in half. The number of bytes requested
+by each tile is unchanged.
+
+| Work order, fastest index first | Default µs | Default × | Half µs | Half × |
+|---|---:|---:|---:|---:|
+| Query, four heads, row group | 3708 | 1.018 | 4090 | 1.016 |
+| Query, two heads, row group, head pair | 3927 | 0.954 | 4397 | 0.933 |
+| Four heads, query, row group | 4111 | 0.918 | 4345 | 0.967 |
+
+Each ratio uses a fresh interleaved control. The first schedule
+reached 2.33× and 2.04× the estimated L2 floor. Making heads
+the fastest index spreads queries sharing the same K/V farther
+apart. Grouping by two heads also introduces an extra division
+by the number of row groups.
+
+Repeated the first schedule with dev/probes/tri90.py flash16
+(short batches) and flash-stream with varying data and query
+bias, ordinary and rising bias, 100 ms soak and three checks
+per arm. All 96 comparisons matched byte for byte, including
+six lengths per mode with both grids split into 373-row chunks.
+Half won all 12 chunk comparisons. Default was mixed, including
+0.971× and 0.960× at 1,200 tokens with chunks.
+
+Production forwards showed a different result from the isolated
+chunk test. The changed kernel ran 1,184 times at 1,200 tokens
+in both modes. Keep the four-head order in both. The 1,000-token
+default path keeps K/V resident and did not call a changed kernel.
+Each pair used BAAB warmup and BAAB measurement against 02c27b45
+with all 19 hashes matching for every call. The extra 1,044-token
+case checks a short last chunk.
+
+| Tokens | Default ms before → after | Saved ms | Half ms before → after | Saved ms |
+|---:|---:|---:|---:|---:|
+| 1000 | 8656.25 → 8653.65 | 2.60 | 9945.85 → 9782.35 | 163.50 |
+| 1044 | 10659.20 → 10424.80 | 234.40 | 12065.80 → 11859.60 | 206.20 |
+| 1200 | 13537.00 → 13122.15 | 414.85 | 15339.05 → 15119.25 | 219.80 |
+| 1400 | 18753.50 → 18381.55 | 371.95 | 20753.70 → 20515.25 | 238.45 |
+
+Seven-size local MSA sweep against 28175e1, median of three warm
+forwards after one warmup, 11 passes and five samples. The geometric
+means rose from 1.71682× to 1.72884× and 1.50507× to 1.51491×.
+All 266 sweep hashes matched the previous revision.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 620.1 | 717.4 | 1.52040 | 1.31419 |
+| 400 | 2683.3 | 1540.9 | 1786.5 | 1.74138 | 1.50199 |
+| 600 | 5493.6 | 3219.9 | 3702.5 | 1.70614 | 1.48375 |
+| 800 | 9790.2 | 5601.0 | 6377.7 | 1.74794 | 1.53507 |
+| 1000 | 15623.0 | 8759.7 | 9792.9 | 1.78351 | 1.59534 |
+| 1200 | 23465.0 | 13127.2 | 15103.7 | 1.78751 | 1.55359 |
+| 1400 | 33648.5 | 18348.1 | 20477.0 | 1.83390 | 1.64323 |
+
+Original headline fixtures, geometric means 1.79179× and 1.52379×.
+Only 1,305 uses this schedule among these four.
+
+| Tokens | 28175e1 ms | Default ms before → after | Half ms before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 776.60 → 777.15 | 934.40 → 936.10 | 1.7645 | 1.4649 |
+| 522 | 4217.0 | 2316.90 → 2316.65 | 2716.00 → 2716.45 | 1.8203 | 1.5524 |
+| 783 | 9491.3 | 5236.95 → 5235.35 | 6154.15 → 6144.45 | 1.8129 | 1.5447 |
+| 1305 | 28802.1 | 16714.95 → 16271.40 | 18958.20 → 18766.40 | 1.7701 | 1.5348 |
+
+44 of 1,407 kernel bodies changed, all flash90K. The three release
+gates and all four seed-spread tests passed at 261 and 522 with
+LF_E8_SAT=1 clean. No half trace used 8-bit operands at any
+sweep, headline or short-chunk check length.

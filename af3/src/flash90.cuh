@@ -360,6 +360,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
   constexpr bool long13 = L::THIRTEEN;
   // Paired half queries have an exact even tile count. Reset the
   // ring at each item so every K/V and bias address is constant.
+  constexpr bool stream32 = D == 32 && !RB && !KEEP_KV && (NO_GATE || JOIN_LONG);
   constexpr bool FIXQ = QQ && L::STREAM_HALF;
   static_assert(!FIXQ || (BT >= 16 && BT <= 22 && BT % 2 == 0));
   constexpr bool fixed = L::FIXED, compact = L::COMPACT;
@@ -543,7 +544,12 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
       const long long it = (long long)blockIdx.x + (long long)kk * (long long)gridDim.x;
       if (it >= p.items) return false;
       qt = (int)(it % QT); const int rest = (int)(it / QT);
-      if constexpr (ROW_HEADS) {
+      if constexpr (stream32) {
+        // The 114-SM streamed grid dispatch requires four heads.
+        // Walk all query tiles of a head, then the adjacent heads
+        // sharing its interleaved K/V rows before moving to new rows.
+        row0 = (rest / 4) * RR; h = rest % 4;
+      } else if constexpr (ROW_HEADS) {
         // Keep all heads of the same QKVG rows close in the work queue.
         row0 = (rest / p.heads) * RR; h = rest % p.heads;
       } else {
@@ -684,7 +690,6 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
   constexpr bool smallTail = MIXED && K8 && BT == 14 && (TAIL_K == 32 || TAIL_K == 48);
   // Keep generic schedules on their original path. Broadening this
   // to the small RF3 kernels made repeated 6MRR folds unstable.
-  constexpr bool stream32 = D == 32 && !RB && !KEEP_KV && (NO_GATE || JOIN_LONG);
   constexpr bool uniformKV = !smallTail && (ten || MIXED || LONG_BIAS || stream32 || (D == 64 && ROW_HEADS));
   constexpr bool lateWait = uniformKV && (ten || MIXED || L::WRAP13 || (LONG_BIAS && K8));
   static_assert(!lateWait || RB, "only resident bias can load before the K/V wait");
