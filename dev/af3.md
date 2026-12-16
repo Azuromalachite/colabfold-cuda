@@ -16426,3 +16426,93 @@ than in the previous sweep. The paired difference was 0.15 ms.
 | 522 | 4217.0 | 2313.55 → 2313.00 | 2712.95 → 2710.45 | 1.8232 | 1.5558 |
 | 783 | 9491.3 | 5228.25 → 5233.45 | 6142.05 → 6136.55 | 1.8136 | 1.5467 |
 | 1305 | 28802.1 | 16239.05 → 16243.75 | 18756.95 → 18733.30 | 1.7731 | 1.5375 |
+
+### H100 PCIe, nineteen query tiles in ten pairs
+
+Against 88a223a9. Inspired by Opus 85fa174e's odd-tile work.
+For 1,153–1,216 tokens in half on the 114-SM four-head grid,
+ten pairs cover all 19 query tiles. The last partner lies beyond
+the tensor. Its query and bias boxes read zeros through TMA. The
+consumer groups run the same barrier sequence and guard the final
+stores by query index. Only the live query of the last pair can
+write. K/V traffic now spans ten sets instead of nineteen.
+
+The half probe now counts 20 tensor products and ten K/V sets
+per row for this grid. At 1,200 the floors are 1,428.5 µs for
+tensor math, 759.0 µs HBM and 1,647.9 µs L2. The paired kernel
+took 3,865.42 µs or 2.35× the L2 bound. A single query using
+the same scaled quadratic took 4,013.63 µs. With rising maxima
+the pair lost 2.1%. Each probe used 40 interleaved pairs of two
+calls with 150 ms soak, varying values and query bias.
+
+Tried padding first, then letting idle consumer groups participate
+only in barriers and rotating the solo position across heads or
+row groups to spread the work. Isolated speedups over 88a223a9
+at 1,200 follow. The hardware column uses the original exponential
+throughout. The scaled column uses the same schedule of half FMAs
+as the even streams in 88a223a9.
+
+| Schedule | Hardware × | Scaled × |
+|---|---:|---:|
+| Zero-fill final partner | 0.973 | 1.080 |
+| Idle groups only wait and release | 0.965 | 1.034 |
+| Rotate by head and row | 0.971 | 1.060 |
+| Rotate by row | 0.969 | 1.060 |
+
+The hardware probes matched the original bytes at 960, 1,044,
+1,200 and 1,305 for every layout. Comparing the scaled pair
+against a single query with identical arithmetic matched all 64
+lengths under ordinary and rising maxima. Rechecked the final
+source at both ends of each tail width, plus 401-row chunks
+at 1,153, 1,200 and 1,216. No odd grids outside 19 tiles changed.
+
+Cached warm trials, two measured calls per arm. Changing the
+arithmetic alone cost 50.9 ms at 1,200. Pairing with the same
+arithmetic saved 482.7 ms. The production build added four
+specializations, with eight unrelated triangle bodies recompiled
+differently. BAAB warmup and two timed BAAB cycles, 11 passes,
+200 steps, five samples, one complex and 1,024 MSA rows per call.
+
+| 1,200 half, median ms | Before | After |
+|---|---:|---:|
+| Trunk | 12120.50 | 11665.55 |
+| Diffusion | 2444.15 | 2444.15 |
+| Confidence | 437.05 | 419.60 |
+| Forward | 15083.35 | 14619.05 |
+| Wall | 15158.59 | 14692.33 |
+
+Seed spread against 704870d2 at 1,200 passed with 12 seeds and
+five structures per seed. Overall p = 0.369, chain p = 0.974,
+median per-chain RMSD 1.498 → 1.406 Å. Mean pLDDT changed by
++0.92. The six-chain fixture repeats the 200-token sweep MSA.
+
+The production trace at 1,200 recorded 1,184 calls to the 19-tile
+specialization with 48 final keys. Zero narrow launches across the
+seven half traces and no clipping reports in default. Seed spread
+also passed at 261 and 522 in both modes with LF_E8_SAT=1.
+Cold and served AF3, AF2 and EF2 gates passed.
+
+Seven-size sweep against 28175e1. Only 1,200 half changed output
+hashes. Geometric means 1.74259× default and 1.53455× half,
+previously 1.74266× and 1.52689×.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 614.1 | 697.5 | 1.53525 | 1.35168 |
+| 400 | 2683.3 | 1525.2 | 1783.6 | 1.75931 | 1.50443 |
+| 600 | 5493.6 | 3216.2 | 3703.3 | 1.70810 | 1.48343 |
+| 800 | 9790.2 | 5582.0 | 6316.0 | 1.75389 | 1.55006 |
+| 1000 | 15623.0 | 8519.5 | 9677.8 | 1.83379 | 1.61431 |
+| 1200 | 23465.0 | 13084.4 | 14613.1 | 1.79336 | 1.60575 |
+| 1400 | 33648.5 | 18351.0 | 20352.7 | 1.83361 | 1.65327 |
+
+Four-size control against 28175e1. All 1,824 output observations
+matched 88a223a9. Geometric means 1.80324× and 1.53653×.
+None of these shapes enters the new path.
+
+| Tokens | Reference ms | Default before → after | Half before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 761.35 → 760.95 | 909.90 → 910.40 | 1.8021 | 1.5063 |
+| 522 | 4217.0 | 2312.70 → 2312.40 | 2710.35 → 2708.10 | 1.8236 | 1.5572 |
+| 783 | 9491.3 | 5233.95 → 5227.85 | 6141.30 → 6140.90 | 1.8155 | 1.5456 |
+| 1305 | 28802.1 | 16258.15 → 16252.70 | 18728.15 → 18732.50 | 1.7721 | 1.5375 |

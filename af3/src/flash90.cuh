@@ -76,8 +76,8 @@ FL90_DEVI uint32_t ex2h2Fma(uint32_t x) {
   const uint32_t r1 = asU32(p) + e1 - 0x3C003C00u;
   return asU32(__hmul2(asH2(r1), asH2(e2)));
 }
-// Quadratic coefficients from Opus ca76ec26. Shift by seven extra
-// exponent bits so the last multiply rounds small probabilities to half.
+// Quadratic coefficients from Opus ca76ec26. Scale by 128 before
+// rounding small probabilities to half in the last multiply.
 // With x <= 8 the intermediate is at most 2^15. At -22 (also masked
 // keys) the reconstructed bits are zero. Worst error is four half ULPs.
 FL90_DEVI uint32_t ex2h2Quadratic(uint32_t x) {
@@ -376,7 +376,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
   // ring at each item so every K/V and bias address is constant.
   constexpr bool stream32 = D == 32 && !RB && !KEEP_KV && (NO_GATE || JOIN_LONG);
   constexpr bool FIXQ = QQ && L::STREAM_HALF;
-  static_assert(!FIXQ || (BT >= 12 && BT <= 22 && BT % 2 == 0));
+  static_assert(!FIXQ || BT == 19 || (BT >= 12 && BT <= 22 && BT % 2 == 0));
   constexpr bool fixed = L::FIXED, compact = L::COMPACT;
   constexpr bool five = L::FIVE, compactBias = compact && !K8;
   // With six streamed slots BT counts the full tiles before the
@@ -1356,7 +1356,7 @@ inline void streamPair(const Params& p, int sms) {
 
 template <bool E8, int TILES>
 inline void streamPairGrid(const Params& p, int sms) {
-  static_assert(TILES % 2 == 0 && TILES >= 12 && TILES <= 22);
+  static_assert(((!E8 && TILES == 19) || TILES % 2 == 0) && TILES >= 12 && TILES <= 22);
   const int last = p.n - (TILES - 1) * BK;
   if (last <= 16) streamPair<E8, TILES, 16>(p, sms);
   else if (last <= 32) streamPair<E8, TILES, 32>(p, sms);
@@ -1543,9 +1543,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         }
         if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && n <= 1400) {
           const int last = (n - 1) % BK + 1;
-          // Even grids reuse each K/V tile across two adjacent queries.
+          // Reuse each K/V tile across two adjacent queries. At 19 tiles
+          // TMA zero-fills the unpaired query's neighbor and i < n
+          // suppresses its stores. Both groups follow the same barriers.
           // The compact 769–784 case already ran above.
-          if (qt1 >= 12 && qt1 % 2 == 0) {
+          if (qt1 == 19 || (qt1 >= 12 && qt1 % 2 == 0)) {
             // One Q box per query tile and one K/V box per stage.
             p.items = qtp * rg2 * heads;
             kvMap(p.mk8, BK, 2);
@@ -1555,6 +1557,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             else if (qt1 == 14) streamPairGrid<false, 14>(p, sms);
             else if (qt1 == 16) streamPairGrid<false, 16>(p, sms);
             else if (qt1 == 18) streamPairGrid<false, 18>(p, sms);
+            else if (qt1 == 19) streamPairGrid<false, 19>(p, sms);
             else if (qt1 == 20) streamPairGrid<false, 20>(p, sms);
             else streamPairGrid<false, 22>(p, sms);
             continue;

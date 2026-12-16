@@ -884,9 +884,13 @@ int main(int argc, char** argv) {
     l2 = (channels*(grid16 ? 2+4*sets : 1+3*sets) + bias) / (78000.*112);
   } else if (grid16) {
     const bool paired = pair16 || kernels.back().layout == 2;
-    const int rows = keep ? 1 : paired ? 2 : 4, sets = keep ? 1 : qt * rows / 4;
+    const int rows = keep ? 1 : paired ? 2 : 4;
+    // The last group on the 19-tile half stream loads K/V once
+    // and executes both products, including the zero-filled query.
+    const int queries = paired ? (qt + 1) / 2 * 2 : qt;
+    const int sets = keep ? 1 : paired ? queries / 2 : qt;
     const int last = (trimmed || n > 640) ? ((n-1)%64/16+1)*16 : !pair16 && (n-1)%64 < 16 ? 16 : 64;
-    const double scores = double(rowGroups(rows)*rows) * heads * qt*64 * ((qt-1)*64+last);
+    const double scores = double(rowGroups(rows)*rows) * heads * queries*64 * ((qt-1)*64+last);
     const double channels = double(n)*n*128;
     tensor = scores * 72/371.6e6;
     hbm = (channels*6 + double(n)*n*8)/1.949e6 + channels*2/1.986e6;
