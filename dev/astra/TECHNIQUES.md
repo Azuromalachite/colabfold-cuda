@@ -251,13 +251,16 @@ flock /tmp/cf-lock env CUDA_INJECTION64_PATH="$work/spans.so" \
 python3 dev/astra/spans.py "$work/trace"
 ```
 
-[spans.py](spans.py) expects the AF3 Hopper fused grid path. It reads
+[spans.py](spans.py) handles fused and sliced AF3 Hopper grids. It reads
 the last nine graph replays, skips four MSA blocks per pass and averages
 47 intervals across 48 pairformer blocks per replay. All times are in µs.
 The gap runs from transition completion to the next triangle input start
 and can be negative. The remaining columns end at the fused triangle
 output, row attention, grid bridge, column attention and transition
-completions respectively. They include any intervening waits. Use these
+completions respectively. On sliced grids each flash interval begins
+when its own input projection completes. Count row projections under
+triangle, column projections and row outputs under bridge, and each
+column output under transition. These intervals include waits. Use these
 intervals to locate a change, then measure the unprofiled warm forward.
 
 ### Compile independent ideas together

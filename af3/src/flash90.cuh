@@ -309,12 +309,13 @@ struct RBLay {
   static constexpr int BIASR_T = TQ * BT;
   static constexpr int O_BARS = RB && !MIXED ? O_BIASR + BIASR_T * BIAS_B : O_BIASR;
   static constexpr int BYTES = O_BARS + (2 * SLOTS + 2 * QSLOTS + 2) * 8;
-  // Four stages absorb a delayed K/V release. In half precision
-  // only the short 16-key tail consistently benefits.
-  // Stream all four rows with a single Q box and a single K/V box.
+  // Streamed E4M3 grids use one producer warpgroup and four consumers.
+  // Issue each 16-key PV product while the next probabilities are pending.
+  static constexpr bool STREAM_E8 = K8 && Q8 && !GATED && !RB && !KEEP_KV && D == 32 && NST >= 5;
+  // Half streams all four rows with one Q box and one K/V box.
   static constexpr bool STREAM_HALF = NO_GATE && !RB && !KEEP_KV;
   static_assert(!STREAM_HALF || (R == 4 && TQ == 1 && NST == 4));
-  static constexpr bool PIPE = STREAM_HALF || THIRTEEN || (MIXED && NST == 4 && LAST < BK && (K8 || LAST == 16));
+  static constexpr bool PIPE = STREAM_E8 || STREAM_HALF || THIRTEEN || (MIXED && NST == 4 && LAST < BK && (K8 || LAST == 16));
   static constexpr int THREADS = R * 128 + (PIPE ? 128 : 32);
 };
 static_assert(RBLay<4, 4, 32, true, true, true, true>::BYTES <= 232448, "flash90 RB 4s (Q8) smem");
@@ -330,7 +331,7 @@ static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, bool JOIN_LONG = false, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false>
-__global__ void __launch_bounds__(R * 128 + ((NO_GATE && !RB && !KEEP_KV) || (LONG_BIAS && BT == 13 && TAIL_K == 16) || (MIXED && NST == 4) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP_KV && D == 32 && NST >= 5) || (NO_GATE && !RB && !KEEP_KV) || (LONG_BIAS && BT == 13 && TAIL_K == 16) || (MIXED && NST == 4) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
   using L = RBLay<R, NST, D, K8, QQ, Q8, RB, GATED, BT, NO_GATE, KEEP_KV, LONG_BIAS, MIXED, TAIL_K>;
@@ -891,7 +892,11 @@ __global__ void __launch_bounds__(R * 128 + ((NO_GATE && !RB && !KEEP_KV) || (LO
           wgWait0();
           fenceF(o); fenceF(l);
           if constexpr (named) { if (t) releaseTile(t - 1); }
-          else if (t && lane == 0) barArrive(empty + (s ? s - 1 : NST - 1));
+          else if (t && lane == 0) {
+            // The six-stage schedule wraps its first four slots, then
+            // advances through one or two dedicated tail slots.
+            barArrive(empty + (panel ? slot(t - 1, u - 1) : s ? s - 1 : NST - 1));
+          }
         }
         fenceR(S);
         wgFence();
@@ -1021,7 +1026,7 @@ __global__ void __launch_bounds__(R * 128 + ((NO_GATE && !RB && !KEEP_KV) || (LO
             const uint64_t vd = (1ull << 62) | (64ull << 32) | (start + kk * (128u - (128u << 16)));
             mmaOL64(l, o, prob, vd);
           }
-        } else if constexpr (((MIXED && BT == 18 && TAIL_K == 16) || long13 || L::STREAM_HALF) && !shortQuery && (join32 || join16) && !GATED) {
+        } else if constexpr (((MIXED && BT == 18 && TAIL_K == 16) || long13 || L::STREAM_HALF || L::STREAM_E8) && !shortQuery && (join32 || join16 || L::STREAM_E8) && !GATED) {
           // Issue P[V|1] every 16 keys. Only the nine- and thirteen-tile
           // schedules move one packed exponential per group off MUFU.
           fenceF(o); fenceF(l);
@@ -1031,7 +1036,7 @@ __global__ void __launch_bounds__(R * 128 + ((NO_GATE && !RB && !KEEP_KV) || (LO
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
               const uint32_t arg = asU32(__hsub2(asH2(S[4 * kk + j]), (j & 1) ? hn1 : hn0));
-              if constexpr (L::STREAM_HALF) prob[j] = ex2h2(arg);
+              if constexpr (L::STREAM_HALF || L::STREAM_E8) prob[j] = ex2h2(arg);
               else if constexpr (long13) prob[j] = (j == 3) ? ex2h2Root(arg) : ex2h2(arg);
               else prob[j] = (j == 3) ? ex2h2Fma(arg) : ex2h2(arg);
             }

@@ -14737,3 +14737,113 @@ linked to 80ff43a. All 24 PDB and confidence files from the
 eight cases matched the release byte for byte. No tolerance
 changes. All 1,369 AF3 GPU functions were byte-identical
 before and after relinking.
+
+### H100A, long E4M3 attention with 16-key value products
+
+At 1,200 tokens the last nine AF3 replays in a timed call had 423
+pairformer intervals averaging 18,743 µs default and 19,781 µs half.
+Row and column attention took 4,624 + 4,670 and 4,859 + 4,915 µs.
+Use dev/astra/spans.py on the CUPTI trace. It now sums the three
+default slices as well as reading a single fused half grid.
+
+Compare with 2c6f401a on H100 PCIe. Use FLASH_VARY=1 and
+TRI90_SOAK_MS=300 with the following command at 1,200 tokens.
+
+```bash
+python3 dev/probes/tri90.py flash-stream --against 2c6f401a --check \
+    --short-batches --both-sliced --slice-rows 436 --lengths 1200
+```
+
+Divide total CUDA event time for the reference by candidate time
+over 40 batches of two grids per arm. Use floor(524288 / n) rows
+per slice above 1,024 and a whole grid for the isolated 897–960
+probes. Keep separate results for full folds. At 1,200 the tensor,
+HBM and L2 estimates were 1,087, 570 and 1,591 µs per grid.
+
+* Put four E4M3 K panels together, then four half V panels. Two
+  3D TMA requests replace eight. This alone gave 0.988× at 1,200
+  by batch median. Also grouping Q gave 0.980×. Giving the producer
+  a full warpgroup and shifting registers to consumers gave 0.967×.
+* Issue P[V|1] after every 16 keys with the original exponentials.
+  The grouped version slipped to 0.941×. Broadcasting the separate
+  K and V offsets once per warp recovered 1.006×. Two-row boxes
+  instead gave 1.004×. No spills in the five-stage tests.
+* Together with the full producer, grouped loads reached 1.034×
+  total at 1,200 vs 1.033× for the original maps with the new
+  scheduling. Across nine probes from 1,153 to 1,280, both improved
+  by about 4%. Keep the original maps. The five warpgroups share
+  the register budget as 64 + 4 × 104 registers per thread.
+* Short final products can overlap the previous PV with the next
+  bias load. On the six-slot path, releasing slot s-1 modulo six
+  stalled at 1,305. The first four slots cycle independently,
+  followed by one or two dedicated tail slots. Release the previous
+  logical tile using the same slot function as the producer. With
+  374-row test slices this reached 1.039× vs 1.029× without the
+  overlap. Extending overlap to full products gave 0.999× at
+  1,400 and 1.033× at 1,200. Leave full products synchronous.
+
+All 28 isolated comparisons matched byte for byte. Geometric mean
+1.0284×. The five-stage kernel at 1,200 went from 4,184 to 4,057 µs
+(2.55× L2 estimate), and six stages at 1,305 with 401-row slices
+from 5,545 to 5,376 µs (2.59× L2 estimate). At 1,400 the isolated
+total ratio of 1.002× was within noise.
+
+Repeated every 1- and 17-key boundary in the affected range with
+eight checks per arm. All 14 lengths matched. Nine of 1,369 AF3
+kernel bodies changed, all flash90K. The first long-input comparison
+used the old checkpoint reader. After syncing cpp cdb43b3 and the
+loader from e492eb4e, all 1,369 GPU code sections still matched that
+timed binary. Reverse the order for the second full comparison.
+
+Warm default milliseconds against 2c6f401a on the 200-token MSA
+multiples, 11 passes and five samples. Each row has one warm and
+one timed block. A is the prior binary and B the new schedule.
+All 19 prediction files matched across both arms of each run.
+
+| Tokens | Order | A (ms) | B (ms) | Saved (ms) |
+|---:|:---:|---:|---:|---:|
+| 1,200 | BAAB | 14488.35 | 14379.85 | 108.50 |
+| 1,200 | ABBA | 14552.65 | 14461.75 | 90.90 |
+| 1,400 | BAAB | 20432.75 | 20295.70 | 137.05 |
+| 1,400 | ABBA | 20398.30 | 20300.90 | 97.40 |
+
+On the 261-token multiples only 1,305 used a changed kernel in
+default mode. The 1,305 trunk went from 14501.25 to 14227.10 ms.
+Both modes passed the 261 and 522 seed-spread tests with LF_E8_SAT=1
+clean. The AF3, EF2 and AF2 gates passed. The AF2 H100 reference
+was recorded with the original kernel and new checkpoint loader.
+All 30 AF2 prediction files matched the new kernel build.
+
+AF3 warm medians against 28175e1 on the seven local MSA inputs,
+one complex per call, 11 trunk passes, five samples, three timed
+calls after warmup. Files matched 2c6f401a on both paths at all
+seven sizes. The default geometric mean moved from 1.64640× to
+1.64922×. The half path moved from 1.46836× to 1.46859× within
+noise. None of the 381,980 launches audited with --no-fp8 across
+these seven sizes ran a changed kernel or used an 8-bit operand.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 619.2 | 720.6 | 1.523 | 1.308 |
+| 400 | 2683.3 | 1540.6 | 1784.3 | 1.742 | 1.504 |
+| 600 | 5493.6 | 3308.7 | 3800.5 | 1.660 | 1.445 |
+| 800 | 9790.2 | 5717.4 | 6565.2 | 1.712 | 1.491 |
+| 1000 | 15623.0 | 9554.1 | 10340.6 | 1.635 | 1.511 |
+| 1200 | 23465.0 | 14451.1 | 15506.7 | 1.624 | 1.513 |
+| 1400 | 33648.5 | 20299.2 | 22144.8 | 1.658 | 1.519 |
+
+Timed with cpp cdb43b3. The final host relink with f7f927c
+preserved all 1,369 AF3, 629 AF2 and 926 EF2 kernel bodies.
+
+Headline timings on the 261-token multiples. Times in milliseconds,
+before and after. The 1,305 trace saw 4,736 launches of the changed
+six-stage kernel. No changed launches at 261, 522 or 783. All 1,824
+file comparisons across calls matched. Reran all three gates after
+the final relink.
+
+| Tokens | 28175e1 | Default | Half | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 779.40 → 781.90 | 933.50 → 935.15 | 1.7538 | 1.4664 |
+| 522 | 4217.0 | 2319.25 → 2316.75 | 2717.55 → 2716.60 | 1.8202 | 1.5523 |
+| 783 | 9491.3 | 5250.95 → 5239.40 | 6157.90 → 6157.80 | 1.8115 | 1.5413 |
+| 1305 | 28802.1 | 17494.50 → 17214.55 | 18941.20 → 18935.60 | 1.6731 | 1.5211 |

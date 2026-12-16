@@ -29,3 +29,18 @@ class SpanTest(unittest.TestCase):
             spans([])
         with self.assertRaisesRegex(ValueError, "block markers"):
             spans(line for line in trace() if "flash90K" not in line)
+
+    def test_sliced(self):
+        for count in (1, 2, 3, 4):
+            names = (["tin90K", "tin90K"] +
+                     ["gin90K", "flash90K", "goutg90K"] * count +
+                     ["gin90K", "flash90K", "goutTrans90K"] * count)
+            lines = [f"{t} {t+1} 1 {graph} 1 1 {name}"
+                     for graph in range(1, 19) for block in range(52)
+                     for t, name in enumerate(names, block * 30)]
+            rows = spans(reversed(lines))
+            self.assertEqual(len(rows), 9 * 47)
+            self.assertEqual(rows[0], [30, 30-len(names), 2+count, count,
+                                       2*count, count, count])
+            with self.assertRaisesRegex(ValueError, "block markers"):
+                spans(line for line in lines if "goutg90K" not in line)

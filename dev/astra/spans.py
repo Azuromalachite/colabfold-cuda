@@ -10,7 +10,8 @@ def spans(trace):
     # A graph replay shares one launch correlation ID. Callbacks can drain
     # buffers out of order, so use GPU time for both graph and kernel order.
     launches = defaultdict(list)
-    markers = ("goutTrans90K", "tin90K", "toutgTin90K", "toutGin90K", "flash90K", "goutgGin90K")
+    markers = ("goutTrans90K", "tin90K", "toutgTin90K", "toutGin90K", "flash90K",
+               "goutgGin90K", "gin90K", "goutg90K")
     for line in trace:
         start, end, _, launch, _, _, kernel = line.split()
         if launch == "0":
@@ -28,16 +29,30 @@ def spans(trace):
     rows = []
     for group in graphs[-9:]:
         ends = [i for i, (_, _, k) in enumerate(group) if k == "goutTrans90K"]
-        if len(ends) != 52:
-            raise ValueError(f"expected 52 transitions per replay, got {len(ends)}")
+        slices, remainder = divmod(len(ends), 52)
+        if remainder:
+            raise ValueError(f"expected a multiple of 52 transitions per replay, got {len(ends)}")
+        ends = ends[slices-1::slices]
+        # Charge each input projection to the same stage as its fused version.
+        # Each flash interval starts at the end of its own projection.
+        fused = [("toutGin90K", 2), ("flash90K", 3), ("goutgGin90K", 4),
+                 ("flash90K", 5), ("goutTrans90K", 6)]
+        sliced = ([("gin90K", 2), ("flash90K", 3), ("goutg90K", 4)] * slices +
+                  [("gin90K", 4), ("flash90K", 5), ("goutTrans90K", 6)] * slices)
         for lo, hi in zip(ends[4:-1], ends[5:]):
-            block = group[lo+1:hi]
+            block = group[lo+1:hi+1]
             names = [k for _, _, k in block]
+            layout = fused if slices == 1 and "toutGin90K" in names else sliced
             if (names[:2] not in (["tin90K", "tin90K"], ["tin90K", "toutgTin90K"]) or
-                    names[2:] != ["toutGin90K", "flash90K", "goutgGin90K", "flash90K"]):
+                    names[2:] != [name for name, _ in layout]):
                 raise ValueError(f"unexpected AF3 block markers {names}")
-            times = [group[lo][1], block[0][0], *(end for _, end, _ in block[2:]), group[hi][1]]
-            rows.append([times[-1] - times[0]] + [b - a for a, b in zip(times, times[1:])])
+            previous = group[lo][1]
+            cursor = block[0][0]
+            row = [group[hi][1] - previous, cursor - previous, 0, 0, 0, 0, 0]
+            for (_, end, _), (_, stage) in zip(block[2:], layout):
+                row[stage] += end - cursor
+                cursor = end
+            rows.append(row)
     return rows
 
 
