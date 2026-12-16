@@ -5,6 +5,7 @@
 //   ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--fast]
 //   ef2 <input dir> --fold-bundle=<dir> --esmc-bundle=<dir> ...   (the page's bundles, read as they are)
 #include "../../cpp/featurise/standalone_api.h"
+#include "../../cpp/featurise/weights_dir.h"
 #include "shim.cuh"         // (ESM-C's tower is plm/esmc.cuh)
 #include "walks.inc"        // (af3-any-model's ESMFold2 blobs, as published: ef2/make_walk.py)
 #include "small_walk.cuh"
@@ -678,8 +679,7 @@ static int foldMain(int argc, char** argv) {
     FAST = !ex; }
   for (int i = 2; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
-    else if (!strncmp(argv[i], "--fold-bundle=", 14)) foldBundle = argv[i] + 14;
-    else if (!strncmp(argv[i], "--esmc-bundle=", 14)) esmcBundle = argv[i] + 14;
+    else if (!strncmp(argv[i], "--esmc-weights=", 15)) esmcBundle = argv[i] + 15;
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
     else if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact")) {}   // (above)
@@ -708,8 +708,9 @@ static int foldMain(int argc, char** argv) {
   // oracle.py --float32-attention's, the module's one bf16 cast neutralised - with it left in, 6MRR's trunk is 6.5e-5
   // and its first denoiser call 1.1e-4 from the oracle, where in float32 both are 1e-6 (README, "Exactness")
   if (!FAST && !oracle.empty()) ATOM_BF16 = false;
-  if (weights.empty() == (foldBundle.empty() || esmcBundle.empty())) {
-    fprintf(stderr, "--weights=<dir> (LocalFold's tools/native-ref/ef2/export_weights.mjs), or --fold-bundle=<dir> and --esmc-bundle=<dir>\n");
+  if (!weights.empty() && !lf::isFloat32ExportOrExit(weights)) { foldBundle = weights; weights.clear(); }
+  if (weights.empty() ? foldBundle.empty() || esmcBundle.empty() : !esmcBundle.empty()) {
+    fprintf(stderr, "--weights=<dir> and --esmc-weights=<dir> (af3-any-model's files), or --weights=<a float32 export>\n");
     return 1;
   }
   auto tStart = std::chrono::steady_clock::now();
@@ -880,6 +881,7 @@ static int foldMain(int argc, char** argv) {
 // the weights fetched, the input featurised in-process while the device starts, the fold (cpp/featurise/standalone.h);
 // `esmfold2 <featurised dir> ...` and `esmfold2 - --serve=<dir>` as before
 int main(int argc, char** argv) {
+  lf::canonicalWeightsArgs(argc, argv);
   processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
   {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: the trunk across several GPUs (before any CUDA call)
