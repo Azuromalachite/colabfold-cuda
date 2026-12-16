@@ -16,6 +16,7 @@ else:
 
 
 LENGTHS = tuple(range(200, 1401, 200))
+LARGE_LENGTHS = (2048, 4096)
 
 
 def measure(binary, bundle, inputs, n, half, repeats):
@@ -32,7 +33,7 @@ def measure(binary, bundle, inputs, n, half, repeats):
         times = []
         for i in range(repeats + 1):
             key = f"{i:04}"
-            values, hashes = fold(process, path, key, inputs.resolve())
+            values, hashes = fold(process, path, key, inputs.resolve(), timeout=2400 if n in LARGE_LENGTHS else 600)
             log = (path / f"{key}.log").read_text()
             if f"trunk: {n} tokens, 1024 MSA rows" not in log:
                 raise RuntimeError(f"Unexpected token count or MSA depth\n{log[:700]}")
@@ -48,17 +49,18 @@ def measure(binary, bundle, inputs, n, half, repeats):
                 "timings_ms": times, "median_ms": dict(zip(STAGES, map(median, zip(*times))))}
 
 
-def report(directory):
+def report(directory, large=False):
+    lengths = LARGE_LENGTHS if large else LENGTHS
     ratios = [[], []]
     print("tokens  ref_ms  default_ms  half_ms  default_x  half_x")
-    for n in LENGTHS:
+    for n in lengths:
         rows = [json.loads((directory / f"{n}-{arm}.json").read_text())
                 for arm in ("ref", "default", "half")]
         if (len({r["input_sha256"] for r in rows}) != 1 or any(r["tokens"] != n for r in rows)
                 or [r["no_fp8"] for r in rows] != [False, False, True]
                 or rows[1]["binary_sha256"] != rows[2]["binary_sha256"]):
             raise ValueError(f"Inconsistent benchmark inputs or modes at {n}")
-        if n == LENGTHS[0]:
+        if n == lengths[0]:
             binaries = [r["binary_sha256"] for r in rows]
         if binaries != [r["binary_sha256"] for r in rows]:
             raise ValueError(f"Executable changed at {n}")
@@ -66,7 +68,8 @@ def report(directory):
         for col, val in zip(ratios, (default, half)):
             col.append(ref / val)
         print(n, ref, default, half, *(f"{col[-1]:.5f}" for col in ratios))
-    print("geomean", *(f"{geometric_mean(col):.5f}" for col in ratios))
+    if not large:
+        print("geomean", *(f"{geometric_mean(col):.5f}" for col in ratios))
 
 
 def main():
@@ -78,13 +81,16 @@ def main():
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--lock", type=Path)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--large", action="store_true", help="Run 2048 and 4096 separately from the headline sweep")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
     args.results.mkdir(parents=True, exist_ok=True)
-    for n in LENGTHS:
+    for n in (LARGE_LENGTHS if args.large else LENGTHS):
         inputs = args.inputs / str(n)
         arms = [("ref", args.ref), ("default", args.new), ("half", args.new)]
+        if args.large:
+            arms = arms[1:] + arms[:1]
         for arm, binary in arms:
             result = args.results / f"{n}-{arm}.json"
             if result.exists():
@@ -104,7 +110,7 @@ def main():
                 temp.write_text(json.dumps(row, indent=2) + "\n")
                 temp.replace(result)
             print(n, arm, row["median_ms"], flush=True)
-    report(args.results)
+    report(args.results, args.large)
 
 
 if __name__ == "__main__":

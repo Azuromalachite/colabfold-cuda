@@ -16,6 +16,25 @@ class SweepTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(prepare_sweep.crop(["A" * 199 + "ab"]))
 
+    def test_large_inputs_and_separate_report(self):
+        self.assertEqual(sweep.LARGE_LENGTHS, (2048, 4096))
+        self.assertEqual(sweep.LENGTHS, tuple(range(200, 1401, 200)))
+        row = "A" * 255 + "ab-B"
+        self.assertEqual(list(prepare_sweep.crop([row], 256)), [row[:-1]])
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            for n in sweep.LARGE_LENGTHS:
+                for arm, ms in [("ref", n), ("default", n / 2), ("half", n)]:
+                    row = dict(input_sha256=str(n), tokens=n, no_fp8=arm == "half",
+                               binary_sha256="old" if arm == "ref" else "new", median_ms={"total": ms})
+                    (root / f"{n}-{arm}.json").write_text(json.dumps(row))
+            with redirect_stdout(io.StringIO()) as out:
+                sweep.report(root, large=True)
+            lines = out.getvalue().splitlines()
+            self.assertEqual([line.split()[0] for line in lines], ["tokens", "2048", "4096"])
+            for line in lines[1:]:
+                self.assertEqual(line.split()[-2:], ["2.00000", "1.00000"])
+
     def test_ratios_and_identity(self):
         with TemporaryDirectory() as work:
             root = Path(work)

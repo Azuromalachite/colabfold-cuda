@@ -18,8 +18,8 @@ FOLD = re.compile(
 )
 
 
-def wait_for(process, path, ready):
-    deadline = time.monotonic() + 600
+def wait_for(process, path, ready, timeout=600):
+    deadline = time.monotonic() + timeout
     while not ready():
         if process.poll() is not None or time.monotonic() >= deadline:
             raise RuntimeError(f"Server exited or timed out waiting for {path.name}\n"
@@ -37,14 +37,14 @@ def stop(process):
             process.wait()
 
 
-def fold(process, path, key, inputs):
+def fold(process, path, key, inputs, timeout=600):
     output = path / key
     output.mkdir()
     job = path / "pending"
     job.write_text(f"{inputs}\n--out={output}/fold.pdb\n--recycles=10\n--samples=5\n--seed=0\n")
     job.rename(path / f"{key}.job")
     done = path / f"{key}.done"
-    wait_for(process, path, done.exists)
+    wait_for(process, path, done.exists, timeout)
     log = (path / f"{key}.log").read_text()
     match = FOLD.search(log)
     if done.read_text().strip() != "0" or not match or re.search(r"\b(nan|inf)\b", log, re.I):

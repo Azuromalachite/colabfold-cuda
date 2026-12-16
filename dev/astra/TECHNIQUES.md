@@ -533,6 +533,27 @@ or weights. Each length has equal weight in the geometric mean.
 Use the separate launch audit in [ops.md](../probes/ops.md)
 to check for narrow instructions.
 
+### Test 2,048 and 4,096 tokens separately
+
+A gain confined to either long case counts. Keep both out of the
+headline and the seven-size mean. These cases use eight and sixteen
+copies of 256 aligned positions from the same MSA. Length and chain
+count vary together. Run each server separately to leave room for
+the larger working set.
+
+```bash
+python3 dev/astra/prepare_sweep.py --large "$work/large-inputs"
+python3 dev/astra/sweep.py --large --ref "$baseline_28175e1" --new ./cf-af3 \
+    --inputs "$work/large-inputs" --bundle "$bundle" \
+    --results "$work/large-results" --lock /tmp/cf-lock --repeats 1
+```
+
+This first pass discards one warmup and measures one call per binary
+and mode. For a promising change, repeat with multiple timed calls
+in a fresh results directory and compare with its parent. Check which
+kernels actually ran. Many short-grid specializations stop at 1,400.
+Report a memory failure separately if a case does not fit.
+
 ## 5. Experiments worth repeating only with a new premise
 
 | Temptation | What happened here | What would change the decision |
