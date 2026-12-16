@@ -293,6 +293,16 @@ python3 dev/probes/tri90.py flash-stream --against e6a098f2 --lengths 900 960 10
 FLASH_STRESS=1 python3 dev/probes/tri90.py flash-stream-gated --against e6a098f2 --lengths 980 1044 1305 --check
 ```
 
+For the streamed E4M3 path at 897–960 and 1,025–1,400, each module
+selects its own final score width. The candidate reports that width
+in its config for the tensor estimate. The bias and K/V loads still
+move full tiles. At 1,200 the new module uses 48 keys and 7e005126
+uses 64. Use the same row cap on both arms when comparing schedules.
+
+```sh
+FLASH_VARY=1 TRI90_SOAK_MS=300 python3 dev/probes/tri90.py flash-stream --against 7e005126 --lengths 1200 --slice-rows 436 --both-sliced --short-batches --check --check-repeats 3
+```
+
 For 1,025–1,152 and 1,281–1,400, the separate-gate FP8 probe
 selects the six-slot schedule independently in each revision that
 has it. The first 16 or 20 tiles cycle through four slots. Each

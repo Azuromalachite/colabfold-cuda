@@ -155,6 +155,10 @@ def sources(root, target, short_grid=False, shape=None):
             kernel = f'flash90K<4,{stages},half,1,32,false,{qq},false,{rb},{split},false,{tail},{cap},false,false,{width}{no_gate}>'
         if target.startswith('flash-stream'):
             keep, long_bias, shape, prefix = shape
+            # Older revisions and the resident schedules round 33–48
+            # live keys up to 64. Each cubin must use its own dispatch.
+            if shape == 48 and (keep or long_bias or 'streamRows8<false, 48, full>' not in hopper):
+                shape = 64
             # Both versions read the same maps but their work counts differ.
             rows = 'streamRows8(' in hopper
             # Each revision must select its own ring and shared memory size.
@@ -274,6 +278,8 @@ def sources(root, target, short_grid=False, shape=None):
         tail_config = ', Layout::FIVE' if 'static constexpr bool FIVE =' in hopper else ''
         if 'bool THIRTEEN' in hopper and target == 'flash16':
             tail_config = ', Layout::FIVE || Layout::THIRTEEN'
+        if target.startswith('flash-stream'):
+            tail_config = f', 0, {shape if rows else 64}'
         body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, {smem}, sizeof({param}), {query_count}{tail_config}}};\n}}\n'
         return body, abi
     if target == 'input':
@@ -462,7 +468,7 @@ def main():
             last = (n-1) % 64 + 1
             if n <= 832 or (args.kernel.endswith('-gated') and not 17 <= last <= 32):
                 parser.error('streamed probes need 833–1400 tokens and gated needs 17–32 last keys')
-            width = 16 if last <= 16 else 32 if last <= 32 else 64
+            width = 16 if last <= 16 else 32 if last <= 32 else 48 if last <= 48 else 64
             prefix = 16 if 1025 <= n <= 1152 else 20 if 1281 <= n <= 1400 else 0
             variants.setdefault((961 <= n <= 1024, n <= 896, width, prefix), []).append(n)
         for width, lengths in variants.items():

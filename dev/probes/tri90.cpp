@@ -79,7 +79,7 @@ struct PackedOutput : ParamsT {
 struct Kernel {
   CUmodule mod;
   CUfunction fn;
-  int threads, smem, layout = 0;
+  int threads, smem, layout = 0, streamTail = 0;
   bool alternateMaps = false;
   std::vector<float> times;
   std::vector<double> millijoules;
@@ -92,7 +92,7 @@ struct Kernel {
     CUdeviceptr cfg;
     size_t bytes;
     CK(cuModuleGetGlobal(&cfg, &bytes, mod, "config"));
-    int values[5]{};
+    int values[6]{};
     if (bytes < 3 * sizeof(int) || bytes > sizeof(values) || bytes % sizeof(int)) std::exit(1);
     CK(cuMemcpyDtoH(values, cfg, bytes));
 #ifdef TRANS_PROBE
@@ -103,6 +103,7 @@ struct Kernel {
     smem = values[1];
     layout = values[3];
     alternateMaps = values[4];
+    streamTail = values[5];
     CK(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem));
   }
 };
@@ -827,8 +828,8 @@ int main(int argc, char** argv) {
   } else if (streamed) {
     // Report the candidate's geometry. The reference can pair queries.
     const int q = std::abs(kernels.back().layout), rows = 4 / q, sets = (qt+q-1)/q;
-    const int last = (n-1) % 64 + 1;
-    const int tail = q == 2 ? 64 : last <= 16 ? 16 : last <= 32 ? 32 : 64;
+    const int tail = kernels.back().streamTail;
+    if (tail < 16 || tail > 64 || tail % 16) return 2;
     const double scores = double(rowGroups(rows)*rows) * heads * sets*q*64 * ((qt-1)*64+tail);
     const double channels = double(n)*n*32*heads;
     tensor = scores * (32/703.3e6 + 40/371.6e6);

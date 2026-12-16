@@ -14847,3 +14847,88 @@ the final relink.
 | 522 | 4217.0 | 2319.25 → 2316.75 | 2717.55 → 2716.60 | 1.8202 | 1.5523 |
 | 783 | 9491.3 | 5250.95 → 5239.40 | 6157.90 → 6157.80 | 1.8115 | 1.5413 |
 | 1305 | 28802.1 | 17494.50 → 17214.55 | 18941.20 → 18935.60 | 1.6731 | 1.5211 |
+
+### H100A, trim the last streamed score and value products
+
+At 1,200 tokens, 18 full tiles precede 48 live keys. The old
+streamed FP8 kernel issued a 64-column score product and four
+16-key P[V|1] products for this tile. Use m64n48k32 and three
+P[V|1] products. Transfer full tiles as before. This removes
+only padded columns, including their exponentials. With the new
+dispatch each final product rounds the key count up to 16. Only
+the last two groups of eight need masks. The 833–896 and 961–1024
+paths retain the old dispatch. See dev/probes/tri90.md.
+
+Against 7e005126 on H100 PCIe, FLASH_VARY=1 TRI90_SOAK_MS=300,
+40 pairs of two launches per arm, total time ratios. For the
+first trials use 436 rows per launch in both arms.
+
+* At 1,200, 1,328 and 1,136, narrowing QK and PV alone gave
+  1.011/1.010/1.022×. Masking only the final 16 keys gave
+  1.021/1.022/1.037×. Turning off overlap with the next bias
+  load for this width reduced the gains to 1.003/1.015/1.025×.
+* Packing maxima for both rows as in the 32-key tail raised
+  these to 1.029/1.024/1.044×. Replacing per-lane predicates
+  with bitwise masks gave 1.017/1.028/1.045×.
+* Also shorten V to 48 keys by reusing the unused gate TMA
+  descriptor and adjusting expected bytes on the final stage.
+  This gave 1.020/1.026/1.040×, or 1.020/1.025/1.040× with
+  bitwise masks. Keep the existing maps. Packing maxima for
+  full-width products gave 1.000× at 1,280 vs 1.007× with
+  only the mask change. Keep the prior full-width reduction.
+
+At the usual floor(524288 / n) row cap above 1,024 and a whole
+grid below, 51 lengths matched three times per arm. The 14 new
+48-key cases gave 1.0331× geometric mean, 14 full-width cases
+1.0065× and nine 32-key cases 1.0014×. The 1,200 median dropped
+from 4,069 to 3,958 µs vs 1,591 µs L2 and 1,073 µs tensor floors.
+Reversing the arms at 1,200 gave 4,085 vs 4,214 µs. A rising bias
+to force repeated rescaling matched five times per arm at 16 lengths.
+The eight 48-key cases in that set gave 1.0456× geometric mean.
+
+Full warm AF3 A/B against 7e005126. Use identical 200-token MSA
+multiples, 11 passes and five samples. Each block below follows
+one warmup block in the same order. All 19 files matched between
+arms on every job. At 1,400 only the smaller mask applies.
+
+| Tokens | Order | A (ms) | B (ms) | Saved (ms) |
+|---:|:---:|---:|---:|---:|
+| 1200 | BAAB | 14386.75 | 14177.85 | 208.90 |
+| 1200 | ABBA | 14471.55 | 14248.65 | 222.90 |
+| 1400 | BAAB | 20321.90 | 20215.75 | 106.15 |
+| 1400 | ABBA | 20305.10 | 20262.90 | 42.20 |
+
+Seven-size sweep against 28175e1 with one warmup and three timed
+forwards. Same inputs as above. All 266 prediction hashes matched
+the prior sweep. The geometric means were 1.65390× and 1.47157×.
+No changed body ran in any of the seven --no-fp8 traces. All
+381,980 launches resolved with zero narrow instructions, so treat
+the small change in half timings as run-to-run variation.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 620.4 | 718.5 | 1.51966 | 1.31218 |
+| 400 | 2683.3 | 1539.7 | 1779.1 | 1.74274 | 1.50823 |
+| 600 | 5493.6 | 3298.6 | 3790.0 | 1.66543 | 1.44950 |
+| 800 | 9790.2 | 5727.2 | 6559.8 | 1.70942 | 1.49245 |
+| 1000 | 15623.0 | 9555.9 | 10339.8 | 1.63491 | 1.51096 |
+| 1200 | 23465.0 | 14217.9 | 15466.1 | 1.65038 | 1.51719 |
+| 1400 | 33648.5 | 20222.9 | 22099.0 | 1.66388 | 1.52263 |
+
+The AF3 binary added three flash90 kernels and changed six existing
+ones. Compilation also changed eleven bodies outside flash90 despite
+identical source there. At 522 in half, dgemm90 directK<1536,false>
+ran 4,800 times. The forward moved by +1.55 ms on 2,713 ms.
+At 1,305 default the changed 32-key tail ran 4,736 times. Both
+precisions passed seed spread at 261 and 522 with LF_E8_SAT=1
+clean. The timed binary used cpp f7f927c. Updated AF2 for ae42108
+and checked all 1,372 AF3, 632 AF2 and 929 EF2 kernel bodies matched
+after rebuilding AF2 and relinking the other two. All three gates
+passed on ae42108.
+
+| Tokens | 28175e1 | Default ms before → after | Half ms before → after | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 780.30 → 780.35 | 934.85 → 935.00 | 1.7573 | 1.4666 |
+| 522 | 4217.0 | 2311.75 → 2311.00 | 2712.55 → 2714.10 | 1.8248 | 1.5537 |
+| 783 | 9491.3 | 5244.50 → 5241.50 | 6152.20 → 6148.85 | 1.8108 | 1.5436 |
+| 1305 | 28802.1 | 17231.85 → 17208.45 | 18959.85 → 18959.10 | 1.6737 | 1.5192 |

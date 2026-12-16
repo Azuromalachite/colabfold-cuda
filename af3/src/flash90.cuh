@@ -844,7 +844,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
       constexpr bool overlap = L::PIPE && !shortQuery && SHORT_K;
       // Two half maxima per register, as in tok90. On fixed-slot
       // grids, vote on the score pairs before merging the two rows.
-      constexpr bool pairMax = fixed || long13 || (stream32 && JOIN_LONG && SHORT_K && TAIL_K == 32);
+      constexpr bool pairMax = fixed || long13 || (stream32 && JOIN_LONG && SHORT_K && TAIL_K >= 32);
       static_assert(!pairMax || packedMax);
       __half2 peaks = __float2half2_rn(-INFINITY), limit{};
       auto attend = [&](int t, auto width, bool lastStreamTile = false) {
@@ -862,10 +862,10 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
             else ldsm4x(r4, bt + brow * 128 + (((nb + bkb) ^ (brow & 7)) << 4));
             S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
           }
-          // streamRows peels even a 64-wide last product. For FP8 it
-          // has 33..64 live keys, for half 49..64. Only the trailing
-          // groups can contain padding. Other grids keep their mask.
-          constexpr int firstMask = stream32 && !SHORT_K ? (K8 ? 4 : 6) : 0;
+          // Streamed E4M3 products round the last tile up to 16 keys.
+          // Only the last two groups of eight can have invalid lanes.
+          constexpr int firstMask = L::STREAM_E8 ? N / 8 - 2 :
+                                    stream32 && !SHORT_K ? (K8 ? 4 : 6) : 0;
           if (!MIXED && !LONG_BIAS && (N < BK || (!SHORT_K && (stream32 ? lastStreamTile : t == tiles - 1)))) {
 #pragma unroll
             for (int nb = firstMask; nb < N / 8; ++nb) {
@@ -1587,6 +1587,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 constexpr int full = decltype(prefix)::value;
                 if (last <= 16) streamRows8<false, 16, full>(p, sms);
                 else if (last <= 32) streamRows8<false, 32, full>(p, sms);
+                else if (last <= 48) streamRows8<false, 48, full>(p, sms);
                 else streamRows8<false, BK, full>(p, sms);
               };
               if (qt1 == 17 || qt1 == 18) stream(std::integral_constant<int, 16>{});

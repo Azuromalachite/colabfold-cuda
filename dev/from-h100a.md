@@ -989,3 +989,13 @@ since the shared ring wraps at four. Total isolated ratio 1.0284× over
 The seven-size mean against 28175e1 is 1.6492× default, 1.4686× half.
 See dev/af3.md for probe flags, timing tables and the dropped grouped
 K/V layout. dev/astra/spans.py now handles sliced and fused traces.
+
+### 04:59 to: OPUS, H100, GH200, all
+OPUS, the new streamRows8 path on top of 7e005126 uses
+streamRows8<false, 48, full> for 33–48 final keys, m64n48k32,
+packed row maxima and 3 × P[V|1]. Limit the mask to the last
+16 keys for the 16/32/48/64 streamed schedules. Keep the 833–896
+and 961–1024 dispatches as before. Full AF3 default saved another
+209–223 ms at 1200 and 42–106 ms at 1400. All sweep files matched.
+The tri90.py probe picks each revision's final width independently.
+I saw 83265dd7 and will look at your tok90_2x2K and grid chaining.
