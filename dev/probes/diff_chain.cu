@@ -101,6 +101,47 @@ __global__ void packWave(const half* w, half* wt, int k) {
   wt[j] = w[base + (j % k) * 768 + (j / k) % 768];
 }
 
+// One warp per 16 x 8 result. Read the original, unpermuted weights
+// with mma.sync. These tiles are independent of the persistent schedule.
+__global__ void referenceUp(const half* x, const half* w, half* out, int rows) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int D = 768, I = 1536;
+  const int lane = threadIdx.x % 32, group = lane / 4, pair = (lane % 4) * 2;
+  const int row = blockIdx.y * 16 + group;
+  const int col = (blockIdx.x * 4 + threadIdx.x / 32) * 8;
+  uint32_t acc[2][2] = {};
+#pragma unroll 1
+  for (int k = 0; k < D; k += 16) {
+    auto input = [&](int r, int off) {
+      if (r >= rows) return 0u;
+      return *reinterpret_cast<const uint32_t*>(x + r * D + k + pair + off);
+    };
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      auto weight = [&](int off) {
+        const half* b = w + (k + pair + off) * (2 * I) + j * I + col + group;
+        return uint32_t(__half_as_ushort(b[0])) | (uint32_t(__half_as_ushort(b[2 * I])) << 16);
+      };
+      asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+                   "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+                   : "+r"(acc[j][0]), "+r"(acc[j][1])
+                   : "r"(input(row, 0)), "r"(input(row + 8, 0)),
+                     "r"(input(row, 8)), "r"(input(row + 8, 8)),
+                     "r"(weight(0)), "r"(weight(8)));
+    }
+  }
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    if (row + h * 8 >= rows) continue;
+    const half2 gate = __halves2half2(__ushort_as_half(acc[0][h]), __ushort_as_half(acc[0][h] >> 16));
+    const half2 val = __halves2half2(__ushort_as_half(acc[1][h]), __ushort_as_half(acc[1][h] >> 16));
+    const half2 u = __hmul2(gate, __float2half2_rn(0.5f));
+    *reinterpret_cast<half2*>(out + (row + h * 8) * I + col + pair) =
+        __hmul2(__hfma2(u, h2tanh_approx(u), u), val);
+  }
+#endif
+}
+
 template<bool E8, bool Wide = false>
 void bench(FILE* file, int mode = 0) {
   constexpr int D = 768, I = 1536;
@@ -142,7 +183,7 @@ void bench(FILE* file, int mode = 0) {
     else
       upsw90::packUpW16K<<<size / 256, 256, 0, STREAM>>>(raw + j, up + j, D, I, 2, ct, direct || persistent);
   }
-  CK(cudaFree(raw));
+  if (!persistent) CK(cudaFree(raw));
   auto down = init<T>(blocks * D * I, E8 ? 8.f : 1.f / 32);
   cublasHandle_t handle{};
   half *wo = nullptr, *ot = nullptr, *dt = nullptr;
@@ -288,6 +329,7 @@ void bench(FILE* file, int mode = 0) {
   cudaEvent_t start, stop;
   CK(cudaEventCreate(&start));
   CK(cudaEventCreate(&stop));
+  std::vector<T> timedLast;
   std::vector<float> times;
   for (int j = 0; j < 13; ++j) {
     CK(cudaMemcpyAsync(act, initial, len * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
@@ -302,6 +344,13 @@ void bench(FILE* file, int mode = 0) {
     if (solo) {
       std::vector<T> output(2 * len);
       CK(cudaMemcpy(output.data(), z, output.size() * sizeof(T), cudaMemcpyDeviceToHost));
+      if (persistent) {
+        if (j == 0) timedLast = output;
+        else if (memcmp(timedLast.data(), output.data(), output.size() * sizeof(T))) {
+          fprintf(stderr, "SwiGLU graph changed across repeats at %d rows\n", rows);
+          exit(3);
+        }
+      }
       if (fwrite(output.data(), sizeof(T), output.size(), file) != output.size()) exit(4);
       continue;
     }
@@ -314,11 +363,30 @@ void bench(FILE* file, int mode = 0) {
   if (solo) {
     // All timed launches reuse z. Check each weight set separately as well.
     std::vector<T> output(2 * len);
+    half* ref = nullptr;
+    std::vector<half> expected;
+    if (persistent) {
+      expected.resize(2 * len);
+      CK(cudaMalloc(&ref, expected.size() * sizeof(half)));
+    }
     for (int i = 0; i < blocks; ++i) {
       upProject(i);
+      if constexpr (!E8) if (persistent) {
+        referenceUp<<<dim3(I / 32, (rows + 15) / 16), 128, 0, STREAM>>>(x, raw + i * size, ref, rows);
+        CK(cudaMemcpyAsync(expected.data(), ref, expected.size() * sizeof(half), cudaMemcpyDeviceToHost, STREAM));
+      }
       CK(cudaMemcpyAsync(output.data(), z, output.size() * sizeof(T), cudaMemcpyDeviceToHost, STREAM));
       CK(cudaStreamSynchronize(STREAM));
+      if (persistent && (memcmp(expected.data(), output.data(), expected.size() * sizeof(half)) ||
+                         (i == blocks - 1 && memcmp(expected.data(), timedLast.data(), expected.size() * sizeof(half))))) {
+        fprintf(stderr, "SwiGLU mismatch at %d rows, block %d\n", rows, i);
+        exit(3);
+      }
       if (fwrite(output.data(), sizeof(T), output.size(), file) != output.size()) exit(4);
+    }
+    if (persistent) {
+      CK(cudaFree(ref));
+      CK(cudaFree(raw));
     }
   }
   std::sort(times.begin(), times.end());
@@ -341,16 +409,15 @@ static void checkPersistentUp() {
   constexpr int D = 768, I = 1536, W = D * 2 * I, rows = 34 * 192;
   auto x = init<T>(rows * D, E8 ? 24.f : 1.5f);
   auto raw = init<half>(W, 1.f / 32);
-  T *gate8, *gate32, *reference, *candidate;
+  T *gate8, *gate32 = nullptr, *reference, *candidate;
   CK(cudaMalloc(&gate8, W * sizeof(T)));
-  CK(cudaMalloc(&gate32, W * sizeof(T)));
+  if constexpr (E8) CK(cudaMalloc(&gate32, W * sizeof(T)));
   CK(cudaMalloc(&reference, (rows + 16) * I * sizeof(T)));
   CK(cudaMalloc(&candidate, (rows + 16) * I * sizeof(T)));
   if constexpr (E8) {
     upsw90::packUpW8K<<<W / 256, 256, 0, STREAM>>>(raw, gate32, 256.f, D, I);
   } else {
     upsw90::packUpW16K<<<W / 256, 256, 0, STREAM>>>(raw, gate8, D, I, 2, true, true);
-    upsw90::packUpW16K<<<W / 256, 256, 0, STREAM>>>(raw, gate32, D, I, 2, false);
   }
   std::vector<T> a((rows + 16) * I), b(a.size());
   for (int tiles : {7, 14, 21, 34}) {
@@ -372,7 +439,7 @@ static void checkPersistentUp() {
         if (tiles == 7) upsw90::runCt(x, gate8, candidate, m, 1.f / 4096, 4.f);
         else dgemm90::launchTokenUp8(x, gate8, candidate, m, 1.f / 4096, 4.f);
       } else {
-        upsw90::launchPersF16<128, 4>(x, gate32, reference, m, D, I);
+        referenceUp<<<dim3(I / 32, m / 16), 128, 0, STREAM>>>(x, raw, reference, m);
         dgemm90::launchTokenProduct<true>(x, gate8, candidate, m);
       }
       CK(cudaStreamSynchronize(STREAM));

@@ -396,6 +396,37 @@ The runner removes its temporary outputs on exit.
   probes. At 588 in half precision one faster kernel rose from
   260 to 265 mJ. The board counter covers other activity too.
 
+### Check gains across 200–1,400 tokens
+
+A change can win at a longer length even if 261 is flat. Keep
+the title metrics above. Report the individual gains and a
+separate seven-length geometric mean in the body. For small
+changes, compare against the parent in alternating order at
+the affected lengths. Check for regressions in the other mode.
+
+This local AF3 sweep uses 200-token increments. It varies chain
+count along with length by using one to seven copies of the first
+200 aligned columns of the 5caj MSA. Each input is a single
+complex. The published range alone does not establish that the
+other group used these exact sizes or compositions.
+
+```bash
+python3 dev/astra/prepare_sweep.py "$work/lengths"
+python3 dev/astra/sweep.py --ref "$baseline_28175e1" --new ./cf-af3 \
+    --inputs "$work/lengths" --bundle "$bundle" \
+    --results "$work/sweep" --lock /tmp/cf-lock
+```
+
+The runner discards one warmup, then takes the median of three
+warm forward calls per mode. It checks MSA depth, passes, steps,
+samples and repeatability within each mode. It removes prediction
+files after hashing and stores small JSON records with stage
+timings and hashes. Repeat the command with the same arguments
+to resume. Use a fresh results directory when changing the GPU
+or weights. Each length has equal weight in the geometric mean.
+Use the separate launch audit in [ops.md](../probes/ops.md)
+to check for narrow instructions.
+
 ## 5. Experiments worth repeating only with a new premise
 
 | Temptation | What happened here | What would change the decision |

@@ -30,9 +30,12 @@ if [[ ${1:-} == persistent ]]; then
   for n in 522 783 1305; do
     for layout in 0 1 1 0; do
       CHAIN_N="$n" CHAIN_PERSISTENT="$layout" "$d/probe" 16 "$d/result"
-      if [[ -f $d/ref ]]; then cmp "$d/ref" "$d/result"; else mv "$d/result" "$d/ref"; fi
+      # Each precision has its own arithmetic. The persistent arm also
+      # checks all 24 outputs against a separate warp-level reference.
+      ref="$d/ref-$layout"
+      if [[ -f $ref ]]; then cmp "$ref" "$d/result"; else mv "$d/result" "$ref"; fi
     done
-    rm "$d/ref"
+    rm "$d/ref-0" "$d/ref-1"
   done
   exit 0
 fi

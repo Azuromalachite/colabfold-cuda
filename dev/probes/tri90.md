@@ -573,11 +573,15 @@ The projection uses independent random inputs and weights. For
 graph dependencies also compare a warm forward in each precision.
 See the [PTX and CUDA checks](../astra/HOPPER.md#read-the-ptx-isa-alongside-the-cuda-programming-guide).
 
-To compare 16-bit direct stores against the generic 32-channel packing,
-run the following probe. It checks every weight set byte for byte at
-522, 783 and 1305 tokens. The generic reference uses a different tile
-schedule, so use a binary built from the parent revision for speedups
-against the previous persistent kernel.
+The half kernel now uses FP16 accumulation and packed SiLU. The
+persistent probe checks the result for all 24 sets of raw weights
+against a separate warp-level mma.sync implementation at 522, 783
+and 1305 tokens. It also checks repeated graph launches and compares
+the last graph result with the independently computed last block.
+The generic 32-channel layout uses FP32 accumulation and times a
+different schedule. Compare repetitions within each arithmetic mode.
+For speedups against the previous persistent kernel, use the parent
+revision's binary.
 
 ```bash
 TMPDIR=/dev/shm flock /tmp/cf-lock bash dev/probes/diff_chain.sh persistent

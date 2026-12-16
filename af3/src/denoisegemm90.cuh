@@ -1155,6 +1155,50 @@ struct QkvP {
 };
 template<bool Swi> using TokenP = std::conditional_t<Swi, CtP, QkvP>;
 
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+// Packed SiLU(a) * value = (a/2 + a/2 * tanh(a/2)) * value.
+__device__ __forceinline__ uint32_t packedGate(uint32_t a, uint32_t v) {
+  uint32_t h, t, y;
+  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h) : "r"(a), "r"(0x38003800u));
+  asm("tanh.approx.f16x2 %0, %1;" : "=r"(t) : "r"(h));
+  asm("fma.rn.f16x2 %0, %1, %2, %1;" : "=r"(y) : "r"(h), "r"(t));
+  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(y) : "r"(y), "r"(v));
+  return y;
+}
+
+// FP16 accumulator form adapted from Opus and Neon (0afec360).
+template <int SD>
+__device__ __forceinline__ void wgmma_ss_n192k16_f16h(uint32_t (&d)[48], uint64_t da, uint64_t db) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n192k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+      "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47}, %48, %49, 0, 1, 1, 0, 0;\n"
+      : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]),"=r"(d[4]),"=r"(d[5]),"=r"(d[6]),"=r"(d[7]),
+        "=r"(d[8]),"=r"(d[9]),"=r"(d[10]),"=r"(d[11]),"=r"(d[12]),"=r"(d[13]),"=r"(d[14]),"=r"(d[15]),
+        "=r"(d[16]),"=r"(d[17]),"=r"(d[18]),"=r"(d[19]),"=r"(d[20]),"=r"(d[21]),"=r"(d[22]),"=r"(d[23]),
+        "=r"(d[24]),"=r"(d[25]),"=r"(d[26]),"=r"(d[27]),"=r"(d[28]),"=r"(d[29]),"=r"(d[30]),"=r"(d[31]),
+        "=r"(d[32]),"=r"(d[33]),"=r"(d[34]),"=r"(d[35]),"=r"(d[36]),"=r"(d[37]),"=r"(d[38]),"=r"(d[39]),
+        "=r"(d[40]),"=r"(d[41]),"=r"(d[42]),"=r"(d[43]),"=r"(d[44]),"=r"(d[45]),"=r"(d[46]),"=r"(d[47])
+      : "l"(da), "l"(db));
+  } else {
+    asm volatile(
+      "wgmma.mma_async.sync.aligned.m64n192k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+      "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+      "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47}, %48, %49, 1, 1, 1, 0, 0;\n"
+      : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),
+        "+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[14]),"+r"(d[15]),
+        "+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),
+        "+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31]),
+        "+r"(d[32]),"+r"(d[33]),"+r"(d[34]),"+r"(d[35]),"+r"(d[36]),"+r"(d[37]),"+r"(d[38]),"+r"(d[39]),
+        "+r"(d[40]),"+r"(d[41]),"+r"(d[42]),"+r"(d[43]),"+r"(d[44]),"+r"(d[45]),"+r"(d[46]),"+r"(d[47])
+      : "l"(da), "l"(db));
+  }
+}
+
+#endif
 // Half QKVG and half or FP8 SwiGLU at five samples on 114 SMs. Adapted from the persistent
 // producer/consumer schedule in da55884f. A 192-row tile gives
 // 224, 336 or 544 tiles at 522, 783 and 1305 tokens.
@@ -1229,15 +1273,30 @@ tokenProductK(const __grid_constant__ TokenP<Swi> p, half* out, float si, float 
   for (int tile = blockIdx.x; tile < count; tile += gridDim.x) {
     const int m0 = M * (tile / (3072 / N));
     const int n0 = N * (tile % (3072 / N));
-    float acc[N / 2];
+    // Only the persistent half SwiGLU uses half accumulation. QKVG
+    // and the FP8 SwiGLU retain the original FP32 accumulators.
+    constexpr bool narrow = Swi && !E8;
+    std::conditional_t<narrow, uint32_t[N / 4], float[N / 2]> acc;
+    auto packed = [&](auto first, uint32_t x0, uint32_t w0) {
+      if constexpr (narrow) {
+        wgmma_fence();
+        wgmma_ss_n192k16_f16h<decltype(first)::value>(acc, desc_sw128(x0), desc_sw128(w0));
+#pragma unroll
+        for (int j = 1; j < 4; ++j)
+          wgmma_ss_n192k16_f16h<1>(acc, desc_sw128(x0 + j * 32), desc_sw128(w0 + j * 32));
+        wgmma_commit();
+      }
+    };
     mbar_wait(full, phase);
     if constexpr (E8) stepFp8<N, 0>(acc, ax, aw);
+    else if constexpr (narrow) packed(std::false_type{}, ax, aw);
     else stepF16<N, 0>(acc, ax, aw);
 #pragma unroll
     for (int ch = 1; ch < panels; ++ch) {
       const int s = ch % ST;
       mbar_wait(full + s, phase ^ ((ch / ST) & 1));
       if constexpr (E8) stepFp8<N, 1>(acc, ax + s * A, aw + s * B);
+      else if constexpr (narrow) packed(std::true_type{}, ax + s * A, aw + s * B);
       else stepF16<N, 1>(acc, ax + s * A, aw + s * B);
       wgmma_wait<1>();
       if (lane == 0) qkvRelease(empty + (ch - 1) % ST);
@@ -1271,8 +1330,8 @@ tokenProductK(const __grid_constant__ TokenP<Swi> p, half* out, float si, float 
         const int row = m0 + wg * 64 + warp * 16 + (lane >> 2) + 8 * h;
         if (row >= p.M) continue;
         auto pair = [&](int t) {
-          const float* a = acc + 8 * t + 2 * h;
-          return pack_h2(upsw90::silu_(a[0]) * a[4], upsw90::silu_(a[1]) * a[5]);
+          const uint32_t* a = acc + 4 * t + h;
+          return packedGate(a[0], a[2]);
         };
 #pragma unroll
         for (int j = 0; j < N / 64; ++j) {

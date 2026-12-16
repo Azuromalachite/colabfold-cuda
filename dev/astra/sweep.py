@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Warm AF3 timings for prepared MSA complexes, with one lock per length and mode."""
+import argparse
+from contextlib import ExitStack
+from hashlib import sha256
+import json
+from pathlib import Path
+from statistics import geometric_mean, median
+import subprocess
+from tempfile import TemporaryDirectory
+
+if __package__:
+    from .bench import STAGES, fold, stop, wait_for
+else:
+    from bench import STAGES, fold, stop, wait_for
+
+
+LENGTHS = tuple(range(200, 1401, 200))
+
+
+def measure(binary, bundle, inputs, n, half, repeats):
+    with TemporaryDirectory(prefix="astra-sweep-") as tmp, ExitStack() as stack:
+        path = Path(tmp)
+        stream = stack.enter_context((path / "server.log").open("w"))
+        cmd = [binary.resolve(), "-", f"--bundle={bundle.resolve()}", "--family=af3",
+               "--fold", "--fast", f"--serve={path}"]
+        if half:
+            cmd.append("--no-fp8")
+        process = subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT)
+        stack.callback(stop, process)
+        wait_for(process, path, lambda: "serving" in (path / "server.log").read_text())
+        times = []
+        for i in range(repeats + 1):
+            key = f"{i:04}"
+            values, hashes = fold(process, path, key, inputs.resolve())
+            log = (path / f"{key}.log").read_text()
+            if f"trunk: {n} tokens, 1024 MSA rows" not in log:
+                raise RuntimeError(f"Unexpected token count or MSA depth\n{log[:700]}")
+            if i == 0:
+                anchor = hashes
+            elif hashes != anchor:
+                raise RuntimeError(f"Non-repeatable outputs at {n} tokens on call {i}")
+            else:
+                times.append(values)
+        return {"tokens": n, "no_fp8": half, "binary_sha256": sha256(binary.read_bytes()).hexdigest(),
+                "input_sha256": sha256((inputs / "model.bin").read_bytes()).hexdigest(),
+                "output_sha256": {k: v.hex() for k, v in anchor.items()},
+                "timings_ms": times, "median_ms": dict(zip(STAGES, map(median, zip(*times))))}
+
+
+def report(directory):
+    ratios = [[], []]
+    print("tokens  ref_ms  default_ms  half_ms  default_x  half_x")
+    for n in LENGTHS:
+        rows = [json.loads((directory / f"{n}-{arm}.json").read_text())
+                for arm in ("ref", "default", "half")]
+        if (len({r["input_sha256"] for r in rows}) != 1 or any(r["tokens"] != n for r in rows)
+                or [r["no_fp8"] for r in rows] != [False, False, True]
+                or rows[1]["binary_sha256"] != rows[2]["binary_sha256"]):
+            raise ValueError(f"Inconsistent benchmark inputs or modes at {n}")
+        if n == LENGTHS[0]:
+            binaries = [r["binary_sha256"] for r in rows]
+        if binaries != [r["binary_sha256"] for r in rows]:
+            raise ValueError(f"Executable changed at {n}")
+        ref, default, half = [r["median_ms"]["total"] for r in rows]
+        for col, val in zip(ratios, (default, half)):
+            col.append(ref / val)
+        print(n, ref, default, half, *(f"{col[-1]:.5f}" for col in ratios))
+    print("geomean", *(f"{geometric_mean(col):.5f}" for col in ratios))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ref", type=Path, required=True)
+    parser.add_argument("--new", type=Path, required=True)
+    parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument("--inputs", type=Path, required=True)
+    parser.add_argument("--results", type=Path, required=True)
+    parser.add_argument("--lock", type=Path)
+    parser.add_argument("--repeats", type=int, default=3)
+    args = parser.parse_args()
+    if args.repeats < 1:
+        parser.error("--repeats must be positive")
+    args.results.mkdir(parents=True, exist_ok=True)
+    for n in LENGTHS:
+        inputs = args.inputs / str(n)
+        arms = [("ref", args.ref), ("default", args.new), ("half", args.new)]
+        for arm, binary in arms:
+            result = args.results / f"{n}-{arm}.json"
+            if result.exists():
+                row = json.loads(result.read_text())
+                if (row["binary_sha256"] != sha256(binary.read_bytes()).hexdigest()
+                        or row["input_sha256"] != sha256((inputs / "model.bin").read_bytes()).hexdigest()
+                        or len(row["timings_ms"]) != args.repeats):
+                    raise ValueError(f"Stale result {result}. Use a fresh results directory.")
+                continue
+            with ExitStack() as stack:
+                if args.lock:
+                    import fcntl
+                    lock = stack.enter_context(args.lock.open("a"))
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                row = measure(binary, args.bundle, inputs, n, arm == "half", args.repeats)
+                temp = result.with_suffix(".tmp")
+                temp.write_text(json.dumps(row, indent=2) + "\n")
+                temp.replace(result)
+            print(n, arm, row["median_ms"], flush=True)
+    report(args.results)
+
+
+if __name__ == "__main__":
+    main()

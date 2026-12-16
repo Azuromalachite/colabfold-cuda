@@ -1,0 +1,36 @@
+"""CPU checks for AF3 sweep inputs and reported speedups."""
+import io
+import json
+from contextlib import redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from dev.astra import prepare_sweep, sweep
+
+
+class SweepTest(unittest.TestCase):
+    def test_alignment(self):
+        row = "A" * 198 + "ab-BcD"
+        self.assertEqual(list(prepare_sweep.crop([">x", row])), [">x", "A" * 198 + "ab-B"])
+        with self.assertRaises(ValueError):
+            list(prepare_sweep.crop(["A" * 199 + "ab"]))
+
+    def test_ratios_and_identity(self):
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            for n in sweep.LENGTHS:
+                for arm, ms in [("ref", n), ("default", n / (128 if n == 200 else 1)), ("half", n / 3)]:
+                    row = dict(input_sha256=str(n), tokens=n, no_fp8=arm == "half",
+                               binary_sha256="old" if arm == "ref" else "new", median_ms={"total": ms})
+                    (root / f"{n}-{arm}.json").write_text(json.dumps(row))
+            with redirect_stdout(io.StringIO()) as out:
+                sweep.report(root)
+            self.assertEqual(out.getvalue().splitlines()[-1], "geomean 2.00000 3.00000")
+            path = root / "800-half.json"
+            original = json.loads(path.read_text())
+            for key, value in [("tokens", 42), ("input_sha256", "other"), ("no_fp8", False),
+                               ("binary_sha256", "other")]:
+                path.write_text(json.dumps({**original, key: value}))
+                with redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
+                    sweep.report(root)

@@ -14611,3 +14611,129 @@ The additional arithmetic change needs its own release checks.
 The pre-push check then found cpp/ 699f4f6. It adds ESM-C
 300M/600M download entries in featurise/fetch.h. Relinked the
 host objects for this pin and repeated the release checks.
+
+### H100A AF3 diffusion, packed half SwiGLU
+
+Parent dfe95c76. Use the FP16 accumulator form of m64n192k16
+from 0afec360 for the persistent half SwiGLU. Each lane holds 48
+packed accumulator registers instead of 96 float registers. Keep
+the gate and value packed through tanh, FMA, multiplication and
+the direct stores. Only this kernel's text changed among the
+1,369 AF3 GPU functions. QKVG and the FP8 SwiGLU retain FP32
+accumulation. All steps, samples and products remain in place.
+
+The independent reference reads the original weights with one
+warp per 16 × 8 tile. It uses mma.sync and half2 intrinsics.
+The check-up probe matched every byte on 36 padded half row
+counts and 139 FP8 cases including guard rows. The persistent
+probe checked all 24 sets of weights at 522/783/1305 and the
+last result of the timed graph. Median times averaged across
+the two persistent arms were 27.11/39.31/68.74 µs, or
+1.59/1.54/1.66× the 17.07/25.60/41.45 µs scheduled tensor floor.
+The generic FP32-accumulating arm is a separate timing control.
+
+The release passed AF3, EF2 and AF2 gates with local CCD and
+cpp/ 699f4f6. Seed spread against 704870d2 with LF_E8_SAT=1,
+12 seeds and five samples each passed both modes at 261 and
+522 with zero ceiling hits. One-sided p values, default/half,
+were 0.277/0.455 at 261, 0.633/0.484 at 522 and 0.420/0.364
+for the individual chains at 522. The 531-token ATP check
+covered 33 bonds on each of 40 predictions from eight seeds.
+Mean/max RMS bond error in half was 0.04662/0.06501 Å, compared
+with 0.04719/0.08063 Å before the direct-store work.
+
+H100 PCIe, one complex, 1,024 MSA rows, 11 passes, 200 steps,
+five samples. Warm forward medians in ms, dfe95c76 → packed,
+BAAB after a warmup block, three measured blocks at 261 and
+522, one at the longer lengths. Both ratios use the original
+cached default 28175e1 reference.
+
+| Tokens | Baseline | Default | --no-fp8 | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 766.15 → 766.25 | 932.10 → 933.45 | 1.7896 | 1.4691 |
+| 522 | 4217.0 | 2320.25 → 2321.65 | 2724.55 → 2715.65 | 1.8164 | 1.5529 |
+| 783 | 9491.3 | 5248.65 → 5262.60 | 6172.40 → 6155.65 | 1.8035 | 1.5419 |
+| 1305 | 28802.1 | 17526.85 → 17529.25 | 19022.95 → 18988.00 | 1.6431 | 1.5169 |
+
+Geometric means 1.7617× and 1.5198×. No default launches of
+the changed kernel and no launches at 261. At the other three
+lengths the half diffusion medians improved by 8.00, 13.50
+and 44.60 ms. All traces resolved, with zero narrow instructions
+under --no-fp8. Checked 1,824 output file hashes, across arms
+for controls and within each arm for changed arithmetic.
+
+#### Additional seven-size AF3 comparison
+
+The local grid uses one to seven copies of the 200-column 5caj
+alignment, so chain count varies with token count. The other
+group's length range and typical number of sizes do not specify
+their exact inputs. The 600 and 1400 model.bin files matched
+the previous fixtures. One warmup and three measured calls per
+length and mode, same MSA depth, passes, steps and samples as
+above. The reference is a fresh default run of 28175e1 on each
+input. Each ratio enters the geometric mean once.
+
+| Tokens | Baseline ms | Default ms | --no-fp8 ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 617.9 | 719.5 | 1.52581 | 1.31035 |
+| 400 | 2683.3 | 1540.9 | 1784.8 | 1.74138 | 1.50342 |
+| 600 | 5493.6 | 3306.1 | 3795.4 | 1.66166 | 1.44744 |
+| 800 | 9790.2 | 5730.8 | 6575.9 | 1.70835 | 1.48880 |
+| 1000 | 15623.0 | 9551.4 | 10341.2 | 1.63568 | 1.51075 |
+| 1200 | 23465.0 | 14566.9 | 15525.9 | 1.61084 | 1.51135 |
+| 1400 | 33648.5 | 20392.7 | 22161.4 | 1.65003 | 1.51834 |
+
+Geometric means 1.64640× and 1.46836×. All seven --no-fp8
+traces resolved every kernel with zero narrow instructions
+across 381,980 launches. Only 800 tokens used this kernel on
+this grid, 4,800 calls. In a separate parent comparison at
+800 with three measured BAAB blocks the half forward fell
+from 6594.75 to 6580.10 ms, with diffusion 1520.50 → 1507.95 ms.
+Diffusion improved in all three blocks, full time in two.
+The other six lengths and default are controls. The 261-token
+and four-length figures in commit titles retain their prior
+definitions. See dev/astra/TECHNIQUES.md for reproduction.
+
+The shared cpp/ pin advanced from 699f4f6 to 80ff43a while
+timing. It changes the ESMFold2-fast fetch table. AF3 here
+uses a fixed local bundle and prepared inputs.
+
+### H100A triangle-input edge rotation
+
+Compared Opus fe5bba1b with the row shift from Neon 52335ae2
+and the existing three-warpgroup schedule. The ideal BF16 read
+and two FP8 writes at 1.949 TB/s cost 17.90/71.58 µs at 261/522
+before padding and weight reads. Typical measured times were
+37/137 µs, about 2.07/1.91× that floor.
+
+* Delaying the weight wait until the first product gave
+  0.998–1.005× at both lengths across the two orientations and
+  precisions. Moving short tiles into the preceding wave gave
+  1.029–1.033× for FP8 in the initial isolated tests. Doing
+  both gave 1.013–1.027×. The half row shift gave 1.006–1.007×
+  at 261 in isolation but increased full forward time by
+  4.30 ms on the first combined run. The repeat was flat with
+  a 2.45 ms increase in the trunk.
+* Compared direct rotation, extra predicates and a tile swap
+  with and without masks, with both warm and cold cache probes.
+  The swap averaged 1.009/0.985× with masks at 261/522.
+  Extra predicates gave 0.996/0.986× and simple rotation
+  1.026/1.011×. Both rotations matched all 86 masked input
+  comparisons in the eligible windows, 193–207, 257–268 and
+  513–528, including the transposed direction.
+* Against packed half SwiGLU alone, three ABBA blocks after
+  warmup per case. Simple rotation changed the full FP8 forward
+  by +0.30/−0.90 ms at 261/522. The extra predicates gave
+  −1.30/+1.10 ms. The two versions' half controls moved by
+  +0.95/−0.20 and −0.95/−0.20 ms. Neither schedule earned a
+  consistent win. Keep the existing edge order.
+
+The 80ff43a update changes which weights ESMFold2-fast 600M
+and 300M fetch by default. The prior EF2 H100 gate used int5
+and int3 bundles. Seven of the eight 600M cold cases moved
+with the published int8 files, as in main a9119cf4. Re-recorded
+the H100 PCIe EF2 reference with the parent dfe95c76 CUDA objects
+linked to 80ff43a. All 24 PDB and confidence files from the
+eight cases matched the release byte for byte. No tolerance
+changes. All 1,369 AF3 GPU functions were byte-identical
+before and after relinking.
