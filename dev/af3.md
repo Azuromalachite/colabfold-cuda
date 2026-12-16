@@ -17002,3 +17002,37 @@ Drop this variant. The small gain on long inputs would require a
 second copy of the pipeline and handling register redistribution
 and barrier reuse on retry. No seed-spread or release validation
 was performed for this rejected prototype.
+
+### Independent producer warps for long fixed streams on H100 PCIe
+
+At bf7490ed, one lane issued all TMA transfers for the four consumer
+warpgroups. Tried sharing the work among the four existing producer
+warps. No extra threads. Measured full synthetic grids with flash-stream
+and flash16, FLASH_VARY=1 FLASH_QBIAS=1 TRI90_SOAK_MS=150,
+--short-batches --check --check-repeats 3. Each ratio divides summed
+control time by candidate time over 40 alternating pairs of two launches.
+All 64 comparisons matched byte for byte.
+
+| Producer schedule | Default 1000 | Default 1400 | Half 1000 | Half 1400 |
+|---|---:|---:|---:|---:|
+| Dedicated Q, one tile loader | 0.999 | 1.003 | 0.999 | 0.993 |
+| Dedicated Q, two loaders by slot | 0.998 | 0.994 | 1.000 | 0.996 |
+| Dedicated Q, three loaders by slot | 0.990 | 0.997 | 0.996 | 0.991 |
+| Four loaders by slot, first also loads Q | 0.997 | 0.986 | 0.994 | 0.989 |
+| Q, bias, K/V with shared ready barrier | 0.998 | 0.999 | 1.002 | 0.997 |
+| Separate loader per bias plane | 0.993 | 0.997 | 0.995 | 0.992 |
+| Separate bias ready barrier | 0.998 | 0.998 | 0.984 | 0.983 |
+| Return bias after matrix loads | 0.982 | 0.991 | 0.980 | 0.973 |
+| Return bias after QK | 0.877 | 0.888 | 0.834 | 0.769 |
+| Independent bias ready and return barriers | 0.989 | 0.986 | 0.940 | 0.942 |
+
+Also tried 544-thread named barriers per ring slot, with the loader
+warp waiting and all consumer warps arriving. Combined both run orders
+by geometric mean. One, two and four loaders gave 0.989–1.000,
+0.989–1.001 and 0.989–1.001 respectively across the four cases.
+
+At 1400 the standalone Q warp took 5336 and 5715 us, 2.43x and 2.26x
+the estimated L2 floors of 2194 and 2532 us. The 1.003 summed ratio
+also had a 1.000 median ratio. Keep the existing loader. More issue
+parallelism gave no consistent gain and the separate returns added
+synchronization to every tile.
