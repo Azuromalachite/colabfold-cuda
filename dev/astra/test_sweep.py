@@ -66,7 +66,23 @@ class SweepTest(unittest.TestCase):
             path = root / "800-half.json"
             original = json.loads(path.read_text())
             for key, value in [("tokens", 42), ("input_sha256", "other"), ("no_fp8", False),
-                               ("binary_sha256", "other")]:
+                               ("approx", True), ("binary_sha256", "other")]:
                 path.write_text(json.dumps({**original, key: value}))
                 with redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
                     sweep.report(root)
+
+    def test_approx_report(self):
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            for n in sweep.LARGE_LENGTHS:
+                for arm in ("ref", "default", "half"):
+                    row = dict(input_sha256=str(n), tokens=n, no_fp8=arm == "half",
+                               binary_sha256=arm == "ref", median_ms={"total": n}, approx=arm != "ref")
+                    (root / f"{n}-{arm}.json").write_text(json.dumps(row))
+            with redirect_stdout(io.StringIO()) as out:
+                sweep.report(root, large=True)
+            self.assertIn("--approx", out.getvalue())
+            path = root / "2048-ref.json"
+            path.write_text(json.dumps({**json.loads(path.read_text()), "approx": True}))
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "--approx"):
+                sweep.report(root, large=True)

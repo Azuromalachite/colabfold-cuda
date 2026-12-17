@@ -263,3 +263,82 @@ attention and atom QKV on NEON. Tracing inflated the intervals
 ending at augmentAndPreCopyStepK on NEON by enough to reverse the
 overall diffusion ranking. Use the untraced paired calls above
 for the gap. This comparison measures speed only.
+
+### After five-sample atom projection sharing
+
+Repeated the 261-token warm comparison using ASTRA 6f1d609c
+and NEON 89061c9f on the 350 W H100 PCIe. Same prepared 5CAJ A
+MSA, 11 passes, 200 steps, five samples. One warmup ABBA then
+three measured ABBA blocks in each mode. Stage and total medians
+are computed independently. These are latency comparisons only.
+
+| Mode | Build | Trunk ms | Diffusion ms | Confidence ms | Total ms |
+|---|---|---:|---:|---:|---:|
+| Default | ASTRA | 338.95 | 384.30 | 13.80 | 763.20 |
+| Default | NEON | 311.20 | 357.25 | 12.20 | 698.25 |
+| Half | ASTRA | 388.90 | 465.60 | 16.00 | 885.20 |
+| Half | NEON | 371.15 | 432.60 | 13.60 | 824.90 |
+
+ASTRA took 9.30% longer in default and 7.31% longer in half.
+NEON saved 65.80, 66.55 and 69.70 ms per paired block in default
+and 57.20, 54.50 and 61.65 ms in half. The largest half difference
+is in diffusion at 33 ms. The two main stages contribute about
+equally to the default gap.
+
+### Seven-size sweep on the same PCIe card
+
+Compared ASTRA 6f1d609c and NEON 89061c9f default mode with the
+same cached 28175e1 reference. The prepared input hashes match
+for all seven sizes. Each binary ran a warmup and two timed
+forwards per size. These are separate sweeps, so differences
+include session variation. Positive gaps are milliseconds longer
+for ASTRA. The reference and both builds used 11 trunk passes,
+five samples, and 200 diffusion steps.
+
+| Tokens | ASTRA ms | NEON ms | Trunk gap ms | Diffusion gap ms |
+|---:|---:|---:|---:|---:|
+| 200 | 585.65 | 512.60 | 23.95 | 49.55 |
+| 400 | 1498.70 | 1392.15 | 17.50 | 84.20 |
+| 600 | 2880.75 | 2670.05 | 110.55 | 89.10 |
+| 800 | 4916.20 | 4611.05 | 169.50 | 117.50 |
+| 1000 | 7738.35 | 7130.45 | 389.95 | 187.05 |
+| 1200 | 11357.80 | 10823.15 | 433.10 | 68.25 |
+| 1400 | 17443.85 | 14800.65 | 2374.45 | 153.15 |
+
+The geometric mean speedups are 1.89597× and 2.07789×. ASTRA
+takes 9.60% longer by geometric mean. At 200 and 400 diffusion
+contributes the largest difference. At 1400 the trunk contributes
+90% of the difference. The FP8 dispatch changes above 1280 on
+ASTRA, so compare both sides of that boundary.
+
+### Where the 1400 default gap comes from
+
+Two forward calls per binary under CUPTI, same 11 passes and
+200 steps × 5 samples. Used dev/astra/spans.py on the second
+call. Times in µs average 423 interior pairformer intervals over
+the last nine graph replays. The transition column includes the
+column output. The bridge includes row output and column input.
+
+| Build | Through row input | Row | Bridge | Column | Transition | Whole block |
+|---|---:|---:|---:|---:|---:|---:|
+| ASTRA 6f1d609c | 6562.1 | 6102.6 | 1701.2 | 6154.0 | 2011.1 | 22531.0 |
+| NEON 89061c9f | 5753.7 | 4758.0 | 1800.6 | 4806.8 | 1867.5 | 18988.8 |
+
+The two attention intervals save 2691.8 µs per block for NEON,
+76.0% of its 3542.2 µs advantage. The trace shows 2368 launches
+of queryQuadK on ASTRA and of streamRows8_4x4K on NEON across
+the two calls. The ASTRA bridge is 99.4 µs faster. Test the
+four-row attention schedule with the existing bridge. The
+older 1400 rejection in dev/af3.md predates the packed exponential.
+
+The completed seven-size half sweep gave 1.62826× for ASTRA and
+1.73266× for NEON. In a separate same-card 261-token ABBA against
+WARP fcf5297f, ASTRA 6f1d609c took 748.40 vs 733.60 ms default
+and 883.30 vs 887.70 ms half. This predates the AF3 `--approx`
+switch. Keep the historical packed attention results separate from
+the unflagged hardware exponential going forward.
+
+WARP fcf5297f on this same PCIe H100 reached 2.02055× default
+and 1.67495× half over the seven sizes. Relative to WARP, the
+historical ASTRA build took 6.57% longer default and 2.87% longer
+half by geometric mean. The 261-token difference understates this gap.

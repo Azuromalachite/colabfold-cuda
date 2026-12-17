@@ -1,6 +1,6 @@
 // AlphaFold 3 in CUDA - the driver.
 //
-//   af3 <data-dir> --weights=<dir> --family=<model> [--exact] [--out=fold.pdb] ...
+//   af3 <data-dir> --weights=<dir> --family=<model> [--exact|--approx] [--out=fold.pdb] ...
 //
 // Reads <data-dir>/model.{idx,bin} (cpp/featurise/af3-featurise) and folds it: the fast path by default, --exact the
 // float32 one; a seam the input carries an oracle for is checked on the way.
@@ -118,7 +118,7 @@ static bool applyRunDefaults(const std::string& family, bool setR, bool setS, bo
 }
 
 static int foldMain(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --weights=<dir> --family=<model> [--exact] [--out=fold.pdb]\n"); return 1; }
+  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --weights=<dir> --family=<model> [--exact|--approx] [--out=fold.pdb]\n"); return 1; }
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
   // a fixed amount kept spare beside a whole form, not a fraction of the card (common.cuh, MEM_RESERVE)
@@ -135,6 +135,7 @@ static int foldMain(int argc, char** argv) {
   // the MSA rows a trunk pass reads at most: AlphaFold 3's num_msa, which every model of its lineage keeps (Boltz-2
   // subsamples to 1024 too); the featuriser's --max-msa sets fewer, and more is refused (runInput)
   int msaCap = 1024;            // (a family's own where its dialect says: msaDepth, set once the input is read)
+  bool approx = false;
   bool fast = false, profile = false; int steps = 200, recycles = 3, samples = 1; double recycleTolerance = 0;   // 3 recycles: the page's default
   DiffusionOptions diffusion;     // --schedule=geometric, --update=exponential, --no-churn (sampler.cuh)
   // --af3-defaults: AlphaFold 3's own run_alphafold.py settings - 10 recycles (11 trunk passes) and
@@ -149,11 +150,12 @@ static int foldMain(int argc, char** argv) {
   std::string serveDir;     // --serve=DIR: stay up, the weights resident, folding each job dropped in DIR
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
-    for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
+    for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); approx |= !strcmp(argv[i], "--approx"); }
+    if (ex && approx) { fprintf(stderr, "--approx and --exact cannot be combined\n"); return 1; }
     if (ex && fa) { fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1; }
     if (!ex) fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = true; }
   for (int i = 2; i < argc; ++i) {
-    if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact")) {}   // (above)
+    if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact") || !strcmp(argv[i], "--approx")) {}   // (above)
     else if (!strcmp(argv[i], "--stages")) STAGES = true;
     else if (!strcmp(argv[i], "--fold")) {}    // (accepted: every fold folds - the worker, the gates and the standalone pass it)
     else if (!strcmp(argv[i], "--profile")) profile = true;
@@ -312,6 +314,9 @@ static int foldMain(int argc, char** argv) {
       }
     }
   }
+  fl90::approx = approx && tin90::af3;
+  tc5a::hardwareExp = family == "af3" && !fl90::approx;
+  tk90::linearPV = fl90::approx && !getenv("AF3_DISABLE_TOK_LINEAR");
   atomAggregate16 = tin90::af3 && !getenv("AF3_DISABLE_AGGR16");
   tout90::foldRow = tin90::af3 && !getenv("AF3_DISABLE_FOLD_ROW");
   SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
@@ -1398,11 +1403,13 @@ static int foldMain(int argc, char** argv) {
     // only where it is the server's. 🔴 ANY OTHER FLAG IS REFUSED BY NAME: this loop had no else, so --af3-defaults,
     // --recycle-tolerance, --save-* and --chai-second-order handed to a server (cf-af3 --server=<dir>) folded as
     // though they were not there
+    const bool approx0 = approx;
     const int steps0 = steps, recycles0 = recycles, samples0 = samples;
     const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const DiffusionOptions diffusion0 = diffusion;
     const bool embeddings0 = saveEmbeddings, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
     const std::string msaDraw0 = MSA_DRAW;
     serveJobs(serveDir, "af3", [&](const std::string& input, const std::vector<std::string>& flags) {
+      approx = approx0;
       steps = steps0; recycles = recycles0; samples = samples0; out = "fold.pdb"; SAMPLER_SIGMA_MAX = sigmaMax0;
       MSA_DRAW = msaDraw0;
       diffusion = diffusion0; recycleTolerance = tolerance0;
@@ -1427,6 +1434,10 @@ static int foldMain(int argc, char** argv) {
         else if (f == "--save-distogram") saveDistogram = true;
         else if (f == "--chai-second-order") CHAI_SECOND_ORDER = true;
         else if (f == "--fold") {}
+        else if (f == "--approx") {
+          if (!fast) { fprintf(stderr, "--approx and --exact cannot be combined\n"); return 1; }
+          approx = true;
+        }
         else if (f == "--fast" || f == "--exact") {
           if ((f == "--exact") == fast) {
             fprintf(stderr, "%s: this server folds on the %s path - start one with%s --exact for this fold\n", f.c_str(),
@@ -1437,7 +1448,7 @@ static int foldMain(int argc, char** argv) {
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
                           "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --msa-draw, --recycle-tolerance, --save-*, "
-                          "--chai-second-order); the rest are the server's, given when it starts\n", f.c_str());
+                          "--chai-second-order, --approx); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
       }
@@ -1492,6 +1503,16 @@ int main(int argc, char** argv) {
     mg::launch(world);
   }
   lf::standalone::WIDE_TOKENS = true;
-  if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af3", argc, argv, foldMain);
+  if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) {
+    const int code = lf::standalone::main("af3", argc, argv, foldMain);
+    for (int i = 1; i < argc; ++i) {
+      if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+        printf("\n  --approx                 opt into approximate AF3 attention and conditioning on supported protein grids\n"
+               "                           compatible with --no-fp8, incompatible with --exact\n");
+        break;
+      }
+    }
+    return code;
+  }
   return foldMain(argc, argv);
 }

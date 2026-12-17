@@ -37,11 +37,12 @@ def stop(process):
             process.wait()
 
 
-def fold(process, path, key, inputs, timeout=600):
+def fold(process, path, key, inputs, timeout=600, *, approx=False):
     output = path / key
     output.mkdir()
     job = path / "pending"
-    job.write_text(f"{inputs}\n--out={output}/fold.pdb\n--recycles=10\n--samples=5\n--seed=0\n")
+    flags = "--approx\n" if approx else ""
+    job.write_text(f"{inputs}\n--out={output}/fold.pdb\n--recycles=10\n--samples=5\n--seed=0\n{flags}")
     job.rename(path / f"{key}.job")
     done = path / f"{key}.done"
     wait_for(process, path, done.exists, timeout)
@@ -49,6 +50,10 @@ def fold(process, path, key, inputs, timeout=600):
     match = FOLD.search(log)
     if done.read_text().strip() != "0" or not match or re.search(r"\b(nan|inf)\b", log, re.I):
         raise RuntimeError(f"Invalid forward or protocol mismatch\n{log[-1800:]}")
+    return tuple(map(float, match.groups())), collect_hashes(output)
+
+
+def collect_hashes(output):
     files = {f.name: f for f in output.iterdir() if f.suffix in (".pdb", ".csv", ".json")}
     expected = {"fold_ranking_scores.csv"}
     for suffix in [""] + [f"_sample{i}" for i in range(5)]:
@@ -62,7 +67,7 @@ def fold(process, path, key, inputs, timeout=600):
             raise RuntimeError(f"Empty {name}")
         hashes[name] = sha256(file.read_bytes()).digest()
         file.unlink()
-    return tuple(map(float, match.groups())), hashes
+    return hashes
 
 
 def compare(args, half):
@@ -79,6 +84,8 @@ def compare(args, half):
                        "--family=af3", "--fold", "--fast", f"--serve={path}"]
             if half:
                 command.append("--no-fp8")
+            if arm == "B" and getattr(args, "approx", False):
+                command.append("--approx")
             process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT)
             stack.callback(stop, process)
             processes[arm] = process
@@ -116,7 +123,10 @@ def main():
     parser.add_argument("--blocks", type=int, default=3, help="timed blocks after one warmup block")
     parser.add_argument("--order", choices=("ABBA", "BAAB"), default="ABBA")
     parser.add_argument("--timing-only", action="store_true", help="allow differing output bytes")
+    parser.add_argument("--approx", action="store_true", help="enable --approx only for the new binary")
     args = parser.parse_args()
+    if args.approx:
+        print("Candidate uses --approx")
     if args.blocks < 1:
         parser.error("--blocks must be positive")
     baseline, default = compare(args, False)

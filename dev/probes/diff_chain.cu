@@ -237,7 +237,7 @@ void bench(FILE* file, int mode = 0) {
         half* scale = affine + 2 * r * D;
         auto kernel = !pipeline ? gatedAddAdaLnSamplesK<false, false, E8>
                                     : gatedAddAdaLnSamplesK<false, false, E8, true>;
-        diffpdl::launch(diffpdl::Norm, kernel, dim3(5, n), 96, 0, act, y, gate + r * D, ldg,
+        diffpdl::launch(diffpdl::Norm, kernel, dim3(5, n), 96, 0, static_cast<const unsigned*>(nullptr), act, y, gate + r * D, ldg,
             scale, scale + D, lds, reinterpret_cast<half*>(x), n, nullptr, nullptr, nullptr,
             nullptr, nullptr, E8 ? 16.f : 0.f);
       };

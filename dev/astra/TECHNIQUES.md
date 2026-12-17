@@ -733,3 +733,45 @@ At 600 the new schedule still won by 5.6%. Compare schedules with
 matched arithmetic and check bytes, then evaluate the approximation
 against the seed distribution in the full model. Keep the controls
 separate so a numerical change cannot hide a slower schedule.
+
+### Separating AF3 approximation measurements
+
+Use the usual AF3 invocation for the hardware exponential. Add
+`--approx` to opt into software exponentials on supported protein
+attention paths and grouped diffusion conditioning on eligible FP8
+grids. This includes the packed triangle exponential previously
+enabled by default. The unflagged fast path still uses mixed precision.
+`--exact` requests float32 and conflicts with `--approx`.
+
+| Flags | FP8 allowed | AF3 experimental approximations allowed |
+|---|---|---|
+| none | yes | no |
+| `--no-fp8` | no | no |
+| `--approx` | yes | yes |
+| `--approx --no-fp8` | no | yes |
+
+A resident worker starts each job with the startup setting. To mix
+modes, start without `--approx` and pass it only on selected requests.
+Use the command-level option for a whole batch. A flag permits eligible
+kernels, so some inputs take the same path under both settings.
+
+Run `dev/astra/approx.py --binary ./cf-af3 --bundle "$bundle" --input "$input" --cold`
+with a prepared 261- or 600-token protein on the 114-SM H100. This
+checks the conflict, compares hashes across alternating requests and
+checks recovery from a rejected opt-in. The cold checks compare both modes
+with single and two-input prepared batches under both precision policies.
+Run `bash dev/probes/exp2_range.sh` for the packed exponent range test.
+
+For speed, `bench.py --approx --timing-only` and `sweep.py --approx`
+apply the switch only to the candidate. Keep a separate results directory
+for each policy. Both candidate columns in an opt-in sweep use the flag.
+Compare each to the same unmodified 28175e1 reference. Record seed spread
+and clipping separately from warm timing. Pass `--new-args=--approx`
+or `--new-args="--approx --no-fp8"` to seedspread.py.
+
+The isolated `tri90.py` four-row and token probes select the
+experimental specialization when available. They bypass the AF3
+driver. Use the full binary for policy, eligibility and speedup
+comparisons. For the 261-token FP8 attribution test, compare native
+against `AF3_LEVEL_GROUP=1` with `--approx`, then compare that
+configuration against `--approx` with the environment unset.

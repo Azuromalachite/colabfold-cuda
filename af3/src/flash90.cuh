@@ -36,6 +36,7 @@ static_assert(Lay<2, 3, 64>::BYTES <= 232448, "flash90 shared memory, 64-wide he
 // already loads for the residual - and applies it to its gathered tile before the output product (`out`). A kernel that did not
 // run its Hopper form leaves its flag down: the caller checks the chain is whole.
 struct GateOut {
+  bool scaledV = false;
   bool want = false, in = false, att = false, out = false;
   float qs = 0.f; bool q8 = false;   // (the caller's score scale times log2 e, armed with `want`; q8: gin90 wrote the queries e4m3 at qs / 4)
   bool k8 = false;           // (gin90 wrote the keys e4m3 at x4, bytes at the head of their quarter; flash90 must take them so)
@@ -53,8 +54,10 @@ struct Params {
   size_t outRowStride, outPosStride;
   int n, heads, rows, items; float scale, outSc;
   unsigned* pvBad = nullptr;
+  bool hardwareExp = false;
   bool noGate;               // (GATE_OUT: no gate tiles, O left ungated)
 };
+
 
 #define FL90_DEVI __device__ __forceinline__
 #if LF_FL90
@@ -1120,10 +1123,10 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
               const uint32_t arg = asU32(__hsub2(asH2(S[4 * kk + j]), (j & 1) ? hn1 : hn0));
               if constexpr (FIXQ && !K8 && !L::ODD21) {
                 const bool quadratic = (kk & 1) ? (j == 1 || j == 2) : (j == ((kk & 2) ? 2 : 1));
-                prob[j] = quadratic ? ex2h2Quadratic(arg) : ex2h2(arg);
+                prob[j] = quadratic && !p.hardwareExp ? ex2h2Quadratic(arg) : ex2h2(arg);
               } else if constexpr (ten || (long13 && TAIL_K > 16) || L::STREAM_HALF || L::STREAM_E8) prob[j] = ex2h2(arg);
-              else if constexpr (long13) prob[j] = (j == 3) ? ex2h2Root(arg) : ex2h2(arg);
-              else prob[j] = (j == 3) ? ex2h2Fma(arg) : ex2h2(arg);
+              else if constexpr (long13) prob[j] = j == 3 && !p.hardwareExp ? ex2h2Root(arg) : ex2h2(arg);
+              else prob[j] = j == 3 && !p.hardwareExp ? ex2h2Fma(arg) : ex2h2(arg);
             }
             fenceR(prob);
             wgFence();
@@ -1359,6 +1362,18 @@ constexpr int mixedStages(bool e8, int capacity, int last) {
 #include "flashpair90.cuh"
 #include "flashquad90.cuh"
 #include "flashpv90.cuh"
+// Adapted from NEON 89061c9f. Choose the bias map promotion independently.
+inline CUtensorMap map3L2p(CUtensorMapDataType t, const void* ptr, std::array<uint64_t, 3> dims,
+                           std::array<uint64_t, 2> strides, std::array<uint32_t, 3> box,
+                           CUtensorMapSwizzle sw, CUtensorMapL2promotion l2p) {
+  CUtensorMap m;
+  const cuuint32_t es[3] = { 1, 1, 1 };
+  CUresult r = tc5a::encoder()(&m, t, 3, const_cast<void*>(ptr), dims.data(), strides.data(), box.data(), es,
+                               CU_TENSOR_MAP_INTERLEAVE_NONE, sw, l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (r != CUDA_SUCCESS) { fprintf(stderr, "flash90 map3L2p failed (%d)\n", (int)r); lfExit(1); }
+  return m;
+}
+
 #endif
 
 // where it runs: a compute capability 9.0 card in a build that holds the kernels, and a grid big enough to fill the persistent
@@ -1543,6 +1558,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
     Params p;
+    p.hardwareExp = tc5a::hardwareExp;
     const std::array<uint64_t, 3> dims = { (uint64_t)4 * W, (uint64_t)n, r };
     const std::array<uint64_t, 2> strides = { (uint64_t)4 * W * 2, (uint64_t)n * 4 * W * 2 };
     p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 64, 1 }, D == 64 ? CU_TENSOR_MAP_SWIZZLE_128B : D == 32 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
@@ -1575,13 +1591,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 #ifdef LF_AF3_RING
         if (scaledQuad && rb && sms == 114 && heads == 4 && r == (size_t)n && p.noGate &&
             !GATE_OUT.k8 && n >= 577 && n <= 1400) {
+          const bool linear = GATE_OUT.scaledV;
+          GATE_OUT.scaledV = false;
           p.pvBad = scaledQuad;
           p.items = ((qt1 + 3) / 4) * rg4 * heads;
           kvMap(p.mk8, BK, 4);
           p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
                               dims, strides, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_64B);
-          if (n <= 1280) scaledGrid<false, true>(p, sms);
-          else scaledGrid<false, false>(p, sms);
+          if (n <= 1280) scaledGrid<false, true>(p, sms, linear);
+          else scaledGrid<false, false>(p, sms, linear);
           continue;
         }
         if (pairStream && rb && sms == 114 && heads == 4 && r == (size_t)n && p.noGate && !GATE_OUT.k8 &&
@@ -1663,15 +1681,21 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
             p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
 #ifdef LF_AF3_RING
-            // The six-group FP8 schedule loses to the three-row kernel.
-            if (scaledQuad && rb && sms == 114 && heads == 4 && r == (size_t)n && n >= 577 && n <= 1280) {
+            // At six query groups keep Q/K/V promotion and avoid overfetching bias.
+            if (scaledQuad && rb && sms == 114 && heads == 4 && r == (size_t)n && n >= 577 && n <= 1400) {
+              const bool linear = GATE_OUT.scaledV;
+              GATE_OUT.scaledV = false;
               p.pvBad = scaledQuad;
               p.mk8 = p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W,
                                          dims8, strides8, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_32B);
               p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
                                  dims, strides, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_64B);
               p.items = ((qt1 + 3) / 4) * rg4 * heads;
-              scaledGrid<true, true>(p, sms);
+              if (n > 1280)
+                p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                              { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 },
+                              CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+              scaledGrid<true, true>(p, sms, linear);
               continue;
             }
             if (queryQuad && rb && sms == 114 && heads == 4 && r == (size_t)n && n >= 577 && n <= 1400) {
@@ -1966,6 +1990,7 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
     Params p{};
+    p.hardwareExp = tc5a::hardwareExp;
     const std::array<uint64_t, 3> dims = { (uint64_t)4 * W, (uint64_t)n, r };
     const std::array<uint64_t, 2> strides = { (uint64_t)4 * W * 2, (uint64_t)n * 4 * W * 2 };
     p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, { (uint32_t)D, 64, 1 }, D == 64 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B);

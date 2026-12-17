@@ -18471,3 +18471,220 @@ Seven-size geometric mean versus 28175e1 1.89597× / 1.62826×.
 All 14 output hash sets matched 608532f7. The half geometric mean
 fell from 1.63174× to 1.62826× across sweeps. Use the paired
 measurements above to assess the change on affected shapes.
+
+### H100 PCIe, overlap token attention setup with the projection
+
+Tested three positions for the programmatic dependency wait in
+the five-sample QKV consumer against 6f1d609c. Only the bias is
+independent of the preceding projection. Eight rotating buffers,
+32 byte checks per arm, 261 tokens. Times are candidate µs and
+speedups relative to the contemporaneous parent.
+
+| Wait after | Default | Half |
+|---|---:|---:|
+| Barrier setup | 15.43 (0.995×) | 15.83 (0.998×) |
+| First bias transfer issued | 16.82 (0.933×) | 16.39 (0.967×) |
+| All initial bias transfers issued | 16.89 (0.904×) | 16.63 (0.959×) |
+
+The HBM estimates are 5.7 and 6.2 µs. The isolated test has no
+producer to hide the extra instructions behind. With the actual
+producer and graph, the first-transfer variant took 729.85 →
+730.45 ms default and 859.95 → 860.50 ms half at 261. At 522
+default it took 2255.05 → 2251.55 ms. All 19 output files matched
+on every call. Keep the existing wait. Advancing bias loads
+alone did not save enough time to justify a second schedule.
+
+### H100 PCIe, preserving small attention weights
+
+The shifted triangle kernel carries a peak four log2 units above the
+tile maximum. On a synthetic row with one maximum and 1399 other
+keys 11 log2 units below it, the latter contribute 1399 / 3447 of
+the mass. The original packed exponential maps their shifted
+difference of −15 to zero. This is a stress case. It does not
+measure an error on a fold.
+
+Tested raising the argument by 11 in the packed affine transform,
+then multiplying by 2⁻¹¹ before half PV. An exhaustive packed half
+probe moved the last zero from −14.953125 to −24.953125. The
+corresponding token experiment with FP32 PV used a lift of 4 and
+let numerator and denominator cancel the common scale. Its last
+zero was −18.953125. Both preserved the stress row's 0.40586017
+mass. Using the multiply in the inner triangle loop was costly.
+
+| Hardware exponentials per four packed pairs | 1000 default speedup | 1000 half speedup |
+|---:|---:|---:|
+| 0 | 0.961× | 0.964× |
+| 1 | 0.976× | 0.999× |
+| 2 | 0.937× | 0.957× |
+| 3 | 0.879× | 0.880× |
+
+With zero hardware exponentials, the candidate took 1809 µs
+default and 1966 µs half, against tensor floors of 632 and 800 µs.
+At 783 in paired warm folds versus 6f1d609c, diffusion saved 9.85
+and 8.50 ms but the trunk cost 55.90 and 40.45 ms respectively.
+At 1305 half, diffusion saved 26.85 ms and the trunk cost 231.10 ms.
+The 1305 default trunk uses the three-row kernel outside this
+experiment and the total improved by 24.20 ms. Seven-size default
+fell to 1.88069× from 1.89597×.
+
+The combined candidate passed all six seed-spread comparisons to
+28175e1 at 261, 600 and 800 in both modes with no clipping flagged.
+The separate 601-token ligand control measured 0.04909 Å default
+and 0.04555 Å half mean bond RMS over 40 samples per mode. Reject
+the inner-loop multiplier for speed. Test moving the reciprocal
+scale to the V projection and the denominator columns as suggested
+by WARP.
+
+### Grouping distinct conditioning projections
+
+The conditioning projection in the diffusion transformer depends on
+noise level and fixed inputs. Compute each level once, packing consecutive
+levels along the GEMM row axis. The graph reads a device row index written
+alongside the current step's conditioning. All operations that use the
+coordinates still run at each step. The first eager step stays unchanged.
+
+Warm ABBA at 261 tokens on the PCIe H100, 11 trunk passes, five samples,
+200 steps. Each row has its own control. Timings are diffusion medians in ms.
+
+| Levels per GEMM | Control FP8 | Grouped FP8 | Saved with FP8 disabled |
+|---:|---:|---:|---:|
+| 4 | 386.40 | 383.15 | −1.65 |
+| 8 | 388.05 | 382.55 | −0.75 |
+| 16 | 387.10 | 379.10 | +0.75 |
+
+The 16-level variant saved 8.05 ms in each paired diffusion block.
+An eight-level bias epilogue variant saved 5.95 ms. Full forward
+medians with groups of 16 saved 3.30 ms at 200 and 1.70 ms at 400,
+then cost 12.15 ms at 600 and 10.85 ms at 800. Limit grouping to
+193–400 tokens on the 114-SM FP8 path with five samples and
+`--approx`. The grouped GEMM can change rounding. The sample_norm
+probe checks nonzero device-selected row offsets against host selection.
+
+### Moving the reciprocal scale to the projection
+
+In the opt-in four-row attention kernel, multiply probabilities by 16
+and store V and the constant denominator tile at 1/16. This keeps the
+accumulator range and moves the reciprocal multiply out of the inner
+loop. The default specialization uses hardware exp2 with unit scaling.
+Token attention uses FP32 final accumulation so the common factor cancels.
+
+At 1400 tokens the four-row FP8 probe with bias L2 promotion disabled
+took 4543 µs against 5483 µs before, still 2.67× the 1700 µs tensor
+floor. An exploratory build including token attention reduced the full
+warm median from 17418.8 to 15997.95 ms at 1400, with 1356.35 ms of
+the saving in the trunk. At 1305 the medians were 14994.85 and
+13917.05 ms. These comparisons predate the CLI switch.
+
+### Opt-in AF3 approximations
+
+The existing packed triangle exponential, mixed polynomial lanes and
+the TC5 pair emulation now require `--approx` for AF3. The same
+switch controls the lifted token exponential and the bounded conditioning
+experiment described above. No flag changes the number of trunk passes,
+diffusion steps or samples. The native path retains mixed precision and
+uses the hardware exponential. The other model families keep their own
+dispatch. The Blackwell flash_tc5 test compiled for sm_100a. This H100
+cannot run that kernel.
+
+On a 114-SM H100 at 261 and 600 tokens in both precision modes, the
+19 output files matched for process startup opt-in and per-request
+opt-in, and for default before and after the opt-in. The two modes
+differed in all four tests. Each also matched a direct run and two
+prepared inputs folded as one batch. A conflicting request was rejected
+and the next fold matched the original default. Both argument orders of
+`--exact` with `--approx` were rejected. Cold and served gates passed
+for AF3, EF2 and AF2.
+
+Kernel instruction audit under LF_E8_SAT=1, 11 passes and five samples.
+Each cell gives launches with narrow instructions over total launches.
+All launched kernels resolved. The 601-token mixed ligand control
+measured mean bond RMS of 0.04733 Å and 0.04469 Å over 40 samples per
+precision. Mixed inputs are ineligible for these opt-in experiments.
+
+| Tokens | Default | With --approx | --no-fp8 | Both flags |
+|---:|---:|---:|---:|---:|
+| 261 | 39169 / 61377 | 38797 / 60633 | 0 / 54023 | 0 / 54023 |
+| 600 | 30034 / 56695 | 30034 / 56695 | 0 / 53931 | 0 / 53931 |
+
+Seed spread against 28175e1 with LF_E8_SAT=1, 12 seeds and five
+samples per seed. All eight comparisons passed the structural criteria.
+No clipping was reported. Mean pLDDT changes are diagnostic.
+
+| Tokens | Default | With --approx | --no-fp8 | Both flags |
+|---:|---:|---:|---:|---:|
+| 261 | −0.04 | −0.04 | +0.02 | +0.02 |
+| 600 | −0.36 | −0.44 | +0.17 | +0.14 |
+
+Separate paired 261-token FP8 tests, each one warmup ABBA then
+three timed ABBA blocks. Native vs `--approx` with AF3_LEVEL_GROUP=1
+took 761.05 vs 756.40 ms and changed 17 of 19 output files. Holding
+the opt-in exponential fixed, groups of 1 vs 16 took 757.25 vs
+750.15 ms. The latter saved 6.20, 7.60 and 7.30 ms across the
+three blocks. All 19 files matched over 16 calls. This supports
+testing grouping as a standalone scheduling change across other
+shapes. The instruction audit measured 744 fewer launches at 261
+including 372 fewer with narrow instructions.
+
+#### Follow-up probe for WARP's two-instruction exponential
+
+The opt-in production path above retains the original three-operation
+packed approximation. In an isolated replacement, use non-FTZ
+`fma.rn.relu.f16x2` with half bit patterns 32 and 607 for lift 4,
+then shift the packed result left by five. At 1000 tokens the FP8
+and half four-row probes sped up 1.092× and 1.119× over lifted PWL
+with zero measured difference. The shift-by-four variant changed
+outputs (relative L2 0.00386 and 0.00593) and was slower in half.
+
+A whole-word shift can carry bits from a nonfinite or excessively
+positive low lane into the high lane. A post-shift AND with
+0x7fe07fe0 passed the companion test in exp2_range.sh. This only
+isolates the valid neighbor. Retain the nonfinite checks.
+The masked variant matched the original lifted PWL probe outputs
+at 900, 1000 and 1400 with varying values and query bias.
+
+| Tokens | FP8 speedup | Half speedup | FP8 time / tensor floor | Half time / tensor floor |
+|---:|---:|---:|---:|---:|
+| 900 | 1.030× | 1.046× | 2.78 | 2.30 |
+| 1000 | 1.013× | 1.050× | 2.76 | 2.28 |
+| 1400 | 1.041× | 1.066× | 2.54 | 2.26 |
+
+#### H100 PCIe warm forward timings
+
+Warm forward ms versus the same 28175e1 reference. One input per
+call with MSA, 11 passes, 200 steps and five samples. The 261-token
+candidate medians use six timed calls from three ABBA blocks after
+one warmup block. Other sizes use calls two and three. The two
+geometric means use equal weight per length. Only the first two
+candidate columns contribute to the default headline.
+
+| Tokens | Main | Default | --no-fp8 | --approx | Both flags |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 754.70 | 873.15 | 737.45 | 876.70 |
+| 522 | 4217.0 | 2287.85 | 2703.75 | 2330.90 | 2748.35 |
+| 783 | 9491.3 | 5004.00 | 5879.50 | 4810.80 | 5673.90 |
+| 1305 | 28802.1 | 14915.10 | 17637.30 | 13909.10 | 16812.70 |
+| Geometric mean | 1× | 1.87148× | 1.59410× | 1.92543× | 1.61943× |
+
+| Tokens | Main | Default | --no-fp8 | --approx | Both flags |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 591.10 | 679.00 | 585.75 | 679.15 |
+| 400 | 2683.3 | 1499.10 | 1761.65 | 1488.80 | 1754.70 |
+| 600 | 5493.6 | 2964.95 | 3443.45 | 2869.45 | 3362.10 |
+| 800 | 9790.2 | 5151.10 | 6041.40 | 4922.75 | 5838.35 |
+| 1000 | 15623.0 | 8182.35 | 9480.70 | 7738.10 | 9074.75 |
+| 1200 | 23465.0 | 12119.85 | 14086.70 | 11371.35 | 13393.25 |
+| 1400 | 33648.5 | 17114.95 | 20115.10 | 15984.80 | 19479.40 |
+| Geometric mean | 1× | 1.84606× | 1.58479× | 1.92194× | 1.62797× |
+
+Relative to 6f1d609c, which enabled the previous packed exponential
+by default, the seven-size mean changes from 1.89597× / 1.62826×
+to 1.84606× / 1.58479× unflagged and 1.92194× / 1.62797× opt-in.
+The default trades some speed for native exponentials. The opt-in
+half result is effectively flat against the previous packed baseline.
+
+The timing and seed-spread runs used colabfold-cpp 1e48fd7.
+Upstream 15b9ee3 then changed Metal batch handling and AF2's
+batch flag list. Rebuilding with that pin preserved every extracted
+GPU text section byte for byte (1489 AF3, 981 EF2, 684 AF2).
+All three gates and the direct, batch and alternating worker tests
+passed again with the updated pin.

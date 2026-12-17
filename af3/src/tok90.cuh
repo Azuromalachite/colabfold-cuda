@@ -32,10 +32,12 @@ struct Params {
   half* out; const float* qBias;
   size_t outRowStride, outPosStride;
   int n, heads, rows, items; float scale;
+  bool linear;
   float e8;                  // > 0: the output e4m3 at that scale, a byte an element (the FP8 output projection's operand)
 };
 // (set around a call by the caller that wants e4m3 out; RAN says the kernel took it)
 inline LF_TLS float TOK90_E8 = 0.f;
+inline LF_TLS bool linearPV = false;
 inline LF_TLS bool TOK90_RAN = false;
 
 #if LF_FL90
@@ -323,10 +325,25 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
                                  __float2half_rd(__high2float(both) + 8.f));
       }
       const __half2 hn0 = __low2half2(running), hn1 = __high2half2(running);
+#ifdef LF_AF3_RING
+      // Speculative peak updates allow score minus peak up to +8.
+      // Lift by four to preserve the tail. The common factor of 16
+      // cancels in the FP32 numerator and denominator. Each half
+      // partial sum contains at most eight terms of at most 4032.
+      if (p.linear) {
 #pragma unroll
-      for (int nb = 0; nb < keys / 8; ++nb) {
-        S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
-        S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
+        for (int nb = 0; nb < keys / 8; ++nb) {
+          S[2 * nb] = expPVLift<4>(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
+          S[2 * nb + 1] = expPVLift<4>(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
+        }
+      } else
+#endif
+      {
+#pragma unroll
+        for (int nb = 0; nb < keys / 8; ++nb) {
+          S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
+          S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
+        }
       }
     };
     auto issuePVAndSumL = [&](auto& S, uint32_t st) {
@@ -542,6 +559,7 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                     { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
+  p.linear = linearPV && !QKV && rows == 5 && heads == 16 && sms == 114 && n >= 193 && n <= 1400;
   p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; TOK90_RAN = true;
   const int QT = (n + BQ - 1) / BQ;
   p.items = (int)((size_t)((QT + R - 1) / R) * heads * rows);

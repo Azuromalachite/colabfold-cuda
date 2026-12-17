@@ -16,6 +16,8 @@
 #include <cuda.h>      // CUtensorMap (the encoder is reached through the runtime: no -lcuda)
 
 namespace tc5a {
+// Set per job. AF3 uses hardware exponentials unless the worker opts in.
+inline LF_TLS bool hardwareExp = false;
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
 #define LF_TC5A 1
 #else
@@ -237,7 +239,7 @@ template <int R> __host__ __device__ constexpr int tcWarps() { return TC_PERROW 
 template <int R>
 __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_constant__ CUtensorMap mapB, const __grid_constant__ CUtensorMap mapK,
     const __grid_constant__ CUtensorMap mapV, const half* __restrict__ qkvg, half* __restrict__ out, int n, int heads, int rows,
-    float scale, const float* __restrict__ qBias, int G) {
+    float scale, const float* __restrict__ qBias, int G, bool nativeExp) {
 #if LF_TC5A
   using L = Lay<R>;
   constexpr int D = 32, MW = 4 * R, LW = TC_PERROW ? 5 * R : 4 * R + 1, TS = Cfg<R>::TS, SB = Cfg<R>::SB;
@@ -503,7 +505,7 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
 #pragma unroll
         for (int c = 0; c < 32; ++c) {
           float2 d = sub2(make_float2(x[2 * c], x[2 * c + 1]), ref);
-          if (TC_EMU_PAIR(c)) { const float2 e = ex2emu2(d); pe[vtKeyPos(2 * c) / 2] = e4m3x2(e.x, e.y); }
+          if (TC_EMU_PAIR(c) && !nativeExp) { const float2 e = ex2emu2(d); pe[vtKeyPos(2 * c) / 2] = e4m3x2(e.x, e.y); }
           else pe[vtKeyPos(2 * c) / 2] = e4m3x2(ex2f(d.x), ex2f(d.y));
         }
         uint32_t pw[16];
@@ -929,7 +931,7 @@ inline void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
   const unsigned nqt = (n + TQ - 1) / TQ, nrg = (unsigned)((rows + R - 1) / R), items = nqt * nrg * heads;
   static LF_TLS int sms = 0;
   if (!sms) { int dev; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev)); }
-  flashTc<R><<<std::min<unsigned>(items, sms), 32 * tcWarps<R>(), Lay<R>::BYTES, STREAM>>>(mb, mk, mv, qkvg, out, n, heads, (int)rows, scale, qBias, TC_GROUP);
+  flashTc<R><<<std::min<unsigned>(items, sms), 32 * tcWarps<R>(), Lay<R>::BYTES, STREAM>>>(mb, mk, mv, qkvg, out, n, heads, (int)rows, scale, qBias, TC_GROUP, hardwareExp);
   CK(cudaGetLastError());
 }
 // rowsPerBlock: 3 (measured faster than 2 at every length from 256 to 4,096 tokens, test_flash_tc5: 294 against 247

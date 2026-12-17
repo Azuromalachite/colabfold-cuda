@@ -32,7 +32,7 @@ def selected_lengths(large=False, tails=False):
     return LARGE_LENGTHS if large else LENGTHS
 
 
-def measure(binary, bundle, inputs, n, half, repeats):
+def measure(binary, bundle, inputs, n, half, repeats, *, approx=False):
     with TemporaryDirectory(prefix="astra-sweep-") as tmp, ExitStack() as stack:
         path = Path(tmp)
         stream = stack.enter_context((path / "server.log").open("w"))
@@ -40,6 +40,8 @@ def measure(binary, bundle, inputs, n, half, repeats):
                "--fold", "--fast", f"--serve={path}"]
         if half:
             cmd.append("--no-fp8")
+        if approx:
+            cmd.append("--approx")
         process = subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT)
         stack.callback(stop, process)
         wait_for(process, path, lambda: "serving" in (path / "server.log").read_text())
@@ -56,7 +58,7 @@ def measure(binary, bundle, inputs, n, half, repeats):
                 raise RuntimeError(f"Non-repeatable outputs at {n} tokens on call {i}")
             else:
                 times.append(values)
-        return {"tokens": n, "no_fp8": half, "binary_sha256": sha256(binary.read_bytes()).hexdigest(),
+        return {"tokens": n, "approx": approx, "no_fp8": half, "binary_sha256": sha256(binary.read_bytes()).hexdigest(),
                 "input_sha256": sha256((inputs / "model.bin").read_bytes()).hexdigest(),
                 "output_sha256": {k: v.hex() for k, v in anchor.items()},
                 "timings_ms": times, "median_ms": dict(zip(STAGES, map(median, zip(*times))))}
@@ -73,6 +75,13 @@ def report(directory, large=False, tails=False):
                 or [r["no_fp8"] for r in rows] != [False, False, True]
                 or rows[1]["binary_sha256"] != rows[2]["binary_sha256"]):
             raise ValueError(f"Inconsistent benchmark inputs or modes at {n}")
+        modes = [r.get("approx", False) for r in rows]
+        if n == lengths[0]:
+            expected_modes = [False, modes[1], modes[1]]
+            if modes[1]:
+                print("Both candidate columns use --approx")
+        if modes != expected_modes:
+            raise ValueError(f"Inconsistent --approx flags at {n}")
         if n == lengths[0]:
             binaries = [r["binary_sha256"] for r in rows]
         if binaries != [r["binary_sha256"] for r in rows]:
@@ -95,7 +104,10 @@ def main():
     parser.add_argument("--lock", type=Path)
     parser.add_argument("--repeats", type=int, default=3)
     add_length_options(parser)
+    parser.add_argument("--approx", action="store_true", help="enable --approx only for the new binary")
     args = parser.parse_args()
+    if args.approx:
+        print("Candidate uses --approx")
     if args.repeats < 1:
         parser.error("--repeats must be positive")
     args.results.mkdir(parents=True, exist_ok=True)
@@ -105,11 +117,13 @@ def main():
         if args.large or args.tails:
             arms = arms[1:] + arms[:1]
         for arm, binary in arms:
+            approx = args.approx and arm != "ref"
             result = args.results / f"{n}-{arm}.json"
             if result.exists():
                 row = json.loads(result.read_text())
                 if (row["binary_sha256"] != sha256(binary.read_bytes()).hexdigest()
                         or row["input_sha256"] != sha256((inputs / "model.bin").read_bytes()).hexdigest()
+                        or row.get("approx", False) != approx
                         or len(row["timings_ms"]) != args.repeats):
                     raise ValueError(f"Stale result {result}. Use a fresh results directory.")
                 continue
@@ -118,7 +132,7 @@ def main():
                     import fcntl
                     lock = stack.enter_context(args.lock.open("a"))
                     fcntl.flock(lock, fcntl.LOCK_EX)
-                row = measure(binary, args.bundle, inputs, n, arm == "half", args.repeats)
+                row = measure(binary, args.bundle, inputs, n, arm == "half", args.repeats, approx=approx)
                 temp = result.with_suffix(".tmp")
                 temp.write_text(json.dumps(row, indent=2) + "\n")
                 temp.replace(result)

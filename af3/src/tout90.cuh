@@ -425,7 +425,7 @@ struct ParamsTG {
   const float *gc, *bc, *gi, *bi, *g_gin, *b_gin;
   half* bias;
   int L, Lp, bodyCols, bodyTiles, edgeTiles, tiles, heads, stride;
-  float q8s;
+  float q8s, vs;
 };
 
 #if LF_GIN90
@@ -851,11 +851,12 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         }
         return;
       }
+      const float vs = blk == 2 ? p.vs : 1.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
-        *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = packH(acc[4 * nb], acc[4 * nb + 1]);
-        *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH(acc[4 * nb + 2], acc[4 * nb + 3]);
+        *reinterpret_cast<uint32_t*>(Ys + off + rl * 128) = packH(vs * acc[4 * nb], vs * acc[4 * nb + 1]);
+        *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]);
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
@@ -993,6 +994,8 @@ inline bool runGatedGin(FuseGin& gin, const __nv_bfloat16* prod, const float* gc
   p.edgeTiles = useEdge ? ((L + 3) / 4) : 0;
   p.tiles = p.bodyTiles + p.edgeTiles;
   p.heads = gin.heads; p.stride = gin.stride;
+  p.vs = gin90::vScale(L, sms, gin.k8, gin.q8);
+  gin.scaledV = p.vs != 1.f;
   p.q8s = 0.25f * gin.qs;
   const unsigned grid = (unsigned)std::min((p.tiles + LayTG::R - 1) / LayTG::R, sms);
   // The half epilogue keeps more data live. On H100 PCIe the

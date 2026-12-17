@@ -2145,6 +2145,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
         if (fusedGin && whole) {
           fl90::GATE_OUT.in = true;
+          fl90::GATE_OUT.scaledV = grid->scaledV;
           fl90::GATE_OUT.k8 = grid->k8;
           fl90::GATE_OUT.q8 = grid->q8;
           fl90::GATE_OUT.Wq = grid->Wq;
@@ -2161,6 +2162,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
+        if (fl90::GATE_OUT.scaledV) { fprintf(stderr, "scaled V consumer missing\n"); lfExit(1); }
         // The row attention just consumed QKV and bias. Its gated output can
         // overwrite both buffers with the column inputs, including padding.
         if (next && !tr && whole && !outBias && fl90::GATE_OUT.att) {

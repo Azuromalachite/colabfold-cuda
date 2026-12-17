@@ -165,8 +165,9 @@ than fetched. Folds are byte-identical either way.
 | `--motif=<file>`, `--motif-until=<A>` | | motif inpainting: at each diffusion step the listed atoms are placed at their target coordinates, fitted rigidly so the motif keeps its shape and the fold chooses where it sits. Lines `<token> <atom> <x> <y> <z>` (a token 0-based, or `-<asym id>` for a whole chain), three at least. An atomised residue is one token an atom: that includes a ligand-bonded one in OpenBind-0 and RF3, and an X in RF3. `--motif-until` stops it below that noise level |
 | `--frames=<dir>` | | write every intermediate result as it lands (see [Output](#output)) |
 | `--save-embeddings`, `--save-distogram` | | write what AlphaFold 3's flags of the same names write (see [Output](#output)) |
-| `--exact` | | float32 throughout; slower. The default fast path stores in f16/bf16 on the tensor cores and accumulates in float32 |
-| `--no-fp8` | | Disable FP8 operands. Fast kernels can still use half-precision approximations. On the 114-SM H100, paired 16-bit triangle attention uses a scaled quadratic for six of every sixteen packed softmax exponentials in a full key tile at 12, 14, 16, 18, 19, 20 or 22 query tiles of 64 tokens. See the [numerical check](../dev/probes/tri90.md#comparing-half-precision-across-the-softmax-change). |
+| `--exact` | | Use float32. The default fast path uses mixed precision. |
+| `--no-fp8` | | Disable FP8 operands. This works independently of `--approx`. |
+| `--approx` | | Opt into approximate AF3 attention on supported protein inputs, including the packed softmax exponential previously enabled by default. Eligible short FP8 runs also group projections across diffusion levels, which can change rounding. All samples, steps and recycles still run. Incompatible with `--exact`. See the [mode table and checks](../dev/astra/TECHNIQUES.md#separating-af3-approximation-measurements). |
 | `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--batch`, `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1` or `opendde` |
 | `--memory=<GB>` | | hold the fold to this much device memory; the memory-saving paths for large inputs take over sooner |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |

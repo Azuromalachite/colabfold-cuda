@@ -231,8 +231,8 @@ __global__ void __launch_bounds__(512, 1) queryQuadK(const __grid_constant__ Par
         const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
         const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
         S[4 * kk + 0] = ex2h2(d0);
-        S[4 * kk + 2] = ex2h2Quad8(d2);
-        S[4 * kk + 1] = ex2h2Quad8(d1);
+        S[4 * kk + 2] = p.hardwareExp ? ex2h2(d2) : ex2h2Quad8(d2);
+        S[4 * kk + 1] = p.hardwareExp ? ex2h2(d1) : ex2h2Quad8(d1);
         S[4 * kk + 3] = ex2h2(d3);
         asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
         wgFence();

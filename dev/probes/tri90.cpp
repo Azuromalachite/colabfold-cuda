@@ -43,7 +43,7 @@ static void check(CUresult rc, int line) {
 using Dims = std::array<cuuint64_t, 3>;
 using Box = std::array<cuuint32_t, 3>;
 static CUtensorMap tiled(CUdeviceptr data, CUtensorMapDataType type, Dims dims, Box box,
-                         CUtensorMapSwizzle swizzle = CU_TENSOR_MAP_SWIZZLE_128B, bool promote = false, bool transpose = false, unsigned pitch = 0, unsigned planeRows = 0) {
+                         CUtensorMapSwizzle swizzle = CU_TENSOR_MAP_SWIZZLE_128B, bool promote = false, bool transpose = false, unsigned pitch = 0, unsigned planeRows = 0, bool noPromote = false) {
   CUtensorMap out;
   cuuint64_t bytes = type == CU_TENSOR_MAP_DATA_TYPE_UINT8 ? 1 : 2;
   const cuuint64_t ld = pitch ? pitch : dims[0];
@@ -54,7 +54,7 @@ static CUtensorMap tiled(CUdeviceptr data, CUtensorMapDataType type, Dims dims, 
       box.data(), steps, CU_TENSOR_MAP_INTERLEAVE_NONE,
       swizzle,
 #if defined(TOKEN_PROBE) || defined(FLASH_PROBE)
-      CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+      noPromote ? CU_TENSOR_MAP_L2_PROMOTION_NONE : CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
 #else
       promote ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B : CU_TENSOR_MAP_L2_PROMOTION_NONE,
 #endif
@@ -309,7 +309,7 @@ int main(int argc, char** argv) {
       filled += count;
     }
   };
-  fl90::Params att{}, alt{}, quad[2]{};
+  fl90::Params att{}, alt{}, quad[3]{};
   CUtensorMap gridBias[2]{};
   const unsigned gridStride = (L + 7) / 8 * 8, alignedGridStride = (L + 31) / 32 * 32;
   const bool bothSliced = std::getenv("TRI90_BOTH_SLICED") != nullptr;
@@ -353,6 +353,7 @@ int main(int argc, char** argv) {
       tok.mq = tiled(qkvg, hf, dims, {16,64,1}, CU_TENSOR_MAP_SWIZZLE_32B);
       tok.mg = tiled(qkvg, hf, dims, {48,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
       tok.mb = tiled(bias, hf, {stride,L,16}, {64,64,1}, CU_TENSOR_MAP_SWIZZLE_128B);
+      tok.linear = !compact && n >= 193 && n <= 1400;
       tok.e8 = token8 ? 2.f : 0.f;
       const size_t bytes = size_t(samples)*L*W*(tok.e8 ? 1 : 2);
       tok.out = reinterpret_cast<uint16_t*>(set ? buffer(bytes, 0) : output(bytes));
@@ -403,9 +404,11 @@ int main(int argc, char** argv) {
     const auto bias = makeBias(heads, stride);
     att.mq = tiled(qkvg, hf, {4*W,L,R}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B);
     att.mg = tiled(qkvg, hf, {4*W,L,R}, {D,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    auto alignedBias = bias;
     att.mb = gridBias[0] = gridBias[1] = tiled(bias, hf, {stride,L,heads}, {64,64,1});
     if (L > 832 && (grid16 || name == "flash-stream") && stride != alignedGridStride) {
       const auto padded = repackBias(bias, heads, stride, alignedGridStride);
+      alignedBias = padded;
       gridBias[1] = tiled(padded, hf, {alignedGridStride,L,heads}, {64,64,1});
     }
     att.mk8 = tiled(qkvg, u8, {8*W,L,R}, {D,64,1}, d64 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_32B);
@@ -441,16 +444,40 @@ int main(int argc, char** argv) {
     };
     streamMaps(att, qkvg, R);
     if ((grid16 || name == "flash-stream" || wide || name == "flash8") && n >= 577 && n <= 1400) {
-      for (unsigned r : {3u, 4u}) {
-        auto& p = quad[r - 3];
+      for (int layout : {43, 44, 45}) {
+        auto& p = quad[layout - 43];
+        const unsigned r = layout == 43 ? 3 : 4;
+        auto src = qkvg;
+#ifndef QUAD_SCALE_V
+        if (layout == 45) continue;
+#endif
+        if (layout == 45) {
+          // Mirror the fused projections outside the timed interval. The
+          // synthetic values and their sixteenths are normal binary16.
+          src = buffer(size_t(R)*L*8*W, 0);
+          std::vector<uint16_t> host(4096*4*W);
+          for (size_t pos = 0; pos < size_t(R)*L; pos += 4096) {
+            size_t count = std::min(size_t(4096), size_t(R)*L - pos);
+            CK(cuMemcpyDtoH(host.data(), qkvg + pos*8*W, count*8*W));
+            for (size_t row = 0; row < count; ++row) for (unsigned c = 2*W; c < 3*W; ++c) {
+              auto& x = host[row*4*W + c];
+              if ((x & 0x7fff) < 0x1400) std::exit(13);
+              x -= 4 << 10;
+            }
+            CK(cuMemcpyHtoD(src + pos*8*W, host.data(), count*8*W));
+          }
+        }
         p = att;
         p.mb = gridBias[1];
+        if (layout == 45 && !grid16 && n > 1280)
+          p.mb = tiled(alignedBias, hf, {alignedGridStride,L,heads}, {64,64,1},
+                       CU_TENSOR_MAP_SWIZZLE_128B, false, false, 0, 0, true);
         if (grid16) {
-          kvMap(p.mk8, qkvg, R, 64, r);
-          p.mq8 = tiled(qkvg, hf, {4*W,L,R}, {32,64,r}, CU_TENSOR_MAP_SWIZZLE_64B);
+          kvMap(p.mk8, src, R, 64, r);
+          p.mq8 = tiled(src, hf, {4*W,L,R}, {32,64,r}, CU_TENSOR_MAP_SWIZZLE_64B);
         } else {
-          p.mq8 = p.mk8 = tiled(qkvg, u8, {8*W,L,R}, {32,64,r}, CU_TENSOR_MAP_SWIZZLE_32B);
-          p.mq = tiled(qkvg, hf, {4*W,L,R}, {32,64,r}, CU_TENSOR_MAP_SWIZZLE_64B);
+          p.mq8 = p.mk8 = tiled(src, u8, {8*W,L,R}, {32,64,r}, CU_TENSOR_MAP_SWIZZLE_32B);
+          p.mq = tiled(src, hf, {4*W,L,R}, {32,64,r}, CU_TENSOR_MAP_SWIZZLE_64B);
         }
       }
     }
@@ -748,8 +775,8 @@ int main(int argc, char** argv) {
       f.tm_w = k.layout == 64 ? map64 : map32;
     }
 #ifdef FLASH_PROBE
-    if (k.layout == 42 || k.layout == 43 || k.layout == 44) {
-      auto& p = quad[k.layout == 43 ? 0 : 1];
+    if (k.layout >= 42 && k.layout <= 45) {
+      auto& p = quad[k.layout == 42 ? 1 : k.layout - 43];
       const int groups = k.layout == 42 ? (qt + 1) / 2 : (qt + 3) / 4;
       const int rows = k.layout == 43 ? 3 : 4;
       p.items = groups * ((gridRows + rows - 1) / rows) * heads;
@@ -870,7 +897,7 @@ int main(int argc, char** argv) {
   const bool pairedToken = token && (kernels.back().layout == -2 || kernels.back().layout == -5);
   const bool stream12 = wide && qt == 12 && kernels.back().layout == 2;
   const int reportBlocks = stream12 ? sms : pairedToken ? 80 * ((qt + 1) / 2) : blocks;
-  if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, (kernels.back().layout >= 42 && kernels.back().layout <= 44) ? sms : balanced ? sms : mixed ? 112 : keep ? n*heads : reportBlocks, n - (qt - 1)*64);
+  if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, (kernels.back().layout >= 42 && kernels.back().layout <= 45) ? sms : balanced ? sms : mixed ? 112 : keep ? n*heads : reportBlocks, n - (qt - 1)*64);
 #ifdef TRANS_PROBE
   else if (gateTrans) std::printf("%s n=%d start=%u count=%u tiles=%d pack=%d", name.c_str(), n, offset, count,
                                   kernels.back().layout ? packed.pairs : tiles, kernels.back().layout);
@@ -974,8 +1001,8 @@ int main(int argc, char** argv) {
     tensor = scores * (64/(gated ? 703.3e6 : 371.6e6) + 72/371.6e6);
     hbm = (channels*(gated ? 5 : 8) + double(n)*n*8)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;
     l2 = (channels*((gated ? 2 : 4) + (gated ? 3 : 4)*sets) + double(n)*n*(triple ? n : (n+1)/2)*8) / (78000.*sms);
-  } else if (kernels.back().layout == 43 || kernels.back().layout == 44) {
-    const int rows = kernels.back().layout - 40, sets = (qt + 3) / 4;
+  } else if (kernels.back().layout >= 43 && kernels.back().layout <= 45) {
+    const int rows = kernels.back().layout == 43 ? 3 : 4, sets = (qt + 3) / 4;
     const int tail = ((n - 1) % 64 / 16 + 1) * 16;
     const double scores = double((gridRows+rows-1)/rows*rows)*heads*64*qt*((qt-1)*64+tail);
     const double channels = double(gridRows)*n*128;

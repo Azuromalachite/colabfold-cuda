@@ -33,7 +33,7 @@ struct ParamsGG {
   half* bias;
   int n, tilesRow, tiles, stride;
   bool swap;
-  float q8s;
+  float q8s, vs;
 };
 
 struct ParamsGGE : ParamsGG {
@@ -393,11 +393,12 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         }
         return;
       }
+      const float vs = blk == 2 ? p.vs : 1.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         const uint32_t off = (uint32_t)(nb >> 3) * 8192u + ((uint32_t)((nb & 7) ^ (rl & 7)) << 4) + 4u * q;
-        *reinterpret_cast<uint32_t*>(Ys + off + rl * 128)       = packH(acc[4 * nb],     acc[4 * nb + 1]);
-        *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH(acc[4 * nb + 2], acc[4 * nb + 3]);
+        *reinterpret_cast<uint32_t*>(Ys + off + rl * 128)       = packH(vs * acc[4 * nb],     vs * acc[4 * nb + 1]);
+        *reinterpret_cast<uint32_t*>(Ys + off + (rl + 8) * 128) = packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]);
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + cw);
@@ -547,6 +548,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
     p.gmG = go.gamma; p.btG = go.beta; p.gmQ = col.g_gin; p.btQ = col.b_gin;
     p.bias = col.bias;
     p.n = n; p.tilesRow = tilesRow; p.tiles = tiles; p.stride = col.stride;
+    p.vs = gin90::vScale(n, sms, k8, q8);
+    col.scaledV = p.vs != 1.f;
     p.swap = swapBias; p.q8s = q8 ? (0.25f * col.qs) : 0.f;
   };
 

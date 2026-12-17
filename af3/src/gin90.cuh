@@ -16,6 +16,15 @@ namespace gin90 {
 #define LF_GIN90 0
 #endif
 constexpr int C = 128, NQ = 512, KS = C / 16, WB_B = 16 * C * 2;
+// Move the factor that restores the attention scale out of the
+// query-key loop. Match the four-row consumer on this full grid.
+inline float vScale(int n, int sms, bool k8, bool q8) {
+#ifdef LF_AF3_RING
+  static const bool rb = !getenv("AF3_FL_RB") || atoi(getenv("AF3_FL_RB"));
+  if (sms == 114 && rb && fl90::approx && fl90::scaledQuad && n >= 577 && n <= 1400 && (!k8 || q8)) return 0.0625f;
+#endif
+  return 1.f;
+}
 struct FuseGin {
   bool want = false, done = false, k8 = false, q8 = false;
   const float *g_gin = nullptr, *b_gin = nullptr;
@@ -23,6 +32,7 @@ struct FuseGin {
   half *out = nullptr, *bias = nullptr;
   int heads = 0, stride = 0;
   float qs = 0.f;
+  bool scaledV = false;
 };
 
 // RW warpgroups a block (64 rows each: a tile is 64 RW rows) and NB resident weight blocks of 128 columns: four (q, k, v and the

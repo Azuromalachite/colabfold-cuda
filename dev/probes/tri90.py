@@ -270,6 +270,8 @@ def sources(root, target, short_grid=False, shape=None, long_length=0, quad=0):
         # new kernels, in both the driver argument and the generated cubin.
         if 'unsigned* pvBad' not in hopper:
             hopper = hopper.replace('  bool noGate;', '  unsigned* pvBad = nullptr;\n  bool noGate;', 1)
+        if 'bool hardwareExp' not in hopper:
+            hopper = hopper.replace('  bool noGate;', '  bool hardwareExp = false;\n  bool noGate;', 1)
         abi += '#define FLASH_PROBE 1\nnamespace fl90 {\n' + struct(hopper, 'Params') + '}\n'
         body = headers + '#define LF_TLS thread_local\n'
         body += section(flash, 'constexpr float LOG2E', ';') + ';\n'
@@ -283,15 +285,19 @@ def sources(root, target, short_grid=False, shape=None, long_length=0, quad=0):
             width = (quad - 1) % 64 // 16 * 16 + 16
             half = target == 'flash16'
             has_pv = '#include "flashpv90.cuh"' in hopper
+            scaled_v = has_pv and 'GATE_OUT.scaledV' in hopper
+            if not half and quad > 1280 and not scaled_v:
+                has_pv = False
             pair = half and count in (10, 13) and width == 32
             if has_pv or pair:
                 body += read('flashpair90').split('template <int LAST, bool SOLO>')[0]
             if has_pv or not half:
                 body += read('flashquad90').split('template <int LAST, bool DEEP = false>')[0]
             if has_pv:
-                body += read('flashpv90').split('template <int LAST, bool E8, bool ROW>')[0]
-                special = f'streamRows{16 if half else 8}_4x4K<{width},{str(quad <= 1280).lower()}>'
-                threads, smem, code = 640, 198704 if half else 206912, 44
+                body += read('flashpv90').split('template <int LAST, bool E8, bool ROW')[0]
+                linear = ',true' if 'bool LINEAR' in read('flashpv90') else ''
+                special = f'streamRows{16 if half else 8}_4x4K<{width},{str(quad <= 1280 or (scaled_v and not half)).lower()}{linear}>'
+                threads, smem, code = 640, 198704 if half else 206912, 45 if scaled_v else 44
             elif not half:
                 special = f'queryQuadK<{width},{str(count == 16).lower()}>'
                 threads, smem, code = 512, 231504 if count == 16 else 204880, 43
@@ -306,6 +312,13 @@ def sources(root, target, short_grid=False, shape=None, long_length=0, quad=0):
                 return body, abi
         if target.startswith('flash-token'):
             tok = read('tok90')
+            # Give both arms the same argument layout when comparing
+            # revisions from before and after the token exponential switch.
+            if 'bool linear;' not in tok:
+                tok = tok.replace('  float e8;', '  bool linear;\n  float e8;', 1)
+            if 'expPVLift<' in tok:
+                body += '#define LF_AF3_RING\n'
+                body += section(read('flashpv90'), 'template <int Lift>', '\n}') + '\n}\n'
             r, stages, mb, pipe, last, samples_first, short_pair, hybrid_pair = shape
             # Seven or more query tiles. Select the schedule independently
             # for each revision so the reference keeps its original grid.
@@ -623,6 +636,7 @@ def compare(parser, args, lengths, shape=None):
     if args.kernel != 'transition-ef2' and args.kernel.startswith(('grid', 'flash', 'transition')):
         flags.append('--use_fast_math')
     modules = []
+    needs_v_scale = False
     schema = None
     ref = args.against
     if ref:
@@ -638,6 +652,7 @@ def compare(parser, args, lengths, shape=None):
                                 quad=lengths[0] if args.quad else 0)
         except (ValueError, FileNotFoundError) as e:
             parser.error(f'{root}: incompatible kernel source for {args.kernel} ({e})')
+        needs_v_scale |= args.quad and '0x2c002c00u' in body
         if schema and abi != schema:
             parser.error('kernel parameter definitions differ between worktrees')
         schema = abi
@@ -649,6 +664,8 @@ def compare(parser, args, lengths, shape=None):
         check_src = Path(__file__).with_name('tri90_check.cu').read_text()
         checker = cached(cache, '// ' + toolchain + '\n' + check_src, flags, '.cubin')
     host = Path(__file__).with_suffix('.cpp').read_text().replace('#include "params.h"', schema)
+    if needs_v_scale:
+        host = "#define QUAD_SCALE_V\n" + host
     # Include the NVML reader in the cache key for the host executable.
     meter = Path(__file__).with_name('board_energy.cuh').read_text().replace('#pragma once', '')
     host = host.replace('#include "board_energy.cuh"', meter)

@@ -50,7 +50,13 @@ void compare(int n) {
   constexpr int ldg = 48 * 768, lds = 96 * 768;
   const int rows = 5 * n;
   const size_t len = rows * 768;
-  auto gate = init<half>(n * ldg), affine = init<half>(n * lds), updates = init<half>(8 * len);
+  // Check a level selected by a device row offset against the same
+  // rows selected by host pointer arithmetic. Fill both levels independently.
+  unsigned* offset;
+  CK(cudaMalloc(&offset, sizeof(unsigned)));
+  unsigned startRow = n;
+  CK(cudaMemcpy(offset, &startRow, sizeof(startRow), cudaMemcpyHostToDevice));
+  auto gate = init<half>(2 * n * ldg), affine = init<half>(2 * n * lds), updates = init<half>(8 * len);
   auto residual = init<float>(8 * len), trial = init<float>(8 * len);
   auto ref = init<half>(8 * len), candidate = init<half>(8 * len);
   auto run = [&](int arm, int i) {
@@ -60,19 +66,24 @@ void compare(int n) {
     half* y = updates + off;
     half* g = gate + i % 24 * 1536;
     half* s = affine + i % 24 * 3072;
+    if (!arm) {
+      g += size_t(n) * ldg;
+      s += size_t(n) * lds;
+    }
+    const unsigned* level = arm ? offset : nullptr;
     if (arm == 4) {
       gatedAddAdaLnSamplesK<false, false, E8, true, float, true><<<n, 480>>>(
-          x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+          level, x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
     } else if (arm == 3) {
       gatedAddAdaLnSamplesK<false, false, E8, false, float, true><<<n, 480>>>(
-          x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+          level, x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
     } else if (arm == 2) {
       gatedAddAdaLnSamplesK<false, false, E8><<<dim3(5, n), 96>>>(
-          x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+          level, x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
     } else {
       auto kernel = arm ? groupOnly<half, half, false, 6, E8> : gatedAddAdaLnVecK<half, half, false, 6, E8>;
       kernel<<<arm ? dim3(5, n) : dim3(rows), 96>>>(
-          x, y, g, ldg, s, s + 768, lds, out, 768, n, false, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+          level, x, y, g, ldg, s, s + 768, lds, out, 768, n, false, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
     }
   };
   // Each residual receives three updates with different conditioning.
@@ -112,6 +123,7 @@ void compare(int n) {
     printf(" %.3f", t[7]);
   }
   puts("");
+  CK(cudaFree(offset));
   CK(cudaEventDestroy(start));
   CK(cudaEventDestroy(end));
   for (auto p : {gate, affine, updates, ref, candidate}) CK(cudaFree(p));
