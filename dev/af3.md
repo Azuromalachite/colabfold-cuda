@@ -17186,3 +17186,92 @@ instructions only in default mode. No saturation reports. The
 261- and 522-token seed-spread tests passed in both modes. The
 40 ATP samples retained the same bond statistics. AF3, ESMFold2
 and AF2 passed their gates.
+
+### H100 PCIe, streaming attention above 1,400 tokens
+
+At 4,096 the trunk took 336.8 of 360.8 seconds in default mode.
+The old 1,400-token cutoff fell back to the generic attention kernel.
+For four heads and complete pairs of 64-token tiles on 114 SMs,
+reuse the existing rings with a runtime trip count through 4,096.
+E4M3 Q/K shares K/V across two queries on two rows with five stages.
+Half shares each bias tile across four rows with four stages.
+Keep native packed exp2, FP32 accumulation of the value product
+and the original query and key order. All 1,420 GPU text sections
+matched the previous build. The host chooses a different kernel.
+
+The first three layouts gave the following ratios on 256-row chunks.
+Each entry compares the generic time to the candidate time. All
+twelve output comparisons matched.
+
+| Layout | 2,048 default | 4,096 default | 2,048 half | 4,096 half |
+|---|---:|---:|---:|---:|
+| Two rows, two queries | 1.308 | 1.296 | 1.212 | 1.149 |
+| Four rows, one query | 1.290 | 1.270 | 1.213 | 1.194 |
+| Two rows, two queries, heads first | 1.293 | 1.326 | 1.206 | 1.186 |
+
+Reuse the first layout in default and the second in half to avoid
+new kernel instantiations. With the final dispatch, 40 alternating
+batches of two launches gave these summed time ratios. Ordinary
+chunks have 256 rows. Stress uses 257 rows and rising bias. Three
+output checks per arm matched in every comparison.
+
+| Tokens | Default | Half | Stress default | Stress half |
+|---:|---:|---:|---:|---:|
+| 1408 | 1.293 | 1.234 | 1.224 | 1.185 |
+| 1536 | 1.294 | 1.226 | 1.225 | 1.177 |
+| 2048 | 1.304 | 1.212 | 1.254 | 1.190 |
+| 3072 | 1.314 | 1.210 | 1.260 | 1.205 |
+| 4096 | 1.295 | 1.212 | 1.304 | 1.205 |
+
+At 4,096 the median default launch fell from 12,275 to 9,605 µs,
+2.83× its estimated 3,396 µs L2 floor. Half went from 11,803 to
+9,807 µs, 2.02× its 4,860 µs L2 floor.
+
+The full-grid experiment lifted the incoming projection and downstream
+handoff limit through 2,048 for these aligned lengths. At 2,048,
+default fell from 49,861.9 to 48,553.3 ms. Sampled GPU memory rose
+from 18,982 to 24,014 MiB. Half went from 56,645.2 to 57,644.7 ms.
+Both modes matched all 19 output hashes. Only extend full-grid
+admission with E4M3 Q/K. Keep the existing memory budget, minimum
+last-chunk checks and the AF3_GRID_CHAIN override. Larger inputs
+continue to use chunks.
+
+Retested the previously rejected four-row, two-query shared-memory
+kernel on 256-row chunks with native exp2 and FP32 value accumulation.
+The two work orders gave ratios of 0.994/0.988 and 0.986/0.982 in
+default at 2,048/4,096. Half gave 0.996/0.991 and 0.975/0.959.
+All eight comparisons matched bytes. At 4,096 the best median
+times for this variant were 9,291 µs default and 9,957 µs half,
+3.53× and 2.99× the tensor floors of 2,631 and 3,329 µs. The
+additional reuse did not outperform the simpler schedules.
+
+CUPTI at 2,048 in default mode counted 9,472 D32 flash90 calls
+and 9,472 gin90 calls with chunks. With the full grid there were
+1,184 D32 flash90 calls, 592 toutGin90 and 592 goutgGin90, with
+no standalone gin90. Half kept 9,472 calls to each of flash90 D32
+and gin90.
+At 4,096 both modes issued 18,944 calls each to D32 flash90 and
+gin90, plus 4,736 biasFromRawRows calls on the lean path.
+
+Separate long-input checks with 8 or 16 copies of 256 aligned
+positions, 1,024 MSA rows, 11 passes and 200 steps × five samples.
+One warmup and one timed call per mode and size, in ms. The inputs
+vary chain count with length. These timings are excluded from both
+headline metrics and the seven-size mean.
+
+| Tokens | Mode | 28175e1 | Previous | Selected | vs previous | vs 28175e1 |
+|---:|---|---:|---:|---:|---:|---:|
+| 2048 | default | 81458.1 | 53335.7 | 48568.1 | 1.0982 | 1.6772 |
+| 2048 | half | 81458.1 | 59609.4 | 56550.6 | 1.0541 | 1.4404 |
+| 4096 | default | 500096.4 | 360804.0 | 333292.3 | 1.0825 | 1.5005 |
+| 4096 | half | 500096.4 | 382900.5 | 361692.1 | 1.0586 | 1.3827 |
+
+All 19 output files matched the preceding build at each size and
+precision. The 4,096 run used the stream build before limiting the
+full-grid extension to E4M3 through 2,048. That limit leaves 4,096
+unchanged. CUPTI resolved every launch. The half path used zero
+8-bit operands in the instruction audit, and the default control
+used narrow instructions. No saturation reports. The commit title
+carries forward the measurements from the previous build because
+the dispatch changes start above 1,400 tokens.
+AF3, ESMFold2 and AF2 passed their release gates.

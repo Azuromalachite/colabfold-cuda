@@ -1369,6 +1369,8 @@ inline void resident8(const Params& p, int n, int sms, unsigned blocks) {
 template <bool E8, int TILES, int LAST>
 inline void streamPair(const Params& p, int sms) {
   // The 18-tile E4M3 schedule reserves two slots after a 16-tile prefix.
+  // Zero selects the rolling five-stage ring with a runtime tile count.
+  static_assert(TILES || (E8 && LAST == BK));
   constexpr bool panel = E8 && TILES == 18;
   constexpr int stages = E8 ? (panel ? 6 : 5) : 4;
   constexpr bool exactCount = !E8 || TILES == 16 || TILES == 19 || TILES == 22;
@@ -1573,13 +1575,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           tenTileGrid<false>(p, sms);
           continue;
         }
-        if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && n <= 1400) {
+        // Long, complete tiles keep the existing row chunks. Stream four
+        // half rows per bias with dynamic trip count and FP32 P[V|1].
+        const bool longStream = sms == 114 && heads == 4 && n > 1400 && n <= 4096 && n % (2 * BK) == 0;
+        if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && (n <= 1400 || longStream)) {
           const int last = (n - 1) % BK + 1;
           // Reuse K/V across adjacent queries. The unpaired query at
           // 19 or 21 tiles uses the same two-row maps twice for four rows.
           // The compact 769–784 case already ran above.
           // The 21-tile schedule wins only for the two shorter key products.
-          if (qt1 == 19 || (qt1 == 21 && last <= 32) || (qt1 >= 12 && qt1 % 2 == 0)) {
+          if (!longStream && (qt1 == 19 || (qt1 == 21 && last <= 32) || (qt1 >= 12 && qt1 % 2 == 0))) {
             // One Q box per query tile and one K/V box per stage.
             p.items = qtp * rg2 * heads;
             kvMap(p.mk8, BK, 2);
@@ -1676,6 +1681,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 else launch(std::false_type{}, std::false_type{});
                 continue;
               }
+            }
+            if (longStream) {
+              // Two query tiles per K/V row, no padding or unrolling.
+              p.items = qtp * rg2 * heads;
+              streamPair<true, 0, BK>(p, sms);
+              continue;
             }
             if (stream12 || (sms == 114 && heads == 4 && n > 13 * BK && n <= 1400)) {
               const int last = (n - 1) % BK + 1;

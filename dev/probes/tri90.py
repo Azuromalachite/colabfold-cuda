@@ -59,7 +59,7 @@ TARGETS = {
 }
 
 
-def sources(root, target, short_grid=False, shape=None):
+def sources(root, target, short_grid=False, shape=None, long_grid=False):
     """Select device definitions by name, leaving weight loading and host dispatch out."""
     def read(name):
         path = ('af3/src/' if name in ('diffusion', 'pairtrack', 'gin256', 'gin90', 'flash', 'flash90', 'tok90', 'diffpdl', 'trans90', 'gout90') else 'ef2/src/') + name + '.cuh'
@@ -144,14 +144,16 @@ def sources(root, target, short_grid=False, shape=None):
             pair, resident, short, width, keep, long_bias, tiles = shape
             if 'streamPairGrid<false, 12>' in hopper:
                 long_bias = long_bias and width == 16
-            stream16 = not resident and 'streamRows16(' in hopper
+            # The older long path uses the generic three-stage kernel.
+            stream16 = (not resident and 'streamRows16(' in hopper
+                        and (not long_grid or 'const bool longStream =' in hopper))
             if stream16:
                 short = width < 64
             else:
                 width = 16
             qq, rb, split, tail = (str(x).lower() for x in (pair, resident, resident and not pair, short))
             cap = 10 if resident and not pair else 8
-            if (stream16 and f'streamPairGrid<false, {tiles}>' in hopper
+            if (stream16 and not long_grid and f'streamPairGrid<false, {tiles}>' in hopper
                     and (tiles != 21 or width <= 32)):
                 qq, cap = 'true', tiles
             no_gate = ',true' if stream16 else ''
@@ -186,6 +188,15 @@ def sources(root, target, short_grid=False, shape=None):
             tail = str(rows and shape < 64).lower()
             extra = f',{cap},false,{str(gate == "false").lower()},{shape}' if rows else ''
             kernel = f'flash90K<4,{stages},{output},1,32,true,{share},true,false,false,{gate},{tail}{extra}>'
+            if long_grid:
+                # Match runR's complete two-query chunks, including the
+                # reference's separate value and normalization products.
+                if 'streamPair<true, 0, BK>' in hopper:
+                    layout = '4,5,32,true,true,true,false,false,8'
+                    kernel = 'flash90K<4,5,half,1,32,true,true,true,false,false,false,false,8,false,true,64>'
+                else:
+                    layout = '4,4,32,true,true,true,false'
+                    kernel = 'flash90K<4,4,half,1,32,true,true,true,false,false>'
         # Negative query count marks the balanced resident-bias schedule
         # for the driver's traffic estimate. The two arms can differ.
         query_count = 'Layout::TQ'
@@ -382,7 +393,7 @@ def main():
     parser.add_argument('--against', help='reference worktree or git revision from this repository')
     parser.add_argument('--lengths', nargs='+', type=int, default=[522])
     parser.add_argument('--grid-rows', type=int,
-                        help='probe a 96+ row chunk of flash8 or flash8-full at 721–832 tokens')
+                        help='96+ rows for flash8/flash8-full at 721–832 or flash16/flash-stream at 1408–4096')
     parser.add_argument('--slice-rows', type=int,
                         help='by default split only candidate flash-stream or flash16 launches, retaining the whole grid')
     parser.add_argument('--both-sliced', action='store_true',
@@ -412,11 +423,17 @@ def main():
             not 64 <= args.slice_rows <= min(args.lengths)):
         parser.error('--slice-rows needs --against and flash-stream or flash16 above 1024 tokens, '
                      'with 64 to n rows')
-    if args.grid_rows is not None and (
-            args.kernel not in ('flash8', 'flash8-full') or
-            not 96 <= args.grid_rows <= min(args.lengths) or
-            any(not 721 <= n <= 832 for n in args.lengths)):
-        parser.error('--grid-rows needs 96 to n rows of flash8 or flash8-full at 721–832 tokens')
+    long_grid = (args.kernel in ('flash16', 'flash-stream') and
+                 all(1408 <= n <= 4096 and n % 128 == 0 for n in args.lengths))
+    if args.grid_rows is not None:
+        short_grid = (args.kernel in ('flash8', 'flash8-full') and
+                      all(721 <= n <= 832 for n in args.lengths))
+        if not (short_grid or long_grid) or not 96 <= args.grid_rows <= min(args.lengths):
+            parser.error('--grid-rows needs 96 to n rows and a supported grid size')
+        if args.slice_rows is not None:
+            parser.error('choose either --grid-rows or --slice-rows')
+    elif long_grid:
+        parser.error('long grids require --grid-rows, for example --grid-rows 256')
     if args.short_grid and (not args.kernel.startswith('flash8') or
                             any(n > 512 or (n + 63) // 64 % 2 == 0 for n in args.lengths)):
         parser.error('--short-grid needs flash8 or flash8-gated with odd tile counts up to 512 tokens')
@@ -425,8 +442,8 @@ def main():
     if args.check and (not args.against or args.build_only):
         parser.error('--check requires --against and an actual run')
     minimum = 64 if args.kernel == "grid-out" else 193
-    if any(not minimum <= n <= 1400 for n in args.lengths):
-        parser.error(f"Choose lengths between {minimum} and 1400")
+    if not long_grid and any(not minimum <= n <= 1400 for n in args.lengths):
+        parser.error(f"Choose lengths between {minimum} and 1400. For long flash16 or flash-stream probes, use a separate invocation with multiples of 128 from 1408 through 4096.")
     if args.h100a:
         if args.kernel not in ('out-in8', 'fusion8'):
             parser.error('--h100a requires out-in8 or fusion8')
@@ -505,7 +522,7 @@ def main():
         for n in args.lengths:
             last = (n-1) % 64 + 1
             if n <= 832 or (args.kernel.endswith('-gated') and not 17 <= last <= 32):
-                parser.error('streamed probes need 833–1400 tokens and gated needs 17–32 last keys')
+                parser.error('streamed probes need at least 833 tokens and gated needs 17–32 last keys')
             width = 16 if last <= 16 else 32 if last <= 32 else 48 if last <= 48 else 64
             prefix = 16 if 1025 <= n <= 1152 else 20 if 1281 <= n <= 1400 else 0
             variants.setdefault((961 <= n <= 1024, n <= 896, width, prefix, (n+63)//64), []).append(n)
@@ -557,7 +574,7 @@ def compare(parser, args, lengths, shape=None):
                 cwd=ROOT, text=True).strip()
     for root in filter(None, [ref, args.root]):
         try:
-            body, abi = sources(root, args.kernel, args.short_grid, shape)
+            body, abi = sources(root, args.kernel, args.short_grid, shape, long_grid=min(lengths) > 1400)
         except (ValueError, FileNotFoundError) as e:
             parser.error(f'{root}: incompatible kernel source for {args.kernel} ({e})')
         if schema and abi != schema:

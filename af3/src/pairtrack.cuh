@@ -2455,7 +2455,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         // The streamed kernels on the 114-SM H100 can now keep the
         // full grid too. Retain the same admission and last-chunk
         // checks below so a partial grid never changes Q/K precision.
-        const bool extend = n <= 1400 && (!k8 || (q8 && (n <= 13 * fl90::BK || tri90::smCount() == 114)));
+        // Above 1,400, sharing projections saves time only with E4M3 Q/K.
+        const bool longGrid = q8 && n > 1400 && n <= 2048 && n % 128 == 0 && tri90::smCount() == 114;
+        const bool extend = longGrid || (n <= 1400 && (!k8 || (q8 && (n <= 13 * fl90::BK || tri90::smCount() == 114))));
         if (chain && extend && R == maxR && R < (size_t)n) {
           const size_t last = n % R ? n % R : R;
           const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +

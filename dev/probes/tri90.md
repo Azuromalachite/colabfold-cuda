@@ -862,3 +862,19 @@ FLASH_VARY=1 FLASH_QBIAS=1 python3 dev/probes/tri90.py flash16 \
     --against HEAD^ --lengths 1281 1297 1305 1306 1312 1313 \
     --slice-rows 435 --both-sliced --short-batches --check --check-repeats 3
 ```
+
+### Long attention grids
+
+For `flash16` and `flash-stream`, select one row chunk with
+`--grid-rows`. Use multiples of 128 from 1,408 through 4,096 in
+a separate invocation. The key length stays at the requested token
+count. Set 257 rows and `FLASH_STRESS=1` to exercise a short final
+group and repeated softmax rescaling.
+
+```bash
+for mode in flash16 flash-stream; do
+  FLASH_VARY=1 FLASH_QBIAS=1 python3 dev/probes/tri90.py "$mode" \
+      --against HEAD^ --lengths 1408 1536 2048 3072 4096 \
+      --grid-rows 256 --short-batches --check --check-repeats 3
+done
+```

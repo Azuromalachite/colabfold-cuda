@@ -153,8 +153,9 @@ int main(int argc, char** argv) {
   const bool fusion8 = name == "fusion8", fusion = name == "fusion" || fullFusion || fusion8;
   const bool oi = name == "out-in8";
   const bool fp8 = name == "input8" || name == "input8-unsplit" || fusion8 || oi;
-  if (n < (gridOut ? 64 : 193) || n > 1400 || (!trans && !fullFusion && !grid && !flash && !(n % 16))) {
-    std::fprintf(stderr, "Use 193-1400 tokens (64-1400 for grid-out) and padded lengths for triangle kernels\n");
+  const bool longGrid = (grid16 || name == "flash-stream") && n > 1400 && n <= 4096 && n % 128 == 0;
+  if (n < (gridOut ? 64 : 193) || (n > 1400 && !longGrid) || (!trans && !fullFusion && !grid && !flash && !(n % 16))) {
+    std::fprintf(stderr, "Use 193-1400 tokens (64-1400 for grid-out), or multiples of 128 from 1408 to 4096 for flash16 and flash-stream. Pad triangle inputs.\n");
     return 2;
   }
   CK(cuInit(0));
@@ -172,8 +173,8 @@ int main(int argc, char** argv) {
   int gridRows = n;
   if (const char* chunk = std::getenv("TRI90_GRID_ROWS")) {
     gridRows = std::atoi(chunk);
-    if (gridRows < 96 || gridRows > n || !(wide || name == "flash8") ||
-        !(721 <= n && n <= 832)) return 2;
+    const bool shortGrid = (wide || name == "flash8") && 721 <= n && n <= 832;
+    if (gridRows < 96 || gridRows > n || !(shortGrid || longGrid)) return 2;
   }
   const unsigned R = gridRows;
   unsigned np = (n + 15) / 16 * 16;
@@ -199,7 +200,7 @@ int main(int argc, char** argv) {
   auto waves = [&](int tiles) { return (tiles + sms - 1) / sms; };
   const int qt = (n + 63) / 64;
   const int groups = std::min(4 * ((n + 3) / 4), sms / qt);
-  if (flash && groups < 4) return 2;
+  if (flash && !longGrid && groups < 4) return 2;
   const bool edge = !trans && !fullFusion && !grid && !flash && n % 64 <= 16 && (fusion || oi || !fp8 || edgeRows <= sms) && waves(body + edgeRows) < waves(full);
   const bool pair16 = grid16 && n <= 512 && qt % 2 == 0;
   const bool triple = d64 && (gated || (qt >= 6 && (qt % 3 != 1 || qt >= 12)));
@@ -951,7 +952,7 @@ int main(int argc, char** argv) {
     const int sets = keep ? 1 : paired ? queries / 2 : qt;
     const int last = (trimmed || n > 640) ? ((n-1)%64/16+1)*16 : !pair16 && (n-1)%64 < 16 ? 16 : 64;
     const double scores = double(queryRows(rows, queries)) * heads * 64 * ((qt-1)*64+last);
-    const double channels = double(n)*n*128;
+    const double channels = double(gridRows)*n*128;
     tensor = scores * 72/371.6e6;
     hbm = (channels*6 + double(n)*n*8)/1.949e6 + channels*2/1.986e6;
     const double bias = !balanced && n <= 640 ? double(blocks)*qt*8192*(4/rows) : biasBytes(rows);
