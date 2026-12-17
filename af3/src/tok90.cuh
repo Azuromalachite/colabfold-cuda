@@ -628,6 +628,9 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   if (p.e8 > 0.f) launch(std::true_type{}, std::bool_constant<paired>{});
   else launch(std::false_type{}, std::bool_constant<paired>{});
 }
+#if defined(LF_AF3_RING) && defined(LF_AF3_DIFF_PDL)
+#include "tokshort90.cuh"
+#endif
 // the shipped forms, by test_tok90 on a GH200 (us a call over 24 back to back, against flashGridHalf's 64-key form; one sample):
 // one query tile a block and two blocks an SM - 256 tokens 6.0 / 9.1, 384 7.5 / 11.7, 512 8.8 / 13.9, 768 13.8 / 23.8,
 // 1,024 17.9 / 30.1 - and from 896 tokens, or past four work items an SM, two query tiles a block (1,024: 17.0; five samples at
@@ -644,6 +647,10 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
     // Opus paired queries with Neon's three-stage pipeline. Put the
     // short fifth tile last across all heads, after the two full pairs.
     if constexpr (!QKV) {
+#if defined(LF_AF3_RING) && defined(LF_AF3_DIFF_PDL)
+      if (n >= 193 && n <= 208 && residentBias)
+        return runR4OneWave(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+#endif
       if (TOK90_E8 > 0.f && n >= 257 && n <= 272)
         return runR<2, 3, 2, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     }

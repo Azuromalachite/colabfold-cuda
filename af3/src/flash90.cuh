@@ -1554,7 +1554,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   static LF_TLS bool attr = false;
   if (!attr) { CK(cudaFuncSetAttribute((flash90K<R, NST, OT, MB, D>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attr = true; }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  const size_t per = (size_t)1 << 20;                  // (rows a launch: the work items stay well inside an int)
+  static const bool rb = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
+  size_t per = (size_t)1 << 20;
+#ifdef LF_AF3_RING
+  // Bound the QKVG working set for the 22-query-tile scaled path.
+  // Each slice reuses the same bias and advances the Q/K/V and output maps.
+  if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1 && std::is_same_v<OT, half>) {
+    if (scaledQuad && rb && sms == 114 && heads == 4 && rows == (size_t)n &&
+        n >= 1345 && n <= 1400 && GATE_OUT.in && GATE_OUT.scaledV && !GATE_OUT.k8)
+      per = 360;
+  }
+#endif
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
     Params p;
@@ -1571,7 +1581,6 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     if constexpr (D == 32 && std::is_same_v<OT, half>) { if (GATE_OUT.in) { p.noGate = true; GATE_OUT.att = true; } }
     p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + R - 1) / R) * heads);
     if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1) {
-      static const bool rb = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
       const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, nc = heads * qtp;
       const int rg2 = (int)((r + 1) / 2), rg4 = (int)((r + 3) / 4);
       if constexpr (std::is_same_v<OT, half>) {
@@ -1589,10 +1598,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
         };
 #ifdef LF_AF3_RING
-        if (scaledQuad && rb && sms == 114 && heads == 4 && r == (size_t)n && p.noGate &&
+        if (scaledQuad && rb && sms == 114 && heads == 4 && rows == (size_t)n && p.noGate &&
             !GATE_OUT.k8 && n >= 577 && n <= 1400) {
           const bool linear = GATE_OUT.scaledV;
-          GATE_OUT.scaledV = false;
+          if (at + r == rows) GATE_OUT.scaledV = false;
           p.pvBad = scaledQuad;
           p.items = ((qt1 + 3) / 4) * rg4 * heads;
           kvMap(p.mk8, BK, 4);

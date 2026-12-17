@@ -72,6 +72,18 @@ FL90_DEVI uint32_t expPVLinear(uint32_t x) {
   return expPVLift<4>(x);
 }
 
+// For --approx, form max(0, 32*(score - shifted_peak) + 772) in
+// half subnormal units. The peak includes 7, giving a nominal 548 at the
+// maximum on a fresh tile. A code below 992 gives a finite half after the shift.
+FL90_DEVI uint32_t foldedPV(uint32_t x, __half2 b) {
+  uint32_t z;
+  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(z) : "r"(x), "r"(0x00200020u), "r"(asU32(b)));
+  return z << 5;
+}
+FL90_DEVI __half2 foldedBias(__half2 peak) {
+  return __hfma2(peak, asH2(0x80208020u), asH2(0x03040304u));
+}
+
 template <int N, bool IS_FIRST, bool LINEAR>
 FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
                              uint32_t (&S)[16], PVAcc4x4& acc, __half2& peaks) {
@@ -82,8 +94,8 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
     __half2 both = __hmax2(__lows2half2(x0, x1), __highs2half2(x0, x1));
     both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
     both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
-    // Carry the shifted peak so the common path only subtracts.
-    both = __hadd2(both, __float2half2_rn(4.0f));
+    // Compare the next tile directly against the shifted peak.
+    both = __hadd2(both, __float2half2_rn(LINEAR ? 7.0f : 4.0f));
     if constexpr (!IS_FIRST) both = __hmax2(both, peaks);
     const float2 nf = __half22float2(both);
     if constexpr (!IS_FIRST) {
@@ -92,7 +104,21 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
     }
     peaks = both;
   }
-  const __half2 p0 = __low2half2(peaks), p1 = __high2half2(peaks);
+  __half2 b = peaks;
+  if constexpr (LINEAR) {
+    // At large magnitude half precision can lose the entire intercept.
+    // Recenter this tile first to avoid subtracting the peak in subnormal units.
+    if (__any_sync(~0u, __hgt2_mask(__habs2(peaks), __float2half2_rn(1024.f)))) {
+#pragma unroll
+      for (int j = 0; j < N / 8; ++j) {
+        S[2 * j] = asU32(__hsub2(asH2(S[2 * j]), __low2half2(peaks)));
+        S[2 * j + 1] = asU32(__hsub2(asH2(S[2 * j + 1]), __high2half2(peaks)));
+      }
+      b = __float2half2_rn(0.f);
+    }
+    b = foldedBias(b);
+  }
+  const __half2 p0 = __low2half2(b), p1 = __high2half2(b);
   const uint32_t start = startBaseS + (uint32_t)s * startStepS;
   acc.fence();
 #pragma unroll
@@ -101,10 +127,10 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
     const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
     const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
     const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
-    S[4 * kk + 0] = LINEAR ? expPVLinear(d0) : ex2h2(d0);
-    S[4 * kk + 2] = LINEAR ? expPVLinear(d2) : ex2h2(d2);
-    S[4 * kk + 1] = LINEAR ? expPVLinear(d1) : ex2h2(d1);
-    S[4 * kk + 3] = LINEAR ? expPVLinear(d3) : ex2h2(d3);
+    S[4 * kk + 0] = LINEAR ? foldedPV(S[4 * kk + 0], p0) : ex2h2(d0);
+    S[4 * kk + 2] = LINEAR ? foldedPV(S[4 * kk + 2], p0) : ex2h2(d2);
+    S[4 * kk + 1] = LINEAR ? foldedPV(S[4 * kk + 1], p1) : ex2h2(d1);
+    S[4 * kk + 3] = LINEAR ? foldedPV(S[4 * kk + 3], p1) : ex2h2(d3);
     asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
     wgFence();
     const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));

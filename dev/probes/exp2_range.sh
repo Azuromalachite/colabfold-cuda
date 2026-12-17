@@ -21,31 +21,50 @@ cat >>"$d/check.cu" <<'CU'
 __global__ void test(unsigned* res) {
   unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
   uint32_t bits = i | ((65535 - i) << 16);
-  res[4*i] = expPVLift<0>(bits);
-  res[4*i+1] = expPVLinear(bits);
+  res[8*i] = expPVLift<0>(bits);
+  res[8*i+1] = expPVLinear(bits);
   // Only legal companions participate in the unmasked packed shift.
   auto legal = [](unsigned h) { return h <= 0x4800 || (h >= 0x8000 && h <= 0xfc00); };
   unsigned j = 65535 - i;
-  res[4*i+2] = expTokenPacked((legal(i) ? i : 0x4800u) | ((legal(j) ? j : 0xfc00u) << 16));
-  res[4*i+3] = ex2h2(bits);
+  res[8*i+2] = expTokenPacked((legal(i) ? i : 0x4800u) | ((legal(j) ? j : 0xfc00u) << 16));
+  res[8*i+3] = ex2h2(bits);
+  // Replace nonfinite companions so every tested pair is legal.
+  auto finiteBits = [](unsigned h) { return (h & 0x7c00u) == 0x7c00u ? 0u : h; };
+  const __half2 peaks = asH2(finiteBits(i) | (finiteBits(j) << 16));
+  const __half2 threshold = __hadd2(peaks, __float2half2_rn(7.f));
+  // Check each lane directly wherever legal. Also force both lanes to
+  // recenter as they would if another row triggered the warp guard.
+  const unsigned recenter = __hgt2_mask(__habs2(threshold), __float2half2_rn(1024.f));
+  const __half2 centered = __hsub2(peaks, threshold);
+  const __half2 zero = __float2half2_rn(0.f);
+  const uint32_t t = asU32(threshold) & ~recenter;
+  const uint32_t x = (asU32(peaks) & ~recenter) | (asU32(centered) & recenter);
+  res[8*i+4] = foldedPV(x, foldedBias(asH2(t)));
+  res[8*i+5] = foldedPV(t, foldedBias(asH2(t)));
+  res[8*i+6] = foldedPV(asU32(centered), foldedBias(zero));
+  res[8*i+7] = foldedPV(0, foldedBias(zero));
 }
 int main() {
   unsigned* res;
-  if (cudaMallocManaged(&res, 65536 * 4 * sizeof(unsigned))) return 1;
+  if (cudaMallocManaged(&res, 65536 * 8 * sizeof(unsigned))) return 1;
   test<<<256, 256>>>(res);
   if (cudaDeviceSynchronize()) return 2;
-  return fwrite(res, sizeof(unsigned), 65536 * 4, stdout) == 65536 * 4 ? 0 : 3;
+  return fwrite(res, sizeof(unsigned), 65536 * 8, stdout) == 65536 * 8 ? 0 : 3;
 }
 CU
 nvcc -arch=sm_90a -O1 -std=c++17 --use_fast_math "$d/check.cu" -o "$d/check"
-"$d/check" >"$d/results"
+if [[ -n ${CHAIN_LOCK:-} ]]; then
+  flock "$CHAIN_LOCK" "$d/check" >"$d/results"
+else
+  "$d/check" >"$d/results"
+fi
 python3 - "$d/results" <<'PY'
 import math
 import struct
 import sys
 from pathlib import Path
 
-values = list(struct.iter_unpack('<8e', Path(sys.argv[1]).read_bytes()))
+values = list(struct.iter_unpack('<16e', Path(sys.argv[1]).read_bytes()))
 if len(values) != 65536:
     raise SystemExit('Incomplete GPU results')
 inputs = [struct.unpack('<e', i.to_bytes(2, 'little'))[0] for i in range(65536)]
@@ -80,4 +99,30 @@ for j, (name, upper, peak) in enumerate([('unscaled', 0, 0.984375), ('triangle',
         raise SystemExit(f'{name} unexpected tail mass {mass}')
     last_zero = max(x for x, y in out.items() if not y)
     print(f'{name} last zero {last_zero}, synthetic tail mass {mass:.8f}')
+
+# Binary64 represents each intermediate exactly before half rounding.
+def half(x):
+    return struct.unpack('<e', struct.pack('<e', x))[0]
+
+
+def folded(score, threshold):
+    bias = half((772 - 32 * threshold) * 2.**-24)
+    code = round(max(0, 32 * score + bias * 2.**24))
+    if not 0 < code < 992:
+        raise SystemExit(f'Invalid folded code {code} at {score}, threshold {threshold}')
+    return inputs[code << 5]
+
+
+count = 0
+for i, peak in enumerate(inputs):
+    if not math.isfinite(peak):
+        continue
+    threshold = half(peak + 7)
+    centered = (folded(half(peak - threshold), 0), folded(0, 0))
+    direct = centered if abs(threshold) > 1024 else (folded(peak, threshold), folded(threshold, threshold))
+    expected = direct + centered
+    if values[i][8::2] != expected or values[65535-i][9::2] != expected:
+        raise SystemExit(f'Folded peak or threshold mismatch at {peak}')
+    count += 1
+print(f'folded triangle matched {count} finite peaks and thresholds in both lanes')
 PY

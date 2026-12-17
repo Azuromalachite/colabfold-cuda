@@ -1977,6 +1977,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // (a Hopper card's FP8 forms: the attention's output e4m3 at x2 straight out of tok90 - its own instantiation - for an FP8
       // output projection below. 5CAJ is 0.02 A from the exact fold with it; emulated at x0.5 to x8 the same; x16 clips and
       // loses 4.5 pLDDT. AF3_OUT8=0 for the f16 projection)
+#ifdef LF_AF3_RING
+      tk90::residentBias = extraOverlap && !tc.pn16;
+#endif
       o8 = nullptr;
       if (useO8) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
@@ -1992,6 +1995,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       } else if (!shardedQ || sh::DROWS)
         flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
+#ifdef LF_AF3_RING
+      tk90::residentBias = false;
+#endif
       FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
       if (shardedQ && !tok) {   // every rank's query rows of o, each sample's
         mg::fence();
@@ -2084,9 +2090,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
         ADALN_E8 = 0.f;
         if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
-          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, chain, persistentQkv);
+          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, chain || extraOverlap, persistentQkv);
           if (persistentQkv) dgemm90::launchTokenUp8(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), krows, 1.f / (16.f * wUp.second), downScale);
-          else if (chain) upsw90::runCt(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, 1.f / (16.f * wUp.second), downScale);
+          else if (chain || extraOverlap) upsw90::runCt(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, 1.f / (16.f * wUp.second), downScale);
           else upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale);
           upSw90Done = true;
         } else if (up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I) && !(getenv("AF3_UPSW3") && !atoi(getenv("AF3_UPSW3")))) {
@@ -2133,7 +2139,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           // Its weights have a separate cache entry from the transposed path.
           const bool singleWaveUp = chain && !fp8TriHopper() && I == 1536 && qkvRows == 7;
           const bool persistentUp = (persistentQkv || singleWaveUp) && !up;
-          const bool ct = !up && !noResidual && (ctHalf || persistentUp);
+          const bool ct = !up && !noResidual && (ctHalf || persistentUp || extraOverlap);
 #ifdef LF_AF3_RING
           // 12 wide tiles replace 16 narrower ones at each row tile.
           // Require at least 25% fewer rounds on the 114-SM grid.

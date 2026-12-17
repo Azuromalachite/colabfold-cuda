@@ -996,6 +996,47 @@ output and 65.75 µs with half output, 1.89× and 1.83× the respective
 resource floors in the isolated probe. Both ran 1.048× as fast as
 the previous lifted path. End-to-end gains are much smaller.
 
+### Short token attention and folded triangle weights
+
+The 114-SM H100 schedule at 1,008 padded diffusion rows handles
+five samples and 16 heads in 80 blocks. Four warpgroups in a block
+share the keys and values for four query tiles. The last key tile
+holds 16 positions. The layout comes from NEON `5fb4edd1`.
+It starts loading resident bias while the projection runs and waits
+for that projection before reading QKVG. Lazily produced bias must
+take the existing path. The default and packed token exponentials
+remain separate. In a 200-token test against the same binary with
+this schedule disabled, all 19 files matched on every call in all
+four modes. Diffusion improved in each of 12 paired blocks.
+
+On eligible AF3 grids from 577 to 1,400 tokens, `--approx` enables
+the folded triangle exponential. The kernel adds 7 to the tile
+peak in half precision and stores the larger of that threshold
+and the previous threshold. For threshold `t`, form the half bias
+`(772 - 32*t) / 2^24` once. The packed FMA then adds the score
+times `32 / 2^24` and clamps at zero. Shift the resulting bits left
+by five. At a fresh peak the nominal code is 548. When any lane's
+threshold magnitude exceeds 1,024, subtract the threshold in half
+precision first and evaluate with a zero threshold. Preserve the
+original threshold for rescaling the accumulated output and sum.
+
+Run `bash dev/probes/exp2_range.sh` to check the GPU peak and
+threshold encodings against a CPU calculation for all 63,488
+finite half bit patterns in each lane. The test also forces the
+recentered path. `python3 dev/probes/folded_exp.py` checks the
+fixed-threshold denominator with NumPy. WARP's example with 64
+scores of −1007.5 followed by 1,336 scores of −1000.5 gives an
+ideal sum of 64,152. Starting with just 32 such scores and filling
+the other 1,368 at the threshold would give 65,676, beyond half
+range. These checks exclude MMA rounding and the value-weighted
+numerator. A nonfinite result stops the run and reports how to retry
+with `AF3_DISABLE_SCALED_QUAD=1`.
+
+For half QKVG with 22 query tiles, the scaled path processes
+360 rows per launch. The maps advance by the row offset, and each
+launch uses the same bias. Clear the scaled-value flag only after
+the last slice. Check the final partial slice as well as a full one.
+
 ### Measuring output latency
 
 Add `--wall` to `dev/astra/bench.py` to time the resident worker from
