@@ -17566,3 +17566,68 @@ default and 1.53518× to 1.54132× half. Output hashes matched
 | 1000 | 15623.0 | 8421.6 | 9663.3 | 1.8551 | 1.6167 |
 | 1200 | 23465.0 | 12818.1 | 14658.6 | 1.8306 | 1.6008 |
 | 1400 | 33648.5 | 17698.1 | 20379.7 | 1.9013 | 1.6511 |
+
+### One wave for 16-bit diffusion projections at 577–608 tokens
+
+On the 114-SM H100 PCIe, five samples give 2,896–3,040 rows after
+padding to a multiple of 16. The 768-channel attention output and
+transition down projections both fit 19 × 6 CTAs with transposed
+160 × 128 tiles. WARP suggested the shape. Each CTA uses two
+consumer warpgroups, six stages, one X load per stage and stores
+64 + 64 + 32 rows. Keep the existing FP32 accumulator and the
+original FP32 residual and gate sigmoid.
+
+On this path three warps handle five samples for a token. The
+conditioning is shared across samples and the residuals are already
+available, so load both before waiting for the projection. Load the
+five distinct updates after the dependency wait. This follows
+NEON 0c253fd9 and OPUS 691a3e5 with ASTRA's sigmoid and reduction
+order. Keep the smaller 261-token schedule unchanged.
+
+A synthetic 24-block CUDA graph with the real projection and
+normalization kernels, excluding attention, gave these median µs
+per block at 600 tokens. The cuBLAS control uses the same up
+projection. The final activation bytes matched on all 13 batches.
+
+| Normalization | cuBLAS control pair | 160 × 64 | 160 × 128, 5 stages | 160 × 128, 6 stages |
+|---|---:|---:|---:|---:|
+| 96 threads per sample | 92.31 / 91.74 | 95.40 | 89.12 | 89.29 |
+| 96 threads per token | 90.76 / 91.58 | 93.14 | 86.19 | 86.27 |
+| One warp per sample | 93.40 / 91.91 | 93.83 | 89.04 | 87.73 |
+
+With the two new projections alone, warm diffusion in full AF3
+took 1127.50 ms vs 1143.00 ms for 134427d9. Adding the token grid
+gave 1118.45 vs 1150.25 ms in a separate ABBA comparison. Both
+experiments used two timed blocks after one warmup block, 11 passes
+and 200 diffusion steps × five samples. The 19 output files matched
+on every call in each mode. The test at 577 and 608 saved 27.7 and
+31.4 ms in diffusion. The 576 and 609 controls moved under 2 ms.
+
+CUPTI measured 4,600 intervals in the last 200 steps using
+`dev/astra/spans.py --diffusion`. Completion to completion in µs
+averaged 183.6 for the parent, 178.9 for projections alone and
+175.8 with the token grid. In that last arm the two normalizations
+occupied 8.0 and 7.8 µs between completions. Their raw durations
+of 22.7 and 28.4 µs include overlapping waits.
+
+Release build against 134427d9 on the same 600-token complex with
+MSAs, 11 passes and five samples of 200 steps. One warmup block
+followed by three BAAB blocks gave six timed calls per arm per mode.
+All 19 output files matched on every call in each mode.
+
+| Mode | Parent diffusion ms | New diffusion ms | Parent total ms | New total ms |
+|---|---:|---:|---:|---:|
+| Default control | 951.20 | 952.00 | 3055.20 | 3053.15 |
+| 16-bit | 1146.65 | 1113.95 | 3633.65 | 3604.30 |
+
+The three 16-bit blocks saved 25.40, 29.35 and 30.55 ms per fold.
+A separate release trace averaged 172.1 µs per diffusion interval
+over 4,600 intervals. The 261 headline and four-size mean above
+carry forward because none of those lengths take this path.
+
+Release output hashes matched the parent at 576, 577, 608 and
+609 tokens in 16-bit. At 600, the instruction audit resolved all
+53,731 half launches with zero narrow instructions. The default
+positive control detected 30,034 narrow launches of 56,439.
+Neither mode reported clipping with LF_E8_SAT=1. The AF3,
+ESMFold2 and AF2 cold and served gates passed.

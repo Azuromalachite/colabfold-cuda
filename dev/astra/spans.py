@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure elapsed time between AF3 trunk milestones in a CUPTI trace."""
+"""Measure elapsed time between AF3 kernel completions in a CUPTI trace."""
 import argparse
 from collections import defaultdict
 from pathlib import Path
@@ -64,15 +64,58 @@ def spans(trace):
     return rows
 
 
+def diffusion_spans(trace, *, steps=200):
+    """Measure consecutive token attention completions within each warm step."""
+    streams = defaultdict(list)
+    for line in trace:
+        start, end, stream, _, _, _, kernel = line.split()
+        streams[stream].append((int(start), int(end), kernel))
+    # Programmatic dependent launches may have no graph ID. A new
+    # stream can appear between calls, so split the trace by GPU time.
+    for launches in streams.values():
+        launches.sort()
+    markers = sorted((start, stream, i) for stream, launches in streams.items()
+                     for i, (start, _, kernel) in enumerate(launches) if "tok90" in kernel)
+    count = steps * 24
+    if len(markers) < 2 * count or len(markers) % count:
+        raise ValueError(f"expected warmup and timed calls of {count} token attentions, got {len(markers)}")
+    rows = []
+    warm = markers[-count:]
+    for i, ((_, stream, lo), (_, other, hi)) in enumerate(zip(warm, warm[1:])):
+        if i % 24 == 23:
+            continue
+        if stream != other:
+            raise ValueError("token attention switched streams within a step")
+        launches = streams[stream]
+        block = launches[lo+1:hi+1]
+        names = [name for _, _, name in block]
+        if (len(block) != 7 or any("gatedAddAdaLn" not in names[j] for j in (1, 4))
+                or not any(k in names[2] for k in ("upSwiglu", "tokenProduct"))):
+            raise ValueError(f"unexpected diffusion block at interval {i} {names}")
+        previous = launches[lo][1]
+        elapsed, raw = [], []
+        for start, end, _ in block:
+            elapsed.append(end - previous)
+            raw.append(end - start)
+            previous = end
+        rows.append([sum(elapsed), *elapsed, *raw])
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("traces", nargs="+", type=Path)
+    parser.add_argument("--diffusion", action="store_true", help="measure 24-block token transformer steps")
     args = parser.parse_args()
-    print("trace intervals total_us gap triangle row bridge col transition")
+    if args.diffusion:
+        stages = "out norm1 up down norm2 qkvg tok".split()
+        print("trace intervals total_us", *stages, *("raw_" + name for name in stages))
+    else:
+        print("trace intervals total_us gap triangle row bridge col transition")
     for path in args.traces:
         try:
             with path.open() as trace:
-                rows = spans(trace)
+                rows = diffusion_spans(trace) if args.diffusion else spans(trace)
         except (OSError, ValueError) as err:
             parser.error(f"{path}: {err}")
         print(path, len(rows), *(f"{mean(col)/1000:.1f}" for col in zip(*rows)))

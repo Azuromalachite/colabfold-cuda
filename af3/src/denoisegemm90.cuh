@@ -292,6 +292,26 @@ template <int SD> __device__ __forceinline__ void wgmma_f16_n152(float (&d)[76],
     : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),"+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),"+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),"+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),"+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),"+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),"+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),"+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63]),"+f"(d[64]),"+f"(d[65]),"+f"(d[66]),"+f"(d[67]),"+f"(d[68]),"+f"(d[69]),"+f"(d[70]),"+f"(d[71]),"+f"(d[72]),"+f"(d[73]),"+f"(d[74]),"+f"(d[75])
     : "l"(da), "l"(db), "n"(SD));
 }
+template <int SD> __device__ __forceinline__ void wgmma_f16_n160(float (&d)[80], uint64_t da, uint64_t db) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n160k16.f32.f16.f16 "
+    "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31,"
+    "%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,"
+    "%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,"
+    "%64,%65,%66,%67,%68,%69,%70,%71,%72,%73,%74,%75,%76,%77,%78,%79"
+    "}, %80, %81, %82, 1, 1, 0, 0;\n"
+    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31]),
+      "+f"(d[32]),"+f"(d[33]),"+f"(d[34]),"+f"(d[35]),"+f"(d[36]),"+f"(d[37]),"+f"(d[38]),"+f"(d[39]),
+      "+f"(d[40]),"+f"(d[41]),"+f"(d[42]),"+f"(d[43]),"+f"(d[44]),"+f"(d[45]),"+f"(d[46]),"+f"(d[47]),
+      "+f"(d[48]),"+f"(d[49]),"+f"(d[50]),"+f"(d[51]),"+f"(d[52]),"+f"(d[53]),"+f"(d[54]),"+f"(d[55]),
+      "+f"(d[56]),"+f"(d[57]),"+f"(d[58]),"+f"(d[59]),"+f"(d[60]),"+f"(d[61]),"+f"(d[62]),"+f"(d[63]),
+      "+f"(d[64]),"+f"(d[65]),"+f"(d[66]),"+f"(d[67]),"+f"(d[68]),"+f"(d[69]),"+f"(d[70]),"+f"(d[71]),
+      "+f"(d[72]),"+f"(d[73]),"+f"(d[74]),"+f"(d[75]),"+f"(d[76]),"+f"(d[77]),"+f"(d[78]),"+f"(d[79])
+    : "l"(da), "l"(db), "n"(SD));
+}
 template <int SD> __device__ __forceinline__ void wgmma_f16_n168(float (&d)[84], uint64_t da, uint64_t db) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n168k16.f32.f16.f16 "
     "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
@@ -449,6 +469,11 @@ __device__ __forceinline__ void stepF16(float (&acc)[BM / 2], uint32_t a0, uint3
     wgmma_f16_n152<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
     wgmma_f16_n152<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
     wgmma_f16_n152<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+  } else if constexpr (BM == 160) {
+    wgmma_f16_n160<SD>(acc, desc_sw128(a0), desc_sw128(b0));
+    wgmma_f16_n160<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+    wgmma_f16_n160<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+    wgmma_f16_n160<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
   } else if constexpr (BM == 168) {
     wgmma_f16_n168<SD>(acc, desc_sw128(a0), desc_sw128(b0));
     wgmma_f16_n168<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
@@ -726,7 +751,7 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
           mbar_expect(bars + s, SB);
           tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0);
         }
-        if constexpr (BM <= 152) {
+        if constexpr (BM <= 160) {
           tma_load_2d(sX + s * XB, &p.tmX, bars + s, s * BK, m0);
         } else {
           constexpr int H = BM / 2;
@@ -755,7 +780,7 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
         const int rslot = oldCh % ST;
         mbar_expect(bars + rslot, SB);
         tma_load_2d(sW + rslot * WB, &p.tmW, bars + rslot, nxtCh * BK, n0);
-        if constexpr (BM <= 152) {
+        if constexpr (BM <= 160) {
           tma_load_2d(sX + rslot * XB, &p.tmX, bars + rslot, nxtCh * BK, m0);
         } else {
           constexpr int H = BM / 2;
@@ -925,12 +950,12 @@ inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, in
   if (!attrSet) {
     CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
 #ifdef LF_AF3_DIFF_PDL
-    if constexpr ((NW == 1 && BM == 152) || (NW == 3 && BM == 192))
+    if constexpr (BM == 160 || (NW == 1 && BM == 152) || (NW == 3 && BM == 192))
       CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
 #endif
     attrSet = true;
   }
-  const int boxX = (BM <= 152) ? BM : (BM / 2);
+  const int boxX = (BM <= 160) ? BM : (BM / 2);
   const int tailR = (BM % 64) ? (BM % 64) : 64;
   CtP p{};
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, BK, BW);
@@ -940,7 +965,7 @@ inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, in
   p.M = M; p.N = N; p.K = K; p.alpha = 1.f;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
 #ifdef LF_AF3_DIFF_PDL
-  if constexpr ((NW == 1 && BM == 152) || (NW == 3 && BM == 192)) {
+  if constexpr (BM == 160 || (NW == 1 && BM == 152) || (NW == 3 && BM == 192)) {
     if (diffpdl::specialized) return diffpdl::launch(diffpdl::Projection, f16CtK<NW, BM, ST, CTA_SM, true>, gr, 128 * NW, smem, p);
   }
 #endif

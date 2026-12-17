@@ -1,7 +1,7 @@
 """Synthetic, CPU-only checks for the AF3 trunk profiler."""
 import unittest
 
-from dev.astra.spans import spans
+from dev.astra.spans import diffusion_spans, spans
 
 
 def trace():
@@ -61,3 +61,30 @@ class SpanTest(unittest.TestCase):
                                        2*count, count, count])
             with self.assertRaisesRegex(ValueError, "block markers"):
                 spans(line for line in lines if "goutg90K" not in line)
+
+
+def diffusion_trace():
+    names = ("out", "gatedAddAdaLnTokK", "upSwiglu", "down", "gatedAddAdaLnSamplesK", "qkvg", "tok90K")
+    for step in range(4):
+        for block in range(24):
+            for i, name in enumerate(names):
+                start = step * 5000 + block * 70 + i * 10
+                duration = 15 if step >= 2 else 11
+                yield f"{start} {start+duration} {9-step} 0 1 1 {name}"
+
+
+class DiffusionSpanTest(unittest.TestCase):
+    def test_overlap_with_unordered_streams(self):
+        rows = diffusion_spans(reversed(list(diffusion_trace())), steps=2)
+        self.assertEqual(len(rows), 46)
+        self.assertTrue(all(row == [70] + [10] * 7 + [15] * 7 for row in rows))
+
+    def test_incomplete(self):
+        with self.assertRaisesRegex(ValueError, "warmup"):
+            diffusion_spans(list(diffusion_trace())[:-1], steps=2)
+        with self.assertRaisesRegex(ValueError, "unexpected diffusion"):
+            diffusion_spans((l for l in diffusion_trace() if "down" not in l), steps=2)
+        with self.assertRaisesRegex(ValueError, "switched streams"):
+            lines = list(diffusion_trace())
+            lines[-1] = lines[-1].replace(" 6 0 ", " 5 0 ")
+            diffusion_spans(lines, steps=2)

@@ -864,6 +864,85 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
   if constexpr (mixed) e8.store(vg, base, warp, lane);
 }
 
+// Token grid adapted from NEON 0c253fd9 and OPUS 691a3e5. Keep the FP32 gate sigmoid.
+// A CTA processes all five samples for a token. Their conditioning and
+// residuals are ready before the preceding projection finishes writing y.
+__global__ void __launch_bounds__(96)
+gatedAddAdaLnToken5K(float* __restrict__ act, const half* y, const half* gate, int ldg,
+                     const half* scale, const half* shift, int lds, half* out, int period) {
+  constexpr bool RAW = false;  // ADA_EPS uses the model convention.
+  constexpr int NS = 5;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int c = warp * 256 + lane * 4;
+  const size_t token = blockIdx.x;
+  float4 v[NS][2];
+  float preG[2][4], preSc[2][4], preSh[2][4];
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const int col = c + h * 128;
+    const uint2 g = __ldg(reinterpret_cast<const uint2*>(gate + token * ldg + col));
+    const uint2 sc = __ldg(reinterpret_cast<const uint2*>(scale + token * lds + col));
+    const uint2 sh = __ldg(reinterpret_cast<const uint2*>(shift + token * lds + col));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float gv = __half2float(reinterpret_cast<const half*>(&g)[j]);
+      preG[h][j] = sigm(gv);
+      const float sv = __half2float(reinterpret_cast<const half*>(&sc)[j]);
+      preSc[h][j] = sigmH(sv);
+      preSh[h][j] = __half2float(reinterpret_cast<const half*>(&sh)[j]);
+    }
+#pragma unroll
+    for (int sm = 0; sm < NS; ++sm) { v[sm][h] = *reinterpret_cast<const float4*>(act + ((size_t)sm * period + token) * 768 + c + h * 128); }
+  }
+  diffpdl::depend();
+  uint2 upd[NS][2];
+#pragma unroll
+  for (int sm = 0; sm < NS; ++sm) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) { upd[sm][h] = *reinterpret_cast<const uint2*>(y + ((size_t)sm * period + token) * 768 + c + h * 128); }
+  }
+  float s[NS], ss[NS];
+#pragma unroll
+  for (int sm = 0; sm < NS; ++sm) {
+    s[sm] = 0.f; ss[sm] = 0.f;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      float* vv = reinterpret_cast<float*>(&v[sm][h]);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) { vv[j] += __half2float(reinterpret_cast<const half*>(&upd[sm][h])[j]) * preG[h][j]; }
+      *reinterpret_cast<float4*>(act + ((size_t)sm * period + token) * 768 + c + h * 128) = v[sm][h];
+      float hs = vv[0] + vv[1] + vv[2] + vv[3], hq = vv[0] * vv[0] + vv[1] * vv[1] + vv[2] * vv[2] + vv[3] * vv[3];
+      s[sm] += hs + __shfl_xor_sync(~0u, hs, 1); ss[sm] += hq + __shfl_xor_sync(~0u, hq, 1);
+    }
+  }
+  __shared__ float2 red[3][NS];
+#pragma unroll
+  for (int sm = 0; sm < NS; ++sm) {
+    for (int o = 16; o > 1; o >>= 1) { s[sm] += __shfl_xor_sync(~0u, s[sm], o); ss[sm] += __shfl_xor_sync(~0u, ss[sm], o); }
+    if (!lane) { red[warp][sm] = make_float2(s[sm], ss[sm]); }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int sm = 0; sm < NS; ++sm) {
+    const float mean = (red[0][sm].x + red[1][sm].x + red[2][sm].x) * (1.f / 768.f);
+    const float inv = rsqrtf(fmaxf((red[0][sm].y + red[1][sm].y + red[2][sm].y) * (1.f / 768.f) - mean * mean, 0.f) + ADA_EPS);
+    const size_t base = ((size_t)sm * period + token) * 768 + c;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const float* vv = reinterpret_cast<const float*>(&v[sm][h]);
+      uint2 packed;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float norm = (vv[j] - mean) * inv;
+        reinterpret_cast<half*>(&packed)[j] = __float2half(preSc[h][j] * norm + preSh[h][j]);
+      }
+      *reinterpret_cast<uint2*>(out + base + h * 128) = packed;
+    }
+  }
+}
+
+inline bool fillsWave160(size_t rows) { return rows > 18 * 160 && rows <= 19 * 160; }
+
 inline LF_TLS float ADALN_E8B = 0.f;       // (set around a call: the 768-wide f16 form writes `out2` e4m3 at this scale)
 inline LF_TLS float ADALN_E8 = 0.f;        // (set around a call: the 768-wide f16 form writes `out` e4m3 at this scale)
 // (gate, scale and shift shared by the samples: row r reads row r % period)
@@ -885,6 +964,12 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             // Match the half QKVG grid with seven 192-row tiles. At 261
             // tokens, 261 CTAs fit three per SM alongside the dependency wait.
             if constexpr (!R) {
+              if (!out2 && diffpdl::specialized && fillsWave160(padRows16(rows)) &&
+                  ADALN_E8 <= 0.f && !fp8TriHopper()) {
+                diffpdl::launch(diffpdl::Norm, gatedAddAdaLnToken5K, dim3(period), 96, 0,
+                                act, y, gate, ldg, scale, shift, lds, out, period);
+                return;
+              }
               if (!out2 && diffpdl::specialized && padRows16(rows) >= 1280 && padRows16(rows) <= 7 * 192 &&
                   ADALN_E8 <= 0.f && !fp8TriHopper()) {
                 auto kernel = gatedAddAdaLnSamplesK<false, false, false, true, float, true>;
@@ -1679,7 +1764,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                              NS == 5 && C == 768 && Wd == 768 && !tok && !shardedQ &&
                              !ADA_RAW && !noResidual && !anyUp && handQkv &&
                              (dgemm90::stageMask() & 4) && hopperKernels() && tri90::smCount() == 114;
-  const bool wideChain = (wave104 || directRows) && std::is_same_v<T, half> && NS == 5 &&
+  // 19 row tiles times six column tiles fill the 114 SMs.
+  const bool wave160 = fillsWave160(grows);
+  const bool wideChain = (wave104 || wave160 || directRows) && std::is_same_v<T, half> && NS == 5 &&
                          C == 768 && Wd == 768 && I == 1536 && !tok && !shardedQ &&
                          !ADA_RAW && !noResidual && !anyUp && !fp8TriHopper() &&
                          (dgemm90::stageMask() & 10) == 10 && tri90::smCount() == 114;
@@ -1915,7 +2002,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         } else if (wideChain) {
           const half* w = directRows ? ptc::kMajor<true>(Wh(B + ".Transition2"), Wd, C)
                                      : ptc::kMajor(Wh(B + ".Transition2"), Wd, C);
-          if (wave104) dgemm90::launchWave<104, 768>(at(o, Wd), w, at(att, C), (int)grows);
+          if (wave160) dgemm90::launchF16Ct<2, 160, 6, 1>(at(o, Wd), w, at(att, C), (int)grows, C, Wd);
+          else if (wave104) dgemm90::launchWave<104, 768>(at(o, Wd), w, at(att, C), (int)grows);
           else dgemm90::launchDirect<768>(at(o, Wd), w, at(att, C), (int)grows);
           oDone = true;
         } else if (!tok && !ADA_RAW && dgemm90::useF16Out((int)grows, Wd, C)) {
@@ -2040,7 +2128,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           } else if (wideChain) {
             const half* w = directRows ? ptc::kMajor<true>(Wh(B + ".ffwTransition2"), I, C)
                                        : ptc::kMajor(Wh(B + ".ffwTransition2"), I, C);
-            if (wave104) dgemm90::launchWave<104, 1536>(at(gated, I), w, at(proj, C), (int)grows);
+            if (wave160) dgemm90::launchF16Ct<2, 160, 6, 1>(at(gated, I), w, at(proj, C), (int)grows, C, I);
+            else if (wave104) dgemm90::launchWave<104, 1536>(at(gated, I), w, at(proj, C), (int)grows);
             else dgemm90::launchDirect<1536>(at(gated, I), w, at(proj, C), (int)grows);
             downDone = true;
           } else if (wave152 && I == 1536 && (dgemm90::stageMask() & 2)) {

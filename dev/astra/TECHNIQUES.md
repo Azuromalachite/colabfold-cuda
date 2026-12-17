@@ -263,6 +263,23 @@ triangle, column projections and row outputs under bridge, and each
 column output under transition. These intervals include waits. Use these
 intervals to locate a change, then measure the unprofiled warm forward.
 
+### Measure diffusion overlap
+
+Run `python3 dev/astra/spans.py --diffusion "$work/trace"` on the
+same two-call trace. The final 200 steps each contain 24 token
+attention launches. The tool measures the 23 intervals between them
+per step, excluding the encoder, decoder and step boundaries.
+Each of the seven stage columns measures the time from the previous
+kernel completion to the current completion. Their sum gives the
+interval time. A gap before a launch counts toward that stage.
+
+The raw columns include waits inside the kernel. For example, on
+NEON 0c253fd9 at 600 tokens in half, the output projection ran for
+37.7 µs but finished 12.1 µs after token attention. Adding raw times
+would count overlapped work twice. Use unprofiled forwards to confirm
+gains. This parser expects the seven-launch Hopper path with separate
+output, normalization, up, down, normalization, QKVG and attention.
+
 ### Compile independent ideas together
 
 Once several isolated probes look promising, save each idea as a
