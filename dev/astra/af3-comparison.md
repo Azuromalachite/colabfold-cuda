@@ -124,3 +124,26 @@ After this correction, folding with FP32 accumulators at 261 took
 errors of the pair and bias outputs on synthetic data were 0.000259
 and 0.000524. At 200, times fell from 35.99 to 30.52 µs default
 and 40.17 to 34.71 half. These are exploratory kernel results.
+
+### After folding the row and column projections
+
+Repeated the 261-token ABBA comparison above with ASTRA's folded
+row path. Kept the same peer binaries for continuity. These are
+snapshots, predating NEON 1e9eed7a and Opus 452ae91a. Each pair
+has its own ASTRA control to account for clock drift.
+
+| Mode | Build | Trunk ms | Diffusion ms | Confidence ms | Total ms |
+|---|---|---:|---:|---:|---:|
+| Default | ASTRA | 341.10 | 397.05 | 13.70 | 762.35 |
+| Default | NEON 0c253fd9 | 312.90 | 359.50 | 11.30 | 690.15 |
+| Half | ASTRA | 392.55 | 475.90 | 16.05 | 894.20 |
+| Half | NEON 0c253fd9 | 370.50 | 434.55 | 13.50 | 826.10 |
+| Default | ASTRA | 342.80 | 401.00 | 13.50 | 769.90 |
+| Default | Opus 57b41bde | 326.85 | 397.85 | 11.60 | 741.70 |
+| Half | ASTRA | 393.45 | 477.70 | 16.20 | 895.55 |
+| Half | Opus 57b41bde | 382.50 | 482.70 | 14.15 | 886.60 |
+
+ASTRA took 10.5% / 8.2% longer than NEON and 3.8% / 1.0%
+longer than Opus. Diffusion alone accounts for 37.55 / 41.35 ms
+against NEON. Against Opus the trunk is the biggest difference.
+Stage medians exclude other overhead and need not sum to totals.

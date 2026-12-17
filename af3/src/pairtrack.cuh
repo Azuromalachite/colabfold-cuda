@@ -2471,7 +2471,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         // Four full columns plus one packed edge. Both projection
         // layouts fit in one grid, including the 114-SM short case.
         const bool fiveTiles = n >= 257 && n <= 272 && tri90::smCount() == 114 && (!k8 || q8);
-        if (R == (size_t)n && (fiveTiles || (n >= 320 && (!k8 || (q8 && n >= 384 && !shortTile))))) {
+        // The folded projection consumes the 16-column tail directly.
+        const bool fourTiles = tout90::foldRow && n >= 200 && n <= 208 && tri90::smCount() == 114 && (!k8 || q8);
+        if (R == (size_t)n && (fourTiles || fiveTiles || (n >= 320 && (!k8 || (q8 && n >= 384 && !shortTile))))) {
           const int stride = fusedGridBiasStride(n, heads);
           const std::string gPre = pre + ".pairAttention1";
           const std::string qkvg = qkvgWeight(gPre, C, Wd, true);

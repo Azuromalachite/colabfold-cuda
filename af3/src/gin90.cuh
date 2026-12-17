@@ -384,4 +384,45 @@ inline bool run(bool pair16, const float* pair, const float* lnScale, const floa
   gin90K<2, 4><<<(unsigned)std::min(p.tiles, sms), L::NTHR, L::SMEM, STREAM>>>(p);
   return true;
 }
+
+// NEON 0c253fd9. The normalized input z has zero sum. Shifting it by
+// 1/4 lets a constant offset per output column encode beta W and cancel
+// the shift in gamma W. Only the static weights are cached.
+__global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
+                                 const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst) {
+  const int n = (int)blockIdx.x, k = (int)threadIdx.x;
+  const float w = __half2float(src[(size_t)k * ldN + (size_t)(n0 + n)]);
+  const float a = g[k] * w;
+  float sA = a, sB = b[k] * w;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) { sA += __shfl_xor_sync(~0u, sA, o); sB += __shfl_xor_sync(~0u, sB, o); }
+  __shared__ float pA[4], pB[4];
+  if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
+  __syncthreads();
+  const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
+  dst[(size_t)n * C + k] = __float2half_rn(a + delta);
+}
+inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b) {
+  struct Key {
+    const half* w; int ldN, n0, N; const float *g, *b;
+    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b); }
+  };
+  static LF_TLS std::map<Key, half*> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
+  const Key key{ src, ldN, n0, N, g, b };
+  auto it = made.find(key);
+  if (it != made.end()) return it->second;
+  half* d; CK(cudaMalloc(&d, (size_t)N * C * 2));
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d);
+  else {
+    static LF_TLS cudaStream_t side = nullptr;
+    if (!side) CK(cudaStreamCreate(&side));
+    foldZeroSumRowsK<<<N, C, 0, side>>>(src, ldN, n0, g, b, d);
+    CK(cudaStreamSynchronize(side));
+  }
+  return made[key] = d;
+}
 }  // namespace gin90

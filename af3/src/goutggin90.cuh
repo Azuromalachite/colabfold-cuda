@@ -492,47 +492,7 @@ inline void launchGG(const P& p, unsigned grid) {
   goutgGin90K<K8, Q8, P, RETAIN, PREFETCH, FOLD><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
 }
 
-// NEON 0c253fd9. The normalized input z has zero sum. Shifting it by
-// 1/4 lets a constant offset per output column encode beta W and cancel
-// the shift in gamma W. Only the static weights are cached.
 inline LF_TLS bool foldBridge = false;
-__global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
-                                 const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst) {
-  const int n = (int)blockIdx.x, k = (int)threadIdx.x;
-  const float w = __half2float(src[(size_t)k * ldN + (size_t)(n0 + n)]);
-  const float a = g[k] * w;
-  float sA = a, sB = b[k] * w;
-#pragma unroll
-  for (int o = 16; o; o >>= 1) { sA += __shfl_xor_sync(~0u, sA, o); sB += __shfl_xor_sync(~0u, sB, o); }
-  __shared__ float pA[4], pB[4];
-  if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
-  __syncthreads();
-  const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
-  dst[(size_t)n * C + k] = __float2half_rn(a + delta);
-}
-inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b) {
-  struct Key {
-    const half* w; int ldN, n0, N; const float *g, *b;
-    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b); }
-  };
-  static LF_TLS std::map<Key, half*> made;
-  static LF_TLS bool hooked = false;
-  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
-  const Key key{ src, ldN, n0, N, g, b };
-  auto it = made.find(key);
-  if (it != made.end()) return it->second;
-  half* d; CK(cudaMalloc(&d, (size_t)N * C * 2));
-  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d);
-  else {
-    static LF_TLS cudaStream_t side = nullptr;
-    if (!side) CK(cudaStreamCreate(&side));
-    foldZeroSumRowsK<<<N, C, 0, side>>>(src, ldN, n0, g, b, d);
-    CK(cudaStreamSynchronize(side));
-  }
-  return made[key] = d;
-}
 inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int n, bool swapBias, gin90::FuseGin& col) {
   const size_t rows = (size_t)n * n;
   const fl90::GateOut& go = fl90::GATE_OUT;
@@ -557,9 +517,9 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C),
                       { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     if (fold) {
-      p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, foldZeroSumRows(go.Wq, gin90::NQ, 384, 128, go.gamma, go.beta),
+      p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gin90::foldZeroSumRows(go.Wq, gin90::NQ, 384, 128, go.gamma, go.beta),
                          { (uint64_t)C, (uint64_t)128, 1 }, { (uint64_t)C * 2, (uint64_t)128 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-      p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, foldZeroSumRows(col.Wq, gin90::NQ, 0, 384, col.g_gin, col.b_gin),
+      p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gin90::foldZeroSumRows(col.Wq, gin90::NQ, 0, 384, col.g_gin, col.b_gin),
                            { (uint64_t)C, (uint64_t)384, 1 }, { (uint64_t)C * 2, (uint64_t)384 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     } else {
       p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(go.Wq, C, gin90::NQ),
@@ -578,7 +538,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
                          { 128, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
     }
     if (fold) {
-      p.mwb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, foldZeroSumRows(col.Wb, 16, 0, 8, col.g_gin, col.b_gin),
+      p.mwb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gin90::foldZeroSumRows(col.Wb, 16, 0, 8, col.g_gin, col.b_gin),
                          {128, 8, 1}, {256, 2048}, {64, 8, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     } else {
       p.mwb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(col.Wb, C, 16),

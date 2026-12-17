@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run with bash dev/probes/toutgin90.sh [--column|--bridge|--input|--chain] [length ...] on Hopper.
+# Run with bash dev/probes/toutgin90.sh [--column|--bridge|--input|--chain|--row-fold] [length ...] on Hopper.
 # PROBE_REPEAT=32768 bash dev/probes/toutgin90.sh [--bridge] 522
 # checks every fused output against the reference instead of timing it.
 set -euo pipefail
@@ -16,7 +16,11 @@ if [[ -n ${PROBE_REPEAT:-} && ${1:-} == --* && $1 != --bridge ]]; then
 fi
 flags=()
 bits=(8 16)
-if [[ ${1:-} == --input ]]; then
+if [[ ${1:-} == --row-fold ]]; then
+  shift
+  flags=(-DCHECK_ROW_FOLD)
+  sed -n '/^template<bool Perm32 = false>/,/^}/p' af3/src/pair_tc5.cuh >"$d/bridge_weights.cuh"
+elif [[ ${1:-} == --input ]]; then
   shift
   flags=(-DCHECK_INPUT)
   # Compile a second copy with its own weight cache so the two
@@ -73,7 +77,7 @@ CPP
   echo '} namespace fl90 {'
   sed -n '/^struct GateOut {/,/^inline LF_TLS GateOut/p' af3/src/flash90.cuh
   echo '}'
-  if (( ${#flags[@]} == 0 )); then
+  if (( ${#flags[@]} == 0 )) || [[ ${flags[0]:-} == -DCHECK_ROW_FOLD ]]; then
     sed '/^\/\/ W8: the up-projections/,$d' af3/src/trans90.cuh
     echo '}'
   fi

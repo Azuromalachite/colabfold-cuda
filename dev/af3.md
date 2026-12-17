@@ -17878,3 +17878,58 @@ passed in both modes. Mean pLDDT changes in default / half were
 522. No clipping reported. At 200 and 261, half audits resolved
 54,435 and 53,823 launches with zero narrow instructions. Default
 controls found narrow instructions in 29,946 and 39,169 launches.
+
+### Fold the triangle output and row input projections on H100 PCIe
+
+Reuse the column packer's zero-sum transform for the triangle
+output gate and center, row Q/K/V and bias. Reduce the rounded
+BF16 residual in its four-lane register layout. All projections
+and statistics still run on every block. The reduction order and
+weight rounding change. This follows the AF3 protein input guard
+on 114 SMs. AF3_DISABLE_FOLD_ROW=1 restores the old path. Within
+the existing fused dispatch use the fold up to 800 default and
+272 half. Also admit the four-tile case at 200–208 in both modes.
+
+Run bash dev/probes/toutgin90.sh --row-fold 199 200 261 272 273
+400 522 600 800 801. The disabled arms matched byte for byte.
+At 261, folding only the triangle norms gave 1.052× / 0.991×,
+only the row inputs 1.041× / 1.017×, both 1.085× / 1.007×, then
+the register reduction 1.108× / 1.010×. Packed half gates with
+shared and register reductions reached 1.105× and 1.123× default,
+but the latter changed paired full calls from 768.20 to 768.25
+and 892.20 to 892.20 ms. Keep float gates and accumulators.
+The final replay took 62.85 / 74.92 µs at 261. Five projections
+and four bias columns need at least 15.1 µs at 371.6 TMAC/s.
+Cold traffic at 1.949 TB/s would take 45 / 54 µs for 1288 / 1544
+bytes per pair, ignoring weights and cache. Changing the tile order
+at 200 saved about the same time as the existing order in default.
+
+Paired warm MSA calls, 11 passes and five samples. At 200 the
+control lacks the four-tile dispatch. At 261 use six blocks split
+between ABBA and BAAB. Other rows are one ABBA block each.
+
+| Tokens | Default ms | Half ms |
+|---:|---:|---:|
+| 200 | 604.45 → 594.35 | 682.45 → 672.20 |
+| 261 | 758.50 → 752.40 | 889.70 → 883.45 |
+| 400 | 1526.50 → 1512.60 | unchanged |
+| 522 | 2312.60 → 2291.65 | unchanged |
+| 600 | 3041.50 → 3005.70 | unchanged |
+| 783 | 5015.90 → 4987.50 | unchanged |
+| 800 | 5233.85 → 5178.10 | unchanged |
+
+Against 28175e1 this gives 1.82257× / 1.55221× at 261 and
+1.86888× / 1.55770× across 261, 522, 783 and 1305 using prior
+times for unchanged paths. Clocks moved between runs. The paired
+gain at 261 was 0.8% / 0.7%. The separate 200–1400 grid gave
+1.82762× / 1.56912× including fresh 200 results of 585.95 and
+678.90 ms and reusing unchanged rows.
+
+AF3, EF2 and AF2 passed cold and served gates. Seed spread with
+LF_E8_SAT=1, 12 seeds, five samples and anchor 42 passed in both
+modes. Mean pLDDT changes were −0.11 / +0.02 at 200, −0.04 / +0.02
+at 261 and −0.02 / −0.02 at 522. Additional default checks before
+enabling 200–208 passed at 600 and 800 with −0.36 and −0.66.
+No clipping reported. Half audits resolved all 53,843 launches at
+200 and 53,823 at 261 with zero narrow instructions. Default
+controls identified 29,946 and 39,169 launches with narrow math.

@@ -1,6 +1,7 @@
 // Compare both triangle input layouts, separate and fused incoming triangle + grid input or
 // column attention output + transition, or row output + column input.
 // Synthetic K-major weights, no model files. See toutgin90.sh.
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -37,7 +38,7 @@ void smemAttrNamed(K k, size_t bytes, const char*) {
 #include <functional>
 std::vector<std::function<void()>> FORGET_HOOKS;
 namespace ptc {
-#ifdef CHECK_BRIDGE
+#if defined(CHECK_BRIDGE) || defined(CHECK_ROW_FOLD)
 // A variant can prepack its own weights directly from the raw matrix.
 // Transpose the control weights exactly as the production path does.
 #include "bridge_weights.cuh"
@@ -93,6 +94,28 @@ T* alloc(size_t n, float scale = 0, float offset = 0) {
     CK(cudaMemcpy(p + j, p, std::min(j, n - j) * sizeof(T), cudaMemcpyDeviceToDevice));
   return p;
 }
+#ifdef CHECK_ROW_FOLD
+// Skip the unused halves of E4M3 Q/K slots and the unwritten gate.
+// The four projections each occupy 256 bytes per pair in both modes.
+template <class T>
+double relativeError(const T* a, const T* b, size_t count, size_t stride = 1, size_t live = 1) {
+  const size_t chunk = std::min(count, size_t(1) << 19);
+  std::vector<T> x(chunk), y(chunk);
+  double norm = 0, err = 0;
+  for (size_t off = 0; off < count; off += chunk) {
+    const size_t m = std::min(chunk, count - off);
+    CK(cudaMemcpy(x.data(), a + off, m * sizeof(T), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(y.data(), b + off, m * sizeof(T), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < m; ++i) {
+      if ((off + i) % stride >= live) continue;
+      const double v = float(x[i]), d = v - float(y[i]);
+      norm += v * v;
+      err += d * d;
+    }
+  }
+  return std::sqrt(err / norm);
+}
+#endif
 size_t diff(void* a, void* b, size_t bytes, int n = 0, int pitch = 0) {
   size_t d = 0;
   std::vector<uint8_t> x(1 << 20), y(x.size());
@@ -328,7 +351,11 @@ int main(int argc, char** argv) {
 #endif
 #else
     tout90::FuseGin gg{true, false, fp8, fp8, g, b, wq, wb, a.out, a.bias, 4, stride, qs};
-#ifdef TOUT_REF
+#ifdef CHECK_ROW_FOLD
+    tout90::foldRow = f;
+    if (!tout90::runGated<>(true, prod, g, b, g, b, wo, wg, pair, n, np, nullptr, nullptr, &gg) || !gg.done)
+      exit(3);
+#elif defined(TOUT_REF)
     auto launch = f ? tout90::runGated<> : toutbase::runGated<>;
     if (!launch(true, prod, g, b, g, b, wo, wg, pair, n, np, nullptr, nullptr, &gg) || !gg.done)
       exit(3);
@@ -339,7 +366,7 @@ int main(int argc, char** argv) {
       exit(3);
 #endif
 #endif
-#if !defined(BRIDGE_REF) && !defined(TOUT_REF)
+#if !defined(BRIDGE_REF) && !defined(TOUT_REF) && !defined(CHECK_ROW_FOLD)
     if (!f) {
       CK(cudaMemsetAsync(a.bias, 0, bsize * sizeof(half), STREAM));
       fl90::GATE_OUT.want = true;
@@ -370,7 +397,25 @@ int main(int argc, char** argv) {
   const auto dq = diff(arm[0].out, arm[1].out, qsize * 2);
   const auto db = diff(arm[0].bias, arm[1].bias, bsize * 2);
   printf("n=%d bits=%s diff pair=%zu qkv=%zu bias=%zu ", n, argv[2], dp, dq, db);
+#ifdef CHECK_ROW_FOLD
+  const double ep = relativeError(pair[0], pair[1], count * 128);
+  const double eb = relativeError(arm[0].bias, arm[1].bias, bsize);
+  double eq[3];
+  for (int j = 0; j < 3; ++j) {
+    const half* a = arm[0].out + 128 * j;
+    const half* b = arm[1].out + 128 * j;
+    eq[j] = fp8 && j < 2
+        ? relativeError(reinterpret_cast<const __nv_fp8_e4m3*>(a), reinterpret_cast<const __nv_fp8_e4m3*>(b),
+                        (count - 1) * 1024 + 128, 1024, 128)
+        : relativeError(a, b, (count - 1) * 512 + 128, 512, 128);
+  }
+  printf("relative L2 pair=%.6f bias=%.6f Q/K/V=%.6f/%.6f/%.6f ", ep, eb, eq[0], eq[1], eq[2]);
+  // Timing probe only. Use seedspread.py for numerical acceptance.
+  if (!std::isfinite(ep + eb + eq[0] + eq[1] + eq[2]) ||
+      ((n < 200 || n > (fp8 ? 800 : 272)) && (dp || dq || db))) {
+#else
   if (dp || dq || db) {
+#endif
 #endif
     puts("FAILED");
     return 1;
