@@ -789,3 +789,32 @@ for these comparisons. The 19 files are six PDB structures, twelve
 JSON confidence files and one ranking CSV. The sweep records
 `structure_format=pdb` and treats older unlabelled ASTRA rows as PDB.
 Keep CIF series separate. Benchmark totals come from the forward log.
+
+### Packed token weights with a common scale
+
+On the 114-SM H100 the AF3 protein path can use a two-instruction
+exponential with `--approx`, five samples, 16 heads, packed QKVG
+and 193 through 1400 tokens. It uses WARP's non-flushing packed FMA
+and a shift. ASTRA changes the bias and leaves a common gain in both
+the numerator and denominator. Triangle attention keeps its own scale.
+
+For each half score difference `d`, the FMA rounds
+`max(0, 64*d + 1268)` to an integer in units of the smallest half
+subnormal. Shifting that integer left by four gives the half bits
+of the approximate weight. The speculative peak update limits `d`
+to +8, so the integer is at most 1780. Neither lane can spill into
+the other. The weight is 29 at zero and 7424 at +8. Even eight such
+weights sum to at most 59392. PV and the running row sum accumulate
+in FP32 and use the same rescale when the peak changes. Keep this
+formula away from half PV accumulators or paths with a different
+denominator. Flushing half subnormals would break the encoding.
+
+Run `bash dev/probes/exp2_range.sh` to check both lanes against the
+integer expression. On CUDA 12.8 the last zero was −19.8125. A row
+with one score at −4 and 1399 at −15 retained 0.40586017 of its mass
+in the tail. A three-instruction version with unit gain reached
+−22.71875 but saved under 0.1% total at 1000 tokens in one paired run.
+The two-instruction version at 1000 tokens took 64.39 µs with E4M3
+output and 65.75 µs with half output, 1.89× and 1.83× the respective
+resource floors in the isolated probe. Both ran 1.048× as fast as
+the previous lifted path. End-to-end gains are much smaller.

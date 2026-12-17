@@ -316,8 +316,9 @@ def sources(root, target, short_grid=False, shape=None, long_length=0, quad=0):
             # revisions from before and after the token exponential switch.
             if 'bool linear;' not in tok:
                 tok = tok.replace('  float e8;', '  bool linear;\n  float e8;', 1)
-            if 'expPVLift<' in tok:
+            if 'expPVLift<' in tok or 'expTokenPacked(' in tok:
                 body += '#define LF_AF3_RING\n'
+            if 'expPVLift<' in tok:
                 body += section(read('flashpv90'), 'template <int Lift>', '\n}') + '\n}\n'
             r, stages, mb, pipe, last, samples_first, short_pair, hybrid_pair = shape
             # Seven or more query tiles. Select the schedule independently

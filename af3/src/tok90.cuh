@@ -41,6 +41,16 @@ inline LF_TLS bool linearPV = false;
 inline LF_TLS bool TOK90_RAN = false;
 
 #if LF_FL90
+#ifdef LF_AF3_RING
+// Adapted from WARP #207. For x <= 8 the encoded lanes are at most 1780, so
+// shifting the packed word by four cannot carry between lanes.
+FL90_DEVI uint32_t expTokenPacked(uint32_t x) {
+  uint32_t z, t;
+  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(z) : "r"(x), "r"(0x00400040u), "r"(0x04f404f4u));
+  asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(t) : "r"(z));
+  return t;
+}
+#endif
 FL90_DEVI void wgWait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
 FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
   uint16_t r;
@@ -327,14 +337,13 @@ __global__ void __launch_bounds__(R * 128 + (R == 2 && MB == 2 ? 128 : 32), MB) 
       const __half2 hn0 = __low2half2(running), hn1 = __high2half2(running);
 #ifdef LF_AF3_RING
       // Speculative peak updates allow score minus peak up to +8.
-      // Lift by four to preserve the tail. The common factor of 16
-      // cancels in the FP32 numerator and denominator. Each half
-      // partial sum contains at most eight terms of at most 4032.
+      // The common scale of 29 cancels between numerator and denominator.
+      // Eight weights fit a half sum even at the maximum of 7424.
       if (p.linear) {
 #pragma unroll
         for (int nb = 0; nb < keys / 8; ++nb) {
-          S[2 * nb] = expPVLift<4>(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
-          S[2 * nb + 1] = expPVLift<4>(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
+          S[2 * nb] = expTokenPacked(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
+          S[2 * nb + 1] = expTokenPacked(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
         }
       } else
 #endif
