@@ -1174,6 +1174,64 @@ __global__ void encoderStartK(const float* __restrict__ qStart, const float* __r
   }
   act[t] = __ldg(qStart + gq * C + c) + v * __ldg(qMask + gq);
 }
+// NEON 0c253fd9. Keep the skip in float, project in half with FP32
+// accumulation and compact the active atoms in their original order.
+inline LF_TLS bool atomAggregate16 = false;
+__global__ void halveRowsK(const float* __restrict__ x, half* __restrict__ y, size_t n4) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n4) return;
+  const float4 v = reinterpret_cast<const float4*>(x)[t];
+  const __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+  uint2 o; o.x = *reinterpret_cast<const uint32_t*>(&a); o.y = *reinterpret_cast<const uint32_t*>(&b);
+  reinterpret_cast<uint2*>(y)[t] = o;
+}
+__global__ void aggregateGatherHK8(const half* __restrict__ projected, const int* __restrict__ idx,
+                  const float* __restrict__ gmask, const float* __restrict__ atomMask,
+                  float* __restrict__ out, int tokens, int dense, int Cp, size_t q1, const float* __restrict__ snProj) {
+  __shared__ int sIdx[32];
+  __shared__ int sN;
+  __shared__ float sCnt;
+  const unsigned tok = blockIdx.x, k = blockIdx.y, token = k * (unsigned)tokens + tok;
+  const unsigned c8 = threadIdx.x, cp8 = (unsigned)(Cp >> 3);
+  const size_t g0 = (size_t)tok * dense;
+  if (c8 < 32u) {
+    const bool inD = (int)c8 < dense;
+    const float m = inD ? __ldg(atomMask + g0 + c8) : 0.f;
+    const bool act = inD && (m != 0.f) && (__ldg(gmask + g0 + c8) != 0.f);
+    const unsigned bm = __ballot_sync(0xffffffffu, act);
+    float cnt = m;
+    for (int o = 16; o; o >>= 1) cnt += __shfl_xor_sync(0xffffffffu, cnt, o);
+    if (act) sIdx[__popc(bm & ((1u << c8) - 1u))] = __ldg(idx + g0 + c8);
+    if (c8 == 0u) { sN = __popc(bm); sCnt = cnt; }
+  }
+  float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), a1 = a0;
+  if (snProj) {
+    const float4* sp = reinterpret_cast<const float4*>(snProj) + (size_t)tok * (cp8 << 1) + (c8 << 1);
+    a0 = __ldg(sp); a1 = __ldg(sp + 1);
+  }
+  __syncthreads();
+  const int nAct = sN;
+  const float count = sCnt;
+  float4 sum0 = make_float4(0.f, 0.f, 0.f, 0.f), sum1 = make_float4(0.f, 0.f, 0.f, 0.f);
+  const uint4* proj8 = reinterpret_cast<const uint4*>(projected) + (size_t)k * q1 * cp8 + c8;
+  for (int a = 0; a < nAct; ++a) {
+    const uint4 u = __ldg(proj8 + (size_t)sIdx[a] * cp8);
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&u.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&u.w));
+    sum0.x += fmaxf(f0.x, 0.f); sum0.y += fmaxf(f0.y, 0.f); sum0.z += fmaxf(f1.x, 0.f); sum0.w += fmaxf(f1.y, 0.f);
+    sum1.x += fmaxf(f2.x, 0.f); sum1.y += fmaxf(f2.y, 0.f); sum1.z += fmaxf(f3.x, 0.f); sum1.w += fmaxf(f3.y, 0.f);
+  }
+  float4 r0 = count > 0.f ? make_float4(sum0.x / count, sum0.y / count, sum0.z / count, sum0.w / count) : make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 r1 = count > 0.f ? make_float4(sum1.x / count, sum1.y / count, sum1.z / count, sum1.w / count) : make_float4(0.f, 0.f, 0.f, 0.f);
+  if (snProj) {
+    r0.x += a0.x; r0.y += a0.y; r0.z += a0.z; r0.w += a0.w;
+    r1.x += a1.x; r1.y += a1.y; r1.z += a1.z; r1.w += a1.w;
+  }
+  float4* dst = reinterpret_cast<float4*>(out) + (size_t)token * (cp8 << 1) + (c8 << 1);
+  dst[0] = r0; dst[1] = r1;
+}
 __global__ void aggregateGatherK(const float* __restrict__ projected, const int* __restrict__ idx,
                  const float* __restrict__ gmask, const float* __restrict__ atomMask,
                  float* __restrict__ out, size_t rows, int tokens, int dense, int Cp, size_t q1,
@@ -1615,6 +1673,18 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
                         prevAttGate, b == 0 && preNorm0, last ? nullptr : &folded);
   }
   o.skip = act;
+  if (atomAggregate16 && NS == 5 && C == 128 && o.perToken == 768 &&
+      sh.dense <= 32 && sh.tokens >= 200 && sh.tokens <= 1400 &&
+      qRows == (size_t)NS * q1 && affn90::atomSms() == 114) {
+    half* x = scratch<half>("enc.aggr.x16", qRows * C);
+    half* y = scratch<half>("enc.aggr.y16", qRows * o.perToken);
+    halveRowsK<<<blocks(qRows * C / 4), 256, 0, STREAM>>>(act, x, qRows * C / 4);
+    linear<half, half>(x, y, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr");
+    o.tokenAct = scratch<float>(E + ".tokenAct", (size_t)sh.tokens * NS * o.perToken);
+    aggregateGatherHK8<<<dim3(sh.tokens, NS), 96, 0, STREAM>>>(y, q2t.idx, q2t.mask,
+      Fdev("batch.refMask"), o.tokenAct, sh.tokens, sh.dense, o.perToken, q1, snProj);
+    return;
+  }
   float* projected = scratch<float>("enc.aggr", qRows * o.perToken);
   {
     const bool part = ATOM_S1 > ATOM_S0 && NS == 1;

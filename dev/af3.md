@@ -17933,3 +17933,102 @@ enabling 200–208 passed at 600 and 800 with −0.36 and −0.66.
 No clipping reported. Half audits resolved all 53,843 launches at
 200 and 53,823 at 261 with zero narrow instructions. Default
 controls identified 29,946 and 39,169 launches with narrow math.
+
+### Atom projection and masked aggregation in diffusion
+
+CUPTI medians from 188 late steps of a warm five-sample, 11-pass
+batch call. Measured from the last encoder FFN completion through
+the end of the gather, including ReLU and masked mean. Excluded
+the trunk gather. Times in µs per step.
+
+| Tokens | Mode | bf675d65 | NEON 0c253fd9 |
+|---:|---|---:|---:|
+| 261 | Default | 64.24 | 20.06 |
+| 261 | Half | 68.45 | 20.54 |
+| 600 | Default | 140.80 | 52.74 |
+| 600 | Half | 143.63 | 54.29 |
+
+For a direct fusion experiment each warp projected eight atoms at
+a time with m16n8k16, applied ReLU and reduced in registers. Gave
+the fused version precompacted valid atom indices for free. Timed
+40 repeats, best of five groups, synthetic 4–12 atoms per token,
+five samples, 128 input and 768 output channels. At 261, the useful
+tensor floor at 371.6 TMAC/s for eight atoms per token is 2.76 µs.
+Reading input and weights and writing the result once at 1.949 TB/s
+would take 4.90 µs. The warp implementation instead issues a whole
+192 KiB weight matrix per eight atoms per sample, over 250 MB of
+load requests even at exactly eight atoms. Cache hits still cost
+load instructions.
+
+* Packing weights into the MMA lane layout cut 160.43 to 37.58 µs
+  for 64 outputs. Widening to 128 and splitting samples across CTAs
+  gave 32.64 µs.
+* Sharing each weight load across two, three or five samples raised
+  register pressure. Best 34.92 µs for two samples and 96 outputs.
+* Packing the input into K slices of 16 at conversion time gave
+  33.14, 64.14 and 118.54 µs at 261, 600 and 1000. Separate half
+  GEMM and gather took 23.50, 56.88 and 108.44 µs. Relative L2
+  difference 0.000121 on synthetic data. Dropped the warp fusion.
+* Transposing the GEMM weights took 24.33 vs 23.68 µs at 261 and
+  58.19 vs 56.79 at 600. Retain the native layout.
+
+Use the NEON half projection and compact gather on 114 SMs with
+the AF3 protein guard, five samples, 200–1400 tokens, up to 32
+atoms per token slot and 128 → 768 channels. Keep the FP32 skip
+and FP32 accumulation. The inputs, weights and projected tensor
+round to half. Preserve the reference mask denominator even when
+a gather index is invalid. No diffusion step, sample or projection
+is reused. AF3_DISABLE_AGGR16=1 selects the original FP32 path.
+
+A second version emitted the half input directly from the last
+encoder FFN epilogue. At 261 in default, three ABBA blocks saved
+2.10, 2.50 and 3.30 ms overall. Three BAAB blocks saved 0.40,
+−2.95 and −0.05 ms with all 19 files matching on every call.
+It also lost 2.90 ms at 600. Keep the separate conversion.
+Forcing transposed 80-row atom FFN and QKV at 600 gave isolated
+speedups up to 1.247× at 24,160 rows but cost 7.0 / 3.3 ms
+in warm diffusion. Leave the existing grouped schedule in place.
+
+AF3, EF2 and AF2 passed cold and served gates. Seed spread with
+anchor 42, 12 seeds and five samples passed with LF_E8_SAT=1.
+Default / half mean pLDDT changes were −0.11 / +0.02 at 200,
+−0.04 / +0.02 at 261 and −0.01 / −0.01 at 522. No clipping.
+The half audit resolved 54,043 launches at 200 and 54,023 at 261
+with zero narrow instructions. Default controls found narrow
+instructions in 29,946 and 39,169 launches respectively.
+
+Warm prepared MSA calls, 11 passes and 200 steps × five samples.
+Three ABBA blocks at 200 and 261, one elsewhere. The last two
+columns show the change in median diffusion time alone.
+
+| Tokens | Default ms | Half ms | Default saved ms | Half saved ms |
+|---:|---:|---:|---:|---:|
+| 200 | 594.05 → 588.60 | 683.65 → 679.45 | 3.50 | 4.35 |
+| 261 | 741.65 → 737.45 | 891.60 → 883.40 | 7.50 | 6.15 |
+| 522 | 2295.15 → 2281.85 | 2706.00 → 2693.90 | 16.35 | 13.00 |
+| 600 | 2983.80 → 2965.75 | 3463.85 → 3442.20 | 17.20 | 16.95 |
+| 783 | 5030.25 → 5012.85 | 6123.75 → 6110.95 | 18.05 | 18.80 |
+| 1305 | 15018.75 → 14996.50 | 18271.35 → 18251.85 | 25.55 | 28.45 |
+
+Relative to 28175e1, 261 gives 1.85952× / 1.55230× and the
+261/522/783/1305 geometric means are 1.88017× / 1.56219×.
+The card ran faster in the first default block than in earlier
+tests. The paired total improvement at 261 was 0.57% / 0.92%.
+
+Independent seven-size sweep with a warmup and two timed calls.
+Verified output repeatability and input hashes against the baseline.
+
+| Tokens | Default ms | Half ms |
+|---:|---:|---:|
+| 200 | 587.45 | 695.05 |
+| 400 | 1500.35 | 1769.10 |
+| 600 | 2992.95 | 3450.30 |
+| 800 | 5160.75 | 6019.95 |
+| 1000 | 8163.80 | 9515.55 |
+| 1200 | 12480.85 | 14570.15 |
+| 1400 | 17405.05 | 20194.85 |
+
+Geometric mean 1.83298× / 1.56960×, previously 1.82762× /
+1.56912×. At 200 half, the independent run was 16.15 ms slower
+than the prior sweep. The paired comparison at the same size
+saved 4.20 ms. Treat the independent half mean as flat.
