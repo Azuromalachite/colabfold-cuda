@@ -77,6 +77,22 @@ python3 dev/probes/tri90.py --lock /tmp/cf-lock flash16 --against b9a91f96 --len
 | Are the five samples reusing conditioning in cache? | `ATOM_GROUP=transposed ATOM_ROTATE=1 bash dev/probes/atom_tiles.sh` tests 80/96-column projections. Try `offset` and `stripe` separately. |
 | Did moving the residual help the consumer too? | `ATOM_CHAIN=1 ATOM_ROTATE=1 bash dev/probes/atom_tiles.sh 21120 42240` times FFN followed by QKV. These arguments count atom rows across all five samples. |
 
+To compare a single 4×4 attention launch with four launches on
+the same full allocation, run
+
+```bash
+FLASH_VARY=1 FLASH_QBIAS=1 python3 dev/probes/tri90.py flash16 \
+  --quad --native-quad --against HEAD --lengths 1400 --slice-rows 360 \
+  --lock /tmp/cf-lock --check
+```
+
+This checks all 1,400 rows. The candidate splits them into 360, 360,
+360 and 320. Each launch keeps the full bias map, rebases the QKVG
+and output pointers and limits TMA reads to its own rows. Omit
+`--native-quad` to test the packed exponential with scaled V. Use
+`flash-stream` for the 8-bit grid. Neither test measures the adjacent
+projections or changes scratch allocation.
+
 A synthetic probe forces a specialization. Check that the host
 actually selects it in the full profile. Keep the shape calculation
 shared where possible. The mixed attention probe now uses the

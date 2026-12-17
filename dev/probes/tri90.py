@@ -59,7 +59,7 @@ TARGETS = {
 }
 
 
-def sources(root, target, short_grid=False, shape=None, long_length=0, quad=0):
+def sources(root, target, short_grid=False, shape=None, long_length=0, quad=0, native_quad=False, sliced_quad=False):
     """Select device definitions by name, leaving weight loading and host dispatch out."""
     def read(name):
         path = ('af3/src/' if name in ('diffusion', 'pairtrack', 'gin256', 'gin90', 'flash', 'flash90', 'flashpair90', 'flashquad90', 'flashpv90', 'tok90', 'diffpdl', 'trans90', 'gout90') else 'ef2/src/') + name + '.cuh'
@@ -286,8 +286,12 @@ def sources(root, target, short_grid=False, shape=None, long_length=0, quad=0):
             half = target == 'flash16'
             has_pv = '#include "flashpv90.cuh"' in hopper
             scaled_v = has_pv and 'GATE_OUT.scaledV' in hopper
+            if native_quad and not scaled_v:
+                raise ValueError('native quad requires switchable 4x4 attention')
             if not half and quad > 1280 and not scaled_v:
                 has_pv = False
+            if sliced_quad and not has_pv:
+                raise ValueError('sliced --quad requires four-row attention in both arms')
             pair = half and count in (10, 13) and width == 32
             if has_pv or pair:
                 body += read('flashpair90').split('template <int LAST, bool SOLO>')[0]
@@ -296,6 +300,10 @@ def sources(root, target, short_grid=False, shape=None, long_length=0, quad=0):
             if has_pv:
                 body += read('flashpv90').split('template <int LAST, bool E8, bool ROW')[0]
                 linear = ',true' if 'bool LINEAR' in read('flashpv90') else ''
+                if native_quad:
+                    if not linear:
+                        raise ValueError('native quad requires switchable 4x4 attention')
+                    linear = ',false'
                 special = f'streamRows{16 if half else 8}_4x4K<{width},{str(quad <= 1280 or (scaled_v and not half)).lower()}{linear}>'
                 threads, smem, code = 640, 198704 if half else 206912, 45 if scaled_v else 44
             elif not half:
@@ -464,12 +472,16 @@ def main():
     parser.add_argument('--check', action='store_true', help='compare synthetic output bytes after timing')
     parser.add_argument('--quad', action='store_true',
                         help='probe the 4x4 pair grid against the previous production layout')
+    parser.add_argument('--native-quad', action='store_true',
+                        help='select the default hardware exponential and unscaled V with --quad')
     parser.add_argument('--relative', action='store_true',
                         help='report relative L2 and maximum error for --quad or token attention instead of byte comparison')
     args = parser.parse_args()
+    if args.native_quad and not args.quad:
+        parser.error('--native-quad requires --quad')
     if args.quad and (len(args.lengths) != 1 or not 577 <= args.lengths[0] <= 1400 or
                       args.kernel not in ('flash16', 'flash-stream', 'flash8', 'flash8-full') or
-                      args.grid_rows or args.slice_rows):
+                      args.grid_rows):
         parser.error('--quad needs one full pair grid at 577–1400 tokens')
     if args.relative:
         if not (args.quad or args.kernel.startswith('flash-token')) or args.check or args.check_repeats != 1:
@@ -652,7 +664,8 @@ def compare(parser, args, lengths, shape=None):
     for root in filter(None, [ref, args.root]):
         try:
             body, abi = sources(root, args.kernel, args.short_grid, shape, long_length=lengths[0] if lengths[0] > 1400 else 0,
-                                quad=lengths[0] if args.quad else 0)
+                                quad=lengths[0] if args.quad else 0, native_quad=args.native_quad,
+                                sliced_quad=bool(args.slice_rows))
         except (ValueError, FileNotFoundError) as e:
             parser.error(f'{root}: incompatible kernel source for {args.kernel} ({e})')
         needs_v_scale |= args.quad and '0x2c002c00u' in body
@@ -667,7 +680,9 @@ def compare(parser, args, lengths, shape=None):
         check_src = Path(__file__).with_name('tri90_check.cu').read_text()
         checker = cached(cache, '// ' + toolchain + '\n' + check_src, flags, '.cubin')
     host = Path(__file__).with_suffix('.cpp').read_text().replace('#include "params.h"', schema)
-    if needs_v_scale:
+    if args.native_quad:
+        host = "#define QUAD_NATIVE_V\n" + host
+    elif needs_v_scale:
         host = "#define QUAD_SCALE_V\n" + host
     # Include the NVML reader in the cache key for the host executable.
     meter = Path(__file__).with_name('board_energy.cuh').read_text().replace('#pragma once', '')

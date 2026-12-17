@@ -314,7 +314,8 @@ int main(int argc, char** argv) {
   CUtensorMap gridBias[2]{};
   const unsigned gridStride = (L + 7) / 8 * 8, alignedGridStride = (L + 31) / 32 * 32;
   const bool bothSliced = std::getenv("TRI90_BOTH_SLICED") != nullptr;
-  std::vector<fl90::Params> slices, pairSlices;
+  std::vector<fl90::Params> slices, pairSlices, quadSlices[3];
+  CUdeviceptr quadSources[3]{};
 #ifdef TOKEN_PROBE
   // Rotating inputs approximate the footprint of successive diffusion blocks.
   const char* rotate = std::getenv("TOKEN_ROTATE");
@@ -461,9 +462,10 @@ int main(int argc, char** argv) {
         auto& p = quad[layout - 43];
         const unsigned r = layout == 43 ? 3 : 4;
         auto src = qkvg;
-#ifndef QUAD_SCALE_V
+#if !defined(QUAD_SCALE_V) && !defined(QUAD_NATIVE_V)
         if (layout == 45) continue;
 #endif
+#ifndef QUAD_NATIVE_V
         if (layout == 45) {
           // Mirror the fused projections outside the timed interval. The
           // synthetic values and their sixteenths are normal binary16.
@@ -480,6 +482,8 @@ int main(int argc, char** argv) {
             CK(cuMemcpyHtoD(src + pos*8*W, host.data(), count*8*W));
           }
         }
+#endif
+        quadSources[layout - 43] = src;
         p = att;
         p.mb = gridBias[1];
         if (layout == 45 && !grid16 && n > 1280)
@@ -513,6 +517,24 @@ int main(int argc, char** argv) {
         part.rows = r;
         part.items = qt * ((r+3)/4) * heads;
         slices.push_back(part);
+        // Keep the full bias map. Rebase the private projections and
+        // bound the row dimension of each TMA map at the slice edge.
+        for (int i = 1; i <= 2; ++i) {
+          if (!quadSources[i]) continue;
+          auto four = quad[i];
+          const auto data = quadSources[i] + size_t(first)*L*8*W;
+          if (grid16) {
+            kvMap(four.mk8, data, r, 64, 4);
+            four.mq8 = tiled(data, hf, {4*W,L,r}, {32,64,4}, CU_TENSOR_MAP_SWIZZLE_64B);
+          } else {
+            four.mq8 = four.mk8 = tiled(data, u8, {8*W,L,r}, {32,64,4}, CU_TENSOR_MAP_SWIZZLE_32B);
+            four.mq = tiled(data, hf, {4*W,L,r}, {32,64,4}, CU_TENSOR_MAP_SWIZZLE_64B);
+          }
+          four.out = part.out;
+          four.rows = r;
+          four.items = ((qt+3)/4) * ((r+3)/4) * heads;
+          quadSlices[i].push_back(four);
+        }
         streamMaps(part, start, r, 2);
         part.items = ((qt+1)/2) * ((r+1)/2) * heads;
         pairSlices.push_back(part);
@@ -789,6 +811,15 @@ int main(int argc, char** argv) {
     }
 #ifdef FLASH_PROBE
     if (k.layout >= 42 && k.layout <= 45) {
+      if (!slices.empty() && (bothSliced || &k == &kernels.back())) {
+        if (k.layout < 44 || quadSlices[k.layout - 43].empty()) std::exit(2);
+        for (auto& part : quadSlices[k.layout - 43]) {
+          args[0] = &part;
+          CK(cuLaunchKernel(k.fn, sms,1,1, k.threads,1,1, k.smem, nullptr,args,nullptr));
+        }
+        args[0] = param;
+        return;
+      }
       auto& p = quad[k.layout == 42 ? 1 : k.layout - 43];
       const int groups = k.layout == 42 ? (qt + 1) / 2 : (qt + 3) / 4;
       const int rows = k.layout == 43 ? 3 : 4;
