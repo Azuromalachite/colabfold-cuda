@@ -71,6 +71,32 @@ class SweepTest(unittest.TestCase):
                 with redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
                     sweep.report(root)
 
+    def test_title(self):
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            for n in sweep.LENGTHS:
+                for (name, half, approx), speed in zip(sweep.arms_for(both=True), (1, 2, 1.5, 3, 2.5)):
+                    ms = n / speed
+                    if name == "default":
+                        ms = n / (128 if n == 200 else 1)
+                    row = dict(input_sha256=str(n), tokens=n, no_fp8=half, approx=approx,
+                               binary_sha256="ref" if name == "ref" else "new", median_ms={"total": ms})
+                    (root / f"{n}-{name}.json").write_text(json.dumps(row))
+            with redirect_stdout(io.StringIO()) as out:
+                sweep.report(root, summary="speed up QKVG")
+            self.assertEqual(out.getvalue().splitlines()[-1],
+                             "AF3 geomean 2.00x 8-bit, 1.50x 16-bit (approx 3.00x, 2.50x): speed up QKVG")
+            path = root / "1400-approx-half.json"
+            original = json.loads(path.read_text())
+            for key, value in [("binary_sha256", "other"), ("approx", False), ("no_fp8", False),
+                               ("input_sha256", "other"), ("median_ms", {"total": 0})]:
+                path.write_text(json.dumps({**original, key: value}))
+                with redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
+                    sweep.report(root, summary="speed up QKVG")
+            for options in (dict(large=True), dict(tails=True)):
+                with self.assertRaises(ValueError):
+                    sweep.report(root, summary="speed up QKVG", **options)
+
     def test_approx_report(self):
         with TemporaryDirectory() as work:
             root = Path(work)

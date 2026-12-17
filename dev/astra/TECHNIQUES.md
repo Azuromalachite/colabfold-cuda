@@ -603,6 +603,13 @@ python3 dev/astra/sweep.py --ref "$baseline_28175e1" --new ./cf-af3 \
     --results "$work/sweep" --lock /tmp/cf-lock
 ```
 
+Add `--title "summary of the change"` to measure both precisions
+with and without `--approx` against one default reference. The
+runner prints the four means and a ready-to-use title. An existing
+default sweep can supply the first three columns. The approximate
+columns use separate files. For the two warm calls used in the
+published seven-length comparison, also pass `--repeats 2`.
+
 The runner discards one warmup, then takes the median of three
 warm forward calls per mode. It checks MSA depth, passes, steps,
 samples and repeatability within each mode. It removes prediction

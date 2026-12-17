@@ -4,6 +4,7 @@ import argparse
 from contextlib import ExitStack
 from hashlib import sha256
 import json
+from math import isfinite
 from pathlib import Path
 from statistics import geometric_mean, median
 import subprocess
@@ -64,36 +65,56 @@ def measure(binary, bundle, inputs, n, half, repeats, *, approx=False):
                 "timings_ms": times, "median_ms": dict(zip(STAGES, map(median, zip(*times))))}
 
 
-def report(directory, large=False, tails=False):
+def arms_for(approx=False, both=False):
+    arms = [("ref", False, False), ("default", False, approx), ("half", True, approx)]
+    if both:
+        arms += [("approx-default", False, True), ("approx-half", True, True)]
+    return arms
+
+
+def check_summary(summary, large, tails):
+    if summary is not None and (large or tails or not summary.strip() or len(summary.splitlines()) != 1):
+        raise ValueError("A title requires the seven standard lengths and one line of text")
+
+
+def report(directory, large=False, tails=False, *, summary=None):
+    check_summary(summary, large, tails)
     lengths = selected_lengths(large, tails)
-    ratios = [[], []]
-    print("tokens  ref_ms  default_ms  half_ms  default_x  half_x")
+    both = summary is not None
+    arms = arms_for(both=both)
+    ratios = [[] for _ in arms[1:]]
+    columns = [name.replace("-", "_") for name, _, _ in arms]
+    print("  ".join(["tokens"] + [c + "_ms" for c in columns] + [c + "_x" for c in columns[1:]]))
     for n in lengths:
-        rows = [json.loads((directory / f"{n}-{arm}.json").read_text())
-                for arm in ("ref", "default", "half")]
+        rows = [json.loads((directory / f"{n}-{name}.json").read_text()) for name, _, _ in arms]
         if (len({r["input_sha256"] for r in rows}) != 1 or any(r["tokens"] != n for r in rows)
-                or [r["no_fp8"] for r in rows] != [False, False, True]
-                or rows[1]["binary_sha256"] != rows[2]["binary_sha256"]):
+                or [r["no_fp8"] for r in rows] != [half for _, half, _ in arms]
+                or len({r["binary_sha256"] for r in rows[1:]}) != 1):
             raise ValueError(f"Inconsistent benchmark inputs or modes at {n}")
         if any(r.get("structure_format", "pdb") != "pdb" for r in rows):
             raise ValueError(f"Expected PDB structures at {n}")
         modes = [r.get("approx", False) for r in rows]
         if n == lengths[0]:
-            expected_modes = [False, modes[1], modes[1]]
-            if modes[1]:
-                print("Both candidate columns use --approx")
-        if modes != expected_modes:
-            raise ValueError(f"Inconsistent --approx flags at {n}")
-        if n == lengths[0]:
             binaries = [r["binary_sha256"] for r in rows]
+            if not both and modes[1]:
+                arms = arms_for(approx=True)
+                print("Both candidate columns use --approx")
+        if modes != [approx for _, _, approx in arms]:
+            raise ValueError(f"Inconsistent --approx flags at {n}")
         if binaries != [r["binary_sha256"] for r in rows]:
             raise ValueError(f"Executable changed at {n}")
-        ref, default, half = [r["median_ms"]["total"] for r in rows]
-        for col, val in zip(ratios, (default, half)):
-            col.append(ref / val)
-        print(n, ref, default, half, *(f"{col[-1]:.5f}" for col in ratios))
+        times = [r["median_ms"]["total"] for r in rows]
+        if not all(isfinite(t) and t > 0 for t in times):
+            raise ValueError(f"Invalid timing at {n}")
+        for column, value in zip(ratios, times[1:]):
+            column.append(times[0] / value)
+        print(n, *times, *(f"{col[-1]:.5f}" for col in ratios))
     if not (large or tails):
-        print("geomean", *(f"{geometric_mean(col):.5f}" for col in ratios))
+        means = list(map(geometric_mean, ratios))
+        print("geomean", *(f"{gm:.5f}" for gm in means))
+        if both:
+            print(f"AF3 geomean {means[0]:.2f}x 8-bit, {means[1]:.2f}x 16-bit "
+                  f"(approx {means[2]:.2f}x, {means[3]:.2f}x): {summary.strip()}")
 
 
 def main():
@@ -106,8 +127,14 @@ def main():
     parser.add_argument("--lock", type=Path)
     parser.add_argument("--repeats", type=int, default=3)
     add_length_options(parser)
-    parser.add_argument("--approx", action="store_true", help="enable --approx only for the new binary")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--title", metavar="SUMMARY", help="measure all four modes and print a performance commit title")
+    modes.add_argument("--approx", action="store_true", help="enable --approx only for the new binary")
     args = parser.parse_args()
+    try:
+        check_summary(args.title, args.large, args.tails)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.approx:
         print("Candidate uses --approx")
     if args.repeats < 1:
@@ -115,11 +142,11 @@ def main():
     args.results.mkdir(parents=True, exist_ok=True)
     for n in selected_lengths(args.large, args.tails):
         inputs = args.inputs / str(n)
-        arms = [("ref", args.ref), ("default", args.new), ("half", args.new)]
+        arms = arms_for(args.approx, args.title is not None)
         if args.large or args.tails:
             arms = arms[1:] + arms[:1]
-        for arm, binary in arms:
-            approx = args.approx and arm != "ref"
+        for arm, half, approx in arms:
+            binary = args.ref if arm == "ref" else args.new
             result = args.results / f"{n}-{arm}.json"
             if result.exists():
                 row = json.loads(result.read_text())
@@ -135,12 +162,12 @@ def main():
                     import fcntl
                     lock = stack.enter_context(args.lock.open("a"))
                     fcntl.flock(lock, fcntl.LOCK_EX)
-                row = measure(binary, args.bundle, inputs, n, arm == "half", args.repeats, approx=approx)
+                row = measure(binary, args.bundle, inputs, n, half, args.repeats, approx=approx)
                 temp = result.with_suffix(".tmp")
                 temp.write_text(json.dumps(row, indent=2) + "\n")
                 temp.replace(result)
             print(n, arm, row["median_ms"], flush=True)
-    report(args.results, args.large, args.tails)
+    report(args.results, args.large, args.tails, summary=args.title)
 
 
 if __name__ == "__main__":
