@@ -87,8 +87,8 @@ than the paper's Table 2 (9.26 against 9.54 at 1e-3).
 
 ## The short-range kernel (2026-11-23)
 
-`omm/src/nbtest.cu` (`nvcc -O3 -std=c++17 -arch=sm_80 -o omm/nbtest omm/src/nbtest.cu`) builds the list and runs the
-short-range kernels on an exported system; `ref/check_shortrange.py <file.ommsys>` holds its forces to the numpy
+`omm/src/nbtest.cu` (`nvcc -O3 -std=c++17 -arch=sm_80 -o omm/nbtest omm/src/nbtest.cu -lcufft -lcuda`) builds the list and
+runs the short-range kernels on an exported system; `ref/check_shortrange.py <file.ommsys>` holds its forces to the numpy
 reference's pairs + exceptions. ψ0 is computed in C++ (`src/prolate.h`: the Legendre eigenproblem by inverse
 iteration, then a Chebyshev fit in u = x^2) and agrees with scipy to ~3e-11.
 

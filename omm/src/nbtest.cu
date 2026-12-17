@@ -1,6 +1,6 @@
 // omm's nonbonded force on an exported system, once: forces written for the reference checkers, and timed.
 //
-//   nvcc -O3 -std=c++17 -arch=sm_80 -o omm/nbtest omm/src/nbtest.cu -lcufft
+//   nvcc -O3 -std=c++17 -arch=sm_80 -o omm/nbtest omm/src/nbtest.cu -lcufft -lcuda
 //   omm/nbtest --system=<file.ommsys> [--c=9.99] [--degree=7] [--skin=0.1] [--col=0.45] [--P=5] [--c1=12] [--nf=N]
 //              [--short] [--out=<forces.bin>] [--reps=200]
 //

@@ -2,7 +2,7 @@
 // kernels. The nonbonded force is ESP (nonbonded.cuh), the bonded ones OpenMM's forms (bonded.cuh), the integrator and
 // constraints integrate.cuh.
 //
-//   nvcc -O3 -std=c++17 -arch=sm_80 -o omm/omm-md omm/src/md.cu -lcufft        (CUDA 12.4 or later: graph conditionals)
+//   nvcc -O3 -std=c++17 -arch=sm_80 -o omm/omm-md omm/src/md.cu -lcufft -lcuda  (CUDA 12.4 or later: graph conditionals)
 //   omm/omm-md --system=<file.ommsys> [--steps=10000] [--dt=0.002] [--temperature=300] [--friction=1] [--seed=1]
 //              [--graph=50] [--report=1000] [--tolerance=1e-5] [--check]
 //              [nonbonded: --skin=S --skin-h=S --overflow=N --c=9.99 --P=5 --c1=12 --col=0.45 --nf=N]

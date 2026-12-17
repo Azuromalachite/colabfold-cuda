@@ -50,7 +50,7 @@ runs, `omm/openmm-opt/src`, is the one `omm-md` below is built from.
 ## omm-md
 
 ```
-nvcc -O3 -std=c++17 -arch=native -o omm/omm-md omm/src/md.cu -lcufft     # CUDA 12.4 or later
+nvcc -O3 -std=c++17 -arch=native -o omm/omm-md omm/src/md.cu -lcufft -lcuda     # CUDA 12.4 or later
 python omm/tools/export_system.py --system=dhfr --out=dhfr.ommsys       # (or jac, apoa1, cellulose, stmv: tools/systems.py)
 omm/omm-md --system=dhfr.ommsys --steps=100000 [--dt=0.002] [--check]
 ```
