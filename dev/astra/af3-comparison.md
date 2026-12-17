@@ -371,3 +371,47 @@ alternatives. Against two queries in 16-bit, the total medians
 were within 0.2 ms. Disabling precomputed conditioning changed
 outputs, so treat that row as a timing comparison only. The rows
 share work and their differences cannot be added.
+
+## Seven lengths on the same H100 PCIe
+
+Compare ASTRA 319f08c6 and NEON 5fb4edd1 (X92) on 114 SMs at
+350 W using CUDA 12.8. Both used the same prepared inputs at
+200-token increments through 1,400, with 1,024 MSA rows, ten
+recycles, 200 diffusion steps, five samples and seed 0. Take the
+median of resident calls two and three. These were separate sweeps.
+Input hashes matched across all builds. Each candidate used one
+binary across both precisions and both approximation settings.
+
+Divide the same 28175e1d default warm time by each candidate time
+at each length and take the geometric mean. The last column uses
+ASTRA time divided by NEON time. Each branch controls its own
+approximations. These ratios measure speed only.
+
+| Mode | ASTRA | NEON X92 | NEON speedup over ASTRA |
+|---|---:|---:|---:|
+| 8b | 1.85236× | 2.01322× | 1.08684× |
+| 16b | 1.58354× | 1.69599× | 1.07101× |
+| Approx-8b | 1.93362× | 2.17262× | 1.12360× |
+| Approx-16b | 1.63408× | 1.79523× | 1.09862× |
+
+At 400 tokens the 8-bit default trunk times differ by just 0.2 ms.
+Diffusion accounts for 84.4 ms of the 91.05 ms difference. At 1,400
+the trunk accounts for 887.35 ms of the 1,256.05 ms difference.
+The table shows totals and stage differences in ms. A positive
+difference means ASTRA took longer. Totals include time outside
+the three stages.
+
+| Tokens | Mode | ASTRA | NEON X92 | Trunk difference | Diffusion difference | Confidence difference |
+|---:|---|---:|---:|---:|---:|---:|
+| 200 | 8b | 586.30 | 503.30 | 21.55 | 53.65 | 1.95 |
+| 200 | 16b | 677.65 | 588.40 | 25.35 | 56.90 | 1.40 |
+| 200 | Approx-8b | 581.65 | 499.20 | 21.95 | 52.95 | 2.05 |
+| 200 | Approx-16b | 677.20 | 580.60 | 30.20 | 59.30 | 1.65 |
+| 400 | 8b | 1501.80 | 1410.75 | 0.20 | 84.40 | 2.25 |
+| 400 | 16b | 1790.50 | 1636.65 | 17.35 | 128.20 | 1.45 |
+| 400 | Approx-8b | 1488.15 | 1346.65 | 55.05 | 77.65 | 4.50 |
+| 400 | Approx-16b | 1757.90 | 1585.95 | 63.00 | 100.30 | 4.90 |
+| 1400 | 8b | 17074.50 | 15818.45 | 887.35 | 240.50 | 67.95 |
+| 1400 | 16b | 20096.80 | 19039.55 | 685.95 | 250.65 | 60.25 |
+| 1400 | Approx-8b | 15908.55 | 13978.95 | 1547.65 | 233.30 | 88.85 |
+| 1400 | Approx-16b | 19467.45 | 17365.05 | 1707.10 | 246.95 | 89.80 |
