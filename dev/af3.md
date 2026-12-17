@@ -18372,3 +18372,102 @@ the residual and reads the update and writes the result, at least
 same residual makes L2 hits possible. Grouping by itself did
 not improve the 261 probe. A separate test with overlapping
 projection and norm would be needed to evaluate PDL effects.
+
+### Five-sample conditioning in transposed atom projections
+
+Use registers to share the gate, scale and shift across rows
+that read the same conditioning. Adapted from the five-sample
+preload in NEON 89061c9f for ASTRA's existing Opus-derived
+bundlePosition mapping. A QKV warp owns one position and an
+FFN consumer warp owns two. At width 96 each five-row group
+has an extra row with a different position. Fetch that tail's
+conditioning separately. Every sample retains its own residual,
+normalization, attention and projection. The full-tile shortcut
+only applies to bundled launches. At width 80 the sample stride
+is divisible by 16, at 96 by 96. This makes the five-sample
+grid integral and every mapped row live.
+
+H100 PCIe isolated kernels, six rotating sets, µs. A trial
+preloading all the activations in addition to conditioning
+took 15.59 µs for residual QKV at 10,560 rows and 17.50 for
+projected FFN with separate output. Interleaving QKV rows
+took 15.58 and delaying the FFN preload until after the
+input store took 17.52. Kept the conditioning-only variant,
+122 registers per QKV thread and 168 per FFN thread in the
+96-column probe, no spills. At 10,560 rows, the QKV input
+and output alone account for at least 24.3 MB for the FP32
+state read and write, FP16 previous update and two FP16
+256-channel outputs. This is roughly 12.5 µs at 1.95 TB/s
+if streamed, before conditioning. Cache hits change that bound.
+
+| Atom rows | QKV | FFN updating residual | FFN separate output |
+|---:|---:|---:|---:|
+| 8640 | 14.44 → 12.85 | 18.09 → 16.70 | 15.37 → 14.04 |
+| 9600 | 16.71 → 15.23 | 21.32 → 19.45 | 18.00 → 16.22 |
+| 10560 | 17.35 → 15.62 | 21.97 → 20.28 | 18.64 → 17.04 |
+| 15680 | 29.68 → 26.44 | 35.88 → 32.98 | 30.92 → 28.10 |
+
+Run `ATOM_CHECK=1 bash dev/probes/atom_tiles.sh`. The 64-row
+reference matched all 88 tests over 11 shapes, eight paths,
+six input sets per path. Includes no previous update, no mask,
+a partial tile and both transposed widths.
+
+Against 608532f7, warm MSA calls, 11 passes, five samples,
+200 steps. Five ABBA and five BAAB blocks, one matching warmup
+block per order. All 19 files matched on every call. Times are
+pooled medians. Savings are medians of the ten within-block
+differences. Positive means faster. The two statistics can differ.
+
+| Tokens | Mode | Parent ms | Trial ms | Total saved ms | Wins | Diffusion saved ms | Wins |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 200 | Default | 590.20 | 587.20 | 2.95 | 10/10 | 2.70 | 10/10 |
+| 200 | Half | 678.95 | 676.35 | 3.75 | 8/10 | 4.00 | 9/10 |
+| 261 | Default | 755.30 | 753.45 | 2.20 | 9/10 | 3.17 | 8/10 |
+| 261 | Half | 887.70 | 882.60 | 3.40 | 9/10 | 4.62 | 10/10 |
+| 400 | Default | 1505.25 | 1499.15 | 5.65 | 10/10 | 6.28 | 10/10 |
+| 400 | Half | 1768.60 | 1761.75 | 6.75 | 10/10 | 5.97 | 10/10 |
+
+Four-size comparison to 28175e1. Carry forward timings from
+608532f7 for 522, 783 and 1305 outside the affected bands.
+
+| Tokens | Default ms | Half ms |
+|---:|---:|---:|
+| 261 | 753.45 | 882.60 |
+| 522 | 2281.85 | 2693.90 |
+| 783 | 4774.40 | 5684.25 |
+| 1305 | 14989.00 | 16903.55 |
+
+261 speedup 1.82003× / 1.55370×.
+Geometric mean 1.89327× / 1.62189×.
+
+The prior headline used 737.45 ms at 261 default. The paired
+parent ran at 755.30 ms this time. The lower headline versus
+the frozen baseline reflects that difference between sessions.
+Within this comparison the candidate won 56 of 60 full-call
+blocks. Separate batch CUPTI traces over the interior 188 steps
+scaled to 200 showed 51.7 → 46.9 ms default and 53.7 → 48.7 ms
+half for the two transposed atom projections together.
+
+Seed spread passed in both modes at 261 and 600 with LF_E8_SAT=1
+and no clipping. The half instruction audit resolved all 54,023
+and 53,931 launches with no narrow instructions, and the default
+controls detected 39,169 and 30,034 narrow launches respectively.
+Cold and served AF3, EF2 and AF2 gates passed.
+
+Warm 11-pass folds, five samples and 200 diffusion steps, one MSA
+complex per call. Median of two timed calls after warmup, ms.
+
+| Tokens | 28175e1 | Default | Half |
+|---:|---:|---:|---:|
+| 200 | 942.80 | 585.65 | 678.70 |
+| 400 | 2683.30 | 1498.70 | 1759.25 |
+| 600 | 5493.60 | 2880.75 | 3361.15 |
+| 800 | 9790.20 | 4916.20 | 5817.25 |
+| 1000 | 15623.00 | 7738.35 | 9066.25 |
+| 1200 | 23465.00 | 11357.80 | 13387.50 |
+| 1400 | 33648.50 | 17443.85 | 19520.20 |
+
+Seven-size geometric mean versus 28175e1 1.89597× / 1.62826×.
+All 14 output hash sets matched 608532f7. The half geometric mean
+fell from 1.63174× to 1.62826× across sweeps. Use the paired
+measurements above to assess the change on affected shapes.

@@ -7,6 +7,7 @@
 # ATOM_GROUP=aligned|stripe|tail|offset|combined|transposed|bundle compares transposed 80/96-row schedules.
 # ATOM_CHAIN=1 times a projected FFN followed by residual QKV, with and without a mask.
 # Add ATOM_ROTATE=1 to cycle over six input and conditioning sets.
+# ATOM_CHECK=1 skips timing and compares eight paths over six input sets to the 64-row reference.
 set -eu
 cd "$(dirname "$0")/../.."
 d=$(mktemp -d)
@@ -20,6 +21,10 @@ sed -e 's@../../ef2/src/atomffn90.cuh@atomffn90.cuh@' \
     -e 's/static const int tOn = .*;/const int tOn = arm ? tileMode : 0;/' \
     af3/src/atomffn90ln.cuh >"$d/ln.cuh"
 test "$(grep -c 'tOn = arm' "$d/ln.cuh")" -eq 2
+if [[ ${ATOM_CHECK:-0} == 1 ]]; then
+  [[ -z ${ATOM_GROUP:-} && -z ${ATOM_SPLIT:-} && ${ATOM_CHAIN:-0} == 0 ]] || exit 2
+  if (( !$# )); then set -- 7360 8640 9120 9130 9600 10080 10560 10880 15360 15680 18240; fi
+fi
 if [[ ${ATOM_CHAIN:-0} == 1 ]]; then
   [[ -z ${ATOM_GROUP:-} && -z ${ATOM_SPLIT:-} && -z ${ATOM_TILE:-} ]] || exit 2
   sed -i 's/arm ? tileMode : 0/1/g' "$d/ln.cuh"

@@ -150,11 +150,25 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
 
   // ---- the residual, the adaptive LayerNorm -> sX (and, HAS_TR2, the attention's output projection first)
   if constexpr (HAS_TR2) {
+    // Two positions per consumer warp. At width 96 each also
+    // contributes a sixth row from the tail of a different position.
+    constexpr int NP = NA == 96 ? 4 : 2;
+    struct Cond { float4 gv, sc, sh; };
+    Cond cond[NP];
+    if constexpr (BUNDLE) {
+#pragma unroll
+      for (int j = 0; j < NP; ++j) {
+        const int pr = bundlePosition<NA>(cwarp * RW + j % 2 * (NA / 16) + j / 2 * 5);
+        cond[j].gv = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
+        cond[j].sc = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
+        cond[j].sh = __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
+      }
+    }
     uint8_t* sAtt = smem + L::O_ATT;
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
       const int srow = cwarp * RW + r, row = atomGlobalRow<NA, BUNDLE>(srow, a0, p.q1);
-      const uint2 y = (row < p.A) ? __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane) : make_uint2(0u, 0u);
+      const uint2 y = (BUNDLE || row < p.A) ? __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane) : make_uint2(0u, 0u);
       *reinterpret_cast<uint2*>(sX + xoff(srow)) = y;
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -184,16 +198,18 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     }
     asm volatile("bar.sync 1, 256;\n" ::: "memory");                 // (both halves of att; both warpgroups done with stage 0 and sX)
     if (wg == 0 && lane == 0) barArrive(empty);
-#pragma unroll 2
+    constexpr int unrollRows = BUNDLE ? RW : 2;
+#pragma unroll unrollRows
     for (int r = 0; r < RW; ++r) {
       const int srow = cwarp * RW + r, row = atomGlobalRow<NA, BUNDLE>(srow, a0, p.q1);
       uint2 h2 = make_uint2(0u, 0u);
-      if (row < p.A) {
+      if (BUNDLE || row < p.A) {
+        const int ci = r / (NA / 16) + 2 * ((r % (NA / 16)) == 5);
         const int pr = BUNDLE ? bundlePosition<NA>(srow) : atomLocalRow<FIVE>(row, p.q1);
         float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
-        const float4 gv = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
-        const float4 sc = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
-        const float4 sh = __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
+        const float4 gv = BUNDLE ? cond[ci].gv : __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
+        const float4 sc = BUNDLE ? cond[ci].sc : __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
+        const float4 sh = BUNDLE ? cond[ci].sh : __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
         const float4 dv = u2f4(*reinterpret_cast<const uint2*>(sAtt + srow * L::ATT_STR + lane * 8));
         v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
         reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
@@ -376,11 +392,28 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
   {
     const uint32_t slab = (uint32_t)(lane >> 4), col8 = (uint32_t)(lane & 15);
     const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
+    // A bundled warp owns the five samples of one position and,
+    // at width 96, one extra position. Fetch conditioning once per
+    // position. Each sample still receives a separate normalization.
+    constexpr int NP = NA == 96 ? 2 : 1;
+    struct Cond { float4 qs, qh, ks, kh, pg; };
+    Cond cond[NP];
+    if constexpr (BUNDLE) {
+#pragma unroll
+      for (int j = 0; j < NP; ++j) {
+        const int pr = bundlePosition<NA>(warp * RW + j * 5);
+        cond[j].qs = __ldg(reinterpret_cast<const float4*>(p.qScale + (size_t)pr * 128) + lane);
+        cond[j].qh = __ldg(reinterpret_cast<const float4*>(p.qShift + (size_t)pr * 128) + lane);
+        cond[j].ks = __ldg(reinterpret_cast<const float4*>(p.kScale + (size_t)pr * 128) + lane);
+        cond[j].kh = __ldg(reinterpret_cast<const float4*>(p.kShift + (size_t)pr * 128) + lane);
+        if (p.prevY) cond[j].pg = __ldg(reinterpret_cast<const float4*>(p.prevGate + (size_t)pr * 128) + lane);
+      }
+    }
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
       const int srow = warp * RW + r, row = atomGlobalRow<NA, BUNDLE>(srow, a0, p.q1);
       uint2 hq = make_uint2(0u, 0u), hk = make_uint2(0u, 0u);
-      if (row < p.A) {
+      if (BUNDLE || row < p.A) {
         if constexpr (PRE_NORMED) {
           hq = __ldg(reinterpret_cast<const uint2*>(p.xqIn + (size_t)row * 128) + lane);
           hk = __ldg(reinterpret_cast<const uint2*>(p.xkIn + (size_t)row * 128) + lane);
@@ -389,7 +422,7 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
           float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
           if (p.prevY) {
             const float4 yy = u2f4(__ldg(reinterpret_cast<const uint2*>(p.prevY + (size_t)row * 128) + lane));
-            const float4 pg = __ldg(reinterpret_cast<const float4*>(p.prevGate + (size_t)pr * 128) + lane);
+            const float4 pg = BUNDLE ? cond[r / 5].pg : __ldg(reinterpret_cast<const float4*>(p.prevGate + (size_t)pr * 128) + lane);
             v.x += yy.x * pg.x; v.y += yy.y * pg.y; v.z += yy.z * pg.z; v.w += yy.w * pg.w;
             if (p.prevMask) {
               const float pm = __ldg(p.prevMask + pr);
@@ -407,10 +440,10 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
           for (int o = 16; o; o >>= 1) { ss += __shfl_xor_sync(~0u, ss, o); }
           const float inv = rsqrtf(ss * (1.f / 128.f) + p.eps);
           v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
-          const float4 qs = __ldg(reinterpret_cast<const float4*>(p.qScale + (size_t)pr * 128) + lane);
-          const float4 qh = __ldg(reinterpret_cast<const float4*>(p.qShift + (size_t)pr * 128) + lane);
-          const float4 ks = __ldg(reinterpret_cast<const float4*>(p.kScale + (size_t)pr * 128) + lane);
-          const float4 kh = __ldg(reinterpret_cast<const float4*>(p.kShift + (size_t)pr * 128) + lane);
+          const float4 qs = BUNDLE ? cond[r / 5].qs : __ldg(reinterpret_cast<const float4*>(p.qScale + (size_t)pr * 128) + lane);
+          const float4 qh = BUNDLE ? cond[r / 5].qh : __ldg(reinterpret_cast<const float4*>(p.qShift + (size_t)pr * 128) + lane);
+          const float4 ks = BUNDLE ? cond[r / 5].ks : __ldg(reinterpret_cast<const float4*>(p.kScale + (size_t)pr * 128) + lane);
+          const float4 kh = BUNDLE ? cond[r / 5].kh : __ldg(reinterpret_cast<const float4*>(p.kShift + (size_t)pr * 128) + lane);
           hq = make_uint2(pack2h(qs.x * v.x + qh.x, qs.y * v.y + qh.y), pack2h(qs.z * v.z + qh.z, qs.w * v.w + qh.w));
           hk = make_uint2(pack2h(ks.x * v.x + kh.x, ks.y * v.y + kh.y), pack2h(ks.z * v.z + kh.z, ks.w * v.w + kh.w));
         }

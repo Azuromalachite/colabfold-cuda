@@ -107,7 +107,10 @@ int main(int argc, char** argv) {
     tileMode = 0;
     group = "chain";
   }
-  int rotate = !tileMode && getenv("ATOM_ROTATE") && atoi(getenv("ATOM_ROTATE")) ? 6 : 1;
+  const bool check = getenv("ATOM_CHECK") && atoi(getenv("ATOM_CHECK"));
+  if (check && (chain || split || group || A % 5)) return 2;
+  const bool separate = check || !tileMode;
+  int rotate = check || (!tileMode && getenv("ATOM_ROTATE") && atoi(getenv("ATOM_ROTATE"))) ? 6 : 1;
   size_t N = A * 128, cond = size_t(q1) * 128;
   size_t pool = std::max(N, cond * rotate);
   auto w = alloc<half>(128 * 128, .05), w1 = alloc<half>(128 * H * 2, .05), w2 = alloc<half>(128 * H, .05);
@@ -117,10 +120,10 @@ int main(int argc, char** argv) {
        b = alloc<float>(pool, .1), m = alloc<float>(A, .1, 1);
   auto y = alloc<half>(N * rotate, 1);
   // Separate conditioning arrays for the locality comparison.
-  auto ks = tileMode ? g : alloc<float>(cond * rotate, .1, 1);
-  auto kb = tileMode ? s : alloc<float>(cond * rotate, .1);
-  auto tg = tileMode ? g : alloc<float>(cond * rotate, .4);
-  auto xk = tileMode ? y : alloc<half>(N * rotate, 1);
+  auto ks = !separate ? g : alloc<float>(cond * rotate, .1, 1);
+  auto kb = !separate ? s : alloc<float>(cond * rotate, .1);
+  auto tg = !separate ? g : alloc<float>(cond * rotate, .4);
+  auto xk = !separate ? y : alloc<half>(N * rotate, 1);
   struct Buf {
     float* act;
     half *q, *v;
@@ -131,7 +134,7 @@ int main(int argc, char** argv) {
   CK(cudaEventCreate(&t0));
   CK(cudaEventCreate(&t1));
   auto prev = chain ? alloc<half>(N) : nullptr;
-  for (int path = 0; path < (split || chain ? 2 : 6); path++) {
+  for (int path = 0; path < (check ? 8 : split || chain ? 2 : 6); path++) {
     auto run = [&](int f, int i) {
       size_t off = (i % rotate) * cond, row = (i % rotate) * N;
       arm = f;
@@ -146,8 +149,10 @@ int main(int argc, char** argv) {
         if (folded != bool(f)) exit(2);
         affn90::runQkvLn(r.act, folded ? nullptr : prev, tg + off, mask, s + off, b + off, ks + off, kb + off,
                          y + row, xk + row, r.q, r.v, w, w1, w1 + 128 * 128, w2, A, q1, 1e-5, false);
-      } else if (path < 2)
-        affn90::runQkvLn(r.act, y + row, g + off, m, s + off, b + off, ks + off, kb + off, y + row, xk + row,
+      } else if (path < 2 || path >= 6)
+        // The extra check paths cover an unmasked update and no update.
+        affn90::runQkvLn(r.act, path == 7 ? nullptr : y + row, g + off, path >= 6 ? nullptr : m,
+                         s + off, b + off, ks + off, kb + off, y + row, xk + row,
                          r.q, r.v, w, w1, w1 + 128 * 128, w2, A, q1, 1e-5, path == 0);
       else
         affn90::runLn(r.act, y + row, g + off, s + off, b + off, path % 2 ? r.q : nullptr, path >= 4 ? w : nullptr,
@@ -168,6 +173,10 @@ int main(int argc, char** argv) {
     if (n) {
       puts("mismatch");
       return 1;
+    }
+    if (check) {
+      puts("match");
+      continue;
     }
     cudaGraphExec_t ge[2];
     for (int f : {0, 1}) {
