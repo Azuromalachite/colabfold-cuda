@@ -17466,3 +17466,103 @@ from 1.7480× and 1.5295× to 1.7618× and 1.5352× vs 28175e1.
 The paired results above isolate the small 200-token gain.
 Carry forward the unaffected headline. See the separate
 [same-card peer tests](astra/af3-comparison.md).
+
+### Three consumer warpgroups for the AF3 column transition
+
+Compared the 16-bit kernel from NEON 0c253fd9 with a two-consumer
+ring using the same two-row packing for the final 17–32 columns.
+The isolated tri90 probe feeds both kernels the same synthetic packed
+weights, input and pair residual. Each timing below has its own
+two-consumer control. These are kernel times in µs on H100 PCIe.
+
+| Tokens | Tensor floor | Two consumers | Three, ordered | Three, unordered | Three, retain Y | Three, half W2 accumulator |
+|---:|---:|---:|---:|---:|---:|---:|
+| 600 | 225 | 380 | 388 | 375 | 484 | 368 |
+| 800 | 395 | 692 | 711 | 763 | 905 | 698 |
+| 1000 | 632 | 1137 | 1160 | 1205 | 1411 | 1145 |
+
+The displayed control is for the ordered run. Ordering the W1
+issues with CTA barriers (PP3) produced identical bytes and cost
+2–3% against two consumers. Removing the barriers cost 2–6%
+against its own control. Retaining Y across the hidden projection
+cost 23–27% even with ordering. Using half accumulation for W2
+changed outputs at 600 and saved 1.5–1.8% against its own controls
+(375, 711, 1163 µs). That still leaves 1.64–1.81× the tensor floor.
+Keep two consumers and FP32 W2 accumulation for this path.
+
+### Pack two residual rows for 17–32 remaining columns
+
+AF3's whole-grid column attention output and transition used to
+fall back to the generic projection for every tile if the last tile
+needed 17–32 columns. Keep the existing weight ring for these shapes.
+Load a 32 × 2 strip of gathered attention with TMA and two 32-column
+strips of the transposed residual. Keep the four-row layout for
+1–16 columns. Count saturation only on live rows and columns.
+The existing 200–1,400 dispatch and whole-grid eligibility stay intact.
+
+The 16-bit kernel probe compared two-row packing with the same ring
+padding the last tile. All bytes matched at 273, 281, 288, 593,
+600, 608, 800 and 1,305. At 600 the kernel took 406 µs vs 422 µs
+padded. At 800 it took 761 vs 782. The change from the generic
+kernel includes the ring's existing precision choices, so validate
+against main even where the padded and packed variants match.
+
+Warm forward, 11 passes, 200 steps × 5 samples, H100 PCIe.
+Compared with 0f975c54 on the same MSA inputs. At 600, discarded
+one warmup ABBA block and timed two more. At 1,305, discarded one
+warmup per binary then timed two calls per binary.
+
+| Tokens | Mode | Parent ms | Packed ms | Trunk saving ms |
+|---:|---|---:|---:|---:|
+| 600 | Default | 3223.30 | 3108.70 | 108.30 |
+| 600 | Half | 3707.35 | 3643.50 | 61.45 |
+| 1305 | Default | 16253.60 | 15736.55 | 498.50 |
+| 1305 | Half | 18498.30 | 18281.05 | 213.75 |
+
+At 600 the warm column output and transition interval over 423
+blocks fell to 358.8 µs default and 433.1 µs half. The paired
+end-to-end savings in the two ABBA blocks were 114.55 and 112.25 ms
+default, 63.55 and 62.70 ms half. An earlier unpaired 3032.6 ms
+default result overstated the gain.
+
+Twelve seeds against main 1ca029db with seed 42 as anchor,
+60 samples per arm. All structural tests passed. Mean pLDDT
+changes were −0.03/+0.02 at 261, −0.02/−0.02 at 522 and
+−0.43/+0.18 at 600. The latter uses three copies of the 200-token
+crop and exercises the new path. For 250 residues plus ATP (281
+tokens), mean ligand bond error over 40 samples moved from 0.04665
+to 0.04702 Å default and 0.04567 to 0.04554 Å half.
+
+At 800, the separate two-call comparison gave 5554.45 → 5409.05 ms
+default and 6297.10 → 6210.15 ms half. The padded ring took 5427.10
+and 6206.75 ms. Packing therefore tied padding in half at this length.
+The two ring variants agreed on all 19 output hashes for both modes
+at 600 and 800. Both differ from the generic parent.
+
+At 600, 800 and 1,305 the half audits resolved all 53,683, 54,333
+and 55,869 launches with zero narrow instructions. Default positive
+controls found 30,034, 30,122 and 30,518 narrow launches. No
+saturation reported. The release rebuild after an indentation fix
+matched the test executable after normalizing the ELF build ID and
+compiler-generated internal symbol IDs. AF3, ESMFold2 and AF2
+passed their gates with the release binaries.
+
+The four-size geometric means against 28175e1 are 1.80419× and
+1.54845×. These use 28802.1 ms as the 1,305 reference and carry
+forward the unchanged paths at 261, 522 and 783 from the earlier
+paired table. The 261 headline remains 1.75594× and 1.51567×.
+
+Separate seven-size sweep against 28175e1 with one warmup and three
+timed calls. Geometric means moved from 1.76183× to 1.77906×
+default and 1.53518× to 1.54132× half. Output hashes matched
+0f975c54 at all five sizes outside the changed dispatch in both modes.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 606.3 | 696.8 | 1.5550 | 1.3530 |
+| 400 | 2683.3 | 1528.9 | 1782.9 | 1.7551 | 1.5050 |
+| 600 | 5493.6 | 3108.7 | 3639.1 | 1.7672 | 1.5096 |
+| 800 | 9790.2 | 5404.5 | 6222.8 | 1.8115 | 1.5733 |
+| 1000 | 15623.0 | 8421.6 | 9663.3 | 1.8551 | 1.6167 |
+| 1200 | 23465.0 | 12818.1 | 14658.6 | 1.8306 | 1.6008 |
+| 1400 | 33648.5 | 17698.1 | 20379.7 | 1.9013 | 1.6511 |

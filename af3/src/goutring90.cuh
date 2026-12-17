@@ -183,13 +183,16 @@ __global__ void packRing8K(const half* w1, const half* w2, const float* scales, 
   dst[i] = __nv_fp8_e4m3(__half2float(v) * scales[h == 2]).__x;
 }
 
-template <bool E8, bool EDGE, bool CHECK = false>
+template <bool E8, bool EDGE, bool CHECK = false, int PACK = 4>
 __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
   using L = LayT;
   constexpr int NHC = tr90::I / tr90::BH, PER = 3;
   constexpr bool FOLD = !E8;
+  // Share the last tile across four 16-column or two 32-column rows.
+  static_assert(PACK == 2 || PACK == 4);
+  constexpr int WIDTH = 64 / PACK;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem + L::X_O;
   uint8_t* sP = smem + L::P_O;
@@ -242,7 +245,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
           bool isEdge = false;
           int ar = 0, b0 = 0;
           if constexpr (EDGE) {
-            if (t >= p.body) { isEdge = true; ar = (t - p.body) * 4; b0 = p.tilesRow * 64; }
+            if (t >= p.body) { isEdge = true; ar = (t - p.body) * PACK; b0 = p.tilesRow * 64; }
             else { ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64; }
           } else {
             ar = t / p.tilesRow; b0 = (t % p.tilesRow) * 64;
@@ -250,11 +253,11 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
           if constexpr (EDGE) {
             if (isEdge) {
 #pragma unroll
-              for (int r = 0; r < 4; ++r) {
+              for (int r = 0; r < PACK; ++r) {
 #pragma unroll
                 for (int sl = 0; sl < 2; ++sl)
                   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
-                               :: "r"(dst + sl * 8192 + r * 2048), "l"(&p.mpEdge), "r"(su(pFull + ps)), "r"(64 * sl), "r"(p.a0 + ar + r), "r"(b0) : "memory");
+                               :: "r"(dst + sl * 8192 + r * (8192 / PACK)), "l"(&p.mpEdge), "r"(su(pFull + ps)), "r"(64 * sl), "r"(p.a0 + ar + r), "r"(b0) : "memory");
               }
               continue;
             }
@@ -278,7 +281,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
           const uint32_t dst = su(sX) + (uint32_t)(c * L::HTILE);
           if constexpr (EDGE) {
             if (t >= p.body) {
-              const int ar = (t - p.body) * 4, b0 = p.tilesRow * 64;
+              const int ar = (t - p.body) * PACK, b0 = p.tilesRow * 64;
 #pragma unroll
               for (int sl = 0; sl < 2; ++sl)
                 tma3LoadHint(dst + sl * 8192, &p.mxEdge, xFull, 64 * sl, b0, ar, xPol);
@@ -324,7 +327,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
     bool isEdge = false;
     int ar = 0, b0 = 0;
     if constexpr (EDGE) {
-      if (tUse >= p.body) { isEdge = true; ar = (tUse - p.body) * 4; b0 = p.tilesRow * 64; }
+      if (tUse >= p.body) { isEdge = true; ar = (tUse - p.body) * PACK; b0 = p.tilesRow * 64; }
       else { ar = tUse / p.tilesRow; b0 = (tUse % p.tilesRow) * 64; }
     } else {
       ar = tUse / p.tilesRow; b0 = (tUse % p.tilesRow) * 64;
@@ -481,7 +484,7 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
         for (int r = 0; r < 2; ++r) {
           const int row = rl + 8 * r;
           const bool live = valid && (isEdge ?
-              (ar + row / 16 < p.n && b0 + row % 16 < p.n) : b0 + row < p.n);
+              (ar + row / WIDTH < p.n && b0 + row % WIDTH < p.n) : b0 + row < p.n);
           if (live) {
             for (int st = 0; st < count; ++st) {
 #pragma unroll
@@ -681,10 +684,10 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       if constexpr (EDGE) {
         if (isEdge) {
 #pragma unroll
-          for (int r = 0; r < 4; ++r) {
+          for (int r = 0; r < PACK; ++r) {
 #pragma unroll
             for (int sl = 0; sl < 2; ++sl)
-              tma3StoreHint(&p.mpEdge, su(sPw) + sl * 8192 + r * 2048, 64 * sl, p.a0 + ar + r, b0, pOutPol);
+              tma3StoreHint(&p.mpEdge, su(sPw) + sl * 8192 + r * (8192 / PACK), 64 * sl, p.a0 + ar + r, b0, pOutPol);
           }
         } else {
 #pragma unroll
@@ -714,10 +717,10 @@ inline unsigned long long* counter(const char* site) {
   return ptr;
 }
 
-template <bool E8, bool Edge, bool Check = false>
+template <bool E8, bool Edge, bool Check = false, int Pack = 4>
 inline void launch(Params& p, int sms) {
   static LF_TLS bool attr = false;
-  auto k = goutTrans90K<E8, Edge, Check>;
+  auto k = goutTrans90K<E8, Edge, Check, Pack>;
   if (!attr) {
     smemAttrNamed(k, (size_t)LayT::SMEM, "gout90::ring::goutTrans90K");
     attr = true;
@@ -728,8 +731,8 @@ inline void launch(Params& p, int sms) {
 inline bool run(const ParamsT& maps, int n, int sms, const FuseTrans& ft, const fl90::GateOut& go,
                 float* pair, const half* gathered) {
   const bool e8 = fp8TriHopper();
-  const bool edge = n % 64 && n % 64 <= 16;
-  if (n % 64 > 16 && n % 64 <= 32) return false;
+  const bool edge = n % 64 && n % 64 <= 32;
+  const uint32_t pack = n % 64 <= 16 ? 4 : 2;
   using Key = std::tuple<const half*, const half*, const float*, const float*, bool>;
   static LF_TLS std::map<Key, uint8_t*> weights;
   static LF_TLS bool hook = false;
@@ -759,31 +762,34 @@ inline bool run(const ParamsT& maps, int n, int sms, const FuseTrans& ft, const 
   p.gmG = go.gamma; p.btG = go.beta; p.gmT = ft.gmT; p.btT = ft.btT;
   p.n = n; p.tilesRow = edge ? n / 64 : (n + 63) / 64;
   p.body = p.tilesRow * n;
-  p.tiles = p.body + (edge ? (n + 3) / 4 : 0);
+  p.tiles = p.body + (edge ? (n + pack - 1) / pack : 0);
   p.pairs = (p.tiles + 1) / 2; p.eps = 1e-5f;
   p.xProp = static_cast<uint64_t>(cuda::access_property{cuda::access_property::streaming{}});
   p.pOutProp = static_cast<uint64_t>(cuda::access_property{});
   if (edge) {
     p.mxEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, { C, (uint64_t)n, (uint64_t)n },
-                          { C * 2, (uint64_t)n * C * 2 }, { 64, 16, 4 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                          { C * 2, (uint64_t)n * C * 2 }, { 64, 64 / pack, pack }, CU_TENSOR_MAP_SWIZZLE_128B);
     p.mpEdge = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { C, (uint64_t)n, (uint64_t)n },
-                          { C * 2, (uint64_t)n * C * 2 }, { 64, 1, 16 }, CU_TENSOR_MAP_SWIZZLE_128B);
+                          { C * 2, (uint64_t)n * C * 2 }, { 64, 1, 64 / pack }, CU_TENSOR_MAP_SWIZZLE_128B);
   }
   const uint32_t width = e8 ? 128 : 64;
   p.m1 = tc5a::map3(e8 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w,
                     {width, (uint64_t)slots * 128, 1}, {128, (uint64_t)slots * 16384},
                     {width, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   if (!e8) {
-    if (edge) launch<false, true>(p, sms);
+    if (edge && pack == 2) launch<false, true, false, 2>(p, sms);
+    else if (edge) launch<false, true>(p, sms);
     else launch<false, false>(p, sms);
   } else {
     p.scales = reinterpret_cast<const float*>(w + slots * 16384);
     if (ef2sat::e8SatOn()) {
       p.inputSat = counter("goutTrans.ln");
       p.hiddenSat = counter("goutTrans.hidden");
-      if (edge) launch<true, true, true>(p, sms);
+      if (edge && pack == 2) launch<true, true, true, 2>(p, sms);
+      else if (edge) launch<true, true, true>(p, sms);
       else launch<true, false, true>(p, sms);
-    } else if (edge) launch<true, true>(p, sms);
+    } else if (edge && pack == 2) launch<true, true, false, 2>(p, sms);
+    else if (edge) launch<true, true>(p, sms);
     else launch<true, false>(p, sms);
   }
   return true;
