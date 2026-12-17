@@ -17131,3 +17131,58 @@ instructions only in default mode. No saturation reports. The
 261- and 522-token seed-spread tests passed in both modes. The
 40 ATP samples retained the same bond statistics. AF3, ESMFold2
 and AF2 passed their gates.
+
+### H100 PCIe, two queues at 21 tiles in half precision
+
+Extend the four-row tail only where it improved warm forward time.
+114 does not divide evenly into 21-block groups. Use 108 blocks
+to walk ten pairs of query tiles, two rows per block. Six blocks
+walk the remaining query over four rows per block. Both queues
+cycle across the four heads before changing rows. Keep the existing
+single-query maximum reduction and native packed exp2. The initial
+experiment inherited the paired quadratic approximation and failed
+a byte comparison at 1,044.
+
+At 1,305 tokens on varied data, grouping by query, head or two heads
+gave control/candidate ratios of 1.014, 1.017 and 1.009 respectively.
+The head-first kernel took 5,367 µs vs 5,460, 2.53× the 2,119 µs L2
+floor. Grouping by 2, 4 and 8 rows gave 1.013, 1.008 and 1.008.
+The latter two require switching order for the last incomplete
+group to avoid early exit on live rows. At 1,044 the 107/7 split
+gave 0.991–0.994× in the first three orders. Default mode lost at
+both lengths. Leave 17 tiles and all default dispatches unchanged.
+
+At 1,281/1,296/1,297/1,305/1,312 the unrestricted 21-tile half
+schedule gave 1.021/1.021/1.016/1.012/1.010×. Wider last products
+at 1,313/1,328/1,329/1,344 gave 1.000/0.997/0.986/0.993×. Limit
+the dispatch to 16 or 32 live-key product widths. All 30 checks of
+the final selection matched, including repeated rescaling, 432- and
+435-row slices and one remaining row at 1,306.
+
+Full warm AF3 at 1,305 with MSA, 11 passes and 200 steps × five samples
+went from 18,708.95 to 18,523.95 ms in a split build (ABBA) and
+18,709.20 to 18,499.60 ms in the full build (BAAB). Both discarded
+one warmup block in the same order. The latter saved 201.75 ms in
+the trunk. CUPTI saw the new kernel 1,184 times, plus 4,800 calls
+to a longDirectK with different compiler output from unchanged source.
+Median diffusion time moved from 2,629.75 to 2,630.85 ms.
+
+Warm AF3 forward medians in ms on H100 PCIe. Each arrow compares
+ec860f4d with this build. Both ratios use 28175e1 as the numerator.
+
+| Tokens | 28175e1 | Default | Half | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 779.80 → 780.95 | 904.20 → 904.75 | 1.7559 | 1.5157 |
+| 522 | 4217.0 | 2319.95 → 2318.15 | 2713.75 → 2713.45 | 1.8191 | 1.5541 |
+| 783 | 9491.3 | 5235.80 → 5237.00 | 6141.95 → 6126.90 | 1.8124 | 1.5491 |
+| 1305 | 28802.1 | 16240.15 → 16248.95 | 18709.20 → 18499.60 | 1.7726 | 1.5569 |
+
+The separate 200–1,400 sweep in steps of 200 gave geometric means
+of 1.75773× default and 1.53559× half against 28175e1. All seven
+sets of output hashes matched 24670f2e in each mode. The four
+paired sizes matched across 1,824 files. Across all eleven sizes
+the instruction audit resolved every launch and found narrow
+instructions only in default mode. No saturation reports. The
+261- and 522-token seed-spread tests passed in both modes. The
+40 ATP samples retained the same bond statistics. AF3, ESMFold2
+and AF2 passed their gates.

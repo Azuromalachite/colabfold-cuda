@@ -80,7 +80,7 @@ struct Kernel {
   CUmodule mod;
   CUfunction fn;
   int threads, smem, layout = 0, streamTail = 0;
-  bool alternateMaps = false, alignedGrid = false, odd19 = false;
+  bool alternateMaps = false, alignedGrid = false, oddTail = false;
   std::vector<float> times;
   std::vector<double> millijoules;
   Kernel(const char* path, int size) {
@@ -105,7 +105,7 @@ struct Kernel {
     alternateMaps = values[4];
     streamTail = values[5];
     alignedGrid = values[6];
-    odd19 = values[7];
+    oddTail = values[7];
     CK(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem));
   }
 };
@@ -715,14 +715,14 @@ int main(int argc, char** argv) {
       f.tm_w = k.layout == 64 ? map64 : map32;
     }
 #ifdef FLASH_PROBE
-    if (k.odd19 && (sms != 114 || qt != 19 || k.layout != 2)) std::exit(2);
+    if (k.oddTail && (sms != 114 || (qt != 19 && qt != 21) || k.layout != 2)) std::exit(2);
     if (grid16 || name == "flash-stream") att.mb = alt.mb = gridBias[k.alignedGrid];
     if (!slices.empty() && (bothSliced || &k == &kernels.back())) {
       if (k.layout != 1 && k.layout != 2) std::exit(2);
       for (auto& part : (k.layout == 2 ? pairSlices : slices)) {
         part.mb = gridBias[k.alignedGrid];
         args[0] = &part;
-        CK(cuLaunchKernel(k.fn, k.odd19 ? 114 : std::min(part.items, sms),1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
+        CK(cuLaunchKernel(k.fn, k.oddTail ? 114 : std::min(part.items, sms),1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
       }
       args[0] = param;
       return;
@@ -892,17 +892,17 @@ int main(int argc, char** argv) {
     return (gridRows + rows - 1) / rows;
   };
   auto queryRows = [&](int rows, int queries) {
-    // At 19 tiles the new last block processes four rows and one
+    // At 19 or 21 tiles the last query processes four rows per
     // query tile. Count incomplete groups independently per slice.
-    if (kernels.back().odd19) return 18*2*rowGroups(2) + 4*rowGroups(4);
+    if (kernels.back().oddTail) return (qt-1)*2*rowGroups(2) + 4*rowGroups(4);
     return rowGroups(rows)*rows*queries;
   };
   // Count one bias map per (block, head, query tile) visited. Spare
   // blocks can cross more than one such boundary on their final rows.
   auto biasBytes = [&](int rows) {
-    if (kernels.back().odd19) {
+    if (kernels.back().oddTail) {
       // The final 1–64 live query rows use one bias per four input rows.
-      constexpr int prefix = 18 * 64;
+      const int prefix = (qt-1) * 64;
       return double(n)*2*heads*(prefix*rowGroups(2) + (n-prefix)*rowGroups(4));
     }
     if (kernels.back().layout >= 0) return double(n)*n*2*heads*rowGroups(rows);

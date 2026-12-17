@@ -151,7 +151,8 @@ def sources(root, target, short_grid=False, shape=None):
                 width = 16
             qq, rb, split, tail = (str(x).lower() for x in (pair, resident, resident and not pair, short))
             cap = 10 if resident and not pair else 8
-            if stream16 and f'streamPairGrid<false, {tiles}>' in hopper:
+            if (stream16 and f'streamPairGrid<false, {tiles}>' in hopper
+                    and (tiles != 21 or width <= 32)):
                 qq, cap = 'true', tiles
             no_gate = ',true' if stream16 else ''
             stages = 4 if stream16 else 3
@@ -314,6 +315,8 @@ def sources(root, target, short_grid=False, shape=None):
                 tail_config += ', 1'
                 if tiles == 19 and 'static constexpr bool ODD19 =' in hopper:
                     tail_config += ', Layout::ODD19'
+                elif tiles == 21 and 'static constexpr bool ODD21 =' in hopper:
+                    tail_config += ', Layout::ODD21'
         body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, {smem}, sizeof({param}), {query_count}{tail_config}}};\n}}\n'
         return body, abi
     if target == 'input':

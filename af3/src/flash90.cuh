@@ -280,10 +280,11 @@ struct RBLay {
                                K8 == Q8 && NO_GATE == !K8 && !KEEP_KV));
   static constexpr int TQ = KEEP_KV ? R : QQ ? (R == 3 ? 3 : 2) : 1;
   static constexpr int RR = R / TQ;
-  // At 19 tiles one block per group takes the last query across four
+  // At 19 or 21 tiles six blocks take the last query across four
   // rows. Reserve the larger stage for all blocks in the launch.
   static constexpr bool ODD19 = QQ && BT == 19 && !RB && !KEEP_KV && D == 32;
-  static constexpr int STG = ODD19 ? BIAS_B + 4 * KV_ROW : (RB ? 0 : TQ * BIAS_B) + (KEEP_KV ? 0 : RR * KV_ROW);
+  static constexpr bool ODD21 = QQ && BT == 21 && NO_GATE && !RB && !KEEP_KV && D == 32;
+  static constexpr int STG = (ODD19 || ODD21) ? BIAS_B + 4 * KV_ROW : (RB ? 0 : TQ * BIAS_B) + (KEEP_KV ? 0 : RR * KV_ROW);
   static constexpr int Q_B = Q8 ? (BQ * D) : KV_B;
   static constexpr int G_B = (GATED && K8 && Q8) ? (BQ * D) : KV_B;
   static constexpr int QSTR = (GATED || (!K8 && !NO_GATE)) ? (Q_B + G_B) : Q_B;
@@ -380,7 +381,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
   constexpr bool stream32 = D == 32 && !RB && !KEEP_KV && (NO_GATE || JOIN_LONG);
   constexpr bool fixedE8 = QQ && L::STREAM_E8 && NST == 5 && BT >= 16;
   constexpr bool FIXQ = (QQ && L::STREAM_HALF) || fixedE8;
-  static_assert(!FIXQ || BT == 19 || (BT >= 12 && BT <= 22 && BT % 2 == 0));
+  static_assert(!FIXQ || L::ODD19 || L::ODD21 || (BT >= 12 && BT <= 22 && BT % 2 == 0));
   constexpr bool fixed = L::FIXED, compact = L::COMPACT;
   constexpr bool five = L::FIVE, compactBias = compact && !K8;
   // With six streamed slots BT counts the full tiles before the
@@ -477,19 +478,28 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
   // widths can share the same bias capacity across several grids.
   const int queries = TAIL_K == 16 ? BT / 2 : QT;
   const int boundary = BT == 22 ? 100 : queries == 5 ? 88 : 96;
-  constexpr bool odd19 = L::ODD19;
-  static_assert(!odd19 || (FIXQ && R == 4 && TQ == 2));
+  constexpr bool oddTail = L::ODD19 || L::ODD21;
+  static_assert(!oddTail || (FIXQ && R == 4 && TQ == 2));
   const int task = blockIdx.x % 19;
-  const bool paired = odd19 ? task != 18 : MIXED && blockIdx.x < boundary;
-  const int queryTiles = paired ? 2 : odd19 ? 1 : TQ;
-  constexpr int maxRows = odd19 ? 4 : RR;
+  const bool paired = L::ODD19 ? task != 18 : L::ODD21 ? blockIdx.x < 108 : MIXED && blockIdx.x < boundary;
+  const int queryTiles = paired ? 2 : oddTail ? 1 : TQ;
+  constexpr int maxRows = oddTail ? 4 : RR;
   const int rowCount = paired ? 2 : maxRows;
-  const int stageBytes = odd19 ? queryTiles * BIAS_B + rowCount * KV_ROW : MIXED ? rowCount * KV_ROW : STG;
+  const int stageBytes = oddTail ? queryTiles * BIAS_B + rowCount * KV_ROW : MIXED ? rowCount * KV_ROW : STG;
   const int tailOffset = NST * stageBytes;
   const int plane = compact ? L::PLANE : tiles * BIAS_B;
   const int biasOffset = compact ? tailOffset + rowCount * L::TAIL_ROW : MIXED ? L::SLOTS * stageBytes : L::O_BIASR;
   auto itemAt = [&](uint32_t kk, int& qt, int& row0, int& h, int& cmb) -> bool {
-    if constexpr (odd19) {
+    if constexpr (L::ODD21) {
+      // Ten query pairs use 108 blocks. Six more take the final
+      // query. Each queue walks all four heads before changing rows.
+      const int item = paired ? blockIdx.x + kk * 108 : blockIdx.x - 108 + kk * 6;
+      h = item % 4;
+      row0 = paired ? (item / 40) * 2 : (item / 4) * 4;
+      qt = paired ? (item / 4) % 10 : 10;
+      cmb = h;
+      return row0 < p.rows;
+    } else if constexpr (L::ODD19) {
       // Six groups of 19 blocks on 114 SMs. Each group covers one
       // head and four rows. Two blocks split the rows of each pair.
       // Block 18 covers all four rows of query 18 using the same loop.
@@ -900,7 +910,8 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
       constexpr bool overlap = L::PIPE && !shortQuery && (SHORT_K || L::WRAP13 || (QQ && stream32));
       // Two half maxima per register, as in tok90. On fixed-slot
       // grids, vote on the score pairs before merging the two rows.
-      constexpr bool pairMax = FIXQ || ten || fixed || long13 || (stream32 && JOIN_LONG && SHORT_K && TAIL_K >= 32);
+      // Retain the single-query maximum and exp2 arithmetic at 21 tiles.
+      constexpr bool pairMax = (FIXQ && !L::ODD21) || ten || fixed || long13 || (stream32 && JOIN_LONG && SHORT_K && TAIL_K >= 32);
       static_assert(!pairMax || packedMax);
       __half2 peaks = __float2half2_rn(-INFINITY), limit{};
       auto attend = [&](int t, auto width, bool lastStreamTile = false) {
@@ -1093,7 +1104,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
               const uint32_t arg = asU32(__hsub2(asH2(S[4 * kk + j]), (j & 1) ? hn1 : hn0));
-              if constexpr (FIXQ && !K8) {
+              if constexpr (FIXQ && !K8 && !L::ODD21) {
                 const bool quadratic = (kk & 1) ? (j == 1 || j == 2) : (j == ((kk & 2) ? 2 : 1));
                 prob[j] = quadratic ? ex2h2Quadratic(arg) : ex2h2(arg);
               } else if constexpr (ten || (long13 && TAIL_K > 16) || L::STREAM_HALF || L::STREAM_E8) prob[j] = ex2h2(arg);
@@ -1370,15 +1381,16 @@ inline void streamPair(const Params& p, int sms) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
     ready = true;
   }
-  const unsigned blocks = TILES == 19 ? 114 : std::min(p.items, sms);
+  const unsigned blocks = (Layout::ODD19 || Layout::ODD21) ? 114 : std::min(p.items, sms);
   kernel<<<blocks, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
 }
 
 template <bool E8, int TILES>
 inline void streamPairGrid(const Params& p, int sms) {
-  static_assert((TILES == 19 || TILES % 2 == 0) && TILES >= 12 && TILES <= 22);
+  static_assert((TILES == 19 || (!E8 && TILES == 21) || TILES % 2 == 0) && TILES >= 12 && TILES <= 22);
   const int last = p.n - (TILES - 1) * BK;
   if (last <= 16) streamPair<E8, TILES, 16>(p, sms);
+  else if constexpr (TILES == 21) streamPair<E8, TILES, 32>(p, sms);
   else if (last <= 32) streamPair<E8, TILES, 32>(p, sms);
   else if (last <= 48) streamPair<E8, TILES, 48>(p, sms);
   else streamPair<E8, TILES, BK>(p, sms);
@@ -1564,9 +1576,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && n <= 1400) {
           const int last = (n - 1) % BK + 1;
           // Reuse K/V across adjacent queries. The unpaired query at
-          // 19 tiles uses the same two-row maps twice for four rows.
+          // 19 or 21 tiles uses the same two-row maps twice for four rows.
           // The compact 769–784 case already ran above.
-          if (qt1 == 19 || (qt1 >= 12 && qt1 % 2 == 0)) {
+          // The 21-tile schedule wins only for the two shorter key products.
+          if (qt1 == 19 || (qt1 == 21 && last <= 32) || (qt1 >= 12 && qt1 % 2 == 0)) {
             // One Q box per query tile and one K/V box per stage.
             p.items = qtp * rg2 * heads;
             kvMap(p.mk8, BK, 2);
@@ -1578,6 +1591,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             else if (qt1 == 18) streamPairGrid<false, 18>(p, sms);
             else if (qt1 == 19) streamPairGrid<false, 19>(p, sms);
             else if (qt1 == 20) streamPairGrid<false, 20>(p, sms);
+            else if (qt1 == 21) streamPairGrid<false, 21>(p, sms);
             else streamPairGrid<false, 22>(p, sms);
             continue;
           }

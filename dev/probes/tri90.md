@@ -852,3 +852,13 @@ done
 With 1,200 tokens use 400 rows to test an even partition and 399 to
 exercise a short last slice. At 1,201 tokens a 400-row slice leaves
 exactly one row.
+
+For 1,281–1,312 tokens in half mode, 108 blocks process pairs and six
+process the last query. This gives the four-row tail its own queue.
+Probe both sides of the last-key cutoff and the one-row remainder.
+
+```bash
+FLASH_VARY=1 FLASH_QBIAS=1 python3 dev/probes/tri90.py flash16 \
+    --against HEAD^ --lengths 1281 1297 1305 1306 1312 1313 \
+    --slice-rows 435 --both-sliced --short-batches --check --check-repeats 3
+```
