@@ -54,12 +54,18 @@ Keep the reference committed, edit the production header and let
 It loads two cubins into the same driver. The first timing is the
 reference. `--against HEAD` compares with your uncommitted edit.
 On a clean checkout use an earlier commit that contains the kernel.
+On a shared GPU, pass `--lock /tmp/cf-lock` to compile the device
+and host code while the card is busy. The runner acquires the lock
+once per length, keeps both arms and their checks together, then
+releases it before the next length. Use the same lock file as the
+other jobs. Wrapping this option in another `flock` on that file
+would deadlock. `--build-only` skips the lock and the host build.
 
 ```bash
 python3 dev/probes/tri90.py flash8-full --against b9a91f96 --lengths 558 --build-only
 export FLASH_VARY=1 TRI90_SOAK_MS=300
-flock /tmp/cf-lock python3 dev/probes/tri90.py flash8-full --against b9a91f96 --lengths 529 540 544 545 558 560 561 576 --check
-flock /tmp/cf-lock python3 dev/probes/tri90.py flash16 --against b9a91f96 --lengths 522 540 558 --check
+python3 dev/probes/tri90.py --lock /tmp/cf-lock flash8-full --against b9a91f96 --lengths 529 540 544 545 558 560 561 576 --check
+python3 dev/probes/tri90.py --lock /tmp/cf-lock flash16 --against b9a91f96 --lengths 522 540 558 --check
 ```
 
 | Question | Probe |

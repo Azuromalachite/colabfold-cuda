@@ -457,6 +457,8 @@ def main():
     parser.add_argument('--h100a', action='store_true',
                         help='match 114-SM out-in8 or fusion8 dispatch and FP8 plane pitch')
     parser.add_argument('--build-only', action='store_true')
+    parser.add_argument('--lock', type=Path, metavar='FILE',
+                        help='take an exclusive flock for each GPU run after compilation')
     parser.add_argument('--check-repeats', type=int, default=1,
                         help='untimed runs per arm for --check, each compared with the first reference output')
     parser.add_argument('--check', action='store_true', help='compare synthetic output bytes after timing')
@@ -692,8 +694,14 @@ def compare(parser, args, lengths, shape=None):
             env = dict(env or os.environ, TRI90_CHECK_REPEATS=str(args.check_repeats))
             if checker:
                 env['TRI90_CHECK_MODULE'] = str(checker)
-        subprocess.run([exe, args.kernel, str(length), *modules, *(['--relative' if args.relative else '--check'] if args.check else [])],
-                       check=True, env=env)
+        # Keep both arms of a comparison under the same lock. Other jobs
+        # can use the card during compilation and between input sizes.
+        command = [exe, args.kernel, str(length), *modules]
+        if args.check:
+            command.append('--relative' if args.relative else '--check')
+        if args.lock:
+            command = ['flock', '--', args.lock, *command]
+        subprocess.run(command, check=True, env=env)
 
 
 if __name__ == '__main__':
