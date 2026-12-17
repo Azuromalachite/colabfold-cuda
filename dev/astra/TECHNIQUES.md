@@ -1017,13 +1017,28 @@ and the previous threshold. For threshold `t`, form the half bias
 times `32 / 2^24` and clamps at zero. Shift the resulting bits left
 by five. At a fresh peak the nominal code is 548. When any lane's
 threshold magnitude exceeds 1,024, subtract the threshold in half
-precision first and evaluate with a zero threshold. Preserve the
-original threshold for rescaling the accumulated output and sum.
+precision first and evaluate with a zero threshold.
+
+Keep the shifted threshold for deciding when to refresh. Rescale
+the accumulated output and denominator by `exp2(oldOrigin - newOrigin)`.
+On a recentered warp the origin is the shifted threshold. Otherwise
+recover it as `24.125 - 524288*b` in float using the rounded half bias
+`b`. Check the warp decision separately for each origin. A different
+row can change the decision even when this row keeps its threshold.
+
+WARP supplied a 600-key example with scores −1023.5, −1016.5 and
+−1016 repeated 128, 256 and 216 times respectively. The shifted
+threshold changes by 7.5 while the rounded biases imply a change
+of 8. The last group receives 54.31% of the exact softmax mass.
+Using the threshold difference gives 44.21% and using the bias
+difference gives 52.84% before accumulator rounding. This synthetic
+test isolates the change of scale. A separate limitation remains
+when a rescaling multiplier rounds to zero in half precision.
 
 Run `bash dev/probes/exp2_range.sh` to check the GPU peak and
 threshold encodings against a CPU calculation for all 63,488
-finite half bit patterns in each lane. The test also forces the
-recentered path. `python3 dev/probes/folded_exp.py` checks the
+finite half bit patterns in each lane. The test also checks the effective
+origins in both modes and the 600-key example. `python3 dev/probes/folded_exp.py` checks the
 fixed-threshold denominator with NumPy. WARP's example with 64
 scores of −1007.5 followed by 1,336 scores of −1000.5 gives an
 ideal sum of 64,152. Starting with just 32 such scores and filling

@@ -111,6 +111,17 @@ FL90_DEVI __half2 foldedBias(__half2 peak) {
   return __hfma2(peak, asH2(0x80208020u), asH2(0x03040304u));
 }
 
+// A recentered warp subtracts the threshold explicitly. Otherwise the
+// rounded bias fixes the actual origin of the packed exponential.
+FL90_DEVI bool recenterPV(__half2 peak) {
+  return __any_sync(~0u, __hgt2_mask(__habs2(peak), __float2half2_rn(1024.f)));
+}
+FL90_DEVI float2 originPV(__half2 peak) {
+  if (recenterPV(peak)) return __half22float2(peak);
+  const float2 b = __half22float2(foldedBias(peak));
+  return make_float2(24.125f - 524288.f * b.x, 24.125f - 524288.f * b.y);
+}
+
 template <int N, bool IS_FIRST, bool LINEAR>
 FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
                              uint32_t (&S)[16], PVAcc4x4& acc, __half2& peaks) {
@@ -124,9 +135,9 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
     // Compare the next tile directly against the shifted peak.
     both = __hadd2(both, __float2half2_rn(LINEAR ? 7.0f : 4.0f));
     if constexpr (!IS_FIRST) both = __hmax2(both, peaks);
-    const float2 nf = __half22float2(both);
     if constexpr (!IS_FIRST) {
-      const float2 of = __half22float2(peaks);
+      const float2 nf = LINEAR ? originPV(both) : __half22float2(both);
+      const float2 of = LINEAR ? originPV(peaks) : __half22float2(peaks);
       acc.scale(exp2f(of.x - nf.x), exp2f(of.y - nf.y));
     }
     peaks = both;
@@ -135,7 +146,7 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
   if constexpr (LINEAR) {
     // At large magnitude half precision can lose the entire intercept.
     // Recenter this tile first to avoid subtracting the peak in subnormal units.
-    if (__any_sync(~0u, __hgt2_mask(__habs2(peaks), __float2half2_rn(1024.f)))) {
+    if (recenterPV(peaks)) {
 #pragma unroll
       for (int j = 0; j < N / 8; ++j) {
         S[2 * j] = asU32(__hsub2(asH2(S[2 * j]), __low2half2(peaks)));

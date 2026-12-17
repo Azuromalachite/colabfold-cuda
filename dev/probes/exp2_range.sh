@@ -44,12 +44,29 @@ __global__ void test(unsigned* res) {
   res[8*i+6] = foldedPV(asU32(centered), foldedBias(zero));
   res[8*i+7] = foldedPV(0, foldedBias(zero));
 }
+// Each warp tests one threshold in both lanes. The first thread then
+// forces recentering for every thread, including the measured thread.
+__global__ void origins(float* dst) {
+  unsigned i = blockIdx.x;
+  if ((i & 0x7c00u) == 0x7c00u) return;
+  __half2 t = asH2(i | (i << 16));
+  float2 direct = originPV(t);
+  if (!threadIdx.x) t = __float2half2_rn(-2048.f);
+  float2 recentered = originPV(t);
+  if (threadIdx.x == 1) {
+    dst[4*i] = direct.x;
+    dst[4*i+1] = direct.y;
+    dst[4*i+2] = recentered.x;
+    dst[4*i+3] = recentered.y;
+  }
+}
 int main() {
   unsigned* res;
-  if (cudaMallocManaged(&res, 65536 * 8 * sizeof(unsigned))) return 1;
+  if (cudaMallocManaged(&res, 65536 * 12 * sizeof(unsigned))) return 1;
   test<<<256, 256>>>(res);
+  origins<<<65536, 32>>>(reinterpret_cast<float*>(res + 65536 * 8));
   if (cudaDeviceSynchronize()) return 2;
-  return fwrite(res, sizeof(unsigned), 65536 * 8, stdout) == 65536 * 8 ? 0 : 3;
+  return fwrite(res, sizeof(unsigned), 65536 * 12, stdout) == 65536 * 12 ? 0 : 3;
 }
 CU
 nvcc -arch=sm_90a -O1 -std=c++17 --use_fast_math "$d/check.cu" -o "$d/check"
@@ -64,8 +81,10 @@ import struct
 import sys
 from pathlib import Path
 
-values = list(struct.iter_unpack('<16e', Path(sys.argv[1]).read_bytes()))
-if len(values) != 65536:
+data = Path(sys.argv[1]).read_bytes()
+values = list(struct.iter_unpack('<16e', data[:65536*32]))
+origins = list(struct.iter_unpack('<4f', data[65536*32:]))
+if len(values) != 65536 or len(origins) != 65536:
     raise SystemExit('Incomplete GPU results')
 inputs = [struct.unpack('<e', i.to_bytes(2, 'little'))[0] for i in range(65536)]
 # Native MUFU may round differently from exp2 followed by a half conversion.
@@ -125,4 +144,31 @@ for i, peak in enumerate(inputs):
         raise SystemExit(f'Folded peak or threshold mismatch at {peak}')
     count += 1
 print(f'folded triangle matched {count} finite peaks and thresholds in both lanes')
+
+for i, t in enumerate(inputs):
+    if not math.isfinite(t):
+        continue
+    b = half((772 - 32*t) * 2.**-24)
+    direct = t if abs(t) > 1024 else 24.125 - 524288*b
+    if origins[i] != (direct, direct, t, t):
+        raise SystemExit(f'Wrong packed origin at {t}: {origins[i]}')
+
+# A sibling can trigger or clear the warp guard with this row unchanged.
+# Both scale factors exceed one. Clamping either exponent to zero loses mass.
+for t, entering, expected in ((-1017., True, 0.125), (-1016.5, False, 0.375)):
+    plain, _, centered, _ = origins[inputs.index(t)]
+    change = plain - centered if entering else centered - plain
+    if change != expected:
+        raise SystemExit(f'Wrong cross-mode scale exponent {change} at {t}')
+
+# WARP's finite 600-key example. The first two groups use the first
+# threshold. The third refreshes it. Isolate the scale from MMA rounding.
+old, new = -1016.5, -1009.
+delta = origins[inputs.index(old)][0] - origins[inputs.index(new)][0]
+first = 128*folded(-1023.5, old) + 256*folded(-1016.5, old)
+last = 216*folded(-1016., new)
+share = last / (first * 2.**delta + last)
+if delta != -8 or abs(share - 0.528440367) > 1e-8:
+    raise SystemExit(f'Unexpected scale exponent {delta} or final share {share}')
+print(f'checked {count} finite origins and forced recentering, final ideal share {share:.6%}')
 PY
