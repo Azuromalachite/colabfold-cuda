@@ -510,14 +510,21 @@ The runner removes its temporary outputs on exit.
   recomputed whenever its inputs change.
 * **Incremental speedup** is A's median divided by B's median in
   the same mode. Positive ms saved means B was faster. Use the
-  block deltas to check consistency. For AF3 speedup commits,
-  lead with the 261-token result, then put the geometric mean for
-  261, 522, 783 and 1305 in parentheses. Divide the default median
-  of `28175e1d` by each candidate median at the same length and take
-  the geometric mean of the four unrounded ratios in each mode.
-  Use this format for the measurements at `115d4ef6`
+  block deltas to check consistency.
+* **AF3 performance commit titles** report four geometric means
+  across 200, 400, 600, 800, 1,000, 1,200 and 1,400 tokens.
+  Divide the default warm median of `28175e1d` at each length by
+  the candidate median at that length. Take the geometric mean of
+  the seven unrounded ratios for each mode and round to two decimals
+  for the title. Give 8-bit first in each pair. The parenthesized
+  pair uses `--approx` on the candidate only. For example, the
+  measurements from `319f08c6` give
 
-  `1.65x AF3 8-bit, 1.40x AF3 16-bit at 261 (1.66x, 1.46x geomean): give the thirteenth attention tile its own slot`
+  `AF3 geomean 1.85x 8-bit, 1.58x 16-bit (approx 1.93x, 1.63x): parallelize confidence JSON output and check writes`
+
+  Keep the 261-token timings and four-size means (261, 522, 783
+  and 1,305) in the body alongside the seven-size timings and means.
+  Exclude the 2,048- and 4,096-token diagnostics from all headlines.
 
   Include the GPU, baseline revision, sample count and per-length
   warm medians in the report. When comparing agents, run their
@@ -541,9 +548,8 @@ Choose experiments by their expected effect on the equal-weight
 geometric mean at 200, 400, 600, 800, 1,000, 1,200 and 1,400 tokens.
 Estimate a stage's share of each warm call before averaging across
 lengths. Summing milliseconds overweights the longest inputs.
-A change can win in this range even if 261 is flat. Keep
-the title metrics above. Report the individual gains and a
-separate seven-length geometric mean in the body. For small
+A change can win in this range even if 261 is flat. Report
+the individual gains in the body. For small
 changes, compare against the parent in alternating order at
 the affected lengths. Check for regressions in the other mode.
 
