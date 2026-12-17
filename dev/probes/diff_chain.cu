@@ -32,6 +32,9 @@ static std::vector<void(*)()> FORGET_HOOKS;
 template<class T> T* wpool(size_t);
 #include "diffpdl.cuh"
 #include "upswiglu90.cuh"
+#define LF_CHECK_SWIGLU
+#include "swigws.cuh"
+#undef LF_CHECK_SWIGLU
 #include "denoisegemm90.cuh"
 #include "outproj90.cuh"
 #include "norm.cuh"
@@ -403,10 +406,10 @@ void bench(FILE* file, int mode = 0) {
 // Compare both short grids and the persistent two-, three- and
 // five-wave grids against the original layout with identical raw weights.
 // Include every eligible five-sample length and padded half row count.
-template<bool E8>
+template<bool E8, bool WS = false>
 static void checkPersistentUp() {
   using T = std::conditional_t<E8, uint8_t, half>;
-  constexpr int D = 768, I = 1536, W = D * 2 * I, rows = 34 * 192;
+  constexpr int D = 768, I = 1536, W = D * 2 * I, rows = (WS ? 37 : 34) * 192;
   auto x = init<T>(rows * D, E8 ? 24.f : 1.5f);
   auto raw = init<half>(W, 1.f / 32);
   T *gate8, *gate32 = nullptr, *reference, *candidate;
@@ -416,11 +419,18 @@ static void checkPersistentUp() {
   CK(cudaMalloc(&candidate, (rows + 16) * I * sizeof(T)));
   if constexpr (E8) {
     upsw90::packUpW8K<<<W / 256, 256, 0, STREAM>>>(raw, gate32, 256.f, D, I);
+  } else if constexpr (WS) {
+    upsw90::permuteUpK<<<W / 256, 256, 0, STREAM>>>(raw, gate8);
   } else {
     upsw90::packUpW16K<<<W / 256, 256, 0, STREAM>>>(raw, gate8, D, I, 2, true, true);
   }
   std::vector<T> a((rows + 16) * I), b(a.size());
-  for (int tiles : {7, 14, 21, 34}) {
+  // Cover every multiple of 16 through the complete 192-row tile.
+  // Include all row tile counts selected through 1,400 tokens.
+  for (int tiles = 7; tiles <= rows / 192; ++tiles) {
+    if constexpr (WS) {
+      if (tiles <= 8 || 4 * ((tiles * 12 + 113) / 114) > 3 * ((tiles * 16 + 113) / 114)) continue;
+    } else if (tiles != 7 && tiles != 14 && tiles != 21 && tiles != 34) continue;
     if constexpr (E8) {
       if (tiles <= 14)
         upsw90::packUpW8K<<<W / 256, 256, 0, STREAM>>>(raw, gate8, 256.f, D, I, 2, tiles == 7, tiles != 7);
@@ -440,7 +450,8 @@ static void checkPersistentUp() {
         else dgemm90::launchTokenUp8(x, gate8, candidate, m, 1.f / 4096, 4.f);
       } else {
         referenceUp<<<dim3(I / 32, m / 16), 128, 0, STREAM>>>(x, raw, reference, m);
-        dgemm90::launchTokenProduct<true>(x, gate8, candidate, m);
+        if constexpr (WS) upsw90::runF16_192x256(x, gate8, candidate, m);
+        else dgemm90::launchTokenProduct<true>(x, gate8, candidate, m);
       }
       CK(cudaStreamSynchronize(STREAM));
       CK(cudaMemcpy(a.data(), reference, bytes, cudaMemcpyDeviceToHost));
@@ -464,7 +475,7 @@ int main(int argc, char** argv) {
   CK(cudaStreamCreate(&STREAM));
   CK(cudaDeviceGetAttribute(&tri90::sms, cudaDevAttrMultiProcessorCount, 0));
   if (tri90::sms != 114) { fprintf(stderr, "requires 114 SMs\n"); return 2; }
-  if (checkUp) { checkPersistentUp<false>(); checkPersistentUp<true>(); return 0; }
+  if (checkUp) { checkPersistentUp<false>(); checkPersistentUp<true>(); checkPersistentUp<false, true>(); return 0; }
   FILE* file = fopen(argv[2], "wb");
   if (!file) return 4;
   const int wave = getenv("CHAIN_WAVE") ? atoi(getenv("CHAIN_WAVE")) : 0;

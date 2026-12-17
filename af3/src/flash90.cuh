@@ -1341,6 +1341,10 @@ constexpr int mixedStages(bool e8, int capacity, int last) {
   return 4;
 }
 
+#ifdef LF_AF3_RING
+#include "flashpair90.cuh"
+#endif
+
 // where it runs: a compute capability 9.0 card in a build that holds the kernels, and a grid big enough to fill the persistent
 // blocks (at 70 tokens flashGrid2R's many small blocks are ahead: 13 against 15 us)
 inline bool use(int n, size_t rows) { static const bool on = hopperKernels(); return on && n >= h90Min() && rows >= 64; }
@@ -1552,6 +1556,18 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
           if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
         };
+#ifdef LF_AF3_RING
+        if (pairStream && rb && sms == 114 && heads == 4 && r == (size_t)n && p.noGate && !GATE_OUT.k8 &&
+            (qt1 == 10 || qt1 == 13) && (n - 1) % BK >= 16 && (n - 1) % BK < 32) {
+          kvMap(p.mk8, BK, 4);
+          p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
+                              dims, strides, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_64B);
+          p.items = qtp * rg4 * heads;
+          if (qt1 == 10) launchPairStream<32, false>(p, sms);
+          else launchPairStream<32, true>(p, sms);
+          continue;
+        }
+#endif
         if ((mixed || long13) && p.noGate && !GATE_OUT.k8) {
           if ((n - 1) % BK < 16) {
             // Reuse the otherwise idle K8 map slot on this half-only path.

@@ -7,6 +7,9 @@
 #include "diffpdl.cuh"
 #include "../../ef2/src/e8sat.cuh"
 #include "upswiglu90.cuh"
+#ifdef LF_AF3_RING
+#include "swigws.cuh"
+#endif
 #include "denoisegemm90.cuh"
 #include "outproj90.cuh"
 
@@ -2084,11 +2087,24 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           const bool singleWaveUp = chain && !fp8TriHopper() && I == 1536 && qkvRows == 7;
           const bool persistentUp = (persistentQkv || singleWaveUp) && !up;
           const bool ct = !up && !noResidual && (ctHalf || persistentUp);
-          const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2, ct, persistentUp);
-          if (persistentUp) dgemm90::launchTokenProduct<true>(at(tn, C), wUp, at(gated, I), (int)grows);
-          else if (ct) upsw90::runCt(at(tn, C), wUp, at(gated, I), (int)grows);
-          else if (up) upsw90::runF16_3(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
-          else    upsw90::runF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
+#ifdef LF_AF3_RING
+          // 12 wide tiles replace 16 narrower ones at each row tile.
+          // Require at least 25% fewer rounds on the 114-SM grid.
+          const int mt = (grows + 191) / 192;
+          if (upsw90::wsEnabled && !fp8TriHopper() && !up && !noResidual && !shardedQ &&
+              !ADA_RAW && NS == 5 && tri90::smCount() == 114 && grows > 1536 &&
+              4 * ((mt * 12 + 113) / 114) <= 3 * ((mt * 16 + 113) / 114)) {
+            const half* wUp = upsw90::packWs(Wh(w1));
+            upsw90::runF16_192x256(at(tn, C), wUp, at(gated, I), (int)grows);
+          } else
+#endif
+          {
+            const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2, ct, persistentUp);
+            if (persistentUp) dgemm90::launchTokenProduct<true>(at(tn, C), wUp, at(gated, I), (int)grows);
+            else if (ct) upsw90::runCt(at(tn, C), wUp, at(gated, I), (int)grows);
+            else if (up) upsw90::runF16_3(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
+            else    upsw90::runF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
+          }
           upSwF16Done = true;
         }
       }

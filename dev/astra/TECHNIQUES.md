@@ -696,3 +696,29 @@ absolute difference on those rows. This catches layout mistakes. Use
 seed spread for the change in probability rounding relative to cuBLAS.
 Use a warm forward to measure how much time survives the overlap with
 the next pair update.
+
+### Separate a precision change from a layout change
+
+For the AF3 192 × 256 SwiGLU projection, use
+`bash dev/probes/diff_chain.sh check-up` on a 114-SM H100. The
+reference reads the original weights with independent mma.sync
+instructions and the same FP16 accumulation and activation as the
+new projection. This catches permutation, row coverage and store
+errors without confusing them with the change from FP32 accumulation.
+The probe checks both gate and value before applying the activation
+and checks the product afterwards. A final finite product alone
+does not establish that the gate was finite.
+
+For full-model timing set AF3_DISABLE_WS=1 to turn off this projection
+or AF3_DISABLE_PAIR_STREAM=1 to turn off the four-row attention path.
+Leave both variables unset when reporting the shipped configuration.
+Use the seed-spread and ligand comparisons against the original
+precision separately. An affected input is essential. For example,
+the 600-token case exercises both changes and the 800-token case
+exercises only attention.
+
+When checking exponent approximations, inspect the final packed bits.
+For OPUS's −15 variant, clamping −inf to −15 makes the integer exponent
+field zero and the polynomial gives exactly one before packing. The
+packed result is +0. Testing either lane with −inf against all half
+inputs at most eight confirmed that no carry crossed the lanes.

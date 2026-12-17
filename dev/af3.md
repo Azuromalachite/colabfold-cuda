@@ -17631,3 +17631,115 @@ Release output hashes matched the parent at 576, 577, 608 and
 positive control detected 30,034 narrow launches of 56,439.
 Neither mode reported clipping with LF_E8_SAT=1. The AF3,
 ESMFold2 and AF2 cold and served gates passed.
+
+### Four-row attention and a 192 × 256 SwiGLU projection on H100 PCIe
+
+AF3 only, 114 SMs. Both changes use the same five samples, 11 trunk
+passes and 200 diffusion steps as the parent. They change arithmetic
+and need the seed-spread and ligand checks. Neither changes the
+261, 522, 783 or 1,305 dispatch. The 261 headline and four-size
+mean therefore carry forward from d6dc8706.
+
+**Trunk.** Adapted the NEON 0c253fd9 four-row, two-query layout and
+the OPUS exponential mix. A block with 640 threads stages four rows
+of K/V for two 64-query tiles at a time. Four consumer warpgroups
+share each bias tile. The producer handles an unpaired query when
+the query count is odd. The 114 blocks rotate through five or seven
+pairs without reordering. Use only for half attention with four
+heads, external gating, one row per token and 17–32 keys remaining
+at 593–608 or 785–800 tokens. Keep FP32 PV. The final implementation
+uses the existing quadratic on six of sixteen packed exponentials
+per full tile and hardware exp2 on the final tile.
+
+First checked the layout alone against the original kernel with
+query bias and varying inputs. At 600 and 800 tokens it matched
+output bytes and gave 1.040× and 0.979×. Changing the exponential mix
+alone on the parent gave 1.022× and 0.995×. Combining both with
+the OPUS −15 quadratic gave 589.7 → 496.0 and 1,331.7 → 1,157.4 µs.
+The useful QK and PV tensor floor at 743 TFLOP/s is 148.8 and
+352.8 µs per direction (512 n³ operations), before padding,
+normalization or memory traffic. In the first warm ABBA the prototype
+saved 95.7 and 165.5 ms per half fold. The packed −15 expression
+mapped masked lanes to zero for all 50,178 half inputs at most 8
+paired with −inf in both orders. It also zeroes small finite values.
+The release candidate uses the existing −22 approximation instead.
+
+**Diffusion.** Adapted NEON's 192 × 256 projection with FP16
+accumulation. Three consumer warpgroups take 64 rows apiece and
+a producer streams four slots. Permuting channels within each
+32-wide group at weight packing lets each lane store eight
+consecutive half values after packed tanh and FMA. Use only for
+five-sample AF3 half projections above 1,536 rows where going from
+16 to 12 column tiles per row tile saves at least 25% of rounds
+on 114 SMs. The other shapes keep their existing dispatch.
+
+In a synthetic rotation of 24 weight sets, the isolated up projection
+at 600 and 1,000 tokens took 42.85 → 34.39 and 72.89 → 53.70 µs.
+The useful tensor floors for 2 × (5 n) × 768 × 3072 operations at
+743 TFLOP/s are 19.05 and 31.75 µs. At 600, the chain including
+the neighboring projections and normalization took 90.35 → 81.32 µs.
+In separate full-model ABBA tests of just this change, median
+16-bit diffusion took 1,117.30 → 1,068.30 and 2,011.00 → 1,923.15 ms.
+Median whole folds saved 54.60 and 88.55 ms respectively.
+
+The check-up path in dev/probes/diff_chain.sh checks 180 padded row
+counts against independent mma.sync with FP16 accumulation and
+unpermuted weights. Every output byte and 16-row guard matched.
+The probe traps on nonfinite gate or value before activation and
+on nonfinite product. This checks the layout at fixed precision.
+
+**Release binary versus d6dc8706.** Warm forward median ms, one
+MSA complex per call, 11 passes, 200 steps and five samples.
+Used two BAAB blocks at 600 and 800 and one ABBA at 1,000 and
+1,400 after the warmup block. Default controls at 600 and 800
+were 3,102.10 → 3,102.60 and 5,419.55 → 5,417.00 ms.
+
+| Tokens | Half parent ms | Half new ms | Trunk saved ms | Diffusion saved ms | Total saved ms |
+|---:|---:|---:|---:|---:|---:|
+| 600 | 3610.90 | 3478.80 | 77.55 | 48.40 | 132.10 |
+| 800 | 6248.80 | 6088.90 | 146.85 | 7.75 | 159.90 |
+| 1000 | 9679.10 | 9601.90 | −0.40 | 83.65 | 77.20 |
+| 1400 | 20377.75 | 20254.80 | 8.80 | 121.80 | 122.95 |
+
+Each stage is a separate median. AF3, ESMFold2 and AF2 cold and
+served gates passed. At 600, 800 and 1,000 tokens the instruction
+audit resolved all 53,731, 54,333 and 54,426 half launches with
+zero narrow instructions. Positive default controls had 30,034,
+30,122 and 30,254 narrow launches. Neither mode reported clipping.
+
+Ligand check with ATP and three 190-residue or four 192-residue
+5CAJ crops. Each arm ran seeds 0–7 with five samples apiece.
+Mean ligand bond RMS error over 40 structures in Å, 33 bonds per
+structure. The 16-bit means increased slightly. The 16-bit maximum
+rose from 0.05130 to 0.06178 at 601 and 0.05360 to 0.05507 at 799.
+
+| Tokens | Default parent | Default new | Half parent | Half new |
+|---:|---:|---:|---:|---:|
+| 601 | 0.047332 | 0.047332 | 0.044958 | 0.045545 |
+| 799 | 0.045838 | 0.045838 | 0.044653 | 0.045045 |
+
+Separate sweep against 28175e1. One warmup and two timed calls per
+mode and length using the same prepared inputs and cached baseline
+as the preceding seven-size table. Geometric means were 1.78334×
+default and 1.56187× half. Every default output hash matched the
+earlier 134427d9 sweep. Half hashes changed only at 600, 800, 1,000
+and 1,400. The small default movement is within timing variation.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 600.70 | 694.75 | 1.56950 | 1.35703 |
+| 400 | 2683.3 | 1517.85 | 1774.65 | 1.76783 | 1.51202 |
+| 600 | 5493.6 | 3098.70 | 3466.20 | 1.77287 | 1.58491 |
+| 800 | 9790.2 | 5402.95 | 6090.40 | 1.81201 | 1.60748 |
+| 1000 | 15623.0 | 8447.45 | 9595.80 | 1.84943 | 1.62811 |
+| 1200 | 23465.0 | 12832.35 | 14643.00 | 1.82858 | 1.60247 |
+| 1400 | 33648.5 | 17681.45 | 20240.40 | 1.90304 | 1.66244 |
+
+Seed spread against the cached main reference with LF_E8_SAT=1,
+anchor 42 and seeds 1–12, five samples each. Both modes passed all
+three distribution checks where applicable, with no clipping. Mean
+pLDDT changes in default / half were −0.03 / +0.02 at 261,
+−0.02 / −0.02 at 522, −0.43 / +0.18 at 600 and −0.21 / +0.34 at
+800. The default 600 result was already present with the earlier
+attention prototype, and its output hashes are unchanged from the
+parent sweep. The baseline for speedups remains 28175e1.
