@@ -4,8 +4,8 @@ import unittest
 from dev.astra.spans import diffusion_gaps, diffusion_spans, spans
 
 
-def trace():
-    for graph in range(18):
+def trace(graphs=18):
+    for graph in range(graphs):
         # Descending launch IDs and out-of-order callback buffers.
         for block in reversed(range(52)):
             t = (graph * 52 + block) * 100
@@ -44,6 +44,21 @@ class SpanTest(unittest.TestCase):
                     for line in trace())
             self.assertEqual(spans(peer), spans(trace()))
 
+    def test_first_pass_capture(self):
+        def marked():
+            for line in trace(20):
+                # Launch 89 is the first replay of the timed call.
+                if line.split()[3] == "89":
+                    line = line.replace("tin90K", "unused")
+                yield line
+
+        self.assertEqual(spans(marked(), replays_per_call=10), spans(trace()))
+        with self.assertRaisesRegex(ValueError, "warmup"):
+            spans(trace(20))
+        for count in (10, 19, 21):
+            with self.assertRaisesRegex(ValueError, "warmup"):
+                spans(trace(count), replays_per_call=10)
+
     def test_incomplete(self):
         with self.assertRaisesRegex(ValueError, "warmup"):
             spans([])
@@ -81,6 +96,21 @@ class DiffusionSpanTest(unittest.TestCase):
         rows = diffusion_spans(reversed(list(diffusion_trace())), steps=2)
         self.assertEqual(len(rows), 46)
         self.assertTrue(all(row == [70] + [10] * 7 + [15] * 7 for row in rows))
+
+    def test_first_pass_capture(self):
+        def marked():
+            for line in trace(20):
+                # Launch 89 is the first replay of the timed call.
+                if line.split()[3] == "89":
+                    line = line.replace("tin90K", "unused")
+                yield line
+
+        self.assertEqual(spans(marked(), replays_per_call=10), spans(trace()))
+        with self.assertRaisesRegex(ValueError, "warmup"):
+            spans(trace(20))
+        for count in (10, 19, 21):
+            with self.assertRaisesRegex(ValueError, "warmup"):
+                spans(trace(count), replays_per_call=10)
 
     def test_incomplete(self):
         with self.assertRaisesRegex(ValueError, "warmup"):

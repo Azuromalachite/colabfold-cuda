@@ -253,7 +253,10 @@ python3 dev/astra/spans.py "$work/trace"
 
 [spans.py](spans.py) handles fused and sliced AF3 Hopper grids. It reads
 the last nine graph replays, skips four MSA blocks per pass and averages
-47 intervals across 48 pairformer blocks per replay. All times are in µs.
+47 intervals across 48 pairformer blocks per replay.
+For builds that capture on the first pass, pass `--replays-per-call 10`
+to validate ten replays per fold. Both modes measure the same final
+nine replays. All times are in µs.
 The gap runs from transition completion to the next triangle input start
 and can be negative. The remaining columns end at the fused triangle
 output, row attention, grid bridge, column attention and transition

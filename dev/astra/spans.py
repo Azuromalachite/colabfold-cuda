@@ -6,7 +6,7 @@ from pathlib import Path
 from statistics import mean, median
 
 
-def spans(trace):
+def spans(trace, *, replays_per_call=9):
     # A graph replay shares one launch correlation ID. Callbacks can drain
     # buffers out of order, so use GPU time for both graph and kernel order.
     launches = defaultdict(list)
@@ -28,10 +28,13 @@ def spans(trace):
                 break
     graphs = sorted(sorted(group) for group in launches.values()
                     if sum(k == "goutTrans90K" for _, _, k in group) > 1)
-    # Two calls (one warmup), 11 passes each. Only the final nine passes
-    # per call are replayed. Each contains 4 MSA and 48 pairformer blocks.
-    if len(graphs) < 18 or len(graphs) % 9:
-        raise ValueError(f"expected warmup and timed call with 9 replays each, got {len(graphs)} replays")
+    # Capture on pass one or two of eleven. Compare the same final nine
+    # passes in either case, after validating all call boundaries.
+    if replays_per_call not in (9, 10):
+        raise ValueError("expected 9 or 10 replays per call")
+    if len(graphs) < 2 * replays_per_call or len(graphs) % replays_per_call:
+        raise ValueError(f"expected warmup and timed call with {replays_per_call} replays each, "
+                         f"got {len(graphs)} replays")
     rows = []
     for group in graphs[-9:]:
         ends = [i for i, (_, _, k) in enumerate(group) if k == "goutTrans90K"]
@@ -145,6 +148,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--gaps", action="store_true", help="split diffusion kernel gaps by step boundary")
     mode.add_argument("--diffusion", action="store_true", help="measure 24-block token transformer steps")
+    mode.add_argument("--replays-per-call", type=int, choices=(9, 10), default=9,
+                      help="trunk replays per fold (10 for first-pass capture), always measure the last nine")
     args = parser.parse_args()
     if args.gaps:
         print("trace window intervals elapsed_ms covered_ms gap_ms gaps median_gap_ns")
@@ -165,7 +170,7 @@ def main():
                               f"{(elapsed-gap)/1e6:.3f}", f"{gap/1e6:.3f}",
                               len(gaps), median(gaps) if gaps else 0)
                     continue
-                rows = diffusion_spans(trace) if args.diffusion else spans(trace)
+                rows = diffusion_spans(trace) if args.diffusion else spans(trace, replays_per_call=args.replays_per_call)
         except (OSError, ValueError) as err:
             parser.error(f"{path}: {err}")
         print(path, len(rows), *(f"{mean(col)/1000:.1f}" for col in zip(*rows)))
