@@ -51,6 +51,37 @@ def check(peaks, offset, bias, tails):
           f"at peak={worst[1]:g}, tail={worst[2]:g}, max weight={cap.max():g}")
 
 
+def shifted_range(peaks, length=1400, first=64):
+    """Enumerate finite half anchors for one unchanged shifted threshold.
+
+    The first tile can repeat its maximum. Later tiles can repeat the
+    threshold without triggering a refresh. A sibling lane can force
+    recentering on any tile, so maximize over both encodings separately.
+    This checks the ideal denominator only. A changed threshold, MMA
+    rounding and the value-weighted numerator need separate checks.
+    """
+    if not 0 < first <= length:
+        raise ValueError("Invalid first tile")
+    threshold = half(peaks + 7.)
+    bias = half((772 - 32 * threshold) * 2.**-24)
+    direct = np.abs(threshold) <= 1024
+    centered = np.full_like(peaks, 772 * 2.**-24)
+
+    def maximum(score):
+        bits, weight = encode(np.where(direct, score, 0.), np.where(direct, bias, centered))
+        alt_bits, alt = encode(half(score - threshold), centered)
+        invalid = (bits >= 0x7c00) | (weight <= 0)
+        if np.any(direct & invalid) or np.any((alt_bits >= 0x7c00) | (alt <= 0)):
+            raise ValueError("Invalid guarded SHL5 weight")
+        return np.where(direct, np.maximum(weight, alt), alt)
+
+    total = (first * maximum(peaks) + (length - first) * maximum(threshold)) / 16
+    i = total.argmax()
+    print(f"guarded SHL5 anchors={len(peaks)} length={length} first={first} "
+          f"peak={peaks[i]:g} threshold={threshold[i]:g} ideal_sum={total[i]:g}")
+    return float(total[i])
+
+
 def raw_range(peaks, offset, *, clamp=False):
     """Check SHL4 with a raw peak and recentering outside [-1024, 1024]."""
     threshold = half(peaks + offset)
@@ -75,6 +106,9 @@ def raw_range(peaks, offset, *, clamp=False):
 if __name__ == "__main__":
     values = np.arange(65536, dtype=np.uint16).view(np.float16).astype(np.float64)
     finite = values[np.isfinite(values)]
+    # WARP's 64-key witness and the unsafe 32-key counterexample.
+    if shifted_range(finite) != 64152 or shifted_range(finite, first=32) != 65676:
+        raise ValueError("Unexpected fixed-threshold denominator")
     for offset, bias in ((8.5, 0x1df), (7., 0x224)):
         check(finite, offset, bias, False)
         check(finite[(finite >= -500) & (finite <= 1000)], offset, bias, True)
