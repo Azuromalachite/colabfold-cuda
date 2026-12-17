@@ -82,3 +82,20 @@ The launch grid is capped at 114 SMs. On H100 PCIe with CUDA 12.8 the
 two arms used 108 and 109 registers respectively with no spills.
 This probe measures the guard change within a half-accumulation
 kernel. Use the full model for precision and end-to-end decisions.
+
+### Positive maximum chains
+
+Pass `--chains 2` or `--chains 3` to the build command to compare
+the original guard with WARP's positive maximum variant. The first
+splits 32 packed words into groups of 16 and 16. The second uses
+12, 10 and 10. The compiler can combine two absolute values and
+the previous nonnegative maximum in one instruction. Both variants
+propagate NaNs. Each invocation checks all 65,536 half patterns in
+each of 64 positions against maximum finite neighbors before running
+the projection.
+
+On CUDA 12.8 the two rows compiled to six `HMNMX2.NAN` and 28
+`VHMNMX.NAN` instructions for either grouping. The two-chain version
+used 109 registers, the three-chain version 105. The default XOR
+tree used 62 `HMNMX2.NAN.XORSIGN` instructions and 109 registers.
+All three versions should be timed on the target GPU.

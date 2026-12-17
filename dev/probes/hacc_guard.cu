@@ -3,6 +3,7 @@
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
@@ -16,6 +17,56 @@ __device__ __forceinline__ uint32_t mag(uint32_t x, uint32_t y) {
   asm("max.NaN.xorsign.abs.f16x2 %0,%1,%2;" : "=r"(z) : "r"(x), "r"(y));
   return z;
 }
+__device__ __forceinline__ half2 absolute(uint32_t x) {
+  half2 h;
+  memcpy(&h, &x, sizeof(x));
+  return __habs2(h);
+}
+
+template <int Start, int Count>
+__device__ __forceinline__ half2 part(const uint32_t (&x)[32]) {
+  half2 r = __hmax2_nan(absolute(x[Start]), absolute(x[Start + 1]));
+#pragma unroll
+  for (int i = Start + 2; i < Start + Count; i += 2)
+    r = __hmax2_nan(__hmax2_nan(absolute(x[i]), absolute(x[i + 1])), r);
+  return r;
+}
+
+__device__ __forceinline__ uint32_t reduceRow(const uint32_t (&x)[32]) {
+#if CHAINS == 0
+  uint32_t m[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    m[i] = mag(mag(x[4*i], x[4*i+1]), mag(x[4*i+2], x[4*i+3]));
+  return mag(mag(mag(m[0], m[1]), mag(m[2], m[3])), mag(mag(m[4], m[5]), mag(m[6], m[7])));
+#else
+  // Positive intermediates let ptxas fold two absolute values into VHMNMX.
+  half2 result;
+  if constexpr (CHAINS == 2)
+    result = __hmax2_nan(part<0, 16>(x), part<16, 16>(x));
+  else
+    result = __hmax2_nan(__hmax2_nan(part<0, 12>(x), part<12, 10>(x)), part<22, 10>(x));
+  uint32_t bits;
+  memcpy(&bits, &result, sizeof(bits));
+  return bits;
+#endif
+}
+
+// Sweep one half at a time in each lane and position. The other
+// values are positive and negative maximum finite halves.
+__global__ void sweep(unsigned* errors) {
+  unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
+  unsigned bits = i & 0xffff, slot = (i >> 16) & 31, lane = i >> 21;
+  uint32_t x[32];
+#pragma unroll
+  for (int j = 0; j < 32; ++j)
+    x[j] = j != slot ? 0xfbff7bffu : lane ? (bits << 16) | 0x7bffu : 0xfbff0000u | bits;
+  uint32_t y = reduceRow(x);
+  uint32_t actual = ((y & 0x7c007c00u) + 0x04000400u) & 0x80008000u;
+  uint32_t expected = (bits & 0x7c00u) == 0x7c00u ? (0x8000u << (16 * lane)) : 0;
+  if (actual != expected) atomicAdd(errors, 1);
+}
+
 #define LF_FL90 1
 namespace fl90 {
 __device__ unsigned LF_FL_PVOVF;
@@ -69,6 +120,17 @@ int main(int argc, char** argv) {
   if (rows < 192 || rows > 8192 || *end) {
     fprintf(stderr, "usage: %s ROWS (192..8192)\n", argv[0]);
     return 2;
+  }
+  unsigned* errors;
+  CK(cudaMalloc(&errors, sizeof(unsigned)));
+  CK(cudaMemset(errors, 0, sizeof(unsigned)));
+  sweep<<<32768, 128>>>(errors);
+  unsigned count;
+  CK(cudaMemcpy(&count, errors, sizeof(count), cudaMemcpyDeviceToHost));
+  CK(cudaFree(errors));
+  if (count) {
+    fprintf(stderr, "%u predicate failures\n", count);
+    return 1;
   }
   const int M = static_cast<int>(rows);
   half *x, *w, *o;

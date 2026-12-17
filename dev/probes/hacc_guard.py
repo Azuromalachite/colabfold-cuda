@@ -19,14 +19,11 @@ def header():
     kernel = "".join(lines[2827:3093])
     edits = {
         "bool HACC = false>": "bool HACC = false, bool Tree = false>",
-        "uint32_t bad = 0u;": "uint32_t bad = 0u; [[maybe_unused]] uint32_t m[8];",
-        "bad |= dgExpCarry2(w0)": """if constexpr (Tree) m[gg] = mag(mag(w0, w1), mag(w2, w3));
-                else bad |= dgExpCarry2(w0)""",
-        "if (row < p.liveM) dgMarkOvf(bad);": """if constexpr (Tree) {
-                uint32_t lo = mag(mag(m[0], m[1]), mag(m[2], m[3]));
-                uint32_t hi = mag(mag(m[4], m[5]), mag(m[6], m[7]));
-                bad = dgExpCarry2(mag(lo, hi));
-              }
+        "uint32_t bad = 0u;": "uint32_t bad = 0u; [[maybe_unused]] uint32_t m[32];",
+        "bad |= dgExpCarry2(w0)": """if constexpr (Tree) {
+                  m[4*gg] = w0; m[4*gg+1] = w1; m[4*gg+2] = w2; m[4*gg+3] = w3;
+                } else bad |= dgExpCarry2(w0)""",
+        "if (row < p.liveM) dgMarkOvf(bad);": """if constexpr (Tree) bad = dgExpCarry2(reduceRow(m));
               if (row < p.liveM) dgMarkOvf(bad);""",
     }
     for old, new in edits.items():
@@ -39,11 +36,13 @@ def header():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--chains", type=int, choices=[0, 2, 3], default=0,
+                        help="positive maximum chains, or 0 for the XOR-sign tree")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / "kernel.cuh").write_text(header())
         subprocess.run(["nvcc", "-arch=sm_90a", "-std=c++17", "--default-stream", "per-thread",
-                        "--use_fast_math", "-O2", "-Xptxas=-v", "-I", tmp,
+                        "--use_fast_math", "-O2", "-Xptxas=-v", "-I", tmp, f"-DCHAINS={args.chains}",
                         str(Path(__file__).with_suffix(".cu")), "-o", str(args.output), "-lcuda"], check=True)
 
 
