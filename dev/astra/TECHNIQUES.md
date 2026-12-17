@@ -504,7 +504,11 @@ The runner removes its temporary outputs on exit.
 
 ### Check gains across 200–1,400 tokens
 
-A change can win at a longer length even if 261 is flat. Keep
+Choose experiments by their expected effect on the equal-weight
+geometric mean at 200, 400, 600, 800, 1,000, 1,200 and 1,400 tokens.
+Estimate a stage's share of each warm call before averaging across
+lengths. Summing milliseconds overweights the longest inputs.
+A change can win in this range even if 261 is flat. Keep
 the title metrics above. Report the individual gains and a
 separate seven-length geometric mean in the body. For small
 changes, compare against the parent in alternating order at
@@ -535,7 +539,9 @@ to check for narrow instructions.
 
 ### Test 2,048 and 4,096 tokens separately
 
-A gain confined to either long case counts. Keep both out of the
+Use these as secondary checks for ideas that scale with length.
+Record any long-only wins, then return to the original range.
+Keep both out of the
 headline and the seven-size mean. These cases use eight and sixteen
 copies of 256 aligned positions from the same MSA. Length and chain
 count vary together. Run each server separately to leave room for

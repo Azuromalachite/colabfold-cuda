@@ -1,6 +1,7 @@
 // H100 AF3 diffusion projection probe, microseconds per call.
 // nvcc -arch=sm_90a -O2 --use_fast_math -std=c++17 dev/probes/dgemm90.cu -lcuda -lcublas -o /tmp/dg
 // Add -DPROBE_WAVE152 for the half output and down projections at 1280..1344 padded rows.
+// Add -DPROBE_SHORT for 200-token QKVG or output (1008 3072 768 or 1008 768 768).
 // Add -DPROBE_QKV to compare persistent QKVG against cuBLAS at 1312, 2624, 3920 and 6528 rows.
 // for shape in '768 768' '768 1536' '3072 768'; do /tmp/dg 1312 $shape; done
 // M = round_up(5 * tokens, 16). Labels give warpgroups x rows and pipeline stages.
@@ -37,7 +38,7 @@ static cudaStream_t STREAM;
 static bool hopperKernels() { return true; }
 static bool fp8TriHopper() { return false; }
 #define lfExit exit
-#if defined(PROBE_QKV) || defined(PROBE_WAVE152)
+#if defined(PROBE_QKV) || defined(PROBE_WAVE152) || defined(PROBE_SHORT)
 #define LF_TLS
 #include <cuda_fp8.h>
 #include <map>
@@ -92,6 +93,23 @@ int main(int argc, char** argv) {
     else launchWave<152, 1536>(x, w, y, rows);
   };
   std::vector<Arm> arms = {{"cublas", ref}, ARM(1, 152, 8), {"fixed152", fixed}};
+#elif defined(PROBE_SHORT)
+  int sms = 0;
+  CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+  if (K != 768 || sms != 114 || M <= (N == 3072 ? 864 : 896) || M > 1008) return 2;
+  auto dispatch = [](const half* x, const half* w, half* y, int rows, int cols, int) {
+    if (cols == 3072) runF16Qkv(x, w, y, rows);
+    else runF16Out(x, w, y, rows);
+  };
+  std::vector<Arm> arms = {{"cublas", ref}};
+  if (N == 3072) {
+    arms.push_back(ARM(2, 256, 4));
+    arms.push_back(ARM(3, 144, 5));
+  } else {
+    arms.push_back(ARM(1, 128, 6));
+    arms.push_back(ARM(1, 112, 8));
+  }
+  arms.push_back({"short", dispatch});
 #elif defined(PROBE_QKV)
   int sms = 0;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));

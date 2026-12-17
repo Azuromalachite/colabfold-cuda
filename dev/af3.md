@@ -17376,3 +17376,93 @@ with zero narrow instructions on the half path. The default
 positive controls used narrow instructions. No saturation reports.
 The three release gates passed. No change to device text or short
 dispatch. Headline results carried forward.
+
+### AF3 persistent attention scheduling on 114 SMs, 200–1,400 priority
+
+Tested eleven schedules against 28fb5c7f with varying Q and bias,
+40 alternating batches of two launches and three byte checks per
+arm. Only 1,000 and 1,400 in the seven-size grid use this even
+paired-query stream. The 1,200 path has an odd tile count.
+
+1. Split the last 2–8 waves into independent blocks with 1, 2 or
+   4 items each. The best 1,400 half result gained 0.9%.
+2. Global timer stamps over 12 launches showed the last block
+   finishing 17 and 45 us after the mean in half, 10 and 15 us in
+   default mode at 1,000 and 1,400 respectively. Moved the split
+   calculation to the host. One wave plus the remainder saved
+   0.8% and 1.0% in half. Default ratios were 1.002 and 0.999.
+3. Sending only the remainder to independent blocks gained 0.5%
+   at 1,400 in half. Reversing assignment for the last partial
+   wave with or without a full wave gained at most 0.4% there.
+
+All returned identical bytes. At 1,400 the second schedule still
+took 5,819 us in half against the 2,532 us L2 floor (2.30x).
+The finishing skew accounts for little of the gap. Keep the
+existing dispatch. These are isolated kernel timings.
+
+One warmup and one profiled call per mode at each 200-token
+increment from 200 to 1,400, with 11 passes and 200 steps × 5
+samples. Diffusion took 60% at 200, 44% at 400 and 15% at 1,400
+in both modes. Its equal-weight mean share was 30.0% default
+and 30.2% half. Extrapolating the last nine graph replays to
+528 pairformer blocks gives row plus column attention shares
+of 24.4% and 22.2%. Applying the one-wave half ratios only at
+1,000 and 1,400 predicts about 0.08% across seven sizes. No
+full-call speedup was measured for this schedule.
+
+### H100 PCIe, AF3 diffusion at 200 tokens
+
+Five samples pad to 1,008 rows. The QKVG projection in both
+modes used 24 × 4 blocks of 128 channels × 256 rows. A 16 × 7
+grid of 192 × 144 tiles fills 112 of 114 SMs with no padded tile
+rows. Use three consumer warpgroups, fix K at 768 and write a
+single 144-row TMA box per warpgroup. Keep FP32 accumulation.
+The half output projection uses 12 × 9 tiles of 64 × 112 in place
+of 12 × 8 tiles of 64 × 128. Other padded sizes keep the current
+dispatch outside 880–1,008 for QKVG and 912–1,008 for output.
+
+Build dev/probes/dgemm90.cu with -DPROBE_SHORT and run with
+1008 3072 768 and 1008 768 768. Rotate through 24 buffers. All
+nine QKVG and seven output row counts in steps of 16 matched
+cuBLAS bytes. Timings in microseconds on the 1,008-row grid.
+
+| Projection | Previous | Grid only | Fixed K and one store | Tensor floor | Stream floor |
+|---|---:|---:|---:|---:|---:|
+| QKVG | 15.37 | 14.12 | 13.99 | 6.40 | 6.33 |
+| Half output | 5.62 | 5.33 | 4.93 | 1.60 | 2.18 |
+
+At 1,008 rows the 168- and 192-row alternatives for QKVG
+cost 15.22 and 16.27 us against 14.18 for 144 in the first
+round. Four and five stages both beat three with fixed K.
+Changing the wait depth from two to one or three did not
+consistently improve the five-stage projection. For output,
+eight stages took 4.93 us against 5.20 for six and 5.08 for
+ten. Waiting for one outstanding group gave 4.96 us at eight
+stages. Keep the existing wait depth for both.
+
+Full warm AF3 at 200 tokens, 11 passes, 200 steps and five
+samples. Parent 28fb5c7f vs candidate. Repeated both orders after
+the peer builds finished because CPU contention during compilation
+inflated one of the first totals. Five measured blocks per order
+after a warmup block, median ms per call.
+
+| Order | Default | Half |
+|---|---:|---:|
+| ABBA | 589.50 → 584.65 | 688.95 → 681.30 |
+| BAAB | 603.55 → 601.00 | 698.80 → 691.90 |
+
+Faster in all ten paired blocks per mode. All 19 output files
+matched on every call at 176, 183, 192, 200, 201, 261 and 522.
+At 261 and 522 the totals moved less than 0.3% either way.
+The 200-token audit confirmed 4,800 new QKVG launches in each
+mode and 4,800 new output launches only in half. All 54,323
+half launches resolved with zero narrow instructions. The
+default positive control found 29,946 narrow launches. No
+saturation reports. AF3, ESMFold2 and AF2 gates passed.
+
+Seven-size hashes matched the previous sweep in both modes.
+Rechecking the CPU-contended 200-token result changed the sweep
+from 1.7480× and 1.5295× to 1.7618× and 1.5352× vs 28175e1.
+The paired results above isolate the small 200-token gain.
+Carry forward the unaffected headline. See the separate
+[same-card peer tests](astra/af3-comparison.md).

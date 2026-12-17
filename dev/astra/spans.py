@@ -12,13 +12,18 @@ def spans(trace):
     launches = defaultdict(list)
     markers = ("goutTrans90K", "tin90K", "toutgTin90K", "toutGin90K", "flash90K",
                "goutgGin90K", "gin90K", "goutg90K")
+    # Peer branches use separate symbols for the streamed grids and
+    # three-warpgroup transitions. They delimit the same intervals.
+    aliases = {"streamRows8_4x2K": "flash90K", "streamRows16_4x2K": "flash90K",
+               "goutTrans3K": "goutTrans90K", "goutTrans3F16K": "goutTrans90K"}
+    markers += tuple(aliases)
     for line in trace:
         start, end, _, launch, _, _, kernel = line.split()
         if launch == "0":
             continue
         for marker in markers:
             if marker in kernel:
-                launches[launch].append((int(start), int(end), marker))
+                launches[launch].append((int(start), int(end), aliases.get(marker, marker)))
                 break
     graphs = sorted(sorted(group) for group in launches.values()
                     if sum(k == "goutTrans90K" for _, _, k in group) > 1)
@@ -37,12 +42,15 @@ def spans(trace):
         # Each flash interval starts at the end of its own projection.
         fused = [("toutGin90K", 2), ("flash90K", 3), ("goutgGin90K", 4),
                  ("flash90K", 5), ("goutTrans90K", 6)]
+        separate_input = [("gin90K", 2), *fused[1:]]
         sliced = ([("gin90K", 2), ("flash90K", 3), ("goutg90K", 4)] * slices +
                   [("gin90K", 4), ("flash90K", 5), ("goutTrans90K", 6)] * slices)
         for lo, hi in zip(ends[4:-1], ends[5:]):
             block = group[lo+1:hi+1]
             names = [k for _, _, k in block]
-            layout = fused if slices == 1 and "toutGin90K" in names else sliced
+            layout = sliced
+            if slices == 1 and "goutgGin90K" in names:
+                layout = fused if "toutGin90K" in names else separate_input
             if (names[:2] not in (["tin90K", "tin90K"], ["tin90K", "toutgTin90K"]) or
                     names[2:] != [name for name, _ in layout]):
                 raise ValueError(f"unexpected AF3 block markers {names}")

@@ -24,6 +24,23 @@ class SpanTest(unittest.TestCase):
         self.assertEqual(rows[0], [100, -5, 30, 10, 10, 10, 45])
         self.assertTrue(all(sum(row[1:]) == row[0] for row in rows))
 
+    def test_separate_input_fused_bridge(self):
+        # The 200-token path launches gin separately for row attention.
+        def short_trace():
+            for line in trace():
+                yield line.replace("toutGin90K", "gin90K").replace("toutgTin90K", "tin90K")
+
+        self.assertEqual(spans(short_trace()), spans(trace()))
+        with self.assertRaisesRegex(ValueError, "block markers"):
+            spans(line for line in short_trace() if "gin90K" not in line)
+
+    def test_peer_stream(self):
+        for flash, transition in (("streamRows8_4x2K", "goutTrans3K"),
+                                  ("streamRows16_4x2K", "goutTrans3F16K")):
+            peer = (line.replace("flash90K", flash).replace("goutTrans90K", transition)
+                    for line in trace())
+            self.assertEqual(spans(peer), spans(trace()))
+
     def test_incomplete(self):
         with self.assertRaisesRegex(ValueError, "warmup"):
             spans([])
