@@ -284,6 +284,18 @@ The median uses positive gaps only. Copies and other GPU activity
 can occupy these gaps. For resident profiling, end the server with
 a job containing `quit` so CUPTI can flush its last buffer.
 
+Check the token attention count before interpreting a peer trace.
+At 200 tokens on NEON `5fb4edd1`, CUPTI reported 4,800 calls on the
+first fold and 4,894 on the second in both precision modes. Each
+four-step loop body still contained 776 records. The second fold
+showed 98 token attention labels and 21 atom attention labels per
+body, against 96 and 24 on the first. The cause is unresolved.
+For this build, setting `AF3_LOOP_UNROLL=1` during capture gave
+4,800 labels per fold and all 4,600 within-step intervals passed
+the seven-kernel check. Use that setting only for diagnosis. On the
+8-bit run the profiler and loop change together raised diffusion
+time from 299.4 to 380.8 ms.
+
 On 319f08c6 at 200 tokens with 8-bit `--approx`, changing only
 `AF3_ST_EAGER` from 0 to 1 increased time between the first and
 last token attention completions by 11.23 ms. Within steps, coverage
