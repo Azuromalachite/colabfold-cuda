@@ -17840,3 +17840,41 @@ output hashes matched df1b88d0, as did default at 200 and 400.
 | 1000 | 15623.0 | 8191.25 | 9583.95 | 1.90728 | 1.63012 |
 | 1200 | 23465.0 | 12513.90 | 14608.45 | 1.87511 | 1.60626 |
 | 1400 | 33648.5 | 17478.10 | 20231.10 | 1.92518 | 1.66321 |
+
+### Fold the two affine normalizations between attention directions
+
+Use NEON 0c253fd9's zero-sum construction on the 114-SM H100 at
+200–272 tokens in AF3. Keep the existing FP32 accumulation and
+gather prefetch. For a normalized row z, sum(z) = 0. Shift z by
+1/4 and add a constant to each column of diag(gamma) W so its
+column sum is 4 beta W. The dot product now includes the original
+offset. This applies to the row gate, column Q/K/V and bias. Only
+weight transforms are cached. Both normalizations still run on
+each new residual. Half rounding changes results. The switch
+AF3_DISABLE_FOLD_BRIDGE=1 disables the transform.
+
+Three measured ABBA blocks after a warmup block, 11 passes and
+200 steps × 5 samples. Trunk and total are independent medians.
+
+| Tokens | Mode | Parent trunk ms | New trunk ms | Parent total ms | New total ms |
+|---:|---|---:|---:|---:|---:|
+| 200 | Default | 225.55 | 222.95 | 603.75 | 600.15 |
+| 200 | Half | 259.55 | 257.20 | 691.60 | 688.30 |
+| 261 | Default | 352.00 | 349.15 | 774.10 | 772.40 |
+| 261 | Half | 401.15 | 397.25 | 899.60 | 895.85 |
+
+Against 28175e1 at 261 this is 1.77538× and 1.53073×. Replacing
+just 261 in the four-size geometric mean gives 1.84307× and
+1.55228×. The separate seven-size sweep only changes at 200.
+That rerun gave 586.35 / 677.35 ms and geometric means of
+1.82452× / 1.56963× with the unchanged 400–1,400 rows above.
+The device was faster in this rerun. Use the paired table to
+estimate what the change itself saved.
+
+AF3, ESMFold2 and AF2 passed cold and served gates. Seed spread
+with LF_E8_SAT=1, anchor 42 and 12 seeds times five samples
+passed in both modes. Mean pLDDT changes in default / half were
+−0.11 / +0.01 at 200, −0.03 / +0.02 at 261 and −0.02 / −0.02 at
+522. No clipping reported. At 200 and 261, half audits resolved
+54,435 and 53,823 launches with zero narrow instructions. Default
+controls found narrow instructions in 29,946 and 39,169 launches.

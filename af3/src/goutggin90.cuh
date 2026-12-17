@@ -54,7 +54,7 @@ TR90_DEVI void chainRS128(float (&acc)[64], const uint32_t (&af)[8][4], uint64_t
 }
 #endif
 
-template <bool K8, bool Q8, typename PT = ParamsGG, bool RETAIN = false, bool PREFETCH = false>
+template <bool K8, bool Q8, typename PT = ParamsGG, bool RETAIN = false, bool PREFETCH = false, bool FOLD = false>
 __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   using namespace tr90;
@@ -83,7 +83,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     tma3(su(sWb), &p.mwb, wBar, 0, 0);
     tma3(su(sWb) + 1024, &p.mwb, wBar, 64, 0);
     tma3(su(sWout), &p.mw, wBar, 0, 0);         tma3(su(sWout) + 16384, &p.mw, wBar, 64, 0);
-    tma3(su(sWg),   &p.mwg, wBar, 0, 384);      tma3(su(sWg) + 16384,   &p.mwg, wBar, 64, 384);
+    tma3(su(sWg),   &p.mwg, wBar, 0, FOLD ? 0 : 384);      tma3(su(sWg) + 16384,   &p.mwg, wBar, 64, FOLD ? 0 : 384);
 #pragma unroll
     for (int b = 0; b < 3; ++b) {
       tma3(su(sWqkv) + b * 32768,         &p.mwqkv, wBar,  0, 128 * b);
@@ -198,10 +198,15 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       const float i0 = rsqrtf(v0 * (1.f / 128.f) + 1e-5f), i1 = rsqrtf(v1 * (1.f / 128.f) + 1e-5f);
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const float2 gm = __ldg(reinterpret_cast<const float2*>(p.gmG + 8 * nb + 2 * q));
-        const float2 bt = __ldg(reinterpret_cast<const float2*>(p.btG + 8 * nb + 2 * q));
-        af[nb >> 1][(nb & 1) * 2]     = packH(fmaf((bflo(x0[nb]) - m0) * i0, gm.x, bt.x), fmaf((bfhi(x0[nb]) - m0) * i0, gm.y, bt.y));
-        af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf((bflo(x1[nb]) - m1) * i1, gm.x, bt.x), fmaf((bfhi(x1[nb]) - m1) * i1, gm.y, bt.y));
+        if constexpr (FOLD) {
+          af[nb >> 1][(nb & 1) * 2]     = packH(fmaf(bflo(x0[nb]), i0, fmaf(-m0, i0, 0.25f)), fmaf(bfhi(x0[nb]), i0, fmaf(-m0, i0, 0.25f)));
+          af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf(bflo(x1[nb]), i1, fmaf(-m1, i1, 0.25f)), fmaf(bfhi(x1[nb]), i1, fmaf(-m1, i1, 0.25f)));
+        } else {
+          const float2 gm = __ldg(reinterpret_cast<const float2*>(p.gmG + 8 * nb + 2 * q));
+          const float2 bt = __ldg(reinterpret_cast<const float2*>(p.btG + 8 * nb + 2 * q));
+          af[nb >> 1][(nb & 1) * 2]     = packH(fmaf((bflo(x0[nb]) - m0) * i0, gm.x, bt.x), fmaf((bfhi(x0[nb]) - m0) * i0, gm.y, bt.y));
+          af[nb >> 1][(nb & 1) * 2 + 1] = packH(fmaf((bflo(x1[nb]) - m1) * i1, gm.x, bt.x), fmaf((bfhi(x1[nb]) - m1) * i1, gm.y, bt.y));
+        }
       }
     }
     float accA[64];
@@ -318,13 +323,20 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       const float i0 = __shfl_sync(~0u, savedR, g), i1 = __shfl_sync(~0u, savedR, g + 16);
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
-        const int c = 8 * nb + 2 * q;
-        const float2 gm = __ldg(reinterpret_cast<const float2*>(p.gmQ + c));
-        const float2 bt = __ldg(reinterpret_cast<const float2*>(p.btQ + c));
-        const uint32_t h0 = packH(fmaf((bflo(p0[nb]) - m0) * i0, gm.x, bt.x), fmaf((bfhi(p0[nb]) - m0) * i0, gm.y, bt.y));
-        const uint32_t h1 = packH(fmaf((bflo(p1[nb]) - m1) * i1, gm.x, bt.x), fmaf((bfhi(p1[nb]) - m1) * i1, gm.y, bt.y));
-        af[nb >> 1][(nb & 1) * 2]     = h0;
-        af[nb >> 1][(nb & 1) * 2 + 1] = h1;
+        if constexpr (FOLD) {
+          const uint32_t h0 = packH(fmaf(bflo(p0[nb]), i0, fmaf(-m0, i0, 0.25f)), fmaf(bfhi(p0[nb]), i0, fmaf(-m0, i0, 0.25f)));
+          const uint32_t h1 = packH(fmaf(bflo(p1[nb]), i1, fmaf(-m1, i1, 0.25f)), fmaf(bfhi(p1[nb]), i1, fmaf(-m1, i1, 0.25f)));
+          af[nb >> 1][(nb & 1) * 2]     = h0;
+          af[nb >> 1][(nb & 1) * 2 + 1] = h1;
+        } else {
+          const int c = 8 * nb + 2 * q;
+          const float2 gm = __ldg(reinterpret_cast<const float2*>(p.gmQ + c));
+          const float2 bt = __ldg(reinterpret_cast<const float2*>(p.btQ + c));
+          const uint32_t h0 = packH(fmaf((bflo(p0[nb]) - m0) * i0, gm.x, bt.x), fmaf((bfhi(p0[nb]) - m0) * i0, gm.y, bt.y));
+          const uint32_t h1 = packH(fmaf((bflo(p1[nb]) - m1) * i1, gm.x, bt.x), fmaf((bfhi(p1[nb]) - m1) * i1, gm.y, bt.y));
+          af[nb >> 1][(nb & 1) * 2]     = h0;
+          af[nb >> 1][(nb & 1) * 2 + 1] = h1;
+        }
       }
     }
 
@@ -470,16 +482,57 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #endif
 }
 
-template <bool K8, bool Q8, bool RETAIN, bool PREFETCH = RETAIN, class P>
+template <bool K8, bool Q8, bool RETAIN, bool PREFETCH = RETAIN, bool FOLD = false, class P>
 inline void launchGG(const P& p, unsigned grid) {
   static LF_TLS bool attr = false;
   if (!attr) {
-    smemAttrNamed((goutgGin90K<K8, Q8, P, RETAIN, PREFETCH>), (size_t)LayGG::SMEM, "gout90::goutgGin90K");
+    smemAttrNamed((goutgGin90K<K8, Q8, P, RETAIN, PREFETCH, FOLD>), (size_t)LayGG::SMEM, "gout90::goutgGin90K");
     attr = true;
   }
-  goutgGin90K<K8, Q8, P, RETAIN, PREFETCH><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
+  goutgGin90K<K8, Q8, P, RETAIN, PREFETCH, FOLD><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
 }
 
+// NEON 0c253fd9. The normalized input z has zero sum. Shifting it by
+// 1/4 lets a constant offset per output column encode beta W and cancel
+// the shift in gamma W. Only the static weights are cached.
+inline LF_TLS bool foldBridge = false;
+__global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
+                                 const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst) {
+  const int n = (int)blockIdx.x, k = (int)threadIdx.x;
+  const float w = __half2float(src[(size_t)k * ldN + (size_t)(n0 + n)]);
+  const float a = g[k] * w;
+  float sA = a, sB = b[k] * w;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) { sA += __shfl_xor_sync(~0u, sA, o); sB += __shfl_xor_sync(~0u, sB, o); }
+  __shared__ float pA[4], pB[4];
+  if ((k & 31) == 0) { pA[k >> 5] = sA; pB[k >> 5] = sB; }
+  __syncthreads();
+  const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
+  dst[(size_t)n * C + k] = __float2half_rn(a + delta);
+}
+inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b) {
+  struct Key {
+    const half* w; int ldN, n0, N; const float *g, *b;
+    bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b); }
+  };
+  static LF_TLS std::map<Key, half*> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& e : made) CK(cudaFreeAsync(e.second, STREAM)); made.clear(); }); hooked = true; }
+  const Key key{ src, ldN, n0, N, g, b };
+  auto it = made.find(key);
+  if (it != made.end()) return it->second;
+  half* d; CK(cudaMalloc(&d, (size_t)N * C * 2));
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (cap == cudaStreamCaptureStatusNone) foldZeroSumRowsK<<<N, C, 0, STREAM>>>(src, ldN, n0, g, b, d);
+  else {
+    static LF_TLS cudaStream_t side = nullptr;
+    if (!side) CK(cudaStreamCreate(&side));
+    foldZeroSumRowsK<<<N, C, 0, side>>>(src, ldN, n0, g, b, d);
+    CK(cudaStreamSynchronize(side));
+  }
+  return made[key] = d;
+}
 inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int n, bool swapBias, gin90::FuseGin& col) {
   const size_t rows = (size_t)n * n;
   const fl90::GateOut& go = fl90::GATE_OUT;
@@ -494,6 +547,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
   const int wavesEdge  = (n * (n / 64) + (n + 3) / 4 + LayGG::RW * sms - 1) / (LayGG::RW * sms);
   const bool useEdge = (tail >= 1 && tail <= 16 && n >= 64 && wavesEdge < wavesPlain);
 
+  const bool fold = foldBridge && sms == 114 && n >= 200 && n <= 272 && (!k8 || q8);
   auto fillBase = [&](ParamsGG& p, int tilesRow, int tiles) {
     p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered,
                       { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -502,10 +556,17 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
                       { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C),
                       { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-    p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(go.Wq, C, gin90::NQ),
-                       { (uint64_t)C, (uint64_t)gin90::NQ, 1 }, { (uint64_t)C * 2, (uint64_t)gin90::NQ * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-    p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(col.Wq, C, gin90::NQ),
+    if (fold) {
+      p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, foldZeroSumRows(go.Wq, gin90::NQ, 384, 128, go.gamma, go.beta),
+                         { (uint64_t)C, (uint64_t)128, 1 }, { (uint64_t)C * 2, (uint64_t)128 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+      p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, foldZeroSumRows(col.Wq, gin90::NQ, 0, 384, col.g_gin, col.b_gin),
+                           { (uint64_t)C, (uint64_t)384, 1 }, { (uint64_t)C * 2, (uint64_t)384 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    } else {
+      p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(go.Wq, C, gin90::NQ),
                          { (uint64_t)C, (uint64_t)gin90::NQ, 1 }, { (uint64_t)C * 2, (uint64_t)gin90::NQ * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+      p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(col.Wq, C, gin90::NQ),
+                           { (uint64_t)C, (uint64_t)gin90::NQ, 1 }, { (uint64_t)C * 2, (uint64_t)gin90::NQ * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    }
     p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, col.out,
                       { (uint64_t)gin90::NQ, (uint64_t)n, (uint64_t)n },
                       { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 },
@@ -516,8 +577,13 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
                          { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 },
                          { 128, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
     }
-    p.mwb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(col.Wb, C, 16),
-                       {128, 16, 1}, {256, 4096}, {64, 8, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    if (fold) {
+      p.mwb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, foldZeroSumRows(col.Wb, 16, 0, 8, col.g_gin, col.b_gin),
+                         {128, 8, 1}, {256, 2048}, {64, 8, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    } else {
+      p.mwb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(col.Wb, C, 16),
+                         {128, 16, 1}, {256, 4096}, {64, 8, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    }
     p.gmG = go.gamma; p.btG = go.beta; p.gmQ = col.g_gin; p.btQ = col.b_gin;
     p.bias = col.bias;
     p.n = n; p.tilesRow = tilesRow; p.tiles = tiles; p.stride = col.stride;
@@ -530,7 +596,9 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
   const bool look = sms == 114 && n >= 200 && n <= 544;
   auto dispatch = [&](auto& p) {
     const unsigned grid = (unsigned)std::min((p.tiles + LayGG::RW - 1) / LayGG::RW, sms);
-    if (k8 && !q8) launchGG<true, false, false>(p, grid);
+    if (fold && k8) launchGG<true, true, true, true, true>(p, grid);
+    else if (fold) launchGG<false, false, true, true, true>(p, grid);
+    else if (k8 && !q8) launchGG<true, false, false>(p, grid);
     else if (retain && k8) launchGG<true, true, true>(p, grid);
     else if (retain) launchGG<false, false, true>(p, grid);
     else if (look && k8) launchGG<true, true, false, true>(p, grid);
