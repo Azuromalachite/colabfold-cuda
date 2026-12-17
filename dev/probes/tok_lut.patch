@@ -1,0 +1,56 @@
+--- a/af3/src/tok90.cuh
++++ b/af3/src/tok90.cuh
+@@ -12,2 +12,35 @@
+ namespace tk90 {
++// One warp executing a packed exponential processes 64 half values.
++// Count actual instructions, including masked keys and padded queries.
++__device__ unsigned long long lutCount[22];
++__device__ __forceinline__ uint32_t survey(uint32_t x) {
++  unsigned a = x & 65535, b = x >> 16;
++  bool goodA[11] = {true, a - 0xac00u < 8192, a - 0xae81u < 8192,
++                   a <= 0x4480 || (a >= 0x8000 && a <= 0xce80),
++                   a <= 0x4480 || (a >= 0x8000 && a <= 0xfc00),
++                   a >= 0xbc00u && a <= 0xce80u,
++                   a >= 0xbb00u && a <= 0xce80u,
++                   a >= 0xb000u && a <= 0xce80u,
++                   a >= 0xbc00u && a <= 0xfc00u,
++                   a >= 0xbb00u && a <= 0xfc00u,
++                   a >= 0xb000u && a <= 0xfc00u};
++  bool goodB[11] = {true, b - 0xac00u < 8192, b - 0xae81u < 8192,
++                   b <= 0x4480 || (b >= 0x8000 && b <= 0xce80),
++                   b <= 0x4480 || (b >= 0x8000 && b <= 0xfc00),
++                   b >= 0xbc00u && b <= 0xce80u,
++                   b >= 0xbb00u && b <= 0xce80u,
++                   b >= 0xb000u && b <= 0xce80u,
++                   b >= 0xbc00u && b <= 0xfc00u,
++                   b >= 0xbb00u && b <= 0xfc00u,
++                   b >= 0xb000u && b <= 0xfc00u};
++#pragma unroll
++  for (int i = 0; i < 11; i++) {
++    unsigned scalar = __reduce_add_sync(0xffffffffu, unsigned(goodA[i]) + unsigned(goodB[i]));
++    if ((threadIdx.x & 31) == 0) {
++      atomicAdd(lutCount + 2 * i, (unsigned long long)scalar);
++      if (scalar == 64) atomicAdd(lutCount + 2 * i + 1, 1ull);
++    }
++  }
++  return x;
++}
+ using namespace fl90;
+@@ -343,4 +376,4 @@
+         for (int nb = 0; nb < keys / 8; ++nb) {
+-          S[2 * nb] = ex2h2(asU32(__hsub2(asH2(S[2 * nb]), hn0)));
+-          S[2 * nb + 1] = ex2h2(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1)));
++          S[2 * nb] = ex2h2(survey(asU32(__hsub2(asH2(S[2 * nb]), hn0))));
++          S[2 * nb + 1] = ex2h2(survey(asU32(__hsub2(asH2(S[2 * nb + 1]), hn1))));
+         }
+--- a/af3/src/af3.cu
++++ b/af3/src/af3.cu
+@@ -1474,2 +1474,8 @@
+     int code = runInput(which);
++    unsigned long long hits[22];
++    CK(cudaDeviceSynchronize());
++    CK(cudaMemcpyFromSymbol(hits, tk90::lutCount, sizeof(hits)));
++    for (int k = 0; k < 11; k++)
++      fprintf(stderr, "LUT %d %llu %llu %.6f %.6f\n", k, hits[k * 2], hits[k * 2 + 1],
++              double(hits[k * 2]) / hits[0], double(hits[k * 2 + 1]) / hits[1]);
+     if (code) return code;

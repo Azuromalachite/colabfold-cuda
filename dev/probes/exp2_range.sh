@@ -12,22 +12,25 @@ cat >"$d/check.cu" <<'CU'
 FL90_DEVI uint32_t asU32(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
 FL90_DEVI __half2 asH2(uint32_t x) { return *reinterpret_cast<__half2*>(&x); }
 CU
+sed -n '/^__device__ __forceinline__ uint32_t ex2h2(uint32_t x)/,/^}/p' \
+  af3/src/flash.cuh >>"$d/check.cu"
 sed -n '/^template <int Lift>/,/^template <int N, bool IS_FIRST/{ /^template <int N, bool IS_FIRST/!p; }' \
   af3/src/flashpv90.cuh >>"$d/check.cu"
 cat >>"$d/check.cu" <<'CU'
 __global__ void test(unsigned* res) {
   unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
   uint32_t bits = i | ((65535 - i) << 16);
-  res[3*i] = expPVLift<0>(bits);
-  res[3*i+1] = expPVLinear(bits);
-  res[3*i+2] = expPVLift<4>(bits);
+  res[4*i] = expPVLift<0>(bits);
+  res[4*i+1] = expPVLinear(bits);
+  res[4*i+2] = expPVLift<4>(bits);
+  res[4*i+3] = ex2h2(bits);
 }
 int main() {
   unsigned* res;
-  if (cudaMallocManaged(&res, 65536 * 3 * sizeof(unsigned))) return 1;
+  if (cudaMallocManaged(&res, 65536 * 4 * sizeof(unsigned))) return 1;
   test<<<256, 256>>>(res);
   if (cudaDeviceSynchronize()) return 2;
-  return fwrite(res, sizeof(unsigned), 65536 * 3, stdout) == 65536 * 3 ? 0 : 3;
+  return fwrite(res, sizeof(unsigned), 65536 * 4, stdout) == 65536 * 4 ? 0 : 3;
 }
 CU
 nvcc -arch=sm_90a -O1 -std=c++17 --use_fast_math "$d/check.cu" -o "$d/check"
@@ -38,10 +41,20 @@ import struct
 import sys
 from pathlib import Path
 
-values = list(struct.iter_unpack('<6e', Path(sys.argv[1]).read_bytes()))
+values = list(struct.iter_unpack('<8e', Path(sys.argv[1]).read_bytes()))
 if len(values) != 65536:
     raise SystemExit('Incomplete GPU results')
 inputs = [struct.unpack('<e', i.to_bytes(2, 'little'))[0] for i in range(65536)]
+# Native MUFU may round differently from exp2 followed by a half conversion.
+# Establish the observed cutoff before considering saturation for a lookup.
+negative = range(0x8000, 0xfc01)
+native = [values[i][6] for i in negative]
+if any(values[i][6] != values[65535-i][7] for i in negative):
+    raise SystemExit('Native exponential lanes disagree')
+if native != sorted(native, reverse=True) or native[0] != 1 or native[0xce80-0x8000] != 0 or native[-1] != 0:
+    raise SystemExit('Unexpected native exponential range or nonzero tail below -26')
+zero = negative[native.index(0)]
+print(f'native last positive at {inputs[zero-1]}, zero from {inputs[zero]} through -inf')
 for j, (name, upper, peak) in enumerate([('unscaled', 0, 0.984375), ('triangle', 0, 15.75), ('token', 8, 4032)]):
     out = {}
     for i, x in enumerate(inputs):
