@@ -775,3 +775,17 @@ driver. Use the full binary for policy, eligibility and speedup
 comparisons. For the 261-token FP8 attribution test, compare native
 against `AF3_LEVEL_GROUP=1` with `--approx`, then compare that
 configuration against `--approx` with the environment unset.
+
+For a fallback check add `--control "$mixed_input"` to approx.py.
+Choose a separate prepared input that is ineligible for every opt-in
+path, such as a mixed AF3 complex with ligand tokens. The test switches
+from the eligible protein to this input and back on the same worker.
+It requires different outputs between modes for the protein and
+identical outputs between modes for the control. With `--cold`, it
+compares both inputs to direct and batched runs as well.
+
+Use PDB structures with the same basename in separate output directories
+for these comparisons. The 19 files are six PDB structures, twelve
+JSON confidence files and one ranking CSV. The sweep records
+`structure_format=pdb` and treats older unlabelled ASTRA rows as PDB.
+Keep CIF series separate. Benchmark totals come from the forward log.

@@ -72,6 +72,7 @@ def collect_hashes(output):
 
 def compare(args, half):
     order = args.order
+    print("Output format: PDB + CSV + JSON")
     print("--no-fp8" if half else "default", *STAGES, "(ms)", flush=True)
     with TemporaryDirectory(prefix="astra-") as tmp, ExitStack() as stack:
         processes = {}

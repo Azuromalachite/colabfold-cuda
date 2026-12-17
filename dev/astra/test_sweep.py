@@ -66,7 +66,7 @@ class SweepTest(unittest.TestCase):
             path = root / "800-half.json"
             original = json.loads(path.read_text())
             for key, value in [("tokens", 42), ("input_sha256", "other"), ("no_fp8", False),
-                               ("approx", True), ("binary_sha256", "other")]:
+                               ("approx", True), ("structure_format", "cif"), ("binary_sha256", "other")]:
                 path.write_text(json.dumps({**original, key: value}))
                 with redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
                     sweep.report(root)

@@ -58,7 +58,7 @@ def measure(binary, bundle, inputs, n, half, repeats, *, approx=False):
                 raise RuntimeError(f"Non-repeatable outputs at {n} tokens on call {i}")
             else:
                 times.append(values)
-        return {"tokens": n, "approx": approx, "no_fp8": half, "binary_sha256": sha256(binary.read_bytes()).hexdigest(),
+        return {"tokens": n, "structure_format": "pdb", "approx": approx, "no_fp8": half, "binary_sha256": sha256(binary.read_bytes()).hexdigest(),
                 "input_sha256": sha256((inputs / "model.bin").read_bytes()).hexdigest(),
                 "output_sha256": {k: v.hex() for k, v in anchor.items()},
                 "timings_ms": times, "median_ms": dict(zip(STAGES, map(median, zip(*times))))}
@@ -75,6 +75,8 @@ def report(directory, large=False, tails=False):
                 or [r["no_fp8"] for r in rows] != [False, False, True]
                 or rows[1]["binary_sha256"] != rows[2]["binary_sha256"]):
             raise ValueError(f"Inconsistent benchmark inputs or modes at {n}")
+        if any(r.get("structure_format", "pdb") != "pdb" for r in rows):
+            raise ValueError(f"Expected PDB structures at {n}")
         modes = [r.get("approx", False) for r in rows]
         if n == lengths[0]:
             expected_modes = [False, modes[1], modes[1]]
@@ -123,6 +125,7 @@ def main():
                 row = json.loads(result.read_text())
                 if (row["binary_sha256"] != sha256(binary.read_bytes()).hexdigest()
                         or row["input_sha256"] != sha256((inputs / "model.bin").read_bytes()).hexdigest()
+                        or row.get("structure_format", "pdb") != "pdb"
                         or row.get("approx", False) != approx
                         or len(row["timings_ms"]) != args.repeats):
                     raise ValueError(f"Stale result {result}. Use a fresh results directory.")

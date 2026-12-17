@@ -18688,3 +18688,38 @@ batch flag list. Rebuilding with that pin preserved every extracted
 GPU text section byte for byte (1489 AF3, 981 EF2, 684 AF2).
 All three gates and the direct, batch and alternating worker tests
 passed again with the updated pin.
+
+#### Guarding the two-operation probe
+
+On d47afdb7, three paired probe rounds per variant at 1000 tokens,
+varying values and query bias. Each number is the median of three
+per-round ratios against the shipped opt-in triangle exponential.
+All 18 probe comparisons had zero maximum output difference.
+
+| Experimental guard | FP8 | Half |
+|---|---:|---:|
+| Propagate invalid peaks to the output check | 1.088× | 1.066× |
+| Flag invalid peaks on each peak update | 1.079× | 1.051× |
+| Propagate peaks and mask the packed shift | 1.034× | 1.020× |
+
+The first variant uses `__hmax2_nan` throughout the peak reduction
+and `__hgtu2_mask` for the update vote. Combine with the initial
+−65504 even on the first tile to allow fully masked leading tiles.
+At the output, check the correct half of the final peak for each
+live row for NaN or positive infinity, in addition to the existing
+PV checks. Reject the entire result if flagged. This relies on a
+monotone running maximum. An algorithm with a separate finite
+bound on a transient value must check it where it is computed.
+
+Across both precisions and all three variants, 132 synthetic checks
+passed. NaN and positive infinity in either lane of the first,
+middle and last tiles raised the flag. Individual negative infinity
+masks and 64 or 128 masked leading keys passed. A whole masked row
+raised the flag. A clean launch after resetting the flag passed.
+These measurements cover the isolated triangle kernel only.
+
+The separate `dev/astra/approx.py --control` run on the shipped
+binary alternated a 261-token protein with a 292-token mixed control
+(31 ligand tokens). The control matched across modes, and the
+eligible input changed. Direct, batched and resident outputs matched
+within each mode for both inputs and both precision settings.
