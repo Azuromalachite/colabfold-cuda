@@ -1,4 +1,4 @@
-// g++ -O1 -std=c++17 dev/probes/matrixjson.cpp -o /tmp/matrixjson && /tmp/matrixjson
+// g++ -O1 -pthread -std=c++17 dev/probes/matrixjson.cpp -o /tmp/matrixjson && /tmp/matrixjson
 #include "../../af3/src/matrixjson.cuh"
 #include <algorithm>
 #include <chrono>
@@ -23,7 +23,7 @@ static void reference(std::string& j, const std::vector<float>& m, int n) {
 
 int main() {
   std::mt19937 gen(100);
-  for (int n : {0, 1, 261, 522, 1044, 1400}) {
+  for (int n : {0, 1, 261, 319, 320, 321, 522, 799, 800, 801, 1044, 1400, 2048}) {
     std::vector<float> m((size_t)n * n);
     for (auto& v : m) v = std::uniform_real_distribution<float>(0, 32)(gen);
     if (m.size() >= 30010) {
@@ -41,6 +41,9 @@ int main() {
     }
     std::string expected;
     reference(expected, m, n);
+    std::string joined;
+    for (const auto& part : matrixjson::pieces(m, n)) joined += part;
+    if (joined != expected) { std::fprintf(stderr, "segmented mismatch at n=%d\n", n); return 1; }
     std::printf("n=%d bytes=%zu", n, expected.size());
     for (auto fn : {reference, matrixjson::append}) {
       std::vector<double> times;

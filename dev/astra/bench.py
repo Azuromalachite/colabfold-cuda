@@ -37,20 +37,23 @@ def stop(process):
             process.wait()
 
 
-def fold(process, path, key, inputs, timeout=600, *, approx=False):
+def fold(process, path, key, inputs, timeout=600, *, approx=False, wall=False):
     output = path / key
     output.mkdir()
     job = path / "pending"
     flags = "--approx\n" if approx else ""
     job.write_text(f"{inputs}\n--out={output}/fold.pdb\n--recycles=10\n--samples=5\n--seed=0\n{flags}")
+    start = time.monotonic() if wall else None
     job.rename(path / f"{key}.job")
     done = path / f"{key}.done"
     wait_for(process, path, done.exists, timeout)
+    elapsed = (time.monotonic() - start) * 1000 if wall else None
     log = (path / f"{key}.log").read_text()
     match = FOLD.search(log)
     if done.read_text().strip() != "0" or not match or re.search(r"\b(nan|inf)\b", log, re.I):
         raise RuntimeError(f"Invalid forward or protocol mismatch\n{log[-1800:]}")
-    return tuple(map(float, match.groups())), collect_hashes(output)
+    times = tuple(map(float, match.groups()))
+    return times + ((elapsed,) if wall else ()), collect_hashes(output)
 
 
 def collect_hashes(output):
@@ -72,8 +75,10 @@ def collect_hashes(output):
 
 def compare(args, half):
     order = args.order
+    wall = getattr(args, "wall", False)
+    stages = STAGES + (("client",) if wall else ())
     print("Output format: PDB + CSV + JSON")
-    print("--no-fp8" if half else "default", *STAGES, "(ms)", flush=True)
+    print("--no-fp8" if half else "default", *stages, "(ms)", flush=True)
     with TemporaryDirectory(prefix="astra-") as tmp, ExitStack() as stack:
         processes = {}
         for arm, binary in zip("AB", (args.ref, args.new)):
@@ -95,7 +100,7 @@ def compare(args, half):
         samples = {"A": [], "B": []}
         anchor = None
         for i, arm in enumerate(order * (args.blocks + 1)):
-            times, hashes = fold(processes[arm], Path(tmp) / arm, f"{i:04}", args.input.resolve())
+            times, hashes = fold(processes[arm], Path(tmp) / arm, f"{i:04}", args.input.resolve(), wall=wall)
             if anchor is None:
                 anchor = hashes
             if not args.timing_only and hashes != anchor:
@@ -108,13 +113,13 @@ def compare(args, half):
         print("median A", *(f"{v:.2f}" for v in a))
         print("median B", *(f"{v:.2f}" for v in b))
         print("A/B", *(f"{x/y:.5f}x" for x, y in zip(a, b)))
-        for j in (0, 1, 3):
+        for j in (0, 1, 3, 4) if wall else (0, 1, 3):
             saved = []
             for k in range(0, 2 * args.blocks, 2):
                 saved.append(sum(samples["A"][i][j] - samples["B"][i][j] for i in (k, k + 1)) / 2)
-            print(STAGES[j], "ms saved per block", *(f"{v:+.2f}" for v in saved))
+            print(stages[j], "ms saved per block", *(f"{v:+.2f}" for v in saved))
         print("Timing only" if args.timing_only else f"{len(anchor)} files matched on every call")
-        return a[-1], b[-1]
+        return a[3], b[3]
 
 
 def main():
@@ -123,6 +128,8 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--blocks", type=int, default=3, help="timed blocks after one warmup block")
     parser.add_argument("--order", choices=("ABBA", "BAAB"), default="ABBA")
+    parser.add_argument("--wall", action="store_true",
+                        help="also report submission through worker completion, excluding output hashing")
     parser.add_argument("--timing-only", action="store_true", help="allow differing output bytes")
     parser.add_argument("--approx", action="store_true", help="enable --approx only for the new binary")
     args = parser.parse_args()

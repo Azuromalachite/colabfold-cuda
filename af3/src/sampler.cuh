@@ -824,31 +824,54 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
     std::string id; for (a = a - 1; ; a = a / 26 - 1) { id.insert(id.begin(), (char)('A' + a % 26)); if (a < 26) break; }
     return id;
   };
-  // into one buffer and out in one write: a fprintf a number was 27 ms of every sample's file (two 261 x 261
-  // matrices); std::to_chars's fixed precision rounds exactly as "%.2f" does, so the bytes are the same
+  // Write the shared contact text directly. Avoid copying both matrices
+  // through each sample's private JSON buffer.
   std::string j;
-  j.reserve((size_t)n * n * 14 + order.size() * 16 + 4096);
+  j.reserve(order.size() * 16 + 4096);
   auto fixed2 = [&](float v) { char b[64]; auto r = std::to_chars(b, b + sizeof b, v, std::chars_format::fixed, 2); j.append(b, r.ptr); };
   j += "{\"atom_chain_ids\": [";
   for (size_t k = 0; k < order.size(); ++k) { if (k) j += ", "; j += "\"" + chainId(asym[order[k] / dense]) + "\""; }
   j += "],\n \"atom_plddts\": [";
   for (size_t k = 0; k < order.size(); ++k) { if (k) j += ", "; fixed2(plddt[order[k]]); }
   j += "],\n";
+  std::vector<std::string> ownContact;
   if (!contact.empty()) {
     j += " \"contact_probs\": ";
-    if (contactText) j += *contactText;
-    else matrixjson::append(j, contact, n);
-    j += ",\n";
+    if (!contactText) ownContact = matrixjson::pieces(contact, n);
   }
-  j += " \"pae\": "; matrixjson::append(j, pae, n);
+  auto matrix = matrixjson::pieces(pae, n);
+  std::string prefix = std::move(j);
+  j.clear();
   j += ",\n \"token_chain_ids\": [";
   for (int i = 0; i < n; ++i) { if (i) j += ", "; j += "\"" + chainId(asym[i]) + "\""; }
   j += "],\n \"token_res_ids\": [";
   for (int i = 0; i < n; ++i) { if (i) j += ", "; j += std::to_string(res[i]); }
   j += "]}\n";
-  FILE* f = openOut(stem + "_confidences.json", "w");
-  fwrite(j.data(), 1, j.size(), f);
-  fclose(f);
+  // A buffered write can report success before the filesystem rejects
+  // the final flush. Fail the served job on either kind of error.
+  auto finish = [&](FILE* file, const std::string& path, bool shortWrite = false) {
+    bool failed = shortWrite || ferror(file);
+    if (fclose(file) != 0 || failed) {
+      fprintf(stderr, "Error: incomplete output %s\n", path.c_str());
+      lfExit(1);
+    }
+  };
+  const std::string confidencePath = stem + "_confidences.json";
+  FILE* f = openOut(confidencePath, "w");
+  bool shortWrite = false;
+  auto emit = [&](const std::string& part) {
+    if (!shortWrite && fwrite(part.data(), 1, part.size(), f) != part.size()) shortWrite = true;
+  };
+  emit(prefix);
+  if (!contact.empty()) {
+    if (contactText) emit(*contactText);
+    else for (const auto& part : ownContact) emit(part);
+    emit(",\n");
+  }
+  emit(" \"pae\": ");
+  for (const auto& part : matrix) emit(part);
+  emit(j);
+  finish(f, confidencePath, shortWrite);
 
   // the chains, by asym id; chain_pair_iptm, chain_ptm and chain_iptm as AlphaFold 3 defines them (cpp/featurise/ptm.h,
   // every port's): tmTerm the INTERFACE term (confidence.cuh's tmChainK), anchored on the tokens with frames
@@ -861,7 +884,8 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   else { cs.pair.assign((size_t)nc * nc, NAN); cs.ptm.assign(nc, NAN); cs.iptm.assign(nc, NAN); }
   const std::vector<double>& chainPtm = cs.ptm; const std::vector<double>& chainIptm = cs.iptm; const std::vector<double>& pairIptm = cs.pair;
   auto num = [](FILE* f, double v) { if (std::isfinite(v)) fprintf(f, "%.2f", v); else fprintf(f, "null"); };
-  f = openOut(stem + "_summary_confidences.json", "w");
+  const std::string summaryPath = stem + "_summary_confidences.json";
+  f = openOut(summaryPath, "w");
   // chain_ids: one entry per CHAIN, in the order of chain_pair_iptm and chain_ptm (AlphaFold 3 since
   // google-deepmind/alphafold3 97de3b2; one per token before it) - token_chain_ids is the per-token list
   fprintf(f, "{\n  \"chain_ids\": [");
@@ -934,5 +958,5 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
     fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.2f\n}\n",
             fractionDisordered, hasClash ? 1.0 : 0.0, meanPlddt);
   }
-  fclose(f);
+  finish(f, summaryPath);
 }

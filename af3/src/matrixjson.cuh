@@ -1,8 +1,11 @@
 #pragma once
 #include <charconv>
 #include <cmath>
+#include <future>
 #include <cstring>
+#include <algorithm>
 #include <string>
+#include <thread>
 #include <vector>
 
 // The confidence files use fixed two-place decimals. Store the separator
@@ -19,11 +22,13 @@ struct Fields {
   }
 };
 
-inline void append(std::string& json, const std::vector<float>& values, int n) {
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
+inline void appendRows(std::string& json, const float* values, int n, int i0, int i1) {
   static const Fields fields;
   char buf[8192];
-  json += '[';
-  for (int i = 0; i < n; ++i) {
+  for (int i = i0; i < i1; ++i) {
     json += i ? ",\n  [" : "[";
     char* out = buf;
     for (int k = 0; k < n; ++k) {
@@ -46,6 +51,31 @@ inline void append(std::string& json, const std::vector<float>& values, int n) {
     json.append(buf, out - 2);
     json += ']';
   }
+}
+inline void append(std::string& json, const std::vector<float>& values, int n) {
+  json += '[';
+  appendRows(json, values.data(), n, 0, n);
   json += ']';
+}
+// Adapted from NEON e95bd0eb. Split only large matrices. Each worker
+// owns whole rows, so every comma stays with the same row as in append.
+inline std::vector<std::string> pieces(const std::vector<float>& values, int n) {
+  static const int cap = std::max(1, std::min(8, int(std::thread::hardware_concurrency() / 2)));
+  int parts = std::min(cap, n < 320 ? 1 : n < 800 ? 4 : 8);
+  std::vector<std::string> out(parts);
+  auto render = [&](int k) {
+    int lo = n * k / parts, hi = n * (k + 1) / parts;
+    auto& s = out[k];
+    s.reserve(size_t(hi - lo) * n * 7 + 16);
+    if (!k) s += '[';
+    appendRows(s, values.data(), n, lo, hi);
+    if (k == parts - 1) s += ']';
+  };
+  std::vector<std::future<void>> workers;
+  for (int k = 1; k < parts; ++k)
+    workers.push_back(std::async(std::launch::async | std::launch::deferred, render, k));
+  render(0);
+  for (auto& worker : workers) worker.get();
+  return out;
 }
 }  // namespace matrixjson

@@ -818,3 +818,26 @@ The two-instruction version at 1000 tokens took 64.39 µs with E4M3
 output and 65.75 µs with half output, 1.89× and 1.83× the respective
 resource floors in the isolated probe. Both ran 1.048× as fast as
 the previous lifted path. End-to-end gains are much smaller.
+
+### Measuring output latency
+
+Add `--wall` to `dev/astra/bench.py` to time the resident worker from
+publishing the job to observing its completion. This includes scheduling,
+worker cleanup and final output, with up to one polling interval of
+measurement delay under normal scheduling. File hashing and deletion
+start after this timer stops. The default 19-file comparison still runs.
+The final speed ratios always use the AF3 log's total, which stops before
+writing the best-ranked structure and its confidence files. Check client
+time separately when changing those writers.
+
+Use the following command on Linux with a prepared AF3 input to check
+confidence output failures.
+
+```bash
+python3 dev/astra/full_output.py --binary ./cf-af3 --bundle "$bundle" --input "$input"
+```
+
+The test redirects one temporary output per worker to `/dev/full`.
+It exercises a sample's large confidence file and the best structure's
+small summary. Both must identify the failed path and return status 1
+in the worker and job result. This checks confidence JSON only.
