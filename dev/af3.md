@@ -18233,3 +18233,142 @@ The timings are paired medians in ms.
 | 1305 | 14989.00 | 17218.15 |
 
 Geometric mean 1.89237× / 1.60553×.
+
+### Residual cache hints in the full denoiser
+
+Tried the three-warp adaptive norm above with evict-last for
+769–1024 tokens and evict-first for 1025–1400 on just the
+residual loads and stores. Five samples, one prepared MSA per
+call, 11 passes, 200 steps, warmup ABBA then timed ABBA against
+67e7d111 on H100 PCIe. All 19 files matched on every call.
+Positive numbers are milliseconds saved.
+
+| Tokens | Default total | Half total | Default diffusion | Half diffusion |
+|---:|---:|---:|---:|---:|
+| 800 | 10.25 | 9.90 | 8.10 | 14.25 |
+| 1000 | -5.60 | 8.45 | 5.15 | 4.95 |
+| 1200 | -10.40 | -12.90 | 2.20 | -1.85 |
+
+At 1200, the isolated 7.58 µs half saving with a reused buffer
+did not survive the intervening GEMMs. Even the best total gain
+was about 0.2%. Retain the original policy. A future test should
+interleave the actual projections with the residual updates and
+focus on the 800-token working set.
+
+### Packed linear exponentials in shifted triangle attention
+
+Tested NEON 89061c9f's Schraudolph approximation on ASTRA's
+four-row shifted PV kernel. The input is a base-two score minus
+the shifted peak, so x ≤ 0. Clamping at -14.96875, multiplying by
+32 and adding 1503 in one packed half FMA gives a half between
+1024 and 1503. In this range the representable spacing is one.
+Shifting left five bits and masking each lane discards the common
+bias and packs a piecewise linear approximation to 2^x. Negative
+infinity maps to positive zero. The same probabilities feed both
+the row sum and the weighted values. Peak changes still use the
+original exponential to rescale the running accumulators.
+
+Exhaustive CPU emulation over the 31,746 nonpositive binary16
+encodings including both zeros and negative infinity gave finite,
+monotone results. Relative error over [-14,0] ranged from -3.65%
+to +5.01%. Below that interval the approximation reaches zero at
+-14.953125. The numerical acceptance check is the seed distribution
+of the full model.
+
+H100 PCIe isolated kernel speedup over 67e7d111. Group four packed
+score pairs at a time. First replace the two quadratic evaluations,
+then try three linear evaluations with one hardware exponential and
+a tighter peak margin of three, then all four linear evaluations
+with the original margin of four. The middle experiment changes
+two factors. The last column reports the all-linear latency
+divided by the largest of the tensor, HBM and L2 time estimates.
+
+| Tokens | Mode | Two | Three | Four | Four vs floor |
+|---:|---|---:|---:|---:|---:|
+| 600 | Default | 1.070x | 1.070x | 1.054x | 2.98x |
+| 600 | Half | 1.033x | 1.084x | 1.078x | 2.22x |
+| 800 | Default | 1.075x | 1.089x | 1.117x | 3.02x |
+| 800 | Half | 1.074x | 1.085x | 1.086x | 2.52x |
+| 1000 | Default | 1.098x | 1.093x | 1.139x | 2.71x |
+| 1000 | Half | 1.133x | 1.110x | 1.119x | 2.35x |
+| 1200 | Default | 1.095x | 1.097x | 1.140x | 2.64x |
+| 1200 | Half | 1.090x | 1.106x | 1.115x | 2.19x |
+
+Full folds against 67e7d111 on the same H100 PCIe. Each variant
+has its own paired baseline. Milliseconds saved, using medians
+of a timed ABBA after warmup ABBA, one MSA complex per call,
+11 passes and 200 steps with five samples. Both variants change
+numerics. The four-pair version wins seven of eight paired savings
+comparisons. Use it throughout the existing shifted path,
+577–1280 tokens default and 577–1400 half. The mixed variant
+was only timed.
+
+| Tokens | Two default | Four default | Two half | Four half |
+|---:|---:|---:|---:|---:|
+| 600 | +64.50 | +49.00 | +42.55 | +54.00 |
+| 800 | +100.85 | +132.95 | +89.55 | +124.45 |
+| 1000 | +219.35 | +281.05 | +179.45 | +230.30 |
+| 1200 | +353.40 | +440.50 | +298.15 | +397.60 |
+
+Against 28175e1 with LF_E8_SAT=1, 12 seeds and five samples
+per seed, all six seed-spread tests passed without clipping.
+Mean pLDDT changes in default / half were -0.04 / +0.02 at 261,
+-0.48 / +0.13 at 600 and -0.61 / +0.30 at 800. The structural
+tests include the individual chains. These results allow a small
+confidence shift. The separate 601-token ATP case uses the
+unchanged ligand path. Its 40 bond RMS values per mode had
+the same mean, median and maximum as 50a1056f. Mean RMS was
+0.04909 Å default and 0.04555 Å half.
+
+CUPTI resolved all 54,023 and 53,931 launches in half at 261
+and 600 respectively with zero narrow launches. The corresponding
+default controls detected 39,169 and 30,034. Cold and served
+AF3, EF2 and AF2 gates passed.
+
+Four-size comparison to 28175e1. Carry forward the unchanged 261
+and 522 cases and the unchanged default at 1305. The timings are paired medians in ms.
+
+| Tokens | Default | Half |
+|---:|---:|---:|
+| 261 | 737.45 | 883.40 |
+| 522 | 2281.85 | 2693.90 |
+| 783 | 4774.40 | 5684.25 |
+| 1305 | 14989.00 | 16903.55 |
+
+Geometric mean 1.90346× / 1.62153×.
+
+Warm 11-pass folds, five samples and 200 diffusion steps, one MSA
+complex per call. Median of two timed calls after warmup, ms.
+
+| Tokens | 28175e1 | Default | Half |
+|---:|---:|---:|---:|
+| 200 | 942.80 | 589.40 | 679.00 |
+| 400 | 2683.30 | 1505.35 | 1763.00 |
+| 600 | 5493.60 | 2873.05 | 3353.55 |
+| 800 | 9790.20 | 4919.55 | 5794.20 |
+| 1000 | 15623.00 | 7725.15 | 9003.90 |
+| 1200 | 23465.00 | 11349.50 | 13348.70 |
+| 1400 | 33648.50 | 17442.90 | 19491.10 |
+
+Seven-size geometric mean versus 28175e1 1.89426× / 1.63174×.
+
+### Five-sample adaptive norm with independent reductions
+
+Tested the grouping in Opus c1d5bbc4 and NEON 89061c9f using
+ASTRA's arithmetic. Put five or ten 96-thread reductions in one
+CTA with a separate named barrier per sample and token. At 261
+half, rotating eight residuals gave 10.58 µs with a CTA per
+sample, 10.88 with shared sigmoids, 10.77 with five reductions
+and 10.79 with ten. Reusing the residual while rotating the
+updates reduced these to 5.46, 5.89, 5.51 and 6.17 µs. A third
+test with static barrier numbers reduced the ptxas barrier count
+from 16 to 6 or 11, but took 5.78 and 6.49 µs against 5.61 for
+separate CTAs. All 24 updates matched byte for byte per test.
+
+With eight rotating residuals, the half update reads and writes
+the residual and reads the update and writes the result, at least
+12 bytes per channel before conditioning. That is 12.03 MB at
+261, or 6.17 µs at 1.95 TB/s for a streaming pass. Reusing the
+same residual makes L2 hits possible. Grouping by itself did
+not improve the 261 probe. A separate test with overlapping
+projection and norm would be needed to evaluate PDL effects.

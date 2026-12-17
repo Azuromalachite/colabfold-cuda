@@ -22,6 +22,13 @@ static float readHalf(const void* ptr) {
   return bits & 0x8000 ? -v : v;
 }
 
+static float readE4M3(unsigned char bits) {
+  const int e = (bits >> 3) & 15, m = bits & 7;
+  if (e == 15 && m == 7) return NAN;
+  const float v = e ? std::ldexp(float(8 + m), e - 10) : m * 0x1p-9f;
+  return bits & 0x80 ? -v : v;
+}
+
 static void check(CUresult rc, int line) {
   if (rc == CUDA_SUCCESS) return;
   const char* msg = nullptr;
@@ -1088,9 +1095,12 @@ int main(int argc, char** argv) {
             CK(cuMemcpyDtoH(a.data(), refs[i] + pos, bytes));
             CK(cuMemcpyDtoH(b.data(), out.ptr + pos, bytes));
             if (relative) {
-              for (size_t j = 0; j < bytes; j += 2) {
-                const float value = readHalf(a.data() + j);
-                const float diff = value - readHalf(b.data() + j);
+              auto decode = [&](const unsigned char* ptr) {
+                return token8 ? readE4M3(*ptr) : readHalf(ptr);
+              };
+              for (size_t j = 0; j < bytes; j += token8 ? 1 : 2) {
+                const float value = decode(a.data() + j);
+                const float diff = value - decode(b.data() + j);
                 if (!std::isfinite(diff)) return 1;
                 err += diff * diff;
                 norm += value * value;

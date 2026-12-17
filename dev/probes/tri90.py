@@ -449,15 +449,15 @@ def main():
     parser.add_argument('--quad', action='store_true',
                         help='probe the 4x4 pair grid against the previous production layout')
     parser.add_argument('--relative', action='store_true',
-                        help='report relative L2 and maximum error for --quad instead of byte comparison')
+                        help='report relative L2 and maximum error for --quad or token attention instead of byte comparison')
     args = parser.parse_args()
     if args.quad and (len(args.lengths) != 1 or not 577 <= args.lengths[0] <= 1400 or
                       args.kernel not in ('flash16', 'flash-stream', 'flash8', 'flash8-full') or
                       args.grid_rows or args.slice_rows):
         parser.error('--quad needs one full pair grid at 577–1400 tokens')
     if args.relative:
-        if not args.quad or args.check or args.check_repeats != 1:
-            parser.error('--relative needs --quad without --check or --check-repeats')
+        if not (args.quad or args.kernel.startswith('flash-token')) or args.check or args.check_repeats != 1:
+            parser.error('--relative needs --quad or token attention without --check or --check-repeats')
         args.check = True
     if args.linear_ln and (args.kernel != 'transition-gated' or any(not 1 <= n % 64 <= 32 for n in args.lengths)):
         parser.error('--linear-ln needs transition-gated with 1–32 columns in the last tile')

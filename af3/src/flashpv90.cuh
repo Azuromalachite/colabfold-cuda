@@ -54,6 +54,15 @@ struct PVAcc4x4 {
 };
 
 #if LF_FL90
+// Adapted from NEON 89061c9f. For x <= 0 the biased value lies
+// in [1024, 1503]. Its low bits encode the two FP16 exponents
+// with linear interpolation. Masked logits map to positive zero.
+FL90_DEVI uint32_t expPVLinear(uint32_t x) {
+  const __half2 hx = __hmax2(asH2(x), __float2half2_rn(-14.96875f));
+  const __half2 z = __hfma2(hx, __float2half2_rn(32.f), __float2half2_rn(1503.f));
+  return (asU32(z) << 5) & 0x7fe07fe0u;
+}
+
 template <int N, bool IS_FIRST>
 FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
                              uint32_t (&S)[16], PVAcc4x4& acc, __half2& peaks) {
@@ -83,10 +92,10 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
     const uint32_t d1 = asU32(__hsub2(asH2(S[4 * kk + 1]), p1));
     const uint32_t d2 = asU32(__hsub2(asH2(S[4 * kk + 2]), p0));
     const uint32_t d3 = asU32(__hsub2(asH2(S[4 * kk + 3]), p1));
-    S[4 * kk + 0] = ex2h2(d0);
-    S[4 * kk + 2] = ex2h2Quad8(d2);
-    S[4 * kk + 1] = ex2h2Quad8(d1);
-    S[4 * kk + 3] = ex2h2(d3);
+    S[4 * kk + 0] = expPVLinear(d0);
+    S[4 * kk + 2] = expPVLinear(d2);
+    S[4 * kk + 1] = expPVLinear(d1);
+    S[4 * kk + 3] = expPVLinear(d3);
     asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
     wgFence();
     const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));

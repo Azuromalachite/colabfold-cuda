@@ -232,3 +232,34 @@ At 1000 the trunk gap shrank by 178 ms default and 240 ms half.
 The diffusion gap changed by less than 9 ms in either mode.
 The same-card measurements isolate latency. They do not compare
 accuracy across branches.
+
+### Refreshed peer controls at 261
+
+ASTRA 67e7d111 on H100 PCIe, three timed ABBA blocks after a
+warmup ABBA per peer and mode. Each build used its pinned cpp.
+Same 261-token 5CAJ A MSA, seed 0, 11 passes, 200 steps and
+five samples. Median warm latencies in ms. The linear triangle
+approximation starts at 577 and leaves this path unchanged.
+
+| Mode | Build | Trunk | Diffusion | Confidence | Total |
+|---|---|---:|---:|---:|---:|
+| Default | ASTRA | 339.95 | 386.55 | 13.50 | 755.40 |
+| Default | NEON 89061c9f | 310.05 | 357.25 | 11.30 | 685.70 |
+| Half | ASTRA | 390.25 | 468.15 | 15.85 | 884.90 |
+| Half | NEON 89061c9f | 367.65 | 432.20 | 13.55 | 821.20 |
+| Default | ASTRA | 340.90 | 391.35 | 13.45 | 757.70 |
+| Default | Opus c2e089ff | 326.15 | 396.75 | 11.65 | 740.35 |
+| Half | ASTRA | 390.25 | 465.95 | 16.10 | 881.60 |
+| Half | Opus c2e089ff | 382.25 | 478.20 | 14.20 | 880.35 |
+
+ASTRA took 10.2% / 7.8% longer than NEON and 2.3% / 0.14%
+longer than Opus. The half difference against Opus is too small
+to resolve reliably. NEON saved 29.3 / 35.95 ms in diffusion
+and 29.9 / 22.6 ms in the trunk. Stage medians can differ from
+the total by overhead and median ordering.
+
+Separate CUPTI batch traces show smaller intervals for token
+attention and atom QKV on NEON. Tracing inflated the intervals
+ending at augmentAndPreCopyStepK on NEON by enough to reverse the
+overall diffusion ranking. Use the untraced paired calls above
+for the gap. This comparison measures speed only.

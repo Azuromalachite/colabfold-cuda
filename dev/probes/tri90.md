@@ -903,3 +903,44 @@ reference norm and the maximum absolute difference in FP16 outputs.
 It rejects nonfinite differences and a zero reference norm. It sets
 no acceptance threshold. Recheck with full folds and the seed-spread
 test. Synthetic logits can change how often the softmax rescales.
+
+### Diffusion attention with approximate exponentials
+
+For a numerical change, use `--relative` with `flash-token` or
+`flash-token8`. The latter compares decoded E4M3 values in storage
+units. The relative L2 ratio is invariant to the common output
+scale. The maximum difference is in scaled units. The check rejects
+nonfinite differences and zero reference norm. It checks the first
+buffer of the rotating set before timing. Use the full seed-spread
+test separately.
+
+```sh
+export FLASH_VARY=1 TOKEN_ROTATE=1
+for kernel in flash-token flash-token8; do
+  TOKEN_EARLY=1 python3 dev/probes/tri90.py "$kernel" --against 67e7d111 --lengths 261 --relative
+  python3 dev/probes/tri90.py "$kernel" --against 67e7d111 --lengths 600 1000 1400 --relative
+done
+```
+
+H100 PCIe, five samples. Replaced the packed exponential of
+score minus running peak with NEON 89061c9f's linear approximation
+in a scratch tok90K. Each group of four packed scores used either
+two, three or four approximations. Speedup over 67e7d111 follows.
+
+| Output | Tokens | Two | Three | Four |
+|---|---:|---:|---:|---:|
+| Half | 261 | 1.002x | 1.006x | 1.009x |
+| Half | 600 | 1.029x | 1.030x | 1.033x |
+| Half | 1000 | 1.042x | 1.044x | 1.048x |
+| Half | 1400 | 1.037x | 1.045x | 1.048x |
+| E4M3 | 261 | 1.027x | 1.031x | 1.034x |
+| E4M3 | 600 | 1.031x | 1.033x | 1.031x |
+| E4M3 | 1000 | 1.044x | 1.044x | 1.053x |
+| E4M3 | 1400 | 1.035x | 1.047x | 1.048x |
+
+At 1000 tokens the half kernel took 72.11 → 68.80 µs with all
+four approximations, 1.91× the 36.0 µs HBM floor. At 261 it
+took 15.90 → 15.76 µs, 2.52× the 6.2 µs floor. The small
+261 improvement leaves memory traffic and scheduling as better
+next targets. Keep the token change out of the triangle experiment
+to isolate the numerical effect.
