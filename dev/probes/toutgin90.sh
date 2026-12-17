@@ -31,6 +31,7 @@ if [[ ${1:-} == --input ]]; then
 elif [[ ${1:-} == --bridge ]]; then
   shift
   flags=(-DCHECK_BRIDGE)
+  sed -n '/^template<bool Perm32 = false>/,/^}/p' af3/src/pair_tc5.cuh >"$d/bridge_weights.cuh"
   # Compare two fused kernels in the same process, sharing current helpers.
   if [[ -n ${GG_REF:-} ]]; then
     ref=$(git rev-parse --verify --end-of-options "$GG_REF^{commit}")
@@ -56,13 +57,13 @@ fi
 {
   # Reproduce the 272-plane dispatch without compiling its contraction.
   echo 'namespace tc272 {'
-  sed -n '/^constexpr int BROWS/,/^constexpr int SMEM/p' af3/src/tc272.cuh
+  sed -n '/^template <int N, bool BF> struct Shape/,/^};/p' af3/src/tc272.cuh
   cat <<'CPP'
 inline bool enabled() {
   int sms, limit;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
   CK(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
-  return fp8TriHopper() && sms == 114 && limit >= SMEM;
+  return fp8TriHopper() && sms == 114 && limit >= Shape<272, false>::SMEM;
 }
 }
 CPP

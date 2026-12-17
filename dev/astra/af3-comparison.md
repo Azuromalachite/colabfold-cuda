@@ -82,3 +82,45 @@ Opus launches in separate half runs. No narrow instructions were
 found. On this card ASTRA's excess latency was 11.8% and 10.1%
 against NEON, 4.6% and 2.2% against Opus. Opus's published SXM
 speedups use a separate baseline and a different machine.
+
+### Projection follow-up at 261
+
+Replayed the two pinned binaries with the same 261-token MSA
+protocol after df1b88d0 on ASTRA. Mean microseconds between
+completions on the pair track across 423 intervals follow. The
+middle column combines outgoing triangle output with incoming
+triangle input because NEON fuses those operations. Work on the
+single track can overlap these intervals.
+
+| Mode and branch | First input | First product | Output + next input | Second product | Into row attention | Into column attention |
+|---|---:|---:|---:|---:|---:|---:|
+| Default ASTRA | 38.5 | 22.5 | 85.5 | 25.2 | 67.4 | 59.7 |
+| Default NEON | 32.3 | 25.9 | 57.1 | 26.5 | 58.6 | 47.4 |
+| Half ASTRA | 43.6 | 34.6 | 95.3 | 36.3 | 72.8 | 65.0 |
+| Half NEON | 36.0 | 40.7 | 82.9 | 41.5 | 56.6 | 52.6 |
+
+Both of ASTRA's triangle products are already faster at this
+length. The biggest default gap is on the intervening projections.
+The two projections directly into attention cost an extra 21.1 µs
+per block in default and 28.6 µs in half. With 528 pairformer
+blocks in the trunk, matching both would save about 11 and 15 ms.
+
+Probed the projection into column attention with FP16 accumulators
+only for Q/K/V. Kept residual, gate and bias accumulation in float.
+Direct packed stores took 65.95 vs 65.24 µs default and 74.15 vs
+74.11 half. Packed scaling and conversion gave 1.002× and 0.996×.
+Issuing K and V in one group to overlap with Q stores gave 0.983×
+and 0.981×. All three kept residual and bias bytes unchanged. The
+useful tensor floor for five 128×128 projections and four bias
+columns is 15.1 µs at 371.6 TMAC/s. The smaller accumulator alone
+leaves this stage over four times that bound.
+
+Folding the affine LayerNorm into the weights changes the probe
+contract. The old kMajor stub assumed that both arms already had
+transposed weights. Use the actual pair_tc5.cuh conversion for the
+control when comparing against direct packing from raw weights.
+After this correction, folding with FP32 accumulators at 261 took
+60.89 vs 66.28 µs default and 71.84 vs 74.03 half. Relative L2
+errors of the pair and bias outputs on synthetic data were 0.000259
+and 0.000524. At 200, times fell from 35.99 to 30.52 µs default
+and 40.17 to 34.71 half. These are exploratory kernel results.

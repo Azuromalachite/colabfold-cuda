@@ -76,6 +76,19 @@ FL90_DEVI uint32_t ex2h2Fma(uint32_t x) {
   const uint32_t r1 = asU32(p) + e1 - 0x3C003C00u;
   return asU32(__hmul2(asH2(r1), asH2(e2)));
 }
+// OPUS 43060153. For a speculative softmax argument at most eight,
+// add the biased exponent directly. Inputs at or below -15, including
+// masked keys, produce zero after the packed integer subtraction.
+FL90_DEVI uint32_t ex2h2Quad8(uint32_t x) {
+  const __half2 hx = __hmax2(asH2(x), __float2half2_rn(-15.0f));
+  const __half2 magic = __float2half2_rn(1039.0f);
+  const __half2 z = __hadd2(hx, magic);
+  const __half2 n = __hsub2(z, magic);
+  const __half2 f = __hsub2(hx, n);
+  __half2 p = __hfma2(f, __float2half2_rn(0.2410888671875f), __float2half2_rn(0.70361328125f));
+  p = __hfma2(f, p, __float2half2_rn(1.0f));
+  return asU32(p) + (asU32(z) << 10) - 0x3D903C00u;
+}
 // Quadratic coefficients from Opus ca76ec26. Scale by 128 before
 // rounding small probabilities to half in the last multiply.
 // With x <= 8 the intermediate is at most 2^15. At -22 (also masked
@@ -1343,6 +1356,7 @@ constexpr int mixedStages(bool e8, int capacity, int last) {
 
 #ifdef LF_AF3_RING
 #include "flashpair90.cuh"
+#include "flashquad90.cuh"
 #endif
 
 // where it runs: a compute capability 9.0 card in a build that holds the kernels, and a grid big enough to fill the persistent
@@ -1635,6 +1649,27 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           if (GATE_OUT.q8) {             // (the queries e4m3 at this scale over four: no bias, and the scale gin90 was told)
             if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
             p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+#ifdef LF_AF3_RING
+            if (queryQuad && rb && sms == 114 && heads == 4 && r == (size_t)n && n >= 577 && n <= 1400) {
+              p.mk8 = p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W,
+                                         dims8, strides8, {32, 64, 3}, CU_TENSOR_MAP_SWIZZLE_32B);
+              p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
+                                 dims, strides, {32, 64, 3}, CU_TENSOR_MAP_SWIZZLE_64B);
+              p.items = ((qt1 + 3) / 4) * ((r + 2) / 3) * heads;
+              const int last = (n - 1) % BK + 1;
+              // Four full query groups profit more from another K/V stage.
+              if (qt1 == 16) {
+                if (last <= 16) launchQueryQuad<16, true>(p, sms);
+                else if (last <= 32) launchQueryQuad<32, true>(p, sms);
+                else if (last <= 48) launchQueryQuad<48, true>(p, sms);
+                else launchQueryQuad<64, true>(p, sms);
+              } else if (last <= 16) launchQueryQuad<16>(p, sms);
+              else if (last <= 32) launchQueryQuad<32>(p, sms);
+              else if (last <= 48) launchQueryQuad<48>(p, sms);
+              else launchQueryQuad<64>(p, sms);
+              continue;
+            }
+#endif
             if (rb && sms == 114 && heads == 4 && r == (size_t)n && qt1 == 11 && n <= 688) {
               if (n <= 656) mixedQueries<true, 11>(p);
               else if (n <= 672) mixedQueries<true, 11, 32>(p);

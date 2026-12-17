@@ -35,7 +35,8 @@ class SpanTest(unittest.TestCase):
             spans(line for line in short_trace() if "gin90K" not in line)
 
     def test_peer_stream(self):
-        for flash, transition in (("streamRows8_4x2K", "goutTrans3K"),
+        for flash, transition in (("queryQuadK", "goutTrans90K"),
+                                  ("streamRows8_4x2K", "goutTrans3K"),
                                   ("streamRows16_4x2K", "goutTrans3F16K")):
             peer = (line.replace("flash90K", flash).replace("goutTrans90K", transition)
                     for line in trace())

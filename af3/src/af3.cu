@@ -226,6 +226,7 @@ static int foldMain(int argc, char** argv) {
   const int esmSeg = (int)M.segs.size();
   if (!esmBundle.empty()) M.loadBundle(esmBundle, "e", nullptr, "", "esm2/blocks/");   // (af3-any-model's lm/esm2.bin.zst)
   const bool haveWeights = !bundleDir.empty();
+  fl90::queryQuad = family == "af3" && !getenv("AF3_DISABLE_QUERY_QUAD");
   fl90::pairStream = family == "af3" && !getenv("AF3_DISABLE_PAIR_STREAM");
   upsw90::wsEnabled = family == "af3" && !getenv("AF3_DISABLE_WS");
   gout90::ring::enabled = family == "af3" && !(getenv("AF3_GT_RING") && !atoi(getenv("AF3_GT_RING")));

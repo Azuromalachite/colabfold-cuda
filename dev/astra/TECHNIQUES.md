@@ -722,3 +722,14 @@ For OPUS's −15 variant, clamping −inf to −15 makes the integer exponent
 field zero and the polynomial gives exactly one before packing. The
 packed result is +0. Testing either lane with −inf against all half
 inputs at most eight confirmed that no carry crossed the lanes.
+
+### Separate a scheduling win from an arithmetic change
+
+Moving from two to four query tiles per K/V load also changed the
+exponential in our first comparison. At 1,400 tokens that prototype
+appeared 5.8% faster. Giving the old schedule the same exponential
+reversed the result. The new schedule took 5,522 µs against 5,125 µs.
+At 600 the new schedule still won by 5.6%. Compare schedules with
+matched arithmetic and check bytes, then evaluate the approximation
+against the seed distribution in the full model. Keep the controls
+separate so a numerical change cannot hide a slower schedule.

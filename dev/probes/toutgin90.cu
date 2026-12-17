@@ -33,14 +33,20 @@ template <class K>
 void smemAttrNamed(K k, size_t bytes, const char*) {
   CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
 }
-namespace ptc {
-const half* kMajor(const half* w, int, int) { return w; }
-}  // namespace ptc
-#include "helpers.cuh"
-#if defined(CHECK_COLUMN) || defined(CHECK_BRIDGE) || defined(CHECK_INPUT)
 #include <map>
 #include <functional>
 std::vector<std::function<void()>> FORGET_HOOKS;
+namespace ptc {
+#ifdef CHECK_BRIDGE
+// A variant can prepack its own weights directly from the raw matrix.
+// Transpose the control weights exactly as the production path does.
+#include "bridge_weights.cuh"
+#else
+const half* kMajor(const half* w, int, int) { return w; }
+#endif
+}  // namespace ptc
+#include "helpers.cuh"
+#if defined(CHECK_COLUMN) || defined(CHECK_BRIDGE) || defined(CHECK_INPUT)
 #include <trans90.cuh>
 #ifdef CHECK_INPUT
 #include <set>

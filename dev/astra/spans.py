@@ -14,7 +14,7 @@ def spans(trace):
                "goutgGin90K", "gin90K", "goutg90K")
     # Peer branches use separate symbols for the streamed grids and
     # three-warpgroup transitions. They delimit the same intervals.
-    aliases = {"streamRows8_4x2K": "flash90K", "streamRows16_4x2K": "flash90K",
+    aliases = {"queryQuadK": "flash90K", "streamRows8_4x2K": "flash90K", "streamRows16_4x2K": "flash90K",
                "goutTrans3K": "goutTrans90K", "goutTrans3F16K": "goutTrans90K"}
     markers += tuple(aliases)
     for line in trace:

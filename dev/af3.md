@@ -17743,3 +17743,100 @@ pLDDT changes in default / half were −0.03 / +0.02 at 261,
 800. The default 600 result was already present with the earlier
 attention prototype, and its output hashes are unchanged from the
 parent sweep. The baseline for speedups remains 28175e1.
+
+### AF3 default pair attention at 577–1,400 on H100 PCIe
+
+At 1,000 tokens the two attention intervals took about 5.01 ms of
+9.94 ms per pairformer block in a warm CUPTI trace. Starting from
+Opus 43060153, reduce four consumer warpgroups to three. A 512-thread
+block gives the producer 32 registers and each consumer 160. That
+keeps four output fragments and their running sums in FP32. We can
+reuse K and V across three or four query tiles without rescaling V.
+The producer usually uses three K/V stages and two independent query slots,
+204,880 bytes in total. Every query still visits every key.
+
+With hardware exponentials the first version matched the parent
+byte for byte at 600, 800, 1,000, 1,200 and 1,400, but lost time.
+Tried three versus four stages, two cutoffs for the packed exponential
+and six versus eight approximated lanes per sixteen. Staging the next
+query group early made the three-stage layout faster. The production
+variant uses the packed approximation on half the lanes, including
+a cutoff at −15 in base two. Masked keys still produce exact zeros.
+This changes arithmetic in the default path only.
+
+Isolate layout by giving both kernels the same exponential. The
+synthetic results then matched byte for byte, including the stress
+inputs. Times below are µs per isolated launch, with a tensor lower
+bound for comparison.
+
+| Tokens | Tensor floor | Existing layout | Three rows | Speedup |
+|---:|---:|---:|---:|---:|
+| 600 | 143.0 | 521.11 | 493.48 | 1.056× |
+| 800 | 326.6 | 1130.52 | 1123.79 | 1.006× |
+| 1000 | 633.6 | 2034.27 | 2099.11 | 0.969× |
+| 1200 | 1072.6 | 3335.89 | 3472.35 | 0.961× |
+| 1400 | 1701.4 | 5125.35 | 5521.78 | 0.928× |
+
+The isolated results suggested keeping the paired stream at 1,000
+and above when the grid permits. Warm full calls contradicted that
+choice. At 1,200 the paired stream with the new exponential took
+13,179.25 ms against 12,836.15 ms for the parent. At 1,000 it took
+8,304.15 ms against 8,202.65 for the four-stage three-row design
+in a direct comparison. The four-stage version uses one query slot
+and 231,504 shared bytes for 16 query tiles. Elsewhere in range the
+three-row kernel uses three stages with two slots. Setting
+AF3_DISABLE_QUERY_QUAD=1 restores the earlier dispatch and arithmetic.
+
+Paired default warm calls against df1b88d0, 11 passes, 200 steps,
+five samples, one ABBA warmup and one timed ABBA. These prototype
+binaries used the same three-row schedule as the selected build at
+each of the listed sizes. They exclude the failed paired-stream
+variant at 1,200. The 1,000 row uses the first four-stage prototype.
+
+| Tokens | Parent ms | Three rows ms | Saved ms |
+|---:|---:|---:|---:|
+| 600 | 3110.15 | 3045.10 | 65.05 |
+| 783 | 5217.25 | 5053.80 | 163.45 |
+| 800 | 5412.10 | 5238.70 | 173.40 |
+| 1000 | 8416.95 | 8169.55 | 247.40 |
+| 1305 | 15748.05 | 15031.75 | 716.30 |
+
+On the release build the 783 and 1,305 paired calls measured
+5,258.45 → 5,077.55 ms and 15,772.15 → 15,069.00 ms. Combining
+these with the unchanged 261 and 522 results gives a four-size
+geometric mean of 1.83800× against 28175e1. The half path retains
+1.54845×. The 261 headline remains 1.75594× and 1.51567×.
+
+ATP check using the same two-slot schedule on the prototype, 33
+bonds per structure and 40 structures per row. The largest error
+in the first set increased appreciably. The second group of seeds
+did not repeat that result. Values are ligand bond RMS errors in Å.
+
+| Tokens | Seeds | Parent mean | New mean | Parent max | New max |
+|---:|---|---:|---:|---:|---:|
+| 601 | 0–7 | 0.047332 | 0.049087 | 0.09700 | 0.14854 |
+| 601 | 8–15 | 0.046012 | 0.046521 | 0.05854 | 0.05510 |
+| 799 | 0–7 | 0.045838 | 0.047408 | 0.06108 | 0.06685 |
+
+AF3, ESMFold2 and AF2 passed cold and served gates. Seed spread
+against the main reference passed in both modes with LF_E8_SAT=1,
+anchor 42 and 12 seeds times five samples. No clipping reported.
+Mean pLDDT changes in default / half were −0.03 / +0.02 at 261,
+−0.02 / −0.02 at 522, −0.41 / +0.18 at 600 and −0.48 / +0.34
+at 800. The half instruction audits at 600 and 1,000 resolved
+53,731 and 54,426 launches with zero narrow instructions. Default
+controls found narrow instructions in 30,034 and 30,254 launches.
+
+Separate seven-size sweep against 28175e1, one warmup and two
+timed calls. Geometric means were 1.81524× and 1.56276×. All half
+output hashes matched df1b88d0, as did default at 200 and 400.
+
+| Tokens | Reference ms | Default ms | Half ms | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.8 | 607.65 | 698.45 | 1.55155 | 1.34985 |
+| 400 | 2683.3 | 1523.15 | 1775.40 | 1.76168 | 1.51138 |
+| 600 | 5493.6 | 2991.10 | 3450.45 | 1.83665 | 1.59214 |
+| 800 | 9790.2 | 5210.55 | 6083.55 | 1.87892 | 1.60929 |
+| 1000 | 15623.0 | 8191.25 | 9583.95 | 1.90728 | 1.63012 |
+| 1200 | 23465.0 | 12513.90 | 14608.45 | 1.87511 | 1.60626 |
+| 1400 | 33648.5 | 17478.10 | 20231.10 | 1.92518 | 1.66321 |
