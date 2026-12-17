@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exhaust the two unsliced query ranges using the actual AF3 mapping.
+# Exhaust the unsliced query ranges using the actual AF3 mapping.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 d=$(mktemp -d)
@@ -15,6 +15,7 @@ using std::max;
 #define __device__
 #define __forceinline__ inline
 CPP
+  sed -n '/^template<bool ROW_HEADS, int BQ>/,/^}/p' af3/src/flashpv90.cuh
   sed -n '/^template<int Q, int H, int P>/,/^}/p' af3/src/flashpv90.cuh
   cat <<'CPP'
 int main() {
@@ -46,7 +47,38 @@ int main() {
     ++tested;
   }
   printf("Balanced all %d grid lengths, every item exactly once\n", tested);
-  return tested != 128;
+  if (tested != 128) return 4;
+  tested = 0;
+  for (int n = 705; n <= 1280; ++n) {
+    const int tiles = (n + 63) / 64;
+    if (tiles % 4) continue;
+    const int groups = (n + 3) / 4, items = groups * tiles;
+    const int r = items % grid;
+    if (!r || r > grid / 2) continue;
+    const bool three = r <= grid / 8;
+    const int active = (three ? 4 : 2) * r;
+    std::vector<int> seen(items * 4);
+    int streams = 0;
+    for (int c = 0; c < grid; ++c) {
+      int load = 0, q, row, h;
+      bool trip;
+      for (int k = 0; split114<true, 64>(items, groups, tiles / 4, k, c, q, row, h, trip); ++k) {
+        if (row < 0 || row >= n || row % 4 || h < 0 || h >= 4 ||
+            q < 0 || q % 64 || q / 64 + 4 - trip > tiles) return 5;
+        ++streams;
+        for (int t = 0; t < 4 - trip; ++t) {
+          if (seen[(row + h) * tiles + q / 64 + t]++) return 6;
+          ++load;
+        }
+      }
+      if (load != 4 * (items / grid) + (c < active ? (three ? 1 : 2) : 0)) return 7;
+    }
+    if (streams != items + (three ? 3 : 1) * r ||
+        std::count(seen.begin(), seen.end(), 1) != items * 4) return 8;
+    ++tested;
+  }
+  printf("Checked %d split schedules, every query tile exactly once\n", tested);
+  return tested != 80;
 }
 CPP
 } >"$d/check.cpp"

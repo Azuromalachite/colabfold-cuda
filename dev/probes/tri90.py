@@ -304,6 +304,10 @@ def sources(root, target, short_grid=False, shape=None, long_length=0, quad=0, n
                     if not linear:
                         raise ValueError('native quad requires switchable 4x4 attention')
                     linear = ',false'
+                if 'bool SPLIT = false' in read('flashpv90') and not sliced_quad:
+                    remainder = ((quad + 3) // 4 * count) % 114
+                    if count in (12, 16, 20) and 0 < remainder <= 57:
+                        linear += ',true'
                 special = f'streamRows{16 if half else 8}_4x4K<{width},{str(quad <= 1280 or (scaled_v and not half)).lower()}{linear}>'
                 threads, smem, code = 640, 198704 if half else 206912, 45 if scaled_v else 44
             elif not half:

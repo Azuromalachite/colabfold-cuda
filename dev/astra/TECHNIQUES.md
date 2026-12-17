@@ -1109,6 +1109,41 @@ only with the native exponential. Run `bash dev/probes/quad_balance.sh`
 to verify that each item runs once and that the heaviest and
 lightest blocks differ by at most one query tile across 128 lengths.
 
+For 12, 16 and 20 query tiles, every task normally has four tiles.
+At 1,000 tokens that gives 4,000 tasks. On 114 SMs, ten blocks have
+36 tasks and the others have 35. Split the last three tasks of each
+of 30 row and head groups into four triples. Now 40 blocks have
+33 quads and three triples, and the rest have 35 quads. Peak work
+drops from 144 to 141 tiles per block at a cost of 30 extra K/V reads.
+
+WARP generalized this schedule to other remainders. On the PCIe
+card, let `r` be the remainder after dividing tasks by 114.
+For 1–14 use the three-triple schedule above. For 15–57 split
+only `r` groups, giving the first `2r` blocks two triples each.
+This trades one extra tile of peak work for fewer reads when
+`r` is 15–28. Keep the original specialization for all other cases.
+The CPU test also checks every tile and the K/V read count for
+all 80 eligible lengths.
+
+The isolated kernel geometric means over these 80 lengths in four
+modes were 1.026x for 12 tiles, 1.016x for 16 and 1.010x for 20.
+All 320 comparisons matched on four checks per arm. These means
+use the first measurements, including 14 slower results.
+
+In paired full folds with the default exponential, 724 and 1,232
+tokens saved 30.35 and 43.40 ms in 8-bit. At 764 tokens, 16-bit
+saved 26.55 ms. At 1,000 tokens, the savings were 36.20 ms in 8-bit
+and 43.15 ms in 16-bit. All 19 files matched on every call.
+These comparisons use one timed ABBA or BAAB block per case.
+
+To reproduce a single kernel comparison, add `--native-quad` for the default exponential or
+omit it for the packed one.
+
+```bash
+FLASH_VARY=1 python3 dev/probes/tri90.py flash-stream --quad --native-quad \
+  --lengths 1000 --against 19f353f5 --check --check-repeats 4 --lock /tmp/cf-lock
+```
+
 At an FP8 triangle pitch of 1,408 the 114-SM path prefers the
 zero-workspace cuBLASLt tile 29 when the requested configuration
 is among the successful candidates. Otherwise it keeps the original

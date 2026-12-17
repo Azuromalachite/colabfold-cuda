@@ -1,3 +1,44 @@
+// For 12, 16 or 20 tiles per row and head, the default groups are
+// all quads. Redistribute the partial last round on 114 SMs. Replace
+// the last three quads of each selected group with four triples.
+// Each extra stream trades one more K/V read for a shorter last round.
+template<bool ROW_HEADS, int BQ>
+__host__ __device__ __forceinline__ bool split114(
+    int items, int groups, int quads, int k, int c,
+    int& q0, int& row0, int& h, bool& isTrip) {
+  constexpr int G = 114;
+  const int rounds = items / G, r = items % G;
+  // With 3r splits, 4r CTAs finish with three triples (+1 tile).
+  // Above G/8 use r splits and two triples (+2 tiles) to limit traffic.
+  const int steps = r <= G / 8 ? 3 : 2;
+  const int split = steps == 3 ? 3 * r : r;
+  const int active = split + r;
+  const int j = k - (rounds + 1 - steps);
+  if (j >= steps || (j == steps - 1 && c >= active)) return false;
+  isTrip = j >= 0 && c < active;
+  const int first = groups * 4 - split;
+  int group;
+  if (isTrip) {
+    const int t = j * active + c;
+    group = first + t / 4;
+    q0 = ((quads - 3) * 4 + 3 * (t % 4)) * BQ;
+  } else {
+    // Compact the remaining quads past slots assigned to triples.
+    const int t = G * k + c - (j >= 0 ? (j + 1) * active : 0);
+    const int begin = first * quads;
+    if (quads > 3 && t >= begin) {
+      group = first + (t - begin) / (quads - 3);
+      q0 = (t - begin) % (quads - 3) * 4 * BQ;
+    } else {
+      group = t / quads;
+      q0 = t % quads * 4 * BQ;
+    }
+  }
+  if constexpr (ROW_HEADS) { row0 = 4 * (group / 4); h = group % 4; }
+  else { row0 = 4 * (group % groups); h = group / groups; }
+  return true;
+}
+
 // Balance the number of 64-query tiles per CTA on 114 SMs.
 // Adapted from WARP #225. q=4 uses an XOR prefix since 114 mod 4 is 2.
 template<int Q, int H, int P>
@@ -272,7 +313,7 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
 #endif
 
 // FP16 Q/K, two K/V stages.
-template <int LAST, bool ROW_HEADS, bool LINEAR>
+template <int LAST, bool ROW_HEADS, bool LINEAR, bool SPLIT = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p) {
 #if LF_FL90
   constexpr int D = 32, NST = 2, QSLOTS = 1;
@@ -312,6 +353,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip) -> bool {
     const int c = blockIdx.x;
+    if (SPLIT && G == 114)
+      return split114<ROW_HEADS, BQ>(p.items, rg4, qtp, k, c, q0, row0, h, isTrip);
     int item;
     if (G == 114 && heads == 4 && p.rows == n && (qt1 == 13 || (qt1 == 19 && !LINEAR))) {
       if (c + k * 114 >= p.items) return false;
@@ -511,7 +554,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 }
 
 // E4M3 Q/K, FP16 V and bias, three K/V stages.
-template <int LAST, bool ROW_HEADS, bool LINEAR>
+template <int LAST, bool ROW_HEADS, bool LINEAR, bool SPLIT = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
 #if LF_FL90
   constexpr int D = 32, NST = 3, QSLOTS = 1;
@@ -552,6 +595,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip) -> bool {
     const int c = blockIdx.x;
+    if (SPLIT && G == 114)
+      return split114<ROW_HEADS, BQ>(p.items, rg4, qtp, k, c, q0, row0, h, isTrip);
     int item;
     if (G == 114 && heads == 4 && p.rows == n && (qt1 == 13 || (qt1 == 19 && !LINEAR))) {
       if (c + k * 114 >= p.items) return false;
@@ -720,10 +765,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #endif
 }
 
-template <int LAST, bool E8, bool ROW, bool LINEAR>
+template <int LAST, bool E8, bool ROW, bool LINEAR, bool SPLIT = false>
 inline void launchScaledQuad(const Params& p, int sms) {
   constexpr int bytes = E8 ? 206912 : 198704;
-  auto fn = E8 ? streamRows8_4x4K<LAST, ROW, LINEAR> : streamRows16_4x4K<LAST, ROW, LINEAR>;
+  auto fn = E8 ? streamRows8_4x4K<LAST, ROW, LINEAR, SPLIT> : streamRows16_4x4K<LAST, ROW, LINEAR, SPLIT>;
   static LF_TLS bool ready = false;
   if (!ready) {
     CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
@@ -732,19 +777,28 @@ inline void launchScaledQuad(const Params& p, int sms) {
   fn<<<sms, 640, bytes, STREAM>>>(p);
 }
 
-template <bool E8, bool ROW, bool LINEAR>
+template <bool E8, bool ROW, bool LINEAR, bool SPLIT = false>
 inline void quadGrid(const Params& p, int sms) {
   const int last = (p.n - 1) % BK + 1;
-  if (last <= 16) launchScaledQuad<16, E8, ROW, LINEAR>(p, sms);
-  else if (last <= 32) launchScaledQuad<32, E8, ROW, LINEAR>(p, sms);
-  else if (last <= 48) launchScaledQuad<48, E8, ROW, LINEAR>(p, sms);
-  else launchScaledQuad<64, E8, ROW, LINEAR>(p, sms);
+  if (last <= 16) launchScaledQuad<16, E8, ROW, LINEAR, SPLIT>(p, sms);
+  else if (last <= 32) launchScaledQuad<32, E8, ROW, LINEAR, SPLIT>(p, sms);
+  else if (last <= 48) launchScaledQuad<48, E8, ROW, LINEAR, SPLIT>(p, sms);
+  else launchScaledQuad<64, E8, ROW, LINEAR, SPLIT>(p, sms);
 }
 
 // The packed exponential lifts probabilities by 16. Both V and the
 // denominator tile must use the reciprocal scale in that specialization.
 template <bool E8, bool ROW>
 inline void scaledGrid(const Params& p, int sms, bool scaledV) {
+  if constexpr (ROW) {
+    const int tiles = (p.n + BQ - 1) / BQ, r = p.items % 114;
+    if (sms == 114 && p.heads == 4 && p.rows == p.n &&
+        tiles % 4 == 0 && tiles >= 12 && tiles <= 20 && r > 0 && r <= 57) {
+      if (scaledV) quadGrid<E8, ROW, true, true>(p, sms);
+      else quadGrid<E8, ROW, false, true>(p, sms);
+      return;
+    }
+  }
   if (scaledV) quadGrid<E8, ROW, true>(p, sms);
   else quadGrid<E8, ROW, false>(p, sms);
 }
