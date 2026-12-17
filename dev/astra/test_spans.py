@@ -37,6 +37,8 @@ class SpanTest(unittest.TestCase):
     def test_peer_stream(self):
         for flash, transition in (("queryQuadK", "goutTrans90K"),
                                   ("streamRows8_4x2K", "goutTrans3K"),
+                                  ("streamRows8_4x4K", "goutTrans3K"),
+                                  ("streamRows16_4x4K", "goutTrans3F16K"),
                                   ("streamRows16_4x2K", "goutTrans3F16K")):
             peer = (line.replace("flash90K", flash).replace("goutTrans90K", transition)
                     for line in trace())

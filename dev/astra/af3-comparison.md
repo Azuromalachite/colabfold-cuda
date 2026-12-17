@@ -147,3 +147,68 @@ ASTRA took 10.5% / 8.2% longer than NEON and 3.8% / 1.0%
 longer than Opus. Diffusion alone accounts for 37.55 / 41.35 ms
 against NEON. Against Opus the trunk is the biggest difference.
 Stage medians exclude other overhead and need not sum to totals.
+
+### After atom aggregation, refreshed peer binaries
+
+ASTRA 348c36d8 and NEON 1e9eed7a on the same PCIe H100 with
+each branch's pinned cpp. Warm, 11 passes, 200 steps and five
+samples. Three ABBA blocks at 261 and one at 600 and 1000.
+The longer inputs are from the seven-size MSA grid. The table
+uses median totals in ms. The two right columns give the time
+ASTRA spent above NEON for each stage.
+
+| Tokens | Mode | ASTRA | NEON | Trunk difference | Diffusion difference |
+|---:|---|---:|---:|---:|---:|
+| 261 | Default | 761.90 | 691.50 | 30.40 | 29.55 |
+| 261 | Half | 887.50 | 823.30 | 22.60 | 36.75 |
+| 600 | Default | 2966.95 | 2723.65 | 156.40 | 73.65 |
+| 600 | Half | 3454.00 | 3265.75 | 116.50 | 62.70 |
+| 1000 | Default | 8150.75 | 7395.60 | 553.00 | 163.30 |
+| 1000 | Half | 9557.60 | 8973.90 | 418.05 | 124.70 |
+
+CUPTI on separate warm 1000-token batch calls. Mean µs across
+423 pairformer intervals from the final nine graph replays.
+NEON ran streamRows8_4x4K and streamRows16_4x4K. ASTRA ran
+queryQuadK and flash90K. The first interval includes both
+triangles and the input to row attention.
+
+| Mode and branch | Through row input | Row | Bridge | Column | Transition |
+|---|---:|---:|---:|---:|---:|
+| Default ASTRA | 3137.2 | 2271.5 | 871.2 | 2287.3 | 1041.5 |
+| Default NEON | 2830.9 | 2102.9 | 900.3 | 2127.1 | 945.1 |
+| Half ASTRA | 4234.6 | 2468.7 | 987.2 | 2490.2 | 1243.0 |
+| Half NEON | 4137.3 | 2336.3 | 980.0 | 2362.3 | 1167.7 |
+
+Together row and column attention cost 328.8 / 260.3 µs extra.
+Over 528 pairformer blocks that corresponds to about 174 / 137 ms.
+The next largest default gap is the triangle and row input interval
+at 306.3 µs. The default bridge was already faster here.
+
+In diffusion, dev/astra/spans.py --diffusion measured 4600 adjacent
+token attention completions in each trace. At 1000 tokens the
+mean interval was 272.0 vs 241.4 µs default and 308.1 vs 285.7
+half. The token attention itself cost 85.7 vs 86.7 and 87.3 vs
+89.8 µs. The gap here comes from the projections and normalization
+between token attention calls. Raw kernel durations include overlap.
+
+Repeated the 261 comparison against Opus 452ae91a. The PCIe card
+ran faster during this ABBA set. Use the paired ASTRA controls.
+
+| Mode | Build | Trunk ms | Diffusion ms | Confidence ms | Total ms |
+|---|---|---:|---:|---:|---:|
+| Default | ASTRA | 332.20 | 380.50 | 13.45 | 738.80 |
+| Default | Opus | 315.25 | 384.10 | 11.20 | 717.60 |
+| Half | ASTRA | 386.60 | 462.45 | 15.40 | 873.25 |
+| Half | Opus | 377.35 | 474.05 | 13.65 | 870.75 |
+
+ASTRA took 3.0% / 0.3% longer than Opus. In half, diffusion saved
+11.35–12.20 ms across the three blocks while the trunk cost
+7.40–9.80 ms. Against NEON, ASTRA took 10.2% / 7.8% longer.
+These results compare latency only.
+
+At 261, half audits resolved all 51,377 NEON and 51,119 Opus
+launches with no narrow instructions. In default, LF_E8_SAT=1 on
+NEON flagged 8 of 9,621,504,000 bytes at the ceiling in the gated
+denoiser transition (down8Scale). Reproduced at seed 0 without
+the instruction tracer. ASTRA did not flag clipping. This is a
+scale diagnostic and does not establish an accuracy difference.
