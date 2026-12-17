@@ -50,3 +50,35 @@ blocks improved on one (9.93 versus 11.54 µs) but cuBLAS took
 groups and 192 rows gave 17.23 µs, versus 17.41 µs for cuBLAS
 and an 8.33 µs tensor estimate. Three groups and 256 rows took
 20.80 µs. These are isolated projection results only.
+
+## Compare two nonfinite checks in a captured projection
+
+The [guard probe](hacc_guard.py) extracts the 192 × 256 persistent
+projection from WARP commit `e90c752c`. Fetch `opus-55-opt-h100` if
+that commit is missing locally. The script builds both variants from
+the same kernel. It needs no model files.
+
+```bash
+python3 dev/probes/hacc_guard.py /tmp/hacc-guard
+for rows in 2624 3008 4000 5008 6000 7008; do
+  for pdl in 0 1; do
+    flock /tmp/cf-lock env PDL=$pdl /tmp/hacc-guard "$rows"
+  done
+done
+```
+
+A checks both FP16 exponents in each packed word. B takes a balanced
+tree of packed absolute maxima with NaN propagation before checking
+the exponents once. Sign bits have no effect on the predicate. The
+original store, live-row test and sticky atomic remain in both arms.
+The harness checks a finite input, a NaN confined to the padded row,
+a live NaN, overflow and varied input. It also compares the bytes
+from all 24 graph nodes with distinct output buffers.
+
+Each line gives rows followed by microseconds per projection in
+ABBA BAAB order. The graph uses 24 weight buffers, K=768 and N=3072.
+Each timing window covers 20 replays after 100 alternating warmups.
+The launch grid is capped at 114 SMs. On H100 PCIe with CUDA 12.8 the
+two arms used 108 and 109 registers respectively with no spills.
+This probe measures the guard change within a half-accumulation
+kernel. Use the full model for precision and end-to-end decisions.
