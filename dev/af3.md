@@ -18032,3 +18032,94 @@ Geometric mean 1.83298× / 1.56960×, previously 1.82762× /
 1.56912×. At 200 half, the independent run was 16.15 ms slower
 than the prior sweep. The paired comparison at the same size
 saved 4.20 ms. Treat the independent half mean as flat.
+
+### H100 PCIe, shifted softmax for four-row pair attention
+
+Adapted the four-row traversal from NEON 1e9eed7a to ASTRA's
+unscaled V layout. A producer warpgroup loads K and V once for
+three or four query tiles. Four consumer warpgroups share the
+bias across rows. The FP16 accumulator holds 32 result columns
+and eight columns of sums in the same WGMMA. E4M3 Q/K have three
+K/V stages. Half Q/K have two. This changes rounding in both modes.
+
+The first version shifted each log2 maximum by six and tested for
+an increase above the unshifted maximum plus four. Keeping separate
+thresholds cost 8 B of spill stores and 16 B of loads at 1000 half.
+Tried hardware exponentiation throughout, moving the shift into
+the peak update, then using the shifted peak itself as the threshold.
+With a shift of four, all probabilities are bounded by one and the
+common path only subtracts the stored peak. The running numerator
+and sum are rescaled together on updates. Alternate packed hardware
+and quadratic exponentials. Both 1000-token specializations compiled
+with 96 registers and zero spills. No change to the V writer.
+
+Warm full-fold screen against 803cdbee, one timed ABBA after a
+warmup ABBA, 11 passes, 200 steps, five samples. Savings in ms.
+The first version and the final arithmetic used separate controls.
+
+| Tokens | First default | First half | Shift 4 default | Shift 4 half |
+|---:|---:|---:|---:|---:|
+| 600 | 15.05 | 4.60 | 43.30 | 29.65 |
+| 800 | 23.55 | -7.65 | 59.95 | 38.45 |
+| 1000 | 14.25 | 76.40 | 88.20 | 139.15 |
+
+Rebuilt with a per-worker nonfinite flag checked before leaving the
+trunk. Set AF3_DISABLE_SCALED_QUAD=1 to revert. The standalone
+tri90 --quad probe uses the parent's two-query half kernels at 600
+and 800 and the three-row FP8 kernel. Set each launch's item count
+independently, even when both arms use four-row maps. Earlier
+comparisons to the generic parent or with a shared work count
+were discarded. At 1000 half the candidate took 2110 µs against
+an 800 µs tensor floor (2.64×), relative L2 0.00183. Default took
+2071 µs against 632 µs (3.28×), relative L2 0.00838. Synthetic
+inputs change rescale frequency. The default probe lost 0.9%
+while full-fold trunk time improved 92.45 ms.
+
+At 1400 half the shifted version saved 278.25 ms (20240.20 to
+19961.95). Default lost 420.15 ms (17436.80 to 17856.95), with
+408 ms in the trunk. Keep the prior FP8 three-row path above 1280,
+where the number of query groups increases from five to six.
+Limit both paths to AF3 protein grids on 114 SMs. Half runs at
+577–1400, FP8 at 577–1280. Mixed complexes retain the old dispatch.
+
+Release checks passed on AF3, EF2 and AF2, cold and served.
+Against 28175e1, 12 seeds × 5 samples per input with anchor 42
+passed seedspread in both modes. Mean pLDDT changes, default /
+half, were −0.04 / +0.02 at 261, −0.31 / +0.14 at 600 and
+−0.55 / +0.37 at 800. No LF_E8_SAT clipping. The half instruction
+audit resolved all 54023 launches at 261 and 53931 at 600 with
+zero narrow instructions. Positive controls found 22 and 18
+narrow kernels. The ATP mixed-input control at 601 tokens used
+eight seeds with five samples apiece. Mean ligand bond RMS errors
+were 0.04909 Å default and 0.04555 Å half. The default maximum
+0.14854 Å also occurred in the prior 601-token audit above.
+
+Warm 11-pass folds, five samples and 200 diffusion steps, one MSA
+complex per call. Median of two timed calls after warmup, ms.
+
+| Tokens | 28175e1 | Default | Half |
+|---:|---:|---:|---:|
+| 200 | 942.80 | 589.25 | 682.55 |
+| 400 | 2683.30 | 1502.00 | 1772.15 |
+| 600 | 5493.60 | 2929.85 | 3399.05 |
+| 800 | 9790.20 | 5050.65 | 5981.20 |
+| 1000 | 15623.00 | 7976.75 | 9325.60 |
+| 1200 | 23465.00 | 12034.00 | 13869.10 |
+| 1400 | 33648.50 | 17412.55 | 19737.05 |
+
+Seven-size geometric mean versus 28175e1 1.85880× / 1.59908×.
+
+Four-size comparison to 28175e1. Carry forward the unchanged 261
+and 522 cases. The timings are paired medians in ms.
+
+| Tokens | Default | Half |
+|---:|---:|---:|
+| 261 | 737.45 | 883.40 |
+| 522 | 2281.85 | 2693.90 |
+| 783 | 4887.35 | 5817.90 |
+| 1305 | 14989.00 | 17234.65 |
+
+Geometric mean 1.89237× / 1.60433×.
+The paired 783-token fold saved 120.20 / 291.00 ms. At 1305 the
+unchanged default was within 3.75 ms and half saved 997.70 ms,
+of which 964.35 ms was in the trunk.

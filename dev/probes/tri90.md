@@ -878,3 +878,28 @@ for mode in flash16 flash-stream; do
       --grid-rows 256 --short-batches --check --check-repeats 3
 done
 ```
+
+## Four-query pair attention
+
+Use a single full grid per invocation. For example, with the scaled
+four-row kernel in the working tree, compare to the preceding dispatch.
+
+```bash
+export FLASH_VARY=1 FLASH_QBIAS=1
+python3 dev/probes/tri90.py flash16 --quad --against 803cdbee --lengths 600 --relative
+python3 dev/probes/tri90.py flash-stream --quad --against 803cdbee --lengths 1000 --relative
+```
+
+At 577–1400 tokens, `--quad` selects the extracted kernel even if
+the model's runtime guards would choose another path. For 8-bit at
+577–832 use `flash8` for a final tile of 1–16 keys and `flash8-full`
+otherwise. Each arm gets its own TMA maps and work count. In the
+parent this includes three-row FP8 and two-query FP16 kernels.
+The printed floor describes the candidate.
+
+Use `--check` for an exact comparison. For changed arithmetic,
+`--relative` reports the L2 norm of the difference divided by the
+reference norm and the maximum absolute difference in FP16 outputs.
+It rejects nonfinite differences and a zero reference norm. It sets
+no acceptance threshold. Recheck with full folds and the seed-spread
+test. Synthetic logits can change how often the softmax rescales.

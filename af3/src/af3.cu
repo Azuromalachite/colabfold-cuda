@@ -441,6 +441,13 @@ static int foldMain(int argc, char** argv) {
 
   // target_feat from the batch: per-atom conditioning and the atom cross-attention encoder.
   int tokens = (int)M.meta("batch.tokens");
+  fl90::scaledQuad = nullptr;
+  if (tin90::af3 && tokens >= 577 && tokens <= 1400 && ccMajor() == 9 && !getenv("AF3_DISABLE_SCALED_QUAD")) {
+    static LF_TLS unsigned* flag = nullptr;
+    if (!flag) CK(cudaMalloc(&flag, sizeof(unsigned)));
+    CK(cudaMemsetAsync(flag, 0, sizeof(unsigned), STREAM));
+    fl90::scaledQuad = flag;
+  }
   FOLD_CACHE_BYTES = familyCacheBytes();      // (before anything asks the room: trunk.cuh)
   // (on one GPU the fit check comes first, before the atom encoder and a language model's tower: asked after them, an
   // input far past the card ran out in them instead of being refused - OpenDDE and chai-1 at 20,000 tokens on an A100)
@@ -748,6 +755,15 @@ static int foldMain(int argc, char** argv) {
     if (!TRUNK_PAIR16) pairToF32(t);  // (a bf16 trunk's pair, for the heads, the sampler and the confidence head)
     else if (t.prevPair) { CK(cudaFreeAsync(t.prevPair, STREAM)); t.prevPair = nullptr; ++MEM_GEN; }   // (pairToF32's other half)
     releaseConcatCopies(); memReport("trunk");
+    if (fl90::scaledQuad) {
+      unsigned bad = 0;
+      CK(cudaMemcpyAsync(&bad, fl90::scaledQuad, sizeof(bad), cudaMemcpyDeviceToHost, STREAM));
+      CK(cudaStreamSynchronize(STREAM));
+      if (bad) {
+        fprintf(stderr, "AF3 nonfinite pair attention. Retry with AF3_DISABLE_SCALED_QUAD=1.\n");
+        lfExit(1);
+      }
+    }
     auto f1 = clock();
     if (STAGES) {     // the trunk's stages, then the diffusion's below
       double total = 0; for (auto& [k, v] : STAGE_MS) total += v;

@@ -52,6 +52,7 @@ struct Params {
   void* out; const float* qBias;
   size_t outRowStride, outPosStride;
   int n, heads, rows, items; float scale, outSc;
+  unsigned* pvBad = nullptr;
   bool noGate;               // (GATE_OUT: no gate tiles, O left ungated)
 };
 
@@ -1357,6 +1358,7 @@ constexpr int mixedStages(bool e8, int capacity, int last) {
 #ifdef LF_AF3_RING
 #include "flashpair90.cuh"
 #include "flashquad90.cuh"
+#include "flashpv90.cuh"
 #endif
 
 // where it runs: a compute capability 9.0 card in a build that holds the kernels, and a grid big enough to fill the persistent
@@ -1571,6 +1573,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
         };
 #ifdef LF_AF3_RING
+        if (scaledQuad && rb && sms == 114 && heads == 4 && r == (size_t)n && p.noGate &&
+            !GATE_OUT.k8 && n >= 577 && n <= 1400) {
+          p.pvBad = scaledQuad;
+          p.items = ((qt1 + 3) / 4) * rg4 * heads;
+          kvMap(p.mk8, BK, 4);
+          p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
+                              dims, strides, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_64B);
+          if (n <= 1280) scaledGrid<false, true>(p, sms);
+          else scaledGrid<false, false>(p, sms);
+          continue;
+        }
         if (pairStream && rb && sms == 114 && heads == 4 && r == (size_t)n && p.noGate && !GATE_OUT.k8 &&
             (qt1 == 10 || qt1 == 13) && (n - 1) % BK >= 16 && (n - 1) % BK < 32) {
           kvMap(p.mk8, BK, 4);
@@ -1650,6 +1663,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
             p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
 #ifdef LF_AF3_RING
+            // The six-group FP8 schedule loses to the three-row kernel.
+            if (scaledQuad && rb && sms == 114 && heads == 4 && r == (size_t)n && n >= 577 && n <= 1280) {
+              p.pvBad = scaledQuad;
+              p.mk8 = p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W,
+                                         dims8, strides8, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_32B);
+              p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
+                                 dims, strides, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_64B);
+              p.items = ((qt1 + 3) / 4) * rg4 * heads;
+              scaledGrid<true, true>(p, sms);
+              continue;
+            }
             if (queryQuad && rb && sms == 114 && heads == 4 && r == (size_t)n && n >= 577 && n <= 1400) {
               p.mk8 = p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W,
                                          dims8, strides8, {32, 64, 3}, CU_TENSOR_MAP_SWIZZLE_32B);

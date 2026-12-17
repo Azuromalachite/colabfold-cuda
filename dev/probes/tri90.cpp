@@ -12,6 +12,16 @@
 #include <vector>
 #include "params.h"
 
+// Keep the CPU driver usable with compilers lacking _Float16.
+static float readHalf(const void* ptr) {
+  uint16_t bits;
+  std::memcpy(&bits, ptr, sizeof(bits));
+  const int e = (bits >> 10) & 31, m = bits & 1023;
+  if (e == 31) return NAN;
+  const float v = e ? std::ldexp(float(1024 + m), e - 25) : m * 0x1p-24f;
+  return bits & 0x8000 ? -v : v;
+}
+
 static void check(CUresult rc, int line) {
   if (rc == CUDA_SUCCESS) return;
   const char* msg = nullptr;
@@ -111,7 +121,8 @@ struct Kernel {
 };
 
 int main(int argc, char** argv) {
-  const bool compare = argc == 6 && std::string(argv[5]) == "--check";
+  const bool relative = argc == 6 && std::string(argv[5]) == "--relative";
+  const bool compare = relative || (argc == 6 && std::string(argv[5]) == "--check");
   if (argc != 4 && argc != 5 && !compare) return 2;
   const std::string name = argv[1];
   const int n = std::atoi(argv[2]);
@@ -291,7 +302,7 @@ int main(int argc, char** argv) {
       filled += count;
     }
   };
-  fl90::Params att{}, alt{};
+  fl90::Params att{}, alt{}, quad[2]{};
   CUtensorMap gridBias[2]{};
   const unsigned gridStride = (L + 7) / 8 * 8, alignedGridStride = (L + 31) / 32 * 32;
   const bool bothSliced = std::getenv("TRI90_BOTH_SLICED") != nullptr;
@@ -422,6 +433,20 @@ int main(int argc, char** argv) {
       p.mq8 = tiled(data, hf, {4*W,L,rows}, {32,64,depth}, CU_TENSOR_MAP_SWIZZLE_NONE);
     };
     streamMaps(att, qkvg, R);
+    if ((grid16 || name == "flash-stream" || wide || name == "flash8") && n >= 577 && n <= 1400) {
+      for (unsigned r : {3u, 4u}) {
+        auto& p = quad[r - 3];
+        p = att;
+        p.mb = gridBias[1];
+        if (grid16) {
+          kvMap(p.mk8, qkvg, R, 64, r);
+          p.mq8 = tiled(qkvg, hf, {4*W,L,R}, {32,64,r}, CU_TENSOR_MAP_SWIZZLE_64B);
+        } else {
+          p.mq8 = p.mk8 = tiled(qkvg, u8, {8*W,L,R}, {32,64,r}, CU_TENSOR_MAP_SWIZZLE_32B);
+          p.mq = tiled(qkvg, hf, {4*W,L,R}, {32,64,r}, CU_TENSOR_MAP_SWIZZLE_64B);
+        }
+      }
+    }
     // Retain full QKV and output storage. By default slice only the candidate's
     // attention launches so both arms visit all rows of the same grid.
     if (const char* chunk = std::getenv("TRI90_FLASH_SLICE")) {
@@ -716,6 +741,16 @@ int main(int argc, char** argv) {
       f.tm_w = k.layout == 64 ? map64 : map32;
     }
 #ifdef FLASH_PROBE
+    if (k.layout == 42 || k.layout == 43 || k.layout == 44) {
+      auto& p = quad[k.layout == 43 ? 0 : 1];
+      const int groups = k.layout == 42 ? (qt + 1) / 2 : (qt + 3) / 4;
+      const int rows = k.layout == 43 ? 3 : 4;
+      p.items = groups * ((gridRows + rows - 1) / rows) * heads;
+      args[0] = &p;
+      CK(cuLaunchKernel(k.fn, sms,1,1, k.threads,1,1, k.smem, nullptr,args,nullptr));
+      args[0] = param;
+      return;
+    }
     if (k.oddTail && (sms != 114 || (qt != 19 && qt != 21) || k.layout != 2)) std::exit(2);
     if (grid16 || name == "flash-stream") att.mb = alt.mb = gridBias[k.alignedGrid];
     if (!slices.empty() && (bothSliced || &k == &kernels.back())) {
@@ -828,7 +863,7 @@ int main(int argc, char** argv) {
   const bool pairedToken = token && (kernels.back().layout == -2 || kernels.back().layout == -5);
   const bool stream12 = wide && qt == 12 && kernels.back().layout == 2;
   const int reportBlocks = stream12 ? sms : pairedToken ? 80 * ((qt + 1) / 2) : blocks;
-  if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, balanced ? sms : mixed ? 112 : keep ? n*heads : reportBlocks, n - (qt - 1)*64);
+  if (flash) std::printf("%s n=%d blocks=%d last_keys=%d", name.c_str(), n, (kernels.back().layout >= 42 && kernels.back().layout <= 44) ? sms : balanced ? sms : mixed ? 112 : keep ? n*heads : reportBlocks, n - (qt - 1)*64);
 #ifdef TRANS_PROBE
   else if (gateTrans) std::printf("%s n=%d start=%u count=%u tiles=%d pack=%d", name.c_str(), n, offset, count,
                                   kernels.back().layout ? packed.pairs : tiles, kernels.back().layout);
@@ -932,6 +967,14 @@ int main(int argc, char** argv) {
     tensor = scores * (64/(gated ? 703.3e6 : 371.6e6) + 72/371.6e6);
     hbm = (channels*(gated ? 5 : 8) + double(n)*n*8)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;
     l2 = (channels*((gated ? 2 : 4) + (gated ? 3 : 4)*sets) + double(n)*n*(triple ? n : (n+1)/2)*8) / (78000.*sms);
+  } else if (kernels.back().layout == 43 || kernels.back().layout == 44) {
+    const int rows = kernels.back().layout - 40, sets = (qt + 3) / 4;
+    const int tail = ((n - 1) % 64 / 16 + 1) * 16;
+    const double scores = double((gridRows+rows-1)/rows*rows)*heads*64*qt*((qt-1)*64+tail);
+    const double channels = double(gridRows)*n*128;
+    tensor = scores * (grid16 ? 72/371.6e6 : 32/703.3e6 + 40/371.6e6);
+    hbm = (channels*(grid16 ? 6 : 4)+double(n)*n*8)/1.949e6 + channels*2/1.986e6;
+    l2 = (channels*(grid16 ? 2+4*sets : 1+3*sets)+biasBytes(rows))/(78000.*sms);
   } else if (mixed) {
     // Adjacent pairs of query tiles share K/V over two rows each. The
     // last query tile runs over four rows with a single bias plane.
@@ -1038,16 +1081,31 @@ int main(int argc, char** argv) {
             }
             continue;
           }
+          double err = 0, norm = 0;
+          float maximum = 0;
           for (size_t pos = 0; pos < out.bytes; pos += a.size()) {
             size_t bytes = std::min(a.size(), out.bytes - pos);
             CK(cuMemcpyDtoH(a.data(), refs[i] + pos, bytes));
             CK(cuMemcpyDtoH(b.data(), out.ptr + pos, bytes));
-            if (std::memcmp(a.data(), b.data(), bytes)) {
+            if (relative) {
+              for (size_t j = 0; j < bytes; j += 2) {
+                const float value = readHalf(a.data() + j);
+                const float diff = value - readHalf(b.data() + j);
+                if (!std::isfinite(diff)) return 1;
+                err += diff * diff;
+                norm += value * value;
+                maximum = std::max(maximum, std::abs(diff));
+              }
+            } else if (std::memcmp(a.data(), b.data(), bytes)) {
               auto diff = std::mismatch(a.begin(), a.begin() + bytes, b.begin());
               std::fprintf(stderr, " %s run %d output %zu differs at byte %zu\n",
                            arm ? "candidate" : "reference", rep + 1, i, pos + (diff.first - a.begin()));
               return 1;
             }
+          }
+          if (relative) {
+            if (!(norm > 0)) return 1;
+            std::printf(" relL2 %.7f max %.6f", std::sqrt(err/norm), maximum);
           }
         }
       }
@@ -1058,7 +1116,7 @@ int main(int argc, char** argv) {
     }
     for (auto ref : refs) CK(cuMemFree(ref));
     if (repeats > 1) std::printf(" checks/arm=%d", repeats);
-    std::printf(" byte-identical");
+    if (!relative) std::printf(" byte-identical");
   }
   // Check for a median split across clock states using all timed launches.
   if (shortBatches && kernels.size() == 2) {

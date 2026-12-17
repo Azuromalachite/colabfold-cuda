@@ -59,10 +59,10 @@ TARGETS = {
 }
 
 
-def sources(root, target, short_grid=False, shape=None, long_length=0):
+def sources(root, target, short_grid=False, shape=None, long_length=0, quad=0):
     """Select device definitions by name, leaving weight loading and host dispatch out."""
     def read(name):
-        path = ('af3/src/' if name in ('diffusion', 'pairtrack', 'gin256', 'gin90', 'flash', 'flash90', 'tok90', 'diffpdl', 'trans90', 'gout90') else 'ef2/src/') + name + '.cuh'
+        path = ('af3/src/' if name in ('diffusion', 'pairtrack', 'gin256', 'gin90', 'flash', 'flash90', 'flashpair90', 'flashquad90', 'flashpv90', 'tok90', 'diffpdl', 'trans90', 'gout90') else 'ef2/src/') + name + '.cuh'
         if isinstance(root, Path):
             return (root / path).read_text()
         return subprocess.check_output(['git', 'show', root + ':' + path], cwd=ROOT, text=True)
@@ -266,12 +266,44 @@ def sources(root, target, short_grid=False, shape=None, long_length=0):
             tail = str(short_keys).lower()
             layout = f'{rows},{stages},64,{gate},{share},{gate},false,{gate}'
             kernel = f'flash90K<{rows},{stages},{output},1,64,{gate},{share},{gate},false,false,{gate},{tail},8,true>'
+        # Give older grid kernels the same null diagnostic pointer as the
+        # new kernels, in both the driver argument and the generated cubin.
+        if 'unsigned* pvBad' not in hopper:
+            hopper = hopper.replace('  bool noGate;', '  unsigned* pvBad = nullptr;\n  bool noGate;', 1)
         abi += '#define FLASH_PROBE 1\nnamespace fl90 {\n' + struct(hopper, 'Params') + '}\n'
         body = headers + '#define LF_TLS thread_local\n'
         body += section(flash, 'constexpr float LOG2E', ';') + ';\n'
         body += section(flash, '__device__ __forceinline__ __half2 asH2', '// every one of these')
         body += section(flash, '__device__ __forceinline__ uint32_t ex2h2', '\n}') + '\n}\n'
         body += section(hopper, '#include <cuda.h>', '// where it runs:')
+        if quad:
+            # Compile the exact specialization, including the parent's two-query
+            # path at 600 and 800. The host needs a different grid for each arm.
+            count = (quad + 63) // 64
+            width = (quad - 1) % 64 // 16 * 16 + 16
+            half = target == 'flash16'
+            has_pv = '#include "flashpv90.cuh"' in hopper
+            pair = half and count in (10, 13) and width == 32
+            if has_pv or pair:
+                body += read('flashpair90').split('template <int LAST, bool SOLO>')[0]
+            if has_pv or not half:
+                body += read('flashquad90').split('template <int LAST, bool DEEP = false>')[0]
+            if has_pv:
+                body += read('flashpv90').split('template <int LAST, bool E8, bool ROW>')[0]
+                special = f'streamRows{16 if half else 8}_4x4K<{width},{str(quad <= 1280).lower()}>'
+                threads, smem, code = 640, 198704 if half else 206912, 44
+            elif not half:
+                special = f'queryQuadK<{width},{str(count == 16).lower()}>'
+                threads, smem, code = 512, 231504 if count == 16 else 204880, 43
+            elif pair:
+                special = f'streamRows16_4x2K<32,{str(count == 13).lower()}>'
+                threads, smem, code = 640, 215120, 42
+            else:
+                special = None
+            if special:
+                body += f'\ntemplate __global__ void {special}(const __grid_constant__ Params);\n'
+                body += f'extern "C" __device__ __constant__ int config[] = {{{threads},{smem},sizeof(Params),{code},0,0,1}};\n}}\n'
+                return body, abi
         if target.startswith('flash-token'):
             tok = read('tok90')
             r, stages, mb, pipe, last, samples_first, short_pair, hybrid_pair = shape
@@ -414,7 +446,19 @@ def main():
     parser.add_argument('--check-repeats', type=int, default=1,
                         help='untimed runs per arm for --check, each compared with the first reference output')
     parser.add_argument('--check', action='store_true', help='compare synthetic output bytes after timing')
+    parser.add_argument('--quad', action='store_true',
+                        help='probe the 4x4 pair grid against the previous production layout')
+    parser.add_argument('--relative', action='store_true',
+                        help='report relative L2 and maximum error for --quad instead of byte comparison')
     args = parser.parse_args()
+    if args.quad and (len(args.lengths) != 1 or not 577 <= args.lengths[0] <= 1400 or
+                      args.kernel not in ('flash16', 'flash-stream', 'flash8', 'flash8-full') or
+                      args.grid_rows or args.slice_rows):
+        parser.error('--quad needs one full pair grid at 577–1400 tokens')
+    if args.relative:
+        if not args.quad or args.check or args.check_repeats != 1:
+            parser.error('--relative needs --quad without --check or --check-repeats')
+        args.check = True
     if args.linear_ln and (args.kernel != 'transition-gated' or any(not 1 <= n % 64 <= 32 for n in args.lengths)):
         parser.error('--linear-ln needs transition-gated with 1–32 columns in the last tile')
     if args.short_batches and args.kernel not in ('flash16', 'flash-stream'):
@@ -590,7 +634,8 @@ def compare(parser, args, lengths, shape=None):
                 cwd=ROOT, text=True).strip()
     for root in filter(None, [ref, args.root]):
         try:
-            body, abi = sources(root, args.kernel, args.short_grid, shape, long_length=lengths[0] if lengths[0] > 1400 else 0)
+            body, abi = sources(root, args.kernel, args.short_grid, shape, long_length=lengths[0] if lengths[0] > 1400 else 0,
+                                quad=lengths[0] if args.quad else 0)
         except (ValueError, FileNotFoundError) as e:
             parser.error(f'{root}: incompatible kernel source for {args.kernel} ({e})')
         if schema and abi != schema:
@@ -629,7 +674,7 @@ def compare(parser, args, lengths, shape=None):
             env = dict(env or os.environ, TRI90_CHECK_REPEATS=str(args.check_repeats))
             if checker:
                 env['TRI90_CHECK_MODULE'] = str(checker)
-        subprocess.run([exe, args.kernel, str(length), *modules, *(['--check'] if args.check else [])],
+        subprocess.run([exe, args.kernel, str(length), *modules, *(['--relative' if args.relative else '--check'] if args.check else [])],
                        check=True, env=env)
 
 
