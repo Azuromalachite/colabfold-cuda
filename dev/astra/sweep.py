@@ -17,6 +17,19 @@ else:
 
 LENGTHS = tuple(range(200, 1401, 200))
 LARGE_LENGTHS = (2048, 4096)
+TAIL_WIDTHS = {2050: 205, 4097: 241}
+
+
+def add_length_options(parser):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--large", action="store_true", help="Check aligned grids at 2048 and 4096 tokens")
+    group.add_argument("--tails", action="store_true", help="Check short final chunks at 2050 and 4097 tokens")
+
+
+def selected_lengths(large=False, tails=False):
+    if tails:
+        return tuple(TAIL_WIDTHS)
+    return LARGE_LENGTHS if large else LENGTHS
 
 
 def measure(binary, bundle, inputs, n, half, repeats):
@@ -33,7 +46,7 @@ def measure(binary, bundle, inputs, n, half, repeats):
         times = []
         for i in range(repeats + 1):
             key = f"{i:04}"
-            values, hashes = fold(process, path, key, inputs.resolve(), timeout=2400 if n in LARGE_LENGTHS else 600)
+            values, hashes = fold(process, path, key, inputs.resolve(), timeout=2400 if n > 1400 else 600)
             log = (path / f"{key}.log").read_text()
             if f"trunk: {n} tokens, 1024 MSA rows" not in log:
                 raise RuntimeError(f"Unexpected token count or MSA depth\n{log[:700]}")
@@ -49,8 +62,8 @@ def measure(binary, bundle, inputs, n, half, repeats):
                 "timings_ms": times, "median_ms": dict(zip(STAGES, map(median, zip(*times))))}
 
 
-def report(directory, large=False):
-    lengths = LARGE_LENGTHS if large else LENGTHS
+def report(directory, large=False, tails=False):
+    lengths = selected_lengths(large, tails)
     ratios = [[], []]
     print("tokens  ref_ms  default_ms  half_ms  default_x  half_x")
     for n in lengths:
@@ -68,7 +81,7 @@ def report(directory, large=False):
         for col, val in zip(ratios, (default, half)):
             col.append(ref / val)
         print(n, ref, default, half, *(f"{col[-1]:.5f}" for col in ratios))
-    if not large:
+    if not (large or tails):
         print("geomean", *(f"{geometric_mean(col):.5f}" for col in ratios))
 
 
@@ -81,15 +94,15 @@ def main():
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--lock", type=Path)
     parser.add_argument("--repeats", type=int, default=3)
-    parser.add_argument("--large", action="store_true", help="Run 2048 and 4096 separately from the headline sweep")
+    add_length_options(parser)
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
     args.results.mkdir(parents=True, exist_ok=True)
-    for n in (LARGE_LENGTHS if args.large else LENGTHS):
+    for n in selected_lengths(args.large, args.tails):
         inputs = args.inputs / str(n)
         arms = [("ref", args.ref), ("default", args.new), ("half", args.new)]
-        if args.large:
+        if args.large or args.tails:
             arms = arms[1:] + arms[:1]
         for arm, binary in arms:
             result = args.results / f"{n}-{arm}.json"
@@ -110,7 +123,7 @@ def main():
                 temp.write_text(json.dumps(row, indent=2) + "\n")
                 temp.replace(result)
             print(n, arm, row["median_ms"], flush=True)
-    report(args.results, args.large)
+    report(args.results, args.large, args.tails)
 
 
 if __name__ == "__main__":

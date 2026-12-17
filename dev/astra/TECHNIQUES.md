@@ -548,6 +548,13 @@ python3 dev/astra/sweep.py --large --ref "$baseline_28175e1" --new ./cf-af3 \
     --results "$work/large-results" --lock /tmp/cf-lock --repeats 1
 ```
 
+Use `--tails` in place of `--large` in both commands to check the
+two-row remainder at 2,050 tokens and one-row remainder at 4,097
+with 256-row chunks. These inputs repeat 205 positions ten times
+and 241 positions seventeen times respectively. Compare builds
+on the same input. Differences from the aligned cases also reflect
+chain count and MSA width. Neither set contributes to the geomean.
+
 This first pass discards one warmup and measures one call per binary
 and mode. For a promising change, repeat with multiple timed calls
 in a fresh results directory and compare with its parent. Check which

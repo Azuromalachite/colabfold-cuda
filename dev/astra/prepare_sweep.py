@@ -7,9 +7,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from .sweep import LARGE_LENGTHS, LENGTHS
+    from .sweep import TAIL_WIDTHS, add_length_options, selected_lengths
 else:
-    from sweep import LARGE_LENGTHS, LENGTHS
+    from sweep import TAIL_WIDTHS, add_length_options, selected_lengths
 
 
 def crop(lines, width=200):
@@ -28,14 +28,12 @@ def crop(lines, width=200):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--large", action="store_true", help="Prepare 8 and 16 copies of a 256-position MSA")
+    add_length_options(parser)
     args = parser.parse_args()
-    lengths = LARGE_LENGTHS if args.large else LENGTHS
-    width = 256 if args.large else 200
+    lengths = selected_lengths(args.large, args.tails)
     root = Path(__file__).resolve().parents[2]
     featuriser = root / "cpp/featurise/af3-featurise"
     lines = (root / "fixtures/5caj-a.a3m").read_text().splitlines()
-    alignment = list(crop(lines, width))
     dest = args.destination.resolve()
     dest.mkdir(parents=True, exist_ok=True)
     for n in lengths:
@@ -43,11 +41,18 @@ def main():
         if target.exists():
             raise FileExistsError(f"Use a new directory to avoid overwriting {target}")
     with TemporaryDirectory(dir=dest) as tmp:
-        a3m = Path(tmp) / f"{width}.a3m"
-        a3m.write_text("\n".join(alignment) + "\n")
+        queries = {}
         for n in lengths:
-            copies = n // width
-            sequence = ":".join([alignment[1]] * copies)
+            width = TAIL_WIDTHS[n] if args.tails else (256 if args.large else 200)
+            a3m = Path(tmp) / f"{width}.a3m"
+            if width not in queries:
+                alignment = list(crop(lines, width))
+                queries[width] = alignment[1]
+                a3m.write_text("\n".join(alignment) + "\n")
+            copies, remainder = divmod(n, width)
+            if remainder:
+                raise ValueError(f"{n} tokens cannot be prepared with width {width}")
+            sequence = ":".join([queries[width]] * copies)
             msas = ",".join([str(a3m)] * copies)
             out = Path(tmp) / str(n)
             subprocess.run([featuriser, out, "--no-weights", "--family=af3",

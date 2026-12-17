@@ -1575,9 +1575,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           tenTileGrid<false>(p, sms);
           continue;
         }
-        // Long, complete tiles keep the existing row chunks. Stream four
+        // Long grids keep the existing row chunks. Stream four
         // half rows per bias with dynamic trip count and FP32 P[V|1].
-        const bool longStream = sms == 114 && heads == 4 && n > 1400 && n <= 4096 && n % (2 * BK) == 0;
+        const bool longStream = sms == 114 && heads == 4 && n > 1400 && n <= 4224;
         if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && (n <= 1400 || longStream)) {
           const int last = (n - 1) % BK + 1;
           // Reuse K/V across adjacent queries. The unpaired query at
@@ -1682,16 +1682,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 continue;
               }
             }
-            if (longStream) {
+            if (longStream && n % (2 * BK) == 0) {
               // Two query tiles per K/V row, no padding or unrolling.
               p.items = qtp * rg2 * heads;
               streamPair<true, 0, BK>(p, sms);
               continue;
             }
-            if (stream12 || (sms == 114 && heads == 4 && n > 13 * BK && n <= 1400)) {
+            if (longStream || stream12 || (sms == 114 && heads == 4 && n > 13 * BK && n <= 1400)) {
               const int last = (n - 1) % BK + 1;
               // The 19-tile case shares the four-row tail with the half stream.
-              if (stream12 || qt1 % 2 == 0 || qt1 == 19) {
+              if (!longStream && (stream12 || qt1 % 2 == 0 || qt1 == 19)) {
                 p.items = qtp * rg2 * heads;
                 if (stream12) streamPairGrid<true, 12>(p, sms);
                 else if (qt1 == 14) streamPairGrid<true, 14>(p, sms);

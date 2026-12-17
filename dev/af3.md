@@ -17275,3 +17275,65 @@ used narrow instructions. No saturation reports. The commit title
 carries forward the measurements from the previous build because
 the dispatch changes start above 1,400 tokens.
 AF3, ESMFold2 and AF2 passed their release gates.
+
+### H100 PCIe, streaming across the 2,048 and 4,096 boundaries
+
+The short final key product has a separate cost from the short final
+row chunk. At 2,050 the incoming grid is eight 256-row chunks and
+two remaining rows. The ninth chunk cannot use Hopper attention.
+Even the eight complete chunks used generic attention because
+the previous long dispatch required a multiple of 128 tokens.
+
+Keep two queries sharing K/V on complete E4M3 tile pairs. For other
+long E4M3 grids, use one query per row with four rows sharing the
+bias. This avoids computing a duplicate query on odd tile counts.
+Use the four-row half stream for all long grids. The rolling rings
+use five stages for E4M3 and four for half. Round the final product
+to 16, 32, 48 or 64 keys and retain masking. The new upper bound of
+4,224 includes the first complete pair of query tiles after 4,096.
+Keep the same row chunks, FP32 value accumulation and native exp2.
+
+Probe the production pitch rounded to eight positions. At 2,050
+the median E4M3 launch took 3,258 → 2,535 µs against an estimated
+997 µs L2 floor. Half took 3,039 → 2,716 µs against 1,254 µs.
+At 4,097 E4M3 took 12,789 → 11,034 µs against 3,926 µs. The
+following ratios use summed times over 40 alternating batches of
+two launches. Ordinary chunks have 256 rows. Stress uses 227 rows
+and rising bias. All 48 comparisons matched bytes across three
+checks per arm. At 1,408 and 2,048 both E4M3 arms use the existing schedule.
+The table shows lengths measured in both modes. Additional E4M3
+checks at 1,407 and 1,408 cover the dispatch boundary.
+
+| Tokens | Default | Half | Stress default | Stress half |
+|---:|---:|---:|---:|---:|
+| 1401 | 1.267 | 1.238 | 1.165 | 1.178 |
+| 1537 | 1.375 | 1.230 | 1.298 | 1.221 |
+| 2047 | 1.297 | 1.209 | 1.190 | 1.190 |
+| 2048 | 1.002 | 1.000 | 1.003 | 0.998 |
+| 2050 | 1.295 | 1.132 | 1.273 | 1.217 |
+| 2065 | 1.326 | 1.146 | 1.256 | 1.202 |
+| 2081 | 1.318 | 1.162 | 1.283 | 1.194 |
+| 2100 | 1.289 | 1.189 | 1.228 | 1.182 |
+| 2113 | 1.230 | 1.169 | 1.221 | 1.221 |
+| 4097 | 1.152 | 1.124 | 1.193 | 1.161 |
+| 4224 | 1.313 | 1.196 | 1.258 | 1.195 |
+
+Full AF3 forward on 10 copies of 205 positions and 17 copies of
+241 positions from 5CAJ, with 1,024 MSA rows, 11 passes and 200
+steps × five samples. One warmup and one timed call per mode.
+Each ratio compares the same complex before and after the change.
+Chain count and MSA width vary between complexes.
+
+| Tokens | Mode | 67747039 ms | Stream ms | Speedup |
+|---:|---|---:|---:|---:|
+| 2050 | default | 59923.4 | 55389.9 | 1.0818 |
+| 2050 | half | 63841.9 | 60803.1 | 1.0500 |
+| 4097 | default | 401379.6 | 367332.9 | 1.0927 |
+| 4097 | half | 401250.0 | 387969.7 | 1.0342 |
+
+All 19 output hashes matched per size and mode. CUPTI resolved
+every launch, found narrow instructions only in default mode and
+recorded no saturation warnings with LF_E8_SAT=1. The AF3, EF2
+and AF2 gates passed. The 1,420 GPU text sections matched 67747039
+and host dispatch through 1,400 stayed unchanged. Retain the prior
+headline measurements and exclude these tail checks from both means.

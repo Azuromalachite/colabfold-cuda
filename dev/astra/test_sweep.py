@@ -10,6 +10,23 @@ from dev.astra import prepare_sweep, sweep
 
 
 class SweepTest(unittest.TestCase):
+    def test_short_final_chunks(self):
+        lengths = sweep.selected_lengths(tails=True)
+        self.assertEqual(lengths, (2050, 4097))
+        self.assertEqual([divmod(n, sweep.TAIL_WIDTHS[n]) for n in lengths], [(10, 0), (17, 0)])
+        self.assertEqual([n % 256 for n in lengths], [2, 1])
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            for n in lengths:
+                for arm in ("ref", "default", "half"):
+                    row = dict(input_sha256=str(n), tokens=n, no_fp8=arm == "half",
+                               binary_sha256=arm == "ref", median_ms={"total": n})
+                    (root / f"{n}-{arm}.json").write_text(json.dumps(row))
+            with redirect_stdout(io.StringIO()) as out:
+                sweep.report(root, tails=True)
+            self.assertEqual([line.split()[0] for line in out.getvalue().splitlines()],
+                             ["tokens", "2050", "4097"])
+
     def test_alignment(self):
         row = "A" * 198 + "ab-BcD"
         self.assertEqual(list(prepare_sweep.crop([">x", row])), [">x", "A" * 198 + "ab-B"])

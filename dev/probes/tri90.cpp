@@ -153,9 +153,9 @@ int main(int argc, char** argv) {
   const bool fusion8 = name == "fusion8", fusion = name == "fusion" || fullFusion || fusion8;
   const bool oi = name == "out-in8";
   const bool fp8 = name == "input8" || name == "input8-unsplit" || fusion8 || oi;
-  const bool longGrid = (grid16 || name == "flash-stream") && n > 1400 && n <= 4096 && n % 128 == 0;
+  const bool longGrid = (grid16 || name == "flash-stream") && n > 1400 && n <= 4224;
   if (n < (gridOut ? 64 : 193) || (n > 1400 && !longGrid) || (!trans && !fullFusion && !grid && !flash && !(n % 16))) {
-    std::fprintf(stderr, "Use 193-1400 tokens (64-1400 for grid-out), or multiples of 128 from 1408 to 4096 for flash16 and flash-stream. Pad triangle inputs.\n");
+    std::fprintf(stderr, "Use 193-1400 tokens (64-1400 for grid-out), or 1401-4224 tokens for flash16 and flash-stream. Pad triangle inputs.\n");
     return 2;
   }
   CK(cuInit(0));
