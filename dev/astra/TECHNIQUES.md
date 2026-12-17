@@ -1037,6 +1037,43 @@ For half QKVG with 22 query tiles, the scaled path processes
 launch uses the same bias. Clear the scaled-value flag only after
 the last slice. Check the final partial slice as well as a full one.
 
+### Ordered SwiGLU and balanced triangle attention
+
+The persistent SwiGLU up projection for 114 SMs uses 192 rows
+and 192 output columns per block. One producer issues four weight
+loads before waiting for the preceding normalization. Three consumer
+warpgroups alternate every two K chunks. Each writes 96 hidden
+channels directly while another warpgroup uses the Tensor Cores.
+The half path packs groups of 32 for three 128-bit stores per lane.
+The FP8 path packs 64 then 32 for one 128-bit and one 64-bit store.
+Keep each weight layout paired with its store order. Both accumulate
+in float. The existing 192 by 256 half accumulator takes precedence.
+
+Run `bash dev/probes/diff_chain.sh stream-up 2000 6000` to compare
+both formats with the 128-wide persistent projection across 24
+weight sets. The probe checks the output bytes and guard rows before
+timing CUDA Graph replays. In isolation at 2,000 rows, the FP8
+projection took 17.21 µs against 16.52 µs. With dependent launches
+enabled in the full 400-token run, diffusion saved 9 to 10 ms.
+Measure the complete chain when changing the overlap policy.
+
+For four-head triangle attention on 114 SMs, groups of three and
+four query tiles cost different amounts. WARP's schedule in #225
+inspired the split into a balanced prefix and a remainder. For
+13 query tiles the prefix swaps adjacent blocks every two rounds
+so that every block visits all four residues. For 19 query tiles
+the five residues already cycle evenly. Assign the remaining groups
+of four according to how many rounds each block has left, then fill
+the other slots with triples. The 19-tile case uses this mapping
+only with the native exponential. Run `bash dev/probes/quad_balance.sh`
+to verify that each item runs once and that the heaviest and
+lightest blocks differ by at most one query tile across 128 lengths.
+
+At an FP8 triangle pitch of 1,408 the 114-SM path prefers the
+zero-workspace cuBLASLt tile 29 when the requested configuration
+is among the successful candidates. Otherwise it keeps the original
+heuristic choice. The preference is part of the plan cache key.
+
 ### Measuring output latency
 
 Add `--wall` to `dev/astra/bench.py` to time the resident worker from

@@ -76,12 +76,12 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
 // C (m x n, bf16 or `ct`, column-major, ld ldc) = A^T B, A k x m (ld lda) and B k x n (ld ldb) e4m3 - the one layout
 // (TN) an FP8 GEMM takes, batched over `batch` at the given strides; f32 accumulation. A plan a shape, cached
 inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
-                      long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f) {
+                      long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f, int tile = 0) {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
-  static LF_TLS std::map<std::tuple<int, int, int, int, long long, int, long long, int, long long, int, int>, Plan> plans;
+  static LF_TLS std::map<std::tuple<int, int, int, int, long long, int, long long, int, long long, int, int, int>, Plan> plans;
   if (!lt) CB(cublasLtCreate(&lt));
-  auto key = std::make_tuple(m, n, k, lda, sA, ldb, sB, ldc, sC, batch, (int)ct);
+  auto key = std::make_tuple(m, n, k, lda, sA, ldb, sB, ldc, sC, batch, (int)ct, tile);
   auto it = plans.find(key);
   if (it == plans.end()) {
     Plan pl{};
@@ -113,7 +113,21 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {      // (no workspace where one suffices: a CUDA graph captures it as it is)
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
       if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
-        pl.algo = res[0].algo; pl.ws = res[0].workspaceSize; break;
+        int pick = 0;
+        for (int i = 0; tile && i < got; ++i) {
+          if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize) continue;
+          auto config = [&](cublasLtMatmulAlgoConfigAttributes_t key) {
+            int v = 0;
+            size_t bytes = 0;
+            return cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, key, &v, sizeof(v), &bytes) == CUBLAS_STATUS_SUCCESS ? v : -1;
+          };
+          if (config(CUBLASLT_ALGO_CONFIG_TILE_ID) == tile && config(CUBLASLT_ALGO_CONFIG_ID) == 66 &&
+              config(CUBLASLT_ALGO_CONFIG_STAGES_ID) == 36 && config(CUBLASLT_ALGO_CONFIG_SPLITK_NUM) == 1) {
+            pick = i;
+            break;
+          }
+        }
+        pl.algo = res[pick].algo; pl.ws = res[pick].workspaceSize; break;
       }
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));

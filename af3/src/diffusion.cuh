@@ -1848,7 +1848,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool extraOverlap = tin90::af3 && std::is_same_v<T, half> && NS == 5 &&
       C == 768 && Wd == 768 && I == 1536 && !tok && !shardedQ && !ADA_RAW && !noResidual &&
       !anyUp && tri90::smCount() == 114 && hopperKernels() && grows == 1008;
-  diffpdl::Scope overlap(chain || wideChain || useHybrid || extraOverlap);
+  // Use the FP32-accumulating, direct-store projection only on grids
+  // with matching arithmetic. Keep the 192x256 half accumulator path.
+  const bool twoWaves = grows == 2000 || grows == 2016;
+  const bool streamUp = tokenQkv && tin90::af3 && std::is_same_v<T, half> && I == 1536 &&
+      (twoWaves || (!fp8TriHopper() && (grows == 1008 || grows == 6000)) ||
+       (fp8TriHopper() && (grows == 5008 || grows == 6000 || grows == 7008)));
+  diffpdl::Scope overlap(chain || wideChain || useHybrid || extraOverlap || (streamUp && twoWaves));
   T* wide = scratch<T>("dt.wide", prows * (anyUp ? 3 : 2) * I);
   T* gated = scratch<T>("dt.gated", prows * I);
   T* proj = scratch<T>("dt.proj", prows * C);
@@ -2090,8 +2096,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
         ADALN_E8 = 0.f;
         if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
-          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, chain || extraOverlap, persistentQkv);
+          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, chain || extraOverlap || streamUp, persistentQkv);
           if (persistentQkv) dgemm90::launchTokenUp8(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), krows, 1.f / (16.f * wUp.second), downScale);
+          else if (streamUp) upsw90::runStream(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, 1.f / (16.f * wUp.second), downScale);
           else if (chain || extraOverlap) upsw90::runCt(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, 1.f / (16.f * wUp.second), downScale);
           else upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale);
           upSw90Done = true;
@@ -2152,8 +2159,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           } else
 #endif
           {
-            const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2, ct, persistentUp);
+            const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2, ct, persistentUp || streamUp);
             if (persistentUp) dgemm90::launchTokenProduct<true>(at(tn, C), wUp, at(gated, I), (int)grows);
+            else if (streamUp) upsw90::runStream(at(tn, C), wUp, at(gated, I), (int)grows);
             else if (ct) upsw90::runCt(at(tn, C), wUp, at(gated, I), (int)grows);
             else if (up) upsw90::runF16_3(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
             else    upsw90::runF16(at(tn, C), wUp, at(gated, I), (int)grows, C, I);

@@ -1007,3 +1007,150 @@ inline void runCt(const T* x, const T* w, T* out, int rows, float si = 1.f, floa
 #endif
 
 } // namespace upsw90
+
+#ifdef LF_AF3_DIFF_PDL
+namespace upsw90 {
+// A producer feeds three consumer warpgroups through four shared slots.
+// Consume two K chunks per turn. The next group can start before this
+// one finishes its stores. Both formats accumulate in float and write
+// directly from registers using the existing packed weight layouts.
+template <bool E8>
+__global__ void __launch_bounds__(512, 1) streamUpK(const __grid_constant__ DirectParams p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int B = 192 * 128, K = E8 ? 128 : 64, C = 768 / K;
+  extern __shared__ __align__(1024) uint8_t tiles[];
+  auto w = tiles, x = tiles + 4 * B;
+  auto full = reinterpret_cast<uint64_t*>(tiles + 8 * B), empty = full + 4;
+  int tid = threadIdx.x, wg = __shfl_sync(~0u, tid / 128, 0), lane = tid & 31;
+  int m = (p.rows + 191) / 192, total = m * 16;
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      mbar_init(full + s, 1);
+      mbar_init(empty + s, 3);
+    }
+    fence_barrier_init();
+  }
+  __syncthreads();
+  unsigned u = 0;
+  if (wg == 3) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 32;" ::: "memory");
+    if (tid != 384) return;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      mbar_expect(full + s, 2 * B);
+      tma_load_2d(w + s * B, &p.tmW, full + s, s * K, 192 * (blockIdx.x / m));
+    }
+    diffpdl::depend();
+    for (int t = blockIdx.x; t < total; t += gridDim.x) {
+      int row = 192 * (t % m), col = 192 * (t / m);
+      for (int c = 0; c < C; ++c, ++u) {
+        int s = u & 3;
+        if (u >= 4) {
+          mbar_wait(empty + s, ((u >> 2) - 1) & 1);
+          mbar_expect(full + s, 2 * B);
+          tma_load_2d(w + s * B, &p.tmW, full + s, c * K, col);
+        }
+        tma_load_2d(x + s * B, &p.tmX, full + s, c * K, row);
+      }
+    }
+    return;
+  }
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 160;" ::: "memory");
+  int me = 1 + wg, next = 1 + (wg + 1) % 3;
+  auto wait = [&]() {
+    __syncwarp();
+    asm volatile("barrier.cta.sync %0, 256;" ::"r"(me) : "memory");
+  };
+  auto release = [&]() {
+    __syncwarp();
+    asm volatile("barrier.cta.arrive %0, 256;" ::"r"(next) : "memory");
+  };
+  if (wg) wait();
+  for (int t = blockIdx.x; t < total; t += gridDim.x) {
+    float acc[96];
+#pragma unroll
+    for (int c = 0; c < C; ++c, ++u) {
+      int s = u & 3;
+      mbar_wait(full + s, (u >> 2) & 1);
+      wgmma_fence();
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        auto a = desc_sw128(smem_u32(x + s * B + wg * 8192 + k * 32));
+        auto b = desc_sw128(smem_u32(w + s * B + k * 32));
+        if constexpr (E8) {
+          if (c || k)
+            wgmma_ss_n192k32_e4m3<1>(acc, a, b);
+          else
+            wgmma_ss_n192k32_e4m3<0>(acc, a, b);
+        } else {
+          if (c || k)
+            wgmma_ss_n192k16_f16<1>(acc, a, b);
+          else
+            wgmma_ss_n192k16_f16<0>(acc, a, b);
+        }
+      }
+      wgmma_commit();
+      if (c % 2) {
+        wgmma_wait1();
+        if (!(tid & 127)) mbar_arrive(empty + ((u - 1) & 3));
+        if (c + 1 < C || wg < 2 || t + gridDim.x < total) release();
+        wgmma_wait0();
+        if (!(tid & 127)) mbar_arrive(empty + s);
+        if (c + 1 < C) wait();
+      }
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      int r = 192 * (t % m) + 64 * wg + 16 * ((tid / 32) % 4) + (lane / 4) + 8 * h;
+      if (r >= p.rows) continue;
+      int base = r * 1536 + 96 * (t / m), q = lane % 4;
+      auto pair = [&](int j) {
+        auto a = acc + 2 * h + 8 * j;
+        if constexpr (E8) {
+          float si = p.scIn, so = si * p.scOut;
+          return pack_e4m3x2(silu_(a[0] * si) * a[4] * so, silu_(a[1] * si) * a[5] * so);
+        } else
+          return pack_f16x2(silu_(a[0]) * a[4], silu_(a[1]) * a[5]);
+      };
+      if constexpr (E8) {
+        auto word = [&](int j) { return uint32_t(pair(j)) | (uint32_t(pair(j + 1)) << 16); };
+        *reinterpret_cast<uint4*>(p.out + base + 16 * q) = make_uint4(word(0), word(2), word(4), word(6));
+        *reinterpret_cast<uint2*>(p.out + base + 64 + 8 * q) = make_uint2(word(8), word(10));
+      } else {
+#pragma unroll
+        for (int j = 0; j < 12; j += 4)
+          *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.out) + base + 8 * (j + q)) =
+              make_uint4(pair(j), pair(j + 1), pair(j + 2), pair(j + 3));
+      }
+    }
+    if (t + gridDim.x < total) wait();
+  }
+#endif
+}
+template <class T>
+void runStream(const T* x, const T* w, T* out, int rows, float si = 1.f, float so = 1.f) {
+  constexpr bool E = sizeof(T) == 1;
+  DirectParams p{};
+  p.rows = rows;
+  p.out = (uint8_t*)out;
+  p.scIn = si;
+  p.scOut = so;
+  if constexpr (E) {
+    makeMap2D128(&p.tmW, w, 3072, 768, 192, 128);
+    makeMap2D128(&p.tmX, x, rows, 768, 192, 128);
+  } else {
+    makeMap2D128F16(&p.tmW, w, 3072, 768, 192, 64);
+    makeMap2D128F16(&p.tmX, x, rows, 768, 192, 64);
+  }
+  auto kernel = streamUpK<E>;
+  constexpr int smem = 8 * 192 * 128 + 256;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    ready = true;
+  }
+  diffpdl::launch(diffpdl::Up, kernel, std::min(114, 16 * ((rows + 191) / 192)), 512, smem, p);
+}
+}  // namespace upsw90
+#endif

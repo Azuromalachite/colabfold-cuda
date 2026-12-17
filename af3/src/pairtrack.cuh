@@ -1343,6 +1343,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             tc272::contract<208>(C, alpha, left, right, pb, n);
           } else if (np8 == 272 && tc272::enabled()) {
             tc272::contract(C, alpha, left, right, pb, n);
+          } else if (np8 == 1408 && pitch == np8 && tin90::af3 && C == 128 && tri90::smCount() == 114) {
+            // Prefer the zero-workspace 128x160 tile when cuBLASLt offers it.
+            fp8GemmTN(np8, np8, np8, alpha, right, pitch, abStride, left, pitch, abStride, pb, np8, cs8, C, CUDA_R_16BF, 0.f, 29);
           } else if (pitch != np8) {
             fp8GemmTN(np8, np8, np8, alpha, right, pitch, abStride, left, pitch, abStride, pb, np8, cs8, C);
           } else {

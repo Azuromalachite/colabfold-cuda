@@ -1,3 +1,30 @@
+// Balance the number of 64-query tiles per CTA on 114 SMs.
+// Adapted from WARP #225. q=4 uses an XOR prefix since 114 mod 4 is 2.
+template<int Q, int H, int P>
+__host__ __device__ __forceinline__ int balance114(int items, int k, int c) {
+  constexpr int G = 114, W = Q * 3 + H, S = Q - H;
+  if (k < P) {
+    // Every Q rounds, each CTA visits every residue modulo Q exactly once.
+    if constexpr (Q == 4) c ^= (k >> 1) & 1;
+    return k * G + c;
+  }
+  // The first extra CTAs take one additional item. Split the heavy
+  // items between these two sets so each CTA does floor or ceil work.
+  const int remaining = items - P * G;
+  const int rounds = remaining / G, extra = remaining % G;
+  const int work = remaining / Q * W;
+  const int base = work / G, bonus = work % G;
+  const int heavyA = (base - 3 * (rounds + 1)) * extra + min(extra, bonus);
+  const int heavyB = (base - 3 * rounds) * (G - extra) + max(0, bonus - extra);
+  const int j = k - P, x = j * G + c;
+  const int a = j * extra + min(c, extra), b = x - a;
+  const int d = min(a, heavyA) + min(b, heavyB);
+  if (c < extra ? a < heavyA : b < heavyB) return P * G + d + S * (d / H);
+  // Fill the triples from the other end to keep neighboring work nearby.
+  const int r = remaining / Q * S - 1 - (x - d);
+  return P * G + H + r + H * (r / S);
+}
+
 // Four rows share a bias tile. Each row streams one K/V tile across
 // three or four queries. The peak offset leaves room for variation
 // between updates. The sum and numerator use the same FP16 MMA.
@@ -273,9 +300,16 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                     : (gcdInt(G + 1, qtp) == 1) ? 1
                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip) -> bool {
-    const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
-    const int item = b + k * G;
-    if (item >= p.items) return false;
+    const int c = blockIdx.x;
+    int item;
+    if (G == 114 && heads == 4 && p.rows == n && (qt1 == 13 || (qt1 == 19 && !LINEAR))) {
+      if (c + k * 114 >= p.items) return false;
+      item = qt1 == 13 ? balance114<4, 1, 16>(p.items, k, c) : balance114<5, 4, 35>(p.items, k, c);
+    } else {
+      const int b = rotMode == 0 ? c : (c + k * rotMode) % G;
+      item = b + k * G;
+      if (item >= p.items) return false;
+    }
     int qi;
     if constexpr (ROW_HEADS) {
       const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
@@ -506,9 +540,16 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
                     : (gcdInt(G + 1, qtp) == 1) ? 1
                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip) -> bool {
-    const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
-    const int item = b + k * G;
-    if (item >= p.items) return false;
+    const int c = blockIdx.x;
+    int item;
+    if (G == 114 && heads == 4 && p.rows == n && (qt1 == 13 || (qt1 == 19 && !LINEAR))) {
+      if (c + k * 114 >= p.items) return false;
+      item = qt1 == 13 ? balance114<4, 1, 16>(p.items, k, c) : balance114<5, 4, 35>(p.items, k, c);
+    } else {
+      const int b = rotMode == 0 ? c : (c + k * rotMode) % G;
+      item = b + k * G;
+      if (item >= p.items) return false;
+    }
     int qi;
     if constexpr (ROW_HEADS) {
       const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);

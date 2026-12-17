@@ -469,6 +469,9 @@ static void checkPersistentUp() {
   for (T* p : {x, gate8, gate32, reference, candidate}) CK(cudaFree(p));
 }
 
+#ifdef CHECK_STREAM_UP
+#include "stream_up.cuh"
+#endif
 #ifdef CHECK_WIDE_QKV
 #include "wide_qkv.cuh"
 #endif
@@ -481,6 +484,9 @@ int main(int argc, char** argv) {
   if (tri90::sms != 114) { fprintf(stderr, "requires 114 SMs\n"); return 2; }
 #ifdef CHECK_WIDE_QKV
   if (!strcmp(argv[1], "wide-qkv")) return checkWide(atoi(argv[2]));
+#endif
+#ifdef CHECK_STREAM_UP
+  if (!strcmp(argv[1], "stream-up")) return checkStream<false>(atoi(argv[2])) || checkStream<true>(atoi(argv[2]));
 #endif
   if (checkUp) { checkPersistentUp<false>(); checkPersistentUp<true>(); checkPersistentUp<false, true>(); return 0; }
   FILE* file = fopen(argv[2], "wb");
