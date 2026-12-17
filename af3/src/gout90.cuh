@@ -309,6 +309,7 @@ struct FuseTrans {
   size_t doneRows = 0;
   const float *gmT = nullptr, *btT = nullptr, *b1 = nullptr, *b2 = nullptr;
   const half *W1 = nullptr, *W2 = nullptr;
+  size_t tailCols = 0;
 };
 inline LF_TLS FuseTrans FUSE_TRANS;
 
@@ -832,10 +833,16 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   if (!enabled) return false;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int tilesRow = (n + 63) / 64, tiles = (int)(rows / n) * tilesRow, pairs = (tiles + 1) / 2;
-  bool linearLN = false;
+  bool linearLN = FUSE_TRANS.tailCols != 0;
   if (q0 == 0) {
     const size_t chunkR = rows / n, remR = (size_t)n % chunkR;
-    if (remR != 0 && (remR < 64 || remR * (size_t)n < (size_t)h90Min() * h90Min())) return false;
+    if (remR != 0 && (remR < 64 || remR * (size_t)n < (size_t)h90Min() * h90Min())) {
+      // Keep short final columns on their ordinary attention path. All
+      // full slabs can still use the compact transition with linear LN.
+      if (sms != 114 || !tr || FUSE_TRANS.relu || n <= 1400 || n > 4224 ||
+          chunkR != 256 || remR > 16 || !tr90::use(true, remR * n, C, tr90::I)) return false;
+      linearLN = true;
+    }
     const int fullPairs = (n * tilesRow + 1) / 2;
     const int transTiles = (int)(((size_t)n * n + tr90::BM - 1) / tr90::BM);
     const int fWaves = (fullPairs + sms - 1) / sms, tWaves = (transTiles + sms - 1) / sms;
@@ -851,6 +858,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       if ((compact + 1) / 2 > tWaves * sms) return false;
       linearLN = true;
     }
+    if (linearLN && remR) FUSE_TRANS.tailCols = remR;
     FUSE_TRANS.active = true;
   } else if (!FUSE_TRANS.active) return false;
   const fl90::GateOut& go = fl90::GATE_OUT;
@@ -886,7 +894,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     const int count = (int)(rows / n), body = count * (n / 64);
     const int compact = body + (count + pack - 1) / pack;
     const int work = (compact + 1) / 2;
-    if ((work + sms - 1) / sms < (pairs + sms - 1) / sms) {
+    if (ft.tailCols || (work + sms - 1) / sms < (pairs + sms - 1) / sms) {
       ParamsTE e{};
       static_cast<ParamsT&>(e) = p;
       e.tilesRow = n / 64; e.body = body; e.tiles = compact; e.pairs = work;

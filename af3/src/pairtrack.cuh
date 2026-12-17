@@ -2518,6 +2518,19 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap, &col); stage("grid.col");
+    // The full column slabs already have their transition. Pack only
+    // the residual columns, run the ordinary linear transition and
+    // return them to their original offsets. Reuse the gathered slab.
+    const size_t tailCols = gout90::FUSE_TRANS.tailCols;
+    if (tailCols && gout90::FUSE_TRANS.doneRows == (n - tailCols) * n) {
+      half* temp = scratch<half>("grid.gathered", tailCols * n * C);
+      auto* tail = reinterpret_cast<__nv_bfloat16*>(pair) + (n - tailCols) * C;
+      const size_t width = tailCols * C * sizeof(half), pitch = (size_t)n * C * sizeof(half);
+      CK(cudaMemcpy2DAsync(temp, width, tail, pitch, width, n, cudaMemcpyDeviceToDevice, STREAM));
+      transition<T>(reinterpret_cast<float*>(temp), tailCols * n, C, transitionFactor, pre + ".pairTransition");
+      CK(cudaMemcpy2DAsync(tail, pitch, temp, width, width, n, cudaMemcpyDeviceToDevice, STREAM));
+      gout90::FUSE_TRANS.doneRows += tailCols * n;
+    }
     transDone = gout90::FUSE_TRANS.doneRows == (size_t)n * n;
     if (gout90::FUSE_TRANS.doneRows && !transDone) { fprintf(stderr, "pairUpdates: partial goutTrans90 fusion\n"); lfExit(1); }
     gout90::FUSE_TRANS = {};

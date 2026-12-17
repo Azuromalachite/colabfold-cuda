@@ -17337,3 +17337,42 @@ recorded no saturation warnings with LF_E8_SAT=1. The AF3, EF2
 and AF2 gates passed. The 1,420 GPU text sections matched 67747039
 and host dispatch through 1,400 stayed unchanged. Retain the prior
 headline measurements and exclude these tail checks from both means.
+
+### H100 PCIe, fuse the complete column slabs only
+
+The two-row tail at 2,050 disarmed the fused transition for the
+entire grid. A first alternative balanced nine chunks at 228 rows.
+This gave 54,724.9 ms default and 60,283.6 ms half but changed
+the output hashes in both modes. Even the final rows now took the
+Hopper projection path. Leave the chunk boundaries unchanged.
+
+Instead, run the fused gate and transition for the complete
+256-column slabs. Use the existing four-way compact edge and
+the linear LayerNorm reduction to preserve the standalone order.
+A final group of up to 16 columns keeps its original attention
+and gate. Pack just those columns into grid.gathered, run the
+ordinary transition there and copy the result back. At 2,050
+this handles 4,100 of 4,202,500 pairs without fusion. At 4,097
+it handles 4,097 of 16,785,409. Skip the optimization if this
+tail cannot run the same linear transition. Require the exact
+completed prefix length before processing the tail.
+
+CUPTI counted 4,736 and 9,472 compact goutTrans90 calls at
+2,050 and 4,097 respectively in each mode. Both sizes retain
+592 standalone trans90 calls, each over only the packed columns.
+
+One warm call after warmup under the same MSA, pass and sampling
+protocol as the streaming comparison. All times in ms.
+
+| Tokens | Mode | Stream | Fused prefix | Saved | Speedup |
+|---:|---|---:|---:|---:|---:|
+| 2050 | default | 55389.9 | 54830.3 | 559.6 | 1.0102 |
+| 2050 | half | 60803.1 | 60544.7 | 258.4 | 1.0043 |
+| 4097 | default | 367332.9 | 364817.6 | 2515.3 | 1.0069 |
+| 4097 | half | 387969.7 | 386296.8 | 1672.9 | 1.0043 |
+
+All 19 files matched per size and mode. Every launch resolved,
+with zero narrow instructions on the half path. The default
+positive controls used narrow instructions. No saturation reports.
+The three release gates passed. No change to device text or short
+dispatch. Headline results carried forward.
