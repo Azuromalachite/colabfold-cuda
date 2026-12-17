@@ -1460,14 +1460,15 @@ inline void launchTokenUp8(const uint8_t* x, const uint8_t* w, uint8_t* out, int
   diffpdl::launch(diffpdl::Up, tokenProductK<true, true>, dim3(114), 512, smem, p, static_cast<half*>(nullptr), si, si * scOut);
 }
 
-// One wave on the 114-SM H100. Nine 152-row tiles use twelve
-// 64-channel blocks each. The longer grids use six 128-channel
-// blocks per row tile. A fixed K unrolls the ring in both cases.
+// Match the channel width to each row tile so a whole projection
+// fits in one wave on the 114-SM H100. Only the original 104/152
+// chains start loading weights before the activation is ready.
 template<int BM>
 struct Wave {
-  static_assert(BM == 104 || BM == 144 || BM == 152);
-  static constexpr int groups = BM == 152 ? 1 : 2;
-  static constexpr int stages = BM == 152 ? 8 : 6;
+  static_assert(BM == 104 || BM == 112 || BM == 136 || BM == 144 || BM == 152);
+  static constexpr bool early = BM == 104 || BM == 152;
+  static constexpr int groups = BM == 152 ? 1 : BM == 144 ? 3 : BM == 136 ? 4 : 2;
+  static constexpr int stages = BM == 152 ? 8 : BM == 112 ? 7 : BM == 144 ? 5 : BM == 104 ? 6 : 4;
   static constexpr int channels = 64 * groups;
 };
 
@@ -1499,7 +1500,7 @@ waveK(const __grid_constant__ CtP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using W = Wave<BM>;
   extern __shared__ __align__(1024) uint8_t sm[];
-  f16CtPhase<W::groups, BM, W::stages, true, K>(sm, p, blockIdx.x * W::channels, blockIdx.y * BM);
+  f16CtPhase<W::groups, BM, W::stages, W::early, K>(sm, p, blockIdx.x * W::channels, blockIdx.y * BM);
 #endif
 }
 
@@ -1520,8 +1521,16 @@ inline void launchWave(const half* x, const half* w, half* out, int rows) {
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, 768, rows, 1536, 64, BM);
   if constexpr (BM == 152)
     return launchShortProjection(kernel, dim3(12, (rows + 151) / 152), smem, p);
-  diffpdl::launch(diffpdl::Projection, kernel, dim3(768 / W::channels, (rows + BM - 1) / BM),
+  diffpdl::launch(W::early ? diffpdl::Projection : diffpdl::Serial, kernel, dim3(768 / W::channels, (rows + BM - 1) / BM),
                   128 * W::groups, smem, p);
+}
+
+// Both the output and the down projection use K-major weights.
+template<int K>
+inline void launchFullWave(int tile, const half* x, const half* w, half* out, int rows) {
+  if (tile == 112) launchWave<112, K>(x, w, out, rows);
+  else if (tile == 144) launchWave<144, K>(x, w, out, rows);
+  else launchWave<136, K>(x, w, out, rows);
 }
 
 // Short five-sample chain on 114 SMs. Nine row tiles fill 108 SMs.

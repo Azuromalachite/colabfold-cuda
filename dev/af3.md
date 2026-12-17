@@ -18123,3 +18123,113 @@ Geometric mean 1.89237× / 1.60433×.
 The paired 783-token fold saved 120.20 / 291.00 ms. At 1305 the
 unchanged default was within 3.75 ms and half saved 997.70 ms,
 of which 964.35 ms was in the trunk.
+
+### H100 PCIe, rectangular triangle operands and one-wave projections
+
+Adapted the aligned stride from Opus 22c280a0 and the tile choices
+from NEON e30d2c05. Keep the contraction at the original padded m.
+TMA sees m × m elements in each input plane with a 128-byte row
+pitch multiple and channel stride of m × pitch. Keep the product
+compact. This avoids launching the input projection on extra rows
+and keeps the output kernel's descriptor unchanged. Use aligned
+inputs in the AF3 protein path from 640 to 1400 in half and for
+the 1200-element FP8 contraction. The latter uses pitch 1280.
+AF3_DISABLE_TRI_PITCH restores the square planes.
+
+On 128 channels, separate timing in µs for the strided batch,
+then for cuBLASLt tile 421 at 800 and 227 at 1200. Require zero
+workspace and no split K. AF3_DISABLE_TRI_LT or an unavailable
+tile selects the strided batch. Tile IDs depend on the library.
+
+| Half m | Square | Aligned inputs | Square Lt | Aligned inputs Lt |
+|---:|---:|---:|---:|---:|
+| 800 | 335.09 | 315.31 | 311.59 | 310.50 |
+| 1200 | 894.99 | 879.26 | 851.90 | 841.51 |
+
+An independent FP8 probe at 1200 took 684.17 µs square, 615.32
+with square 1280 storage, 615.34 with rectangular inputs and a
+padded output, and 612.21 with compact output. The tensor floor
+at 703.3 TMAC/s is 314.5 µs. The half floors at 371.6 TMAC/s are
+176.4 and 595.2 µs respectively. On full folds, alignment alone
+saved 239.95 ms default at 1200. Half saved 30.80, −1.90, 30.50,
+84.35 and 59.50 ms at 783, 800, 1000, 1200 and 1305. The extra
+tile selection had no clear incremental win at 1200 in full folds.
+
+For half denoiser output and down projections, extend the 104-
+and 152-row schedules with 112 × 128, 144 × 192 and 136 × 256
+tiles. The five-sample grids fill 108, 112 and 111–114 of 114
+SMs respectively. Derived from NEON 1e9eed7a. Keep the existing
+K-major weights. Unroll the reduction at K=768 and 1536 and store
+the entire row tile with one TMA per warpgroup. Keep the original
+PDL schedules intact. AF3_DISABLE_FULL_WAVE disables the new grids.
+
+At 4000 rows, ordinary 144 × 192 took 13.67 / 24.37 µs for the
+two reductions. With fixed K, preloading weights separately cost
+14.07 / 26.93 µs. Reducing the number of outstanding MMA groups
+from two to one gave 14.33 / 25.25. Issue weights with activations
+instead, giving 13.16 / 25.30 against floors of 6.85 / 12.70.
+Do not set the lookback to zero in this loop. It starts at panel
+one, so slot zero never refills. The 160 × 256 schedule at 6000
+rows took 19.75 / 36.97 µs against floors of 9.97 / 19.05.
+It lost 6.4 ms on a full 1200-token fold and was dropped.
+
+Warm full-fold ABBA against the shifted-softmax parent, 11 passes
+and five samples. All 19 output files matched on every call.
+
+| Tokens | Mode | Parent ms | Combined ms | Saved ms |
+|---:|---|---:|---:|---:|
+| 400 | Half | 1759.05 | 1754.70 | 4.35 |
+| 800 | Half | 5976.55 | 5949.95 | 26.60 |
+| 1000 | Half | 9321.50 | 9283.65 | 37.85 |
+| 1200 | Half | 13867.95 | 13783.55 | 84.40 |
+| 1200 | Default | 12014.10 | 11762.50 | 251.60 |
+
+The cold and served gates passed on AF3, EF2 and AF2. Repeated
+the 12-seed, five-sample accuracy test at 261 and 800 tokens, both
+modes. All four passed with the same reported metrics as the
+attention build. No LF_E8_SAT clipping. The 261, 800 and 1200
+half audits resolved all 54023, 54581 and 55649 launches with no
+narrow instructions. Default controls found 22, 19 and 19 narrow
+kernels, respectively.
+
+Rechecked one warp per sample for the 768-channel adaptive norm
+at 600–1400, adapting NEON's W32K to ASTRA's sigmoid and reduction
+order. All 24 residual and normalization updates matched. At 1000
+half the sample_norm probe with eight rotating residuals took
+32.26 µs for three warps, 32.60 for one warp, 32.66 with delayed
+affine loads and 32.81 for two tokens per CTA. The streaming
+estimate is 25.8 µs. A single residual reused across all updates
+changed the ranking at 1200. One warp improved 28.48 to 26.57 µs,
+then to 21.75 with evict-first. Three warps with the same hint took
+21.01 µs and used 32 registers instead of 96. Retain the three-warp
+layout. These timings omit intervening GEMMs.
+
+Warm 11-pass folds, five samples and 200 diffusion steps, one MSA
+complex per call. Median of two timed calls after warmup, ms.
+
+| Tokens | 28175e1 | Default | Half |
+|---:|---:|---:|---:|
+| 200 | 942.80 | 589.60 | 677.90 |
+| 400 | 2683.30 | 1507.35 | 1773.85 |
+| 600 | 5493.60 | 2930.35 | 3409.40 |
+| 800 | 9790.20 | 5047.65 | 5937.10 |
+| 1000 | 15623.00 | 7982.50 | 9203.50 |
+| 1200 | 23465.00 | 11778.75 | 13650.90 |
+| 1400 | 33648.50 | 17381.10 | 19641.50 |
+
+Seven-size geometric mean versus 28175e1 1.86380× / 1.60920×.
+All 14 output hash sets matched 50a1056f. Use the paired tests
+above to distinguish the changes from clock variation.
+
+Four-size comparison to 28175e1. Carry forward the unchanged 261
+and 522 cases and the two unchanged default cases at 783 and 1305.
+The timings are paired medians in ms.
+
+| Tokens | Default | Half |
+|---:|---:|---:|
+| 261 | 737.45 | 883.40 |
+| 522 | 2281.85 | 2693.90 |
+| 783 | 4887.35 | 5806.10 |
+| 1305 | 14989.00 | 17218.15 |
+
+Geometric mean 1.89237× / 1.60553×.

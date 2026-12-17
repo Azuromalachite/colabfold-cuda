@@ -676,7 +676,7 @@ struct LnhForkAfter {
 // contiguous index alone, so the padding rows, zeroed once and never run, are never summed. The gate is tout90::runGated's.
 // TIN90_P16=0 for triIn256K
 inline bool run16(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
-                  __nv_bfloat16* a, __nv_bfloat16* b, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr) {
+                  __nv_bfloat16* a, __nv_bfloat16* b, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr, int pitch = 0) {
   static const bool on = hopperKernels() && !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
   const bool tin3 = threeGroups() && !packedW && !bias;
   static const bool tinSwzEnv = !(getenv("AF3_TIN_SWZ") && !atoi(getenv("AF3_TIN_SWZ")));
@@ -685,14 +685,15 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
   Params p;
   const LnhForkAfter lnhAfter{ lnhTake(launches && tin3 && useFold(L) && tinFoldEnv, p) };
   if (!launches) return false;
-  const uint64_t plane = (uint64_t)Lp * Lp;
+  const uint64_t ld = pitch ? pitch : Lp;
+  const uint64_t plane = ld * Lp;
   const bool tinSwz = tin3 && useFold(L) && tinSwzEnv;
   const bool tinFold = tin3 && useFold(L) && tinFoldEnv;
   const auto abSw = tinSwz ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE;
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
                     T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 64 }, abSw);
-  p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 64 }, abSw);
+  p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { ld * 2, plane * 2 }, { 64, 1, 64 }, abSw);
+  p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { ld * 2, plane * 2 }, { 64, 1, 64 }, abSw);
   p.mt = p.ma;
   p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
                     packedW ? packedW : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate))),
@@ -706,7 +707,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
     static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;
     static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
     (void)hookZ;
-    if (zeroed.insert(std::make_tuple((const void*)a, (const void*)b, L, Lp)).second) {
+    if (zeroed.insert(std::make_tuple((const void*)a, (const void*)b, L, (int)ld)).second) {
       CK(cudaMemsetAsync(a, 0, plane * C * 2, STREAM)); CK(cudaMemsetAsync(b, 0, plane * C * 2, STREAM));
     }
     p.tiles = L * p.tilesRow;
@@ -728,7 +729,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
                         {T ? slow : fast, T ? fast : slow}, {64, 16, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
       auto edgeMap = [&](__nv_bfloat16* v) {
         return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, v, {(uint64_t)Lp, (uint64_t)Lp, C},
-                          {(uint64_t)Lp * 2, plane * 2}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+                          {ld * 2, plane * 2}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
       };
       e.aEdge = edgeMap(a); e.bEdge = edgeMap(b);
       return launchThreeSwzFold<true>(e, sms, tinSwz, tinFold);
@@ -744,7 +745,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, planes padded to 16 (the FP8 contraction's)
 // (t2 == nullptr skips the gating linear so tout90::runGated computes it; packedW: [640][C] if t2 else [512][C]; bias: Params' bias)
 inline bool run(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
-                const half* Wg, uint8_t* a, uint8_t* b, half* t2, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr) {
+                const half* Wg, uint8_t* a, uint8_t* b, half* t2, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr, int pitch = 0) {
   static const bool hopper = hopperKernels();
   static const bool tinSwzEnv = !(getenv("AF3_TIN_SWZ") && !atoi(getenv("AF3_TIN_SWZ")));
   static const bool tinFoldEnv = !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD")));
@@ -755,12 +756,13 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
   Params p;
   const LnhForkAfter lnhAfter{ lnhTake(launches && tinFold, p) };
   if (!launches) return false;
-  const uint64_t plane = (uint64_t)Lp * Lp;
+  const uint64_t ld = pitch ? pitch : Lp;
+  const uint64_t plane = ld * Lp;
   const auto abSw = tinSwz ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE;
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
                     T ? std::array<uint32_t, 3>{ 64, 1, 64 } : std::array<uint32_t, 3>{ 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, abSw);
-  p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { (uint64_t)Lp, plane }, { 64, 1, 64 }, abSw);
+  p.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, a, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { ld, plane }, { 64, 1, 64 }, abSw);
+  p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, b, { (uint64_t)Lp, (uint64_t)Lp, (uint64_t)C }, { ld, plane }, { 64, 1, 64 }, abSw);
   p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; p.tilesRow = (Lp + 63) / 64; p.tiles = Lp * p.tilesRow; p.T = T;
   static const bool tinFast = !(getenv("AF3_TIN_FAST") && !atoi(getenv("AF3_TIN_FAST")));
   p.pk = tinFold && tinFast;
@@ -792,7 +794,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
       static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;
       static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
       (void)hookZ;
-      if (zeroed.insert(std::make_tuple((const void*)a, (const void*)b, L, Lp)).second) {
+      if (zeroed.insert(std::make_tuple((const void*)a, (const void*)b, L, (int)ld)).second) {
         CK(cudaMemsetAsync(a, 0, plane * C, STREAM)); CK(cudaMemsetAsync(b, 0, plane * C, STREAM));
       }
       p.tiles = L * p.tilesRow;
@@ -816,7 +818,7 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
                          {T ? slow : fast, T ? fast : slow}, {64, 16, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
       auto edgeMap = [&](uint8_t* v) {
         return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, v, {(uint64_t)Lp, (uint64_t)(wideE ? L : Lp), C},
-                           {(uint64_t)Lp, plane}, {wideE ? 32u : 16u, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+                           {ld, plane}, {wideE ? 32u : 16u, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
       };
       e.aEdge = edgeMap(a); e.bEdge = edgeMap(b);
       if (tin3) return launchThreeSwzFold<false>(e, sms, tinSwz, tinFold);

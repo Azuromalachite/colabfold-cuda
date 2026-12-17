@@ -1295,6 +1295,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       // 25 / 320 21, 528 81 / 544 65, 688 151 / 704 105). AF3_LP32=0 for 16)
       const int np8 = trianglePlaneSize(n, C);
       const size_t cs8 = (size_t)np8 * np8;
+      // Adapted from Opus 22c280a0. Align the two input rows to 128
+      // bytes, leaving the tensor extents and product plane untouched.
+      int pitch = np8;
+      if (C == 128 && tin90::useFold(n) && n >= 640 && PAIR16 && into(pair) == pair &&
+          hopperKernels() && tri90::smCount() == 114 && !getenv("AF3_DISABLE_TRI_PITCH")) {
+        if (!f8) pitch = (np8 + 63) / 64 * 64;
+        else if (np8 == 1200) pitch = 1280;
+      }
+      const size_t abStride = (size_t)pitch * np8;
       if (C == tri90::CZ && hopperTriangle16(n)) {
         triangle256Bf16(pair, mask, n, np8, pre, outgoing, alpha, into(pair));
         return;
@@ -1311,15 +1320,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           triangle256(pair, mask, n, np8, pre, outgoing, pb, into(pair));
           return;
         }
-        F8* a8 = scratch<F8>("tri.a8", cs8 * C); F8* b8 = scratch<F8>("tri.b8", cs8 * C);
+        F8* a8 = scratch<F8>("tri.a8", abStride * C); F8* b8 = scratch<F8>("tri.b8", abStride * C);
         // (a Hopper card at 128 channels: tin90 without t2 + tout90::runGated - eliminates the t2 write & read)
         if (C == 128 && PAIR16 && fp8TriHopper() && into(pair) == pair &&
             tin90::run(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                       Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing)) {
+                       Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing, nullptr, nullptr, pitch)) {
 #ifdef LF_AF3_RING
           if (tin90::useFold(n)) {
-            ef2sat::e8Sat("tin90.a", a8, cs8 * C, cs8, np8, n);
-            ef2sat::e8Sat("tin90.b", b8, cs8 * C, cs8, np8, n);
+            ef2sat::e8Sat("tin90.a", a8, abStride * C, abStride, pitch, n);
+            ef2sat::e8Sat("tin90.b", b8, abStride * C, abStride, pitch, n);
           }
 #endif
           const auto* left = outgoing ? a8 : b8;
@@ -1334,6 +1343,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             tc272::contract<208>(C, alpha, left, right, pb, n);
           } else if (np8 == 272 && tc272::enabled()) {
             tc272::contract(C, alpha, left, right, pb, n);
+          } else if (pitch != np8) {
+            fp8GemmTN(np8, np8, np8, alpha, right, pitch, abStride, left, pitch, abStride, pb, np8, cs8, C);
           } else {
             pairContract(np8, C, alpha, left, right, pb);
           }
@@ -1389,15 +1400,21 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       }
       // Form BF16 planes directly and compute the gate with the output to avoid storing t2.
       if (C == 128 && PAIR16 && bf16Tensor() && into(pair) == pair && hopperKernels() && n >= h90TriMin()) {
-        __nv_bfloat16* a16 = scratch<__nv_bfloat16>("tri.abf16", cs8 * C);
-        __nv_bfloat16* b16 = scratch<__nv_bfloat16>("tri.bbf16", cs8 * C);
+        __nv_bfloat16* a16 = scratch<__nv_bfloat16>("tri.abf16", abStride * C);
+        __nv_bfloat16* b16 = scratch<__nv_bfloat16>("tri.bbf16", abStride * C);
         if (tin90::run16(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                         Wh(pre + ".projection"), Wh(pre + ".gate"), a16, b16, n, np8, !outgoing)) {
+                         Wh(pre + ".projection"), Wh(pre + ".gate"), a16, b16, n, np8, !outgoing, nullptr, nullptr, pitch)) {
           __nv_bfloat16* pb16 = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
           if (np8 == 208 && n > 192 && n <= 208 && tc272::enabled<208, true>())
             tc272::contract<208, true>(C, alpha, outgoing ? a16 : b16, outgoing ? b16 : a16, pb16, n);
           else if (np8 == 272 && n > 256 && n <= 272 && tri90::smCount() == 114 && fitsSmem(tc272bf::SMEM))
             tc272bf::contract<128>(n, alpha, outgoing ? a16 : b16, outgoing ? b16 : a16, pb16);
+          else if (pitch != np8) {
+            const auto* x = outgoing ? a16 : b16;
+            const auto* y = outgoing ? b16 : a16;
+            if (!bf16ContractLt(np8, pitch, abStride, np8, cs8, C, alpha, x, y, pb16))
+              bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np8, np8, np8, alpha, y, pitch, abStride, x, pitch, abStride, pb16, np8, cs8, C);
+          }
           else if (outgoing) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);
           else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false);
           if (!tout90::runGated(true, pb16, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),

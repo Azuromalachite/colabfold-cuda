@@ -1773,6 +1773,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                          C == 768 && Wd == 768 && I == 1536 && !tok && !shardedQ &&
                          !ADA_RAW && !noResidual && !anyUp && !fp8TriHopper() &&
                          (dgemm90::stageMask() & 10) == 10 && tri90::smCount() == 114;
+  // NEON 1e9eed7a. Fill 108, 112 or 111–114 blocks.
+  const int waveTile = grows > 17 * 112 && grows <= 18 * 112 ? 112 :
+                       grows > 27 * 144 && grows <= 28 * 144 ? 144 :
+                       grows > 36 * 136 && grows <= 38 * 136 ? 136 : 0;
+  const bool fullWave = waveTile && !wave104 && std::is_same_v<T, half> && NS == 5 &&
+                        C == 768 && Wd == 768 && I == 1536 && !tok && !shardedQ &&
+                        !ADA_RAW && !noResidual && !anyUp && !fp8TriHopper() &&
+                        (dgemm90::stageMask() & 10) == 10 && tri90::smCount() == 114 &&
+                        !getenv("AF3_DISABLE_FULL_WAVE");
   // For 34 row tiles, cuBLAS selects a faster half kernel when the
   // padded height is 16 modulo 32. Keep that plan at those heights.
   const bool longDirect = persistentQkv && qkvRows == 34 && I == 1536 &&
@@ -2002,6 +2011,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           const half* w = ptc::kMajor<true>(Wh(B + ".Transition2"), 768, C);
           dgemm90::launchLongDirect<768>(at(o, 768), w, at(att, C), (int)grows);
           oDone = true;
+        } else if (fullWave) {
+          const half* w = ptc::kMajor(Wh(B + ".Transition2"), 768, C);
+          dgemm90::launchFullWave<768>(waveTile, at(o, 768), w, at(att, C), (int)grows);
+          oDone = true;
         } else if (wideChain) {
           const half* w = directRows ? ptc::kMajor<true>(Wh(B + ".Transition2"), Wd, C)
                                      : ptc::kMajor(Wh(B + ".Transition2"), Wd, C);
@@ -2140,6 +2153,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (longDirect && !fp8TriHopper() && (dgemm90::stageMask() & 2)) {
             const half* w = ptc::kMajor<true>(Wh(B + ".ffwTransition2"), 1536, C);
             dgemm90::launchLongDirect<1536>(at(gated, 1536), w, at(proj, C), (int)grows);
+            downDone = true;
+          } else if (fullWave) {
+            const half* w = ptc::kMajor(Wh(B + ".ffwTransition2"), 1536, C);
+            dgemm90::launchFullWave<1536>(waveTile, at(gated, 1536), w, at(proj, C), (int)grows);
             downDone = true;
           } else if (wideChain) {
             const half* w = directRows ? ptc::kMajor<true>(Wh(B + ".ffwTransition2"), I, C)

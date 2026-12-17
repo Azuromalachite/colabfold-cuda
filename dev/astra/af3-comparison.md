@@ -212,3 +212,23 @@ NEON flagged 8 of 9,621,504,000 bytes at the ceiling in the gated
 denoiser transition (down8Scale). Reproduced at seed 0 without
 the instruction tracer. ASTRA did not flag clipping. This is a
 scale diagnostic and does not establish an accuracy difference.
+
+### After shifted softmax, aligned triangle inputs and one-wave projections
+
+Repeated the comparison with the same NEON 1e9eed7a executable on
+the same H100 PCIe. NEON has since advanced to 89061c9f. These
+numbers track a fixed control. One warmup ABBA, one timed ABBA,
+five samples, 200 steps, 11 passes and the same prepared MSA grids.
+Differences are ASTRA minus NEON, based on paired median times.
+
+| Tokens | Mode | ASTRA ms | NEON ms | Trunk gap ms | Diffusion gap ms | Total gap before | Total gap now |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 600 | Default | 2930.40 | 2750.50 | 92.00 | 75.70 | 8.9% | 6.5% |
+| 600 | Half | 3415.60 | 3278.35 | 64.95 | 63.90 | 5.8% | 4.2% |
+| 1000 | Default | 7974.35 | 7397.15 | 374.85 | 163.05 | 10.2% | 7.8% |
+| 1000 | Half | 9292.40 | 8967.90 | 178.10 | 116.15 | 6.5% | 3.6% |
+
+At 1000 the trunk gap shrank by 178 ms default and 240 ms half.
+The diffusion gap changed by less than 9 ms in either mode.
+The same-card measurements isolate latency. They do not compare
+accuracy across branches.

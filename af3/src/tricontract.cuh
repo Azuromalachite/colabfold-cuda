@@ -124,6 +124,56 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   void* ws = pl.ws ? scratch<unsigned char>("tri.fp8ws", pl.ws) : nullptr;
   CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.ld, &pl.algo, ws, pl.ws, STREAM));
 }
+// NEON e30d2c05, with independent input and output layouts.
+// Only use unsplit zero-workspace plans offered by the current library.
+// The caller falls back to the ordinary strided batch on a miss.
+inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
+                           const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p) {
+  const int wantTile = np == 800 ? 421 : np == 1200 ? 227 : 0;
+  if (getenv("AF3_DISABLE_TRI_LT")) return false;
+  if (!wantTile) return false;
+  struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l, o; cublasLtMatmulAlgo_t algo; bool ok; };
+  static LF_TLS cublasLtHandle_t lt = nullptr;
+  static LF_TLS std::map<std::tuple<int, int, int, size_t, size_t, int>, Plan> plans;
+  if (!lt) CB(cublasLtCreate(&lt));
+  auto it = plans.find({np, ldA, ldC, csA, csC, C});
+  if (it == plans.end()) {
+    Plan pl{};
+    CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+    CB(cublasLtMatrixLayoutCreate(&pl.l, CUDA_R_16BF, np, np, ldA));
+    int batch = C; long long stride = (long long)csA;
+    CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+    CB(cublasLtMatrixLayoutSetAttribute(pl.l, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
+    CB(cublasLtMatrixLayoutCreate(&pl.o, CUDA_R_16BF, np, np, ldC));
+    stride = (long long)csC;
+    CB(cublasLtMatrixLayoutSetAttribute(pl.o, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+    CB(cublasLtMatrixLayoutSetAttribute(pl.o, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
+    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+    size_t ws = 0;
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+    cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+    const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.o, pl.o, pref, 16, res, &got);
+    CB(cublasLtMatmulPreferenceDestroy(pref));
+    if (hs == CUBLAS_STATUS_NOT_SUPPORTED) got = 0; else CB(hs);
+    for (int i = 0; i < got && !pl.ok; ++i) {
+      if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+      uint32_t tile = 0, splitk = 1; size_t sz = 0;
+      if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS &&
+          tile == (uint32_t)wantTile &&
+          cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
+          splitk <= 1) { pl.algo = res[i].algo; pl.ok = true; }
+    }
+    it = plans.emplace(std::make_tuple(np, ldA, ldC, csA, csC, C), pl).first;
+  }
+  if (!it->second.ok) return false;
+  const Plan& pl = it->second;
+  const float zero = 0.f;
+  CB(cublasLtMatmul(lt, pl.op, &alpha, b, pl.l, a, pl.l, &zero, p, pl.o, p, pl.o, &pl.algo, nullptr, 0, STREAM));
+  return true;
+}
 inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8) {
   if (!fp8) {
     bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, (const __nv_bfloat16*)b, np, cs, (const __nv_bfloat16*)a, np, cs, p, np, cs, C);
