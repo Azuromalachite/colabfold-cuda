@@ -1,5 +1,9 @@
 # omm - development notes
 
+(Since 2026-12: the engine (`src/`) and the OpenMM plugin (`openmm/`) these notes describe live on in
+[openmm-opt](https://github.com/gelnesr/openmm-opt), a git submodule at `omm/openmm-opt`; `omm/src` keeps the drivers
+`md.cu` and `nbtest.cu`. The paths below are as they were.)
+
 Started 2026-11-23. The goal: an open CUDA engine for OpenMM's nonbonded forces (and what it takes around them -
 integrator, constraints) faster than NVIDIA cuPotential 0.3.5, whose plugin source is Apache-2.0
 (`plugins/openmm/`: the integrator, SETTLE, bonded forces, the barostat) but whose pair and long-range kernels are

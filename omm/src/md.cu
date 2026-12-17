@@ -14,9 +14,9 @@
 // kernel and are computed directly; past --overflow of them the list is rebuilt (0: rebuilt at the first, OpenMM's
 // criterion). Whichever of the skins and --overflow is not given is chosen by timing at the start. The atoms are
 // re-sorted into their columns every --graph steps, the length of the CUDA graph that is replayed.
-#include "nonbonded.cuh"
-#include "bonded.cuh"
-#include "integrate.cuh"
+#include "../openmm-opt/src/nonbonded.cuh"   // (the engine: openmm-opt, a submodule)
+#include "../openmm-opt/src/bonded.cuh"
+#include "../openmm-opt/src/integrate.cuh"
 #include <chrono>
 #include <cstring>
 #include <random>

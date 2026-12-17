@@ -7,7 +7,7 @@
 // --out writes int32 n, the forces as float64 n*3 in the system's atom order, and the energy as float64: the whole
 // nonbonded force (pairs, exceptions, mesh, self, background), or with --short the pairs and exceptions alone
 // (ref/check_shortrange.py).
-#include "nonbonded.cuh"
+#include "../openmm-opt/src/nonbonded.cuh"   // (the engine: openmm-opt, a submodule)
 #include <cstring>
 #include <string>
 
