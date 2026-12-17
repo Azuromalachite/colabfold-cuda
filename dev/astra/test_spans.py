@@ -44,6 +44,24 @@ class SpanTest(unittest.TestCase):
                     for line in trace())
             self.assertEqual(spans(peer), spans(trace()))
 
+    def test_chunked_attention(self):
+        def chunked(count, drop=False):
+            for line in trace():
+                if "flash90K" not in line:
+                    yield line
+                    continue
+                start, end, rest = line.split(maxsplit=2)
+                for j in reversed(range(count)):
+                    if drop and j == 1 and int(start) % 100 == 30:
+                        continue
+                    yield f"{int(start)+j} {int(end)-count+1+j} {rest}"
+
+        self.assertEqual(spans(chunked(4)), spans(trace()))
+        with self.assertRaisesRegex(ValueError, "block markers"):
+            spans(chunked(0))
+        with self.assertRaisesRegex(ValueError, "block markers"):
+            spans(chunked(4, drop=True))
+
     def test_first_pass_capture(self):
         def marked():
             for line in trace(20):

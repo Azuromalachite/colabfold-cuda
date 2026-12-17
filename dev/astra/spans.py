@@ -44,9 +44,6 @@ def spans(trace, *, replays_per_call=9):
         ends = ends[slices-1::slices]
         # Charge each input projection to the same stage as its fused version.
         # Each flash interval starts at the end of its own projection.
-        fused = [("toutGin90K", 2), ("flash90K", 3), ("goutgGin90K", 4),
-                 ("flash90K", 5), ("goutTrans90K", 6)]
-        separate_input = [("gin90K", 2), *fused[1:]]
         sliced = ([("gin90K", 2), ("flash90K", 3), ("goutg90K", 4)] * slices +
                   [("gin90K", 4), ("flash90K", 5), ("goutTrans90K", 6)] * slices)
         for lo, hi in zip(ends[4:-1], ends[5:]):
@@ -54,7 +51,16 @@ def spans(trace, *, replays_per_call=9):
             names = [k for _, _, k in block]
             layout = sliced
             if slices == 1 and "goutgGin90K" in names:
-                layout = fused if "toutGin90K" in names else separate_input
+                # A fused projection can feed several consecutive attention
+                # launches. Require equal row and column chunk counts. Use
+                # completion intervals so overlapping launches telescope.
+                chunks = names.count("flash90K") // 2
+                projection = "toutGin90K" if "toutGin90K" in names else "gin90K"
+                layout = ([(projection, 2)] + [("flash90K", 3)] * chunks +
+                          [("goutgGin90K", 4)] + [("flash90K", 5)] * chunks +
+                          [("goutTrans90K", 6)])
+                if not chunks:
+                    raise ValueError(f"missing attention block markers {names}")
             if (names[:2] not in (["tin90K", "tin90K"], ["tin90K", "toutgTin90K"]) or
                     names[2:] != [name for name, _ in layout]):
                 raise ValueError(f"unexpected AF3 block markers {names}")
