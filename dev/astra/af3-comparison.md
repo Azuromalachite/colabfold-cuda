@@ -342,3 +342,32 @@ WARP fcf5297f on this same PCIe H100 reached 2.02055× default
 and 1.67495× half over the seven sizes. Relative to WARP, the
 historical ASTRA build took 6.57% longer default and 2.87% longer
 half by geometric mean. The 261-token difference understates this gap.
+
+## Short diffusion controls on NEON 5fb4edd1
+
+At 200 tokens, compare fresh resident processes on the same 114-SM
+H100 PCIe using the same prepared seven-size input, seed 0, ten
+recycles, 200 diffusion steps and five samples. Both arms use the
+same X92 executable without `--approx`. A is the default in each
+pair. B sets the indicated environment variables. After one warmup
+block, measure three blocks for token attention and two for each
+other control. Use BAAB in 8-bit and ABBA in 16-bit. The table
+gives median diffusion times in ms. The last column counts changed
+files out of 19 in 8-bit and 16-bit respectively.
+
+| B control | 8-bit A | 8-bit B | 16-bit A | 16-bit B | Changed |
+|---|---:|---:|---:|---:|---:|
+| `AF3_TOK_R4_200=0 AF3_TOK_R2=0` | 300.95 | 313.25 | 356.00 | 361.10 | 0 / 0 |
+| `AF3_TOK_R4_200=0` | 301.80 | 304.60 | 356.05 | 354.40 | 0 / 0 |
+| `AF3_ATOM_PDL=0` | 300.30 | 302.65 | 353.70 | 356.10 | 0 / 0 |
+| `AF3_PRE_G=0` | 300.80 | 308.15 | 355.40 | 360.80 | 19 / 16 |
+
+Separate CUPTI traces verified the switch from `tok90R4OneWaveK`
+to `tok90K<1,2,4,...>` in the first control and `tok90R2SingleK`
+in the second, in both precisions. Use unprofiled elapsed times for
+comparison. The conditional graph trace has extra kernel records.
+The four-query schedule won all three 8-bit blocks against both
+alternatives. Against two queries in 16-bit, the total medians
+were within 0.2 ms. Disabling precomputed conditioning changed
+outputs, so treat that row as a timing comparison only. The rows
+share work and their differences cannot be added.
