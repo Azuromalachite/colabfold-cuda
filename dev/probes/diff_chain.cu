@@ -469,12 +469,19 @@ static void checkPersistentUp() {
   for (T* p : {x, gate8, gate32, reference, candidate}) CK(cudaFree(p));
 }
 
+#ifdef CHECK_WIDE_QKV
+#include "wide_qkv.cuh"
+#endif
+
 int main(int argc, char** argv) {
   const bool checkUp = argc == 2 && !strcmp(argv[1], "check-up");
   if (!checkUp && argc != 3) return 2;
   CK(cudaStreamCreate(&STREAM));
   CK(cudaDeviceGetAttribute(&tri90::sms, cudaDevAttrMultiProcessorCount, 0));
   if (tri90::sms != 114) { fprintf(stderr, "requires 114 SMs\n"); return 2; }
+#ifdef CHECK_WIDE_QKV
+  if (!strcmp(argv[1], "wide-qkv")) return checkWide(atoi(argv[2]));
+#endif
   if (checkUp) { checkPersistentUp<false>(); checkPersistentUp<true>(); checkPersistentUp<false, true>(); return 0; }
   FILE* file = fopen(argv[2], "wb");
   if (!file) return 4;

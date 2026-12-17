@@ -1788,10 +1788,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   // Sixteen channel tiles per row. Only use the measured, nearly
   // full 2-, 3- and 5-wave grids on the 114-SM H100.
   const int qkvRows = (int)((grows + 191) / 192);
-  const bool persistentQkv = (qkvRows == 14 || qkvRows == 21 || qkvRows == 34) &&
-                             NS == 5 && C == 768 && Wd == 768 && !tok && !shardedQ &&
-                             !ADA_RAW && !noResidual && !anyUp && handQkv &&
-                             (dgemm90::stageMask() & 4) && hopperKernels() && tri90::smCount() == 114;
+  const bool tokenQkv = NS == 5 && C == 768 && Wd == 768 && !tok && !shardedQ &&
+                        !ADA_RAW && !noResidual && !anyUp && handQkv &&
+                        (dgemm90::stageMask() & 4) && hopperKernels() && tri90::smCount() == 114;
+  const bool persistentQkv = tokenQkv && (qkvRows == 14 || qkvRows == 21 || qkvRows == 34);
+  // Twelve columns per tile row. Stay near three or four full waves.
+  const bool wideQkv = tokenQkv && tin90::af3 && std::is_same_v<T, half> &&
+                       ((grows >= 4896 && grows <= 5376) || (grows >= 6784 && grows <= 7168));
   // 19 row tiles times six column tiles fill the 114 SMs.
   const bool wave160 = fillsWave160(grows);
   const bool wideChain = (wave104 || wave160 || directRows) && std::is_same_v<T, half> && NS == 5 &&
@@ -1840,7 +1843,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     zeroOnce(hx, prows * C);
     zeroOnce(hs, prows * sizeof(float));
   }
-  diffpdl::Scope overlap(chain || wideChain || useHybrid);
+  // At 1008 padded rows the short projections benefit from overlapping
+  // the preceding normalization and the following attention together.
+  const bool extraOverlap = tin90::af3 && std::is_same_v<T, half> && NS == 5 &&
+      C == 768 && Wd == 768 && I == 1536 && !tok && !shardedQ && !ADA_RAW && !noResidual &&
+      !anyUp && tri90::smCount() == 114 && hopperKernels() && grows == 1008;
+  diffpdl::Scope overlap(chain || wideChain || useHybrid || extraOverlap);
   T* wide = scratch<T>("dt.wide", prows * (anyUp ? 3 : 2) * I);
   T* gated = scratch<T>("dt.gated", prows * I);
   T* proj = scratch<T>("dt.proj", prows * C);
@@ -1925,9 +1933,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             }
             dgemm90::launchQkvHybrid(at(x, C), km, hx, w8.first, hs, w8.second, at(qkvg, 4 * Wd), (int)grows);
             qDone = true;
-          } else if (chain || persistentQkv) {
+          } else if (chain || persistentQkv || wideQkv) {
             const half* w = ptc::kMajor<true>(Wh(wq), C, 4 * Wd);
-            if (chain) dgemm90::launchTokenProduct<false, true>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
+            if (wideQkv) dgemm90::launchWideQkv(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
+            else if (chain) dgemm90::launchTokenProduct<false, true>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
             else dgemm90::launchTokenProduct<false>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
             qDone = true;
           } else if (!tok && dgemm90::useF16Qkv((int)grows, C, 4 * Wd)) {

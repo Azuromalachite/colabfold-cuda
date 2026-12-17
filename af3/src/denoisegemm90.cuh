@@ -715,7 +715,7 @@ __device__ __forceinline__ void fp8CtPhase(uint8_t* sm, const CtP& p, int n0, in
 // =========================================================================
 // Modular device phase 3: FP16 C^T = W @ X^T (BW=64*NW, BM=64..256) -> row-major [M, N]
 // =========================================================================
-template <int NW, int BM, int ST, bool Early = false, int FixedK = 0>
+template <int NW, int BM, int ST, bool Early = false, int FixedK = 0, int Preload = ST>
 __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, int m0) {
   constexpr int BW = 64 * NW, BK = 64, WB = BW * BK * 2, XB = BM * BK * 2, SB = WB + XB;
   uint8_t* sW = sm;
@@ -734,7 +734,7 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
     if constexpr (Early) {
 #pragma unroll
       for (int s = 0; s < ST; ++s) {
-        if (s < nch) {
+        if (s < nch && s < Preload) {
           mbar_expect(bars + s, SB);
           tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0);
         }
@@ -747,7 +747,7 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
       if (s < nch) {
-        if constexpr (!Early) {
+        if (!Early || s >= Preload) {
           mbar_expect(bars + s, SB);
           tma_load_2d(sW + s * WB, &p.tmW, bars + s, s * BK, n0);
         }
@@ -1597,15 +1597,178 @@ inline bool useF16Qkv(int M, int K, int N) {
 // output projection uses nine by twelve. Both use a fixed K
 // and one TMA output store per warpgroup.
 #ifdef LF_AF3_DIFF_PDL
-template<int N>
+// WARP e90c752c, specialized for AF3 with float accumulators. One
+// warpgroup feeds four TMA stages. Three consumers take turns issuing
+// pairs of 64-channel panels and write 64 rows each with permuted weights.
+struct WideQkvP {
+  CUtensorMap tmX, tmW;
+  half* out;
+  int M, mTiles;
+};
+__global__ void __launch_bounds__(512, 1)
+wideQkvK(const __grid_constant__ WideQkvP p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int ST = 4, BM = 192, BN = 256, BK = 64;
+  constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sm + ST * AB;
+  uint64_t* full = reinterpret_cast<uint64_t*>(sm + ST * SB);
+  uint64_t* empty = full + ST;
+
+  const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
+  constexpr int nch = 768 / BK;
+  const int nTilesN = 3072 >> 8;
+  const int totalTiles = p.mTiles * nTilesN;
+
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
+#pragma unroll
+    for (int s = 0; s < ST; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 12); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+
+  if (wg == 0) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
+    if (tid >= 32) return;
+    unsigned el;
+    asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; selp.u32 %0, 1, 0, p; }\n" : "=r"(el));
+    if (el) {
+      int u = 0;
+      for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
+        const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+        const int m0 = mt * BM, n0 = nt * BN;
+        // A regular stream launch orders both inputs. Reuse each TMA
+        // stage after every consumer warp has released the prior panel.
+#pragma unroll 1
+        for (int ch = 0; ch < nch; ++ch, ++u) {
+          const int s = u % ST;
+          if (u >= ST) mbar_wait(empty + s, ((u / ST) - 1) & 1);
+          mbar_expect(full + s, SB);
+          tma_load_2d(sA + s * AB,                &p.tmX, full + s, ch * BK, m0);
+          tma_load_2d(sA + s * AB + 96 * BK * 2,  &p.tmX, full + s, ch * BK, m0 + 96);
+          tma_load_2d(sB + s * BB,                &p.tmW, full + s, ch * BK, n0);
+          tma_load_2d(sB + s * BB + 128 * BK * 2, &p.tmW, full + s, ch * BK, n0 + 128);
+        }
+      }
+    }
+    return;
+  }
+
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
+  const int cw = wg - 1;
+  const int g = lane >> 2, tig = lane & 3;
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)cw * (uint32_t)(64 * BK * 2);
+  const uint32_t sB_u = smem_u32(sB);
+
+  auto step2x128 = [&](auto sdTag, float (&a0)[64], float (&a1)[64], int st) {
+    constexpr int SD = decltype(sdTag)::value;
+    const uint64_t dA = desc_sw128(sA_u + (uint32_t)(st * AB));
+    const uint64_t dB0 = desc_sw128(sB_u + (uint32_t)(st * BB));
+    const uint64_t dB1 = dB0 + (uint64_t)((128u * BK * 2u) >> 4);
+    wgmma_fence();
+    wgmma_f16_n128<SD>(a0, dA,        dB0);
+    wgmma_f16_n128<SD>(a1, dA,        dB1);
+    wgmma_f16_n128<1> (a0, dA + 2ull, dB0 + 2ull);
+    wgmma_f16_n128<1> (a1, dA + 2ull, dB1 + 2ull);
+    wgmma_f16_n128<1> (a0, dA + 4ull, dB0 + 4ull);
+    wgmma_f16_n128<1> (a1, dA + 4ull, dB1 + 4ull);
+    wgmma_f16_n128<1> (a0, dA + 6ull, dB0 + 6ull);
+    wgmma_f16_n128<1> (a1, dA + 6ull, dB1 + 6ull);
+    wgmma_commit();
+  };
+
+  auto storeZeroY = [&](float (&a0)[64], float (&a1)[64], int m0, int n0) {
+    const int r0 = m0 + cw * 64 + wiw * 16 + g, r1 = r0 + 8;
+#pragma unroll
+    for (int side = 0; side < 2; ++side) {
+      const int row = side ? r1 : r0, o = side ? 2 : 0;
+      if (row < p.M) {
+        half* dst = p.out + (size_t)row * 3072 + n0 + tig * 8;
+#pragma unroll
+        for (int gg = 0; gg < 4; ++gg) {
+          const int b = gg * 16;
+          *reinterpret_cast<uint4*>(dst + gg * 32) = make_uint4(
+            pack_h2(a0[b+o+0], a0[b+o+1]), pack_h2(a0[b+o+4], a0[b+o+5]),
+            pack_h2(a0[b+o+8], a0[b+o+9]), pack_h2(a0[b+o+12], a0[b+o+13]));
+          *reinterpret_cast<uint4*>(dst + 128 + gg * 32) = make_uint4(
+            pack_h2(a1[b+o+0], a1[b+o+1]), pack_h2(a1[b+o+4], a1[b+o+5]),
+            pack_h2(a1[b+o+8], a1[b+o+9]), pack_h2(a1[b+o+12], a1[b+o+13]));
+        }
+      }
+    }
+  };
+
+  if ((int)blockIdx.x >= totalTiles) return;
+  const int myBar = 1 + cw, nxtBar = 1 + (cw == 2 ? 0 : cw + 1);
+  auto barSync256 = [](int id) { __syncwarp(); asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(id) : "memory"); };
+  auto barArr256 = [](int id) { __syncwarp(); asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(id) : "memory"); };
+  if (cw != 0) barSync256(myBar);
+  int u = 0;
+  const int nPairs = nch >> 1;
+  for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
+    const bool hasNext = (tile + (int)gridDim.x) < totalTiles;
+    const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+    const int m0 = mt * BM, n0 = nt * BN;
+    float a0[64], a1[64];
+    // The zero-init pair is peeled out of the loop: a run-time SD=0 / SD=1 choice between wgmma issues makes
+    // ptxas 12.8 serialize the whole kernel (C7515: one DEPBAR per HGMMA). Same arithmetic, same order.
+    auto pairBody = [&](auto sdTag, const int pr) {
+      const int s0 = u % ST, p0 = (u / ST) & 1; ++u;
+      mbar_wait(full + s0, p0);
+      step2x128(sdTag, a0, a1, s0);
+      const int s1 = u % ST, p1 = (u / ST) & 1; ++u;
+      mbar_wait(full + s1, p1);
+      step2x128(std::integral_constant<int, 1>{}, a0, a1, s1);
+      wgmma_wait<1>();
+      if (lane == 0) qkvRelease(empty + s0);
+      if (pr + 1 < nPairs) {
+        barArr256(nxtBar);
+        wgmma_wait<0>();
+        if (lane == 0) qkvRelease(empty + s1);
+        barSync256(myBar);
+      } else {
+        if (cw < 2 || hasNext) barArr256(nxtBar);
+        wgmma_wait<0>();
+        if (lane == 0) qkvRelease(empty + s1);
+        storeZeroY(a0, a1, m0, n0);
+        if (hasNext) barSync256(myBar);
+      }
+    };
+    if (nPairs > 0) pairBody(std::integral_constant<int, 0>{}, 0);
+    for (int pr = 1; pr < nPairs; ++pr) pairBody(std::integral_constant<int, 1>{}, pr);
+  }
+#endif
+}
+
+inline void launchWideQkv(const half* x, const half* w, half* out, int rows) {
+  constexpr int smem = 4 * (192 + 256) * 64 * 2 + 128;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(wideQkvK, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    ready = true;
+  }
+  WideQkvP p{};
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, 768, rows, 1536, 64, 96);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, 768, 3072, 1536, 64, 128);
+  p.out = out;
+  p.M = rows;
+  p.mTiles = (rows + 191) / 192;
+  wideQkvK<<<114, 512, smem, STREAM>>>(p);
+}
+
+template<int N, bool Early = false>
 __global__ void __launch_bounds__(N == 3072 ? 384 : 128, 1)
 shortProjectionK(const __grid_constant__ CtP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t sm[];
+  // The short normalization hides one QKV weight tile. Issuing all
+  // five delays the first activation. Attention hides all OUT tiles.
   if constexpr (N == 3072)
-    f16CtPhase<3, 144, 5, false, 768>(sm, p, blockIdx.x * 192, blockIdx.y * 144);
+    f16CtPhase<3, 144, 5, Early, 768, 1>(sm, p, blockIdx.x * 192, blockIdx.y * 144);
   else
-    f16CtPhase<1, 112, 8, false, 768>(sm, p, blockIdx.x * 64, blockIdx.y * 112);
+    f16CtPhase<1, 112, 8, Early, 768>(sm, p, blockIdx.x * 64, blockIdx.y * 112);
 #endif
 }
 
@@ -1618,12 +1781,15 @@ inline void launchShortF16(const half* x, const half* w, half* out, int rows) {
   static LF_TLS bool ready = false;
   if (!ready) {
     CK(cudaFuncSetAttribute(shortProjectionK<N>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CK(cudaFuncSetAttribute((shortProjectionK<N, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     ready = true;
   }
   CtP p{};
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, 768, N, 1536, 64, BW);
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, 768, rows, 1536, 64, BM);
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, rows, N * 2, 64, BM);
+  if (diffpdl::specialized)
+    return diffpdl::launch(diffpdl::Projection, shortProjectionK<N, true>, dim3(N / BW, (rows + BM - 1) / BM), 2 * BW, smem, p);
   shortProjectionK<N><<<dim3(N / BW, (rows + BM - 1) / BM), 2 * BW, smem, STREAM>>>(p);
 }
 #endif

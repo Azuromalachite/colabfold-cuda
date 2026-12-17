@@ -17,8 +17,21 @@ PY
 sed -n '/^inline void fp8GemmTN(/,/^}/p' af3/src/tricontract.cuh >"$d/lt.cuh"
 build_probe() {
   nvcc -arch=sm_90a -O2 -std=c++17 --use_fast_math -I"$2" -I"$d" -Iaf3/src \
-    dev/probes/diff_chain.cu -o "$d/$1" -lcuda -lcublas -lcublasLt
+    "${@:3}" dev/probes/diff_chain.cu -o "$d/$1" -lcuda -lcublas -lcublasLt
 }
+if [[ ${1:-} == wide-qkv ]]; then
+  shift
+  build_probe probe "${CHAIN_VARIANT:-af3/src}" -DCHECK_WIDE_QKV
+  if (( !$# )); then set -- 4896 5008 5376 5392 6784 7008 7168 10240 20480; fi
+  for rows in "$@"; do
+    if [[ -n ${CHAIN_LOCK:-} ]]; then
+      flock "$CHAIN_LOCK" "$d/probe" wide-qkv "$rows"
+    else
+      "$d/probe" wide-qkv "$rows"
+    fi
+  done
+  exit 0
+fi
 if [[ ${1:-} == check-up ]]; then
   build_probe probe "${CHAIN_VARIANT:-af3/src}"
   "$d/probe" check-up

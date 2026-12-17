@@ -121,6 +121,46 @@ Generating the deterministic inputs on device cut one pass through
 four process launches and output dumps, excluding compilation.
 The CUDA event window still covers only graph replays.
 
+### Check a persistent QKVG projection at wave boundaries
+
+For five AF3 samples, round five times the token count up to a
+multiple of 16. The following commands take those **padded row counts**.
+The first checks 1,000 and 1,400 tokens, then the two sides of a
+wave boundary. The second covers both dispatch ranges on 114 SMs.
+
+```bash
+export CHAIN_LOCK=/tmp/cf-lock
+bash dev/probes/diff_chain.sh wide-qkv 5008 7008 5376 5392
+bash dev/probes/diff_chain.sh wide-qkv $(seq 4896 16 5376) $(seq 6784 16 7168)
+unset CHAIN_LOCK
+```
+
+[The probe](../probes/wide_qkv.cuh) checks every output element
+for 24 different weight matrices against FP32-accumulating cuBLAS.
+It fills the destination with NaNs between arms so a missing store
+cannot inherit the reference. Each timed graph reuses one output
+buffer, as in the denoiser. The eight values are microseconds per
+projection in ABBA BAAB order. A uses cuBLAS and B uses the
+192 × 256 kernel with prepacked weights. Packing is a cold cost.
+
+At 5,376 rows, 28 × 12 blocks fit in three waves on 114 SMs.
+Another 16 rows require a fourth wave. Check that boundary before
+expanding the dispatch range. The full fold also includes the
+trunk and confidence pass, so report its speedup separately.
+
+On the 114-SM H100 PCIe, the ratio of the two medians exceeded
+one at all 56 padded row counts in the dispatch ranges. Their
+geometric mean was 1.101×. At 5,008 and 7,008 rows the kernel
+ratios were 1.051× and 1.119×. A separate boundary run gave
+1.109× at 5,376 and 0.852× at 5,392. The 10,240 and 20,480 row
+diagnostics gave 1.077× and 0.791×. Both retain their previous
+dispatch pending full-fold testing.
+
+In alternating warm full folds against 319f08c6 at 1,000 tokens,
+default diffusion saved 11.85 ms in 8-bit and 10.40 ms in 16-bit.
+At 1,400 it saved 15.90 and 17.15 ms. The 1,400-token 8-bit
+total was 1.35 ms slower. All 19 files matched on every call.
+
 ### Verify a probe against the deployed control
 
 A driver macro can change the reduction order even when both builds
