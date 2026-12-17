@@ -280,7 +280,10 @@ struct RBLay {
                                K8 == Q8 && NO_GATE == !K8 && !KEEP_KV));
   static constexpr int TQ = KEEP_KV ? R : QQ ? (R == 3 ? 3 : 2) : 1;
   static constexpr int RR = R / TQ;
-  static constexpr int STG = (RB ? 0 : TQ * BIAS_B) + (KEEP_KV ? 0 : RR * KV_ROW);
+  // At 19 tiles one block per group takes the last query across four
+  // rows. Reserve the larger stage for all blocks in the launch.
+  static constexpr bool ODD19 = QQ && BT == 19 && !RB && !KEEP_KV && D == 32;
+  static constexpr int STG = ODD19 ? BIAS_B + 4 * KV_ROW : (RB ? 0 : TQ * BIAS_B) + (KEEP_KV ? 0 : RR * KV_ROW);
   static constexpr int Q_B = Q8 ? (BQ * D) : KV_B;
   static constexpr int G_B = (GATED && K8 && Q8) ? (BQ * D) : KV_B;
   static constexpr int QSTR = (GATED || (!K8 && !NO_GATE)) ? (Q_B + G_B) : Q_B;
@@ -474,15 +477,29 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
   // widths can share the same bias capacity across several grids.
   const int queries = TAIL_K == 16 ? BT / 2 : QT;
   const int boundary = BT == 22 ? 100 : queries == 5 ? 88 : 96;
-  const bool paired = MIXED && blockIdx.x < boundary;
-  const int queryTiles = paired ? 2 : TQ;
-  const int rowCount = paired ? 2 : RR;
-  const int stageBytes = MIXED ? rowCount * KV_ROW : STG;
+  constexpr bool odd19 = L::ODD19;
+  static_assert(!odd19 || (FIXQ && R == 4 && TQ == 2));
+  const int task = blockIdx.x % 19;
+  const bool paired = odd19 ? task != 18 : MIXED && blockIdx.x < boundary;
+  const int queryTiles = paired ? 2 : odd19 ? 1 : TQ;
+  constexpr int maxRows = odd19 ? 4 : RR;
+  const int rowCount = paired ? 2 : maxRows;
+  const int stageBytes = odd19 ? queryTiles * BIAS_B + rowCount * KV_ROW : MIXED ? rowCount * KV_ROW : STG;
   const int tailOffset = NST * stageBytes;
   const int plane = compact ? L::PLANE : tiles * BIAS_B;
   const int biasOffset = compact ? tailOffset + rowCount * L::TAIL_ROW : MIXED ? L::SLOTS * stageBytes : L::O_BIASR;
   auto itemAt = [&](uint32_t kk, int& qt, int& row0, int& h, int& cmb) -> bool {
-    if constexpr (MIXED) {
+    if constexpr (odd19) {
+      // Six groups of 19 blocks on 114 SMs. Each group covers one
+      // head and four rows. Two blocks split the rows of each pair.
+      // Block 18 covers all four rows of query 18 using the same loop.
+      const int item = blockIdx.x / 19 + kk * 6;
+      h = item % 4;
+      row0 = item / 4 * 4 + (paired ? (task % 2) * 2 : 0);
+      qt = task / 2;
+      cmb = h;
+      return row0 < p.rows;
+    } else if constexpr (MIXED) {
       const int id = blockIdx.x;
       int part, blocks;
       if constexpr (BT == 22) {
@@ -595,9 +612,9 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
         barExpect(qFull + qs, (GATED || (!K8 && !NO_GATE && !p.noGate)) ? R * (L::Q_B + L::G_B) : R * L::Q_B);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-          const int dq = paired ? r / 2 : r / RR, dr = paired ? r % 2 : r % RR;
+          const int dq = paired ? r / 2 : r / maxRows, dr = paired ? r % 2 : r % maxRows;
           if constexpr (L::STREAM_HALF) {
-            if (!dr) tma3(qg + r * QSTR, &p.mq8, qFull + qs, h * D, q0 + dq * BQ, row0);
+            if (dr % RR == 0) tma3(qg + r * QSTR, &p.mq8, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
           } else if constexpr (Q8) tma3(qg + r * QSTR, matrixQ ? &p.mk8 : &p.mq8, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
           else tma3(qg + r * QSTR, matrixQ ? &p.mq : &p.mg, qFull + qs, h * D, q0 + dq * BQ, row0 + dr);
           if constexpr (GATED && K8 && Q8) {
@@ -652,14 +669,14 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
               tma3(kv + K_B, &p.mq, full + s, 2 * Wd + h * D, t * BK, row0);
             }
           }
-          constexpr int KVO = RB ? 0 : TQ * BIAS_B;
+          const int KVO = RB ? 0 : queryTiles * BIAS_B;
           if constexpr (!RB) {
 #pragma unroll
-            for (int tq = 0; tq < TQ; ++tq) tma3(st + tq * BIAS_B, &p.mb, full + s, t * BK, q0 + tq * BQ, h);
+            for (int tq = 0; tq < TQ; ++tq) if (tq < queryTiles) tma3(st + tq * BIAS_B, &p.mb, full + s, t * BK, q0 + tq * BQ, h);
           }
 #pragma unroll
-          for (int r = 0; r < (KEEP_KV ? 0 : RR); ++r) {
-            if (r >= rowCount || ((L::STREAM_HALF || L::WRAP13) && r != 0)) continue;
+          for (int r = 0; r < (KEEP_KV ? 0 : maxRows); ++r) {
+            if (r >= rowCount || ((L::STREAM_HALF || L::WRAP13) && r % RR != 0)) continue;
             if constexpr ((matrixQ && !K8 && !ten) || L::STREAM_HALF) {
               // One head's K and V are adjacent panels in shared
               // memory. The third map axis steps by Wd halves in QKVG.
@@ -710,7 +727,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
   static_assert(!lateWait || RB, "only resident bias can load before the K/V wait");
   const int bankRow = wg % 2 + (!paired && wg >= 2 ? 2 * L::BANK : 0);
   const uint32_t kvOff = fixed ? __shfl_sync(~0u, uint32_t(bankRow * KV_ROW), 0) :
-                         uniformKV ? __shfl_sync(~0u, (uint32_t)((paired ? wg % 2 : wg % RR) * KV_ROW), 0) : 0u;
+                         uniformKV ? __shfl_sync(~0u, (uint32_t)((paired ? wg % 2 : wg % maxRows) * KV_ROW), 0) : 0u;
   // Specialize the entire row loop. A branch inside the tile loop
   // would also tax the eight full query tiles.
   auto consume = [&](auto shortTag) {
@@ -756,7 +773,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
       maskBias();
     }
     for (;; ++k) {
-      const int wr = paired ? wg % 2 : wg % RR, wq = paired ? wg / 2 : wg / RR;
+      const int wr = paired ? wg % 2 : wg % maxRows, wq = paired ? wg / 2 : wg / maxRows;
       int qt, row0, h, cmb;
       if (!itemAt(k, qt, row0, h, cmb)) break;
       if constexpr (RB && SPLIT_TAIL) {
@@ -918,7 +935,7 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
           for (int j = 0; j < N / 4; ++j) S[j] = 0;
         }
         constexpr bool tail = shortKV && N == 16;
-        const uint32_t addr = tail ? su(smem) + tailOffset + wr * L::TAIL_ROW : fixed ? su(smem) + kvOff + s * (2 * KV_ROW) : st + (RB ? 0 : TQ * BIAS_B) + (uniformKV ? kvOff : wr * KV_ROW);
+        const uint32_t addr = tail ? su(smem) + tailOffset + wr * L::TAIL_ROW : fixed ? su(smem) + kvOff + s * (2 * KV_ROW) : st + (RB ? 0 : queryTiles * BIAS_B) + (uniformKV ? kvOff : wr * KV_ROW);
         const uint32_t kS = KEEP_KV ? su(smem) + NST * STG + t * KV_ROW
                                     : uniformKV && !long13 ? __shfl_sync(~0u, addr, 0) : addr;
         const uint32_t vS = kS + (tail ? K_B / 4 : K_B);
@@ -1353,7 +1370,8 @@ inline void streamPair(const Params& p, int sms) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
     ready = true;
   }
-  kernel<<<(unsigned)std::min(p.items, sms), Layout::THREADS, Layout::BYTES, STREAM>>>(p);
+  const unsigned blocks = TILES == 19 ? 114 : std::min(p.items, sms);
+  kernel<<<blocks, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
 }
 
 template <bool E8, int TILES>
@@ -1545,9 +1563,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         }
         if (sms == 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n > 640 && n <= 1400) {
           const int last = (n - 1) % BK + 1;
-          // Reuse each K/V tile across two adjacent queries. At 19 tiles
-          // TMA zero-fills the unpaired query's neighbor and i < n
-          // suppresses its stores. Both groups follow the same barriers.
+          // Reuse K/V across adjacent queries. The unpaired query at
+          // 19 tiles uses the same two-row maps twice for four rows.
           // The compact 769–784 case already ran above.
           if (qt1 == 19 || (qt1 >= 12 && qt1 % 2 == 0)) {
             // One Q box per query tile and one K/V box per stage.
@@ -1648,7 +1665,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             }
             if (stream12 || (sms == 114 && heads == 4 && n > 13 * BK && n <= 1400)) {
               const int last = (n - 1) % BK + 1;
-              // The 19-tile case uses the same padded query as the half stream.
+              // The 19-tile case shares the four-row tail with the half stream.
               if (stream12 || qt1 % 2 == 0 || qt1 == 19) {
                 p.items = qtp * rg2 * heads;
                 if (stream12) streamPairGrid<true, 12>(p, sms);

@@ -829,3 +829,26 @@ The checker evaluates each output against its own expected value.
 At 1,400 tokens an unguarded +4/0 half PV failed on 67,200 of
 5,376,000 outputs. Include lengths 1343, 1344 and 1345 to straddle
 the first failing full tile and exercise a single live query group.
+
+### Four-row tail at 19 query tiles
+
+On a 114-SM H100 the AF3 stream kernels use six groups of 19 blocks
+for 1,153–1,216 tokens. Within a group, 18 blocks each process two
+queries on two rows. The last processes one query on four rows.
+The probe reads this layout from the compiled kernel so each arm's
+traffic and tensor floors account for its own padding. Even a one-row
+slice needs all six groups to preserve block numbering.
+
+Run from the checkout with the parent revision as the comparison arm.
+
+```bash
+for mode in flash16 flash-stream; do
+  FLASH_VARY=1 FLASH_QBIAS=1 python3 dev/probes/tri90.py "$mode" \
+    --against HEAD^ --lengths 1153 1185 1200 1216 --slice-rows 399 \
+    --both-sliced --short-batches --check --check-repeats 3
+done
+```
+
+With 1,200 tokens use 400 rows to test an even partition and 399 to
+exercise a short last slice. At 1,201 tokens a 400-row slice leaves
+exactly one row.

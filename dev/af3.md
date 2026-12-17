@@ -17036,3 +17036,98 @@ the estimated L2 floors of 2194 and 2532 us. The 1.003 summed ratio
 also had a 1.000 median ratio. Keep the existing loader. More issue
 parallelism gave no consistent gain and the separate returns added
 synchronization to every tile.
+
+### H100 PCIe, 19 query tiles in streamed triangle attention
+
+At 1,200 tokens the paired kernel ran 20 query tiles for 19 tiles of
+output. A second launch for the last tile recovered the arithmetic but
+lost overall (0.983× default, 0.974× half). A single launch with two
+separately inlined paths also lost. Six dedicated tail blocks gave
+0.686× / 0.628×. Changing the allocation to seven or eight blocks or
+reversing the six-block order didn't recover the loss.
+
+Keep the consumer loop shared. Six groups of 19 blocks cover 114 SMs.
+Within each group nine pairs of queries split four rows across 18
+blocks. The last block takes all four rows for the unpaired query,
+loading one bias and four K/V rows. Only the dummy query disappears.
+Each real query sees the same keys in the same order. Grouping by row
+gave 1.049× / 1.044×, interleaving the two blocks of a pair gave
+1.055× / 1.047× and putting all six tail blocks last gave
+1.051× / 1.043×. Compact stage offsets in the row grouping gave
+1.053× / 1.050×.
+
+Combining interleaving and compact offsets at 1,200 tokens cut the
+default probe from 3,660 to 3,453 µs and half from 3,920 to 3,680 µs.
+The candidate took 2.46× / 2.25× its estimated L2 floor of 1,404 /
+1,632 µs. Tensor floors were 1,073 / 1,357 µs. All 52 paired checks
+matched bytes across ordinary, stress, partial-slice and control cases.
+
+At 1,200 tokens on prepared MSA input, 11 passes and 200 diffusion
+steps × five samples, a split build with two timed BAAB blocks after
+warmup took 12,949.80 → 12,790.35 ms default and 14,635.10 →
+14,609.60 ms half. A full build with one timed ABBA after a warm
+ABBA gave 12,956.55 → 12,815.75 and 14,599.15 → 14,597.05 ms.
+After syncing cpp to 15a2135, repeating this comparison against
+24670f2e gave 12,970.65 → 12,817.00 and 14,604.10 → 14,624.15 ms.
+All 19 output files matched per call within each mode. The default
+win repeated. Treat the half result as flat, including a 0.14%
+regression in the last comparison.
+
+In a separate CUPTI trace, the 1,184 warm attention calls went from
+5,020 to 4,810 ms default and 5,123 to 4,997 ms half. In half, the
+unchanged cuBLAS triangle contraction, toutGin, goutTrans and tin
+cost an extra 34, 24, 22 and 21 ms respectively. During the final
+unprofiled half ABBA, 100 samples at 100 ms spacing inside each
+timed trunk gave mean SM clocks of 1,108 / 1,065 / 1,062 / 1,134 MHz.
+Software power capping was active in all 400 readings at mean board
+power of 348–349 W per call. This is consistent with clocks eroding
+the gain. Periodic sampling can alias, so it does not establish cause.
+
+Both full builds matched each other for the 155 flash90K and 69 tri90
+device functions. Against the previous release, the eight 19-tile
+specializations changed, as did 13 tri90 functions from unchanged
+source. Eight of the latter reverted to the machine code from the
+earlier W2 build.
+
+#### Rejected four-query half stream
+
+A separate experiment used one K/V row for four queries with four
+stages. This reduces K/V transfers but doubles bias traffic compared
+with two rows and two queries. At 1,280 the estimated L2 floor rises
+to 2,406 µs, above the 1,625 µs tensor floor. The best median there
+was 4,509 µs (1.87× the L2 floor). All 28 comparisons matched bytes.
+Ratios below are summed control time divided by candidate time in
+40 alternating batches of two launches with varied input and Q bias.
+
+| Work order and bias transfers | 1,000 | 1,024 | 1,250 | 1,280 |
+|---|---:|---:|---:|---:|
+| Adjacent queries | 0.953 | 0.960 | 0.952 | 0.954 |
+| Adjacent heads | 0.932 | 0.924 | 0.916 | 0.917 |
+| Eight adjacent rows | 0.973 | 0.967 | 0.980 | 0.974 |
+| Eight rows, two 128-row TMAs | 0.981 | 0.977 | 0.984 | 0.983 |
+| Eight rows, one 256-row TMA | 0.978 | 0.979 | 0.982 | 0.985 |
+| Adjacent queries, one 256-row TMA | 0.966 | 0.960 | 0.956 | 0.918 |
+| Sixteen rows, one 256-row TMA | 0.972 | 0.976 | 0.981 | 0.987 |
+
+Keep two queries on this GPU. These measurements isolate unicast.
+They do not measure cluster scheduling or multicast.
+
+Warm AF3 forward medians in ms on H100 PCIe. Each arrow compares
+24670f2e with this build. Both ratios use 28175e1 as the numerator.
+
+| Tokens | 28175e1 | Default | Half | Default × | Half × |
+|---:|---:|---:|---:|---:|---:|
+| 261 | 1371.3 | 780.50 → 779.35 | 905.10 → 904.55 | 1.7595 | 1.5160 |
+| 522 | 4217.0 | 2315.10 → 2315.20 | 2712.15 → 2714.75 | 1.8214 | 1.5534 |
+| 783 | 9491.3 | 5229.50 → 5230.25 | 6128.35 → 6134.10 | 1.8147 | 1.5473 |
+| 1305 | 28802.1 | 16271.25 → 16269.35 | 18777.00 → 18776.45 | 1.7703 | 1.5339 |
+
+The separate 200–1,400 sweep in steps of 200 gave geometric means
+of 1.76045× default and 1.53398× half against 28175e1. All seven
+sets of output hashes matched 24670f2e in each mode. The four
+paired sizes matched across 1,824 files. Across all eleven sizes
+the instruction audit resolved every launch and found narrow
+instructions only in default mode. No saturation reports. The
+261- and 522-token seed-spread tests passed in both modes. The
+40 ATP samples retained the same bond statistics. AF3, ESMFold2
+and AF2 passed their gates.

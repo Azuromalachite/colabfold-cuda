@@ -312,6 +312,8 @@ def sources(root, target, short_grid=False, shape=None):
                 if target == 'flash16':
                     tail_config = ', 0, 0'
                 tail_config += ', 1'
+                if tiles == 19 and 'static constexpr bool ODD19 =' in hopper:
+                    tail_config += ', Layout::ODD19'
         body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, {smem}, sizeof({param}), {query_count}{tail_config}}};\n}}\n'
         return body, abi
     if target == 'input':

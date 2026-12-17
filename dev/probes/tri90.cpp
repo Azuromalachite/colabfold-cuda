@@ -80,7 +80,7 @@ struct Kernel {
   CUmodule mod;
   CUfunction fn;
   int threads, smem, layout = 0, streamTail = 0;
-  bool alternateMaps = false, alignedGrid = false;
+  bool alternateMaps = false, alignedGrid = false, odd19 = false;
   std::vector<float> times;
   std::vector<double> millijoules;
   Kernel(const char* path, int size) {
@@ -92,7 +92,7 @@ struct Kernel {
     CUdeviceptr cfg;
     size_t bytes;
     CK(cuModuleGetGlobal(&cfg, &bytes, mod, "config"));
-    int values[7]{};
+    int values[8]{};
     if (bytes < 3 * sizeof(int) || bytes > sizeof(values) || bytes % sizeof(int)) std::exit(1);
     CK(cuMemcpyDtoH(values, cfg, bytes));
 #ifdef TRANS_PROBE
@@ -105,6 +105,7 @@ struct Kernel {
     alternateMaps = values[4];
     streamTail = values[5];
     alignedGrid = values[6];
+    odd19 = values[7];
     CK(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem));
   }
 };
@@ -714,13 +715,14 @@ int main(int argc, char** argv) {
       f.tm_w = k.layout == 64 ? map64 : map32;
     }
 #ifdef FLASH_PROBE
+    if (k.odd19 && (sms != 114 || qt != 19 || k.layout != 2)) std::exit(2);
     if (grid16 || name == "flash-stream") att.mb = alt.mb = gridBias[k.alignedGrid];
     if (!slices.empty() && (bothSliced || &k == &kernels.back())) {
       if (k.layout != 1 && k.layout != 2) std::exit(2);
       for (auto& part : (k.layout == 2 ? pairSlices : slices)) {
         part.mb = gridBias[k.alignedGrid];
         args[0] = &part;
-        CK(cuLaunchKernel(k.fn, std::min(part.items, sms),1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
+        CK(cuLaunchKernel(k.fn, k.odd19 ? 114 : std::min(part.items, sms),1,1, k.threads,1,1, k.smem,nullptr,args,nullptr));
       }
       args[0] = param;
       return;
@@ -889,9 +891,20 @@ int main(int argc, char** argv) {
 #endif
     return (gridRows + rows - 1) / rows;
   };
+  auto queryRows = [&](int rows, int queries) {
+    // At 19 tiles the new last block processes four rows and one
+    // query tile. Count incomplete groups independently per slice.
+    if (kernels.back().odd19) return 18*2*rowGroups(2) + 4*rowGroups(4);
+    return rowGroups(rows)*rows*queries;
+  };
   // Count one bias map per (block, head, query tile) visited. Spare
   // blocks can cross more than one such boundary on their final rows.
   auto biasBytes = [&](int rows) {
+    if (kernels.back().odd19) {
+      // The final 1–64 live query rows use one bias per four input rows.
+      constexpr int prefix = 18 * 64;
+      return double(n)*2*heads*(prefix*rowGroups(2) + (n-prefix)*rowGroups(4));
+    }
     if (kernels.back().layout >= 0) return double(n)*n*2*heads*rowGroups(rows);
     const int pairs = heads*qt, sets = sms/pairs, spare = sms%pairs;
     const int rg = (gridRows+rows-1)/rows;
@@ -933,12 +946,11 @@ int main(int argc, char** argv) {
   } else if (grid16) {
     const bool paired = pair16 || kernels.back().layout == 2;
     const int rows = keep ? 1 : paired ? 2 : 4;
-    // The last group on the 19-tile half stream loads K/V once
-    // and executes both products, including the zero-filled query.
+    // Older paired streams compute both products even for the last singleton.
     const int queries = paired ? (qt + 1) / 2 * 2 : qt;
     const int sets = keep ? 1 : paired ? queries / 2 : qt;
     const int last = (trimmed || n > 640) ? ((n-1)%64/16+1)*16 : !pair16 && (n-1)%64 < 16 ? 16 : 64;
-    const double scores = double(rowGroups(rows)*rows) * heads * queries*64 * ((qt-1)*64+last);
+    const double scores = double(queryRows(rows, queries)) * heads * 64 * ((qt-1)*64+last);
     const double channels = double(n)*n*128;
     tensor = scores * 72/371.6e6;
     hbm = (channels*6 + double(n)*n*8)/1.949e6 + channels*2/1.986e6;
@@ -949,8 +961,7 @@ int main(int argc, char** argv) {
     const int q = std::abs(kernels.back().layout), rows = 4 / q, sets = (qt+q-1)/q;
     const int tail = kernels.back().streamTail;
     if (tail < 16 || tail > 64 || tail % 16) return 2;
-    const int groups = rowGroups(rows);
-    const double scores = double(groups*rows) * heads * sets*q*64 * ((qt-1)*64+tail);
+    const double scores = double(queryRows(rows, sets*q)) * heads * 64 * ((qt-1)*64+tail);
     const double channels = double(gridRows)*n*32*heads;
     tensor = scores * (32/703.3e6 + 40/371.6e6);
     hbm = (channels*(4+gated) + double(n)*n*2*heads)/1.949e6 + channels*(gated ? 1 : 2)/1.986e6;
