@@ -8,6 +8,7 @@ each matched pair. No model build is required.
 
 ```bash
 python3 dev/probes/dgemm90_acc.py /tmp/dg-acc
+/tmp/dg-acc 1008 3072 768
 /tmp/dg-acc 1312 3072 768
 PROBE_ENERGY_REPEATS=31000 /tmp/dg-acc 1312 768 768
 PROBE_ENERGY_REPEATS=17000 /tmp/dg-acc 1312 768 1536
@@ -50,6 +51,15 @@ blocks improved on one (9.93 versus 11.54 µs) but cuBLAS took
 groups and 192 rows gave 17.23 µs, versus 17.41 µs for cuBLAS
 and an 8.33 µs tensor estimate. Three groups and 256 rows took
 20.80 µs. These are isolated projection results only.
+
+At 1,008 padded rows (200 tokens, five samples), the 768 → 3072
+projection uses 112 CTAs with the three-group, 144-row, five-stage
+layout. Compare `3x144s5` and `h3x144s5`. With CUDA 12.8 the register
+counts were 98 and 62 per thread, both without spills. The isolated
+medians were 13.80 and 13.73 µs, with relative RMS error 0.001048
+for half accumulation. This probe uses the generic projection store.
+It excludes the production overlap with normalization and the fixed-K
+output store, so the small timing difference needs a full-fold check.
 
 ## Compare two nonfinite checks in a captured projection
 

@@ -148,6 +148,7 @@ int main(int argc, char** argv) {
 #define HARM(a, b, c, mb) {"h" #a "x" #b "s" #c, hgemm90::launchF16Ct<a, b, c, mb>}
   std::vector<Arm> arms = {{"cublas", ref}, ARM(1, 152, 8), HARM(1, 152, 8, 1),
                            ARM(1, 192, 5), HARM(1, 192, 5, 1), ARM(2, 256, 4), HARM(2, 256, 4, 1),
+                           ARM(3, 144, 5), HARM(3, 144, 5, 1), ARM(3, 192, 4),
                            HARM(1, 152, 4, 2), HARM(2, 128, 3, 2), HARM(3, 192, 4, 1), HARM(3, 256, 4, 1)};
 #else
   std::vector<Arm> arms = {{"cublas", ref}, ARM(1, 152, 5), ARM(1, 152, 6), ARM(1, 152, 7),

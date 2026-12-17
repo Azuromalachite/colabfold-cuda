@@ -32,7 +32,9 @@ def variant(header):
         atom, source, flags=re.S)
     source = source.replace('stepF16(float (&acc)[BM / 2]', 'stepF16(uint32_t (&acc)[BM / 4]')
     start = source.index('void f16CtPhase')
-    phase = source[start:].replace('float acc[BM / 2];', 'uint32_t acc[BM / 4];')
+    # Leave unrelated FP8 and hybrid stores outside the transformation.
+    end = source.index('\n}', start)
+    phase = source[start:end].replace('float acc[BM / 2];', 'uint32_t acc[BM / 4];')
     # WGMMA already packed the two half outputs of each register.
     # Preserve the store order, including the eight-row remainder.
     for index in ('g0', '(g0 + 1)'):
@@ -40,9 +42,9 @@ def variant(header):
             lo = f'4 * {index}' + (' + 2' if first else '')
             hi = f'4 * {index} + {first+1}'
             phase = phase.replace(f'pack_h2(acc[{lo}], acc[{hi}])', f'acc[2 * {index} + {first//2}]')
-    if atoms != 8 or 'pack_h2(acc[' in phase:
+    if atoms != 12 or 'pack_h2(acc[' in phase:
         raise ValueError('Check the WGMMA and store layouts in denoisegemm90.cuh')
-    return source[:start] + phase
+    return source[:start] + phase + source[end:]
 
 
 def main():
