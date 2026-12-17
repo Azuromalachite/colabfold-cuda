@@ -726,6 +726,25 @@ memory configurations. This threshold describes this probe on one
 machine. Check the actual fold separately, since the diffusion
 chain uses different launches depending on token count.
 
+Set `REUSE=1` to time one warmed arithmetic graph before and after
+the second stream runs. The probe then times a new graph twice
+and replays the original once more. Both graphs run on stream A.
+To compare equal numbers of dependent launches with different
+spacing, use the alternating and contiguous patterns.
+
+```bash
+for pattern in 0 alternate split 1; do
+  flock /tmp/cf-lock env REUSE=1 PDL="$pattern" "$work/dispatch" eight
+done
+```
+
+With eight secondary launches, the warmed and fresh arithmetic
+graphs both measured 4,117 ns per node on H100 PCIe. The seven-launch
+control stayed near 3,927 ns. For 100 dependent launches among 200,
+both alternating and contiguous, the eight-launch case rose from
+3,785 to 3,880 ns. With all 200 dependent it stayed near 3,642 ns.
+Reusing a graph did not avoid the slowdown on this system.
+
 ### Check single-track attention without rebuilding AF3
 
 Run the following command on an idle Hopper with nvcc on PATH.

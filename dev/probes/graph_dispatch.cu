@@ -61,14 +61,22 @@ int main(int argc, char** argv) {
   cfg.dynamicSmemBytes = smem;
   cfg.stream = a;
   cfg.attrs = &attr;
-  cfg.numAttrs = std::getenv("PDL") ? 1 : 0;
-  auto measure = [&](int iterations) {
+  const std::string pattern = std::getenv("PDL") ? std::getenv("PDL") : "0";
+  if (pattern != "0" && pattern != "1" && pattern != "alternate" && pattern != "split") {
+    std::fprintf(stderr, "PDL must be 0, 1, alternate or split\n");
+    return 2;
+  }
+  auto capture = [&](int iterations) {
     CHECK(cudaStreamBeginCapture(a, cudaStreamCaptureModeThreadLocal));
     for (int i = 0; i < nodes; ++i) {
+      cfg.numAttrs = pattern == "1" || (pattern == "alternate" && i % 2) ||
+                     (pattern == "split" && i >= nodes / 2);
       // Each node writes a private slice, even when grids overlap.
       CHECK(cudaLaunchKernelEx(&cfg, work, iterations, out + i * sms * 128));
     }
-    auto exec = finishCapture();
+    return finishCapture();
+  };
+  auto replay = [&](cudaGraphExec_t exec) {
     for (int i = 0; i < 5; ++i) CHECK(cudaGraphLaunch(exec, a));
     CHECK(cudaEventRecord(start, a));
     for (int i = 0; i < repeats; ++i) CHECK(cudaGraphLaunch(exec, a));
@@ -76,17 +84,28 @@ int main(int argc, char** argv) {
     CHECK(cudaEventSynchronize(stop));
     float ms;
     CHECK(cudaEventElapsedTime(&ms, start, stop));
-    CHECK(cudaGraphExecDestroy(exec));
     return ms * 1e6 / (nodes * repeats);
   };
   work<<<1, 32, 0, a>>>(0);
   CHECK(cudaStreamSynchronize(a));
+  auto measure = [&](int iterations) {
+    auto exec = capture(iterations);
+    double elapsed = replay(exec);
+    CHECK(cudaGraphExecDestroy(exec));
+    return elapsed;
+  };
   auto report = [&](const char* phase) {
     double empty = measure(0);
     double arithmetic = measure(1024);
     std::printf("%s %s %.1f %.1f\n", mode.c_str(), phase, empty, arithmetic);
   };
-  report("before");
+  cudaGraphExec_t saved = nullptr;
+  if (std::getenv("REUSE")) {
+    saved = capture(1024);
+    std::printf("%s %s saved-before %.1f\n", mode.c_str(), pattern.c_str(), replay(saved));
+  } else {
+    report("before");
+  }
 
   const bool events = mode == "events" || mode == "fork" || mode == "capture";
   if (mode == "capture") CHECK(cudaStreamBeginCapture(a, cudaStreamCaptureModeThreadLocal));
@@ -114,8 +133,21 @@ int main(int argc, char** argv) {
   }
   CHECK(cudaStreamSynchronize(b));
   CHECK(cudaStreamSynchronize(a));
-  report("after");
-  report("repeat");
+  if (saved) {
+    auto show = [&](const char* name, cudaGraphExec_t graph) {
+      std::printf("%s %s %s %.1f\n", mode.c_str(), pattern.c_str(), name, replay(graph));
+    };
+    show("saved-after", saved);
+    auto fresh = capture(1024);
+    show("fresh", fresh);
+    show("fresh", fresh);
+    show("saved-repeat", saved);
+    CHECK(cudaGraphExecDestroy(fresh));
+    CHECK(cudaGraphExecDestroy(saved));
+  } else {
+    report("after");
+    report("repeat");
+  }
   CHECK(cudaFree(out));
   CHECK(cudaEventDestroy(start));
   CHECK(cudaEventDestroy(stop));
