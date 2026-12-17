@@ -21,6 +21,14 @@ __global__ void work(int iterations, float* output = nullptr) {
   if (iterations) output[blockIdx.x * blockDim.x + threadIdx.x] = x;
 }
 
+__global__ void advance(cudaGraphConditionalHandle handle, int* step, int repeats) {
+  // A single thread runs once after all 200 kernels. Reset for the next replay.
+  int next = *step + 1;
+  *step = next == repeats ? 0 : next;
+  ++step[1];
+  cudaGraphSetConditional(handle, next < repeats);
+}
+
 int main(int argc, char** argv) {
   const std::string mode = argc > 1 ? argv[1] : "";
   if (mode != "serial" && mode != "events" && mode != "host" &&
@@ -66,22 +74,72 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "PDL must be 0, 1, alternate or split\n");
     return 2;
   }
+  const bool loop = std::getenv("WHILE") && std::atoi(std::getenv("WHILE"));
+  int* step = nullptr;
+  if (loop) {
+    CHECK(cudaMalloc(&step, 2 * sizeof(int)));
+    CHECK(cudaMemsetAsync(step, 0, 2 * sizeof(int), a));
+  }
   auto capture = [&](int iterations) {
-    CHECK(cudaStreamBeginCapture(a, cudaStreamCaptureModeThreadLocal));
+    cudaGraph_t outer = nullptr;
+    cudaGraphConditionalHandle handle{};
+    if (loop) {
+      CHECK(cudaGraphCreate(&outer, 0));
+      CHECK(cudaGraphConditionalHandleCreate(&handle, outer, 1, cudaGraphCondAssignDefault));
+      cudaGraphNodeParams params{};
+      params.type = cudaGraphNodeTypeConditional;
+      params.conditional.handle = handle;
+      params.conditional.type = cudaGraphCondTypeWhile;
+      params.conditional.size = 1;
+      cudaGraphNode_t node;
+      CHECK(cudaGraphAddNode(&node, outer, nullptr, 0, &params));
+      CHECK(cudaStreamBeginCaptureToGraph(a, params.conditional.phGraph_out[0], nullptr, nullptr, 0,
+                                         cudaStreamCaptureModeThreadLocal));
+    } else {
+      CHECK(cudaStreamBeginCapture(a, cudaStreamCaptureModeThreadLocal));
+    }
     for (int i = 0; i < nodes; ++i) {
       cfg.numAttrs = pattern == "1" || (pattern == "alternate" && i % 2) ||
                      (pattern == "split" && i >= nodes / 2);
       // Each node writes a private slice, even when grids overlap.
       CHECK(cudaLaunchKernelEx(&cfg, work, iterations, out + i * sms * 128));
     }
-    return finishCapture();
+    if (!loop) return finishCapture();
+    advance<<<1, 1, 0, a>>>(handle, step, repeats);
+    cudaGraph_t body;
+    CHECK(cudaStreamEndCapture(a, &body));
+    size_t count = 0;
+    CHECK(cudaGraphGetEdges_v2(body, nullptr, nullptr, nullptr, &count));
+    if (count != nodes) {
+      std::fprintf(stderr, "expected %d body edges, got %zu\n", nodes, count);
+      std::exit(1);
+    }
+    cudaGraphNode_t from[nodes], to[nodes];
+    cudaGraphEdgeData data[nodes];
+    CHECK(cudaGraphGetEdges_v2(body, from, to, data, &count));
+    int dependent = 0;
+    for (auto edge : data) dependent += edge.type == cudaGraphDependencyTypeProgrammatic;
+    std::fprintf(stderr, "WHILE body edges %zu, programmatic %d\n", count, dependent);
+    cudaGraphExec_t exec;
+    CHECK(cudaGraphInstantiate(&exec, outer, 0));
+    CHECK(cudaGraphDestroy(outer));
+    return exec;
   };
   auto replay = [&](cudaGraphExec_t exec) {
-    for (int i = 0; i < 5; ++i) CHECK(cudaGraphLaunch(exec, a));
+    for (int i = 0; i < (loop ? 1 : 5); ++i) CHECK(cudaGraphLaunch(exec, a));
+    if (loop) CHECK(cudaMemsetAsync(step + 1, 0, sizeof(int), a));
     CHECK(cudaEventRecord(start, a));
-    for (int i = 0; i < repeats; ++i) CHECK(cudaGraphLaunch(exec, a));
+    for (int i = 0; i < (loop ? 1 : repeats); ++i) CHECK(cudaGraphLaunch(exec, a));
     CHECK(cudaEventRecord(stop, a));
     CHECK(cudaEventSynchronize(stop));
+    if (loop) {
+      int counts[2];
+      CHECK(cudaMemcpy(counts, step, sizeof(counts), cudaMemcpyDeviceToHost));
+      if (counts[0] != 0 || counts[1] != repeats) {
+        std::fprintf(stderr, "expected %d iterations, got %d at step %d\n", repeats, counts[1], counts[0]);
+        std::exit(1);
+      }
+    }
     float ms;
     CHECK(cudaEventElapsedTime(&ms, start, stop));
     return ms * 1e6 / (nodes * repeats);
@@ -148,6 +206,7 @@ int main(int argc, char** argv) {
     report("after");
     report("repeat");
   }
+  if (step) CHECK(cudaFree(step));
   CHECK(cudaFree(out));
   CHECK(cudaEventDestroy(start));
   CHECK(cudaEventDestroy(stop));

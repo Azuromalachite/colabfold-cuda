@@ -745,6 +745,23 @@ both alternating and contiguous, the eight-launch case rose from
 3,785 to 3,880 ns. With all 200 dependent it stayed near 3,642 ns.
 Reusing a graph did not avoid the slowdown on this system.
 
+With CUDA 12.8, set `WHILE=1` to replace 150 host launches with
+one conditional graph. The last node of each iteration updates a
+counter and sets the loop condition. The probe verifies the number
+of iterations outside the timing window and reports the edge types
+inside the loop body. The last edge to the counter is ordinary.
+
+```bash
+for pattern in 0 alternate split 1; do
+  flock /tmp/cf-lock env WHILE=1 REUSE=1 PDL="$pattern" "$work/dispatch" eight
+done
+```
+
+On H100 PCIe the four bodies contained 0, 100, 100 and 199
+programmatic edges respectively. The warmed graph took about
+190, 98, 98 and 4 extra ns per arithmetic node after the eighth
+secondary launch. The counter kernel contributes to elapsed time.
+
 ### Check single-track attention without rebuilding AF3
 
 Run the following command on an idle Hopper with nvcc on PATH.
