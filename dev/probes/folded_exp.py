@@ -4,7 +4,9 @@ For each half peak h, the lazy threshold t is half(h + offset).
 Compute b = half((bias + 32*offset - 32*t) / 2**24) once per update.
 Each score x maps to half(max(0, x / 2**19 + b)) followed by a five-bit
 left shift on the packed pair. Binary64 is exact before each rounding.
-This models one peak update. It excludes later accumulator rounding.
+The raw-peak SHL4 check uses 64 instead of 32 and forms the bias
+from the unshifted peak. Both checks model one peak update and exclude
+later accumulator rounding.
 """
 import numpy as np
 
@@ -13,10 +15,10 @@ def half(x):
     return x.astype(np.float16).astype(np.float64)
 
 
-def encode(x, b):
+def encode(x, b, shift=5):
     # Return the whole shifted low lane to detect a carry into its neighbor.
-    h = np.maximum(0., x * 2.**-19 + b).astype(np.float16)
-    shifted = h.view(np.uint16).astype(np.uint32) << 5
+    h = np.maximum(0., x * (1024 >> shift) * 2.**-24 + b).astype(np.float16)
+    shifted = h.view(np.uint16).astype(np.uint32) << shift
     return shifted, shifted.astype(np.uint16).view(np.float16).astype(np.float64)
 
 
@@ -49,9 +51,34 @@ def check(peaks, offset, bias, tails):
           f"at peak={worst[1]:g}, tail={worst[2]:g}, max weight={cap.max():g}")
 
 
+def raw_range(peaks, offset, *, clamp=False):
+    """Check SHL4 with a raw peak and recentering outside [-1024, 1024]."""
+    threshold = half(peaks + offset)
+    recenter = np.where(np.abs(peaks) > 1024, peaks, 0.)
+    b = half((1214 - 64 * (peaks - recenter)) * 2.**-24)
+    limit = half(threshold - recenter)
+    if clamp:
+        # Recentered lanes update on any increase of the raw peak.
+        limit = np.where(recenter != 0, 0., limit)
+    bits, cap = encode(limit, b, 4)
+    _, top = encode(peaks - recenter, b, 4)
+    invalid = (bits >= 0x7c00) | (top <= 0)
+    print(f"raw SHL4 offset={offset:g} clamp={clamp} peak_count={len(peaks)} "
+          f"max_shifted={int(bits.max()):#x} invalid={invalid.sum()} "
+          f"max_valid_weight={cap[~invalid].max():g}")
+    if invalid.any():
+        i = np.argmin(np.where(invalid, np.abs(peaks), np.inf))
+        print(f"  witness peak={peaks[i]:g} threshold={threshold[i]:g} bits={int(bits[i]):#x}")
+    return int(invalid.sum())
+
+
 if __name__ == "__main__":
     values = np.arange(65536, dtype=np.uint16).view(np.float16).astype(np.float64)
     finite = values[np.isfinite(values)]
     for offset, bias in ((8.5, 0x1df), (7., 0x224)):
         check(finite, offset, bias, False)
         check(finite[(finite >= -500) & (finite <= 1000)], offset, bias, True)
+    for offset in (4.5, 8.5):
+        raw_range(finite, offset)
+        if raw_range(finite, offset, clamp=True):
+            raise ValueError("Invalid weight after clamping recentered thresholds")
