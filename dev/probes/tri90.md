@@ -944,3 +944,22 @@ took 15.90 → 15.76 µs, 2.52× the 6.2 µs floor. The small
 261 improvement leaves memory traffic and scheduling as better
 next targets. Keep the token change out of the triangle experiment
 to isolate the numerical effect.
+
+### Token mass near a rounding boundary
+
+Run WARP's 200-key stress case on the 114-SM H100. These checks cover
+the final gated half output, including the reduction and PV product.
+
+```bash
+TOKEN_PLATEAU=4 python3 dev/probes/tri90.py flash-token --lengths 200
+TOKEN_NATIVE=1 TOKEN_PLATEAU=4 python3 dev/probes/tri90.py flash-token --lengths 200
+```
+
+Q, K and gate logits are zero. The first tile sets the running peak
+to 1/512 with 63 other scores at −64. The next 57 scores are 7.6171875
+and the final 79 are 7.19921875 in log2 units. Only the 57 higher
+scores have V equal to one. The gate halves the resulting probability
+mass. On CUDA 12.8 the packed 0x04f4 path gave 0x3413 and native gave
+0x33dd for every element, a difference of 1.78223 percentage points
+after doubling the rounded half outputs. This test pins an observed
+case and does not establish a general error bound.

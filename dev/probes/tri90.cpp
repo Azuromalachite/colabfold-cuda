@@ -155,8 +155,9 @@ int main(int argc, char** argv) {
   const bool token = compact || token8 || name == "flash-token";
   const char* plateauEnv = std::getenv("TOKEN_PLATEAU");
   const int plateau = plateauEnv ? std::atoi(plateauEnv) : 0;
-  if (plateau && (plateau < 1 || plateau > 3 || name != "flash-token" || compare)) {
-    std::fprintf(stderr, "TOKEN_PLATEAU=1, 2 or 3 needs flash-token without --check\n");
+  const bool nativeToken = std::getenv("TOKEN_NATIVE") != nullptr;
+  if (plateau && (plateau < 1 || plateau > 4 || (plateau == 4 && n != 200) || name != "flash-token" || compare)) {
+    std::fprintf(stderr, "TOKEN_PLATEAU needs flash-token without --check (1-3, or 4 at n=200)\n");
     return 2;
   }
   const bool grid16 = name == "flash16";
@@ -346,6 +347,18 @@ int main(int argc, char** argv) {
           const unsigned col = i % stride;
           b[i] = col < 64 ? 0 : col < L-64 ? (plateau == 1 ? 0x4500 : 0x4400) : 0x4e00;  // 0, 5 or 4, 24
         }
+        if (plateau == 4) {
+          // WARP's short-grid witness. The first tile sets the peak at
+          // 1/512. The 57 selected scores stay below the +8 update limit.
+          for (size_t i = 0; i < q.size(); i += pitch) {
+            unsigned col = (i / pitch) % L;
+            std::fill_n(q.begin() + i + 2*W, W, col >= 64 && col < 121 ? 0x3c00 : 0);
+          }
+          for (size_t i = 0; i < b.size(); ++i) {
+            unsigned col = i % stride;
+            b[i] = !col ? 0x1800 : col < 64 ? 0xd400 : col < 121 ? 0x479e : 0x4733;
+          }
+        }
         CK(cuMemcpyHtoD(qkvg, q.data(), q.size()*2));
         CK(cuMemcpyHtoD(bias, b.data(), b.size()*2));
       }
@@ -353,7 +366,7 @@ int main(int argc, char** argv) {
       tok.mq = tiled(qkvg, hf, dims, {16,64,1}, CU_TENSOR_MAP_SWIZZLE_32B);
       tok.mg = tiled(qkvg, hf, dims, {48,64,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
       tok.mb = tiled(bias, hf, {stride,L,16}, {64,64,1}, CU_TENSOR_MAP_SWIZZLE_128B);
-      tok.linear = !compact && n >= 193 && n <= 1400;
+      tok.linear = !nativeToken && !compact && n >= 193 && n <= 1400;
       tok.e8 = token8 ? 2.f : 0.f;
       const size_t bytes = size_t(samples)*L*W*(tok.e8 ? 1 : 2);
       tok.out = reinterpret_cast<uint16_t*>(set ? buffer(bytes, 0) : output(bytes));
@@ -829,6 +842,8 @@ int main(int argc, char** argv) {
       launch(k);
       CK(cuCtxSynchronize());
       CK(cuMemcpyDtoH(data.data(), out.ptr, out.bytes));
+      if (plateau == 4)
+        std::printf("witness bits=0x%04x output=%.10f mass=%.10f\n", data[0], readHalf(data.data()), 2*readHalf(data.data()));
       size_t nonfinite = 0, outside = 0;
       constexpr size_t width = 16 * 48;
       for (size_t i = 0; i < data.size(); ++i) {
@@ -836,7 +851,9 @@ int main(int argc, char** argv) {
         const int expected = high ? 0x4ee0 : 0x4c60;  // 27.5 or 17.5
         const uint16_t bits = data[i];
         if ((bits & 0x7c00) == 0x7c00) ++nonfinite;
-        else if (std::abs(int(bits) - expected) > 16) ++outside;  // +/- 0.25
+        else if (plateau == 4) {
+          if (bits != (nativeToken ? 0x33dd : 0x3413)) ++outside;
+        } else if (std::abs(int(bits) - expected) > 16) ++outside;  // +/- 0.25
       }
       std::printf("plateau n=%d arm=%td elements=%zu nonfinite=%zu outside=%zu\n",
                   n, &k - kernels.data(), data.size(), nonfinite, outside);
