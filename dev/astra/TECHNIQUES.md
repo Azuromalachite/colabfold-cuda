@@ -691,6 +691,41 @@ The [Opus guide](https://github.com/sokrypton/colabfold-cuda/blob/b5fb3eeb15845a
 covers the complementary Hopper work, especially in-kernel phase
 timers and overlap across streams.
 
+### Test whether eager work changes later graph launches
+
+Run [graph_dispatch.cu](../probes/graph_dispatch.cu) in a fresh
+process per mode. It times a main-stream graph before and twice
+after 96 pairs of tiny launches. Each measurement captures a new
+200-node graph, warms it five times and times 150 replays with
+CUDA events. The last two columns give ns per node for zero
+iterations and for 1,024 dependent FMAs with a private output
+slice per node. Each grid has one 128-thread block per SM.
+
+```bash
+nvcc -arch=sm_90a -O2 dev/probes/graph_dispatch.cu -o "$work/dispatch"
+for mode in serial events host fork capture once seven eight; do
+  flock /tmp/cf-lock "$work/dispatch" "$mode"
+done
+for options in 'PDL=1' 'HIGH_SMEM=1' 'PDL=1 HIGH_SMEM=1'; do
+  flock /tmp/cf-lock env $options "$work/dispatch" fork
+done
+```
+
+`serial` runs both launches on A. `events` adds a two-way event
+exchange with B while keeping both kernels on A. `host` runs the
+second kernel on B with a host wait. `once`, `seven` and `eight`
+do this for the first 1, 7 or 8 pairs only. `fork` uses events
+around the B kernel. `capture` records that same fork in a graph.
+
+On H100 PCIe with CUDA 12.8 the arithmetic column stayed near
+3,927 ns for serial, events, once, seven and capture. It rose to
+4,117 ns for eight, host and fork. Reserving 160 KiB per block
+retained the fork penalty. Allowing programmatic dependent launch
+on every measured node reduced the change to about 1 ns in both
+memory configurations. This threshold describes this probe on one
+machine. Check the actual fold separately, since the diffusion
+chain uses different launches depending on token count.
+
 ### Check single-track attention without rebuilding AF3
 
 Run the following command on an idle Hopper with nvcc on PATH.
