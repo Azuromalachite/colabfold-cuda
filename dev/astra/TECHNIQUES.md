@@ -1054,23 +1054,48 @@ the last slice. Check the final partial slice as well as a full one.
 
 ### Ordered SwiGLU and balanced triangle attention
 
-The persistent SwiGLU up projection for 114 SMs uses 192 rows
-and 192 output columns per block. One producer issues four weight
-loads before waiting for the preceding normalization. Three consumer
-warpgroups alternate every two K chunks. Each writes 96 hidden
-channels directly while another warpgroup uses the Tensor Cores.
-The half path packs groups of 32 for three 128-bit stores per lane.
-The FP8 path packs 64 then 32 for one 128-bit and one 64-bit store.
-Keep each weight layout paired with its store order. Both accumulate
-in float. The existing 192 by 256 half accumulator takes precedence.
+On 114 SMs, the persistent SwiGLU up projection has two tile shapes.
+A 192 by 192 tile uses three consumer warpgroups. A 128 by 256 tile
+uses two. Both have a producer that issues four weight loads before
+waiting for normalization. Consumers alternate every two K chunks,
+writing directly from registers while the next group uses the Tensor
+Cores. Both accumulate in float. Keep the existing 192 by 256 half
+accumulator where it already runs.
 
-Run `bash dev/probes/diff_chain.sh stream-up 2000 6000` to compare
-both formats with the 128-wide persistent projection across 24
-weight sets. The probe checks the output bytes and guard rows before
-timing CUDA Graph replays. In isolation at 2,000 rows, the FP8
-projection took 17.21 µs against 16.52 µs. With dependent launches
-enabled in the full 400-token run, diffusion saved 9 to 10 ms.
-Measure the complete chain when changing the overlap policy.
+WARP suggested counting the waves for a narrower row tile. At 6,000
+rows, 128 by 256 gives 47 × 12 = 564 tiles. With 114 SMs this takes
+five waves, the same as 192 by 192 with 32 × 16 = 512 tiles. The
+maximum work per SM falls by one ninth. At 5,008 rows the smaller
+row tile adds a wave, so keep 192 by 192. The FP8 projection needs
+a separate cache key for each packing order. The 96-channel layout
+uses one 128-bit and one 64-bit store per lane. The 128-channel layout
+uses two 128-bit stores. Half uses groups of 32 in both cases.
+
+Run `bash dev/probes/diff_chain.sh stream-up 2000 5008 6000 7008`
+to compare all three schedules in both formats over 24 weight sets.
+Check guard rows and output bytes before timing CUDA Graph replays.
+Full diffusion at 1,200 tokens saved 13.65 ms in half and 11.15 ms
+in FP8 when switching the ordered projection to 128 by 256.
+
+### Single attention with resident keys and values
+
+WARP `b429e508` reuses keys and values across groups of queries
+from the same head. Keep ASTRA's four warps per group of 16 queries
+to preserve the reduction order. Prefetch the next bias tile with
+`cp.async` while the warp computes the current tile. On a 114-SM
+GPU, 112 blocks give seven blocks per head. Use all 114 if rounding
+down would increase the maximum group count per block.
+
+Above 576 tokens, use four groups per block when they save a round
+compared with three. With seven blocks per head the two capacities
+are 448 and 336 queries per round. Keep the streaming fallback for
+shorter sequences or insufficient shared memory. In a paired test
+on H100 PCIe, the 1,400-token 16-bit fold saved 55.50 ms in the
+trunk. All output hashes matched. Run
+`bash dev/probes/single_attention.sh 577 672 673 1008 1009 1400`
+to check both group counts against the four-way reduction.
+
+### Balancing triangle attention
 
 For four-head triangle attention on 114 SMs, groups of three and
 four query tiles cost different amounts. WARP's schedule in #225

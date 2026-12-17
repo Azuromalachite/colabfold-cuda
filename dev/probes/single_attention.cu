@@ -41,13 +41,20 @@ void check(int n) {
   CK(cudaEventCreate(&end));
   int tiles = (n + 63) / 64;
   for (int nw : {std::min(8, tiles), 4}) {
-    for (bool stream : {false, true}) {
-      if (stream && nw != 4) continue;
-      auto kernel = stream ? singleAttnFusedK<24, true> : singleAttnFusedK<24, false>;
-      int bytes = (stream ? nw : tiles) * 64 * 2 * D * sizeof(half) + nw * 16 * (D + 2) * sizeof(float);
+    for (int layout : {0, 1, 3, 4}) {
+      if (layout && nw != 4) continue;
+      if (layout > 1 && n <= 576) continue;
+      const int qg = std::max(1, layout);
+      const int items = ((n + 16 * qg - 1) / (16 * qg)) * H;
+      const dim3 grid = layout <= 1 ? dim3((n + 15) / 16, H)
+          : dim3((items + 111) / 112 == (items + 113) / 114 ? 112 : 114);
+      auto kernel = layout == 4 ? stPersistentK<4> : layout == 3 ? stPersistentK<3>
+          : layout == 1 ? singleAttnFusedK<24, true> : singleAttnFusedK<24, false>;
+      int bytes = (layout == 1 ? nw : tiles) * 64 * 2 * D * sizeof(half) +
+                  qg * nw * 16 * (D + 2 + (layout > 1 ? 64 : 0)) * sizeof(float);
       CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
       auto launch = [&]() {
-        kernel<<<dim3((n + 15) / 16, H), 32 * nw, bytes>>>(dq, db, pl, n * n, dm, result, n, H, 1.f / sqrtf(D), 0.f);
+        kernel<<<grid, 32 * nw * qg, bytes>>>(dq, db, pl, n * n, dm, result, n, H, 1.f / sqrtf(D), 0.f);
       };
       for (int i = 0; i < 8; ++i) launch();
       CK(cudaEventRecord(begin));
@@ -60,9 +67,9 @@ void check(int n) {
       launch();
       CK(cudaMemcpy(out.data(), result, out.size() * sizeof(half), cudaMemcpyDeviceToHost));
       for (auto x : out) if (!std::isfinite(float(x))) exit(1);
-      if (!stream) ref = out;
+      if (!layout) ref = out;
       else if (memcmp(ref.data(), out.data(), out.size() * sizeof(half))) {
-        fprintf(stderr, "layout mismatch n=%d warps=%d\n", n, nw);
+        fprintf(stderr, "layout mismatch n=%d warps=%d layout=%d\n", n, nw, layout);
         exit(1);
       }
       // Independent scalar reference on rows straddling a query tile.
@@ -86,7 +93,7 @@ void check(int n) {
           worst = std::max(worst, fabs(expected - float(out[row * W + h * D + c])));
         }
       }
-      printf("%4d %d warps %-8s %.3f us  max sampled error %.6g\n", n, nw, stream ? "stream" : "resident", ms * 1000 / 128, worst);
+      printf("%4d %d warps %-8s %.3f us  max sampled error %.6g\n", n, nw, layout == 4 ? "group4" : layout == 3 ? "group3" : layout == 1 ? "stream" : "resident", ms * 1000 / 128, worst);
       if (worst > 0.001) exit(1);
     }
     if (tiles == 4) break;

@@ -2667,6 +2667,187 @@ __global__ void __launch_bounds__(STREAM_KV ? 128 : 256, STREAM_KV ? 5 : 1) sing
 #endif
 }
 
+// Adapted from WARP b429e508. Four warps split each 16-query group.
+template <int QG, int D = 24>
+__global__ void __launch_bounds__(128 * QG) stPersistentK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
+    const float* __restrict__ pl, size_t plHead, const float* __restrict__ seqMask, half* __restrict__ o,
+    int n, int heads, float scale, float gateBias) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int KS = D;                          // key row stride in halves: 12 words at D = 24 - the fragment loads conflict-free
+  const int Wd = heads * D, ld = 4 * Wd, NW = blockDim.x >> 5;
+  const int nGroups = (n + 16 * QG - 1) / (16 * QG), items = heads * nGroups;
+  const int itBeg = (int)((long long)blockIdx.x * items / gridDim.x);
+  const int itEnd = (int)((long long)(blockIdx.x + 1) * items / gridDim.x);
+  int hPrev = -1;
+  for (int it = itBeg; it < itEnd; ++it) {
+    const int h = it / nGroups, qgx = it % nGroups;
+    constexpr int NWK = 4;
+    const int NP = (n + 63) & ~63;
+    extern __shared__ __align__(16) uint8_t stSm[];
+    half* Ks = reinterpret_cast<half*>(stSm);                     // [NP][KS]
+    half* Vs = Ks + (size_t)NP * KS;                              // [NP][KS]: rows, read transposed by ldmatrix
+    float* Mw = reinterpret_cast<float*>(Vs + (size_t)NP * KS);   // [NW][16]
+    float* Lw = Mw + NW * 16;                                     // [NW][16]
+    float* Aw = Lw + NW * 16;                                     // [NW][16][D]
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    float* Bw = Aw + NW * 16 * D + warp * 16 * 64;               // (BPF) this warp's [16][64] logit tile, chunks swizzled
+    const bool doFill = h != hPrev;
+    if (doFill && hPrev >= 0) __syncthreads();   // (every warp done with the last head's K/V)
+    hPrev = h;
+    if (doFill) {
+      // the block's K/V copies all in flight at once (cp.async, zero-filled past n) - the plain fill was ~17 dependent L2 round trips
+      for (int idx = threadIdx.x; idx < NP * (D / 8); idx += blockDim.x) {
+        const int j = idx / (D / 8), c = (idx % (D / 8)) * 8;
+        const int src = j < n ? 16 : 0;
+        const half* kg = qkvg + (size_t)(j < n ? j : 0) * ld + Wd + h * D + c;
+        const uint32_t ks = (uint32_t)__cvta_generic_to_shared(Ks + (size_t)j * KS + c);
+        const uint32_t vs = (uint32_t)__cvta_generic_to_shared(Vs + (size_t)j * KS + c);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(ks), "l"(kg), "r"(src) : "memory");
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(vs), "l"(kg + Wd), "r"(src) : "memory");
+      }
+      asm volatile("cp.async.commit_group;\n" ::: "memory");
+    }
+    const int wq = warp / NWK, wk = warp % NWK;
+    const int i0 = (qgx * 16 * QG + wq * 16), r0 = i0 + g, r1 = i0 + g + 8;
+    auto qp = [&](int r, int c) -> uint32_t {
+      if (r >= n || c >= D) return 0u;
+      const float2 f = __half22float2(*reinterpret_cast<const __half2*>(qkvg + (size_t)r * ld + h * D + c));
+      return stPack(f.x + __ldg(qBias + h * D + c), f.y + __ldg(qBias + h * D + c + 1));
+    };
+    uint32_t qa[2][4];
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      const int c = ks * 16 + 2 * t;
+      qa[ks][0] = qp(r0, c); qa[ks][1] = qp(r1, c); qa[ks][2] = qp(r0, c + 8); qa[ks][3] = qp(r1, c + 8);
+    }
+    const bool bv16 = ((n & 3) == 0) && ((plHead & 3) == 0) && ((reinterpret_cast<uintptr_t>(pl) & 15) == 0);
+    auto bIssue = [&](int kt) {
+      const uint32_t base = (uint32_t)__cvta_generic_to_shared(Bw);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int idx = lane + 32 * k, row = idx >> 4, ch = idx & 15;
+        const int gr = min(i0 + row, n - 1);
+        const size_t off = (size_t)h * plHead + (size_t)gr * n + kt + ch * 4;
+        const uint32_t dst = base + (uint32_t)(row * 256 + ((ch ^ ((row & 7) << 1)) << 4));
+        if (bv16) {
+          const int left = n - (kt + ch * 4), bytes = left >= 4 ? 16 : left > 0 ? left * 4 : 0;
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(pl + (bytes ? off : 0)), "r"(bytes) : "memory");
+        } else {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const int j = kt + ch * 4 + e, bytes = j < n ? 4 : 0;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(dst + 4 * e), "l"(pl + (bytes ? off + e : 0)), "r"(bytes) : "memory");
+          }
+        }
+      }
+      asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+    if (wk * 64 < NP) bIssue(wk * 64);
+    asm volatile("cp.async.wait_all;\n" ::: "memory");
+    __syncthreads();
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+    float acc[D / 8][4];
+#pragma unroll
+    for (int dt = 0; dt < D / 8; ++dt) acc[dt][0] = acc[dt][1] = acc[dt][2] = acc[dt][3] = 0.f;
+    for (int kt = wk * 64; kt < NP; kt += NWK * 64) {
+      // the pair logits and mask first: their loads in flight under Q K^T
+      float bz[8][4];
+      {
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+          const int cc = nt * 8 + 2 * t, ch = cc >> 2, w = cc & 3;
+          const float2 v0 = *reinterpret_cast<const float2*>(Bw + g * 64 + ((ch ^ ((g & 7) << 1)) << 2) + w);
+          const float2 v1 = *reinterpret_cast<const float2*>(Bw + (g + 8) * 64 + ((ch ^ (((g + 8) & 7) << 1)) << 2) + w);
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            const int j = kt + nt * 8 + 2 * t + e;
+            if (j < n) {
+              const float mk = 1e9f * (__ldg(seqMask + j) - 1.f);
+              bz[nt][e] = (e ? v0.y : v0.x) + mk; bz[nt][2 + e] = (e ? v1.y : v1.x) + mk;
+            } else bz[nt][e] = bz[nt][2 + e] = -INFINITY;
+          }
+        }
+        __syncwarp();
+        if (kt + NWK * 64 < NP) bIssue(kt + NWK * 64);
+      }
+      float S[8][4];
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        S[nt][0] = S[nt][1] = S[nt][2] = S[nt][3] = 0.f;
+        const half* kr = Ks + (size_t)(kt + nt * 8 + g) * KS;
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+          const int c = ks * 16 + 2 * t;
+          if (ks * 16 >= D) continue;
+          const uint32_t b0 = c < D ? *reinterpret_cast<const uint32_t*>(kr + c) : 0u;
+          const uint32_t b1 = c + 8 < D ? *reinterpret_cast<const uint32_t*>(kr + c + 8) : 0u;
+          stMma(S[nt], qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b0, b1);
+        }
+      }
+      float mx0 = m0, mx1 = m1;
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          S[nt][e] = bz[nt][e] == -INFINITY ? -INFINITY : S[nt][e] * scale + bz[nt][e];
+          S[nt][2 + e] = bz[nt][2 + e] == -INFINITY ? -INFINITY : S[nt][2 + e] * scale + bz[nt][2 + e];
+          mx0 = fmaxf(mx0, S[nt][e]); mx1 = fmaxf(mx1, S[nt][2 + e]);
+        }
+      mx0 = fmaxf(mx0, __shfl_xor_sync(~0u, mx0, 1)); mx0 = fmaxf(mx0, __shfl_xor_sync(~0u, mx0, 2));
+      mx1 = fmaxf(mx1, __shfl_xor_sync(~0u, mx1, 1)); mx1 = fmaxf(mx1, __shfl_xor_sync(~0u, mx1, 2));
+      const float c0 = expf(m0 - mx0), c1 = expf(m1 - mx1);
+      m0 = mx0; m1 = mx1; l0 *= c0; l1 *= c1;
+#pragma unroll
+      for (int dt = 0; dt < D / 8; ++dt) { acc[dt][0] *= c0; acc[dt][1] *= c0; acc[dt][2] *= c1; acc[dt][3] *= c1; }
+      uint32_t pa[8][2];
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const float e0 = expf(S[nt][0] - m0), e1 = expf(S[nt][1] - m0), e2 = expf(S[nt][2] - m1), e3 = expf(S[nt][3] - m1);
+        l0 += e0 + e1; l1 += e2 + e3;
+        pa[nt][0] = stPack(e0, e1); pa[nt][1] = stPack(e2, e3);
+      }
+#pragma unroll
+      for (int kk = 0; kk < 4; ++kk)
+#pragma unroll
+        for (int dt = 0; dt < D / 8; ++dt) {
+          uint32_t b0, b1;     // (lanes 0-15 address the 16 key rows; 16-31 repeat them - ignored by x2)
+          stLdsmT2(b0, b1, Vs + (size_t)(kt + kk * 16 + (lane & 15)) * KS + dt * 8);
+          stMma(acc[dt], pa[2 * kk][0], pa[2 * kk][1], pa[2 * kk + 1][0], pa[2 * kk + 1][1], b0, b1);
+        }
+      { asm volatile("cp.async.wait_all;\n" ::: "memory"); __syncwarp(); }
+    }
+    l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
+    l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+    if (t == 0) { Mw[warp * 16 + g] = m0; Mw[warp * 16 + g + 8] = m1; Lw[warp * 16 + g] = l0; Lw[warp * 16 + g + 8] = l1; }
+#pragma unroll
+    for (int dt = 0; dt < D / 8; ++dt) {
+      const int c = dt * 8 + 2 * t;
+      Aw[(warp * 16 + g) * D + c] = acc[dt][0]; Aw[(warp * 16 + g) * D + c + 1] = acc[dt][1];
+      Aw[(warp * 16 + g + 8) * D + c] = acc[dt][2]; Aw[(warp * 16 + g + 8) * D + c + 1] = acc[dt][3];
+    }
+    __syncthreads();
+    // the merge: a thread an output pair (row, two channels), then o rounded to f16 and gated as gateK
+    for (int idx = threadIdx.x; idx < 16 * QG * (D / 2); idx += blockDim.x) {
+      const int rq = idx / (D / 2), c = (idx % (D / 2)) * 2;
+      const int r = (qgx * 16 * QG + rq);
+      const int rr = (rq & 15), w0 = (rq >> 4) * NWK;
+      if (r >= n) continue;
+      float M = -INFINITY;
+      for (int w = w0; w < w0 + NWK; ++w) M = fmaxf(M, Mw[w * 16 + rr]);
+      float L = 0.f, a0 = 0.f, a1 = 0.f;
+      for (int w = w0; w < w0 + NWK; ++w) {
+        const float f = Mw[w * 16 + rr] == -INFINITY ? 0.f : expf(Mw[w * 16 + rr] - M);
+        L += Lw[w * 16 + rr] * f; a0 += Aw[(w * 16 + rr) * D + c] * f; a1 += Aw[(w * 16 + rr) * D + c + 1] * f;
+      }
+      const float inv = 1.f / L;
+      const float2 ov = __half22float2(__floats2half2_rn(a0 * inv, a1 * inv));
+      const float2 gv = __half22float2(*reinterpret_cast<const __half2*>(qkvg + (size_t)r * ld + 3 * Wd + h * D + c));
+      *reinterpret_cast<__half2*>(o + (size_t)r * Wd + h * D + c) = __floats2half2_rn(ov.x * sigmH(gv.x + gateBias), ov.y * sigmH(gv.y + gateBias));
+    }
+    __syncthreads();  // Finish merging before the next group writes shared memory.
+  }
+#endif
+}
 // OpenDDE's refiner and confidence blocks add one precomputed [i][j] bias to every head's logits
 __global__ void addBiasHeadsK(float* pl, const float* bias, size_t pairs, int heads) {
   size_t p = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -2841,9 +3022,28 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
       const int warps = streamKV ? 4 : (n + 63) / 64;
       // Each warp holds K, V and 16 partial (max, sum, weighted value) rows.
       const size_t smem = warps * (2 * 64 * d * sizeof(half) + 16 * (2 + d) * sizeof(float));
-      auto kernel = streamKV ? singleAttnFusedK<24, true> : singleAttnFusedK<24, false>;
-      kernel<<<dim3((n + 15) / 16, heads), 32 * warps, smem, STREAM>>>(
-          qkvg, W(A + ".qBias"), pl, pairs, seqMask, o, n, heads, 1.f / sqrtf((float)d), gateBias);
+      // Seven blocks per head at 112 SMs. Use four groups when they
+      // save a round, otherwise leave more space for the pair stream.
+      const int qg = (n + 335) / 336 > (n + 447) / 448 ? 4 : 3;
+      const int groups = (n + 16 * qg - 1) / (16 * qg);
+      const size_t total = ((n + 63) & ~63) * 2 * d * sizeof(half) +
+                           qg * 4 * 16 * (2 + d + 64) * sizeof(float);
+      if (n > 576 && tin90::af3 && tri90::smCount() == 114 && fitsSmem(total)) {
+        const int items = groups * heads;
+        const int grid = (items + 111) / 112 == (items + 113) / 114 ? 112 : 114;
+        auto proj = qg == 4 ? stPersistentK<4> : stPersistentK<3>;
+        static LF_TLS size_t granted[5] = {};
+        if (total > granted[qg]) {
+          smemAttrNamed(proj, total, "stPersistentK");
+          granted[qg] = total;
+        }
+        proj<<<grid, 128 * qg, total, STREAM>>>(
+            qkvg, W(A + ".qBias"), pl, pairs, seqMask, o, n, heads, 1.f / sqrtf((float)d), gateBias);
+      } else {
+        auto kernel = streamKV ? singleAttnFusedK<24, true> : singleAttnFusedK<24, false>;
+        kernel<<<dim3((n + 15) / 16, heads), 32 * warps, smem, STREAM>>>(
+            qkvg, W(A + ".qBias"), pl, pairs, seqMask, o, n, heads, 1.f / sqrtf((float)d), gateBias);
+      }
       linear<T, float>(o, single, n, Wd, Cs, A + ".outputProjection", false, 1.f);
       singleTransition();
       return nullptr;

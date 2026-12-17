@@ -1,4 +1,4 @@
-// Compare the original 128-wide persistent path and the ordered 192-wide schedule.
+// Compare the original 128-wide persistent path and both ordered schedules.
 // Every projection uses a distinct pair of gate and value weights.
 template <bool E8>
 static int checkStream(int rows) {
@@ -6,12 +6,12 @@ static int checkStream(int rows) {
   constexpr int K = 768, H = 1536, N = 24, W = 2 * K * H;
   if (rows < 192 || rows > 20480 || rows % 16) return 2;
   auto raw = init<half>(N * W, 1.f / 32);
-  T* weights[2];
-  for (int j : {0, 1}) {
+  T* weights[3];
+  for (int j : {0, 1, 2}) {
     CK(cudaMalloc(&weights[j], N * W * sizeof(T)));
     for (int i = 0; i < N * W; i += W) {
       if constexpr (E8)
-        upsw90::packUpW8K<<<W / 256, 256, 0, STREAM>>>(raw + i, weights[j] + i, 256.f, K, H, 2, j != 0, false);
+        upsw90::packUpW8K<<<W / 256, 256, 0, STREAM>>>(raw + i, weights[j] + i, 256.f, K, H, 2, j != 0, false, j == 2);
       else
         upsw90::packUpW16K<<<W / 256, 256, 0, STREAM>>>(raw + i, weights[j] + i, K, H, 2, j != 0, j != 0);
     }
@@ -23,8 +23,10 @@ static int checkStream(int rows) {
   T* out;
   CK(cudaMalloc(&out, bytes));
   auto run = [&](int a, int i) {
-    auto w = weights[a != 0] + i * W;
-    if (a == 1)
+    auto w = weights[a] + i * W;
+    if (a == 2)
+      upsw90::runStream<128>(x, w, out, rows, 1.f / 4096, 4.f);
+    else if (a == 1)
       upsw90::runStream(x, w, out, rows, 1.f / 4096, 4.f);
     else if constexpr (E8)
       upsw90::launchPers<128, 4>(x, w, out, rows, K, H, 1.f / 4096, 4.f);
@@ -33,7 +35,7 @@ static int checkStream(int rows) {
   };
   std::vector<unsigned char> expected(bytes), actual(bytes);
   for (int i = 0; i < N; ++i)
-    for (int a : {0, 1}) {
+    for (int a : {0, 1, 2}) {
       CK(cudaMemsetAsync(out, 0, bytes, STREAM));
       CK(cudaMemsetAsync(out, a ? 0xff : 0, len * sizeof(T), STREAM));
       run(a, i);
@@ -46,8 +48,8 @@ static int checkStream(int rows) {
         return 1;
       }
     }
-  cudaGraphExec_t exec[2];
-  for (int a : {0, 1}) {
+  cudaGraphExec_t exec[3];
+  for (int a : {0, 1, 2}) {
     cudaGraph_t graph;
     CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
     for (int i = 0; i < N; ++i) run(a, i);
@@ -58,11 +60,11 @@ static int checkStream(int rows) {
   cudaEvent_t start, stop;
   CK(cudaEventCreate(&start));
   CK(cudaEventCreate(&stop));
-  for (int i = 0; i < 60; ++i) CK(cudaGraphLaunch(exec[i % 2], STREAM));
-  std::vector<float> times[2];
+  for (int i = 0; i < 60; ++i) CK(cudaGraphLaunch(exec[i % 3], STREAM));
+  std::vector<float> times[3];
   for (int round = 0; round < 12; ++round)
-    for (int j = 0; j < 2; ++j) {
-      int a = round % 2 ? 1 - j : j;
+    for (int j = 0; j < 3; ++j) {
+      int a = (round / 2 + (round % 2 ? 2 - j : j)) % 3;
       CK(cudaEventRecord(start, STREAM));
       for (int k = 0; k < 16; ++k) CK(cudaGraphLaunch(exec[a], STREAM));
       CK(cudaEventRecord(stop, STREAM));
@@ -71,7 +73,7 @@ static int checkStream(int rows) {
       CK(cudaEventElapsedTime(&ms, start, stop));
       times[a].push_back(ms * 1000 / (16 * N));
     }
-  printf("%d rows %d-bit us original / ordered", rows, E8 ? 8 : 16);
+  printf("%d rows %d-bit us original / 192x192 / 128x256", rows, E8 ? 8 : 16);
   for (auto& t : times) {
     std::sort(t.begin(), t.end());
     printf(" %.3f", (t[5] + t[6]) / 2);
@@ -80,6 +82,6 @@ static int checkStream(int rows) {
   for (auto g : exec) CK(cudaGraphExecDestroy(g));
   CK(cudaEventDestroy(start));
   CK(cudaEventDestroy(stop));
-  for (auto p : {weights[0], weights[1], x, out}) CK(cudaFree(p));
+  for (auto p : {weights[0], weights[1], weights[2], x, out}) CK(cudaFree(p));
   return 0;
 }
