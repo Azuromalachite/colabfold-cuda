@@ -3,7 +3,7 @@
 import argparse
 from collections import defaultdict
 from pathlib import Path
-from statistics import mean
+from statistics import mean, median
 
 
 def spans(trace):
@@ -103,12 +103,52 @@ def diffusion_spans(trace, *, steps=200):
     return rows
 
 
+def diffusion_gaps(trace, *, steps=200):
+    """Split the warm token window at completion times, counting all streams once."""
+    kernels, ends = [], []
+    for line in trace:
+        start, end, _, _, _, _, kernel = line.split()
+        start, end = int(start), int(end)
+        if end < start:
+            raise ValueError("negative kernel duration")
+        kernels.append((start, end))
+        if "tok90" in kernel:
+            ends.append(end)
+    count = steps * 24
+    if len(ends) < 2 * count or len(ends) % count:
+        raise ValueError(f"expected warmup and timed calls of {count} token attentions, got {len(ends)}")
+    ends = sorted(ends)[-count:]
+    kernels.sort()
+    cursor = ends[0]
+    pos = 0
+    rows = {"within": [], "between": []}
+    for i, (lo, hi) in enumerate(zip(ends, ends[1:])):
+        gaps = []
+        # A concurrent kernel can extend past several attention completions.
+        # Keep its true end for subsequent intervals.
+        while pos < len(kernels) and kernels[pos][0] < hi:
+            start, end = kernels[pos]
+            if start > cursor:
+                gaps.append(start - cursor)
+            cursor = max(cursor, end)
+            pos += 1
+        if cursor < hi:
+            gaps.append(hi - cursor)
+            cursor = hi
+        rows["between" if i % 24 == 23 else "within"].append((hi - lo, gaps))
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("traces", nargs="+", type=Path)
-    parser.add_argument("--diffusion", action="store_true", help="measure 24-block token transformer steps")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--gaps", action="store_true", help="split diffusion kernel gaps by step boundary")
+    mode.add_argument("--diffusion", action="store_true", help="measure 24-block token transformer steps")
     args = parser.parse_args()
-    if args.diffusion:
+    if args.gaps:
+        print("trace window intervals elapsed_ms covered_ms gap_ms gaps median_gap_ns")
+    elif args.diffusion:
         stages = "out norm1 up down norm2 qkvg tok".split()
         print("trace intervals total_us", *stages, *("raw_" + name for name in stages))
     else:
@@ -116,6 +156,15 @@ def main():
     for path in args.traces:
         try:
             with path.open() as trace:
+                if args.gaps:
+                    for window, intervals in diffusion_gaps(trace).items():
+                        elapsed = sum(t for t, _ in intervals)
+                        gaps = [g for _, group in intervals for g in group]
+                        gap = sum(gaps)
+                        print(path, window, len(intervals), f"{elapsed/1e6:.3f}",
+                              f"{(elapsed-gap)/1e6:.3f}", f"{gap/1e6:.3f}",
+                              len(gaps), median(gaps) if gaps else 0)
+                    continue
                 rows = diffusion_spans(trace) if args.diffusion else spans(trace)
         except (OSError, ValueError) as err:
             parser.error(f"{path}: {err}")

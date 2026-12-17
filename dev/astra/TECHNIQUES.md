@@ -273,6 +273,22 @@ Each of the seven stage columns measures the time from the previous
 kernel completion to the current completion. Their sum gives the
 interval time. A gap before a launch counts toward that stage.
 
+Use `python3 dev/astra/spans.py --gaps "$work/trace"` to separate
+the 4,600 intervals within steps from the 199 intervals between
+steps. The latter include atom work. Coverage is the union of all
+recorded kernel intervals across streams, clipped to each window.
+The median uses positive gaps only. Copies and other GPU activity
+can occupy these gaps. For resident profiling, end the server with
+a job containing `quit` so CUPTI can flush its last buffer.
+
+On 319f08c6 at 200 tokens with 8-bit `--approx`, changing only
+`AF3_ST_EAGER` from 0 to 1 increased time between the first and
+last token attention completions by 11.23 ms. Within steps, coverage
+fell by 3.06 ms while gaps grew by 12.13 ms. Between steps, the net
+increase was 2.16 ms. The unprofiled diffusion median also rose
+from 338.25 to 350.25 ms. Keep the existing stream schedule when
+testing unrelated changes and measure the full fold.
+
 The raw columns include waits inside the kernel. For example, on
 NEON 0c253fd9 at 600 tokens in half, the output projection ran for
 37.7 µs but finished 12.1 µs after token attention. Adding raw times

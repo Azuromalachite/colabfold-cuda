@@ -1,7 +1,7 @@
 """Synthetic, CPU-only checks for the AF3 trunk profiler."""
 import unittest
 
-from dev.astra.spans import diffusion_spans, spans
+from dev.astra.spans import diffusion_gaps, diffusion_spans, spans
 
 
 def trace():
@@ -91,3 +91,15 @@ class DiffusionSpanTest(unittest.TestCase):
             lines = list(diffusion_trace())
             lines[-1] = lines[-1].replace(" 6 0 ", " 5 0 ")
             diffusion_spans(lines, steps=2)
+
+    def test_gap_union(self):
+        lines = list(diffusion_trace())
+        rows = diffusion_gaps(reversed(lines), steps=2)
+        self.assertEqual(rows["within"], [(70, [])] * 46)
+        self.assertEqual(rows["between"], [(3390, [3315])])
+        # A second stream begins before the last token finishes and
+        # continues across the next step's first two completions.
+        lines.append("11660 15150 42 0 1 1 other")
+        self.assertEqual(diffusion_gaps(lines, steps=2)["between"], [(3390, [])])
+        with self.assertRaisesRegex(ValueError, "warmup"):
+            diffusion_gaps(lines[7:], steps=2)
