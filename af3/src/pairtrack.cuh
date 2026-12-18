@@ -1136,6 +1136,11 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
 #include "tc272.cuh"
 #include "tc528.cuh"
 #include "tc272bf.cuh"
+#ifdef LF_AF3_RING
+#include "touttin8.cuh"
+#else
+namespace tout90 { struct FuseTin8 {}; }
+#endif
 
 inline void pairContract(int np, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p) {
   if (np == 272 && (C == 128 || C == 256) && tc272::enabled())
@@ -1196,7 +1201,7 @@ inline void triangle256(float* pair, const float* mask, int n, int np8, const st
 
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
-              bool divideByLength, tout90::FuseGin* grid = nullptr) {
+              bool divideByLength, tout90::FuseGin* grid = nullptr, tout90::FuseTin8* next = nullptr) {
   if (MASK_ALL_ONES) mask = nullptr;     // every token real: the mask multiplies by one - skipped, in both paths
   size_t pairs = (size_t)n * n;
   // the hidden width H: the projection's 2H columns over two - C in every model but one, Protenix v1's (Helico's) template
@@ -1326,17 +1331,28 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         }
         F8* a8 = scratch<F8>("tri.a8", abStride * C); F8* b8 = scratch<F8>("tri.b8", abStride * C);
         // (a Hopper card at 128 channels: tin90 without t2 + tout90::runGated - eliminates the t2 write & read)
+        bool consume = false, fuse = false;
+#ifdef LF_AF3_RING
+        // Only consume the precomputed planes while their allocation
+        // and stride agree. Otherwise recompute from the updated pair.
+        consume = next && !outgoing && next->done && next->pitch == pitch &&
+                  next->a8 == (uint8_t*)a8 && next->b8 == (uint8_t*)b8;
+        if (next && outgoing && next->win8)
+          fuse = tout90::prepareTin8(*next, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                     W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                     Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"));
+#endif
         if (C == 128 && PAIR16 && fp8TriHopper() && into(pair) == pair &&
-            tin90::run(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                       Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing, nullptr, nullptr, pitch)) {
+            (consume || tin90::run(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                       Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing, nullptr, nullptr, pitch))) {
 #ifdef LF_AF3_RING
           if (tin90::useFold(n)) {
             ef2sat::e8Sat("tin90.a", a8, abStride * C, abStride, pitch, n);
             ef2sat::e8Sat("tin90.b", b8, abStride * C, abStride, pitch, n);
           }
 #endif
-          const auto* left = outgoing ? a8 : b8;
-          const auto* right = outgoing ? b8 : a8;
+          const auto* left = outgoing && !fuse ? a8 : b8;
+          const auto* right = outgoing && !fuse ? b8 : a8;
           int productPitch = np8;
           if (np8 == 416 && n > 384 && n <= 400 && tri90::smCount() == 114 && fitsSmem(tc528::Shape<400>::SMEM)) {
             tc528::contract<400>(n, np8, alpha, left, right, pb);
@@ -1364,6 +1380,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           } else {
             pairContract(np8, C, alpha, left, right, pb);
           }
+#ifdef LF_AF3_RING
+          if (fuse) {
+            next->a8 = (uint8_t*)a8;
+            next->b8 = (uint8_t*)b8;
+            next->pitch = pitch;
+            tout90::runGatedTin8(*next, pb, pair, n, productPitch);
+            return;
+          }
+#endif
           tout90::runGated(true, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                            W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                            Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, productPitch, nullptr, nullptr, grid);
@@ -2463,7 +2488,27 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   if (tin90::LNH.want && tin90::af3 && n >= 576 && n <= 1024 && tri90::smCount() == 114 &&
       !getenv("AF3_DISABLE_LATE_SINGLE"))
     tin90::LNH.afterTriangles = true;
-  triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationOutgoing", true, divide); stage("tri.out");
+  tout90::FuseTin8 fused{};
+#ifdef LF_AF3_RING
+  if constexpr (std::is_same_v<T, half>) {
+    // Match the existing E4M3 input path and its diagnostic switches.
+    static const bool allow = !getenv("AF3_DISABLE_TT8") &&
+        !(getenv("AF3_TIN_SWZ") && !atoi(getenv("AF3_TIN_SWZ"))) &&
+        !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD")));
+    if (allow && tin90::pack8 && tin90::threeGroups() && C == 128 && PAIR16 && MASK_ALL_ONES &&
+        n >= 576 && n <= 1400 && n >= h90TriMin() && hopperKernels() && tri90::smCount() == 114 &&
+        fp8TriHopper() && bf16Tensor() && !mg::splitting(pair) && !RESIDUAL_INTO &&
+        !RESIDUAL_UNTRANSPOSED && !releaseBetween && !shortPair((size_t)n * n, C) && !TIGHT_STACK) {
+      const auto in = pre + ".triangleMultiplicationIncoming";
+      if (lenW(in + ".projection") == 2 * C * C && lenW(in + ".gate") == 2 * C * C) {
+        const half* packed = tin90::packed4iFolded64(
+            Wh(in + ".projection"), Wh(in + ".gate"), W(in + ".leftNormInputScale"), W(in + ".leftNormInputOffset"));
+        if (packed) fused.win8 = tin90::tinE8Weight(packed);
+      }
+    }
+  }
+#endif
+  triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationOutgoing", true, divide, nullptr, &fused); stage("tri.out");
   tout90::FuseGin grid{};
   if constexpr (std::is_same_v<T, half>) {
     static const bool toutGinOn = !(getenv("AF3_TOUT_GIN") && !atoi(getenv("AF3_TOUT_GIN")));
@@ -2529,7 +2574,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
   }
-  triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide, grid.want ? &grid : nullptr); stage("tri.in");
+  triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide, grid.want ? &grid : nullptr, &fused); stage("tri.in");
   if (tin90::LNH.afterTriangles && !tin90::LNH.want) tin90::startSingleTrack();
   if (releaseBetween) releaseScratch({ "tri.", "trib." });
   // (Mol-1's PairMixer blocks carry no triangle attention, and run without it)

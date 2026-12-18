@@ -1917,3 +1917,81 @@ Over three seeds and five matched samples per seed the median aligned
 complex Cα RMSD was 0.48 Å, but one sample moved 23.62 Å. Adjacent
 control seeds gave a median of 21.18 Å and maximum of 25.97 Å.
 The gain was small enough to leave the precision unchanged.
+
+## 8. Fuse the outgoing and incoming triangle projections
+
+The incoming triangle update reads the pair just written by the
+outgoing update. Exchange the operands in the outgoing contraction
+to produce its transpose directly. A thread block can then update
+the pair in BF16 and form the two incoming planes from that value
+without reading the pair from global memory again.
+
+This adapts WARP's three-warpgroup implementation (3437e9f9) and
+NEON's fusion (4bbe272d). The block keeps 96 KiB of packed weights
+resident and gives each warpgroup 40 KiB of scratch. Keep the product
+extent separate from the incoming plane pitch. For 800 tokens the
+product is 800 square but the planes have a pitch of 896 elements.
+At 1200 tokens the pitch is 1280.
+
+The transpose and the arithmetic change need separate checks. The
+outgoing projection and gate use E4M3 weights and the incoming
+projection uses half accumulation. This changes coordinates. The
+path is limited to eligible protein-only AF3 runs with 8-bit
+`--approx`, 576–1400 tokens and 114 Hopper SMs. Set
+`AF3_DISABLE_TT8=1` before starting the process to compare the
+separate kernels. The packed weights must be available before graph
+capture. Only the immediately following incoming contraction can
+reuse the planes, and only if both addresses and the pitch match.
+
+At 1000 tokens the median interval from the start of the outgoing
+projection through the end of the incoming projection fell from
+800.84 to 720.57 µs across 528 warm trunk blocks. The padded tensor
+work takes at least 143 µs at 1407 TFLOP/s. Reading 512 MB and writing
+512 MB at measured rates of 1949 and 1986 GB/s gives 521 µs, assuming
+no cache reuse and ignoring weights. The fused kernel takes 1.38×
+that streaming estimate. Measure the adjacent kernels too. An
+independent 16-bit column optimization cut its median from 1214 to
+1183 µs but lost 10–27 ms per fold at 1000–1400 tokens as the
+surrounding operations slowed down.
+
+Use one warmup per setting and alternate off, on, on, off in two
+resident processes running the same candidate binary. Each measured
+fold used 11 passes, 200 diffusion steps, five samples and 1024 MSA
+rows. Positive values below are milliseconds saved.
+
+| Tokens | Trunk | Full fold | Change in mean chain pLDDT |
+|---:|---:|---:|---:|
+| 600 | 25.50 | 27.60 | +0.44 |
+| 800 | 36.75 | 35.55 | −0.79 |
+| 1000 | 73.55 | 71.45 | −0.33 |
+| 1200 | 29.90 | 31.30 | −0.13 |
+| 1400 | 86.40 | 88.80 | +0.43 |
+
+Across three seeds with five samples each, compare the same sample
+with fusion on and off, then compare adjacent seeds with fusion off.
+The table reports median aligned Cα RMSD in Å. Independent chain
+alignments remove changes in relative placement.
+
+| Tokens | Complex on/off | Complex across seeds | Chain on/off | Chain across seeds |
+|---:|---:|---:|---:|---:|
+| 600 | 6.76 | 21.18 | 0.89 | 1.25 |
+| 800 | 19.07 | 24.87 | 1.27 | 1.15 |
+| 1000 | 8.41 | 31.83 | 1.07 | 1.42 |
+
+At 800 tokens the chain median exceeds the control seed variation.
+At 1000 tokens the largest paired complex displacement was 36.40 Å.
+These examples cannot establish accuracy across complexes.
+
+For a reference check, align each predicted chain of the 783-token
+5CAJ trimer independently to chain A of `fixtures/5caj-crystal.pdb`.
+Check that all 261 residue identities match, treating MSE as MET.
+Across three seeds and five samples each, the 45 chain alignments
+gave mean RMSD 1.683 → 1.679 Å, median 1.603 → 1.624 Å and maximum
+2.362 → 2.015 Å. Mean chain pLDDT changed from 86.59 to 86.76.
+
+A diagnostic build compared the first 12 live outgoing contractions
+at each of the five lengths against the transposed control. Every
+BF16 element matched across the 60 comparisons. In the release build,
+disabling fusion restored all 95 control files. A separate ATP check
+at 601 tokens matched all 123 PDB and JSON files across eight seeds.
+This checks the mixed-input fallback only.
