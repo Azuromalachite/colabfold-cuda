@@ -421,6 +421,8 @@ struct LayTG {
 static_assert(LayTG::SMEM <= 232448, "toutGin90 shared memory");
 
 struct ParamsTG {
+  bool vt;
+  CUtensorMap mvt;
   CUtensorMap mprod, mprodE, mp, mpE, mwo, mwg, mwqkv, mwb, mo, moE, mo8, mo8E;
   const float *gc, *bc, *gi, *bi, *g_gin, *b_gin;
   half* bias;
@@ -851,6 +853,34 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         }
         return;
       }
+      // A lane owns two channels at keys g and g+8. Pair it with
+      // g^1 to write four keys for one channel in the k32 A order.
+      // The last tile is full width here. Flash masks its padded keys.
+      if constexpr (K8 && Q8) if (blk == 2 && p.vt) {
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          const uint32_t f0 = packH(p.vs * acc[4 * nb], p.vs * acc[4 * nb + 1]);
+          const uint32_t f1 = packH(p.vs * acc[4 * nb + 2], p.vs * acc[4 * nb + 3]);
+          uint16_t x, y;
+          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(x) : "r"(f0));
+          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(y) : "r"(f1));
+          const unsigned z = x | (unsigned(y) << 16);
+          const unsigned other = __shfl_xor_sync(~0u, z, 4);
+          const unsigned word = (g & 1) ? __byte_perm(other, z, 0x7351) : __byte_perm(z, other, 0x6240);
+          const int c = nb * 8 + 2 * q + (g & 1);
+          const int k = wiw * 16 + 4 * (g >> 1);
+          *reinterpret_cast<unsigned*>(Ys + c * 64 + (k ^ (((c >> 1) & 3) << 4))) = word;
+        }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        barSync(1 + wg);
+        if (issuer) {
+          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                       :: "l"(&p.mvt), "r"(su(Ys)), "r"(0), "r"(j0 * 2), "r"(i) : "memory");
+          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        }
+        return;
+      }
+
       const float vs = blk == 2 ? p.vs : 1.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
@@ -944,7 +974,11 @@ inline bool runGatedGin(FuseGin& gin, const __nv_bfloat16* prod, const float* gc
   if (!hopper || !gin.want || L < h90TriMin() || Lp % 8 || gin.heads != 4) return false;
   if (gin.k8 && !gin.q8) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
-  const bool useEdge = (L % 64) >= 1 && (L % 64) <= 16;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  static const bool allowVT = !getenv("AF3_DISABLE_PV8T");
+  const float vs = gin90::vScale(L, sms, gin.k8, gin.q8);
+  const bool vt = allowVT && gin.k8 && gin.q8 && vs == 0.0625f;
+  const bool useEdge = !vt && (L % 64) >= 1 && (L % 64) <= 16;
   // The contraction may leave padding unwritten. Bound both maps
   // by live pairs while retaining the physical row and channel strides.
   ParamsTG p{};
@@ -956,7 +990,6 @@ inline bool runGatedGin(FuseGin& gin, const __nv_bfloat16* prod, const float* gc
                     { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mpE = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
                      { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const bool fold = foldRow && sms == 114 && L >= 200 && (gin.k8 ? L <= 800 : L <= 272);
   if (fold) {
     p.mwo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gin90::foldZeroSumRows(Wout, C, 0, 128, gc, bc), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
@@ -994,7 +1027,15 @@ inline bool runGatedGin(FuseGin& gin, const __nv_bfloat16* prod, const float* gc
   p.edgeTiles = useEdge ? ((L + 3) / 4) : 0;
   p.tiles = p.bodyTiles + p.edgeTiles;
   p.heads = gin.heads; p.stride = gin.stride;
-  p.vs = gin90::vScale(L, sms, gin.k8, gin.q8);
+  p.vs = vs;
+  p.vt = vt;
+  gin.transposedV = nullptr;
+  if (vt) {
+    const uint64_t tiles = (L + 63) / 64;
+    gin.transposedV = scratch<uint8_t>("tg.vt", L * tiles * 8192);
+    p.mvt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gin.transposedV, {64, 128 * tiles, (uint64_t)L},
+                       {64, 8192 * tiles}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+  }
   gin.scaledV = p.vs != 1.f;
   p.q8s = 0.25f * gin.qs;
   const unsigned grid = (unsigned)std::min((p.tiles + LayTG::R - 1) / LayTG::R, sms);

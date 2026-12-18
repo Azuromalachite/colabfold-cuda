@@ -8,6 +8,7 @@ trap 'rm -rf "$d"' EXIT
   cat <<'CPP'
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 using std::min;
 using std::max;
@@ -17,6 +18,51 @@ using std::max;
 CPP
   sed -n '/^template<bool ROW_HEADS, int BQ>/,/^}/p' af3/src/flashpv90.cuh
   sed -n '/^template<int Q, int H, int P>/,/^}/p' af3/src/flashpv90.cuh
+  cat <<'CPP'
+// Simulate the byte shuffle and the 64-byte TMA swizzle of one
+// 128-channel V tile. Use two passes to identify all 8192 source bytes.
+unsigned __byte_perm(unsigned a, unsigned b, unsigned mask) {
+  unsigned result = 0;
+  for (int j = 0; j < 4; ++j) {
+    unsigned src = (mask >> (4 * j)) & 15;
+    if (src >= 8) std::abort();
+    result |= (((src < 4 ? a : b) >> (8 * (src % 4))) & 255) << (8 * j);
+  }
+  return result;
+}
+bool checkValues() {
+  for (int shift : {0, 8}) {
+    unsigned words[2048]{};
+    auto Ys = reinterpret_cast<unsigned char*>(words);
+    for (int wiw = 0; wiw < 4; ++wiw)
+      for (int nb = 0; nb < 16; ++nb)
+        for (int lane = 0; lane < 32; ++lane) {
+          const int g = lane >> 2, q = lane & 3;
+          auto source = [&](int l) {
+            unsigned bytes = 0;
+            for (int j = 0; j < 4; ++j) {
+              int channel = nb * 8 + (l % 4) * 2 + j % 2;
+              int key = wiw * 16 + l / 4 + (j / 2) * 8;
+              bytes |= unsigned(((key * 128 + channel) >> shift) & 255) << (8 * j);
+            }
+            return bytes;
+          };
+          const unsigned z = source(lane);
+          auto __shfl_xor_sync = [&](unsigned, unsigned, int distance) { return source(lane ^ distance); };
+CPP
+  sed -n '/const unsigned other = __shfl_xor_sync(~0u, z, 4)/,/reinterpret_cast<unsigned\*>(Ys + c \* 64/p' af3/src/tout90.cuh
+  cat <<'CPP'
+        }
+    for (int channel = 0; channel < 128; ++channel)
+      for (int index = 0; index < 64; ++index) {
+        const int address = 64 * channel + index;
+        const int key = (index & 49) + (index & 2) * 4 + (index & 12) / 2;
+        if (Ys[address ^ ((address >> 3) & 48)] != (((key * 128 + channel) >> shift) & 255)) return false;
+      }
+  }
+  return true;
+}
+CPP
   cat <<'CPP'
 // Use the same itemAt lambda for both orders of the long 16-bit grid.
 template<bool ROW_HEADS, bool LINEAR>
@@ -46,6 +92,8 @@ CPP
 }
 
 int main() {
+  if (!checkValues()) return 20;
+  puts("Checked all 8192 transposed value bytes");
   constexpr int grid = 114;
   int tested = 0;
   for (int n = 769; n <= 1216; ++n) {

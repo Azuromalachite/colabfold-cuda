@@ -2137,3 +2137,67 @@ above uses the entire row dimension. On a traced 1400-token fold
 both production orders launched 4736 attention kernels. Grouping
 heads cut their aggregate duration from 5907 to 5631 ms with 256 B
 promotion unchanged. The CPU test also checks each slice.
+
+## 11. Write transposed E4M3 values from the row projection
+
+This path runs with 8-bit `--approx` on 114-SM Hopper when the full
+row projection already emits scaled V for the four-row attention
+kernel (577–1400 tokens). Set `AF3_DISABLE_PV8T=1` to restore the
+FP16 value and probability path. The default math modes and 16-bit
+`--approx` keep their original arithmetic.
+
+WARP's e1c41ad3 uses a transposed value tile for the probability
+product. The E4M3 WGMMA consumes 32 keys per instruction, twice
+the FP16 width. Each warpgroup stages 32 channels of V and eight
+constant channels for the denominator. The projection and the
+constant columns both use a scale of 1/16. The 64-key tile uses
+2,560 bytes per row including constants. Only 2,048 bytes per row
+move through TMA. The constants stay in shared memory across stages
+of the pipeline. The three-stage kernel needs 188,480 bytes per
+CTA with the current query slot and barrier layout.
+
+A separate transpose reads and writes the entire V array. On a
+synthetic 1,000-token input with zero Q/K, random bias and signed
+unit values, the consumer saved 184 µs while the pack took 210 µs.
+At 1,400 it saved 259 µs while the pack took 405 µs. Full folds
+have different score distributions and cache behavior. Time both
+the producer and the consumer before deciding which layout to use.
+
+### Direct store from the accumulator
+
+In `toutGin90K`, a lane has two channels each for keys g and g+8
+within a 16-key group. Exchanging one word with lane XOR 4 pairs
+keys g and g+1 for even g. Two byte permutations selected by the
+parity of g give each lane one channel and four adjacent bytes
+in the order 0, 1, 8, 9. The next pair gives 2, 3, 10, 11.
+This is the order of the packed probability fragment.
+
+Write each word through the 64-byte shared memory swizzle and
+issue one TMA store per tile. The producer skips the FP16 store.
+Use a full tile even for short tails so each warp covers 16 keys
+of a single row. The consumer masks out-of-range keys. The scratch
+array uses 8,192 × L × ceil(L / 64) bytes, about 241 MiB at 1,400.
+The projection passes its pointer through the current grid request.
+Only the corresponding full-grid consumer reads it.
+
+Run `bash dev/probes/quad_balance.sh` to test the store expression
+against the inverse permutation for all 8,192 bytes. To check the
+GPU path we also kept an experimental separate conversion of the
+FP16 tile. With the column computation fixed, replacing the row
+conversion with the direct store reproduced all 76 files at 600,
+1,000, 1,305 and 1,400 tokens. That comparison tests layout and
+rounding. Changing the probability and value precision itself
+changes model outputs.
+
+In a warm BAAB comparison with the same experimental executable,
+changing row attention alone saved 48, 182 and 461 ms per fold at
+600, 1,000 and 1,400 tokens. Each call retained ten recycles, all
+200 diffusion steps and five samples.
+
+The production row path was also checked at seeds 0–3 with five
+samples each. For each sample take the mean of the chain pLDDTs,
+then give each sample and seed equal weight. The changes from the
+old 8-bit `--approx` path at 600, 800, 1,000, 1,200 and 1,400 tokens
+were −0.05, +0.28, +0.57, +0.45 and −0.09 points. Across individual
+seeds they ranged from −0.61 to +1.72. These are confidence changes
+on the local panel. They do not measure structural accuracy.

@@ -37,6 +37,7 @@ static_assert(Lay<2, 3, 64>::BYTES <= 232448, "flash90 shared memory, 64-wide he
 // run its Hopper form leaves its flag down: the caller checks the chain is whole.
 struct GateOut {
   bool scaledV = false;
+  uint8_t* transposedV = nullptr;
   bool want = false, in = false, att = false, out = false;
   float qs = 0.f; bool q8 = false;   // (the caller's score scale times log2 e, armed with `want`; q8: gin90 wrote the queries e4m3 at qs / 4)
   bool k8 = false;           // (gin90 wrote the keys e4m3 at x4, bytes at the head of their quarter; flash90 must take them so)
@@ -1706,7 +1707,13 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                               { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 },
                               CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE);
-              scaledGrid<true, true>(p, sms, linear);
+              if (GATE_OUT.transposedV) {
+                const uint64_t tiles = (n + 63) / 64;
+                p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, GATE_OUT.transposedV,
+                                   {64, 128 * tiles, (uint64_t)n}, {64, 8192 * tiles},
+                                   {64, 32, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+                scaledGrid<true, true, true>(p, sms, true);
+              } else scaledGrid<true, true>(p, sms, linear);
               continue;
             }
             if (queryQuad && rb && sms == 114 && heads == 4 && r == (size_t)n && n >= 577 && n <= 1400) {
