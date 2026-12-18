@@ -946,10 +946,9 @@ __global__ void __launch_bounds__(R * 128 + ((K8 && Q8 && !GATED && !RB && !KEEP
             else ldsm4x(r4, bt + brow * 128 + (((nb + bkb) ^ (brow & 7)) << 4));
             S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
           }
-          // Streamed E4M3 products round the last tile up to 16 keys.
-          // Only the last two groups of eight can have invalid lanes.
-          constexpr int firstMask = L::STREAM_E8 ? N / 8 - 2 :
-                                    stream32 && !SHORT_K ? (K8 ? 4 : 6) : 0;
+          // These launchers round the final key count up to a multiple
+          // of 16. Only the last two groups of eight can need padding.
+          constexpr int firstMask = (L::STREAM_E8 || L::STREAM_HALF) ? N / 8 - 2 : 0;
           if (!MIXED && !LONG_BIAS && !ten && (N < BK || (!SHORT_K && (stream32 ? lastStreamTile : t == tiles - 1)))) {
 #pragma unroll
             for (int nb = firstMask; nb < N / 8; ++nb) {

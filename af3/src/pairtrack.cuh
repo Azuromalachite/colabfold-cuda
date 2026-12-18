@@ -1302,6 +1302,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           hopperKernels() && tri90::smCount() == 114 && !getenv("AF3_DISABLE_TRI_PITCH")) {
         if (!f8) pitch = (np8 + 63) / 64 * 64;
         else if (np8 == 1200) pitch = 1280;
+#ifdef LF_AF3_RING
+        // WARP C123. Pad only the input stride and keep ordinary accumulation.
+        else if (np8 == 800 && fl90::approx) pitch = 896;
+#endif
       }
       const size_t abStride = (size_t)pitch * np8;
       if (C == tri90::CZ && hopperTriangle16(n)) {

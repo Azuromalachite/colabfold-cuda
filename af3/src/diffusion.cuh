@@ -1986,7 +1986,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   // Reduce the maximum work per SM by 1/9 when both shapes take the same number of waves.
   const bool twoUp = streamUp && grows > 1536 &&
       (12 * ((grows + 127) / 128) + 113) / 114 <= (16 * qkvRows + 113) / 114;
-  diffpdl::Scope overlap(chain || wideChain || useHybrid || extraOverlap || (streamUp && twoWaves));
+  // 21 row tiles times 16 column tiles fill three waves of 112 blocks.
+  // Fetch the first weight panel while the input normalization finishes.
+  const bool earlyQkv = persistentQkv && qkvRows == 21 && tin90::af3 &&
+      std::is_same_v<T, half> && I == 1536 && !getenv("AF3_DISABLE_EARLY_QKV");
+  diffpdl::Scope overlap(earlyQkv || chain || wideChain || useHybrid || extraOverlap || (streamUp && twoWaves));
   // Decide once per transformer. The first block's input norm and
   // final output use FP32. Every intervening residual has one layout.
 #ifdef LF_AF3_RING
@@ -2111,7 +2115,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             const half* w = ptc::kMajor<true>(Wh(wq), C, 4 * Wd);
             if (twoQkv) dgemm90::launchWideQkv<2>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
             else if (wideQkv) dgemm90::launchWideQkv(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
-            else if (chain) dgemm90::launchTokenProduct<false, true>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
+            else if (chain || earlyQkv) dgemm90::launchTokenProduct<false, true>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
             else dgemm90::launchTokenProduct<false>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
             qDone = true;
           } else if (!tok && dgemm90::useF16Qkv((int)grows, C, 4 * Wd)) {

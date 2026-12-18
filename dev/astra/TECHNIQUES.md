@@ -1598,3 +1598,93 @@ following QKVG. Negative values indicate net overlap.
 | NEON default 8-bit | 629.01 | 651.00 | −21.99 |
 | ASTRA 16-bit `--approx` | 773.19 | 753.92 | +19.28 |
 | NEON 16-bit `--approx` | 698.86 | 711.02 | −12.16 |
+
+### Mask only the padded end of streamed attention
+
+WARP and NEON observed that each 64-key tile at the end of these
+streams uses a product width rounded up to 16. For a nonempty final
+tile with `r` real keys, `N = 16 * ceil(r / 16)`. Thus every column
+below `N - 16` is valid. Group `nb` covers columns `8 * nb` through
+`8 * nb + 7`. Begin masking at `N / 8 - 2` and preserve both tests
+in the last two groups. An odd key count can split a packed pair.
+
+This depends on dispatch. The fixed 32-column pair kernel accepts
+17–32 real keys. The dynamic full-width pair kernel requires an exact
+multiple of 128. The other stream launchers select 16, 32, 48 or 64
+columns. An implementation which always computes 64 columns on a
+partial tile would need the full mask.
+
+Run `FLASH_LOCK=/tmp/cf-lock bash dev/probes/flash_tail.sh` to compare
+the streamed half output against 5b055f1f. The check uses 12 rows,
+including lengths around the 16-column boundaries and at 2048 and
+4096 tokens. These last two are correctness checks only.
+
+Five paired runs on the 114-SM H100 compared two split builds with
+changes confined to four attention headers. Each arm ran a warmup and two timed
+folds, alternating ABBA or BAAB. All 19 outputs matched per case.
+Positive values are milliseconds saved.
+
+| Tokens | Mode | Trunk | Full fold |
+|---:|:---|---:|---:|
+| 600 | 16-bit approx | 3.95 | 3.10 |
+| 800 | 8-bit approx | 9.85 | 8.35 |
+| 1000 | 16-bit | 14.60 | 15.15 |
+| 1200 | 8-bit | 19.50 | 22.55 |
+| 1400 | 16-bit approx | 50.35 | 46.65 |
+
+### Start the QKVG weight load before normalization completes
+
+The 800-token case has 21 row tiles of 192 positions and 16 output
+tiles. Exactly 112 blocks cover 336 tiles in three waves. The early
+projection already handles a single 112-block wave. It can fetch the
+first immutable weight panel before waiting for the producer. The
+activation load must still follow the dependency wait.
+
+On 8-bit default, reversing run order gave 12.85 and 15.10 ms saved
+in diffusion and 11.20 and 16.55 ms per fold. With 16-bit input the
+same schedule saved 10.85 ms in diffusion but only 0.45 ms overall.
+A separate 16-bit build saved 9.55 ms in diffusion and lost 9.15 ms
+overall. Use `AF3_DISABLE_EARLY_QKV=1` to isolate the 21-row change.
+All of these comparisons preserved the output bytes.
+
+### Separate triangle input pitch from accumulator changes
+
+WARP's 800-token triangle plan combines a wider stride with fast
+accumulation. Test them independently. At 800 tokens in 8-bit approx,
+using pitch 896 instead of 800 saved 13.2 ms with identical outputs.
+Changing accumulation at fixed pitch saved another 2.85 ms in a
+separate test and changed all 19 files. Keep ordinary accumulation.
+At 1200 tokens, expanding the cuBLASLt search from four candidates
+to eight selected tile 201 in fifth place on CUDA 12.8. The isolated
+product improved from 620 to 578 µs, but the fold took 9 ms longer
+over 10.5 seconds. Keep the existing search.
+
+### Check the operation after a fusion
+
+A scratch adaptation of NEON c8a90f5b combined the outgoing triangle
+output with the incoming projection. The product plane kept its
+logical stride. The incoming projection used the padded pitch in
+its four output maps and padding stores. Both fused variants used
+the same outgoing half gate. Only the second folded the incoming
+affine transform into the weights with the matching +0.25 offset.
+
+CUPTI means in µs over 592 calls in a warm 600-token 16-bit approx
+fold on H100 PCIe follow. The projection interval runs from the
+first output kernel start to the incoming projection completion.
+The product column measures the following cuBLAS kernel itself.
+Each trace used the same nvjet 160×128 contraction.
+
+| Single track | Projection | Projection interval | Next product |
+|---|---|---:|---:|
+| Concurrent | Current split | 401.4 | 185.2 |
+| Concurrent | Fused | 384.6 | 239.5 |
+| Concurrent | Fused, incoming folded | 377.6 | 244.1 |
+| Serial | Current split | 372.3 | 173.0 |
+| Serial | Fused | 370.8 | 173.3 |
+| Serial | Fused, incoming folded | 362.4 | 173.5 |
+
+Disabling concurrency with `AF3_ST_FORK=0` removed the product
+penalty. The traces establish an interaction with the single track.
+They do not identify the hardware resource responsible. Independent
+paired folds with concurrency on lost 17.15 and 15.70 ms respectively
+and changed the output bytes. Neither fusion is enabled.

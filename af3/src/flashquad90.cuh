@@ -184,7 +184,7 @@ __global__ void __launch_bounds__(512, 1) queryQuadK(const __grid_constant__ Par
       if constexpr (IS_LAST) {
         const int baseJ = t * BK + 2 * tig;
 #pragma unroll
-        for (int nb = 0; nb < N / 8; ++nb) {
+        for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
           const int j = baseJ + nb * 8;
           if (j + 1 >= n) {
             if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
