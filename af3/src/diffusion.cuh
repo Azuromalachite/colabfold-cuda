@@ -2650,9 +2650,10 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
     const float* prevGate = b > 0 && !folded ? d.blocks[b - 1].tg : nullptr;
     const float* prevAttGate = (b > 0 && st.noResidual) ? d.blocks[b - 1].zg : nullptr;
     folded = false;
+    st.finish = affn90::finishAtoms && b + 1 == d.blocks.size();
     crossAttentionBlock(act, st, d.blocks[b], sh, C, d.heads, d.D, Dd + ".blocks." + std::to_string(b),
                         prevGate, maskPerBlock ? enc.qMask : nullptr, true, nullptr,
-                        prevAttGate, b == 0 && preNorm0, b + 1 < d.blocks.size() ? &folded : nullptr);
+                        prevAttGate, b == 0 && preNorm0, (b + 1 < d.blocks.size() || st.finish) ? &folded : nullptr);
   }
   float* upd = scratch<float>("dec.upd", qRows * 3);
   if (lenW(Dd + ".atomFeaturesToPositionUpdate") != (size_t)C * 3) { fprintf(stderr, "decoder: position update is not C x 3\n"); lfExit(1); }
@@ -2661,7 +2662,7 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   const float* prevAttGate = (!d.blocks.empty() && st.noResidual) ? d.blocks.back().zg + r0 * C : nullptr;
   int Wd = d.heads * d.D;
   if (ATOM_HALF) {
-    const half* prevProj = d.blocks.empty() ? nullptr : scratch<half>("ab.projected", qRows * C) + r0 * C;
+    const half* prevProj = (d.blocks.empty() || folded) ? nullptr : scratch<half>("ab.projected", qRows * C) + r0 * C;
     const half* prevAtt = prevAttGate ? (hasTr2Last ? scratch<half>("ab.attention", qRows * C) + r0 * C : scratch<half>("ab.gathered", qRows * Wd) + r0 * Wd) : nullptr;
     maskLnProject3K<half><<<(unsigned)((R + 3) / 4), 128, 0, STREAM>>>(act + r0 * C, enc.qMask + r0, q1, R, C,
       W(Dd + ".atomFeaturesLayerNormScale"), Wopt(Dd + ".atomFeaturesLayerNormOffset"), W(Dd + ".atomFeaturesToPositionUpdate"), upd + r0 * 3,

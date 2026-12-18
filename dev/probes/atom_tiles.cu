@@ -80,6 +80,13 @@ bool arm;
 int tileMode = 1;
 #define LF_TRI90 1
 #include <ln.cuh>
+// Reference for the deferred decoder projection. The mask is applied
+// later by maskLnProject3K so checking the unmasked sum matters.
+__global__ void finishReference(float* a, const half* y, const float* gate, int q1, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) a[i] += __half2float(y[i]) * gate[i % (128 * q1)];
+}
+
 int main(int argc, char** argv) {
   CK(cudaStreamCreateWithFlags(&STREAM, cudaStreamDefault));
   if (argc != 2) return 2;
@@ -103,9 +110,12 @@ int main(int argc, char** argv) {
   }
   const bool chain = getenv("ATOM_CHAIN") && atoi(getenv("ATOM_CHAIN"));
   const bool carry = getenv("ATOM_CARRY80") && atoi(getenv("ATOM_CARRY80"));
+  const bool finish = getenv("ATOM_FINISH") && atoi(getenv("ATOM_FINISH"));
+  if (finish && (!chain || carry || A != 5 * q1 || q1 % 32)) return 2;
   if (carry && !chain) return 2;
   if (chain) {
-    if (group || split || tileMode != 1 || !affn90::groupAtomTiles(A, q1, 1)) return 2;
+    if (group || split || tileMode != 1 || (!affn90::groupAtomTiles(A, q1, 1) &&
+        !(finish && affn90::atomTile(A, 1) == 80))) return 2;
     tileMode = 0;
     group = carry ? "carry80" : "chain";
   }
@@ -136,6 +146,33 @@ int main(int argc, char** argv) {
   CK(cudaEventCreate(&t0));
   CK(cudaEventCreate(&t1));
   auto prev = chain ? alloc<half>(N) : nullptr;
+  if (finish) {
+    for (int path = 0; path < 4; ++path) {
+      const bool decoder = path >= 2;
+      const float* mask = (path & 1) ? m : nullptr;
+      for (int f : {0, 1}) {
+        affn90::carry80 = true;
+        affn90::finishAtoms = f;
+        auto act = z[f].act;
+        CK(cudaMemcpyAsync(act, x, 4 * N, cudaMemcpyDeviceToDevice, STREAM));
+        for (int i = 0; i < rotate; ++i) {
+          size_t off = i * cond;
+          bool folded = false;
+          affn90::runLn(act, y + i * N, g + off, s + off, b + off, decoder ? prev : nullptr,
+                        w, wAtt, w2, tg + off, decoder ? nullptr : mask, A, q1, H, 1e-5, false,
+                        f && decoder ? &folded : nullptr, mask, decoder);
+          if (folded != bool(f && decoder)) return 3;
+          if (!f && decoder)
+            finishReference<<<(N + 255) / 256, 256, 0, STREAM>>>(act, prev, tg + off, q1, N);
+        }
+      }
+      CK(cudaStreamSynchronize(STREAM));
+      size_t errors = diff(z[0].act, z[1].act, N * 4);
+      printf("A=%d path=%d diff=%zu\n", A, path, errors);
+      if (errors) return 1;
+    }
+    return 0;
+  }
   for (int path = 0; path < (check ? 8 : carry ? 4 : split || chain ? 2 : 6); path++) {
     auto run = [&](int f, int i) {
       size_t off = (i % rotate) * cond, row = (i % rotate) * N;

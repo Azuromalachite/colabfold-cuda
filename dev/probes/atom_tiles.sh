@@ -7,6 +7,7 @@
 # ATOM_GROUP=aligned|stripe|tail|offset|combined|transposed|bundle compares transposed 80/96-row schedules.
 # ATOM_CHAIN=1 times a projected FFN followed by residual QKV, with and without a mask.
 # Add ATOM_CARRY80=1 to compare the bundled residual against grouped 64-row tiles.
+# Add ATOM_FINISH=1 to check final encoder and decoder updates against separate adds.
 # Add ATOM_ROTATE=1 to cycle over six input and conditioning sets.
 # ATOM_CHECK=1 skips timing and compares eight paths over six input sets to the 64-row reference.
 set -eu

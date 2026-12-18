@@ -1865,3 +1865,55 @@ new path, versus zero with the opt-out. The sum of signed gaps
 fell from +20.12 to −11.97 ms. Time from normalization start
 through projection end fell from 290.66 to 282.93 ms summed over
 these pairs. Summing only projection durations hides the overlap.
+
+### Keep the last atom update in registers
+
+The last encoder and decoder blocks have different rounding rules.
+The encoder adds the unrounded projection. The decoder used to write
+a half projection for the final masked normalization to read, so its
+FFN must round to half before the gated add. When the FFN reports
+that it applied the update, pass a null projection to the decoder's
+normalization kernel. That kernel still applies the mask. Only mark
+the update complete when the selected kernel actually handles it.
+
+On the 114-SM H100 the five-sample path uses grouped 64-row tiles
+or bundles 16 rows per sample into an 80-row tile. The automatic
+80-row bands near 200 and 400 tokens can use the same register
+carry between blocks. Forced tile sizes keep their original dispatch.
+Set AF3_DISABLE_ATOM_FINISH=1 before startup to compare both paths
+in the same executable.
+
+The following probe checks encoder and decoder updates on 20 row
+counts, with and without a mask argument. Compare full folds as well
+to exercise the downstream mask and catch a second residual add.
+
+```bash
+ATOM_CHAIN=1 ATOM_ROTATE=1 ATOM_FINISH=1 bash dev/probes/atom_tiles.sh \
+  7360 8160 9120 15360 16160 18240 18560 21760 21920 24160 \
+  27360 27520 29120 29280 32160 36480 36640 40160 56160 57600
+```
+
+On this card, alternating the old and new binaries for four warm calls
+each (new, old, old, new, old, new, new, old) gave these mean savings
+in milliseconds against 231294d7. Negative values indicate a slowdown.
+
+| Tokens | Mode | Diffusion | Full fold |
+|---:|---|---:|---:|
+| 200 | 16-bit approx | −1.10 | −1.04 |
+| 400 | 16-bit approx | 2.12 | 2.67 |
+| 600 | 16-bit approx | 3.95 | 3.49 |
+| 600 | 8-bit | 1.78 | 1.78 |
+| 800 | 8-bit approx | 1.25 | 1.27 |
+| 1000 | 16-bit | 1.95 | 12.32 |
+
+At 1000 tokens the trunk accounted for 9.9 ms of the difference.
+Across these six checks the geometric mean gain was 0.13% for
+diffusion and 0.05% overall. Use the paired calls to assess the
+change, and the separate seven-length sweep to compare with main.
+
+A separate trial kept intermediate atom residuals in BF16. At 600
+tokens in 8-bit approximate mode it saved another 3.35 ms of diffusion.
+Over three seeds and five matched samples per seed the median aligned
+complex Cα RMSD was 0.48 Å, but one sample moved 23.62 Å. Adjacent
+control seeds gave a median of 21.18 Å and maximum of 25.97 Å.
+The gain was small enough to leave the precision unchanged.

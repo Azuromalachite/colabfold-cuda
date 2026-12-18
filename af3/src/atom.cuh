@@ -435,6 +435,7 @@ struct AtomStep {
   Gather queriesToKeys;
   const float *qMask, *kMask;
   bool keyMasked, noResidual;
+  bool finish = false;  // Last decoder block can add the projected update before maskLnProject3K.
 };
 // [a | b] as one (C, 2W) matrix, both stored (in, out)
 inline std::string pairedWeight(const std::string& a, const std::string& b, int C, int Wd) {
@@ -888,7 +889,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
     if (!st.noResidual && (!up || upOn) && !part && Wd == 128 && affn90::useLn(C, I, R)) {
       affn90::runLn(act, gathered, zg, ffwScale, ffwShift, deferAdd ? projected : nullptr,
                     hasTr2 ? Wh(B + ".Transition2") : nullptr, Wh(w1), Wh(B + ".ffwTransition2"),
-                    tg, postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up, folded, prevMask);
+                    tg, postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up, folded, prevMask, st.finish);
       fusedFfn = true;
     }
   }

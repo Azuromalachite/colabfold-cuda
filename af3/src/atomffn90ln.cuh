@@ -569,8 +569,8 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
         const int pr = GROUP ? (int)blockIdx.y * 64 + (row - a0) : (row < p.q1 ? row : row % p.q1);
         float4 xv = FOLD ? residual[r] : reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
         const float4 tgv = FOLD ? gate[r] : __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
-        if constexpr (FOLD) {
-          // Preserve the half rounding of the old projected buffer.
+        if (FOLD && p.out) {
+          // Deferred updates read half. The final encoder update stays in float.
           const float4 yy = u2f4(make_uint2(pack2h(o0.x + o1.x, o0.y + o1.y), pack2h(o0.z + o1.z, o0.w + o1.w)));
           xv.x += yy.x * tgv.x; xv.y += yy.y * tgv.y;
           xv.z += yy.z * tgv.z; xv.w += yy.w * tgv.w;
@@ -594,6 +594,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
 #include "atomffn90t.cuh"
 
 inline LF_TLS bool carry80 = false;
+inline LF_TLS bool finishAtoms = false;
 
 // Adjacent CTAs share one conditioning tile across five samples. Keep
 // each tile inside a sample so its conditioning row follows from grid y.
@@ -674,7 +675,8 @@ __global__ void packAtomFfnWUp3K(const half* __restrict__ w, half* __restrict__ 
 inline void runLn(float* act, const half* y, const float* gate, const float* scale, const float* shift, half* out,
                   const half* wtr2, const half* wup, const half* wdn,
                   const float* tg, const float* postMask,
-                  int A, int q1, int H, float eps, bool up = false, bool* folded = nullptr, const float* foldMask = nullptr) {
+                  int A, int q1, int H, float eps, bool up = false, bool* folded = nullptr, const float* foldMask = nullptr,
+                  bool finish = false) {
   struct Packed { half *up = nullptr, *dn = nullptr, *u = nullptr; bool hasTr2 = false; };
   static std::map<const half*, Packed> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
@@ -717,14 +719,19 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   p.A = A; p.q1 = q1; p.nChunks = nChunks; p.eps = eps;
   static const int tOn = getenv("AF3_AFFNT") ? atoi(getenv("AF3_AFFNT")) : 1;
   const int tile = up ? 0 : atomTile(A, tOn);
-  if (tile == 80) return launchFfnT<80>(p, hasTr2);
-  if (tile == 96) return launchFfnT<96>(p, hasTr2);
-  if (!up && hasTr2 && groupAtomTiles(A, q1, tOn)) {
-    if (carry80 && H == 256 && (!out || folded) && savesAtomWave(A, q1)) {
-      if (out) {
-        p.postMask = foldMask;
-        *folded = true;
-      }
+  const bool group = !up && hasTr2 && groupAtomTiles(A, q1, tOn);
+  // A bundled tile holds 16 positions from each of five samples.
+  // Never apply that layout to an explicitly forced 80-row launch.
+  const bool small = tile == 80 && finishAtoms && tOn == 1 && hasTr2 &&
+                     A == 5 * q1 && q1 % 32 == 0;
+  const bool use80 = carry80 && (small || (group && savesAtomWave(A, q1)));
+  if ((use80 || group) && H == 256 && (out ? folded != nullptr : finishAtoms || use80)) {
+    if (out) {
+      // The decoder projection applies the final mask once after the add.
+      p.postMask = finish ? nullptr : foldMask;
+      *folded = true;
+    }
+    if (use80) {
       static const bool attr80 = [] {
         CK(cudaFuncSetAttribute((atomFfn90LnTK<true, 80, true, true, true>),
                                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TLay<80, true>::SMEM));
@@ -732,15 +739,15 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
       }();
       (void)attr80;
       atomFfn90LnTK<true, 80, true, true, true><<<A / 80, 384, TLay<80, true>::SMEM, STREAM>>>(p);
-      return;
-    }
-    if (folded && out && H == 256) {
-      p.postMask = foldMask;
-      *folded = true;
-      atomFfn90LnK<false, true, true, true><<<dim3(5, (q1 + 63) / 64), 384, SM0_1, STREAM>>>(p);
     } else {
-      atomFfn90LnK<false, true, true><<<dim3(5, (q1 + 63) / 64), 384, SM0_1, STREAM>>>(p);
+      atomFfn90LnK<false, true, true, true><<<dim3(5, (q1 + 63) / 64), 384, SM0_1, STREAM>>>(p);
     }
+    return;
+  }
+  if (tile == 80) return launchFfnT<80>(p, hasTr2);
+  if (tile == 96) return launchFfnT<96>(p, hasTr2);
+  if (group) {
+    atomFfn90LnK<false, true, true><<<dim3(5, (q1 + 63) / 64), 384, SM0_1, STREAM>>>(p);
     return;
   }
   const unsigned grid = (unsigned)((A + 63) / 64);

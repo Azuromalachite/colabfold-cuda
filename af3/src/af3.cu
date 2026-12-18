@@ -319,6 +319,7 @@ static int foldMain(int argc, char** argv) {
   tc5a::hardwareExp = family == "af3" && !fl90::approx;
   tk90::linearPV = fl90::approx && !getenv("AF3_DISABLE_TOK_LINEAR");
   affn90::carry80 = tin90::af3 && !getenv("AF3_DISABLE_ATOM_CARRY80");
+  affn90::finishAtoms = tin90::af3 && !getenv("AF3_DISABLE_ATOM_FINISH");
   atomAggregate16 = tin90::af3 && !getenv("AF3_DISABLE_AGGR16");
   tout90::foldRow = tin90::af3 && !getenv("AF3_DISABLE_FOLD_ROW");
   SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
