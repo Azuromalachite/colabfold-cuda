@@ -19042,3 +19042,43 @@ The sweep and model gates used the binary linked with
 timing, changing the standalone help and macOS AF2 relaxation option.
 The default 8-bit path bypasses this fusion. Treat the movement in
 both 8-bit means as run-to-run variation.
+
+### Fused 16-bit outer product for 200–599 tokens
+
+Lowered the default `AF3_OPM16_FUSED_MINN` from 600 to 200. The
+32 additional probe cases cover 200, 201, 255, 261, 272, 399, 400
+and 522 tokens at four MSA depths. All passed the plane, pair and
+guard checks for both bias orders.
+
+Each worker ran one warmup and four timed default 16-bit folds.
+The table averages the two worker medians per arm. A disabled
+fusion and B enabled it in the same binary. All 19 output hashes
+matched, and both B workers beat both A workers at each length.
+
+| Tokens | Order | A mean ms | B mean ms | Saved ms |
+|---:|---:|---:|---:|---:|
+| 200 | BAAB | 656.75 | 654.80 | 1.95 |
+| 400 | ABBA | 1734.75 | 1723.18 | 11.58 |
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 output hashes matched the previous sweep.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 569.60 | 648.60 | 561.00 | 647.90 |
+| 400 | 2683.30 | 1476.70 | 1699.20 | 1460.00 | 1686.80 |
+| 600 | 5493.60 | 2961.95 | 3383.35 | 2794.25 | 3237.60 |
+| 800 | 9790.20 | 5133.30 | 5975.75 | 4770.70 | 5667.40 |
+| 1000 | 15623.00 | 8052.95 | 9304.70 | 7369.50 | 8699.55 |
+| 1200 | 23465.00 | 12003.85 | 13926.80 | 10836.50 | 12824.40 |
+| 1400 | 33648.50 | 16883.15 | 19906.00 | 15128.45 | 18386.70 |
+| Geomean | 1.0000× | 1.8715× | 1.6194× | 1.9983× | 1.6986× |
+| Change vs 1d1e49de | | +0.01% | +0.44% | +0.22% | +0.45% |
+
+Both sweeps used `colabfold-cpp` at `c00d63b`. Rebuilding with
+`d0467a8` produced identical fused kernel instructions and matching
+outputs at 200 and 400 in all four modes. The 8-bit paths and the
+dispatch at 600 tokens and above are unchanged. Use the paired
+measurements to estimate the benefit of the lower cutoff.

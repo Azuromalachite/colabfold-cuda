@@ -145,6 +145,7 @@ starting from the half-precision rows produced by dual LayerNorm.
 Use the same lock as the full folds. The build runs outside the lock.
 
 ```bash
+OPM_LOCK=/tmp/cf-lock bash dev/probes/opmout90.sh --fused16 200 201 255 261 272 399 400 522
 OPM_LOCK=/tmp/cf-lock bash dev/probes/opmout90.sh --fused16 600 601 607 608 783 1000 1305
 OPM_LOCK=/tmp/cf-lock bash dev/probes/opmout90.sh --fused16 2048 4096
 ```
@@ -156,7 +157,9 @@ for bias before and after normalization against the chunked
 contraction and `opmOut90`. The plane and pair allocations each
 have 4,096 extra elements to detect writes past the end.
 
-For a real fold, set `AF3_OPM16_FUSED=0` for the control. Check a
+The default minimum is 200 tokens. Set `AF3_OPM16_FUSED_MINN=600`
+to restore the previous cutoff or `AF3_OPM16_FUSED=0` to disable
+fusion for a full-fold control. Check a
 warm 16-bit trace with `python3 dev/astra/spans.py --opm TRACE`
 before interpreting any timing. In a four-block
 MSA stack over 11 passes expect 44 launches of `inK16TiledTrans`

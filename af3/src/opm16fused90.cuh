@@ -6,7 +6,7 @@
 // - Conflict-free [8c][8i] L layout (produced by gopm::inK16TiledTrans) + pairRow = 8*jLocal + iLocal -> 0 Phase-2 bank conflicts.
 // - 2-slab sP (32 KiB) enables NST=3 full 128B-swizzled TMA stages for L+R (144 KiB) + 2 full 128B stages for W (32 KiB).
 // - Exact opmOut90 epilogue semantics (both after=true/false bias placement, 1/norm rounding, bf16 residual add).
-// - Controlled by AF3_OPM16_FUSED=0 (opt-out) and AF3_OPM16_FUSED_MINN (default 600).
+// - Controlled by AF3_OPM16_FUSED=0 (opt-out) and AF3_OPM16_FUSED_MINN (default 200).
 #pragma once
 #include "opmout90.cuh"
 
@@ -353,7 +353,7 @@ __global__ void __launch_bounds__(384) opm16FusedK(const __grid_constant__ Param
 inline bool canRun(bool pair16, int n, int S, int cm, int oCh, int cCh) {
   static const bool hopper = hopperKernels();
   static const bool on = !(getenv("AF3_OPM16_FUSED") && !atoi(getenv("AF3_OPM16_FUSED")));
-  static const int minN = getenv("AF3_OPM16_FUSED_MINN") ? atoi(getenv("AF3_OPM16_FUSED_MINN")) : 600;
+  static const int minN = getenv("AF3_OPM16_FUSED_MINN") ? atoi(getenv("AF3_OPM16_FUSED_MINN")) : 200;
   return on && hopper && pair16 && n >= minN && S >= 256 && cm == 64 && oCh == O && cCh == C;
 }
 
