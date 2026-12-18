@@ -74,8 +74,8 @@ def spans(trace, *, replays_per_call=9):
     return rows
 
 
-def diffusion_spans(trace, *, steps=200):
-    """Measure consecutive token attention completions within each warm step."""
+def diffusion_spans(trace, *, steps=200, chain=False):
+    """Measure warm token intervals or complete QKVG to residual chains."""
     streams = defaultdict(list)
     for line in trace:
         start, end, stream, _, _, _, kernel = line.split()
@@ -87,12 +87,14 @@ def diffusion_spans(trace, *, steps=200):
     markers = sorted((start, stream, i) for stream, launches in streams.items()
                      for i, (start, _, kernel) in enumerate(launches) if "tok90" in kernel)
     count = steps * 24
-    if len(markers) < 2 * count or len(markers) % count:
+    if chain and (steps < 2 or not markers or len(markers) % count):
+        raise ValueError(f"expected complete calls with {count} token attentions")
+    if not chain and (len(markers) < 2 * count or len(markers) % count):
         raise ValueError(f"expected warmup and timed calls of {count} token attentions, got {len(markers)}")
     rows = []
     warm = markers[-count:]
     for i, ((_, stream, lo), (_, other, hi)) in enumerate(zip(warm, warm[1:])):
-        if i % 24 == 23:
+        if i % 24 == 23 or (chain and i < 24):
             continue
         if stream != other:
             raise ValueError("token attention switched streams within a step")
@@ -102,7 +104,20 @@ def diffusion_spans(trace, *, steps=200):
         if (len(block) != 7 or any("gatedAddAdaLn" not in names[j] for j in (1, 4))
                 or not any(k in names[2] for k in ("upSwiglu", "tokenProduct", "streamUpK"))):
             raise ValueError(f"unexpected diffusion block at interval {i} {names}")
-        previous = launches[lo][1]
+        if chain:
+            # The first QKVG may use a different kernel from the rest.
+            # Later blocks start immediately after the preceding residual.
+            qkv = launches[lo-1][2] if lo else ""
+            if not any(k in qkv for k in ("dgemm90", "nvjet_", "qkv", "Qkv", "gemm")):
+                raise ValueError(f"missing QKVG before attention {i}")
+            if i % 24 and (lo < 2 or "gatedAddAdaLn" not in launches[lo-2][2]):
+                raise ValueError(f"unexpected launch before QKVG at attention {i}")
+            block = launches[lo-1:lo+6]
+            previous = block[0][0]
+            if any(end < start or end > block[-1][1] for start, end, _ in block):
+                raise ValueError(f"invalid chain boundary at attention {i}")
+        else:
+            previous = launches[lo][1]
         elapsed, raw = [], []
         for start, end, _ in block:
             elapsed.append(end - previous)
@@ -187,6 +202,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--opm", action="store_true", help="measure 44 dual-normalized 16-bit OPM blocks")
     mode.add_argument("--gaps", action="store_true", help="split diffusion kernel gaps by step boundary")
+    mode.add_argument("--chain", action="store_true", help="measure QKVG start to second residual completion")
     mode.add_argument("--diffusion", action="store_true", help="measure 24-block token transformer steps")
     mode.add_argument("--replays-per-call", type=int, choices=(9, 10), default=9,
                       help="trunk replays per fold (10 for first-pass capture), always measure the last nine")
@@ -195,8 +211,10 @@ def main():
         print("trace path blocks outputs elapsed_ms mean_us")
     elif args.gaps:
         print("trace window intervals elapsed_ms covered_ms gap_ms gaps median_gap_ns")
-    elif args.diffusion:
+    elif args.diffusion or args.chain:
         stages = "out norm1 up down norm2 qkvg tok".split()
+        if args.chain:
+            stages = stages[-2:] + stages[:-2]
         print("trace intervals total_us", *stages, *("raw_" + name for name in stages))
     else:
         print("trace intervals total_us gap triangle row bridge col transition")
@@ -218,7 +236,10 @@ def main():
                               f"{(elapsed-gap)/1e6:.3f}", f"{gap/1e6:.3f}",
                               len(gaps), median(gaps) if gaps else 0)
                     continue
-                rows = diffusion_spans(trace) if args.diffusion else spans(trace, replays_per_call=args.replays_per_call)
+                if args.diffusion or args.chain:
+                    rows = diffusion_spans(trace, chain=args.chain)
+                else:
+                    rows = spans(trace, replays_per_call=args.replays_per_call)
         except (OSError, ValueError) as err:
             parser.error(f"{path}: {err}")
         print(path, len(rows), *(f"{mean(col)/1000:.1f}" for col in zip(*rows)))

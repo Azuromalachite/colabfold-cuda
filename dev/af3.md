@@ -19082,3 +19082,41 @@ Both sweeps used `colabfold-cpp` at `c00d63b`. Rebuilding with
 outputs at 200 and 400 in all four modes. The 8-bit paths and the
 dispatch at 600 tokens and above are unchanged. Use the paired
 measurements to estimate the benefit of the lower cutoff.
+
+### Fast FP8 accumulation for long triangle products under `--approx`
+
+The 114-SM Hopper path now selects fast accumulation for AF3 128-channel
+triangle products from 896 through 1,400 tokens. The plan cache separates
+the two accumulation modes. The [probe and opt-out](astra/TECHNIQUES.md#test-fast-fp8-triangle-accumulation)
+allow a comparison on the same binary.
+
+Against `89f43453`, the 8-bit approximate folds at 1,000, 1,200 and
+1,400 tokens saved 107.0, 132.5 and 235.3 ms. At those lengths the
+five-sample mean of per-sample mean chain pLDDT changed by +0.248,
++0.504 and −0.052 points. These are differences from the previous
+approximation on one seed. They do not measure error against stock.
+In a separate trial at 600 and 800 tokens the same arithmetic change
+gave no clear benefit, so those sizes keep the original accumulator.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 475 output hashes outside the three affected cases matched the previous sweep.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 560.90 | 653.40 | 562.00 | 650.90 |
+| 400 | 2683.30 | 1486.90 | 1722.50 | 1474.00 | 1713.60 |
+| 600 | 5493.60 | 2955.50 | 3345.75 | 2775.30 | 3255.05 |
+| 800 | 9790.20 | 5126.35 | 5965.10 | 4756.70 | 5672.75 |
+| 1000 | 15623.00 | 8028.55 | 9236.30 | 7262.50 | 8681.00 |
+| 1200 | 23465.00 | 11982.00 | 13888.65 | 10704.00 | 12819.20 |
+| 1400 | 33648.50 | 16874.65 | 19900.55 | 14893.15 | 18375.15 |
+| Geomean | 1.0000× | 1.8762× | 1.6199× | 2.0100× | 1.6929× |
+| Change vs 89f43453 | | +0.25% | +0.03% | +0.59% | -0.34% |
+
+This sweep used `colabfold-cpp` at `d0467a8`. The timing changes in
+default and 16-bit modes include run-to-run variation. None of those
+paths requests the fast accumulator. Switching between default and
+approximate requests at 1,000 tokens reproduced each mode's files in
+both precisions. The AF3, EF2 and AF2 gates passed, including served runs.

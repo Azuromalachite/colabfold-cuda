@@ -76,12 +76,12 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
 // C (m x n, bf16 or `ct`, column-major, ld ldc) = A^T B, A k x m (ld lda) and B k x n (ld ldb) e4m3 - the one layout
 // (TN) an FP8 GEMM takes, batched over `batch` at the given strides; f32 accumulation. A plan a shape, cached
 inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
-                      long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f, int tile = 0) {
+                      long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f, int tile = 0, bool fastAccum = false) {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
-  static LF_TLS std::map<std::tuple<int, int, int, int, long long, int, long long, int, long long, int, int, int>, Plan> plans;
+  static LF_TLS std::map<std::tuple<int, int, int, int, long long, int, long long, int, long long, int, int, int, bool>, Plan> plans;
   if (!lt) CB(cublasLtCreate(&lt));
-  auto key = std::make_tuple(m, n, k, lda, sA, ldb, sB, ldc, sC, batch, (int)ct, tile);
+  auto key = std::make_tuple(m, n, k, lda, sA, ldb, sB, ldc, sC, batch, (int)ct, tile, fastAccum);
   auto it = plans.find(key);
   if (it == plans.end()) {
     Plan pl{};
@@ -89,6 +89,12 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+    // NEON 28f47cf6 uses fast accumulation for FP8 triangle products.
+    // The accumulation mode is part of the plan key across served jobs.
+    if (fastAccum) {
+      const int8_t enable = 1;
+      CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &enable, sizeof(enable)));
+    }
     const bool fp8Out = (ct == CUDA_R_8F_E4M3 || ct == CUDA_R_8F_E5M2);
     if (fp8Out) {
       static LF_TLS float* dScale1 = nullptr;

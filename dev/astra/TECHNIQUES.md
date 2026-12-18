@@ -116,7 +116,7 @@ uses width 1,008 and stride 1,024 between input rows.
 
 ```bash
 work=$(mktemp -d)
-nvcc -arch=sm_90a -O2 dev/probes/triangle_lt.cu -lcublas -lcublasLt -o "$work/triangle_lt"
+nvcc -std=c++17 -arch=sm_90a -O2 dev/probes/triangle_lt.cu -lcublas -lcublasLt -o "$work/triangle_lt"
 for shape in "400 400" "608 608" "800 832" "1008 1024" "1200 1216" "1408 1408"; do
   flock /tmp/cf-lock "$work/triangle_lt" $shape
 done
@@ -137,6 +137,33 @@ For a selected width, compare full 16-bit folds with and without
 `AF3_DISABLE_TRI_LT=1` on the same build. Check the actual leading
 dimension, the requested tile and output hashes before crediting a
 gain. The switch disables all BF16 triangle Lt preferences.
+
+### Test fast FP8 triangle accumulation
+
+Use the same probe binary with FP8 inputs and BF16 output.
+
+```bash
+for shape in "1024 1024" "1200 1280" "1408 1408"; do
+  flock /tmp/cf-lock "$work/triangle_lt" --fp8-fast $shape
+done
+```
+
+The timing baseline uses ordinary FP8 accumulation. At width 1,408
+it requests the same tile 29 preference as AF3. The byte comparison
+uses the first **fast** plan as reference because fast accumulation
+changes rounding. The fast sweep covers more plans than the runtime,
+which asks for four candidates. A fast probe result alone cannot
+establish an improvement in the full model.
+
+Following NEON `28f47cf6`, the AF3 8-bit `--approx` path uses
+`CUBLASLT_MATMUL_DESC_FAST_ACCUM` for the 128-channel triangle
+products at 896–1,400 tokens on the 114-SM Hopper. It requests tile
+201 at padded widths 1,024 and 1,408 and otherwise takes the first
+plan. The descriptor cache key includes the accumulation mode so
+a resident process can switch between ordinary and approximate jobs.
+Set `AF3_DISABLE_TRI_FAST_ACCUM=1` before starting the process to
+isolate the change while retaining the other approximations.
+
 
 ### Check a fused 16-bit outer product
 
@@ -419,6 +446,21 @@ per step, excluding the encoder, decoder and step boundaries.
 Each of the seven stage columns measures the time from the previous
 kernel completion to the current completion. Their sum gives the
 interval time. A gap before a launch counts toward that stage.
+
+For a single fold, run `python3 dev/astra/spans.py --chain "$work/trace"`.
+It skips the first step to exclude weight packing and measures 23 complete
+blocks per remaining step. The final block has a different residual path.
+The first column of stage times covers QKVG launch to completion. The next
+six use signed differences between successive completion timestamps through
+the second residual update. These seven numbers add to the elapsed time.
+The raw durations can overlap under programmatic dependent launch.
+
+At 400 tokens on the same H100 PCIe, the 4,577 blocks averaged 96.61 µs
+on ASTRA `89f43453` and 82.14 µs on NEON `28f47cf6` in default 8-bit.
+In default 16-bit they averaged 114.88 and 96.05 µs. The sums of NEON's
+individual kernel durations exceeded elapsed time by 64% and 89%.
+Each trace matched its own build's 19 resident output hashes. These
+intervals include scheduling effects and gaps between kernels.
 
 Use `python3 dev/astra/spans.py --gaps "$work/trace"` to separate
 the 4,600 intervals within steps from the 199 intervals between

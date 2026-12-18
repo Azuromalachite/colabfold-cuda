@@ -131,6 +131,18 @@ def diffusion_trace():
 
 
 class DiffusionSpanTest(unittest.TestCase):
+    def test_chain(self):
+        lines = list(diffusion_trace())[:2 * 24 * 7]
+        rows = diffusion_spans(reversed(lines), steps=2, chain=True)
+        self.assertEqual(len(rows), 23)
+        self.assertTrue(all(row == [71, 11] + [10] * 6 + [11] * 7 for row in rows))
+        with self.assertRaisesRegex(ValueError, "complete calls"):
+            diffusion_spans(lines[:-1], steps=2, chain=True)
+        with self.assertRaisesRegex(ValueError, "missing QKVG"):
+            diffusion_spans([s.replace("qkvg", "other") for s in lines], steps=2, chain=True)
+        with self.assertRaisesRegex(ValueError, "invalid chain"):
+            diffusion_spans([s.replace("5050 5061", "5050 5200") for s in lines], steps=2, chain=True)
+
     def test_overlap_with_unordered_streams(self):
         for name in ("streamUpK", "tokenProduct"):
             lines = (line.replace("upSwiglu", name) for line in diffusion_trace())

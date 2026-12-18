@@ -1343,6 +1343,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             tc272::contract<208>(C, alpha, left, right, pb, n);
           } else if (np8 == 272 && tc272::enabled()) {
             tc272::contract(C, alpha, left, right, pb, n);
+#ifdef LF_AF3_RING
+          } else if (fl90::approx && C == 128 && tri90::smCount() == 114 &&
+                     n >= 896 && n <= 1400 && !getenv("AF3_DISABLE_TRI_FAST_ACCUM")) {
+            // Use the padded contraction width to select a zero-workspace
+            // plan. Leave the existing accumulator in place on short grids.
+            const int tile = (np8 == 1024 || np8 == 1408) ? 201 : 0;
+            fp8GemmTN(np8, np8, np8, alpha, right, pitch, abStride, left, pitch, abStride, pb, np8, cs8,
+                      C, CUDA_R_16BF, 0.f, tile, true);
+#endif
           } else if (np8 == 1408 && pitch == np8 && tin90::af3 && C == 128 && tri90::smCount() == 114) {
             // Prefer the zero-workspace 128x160 tile when cuBLASLt offers it.
             fp8GemmTN(np8, np8, np8, alpha, right, pitch, abStride, left, pitch, abStride, pb, np8, cs8, C, CUDA_R_16BF, 0.f, 29);
