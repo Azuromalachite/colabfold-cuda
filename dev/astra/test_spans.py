@@ -131,6 +131,19 @@ def diffusion_trace():
 
 
 class DiffusionSpanTest(unittest.TestCase):
+    def test_step_windows(self):
+        lines = list(diffusion_trace())
+        # 23 spans of 75 ns overlap at 22 boundaries by 5 ns each.
+        self.assertEqual(diffusion_spans(reversed(lines), steps=2, windows=True),
+                         [[1615, 1725, -110]])
+        # Shorter kernels leave a positive gap instead.
+        gapped = []
+        for line in lines:
+            start, _, tail = line.split(maxsplit=2)
+            gapped.append(f"{start} {int(start)+7} {tail}")
+        self.assertEqual(diffusion_spans(gapped, steps=2, windows=True),
+                         [[1607, 1541, 66]])
+
     def test_chain(self):
         lines = list(diffusion_trace())[:2 * 24 * 7]
         rows = diffusion_spans(reversed(lines), steps=2, chain=True)

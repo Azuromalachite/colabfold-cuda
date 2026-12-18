@@ -462,6 +462,16 @@ individual kernel durations exceeded elapsed time by 64% and 89%.
 Each trace matched its own build's 19 resident output hashes. These
 intervals include scheduling effects and gaps between kernels.
 
+Use `python3 dev/astra/spans.py --windows "$work/trace"` before attributing
+a whole-fold difference. For each of 199 steps it adds the signed time
+from the previous residual completion to the next QKVG start at all
+22 interior boundaries. A negative value represents overlap. The tool
+checks that the sum equals the last residual completion minus the first
+QKVG start. At 400 tokens the 8-bit boundary totals were +0.65 ms on
+ASTRA and −9.53 ms on NEON. Including these terms moves the difference
+from 66.24 to 76.42 ms. The 16-bit difference moves from 86.20 to
+97.73 ms. These windows omit the first step, final block and atom work.
+
 Use `python3 dev/astra/spans.py --gaps "$work/trace"` to separate
 the 4,600 intervals within steps from the 199 intervals between
 steps. The latter include atom work. Coverage is the union of all
@@ -1311,3 +1321,28 @@ The test redirects one temporary output per worker to `/dev/full`.
 It exercises a sample's large confidence file and the best structure's
 small summary. Both must identify the failed path and return status 1
 in the worker and job result. This checks confidence JSON only.
+
+### Share seven token query tiles among five samples
+
+On the 114-SM H100, a 385–448 token input needs seven 64-row query
+tiles per sample. Each attention head has 35 sample and query tile
+combinations. Six blocks per head, with six consumer warpgroups each,
+cover them with one spare group. All 96 blocks fit in a single wave.
+
+[tok90six.cuh](../../af3/src/tok90six.cuh) adapts NEON X96
+`e6525c7f` to this layout. A producer warpgroup loads the bias and
+K/V tiles into a three-stage ring. Once it issues the final key tile,
+it waits for the next stage to become free and loads the gates there.
+The consumers keep FP32 accumulators for the product of probabilities
+and values. The packed token exponential keeps its existing path.
+Set `AF3_DISABLE_TOK6=1` before starting the process to compare with
+the two-query kernel on the same binary.
+
+The split build includes all four tail widths and both output types.
+A synthetic check compared every output byte at all 64 lengths in
+half and E4M3, using the same inputs with the switch on and off.
+At 12 measured widths the median kernel time ratios were 1.12–1.23×.
+At 400 tokens the full build saved 15.05 ms in default 8-bit and
+14.40 ms in 16-bit. The split build saved 13.45 and 15.20 ms.
+Each comparison used a warm call per worker and the order BAAB,
+where B selects six groups. All 19 files matched between workers.

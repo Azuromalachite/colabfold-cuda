@@ -74,8 +74,9 @@ def spans(trace, *, replays_per_call=9):
     return rows
 
 
-def diffusion_spans(trace, *, steps=200, chain=False):
-    """Measure warm token intervals or complete QKVG to residual chains."""
+def diffusion_spans(trace, *, steps=200, chain=False, windows=False):
+    """Measure warm token intervals, individual chains or whole step windows."""
+    chain = chain or windows
     streams = defaultdict(list)
     for line in trace:
         start, end, stream, _, _, _, kernel = line.split()
@@ -123,7 +124,22 @@ def diffusion_spans(trace, *, steps=200, chain=False):
             elapsed.append(end - previous)
             raw.append(end - start)
             previous = end
-        rows.append([sum(elapsed), *elapsed, *raw])
+        if windows:
+            start = block[0][0]
+            if i % 24 == 0:
+                first, spans_ns, boundaries_ns = start, 0, 0
+            else:
+                # The next QKVG can start before the preceding residual
+                # finishes. A positive gap contributes idle time instead.
+                boundaries_ns += start - last
+            last = block[-1][1]
+            spans_ns += sum(elapsed)
+            if i % 24 == 22:
+                if last - first != spans_ns + boundaries_ns:
+                    raise ValueError(f"inconsistent step window at attention {i}")
+                rows.append([last - first, spans_ns, boundaries_ns])
+        else:
+            rows.append([sum(elapsed), *elapsed, *raw])
     return rows
 
 
@@ -202,6 +218,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--opm", action="store_true", help="measure 44 dual-normalized 16-bit OPM blocks")
     mode.add_argument("--gaps", action="store_true", help="split diffusion kernel gaps by step boundary")
+    mode.add_argument("--windows", action="store_true", help="include signed scheduling gaps between chains")
     mode.add_argument("--chain", action="store_true", help="measure QKVG start to second residual completion")
     mode.add_argument("--diffusion", action="store_true", help="measure 24-block token transformer steps")
     mode.add_argument("--replays-per-call", type=int, choices=(9, 10), default=9,
@@ -211,6 +228,8 @@ def main():
         print("trace path blocks outputs elapsed_ms mean_us")
     elif args.gaps:
         print("trace window intervals elapsed_ms covered_ms gap_ms gaps median_gap_ns")
+    elif args.windows:
+        print("trace windows boundaries elapsed_ms spans_ms signed_boundaries_ms")
     elif args.diffusion or args.chain:
         stages = "out norm1 up down norm2 qkvg tok".split()
         if args.chain:
@@ -235,6 +254,10 @@ def main():
                         print(path, window, len(intervals), f"{elapsed/1e6:.3f}",
                               f"{(elapsed-gap)/1e6:.3f}", f"{gap/1e6:.3f}",
                               len(gaps), median(gaps) if gaps else 0)
+                    continue
+                if args.windows:
+                    rows = diffusion_spans(trace, windows=True)
+                    print(path, len(rows), 22 * len(rows), *(f"{sum(col)/1e6:.4f}" for col in zip(*rows)))
                     continue
                 if args.diffusion or args.chain:
                     rows = diffusion_spans(trace, chain=args.chain)

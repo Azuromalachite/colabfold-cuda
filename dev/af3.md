@@ -19120,3 +19120,39 @@ default and 16-bit modes include run-to-run variation. None of those
 paths requests the fast accumulator. Switching between default and
 approximate requests at 1,000 tokens reproduced each mode's files in
 both precisions. The AF3, EF2 and AF2 gates passed, including served runs.
+
+### Six consumer warpgroups across five samples at 385–448 tokens
+
+At seven 64-query tiles, each head has 35 sample and query combinations.
+Six blocks of six consumer warpgroups cover these with one spare slot.
+The 96 blocks for 16 heads fit in a single wave on the 114-SM H100.
+This adapts NEON X96 (e6525c7f) and prefetches gates into a released
+K/V stage. The linear probability path used by `--approx` is unchanged.
+
+At 400 tokens the full build saved 15.05 ms in default 8-bit and 14.40 ms
+in default 16-bit in a BAAB comparison. The incremental build saved
+13.45 and 15.20 ms. All 19 files matched in each pair. A synthetic
+check matched every output byte at all 64 widths in both precisions.
+The kernel ran 1.12–1.23× faster at the 12 timed widths.
+
+Only 400 tokens uses this schedule in the seven-size sweep below.
+A 1% improvement there contributes about 0.14% to the geometric mean.
+Variation at unaffected sizes can exceed that contribution. Set
+`AF3_DISABLE_TOK6=1` before starting the process to reproduce the control.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 output hashes matched the previous sweep.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 573.80 | 653.10 | 565.00 | 649.60 |
+| 400 | 2683.30 | 1474.20 | 1704.60 | 1474.90 | 1713.00 |
+| 600 | 5493.60 | 2967.65 | 3388.80 | 2799.65 | 3253.60 |
+| 800 | 9790.20 | 5121.05 | 5978.95 | 4767.15 | 5662.75 |
+| 1000 | 15623.00 | 7999.65 | 9289.60 | 7294.95 | 8698.55 |
+| 1200 | 23465.00 | 11950.35 | 13824.60 | 10718.15 | 12812.90 |
+| 1400 | 33648.50 | 16876.60 | 19945.85 | 14907.65 | 18390.30 |
+| Geomean | 1.0000× | 1.8732× | 1.6181× | 2.0033× | 1.6935× |
+| Change vs 27306602 | | -0.16% | -0.11% | -0.34% | +0.03% |

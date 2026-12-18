@@ -30,7 +30,7 @@ def declarations(source, count):
     return text
 
 
-NESTED = {'flash90': {'flashpair90': 1, 'flashquad90': 1, 'flashpv90': 2}, 'tok90': {'tokshort90': 1}}
+NESTED = {'flash90': {'flashpair90': 1, 'flashquad90': 1, 'flashpv90': 2}, 'tok90': {'tokshort90': 1, 'tok90six': 1}}
 OVERLAYS = set(HOT).union(*NESTED.values())
 
 
@@ -179,6 +179,13 @@ def device_sources(files):
     grid = section(files['flash90'], 'namespace fl90 {', 'constexpr int mixedCapacity')
     token = grid[:grid.index('template <int R, int NST, class OT')] + '\n}\n'
     token += '#define LF_AF3_RING\n#define LF_AF3_DIFF_PDL\n' + section(files['diffpdl'], 'namespace diffpdl {', '\n}') + '\n}\n}\n'
+    # The six-group token kernel uses the same shared-memory QK
+    # instructions as the pair kernels, including partial key tiles.
+    for header, functions in [('flashpair90', ('mmaS_SS', 'mmaSHalf_SS')),
+                              ('flashpv90', ('mmaSTail_SS', 'mmaS48_SS'))]:
+        for function in functions:
+            token += '#if LF_FL90\nnamespace fl90 {\n'
+            token += section(files[header], 'FL90_DEVI void ' + function + '(', '\n}') + '\n}\n}\n#endif\n'
     tok = files['tok90']
     token += tok[tok.index('namespace tk90 {'):tok.index('\n}', tok.index('__global__ void')) + 2]
     # Nested kernels use the same Params and device helpers as their parent.
@@ -188,6 +195,8 @@ def device_sources(files):
         grid += text[:text.rindex('template <', 0, text.index('inline void launch'))]
     short = files['tokshort90']
     token += '\n' + short[:short.index('inline void runR4OneWave(')]
+    six = files['tok90six']
+    token += '\n' + six[:six.index('inline void runSix(')]
     glu = section(files['glu90'], 'namespace glu90 {', 'inline bool use(')
     glu += section(files['glu90'], 'constexpr int F8_KC', 'inline bool use8(')
     ring = files['goutring90']
@@ -259,7 +268,7 @@ def units(work, files, core, dispatch):
     # fail at link time. Never use empty kernels or a hand-picked shape list.
     symbols = output(['nm', '-C', '-u', core, dispatch], work)
     specs = {'flash90': ('fl90::(?:flash90K|streamRows16_4x2K|streamRows16_4x4K|streamRows8_4x4K|queryQuadK)', 14),
-             'tok90': ('tk90::(?:tok90K|tok90R4OneWaveK)', 6),
+             'tok90': ('tk90::(?:tok90K|tok90R4OneWaveK|tok90_6wgK)', 6),
              'goutring90': ('gout90::ring::goutTrans90K', 1),
              'glu90': ('glu90::(?:lnPairE4K|glu90Fp8K)', 1)}
     for family, body in device_sources(files).items():
