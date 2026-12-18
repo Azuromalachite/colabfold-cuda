@@ -1,6 +1,8 @@
 """Audit a proposed two-instruction packed exponential. Run with Python and NumPy.
 
-For each half peak h, the lazy threshold t is half(h + offset).
+The opt-in triangle path uses shifted_range(integer=True) with a ceil peak, offset 7,
+bias 1536 and a four-bit shift. Other routines reproduce prior experiments.
+For each half peak h in the earlier scheme, the threshold t is half(h + offset).
 Compute b = half((bias + 32*offset - 32*t) / 2**24) once per update.
 Each score x maps to half(max(0, x / 2**19 + b)) followed by a five-bit
 left shift on the packed pair. Binary64 is exact before each rounding.
@@ -51,7 +53,7 @@ def check(peaks, offset, bias, tails):
           f"at peak={worst[1]:g}, tail={worst[2]:g}, max weight={cap.max():g}")
 
 
-def shifted_range(peaks, length=1400, first=64):
+def shifted_range(peaks, length=1400, first=64, *, integer=False):
     """Enumerate finite half anchors for one unchanged shifted threshold.
 
     The first tile can repeat its maximum. Later tiles can repeat the
@@ -62,22 +64,26 @@ def shifted_range(peaks, length=1400, first=64):
     """
     if not 0 < first <= length:
         raise ValueError("Invalid first tile")
-    threshold = half(peaks + 7.)
-    bias = half((772 - 32 * threshold) * 2.**-24)
-    direct = np.abs(threshold) <= 1024
-    centered = np.full_like(peaks, 772 * 2.**-24)
+    shift, base, limit = (4, 1536, 2024) if integer else (5, 772, 1024)
+    threshold = half((np.ceil(peaks) if integer else peaks) + 7.)
+    units = base - (1024 >> shift) * threshold
+    bias = half(units * 2.**-24)
+    direct = np.abs(threshold) <= limit
+    centered = np.full_like(peaks, base * 2.**-24)
+    if integer and not np.all(bias[direct] * 2.**24 == units[direct]):
+        raise ValueError("Rounded integer bias")
 
     def maximum(score):
-        bits, weight = encode(np.where(direct, score, 0.), np.where(direct, bias, centered))
-        alt_bits, alt = encode(half(score - threshold), centered)
+        bits, weight = encode(np.where(direct, score, 0.), np.where(direct, bias, centered), shift)
+        alt_bits, alt = encode(half(score - threshold), centered, shift)
         invalid = (bits >= 0x7c00) | (weight <= 0)
         if np.any(direct & invalid) or np.any((alt_bits >= 0x7c00) | (alt <= 0)):
-            raise ValueError("Invalid guarded SHL5 weight")
+            raise ValueError(f"Invalid guarded SHL{shift} weight")
         return np.where(direct, np.maximum(weight, alt), alt)
 
     total = (first * maximum(peaks) + (length - first) * maximum(threshold)) / 16
     i = total.argmax()
-    print(f"guarded SHL5 anchors={len(peaks)} length={length} first={first} "
+    print(f"guarded SHL{shift} anchors={len(peaks)} length={length} first={first} "
           f"peak={peaks[i]:g} threshold={threshold[i]:g} ideal_sum={total[i]:g}")
     return float(total[i])
 
@@ -106,6 +112,9 @@ def raw_range(peaks, offset, *, clamp=False):
 if __name__ == "__main__":
     values = np.arange(65536, dtype=np.uint16).view(np.float16).astype(np.float64)
     finite = values[np.isfinite(values)]
+    for first in (1, 32, 64):
+        if shifted_range(finite, first=first, integer=True) != 44800:
+            raise ValueError("Unexpected integer denominator")
     # WARP's 64-key witness and the unsafe 32-key counterexample.
     if shifted_range(finite) != 64152 or shifted_range(finite, first=32) != 65676:
         raise ValueError("Unexpected fixed-threshold denominator")

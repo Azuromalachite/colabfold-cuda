@@ -31,10 +31,10 @@ __global__ void test(unsigned* res) {
   // Replace nonfinite companions so every tested pair is legal.
   auto finiteBits = [](unsigned h) { return (h & 0x7c00u) == 0x7c00u ? 0u : h; };
   const __half2 peaks = asH2(finiteBits(i) | (finiteBits(j) << 16));
-  const __half2 threshold = __hadd2(peaks, __float2half2_rn(7.f));
+  const __half2 threshold = __hadd2(h2ceil(peaks), __float2half2_rn(7.f));
   // Check each lane directly wherever legal. Also force both lanes to
   // recenter as they would if another row triggered the warp guard.
-  const unsigned recenter = __hgt2_mask(__habs2(threshold), __float2half2_rn(1024.f));
+  const unsigned recenter = __hgt2_mask(__habs2(threshold), __float2half2_rn(2024.f));
   const __half2 centered = __hsub2(peaks, threshold);
   const __half2 zero = __float2half2_rn(0.f);
   const uint32_t t = asU32(threshold) & ~recenter;
@@ -44,29 +44,43 @@ __global__ void test(unsigned* res) {
   res[8*i+6] = foldedPV(asU32(centered), foldedBias(zero));
   res[8*i+7] = foldedPV(0, foldedBias(zero));
 }
-// Each warp tests one threshold in both lanes. The first thread then
-// forces recentering for every thread, including the measured thread.
-__global__ void origins(float* dst) {
+// Test every pair of integer gaps through 2048. Neighboring lanes must
+// stay independent when only one multiplier underflows.
+__global__ void scales(unsigned* bad) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= 2049 * 2049) return;
+  const unsigned a = i / 2049, b = i % 2049;
+  auto bits = [](unsigned gap) {
+    if (gap > 24) return 0u;
+    if (gap > 14) return 1u << (24 - gap);
+    return (15 - gap) << 10;
+  };
+  const __half2 d = __floats2half2_rn(-float(a), -float(b));
+  if (asU32(scalePV(d)) != (bits(a) | (bits(b) << 16))) atomicAdd(bad, 1u);
+}
+// Check the warp-wide choice when a sibling needs recentering.
+__global__ void guard(unsigned* bad) {
   unsigned i = blockIdx.x;
   if ((i & 0x7c00u) == 0x7c00u) return;
-  __half2 t = asH2(i | (i << 16));
-  float2 direct = originPV(t);
+  __half2 t = h2ceil(asH2(i | (i << 16)));
+  bool direct = !recenterPV(t);
+  bool expected = fabsf(__low2float(t)) <= 2024.f;
+  if (direct != expected) atomicAdd(bad, 1u);
   if (!threadIdx.x) t = __float2half2_rn(-2048.f);
-  float2 recentered = originPV(t);
-  if (threadIdx.x == 1) {
-    dst[4*i] = direct.x;
-    dst[4*i+1] = direct.y;
-    dst[4*i+2] = recentered.x;
-    dst[4*i+3] = recentered.y;
-  }
+  if (!recenterPV(t)) atomicAdd(bad, 1u);
 }
 int main() {
   unsigned* res;
-  if (cudaMallocManaged(&res, 65536 * 12 * sizeof(unsigned))) return 1;
+  if (cudaMallocManaged(&res, (65536 * 8 + 1) * sizeof(unsigned))) return 1;
   test<<<256, 256>>>(res);
-  origins<<<65536, 32>>>(reinterpret_cast<float*>(res + 65536 * 8));
+  unsigned* bad = res + 65536 * 8;
+  if (cudaMemset(bad, 0, sizeof(unsigned))) return 2;
+  scales<<<(2049 * 2049 + 255) / 256, 256>>>(bad);
+  guard<<<65536, 32>>>(bad);
   if (cudaDeviceSynchronize()) return 2;
-  return fwrite(res, sizeof(unsigned), 65536 * 12, stdout) == 65536 * 12 ? 0 : 3;
+  if (*bad) return 4;
+  fprintf(stderr, "checked all 2049 x 2049 scale pairs and warp recentering\n");
+  return fwrite(res, sizeof(unsigned), 65536 * 8, stdout) == 65536 * 8 ? 0 : 3;
 }
 CU
 nvcc -arch=sm_90a -O1 -std=c++17 --use_fast_math "$d/check.cu" -o "$d/check"
@@ -82,9 +96,8 @@ import sys
 from pathlib import Path
 
 data = Path(sys.argv[1]).read_bytes()
-values = list(struct.iter_unpack('<16e', data[:65536*32]))
-origins = list(struct.iter_unpack('<4f', data[65536*32:]))
-if len(values) != 65536 or len(origins) != 65536:
+values = list(struct.iter_unpack('<16e', data))
+if len(values) != 65536:
     raise SystemExit('Incomplete GPU results')
 inputs = [struct.unpack('<e', i.to_bytes(2, 'little'))[0] for i in range(65536)]
 # Native MUFU may round differently from exp2 followed by a half conversion.
@@ -125,50 +138,33 @@ def half(x):
 
 
 def folded(score, threshold):
-    bias = half((772 - 32 * threshold) * 2.**-24)
-    code = round(max(0, 32 * score + bias * 2.**24))
-    if not 0 < code < 992:
+    bias = half((1536 - 64 * threshold) * 2.**-24)
+    code = round(max(0, 64 * score + bias * 2.**24))
+    if not 0 < code <= 1536:
         raise SystemExit(f'Invalid folded code {code} at {score}, threshold {threshold}')
-    return inputs[code << 5]
+    return inputs[code << 4]
 
 
 count = 0
 for i, peak in enumerate(inputs):
     if not math.isfinite(peak):
         continue
-    threshold = half(peak + 7)
+    threshold = half(math.ceil(peak) + 7)
     centered = (folded(half(peak - threshold), 0), folded(0, 0))
-    direct = centered if abs(threshold) > 1024 else (folded(peak, threshold), folded(threshold, threshold))
+    direct = centered if abs(threshold) > 2024 else (folded(peak, threshold), folded(threshold, threshold))
     expected = direct + centered
     if values[i][8::2] != expected or values[65535-i][9::2] != expected:
         raise SystemExit(f'Folded peak or threshold mismatch at {peak}')
     count += 1
 print(f'folded triangle matched {count} finite peaks and thresholds in both lanes')
 
-for i, t in enumerate(inputs):
-    if not math.isfinite(t):
-        continue
-    b = half((772 - 32*t) * 2.**-24)
-    direct = t if abs(t) > 1024 else 24.125 - 524288*b
-    if origins[i] != (direct, direct, t, t):
-        raise SystemExit(f'Wrong packed origin at {t}: {origins[i]}')
-
-# A sibling can trigger or clear the warp guard with this row unchanged.
-# Both scale factors exceed one. Clamping either exponent to zero loses mass.
-for t, entering, expected in ((-1017., True, 0.125), (-1016.5, False, 0.375)):
-    plain, _, centered, _ = origins[inputs.index(t)]
-    change = plain - centered if entering else centered - plain
-    if change != expected:
-        raise SystemExit(f'Wrong cross-mode scale exponent {change} at {t}')
-
-# WARP's finite 600-key example. The first two groups use the first
-# threshold. The third refreshes it. Isolate the scale from MMA rounding.
-old, new = -1016.5, -1009.
-delta = origins[inputs.index(old)][0] - origins[inputs.index(new)][0]
-first = 128*folded(-1023.5, old) + 256*folded(-1016.5, old)
-last = 216*folded(-1016., new)
-share = last / (first * 2.**delta + last)
-if delta != -8 or abs(share - 0.528440367) > 1e-8:
-    raise SystemExit(f'Unexpected scale exponent {delta} or final share {share}')
-print(f'checked {count} finite origins and forced recentering, final ideal share {share:.6%}')
+# WARP's finite 600-key example. The last score equals the new
+# threshold, so the lazy update keeps all groups on one scale.
+t = math.ceil(-1023.5) + 7
+first = 128*folded(-1023.5, t) + 256*folded(-1016.5, t)
+last = 216*folded(-1016., t)
+share = last / (first + last)
+if not math.isclose(share, 216/(128*1.5/256 + 256*0.75 + 216)):
+    raise SystemExit(f'Unexpected final share {share}')
+print(f'600-key example, final ideal share {share:.6%}')
 PY

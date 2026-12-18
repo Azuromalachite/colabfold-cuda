@@ -1010,42 +1010,41 @@ this schedule disabled, all 19 files matched on every call in all
 four modes. Diffusion improved in each of 12 paired blocks.
 
 On eligible AF3 grids from 577 to 1,400 tokens, `--approx` enables
-the folded triangle exponential. The kernel adds 7 to the tile
-peak in half precision and stores the larger of that threshold
-and the previous threshold. For threshold `t`, form the half bias
-`(772 - 32*t) / 2^24` once. The packed FMA then adds the score
-times `32 / 2^24` and clamps at zero. Shift the resulting bits left
-by five. At a fresh peak the nominal code is 548. When any lane's
-threshold magnitude exceeds 1,024, subtract the threshold in half
-precision first and evaluate with a zero threshold.
+the folded triangle exponential. This adapts Fable's integer peak
+idea and WARP's four-bit shift (d91df7fc) to values scaled by 1/16.
+On a refresh, round the tile maximum up to an integer, add 7 in
+half precision, and keep the larger of that and the old threshold.
 
-Keep the shifted threshold for deciding when to refresh. Rescale
-the accumulated output and denominator by `exp2(oldOrigin - newOrigin)`.
-On a recentered warp the origin is the shifted threshold. Otherwise
-recover it as `24.125 - 524288*b` in float using the rounded half bias
-`b`. Check the warp decision separately for each origin. A different
-row can change the decision even when this row keeps its threshold.
+For threshold `t`, form the half bias `(1536 - 64*t) / 2^24`.
+The packed FMA adds the score times `64 / 2^24` and clamps at
+zero. Shift both lanes left by four bits in one instruction. A
+score at the threshold gives code 1536 and weight 512. The bias
+is exact for integral thresholds up to 2,024 in magnitude. Beyond
+that range the warp subtracts the threshold explicitly in half
+precision and evaluates with a zero threshold. Both paths use
+the same origin even when a sibling changes the warp decision.
+
+Rescale the accumulated output and denominator by `2^(old - new)`.
+For an integer gap `g = new - old`, encode `max(0, 32*(25 - g))`
+in half subnormal units, shift left by five and multiply by
+`2^-10` without flushing subnormals. This gives the correctly
+rounded half multiplier including gaps 15 through 24. A gap of
+25 or more still loses the previous mass to half underflow.
 
 WARP supplied a 600-key example with scores −1023.5, −1016.5 and
-−1016 repeated 128, 256 and 216 times respectively. The shifted
-threshold changes by 7.5 while the rounded biases imply a change
-of 8. The last group receives 54.31% of the exact softmax mass.
-Using the threshold difference gives 44.21% and using the bias
-difference gives 52.84% before accumulator rounding. This synthetic
-test isolates the change of scale. A separate limitation remains
-when a rescaling multiplier rounds to zero in half precision.
+−1016 repeated 128, 256 and 216 times respectively. All three groups
+now use the first threshold of −1016. The last group receives 52.84%
+of the approximate mass before accumulator rounding, compared with
+54.31% for exact base-two softmax.
 
-Run `bash dev/probes/exp2_range.sh` to check the GPU peak and
-threshold encodings against a CPU calculation for all 63,488
-finite half bit patterns in each lane. The test also checks the effective
-origins in both modes and the 600-key example. `python3 dev/probes/folded_exp.py` checks the
-fixed-threshold denominator with NumPy. WARP's example with 64
-scores of −1007.5 followed by 1,336 scores of −1000.5 gives an
-ideal sum of 64,152. Starting with just 32 such scores and filling
-the other 1,368 at the threshold would give 65,676, beyond half
-range. These checks exclude MMA rounding and the value-weighted
-numerator. A nonfinite result stops the run and reports how to retry
-with `AF3_DISABLE_SCALED_QUAD=1`.
+Run `bash dev/probes/exp2_range.sh` for all 63,488 finite half peaks
+in both lanes, warp recentering, every pair of integer gaps through
+2,048 and the 600-key example. Run `python3 dev/probes/folded_exp.py`
+with NumPy to check the fixed-threshold denominator. The largest
+ideal sum over 1,400 keys is 44,800, including when a short first
+tile sets the threshold. This check excludes MMA rounding and the
+value-weighted numerator. A nonfinite result stops the run and
+reports how to retry with `AF3_DISABLE_SCALED_QUAD=1`.
 
 For half QKVG with 22 query tiles, the scaled path processes
 360 rows per launch. The maps advance by the row offset, and each

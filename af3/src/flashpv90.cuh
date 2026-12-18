@@ -99,8 +99,7 @@ struct PVAcc4x4 {
   FL90_DEVI uint32_t sideSum(const uint32_t* r, int side) const {
     return asU32(__hadd2(__hadd2(__hadd2(asH2(r[0]), asH2(r[1])), __hadd2(asH2(r[2]), asH2(r[3]))), asH2(l[side])));
   }
-  FL90_DEVI void scale(float c0, float c1) {
-    const __half2 c0h = __float2half2_rn(c0), c1h = __float2half2_rn(c1);
+  FL90_DEVI void scalePair(__half2 c0h, __half2 c1h) {
 #pragma unroll
     for (int et = 0; et < 4; ++et) {
       o[2 * et]     = asU32(__hmul2(asH2(o[2 * et]), c0h));
@@ -140,27 +139,30 @@ FL90_DEVI uint32_t expPVLinear(uint32_t x) {
   return expPVLift<4>(x);
 }
 
-// For --approx, form max(0, 32*(score - shifted_peak) + 772) in
-// half subnormal units. The peak includes 7, giving a nominal 548 at the
-// maximum on a fresh tile. A code below 992 gives a finite half after the shift.
+// For --approx, encode max(0, 64*(score - shifted_peak) + 1536) in
+// half subnormal units. Rounding the peak up before adding 7 normally
+// places the fresh maximum at code 1024..1088. Code 1536 maps to 512.
 FL90_DEVI uint32_t foldedPV(uint32_t x, __half2 b) {
   uint32_t z;
-  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(z) : "r"(x), "r"(0x00200020u), "r"(asU32(b)));
-  return z << 5;
+  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(z) : "r"(x), "r"(0x00400040u), "r"(asU32(b)));
+  return z << 4;
 }
 FL90_DEVI __half2 foldedBias(__half2 peak) {
-  return __hfma2(peak, asH2(0x80208020u), asH2(0x03040304u));
+  return __hfma2(peak, asH2(0x80408040u), asH2(0x06000600u));
 }
 
-// A recentered warp subtracts the threshold explicitly. Otherwise the
-// rounded bias fixes the actual origin of the packed exponential.
+// For integral |peak| <= 2024 the bias in subnormal units is a multiple
+// of 64 with magnitude at most 131072, exactly representable in half.
 FL90_DEVI bool recenterPV(__half2 peak) {
-  return __any_sync(~0u, __hgt2_mask(__habs2(peak), __float2half2_rn(1024.f)));
+  return __any_sync(~0u, __hgt2_mask(__habs2(peak), __float2half2_rn(2024.f)));
 }
-FL90_DEVI float2 originPV(__half2 peak) {
-  if (recenterPV(peak)) return __half22float2(peak);
-  const float2 b = __half22float2(foldedBias(peak));
-  return make_float2(24.125f - 524288.f * b.x, 24.125f - 524288.f * b.y);
+
+// For integer d <= 0 the shifted bit pattern encodes 2^(10+d).
+// Preserve the ten subnormal results with a non-flushing final multiply.
+FL90_DEVI __half2 scalePV(__half2 d) {
+  uint32_t z;
+  asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(z) : "r"(asU32(d)), "r"(0x00200020u), "r"(0x03200320u));
+  return __hmul2(asH2(z << 5), asH2(0x14001400u));
 }
 
 template <int N, bool IS_FIRST, bool LINEAR>
@@ -174,12 +176,17 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
     both = __hmax2(both, __shfl_xor_sync(~0u, both, 1));
     both = __hmax2(both, __shfl_xor_sync(~0u, both, 2));
     // Compare the next tile directly against the shifted peak.
+    if constexpr (LINEAR) both = h2ceil(both);
     both = __hadd2(both, __float2half2_rn(LINEAR ? 7.0f : 4.0f));
     if constexpr (!IS_FIRST) both = __hmax2(both, peaks);
     if constexpr (!IS_FIRST) {
-      const float2 nf = LINEAR ? originPV(both) : __half22float2(both);
-      const float2 of = LINEAR ? originPV(peaks) : __half22float2(peaks);
-      acc.scale(exp2f(of.x - nf.x), exp2f(of.y - nf.y));
+      if constexpr (LINEAR) {
+        const __half2 f = scalePV(__hsub2(peaks, both));
+        acc.scalePair(__low2half2(f), __high2half2(f));
+      } else {
+        const float2 nf = __half22float2(both), of = __half22float2(peaks);
+        acc.scalePair(__float2half2_rn(exp2f(of.x - nf.x)), __float2half2_rn(exp2f(of.y - nf.y)));
+      }
     }
     peaks = both;
   }
