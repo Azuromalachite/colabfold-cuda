@@ -1414,3 +1414,32 @@ two groups to reuse half of the registers early, adding another 16
 score registers, and starting the first maximum reduction during the
 second QK all remained slower. This tests the scheduling tradeoff with
 two 64-key instructions. A native 128-key instruction was not tested.
+
+### Keep the diffusion residual in BF16 between updates
+
+WARP suggested storing the evolving residual in BF16. The 24 token
+blocks update this tensor twice each. The first update reads the FP32
+input and the last writes the FP32 output directly. This leaves 47
+writes and 47 reads that can use two bytes per value instead of four.
+No conversion kernel is necessary. A separate BF16 buffer also avoids
+overlapping a read of one FP32 row with a write to another row.
+
+The gate, residual addition and current normalization still use the
+FP32 value. Only a later update reads the rounded value. The next
+update must use the same storage convention as its predecessor, so
+the transformer makes one decision before entering the loop. The
+first normalization has no update and stays on the original path.
+
+This is an approximation. It requires a five-sample AF3 protein input,
+384–1,400 tokens, 768 channels, a supported unsharded layout on a
+114-SM Hopper GPU and `--approx`. Both 8-bit and 16-bit paths qualify.
+Set `AF3_DISABLE_BF16_RESIDUAL=1` to compare against FP32 storage in
+the same binary. Use alternating warmed runs with both servers
+resident. Compare diffusion time as well as total time.
+
+At 800 tokens the logical traffic reduction is
+`2 × 47 × 2 × 5 × 800 × 768 × 200 = 115,507,200,000` bytes.
+At measured 1,949 GB/s reads and 1,986 GB/s writes, moving those
+bytes through HBM would take 58.7 ms. The paired 8-bit run saved
+37.95 ms in diffusion. Cache reuse and overlap mean the HBM estimate
+is a reference for the traffic, not a measured kernel speed limit.

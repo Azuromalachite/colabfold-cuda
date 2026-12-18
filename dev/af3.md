@@ -19262,3 +19262,68 @@ The separate 601-token ATP audit matched all 123 PDB and JSON files
 over eight seeds, five samples each. Mean ligand bond RMS error was
 0.04733 Å in both builds. Mixed inputs bypass packed attention, so
 this checks the fallback. The protein sweep covers the new path.
+
+### BF16 storage between diffusion updates in AF3 `--approx`
+
+WARP suggested testing BF16 for the token residual. The AF3
+five-sample path now rounds the residual only when carrying it into
+the next update. It keeps the first read, final write and immediate
+normalization in FP32. See [the implementation and traffic estimate](astra/TECHNIQUES.md#keep-the-diffusion-residual-in-bf16-between-updates).
+At 800 tokens this removes 115.51 GB of logical loads and stores
+across 200 steps, equivalent to 58.7 ms at the measured HBM rates.
+
+The following pairs alternate two warmed servers running the same
+binary with `--approx`. The control sets `AF3_DISABLE_BF16_RESIDUAL=1`.
+Each column is a two-call mean. Positive savings favor BF16.
+
+| Tokens | Bits | Order | Control ms | BF16 ms | Diffusion saved ms | Total saved ms |
+|---:|---:|:---:|---:|---:|---:|---:|
+| 400 | 8 | ABBA | 1436.05 | 1429.80 | 8.15 | 6.25 |
+| 600 | 16 | BAAB | 3188.55 | 3177.10 | 17.60 | 11.45 |
+| 800 | 8 | ABBA | 4708.45 | 4674.60 | 37.95 | 33.85 |
+| 1000 | 16 | BAAB | 8775.70 | 8629.40 | 73.35 | 146.30 |
+| 1400 | 8 | BAAB | 14830.15 | 14740.60 | 87.15 | 89.55 |
+
+At 1,000 the control included a confidence spike that contributed
+47.65 ms to the mean difference. The diffusion delta gives a better
+estimate of this change. Separate default controls against 39a4651c
+at 200, 400, 600 (8-bit) and 800 (16-bit) matched all 76 hashes.
+Total speed changes were +0.10%, 0.00%, −0.08% and −0.23%.
+
+* Against main, `dev/seedspread.py` passed both precision modes at
+  261 and 600 tokens using 12 seeds, five samples and anchor 42.
+  Mean pLDDT changes at 261 were −0.04 and +0.02. At 600 they were
+  −0.40 and +0.16. The 600-token case exercises BF16 storage.
+* Comparing only the storage choice at 400, 800 and 1,400 tokens
+  in 8-bit and 600 tokens in 16-bit, seeds 1–3, the mean change in
+  five-sample chain pLDDT was +0.003, range −0.084 to +0.109.
+* AF3, AF2 and EF2 gates passed. The eight-seed ATP fallback audit
+  matched all 123 PDB and JSON files. This is a fallback check
+  because the compact path excludes ligand inputs.
+* The 800-token 8-bit seed-spread test also passed with a −0.54
+  mean pLDDT change against main. This compares the whole mode
+  against main. The storage-only comparisons above isolate BF16.
+
+The sweep below preceded a compile guard for gradient builds and
+a help-text update. The rebuilt AF3 executable passed the regression
+gate again. All CUDA ELF sections except one string table matched.
+At 800 tokens all 76 output files matched across the four modes.
+The measured default 8-bit decrease was concentrated at 200–600
+tokens. The paired controls at those lengths were within 0.1%.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 266 default hashes and all 38 approximate hashes at 200 tokens matched the previous sweep. Outputs changed in both approximate modes at 400–1,400 tokens.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 575.20 | 655.80 | 555.10 | 650.50 |
+| 400 | 2683.30 | 1473.50 | 1708.20 | 1441.00 | 1703.00 |
+| 600 | 5493.60 | 2941.95 | 3372.75 | 2732.85 | 3239.75 |
+| 800 | 9790.20 | 5121.75 | 5990.30 | 4705.25 | 5629.65 |
+| 1000 | 15623.00 | 8035.20 | 9305.25 | 7201.15 | 8624.25 |
+| 1200 | 23465.00 | 11978.70 | 13904.15 | 10596.30 | 12730.00 |
+| 1400 | 33648.50 | 16862.35 | 19950.40 | 14756.25 | 18287.95 |
+| Geomean | 1.0000× | 1.8734× | 1.6156× | 2.0358× | 1.7020× |
+| Change vs 39a4651c | | -0.87% | -0.07% | +1.25% | +0.46% |

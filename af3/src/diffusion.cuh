@@ -764,9 +764,9 @@ struct VGOutput {
 // sigmoids once per channel while waiting for y. Else use one CTA per sample.
 // Each warp covers 256 channels. Each load spans 128 consecutive channels so the FP32
 // residual uses full sectors on both reads and writes.
-template <bool RAW, bool Dual, bool E8 = false, bool Early = false, class Output = float, bool Together = false>
+template <bool RAW, bool Dual, bool E8 = false, bool Early = false, class Output = float, bool Together = false, class State = float*>
 __global__ void __launch_bounds__(Together ? 480 : 96)
-gatedAddAdaLnSamplesK(const unsigned* rowOffset, float* __restrict__ act, const half* y, const half* gate, int ldg,
+gatedAddAdaLnSamplesK(const unsigned* rowOffset, State act, const half* y, const half* gate, int ldg,
                       const half* scale, const half* shift, int lds, half* out, int period,
                       const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2, Output e8) {
   if (rowOffset) {
@@ -790,7 +790,9 @@ gatedAddAdaLnSamplesK(const unsigned* rowOffset, float* __restrict__ act, const 
   uint2 update[B][2], cond[B][3][2];
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    v[h] = *reinterpret_cast<const float4*>(act + base + h * 128);
+    if constexpr (std::is_pointer_v<State>)
+      v[h] = *reinterpret_cast<const float4*>(act + base + h * 128);
+    else v[h] = act.load(base + h * 128);
 #pragma unroll
     for (int b = 0; b < B; ++b) {
       if constexpr (!Early) update[b][h] = *reinterpret_cast<const uint2*>((b ? y2 : y) + base + h * 128);
@@ -841,7 +843,9 @@ gatedAddAdaLnSamplesK(const unsigned* rowOffset, float* __restrict__ act, const 
         reinterpret_cast<float*>(&v[h])[j] += __half2float(reinterpret_cast<const half*>(&update[b][h])[j]) * g;
       }
     }
-    *reinterpret_cast<float4*>(act + base + h * 128) = v[h];
+    if constexpr (std::is_pointer_v<State>)
+      *reinterpret_cast<float4*>(act + base + h * 128) = v[h];
+    else act.store(base + h * 128, v[h]);
   }
   // Reconstruct the original groups of eight before combining halves (old XOR 16).
   // Adjacent lanes now hold identical partials, so the remaining XORs stop at 2.
@@ -1031,9 +1035,33 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
   } else { fprintf(stderr, "gatedAddAdaLn: no f16-input kernel for %d channels\n", C); lfExit(1); }
 }
 // x += y * sigmoid(gate) with the gate read at a row stride, row r % period
-template <class TI>
+// WARP C120 experiment. The first update reads the original FP32
+// activation. Later updates use a separate compact array, avoiding
+// aliasing between the input of one CTA and the output of another.
+struct TokenResidual {
+  const float* initial;
+  __nv_bfloat16* data;
+  __device__ __forceinline__ float4 load(size_t i) const {
+    if (initial) return *reinterpret_cast<const float4*>(initial + i);
+    const uint2 u = *reinterpret_cast<const uint2*>(data + i);
+    float4 v;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      reinterpret_cast<float*>(&v)[j] = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&u)[j]);
+    return v;
+  }
+  __device__ __forceinline__ void store(size_t i, float4 v) const {
+    uint2 u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      reinterpret_cast<__nv_bfloat16*>(&u)[j] = __float2bfloat16_rn(reinterpret_cast<const float*>(&v)[j]);
+    *reinterpret_cast<uint2*>(data + i) = u;
+  }
+};
+
+template <class TI, bool Compact = false>
 __global__ void addGatedStridedK(const unsigned* rowOffset, float* x, const TI* y, const TI* gate, int ld, size_t rows, int C, int period,
-                                 const TI* y2 = nullptr, const TI* gate2 = nullptr) {
+                                 const TI* y2 = nullptr, const TI* gate2 = nullptr, __nv_bfloat16* residual = nullptr) {
   if (rowOffset) {
     const size_t r = *rowOffset;
     gate += r * ld; if (gate2) gate2 += r * ld;
@@ -1044,7 +1072,9 @@ __global__ void addGatedStridedK(const unsigned* rowOffset, float* x, const TI* 
     if (u >= (unsigned)rows * c4) return;
     unsigned r = u / c4, c = (u - r * c4) * 4;
     unsigned pr = r < (unsigned)period ? r : r % (unsigned)period;
-    float4 xv = *(const float4*)(x + (size_t)u * 4);
+    float4 xv;
+    if constexpr (Compact) xv = TokenResidual{nullptr, residual}.load((size_t)u * 4);
+    else xv = *(const float4*)(x + (size_t)u * 4);
     float4 yv = load4(y + (size_t)u * 4), gv = load4(gate + (size_t)pr * ld + c);
     xv.x += yv.x * sigm(gv.x); xv.y += yv.y * sigm(gv.y); xv.z += yv.z * sigm(gv.z); xv.w += yv.w * sigm(gv.w);
     if (y2) {
@@ -1866,6 +1896,27 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool twoUp = streamUp && grows > 1536 &&
       (12 * ((grows + 127) / 128) + 113) / 114 <= (16 * qkvRows + 113) / 114;
   diffpdl::Scope overlap(chain || wideChain || useHybrid || extraOverlap || (streamUp && twoWaves));
+  // Decide once per transformer. The first block's input norm and
+  // final output use FP32. Every intervening residual has one layout.
+#ifdef LF_AF3_RING
+  const bool compact = fl90::approx && tin90::af3 && std::is_same_v<T, half> &&
+      NS == 5 && C == 768 && n >= 384 && n <= 1400 && krows == 5 * n &&
+      !tok && !shardedQ && !noResidual && !ADA_RAW && !useHybrid && !anyUp &&
+      ldr % 4 == 0 && ldn % 4 == 0 && hopperKernels() && tri90::smCount() == 114 &&
+      !getenv("AF3_DISABLE_BF16_RESIDUAL");
+#else
+  constexpr bool compact = false;
+#endif
+  auto* residual = compact ? scratch<__nv_bfloat16>("dt.residual", (size_t)krows * C) : nullptr;
+  auto compactNorm = [&](const T* y, const T* gate, const T* scale, T* out, bool first, float e8) {
+    if constexpr (std::is_same_v<T, half>) {
+      auto kernel = e8 > 0.f ? gatedAddAdaLnSamplesK<false, false, true, true, float, false, TokenResidual> :
+                              gatedAddAdaLnSamplesK<false, false, false, true, float, false, TokenResidual>;
+      diffpdl::launch(diffpdl::Norm, kernel, dim3(5, n), 96, 0,
+                      dtRows, TokenResidual{first ? act : nullptr, residual}, y, gate, ldr, scale, scale + C,
+                      ldn, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, e8);
+    }
+  };
   T* wide = scratch<T>("dt.wide", prows * (anyUp ? 3 : 2) * I);
   T* gated = scratch<T>("dt.gated", prows * I);
   T* proj = scratch<T>("dt.proj", prows * C);
@@ -1911,7 +1962,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                          at(g + 2 * C, ldn), at(g + 3 * C, ldn), nr8 ? reinterpret_cast<T*>(nrTn8) : at(tn, C),
                          b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr);
         ADALN_E8B = 0.f;
-      } else
+      } else if (compact && b > 0) compactNorm(proj, zPrev, g, x, false, 0.f);
+      else
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, at(x, C), krows, C, n);
     }
@@ -2105,7 +2157,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         uint8_t* tn8 = scratch<uint8_t>("dt.tn8", prows * C);
         zeroOnce(tn8, prows * C);
         ADALN_E8 = 16.f;
-        gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
+        if (compact) compactNorm(att, z, g + 2 * C, reinterpret_cast<T*>(tn8), b == 0, 16.f);
+        else gatedAddAdaLn<T>(act, att, z, ldr, g + 2 * C, g + 3 * C, ldn, reinterpret_cast<T*>(tn8), krows, C, n, false);
         ADALN_E8 = 0.f;
         if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
           auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, chain || extraOverlap || streamUp, persistentQkv, twoUp && !persistentQkv);
@@ -2140,7 +2193,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       }
     }
     if (krows && !noResidual && !up8) {
-      gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
+      if (compact) compactNorm(att, z, g + 2 * C, tn, b == 0, 0.f);
+      else gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
     }
     Side side = bfork ? Side(sideStream().ev[2], sideStream().ev[3]) : Side();      // (joined at the end of the block)
     if (grows) {
@@ -2243,7 +2297,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const T* zLastAtt = gRaw + (size_t)(tc.nblocks - 1) * 2 * C;
     const T* zLast = zLastAtt + C;
     size_t gw = (C & 3) == 0 && (ldr & 3) == 0 && (size_t)krows * C < (1ull << 32) ? ((size_t)krows * C) >> 2 : (size_t)krows * C;
-    if (noResidual)
+    if (compact)
+      addGatedStridedK<T, true><<<blocks(gw), 256, 0, STREAM>>>(dtRows, act, proj, zLast, ldr, krows, C, n,
+                                                               nullptr, nullptr, residual);
+    else if (noResidual)
       addGatedStridedK<T><<<blocks(gw), 256, 0, STREAM>>>(dtRows, at(act, C), at(att, C), at(zLastAtt, ldr),
                                                           ldr, krows, C, n, at(proj, C), at(zLast, ldr));
     else

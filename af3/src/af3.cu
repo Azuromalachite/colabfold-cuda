@@ -1507,7 +1507,7 @@ int main(int argc, char** argv) {
     const int code = lf::standalone::main("af3", argc, argv, foldMain);
     for (int i = 1; i < argc; ++i) {
       if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-        printf("\n  --approx                 opt into approximate AF3 attention and conditioning on supported protein grids\n"
+        printf("\n  --approx                 opt into approximate AF3 attention, conditioning and residual storage on supported protein grids\n"
                "                           compatible with --no-fp8, incompatible with --exact\n");
         break;
       }
