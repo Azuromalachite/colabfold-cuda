@@ -1198,7 +1198,7 @@ struct QkvP {
   CUtensorMap tmW, tmX;
   int M;
 };
-template<bool Swi> using TokenP = std::conditional_t<Swi, CtP, QkvP>;
+template<bool StoreTma> using TokenP = std::conditional_t<StoreTma, CtP, QkvP>;
 
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 // Packed SiLU(a) * value = (a/2 + a/2 * tanh(a/2)) * value.
@@ -1247,15 +1247,16 @@ __device__ __forceinline__ void wgmma_ss_n192k16_f16h(uint32_t (&d)[48], uint64_
 // Half QKVG and half or FP8 SwiGLU at five samples on 114 SMs. Adapted from the persistent
 // producer/consumer schedule in da55884f. A 192-row tile gives
 // 224, 336 or 544 tiles at 522, 783 and 1305 tokens.
-template<bool Swi, bool E8 = false, bool Early = false>
+template<bool Swi, bool E8 = false, bool Early = false, bool Transpose = false>
 __global__ void __launch_bounds__(512, 1)
-tokenProductK(const __grid_constant__ TokenP<Swi> p, half* out, float si, float so) {
+tokenProductK(const __grid_constant__ TokenP<Swi || Transpose> p, half* out, float si, float so) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  constexpr int M = 192, N = 192, ST = E8 ? 3 : 4;
+  constexpr int M = Transpose ? 144 : 192, N = 192, ST = E8 ? 3 : 4;
+  static_assert(!Transpose || (!Swi && Early));
   static_assert(!E8 || Swi);
   constexpr int K = E8 ? 128 : 64, panels = 768 / K;
   static_assert(panels % ST == 0);
-  constexpr int A = M * 128, B = N * 128, Y = E8 ? M * N / 2 : 0;
+  constexpr int A = M * 128, B = N * 128, Y = Transpose ? M * N * 2 : E8 ? M * N / 2 : 0;
   extern __shared__ __align__(1024) uint8_t sm[];
   auto x = sm;
   auto w = x + ST * A;
@@ -1312,7 +1313,8 @@ tokenProductK(const __grid_constant__ TokenP<Swi> p, half* out, float si, float 
     return;
   }
   asm volatile("setmaxnreg.inc.sync.aligned.u32 160;");
-  const uint32_t ax = smem_u32(x + wg * 8192), aw = smem_u32(w);
+  const uint32_t ax = smem_u32(x + (Transpose ? 0 : wg * 8192));
+  const uint32_t aw = smem_u32(w + (Transpose ? wg * 8192 : 0));
   // Half products cycle each slot three times per tile, FP8 twice.
   int phase = 0;
   for (int tile = blockIdx.x; tile < count; tile += gridDim.x) {
@@ -1321,7 +1323,7 @@ tokenProductK(const __grid_constant__ TokenP<Swi> p, half* out, float si, float 
     // Only the persistent half SwiGLU uses half accumulation. QKVG
     // and the FP8 SwiGLU retain the original FP32 accumulators.
     constexpr bool narrow = Swi && !E8;
-    std::conditional_t<narrow, uint32_t[N / 4], float[N / 2]> acc;
+    std::conditional_t<narrow, uint32_t[N / 4], float[(Transpose ? M : N) / 2]> acc;
     auto packed = [&](auto first, uint32_t x0, uint32_t w0) {
       if constexpr (narrow) {
         wgmma_fence();
@@ -1335,6 +1337,7 @@ tokenProductK(const __grid_constant__ TokenP<Swi> p, half* out, float si, float 
     mbar_wait(full, phase);
     if constexpr (E8) stepFp8<N, 0>(acc, ax, aw);
     else if constexpr (narrow) packed(std::false_type{}, ax, aw);
+    else if constexpr (Transpose) stepF16<M, 0>(acc, aw, ax);
     else stepF16<N, 0>(acc, ax, aw);
 #pragma unroll
     for (int ch = 1; ch < panels; ++ch) {
@@ -1342,6 +1345,7 @@ tokenProductK(const __grid_constant__ TokenP<Swi> p, half* out, float si, float 
       mbar_wait(full + s, phase ^ ((ch / ST) & 1));
       if constexpr (E8) stepFp8<N, 1>(acc, ax + s * A, aw + s * B);
       else if constexpr (narrow) packed(std::true_type{}, ax + s * A, aw + s * B);
+      else if constexpr (Transpose) stepF16<M, 1>(acc, aw + s * B, ax + s * A);
       else stepF16<N, 1>(acc, ax + s * A, aw + s * B);
       wgmma_wait<1>();
       if (lane == 0) qkvRelease(empty + (ch - 1) % ST);
@@ -1350,7 +1354,27 @@ tokenProductK(const __grid_constant__ TokenP<Swi> p, half* out, float si, float 
     if (lane == 0) qkvRelease(empty + ST - 1);
 
     phase ^= (panels / ST) & 1;
-    if constexpr (!Swi) {
+    if constexpr (Transpose) {
+      // Each warpgroup writes 64 columns. Wait for the previous store
+      // only when its shared buffer is about to be reused.
+      if (warp == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+      asm volatile("bar.sync %0, 128;" :: "r"(1 + wg) : "memory");
+      auto base = y + wg * M * 128;
+      const int mtx = lane >> 3;
+      const uint32_t gran = 2 * warp + (mtx & 1);
+#pragma unroll
+      for (int j = 0; j < M / 16; ++j) {
+        const int row = j * 16 + 8 * (mtx >> 1) + (lane & 7);
+        const float* v = acc + 8 * j;
+        stsm_x4_t(smem_u32(base) + 128 * row + ((gran ^ (row & 7)) << 4),
+                  pack_h2(v[0], v[1]), pack_h2(v[2], v[3]), pack_h2(v[4], v[5]), pack_h2(v[6], v[7]));
+      }
+      asm volatile("fence.proxy.async.shared::cta; bar.sync %0, 128;" :: "r"(1 + wg) : "memory");
+      if (warp == 0 && lane == 0) {
+        tma_store_2d(&p.tmOut64, base, n0 + wg * 64, m0);
+        asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+      }
+    } else if constexpr (!Swi) {
       // kMajor<true> puts four consecutive half pairs in each lane.
       const int row = m0 + wg * 64 + warp * 16 + (lane >> 2);
       const int col = n0 + 8 * (lane & 3);
@@ -1416,8 +1440,26 @@ tokenProductK(const __grid_constant__ TokenP<Swi> p, half* out, float si, float 
       }
     }
   }
-  if (E8 && warp == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
+  if ((E8 || Transpose) && warp == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
 #endif
+}
+
+// With 112 resident blocks, seven tiles of 144 rows fill one
+// wave. A fourth TMA stage and the output fit together in 227456 B.
+inline void launchQkv144(const half* x, const half* w, half* out, int rows) {
+  constexpr int smem = 4 * (144 + 192) * 128 + 144 * 192 * 2 + 128;
+  static LF_TLS bool ready = false;
+  auto kernel = tokenProductK<false, false, true, true>;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    ready = true;
+  }
+  CtP p{};
+  p.M = rows;
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, 768, rows, 1536, 64, 144);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, 768, 3072, 1536, 64, 192);
+  makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, 3072, rows, 6144, 64, 144);
+  diffpdl::launch(diffpdl::Projection, kernel, dim3(112), 512, smem, p, out, 1.f, 1.f);
 }
 
 template<bool Swi, bool Early = false>

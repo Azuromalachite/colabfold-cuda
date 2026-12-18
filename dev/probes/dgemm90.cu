@@ -1,6 +1,7 @@
 // H100 AF3 diffusion projection probe, microseconds per call.
 // nvcc -arch=sm_90a -O2 --use_fast_math -std=c++17 dev/probes/dgemm90.cu -lcuda -lcublas -o /tmp/dg
 // Add -DPROBE_WAVE152 for the half output and down projections at 1280..1344 padded rows.
+// Add -DPROBE_QKV144 to check transposed QKVG against cuBLAS (3008 3072 768).
 // Add -DPROBE_SHORT for 200-token QKVG or output (1008 3072 768 or 1008 768 768).
 // Add -DPROBE_QKV to compare persistent QKVG against cuBLAS at 1312, 2624, 3920 and 6528 rows.
 // for shape in '768 768' '768 1536' '3072 768'; do /tmp/dg 1312 $shape; done
@@ -38,7 +39,7 @@ static cudaStream_t STREAM;
 static bool hopperKernels() { return true; }
 static bool fp8TriHopper() { return false; }
 #define lfExit exit
-#if defined(PROBE_QKV) || defined(PROBE_WAVE152) || defined(PROBE_SHORT)
+#if defined(PROBE_QKV) || defined(PROBE_WAVE152) || defined(PROBE_SHORT) || defined(PROBE_QKV144)
 #define LF_TLS
 #include <cuda_fp8.h>
 #include <map>
@@ -79,7 +80,12 @@ int main(int argc, char** argv) {
     return 2;
   }
   int M = atoi(argv[1]), N = atoi(argv[2]), K = atoi(argv[3]);
-  if (M <= 0 || M > 7200 || M % 16 || !((N == 768 && (K == 768 || K == 1536)) || (N == 3072 && K == 768))) return 2;
+#ifdef PROBE_QKV144
+  constexpr int maxRows = 20480;
+#else
+  constexpr int maxRows = 7200;
+#endif
+  if (M <= 0 || M > maxRows || M % 16 || !((N == 768 && (K == 768 || K == 1536)) || (N == 3072 && K == 768))) return 2;
   CK(cudaStreamCreate(&STREAM));
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
@@ -93,6 +99,14 @@ int main(int argc, char** argv) {
     else launchWave<152, 1536>(x, w, y, rows);
   };
   std::vector<Arm> arms = {{"cublas", ref}, ARM(1, 152, 8), {"fixed152", fixed}};
+#elif defined(PROBE_QKV144)
+  int sms = 0;
+  CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+  if (M < 1008 || N != 3072 || K != 768 || sms != 114) return 2;
+  auto transpose = [](const half* x, const half* w, half* y, int rows, int, int) {
+    launchQkv144(x, w, y, rows);
+  };
+  std::vector<Arm> arms = {{"cublas", ref}, {"transpose144", transpose}};
 #elif defined(PROBE_SHORT)
   int sms = 0;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));

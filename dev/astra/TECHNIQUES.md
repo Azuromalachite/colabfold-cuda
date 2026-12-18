@@ -1786,3 +1786,82 @@ projection pair and 0.95 µs per down projection pair with
 24 weight sets in a CUDA graph. In four alternating pairs of
 full folds the diffusion time went from 1008.35 to 1008.80 ms.
 Keep five warps.
+
+### Transpose the persistent QKVG projection at full waves
+
+For five samples, pad the total number of rows to 16. A 144-row
+tile covers the 200-token increments with very little padding.
+Each row tile needs 16 blocks to cover 3072 channels. Seven row
+tiles therefore keep 112 of the 114 SMs busy. At 600 tokens the
+3008 padded rows take exactly three waves.
+
+The persistent projection already has one producer warpgroup
+and three consumers. Keep its barrier protocol and give each
+consumer 64 output channels. Multiply W by the transpose of X
+in FP32 and transpose each result with `stmatrix` before the TMA
+store. This takes ordinary K-major weights. The 192-row path
+still uses the permuted weights for direct stores. The four input
+stages take 172032 bytes, leaving room for 55296 bytes of output
+and 128 bytes for barriers. Each consumer waits for its previous
+store only when it needs the output buffer again.
+
+A 160-row by 128-channel alternative filled four waves at 600
+tokens but took 47.56 µs with five stages, against 34.77 µs for
+cuBLAS. The persistent version overlaps its first weight load
+with residual normalization. With 24 weight sets, a 600-token
+normalization and projection pair took 51.53 µs with cuBLAS and
+48.78 µs with the persistent projection. Deferring the affine
+loads cut the pair to 46.91 µs but did not improve the full fold
+consistently. Keep the existing normalization.
+
+These are full-fold diffusion times in milliseconds on the H100
+PCIe. The 600-token test used three schedules in forward and
+reverse order. The other sizes used two schedules in ABBA order.
+Each arm had a warmup and two timed calls. Only the projection
+change is shown. Each timed fold matched all 19 files from
+8c1789e4.
+
+| Tokens | Mode | Previous | 144 rows |
+|---|---|---:|---:|
+| 200 | 8-bit | 333.05 | 334.10 |
+| 400 | 8-bit | 624.70 | 618.70 |
+| 400 | 16-bit approx | 697.80 | 691.00 |
+| 600 | 8-bit | 943.10 | 932.20 |
+| 600 | 16-bit | 1043.90 | 1043.00 |
+| 600 | 8-bit approx | 909.75 | 904.10 |
+| 600 | 16-bit approx | 989.25 | 987.75 |
+| 800 | 16-bit approx | 1393.55 | 1398.70 |
+| 1000 | 8-bit | 1675.55 | 1651.75 |
+| 1200 | 16-bit approx | 2237.05 | 2213.25 |
+| 1400 | 8-bit approx | 2349.25 | 2346.80 |
+
+Keep the previous launch for one and four waves. Use the new
+kernel at 14, 21, 35, 42 and 49 row tiles on the 114-SM H100.
+Set `AF3_DISABLE_QKV144=1` to turn it off. A projection-only
+comparison against cuBLAS misses the benefit of overlap and
+can overstate the gain when production already has a custom
+kernel. At 800 tokens the isolated times were 56.27 µs for
+cuBLAS, 49.33 µs for the new path and 47.83 µs for the existing
+192-row kernel.
+
+Reproduce the projection and output guard checks for every
+16-row increment in the enabled bands and the two long probes.
+
+```bash
+nvcc -arch=sm_90a -O1 -std=c++17 --use_fast_math -DPROBE_QKV144 \
+  dev/probes/dgemm90.cu -lcuda -lcublas -o /tmp/qkv144
+for tiles in 14 21 35 42 49; do
+  for ((rows=tiles*144-128; rows<=tiles*144; rows+=16)); do
+    /tmp/qkv144 "$rows" 3072 768 || exit 1
+  done
+done
+for rows in 10240 20480; do /tmp/qkv144 "$rows" 3072 768 || exit 1; done
+```
+
+CUPTI on a warm 600-token 16-bit approximate fold showed 4800
+QKVG launches in both configurations. Of the 4600 directly
+preceded by compact normalization, 4577 overlapped it with the
+new path, versus zero with the opt-out. The sum of signed gaps
+fell from +20.12 to −11.97 ms. Time from normalization start
+through projection end fell from 290.66 to 282.93 ms summed over
+these pairs. Summing only projection durations hides the overlap.

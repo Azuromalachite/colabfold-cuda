@@ -1912,6 +1912,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool tokenQkv = NS == 5 && C == 768 && Wd == 768 && !tok && !shardedQ &&
                         !ADA_RAW && !noResidual && !anyUp && handQkv &&
                         (dgemm90::stageMask() & 4) && hopperKernels() && tri90::smCount() == 114;
+  // Sixteen channel tiles per row. Seven 144-row tiles fill 112
+  // blocks. Keep the existing one-wave and 192x192 schedules.
+  const int rows144 = (int)((grows + 143) / 144);
+  const bool transposeQkv = tokenQkv && tin90::af3 && std::is_same_v<T, half> && I == 1536 &&
+      (rows144 == 14 || rows144 == 21 || rows144 == 35 || rows144 == 42 || rows144 == 49) &&
+      !getenv("AF3_DISABLE_QKV144");
   const bool persistentQkv = tokenQkv && (qkvRows == 14 || qkvRows == 21 || qkvRows == 34);
   // NEON X97. At 114 SMs, twelve 256-column tiles per row of 128
   // positions fill four, five or nine waves before the next tile cliff.
@@ -1990,7 +1996,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   // Fetch the first weight panel while the input normalization finishes.
   const bool earlyQkv = persistentQkv && qkvRows == 21 && tin90::af3 &&
       std::is_same_v<T, half> && I == 1536 && !getenv("AF3_DISABLE_EARLY_QKV");
-  diffpdl::Scope overlap(earlyQkv || chain || wideChain || useHybrid || extraOverlap || (streamUp && twoWaves));
+  diffpdl::Scope overlap(transposeQkv || earlyQkv || chain || wideChain || useHybrid ||
+                         extraOverlap || (streamUp && twoWaves));
   // Decide once per transformer. The first block's input norm and
   // final output use FP32. Every intervening residual has one layout.
 #ifdef LF_AF3_RING
@@ -2110,6 +2117,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               ef2sat::e8Sat("QKV VG weights", w8.first, 1536 * 768);
             }
             dgemm90::launchQkvHybrid(at(x, C), km, hx, w8.first, hs, w8.second, at(qkvg, 4 * Wd), (int)grows);
+            qDone = true;
+          } else if (transposeQkv) {
+            // W @ X^T uses ordinary K-major weights. The shared-memory
+            // transpose restores row-major QKVG before the TMA store.
+            dgemm90::launchQkv144(at(x, C), ptc::kMajor(Wh(wq), C, 4 * Wd), at(qkvg, 4 * Wd), (int)grows);
             qDone = true;
           } else if (chain || persistentQkv || wideQkv || twoQkv) {
             const half* w = ptc::kMajor<true>(Wh(wq), C, 4 * Wd);
