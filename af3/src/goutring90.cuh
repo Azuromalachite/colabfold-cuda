@@ -175,11 +175,13 @@ __global__ void scalesK(const half* w1, const half* w2, float* scales) {
 
 // One group of three tiles per 128 hidden channels. Each channel
 // permutation matches the k positions in the register A fragment.
+// Each W1 slot holds both projections for the same 64 channels,
+// gate in the first 8 KiB and up in the second. W2 stays in K order.
 __global__ void packRing8K(const half* w1, const half* w2, const float* scales, uint8_t* dst) {
   const int i = blockIdx.x * 256 + threadIdx.x;
   const int slot = i >> 14, h = slot % 3, j = slot / 3, r = (i >> 7) & 127, k = i & 127;
   const int c = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
-  const half v = h == 2 ? w2[(128 * j + c) * 128 + r] : w1[c * 1024 + h * 512 + 128 * j + r];
+  const half v = h == 2 ? w2[(128 * j + c) * 128 + r] : w1[c * 1024 + (r >> 6) * 512 + 128 * j + 64 * h + (r & 63)];
   dst[i] = __nv_fp8_e4m3(__half2float(v) * scales[h == 2]).__x;
 }
 
@@ -511,89 +513,74 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
       const float hinv1 = 0.5f * inv1, hsi1 = (0.5f * HiddenScale) * inv1 * inv1;
 #pragma unroll
       for (int e = 0; e < 4; ++e) fenceR4(af8[e]);
-      constexpr bool SPLIT_W2 = EDGE;
-      uint32_t hf8[SPLIT_W2 ? 2 : 4][4];
+      uint32_t hf8[2][4];
 #pragma unroll 1
       for (int j = 0; j < NHC / 2; ++j, w += 3) {
-        // (each 128-wide hidden step as two 64-wide halves, m64n64k32 - a2/b2 at 32 registers each, so the step's
-        // live set fits under setmaxnreg's 240; on the EDGE specialization, split W2 overlaps W2_lo behind half(1)'s W1 + tanh)
+        // Start the low half as soon as its W1 slot is ready. Accumulate
+        // its W2 contribution while issuing W1 for the high half.
         const int s1 = w % L::NSLOT, s2 = (w + 1) % L::NSLOT, s3 = (w + 2) % L::NSLOT;
         barWait(wFull + s1, (w / L::NSLOT) & 1);
-        barWait(wFull + s2, ((w + 1) / L::NSLOT) & 1);
         const uint64_t d1 = desc(sWu + s1 * 16384), d2 = desc(sWu + s2 * 16384), d3 = desc(sWu + s3 * 16384);
         const uint32_t lo1 = (uint32_t)d1, hi1 = (uint32_t)(d1 >> 32), lo2 = (uint32_t)d2, hi2 = (uint32_t)(d2 >> 32);
         const uint32_t lo3 = (uint32_t)d3, hi3 = (uint32_t)(d3 >> 32);
         // The two consumer warpgroups alternate issuing projection pairs.
         // Group zero opens the tile and group one closes it without signalling.
         auto projectHalf = [&](auto HF) {
-          constexpr int H = decltype(HF)::value, O = H * 8192;
+          constexpr int H = decltype(HF)::value;
+          if constexpr (H) barWait(wFull + s2, ((w + 1) / L::NSLOT) & 1);
+          const uint32_t lo = H ? lo2 : lo1, hi = H ? hi2 : hi1;
           float a2[32], b2[32];
           {
             if (cw || j || H) asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(3 + cw) : "memory");
           }
           wgFence();
-          mma64e8z<O>(a2, af8[0], lo1, hi1); mma64e8<O + 32>(a2, af8[1], lo1, hi1); mma64e8<O + 64>(a2, af8[2], lo1, hi1); mma64e8<O + 96>(a2, af8[3], lo1, hi1);
+          mma64e8z<0>(a2, af8[0], lo, hi); mma64e8<32>(a2, af8[1], lo, hi); mma64e8<64>(a2, af8[2], lo, hi); mma64e8<96>(a2, af8[3], lo, hi);
           wgCommit();
           wgFence();
-          mma64e8z<O>(b2, af8[0], lo2, hi2); mma64e8<O + 32>(b2, af8[1], lo2, hi2); mma64e8<O + 64>(b2, af8[2], lo2, hi2); mma64e8<O + 96>(b2, af8[3], lo2, hi2);
+          mma64e8z<8192>(b2, af8[0], lo, hi); mma64e8<8224>(b2, af8[1], lo, hi); mma64e8<8256>(b2, af8[2], lo, hi); mma64e8<8288>(b2, af8[3], lo, hi);
           wgCommit();
           {
             if (!cw || j + 1 < NHC / 2 || H == 0) asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(4 - cw) : "memory");
           }
           wgWait1();
           fenceF(a2);
-          if constexpr (SPLIT_W2) {
-            if (H == 1 || j > 0) { fenceR4(hf8[0]); fenceR4(hf8[1]); }
-          }
+          if (H == 1 || j > 0) { fenceR4(hf8[0]); fenceR4(hf8[1]); }
           if constexpr (H == 0) { __syncwarp(); if (lane == 0 && j > 0) barArrive(wEmpty + (w - 1) % L::NSLOT); }
-          if constexpr (H == 1) { __syncwarp(); if (lane == 0) barArrive(wEmpty + s1); }
 #pragma unroll
           for (int e = 0; e < 32; ++e) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(a2[e] * hinv1)); a2[e] = a2[e] * fmaf(hsi1, th, hsi1); }
           wgWait0();
           fenceF(b2);
-          if constexpr (H == 1) { __syncwarp(); if (lane == 0) { barArrive(wEmpty + s2); } }
+          __syncwarp(); if (lane == 0) barArrive(wEmpty + (H ? s2 : s1));
 #pragma unroll
           for (int sl = 0; sl < 2; ++sl) {
-            constexpr int dstSl = SPLIT_W2 ? 0 : (2 * H);
 #pragma unroll
             for (int hh = 0; hh < 2; ++hh) {
               const int c0 = 4 * sl + 2 * hh, c1 = c0 + 1;
-              hf8[dstSl + sl][2 * hh] = e8x2(a2[4 * c0 + 0] * b2[4 * c0 + 0], a2[4 * c0 + 1] * b2[4 * c0 + 1]) |
+              hf8[sl][2 * hh] = e8x2(a2[4 * c0 + 0] * b2[4 * c0 + 0], a2[4 * c0 + 1] * b2[4 * c0 + 1]) |
                                         (e8x2(a2[4 * c1 + 0] * b2[4 * c1 + 0], a2[4 * c1 + 1] * b2[4 * c1 + 1]) << 16);
-              hf8[dstSl + sl][2 * hh + 1] = e8x2(a2[4 * c0 + 2] * b2[4 * c0 + 2], a2[4 * c0 + 3] * b2[4 * c0 + 3]) |
+              hf8[sl][2 * hh + 1] = e8x2(a2[4 * c0 + 2] * b2[4 * c0 + 2], a2[4 * c0 + 3] * b2[4 * c0 + 3]) |
                                             (e8x2(a2[4 * c1 + 2] * b2[4 * c1 + 2], a2[4 * c1 + 3] * b2[4 * c1 + 3]) << 16);
             }
           }
-          if constexpr (CHECK) audit(p.hiddenSat, hf8 + (SPLIT_W2 ? 0 : 2 * H), 2);
-          if constexpr (SPLIT_W2) {
-            fenceR4(hf8[0]); fenceR4(hf8[1]);
-            if constexpr (H == 0) {
-              barWait(wFull + s3, ((w + 2) / L::NSLOT) & 1);
-              wgFence();
-              downFirstE8<0>(acc, hf8[0], lo3, hi3, j); mma128e8<32, 1>(acc, hf8[1], lo3, hi3);
-              wgCommit();
-            } else {
-              wgFence();
-              mma128e8<64, 1>(acc, hf8[0], lo3, hi3); mma128e8<96, 1>(acc, hf8[1], lo3, hi3);
-              wgCommit();
-            }
+          if constexpr (CHECK) audit(p.hiddenSat, hf8, 2);
+          fenceR4(hf8[0]); fenceR4(hf8[1]);
+          if constexpr (H == 0) {
+            barWait(wFull + s3, ((w + 2) / L::NSLOT) & 1);
+            wgFence();
+            downFirstE8<0>(acc, hf8[0], lo3, hi3, j); mma128e8<32, 1>(acc, hf8[1], lo3, hi3);
+            wgCommit();
+          } else {
+            wgFence();
+            mma128e8<64, 1>(acc, hf8[0], lo3, hi3); mma128e8<96, 1>(acc, hf8[1], lo3, hi3);
+            wgCommit();
           }
         };
         projectHalf(std::integral_constant<int, 0>{});
         projectHalf(std::integral_constant<int, 1>{});
-        if constexpr (!SPLIT_W2) {
-          barWait(wFull + s3, ((w + 2) / L::NSLOT) & 1);
-          wgFence();
-          downFirstE8<0>(acc, hf8[0], lo3, hi3, j); mma128e8<32, 1>(acc, hf8[1], lo3, hi3);
-          mma128e8<64, 1>(acc, hf8[2], lo3, hi3); mma128e8<96, 1>(acc, hf8[3], lo3, hi3);
-          wgCommit();
-#pragma unroll
-          for (int st = 0; st < 4; ++st) fenceR4(hf8[st]);
-        }
       }
       wgWait0();
       fenceF(acc);
-      if constexpr (SPLIT_W2) { fenceR4(hf8[0]); fenceR4(hf8[1]); }
+      fenceR4(hf8[0]); fenceR4(hf8[1]);
 #pragma unroll
       for (int e = 0; e < 64; ++e) acc[e] *= p.scales[3];
     } else {

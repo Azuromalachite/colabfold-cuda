@@ -18723,3 +18723,92 @@ binary alternated a 261-token protein with a 292-token mixed control
 (31 ligand tokens). The control matched across modes, and the
 eligible input changed. Direct, batched and resident outputs matched
 within each mode for both inputs and both precision settings.
+
+### H100 PCIe, matching W1 gate and up tiles in the column transition
+
+For the AF3 E4M3 weight ring, put both projections of 64 hidden
+channels into a 16 KiB slot. Each consumer starts the gate and up
+products as soon as the first slot arrives. It issues the low half
+of W2 before starting the second pair of W1 products. Release a W1
+slot only after both matrix products finish. W2 still accumulates
+in K order into floats. Weight scales, arithmetic and scratch size
+are unchanged. Half uses its existing layout.
+
+Run `GOUT_REF=28a3bd17 bash dev/probes/toutgin90.sh --ring` on
+Hopper. Both arms prepack their own weights. The test compares
+every byte of the pair buffer before timing both at the same
+address. Times below are medians of the final 20 of 80 alternating
+rounds, eight launches per interval. H100 PCIe, 114 SMs, 350 W.
+Every size matched in both precisions, as did 261, 522, 783 and 1305.
+
+| Tokens | FP8 parent µs | Paired µs | Kernel speedup | Tensor floor µs | HBM estimate µs |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 40.09 | 40.70 | 0.985× | 15 | 16 |
+| 400 | 160.05 | 158.90 | 1.007× | 59 | 63 |
+| 600 | 350.61 | 346.93 | 1.011× | 134 | 141 |
+| 800 | 612.49 | 602.79 | 1.016× | 235 | 251 |
+| 1000 | 1032.34 | 979.80 | 1.054× | 377 | 392 |
+| 1200 | 1428.65 | 1346.49 | 1.061× | 537 | 564 |
+| 1400 | 1973.96 | 1849.78 | 1.067× | 725 | 768 |
+
+The tensor estimate counts 32,768 half MACs at 371.6 TMAC/s
+and 196,608 E4M3 MACs at 703.3 TMAC/s per padded position.
+The HBM estimate assumes a cold 512-byte read at 1.949 TB/s
+and a 256-byte write at 1.986 TB/s per live position. Cache hits
+can reduce it. At 1,000 tokens the candidate takes 2.60× the
+tensor floor and 2.50× this memory estimate. The two estimates
+overlap. The four-slot ring streams another 192 KiB from L2 per
+128 positions. At 114 × 78 GB/s the combined L2 estimate is
+264 µs including the resident projections.
+
+At 1,000 tokens, splitting W2 alone gave 1.026× on its own
+control. Against paired W1 and split W2, fetching W2 before
+the upper W1 gave 0.973×. Trading the second pair buffer for
+two extra weight slots gave 0.848×. Combining both gave 0.849×.
+Writing the output over the gathered attention instead gave
+0.907× with six slots. All matched, so keep four slots.
+
+Alternating complete 8-bit runs at 1,000 tokens saved 14.85 ms
+by default and 23.90 ms with `--approx`. At 400 and 600 default
+and 800 approximate the candidate took 0.20, 2.30 and 2.15 ms
+longer, within timing variation. The full rebuild also
+changed generated instructions in nine unrelated kernels, so
+the isolated timings are the cleaner measure of this change.
+
+For the two largest lengths, run one server at a time to avoid
+memory pressure. Start a fresh process for each letter, check its
+first call, then measure its second. With A as the parent and B
+as the candidate, BAAB at 1,200 tokens took 11986.0, 12031.7,
+12024.0 and 11986.1 ms. ABBA at 1,400 took 16901.2, 16866.7,
+16876.4 and 16920.0 ms. Both candidate runs beat both controls
+at each length. Default FP8 saved 41.80 and 39.05 ms respectively.
+
+The 601-token ATP test used eight seeds and five samples.
+All 123 PDB and JSON files matched the parent. Mean, median and
+maximum ligand bond RMS deviations were 0.04733, 0.04559 and
+0.09700 Å across 40 samples. With `LF_E8_SAT=1`, zero of
+218,962,935,808 input and 875,851,743,232 hidden bytes hit
+the ceiling.
+
+Full folds, milliseconds on H100 PCIe 350 W, CUDA 12.8. Resident
+PDB requests, seed 0, 10 recycles, 200 steps, five samples and 1,024
+MSA rows. Omit the first call from timing and take the median of
+five warm calls at 200 and 400, two elsewhere. All 532 output hashes
+matched the previous sweep, including the first call of each process.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 574.10 | 656.30 | 563.30 | 652.90 |
+| 400 | 2683.30 | 1487.80 | 1737.50 | 1476.00 | 1727.90 |
+| 600 | 5493.60 | 2963.40 | 3443.00 | 2802.75 | 3297.20 |
+| 800 | 9790.20 | 5128.00 | 6008.40 | 4771.55 | 5692.05 |
+| 1000 | 15623.00 | 8033.90 | 9391.80 | 7175.60 | 8760.15 |
+| 1200 | 23465.00 | 11997.65 | 13996.85 | 10817.65 | 12900.55 |
+| 1400 | 33648.50 | 16880.80 | 20052.00 | 15143.25 | 18514.55 |
+| Geomean | 1.0000× | 1.8683× | 1.6013× | 2.0009× | 1.6807× |
+| Change vs 93ff0968 | | -0.06% | -0.19% | +0.16% | -0.24% |
+
+Keep the layout for the repeated FP8 gains at 1,000–1,400.
+The seven-size means changed by less than 0.25% in every mode.
+The 16-bit kernel and packer have identical machine code to the
+parent. The measurements do not establish an overall speedup.

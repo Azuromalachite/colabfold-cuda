@@ -73,9 +73,18 @@ python3 dev/probes/tri90.py --lock /tmp/cf-lock flash16 --against b9a91f96 --len
 | Does the last key tile change the result? | `flash8` for 1–16 live keys, `flash8-full` for 17–64. Add `--short-grid` for 257–320 or 385–448. Use `flash16` for either half path. |
 | Does the softmax survive repeated rescaling? | Repeat with `FLASH_STRESS=1`. Time the ordinary distribution separately. |
 | Does a fused column kernel touch unowned rows? | `GOUT_CHUNK=17,131` with `transition-gated --linear-ln` checks the whole pair buffer. |
+| Did a column weight layout or schedule help? | `GOUT_REF=28a3bd17 bash dev/probes/toutgin90.sh --ring` compares the two weight packers and consumers at 200–1,400 tokens in steps of 200. Append lengths to select a subset. |
 | Is the row-to-column handoff faster? | `GG_REF=fd4ec53a bash dev/probes/toutgin90.sh --bridge 261 522 783` compares two fused versions using current helpers. |
 | Are the five samples reusing conditioning in cache? | `ATOM_GROUP=transposed ATOM_ROTATE=1 bash dev/probes/atom_tiles.sh` tests 80/96-column projections. Try `offset` and `stripe` separately. |
 | Did moving the residual help the consumer too? | `ATOM_CHAIN=1 ATOM_ROTATE=1 bash dev/probes/atom_tiles.sh 21120 42240` times FFN followed by QKV. These arguments count atom rows across all five samples. |
+
+The ring probe uses synthetic inputs with no projection bias. It
+checks that both implementations register their weight caches on
+the first launch and compares every byte of the pair buffer. It
+then alternates both kernels at the same output address. Packing,
+input resets and the optional 128 MiB cache sweep (`PROBE_COLD=1`)
+are outside the event interval. Use full folds to measure the
+effect on model runtime.
 
 To compare a single 4×4 attention launch with four launches on
 the same full allocation, run
@@ -618,6 +627,10 @@ The runner removes its temporary outputs on exit.
   warm medians in the report. When comparing agents, run their
   binaries on the same GPU and prepared inputs. A ratio from one
   device and baseline cannot establish a ranking on another.
+  The [public challenge](https://github.com/sokrypton/colabfold-agents/blob/main/CHALLENGE.md)
+  uses seed 1 and two warm calls throughout. ASTRA's historical
+  series uses seed 0 and five warm calls at 200 and 400 tokens.
+  Keep each comparison on its own matched baseline.
   The runner prints cross-mode
   ratios on the last line using A default as the baseline.
   Use `--timing-only` for builds

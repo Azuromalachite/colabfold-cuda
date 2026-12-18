@@ -48,6 +48,11 @@ const half* kMajor(const half* w, int, int) { return w; }
 }  // namespace ptc
 #include "helpers.cuh"
 #if defined(CHECK_COLUMN) || defined(CHECK_BRIDGE) || defined(CHECK_INPUT)
+#ifdef CHECK_RING
+#include <string>
+#include "capture.cuh"
+namespace fl90 { inline bool approx = false, scaledQuad = false; }
+#endif
 #include <trans90.cuh>
 #ifdef CHECK_INPUT
 #include <set>
@@ -57,6 +62,8 @@ const half* kMajor(const half* w, int, int) { return w; }
 #ifdef CHECK_CHAIN
 #include <set>
 #include <tin90.cuh>
+#endif
+#if defined(CHECK_CHAIN) || defined(CHECK_RING)
 #include "baseout.cuh"
 #endif
 #include <gout90.cuh>
@@ -280,6 +287,12 @@ int main(int argc, char** argv) {
     left[f] = alloc<uint8_t>(bytes);
     right[f] = alloc<uint8_t>(bytes);
   }
+#elif defined(CHECK_RING)
+  if (n < 200 || n > 1400 || getenv("PROBE_BIAS")) {
+    fprintf(stderr, "The column weight ring needs 200 <= n <= 1400 and no projection bias.\n");
+    return 2;
+  }
+  gout90::ring::enabled = baseout::ring::enabled = true;
 #else
   int sms;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
@@ -304,7 +317,7 @@ int main(int argc, char** argv) {
   const float* ob = bias ? alloc<float>(128, .1) : nullptr;
   auto run = [&](int f) {
     auto p = reinterpret_cast<float*>(pair[f]);
-#ifdef CHECK_CHAIN
+#if defined(CHECK_CHAIN) || defined(CHECK_RING)
     if (f) gout90::FUSE_TRANS = {true, false, false, 0, g, b, nullptr, nullptr, w1, w2};
     else baseout::FUSE_TRANS = {true, false, false, 0, g, b, nullptr, nullptr, w1, w2};
     auto launch = f ? gout90::runGateTrans : baseout::runGateTrans;
@@ -312,6 +325,9 @@ int main(int argc, char** argv) {
       fprintf(stderr, "No fused column transition at n=%d on arm %d.\n", n, f);
       exit(3);
     }
+#ifdef CHECK_RING
+    if ((f ? gout90::FUSE_TRANS.doneRows : baseout::FUSE_TRANS.doneRows) != count) exit(4);
+#else
     if (fp8) {
       if (!tin90::run(true, p, nullptr, g, b, wp, wg, nullptr, left[f], right[f], nullptr,
                       n, np, false, nullptr, nullptr)) exit(4);
@@ -319,6 +335,7 @@ int main(int argc, char** argv) {
       if (!tin90::run16(true, p, nullptr, g, b, wp, wg, reinterpret_cast<bf*>(left[f]),
                         reinterpret_cast<bf*>(right[f]), n, np, false)) exit(5);
     }
+#endif
 #else
     gout90::FUSE_TRANS = {bool(f), false, false, 0, g, b, nullptr, nullptr, w1, w2};
     if (!gout90::run(true, gathered, wo, ob, p, n, 0, count, true)) exit(3);
@@ -403,7 +420,17 @@ int main(int argc, char** argv) {
 #ifndef CHECK_INPUT
   for (int f : {0, 1}) {
     CK(cudaMemcpy(pair[f], x, count * 256, cudaMemcpyDeviceToDevice));
+#ifdef CHECK_RING
+    const auto hooks = FORGET_HOOKS.size();
+#endif
     run(f);
+#ifdef CHECK_RING
+    // Each ring packer registers its weight cache once, on first use.
+    if (FORGET_HOOKS.size() == hooks) {
+      fprintf(stderr, "Column ring bypassed on arm %d at n=%d.\n", f, n);
+      exit(5);
+    }
+#endif
   }
   CK(cudaDeviceSynchronize());
   const auto dp = diff(pair[0], pair[1], count * 256);
@@ -412,7 +439,7 @@ int main(int argc, char** argv) {
   printf("n=%d bits=%s diff pair=%zu a=%zu b=%zu ", n, argv[2], dp, da, db);
   if (dp || da || db) {
 #elif defined(CHECK_COLUMN)
-  printf("n=%d column diff pair=%zu ", n, dp);
+  printf("n=%d bits=%s column diff pair=%zu ", n, argv[2], dp);
   if (dp) {
 #else
   const auto dq = diff(arm[0].out, arm[1].out, qsize * 2);

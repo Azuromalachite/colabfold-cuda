@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run with bash dev/probes/toutgin90.sh [--column|--bridge|--input|--chain|--row-fold] [length ...] on Hopper.
+# Run with bash dev/probes/toutgin90.sh [--column|--ring|--bridge|--input|--chain|--row-fold] [length ...] on Hopper.
 # PROBE_REPEAT=32768 bash dev/probes/toutgin90.sh [--bridge] 522
 # checks every fused output against the reference instead of timing it.
 set -euo pipefail
@@ -16,6 +16,7 @@ if [[ -n ${PROBE_REPEAT:-} && ${1:-} == --* && $1 != --bridge ]]; then
 fi
 flags=()
 bits=(8 16)
+opt=-O3
 if [[ ${1:-} == --row-fold ]]; then
   shift
   flags=(-DCHECK_ROW_FOLD)
@@ -42,15 +43,28 @@ elif [[ ${1:-} == --bridge ]]; then
     git show "$ref:af3/src/goutggin90.cuh" >"$d/bridge_ref.cuh"
     flags+=(-DBRIDGE_REF)
   fi
-elif [[ ${1:-} == --chain ]]; then
+elif [[ ${1:-} == --chain || ${1:-} == --ring ]]; then
+  flags=(-DCHECK_COLUMN)
+  if [[ $1 == --ring ]]; then
+    flags+=(-DCHECK_RING -DLF_AF3_RING)
+    opt=-O1
+  else
+    flags+=(-DCHECK_CHAIN)
+  fi
   shift
-  flags=(-DCHECK_COLUMN -DCHECK_CHAIN)
   # Compile the reference producer against the same helper functions.
   # Only runGateTrans and its dependencies are needed.
   ref=$(git rev-parse --verify --end-of-options "${GOUT_REF:-HEAD}^{commit}")
   git show "$ref:af3/src/gout90.cuh" |
     sed '/^#include "goutggin90.cuh"/,$d;s/gout90/baseout/g' >"$d/baseout.cuh"
   echo '}' >>"$d/baseout.cuh"
+  if [[ ${flags[1]} == -DCHECK_RING ]]; then
+    # Keep both weight packers paired with their own consumers.
+    git show "$ref:af3/src/goutring90.cuh" | sed 's/gout90/baseout/g' >"$d/ring_ref.cuh"
+    sed -i 's/"goutring90.cuh"/"ring_ref.cuh"/' "$d/baseout.cuh"
+    sed -n '/^inline bool capturingNow()/,/^}/p' af3/src/common.cuh >"$d/capture.cuh"
+    if (( $# == 0 )); then set -- 200 400 600 800 1000 1200 1400; fi
+  fi
   if (( $# == 0 )); then set -- 261 522 783; fi
 elif [[ ${1:-} == --column ]]; then
   shift
@@ -89,7 +103,7 @@ if (( ${#flags[@]} == 0 )) && [[ -n ${TOUT_REF:-} ]]; then
   git show "$ref:af3/src/tout90.cuh" | sed 's/tout90/toutbase/g' >"$d/tout_ref.cuh"
   flags+=(-DTOUT_REF)
 fi
-nvcc "${flags[@]}" -arch=sm_90a -O3 -std=c++17 --use_fast_math -I"$d" -I"${GOUT_SRC:-af3/src}" -Iaf3/src \
+nvcc "${flags[@]}" -arch=sm_90a "$opt" -std=c++17 --use_fast_math -I"$d" -I"${GOUT_SRC:-af3/src}" -Iaf3/src \
   dev/probes/toutgin90.cu -lcuda -o "$d/probe"
 if (( $# == 0 )); then set -- 261 390 522 600; fi
 for n in "$@"; do
