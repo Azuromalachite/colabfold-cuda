@@ -1063,60 +1063,91 @@ struct TokenResidual {
 // The compact state contains two bytes per channel. A lane can now read
 // and write eight adjacent channels in one aligned transaction. The first
 // residual still reads FP32, so keep its two separate four-channel spans.
-template <bool E8>
-__global__ void __launch_bounds__(96)
+template <bool E8, bool Five = false>
+__global__ void __launch_bounds__(Five ? 160 : 96)
 compactNorm8K(const unsigned* rowOffset, __nv_bfloat16* state, const half* y, const half* gate, int ldg,
               const half* scale, int lds, half* out, int period, float e8) {
   constexpr bool RAW = false;
-  const unsigned c = 8 * threadIdx.x;
-  const unsigned base = (blockIdx.x * period + blockIdx.y) * 768u + c;
-  const size_t row = blockIdx.y + (rowOffset ? *rowOffset : 0);
-  const uint4 saved = *reinterpret_cast<const uint4*>(state + base);
-  const uint4 g = *reinterpret_cast<const uint4*>(gate + row * ldg + c);
-  const uint4 sc = *reinterpret_cast<const uint4*>(scale + row * lds + c);
-  const uint4 sh = *reinterpret_cast<const uint4*>(scale + row * lds + c + 768);
-  diffpdl::depend();
-  const uint4 upd = *reinterpret_cast<const uint4*>(y + base);
-  float4 v[2];
-  uint4 rounded;
+  // With the 114-block projection, keep one warp per sample and reduce
+  // three spans locally. Otherwise distribute those spans over three warps.
+  constexpr int spans = Five ? 3 : 1;
+  const unsigned token = Five ? blockIdx.x : blockIdx.y;
+  const unsigned sample = Five ? threadIdx.x / 32 : blockIdx.x;
+  const unsigned c = 8 * (Five ? threadIdx.x % 32 : threadIdx.x);
+  const unsigned first = (sample * period + token) * 768u + c;
+  const size_t row = token + (rowOffset ? *rowOffset : 0);
+  uint4 prev[spans], gates[spans], scales[spans], shifts[spans], updates[spans];
 #pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    float x = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&saved)[j]);
-    float gateVal = sigm(__half2float(reinterpret_cast<const half*>(&g)[j]));
-    x += __half2float(reinterpret_cast<const half*>(&upd)[j]) * gateVal;
-    reinterpret_cast<float*>(v)[j] = x;
-    reinterpret_cast<__nv_bfloat16*>(&rounded)[j] = __float2bfloat16_rn(x);
+  for (int i = 0; i < spans; ++i) {
+    unsigned col = c + 256 * i;
+    prev[i] = *reinterpret_cast<const uint4*>(state + first + 256 * i);
+    gates[i] = *reinterpret_cast<const uint4*>(gate + row * ldg + col);
+    scales[i] = *reinterpret_cast<const uint4*>(scale + row * lds + col);
+    shifts[i] = *reinterpret_cast<const uint4*>(scale + row * lds + col + 768);
   }
-  *reinterpret_cast<uint4*>(state + base) = rounded;
-  // The two local sums replace the adjacent-lane shuffle. XOR 16
-  // then combines the same two 128-channel spans as the original.
-  auto sum = [](float4 x) { return x.x + x.y + x.z + x.w; };
-  auto sq = [](float4 x) { return x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w; };
-  float s = sum(v[0]) + sum(v[1]), ss = sq(v[0]) + sq(v[1]);
+  diffpdl::depend();
 #pragma unroll
-  for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-  __shared__ float2 red[3];
-  if (!(threadIdx.x & 31)) red[threadIdx.x / 32] = make_float2(s, ss);
-  __syncthreads();
+  for (int i = 0; i < spans; ++i)
+    updates[i] = *reinterpret_cast<const uint4*>(y + first + 256 * i);
+  float4 values[spans][2];
+  float2 red[3];
+#pragma unroll
+  for (int i = 0; i < spans; ++i) {
+    const unsigned base = first + 256 * i;
+    const uint4 saved = prev[i], g = gates[i], upd = updates[i];
+    float4* v = values[i];
+    uint4 rounded;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float x = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&saved)[j]);
+      float gateVal = sigm(__half2float(reinterpret_cast<const half*>(&g)[j]));
+      x += __half2float(reinterpret_cast<const half*>(&upd)[j]) * gateVal;
+      reinterpret_cast<float*>(v)[j] = x;
+      reinterpret_cast<__nv_bfloat16*>(&rounded)[j] = __float2bfloat16_rn(x);
+    }
+    *reinterpret_cast<uint4*>(state + base) = rounded;
+    // The two local sums replace the adjacent-lane shuffle. XOR 16
+    // then combines the same two 128-channel spans as the original.
+    auto sum = [](float4 x) { return x.x + x.y + x.z + x.w; };
+    auto sq = [](float4 x) { return x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w; };
+    float s = sum(v[0]) + sum(v[1]), ss = sq(v[0]) + sq(v[1]);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
+    if constexpr (Five) {
+      red[i] = make_float2(s, ss);
+    } else {
+      __shared__ float2 partial[3];
+      if (!(threadIdx.x & 31)) partial[threadIdx.x / 32] = make_float2(s, ss);
+      __syncthreads();
+#pragma unroll
+      for (int j = 0; j < 3; ++j) red[j] = partial[j];
+    }
+  }
   float mean = (red[0].x + red[1].x + red[2].x) * (1.f / 768.f);
   float inv = rsqrtf(fmaxf((red[0].y + red[1].y + red[2].y) * (1.f / 768.f) - mean * mean, 0.f) + ADA_EPS);
-  uint4 dst;
-  uint2 bytes;
 #pragma unroll
-  for (int j = 0; j < 8; j += 2) {
-    float w[2];
+  for (int i = 0; i < spans; ++i) {
+    const unsigned base = first + 256 * i;
+    const uint4 sc = scales[i], sh = shifts[i];
+    float4* v = values[i];
+    uint4 dst;
+    uint2 bytes;
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-      float norm = (reinterpret_cast<float*>(v)[j + i] - mean) * inv;
-      float a = sigmH(__half2float(reinterpret_cast<const half*>(&sc)[j + i]));
-      w[i] = a * norm + __half2float(reinterpret_cast<const half*>(&sh)[j + i]);
+    for (int j = 0; j < 8; j += 2) {
+      float w[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        float norm = (reinterpret_cast<float*>(v)[j + i] - mean) * inv;
+        float a = sigmH(__half2float(reinterpret_cast<const half*>(&sc)[j + i]));
+        w[i] = a * norm + __half2float(reinterpret_cast<const half*>(&sh)[j + i]);
+      }
+      if constexpr (E8)
+        reinterpret_cast<unsigned short*>(&bytes)[j / 2] = __nv_fp8x2_e4m3(make_float2(w[0] * e8, w[1] * e8)).__x;
+      else reinterpret_cast<half2*>(&dst)[j / 2] = __floats2half2_rn(w[0], w[1]);
     }
-    if constexpr (E8)
-      reinterpret_cast<unsigned short*>(&bytes)[j / 2] = __nv_fp8x2_e4m3(make_float2(w[0] * e8, w[1] * e8)).__x;
-    else reinterpret_cast<half2*>(&dst)[j / 2] = __floats2half2_rn(w[0], w[1]);
+    if constexpr (E8) *reinterpret_cast<uint2*>((uint8_t*)out + base) = bytes;
+    else *reinterpret_cast<uint4*>(out + base) = dst;
   }
-  if constexpr (E8) *reinterpret_cast<uint2*>((uint8_t*)out + base) = bytes;
-  else *reinterpret_cast<uint4*>(out + base) = dst;
 }
 
 template <class TI, bool Compact = false>
@@ -1970,9 +2001,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   auto* residual = compact ? scratch<__nv_bfloat16>("dt.residual", (size_t)krows * C) : nullptr;
   const bool wideNorm = compact && n <= 640 && ldr % 8 == 0 && ldn % 8 == 0 &&
       !getenv("AF3_DISABLE_NORM8");
+  const bool fiveNorm = wideNorm && wideChain && wave160 && !getenv("AF3_DISABLE_NORM5");
   auto compactNorm = [&](const T* y, const T* gate, const T* scale, T* out, bool first, float e8) {
     if constexpr (std::is_same_v<T, half>) {
       if (wideNorm && !first) {
+        if (fiveNorm && !(e8 > 0.f)) {
+          diffpdl::launch(diffpdl::Norm, compactNorm8K<false, true>, dim3(n), 160, 0,
+                          dtRows, residual, y, gate, ldr, scale, ldn, out, n, e8);
+          return;
+        }
         auto kernel = e8 > 0.f ? compactNorm8K<true> : compactNorm8K<false>;
         diffpdl::launch(diffpdl::Norm, kernel, dim3(5, n), 96, 0,
                         dtRows, residual, y, gate, ldr, scale, ldn, out, n, e8);

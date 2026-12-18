@@ -144,6 +144,14 @@ class DiffusionSpanTest(unittest.TestCase):
         self.assertEqual(diffusion_spans(gapped, steps=2, windows=True),
                          [[1607, 1541, 66]])
 
+    def test_compact_residual(self):
+        lines = [line.replace("gatedAddAdaLnTokK", "_Z13compactNorm8KILb0ELb1EE")
+                 .replace("gatedAddAdaLnSamplesK", "_Z13compactNorm8KILb1ELb0EE")
+                 for line in diffusion_trace()]
+        self.assertEqual(diffusion_spans(lines, steps=2, windows=True), [[1615, 1725, -110]])
+        with self.assertRaisesRegex(ValueError, "unexpected diffusion block"):
+            diffusion_spans([s.replace("compactNorm8K", "other") for s in lines], steps=2, windows=True)
+
     def test_full_windows(self):
         lines = list(diffusion_trace())
         # Last attention starts at 16670. The last norm is either fused

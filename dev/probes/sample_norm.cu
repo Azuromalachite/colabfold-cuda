@@ -70,7 +70,9 @@ void compare(int n) {
     if constexpr (Compact) {
       // Exercise device-selected levels as well as direct pointers.
       const unsigned* level = (i & 1) ? offset : nullptr;
-      if (arm)
+      if (arm == 2)
+        compactNorm8K<false, true><<<n, 160>>>(level, x, y, g, ldg, s, lds, out, n, 16.f);
+      else if (arm)
         compactNorm8K<E8><<<dim3(5, n), 96>>>(level, x, y, g, ldg, s, lds, out, n, 16.f);
       else
         gatedAddAdaLnSamplesK<false, false, E8, true, float, false, TokenResidual><<<dim3(5, n), 96>>>(
@@ -99,7 +101,8 @@ void compare(int n) {
     }
   };
   // Each residual receives three updates with different conditioning.
-  for (int arm = 1; arm <= (Compact ? 1 : 4); ++arm) {
+  constexpr int compactArms = E8 ? 2 : 3;
+  for (int arm = 1; arm < (Compact ? compactArms : 5); ++arm) {
     CK(cudaMemcpy(trial, residual, 8 * len * sizeof(State), cudaMemcpyDeviceToDevice));
     for (int i = 0; i < 24; ++i) {
       run(0, i);
@@ -116,7 +119,7 @@ void compare(int n) {
   CK(cudaEventCreate(&start));
   CK(cudaEventCreate(&end));
   // Time the first four arms. The early path needs a preceding projection for useful timings.
-  constexpr int arms = Compact ? 2 : 4;
+  constexpr int arms = Compact ? compactArms : 4;
   std::vector<float> times[arms];
   for (int r = 0; r < 15; ++r) {
     for (int j = 0; j < arms; ++j) {
@@ -130,7 +133,8 @@ void compare(int n) {
       times[arm].push_back(ms * 1000 / 48);
     }
   }
-  if constexpr (Compact) printf("%d %s matched, us compact / eight consecutive", n, E8 ? "E4M3" : "half");
+  if constexpr (Compact) printf("%d %s matched, us compact / eight consecutive%s", n, E8 ? "E4M3" : "half",
+                                E8 ? "" : " / one warp per sample");
   else printf("%d %s matched, us original / grouped / grouped and coalesced / shared sigmoids", n, E8 ? "E4M3" : "half");
   for (auto& t : times) {
     std::sort(t.begin(), t.end());

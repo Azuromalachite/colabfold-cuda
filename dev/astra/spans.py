@@ -76,6 +76,9 @@ def spans(trace, *, replays_per_call=9):
 
 def diffusion_spans(trace, *, steps=200, chain=False, windows=False, full_windows=False):
     """Measure warm token intervals, individual chains or whole step windows."""
+    def is_norm(kernel):
+        return "gatedAddAdaLn" in kernel or "compactNorm8K" in kernel
+
     windows = windows or full_windows
     chain = chain or windows
     streams = defaultdict(list)
@@ -115,8 +118,8 @@ def diffusion_spans(trace, *, steps=200, chain=False, windows=False, full_window
                 raise ValueError("token attention switched streams within a step")
         block = launches[lo+1:hi+1]
         names = [name for _, _, name in block]
-        if ((not final and (len(block) != 7 or "gatedAddAdaLn" not in names[4]))
-                or "gatedAddAdaLn" not in names[1]
+        if ((not final and (len(block) != 7 or not is_norm(names[4])))
+                or not is_norm(names[1])
                 or not any(k in names[2] for k in ("upSwiglu", "tokenProduct", "streamUpK"))):
             raise ValueError(f"unexpected diffusion block at interval {i} {names}")
         if chain:
@@ -125,7 +128,7 @@ def diffusion_spans(trace, *, steps=200, chain=False, windows=False, full_window
             qkv = launches[lo-1][2] if lo else ""
             if not any(k in qkv for k in ("dgemm90", "nvjet_", "qkv", "Qkv", "gemm")):
                 raise ValueError(f"missing QKVG before attention {i}")
-            if i % 24 and (lo < 2 or "gatedAddAdaLn" not in launches[lo-2][2]):
+            if i % 24 and (lo < 2 or not is_norm(launches[lo-2][2])):
                 raise ValueError(f"unexpected launch before QKVG at attention {i}")
             block = launches[lo-1:hi+1 if final else lo+6]
             previous = block[0][0]

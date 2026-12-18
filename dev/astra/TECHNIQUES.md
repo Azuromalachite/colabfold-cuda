@@ -1546,3 +1546,55 @@ and concurrent traffic can change the observed bandwidth.
 | 639 | E4M3 | 14.855 | 14.919 | 10.25 | 1.46× |
 | 640 | half | 16.267 | 16.081 | 11.51 | 1.40× |
 | 640 | E4M3 | 14.813 | 14.838 | 10.27 | 1.44× |
+
+### Schedule compact normalization with the 114-block projection
+
+For AF3 16-bit `--approx` on 114 SMs, 19 row tiles of 160 rows times
+six column tiles fill one wave. With five samples this covers 577–608
+tokens. For this projection chain only, after the initial FP32 read,
+use one warp per sample in a 160-thread block. Each warp processes the
+same three 256-channel spans in order, preserving the reductions and
+avoiding a shared-memory barrier. Set `AF3_DISABLE_NORM5=1` to compare
+with three warps per sample in the same binary.
+
+Run `bash dev/probes/sample_norm.sh --compact 576 577 600 608 609` to
+test both sides of the dispatch boundaries. At 600 tokens the isolated
+kernel took 15.56 µs against 15.04 µs for the three-warp implementation.
+In the full production build with dependent
+launches, alternating two warmed workers gave the following fold times.
+Each arm used 11 trunk passes, 200 steps and five samples. All 19 files
+matched across arms and the published control.
+
+| Order | Three warps per sample (ms) | One warp per sample (ms) | Diffusion saved (ms) |
+| --- | ---: | ---: | ---: |
+| BAAB | 3240.35 | 3225.55 | 13.75 |
+| ABBA | 3244.75 | 3227.70 | 16.55 |
+
+The earlier launch substitution probe also saved 11.00 and 10.45 ms in
+diffusion at 588 and 606 tokens. At 576, 618 and 639 tokens it cost
+1.25, 4.15 and 0.80 ms. Keep the selection tied to the projection
+schedule. The timings alone do not identify the cause of the gain.
+
+### Validate attention counts before comparing overlap
+
+For CUDA 12.8 CUPTI traces on NEON `4bbe272d`, two folds at 600 tokens
+produced 9,694 named token attention records in default 8-bit and
+9,459 in 16-bit `--approx`. Both counts differ from the expected 9,600
+by multiples of 47, the number of four-step graph loop iterations.
+This is a tracing observation. It does not establish a change in the
+number of executed diffusion steps.
+
+Setting `AF3_LOOP_UNROLL=1` on that branch for profiling restored 9,600
+markers and allowed `dev/astra/spans.py --full-windows` to validate all
+199 warm windows in both traces. Keep the normal loop configuration
+for throughput measurements. The table compares these diagnostic runs
+with ASTRA `3458fba4` on the same H100 PCIe. The signed boundary column
+sums 4,577 intervals from the end of one residual to the start of the
+following QKVG. Negative values indicate net overlap.
+
+| Build and mode | Window total (ms) | Block spans (ms) | Signed boundaries (ms) |
+| --- | ---: | ---: | ---: |
+| ASTRA default 8-bit | 707.69 | 686.90 | +20.78 |
+| NEON default 8-bit | 629.01 | 651.00 | −21.99 |
+| ASTRA 16-bit `--approx` | 773.19 | 753.92 | +19.28 |
+| NEON 16-bit `--approx` | 698.86 | 711.02 | −12.16 |
