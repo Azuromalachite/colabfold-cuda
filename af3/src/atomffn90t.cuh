@@ -89,7 +89,7 @@ inline bool bundleSamples(int q1) {
   return q1 % (NA == 96 ? 96 : 16) == 0;
 }
 
-template <bool HAS_TR2, int NA, bool FIVE = false, bool BUNDLE = false>
+template <bool HAS_TR2, int NA, bool FIVE = false, bool BUNDLE = false, bool FOLD = false>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ LnParams p) {
 #if LF_TRI90
   static_assert(NA == 80 || NA == 96, "unsupported atom tile");
@@ -148,6 +148,10 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     store(atom, row0, r0, r1, r2, r3);
   };
 
+  // Five samples share two positions per warp. Keep one float4 gate
+  // per position and the updated FP32 activation through the FFN.
+  static_assert(!FOLD || (NA == 80 && HAS_TR2 && BUNDLE && FIVE));
+  float4 residual[RW], tg[2];
   // ---- the residual, the adaptive LayerNorm -> sX (and, HAS_TR2, the attention's output projection first)
   if constexpr (HAS_TR2) {
     // Two positions per consumer warp. At width 96 each also
@@ -159,6 +163,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
 #pragma unroll
       for (int j = 0; j < NP; ++j) {
         const int pr = bundlePosition<NA>(cwarp * RW + j % 2 * (NA / 16) + j / 2 * 5);
+        if constexpr (FOLD) tg[j] = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
         cond[j].gv = __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
         cond[j].sc = __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
         cond[j].sh = __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
@@ -212,7 +217,8 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         const float4 sh = BUNDLE ? cond[ci].sh : __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
         const float4 dv = u2f4(*reinterpret_cast<const uint2*>(sAtt + srow * L::ATT_STR + lane * 8));
         v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
-        reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
+        if constexpr (FOLD) residual[r] = v;
+        else reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v;
         float sum = (v.x + v.y) + (v.z + v.w);
 #pragma unroll
         for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
@@ -334,22 +340,29 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     }
   }
   asm volatile("bar.sync 1, 256;\n" ::: "memory");
-#pragma unroll 2
+  constexpr int epilogueRows = FOLD ? RW : 2;
+#pragma unroll epilogueRows
   for (int r = 0; r < RW; ++r) {
     const int srow = cwarp * RW + r, row = atomGlobalRow<NA, BUNDLE>(srow, a0, p.q1);
     if (row < p.A) {
       const float4 v0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
       const float4 v1 = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
-      if (p.out) {
+      if (!FOLD && p.out) {
         const __half2 q0 = __floats2half2_rn(v0.x + v1.x, v0.y + v1.y), q1 = __floats2half2_rn(v0.z + v1.z, v0.w + v1.w);
         reinterpret_cast<uint2*>(p.out + (size_t)row * 128)[lane] =
             make_uint2(*reinterpret_cast<const unsigned*>(&q0), *reinterpret_cast<const unsigned*>(&q1));
       } else {
         const int pr = BUNDLE ? bundlePosition<NA>(srow) : atomLocalRow<FIVE>(row, p.q1);
-        float4 xv = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
-        const float4 tgv = __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
-        xv.x += (v0.x + v1.x) * tgv.x; xv.y += (v0.y + v1.y) * tgv.y;
-        xv.z += (v0.z + v1.z) * tgv.z; xv.w += (v0.w + v1.w) * tgv.w;
+        float4 xv = FOLD ? residual[r] : reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
+        const float4 tgv = FOLD ? tg[r / 5] : __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
+        if (FOLD && p.out) {
+          // Match the half intermediate that QKV would have consumed.
+          const float4 yy = u2f4(make_uint2(pack2h(v0.x + v1.x, v0.y + v1.y), pack2h(v0.z + v1.z, v0.w + v1.w)));
+          xv.x += yy.x * tgv.x; xv.y += yy.y * tgv.y; xv.z += yy.z * tgv.z; xv.w += yy.w * tgv.w;
+        } else {
+          xv.x += (v0.x + v1.x) * tgv.x; xv.y += (v0.y + v1.y) * tgv.y;
+          xv.z += (v0.z + v1.z) * tgv.z; xv.w += (v0.w + v1.w) * tgv.w;
+        }
         if (p.postMask) {
           const float m = __ldg(p.postMask + pr);
           xv.x *= m; xv.y *= m; xv.z *= m; xv.w *= m;
@@ -421,7 +434,8 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
           const int pr = BUNDLE ? bundlePosition<NA>(srow) : atomLocalRow<FIVE>(row, p.q1);
           float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
           if (p.prevY) {
-            const float4 yy = u2f4(__ldg(reinterpret_cast<const uint2*>(p.prevY + (size_t)row * 128) + lane));
+            // Match the half intermediate that QKV would have consumed.
+          const float4 yy = u2f4(__ldg(reinterpret_cast<const uint2*>(p.prevY + (size_t)row * 128) + lane));
             const float4 pg = BUNDLE ? cond[r / 5].pg : __ldg(reinterpret_cast<const float4*>(p.prevGate + (size_t)pr * 128) + lane);
             v.x += yy.x * pg.x; v.y += yy.y * pg.y; v.z += yy.z * pg.z; v.w += yy.w * pg.w;
             if (p.prevMask) {

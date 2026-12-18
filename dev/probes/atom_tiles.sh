@@ -6,6 +6,7 @@
 # ATOM_GROUP=partial masks the last tile of each sample independently.
 # ATOM_GROUP=aligned|stripe|tail|offset|combined|transposed|bundle compares transposed 80/96-row schedules.
 # ATOM_CHAIN=1 times a projected FFN followed by residual QKV, with and without a mask.
+# Add ATOM_CARRY80=1 to compare the bundled residual against grouped 64-row tiles.
 # Add ATOM_ROTATE=1 to cycle over six input and conditioning sets.
 # ATOM_CHECK=1 skips timing and compares eight paths over six input sets to the 64-row reference.
 set -eu
@@ -49,4 +50,8 @@ if [[ -n ${ATOM_SPLIT:-} ]]; then
 fi
 nvcc -arch=sm_90a -O3 -std=c++17 --use_fast_math -I"$d" -Iaf3/src -Ief2/src dev/probes/atom_tiles.cu -lcuda -o "$d/probe"
 if (( !$# )); then set -- 7297 8640 9120 9121 10560 10944 15360 15840 18240; fi
+if [[ -n ${ATOM_LOCK:-} ]]; then
+  exec 9>"$ATOM_LOCK"
+  flock 9
+fi
 for atoms in "$@"; do "$d/probe" "$atoms"; done

@@ -1438,7 +1438,7 @@ inline void launchTokenProduct(const half* x, const half* w, half* out, int rows
     const int blocks = rows <= 7 * 192 ? 112 : 114;
     diffpdl::launch(diffpdl::Up, tokenProductK<true>, dim3(blocks), 512, smem, p, out, 1.f, 1.f);
   } else if constexpr (Early) {
-    // All seven row tiles fit in one wave. Wait for the norm before reading X.
+    // Seven or 21 row tiles fill one or three waves. Wait for the norm before reading X.
     diffpdl::launch(diffpdl::Projection, tokenProductK<false, false, true>, dim3(112), 512, smem, p, out, 1.f, 1.f);
   } else {
     tokenProductK<false><<<114, 512, smem, STREAM>>>(p, out, 1.f, 1.f);

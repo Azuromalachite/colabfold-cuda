@@ -593,11 +593,22 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
 
 #include "atomffn90t.cuh"
 
+inline LF_TLS bool carry80 = false;
+
 // Adjacent CTAs share one conditioning tile across five samples. Keep
 // each tile inside a sample so its conditioning row follows from grid y.
 // A final half tile is masked at rowEnd to avoid touching the next sample.
 inline bool groupAtomTiles(int A, int q1, int mode) {
   return mode == 1 && A >= 18560 && A <= 57600 && q1 % 32 == 0 && A == 5 * q1 && atomSms() == 114;
+}
+
+// groupAtomTiles checked the sample count, 32-row alignment and 114 SMs.
+// Five independent 64-row grids round up at each sample boundary.
+// The transposed tile packs 16 positions from all five samples.
+inline bool savesAtomWave(int A, int q1) {
+  const int blocks64 = 5 * ((q1 + 63) / 64);
+  const int waves80 = (A / 80 + 113) / 114;
+  return (waves80 == 3 || waves80 == 4) && blocks64 > waves80 * 114;
 }
 
 inline bool useQkvLn(int C, int Wd, size_t A) {
@@ -709,6 +720,20 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   if (tile == 80) return launchFfnT<80>(p, hasTr2);
   if (tile == 96) return launchFfnT<96>(p, hasTr2);
   if (!up && hasTr2 && groupAtomTiles(A, q1, tOn)) {
+    if (carry80 && H == 256 && (!out || folded) && savesAtomWave(A, q1)) {
+      if (out) {
+        p.postMask = foldMask;
+        *folded = true;
+      }
+      static const bool attr80 = [] {
+        CK(cudaFuncSetAttribute((atomFfn90LnTK<true, 80, true, true, true>),
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TLay<80, true>::SMEM));
+        return true;
+      }();
+      (void)attr80;
+      atomFfn90LnTK<true, 80, true, true, true><<<A / 80, 384, TLay<80, true>::SMEM, STREAM>>>(p);
+      return;
+    }
     if (folded && out && H == 256) {
       p.postMask = foldMask;
       *folded = true;

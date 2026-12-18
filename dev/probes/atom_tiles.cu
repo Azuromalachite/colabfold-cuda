@@ -102,10 +102,12 @@ int main(int argc, char** argv) {
     tileMode = 0;
   }
   const bool chain = getenv("ATOM_CHAIN") && atoi(getenv("ATOM_CHAIN"));
+  const bool carry = getenv("ATOM_CARRY80") && atoi(getenv("ATOM_CARRY80"));
+  if (carry && !chain) return 2;
   if (chain) {
     if (group || split || tileMode != 1 || !affn90::groupAtomTiles(A, q1, 1)) return 2;
     tileMode = 0;
-    group = "chain";
+    group = carry ? "carry80" : "chain";
   }
   const bool check = getenv("ATOM_CHECK") && atoi(getenv("ATOM_CHECK"));
   if (check && (chain || split || group || A % 5)) return 2;
@@ -134,19 +136,23 @@ int main(int argc, char** argv) {
   CK(cudaEventCreate(&t0));
   CK(cudaEventCreate(&t1));
   auto prev = chain ? alloc<half>(N) : nullptr;
-  for (int path = 0; path < (check ? 8 : split || chain ? 2 : 6); path++) {
+  for (int path = 0; path < (check ? 8 : carry ? 4 : split || chain ? 2 : 6); path++) {
     auto run = [&](int f, int i) {
       size_t off = (i % rotate) * cond, row = (i % rotate) * N;
       arm = f;
       auto r = z[f];
       if (chain) {
-        // Both arms use grouped tiles. Only the trial can apply the
-        // rounded residual before QKV. Paths 0 and 1 toggle the mask.
-        const float* mask = path ? m : nullptr;
+        // In carry mode compare against the production 64-row residual
+        // update. Paths 2 and 3 exercise the final, unrounded update.
+        affn90::carry80 = carry && f;
+        const float* mask = (path & 1) ? m : nullptr;
         bool folded = false;
-        affn90::runLn(r.act, y + row, g + off, s + off, b + off, prev, w, wAtt, w2, tg + off, nullptr,
-                      A, q1, H, 1e-5, false, f ? &folded : nullptr, mask);
-        if (folded != bool(f)) exit(2);
+        const bool direct = path >= 2;
+        affn90::runLn(r.act, y + row, g + off, s + off, b + off, direct ? nullptr : prev,
+                      w, wAtt, w2, tg + off, direct ? mask : nullptr, A, q1, H, 1e-5, false,
+                      !direct && (carry || f) ? &folded : nullptr, mask);
+        if (direct) return;
+        if (folded != bool(carry || f)) exit(2);
         affn90::runQkvLn(r.act, folded ? nullptr : prev, tg + off, mask, s + off, b + off, ks + off, kb + off,
                          y + row, xk + row, r.q, r.v, w, w1, w1 + 128 * 128, w2, A, q1, 1e-5, false);
       } else if (path < 2 || path >= 6)
@@ -168,6 +174,7 @@ int main(int argc, char** argv) {
     auto n = diff(z[0].act, z[1].act, N * 4) + diff(z[0].q, z[1].q, N * 4) + diff(z[0].v, z[1].v, N * 4);
     if (!tileMode) printf("group=%s sets=%d ", group, rotate);
     int tile = transposed ? affn90::atomTile(A, 1) : split ? split : (tileMode ? affn90::atomTile(A, tileMode) : 64);
+    if (carry && affn90::savesAtomWave(A, q1)) tile = 80;
     printf("A=%d tile=%d path=%d diff=%zu ", A, tile, path, n);
     fflush(stdout);
     if (n) {

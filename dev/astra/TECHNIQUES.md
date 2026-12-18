@@ -1688,3 +1688,101 @@ penalty. The traces establish an interaction with the single track.
 They do not identify the hardware resource responsible. Independent
 paired folds with concurrency on lost 17.15 and 15.70 ms respectively
 and changed the output bytes. Neither fusion is enabled.
+
+### Move the single-track launch past the two triangle products
+
+The outgoing input projection reads the original pair and writes the
+single-track logits. These logits have their own storage when the
+ordinary buffer would alias another scratch allocation. Only the
+remaining single-track work can move. Keep the existing event join
+before the next single-track update and at the end of the trunk.
+
+For AF3 on 114 SMs, defer that work until after the incoming triangle
+when the block fuses the logits and has 576–1024 tokens. The incoming
+input must see `LNH.want == false` so it cannot consume the logits
+request a second time. The standalone fallback still starts the work
+immediately. Set `AF3_DISABLE_LATE_SINGLE=1` to restore the earlier
+launch.
+
+The timing experiment tried the original launch, after outgoing,
+after incoming and after row attention. The first four comparisons
+ran all four schedules in forward and reverse order. The remaining
+comparisons ran the original and after-incoming schedules in a
+separate alternating test. Columns show milliseconds saved by the
+after-incoming schedule. Both runs timed two folds per arm after
+warmup and checked all 19 output files against 643021be.
+
+| Tokens | Mode | Trunk | Total |
+|---|---|---:|---:|
+| 400 | 16-bit approx | 2.55 | 2.80 |
+| 600 | 16-bit approx | 10.60 | 7.40 |
+| 800 | 8-bit approx | 8.10 | 13.15 |
+| 1000 | 16-bit approx | 47.85 | 46.25 |
+| 600 | 8-bit | 1.95 | −2.15 |
+| 800 | 16-bit | 11.85 | 14.70 |
+| 1000 | 8-bit | 13.00 | 10.50 |
+| 1000 | 16-bit | 26.45 | 26.80 |
+| 1200 | 8-bit approx | −7.85 | −9.85 |
+| 1400 | 16-bit approx | −10.50 | −12.65 |
+
+NEON suggested cuBLASLt tile 221 instead of 30 at stride 608.
+On this branch the two 600-token 16-bit approx fold times were
+3222.45 and 3204.25 ms with the original launch, 3214.55 and
+3196.60 ms with the later launch. CUPTI confirmed the 224×128 and
+160×128 products respectively. The dispatcher retains tile 30.
+
+### Keep the residual across an 80-row transposed atom FFN
+
+The 64-row schedule uses five independent grids. At 4832 positions
+per sample, five groups of 76 blocks need four waves on 114 SMs.
+The 80-row schedule puts the same 16 positions from all five
+samples into one block. Its 302 blocks fit in three waves. Each
+consumer warp holds ten updated activations per lane and two gate
+vectors, one per position. Intermediate blocks round the FFN
+output to half before the residual update. The final block keeps
+its unrounded sum.
+
+Restrict this to three or four waves of 80-row tiles and require
+a reduction in wave count. At 27360 rows across the five samples
+the 80-row grid fits three waves. At 27520 it needs a fourth and
+the reference is faster. Disable the path with
+`AF3_DISABLE_ATOM_CARRY80=1`. Reproduce the boundary checks with
+
+```bash
+ATOM_CHAIN=1 ATOM_ROTATE=1 ATOM_CARRY80=1 ATOM_LOCK=/tmp/cf-lock \
+  bash dev/probes/atom_tiles.sh 21760 21920 24160 27360 27520 29120 29280 32160 36480 36640
+```
+
+Paths 0 and 1 include the next QKV projection. Paths 2 and 3 time
+the final FFN alone. Odd paths apply the mask. Each arm rotates six
+input sets and checks the activation and QKV buffers before timing.
+
+### Check both schedule changes in one binary
+
+With both changes enabled, compare two timed folds per arm in
+reverse order after warmup against the same executable with
+both disable flags set. Positive numbers mean time saved. The
+first trial included 400 tokens to check the lower bound.
+
+| Tokens | Mode | Total saved (ms) |
+|---|---|---:|
+| 400 | 8-bit | −5.20 |
+| 400 | 8-bit approx | −6.75 |
+| 400 | 16-bit approx | 1.80 |
+| 600 | 8-bit approx | 9.05 |
+| 800 | 8-bit | 13.45 |
+| 800 | 16-bit approx | 34.95 |
+
+Keep the earlier launch below 576 tokens. At 600 tokens in
+16-bit approx, a separate three-way test with the atom change
+held fixed took 3217.45 ms with the original launch, 3207.95 ms
+just before the incoming output projection and 3204.05 ms just
+after it. On this PCIe card the later launch avoids overlapping
+either triangle contraction with the single track.
+
+The same shape illustrates a limit of isolated timing. Four
+warps for residual normalization saved 0.91 µs per output
+projection pair and 0.95 µs per down projection pair with
+24 weight sets in a CUDA graph. In four alternating pairs of
+full folds the diffusion time went from 1008.35 to 1008.80 ms.
+Keep five warps.

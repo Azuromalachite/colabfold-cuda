@@ -747,6 +747,7 @@ inline const uint4* lnhPacked(const half* W, const float* g, const float* b) {
   return reinterpret_cast<const uint4*>(made[key] = d);
 }
 struct LnhFuse {
+  bool afterTriangles = false;
   bool want = false;
   const half* W = nullptr; const float *g = nullptr, *b = nullptr;
   float* out = nullptr; size_t stride = 0;
@@ -761,9 +762,18 @@ inline bool lnhTake(bool fuses, Params& p) {
   p.lnhW = w; p.lnhOut = LNH.out; p.lnhStride = (long long)LNH.stride;
   return true;
 }
+inline void startSingleTrack() {
+  auto f = std::move(LNH.fork);
+  LNH = {};
+  f();
+}
 struct LnhForkAfter {
   bool on;
-  ~LnhForkAfter() { if (on) { auto f = std::move(LNH.fork); LNH = {}; f(); } }
+  ~LnhForkAfter() {
+    if (!on) return;
+    if (LNH.afterTriangles) LNH.want = false;
+    else startSingleTrack();
+  }
 };
 
 // The bf16-plane form (the path without the 8-bit forms: --no-fp8, where this card's fold fell back to triIn256K): the planes in

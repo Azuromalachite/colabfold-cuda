@@ -2458,6 +2458,11 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
 template <class T>
 void pairUpdates(float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
                  bool divide, int transitionFactor, bool releaseBetween = false) {
+  // The outgoing input still computes logits before any pair update.
+  // Leave the two products alone and overlap the single track with the grid.
+  if (tin90::LNH.want && tin90::af3 && n >= 576 && n <= 1024 && tri90::smCount() == 114 &&
+      !getenv("AF3_DISABLE_LATE_SINGLE"))
+    tin90::LNH.afterTriangles = true;
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationOutgoing", true, divide); stage("tri.out");
   tout90::FuseGin grid{};
   if constexpr (std::is_same_v<T, half>) {
@@ -2525,6 +2530,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     }
   }
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide, grid.want ? &grid : nullptr); stage("tri.in");
+  if (tin90::LNH.afterTriangles && !tin90::LNH.want) tin90::startSingleTrack();
   if (releaseBetween) releaseScratch({ "tri.", "trib." });
   // (Mol-1's PairMixer blocks carry no triangle attention, and run without it)
   bool transDone = false;
