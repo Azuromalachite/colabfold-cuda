@@ -98,42 +98,60 @@ T* alloc(size_t n, float scale = 0, float offset = 0) {
 // Skip the unused halves of E4M3 Q/K slots and the unwritten gate.
 // The four projections each occupy 256 bytes per pair in both modes.
 template <class T>
-double relativeError(const T* a, const T* b, size_t count, size_t stride = 1, size_t live = 1) {
-  const size_t chunk = std::min(count, size_t(1) << 19);
-  std::vector<T> x(chunk), y(chunk);
+__global__ void errorTerms(const T* a, const T* b, size_t count, size_t stride, size_t live, double2* terms) {
+  // One warp partial per output slot. Use a fixed order on the host as well.
   double norm = 0, err = 0;
-  for (size_t off = 0; off < count; off += chunk) {
-    const size_t m = std::min(chunk, count - off);
-    CK(cudaMemcpy(x.data(), a + off, m * sizeof(T), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(y.data(), b + off, m * sizeof(T), cudaMemcpyDeviceToHost));
-    for (size_t i = 0; i < m; ++i) {
-      if ((off + i) % stride >= live) continue;
-      const double v = float(x[i]), d = v - float(y[i]);
-      norm += v * v;
-      err += d * d;
-    }
+  const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
+  for (size_t j = tid; j < count; j += gridDim.x * blockDim.x) {
+    const size_t i = (j / live) * stride + j % live;
+    const double v = float(a[i]), d = v - float(b[i]);
+    norm += v * v;
+    err += d * d;
   }
+  for (int delta = 16; delta; delta >>= 1) {
+    norm += __shfl_down_sync(~0u, norm, delta);
+    err += __shfl_down_sync(~0u, err, delta);
+  }
+  if (!(tid & 31)) terms[tid / 32] = make_double2(norm, err);
+}
+template <class T>
+double relativeError(const T* a, const T* b, size_t count, size_t stride = 1, size_t live = 1) {
+  constexpr int blocks = 512, threads = 256;
+  std::vector<double2> host(blocks * threads / 32);
+  double2* terms;
+  CK(cudaMalloc(&terms, host.size() * sizeof(double2)));
+  const size_t active = count / stride * live + std::min(count % stride, live);
+  errorTerms<<<blocks, threads>>>(a, b, active, stride, live, terms);
+  CK(cudaGetLastError());
+  CK(cudaMemcpy(host.data(), terms, host.size() * sizeof(double2), cudaMemcpyDeviceToHost));
+  CK(cudaFree(terms));
+  double norm = 0, err = 0;
+  for (const auto& t : host) { norm += t.x; err += t.y; }
   return std::sqrt(err / norm);
 }
 #endif
-size_t diff(void* a, void* b, size_t bytes, int n = 0, int pitch = 0) {
-  size_t d = 0;
-  std::vector<uint8_t> x(1 << 20), y(x.size());
-  for (size_t off = 0; off < bytes; off += x.size()) {
-    size_t m = std::min(bytes - off, x.size());
-    CK(cudaMemcpy(x.data(), (char*)a + off, m, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(y.data(), (char*)b + off, m, cudaMemcpyDeviceToHost));
-    for (size_t i = 0; i < m; i++) {
-      if (x[i] == y[i]) continue;
-      // Only FP8 planes may differ in the sign of a padding zero.
-      // Keep every byte of the final permuted 16-column group exact.
-      if (pitch && ((x[i] | y[i]) & 127) == 0 &&
-          ((off + i) % pitch >= size_t((n + 15) / 16 * 16) ||
-           (off + i) / pitch % pitch >= size_t(n))) continue;
-      ++d;
-    }
+__global__ void countDifferences(const uint8_t* a, const uint8_t* b, size_t bytes, int n, int pitch,
+                                 unsigned long long* total) {
+  unsigned d = 0;
+  for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < bytes; i += gridDim.x * blockDim.x) {
+    if (a[i] == b[i]) continue;
+    // Only FP8 planes may differ in the sign of a padding zero.
+    // Keep every byte of the final permuted 16-column group exact.
+    if (pitch && ((a[i] | b[i]) & 127) == 0 &&
+        (i % pitch >= size_t((n + 15) / 16 * 16) || i / pitch % pitch >= size_t(n))) continue;
+    ++d;
   }
-  return d;
+  d = __reduce_add_sync(~0u, d);
+  if (!(threadIdx.x & 31) && d) atomicAdd(total, (unsigned long long)d);
+}
+size_t diff(void* a, void* b, size_t bytes, int n = 0, int pitch = 0) {
+  auto* total = alloc<unsigned long long>(1);
+  countDifferences<<<512, 256>>>((const uint8_t*)a, (const uint8_t*)b, bytes, n, pitch, total);
+  CK(cudaGetLastError());
+  unsigned long long host;
+  CK(cudaMemcpy(&host, total, sizeof(host), cudaMemcpyDeviceToHost));
+  CK(cudaFree(total));
+  return host;
 }
 // Exercise L2 from the SMs. A device-to-device copy can use a copy
 // engine and leave the hot addresses of the preceding arm intact.
@@ -216,14 +234,17 @@ int main(int argc, char** argv) {
   }
   for (bool tr : {false, true}) {
     auto run = [&](int f) {
+      // Direct calls retain default arguments even when the reference predates pitch.
       if (fp8) {
-        auto launch = f ? tin90::run : tinbase::run;
-        if (!launch(true, pair, mask, gamma, beta, wp, wg, nullptr, a[f], b[f], nullptr,
-                    n, np, tr, nullptr, bias)) exit(3);
+        const bool ok = f ? tin90::run(true, pair, mask, gamma, beta, wp, wg, nullptr, a[f], b[f], nullptr, n, np, tr, nullptr, bias)
+                          : tinbase::run(true, pair, mask, gamma, beta, wp, wg, nullptr, a[f], b[f], nullptr, n, np, tr, nullptr, bias);
+        if (!ok) exit(3);
       } else {
-        auto launch = f ? tin90::run16 : tinbase::run16;
-        if (!launch(true, pair, mask, gamma, beta, wp, wg, reinterpret_cast<bf*>(a[f]),
-                    reinterpret_cast<bf*>(b[f]), n, np, tr, nullptr, nullptr)) exit(4);
+        auto* left = reinterpret_cast<bf*>(a[f]);
+        auto* right = reinterpret_cast<bf*>(b[f]);
+        const bool ok = f ? tin90::run16(true, pair, mask, gamma, beta, wp, wg, left, right, n, np, tr, nullptr, nullptr)
+                          : tinbase::run16(true, pair, mask, gamma, beta, wp, wg, left, right, n, np, tr, nullptr, nullptr);
+        if (!ok) exit(4);
       }
     };
     run(0);

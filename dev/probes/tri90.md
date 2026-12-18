@@ -734,6 +734,31 @@ done
 Set `FLASH_STRESS=1` for repeated rescaling. For warm timings,
 unset it and set `TRI90_SOAK_MS=500`.
 
+### Check triangle projections without copying full outputs to the host
+
+`toutgin90.sh` counts differing bytes on the GPU before timing.
+The input probe still ignores only signed zero differences in the
+specified FP8 padding. In `--row-fold` mode, the GPU also computes
+double-precision partial sums for relative L2 over the live channels.
+The host reduces the partials in a fixed order. The order differs
+from a sequential CPU sum, so very small rounding differences are
+possible. The timing interval excludes both checks.
+
+For example, these checks compare the input kernel with the current
+commit and measure the folded projection with cold caches.
+
+```bash
+TIN_REF=HEAD flock /tmp/cf-lock bash dev/probes/toutgin90.sh --input 261 522 1000
+PROBE_COLD=1 flock /tmp/cf-lock bash dev/probes/toutgin90.sh --row-fold 600 1000 1400
+```
+
+On an H100 PCIe, an experimental folded projection at 1,400 tokens
+took 15.14 s with host checks and 0.69 s with device checks for the
+whole 8-bit probe process after compilation. The corresponding 16-bit
+times were 10.20 s and 0.74 s. Byte counts and reported relative errors
+agreed at 600, 1,000 and 1,400 in both modes. These timings describe
+probe turnaround only.
+
 ### Time the column transition and the next triangle input together
 
 Use this when an output layout or cache hint might change the cost
