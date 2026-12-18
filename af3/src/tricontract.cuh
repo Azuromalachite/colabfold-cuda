@@ -143,7 +143,10 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
 // The caller falls back to the ordinary strided batch on a miss.
 inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
                            const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p) {
-  const int wantTile = np == 800 ? 421 : np == 1200 ? 227 : 0;
+  const int wantTile = np == 800 ? 421 : np == 1200 ? 227 :
+                       np == 400 && ldA == 400 ? 333 :
+                       np == 608 && ldA == 608 ? 30 :
+                       np == 1008 && ldA == 1024 ? 197 : 0;
   if (getenv("AF3_DISABLE_TRI_LT")) return false;
   if (!wantTile) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l, o; cublasLtMatmulAlgo_t algo; bool ok; };

@@ -107,6 +107,37 @@ actually selects it in the full profile. Keep the shape calculation
 shared where possible. The mixed attention probe now uses the
 kernel header's `mixedCapacity` and `mixedStages` directly.
 
+### Screen BF16 triangle plans before rebuilding AF3
+
+[triangle_lt.cu](../probes/triangle_lt.cu) takes the padded matrix
+width and the input leading dimension in BF16 elements. Output
+planes stay compact. A 1,000-token 16-bit fold on the 114-SM H100
+uses width 1,008 and stride 1,024 between input rows.
+
+```bash
+work=$(mktemp -d)
+nvcc -arch=sm_90a -O2 dev/probes/triangle_lt.cu -lcublas -lcublasLt -o "$work/triangle_lt"
+for shape in "400 400" "608 608" "800 832" "1008 1024" "1200 1216" "1408 1408"; do
+  flock /tmp/cf-lock "$work/triangle_lt" $shape
+done
+```
+
+The probe requests the first 16 heuristic results with zero workspace.
+For each distinct tile it tests the first unsplit plan against
+`cublasGemmStridedBatchedEx` on all 128 planes. It prints the tile ID
+and zero-based heuristic rank only after the output bytes agree.
+Exit status 1 reports a failure, 2 invalid arguments and 3 no eligible
+plan. The ratio divides the median Ex time by the median Lt time over
+ABBA BAAB. Higher than one favors Lt.
+
+Start with varying inputs. To diagnose power sensitivity, repeat a
+shape with `--constant`. Constant data can reverse the order of the
+plans. Tile IDs and availability also depend on the CUDA library.
+For a selected width, compare full 16-bit folds with and without
+`AF3_DISABLE_TRI_LT=1` on the same build. Check the actual leading
+dimension, the requested tile and output hashes before crediting a
+gain. The switch disables all BF16 triangle Lt preferences.
+
 ### Compile several diffusion schedules at once
 
 Give each idea a directory with a replacement `norm.cuh`,

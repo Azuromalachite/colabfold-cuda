@@ -1412,7 +1412,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             tc272::contract<208, true>(C, alpha, outgoing ? a16 : b16, outgoing ? b16 : a16, pb16, n);
           else if (np8 == 272 && n > 256 && n <= 272 && tri90::smCount() == 114 && fitsSmem(tc272bf::SMEM))
             tc272bf::contract<128>(n, alpha, outgoing ? a16 : b16, outgoing ? b16 : a16, pb16);
-          else if (pitch != np8) {
+          else if (pitch != np8 || (tin90::af3 && tri90::smCount() == 114 && (np8 == 400 || np8 == 608))) {
             const auto* x = outgoing ? a16 : b16;
             const auto* y = outgoing ? b16 : a16;
             if (!bf16ContractLt(np8, pitch, abStride, np8, cs8, C, alpha, x, y, pb16))

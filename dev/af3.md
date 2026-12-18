@@ -18884,3 +18884,61 @@ All 532 output hashes matched the previous sweep.
 
 The paired measurements support a small gain at specific lengths.
 None of the four seven-size means improved in this sweep.
+
+### H100 PCIe, three more BF16 triangle contraction plans
+
+Extend the zero-workspace plan search from NEON and WARP to two
+square layouts and one layout with aligned input rows. The model
+still requests up to 16 heuristic results. Use the first match
+with no split K and no workspace, then fall back to the original
+strided batch if the tile is unavailable. The square cases now
+reach this search on the AF3 128-channel Hopper path with 114 SMs.
+
+The [standalone probe](astra/TECHNIQUES.md#screen-bf16-triangle-plans-before-rebuilding-af3)
+checked all 128 output planes against strided Ex. CUDA 12.8 offered
+eight plans per run. All 64 checks passed over the six widths from
+400 through 1,408, a second 1,200 run with constant inputs and
+2,048. At width 1,200 with stride 1,216, tile 201 took 731 µs
+against 788 for 227 with constant inputs. Varying the data reversed
+the order to 1,143 against 1,050. Keep 227 there.
+
+For each new shape, alternate four resident workers with the same
+binary. A sets `AF3_DISABLE_TRI_LT=1` and B uses the new preference.
+Each worker runs one warmup and two measured full 16-bit folds.
+Both B workers beat both A workers at every length. All 19 outputs
+matched at each length. Times saved are the difference of the
+two worker means in milliseconds.
+
+| Tokens | Matrix width | Input stride | Tile | Order | Trunk saved | Fold saved |
+|---:|---:|---:|---:|---|---:|---:|
+| 400 | 400 | 400 | 333 | BAAB | 4.45 | 4.80 |
+| 600 | 608 | 608 | 30 | BAAB | 18.43 | 11.83 |
+| 1,000 | 1,008 | 1,024 | 197 | ABBA | 32.62 | 31.35 |
+
+The new plans apply only to 16-bit contractions. Timing differences
+in the 8-bit runs give context for the variation between sweeps.
+
+NEON found tile 406 faster with fully padded output. For the compact
+layout here, compare the two plans directly on the same 1,000-token
+16-bit fold using a local test library with the same heuristic filter.
+With input plane stride 1,024 × 1,008 and output stride 1,008², ABBA
+gave 9,376.70 and 9,384.25 ms for 197 against 9,424.90 and 9,421.25 ms
+for 406. The selected tile IDs were logged and all output hashes
+matched. Keep 197 for this layout.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 output hashes matched the previous sweep.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 575.10 | 655.90 | 564.00 | 654.10 |
+| 400 | 2683.30 | 1484.50 | 1732.80 | 1473.70 | 1724.80 |
+| 600 | 5493.60 | 2950.20 | 3397.25 | 2785.60 | 3230.85 |
+| 800 | 9790.20 | 5144.15 | 6017.75 | 4778.65 | 5706.10 |
+| 1000 | 15623.00 | 8040.10 | 9370.20 | 7345.05 | 8747.85 |
+| 1200 | 23465.00 | 12002.60 | 13990.15 | 10827.80 | 12870.35 |
+| 1400 | 33648.50 | 16905.80 | 20090.65 | 15136.00 | 18525.30 |
+| Geomean | 1.0000× | 1.8681× | 1.6049× | 1.9955× | 1.6858× |
+| Change vs 5018fbb6 | | +0.05% | +0.47% | +0.06% | +0.64% |
