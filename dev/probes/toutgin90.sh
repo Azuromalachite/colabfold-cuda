@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run with bash dev/probes/toutgin90.sh [--column|--ring|--bridge|--input|--chain|--row-fold] [length ...] on Hopper.
+# Run with bash dev/probes/toutgin90.sh [--column|--ring|--bridge|--input|--pack|--chain|--row-fold] [length ...] on Hopper.
 # PROBE_REPEAT=32768 bash dev/probes/toutgin90.sh [--bridge] 522
 # checks every fused output against the reference instead of timing it.
 set -euo pipefail
@@ -15,13 +15,15 @@ if [[ -n ${PROBE_REPEAT:-} && ${1:-} == --* && $1 != --bridge ]]; then
   exit 2
 fi
 flags=()
+mode=
 bits=(8 16)
 opt=-O3
 if [[ ${1:-} == --row-fold ]]; then
   shift
   flags=(-DCHECK_ROW_FOLD)
   sed -n '/^template<bool Perm32 = false>/,/^}/p' af3/src/pair_tc5.cuh >"$d/bridge_weights.cuh"
-elif [[ ${1:-} == --input ]]; then
+elif [[ ${1:-} == --input || ${1:-} == --pack ]]; then
+  mode=$1
   shift
   flags=(-DCHECK_INPUT)
   # Compile a second copy with its own weight cache so the two
@@ -105,6 +107,10 @@ if (( ${#flags[@]} == 0 )) && [[ -n ${TOUT_REF:-} ]]; then
 fi
 nvcc "${flags[@]}" -arch=sm_90a "$opt" -std=c++17 --use_fast_math -I"$d" -I"${GOUT_SRC:-af3/src}" -Iaf3/src \
   dev/probes/toutgin90.cu -lcuda -o "$d/probe"
+if [[ ${mode:-} == --pack ]]; then
+  "$d/probe" --pack
+  exit 0
+fi
 if (( $# == 0 )); then set -- 261 390 522 600; fi
 for n in "$@"; do
   for b in "${bits[@]}"; do "$d/probe" "$n" "$b"; done

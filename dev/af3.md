@@ -19327,3 +19327,71 @@ All 266 default hashes and all 38 approximate hashes at 200 tokens matched the p
 | 1400 | 33648.50 | 16862.35 | 19950.40 | 14756.25 | 18287.95 |
 | Geomean | 1.0000× | 1.8734× | 1.6156× | 2.0358× | 1.7020× |
 | Change vs 39a4651c | | -0.87% | -0.07% | +1.25% | +0.46% |
+
+### Correct E4M3 rounding bias in AF3 triangle projections
+
+The 8-bit `--approx` path uses WARP's E4M3 layout on folded protein
+grids from 384 to 1,400 tokens on the 114-SM H100. The packing step
+reduces the error from rounding an entire weight row after folding
+the LayerNorm offset. Both triangle directions and all samples,
+diffusion steps and recycles still run. See the [packing algorithm,
+probe and throughput estimates](astra/TECHNIQUES.md#pack-folded-triangle-projections-in-e4m3).
+
+In the pilot, two warmed servers ran the same executable with
+`--approx`. The control disabled only this pack. The averages below
+come from two timed requests per arm in ABBA order.
+
+| Tokens | Control ms | E4M3 ms | Speedup |
+|---:|---:|---:|---:|
+| 400 | 1445.05 | 1426.15 | 1.0133× |
+| 800 | 4705.45 | 4633.75 | 1.0155× |
+| 1200 | 10560.35 | 10523.70 | 1.0035× |
+
+The production sweep matched all 133 pilot output hashes in
+approximate 8-bit mode. Its speedup over 33a79d32 was 1.14%.
+A separate 600-token pilot trace measured 159.3 ms across 1,184
+triangle input calls, down from 193.7 ms. The median time was
+1.39× the HBM traffic estimate for the useful data.
+
+* `dev/seedspread.py` passed against main with 12 seeds and five
+  samples at 261, 600 and 800 tokens. Mean pLDDT changes were
+  −0.04, −0.03 and −0.29. The pilot also passed at 1,400 tokens
+  with four seeds and five samples, a −0.02 change. The larger
+  cases repeat a 200-residue chain. These comparisons cover the
+  entire approximate mode. The 261-token case bypasses this pack.
+* At 600 and 800 tokens, `LF_E8_SAT=1` counted zero ceiling hits
+  in 7,340,032 weights and both triangle output planes. The
+  synthetic packing probe reduced estimated squared error from
+  53.916 to 51.871 with no increase on any of 4,096 rows.
+* AF3, AF2 and EF2 gates passed. The eight-seed ATP fallback
+  comparison matched all 123 PDB and JSON files. Mean ligand
+  bond RMS error was 0.04733 Å in both builds. Mixed jobs keep
+  the existing projection path.
+
+After timing, the release build updated help text, suppressed an
+unused-variable warning and adjusted formatting. All 1,536 GPU
+kernel bodies matched the timed build byte for byte. Only the
+string table differed in the GPU object. The rebuilt binary passed
+the AF3 gate, switched modes on 400-token requests and reproduced
+all 19 files per mode at 600 tokens in all four modes.
+
+Only approximate 8-bit runs at 400–1,400 tokens in this sweep
+use the new path. Treat shifts in the other modes as timing
+variation. The paired test above isolates the effect of packing.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 266 default hashes, all 133 approximate 16-bit hashes and the 19 approximate 8-bit hashes at 200 tokens matched the previous sweep.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 569.10 | 640.60 | 556.30 | 648.70 |
+| 400 | 2683.30 | 1448.70 | 1703.60 | 1414.50 | 1699.30 |
+| 600 | 5493.60 | 2938.00 | 3348.05 | 2693.00 | 3240.00 |
+| 800 | 9790.20 | 5105.55 | 5926.70 | 4632.55 | 5627.50 |
+| 1000 | 15623.00 | 8004.55 | 9250.50 | 7113.25 | 8640.75 |
+| 1200 | 23465.00 | 11959.40 | 13880.35 | 10527.70 | 12739.75 |
+| 1400 | 33648.50 | 16830.55 | 19906.55 | 14555.45 | 18113.90 |
+| Geomean | 1.0000× | 1.8839× | 1.6281× | 2.0589× | 1.7050× |
+| Change vs 33a79d32 | | +0.57% | +0.77% | +1.14% | +0.17% |

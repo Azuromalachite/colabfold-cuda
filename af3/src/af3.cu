@@ -315,6 +315,7 @@ static int foldMain(int argc, char** argv) {
     }
   }
   fl90::approx = approx && tin90::af3;
+  tin90::pack8 = fl90::approx && !getenv("AF3_DISABLE_TIN_E8");
   tc5a::hardwareExp = family == "af3" && !fl90::approx;
   tk90::linearPV = fl90::approx && !getenv("AF3_DISABLE_TOK_LINEAR");
   atomAggregate16 = tin90::af3 && !getenv("AF3_DISABLE_AGGR16");
@@ -1507,7 +1508,7 @@ int main(int argc, char** argv) {
     const int code = lf::standalone::main("af3", argc, argv, foldMain);
     for (int i = 1; i < argc; ++i) {
       if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-        printf("\n  --approx                 opt into approximate AF3 attention, conditioning and residual storage on supported protein grids\n"
+        printf("\n  --approx                 opt into approximate AF3 attention, triangle projections, conditioning and residual storage on supported protein grids\n"
                "                           compatible with --no-fp8, incompatible with --exact\n");
         break;
       }

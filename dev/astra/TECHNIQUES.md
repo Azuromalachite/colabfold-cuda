@@ -1066,9 +1066,10 @@ separate so a numerical change cannot hide a slower schedule.
 
 Use the usual AF3 invocation for the hardware exponential. Add
 `--approx` to opt into software exponentials on supported protein
-attention paths and grouped diffusion conditioning on eligible FP8
-grids. This includes the packed triangle exponential previously
-enabled by default. The unflagged fast path still uses mixed precision.
+attention paths, grouped diffusion conditioning, BF16 residual storage
+and E4M3 triangle projections where supported. This includes the
+packed triangle exponential previously enabled by default.
+The unflagged fast path still uses mixed precision.
 `--exact` requests float32 and conflicts with `--approx`.
 
 | Flags | FP8 allowed | AF3 experimental approximations allowed |
@@ -1443,3 +1444,51 @@ At measured 1,949 GB/s reads and 1,986 GB/s writes, moving those
 bytes through HBM would take 58.7 ms. The paired 8-bit run saved
 37.95 ms in diffusion. Cache reuse and overlap mean the HBM estimate
 is a reference for the traffic, not a measured kernel speed limit.
+
+### Pack folded triangle projections in E4M3
+
+On the 114-SM Hopper, AF3 protein jobs at 384–1,400 tokens can use
+E4M3 operands with FP32 accumulation for the triangle input
+projections and gates. This requires `--approx`, FP8 and the folded
+three-warpgroup kernel. Set `AF3_DISABLE_TIN_E8=1` before starting
+the server to isolate this change. A first use inside graph capture
+falls back to the half projection until the weights can be prepared
+outside capture.
+
+Following WARP `14c2bb6e`, each thread packs two K16 fragments per K32
+step. Permuting weight columns once puts the products in the right
+order without cross-thread shuffles. Each block loads 64 KiB of
+weights instead of 128 KiB and keeps the original shared memory
+allocation. At 600 tokens a pilot trace over 1,184 calls gave a
+median 130.3 µs versus 161.6 µs before packing.
+
+One call does 47.19 GFLOP of useful matrix work, or 33.5 µs at
+1,407 TFLOP/s. The BF16 pair read accounts for 92.16 MB and the
+two E4M3 plane writes together account for another 92.16 MB. At
+1,949 GB/s read and 1,986 GB/s write the HBM estimate is 93.7 µs.
+The measured median is 1.39× that estimate. These estimates omit
+padding, masks, the weight loads and cache effects.
+
+Folding the affine terms into the weights leaves a normalized input
+shifted by 1/4. Rounding the weights can therefore introduce a
+systematic offset. For a row of rounding errors δ, WARP's
+[error estimate](https://github.com/sokrypton/colabfold-agents/issues/1#issuecomment-7836483145)
+assumes isotropic unit-variance channels with a zero row sum before
+the shift. The objective is `(2048 Σδ² + 111 (Σδ)²) / 2032`.
+One warp per row starts at nearest rounding, considers one
+representable step per weight against the sign of the sum and
+takes the best strictly improving step. Stop after 16 steps or
+when no candidate improves the estimate.
+
+Across 57,344 rows from the trunk and confidence head, 16 steps
+reduced this estimate by 4.20%. Extending to 32 changed another
+1,108 rows and reduced the original loss by only 0.00042 percentage
+points more. FP32 and double-precision step comparisons selected
+identical final bytes at both limits with the same tie order.
+Check structure quality separately with `dev/seedspread.py`.
+
+Run `bash dev/probes/toutgin90.sh --pack` to test the production
+packing kernel without model weights. The test inverts the K
+permutation, checks nearest rounding and verifies that no synthetic
+row gets worse under the estimate. Use `LF_E8_SAT=1` separately
+from timing to inspect the weights and both output planes.

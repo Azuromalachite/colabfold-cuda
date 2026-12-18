@@ -217,7 +217,72 @@ __global__ void compareReplay(const uint4* a, const uint4* b, size_t count, unsi
 }
 #endif
 
+#ifdef CHECK_INPUT
+// Compare with independent nearest rounding in the original K order.
+// Check each row separately so a large gain cannot hide a local regression.
+#include <random>
+static int checkTinPack() {
+  constexpr int rows = 4096, cols = 128, count = rows * cols;
+  std::mt19937 rng(31);
+  std::normal_distribution<float> normal;
+  std::vector<half> w(count);
+  for (int i = 0; i < count; ++i) {
+    const int row = i / cols;
+    float x = std::ldexp(normal(rng) + (row % 3 - 1) * .25f, row % 10 - 9);
+    if (row == 0) x = 0.f;
+    if (row == 1) x = (i & 1) ? 448.f : -448.f;
+    if (row == 2) x = -.001f;
+    w[i] = __float2half(x);
+  }
+  half* weights;
+  uint8_t* codes;
+  CK(cudaMalloc(&weights, count * sizeof(half)));
+  CK(cudaMalloc(&codes, count));
+  CK(cudaMemcpy(weights, w.data(), count * sizeof(half), cudaMemcpyHostToDevice));
+  std::vector<uint8_t> result(count);
+  std::vector<double> base(rows);
+  double total[2] = {};
+  for (int corrected : {0, 1}) {
+    tin90::tinPackE8K<<<rows / 4, cols>>>(weights, codes, corrected ? 16 : 0);
+    CK(cudaGetLastError());
+    CK(cudaMemcpy(result.data(), codes, count, cudaMemcpyDeviceToHost));
+    for (int r = 0; r < rows; ++r) {
+      double sum = 0, squares = 0;
+      for (int c = 0; c < cols; ++c) {
+        // Each thread contributes a pair from either half of a 16-channel group.
+        const int offset = 16 * (c / 16) + 4 * (c % 8 / 2) + 2 * (c % 16 / 8) + c % 2;
+        const float x = __half2float(w[r * cols + c]);
+        __nv_fp8_e4m3 q;
+        q.__x = result[r * cols + offset];
+        const float y = float(q);
+        if (!std::isfinite(y) || (!corrected && y != float(__nv_fp8_e4m3(x)))) {
+          fprintf(stderr, "Invalid packed weight at row %d column %d\n", r, c);
+          return 1;
+        }
+        const double delta = double(y) - x;
+        sum += delta;
+        squares += delta * delta;
+      }
+      const double loss = (2048 * squares + 111 * sum * sum) / 2032;
+      if (!corrected) base[r] = loss;
+      else if (loss > base[r]) {
+        fprintf(stderr, "Row %d error increased from %g to %g\n", r, base[r], loss);
+        return 1;
+      }
+      total[corrected] += loss;
+    }
+  }
+  CK(cudaFree(weights));
+  CK(cudaFree(codes));
+  printf("%d rows, estimated squared error %.6f -> %.6f\n", rows, total[0], total[1]);
+  return total[1] < total[0] ? 0 : 1;
+}
+#endif
+
 int main(int argc, char** argv) {
+#ifdef CHECK_INPUT
+  if (argc == 2 && !strcmp(argv[1], "--pack")) return checkTinPack();
+#endif
   if (argc != 3) return 2;
   char* endptr;
   long length = strtol(argv[1], &endptr, 10);
