@@ -19156,3 +19156,56 @@ All 532 output hashes matched the previous sweep.
 | 1400 | 33648.50 | 16876.60 | 19945.85 | 14907.65 | 18390.30 |
 | Geomean | 1.0000× | 1.8732× | 1.6181× | 2.0033× | 1.6935× |
 | Change vs 27306602 | | -0.16% | -0.11% | -0.34% | +0.03% |
+
+### Prefetch 8-bit triangle attention bias, keys and values
+
+The 4×4 producer can start the next item's first stage before the
+previous queries are released. The stage ring already has an independent
+empty barrier. Wait for query storage only before writing new queries.
+This brings the earlier ASTRA experiment on NEON X95 into our E4M3 path.
+NEON and WARP also use this ordering. In the half path the same change
+slowed the 1,000-token paired fold by 9.55 ms, so it remains unchanged.
+
+Each default 8-bit comparison used two warmed resident workers with
+the same input and alternating worker order. All 19 files matched at
+every length. Times below are means of the two measured calls per worker.
+
+| Tokens | Order | 379fc0e5 ms | Prefetch ms | Saved ms |
+|---:|:---:|---:|---:|---:|
+| 600 | ABBA | 2963.90 | 2953.20 | 10.70 |
+| 800 | BAAB | 5000.35 | 4988.30 | 12.05 |
+| 1000 | ABBA | 8055.10 | 8031.75 | 23.35 |
+| 1200 | BAAB | 11936.95 | 11902.50 | 34.45 |
+| 1400 | ABBA | 16888.90 | 16879.10 | 9.80 |
+
+The paired gain was 0.248% by geometric mean across those five lengths.
+The independent sweep below also includes 200 and 400 tokens where
+this kernel does not run. Timing variation alone can exceed the gain.
+
+A separate CUPTI trace at 600 tokens recorded 1,184 calls to
+`streamRows8_4x4K`. Their median fell from 565.11 to 562.10 µs.
+At four heads, 600 rows, 640 padded queries and 608 padded keys,
+32 E4M3 QK channels at 1,407 TFLOP/s plus 40 half PV channels at
+743 TFLOP/s give a 143.03 µs tensor floor. The observed median is
+3.93× that floor, which excludes softmax and synchronization.
+
+At 601 tokens with ATP, eight seeds and five samples per seed,
+123 PDB and JSON files matched byte for byte. Across 40 samples
+the mean ligand bond RMS error was 0.04733 Å in both builds.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 output hashes matched the previous sweep.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 570.50 | 651.60 | 563.90 | 653.00 |
+| 400 | 2683.30 | 1464.70 | 1706.50 | 1477.10 | 1715.60 |
+| 600 | 5493.60 | 2938.20 | 3395.75 | 2793.70 | 3252.90 |
+| 800 | 9790.20 | 5106.60 | 5985.75 | 4757.20 | 5663.60 |
+| 1000 | 15623.00 | 7962.15 | 9302.60 | 7279.95 | 8689.30 |
+| 1200 | 23465.00 | 11942.15 | 13907.25 | 10699.60 | 12816.90 |
+| 1400 | 33648.50 | 16810.75 | 19943.00 | 14884.20 | 18382.55 |
+| Geomean | 1.0000× | 1.8824× | 1.6160× | 2.0061× | 1.6921× |
+| Change vs 379fc0e5 | | +0.49% | -0.13% | +0.14% | -0.08% |

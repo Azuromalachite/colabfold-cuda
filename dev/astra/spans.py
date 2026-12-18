@@ -74,8 +74,9 @@ def spans(trace, *, replays_per_call=9):
     return rows
 
 
-def diffusion_spans(trace, *, steps=200, chain=False, windows=False):
+def diffusion_spans(trace, *, steps=200, chain=False, windows=False, full_windows=False):
     """Measure warm token intervals, individual chains or whole step windows."""
+    windows = windows or full_windows
     chain = chain or windows
     streams = defaultdict(list)
     for line in trace:
@@ -94,15 +95,28 @@ def diffusion_spans(trace, *, steps=200, chain=False, windows=False):
         raise ValueError(f"expected warmup and timed calls of {count} token attentions, got {len(markers)}")
     rows = []
     warm = markers[-count:]
-    for i, ((_, stream, lo), (_, other, hi)) in enumerate(zip(warm, warm[1:])):
-        if i % 24 == 23 or (chain and i < 24):
+    for i, (_, stream, lo) in enumerate(warm):
+        final = i % 24 == 23
+        if (final and not full_windows) or (chain and i < 24):
             continue
-        if stream != other:
-            raise ValueError("token attention switched streams within a step")
         launches = streams[stream]
+        if final:
+            # Final residual and layer norm can be fused or separate.
+            tail = [name for _, _, name in launches[lo+5:lo+7]]
+            if tail and "addLnHalf768K" in tail[0]:
+                hi = lo + 5
+            elif len(tail) == 2 and "addGatedStridedK" in tail[0] and "layerNormSlowK" in tail[1]:
+                hi = lo + 6
+            else:
+                raise ValueError(f"unexpected final normalization at attention {i} {tail}")
+        else:
+            _, other, hi = warm[i+1]
+            if stream != other:
+                raise ValueError("token attention switched streams within a step")
         block = launches[lo+1:hi+1]
         names = [name for _, _, name in block]
-        if (len(block) != 7 or any("gatedAddAdaLn" not in names[j] for j in (1, 4))
+        if ((not final and (len(block) != 7 or "gatedAddAdaLn" not in names[4]))
+                or "gatedAddAdaLn" not in names[1]
                 or not any(k in names[2] for k in ("upSwiglu", "tokenProduct", "streamUpK"))):
             raise ValueError(f"unexpected diffusion block at interval {i} {names}")
         if chain:
@@ -113,7 +127,7 @@ def diffusion_spans(trace, *, steps=200, chain=False, windows=False):
                 raise ValueError(f"missing QKVG before attention {i}")
             if i % 24 and (lo < 2 or "gatedAddAdaLn" not in launches[lo-2][2]):
                 raise ValueError(f"unexpected launch before QKVG at attention {i}")
-            block = launches[lo-1:lo+6]
+            block = launches[lo-1:hi+1 if final else lo+6]
             previous = block[0][0]
             if any(end < start or end > block[-1][1] for start, end, _ in block):
                 raise ValueError(f"invalid chain boundary at attention {i}")
@@ -134,7 +148,7 @@ def diffusion_spans(trace, *, steps=200, chain=False, windows=False):
                 boundaries_ns += start - last
             last = block[-1][1]
             spans_ns += sum(elapsed)
-            if i % 24 == 22:
+            if i % 24 == (23 if full_windows else 22):
                 if last - first != spans_ns + boundaries_ns:
                     raise ValueError(f"inconsistent step window at attention {i}")
                 rows.append([last - first, spans_ns, boundaries_ns])
@@ -218,6 +232,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--opm", action="store_true", help="measure 44 dual-normalized 16-bit OPM blocks")
     mode.add_argument("--gaps", action="store_true", help="split diffusion kernel gaps by step boundary")
+    mode.add_argument("--full-windows", action="store_true", help="include all 24 blocks through the final layer norm")
     mode.add_argument("--windows", action="store_true", help="include signed scheduling gaps between chains")
     mode.add_argument("--chain", action="store_true", help="measure QKVG start to second residual completion")
     mode.add_argument("--diffusion", action="store_true", help="measure 24-block token transformer steps")
@@ -228,7 +243,7 @@ def main():
         print("trace path blocks outputs elapsed_ms mean_us")
     elif args.gaps:
         print("trace window intervals elapsed_ms covered_ms gap_ms gaps median_gap_ns")
-    elif args.windows:
+    elif args.windows or args.full_windows:
         print("trace windows boundaries elapsed_ms spans_ms signed_boundaries_ms")
     elif args.diffusion or args.chain:
         stages = "out norm1 up down norm2 qkvg tok".split()
@@ -255,9 +270,9 @@ def main():
                               f"{(elapsed-gap)/1e6:.3f}", f"{gap/1e6:.3f}",
                               len(gaps), median(gaps) if gaps else 0)
                     continue
-                if args.windows:
-                    rows = diffusion_spans(trace, windows=True)
-                    print(path, len(rows), 22 * len(rows), *(f"{sum(col)/1e6:.4f}" for col in zip(*rows)))
+                if args.windows or args.full_windows:
+                    rows = diffusion_spans(trace, windows=True, full_windows=args.full_windows)
+                    print(path, len(rows), (23 if args.full_windows else 22) * len(rows), *(f"{sum(col)/1e6:.4f}" for col in zip(*rows)))
                     continue
                 if args.diffusion or args.chain:
                     rows = diffusion_spans(trace, chain=args.chain)

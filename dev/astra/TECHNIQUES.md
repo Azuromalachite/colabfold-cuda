@@ -1346,3 +1346,36 @@ At 400 tokens the full build saved 15.05 ms in default 8-bit and
 14.40 ms in 16-bit. The split build saved 13.45 and 15.20 ms.
 Each comparison used a warm call per worker and the order BAAB,
 where B selects six groups. All 19 files matched between workers.
+
+### Include the last token block in diffusion timings
+
+Use `python3 dev/astra/spans.py --full-windows TRACE...` to measure
+from the first QKVG start to the last normalization end of each warm
+step. This includes the 24th block. Its final normalization may use
+`addLnHalf768K` or the two launches `addGatedStridedK` and
+`layerNormSlowK`. An unknown or incomplete ending raises an error.
+The original `--windows` still measures the first 23 blocks.
+
+Across 18 saved traces, the 199 warm windows each contained 23 signed
+boundaries, for 4,577 per fold. For example, at 600 tokens in default
+8-bit, ASTRA 89f43453 spent 709.13 ms in these windows including
+25.57 ms of positive net gaps. NEON 28f47cf6 spent 631.47 ms with
+11.78 ms of net overlap. Summing isolated kernels hides this difference.
+
+### Separate kernel layout from numerical changes
+
+At 400 tokens, a one-warp-per-sample normalization adapted from NEON
+ran 9,400 times per trace with the original FP32 gate sigmoid and
+reduction order. It produced identical files but saved only 0.30 and
+1.10 ms of diffusion time in default 8-bit and 16-bit. At 600 the same
+layout cost 3.05 and 9.00 ms. Compare with two resident workers
+alternating ABBA or BAAB after a warmup each.
+
+In a separate trial, raising the approximate packed exponent intercept
+from 1536 to 1792, the peak offset from 7 to 11, and the divisors of
+both V and the constant columns from 16 to 256 reduced rescaling.
+The five-length 600–1,400 sweep with early K/V transfers gained only
+0.46% and 0.22% against 379fc0e5 in approximate 8-bit and 16-bit.
+At 800 tokens the five-sample mean chain pLDDT changed by −1.07 and
+−2.65. This single-seed comparison cannot establish accuracy. Keep
+the original scaling pending stronger evidence.

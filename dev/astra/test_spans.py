@@ -144,6 +144,23 @@ class DiffusionSpanTest(unittest.TestCase):
         self.assertEqual(diffusion_spans(gapped, steps=2, windows=True),
                          [[1607, 1541, 66]])
 
+    def test_full_windows(self):
+        lines = list(diffusion_trace())
+        # Last attention starts at 16670. The last norm is either fused
+        # with the residual or follows it as a separate kernel.
+        for i, name in enumerate(("out", "gatedAddAdaLnTokK", "upSwiglu", "down"), 1):
+            t = 16670 + 10 * i
+            lines.append(f"{t} {t+15} 6 0 1 1 {name}")
+        fused = lines + ["16720 16735 6 0 1 1 addLnHalf768K"]
+        split = lines + ["16720 16735 6 0 1 1 addGatedStridedK",
+                         "16730 16745 6 0 1 1 layerNormSlowK"]
+        self.assertEqual(diffusion_spans(reversed(fused), steps=2, full_windows=True),
+                         [[1685, 1800, -115]])
+        self.assertEqual(diffusion_spans(split, steps=2, full_windows=True),
+                         [[1695, 1810, -115]])
+        with self.assertRaisesRegex(ValueError, "final normalization"):
+            diffusion_spans(split[:-1], steps=2, full_windows=True)
+
     def test_chain(self):
         lines = list(diffusion_trace())[:2 * 24 * 7]
         rows = diffusion_spans(reversed(lines), steps=2, chain=True)

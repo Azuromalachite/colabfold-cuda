@@ -633,15 +633,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       int q0, row0, h; bool isTrip;
       const uint32_t qDst = su(smem) + O_Q;
       for (int k = 0; itemAt(k, q0, row0, h, isTrip); ++k) {
-        if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
-        barExpect(qFull, isTrip ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
-        tma3(qDst,              &p.mq8, qFull, h * D, q0,          row0);
-        tma3(qDst + Q_TILE,     &p.mq8, qFull, h * D, q0 + BQ,     row0);
-        tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0 + 2 * BQ, row0);
-        if (!isTrip) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + 3 * BQ, row0);
         const uint32_t stgBytes = isTrip ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
-#pragma unroll 1
-        for (int t = 0; t < tiles; ++t, ++u) {
+        auto loadStage = [&](int t) {
           const int s = (int)(u % NST);
           if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
           const uint32_t st = su(smem) + (uint32_t)s * STG;
@@ -652,7 +645,18 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           if (!isTrip) tma3(st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h);
           tma3(st + 4 * BIAS_B,       &p.mk8, full + s, 2 * Wd + h*D, t * BK,      row0);
           tma3(st + 4 * BIAS_B+K_BLK, &p.mq,  full + s, 2 * Wd + h*D, t * BK,      row0);
-        }
+        };
+        // Bias and K/V use the stage ring independently of query storage.
+        loadStage(0);
+        ++u;
+        if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
+        barExpect(qFull, isTrip ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
+        tma3(qDst,              &p.mq8, qFull, h * D, q0,          row0);
+        tma3(qDst + Q_TILE,     &p.mq8, qFull, h * D, q0 + BQ,     row0);
+        tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0 + 2 * BQ, row0);
+        if (!isTrip) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + 3 * BQ, row0);
+#pragma unroll 1
+        for (int t = 1; t < tiles; ++t, ++u) loadStage(t);
       }
     }
     return;
