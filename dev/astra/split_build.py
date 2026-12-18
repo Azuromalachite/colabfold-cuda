@@ -100,7 +100,7 @@ def prepare(work, overlay=None):
     for p in src.iterdir():
         if not (ROOT / 'af3/src' / p.name).is_file():
             p.unlink()
-    for name in ('flash', 'diffpdl', 'common', 'flash_tc5', 'trans90', 'gout90'):
+    for name in ('flash', 'diffpdl', 'common', 'flash_tc5', 'trans90', 'gout90', 'gin90'):
         files[name] = (src / (name + '.cuh')).read_text()
     return files
 
@@ -201,7 +201,10 @@ def device_sources(files):
     glu += section(files['glu90'], 'constexpr int F8_KC', 'inline bool use8(')
     ring = files['goutring90']
     column = common + section(files['trans90'], '#include <cuda.h>', '__global__ void __launch_bounds__(NTHR64,')
-    column += '}\n#define LF_GIN90 LF_TR90\nnamespace gout90 {\nconstexpr int C = 128;\n'
+    column += '}\n#define LF_GIN90 LF_TR90\n'
+    # The column down-projection imports tr90::mma128e8 from gin90.
+    column += section(files['gin90'], 'namespace tr90 {', '\n#endif') + '\n'
+    column += 'namespace gout90 {\nconstexpr int C = 128;\n'
     column += section(files['gout90'], 'struct LayT {', 'template <bool RELU, int PACK')
     column += 'namespace ring {\n' + section(ring, 'struct Params :', '__global__ void packF16RingFoldK')
     column += section(ring, 'constexpr float HiddenScale', '__global__ void scalesK')

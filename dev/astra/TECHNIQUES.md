@@ -1492,3 +1492,57 @@ packing kernel without model weights. The test inverts the K
 permutation, checks nearest rounding and verifies that no synthetic
 row gets worse under the estimate. Use `LF_E8_SAT=1` separately
 from timing to inspect the weights and both output planes.
+
+### Load eight BF16 residual channels together
+
+The FP32 diffusion path splits each lane's eight channels between
+two spans of 128. Each span uses a full 16-byte load per lane.
+With BF16 state, one lane can instead read eight neighboring
+channels with that same instruction. The gate, scale, shift and
+update also fit in one load each. A lane adds its two local groups
+of four, then combines lanes with XOR 16, 8, 4, 2 and 1. This
+reproduces the FP32 addition order in the existing BF16 path.
+
+The compact layout requires five samples and 768 channels. Keep
+the first update on the existing path because it reads FP32.
+The 46 updates between that read and the final FP32 output can
+use the wider accesses. Both conditioning strides must be divisible
+by eight. The scratch buffers are aligned and block offsets and
+row strides are multiples of 768. This change uses no additional
+rounding. It runs only with the existing approximate BF16 state
+at 384–640 tokens on the 114-SM H100. To compare in one binary,
+set `AF3_DISABLE_NORM8=1` on the control server.
+
+Run `bash dev/probes/sample_norm.sh --compact 384 400 417 522 599 600 639 640`
+to compare each updated residual and normalized output after each
+of 24 updates. The probe alternates a device level offset with
+direct pointers. The H100 build used 32 registers instead of 40
+in each output mode, with no spills. The probe also matched at
+800, 1,000 and 1,400 tokens, outside the selected range.
+
+The table reports median microseconds per launch over 15 batches
+of 48, alternating control and candidate. The bandwidth estimate
+counts four bytes per value for state and update reads and 6/5
+bytes for shared conditioning reads, assuming reuse across samples.
+Writes cost four bytes per value for half output or three for E4M3.
+The estimate uses 1,949 GB/s reads and 1,986 GB/s writes. L2 hits
+and concurrent traffic can change the observed bandwidth.
+
+| Tokens | Output | Original µs | Wide µs | HBM estimate µs | Wide / estimate |
+|---:|:---|---:|---:|---:|---:|
+| 384 | half | 11.442 | 11.001 | 6.90 | 1.59× |
+| 384 | E4M3 | 10.803 | 10.243 | 6.16 | 1.66× |
+| 400 | half | 11.911 | 11.445 | 7.19 | 1.59× |
+| 400 | E4M3 | 11.227 | 10.693 | 6.42 | 1.67× |
+| 417 | half | 12.242 | 11.765 | 7.50 | 1.57× |
+| 417 | E4M3 | 11.504 | 10.937 | 6.69 | 1.63× |
+| 522 | half | 14.066 | 13.643 | 9.39 | 1.45× |
+| 522 | E4M3 | 13.023 | 12.935 | 8.38 | 1.54× |
+| 599 | half | 15.453 | 15.194 | 10.77 | 1.41× |
+| 599 | E4M3 | 14.196 | 14.225 | 9.61 | 1.48× |
+| 600 | half | 15.348 | 15.034 | 10.79 | 1.39× |
+| 600 | E4M3 | 13.993 | 14.053 | 9.63 | 1.46× |
+| 639 | half | 16.371 | 16.118 | 11.49 | 1.40× |
+| 639 | E4M3 | 14.855 | 14.919 | 10.25 | 1.46× |
+| 640 | half | 16.267 | 16.081 | 11.51 | 1.40× |
+| 640 | E4M3 | 14.813 | 14.838 | 10.27 | 1.44× |

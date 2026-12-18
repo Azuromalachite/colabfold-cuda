@@ -19395,3 +19395,55 @@ All 266 default hashes, all 133 approximate 16-bit hashes and the 19 approximate
 | 1400 | 33648.50 | 16830.55 | 19906.55 | 14555.45 | 18113.90 |
 | Geomean | 1.0000× | 1.8839× | 1.6281× | 2.0589× | 1.7050× |
 | Change vs 33a79d32 | | +0.57% | +0.77% | +1.14% | +0.17% |
+
+### H100 PCIe, vectorized BF16 diffusion state in AF3 `--approx`
+
+At 384–640 tokens, each lane handles eight consecutive BF16
+channels per residual update. This halves the number of load
+instructions for the state without changing the order of the
+FP32 sums. The [kernel notes](astra/TECHNIQUES.md#load-eight-bf16-residual-channels-together)
+include the hardware estimates and a reproduction command.
+
+Both resident servers used the same production binary with
+five samples and `--approx`. A used `AF3_DISABLE_NORM8=1`.
+Each pair had one warm-up per worker followed by ABBA or BAAB.
+The table averages both orders, four timed requests per arm.
+All 19 outputs matched at each point in both orders.
+
+| Tokens | Bits | Control ms | Wide ms | Diffusion saved ms | Overall speed change |
+|---:|---:|---:|---:|---:|---:|
+| 400 | 8 | 1429.53 | 1422.75 | 6.20 | +0.476% |
+| 400 | 16 | 1688.58 | 1683.03 | 4.85 | +0.330% |
+| 600 | 8 | 2706.68 | 2702.52 | 4.45 | +0.154% |
+| 600 | 16 | 3245.38 | 3241.60 | 3.42 | +0.116% |
+
+The second 600-token 16-bit comparison tied on total time.
+The 800-token development screen was slower by 6.10 and 9.75 ms
+in 8-bit and 16-bit respectively. The production version leaves
+that size alone. Separate sweeps below include run-to-run variation
+even at unchanged sizes and in both default modes.
+
+AF3, AF2 and EF2 gates passed. The eight-seed ATP fallback test
+matched all 123 files. The split build now includes the FP8 helper
+from gin90 in its column unit. A column edit and its reversal
+relinked in 6.88 and 6.91 seconds with identical driver and
+attention objects. All 38 outputs in a separate split-build
+400-token control matched the previous release in both approximate
+modes.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 output files matched db582e5d byte for byte.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 573.00 | 653.80 | 562.10 | 646.50 |
+| 400 | 2683.30 | 1474.50 | 1708.70 | 1437.00 | 1665.40 |
+| 600 | 5493.60 | 2955.40 | 3394.40 | 2710.45 | 3207.40 |
+| 800 | 9790.20 | 5111.20 | 5975.40 | 4632.60 | 5614.85 |
+| 1000 | 15623.00 | 8016.55 | 9294.15 | 7096.10 | 8628.55 |
+| 1200 | 23465.00 | 11965.95 | 13924.35 | 10526.55 | 12729.80 |
+| 1400 | 33648.50 | 16860.50 | 19945.60 | 14562.80 | 18283.55 |
+| Geomean | 1.0000× | 1.8745× | 1.6153× | 2.0499× | 1.7120× |
+| Change vs db582e5d | | -0.50% | -0.78% | -0.44% | +0.41% |

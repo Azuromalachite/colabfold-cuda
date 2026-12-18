@@ -45,8 +45,9 @@ bool equalBytes(void* a, void* b, size_t bytes) {
   return left == right;
 }
 
-template <bool E8>
+template <bool E8, bool Compact>
 void compare(int n) {
+  using State = std::conditional_t<Compact, __nv_bfloat16, float>;
   constexpr int ldg = 48 * 768, lds = 96 * 768;
   const int rows = 5 * n;
   const size_t len = rows * 768;
@@ -57,43 +58,54 @@ void compare(int n) {
   unsigned startRow = n;
   CK(cudaMemcpy(offset, &startRow, sizeof(startRow), cudaMemcpyHostToDevice));
   auto gate = init<half>(2 * n * ldg), affine = init<half>(2 * n * lds), updates = init<half>(8 * len);
-  auto residual = init<float>(8 * len), trial = init<float>(8 * len);
+  auto residual = init<State>(8 * len), trial = init<State>(8 * len);
   auto ref = init<half>(8 * len), candidate = init<half>(8 * len);
   auto run = [&](int arm, int i) {
     size_t off = (i % 8) * len;
-    float* x = (arm ? trial : residual) + off;
+    State* x = (arm ? trial : residual) + off;
     half* out = (arm ? candidate : ref) + off;
     half* y = updates + off;
     half* g = gate + i % 24 * 1536;
     half* s = affine + i % 24 * 3072;
-    if (!arm) {
-      g += size_t(n) * ldg;
-      s += size_t(n) * lds;
-    }
-    const unsigned* level = arm ? offset : nullptr;
-    if (arm == 4) {
-      gatedAddAdaLnSamplesK<false, false, E8, true, float, true><<<n, 480>>>(
-          level, x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
-    } else if (arm == 3) {
-      gatedAddAdaLnSamplesK<false, false, E8, false, float, true><<<n, 480>>>(
-          level, x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
-    } else if (arm == 2) {
-      gatedAddAdaLnSamplesK<false, false, E8><<<dim3(5, n), 96>>>(
-          level, x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+    if constexpr (Compact) {
+      // Exercise device-selected levels as well as direct pointers.
+      const unsigned* level = (i & 1) ? offset : nullptr;
+      if (arm)
+        compactNorm8K<E8><<<dim3(5, n), 96>>>(level, x, y, g, ldg, s, lds, out, n, 16.f);
+      else
+        gatedAddAdaLnSamplesK<false, false, E8, true, float, false, TokenResidual><<<dim3(5, n), 96>>>(
+            level, TokenResidual{nullptr, x}, y, g, ldg, s, s + 768, lds, out, n,
+            nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
     } else {
-      auto kernel = arm ? groupOnly<half, half, false, 6, E8> : gatedAddAdaLnVecK<half, half, false, 6, E8>;
-      kernel<<<arm ? dim3(5, n) : dim3(rows), 96>>>(
-          level, x, y, g, ldg, s, s + 768, lds, out, 768, n, false, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+      if (!arm) {
+        g += size_t(n) * ldg;
+        s += size_t(n) * lds;
+      }
+      const unsigned* level = arm ? offset : nullptr;
+      if (arm == 4) {
+        gatedAddAdaLnSamplesK<false, false, E8, true, float, true><<<n, 480>>>(
+            level, x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+      } else if (arm == 3) {
+        gatedAddAdaLnSamplesK<false, false, E8, false, float, true><<<n, 480>>>(
+            level, x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+      } else if (arm == 2) {
+        gatedAddAdaLnSamplesK<false, false, E8><<<dim3(5, n), 96>>>(
+            level, x, y, g, ldg, s, s + 768, lds, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+      } else {
+        auto kernel = arm ? groupOnly<half, half, false, 6, E8> : gatedAddAdaLnVecK<half, half, false, 6, E8>;
+        kernel<<<arm ? dim3(5, n) : dim3(rows), 96>>>(
+            level, x, y, g, ldg, s, s + 768, lds, out, 768, n, false, nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+      }
     }
   };
   // Each residual receives three updates with different conditioning.
-  for (int arm : {1, 2, 3, 4}) {
-    CK(cudaMemcpy(trial, residual, 8 * len * sizeof(float), cudaMemcpyDeviceToDevice));
+  for (int arm = 1; arm <= (Compact ? 1 : 4); ++arm) {
+    CK(cudaMemcpy(trial, residual, 8 * len * sizeof(State), cudaMemcpyDeviceToDevice));
     for (int i = 0; i < 24; ++i) {
       run(0, i);
       run(arm, i);
       size_t off = (i % 8) * len;
-      if (!equalBytes(residual + off, trial + off, len * sizeof(float)) ||
+      if (!equalBytes(residual + off, trial + off, len * sizeof(State)) ||
           !equalBytes(ref + off, candidate + off, len * (E8 ? 1 : 2))) {
         fprintf(stderr, "mismatch at %d tokens, E8=%d arm=%d update=%d\n", n, E8, arm, i);
         exit(1);
@@ -104,10 +116,11 @@ void compare(int n) {
   CK(cudaEventCreate(&start));
   CK(cudaEventCreate(&end));
   // Time the first four arms. The early path needs a preceding projection for useful timings.
-  std::vector<float> times[4];
+  constexpr int arms = Compact ? 2 : 4;
+  std::vector<float> times[arms];
   for (int r = 0; r < 15; ++r) {
-    for (int j = 0; j < 4; ++j) {
-      int arm = r % 2 ? 3 - j : j;
+    for (int j = 0; j < arms; ++j) {
+      int arm = r % 2 ? arms - 1 - j : j;
       CK(cudaEventRecord(start));
       for (int i = 0; i < 48; ++i) run(arm, i);
       CK(cudaEventRecord(end));
@@ -117,7 +130,8 @@ void compare(int n) {
       times[arm].push_back(ms * 1000 / 48);
     }
   }
-  printf("%d %s matched, us original / grouped / grouped and coalesced / shared sigmoids", n, E8 ? "E4M3" : "half");
+  if constexpr (Compact) printf("%d %s matched, us compact / eight consecutive", n, E8 ? "E4M3" : "half");
+  else printf("%d %s matched, us original / grouped / grouped and coalesced / shared sigmoids", n, E8 ? "E4M3" : "half");
   for (auto& t : times) {
     std::sort(t.begin(), t.end());
     printf(" %.3f", t[7]);
@@ -133,6 +147,11 @@ void compare(int n) {
 int main(int argc, char** argv) {
   int n = argc == 2 ? atoi(argv[1]) : 0;
   if (n <= 0 || n > 4096) return 2;
-  compare<false>(n);
-  compare<true>(n);
+  if (std::getenv("PROBE_COMPACT")) {
+    compare<false, true>(n);
+    compare<true, true>(n);
+  } else {
+    compare<false, false>(n);
+    compare<true, false>(n);
+  }
 }

@@ -34,6 +34,7 @@ class SplitBuildTest(unittest.TestCase):
                 grid, tok, glu, ring = [p.read_text() for p in sb.units(work, files, 'af3.o', 'attention.o')]
             self.assertIn('const __grid_constant__ fl90::Params', grid)
             self.assertIn('const __grid_constant__ gout90::ring::Params', ring)
+            self.assertLess(ring.index('void mma128e8('), ring.index('using tr90::mma128e8;'))
             self.assertNotIn('void packF16RingFoldK', ring)
             self.assertIn('diffpdl::depend()', tok)
             self.assertNotIn('void flash90K(', tok)
