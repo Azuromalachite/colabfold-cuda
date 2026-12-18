@@ -1439,10 +1439,16 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   bool fusedIn = false;
   if constexpr (std::is_same_v<T, half>)
     fusedIn = !opm8 && !lnGiven && gopm::hasPlain(Cm, O) && !hasW(pre + ".leftProjectionBias");
+  const int Sp16 = ((S + 63) / 64) * 64, nPad8 = ((n + 7) / 8) * 8;
+  const size_t paddedLR = (size_t)(nPad8 + n) * O * Sp16;
+  const bool fuse16 = std::is_same_v<T, half> && !opm8 && lnGiven && tin90::af3 && !sharded(t)
+                    && !hasW(pre + ".leftProjectionBias") && !hasW(pre + ".rightProjectionBias")
+                    && opm16Fused90::canRun(t.p16, n, S, Cm, O, C) && roomFor(paddedLR * sizeof(half), {"opm.lr"});
+  fusedIn |= fuse16;
   T* ln = (lnGiven || fusedIn || opm8) ? lnGiven : scratch<T>("opm.ln", brows * Cm);
   uint8_t* Lt8 = nullptr; uint8_t* Rt8 = nullptr;
-  T* lr = opm8 ? nullptr : scratch<T>("opm.lr", 2 * rows * O);
-  T* L = lr; T* R = lr ? lr + rows * O : nullptr;
+  T* lr = opm8 ? nullptr : scratch<T>("opm.lr", fuse16 ? paddedLR : 2 * rows * O);
+  T* L = lr; T* R = lr ? lr + (fuse16 ? (size_t)nPad8 * O * Sp16 : rows * O) : nullptr;
   if (opm8) {
     if constexpr (std::is_same_v<T, half>) {
       uint8_t* lr8 = scratch<uint8_t>("opm.lr8", (size_t)2 * n * O * Sp8);
@@ -1458,7 +1464,8 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     if constexpr (std::is_same_v<T, half>) {
       std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
                                                            {pre + ".rightProjection", Cm * O, false}});
-      gopm::runPlain(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), Wh(w), Wh(w) + (size_t)Cm * O,
+      if (fuse16) gopm::runPlain16Trans(lnGiven, Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, L, R, S, Sp16, n, nPad8);
+      else gopm::runPlain(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), Wh(w), Wh(w) + (size_t)Cm * O,
                      t.msaMask, L, R, rows);
     }
   } else {
@@ -1512,6 +1519,14 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
                         CUDA_R_16F, K, &zero, X, CUDA_R_32F, n * C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         WITH_PT(t.p16, opmAddK<PT><<<blocks((C & 3) == 0 ? ((size_t)bi * n * (C >> 2)) : ((size_t)bi * n * C)), 256, 0, STREAM>>>(pairBase(t), X, W(pre + ".outputB"), norm, i0, bi, n, C, after));
       }
+      return;
+    }
+  }
+  if constexpr (std::is_same_v<T, half>) {
+    if (fuse16) {
+      const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
+      opm16Fused90::run(L, R, Wh(pre + ".outputW"), W(pre + ".outputB"), norm, pairBase(t), n, nPad8, Sp16,
+                        std::ldexp(1.f, -shift), std::ldexp(1.f, shift), after);
       return;
     }
   }

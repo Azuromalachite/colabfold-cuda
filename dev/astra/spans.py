@@ -148,16 +148,52 @@ def diffusion_gaps(trace, *, steps=200):
     return rows
 
 
+def opm_spans(trace):
+    """Check dual-normalized 16-bit AF3 blocks and report the last full fold."""
+    markers = ("layerNormDualK", "inK16TiledTrans", "opm16FusedK", "opmOut90K")
+    launches = []
+    for line in trace:
+        start, end, stream, _, _, _, name = line.split()
+        for key in markers:
+            if key in name:
+                launches.append((int(start), int(end), stream, key))
+                break
+    launches.sort()
+    starts = [i for i, event in enumerate(launches) if event[3] == markers[0]]
+    if len(starts) < 88 or len(starts) % 44 or starts[0] != 0:
+        raise ValueError(f"expected warmup and timed calls of 44 dual norms, got {len(starts)}")
+    rows = []
+    for i, (lo, hi) in enumerate(zip(starts, starts[1:] + [len(launches)])):
+        block = launches[lo:hi]
+        if any(end < start or stream != block[0][2] for start, end, stream, _ in block):
+            raise ValueError(f"inconsistent OPM stream or duration in block {i}")
+        names = [name for _, _, _, name in block[1:]]
+        if names == list(markers[1:3]):
+            kind = "fused"
+        elif names and all(name == markers[3] for name in names):
+            kind = "chunked"
+        else:
+            raise ValueError(f"unexpected OPM markers in block {i} {names}")
+        outputs = 1 if kind == "fused" else len(names)
+        if rows and (kind, outputs) != rows[0][:2]:
+            raise ValueError(f"OPM schedule changed in block {i}")
+        rows.append((kind, outputs, block[-1][1] - block[0][0]))
+    return rows[-44:]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("traces", nargs="+", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--opm", action="store_true", help="measure 44 dual-normalized 16-bit OPM blocks")
     mode.add_argument("--gaps", action="store_true", help="split diffusion kernel gaps by step boundary")
     mode.add_argument("--diffusion", action="store_true", help="measure 24-block token transformer steps")
     mode.add_argument("--replays-per-call", type=int, choices=(9, 10), default=9,
                       help="trunk replays per fold (10 for first-pass capture), always measure the last nine")
     args = parser.parse_args()
-    if args.gaps:
+    if args.opm:
+        print("trace path blocks outputs elapsed_ms mean_us")
+    elif args.gaps:
         print("trace window intervals elapsed_ms covered_ms gap_ms gaps median_gap_ns")
     elif args.diffusion:
         stages = "out norm1 up down norm2 qkvg tok".split()
@@ -167,6 +203,12 @@ def main():
     for path in args.traces:
         try:
             with path.open() as trace:
+                if args.opm:
+                    rows = opm_spans(trace)
+                    elapsed = sum(t for _, _, t in rows)
+                    print(path, rows[0][0], len(rows), sum(n for _, n, _ in rows),
+                          f"{elapsed/1e6:.3f}", f"{elapsed/len(rows)/1000:.1f}")
+                    continue
                 if args.gaps:
                     for window, intervals in diffusion_gaps(trace).items():
                         elapsed = sum(t for t, _ in intervals)

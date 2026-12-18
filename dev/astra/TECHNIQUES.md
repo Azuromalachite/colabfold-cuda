@@ -138,6 +138,40 @@ For a selected width, compare full 16-bit folds with and without
 dimension, the requested tile and output hashes before crediting a
 gain. The switch disables all BF16 triangle Lt preferences.
 
+### Check a fused 16-bit outer product
+
+[opm16.cu](../probes/opm16.cu) tests the two production kernels
+starting from the half-precision rows produced by dual LayerNorm.
+Use the same lock as the full folds. The build runs outside the lock.
+
+```bash
+OPM_LOCK=/tmp/cf-lock bash dev/probes/opmout90.sh --fused16 600 601 607 608 783 1000 1305
+OPM_LOCK=/tmp/cf-lock bash dev/probes/opmout90.sh --fused16 2048 4096
+```
+
+For each token count the probe runs 256, 257, 319 and 1,024 MSA
+rows. It checks the transposed and masked planes against cuBLAS,
+including the padded rows and columns. It compares all pair bytes
+for bias before and after normalization against the chunked
+contraction and `opmOut90`. The plane and pair allocations each
+have 4,096 extra elements to detect writes past the end.
+
+For a real fold, set `AF3_OPM16_FUSED=0` for the control. Check a
+warm 16-bit trace with `python3 dev/astra/spans.py --opm TRACE`
+before interpreting any timing. In a four-block
+MSA stack over 11 passes expect 44 launches of `inK16TiledTrans`
+and `opm16FusedK` per fold. With the old output path, each block
+can have multiple `opmOut90K` launches. Time the entire interval
+from the start of `layerNormDualK` through the final output.
+
+Inspect the built kernel if ptxas reports C7515. In CUDA 12.8 a
+runtime decision to zero an accumulator inside either multiply loop
+caused the compiler to wait after every HGMMA in both loops. Peel
+the first contraction step and initialize the output accumulator
+before the group loop. Compare the count and position of
+`WARPGROUP.DEPBAR` instructions, then recheck timings and bytes.
+CUDA 13 can generate different schedules for the same source.
+
 ### Compile several diffusion schedules at once
 
 Give each idea a directory with a replacement `norm.cuh`,

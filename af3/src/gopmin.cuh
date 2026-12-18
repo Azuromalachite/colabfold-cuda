@@ -226,4 +226,115 @@ inline void runGrouped8(const float* msa, const float* lnS, const float* lnO,
   inK8<64, 64, false, K><<<grid, 128, SMEM8<64, 64>, STREAM>>>(msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
   CK(cudaGetLastError());
 }
+// WARP 1d1c1f33 layout. Reuse the normalized half input from layerNormDual2.
+constexpr int TSTR16 = 64 + 8;  // 72 halfs = 144 B (avoids SMEM bank conflict)
+constexpr size_t SMEM16_TRANS =
+    (size_t)CM * (64 * 2 + 16)       // Bs: 9216 B
+  + (size_t)R * LDA                  // As: 9216 B
+  + (size_t)64 * TSTR16 * 2          // sT[64][72] half: 9216 B
+  + (size_t)64 * 4 * sizeof(float);  // sMask[64][4]: 1024 B (total = 28672 B)
+
+__global__ void __launch_bounds__(128, 4)
+inK16TiledTrans(const half* __restrict__ ln,
+                const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
+                half* __restrict__ Lcg, half* __restrict__ Rt,
+                int S, int Sp, int n, int nPad8) {
+  constexpr int O = 32, NC = 64, LDB = NC * 2 + 16, BT = 4;
+  const int tok0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R;
+
+  extern __shared__ __align__(16) unsigned char sm[];
+  unsigned char* Bs = sm;
+  unsigned char* As = Bs + (size_t)CM * LDB;
+  half* sT = reinterpret_cast<half*>(As + (size_t)R * LDA);
+  float* sMask = reinterpret_cast<float*>(sT + (size_t)NC * TSTR16);
+
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+  const int sa = warp * 16 + g, sb_row = sa + 8;
+  const int colBase = tid >> 3, seg = (tid & 7) * 8;
+
+#pragma unroll
+  for (int p = tid; p < CM * NC / 8; p += 128) {
+    const int k = p >> 3, q = p & 7;
+    cpAsync16(Bs + k * LDB + q * 16, (q < 4 ? wl : wr) + (size_t)k * O + (q & 3) * 8, true);
+  }
+  cpCommit();
+
+#pragma unroll
+  for (int r0 = 0; r0 < R; r0 += 32) {
+    const int r = r0 + (tid >> 2), t = tid & 3;
+    const int s = s0 + r, tok = tok0 + t;
+    sMask[r * BT + t] = (s < S && tok < n) ? __ldg(mask + (size_t)s * n + tok) : 0.f;
+  }
+  cpWait<0>();
+  __syncthreads();
+
+  const int ntok = min(BT, nPad8 - tok0);
+  for (int t = 0; t < ntok; ++t) {
+    const int tok = tok0 + t;
+    if (tok >= n) {
+      const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+      for (int col = colBase; col < O; col += 16) {
+        const int cg = col >> 3, cl = col & 7;
+        const int rowL = (tok >> 3) * 64 + cl * 8 + (tok & 7);
+        *reinterpret_cast<uint4*>(Lcg + ((size_t)cg * nPad8 * 8 + rowL) * Sp + s0 + seg) = z4;
+      }
+      continue;
+    }
+#pragma unroll
+    for (int p = tid; p < R * CM / 8; p += 128) {
+      const int row = p >> 3, q = p & 7, seq = s0 + row;
+      const size_t idx = seq < S ? ((size_t)seq * n + tok) * CM : 0;
+      cpAsync16(As + row * LDA + q * 16, ln + idx + q * 8, seq < S);
+    }
+    cpCommit();
+    cpWait<0>();
+    __syncthreads();
+
+    float acc[8][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      uint32_t a[4];
+      ldsm4(a, As + (warp * 16 + (lane & 15)) * LDA + ks * 32 + (lane >> 4) * 16);
+#pragma unroll
+      for (int nt = 0; nt < 8; nt += 2) {
+        uint32_t vb[4];
+        ldsm4t(vb, Bs + (ks * 16 + kl) * LDB + (nt * 8 + cl) * 2);
+        mma16816(acc[nt], a, vb[0], vb[1]); mma16816(acc[nt + 1], a, vb[2], vb[3]);
+      }
+    }
+
+    const float ma = sMask[sa * BT + t], mb = sMask[sb_row * BT + t];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      const int c = nt * 8 + tig * 2;
+      half* b0 = sT + (size_t)c * TSTR16;
+      b0[sa]              = __float2half_rn(acc[nt][0] * ma);
+      b0[TSTR16 + sa]     = __float2half_rn(acc[nt][1] * ma);
+      b0[sb_row]          = __float2half_rn(acc[nt][2] * mb);
+      b0[TSTR16 + sb_row] = __float2half_rn(acc[nt][3] * mb);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int col = colBase; col < O; col += 16) {
+      const int cg = col >> 3, cl = col & 7;
+      const int rowL = (tok >> 3) * 64 + cl * 8 + (tok & 7);
+      *reinterpret_cast<uint4*>(Lcg + ((size_t)cg * nPad8 * 8 + rowL) * Sp + s0 + seg) =
+          *reinterpret_cast<const uint4*>(sT + col * TSTR16 + seg);
+      *reinterpret_cast<uint4*>(Rt + (size_t)(tok * O + col) * Sp + s0 + seg) =
+          *reinterpret_cast<const uint4*>(sT + (O + col) * TSTR16 + seg);
+    }
+    if (t + 1 < ntok) __syncthreads();
+  }
+}
+
+inline void runPlain16Trans(const half* ln,
+                            const half* wl, const half* wr, const float* mask,
+                            half* Lcg, half* Rt, int S, int Sp, int n, int nPad8) {
+  const dim3 grid((unsigned)((nPad8 + 3) / 4), (unsigned)(Sp / 64));
+  inK16TiledTrans<<<grid, 128, SMEM16_TRANS, STREAM>>>(ln, wl, wr, mask, Lcg, Rt, S, Sp, n, nPad8);
+  CK(cudaGetLastError());
+}
 }  // namespace gopm

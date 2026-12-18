@@ -5,7 +5,6 @@ cd "$(dirname "$0")/../.."
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 {
-  sed -n '/^inline int trianglePlaneSize(/,/^}/p' af3/src/pairtrack.cuh
   echo 'namespace tc5a { inline auto encoder(){return cuTensorMapEncodeTiled;}'
   sed -n '/^inline CUtensorMap map3(/,/^}/p' af3/src/flash_tc5.cuh
   echo '} namespace fl90 {'
@@ -19,6 +18,21 @@ sed '/^int main(/,$d' dev/probes/toutgin90.cu >"$d/setup.cuh"
   echo 'template<class PT>'
   sed -n '/^__global__ void opmAddK(/,/^}/p' af3/src/elementwise.cuh
 } >"$d/control.cuh"
+if [[ ${1:-} == --fused16 ]]; then
+  shift
+  sed -n -E '/void (mma16816|cpAsync16|cpCommit|cpWait|ldsm4|ldsm4t)\(/,/^}/p' af3/src/flash.cuh >"$d/mma.cuh"
+  nvcc -DCHECK_COLUMN -arch=sm_90a -O3 --use_fast_math -std=c++17 -I"$d" -Iaf3/src \
+    dev/probes/opm16.cu -lcuda -lcublas -o "$d/probe"
+  if (( !$# )); then set -- 600 601 607 608 783 1000 1305; fi
+  for n in "$@"; do
+    if [[ -n ${OPM_LOCK:-} ]]; then
+      flock "$OPM_LOCK" "$d/probe" "$n"
+    else
+      "$d/probe" "$n"
+    fi
+  done
+  exit
+fi
 flags=()
 if [[ ${1:-} == --wide ]]; then
   shift

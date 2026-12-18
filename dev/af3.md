@@ -18942,3 +18942,103 @@ All 532 output hashes matched the previous sweep.
 | 1400 | 33648.50 | 16905.80 | 20090.65 | 15136.00 | 18525.30 |
 | Geomean | 1.0000× | 1.8681× | 1.6049× | 1.9955× | 1.6858× |
 | Change vs 5018fbb6 | | +0.05% | +0.47% | +0.06% | +0.64% |
+
+### H100 PCIe, keeping the 16-bit outer product in shared memory
+
+Adapt WARP's `1d1c1f33` 128-pair Hopper kernel to AF3's existing
+dual LayerNorm. In a 1,000-token trace, the original hook requiring
+raw MSA input missed every outer product because this path already
+had normalized half rows. Load those rows directly. One block
+projects four tokens across 64 MSA rows, masks both sides and
+transposes them into the layout the contraction consumes.
+
+The left plane groups eight channels and eight tokens. In the
+contraction, the local pair row is `8*j + i`, keeping the low bits
+of the token index in the shared memory swizzle. A 16 × 8 tile
+contracts 32 × 32 channels in four groups, rounds the scaled
+intermediate to FP16 in shared memory and immediately projects
+it into the 128 output channels. Both products accumulate in FP32.
+The epilogue keeps the existing power-of-two rescaling, bias order,
+normalization and BF16 residual update. This avoids writing and
+reading a 1,024-element half buffer for every token pair.
+
+The fast path needs normalized half input, an unsharded AF3 pair
+array in BF16, unbiased input projections and room for both padded
+planes. Default minimums are 600 tokens and 256 MSA rows.
+`AF3_OPM16_FUSED=0` restores the previous path.
+The [standalone test](astra/TECHNIQUES.md#check-a-fused-16-bit-outer-product)
+checks the planes, output and guards independently of model runs.
+
+#### Removing compiler-inserted waits
+
+CUDA 12.8 ptxas reported C7515. In the compiled function every
+HGMMA had its own wait. Of six variants, two eliminated this
+serialization. Peel the first contraction step with a compile-time
+zero scale-D, loop over the remaining steps with scale-D one, and
+initialize the final projection accumulators to zero before the
+group loop. Applying either change alone still serialized the
+kernel. The production binary went from 43 HGMMA and 43
+WARPGROUP.DEPBAR instructions to 24 and 6. The contraction uses
+168 registers per thread and the producer uses 108, both with
+zero stack bytes. Comparing resource usage against `9d0fe775`
+found no stack changes in the 1,519 common kernels. An unrelated
+1,536-wide direct projection went from 76 to 79 registers.
+
+Isolated contraction and projection time in ms at 1,024 MSA rows.
+Alternate the two kernels for 32 rounds and discard eight warmups.
+Each launch starts from the same pair array. Check every result
+against the chunked path. The compute floor uses 371.6 TMAC/s
+for both products, or n² × 1,024 × (1,024 + 128) MACs.
+
+| Tokens | Compute floor | Initial fusion | Revised fusion |
+|---:|---:|---:|---:|
+| 600 | 1.1428 | 2.3274 | 1.8438 |
+| 1000 | 3.1745 | 6.4821 | 5.1873 |
+| 1200 | 4.5713 | 9.2090 | 7.3274 |
+| 1400 | 6.2220 | 12.4539 | 9.8306 |
+| 2048 | 13.3149 | 27.2745 | 22.2572 |
+
+Separate CUPTI captures at 1,000 tokens in 16-bit mode measured
+the 44 intervals from dual LayerNorm through the last output update
+in the final warm fold. The chunked path used 352 output launches
+and took 317.27 ms. Initial fusion took 299.19 ms and revised
+fusion took 258.28 ms, each with 44 output launches.
+
+For the production schedule, the isolated probe matched at 11 token
+counts from 600 to 4,096 and MSA depths 256, 257, 319 and 1,024.
+All 44 cases passed the two bias orders and guard checks. The larger
+cases are kernel diagnostics outside the headline sweep.
+
+Default 16-bit full folds in the same binary, one warmup and one
+timed call per worker. A disables fusion, B enables it. Both B
+workers beat both A workers at each length. All output hashes
+matched the parent.
+
+| Tokens | Order | A mean ms | B mean ms | Saved ms |
+|---:|---|---:|---:|---:|
+| 600 | BAAB | 3419.45 | 3395.65 | 23.80 |
+| 1,000 | ABBA | 9369.80 | 9296.10 | 73.70 |
+| 1,400 | BAAB | 20046.40 | 19913.20 | 133.20 |
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 output hashes matched the previous sweep.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 571.30 | 653.40 | 561.40 | 649.40 |
+| 400 | 2683.30 | 1487.60 | 1733.80 | 1475.00 | 1726.90 |
+| 600 | 5493.60 | 2963.90 | 3399.60 | 2801.05 | 3257.50 |
+| 800 | 9790.20 | 5133.25 | 5977.10 | 4778.10 | 5675.60 |
+| 1000 | 15623.00 | 8049.90 | 9298.00 | 7363.85 | 8680.80 |
+| 1200 | 23465.00 | 11891.30 | 13898.40 | 10821.10 | 12825.45 |
+| 1400 | 33648.50 | 16880.65 | 19926.60 | 15170.00 | 18383.40 |
+| Geomean | 1.0000× | 1.8712× | 1.6122× | 1.9939× | 1.6911× |
+| Change vs 9d0fe775 | | +0.17% | +0.46% | -0.08% | +0.32% |
+
+The sweep and model gates used the binary linked with
+`colabfold-cpp` at `c00d63b`. The pin advanced to `d0467a8` after
+timing, changing the standalone help and macOS AF2 relaxation option.
+The default 8-bit path bypasses this fusion. Treat the movement in
+both 8-bit means as run-to-run variation.

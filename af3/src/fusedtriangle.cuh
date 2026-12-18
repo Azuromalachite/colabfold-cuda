@@ -1968,6 +1968,7 @@ inline bool gridOutPersist(const half* gathered, const half* Wout, const float* 
 #include "gout90.cuh"     // (Hopper: this projection on wgmma)
 #include "lnh90.cuh"
 #include "opmout90.cuh"
+#include "opm16fused90.cuh"
 template <int C = 128>
 // (tc false: the mma.sync form where tcgen05 would run - a B200; test_pair_tc5 compares the two)
 // (persist: gridOutPK where it applies - AF2 asks for it)

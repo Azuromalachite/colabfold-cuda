@@ -1,7 +1,7 @@
 """Synthetic, CPU-only checks for the AF3 trunk profiler."""
 import unittest
 
-from dev.astra.spans import diffusion_gaps, diffusion_spans, spans
+from dev.astra.spans import diffusion_gaps, diffusion_spans, opm_spans, spans
 
 
 def trace(graphs=18):
@@ -18,6 +18,25 @@ def trace(graphs=18):
 
 
 class SpanTest(unittest.TestCase):
+    def test_opm(self):
+        def sample(names, count=88):
+            for i in reversed(range(count)):
+                for j, name in enumerate(["layerNormDualK", *names]):
+                    start = i * 100 + j * 10
+                    yield f"{start} {start + (4 if i < 44 else 6)} 1 0 1 1 {name}"
+
+        fused = ["inK16TiledTrans", "opm16FusedK"]
+        chunks = ["opmOut90K"] * 3
+        self.assertEqual(opm_spans(sample(fused)), [("fused", 1, 26)] * 44)
+        self.assertEqual(opm_spans(sample(chunks)), [("chunked", 3, 36)] * 44)
+        for names in ([], fused[1:], fused + chunks):
+            with self.assertRaisesRegex(ValueError, "unexpected OPM"):
+                opm_spans(sample(names))
+        with self.assertRaisesRegex(ValueError, "44 dual norms"):
+            opm_spans(sample(fused, 87))
+        with self.assertRaisesRegex(ValueError, "schedule changed"):
+            opm_spans(line for line in sample(chunks) if not line.startswith("30 "))
+
     def test_overlap(self):
         rows = spans(trace())
         self.assertEqual(len(rows), 9 * 47)
