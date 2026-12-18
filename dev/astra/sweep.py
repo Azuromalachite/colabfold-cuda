@@ -33,6 +33,17 @@ def selected_lengths(large=False, tails=False):
     return LARGE_LENGTHS if large else LENGTHS
 
 
+def finish_server(process, path):
+    """Allow the worker to flush profiling buffers after the last measured call."""
+    pending = path / "quit.pending"
+    pending.write_text("quit\n")
+    pending.rename(path / "quit.job")
+    code = process.wait(timeout=45)
+    if code:
+        raise RuntimeError(f"Worker exited with status {code} during shutdown\n"
+                           + (path / "server.log").read_text()[-2000:])
+
+
 def measure(binary, bundle, inputs, n, half, repeats, *, approx=False):
     with TemporaryDirectory(prefix="astra-sweep-") as tmp, ExitStack() as stack:
         path = Path(tmp)
@@ -59,6 +70,7 @@ def measure(binary, bundle, inputs, n, half, repeats, *, approx=False):
                 raise RuntimeError(f"Non-repeatable outputs at {n} tokens on call {i}")
             else:
                 times.append(values)
+        finish_server(process, path)
         return {"tokens": n, "structure_format": "pdb", "approx": approx, "no_fp8": half, "binary_sha256": sha256(binary.read_bytes()).hexdigest(),
                 "input_sha256": sha256((inputs / "model.bin").read_bytes()).hexdigest(),
                 "output_sha256": {k: v.hex() for k, v in anchor.items()},

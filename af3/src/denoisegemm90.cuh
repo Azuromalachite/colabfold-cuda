@@ -1598,17 +1598,19 @@ inline bool useF16Qkv(int M, int K, int N) {
 // and one TMA output store per warpgroup.
 #ifdef LF_AF3_DIFF_PDL
 // WARP e90c752c, specialized for AF3 with float accumulators. One
-// warpgroup feeds four TMA stages. Three consumers take turns issuing
+// warpgroup feeds four TMA stages. Two or three consumers take turns issuing
 // pairs of 64-channel panels and write 64 rows each with permuted weights.
 struct WideQkvP {
   CUtensorMap tmX, tmW;
   half* out;
   int M, mTiles;
 };
-__global__ void __launch_bounds__(512, 1)
+template<int Groups>
+__global__ void __launch_bounds__((Groups + 1) * 128, 1)
 wideQkvK(const __grid_constant__ WideQkvP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  constexpr int ST = 4, BM = 192, BN = 256, BK = 64;
+  static_assert(Groups == 2 || Groups == 3);
+  constexpr int ST = 4, BM = Groups * 64, BN = 256, BK = 64;
   constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sA = sm;
@@ -1624,7 +1626,7 @@ wideQkvK(const __grid_constant__ WideQkvP p) {
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
-    for (int s = 0; s < ST; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 12); }
+    for (int s = 0; s < ST; ++s) { mbar_init(full + s, 1); mbar_init(empty + s, 4 * Groups); }
     fence_barrier_init();
   }
   __syncthreads();
@@ -1647,7 +1649,7 @@ wideQkvK(const __grid_constant__ WideQkvP p) {
           if (u >= ST) mbar_wait(empty + s, ((u / ST) - 1) & 1);
           mbar_expect(full + s, SB);
           tma_load_2d(sA + s * AB,                &p.tmX, full + s, ch * BK, m0);
-          tma_load_2d(sA + s * AB + 96 * BK * 2,  &p.tmX, full + s, ch * BK, m0 + 96);
+          if constexpr (Groups == 3) tma_load_2d(sA + s * AB + 96 * BK * 2,  &p.tmX, full + s, ch * BK, m0 + 96);
           tma_load_2d(sB + s * BB,                &p.tmW, full + s, ch * BK, n0);
           tma_load_2d(sB + s * BB + 128 * BK * 2, &p.tmW, full + s, ch * BK, n0 + 128);
         }
@@ -1656,7 +1658,8 @@ wideQkvK(const __grid_constant__ WideQkvP p) {
     return;
   }
 
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
+  if constexpr (Groups == 2) asm volatile("setmaxnreg.inc.sync.aligned.u32 168;\n" ::: "memory");
+  else asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
   const int cw = wg - 1;
   const int g = lane >> 2, tig = lane & 3;
   const uint32_t sA_u = smem_u32(sA) + (uint32_t)cw * (uint32_t)(64 * BK * 2);
@@ -1701,7 +1704,7 @@ wideQkvK(const __grid_constant__ WideQkvP p) {
   };
 
   if ((int)blockIdx.x >= totalTiles) return;
-  const int myBar = 1 + cw, nxtBar = 1 + (cw == 2 ? 0 : cw + 1);
+  const int myBar = 1 + cw, nxtBar = 1 + (cw == Groups - 1 ? 0 : cw + 1);
   auto barSync256 = [](int id) { __syncwarp(); asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(id) : "memory"); };
   auto barArr256 = [](int id) { __syncwarp(); asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(id) : "memory"); };
   if (cw != 0) barSync256(myBar);
@@ -1729,7 +1732,7 @@ wideQkvK(const __grid_constant__ WideQkvP p) {
         if (lane == 0) qkvRelease(empty + s1);
         barSync256(myBar);
       } else {
-        if (cw < 2 || hasNext) barArr256(nxtBar);
+        if (cw < Groups - 1 || hasNext) barArr256(nxtBar);
         wgmma_wait<0>();
         if (lane == 0) qkvRelease(empty + s1);
         storeZeroY(a0, a1, m0, n0);
@@ -1742,20 +1745,22 @@ wideQkvK(const __grid_constant__ WideQkvP p) {
 #endif
 }
 
+template<int Groups = 3>
 inline void launchWideQkv(const half* x, const half* w, half* out, int rows) {
-  constexpr int smem = 4 * (192 + 256) * 64 * 2 + 128;
+  constexpr int BM = 64 * Groups;
+  constexpr int smem = 4 * (BM + 256) * 64 * 2 + 128;
   static LF_TLS bool ready = false;
   if (!ready) {
-    CK(cudaFuncSetAttribute(wideQkvK, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CK(cudaFuncSetAttribute(wideQkvK<Groups>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     ready = true;
   }
   WideQkvP p{};
-  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, 768, rows, 1536, 64, 96);
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, 768, rows, 1536, 64, Groups == 2 ? 128 : 96);
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, 768, 3072, 1536, 64, 128);
   p.out = out;
   p.M = rows;
-  p.mTiles = (rows + 191) / 192;
-  wideQkvK<<<114, 512, smem, STREAM>>>(p);
+  p.mTiles = (rows + BM - 1) / BM;
+  wideQkvK<Groups><<<114, (Groups + 1) * 128, smem, STREAM>>>(p);
 }
 
 template<int N, bool Early = false>

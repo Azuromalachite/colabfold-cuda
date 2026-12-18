@@ -134,23 +134,28 @@ The CUDA event window still covers only graph replays.
 
 For five AF3 samples, round five times the token count up to a
 multiple of 16. The following commands take those **padded row counts**.
-The first checks 1,000 and 1,400 tokens, then the two sides of a
-wave boundary. The second covers both dispatch ranges on 114 SMs.
+Use `wide-qkv` for the 192 × 256 projection and `wide-qkv-128`
+for the 128 × 256 projection. Both accept any multiple of 16 from
+192 through 20,480. Check the two sides of each wave boundary.
 
 ```bash
 export CHAIN_LOCK=/tmp/cf-lock
 bash dev/probes/diff_chain.sh wide-qkv 5008 7008 5376 5392
-bash dev/probes/diff_chain.sh wide-qkv $(seq 4896 16 5376) $(seq 6784 16 7168)
+bash dev/probes/diff_chain.sh wide-qkv-128 5376 5392 6000 6016 6032 10240 20480
+QKV_CHECK_ONLY=1 bash dev/probes/diff_chain.sh wide-qkv-128 \
+  $(seq 4048 16 4864) $(seq 5392 16 6016) $(seq 10000 16 10880)
 unset CHAIN_LOCK
 ```
 
-[The probe](../probes/wide_qkv.cuh) checks every output element
-for 24 different weight matrices against FP32-accumulating cuBLAS.
-It fills the destination with NaNs between arms so a missing store
-cannot inherit the reference. Each timed graph reuses one output
-buffer, as in the denoiser. The eight values are microseconds per
-projection in ABBA BAAB order. A uses cuBLAS and B uses the
-192 × 256 kernel with prepacked weights. Packing is a cold cost.
+[The probe](../probes/wide_qkv.cuh) compares every output byte for
+24 weight matrices with FP32-accumulating cuBLAS on the GPU. It
+prefills both destinations with NaNs and checks 192 guard rows
+after each matrix. Only the first mismatching 16-byte block index
+for each projection returns to the host. Set `QKV_CHECK_ONLY=1`
+to stop there. Otherwise each timed graph reuses one output buffer,
+as in the denoiser. The eight values are microseconds per projection
+in ABBA BAAB order. A uses cuBLAS and B uses the selected kernel
+with prepacked weights. Packing is a cold cost.
 
 At 5,376 rows, 28 × 12 blocks fit in three waves on 114 SMs.
 Another 16 rows require a fourth wave. Check that boundary before
@@ -353,7 +358,9 @@ steps. The latter include atom work. Coverage is the union of all
 recorded kernel intervals across streams, clipped to each window.
 The median uses positive gaps only. Copies and other GPU activity
 can occupy these gaps. For resident profiling, end the server with
-a job containing `quit` so CUPTI can flush its last buffer.
+a job containing `quit` so CUPTI can flush its last buffer. The
+[sweep](sweep.py) now sends this job after the final measured
+request and checks the worker exit status outside the timing window.
 
 Check the token attention count before interpreting a peer trace.
 At 200 tokens on NEON `5fb4edd1`, CUPTI reported 4,800 calls on the

@@ -1792,6 +1792,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                         !ADA_RAW && !noResidual && !anyUp && handQkv &&
                         (dgemm90::stageMask() & 4) && hopperKernels() && tri90::smCount() == 114;
   const bool persistentQkv = tokenQkv && (qkvRows == 14 || qkvRows == 21 || qkvRows == 34);
+  // NEON X97. At 114 SMs, twelve 256-column tiles per row of 128
+  // positions fill four, five or nine waves before the next tile cliff.
+  // Leave the 21-row persistent plan and both 192-row bands alone.
+  static const bool allowTwo = !getenv("AF3_QKV_128X256") || atoi(getenv("AF3_QKV_128X256"));
+  const bool twoQkv = tokenQkv && tin90::af3 && std::is_same_v<T, half> && allowTwo &&
+      ((grows > 21 * 192 && grows <= 38 * 128) ||
+       (grows > 28 * 192 && grows <= 47 * 128) ||
+       (grows > 78 * 128 && grows <= 85 * 128));
   // Twelve columns per tile row. Stay near three or four full waves.
   const bool wideQkv = tokenQkv && tin90::af3 && std::is_same_v<T, half> &&
                        ((grows >= 4896 && grows <= 5376) || (grows >= 6784 && grows <= 7168));
@@ -1942,9 +1950,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             }
             dgemm90::launchQkvHybrid(at(x, C), km, hx, w8.first, hs, w8.second, at(qkvg, 4 * Wd), (int)grows);
             qDone = true;
-          } else if (chain || persistentQkv || wideQkv) {
+          } else if (chain || persistentQkv || wideQkv || twoQkv) {
             const half* w = ptc::kMajor<true>(Wh(wq), C, 4 * Wd);
-            if (wideQkv) dgemm90::launchWideQkv(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
+            if (twoQkv) dgemm90::launchWideQkv<2>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
+            else if (wideQkv) dgemm90::launchWideQkv(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
             else if (chain) dgemm90::launchTokenProduct<false, true>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
             else dgemm90::launchTokenProduct<false>(at(x, C), w, at(qkvg, 4 * Wd), (int)grows);
             qDone = true;

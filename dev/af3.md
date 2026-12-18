@@ -18812,3 +18812,75 @@ Keep the layout for the repeated FP8 gains at 1,000–1,400.
 The seven-size means changed by less than 0.25% in every mode.
 The 16-bit kernel and packer have identical machine code to the
 parent. The measurements do not establish an overall speedup.
+
+### H100 PCIe, two consumer warpgroups in the token QKVG projection
+
+NEON X97 (`a059ccec`) suggested a smaller tile for gaps between
+the existing 192-row plans. Specialize WARP's persistent projection
+with two consumer warpgroups. One producer issues a single 128-row
+activation load and two 128-row weight loads per stage. The consumers
+alternate issuing WGMMA and each writes 64 rows. The FP16 inputs,
+FP32 accumulation and output packing stay the same.
+
+For five samples on 114 SMs, use the 128 × 256 tile at padded
+heights 4,048–4,864, 5,392–6,016 and 10,000–10,880. The twelve
+column tiles take four, five and nine waves respectively. The
+first two bands start after existing persistent schedules. At
+6,032 rows a sixth wave costs more than cuBLAS. Keep the prior
+dispatch at 4,096 tokens. Set `AF3_QKV_128X256=0` for the control.
+
+The [probe](astra/TECHNIQUES.md#check-a-persistent-qkvg-projection-at-wave-boundaries)
+matched cuBLAS byte for byte for 24 projections at all 148 accepted
+heights. A 192-row guard stayed intact. Deliberate corruption of
+the live output and the guard both triggered failures. Graph replay
+medians in microseconds on the 350 W H100 PCIe follow.
+
+| Padded rows | cuBLAS | Two consumers |
+|---:|---:|---:|
+| 4,048 | 56.54 | 53.28 |
+| 6,000 | 80.61 | 72.95 |
+| 6,016 | 79.90 | 72.06 |
+| 10,240 | 136.54 | 126.48 |
+
+At 6,000 rows the measured 371.6 TMAC/s ceiling gives a compute
+floor of 38.1 µs for 6,000 × 768 × 3,072 MACs. The full model
+benefits less than the replay suggests. In a separate warm 1,200-token
+8-bit CUPTI capture, the 4,600 within-step projection intervals fell
+from 77.5 to 70.7 µs including gaps, or 72.7 to 70.7 µs for kernel
+time alone. The following attention grew from 118.3 to 119.6 µs.
+The complete token block fell from 330.3 to 326.4 µs.
+
+In default 8-bit mode at 896 tokens, BAAB against the parent saved
+11.05 ms in diffusion and 10.15 ms overall. ABBA with the same
+binary and the switch saved 8.25 and 2.80 ms. The projection interval
+fell from 60.6 to 56.1 µs even though kernel time rose from 55.9 to
+56.2 µs. At 1,200 tokens the switch saved 3.50 and 13.70 ms in BAAB.
+At 2,048 a single AB pair saved 27.1 ms in diffusion and lost 26.1 ms
+overall. A 1,120-token 16-bit ABBA saved 1.0 ms in diffusion and
+lost 1.3 ms overall. Only 1,200 exercises this path in the main sweep.
+
+At 1,000 tokens in approximate 8-bit mode, the previous 7,175.60 ms
+result did not repeat. A fresh ABBA with two warm calls per process
+measured 7,373.93 ms on the parent and 7,372.48 ms on this build.
+Keep the original measurement for each cell of the
+table, including the slower 1,000-token result.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 output hashes matched the previous sweep.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 573.70 | 664.00 | 562.60 | 665.20 |
+| 400 | 2683.30 | 1488.40 | 1738.00 | 1474.50 | 1729.70 |
+| 600 | 5493.60 | 2962.20 | 3441.80 | 2801.35 | 3288.75 |
+| 800 | 9790.20 | 5139.55 | 6017.50 | 4779.60 | 5709.30 |
+| 1000 | 15623.00 | 8053.20 | 9406.30 | 7376.40 | 8768.15 |
+| 1200 | 23465.00 | 11987.70 | 14002.05 | 10767.30 | 12908.50 |
+| 1400 | 33648.50 | 16904.25 | 20092.50 | 15158.00 | 18547.60 |
+| Geomean | 1.0000× | 1.8671× | 1.5974× | 1.9944× | 1.6751× |
+| Change vs 4a83d042 | | -0.06% | -0.24% | -0.33% | -0.33% |
+
+The paired measurements support a small gain at specific lengths.
+None of the four seven-size means improved in this sweep.

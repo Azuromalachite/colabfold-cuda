@@ -113,6 +113,11 @@ def diffusion_trace():
 
 class DiffusionSpanTest(unittest.TestCase):
     def test_overlap_with_unordered_streams(self):
+        for name in ("streamUpK", "tokenProduct"):
+            lines = (line.replace("upSwiglu", name) for line in diffusion_trace())
+            self.assertEqual(diffusion_spans(lines, steps=2), diffusion_spans(diffusion_trace(), steps=2))
+        with self.assertRaisesRegex(ValueError, "unexpected diffusion"):
+            diffusion_spans((line.replace("upSwiglu", "unknown") for line in diffusion_trace()), steps=2)
         rows = diffusion_spans(reversed(list(diffusion_trace())), steps=2)
         self.assertEqual(len(rows), 46)
         self.assertTrue(all(row == [70] + [10] * 7 + [15] * 7 for row in rows))

@@ -5,11 +5,31 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock
 
 from dev.astra import prepare_sweep, sweep
 
 
 class SweepTest(unittest.TestCase):
+    def test_profile_flush(self):
+        for status in (0, 1):
+            with self.subTest(status=status), TemporaryDirectory() as work:
+                path = Path(work)
+                (path / "server.log").write_text("profile flush failed")
+
+                def wait(timeout):
+                    self.assertGreater(timeout, 0)
+                    self.assertEqual((path / "quit.job").read_text(), "quit\n")
+                    self.assertFalse((path / "quit.pending").exists())
+                    return status
+
+                worker = Mock(wait=wait)
+                if status:
+                    with self.assertRaisesRegex(RuntimeError, "profile flush failed"):
+                        sweep.finish_server(worker, path)
+                else:
+                    sweep.finish_server(worker, path)
+
     def test_short_final_chunks(self):
         lengths = sweep.selected_lengths(tails=True)
         self.assertEqual(lengths, (2050, 4097))

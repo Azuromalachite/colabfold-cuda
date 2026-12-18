@@ -100,7 +100,7 @@ def diffusion_spans(trace, *, steps=200):
         block = launches[lo+1:hi+1]
         names = [name for _, _, name in block]
         if (len(block) != 7 or any("gatedAddAdaLn" not in names[j] for j in (1, 4))
-                or not any(k in names[2] for k in ("upSwiglu", "tokenProduct"))):
+                or not any(k in names[2] for k in ("upSwiglu", "tokenProduct", "streamUpK"))):
             raise ValueError(f"unexpected diffusion block at interval {i} {names}")
         previous = launches[lo][1]
         elapsed, raw = [], []

@@ -32,10 +32,16 @@ if [[ ${1:-} == stream-up ]]; then
   done
   exit 0
 fi
-if [[ ${1:-} == wide-qkv ]]; then
+if [[ ${1:-} == wide-qkv || ${1:-} == wide-qkv-128 ]]; then
+  mode=$1
   shift
-  build_probe probe "${CHAIN_VARIANT:-af3/src}" -DCHECK_WIDE_QKV
-  if (( !$# )); then set -- 4896 5008 5376 5392 6784 7008 7168 10240 20480; fi
+  if [[ $mode == wide-qkv-128 ]]; then
+    build_probe probe "${CHAIN_VARIANT:-af3/src}" -DCHECK_WIDE_QKV -DCHECK_WIDE_TWO
+    if (( !$# )); then set -- 4048 4864 5392 6000 6016 6032 10240 10880; fi
+  else
+    build_probe probe "${CHAIN_VARIANT:-af3/src}" -DCHECK_WIDE_QKV
+    if (( !$# )); then set -- 4896 5008 5376 5392 6784 7008 7168 10240 20480; fi
+  fi
   for rows in "$@"; do
     if [[ -n ${CHAIN_LOCK:-} ]]; then
       flock "$CHAIN_LOCK" "$d/probe" wide-qkv "$rows"
