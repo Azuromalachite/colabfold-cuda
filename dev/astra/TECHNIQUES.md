@@ -440,6 +440,10 @@ edits to flash90K, tok90K, their host launchers, glu90 kernel bodies,
 the fused column and transition kernel in goutring90.cuh,
 and the resident triangle contractions in tc272.cuh, tc272bf.cuh and tc528.cuh.
 The grid and token tensor maps live in the host launchers.
+Overlays also accept flashpair90.cuh, flashquad90.cuh, flashpv90.cuh
+and tokshort90.cuh. The driver keeps the shared thread-local flags.
+The launcher includes the nested dispatch code and kernel declarations.
+The device units compile the definitions for symbols the host uses.
 
 ```bash
 cache=$(mktemp -d)
@@ -456,7 +460,7 @@ python3 dev/astra/split_build.py --cache "$cache"
 Use `"$cache/cf-af3"` for both arms of a timing comparison, copying
 the control binary to a separate path before the next build. Check
 the exit status first. On failure the last linked binary stays in
-place. The cache keeps one set of objects and takes about 127 MiB
+place. The cache keeps one set of objects and takes about 150 MiB
 here. A lock serializes writers. Lower `--jobs` on smaller machines.
 
 The script reads the unresolved grid and token entry points from
@@ -526,6 +530,13 @@ relative to the ordinary build, including 12 outside these families.
 All 19 output hashes matched per call at 261 and 1,200 tokens in
 both modes with 11 passes and five samples. Confirm timing and
 accuracy on normal builds before publishing results.
+
+With 9ece1a9f and the nested headers, af3.o took 304 s. A token
+head-order edit took 5.71 s including link and changed only 13 tok90K
+bodies. The split control matched 1,436 of its 1,510 GPU functions
+against the standard build. The standard build also emitted eight
+unused streamRows8_4x4K variants with ROW=false. Only the 16-bit
+path calls scaledGrid with ROW=false.
 
 Native sm_90a builds already use --split-compile 0. With eight or
 more CPUs, build.sh also passes --threads 2 during compilation so

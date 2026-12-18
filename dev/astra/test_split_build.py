@@ -43,6 +43,46 @@ class SplitBuildTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     list(sb.units(work, files, 'af3.o', 'attention.o'))
 
+    def test_nested_attention(self):
+        symbols = """
+                 U void fl90::run<__half, 32>(__half const*, __half const*, int, __half*, int, int, unsigned long, float, float const*, unsigned long, unsigned long)
+                 U void tk90::run<true>(__half const*, __half const*, int, __half*, int, int, unsigned long, float, float const*)
+                 U void tk90::tok90R4OneWaveK<true, false>(tk90::ShortParams)
+                 U void fl90::streamRows8_4x4K<64, true, true, false>(fl90::Params)
+                 U void glu90::glu90Fp8K<false>(glu90::Params8)
+                 U void gout90::ring::goutTrans90K<false, false, false>(gout90::ring::Params)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / 'cache'
+            files = sb.prepare(work)
+            dispatch = sb.launch_source(files, symbols)
+            self.assertIn('inline LF_TLS bool hardwareExp', dispatch)
+            self.assertIn('#define LF_AF3_RING', dispatch)
+            with patch.object(sb, 'output', return_value=symbols):
+                grid, tok, _, _ = [p.read_text() for p in sb.units(work, files, 'af3.o', 'attention.o')]
+            self.assertIn('tok90R4OneWaveK<true, false>(const __grid_constant__ tk90::ShortParams)', tok)
+            self.assertIn('streamRows8_4x4K<64, true, true, false>(const __grid_constant__ fl90::Params)', grid)
+            self.assertIn('#define LF_AF3_RING', tok)
+            for parent, children in sb.NESTED.items():
+                driver = work / 'af3/src' / (parent + '.cuh')
+                before = driver.read_text()
+                for child in children:
+                    for line in files[child].splitlines():
+                        if line.startswith('inline LF_TLS '):
+                            self.assertIn(line, before)
+                            self.assertIn(line, dispatch)
+                    overlay = root / (child + '.cuh')
+                    text = files[child]
+                    pos = text.index('{', text.index('__global__ void')) + 1
+                    overlay.write_text(text[:pos] + '\n  // changed kernel\n' + text[pos:])
+                    changed = sb.prepare(work, root)
+                    self.assertEqual(driver.read_text(), before)
+                    self.assertEqual(dispatch, sb.launch_source(changed, symbols))
+                    old, new = map(sb.device_sources, (files, changed))
+                    self.assertEqual([k for k in old if old[k] != new[k]], [parent])
+                    overlay.unlink()
+
     def test_column_overlay(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / 'cache'

@@ -30,7 +30,11 @@ def declarations(source, count):
     return text
 
 
-def driver_header(name, text):
+NESTED = {'flash90': {'flashpair90': 1, 'flashquad90': 1, 'flashpv90': 2}, 'tok90': {'tokshort90': 1}}
+OVERLAYS = set(HOT).union(*NESTED.values())
+
+
+def driver_header(name, text, state=''):
     """Leave only the shared state and callable interface in the driver."""
     if name in CONTRACTIONS:
         # Keep the actual shape and eligibility checks with pairtrack.
@@ -53,12 +57,12 @@ def driver_header(name, text):
         return section(text, start, '{').rstrip().replace('inline void run(', 'void run(') + ';\n'
 
     if name == 'flash90':
-        return (text[:text.index('struct Params {')] +
+        return (text[:text.index('struct Params {')] + state +
                 section(text, 'inline bool use(', '\n') + '\n' +
                 prototype('template <class OT, int D = 32>\nvoid run(') +
                 prototype('template <int D>\nvoid runGated8(') + '}\n')
     return ('#pragma once\nnamespace tk90 {\n' +
-            section(text, 'inline LF_TLS float TOK90_E8', '#if LF_FL90') +
+            section(text, 'inline LF_TLS float TOK90_E8', '#if LF_FL90') + state +
             prototype('template <bool QKV = false>\ninline void run(') +
             text[text.index('inline bool use('):])
 
@@ -80,14 +84,17 @@ def prepare(work, overlay=None):
     overrides = {}
     if overlay is not None:
         overrides = {p.stem: p for p in overlay.glob('*.cuh')}
-        if not overrides or overrides.keys() - HOT.keys():
-            raise ValueError('Allowed .cuh overlays: ' + ', '.join(HOT))
-    files = {}
+        if not overrides or overrides.keys() - OVERLAYS:
+            raise ValueError('Allowed .cuh overlays: ' + ', '.join(sorted(OVERLAYS)))
+    files = {name: overrides.get(name, ROOT / 'af3/src' / (name + '.cuh')).read_text()
+             for group in NESTED.values() for name in group}
     for p in (ROOT / 'af3/src').iterdir():
         if p.is_file():
             if p.stem in HOT and p.suffix == '.cuh':
                 files[p.stem] = overrides.get(p.stem, p).read_text()
-                (src / p.name).write_text(driver_header(p.stem, files[p.stem]))
+                state = ''.join(line + '\n' for child in NESTED.get(p.stem, ())
+                                for line in files[child].splitlines() if line.startswith('inline LF_TLS '))
+                (src / p.name).write_text(driver_header(p.stem, files[p.stem], state))
             else:
                 shutil.copyfile(p, src / p.name)
     for p in src.iterdir():
@@ -171,9 +178,16 @@ def device_sources(files):
     prefix = common + flash_helpers(files['flash'])
     grid = section(files['flash90'], 'namespace fl90 {', 'constexpr int mixedCapacity')
     token = grid[:grid.index('template <int R, int NST, class OT')] + '\n}\n'
-    token += '#define LF_AF3_DIFF_PDL\n' + section(files['diffpdl'], 'namespace diffpdl {', '\n}') + '\n}\n}\n'
+    token += '#define LF_AF3_RING\n#define LF_AF3_DIFF_PDL\n' + section(files['diffpdl'], 'namespace diffpdl {', '\n}') + '\n}\n}\n'
     tok = files['tok90']
     token += tok[tok.index('namespace tk90 {'):tok.index('\n}', tok.index('__global__ void')) + 2]
+    # Nested kernels use the same Params and device helpers as their parent.
+    # Keep launchers in attention.cu and instantiate only referenced kernels here.
+    for child in NESTED['flash90']:
+        text = files[child]
+        grid += text[:text.rindex('template <', 0, text.index('inline void launch'))]
+    short = files['tokshort90']
+    token += '\n' + short[:short.index('inline void runR4OneWave(')]
     glu = section(files['glu90'], 'namespace glu90 {', 'inline bool use(')
     glu += section(files['glu90'], 'constexpr int F8_KC', 'inline bool use8(')
     ring = files['goutring90']
@@ -188,7 +202,8 @@ def device_sources(files):
 
 def launcher_prefix(files):
     common = section(files['common'], '#include <cublas_v2.h>', 'inline FILE* openOut(')
-    encoder = section(files['flash_tc5'], 'using EncodeFn =', 'constexpr int TC_GROUP')
+    encoder = section(files['flash_tc5'], 'inline LF_TLS bool hardwareExp', ';') + ';\n'
+    encoder += section(files['flash_tc5'], 'using EncodeFn =', 'constexpr int TC_GROUP')
     return common + '\n#include <array>\n#include <cuda_fp8.h>\nnamespace tc5a {\n' + encoder + '}\n'
 
 
@@ -218,7 +233,7 @@ def launch_source(files, symbols):
         raise RuntimeError('Missing attention entry points in driver')
     # Share inline STREAM, lfExit and PDL state with the driver. Pull in the
     # encoder and host helpers without compiling the unrelated tc5 kernels.
-    prefix = launcher_prefix(files) + files['diffpdl']
+    prefix = launcher_prefix(files) + '#define LF_AF3_RING\n' + files['diffpdl']
     prefix += flash_helpers(files['flash'])
     # Keep use() in the driver with the device selection code.
     grid = declarations(files['flash90'], 1)
@@ -228,7 +243,14 @@ def launch_source(files, symbols):
     token = declarations(files['tok90'], 1)
     token = section(token, 'namespace tk90 {', 'inline bool use(') + '}\n'
     token = token.replace('inline void run(', 'void run(')
-    return (prefix + grid + token +
+    attention = grid + token
+    for group in NESTED.values():
+        for child, count in group.items():
+            include = f'#include "{child}.cuh"'
+            if attention.count(include) != 1:
+                raise ValueError(f'Expected one {include} in attention dispatch')
+            attention = attention.replace(include, declarations(files[child], count))
+    return (prefix + attention +
             ''.join('template void ' + sig + ';\n' for sig in matches))
 
 
@@ -236,7 +258,8 @@ def units(work, files, core, dispatch):
     # Instantiate exactly what the real host caller references. Missing definitions
     # fail at link time. Never use empty kernels or a hand-picked shape list.
     symbols = output(['nm', '-C', '-u', core, dispatch], work)
-    specs = {'flash90': ('fl90::flash90K', 14), 'tok90': ('tk90::tok90K', 6),
+    specs = {'flash90': ('fl90::(?:flash90K|streamRows16_4x2K|streamRows16_4x4K|streamRows8_4x4K|queryQuadK)', 14),
+             'tok90': ('tk90::(?:tok90K|tok90R4OneWaveK)', 6),
              'goutring90': ('gout90::ring::goutTrans90K', 1),
              'glu90': ('glu90::(?:lnPairE4K|glu90Fp8K)', 1)}
     for family, body in device_sources(files).items():
@@ -246,7 +269,7 @@ def units(work, files, core, dispatch):
             raise RuntimeError(f'No references found for {family}')
         inst = []
         for signature in matches:
-            if '::Params' in signature:
+            if '::Params' in signature or '::ShortParams' in signature:
                 signature = signature.replace('>(', '>(const __grid_constant__ ')
             inst.append('template __global__ void ' + signature + ';\n')
         for i in range(min(shards, len(inst))):
