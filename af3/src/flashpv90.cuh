@@ -96,6 +96,11 @@ FL90_DEVI uint32_t expCarry2_4(uint32_t h2) { return (h2 & 0x7c007c00u) + 0x0400
 
 struct PVAcc4x4 {
   uint32_t o[8] = {}, l[2] = {};
+  // Only packed attention uses these. The first tile initializes both.
+  // The peak changes under a warp-wide vote, so the recenter decision
+  // and its folded bias stay valid until the next successful vote.
+  __half2 bias;
+  bool center;
   FL90_DEVI uint32_t sideSum(const uint32_t* r, int side) const {
     return asU32(__hadd2(__hadd2(__hadd2(asH2(r[0]), asH2(r[1])), __hadd2(asH2(r[2]), asH2(r[3]))), asH2(l[side])));
   }
@@ -189,20 +194,23 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
       }
     }
     peaks = both;
+    if constexpr (LINEAR) {
+      acc.center = recenterPV(both);
+      acc.bias = foldedBias(acc.center ? __float2half2_rn(0.f) : both);
+    }
   }
   __half2 b = peaks;
   if constexpr (LINEAR) {
     // At large magnitude half precision can lose the entire intercept.
     // Recenter this tile first to avoid subtracting the peak in subnormal units.
-    if (recenterPV(peaks)) {
+    if (acc.center) {
 #pragma unroll
       for (int j = 0; j < N / 8; ++j) {
         S[2 * j] = asU32(__hsub2(asH2(S[2 * j]), __low2half2(peaks)));
         S[2 * j + 1] = asU32(__hsub2(asH2(S[2 * j + 1]), __high2half2(peaks)));
       }
-      b = __float2half2_rn(0.f);
     }
-    b = foldedBias(b);
+    b = acc.bias;
   }
   const __half2 p0 = __low2half2(b), p1 = __high2half2(b);
   const uint32_t start = startBaseS + (uint32_t)s * startStepS;

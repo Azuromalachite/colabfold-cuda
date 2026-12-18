@@ -19209,3 +19209,56 @@ All 532 output hashes matched the previous sweep.
 | 1400 | 33648.50 | 16810.75 | 19943.00 | 14884.20 | 18382.55 |
 | Geomean | 1.0000× | 1.8824× | 1.6160× | 2.0061× | 1.6921× |
 | Change vs 379fc0e5 | | +0.49% | -0.13% | +0.14% | -0.08% |
+
+### Reuse the folded bias in packed 4×4 attention
+
+Only the `--approx` kernels use the cached bias. Each warp recomputes
+it and the decision to recenter scores when it updates the running
+peak. The original per-tile calculation remains in effect for all
+scores, including those that need explicit subtraction.
+
+Across 42 kernel comparisons all output bytes matched ab9bd299. The
+ordinary varied inputs used 600, 1,000 and 1,400 tokens. The rising
+bias and extreme bias tests each used 577, 600, 705, 768, 800, 1,000,
+1,024, 1,200 and 1,400 in both precisions. At 1,000 the new kernel
+took 1,322 µs in 8-bit and 1,693 µs in 16-bit, 2.09× and 2.12× the
+estimated tensor floors of 632 and 800 µs.
+
+For the paired whole-fold comparison each resident worker warmed
+once, followed by two timed calls per worker. The incremental build
+matched all 190 files against ab9bd299. Times saved are in ms.
+
+| Tokens | Order | Approx 8-bit | Approx 16-bit |
+|---:|:---:|---:|---:|
+| 600 | BAAB | 3.10 | 7.50 |
+| 800 | ABBA | 8.15 | 4.10 |
+| 1000 | BAAB | 22.85 | 21.40 |
+| 1200 | ABBA | 32.20 | 19.05 |
+| 1400 | BAAB | 62.30 | 2.80 |
+
+The geometric mean gains on those five sizes were 0.265% and
+0.143%. At this scale timing variation in other stages is material.
+The following independent production sweep includes the two smaller
+sizes and both default modes, which do not use this change.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 output hashes matched the previous sweep.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 562.70 | 653.00 | 563.10 | 650.80 |
+| 400 | 2683.30 | 1444.30 | 1705.70 | 1478.00 | 1713.60 |
+| 600 | 5493.60 | 2906.70 | 3392.40 | 2785.35 | 3255.00 |
+| 800 | 9790.20 | 5100.20 | 5970.05 | 4749.50 | 5667.10 |
+| 1000 | 15623.00 | 8021.65 | 9296.25 | 7258.60 | 8683.75 |
+| 1200 | 23465.00 | 11970.70 | 13897.70 | 10668.95 | 12785.90 |
+| 1400 | 33648.50 | 16851.85 | 19950.05 | 14816.25 | 18340.55 |
+| Geomean | 1.0000× | 1.8898× | 1.6167× | 2.0107× | 1.6942× |
+| Change vs ab9bd299 | | +0.39% | +0.04% | +0.23% | +0.12% |
+
+The separate 601-token ATP audit matched all 123 PDB and JSON files
+over eight seeds, five samples each. Mean ligand bond RMS error was
+0.04733 Å in both builds. Mixed inputs bypass packed attention, so
+this checks the fallback. The protein sweep covers the new path.

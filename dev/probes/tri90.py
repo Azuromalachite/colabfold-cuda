@@ -12,7 +12,7 @@ Use flash8 for 1–16 live keys in the last tile or flash8-full for
 These write half for the separate output gate. flash8-gated writes E4M3.
 flash64 and flash64-gated measure the Chai-1 FP16 and FP8 schedules on a
 single square grid. Use 261, 522 and 783 to exercise different tile counts.
-Set FLASH_STRESS=1 to force repeated softmax rescaling with rising biases.
+Set FLASH_STRESS=1 for rising biases or 2 to exercise packed peak recentering.
 Pass --build-only to compile on a busy card. With --against, the first
 timing is the reference and the second is the candidate. Synthetic data,
 fixed specialization, no host dispatch. Use --check to compare output bytes and whole folds

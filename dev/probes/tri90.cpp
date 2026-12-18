@@ -265,9 +265,18 @@ int main(int argc, char** argv) {
     const char* stress = std::getenv("FLASH_STRESS");
     if (stress && std::atoi(stress)) {
       // Raise the bias every tile to exercise the running-max rescale.
+      const bool extreme = std::atoi(stress) == 2;
       std::vector<uint16_t> ramp(size_t(L)*stride*count);
       for (size_t i = 0; i < ramp.size(); ++i) {
         const unsigned tile = (i % stride) / 64;
+        // Cross the packed exponential's recentering threshold in both
+        // directions. Mix ordinary and extreme rows within a warp.
+        if (extreme && (i / stride) % 7 == 0) {
+          // Half encodings of -2048, 0 and +2048. Hold the same peak
+          // across multiple tiles before forcing another update.
+          ramp[i] = tile < 3 ? 0xe800 : tile < 6 ? 0 : 0x6800;
+          continue;
+        }
         ramp[i] = static_cast<uint16_t>((tile ? 0x4800 + (tile - 1)*0x200 : 0x3800) + (i*37 % 128));
       }
       CK(cuMemcpyHtoD(bias, ramp.data(), ramp.size()*2));

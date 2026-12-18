@@ -1379,3 +1379,38 @@ The five-length 600–1,400 sweep with early K/V transfers gained only
 At 800 tokens the five-sample mean chain pLDDT changed by −1.07 and
 −2.65. This single-seed comparison cannot establish accuracy. Keep
 the original scaling pending stronger evidence.
+
+### Keep the packed softmax bias until the peak changes
+
+A 4×4 query accumulator uses the same shifted peak until any lane in
+the warp requests a new one. The warp therefore agrees on exactly
+when to update the cached recentering decision. The first tile always
+updates it. When recentering is necessary each tile still subtracts
+the current peak from its own scores. Only the decision and the FMA
+bias depend exclusively on the peak.
+
+Use `FLASH_STRESS=2` to move selected rows through −2048, zero and
++2048. Each region lasts multiple tiles. This exercises the slow path,
+return to the ordinary path and reuse between updates. Other rows in
+the same warp retain the rising biases from `FLASH_STRESS=1`.
+
+```bash
+for stress in 0 1 2; do
+  for kernel in flash16 flash8-full; do
+    FLASH_VARY=1 FLASH_QBIAS=1 FLASH_STRESS=$stress \
+      python3 dev/probes/tri90.py "$kernel" --quad --against ab9bd299 \
+        --lengths 600 --check --lock /tmp/cf-lock
+  done
+done
+```
+
+A separate experiment paired adjacent 64-key slots in the three-stage
+ring to share a single maximum across 128 keys. Each query issued two
+QK instructions before processing the combined scores. At 1,024 tokens
+in approximate 8-bit, a single 32-register score buffer took 1,844 µs
+against 1,426 µs for the interleaved implementation. The inlined kernel
+used 96 registers and had no stack frame or spills. Splitting PV into
+two groups to reuse half of the registers early, adding another 16
+score registers, and starting the first maximum reduction during the
+second QK all remained slower. This tests the scheduling tradeoff with
+two 64-key instructions. A native 128-key instruction was not tested.
