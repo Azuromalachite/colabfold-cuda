@@ -2081,3 +2081,59 @@ mean gains in 8-bit, 16-bit, approximate 8-bit and approximate
 16-bit were 0.88%, 0.75%, 0.91% and 0.84% for diffusion and 0.32%,
 0.09%, 0.22% and 0.08% overall. Use the independent seven-length
 sweep for the commit subject.
+
+## 10. Separate attention scheduling from K/V layout
+
+WARP suggested packing four rows of K and V into each contiguous
+32 KiB transfer. On the 114-SM H100 the largest apparent benefit
+at 1400 tokens came from the order of the work. The previous kernel
+visited row groups within a head above 1280 tokens. Finish the heads
+of a four-row group together through 1400 tokens, keeping the query
+group as the fastest varying index. This reuses the existing 16-bit
+kernel, producer layout and softmax math. Set
+`AF3_DISABLE_LONG_ROW_HEADS=1` to restore the previous order.
+
+With approximate 16-bit math, the following median times in µs
+compare the same interleaved buffer in both orders against planar
+Q with packed K/V. The packed run used the new order and disabled
+TMA L2 promotion. The last column changes only promotion from the
+new interleaved configuration. The packed column excludes packing.
+
+| Tokens | Original | Group heads by row | Packed | Group by row, no promotion |
+|---:|---:|---:|---:|---:|
+| 1305 | 4127.86 | 3790.43 | 3840.23 | 3804.04 |
+| 1400 | 4948.83 | 4685.79 | 4636.86 | 4701.01 |
+
+For 1400 tokens the kernel processes 1400 rows, four heads and
+1408 padded queries and keys. QK has inner dimension 32. The
+weighted sum includes an extra eight columns for the denominator.
+At 743 TFLOP/s the tensor work alone takes 2152 µs. The measured
+4686 µs is 2.18× this bound, which excludes softmax and memory
+traffic. A separate packing pass took about 1942 µs per launch.
+
+For a byte comparison enqueue the device reference copy on the
+same stream as the next output fill. A default-stream D2D copy
+raced that fill in the standalone probe at 1305 tokens. After
+ordering the copy, all output bytes matched at 800, 1000, 1200,
+1305 and 1400. Run `bash dev/probes/quad_balance.sh` to check
+both index orders and both softmax modes for every length from
+1281 to 1400. It extracts the production indexing lambda and
+checks that each row group, head and query tile is visited once.
+
+The full AF3 comparison alternated ordinary and grouped scheduling
+in one candidate binary after warming each setting. All 19 outputs
+matched at each point. Both pairs improved in each case.
+
+| Tokens | Mode | Original ms | Grouped ms | Saved ms |
+|---:|---|---:|---:|---:|
+| 1305 | 16-bit | 17418.65 | 17138.45 | 280.20 |
+| 1305 | 16-bit approx | 16130.90 | 15620.95 | 509.95 |
+| 1400 | 16-bit | 19913.60 | 19596.45 | 317.15 |
+| 1400 | 16-bit approx | 18137.50 | 17742.15 | 395.35 |
+
+At 1345–1400 the production approximate kernel slices the row
+dimension into groups of at most 360. The standalone comparison
+above uses the entire row dimension. On a traced 1400-token fold
+both production orders launched 4736 attention kernels. Grouping
+heads cut their aggregate duration from 5907 to 5631 ms with 256 B
+promotion unchanged. The CPU test also checks each slice.

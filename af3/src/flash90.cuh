@@ -1606,7 +1606,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           kvMap(p.mk8, BK, 4);
           p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
                               dims, strides, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_64B);
-          if (n <= 1280) scaledGrid<false, true>(p, sms, linear);
+          // Keep the four heads of a row group close together, including
+          // the 21- and 22-tile grids. Preserve the old order for A/B tests.
+          static const bool longRowHeads = !getenv("AF3_DISABLE_LONG_ROW_HEADS");
+          if (n <= 1280 || longRowHeads) scaledGrid<false, true>(p, sms, linear);
           else scaledGrid<false, false>(p, sms, linear);
           continue;
         }

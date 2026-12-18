@@ -18,6 +18,33 @@ CPP
   sed -n '/^template<bool ROW_HEADS, int BQ>/,/^}/p' af3/src/flashpv90.cuh
   sed -n '/^template<int Q, int H, int P>/,/^}/p' af3/src/flashpv90.cuh
   cat <<'CPP'
+// Use the same itemAt lambda for both orders of the long 16-bit grid.
+template<bool ROW_HEADS, bool LINEAR>
+bool checkLong(int n, int rows) {
+  constexpr int BQ = 64, heads = 4;
+  constexpr bool SPLIT = false;
+  const int qt1 = (n + BQ - 1) / BQ, rg4 = (rows + 3) / 4;
+  const int qtp = (qt1 + 3) / 4, nQuad = qt1 - 3 * qtp, nTrip = qtp - nQuad;
+  struct { int items, rows; } p{heads * rg4 * qtp, rows};
+  struct { int x; } gridDim{114}, blockIdx{};
+CPP
+  sed -n '/^__global__ .* streamRows16_4x4K(/,/^  if (wg == 4) {/p' af3/src/flashpv90.cuh |
+    sed -n '/^  auto gcdInt =/,/^  };/p'
+  cat <<'CPP'
+  std::vector<int> seen(heads * rg4 * qt1);
+  for (blockIdx.x = 0; blockIdx.x < gridDim.x; ++blockIdx.x) {
+    int q, row, h;
+    bool trip;
+    for (int k = 0; itemAt(k, q, row, h, trip); ++k) {
+      if (row < 0 || row >= rows || row % 4 || h < 0 || h >= heads ||
+          q < 0 || q % BQ || q / BQ + 4 - trip > qt1) return false;
+      for (int t = 0; t < 4 - trip; ++t)
+        if (seen[(row + h) * qt1 + q / BQ + t]++) return false;
+    }
+  }
+  return std::count(seen.begin(), seen.end(), 1) == (int)seen.size();
+}
+
 int main() {
   constexpr int grid = 114;
   int tested = 0;
@@ -78,7 +105,22 @@ int main() {
     ++tested;
   }
   printf("Checked %d split schedules, every query tile exactly once\n", tested);
-  return tested != 80;
+  if (tested != 80) return 9;
+  for (int n = 1281; n <= 1400; ++n) {
+    if (n >= 1345) {
+      for (int first = 0; first < n; first += 360) {
+        const int rows = min(360, n - first);
+        if (!checkLong<true, true>(n, rows) || !checkLong<false, true>(n, rows)) return 11;
+      }
+    }
+    if (!checkLong<true, true>(n, n) || !checkLong<true, false>(n, n) ||
+        !checkLong<false, true>(n, n) || !checkLong<false, false>(n, n)) {
+      fprintf(stderr, "invalid long tile assignment at n=%d\n", n);
+      return 10;
+    }
+  }
+  puts("Checked both 16-bit head orders and math modes at all 120 long lengths");
+  return 0;
 }
 CPP
 } >"$d/check.cpp"
