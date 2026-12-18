@@ -21,8 +21,9 @@ assert vec.count(old) == 1
 print(vec.replace("gatedAddAdaLnVecK", "groupOnly").replace(old,
       "unsigned r = blockIdx.x * period + blockIdx.y, pr = blockIdx.y;"))
 print(kernel("gatedAddAdaLnSamplesK"))
-start = src.index("struct TokenResidual {")
+start = src.index("template <bool Retain>\nstruct CompactTokenState {")
 print(src[start:src.index("\n};", start) + 3])
+print("using TokenResidual = CompactTokenState<false>;")
 print(kernel("compactNorm8K"))
 PY
 } >"$d/norm.cuh"

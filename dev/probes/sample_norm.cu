@@ -71,9 +71,9 @@ void compare(int n) {
       // Exercise device-selected levels as well as direct pointers.
       const unsigned* level = (i & 1) ? offset : nullptr;
       if (arm == 2)
-        compactNorm8K<false, true><<<n, 160>>>(level, x, y, g, ldg, s, lds, out, n, 16.f);
+        compactNorm8K<false, true, true><<<n, 160>>>(level, x, y, g, ldg, s, lds, out, n, 16.f);
       else if (arm)
-        compactNorm8K<E8><<<dim3(5, n), 96>>>(level, x, y, g, ldg, s, lds, out, n, 16.f);
+        compactNorm8K<E8, false, true><<<dim3(5, n), 96>>>(level, x, y, g, ldg, s, lds, out, n, 16.f);
       else
         gatedAddAdaLnSamplesK<false, false, E8, true, float, false, TokenResidual><<<dim3(5, n), 96>>>(
             level, TokenResidual{nullptr, x}, y, g, ldg, s, s + 768, lds, out, n,

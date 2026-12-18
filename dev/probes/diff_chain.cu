@@ -235,6 +235,15 @@ void bench(FILE* file, int mode = 0) {
     for (int i = 0; i < blocks; ++i) {
       auto norm = [&](int r) {
         half* scale = affine + 2 * r * D;
+#ifdef CHECK_RESIDUAL_L2
+        if (getenv("CHAIN_RETAIN") && atoi(getenv("CHAIN_RETAIN"))) {
+          auto retained = gatedAddAdaLnSamplesK<false, false, E8, true, float, false, RetainedTokenState>;
+          diffpdl::launch(diffpdl::Norm, retained, dim3(5, n), 96, 0, static_cast<const unsigned*>(nullptr),
+                          RetainedTokenState{act}, y, gate + r * D, ldg, scale, scale + D, lds,
+                          reinterpret_cast<half*>(x), n, nullptr, nullptr, nullptr, nullptr, nullptr, E8 ? 16.f : 0.f);
+          return;
+        }
+#endif
         auto kernel = !pipeline ? gatedAddAdaLnSamplesK<false, false, E8>
                                     : gatedAddAdaLnSamplesK<false, false, E8, true>;
         diffpdl::launch(diffpdl::Norm, kernel, dim3(5, n), 96, 0, static_cast<const unsigned*>(nullptr), act, y, gate + r * D, ldg,

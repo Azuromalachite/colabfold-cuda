@@ -971,6 +971,26 @@ gatedAddAdaLnToken5K(const unsigned* rowOffset, float* __restrict__ act, const h
 
 inline bool fillsWave160(size_t rows) { return rows > 18 * 160 && rows <= 19 * 160; }
 
+// A token residual is reused across successive attention and transition
+// projections. Prefer it over the intervening scratch traffic in L2.
+// Both reads and writes retain the original aligned FP32 layout.
+struct RetainedTokenState {
+  float* data;
+  __device__ __forceinline__ float4 load(size_t i) const {
+    return *reinterpret_cast<const float4*>(data + i);
+  }
+  __device__ __forceinline__ void store(size_t i, float4 v) const {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+    unsigned long long policy;
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+    asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(data + i), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w), "l"(policy) : "memory");
+#else
+    *reinterpret_cast<float4*>(data + i) = v;
+#endif
+  }
+};
+
 inline LF_TLS float ADALN_E8B = 0.f;       // (set around a call: the 768-wide f16 form writes `out2` e4m3 at this scale)
 inline LF_TLS float ADALN_E8 = 0.f;        // (set around a call: the 768-wide f16 form writes `out` e4m3 at this scale)
 // (gate, scale and shift shared by the samples: row r reads row r % period)
@@ -1005,6 +1025,23 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                                 dtRows, act, y, gate, ldg, scale, shift, lds, out, period, nullptr, nullptr, nullptr, nullptr, nullptr, 0.f);
                 return;
               }
+#ifdef LF_AF3_RING
+              static const bool retain = !getenv("AF3_DISABLE_RESIDUAL_L2");
+              if (retain && !out2 && tin90::af3 && period >= 384 && period <= 1400) {
+                auto schedule = [&](auto packed) {
+                  constexpr bool E8 = decltype(packed)::value;
+                  auto kernel = diffpdl::specialized
+                      ? gatedAddAdaLnSamplesK<false, false, E8, true, float, false, RetainedTokenState>
+                      : gatedAddAdaLnSamplesK<false, false, E8, false, float, false, RetainedTokenState>;
+                  diffpdl::launch(diffpdl::Norm, kernel, dim3(5, period), th, 0,
+                                  dtRows, RetainedTokenState{act}, y, gate, ldg, scale, shift, lds, out, period,
+                                  nullptr, nullptr, nullptr, nullptr, nullptr, ADALN_E8);
+                };
+                if (ADALN_E8 > 0.f) schedule(std::true_type{});
+                else schedule(std::false_type{});
+                return;
+              }
+#endif
             }
             if (!out2 && ADALN_E8 > 0.f) {
               auto kernel = diffpdl::specialized ? gatedAddAdaLnSamplesK<R, false, true, true> : gatedAddAdaLnSamplesK<R, false, true>;
@@ -1038,7 +1075,8 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
 // WARP C120 experiment. The first update reads the original FP32
 // activation. Later updates use a separate compact array, avoiding
 // aliasing between the input of one CTA and the output of another.
-struct TokenResidual {
+template <bool Retain>
+struct CompactTokenState {
   const float* initial;
   __nv_bfloat16* data;
   __device__ __forceinline__ float4 load(size_t i) const {
@@ -1055,15 +1093,25 @@ struct TokenResidual {
 #pragma unroll
     for (int j = 0; j < 4; ++j)
       reinterpret_cast<__nv_bfloat16*>(&u)[j] = __float2bfloat16_rn(reinterpret_cast<const float*>(&v)[j]);
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+    if constexpr (Retain) {
+      unsigned long long policy;
+      asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+      asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"
+                   :: "l"(data + i), "r"(u.x), "r"(u.y), "l"(policy) : "memory");
+      return;
+    }
+#endif
     *reinterpret_cast<uint2*>(data + i) = u;
   }
 };
+using TokenResidual = CompactTokenState<false>;
 
 
 // The compact state contains two bytes per channel. A lane can now read
 // and write eight adjacent channels in one aligned transaction. The first
 // residual still reads FP32, so keep its two separate four-channel spans.
-template <bool E8, bool Five = false>
+template <bool E8, bool Five = false, bool Retain = false>
 __global__ void __launch_bounds__(Five ? 160 : 96)
 compactNorm8K(const unsigned* rowOffset, __nv_bfloat16* state, const half* y, const half* gate, int ldg,
               const half* scale, int lds, half* out, int period, float e8) {
@@ -1105,6 +1153,15 @@ compactNorm8K(const unsigned* rowOffset, __nv_bfloat16* state, const half* y, co
       reinterpret_cast<float*>(v)[j] = x;
       reinterpret_cast<__nv_bfloat16*>(&rounded)[j] = __float2bfloat16_rn(x);
     }
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+    if constexpr (Retain) {
+      unsigned long long policy;
+      asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+      asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                   :: "l"(state + base), "r"(rounded.x), "r"(rounded.y), "r"(rounded.z), "r"(rounded.w),
+                      "l"(policy) : "memory");
+    } else
+#endif
     *reinterpret_cast<uint4*>(state + base) = rounded;
     // The two local sums replace the adjacent-lane shuffle. XOR 16
     // then combines the same two 128-channel spans as the original.
@@ -2013,25 +2070,32 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool wideNorm = compact && n <= 640 && ldr % 8 == 0 && ldn % 8 == 0 &&
       !getenv("AF3_DISABLE_NORM8");
   const bool fiveNorm = wideNorm && wideChain && wave160 && !getenv("AF3_DISABLE_NORM5");
-  auto compactNorm = [&](const T* y, const T* gate, const T* scale, T* out, bool first, float e8) {
+  auto launchCompact = [&](auto keep, const T* y, const T* gate, const T* scale, T* out, bool first, float e8) {
     if constexpr (std::is_same_v<T, half>) {
+      constexpr bool retain = decltype(keep)::value;
+      using State = CompactTokenState<retain>;
       if (wideNorm && !first) {
         if (fiveNorm && !(e8 > 0.f)) {
-          diffpdl::launch(diffpdl::Norm, compactNorm8K<false, true>, dim3(n), 160, 0,
+          diffpdl::launch(diffpdl::Norm, compactNorm8K<false, true, retain>, dim3(n), 160, 0,
                           dtRows, residual, y, gate, ldr, scale, ldn, out, n, e8);
           return;
         }
-        auto kernel = e8 > 0.f ? compactNorm8K<true> : compactNorm8K<false>;
+        auto kernel = e8 > 0.f ? compactNorm8K<true, false, retain> : compactNorm8K<false, false, retain>;
         diffpdl::launch(diffpdl::Norm, kernel, dim3(5, n), 96, 0,
                         dtRows, residual, y, gate, ldr, scale, ldn, out, n, e8);
         return;
       }
-      auto kernel = e8 > 0.f ? gatedAddAdaLnSamplesK<false, false, true, true, float, false, TokenResidual> :
-                              gatedAddAdaLnSamplesK<false, false, false, true, float, false, TokenResidual>;
+      auto kernel = e8 > 0.f ? gatedAddAdaLnSamplesK<false, false, true, true, float, false, State> :
+                              gatedAddAdaLnSamplesK<false, false, false, true, float, false, State>;
       diffpdl::launch(diffpdl::Norm, kernel, dim3(5, n), 96, 0,
-                      dtRows, TokenResidual{first ? act : nullptr, residual}, y, gate, ldr, scale, scale + C,
+                      dtRows, State{first ? act : nullptr, residual}, y, gate, ldr, scale, scale + C,
                       ldn, out, n, nullptr, nullptr, nullptr, nullptr, nullptr, e8);
     }
+  };
+  auto compactNorm = [&](const T* y, const T* gate, const T* scale, T* out, bool first, float e8) {
+    static const bool retain = !getenv("AF3_DISABLE_COMPACT_L2");
+    if (retain) launchCompact(std::true_type{}, y, gate, scale, out, first, e8);
+    else launchCompact(std::false_type{}, y, gate, scale, out, first, e8);
   };
   T* wide = scratch<T>("dt.wide", prows * (anyUp ? 3 : 2) * I);
   T* gated = scratch<T>("dt.gated", prows * I);

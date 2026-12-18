@@ -1995,3 +1995,89 @@ BF16 element matched across the 60 comparisons. In the release build,
 disabling fusion restored all 95 control files. A separate ATP check
 at 601 tokens matched all 123 PDB and JSON files across eight seeds.
 This checks the mixed-input fallback only.
+
+## 9. Keep the token residual in L2 across projections
+
+The five-sample token state occupies 15.36 MB at 1000 tokens.
+Intermediate projections stream other buffers through L2 before
+the next residual read. Give the aligned residual stores an
+`evict_last` hint. Leave the loads alone. The hint preserves the
+original address, width, arithmetic and dependency waits. It does
+not reserve cache capacity.
+
+On a 114-SM H100 the hint applies to the single-output, five-sample
+AF3 normalization path with 768 channels and 384–1400 tokens. The
+BF16 residual in approximate mode has its own hinted stores. Existing
+specialized wave layouts retain priority. Set
+`AF3_DISABLE_RESIDUAL_L2=1` before starting a server to restore
+ordinary FP32 stores. Use `AF3_DISABLE_COMPACT_L2=1` for the BF16 path.
+
+To compare a sequence of 24 residual updates, SwiGLU projections
+and down projections with rotating weights, run the following.
+
+```bash
+CHAIN_LOCK=/tmp/cf-lock bash dev/probes/diff_chain.sh residual-l2 600 1000
+```
+
+This probe compares the final FP32 state of every timed batch byte
+for byte. It omits attention. At 1000 tokens the two control medians
+averaged 77.85 µs per block in 8-bit and 139.97 µs in 16-bit. With
+the hint these fell to 74.69 and 136.88 µs. A standalone normalization
+barely moved. With 7.2 bytes read per channel assuming full conditioning
+reuse and 5 or 6 bytes written, the no-cache estimates at 1949 GB/s
+read and 1986 GB/s write were 23.85 µs for E4M3 output and 25.79 µs
+for half. Measured times were 30.85 and 33.10 µs, both about 1.29×
+the estimates.
+
+The table shows milliseconds saved in paired warm folds. Each
+setting got one warmup, then two timed calls in ABBA or BAAB order
+in the same candidate binary. Every case matched all 19 output
+files from c643368d. Treat small total changes cautiously. They
+include variation in the trunk and output stages.
+
+| Tokens | 8-bit diffusion | 8-bit total | 16-bit diffusion | 16-bit total |
+|---:|---:|---:|---:|---:|
+| 200 | 2.35 | −20.00 | −5.75 | −4.55 |
+| 400 | 8.95 | 7.75 | 8.50 | 5.25 |
+| 600 | 5.65 | 1.45 | 0.80 | 2.20 |
+| 800 | 10.25 | 41.00 | 21.65 | 7.25 |
+| 1000 | 17.50 | 26.90 | 13.90 | 4.10 |
+| 1200 | 16.65 | 19.10 | 14.45 | −1.55 |
+| 1400 | 11.15 | 7.70 | 8.70 | 6.20 |
+
+Both 200-token totals regressed in this screen, so short inputs keep
+the original path. At 1000 tokens hinting the reads as well saved
+only 7.7 and 4.6 ms of diffusion. On the BF16 path a separate
+experiment delayed scale and shift loads until after the residual
+update to fit six 160-thread blocks per SM. At 600 tokens it lowered
+the register count from 72 to 64 without spills. The isolated half
+output time fell from 15.74 to 14.96 µs, but diffusion took 1.5 ms
+longer in 16-bit approximate mode and 3.2 ms longer in 8-bit.
+
+### Apply the same hint to the compact residual
+
+The existing approximate path writes four BF16 channels at a time
+from the general kernel or eight in the wider kernels. Keep the
+conversion and normalization order. Give the packed stores the same
+priority as the FP32 layout above. To compare the wider kernels
+with ordinary four-channel stores at 24 successive updates, run
+`bash dev/probes/sample_norm.sh --compact 400 600 1000`.
+
+| Tokens | 8-bit approx diffusion | 8-bit approx total | 16-bit approx diffusion | 16-bit approx total |
+|---:|---:|---:|---:|---:|
+| 400 | 4.45 | 5.40 | 7.10 | 7.00 |
+| 600 | 4.65 | 4.55 | 6.55 | 3.75 |
+| 800 | 8.85 | 9.60 | 14.30 | −6.40 |
+| 1000 | 17.25 | 16.25 | 14.30 | −7.70 |
+| 1200 | 23.90 | 16.60 | 16.20 | 7.15 |
+| 1400 | 25.30 | 25.90 | 20.80 | 20.55 |
+
+The table uses the same paired measurement and sign convention as
+the FP32 experiment. The two 16-bit approximate losses included
+20.80 and 19.75 ms of additional trunk time. In the 24 affected
+cases across both tables, diffusion improved in all 24 and total
+time improved in 21. Across the six affected lengths, geometric
+mean gains in 8-bit, 16-bit, approximate 8-bit and approximate
+16-bit were 0.88%, 0.75%, 0.91% and 0.84% for diffusion and 0.32%,
+0.09%, 0.22% and 0.08% overall. Use the independent seven-length
+sweep for the commit subject.

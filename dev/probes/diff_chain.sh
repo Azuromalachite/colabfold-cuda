@@ -12,6 +12,8 @@ from pathlib import Path
 src = Path("af3/src/diffusion.cuh").read_text()
 i = src.index("\ngatedAddAdaLnSamplesK(")
 print(src[src.rindex("template <", 0, i):src.index("\n}", i) + 2])
+i = src.index("struct RetainedTokenState {")
+print(src[i:src.index("\n};", i) + 3])
 PY
 } >"$d/norm.cuh"
 sed -n '/^inline void fp8GemmTN(/,/^}/p' af3/src/tricontract.cuh >"$d/lt.cuh"
@@ -19,6 +21,25 @@ build_probe() {
   nvcc -arch=sm_90a -O2 -std=c++17 --use_fast_math -I"$2" -I"$d" -Iaf3/src \
     "${@:3}" dev/probes/diff_chain.cu -o "$d/$1" -lcuda -lcublas -lcublasLt
 }
+if [[ ${1:-} == residual-l2 ]]; then
+  shift
+  build_probe probe af3/src -DCHECK_RESIDUAL_L2
+  if (( !$# )); then set -- 400 600 1000 1400; fi
+  export CHAIN_WAVE=0 CHAIN_UP_ONLY=0 CHAIN_CT=0 AF3_DIFF_PDL=15
+  for n in "$@"; do
+    for bits in 8 16; do
+      if [[ -n ${CHAIN_LOCK:-} ]]; then exec 8>"$CHAIN_LOCK"; flock 8; fi
+      for arm in 0 1 1 0; do
+        printf 'retain=%s ' "$arm"
+        CHAIN_N="$n" CHAIN_RETAIN="$arm" "$d/probe" "$bits" "$d/result"
+        if [[ -f $d/ref ]]; then cmp "$d/ref" "$d/result"; else mv "$d/result" "$d/ref"; fi
+      done
+      rm "$d/ref" "$d/result"
+      if [[ -n ${CHAIN_LOCK:-} ]]; then exec 8>&-; fi
+    done
+  done
+  exit 0
+fi
 if [[ ${1:-} == stream-up ]]; then
   shift
   build_probe probe af3/src -DCHECK_STREAM_UP
