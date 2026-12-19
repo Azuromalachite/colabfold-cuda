@@ -2348,3 +2348,112 @@ All 19 outputs matched a9ac6abe in all 28 cases.
 | 1400 | 33648.50 | 16701.95 | 19485.70 | 13397.80 | 17769.50 |
 | Geomean | 1.0000× | 1.8943× | 1.6333× | 2.1701× | 1.7255× |
 | Change vs a9ac6abe | | +0.52% | +0.41% | +0.39% | +0.34% |
+
+### Share short diffusion attention across both axes
+
+For five samples, 16 heads and 193–208 tokens on the 114-SM H100,
+the resident-bias path launches seven blocks per head. This updates
+the earlier 80-block schedule. Use `AF3_DISABLE_TOK112=1` to restore
+the four-query blocks. Other sample counts, widths, lengths and
+on-demand bias paths retain their existing dispatch.
+
+WARP proposed six L-shaped triples and one pair per head. Each
+triple computes three corners of a two-sample, two-query rectangle.
+The first two warpgroups share bias. The first and third share K/V.
+The last block handles sample 4 and query tiles 1 and 2, so only
+two groups participate and only one sample's K/V bytes count toward
+the transfer barrier. All seven blocks for a head are consecutive.
+Each sample receives all four queries exactly once.
+
+| Block | Sample and query tile per warpgroup |
+|---:|:---|
+| 0 | (0,0) (1,0) (0,1) |
+| 1 | (0,2) (1,2) (0,3) |
+| 2 | (2,1) (1,1) (2,0) |
+| 3 | (2,3) (1,3) (2,2) |
+| 4 | (3,0) (4,0) (3,1) |
+| 5 | (3,3) (4,3) (3,2) |
+| 6 | (4,1) (4,2) |
+
+Packing the query anchors in one immediate removes the 32-byte
+stack frame nvcc 12.8 allocated for an indexed local array.
+Run `bash dev/probes/tok112.sh` to compare every output byte at all
+16 lengths in both precisions and both math modes. Each path starts
+with a different output fill and the same nonzero query bias.
+
+At 200 tokens, 80 sample-head pairs, 256 padded queries, 208 keys
+and two width-48 products require 818 million tensor operations.
+At 743 TFLOP/s that gives a 1.10 µs tensor floor. The busiest block
+loads 3 × 40,960 + 10,240 + 36,864 = 169,984 bytes, or 2.30 µs at
+74 GB/s per SM from L2. Each block reserves 170,048 bytes including
+barriers. Neither floor includes softmax, gates or output stores.
+
+The warm development trace saw 22.02 µs for default 16-bit, including
+12.55 µs overlapping the preceding projection. This is 9.6× the L2
+floor including overlap. The interval from projection start through
+output projection completion fell from 31.17 to 30.08 µs. A schedule
+with five three-query blocks per head instead measured 30.91 µs and
+gave no repeatable full-fold gain. Rotating 24 buffers made both
+schedules look promising in isolation. Keep measuring the whole
+projection chain and alternating full folds.
+
+Alternating production binaries at 200 tokens gave these full-fold
+medians over 16 timed requests per binary. Each block used ABBA or
+BAAB order. The repeat reversed the order and doubled the sample size.
+
+| Mode | 87448314 ms | 112 blocks ms | Blocks faster |
+|---|---:|---:|---:|
+| 8-bit | 560.75 | 559.75 | 6/8 |
+| 16-bit | 648.20 | 644.65 | 8/8 |
+| Approx 8-bit | 557.65 | 558.40 | 4/8 |
+| Approx 16-bit | 649.30 | 646.75 | 7/8 |
+| 8-bit repeat | 571.25 | 569.60 | 13/16 |
+| Approx 8-bit repeat | 562.50 | 562.05 | 9/16 |
+
+Approximate 8-bit showed no consistent gain. Only the 200-token
+row of the independent sweep below runs the new schedule.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched 87448314 in all 28 cases.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 571.50 | 650.60 | 542.70 | 646.80 |
+| 400 | 2683.30 | 1455.50 | 1686.10 | 1409.60 | 1678.90 |
+| 600 | 5493.60 | 2904.60 | 3363.65 | 2538.00 | 3186.55 |
+| 800 | 9790.20 | 5053.70 | 5904.70 | 4316.65 | 5550.90 |
+| 1000 | 15623.00 | 7930.30 | 9184.05 | 6575.75 | 8470.45 |
+| 1200 | 23465.00 | 11874.85 | 13787.55 | 9763.65 | 12595.25 |
+| 1400 | 33648.50 | 16695.05 | 19454.75 | 13378.80 | 17754.90 |
+| Geomean | 1.0000× | 1.8940× | 1.6353× | 2.1789× | 1.7287× |
+| Change vs 87448314 | | -0.01% | +0.12% | +0.40% | +0.18% |
+
+### Relink individual attention kernels
+
+Use a dedicated cache primed by `dev/astra/split_build.py` on x86-64.
+Choose a specialization from a GPU trace and copy its generated shard
+to a scratch directory. Keep the basename and edit only its kernel body.
+
+```bash
+trial=$(mktemp -d)
+symbol=$(nm -u "$cache/attention.o" | awk '/streamRows16_D16_4x2KILi32EE/ {print $NF}')
+shard=$(grep -l '^template __global__ void fl90::streamRows16_D16_4x2K<32>' "$cache"/flash90-*.cu)
+cp "$shard" "$trial/"
+"$EDITOR" "$trial/${shard##*/}"
+python3 -m dev.astra.relink --cache "$cache" --dest "$trial/linked" \
+    --edit "$symbol" "$trial/${shard##*/}"
+```
+
+Repeat `--edit` for concurrent builds. Use a fresh destination every
+time. The tool gives each replacement a unique name and redirects only
+the selected references in a copy of `attention.o`. It checks host launch
+relocations and leaves the original objects intact. Check a trace of
+`linked/cf-af3` against `linked/names.txt` to confirm actual dispatch.
+Use the normal production build for final measurements.
+
+On CUDA 12.8 two simultaneous body edits took 3.4–3.6 seconds to build
+and link. At 600 tokens two folds launched the replacements 2,368 and
+88 times with zero calls to the original names. All 19 outputs matched.
+Restoring both bodies reproduced the original kernel machine code.

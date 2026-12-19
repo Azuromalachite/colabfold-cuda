@@ -1,59 +1,71 @@
 // Adapted from NEON 5fb4edd1. Included in tk90 for AF3 on Hopper.
-// One CTA per sample and head. Only launch with resident pair bias.
+// Both layouts require resident pair bias.
 inline LF_TLS bool residentBias = false;
 struct ShortParams : Params {
   CUtensorMap mq32T;         // qkvg f16 box {32, 16, 1}, 64B swizzle (1,024 B)
   CUtensorMap mqT;           // qkvg f16 box {16, 16, 1}, 32B swizzle (512 B)
   CUtensorMap mbT;           // bias f16 box {16, 64, 1}, 32B swizzle (2,048 B)
 };
-struct LayR4W {
-  static constexpr int R = 4, THREADS = R * 128;
+template <bool Grouped> struct ShortLayout {
+  static constexpr int R = Grouped ? 3 : 4, THREADS = R * 128;
   static constexpr int PL32_T = 16 * 32 * 2, KV_T = 16 * D * 2, BIAS_T = BQ * 16 * 2;
-  static constexpr int STAGE = R * BIAS_B + 2 * KV_B;           // 45,056 B per full 64-key tile
-  static constexpr int TAIL_STAGE = R * BIAS_T + 2 * KV_T;      // 11,264 B for compact 16-key tile 3
-  static constexpr int OFF_T3 = 3 * STAGE;                      // 135,168 B
-  static constexpr int QGS = OFF_T3 + TAIL_STAGE;               // 146,432 B: Q (4 * 6144 = 24,576 B)
-  static constexpr int GGS = QGS + R * KV_B;                    // 171,008 B: G (4 * 6144 = 24,576 B, disjoint from Q!)
-  static constexpr int BARS = GGS + R * KV_B;                   // 195,584 B: 4 full + qFull + gFull = 6 bars
-  static constexpr int BYTES = BARS + 64;                       // 195,648 B (191.1 KiB <= 196 KiB carveout)
+  static constexpr int B = Grouped ? 2 : 4, KV = Grouped ? 2 : 1;
+  static constexpr int STAGE = B * BIAS_B + 2 * KV * KV_B;
+  static constexpr int TAIL_STAGE = B * BIAS_T + 2 * KV * KV_T;
+  static constexpr int OFF_T3 = 3 * STAGE;
+  static constexpr int QGS = OFF_T3 + TAIL_STAGE;
+  static constexpr int GGS = QGS + R * KV_B;
+  static constexpr int BARS = GGS + R * KV_B;
+  static constexpr int BYTES = BARS + 64;  // four K/V barriers plus Q and gate
 };
 
-// Four warpgroups share three full key tiles and one 16-key tail.
-// At five samples and 16 heads the 80 CTAs fit in one wave on 114 SMs.
-// Load resident bias before waiting for the QKVG projection.
-template <bool E8, bool Packed>
-__global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant__ ShortParams p) {
+// WARP proposed covering the 5 samples x 4 query tiles per head with
+// six L-shaped triples and one pair. A triple shares a sample (K/V)
+// between groups 0 and 2, and a query (bias) between groups 0 and 1.
+// Grid X varies within a head, so all seven CTAs can reuse its bias.
+// The original 80-block path shares one sample across four queries.
+template <bool E8, bool Packed, bool Grouped>
+__global__ void __launch_bounds__(Grouped ? 384 : 512, 1) tok90R4OneWaveK(const __grid_constant__ ShortParams p) {
 #if LF_FL90
-  using L = LayR4W;
+  using L = ShortLayout<Grouped>;
   constexpr int R = L::R, Wd = 16 * D;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
   uint64_t* qFull = full + 4;
   uint64_t* gFull = qFull + 1;
   const int tid = threadIdx.x, wg = tid >> 7, warp = (tid >> 5) & 3, lane = tid & 31, g = lane >> 2, tig = lane & 3;
-  const int n = p.n, h = (int)blockIdx.x, row = (int)blockIdx.y;
-  const int q0 = wg * BQ;
+  const int n = p.n, h = Grouped ? blockIdx.y : blockIdx.x;
+  const int b = Grouped ? blockIdx.x : blockIdx.y;
+  // Each anchor (sample,query) adds one neighbor on each axis.
+  // The final block handles the two remaining queries for sample 4.
+  const int first = b < 2 ? 0 : b < 4 ? 2 : b == 6 ? 4 : 3;
+  // Query anchors 0, 2, 1, 3, 0, 3, 1 from low to high nibble. A local
+  // array costs 32 bytes of stack per thread with nvcc 12.8.
+  const int q = (0x01303120u >> (4 * b)) & 3;
+  const int ds = (b == 2 || b == 3) ? -1 : 1;
+  const int dq = (b == 2 || b == 3 || b == 5) ? -1 : 1;
+  const int count = Grouped && b == 6 ? 2 : R;
+  const int nkv = Grouped && b != 6 ? 2 : 1;
+  const int kvIndex = Grouped && wg == 1 && b != 6;
+  const int biasIndex = Grouped && b != 6 ? (wg == 2) : wg;
+  const int row = Grouped ? first + kvIndex * ds : b;
+  const int q0 = Grouped ? (q + biasIndex * dq) * BQ : wg * BQ;
 
   float2 qbb[6];
 #pragma unroll
   for (int i = 0; i < 6; ++i)
     qbb[i] = p.qBias ? __ldg(reinterpret_cast<const float2*>(p.qBias + h * D + tig * 2) + i * 4) : make_float2(0.f, 0.f);
 
-  auto issueFullKV = [&](int t) {
-    const uint32_t st = su(smem) + (uint32_t)(t * L::STAGE);
-
-    tma3(st + R * BIAS_B,               &p.mq32, full + t, Wd + h * D,          t * BK, row);
-    tma3(st + R * BIAS_B + PL32,        &p.mq,   full + t, Wd + h * D + 32,     t * BK, row);
-    tma3(st + R * BIAS_B + KV_B,        &p.mq32, full + t, 2 * Wd + h * D,      t * BK, row);
-    tma3(st + R * BIAS_B + KV_B + PL32, &p.mq,   full + t, 2 * Wd + h * D + 32, t * BK, row);
-  };
-  auto issueTailKV = [&]() {
-    const uint32_t stT = su(smem) + (uint32_t)L::OFF_T3;
-
-    tma3(stT + R * L::BIAS_T,                       &p.mq32T, full + 3, Wd + h * D,          3 * BK, row);
-    tma3(stT + R * L::BIAS_T + L::PL32_T,           &p.mqT,   full + 3, Wd + h * D + 32,     3 * BK, row);
-    tma3(stT + R * L::BIAS_T + L::KV_T,             &p.mq32T, full + 3, 2 * Wd + h * D,      3 * BK, row);
-    tma3(stT + R * L::BIAS_T + L::KV_T + L::PL32_T, &p.mqT,   full + 3, 2 * Wd + h * D + 32, 3 * BK, row);
+  auto issueKV = [&](int t) {
+    const bool tail = t == 3;
+    const int kb = tail ? L::KV_T : KV_B, plane = tail ? L::PL32_T : PL32;
+    const uint32_t dst = su(smem) + t * L::STAGE + L::B * (tail ? L::BIAS_T : BIAS_B) + 2 * kvIndex * kb;
+    const auto* m32 = tail ? &p.mq32T : &p.mq32;
+    const auto* m16 = tail ? &p.mqT : &p.mq;
+    tma3(dst,              m32, full + t, Wd + h * D,          t * BK, row);
+    tma3(dst + plane,      m16, full + t, Wd + h * D + 32,     t * BK, row);
+    tma3(dst + kb,         m32, full + t, 2 * Wd + h * D,      t * BK, row);
+    tma3(dst + kb + plane, m16, full + t, 2 * Wd + h * D + 32, t * BK, row);
   };
 
   if (tid == 0) {
@@ -64,38 +76,43 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
     for (int t = 0; t < 4; ++t) barInit(full + t, 1);
     barInit(qFull, 1); barInit(gFull, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
-    {
+    // Only the bias can be loaded before the projection finishes.
 #pragma unroll
-      for (int t = 0; t < 3; ++t) {
-        const uint32_t st = su(smem) + (uint32_t)(t * L::STAGE);
-        barExpect(full + t, (uint32_t)L::STAGE);
-        tma3(st,              &p.mb, full + t, t * BK, 0,      h);
-        tma3(st + BIAS_B,     &p.mb, full + t, t * BK, BQ,     h);
-        tma3(st + 2 * BIAS_B, &p.mb, full + t, t * BK, 2 * BQ, h);
-        tma3(st + 3 * BIAS_B, &p.mb, full + t, t * BK, 3 * BQ, h);
-      }
-      const uint32_t stT = su(smem) + (uint32_t)L::OFF_T3;
-      barExpect(full + 3, (uint32_t)L::TAIL_STAGE);
-      tma3(stT,                 &p.mbT, full + 3, 3 * BK, 0,      h);
-      tma3(stT + L::BIAS_T,     &p.mbT, full + 3, 3 * BK, BQ,     h);
-      tma3(stT + 2 * L::BIAS_T, &p.mbT, full + 3, 3 * BK, 2 * BQ, h);
-      tma3(stT + 3 * L::BIAS_T, &p.mbT, full + 3, 3 * BK, 3 * BQ, h);
+    for (int t = 0; t < 4; ++t) {
+      const int bb = t == 3 ? L::BIAS_T : BIAS_B;
+      barExpect(full + t, L::B * bb + 2 * nkv * (t == 3 ? L::KV_T : KV_B));
+#pragma unroll
+      for (int r = 0; r < L::B; ++r)
+        tma3(su(smem) + t * L::STAGE + r * bb, t == 3 ? &p.mbT : &p.mb,
+             full + t, t * BK, (Grouped ? q + r * dq : r) * BQ, h);
+    }
+    if constexpr (Grouped) {
+      barExpect(qFull, count * KV_B);
+      barExpect(gFull, count * KV_B);
     }
   }
   __syncthreads();
   diffpdl::depend();
-  if (tid == 0) {
-    barExpect(qFull, (uint32_t)(R * KV_B));
+  if constexpr (Grouped) {
+    if (wg >= count) return;
+    if ((tid & 127) == 0) {
+      tma3(su(smem) + L::QGS + wg * KV_B, &p.mg, qFull, h * D, q0, row);
+      if (wg < nkv) {
 #pragma unroll
-    for (int r = 0; r < 4; ++r)
+        for (int t = 0; t < 4; ++t) issueKV(t);
+      }
+      tma3(su(smem) + L::GGS + wg * KV_B, &p.mg, gFull, 3 * Wd + h * D, q0, row);
+    }
+  } else if (tid == 0) {
+    barExpect(qFull, R * KV_B);
+#pragma unroll
+    for (int r = 0; r < R; ++r)
       tma3(su(smem) + L::QGS + r * KV_B, &p.mg, qFull, h * D, r * BQ, row);
-    issueFullKV(0);
-    issueFullKV(1);
-    issueFullKV(2);
-    issueTailKV();
-    barExpect(gFull, (uint32_t)(R * KV_B));
 #pragma unroll
-    for (int r = 0; r < 4; ++r)
+    for (int t = 0; t < 4; ++t) issueKV(t);
+    barExpect(gFull, R * KV_B);
+#pragma unroll
+    for (int r = 0; r < R; ++r)
       tma3(su(smem) + L::GGS + r * KV_B, &p.mg, gFull, 3 * Wd + h * D, r * BQ, row);
   }
 
@@ -129,8 +146,8 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
   auto loadAndQK = [&](auto& S, uint32_t st, int t) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     constexpr bool compactT = (keys == 16);
-    const uint32_t bS = st + wg * (compactT ? L::BIAS_T : BIAS_B);
-    const uint32_t kS = st + R * (compactT ? L::BIAS_T : BIAS_B);
+    const uint32_t bS = st + biasIndex * (compactT ? L::BIAS_T : BIAS_B);
+    const uint32_t kS = st + L::B * (compactT ? L::BIAS_T : BIAS_B) + 2 * kvIndex * (compactT ? L::KV_T : KV_B);
     if constexpr (compactT) {
       uint32_t r4[4];
       ldsm4x(r4, bS + brow * 32 + (((bkb ^ ((brow >> 2) & 1))) << 4));
@@ -192,7 +209,7 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
   auto issuePVAndSumL = [&](auto& S, uint32_t st) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     constexpr bool compactT = (keys == 16);
-    const uint32_t vS = st + R * (compactT ? L::BIAS_T : BIAS_B) + (compactT ? L::KV_T : KV_B);
+    const uint32_t vS = st + L::B * (compactT ? L::BIAS_T : BIAS_B) + 2 * kvIndex * (compactT ? L::KV_T : KV_B) + (compactT ? L::KV_T : KV_B);
     float p0, p1;
     __half2 a[keys / 16], b[keys / 16];
     const uint64_t dv64 = desc64(vS), dv32 = desc32(vS + (compactT ? L::PL32_T : PL32));
@@ -312,8 +329,7 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
 }
 
 inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
-  using L = LayR4W;
-  static_assert(L::BYTES <= 232448, "tok90R4OneWave shared memory");
+  static_assert(ShortLayout<true>::BYTES == 170048 && ShortLayout<false>::BYTES == 195648);
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "tok90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
   ShortParams pt{};
@@ -331,10 +347,12 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
                         { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
   pt.out = out; pt.qBias = qBias; pt.outRowStride = (size_t)n * W; pt.outPosStride = W;
   pt.n = n; pt.heads = heads; pt.rows = (int)rows; pt.scale = scale; pt.e8 = TOK90_E8; TOK90_RAN = true;
-  const dim3 grid((unsigned)heads, (unsigned)rows, 1u);
-  auto go = [&](auto e8Tag, auto apTag) {
+  auto go = [&](auto e8Tag, auto apTag, auto layout) {
+    constexpr bool grouped = decltype(layout)::value;
+    using L = ShortLayout<grouped>;
+    const dim3 grid = grouped ? dim3(7, heads) : dim3(heads, rows);
     constexpr bool E8 = decltype(e8Tag)::value, AP = decltype(apTag)::value;
-    auto k = tok90R4OneWaveK<E8, AP>;
+    auto k = tok90R4OneWaveK<E8, AP, grouped>;
     static LF_TLS bool ready = false;
     if (!ready) {
       CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES));
@@ -342,8 +360,13 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
     }
     diffpdl::launch(diffpdl::Attention, k, grid, dim3(L::THREADS), (size_t)L::BYTES, pt);
   };
-  if (pt.e8 > 0.f && linearPV) go(std::true_type{}, std::true_type{});
-  else if (linearPV) go(std::false_type{}, std::true_type{});
-  else if (pt.e8 > 0.f) go(std::true_type{}, std::false_type{});
-  else go(std::false_type{}, std::false_type{});
+  static const bool grouped = !getenv("AF3_DISABLE_TOK112");
+  auto select = [&](auto e8Tag, auto apTag) {
+    if (grouped) go(e8Tag, apTag, std::true_type{});
+    else go(e8Tag, apTag, std::false_type{});
+  };
+  if (pt.e8 > 0.f && linearPV) select(std::true_type{}, std::true_type{});
+  else if (linearPV) select(std::false_type{}, std::true_type{});
+  else if (pt.e8 > 0.f) select(std::true_type{}, std::false_type{});
+  else select(std::false_type{}, std::false_type{});
 }

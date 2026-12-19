@@ -4,10 +4,35 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from dev.astra import split_build as sb
+from dev.astra import relink, split_build as sb
 
 
 class SplitBuildTest(unittest.TestCase):
+    def test_isolate(self):
+        src = """namespace tk90 {
+template <int R>
+__global__ void __launch_bounds__(128,1) tok90K(const __grid_constant__ Params p) {
+  int x=1;
+}
+__global__ void other() {
+  int y=2;
+}
+}
+template __global__ void tk90::tok90K<2>(const __grid_constant__ tk90::Params);
+template __global__ void tk90::tok90K<3>(const __grid_constant__ tk90::Params);
+"""
+        sig = 'void tk90::tok90K<2>(tk90::Params)'
+        out, old, new = relink.isolate(src, src.replace('x=1', 'x=3'), sig, 'trial')
+        self.assertEqual((old, new), ('tok90K', 'trial_tok90K'))
+        self.assertIn('x=3', out)
+        self.assertIn('tk90::trial_tok90K<2>', out)
+        self.assertNotIn('tok90K<3>', out)
+        for edit in (src.replace('y=2', 'y=1'), '//' + src, src + 'void host();'):
+            with self.assertRaises(ValueError):
+                relink.isolate(src, edit, sig, 'trial')
+        with self.assertRaises(ValueError):
+            relink.isolate(src, src, sig.replace('<2>', '<4>'), 'trial')
+
     def test_device_edit(self):
         for name, count in sb.HOT.items():
             src = (sb.ROOT / 'af3/src' / (name + '.cuh')).read_text()
@@ -49,7 +74,7 @@ class SplitBuildTest(unittest.TestCase):
                  U void fl90::run<__half, 32>(__half const*, __half const*, int, __half*, int, int, unsigned long, float, float const*, unsigned long, unsigned long)
                  U void tk90::run<true>(__half const*, __half const*, int, __half*, int, int, unsigned long, float, float const*)
                  U void tk90::tok90_6wgK<true, 16>(tk90::Params)
-                 U void tk90::tok90R4OneWaveK<true, false>(tk90::ShortParams)
+                 U void tk90::tok90R4OneWaveK<true, false, true>(tk90::ShortParams)
                  U void fl90::streamRows8_4x4K<64, true, true, false>(fl90::Params)
                  U void fl90::streamRows16_D16_4x2K<48>(fl90::Params)
                  U void glu90::glu90Fp8K<false>(glu90::Params8)
@@ -69,7 +94,7 @@ class SplitBuildTest(unittest.TestCase):
             tok += six
             self.assertIn('tok90_6wgK<true, 16>(const __grid_constant__ tk90::Params)', tok)
             self.assertIn('FL90_DEVI void mmaSTail_SS(', tok)
-            self.assertIn('tok90R4OneWaveK<true, false>(const __grid_constant__ tk90::ShortParams)', tok)
+            self.assertIn('tok90R4OneWaveK<true, false, true>(const __grid_constant__ tk90::ShortParams)', tok)
             self.assertIn('streamRows8_4x4K<64, true, true, false>(const __grid_constant__ fl90::Params)', grid)
             self.assertIn('#define LF_AF3_RING', tok)
             for parent, children in sb.NESTED.items():
