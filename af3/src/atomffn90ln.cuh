@@ -759,7 +759,12 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
         return true;
       }();
       (void)attr80;
+#ifdef LF_AF3_DIFF_PDL
+      diffpdl::launch(diffpdl::AtomFF, atomFfn90LnTK<true, 80, true, true, true>,
+                      A / 80, 384, TLay<80, true>::SMEM, p);
+#else
       atomFfn90LnTK<true, 80, true, true, true><<<A / 80, 384, TLay<80, true>::SMEM, STREAM>>>(p);
+#endif
     } else {
       atomFfn90LnK<false, true, true, true><<<dim3(5, (q1 + 63) / 64), 384, SM0_1, STREAM>>>(p);
     }

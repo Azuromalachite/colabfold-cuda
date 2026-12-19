@@ -176,6 +176,11 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         cond[j].sh = __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
       }
     }
+#ifdef LF_AF3_DIFF_PDL
+    // The producer only stages weights. Consumers wait for attention
+    // after fetching the fixed gates and normalization parameters.
+    if constexpr (FOLD) diffpdl::depend();
+#endif
     uint8_t* sAtt = smem + L::O_ATT;
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
@@ -440,6 +445,10 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
         if (p.prevY) cond[j].pg = __ldg(reinterpret_cast<const float4*>(p.prevGate + (size_t)pr * 128) + lane);
       }
     }
+#ifdef LF_AF3_DIFF_PDL
+    // Start the weight transfers before waiting for the residual.
+    if constexpr (NA == 80) diffpdl::depend();
+#endif
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
       const int srow = warp * RW + r, row = atomGlobalRow<NA, BUNDLE>(srow, a0, p.q1);
@@ -582,8 +591,13 @@ inline void launchQkvT(const QkvLnParams& p, bool preNormed) {
   }();
   (void)configured;
   const unsigned grid = (p.A + NA - 1) / NA;
+#ifdef LF_AF3_DIFF_PDL
+  auto k = preNormed ? atomQkv90LnTK<true, NA> : atomQkv90LnTK<false, NA, FIVE, BUNDLE>;
+  diffpdl::launch(NA == 80 ? diffpdl::AtomQ : diffpdl::Serial, k, grid, 512, bytes, p);
+#else
   if (preNormed) atomQkv90LnTK<true, NA><<<grid, 512, bytes, STREAM>>>(p);
   else           atomQkv90LnTK<false, NA, FIVE, BUNDLE><<<grid, 512, bytes, STREAM>>>(p);
+#endif
 }
 
 template <int NA, bool FIVE = false, bool BUNDLE = false>

@@ -41,6 +41,8 @@ int main(int argc, char** argv) {
   const char* test = std::getenv("ATOM_MASK_TEST");
   const bool masked = test && std::atoi(test);
   const bool window = std::getenv("ATOM_WINDOW") != nullptr;
+  const bool early = std::getenv("ATOM_EARLY") != nullptr;
+  if (early && !window) return 2;
   if (window && (masked || n < 5)) return 2;
   std::vector<int> idx(n * 128);
   for (int i = 0; i < n * 128; ++i) idx[i] = (i / 128 * 32 + i % 128) % (n * 32);
@@ -71,12 +73,17 @@ int main(int argc, char** argv) {
     bf = init<__nv_bfloat16>(6 * stride);
     kernels = {reference<32,128,true>, atomAttentionMMA<32,128,true,true>,
                atomAttentionMMA<32,128,true,true,true>, atomAttentionMMA<32,128,true,false,true>};
+    if (early) {
+      kernels[1] = atomAttentionMMA<32,128,true,true,false,true>;
+      kernels[2] = atomAttentionMMA<32,128,true,true,true,true>;
+    }
   }
   std::vector<half> ref(rows * 128), check(ref.size());
   // Cold, distinct inputs. Count Q/G and K/V once, logits once per
   // subset across the samples, and one write of the 128 output halves.
   const double cold = (rows * 1024. + stride * 4.) / 1.949e6 + rows * 256. / 1.986e6;
-  if (window) printf("%d rows, gather / window / window BF16 / gather BF16\n", rows);
+  if (early) printf("%d rows, gather / early window / early window BF16 / gather BF16\n", rows);
+  else if (window) printf("%d rows, gather / window / window BF16 / gather BF16\n", rows);
   else printf("%d rows, cold HBM %.2f us, base / swizzle / + grouped grid / + split KV\n", rows, cold);
   for (int id : {0, 1, 2, 3, 3, 2, 1, 0}) {
     auto kernel = kernels[id];

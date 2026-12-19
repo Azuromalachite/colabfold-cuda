@@ -594,7 +594,7 @@ __global__ void atomAttentionFusedK(const T* qg, const float* qBias, const T* kv
 // two warps of 16 queries a (subset, head); S = Q K^T in registers (mma.sync m16n8k16), the pair
 // logits and mask added there, the softmax over the 128 keys in registers, O = P V with P's
 // accumulators reused as the A operand, the gate applied on the way out.
-template <int D, int KEYS, bool FIVE = false, bool WINDOW = false, bool BF = false>
+template <int D, int KEYS, bool FIVE = false, bool WINDOW = false, bool BF = false, bool OVERLAP = false>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(64, 4)
 #else
@@ -620,6 +620,28 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
   // two key bits to select a 16-byte segment within that half.
   constexpr int shift = FIVE ? 1 : 0;
   constexpr bool split = FIVE;
+  const size_t bi = (((size_t)ss * heads + h) * 32 + warp * 16) * 32 + lane;
+  auto loadBias = [&](int nt) {
+    size_t i = bi + nt * 32;
+    if constexpr (BF) {
+      uint2 v = __ldg(reinterpret_cast<const uint2*>(pairLogits) + i);
+      float2 a = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&v.x));
+      float2 b = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&v.y));
+      return make_float4(a.x, a.y, b.x, b.y);
+    } else return __ldg(reinterpret_cast<const float4*>(pairLogits) + i);
+  };
+  float4 b4;
+  int windowBase = 0;
+  if constexpr (OVERLAP) {
+    // The pair bias and window indices are fixed throughout diffusion.
+    // Wait for this step's Q/G and K/V projections before reading them.
+    static_assert(FIVE && WINDOW);
+    b4 = loadBias(0);
+    windowBase = __ldg(q2kIdx + ss * KEYS);
+#ifdef LF_AF3_DIFF_PDL
+    diffpdl::depend();
+#endif
+  }
 #pragma unroll
   for (int pass = 0; pass < (split ? 2 : 1); ++pass) {
 #pragma unroll
@@ -628,7 +650,7 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
       const int cs = c ^ (((key >> shift) & 3) * 8);
       const size_t gk = (size_t)ss * KEYS + key;
       // Fetch the index alongside the mask. Only live indices form addresses.
-      const int index = WINDOW ? __ldg(q2kIdx + ss * KEYS) + key : __ldg(q2kIdx + gk);
+      const int index = WINDOW ? (OVERLAP ? windowBase : __ldg(q2kIdx + ss * KEYS)) + key : __ldg(q2kIdx + gk);
       const bool live = WINDOW || __ldg(q2kMask + gk) != 0.f;
       const half* src = kvAtomAll + (live ? (size_t)index + (size_t)sample * q1 : 0) * W2 + h * D + c;
       if (!pass) cpAsync16(Ks + key * LD + cs, src, live);
@@ -651,17 +673,7 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
     float2 qb1 = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + e + 8)) : make_float2(0.f, 0.f);
     qa[ks][0] = q2(i0, e, qb0); qa[ks][1] = q2(i1, e, qb0); qa[ks][2] = q2(i0, e + 8, qb1); qa[ks][3] = q2(i1, e + 8, qb1);
   }
-  const size_t bi = (((size_t)ss * heads + h) * 32 + warp * 16) * 32 + lane;
-  auto loadBias = [&](int nt) {
-    size_t i = bi + nt * 32;
-    if constexpr (BF) {
-      uint2 v = __ldg(reinterpret_cast<const uint2*>(pairLogits) + i);
-      float2 a = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&v.x));
-      float2 b = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&v.y));
-      return make_float4(a.x, a.y, b.x, b.y);
-    } else return __ldg(reinterpret_cast<const float4*>(pairLogits) + i);
-  };
-  float4 b4 = loadBias(0);
+  if constexpr (!OVERLAP) b4 = loadBias(0);
   cpWait<split ? 1 : 0>();
   __syncthreads();
   float sv[KEYS / 8][4];
@@ -816,6 +828,13 @@ bool crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   const int nS = part ? ATOM_S1 - ATOM_S0 : sh.subsets * NS, subs = part ? nS : sh.subsets;
   const size_t r0 = part ? (size_t)ATOM_S0 * sh.queries : 0, k0 = part ? (size_t)ATOM_S0 * sh.keys : 0;
   const size_t R = part ? (size_t)nS * sh.queries : qRows;
+#ifdef LF_AF3_DIFF_PDL
+  // One wave of 80-row blocks on the 114-SM H100. The two-wave
+  // schedule showed no consistent benefit from overlapping launches.
+  diffpdl::Scope atomScope(atomWindows && NS == 5 && R > 64 * 114 && R <= 80 * 114 &&
+                           affn90::atomSms() == 114);
+#endif
+
   auto at = [](const float* p, size_t k) { return p ? p + k : p; };      // (a null tensor stays null)
   float* act = actAll + r0 * C;
   T* projected = scratch<T>("ab.projected", qRows * C) + r0 * C;
@@ -902,7 +921,16 @@ bool crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
         kernel = atomAttentionMMA<32, 128, false, false, true>;
         if (part) pairLogits = bc.pairLogits + (size_t)ATOM_S0 * heads * sh.queries * sh.keys / 2;
       }
+#ifdef LF_AF3_DIFF_PDL
+      const bool overlap = diffpdl::active && five && fusedQkv;
+      if (overlap)
+        kernel = atomBiasBF ? atomAttentionMMA<32, 128, true, true, true, true>
+                            : atomAttentionMMA<32, 128, true, true, false, true>;
+      diffpdl::launch(overlap ? diffpdl::AtomAtt : diffpdl::Serial,
+                      kernel, five ? dim3(5, subs, heads) : grid, 64, 0,
+#else
       kernel<<<five ? dim3(5, subs, heads) : grid, 64, 0, STREAM>>>(
+#endif
         qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
         qMask, kMask, pairLogits, gathered, sh.queries, heads, st.keyMasked, 1.f / sqrtf((float)D), subs, outScale);
     } else

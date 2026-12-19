@@ -3862,3 +3862,95 @@ overall improvement attributable to this change.
 All 532 OpenBind-0 hashes matched 3e828fc7 and all 532 AF3 hashes
 matched the 9088b383 references. The eight-seed ATP fallback
 matched all 123 files. AF3, AF2 and EF2 gates passed.
+
+### Overlap atom launches when the projection fits in one wave
+
+NEON X118 showed a short-input gain from Hopper programmatic
+dependent launch. On ASTRA, overlap three kernels during graph
+capture for five-sample inputs with consecutive key windows on
+the 114-SM H100 PCIe. At 46–57 subsets per sample the five samples
+have 7,360–9,120 atom rows. The transposed 80-row kernel fits in
+one wave here. At 400 tokens the two-wave trial showed no repeatable
+benefit. The old attention kernel still handles larger inputs.
+
+* Start QKV weight transfers before waiting for the residual.
+* Start the window index and first pair bias loads before waiting
+  for Q/G and K/V. Both inputs stay fixed throughout diffusion.
+* In the feed-forward block, the producer stages weights while
+  consumers load the fixed conditioning. Consumers wait before
+  reading the attention result and residual.
+
+The three atom bits of AF3_DIFF_PDL are 16 for QKV, 32 for
+attention and 64 for the feed-forward block. Set AF3_DIFF_PDL=15
+to serialize these launches while retaining the token path.
+The default is 127. This control keeps the early attention loads
+so it isolates the launch policy. To compare the early-load math
+against a gather, run the following standalone probe. Its synthetic
+bias values are exactly representable in BF16. It checks indexing
+and output bytes, including an unaligned last window. It does
+not measure launch overlap.
+
+```bash
+ATOM_WINDOW=1 ATOM_EARLY=1 bash dev/probes/atom_attention.sh 46 50 51 57 58
+```
+
+All five comparisons matched. A separate prototype shared 160
+keys and values between two adjacent 128-key windows. At 200
+tokens it won 4.2% with reused Q/K inputs and 1.7% rotating them.
+With rotation it lost 2.2% at 400 and 1–3% at 600–1,400. The
+five-block launch bound also spilled 28 bytes per thread.
+Keep one window per block.
+
+For 200-token approximate 8-bit OpenBind-0, CUPTI recorded 199
+warm steps. Scaling to 200 steps, the projection, attention and
+feed-forward chain took 46.76 ms before and 45.53 ms after.
+Measure the difference between adjacent kernel end times so
+overlap counts once. At 8,000 rows, six blocks per step and
+743 TFLOP/s, the respective compute floors are 1.69, 0.85 and
+2.96 ms. Count 2 × 128 × 512 operations per row for QKV and
+gate, 4 × 128 × 128 for the two attention products and
+2 × 128 × (128 + 3 × 256) for the projection and feed-forward
+products. The combined chain is 8.27× its tensor-only floor.
+
+Paired production binaries used a warm request each, then
+BAAB ABBA ABBA BAAB, where A is 9166a4f8. At 200 tokens,
+OpenBind-0 saved 1.15 ms in default 8-bit, 1.55 ms in approximate
+8-bit and 1.59 ms in approximate 16-bit. Default 16-bit diffusion
+saved 1.73 ms but wall time increased by 6.67 ms, including one
+530.9 ms candidate call. Reversing the order saved 2.27 ms wall
+and 0.80 ms diffusion. Both results include every timed call.
+
+At 200 tokens, AF3 saved 2.21 ms in default 8-bit, 0.79 ms
+in approximate 8-bit and 1.55 ms in approximate 16-bit. Default
+16-bit was noisy. The first paired test lost 10.73 ms and two
+reversed comparisons saved 2.66 and 0.74 ms. Treat the default
+16-bit wall results for both models as inconclusive.
+
+OpenBind-0 wall time in ms on repeated 5CAJ crops. Use four passes,
+1,024 MSA rows, 200 steps, five samples and seed 1. Average calls
+two and three and compare to default main 28175e1d. Of the seven
+lengths, only 200 enters the new schedule.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 430.53 | 485.32 | 420.18 | 480.13 |
+| 400 | 1643.77 | 959.05 | 1096.94 | 878.32 | 1073.42 |
+| 600 | 3106.51 | 1714.47 | 1956.91 | 1508.29 | 1851.18 |
+| 800 | 5164.52 | 2762.72 | 3165.19 | 2372.62 | 2990.02 |
+| 1000 | 7938.60 | 4118.20 | 4697.85 | 3408.88 | 4336.69 |
+| 1200 | 11492.65 | 5871.56 | 6774.14 | 4841.22 | 6217.46 |
+| 1400 | 16152.59 | 8018.02 | 9367.89 | 6442.43 | 8557.61 |
+| Geomean | 1.0000× | 1.8346× | 1.6011× | 2.1143× | 1.6956× |
+
+Against 9166a4f8, wall geomeans changed by −0.22%, +0.16%,
+−0.38% and +0.03% in table order. Using logged fold times,
+speedups against main were 1.8273×, 1.5897×, 2.1076× and 1.6844×.
+The independent 200-token sweep also varied by mode. Default 8-bit
+and approximate 16-bit wall times fell by 0.97 and 0.17 ms.
+Default 16-bit and approximate 8-bit increased by 0.90 and 2.00 ms.
+The paired results support a small short-input gain. The full
+sweep shows no consistent overall improvement.
+
+All 532 OpenBind-0 hashes matched 9166a4f8 and all 532 AF3 hashes
+matched the 9088b383 references. The eight-seed ATP fallback
+matched all 123 files. AF3, AF2 and EF2 gates passed.

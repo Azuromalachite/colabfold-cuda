@@ -11,9 +11,9 @@ __device__ __forceinline__ void depend() {
 #endif
 }
 
-enum Stage { Serial = 0, Norm = 1, Up = 2, Projection = 4, Attention = 8 };
+enum Stage { Serial = 0, Norm = 1, Up = 2, Projection = 4, Attention = 8, AtomQ = 16, AtomAtt = 32, AtomFF = 64 };
 inline int mask() {
-  static const int bits = getenv("AF3_DIFF_PDL") ? atoi(getenv("AF3_DIFF_PDL")) : 15;
+  static const int bits = getenv("AF3_DIFF_PDL") ? atoi(getenv("AF3_DIFF_PDL")) : 127;
   return bits;
 }
 
