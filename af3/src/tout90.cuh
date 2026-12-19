@@ -976,7 +976,7 @@ inline bool runGatedGin(FuseGin& gin, const __nv_bfloat16* prod, const float* gc
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const bool allowVT = !getenv("AF3_DISABLE_PV8T");
   const float vs = gin90::vScale(L, sms, gin.k8, gin.q8);
-  const bool vt = allowVT && gin.k8 && gin.q8 && vs == 0.0625f;
+  const bool vt = allowVT && gin.k8 && gin.q8 && vs != 1.f;
   const bool halfKV = !gin.k8 && gin90::packHalf(L, sms);
   const bool useEdge = !vt && !halfKV && (L % 64) >= 1 && (L % 64) <= 16;
   // The contraction may leave padding unwritten. Bound both maps

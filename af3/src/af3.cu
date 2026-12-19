@@ -228,12 +228,8 @@ static int foldMain(int argc, char** argv) {
   const int esmSeg = (int)M.segs.size();
   if (!esmBundle.empty()) M.loadBundle(esmBundle, "e", nullptr, "", "esm2/blocks/");   // (af3-any-model's lm/esm2.bin.zst)
   const bool haveWeights = !bundleDir.empty();
-  gout90::foldBridge = family == "af3" && !getenv("AF3_DISABLE_FOLD_BRIDGE");
-  fl90::queryQuad = family == "af3" && !getenv("AF3_DISABLE_QUERY_QUAD");
-  fl90::pairStream = family == "af3" && !getenv("AF3_DISABLE_PAIR_STREAM");
-  upsw90::wsEnabled = family == "af3" && !getenv("AF3_DISABLE_WS");
-  gout90::ring::enabled = family == "af3" && !(getenv("AF3_GT_RING") && !atoi(getenv("AF3_GT_RING")));
-  AF3_HYBRID_QKV = family == "af3" && !(getenv("AF3_QKV_HYB") && !atoi(getenv("AF3_QKV_HYB")));
+  const bool openBindHopper = family == "openbind0" && fast && !getenv("OB0_DISABLE_SHARED") &&
+                              hopperKernels() && ccMajor() == 9 && tri90::smCount() == 114;
   bool seedGiven = false;
   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;
   // (...and on Hopper, whose pair kernels - flash90, gin90, gout90, tin90, tout90, trans90, lnh90 - take a bf16 pair alone)
@@ -303,7 +299,7 @@ static int foldMain(int argc, char** argv) {
   M.load(inputs[which]); DATA_DIR = inputs[which];
   // The folded triangle path is validated on protein inputs. Recheck
   // each job since a server can alternate protein and mixed complexes.
-  tin90::af3 = family == "af3";
+  tin90::af3 = family == "af3" || openBindHopper;
   if (tin90::af3) {
     for (const char* flag : {"batch.isLigand", "batch.isDna", "batch.isRna", "batch.isModified"}) {
       if (!M.has(flag)) continue;
@@ -314,10 +310,20 @@ static int foldMain(int argc, char** argv) {
       }
     }
   }
+  // Keep the AF3 family defaults. OpenBind-0 shares these paths only
+  // on unmodified protein jobs, including in a mixed server queue.
+  const bool sharedHopper = family == "af3" || (openBindHopper && tin90::af3);
+  gout90::foldBridge = sharedHopper && !getenv("AF3_DISABLE_FOLD_BRIDGE");
+  fl90::queryQuad = sharedHopper && !getenv("AF3_DISABLE_QUERY_QUAD");
+  fl90::pairStream = sharedHopper && !getenv("AF3_DISABLE_PAIR_STREAM");
+  upsw90::wsEnabled = sharedHopper && !getenv("AF3_DISABLE_WS");
+  gout90::ring::enabled = sharedHopper && !(getenv("AF3_GT_RING") && !atoi(getenv("AF3_GT_RING")));
+  AF3_HYBRID_QKV = sharedHopper && !(getenv("AF3_QKV_HYB") && !atoi(getenv("AF3_QKV_HYB")));
   fl90::templatePair = tin90::af3 && !getenv("AF3_DISABLE_TEMPLATE_PAIR");
   fl90::approx = approx && tin90::af3;
+  fl90::obScale32 = fl90::approx && openBindHopper;
   tin90::pack8 = fl90::approx && !getenv("AF3_DISABLE_TIN_E8");
-  tc5a::hardwareExp = family == "af3" && !fl90::approx;
+  tc5a::hardwareExp = sharedHopper && !fl90::approx;
   tk90::linearPV = fl90::approx && !getenv("AF3_DISABLE_TOK_LINEAR");
   affn90::carry80 = tin90::af3 && !getenv("AF3_DISABLE_ATOM_CARRY80");
   affn90::finishAtoms = tin90::af3 && !getenv("AF3_DISABLE_ATOM_FINISH");
@@ -1511,7 +1517,7 @@ int main(int argc, char** argv) {
     const int code = lf::standalone::main("af3", argc, argv, foldMain);
     for (int i = 1; i < argc; ++i) {
       if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-        printf("\n  --approx                 opt into approximate AF3 attention, triangle projections, conditioning and residual storage on supported protein grids\n"
+        printf("\n  --approx                 opt into approximate AF3 and OpenBind-0 attention, triangle projections, conditioning and residual storage on supported protein grids\n"
                "                           compatible with --no-fp8, incompatible with --exact\n");
         break;
       }

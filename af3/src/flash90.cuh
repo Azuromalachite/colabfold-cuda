@@ -50,6 +50,7 @@ struct GateOut {
   const half* Wq = nullptr; const float* gamma = nullptr; const float* beta = nullptr; const float* qb = nullptr;
 };
 inline LF_TLS GateOut GATE_OUT;
+inline LF_TLS bool obScale32 = false;
 
 struct Params {
   CUtensorMap mq;            // qkvg f16 [rows][n][4W]: dims {4W, n, rows}, box {32, 64, 1}, 64B swizzle
@@ -61,6 +62,8 @@ struct Params {
   size_t outRowStride, outPosStride;
   int n, heads, rows, items; float scale, outSc;
   unsigned* pvBad = nullptr;
+  uint32_t denom16 = 0x2c002c00u;  // half2(1/16), matching the V projection
+  uint32_t denom8 = 0x18181818u;    // E4M3(1/16) in all four bytes
   bool hardwareExp = false;
   bool noGate;               // (GATE_OUT: no gate tiles, O left ungated)
 };
@@ -1636,6 +1639,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           const bool linear = GATE_OUT.scaledV;
           if (at + r == rows) GATE_OUT.scaledV = false;
           p.pvBad = scaledQuad;
+          // NEON X115. Scaling V and the denominator together leaves
+          // the quotient unchanged and doubles FP16 accumulator headroom.
+          if (obScale32) p.denom16 = 0x28002800u;  // half2(1/32)
           p.items = ((qt1 + 3) / 4) * rg4 * heads;
           if (GATE_OUT.packed16) {
             // The 360-row slices start on four-row group boundaries.
@@ -1741,6 +1747,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               const bool linear = GATE_OUT.scaledV;
               GATE_OUT.scaledV = false;
               p.pvBad = scaledQuad;
+              if (obScale32) {
+                p.denom16 = 0x28002800u;  // FP16 fallback
+                p.denom8 = 0x10101010u;   // E4M3(1/32)
+              }
               p.mk8 = p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W,
                                          dims8, strides8, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_32B);
               p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,

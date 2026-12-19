@@ -2757,3 +2757,65 @@ All 19 outputs matched 7cf0193c in all 28 cases.
 | 1400 | 33648.50 | 16683.30 | 19424.25 | 13211.40 | 17711.90 |
 | Geomean | 1.0000× | 1.8938× | 1.6425× | 2.1798× | 1.7362× |
 | Change vs 7cf0193c | | -0.04% | +0.27% | +0.08% | +0.32% |
+
+## OpenBind-0 on the 114-SM H100
+
+The Hopper protein dispatch now includes OpenBind-0. The runtime
+checks the four non-protein and modification flags on every job.
+Mixed complexes and exact inference retain the original dispatch.
+Set `OB0_DISABLE_SHARED=1` before starting the process to compare
+with that path. The default keeps the original number of recycles,
+diffusion steps and samples. The approximate paths require `--approx`.
+
+At 1,400 tokens, both approximate modes tripped the nonfinite pair
+attention guard with V/16. Disabling the transposed value layout alone
+also failed in 8-bit. NEON X115 suggested V/32 for 16-bit. Applying
+the same factor to V and to the constant denominator columns in
+both modes doubles the accumulator headroom. The quotient is unchanged
+in real arithmetic. Rounding can change, particularly for small E4M3
+values. The guard remains enabled. All seven lengths passed.
+
+To reproduce the wall-time sweep using an existing checkout of
+28175e1d and a fresh results directory, run the following.
+
+```bash
+python3 dev/astra/prepare_sweep.py --family openbind0 "$inputs"
+python3 dev/astra/sweep.py --family openbind0 --ref "$main/cf-af3" --new ./cf-af3 \
+  --bundle "$HOME/.cache/localfold/af3am-openbind0" --inputs "$inputs" \
+  --results "$results" --lock /tmp/cf-lock --title "share Hopper protein kernels"
+```
+
+H100 PCIe 350 W, CUDA 12.8. Each job uses seed 1, three recycles,
+1,024 MSA rows, 200 steps and five samples. Times below are the
+mean wall milliseconds of calls two and three on a resident worker,
+including output writing. Main uses 28175e1d in its default mode.
+The old branch at 9088b383 measured 1.6747× and 1.4341× in default
+8-bit and 16-bit on this protocol.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 439.49 | 486.09 | 428.72 | 487.82 |
+| 400 | 1643.77 | 957.14 | 1098.79 | 937.51 | 1099.78 |
+| 600 | 3106.51 | 1749.69 | 1967.34 | 1573.34 | 1882.96 |
+| 800 | 5164.52 | 2795.17 | 3207.95 | 2463.80 | 3027.86 |
+| 1000 | 7938.60 | 4146.13 | 4707.25 | 3524.72 | 4413.87 |
+| 1200 | 11492.65 | 5930.22 | 6799.21 | 4961.67 | 6295.26 |
+| 1400 | 16152.59 | 8089.82 | 9438.94 | 6591.84 | 8664.84 |
+| Geomean | 1.0000× | 1.8147× | 1.5931× | 2.0412× | 1.6686× |
+
+Each of the 28 cases reproduced its own 19 files across all
+three calls. Five-sample mean chain pLDDT moved by −0.13 to
++0.91 points versus main. This checks confidence on one family
+of inputs. It does not establish accuracy on unrelated targets.
+The 692-token ATP test matched all 123 files across eight seeds
+against 9088b383. AF3 matched all 152 files across both modes
+and precisions at 600 and 1,400 tokens.
+
+A separate 16-bit approximate trace on the development build
+showed overlap between the SwiGLU down projection and normalization.
+At 600 tokens their median durations were 36.42 and 24.86 µs.
+The median interval from projection start through normalization
+end was 42.88 µs. At 1,000 the corresponding numbers were 31.62,
+15.58 and 46.50 µs. At 743 TFLOP/s the 1,536 × 768 projection
+with five samples has useful tensor floors of 9.53 and 15.88 µs.
+The measured projections took 3.82× and 1.99× those floors.

@@ -48,7 +48,7 @@ const half* kMajor(const half* w, int, int) { return w; }
 }  // namespace ptc
 #include "helpers.cuh"
 #ifdef CHECK_HALF_KV
-namespace fl90 { inline bool approx = false, scaledQuad = true; }
+namespace fl90 { inline bool obScale32 = false, approx = false, scaledQuad = true; }
 __global__ void compareHalfKV(const half* orig, const half* packed, int n, unsigned* bad) {
   const size_t count = size_t(n) * n * 128;
   const auto* src = reinterpret_cast<const uint16_t*>(orig);
@@ -71,7 +71,7 @@ __global__ void compareHalfKV(const half* orig, const half* packed, int n, unsig
 #ifdef CHECK_RING
 #include <string>
 #include "capture.cuh"
-namespace fl90 { inline bool approx = false, scaledQuad = false; }
+namespace fl90 { inline bool obScale32 = false, approx = false, scaledQuad = false; }
 #endif
 #include <trans90.cuh>
 #ifdef CHECK_INPUT
@@ -104,7 +104,7 @@ template <class T> T* scratch(const char* name, size_t count) {
   return reinterpret_cast<T*>(rowV);
 }
 #ifdef CHECK_ROW_LAYOUT
-namespace fl90 { inline bool approx = true, scaledQuad = true; }
+namespace fl90 { inline bool obScale32 = false, approx = true, scaledQuad = true; }
 #endif
 #include <tout90.cuh>
 #ifdef TOUT_REF

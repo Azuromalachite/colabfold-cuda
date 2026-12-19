@@ -16,6 +16,7 @@ FOLD = re.compile(
     r"fold 1: trunk ([\d.]+) ms \(11 passes\), diffusion ([\d.]+) ms "
     r"\(200 steps x 5\), confidence ([\d.]+) ms, total ([\d.]+) ms"
 )
+OB_FOLD = re.compile(FOLD.pattern.replace("11 passes", "4 passes"))
 
 
 def wait_for(process, path, ready, timeout=600):
@@ -37,19 +38,20 @@ def stop(process):
             process.wait()
 
 
-def fold(process, path, key, inputs, timeout=600, *, approx=False, wall=False):
+def fold(process, path, key, inputs, timeout=600, *, approx=False, wall=False, openbind=False):
     output = path / key
     output.mkdir()
     job = path / "pending"
     flags = "--approx\n" if approx else ""
-    job.write_text(f"{inputs}\n--out={output}/fold.pdb\n--recycles=10\n--samples=5\n--seed=0\n{flags}")
+    recycles, seed = (3, 1) if openbind else (10, 0)
+    job.write_text(f"{inputs}\n--out={output}/fold.pdb\n--recycles={recycles}\n--samples=5\n--seed={seed}\n{flags}")
     start = time.monotonic() if wall else None
     job.rename(path / f"{key}.job")
     done = path / f"{key}.done"
     wait_for(process, path, done.exists, timeout)
     elapsed = (time.monotonic() - start) * 1000 if wall else None
     log = (path / f"{key}.log").read_text()
-    match = FOLD.search(log)
+    match = (OB_FOLD if openbind else FOLD).search(log)
     if done.read_text().strip() != "0" or not match or re.search(r"\b(nan|inf)\b", log, re.I):
         raise RuntimeError(f"Invalid forward or protocol mismatch\n{log[-1800:]}")
     times = tuple(map(float, match.groups()))

@@ -28,6 +28,7 @@ def crop(lines, width=200):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--family", choices=["af3", "openbind0"], default="af3")
     add_length_options(parser)
     args = parser.parse_args()
     lengths = selected_lengths(args.large, args.tails)
@@ -55,7 +56,7 @@ def main():
             sequence = ":".join([queries[width]] * copies)
             msas = ",".join([str(a3m)] * copies)
             out = Path(tmp) / str(n)
-            subprocess.run([featuriser, out, "--no-weights", "--family=af3",
+            subprocess.run([featuriser, out, "--no-weights", f"--family={args.family}",
                             f"--sequence={sequence}", f"--a3m={msas}"], check=True)
         for n in lengths:
             (Path(tmp) / str(n)).rename(dest / str(n))

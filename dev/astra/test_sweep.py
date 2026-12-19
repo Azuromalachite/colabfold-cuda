@@ -132,3 +132,19 @@ class SweepTest(unittest.TestCase):
             path.write_text(json.dumps({**json.loads(path.read_text()), "approx": True}))
             with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "--approx"):
                 sweep.report(root, large=True)
+
+    def test_openbind_wall_title(self):
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            for n in sweep.LENGTHS:
+                for (name, half, approx), speed in zip(sweep.arms_for(both=True), (1, 2, 1.5, 3, 2.5)):
+                    row = dict(family="openbind0", input_sha256=str(n), tokens=n, no_fp8=half, approx=approx,
+                               binary_sha256="ref" if name == "ref" else "new",
+                               median_ms={"total": n, "wall": 4 * n / speed})
+                    (root / f"{n}-{name}.json").write_text(json.dumps(row))
+            with redirect_stdout(io.StringIO()) as out:
+                sweep.report(root, family="openbind0", summary="share kernels")
+            self.assertEqual(out.getvalue().splitlines()[-1],
+                             "OB0 geomean 2.00x 8-bit, 1.50x 16-bit (approx 3.00x, 2.50x): share kernels")
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "family"):
+                sweep.report(root, summary="share kernels")

@@ -138,8 +138,8 @@ FL90_DEVI uint32_t expPVLift(uint32_t x) {
 }
 
 // Shifted triangle logits are nonpositive. Both projections write
-// V/16 and the constant columns below hold half(1/16). Thus the
-// two products (16 P)[V/16 | 1/16] retain the accumulator range.
+// V/d and the constant columns hold half(1/d). For OpenBind-0
+// d=32, otherwise d=16. The ratio cancels the shared factor.
 FL90_DEVI uint32_t expPVLinear(uint32_t x) {
   return expPVLift<4>(x);
 }
@@ -301,7 +301,7 @@ FL90_DEVI void loadQK8_4x4(int tq, int t, int s, uint32_t ph, int n, int tig,
 // Adapted from WARP e1c41ad3 for --approx with E4M3 queries and keys.
 // Encode 8 * (score - ceil(peak)) + 80 in half subnormal units. Only
 // the low byte becomes an E4M3 probability. Recenter before the code
-// can exceed 124. V and the denominator columns both use scale 1/16.
+// can exceed 124. V and the denominator columns share the same scale.
 FL90_DEVI uint32_t foldBpv8(uint32_t c) {   // (80 - 8c) x 2^-24, exact for c in [-1025, 1000]
   uint32_t b;
   asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80088008u), "r"(0x00500050u));
@@ -440,7 +440,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     barInit(qFull, 1); barInit(qEmpty, 16);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = LINEAR ? 0x2c002c00u : 0x3c003c00u;
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = LINEAR ? p.denom16 : 0x3c003c00u;
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
 
@@ -688,13 +688,13 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   }
   if constexpr (VT) {
     // Each stage holds four [40][64] tiles. TMA fills the first
-    // 32 channels. The final eight rows are constant E4M3 ones / 16.
+    // 32 channels. The final eight rows are constant E4M3 denominator weights.
     for (int w = tid; w < NST * 4 * 128; w += 640) {
       const int slot = w / 128;
       reinterpret_cast<uint32_t*>(smem + (slot / 4) * STG + 4 * BIAS_B + K_BLK +
-                                  (PACKED ? 8192 + (slot % 4) * 512 : (slot % 4) * V_ROW + 2048))[w % 128] = 0x18181818u;
+                                  (PACKED ? 8192 + (slot % 4) * 512 : (slot % 4) * V_ROW + 2048))[w % 128] = p.denom8;
     }
-  } else if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = LINEAR ? 0x2c002c00u : 0x3c003c00u;
+  } else if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = LINEAR ? p.denom16 : 0x3c003c00u;
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
 

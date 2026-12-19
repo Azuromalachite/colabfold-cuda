@@ -44,11 +44,11 @@ def finish_server(process, path):
                            + (path / "server.log").read_text()[-2000:])
 
 
-def measure(binary, bundle, inputs, n, half, repeats, *, approx=False):
+def measure(binary, bundle, inputs, n, half, repeats, *, approx=False, family="af3"):
     with TemporaryDirectory(prefix="astra-sweep-") as tmp, ExitStack() as stack:
         path = Path(tmp)
         stream = stack.enter_context((path / "server.log").open("w"))
-        cmd = [binary.resolve(), "-", f"--bundle={bundle.resolve()}", "--family=af3",
+        cmd = [binary.resolve(), "-", f"--bundle={bundle.resolve()}", f"--family={family}",
                "--fold", "--fast", f"--serve={path}"]
         if half:
             cmd.append("--no-fp8")
@@ -57,10 +57,12 @@ def measure(binary, bundle, inputs, n, half, repeats, *, approx=False):
         process = subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT)
         stack.callback(stop, process)
         wait_for(process, path, lambda: "serving" in (path / "server.log").read_text())
+        openbind = family == "openbind0"
         times = []
         for i in range(repeats + 1):
             key = f"{i:04}"
-            values, hashes = fold(process, path, key, inputs.resolve(), timeout=2400 if n > 1400 else 600)
+            values, hashes = fold(process, path, key, inputs.resolve(), timeout=2400 if n > 1400 else 600,
+                                 wall=openbind, openbind=openbind)
             log = (path / f"{key}.log").read_text()
             if f"trunk: {n} tokens, 1024 MSA rows" not in log:
                 raise RuntimeError(f"Unexpected token count or MSA depth\n{log[:700]}")
@@ -71,10 +73,11 @@ def measure(binary, bundle, inputs, n, half, repeats, *, approx=False):
             else:
                 times.append(values)
         finish_server(process, path)
-        return {"tokens": n, "structure_format": "pdb", "approx": approx, "no_fp8": half, "binary_sha256": sha256(binary.read_bytes()).hexdigest(),
+        stages = STAGES + (("wall",) if openbind else ())
+        return {"family": family, "tokens": n, "structure_format": "pdb", "approx": approx, "no_fp8": half, "binary_sha256": sha256(binary.read_bytes()).hexdigest(),
                 "input_sha256": sha256((inputs / "model.bin").read_bytes()).hexdigest(),
                 "output_sha256": {k: v.hex() for k, v in anchor.items()},
-                "timings_ms": times, "median_ms": dict(zip(STAGES, map(median, zip(*times))))}
+                "timings_ms": times, "median_ms": dict(zip(stages, map(median, zip(*times))))}
 
 
 def arms_for(approx=False, both=False):
@@ -89,7 +92,7 @@ def check_summary(summary, large, tails):
         raise ValueError("A title requires the seven standard lengths and one line of text")
 
 
-def report(directory, large=False, tails=False, *, summary=None):
+def report(directory, large=False, tails=False, *, summary=None, family="af3"):
     check_summary(summary, large, tails)
     lengths = selected_lengths(large, tails)
     both = summary is not None
@@ -115,7 +118,10 @@ def report(directory, large=False, tails=False, *, summary=None):
             raise ValueError(f"Inconsistent --approx flags at {n}")
         if binaries != [r["binary_sha256"] for r in rows]:
             raise ValueError(f"Executable changed at {n}")
-        times = [r["median_ms"]["total"] for r in rows]
+        if any(r.get("family", "af3") != family for r in rows):
+            raise ValueError(f"Inconsistent benchmark family at {n}")
+        metric = "wall" if family == "openbind0" else "total"
+        times = [r["median_ms"][metric] for r in rows]
         if not all(isfinite(t) and t > 0 for t in times):
             raise ValueError(f"Invalid timing at {n}")
         for column, value in zip(ratios, times[1:]):
@@ -125,7 +131,8 @@ def report(directory, large=False, tails=False, *, summary=None):
         means = list(map(geometric_mean, ratios))
         print("geomean", *(f"{gm:.5f}" for gm in means))
         if both:
-            print(f"AF3 geomean {means[0]:.2f}x 8-bit, {means[1]:.2f}x 16-bit "
+            model = "OB0" if family == "openbind0" else "AF3"
+            print(f"{model} geomean {means[0]:.2f}x 8-bit, {means[1]:.2f}x 16-bit "
                   f"(approx {means[2]:.2f}x, {means[3]:.2f}x): {summary.strip()}")
 
 
@@ -137,7 +144,9 @@ def main():
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--lock", type=Path)
-    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--family", choices=["af3", "openbind0"], default="af3",
+                        help="OpenBind-0 uses seed 1, three recycles and warm wall time")
+    parser.add_argument("--repeats", type=int)
     add_length_options(parser)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--title", metavar="SUMMARY", help="measure all four modes and print a performance commit title")
@@ -149,6 +158,8 @@ def main():
         parser.error(str(exc))
     if args.approx:
         print("Candidate uses --approx")
+    if args.repeats is None:
+        args.repeats = 2 if args.family == "openbind0" else 3
     if args.repeats < 1:
         parser.error("--repeats must be positive")
     args.results.mkdir(parents=True, exist_ok=True)
@@ -165,6 +176,7 @@ def main():
                 if (row["binary_sha256"] != sha256(binary.read_bytes()).hexdigest()
                         or row["input_sha256"] != sha256((inputs / "model.bin").read_bytes()).hexdigest()
                         or row.get("structure_format", "pdb") != "pdb"
+                        or row.get("family", "af3") != args.family
                         or row.get("approx", False) != approx
                         or len(row["timings_ms"]) != args.repeats):
                     raise ValueError(f"Stale result {result}. Use a fresh results directory.")
@@ -174,12 +186,12 @@ def main():
                     import fcntl
                     lock = stack.enter_context(args.lock.open("a"))
                     fcntl.flock(lock, fcntl.LOCK_EX)
-                row = measure(binary, args.bundle, inputs, n, half, args.repeats, approx=approx)
+                row = measure(binary, args.bundle, inputs, n, half, args.repeats, approx=approx, family=args.family)
                 temp = result.with_suffix(".tmp")
                 temp.write_text(json.dumps(row, indent=2) + "\n")
                 temp.replace(result)
             print(n, arm, row["median_ms"], flush=True)
-    report(args.results, args.large, args.tails, summary=args.title)
+    report(args.results, args.large, args.tails, summary=args.title, family=args.family)
 
 
 if __name__ == "__main__":
