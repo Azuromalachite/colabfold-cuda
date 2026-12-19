@@ -2614,3 +2614,95 @@ All 19 outputs matched 93381412 in all 28 cases.
 | 1400 | 33648.50 | 16727.65 | 19526.20 | 13265.00 | 17785.25 |
 | Geomean | 1.0000× | 1.8914× | 1.6369× | 2.1791× | 1.7313× |
 | Change vs 93381412 | | -0.09% | -0.18% | +0.12% | -0.03% |
+
+### Remove unused edge handling from row projections
+
+The incoming triangle update and row projection share a kernel.
+A regular work item handles 64 positions of one row. A short tail
+can instead use four 16-position segments from adjacent rows.
+The host already knows when there are no such work items.
+Use that information in both TMA input paths, the row and
+column calculations and the prefetch into registers.
+
+At 577–1400 tokens on 114 SMs with 8-bit queries and keys, select
+the full-tile specialization when `useEdge` is false. The last
+tile can have fewer than 64 live positions. TMA bounds still
+apply. Both transposed V paths use this schedule even for a
+one-position tail. Without transposed V, residues 1–16 modulo
+64 keep the four-row edge path. The folded and unfolded forms
+retain their original arithmetic. The packing decision is now
+a template parameter, including for the short-grid fallback.
+
+To compare the projection with d936db30 on an idle H100 PCIe,
+run the following from the checkout.
+
+```bash
+TOUT_REF=d936db30 bash dev/probes/toutgin90.sh --row-default
+TOUT_REF=d936db30 bash dev/probes/toutgin90.sh --row-layout
+TOUT_REF=d936db30 bash dev/probes/toutgin90.sh --row-layout 577 580 601 641 801 1305
+```
+
+The two arms first use independent output buffers, then share
+addresses for timing. The probe checks every byte of the pair,
+bias, QKVG and any separate V buffer. In a 1400-token production
+trace the median over 1184 launches fell from 1832 to 1737 µs
+in default 8-bit and from 1881 to 1740 µs in approximate 8-bit.
+Five 128-wide projections plus the eight-wide bias over
+1400 × 1408 positions give a 440 µs tensor floor at 743 TFLOP/s.
+The two medians are 3.95× that floor, which excludes normalization,
+activation, synchronization and memory traffic.
+
+Moving only the packing decision out of the kernel saved 1.18
+and 1.48 ms per approximate fold at 200 and 400 tokens. At 1400
+it saved 9.25 ms. Removing the four unused edge tests as well
+raised the saving at 1400 to 50.20 ms in a separate comparison.
+Direct two-byte global query stores cost about 15% in the
+isolated projection, so queries still use TMA.
+
+In a separate packed attention experiment, splitting the TMA
+commands among two or four issuing warps gave no improvement
+at any of the five lengths. At 1400 the medians for one, two
+and four warps were 3151, 3205 and 3206 µs. All output bytes
+matched. Keep a single warp issuing those transfers.
+
+Each timing block used two warm calls per binary in ABBA or
+BAAB order. The table gives mean milliseconds saved per fold
+against d936db30. Both 200 and 400 use six blocks per mode.
+The remaining lengths use one each, plus six reverse blocks
+at 600 and 800 in approximate mode. All measurements count,
+including the first 800-token block that lost 20.00 ms when
+diffusion slowed by 30.80 ms. The follow-up averaged 8.48 ms
+faster. At 200 in default mode the trunk accounted for 1.02 ms
+of the 5.03 ms saving, so the projection alone cannot explain
+that full difference.
+
+| Tokens | Default 8-bit saved ms | Approximate 8-bit saved ms |
+|---:|---:|---:|
+| 200 | 5.03 | 0.67 |
+| 400 | 1.31 | 1.68 |
+| 600 | 4.80 | 2.34 |
+| 800 | 1.75 | 4.41 |
+| 1000 | 29.75 | 30.40 |
+| 1200 | 24.80 | 32.00 |
+| 1400 | 19.75 | 50.20 |
+
+The geometric mean of the seven paired speed ratios was
+1.00267× in default 8-bit and 1.00230× in approximate 8-bit.
+The release table below compares separate sweeps.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched d936db30 in all 28 cases.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 569.60 | 636.50 | 563.20 | 632.80 |
+| 400 | 2683.30 | 1456.80 | 1687.40 | 1419.60 | 1686.30 |
+| 600 | 5493.60 | 2913.30 | 3367.25 | 2544.60 | 3194.10 |
+| 800 | 9790.20 | 5059.05 | 5917.45 | 4279.10 | 5561.75 |
+| 1000 | 15623.00 | 7920.35 | 9204.90 | 6501.65 | 8503.60 |
+| 1200 | 23465.00 | 11858.90 | 13798.30 | 9642.15 | 12607.75 |
+| 1400 | 33648.50 | 16677.90 | 19501.65 | 13228.55 | 17757.95 |
+| Geomean | 1.0000× | 1.8945× | 1.6382× | 2.1780× | 1.7307× |
+| Change vs d936db30 | | +0.16% | +0.08% | -0.05% | -0.04% |

@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Run with bash dev/probes/toutgin90.sh [--column|--ring|--bridge|--input|--pack|--chain|--row-fold] [length ...] on Hopper.
+# Run with bash dev/probes/toutgin90.sh [--column|--ring|--bridge|--input|--pack|--chain|--row-fold|--row-layout|--row-default] [length ...] on Hopper.
+# TOUT_REF=HEAD bash dev/probes/toutgin90.sh --row-layout 200 400 600 800 1000 1200 1400
+# checks the 114-SM 8-bit approximate projection against a compatible revision.
+# Use --row-default for the same check in default 8-bit mode.
 # PROBE_REPEAT=32768 bash dev/probes/toutgin90.sh [--bridge] 522
 # checks every fused output against the reference instead of timing it.
 set -euo pipefail
@@ -18,7 +21,18 @@ flags=()
 mode=
 bits=(8 16)
 opt=-O3
-if [[ ${1:-} == --row-fold ]]; then
+if [[ ${1:-} == --row-layout || ${1:-} == --row-default ]]; then
+  mode=$1
+  shift
+  if (( $# == 0 )); then set -- 200 400 600 800 1000 1200 1400; fi
+  flags=(-DCHECK_ROW_LAYOUT -DTOUT_REF)
+  if [[ $mode == --row-layout ]]; then flags+=(-DLF_AF3_RING); fi
+  opt=-O1
+  bits=(8)
+  ref=$(git rev-parse --verify --end-of-options "${TOUT_REF:-HEAD}^{commit}")
+  git show "$ref:af3/src/tout90.cuh" | sed 's/tout90/toutbase/g' >"$d/tout_ref.cuh"
+  sed -n '/^template<bool Perm32 = false>/,/^}/p' af3/src/pair_tc5.cuh >"$d/bridge_weights.cuh"
+elif [[ ${1:-} == --row-fold ]]; then
   shift
   flags=(-DCHECK_ROW_FOLD)
   sed -n '/^template<bool Perm32 = false>/,/^}/p' af3/src/pair_tc5.cuh >"$d/bridge_weights.cuh"
@@ -91,9 +105,10 @@ CPP
   echo 'namespace tc5a { inline auto encoder(){return cuTensorMapEncodeTiled;}'
   sed -n '/^inline CUtensorMap map3(/,/^}/p' af3/src/flash_tc5.cuh
   echo '} namespace fl90 {'
+  sed -n '/^inline bool packedKV(/,/^}/p' af3/src/flash90.cuh
   sed -n '/^struct GateOut {/,/^inline LF_TLS GateOut/p' af3/src/flash90.cuh
   echo '}'
-  if (( ${#flags[@]} == 0 )) || [[ ${flags[0]:-} == -DCHECK_ROW_FOLD ]]; then
+  if (( ${#flags[@]} == 0 )) || [[ ${flags[0]:-} == -DCHECK_ROW_FOLD || ${flags[0]:-} == -DCHECK_ROW_LAYOUT ]]; then
     sed '/^\/\/ W8: the up-projections/,$d' af3/src/trans90.cuh
     echo '}'
   fi

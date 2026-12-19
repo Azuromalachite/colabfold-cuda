@@ -38,7 +38,7 @@ void smemAttrNamed(K k, size_t bytes, const char*) {
 #include <functional>
 std::vector<std::function<void()>> FORGET_HOOKS;
 namespace ptc {
-#if defined(CHECK_BRIDGE) || defined(CHECK_ROW_FOLD)
+#if defined(CHECK_BRIDGE) || defined(CHECK_ROW_FOLD) || defined(CHECK_ROW_LAYOUT)
 // A variant can prepack its own weights directly from the raw matrix.
 // Transpose the control weights exactly as the production path does.
 #include "bridge_weights.cuh"
@@ -75,6 +75,17 @@ using namespace gout90;
 #endif
 #endif
 #else
+// A process handles one length. Give each arm a separate external
+// V buffer when the projection cannot use the compact QKVG suffix.
+uint8_t* rowV = nullptr;
+size_t rowBytes = 0;
+template <class T> T* scratch(const char* name, size_t count) {
+  if (strcmp(name, "tg.vt") || !rowV || count * sizeof(T) != rowBytes) exit(3);
+  return reinterpret_cast<T*>(rowV);
+}
+#ifdef CHECK_ROW_LAYOUT
+namespace fl90 { inline bool approx = true, scaledQuad = true; }
+#endif
 #include <tout90.cuh>
 #ifdef TOUT_REF
 #include "tout_ref.cuh"
@@ -432,6 +443,14 @@ int main(int argc, char** argv) {
   };
   Buffers arm[2];
   for (auto& a : arm) a = {alloc<bf>(count * 128), alloc<half>(qsize), alloc<half>(bsize)};
+#if defined(CHECK_ROW_LAYOUT) && defined(LF_AF3_RING)
+  const bool packed = fl90::packedKV(n);
+  uint8_t* separate[2] = {};
+  if (n > 576 && !packed) {
+    rowBytes = size_t(n) * ((n + 63) / 64) * 8192;
+    for (auto& ptr : separate) ptr = alloc<uint8_t>(rowBytes);
+  }
+#endif
   // Fused stores must zero the padding that gridAttention normally clears.
   CK(cudaMemset(arm[1].bias, 0xff, bsize * sizeof(half)));
   float qs = LOG2E / sqrtf(32.f);
@@ -459,9 +478,22 @@ int main(int argc, char** argv) {
     if (!tout90::runGated<>(true, prod, g, b, g, b, wo, wg, pair, n, np, nullptr, nullptr, &gg) || !gg.done)
       exit(3);
 #elif defined(TOUT_REF)
+#ifdef CHECK_ROW_LAYOUT
+    tout90::foldRow = toutbase::foldRow = true;
+#ifdef LF_AF3_RING
+    rowV = separate[f];
+#endif
+#endif
     auto launch = f ? tout90::runGated<> : toutbase::runGated<>;
     if (!launch(true, prod, g, b, g, b, wo, wg, pair, n, np, nullptr, nullptr, &gg) || !gg.done)
       exit(3);
+#if defined(CHECK_ROW_LAYOUT) && defined(LF_AF3_RING)
+    const auto* suffix = reinterpret_cast<const uint8_t*>(a.out) + count * 128;
+    if (gg.transposedV != (packed ? suffix : rowV)) {
+      fprintf(stderr, "Unexpected row layout on arm %d at n=%d\n", f, n);
+      exit(3);
+    }
+#endif
 #else
     const bool tr = false, swap = false;
     if (!tout90::runGated(true, prod, g, b, g, b, wo, wg, pair, n, np, nullptr, nullptr, f ? &gg : nullptr) ||
@@ -507,7 +539,11 @@ int main(int argc, char** argv) {
   printf("n=%d bits=%s column diff pair=%zu ", n, argv[2], dp);
   if (dp) {
 #else
-  const auto dq = diff(arm[0].out, arm[1].out, qsize * 2);
+  auto dq = diff(arm[0].out, arm[1].out, qsize * 2);
+#if defined(CHECK_ROW_LAYOUT) && defined(LF_AF3_RING)
+  if (rowBytes) dq += diff(separate[0], separate[1], rowBytes);
+  separate[1] = separate[0];
+#endif
   const auto db = diff(arm[0].bias, arm[1].bias, bsize * 2);
   printf("n=%d bits=%s diff pair=%zu qkv=%zu bias=%zu ", n, argv[2], dp, dq, db);
 #ifdef CHECK_ROW_FOLD
