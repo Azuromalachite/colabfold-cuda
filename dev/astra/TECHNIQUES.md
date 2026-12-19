@@ -4943,3 +4943,134 @@ All 19 outputs matched 3c66da46.
 | 1400 | 33648.50 | 16629.80 | 19374.75 | 13057.90 | 17601.10 |
 | Geomean | 1.0000× | 1.9126× | 1.6530× | 2.2118× | 1.7598× |
 | Change vs 3c66da46 | | -0.16% | +0.03% | -0.27% | +0.01% |
+
+### OpenBind-0 transposed values across more query lengths
+
+The mixed 144-row projection already produces the transposed value
+tiles used by the X123 adaptation above. Extend the consumer to the
+other measured row counts on the 114-SM H100. This changes only
+eligible protein requests with five samples and 8-bit `--approx`.
+Set `AF3_DISABLE_TOK_VT=1` to compare against the original attention.
+
+* At 14 row tiles, each of five consumer warpgroups handles one
+  sample and one 64-row query. At 21 or 28 tiles, it handles two
+  queries and issues both QK products before the first wait. The
+  two PV products also overlap. With 13 query tiles the duplicate
+  final query in the last pair never writes output.
+* Keep three queries per sample at 35 and 42 row tiles. At 49,
+  use the six-consumer schedule with four pipeline stages. Each
+  head uses 19 blocks to cover 22 query tiles across five samples.
+  The work table groups either three samples with two queries or
+  two samples with three queries. Each 3,584-byte value slab
+  holds 512 bytes of constants for normalization and 3,072 bytes
+  of transposed values. The front 36,864 bytes are reused for
+  gates once the earlier consumers have finished.
+* NEON's two-query layout and our one-sample-per-warpgroup version
+  took 35.38 and 35.35 µs at 800 in the prototype. Keeping the
+  latter lets all three query counts share the same kernel.
+
+Isolated CUDA timings in µs. Attention uses prepacked values.
+The projection timings include the extra store. Compute lower
+bounds use the padded tile counts and 743 TFLOP/s for half and
+1,391 TFLOP/s for FP8 on this card. They omit softmax, gates,
+synchronization and memory traffic.
+
+| Tokens | Attention prior | Attention VT | Floor | VT / floor | Projection prior | Projection VT | Floor | VT / floor |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 400 | 14.95 | 13.03 | 3.05 | 4.27× | 16.73 | 16.65 | 9.82 | 1.70× |
+| 600 | 25.80 | 23.16 | 6.53 | 3.55× | 26.71 | 26.39 | 14.73 | 1.79× |
+| 800 | 41.78 | 35.95 | 12.03 | 2.99× | 32.48 | 34.36 | 19.64 | 1.75× |
+| 1400 | 114.12 | 93.88 | 33.26 | 2.82× | 59.88 | 60.31 | 34.37 | 1.75× |
+
+#### Paired production measurements
+
+Two resident workers run the same binary with VT disabled on the
+control worker. After warming both, alternate four requests per arm
+on the seven-length grid and two per arm elsewhere. Timings are
+means in ms. The final column measures the change in mean chain
+pLDDT over the five samples of seed 1.
+
+| Tokens | Control | VT | Wall saved | Diffusion saved | Δ pLDDT |
+|---:|---:|---:|---:|---:|---:|
+| 384 | 874.44 | 848.47 | 25.97 | 20.65 | +0.050 |
+| 392 | 912.55 | 881.69 | 30.86 | 4.95 | -0.036 |
+| 400 | 888.09 | 879.06 | 9.03 | 9.02 | -0.130 |
+| 584 | 1508.64 | 1463.81 | 44.83 | 44.30 | -0.516 |
+| 592 | 1493.65 | 1480.36 | 13.29 | 11.80 | -0.102 |
+| 600 | 1500.17 | 1483.20 | 16.97 | 15.17 | -0.206 |
+| 784 | 2291.24 | 2272.84 | 18.40 | 15.90 | -0.272 |
+| 792 | 2324.11 | 2310.66 | 13.46 | 17.90 | +0.140 |
+| 800 | 2334.93 | 2316.07 | 18.86 | 16.12 | -0.028 |
+| 1384 | 6564.64 | 6480.05 | 84.59 | 90.15 | +0.008 |
+| 1392 | 6623.75 | 6528.60 | 95.15 | 91.25 | -0.276 |
+| 1400 | 6332.97 | 6239.34 | 93.63 | 100.33 | -0.126 |
+
+The two-call tests at 392 and 584 included unusually slow control
+calls. Repeating with four warm calls per arm gave 7.66 and 14.94 ms
+wall savings respectively, including 7.35 and 13.65 ms in diffusion.
+Use the repeats for estimates at those lengths.
+
+Eight paired seeds with five samples each, relative to cae29055.
+The additional 584-token input had the largest single-seed loss
+in this set (0.517). Its baseline also varied most across seeds.
+All five mean pLDDT changes were negative. These confidence
+measurements alone cannot establish structural accuracy.
+
+| Tokens | Prior chain pLDDT SD | Δ chain pLDDT | Δ pTM | Δ ipTM |
+|---:|---:|---:|---:|---:|
+| 400 | 0.288 | −0.048 | −0.00150 | −0.00375 |
+| 584 | 1.280 | −0.132 | −0.00225 | −0.00300 |
+| 600 | 0.270 | −0.033 | −0.00025 | −0.00225 |
+| 800 | 0.376 | −0.034 | −0.00025 | 0.00000 |
+| 1400 | 0.361 | −0.073 | +0.00025 | −0.00050 |
+
+#### OpenBind-0 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident wall time in ms, averaging
+calls two and three for seed 1 with three recycles, 200 diffusion
+steps and five samples. Main is 28175e1d. The 8-bit approximate
+geomean improved 0.49% relative to cae29055. All 456 files from
+the other 24 cases matched. Ten requests alternating modes and
+lengths matched the corresponding reference outputs. Twelve
+successive 1,400-token approximate calls also agreed on all 19
+files. AF2, EF2 and AF3 gates passed. The ATP control matched all
+123 files across eight seeds and 40 samples with mean ligand bond
+RMSD 0.0534 Å.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 429.56 | 484.33 | 415.81 | 477.90 |
+| 400 | 1643.77 | 941.28 | 1091.42 | 871.27 | 1072.26 |
+| 600 | 3106.51 | 1712.02 | 1956.91 | 1487.66 | 1853.71 |
+| 800 | 5164.52 | 2767.10 | 3165.58 | 2313.56 | 2973.59 |
+| 1000 | 7938.60 | 4093.67 | 4701.81 | 3356.57 | 4344.08 |
+| 1200 | 11492.65 | 5872.34 | 6782.97 | 4696.51 | 6224.35 |
+| 1400 | 16152.59 | 8032.21 | 9377.17 | 6253.84 | 8550.08 |
+| Geomean | 1.0000× | 1.8411× | 1.6020× | 2.1549× | 1.6975× |
+
+NEON 07daddce measured locally on the same fixtures, GPU, wall
+timer and main reference reached 2.0360× and 1.7100× by default
+and 2.3487× and 1.8635× with `--approx` (8-bit then 16-bit).
+Each branch used its own pinned cpp revision. Replacing just our
+diffusion time at each length with NEON's measured time would
+improve the four geomeans by 5.2%, 3.7%, 3.4% and 3.9%.
+This estimates the size of the gap before any integration work.
+
+#### AF3 control sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs in each of 28 cases matched cae29055.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 562.90 | 629.60 | 553.30 | 624.40 |
+| 400 | 2683.30 | 1437.50 | 1674.50 | 1404.00 | 1638.80 |
+| 600 | 5493.60 | 2891.15 | 3341.05 | 2515.90 | 3159.20 |
+| 800 | 9790.20 | 5019.85 | 5820.50 | 4190.20 | 5437.05 |
+| 1000 | 15623.00 | 7849.80 | 9116.65 | 6401.45 | 8380.15 |
+| 1200 | 23465.00 | 11782.80 | 13719.70 | 9520.85 | 12512.15 |
+| 1400 | 33648.50 | 16594.50 | 19360.40 | 13043.85 | 17596.05 |
+| Geomean | 1.0000× | 1.9111× | 1.6536× | 2.2104× | 1.7573× |
+| Change vs cae29055 | | -0.08% | +0.03% | -0.06% | -0.14% |

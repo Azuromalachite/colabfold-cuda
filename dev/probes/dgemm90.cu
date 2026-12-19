@@ -195,7 +195,7 @@ int main(int argc, char** argv) {
   uint8_t* vt = nullptr;
   size_t vtBytes = 0;
   if (tokens) {
-    if (n < 984 || n > 1208 || n % 8 || M != ((5 * n + 15) & ~15)) return 2;
+    if (n < 384 || n > 1400 || n % 8 || M != ((5 * n + 15) & ~15)) return 2;
     vtBytes = 5 * 16 * ((n + 63) / 64) * 3072;
     CK(cudaMalloc(&vt, vtBytes + guard));
     CK(cudaMemsetAsync(vt, 0x7f, vtBytes + guard, STREAM));

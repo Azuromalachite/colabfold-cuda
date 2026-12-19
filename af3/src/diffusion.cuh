@@ -2244,8 +2244,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               ef2sat::e8Sat("Mixed VG weights", w8.first, count);
             }
             // The mixed projection supplies eight aligned positions per
-            // accumulator group. Six or seven CTAs per head fit in one wave.
-            if (useO8 && heads == 16 && n % 8 == 0 && (rows144 == 35 || rows144 == 42) &&
+            // accumulator group. Select transposed V only when sample boundaries align.
+            if (useO8 && heads == 16 && n % 8 == 0 &&
                 tk90::linearPV && !getenv("AF3_DISABLE_TOK_VT")) {
               const size_t bytes = NS * heads * ((n + 63) / 64) * 3072;
               vt = scratch<uint8_t>("dt.vt8", bytes);

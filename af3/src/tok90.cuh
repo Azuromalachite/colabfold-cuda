@@ -694,7 +694,10 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
       // At 10–14 query tiles, 80–112 blocks cover all five samples
       // in one wave. The smaller grids favor the previous schedules.
       // linearPV is enabled only for eligible --approx protein jobs.
-      if (vtInput) return runVT(qkvg,bias,stride,out,n,heads,rows,scale,qBias);
+      if (vtInput) {
+        if (n > 21 * BQ) return runSix(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+        return runVT(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+      }
       if (linearPV && n > 9 * BQ && n <= 14 * BQ &&
           !getenv("AF3_DISABLE_TOK_DUAL"))
         return runDual(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
