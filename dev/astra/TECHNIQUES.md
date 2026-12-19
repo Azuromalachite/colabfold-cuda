@@ -3385,3 +3385,96 @@ matched. On the five changed cases mean chain pLDDT moved by
 +0.044 to +0.318. The best sample changed at 1,000 tokens.
 AF3, AF2 and EF2 gates passed. The ATP fallback matched all 123
 structure and confidence files over eight seeds.
+
+### Four mixed waves and aligned normalization stores
+
+At 800 tokens, 4,000 rows take 28 tiles of 144. Each projection
+has 224 tiles, exactly two per resident block. Keep the 192-row
+FP16 path for the first block and use the mixed projection for
+the following 23. This adds the 28-tile band to approximate 8-bit
+OpenBind-0 without changing the half-only dispatch. Disable just
+this band with `AF3_DISABLE_MIX28=1`.
+
+The dual normalization writer reads eight adjacent channels in
+one 16-byte load per operand. Each lane stores the BF16 residual,
+eight FP16 Q/K inputs and eight E4M3 V/gate inputs. Both outputs
+come directly from the same FP32 affine result. The first pair
+of four-channel sums is local. The subsequent XOR reductions
+preserve the previous addition order. Keep the two separate
+four-channel spans if either conditioning stride is unaligned
+or `AF3_DISABLE_MIX_WIDE=1` is set.
+
+```bash
+bash dev/probes/sample_norm.sh --mixed
+bash dev/probes/sample_norm.sh --compact 400 600 800
+bash dev/probes/sample_norm.sh 200 400
+```
+
+At 400 through 1,400 tokens in steps of 200, all three buffers
+matched after each of 24 updates, alternating device offsets
+and direct addresses. The compiled writer uses 32 registers and
+no local memory. At 400 and 1,400 the medians in production
+fell from 7.87 and 24.70 µs to 6.62 and 23.17 µs. Over 4,600
+calls they saved 5.77 and 7.16 ms. Count four bytes per channel
+for the update and old state, six conditioning bytes shared over
+five samples and five output bytes. At 1,949 GB/s read and 1,986
+GB/s write, cold transfers would take 7.97 and 27.88 µs.
+Both medians are 83% of that cold estimate. Some inputs are
+already cached from preceding operations.
+
+At 800 the 4,600 mixed launches took 38.50 µs each at the
+median, versus 46.05 µs for the old all-half projection.
+At 743 and 1,407 TFLOP/s the combined compute floor is 19.41 µs,
+or 1.98× below the new median. Including the 200 first blocks,
+the projection time went from 221.72 to 187.31 ms. Writing the
+additional E4M3 input raised normalization from 52.46 to 54.52 ms.
+
+Paired approximate 8-bit folds against 5ddbcb75 used one warmup
+and two timed calls per resident worker with the order reversed.
+Positive entries indicate savings.
+
+| Tokens | Diffusion ms saved | Wall ms saved |
+|---:|---:|---:|
+| 400 | 5.35 | 5.29 |
+| 600 | 14.40 | 13.85 |
+| 800 | 36.55 | 40.03 |
+| 1000 | 5.15 | 5.73 |
+| 1200 | 5.25 | 2.64 |
+| 1400 | 1.65 | 2.57 |
+
+Independent wall times at 600, 1,000 and 1,200 were slower.
+Two repeats at 600 with the same executable toggling only
+the writer saved 4.39 and 2.59 ms wall with four measured
+requests per arm. At 800 the same test saved 1.75 ms.
+Disabling the new band at 800 restored the old hashes.
+Disabling only the writer at 400, 800 and 1,400 preserved
+the corresponding wide outputs.
+
+At 800, eight paired seeds of five samples each changed mean
+chain pLDDT by +0.068 with standard error 0.037. The old
+seed-to-seed standard deviation was 0.373. Rounded pTM and
+ipTM summaries changed by +0.001 and +0.00025 on average.
+No V/gate input or weight bytes hit the E4M3 ceiling.
+
+The independent OpenBind-0 sweep on H100 PCIe at 350 W averages
+wall milliseconds of resident requests two and three against
+28175e1d. Seed 1, three recycles, 200 steps, five samples,
+1,024 MSA rows.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 436.72 | 486.12 | 427.66 | 482.04 |
+| 400 | 1643.77 | 952.46 | 1099.77 | 888.87 | 1075.64 |
+| 600 | 3106.51 | 1714.82 | 1954.13 | 1512.62 | 1853.21 |
+| 800 | 5164.52 | 2771.03 | 3185.00 | 2370.92 | 3002.30 |
+| 1000 | 7938.60 | 4109.84 | 4717.13 | 3455.79 | 4359.68 |
+| 1200 | 11492.65 | 5898.16 | 6815.45 | 4866.89 | 6246.45 |
+| 1400 | 16152.59 | 8040.99 | 9384.98 | 6484.29 | 8604.36 |
+| Geomean | 1.0000× | 1.8304× | 1.5963× | 2.0971× | 1.6891× |
+
+Approximate 8-bit gained 0.24% over 5ddbcb75 in the seven-length
+sweep. Only the 800-token case in that mode changed outputs.
+Mean chain pLDDT there increased 0.106 and the top-ranked sample
+remained sample 3. The other 513 OB0 hashes and all 380 AF3 hashes
+matched. AF3, AF2 and EF2 gates passed. The ATP fallback matched
+all 123 structure and confidence files over eight seeds.

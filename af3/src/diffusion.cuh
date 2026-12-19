@@ -1124,10 +1124,13 @@ using TokenResidual = CompactTokenState<false>;
 // The compact state contains two bytes per channel. A lane can now read
 // and write eight adjacent channels in one aligned transaction. The first
 // residual still reads FP32, so keep its two separate four-channel spans.
-template <bool E8, bool Five = false, bool Retain = false>
+template <bool E8, bool Five = false, bool Retain = false, bool Mixed = false>
 __global__ void __launch_bounds__(Five ? 160 : 96)
 compactNorm8K(const unsigned* rowOffset, __nv_bfloat16* state, const half* y, const half* gate, int ldg,
-              const half* scale, int lds, half* out, int period, float e8) {
+              const half* scale, int lds, half* out, int period, std::conditional_t<Mixed, FixedVGOutput, float> e8) {
+  static_assert(!Mixed || !E8);
+  float factor = 16.f;
+  if constexpr (!Mixed) factor = e8;
   constexpr bool RAW = false;
   // With the 114-block projection, keep one warp per sample and reduce
   // three spans locally. Otherwise distribute those spans over three warps.
@@ -1211,10 +1214,11 @@ compactNorm8K(const unsigned* rowOffset, __nv_bfloat16* state, const half* y, co
         float a = sigmH(__half2float(reinterpret_cast<const half*>(&sc)[j + i]));
         w[i] = a * norm + __half2float(reinterpret_cast<const half*>(&sh)[j + i]);
       }
-      if constexpr (E8)
-        reinterpret_cast<unsigned short*>(&bytes)[j / 2] = __nv_fp8x2_e4m3(make_float2(w[0] * e8, w[1] * e8)).__x;
-      else reinterpret_cast<half2*>(&dst)[j / 2] = __floats2half2_rn(w[0], w[1]);
+      if constexpr (E8 || Mixed)
+        reinterpret_cast<unsigned short*>(&bytes)[j / 2] = __nv_fp8x2_e4m3(make_float2(w[0] * factor, w[1] * factor)).__x;
+      if constexpr (!E8) reinterpret_cast<half2*>(&dst)[j / 2] = __floats2half2_rn(w[0], w[1]);
     }
+    if constexpr (Mixed) *reinterpret_cast<uint2*>(e8.bytes + base) = bytes;
     if constexpr (E8) *reinterpret_cast<uint2*>((uint8_t*)out + base) = bytes;
     else *reinterpret_cast<uint4*>(out + base) = dst;
   }
@@ -2080,8 +2084,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   constexpr bool compact = false;
 #endif
   auto* residual = compact ? scratch<__nv_bfloat16>("dt.residual", (size_t)krows * C) : nullptr;
-  const bool mixQkv = compact && fl90::obScale32 && fp8TriHopper() && tokenQkv && transposeQkv &&
-      rows144 >= 14 && !getenv("AF3_DISABLE_MIX144");
+  // At 28 row tiles the half projection uses its 192-row schedule.
+  // The mixed grid fills four waves of 112 blocks with 144 rows.
+  const bool mix28 = rows144 == 28 && I == 1536 && !getenv("AF3_DISABLE_QKV144") &&
+      !getenv("AF3_DISABLE_MIX28");
+  const bool mixQkv = compact && fl90::obScale32 && fp8TriHopper() && tokenQkv &&
+      (transposeQkv || mix28) && rows144 >= 14 && !getenv("AF3_DISABLE_MIX144");
+  const bool mixWide = mixQkv && ldr % 8 == 0 && ldn % 8 == 0 && !getenv("AF3_DISABLE_MIX_WIDE");
   uint8_t* mixInput = mixQkv ? scratch<uint8_t>("dt.mixInput", prows * C) : nullptr;
   if (mixQkv) zeroOnce(mixInput, prows * C);
   const bool wideNorm = compact && n <= 640 && ldr % 8 == 0 && ldn % 8 == 0 &&
@@ -2161,11 +2170,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         ADALN_E8B = 0.f;
       } else if (mixQkv && b > 0) {
         if constexpr (std::is_same_v<T, half>) {
-          using State = CompactTokenState<true>;
-          auto kernel = gatedAddAdaLnSamplesK<false, false, false, true, FixedVGOutput, false, State>;
-          diffpdl::launch(diffpdl::Norm, kernel, dim3(5, n), 96, 0,
-                          dtRows, State{nullptr, residual}, proj, zPrev, ldr, g, g + C, ldn, x, n,
-                          nullptr, nullptr, nullptr, nullptr, nullptr, FixedVGOutput{mixInput});
+          if (mixWide) {
+            diffpdl::launch(diffpdl::Norm, compactNorm8K<false, false, true, true>, dim3(5, n), 96, 0,
+                            dtRows, residual, proj, zPrev, ldr, g, ldn, x, n, FixedVGOutput{mixInput});
+          } else {
+            using State = CompactTokenState<true>;
+            auto kernel = gatedAddAdaLnSamplesK<false, false, false, true, FixedVGOutput, false, State>;
+            diffpdl::launch(diffpdl::Norm, kernel, dim3(5, n), 96, 0,
+                            dtRows, State{nullptr, residual}, proj, zPrev, ldr, g, g + C, ldn, x, n,
+                            nullptr, nullptr, nullptr, nullptr, nullptr, FixedVGOutput{mixInput});
+          }
           ef2sat::e8Sat("Mixed VG input", mixInput, (size_t)krows * C);
         }
       } else if (compact && b > 0) compactNorm(proj, zPrev, g, x, false, 0.f);

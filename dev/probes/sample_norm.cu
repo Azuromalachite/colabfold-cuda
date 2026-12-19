@@ -45,7 +45,7 @@ bool equalBytes(void* a, void* b, size_t bytes) {
   return left == right;
 }
 
-template <bool E8, bool Compact>
+template <bool E8, bool Compact, bool Mixed = false>
 void compare(int n) {
   using State = std::conditional_t<Compact, __nv_bfloat16, float>;
   constexpr int ldg = 48 * 768, lds = 96 * 768;
@@ -60,6 +60,11 @@ void compare(int n) {
   auto gate = init<half>(2 * n * ldg), affine = init<half>(2 * n * lds), updates = init<half>(8 * len);
   auto residual = init<State>(8 * len), trial = init<State>(8 * len);
   auto ref = init<half>(8 * len), candidate = init<half>(8 * len);
+  uint8_t *ref8 = nullptr, *candidate8 = nullptr;
+  if constexpr (Mixed) {
+    CK(cudaMalloc(&ref8, 8 * len));
+    CK(cudaMalloc(&candidate8, 8 * len));
+  }
   auto run = [&](int arm, int i) {
     size_t off = (i % 8) * len;
     State* x = (arm ? trial : residual) + off;
@@ -70,7 +75,17 @@ void compare(int n) {
     if constexpr (Compact) {
       // Exercise device-selected levels as well as direct pointers.
       const unsigned* level = (i & 1) ? offset : nullptr;
-      if (arm == 2)
+      if constexpr (Mixed) {
+        if (arm)
+          compactNorm8K<false, false, true, true><<<dim3(5, n), 96>>>(
+              level, x, y, g, ldg, s, lds, out, n, FixedVGOutput{candidate8 + off});
+        else {
+          using Keep = CompactTokenState<true>;
+          gatedAddAdaLnSamplesK<false, false, false, true, FixedVGOutput, false, Keep><<<dim3(5, n), 96>>>(
+              level, Keep{nullptr, x}, y, g, ldg, s, s + 768, lds, out, n,
+              nullptr, nullptr, nullptr, nullptr, nullptr, FixedVGOutput{ref8 + off});
+        }
+      } else if (arm == 2)
         compactNorm8K<false, true, true><<<n, 160>>>(level, x, y, g, ldg, s, lds, out, n, 16.f);
       else if (arm)
         compactNorm8K<E8, false, true><<<dim3(5, n), 96>>>(level, x, y, g, ldg, s, lds, out, n, 16.f);
@@ -101,14 +116,15 @@ void compare(int n) {
     }
   };
   // Each residual receives three updates with different conditioning.
-  constexpr int compactArms = E8 ? 2 : 3;
+  constexpr int compactArms = E8 || Mixed ? 2 : 3;
   for (int arm = 1; arm < (Compact ? compactArms : 5); ++arm) {
     CK(cudaMemcpy(trial, residual, 8 * len * sizeof(State), cudaMemcpyDeviceToDevice));
     for (int i = 0; i < 24; ++i) {
       run(0, i);
       run(arm, i);
       size_t off = (i % 8) * len;
-      if (!equalBytes(residual + off, trial + off, len * sizeof(State)) ||
+      if ((Mixed && !equalBytes(ref8 + off, candidate8 + off, len)) ||
+          !equalBytes(residual + off, trial + off, len * sizeof(State)) ||
           !equalBytes(ref + off, candidate + off, len * (E8 ? 1 : 2))) {
         fprintf(stderr, "mismatch at %d tokens, E8=%d arm=%d update=%d\n", n, E8, arm, i);
         exit(1);
@@ -133,7 +149,8 @@ void compare(int n) {
       times[arm].push_back(ms * 1000 / 48);
     }
   }
-  if constexpr (Compact) printf("%d %s matched, us compact / eight consecutive%s", n, E8 ? "E4M3" : "half",
+  if constexpr (Mixed) printf("%d mixed matched, us split / eight consecutive", n);
+  else if constexpr (Compact) printf("%d %s matched, us compact / eight consecutive%s", n, E8 ? "E4M3" : "half",
                                 E8 ? "" : " / one warp per sample");
   else printf("%d %s matched, us original / grouped / grouped and coalesced / shared sigmoids", n, E8 ? "E4M3" : "half");
   for (auto& t : times) {
@@ -141,6 +158,7 @@ void compare(int n) {
     printf(" %.3f", t[7]);
   }
   puts("");
+  if constexpr (Mixed) { CK(cudaFree(ref8)); CK(cudaFree(candidate8)); }
   CK(cudaFree(offset));
   CK(cudaEventDestroy(start));
   CK(cudaEventDestroy(end));
@@ -151,7 +169,8 @@ void compare(int n) {
 int main(int argc, char** argv) {
   int n = argc == 2 ? atoi(argv[1]) : 0;
   if (n <= 0 || n > 4096) return 2;
-  if (std::getenv("PROBE_COMPACT")) {
+  if (std::getenv("PROBE_MIXED")) compare<false, true, true>(n);
+  else if (std::getenv("PROBE_COMPACT")) {
     compare<false, true>(n);
     compare<true, true>(n);
   } else {

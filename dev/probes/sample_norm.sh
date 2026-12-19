@@ -24,11 +24,17 @@ print(kernel("gatedAddAdaLnSamplesK"))
 start = src.index("template <bool Retain>\nstruct CompactTokenState {")
 print(src[start:src.index("\n};", start) + 3])
 print("using TokenResidual = CompactTokenState<false>;")
+start = src.index("struct FixedVGOutput {")
+print(src[start:src.index("\n};", start) + 3])
 print(kernel("compactNorm8K"))
 PY
 } >"$d/norm.cuh"
 nvcc -arch=sm_90a -O1 -std=c++17 --use_fast_math -I"$d" dev/probes/sample_norm.cu -o "$d/probe"
-if [[ ${1:-} == --compact ]]; then
+if [[ ${1:-} == --mixed ]]; then
+  shift
+  export PROBE_MIXED=1
+  if (( !$# )); then set -- 400 600 800 1000 1200 1400; fi
+elif [[ ${1:-} == --compact ]]; then
   shift
   export PROBE_COMPACT=1
   if (( !$# )); then set -- 384 400 417 522 600 640; fi
