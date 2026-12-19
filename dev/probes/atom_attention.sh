@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Run from the H100A checkout. Arguments are counts of 32-query subsets per sample.
+# ATOM_WINDOW=1 compares gather and consecutive windows with FP32 and BF16 bias.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 d=$(mktemp -d)

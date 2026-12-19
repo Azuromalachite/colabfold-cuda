@@ -3175,3 +3175,94 @@ matched 838e8f48. The 20 AF3 cases at 600 through 1,400 tokens
 matched all 380 reference hashes from 9088b383. AF3, AF2 and
 EF2 gates passed. The eight-seed ATP check matched all 123
 structure and confidence files.
+
+### Consecutive atom key windows and BF16 bias
+
+WARP pointed out that individual windows can be consecutive even
+when the stride between windows changes. On load, check every
+index and mask element and bound each 128-key interval against the
+sample pitch. Use the existing gather for the entire input if any
+check fails. All 1,400 OpenBind-0 windows and 1,407 AF3 windows
+in our seven-length sweeps passed. Five-sample attention on the
+114-SM H100 can then derive each key from one base per window.
+Keep separate asynchronous K and V copy groups. The final window
+can start at an unaligned row.
+
+On eligible OpenBind-0 protein jobs with `--approx`, store four
+bias values in eight bytes and expand them in registers. BF16
+keeps the large mask offsets finite. FP16 overflows on the
+billion-scale terms. The dot products and softmax remain FP32.
+The original allocation is retained and the copy size is halved.
+Set `AF3_DISABLE_ATOM_BF=1` for the FP32 bias control or
+`AF3_DISABLE_WINDOWS=1` to disable both changes.
+
+The window probe feeds values exactly representable in BF16.
+It compares the new kernels against the original gather, including
+a final base three rows before the last possible start. The
+masked test exercises the generic kernels with invalid indices.
+
+```bash
+ATOM_WINDOW=1 bash dev/probes/atom_attention.sh 50 100 150 200 250 300 350
+ATOM_MASK_TEST=1 bash dev/probes/atom_attention.sh 50 150 350
+```
+
+All ten shapes matched. A separate probe with four 32 by 64
+SW64 tensor copies took 65.46 µs at 56,000 rows versus 66.63 µs
+for consecutive copies with FP32 bias. At 8,000 rows it took
+10.27 versus 10.22 µs. Kept the simpler copy path.
+
+CUPTI on approximate 8-bit OpenBind-0 measured 1,200 five-sample
+attention calls per fold. At 800 and 1,400 tokens, summed time
+went from 68.59 to 62.49 ms and from 107.72 to 96.43 ms.
+Median launches took 45.06 and 78.47 µs. For cold inputs, count
+1,024 bytes per row for Q/G/K/V once, 204.8 bytes for the bias
+shared over five samples, and 256 output bytes. At 1,949 GB/s
+read and 1,986 GB/s write the estimates are 24.30 and 42.53 µs.
+Both medians are about 1.85× those estimates. Cache reuse and
+rereading overlapping windows affect the actual byte count.
+
+Paired folds against f8a4e5f2 used two resident workers with
+one warmup and two timed calls per arm in reversed order.
+Positive values mean time saved. The default pairs show no
+consistent full-fold gain.
+
+| Tokens | Mode | Diffusion ms saved | Wall ms saved |
+|---:|---|---:|---:|
+| 200 | Approx 8-bit | 4.65 | 0.89 |
+| 400 | Approx 8-bit | 3.05 | 0.57 |
+| 600 | Approx 16-bit | 5.50 | 6.41 |
+| 800 | Approx 8-bit | 13.85 | 17.08 |
+| 1000 | Default 8-bit | -0.75 | -2.52 |
+| 1200 | Default 16-bit | 5.75 | -10.58 |
+| 1400 | Approx 8-bit | 7.45 | 18.39 |
+
+Independent OpenBind-0 sweep on H100 PCIe at 350 W. Wall
+milliseconds average resident requests two and three versus
+28175e1d. Seed 1, three recycles, 200 steps, five samples,
+1,024 MSA rows.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 435.74 | 484.19 | 427.67 | 481.03 |
+| 400 | 1643.77 | 952.74 | 1099.08 | 916.57 | 1075.44 |
+| 600 | 3106.51 | 1717.35 | 1954.44 | 1574.54 | 1855.84 |
+| 800 | 5164.52 | 2769.29 | 3186.32 | 2418.32 | 2997.48 |
+| 1000 | 7938.60 | 4110.22 | 4716.11 | 3470.51 | 4362.99 |
+| 1200 | 11492.65 | 5866.13 | 6787.36 | 4878.62 | 6232.75 |
+| 1400 | 16152.59 | 8027.51 | 9383.27 | 6520.18 | 8584.43 |
+| Geomean | 1.0000× | 1.8325× | 1.5983× | 2.0665× | 1.6906× |
+
+Relative to f8a4e5f2, default gains of 0.08% and 0.02% are
+within timing variation. Approximate 8-bit gained 0.11% despite
+slower 400 and 600 cases. Approximate 16-bit gained 0.34% and
+improved at every length.
+
+All 266 default OB0 hashes and 380 AF3 hashes matched. Disabling
+BF16 alone restored all 76 approximate OB0 hashes at 800 and
+1,400 in both precisions. With BF16 enabled, mean chain pLDDT
+changed by −0.173 to +0.215 across the 14 approximate cases.
+The largest individual logged sample pLDDT change was 1.23.
+The best sample changed at 400 and 1,000 in approximate 8-bit
+and 800 in approximate 16-bit. AF3, AF2 and EF2 gates passed.
+The eight-seed ATP run matched all 123 structure and confidence
+files. Ligand inputs use the fallback and do not test BF16.

@@ -212,6 +212,27 @@ inline AtomShape atomShape() {
            (int)M.meta("batch.shape.queries"), (int)M.meta("batch.shape.keys") };
 }
 
+// A window may start anywhere, including at a clamped boundary.
+// Validate every window once per input before bypassing the gather.
+inline LF_TLS bool atomWindows = false, atomBiasBF = false;
+inline bool consecutiveAtomKeys() {
+  if (!M.has("batch.shape.subsets") || !M.has("batch.queriesToKeys.indices") ||
+      !M.has("batch.queriesToKeys.mask")) return false;
+  const auto sh = atomShape();
+  if (sh.keys != 128 || sh.queries != 32 || sh.subsets < 4 || sh.subsets > 65535) return false;
+  const size_t count = (size_t)sh.subsets * sh.keys;
+  if (M.len("batch.queriesToKeys.indices") != count || M.len("batch.queriesToKeys.mask") != count) return false;
+  const int* ids = M.i("batch.queriesToKeys.indices");
+  const float* mask = M.f("batch.queriesToKeys.mask");
+  for (size_t i = 0; i < count; i += 128) {
+    const int base = ids[i];
+    if (base < 0 || base > sh.subsets * 32 - 128) return false;
+    for (int j = 0; j < 128; ++j)
+      if (!mask[i + j] || ids[i + j] != base + j) return false;
+  }
+  return true;
+}
+
 // Everything a cross-attention block derives from the conditioning, which is the same at
 // every denoiser step: the adaptive LayerNorms' scales and shifts and both zero-init gates.
 struct AtomBlockCache {
@@ -573,7 +594,7 @@ __global__ void atomAttentionFusedK(const T* qg, const float* qBias, const T* kv
 // two warps of 16 queries a (subset, head); S = Q K^T in registers (mma.sync m16n8k16), the pair
 // logits and mask added there, the softmax over the 128 keys in registers, O = P V with P's
 // accumulators reused as the A operand, the gate applied on the way out.
-template <int D, int KEYS, bool FIVE = false>
+template <int D, int KEYS, bool FIVE = false, bool WINDOW = false, bool BF = false>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(64, 4)
 #else
@@ -607,8 +628,8 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
       const int cs = c ^ (((key >> shift) & 3) * 8);
       const size_t gk = (size_t)ss * KEYS + key;
       // Fetch the index alongside the mask. Only live indices form addresses.
-      const int index = __ldg(q2kIdx + gk);
-      const bool live = __ldg(q2kMask + gk) != 0.f;
+      const int index = WINDOW ? __ldg(q2kIdx + ss * KEYS) + key : __ldg(q2kIdx + gk);
+      const bool live = WINDOW || __ldg(q2kMask + gk) != 0.f;
       const half* src = kvAtomAll + (live ? (size_t)index + (size_t)sample * q1 : 0) * W2 + h * D + c;
       if (!pass) cpAsync16(Ks + key * LD + cs, src, live);
       if (!split || pass) cpAsync16(Vs + key * LD + cs, src + Wd, live);
@@ -630,8 +651,17 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
     float2 qb1 = qBias ? __ldg(reinterpret_cast<const float2*>(qBias + h * D + e + 8)) : make_float2(0.f, 0.f);
     qa[ks][0] = q2(i0, e, qb0); qa[ks][1] = q2(i1, e, qb0); qa[ks][2] = q2(i0, e + 8, qb1); qa[ks][3] = q2(i1, e + 8, qb1);
   }
-  const float4* pl4 = reinterpret_cast<const float4*>(pairLogits) + (((size_t)ss * heads + h) * 32 + warp * 16) * 32 + lane;
-  float4 b4 = __ldg(pl4);
+  const size_t bi = (((size_t)ss * heads + h) * 32 + warp * 16) * 32 + lane;
+  auto loadBias = [&](int nt) {
+    size_t i = bi + nt * 32;
+    if constexpr (BF) {
+      uint2 v = __ldg(reinterpret_cast<const uint2*>(pairLogits) + i);
+      float2 a = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&v.x));
+      float2 b = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&v.y));
+      return make_float4(a.x, a.y, b.x, b.y);
+    } else return __ldg(reinterpret_cast<const float4*>(pairLogits) + i);
+  };
+  float4 b4 = loadBias(0);
   cpWait<split ? 1 : 0>();
   __syncthreads();
   float sv[KEYS / 8][4];
@@ -645,7 +675,7 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
     sv[nt][2] = b4.z; sv[nt][3] = b4.w;
     if (nt + 1 < KEYS / 8) {
       ldsm4(kb[cur ^ 1], Ks + ((nt + 1) * 8 + (lane & 7)) * LD + ((lane >> 3) ^ ((lane >> shift) & 3)) * 8);
-      b4 = __ldg(pl4 + (nt + 1) * 32);
+      b4 = loadBias(nt + 1);
     }
     mma16816(sv[nt], qa[0], kb[cur][0], kb[cur][1]);
     mma16816(sv[nt], qa[1], kb[cur][2], kb[cur][3]);
@@ -866,6 +896,12 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
     if (D == 32 && sh.keys == 128 && sh.queries == 32) {
       const bool five = NS == 5 && subs <= 65535 && affn90::atomSms() == 114;
       auto kernel = five ? atomAttentionMMA<32, 128, true> : atomAttentionMMA<32, 128>;
+      if (five && atomWindows) {
+        kernel = atomBiasBF ? atomAttentionMMA<32, 128, true, true, true> : atomAttentionMMA<32, 128, true, true>;
+      } else if (atomBiasBF) {
+        kernel = atomAttentionMMA<32, 128, false, false, true>;
+        if (part) pairLogits = bc.pairLogits + (size_t)ATOM_S0 * heads * sh.queries * sh.keys / 2;
+      }
       kernel<<<five ? dim3(5, subs, heads) : grid, 64, 0, STREAM>>>(
         qg, qBias, kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
         qMask, kMask, pairLogits, gathered, sh.queries, heads, st.keyMasked, 1.f / sqrtf((float)D), subs, outScale);
@@ -1337,6 +1373,7 @@ inline std::vector<float*> atomPairLogits(const std::string& P, const float* pai
   return out;
 }
 
+template <bool BF>
 __global__ void packAtomPairLogitsMMAK(const float* __restrict__ pl, const float* __restrict__ qMask,
                                        const float* __restrict__ kMask, float4* __restrict__ out,
                                        int subsets, int heads, bool keyMasked) {
@@ -1357,8 +1394,14 @@ __global__ void packAtomPairLogitsMMAK(const float* __restrict__ pl, const float
   auto mb = [&](float qm, float k) {
     return keyMasked ? -1e9f * ((1.f - qm) + (1.f - k)) : 1e9f * (qm - 1.f) * (k - 1.f);
   };
-  out[idx] = make_float4((b0.x + mb(qm0, km.x)) * LOG2E, (b0.y + mb(qm0, km.y)) * LOG2E,
+  float4 val = make_float4((b0.x + mb(qm0, km.x)) * LOG2E, (b0.y + mb(qm0, km.y)) * LOG2E,
                          (b1.x + mb(qm1, km.x)) * LOG2E, (b1.y + mb(qm1, km.y)) * LOG2E);
+  if constexpr (BF) {
+    // BF16 preserves the exponent range of the large mask offsets.
+    auto dst = reinterpret_cast<__nv_bfloat162*>(out) + idx * 2;
+    dst[0] = __floats2bfloat162_rn(val.x, val.y);
+    dst[1] = __floats2bfloat162_rn(val.z, val.w);
+  } else out[idx] = val;
 }
 inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float* qMask, const float* kMask,
                                   int subsets, int heads, int D, int queries, int keys, bool keyMasked) {
@@ -1366,9 +1409,10 @@ inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float
   size_t per = (size_t)subsets * heads * 32 * 128;
   float* tmp = scratch<float>("apl.flat", per);
   for (float* pl : logits) {
-    packAtomPairLogitsMMAK<<<blocks(per / 4), 256, 0, STREAM>>>(
+    auto pack = atomBiasBF ? packAtomPairLogitsMMAK<true> : packAtomPairLogitsMMAK<false>;
+    pack<<<blocks(per / 4), 256, 0, STREAM>>>(
       pl, qMask, kMask, reinterpret_cast<float4*>(tmp), subsets, heads, keyMasked);
-    CK(cudaMemcpyAsync(pl, tmp, per * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+    CK(cudaMemcpyAsync(pl, tmp, per * (atomBiasBF ? sizeof(__nv_bfloat16) : sizeof(float)), cudaMemcpyDeviceToDevice, STREAM));
   }
 }
 

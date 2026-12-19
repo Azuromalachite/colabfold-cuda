@@ -322,6 +322,8 @@ static int foldMain(int argc, char** argv) {
   fl90::templatePair = tin90::af3 && !getenv("AF3_DISABLE_TEMPLATE_PAIR");
   fl90::approx = approx && tin90::af3;
   fl90::obScale32 = fl90::approx && openBindHopper;
+  atomWindows = tin90::af3 && ATOM_HALF && !getenv("AF3_DISABLE_WINDOWS") && consecutiveAtomKeys();
+  atomBiasBF = atomWindows && fl90::obScale32 && !getenv("AF3_DISABLE_ATOM_BF");
   tin90::pack8 = fl90::approx && !getenv("AF3_DISABLE_TIN_E8");
   tc5a::hardwareExp = sharedHopper && !fl90::approx;
   tk90::linearPV = fl90::approx && !getenv("AF3_DISABLE_TOK_LINEAR");
