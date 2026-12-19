@@ -685,6 +685,15 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
 #if defined(LF_AF3_RING) && defined(LF_AF3_DIFF_PDL)
       // Each head needs 6, 14 or 19 blocks. The last two ranges
       // occupy two or three waves across 114 SMs.
+      // Five samples share one bias tile. Seven and thirteen query
+      // tiles per head take one and two waves respectively on 114 SMs.
+      // In warm folds the packed E4M3 path at seven tiles still
+      // favors six consumers. At thirteen, keep the paired kernel
+      // for the ordinary exponential.
+      const bool five = (n >= 385 && n <= 448 && (!linearPV || TOK90_E8 <= 0.f)) ||
+                        (n >= 769 && n <= 832 && linearPV);
+      if (five && !getenv("AF3_DISABLE_TOK5"))
+        return runFive(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
       const bool six = (n >= 385 && n <= 448) || (n >= 961 && n <= 1024) ||
                        (n >= 1345 && n <= 1400);
       if (six && !getenv("AF3_DISABLE_TOK6"))

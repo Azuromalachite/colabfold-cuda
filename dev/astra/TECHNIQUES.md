@@ -4305,3 +4305,131 @@ All 19 outputs matched 1e72ba50 in all 28 cases.
 | 1400 | 33648.50 | 16599.55 | 19372.85 | 13024.15 | 17596.20 |
 | Geomean | 1.0000× | 1.9213× | 1.6613× | 2.1995× | 1.7541× |
 | Change vs 1e72ba50 | | +0.68% | +0.60% | -0.65% | +0.29% |
+
+### Share one query tile's bias across five diffusion samples
+
+This adapts the SW128 transfers in NEON X121 (94e4207b). One
+warpgroup per sample owns a single query tile with 24 FP32 output
+registers per thread. A sixth warpgroup loads the five samples in
+one TMA box per operand. Each block needs one copy of the bias
+shared by the five consumers. On the 114-SM H100 the 16 heads
+need 112 blocks for seven query tiles and 208 for thirteen.
+
+The two slots for each of bias, keys and values have separate
+barriers. A consumer releases the bias after the shared load, K
+after the last score instruction and V after the final product.
+The producer reuses the penultimate key slot for the gate. Scaling
+Q takes two threads per row over three iterations. Shared memory
+uses a 64-channel stride for the 48-channel transfers. The output
+accumulation, exponential and final gate use the same arithmetic
+as the six-consumer path.
+
+The two-query variant using FP32 PV spilled 644–692 bytes of loads
+and serialized matrix instructions. At 800 it cost 116–126 µs
+against 50–56 µs. A single barrier per stage in the one-query
+variant also lost at 800. The independent barriers preserved
+overlap. The six-consumer schedule was faster at 1,000 tokens and
+the usual paired schedule won at 600. Neither changes here.
+
+#### Paired OpenBind-0 measurements
+
+Microseconds per attention call are medians of three batches of
+80 launches timed with CUDA events per arm in ABBAAB order. The wall columns
+show milliseconds saved over full warm folds using the same build,
+with A disabling the new schedule. Each worker warms once. Test
+both orders because unrelated stages can move by several ms.
+
+| Tokens | Mode | Old µs | Five µs | BAABABBA ms | ABBABAAB ms | Use five |
+|---:|---|---:|---:|---:|---:|---|
+| 400 | 8-bit | 16.79 | 14.35 | 10.46 | 9.74 | Yes |
+| 400 | 16-bit | 16.69 | 14.46 | 9.19 | 8.92 | Yes |
+| 400 | Approx 8-bit | 14.02 | 13.01 | −1.26 | 1.11 | No |
+| 400 | Approx 16-bit | 14.19 | 13.10 | 2.89 | 2.30 | Yes |
+| 800 | 8-bit | 54.35 | 53.78 | −2.38 | 2.65 | No |
+| 800 | 16-bit | 52.86 | 52.04 | −4.22 | −7.63 | No |
+| 800 | Approx 8-bit | 52.71 | 50.77 | 10.17 | 12.79 | Yes |
+| 800 | Approx 16-bit | 52.92 | 51.79 | 5.56 | 4.93 | Yes |
+
+At 743 TFLOP/s the two 48-channel products for 80 sample-head
+pairs take at least 3.70 µs for 448 queries and 400 keys, or
+13.76 µs for 832 queries and 800 keys. The selected kernels take
+3.54–3.91× and 3.69–3.76× those floors including softmax and gating.
+All 160 requests matched all 19 reference files. Select by the
+actual exponential and output type, so overrides and fallback
+passes follow the arithmetic in use.
+
+`AF3_DISABLE_TOK5=1` restores the previous schedule. The probe
+compares every output byte for every length from 385 to 448 and
+769 to 832 in all four modes. The separate six-group and paired
+checks disable the new schedule so they still exercise their own
+controls. All 16 new kernel variants compiled without spills at
+80 registers per thread. All 16 GPU text sections matched between
+the split build and the full build.
+
+```bash
+bash dev/probes/tok112.sh --five
+bash dev/probes/tok112.sh --six
+bash dev/probes/tok112.sh --paired
+```
+
+#### Production comparisons against cad3bf85
+
+Two separate binaries, one warm request per worker, then BAABABBA
+with the prior binary as A. All 19 files matched for each of the
+70 requests. Positive values are savings in ms.
+
+| Model | Tokens | Mode | Old wall | New wall | Diffusion saved | Wall saved |
+|---|---:|---|---:|---:|---:|---:|
+| OpenBind-0 | 400 | 8-bit | 921.03 | 910.24 | 11.20 | 10.79 |
+| OpenBind-0 | 400 | 16-bit | 1095.02 | 1083.98 | 11.93 | 11.04 |
+| OpenBind-0 | 400 | Approx 16-bit | 1064.94 | 1063.49 | 2.65 | 1.46 |
+| OpenBind-0 | 800 | Approx 8-bit | 2361.64 | 2344.23 | 14.42 | 17.41 |
+| OpenBind-0 | 800 | Approx 16-bit | 2980.12 | 2976.14 | 9.35 | 3.98 |
+| AF3 | 400 | 8-bit | 1466.13 | 1456.83 | 10.12 | 9.30 |
+| AF3 | 800 | Approx 8-bit | 4285.31 | 4274.98 | 9.45 | 10.33 |
+
+#### OpenBind-0
+
+Wall times in ms for repeated 5CAJ crops. Four passes, 1,024 MSA
+rows, 200 steps, five samples and seed 1. Average calls two and
+three against default main 28175e1d. The separate sweep includes
+run-to-run variation at unchanged lengths.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 427.50 | 485.55 | 422.33 | 487.39 |
+| 400 | 1643.77 | 932.36 | 1088.32 | 885.50 | 1070.55 |
+| 600 | 3106.51 | 1708.12 | 1953.60 | 1508.94 | 1853.29 |
+| 800 | 5164.52 | 2762.01 | 3166.08 | 2361.13 | 2978.04 |
+| 1000 | 7938.60 | 4099.17 | 4697.86 | 3379.70 | 4345.47 |
+| 1200 | 11492.65 | 5881.97 | 6776.66 | 4780.38 | 6230.14 |
+| 1400 | 16152.59 | 8049.52 | 9380.86 | 6357.82 | 8559.93 |
+| Geomean | 1.0000× | 1.8446× | 1.6028× | 2.1221× | 1.6922× |
+
+All 532 files matched cad3bf85. The five selected cases each saved
+time in the sweep. Approximate 16-bit nevertheless fell from 1.6963×
+to 1.6922×. The unchanged 200-token case alone took 11.12 ms longer.
+The ATP fallback matched all 123 files. AF3, AF2 and EF2 gates passed.
+
+#### AF3
+
+At 400 in default 8-bit, the separate sweep took 24.80 ms longer
+despite the paired 9.30 ms saving. At 800 in approximate 8-bit both
+comparisons saved about 10 ms.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched cad3bf85 in all 28 cases.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 560.40 | 630.00 | 555.00 | 619.10 |
+| 400 | 2683.30 | 1436.60 | 1669.30 | 1400.40 | 1635.10 |
+| 600 | 5493.60 | 2882.30 | 3333.45 | 2516.75 | 3148.80 |
+| 800 | 9790.20 | 5011.70 | 5820.80 | 4222.70 | 5463.80 |
+| 1000 | 15623.00 | 7851.65 | 9113.65 | 6403.50 | 8392.90 |
+| 1200 | 23465.00 | 11786.00 | 13706.90 | 9503.55 | 12510.70 |
+| 1400 | 33648.50 | 16621.20 | 19353.50 | 13037.20 | 17610.85 |
+| Geomean | 1.0000× | 1.9132× | 1.6551× | 2.2083× | 1.7591× |
+| Change vs cad3bf85 | | -0.42% | -0.37% | +0.40% | +0.28% |

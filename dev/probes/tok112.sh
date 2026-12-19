@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-unset PROBE_TOK6 PROBE_TOK_PAIR PROBE_SPLIT
-if [[ ${1:-} == --six ]]; then
+unset PROBE_TOK5 PROBE_TOK6 PROBE_TOK_PAIR PROBE_SPLIT
+unset AF3_DISABLE_TOK5 AF3_DISABLE_TOK6
+if [[ ${1:-} == --five ]]; then
+  export PROBE_TOK5=1
+  shift
+elif [[ ${1:-} == --six ]]; then
+  export AF3_DISABLE_TOK5=1
   export PROBE_TOK6=1
   shift
 elif [[ ${1:-} == --paired ]]; then
   export PROBE_TOK_PAIR=1
   shift
 fi
-if (( $# )); then echo 'Usage: tok112.sh [--six|--paired]' >&2; exit 2; fi
+if (( $# )); then echo 'Usage: tok112.sh [--five|--six|--paired]' >&2; exit 2; fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 compile_probe() {
@@ -18,7 +23,7 @@ compile_probe() {
 }
 if [[ -n ${PROBE_TOK_PAIR:-} ]]; then
   # Exercise the two-query path even at lengths now using six groups.
-  export AF3_DISABLE_TOK6=1
+  export AF3_DISABLE_TOK5=1 AF3_DISABLE_TOK6=1
   # Compile the prior 32+16 transfers using the same launch and arithmetic.
   cp af3/src/flash.cuh "$work/"
   sed 's/static constexpr bool wide = SINGLE .*/static constexpr bool wide = false;/' \
@@ -40,7 +45,11 @@ if [[ -n ${PROBE_TOK_PAIR:-} ]]; then
   exit 0
 fi
 compile_probe dev/probes/tok112.cu "$work/check"
-if [[ -n ${PROBE_TOK6:-} ]]; then
+if [[ -n ${PROBE_TOK5:-} ]]; then
+  flag=AF3_DISABLE_TOK5
+  spans="385–448 and 769–832"
+  tokens=$(( (385+448)*32 + (769+832)*32 ))
+elif [[ -n ${PROBE_TOK6:-} ]]; then
   flag=AF3_DISABLE_TOK6
   spans="385–448, 961–1024 and 1345–1400"
   tokens=$(( (385+448)*32 + (961+1024)*32 + (1345+1400)*28 ))

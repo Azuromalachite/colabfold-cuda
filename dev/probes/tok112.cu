@@ -21,11 +21,15 @@ int main(int argc, char** argv) {
   float* qBias;
   CK(cudaMalloc(&qBias, width * sizeof(float)));
   CK(cudaMemcpy(qBias, q.data(), width * sizeof(float), cudaMemcpyHostToDevice));
+  const bool five = getenv("PROBE_TOK5") != nullptr;
   const bool six = getenv("PROBE_TOK6") != nullptr;
   const bool paired = getenv("PROBE_TOK_PAIR") != nullptr;
   std::vector<int> lengths;
   if (paired) {
     lengths = {261, 449, 464, 465, 480, 481, 496, 497, 512, 600, 800, 1000, 1200, 1400};
+  } else if (five) {
+    for (int n = 385; n <= 448; ++n) lengths.push_back(n);
+    for (int n = 769; n <= 832; ++n) lengths.push_back(n);
   } else if (six) {
     for (int n = 385; n <= 448; ++n) lengths.push_back(n);
     for (int n = 961; n <= 1024; ++n) lengths.push_back(n);
@@ -50,9 +54,9 @@ int main(int argc, char** argv) {
       tk90::TOK90_E8 = (mode & 1) ? 2.f : 0.f;
       std::vector<uint8_t> result(count * ((mode & 1) ? 1 : 2));
       // Distinct sentinels expose unwritten positions even if both layouts miss one.
-      const char* control = paired ? "PROBE_SPLIT" : six ? "AF3_DISABLE_TOK6" : "AF3_DISABLE_TOK112";
+      const char* control = five ? "AF3_DISABLE_TOK5" : paired ? "PROBE_SPLIT" : six ? "AF3_DISABLE_TOK6" : "AF3_DISABLE_TOK112";
       CK(cudaMemsetAsync(y, getenv(control) ? 0x55 : 0xaa, result.size(), STREAM));
-      if (six || paired) tk90::run(x, b, stride, y, n, heads, samples, 1.f / sqrtf(48.f), qBias);
+      if (five || six || paired) tk90::run(x, b, stride, y, n, heads, samples, 1.f / sqrtf(48.f), qBias);
       else tk90::runR4OneWave(x, b, stride, y, n, heads, samples, 1.f / sqrtf(48.f), qBias);
       CK(cudaStreamSynchronize(STREAM));
       CK(cudaMemcpy(result.data(), y, result.size(), cudaMemcpyDeviceToHost));

@@ -44,6 +44,100 @@ FL90_DEVI void tokUpdatePeaks(const __half2& x0, const __half2& x1, __half2& pea
     peaks = both;
   }
 }
+
+// Shared by the five-sample and six-consumer schedules. Keep the
+// probability rounding, FP32 accumulator order and gate identical.
+template <bool Packed, int keys, int FIRST_M>
+FL90_DEVI void tokenPV(uint32_t (&S)[keys / 4], uint64_t vd, TokPvAcc& acc,
+                       __half2& peaks, __half2& threshold, float& l0, float& l1) {
+  __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
+#pragma unroll
+  for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
+  tokUpdatePeaks<FIRST_M>(x0, x1, peaks, threshold, acc, l0, l1);
+  const __half2 p0h = __low2half2(peaks), p1h = __high2half2(peaks);
+  __half2 a[keys / 16], b[keys / 16];
+  acc.fence();
+#pragma unroll
+  for (int kk = 0; kk < keys / 16; ++kk) {
+    uint32_t* z = S + 4 * kk;
+    // Keep the same packed exponential as the two-query path.
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t d = asU32(__hsub2(asH2(z[j]), j & 1 ? p1h : p0h));
+      z[j] = Packed ? expTokenPacked(d) : ex2h2(d);
+    }
+    a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
+    b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
+    asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
+  }
+  // All input fragments are ready before the single warpgroup fence.
+  wgFence();
+#pragma unroll
+  for (int kk = 0; kk < keys / 16; ++kk)
+    mmaO48_F(acc.o0, acc.o1, S + 4 * kk, vd + kk * 128ull);
+  wgCommit();
+  float p0, p1;
+  if constexpr (keys == 16) {
+    const float2 fa = __half22float2(a[0]), fb = __half22float2(b[0]);
+    p0 = fa.x + fa.y; p1 = fb.x + fb.y;
+  } else if constexpr (keys == 32) {
+    const float2 fa = __half22float2(__hadd2(a[0], a[1])), fb = __half22float2(__hadd2(b[0], b[1]));
+    p0 = fa.x + fa.y; p1 = fb.x + fb.y;
+  } else if constexpr (keys == 48) {
+    const float2 fa0 = __half22float2(__hadd2(a[0], a[1])), fa1 = __half22float2(a[2]);
+    const float2 fb0 = __half22float2(__hadd2(b[0], b[1])), fb1 = __half22float2(b[2]);
+    p0 = (fa0.x + fa0.y) + (fa1.x + fa1.y); p1 = (fb0.x + fb0.y) + (fb1.x + fb1.y);
+  } else {
+    const float2 fa0 = __half22float2(__hadd2(a[0], a[1])), fa1 = __half22float2(__hadd2(a[2], a[3]));
+    const float2 fb0 = __half22float2(__hadd2(b[0], b[1])), fb1 = __half22float2(__hadd2(b[2], b[3]));
+    p0 = (fa0.x + fa0.y) + (fa1.x + fa1.y); p1 = (fb0.x + fb0.y) + (fb1.x + fb1.y);
+  }
+  l0 += p0; l1 += p1;
+}
+
+template <bool E8>
+FL90_DEVI void tokenGate(const Params& p, const half* gate, half* Ys, TokPvAcc& acc, int row, int h,
+                         int q0, int wg, int warp, int lane, float l0, float l1) {
+  const int g = lane >> 2, tig = lane & 3, ql = warp * 16 + g, n = p.n;
+  const float outSc = (E8 ? p.e8 : 1.f);
+  const float inv0 = outSc / l0, inv1 = outSc / l1;
+  const half* gRow0 = gate + ql * D;
+  const half* gRow1 = gRow0 + 8*D;
+  asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+#pragma unroll
+  for (int et = 0; et < 6; ++et) {
+    const int e = et * 8 + tig * 2;
+    const float2 a = __half22float2((*reinterpret_cast<const half2*>(gRow0 + e)));
+    const float2 b = __half22float2((*reinterpret_cast<const half2*>(gRow1 + e)));
+    float op0, op1, op2, op3; acc.load4(et, op0, op1, op2, op3);
+    auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
+    if constexpr (E8) {
+      *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+      *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+      continue;
+    }
+    *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
+    *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
+  }
+  __syncwarp();
+  if constexpr (E8) {
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk) {
+      const int uu = kk * 32 + lane, r = uu / 3, c = (uu % 3) * 16, i = q0 + warp * 16 + r;
+      if (uu < 48 && i < n)
+        *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)row * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
+            *reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(Ys) + r * D + c);
+    }
+  } else {
+#pragma unroll
+    for (int kk = 0; kk < 3; ++kk) {
+      const int uu = kk * 32 + lane, r = uu / 6, c = (uu % 6) * 8, i = q0 + warp * 16 + r;
+      if (i < n)
+        *reinterpret_cast<uint4*>(p.out + (size_t)row * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
+            *reinterpret_cast<const uint4*>(Ys + r * D + c);
+    }
+  }
+}
 #endif
 
 struct Lay6Wg {
@@ -279,53 +373,6 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
       }
       wgCommit();
     };
-    auto pvFromS = [&](auto& S, uint32_t sD, auto keysTag, auto firstTag) __attribute__((always_inline)) {
-      constexpr int keys = decltype(keysTag)::value;
-      constexpr int FIRST_M = decltype(firstTag)::value;
-      __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
-#pragma unroll
-      for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
-      tokUpdatePeaks<FIRST_M>(x0, x1, peaks, threshold, acc, l0, l1);
-      const __half2 p0h = __low2half2(peaks), p1h = __high2half2(peaks);
-      __half2 a[keys / 16], b[keys / 16];
-      acc.fence();
-#pragma unroll
-      for (int kk = 0; kk < keys / 16; ++kk) {
-        uint32_t* z = S + 4 * kk;
-        // Keep the same packed exponential as the two-query path.
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const uint32_t d = asU32(__hsub2(asH2(z[j]), j & 1 ? p1h : p0h));
-          z[j] = Packed ? expTokenPacked(d) : ex2h2(d);
-        }
-        a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
-        b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
-        asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
-      }
-      // All input fragments are ready before the single warpgroup fence.
-      wgFence();
-#pragma unroll
-      for (int kk = 0; kk < keys / 16; ++kk)
-        mmaO48_F(acc.o0, acc.o1, S + 4 * kk, vd + sD + kk * 128ull);
-      wgCommit();
-      float p0, p1;
-      if constexpr (keys == 16) {
-        const float2 fa = __half22float2(a[0]), fb = __half22float2(b[0]);
-        p0 = fa.x + fa.y; p1 = fb.x + fb.y;
-      } else if constexpr (keys == 32) {
-        const float2 fa = __half22float2(__hadd2(a[0], a[1])), fb = __half22float2(__hadd2(b[0], b[1]));
-        p0 = fa.x + fa.y; p1 = fb.x + fb.y;
-      } else if constexpr (keys == 48) {
-        const float2 fa0 = __half22float2(__hadd2(a[0], a[1])), fa1 = __half22float2(a[2]);
-        const float2 fb0 = __half22float2(__hadd2(b[0], b[1])), fb1 = __half22float2(b[2]);
-        p0 = (fa0.x + fa0.y) + (fa1.x + fa1.y); p1 = (fb0.x + fb0.y) + (fb1.x + fb1.y);
-      } else {
-        const float2 fa0 = __half22float2(__hadd2(a[0], a[1])), fa1 = __half22float2(__hadd2(a[2], a[3]));
-        const float2 fb0 = __half22float2(__hadd2(b[0], b[1])), fb1 = __half22float2(__hadd2(b[2], b[3]));
-        p0 = (fa0.x + fa0.y) + (fa1.x + fa1.y); p1 = (fb0.x + fb0.y) + (fb1.x + fb1.y);
-      }
-      l0 += p0; l1 += p1;
-    };
     constexpr auto F1 = std::integral_constant<int, 1>{};
     constexpr auto F0 = std::integral_constant<int, 0>{};
     constexpr auto L1 = std::integral_constant<int, 1>{};
@@ -336,7 +383,7 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
         uint32_t S[keys / 4];
         loadQK(t, cs, cph, cStOff, cSD, S, keysTag, lastTag);
         wgWait0(); fenceR(S);
-        pvFromS(S, cSD, keysTag, firstTag);
+        tokenPV<Packed, keys, decltype(firstTag)::value>(S, vd + cSD, acc, peaks, threshold, l0, l1);
         wgWait0(); fenceR(S); acc.fence();
         if (lane == 0) barArrive(empty + cs);
         advC(cs, cph, cStOff, cSD);
@@ -349,49 +396,157 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
 
     l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
     l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
-    const float outSc = (E8 ? p.e8 : 1.f);
-    const float inv0 = outSc / l0, inv1 = outSc / l1;
-    barWait(gFull,k & 1);
-    const half* gRow0 = reinterpret_cast<const half*>(smem+cStOff+wg*KV_B)+ql*D;
-    const half* gRow1 = gRow0 + 8*D;
-    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
-#pragma unroll
-    for (int et = 0; et < 6; ++et) {
-      const int e = et * 8 + tig * 2;
-      const float2 a = __half22float2((*reinterpret_cast<const half2*>(gRow0 + e)));
-      const float2 b = __half22float2((*reinterpret_cast<const half2*>(gRow1 + e)));
-      float op0, op1, op2, op3; acc.load4(et, op0, op1, op2, op3);
-      auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
-      if constexpr (E8) {
-        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
-        continue;
-      }
-      *reinterpret_cast<half2*>(Ys + g * D + e) = __floats2half2_rn(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
-      *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = __floats2half2_rn(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
-    }
-    __syncwarp();
-    if constexpr (E8) {
-#pragma unroll
-      for (int kk = 0; kk < 2; ++kk) {
-        const int uu = kk * 32 + lane, r = uu / 3, c = (uu % 3) * 16, i = q0 + warp * 16 + r;
-        if (uu < 48 && i < n)
-          *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)row * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
-              *reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(Ys) + r * D + c);
-      }
-    } else {
-#pragma unroll
-      for (int kk = 0; kk < 3; ++kk) {
-        const int uu = kk * 32 + lane, r = uu / 6, c = (uu % 6) * 8, i = q0 + warp * 16 + r;
-        if (i < n)
-          *reinterpret_cast<uint4*>(p.out + (size_t)row * p.outRowStride + (size_t)i * p.outPosStride + h * D + c) =
-              *reinterpret_cast<const uint4*>(Ys + r * D + c);
-      }
-    }
+    barWait(gFull, k & 1);
+    const auto* gate = reinterpret_cast<const half*>(smem + cStOff + wg * KV_B);
+    tokenGate<E8>(p, gate, Ys, acc, row, h, q0, wg, warp, lane, l0, l1);
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     __syncwarp();
     if (lane == 0) barArrive(qEmpty);
   }
+#endif
+}
+
+// Adapted from the five-sample SW128 transfers in NEON X121 (94e4207b).
+// Give each sample a consumer warpgroup with one FP32 PV accumulator.
+// Two slots each for bias, K and V allow independent release after the
+// bias load, the last QK instruction and the last PV instruction.
+struct LayFive {
+  static constexpr int PLANE = BK * 128, SLOT = 5 * PLANE, TX = 5 * KV_B;
+  static constexpr int KVS = 2 * BIAS_B, QS = KVS + 4 * SLOT, BARS = QS + SLOT;
+  static constexpr int BYTES = BARS + 14 * 8 + 1024, THREADS = 6 * 128;
+};
+static_assert(LayFive::BYTES <= 232448);
+
+template <bool E8, int LAST_W, bool Packed>
+__global__ void __launch_bounds__(LayFive::THREADS, 1) tok90FiveK(const __grid_constant__ Params p) {
+#if LF_FL90
+  using L = LayFive;
+  extern __shared__ uint8_t smem_raw[];
+  uint8_t* smem = smem_raw + ((1024u - (su(smem_raw) & 1023u)) & 1023u);
+  auto* bf = reinterpret_cast<uint64_t*>(smem + L::BARS);
+  auto* be = bf + 2;
+  auto* full = be + 2;
+  auto* empty = full + 4;
+  auto* qFull = empty + 4;
+  auto* gFull = qFull + 1;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), lane = tid & 31;
+  const int h = blockIdx.y, q0 = blockIdx.x * BQ, n = p.n, tiles = (n + BK - 1) / BK;
+  const int W = p.heads * D, hd = h * D;
+  if (tid == 0) {
+    for (int i = 0; i < 2; ++i) { barInit(bf + i, 1); barInit(be + i, 20); }
+    for (int i = 0; i < 4; ++i) { barInit(full + i, 1); barInit(empty + i, 20); }
+    barInit(qFull, 1); barInit(gFull, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  diffpdl::depend();
+  if (wg == 5) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
+    if (tid == 640) {
+      barExpect(qFull, L::TX);
+      tma3(su(smem) + L::QS, &p.mq32, qFull, hd, q0, 0);
+#pragma unroll 1
+      for (int t = 0; t < tiles; ++t) {
+        const int i = t & 1, k = 2 * i;
+        const unsigned prev = ((t >> 1) - 1) & 1;
+        if (t >= 2) barWait(be + i, prev);
+        barExpect(bf + i, BIAS_B);
+        tma3(su(smem) + i * BIAS_B, &p.mb, bf + i, t * BK, q0, h);
+        if (t >= 2) barWait(empty + k, prev);
+        barExpect(full + k, L::TX);
+        tma3(su(smem) + L::KVS + k * L::SLOT, &p.mq32, full + k, W + hd, t * BK, 0);
+        if (t >= 2) barWait(empty + k + 1, prev);
+        barExpect(full + k + 1, L::TX);
+        tma3(su(smem) + L::KVS + (k + 1) * L::SLOT, &p.mq32, full + k + 1, 2 * W + hd, t * BK, 0);
+      }
+      // The penultimate key slot is free before the final values.
+      const int slot = 2 * (tiles & 1);
+      barWait(empty + slot, ((tiles >> 1) - 1) & 1);
+      barExpect(gFull, L::TX);
+      tma3(su(smem) + L::KVS + slot * L::SLOT, &p.mg, gFull, 3 * W + hd, q0, 0);
+    }
+    return;
+  }
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 88;\n" ::: "memory");
+  const int warp = (tid >> 5) & 3, tig = lane & 3;
+  const int brow = warp * 16 + (lane & 15), bkb = lane >> 4;
+  auto* q = smem + L::QS + wg * L::PLANE;
+  const float* qb = p.qBias ? p.qBias + hd : nullptr;
+  const float qs = p.scale * LOG2E;
+  barWait(qFull, 0);
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    const int r = (tid & 127) >> 1, c = 2 * j + (tid & 1);
+    auto* ptr = reinterpret_cast<uint4*>(q + r * 128 + (c ^ (r & 7)) * 16);
+    uint4 v = *ptr;
+    auto* u = reinterpret_cast<uint32_t*>(&v);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      float2 f = __half22float2(asH2(u[k]));
+      if (qb) { float2 b = __ldg(reinterpret_cast<const float2*>(qb + c * 8 + 2 * k)); f.x += b.x; f.y += b.y; }
+      u[k] = pack2(f.x * qs, f.y * qs);
+    }
+    *ptr = v;
+  }
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+  asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+  const uint64_t dq = desc128Tok(su(q)), dk = desc128Tok(su(smem) + L::KVS + wg * L::PLANE);
+  TokPvAcc acc; acc.zero();
+  float l0 = 0.f, l1 = 0.f;
+  __half2 peaks = __float2half2_rn(-INFINITY), threshold{};
+  auto step = [&](int t, auto keysTag, auto first, auto last) __attribute__((always_inline)) {
+    constexpr int keys = decltype(keysTag)::value;
+    const int i = t & 1, k = 2 * i, ph = (t >> 1) & 1;
+    uint32_t S[keys / 4];
+    barWait(bf + i, ph);
+#pragma unroll
+    for (int nb = 0; nb < keys / 8; nb += 2) {
+      uint32_t a[4];
+      ldsm4x(a, su(smem) + i * BIAS_B + brow * 128 + (((nb + bkb) ^ (brow & 7)) << 4));
+#pragma unroll
+      for (int j = 0; j < 4; ++j) S[2 * nb + j] = a[j];
+    }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    __syncwarp();
+    if (lane == 0) barArrive(be + i);
+    if constexpr (decltype(last)::value) {
+#pragma unroll
+      for (int nb = keys / 8 - 2; nb < keys / 8; ++nb) {
+        const int jg = t * BK + nb * 8 + tig * 2;
+#pragma unroll
+        for (int j = 2 * nb; j < 2 * nb + 2; ++j) {
+          if (jg >= n) S[j] = (S[j] & 0xFFFF0000u) | 0xFC00u;
+          if (jg + 1 >= n) S[j] = (S[j] & 0xFFFFu) | 0xFC000000u;
+        }
+      }
+    }
+    barWait(full + k, ph);
+    fenceR(S); wgFence();
+    const uint64_t key = dk + k * (L::SLOT / 16);
+#pragma unroll
+    for (int j = 0; j < 6; j += 2) {
+      if constexpr (keys == 16) mmaSTail_SS(S, dq + j, key + j);
+      else if constexpr (keys == 32) mmaSHalf_SS(S, dq + j, key + j);
+      else if constexpr (keys == 48) mmaS48_SS(S, dq + j, key + j);
+      else mmaS_SS(S, dq + j, key + j);
+    }
+    wgCommit(); wgWait0(); fenceR(S);
+    if (lane == 0) barArrive(empty + k);
+    barWait(full + k + 1, ph);
+    tokenPV<Packed, keys, decltype(first)::value>(S, key + L::SLOT / 16, acc, peaks, threshold, l0, l1);
+    wgWait0(); fenceR(S); acc.fence();
+    if (lane == 0) barArrive(empty + k + 1);
+  };
+  step(0, std::integral_constant<int, BK>{}, std::true_type{}, std::false_type{});
+#pragma unroll 1
+  for (int t = 1; t < tiles - 1; ++t)
+    step(t, std::integral_constant<int, BK>{}, std::false_type{}, std::false_type{});
+  step(tiles - 1, std::integral_constant<int, LAST_W>{}, std::false_type{}, std::true_type{});
+  l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
+  l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+  barWait(gFull, 0);
+  const auto* gate = reinterpret_cast<const half*>(smem + L::KVS + 2 * (tiles & 1) * L::SLOT + wg * KV_B);
+  tokenGate<E8>(p, gate, reinterpret_cast<half*>(q) + warp * 16 * D, acc, wg, h, q0, wg, warp, lane, l0, l1);
 #endif
 }
 
@@ -451,6 +606,43 @@ inline void runSix(const half* qkvg, const half* bias, int stride, half* out, in
       ready = true;
     }
     diffpdl::launch(diffpdl::Attention, kernel, dim3(p.items, heads), Lay6Wg::THREADS, Lay6Wg::BYTES, p);
+  };
+  auto go = [&](auto bits, auto tail) {
+    if (linearPV) launch(bits, tail, std::true_type{});
+    else launch(bits, tail, std::false_type{});
+  };
+  auto dispatch = [&](auto bits) {
+    if ((n - 1) % BK < 16) go(bits, std::integral_constant<int, 16>{});
+    else if ((n - 1) % BK < 32) go(bits, std::integral_constant<int, 32>{});
+    else if ((n - 1) % BK < 48) go(bits, std::integral_constant<int, 48>{});
+    else go(bits, std::integral_constant<int, 64>{});
+  };
+  if (p.e8 > 0.f) dispatch(std::true_type{});
+  else dispatch(std::false_type{});
+}
+
+inline void runFive(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
+  const size_t W = (size_t)heads * D;
+  Params p{};
+  const uint64_t pitch = 4 * W;
+  const std::array<uint64_t, 3> dims = { pitch, (uint64_t)n, rows };
+  const std::array<uint64_t, 2> strides = { pitch * 2, n * pitch * 2 };
+  p.mq32 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.mg   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  p.mb   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                      { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.linear = linearPV; TOK90_RAN = true;
+
+  const int queries = (n + BQ - 1) / BQ;
+  auto launch = [&](auto bits, auto tail, auto packed) {
+    auto kernel = tok90FiveK<decltype(bits)::value, decltype(tail)::value, decltype(packed)::value>;
+    static LF_TLS bool ready = false;
+    if (!ready) {
+      CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, LayFive::BYTES));
+      ready = true;
+    }
+    diffpdl::launch(diffpdl::Attention, kernel, dim3(queries, heads), LayFive::THREADS, LayFive::BYTES, p);
   };
   auto go = [&](auto bits, auto tail) {
     if (linearPV) launch(bits, tail, std::true_type{});
