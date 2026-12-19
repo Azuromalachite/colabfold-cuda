@@ -33,9 +33,10 @@ for kernel, size, threads, condition, alt in (
     attr = next(line for line in src.splitlines() if "cudaFuncSetAttribute(" + kernel in line)
     other_size = size.replace("SM0_1", "SM0_0")
     src = src.replace(attr, attr + "\n" + attr.replace(kernel, alt).replace(size, other_size))
-    start = src.index("  if (", src.index("return launch" + ("Qkv" if threads == 512 else "Ffn") + "T<96>"))
+    # Anchor to the one-block launch. Other schedules may precede it.
+    start = src.rindex("  if (", 0, src.index(kernel + "<<<"))
     end = src.index("    return;", start)
-    assert "groupAtomTiles" in src[start:end] and kernel in src[start:end]
+    assert ("groupAtomTiles" in src[start:end] or "if (group)" in src[start:end]) and kernel in src[start:end]
     grid = "dim3(5, q1 / 64)" if mode == "grid" else "A / 64"
     if mode == "partial":
         grid = "dim3(5, (q1 + 63) / 64)"

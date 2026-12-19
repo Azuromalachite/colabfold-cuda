@@ -3078,3 +3078,100 @@ timing variation. The AF3 recheck matched all 380 files at 600
 through 1,400 tokens in four modes. The 692-token ATP audit
 matched all 123 files across eight seeds. AF3, AF2 and EF2 gates
 passed.
+
+### Two resident blocks for atom QKV
+
+Adapted Fable and WARP's 8d6a71ff projection for FP32 residuals
+on the 114-SM H100 PCIe. The 64-row kernel uses 256 threads and
+114,752 bytes of dynamic shared memory. Two blocks fit on an SM.
+Each warpgroup uses a single FP32 accumulator array. The first
+products read the normalized query input and produce Q and G.
+After both groups finish reading that input, one group uses its
+storage to stage output rows. The other group has a dedicated
+16 KiB tile. The same weight slots then serve K and V.
+
+For five samples, a warp's eight rows cover up to three atom
+positions. Load the conditioning once per position. When there
+is a previous residual, delay loading the key scale and shift until
+after applying that residual. Keep the existing transposed short
+paths. The new path uses the 64-row grouping rules for 18,560
+through 57,600 rows, including a possible 32-row tail. Set
+`AF3_ATOM_2XQ=0` to restore one block per SM.
+
+Reproduce the two comparisons with six rotating input sets.
+Use `qkv2` for the one-block 64-row control and `qkv2t` for the
+transposed 80-row control. Path 0 takes pre-normalized inputs.
+Paths 1 and 6 update the residual with and without a mask.
+Path 7 follows an FFN that already updated the residual.
+
+```bash
+export ATOM_LOCK=/tmp/cf-lock
+ATOM_GROUP=qkv2 bash dev/probes/atom_tiles.sh
+ATOM_GROUP=qkv2t bash dev/probes/atom_tiles.sh 24000 32000 56000
+ATOM_CHECK=1 bash dev/probes/atom_tiles.sh 8000 16000 18400 18560 18720 24000 32000 40000 48000 56000 56480 57600 57760
+```
+
+All 104 boundary checks matched. On path 7 at 32,000 and
+56,000 rows, the grouped control took 55.91 and 92.43 µs.
+The two-block kernel took 47.04 and 74.63 µs. With the masked
+residual at 32,000 rows it was slower, 70.77 versus 68.15 µs.
+The five-sample FFN normally completes the residual first in
+that range. On short inputs, forcing the two-block path at
+8,000 rows took 11.99 µs on path 7 versus 10.13 µs transposed.
+
+CUPTI on approximate 8-bit OpenBind-0 showed 400 pre-normalized
+and 800 ordinary launches per fold in this band. The two variants
+use 111 and 126 registers per thread with no local memory. At
+800 tokens the medians went from 45.95 and 59.58 µs to 40.18
+and 49.38 µs. At 1,400 they went from 74.45 and 104.87 µs to
+60.53 and 82.05 µs. Summed kernel time per fold went from
+66.31 to 55.74 ms and from 115.04 to 90.28 ms, respectively.
+
+For 32,000 and 56,000 rows, four 128 by 128 projections per row
+at 743 TFLOP/s give compute floors of 5.65 and 9.88 µs.
+Each 64-row block loads 128 KiB of weights. The busiest SM
+loads five or eight sets at 78 GB/s, giving 8.40 and 13.44 µs.
+Pre-normalized medians are 4.78× and 4.50× those bounds.
+Ordinary medians are 5.88× and 6.10×. Cold inputs and outputs
+at 1,536 bytes per row would take 25.22 and 44.13 µs at
+1,949 GB/s. Four additional FP32 conditioning vectors per five
+rows raise that estimate to 31.94 and 55.90 µs for the ordinary
+path. Cache hits can reduce this traffic.
+
+Paired OpenBind-0 folds against 838e8f48 used two resident
+workers, one warmup each and two timed calls per arm in reversed
+order. Positive values mean time saved. Variation in trunk time
+can outweigh the diffusion gain, especially at 800 and 1,200.
+
+| Tokens | Mode | Diffusion ms saved | Wall ms saved |
+|---:|---|---:|---:|
+| 600 | Approx 8-bit | 6.60 | 8.45 |
+| 800 | Default 8-bit | 8.30 | -4.44 |
+| 1000 | Default 8-bit | 8.70 | 9.96 |
+| 1200 | Default 16-bit | 14.80 | 0.14 |
+| 1400 | Approx 8-bit | 10.70 | 8.47 |
+
+The independent sweep uses the same OpenBind-0 setup as above
+on H100 PCIe at 350 W. Wall times in milliseconds average resident
+requests two and three against 28175e1d. Each fold uses seed 1,
+three recycles, 200 steps, five samples and 1,024 MSA rows.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 436.66 | 484.09 | 428.69 | 484.50 |
+| 400 | 1643.77 | 952.96 | 1102.34 | 909.40 | 1081.51 |
+| 600 | 3106.51 | 1718.56 | 1958.25 | 1542.65 | 1863.55 |
+| 800 | 5164.52 | 2771.81 | 3183.83 | 2436.54 | 3006.55 |
+| 1000 | 7938.60 | 4104.21 | 4713.31 | 3499.57 | 4366.69 |
+| 1200 | 11492.65 | 5886.30 | 6780.39 | 4936.39 | 6243.32 |
+| 1400 | 16152.59 | 8025.56 | 9375.12 | 6559.23 | 8594.88 |
+| Geomean | 1.0000× | 1.8310× | 1.5980× | 2.0643× | 1.6849× |
+
+Against 838e8f48 the default geomeans improved by 0.38% and
+0.18%. Approximate 8-bit slipped by 0.06% and approximate
+16-bit gained 0.09%. Both changes are small compared with
+individual run variation. All 532 OpenBind-0 output hashes
+matched 838e8f48. The 20 AF3 cases at 600 through 1,400 tokens
+matched all 380 reference hashes from 9088b383. AF3, AF2 and
+EF2 gates passed. The eight-seed ATP check matched all 123
+structure and confidence files.

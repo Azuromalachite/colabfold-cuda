@@ -97,11 +97,13 @@ int main(int argc, char** argv) {
   if (a < 64 || a > 1048576) return 2;
   int A = a, q1 = A / 5, H = 256;
   const char* group = getenv("ATOM_GROUP");
+  const bool twoQ = group && (!strcmp(group, "qkv2") || !strcmp(group, "qkv2t"));
+  if (twoQ && !affn90::groupAtomTiles(A, q1, 1)) return 2;
   bool transposed = group && (!strcmp(group, "aligned") || !strcmp(group, "stripe") || !strcmp(group, "tail") ||
                                !strcmp(group, "offset") || !strcmp(group, "combined") || !strcmp(group, "transposed") || !strcmp(group, "bundle"));
   if (transposed && !affn90::atomTile(A, 1)) return 2;
   if (group && *group) {
-    int unit = transposed || !strcmp(group, "partial") ? 5 : 320;
+    int unit = twoQ || transposed || !strcmp(group, "partial") ? 5 : 320;
     if (A % unit) {
       fprintf(stderr, "ATOM_GROUP needs a multiple of %d rows across five samples\n", unit);
       return 2;
@@ -173,7 +175,8 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
-  for (int path = 0; path < (check ? 8 : carry ? 4 : split || chain ? 2 : 6); path++) {
+  for (int path = 0; path < (check || twoQ ? 8 : carry ? 4 : split || chain ? 2 : 6); path++) {
+    if (twoQ && path >= 2 && path < 6) continue;
     auto run = [&](int f, int i) {
       size_t off = (i % rotate) * cond, row = (i % rotate) * N;
       arm = f;

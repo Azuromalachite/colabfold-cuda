@@ -591,6 +591,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
 #endif
 }
 
+#include "atomqkv2.cuh"
 #include "atomffn90t.cuh"
 
 inline LF_TLS bool carry80 = false;
@@ -646,6 +647,21 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   const int tile = atomTile(A, tOn);
   if (tile == 80) return launchQkvT<80>(p, preNormed);
   if (tile == 96) return launchQkvT<96>(p, preNormed);
+  // Keep the transposed one-wave and two-wave bands above.
+  static const bool twoQ = !getenv("AF3_ATOM_2XQ") || atoi(getenv("AF3_ATOM_2XQ"));
+  if (twoQ && groupAtomTiles(A, q1, tOn)) {
+    static const bool ready = [] {
+      for (auto k : {atomQkv90Ln2K<true>, atomQkv90Ln2K<false>}) {
+        CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, Q2Lay::SMEM));
+        CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+      }
+      return true;
+    }();
+    (void)ready;
+    auto kernel = preNormed ? atomQkv90Ln2K<true> : atomQkv90Ln2K<false>;
+    kernel<<<(A + 63) / 64, Q2Lay::THREADS, Q2Lay::SMEM, STREAM>>>(p);
+    return;
+  }
   if (!preNormed && groupAtomTiles(A, q1, tOn)) {
     atomQkv90LnK<false, true><<<dim3(5, (q1 + 63) / 64), 512, Q4LN_SMEM, STREAM>>>(p);
     return;
