@@ -2,22 +2,37 @@
 // Both layouts require resident pair bias.
 inline LF_TLS bool residentBias = false;
 struct ShortParams : Params {
-  CUtensorMap mq32T;         // qkvg f16 box {32, 16, 1}, 64B swizzle (1,024 B)
-  CUtensorMap mqT;           // qkvg f16 box {16, 16, 1}, 32B swizzle (512 B)
+  CUtensorMap mq48T;         // 48 live channels in a 128-byte row, 16 keys
   CUtensorMap mbT;           // bias f16 box {16, 64, 1}, 32B swizzle (2,048 B)
 };
 template <bool Grouped> struct ShortLayout {
   static constexpr int R = Grouped ? 3 : 4, THREADS = R * 128;
-  static constexpr int PL32_T = 16 * 32 * 2, KV_T = 16 * D * 2, BIAS_T = BQ * 16 * 2;
+  static constexpr int PAD = BK * 128, PAD_T = 16 * 128, KV_T = 16 * D * 2, BIAS_T = BQ * 16 * 2;
   static constexpr int B = Grouped ? 2 : 4, KV = Grouped ? 2 : 1;
-  static constexpr int STAGE = B * BIAS_B + 2 * KV * KV_B;
-  static constexpr int TAIL_STAGE = B * BIAS_T + 2 * KV * KV_T;
+  static constexpr int STAGE = B * BIAS_B + 2 * KV * PAD;
+  static constexpr int TAIL_STAGE = B * BIAS_T + 2 * KV * PAD_T;
   static constexpr int OFF_T3 = 3 * STAGE;
   static constexpr int QGS = OFF_T3 + TAIL_STAGE;
   static constexpr int GGS = QGS + R * KV_B;
   static constexpr int BARS = GGS + R * KV_B;
   static constexpr int BYTES = BARS + 64;  // four K/V barriers plus Q and gate
 };
+
+// NEON X115. One 48-channel transfer per operand and one FP32
+// accumulator instruction per 16 keys. Only the shared stride is padded.
+#if LF_FL90
+FL90_DEVI uint64_t desc128Tok(uint32_t a) {
+  return ((uint64_t)1 << 62) | ((uint64_t)(1024 >> 4) << 32) | ((a >> 4) & 0x3fffu);
+}
+FL90_DEVI void mmaO48_F(float (&o0)[16], float (&o1)[8], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n48k16.f32.f16.f16 "
+               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23}, {%24,%25,%26,%27}, %28, 1, 1, 1, 1;\n"
+               : "+f"(o0[0]), "+f"(o0[1]), "+f"(o0[2]), "+f"(o0[3]), "+f"(o0[4]), "+f"(o0[5]), "+f"(o0[6]), "+f"(o0[7]),
+                 "+f"(o0[8]), "+f"(o0[9]), "+f"(o0[10]), "+f"(o0[11]), "+f"(o0[12]), "+f"(o0[13]), "+f"(o0[14]), "+f"(o0[15]),
+                 "+f"(o1[0]), "+f"(o1[1]), "+f"(o1[2]), "+f"(o1[3]), "+f"(o1[4]), "+f"(o1[5]), "+f"(o1[6]), "+f"(o1[7])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+}
+#endif
 
 // WARP proposed covering the 5 samples x 4 query tiles per head with
 // six L-shaped triples and one pair. A triple shares a sample (K/V)
@@ -58,20 +73,17 @@ __global__ void __launch_bounds__(Grouped ? 384 : 512, 1) tok90R4OneWaveK(const 
 
   auto issueKV = [&](int t) {
     const bool tail = t == 3;
-    const int kb = tail ? L::KV_T : KV_B, plane = tail ? L::PL32_T : PL32;
+    const int kb = tail ? L::PAD_T : L::PAD;
     const uint32_t dst = su(smem) + t * L::STAGE + L::B * (tail ? L::BIAS_T : BIAS_B) + 2 * kvIndex * kb;
-    const auto* m32 = tail ? &p.mq32T : &p.mq32;
-    const auto* m16 = tail ? &p.mqT : &p.mq;
-    tma3(dst,              m32, full + t, Wd + h * D,          t * BK, row);
-    tma3(dst + plane,      m16, full + t, Wd + h * D + 32,     t * BK, row);
-    tma3(dst + kb,         m32, full + t, 2 * Wd + h * D,      t * BK, row);
-    tma3(dst + kb + plane, m16, full + t, 2 * Wd + h * D + 32, t * BK, row);
+    const auto* map = tail ? &p.mq48T : &p.mq;
+    tma3(dst,      map, full + t,     Wd + h * D, t * BK, row);
+    tma3(dst + kb, map, full + t, 2 * Wd + h * D, t * BK, row);
   };
 
   if (tid == 0) {
-    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n"
-                 "prefetch.tensormap [%4];\n prefetch.tensormap [%5];\n prefetch.tensormap [%6];\n"
-                 :: "l"(&p.mb), "l"(&p.mg), "l"(&p.mq32), "l"(&p.mq), "l"(&p.mbT), "l"(&p.mq32T), "l"(&p.mqT));
+    asm volatile("prefetch.tensormap [%0]; prefetch.tensormap [%1]; prefetch.tensormap [%2];"
+                 "prefetch.tensormap [%3]; prefetch.tensormap [%4];"
+                 :: "l"(&p.mb), "l"(&p.mg), "l"(&p.mq), "l"(&p.mbT), "l"(&p.mq48T));
 #pragma unroll
     for (int t = 0; t < 4; ++t) barInit(full + t, 1);
     barInit(qFull, 1); barInit(gFull, 1);
@@ -147,7 +159,7 @@ __global__ void __launch_bounds__(Grouped ? 384 : 512, 1) tok90R4OneWaveK(const 
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     constexpr bool compactT = (keys == 16);
     const uint32_t bS = st + biasIndex * (compactT ? L::BIAS_T : BIAS_B);
-    const uint32_t kS = st + L::B * (compactT ? L::BIAS_T : BIAS_B) + 2 * kvIndex * (compactT ? L::KV_T : KV_B);
+    const uint32_t kS = st + L::B * (compactT ? L::BIAS_T : BIAS_B) + 2 * kvIndex * (compactT ? L::PAD_T : L::PAD);
     if constexpr (compactT) {
       uint32_t r4[4];
       ldsm4x(r4, bS + brow * 32 + (((bkb ^ ((brow >> 2) & 1))) << 4));
@@ -169,11 +181,11 @@ __global__ void __launch_bounds__(Grouped ? 384 : 512, 1) tok90R4OneWaveK(const 
       }
     }
     fenceR(S); wgFence();
-    const uint64_t dk64 = desc64(kS);
+    const uint64_t dk128 = desc128Tok(kS);
     if constexpr (keys == 16) {
-      mmaSTail(S, qa[0], dk64); mmaSTail(S, qa[1], dk64 + 2ull); mmaSTail(S, qa[2], desc32(kS + L::PL32_T));
+      mmaSTail(S, qa[0], dk128); mmaSTail(S, qa[1], dk128 + 2ull); mmaSTail(S, qa[2], dk128 + 4ull);
     } else {
-      mmaS(S, qa[0], dk64); mmaS(S, qa[1], dk64 + 2ull); mmaS(S, qa[2], desc32(kS + PL32));
+      mmaS(S, qa[0], dk128); mmaS(S, qa[1], dk128 + 2ull); mmaS(S, qa[2], dk128 + 4ull);
     }
     wgCommit();
   };
@@ -209,10 +221,10 @@ __global__ void __launch_bounds__(Grouped ? 384 : 512, 1) tok90R4OneWaveK(const 
   auto issuePVAndSumL = [&](auto& S, uint32_t st) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     constexpr bool compactT = (keys == 16);
-    const uint32_t vS = st + L::B * (compactT ? L::BIAS_T : BIAS_B) + 2 * kvIndex * (compactT ? L::KV_T : KV_B) + (compactT ? L::KV_T : KV_B);
+    const uint32_t vS = st + L::B * (compactT ? L::BIAS_T : BIAS_B) + 2 * kvIndex * (compactT ? L::PAD_T : L::PAD) + (compactT ? L::PAD_T : L::PAD);
     float p0, p1;
     __half2 a[keys / 16], b[keys / 16];
-    const uint64_t dv64 = desc64(vS), dv32 = desc32(vS + (compactT ? L::PL32_T : PL32));
+    const uint64_t dv = desc128Tok(vS);
     fenceF(o0); fenceF(o1);
 #pragma unroll
     for (int kk = 0; kk < keys / 16; ++kk) {
@@ -226,8 +238,7 @@ __global__ void __launch_bounds__(Grouped ? 384 : 512, 1) tok90R4OneWaveK(const 
       b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
       asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
       wgFence();
-      mmaO(o0, z, dv64 + (uint64_t)(kk * 64));
-      mmaO16(o1, z, dv32 + (uint64_t)(kk * 32));
+      mmaO48_F(o0, o1, z, dv + kk * 128ull);
     }
     wgCommit();
     if constexpr (keys == 16) {
@@ -329,20 +340,18 @@ __global__ void __launch_bounds__(Grouped ? 384 : 512, 1) tok90R4OneWaveK(const 
 }
 
 inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
-  static_assert(ShortLayout<true>::BYTES == 170048 && ShortLayout<false>::BYTES == 195648);
+  static_assert(ShortLayout<true>::BYTES == 196672 && ShortLayout<false>::BYTES == 208960);
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "tok90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
   ShortParams pt{};
   const uint64_t pitch = 4 * W;
   const std::array<uint64_t, 3> dims = { pitch, (uint64_t)n, rows };
   const std::array<uint64_t, 2> strides = { pitch * 2, n * pitch * 2 };
-  pt.mq32  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
-  pt.mq    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+  pt.mq    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   pt.mg    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   pt.mb    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                         { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  pt.mq32T = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
-  pt.mqT   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 16, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+  pt.mq48T = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   pt.mbT   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                         { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
   pt.out = out; pt.qBias = qBias; pt.outRowStride = (size_t)n * W; pt.outPosStride = W;

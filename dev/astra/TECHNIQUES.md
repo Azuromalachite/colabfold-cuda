@@ -2819,3 +2819,61 @@ end was 42.88 µs. At 1,000 the corresponding numbers were 31.62,
 15.58 and 46.50 µs. At 743 TFLOP/s the 1,536 × 768 projection
 with five samples has useful tensor floors of 9.53 and 15.88 µs.
 The measured projections took 3.82× and 1.99× those floors.
+
+### Short token attention at 200 and 400
+
+With five samples, 16 heads and resident bias at 193–208 tokens,
+each key and value tile now arrives in a single 48-channel transfer.
+Adapted from NEON X115, the layout uses the 128-byte TMA swizzle
+and leaves 16 channels of padding in shared memory. The attention
+product uses one 48-column WGMMA per 16 keys and retains FP32
+accumulation. The 112-block schedule uses 196,672 shared bytes per
+block. The earlier 80-block schedule uses 208,960.
+
+At 385–448 tokens, approximate mode now shares the six-warpgroup
+schedule with default mode. It keeps its existing packed exponential
+and the threshold of eight for updating the running maximum.
+The seven query tiles and five samples still use six blocks per head.
+Set `AF3_DISABLE_TOK6=1` for the two-query comparison.
+
+Run `bash dev/probes/tok112.sh` and `bash dev/probes/tok112.sh --six`
+for schedule comparisons across all 80 lengths in both precisions
+with and without approximations. All 320 output comparisons passed.
+The 112-block kernel also matched the original transfer layout
+byte for byte at each of its 16 lengths.
+
+Median isolated 8-bit approximate times fell from 9.74 to 9.23 µs
+at 200 and from 18.85 to 15.11 µs at 400. Each median covers five
+timed batches after a warm-up, 500 or 200 launches per batch
+respectively. At 743 TFLOP/s, the two 48-channel matrix products
+for 80 sample-head pairs give padded tensor floors of 1.10 µs
+(256 × 208) and 3.70 µs (448 × 400). The new kernels took 8.39×
+and 4.08× those floors, including softmax and gating.
+
+Across eight warm measurements per arm in repeated ABBA/BAAB
+order, 200-token OpenBind-0 wall time fell by 7.00 and 5.85 ms
+in default 8-bit and 16-bit, and 1.29 and 3.26 ms with --approx.
+At 400, approximate 8-bit and 16-bit saved 18.79 and 15.46 ms.
+The 200-token default 16-bit diffusion stage saved 1.90 ms.
+Most of its total gain was in the unchanged trunk.
+
+In the separate seven-length sweep default 16-bit fell from
+1.5931× to 1.5851×. The other three geometric means improved.
+All 532 OpenBind-0 outputs matched 1e2c84db. The AF3 recheck
+at 200 and 400 matched all 152 files. The 692-token ATP audit
+matched 123 files across eight seeds. AF3, AF2 and EF2 gates passed.
+
+OpenBind-0 wall milliseconds vs 28175e1d on the 350 W H100 PCIe,
+seed 1, three recycles, 200 steps, five samples, 1,024 MSA rows.
+Each value averages resident requests two and three.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 437.68 | 486.43 | 424.23 | 484.64 |
+| 400 | 1643.77 | 957.62 | 1106.06 | 912.81 | 1081.96 |
+| 600 | 3106.51 | 1734.38 | 1977.26 | 1562.50 | 1877.49 |
+| 800 | 5164.52 | 2792.60 | 3218.25 | 2456.33 | 3032.54 |
+| 1000 | 7938.60 | 4140.31 | 4761.75 | 3534.79 | 4415.96 |
+| 1200 | 11492.65 | 5935.51 | 6847.33 | 4988.15 | 6309.34 |
+| 1400 | 16152.59 | 8112.63 | 9449.18 | 6640.17 | 8682.48 |
+| Geomean | 1.0000× | 1.8176× | 1.5851× | 2.0505× | 1.6732× |

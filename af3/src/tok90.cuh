@@ -652,7 +652,7 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
     // short fifth tile last across all heads, after the two full pairs.
     if constexpr (!QKV) {
 #if defined(LF_AF3_RING) && defined(LF_AF3_DIFF_PDL)
-      if (n >= 385 && n <= 448 && !linearPV && !getenv("AF3_DISABLE_TOK6"))
+      if (n >= 385 && n <= 448 && !getenv("AF3_DISABLE_TOK6"))
         return runSix(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
       if (n >= 193 && n <= 208 && residentBias)
         return runR4OneWave(qkvg, bias, stride, out, n, heads, rows, scale, qBias);

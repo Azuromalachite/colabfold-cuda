@@ -21,7 +21,8 @@ int main(int argc, char** argv) {
   float* qBias;
   CK(cudaMalloc(&qBias, width * sizeof(float)));
   CK(cudaMemcpy(qBias, q.data(), width * sizeof(float), cudaMemcpyHostToDevice));
-  for (int n = 193; n <= 208; ++n) {
+  const bool six = getenv("PROBE_TOK6") != nullptr;
+  for (int n = six ? 385 : 193; n <= (six ? 448 : 208); ++n) {
     const int stride = (n + 7) & ~7;
     const size_t count = samples * n * width;
     std::vector<half> packed(4 * count), bias(heads * n * stride);
@@ -38,8 +39,9 @@ int main(int argc, char** argv) {
       tk90::TOK90_E8 = (mode & 1) ? 2.f : 0.f;
       std::vector<uint8_t> result(count * ((mode & 1) ? 1 : 2));
       // Distinct sentinels expose unwritten positions even if both layouts miss one.
-      CK(cudaMemsetAsync(y, getenv("AF3_DISABLE_TOK112") ? 0x55 : 0xaa, result.size(), STREAM));
-      tk90::runR4OneWave(x, b, stride, y, n, heads, samples, 1.f / sqrtf(48.f), qBias);
+      CK(cudaMemsetAsync(y, getenv(six ? "AF3_DISABLE_TOK6" : "AF3_DISABLE_TOK112") ? 0x55 : 0xaa, result.size(), STREAM));
+      if (six) tk90::run(x, b, stride, y, n, heads, samples, 1.f / sqrtf(48.f), qBias);
+      else tk90::runR4OneWave(x, b, stride, y, n, heads, samples, 1.f / sqrtf(48.f), qBias);
       CK(cudaStreamSynchronize(STREAM));
       CK(cudaMemcpy(result.data(), y, result.size(), cudaMemcpyDeviceToHost));
       if (std::fwrite(result.data(), 1, result.size(), file) != result.size()) return 1;

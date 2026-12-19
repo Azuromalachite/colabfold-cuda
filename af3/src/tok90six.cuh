@@ -78,7 +78,7 @@ FL90_DEVI void decodeCfg6(int loc, Cfg6& c, int& qBase) {
 }
 #endif
 
-template <bool E8, int LAST_W>
+template <bool E8, int LAST_W, bool Packed>
 __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_constant__ Params p) {
 #if LF_FL90
   using L = Lay6Wg;
@@ -309,10 +309,12 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
 #pragma unroll
       for (int kk = 0; kk < keys / 16; ++kk) {
         uint32_t* z = S + 4 * kk;
-        z[0] = ex2h2(asU32(__hsub2(asH2(z[0]), p0h)));
-        z[1] = ex2h2(asU32(__hsub2(asH2(z[1]), p1h)));
-        z[2] = ex2h2(asU32(__hsub2(asH2(z[2]), p0h)));
-        z[3] = ex2h2(asU32(__hsub2(asH2(z[3]), p1h)));
+        // Keep the same packed exponential as the two-query path.
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const uint32_t d = asU32(__hsub2(asH2(z[j]), j & 1 ? p1h : p0h));
+          z[j] = Packed ? expTokenPacked(d) : ex2h2(d);
+        }
         a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
         b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
         asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
@@ -419,17 +421,21 @@ inline void runSix(const half* qkvg, const half* bias, int stride, half* out, in
   p.mb   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                       { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
-  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.linear = false; TOK90_RAN = true;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.linear = linearPV; TOK90_RAN = true;
 
   p.items = heads * 6;
-  auto go = [&](auto bits, auto tail) {
-    auto kernel = tok90_6wgK<decltype(bits)::value, decltype(tail)::value>;
+  auto launch = [&](auto bits, auto tail, auto packed) {
+    auto kernel = tok90_6wgK<decltype(bits)::value, decltype(tail)::value, decltype(packed)::value>;
     static LF_TLS bool ready = false;
     if (!ready) {
       CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay6Wg::BYTES));
       ready = true;
     }
     diffpdl::launch(diffpdl::Attention, kernel, dim3(p.items), Lay6Wg::THREADS, Lay6Wg::BYTES, p);
+  };
+  auto go = [&](auto bits, auto tail) {
+    if (linearPV) launch(bits, tail, std::true_type{});
+    else launch(bits, tail, std::false_type{});
   };
   auto dispatch = [&](auto bits) {
     if (n <= 400) go(bits, std::integral_constant<int, 16>{});
