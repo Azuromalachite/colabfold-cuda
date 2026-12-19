@@ -4542,3 +4542,142 @@ All 19 outputs matched baff8f13 in all 28 cases.
 | 1400 | 33648.50 | 16613.80 | 19374.45 | 13058.75 | 17606.45 |
 | Geomean | 1.0000× | 1.9092× | 1.6532× | 2.2069× | 1.7547× |
 | Change vs baff8f13 | | -0.21% | -0.12% | -0.06% | -0.25% |
+
+### Share token attention across five samples and two queries
+
+This revisits NEON X121 (94e4207b). Four warpgroups each reuse
+a bias tile across two samples. The fifth handles the last sample
+at both queries. Three shared slots alternate K and V. Ten query
+tiles at 600 tokens need 80 blocks, thirteen at 800 need 112.
+Both fit one wave on the 114-SM H100 PCIe. The odd last tile
+duplicates the query for barrier participation and omits its store.
+
+Two FP32 output tiles used 48 registers per thread and spilled
+644–692 bytes of loads. Half accumulation fits both in 24 registers.
+The new kernels compiled without spills at 80 registers per thread,
+with 40 for the producer and 88 per consumer after redistribution.
+Softmax sums and the final gate remain FP32. We update the peak
+when the score exceeds it by two in log2 units. Shifting the
+packed exponential scale down by seven powers of two to 29/128
+leaves headroom in the half numerator. This changes rounding.
+
+Only five-sample, 16-head OpenBind-0 protein jobs with `--approx`
+on this card use it, at 593–608 or 785–800 tokens. These have
+a 32-key tail. The initial wider probe lost at 400, 1,000, 1,200
+and 1,400. Retain the previous paths there. To reproduce the
+control, set `AF3_DISABLE_TOK_DUAL=1`.
+
+#### Kernel measurements
+
+CUDA event times in µs, median of three batches of 80 launches per
+arm in ABBAAB order. The compute floor counts the padded score and
+value products at 743 TFLOP/s, including the duplicate at 800.
+
+| Tokens | Approx bits | Previous | Dual | Compute floor | Dual / floor |
+|---:|---:|---:|---:|---:|---:|
+| 600 | 8 | 30.03 | 25.92 | 8.04 | 3.22× |
+| 600 | 16 | 30.95 | 27.08 | 8.04 | 3.37× |
+| 800 | 8 | 44.83 | 40.64 | 14.82 | 2.74× |
+| 800 | 16 | 46.10 | 42.57 | 14.82 | 2.87× |
+
+`bash dev/probes/tok112.sh --dual` tests all 32 eligible lengths
+and the four adjacent lengths in four modes. The largest relative
+RMS difference on synthetic data was 0.00403 in approximate 16-bit
+and 0.011243 in approximate 8-bit. Repeating with different output
+sentinels produced identical bytes. All control paths matched.
+
+#### Paired full predictions
+
+Resident workers with the same binary and one warmup each. A
+disables the schedule. Average four calls each in BAABABBA order.
+The split build repeated the test in reverse case order. Times in
+ms, including the variation in unrelated stages.
+
+| Tokens | Approx bits | Control wall | Dual wall | Diffusion saved | Wall saved | Split wall saved |
+|---:|---:|---:|---:|---:|---:|---:|
+| 600 | 8 | 1475.22 | 1472.90 | 13.60 | 2.32 | 21.57 |
+| 600 | 16 | 1846.96 | 1842.41 | 1.75 | 4.54 | 4.61 |
+| 800 | 8 | 2357.28 | 2328.50 | 30.83 | 28.77 | 24.15 |
+| 800 | 16 | 2931.24 | 2902.46 | 32.38 | 28.78 | 22.73 |
+
+The biggest production wall saving was at 800. At 600 in 8-bit
+the trunk took 10.92 ms longer in the production comparison.
+The separate split run shows why a single wall timing is noisy.
+
+A separate ten-recycle check used eleven passes, the same seed 1,
+five samples, 200 steps and the same paired order in production.
+These times compare against the disabled path at ten recycles.
+
+| Tokens | Approx bits | Control wall | Dual wall | Wall saved | Δ pLDDT |
+|---:|---:|---:|---:|---:|---:|
+| 600 | 8 | 2494.35 | 2484.65 | 9.71 | −0.016 |
+| 600 | 16 | 3186.71 | 3180.14 | 6.58 | −0.272 |
+| 800 | 8 | 4198.95 | 4177.30 | 21.65 | −0.066 |
+| 800 | 16 | 5476.01 | 5457.48 | 18.53 | +0.020 |
+
+#### Three-recycle confidence and fallback checks
+
+Seeds 1–8, five samples per seed, against 736eac87. Average the
+per-chain pLDDT first. The largest single-seed drop was 0.255.
+These confidence checks on two crops do not establish accuracy
+on other structures.
+
+| Tokens | Approx bits | Prior pLDDT SD | Δ pLDDT | Δ pTM | Δ ipTM |
+|---:|---:|---:|---:|---:|---:|
+| 600 | 8 | 0.271 | −0.012 | +0.00025 | +0.00175 |
+| 600 | 16 | 0.324 | −0.027 | +0.00050 | +0.00100 |
+| 800 | 8 | 0.382 | +0.027 | 0 | +0.00075 |
+| 800 | 16 | 0.278 | −0.006 | −0.00025 | −0.00100 |
+
+ATP falls back to the original path. All 123 files matched over
+eight seeds, with mean ligand bond RMS error 0.0534 Å across 40
+samples. AF2, EF2 and AF3 gates passed.
+
+#### OpenBind-0 sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident wall times in ms for repeated
+5CAJ crops. Three recycles (four passes), 1,024 MSA rows, 200
+steps, five samples and seed 1. Average calls two and three
+against default main 28175e1d.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 428.38 | 483.22 | 417.01 | 480.86 |
+| 400 | 1643.77 | 937.99 | 1090.36 | 878.94 | 1070.25 |
+| 600 | 3106.51 | 1715.55 | 1954.77 | 1500.36 | 1849.68 |
+| 800 | 5164.52 | 2766.03 | 3163.76 | 2331.30 | 2939.21 |
+| 1000 | 7938.60 | 4094.00 | 4704.30 | 3375.53 | 4331.46 |
+| 1200 | 11492.65 | 5906.95 | 6778.02 | 4767.77 | 6089.25 |
+| 1400 | 16152.59 | 8022.12 | 9378.91 | 6387.25 | 8514.81 |
+| Geomean | 1.0000× | 1.8411× | 1.6032× | 2.1336× | 1.7069× |
+
+Relative to 736eac87 the approximate geomeans improved by 0.37%
+and 0.50%. The default paths measured 0.04% and 0.08% faster.
+Run-to-run variation contributes to all four changes. The clearest
+paired gains were at 800. All 456 files outside the four affected
+cases matched. A 16-bit worker switching default and approximate
+modes across both sizes matched 190 files from independent workers.
+The split build matched all 76 affected files and took 7.19 seconds
+to rebuild six token shards and link with cached objects.
+
+#### AF3 control sweep
+
+This dispatch excludes AF3. All 532 files matched. Changes here
+measure timing variation.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched 736eac87 in all 28 cases.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 559.50 | 629.80 | 555.90 | 624.30 |
+| 400 | 2683.30 | 1432.70 | 1672.80 | 1401.90 | 1637.90 |
+| 600 | 5493.60 | 2883.15 | 3335.55 | 2517.75 | 3159.20 |
+| 800 | 9790.20 | 5023.95 | 5823.00 | 4217.85 | 5458.25 |
+| 1000 | 15623.00 | 7854.65 | 9112.10 | 6393.90 | 8370.85 |
+| 1200 | 23465.00 | 11796.30 | 13713.05 | 9504.85 | 12471.10 |
+| 1400 | 33648.50 | 16601.80 | 19358.65 | 12971.40 | 17592.60 |
+| Geomean | 1.0000× | 1.9136× | 1.6543× | 2.2097× | 1.7577× |
+| Change vs 736eac87 | | +0.23% | +0.07% | +0.13% | +0.17% |

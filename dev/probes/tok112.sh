@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-unset PROBE_TOK5 PROBE_TOK6 PROBE_TOK_PAIR PROBE_SPLIT
-unset AF3_DISABLE_TOK5 AF3_DISABLE_TOK6
-if [[ ${1:-} == --five ]]; then
+unset PROBE_TOK_DUAL PROBE_TOK5 PROBE_TOK6 PROBE_TOK_PAIR PROBE_SPLIT
+unset AF3_DISABLE_TOK_DUAL AF3_DISABLE_TOK5 AF3_DISABLE_TOK6
+if [[ ${1:-} == --dual ]]; then
+  export PROBE_TOK_DUAL=1
+  shift
+elif [[ ${1:-} == --five ]]; then
   export PROBE_TOK5=1
   shift
 elif [[ ${1:-} == --six ]]; then
@@ -14,7 +17,7 @@ elif [[ ${1:-} == --paired ]]; then
   export PROBE_TOK_PAIR=1
   shift
 fi
-if (( $# )); then echo 'Usage: tok112.sh [--five|--six|--paired]' >&2; exit 2; fi
+if (( $# )); then echo 'Usage: tok112.sh [--dual|--five|--six|--paired]' >&2; exit 2; fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 compile_probe() {
@@ -45,6 +48,11 @@ if [[ -n ${PROBE_TOK_PAIR:-} ]]; then
   exit 0
 fi
 compile_probe dev/probes/tok112.cu "$work/check"
+if [[ -n ${PROBE_TOK_DUAL:-} ]]; then
+  flock /tmp/cf-lock "$work/check" /dev/null
+  echo "Dual-query checks passed at 592–609 and 784–801 tokens in all four modes."
+  exit 0
+fi
 if [[ -n ${PROBE_TOK5:-} ]]; then
   flag=AF3_DISABLE_TOK5
   spans="385–448 and 769–832"

@@ -5,6 +5,19 @@
 #define LF_AF3_RING
 #include "../../af3/src/flash.cuh"
 
+// Read the byte-packed E4M3 and ordinary half outputs in the same units.
+static float tokenValue(const std::vector<uint8_t>& data, size_t i, bool e8) {
+  if (!e8) {
+    half x;
+    memcpy(&x, data.data() + 2 * i, sizeof(x));
+    return __half2float(x);
+  }
+  unsigned v = data[i];
+  int e = (v >> 3) & 15, m = v & 7;
+  if ((v & 127) == 127) return NAN;
+  return (v & 128 ? -1 : 1) * ldexpf(e ? 8 + m : m, (e ? e : 1) - 10);
+}
+
 int main(int argc, char** argv) {
   if (argc != 2 || !hopperKernels()) return 1;
   FILE* file = std::fopen(argv[1], "wb");
@@ -21,11 +34,18 @@ int main(int argc, char** argv) {
   float* qBias;
   CK(cudaMalloc(&qBias, width * sizeof(float)));
   CK(cudaMemcpy(qBias, q.data(), width * sizeof(float), cudaMemcpyHostToDevice));
+  const bool dual = getenv("PROBE_TOK_DUAL") != nullptr;
   const bool five = getenv("PROBE_TOK5") != nullptr;
   const bool six = getenv("PROBE_TOK6") != nullptr;
   const bool paired = getenv("PROBE_TOK_PAIR") != nullptr;
   std::vector<int> lengths;
-  if (paired) {
+  if (dual) {
+    int sms;
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+    if (sms != 114) { fprintf(stderr, "Dual probe requires 114 SMs\n"); return 1; }
+    for (int n = 592; n <= 609; ++n) lengths.push_back(n);
+    for (int n = 784; n <= 801; ++n) lengths.push_back(n);
+  } else if (paired) {
     lengths = {261, 449, 464, 465, 480, 481, 496, 497, 512, 600, 800, 1000, 1200, 1400};
   } else if (five) {
     for (int n = 385; n <= 448; ++n) lengths.push_back(n);
@@ -53,6 +73,39 @@ int main(int argc, char** argv) {
       tk90::linearPV = (mode & 2) != 0;
       tk90::TOK90_E8 = (mode & 1) ? 2.f : 0.f;
       std::vector<uint8_t> result(count * ((mode & 1) ? 1 : 2));
+      if (dual) {
+        fl90::obScale32 = tk90::linearPV;
+        auto run = [&](bool control, int sentinel) {
+          if (control) setenv("AF3_DISABLE_TOK_DUAL", "1", 1);
+          else unsetenv("AF3_DISABLE_TOK_DUAL");
+          CK(cudaMemsetAsync(y, sentinel, result.size(), STREAM));
+          tk90::run(x, b, stride, y, n, heads, samples, 1.f / sqrtf(48.f), qBias);
+          CK(cudaMemcpyAsync(result.data(), y, result.size(), cudaMemcpyDeviceToHost, STREAM));
+          CK(cudaStreamSynchronize(STREAM));
+        };
+        run(true, 0x55);
+        auto reference = result;
+        run(false, 0xaa);
+        const bool changed = mode >= 2 && ((n >= 593 && n <= 608) || (n >= 785 && n <= 800));
+        if ((reference != result) != changed) {
+          fprintf(stderr, "Unexpected dispatch at %d mode %d\n", n, mode);
+          return 2;
+        }
+        if (!changed) continue;
+        auto first = result;
+        run(false, 0x55);
+        if (result != first) { fprintf(stderr, "Unstable output at %d mode %d\n", n, mode); return 3; }
+        double norm = 0, err = 0;
+        for (size_t i = 0; i < count; ++i) {
+          double a = tokenValue(reference, i, mode & 1), b = tokenValue(result, i, mode & 1);
+          norm += a * a;
+          err += (a - b) * (a - b);
+        }
+        double relative = sqrt(err / norm);
+        printf("%d mode %d relative RMS %.6f\n", n, mode, relative);
+        if (!(relative < (mode & 1 ? 0.02 : 0.01))) return 4;
+        continue;
+      }
       // Distinct sentinels expose unwritten positions even if both layouts miss one.
       const char* control = five ? "AF3_DISABLE_TOK5" : paired ? "PROBE_SPLIT" : six ? "AF3_DISABLE_TOK6" : "AF3_DISABLE_TOK112";
       CK(cudaMemsetAsync(y, getenv(control) ? 0x55 : 0xaa, result.size(), STREAM));
