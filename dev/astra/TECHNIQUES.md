@@ -2706,3 +2706,54 @@ All 19 outputs matched d936db30 in all 28 cases.
 | 1400 | 33648.50 | 16677.90 | 19501.65 | 13228.55 | 17757.95 |
 | Geomean | 1.0000× | 1.8945× | 1.6382× | 2.1780× | 1.7307× |
 | Change vs d936db30 | | +0.16% | +0.08% | -0.05% | -0.04% |
+
+### Pack 16-bit keys and values in the row projection
+
+On a 114-SM H100 the four-row AF3 path can place Q at the start
+of the projection buffer and K/V directly in the order the attention
+kernel reads. This uses NEON X114's SW64 operand layout. A single
+128 × 32 × 4 byte TMA store distributes each K or V tile over four
+heads. The consumer loads a 32 KiB box per head with one 3D copy.
+The query prefix and padded suffix fit in the original allocation.
+The path requires 577–1400 tokens in groups of four. Set
+`AF3_DISABLE_KV16=1` to use the previous layout.
+
+`bash dev/probes/toutgin90.sh --row-half 580 600 644 800 1000 1200 1348 1400`
+unpacks live Q/K/V elements and compares them, the pair update and
+the bias exactly in both 16-bit modes. All 16 comparisons passed.
+In a separate experiment the column projection needed a different
+traversal to own full key tiles. At 1,000 tokens in default 16-bit
+the combined path cost 15.4 ms while the row change alone saved
+17.5 ms. The column layout stays unchanged.
+
+In a warm 1,400-token approximate run the median row projection
+fell from 2,125 to 2,088 µs over 592 blocks. The four attention
+slices together fell from 4,810 to 4,796 µs per block. At 743
+TFLOP/s these are 4.75× the 440 µs projection tensor floor and
+2.23× the 2,152 µs attention floor for four heads, 1,400 rows,
+1,408 padded queries and keys, and widths 32 and 40. The trace
+saved 18.48 ms in the producer and 1.01 ms in row attention.
+The independent uninstrumented comparison saved 64.75 ms overall.
+
+In alternating ABBA or BAAB runs after one warm-up per worker,
+nine of ten paired means improved. The geometric mean change
+over 600–1,400 tokens was +0.11% in 16-bit and +0.28% with
+`--approx`. Default 800 cost 4.55 ms. All 19 files matched at
+each length in both modes. The separate release sweep follows.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched 7cf0193c in all 28 cases.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 571.60 | 634.60 | 561.10 | 633.10 |
+| 400 | 2683.30 | 1457.20 | 1688.40 | 1429.50 | 1682.00 |
+| 600 | 5493.60 | 2913.85 | 3359.15 | 2536.10 | 3183.80 |
+| 800 | 9790.20 | 5056.40 | 5890.80 | 4273.65 | 5528.80 |
+| 1000 | 15623.00 | 7915.50 | 9171.95 | 6495.85 | 8447.40 |
+| 1200 | 23465.00 | 11855.10 | 13774.50 | 9620.60 | 12586.10 |
+| 1400 | 33648.50 | 16683.30 | 19424.25 | 13211.40 | 17711.90 |
+| Geomean | 1.0000× | 1.8938× | 1.6425× | 2.1798× | 1.7362× |
+| Change vs 7cf0193c | | -0.04% | +0.27% | +0.08% | +0.32% |

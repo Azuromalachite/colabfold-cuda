@@ -411,7 +411,7 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
 #endif
 
 // FP16 Q/K, two K/V stages.
-template <int LAST, bool ROW_HEADS, bool LINEAR, bool SPLIT = false>
+template <int LAST, bool ROW_HEADS, bool LINEAR, bool SPLIT = false, bool PACKED = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p) {
 #if LF_FL90
   constexpr int D = 32, NST = 2, QSLOTS = 1;
@@ -499,10 +499,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           tma3(st + BIAS_B,     &p.mb, full + s, t * BK, q0 + BQ,     h);
           tma3(st + 2 * BIAS_B, &p.mb, full + s, t * BK, q0 + 2 * BQ, h);
           if (!isTrip) tma3(st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h);
-          asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
-                       "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
-                       :: "r"(st + 4 * BIAS_B), "l"(&p.mk8), "r"(su(full + s)),
-                          "r"(h * D), "r"(t * BK), "r"(1), "r"(row0) : "memory");
+          if constexpr (PACKED)
+            tma3(st + 4 * BIAS_B, &p.mk8, full + s, 0, 0, (row0 / 4 * tiles + t) * 4 + h);
+          else
+            asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
+                         "[%0], [%1, {%3, %4, %5, %6}], [%2];\n"
+                         :: "r"(st + 4 * BIAS_B), "l"(&p.mk8), "r"(su(full + s)),
+                            "r"(h * D), "r"(t * BK), "r"(1), "r"(row0) : "memory");
         }
       }
     }
@@ -896,7 +899,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 template <int LAST, bool E8, bool ROW, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false>
 inline void launchScaledQuad(const Params& p, int sms) {
   constexpr int bytes = VT ? 188480 : E8 ? 206912 : 198704;
-  auto fn = E8 ? streamRows8_4x4K<LAST, ROW, LINEAR, SPLIT, VT, PACKED> : streamRows16_4x4K<LAST, ROW, LINEAR, SPLIT>;
+  auto fn = E8 ? streamRows8_4x4K<LAST, ROW, LINEAR, SPLIT, VT, PACKED> : streamRows16_4x4K<LAST, ROW, LINEAR, SPLIT, PACKED && !E8>;
   static LF_TLS bool ready = false;
   if (!ready) {
     CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
@@ -923,10 +926,10 @@ inline void scaledGrid(const Params& p, int sms, bool scaledV) {
     if (sms == 114 && p.heads == 4 && p.rows == p.n &&
         tiles % 4 == 0 && tiles >= 12 && tiles <= 20 && r > 0 && r <= 57) {
       if (scaledV) quadGrid<E8, ROW, true, true, VT, PACKED>(p, sms);
-      else quadGrid<E8, ROW, false, true>(p, sms);
+      else quadGrid<E8, ROW, false, true, false, PACKED && !E8>(p, sms);
       return;
     }
   }
   if (scaledV) quadGrid<E8, ROW, true, false, VT, PACKED>(p, sms);
-  else quadGrid<E8, ROW, false>(p, sms);
+  else quadGrid<E8, ROW, false, false, false, PACKED && !E8>(p, sms);
 }

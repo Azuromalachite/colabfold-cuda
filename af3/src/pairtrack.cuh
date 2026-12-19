@@ -2188,6 +2188,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.scaledV = grid->scaledV;
           fl90::GATE_OUT.transposedV = grid->transposedV;
+          fl90::GATE_OUT.packed16 = grid->packed16;
           fl90::GATE_OUT.k8 = grid->k8;
           fl90::GATE_OUT.q8 = grid->q8;
           fl90::GATE_OUT.Wq = grid->Wq;

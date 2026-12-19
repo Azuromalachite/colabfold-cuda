@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Run with bash dev/probes/toutgin90.sh [--column|--ring|--bridge|--input|--pack|--chain|--row-fold|--row-layout|--row-default] [length ...] on Hopper.
+# Run with bash dev/probes/toutgin90.sh [--column|--ring|--bridge|--input|--pack|--chain|--row-fold|--row-layout|--row-default|--row-half] [length ...] on Hopper.
 # TOUT_REF=HEAD bash dev/probes/toutgin90.sh --row-layout 200 400 600 800 1000 1200 1400
-# checks the 114-SM 8-bit approximate projection against a compatible revision.
+# --row-half checks compact FP16 Q and packed K/V in both modes on a 114-SM H100.
+# --row-layout checks the 114-SM 8-bit approximate projection against a compatible revision.
 # Use --row-default for the same check in default 8-bit mode.
 # PROBE_REPEAT=32768 bash dev/probes/toutgin90.sh [--bridge] 522
 # checks every fused output against the reference instead of timing it.
@@ -21,7 +22,18 @@ flags=()
 mode=
 bits=(8 16)
 opt=-O3
-if [[ ${1:-} == --row-layout || ${1:-} == --row-default ]]; then
+if [[ ${1:-} == --row-half ]]; then
+  mode=$1
+  shift
+  if (( $# == 0 )); then set -- 580 600 800 1000 1200 1400; fi
+  flags=(-DCHECK_HALF_KV -DTOUT_REF -DLF_AF3_RING)
+  opt=-O1
+  bits=(16)
+  # Compile a control with the standard strided projection.
+  sed -e 's/tout90/toutbase/g' -e 's/const bool halfKV = .*/const bool halfKV = false;/' \
+    af3/src/tout90.cuh >"$d/tout_ref.cuh"
+  grep -q 'const bool halfKV = false;' "$d/tout_ref.cuh"
+elif [[ ${1:-} == --row-layout || ${1:-} == --row-default ]]; then
   mode=$1
   shift
   if (( $# == 0 )); then set -- 200 400 600 800 1000 1200 1400; fi
@@ -108,7 +120,7 @@ CPP
   sed -n '/^inline bool packedKV(/,/^}/p' af3/src/flash90.cuh
   sed -n '/^struct GateOut {/,/^inline LF_TLS GateOut/p' af3/src/flash90.cuh
   echo '}'
-  if (( ${#flags[@]} == 0 )) || [[ ${flags[0]:-} == -DCHECK_ROW_FOLD || ${flags[0]:-} == -DCHECK_ROW_LAYOUT ]]; then
+  if (( ${#flags[@]} == 0 )) || [[ $mode == --row-half || ${flags[0]:-} == -DCHECK_ROW_FOLD || ${flags[0]:-} == -DCHECK_ROW_LAYOUT ]]; then
     sed '/^\/\/ W8: the up-projections/,$d' af3/src/trans90.cuh
     echo '}'
   fi
@@ -128,5 +140,10 @@ if [[ ${mode:-} == --pack ]]; then
 fi
 if (( $# == 0 )); then set -- 261 390 522 600; fi
 for n in "$@"; do
+  if [[ $mode == --row-half ]]; then
+    env -u PROBE_APPROX "$d/probe" "$n" 16
+    PROBE_APPROX=1 "$d/probe" "$n" 16
+    continue
+  fi
   for b in "${bits[@]}"; do "$d/probe" "$n" "$b"; done
 done

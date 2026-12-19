@@ -25,6 +25,30 @@ inline float vScale(int n, int sms, bool k8, bool q8) {
 #endif
   return 1.f;
 }
+// The FP16 four-row path retains 128 half channels for queries.
+// A 32 KiB K/V box per head follows, with one K,V pair per row.
+// The original 1024 bytes per position cover both and the padded keys.
+inline bool packHalf(int n, int sms) {
+#ifdef LF_AF3_RING
+  static const bool enabled = !getenv("AF3_DISABLE_KV16") &&
+      (!getenv("AF3_FL_RB") || atoi(getenv("AF3_FL_RB")));
+  return enabled && sms == 114 && fl90::scaledQuad && !fp8TriHopper() &&
+         n >= 577 && n <= 1400 && n % 4 == 0 &&
+         (n <= 1280 || !getenv("AF3_DISABLE_LONG_ROW_HEADS"));
+#else
+  return false;
+#endif
+}
+
+inline uint8_t* halfMaps(CUtensorMap& q, CUtensorMap& kv, half* out, uint64_t n) {
+  uint8_t* base = reinterpret_cast<uint8_t*>(out) + n * n * 256;
+  q = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, {128, n, n},
+                  {256, 256 * n}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  kv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, base, {128, 256, n * ((n + 63) / 64)},
+                   {128, 32768}, {128, 32, 4}, CU_TENSOR_MAP_SWIZZLE_NONE);
+  return base;
+}
+
 // A single raw copy per head and key tile. The producer emits
 // four SW32 K tiles, then four groups of interleaved SW64 V tiles.
 inline void packedMaps(CUtensorMap& k, CUtensorMap& v, uint8_t* buf, uint64_t groups) {
@@ -38,6 +62,30 @@ inline void packedMaps(CUtensorMap& k, CUtensorMap& v, uint8_t* buf, uint64_t gr
     lfExit(1);
 }
 #if LF_GIN90
+// NEON X114's SW64 operand layout. One 3D store scatters the four
+// heads across consecutive 32 KiB boxes. No standalone packing pass.
+TR90_DEVI void halfTile(uint32_t dst, const float (&acc)[64], float vs, int warp, int lane) {
+  using tr90::packH;
+  const int row = 16 * warp + (lane & 15);
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int nb = 2 * j + (lane >> 4);
+    const uint32_t addr = dst + (nb >> 2) * 4096 + row * 64 + ((nb ^ (row >> 1)) & 3) * 16;
+    const float* a = acc + 8 * j;
+    asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};"
+                 :: "r"(addr), "r"(packH(vs * a[0], vs * a[1])), "r"(packH(vs * a[2], vs * a[3])),
+                    "r"(packH(vs * a[4], vs * a[5])), "r"(packH(vs * a[6], vs * a[7])) : "memory");
+  }
+}
+
+TR90_DEVI void storeHalf(const CUtensorMap* map, uint32_t src, int i, int j, int tiles, int blk) {
+  const int group = (i / 4 * tiles + j / 64) * 4;
+  const int y = ((i % 4) * 2 + blk - 1) * 32;
+  asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];"
+               :: "l"(map), "r"(src), "r"(0), "r"(y), "r"(group) : "memory");
+  asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+}
+
 TR90_DEVI void packKeys(uint8_t* y, const float (&acc)[64], int row, int q) {
 #pragma unroll
   for (int j = 0; j < 16; ++j) {
@@ -91,6 +139,7 @@ struct FuseGin {
   float qs = 0.f;
   bool scaledV = false;
   uint8_t* transposedV = nullptr;
+  uint8_t* packed16 = nullptr;
 };
 
 // RW warpgroups a block (64 rows each: a tile is 64 RW rows) and NB resident weight blocks of 128 columns: four (q, k, v and the

@@ -47,6 +47,26 @@ const half* kMajor(const half* w, int, int) { return w; }
 #endif
 }  // namespace ptc
 #include "helpers.cuh"
+#ifdef CHECK_HALF_KV
+namespace fl90 { inline bool approx = false, scaledQuad = true; }
+__global__ void compareHalfKV(const half* orig, const half* packed, int n, unsigned* bad) {
+  const size_t count = size_t(n) * n * 128;
+  const auto* src = reinterpret_cast<const uint16_t*>(orig);
+  const auto* dst = reinterpret_cast<const uint16_t*>(packed);
+  const int tiles = (n + 63) / 64;
+  for (size_t t = blockIdx.x * blockDim.x + threadIdx.x; t < count; t += gridDim.x * blockDim.x) {
+    const int c = t % 128, j = (t / 128) % n, i = (t / 128) / n;
+    const size_t off = (t / 128) * 512 + c;
+    const int key = j % 64;
+    const int channel = (c % 32) ^ (((key >> 1) & 3) * 8);
+    const int group = (i / 4 * tiles + j / 64) * 4 + c / 32;
+    const auto* kv = dst + count + group * 16384 + (i % 4) * 4096 + key * 32 + channel;
+    if (src[off] != dst[t]) atomicOr(bad, 1u);
+    if (src[off + 128] != kv[0]) atomicOr(bad, 2u);
+    if (src[off + 256] != kv[2048]) atomicOr(bad, 4u);
+  }
+}
+#endif
 #if defined(CHECK_COLUMN) || defined(CHECK_BRIDGE) || defined(CHECK_INPUT)
 #ifdef CHECK_RING
 #include <string>
@@ -300,6 +320,11 @@ int main(int argc, char** argv) {
   if (*endptr || length < 64 || length > 1400 || (strcmp(argv[2], "8") && strcmp(argv[2], "16"))) return 2;
   fp8 = atoi(argv[2]) == 8;
   const int n = int(length);
+#ifdef CHECK_HALF_KV
+  if (fp8 || n < 577 || n % 4) return 2;
+  fl90::approx = getenv("PROBE_APPROX") != nullptr;
+  printf("approx=%d ", int(fl90::approx));
+#endif
   const size_t count = size_t(n) * n;
   using bf = __nv_bfloat16;
 #ifdef CHECK_INPUT
@@ -487,6 +512,10 @@ int main(int argc, char** argv) {
     auto launch = f ? tout90::runGated<> : toutbase::runGated<>;
     if (!launch(true, prod, g, b, g, b, wo, wg, pair, n, np, nullptr, nullptr, &gg) || !gg.done)
       exit(3);
+#ifdef CHECK_HALF_KV
+    const auto* suffix = reinterpret_cast<const uint8_t*>(a.out) + count * 256;
+    if (gg.packed16 != (f ? suffix : nullptr)) exit(3);
+#endif
 #if defined(CHECK_ROW_LAYOUT) && defined(LF_AF3_RING)
     const auto* suffix = reinterpret_cast<const uint8_t*>(a.out) + count * 128;
     if (gg.transposedV != (packed ? suffix : rowV)) {
@@ -539,7 +568,17 @@ int main(int argc, char** argv) {
   printf("n=%d bits=%s column diff pair=%zu ", n, argv[2], dp);
   if (dp) {
 #else
+#ifdef CHECK_HALF_KV
+  unsigned* bad = alloc<unsigned>(1);
+  compareHalfKV<<<2048, 256>>>(arm[0].out, arm[1].out, n, bad);
+  CK(cudaGetLastError());
+  unsigned h;
+  CK(cudaMemcpy(&h, bad, sizeof(h), cudaMemcpyDeviceToHost));
+  CK(cudaFree(bad));
+  size_t dq = h;  // Mismatch bits 0, 1 and 2 correspond to Q, K and V.
+#else
   auto dq = diff(arm[0].out, arm[1].out, qsize * 2);
+#endif
 #if defined(CHECK_ROW_LAYOUT) && defined(LF_AF3_RING)
   if (rowBytes) dq += diff(separate[0], separate[1], rowBytes);
   separate[1] = separate[0];

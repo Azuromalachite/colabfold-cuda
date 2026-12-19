@@ -827,7 +827,14 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         barSync(1 + wg);
       }
-      if constexpr (PACKED) if (blk == 1 || blk == 2) {
+      if constexpr (PACKED && !K8) if (blk != 0) {
+        gin90::halfTile(su(Ys), acc, blk == 2 ? p.vs : 1.f, wiw, lane);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        barSync(1 + wg);
+        if (issuer) gin90::storeHalf(&p.mo8, su(Ys), i, j0, p.bodyCols, blk);
+        return;
+      }
+      if constexpr (PACKED && K8) if (blk == 1 || blk == 2) {
         if (blk == 1) gin90::packKeys(Ys, acc, rl, q);
         else gin90::packTransposedV(Ys, acc, p.vs, wiw, g, q);
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -970,7 +977,8 @@ inline bool runGatedGin(FuseGin& gin, const __nv_bfloat16* prod, const float* gc
   static const bool allowVT = !getenv("AF3_DISABLE_PV8T");
   const float vs = gin90::vScale(L, sms, gin.k8, gin.q8);
   const bool vt = allowVT && gin.k8 && gin.q8 && vs == 0.0625f;
-  const bool useEdge = !vt && (L % 64) >= 1 && (L % 64) <= 16;
+  const bool halfKV = !gin.k8 && gin90::packHalf(L, sms);
+  const bool useEdge = !vt && !halfKV && (L % 64) >= 1 && (L % 64) <= 16;
   // The contraction may leave padding unwritten. Bound both maps
   // by live pairs while retaining the physical row and channel strides.
   ParamsTG p{};
@@ -1022,6 +1030,7 @@ inline bool runGatedGin(FuseGin& gin, const __nv_bfloat16* prod, const float* gc
   p.vs = vs;
   p.vt = vt;
   const bool packedKV = vt && fl90::packedKV(L);
+  gin.packed16 = halfKV ? gin90::halfMaps(p.mo, p.mo8, gin.out, L) : nullptr;
   gin.transposedV = nullptr;
   if (vt) {
     const uint64_t tiles = (L + 63) / 64;
@@ -1060,7 +1069,10 @@ inline bool runGatedGin(FuseGin& gin, const __nv_bfloat16* prod, const float* gc
   const bool look = sms == 114 && L >= 200 && L <= 1400;
   // The packed layout pads the final tile. Regular grids also use
   // a single-row box whenever the host omits the four-row edge.
-  if (look && L > 576 && gin.k8 && gin.q8 && !useEdge) {
+  if (halfKV) {
+    static LF_TLS bool ready = false;
+    launch(toutGin90K<false, false, false, false, false, true>, ready);
+  } else if (look && L > 576 && gin.k8 && gin.q8 && !useEdge) {
     auto full = [&](auto layout) {
       constexpr bool kv = decltype(layout)::value;
       static LF_TLS bool ready[2] = {};

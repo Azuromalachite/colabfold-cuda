@@ -43,6 +43,7 @@ inline bool packedKV(int n) {
 struct GateOut {
   bool scaledV = false;
   uint8_t* transposedV = nullptr;
+  uint8_t* packed16 = nullptr;
   bool want = false, in = false, att = false, out = false;
   float qs = 0.f; bool q8 = false;   // (the caller's score scale times log2 e, armed with `want`; q8: gin90 wrote the queries e4m3 at qs / 4)
   bool k8 = false;           // (gin90 wrote the keys e4m3 at x4, bytes at the head of their quarter; flash90 must take them so)
@@ -1636,6 +1637,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           if (at + r == rows) GATE_OUT.scaledV = false;
           p.pvBad = scaledQuad;
           p.items = ((qt1 + 3) / 4) * rg4 * heads;
+          if (GATE_OUT.packed16) {
+            // The 360-row slices start on four-row group boundaries.
+            const uint64_t nt = (n + 63) / 64;
+            p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, GATE_OUT.packed16 + at * nt * 32768,
+                                {128, 256, r * nt}, {128, 32768}, {128, 256, 1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+            p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * W,
+                                {W, (uint64_t)n, r}, {2 * W, 2 * W * n}, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_64B);
+            scaledGrid<false, true, false, true>(p, sms, linear);
+            continue;
+          }
           kvMap(p.mk8, BK, 4);
           p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
                               dims, strides, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_64B);
