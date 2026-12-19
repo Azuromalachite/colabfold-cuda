@@ -3478,3 +3478,80 @@ Mean chain pLDDT there increased 0.106 and the top-ranked sample
 remained sample 3. The other 513 OB0 hashes and all 380 AF3 hashes
 matched. AF3, AF2 and EF2 gates passed. The ATP fallback matched
 all 123 structure and confidence files over eight seeds.
+
+### Short FP8 projections in 108 blocks
+
+Adapt NEON X117 (982077f9) to the ASTRA projection kernels on
+114 SMs. For five samples with 897–1,008 padded rows, launch nine
+112-row tiles by twelve channel groups. Use six stages at K=768
+and nine at K=1536. At 1,825–2,016 rows the output projection
+uses eighteen row tiles by six channel groups. Keep its explicit
+FP32 additions after each 128-channel panel. All three grids
+leave six SMs idle. Set `AF3_DISABLE_FP8_112=1` for the previous
+dispatch. The 16-bit paths are unchanged.
+
+```bash
+bash dev/probes/dgemm90_fp8.sh 200 201 365 400 403 404 522
+PROJ_STRESS=1 bash dev/probes/dgemm90_fp8.sh 200 400 403
+```
+
+With 24 rotating address pairs, 1,008-row OUT and DOWN went
+from 4.48 and 5.46 µs to 4.01 and 5.22 µs. At 2,000 rows,
+OUT went from 6.21 to 5.92 µs. Two live fragments caused
+C7511 and took 6.5 µs. Keep cuBLASLt for DOWN at 2,000 rows.
+Six stages with explicit panel additions took 8.70–8.93 µs
+against 8.57–8.80 µs for cuBLASLt in three repeats.
+
+Production CUPTI traces of approximate 8-bit OpenBind-0 showed
+4,800 calls of each selected kernel per fold. At 200 tokens,
+OUT and DOWN together fell from 53.94 to 50.80 ms. At 400,
+OUT fell from 35.80 to 34.33 ms.
+
+Paired folds against 947e41a9 used one warmup per resident
+worker, then four timed calls per arm in ABBA and BAAB order.
+All paired outputs matched.
+
+| Tokens | Mode | Before ms | After ms | Diffusion ms saved | Wall ms saved |
+|---:|---|---:|---:|---:|---:|
+| 200 | 8-bit | 424.22 | 420.26 | 3.30 | 3.96 |
+| 400 | 8-bit | 928.50 | 925.77 | 0.77 | 2.74 |
+| 200 | Approx 8-bit | 410.51 | 407.19 | 4.43 | 3.32 |
+| 400 | Approx 8-bit | 868.28 | 866.46 | 0.50 | 1.81 |
+
+With the same binary toggling only the dispatch, 200 tokens
+saved 2.57 ms default and 2.07 ms approximate over four pairs.
+At 400, two batches of 16 pairs reversed the worker startup
+and request order. Default saved 1.28 and 1.25 ms wall.
+Approximate saved −1.00 and −0.30 ms wall, with standard errors
+of 0.47 and 2.96 ms. Its diffusion savings averaged 0.78 ms
+across both batches. Treat the approximate wall result at 400
+as inconclusive. Keep the shared dispatch for the measured
+projection savings and the repeatable default improvement.
+
+Independent wall times below average resident requests two and
+three on H100 PCIe at 350 W against 28175e1d. OpenBind-0 used
+seed 1, three recycles, 200 steps, five samples and 1,024 MSA rows.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 430.63 | 485.56 | 419.12 | 479.91 |
+| 400 | 1643.77 | 949.82 | 1100.47 | 875.13 | 1072.55 |
+| 600 | 3106.51 | 1711.18 | 1958.73 | 1493.95 | 1849.49 |
+| 800 | 5164.52 | 2767.61 | 3186.53 | 2359.77 | 2989.65 |
+| 1000 | 7938.60 | 4103.46 | 4735.53 | 3412.81 | 4373.26 |
+| 1200 | 11492.65 | 5883.46 | 6780.60 | 4832.53 | 6223.50 |
+| 1400 | 16152.59 | 8028.88 | 9373.77 | 6452.25 | 8585.82 |
+| Geomean | 1.0000× | 1.8371× | 1.5964× | 2.1204× | 1.6931× |
+
+Across all seven lengths and four modes, all 532 OpenBind-0
+hashes matched 947e41a9 and all 532 AF3 hashes matched 9088b383.
+AF3, AF2 and EF2 gates passed. The ATP fallback matched all 123
+structure and confidence files over eight seeds. The dispatch
+changed only at 200 and 400 in the FP8 sweep. Variation at other
+lengths also contributes to the measured geometric means.
+
+Using in-process fold totals for both main and this build, the
+geometric means were 1.8273× and 1.5851× by default, 2.1136×
+and 1.6831× with approximate math, in 8-bit and 16-bit order.
+NEON and WARP use this timer. At 1,400 tokens approximate 8-bit
+took 6,368.95 ms in process and 6,452.25 ms wall here.

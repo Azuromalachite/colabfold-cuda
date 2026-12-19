@@ -2023,6 +2023,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   // padded height is 16 modulo 32. Keep that plan at those heights.
   const bool longDirect = persistentQkv && qkvRows == 34 && I == 1536 &&
                           std::is_same_v<T, half> && (grows % 32 == 0 || fp8TriHopper());
+  // NEON X117. Nine 112-row tiles by twelve channel groups, or
+  // eighteen by six, leave only six idle SMs on H100 PCIe.
+  const bool tile112 = NS == 5 && ((grows > 896 && grows <= 1008) ||
+                                  (grows > 1824 && grows <= 2016)) &&
+                       tri90::smCount() == 114 && !getenv("AF3_DISABLE_FP8_112");
   const bool direct8 = persistentQkv && directRows && I == 1536 && fp8TriHopper();
   // A server can alternate between ordinary and direct-store grids.
   // Cache each weight by its layout as well as its source address.
@@ -2346,11 +2351,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           dgemm90::launchDirect<768>(o8, w8.first, att, (int)grows, outAlpha);
         } else if (dgemm90::useFp8Out((int)grows, Wd, C)) {
           if (chain) dgemm90::launchWave8<768>(o8, w8.first, att, (int)grows, outAlpha);
+          else if (tile112) dgemm90::launchFp8Ct<112, 6>(o8, w8.first, att, (int)grows, 768, 768, outAlpha);
           else dgemm90::runFp8Out(o8, w8.first, att, (int)grows, outAlpha);
         } else if (NS == 5 && C == 768 && Wd == 768 && grows > 1536 && grows <= 19 * 152 &&
                  fp8TriHopper() && (dgemm90::stageMask() & 1) && tri90::smCount() == 114) {
           // Six channel tiles by at most 19 row tiles fit one wave.
           if (grows <= 19 * 96) outproj90::launch<2, 96, false>(o8, w8.first, att, (int)grows, outAlpha);
+          else if (tile112) outproj90::launch<2, 112, false>(o8, w8.first, att, (int)grows, outAlpha);
           else if (grows <= 19 * 128) outproj90::launch<2, 128, false>(o8, w8.first, att, (int)grows, outAlpha);
           else outproj90::launch<2, 152, true>(o8, w8.first, att, (int)grows, outAlpha);
         } else
@@ -2504,6 +2511,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             dgemm90::launchDirect<1536>(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
           } else if (dgemm90::useFp8Down((int)grows, I, C)) {
             if (chain) dgemm90::launchWave8<1536>(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
+            else if (tile112) dgemm90::launchFp8Ct<112, 9>(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, 768, 1536, downAlpha);
             else dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
           } else
             fp8GemmTN(C, (int)grows, I, downAlpha, w8.first, I, 0, gated, I, 0, proj, C, 0, 1, CUDA_R_16F);

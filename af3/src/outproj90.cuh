@@ -109,7 +109,7 @@ inline void launch(const uint8_t* x8, const uint8_t* w8, half* out, int M, float
   constexpr int K = 768, N = 768, ST = 6, BW = 64 * NW, BK = 128;
   constexpr int smem = ST * (BW + BM) * BK + 256;
   static_assert(smem <= 232448 && N % BW == 0);
-  static_assert(BM == 96 || BM == 128 || BM == 152);
+  static_assert(BM == 112 || BM == 96 || BM == 128 || BM == 152);
   static bool attrSet = false;
   if (!attrSet) {
     CK(cudaFuncSetAttribute(projK<NW, BM, PIPE>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));

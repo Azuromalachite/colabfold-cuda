@@ -37,15 +37,34 @@ struct Arm {
   cudaGraphExec_t exec{};
   std::vector<float> times;
 };
+template<int K>
 static void ref(const uint8_t* x, const uint8_t* w, half* y, int m, float alpha) {
-  fp8GemmTN(768, m, 768, alpha, w, 768, 0, x, 768, 0, y, 768, 0, 1, CUDA_R_16F);
+  fp8GemmTN(768, m, K, alpha, w, K, 0, x, K, 0, y, 768, 0, 1, CUDA_R_16F);
 }
+// The short kernels accumulate across panels. Compare against production
+// with that same order, including for the 1536-channel down projection.
+template<int K>
+static void shortRef(const uint8_t* x, const uint8_t* w, half* y, int m, float alpha) {
+  if constexpr (K == 768) dgemm90::runFp8Out(x, w, y, m, alpha);
+  else dgemm90::runFp8Down(x, w, y, m, alpha);
+}
+template<int K>
+static void short112(const uint8_t* x, const uint8_t* w, half* y, int m, float alpha) {
+  dgemm90::launchFp8Ct<112, K == 768 ? 6 : 9>(x, w, y, m, 768, K, alpha);
+}
+template<int K>
 static void run(int M) {
-  constexpr int R = 24, N = 768, K = 768;
-  std::vector<Arm> arms = {{"lt", ref}, {"2x96", outproj90::launch<2, 96, false>},
-                           {"2x128", outproj90::launch<2, 128, false>},
-                           {"3x96", outproj90::launch<3, 96, false>},
-                           {"2x152p", outproj90::launch<2, 152, true>}};
+  constexpr int R = 24, N = 768;
+  std::vector<Arm> arms;
+  if (M <= 1008) {
+    arms = {{"stock", shortRef<K>}, {"112", short112<K>}};
+  } else {
+    arms = {{"lt", ref<K>}, {"2x96", outproj90::launch<2, 96, false>},
+            {"2x112", outproj90::launch<2, 112, false>},
+            {"2x128", outproj90::launch<2, 128, false>},
+            {"3x96", outproj90::launch<3, 96, false>},
+            {"2x152p", outproj90::launch<2, 152, true>}};
+  }
   size_t X = size_t(M) * K, W = size_t(N) * K, Y = size_t(M) * N;
   uint8_t *x, *w;
   half* y;
@@ -73,7 +92,7 @@ static void run(int M) {
       a.run(x + i * X, w + i * W, y, M, alpha);
       CK(cudaStreamSynchronize(STREAM));
       CK(cudaMemcpy(got.data(), y, Y * 2, cudaMemcpyDeviceToHost));
-      if (a.run == ref) base = got;
+      if (&a == &arms.front()) base = got;
       if (memcmp(base.data(), got.data(), Y * 2)) {
         size_t bad = 0;
         float mx = 0;
@@ -121,6 +140,8 @@ int main(int argc, char** argv) {
   int n = argc == 2 ? atoi(argv[1]) : 0;
   if (n < 200 || n > 1400) return 2;
   CK(cudaStreamCreate(&STREAM));
-  run((n * 5 + 15) / 16 * 16);
+  int rows = (n * 5 + 15) / 16 * 16;
+  run<768>(rows);
+  if (rows <= 1008) run<1536>(rows);
   CK(cudaStreamDestroy(STREAM));
 }
