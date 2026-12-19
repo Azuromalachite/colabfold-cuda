@@ -1453,7 +1453,13 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           else if (pitch != np8 || (tin90::af3 && tri90::smCount() == 114 && (np8 == 400 || np8 == 608))) {
             const auto* x = outgoing ? a16 : b16;
             const auto* y = outgoing ? b16 : a16;
-            if (!bf16ContractLt(np8, pitch, abStride, np8, cs8, C, alpha, x, y, pb16))
+            // NEON X118 tile 29 won on the padded 800-wide default
+            // contraction. Keep the existing plan for approximate jobs.
+            bool prefer29 = false;
+#ifdef LF_AF3_RING
+            prefer29 = np8 == 800 && pitch == 832 && !fl90::approx;
+#endif
+            if (!bf16ContractLt(np8, pitch, abStride, np8, cs8, C, alpha, x, y, pb16, prefer29))
               bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np8, np8, np8, alpha, y, pitch, abStride, x, pitch, abStride, pb16, np8, cs8, C);
           }
           else if (outgoing) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);

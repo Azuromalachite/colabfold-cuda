@@ -3764,9 +3764,101 @@ Relative to c7d4b60d, wall geomeans changed by −0.07%, +0.23%,
 +0.41% and +0.44% in table order. The largest default 8-bit
 regression was at 400 tokens (950.46 to 963.60 ms). All four
 1,400-token wall times decreased, by less than 1 ms in default
-16-bit. Using logged fold totals the geomeans were 1.8258×,
-1.5897×, 2.1153× and 1.6864×.
+16-bit. Using logged fold totals the geomeans were 1.8257×,
+1.5897×, 2.1152× and 1.6864×.
 
 All 532 OpenBind-0 hashes matched c7d4b60d and all 532 AF3 hashes
+matched the 9088b383 references. The eight-seed ATP fallback
+matched all 123 files. AF3, AF2 and EF2 gates passed.
+
+### Test BF16 triangle tiles in the same binary
+
+Use the isolated triangle_lt sweep first. Then compare a candidate
+against the tile actually selected by a resident worker. On Linux
+with CUDA 12.8 the following probe compiles a small C++ shared
+library without recompiling the model. The two workers share one
+binary and one prepared input. Only those workers load the library.
+Run one shape per invocation. Prepare the OpenBind-0 inputs using
+`dev/astra/prepare_sweep.py --family openbind0`.
+
+```bash
+flock /tmp/cf-lock python3 dev/probes/triangle_pick.py \
+  --binary ./cf-af3 --bundle "$HOME/.cache/localfold/af3am-openbind0" \
+  --input "$inputs/800" --tile 421
+```
+
+This example restores the previous tile in arm B. For an older
+binary with tile 421, request `--tile 29` instead. For AF3 set
+`--family af3` and supply the matching bundle and input. Both
+arms run in 16-bit mode. Add `--approx` to apply the flag to both.
+
+The helper intercepts the BF16 triangle call with the same input
+descriptor for both operands and 128 square planes. It queries the
+same first 16 zero-workspace plans before graph capture. The worker
+keeps those descriptors alive. The probe requires the requested
+unsplit tile, identical dimensions, distinct selected tiles and
+matching files for all ten requests. A plain strided batch outside
+the Lt path cannot be tested this way. Cache warm-up uses one
+request per worker. The timed order is ABBA BAAB, reversed with
+`--reverse`. Positive saved time favors arm B.
+
+On the PCIe H100, matrix width 800 uses input pitch 832 and
+compact 800-wide output. NEON X118 suggested tile 29. Against
+tile 421, three alternating tests on 3e828fc7 saved 6.88, 10.39
+and 6.20 ms of default OpenBind-0 wall time. The 16-bit approximate
+comparisons saved 0.02 and 3.47 ms. Default AF3 saved 14.23 ms.
+At width 400, tile 330 lost 1.57 ms. At 1,008, tile 23 saved
+10.65 ms then lost 17.33 ms. At 1,200 tile 201 lost 0.20 ms.
+Only the default 800-wide preference changed. The previous unsplit plan
+remains eligible when the library omits tile 29.
+
+Both approximate AF3 comparisons were slower with tile 29, by
+1.74 and 14.21 ms. Keep 421 for approximate jobs and include
+the preference in the plan cache key. The server can then process
+both modes in either order. The command above assumes a default
+16-bit job. With `--approx`, request 29 to compare against 421.
+
+CUDA events on the 800-wide BF16 contraction measured 344.22 µs
+for tile 421 and 317.67 µs for tile 29 (median of five groups
+of six calls). At 743 TFLOP/s, 2 × 128 × 800³ operations have
+a 176.41 µs compute floor. The two plans took 1.95× and 1.80×
+that time, respectively.
+
+With separate production binaries and no probe loaded, the same
+800-token default 16-bit OpenBind-0 comparison against 3e828fc7
+went from 3,128.96 to 3,116.22 ms (0.41% lower wall time).
+The trunk accounted for 10.32 ms of the 12.74 ms difference.
+Two workers starting in opposite modes selected 29 for default
+and 421 for approximate jobs. All 19 files matched their respective
+references on each of ten mixed-mode requests.
+
+OpenBind-0 wall time in ms on repeated 5CAJ crops, 1,024 MSA rows,
+four passes, 200 steps, five samples and seed 1. Average calls two
+and three per worker. Compare every mode against default main
+28175e1d. The paired test above isolates the changed shape more
+closely than these separate sweeps.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 431.50 | 484.42 | 418.18 | 480.30 |
+| 400 | 1643.77 | 947.79 | 1097.10 | 874.39 | 1069.19 |
+| 600 | 3106.51 | 1711.29 | 1955.86 | 1498.92 | 1850.96 |
+| 800 | 5164.52 | 2762.60 | 3194.56 | 2363.93 | 2992.20 |
+| 1000 | 7938.60 | 4095.28 | 4709.58 | 3397.95 | 4341.44 |
+| 1200 | 11492.65 | 5872.18 | 6779.21 | 4835.61 | 6231.36 |
+| 1400 | 16152.59 | 8028.22 | 9375.59 | 6423.35 | 8572.47 |
+| Geomean | 1.0000× | 1.8387× | 1.5986× | 2.1223× | 1.6951× |
+
+Against 3e828fc7 the wall geomeans changed by +0.21%, −0.15%,
++0.02% and −0.14% in table order. Logged fold totals gave 1.8290×,
+1.5865×, 2.1159× and 1.6838× versus main. The 8-bit and approximate
+paths retained their plans. In the separate sweeps, 800-token
+default 16-bit wall time increased from 3,179.69 to 3,194.56 ms.
+Reversing the paired production order to BAAB ABBA saved 2.77 ms
+(3,179.19 to 3,176.42 ms). Both paired comparisons favored tile
+29 by an average of 7.76 ms. The full sweep shows no measurable
+overall improvement attributable to this change.
+
+All 532 OpenBind-0 hashes matched 3e828fc7 and all 532 AF3 hashes
 matched the 9088b383 references. The eight-seed ATP fallback
 matched all 123 files. AF3, AF2 and EF2 gates passed.

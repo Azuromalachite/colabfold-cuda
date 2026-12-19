@@ -148,7 +148,8 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
 // Only use unsplit zero-workspace plans offered by the current library.
 // The caller falls back to the ordinary strided batch on a miss.
 inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
-                           const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p) {
+                           const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p, bool prefer29) {
+  // Keep the previous tile as fallback if the preferred plan is unavailable.
   const int wantTile = np == 800 ? 421 : np == 1200 ? 227 :
                        np == 400 && ldA == 400 ? 333 :
                        np == 608 && ldA == 608 ? 30 :
@@ -157,9 +158,10 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
   if (!wantTile) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l, o; cublasLtMatmulAlgo_t algo; bool ok; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
-  static LF_TLS std::map<std::tuple<int, int, int, size_t, size_t, int>, Plan> plans;
+  static LF_TLS std::map<std::tuple<int, int, int, size_t, size_t, int, bool>, Plan> plans;
   if (!lt) CB(cublasLtCreate(&lt));
-  auto it = plans.find({np, ldA, ldC, csA, csC, C});
+  const auto key = std::make_tuple(np, ldA, ldC, csA, csC, C, prefer29);
+  auto it = plans.find(key);
   if (it == plans.end()) {
     Plan pl{};
     CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
@@ -181,15 +183,19 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
     const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.o, pl.o, pref, 16, res, &got);
     CB(cublasLtMatmulPreferenceDestroy(pref));
     if (hs == CUBLAS_STATUS_NOT_SUPPORTED) got = 0; else CB(hs);
-    for (int i = 0; i < got && !pl.ok; ++i) {
+    for (int i = 0; i < got; ++i) {
       if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
       uint32_t tile = 0, splitk = 1; size_t sz = 0;
       if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS &&
-          tile == (uint32_t)wantTile &&
+          ((prefer29 && tile == 29) || (!pl.ok && tile == (uint32_t)wantTile)) &&
           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
-          splitk <= 1) { pl.algo = res[i].algo; pl.ok = true; }
+          splitk <= 1) {
+        pl.algo = res[i].algo;
+        pl.ok = true;
+        if (!prefer29 || tile == 29) break;
+      }
     }
-    it = plans.emplace(std::make_tuple(np, ldA, ldC, csA, csC, C), pl).first;
+    it = plans.emplace(key, pl).first;
   }
   if (!it->second.ok) return false;
   const Plan& pl = it->second;
