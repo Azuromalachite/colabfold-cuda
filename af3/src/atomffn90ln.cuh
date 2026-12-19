@@ -609,7 +609,7 @@ inline bool groupAtomTiles(int A, int q1, int mode) {
 inline bool savesAtomWave(int A, int q1) {
   const int blocks64 = 5 * ((q1 + 63) / 64);
   const int waves80 = (A / 80 + 113) / 114;
-  return (waves80 == 3 || waves80 == 4) && blocks64 > waves80 * 114;
+  return waves80 >= 3 && waves80 <= 7 && blocks64 > waves80 * 114;
 }
 
 inline bool useQkvLn(int C, int Wd, size_t A) {

@@ -96,7 +96,14 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   using L = TLay<NA, HAS_TR2>;
   constexpr int NST = L::NST, XS = L::XS, RW = NA / 8;   // RW: atom rows a consumer warp in the prologue / epilogue
   extern __shared__ __align__(1024) uint8_t smem[];
+  // The folded 256-channel FFN has four chunks. Chunk 3 reuses
+  // chunk 0's up weights while its down product can still be in flight.
+  // Place the last down tile in the retired attention output instead.
+  static_assert(!FOLD || (NST == 3 && NA * L::ATT_STR >= STG_B - WUP_B));
   uint8_t* sStg = smem;
+  auto downTile = [&](int h, uint32_t st) {
+    return FOLD && h == 3 ? su(smem + L::O_ATT) : st + (uint32_t)WUP_B;
+  };
   uint8_t* sX = smem + L::O_X;
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::O_BARS);
   uint64_t* empty = full + NST;
@@ -124,7 +131,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         barExpect(full + s, STG_B);
         tma3(st, &p.tm_up, full + s, 0, 0, hi);
         tma3(st + 16384u, &p.tm_up, full + s, 64, 0, hi);
-        tma3(st + WUP_B, &p.tm_dn, full + s, 0, 0, h);
+        tma3(downTile(h, st), &p.tm_dn, full + s, 0, 0, h);
       }
     }
     return;
@@ -173,6 +180,10 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
 #pragma unroll
     for (int r = 0; r < RW; ++r) {
       const int srow = cwarp * RW + r, row = atomGlobalRow<NA, BUNDLE>(srow, a0, p.q1);
+      // Each lane owns these residuals through the final store. Start
+      // their global reads alongside Y, before the attention product.
+      if constexpr (FOLD)
+        residual[r] = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
       const uint2 y = (BUNDLE || row < p.A) ? __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane) : make_uint2(0u, 0u);
       *reinterpret_cast<uint2*>(sX + xoff(srow)) = y;
     }
@@ -211,7 +222,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       if (BUNDLE || row < p.A) {
         const int ci = r / (NA / 16) + 2 * ((r % (NA / 16)) == 5);
         const int pr = BUNDLE ? bundlePosition<NA>(srow) : atomLocalRow<FIVE>(row, p.q1);
-        float4 v = reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
+        float4 v = FOLD ? residual[r] : reinterpret_cast<const float4*>(p.act + (size_t)row * 128)[lane];
         const float4 gv = BUNDLE ? cond[ci].gv : __ldg(reinterpret_cast<const float4*>(p.gate + (size_t)pr * 128) + lane);
         const float4 sc = BUNDLE ? cond[ci].sc : __ldg(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
         const float4 sh = BUNDLE ? cond[ci].sh : __ldg(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
@@ -297,7 +308,11 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
     asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");   // (this chunk's up, and the previous chunk's down)
     fenceF(gv); fenceF(vv); fenceF(o0); fenceF(o1);
-    if (prevS >= 0 && lane == 0) barArrive(empty + prevS);
+    if constexpr (FOLD) {
+      // Only slot 1 wraps again. Both consumer groups finished reading
+      // attention scratch before the proxy fence and barrier above.
+      if (h == 0 && lane == 0) barArrive(empty + 1);
+    } else if (prevS >= 0 && lane == 0) barArrive(empty + prevS);
 #pragma unroll
     for (int i = 0; i < NA / 2; ++i) { const float g = gv[i]; gv[i] = g * sigm(g) * vv[i]; }
 #pragma unroll
@@ -308,7 +323,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     asm volatile("bar.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
-    const uint32_t wd = st + (uint32_t)WUP_B;
+    const uint32_t wd = downTile(h, st);
     asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
@@ -316,7 +331,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       mmaSST<1>(o1, desc128(wd + 8192u + (uint32_t)(kk * 32)), desc128(sH_u + (uint32_t)(kk * 32)));
     }
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
-    prevS = s;
+    if constexpr (!FOLD) prevS = s;
   }
   asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
   fenceF(o0); fenceF(o1);

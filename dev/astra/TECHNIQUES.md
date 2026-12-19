@@ -2988,3 +2988,93 @@ where this path is inactive. Rerunning both binaries at 400 gave
 924.30 and 919.46 ms in approximate 8-bit, and 1,084.37 and
 1,084.00 ms in approximate 16-bit. These additional measurements
 are excluded from the table and title.
+
+### Overlap atom residual loads and reuse the attention buffer
+
+On the 80-row atom path, each warp handles two positions across
+five samples. Each lane loads ten FP32 residual vectors alongside
+the incoming attention values. The vectors remain in registers
+through the output projection, normalization and feed-forward
+network. There is no change to the reduction order or rounding.
+
+The folded 256-channel network has four 64-channel chunks and a
+three-slot weight ring. The attention projection starts in slot 0.
+Chunks 0, 1, 2 and 3 then use slots 1, 2, 0 and 1. Previously,
+chunk 3 waited until the down product for chunk 0 was complete.
+Now the four warps release slot 1 after the **up** product for
+chunk 0. Its down weights stay at the end of slot 1. The producer
+writes only the new up weights there and puts the final 16 KiB
+down tile into the retired 21,760-byte attention buffer. The proxy
+fence and 256-thread barrier after normalization precede the
+release, so every consumer has finished reading that buffer.
+Staging all four up tiles separately cost register spills and was
+slower in the isolated test.
+
+At 114 SMs, use bundled tiles through seven waves when doing so
+saves at least one wave over five separate 64-row grids. Keep the
+existing sample-count, alignment and upper size checks. The
+following tests compare against the original 64-row path and
+check the final encoder and decoder updates separately.
+
+```bash
+export ATOM_CHAIN=1 ATOM_ROTATE=1 ATOM_LOCK=/tmp/cf-lock
+ATOM_CARRY80=1 bash dev/probes/atom_tiles.sh 21760 21920 24000 27360 27520 29120 29280 32000 36480 36640 40000 45600 45760 48000 54720 54880 56000 57600
+ATOM_FINISH=1 bash dev/probes/atom_tiles.sh 8000 16000 24000 32000 40000 48000 56000
+```
+
+All 100 path comparisons were byte-exact. With six rotating
+input sets at 40,000, 48,000 and 56,000 rows, the unmasked FFN
+and following QKV projection took 149.0, 182.3 and 211.7 µs.
+The 64-row control took 158.3, 191.1 and 218.6 µs.
+
+CUPTI measured 1,200 folded FFN calls per approximate 8-bit
+OpenBind-0 fold. At 800 tokens, median kernel time fell from
+81.47 to 74.07 µs and the sum from 98.35 to 89.67 ms. At 1,400,
+the median fell from 153.31 to 140.58 µs and the sum from
+184.06 to 169.02 ms. Both production builds report 168 registers
+and zero stack or local bytes for the transposed kernel.
+
+At 32,000 and 56,000 atom rows, the attention output, two up
+projections and down projection issue 2 × 128 × (128 + 3 × 256)
+FLOPs per row. The 743 TFLOP/s floor is 9.88 and 17.29 µs.
+Each block loads 224 KiB of weights. Four and seven waves at
+78 GB/s per SM give 11.76 and 20.58 µs, or 6.30× and 6.83×
+below measured time. For cold inputs, FP32 activation reads and
+writes, half attention inputs and four FP32 conditioning vectors
+shared by five samples total 1,689.6 bytes per row. At 1,949 GB/s
+that would take 27.74 and 48.55 µs. Caching can reduce those
+transfers.
+
+In paired full folds against dec77e0d, diffusion saved 5.50,
+5.25, 10.75, 13.85 and 11.00 ms at 600 through 1,400 tokens.
+The corresponding modes were approximate 8-bit, default 8-bit,
+default 8-bit, default 16-bit and approximate 8-bit. At 400
+tokens approximate 16-bit saved 4.55 ms. At 200 approximate
+8-bit cost 0.05 ms more. Each pair used two resident workers,
+one warmup per worker and two timed calls per arm in reversed
+order.
+
+The independent OpenBind-0 sweep below reports wall milliseconds
+on the 350 W H100 PCIe versus 28175e1d. It uses seed 1, three
+recycles, 200 steps, five samples and 1,024 MSA rows per pass.
+Each entry averages resident requests two and three.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 436.65 | 485.41 | 423.54 | 483.16 |
+| 400 | 1643.77 | 955.28 | 1100.00 | 910.54 | 1077.53 |
+| 600 | 3106.51 | 1724.45 | 1967.81 | 1547.48 | 1865.61 |
+| 800 | 5164.52 | 2807.57 | 3196.94 | 2439.20 | 3018.18 |
+| 1000 | 7938.60 | 4119.44 | 4718.06 | 3509.44 | 4377.83 |
+| 1200 | 11492.65 | 5901.54 | 6787.51 | 4946.24 | 6254.97 |
+| 1400 | 16152.59 | 8041.13 | 9387.11 | 6545.39 | 8621.70 |
+| Geomean | 1.0000× | 1.8240× | 1.5950× | 2.0654× | 1.6835× |
+
+All 532 OpenBind-0 files matched dec77e0d. At 800 the 8-bit
+wall times rose by 26.66 ms in default and 9.83 ms in approximate
+mode in this sweep despite the kernel savings. At 400 the
+previous sweep had slow calls, so its improvement here includes
+timing variation. The AF3 recheck matched all 380 files at 600
+through 1,400 tokens in four modes. The 692-token ATP audit
+matched all 123 files across eight seeds. AF3, AF2 and EF2 gates
+passed.
