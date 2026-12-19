@@ -2877,3 +2877,63 @@ Each value averages resident requests two and three.
 | 1200 | 11492.65 | 5935.51 | 6847.33 | 4988.15 | 6309.34 |
 | 1400 | 16152.59 | 8112.63 | 9449.18 | 6640.17 | 8682.48 |
 | Geomean | 1.0000× | 1.8176× | 1.5851× | 2.0505× | 1.6732× |
+
+### Fetch K and V together for two query tiles
+
+In the two-query, three-stage schedule the key and value blocks
+occupy adjacent 8 KiB slots. A four-dimensional TMA box covers
+48 channels, 64 keys, two projections and one sample. The projection
+axis advances by one model width. The barrier still counts only
+12 KiB of payload. The extra space holds the padding for the
+128-byte swizzle. The 32 KiB stage includes two 8 KiB bias tiles.
+Three stages plus 12 KiB reused for queries, gates and outputs
+fit two blocks per SM, including the barriers.
+
+The last QK instruction starts at channel 32 in the same swizzled
+tile. A single 48-column WGMMA replaces the two PV instructions
+per 16 keys and retains FP32 accumulation. The kernel waits for
+the same full stage before QK. The 3-projection input layout and
+the persistent grid keep their previous transfers.
+
+Run `bash dev/probes/tok112.sh --paired` to compare against split
+32+16 transfers. All four modes matched at 261 tokens, eight
+lengths covering the four final tile widths between 449 and 512,
+and all five standard lengths from 600 through 1,400 tokens.
+A separate version with two 3D transfers also matched. In a
+reverse-order repeat the single 4D box and two 3D boxes were
+close. The 4D box improved isolated kernel throughput over the
+previous layout by 8.7% in 8-bit and 5.6% in 16-bit. Approximate
+mode improved by 5.1% and 6.4%, respectively.
+
+At 600 tokens the isolated default 8-bit median fell from 35.20
+to 30.80 µs. At 1,400 it fell from 169.03 to 159.01 µs.
+At 743 TFLOP/s the tensor floors for QK and PV are 8.04 and
+40.98 µs respectively. These count 80 sample-head pairs, 48
+channels, queries rounded up to 64 and keys rounded up to 16.
+The new times were 3.83× and 3.88× those floors.
+
+Eight paired full-fold comparisons against 471b023d used one
+warm-up per worker followed by ABBA or BAAB. Diffusion improved
+in all eight. Wall time improved in seven. At 1,200 tokens in
+approximate 16-bit, diffusion saved 30.30 ms and wall time rose
+by 1.36 ms. At 1,400 tokens, approximate 8-bit and default 16-bit
+saved 58.59 and 31.53 ms of wall time respectively.
+
+OpenBind-0 wall milliseconds vs 28175e1d on the 350 W H100 PCIe,
+seed 1, three recycles, 200 steps, five samples, 1,024 MSA rows.
+Each value averages resident requests two and three.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 439.82 | 486.39 | 428.34 | 483.28 |
+| 400 | 1643.77 | 957.91 | 1102.92 | 910.56 | 1082.49 |
+| 600 | 3106.51 | 1729.10 | 1969.28 | 1557.93 | 1872.74 |
+| 800 | 5164.52 | 2783.87 | 3200.35 | 2448.29 | 3021.01 |
+| 1000 | 7938.60 | 4132.85 | 4735.30 | 3525.88 | 4392.77 |
+| 1200 | 11492.65 | 5911.92 | 6798.95 | 5004.01 | 6274.90 |
+| 1400 | 16152.59 | 8071.12 | 9392.56 | 6613.23 | 8630.13 |
+| Geomean | 1.0000× | 1.8207× | 1.5922× | 2.0512× | 1.6793× |
+
+All 532 OpenBind-0 outputs matched 471b023d. The AF3 recheck
+at 600 and 1,400 matched all 152 files. The 692-token ATP audit
+matched 123 files across eight seeds. AF3, AF2 and EF2 gates passed.

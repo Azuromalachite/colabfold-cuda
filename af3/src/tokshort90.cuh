@@ -18,22 +18,6 @@ template <bool Grouped> struct ShortLayout {
   static constexpr int BYTES = BARS + 64;  // four K/V barriers plus Q and gate
 };
 
-// NEON X115. One 48-channel transfer per operand and one FP32
-// accumulator instruction per 16 keys. Only the shared stride is padded.
-#if LF_FL90
-FL90_DEVI uint64_t desc128Tok(uint32_t a) {
-  return ((uint64_t)1 << 62) | ((uint64_t)(1024 >> 4) << 32) | ((a >> 4) & 0x3fffu);
-}
-FL90_DEVI void mmaO48_F(float (&o0)[16], float (&o1)[8], const uint32_t* a, uint64_t b) {
-  asm volatile("wgmma.mma_async.sync.aligned.m64n48k16.f32.f16.f16 "
-               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23}, {%24,%25,%26,%27}, %28, 1, 1, 1, 1;\n"
-               : "+f"(o0[0]), "+f"(o0[1]), "+f"(o0[2]), "+f"(o0[3]), "+f"(o0[4]), "+f"(o0[5]), "+f"(o0[6]), "+f"(o0[7]),
-                 "+f"(o0[8]), "+f"(o0[9]), "+f"(o0[10]), "+f"(o0[11]), "+f"(o0[12]), "+f"(o0[13]), "+f"(o0[14]), "+f"(o0[15]),
-                 "+f"(o1[0]), "+f"(o1[1]), "+f"(o1[2]), "+f"(o1[3]), "+f"(o1[4]), "+f"(o1[5]), "+f"(o1[6]), "+f"(o1[7])
-               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
-}
-#endif
-
 // WARP proposed covering the 5 samples x 4 query tiles per head with
 // six L-shaped triples and one pair. A triple shares a sample (K/V)
 // between groups 0 and 2, and a query (bias) between groups 0 and 1.
