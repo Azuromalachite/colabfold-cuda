@@ -603,11 +603,10 @@ struct Lay5s2q {
 };
 static_assert(Lay5s2q::BYTES <= 232448, "Lay5s2q smem");
 
-template <bool E8>
+template <bool E8, int LAST_W>
 __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_constant__ Params p) {
 #if LF_FL90
-
-  constexpr int LAST_W = 32;
+  static_assert(LAST_W == 16 || LAST_W == 32 || LAST_W == 48 || LAST_W == 64);
   using L = Lay5s2q;
   constexpr int NB = L::NB, NKV = L::NKV;
 
@@ -846,9 +845,9 @@ inline Params fiveParams(const half* qkvg, const half* bias, int stride, half* o
 inline void runDual(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   Params p = fiveParams(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   const int queries = (n + BQ - 1) / BQ;
-  p.items = heads * ((queries+1)/2);
-  auto launch = [&](auto bits) {
-    auto kernel = tok90_5s2qK<decltype(bits)::value>;
+  p.items = heads * ((queries + 1) / 2);
+  auto launch = [&](auto bits, auto tail) {
+    auto kernel = tok90_5s2qK<decltype(bits)::value, decltype(tail)::value>;
     static LF_TLS bool ready = false;
     if (!ready) {
       CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay5s2q::BYTES));
@@ -856,8 +855,14 @@ inline void runDual(const half* qkvg, const half* bias, int stride, half* out, i
     }
     diffpdl::launch(diffpdl::Attention, kernel, dim3(p.items), Lay5s2q::THREADS, Lay5s2q::BYTES, p);
   };
-  if (p.e8 > 0.f) launch(std::true_type{});
-  else launch(std::false_type{});
+  auto go = [&](auto bits) {
+    if ((n - 1) % BK < 16) launch(bits, std::integral_constant<int, 16>{});
+    else if ((n - 1) % BK < 32) launch(bits, std::integral_constant<int, 32>{});
+    else if ((n - 1) % BK < 48) launch(bits, std::integral_constant<int, 48>{});
+    else launch(bits, std::integral_constant<int, 64>{});
+  };
+  if (p.e8 > 0.f) go(std::true_type{});
+  else go(std::false_type{});
 }
 
 inline void runSix(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {

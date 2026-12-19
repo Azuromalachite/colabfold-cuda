@@ -50,7 +50,7 @@ fi
 compile_probe dev/probes/tok112.cu "$work/check"
 if [[ -n ${PROBE_TOK_DUAL:-} ]]; then
   flock /tmp/cf-lock "$work/check" /dev/null
-  echo "Dual-query checks passed at 592–609 and 784–801 tokens in all four modes."
+  echo "Dual-query checks passed at 576–897 tokens in all four modes."
   exit 0
 fi
 if [[ -n ${PROBE_TOK5:-} ]]; then

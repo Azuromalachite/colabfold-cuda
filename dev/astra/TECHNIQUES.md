@@ -4681,3 +4681,131 @@ All 19 outputs matched 736eac87 in all 28 cases.
 | 1400 | 33648.50 | 16601.80 | 19358.65 | 12971.40 | 17592.60 |
 | Geomean | 1.0000× | 1.9136× | 1.6543× | 2.2097× | 1.7577× |
 | Change vs 736eac87 | | +0.23% | +0.07% | +0.13% | +0.17% |
+
+### Share the two-query token kernel between AF3 and OpenBind-0
+
+The half accumulator schedule from f282a20e now handles 10–14
+query tiles on both models. It requires the five-sample, 16-head
+Hopper path, 114 SMs and approximate protein attention. There are
+four final key widths, rounded up to 16, 32, 48 or 64. Use
+`AF3_DISABLE_TOK_DUAL=1` for the previous AF3 schedule. OpenBind-0
+already used the dual kernel at 593–608 and 785–800.
+
+In the 16-token increment sweep the dual kernel lost at 464–512.
+At nine query tiles the result depended on the tail and precision.
+All 20 sizes from 592 through 896 were faster in both precisions.
+The table shows representative CUDA event medians in µs over three
+batches per arm, 50 launches per batch, ABBAAB order. The 743
+TFLOP/s compute floor counts the padded score and value products
+including a duplicated query for odd query counts.
+
+| Tokens | Control 8 | Dual 8 | Control 16 | Dual 16 | Floor | Dual / floor (8, 16) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 592 | 27.85 | 25.64 | 29.31 | 26.80 | 7.83 | 3.27×, 3.42× |
+| 672 | 38.07 | 31.51 | 39.30 | 33.90 | 10.67 | 2.95×, 3.18× |
+| 768 | 44.42 | 40.31 | 45.42 | 41.67 | 12.19 | 3.31×, 3.42× |
+| 800 | 46.25 | 41.99 | 47.32 | 43.46 | 14.82 | 2.83×, 2.93× |
+| 896 | 54.06 | 47.76 | 55.66 | 49.06 | 16.60 | 2.88×, 2.96× |
+
+CUPTI confirmed the launch dimensions in a separate probe. Each
+dual block has 768 threads. The one-sample, two-query control
+(1s2q) has 384 threads per block with a grid of 5 × ceil(QT/2) × 16,
+where QT counts 64-token query tiles. The five-sample, one-query
+control (5s1q) has 768 threads per block with a 13 × 16 × 1 grid.
+Dual uses a one-dimensional grid of 16 × ceil(QT/2) blocks.
+
+#### Paired full predictions
+
+Controls and candidates ran as resident workers of the same
+executable. After one warmup each, production ran ABBABAAB for
+AF3 and ABBA for OpenBind-0. The split build ran BAABABBA and
+BAAB respectively. B enables the dual kernel. All rows use
+`--approx`, 1,024 MSA rows, 200 steps and five samples.
+AF3 uses ten recycles, seed 0 and the built-in total. OpenBind-0
+uses three recycles, seed 1 and wall time on additional 5CAJ crops.
+Positive numbers are milliseconds saved. Noise in other stages
+affects the totals, especially at 672, 768 and 848.
+
+| Model | Tokens | Bits | QT | Control | Dual blocks | Diffusion | Production | Split |
+|---|---:|---:|---:|---|---:|---:|---:|---:|
+| AF3 | 600 | 8 | 10 | 1s2q | 80 | 7.83 | 7.50 | 5.30 |
+| AF3 | 600 | 16 | 10 | 1s2q | 80 | 4.70 | 3.75 | 6.40 |
+| AF3 | 800 | 8 | 13 | 5s1q | 112 | 28.55 | 26.25 | 27.55 |
+| AF3 | 800 | 16 | 13 | 5s1q | 112 | 30.70 | 22.95 | 23.83 |
+| OB0 | 588 | 8 | 10 | 1s2q | 80 | 12.30 | 11.21 | 10.33 |
+| OB0 | 640 | 16 | 10 | 1s2q | 80 | 5.30 | 2.57 | 7.68 |
+| OB0 | 672 | 8 | 11 | 1s2q | 96 | 30.50 | 32.03 | 53.43 |
+| OB0 | 688 | 16 | 11 | 1s2q | 96 | 24.75 | 26.81 | 25.79 |
+| OB0 | 768 | 8 | 12 | 1s2q | 96 | 32.00 | 30.14 | 63.60 |
+| OB0 | 832 | 16 | 13 | 5s1q | 112 | 32.55 | 34.31 | 28.87 |
+| OB0 | 848 | 8 | 14 | 1s2q | 112 | 42.55 | 42.42 | 6.12 |
+| OB0 | 896 | 16 | 14 | 1s2q | 112 | 20.65 | 26.68 | 21.90 |
+
+#### Confidence and fallback checks
+
+AF3 mean changes against f282a20e across seeds 1–8 and five
+samples each. The largest single-seed drop was 0.197 pLDDT.
+Split and production runs agreed on the three measured scores
+for all 32 seed, precision and length combinations. Two crops
+test confidence variation and cannot establish general accuracy.
+
+| Tokens | Approx bits | Prior chain pLDDT SD | Δ pLDDT | Δ pTM | Δ ipTM |
+|---:|---:|---:|---:|---:|---:|
+| 600 | 8 | 0.378 | +0.017 | +0.00125 | +0.00075 |
+| 600 | 16 | 0.434 | −0.003 | 0 | +0.00075 |
+| 800 | 8 | 0.794 | −0.051 | +0.00050 | −0.00050 |
+| 800 | 16 | 0.677 | −0.0004 | +0.00050 | 0 |
+
+`bash dev/probes/tok112.sh --dual` covered 576–897 tokens in
+all four modes. Worst relative RMS errors were 0.004079 in
+approximate 16-bit and 0.011635 in approximate 8-bit. The control
+cases matched exactly. Repeats with different sentinels agreed.
+ATP at 692 tokens matched all 123 files per model over eight seeds.
+Mean ligand bond RMS error across 40 samples was 0.0496 Å in AF3
+and 0.0534 Å in OpenBind-0.
+
+#### AF3 sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched f282a20e outside the four affected cases.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 562.10 | 629.80 | 549.60 | 620.30 |
+| 400 | 2683.30 | 1437.10 | 1672.40 | 1391.80 | 1643.40 |
+| 600 | 5493.60 | 2882.55 | 3342.55 | 2499.60 | 3154.35 |
+| 800 | 9790.20 | 5019.00 | 5827.50 | 4191.35 | 5438.50 |
+| 1000 | 15623.00 | 7768.20 | 9134.70 | 6397.65 | 8375.85 |
+| 1200 | 23465.00 | 11766.85 | 13730.00 | 9499.10 | 12516.20 |
+| 1400 | 33648.50 | 16595.20 | 19382.95 | 13058.30 | 17533.85 |
+| Geomean | 1.0000× | 1.9157× | 1.6525× | 2.2178× | 1.7595× |
+| Change vs f282a20e | | +0.11% | -0.11% | +0.37% | +0.11% |
+
+The four affected AF3 cases all improved. A 16-bit resident worker
+alternating modes matched all 190 files from independent workers.
+The small timing changes on default paths include run-to-run noise.
+
+#### OpenBind-0 control sweep
+
+Resident wall times in ms for three recycles, seed 1. Average calls
+two and three on the seven standard 5CAJ crops. The previous kernel
+selection was already the same on these inputs. All 532 files matched.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 430.45 | 485.47 | 415.89 | 473.73 |
+| 400 | 1643.77 | 940.44 | 1090.56 | 879.75 | 1064.22 |
+| 600 | 3106.51 | 1713.37 | 1953.86 | 1498.70 | 1844.24 |
+| 800 | 5164.52 | 2769.58 | 3173.78 | 2343.94 | 2956.25 |
+| 1000 | 7938.60 | 4072.19 | 4705.78 | 3373.38 | 4333.94 |
+| 1200 | 11492.65 | 5865.36 | 6784.01 | 4784.62 | 6217.16 |
+| 1400 | 16152.59 | 8039.35 | 9394.99 | 6346.75 | 8553.52 |
+| Geomean | 1.0000× | 1.8418× | 1.6008× | 2.1338× | 1.7049× |
+
+The measured builds used cpp c2f035d. During testing cpp main
+advanced to 73b5ad9. Rebuilt all three models with the new pin
+and reran the AF2, EF2 and AF3 gates successfully. All 1,670
+CUDA text sections in cf-af3 matched the timed build. Replaying
+all 56 cases with the new executable matched 1,064 output files.

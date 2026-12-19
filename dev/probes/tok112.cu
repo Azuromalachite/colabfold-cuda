@@ -43,8 +43,7 @@ int main(int argc, char** argv) {
     int sms;
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
     if (sms != 114) { fprintf(stderr, "Dual probe requires 114 SMs\n"); return 1; }
-    for (int n = 592; n <= 609; ++n) lengths.push_back(n);
-    for (int n = 784; n <= 801; ++n) lengths.push_back(n);
+    for (int n = 576; n <= 897; ++n) lengths.push_back(n);
   } else if (paired) {
     lengths = {261, 449, 464, 465, 480, 481, 496, 497, 512, 600, 800, 1000, 1200, 1400};
   } else if (five) {
@@ -74,7 +73,7 @@ int main(int argc, char** argv) {
       tk90::TOK90_E8 = (mode & 1) ? 2.f : 0.f;
       std::vector<uint8_t> result(count * ((mode & 1) ? 1 : 2));
       if (dual) {
-        fl90::obScale32 = tk90::linearPV;
+        fl90::obScale32 = false;  // Also exercise AF3 eligibility.
         auto run = [&](bool control, int sentinel) {
           if (control) setenv("AF3_DISABLE_TOK_DUAL", "1", 1);
           else unsetenv("AF3_DISABLE_TOK_DUAL");
@@ -86,7 +85,7 @@ int main(int argc, char** argv) {
         run(true, 0x55);
         auto reference = result;
         run(false, 0xaa);
-        const bool changed = mode >= 2 && ((n >= 593 && n <= 608) || (n >= 785 && n <= 800));
+        const bool changed = mode >= 2 && n >= 577 && n <= 896;
         if ((reference != result) != changed) {
           fprintf(stderr, "Unexpected dispatch at %d mode %d\n", n, mode);
           return 2;

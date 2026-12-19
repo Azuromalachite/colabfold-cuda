@@ -690,9 +690,10 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
       // In warm folds the packed E4M3 path at seven tiles still
       // favors six consumers. At thirteen, keep the paired kernel
       // for the ordinary exponential.
-      // Two queries across all five samples fit one wave (80 or 112 blocks).
-      // Restrict the half accumulator to the measured 32-key tail shapes.
-      if (linearPV && fl90::obScale32 && ((n >= 593 && n <= 608) || (n >= 785 && n <= 800)) &&
+      // At 10–14 query tiles, 80–112 blocks cover all five samples
+      // in one wave. The smaller grids favor the previous schedules.
+      // linearPV is enabled only for eligible --approx protein jobs.
+      if (linearPV && n > 9 * BQ && n <= 14 * BQ &&
           !getenv("AF3_DISABLE_TOK_DUAL"))
         return runDual(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
       const bool five = (n >= 385 && n <= 448 && (!linearPV || TOK90_E8 <= 0.f)) ||
