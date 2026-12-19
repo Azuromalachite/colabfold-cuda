@@ -2937,3 +2937,54 @@ Each value averages resident requests two and three.
 All 532 OpenBind-0 outputs matched 471b023d. The AF3 recheck
 at 600 and 1,400 matched all 152 files. The 692-token ATP audit
 matched 123 files across eight seeds. AF3, AF2 and EF2 gates passed.
+
+### Double buffer queries in approximate 8-bit pair attention
+
+WARP suggested using spare shared memory for a second query slot.
+The three-stage transposed-value path now uses 221,264 bytes per
+block. Three 51,200-byte stages, a 2,048-byte constant region,
+two 32,768-byte query slots and ten eight-byte barriers fit on
+one SM. The producer starts the next query before stage zero.
+It can do so while the preceding item is still using its query.
+Each slot has its own full and empty barriers. The phase changes
+only when that slot is reused. Other paths retain one slot.
+
+In OpenBind-0, each warm fold issued 456 calls of this kernel.
+At 1,000 tokens the median fell from 1,230.1 to 1,206.8 µs and
+the sum per fold from 565.1 to 555.7 ms. At 1,400 the median
+fell from 3,184.7 to 3,153.4 µs and the sum from 1,464.8 to
+1,451.3 ms. At 1,407 TFLOP/s for E4M3, four heads, N rows,
+64-padded query and key counts and 2 × (32 + 40) operations
+per score give floors of 429.3 and 1,136.2 µs. The new medians
+were 2.81× and 2.78× the floors.
+
+An initial paired trial lost 7.44 ms of wall time at 1,400.
+A longer repeat used one warm-up per worker and four timed calls
+each in balanced order. At 600 and 800 tokens it cost 0.79 and
+0.98 ms. At 1,000, 1,200 and 1,400 it saved 7.74, 8.34 and
+12.70 ms. All output hashes matched 949f79b4 in both trials.
+
+OpenBind-0 wall milliseconds vs 28175e1d on the 350 W H100 PCIe,
+seed 1, three recycles, 200 steps, five samples, 1,024 MSA rows.
+Each value averages resident requests two and three.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 436.94 | 485.60 | 424.38 | 485.16 |
+| 400 | 1643.77 | 985.17 | 1104.34 | 946.92 | 1108.54 |
+| 600 | 3106.51 | 1729.39 | 1969.18 | 1548.69 | 1873.58 |
+| 800 | 5164.52 | 2780.91 | 3198.14 | 2429.37 | 3021.50 |
+| 1000 | 7938.60 | 4126.42 | 4737.08 | 3513.48 | 4400.91 |
+| 1200 | 11492.65 | 5911.64 | 6802.66 | 4959.62 | 6280.38 |
+| 1400 | 16152.59 | 8066.82 | 9403.49 | 6581.83 | 8629.24 |
+| Geomean | 1.0000× | 1.8159× | 1.5920× | 2.0515× | 1.6719× |
+
+All 532 OpenBind-0 outputs matched 949f79b4. The AF3 recheck
+at 600 and 1,400 matched all 152 files. The 692-token ATP audit
+matched 123 files across eight seeds. AF3, AF2 and EF2 gates passed.
+
+The independent seven-length sweep includes slow calls at 400,
+where this path is inactive. Rerunning both binaries at 400 gave
+924.30 and 919.46 ms in approximate 8-bit, and 1,084.37 and
+1,084.00 ms in approximate 16-bit. These additional measurements
+are excluded from the table and title.

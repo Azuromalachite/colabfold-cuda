@@ -658,7 +658,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 template <int LAST, bool ROW_HEADS, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
 #if LF_FL90
-  constexpr int D = 32, NST = 3, QSLOTS = 1;
+  constexpr int D = 32, NST = 3, QSLOTS = VT ? 2 : 1;
   constexpr int K_BLK = 4 * BK * D;
   constexpr int V_ROW = VT ? 2560 : BK * D * 2;
   constexpr int V_BLK = 4 * V_ROW;
@@ -683,7 +683,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   const int nTrip = qtp - nQuad;
   if (tid == 0) {
     for (int s = 0; s < NST; ++s) { barInit(full + s, 1); barInit(empty + s, 16); }
-    barInit(qFull, 1); barInit(qEmpty, 16);
+#pragma unroll
+    for (int i = 0; i < QSLOTS; ++i) { barInit(qFull + i, 1); barInit(qEmpty + i, 16); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   if constexpr (VT) {
@@ -734,7 +735,6 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     if ((tid & 127) == 0) {
       uint32_t u = 0;
       int q0, row0, h; bool isTrip;
-      const uint32_t qDst = su(smem) + O_Q;
       for (int k = 0; itemAt(k, q0, row0, h, isTrip); ++k) {
         const uint32_t stgBytes = isTrip ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
         auto loadStage = [&](int t) {
@@ -757,15 +757,18 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             } else tma3(st + 4 * BIAS_B+K_BLK, &p.mq,  full + s, 2 * Wd + h*D, t * BK,      row0);
           }
         };
-        // Bias and K/V use the stage ring independently of query storage.
-        loadStage(0);
-        ++u;
-        if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
-        barExpect(qFull, isTrip ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
-        tma3(qDst,              &p.mq8, qFull, h * D, q0,          row0);
-        tma3(qDst + Q_TILE,     &p.mq8, qFull, h * D, q0 + BQ,     row0);
-        tma3(qDst + 2 * Q_TILE, &p.mq8, qFull, h * D, q0 + 2 * BQ, row0);
-        if (!isTrip) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, h * D, q0 + 3 * BQ, row0);
+        // A spare query slot lets the next transfer start before the
+        // previous item releases its first K/V stage.
+        const int slot = k % QSLOTS;
+        const uint32_t qDst = su(smem) + O_Q + slot * Q_QUAD;
+        if constexpr (!VT) { loadStage(0); ++u; }
+        if (k >= QSLOTS) barWait(qEmpty + slot, (uint32_t)((k / QSLOTS - 1) & 1));
+        barExpect(qFull + slot, isTrip ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
+        tma3(qDst,              &p.mq8, qFull + slot, h * D, q0,          row0);
+        tma3(qDst + Q_TILE,     &p.mq8, qFull + slot, h * D, q0 + BQ,     row0);
+        tma3(qDst + 2 * Q_TILE, &p.mq8, qFull + slot, h * D, q0 + 2 * BQ, row0);
+        if (!isTrip) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull + slot, h * D, q0 + 3 * BQ, row0);
+        if constexpr (VT) { loadStage(0); ++u; }
 #pragma unroll 1
         for (int t = 1; t < tiles; ++t, ++u) loadStage(t);
       }
@@ -787,12 +790,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   const uint32_t kd0Lo = (uint32_t)desc32(k0Stage);
   const uint32_t startBaseS = __shfl_sync(~0u, (v0Stage >> 4) + ((su(smem + O_ONES) - v0Stage) << 12), 0);
   const uint32_t startStepS = ((uint32_t)STG >> 4) - ((uint32_t)STG << 12);
-  const uint64_t qd0 = desc32(q0Addr), qd1 = desc32(q1Addr), qd2 = desc32(q2Addr), qd3 = desc32(q3Addr);
   uint32_t bad8 = 0;
   uint32_t u = 0;
   int q0, row0, h; bool isTrip;
   for (int k = 0; itemAt(k, q0, row0, h, isTrip); ++k) {
-    barWait(qFull, (uint32_t)(k & 1));
+    const int slot = k % QSLOTS;
+    const uint32_t off = slot * Q_QUAD;
+    const uint64_t qd0 = desc32(q0Addr + off), qd1 = desc32(q1Addr + off);
+    const uint64_t qd2 = desc32(q2Addr + off), qd3 = desc32(q3Addr + off);
+    barWait(qFull + slot, (uint32_t)((k / QSLOTS) & 1));
     if (isTrip) {
       PVAcc4x4 a0{}, a1{}, a2{};
       __half2 peaks0 = __float2half2_rn(-65504.f);
@@ -811,7 +817,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         else softmaxPV_4x4<CW, FIRST, LINEAR>(curS, startBaseS, startStepS, next, a1, peaks1); \
         loadQK8_4x4<CW, CLAST, STG>(2, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd2, carry); \
         wgWait0(); fenceR(next); fenceR(carry); a1.fence(); \
-        if constexpr (!(HASNXT)) { if (lane == 0) barArrive(qEmpty); } \
+        if constexpr (!(HASNXT)) { if (lane == 0) barArrive(qEmpty + slot); } \
         if constexpr (VT) softmaxPV8<FIRST, CW, PACKED>(carry, a2, peaks2, bad8, v0Stage + curS * STG); \
         else softmaxPV_4x4<CW, FIRST, LINEAR>(curS, startBaseS, startStepS, carry, a2, peaks2); \
         if constexpr (HASNXT) { \
@@ -862,7 +868,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         else softmaxPV_4x4<CW, FIRST, LINEAR>(curS, startBaseS, startStepS, carry, a2, peaks2); \
         loadQK8_4x4<CW, CLAST, STG>(3, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd3, next); \
         wgWait0(); fenceR(carry); fenceR(next); a2.fence(); \
-        if constexpr (!(HASNXT)) { if (lane == 0) barArrive(qEmpty); } \
+        if constexpr (!(HASNXT)) { if (lane == 0) barArrive(qEmpty + slot); } \
         if constexpr (VT) softmaxPV8<FIRST, CW, PACKED>(next, a3, peaks3, bad8, v0Stage + curS * STG); \
         else softmaxPV_4x4<CW, FIRST, LINEAR>(curS, startBaseS, startStepS, next, a3, peaks3); \
         if constexpr (HASNXT) { \
@@ -898,7 +904,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 
 template <int LAST, bool E8, bool ROW, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false>
 inline void launchScaledQuad(const Params& p, int sms) {
-  constexpr int bytes = VT ? 188480 : E8 ? 206912 : 198704;
+  constexpr int bytes = VT ? 221264 : E8 ? 206912 : 198704;
   auto fn = E8 ? streamRows8_4x4K<LAST, ROW, LINEAR, SPLIT, VT, PACKED> : streamRows16_4x4K<LAST, ROW, LINEAR, SPLIT, PACKED && !E8>;
   static LF_TLS bool ready = false;
   if (!ready) {
