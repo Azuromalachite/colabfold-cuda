@@ -4433,3 +4433,112 @@ All 19 outputs matched cad3bf85 in all 28 cases.
 | 1400 | 33648.50 | 16621.20 | 19353.50 | 13037.20 | 17610.85 |
 | Geomean | 1.0000× | 1.9132× | 1.6551× | 2.2083× | 1.7591× |
 | Change vs cad3bf85 | | -0.42% | -0.37% | +0.40% | +0.28% |
+
+### Fuse the OpenBind-0 single conditioning projections and gates
+
+NEON X122 and WARP C149 used half inputs for the two transitions.
+Here each 8,192-row chunk stays together through both transitions
+and the embedding projection. The existing Hopper SwiGLU kernel
+writes the gated half tensor directly. This uses 18 MiB of temporary
+storage and 2.25 MiB of packed weights. Normalization reductions
+and residual updates stay in FP32. Every diffusion level is evaluated.
+The embedding norm can omit the offset.
+
+The half rounding changes predictions. Only the five-sample
+OpenBind-0 protein path on the 114-SM Hopper with `--approx` and
+at least 12,288 conditioning rows uses this code.
+`AF3_DISABLE_PRE_SINGLE=1` restores the previous path.
+
+At 8,192 rows, the fused projection and gate took 26.3 µs against
+85.1 µs for a separate cuBLAS projection with half inputs, FP32
+intermediate and gate. The half outputs matched in the synthetic
+test. At 743 TFLOP/s the projection floor is 13.0 µs (2.02×).
+Full chunks in the 1,400-token trace averaged 26.7 µs. The down
+and embedding projections took 23.7–24.6 µs against a 6.5 µs
+compute floor (3.6–3.8×). Normalization took 11.6–19.7 µs for
+18 MiB per chunk, 1.2–2.0× a 1,949 GB/s streaming estimate.
+Cache reuse affects that comparison.
+
+Warm GPU spans from the end of base addition through embedding
+projection in approximate 8-bit, including launch gaps, fell from
+2.17 to 0.82 ms at 200 tokens, 7.34 to 4.05 ms at 800 and 12.25
+to 6.33 ms at 1,400. More launches limit the gain at long lengths.
+
+#### Paired OpenBind-0 wall times
+
+Two resident workers with the same binary, one warmup each,
+then BAABABBA with B using the new code. Means of four calls
+per worker in ms. The controls matched baff8f13. Unrelated
+stage variation contributes to the wall differences.
+
+| Tokens | Approx bits | Control | Fused | Diffusion saved | Wall saved |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 8 | 405.95 | 405.37 | 3.02 | 0.58 |
+| 400 | 16 | 1070.94 | 1069.78 | 2.25 | 1.17 |
+| 600 | 16 | 1807.53 | 1806.16 | 2.65 | 1.38 |
+| 800 | 8 | 2363.64 | 2359.19 | 5.12 | 4.44 |
+| 1000 | 8 | 3358.49 | 3354.34 | 4.47 | 4.15 |
+| 1400 | 16 | 8561.18 | 8547.53 | 8.28 | 13.65 |
+
+#### OpenBind-0 confidence checks
+
+Seeds 1–8, five samples each. Changes from baff8f13 in mean
+chain pLDDT, pTM and ipTM. These are confidence metrics on
+two crops. They do not measure structural accuracy directly.
+
+| Tokens | Approx bits | Prior pLDDT SD | Δ pLDDT | Δ pTM | Δ ipTM |
+|---:|---:|---:|---:|---:|---:|
+| 600 | 8 | 0.262 | +0.054 | +0.00150 | +0.0035 |
+| 1200 | 8 | 0.525 | −0.077 | 0 | −0.0010 |
+| 600 | 16 | 0.320 | +0.030 | 0 | 0 |
+| 1200 | 16 | 0.425 | +0.013 | −0.00025 | −0.0010 |
+
+The largest single-seed drop was 0.216 pLDDT. The ATP fallback
+matched all 123 files across eight seeds and 40 samples with
+mean ligand bond RMS error 0.0534 Å.
+
+#### OpenBind-0 sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident wall times in ms for repeated
+5CAJ crops. Three recycles (four passes), 1,024 MSA rows, 200
+steps, five samples and seed 1. Average calls two and three
+against default main 28175e1d.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 431.34 | 484.18 | 417.17 | 478.07 |
+| 400 | 1643.77 | 938.32 | 1090.80 | 881.60 | 1069.80 |
+| 600 | 3106.51 | 1711.85 | 1955.39 | 1505.68 | 1850.86 |
+| 800 | 5164.52 | 2764.69 | 3170.52 | 2372.77 | 2972.91 |
+| 1000 | 7938.60 | 4097.40 | 4699.91 | 3378.70 | 4339.34 |
+| 1200 | 11492.65 | 5878.19 | 6782.70 | 4785.35 | 6225.67 |
+| 1400 | 16152.59 | 8038.70 | 9387.70 | 6364.90 | 8557.15 |
+| Geomean | 1.0000× | 1.8404× | 1.6019× | 2.1257× | 1.6984× |
+
+Relative to baff8f13 the approximate sweep improved 0.17% in
+8-bit and 0.37% in 16-bit. Default 8-bit and 16-bit measured
+0.23% and 0.06% slower on unchanged paths. All 266 default
+files matched. Switching between default and approximate 16-bit
+at 200 and 800 tokens matched all 190 files from independent
+workers. AF3, AF2 and EF2 gates passed.
+
+#### AF3 control sweep
+
+The new dispatch excludes AF3. All 532 files matched.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched baff8f13 in all 28 cases.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 567.60 | 631.00 | 553.80 | 619.50 |
+| 400 | 2683.30 | 1436.30 | 1671.90 | 1401.70 | 1640.80 |
+| 600 | 5493.60 | 2883.65 | 3337.10 | 2521.15 | 3171.35 |
+| 800 | 9790.20 | 5013.70 | 5828.60 | 4225.75 | 5491.10 |
+| 1000 | 15623.00 | 7860.15 | 9122.95 | 6403.30 | 8398.45 |
+| 1200 | 23465.00 | 11791.80 | 13713.40 | 9517.70 | 12521.25 |
+| 1400 | 33648.50 | 16613.80 | 19374.45 | 13058.75 | 17606.45 |
+| Geomean | 1.0000× | 1.9092× | 1.6532× | 2.2069× | 1.7547× |
+| Change vs baff8f13 | | -0.21% | -0.12% | -0.06% | -0.25% |

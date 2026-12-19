@@ -2974,6 +2974,65 @@ inline void precomputeConditioning(DiffusionFold& f, const std::vector<float>& l
   if (f.calls == 0) { f.preWanted = levels; f.usePre = false; return; }
   precomputeNow(f, levels);
 }
+#ifdef LF_AF3_RING
+// NEON X122 and WARP C149 use half operands in the two transitions.
+// Keep the FP32 residual local to one chunk through both transitions
+// and the embedding projection. The fused up projection writes only
+// the gated half tensor, avoiding a rows x 1536 intermediate.
+__global__ void singleCondNorm384K(const float* in, half* out, int rows, const float* scale, const float* offset) {
+  const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
+  if (row >= rows) return;
+  float x[12], sum = 0.f, var = 0.f;
+#pragma unroll
+  for (int i = 0; i < 12; ++i) {
+    x[i] = in[row * 384 + i * 32 + lane];
+    sum += x[i];
+  }
+  for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(~0u, sum, d);
+  const float mean = sum / 384;
+#pragma unroll
+  for (int i = 0; i < 12; ++i) { const float v = x[i] - mean; var += v * v; }
+  for (int d = 16; d; d >>= 1) var += __shfl_xor_sync(~0u, var, d);
+  const float inv = rsqrtf(var / 384 + 1e-5f);
+#pragma unroll
+  for (int i = 0; i < 12; ++i) {
+    const int c = i * 32 + lane;
+    const float y = (x[i] - mean) * inv * scale[c];
+    out[row * 384 + c] = __float2half(offset ? y + offset[c] : y);
+  }
+}
+
+inline void precomputeSingleHalf(float* single, float* embedding, size_t rows) {
+  constexpr int C = 384, I = 768, chunk = 8192;
+  const std::string prefix = "diffusion.conditioning.singleTransitions.";
+  const half* up[2];
+  for (int k = 0; k < 2; ++k) {
+    const auto name = prefix + std::to_string(k) + ".ffwTransition1";
+    if (lenW(name) != C * 2 * I) { fprintf(stderr, "Bad conditioning weight %s\n", name.c_str()); lfExit(1); }
+    up[k] = upsw90::packUpW16(Wh(name), C, I);
+  }
+  // 18 MiB in total, within the full FP32 pre.sn allowance for 12288+ rows.
+  half* xn = scratch<half>("pre.sn", chunk * (C + I));
+  half* gated = xn + chunk * C;
+  for (size_t start = 0; start < rows; start += chunk) {
+    const int count = (int)std::min<size_t>(chunk, rows - start);
+    float* x = single + start * C;
+    auto norm = [&](const std::string& p) {
+      singleCondNorm384K<<<(count + 7) / 8, 256, 0, STREAM>>>(x, xn, count, W(p + "Scale"), Wopt(p + "Offset"));
+    };
+    for (int k = 0; k < 2; ++k) {
+      const auto p = prefix + std::to_string(k);
+      norm(p + ".ffwLayerNorm");
+      upsw90::runF16(xn, up[k], gated, count, C, I);
+      linear<half, float>(gated, x, count, I, C, p + ".ffwTransition2", false, 1.f);
+    }
+    singleFinalNorm(x, count);
+    norm("diffusion.singleCondEmbeddingNorm");
+    linear<half, float>(xn, embedding + start * I, count, C, I, "diffusion.singleCondEmbeddingProjection");
+  }
+}
+#endif
+
 inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   const std::string P = "diffusion.conditioning";
   int S = (int)levels.size(), n = f.n;
@@ -2999,11 +3058,20 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   f.preSingle = scratch<float>("pre.single", rows * Cs);
   f.preSnProj = scratch<float>("pre.snProj", rows * perToken);
   baseplusK<<<blocks(rows * Cs), 256, 0, STREAM>>>(DCACHE.singleBase, proj, f.preSingle, S, n, Cs);
-  for (int k = 0; k < 2; ++k) plainTransition(f.preSingle, rows, Cs, 2, P + ".singleTransitions." + std::to_string(k));
-  singleFinalNorm(f.preSingle, rows);
-  float* sn = scratch<float>("pre.sn", rows * Cs);
-  singleCondEmbeddingNorm(f.preSingle, sn, rows, Cs);
-  linear<float, float>(sn, f.preSnProj, rows, Cs, perToken, "diffusion.singleCondEmbeddingProjection");
+#ifdef LF_AF3_RING
+  if (fl90::obScale32 && DIFF_HALF && NS == 5 && Cs == 384 && perToken == 768 && rows >= 12288 &&
+      hasW("diffusion.singleCondEmbeddingNormScale") && upsw90::useF16(8192, 384, 768) &&
+      !getenv("AF3_DISABLE_PRE_SINGLE")) {
+    precomputeSingleHalf(f.preSingle, f.preSnProj, rows);
+  } else
+#endif
+  {
+    for (int k = 0; k < 2; ++k) plainTransition(f.preSingle, rows, Cs, 2, P + ".singleTransitions." + std::to_string(k));
+    singleFinalNorm(f.preSingle, rows);
+    float* sn = scratch<float>("pre.sn", rows * Cs);
+    singleCondEmbeddingNorm(f.preSingle, sn, rows, Cs);
+    linear<float, float>(sn, f.preSnProj, rows, Cs, perToken, "diffusion.singleCondEmbeddingProjection");
+  }
   releaseScratch({ "pre.lv", "pre.e", "pre.en", "pre.proj", "pre.sn" });
   scratch<float>("dc.single", (size_t)n * Cs); scratch<float>("dn.snProj", (size_t)n * perToken);   // a step's slices land here
   f.preLevels = levels; f.usePre = true;
