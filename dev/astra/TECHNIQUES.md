@@ -3954,3 +3954,95 @@ sweep shows no consistent overall improvement.
 All 532 OpenBind-0 hashes matched 9166a4f8 and all 532 AF3 hashes
 matched the 9088b383 references. The eight-seed ATP fallback
 matched all 123 files. AF3, AF2 and EF2 gates passed.
+
+### Keep atom aggregation in FP32 for AF3 exact runs
+
+WARP spotted a missing precision guard. In 895aeb6f, eligible AF3
+protein inputs with five samples could convert encoder activations
+to half even with `--exact`. OpenBind-0 already required fast mode.
+Require ATOM_HALF before enabling atomAggregate16 for either family.
+
+The regression check toggles AF3_DISABLE_AGGR16 on the same input.
+Use the 200-token AF3 protein crop from the sweep. This diagnostic
+uses seed 42, one pass, three diffusion steps and five samples.
+The fast control needs to see differences so an ineligible input
+cannot silently pass. The exact runs must agree in all 19 files.
+
+```bash
+python3 dev/astra/exact_aggregation.py --binary ./cf-af3 \
+    --bundle "$HOME/.cache/localfold/af3am-af3" --input "$inputs/200"
+```
+
+On 895aeb6f, disabling half aggregation changed 17 fast files
+and 13 exact files.
+With the guard, 17 fast files and zero exact files changed.
+At seed 1 with four passes, 200 steps and five samples, all 19
+exact files matched the previous binary with half aggregation
+disabled. This checks aggregation precision only.
+
+
+### Synchronize atom QKV output stores within each warp
+
+The 64-row projection uses two resident blocks per SM. A warp
+writes 16 rows into shared memory and reloads exactly those rows
+for vectorized global stores. The XOR permutation changes columns
+within the same row. Use a warp barrier after staging and before
+reusing that space for K/V. Keep the full CTA barrier before the
+first store because both warpgroups read the query input.
+
+In the rotating-input microbenchmark, the pre-normalized path at
+24,000, 32,000, 40,000, 48,000 and 56,000 rows sped up by 1.9%,
+1.6%, 1.8%, 0.9% and 0.9%. With the previous residual already
+applied the gains were 0.4%, 0.1%, 1.0%, 0.5% and 0.1%.
+At 32,000 rows, 2 × 32,000 × 128 × 512 operations at 743 TFLOP/s
+give a 5.65 µs tensor floor. The two paths took 32.29 and 44.91 µs
+(5.72× and 7.95× that floor). All 96 reference comparisons passed.
+
+```bash
+ATOM_CHECK=1 bash dev/probes/atom_tiles.sh 18400 18560 18720 24000 \
+  24160 32000 40000 48000 56000 56480 57600 57760
+```
+
+The alternative of forcing AF3_AQKVT=80 on 895aeb6f increased
+approximate 8-bit OpenBind-0 diffusion time by 2.65, 1.60, 9.65,
+9.80 and 16.90 ms at 600–1,400 tokens. The full-tile variants
+with warpgroup-local weight slots, 16-byte stores and early loads
+also lost on pre-normalized inputs. Keep the two-block path.
+
+Paired production comparisons used one warmup per worker and then
+BAAB ABBA. Positive numbers favor the warp barriers. On approximate
+8-bit OpenBind-0, the diffusion changes were +2.20, +1.10 and
++0.33 ms at 600, 800 and 1,200 tokens. Wall changes were +19.00,
++0.42 and −0.81 ms. The 600 control included a 1,548.2 ms call,
+so the large wall difference overstates the GPU gain. At 800,
+default 16-bit diffusion lost 3.62 ms and wall lost 2.56 ms.
+
+For AF3 in ABBA BAAB order, approximate 8-bit at 600 and approximate
+16-bit at 800 changed diffusion by +0.02 and −0.20 ms. Wall time
+increased by 2.38 and 15.29 ms, respectively. The 800-token trunk
+alone took 16.28 ms longer. In separate approximate 8-bit OpenBind-0
+traces, mean QKV end-to-end intervals fell from 31.85 to 31.68 µs
+at 600 and from 43.50 to 43.47 µs at 800. The evidence supports a
+small isolated gain and no clear whole-model speedup.
+
+OpenBind-0 wall time in ms on repeated 5CAJ crops. Use four passes,
+1,024 MSA rows, 200 steps, five samples and seed 1. Average calls
+two and three and compare to default main 28175e1d.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 431.39 | 483.36 | 418.01 | 478.94 |
+| 400 | 1643.77 | 950.72 | 1098.57 | 873.81 | 1071.11 |
+| 600 | 3106.51 | 1716.54 | 1954.30 | 1501.45 | 1854.48 |
+| 800 | 5164.52 | 2765.96 | 3171.53 | 2404.13 | 2998.46 |
+| 1000 | 7938.60 | 4094.67 | 4722.84 | 3426.17 | 4343.27 |
+| 1200 | 11492.65 | 5873.61 | 6771.27 | 4833.43 | 6222.44 |
+| 1400 | 16152.59 | 8006.09 | 9361.89 | 6424.81 | 8550.98 |
+| Geomean | 1.0000× | 1.8375× | 1.6006× | 2.1146× | 1.6952× |
+
+Against 895aeb6f, wall geomeans changed by +0.16%, −0.03%,
++0.01% and −0.02% in table order. Using logged fold times,
+speedups against main were 1.8285×, 1.5904×, 2.1122× and 1.6834×.
+All 532 fast OpenBind-0 hashes matched 895aeb6f and all 532 fast
+AF3 hashes matched the 9088b383 references. The eight-seed ATP
+fallback matched all 123 files. AF3, AF2 and EF2 gates passed.

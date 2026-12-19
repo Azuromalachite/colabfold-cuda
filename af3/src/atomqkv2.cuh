@@ -214,7 +214,9 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
       myOut32[rA * 64 + ((c ^ (rA & 7)) << 2) + q] = pack2h(acc[4 * c + 0], acc[4 * c + 1]);
       myOut32[rB * 64 + ((c ^ (rB & 7)) << 2) + q] = pack2h(acc[4 * c + 2], acc[4 * c + 3]);
     }
-    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
+    // Warp wiw stages and drains only its own 16 rows. The XOR
+    // permutes columns inside each row, never across warp boundaries.
+    __syncwarp();
     const int col16 = lane & 15, sub = lane >> 4;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -247,7 +249,7 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
   // second pair: k and v from Xk
   barWait(full + wg, 1);
   product(su(sXk));
-  asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(2 + wg) : "memory");   // the warpgroup's row stores of the first output are issued
+  __syncwarp();   // All lanes finished reading their warp's first tile.
   stageAndStore(p.kv);
 #else
   if (threadIdx.x == 0) __trap();
