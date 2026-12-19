@@ -4809,3 +4809,137 @@ advanced to 73b5ad9. Rebuilt all three models with the new pin
 and reran the AF2, EF2 and AF3 gates successfully. All 1,670
 CUDA text sections in cf-af3 matched the timed build. Replaying
 all 56 cases with the new executable matched 1,064 output files.
+
+### OpenBind-0 transposed values for three-query attention
+
+NEON X123 (a1762084) computes the value product and the softmax
+denominator in a single FP8 WGMMA. ASTRA's 144-row mixed projection
+now writes that layout directly. Q/K stay FP16 and the gate keeps
+its normal layout. Each group of eight rows writes two bytes per
+lane to each of two channel stripes. A CTA crossing a sample
+boundary switches to the next sample's padded key tile.
+
+On the H100 PCIe, enable this for 8-bit OpenBind-0 protein runs
+with `--approx`, five samples and 16 heads. The 35- and 42-tile
+projection grids with eight-row alignment cover the eight lengths
+below. Block zero keeps its old writer. Set `AF3_DISABLE_TOK_VT=1`
+to recover the previous schedule. All samples, recycles, diffusion
+steps and transformer blocks still run.
+
+The consumer uses five warpgroups for the five samples. At 16
+or 19 query tiles per head it assigns two pairs and four or five
+triples, respectively. All 96 or 112 blocks fit in one wave.
+At 1,400 tokens, 128 blocks need a second wave. In a synthetic
+consumer test that cost 125 µs vs 111 µs, so keep the old path.
+At 1,000 and 1,200 tokens the synthetic consumer took about 55
+and 66 µs vs 62 and 88 µs with prepacked V. Compute floors are
+17.42 and 24.61 µs, counting 16-wide FP16 QK steps and 32-wide
+E4M3 PV steps with 56 output columns. The projection floors are
+24.55 and 29.46 µs, counting padded 144-row tiles. These use
+743 TFLOP/s for half and 1,391 TFLOP/s for FP8.
+
+#### Reuse and padding
+
+Each warp writes the output into its own warpgroup's Q stripe.
+The original contiguous output layout overlapped Q stripes of
+other warpgroups that could still be reading. WARP independently
+checked the overlap. Separately, caching a buffer address alone
+allowed stale padding after the scratch pool recycled an address.
+A zero probability multiplied by an E4M3 NaN still yields NaN.
+Poisoning only the padded values in a 1,200-token test contaminated
+all 4,608,000 output bytes. Initialize the buffer again whenever
+its address, token count or scratch generation changes. Twelve
+consecutive split-build runs then matched all 19 files per run.
+
+The projection probe compares Q, K and gate to cuBLAS and
+independently decodes every packed V byte. It checks untouched
+padding, the unused old V columns and guard bytes. Use the same
+SM architecture and rolling set of 24 buffers as the other
+projection probes.
+
+```bash
+nvcc -arch=sm_90a -O2 --use_fast_math -std=c++17 -DPROBE_MIX144 -DPROBE_QKV144 \
+  dev/probes/dgemm90.cu -lcuda -lcublas -o /tmp/probe-vt
+for n in 984 992 1000 1008 1184 1192 1200 1208; do
+  PROBE_VT_TOKENS=$n /tmp/probe-vt $(( (5*n+15)/16*16 )) 3072 768
+done
+```
+
+#### Paired warm wall times
+
+Two workers ran the same production binary, A with the opt-out
+and B with transposed V. After one warmup each, order was
+BAABABBA for 1,000 and 1,200 and BAAB for the other six lengths.
+Times in ms use seed 1, three recycles, 200 steps, five samples,
+and 1,024 MSA rows on 5CAJ crops. The last column uses mean
+sample pLDDT from the log.
+
+| Tokens | A | B | Wall saved | Diffusion saved | Δ pLDDT |
+|---:|---:|---:|---:|---:|---:|
+| 984 | 3344.58 | 3309.98 | 34.59 | 36.80 | -0.150 |
+| 992 | 3360.43 | 3319.80 | 40.63 | 37.75 | -0.100 |
+| 1000 | 3374.07 | 3338.07 | 36.00 | 39.00 | -0.124 |
+| 1008 | 3375.52 | 3339.67 | 35.85 | 39.25 | -0.040 |
+| 1184 | 4769.42 | 4650.09 | 119.34 | 125.30 | +0.310 |
+| 1192 | 4759.65 | 4640.40 | 119.26 | 120.95 | +0.098 |
+| 1200 | 4781.25 | 4662.66 | 118.59 | 120.12 | +0.134 |
+| 1208 | 4843.84 | 4717.20 | 126.64 | 124.35 | +0.340 |
+
+Mean paired differences in summary confidence over seeds 1–8,
+five samples per seed, relative to 3c66da46. The largest single
+seed decrease in mean chain pLDDT was 0.2252. These two crops
+measure variation on the tested inputs only.
+
+| Tokens | Prior chain pLDDT SD | Δ chain pLDDT | Δ pTM | Δ ipTM |
+|---:|---:|---:|---:|---:|
+| 1000 | 0.394 | −0.067 | 0.0000 | +0.0005 |
+| 1200 | 0.504 | +0.041 | +0.0020 | +0.0020 |
+
+The projection probe passed all eight lengths. At 1,000 tokens
+it took 43.50 µs vs 43.87 µs for the original mixed projection.
+At 1,200 it took 53.30 vs 52.01 µs. The attention savings above
+cover the extra write cost at 1,200. Broadcasting the warpgroup
+index at entry reduced R2UR from 168 to 106 on the VT producer,
+but the rotating-buffer timing change was within run variation.
+
+#### OpenBind-0 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident wall time in ms, averaging
+calls two and three for seed 1 with three recycles and five samples.
+The approximate 8-bit geomean improved 0.50% against 3c66da46.
+Default 8-bit measured 0.43% slower in this sweep. All 494 files
+outside the two affected cases matched. Ten alternating requests
+across modes and lengths matched their respective references.
+The production worker also matched 19 files across 12 successive
+1,200-token approximate requests. AF2, EF2 and AF3 gates passed.
+All 123 files from the ligand control matched.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 429.39 | 483.15 | 418.54 | 476.53 |
+| 400 | 1643.77 | 961.39 | 1090.90 | 877.50 | 1066.74 |
+| 600 | 3106.51 | 1714.90 | 1954.88 | 1491.24 | 1854.04 |
+| 800 | 5164.52 | 2767.56 | 3169.59 | 2333.92 | 2942.18 |
+| 1000 | 7938.60 | 4099.05 | 4711.55 | 3347.70 | 4348.81 |
+| 1200 | 11492.65 | 5884.18 | 6785.08 | 4665.29 | 6224.24 |
+| 1400 | 16152.59 | 8046.92 | 9389.28 | 6370.07 | 8564.79 |
+| Geomean | 1.0000× | 1.8338× | 1.6018× | 2.1444× | 1.7013× |
+
+#### AF3 control sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched 3c66da46.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 559.60 | 630.30 | 551.20 | 622.20 |
+| 400 | 2683.30 | 1436.80 | 1671.50 | 1398.60 | 1637.00 |
+| 600 | 5493.60 | 2882.30 | 3335.90 | 2512.30 | 3137.60 |
+| 800 | 9790.20 | 5018.85 | 5827.45 | 4200.15 | 5433.25 |
+| 1000 | 15623.00 | 7856.70 | 9137.65 | 6413.50 | 8395.10 |
+| 1200 | 23465.00 | 11798.75 | 13724.10 | 9514.95 | 12516.50 |
+| 1400 | 33648.50 | 16629.80 | 19374.75 | 13057.90 | 17601.10 |
+| Geomean | 1.0000× | 1.9126× | 1.6530× | 2.2118× | 1.7598× |
+| Change vs 3c66da46 | | -0.16% | +0.03% | -0.27% | +0.01% |

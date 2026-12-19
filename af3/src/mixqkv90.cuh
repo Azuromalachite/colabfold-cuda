@@ -34,9 +34,11 @@ template <int SD> __device__ __forceinline__ void stepVG144(float (&acc)[72], ui
 struct MixedQkv144P {
   CUtensorMap x, w, v, g, tmOut64;
   half* out;
-  int tiles;
+  uint8_t* vt;
+  int tiles, tokens;
   float scale;
 };
+template <bool VT>
 __global__ void __launch_bounds__(512, 1) mixedQkv144K(const __grid_constant__ MixedQkv144P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int ST = 4, A = 144 * 128, B = 192 * 128, M = 144;
@@ -118,6 +120,36 @@ __global__ void __launch_bounds__(512, 1) mixedQkv144K(const __grid_constant__ M
       if (!lane)
         qkvRelease(empty + (offset + (kind ? 5 : 11)) % ST);
       const int n0 = kind * 1536 + tile % 8 * 192, m0 = tile / 8 * 144;
+      if constexpr (VT) {
+        if (kind && tile % 8 < 4) {
+          const int c = tile % 8 * 192 + wg * 64 + warp * 16;
+          const int head = c / 48, d = (c % 48) / 8;
+          const int n = p.tokens, nt = (n + 63) / 64;
+          const float sc = p.scale / 16.f;
+          auto pack = [=](float lo, float hi) {
+            uint16_t e;
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(e) : "f"(hi * sc), "f"(lo * sc));
+            return e;
+          };
+          // One 144-row CTA can straddle two samples. Each accumulator
+          // group owns eight rows, aligned to half of a 16-key segment.
+          const int first = m0 / n;
+          const int start = m0 - first * n;
+#pragma unroll
+          for (int j = 0; j < 18; ++j) {
+            if (m0 + 8 * j < 5 * n) {
+              const int next = start + 8 * j >= n;
+              const int t = start + 8 * j - next * n;
+              uint8_t* ptr = p.vt + (((first + next) * 16 + head) * nt + t / 64) * 3072 +
+                             d * 512 + (t / 16 % 4) * 128 + lane * 4 + (t / 8 % 2) * 2;
+              const float* a = acc + 4 * j;
+              *reinterpret_cast<uint16_t*>(ptr) = pack(a[0], a[1]);
+              *reinterpret_cast<uint16_t*>(ptr + 512) = pack(a[2], a[3]);
+            }
+          }
+          continue;
+        }
+      }
       if (kind) {
 #pragma unroll
         for (int i = 0; i < 72; ++i)
@@ -149,16 +181,18 @@ __global__ void __launch_bounds__(512, 1) mixedQkv144K(const __grid_constant__ M
     asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
 #endif
 }
+template <bool VT = false>
 inline void launchMixedQkv144(const half* x, const half* w, const uint8_t* v, const uint8_t* g, half* out, int rows,
-                              float scale) {
+                              float scale, uint8_t* vt = nullptr, int tokens = 0) {
   constexpr int smem = 4 * 336 * 128 + 144 * 384 + 128;
-  auto k = mixedQkv144K;
+  auto k = mixedQkv144K<VT>;
   static LF_TLS bool init = false;
   if (!init) {
     CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     init = true;
   }
   MixedQkv144P p{};
+  p.vt = vt; p.tokens = tokens;
   p.tiles = ((rows + 143) / 144) * 8;
   p.out = out;
   p.scale = scale;

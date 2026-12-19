@@ -30,7 +30,7 @@ def declarations(source, count):
     return text
 
 
-NESTED = {'flash90': {'flashpair90': 1, 'flashquad90': 1, 'flashpv90': 2, 'flashtemplate90': 1}, 'tok90': {'tokshort90': 1, 'tok90six': 3}}
+NESTED = {'flash90': {'flashpair90': 1, 'flashquad90': 1, 'flashpv90': 2, 'flashtemplate90': 1}, 'tok90': {'tokshort90': 1, 'tok90six': 4}}
 OVERLAYS = set(HOT).union(*NESTED.values())
 
 
@@ -271,7 +271,7 @@ def units(work, files, core, dispatch):
     # fail at link time. Never use empty kernels or a hand-picked shape list.
     symbols = output(['nm', '-C', '-u', core, dispatch], work)
     specs = {'flash90': ('fl90::(?:flash90K|streamRows16_D16_4x2K|streamRows16_4x2K|streamRows16_4x4K|streamRows8_4x4K|queryQuadK)', 14),
-             'tok90': ('tk90::(?:tok90K|tok90R4OneWaveK|tok90_6wgK|tok90FiveK|tok90_5s2qK)', 6),
+             'tok90': ('tk90::(?:tok90K|tok90R4OneWaveK|tok90_6wgK|tok90FiveK|tok90_5s2qK|tok90_5s3q_pv8tK)', 7),
              'goutring90': ('gout90::ring::goutTrans90K', 1),
              'glu90': ('glu90::(?:lnPairE4K|glu90Fp8K)', 1)}
     for family, body in device_sources(files).items():
@@ -281,7 +281,7 @@ def units(work, files, core, dispatch):
             raise RuntimeError(f'No references found for {family}')
         inst = []
         for signature in matches:
-            if '::Params' in signature or '::ShortParams' in signature or '::SixParams' in signature:
+            if '::Params' in signature or '::ShortParams' in signature or '::SixParams' in signature or '::VtParams' in signature:
                 signature = signature.replace('>(', '>(const __grid_constant__ ')
             inst.append('template __global__ void ' + signature + ';\n')
         for i in range(min(shards, len(inst))):

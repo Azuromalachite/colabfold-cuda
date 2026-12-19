@@ -2,6 +2,8 @@
 // nvcc -arch=sm_90a -O2 --use_fast_math -std=c++17 dev/probes/dgemm90.cu -lcuda -lcublas -o /tmp/dg
 // Add -DPROBE_WAVE152 for the half output and down projections at 1280..1344 padded rows.
 // Add -DPROBE_MIX144 with -DPROBE_QKV144 to include mixed V/gate at 1888+ rows.
+// With both mix flags, PROBE_VT_TOKENS=1000 /tmp/dg 5008 3072 768
+// checks transposed E4M3 V against cuBLAS and guards the padded tail.
 // Add -DPROBE_QKV144 to check transposed QKVG against cuBLAS (3008 3072 768).
 // Add -DPROBE_SHORT for 200-token QKVG or output (1008 3072 768 or 1008 768 768).
 // Add -DPROBE_QKV to compare persistent QKVG against cuBLAS at 1312, 2624, 3920 and 6528 rows.
@@ -188,13 +190,27 @@ int main(int argc, char** argv) {
   CK(cudaMalloc(&w8, W / 2 * R));
   std::vector<uint8_t> v(X), vg(W / 2);
   arms.push_back({"mixed144", nullptr});
+  const char* tokens = getenv("PROBE_VT_TOKENS");
+  const int n = tokens ? atoi(tokens) : 0;
+  uint8_t* vt = nullptr;
+  size_t vtBytes = 0;
+  if (tokens) {
+    if (n < 984 || n > 1208 || n % 8 || M != ((5 * n + 15) & ~15)) return 2;
+    vtBytes = 5 * 16 * ((n + 63) / 64) * 3072;
+    CK(cudaMalloc(&vt, vtBytes + guard));
+    CK(cudaMemsetAsync(vt, 0x7f, vtBytes + guard, STREAM));
+    arms.push_back({"vt144", nullptr});
+  }
 #endif
   std::mt19937 g(114);
   std::vector<half> a(X), b(W), t(W), base(Y), got(Y);
 #ifdef PROBE_MIX144
   // Small binary fractions exact in both formats isolate layout, scaling
   // and ring phase bugs. Check rounding effects in full model runs.
-  auto rnd = [&]() { return __float2half(float(int(g() % 15) - 7) / 64.f); };
+  // For the VT check keep products small enough to avoid double
+  // rounding through the half reference before the E4M3 conversion.
+  const int radius = tokens ? 3 : 7;
+  auto rnd = [&]() { return __float2half(float(int(g() % (2 * radius + 1)) - radius) / 64.f); };
 #else
   auto rnd = [&]() { return __float2half(std::uniform_real_distribution<float>(-0.125f, 0.125f)(g)); };
 #endif
@@ -225,6 +241,8 @@ int main(int argc, char** argv) {
   for (auto& arm : arms) {
     auto call = [&](int i) {
 #ifdef PROBE_MIX144
+      if (!arm.run && arm.name[0] == 'v')
+        return launchMixedQkv144<true>(x + i * X, wt + i * W, x8 + i * X, w8 + i * W / 2, y, M, 1.f / 256, vt, n);
       if (!arm.run) return launchMixedQkv144(x + i * X, wt + i * W, x8 + i * X, w8 + i * W / 2, y, M, 1.f / 256);
 #endif
       arm.run(x + i * X, (arm.run == ref ? w : wt) + i * W, y, M, N, K);
@@ -239,6 +257,33 @@ int main(int argc, char** argv) {
       fprintf(stderr, "%s wrote past row %d\n", arm.name, M);
       return 1;
     }
+#ifdef PROBE_MIX144
+    if (!arm.run && arm.name[0] == 'v') {
+      // Decode the consumer layout independently of the projection's
+      // register order. Guard bytes include all unwritten key positions.
+      std::vector<uint8_t> packed(vtBytes + guard);
+      CK(cudaMemcpy(packed.data(), vt, packed.size(), cudaMemcpyDeviceToHost));
+      const int nt = (n + 63) / 64;
+      for (size_t i = 0; i < packed.size(); ++i) {
+        const int row = i / 3072 % nt * 64 + i / 128 % 4 * 16 + i / 4 % 4 * 2 + i % 2 + i / 2 % 2 * 8;
+        const int col = i / 3072 / nt % 16 * 48 + i / 512 % 6 * 8 + i / 16 % 8;
+        uint8_t expected = 0x7f;
+        if (i < vtBytes && row < n) {
+          const int sample = i / 3072 / nt / 16;
+          expected = __nv_fp8_e4m3(float(base[(sample * n + row) * N + 1536 + col]) / 16.f).__x;
+        }
+        if (packed[i] != expected) {
+          fprintf(stderr, "VT byte %zu expected %u got %u\n", i, expected, packed[i]);
+          return 1;
+        }
+      }
+      for (int r = 0; r < M; ++r)
+        for (int c = 1536; c < 2304; ++c) {
+          if (memcmp(&got[r * N + c], "\xff\xff", 2)) return 1;
+          got[r * N + c] = base[r * N + c];
+        }
+    }
+#endif
     if (arm.run == ref) base = got;
     if (memcmp(base.data(), got.data(), Y * 2)) {
 #ifdef PROBE_HALF_ACC

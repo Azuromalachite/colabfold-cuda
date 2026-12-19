@@ -2195,6 +2195,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
     bool kqNorm = hasW(B + ".queryLayerNormScale");
+    uint8_t* vt = nullptr;
     bool useO8 = false, qkvOnly = false;
     if constexpr (std::is_same_v<T, half>) {
       static const bool o8on = fp8TriHopper() && !(getenv("AF3_OUT8") && !atoi(getenv("AF3_OUT8")));
@@ -2242,7 +2243,25 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               tri90::transW1e4K<<<count / 256, 256, 0, STREAM>>>(vg, w8.first, scale, count);
               ef2sat::e8Sat("Mixed VG weights", w8.first, count);
             }
-            dgemm90::launchMixedQkv144(x, km, mixInput, w8.first, qkvg, (int)grows, w8.second);
+            // The mixed projection supplies eight aligned positions per
+            // accumulator group. Six or seven CTAs per head fit in one wave.
+            if (useO8 && heads == 16 && n % 8 == 0 && (rows144 == 35 || rows144 == 42) &&
+                tk90::linearPV && !getenv("AF3_DISABLE_TOK_VT")) {
+              const size_t bytes = NS * heads * ((n + 63) / 64) * 3072;
+              vt = scratch<uint8_t>("dt.vt8", bytes);
+              // Pool addresses can be reused between folds. Padded keys
+              // must be finite even when their attention weight is zero.
+              static LF_TLS uint64_t generation = 0;
+              static LF_TLS uint8_t* previous = nullptr;
+              static LF_TLS int tokens = 0;
+              if (generation != SCRATCH_RELEASES || previous != vt || tokens != n) {
+                CK(cudaMemsetAsync(vt, 0, bytes, STREAM));
+                generation = SCRATCH_RELEASES;
+                previous = vt;
+                tokens = n;
+              }
+              dgemm90::launchMixedQkv144<true>(x, km, mixInput, w8.first, qkvg, (int)grows, w8.second, vt, n);
+            } else dgemm90::launchMixedQkv144(x, km, mixInput, w8.first, qkvg, (int)grows, w8.second);
             qDone = true;
           } else if (transposeQkv) {
             // W @ X^T uses ordinary K-major weights. The shared-memory
@@ -2302,9 +2321,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
         zeroOnce(o8, prows * Wd);
         tk90::TOK90_E8 = 2.f; tk90::TOK90_RAN = false;
+        tk90::vtInput = vt;
         if (qkvOnly) tk90::run<true>(qkvg, tc.biasHalf[b], tc.stride, reinterpret_cast<half*>(o8), n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
         else flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, nullptr, reinterpret_cast<half*>(o8), n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
+        tk90::vtInput = nullptr;
         tk90::TOK90_E8 = 0.f;
         if (!tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to write e4m3\n"); lfExit(1); }
       } else if (qkvOnly) {
