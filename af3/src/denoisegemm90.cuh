@@ -1870,6 +1870,8 @@ inline void runF16Out(const half* x, const half* wKMajor, half* out, int M) {
 }
 
 #ifdef LF_AF3_DIFF_PDL
+#include "mixqkv90.cuh"
+
 // Adapted from Neon d82acff5. A single grid gives Q/K half inputs and
 // V/gate E4M3 inputs. Both write half, with the original 3072-column
 // stride. At 1312 rows, 64 Q/K and 48 V/gate blocks share one wave.

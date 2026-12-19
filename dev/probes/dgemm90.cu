@@ -1,6 +1,7 @@
 // H100 AF3 diffusion projection probe, microseconds per call.
 // nvcc -arch=sm_90a -O2 --use_fast_math -std=c++17 dev/probes/dgemm90.cu -lcuda -lcublas -o /tmp/dg
 // Add -DPROBE_WAVE152 for the half output and down projections at 1280..1344 padded rows.
+// Add -DPROBE_MIX144 with -DPROBE_QKV144 to include mixed V/gate at 1888+ rows.
 // Add -DPROBE_QKV144 to check transposed QKVG against cuBLAS (3008 3072 768).
 // Add -DPROBE_SHORT for 200-token QKVG or output (1008 3072 768 or 1008 768 768).
 // Add -DPROBE_QKV to compare persistent QKVG against cuBLAS at 1312, 2624, 3920 and 6528 rows.
@@ -180,9 +181,23 @@ int main(int argc, char** argv) {
   // Catch a direct store escaping the last partially filled tile.
   const size_t guard = 192 * N;
   auto x = alloc(X * R), w = alloc(W * R), wt = alloc(W * R), y = alloc(Y + guard);
+#ifdef PROBE_MIX144
+  if (M < 1888 || K != 768 || N != 3072) return 2;
+  uint8_t *x8, *w8;
+  CK(cudaMalloc(&x8, X * R));
+  CK(cudaMalloc(&w8, W / 2 * R));
+  std::vector<uint8_t> v(X), vg(W / 2);
+  arms.push_back({"mixed144", nullptr});
+#endif
   std::mt19937 g(114);
   std::vector<half> a(X), b(W), t(W), base(Y), got(Y);
+#ifdef PROBE_MIX144
+  // Small binary fractions exact in both formats isolate layout, scaling
+  // and ring phase bugs. Check rounding effects in full model runs.
+  auto rnd = [&]() { return __float2half(float(int(g() % 15) - 7) / 64.f); };
+#else
   auto rnd = [&]() { return __float2half(std::uniform_real_distribution<float>(-0.125f, 0.125f)(g)); };
+#endif
   for (auto& v : a) v = rnd();
   for (int i = 0; i < K; ++i)
     for (int j = 0; j < N; ++j) {
@@ -194,13 +209,26 @@ int main(int argc, char** argv) {
 #endif
       t[dest * K + i] = b[i * N + j] = rnd();
     }
+#ifdef PROBE_MIX144
+  for (size_t i = 0; i < X; ++i) v[i] = __nv_fp8_e4m3(float(a[i]) * 16.f).__x;
+  for (size_t i = 0; i < W / 2; ++i) vg[i] = __nv_fp8_e4m3(float(t[i + W / 2]) * 16.f).__x;
+#endif
   for (int i = 0; i < R; ++i) {
+#ifdef PROBE_MIX144
+    CK(cudaMemcpy(x8 + i * X, v.data(), X, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(w8 + i * W / 2, vg.data(), W / 2, cudaMemcpyHostToDevice));
+#endif
     CK(cudaMemcpy(x + i * X, a.data(), 2 * X, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(w + i * W, b.data(), 2 * W, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(wt + i * W, t.data(), 2 * W, cudaMemcpyHostToDevice));
   }
   for (auto& arm : arms) {
-    auto call = [&](int i) { arm.run(x + i * X, (arm.run == ref ? w : wt) + i * W, y, M, N, K); };
+    auto call = [&](int i) {
+#ifdef PROBE_MIX144
+      if (!arm.run) return launchMixedQkv144(x + i * X, wt + i * W, x8 + i * X, w8 + i * W / 2, y, M, 1.f / 256);
+#endif
+      arm.run(x + i * X, (arm.run == ref ? w : wt) + i * W, y, M, N, K);
+    };
     CK(cudaMemsetAsync(y, 0xff, (Y + guard) * 2, STREAM));
     call(0);
     CK(cudaStreamSynchronize(STREAM));

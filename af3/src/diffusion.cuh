@@ -735,6 +735,19 @@ __global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, f
 // Keep the narrow stores out of every half-only specialization.
 // The maximum spans the 768 values of a single normalized sample row.
 inline LF_TLS bool AF3_HYBRID_QKV = false;
+// The compact normalization already holds the affine result in FP32.
+// Split it into two views before rounding, without reading it back.
+struct FixedVGOutput {
+  uint8_t* bytes;
+  __device__ __forceinline__ void store(float (&v)[2][4], size_t base, int, int) const {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const __nv_fp8x2_e4m3 lo(make_float2(v[h][0] * 16.f, v[h][1] * 16.f));
+      const __nv_fp8x2_e4m3 hi(make_float2(v[h][2] * 16.f, v[h][3] * 16.f));
+      *reinterpret_cast<uint32_t*>(bytes + base + h * 128) = lo.__x | (uint32_t(hi.__x) << 16);
+    }
+  }
+};
 struct VGOutput {
   uint8_t* bytes;
   float* invScale;
@@ -2067,6 +2080,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   constexpr bool compact = false;
 #endif
   auto* residual = compact ? scratch<__nv_bfloat16>("dt.residual", (size_t)krows * C) : nullptr;
+  const bool mixQkv = compact && fl90::obScale32 && fp8TriHopper() && tokenQkv && transposeQkv &&
+      rows144 >= 14 && !getenv("AF3_DISABLE_MIX144");
+  uint8_t* mixInput = mixQkv ? scratch<uint8_t>("dt.mixInput", prows * C) : nullptr;
+  if (mixQkv) zeroOnce(mixInput, prows * C);
   const bool wideNorm = compact && n <= 640 && ldr % 8 == 0 && ldn % 8 == 0 &&
       !getenv("AF3_DISABLE_NORM8");
   const bool fiveNorm = wideNorm && wideChain && wave160 && !getenv("AF3_DISABLE_NORM5");
@@ -2142,6 +2159,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                          at(g + 2 * C, ldn), at(g + 3 * C, ldn), nr8 ? reinterpret_cast<T*>(nrTn8) : at(tn, C),
                          b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr);
         ADALN_E8B = 0.f;
+      } else if (mixQkv && b > 0) {
+        if constexpr (std::is_same_v<T, half>) {
+          using State = CompactTokenState<true>;
+          auto kernel = gatedAddAdaLnSamplesK<false, false, false, true, FixedVGOutput, false, State>;
+          diffpdl::launch(diffpdl::Norm, kernel, dim3(5, n), 96, 0,
+                          dtRows, State{nullptr, residual}, proj, zPrev, ldr, g, g + C, ldn, x, n,
+                          nullptr, nullptr, nullptr, nullptr, nullptr, FixedVGOutput{mixInput});
+          ef2sat::e8Sat("Mixed VG input", mixInput, (size_t)krows * C);
+        }
       } else if (compact && b > 0) compactNorm(proj, zPrev, g, x, false, 0.f);
       else
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr, ldr,
@@ -2181,6 +2207,23 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               ef2sat::e8Sat("QKV VG weights", w8.first, 1536 * 768);
             }
             dgemm90::launchQkvHybrid(at(x, C), km, hx, w8.first, hs, w8.second, at(qkvg, 4 * Wd), (int)grows);
+            qDone = true;
+          } else if (mixQkv && b > 0) {
+            static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> packed;
+            static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
+            (void)hook;
+            const half* km = ptc::kMajor(Wh(wq), C, 4 * Wd);
+            const half* vg = km + 1536 * 768;
+            auto& w8 = packed[vg];
+            if (!w8.first) {
+              constexpr int count = 1536 * 768;
+              float mx = tri90::absMaxH(vg, count);
+              float scale = mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+              w8 = {tri90_wpool8(count), 1.f / (16.f * scale)};
+              tri90::transW1e4K<<<count / 256, 256, 0, STREAM>>>(vg, w8.first, scale, count);
+              ef2sat::e8Sat("Mixed VG weights", w8.first, count);
+            }
+            dgemm90::launchMixedQkv144(x, km, mixInput, w8.first, qkvg, (int)grows, w8.second);
             qDone = true;
           } else if (transposeQkv) {
             // W @ X^T uses ordinary K-major weights. The shared-memory

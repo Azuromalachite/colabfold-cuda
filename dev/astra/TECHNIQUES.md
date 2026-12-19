@@ -3266,3 +3266,122 @@ The best sample changed at 400 and 1,000 in approximate 8-bit
 and 800 in approximate 16-bit. AF3, AF2 and EF2 gates passed.
 The eight-seed ATP run matched all 123 structure and confidence
 files. Ligand inputs use the fallback and do not test BF16.
+
+### Mixed precision in the 144-row token projection
+
+The earlier hybrid projection uses a single wave of independent
+Q/K and V/gate blocks. For larger inputs the work spans several
+waves. Fable and WARP use a persistent mixed grid on SXM. Here
+the PCIe grid uses the same 144 by 192 tile as our FP16 control,
+with no scheduling table. Both paths compute W times X transposed,
+accumulate in FP32, transpose through shared memory and write
+ordinary half QKVG. Token attention reads the same layout.
+
+Keep Q/K operands in half. The normalization writes a second view
+of its affine result in E4M3 scaled by 16 for V/gate. The V/gate
+weights use a cached power-of-two scale. The first transformer
+block retains its previous half projection. This change only runs
+on eligible 114-SM OpenBind-0 protein inputs with five samples,
+FP8 enabled, `--approx`, compact residuals, and 14, 21, 35, 42
+or 49 row tiles. Use `AF3_DISABLE_MIX144=1` for the previous path.
+The 200 and 800 token fixtures use other schedules.
+
+Each block has one producer warpgroup and three consumers. The
+first weight transfer overlaps residual normalization. A panel
+has 128 bytes per row in either format, covering 64 half or 128
+E4M3 channels. The four-stage ring and output tile use 227,456
+dynamic shared bytes. The kernel uses 128 registers per thread
+and no local memory. Q/K consume twelve panels per tile and
+V/gate consume six. Keep the barrier phases continuous across
+both products. V/gate tiles can start in slot zero or two.
+
+Each product has eight column tiles per row tile. For block b
+of 112, take Q/K tiles starting at b and V/gate tiles starting
+at 111 − b, both with stride 112. With 21 row tiles, each side
+has 168 tiles. Half the blocks take two Q/K and one V/gate tile.
+The others take one Q/K and two V/gate tiles. No block has two
+of both. The same rule works for the seven-wave 1,400 case.
+
+The probe rotates 24 sets of inputs and weights and checks the
+output bytes and guard region against cuBLAS on small binary
+fractions representable in both formats. Conversion happens
+before timing. Full folds include conversion.
+
+```bash
+nvcc -arch=sm_90a -O2 --use_fast_math -std=c++17 -DPROBE_QKV144 -DPROBE_MIX144 dev/probes/dgemm90.cu -lcuda -lcublas -o /tmp/qkv144
+for m in 1888 2000 3008 4000 5008 6000 7008
+do
+  /tmp/qkv144 "$m" 3072 768
+done
+```
+
+All seven probes matched. In microseconds per projection on PCIe,
+
+| Rows | cuBLAS | FP16 144 | Mixed 144 |
+|---:|---:|---:|---:|
+| 1888 | 22.88 | 19.91 | 16.77 |
+| 2000 | 21.52 | 20.22 | 17.12 |
+| 3008 | 30.57 | 30.07 | 25.86 |
+| 4000 | 43.90 | 40.64 | 32.34 |
+| 5008 | 54.04 | 50.66 | 43.46 |
+| 6000 | 65.57 | 61.96 | 51.17 |
+| 7008 | 75.12 | 68.76 | 58.90 |
+
+At 600 and 1,400 tokens, each product issues twice the padded
+row count times 1,536 times 768 FLOPs. At 743 and 1,407 TFLOP/s
+for half and E4M3 respectively, the combined compute floors are
+14.60 and 34.00 µs. Cold traffic for both activation views,
+both weight sets and half output at 1,949 GB/s read and
+1,986 GB/s write gives 14.68 and 31.78 µs. CUPTI medians in
+production were 30.46 and 69.25 µs, 2.09× and 2.04× the compute
+floors. The half medians were 36.58 and 83.91 µs. Including
+the unchanged first block, projection time per fold went from
+177.50 to 149.50 ms and from 403.15 to 335.41 ms. Normalization
+for the 4,600 mixed launches cost an extra 7.98 and 11.37 ms.
+
+Paired approximate 8-bit folds against 831c0d2f used two resident
+workers with one warmup each and two timed requests per arm in
+reversed order. At 800 the dispatch is unchanged and the small
+difference is run variation.
+
+| Tokens | Diffusion ms saved | Wall ms saved |
+|---:|---:|---:|
+| 400 | 21.75 | 22.17 |
+| 600 | 29.80 | 29.70 |
+| 800 | -0.70 | 5.44 |
+| 1000 | 44.65 | 45.71 |
+| 1200 | 57.50 | 69.59 |
+| 1400 | 58.70 | 63.50 |
+
+On 600 and 1,000 tokens, eight paired seeds with five samples
+each changed mean chain pLDDT by +0.078 and +0.109. Standard
+errors of the paired differences were 0.060 and 0.035. Baseline
+standard deviations across seeds were 0.332 and 0.369. Mean
+pTM and ipTM changes from rounded sample summaries were within
+0.001. No new V/gate input or weight bytes hit the E4M3 ceiling
+at 600, 1,000 or 1,400 tokens.
+
+Independent sweep on H100 PCIe at 350 W. Wall milliseconds
+average resident requests two and three versus 28175e1d. Seed 1,
+three recycles, 200 steps, five samples and 1,024 MSA rows.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 435.63 | 486.20 | 427.81 | 483.38 |
+| 400 | 1643.77 | 955.26 | 1100.25 | 895.10 | 1077.52 |
+| 600 | 3106.51 | 1715.62 | 1956.03 | 1499.29 | 1853.27 |
+| 800 | 5164.52 | 2768.70 | 3187.82 | 2421.54 | 3000.38 |
+| 1000 | 7938.60 | 4107.50 | 4714.85 | 3437.12 | 4361.12 |
+| 1200 | 11492.65 | 5884.92 | 6776.73 | 4864.27 | 6236.59 |
+| 1400 | 16152.59 | 8038.15 | 9375.27 | 6503.08 | 8584.26 |
+| Geomean | 1.0000× | 1.8312× | 1.5974× | 2.0922× | 1.6891× |
+
+Approximate 8-bit improved 1.24% against 831c0d2f. The 600
+baseline had an unusually slow wall time. Prefer the paired
+measurements for attribution. All other modes moved by less
+than 0.1% and use the same arithmetic as before. All 437 OB0
+hashes outside the five affected cases and all 380 AF3 hashes
+matched. On the five changed cases mean chain pLDDT moved by
++0.044 to +0.318. The best sample changed at 1,000 tokens.
+AF3, AF2 and EF2 gates passed. The ATP fallback matched all 123
+structure and confidence files over eight seeds.
