@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 void require(bool ok, const char* message) {
@@ -42,23 +43,37 @@ extern "C" cublasStatus_t cublasLtMatmul(
     return call(handle, op, alpha, a, A, b, B, beta, c, C, d, D, plan, work, bytes, stream);
   };
   // One model, one shape and one mode per worker. ASTRA retains plan
-  // descriptors for the life of the server. Match its BF16 TN call.
+  // descriptors for the life of the server. The BF16 path shares an
+  // input descriptor. FP8 creates two descriptors for equal shapes.
   static thread_local cublasLtMatmulDesc_t selected = nullptr;
   static thread_local cublasLtMatmulAlgo_t plan;
   if (selected && selected == op) return run(&plan);
-  if (!algo || !A || A != B || C != D || bytes ||
+  if (!algo || !A || !B || !D || C != D || bytes) return run(algo);
+  static const bool fp8 = [] {
+    const char* kind = std::getenv("ASTRA_TRI_INPUT");
+    require(kind && (!std::strcmp(kind, "FP8") || !std::strcmp(kind, "BF16")), "unknown input type");
+    return !std::strcmp(kind, "FP8");
+  }();
+  const auto type = fp8 ? CUDA_R_8F_E4M3 : CUDA_R_16BF;
+  if ((!fp8 && A != B) ||
       attr<int>(A, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT) != 128 ||
-      attr<cudaDataType>(A, CUBLASLT_MATRIX_LAYOUT_TYPE) != CUDA_R_16BF ||
+      attr<int>(B, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT) != 128 ||
+      attr<int>(D, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT) != 128 ||
+      attr<cudaDataType>(A, CUBLASLT_MATRIX_LAYOUT_TYPE) != type ||
+      attr<cudaDataType>(B, CUBLASLT_MATRIX_LAYOUT_TYPE) != type ||
       attr<cudaDataType>(D, CUBLASLT_MATRIX_LAYOUT_TYPE) != CUDA_R_16BF) return run(algo);
   const auto n = attr<uint64_t>(A, CUBLASLT_MATRIX_LAYOUT_ROWS);
   if (n != attr<uint64_t>(A, CUBLASLT_MATRIX_LAYOUT_COLS) ||
+      n != attr<uint64_t>(B, CUBLASLT_MATRIX_LAYOUT_ROWS) ||
+      n != attr<uint64_t>(B, CUBLASLT_MATRIX_LAYOUT_COLS) ||
+      attr<int64_t>(A, CUBLASLT_MATRIX_LAYOUT_LD) != attr<int64_t>(B, CUBLASLT_MATRIX_LAYOUT_LD) ||
       n != attr<uint64_t>(D, CUBLASLT_MATRIX_LAYOUT_ROWS) ||
       n != attr<uint64_t>(D, CUBLASLT_MATRIX_LAYOUT_COLS)) return run(algo);
   require(!selected, "multiple matching descriptors");
   cudaStreamCaptureStatus status;
   require(cudaStreamIsCapturing(stream, &status) == cudaSuccess && status == cudaStreamCaptureStatusNone,
           "first matching call was already captured");
-  const char* target = std::getenv("ASTRA_BF16_TILE");
+  const char* target = std::getenv("ASTRA_TRI_TILE");
   require(target != nullptr, "missing tile argument");
   const int want = std::atoi(target);
   plan = *algo;

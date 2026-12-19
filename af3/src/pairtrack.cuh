@@ -1368,7 +1368,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                      n >= 896 && n <= 1400 && !getenv("AF3_DISABLE_TRI_FAST_ACCUM")) {
             // Use the padded contraction width to select a zero-workspace
             // plan. Leave the existing accumulator in place on short grids.
-            const int tile = (np8 == 1024 || np8 == 1408) ? 201 : 0;
+            const bool padded1200 = np8 == 1200 && pitch == 1280;
+            const int tile = (np8 == 1024 || np8 == 1408 || padded1200) ? 201 : 0;
             fp8GemmTN(np8, np8, np8, alpha, right, pitch, abStride, left, pitch, abStride, pb, np8, cs8,
                       C, CUDA_R_16BF, 0.f, tile, true);
 #endif

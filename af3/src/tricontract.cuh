@@ -115,10 +115,13 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     pl.lc = layout(fp8Out ? CUDA_R_16BF : ct, m, n, ldc, sC);
     pl.ld = fp8Out ? layout(ct, m, n, ldc, sC) : pl.lc;
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
-    cublasLtMatmulHeuristicResult_t res[4]; int got = 0;
+    // On the 1200-wide AF3 and OpenBind-0 contraction the unsplit 176x128
+    // plan is fifth on CUDA 12.8. Retain the first plan on a miss.
+    const int limit = tile == 201 && m == 1200 ? 8 : 4;
+    cublasLtMatmulHeuristicResult_t res[8]; int got = 0;
     for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {      // (no workspace where one suffices: a CUDA graph captures it as it is)
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
+      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, limit, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
         int pick = 0;
         for (int i = 0; tile && i < got; ++i) {
           if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize) continue;

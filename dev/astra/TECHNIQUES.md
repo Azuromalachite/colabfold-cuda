@@ -4129,3 +4129,92 @@ trunk time at 600–1,200. Its separate 8-bit approximate sweep
 measured 2.1227×. The two unchanged short cases ran slower
 in that sweep, so the difference needs a paired comparison
 before attributing it to the kernel.
+
+### Select the 1,200-wide FP8 triangle plan before graph capture
+
+The 114-SM H100 approximate AF3 and OpenBind-0 protein paths
+already pad the input pitch to 1,280 for the 1,200-wide product.
+On CUDA 12.8 the first four fast accumulation candidates miss
+the 176×128 tile. Ask for eight at this width when requesting
+tile 201. The existing matcher still requires algorithm 66,
+stage ID 36, split count 1 and zero workspace. A miss keeps the
+first heuristic result. Default precision, 16-bit paths and
+the accumulation mode are unchanged.
+
+Run the paired probe with the new binary to restore tile 423
+in the second arm. Use 201 against 4d79267b. Omit `--fp8` for
+a BF16-input comparison. Allow enough memory for two workers.
+
+```bash
+flock /tmp/cf-lock python3 dev/probes/triangle_pick.py \
+  --binary ./cf-af3 --bundle "$HOME/.cache/localfold/af3am-openbind0" \
+  --input "$inputs/1200" --fp8 --approx --tile 423
+```
+
+The FP8 path uses separate left and right descriptors. Check both
+input types, widths, pitches and batch counts and the BF16 destination
+before overriding the plan. The helper works on one shape per worker,
+uses unsplit library candidates and verifies identical output files
+on two warm-ups and eight alternating measured calls.
+
+Using 4d79267b, tile 201 saved 16.94 and 10.17 ms of OpenBind-0
+wall time in opposite orders. A third run using the published probe
+saved 20.08 ms. AF3 saved 45.26 ms. The same worker experiment with
+256 bytes of workspace and unchanged tiles switched the 1,024-wide
+FP8 kernel away from static scheduling, with little wall benefit.
+At 800, 1,000 and 1,200, extra workspace cost 5.87, 6.98 and
+7.40 ms respectively on default 16-bit OpenBind-0. At 1,400
+in default 8-bit, replacing tile 29 with tile 20 lost 18.82 ms.
+
+The production binaries ran in order ABBAABABBA, discarding the
+first request per binary. At 1,200 tokens in 8-bit approximate mode,
+OpenBind-0 wall time fell from 4,748.46 to 4,733.74 ms and AF3
+from 9,637.48 to 9,618.99 ms. Trunk savings were 6.35 and 29.95 ms
+respectively. All files matched on all 20 requests. Ten OpenBind-0
+requests switching modes in both orders also matched. Tracing
+confirmed tile 201 with approximation and 29 by default.
+
+#### OpenBind-0
+
+Wall times in ms for repeated 5CAJ crops, four passes, 1,024 MSA
+rows, 200 steps, five samples and seed 1. Average calls two and
+three against default main 28175e1d. The separate sweep saved only
+2.12 ms at 1,200 in approximate 8-bit. Across all seven lengths
+that mode fell from 2.1284× to 2.1234×, including variation on
+six unchanged shapes. Treat the paired result as a local gain.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 429.79 | 484.35 | 419.34 | 480.32 |
+| 400 | 1643.77 | 951.60 | 1096.77 | 879.25 | 1073.43 |
+| 600 | 3106.51 | 1714.62 | 1956.50 | 1506.96 | 1853.32 |
+| 800 | 5164.52 | 2764.87 | 3170.36 | 2378.73 | 2998.08 |
+| 1000 | 7938.60 | 4101.68 | 4708.94 | 3377.44 | 4347.96 |
+| 1200 | 11492.65 | 5911.29 | 6782.07 | 4796.97 | 6241.00 |
+| 1400 | 16152.59 | 8036.69 | 9382.21 | 6363.26 | 8577.22 |
+| Geomean | 1.0000× | 1.8355× | 1.6002× | 2.1234× | 1.6924× |
+
+All 532 files matched 4d79267b, and all 123 ATP fallback files
+matched the prior ligand run. AF2, EF2 and AF3 gates passed.
+
+#### AF3
+
+The table uses logged total times. It spans other commits since
+9088b383, so only the paired test above isolates the tile change.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched 9088b383 in all 28 cases.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 561.30 | 632.50 | 547.00 | 628.20 |
+| 400 | 2683.30 | 1449.10 | 1678.00 | 1383.80 | 1657.40 |
+| 600 | 5493.60 | 2887.85 | 3336.40 | 2513.05 | 3175.20 |
+| 800 | 9790.20 | 5019.50 | 5827.70 | 4237.55 | 5493.00 |
+| 1000 | 15623.00 | 7856.50 | 9125.45 | 6410.20 | 8382.35 |
+| 1200 | 23465.00 | 11808.45 | 13724.25 | 9537.00 | 12506.05 |
+| 1400 | 33648.50 | 16646.35 | 19385.20 | 13066.05 | 17610.30 |
+| Geomean | 1.0000× | 1.9084× | 1.6514× | 2.2139× | 1.7490× |
+| Change vs 9088b383 | | +0.77% | +0.54% | +1.56% | +0.74% |

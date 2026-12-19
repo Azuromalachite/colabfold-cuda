@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare unsplit BF16 triangle tiles in one resident AF3 or OpenBind-0 binary."""
+"""Compare unsplit BF16 or FP8 triangle tiles in one resident AF3 or OpenBind-0 binary."""
 import argparse
 from contextlib import ExitStack
 import os
@@ -23,6 +23,7 @@ def main():
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--family", choices=["af3", "openbind0"], default="openbind0")
     parser.add_argument("--approx", action="store_true")
+    parser.add_argument("--fp8", action="store_true", help="compare FP8 inputs with BF16 output")
     parser.add_argument("--tile", type=int, required=True)
     parser.add_argument("--reverse", action="store_true")
     args = parser.parse_args()
@@ -32,6 +33,7 @@ def main():
     if not nvcc:
         parser.error("add the CUDA toolkit bin directory to PATH")
     cuda = Path(nvcc).resolve().parents[1]
+    kind = "FP8" if args.fp8 else "BF16"
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         lib = Path(tmp) / "pick.so"
         subprocess.run(["g++", "-std=c++17", "-O2", "-fPIC", "-shared", Path(__file__).with_suffix(".cpp"),
@@ -43,11 +45,13 @@ def main():
             path.mkdir()
             log = path / "server.log"
             command = [args.binary.resolve(), "-", f"--bundle={args.bundle.resolve()}", f"--family={args.family}",
-                       "--fold", "--fast", "--no-fp8", f"--serve={path}"]
+                       "--fold", "--fast", f"--serve={path}"]
+            if not args.fp8:
+                command.append("--no-fp8")
             if args.approx:
                 command.append("--approx")
             proc = subprocess.Popen(command, stdout=stack.enter_context(log.open("w")), stderr=subprocess.STDOUT,
-                                    env=dict(os.environ, LD_PRELOAD=str(lib), ASTRA_BF16_TILE=str(tile)))
+                                    env=dict(os.environ, LD_PRELOAD=str(lib), ASTRA_TRI_TILE=str(tile), ASTRA_TRI_INPUT=kind))
             stack.callback(stop, proc)
             workers[arm] = proc, path
             wait_for(proc, path, lambda: "serving" in log.read_text())
@@ -71,7 +75,7 @@ def main():
                 text = (path / f"{i}.log").read_text()
                 matches = re.findall(r"triangle_pick width=(\d+) pitch=(\d+) tile=(\d+)", text)
                 if len(matches) != 1:
-                    raise RuntimeError(f"Expected one BF16 triangle plan in {arm}, found {matches}")
+                    raise RuntimeError(f"Expected one {kind} triangle plan in {arm}, found {matches}")
                 plans[arm] = matches[0]
                 print(arm, "width, pitch, tile", plans[arm], flush=True)
                 if i and (plans["A"][:2] != plans["B"][:2] or int(plans["B"][2]) != args.tile or
