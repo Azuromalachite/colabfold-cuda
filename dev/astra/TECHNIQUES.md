@@ -637,6 +637,22 @@ a closing brace in column zero. Run the CPU checks after editing it.
 python3 -m unittest dev.astra.test_split_build
 ```
 
+With the transposed column path, a clean CUDA 12.8 build took
+340.57 s on the same host. Editing token attention and the FP8
+GLU body together took 5.98 s including linking. Restoring them
+took 5.97 s. A token and grid attention edit took 17.26 s and
+restoring it took 17.79 s. Changes to `gin90.cuh`, `tout90.cuh`
+and `goutggin90.cuh` still rebuild the driver.
+
+To check the shared error flag, a scratch overlay forced the
+transposed attention kernel to set `p.pvBad` in block zero.
+The driver rejected a 600-token approximate fold. Restoring the
+kernel completed all 11 passes and 200 steps with five samples.
+The driver object hash stayed fixed. The driver owns the device
+allocation and the per-thread host pointer. The launcher passes
+that address in the kernel parameters so all modules write to
+the same allocation.
+
 Observed wall times on 24 logical CPUs, including dependency checks
 and linking for the incremental runs, with bf1f792d as the control.
 
@@ -2201,3 +2217,74 @@ old 8-bit `--approx` path at 600, 800, 1,000, 1,200 and 1,400 tokens
 were −0.05, +0.28, +0.57, +0.45 and −0.09 points. Across individual
 seeds they ranged from −0.61 to +1.72. These are confidence changes
 on the local panel. They do not measure structural accuracy.
+
+## 12. Reuse the row value buffer for column attention
+
+The fused row output and column input kernel already computes the
+new pair, Q, K, V and bias. The usual warpgroup holds one a and
+64 consecutive b positions in the pair array. That gives it only
+one key for each column. Following WARP's transposed tile approach,
+load **64 positions along a at fixed b** instead. This changes
+which positions a warpgroup owns without changing the order of
+the channels in the normalization or the matrix products.
+
+The pair and gathered input maps take boxes of 64 channels by
+one b by 64 a. Write Q and K into the existing column buffer with
+a contiguous group of 64 keys. Both projections call the same
+`gin90::packTransposedV` helper. Keep the original bias coordinates
+by reversing the swap flag when the two tile axes exchange roles.
+
+Column projection follows row attention on the same stream. Pass
+the consumed row V pointer directly to the new producer. This
+avoids a second allocation and limits the new kernel to full grids
+that already used the transposed 8-bit `--approx` row path.
+Set `AF3_DISABLE_COL_PV8T=1` for row only or `AF3_DISABLE_PV8T=1`
+for the original FP16 probability and value products on both axes.
+
+The last column tile still writes a full 64 keys. In particular,
+a 1–16 position tail cannot leave part of the final 32-key MMA
+reading stale bytes. The consumer masks padded scores. Run
+`bash dev/probes/quad_balance.sh` for the CPU coverage check over
+577–1400 tokens. The direct column prototype matched 133 files
+against a separate GPU conversion across the five affected sweep
+sizes, 783 and 1305. The latter two have 15 and 25 live keys in
+the last tile.
+
+### Where the time went
+
+At 1400 tokens the production CUPTI trace recorded 592 launches
+of the fused projection. Their total **increased** from 1025 to
+1050 ms. Combined row and column attention fell from 4238 to
+3793 ms over 1184 launches. A projection-only benchmark would
+have rejected the change. These traced totals include run-to-run
+variation. Use untraced whole folds for the headline.
+
+For the projection, five 128×128 products plus the eight-channel
+bias over 1400×1408 positions give a 440 µs tensor floor at
+743 TFLOP/s. Reading the pair and gathered inputs takes 512 bytes
+per position. Writing the pair, Q, K and bias takes 520 bytes per
+position, plus 128 bytes per padded position for V. If these
+arrays stream through HBM, the local read and write rates give
+1155 µs. The median 1778 µs is 1.54× that bandwidth estimate.
+For attention, four heads, 1400 rows, 1408 padded queries and
+keys, and widths 32 and 40 at 1407 TFLOP/s give a 1136 µs tensor
+floor. The measured median of 3211 µs is 2.83× this floor, which
+excludes softmax, synchronization and memory traffic.
+
+Changing the tile that varies fastest shifted trunk time by
+less than 4 ms per fold at 600, 1000 and 1400. Keep consecutive
+b positions on successive warpgroups. Prefetching the gathered
+input saved 3.25, 14.55 and 2.25 ms of trunk time at those lengths
+in one paired trial. Both variants used 254 registers and zero
+stack bytes. The prefetch effect was small relative to the change
+in the attention product.
+
+Across the seven-size production sweep, the 8-bit `--approx`
+geomean moved from 2.12758× to 2.16163× versus main. The five
+affected sizes saved 30, 91, 160, 298 and 434 ms per fold. Over
+seeds 0–3 the direct path reproduced all 380 output files from
+the separate conversion. Against the previous row-only arithmetic,
+mean chain pLDDT changed by −0.23, +0.27, −0.30, −0.14 and −0.24
+points respectively. These are local confidence measurements.
+The 601-token ATP control stays outside the protein-only path and
+matched all 123 files over eight seeds.

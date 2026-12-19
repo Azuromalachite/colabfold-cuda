@@ -19,6 +19,29 @@ CPP
   sed -n '/^template<bool ROW_HEADS, int BQ>/,/^}/p' af3/src/flashpv90.cuh
   sed -n '/^template<int Q, int H, int P>/,/^}/p' af3/src/flashpv90.cuh
   cat <<'CPP'
+// The column producer writes a complete 64-key tile even if only
+// one key is live. Check each scratch tile has exactly one owner.
+bool checkColumns(int n) {
+  constexpr bool EDGE = false, VT = true;
+  constexpr int stride = 2 * 114;
+  struct { int n, tilesRow, bodyTiles; } p{n, (n + 63) / 64, 0};
+  const int count = n * p.tilesRow;
+  std::vector<unsigned char> seen(count);
+  for (int first = 0; first < stride; ++first) {
+CPP
+  sed -n '/^  auto tileCoords = /,/^  };/p' af3/src/goutggin90.cuh
+  cat <<'CPP'
+    for (int k = 0; first + k * stride < count; ++k) {
+      int a = -1, b = -1;
+      bool edge = true;
+      tileCoords(k, a, b, edge);
+      if (edge || a < 0 || a >= n || a % 64 || b < 0 || b >= n) return false;
+      if (seen[b * p.tilesRow + a / 64]++) return false;
+    }
+  }
+  return std::all_of(seen.begin(), seen.end(), [](unsigned char x) { return x == 1; });
+}
+
 // Simulate the byte shuffle and the 64-byte TMA swizzle of one
 // 128-channel V tile. Use two passes to identify all 8192 source bytes.
 unsigned __byte_perm(unsigned a, unsigned b, unsigned mask) {
@@ -50,7 +73,7 @@ bool checkValues() {
           const unsigned z = source(lane);
           auto __shfl_xor_sync = [&](unsigned, unsigned, int distance) { return source(lane ^ distance); };
 CPP
-  sed -n '/const unsigned other = __shfl_xor_sync(~0u, z, 4)/,/reinterpret_cast<unsigned\*>(Ys + c \* 64/p' af3/src/tout90.cuh
+  sed -n '/const unsigned other = __shfl_xor_sync(~0u, z, 4)/,/reinterpret_cast<unsigned\*>(Ys + c \* 64/p' af3/src/gin90.cuh
   cat <<'CPP'
         }
     for (int channel = 0; channel < 128; ++channel)
@@ -92,6 +115,11 @@ CPP
 }
 
 int main() {
+  for (int n = 577; n <= 1400; ++n) if (!checkColumns(n)) {
+    fprintf(stderr, "invalid column tile at n=%d\n", n);
+    return 21;
+  }
+  puts("Checked column tile coverage at all 824 lengths");
   if (!checkValues()) return 20;
   puts("Checked all 8192 transposed value bytes");
   constexpr int grid = 114;

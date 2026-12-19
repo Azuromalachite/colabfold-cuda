@@ -36,6 +36,10 @@ struct ParamsGG {
   float q8s, vs;
 };
 
+// Read 64 consecutive a positions for one b. Each warpgroup then owns
+// one complete tile of keys for the next (column) attention.
+struct ParamsGGVT : ParamsGG {};
+
 struct ParamsGGE : ParamsGG {
   CUtensorMap mxEdge;   // gathered f16 [n][n][C]: box {64, 16, 4}, 128B swizzle
   CUtensorMap mpEdge;   // pair bf16 [n][n][C]: box {64, 16, 4}, 128B swizzle
@@ -59,6 +63,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #if LF_GIN90
   using namespace tr90;
   using L = LayGG;
+  constexpr bool VT = std::is_same_v<PT, ParamsGGVT>;
   constexpr bool EDGE = std::is_same_v<PT, ParamsGGE>;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sWout = smem + L::WOUT_O;
@@ -100,6 +105,12 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 
   auto tileCoords = [&](int k, int& ar, int& b0, bool& isEdge) {
     const int t = first + k * stride;
+    if constexpr (VT) {
+      isEdge = false;
+      ar = (t / p.n) * 64;
+      b0 = t % p.n;
+      return;
+    }
     if constexpr (EDGE) {
       if (t < p.bodyTiles) { isEdge = true; ar = t * 4; b0 = p.tilesRow * 64; return; }
       const int tb = t - p.bodyTiles;
@@ -131,6 +142,13 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
                        :: "r"(sXYu + sl * 8192u), "l"(&p.mxEdge), "r"(su(xFull + cw)), "r"(64 * sl), "r"(b0), "r"(ar) : "memory");
         return;
       }
+    }
+    if constexpr (VT) {
+#pragma unroll
+      for (int sl = 0; sl < 2; ++sl)
+        asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
+                     :: "r"(sXYu + sl * 8192u), "l"(&p.mx), "r"(su(xFull + cw)), "r"(64 * sl), "r"(b0), "r"(ar) : "memory");
+      return;
     }
     tma3(sXYu,         &p.mx, xFull + cw,  0, ar * p.n + b0);
     tma3(sXYu + 8192u, &p.mx, xFull + cw, 64, ar * p.n + b0);
@@ -393,6 +411,18 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         }
         return;
       }
+      if constexpr (VT) if (blk == 2) {
+        gin90::packTransposedV(Ys, acc, p.vs, wiw, g, q);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        barSync(1 + cw);
+        if (issuer) {
+          asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                       :: "l"(&p.mo), "r"(su(Ys)), "r"(0), "r"(ar * 2), "r"(b0) : "memory");
+          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        }
+        return;
+      }
+
       const float vs = blk == 2 ? p.vs : 1.f;
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
@@ -459,11 +489,13 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     epiStore(2, accA, true, false);
     wgWait0();
     fenceF(ab);
-    const int i = ar + ((EDGE && isEdge) ? wiw : 0);
+    // Bias is indexed by the original pair coordinates, independently
+    // of which axis spans the tile. The host flips p.swap for VT.
+    const int i = VT ? b0 : ar + ((EDGE && isEdge) ? wiw : 0);
     if (q < 2 && i < p.n) {
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
-        const int j = b0 + ((EDGE && isEdge) ? g : (int)rl) + 8 * r;
+        const int j = (VT ? ar : b0) + ((EDGE && isEdge) ? g : (int)rl) + 8 * r;
         if (j < p.n) {
           const int ii = p.swap ? j : i, jj = p.swap ? i : j;
 #pragma unroll
@@ -509,12 +541,22 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
   const bool useEdge = (tail >= 1 && tail <= 16 && n >= 64 && wavesEdge < wavesPlain);
 
   const bool fold = foldBridge && sms == 114 && n >= 200 && n <= 272 && (!k8 || q8);
-  auto fillBase = [&](ParamsGG& p, int tilesRow, int tiles) {
-    p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered,
-                      { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-    p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair,
-                      { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
-                      { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+  auto fillBase = [&](auto& p, int tilesRow, int tiles) {
+    constexpr bool VT = std::is_same_v<std::decay_t<decltype(p)>, ParamsGGVT>;
+    const uint64_t N = n;
+    if constexpr (VT) {
+      // The input and updated pair share [a][b][128] coordinates.
+      p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, {128, N, N},
+                        {256, N * 256}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
+      p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {128, N, N},
+                        {256, N * 256}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
+    } else {
+      p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered,
+                        { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+      p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair,
+                        { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
+                        { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    }
     p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C),
                       { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     if (fold) {
@@ -528,15 +570,25 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
       p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(col.Wq, C, gin90::NQ),
                            { (uint64_t)C, (uint64_t)gin90::NQ, 1 }, { (uint64_t)C * 2, (uint64_t)gin90::NQ * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     }
-    p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, col.out,
-                      { (uint64_t)gin90::NQ, (uint64_t)n, (uint64_t)n },
-                      { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 },
-                      { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
-    if (k8) {
-      p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, col.out,
-                         { (uint64_t)gin90::NQ * 2, (uint64_t)n, (uint64_t)n },
-                         { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 },
-                         { 128, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    if constexpr (VT) {
+      // Q/K are contiguous in a. Use the half-output descriptor slot
+      // for V in [b][key tile][channel][permuted key] order.
+      p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, col.out, {1024, N, N},
+                         {1024, 1024 * N}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+      const uint64_t nt = tilesRow;
+      p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, col.transposedV, {64, 128 * nt, N},
+                        {64, 8192 * nt}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+    } else {
+      p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, col.out,
+                        { (uint64_t)gin90::NQ, (uint64_t)n, (uint64_t)n },
+                        { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 },
+                        { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+      if (k8) {
+        p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, col.out,
+                           { (uint64_t)gin90::NQ * 2, (uint64_t)n, (uint64_t)n },
+                           { (uint64_t)gin90::NQ * 2, (uint64_t)n * gin90::NQ * 2 },
+                           { 128, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
+      }
     }
     if (fold) {
       p.mwb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gin90::foldZeroSumRows(col.Wb, 16, 0, 8, col.g_gin, col.b_gin),
@@ -550,7 +602,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
     p.n = n; p.tilesRow = tilesRow; p.tiles = tiles; p.stride = col.stride;
     p.vs = gin90::vScale(n, sms, k8, q8);
     col.scaledV = p.vs != 1.f;
-    p.swap = swapBias; p.q8s = q8 ? (0.25f * col.qs) : 0.f;
+    p.swap = swapBias != VT; p.q8s = q8 ? (0.25f * col.qs) : 0.f;
   };
 
   // At 272 tokens the pair takes just over 18 MiB of the 50 MiB L2.
@@ -570,6 +622,19 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
     else launchGG<false, false, false>(p, grid);
   };
 
+  // The row kernel has finished reading its V tile on this stream.
+  // Its non-null pointer also proves full-grid scaled 8-bit --approx
+  // eligibility, including AF3_DISABLE_PV8T and the 114-SM check.
+  static const bool allowColVT = !getenv("AF3_DISABLE_COL_PV8T");
+  if (go.transposedV && k8 && q8 && allowColVT) {
+    ParamsGGVT p{};
+    const uint64_t tiles = (n + 63) / 64;
+    col.transposedV = go.transposedV;
+    fillBase(p, tiles, n * tiles);
+    launchGG<true, true, false, true>(p, sms);
+    col.k8 = k8; col.q8 = q8; col.done = true;
+    return true;
+  }
   if (useEdge) {
     ParamsGGE p{};
     const int bodyTilesRow = n / 64, bodyTiles = n * bodyTilesRow, edgeTiles = (n + 3) / 4;

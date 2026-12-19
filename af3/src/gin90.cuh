@@ -25,6 +25,29 @@ inline float vScale(int n, int sms, bool k8, bool q8) {
 #endif
   return 1.f;
 }
+#if LF_GIN90
+// A lane owns two channels at keys g and g+8. Pair it with g^1 to
+// write four keys for one channel in k32 A order. Both orientations
+// issue full tiles, including the masked final partial group.
+TR90_DEVI void packTransposedV(uint8_t* Ys, const float (&acc)[64], float vs, int wiw, int g, int q) {
+  using tr90::packH;
+#pragma unroll
+  for (int nb = 0; nb < 16; ++nb) {
+    const uint32_t f0 = packH(vs * acc[4 * nb], vs * acc[4 * nb + 1]);
+    const uint32_t f1 = packH(vs * acc[4 * nb + 2], vs * acc[4 * nb + 3]);
+    uint16_t x, y;
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(x) : "r"(f0));
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(y) : "r"(f1));
+    const unsigned z = x | (unsigned(y) << 16);
+    const unsigned other = __shfl_xor_sync(~0u, z, 4);
+    const unsigned word = (g & 1) ? __byte_perm(other, z, 0x7351) : __byte_perm(z, other, 0x6240);
+    const int c = nb * 8 + 2 * q + (g & 1);
+    const int k = wiw * 16 + 4 * (g >> 1);
+    *reinterpret_cast<unsigned*>(Ys + c * 64 + (k ^ (((c >> 1) & 3) << 4))) = word;
+  }
+}
+#endif
+
 struct FuseGin {
   bool want = false, done = false, k8 = false, q8 = false;
   const float *g_gin = nullptr, *b_gin = nullptr;

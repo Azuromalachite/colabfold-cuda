@@ -853,24 +853,8 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         }
         return;
       }
-      // A lane owns two channels at keys g and g+8. Pair it with
-      // g^1 to write four keys for one channel in the k32 A order.
-      // The last tile is full width here. Flash masks its padded keys.
       if constexpr (K8 && Q8) if (blk == 2 && p.vt) {
-#pragma unroll
-        for (int nb = 0; nb < 16; ++nb) {
-          const uint32_t f0 = packH(p.vs * acc[4 * nb], p.vs * acc[4 * nb + 1]);
-          const uint32_t f1 = packH(p.vs * acc[4 * nb + 2], p.vs * acc[4 * nb + 3]);
-          uint16_t x, y;
-          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(x) : "r"(f0));
-          asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(y) : "r"(f1));
-          const unsigned z = x | (unsigned(y) << 16);
-          const unsigned other = __shfl_xor_sync(~0u, z, 4);
-          const unsigned word = (g & 1) ? __byte_perm(other, z, 0x7351) : __byte_perm(z, other, 0x6240);
-          const int c = nb * 8 + 2 * q + (g & 1);
-          const int k = wiw * 16 + 4 * (g >> 1);
-          *reinterpret_cast<unsigned*>(Ys + c * 64 + (k ^ (((c >> 1) & 3) << 4))) = word;
-        }
+        gin90::packTransposedV(Ys, acc, p.vs, wiw, g, q);
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + wg);
         if (issuer) {
