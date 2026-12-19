@@ -4218,3 +4218,90 @@ All 19 outputs matched 9088b383 in all 28 cases.
 | 1400 | 33648.50 | 16646.35 | 19385.20 | 13066.05 | 17610.30 |
 | Geomean | 1.0000× | 1.9084× | 1.6514× | 2.2139× | 1.7490× |
 | Change vs 9088b383 | | +0.77% | +0.54% | +1.56% | +0.74% |
+
+### Separate BF16 triangle plans at 800 tokens
+
+On the 114-SM H100 the 800-wide BF16 contraction pads both inputs
+to a pitch of 832. NEON X118's tile 29 remains the default. Under
+`--approx`, request tile 30, keeping tile 421 as the fallback. The
+cache key includes the requested tile, so a resident worker can
+switch modes. Both modes use unsplit zero-workspace plans and the
+same arithmetic as before. FP8 paths are unchanged.
+
+To compare with 1e72ba50, run this on that checkout and repeat
+with `--reverse`. On the new binary use `--tile 421` to restore
+the previous plan. The worker keeps weights resident.
+
+```bash
+flock /tmp/cf-lock python3 dev/probes/triangle_pick.py \
+  --binary ./cf-af3 --bundle "$HOME/.cache/localfold/af3am-openbind0" \
+  --input "$inputs/800" --approx --tile 30
+```
+
+The same-binary OpenBind-0 probe saved 9.05 and 16.74 ms in two
+orders. Replacing the default tile gave mixed results. With separate
+production builds, each worker warmed once before eight alternating
+requests. The trunk gain repeated, while wall time varied by order.
+
+| Model | Order after warm-up | Old wall ms | New wall ms | Trunk saved ms | Wall saved ms |
+|---|---|---:|---:|---:|---:|
+| OpenBind-0 | BAABABBA | 2974.81 | 2939.84 | 6.10 | 34.98 |
+| OpenBind-0 | ABBABAAB | 2979.35 | 2975.06 | 5.77 | 4.28 |
+| AF3 | BAABABBA | 5523.45 | 5520.92 | 0.22 | 2.53 |
+
+Each of the 30 requests reproduced all 19 reference files. Tracing
+confirmed tiles 30 and 29. Ten OpenBind-0 requests switching between
+modes in both directions also matched, as did 123 ATP fallback files.
+
+#### OpenBind-0
+
+Wall times in ms for repeated 5CAJ crops. Four passes, 1,024 MSA
+rows, 200 steps, five samples and seed 1. Average calls two and
+three against default main 28175e1d. The table uses the full sweep
+after updating the C++ submodule for ESMFold2 sample forwarding.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 428.80 | 515.35 | 423.43 | 476.27 |
+| 400 | 1643.77 | 971.59 | 1095.94 | 884.45 | 1073.01 |
+| 600 | 3106.51 | 1712.95 | 1955.59 | 1510.82 | 1854.44 |
+| 800 | 5164.52 | 2766.48 | 3165.30 | 2373.92 | 2990.89 |
+| 1000 | 7938.60 | 4086.90 | 4692.05 | 3412.92 | 4343.88 |
+| 1200 | 11492.65 | 5865.39 | 6782.53 | 4779.53 | 6227.87 |
+| 1400 | 16152.59 | 8011.76 | 9376.83 | 6353.02 | 8559.46 |
+| Geomean | 1.0000× | 1.8346× | 1.5876× | 2.1169× | 1.6963× |
+
+All 532 files matched 1e72ba50. The 800-token approximate 16-bit
+case saved 7.19 ms in this sweep. The default 16-bit geometric mean
+fell from 1.6002× to 1.5876×. One unchanged 200-token request spent
+71.66 ms outside the logged forward time. Seven additional warm calls
+averaged 479.22 ms there, compared with 515.35 ms in the sweep.
+At 400 in default 8-bit, seven more calls averaged 945.59 ms against
+971.59 ms. The table retains the original two-call measurements.
+
+#### AF3
+
+The AF3 sweep used the binary from before the C++ pin refresh.
+The only upstream change was forwarding ESMFold2's sample count
+and updating its help. Comparing the rebuilt AF3 executable with the
+timed binary found identical GPU instructions in all 1,645 text
+sections. The rebuilt AF3, AF2 and EF2 gates passed. The paired
+measurements above give a better estimate of the tile's contribution
+than changes on the other lengths.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched 1e72ba50 in all 28 cases.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 568.70 | 617.20 | 563.90 | 626.20 |
+| 400 | 2683.30 | 1411.80 | 1663.40 | 1414.40 | 1647.60 |
+| 600 | 5493.60 | 2840.55 | 3325.05 | 2518.00 | 3159.85 |
+| 800 | 9790.20 | 4973.70 | 5810.20 | 4233.45 | 5471.85 |
+| 1000 | 15623.00 | 7825.75 | 9117.10 | 6402.35 | 8375.20 |
+| 1200 | 23465.00 | 11786.25 | 13717.85 | 9505.05 | 12492.85 |
+| 1400 | 33648.50 | 16599.55 | 19372.85 | 13024.15 | 17596.20 |
+| Geomean | 1.0000× | 1.9213× | 1.6613× | 2.1995× | 1.7541× |
+| Change vs 1e72ba50 | | +0.68% | +0.60% | -0.65% | +0.29% |

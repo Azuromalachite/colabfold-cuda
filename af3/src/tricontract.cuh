@@ -151,7 +151,7 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
 // Only use unsplit zero-workspace plans offered by the current library.
 // The caller falls back to the ordinary strided batch on a miss.
 inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
-                           const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p, bool prefer29) {
+                           const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p, unsigned preferred) {
   // Keep the previous tile as fallback if the preferred plan is unavailable.
   const int wantTile = np == 800 ? 421 : np == 1200 ? 227 :
                        np == 400 && ldA == 400 ? 333 :
@@ -161,9 +161,9 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
   if (!wantTile) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l, o; cublasLtMatmulAlgo_t algo; bool ok; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
-  static LF_TLS std::map<std::tuple<int, int, int, size_t, size_t, int, bool>, Plan> plans;
+  static LF_TLS std::map<std::tuple<int, int, int, size_t, size_t, int, unsigned>, Plan> plans;
   if (!lt) CB(cublasLtCreate(&lt));
-  const auto key = std::make_tuple(np, ldA, ldC, csA, csC, C, prefer29);
+  const auto key = std::make_tuple(np, ldA, ldC, csA, csC, C, preferred);
   auto it = plans.find(key);
   if (it == plans.end()) {
     Plan pl{};
@@ -190,12 +190,12 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
       if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
       uint32_t tile = 0, splitk = 1; size_t sz = 0;
       if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS &&
-          ((prefer29 && tile == 29) || (!pl.ok && tile == (uint32_t)wantTile)) &&
+          ((preferred && tile == preferred) || (!pl.ok && tile == (uint32_t)wantTile)) &&
           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
           splitk <= 1) {
         pl.algo = res[i].algo;
         pl.ok = true;
-        if (!prefer29 || tile == 29) break;
+        if (!preferred || tile == preferred) break;
       }
     }
     it = plans.emplace(key, pl).first;
