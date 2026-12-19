@@ -485,12 +485,24 @@ static void checkPersistentUp() {
 #include "wide_qkv.cuh"
 #endif
 
+#ifdef CHECK_SHORT_FFN
+#include "short_ffn.cuh"
+#endif
+
 int main(int argc, char** argv) {
   const bool checkUp = argc == 2 && !strcmp(argv[1], "check-up");
-  if (!checkUp && argc != 3) return 2;
+#ifdef CHECK_SHORT_FFN
+  const bool shortFfn = argc == 2 && !strcmp(argv[1], "short-ffn");
+#else
+  const bool shortFfn = false;
+#endif
+  if (!checkUp && !shortFfn && argc != 3) return 2;
   CK(cudaStreamCreate(&STREAM));
   CK(cudaDeviceGetAttribute(&tri90::sms, cudaDevAttrMultiProcessorCount, 0));
   if (tri90::sms != 114) { fprintf(stderr, "requires 114 SMs\n"); return 2; }
+#ifdef CHECK_SHORT_FFN
+  if (shortFfn) return checkShortFfn();
+#endif
 #ifdef CHECK_WIDE_QKV
   if (!strcmp(argv[1], "wide-qkv")) return checkWide(atoi(argv[2]));
 #endif

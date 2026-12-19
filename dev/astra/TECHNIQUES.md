@@ -2457,3 +2457,82 @@ On CUDA 12.8 two simultaneous body edits took 3.4–3.6 seconds to build
 and link. At 600 tokens two folds launched the replacements 2,368 and
 88 times with zero calls to the original names. All 19 outputs matched.
 Restoring both bodies reproduced the original kernel machine code.
+
+### Match both short feed-forward grids to 114 SMs
+
+For the AF3 five-sample, 16-bit path with 1,008 padded rows,
+use the 144-row up projection suggested by NEON. Seven row tiles
+and 16 channel tiles make 112 blocks. The down projection takes
+nine 112-row tiles and twelve 64-channel tiles, or 108 blocks.
+Both issue one weight tile before waiting for the previous grid.
+The down projection uses the same FP32 accumulation order as the
+existing short output projection, with 1,536 input channels.
+
+A synthetic graph rotated 24 weight sets through each pair of
+projections. Each of 16 blocks timed the four choices in forward
+and reverse order with a rotating starting point. Each timing
+covered 40 graph launches. All 24 output matrices matched cuBLAS
+byte for byte with the original up projection as reference.
+
+| Up | Down | Median µs per pair |
+|---|---|---:|
+| Streaming | cuBLAS NN | 27.48 |
+| Streaming | 112 rows | 24.72 |
+| 144 rows | cuBLAS NN | 23.69 |
+| 144 rows | 112 rows | 21.90 |
+
+At 743 TFLOP/s the tensor floors are 6.40 µs for the up projection
+and 3.20 µs for the down projection. The combined time is 2.28×
+the tensor floor including the gate, stores and launch costs.
+In a separate overlap control, enabling programmatic dependent
+launch on the same down kernel saved a median 2.02 µs per pair.
+With the 192-row streaming up projection, the down kernel lost
+to cuBLAS at 2,000 and 6,000 rows in all 16
+blocks. The production selection stays at 1,008 rows.
+
+Set `AF3_DISABLE_SHORT_UP=1` or `AF3_DISABLE_SHORT_DOWN=1`
+before startup to restore each original projection independently.
+
+Run the four-way comparison on an idle 114-SM H100 with
+`CHAIN_LOCK=/tmp/cf-lock bash dev/probes/diff_chain.sh short-ffn`.
+The output gives one row of microseconds per block. The combined
+schedule won all 16 blocks against each of the other three choices.
+
+At 400 tokens the active baseline actually streams 128 rows
+per block. Replacing that projection alone with the 144-row
+kernel saved 0.95 ms in default and 0.30 ms in approximate
+16-bit development folds. The latter won only four of eight
+blocks. The production version keeps the 128-row kernel here.
+
+At 200 tokens the production comparison used 16 timed calls per
+binary after warmup. Each pair of ABBA and BAAB blocks balanced
+the order. Each mode matched all 19 files from a7eaf4ee.
+
+| 16-bit mode | a7eaf4ee ms | Both projections ms | Faster blocks |
+|---|---:|---:|---:|
+| Default | 650.30 | 636.50 | 7/8 |
+| Approximate | 646.95 | 634.00 | 7/8 |
+
+Only the 200-token 16-bit cases use the new schedule in this sweep.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched a7eaf4ee in all 28 cases.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 570.30 | 635.10 | 549.20 | 633.40 |
+| 400 | 2683.30 | 1457.20 | 1685.30 | 1408.30 | 1678.80 |
+| 600 | 5493.60 | 2913.40 | 3363.50 | 2531.60 | 3191.90 |
+| 800 | 9790.20 | 5054.50 | 5908.75 | 4307.25 | 5557.05 |
+| 1000 | 15623.00 | 7931.30 | 9201.40 | 6574.45 | 8502.65 |
+| 1200 | 23465.00 | 11871.55 | 13800.25 | 9769.55 | 12617.50 |
+| 1400 | 33648.50 | 16715.20 | 19485.20 | 13389.55 | 17759.10 |
+| Geomean | 1.0000× | 1.8931× | 1.6399× | 2.1765× | 1.7317× |
+| Change vs a7eaf4ee | | -0.05% | +0.28% | -0.11% | +0.18% |
+
+The sweep used cpp 4a5c34e. The release updates cpp to b057e73
+for the weight download cleanup fix. After rebuilding, all 1,575
+GPU text sections were byte-identical. The AF3 gate passed again
+and 152 files matched across all modes at 200 and 400 tokens.

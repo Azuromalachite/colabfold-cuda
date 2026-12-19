@@ -6,6 +6,12 @@
 // Default BN=64-interleaved weight layout ([tile][32 gate, 32 val][K] e4m3) serves both BN=64 (T<=448) and BN=128 (T>448).
 #pragma once
 
+#if defined(LF_AF3_DIFF_PDL) && defined(__CUDA_ARCH_FEAT_SM90_ALL)
+namespace dgemm90 {
+template<int SD> __device__ __forceinline__ void wgmma_f16_n144(float (&d)[72], uint64_t da, uint64_t db);
+}
+#endif
+
 namespace upsw90 {
 
 struct Params {
@@ -873,36 +879,44 @@ struct CtParams {
   float scIn, scOut;
 };
 
-template<bool E8>
+template<bool E8, int BM = 192>
 __global__ void __launch_bounds__(384, 1)
 upSwigluCtK(const __grid_constant__ std::conditional_t<E8, DirectParams, CtParams> p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  constexpr int BM = 192, BK = E8 ? 128 : 64, ST = 4;
-  constexpr int bytes = BM * 128, chunks = 768 / BK;
+  static_assert(BM == 192 || (BM == 144 && !E8));
+  constexpr int BK = E8 ? 128 : 64, ST = BM == 144 ? 5 : 4;
+  constexpr int preload = BM == 144 ? 1 : ST;
+  constexpr int wb = 192 * 128, xb = BM * 128, chunks = 768 / BK;
   extern __shared__ __align__(1024) uint8_t tiles[];
   auto weights = tiles;
-  auto inputs = tiles + ST * bytes;
-  auto bars = reinterpret_cast<uint64_t*>(inputs + ST * bytes);
+  auto inputs = tiles + ST * wb;
+  auto bars = reinterpret_cast<uint64_t*>(inputs + ST * xb);
   const int tid = threadIdx.x, wg = tid >> 7, warp = (tid >> 5) & 3, lane = tid & 31;
-  const int n0 = (E8 ? blockIdx.y : blockIdx.x) * BM;
+  const int n0 = (E8 ? blockIdx.y : blockIdx.x) * 192;
   const int m0 = (E8 ? blockIdx.x : blockIdx.y) * BM;
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) mbar_init(bars + s, 1);
     fence_barrier_init();
 #pragma unroll
-    for (int s = 0; s < ST; ++s) {
-      mbar_expect(bars + s, 2 * bytes);
-      tma_load_2d(weights + s * bytes, &p.tmW, bars + s, s * BK, n0);
+    for (int s = 0; s < preload; ++s) {
+      mbar_expect(bars + s, wb + xb);
+      tma_load_2d(weights + s * wb, &p.tmW, bars + s, s * BK, n0);
     }
   }
   diffpdl::depend();
   if (tid == 0) {
 #pragma unroll
-    for (int s = 0; s < ST; ++s) tma_load_2d(inputs + s * bytes, &p.tmX, bars + s, s * BK, m0);
+    for (int s = 0; s < ST; ++s) {
+      if (s >= preload) {
+        mbar_expect(bars + s, wb + xb);
+        tma_load_2d(weights + s * wb, &p.tmW, bars + s, s * BK, n0);
+      }
+      tma_load_2d(inputs + s * xb, &p.tmX, bars + s, s * BK, m0);
+    }
   }
   __syncthreads();
-  float acc[96];
+  float acc[BM / 2]{};
 #pragma unroll
   for (int ch = 0; ch < chunks; ++ch) {
     const int s = ch % ST;
@@ -910,11 +924,14 @@ upSwigluCtK(const __grid_constant__ std::conditional_t<E8, DirectParams, CtParam
     wgmma_fence();
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      auto w = desc_sw128(smem_u32(weights + s * bytes + (E8 ? 0 : wg * 8192) + k * 32));
-      auto x = desc_sw128(smem_u32(inputs + s * bytes + (E8 ? wg * 8192 : 0) + k * 32));
+      auto w = desc_sw128(smem_u32(weights + s * wb + (E8 ? 0 : wg * 8192) + k * 32));
+      auto x = desc_sw128(smem_u32(inputs + s * xb + (E8 ? wg * 8192 : 0) + k * 32));
       if constexpr (E8) {
         if (ch || k) wgmma_ss_n192k32_e4m3<1>(acc, x, w);
         else wgmma_ss_n192k32_e4m3<0>(acc, x, w);
+      } else if constexpr (BM == 144) {
+        if (ch || k) dgemm90::wgmma_f16_n144<1>(acc, w, x);
+        else dgemm90::wgmma_f16_n144<0>(acc, w, x);
       } else {
         if (ch || k) wgmma_ss_n192k16_f16<1>(acc, w, x);
         else wgmma_ss_n192k16_f16<0>(acc, w, x);
@@ -927,9 +944,9 @@ upSwigluCtK(const __grid_constant__ std::conditional_t<E8, DirectParams, CtParam
       __syncthreads();
       if (tid == 0) {
         const int r = next % ST;
-        mbar_expect(bars + r, 2 * bytes);
-        tma_load_2d(weights + r * bytes, &p.tmW, bars + r, next * BK, n0);
-        tma_load_2d(inputs + r * bytes, &p.tmX, bars + r, next * BK, m0);
+        mbar_expect(bars + r, wb + xb);
+        tma_load_2d(weights + r * wb, &p.tmW, bars + r, next * BK, n0);
+        tma_load_2d(inputs + r * xb, &p.tmX, bars + r, next * BK, m0);
       }
     }
   }
@@ -974,13 +991,13 @@ upSwigluCtK(const __grid_constant__ std::conditional_t<E8, DirectParams, CtParam
 #endif
 }
 
-template<class T>
+template<int BM = 192, class T>
 inline void runCt(const T* x, const T* w, T* out, int rows, float si = 1.f, float so = 1.f) {
   constexpr bool E8 = sizeof(T) == 1;
-  constexpr int smem = 4 * 2 * 192 * 128 + 256;
+  constexpr int smem = (BM == 144 ? 5 : 4) * (192 + BM) * 128 + 256;
   static LF_TLS bool ready = false;
   if (!ready) {
-    CK(cudaFuncSetAttribute(upSwigluCtK<E8>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CK(cudaFuncSetAttribute((upSwigluCtK<E8, BM>), cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     ready = true;
   }
   std::conditional_t<E8, DirectParams, CtParams> p{};
@@ -993,17 +1010,17 @@ inline void runCt(const T* x, const T* w, T* out, int rows, float si = 1.f, floa
     makeMap2D128(&p.tmX, x, rows, 768, 192, 128);
   } else {
     makeMap2D128F16(&p.tmW, w, 3072, 768, 192, 64);
-    makeMap2D128F16(&p.tmX, x, rows, 768, 192, 64);
+    makeMap2D128F16(&p.tmX, x, rows, 768, BM, 64);
     cuuint64_t dims[2] = {1536, (cuuint64_t)rows}, strides[1] = {1536 * sizeof(T)};
-    cuuint32_t box[2] = {32, 192}, elem[2] = {1, 1};
+    cuuint32_t box[2] = {32, BM}, elem[2] = {1, 1};
     CUresult r = tc5a::encoder()(&p.tmO, CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
         2, out, dims, strides, box, elem, CU_TENSOR_MAP_INTERLEAVE_NONE,
         CU_TENSOR_MAP_SWIZZLE_64B,
         CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "upsw90: output map error %d\n", (int)r); lfExit(1); }
   }
-  const int tiles = (rows + 191) / 192;
-  diffpdl::launch(diffpdl::Up, upSwigluCtK<E8>, E8 ? dim3(tiles, 16) : dim3(16, tiles), 384, smem, p);
+  const int tiles = (rows + BM - 1) / BM;
+  diffpdl::launch(diffpdl::Up, upSwigluCtK<E8, BM>, E8 ? dim3(tiles, 16) : dim3(16, tiles), 384, smem, p);
 }
 #endif
 

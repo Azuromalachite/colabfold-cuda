@@ -1805,7 +1805,7 @@ inline void launchWideQkv(const half* x, const half* w, half* out, int rows) {
   wideQkvK<Groups><<<114, (Groups + 1) * 128, smem, STREAM>>>(p);
 }
 
-template<int N, bool Early = false>
+template<int N, bool Early = false, int K = 768>
 __global__ void __launch_bounds__(N == 3072 ? 384 : 128, 1)
 shortProjectionK(const __grid_constant__ CtP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1814,30 +1814,32 @@ shortProjectionK(const __grid_constant__ CtP p) {
   // five delays the first activation. Attention hides all OUT tiles.
   if constexpr (N == 3072)
     f16CtPhase<3, 144, 5, Early, 768, 1>(sm, p, blockIdx.x * 192, blockIdx.y * 144);
+  else if constexpr (K == 1536)
+    f16CtPhase<1, 112, 8, Early, 1536, 1>(sm, p, blockIdx.x * 64, blockIdx.y * 112);
   else
     f16CtPhase<1, 112, 8, Early, 768>(sm, p, blockIdx.x * 64, blockIdx.y * 112);
 #endif
 }
 
-template<int N>
+template<int N, int K = 768>
 inline void launchShortF16(const half* x, const half* w, half* out, int rows) {
-  static_assert(N == 3072 || N == 768);
+  static_assert((N == 3072 && K == 768) || (N == 768 && (K == 768 || K == 1536)));
   constexpr int BM = N == 3072 ? 144 : 112, BW = N == 3072 ? 192 : 64;
   constexpr int stages = N == 3072 ? 5 : 8;
   constexpr int smem = stages * (BW + BM) * 128 + 128;
   static LF_TLS bool ready = false;
   if (!ready) {
-    CK(cudaFuncSetAttribute(shortProjectionK<N>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    CK(cudaFuncSetAttribute((shortProjectionK<N, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CK(cudaFuncSetAttribute((shortProjectionK<N, false, K>), cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CK(cudaFuncSetAttribute((shortProjectionK<N, true, K>), cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     ready = true;
   }
   CtP p{};
-  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, 768, N, 1536, 64, BW);
-  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, 768, rows, 1536, 64, BM);
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w, K, N, K * 2, 64, BW);
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, rows, K * 2, 64, BM);
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, rows, N * 2, 64, BM);
   if (diffpdl::specialized)
-    return diffpdl::launch(diffpdl::Projection, shortProjectionK<N, true>, dim3(N / BW, (rows + BM - 1) / BM), 2 * BW, smem, p);
-  shortProjectionK<N><<<dim3(N / BW, (rows + BM - 1) / BM), 2 * BW, smem, STREAM>>>(p);
+    return diffpdl::launch(diffpdl::Projection, shortProjectionK<N, true, K>, dim3(N / BW, (rows + BM - 1) / BM), 2 * BW, smem, p);
+  shortProjectionK<N, false, K><<<dim3(N / BW, (rows + BM - 1) / BM), 2 * BW, smem, STREAM>>>(p);
 }
 #endif
 

@@ -21,6 +21,12 @@ build_probe() {
   nvcc -arch=sm_90a -O2 -std=c++17 --use_fast_math -I"$2" -I"$d" -Iaf3/src \
     "${@:3}" dev/probes/diff_chain.cu -o "$d/$1" -lcuda -lcublas -lcublasLt
 }
+if [[ ${1:-} == short-ffn ]]; then
+  build_probe probe af3/src -DCHECK_SHORT_FFN
+  if [[ -n ${CHAIN_LOCK:-} ]]; then exec 8>"$CHAIN_LOCK"; flock 8; fi
+  "$d/probe" short-ffn
+  exit 0
+fi
 if [[ ${1:-} == residual-l2 ]]; then
   shift
   build_probe probe af3/src -DCHECK_RESIDUAL_L2

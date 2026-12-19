@@ -2411,8 +2411,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           } else
 #endif
           {
-            const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2, ct, persistentUp || streamUp);
+            // The 1008-row half path fills 112 blocks with seven 144-row
+            // tiles. Each block consumes the standard transposed layout.
+            static const bool shortUp = !getenv("AF3_DISABLE_SHORT_UP");
+            const bool exactUp = shortUp && extraOverlap && streamUp && !fp8TriHopper();
+            const half* wUp = upsw90::packUpW16(Wh(w1), C, I, up ? 3 : 2, ct, persistentUp || (streamUp && !exactUp));
             if (persistentUp) dgemm90::launchTokenProduct<true>(at(tn, C), wUp, at(gated, I), (int)grows);
+            else if (exactUp) upsw90::runCt<144>(at(tn, C), wUp, at(gated, I), (int)grows);
             else if (twoUp) upsw90::runStream<128>(at(tn, C), wUp, at(gated, I), (int)grows);
             else if (streamUp) upsw90::runStream(at(tn, C), wUp, at(gated, I), (int)grows);
             else if (ct) upsw90::runCt(at(tn, C), wUp, at(gated, I), (int)grows);
@@ -2451,7 +2456,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (!downDone) {
         if (!upSwF16Done) swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
         if constexpr (std::is_same_v<T, half>) {
-          if (longDirect && !fp8TriHopper() && (dgemm90::stageMask() & 2)) {
+          // At 1008 rows, 12 x 9 blocks can fetch the first down-projection
+          // weight tile while SwiGLU finishes. Pack on the eager step.
+          static const bool shortDown = !getenv("AF3_DISABLE_SHORT_DOWN");
+          if (shortDown && extraOverlap && streamUp && upSwF16Done && !fp8TriHopper() &&
+              (dgemm90::stageMask() & 2)) {
+            const half* w = ptc::kMajor(Wh(B + ".ffwTransition2"), I, C);
+            dgemm90::launchShortF16<768, 1536>(at(gated, I), w, at(proj, C), (int)grows);
+            downDone = true;
+          } else if (longDirect && !fp8TriHopper() && (dgemm90::stageMask() & 2)) {
             const half* w = ptc::kMajor<true>(Wh(B + ".ffwTransition2"), 1536, C);
             dgemm90::launchLongDirect<1536>(at(gated, 1536), w, at(proj, C), (int)grows);
             downDone = true;
