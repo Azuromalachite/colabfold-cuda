@@ -520,6 +520,10 @@ __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
   const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
   dst[(size_t)n * C + k] = __float2half_rn(a + delta);
 }
+// Per request. Both full-grid projections can fold the affine terms
+// into the weights for approximate OpenBind-0 protein jobs.
+inline LF_TLS bool foldGrid = false;
+
 inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b) {
   struct Key {
     const half* w; int ldN, n0, N; const float *g, *b;

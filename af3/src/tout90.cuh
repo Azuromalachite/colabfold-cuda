@@ -990,7 +990,8 @@ inline bool runGatedGin(FuseGin& gin, const __nv_bfloat16* prod, const float* gc
                     { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mpE = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 },
                      { 64, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  const bool fold = foldRow && sms == 114 && L >= 200 && (gin.k8 ? L <= 800 : L <= 272);
+  const bool fold = foldRow && sms == 114 && L >= 200 &&
+      (gin.k8 ? L <= 800 || (gin90::foldGrid && vt && L <= 1400) : L <= 272);
   if (fold) {
     p.mwo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gin90::foldZeroSumRows(Wout, C, 0, 128, gc, bc), { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C * 2, (uint64_t)C * C * 2 },
                        { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);

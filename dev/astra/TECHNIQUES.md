@@ -4046,3 +4046,86 @@ speedups against main were 1.8285×, 1.5904×, 2.1122× and 1.6834×.
 All 532 fast OpenBind-0 hashes matched 895aeb6f and all 532 fast
 AF3 hashes matched the 9088b383 references. The eight-seed ATP
 fallback matched all 123 files. AF3, AF2 and EF2 gates passed.
+
+### Fold the OpenBind-0 grid projections on the transposed V path
+
+On a 114-SM H100, OpenBind-0 protein requests using 8-bit
+`--approx` and scaled transposed V can reuse the folded row
+projection above 800 tokens and the folded row-to-column projection
+at 577–1,400 tokens. The existing small-grid choices stay in place.
+`AF3_DISABLE_FOLD_GRID=1` restores the previous dispatch for both.
+The selection follows each request, including changes in eligibility
+and precision within a resident server.
+
+For a normalized 128-channel row z, the sum of its elements is zero
+in real arithmetic. With a = gamma times w and b = beta dot w,
+project z + 1/4 onto a + (4b − sum(a))/128. This produces the same
+scalar as projecting the original affine LayerNorm output onto w
+in real arithmetic. Rounding the transformed weights and intermediate
+activations to FP16 changes the numerical result. The bridge still
+reduces the updated BF16 residual in the same half-warp order.
+
+The isolated bridge probe used synthetic inputs at 600, 800, 1,000,
+1,200 and 1,400 tokens. Folding gave a 1.147× geometric mean against
+the original packed bridge. Combining the bias projection with K
+in a 136-column FP32-accumulating product gave 0.999× on its own.
+Combining it with V gave 0.932×. Both of those matched the pair,
+QKV and bias bytes. A separate experiment with a four-lane LayerNorm
+reduction plus folding gave 1.165×, changing the reduction order.
+The timings below use folding alone.
+
+Paired runs against fbfcea9c used one warm-up per worker and four
+timed requests per arm in BAABABBA order. Positive values are ms saved.
+At 1,200 the longest control run was 4,923 ms, inflating the wall
+difference. Median wall savings there were about 66 ms.
+
+| Tokens | Trunk saved | Wall saved |
+|---:|---:|---:|
+| 600 | 7.10 | 9.22 |
+| 800 | 11.00 | 13.10 |
+| 1000 | 37.33 | 44.61 |
+| 1200 | 59.42 | 80.37 |
+
+Eight paired seeds per length, five samples per seed. Average the
+per-chain pLDDT within each sample, then average the five samples.
+Changes are new minus previous. These are confidence metrics on
+repeated 5CAJ crops. They do not measure structural accuracy.
+
+| Tokens | Previous pLDDT SD | Δ pLDDT | Δ pTM | Δ ipTM |
+|---:|---:|---:|---:|---:|
+| 600 | 0.374 | +0.040 | +0.00050 | +0.00075 |
+| 1000 | 0.399 | −0.011 | −0.00050 | −0.00075 |
+| 1200 | 0.355 | −0.086 | −0.00225 | −0.00075 |
+| 1400 | 0.352 | −0.111 | −0.00175 | −0.00100 |
+
+Seed 1 at 1,200 lost 0.824 pLDDT. Disabling the change reproduced
+all 57 files at 600, 1,000 and 1,400. Two 800-token mixed-mode
+sequences starting in opposite modes reproduced all 19 files
+per request. The ATP ligand fallback matched all 123 files.
+
+The separate sweep uses wall time in ms on repeated 5CAJ crops
+with four passes, 1,024 MSA rows, 200 steps, five samples and seed 1.
+Average calls two and three and compare to default main 28175e1d.
+At 600 the sweep lost 6.0 ms in approximate 8-bit despite the paired
+gain. At 1,400 the sweep saved 73.2 ms in the same mode.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 431.73 | 482.36 | 415.31 | 481.10 |
+| 400 | 1643.77 | 953.40 | 1096.90 | 877.02 | 1075.47 |
+| 600 | 3106.51 | 1717.44 | 1956.48 | 1507.48 | 1854.21 |
+| 800 | 5164.52 | 2772.31 | 3172.98 | 2374.44 | 2998.86 |
+| 1000 | 7938.60 | 4092.65 | 4697.55 | 3373.19 | 4351.83 |
+| 1200 | 11492.65 | 5904.71 | 6769.92 | 4799.10 | 6232.23 |
+| 1400 | 16152.59 | 8021.46 | 9361.10 | 6351.66 | 8560.26 |
+| Geomean | 1.0000× | 1.8341× | 1.6024× | 2.1284× | 1.6920× |
+
+All 437 files outside the five changed OpenBind-0 cases matched
+fbfcea9c. The sweep recorded no PV retries. All 532 AF3 files
+matched the 9088b383 references. AF3, AF2 and EF2 gates passed.
+
+The four-lane experiment saved another 2.0–11.5 ms of paired
+trunk time at 600–1,200. Its separate 8-bit approximate sweep
+measured 2.1227×. The two unchanged short cases ran slower
+in that sweep, so the difference needs a paired comparison
+before attributing it to the kernel.

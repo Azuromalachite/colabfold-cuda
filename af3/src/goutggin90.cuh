@@ -548,7 +548,10 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
   const int wavesEdge  = (n * (n / 64) + (n + 3) / 4 + LayGG::RW * sms - 1) / (LayGG::RW * sms);
   const bool useEdge = (tail >= 1 && tail <= 16 && n >= 64 && wavesEdge < wavesPlain);
 
-  const bool fold = foldBridge && sms == 114 && n >= 200 && n <= 272 && (!k8 || q8);
+  static const bool allowColVT = !getenv("AF3_DISABLE_COL_PV8T");
+  const bool vt = go.transposedV && k8 && q8 && allowColVT;
+  const bool fold = foldBridge && sms == 114 && n >= 200 && (!k8 || q8) &&
+                    (n <= 272 || (gin90::foldGrid && vt && n <= 1400));
   auto fillBase = [&](auto& p, int tilesRow, int tiles) {
     constexpr bool VT = std::is_same_v<std::decay_t<decltype(p)>, ParamsGGVT>;
     const uint64_t N = n;
@@ -639,13 +642,13 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
   // The row kernel has finished reading its V tile on this stream.
   // Its non-null pointer also proves full-grid scaled 8-bit --approx
   // eligibility, including AF3_DISABLE_PV8T and the 114-SM check.
-  static const bool allowColVT = !getenv("AF3_DISABLE_COL_PV8T");
-  if (go.transposedV && k8 && q8 && allowColVT) {
+  if (vt) {
     ParamsGGVT p{};
     const uint64_t tiles = (n + 63) / 64;
     col.transposedV = go.transposedV;
     fillBase(p, tiles, n * tiles);
-    launchGG<true, true, false, true>(p, sms);
+    if (fold) launchGG<true, true, false, true, true>(p, sms);
+    else launchGG<true, true, false, true>(p, sms);
     col.k8 = k8; col.q8 = q8; col.done = true;
     return true;
   }
