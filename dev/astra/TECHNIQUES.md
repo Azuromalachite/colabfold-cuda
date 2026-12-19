@@ -5312,3 +5312,104 @@ The sweeps used the 73b5ad9 C++ pin. The upstream 8ee1833 update
 only removed retired help text. After rebuilding with 8ee1833,
 all 1,680 CUDA text sections matched the timed build byte for
 byte. Three internal symbol names differed in the string table.
+
+### Share the 16-bit attention bias across pairs of rows
+
+In `streamRows16_4x4K`, a query tile has the same pair bias
+for all four rows. Assign each consumer warpgroup a query tile
+and scale its four Q fragments locally. Load the bias from shared
+memory, copy it in registers and issue independent QK products
+for rows 0 and 1. Finish both PV products and reload the bias for
+rows 2 and 3. This halves the shared bias loads for quads while
+keeping two products in flight. Keeping all 16 bias words live
+across the first pair spilled in the isolated build.
+
+For triples, NEON's schedule (2606e525) assigns two warpgroups
+each to the first and third queries. Each warpgroup does two
+adjacent rows of its assigned query and one row of the middle
+query. Each row keeps the original softmax and accumulation order.
+WARP also uses query ownership in b982c036.
+
+On the H100 PCIe, triples alone reached 1.019× and keeping a full
+quad bias live reached 1.051× across 600–1,400 tokens with packed
+K/V. Reloading for the second pair reached 1.053× packed and
+1.054× unpacked. The default 16-bit exponential reached only
+0.975× and 0.974× respectively, so use this schedule only in
+the 16-bit `--approx` specialization. The 8-bit path is unchanged.
+
+Each synthetic timing is the median of 32 batches of four calls
+after four warm batches, alternating the order of the two kernels.
+The packed 1,000-token timing includes the split schedule. The
+1,400-token case uses row chunks of up to 360. All outputs matched
+bitwise, including 33 additional packed and odd-length checks.
+The ideal time counts QK and PV for four heads with 32 channels
+and eight extra denominator columns at 743 TFLOP/s. It excludes
+padding, softmax, data movement and synchronization.
+
+| Tokens | Prior µs | Paired µs | Speedup | Ideal µs | Paired / ideal |
+|---:|---:|---:|---:|---:|---:|
+| 600 | 410.40 | 389.39 | 1.054× | 167.45 | 2.33× |
+| 800 | 960.46 | 921.82 | 1.042× | 396.92 | 2.32× |
+| 1000 | 1773.75 | 1674.50 | 1.059× | 775.24 | 2.16× |
+| 1200 | 2926.72 | 2782.76 | 1.052× | 1339.61 | 2.08× |
+| 1400 | 4809.48 | 4549.00 | 1.057× | 2127.25 | 2.14× |
+
+The production build uses 96 registers and zero stack and local
+memory for all 40 compiled variants, as before.
+
+#### Alternating OB0 requests
+
+Two resident workers ran one warmup each and then BAABABBA
+with the same seed. A is the previous timed build, whose CUDA
+code matches 2c996478. All 19 files matched on every call.
+The wall-time geometric mean was 1.0050×. At 800 tokens the
+trunk improved but wall time rose. The four new wall times
+were 2,884.3, 2,947.6, 2,903.7 and 2,900.9 ms.
+
+| Tokens | Prior ms | Paired ms | Trunk ms saved |
+|---:|---:|---:|---:|
+| 600 | 1824.32 | 1815.23 | 8.40 |
+| 800 | 2902.48 | 2909.12 | 5.25 |
+| 1000 | 4325.06 | 4286.00 | 32.80 |
+| 1200 | 6212.34 | 6160.68 | 43.72 |
+
+#### OB0 wall time across seven lengths
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 1, three recycles, 200 diffusion steps, five samples and 1,024
+MSA rows. Mean of two timed calls after one warmup. Main is
+28175e1d. Relative to the prior sweep, 16-bit `--approx` gained
+0.72%. The three unaffected modes varied by at most 0.21%.
+All 532 outputs matched the prior sweep. The ATP control matched
+123 files across eight seeds with 40 samples and 0.0534 Å mean
+ligand bond RMSD. AF2, EF2 and AF3 gates passed.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 429.57 | 482.32 | 419.17 | 472.83 |
+| 400 | 1643.77 | 934.39 | 1088.77 | 872.22 | 1062.09 |
+| 600 | 3106.51 | 1703.45 | 1950.91 | 1474.00 | 1837.64 |
+| 800 | 5164.52 | 2754.35 | 3158.89 | 2293.99 | 2921.47 |
+| 1000 | 7938.60 | 4090.22 | 4696.66 | 3327.55 | 4291.17 |
+| 1200 | 11492.65 | 5867.13 | 6771.51 | 4651.50 | 6151.94 |
+| 1400 | 16152.59 | 8018.29 | 9375.32 | 6232.47 | 8458.17 |
+| Geomean | 1.0000× | 1.8465× | 1.6054× | 2.1642× | 1.7173× |
+
+#### AF3 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 outputs matched 2c996478.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 559.80 | 627.60 | 551.90 | 620.10 |
+| 400 | 2683.30 | 1429.00 | 1667.90 | 1391.90 | 1644.30 |
+| 600 | 5493.60 | 2864.40 | 3331.50 | 2492.65 | 3133.80 |
+| 800 | 9790.20 | 4995.40 | 5817.25 | 4158.25 | 5402.45 |
+| 1000 | 15623.00 | 7838.85 | 9124.95 | 6381.95 | 8284.65 |
+| 1200 | 23465.00 | 11777.10 | 13709.25 | 9484.15 | 12343.65 |
+| 1400 | 33648.50 | 16580.20 | 19357.00 | 13019.80 | 17379.95 |
+| Geomean | 1.0000× | 1.9189× | 1.6561× | 2.2221× | 1.7713× |
+| Change vs 2c996478 | | -0.08% | -0.00% | +0.02% | +0.63% |
