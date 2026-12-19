@@ -11,6 +11,7 @@
 # Add ATOM_CARRY80=1 to compare the bundled residual against grouped 64-row tiles.
 # Add ATOM_FINISH=1 to check final encoder and decoder updates against separate adds.
 # Add ATOM_ROTATE=1 to cycle over six input and conditioning sets.
+# ATOM_FFN_REF=<git revision> isolates the folded 80-row FFN against an earlier kernel.
 # ATOM_CHECK=1 skips timing and compares eight paths over six input sets to the 64-row reference.
 set -eu
 cd "$(dirname "$0")/../.."
@@ -25,6 +26,29 @@ sed -e 's@../../ef2/src/atomffn90.cuh@atomffn90.cuh@' \
     -e 's/static const int tOn = .*;/const int tOn = arm ? tileMode : 0;/' \
     af3/src/atomffn90ln.cuh >"$d/ln.cuh"
 test "$(grep -c 'tOn = arm' "$d/ln.cuh")" -eq 2
+if [[ -n ${ATOM_FFN_REF:-} ]]; then
+  [[ ${ATOM_CHECK:-0} == 0 && ${ATOM_FINISH:-0} == 0 && -z ${ATOM_TILE:-} ]] || exit 2
+  export ATOM_CHAIN=1 ATOM_CARRY80=1 ATOM_ROTATE=1
+  python3 - "$d" "$ATOM_FFN_REF" <<'PYREF'
+from pathlib import Path
+import subprocess
+import sys
+
+work = Path(sys.argv[1])
+name = "af3/src/atomffn90t.cuh"
+old = subprocess.check_output(["git", "show", sys.argv[2] + ":" + name], text=True)
+pos = old.index(" atomFfn90LnTK(")
+kernel = old[old.rindex("template <bool HAS_TR2", 0, pos):old.index("\n}", pos) + 2]
+(work / "atomffn90t.cuh").write_text(Path(name).read_text() + "\n" + kernel.replace("atomFfn90LnTK", "refFF") + "\n")
+p = work / "ln.cuh"
+s = p.read_text()
+a = s.index("      static const bool attr80 =")
+b = s.index("    } else {", a)
+p.write_text(s[:a] + "      if (arm) {\n" + s[a:b] + "      } else {\n" +
+             s[a:b].replace("atomFfn90LnTK", "refFF") + "      }\n" + s[b:])
+PYREF
+  if (( !$# )); then set -- 8000 16000 24000 32000 40000 48000 56000; fi
+fi
 if [[ ${ATOM_CHECK:-0} == 1 ]]; then
   [[ -z ${ATOM_GROUP:-} && -z ${ATOM_SPLIT:-} && ${ATOM_CHAIN:-0} == 0 ]] || exit 2
   if (( !$# )); then set -- 7360 8640 9120 9130 9600 10080 10560 10880 15360 15680 18240; fi
@@ -59,7 +83,11 @@ if [[ -n ${ATOM_SPLIT:-} ]]; then
   python3 dev/probes/atom_split.py "$d" "$ATOM_SPLIT"
   if (( !$# )); then set -- 12480 24160; fi
 fi
-nvcc -arch=sm_90a -O3 -std=c++17 --use_fast_math -I"$d" -Iaf3/src -Ief2/src dev/probes/atom_tiles.cu -lcuda -o "$d/probe"
+compile=()
+if [[ -n ${ATOM_FFN_REF:-} ]] && nvcc --help | grep -q -- "--split-compile "; then
+  compile+=(--split-compile=16)
+fi
+nvcc "${compile[@]}" -arch=sm_90a -O3 -std=c++17 --use_fast_math -I"$d" -Iaf3/src -Ief2/src dev/probes/atom_tiles.cu -lcuda -o "$d/probe"
 if (( !$# )); then set -- 7297 8640 9120 9121 10560 10944 15360 15840 18240; fi
 if [[ -n ${ATOM_LOCK:-} ]]; then
   exec 9>"$ATOM_LOCK"

@@ -5074,3 +5074,133 @@ All 19 outputs in each of 28 cases matched cae29055.
 | 1400 | 33648.50 | 16594.50 | 19360.40 | 13043.85 | 17596.05 |
 | Geomean | 1.0000× | 1.9111× | 1.6536× | 2.2104× | 1.7573× |
 | Change vs cae29055 | | -0.08% | +0.03% | -0.06% | -0.14% |
+
+### Split the folded atom FFN down projection by output channel
+
+The five-sample, 80-row atom FFN uses two consumer warpgroups.
+Previously they split the 256 hidden channels in four chunks of
+64. Each group accumulated all 128 output channels from two of
+those chunks. The groups exchanged two 80 × 128 FP32 planes in
+shared memory, then summed them in the residual update.
+
+Keep the up projection and activation ownership. After both groups
+write their hidden tiles, each group computes 64 output channels
+using both tiles. The two FP32 accumulators per group retain the
+original summation order, one for chunks 0 and 2, the other for
+1 and 3. Add them in registers. A single shared output plane now
+suffices. The two hidden tiles already have space in the existing
+layout. A 256-thread barrier protects the reads before tile reuse.
+
+The folded path always has two iterations per consumer. Unroll
+both and let the first matrix product initialize its accumulator.
+The linked kernel uses 168 registers with no stack or local memory.
+Its 56 static HGMMA instructions cover both iterations. The old
+loop executed its 24-instruction body twice after 8 attention
+projection instructions. The number of products stays the same.
+
+#### Isolated timing on H100 PCIe
+
+```bash
+ATOM_FFN_REF=89fd385e bash dev/probes/atom_tiles.sh
+```
+
+Rows include all five samples. Times in µs are geometric means
+of four paths, with and without a mask and with and without the
+half intermediate. Each path rotates six input sets and compares
+the updated residual byte for byte before timing. The compute
+floor uses 2 × rows × 128 × (128 + 3 × 256) at 743 TFLOP/s.
+It excludes normalization, activation, traffic and synchronization.
+
+| Five-sample rows | Prior µs | New µs | Speedup | Tensor floor µs | New / floor |
+|---:|---:|---:|---:|---:|---:|
+| 8000 | 14.52 | 13.09 | 1.109× | 2.47 | 5.30× |
+| 16000 | 28.87 | 26.27 | 1.099× | 4.94 | 5.32× |
+| 24000 | 43.65 | 40.17 | 1.087× | 7.41 | 5.42× |
+| 32000 | 60.11 | 55.93 | 1.075× | 9.88 | 5.66× |
+| 40000 | 81.97 | 77.04 | 1.064× | 12.35 | 6.24× |
+| 48000 | 101.74 | 95.21 | 1.069× | 14.82 | 6.43× |
+| 56000 | 119.36 | 107.04 | 1.115× | 17.29 | 6.19× |
+
+All 28 comparisons matched. The first prototype with just the
+fixed trip count and accumulator initialization gave 1.040× at
+32,000 rows. Switching to paired shared stores with a 136-float
+stride lost 13% at that size. The channel split also beat our
+grouped 64-row single-block-per-SM kernel across seven additional
+sizes from 8,000 to 56,480 rows. These measurements cover the
+114-SM H100 PCIe. The dispatch thresholds are unchanged.
+
+The standalone comparison builds the earlier kernel from the
+specified revision using the current shared helpers and ABI.
+For the prototype, compiling both kernels together took 19.99 s
+with CUDA 12.8 and 13.79 s with `--split-compile=16`. The latter
+is enabled for this comparison when supported. A short four-path
+test at 32,000 rows took 1.27 s after obtaining the GPU lock.
+
+#### Paired OpenBind-0 production measurements
+
+Mean wall time at three recycles, 200 steps and five samples.
+Alternate BAAB ABBA after warming both workers. At 1,400 tokens,
+use one resident process at a time in ABBA order with two timed
+requests each, to avoid changing available memory for the second
+worker. All 19 files matched on each request. At 200 tokens the
+first comparison was sensitive to one slow request, so repeat
+with four times as many timed requests.
+
+| Tokens | Mode | Calls per arm | Prior ms | New ms | Wall saved ms | Diffusion saved ms |
+|---:|---|---:|---:|---:|---:|---:|
+| 200 | 16-bit | 16 | 484.44 | 483.23 | 1.21 | 1.53 |
+| 200 | 8-bit approx | 4 | 418.83 | 419.91 | -1.08 | -0.85 |
+| 200 | 8-bit approx | 16 | 421.16 | 420.48 | 0.68 | 1.06 |
+| 400 | 8-bit | 16 | 941.80 | 938.77 | 3.03 | 3.20 |
+| 600 | 16-bit | 4 | 1949.66 | 1947.01 | 2.65 | 1.80 |
+| 800 | 8-bit approx | 4 | 2301.82 | 2297.38 | 4.44 | 4.62 |
+| 1000 | 16-bit approx | 4 | 4335.39 | 4325.60 | 9.80 | 9.15 |
+| 1200 | 8-bit | 4 | 5872.16 | 5862.54 | 9.61 | 11.40 |
+| 1400 | 8-bit approx | 4 | 6239.80 | 6237.50 | 2.31 | 3.20 |
+
+For quick screening, zero recycles with all 200 steps and five
+samples predicted the direction of the diffusion improvement at
+200, 600, 800, 1,000 and 1,200 tokens. It missed the wall-time
+direction at 1,200 and overstated the gain at 200. The reported
+geomeans below use the full protocols.
+
+#### OpenBind-0 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident wall time in ms, averaging
+calls two and three for seed 1 with three recycles, 200 diffusion
+steps and five samples. Main is 28175e1d. Relative to 89fd385e the
+geomeans moved +0.05% and +0.17% by default and +0.03% and +0.32%
+with `--approx`. These differences are small enough for timing
+variation to matter. All 532 output files matched. AF2, EF2 and
+AF3 gates passed. The ATP control matched all 123 files across
+eight seeds with 40 samples and 0.0534 Å mean ligand bond RMSD.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 431.69 | 482.24 | 416.01 | 478.87 |
+| 400 | 1643.77 | 937.76 | 1088.70 | 868.97 | 1067.16 |
+| 600 | 3106.51 | 1710.14 | 1953.47 | 1513.07 | 1845.28 |
+| 800 | 5164.52 | 2764.12 | 3163.97 | 2310.68 | 2933.31 |
+| 1000 | 7938.60 | 4090.68 | 4698.94 | 3332.67 | 4331.02 |
+| 1200 | 11492.65 | 5868.42 | 6770.09 | 4661.36 | 6237.19 |
+| 1400 | 16152.59 | 8021.36 | 9371.45 | 6246.12 | 8547.25 |
+| Geomean | 1.0000× | 1.8421× | 1.6048× | 2.1556× | 1.7029× |
+
+#### AF3 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 outputs matched 89fd385e.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 559.80 | 629.00 | 551.60 | 619.70 |
+| 400 | 2683.30 | 1433.70 | 1670.90 | 1398.00 | 1634.70 |
+| 600 | 5493.60 | 2880.30 | 3331.80 | 2506.00 | 3148.90 |
+| 800 | 9790.20 | 5012.55 | 5809.75 | 4183.75 | 5429.50 |
+| 1000 | 15623.00 | 7841.15 | 9104.10 | 6395.55 | 8379.80 |
+| 1200 | 23465.00 | 11787.90 | 13704.00 | 9499.30 | 12484.95 |
+| 1400 | 33648.50 | 16589.25 | 19343.70 | 13059.20 | 17576.00 |
+| Geomean | 1.0000× | 1.9150× | 1.6562× | 2.2151× | 1.7619× |
+| Change vs 89fd385e | | +0.21% | +0.16% | +0.21% | +0.26% |

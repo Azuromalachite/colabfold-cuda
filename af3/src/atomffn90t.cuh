@@ -123,7 +123,7 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         tma3(st, &p.tm_up, full, 0, 0, 0);
         tma3(st + 16384u, &p.tm_up, full, 64, 0, 0);
       }
-      for (int h = 0; h < p.nChunks; ++h) {
+      for (int h = 0; h < (FOLD ? 4 : p.nChunks); ++h) {
         const int hi = h + (HAS_TR2 ? 1 : 0);
         const int s = hi % NST, u = hi / NST;
         if (u > 0) barWait(empty + s, (u - 1) & 1);
@@ -284,12 +284,19 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
 
   // ---- the hidden chunks, alternating between the two consumer warpgroups: g^T, v^T [64 hidden][NA] -> h^T -> o^T += W_dn^T h^T
   float o0[NA / 2], o1[NA / 2];
+  if constexpr (!FOLD) {
 #pragma unroll
-  for (int i = 0; i < NA / 2; ++i) { o0[i] = 0.f; o1[i] = 0.f; }
+    for (int i = 0; i < NA / 2; ++i) { o0[i] = 0.f; o1[i] = 0.f; }
+  }
   uint8_t* sH = smem + L::O_H + wg * XS;
   const uint32_t sH_u = su(sH);
   int prevS = -1;
-  for (int h = wg; h < p.nChunks; h += 2) {
+  // Folded 256-channel blocks always have four hidden chunks.
+  // Each consumer handles two, starting its sum with the first product.
+  constexpr int passes = FOLD ? 2 : 1;
+#pragma unroll passes
+  for (int iter = 0; iter < (FOLD ? 2 : (p.nChunks + 1 - wg) / 2); ++iter) {
+    const int h = wg + 2 * iter;
     const int hi = h + (HAS_TR2 ? 1 : 0), s = hi % NST;
     barWait(full + s, (hi / NST) & 1);
     const uint32_t st = su(sStg + s * STG_B);
@@ -312,7 +319,8 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     }
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
     asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");   // (this chunk's up, and the previous chunk's down)
-    fenceF(gv); fenceF(vv); fenceF(o0); fenceF(o1);
+    fenceF(gv); fenceF(vv);
+    if (!FOLD || iter) { fenceF(o0); fenceF(o1); }
     if constexpr (FOLD) {
       // Only slot 1 wraps again. Both consumer groups finished reading
       // attention scratch before the proxy fence and barrier above.
@@ -320,6 +328,9 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
     } else if (prevS >= 0 && lane == 0) barArrive(empty + prevS);
 #pragma unroll
     for (int i = 0; i < NA / 2; ++i) { const float g = gv[i]; gv[i] = g * sigm(g) * vv[i]; }
+    // Each consumer reads both hidden tiles below. Wait for the
+    // other consumer's previous down product before reusing either.
+    if (FOLD && iter) asm volatile("bar.sync 1, 256;\n" ::: "memory");
 #pragma unroll
     for (int j = 0; j < NA / 16; ++j) {
       rowsT(gv, j, [&](int atom, int row0, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
@@ -327,13 +338,36 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
       });
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    asm volatile("bar.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
-    const uint32_t wd = downTile(h, st);
+    uint32_t w0, w1, h0, h1;
+    if constexpr (FOLD) {
+      // Exchange hidden tiles instead of two FP32 output planes.
+      // Each group owns 64 output channels and accumulates the same
+      // two partial sums as before (chunks 0+2 and 1+3).
+      asm volatile("bar.sync 1, 256;\n" ::: "memory");
+      const uint32_t even = su(sStg + (iter ? 0 : STG_B));
+      const uint32_t odd = su(sStg + (iter ? STG_B : 2 * STG_B));
+      w0 = downTile(2 * iter, even) + wg * 8192u;
+      w1 = downTile(2 * iter + 1, odd) + wg * 8192u;
+      h0 = su(smem + L::O_H);
+      h1 = h0 + XS;
+    } else {
+      asm volatile("bar.sync %0, 128;\n" :: "r"(2 + wg) : "memory");
+      w0 = downTile(h, st);
+      w1 = w0 + 8192u;
+      h0 = h1 = sH_u;
+    }
+    if (FOLD && !iter) { fenceF(o0); fenceF(o1); }
     asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
-      mmaSST<1>(o0, desc128(wd + (uint32_t)(kk * 32)), desc128(sH_u + (uint32_t)(kk * 32)));
-      mmaSST<1>(o1, desc128(wd + 8192u + (uint32_t)(kk * 32)), desc128(sH_u + (uint32_t)(kk * 32)));
+      const uint32_t k = kk * 32;
+      if (FOLD && !iter && !kk) {
+        mmaSST<0>(o0, desc128(w0), desc128(h0));
+        mmaSST<0>(o1, desc128(w1), desc128(h1));
+      } else {
+        mmaSST<1>(o0, desc128(w0 + k), desc128(h0 + k));
+        mmaSST<1>(o1, desc128(w1 + k), desc128(h1 + k));
+      }
     }
     asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
     if constexpr (!FOLD) prevS = s;
@@ -347,16 +381,23 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   constexpr int OSTR = L::OSTR;
   float* sO0 = reinterpret_cast<float*>(smem);
   float* sO1 = sO0 + NA * OSTR;
-  float* myO = wg ? sO1 : sO0;
+  float* myO = FOLD ? sO0 + 64 * wg : (wg ? sO1 : sO0);
   {
     const int g = lane >> 2, q = lane & 3;
 #pragma unroll
     for (int c = 0; c < NA / 8; ++c) {
       const int at = 8 * c + 2 * q, ch = 16 * w4 + g;
-      myO[at * OSTR + ch] = o0[4 * c + 0];            myO[(at + 1) * OSTR + ch] = o0[4 * c + 1];
-      myO[at * OSTR + ch + 8] = o0[4 * c + 2];        myO[(at + 1) * OSTR + ch + 8] = o0[4 * c + 3];
-      myO[at * OSTR + ch + 64] = o1[4 * c + 0];       myO[(at + 1) * OSTR + ch + 64] = o1[4 * c + 1];
-      myO[at * OSTR + ch + 72] = o1[4 * c + 2];       myO[(at + 1) * OSTR + ch + 72] = o1[4 * c + 3];
+      if constexpr (FOLD) {
+        myO[at * OSTR + ch] = o0[4 * c] + o1[4 * c];
+        myO[(at + 1) * OSTR + ch] = o0[4 * c + 1] + o1[4 * c + 1];
+        myO[at * OSTR + ch + 8] = o0[4 * c + 2] + o1[4 * c + 2];
+        myO[(at + 1) * OSTR + ch + 8] = o0[4 * c + 3] + o1[4 * c + 3];
+      } else {
+        myO[at * OSTR + ch] = o0[4 * c + 0];            myO[(at + 1) * OSTR + ch] = o0[4 * c + 1];
+        myO[at * OSTR + ch + 8] = o0[4 * c + 2];        myO[(at + 1) * OSTR + ch + 8] = o0[4 * c + 3];
+        myO[at * OSTR + ch + 64] = o1[4 * c + 0];       myO[(at + 1) * OSTR + ch + 64] = o1[4 * c + 1];
+        myO[at * OSTR + ch + 72] = o1[4 * c + 2];       myO[(at + 1) * OSTR + ch + 72] = o1[4 * c + 3];
+      }
     }
   }
   asm volatile("bar.sync 1, 256;\n" ::: "memory");
@@ -364,11 +405,14 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
 #pragma unroll epilogueRows
   for (int r = 0; r < RW; ++r) {
     const int srow = cwarp * RW + r, row = atomGlobalRow<NA, BUNDLE>(srow, a0, p.q1);
-    if (row < p.A) {
-      const float4 v0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
-      const float4 v1 = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
+    if (FOLD || row < p.A) {
+      float4 v0 = reinterpret_cast<const float4*>(sO0 + srow * OSTR)[lane];
+      if constexpr (!FOLD) {
+        const float4 u = reinterpret_cast<const float4*>(sO1 + srow * OSTR)[lane];
+        v0.x += u.x; v0.y += u.y; v0.z += u.z; v0.w += u.w;
+      }
       if (!FOLD && p.out) {
-        const __half2 q0 = __floats2half2_rn(v0.x + v1.x, v0.y + v1.y), q1 = __floats2half2_rn(v0.z + v1.z, v0.w + v1.w);
+        const __half2 q0 = __floats2half2_rn(v0.x, v0.y), q1 = __floats2half2_rn(v0.z, v0.w);
         reinterpret_cast<uint2*>(p.out + (size_t)row * 128)[lane] =
             make_uint2(*reinterpret_cast<const unsigned*>(&q0), *reinterpret_cast<const unsigned*>(&q1));
       } else {
@@ -377,11 +421,11 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         const float4 tgv = FOLD ? tg[r / 5] : __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)pr * 128) + lane);
         if (FOLD && p.out) {
           // Match the half intermediate that QKV would have consumed.
-          const float4 yy = u2f4(make_uint2(pack2h(v0.x + v1.x, v0.y + v1.y), pack2h(v0.z + v1.z, v0.w + v1.w)));
+          const float4 yy = u2f4(make_uint2(pack2h(v0.x, v0.y), pack2h(v0.z, v0.w)));
           xv.x += yy.x * tgv.x; xv.y += yy.y * tgv.y; xv.z += yy.z * tgv.z; xv.w += yy.w * tgv.w;
         } else {
-          xv.x += (v0.x + v1.x) * tgv.x; xv.y += (v0.y + v1.y) * tgv.y;
-          xv.z += (v0.z + v1.z) * tgv.z; xv.w += (v0.w + v1.w) * tgv.w;
+          xv.x += v0.x * tgv.x; xv.y += v0.y * tgv.y;
+          xv.z += v0.z * tgv.z; xv.w += v0.w * tgv.w;
         }
         if (p.postMask) {
           const float m = __ldg(p.postMask + pr);

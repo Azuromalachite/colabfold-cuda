@@ -112,14 +112,20 @@ int main(int argc, char** argv) {
   }
   const bool chain = getenv("ATOM_CHAIN") && atoi(getenv("ATOM_CHAIN"));
   const bool carry = getenv("ATOM_CARRY80") && atoi(getenv("ATOM_CARRY80"));
+  const bool ffnOnly = getenv("ATOM_FFN_REF") && *getenv("ATOM_FFN_REF");
   const bool finish = getenv("ATOM_FINISH") && atoi(getenv("ATOM_FINISH"));
   if (finish && (!chain || carry || A != 5 * q1 || q1 % 32)) return 2;
   if (carry && !chain) return 2;
   if (chain) {
     if (group || split || tileMode != 1 || (!affn90::groupAtomTiles(A, q1, 1) &&
-        !(finish && affn90::atomTile(A, 1) == 80))) return 2;
+        !((finish || ffnOnly) && affn90::atomTile(A, 1) == 80))) return 2;
     tileMode = 0;
-    group = carry ? "carry80" : "chain";
+    if (ffnOnly) {
+      if (!carry || q1 % 32 || A != 5 * q1 ||
+          !(affn90::atomTile(A, 1) == 80 || affn90::savesAtomWave(A, q1))) return 2;
+      affn90::finishAtoms = true;
+    }
+    group = ffnOnly ? "ffn80" : carry ? "carry80" : "chain";
   }
   const bool check = getenv("ATOM_CHECK") && atoi(getenv("ATOM_CHECK"));
   if (check && (chain || split || group || A % 5)) return 2;
@@ -195,14 +201,14 @@ int main(int argc, char** argv) {
       if (chain) {
         // In carry mode compare against the production 64-row residual
         // update. Paths 2 and 3 exercise the final, unrounded update.
-        affn90::carry80 = carry && f;
+        affn90::carry80 = carry && (ffnOnly || f);
         const float* mask = (path & 1) ? m : nullptr;
         bool folded = false;
         const bool direct = path >= 2;
         affn90::runLn(r.act, y + row, g + off, s + off, b + off, direct ? nullptr : prev,
                       w, wAtt, w2, tg + off, direct ? mask : nullptr, A, q1, H, 1e-5, false,
                       !direct && (carry || f) ? &folded : nullptr, mask);
-        if (direct) return;
+        if (direct || ffnOnly) return;
         if (folded != bool(carry || f)) exit(2);
         affn90::runQkvLn(r.act, folded ? nullptr : prev, tg + off, mask, s + off, b + off, ks + off, kb + off,
                          y + row, xk + row, r.q, r.v, w, w1, w1 + 128 * 128, w2, A, q1, 1e-5, false);
@@ -225,7 +231,7 @@ int main(int argc, char** argv) {
     auto n = diff(z[0].act, z[1].act, N * 4) + diff(z[0].q, z[1].q, N * 4) + diff(z[0].v, z[1].v, N * 4);
     if (!tileMode) printf("group=%s sets=%d ", group, rotate);
     int tile = transposed ? affn90::atomTile(A, 1) : split ? split : (tileMode ? affn90::atomTile(A, tileMode) : 64);
-    if (carry && affn90::savesAtomWave(A, q1)) tile = 80;
+    if (ffnOnly || (carry && affn90::savesAtomWave(A, q1))) tile = 80;
     printf("A=%d tile=%d path=%d diff=%zu ", A, tile, path, n);
     fflush(stdout);
     if (n) {
