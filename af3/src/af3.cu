@@ -314,6 +314,7 @@ static int foldMain(int argc, char** argv) {
       }
     }
   }
+  fl90::templatePair = tin90::af3 && !getenv("AF3_DISABLE_TEMPLATE_PAIR");
   fl90::approx = approx && tin90::af3;
   tin90::pack8 = fl90::approx && !getenv("AF3_DISABLE_TIN_E8");
   tc5a::hardwareExp = family == "af3" && !fl90::approx;

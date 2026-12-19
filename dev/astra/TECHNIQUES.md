@@ -2288,3 +2288,63 @@ mean chain pLDDT changed by −0.23, +0.27, −0.30, −0.14 and −0.24
 points respectively. These are local confidence measurements.
 The 601-token ATP control stays outside the protein-only path and
 matched all 123 files over eight seeds.
+
+### Pair two queries in template attention
+
+The template stack uses four heads of width 16. Adapt the four-row,
+two-query schedule from NEON `31088e8d` and OPUS `ca76ec26` /
+`30143ced`. A single 4D TMA fetch loads both K and V for four
+rows. Each consumer warpgroup keeps the query and gate for two
+64-position tiles in registers. While one tile accumulates values,
+the other forms scores. A 24-column FP32 product accumulates the
+16 value columns and the softmax denominator using a strip of ones.
+The kernel uses hardware half exponentials in both modes.
+
+The 640-thread block uses 198,752 bytes of shared memory. Four
+32 KiB stages hold bias and K/V, two 32 KiB slots hold queries
+and gates, and 2,144 bytes hold ones and barriers. For an odd
+query count the final pair loads the first tile twice. The second
+result has no live output rows. This preserves the barrier schedule
+at the cost of one redundant tile.
+
+Use this on 114-SM H100 for protein-only AF3 at 577–1,400 tokens.
+`AF3_DISABLE_TEMPLATE_PAIR=1` restores the single-query schedule.
+The 400-token exploratory run saved 3.7 ms in one paired comparison.
+Keep the original short path pending more evidence.
+
+| Tokens | Mode | Calls | Original kernel total ms | Paired kernel total ms | Tensor floor ms |
+|---:|:---|---:|---:|---:|---:|
+| 600 | 8-bit | 44 | 34.60 | 24.55 | 4.42 |
+| 1000 | 16-bit | 88 | 139.58 | 101.74 | 19.56 |
+| 1400 | 16-bit approximate | 176 | 354.52 | 270.93 | 52.60 |
+
+These are single-fold CUPTI measurements of the development build.
+For 44 full row sweeps, the tensor floor uses four heads, N rows,
+queries rounded to 128, keys rounded to 16, and 2 × (16 + 24)
+operations per score at 743 TFLOP/s. It ignores row padding, the
+softmax, gates, memory traffic and barriers. The measured totals
+are 5.55×, 5.20× and 5.15× that floor. Alternating warmed end-to-end
+runs at 600 and 1000 saved 7.35 and 28.40 ms respectively.
+
+The production sweep matched all 532 output files from `a9ac6abe`.
+At 783 and 1,305 tokens, both default 8-bit and approximate 16-bit
+matched the previous build across 76 additional files. Disabling
+the new schedule matched all 380 files at the five affected sweep
+lengths. The eight-seed ATP control used the fallback path.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched a9ac6abe in all 28 cases.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 569.90 | 652.60 | 556.20 | 651.00 |
+| 400 | 2683.30 | 1455.20 | 1688.10 | 1405.50 | 1679.80 |
+| 600 | 5493.60 | 2913.85 | 3368.30 | 2548.25 | 3190.65 |
+| 800 | 9790.20 | 5052.70 | 5906.30 | 4319.05 | 5563.15 |
+| 1000 | 15623.00 | 7924.30 | 9187.75 | 6575.40 | 8474.75 |
+| 1200 | 23465.00 | 11867.75 | 13796.95 | 9770.25 | 12608.75 |
+| 1400 | 33648.50 | 16701.95 | 19485.70 | 13397.80 | 17769.50 |
+| Geomean | 1.0000× | 1.8943× | 1.6333× | 2.1701× | 1.7255× |
+| Change vs a9ac6abe | | +0.52% | +0.41% | +0.39% | +0.34% |

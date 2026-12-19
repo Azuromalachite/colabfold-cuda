@@ -51,6 +51,7 @@ class SplitBuildTest(unittest.TestCase):
                  U void tk90::tok90_6wgK<true, 16>(tk90::Params)
                  U void tk90::tok90R4OneWaveK<true, false>(tk90::ShortParams)
                  U void fl90::streamRows8_4x4K<64, true, true, false>(fl90::Params)
+                 U void fl90::streamRows16_D16_4x2K<48>(fl90::Params)
                  U void glu90::glu90Fp8K<false>(glu90::Params8)
                  U void gout90::ring::goutTrans90K<false, false, false>(gout90::ring::Params)
 """
@@ -62,7 +63,9 @@ class SplitBuildTest(unittest.TestCase):
             self.assertIn('inline LF_TLS bool hardwareExp', dispatch)
             self.assertIn('#define LF_AF3_RING', dispatch)
             with patch.object(sb, 'output', return_value=symbols):
-                grid, tok, six, _, _ = [p.read_text() for p in sb.units(work, files, 'af3.o', 'attention.o')]
+                grid, template_pair, tok, six, _, _ = [p.read_text() for p in sb.units(work, files, 'af3.o', 'attention.o')]
+            grid += template_pair
+            self.assertIn("streamRows16_D16_4x2K<48>(const __grid_constant__ fl90::Params)", grid)
             tok += six
             self.assertIn('tok90_6wgK<true, 16>(const __grid_constant__ tk90::Params)', tok)
             self.assertIn('FL90_DEVI void mmaSTail_SS(', tok)

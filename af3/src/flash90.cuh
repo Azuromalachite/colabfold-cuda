@@ -1362,6 +1362,7 @@ constexpr int mixedStages(bool e8, int capacity, int last) {
 #include "flashpair90.cuh"
 #include "flashquad90.cuh"
 #include "flashpv90.cuh"
+#include "flashtemplate90.cuh"
 // Adapted from NEON 89061c9f. Choose the bias map promotion independently.
 inline CUtensorMap map3L2p(CUtensorMapDataType t, const void* ptr, std::array<uint64_t, 3> dims,
                            std::array<uint64_t, 2> strides, std::array<uint32_t, 3> box,
@@ -1580,6 +1581,32 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     p.noGate = false;
     if constexpr (D == 32 && std::is_same_v<OT, half>) { if (GATE_OUT.in) { p.noGate = true; GATE_OUT.att = true; } }
     p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + R - 1) / R) * heads);
+#ifdef LF_AF3_RING
+    if constexpr (D == 16 && R == 4 && NST == 3 && MB == 1 && std::is_same_v<OT, half>) {
+      if (templatePair && sms == 114 && n >= 577 && n <= 1400) {
+        const size_t posS = 4 * W, rowS = n * posS;
+        const int qt = (n + BK - 1) / BK, last = (n - 1) % BK + 1;
+        const int rg4 = (r + 3) / 4;
+        const int qtp16 = (qt + 1) / 2;
+        p.items = heads * rg4 * qtp16;
+        p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, dims, strides, { 16u, 64u, 4u },
+                        CU_TENSOR_MAP_SWIZZLE_NONE);
+        const cuuint64_t shape4[] = { W, (cuuint64_t)n, 4u, r };
+        const cuuint64_t pitch4[] = { (cuuint64_t)posS * 2, 2 * W, (cuuint64_t)rowS * 2 };
+        const cuuint32_t box4[] = { 16u, (cuuint32_t)BK, 2u, 4u }, step4[] = { 1u, 1u, 1u, 1u };
+        const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
+            const_cast<half*>(qkvg + at * rowS), shape4, pitch4, box4, step4,
+            CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_32B,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+        if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 launchTemplatePair 4D K/V map failed (%d)\n", (int)rc); lfExit(1); }
+        if (last <= 16)      launchTemplatePair<16>(p, sms);
+        else if (last <= 32) launchTemplatePair<32>(p, sms);
+        else if (last <= 48) launchTemplatePair<48>(p, sms);
+        else                 launchTemplatePair<BK>(p, sms);
+        continue;
+      }
+    }
+#endif
     if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1) {
       const int qt1 = (n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2, nc = heads * qtp;
       const int rg2 = (int)((r + 1) / 2), rg4 = (int)((r + 3) / 4);
