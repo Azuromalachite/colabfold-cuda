@@ -2586,7 +2586,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 
 // act[q] = (t2q.mask[q] ? proj[token of t2q.idx[q]] : 0) + skip[q], times the query's mask - what
 // broadcastTokensK, convert(t2q, ...) and addSkipMaskK computed in three passes
-template <class TO = float, bool RAW = false>
+template <class TO = float, bool RAW = false, bool Five = false>
 __global__ void broadcastSkipK(const float* __restrict__ proj, const int* __restrict__ idx, const float* __restrict__ gmask,
                                const float* __restrict__ skip, const float* __restrict__ qMask, float* __restrict__ act,
                                size_t rows, int C, size_t q1, int tokens, int dense,
@@ -2595,7 +2595,13 @@ __global__ void broadcastSkipK(const float* __restrict__ proj, const int* __rest
                                TO* __restrict__ xq = nullptr, TO* __restrict__ xk = nullptr, bool chained = false,
                                const float* __restrict__ s3 = nullptr, const float* __restrict__ h3 = nullptr, TO* __restrict__ tn = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if ((C & 3) == 0) {
+  if (Five || (C & 3) == 0) {
+    // One atom per CTA, one warp per sample. All five warps read the
+    // same mask and four conditioning vectors, even at the sample tails.
+    if constexpr (Five) {
+      C = 128;
+      t = ((threadIdx.x / 32 * q1 + blockIdx.x) << 5) + (threadIdx.x & 31);
+    }
     size_t c4 = (size_t)(C >> 2);
     if (t >= rows * c4) return;
     size_t q; int c;
@@ -2604,8 +2610,8 @@ __global__ void broadcastSkipK(const float* __restrict__ proj, const int* __rest
       unsigned u = (unsigned)t, cu = (unsigned)c4, qu = u / cu;
       q = qu; c = (int)((u - qu * cu) << 2);
     } else { q = t / c4; c = (int)(t % c4) << 2; }
-    size_t gq = rows <= q1 ? q : (q < (1ull << 32) ? (unsigned)q % (unsigned)q1 : q % q1);
-    size_t k = rows <= q1 ? 0 : (q < (1ull << 32) ? (unsigned)q / (unsigned)q1 : q / q1);
+    size_t gq = Five ? blockIdx.x : rows <= q1 ? q : (q < (1ull << 32) ? (unsigned)q % (unsigned)q1 : q % q1);
+    size_t k = Five ? threadIdx.x / 32 : rows <= q1 ? 0 : (q < (1ull << 32) ? (unsigned)q / (unsigned)q1 : q / q1);
     float4 v = gmask[gq] != 0 ? *(const float4*)(proj + ((size_t)((unsigned)idx[gq] / (unsigned)dense) + k * tokens) * C + c)
                               : make_float4(0.f, 0.f, 0.f, 0.f);
     float4 sk = *(const float4*)(skip + (t << 2));
@@ -2776,7 +2782,12 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
         tn = scratch<T>("ab.tn", qRows * C) + r0 * C;
       }
     }
-    if (ADA_RAW)
+    if (!ADA_RAW && tin90::af3 && NS == 5 && C == 128 && q1 > 0 && q1 <= 65535 &&
+        std::is_same_v<T, half> && hopperKernels() && affn90::atomSms() == 114) {
+      broadcastSkipK<T, false, true><<<(unsigned)q1, 160, 0, STREAM>>>(
+        proj, t2q.idx + r0, t2q.mask + r0, enc.skip + r0 * C, enc.qMask + r0,
+        act + r0 * C, R, C, q1, sh.tokens, sh.dense, s1, h1, s2, h2, xq, xk, chained, s3, h3, tn);
+    } else if (ADA_RAW)
       broadcastSkipK<T, true><<<blocks((C & 3) == 0 ? (R * (C >> 2)) : (R * C)), 256, 0, STREAM>>>(
         proj, t2q.idx + r0, t2q.mask + r0, enc.skip + r0 * C, enc.qMask + r0,
         act + r0 * C, R, C, q1, sh.tokens, sh.dense, s1, h1, s2, h2, xq, xk, chained, s3, h3, tn);

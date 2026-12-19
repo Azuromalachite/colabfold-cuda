@@ -383,6 +383,9 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
           xv.x *= m; xv.y *= m; xv.z *= m; xv.w *= m;
         }
         reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+        if (p.aggregate)
+          reinterpret_cast<uint2*>(p.aggregate + (size_t)row * 128)[lane] =
+              make_uint2(pack2h(xv.x, xv.y), pack2h(xv.z, xv.w));
       }
     }
   }

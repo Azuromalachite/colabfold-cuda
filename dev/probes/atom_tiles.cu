@@ -149,6 +149,7 @@ int main(int argc, char** argv) {
   CK(cudaEventCreate(&t1));
   auto prev = chain ? alloc<half>(N) : nullptr;
   if (finish) {
+    half* aggregate = alloc<half>(N);
     for (int path = 0; path < 4; ++path) {
       const bool decoder = path >= 2;
       const float* mask = (path & 1) ? m : nullptr;
@@ -162,7 +163,7 @@ int main(int argc, char** argv) {
           bool folded = false;
           affn90::runLn(act, y + i * N, g + off, s + off, b + off, decoder ? prev : nullptr,
                         w, wAtt, w2, tg + off, decoder ? nullptr : mask, A, q1, H, 1e-5, false,
-                        f && decoder ? &folded : nullptr, mask, decoder);
+                        f && decoder ? &folded : nullptr, mask, decoder, f && !decoder ? aggregate : nullptr);
           if (folded != bool(f && decoder)) return 3;
           if (!f && decoder)
             finishReference<<<(N + 255) / 256, 256, 0, STREAM>>>(act, prev, tg + off, q1, N);
@@ -170,6 +171,16 @@ int main(int argc, char** argv) {
       }
       CK(cudaStreamSynchronize(STREAM));
       size_t errors = diff(z[0].act, z[1].act, N * 4);
+      if (!decoder) {
+        std::vector<float> full(N);
+        std::vector<half> packed(N);
+        CK(cudaMemcpy(full.data(), z[0].act, N * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(packed.data(), aggregate, N * sizeof(half), cudaMemcpyDeviceToHost));
+        for (size_t j = 0; j < N; ++j) {
+          const half expected = __float2half_rn(full[j]);
+          errors += memcmp(&packed[j], &expected, sizeof(half)) != 0;
+        }
+      }
       printf("A=%d path=%d diff=%zu\n", A, path, errors);
       if (errors) return 1;
     }

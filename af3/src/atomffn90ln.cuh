@@ -27,6 +27,7 @@ struct QkvLnParams {
 };
 
 struct LnParams {
+  half* aggregate;                  // optional masked encoder output for the token projection
   CUtensorMap tm_up, tm_dn;         // tm_up: [128 k][128 n][nChunks + (HAS_TR2 ? 1 : 0)], tm_dn: [64 k][128 n][nChunks]
   CUtensorMap tm_u;                 // UP: [128 k][64 n][nChunks] f16, box {64, 64, 1}
   float* act;                       // [A][128] f32, updated in place
@@ -583,6 +584,9 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
           xv.x *= m; xv.y *= m; xv.z *= m; xv.w *= m;
         }
         reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+        if (p.aggregate)
+          reinterpret_cast<uint2*>(p.aggregate + (size_t)row * 128)[lane] =
+              make_uint2(pack2h(xv.x, xv.y), pack2h(xv.z, xv.w));
       }
     }
   }
@@ -692,7 +696,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
                   const half* wtr2, const half* wup, const half* wdn,
                   const float* tg, const float* postMask,
                   int A, int q1, int H, float eps, bool up = false, bool* folded = nullptr, const float* foldMask = nullptr,
-                  bool finish = false) {
+                  bool finish = false, half* aggregate = nullptr) {
   struct Packed { half *up = nullptr, *dn = nullptr, *u = nullptr; bool hasTr2 = false; };
   static std::map<const half*, Packed> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
@@ -731,6 +735,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   p.tm_dn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.dn, {64, 128, (uint64_t)nChunks}, {128, 16384}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_u = up ? tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.u, {128, 64, (uint64_t)nChunks}, {256, 16384}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B) : p.tm_dn;
   p.act = act; p.y = y; p.gate = gate; p.scale = scale; p.shift = shift;
+  p.aggregate = aggregate;
   p.out = out; p.tg = tg; p.postMask = postMask;
   p.A = A; p.q1 = q1; p.nChunks = nChunks; p.eps = eps;
   static const int tOn = getenv("AF3_AFFNT") ? atoi(getenv("AF3_AFFNT")) : 1;

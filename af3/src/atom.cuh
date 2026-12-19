@@ -803,10 +803,10 @@ inline const float* zeros(size_t n) {          // a device vector of zeros, at l
 // rank's own atoms and a halo (atomRangeFor); ATOM_S1 0: every subset
 inline LF_TLS int ATOM_S0 = 0, ATOM_S1 = 0;
 template <class T>
-void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCache& bc, const AtomShape& sh,
+bool crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCache& bc, const AtomShape& sh,
                           int C, int heads, int D, const std::string& B, const float* prevGateAll = nullptr,
                           const float* prevMaskAll = nullptr, bool deferAdd = false, const float* postMaskAll = nullptr,
-                          const float* prevAttGateAll = nullptr, bool preNormed = false, bool* folded = nullptr) {
+                          const float* prevAttGateAll = nullptr, bool preNormed = false, bool* folded = nullptr, half* aggregate = nullptr) {
   size_t q1 = (size_t)sh.subsets * sh.queries;                  // one sample's query rows
   size_t qRows = q1 * NS;
   int Wd = heads * D;
@@ -925,7 +925,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
     if (!st.noResidual && (!up || upOn) && !part && Wd == 128 && affn90::useLn(C, I, R)) {
       affn90::runLn(act, gathered, zg, ffwScale, ffwShift, deferAdd ? projected : nullptr,
                     hasTr2 ? Wh(B + ".Transition2") : nullptr, Wh(w1), Wh(B + ".ffwTransition2"),
-                    tg, postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up, folded, prevMask, st.finish);
+                    tg, postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up, folded, prevMask, st.finish, aggregate);
       fusedFfn = true;
     }
   }
@@ -950,14 +950,15 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
     if (st.noResidual) addSigmoidGated<T>(act, attention, zg, R * C, q1 * C, postMask, C, projected, tg);
     else addSigmoidGated<T>(act, projected, tg, R * C, q1 * C, postMask, C);
   }
+  return fusedFfn && aggregate;
 }
 inline LF_TLS bool ATOM_HALF = false;        // the atom blocks' GEMMs in f16 (set by --fast)
-inline void crossAttentionBlock(float* act, const AtomStep& st, const AtomBlockCache& bc, const AtomShape& sh,
+inline bool crossAttentionBlock(float* act, const AtomStep& st, const AtomBlockCache& bc, const AtomShape& sh,
                                 int C, int heads, int D, const std::string& B, const float* prevGate = nullptr,
                                 const float* prevMask = nullptr, bool deferAdd = false, const float* postMask = nullptr,
-                                const float* prevAttGate = nullptr, bool preNormed = false, bool* folded = nullptr) {
-  if (ATOM_HALF) crossAttentionBlockT<half>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, folded);
-  else crossAttentionBlockT<float>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, folded);
+                                const float* prevAttGate = nullptr, bool preNormed = false, bool* folded = nullptr, half* aggregate = nullptr) {
+  if (ATOM_HALF) return crossAttentionBlockT<half>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, folded, aggregate);
+  return crossAttentionBlockT<float>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, folded);
 }
 
 // pair[q][k] = row[q] + col[k] + valid * (offsets W + dist / (1 + |d|^2) + Wvalid)
@@ -1707,23 +1708,27 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
       CK(cudaMemcpyAsync(act + k * q1 * C, o.qStart, q1 * C * 4, cudaMemcpyDeviceToDevice, STREAM));
   }
   AtomStep st{ gatherOf("batch.queriesToKeys"), o.qMask, o.kMask, o.keyMasked, o.noResidual };
+  // As in NEON X118, write the aggregation input alongside the FP32 skip
+  // on the final encoder block. Keep halveRowsK for unfused blocks.
+  const bool aggregate16 = atomAggregate16 && NS == 5 && C == 128 && o.perToken == 768 &&
+      sh.dense <= 32 && sh.tokens >= 200 && sh.tokens <= 1400 &&
+      qRows == (size_t)NS * q1 && affn90::atomSms() == 114;
+  half* x = aggregate16 ? scratch<half>("enc.aggr.x16", qRows * C) : nullptr;
+  bool wroteAggregate = false;
   bool folded = false;
   for (size_t b = 0; b < o.blocks.size(); ++b) {
     bool last = b + 1 == o.blocks.size();
     const float* prevGate = b > 0 && !folded ? o.blocks[b - 1].tg : nullptr;
     const float* prevAttGate = (b > 0 && o.noResidual) ? o.blocks[b - 1].zg : nullptr;
     folded = false;
-    crossAttentionBlock(act, st, o.blocks[b], sh, C, o.heads, o.D, E + ".blocks." + std::to_string(b),
+    wroteAggregate = crossAttentionBlock(act, st, o.blocks[b], sh, C, o.heads, o.D, E + ".blocks." + std::to_string(b),
                         prevGate, maskPerBlock ? o.qMask : nullptr, !last, last ? o.qMask : nullptr,
-                        prevAttGate, b == 0 && preNorm0, last ? nullptr : &folded);
+                        prevAttGate, b == 0 && preNorm0, last ? nullptr : &folded, last ? x : nullptr);
   }
   o.skip = act;
-  if (atomAggregate16 && NS == 5 && C == 128 && o.perToken == 768 &&
-      sh.dense <= 32 && sh.tokens >= 200 && sh.tokens <= 1400 &&
-      qRows == (size_t)NS * q1 && affn90::atomSms() == 114) {
-    half* x = scratch<half>("enc.aggr.x16", qRows * C);
+  if (x) {
     half* y = scratch<half>("enc.aggr.y16", qRows * o.perToken);
-    halveRowsK<<<blocks(qRows * C / 4), 256, 0, STREAM>>>(act, x, qRows * C / 4);
+    if (!wroteAggregate) halveRowsK<<<blocks(qRows * C / 4), 256, 0, STREAM>>>(act, x, qRows * C / 4);
     linear<half, half>(x, y, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr");
     o.tokenAct = scratch<float>(E + ".tokenAct", (size_t)sh.tokens * NS * o.perToken);
     aggregateGatherHK8<<<dim3(sh.tokens, NS), 96, 0, STREAM>>>(y, q2t.idx, q2t.mask,

@@ -3695,3 +3695,78 @@ The corresponding speedups using logged fold totals were 1.8266×,
 af2ce1a5 and all 532 AF3 hashes matched 9088b383. AF3, AF2 and
 EF2 gates passed. The ATP fallback matched all 123 structure and
 confidence files over eight seeds.
+
+### Share decoder conditioning across five samples
+
+Each atom has 128 channels. A warp handles the four channels per lane
+needed for the decoder skip addition and normalization. Give the
+five samples of one atom to five warps in the same CTA. They read
+the same atom index, masks and normalization parameters. Each warp
+still writes its own sample's residual, query and key. This schedule
+uses the protein path on the 114-SM H100 and keeps the original
+ordering for other sample counts. NEON X118 uses a related grid
+with separate CTAs for each sample.
+
+The encoder also adopts NEON's idea of producing the FP16 input
+for atom aggregation in the last FFN. Both epilogues convert after
+the final update and mask. The decoder still receives the FP32 skip.
+If no fused block wrote the half buffer, the original conversion
+runs. No precision mode or arithmetic changed.
+
+Check the masked and unmasked writes against an independent conversion
+of the FP32 result for both row counts at each length.
+
+```bash
+ATOM_CHAIN=1 ATOM_FINISH=1 ATOM_ROTATE=1 bash dev/probes/atom_tiles.sh \
+  8000 8160 16000 16160 24000 24160 32000 32160 \
+  40000 40160 48000 48160 56000 56160
+```
+
+All 56 encoder and decoder checks passed. In a separate replay
+test the five-warp decoder kernel took 66.8 vs 100.8 µs at 56,000
+rows, but 26.4 vs 23.0 µs at 24,000 rows. In the last warm
+OpenBind-0 FP8 approximate trace, the time attributed to the skip
+kernel across 199 step graphs, scaled to 200, fell from 2.27 to
+2.18 ms at 200 tokens, 10.83 to 7.90 ms at 800 and 22.80 to
+13.07 ms at 1,400. The removed half conversion cost 0.66, 1.75
+and 3.85 ms. The extra FFN work absorbed much of those savings at
+the two larger sizes.
+
+Alternating c7d4b60d and the combined build after one warm-up per
+binary gave the following differences in ms. Positive means faster.
+Each measurement used the mean of two calls per binary.
+
+| Tokens | Mode | Diffusion saved | Fold total saved | Wall saved |
+|---:|---|---:|---:|---:|
+| 200 | 8-bit approx | −0.75 | −1.35 | −1.54 |
+| 600 | 8-bit | 2.45 | 3.65 | 4.38 |
+| 1000 | 16-bit | 5.70 | 4.90 | −13.56 |
+| 1400 | 8-bit approx | 7.70 | 0.65 | 4.26 |
+| 1400 | 16-bit approx | 9.35 | 2.70 | 1.80 |
+
+These changes are small compared with run-to-run variation.
+The 1,000-token case illustrates how request overhead can outweigh
+a faster fold. The independent wall sweep below uses the same
+28175e1d main reference as c7d4b60d.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 432.84 | 484.48 | 417.45 | 481.05 |
+| 400 | 1643.77 | 963.60 | 1096.39 | 873.29 | 1069.71 |
+| 600 | 3106.51 | 1712.71 | 1950.79 | 1500.20 | 1848.95 |
+| 800 | 5164.52 | 2761.99 | 3179.69 | 2365.61 | 2989.32 |
+| 1000 | 7938.60 | 4090.44 | 4702.29 | 3398.91 | 4328.32 |
+| 1200 | 11492.65 | 5863.39 | 6772.81 | 4852.15 | 6212.79 |
+| 1400 | 16152.59 | 8003.03 | 9370.87 | 6419.61 | 8539.70 |
+| Geomean | 1.0000× | 1.8349× | 1.6011× | 2.1218× | 1.6975× |
+
+Relative to c7d4b60d, wall geomeans changed by −0.07%, +0.23%,
++0.41% and +0.44% in table order. The largest default 8-bit
+regression was at 400 tokens (950.46 to 963.60 ms). All four
+1,400-token wall times decreased, by less than 1 ms in default
+16-bit. Using logged fold totals the geomeans were 1.8258×,
+1.5897×, 2.1153× and 1.6864×.
+
+All 532 OpenBind-0 hashes matched c7d4b60d and all 532 AF3 hashes
+matched the 9088b383 references. The eight-seed ATP fallback
+matched all 123 files. AF3, AF2 and EF2 gates passed.
