@@ -26,8 +26,12 @@ int main(int argc, char** argv) {
   std::vector<int> lengths;
   if (paired) {
     lengths = {261, 449, 464, 465, 480, 481, 496, 497, 512, 600, 800, 1000, 1200, 1400};
+  } else if (six) {
+    for (int n = 385; n <= 448; ++n) lengths.push_back(n);
+    for (int n = 961; n <= 1024; ++n) lengths.push_back(n);
+    for (int n = 1345; n <= 1400; ++n) lengths.push_back(n);
   } else {
-    for (int n = six ? 385 : 193; n <= (six ? 448 : 208); ++n) lengths.push_back(n);
+    for (int n = 193; n <= 208; ++n) lengths.push_back(n);
   }
   for (int n : lengths) {
     const int stride = (n + 7) & ~7;

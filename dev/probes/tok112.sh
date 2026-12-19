@@ -17,6 +17,8 @@ compile_probe() {
     -Iaf3/src "$1" -o "$2" -lcublas -lcublasLt -ldl
 }
 if [[ -n ${PROBE_TOK_PAIR:-} ]]; then
+  # Exercise the two-query path even at lengths now using six groups.
+  export AF3_DISABLE_TOK6=1
   # Compile the prior 32+16 transfers using the same launch and arithmetic.
   cp af3/src/flash.cuh "$work/"
   sed 's/static constexpr bool wide = SINGLE .*/static constexpr bool wide = false;/' \
@@ -40,16 +42,31 @@ fi
 compile_probe dev/probes/tok112.cu "$work/check"
 if [[ -n ${PROBE_TOK6:-} ]]; then
   flag=AF3_DISABLE_TOK6
-  first=385 last=448
+  spans="385–448, 961–1024 and 1345–1400"
+  tokens=$(( (385+448)*32 + (961+1024)*32 + (1345+1400)*28 ))
 else
   flag=AF3_DISABLE_TOK112
-  first=193 last=208
+  spans=193–208
+  tokens=$(( (193+208)*8 ))
 fi
+# Stream the long cases to avoid writing multiple GiB per arm.
+digest() {
+  python3 -c '
+import hashlib, sys
+h = hashlib.sha256()
+size = 0
+while block := sys.stdin.buffer.read(1 << 20):
+    size += len(block)
+    h.update(block)
+if size != int(sys.argv[1]):
+    sys.exit(f"Expected {sys.argv[1]} bytes, received {size}")
+print(h.hexdigest())
+' "$(( tokens * 5 * 768 * 6 ))"
+}
 (
   flock 9
-  env "$flag=1" "$work/check" "$work/original"
-  env -u "$flag" "$work/check" "$work/grouped"
+  env "$flag=1" "$work/check" /dev/stdout | digest >"$work/original"
+  env -u "$flag" "$work/check" /dev/stdout | digest >"$work/grouped"
 ) 9>/tmp/cf-lock
-test "$(stat -c %s "$work/original")" -eq "$(( (first + last) * (last - first + 1) / 2 * 5 * 768 * 6 ))"
 cmp "$work/original" "$work/grouped"
-echo "Schedules matched at $first–$last tokens in all four modes."
+echo "Schedules matched at $spans tokens in all four modes."

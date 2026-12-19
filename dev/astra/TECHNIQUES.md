@@ -3555,3 +3555,143 @@ geometric means were 1.8273× and 1.5851× by default, 2.1136×
 and 1.6831× with approximate math, in 8-bit and 16-bit order.
 NEON and WARP use this timer. At 1,400 tokens approximate 8-bit
 took 6,368.95 ms in process and 6,452.25 ms wall here.
+
+### One 48-channel value transfer for six-group token attention
+
+With five samples and 16 heads on a 114-SM H100, a block
+computes either two samples by three query tiles or three samples
+by two query tiles. The host now supplies a work list shared by
+all heads. At seven query tiles six blocks per head cover 35
+sample/query pairs with one unused slot.
+
+At 16 and 22 query tiles, each full group of six takes five
+blocks. Two process the first two samples with three queries
+each. Three more cover the other three samples two queries
+at a time. The final four query tiles take four blocks, two
+of which use four active consumer groups. Inactive groups
+still participate in the stage barriers.
+
+| Tokens | Query tiles | Blocks per head | Grid | Waves |
+|---|---:|---:|---:|---:|
+| 385–448 | 7 | 6 | 96 | 1 |
+| 961–1,024 | 16 | 14 | 224 | 2 |
+| 1,345–1,400 | 22 | 19 | 304 | 3 |
+
+Keep the two 32+16 key transfers. For each value tile, a single
+TMA load transfers 48 half channels with a 128-byte shared stride.
+The barrier still counts 6 KiB per value tile, while the shared
+layout reserves 8 KiB. Three 58 KiB stages plus 36 KiB for queries
+use 210 KiB before barriers and alignment. Padding both K and V
+would need 228 KiB before barriers, above the 227 KiB limit.
+
+Prepare all probability fragments before one warpgroup fence.
+Each panel of 16 keys now uses one m64n48k16 WGMMA with FP32
+accumulation. The six-group kernel has its own V tensor map.
+The split build preserves its grid-constant parameter qualifier.
+
+At 400 tokens the initial seven-tile prototype used the existing
+device-side work assignment. The isolated time in µs below averages two medians
+in reverse launch order. Each median covers nine timed batches
+of 200 launches after a warmup. The control is af2ce1a5.
+
+| Mode | Control | Wide V | Wide V and one fence |
+|---|---:|---:|---:|
+| 8-bit | 17.06 | 16.62 | 16.62 |
+| 16-bit | 17.40 | 16.85 | 16.92 |
+| Approx 8-bit | 15.43 | 14.60 | 14.43 |
+| Approx 16-bit | 15.64 | 14.72 | 14.69 |
+
+At 743 TFLOP/s, the two 48-channel products for 80 sample-head
+pairs, 448 padded queries and 400 keys give a 3.70 µs tensor floor.
+The isolated approximate 8-bit result is 3.90× that floor including
+softmax and gating. All 16 variants of this prototype compiled without spills.
+All 256 output comparisons against the original six-group kernel
+matched.
+
+A separate four-warp loader for Q, bias, K and V spilled registers
+and regressed by about 2 µs. At 200 tokens, consolidating fences
+alone cost time in three of four modes. Neither change is enabled.
+
+For the final layout, the table gives isolated µs before and
+after in ABBA order. Each entry averages two medians of nine
+64-launch batches at the same precision. Output bytes matched
+the original production path for all four modes. The two
+default 16-key tail variants used eight bytes of stack per
+thread. The other fourteen variants used none.
+
+| Tokens | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|
+| 400 | 17.32 → 17.23 | 17.56 → 17.20 | 15.60 → 14.43 | 15.88 → 14.60 |
+| 1000 | 84.34 → 76.17 | 77.13 → 68.62 | 81.52 → 70.64 | 82.30 → 70.46 |
+| 1400 | 153.22 → 143.34 | 153.56 → 138.90 | 148.37 → 125.62 | 150.88 → 127.87 |
+
+The tensor floors for 1,000 and 1,400 are 21.34 and 40.98 µs
+using 64-row query tiles and keys rounded up to 16. Approximate
+8-bit takes 3.31× and 3.07× those floors. Grid X walks the work
+list within one head. Varying the head first cost about 13 µs
+at 1,400 in the prototype. The tests at 600, 800 and 1,200
+showed no consistent advantage. Keep the two-query path there.
+
+Run `bash dev/probes/tok112.sh --six` to compare the final
+schedule against the two-query path at all 184 lengths and in
+all four modes. The probe checks the size and SHA-256 digest
+of the full output stream. Both matched. The default probe and
+`--paired` passed as well. Set `AF3_DISABLE_TOK6=1` for the
+two-query control.
+
+CUPTI traces for approximate 8-bit showed 4,800 token attention
+launches and 4,600 mixed projections per fold. Programmatic
+dependent launch allows attention to start before the projection
+finishes. For the 23 mixed blocks in each step, measure from the
+projection start through attention completion. The table shows
+medians in µs and the total saving per fold over those 4,600
+pairs, averaged across two warm folds.
+
+| Tokens | Previous µs | New µs | New overlap µs | Saved ms |
+|---|---:|---:|---:|---:|
+| 400 | 39.30 | 38.34 | 17.54 | 4.36 |
+| 1000 | 125.67 | 122.08 | 46.47 | 14.98 |
+| 1400 | 202.43 | 199.48 | 64.77 | 14.15 |
+
+Paired production wall times at the three affected lengths used
+two resident workers, one warmup each, then ABBA or BAAB.
+Positive numbers indicate milliseconds saved versus af2ce1a5.
+
+| Tokens | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|
+| 400 | 0.65 | 1.87 | −4.60 | 3.33 |
+| 1000 | 10.82 | −2.08 | 11.83 | 13.83 |
+| 1400 | 9.88 | 4.83 | 18.28 | 14.70 |
+
+Repeating the two losses with reversed worker startup order and
+eight calls per arm gave −3.83 ms at 400 in approximate 8-bit
+and −3.77 ms at 1,000 in default 16-bit. All paired hashes matched.
+
+Independent OpenBind-0 wall times in ms average requests two and
+three against 28175e1d on H100 PCIe at 350 W. Seed 1, three
+recycles, 200 steps, five samples and 1,024 MSA rows.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 432.87 | 485.34 | 417.13 | 479.76 |
+| 400 | 1643.77 | 950.46 | 1099.66 | 874.34 | 1072.83 |
+| 600 | 3106.51 | 1713.18 | 1957.16 | 1508.13 | 1884.95 |
+| 800 | 5164.52 | 2766.55 | 3185.57 | 2383.27 | 2997.99 |
+| 1000 | 7938.60 | 4098.17 | 4727.75 | 3429.69 | 4342.76 |
+| 1200 | 11492.65 | 5877.53 | 6779.75 | 4861.86 | 6227.92 |
+| 1400 | 16152.59 | 8021.90 | 9371.53 | 6450.03 | 8562.03 |
+| Geomean | 1.0000× | 1.8362× | 1.5973× | 2.1131× | 1.6900× |
+
+At 1,400 all four wall times improved in both paired and
+independent measurements. Across the seven lengths the geometric
+means changed by −0.05%, +0.06%, −0.35% and −0.18% in table order
+relative to af2ce1a5. This is a length-specific gain. The two
+paired regressions above were slightly faster in the independent
+sweep. Other lengths, including 600 and 800, varied even where
+the dispatch did not change.
+
+The corresponding speedups using logged fold totals were 1.8266×,
+1.5871×, 2.1063× and 1.6785×. All 532 OpenBind-0 hashes matched
+af2ce1a5 and all 532 AF3 hashes matched 9088b383. AF3, AF2 and
+EF2 gates passed. The ATP fallback matched all 123 structure and
+confidence files over eight seeds.

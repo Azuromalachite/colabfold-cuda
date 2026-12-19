@@ -281,7 +281,7 @@ def units(work, files, core, dispatch):
             raise RuntimeError(f'No references found for {family}')
         inst = []
         for signature in matches:
-            if '::Params' in signature or '::ShortParams' in signature:
+            if '::Params' in signature or '::ShortParams' in signature or '::SixParams' in signature:
                 signature = signature.replace('>(', '>(const __grid_constant__ ')
             inst.append('template __global__ void ' + signature + ';\n')
         for i in range(min(shards, len(inst))):

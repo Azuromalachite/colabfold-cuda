@@ -73,7 +73,7 @@ template __global__ void tk90::tok90K<3>(const __grid_constant__ tk90::Params);
         symbols = """
                  U void fl90::run<__half, 32>(__half const*, __half const*, int, __half*, int, int, unsigned long, float, float const*, unsigned long, unsigned long)
                  U void tk90::run<true>(__half const*, __half const*, int, __half*, int, int, unsigned long, float, float const*)
-                 U void tk90::tok90_6wgK<true, 16, true>(tk90::Params)
+                 U void tk90::tok90_6wgK<true, 16, true>(tk90::SixParams)
                  U void tk90::tok90R4OneWaveK<true, false, true>(tk90::ShortParams)
                  U void fl90::streamRows8_4x4K<64, true, true, false>(fl90::Params)
                  U void fl90::streamRows16_D16_4x2K<48>(fl90::Params)
@@ -92,7 +92,7 @@ template __global__ void tk90::tok90K<3>(const __grid_constant__ tk90::Params);
             grid += template_pair
             self.assertIn("streamRows16_D16_4x2K<48>(const __grid_constant__ fl90::Params)", grid)
             tok += six
-            self.assertIn('tok90_6wgK<true, 16, true>(const __grid_constant__ tk90::Params)', tok)
+            self.assertIn('tok90_6wgK<true, 16, true>(const __grid_constant__ tk90::SixParams)', tok)
             self.assertIn('FL90_DEVI void mmaSTail_SS(', tok)
             self.assertIn('tok90R4OneWaveK<true, false, true>(const __grid_constant__ tk90::ShortParams)', tok)
             self.assertIn('streamRows8_4x4K<64, true, true, false>(const __grid_constant__ fl90::Params)', grid)

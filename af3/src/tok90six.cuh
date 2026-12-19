@@ -1,5 +1,5 @@
-// Five samples and seven query tiles, adapted from NEON X96 e6525c7f.
-// Six blocks per head cover 35 sample/query pairs. Reuse an empty K/V
+// Five samples and groups of query tiles, adapted from NEON X96 e6525c7f.
+// Share bias across samples and K/V across queries. Reuse an empty K/V
 // stage to prefetch the six gates after issuing the final key tile.
 #pragma once
 
@@ -19,7 +19,6 @@ struct TokPvAcc {
 #pragma unroll
     for (int et = 0; et < 2; ++et) { o1[4 * et] *= c0; o1[4 * et + 1] *= c0; o1[4 * et + 2] *= c1; o1[4 * et + 3] *= c1; }
   }
-  FL90_DEVI void mma(const uint32_t* z, uint64_t dv64, uint64_t dv32) { mmaO(o0, z, dv64); mmaO16(o1, z, dv32); }
   FL90_DEVI void load4(int et, float& a0, float& a1, float& b0, float& b1) const {
     const float* op = et < 4 ? (o0 + 4 * et) : (o1 + 4 * (et - 4));
     a0 = op[0]; a1 = op[1]; b0 = op[2]; b1 = op[3];
@@ -49,37 +48,29 @@ FL90_DEVI void tokUpdatePeaks(const __half2& x0, const __half2& x1, __half2& pea
 
 struct Lay6Wg {
   static constexpr int NST = 3;
-  static constexpr int STAGE = 2 * BIAS_B + 6 * KV_B;          // max(3B+4KV=48, 2B+6KV=52) = 52 KiB (53,248 B)
+  // K uses 32+16 channels. V transfers 48 channels into a 64-wide
+  // shared stride so one m64n48 instruction covers each PV panel.
+  // Count transferred bytes in barExpect and padded bytes here.
+  static constexpr int PAIR = KV_B + BK * 128;
+  static constexpr int STAGE = 2 * BIAS_B + 3 * PAIR;
   static constexpr int QONLY = 6 * KV_B;                       // 36 KiB (36,864 B): 6 WGs x 6 KiB swizzled Q (reused as Ys)
-  static constexpr int QGS = NST * STAGE;                      // 156 KiB (159,744 B)
-  static constexpr int BARS = QGS + QONLY;                     // 192 KiB (196,608 B)
-  static constexpr int BYTES = BARS + (2 * NST + 3) * 8 + 1024; // 197,696 B <= 232,448 B
+  static constexpr int QGS = NST * STAGE;                      // 174 KiB
+  static constexpr int BARS = QGS + QONLY;                     // 210 KiB
+  static constexpr int BYTES = BARS + (2 * NST + 3) * 8 + 1024;
   static constexpr int THREADS = 6 * 128 + 128;                // 896 thr (24 prod + 6x80 cons)
 };
 static_assert(Lay6Wg::BYTES <= 232448, "tok90_6wgK shared memory");
 
-struct Cfg6 { uint8_t is2x3, s0, s1, s2, q0, q1, q2, deadWg; };
-#if LF_FL90
-FL90_DEVI void decodeCfg6(int loc, Cfg6& c, int& qBase) {
-  qBase = 0;
-  {
-    const int k = loc;
-    const uint8_t p = (uint8_t)(k >> 1);
-    if ((k & 1) == 0) {
-      if (p == 0)      c = {1, 0,1,0, 0,1,6, 6};
-      else if (p == 1) c = {1, 2,3,0, 2,3,6, 6};
-      else             c = {1, 4,0,0, 4,5,6, 5};
-    } else {
-      if (p == 0)      c = {0, 2,3,4, 0,1,0, 6};
-      else if (p == 1) c = {0, 0,1,4, 2,3,0, 6};
-      else             c = {0, 1,2,3, 4,5,0, 6};
-    }
-  }
-}
-#endif
+// A block covers a 2-by-3 or 3-by-2 rectangle. In partial blocks
+// the unused groups participate in the barriers but skip the math.
+struct Cfg6 { uint8_t is2x3, s0, s1, s2, q0, q1, q2, live; };
+struct SixParams : Params {
+  CUtensorMap mv;
+  Cfg6 work[19];
+};
 
 template <bool E8, int LAST_W, bool Packed>
-__global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_constant__ SixParams p) {
 #if LF_FL90
   using L = Lay6Wg;
   constexpr int NST = L::NST;
@@ -106,9 +97,8 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
       uint32_t u = 0, k = 0, pph = 0, pStOff = 0;
       int ps = 0;
       for (int item = (int)blockIdx.x; item < p.items; item += (int)gridDim.x, ++k) {
-        const int h = item / 6, loc = item - h * 6;
-        Cfg6 c; int qBase;
-        decodeCfg6(loc, c, qBase);
+        const int h = blockIdx.y;
+        const Cfg6 c = p.work[item];
         if (k > 0) barWait(qEmpty, (k - 1) & 1);
         const uint32_t qg = su(smem) + L::QGS;
         barExpect(qFull, L::QONLY);
@@ -117,7 +107,7 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
           tma3(dst + PL32, &p.mq,   qFull, h * D + 32, qt * BQ, s);
         };
         if (c.is2x3) {
-          const int q0 = qBase + c.q0, q1 = qBase + c.q1, q2 = qBase + c.q2;
+          const int q0 = c.q0, q1 = c.q1, q2 = c.q2;
           ldQ(qg + 0 * KV_B, q0, c.s0); ldQ(qg + 1 * KV_B, q1, c.s0); ldQ(qg + 2 * KV_B, q2, c.s0);
           ldQ(qg + 3 * KV_B, q0, c.s1); ldQ(qg + 4 * KV_B, q1, c.s1); ldQ(qg + 5 * KV_B, q2, c.s1);
           for (int t = 0; t < tiles; ++t) {
@@ -127,20 +117,18 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
             tma3(st + 0 * BIAS_B,                    &p.mb,   full + ps, t * BK,          q0 * BQ, h);
             tma3(st + 1 * BIAS_B,                    &p.mb,   full + ps, t * BK,          q1 * BQ, h);
             tma3(st + 2 * BIAS_B,                    &p.mb,   full + ps, t * BK,          q2 * BQ, h);
-            tma3(st + 3 * BIAS_B + 0 * KV_B,         &p.mq32, full + ps, Wd + h * D,      t * BK,  c.s0);
-            tma3(st + 3 * BIAS_B + 0 * KV_B + PL32,  &p.mq,   full + ps, Wd + h * D + 32, t * BK,  c.s0);
-            tma3(st + 3 * BIAS_B + 1 * KV_B,         &p.mq32, full + ps, 2*Wd + h * D,    t * BK,  c.s0);
-            tma3(st + 3 * BIAS_B + 1 * KV_B + PL32,  &p.mq,   full + ps, 2*Wd + h * D+32, t * BK,  c.s0);
-            tma3(st + 3 * BIAS_B + 2 * KV_B,         &p.mq32, full + ps, Wd + h * D,      t * BK,  c.s1);
-            tma3(st + 3 * BIAS_B + 2 * KV_B + PL32,  &p.mq,   full + ps, Wd + h * D + 32, t * BK,  c.s1);
-            tma3(st + 3 * BIAS_B + 3 * KV_B,         &p.mq32, full + ps, 2*Wd + h * D,    t * BK,  c.s1);
-            tma3(st + 3 * BIAS_B + 3 * KV_B + PL32,  &p.mq,   full + ps, 2*Wd + h * D+32, t * BK,  c.s1);
+            tma3(st + 3 * BIAS_B + 0 * L::PAIR, &p.mq32, full + ps, Wd + h * D,      t * BK,  c.s0);
+            tma3(st + 3 * BIAS_B + 0 * L::PAIR + PL32, &p.mq,   full + ps, Wd + h * D + 32, t * BK,  c.s0);
+            tma3(st + 3 * BIAS_B + 0 * L::PAIR + KV_B, &p.mv, full + ps, 2*Wd + h * D,    t * BK,  c.s0);
+            tma3(st + 3 * BIAS_B + 1 * L::PAIR, &p.mq32, full + ps, Wd + h * D,      t * BK,  c.s1);
+            tma3(st + 3 * BIAS_B + 1 * L::PAIR + PL32, &p.mq,   full + ps, Wd + h * D + 32, t * BK,  c.s1);
+            tma3(st + 3 * BIAS_B + 1 * L::PAIR + KV_B, &p.mv, full + ps, 2*Wd + h * D,    t * BK,  c.s1);
             ++u;
             if (++ps == NST) { ps = 0; pph ^= 1u; pStOff = 0u; }
             else pStOff += (uint32_t)L::STAGE;
           }
         } else {
-          const int q0 = qBase + c.q0, q1 = qBase + c.q1;
+          const int q0 = c.q0, q1 = c.q1;
           ldQ(qg + 0 * KV_B, q0, c.s0); ldQ(qg + 1 * KV_B, q1, c.s0);
           ldQ(qg + 2 * KV_B, q0, c.s1); ldQ(qg + 3 * KV_B, q1, c.s1);
           ldQ(qg + 4 * KV_B, q0, c.s2); ldQ(qg + 5 * KV_B, q1, c.s2);
@@ -150,18 +138,15 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
             barExpect(full + ps, 2 * BIAS_B + 6 * KV_B);
             tma3(st + 0 * BIAS_B,                    &p.mb,   full + ps, t * BK,          q0 * BQ, h);
             tma3(st + 1 * BIAS_B,                    &p.mb,   full + ps, t * BK,          q1 * BQ, h);
-            tma3(st + 2 * BIAS_B + 0 * KV_B,         &p.mq32, full + ps, Wd + h * D,      t * BK,  c.s0);
-            tma3(st + 2 * BIAS_B + 0 * KV_B + PL32,  &p.mq,   full + ps, Wd + h * D + 32, t * BK,  c.s0);
-            tma3(st + 2 * BIAS_B + 1 * KV_B,         &p.mq32, full + ps, 2*Wd + h * D,    t * BK,  c.s0);
-            tma3(st + 2 * BIAS_B + 1 * KV_B + PL32,  &p.mq,   full + ps, 2*Wd + h * D+32, t * BK,  c.s0);
-            tma3(st + 2 * BIAS_B + 2 * KV_B,         &p.mq32, full + ps, Wd + h * D,      t * BK,  c.s1);
-            tma3(st + 2 * BIAS_B + 2 * KV_B + PL32,  &p.mq,   full + ps, Wd + h * D + 32, t * BK,  c.s1);
-            tma3(st + 2 * BIAS_B + 3 * KV_B,         &p.mq32, full + ps, 2*Wd + h * D,    t * BK,  c.s1);
-            tma3(st + 2 * BIAS_B + 3 * KV_B + PL32,  &p.mq,   full + ps, 2*Wd + h * D+32, t * BK,  c.s1);
-            tma3(st + 2 * BIAS_B + 4 * KV_B,         &p.mq32, full + ps, Wd + h * D,      t * BK,  c.s2);
-            tma3(st + 2 * BIAS_B + 4 * KV_B + PL32,  &p.mq,   full + ps, Wd + h * D + 32, t * BK,  c.s2);
-            tma3(st + 2 * BIAS_B + 5 * KV_B,         &p.mq32, full + ps, 2*Wd + h * D,    t * BK,  c.s2);
-            tma3(st + 2 * BIAS_B + 5 * KV_B + PL32,  &p.mq,   full + ps, 2*Wd + h * D+32, t * BK,  c.s2);
+            tma3(st + 2 * BIAS_B + 0 * L::PAIR, &p.mq32, full + ps, Wd + h * D,      t * BK,  c.s0);
+            tma3(st + 2 * BIAS_B + 0 * L::PAIR + PL32, &p.mq,   full + ps, Wd + h * D + 32, t * BK,  c.s0);
+            tma3(st + 2 * BIAS_B + 0 * L::PAIR + KV_B, &p.mv, full + ps, 2*Wd + h * D,    t * BK,  c.s0);
+            tma3(st + 2 * BIAS_B + 1 * L::PAIR, &p.mq32, full + ps, Wd + h * D,      t * BK,  c.s1);
+            tma3(st + 2 * BIAS_B + 1 * L::PAIR + PL32, &p.mq,   full + ps, Wd + h * D + 32, t * BK,  c.s1);
+            tma3(st + 2 * BIAS_B + 1 * L::PAIR + KV_B, &p.mv, full + ps, 2*Wd + h * D,    t * BK,  c.s1);
+            tma3(st + 2 * BIAS_B + 2 * L::PAIR, &p.mq32, full + ps, Wd + h * D,      t * BK,  c.s2);
+            tma3(st + 2 * BIAS_B + 2 * L::PAIR + PL32, &p.mq,   full + ps, Wd + h * D + 32, t * BK,  c.s2);
+            tma3(st + 2 * BIAS_B + 2 * L::PAIR + KV_B, &p.mv, full + ps, 2*Wd + h * D,    t * BK,  c.s2);
             ++u;
             if (++ps == NST) { ps = 0; pph ^= 1u; pStOff = 0u; }
             else pStOff += (uint32_t)L::STAGE;
@@ -175,7 +160,7 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
         for (int i=0;i<6;i++) {
           const int sample = c.is2x3 ? (i<3?c.s0:c.s1) : (i<2?c.s0:i<4?c.s1:c.s2);
           const int qt = c.is2x3 ? (i%3==0?c.q0:i%3==1?c.q1:c.q2) : (i%2?c.q1:c.q0);
-          tma3(gate+i*KV_B,&p.mg,gFull,3*Wd+h*D,(qBase+qt)*BQ,sample);
+          tma3(gate+i*KV_B,&p.mg,gFull,3*Wd+h*D,qt*BQ,sample);
         }
       }
     }
@@ -200,15 +185,14 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
     else { so += STAGE_B; sd += STAGE_D; }
   };
   for (int item = (int)blockIdx.x; item < p.items; item += (int)gridDim.x, ++k) {
-    const int h = item / 6, loc = item - h * 6;
-    Cfg6 c; int qBase;
-    decodeCfg6(loc, c, qBase);
+    const int h = blockIdx.y;
+    const Cfg6 c = p.work[item];
     const int row = c.is2x3 ? ((wg < 3) ? c.s0 : c.s1) : ((wg < 2) ? c.s0 : ((wg < 4) ? c.s1 : c.s2));
-    const int qt  = qBase + (c.is2x3 ? ((wg % 3 == 0) ? c.q0 : ((wg % 3 == 1) ? c.q1 : c.q2)) : ((wg & 1) ? c.q1 : c.q0));
+    const int qt  = (c.is2x3 ? ((wg % 3 == 0) ? c.q0 : ((wg % 3 == 1) ? c.q1 : c.q2)) : ((wg & 1) ? c.q1 : c.q0));
     const int q0  = qt * BQ;
-    const bool active = (wg != c.deadWg) && (qt < QT);
+    const bool active = (wg < c.live) && (qt < QT);
     const uint32_t bOffStage = (uint32_t)((c.is2x3 ? (wg % 3) : (wg & 1)) * BIAS_B);
-    const uint32_t kOffStage = (uint32_t)(c.is2x3 ? (3 * BIAS_B + (wg >= 3 ? 2 : 0) * KV_B) : (2 * BIAS_B + (wg >> 1) * 2 * KV_B));
+    const uint32_t kOffStage = (uint32_t)(c.is2x3 ? (3 * BIAS_B + (wg >= 3 ? L::PAIR : 0)) : (2 * BIAS_B + (wg >> 1) * L::PAIR));
 
     barWait(qFull, k & 1);
     if (!active) {
@@ -255,7 +239,7 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
 
     const uint32_t k0Base = __shfl_sync(~0u, su(smem) + kOffStage, 0), v0Base = k0Base + KV_B;
     const uint32_t kd64_0 = (uint32_t)desc64(k0Base), kd32_0 = (uint32_t)desc32(k0Base + PL32);
-    const uint32_t vd64_0 = (uint32_t)desc64(v0Base), vd32_0 = (uint32_t)desc32(v0Base + PL32);
+    const uint64_t vd = desc128Tok(v0Base);
     TokPvAcc acc; acc.zero();
     float l0 = 0.f, l1 = 0.f;
     __half2 peaks = __float2half2_rn(-INFINITY), threshold{};
@@ -303,7 +287,6 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
       for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2(x0, asH2(S[2 * nb])); x1 = __hmax2(x1, asH2(S[2 * nb + 1])); }
       tokUpdatePeaks<FIRST_M>(x0, x1, peaks, threshold, acc, l0, l1);
       const __half2 p0h = __low2half2(peaks), p1h = __high2half2(peaks);
-      const uint32_t v64Lo = vd64_0 + sD, v32Lo = vd32_0 + sD;
       __half2 a[keys / 16], b[keys / 16];
       acc.fence();
 #pragma unroll
@@ -318,9 +301,12 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
         a[kk] = __hadd2(asH2(z[0]), asH2(z[2]));
         b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
         asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
-        wgFence();
-        acc.mma(z, D64_HI | (uint64_t)(v64Lo + (uint32_t)(kk * 64)), D32_HI | (uint64_t)(v32Lo + (uint32_t)(kk * 32)));
       }
+      // All input fragments are ready before the single warpgroup fence.
+      wgFence();
+#pragma unroll
+      for (int kk = 0; kk < keys / 16; ++kk)
+        mmaO48_F(acc.o0, acc.o1, S + 4 * kk, vd + sD + kk * 128ull);
       wgCommit();
       float p0, p1;
       if constexpr (keys == 16) {
@@ -411,19 +397,52 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
 
 inline void runSix(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   const size_t W = (size_t)heads * D;
-  Params p{};
+  SixParams p{};
   const uint64_t pitch = 4 * W;
   const std::array<uint64_t, 3> dims = { pitch, (uint64_t)n, rows };
   const std::array<uint64_t, 2> strides = { pitch * 2, n * pitch * 2 };
   p.mq32 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
   p.mq   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
+  p.mv   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mg   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   p.mb   = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                       { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
   p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.linear = linearPV; TOK90_RAN = true;
 
-  p.items = heads * 6;
+  const int queries = (n + BQ - 1) / BQ;
+  p.items = 0;
+  if (queries == 7) {
+    // Six blocks cover 35 sample/query pairs. Only the last
+    // group in the fifth block is unused.
+    p.work[p.items++] = {1, 0,1,0, 0,1,6, 6};
+    p.work[p.items++] = {0, 2,3,4, 0,1,0, 6};
+    p.work[p.items++] = {1, 2,3,0, 2,3,6, 6};
+    p.work[p.items++] = {0, 0,1,4, 2,3,0, 6};
+    p.work[p.items++] = {1, 4,0,0, 4,5,6, 5};
+    p.work[p.items++] = {0, 1,2,3, 4,5,0, 6};
+  } else {
+    // For 16 or 22 queries, partition each full group of six
+    // between two blocks for samples 0 and 1 and three for 2 through 4.
+    // The last four queries take two blocks per pair.
+    if (queries != 16 && queries != 22) lfExit(1);
+    auto add = [&](int q, bool triple, bool partial) {
+      auto a = (uint8_t)q, b = (uint8_t)(q + 1);
+      if (triple) p.work[p.items++] = {1, 0,1,0, a,b,(uint8_t)(q + 2), 6};
+      else if (partial) p.work[p.items++] = {0, 0,1,0, a,b,0, 4};
+      else p.work[p.items++] = {0, 2,3,4, a,b,0, 6};
+    };
+    int q = 0;
+    for (; q + 6 <= queries; q += 6) {
+      add(q, true, false);
+      add(q + 3, true, false);
+      for (int j = 0; j < 6; j += 2) add(q + j, false, false);
+    }
+    for (; q < queries; q += 2) {
+      add(q, false, false);
+      add(q, false, true);
+    }
+  }
   auto launch = [&](auto bits, auto tail, auto packed) {
     auto kernel = tok90_6wgK<decltype(bits)::value, decltype(tail)::value, decltype(packed)::value>;
     static LF_TLS bool ready = false;
@@ -431,16 +450,16 @@ inline void runSix(const half* qkvg, const half* bias, int stride, half* out, in
       CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay6Wg::BYTES));
       ready = true;
     }
-    diffpdl::launch(diffpdl::Attention, kernel, dim3(p.items), Lay6Wg::THREADS, Lay6Wg::BYTES, p);
+    diffpdl::launch(diffpdl::Attention, kernel, dim3(p.items, heads), Lay6Wg::THREADS, Lay6Wg::BYTES, p);
   };
   auto go = [&](auto bits, auto tail) {
     if (linearPV) launch(bits, tail, std::true_type{});
     else launch(bits, tail, std::false_type{});
   };
   auto dispatch = [&](auto bits) {
-    if (n <= 400) go(bits, std::integral_constant<int, 16>{});
-    else if (n <= 416) go(bits, std::integral_constant<int, 32>{});
-    else if (n <= 432) go(bits, std::integral_constant<int, 48>{});
+    if ((n - 1) % BK < 16) go(bits, std::integral_constant<int, 16>{});
+    else if ((n - 1) % BK < 32) go(bits, std::integral_constant<int, 32>{});
+    else if ((n - 1) % BK < 48) go(bits, std::integral_constant<int, 48>{});
     else go(bits, std::integral_constant<int, 64>{});
   };
   if (p.e8 > 0.f) dispatch(std::true_type{});
