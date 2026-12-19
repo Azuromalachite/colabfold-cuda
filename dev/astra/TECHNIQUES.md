@@ -5204,3 +5204,111 @@ All 532 outputs matched 89fd385e.
 | 1400 | 33648.50 | 16589.25 | 19343.70 | 13059.20 | 17576.00 |
 | Geomean | 1.0000× | 1.9150× | 1.6562× | 2.2151× | 1.7619× |
 | Change vs 89fd385e | | +0.21% | +0.16% | +0.21% | +0.26% |
+
+### Unroll four FP8 column transition slices
+
+The two consumer warpgroups in `gout90::ring::goutTrans90K`
+share four 16 KiB weight slots. Each of the four FP8 hidden
+slices takes three slots, so a tile advances the producer by
+12 slots and flips the barrier phase. Full unrolling exposes
+the fixed slot order inside each tile. The producer still
+streams the same weights and both groups accumulate in the
+original order. The production kernel still uses 168 registers
+with no stack or local memory.
+
+NEON's resident W2 idea motivated a comparison on our layout
+with FP16 output and gate projections. The fastest full W2
+variant reused the pair buffer for gathered values after the
+normalization loads. It reached 0.951× the original throughput
+across 400, 800, 1,000 and 1,400 tokens. Keeping 16 or 32 KiB
+resident reached at best 0.952× or 0.913×. Keep the two pair
+buffers and separate gathered buffer. With those intact, FP8
+unroll factors two and four gave 0.995× and 1.053× on the same
+four warm sizes. In FP16, factors two, four and eight gave
+0.9993×, 0.9967× and 1.0003× across all seven sizes. Leave
+the FP16 loop unchanged.
+
+The isolated probe uses the `--ring` path in
+`dev/probes/toutgin90.sh` with the 0c5278c5 control, FP8
+dispatch only, and `PROBE_COLD=1`. The two arms alternate
+at the same addresses after a 128 MiB cache sweep. Every pair
+output matched. Times in µs on H100 PCIe, CUDA 12.8. The
+geometric mean gain was 1.0498×. The compute floor counts
+65,536 half and 393,216 FP8 operations per padded pair at
+743 and 1,391 TFLOP/s. It excludes memory transfers, scalar
+work and synchronization.
+
+| Tokens | Prior | Unrolled | Speedup | Compute floor | Time / floor |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 40.48 | 37.79 | 1.071× | 15.43 | 2.45× |
+| 400 | 146.48 | 138.54 | 1.057× | 59.34 | 2.33× |
+| 600 | 326.10 | 309.50 | 1.054× | 135.30 | 2.29× |
+| 800 | 596.32 | 553.62 | 1.077× | 237.37 | 2.33× |
+| 1000 | 924.51 | 897.81 | 1.030× | 379.79 | 2.36× |
+| 1200 | 1288.00 | 1250.14 | 1.030× | 541.20 | 2.31× |
+| 1400 | 1765.30 | 1713.54 | 1.030× | 731.10 | 2.34× |
+
+#### Alternating OB0 requests
+
+Two resident workers ran the same seed after warming once each,
+then took turns in BAABABBA order. A is 0c5278c5. All 19 output
+files matched on every call. The five paired wall-time ratios
+give a geometric mean of 1.0025×. The separate seven-size 8-bit
+`--approx` sweep benefits from a slow prior 600-token wall
+measurement (1,548 and 1,478 ms for two requests with internal
+times of 1,452 and 1,450 ms). The paired comparison better
+estimates the effect of this edit.
+
+| Tokens | 8-bit mode | Prior ms | Unrolled ms | Trunk ms saved |
+|---:|:---|---:|---:|---:|
+| 400 | Approx | 866.96 | 862.84 | 2.00 |
+| 600 | Default | 1693.05 | 1690.71 | 3.55 |
+| 800 | Approx | 2302.25 | 2293.74 | 7.17 |
+| 1000 | Default | 4086.82 | 4081.79 | 5.80 |
+| 1200 | Approx | 4654.18 | 4647.49 | 5.00 |
+
+#### OpenBind-0 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident wall time in ms, averaging
+calls two and three for seed 1 with three recycles, 200 diffusion
+steps, five samples and 1,024 MSA rows. Main is 28175e1d. Relative
+to 0c5278c5 the 8-bit geomean improved 0.36% by default and 0.61%
+with `--approx`. The 16-bit kernel is unchanged. All 532 output
+files matched. AF2, EF2 and AF3 gates passed. The ATP control
+matched all 123 files across eight seeds with 40 samples and
+0.0534 Å mean ligand bond RMSD.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 428.81 | 481.09 | 412.85 | 477.11 |
+| 400 | 1643.77 | 932.84 | 1087.32 | 869.76 | 1066.33 |
+| 600 | 3106.51 | 1700.80 | 1949.20 | 1473.48 | 1845.11 |
+| 800 | 5164.52 | 2753.01 | 3159.86 | 2303.44 | 2935.05 |
+| 1000 | 7938.60 | 4089.83 | 4694.92 | 3329.05 | 4330.92 |
+| 1200 | 11492.65 | 5858.02 | 6764.70 | 4648.92 | 6211.46 |
+| 1400 | 16152.59 | 8009.31 | 9365.21 | 6232.39 | 8538.30 |
+| Geomean | 1.0000× | 1.8487× | 1.6070× | 2.1687× | 1.7051× |
+
+#### AF3 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 outputs matched 0c5278c5.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 558.90 | 629.40 | 550.40 | 620.40 |
+| 400 | 2683.30 | 1426.60 | 1668.40 | 1391.50 | 1641.30 |
+| 600 | 5493.60 | 2866.30 | 3329.85 | 2494.55 | 3145.10 |
+| 800 | 9790.20 | 4993.15 | 5813.85 | 4167.95 | 5438.10 |
+| 1000 | 15623.00 | 7834.00 | 9114.60 | 6386.65 | 8371.45 |
+| 1200 | 23465.00 | 11764.10 | 13703.50 | 9494.60 | 12512.75 |
+| 1400 | 33648.50 | 16566.85 | 19343.60 | 13014.75 | 17573.50 |
+| Geomean | 1.0000× | 1.9204× | 1.6561× | 2.2216× | 1.7602× |
+| Change vs 0c5278c5 | | +0.28% | -0.01% | +0.29% | -0.09% |
+
+The sweeps used the 73b5ad9 C++ pin. The upstream 8ee1833 update
+only removed retired help text. After rebuilding with 8ee1833,
+all 1,680 CUDA text sections matched the timed build byte for
+byte. Three internal symbol names differed in the string table.

@@ -497,7 +497,8 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
 #pragma unroll
       for (int e = 0; e < 4; ++e) fenceR4(af8[e]);
       uint32_t hf8[2][4];
-#pragma unroll 1
+      // Four hidden slices give fixed weight slots and barrier phases.
+#pragma unroll 4
       for (int j = 0; j < NHC / 2; ++j, w += 3) {
         // Start the low half as soon as its W1 slot is ready. Accumulate
         // its W2 contribution while issuing W1 for the high half.
