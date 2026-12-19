@@ -2536,3 +2536,81 @@ The sweep used cpp 4a5c34e. The release updates cpp to b057e73
 for the weight download cleanup fix. After rebuilding, all 1,575
 GPU text sections were byte-identical. The AF3 gate passed again
 and 152 files matched across all modes at 200 and 400 tokens.
+
+### Pack keys and values in the projections
+
+WARP's layout puts four 2 KiB key tiles in the first half of a
+16 KiB transfer. The second half holds four groups of eight
+value channels. Each group interleaves four rows in 512-byte
+pieces. The value descriptor steps 2048 bytes between groups.
+Its fifth group lands on the fixed denominator tile in shared
+memory. The row and column projections write the layout directly.
+
+The 114-SM path uses this layout with transposed V in 8-bit
+`--approx` at 577–1400 tokens divisible by four. Both directions reuse the same
+full-grid allocation of 1024 bytes per pair. Compact queries
+use the first 128 × N² bytes. Packed K/V uses the next
+16384 × N × ceil(N/64) bytes. At 1400 tokens this fits in
+721 MiB and eliminates the old separate 240.625 MiB V allocation.
+Set `AF3_DISABLE_PACKED_KV=1` before startup for the previous
+layout.
+
+A separate control used a four-dimensional TMA box for V alone.
+At 1400 its isolated median fell from 3387 to 3296 µs. Inside
+AF3 the attention median stayed at 3225 µs. Test the producers
+and the consumer together before deciding which layout to keep.
+
+Each column gives milliseconds saved per warm fold in a separate
+paired comparison. The first three columns are development
+controls. The final column compares the combined change directly
+with 93381412, using two timed calls per binary in alternating
+ABBA and BAAB blocks across sizes. All 19 files matched at every
+size. The five paired ratios give a geometric mean of 1.00894×.
+
+| Tokens | V alone | Packed ABBA | Packed BAAB | Packed with compact Q |
+|---:|---:|---:|---:|---:|
+| 600 | -0.70 | 13.05 | 13.40 | 22.25 |
+| 800 | -3.50 | 21.65 | 16.55 | 33.65 |
+| 1000 | 3.00 | 40.95 | 43.75 | 62.05 |
+| 1200 | -0.70 | 71.60 | 69.20 | 100.95 |
+| 1400 | 3.30 | 101.15 | 115.25 | 107.30 |
+
+Against the separate packed buffer, compact Q saved another
+9.45, 21.50 and 35.30 ms in direct comparisons at 600, 1000
+and 1400. At 1400 the traced median against the original
+layout fell from 3225 to 3192 µs for attention, from 1934 to
+1889 µs for the row projection and from 1776 to 1750 µs for
+the column projection. Attention ran at 2.81× the 1136 µs
+E4M3 tensor floor above. Each projection issues five 128-wide
+products and one eight-wide bias product over 1400 × 1408
+positions. At 743 TFLOP/s the 440 µs FP16 tensor floor puts
+the two projections at 4.29× and 3.98× respectively.
+
+The 601-token ATP fixture exercises the fallback. A 692-token
+fixture exercised the packed path using the 261-, 200- and
+200-residue chains plus ATP. All 123 files matched 93381412
+over eight seeds and five samples each. Mean ligand bond error
+was 0.04960 Å in both runs.
+
+The short grids keep the old layout but share projection code.
+Paired tests against 93381412 in both orders averaged 1.15 ms
+slower at 200 and 0.98 ms slower at 400. Including those two
+sizes gives 1.00598× over the seven paired comparisons. The
+table below uses independent sweeps for the release history.
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched 93381412 in all 28 cases.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 573.70 | 638.00 | 560.60 | 631.80 |
+| 400 | 2683.30 | 1458.80 | 1687.20 | 1417.10 | 1679.90 |
+| 600 | 5493.60 | 2911.30 | 3367.10 | 2521.55 | 3216.60 |
+| 800 | 9790.20 | 5044.55 | 5913.85 | 4280.70 | 5554.65 |
+| 1000 | 15623.00 | 7928.35 | 9212.35 | 6529.35 | 8470.25 |
+| 1200 | 23465.00 | 11888.85 | 13821.25 | 9684.45 | 12601.65 |
+| 1400 | 33648.50 | 16727.65 | 19526.20 | 13265.00 | 17785.25 |
+| Geomean | 1.0000× | 1.8914× | 1.6369× | 2.1791× | 1.7313× |
+| Change vs 93381412 | | -0.09% | -0.18% | +0.12% | -0.03% |

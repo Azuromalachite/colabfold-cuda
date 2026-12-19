@@ -25,6 +25,40 @@ inline float vScale(int n, int sms, bool k8, bool q8) {
 #endif
   return 1.f;
 }
+// A single raw copy per head and key tile. The producer emits
+// four SW32 K tiles, then four groups of interleaved SW64 V tiles.
+inline void packedMaps(CUtensorMap& k, CUtensorMap& v, uint8_t* buf, uint64_t groups) {
+  k = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, buf, {128, 128, groups},
+                 {128, 16384}, {128, 16, 4}, CU_TENSOR_MAP_SWIZZLE_NONE);
+  const cuuint64_t dims[] = {128, 16, 8, groups}, strides[] = {128, 2048, 16384};
+  const cuuint32_t box[] = {128, 4, 4, 4}, step[] = {1, 1, 1, 1};
+  if (tc5a::encoder()(&v, CU_TENSOR_MAP_DATA_TYPE_UINT8, 4, buf, dims, strides, box, step,
+                      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+                      CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
+    lfExit(1);
+}
+#if LF_GIN90
+TR90_DEVI void packKeys(uint8_t* y, const float (&acc)[64], int row, int q) {
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const int off = (j / 4) * 2048 + row * 32 + ((j % 4 * 8 + q * 2) ^ ((row >> 2 & 1) * 16));
+    const __nv_fp8x2_e4m3 x(make_float2(4.f * acc[4 * j], 4.f * acc[4 * j + 1]));
+    const __nv_fp8x2_e4m3 z(make_float2(4.f * acc[4 * j + 2], 4.f * acc[4 * j + 3]));
+    *reinterpret_cast<uint16_t*>(y + off) = *reinterpret_cast<const uint16_t*>(&x);
+    *reinterpret_cast<uint16_t*>(y + off + 256) = *reinterpret_cast<const uint16_t*>(&z);
+  }
+}
+TR90_DEVI void storePacked(const CUtensorMap* map, uint32_t src, int i, int j, int tiles, bool key) {
+  int base = (i / 4 * tiles + j / 64) * 4;
+  if (key)
+    asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];"
+                 :: "l"(map), "r"(src), "r"(0), "r"(16 * (i % 4)), "r"(base) : "memory");
+  else
+    asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];"
+                 :: "l"(map), "r"(src), "r"(0), "r"(4 * (i % 4)), "r"(4), "r"(base) : "memory");
+  asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+}
+#endif
 #if LF_GIN90
 // A lane owns two channels at keys g and g+8. Pair it with g^1 to
 // write four keys for one channel in k32 A order. Both orientations

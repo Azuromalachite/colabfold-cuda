@@ -38,7 +38,7 @@ struct ParamsGG {
 
 // Read 64 consecutive a positions for one b. Each warpgroup then owns
 // one complete tile of keys for the next (column) attention.
-struct ParamsGGVT : ParamsGG {};
+struct ParamsGGVT : ParamsGG { CUtensorMap packedK; bool packed; };
 
 struct ParamsGGE : ParamsGG {
   CUtensorMap mxEdge;   // gathered f16 [n][n][C]: box {64, 16, 4}, 128B swizzle
@@ -373,6 +373,14 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         barSync(1 + cw);
       }
+      if constexpr (VT) if (p.packed && (blk == 1 || blk == 2)) {
+        if (blk == 1) gin90::packKeys(Ys, acc, rl, q);
+        else gin90::packTransposedV(Ys, acc, p.vs, wiw, g, q);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        barSync(1 + cw);
+        if (issuer) gin90::storePacked(blk == 1 ? &p.packedK : &p.mo, su(Ys), b0, ar, p.tilesRow, blk == 1);
+        return;
+      }
       if (K8 && (blk == 1 || (Q8 && blk == 0))) {
         const float sc8 = blk ? 4.f : p.q8s;
         const uint32_t sw = (uint32_t)(rl & 7);
@@ -576,7 +584,13 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
       p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, col.out, {1024, N, N},
                          {1024, 1024 * N}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
       const uint64_t nt = tilesRow;
-      p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, col.transposedV, {64, 128 * nt, N},
+      p.packed = fl90::packedKV(n);
+      if (p.packed) {
+        p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, col.out, {128, N, N},
+                           {128, 128 * N}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+        gin90::packedMaps(p.packedK, p.mo, col.transposedV, N * nt);
+      }
+      else p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, col.transposedV, {64, 128 * nt, N},
                         {64, 8192 * nt}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
     } else {
       p.mo = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, col.out,

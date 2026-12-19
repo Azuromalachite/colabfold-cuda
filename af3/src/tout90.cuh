@@ -421,7 +421,7 @@ struct LayTG {
 static_assert(LayTG::SMEM <= 232448, "toutGin90 shared memory");
 
 struct ParamsTG {
-  bool vt;
+  bool vt, packed;
   CUtensorMap mvt;
   CUtensorMap mprod, mprodE, mp, mpE, mwo, mwg, mwqkv, mwb, mo, moE, mo8, mo8E;
   const float *gc, *bc, *gi, *bi, *g_gin, *b_gin;
@@ -827,6 +827,14 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
         if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         barSync(1 + wg);
       }
+      if constexpr (K8 && Q8) if (p.packed && (blk == 1 || blk == 2)) {
+        if (blk == 1) gin90::packKeys(Ys, acc, rl, q);
+        else gin90::packTransposedV(Ys, acc, p.vs, wiw, g, q);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        barSync(1 + wg);
+        if (issuer) gin90::storePacked(blk == 1 ? &p.mo8E : &p.mvt, su(Ys), i, j0, p.bodyCols, blk == 1);
+        return;
+      }
       if (K8 && (blk == 1 || (Q8 && blk == 0))) {
         const float sc8 = blk ? 4.f : p.q8s;
         const uint32_t sw = (uint32_t)(rl & 7);
@@ -1013,12 +1021,23 @@ inline bool runGatedGin(FuseGin& gin, const __nv_bfloat16* prod, const float* gc
   p.heads = gin.heads; p.stride = gin.stride;
   p.vs = vs;
   p.vt = vt;
+  p.packed = vt && fl90::packedKV(L);
   gin.transposedV = nullptr;
   if (vt) {
     const uint64_t tiles = (L + 63) / 64;
-    gin.transposedV = scratch<uint8_t>("tg.vt", L * tiles * 8192);
-    p.mvt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gin.transposedV, {64, 128 * tiles, (uint64_t)L},
+    if (p.packed) {
+      // The full-grid allocation has 1024 bytes per pair. Q takes 128,
+      // then K and V share the suffix, padded to whole 64-key tiles.
+      const uint64_t n = L;
+      gin.transposedV = reinterpret_cast<uint8_t*>(gin.out) + 128 * n * n;
+      p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gin.out, {128, n, n},
+                         {128, 128 * n}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+      gin90::packedMaps(p.mo8E, p.mvt, gin.transposedV, L * tiles);
+    } else {
+      gin.transposedV = scratch<uint8_t>("tg.vt", L * tiles * 8192);
+      p.mvt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gin.transposedV, {64, 128 * tiles, (uint64_t)L},
                        {64, 8192 * tiles}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+    }
   }
   gin.scaledV = p.vs != 1.f;
   p.q8s = 0.25f * gin.qs;

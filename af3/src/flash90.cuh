@@ -35,6 +35,11 @@ static_assert(Lay<2, 3, 64>::BYTES <= 232448, "flash90 shared memory, 64-wide he
 // then reads no gate tiles and leaves O ungated (`att`); and gout90 makes the gate itself - LN(pair) Wg from the pair tile it
 // already loads for the residual - and applies it to its gathered tile before the output product (`out`). A kernel that did not
 // run its Hopper form leaves its flag down: the caller checks the chain is whole.
+inline bool packedKV(int n) {
+  static const bool enabled = !getenv("AF3_DISABLE_PACKED_KV");
+  return enabled && n >= 577 && n <= 1400 && n % 4 == 0;
+}
+
 struct GateOut {
   bool scaledV = false;
   uint8_t* transposedV = nullptr;
@@ -1736,6 +1741,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                               CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE);
               if (GATE_OUT.transposedV) {
                 const uint64_t tiles = (n + 63) / 64;
+                if (packedKV(n)) {
+                  const uint64_t N = n;
+                  p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                     reinterpret_cast<const uint8_t*>(qkvg) + at * N * 128,
+                                     {128, N, r}, {128, 128 * N}, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_32B);
+                  p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, GATE_OUT.transposedV,
+                                     {128, 128, n * tiles}, {128, 16384},
+                                     {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+                  scaledGrid<true, true, true, true>(p, sms, true);
+                  continue;
+                }
                 p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, GATE_OUT.transposedV,
                                    {64, 128 * tiles, (uint64_t)n}, {64, 8192 * tiles},
                                    {64, 32, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
