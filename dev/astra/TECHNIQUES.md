@@ -6185,3 +6185,102 @@ All 19 outputs matched 84a807ba.
 | 1400 | 33648.50 | 16556.85 | 19301.10 | 12767.50 | 17384.10 |
 | Geomean | 1.0000× | 1.9253× | 1.6586× | 2.2537× | 1.7758× |
 | Change vs 84a807ba | | +0.12% | -0.00% | +0.19% | +0.42% |
+
+### Prefetch token attention bias across query tiles
+
+OpenBind-0 uses a shared bias tile for five samples. With two
+slots the producer can stall before it issues the third query's
+bias. Four slots allow the producer to start the next key tile
+while consumers finish the current one. Both sides advance the
+barrier phase once per four bias transfers, including blocks with
+only two active queries.
+
+* Two queries use six of the nine allocated 10 KiB query stripes.
+  Releasing the last three makes room for two more 8 KiB bias tiles.
+  K retains its single 128-byte swizzled load per stage.
+* Three queries use all nine stripes. Reuse the Q tensor map to
+  load K in three 16-channel stripes with a 32-byte swizzle.
+  This removes 16 padding channels per key and frees 20 KiB across
+  two K stages. Each retired K slot still fits a complete gate.
+* Single queries keep two slots. Separate producer warps and
+  deeper queues gave no consistent gain in the isolated tests.
+
+This applies to the five-sample transposed-V path on the 114-SM
+H100 PCIe in OpenBind-0 8-bit `--approx`. Set
+`AF3_DISABLE_VT_PREFETCH=1` to restore the previous schedule.
+The arithmetic and the number of steps are unchanged.
+
+`dev/probes/vt_prefetch.cu` compares all output bytes at 17 lengths
+with different sentinels. Zeroing V changed the output in every
+case. The table gives median CUDA event times across four batches
+of 80 launches per arm. The compute floors above include the
+padded QK and PV products at 743 and 1,391 TFLOP/s.
+
+| Tokens | Two slots (µs) | Four slots (µs) | Floor (µs) | Four slots / floor |
+|---:|---:|---:|---:|---:|
+| 600 | 23.32 | 22.63 | 6.53 | 3.47× |
+| 800 | 38.12 | 36.81 | 12.03 | 3.06× |
+| 1000 | 57.42 | 53.44 | 17.42 | 3.07× |
+| 1200 | 71.66 | 67.26 | 24.61 | 2.73× |
+
+#### Paired OpenBind-0 wall times
+
+Two workers ran the same executable with prefetch disabled (A)
+or enabled (B). After one warmup each the order was BAABABBA.
+These are means in milliseconds for seed 1, three recycles,
+five samples, 200 diffusion steps and 1,024 MSA rows.
+
+| Tokens | A | B | Wall saved | Diffusion saved |
+|---:|---:|---:|---:|---:|
+| 600 | 1426.56 | 1424.81 | 1.76 | 2.05 |
+| 800 | 2207.35 | 2199.47 | 7.88 | 7.92 |
+| 1000 | 3156.74 | 3139.96 | 16.78 | 13.97 |
+| 1200 | 4489.56 | 4473.98 | 15.58 | 14.02 |
+
+The four affected lengths gained 0.34% on geometric mean. Wall
+distributions overlapped at every size. Diffusion improved at
+all four sizes. All 19 files matched 4dacad9b on every call.
+
+#### OpenBind-0 seven-length sweep
+
+Warm wall milliseconds against 28175e1d, mean of calls two and
+three. Only the 8-bit approximate path at 600 through 1,200
+tokens uses the new schedule in this sweep.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 421.74 | 478.03 | 394.44 | 472.68 |
+| 400 | 1643.77 | 935.11 | 1088.29 | 843.85 | 1067.13 |
+| 600 | 3106.51 | 1704.28 | 1949.88 | 1419.97 | 1842.42 |
+| 800 | 5164.52 | 2749.32 | 3158.55 | 2220.15 | 2914.09 |
+| 1000 | 7938.60 | 4080.81 | 4684.82 | 3239.25 | 4289.97 |
+| 1200 | 11492.65 | 5850.74 | 6753.30 | 4498.01 | 6151.79 |
+| 1400 | 16152.59 | 7985.36 | 9337.68 | 6041.74 | 8453.93 |
+| Geomean | 1.0000× | 1.8539× | 1.6098× | 2.2447× | 1.7164× |
+
+Across the four affected lengths the independent sweep gained
+0.28%. The 1,000-token run took 16.6 ms longer here despite the
+paired gain. The 400-token path was unchanged and recovered from
+the previous slow call, contributing most of the seven-size gain.
+
+All 532 OpenBind-0 outputs and 123 ATP control files matched
+4dacad9b. The AF2, AF3 and EF2 gates and 39 unit tests passed.
+
+#### AF3 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched 4dacad9b.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 552.90 | 623.90 | 537.30 | 620.50 |
+| 400 | 2683.30 | 1428.40 | 1668.10 | 1374.50 | 1650.60 |
+| 600 | 5493.60 | 2864.25 | 3327.25 | 2450.60 | 3126.35 |
+| 800 | 9790.20 | 4986.05 | 5816.35 | 4104.95 | 5391.40 |
+| 1000 | 15623.00 | 7821.65 | 9119.40 | 6288.20 | 8278.60 |
+| 1200 | 23465.00 | 11747.70 | 13676.40 | 9320.65 | 12356.75 |
+| 1400 | 33648.50 | 16534.15 | 19300.40 | 12799.70 | 17383.95 |
+| Geomean | 1.0000× | 1.9250× | 1.6592× | 2.2600× | 1.7711× |
+| Change vs 4dacad9b | | -0.01% | +0.03% | +0.28% | -0.26% |

@@ -966,32 +966,37 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
 #endif
 }
 
+// Four bias slots let the producer start the next key tile while
+// consumers still use the current tile. Two queries leave enough
+// room directly. Three need K packed like Q (48 channels, no padding).
+template <int Q, bool DEEP>
 struct Lay5s3qVT {
-  static constexpr int NB = 2;
+  static constexpr bool striped = DEEP && Q == 3;
+  static constexpr int NB = DEEP ? 4 : 2;
   static constexpr int NK = 2;
   static constexpr int NV = 2;
   static constexpr int PLANE128 = 8192;
-  static constexpr int QCHUNK = 5 * 64 * 16 * 2;                         // 10,240 B
-  static constexpr int BIAS_RING = NB * BIAS_B;                          // 16,384 B
-  static constexpr int K_SLOT = 5 * PLANE128;                            // 40,960 B
-  static constexpr int KV_TX = 5 * KV_B;                                 // 30,720 B
-  static constexpr int V_SLOT = 5 * VT_SLAB + 512;                       // 18,432 B (1024-aligned)
+  static constexpr int QCHUNK = 5 * 64 * 16 * 2;
+  static constexpr int BIAS_RING = NB * BIAS_B;
+  static constexpr int K_SLOT = striped ? 3 * QCHUNK : 5 * PLANE128;
+  static constexpr int KV_TX = 5 * KV_B;
+  static constexpr int V_SLOT = 5 * VT_SLAB + 512;
   static_assert((V_SLOT & 1023) == 0, "Lay5s3qVT V_SLOT aligned");
-  static constexpr int K_OFF = BIAS_RING;                                // 16,384 B
-  static constexpr int V_OFF = K_OFF + NK * K_SLOT;                      // 98,304 B
-  static constexpr int Q_OFF = V_OFF + NV * V_SLOT;                      // 135,168 B
-  static constexpr int QONLY = 9 * QCHUNK;                               // 92,160 B
-  static constexpr int BARS = Q_OFF + QONLY;                             // 227,328 B
-  static constexpr int BYTES = BARS + (2 * NB + 2 * NK + 2 * NV + 4) * 8 + 1024; // 228,480 B <= 232,448 B
+  static constexpr int K_OFF = BIAS_RING;
+  static constexpr int V_OFF = K_OFF + NK * K_SLOT;
+  static constexpr int Q_OFF = V_OFF + NV * V_SLOT;
+  static constexpr int QONLY = (DEEP && Q == 2 ? 6 : 9) * QCHUNK;
+  static constexpr int BARS = Q_OFF + QONLY;
+  static constexpr int BYTES = BARS + (2 * NB + 2 * NK + 2 * NV + 4) * 8 + 1024;
+  static_assert(K_SLOT >= KV_TX, "gate must fit in a retired K slot");
+  static_assert(BYTES <= 232448, "Lay5s3qVT smem");
   static constexpr int THREADS = 6 * 128;
 };
-static_assert(Lay5s3qVT::BYTES <= 232448, "Lay5s3qVT smem");
-
-template <int LAST_W, int Q = 3>
-__global__ void __launch_bounds__(Lay5s3qVT::THREADS, 1) tok90_5s3q_pv8tK(const __grid_constant__ VtParams p) {
+template <int LAST_W, int Q, bool DEEP>
+__global__ void __launch_bounds__(768, 1) tok90_5s3q_pv8tK(const __grid_constant__ VtParams p) {
 #if LF_FL90
   diffpdl::depend();
-  using L = Lay5s3qVT;
+  using L = Lay5s3qVT<Q, DEEP>;
   constexpr int NB = L::NB, NK = L::NK, NV = L::NV;
   static_assert(LAST_W == 16 || LAST_W == 32 || LAST_W == 48 || LAST_W == 64, "tok90_5s3q_pv8tK LAST_W");
   extern __shared__ __align__(128) uint8_t smem_raw_5s3vt[];
@@ -1056,17 +1061,24 @@ __global__ void __launch_bounds__(Lay5s3qVT::THREADS, 1) tok90_5s3q_pv8tK(const 
       for (int t = 0; t < tiles; ++t) {
         if (t >= NK) barWait(kEmpty + ks, kph ^ 1u);
         barExpect(kFull + ks, L::KV_TX);
-        tma3(su(smem) + L::K_OFF + (uint32_t)ks * L::K_SLOT, &p.mq32, kFull + ks, Wd + h * D, t * BK, 0);
+        const uint32_t dst = su(smem) + L::K_OFF + (uint32_t)ks * L::K_SLOT;
+        if constexpr (L::striped) {
+#pragma unroll
+          for (int ch = 0; ch < 3; ++ch)
+            tma3(dst + ch * L::QCHUNK, &p.mq, kFull + ks, Wd + h * D + 16 * ch, t * BK, 0);
+        } else {
+          tma3(dst, &p.mq32, kFull + ks, Wd + h * D, t * BK, 0);
+        }
         if (++ks == NK) { ks = 0; kph ^= 1u; }
         {
-          const int bs = (int)(bu & 1u); const uint32_t bph = (bu >> 1) & 1u;
+          const int bs = (int)(bu % NB); const uint32_t bph = (bu / NB) & 1u;
           if (bu >= (uint32_t)NB) barWait(bEmpty + bs, bph ^ 1u);
           barExpect(bFull + bs, BIAS_B);
           tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt0 * BQ, h);
           ++bu;
         }
         if constexpr (Q > 1) {
-          const int bs = (int)(bu & 1u); const uint32_t bph = (bu >> 1) & 1u;
+          const int bs = (int)(bu % NB); const uint32_t bph = (bu / NB) & 1u;
           if (bu >= (uint32_t)NB) barWait(bEmpty + bs, bph ^ 1u);
           barExpect(bFull + bs, BIAS_B);
           tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt1 * BQ, h);
@@ -1080,7 +1092,7 @@ __global__ void __launch_bounds__(Lay5s3qVT::THREADS, 1) tok90_5s3q_pv8tK(const 
           tma3(vtBase + (uint32_t)(s * VT_SLAB + 512), &p.mvt, vFull + vs, 0, t * 24, s * p.heads + h);
         if (++vs == NV) { vs = 0; vph ^= 1u; }
         if (hasQ2) {
-          const int bs = (int)(bu & 1u); const uint32_t bph = (bu >> 1) & 1u;
+          const int bs = (int)(bu % NB); const uint32_t bph = (bu / NB) & 1u;
           if (bu >= (uint32_t)NB) barWait(bEmpty + bs, bph ^ 1u);
           barExpect(bFull + bs, BIAS_B);
           tma3(su(smem) + (uint32_t)bs * BIAS_B, &p.mb, bFull + bs, t * BK, qt2 * BQ, h);
@@ -1115,7 +1127,7 @@ __global__ void __launch_bounds__(Lay5s3qVT::THREADS, 1) tok90_5s3q_pv8tK(const 
   constexpr uint32_t K_D = (uint32_t)L::K_SLOT >> 4, V_D = (uint32_t)L::V_SLOT >> 4;
   constexpr uint32_t QC_D = (uint32_t)L::QCHUNK >> 4;
   const uint32_t smBase = __shfl_sync(~0u, su(smem), 0);
-  const uint32_t kd0 = (uint32_t)(((smBase + (uint32_t)(L::K_OFF + wg * L::PLANE128)) >> 4) & 0x3fffu);
+  const uint32_t kd0 = (uint32_t)(((smBase + (uint32_t)(L::K_OFF + wg * (L::striped ? L::QCHUNK / 5 : L::PLANE128))) >> 4) & 0x3fffu);
   const uint32_t vd0 = (uint32_t)(((smBase + (uint32_t)(L::V_OFF + wg * VT_SLAB)) >> 4) & 0x3fffu);
   const uint32_t q0BaseD = (uint32_t)(((smBase + (uint32_t)(L::Q_OFF + wg * 2048)) >> 4) & 0x3fffu);
   const int ql = warp * 16 + g;
@@ -1158,7 +1170,7 @@ __global__ void __launch_bounds__(Lay5s3qVT::THREADS, 1) tok90_5s3q_pv8tK(const 
 
   auto loadNextBias = [&](int t, auto& S, auto keysTag, auto lastTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, LAST_M = decltype(lastTag)::value;
-    const int bs = (int)(cbu & 1u); const uint32_t bph = (cbu >> 1) & 1u; ++cbu;
+    const int bs = (int)(cbu % NB); const uint32_t bph = (cbu / NB) & 1u; ++cbu;
     barWait(bFull + bs, bph);
     const uint32_t bS = smBase + (uint32_t)bs * BIAS_B;
 #pragma unroll
@@ -1182,14 +1194,15 @@ __global__ void __launch_bounds__(Lay5s3qVT::THREADS, 1) tok90_5s3q_pv8tK(const 
     constexpr int keys = decltype(keysTag)::value;
     fenceR(S); wgFence();
     const uint32_t qd = q0BaseD + (uint32_t)(3 * tq) * QC_D;
-    const uint64_t dk0 = D128_HI | (uint64_t)(kd0 + kSD);
+    constexpr uint64_t step = L::striped ? QC_D : 2u;
+    const uint64_t dk0 = (L::striped ? D32_HI : D128_HI) | (uint64_t)(kd0 + kSD);
     const uint64_t dq0 = D32_HI | (uint64_t)qd;
     const uint64_t dq1 = D32_HI | (uint64_t)(qd + QC_D);
     const uint64_t dq2 = D32_HI | (uint64_t)(qd + 2u * QC_D);
-    if constexpr (keys == 16)      { mmaSTail_SS(S, dq0, dk0); mmaSTail_SS(S, dq1, dk0 + 2ull); mmaSTail_SS(S, dq2, dk0 + 4ull); }
-    else if constexpr (keys == 32) { mmaSHalf_SS(S, dq0, dk0); mmaSHalf_SS(S, dq1, dk0 + 2ull); mmaSHalf_SS(S, dq2, dk0 + 4ull); }
-    else if constexpr (keys == 48) { mmaS48_SS(S, dq0, dk0);   mmaS48_SS(S, dq1, dk0 + 2ull);   mmaS48_SS(S, dq2, dk0 + 4ull); }
-    else                           { mmaS_SS(S, dq0, dk0);     mmaS_SS(S, dq1, dk0 + 2ull);     mmaS_SS(S, dq2, dk0 + 4ull); }
+    if constexpr (keys == 16)      { mmaSTail_SS(S, dq0, dk0); mmaSTail_SS(S, dq1, dk0 + step); mmaSTail_SS(S, dq2, dk0 + 2 * step); }
+    else if constexpr (keys == 32) { mmaSHalf_SS(S, dq0, dk0); mmaSHalf_SS(S, dq1, dk0 + step); mmaSHalf_SS(S, dq2, dk0 + 2 * step); }
+    else if constexpr (keys == 48) { mmaS48_SS(S, dq0, dk0);   mmaS48_SS(S, dq1, dk0 + step);   mmaS48_SS(S, dq2, dk0 + 2 * step); }
+    else                           { mmaS_SS(S, dq0, dk0);     mmaS_SS(S, dq1, dk0 + step);     mmaS_SS(S, dq2, dk0 + 2 * step); }
     wgCommit();
   };
   auto doStep = [&](int t, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
@@ -1291,13 +1304,21 @@ inline void runVT(const half* qkvg, const half* bias, int stride, half* out, int
   auto go = [&](auto width, auto queries) {
     constexpr int Q = decltype(queries)::value;
     p.items = heads * ((n + Q * BQ - 1) / (Q * BQ));
-    auto kernel = tok90_5s3q_pv8tK<decltype(width)::value, Q>;
-    static LF_TLS bool ready = false;
-    if (!ready) {
-      CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay5s3qVT::BYTES));
-      ready = true;
+    auto issue = [&](auto deep) {
+      constexpr bool DEEP = decltype(deep)::value;
+      using L = Lay5s3qVT<Q, DEEP>;
+      auto kernel = tok90_5s3q_pv8tK<decltype(width)::value, Q, DEEP>;
+      static LF_TLS bool ready = false;
+      if (!ready) {
+        CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, L::BYTES));
+        ready = true;
+      }
+      diffpdl::launch(diffpdl::Attention, kernel, dim3(p.items), L::THREADS, L::BYTES, p);
+    };
+    if constexpr (Q > 1) {
+      if (!getenv("AF3_DISABLE_VT_PREFETCH")) return issue(std::true_type{});
     }
-    diffpdl::launch(diffpdl::Attention, kernel, dim3(p.items), Lay5s3qVT::THREADS, Lay5s3qVT::BYTES, p);
+    issue(std::false_type{});
   };
   const int last = (n - 1) % 64 + 1;
   // The mixed projection admits only 14, 21, 28, 35 or 42 row
