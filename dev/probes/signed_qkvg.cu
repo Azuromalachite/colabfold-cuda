@@ -5,6 +5,7 @@
 #include <cuda_fp16.h>
 #include <cublas_v2.h>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <algorithm>
 #include <vector>
@@ -78,8 +79,49 @@ void compare(T* a, T* b, size_t count) {
     exit(1);
   }
 }
+__global__ void checkRows(const half* x, float* inv) {
+  float v[8];
+  for (int j = 0; j < 8; ++j) v[j] = __half2float(x[blockIdx.x * 768 + threadIdx.x * 8 + j]);
+  float k = signedscale::rowFactor(v);
+  if (!threadIdx.x) inv[blockIdx.x] = 1.f / k;
+}
+static void checkScales() {
+  constexpr int rows = 8, k = 768;
+  std::vector<half> data(rows * k, __float2half(1.f));
+  data[k + 7] = __float2half(NAN);
+  data[2 * k + 256] = __float2half(-INFINITY);
+  data[4 * k - 1] = __float2half(INFINITY);
+  std::fill(data.begin() + 4 * k, data.begin() + 5 * k, __float2half(NAN));
+  std::fill(data.begin() + 5 * k, data.begin() + 6 * k, __float2half(0.f));
+  data[6 * k + 550] = __float2half(-NAN);
+  data[7 * k + 123] = __float2half(-127.f);
+  auto x = alloc<half>(rows * k);
+  auto bytes = alloc<uint8_t>(rows * k);
+  auto scales = alloc<float>(rows);
+  CK(cudaMemcpy(x, data.data(), rows * k * sizeof(half), cudaMemcpyHostToDevice));
+  for (bool weights : {false, true}) {
+    if (weights)
+      packColW8K<true><<<rows / 4, 128, 0, STREAM>>>(x, bytes, scales, rows, k);
+    else
+      checkRows<<<rows, 96, 0, STREAM>>>(x, scales);
+    CK(cudaStreamSynchronize(STREAM));
+    float host[rows];
+    CK(cudaMemcpy(host, scales, sizeof(host), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < rows; ++i) {
+      bool valid = i == 0 || i == 5 || i == 7;
+      if (valid ? !(fabsf(host[i] - (i == 0 ? 1.f / 127.f : 1.f)) < 1.e-7f) : !std::isnan(host[i])) {
+        fprintf(stderr, "bad scale weights=%d index=%d value=%g\n", weights, i, host[i]);
+        exit(4);
+      }
+    }
+  }
+  CK(cudaFree(x));
+  CK(cudaFree(bytes));
+  CK(cudaFree(scales));
+}
 int main() {
   CK(cudaStreamCreate(&STREAM));
+  checkScales();
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   std::mt19937 rng(114);

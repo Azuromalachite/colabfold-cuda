@@ -10,6 +10,7 @@
 // Shared by af3/src/diffusion.cuh and ef2/src/diffusion.cuh. AF3_DGEMM90=0 disables; AF3_DGEMM90_MASK
 // bitmask (1=fp8Out, 2=fp8Down, 4=f16Qkv, 8=f16Out, default 15) selects individual stages.
 #pragma once
+#include "signedscale.cuh"
 
 namespace dgemm90 {
 
@@ -1909,21 +1910,30 @@ __global__ void packColW8K(const half* __restrict__ wKM, uint8_t* __restrict__ w
   if (n >= N) return;
   const int pairs = K >> 1;
   const uint32_t* wp = reinterpret_cast<const uint32_t*>(wKM + (size_t)n * K);
+  unsigned peak = 0;
   float wmax = 0.f;
   for (int i = lane; i < pairs; i += 32) {
     const float2 v = __half22float2(*reinterpret_cast<const __half2*>(wp + i));
-    wmax = fmaxf(wmax, fmaxf(fabsf(v.x), fabsf(v.y)));
+    if constexpr (I8)
+      peak = max(peak, max(signedscale::magnitude(v.x), signedscale::magnitude(v.y)));
+    else
+      wmax = fmaxf(wmax, fmaxf(fabsf(v.x), fabsf(v.y)));
   }
+  float sc;
+  if constexpr (I8) {
+    sc = signedscale::factor(signedscale::warpMax(peak));
+  } else {
 #pragma unroll
-  for (int o = 16; o; o >>= 1) { wmax = fmaxf(wmax, __shfl_xor_sync(~0u, wmax, o)); }
-  const float sc = (wmax > 1e-6f) ? ((I8 ? 127.f : 416.f) / wmax) : 1.f;
+    for (int o = 16; o; o >>= 1) wmax = fmaxf(wmax, __shfl_xor_sync(~0u, wmax, o));
+    sc = wmax > 1e-6f ? 416.f / wmax : 1.f;
+  }
   if (lane == 0) wSc[n] = 1.f / sc;
   uint16_t* op = reinterpret_cast<uint16_t*>(w8 + (size_t)n * K);
   for (int i = lane; i < pairs; i += 32) {
     const float2 v = __half22float2(*reinterpret_cast<const __half2*>(wp + i));
     uint16_t e;
     if constexpr (I8)
-      e = uint8_t(__float2int_rn(v.x * sc)) | (uint16_t(uint8_t(__float2int_rn(v.y * sc))) << 8);
+      e = isnan(sc) ? 0 : uint8_t(__float2int_rn(v.x * sc)) | (uint16_t(uint8_t(__float2int_rn(v.y * sc))) << 8);
     else asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(e) : "f"(v.y * sc), "f"(v.x * sc));
     op[i] = e;
   }

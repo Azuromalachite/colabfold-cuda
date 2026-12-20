@@ -1224,16 +1224,21 @@ compactNorm8K(const unsigned* rowOffset, __nv_bfloat16* state, const half* y, co
     }
     if constexpr (Scaled) {
       // Only the byte projection consumes this row. Skip the half copy.
-      float mx = 0.f;
+      float k;
+      if constexpr (I8) {
+        k = signedscale::rowFactor(val);
+      } else {
+        float mx = 0.f;
 #pragma unroll
-      for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(val[j]));
+        for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(val[j]));
 #pragma unroll
-      for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
-      __shared__ float maxima[3];
-      if (!(threadIdx.x & 31)) maxima[threadIdx.x / 32] = mx;
-      __syncthreads();
-      mx = fmaxf(maxima[0], fmaxf(maxima[1], maxima[2]));
-      const float k = mx > 1.e-6f ? (I8 ? 127.f : 416.f) / mx : 1.f;
+        for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+        __shared__ float maxima[3];
+        if (!(threadIdx.x & 31)) maxima[threadIdx.x / 32] = mx;
+        __syncthreads();
+        mx = fmaxf(maxima[0], fmaxf(maxima[1], maxima[2]));
+        k = mx > 1.e-6f ? 416.f / mx : 1.f;
+      }
       if (!threadIdx.x) e8.invScale[sample * period + token] = 1.f / k;
       if constexpr (I8) {
         // Row scaling bounds the values to [-127, 127]. Adding 1.5 * 2^23

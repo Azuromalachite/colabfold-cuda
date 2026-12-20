@@ -7145,3 +7145,121 @@ AF3 keeps its previous projection.
 | 1400 | 33648.50 | 16353.00 | 19341.55 | 12646.20 | 17408.25 |
 | Geomean | 1.0000× | 1.9401× | 1.6576× | 2.2695× | 1.7695× |
 | Change vs 488794f3 | | -0.06% | +0.00% | -0.23% | -0.10% |
+
+### OpenBind-0 signed QKVG scales and nonfinite values
+
+WARP spotted that a floating maximum starting at zero can
+discard even a whole row of NaNs. An INT8 output cannot carry
+a NaN on its own. For signed activation rows and weight columns,
+take the unsigned maximum of absolute FP32 bits. Infinity and NaN
+sort above every finite value. Propagate either through a quiet
+NaN inverse scale so dequantization preserves the failure. The
+E4M3 path keeps its previous reduction.
+
+The shared warp reduction uses REDUX on SM80 and newer. A
+96-thread block merges the three warp maxima for one activation
+row. The signed QKVG probe tests isolated bad values, a NaN row,
+zero and finite extrema for both operand scales. The integer GEMM
+and both V layouts passed the cuBLAS comparison at 20 lengths.
+An extracted compactNorm8K at 1,000 tokens matched cc3e2334 on
+5,000 finite rows including scale bytes. Injecting one NaN, one
+positive infinity, one negative infinity and a full row of NaNs
+in the affine shifts gave 20 NaN scales across five samples.
+The other 4,980 rows stayed byte-exact.
+
+Isolated signed normalization took 40 registers versus 32 with no
+spills. Alternate 200-launch batches, 60 timing pairs per length
+after warmup, running lengths in both directions. The geometric
+mean of paired speedups was 1.064×. The table shows medians in µs.
+
+| Tokens | cc3e2334 | Unsigned reduction |
+|---:|---:|---:|
+| 400 | 6.32 | 5.71 |
+| 600 | 7.75 | 7.12 |
+| 800 | 8.84 | 8.29 |
+| 1000 | 10.27 | 9.71 |
+| 1200 | 12.09 | 11.62 |
+| 1400 | 15.36 | 14.99 |
+
+At 1,000 tokens, five samples each read five 16-bit inputs
+and write a BF16 state, signed bytes and one FP32 scale per row.
+That is 49.94 MB of logical traffic. At 74 GB/s per SM across
+114 SMs the L2 transfer floor is 5.92 µs, so the warmed writer
+takes 1.64× this estimate. Reuse of common gate, scale and shift
+across samples can lower physical traffic.
+
+The full 8-bit approximate OB0 fold showed little change. After
+one warm call per binary, BAABABBA wall time gave 1.00066× across
+seven lengths. All paired outputs matched. The signed writer fix
+is for correctness.
+
+#### One-wave token attention experiment
+
+WARP suggested adapting the six-consumer schedule from 8ae0702f
+to 114 SMs. For 16 query tiles each head takes seven blocks.
+Each handles a pair of queries across all five samples. The spare
+warpgroup divides queries 14 and 15 across blocks in groups of
+2, 2, 1 and 2, 1, 1, 1 samples. This covers 1,280 tiles with 112
+blocks. The three bias streams and the gate loads fit without spills.
+
+At 1,000 tokens, reusing the existing dual accumulator arithmetic
+matched the two-wave dual kernel exactly and took 68.30 versus
+98.92 µs. Production runSix took 67.40 µs. Combining the shift
+with the exponential bias and increasing the peak threshold to
+four gave paired ratios of 1.022, 1.019, 1.025, 0.997 and 0.956×
+at 968, 984, 1,000, 1,008 and 1,024 tokens. Using a 56-column
+tensor product to accumulate the denominator gave 1.013, 1.009,
+1.015, 0.990 and 0.952×. The first variant also differed from
+the dual kernel by up to 0.21 in synthetic tests with V in ±8 and
+wide scores. Neither schedule is enabled.
+
+#### OpenBind-0 against 28175e1d
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 1, three recycles, 200 diffusion steps, five samples, 1,024
+MSA rows. Mean of two warm client wall times.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 422.47 | 479.08 | 392.38 | 503.76 |
+| 400 | 1643.77 | 933.47 | 1102.65 | 839.01 | 1063.82 |
+| 600 | 3106.51 | 1695.61 | 1949.53 | 1411.50 | 1834.75 |
+| 800 | 5164.52 | 2725.36 | 3159.36 | 2196.12 | 2918.65 |
+| 1000 | 7938.60 | 4046.74 | 4692.83 | 3169.50 | 4320.78 |
+| 1200 | 11492.65 | 5797.32 | 6759.28 | 4430.51 | 6143.77 |
+| 1400 | 16152.59 | 7917.48 | 9340.10 | 5948.50 | 8454.25 |
+| Geomean | 1.0000× | 1.8646× | 1.6056× | 2.2706× | 1.7009× |
+
+All 1,064 model outputs and 123 ATP files matched cc3e2334.
+The AF2, AF3 and EF2 gates and 39 unit tests passed. The 16-bit
+approximate sweep includes a 534.8 ms request at 200 tokens.
+A separate paired repeat at that length gave 464.72 ms before
+and 464.57 ms after. The table retains the original sweep.
+
+#### AF3 against 28175e1d
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+AF3 keeps its previous projection.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 552.00 | 625.70 | 538.20 | 621.60 |
+| 400 | 2683.30 | 1429.50 | 1665.90 | 1376.60 | 1649.40 |
+| 600 | 5493.60 | 2843.55 | 3326.80 | 2449.95 | 3160.40 |
+| 800 | 9790.20 | 4928.00 | 5805.25 | 4091.15 | 5394.55 |
+| 1000 | 15623.00 | 7738.90 | 9108.00 | 6223.25 | 8279.15 |
+| 1200 | 23465.00 | 11611.45 | 13679.60 | 9236.65 | 12337.00 |
+| 1400 | 33648.50 | 16328.30 | 19299.15 | 12637.95 | 17357.70 |
+| Geomean | 1.0000× | 1.9401× | 1.6596× | 2.2706× | 1.7688× |
+| Change vs cc3e2334 | | +0.00% | +0.12% | +0.05% | -0.04% |
+
+The timing sweeps used prepared inputs and cpp 8ee1833. During
+validation the upstream featurizer advanced to 918da94. After
+updating the pin, we rebuilt all three ports. All 1,761 executable
+GPU sections in the AF3 binary matched. The embedded CUDA data
+differed only in three occurrences of an internal symbol identifier.
+All three gates passed again, as did 40 featurizer tests. Repeating
+the ATP audit and the 400 and 1,000 token approximate OB0 checks
+in both precisions reproduced all 123 and 76 files respectively.
