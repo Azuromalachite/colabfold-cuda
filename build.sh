@@ -47,6 +47,9 @@ cc="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | hea
 arch="sm_$cc"; [ "$cc" = 100 ] && arch=sm_100a   # (a B200: the arch-specific target, which carries the tcgen05 kernels)
 [ "$cc" = 90 ] && arch=sm_90a     # (an H100/H200: the arch-specific target, which carries the wgmma kernels - ef2/src/triin90.cuh)
 archflags="-arch=$arch"
+# (an arch-specific target alone: -arch=sm_90a / sm_100a also runs the device front end again for plain compute_90 /
+# compute_100 PTX, every wgmma / tcgen05 kernel compiled out - 720 s of this tree's hour; R120 on main)
+case "$arch" in *a) archflags="-gencode arch=compute_${arch#sm_},code=$arch" ;; esac
 # ptxas's own threads (nvcc's --split-compile is the NVVM optimiser's alone): an sm_90a af3 is 332 MB of PTX in 2,847
 # kernels, and ptxas took it in 112 s on 30 cores where one thread was most of the build's hour (CUDA 12.8)
 ptxsplit=(); nvcc --version | grep -qE "release (12\.([4-9]|[1-9][0-9])|1[3-9])" && ptxsplit=(-Xptxas --split-compile=0)
