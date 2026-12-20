@@ -2057,7 +2057,7 @@ inline bool dgHaccEligible(int M, int N = 0) {
   static const bool on = !(getenv("AF3_DG_HACC") && !atoi(getenv("AF3_DG_HACC")));
   static const bool shortQkv = !(getenv("AF3_DG_HACC_QKV_SHORT") && !atoi(getenv("AF3_DG_HACC_QKV_SHORT")));
   const int minM = (shortQkv && N == 3072) ? 1000 : 2500;
-  return on && hopperKernels() && M >= minM && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  return on && lfmath::allowApprox() && hopperKernels() && M >= minM && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;   // (half accumulators: --approx only)
 #else
   (void)M; (void)N;
   return false;
@@ -2067,7 +2067,7 @@ inline bool dgHaccShortN96Eligible(int M, int N = 0) {
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
   static const bool on = !(getenv("AF3_DG_HACC") && !atoi(getenv("AF3_DG_HACC")));
   static const bool shortOut = !(getenv("AF3_DG_HACC_SHORT") && !atoi(getenv("AF3_DG_HACC_SHORT")));
-  return on && shortOut && N == 768 && M >= 1000 && hopperKernels() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  return on && lfmath::allowApprox() && shortOut && N == 768 && M >= 1000 && hopperKernels() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 #else
   (void)M; (void)N;
   return false;

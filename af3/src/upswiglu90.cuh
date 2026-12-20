@@ -3377,7 +3377,8 @@ inline void launch2Wg256F16(const half* x, const half* w, half* out, int T, int 
   static const int fast16 = !(getenv("AF3_UPSW_F16X2") && !atoi(getenv("AF3_UPSW_F16X2")));
   p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f; p.fast16 = fast16;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
-  static const bool upHacc = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
+  static const bool upHaccEnv = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
+  const bool upHacc = upHaccEnv && lfmath::allowApprox();   // (f16 accumulators: --approx only)
   static const bool up192_3wg = !(getenv("AF3_UP192_3WG") && !atoi(getenv("AF3_UP192_3WG")));
   static const bool up192x256 = !(getenv("AF3_192X256") && !atoi(getenv("AF3_192X256")));
   static const bool ws192x256 = !(getenv("AF3_WS192X256") && !atoi(getenv("AF3_WS192X256")));

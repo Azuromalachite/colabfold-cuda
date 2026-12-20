@@ -3091,7 +3091,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     p.mwg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(go.Wq, C, gin90::NQ, wRound16(16)), { (uint64_t)C, (uint64_t)gin90::NQ, 1 },
                        { (uint64_t)C * 2, (uint64_t)gin90::NQ * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     if (gtWpack) {
-      const bool abMode = gtFold && haccOnF16 && goutTrans3F16AbOn()
+      const bool abMode = gtFold && haccOnF16 && lfmath::allowApprox() && goutTrans3F16AbOn()
           && ((gt3F16EnvAll > 0) || (gt3F16EnvAll < 0 && ((sms > 114 ? nTiles >= 3000 : nTiles >= 4500) || (edgePath && gt3F16ShortEdge))));
       p.m1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, getF16Ring(abMode ? 2 : (gtFold ? 1 : 0)), { 64, 3072, 1 }, { 128, 393216 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     } else if (!e8) {
@@ -3106,7 +3106,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     p.n = n; p.a0 = (int)(q0 / n); p.tilesRow = tRow; p.tiles = nTiles; p.pairs = (nTiles + 1) / 2; p.eps = 1e-5f; p.tr = tr; { static const bool bfs = !(getenv("AF3_GT3_BFSTATS") && !atoi(getenv("AF3_GT3_BFSTATS"))); p.bfStats = bfs && fp8TriHopper() && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD ? 1 : 0; }   // (#433: read by goutTrans3K only)
     p.pk = pkOn;
     static const bool haccOn = !(getenv("AF3_GT_HACC") && !atoi(getenv("AF3_GT_HACC")));   // (default on: minor approximations are fine on the fast path; --exact is the f32 one)
-    p.hacc = haccOn;
+    p.hacc = haccOn && lfmath::allowApprox();   // (f16 accumulators: an approximation, so --approx only)
     static const bool prePairOn = !(getenv("AF3_PRE_PAIR") && !atoi(getenv("AF3_PRE_PAIR")));
     p.prePair = prePairOn;
     p.xProp = goutL2Prop((goutL2Mask() & 1) ? 1 : 0);
