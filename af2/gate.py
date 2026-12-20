@@ -1,15 +1,20 @@
 """The native AlphaFold 2's regression gate, three arms:
 
-  folds    - real targets through ./cf-af2 (--fast), scored against the deposited structure
+  folds    - real targets through ./cf-af2 (the default path), scored against the deposited structure
              (af3/score.py: CA RMSD after superposition, the chain check). Each case's
              signature (CA RMSD, mean pLDDT, pTM) is held to gate-baseline.json.
   oracles  - every af2/data-*/ that carries an oracle/ (oracle.py: af3-any-model's JAX AF2 on
              the same features), run in float32 and in --fast: the pair after the first Evoformer block,
              the pair after the stack and the atoms, held to ORACLE_BOUND (below: what each reads, and why
-             the undetermined 1BRS has its own). The data directories are gitignored and built by hand
-             (export_input.mjs + oracle.py), so this arm checks what this machine has.
+             the undetermined 1BRS has its own). For --passes dumps, check the pair and atoms at every
+             pass without a block-0 tap. The data directories are gitignored and built by hand.
   served   - the fold cases again on one resident server a model, as the worker runs it (served.py), each
              held to its own cold fold: what a fresh process cannot see (state one job leaves the next).
+  batch    - the fold cases again as one --batch, with a line that cannot be read among them: each held to its
+             own cold fold, the broken line reported by its number and skipped, the batch exiting 1 (served.py).
+  multi    - cf-af2 --multi, the worker's "All 5": two models' lanes in one process, each lane's fold held to its
+             own cold fold, and a lane that cannot start ending the process rather than leaving its client waiting.
+  refusals - a template on a template-free model, a fifth template slot: refused by name, nonzero.
 
     python3 af2/gate.py                 # both arms against the baseline
     python3 af2/gate.py --write         # re-record the fold baseline
@@ -52,7 +57,7 @@ else:   # (this card's own baseline, else the A100's: gate_baseline.py cuda_base
 SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE"
 # RMSD may move 0.05 A or 1% of itself, whichever is more: the no-template arms are unfolded answers
 # (17-22 A), whose RMSD swings a twentieth of an angstrom with an f16 path's rounding; pLDDT 0.5 points
-TOL_RMSD, TOL_RMSD_REL, TOL_PLDDT = 0.05, 0.01, 0.5
+TOL_RMSD, TOL_RMSD_REL, TOL_PLDDT, TOL_PTM = 0.05, 0.01, 0.5, 0.01
 # (atoms, the Evoformer's pair after the stack, its pair after block 0), relRMS against the reference after one
 # pass. Block 0 is the seam a kernel change reaches before 47 more blocks can amplify it, so it is held to the same
 # bound on every input. Measured on an A100 (2026-11-16): float32 atoms 3e-7..2e-5, pair 2.6e-7..1.2e-5 (the
@@ -70,6 +75,9 @@ ORACLE_BOUND = {"f32": (1e-4, 1e-4, 1e-5), "fast": (2e-2, 5e-3, 2e-3)}
 # whole-pass pair and atoms to twice the largest draw seen (dev/af2.md, "Gate").
 ORACLE_BOUND_CASE = {("data-1brs", "fast"): (5e-2, 1e-2, 2e-3)}
 MULTIMER = "model_1_multimer_v3"
+# --defaults is job mode's (cpp standalone.cpp expands it from run_defaults.h): the served arm folds its expansion, as
+# written here - ColabFold 1.6.3's for model 1 - so the two disagreeing is a served fold off its cold one
+DEFAULTS = {"model_1_ptm": ["--recycles=3", "--max-msa=512", "--max-extra=5120"]}
 
 
 def chain_sequence(pdb, chain):
@@ -110,7 +118,112 @@ def fold_cases():
     # alignment passed this gate (af3.cu, SHARED_NESTED)
     # the MSA and extra stacks at depth (512 + 1024 of 7907 rows)
     out.append(("5caj-msa", [f"--sequence={s5caj}", f"--a3m={a3m}"], [c5caj, "A"]))
+    # --defaults (ColabFold 1.6.3's: 5120 extra rows for model 1, not 1024) - only an alignment deeper than the default
+    # depths can tell it from the default
+    out.append(("5caj-msa-defaults", [f"--sequence={s5caj}", f"--a3m={a3m}", "--defaults"], [c5caj, "A"]))
+    # the other checkpoints: model 2 (a template embedder of its own), model 3 (template-free), a multimer of 5
+    out += [
+        ("5caj-template-model2", [f"--sequence={s5caj}", f"--template={c5caj}:A", "--recycles=0", "--model=model_2_ptm"],
+         [c5caj, "A"]),
+        ("5caj-seq-model3", [f"--sequence={s5caj}", "--recycles=0", "--model=model_3_ptm"], [c5caj, "A"]),
+        ("1brs-multimer-template-model5", [f"--sequence={a}:{d}", "--model=model_5_multimer_v3",
+                                           f"--template={c1brs}:A+D"], [c1brs, "A,D"]),
+        # a SECOND template slot must reach the fold: an unrelated template (6MRR) first, the crystal second - with
+        # the second slot dropped this reads the first alone, 24 A from the crystal; with it, 0.21 A
+        ("5caj-two-slots", [f"--sequence={s5caj}", f"--template={c6mrr}:A@0,{c5caj}:A@0", "--recycles=0"], [c5caj, "A"]),
+    ]
     return out
+
+
+# (name, flags, the sentence the refusal must contain)
+def refusal_cases():
+    t = os.path.join(FIX, "6mrr-crystal.pdb") + ":A@0"
+    return [
+        ("template on model 3", [f"--sequence={SEQ_6MRR}", "--model=model_3_ptm", f"--template={t}"], "no template embedder"),
+        ("a fifth template slot", [f"--sequence={SEQ_6MRR}", f"--template={','.join([t] * 5)}"], "at most four template slots"),
+    ]
+
+
+def multi_arm():
+    """cf-af2 --multi as python/localfold/worker.py's "All 5" starts it (a lane a model: "-", its weights, --warm, its own
+    --serve), with two lanes: model 1 folds 6mrr and model 3 5caj-seq-model3 at the same time, each held to its cold
+    fold (the folds arm's PDB); then a --multi whose second lane cannot start must END (a lane that died used to
+    leave its serve directory unanswered while the first lane kept the process up)."""
+    import shutil
+    import time
+    sys.path.insert(0, os.path.dirname(HERE))
+    from served import compare, split, weights, TOL_RMS, TOL_MAX
+    cases = {c[0]: c for c in fold_cases()}
+    lanes = [("model_1_ptm", "6mrr"), ("model_3_ptm", "5caj-seq-model3")]
+    root = os.path.join(TMP, "multi")
+    shutil.rmtree(root, ignore_errors=True)
+    problems, command = [], [os.path.join(REPO, "cf-af2"), "--multi"]
+    for k, (model, name) in enumerate(lanes):
+        cold = os.path.join(TMP, name + ".pdb")
+        if not os.path.exists(cold):
+            return [f"{name}: no cold fold at {cold} (run the folds arm first)"]
+        w = weights(model)[0]
+        featurise, _ = split(cases[name][1])
+        p = subprocess.run([os.path.join(REPO, "cpp", "featurise", "af2-featurise"), os.path.join(root, name),
+                            f"--weights={w}", *featurise], cwd=REPO, capture_output=True, text=True)
+        if p.returncode:
+            return [f"{name}: featurising failed: {(p.stdout + p.stderr).strip()[-300:]}"]
+        os.makedirs(os.path.join(root, f"jobs-{k}"))
+        command += (["::"] if k else []) + ["-", f"--weights={w}", "--warm=64,8,8,0", f"--serve={os.path.join(root, f'jobs-{k}')}"]
+    log = open(os.path.join(root, "server.log"), "w")
+    proc = subprocess.Popen(command, cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        while open(log.name).read().count(": serving ") < len(lanes):
+            if proc.poll() is not None:
+                return [f"cf-af2 --multi exited: {open(log.name).read()[-400:]}"]
+            time.sleep(0.05)
+        for k, (model, name) in enumerate(lanes):      # (both handed before either is awaited: the lanes fold together)
+            _, fold = split(cases[name][1])
+            job = os.path.join(root, f"jobs-{k}", "000")
+            with open(job + ".tmp", "w") as f:
+                f.write("\n".join([os.path.join(root, name), f"--out={os.path.join(root, name + '.pdb')}",
+                                   *[x for x in fold if not x.startswith("--model=")]]) + "\n")
+            os.rename(job + ".tmp", job + ".job")
+        for k, (model, name) in enumerate(lanes):
+            job = os.path.join(root, f"jobs-{k}", "000")
+            while not os.path.exists(job + ".done"):
+                if proc.poll() is not None:
+                    return problems + [f"cf-af2 --multi died folding {name}: {open(log.name).read()[-400:]}"]
+                time.sleep(0.01)
+            code, out = int(open(job + ".done").read()), os.path.join(root, name + ".pdb")
+            got = compare(os.path.join(TMP, name + ".pdb"), out) if not code and os.path.exists(out) else f"exit {code}"
+            ok = not isinstance(got, str) and got[0] <= TOL_RMS and got[1] <= TOL_MAX
+            print(f"  multi {model:24s} {name:24s} " + (f"against its cold fold: rms {got[0]:.4f} A  max {got[1]:.3f} A  "
+                  + ("ok" if ok else "MOVED") if not isinstance(got, str) else got), flush=True)
+            if not ok:
+                problems.append(f"--multi {model} {name}: {got if isinstance(got, str) else f'rms {got[0]:.3f} A from its cold fold'}")
+    finally:
+        if proc.poll() is None:
+            for k in range(len(lanes)):
+                q = os.path.join(root, f"jobs-{k}", "~quit")
+                with open(q + ".tmp", "w") as f:
+                    f.write("quit\n")
+                os.rename(q + ".tmp", q + ".job")
+            try:
+                proc.wait(60)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        log.close()
+    # a lane that cannot start (its foldMain returns 1: an unknown flag) ends the whole process, nonzero
+    os.makedirs(os.path.join(root, "dead-0")); os.makedirs(os.path.join(root, "dead-1"))
+    try:
+        p = subprocess.run([os.path.join(REPO, "cf-af2"), "--multi", "-", f"--weights={weights('model_1_ptm')[0]}",
+                            f"--serve={os.path.join(root, 'dead-0')}", "::", "-", f"--weights={weights('model_1_ptm')[0]}", "--no-such-flag",
+                            f"--serve={os.path.join(root, 'dead-1')}"], cwd=REPO, capture_output=True, text=True, timeout=120)
+        ok = p.returncode != 0
+        said = (p.stdout + p.stderr).strip().splitlines()[-1:] or [""]
+        print(f"  multi a lane that cannot start ends the process: exit {p.returncode}  {said[0][:100]}  " + ("ok" if ok else "FAILED"))
+    except subprocess.TimeoutExpired:
+        ok = False
+        print("  multi a lane that cannot start: the process was still up after 120 s  FAILED")
+    if not ok:
+        problems.append("--multi with a lane that cannot start did not end")
+    return problems
 
 
 def run_fold(name, inputs, ref):
@@ -121,9 +234,11 @@ def run_fold(name, inputs, ref):
     p = subprocess.run([os.path.join(REPO, "cf-af2"), f"--out={pdb}", *inputs], capture_output=True, text=True)
     text = p.stdout + p.stderr
     # the FINAL line (each pass prints its own "  pass k/n: mean pLDDT ..." first, and the first of those is not the fold)
-    m = re.search(r"^mean pLDDT ([\d.]+)\s+pTM ([\d.nan]+)", text, re.M)
+    m = re.search(r"^mean pLDDT ([\d.]+)\s+pTM (\S+)", text, re.M)
     if p.returncode or not m or not os.path.exists(pdb):
         return {"error": text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"}
+    if not re.fullmatch(r"\d+(?:\.\d+)?", m.group(2)):
+        return {"error": f"invalid pTM {m.group(2)}"}
     s = subprocess.run([sys.executable, os.path.join(REPO, "af3", "score.py"), pdb, *ref],
                        capture_output=True, text=True)
     r = re.search(r"CA RMSD ([\d.]+) A", s.stdout)
@@ -141,16 +256,27 @@ def oracle_cases():
         if not entry.startswith("data-") or not os.path.isfile(os.path.join(data, "oracle", "model.idx")):
             continue
         meta = open(os.path.join(data, "oracle", "model.idx")).read()
-        passes = len(set(re.findall(r"o/pass(\d+)/", meta))) or 1
-        out.append((entry, data, passes))
+        # --passes=1 also has per-pass outputs instead of the usual layer taps.
+        passes = len(set(re.findall(r"o/pass(\d+)/", meta)))
+        out.append((entry, data, passes or 1, bool(passes)))
     return out
 
 
-def run_oracle(data, passes, weights, fast):
+def run_oracle(data, passes, weights, fast, per_pass=False):
+    os.makedirs(TMP, exist_ok=True)
     cmd = [os.path.join(REPO, "cf-af2"), data, f"--weights={weights}", f"--oracle={data}/oracle",
-           f"--recycles={passes - 1}", f"--out={TMP}/oracle.pdb"] + (["--fast"] if fast else ["--exact"])
+           f"--recycles={passes - 1}", f"--out={TMP}/oracle.pdb"] + ([] if fast else ["--f32"])
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
+    if per_pass and not p.returncode:
+        # oracle.py --passes exports a pair and coordinates at every pass, without block-0 taps.
+        rms = r"(\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)"
+        rows = re.findall(rf"^pass (\d+):\s+pair\s+relRMS {rms}\s+atom37 positions\s+relRMS {rms}$", text, re.M)
+        if [int(i) for i, _, _ in rows] != list(range(passes)):
+            return None, f"expected pair and atom37 errors for all {passes} passes"
+        atoms = max(float(a) for _, _, a in rows)
+        pair = max(float(v) for _, v, _ in rows)
+        return (atoms, pair, None), None
     worst = [float(v) for v in re.findall(r"atom37 positions\s+relRMS ([\d.e+-]+)", text)]
     pair = [float(v) for v in re.findall(r"evoformer pair\s+relRMS ([\d.e+-]+)", text)]
     block0 = [float(v) for v in re.findall(r"evoformer block 0 pair\s+relRMS ([\d.e+-]+)", text)]
@@ -161,14 +287,25 @@ def run_oracle(data, passes, weights, fast):
 
 def main():
     write = "--write" in sys.argv
-    only = next((a.split("=", 1)[1].split(",") for a in sys.argv if a.startswith("--only=")), None)
+    selection = [a for a in sys.argv[1:] if a == "--only" or a.startswith("--only=")]
+    if len(selection) > 1 or "--only" in selection:
+        sys.exit("use one --only=<name>[,<name>...]")
+    only = selection[0].split("=", 1)[1].split(",") if selection else None
+    folds = fold_cases()
+    if only:
+        valid = {"folds", "oracles", "served", "batch", "refusals"} | {c[0] for c in folds}
+        if not METAL:
+            valid.add("multi")
+        for name in only:
+            if name not in valid:
+                sys.exit(f"unknown --only selection {name!r}. Choose from {', '.join(sorted(valid))}")
     base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
     if METAL and os.path.exists(A100):
         a100 = json.load(open(A100))
         print("A100 baseline: " + ", ".join(f"{k} {v.get('rmsd')} / {v.get('plddt')}" for k, v in sorted(a100.items())))
     failed = 0
-    if not only or "folds" in only or any(c[0] in only for c in fold_cases()):
-        for name, inputs, ref in fold_cases():
+    if not only or "folds" in only or any(c[0] in only for c in folds):
+        for name, inputs, ref in folds:
             if only and "folds" not in only and name not in only:
                 continue
             got, want = run_fold(name, inputs, ref), base.get(name)
@@ -178,6 +315,8 @@ def main():
             elif want and not write:
                 ok = abs(got["plddt"] - want["plddt"]) <= TOL_PLDDT and got["rmsd"] is not None \
                     and abs(got["rmsd"] - want["rmsd"]) <= max(TOL_RMSD, (0.1 if METAL and want["plddt"] < 50 else TOL_RMSD_REL) * want["rmsd"])
+                # Compare the absolute pTM change at the four decimals printed by the binary.
+                ok = ok and round(abs(float(got["ptm"]) - float(want["ptm"])), 4) <= TOL_PTM
                 verdict = ("ok" if ok else "MOVED") + f" (baseline {json.dumps(want)})"
                 failed += not ok
             if write and "error" not in got:
@@ -186,21 +325,42 @@ def main():
                 f"RMSD {got['rmsd']:.3f} A  pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {got['ms']:7.1f} ms  "
             print(f"{name:24s} {body}{verdict}", flush=True)
     if not only or "oracles" in only:
-        for name, data, passes in oracle_cases():
+        cases = oracle_cases()
+        if only and not cases:
+            print("No af2/data-*/oracle/model.idx found. No oracle comparisons ran. "
+                  "For export options, run python3 af2/oracle.py --help in your af3-any-model environment.")
+            failed += 1
+        for name, data, passes, per_pass in cases:
             weights = os.path.join(HERE, "weights-" + read_model(data))
             for arm, fast in (("f32", False), ("fast", True)):
-                worst, error = run_oracle(data, passes, weights, fast)
+                worst, error = run_oracle(data, passes, weights, fast, per_pass)
                 if error:
                     print(f"{name + ' ' + arm:24s} FAILED: {error}"); failed += 1; continue
                 (atoms, pair, block0) = worst
                 atomBound, pairBound, block0Bound = ORACLE_BOUND_CASE.get((name, arm), ORACLE_BOUND[arm])
-                ok = atoms <= atomBound and pair <= pairBound and block0 <= block0Bound
+                ok = atoms <= atomBound and pair <= pairBound and (per_pass or block0 <= block0Bound)
+                block = "block 0 n/a" if per_pass else f"block 0 {block0:.2e} (bound {block0Bound:.0e})"
                 failed += not ok
                 print(f"{name + ' ' + arm:24s} atoms {atoms:.2e} (bound {atomBound:.0e})  pair {pair:.2e} (bound "
-                      f"{pairBound:.0e})  block 0 {block0:.2e} (bound {block0Bound:.0e})  "
+                      f"{pairBound:.0e})  {block}  "
                       f"{passes} pass{'es' if passes > 1 else ''}  {'ok' if ok else 'FAILED'}", flush=True)
+    if not only or "refusals" in only:
+        for name, flags, want in refusal_cases():
+            p = subprocess.run([os.path.join(REPO, "cf-af2"), f"--out={TMP}/refused.pdb", *flags], capture_output=True, text=True)
+            said = p.stdout + p.stderr
+            ok = p.returncode != 0 and want in said
+            failed += not ok
+            print(f"{'refused: ' + name:40s} " + ("ok" if ok else f"FAILED: exit {p.returncode}: {said.strip()[-200:]}"), flush=True)
     if not only or "served" in only:
         failed += served_arm()
+    if not only or "batch" in only:
+        failed += batch_arm()
+    if (not only or "multi" in only) and not METAL:     # (colabfold-metal's cf-af2 has no --multi)
+        problems = multi_arm()
+        for p in problems:
+            print(f"{'multi':24s} FAILED: {p}", flush=True)
+        print(f"{'multi':24s} " + ("ok" if not problems else f"{len(problems)} problem(s)"), flush=True)
+        failed += len(problems)
     if write:
         json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True)
         print(f"wrote {BASELINE}")
@@ -209,8 +369,22 @@ def main():
         sys.exit(1)
 
 
+def batch_arm():
+    """The fold cases again as one --batch a model (served.py batched), each held to its own cold fold above. A line
+    takes no --defaults (the command's), so it carries what --defaults expands to, as the served arm does."""
+    sys.path.insert(0, os.path.dirname(HERE))
+    from served import batch_arm as arm
+    out = []
+    for name, inputs, _ in fold_cases():
+        model = next((f.split("=", 1)[1] for f in inputs if f.startswith("--model=")), "model_1_ptm")
+        if "--defaults" in inputs:
+            inputs = [f for f in inputs if f != "--defaults"] + DEFAULTS[model]
+        out.append((name, inputs, os.path.join(TMP, name + ".pdb")))
+    return arm("af2", out, TMP)
+
+
 def served_arm():
-    """The fold cases again on one resident server a model, as python/localfold/worker.py runs it (--fast, the
+    """The fold cases again on one resident server a model, as python/localfold/worker.py runs it (the default path, the
     --warm=64,8,8,0 warm-up), each held to its own cold fold above (served.py). This is the arm that sees a
     warm-up then a template fold (1a3b313b: pTM 0.0000)."""
     sys.path.insert(0, os.path.dirname(HERE))
@@ -218,18 +392,19 @@ def served_arm():
     by_model = {}
     for name, inputs, _ in fold_cases():
         model = next((f.split("=", 1)[1] for f in inputs if f.startswith("--model=")), "model_1_ptm")
+        if "--defaults" in inputs:
+            inputs = [f for f in inputs if f != "--defaults"] + DEFAULTS[model]
         by_model.setdefault(model, []).append((name, inputs))
     problems = []
     for model, cases in by_model.items():
         dirs = weights(model)
-        server = [os.path.join(REPO, "cf-af2"), "-", f"--bundle={dirs[0]}", "--fast",
-                  *([f"--delta={dirs[1]}"] if len(dirs) > 1 else []), "--warm=64,8,8,0"]
+        server = [os.path.join(REPO, "cf-af2"), "-", f"--weights={dirs[0]}", "--warm=64,8,8,0"]
         jobs = []
         for name, inputs in cases:
             featurise, fold = split(inputs)
             # (--recycles both reads; --seed is the alignment's, the featuriser's alone: standalone.cpp's af2)
             jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "af2-featurise"), "{dir}",
-                                f"--bundle={dirs[0]}", *featurise],
+                                f"--weights={dirs[0]}", *featurise],
                          [f for f in fold if not f.startswith("--seed=")], os.path.join(TMP, name + ".pdb")))
         print(f"served on one {model} server:", flush=True)
         problems += served("af2", server, jobs, TMP)

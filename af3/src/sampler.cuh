@@ -6,6 +6,7 @@
 #include "diffusion.cuh"
 #include "../../cpp/af3/src/rigid.cuh"
 #include "../../af3/src/rigidpolar.cuh"   // rigidAlignPolarK: the same alignment without the float64 per-atom sums and the serial Jacobi
+#include "../../cpp/structure.h"   // (chainLabel: the job's chain ids)
 #include "frames.cuh"
 #include <random>
 #include <condition_variable>
@@ -1551,10 +1552,7 @@ inline std::string confidencesStem(const std::string& pdbPath) {
   return pdbPath.size() > 4 && (pdbPath.substr(pdbPath.size() - 4) == ".pdb" || pdbPath.substr(pdbPath.size() - 4) == ".cif")
     ? pdbPath.substr(0, pdbPath.size() - 4) : pdbPath;
 }
-inline std::string confidencesChainId(int a) {
-  std::string id; for (a = a - 1; ; a = a / 26 - 1) { id.insert(id.begin(), (char)('A' + a % 26)); if (a < 26) break; }
-  return id;
-}
+inline std::string confidencesChainId(int a) { return chainLabel(a); }   // (main's: the job's own chain ids, structure.h)
 // <stem>_confidences.json. paeText(): the PAE's text in pieces (matrixjson::renderParts, or append's in one), asked for
 // once the head and the contact matrix are written - af3.cu's sample thread starts this file as soon as the sample's
 // pLDDT is on the host, while its PAE is still being rendered.

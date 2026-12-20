@@ -31,6 +31,7 @@ time into `~/.cache/localfold/af3am-bioemu2`, or under `--weights-dir=<dir>`. `.
 |---|---|
 | `--job=<json>` / `--sequence=A:B` | an AlphaFold 3 job (protein, RNA, DNA, CCD and SMILES ligands, modified residues, declared bonds, inline MSAs), or protein chains joined by `:` |
 | `--a3m=<a.a3m>[,<b.a3m>]`, `--paired-a3m=<...>` | an alignment, merged over the protein chains or one a chain, and the paired rows of a complex |
+| `--pair-by=species\|taxid` | pair one `--a3m` a chain by organism, as AlphaFold-Multimer does (cf-af2's README) |
 | `--ccd=<components.cif>`, `--ccd-dir=<dir>` | read CCD components from a local dictionary; where components fetched from the RCSB are cached |
 
 There are no templates and no alignment search: bring an alignment with `--a3m` or inside the job.
@@ -42,8 +43,9 @@ There are no templates and no alignment search: bring an alignment with `--a3m` 
 | `--out=<path>` | `fold.pdb` | sample 0 goes here, sample k > 0 to `<stem>_sample-<k>.pdb` |
 | `--samples=N` | 5 | samples (all through each denoiser call together); with a propagation, the number of trajectories |
 | `--steps=N` | 200 | sampler steps (at least 2) |
-| `--seed=N` | 0 | the sampler's noise. This port draws its own noise, so a seed gives a different sample from the reference's |
+| `--seed=N` | a `--job`'s first `modelSeeds`, else 0 | the sampler's noise. This port draws its own noise, so a seed gives a different sample from the reference's |
 | `--passes=N` | 4 | trunk passes |
+| `--defaults` | | the vendor's `bioemu2` CLI where the command sets none: 8 samples (its `--num-samples`). Its sampler (`edm`), 200 steps and 4 passes are already the defaults |
 | `--mode=structure\|equilibrium` | structure (equilibrium with `--propagate-from`) | `equilibrium` samples the equilibrium ensemble (method token 4, step scale 1.0) instead of a structure (7, 1.5) |
 | `--contacts=<json>` | none | contact conditioning, BioEmu2's `Contact` form (`[{"token1": {"asym_id", "res_id"[, "atom_name"]}, "token2": ..., "max_distance"}]`; a named atom must be a token's centre). Example: `fixtures/bioemu2/contacts.json` |
 | `--propagate-from=<pdb\|cif> [--lag-ns=1] [--propagation-steps=1]` | none (lag 1 ns, 1 step) | propagation: each sample a trajectory of N lag-time steps from that structure (equilibrium sampling, the frame as `coords_cond`, the endpoint superposed on the previous frame); sample `i * N + k` is trajectory i, step k + 1 |
@@ -55,12 +57,11 @@ Advanced options:
 
 | flag | |
 |---|---|
-| `--exact` | float32 throughout, slower. The default is the fast path (f16/bf16 on the tensor cores, float32 accumulation) |
-| `--no-fp8` | on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them |
+| `--fp8` | on a card with FP8 tensor instructions (compute capability 8.9 on), the trunk's FP8 forms. Off by default: about 1% of a job, and every sample is conditioned on the one trunk, so its error moves the whole ensemble - an L4's 5CAJ samples shifted a median 0.27 A (max 1.14) against float32 with it, 0.014 A without (issue #19). `--no-fp8` is the default and still accepted |
 | `--step-scale=S` | the sampler's step scale (default: the mode's) |
 | `--mem` | device memory in use at each phase, and the largest scratch buffers |
 | `<input dir> --weights=<dir>` | fold an already featurised directory, with the weights in `<dir>` |
-| `--serve=<dir>` | stay resident and fold each `<id>.job` that appears in `<dir>` |
+| `--batch=<file>`, `--serve=<dir>`, `--server=<dir>` | many folds on one warm process ([Many folds](../README.md#many-folds)). A line or a served job may set its own `--seed`, `--steps`, `--samples`, `--step-scale`, `--passes`, `--sampler`, `--potentials`, `--defaults`, `--frames`, `--mode` and the propagation flags. Each output is byte-identical to folding that input alone |
 
 ## Output
 

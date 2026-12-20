@@ -1836,10 +1836,20 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
 // [S][n][G][K], times the MSA mask; P[i,j,g,k,l] = sum_s L[s,i,g,k] R[s,j,g,l] - NOT divided by any count;
 // P = LN(P; eps 0.1, scale, offset) over its G*K*K; pair += P Wout + b. f32 throughout: the sum grows with
 // the alignment's depth before the norm.
+// A half warp reads one row of eight groups, two float4s per group.
+__global__ void groupMajor8K(const float4* L, const float4* R, const float* mask, float4* Lg, float4* Rg, size_t chunkRows, size_t rows) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  size_t row = t / 16;
+  if (row >= chunkRows) return;
+  size_t dst = ((t / 2 % 8) * rows + row) * 2 + t % 2;
+  float4 l = L[t], r = R[t];
+  float m = mask[row];
+  Lg[dst] = make_float4(l.x * m, l.y * m, l.z * m, l.w * m);
+  Rg[dst] = make_float4(r.x * m, r.y * m, r.z * m, r.w * m);
+}
 // [S][n][G*K] * msaMask[S][n] -> [G][S][n][K] for both L and R in one pass
-// (Lg, Rg in f16: the product's operands, half the bytes of both and the f16 tensor-core kernel's rate)
 __global__ void groupMajorDualK(const float* __restrict__ L, const float* __restrict__ R, const float* __restrict__ mask,
-                                half* __restrict__ Lg, half* __restrict__ Rg, int S, int n, int G, int K) {
+                                float* __restrict__ Lg, float* __restrict__ Rg, int S, int n, int G, int K) {
   if ((K & 3) == 0) {
     int K4 = K >> 2;
     size_t t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1852,9 +1862,10 @@ __global__ void groupMajorDualK(const float* __restrict__ L, const float* __rest
     size_t srcIdx4 = (sn * G + g) * K4 + k4;
     float4 lv = reinterpret_cast<const float4*>(L)[srcIdx4];
     float4 rv = reinterpret_cast<const float4*>(R)[srcIdx4];
-    struct H4 { half2 a, b; };
-    reinterpret_cast<H4*>(Lg)[t4] = H4{__floats2half2_rn(lv.x * m, lv.y * m), __floats2half2_rn(lv.z * m, lv.w * m)};
-    reinterpret_cast<H4*>(Rg)[t4] = H4{__floats2half2_rn(rv.x * m, rv.y * m), __floats2half2_rn(rv.z * m, rv.w * m)};
+    lv.x *= m; lv.y *= m; lv.z *= m; lv.w *= m;
+    rv.x *= m; rv.y *= m; rv.z *= m; rv.w *= m;
+    reinterpret_cast<float4*>(Lg)[t4] = lv;
+    reinterpret_cast<float4*>(Rg)[t4] = rv;
     return;
   }
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1863,8 +1874,8 @@ __global__ void groupMajorDualK(const float* __restrict__ L, const float* __rest
   size_t sn = (size_t)s * n + i;
   float m = mask[sn];
   size_t srcIdx = (sn * G + g) * K + k;
-  Lg[t] = __float2half(L[srcIdx] * m);
-  Rg[t] = __float2half(R[srcIdx] * m);
+  Lg[t] = L[srcIdx] * m;
+  Rg[t] = R[srcIdx] * m;
 }
 // Pg [G][(i,k)][(j,l)] (bi query rows) -> out [(i,j)][(g,k,l)]
 __global__ void groupedPermuteK(const float* P, float* out, int bi, int n, int G, int K) {
@@ -1885,9 +1896,9 @@ __global__ void groupedPermuteK(const float* P, float* out, int bi, int n, int G
   out[t] = P[(size_t)g * ((size_t)bi * K * n * K) + (((size_t)i * K + k) * n + j) * K + l];
 }
 // Fused permute + LayerNorm for G in {8, 16}, K=8 (per = G*64): one warp per (i, j) pair row, M = G/2 float4s per lane
-template <int G, class OutT = float>
+template <int G>
 __global__ void __launch_bounds__(256, G == 8 ? 6 : 4)
-groupedPermuteNormK(const float* __restrict__ P, OutT* __restrict__ out, int bi, int n,
+groupedPermuteNormK(const float* __restrict__ P, float* __restrict__ out, int bi, int n,
                     const float* __restrict__ scale, const float* __restrict__ offset, float eps) {
   constexpr int M = G >> 1, PER = G * 64, PER4 = PER >> 2;
   constexpr float INV_N = 1.f / (float)PER;
@@ -1916,30 +1927,17 @@ groupedPermuteNormK(const float* __restrict__ P, OutT* __restrict__ out, int bi,
   }
   for (int o = 16; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
   float inv = rsqrtf(var * INV_N + eps);
+  float4* out4 = reinterpret_cast<float4*>(out) + row * PER4;
   const float4* sc4 = reinterpret_cast<const float4*>(scale);
   const float4* of4 = reinterpret_cast<const float4*>(offset);
-  if constexpr (std::is_same_v<OutT, half>) {
-    struct H4 { half2 a, b; };
-    H4* out4 = reinterpret_cast<H4*>(out) + row * PER4;
 #pragma unroll
-    for (int m = 0; m < M; ++m) {
-      int c4 = lane + m * 32;
-      float4 sc = sc4[c4], of = of4[c4];
-      out4[c4] = H4{
-        __floats2half2_rn((v[m].x - mean) * inv * sc.x + of.x, (v[m].y - mean) * inv * sc.y + of.y),
-        __floats2half2_rn((v[m].z - mean) * inv * sc.z + of.z, (v[m].w - mean) * inv * sc.w + of.w)};
-    }
-  } else {
-    float4* out4 = reinterpret_cast<float4*>(out) + row * PER4;
-#pragma unroll
-    for (int m = 0; m < M; ++m) {
-      int c4 = lane + m * 32;
-      float4 sc = sc4[c4], of = of4[c4];
-      out4[c4] = make_float4((v[m].x - mean) * inv * sc.x + of.x,
-                             (v[m].y - mean) * inv * sc.y + of.y,
-                             (v[m].z - mean) * inv * sc.z + of.z,
-                             (v[m].w - mean) * inv * sc.w + of.w);
-    }
+  for (int m = 0; m < M; ++m) {
+    int c4 = lane + m * 32;
+    float4 sc = sc4[c4], of = of4[c4];
+    out4[c4] = make_float4((v[m].x - mean) * inv * sc.x + of.x,
+                           (v[m].y - mean) * inv * sc.y + of.y,
+                           (v[m].z - mean) * inv * sc.z + of.z,
+                           (v[m].w - mean) * inv * sc.w + of.w);
   }
 }
 // LayerNorm over rows of width C with a given epsilon, affine (a warp a row)
@@ -1959,7 +1957,7 @@ __global__ void layerNormEpsK(float* x, int rows, int C, const float* scale, con
 // groupMajorDualK for rows [s0, s0 + sc) of an S-row alignment: L, R hold just those rows, Lg, Rg the whole group-major
 // [g][s][i][k] (groupedOuterProduct's blocked form)
 __global__ void groupMajorDualRowsK(const float* __restrict__ L, const float* __restrict__ R, const float* __restrict__ mask,
-                                    half* __restrict__ Lg, half* __restrict__ Rg, int s0, int sc, int S, int n, int G, int K) {
+                                    float* __restrict__ Lg, float* __restrict__ Rg, int s0, int sc, int S, int n, int G, int K) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)sc * n * G * K) return;
   int k = (int)(t % K); size_t r = t / K;
@@ -1968,105 +1966,65 @@ __global__ void groupMajorDualRowsK(const float* __restrict__ L, const float* __
   size_t sn = (size_t)(s0 + s) * n + i;
   float m = mask[sn];
   size_t dst = (((size_t)g * S + s0 + s) * n + i) * K + k;
-  Lg[dst] = __float2half(L[t] * m); Rg[dst] = __float2half(R[t] * m);
+  Lg[dst] = L[t] * m; Rg[dst] = R[t] * m;
 }
-template <class T>
+// Even a deep MSA can end in a short chunk that favors the original kernels.
+inline bool deepMsaChunk(int msaDepth, size_t chunkPositions) {
+  return msaDepth >= 1024 && chunkPositions >= (1u << 17);
+}
 inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   int O = (int)M.meta(pre + ".outerChannels"), G = (int)M.meta(pre + ".groups"), K = O / G, per = G * K * K;
   size_t rows = (size_t)S * n;
-  bool gopm8 = false;
-  int Sp8 = 0;
-  if constexpr (std::is_same_v<T, half>) {
-    static const bool gopm8On = fp8TriHopper() && !(getenv("AF3_GOPM8") && !atoi(getenv("AF3_GOPM8"))) && !(getenv("AF3_OPM8") && !atoi(getenv("AF3_OPM8")));
-    gopm8 = gopm8On && S > 32 && gopm::hasGrouped8(Cm, O, K);
-    static const int pad8 = [] { const int v = getenv("AF3_OPM8_PAD") ? atoi(getenv("AF3_OPM8_PAD")) : 64; return (v > 0 && v % 16 == 0) ? v : 64; }();   // (a positive multiple of 16: the 16-byte row stores)
-    if (gopm8) Sp8 = (S + pad8 - 1) / pad8 * pad8;
+  // (its two whole group-major buffers a lever, so the MSA transition's whole-rows lever - decided after it in the first
+  // block - leaves them their room: near the card's limit they are given back after each block, and on a 40 GB A100
+  // chai-1's 9oeg (1,456 tokens, 10,000 rows) had the transition's 22 GB taken where the next block's gopm.rg wanted 3.73)
+  lever("gopm.whole", 2 * (size_t)t.Smax * n * O * sizeof(float), {"gopm.lg", "gopm.rg"});
+  float* Lg = scratch<float>("gopm.lg", rows * O); float* Rg = scratch<float>("gopm.rg", rows * O);
+  // the LayerNorm and the two projections a block of rows at a time where the whole alignment's would not fit (chai-1
+  // reads every row: at 11,431 rows and 839 tokens they were 7.4 GB beside the 4.9 GB the products need) - each row's own
+  // arithmetic, so the same values either way
+  const bool blocked = !roomFor((size_t)t.Smax * n * ((size_t)Cm + 2 * (size_t)O) * sizeof(float), {"gopm.ln", "gopm.left", "gopm.right"});
+  const int Sb = blocked ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * (Cm + 2 * (size_t)O)))) : S;
+  const size_t brows = (size_t)Sb * n;
+  float* ln = scratch<float>("gopm.ln", brows * Cm);
+  float* L = scratch<float>("gopm.left", brows * O); float* R = scratch<float>("gopm.right", brows * O);
+  for (int s0 = 0; s0 < S; s0 += Sb) {
+    const int sc = std::min(Sb, S - s0); const size_t cr = (size_t)sc * n;
+    layerNorm2<float, float>(t.msa + (size_t)s0 * n * Cm, ln, cr, Cm, pre + ".layerNormInputScale", pre + ".layerNormInputOffset");
+    linear<float, float>(ln, L, cr, Cm, O, pre + ".leftProjection");
+    linear<float, float>(ln, R, cr, Cm, O, pre + ".rightProjection");
+    if (G == 8 && O == 64 && deepMsaChunk(S, cr)) {
+      // L and R are chunk-local. The output group stride spans all S rows.
+      size_t offset = (size_t)s0 * n;
+      groupMajor8K<<<blocks(cr * 16), 256, 0, STREAM>>>((const float4*)L, (const float4*)R, t.msaMask + offset,
+                                                       (float4*)(Lg + offset * K), (float4*)(Rg + offset * K), cr, rows);
+    } else if (!blocked) groupMajorDualK<<<blocks((K & 3) == 0 ? (rows * O >> 2) : rows * O), 256, 0, STREAM>>>(L, R, t.msaMask, Lg, Rg, S, n, G, K);
+    else groupMajorDualRowsK<<<blocks(cr * O), 256, 0, STREAM>>>(L, R, t.msaMask, Lg, Rg, s0, sc, S, n, G, K);
   }
-  uint8_t* Lt8 = nullptr; uint8_t* Rt8 = nullptr;
-  half* Lg = nullptr; half* Rg = nullptr;
-  if (gopm8) {
-    lever("gopm.whole", 2 * (size_t)(t.Smax + 64) * n * O, {"gopm.lr8"});
-    for (const char* w : {".leftProjection", ".rightProjection"})
-      if (lenW(pre + w) != (size_t)Cm * O) { fprintf(stderr, "%s%s is not %d x %d\n", pre.c_str(), w, Cm, O); lfExit(1); }
-    uint8_t* lr8 = scratch<uint8_t>("gopm.lr8", (size_t)2 * n * O * Sp8);
-    Lt8 = lr8; Rt8 = lr8 + (size_t)n * O * Sp8;
-    gopm::runGrouped8(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"),
-                      Wh(pre + ".leftProjection"), Wh(pre + ".rightProjection"), t.msaMask, Lt8, Rt8, S, Sp8, n, 4.f);
-  } else {
-    // (its two whole group-major buffers a lever, so the MSA transition's whole-rows lever - decided after it in the first
-    // block - leaves them their room: near the card's limit they are given back after each block, and on a 40 GB A100
-    // chai-1's 9oeg (1,456 tokens, 10,000 rows) had the transition's 22 GB taken where the next block's gopm.rg wanted 3.73)
-    lever("gopm.whole", 2 * (size_t)t.Smax * n * O * sizeof(half), {"gopm.lg", "gopm.rg"});
-    Lg = scratch<half>("gopm.lg", rows * O); Rg = scratch<half>("gopm.rg", rows * O);
-    if (gopm::has(Cm, O, K)) {      // (the LayerNorm, both projections, the mask and the layout in one kernel)
-      for (const char* w : {".leftProjection", ".rightProjection"})
-        if (lenW(pre + w) != (size_t)Cm * O) { fprintf(stderr, "%s%s is not %d x %d\n", pre.c_str(), w, Cm, O); lfExit(1); }
-      gopm::run(t.msa, W(pre + ".layerNormInputScale"), W(pre + ".layerNormInputOffset"), Wh(pre + ".leftProjection"),
-                Wh(pre + ".rightProjection"), t.msaMask, Lg, Rg, rows);
-    } else {
-      // the LayerNorm and the two projections a block of rows at a time where the whole alignment's would not fit (chai-1
-      // reads every row: at 11,431 rows and 839 tokens they were 7.4 GB beside the 4.9 GB the products need) - each row's own
-      // arithmetic, so the same values either way
-      const bool blocked = !roomFor((size_t)t.Smax * n * ((size_t)Cm + 2 * (size_t)O) * sizeof(float), {"gopm.ln", "gopm.left", "gopm.right"});
-      const int Sb = blocked ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * (Cm + 2 * (size_t)O)))) : S;
-      const size_t brows = (size_t)Sb * n;
-      float* ln = scratch<float>("gopm.ln", brows * Cm);
-      float* L = scratch<float>("gopm.left", brows * O); float* R = scratch<float>("gopm.right", brows * O);
-      for (int s0 = 0; s0 < S; s0 += Sb) {
-        const int sc = std::min(Sb, S - s0); const size_t cr = (size_t)sc * n;
-        layerNorm2<float, float>(t.msa + (size_t)s0 * n * Cm, ln, cr, Cm, pre + ".layerNormInputScale", pre + ".layerNormInputOffset");
-        linear<float, float>(ln, L, cr, Cm, O, pre + ".leftProjection");
-        linear<float, float>(ln, R, cr, Cm, O, pre + ".rightProjection");
-        if (!blocked) groupMajorDualK<<<blocks((K & 3) == 0 ? (rows * O >> 2) : rows * O), 256, 0, STREAM>>>(L, R, t.msaMask, Lg, Rg, S, n, G, K);
-        else groupMajorDualRowsK<<<blocks(cr * O), 256, 0, STREAM>>>(L, R, t.msaMask, Lg, Rg, s0, sc, S, n, G, K);
-      }
-    }
-  }
-  const bool halfOut = std::is_same_v<T, half> && (G == 8 || G == 16) && K == 8;
-  const size_t ppFloats = halfOut ? (size_t)n * (per / 2) : (size_t)n * per;
-  int Bi = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * per + ppFloats + (size_t)n * C)));
-  if (Bi < n) { int chunks = (n + Bi - 1) / Bi; Bi = (n + chunks - 1) / chunks; }
+  int Bi = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * per * 2 + (size_t)n * C)));
   float* P = scratch<float>("gopm.P", (size_t)Bi * n * per);
-  float* Pp = halfOut ? nullptr : scratch<float>("gopm.Pp", (size_t)Bi * n * per);
-  half* Pp16 = halfOut ? scratch<half>("gopm.Pp16", (size_t)Bi * n * per) : nullptr;
+  float* Pp = scratch<float>("gopm.Pp", (size_t)Bi * n * per);
   float* X = scratch<float>("gopm.X", (size_t)Bi * n * C);
   const float one = 1.f, zero = 0.f;
-  const long long sG8 = (long long)n * K * Sp8;
   for (int i0 = 0; i0 < n; i0 += Bi) {
     int bi = std::min(Bi, n - i0);
     // per group, row-major P_g [(i,k)][(j,l)] = sum_s L_g[s,i,k] R_g[s,j,l]: col-major P^T = R_g (n*K x S) L_blk^T
-    if (gopm8) {
-      fp8GemmTN(n * K, bi * K, Sp8, 1.f / 16.f, Rt8, Sp8, sG8, Lt8 + (size_t)i0 * K * Sp8, Sp8, sG8,
-                P, n * K, (long long)bi * K * n * K, G, CUDA_R_32F, 0.f);
+    CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_T, n * K, bi * K, S, &one, Rg, n * K, (long long)S * n * K,
+                                 Lg + (size_t)i0 * K, n * K, (long long)S * n * K, &zero, P, n * K,
+                                 (long long)bi * K * n * K, G));
+    if (G == 8 && K == 8) {
+      groupedPermuteNormK<8><<<(unsigned)(((size_t)bi * n + 7) / 8), 256, 0, STREAM>>>(
+        P, Pp, bi, n, W(pre + ".productNormScale"), W(pre + ".productNormOffset"), 0.1f);
+    } else if (G == 16 && K == 8) {
+      groupedPermuteNormK<16><<<(unsigned)(((size_t)bi * n + 7) / 8), 256, 0, STREAM>>>(
+        P, Pp, bi, n, W(pre + ".productNormScale"), W(pre + ".productNormOffset"), 0.1f);
     } else {
-      CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * K, bi * K, S, &one, Rg, CUDA_R_16F, n * K, (long long)S * n * K,
-                                    Lg + (size_t)i0 * K, CUDA_R_16F, n * K, (long long)S * n * K, &zero, P, CUDA_R_32F, n * K,
-                                    (long long)bi * K * n * K, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      groupedPermuteK<<<blocks((K & 3) == 0 ? ((size_t)bi * n * (per >> 2)) : ((size_t)bi * n * per)), 256, 0, STREAM>>>(P, Pp, bi, n, G, K);
+      layerNormEpsK<<<(unsigned)(((size_t)bi * n + 7) / 8), 256, 0, STREAM>>>(Pp, bi * n, per, W(pre + ".productNormScale"),
+                                                                             W(pre + ".productNormOffset"), 0.1f);
     }
-    if (halfOut) {
-      if (G == 8) {
-        groupedPermuteNormK<8, half><<<(unsigned)(((size_t)bi * n + 7) / 8), 256, 0, STREAM>>>(
-          P, Pp16, bi, n, W(pre + ".productNormScale"), W(pre + ".productNormOffset"), 0.1f);
-      } else {
-        groupedPermuteNormK<16, half><<<(unsigned)(((size_t)bi * n + 7) / 8), 256, 0, STREAM>>>(
-          P, Pp16, bi, n, W(pre + ".productNormScale"), W(pre + ".productNormOffset"), 0.1f);
-      }
-      linear<half, float>(Pp16, X, (size_t)bi * n, per, C, pre + ".outputW");
-    } else {
-      if (G == 8 && K == 8) {
-        groupedPermuteNormK<8, float><<<(unsigned)(((size_t)bi * n + 7) / 8), 256, 0, STREAM>>>(
-          P, Pp, bi, n, W(pre + ".productNormScale"), W(pre + ".productNormOffset"), 0.1f);
-      } else if (G == 16 && K == 8) {
-        groupedPermuteNormK<16, float><<<(unsigned)(((size_t)bi * n + 7) / 8), 256, 0, STREAM>>>(
-          P, Pp, bi, n, W(pre + ".productNormScale"), W(pre + ".productNormOffset"), 0.1f);
-      } else {
-        groupedPermuteK<<<blocks((K & 3) == 0 ? ((size_t)bi * n * (per >> 2)) : ((size_t)bi * n * per)), 256, 0, STREAM>>>(P, Pp, bi, n, G, K);
-        layerNormEpsK<<<(unsigned)(((size_t)bi * n + 7) / 8), 256, 0, STREAM>>>(Pp, bi * n, per, W(pre + ".productNormScale"),
-                                                                               W(pre + ".productNormOffset"), 0.1f);
-      }
-      linear<float, float>(Pp, X, (size_t)bi * n, per, C, pre + ".outputW");
-    }
+    linear<float, float>(Pp, X, (size_t)bi * n, per, C, pre + ".outputW");
     size_t elems = (size_t)bi * n * C;
     WITH_PT(t.p16, pairAddK<PT, float><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(
       reinterpret_cast<float*>(reinterpret_cast<PT*>(t.pair) + (size_t)i0 * n * C), X, elems, W(pre + ".outputB"), C));
@@ -2174,6 +2132,20 @@ __global__ void keyMaskK(const float* msaMask, float* keyMask, int S, int n) {
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
   if (lane == 0) keyMask[j] = m;
+}
+// One warp masks and packs eight 32-wide heads for one (sequence, token).
+__global__ void msaMaskedHeads8K(const uint4* v, const float* mask, uint4* out, int S, int n, int np) {
+  int j = blockIdx.x * 8 + threadIdx.x / 32, s = blockIdx.y, c = threadIdx.x % 32;
+  uint4 val = make_uint4(0, 0, 0, 0);
+  if (j < n) {
+    size_t row = (size_t)s * n + j;
+    val = v[row * 32 + c];
+    half2 mh = __float2half2_rn(mask[row]);
+    half2* h = reinterpret_cast<half2*>(&val);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) h[k] = __hmul2(h[k], mh);
+  }
+  out[(((size_t)(c / 4) * np + j) * S + s) * 4 + c % 4] = val;
 }
 template <class T>
 __global__ void msaVToHeadsK(const T* v, T* out, int S, int n, int heads, int d, int np) {
@@ -2475,23 +2447,25 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     int sc = std::min(Sc, S - s0); size_t cr = (size_t)sc * n;
     const T* lnc = lnBlocked ? lnBlock : ln + (size_t)s0 * n * Cm;
     if (lnBlocked) layerNorm2<float, T>(t.msa + (size_t)s0 * n * Cm, lnBlock, cr, Cm, pre + ".actNormScale", pre + ".actNormOffset");
+    bool vgDone = false;
     if constexpr (std::is_same_v<T, half>) {
       if (fuseVg8) {
         const half* wv = reinterpret_cast<const half*>(Wvg);
         msa8::runVgToHeads(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
-      } else {
-        CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
-           (long long)Cm * Wd, lnc, cudaType<T>(), Cm, 0, &zero, vg, cudaType<T>(), Wd, (long long)Sc * n * Wd, 2,
-           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-        if (chaiMask) scaleRows<T>(v, t.msaMask + (size_t)s0 * n, cr, Wd);
-        msaVToHeads<T>(v, vh, sc, n, heads, d, ldw);
+        vgDone = true;
       }
+    }
+    if (!vgDone) {
+    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
+       (long long)Cm * Wd, lnc, cudaType<T>(), Cm, 0, &zero, vg, cudaType<T>(), Wd, (long long)Sc * n * Wd, 2,
+       CUBLAS_COMPUTE_32F, std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    if (chaiMask && std::is_same_v<T, half> && heads == 8 && d == 32 && sc <= 65535 && deepMsaChunk(S, cr)) {
+      msaMaskedHeads8K<<<dim3(ldw / 8, sc), 256, 0, STREAM>>>((const uint4*)v, t.msaMask + (size_t)s0 * n,
+                                                            (uint4*)vh, sc, n, ldw);
     } else {
-      CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
-         (long long)Cm * Wd, lnc, cudaType<T>(), Cm, 0, &zero, vg, cudaType<T>(), Wd, (long long)Sc * n * Wd, 2,
-         CUBLAS_COMPUTE_32F, !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
       if (chaiMask) scaleRows<T>(v, t.msaMask + (size_t)s0 * n, cr, Wd);
       msaVToHeads<T>(v, vh, sc, n, heads, d, ldw);
+    }
     }
     // per head: O_h (n x sc*d) = W_h (n x n) V_h (n x sc*d); col-major O^T = V^T W^T
     // (K = ldw: the weights' padded columns and the values' padded rows are zero)
@@ -2530,7 +2504,7 @@ void msaBlock(Trunk& t, int k, bool last) {
     // chai-1 (modules.py): z += grouped OPM(m); m += attention(m, z) + transition(m), both off the same m; then the pair track in two
     // parallel stages - z += triOut(z) + triIn(z) + transition(z), then z += attnStart(z) + attnEnd(z)
     if (shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "tri.", "grid.", "tr." });     // (the last block's: its levers took this room)
-    groupedOuterProduct<T>(t, B + ".outerProductMean"); stage("msa.opm");
+    groupedOuterProduct(t, B + ".outerProductMean"); stage("msa.opm");
     // (short of room, each module's scratch given back once it is done, as the other stacks' are: held, the grouped
     // outer product's five 0.42 GB rows sat beside the pair updates' and chai-1 ran out in its triangle at 1,600 tokens
     // under a T4's 15 GB, 97% of its line - 2026-12-01)

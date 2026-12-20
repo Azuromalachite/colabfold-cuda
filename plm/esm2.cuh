@@ -5,13 +5,13 @@
 //               q, k = RoPE(q, k)                           head 64, base 10000, split halves, position = row
 //               x = x + attn(q, k, v) @ attn_out + b
 //               x = x + gelu(LN(x; ffn_norm) @ fc1 + b) @ fc2 + b      (exact gelu, no residual scale)
-//   out = LN(x; final_norm), the LAST state only, one chain at a time as [BOS, residues, EOS], BOS/EOS stripped
+//   out = LN(x; final_norm), one chain at a time as [BOS, residues, EOS], BOS/EOS stripped
 //
 // The weights are af3-any-model's own lm/esm2.bin.zst, read as published (common.cuh's blob reader): its matrices
 // [in, out] int8 with a float32 scale per output channel, kept RESIDENT as their codes (2.7 GB, not 11) and each
 // expanded to float16 for its GEMM; biases and norms float16. q, k and v are three matrices there, expanded side
 // by side into one [in, 3C] so the attention's projection stays one GEMM.
-// Loaded under `e/` (Model::loadBundle(dir, "e", nullptr, "", "esm2/blocks/")).
+// Loaded under `e/` (Model::loadBundle(dir, "e", nullptr, "esm2/blocks/")).
 #pragma once
 #include "../af3/src/common.cuh"
 
@@ -36,10 +36,10 @@ __global__ void layerNormK(const float* x, float* y, int rows, int C, const floa
   const float* xr = x + (size_t)row * C;
   float s = 0; for (int c = lane; c < C; c += 32) s += xr[c];
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
-  float mean = s / C, v = 0;
+  float mean = __fdividef(s, (float)C), v = 0;
   for (int c = lane; c < C; c += 32) { float d = xr[c] - mean; v += d * d; }
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
-  float inv = rsqrtf(v / C + 1e-5f);
+  float inv = rsqrtf(__fdividef(v, (float)C) + 1e-5f);
   for (int c = lane; c < C; c += 32) y[(size_t)row * C + c] = (xr[c] - mean) * inv * scale[c] + offset[c];
 }
 __global__ void biasK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
@@ -148,7 +148,7 @@ __global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
       int j = threadIdx.x + k * 256;
-      if (j < rows) { float e = expf(sv[k] - m); sv[k] = e; sum += e; }
+      if (j < rows) { float e = __expf(sv[k] - m); sv[k] = e; sum += e; }
     }
     #pragma unroll
     for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
@@ -159,7 +159,7 @@ __global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
       for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
       if (threadIdx.x == 0) red[0] = v; }
     __syncthreads();
-    float inv = 1.f / red[0];
+    float inv = __fdividef(1.f, red[0]);
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
       int j = threadIdx.x + k * 256;
@@ -176,14 +176,14 @@ __global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
     for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(~0u, v, o)); if (threadIdx.x == 0) red[0] = v; }
   __syncthreads(); m = red[0]; __syncthreads();
   float sum = 0;
-  for (int j = threadIdx.x; j < rows; j += blockDim.x) { float e = expf(s[j] - m); s[j] = e; sum += e; }
+  for (int j = threadIdx.x; j < rows; j += blockDim.x) { float e = __expf(s[j] - m); s[j] = e; sum += e; }
   for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
   if ((threadIdx.x & 31) == 0) red[threadIdx.x / 32] = sum;
   __syncthreads();
   if (threadIdx.x < 32) { float v = threadIdx.x < blockDim.x / 32 ? red[threadIdx.x] : 0.f;
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o); if (threadIdx.x == 0) red[0] = v; }
   __syncthreads();
-  float inv = 1.f / red[0];
+  float inv = __fdividef(1.f, red[0]);
   for (int j = threadIdx.x; j < rows; j += blockDim.x) s[j] *= inv;
 }
 __global__ void toHalfRowsK(const float* __restrict__ x, __half* __restrict__ y, size_t n) {
@@ -252,8 +252,11 @@ inline const float* qkvBias(int layer, int C) {
   return b;
 }
 
-// one chain: ids [n] (its residues, ESM2's alphabet) -> out [n, C], the last state after the final LayerNorm
-inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* out) {
+// one chain: ids [n] (its residues, ESM2's alphabet) -> out [n, C], the last state after the final LayerNorm - or, with
+// state in 0..layers-1, the residual stream after that many blocks (0 the embedding), no block past it run (cf-plm --layer)
+// earlier receives the residue rows for each preceding state before the next block overwrites them.
+inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* out, int state = -1,
+                       const std::function<void(int, const float*)>& earlier = {}) {
   int R = n + 2, C = t.C;
   float* x = scratch<float>("esm2.x", (size_t)R * C);
   float* xn = scratch<float>("esm2.xn", (size_t)R * C);
@@ -279,7 +282,12 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
   size_t rcVec = (C & 3) == 0 ? (size_t)R * (C >> 2) : (size_t)R * C;
   size_t r3cVec = (C & 3) == 0 ? (size_t)R * 3 * (C >> 2) : (size_t)R * 3 * C;
   size_t rFfnVec = (t.ffn & 3) == 0 ? (size_t)R * (t.ffn >> 2) : (size_t)R * t.ffn;
+  auto stateOut = [&] {      // (the residues' rows, BOS and EOS dropped)
+    CK(cudaMemcpyAsync(out, x + C, (size_t)n * C * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+  };
+  if (state == 0) { stateOut(); return; }
   for (int l = 0; l < t.layers; ++l) {
+    if (earlier) earlier(l, x + C);
     auto N = [&](const char* module, const char* leaf) { return blockName(l, module, leaf); };
     layerNormK<<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(N("attn_norm", "scale")), Wf(N("attn_norm", "offset")));
     gemm(xn, { N("q", "weights"), N("k", "weights"), N("v", "weights") }, qkv, R, C, 3 * C, 0.f);
@@ -301,6 +309,7 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
     biasGeluK<<<blocks(rFfnVec), 256, 0, STREAM>>>(h, Wf(N("fc1", "bias")), R, t.ffn);
     gemm(h, { N("fc2", "weights") }, x, R, t.ffn, C, 1.f);
     biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, Wf(N("fc2", "bias")), R, C);
+    if (l + 1 == state) { stateOut(); return; }
   }
   // the final LayerNorm over the residues only (BOS and EOS dropped)
   layerNormK<<<(n + 7) / 8, 256, 0, STREAM>>>(x + C, out, n, C, Wf("esm2/final_norm/scale"), Wf("esm2/final_norm/offset"));

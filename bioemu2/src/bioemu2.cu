@@ -4,7 +4,7 @@
 // on the same input (bioemu2/oracle_input.py converts its dump).
 //
 //   cf-bioemu2 <input dir> --weights=<dir with bioemu2*.bin.zst> [--oracle=<dir>] [--out=fold.pdb]
-//       [--samples=5] [--steps=200] [--seed=N] [--exact] [--serve=<dir>] [--sampler=edm|edm_gd|edm_fk|edm_fkc] [--potentials=<yaml>]
+//       [--samples=5] [--steps=200] [--seed=N] [--serve=<dir>] [--sampler=edm|edm_gd|edm_fk|edm_fkc] [--potentials=<yaml>]
 // <input dir> is the native featuriser's (cpp/featurise bioemu2-featurise); its mode (structure, equilibrium, propagation) is the input's.
 // --sampler=edm_gd / edm_fk: BioEmu2's steered samplers (cpp/bioemu2/src/steer.h, held to LocalFold's shared/bioemu2/sampler.js to the bit on a
 // toy denoiser), every sample a particle through this denoiser, the potentials on the host; --sampler=edm_fkc the
@@ -34,7 +34,8 @@ static std::string readText(const std::string& path) {
 }
 
 struct Opts { std::string dir, oracle, out = "fold.pdb"; uint64_t seed = 0; int samples = 5; int steps = 200;
-              double stepScale = -1; int passes = 4; std::string sampler = "edm", potentials; };
+              double stepScale = -1; int passes = 4; std::string sampler = "edm", potentials;
+              bool defaults = false, samplesGiven = false, seedGiven = false; };
 
 // ---- steering: the input's tables (steer/*, steering-tables.js's, the featuriser's --steering) as steer.h reads them
 static be2steer::Tables steerTables() {
@@ -294,7 +295,10 @@ static double checkRealAtoms(const char* label, const float* d, const std::strin
   printf("  %-30s relRMS %.3e\n", label, r);
   return r;
 }
-static int foldInput(const Opts& o) {
+static int foldInput(const Opts& given) {
+  // --seed, else the job's modelSeeds[0] (the featuriser's job.seed, af3's rule), else 0
+  Opts o = given;
+  if (!o.seedGiven && M.has("job.seed")) o.seed = (uint64_t)M.meta("job.seed");
   SAMPLER_COND.forget();       // (a fold's conditioning is its own: sampler.cuh)
   GEMM_HALF = false;
   auto t0 = std::chrono::steady_clock::now();
@@ -489,9 +493,10 @@ static int foldInput(const Opts& o) {
 // a fold's own settings, as a cold fold and a served job both take them
 static bool flagInto(const std::string& f, Opts& o) {
   if (!f.compare(0, 6, "--out=")) o.out = f.substr(6);
-  else if (!f.compare(0, 7, "--seed=")) o.seed = strtoull(f.c_str() + 7, nullptr, 10);
+  else if (!f.compare(0, 7, "--seed=")) { o.seed = strtoull(f.c_str() + 7, nullptr, 10); o.seedGiven = true; }
   else if (!f.compare(0, 8, "--steps=")) o.steps = atoi(f.c_str() + 8);
-  else if (!f.compare(0, 10, "--samples=")) o.samples = atoi(f.c_str() + 10);
+  else if (!f.compare(0, 10, "--samples=")) { o.samples = atoi(f.c_str() + 10); o.samplesGiven = true; }
+  else if (f == "--defaults") o.defaults = true;    // the vendor's `bioemu2` CLI where unset (optsValid)
   else if (!f.compare(0, 13, "--step-scale=")) o.stepScale = atof(f.c_str() + 13);
   else if (!f.compare(0, 9, "--passes=")) o.passes = atoi(f.c_str() + 9);
   else if (!f.compare(0, 10, "--sampler=")) o.sampler = f.substr(10);
@@ -503,7 +508,10 @@ static bool flagInto(const std::string& f, Opts& o) {
   return true;
 }
 // what a fold's settings may be, refused by name
-static bool optsValid(const Opts& o) {
+// --defaults: the vendor's own CLI (bioemu2 cli.py: --num-samples 8, sampler edm, each sampler's 200 steps, and
+// model.py's num_steps_recycle 3, i.e. 4 passes) - only its sample count differs from this port's
+static bool optsValid(Opts& o) {
+  if (o.defaults && !o.samplesGiven) o.samples = 8;
   if (o.steps < 2) { fprintf(stderr, "BioEmu2 samples with at least 2 steps, got %d\n", o.steps); return false; }
   if (o.sampler != "edm" && o.sampler != "edm_gd" && o.sampler != "edm_fk" && o.sampler != "edm_fkc") {
     fprintf(stderr, "Error: BioEmu2 sampler %s: edm, edm_gd, edm_fk or edm_fkc\n", o.sampler.c_str());
@@ -515,16 +523,15 @@ static bool optsValid(const Opts& o) {
 static int foldMain(int argc, char** argv) {
   if (argc < 2 || !strncmp(argv[1], "--", 2)) {
     fprintf(stderr, "usage: cf-bioemu2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--samples=5]"
-                    " [--steps=200] [--seed=N] [--step-scale=S] [--fast] [--serve=<dir>]\n");
+                    " [--steps=200] [--seed=N] [--step-scale=S] [--serve=<dir>]\n");
     return 1;
   }
   Opts o; o.dir = argv[1];
   std::string weights, serveDir;
   bool fast = false, waitInput = false, waitForever = false;
-  // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
-  { bool ex = false, fa = false;
-    for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
-    if (ex && fa) { fprintf(stderr, "Error: --fast and --exact are the two precisions: give one\n"); return 1; }
+  // one precision path; --f32 is the float32 reference path the oracles hold to 1e-6, for the gates
+  { bool ex = false;   // (--f32: the float32 reference path; processSettings turns --exact into it and drops --fast)
+    for (int i = 2; i < argc; ++i) ex |= !strcmp(argv[i], "--f32");
     fast = !ex; }
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
@@ -532,7 +539,7 @@ static int foldMain(int argc, char** argv) {
     else if (a == "--wait-input") waitInput = true;              // start up while the input is still being exported
     else if (a == "--wait-input=0") waitInput = waitForever = true;   // ...with no timeout (the standalone mode)
     else if (!a.compare(0, 9, "--oracle=")) o.oracle = a.substr(9);
-    else if (a == "--fast" || a == "--exact") {}   // (above)
+    else if (a == "--f32") {}   // (above)
     else if (!a.compare(0, 8, "--serve=")) serveDir = a.substr(8);
     else if (!flagInto(a, o)) { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
@@ -554,14 +561,7 @@ static int foldMain(int argc, char** argv) {
       Opts j = o; j.dir = input; j.out = "fold.pdb"; j.oracle.clear();
       for (auto& f : flags) {
         if (flagInto(f, j)) continue;
-        if (f == "--fast" || f == "--exact") {
-          if ((f == "--exact") == fast) {
-            fprintf(stderr, "%s: this server folds on the %s path - start one with%s --exact for this fold\n", f.c_str(),
-                    fast ? "fast" : "float32 (--exact)", fast ? "" : "out");
-            return 1;
-          }
-          continue;
-        }
+        if (int p = jobPrecisionFlag(f, !fast)) { if (p < 0) return 1; continue; }   // (--f32 as the server's; common.cuh)
         fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, "
                         "--samples, --step-scale, --passes, --sampler, --potentials); the rest are the server's, given when "
                         "it starts\n", f.c_str());
@@ -588,11 +588,14 @@ static int foldMain(int argc, char** argv) {
   M.load(o.dir);
   if (!o.oracle.empty()) M.load(o.oracle);
   for (int sgi = weightSegs; sgi < (int)M.segs.size(); ++sgi) M.upload(sgi);
-  finish(foldInput(o));
+  return foldInput(o);
 }
 
 int main(int argc, char** argv) {
-  processSettings(argc, argv);  // (the process's own flags, out of argv: af3/src/common.cuh)
+  // (the process's own flags, out of argv: af3/src/common.cuh) - FP8 off unless --fp8: on an L4, 16 equilibrium
+  // samples of 5CAJ paired with --exact (now --f32) moved a median 0.268 A (max 1.136) with it and 0.014 A without, for 0.5 s of a
+  // 47 s job (dev/bioemu2.md, issue #19)
+  processSettings(argc, argv, false);
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("bioemu2", argc, argv, foldMain);
   return foldMain(argc, argv);
 }

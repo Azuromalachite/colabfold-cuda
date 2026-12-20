@@ -33,7 +33,13 @@ __device__ __forceinline__ float2 ldCluster(const float2* local, unsigned rank) 
 }
 #endif
 
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(NTHR, 1) ctLn90K(const __grid_constant__ P p) {
+// (the cluster attribute only where it exists: ptxas refuses it in an sm_80 build, where the body is empty and never launched)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#define CTLN90_CLUSTER
+#else
+#define CTLN90_CLUSTER __cluster_dims__(4, 1, 1)
+#endif
+__global__ void CTLN90_CLUSTER __launch_bounds__(NTHR, 1) ctLn90K(const __grid_constant__ P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace dgemm90;
   extern __shared__ __align__(1024) uint8_t sm[];

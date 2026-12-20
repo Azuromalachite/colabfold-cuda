@@ -87,6 +87,14 @@ __global__ void zInitAddRowsK(TZ* z, const float* rows, const float* cols, RelId
 // forms): half the bytes of the f32 z the trunk and every reader after it held - 25 GB at 4,940 tokens, where ESMFold2
 // ran out in the trunk's triangle. The recycle's arithmetic stays f32 a chunk of rows at a time; set by ef2.cu
 inline bool EF2_Z16 = false;
+// the experimental models' language-model dropout: biohub's fold() sets lm_dropout 0.3 on them too
+// (processor.py's _lm_dropout_context, force_lm_dropout_during_inference) and EsmFold2ExperimentalModel drops out
+// lm_z ONCE, before adding it to z_init (experimental.py) - so one mask a fold, the same every pass. p 0 (the
+// default, an oracle check, the released models - whose recycle drops out its own injection) leaves lm as it is.
+// Drawn by the element's place in the whole pair, so the whole, streamed and sharded z_init drop the same elements
+inline float ZINIT_LM_DROPOUT = 0.f;
+inline uint64_t ZINIT_LM_SEED = 0;
+inline void zInitLmDropout(float* lm, size_t n, size_t off);   // (after dropoutK, below)
 inline void zInitAddStreamed(float* z, int T, int C) {
   const ZInitStream& zs = ZINIT_STREAM;
   int bi = lmPairBlock(T, zs.P);
@@ -94,6 +102,7 @@ inline void zInitAddStreamed(float* z, int T, int C) {
   for (int i0 = 0; i0 < T; i0 += bi) {
     int b = std::min(bi, T - i0); size_t cells = (size_t)b * T;
     lmPairRows(zs.s, T, zs.P, i0, b, lm);
+    zInitLmDropout(lm, cells * zs.P, (size_t)i0 * T * zs.P);
     if (EF2_Z16) zInitAddRowsK<<<blocks(cells * C), 256, 0, STREAM>>>(reinterpret_cast<__nv_bfloat16*>(z), zs.rows, zs.cols, relIdx(),
                    BONDS, F("featuriser/tokenBonds"), lm, T, C, (size_t)i0 * T, cells);
     else zInitAddRowsK<<<blocks(cells * C), 256, 0, STREAM>>>(z, zs.rows, zs.cols, relIdx(), BONDS, F("featuriser/tokenBonds"),
@@ -804,6 +813,10 @@ __global__ void dropoutK(const float* in, TO* out, size_t n, float p, uint64_t s
   if (t >= n) return;
   out[t] = (TO)(uniform01(seed, stream, off + t) < p ? 0.f : in[t] / (1.f - p));
 }
+inline void zInitLmDropout(float* lm, size_t n, size_t off) {
+  if (ZINIT_LM_DROPOUT > 0.f && n)
+    dropoutK<<<blocks(n), 256, 0, STREAM>>>(lm, lm, n, ZINIT_LM_DROPOUT, ZINIT_LM_SEED, 0x4c5a, off);   // ("LZ": its own stream)
+}
 // z = a * z + y, a per channel, z bf16 (a sharded rank's share)
 __global__ void decayUpdate16K(__nv_bfloat16* z, const float* y, const float* a, size_t rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1003,8 +1016,9 @@ __global__ void ef2AddToBf16K(const float* __restrict__ z, const float* __restri
   reinterpret_cast<uint2*>(out)[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
 }
 // the language model's per-pass dropout: biohub's own ESMFold2Processor.fold (esm 3.4.1 and 3.5.0) sets lm_dropout 0.3
-// on every released model (processor.py _lm_dropout_context: lm_encoder.lm_dropout, a fresh mask each pass) over the
-// checkpoints' 0.25 (meta/lmDropout), which only a bare model.forward reads. This port folds as fold() does (2026-12-03)
+// on every model (processor.py _lm_dropout_context): on a released one lm_encoder.lm_dropout, a fresh mask each pass, over the
+// checkpoints' 0.25 (meta/lmDropout), which only a bare model.forward reads; on the experimental tier one mask a fold
+// over z_init's language-model term (zInitLmDropout). This port folds as fold() does (2026-12-03; the tier 2026-12-19)
 constexpr float EF2_FOLD_LM_DROPOUT = 0.3f;
 // a pass's own z_init where the full ESMFold2's MSA encoder draws a fresh subsample every pass (ef2.cu sets it when
 // the alignment is deeper than msaMaxDepth): (re)builds z_init into its argument and encodes that pass's rows over it
@@ -1012,7 +1026,7 @@ static std::function<void(float*, int)> EF2_PASS_MSA;
 // deterministic: no random draw (grad/test_ef2trunk.cu's comparison against af3-any-model; a fold never sets it)
 inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops, bool check,
                          const float* lmZ = nullptr, uint64_t seed = 0, const float* lmHost = nullptr,
-                         bool deterministic = false, bool cachedMsa = false) {
+                         bool deterministic = false, float lmDropout = EF2_FOLD_LM_DROPOUT, bool cachedMsa = false) {
   tri90::invalidateZeroPlane();
   size_t P = (size_t)T * T;
   float* mask = scratch<float>("trunk.mask", P);
@@ -1026,7 +1040,7 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
     if (!zInitP || (!lmZ && !lmHost)) { fprintf(stderr, "the parcae recycle needs z_init and the language model's pair whole\n"); lfExit(1); }
     // deterministic: no dropout and a zero initial state - af3-any-model's reading (its recycle starts from zeros),
     // and with its LM_PAIR_DROPOUT set to 0 a fold the two can compare tensor for tensor
-    const float p = deterministic ? 0.f : EF2_FOLD_LM_DROPOUT;
+    const float p = deterministic ? 0.f : lmDropout;
     const int blocksN = (int)M.meta("meta/blocks"), lmBlocks = (int)M.meta("meta/lmEncoderBlocks"),
               codaBlocks = (int)M.meta("meta/codaBlocks");
     if (deterministic) CK(cudaMemsetAsync(z, 0, P * C * 4, STREAM));

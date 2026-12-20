@@ -21,8 +21,10 @@ work here and the traps that cost time more than once.
 - **Still shared by hand, byte for byte:** `af2/gate.py` (whose header differs on the Metal side), `ef2/gate.py`,
   `rfd4p/gate.py`, `af3/score.py`, `af3/bonds.py`, `served.py` and `gate_baseline.py`, which Metal runs as they are -
   a change to one is made in both repositories (`diff` them before committing).
-- **Generated, not edited:** `cpp/featurise/tables.inc`, `dialects.inc`, `bundles.inc` and `crosslinkers.inc` are
-  written by LocalFold's `tools/gen-native-featuriser-tables.mjs`, whose staleness gate is there.
+- **The featuriser's tables are colabfold-cpp's:** `cpp/featurise/tables.inc` and `dialects.inc` are edited there
+  (`featurise/check_dialects.py` holds the dialects to af3-any-model's `model_config.py`), `crosslinkers.inc` is
+  generated there from af3-any-model (`featurise/gen_crosslinkers.py`). Nothing downstream writes them: LocalFold's
+  `tools/check-native-tables.mjs` holds the web's copies to `featurise dump-tables` (cpp/README.md).
 - **Weights:** `~/.cache/localfold`, or `--weights-dir`, for every binary and both backends.
 - **A change is gated here, then LocalFold bumps its `cuda/` pin** and runs `npm run test:native`,
   `test:featurise` and `test:standalone` against it.
@@ -31,7 +33,7 @@ work here and the traps that cost time more than once.
 
 `python3 <port>/gate.py` for af3, af2, ef2 and bioemu2: every case against its crystal and this A100's baseline,
 and every case again on one resident server (`served`). `python3 rfd4p/gate.py`: forty RFD4-Proteina jobs from the
-published int8 bundle (`--int8=`, else `~/.cache/localfold/model-rfd4p-int8`), each a chain that keeps its motif and
+published int8 bundle (`--weights=`, else `~/.cache/localfold/model-rfd4p-int8`), each a chain that keeps its motif and
 holds its signature, and twenty-three refusals. `bash grad/run_gates.sh` for training (hours).
 `--write` re-records a baseline after a deliberate change - only then.
 

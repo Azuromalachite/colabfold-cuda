@@ -56,9 +56,11 @@ Barnase-barstar from its two sequences folds to **0.584 A, ipTM 0.92**, against 
 alignment, and the search takes 3.5 s of a 5.7 s command. It sends the sequences to
 api.colabfold.com, so it is a flag, never a default.
 
-`--model` is `model_1_ptm` (default) or `model_1_multimer_v3`, the two the page publishes whole
-(models 2-5 are published as int3 deltas on them: `af2 --bundle=../../model --delta=../../model-mono-3-delta
-` reads one as the page does, bit-exact against shared/bundles/delta-tensor-store.js), and `./cf-af2` folds with the page's own weights: the int5 bundle (`model/`, `model-multimer/`, fetched
+🔴 **Since 2026-12-16 `./cf-af2` reads only af3-any-model's `alphafold2/<model>.bin.zst` - DeepMind's ten checkpoints as
+published, every model whole - through the same weight walk; the page bundles and `--delta` below are gone.** The record:
+`--model` was `model_1_ptm` (default) or `model_1_multimer_v3`, the two the page publishes whole
+(models 2-5 are published as int3 deltas on them: `af2 --weights=../../model --delta=../../model-mono-3-delta
+` read one as the page does, bit-exact against shared/bundles/delta-tensor-store.js), and `./cf-af2` folded with the page's own weights: the int5 bundle (`model/`, `model-multimer/`, fetched
 once by `cpp/featurise/fetch-weights`), read as it is - its codes decoded on the device - through a
 WEIGHT WALK (cpp/featurise/af2_weights.h): the bundle's manifest names every tensor by its AlphaFold
 parameter path, and the walk derives from those names and shapes which strided parts of which bundle
@@ -66,10 +68,9 @@ tensors make each native one (the triangle projections and gates concatenated, t
 22-row single projections cut to 21). It replaced `af2/maps/*.map`, written offline by a value
 search over the checkpoints, and is byte-identical to all ten. The template
 torsions' chi tables are compiled in (`src/chi_tables.cuh`). Chains are joined by `:`. `--template`
-takes `<structure>:<chain>[@<query chain>][+...]` (PDB or mmCIF), each part aligned to its chain by
-the page's own `buildTemplate` in the atom37 layout and merged into the one slot AF2 takes, as the
-page builds it (`1brs.pdb:A+D` is A onto chain 0, D onto chain 1); `--template-search-chains=` with
-`--search` takes the search's best hit per listed chain, as the page's "from the MSA search" does,
+takes up to four comma-separated slots (PDB or mmCIF), tested by `python3 cpp/featurise/af2_template_gate.py`. Within each slot, `buildTemplate` aligns the
+parts to their chains in atom37 layout (`1brs.pdb:A+D` is A onto chain 0, D onto chain 1).
+`--template-search-chains=` with `--search` adds the best hit per listed chain to the first slot,
 and `--job=` reads an AlphaFold 3 job with the page's reader. `af2 --tolerance=<A>` stops early by
 the page's rule (ColabFold's compute_tol between passes, from the second on), and every fold writes
 AlphaFold 3's `<stem>_confidences.json` / `_summary_confidences.json` beside its PDB (expected PAE,
@@ -110,8 +111,11 @@ goes.
 | 5CAJ with its crystal (monomer template) | 2.0e-5 | 1.2e-3 | 47.41 both |
 | model_1_ptm, four recycled passes (`--passes 4`) | 1.2e-6 | | |
 
-Every intermediate seam is 1e-8 to 5e-7 in float32 (the monomer template's torsion rows are
-1.5e-5, computed in double because a degenerate dihedral is ill-conditioned in f32).
+In the original measurements above, intermediate relative RMS errors were 1e-8 to 5e-7 in
+float32 and 1.5e-5 for monomer template torsion rows. Torsions use double precision except
+for masked frames with two leading zero points in `--exact`. Those follow GPU JAX float32
+arithmetic because the template projection still reads the angle. At strict template distance
+bin edges, `--exact` also rounds each squared component before summing.
 
 ## `--fast` (the default since 2026-11-16; `--exact` is the float32 oracle path)
 
@@ -747,13 +751,18 @@ fold. The gate also checks every local `data-*/` that has an `oracle/`, in both 
 and on the Evoformer's pair: an unconverged fold's structure module amplifies (1BRS from its
 sequences turns 3e-4 at its input into 9e-3 on its atoms), so the pair is the seam that separates
 a reordered sum from a defect. Those
-directories are gitignored and built by hand:
+directories are gitignored. To build one, use a Python environment with the
+[af3-any-model](https://github.com/sokrypton/alphafold3) dependencies and run `bash build.sh featurise`
+if needed. Set `REFERENCE` to that checkout and `PARAMS` to the directory containing `params_model_1_ptm.npz`.
 
-```
-cpp/featurise/af2-featurise af2/data-x --sequence=... [--template=...] --recycles=0 \
-    --weights=af2/weights-model_1_ptm
-~/.venv-lfjax/bin/python af2/oracle.py af2/data-x --weights af2/weights-model_1_ptm \
-    --model model_1_ptm --out af2/data-x/oracle
+```bash
+export PYTHONPATH="$REFERENCE/src${PYTHONPATH:+:$PYTHONPATH}"
+python dev/tools/af2/export_weights.py --model model_1_ptm --params "$PARAMS" \
+    --reference "$REFERENCE" --out af2/weights-model_1_ptm
+cpp/featurise/af2-featurise af2/data-6mrr --recycles=0 --weights=af2/weights-model_1_ptm \
+    --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE
+python af2/oracle.py af2/data-6mrr --weights af2/weights-model_1_ptm --model model_1_ptm \
+    --params "$PARAMS" --reference "$REFERENCE" --out af2/data-6mrr/oracle
 ```
 
 The oracles compare against af3-any-model on DeepMind's float32 weights, so their arm runs from

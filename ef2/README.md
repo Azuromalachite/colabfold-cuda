@@ -39,9 +39,9 @@ More examples:
 
 | `--model=` | | download |
 |---|---|---:|
-| `ef2-fast-600m` (default) | biohub's experimental ESMFold2 on ESM-C 600M, with Synthyra's confidence head | 129 MB + 224 MB (ESM-C) |
-| `ef2-fast-300m` | its 300M sibling | 129 MB + 130 MB |
-| `ef2-fast`, `ef2` | biohub's two released checkpoints (ESMFold2-Fast and ESMFold2) on ESM-C 6B (below) | 698 MB / 868 MB + 5.5 GB (ESM-C 6B) |
+| `ef2-fast-600m` (default) | biohub's experimental ESMFold2 on ESM-C 600M, with Synthyra's confidence head | 172 MB + 519 MB (ESM-C) |
+| `ef2-fast-300m` | its 300M sibling | 172 MB + 302 MB |
+| `ef2-fast`, `ef2` | biohub's two released checkpoints (ESMFold2-Fast and ESMFold2) on ESM-C 6B (below) | 181 MB / 225 MB + 5.5 GB (ESM-C 6B) |
 | `ef2.1-fast`, `ef2.1` | their 2.1 releases, with a retrained confidence head (below) | the same |
 
 ### The released models: ESMFold2-Fast and ESMFold2
@@ -106,16 +106,18 @@ never fetched from the network behind it. Folds are the same either way.
 | flag | default | |
 |---|---|---|
 | `--out=<path>` | `fold.pdb` | the structure; the other outputs are named after it |
-| `--seed=N` | 0 | the sampler's noise (a job's `modelSeeds` are not read) |
-| `--samples=N` | 1 | Draw 1–64 independent diffusion samples from one trunk pass sequence. In fast mode with enough memory, two to five samples share a batch and the coordinate-independent conditioning at each step. Batched matrix operations can round differently from a single-sample run. Set `EF2_BATCH_SAMP=0` for separate streams. Set both `EF2_BATCH_SAMP=0` and `EF2_SAMPLE_LANES=0` to run sequentially. For N > 1, write each structure as `<stem>_sampleK.<ext>` and the highest-ranked structure and its confidence files at the requested output. Rank by pTM for one chain or 0.8 ipTM + 0.2 pTM for multiple chains. Sample K uses `seed + (K << 32)`. Multiple samples require one GPU with room to keep the trunk pair on device and are incompatible with frame output and oracle checks. Set the count on the command line for a batch or per job on a resident server. |
+| `--save-embeddings`, `--embeddings-only` | | save the [embeddings](#output) with the fold or stop after the trunk (one GPU, without frames, server or oracle) |
+| `--seed=N` | a `--job`'s first `modelSeeds`, else 0 | the sampler's noise |
+| `--samples=N` | 1 | diffusion samples from one trunk (1 to 64). Each is written as `<out>_sample<k>` with its JSONs; `--out` is the best by pTM (0.8 ipTM + 0.2 pTM for a complex). The ranking is this port's: biohub's `fold()` returns the samples in order and picks none. Sample 0 is the one-sample fold. Not with `--frames` or `--embeddings-only` |
 | `--steps=N` | 200 | scheduled sampler steps, of which the levels above sigma 256 are dropped: 200 runs 134 - what biohub's own `ESMFold2Processor.fold` runs. The checkpoint's `inference_num_steps` (14, 10 run; 68 in 2.1) is only its `model.forward` default, and tears per-atom tokens apart; `--steps=64` (44 run) is the cheaper floor for those |
 | `--passes=N` | the checkpoint's (its recycles + 1, else 4) | trunk passes |
 | `--defaults` | | biohub's own `ESMFold2Processor.fold` settings where unset: 21 passes (its `num_loops` 20). Its 200 steps, its language-model dropout of 0.3 (over the checkpoints' 0.25, a fresh mask each pass) and its MSA handling (a fresh 1,024-row draw every pass, one 10% column mask for the fold) are already the defaults. On the CASP17 12er (5 seeds) 21 passes did not help, mean lDDT 0.82 against 0.84 at 4 - measured before the per-pass draw and the 0.3 |
 | `--msa-draw=slot\|native` | slot | how the encoder's 1,024 drawn alignment rows are filled. The alignment is each chain's a3m stacked row for row, so a chain shallower than the deepest is all gap past its own depth, and the draw keeps that ratio (CASP17's 12ER: an 886-row chain present in ~70 of the 1,024). `slot` fills each drawn row's all-gap chain segment from that chain's own undrawn rows, shuffled from the seed (the AF3 ports' slot draw); `native` is biohub's stack as drawn. On CASP17's six cases with a shallow chain (25 seeds): top-ranked lDDT 0.678 -> 0.739, TM 0.450 -> 0.510, DockQ 0.380 -> 0.405; a case with none folds byte-identical. A served job may set its own |
 | `--frames=<dir>` | | write intermediate results as they land (see "Watching a fold") |
+| `--save-plm-embeddings` | | save [per-residue ESM-C states](../plm/README.md#during-folding) for a single local job |
 | `--gpus=N\|all` | 1 | the trunk across several GPUs, one process a GPU - not with `--batch` or `--frames` |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
-| `--batch=<file>` | | every line of `<file>` (`<out> <input flags>`, quoted as a shell would) in one process: the weights load once, every fold after the first is warm, and each line is featurised while the ones before it fold. A line may set its own `--seed`, `--steps`, `--passes` and sampler flags (`fold_s1.cif --job=x.json --seed=1`); the command's input flags apply to every line, its `--seed`/`--steps` to every line that does not set its own. Each output is byte-identical to folding that line alone. A line that cannot be featurised is reported and skipped, and the batch exits 1 |
+| `--batch=<file>`, `--serve=<dir>`, `--server=<dir>` | | many folds on one warm process ([Many folds](../README.md#many-folds)). A line or a served job may set its own `--seed`, `--samples`, `--steps`, `--passes`, `--defaults`, `--msa-draw`, sampler flags, `--inputs-window`, `--frames` and the inference options below. Each output is byte-identical to folding that line alone |
 
 Advanced options:
 
@@ -123,10 +125,28 @@ Advanced options:
 |---|---|
 | `--inputs-window=N` | the atom inputs' attention window, in atoms (default 128, biohub's reading); `0` attends densely |
 | `--update=exponential`, `--schedule=geometric`, `--no-churn` | alternative sampler discretisations (the defaults are Euler, Karras and churn); no default changes |
-| `--exact` | float32 throughout - the path held to the reference at ~1e-6; slower. The default is the fast path: f16/bf16 storage on the tensor cores |
-| `--no-fp8` | Disable FP8 arithmetic. The default on Hopper can use FP8 in the MSA encoder, triangle operations and diffusion. |
+| `--no-fp8` | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
 | `--mem` | prints the device memory in use at each phase, and the largest scratch buffers |
 | `--profile` | prints the trunk's busiest kernels and the start-up's times (needs CUPTI) |
+
+### Inference options
+
+The draw and output flags work for a single fold on one GPU or across `--gpus=N`.
+On one GPU, a resident server accepts them per request, and a `--batch` line may set
+its own.
+
+The draws use the fold's `--seed`. Probabilities range from 0 to 1, so `--lm-mask-rate=0.1`
+masks each residue with a 10% probability. An `--oracle` check fixes the draws and
+still accepts the output flags.
+
+| flag | default | effect |
+|---|---|---|
+| `--lm-mask-rate=P` | 0 | Mask each residue with probability P once before ESM-C. Chain boundaries stay intact. |
+| `--lm-dropout=P` | 0.3 | Drop elements of the language model pair representation, as biohub's `fold()` does: a fresh mask each pass on released 6B models, one mask per fold on the experimental models (`ef2-fast-600m`). `0` turns it off. |
+| `--msa-max-depth=N` | checkpoint (1024) | Draw up to N alignment rows per pass, including the query. N must be positive. This applies after the featuriser's `--max-msa` limit. |
+| `--msa-column-mask-rate=P` | checkpoint (0.1) | Mask non-query rows in selected columns. The same columns are masked across passes. |
+
+The two MSA options require the alignment encoder in `ef2` or `ef2.1`.
 
 ## Output
 
@@ -134,9 +154,37 @@ For `--out=fold.pdb`:
 
 | file | |
 |---|---|
-| `fold.pdb` | the structure; B-factors are pLDDT |
-| `fold_confidences.json` | per-atom pLDDT, the PAE matrix, contact probabilities, token chain/residue ids - AlphaFold 3's layout |
+| `fold.pdb` | the structure with per-atom pLDDT in the B-factor field |
+| `fold_confidences.json` | per-token pLDDT (0–100), the PAE matrix, contact probabilities and token chain/residue ids in AlphaFold 3's layout |
 | `fold_summary_confidences.json` | pTM, ipTM (complexes), mean pLDDT |
+| `fold_sample<k>.pdb` + its two JSONs | with `--samples=N`, each sample; `fold.pdb` is the best of them |
+| `fold_single_inputs.npy`, `fold_pair_embeddings.npy` | input embedder single (T, Si) and final trunk pair (T, T, C) in FP32 |
+
+### Optional NumPy arrays
+
+```sh
+./cf-ef2 --model=ef2 --sequence="$SEQ" --out=fold.cif --confidence-arrays --distogram-logits
+```
+
+Both flags preserve the structure, JSON and frame outputs. Arrays are C-order float32.
+T counts tokens and K counts chains in the same order as the summary JSON (ascending `asym_id`).
+
+| flag | additional files for `fold.cif` or `fold.pdb` |
+|---|---|
+| `--distogram-logits` | `fold_distogram_logits.npy` (T, T, bins), before softmax. The released models use 64 bins and the 300M and 600M models use 128. |
+| `--save-distogram` | `fold_distogram.npy` (T, T, bins), the softmax over the bins - the file `cf-af3` and `cf-af2` write under the same flag. |
+| `--confidence-arrays` | `fold_plddt.npy` (T,) on the 0–1 scale, `fold_pae.npy` (T, T) in Å, scalar `fold_ptm.npy` and `fold_iptm.npy` (0 for a single chain), and `fold_pair_chains_iptm.npy` (K, K). |
+
+The directional score `pair_chains_iptm[c, a]` takes the mean TM term over tokens of chain c,
+then the maximum over anchors in chain a. It uses the full input length for d0, including on
+the diagonal. The summary JSON keeps AF3's symmetric `chain_pair_iptm` scores.
+
+Logits take 4 × T² × bins bytes plus a small header (1 GiB at T = 2048 with 64 bins).
+The writer stages at most 8 MiB at a time. On several GPUs, rank 0 writes each rank's rows in order.
+
+Run `python3 ef2/check_inference.py` with NumPy to check the exports, batch and resident server.
+Add `--full` for the released `ef2` model and its MSA encoder, and `--gpus=2` for sharded folds.
+The batch and server checks always run on one GPU.
 
 ### Watching a fold
 
@@ -148,25 +196,27 @@ Each file appears complete, so a viewer can poll the directory.
 
 The weights carry their authors' licences; check them before use beyond research.
 
-They are downloaded once into `model-esmfold2-int5/` and `model-esmc-600m-int3/` (300M: `model-ef2-fast-300m-int5/`,
-`model-esmc-300m-int3/`) in `~/.cache/localfold`, or in the directory `--weights-dir=<dir>` names.
+All of them are af3-any-model's files, read as published, every trunk and tower as int8
+(`esmfold2/esmfold2_lm600m.int8.bin.zst` and `lm/esmc_600m.bin.zst` for the default; the released models'
+`esmfold2/esmfold2.int8.bin.zst` and `esmfold2_fast.int8.bin.zst` since 2026-12-16, where they were float32 - on the
+gate's four cases the int8 trunks fold within 0.011 Å CA RMSD and 0.41 pLDDT of the float32 ones), downloaded once into
+`af3am-<name>/` in `~/.cache/localfold`, or in the directory `--weights-dir=<dir>` names.
 `cpp/featurise/fetch-weights ef2-fast-600m` downloads them without folding (it takes `--weights-dir` too).
 
 ## Accuracy
 
-With `--exact`, every stage agrees with biohub's float32 forward to about 1e-6 (relative), and the confidence head
+With `--f32`, every stage agrees with biohub's float32 forward to about 1e-6 (relative), and the confidence head
 with Synthyra's. The default fast path moves the trunk by 8.2e-4 and pTM in the fourth decimal (6MRR 0.751067 against
-0.750974). The published int5 weights cost some accuracy against float32: 6MRR 0.84 -> 1.42 Å (pLDDT 78.3 -> 77.2),
-1BRS 0.53 -> 0.92 Å. Against deposited structures (the gate's cases, on the published weights):
+0.750974). On the int8 weights 6MRR folds at 0.70 Å median over eight seeds (0.88 mean). Against deposited structures (the gate's cases, seed 1, on an A100):
 
 | case | CA RMSD | pLDDT | pTM |
 |---|---:|---:|---:|
-| 6MRR from its sequence | 1.422 Å | 77.21 | 0.737 |
-| 1QYS from its sequence | 0.865 Å | 83.86 | 0.878 |
-| 5CAJ from its sequence | 2.077 Å | 90.82 | 0.944 |
-| 1BRS A:D from its two sequences | 0.923 Å | 94.46 | 0.967 |
-| 6MRR + glycerol + phosphoserine at 3 | 1.625 Å, ligand bonds 0.115 | 80.15 | 0.790 |
-| KRAS + sotorasib (AF3's job) | ligand bonds 0.031, SG-C25 1.79 Å | 83.70 | 0.911 |
+| 6MRR from its sequence | 1.674 Å | 78.55 | 0.756 |
+| 1QYS from its sequence | 1.004 Å | 85.03 | 0.900 |
+| 5CAJ from its sequence | 2.046 Å | 92.03 | 0.949 |
+| 1BRS A:D from its two sequences | 0.518 Å | 94.60 | 0.968 |
+| 6MRR + glycerol + phosphoserine at 3 | 1.650 Å, ligand bonds 0.040 | 78.81 | 0.765 |
+| KRAS + sotorasib (AF3's job) | ligand bonds 0.018, SG-C25 1.86 Å | 88.31 | 0.941 |
 
 On the covalent KRAS/sotorasib job the ligand is bonded to Cys12 through the declared bond. The atom-inputs window
 (`--inputs-window`) wins on some targets and loses on others: 6MRR 0.92 Å windowed against 1.59 dense, 5CAJ 2.10

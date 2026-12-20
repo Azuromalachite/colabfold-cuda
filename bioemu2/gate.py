@@ -6,12 +6,14 @@
              distogram, the denoiser's static context, every denoise level and the propagation arm) held to
              1e-5 in float32 (they are 1e-7..5e-6) and 5e-3 in --fast (2e-3..3e-3). A dump that is missing is
              skipped and says so: dumps are gitignored, made by hand.
-  folds    - real targets through ./cf-bioemu2 (--fast, the int8 blob, 200 steps, 5 samples, seed 0), held
+  folds    - real targets through ./cf-bioemu2 (the default path, the int8 blob, 200 steps, 5 samples, seed 0), held
              to gate-baseline.json: 6MRR's CA RMSD to its crystal (each sample's, the mean and the best), the
              bond geometry of a ligand, an atomised phosphoserine and two nucleic chains (af3/bonds.py: rms
              against the CCD's ideals), the equilibrium mode and a propagation chain from a sample.
   served   - the fold cases again on one resident server, as the worker runs it (served.py), each held to
              its own cold fold: what a fresh process cannot see (state one job leaves the next).
+  batch    - the fold cases again as one --batch, with a line that cannot be read among them: each held to its
+             own cold fold, the broken line reported by its number and skipped, the batch exiting 1 (served.py).
 
     python3 bioemu2/gate.py                 # both arms against the baseline
     python3 bioemu2/gate.py --write         # re-record the fold baseline
@@ -84,7 +86,7 @@ def run_oracle(name, job, dump, export, flags, weights, fast):
         subprocess.run([os.path.join(REPO, "cpp", "featurise", "bioemu2-featurise"), data, "--job=" + job, *export], check=True,
                        capture_output=True)
     cmd = [os.path.join(REPO, "cf-bioemu2"), data, f"--weights={weights}", f"--oracle={odir}", "--samples=0",
-           *flags] + (["--fast"] if fast else ["--exact"])
+           *flags] + ([] if fast else ["--f32"])
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
     got = {m.group(1).strip(): float(m.group(2)) for m in re.finditer(r"^\s+(\S.*?)\s+relRMS ([\d.e+-]+|nan)", text, re.M)}
@@ -224,6 +226,8 @@ def main():
             failed += report("6mrr-propagation", propagation(weights), base, write)
     if not only or "served" in only:
         failed += served_arm(weights)
+    if not only or "batch" in only:
+        failed += batch_arm(weights)
     if write:
         json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True)
         print(f"wrote {BASELINE}")
@@ -232,13 +236,22 @@ def main():
         sys.exit(1)
 
 
+def batch_arm(weights):
+    """The fold cases again as one --batch (served.py batched), each held to its own cold fold above - its first
+    sample. The settings the cold folds take go on the command, every line's."""
+    sys.path.insert(0, os.path.dirname(HERE))
+    from served import batch_arm as arm
+    cases = [(name, inputs, os.path.join(TMP, name + ".pdb")) for name, (inputs, _, _) in fold_cases(weights).items()]
+    return arm("bioemu2", cases, TMP, [*([f"--weights-dir={weights}"] if weights else []), "--samples=5", "--steps=200", "--seed=0"])
+
+
 def served_arm(weights):
-    """The fold cases again on one resident server, as python/localfold/worker.py runs it (--fast), each held to its own
+    """The fold cases again on one resident server, as python/localfold/worker.py runs it, each held to its own
     cold fold above - its first sample (served.py; bed641ad, the step conditioning recognised by its buffer's
     address, was this class)."""
     sys.path.insert(0, os.path.dirname(HERE))
     from served import served, split, weights as fetched
-    server = [os.path.join(REPO, "cf-bioemu2"), "-", f"--weights={weights or fetched('bioemu2')[0]}", "--fast"]
+    server = [os.path.join(REPO, "cf-bioemu2"), "-", f"--weights={weights or fetched('bioemu2')[0]}"]
     jobs = []
     for name, (inputs, _, _) in fold_cases(weights).items():
         featurise, fold = split(inputs)
