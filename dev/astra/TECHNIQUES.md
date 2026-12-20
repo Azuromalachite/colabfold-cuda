@@ -6284,3 +6284,118 @@ All 19 outputs matched 4dacad9b.
 | 1400 | 33648.50 | 16534.15 | 19300.40 | 12799.70 | 17383.95 |
 | Geomean | 1.0000× | 1.9250× | 1.6592× | 2.2600× | 1.7711× |
 | Change vs 4dacad9b | | -0.01% | +0.03% | +0.28% | -0.26% |
+
+### Reuse packed FP8 grid attention bias across row pairs
+
+WARP's q209 experiment suggested keeping some bias fragments in
+registers. In our paired schedule a warpgroup issues QK for two
+rows, accumulates both PV products and then repeats with the next
+two rows. The four rows have the same bias. Keep the first one or
+two 16-key fragments across the first pair and reload the rest.
+Each fragment occupies four 32-bit words per thread. The normal
+orientation uses XOR to advance across the swizzle. The transposed
+orientation advances by 2,048 bytes.
+
+Use this on packed 8-bit `--approx` grids with more than 14 query
+tiles. Split grids and final key widths rounded to 64 keep eight
+words. Other grids keep four. At 1,200 tokens four gave more
+consistent timing, while eight did better at 1,000 and 1,400.
+The last key tile keeps its existing mask and reload. Items with
+three queries keep their original schedule. Set
+`AF3_DISABLE_BIAS_HOLD=1` for the previous schedule.
+
+In three isolated trials on this H100 PCIe, keeping all 16 words
+spilled to an 88-byte stack frame and cut throughput by about 30%.
+Combining PV and the next QK into a single WGMMA group also lost
+time here. Separate trials of a balanced peak reduction, duplicate
+bias loads, earlier reloads, head grouping and L2 hints did not
+produce a consistent gain across the five sizes from 600 to 1,400.
+
+Use `dev/probes/column_bias.cu` with `--hold` to check 206 lengths
+from 580 to 1,400 in steps of four, both bias orientations and
+both denominator scales. The first column after length in timing
+lines selects transposed bias, followed by OB0 scale, reuse,
+round and microseconds per launch. Use the median of rounds 4–23
+with five calls per round. Compute floors use four heads and 32
+QK and 40 PV channels at 1,391 TFLOP/s. They exclude softmax,
+padding, memory traffic and synchronization.
+
+Both runs matched all 824 comparisons. All 19 layout controls
+passed. Below are medians pooled over the two runs, summing
+row and column times for each length and scale.
+
+| Model | Tokens | Before (µs) | After (µs) | Speedup | Floor (µs) | After / floor |
+|---|---:|---:|---:|---:|---:|---:|
+| AF3 | 1000 | 2241.04 | 2216.45 | 1.0111× | 828.18 | 2.68× |
+| AF3 | 1200 | 3805.62 | 3803.96 | 1.0004× | 1431.10 | 2.66× |
+| AF3 | 1400 | 5919.80 | 5845.36 | 1.0127× | 2272.53 | 2.57× |
+| OB0 | 1000 | 2244.71 | 2222.63 | 1.0099× | 828.18 | 2.68× |
+| OB0 | 1200 | 3702.79 | 3688.28 | 1.0039× | 1431.10 | 2.58× |
+| OB0 | 1400 | 5888.94 | 5814.94 | 1.0127× | 2272.53 | 2.56× |
+
+#### Paired warm wall times
+
+Two workers served the same binary on the 350 W H100 PCIe.
+A disabled reuse and B enabled it. Both used 1,024 MSA rows,
+five samples, 200 steps and 8-bit `--approx`. OpenBind-0 used
+seed 1 and three recycles. AF3 used seed 0 and ten recycles.
+Each worker warmed once. The first series used BAABABBA.
+OpenBind-0 repeated the lengths in reverse order with two
+ABBABAAB sequences. The table pools all timed calls. Positive
+savings mean faster calls. All times are milliseconds.
+
+| Model | Tokens | Calls per arm | A | B | Wall saved | Trunk saved | Internal total saved |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OB0 | 1000 | 12 | 3210.34 | 3203.04 | 7.30 | 5.17 | 6.87 |
+| OB0 | 1200 | 12 | 4507.50 | 4497.69 | 9.81 | 4.04 | 5.83 |
+| OB0 | 1400 | 12 | 6015.87 | 5995.67 | 20.20 | 13.19 | 10.63 |
+| AF3 | 1000 | 4 | 6363.38 | 6350.21 | 13.17 | 17.32 | 13.52 |
+| AF3 | 1400 | 4 | 12887.11 | 12852.77 | 34.34 | 36.67 | 34.52 |
+
+Across these paired lengths the wall geometric mean improved
+0.26% on OB0 and 0.24% on AF3. On OB0 at 1,400 the first run
+saved 30.78 ms wall but only 1.60 ms internally. The longer
+repeat saved 14.91 ms wall and 15.14 ms internally. All timed
+AF3 calls with reuse were faster than all controls at each length.
+
+#### OpenBind-0 seven-length sweep
+
+Warm wall milliseconds against 28175e1d, mean of calls two and
+three. The 8-bit approximate path gained 0.32% across the three
+affected lengths and 0.14% over all seven. At 1,400 the independent
+sweep took 4.07 ms longer despite the gain in paired runs.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 421.98 | 482.00 | 394.71 | 472.65 |
+| 400 | 1643.77 | 937.87 | 1087.30 | 843.65 | 1066.79 |
+| 600 | 3106.51 | 1705.05 | 1950.86 | 1418.77 | 1835.60 |
+| 800 | 5164.52 | 2750.75 | 3157.29 | 2220.82 | 2910.75 |
+| 1000 | 7938.60 | 4074.96 | 4689.17 | 3208.55 | 4297.88 |
+| 1200 | 11492.65 | 5846.15 | 6759.22 | 4494.65 | 6150.03 |
+| 1400 | 16152.59 | 7985.31 | 9384.07 | 6045.80 | 8445.15 |
+| Geomean | 1.0000× | 1.8533× | 1.6066× | 2.2478× | 1.7176× |
+
+All 532 OB0 outputs and 123 ATP control files matched 09afc6f5.
+The AF2, AF3 and EF2 gates and 39 unit tests passed. All 80
+production variants of `streamRows8_4x4K` used 96 registers
+and zero stack or local memory.
+
+#### AF3 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched 09afc6f5.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 553.50 | 624.30 | 537.20 | 622.40 |
+| 400 | 2683.30 | 1429.90 | 1668.30 | 1374.80 | 1652.00 |
+| 600 | 5493.60 | 2869.95 | 3327.15 | 2452.85 | 3125.85 |
+| 800 | 9790.20 | 4988.15 | 5808.60 | 4112.10 | 5389.60 |
+| 1000 | 15623.00 | 7816.65 | 9100.35 | 6275.00 | 8278.60 |
+| 1200 | 23465.00 | 11740.90 | 13682.40 | 9318.70 | 12350.20 |
+| 1400 | 33648.50 | 16526.30 | 19301.30 | 12761.95 | 17375.75 |
+| Geomean | 1.0000× | 1.9242× | 1.6597× | 2.2608× | 1.7705× |
+| Change vs 09afc6f5 | | -0.04% | +0.03% | +0.04% | -0.03% |

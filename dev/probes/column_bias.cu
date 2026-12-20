@@ -1,12 +1,23 @@
 // Compare packed FP8 grid attention using both orientations of the FP16 bias.
-// nvcc -O1 -arch=sm_90a -std=c++17 --split-compile 16 --default-stream per-thread \
+// nvcc -O1 --use_fast_math -arch=sm_90a -std=c++17 --split-compile 16 --default-stream per-thread \
 //   dev/probes/column_bias.cu -lcublas -lcublasLt -ldl -o /tmp/column_bias
 #include "../../af3/src/common.cuh"
 #include "../../af3/src/diffpdl.cuh"
 #define LF_AF3_RING
 #include "../../af3/src/flash.cuh"
 
-int main() {
+// --hold checks every packed length, both orientations and both scales.
+// Compare on the device to avoid copying hundreds of GB to the host.
+__global__ void compareBiasOutput(const uint4* a, const uint4* b, int n, int* err) {
+  for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < n; j += blockDim.x * gridDim.x) {
+    const uint4 x = a[j], y = b[j];
+    if (x.x != y.x || x.y != y.y || x.z != y.z || x.w != y.w) atomicExch(err, 1);
+  }
+}
+
+int main(int argc, char** argv) {
+  const bool hold = argc == 2 && !strcmp(argv[1], "--hold");
+  if (argc != 1 && !hold) return 2;
   CK(cudaStreamCreate(&STREAM));
   uint8_t *q, *kv;
   half *bias, *out;
@@ -23,7 +34,24 @@ int main() {
   CK(cudaMemcpy(q, data.data(), qBytes, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(kv, data.data(), kvBytes, cudaMemcpyHostToDevice));
   CK(cudaDeviceSynchronize());
-  for (uint64_t n : {580, 584, 600, 612, 632, 640, 704, 764, 768, 800, 836, 936, 1000, 1040, 1200, 1276, 1280, 1396, 1400}) {
+  std::vector<uint64_t> lengths = {580, 584, 600, 612, 632, 640, 704, 764, 768, 800,
+                                   836, 936, 1000, 1040, 1200, 1276, 1280, 1396, 1400};
+  uint4* baseline = nullptr;
+  int* error = nullptr;
+  cudaEvent_t start, finish;
+  if (hold) {
+    lengths.clear();
+    for (uint64_t n = 580; n <= limit; n += 4) lengths.push_back(n);
+    CK(cudaMalloc(&baseline, qBytes * 2));
+    CK(cudaMalloc(&error, sizeof(int)));
+    CK(cudaEventCreate(&start));
+    CK(cudaEventCreate(&finish));
+    std::vector<half> x(limit * padded * 4);
+    for (auto& z : x) z = __float2half(((int)(randomBits() >> 52) - 2048) / 1024.f);
+    CK(cudaMemcpyAsync(bias, x.data(), x.size() * 2, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+  }
+  for (uint64_t n : lengths) {
     const uint64_t tiles = (n + 63) / 64;
     const uint64_t stride = n > 832 ? (n + 31) / 32 * 32 : (n + 7) / 8 * 8;
     fl90::Params p{};
@@ -41,6 +69,49 @@ int main() {
                       {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_NONE);
     p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, {stride, n, 4}, {2*stride, 2*stride*n},
                       {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    if (hold) {
+      if (n > 1280)
+        p.mb = fl90::map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, {stride, n, 4}, {2*stride, 2*stride*n},
+                             {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+      for (bool trans : {false, true}) for (bool ob : {false, true}) {
+        fl90::GATE_OUT.biasT = trans;
+        p.denom8 = ob ? 0x10101010u : 0x18181818u;
+        auto go = [&](int arm) {
+          if (arm) unsetenv("AF3_DISABLE_BIAS_HOLD");
+          else setenv("AF3_DISABLE_BIAS_HOLD", "1", 1);
+          fl90::scaledGrid<true, true, true, true>(p, 114, true);
+        };
+        for (int arm : {0, 1}) {
+          CK(cudaMemsetAsync(out, arm ? 0xee : 0x11, n*n*256, STREAM));
+          go(arm);
+          if (!arm) CK(cudaMemcpyAsync(baseline, out, n*n*256, cudaMemcpyDeviceToDevice, STREAM));
+        }
+        CK(cudaMemsetAsync(error, 0, sizeof(int), STREAM));
+        compareBiasOutput<<<2048, 256, 0, STREAM>>>(baseline, reinterpret_cast<uint4*>(out), n*n*16, error);
+        int failed;
+        CK(cudaMemcpyAsync(&failed, error, sizeof(int), cudaMemcpyDeviceToHost, STREAM));
+        CK(cudaStreamSynchronize(STREAM));
+        if (failed) {
+          fprintf(stderr, "mismatch at %lu tokens, transposed=%d, OB0=%d\n", n, trans, ob);
+          return 1;
+        }
+        printf("ok %lu %d %d\n", n, trans, ob);
+        if (n <= 800 || n % 200) continue;
+        // Alternate the first arm. Report microseconds per call.
+        for (int round = 0; round < 24; ++round) for (int j : {0, 1}) {
+          const int arm = (round & 1) ^ j;
+          go(arm);
+          CK(cudaEventRecord(start, STREAM));
+          for (int i = 0; i < 5; ++i) go(arm);
+          CK(cudaEventRecord(finish, STREAM));
+          CK(cudaEventSynchronize(finish));
+          float ms;
+          CK(cudaEventElapsedTime(&ms, start, finish));
+          printf("%lu %d %d %d %d %.3f\n", n, trans, ob, arm, round, 200*ms);
+        }
+      }
+      continue;
+    }
     std::vector<half> x(n*stride*4, __float2half(3.f)), xt(n*stride*4, __float2half(-3.f));
     for (int h = 0; h < 4; ++h)
       for (int i = 0; i < n; ++i)
@@ -66,6 +137,10 @@ int main() {
       }
     }
     printf("%lu tokens, stride %lu passed\n", n, stride);
+  }
+  if (hold) {
+    CK(cudaFree(baseline)); CK(cudaFree(error));
+    CK(cudaEventDestroy(start)); CK(cudaEventDestroy(finish));
   }
   CK(cudaFree(out)); CK(cudaFree(bias)); CK(cudaFree(kv)); CK(cudaFree(q));
   CK(cudaStreamDestroy(STREAM));

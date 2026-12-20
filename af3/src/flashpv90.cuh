@@ -268,6 +268,29 @@ FL90_DEVI void loadBiasMaskXor4x4(int t, int tq, int s, int n, int tig, uint32_t
   }
 }
 
+// Restore the first one or two 16-key fragments from registers.
+// The shared-memory swizzle repeats every eight rows on the transposed plane.
+template <int HOLD, int STG, bool BT>
+FL90_DEVI void restoreBias4x4(const uint32_t (&keep)[HOLD], int tq, int s, uint32_t base, uint32_t (&bias)[16]) {
+  static_assert(HOLD == 4 || HOLD == 8);
+#pragma unroll
+  for (int i = 0; i < HOLD; ++i) bias[i] = keep[i];
+  const uint32_t b0 = base + (uint32_t)s * STG + (uint32_t)tq * BIAS_B;
+#pragma unroll
+  for (int j = HOLD / 4; j < 4; ++j) {
+    auto* r = bias + 4 * j;
+    if constexpr (BT) {
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(b0 + 2048u * j) : "memory");
+    } else {
+      uint32_t v[4];
+      ldsm4x(v, b0 ^ (32u * j));
+#pragma unroll
+      for (int i = 0; i < 4; ++i) r[i] = v[i];
+    }
+  }
+}
+
 template <int N>
 FL90_DEVI void copyBias4x4(const uint32_t (&B)[16], uint32_t (&S)[16]) {
 #pragma unroll
@@ -845,7 +868,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 }
 
 // E4M3 Q/K, FP16 bias, FP16 or transposed E4M3 V, three K/V stages.
-template <int LAST, bool ROW_HEADS, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false, bool BT = false>
+template <int LAST, bool ROW_HEADS, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false, bool BT = false, int HOLD = 0>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!BT || (VT && PACKED));
@@ -1052,8 +1075,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         writeOut4x4(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1);
         writeOut4x4(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2);
       } else {
-        // Issue rows in pairs, reloading the same bias for the
-        // second pair to keep both products in flight without spills.
+        // WARP q209 suggested retaining a prefix. Keep it across the
+        // first pair of PV products, then reload the other fragments.
+        // Leave masking on the original final-tile path.
         const uint32_t qWgAddr = __shfl_sync(~0u, smBase + O_Q + off + (uint32_t)wgU * Q_TILE, 0);
         PVAcc4x4 a0{}, a1{}, a2{}, a3{};
         __half2 peaks0 = __float2half2_rn(-65504.f), peaks1 = peaks0, peaks2 = peaks0, peaks3 = peaks0;
@@ -1062,6 +1086,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         barWait(full + curS, curPh);
         loadBiasMaskXor4x4<64, false, STG, BT>(0, wgU, curS, n, tig, bBase0, bias);
 #define STEP4_8_QWG(T_IDX, FIRST, CW, CLAST, HASNXT, NW, NLAST) do { \
+          constexpr int held = CLAST ? 0 : HOLD; \
+          uint32_t keep[held ? held : 1]; \
+          _Pragma("unroll") \
+          for (int i = 0; i < held; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(keep[i]) : "r"(bias[i])); \
           copyBias4x4<CW>(bias, carry); \
           issueQK8_4x4<CW, STG>(curS, kdBase0, qWgAddr, carry); \
           issueQK8_4x4<CW, STG>(curS, kdBase0 + 1u * KD_RSTEP, qWgAddr + 2048u, bias); \
@@ -1070,7 +1098,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); fenceR(bias); \
           softmaxPV8<FIRST, CW, PACKED>(bias, a1, peaks1, bad8, vStart0 + 1u * V_RSTEP + curS * STG); \
           wgWait0(); fenceR(carry); fenceR(bias); a0.fence(); a1.fence(); \
-          loadBiasMaskXor4x4<CW, CLAST, STG, BT>(T_IDX, wgU, curS, n, tig, bBase0, bias); \
+          if constexpr (held) restoreBias4x4<held, STG, BT>(keep, wgU, curS, bBase0, bias); \
+          else loadBiasMaskXor4x4<CW, CLAST, STG, BT>(T_IDX, wgU, curS, n, tig, bBase0, bias); \
           copyBias4x4<CW>(bias, carry); \
           issueQK8_4x4<CW, STG>(curS, kdBase0 + 2u * KD_RSTEP, qWgAddr + 4096u, carry); \
           issueQK8_4x4<CW, STG>(curS, kdBase0 + 3u * KD_RSTEP, qWgAddr + 6144u, bias); \
@@ -1203,10 +1232,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #endif
 }
 
-template <int LAST, bool E8, bool ROW, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false, bool BT = false>
+template <int LAST, bool E8, bool ROW, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false, bool BT = false, int HOLD = 0>
 inline void launchScaledLayout(const Params& p, int sms) {
   constexpr int bytes = VT ? 221264 : E8 ? 206912 : 198704;
-  auto fn = E8 ? streamRows8_4x4K<LAST, ROW, LINEAR, SPLIT, VT, PACKED, BT> : streamRows16_4x4K<LAST, ROW, LINEAR, SPLIT, PACKED && !E8>;
+  auto fn = E8 ? streamRows8_4x4K<LAST, ROW, LINEAR, SPLIT, VT, PACKED, BT, HOLD> : streamRows16_4x4K<LAST, ROW, LINEAR, SPLIT, PACKED && !E8>;
   static LF_TLS bool ready = false;
   if (!ready) {
     CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
@@ -1218,6 +1247,15 @@ inline void launchScaledLayout(const Params& p, int sms) {
 template <int LAST, bool E8, bool ROW, bool LINEAR, bool SPLIT, bool VT, bool PACKED>
 inline void launchScaledQuad(const Params& p, int sms) {
   if constexpr (E8 && VT && PACKED) {
+    // The paired reload paid off on the larger grids. Only groups
+    // of four queries reuse fragments across both row pairs.
+    if constexpr (ROW && LINEAR) {
+      if (p.n > 14 * BQ && !getenv("AF3_DISABLE_BIAS_HOLD")) {
+        constexpr int hold = SPLIT || LAST == 64 ? 8 : 4;
+        if (GATE_OUT.biasT) return launchScaledLayout<LAST, E8, ROW, LINEAR, SPLIT, VT, PACKED, true, hold>(p, sms);
+        return launchScaledLayout<LAST, E8, ROW, LINEAR, SPLIT, VT, PACKED, false, hold>(p, sms);
+      }
+    }
     if (GATE_OUT.biasT) return launchScaledLayout<LAST, E8, ROW, LINEAR, SPLIT, VT, PACKED, true>(p, sms);
   }
   launchScaledLayout<LAST, E8, ROW, LINEAR, SPLIT, VT, PACKED>(p, sms);
