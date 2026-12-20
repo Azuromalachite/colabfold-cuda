@@ -892,7 +892,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 }
 
 // E4M3 Q/K, FP16 bias, FP16 or transposed E4M3 V, three K/V stages.
-template <int LAST, bool ROW_HEADS, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false, bool BT = false, int HOLD = 0, bool GATHER8 = false>
+template <int LAST, bool ROW_HEADS, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false, bool BT = false, int HOLD = 0, bool GATHER8 = false, bool PAIR = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!BT || PACKED);
@@ -900,7 +900,12 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   constexpr int K_BLK = 4 * BK * D;
   constexpr int V_ROW = VT ? 2560 : BK * D * 2;
   constexpr int V_BLK = 4 * V_ROW;
-  constexpr int STG = 4 * BIAS_B + K_BLK + V_BLK;
+  // WARP C176's paired tail adapted to the three-stage packed FP8 layout.
+  // On the tail, two unused 8 KiB bias slots hold a second packed KV.
+  // Its 2 KiB denominator must stay initialized even on ordinary quads.
+  static_assert(!PAIR || (VT && PACKED && ROW_HEADS && !SPLIT && LINEAR));
+  constexpr int KV0 = 4 * BIAS_B + (PAIR ? 2048 : 0);
+  constexpr int STG = KV0 + K_BLK + V_BLK;
   constexpr int Q_TILE = 4 * BQ * D;
   constexpr int Q_QUAD = 4 * Q_TILE;
   constexpr int O_ONES = NST * STG;
@@ -930,8 +935,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     // 32 channels. The final eight rows are constant E4M3 denominator weights.
     for (int w = tid; w < NST * 4 * 128; w += 640) {
       const int slot = w / 128;
-      reinterpret_cast<uint32_t*>(smem + (slot / 4) * STG + 4 * BIAS_B + K_BLK +
+      reinterpret_cast<uint32_t*>(smem + (slot / 4) * STG + KV0 + K_BLK +
                                   (PACKED ? 8192 + (slot % 4) * 512 : (slot % 4) * V_ROW + 2048))[w % 128] = p.denom8;
+      if constexpr (PAIR)
+        reinterpret_cast<uint32_t*>(smem + (slot / 4) * STG + 4 * BIAS_B + (slot % 4) * 512)[w % 128] = p.denom8;
     }
   } else if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = LINEAR ? p.denom16 : 0x3c003c00u;
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -942,10 +949,24 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   const int rotMode = (nTrip == 0 || gcdInt(G, qtp) == 1) ? 0
                     : (gcdInt(G + 1, qtp) == 1) ? 1
                     : (gcdInt(G + 3, qtp) == 1) ? 3 : 5;
-  auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip) -> bool {
+  auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& tail) -> bool {
     const int c = blockIdx.x;
+    if constexpr (PAIR) {
+      // For each head and eight rows, visit the full quads for rows
+      // 0..3, then rows 4..7, then the two remaining queries for all eight.
+      const int i = c + k * G;
+      if (i >= p.items) return false;
+      const int nq = qt1 / 4, count = 2 * nq + 1;
+      const int group = i / (4 * count), rem = i - group * 4 * count;
+      h = rem / count;
+      const int q = rem - h * count;
+      tail = q == 2 * nq;
+      row0 = group * 8 + ((q >= nq && !tail) ? 4 : 0);
+      q0 = (q >= nq ? q - nq : q) * 4 * BQ;
+      return true;
+    }
     if (SPLIT && G == 114)
-      return split114<ROW_HEADS, BQ>(p.items, rg4, qtp, k, c, q0, row0, h, isTrip);
+      return split114<ROW_HEADS, BQ>(p.items, rg4, qtp, k, c, q0, row0, h, tail);
     int item;
     if (G == 114 && heads == 4 && p.rows == n && (qt1 == 13 || (qt1 == 19 && !LINEAR))) {
       if (c + k * 114 >= p.items) return false;
@@ -964,17 +985,17 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       h = item / hq; const int rem = item - h * hq, rg = rem / qtp;
       qi = rem - rg * qtp; row0 = rg * 4;
     }
-    isTrip = (qi >= nQuad);
-    q0 = (isTrip ? (nQuad * 4 + (qi - nQuad) * 3) : (qi * 4)) * BQ;
+    tail = (qi >= nQuad);
+    q0 = (tail ? (nQuad * 4 + (qi - nQuad) * 3) : (qi * 4)) * BQ;
     return true;
   };
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     if ((tid & 127) == 0) {
       uint32_t u = 0;
-      int q0, row0, h; bool isTrip;
-      for (int k = 0; itemAt(k, q0, row0, h, isTrip); ++k) {
-        const uint32_t stgBytes = isTrip ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG;
+      int q0, row0, h; bool tail;
+      for (int k = 0; itemAt(k, q0, row0, h, tail); ++k) {
+        const uint32_t stgBytes = PAIR ? STG - 2048 : tail ? STG - BIAS_B : STG;
         auto loadStage = [&](int t) {
           const int s = (int)(u % NST);
           if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
@@ -982,13 +1003,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           barExpect(full + s, stgBytes - (VT ? 2048 : 0));
 #pragma unroll
           for (int q = 0; q < 4; ++q) {
-            if (q != 3 || !isTrip) {
+            if (q < (PAIR ? 2 : 3) || !tail) {
               const int query = q0 + q * BQ;
               tma3(st + q * BIAS_B, &p.mb, full + s, BT ? query : t * BK, BT ? t * BK : query, h);
             }
           }
           if constexpr (PACKED) {
-            tma3(st + 4 * BIAS_B, &p.mq, full + s, 0, 0, (row0 / 4 * tiles + t) * 4 + h);
+            tma3(st + KV0, &p.mq, full + s, 0, 0, (row0 / 4 * tiles + t) * 4 + h);
+            if (PAIR && tail) tma3(st + 2 * BIAS_B, &p.mq, full + s, 0, 0, ((row0 / 4 + 1) * tiles + t) * 4 + h);
           } else {
             tma3(st + 4 * BIAS_B,       &p.mk8, full + s, 2 * Wd + h*D, t * BK,      row0);
             if constexpr (VT) {
@@ -1004,11 +1026,13 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         const uint32_t qDst = su(smem) + O_Q + slot * Q_QUAD;
         if constexpr (!VT) { loadStage(0); ++u; }
         if (k >= QSLOTS) barWait(qEmpty + slot, (uint32_t)((k / QSLOTS - 1) & 1));
-        barExpect(qFull + slot, isTrip ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
+        barExpect(qFull + slot, !PAIR && tail ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
         tma3(qDst,              &p.mq8, qFull + slot, h * D, q0,          row0);
         tma3(qDst + Q_TILE,     &p.mq8, qFull + slot, h * D, q0 + BQ,     row0);
-        tma3(qDst + 2 * Q_TILE, &p.mq8, qFull + slot, h * D, q0 + 2 * BQ, row0);
-        if (!isTrip) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull + slot, h * D, q0 + 3 * BQ, row0);
+        const int q2 = q0 + (PAIR && tail ? 0 : 2 * BQ);
+        const int r2 = row0 + (PAIR && tail ? 4 : 0);
+        tma3(qDst + 2 * Q_TILE, &p.mq8, qFull + slot, h * D, q2, r2);
+        if (PAIR || !tail) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull + slot, h * D, q2 + BQ, r2);
         if constexpr (VT) { loadStage(0); ++u; }
 #pragma unroll 1
         for (int t = 1; t < tiles; ++t, ++u) loadStage(t);
@@ -1034,8 +1058,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   const uint32_t startStepS = ((uint32_t)STG >> 4) - ((uint32_t)STG << 12);
   uint32_t bad8 = 0;
   uint32_t u = 0;
-  int q0, row0, h; bool isTrip;
-  for (int k = 0; itemAt(k, q0, row0, h, isTrip); ++k) {
+  int q0, row0, h; bool tail;
+  for (int k = 0; itemAt(k, q0, row0, h, tail); ++k) {
     const int slot = k % QSLOTS;
     const uint32_t off = slot * Q_QUAD;
     const uint64_t qd0 = desc32(q0Addr + off), qd1 = desc32(q1Addr + off);
@@ -1046,10 +1070,13 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       // pipeline rotates three K/V stages and two independent Q slots.
       const int wgU = __shfl_sync(~0u, wg, 0);
       const int tqA = wgU < 2 ? 0 : 2, rA0 = (wgU & 1) * 2;
-      const uint32_t kdBase0 = (uint32_t)desc32(__shfl_sync(~0u, smBase + 4u * BIAS_B, 0));
-      const uint32_t vStart0 = __shfl_sync(~0u, smBase + 4u * BIAS_B + K_BLK, 0);
+      const bool second = PAIR && tail && wgU >= 2;
+      const uint32_t kvOff = second ? 2 * BIAS_B : KV0;
+      const int query = second ? wgU - 2 : wgU;
+      const uint32_t kdBase0 = (uint32_t)desc32(__shfl_sync(~0u, smBase + kvOff, 0));
+      const uint32_t vStart0 = __shfl_sync(~0u, smBase + kvOff + K_BLK, 0);
       constexpr uint32_t KD_RSTEP = 128u, V_RSTEP = 512u;
-      if (isTrip) {
+      if (!PAIR && tail) {
         const uint32_t qA0Addr = __shfl_sync(~0u, smBase + O_Q + off + (uint32_t)tqA * Q_TILE + (uint32_t)rA0 * 2048u, 0);
         const uint32_t qBAddr  = __shfl_sync(~0u, smBase + O_Q + off + Q_TILE + (uint32_t)wgU * 2048u, 0);
         PVAcc4x4 a0{}, a1{}, a2{};
@@ -1108,7 +1135,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         uint32_t bias[16], carry[16];
         int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
         barWait(full + curS, curPh);
-        loadBiasMaskXor4x4<64, false, STG, BT>(0, wgU, curS, n, tig, bBase0, bias);
+        loadBiasMaskXor4x4<64, false, STG, BT>(0, query, curS, n, tig, bBase0, bias);
 #define STEP4_8_QWG(T_IDX, FIRST, CW, CLAST, HASNXT, NW, NLAST) do { \
           constexpr int held = CLAST ? 0 : HOLD; \
           uint32_t keep[held ? held : 1]; \
@@ -1122,8 +1149,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); fenceR(bias); \
           softmaxPV8<FIRST, CW, PACKED>(bias, a1, peaks1, bad8, vStart0 + 1u * V_RSTEP + curS * STG); \
           wgWait0(); fenceR(carry); fenceR(bias); a0.fence(); a1.fence(); \
-          if constexpr (held) restoreBias4x4<held, STG, BT>(keep, wgU, curS, bBase0, bias); \
-          else loadBiasMaskXor4x4<CW, CLAST, STG, BT>(T_IDX, wgU, curS, n, tig, bBase0, bias); \
+          if constexpr (held) restoreBias4x4<held, STG, BT>(keep, query, curS, bBase0, bias); \
+          else loadBiasMaskXor4x4<CW, CLAST, STG, BT>(T_IDX, query, curS, n, tig, bBase0, bias); \
           copyBias4x4<CW>(bias, carry); \
           issueQK8_4x4<CW, STG>(curS, kdBase0 + 2u * KD_RSTEP, qWgAddr + 4096u, carry); \
           issueQK8_4x4<CW, STG>(curS, kdBase0 + 3u * KD_RSTEP, qWgAddr + 6144u, bias); \
@@ -1135,7 +1162,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           wgWait0(); fenceR(carry); fenceR(bias); a2.fence(); a3.fence(); \
           if (lane == 0) barArrive(empty + curS); \
           if constexpr (HASNXT) { curS = (curS + 1) % NST; curPh ^= (curS == 0); barWait(full + curS, curPh); \
-            loadBiasMaskXor4x4<NW, NLAST, STG, BT>((T_IDX) + 1, wgU, curS, n, tig, bBase0, bias); } \
+            loadBiasMaskXor4x4<NW, NLAST, STG, BT>((T_IDX) + 1, query, curS, n, tig, bBase0, bias); } \
         } while (0)
         STEP4_8_QWG(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
@@ -1145,15 +1172,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         STEP4_8_QWG(tiles - 2, false, 64, false, true, LAST, true); ++u;
         STEP4_8_QWG(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP4_8_QWG
-        const int qOff = q0 + wgU * BQ;
-        writeOut4x4<GATHER8>(p, row0, 0, h, qOff, warp, g, tig, a0);
-        writeOut4x4<GATHER8>(p, row0, 1, h, qOff, warp, g, tig, a1);
-        writeOut4x4<GATHER8>(p, row0, 2, h, qOff, warp, g, tig, a2);
-        writeOut4x4<GATHER8>(p, row0, 3, h, qOff, warp, g, tig, a3);
+        const int qOff = q0 + query * BQ;
+        writeOut4x4<GATHER8>(p, row0 + (second ? 4 : 0), 0, h, qOff, warp, g, tig, a0);
+        writeOut4x4<GATHER8>(p, row0 + (second ? 4 : 0), 1, h, qOff, warp, g, tig, a1);
+        writeOut4x4<GATHER8>(p, row0 + (second ? 4 : 0), 2, h, qOff, warp, g, tig, a2);
+        writeOut4x4<GATHER8>(p, row0 + (second ? 4 : 0), 3, h, qOff, warp, g, tig, a3);
       }
       continue;
     }
-    if (isTrip) {
+    if (tail) {
       PVAcc4x4 a0{}, a1{}, a2{};
       __half2 peaks0 = __float2half2_rn(-65504.f);
       __half2 peaks1 = __float2half2_rn(-65504.f);
@@ -1258,6 +1285,24 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 
 template <int LAST, bool E8, bool ROW, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false, bool BT = false, int HOLD = 0>
 inline void launchScaledLayout(const Params& p, int sms) {
+  if constexpr (E8 && VT && PACKED && ROW && LINEAR && !SPLIT) {
+    const int tiles = (p.n + BQ - 1) / BQ;
+    if (sms == 114 && p.heads == 4 && p.rows == p.n && p.n % 8 == 0 &&
+        tiles % 4 == 2 && tiles >= 14 && tiles <= 22 && (BT || GATE_OUT.gathered8) &&
+        !getenv("AF3_DISABLE_PAIRED_KV")) {
+      Params paired = p;
+      paired.items = (p.n / 2) * (2 * (tiles / 4) + 1);
+      constexpr int pairBytes = 221264 + 3 * 2048;
+      auto kernel = streamRows8_4x4K<LAST, ROW, LINEAR, SPLIT, VT, PACKED, BT, HOLD, !BT, true>;
+      static LF_TLS bool readyPair = false;
+      if (!readyPair) {
+        CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, pairBytes));
+        readyPair = true;
+      }
+      kernel<<<sms, 640, pairBytes, STREAM>>>(paired);
+      return;
+    }
+  }
   constexpr int bytes = VT ? 221264 : E8 ? 206912 : 198704;
   if constexpr (E8 && VT && LINEAR && PACKED && !BT) {
     if (GATE_OUT.gathered8) {

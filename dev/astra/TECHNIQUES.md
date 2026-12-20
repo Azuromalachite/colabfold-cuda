@@ -7405,3 +7405,117 @@ in the AF3 binary matched. The standalone CIF test and 40
 featurizer tests passed. Repeating the ATP audit and four
 approximate OB0 cases at 400 and 1,000 tokens in both precisions
 reproduced all 123 and 76 files respectively.
+
+### Use eight rows for the final two FP8 queries
+
+WARP's C176 paired tail can also use the existing packed FP8
+four-query loop. For 4m + 2 query tiles the previous schedule
+used m − 1 quads and two triples per group of four rows. For eight
+rows, issue 2m quads then one pair. This saves one work item
+and two bias loads per key tile per eight rows and head.
+The number of packed KV loads stays the same.
+Every query still sees the same sequence of key tiles.
+
+Each of the three stages takes 52 KiB. Reserve 32 KiB of bias,
+2 KiB for the second denominator, then 16 KiB for KV and 2 KiB
+for its denominator. On a paired item only two bias tiles are
+needed. The second KV fits into the remaining 16 KiB of bias
+space. Both denominators stay initialized across the whole loop.
+Each stage transfers 48 KiB in either case. Two Q slots plus
+barriers bring the allocation to 227,408 bytes. Warpgroups 2
+and 3 consume the same two bias tiles as groups 0 and 1 while
+reading and writing four rows farther down.
+
+Use this on the 114-SM H100 PCIe for packed approximate 8-bit
+attention at 14, 18 and 22 query tiles with rows divisible by
+eight. The other shapes keep the previous schedule. The switch
+`AF3_DISABLE_PAIRED_KV=1` restores it everywhere. The ten-tile
+probe gained only 0.47% at 600 tokens. A separate mixed triple
+and pair schedule was flat at 800 tokens and generally slower
+at 17 tiles, with gains at 21 tiles. It remains experimental.
+
+#### Attention kernel measurements
+
+Run `dev/probes/column_bias.cu` with `--paired`. Both orientations
+and both denominator scales matched byte for byte at 46 lengths,
+including 23 four-row fallbacks. All 16 paired specializations
+compiled without spills. Time 24 alternating batches of five
+launches per arm. Combine the two orientation medians for each
+ratio. Across the 23 eligible lengths the geometric mean was
+1.0307× at AF3 scale and 1.0301× at OpenBind-0 scale. The smallest
+gains were 1.64% and 1.86% respectively.
+
+The table reports mean time across orientations in microseconds.
+The compute floor at 1,391 TFLOP/s counts four heads, 32 channels
+for QK and 40 for PV, with query rows padded to 64 and key
+columns to 16 for QK and 32 for PV.
+
+| Tokens | Scale | Control | Paired | Speedup | Floor | Paired / floor |
+|---:|---|---:|---:|---:|---:|---:|
+| 864 | AF3 | 772.20 | 740.96 | 1.0422× | 276.97 | 2.68× |
+| 1120 | AF3 | 1562.25 | 1532.78 | 1.0192× | 598.39 | 2.56× |
+| 1400 | AF3 | 2980.33 | 2913.43 | 1.0230× | 1149.29 | 2.54× |
+| 864 | OB0 | 765.53 | 734.44 | 1.0423× | 276.97 | 2.65× |
+| 1120 | OB0 | 1561.92 | 1531.39 | 1.0199× | 598.39 | 2.56× |
+| 1400 | OB0 | 2981.05 | 2912.33 | 1.0236× | 1149.29 | 2.53× |
+
+#### Paired full folds
+
+Use the same binary with one warmed worker per schedule. Alternate
+ABBABAAB and compare means, with A the control. All 19 outputs
+matched at each length. At 1,120 tokens, slower diffusion offset most
+of the trunk gain. At 1,400 the separate seven-length sweep also
+saved 17.21 ms of OB0 wall time and 54.10 ms of AF3 total time.
+
+| Model | Tokens | Metric | Control ms | Paired ms | Trunk saved ms | Speedup |
+|---|---:|---|---:|---:|---:|---:|
+| OB0 | 864 | Wall | 2665.14 | 2653.73 | 11.97 | 1.0043× |
+| OB0 | 1120 | Wall | 4242.15 | 4241.65 | 7.32 | 1.0001× |
+| OB0 | 1400 | Wall | 5850.36 | 5819.58 | 23.25 | 1.0053× |
+| AF3 | 1400 | Total | 12623.32 | 12572.50 | 44.10 | 1.0040× |
+
+Only 1,400 in the standard sweep uses the new path. Changes in the
+other six timings measure run variation. The two off-grid cases
+use six 144-token chains and seven 160-token chains respectively.
+
+#### OpenBind-0 against 28175e1d
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 1, three recycles, 200 diffusion steps, five samples, 1,024
+MSA rows. Mean of two warm client wall times.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 421.26 | 476.98 | 395.24 | 473.15 |
+| 400 | 1643.77 | 933.54 | 1085.87 | 838.66 | 1064.33 |
+| 600 | 3106.51 | 1693.75 | 1946.10 | 1403.30 | 1835.14 |
+| 800 | 5164.52 | 2725.39 | 3148.88 | 2187.80 | 2913.87 |
+| 1000 | 7938.60 | 4043.27 | 4686.84 | 3151.29 | 4284.84 |
+| 1200 | 11492.65 | 5793.06 | 6756.32 | 4412.88 | 6142.39 |
+| 1400 | 16152.59 | 7921.62 | 9340.76 | 5910.93 | 8433.90 |
+| Geomean | 1.0000× | 1.8659× | 1.6117× | 2.2767× | 1.7191× |
+
+#### AF3 against 28175e1d
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+The paired schedule applies to approximate 8-bit at 1,400 tokens.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 554.00 | 624.70 | 538.70 | 620.70 |
+| 400 | 2683.30 | 1426.80 | 1667.60 | 1379.50 | 1647.50 |
+| 600 | 5493.60 | 2837.95 | 3329.15 | 2438.15 | 3122.75 |
+| 800 | 9790.20 | 4922.45 | 5803.30 | 4078.90 | 5387.85 |
+| 1000 | 15623.00 | 7736.10 | 9098.65 | 6196.00 | 8276.55 |
+| 1200 | 23465.00 | 11596.20 | 13678.60 | 9209.50 | 12333.25 |
+| 1400 | 33648.50 | 16351.90 | 19291.00 | 12558.40 | 17382.35 |
+| Geomean | 1.0000× | 1.9405× | 1.6600× | 2.2765× | 1.7726× |
+| Change vs 6c4b20bc | | -0.07% | +0.05% | +0.33% | +0.01% |
+
+Across the seven lengths, two models and four modes all 1,064
+files matched 6c4b20bc. The eight-seed ATP audit reproduced all
+123 files. All three ports passed their gates and 39 unit tests
+passed. The OB0 default 8-bit result crosses a rounding boundary
+from 1.8625× to 1.8659×. That path does not use this change.

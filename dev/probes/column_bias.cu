@@ -17,7 +17,9 @@ __global__ void compareBiasOutput(const uint4* a, const uint4* b, int n, int* er
 
 int main(int argc, char** argv) {
   const bool hold = argc == 2 && !strcmp(argv[1], "--hold");
-  if (argc != 1 && !hold) return 2;
+  // --paired exercises both output formats and the partial-row fallback.
+  const bool paired = argc == 2 && !strcmp(argv[1], "--paired");
+  if (argc != 1 && !hold && !paired) return 2;
   CK(cudaStreamCreate(&STREAM));
   uint8_t *q, *kv;
   half *bias, *out;
@@ -39,9 +41,12 @@ int main(int argc, char** argv) {
   uint4* baseline = nullptr;
   int* error = nullptr;
   cudaEvent_t start, finish;
-  if (hold) {
+  if (hold || paired) {
     lengths.clear();
-    for (uint64_t n = 580; n <= limit; n += 4) lengths.push_back(n);
+    for (uint64_t n = 580; n <= limit; n += 4) {
+      const auto tiles = (n + 63) / 64;
+      if (!paired || (tiles >= 14 && tiles % 4 == 2)) lengths.push_back(n);
+    }
     CK(cudaMalloc(&baseline, qBytes * 2));
     CK(cudaMalloc(&error, sizeof(int)));
     CK(cudaEventCreate(&start));
@@ -69,25 +74,28 @@ int main(int argc, char** argv) {
                       {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_NONE);
     p.mb = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, {stride, n, 4}, {2*stride, 2*stride*n},
                       {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-    if (hold) {
+    if (hold || paired) {
       if (n > 1280)
         p.mb = fl90::map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, {stride, n, 4}, {2*stride, 2*stride*n},
                              {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE);
       for (bool trans : {false, true}) for (bool ob : {false, true}) {
         fl90::GATE_OUT.biasT = trans;
+        fl90::GATE_OUT.gathered8 = paired && !trans;
+        const size_t bytes = n * n * (fl90::GATE_OUT.gathered8 ? 128 : 256);
+        const char* disable = paired ? "AF3_DISABLE_PAIRED_KV" : "AF3_DISABLE_BIAS_HOLD";
         p.denom8 = ob ? 0x10101010u : 0x18181818u;
         auto go = [&](int arm) {
-          if (arm) unsetenv("AF3_DISABLE_BIAS_HOLD");
-          else setenv("AF3_DISABLE_BIAS_HOLD", "1", 1);
+          if (arm) unsetenv(disable);
+          else setenv(disable, "1", 1);
           fl90::scaledGrid<true, true, true, true>(p, 114, true);
         };
         for (int arm : {0, 1}) {
-          CK(cudaMemsetAsync(out, arm ? 0xee : 0x11, n*n*256, STREAM));
+          CK(cudaMemsetAsync(out, arm ? 0xee : 0x11, bytes, STREAM));
           go(arm);
-          if (!arm) CK(cudaMemcpyAsync(baseline, out, n*n*256, cudaMemcpyDeviceToDevice, STREAM));
+          if (!arm) CK(cudaMemcpyAsync(baseline, out, bytes, cudaMemcpyDeviceToDevice, STREAM));
         }
         CK(cudaMemsetAsync(error, 0, sizeof(int), STREAM));
-        compareBiasOutput<<<2048, 256, 0, STREAM>>>(baseline, reinterpret_cast<uint4*>(out), n*n*16, error);
+        compareBiasOutput<<<2048, 256, 0, STREAM>>>(baseline, reinterpret_cast<uint4*>(out), bytes / sizeof(uint4), error);
         int failed;
         CK(cudaMemcpyAsync(&failed, error, sizeof(int), cudaMemcpyDeviceToHost, STREAM));
         CK(cudaStreamSynchronize(STREAM));
@@ -96,7 +104,7 @@ int main(int argc, char** argv) {
           return 1;
         }
         printf("ok %lu %d %d\n", n, trans, ob);
-        if (n <= 800 || n % 200) continue;
+        if (paired ? n % 8 != 0 : (n <= 800 || n % 200)) continue;
         // Alternate the first arm. Report microseconds per call.
         for (int round = 0; round < 24; ++round) for (int j : {0, 1}) {
           const int arm = (round & 1) ^ j;
@@ -138,7 +146,7 @@ int main(int argc, char** argv) {
     }
     printf("%lu tokens, stride %lu passed\n", n, stride);
   }
-  if (hold) {
+  if (hold || paired) {
     CK(cudaFree(baseline)); CK(cudaFree(error));
     CK(cudaEventDestroy(start)); CK(cudaEventDestroy(finish));
   }
