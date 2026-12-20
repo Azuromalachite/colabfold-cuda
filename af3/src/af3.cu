@@ -1903,6 +1903,14 @@ static int foldMain(int argc, char** argv) {
         fprintf(stderr, "Error: --approx: this server folds on the float32 (--f32) path - start one without --f32 for --approx\n");
         return 1;
       }
+      // (on Hopper the e4m3 forms are the server's, chosen and laid out when it starts - some twenty selections cache
+      // fp8TriHopper - so a job whose --approx asks the other way would fold unlike the same job cold: refused by name)
+      if (hopperFp8Capable() && ((jobApprox >= 0 ? jobApprox : approx0) > 0) != proc().hopperFp8) {
+        fprintf(stderr, "Error: --approx=%d: on Hopper the FP8 forms are the server's, set when it starts, and this server started %s "
+                        "--approx - fold this job on a server started %s it, or on its own\n", jobApprox,
+                proc().hopperFp8 ? "with" : "without", proc().hopperFp8 ? "without" : "with");
+        return 1;
+      }
       lfmath::setApproxLevel(jobApprox >= 0 ? jobApprox : approx0);
       if (jobDefaults && jobModelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
       if (jobDefaults) { if (!setR) recycles = 10; if (!setS) samples = 5; }     // (as --af3-defaults does a cold fold)

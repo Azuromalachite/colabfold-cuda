@@ -194,7 +194,8 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
     else if (!strcmp(argv[i], "--f32")) { s.f32 = true; argv[kept++] = argv[i]; }
     else if (!strcmp(argv[i], "--exact")) { s.f32 = true; argv[kept++] = const_cast<char*>("--f32"); }   // (--f32's old name)
     else {
-      if (!strcmp(argv[i], "--approx") || !strcmp(argv[i], "--approx=1") || !strcmp(argv[i], "--approx=2")) s.hopperFp8 = true;
+      // (the LAST --approx decides, as af3.cu's level does: --approx=2 --approx=0 is level 0, and no e4m3 forms)
+      if (!strncmp(argv[i], "--approx", 8) && (argv[i][8] == '\0' || argv[i][8] == '=')) s.hopperFp8 = strcmp(argv[i], "--approx=0") != 0;
       argv[kept++] = argv[i];
     }
   }
@@ -2177,8 +2178,14 @@ inline int h90Min() { static const int m = getenv("AF3_H90_MIN") ? atoi(getenv("
 // 🔴 OPT-IN (--approx at start-up): on an H100 the e4m3 forms doubled boltz-2's RMSD to the float32 fold (9g2g 1.06 -> 2.04 A,
 // 8ivx 0.81 -> 2.14) and chai-1's 9g2g read 4.75 A for 0.61, |dpTM| 0.095 - an approximation, so behind --approx as the
 // precision policy has every one. It is the process's (its buffers are laid out for it), so a served job's --approx leaves it
+// ...where they could run at all: a Hopper build on a Hopper card, nvcc 12.4 on, neither --no-fp8 nor --f32 (what a
+// served job's --approx is checked against, af3.cu: the forms are the process's, so a job cannot turn them on or off)
+inline bool hopperFp8Capable() {
+  static const bool on = !proc().noFp8 && !proc().f32 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
+  return on;
+}
 inline bool fp8TriHopper() {
-  static const bool on = proc().hopperFp8 && !proc().noFp8 && !proc().f32 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
+  static const bool on = proc().hopperFp8 && hopperFp8Capable();
   return on;
 }
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
