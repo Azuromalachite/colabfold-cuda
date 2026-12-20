@@ -461,7 +461,8 @@ static int foldMain(int argc, char** argv) {
   // target_feat from the batch: per-atom conditioning and the atom cross-attention encoder.
   int tokens = (int)M.meta("batch.tokens");
   fl90::scaledQuad = nullptr;
-  if (tin90::af3 && tokens >= 577 && tokens <= 1400 && ccMajor() == 9 && !getenv("AF3_DISABLE_SCALED_QUAD")) {
+  if (tin90::af3 && ((tokens >= 577 && tokens <= 1400) ||
+      (fl90::approx && fp8TriHopper() && fl90::shortPackedGrid(tokens) && fl90::packedKV(tokens))) && ccMajor() == 9 && !getenv("AF3_DISABLE_SCALED_QUAD")) {
     static LF_TLS unsigned* flag = nullptr;
     if (!flag) CK(cudaMalloc(&flag, sizeof(unsigned)));
     CK(cudaMemsetAsync(flag, 0, sizeof(unsigned), STREAM));

@@ -63,6 +63,17 @@ elif [[ ${1:-} == --row-layout || ${1:-} == --row-default ]]; then
   bits=(8)
   ref=$(git rev-parse --verify --end-of-options "${TOUT_REF:-HEAD}^{commit}")
   git show "$ref:af3/src/tout90.cuh" | sed 's/tout90/toutbase/g' >"$d/tout_ref.cuh"
+  # Both arms use the working tree's tensor maps. An older dispatcher
+  # can launch a strided store against the new packed short-grid map.
+  if [[ $mode == --row-layout && ! -v AF3_DISABLE_PACK400 && ! -v AF3_DISABLE_PACKED_KV ]] &&
+      grep -Fq 'look && L > 576 && gin.k8' "$d/tout_ref.cuh"; then
+    for n in "$@"; do
+      if (( n > 384 && n <= 448 && n % 4 == 0 )); then
+        echo "Reference lacks packed short grids at $n. Use a compatible TOUT_REF or set AF3_DISABLE_PACK400=1." >&2
+        exit 2
+      fi
+    done
+  fi
   sed -n '/^template<bool Perm32 = false>/,/^}/p' af3/src/pair_tc5.cuh >"$d/bridge_weights.cuh"
 elif [[ ${1:-} == --row-fold ]]; then
   shift
@@ -146,7 +157,7 @@ CPP
   echo 'namespace tc5a { inline auto encoder(){return cuTensorMapEncodeTiled;}'
   sed -n '/^inline CUtensorMap map3(/,/^}/p' af3/src/flash_tc5.cuh
   echo '} namespace fl90 {'
-  sed -n '/^inline bool packedKV(/,/^}/p' af3/src/flash90.cuh
+  sed -n '/^inline bool shortPackedGrid(/,/^}/p; /^inline bool packedKV(/,/^}/p' af3/src/flash90.cuh
   sed -n '/^struct GateOut {/,/^inline LF_TLS GateOut/p' af3/src/flash90.cuh
   echo '}'
   if (( ${#flags[@]} == 0 )) || [[ $mode == --mixed-row || $mode == --row-half || ${flags[0]:-} == -DCHECK_ROW_FOLD || ${flags[0]:-} == -DCHECK_ROW_LAYOUT ]]; then

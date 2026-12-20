@@ -227,7 +227,11 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
     S[4 * kk + 3] = LINEAR ? foldedPV(S[4 * kk + 3], p1) : ex2h2(d3);
     asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
     wgFence();
-    const uint64_t vd = (2ull << 62) | (32ull << 32) | (start + (uint32_t)kk * (64u - (64u << 16)));
+    // Form a single base at the final fragment. The positive offsets
+    // change the leading byte offset and start address together.
+    constexpr uint32_t step = (64u << 16) - 64u;
+    const uint64_t base = (2ull << 62) | (32ull << 32) | (start - 3u * step);
+    const uint64_t vd = base + (3 - kk) * step;
     acc.mma(S + 4 * kk, vd);
   }
   wgCommit();
@@ -302,8 +306,8 @@ FL90_DEVI void issueQK16_4x4(int s, uint32_t kdRowLo, uint32_t qRowAddr, uint32_
   fenceR(S); wgFence();
   constexpr uint64_t KD_HI = ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62);
   const uint32_t kdLo = kdRowLo + (uint32_t)s * (STG >> 4);
-  const uint64_t kd0 = KD_HI | (uint64_t)kdLo, kd1 = KD_HI | (uint64_t)(kdLo + 2u);
-  const uint64_t qa0 = desc64(qRowAddr), qa1 = desc64(qRowAddr + 32u);
+  const uint64_t kd0 = KD_HI | (uint64_t)kdLo, kd1 = kd0 + 2ull;
+  const uint64_t qa0 = desc64(qRowAddr), qa1 = qa0 + 2ull;
   if constexpr (N == 16)      { mmaSTail_SS(S, qa0, kd0); mmaSTail_SS(S, qa1, kd1); }
   else if constexpr (N == 32) { mmaSHalf_SS(S, qa0, kd0); mmaSHalf_SS(S, qa1, kd1); }
   else if constexpr (N == 48) { mmaS48_SS(S, qa0, kd0);   mmaS48_SS(S, qa1, kd1); }
@@ -471,8 +475,10 @@ FL90_DEVI void softmaxPV8(uint32_t (&S)[16], PVAcc4x4& acc, __half2& threshold, 
   }
   fenceR(S);
   wgFence();
-  mmaOLH8(acc.l, acc.o, S, v8Desc<PACKED>(v8));
-  if constexpr (N >= 48) mmaOLH8(acc.l, acc.o, S + 4, v8Desc<PACKED>(v8 + 32u));
+  // WARP C182. Both fragments share the same 64-byte swizzle.
+  const uint64_t vd = v8Desc<PACKED>(v8);
+  mmaOLH8(acc.l, acc.o, S, vd);
+  if constexpr (N >= 48) mmaOLH8(acc.l, acc.o, S + 4, vd + 2ull);
   wgCommit();
 }
 

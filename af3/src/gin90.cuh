@@ -21,7 +21,9 @@ constexpr int C = 128, NQ = 512, KS = C / 16, WB_B = 16 * C * 2;
 inline float vScale(int n, int sms, bool k8, bool q8) {
 #ifdef LF_AF3_RING
   static const bool rb = !getenv("AF3_FL_RB") || atoi(getenv("AF3_FL_RB"));
-  if (sms == 114 && rb && fl90::approx && fl90::scaledQuad && n >= 577 && n <= 1400 && (!k8 || q8))
+  if (sms == 114 && rb && fl90::approx && fl90::scaledQuad &&
+      ((n >= 577 && n <= 1400 && (!k8 || q8)) ||
+       (k8 && q8 && fl90::shortPackedGrid(n) && fl90::packedKV(n) && !getenv("AF3_DISABLE_PV8T"))))
     return fl90::obScale32 ? 0.03125f : 0.0625f;
 #endif
   return 1.f;

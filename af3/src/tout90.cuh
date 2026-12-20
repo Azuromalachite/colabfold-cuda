@@ -1083,7 +1083,7 @@ inline bool runGatedGin(FuseGin& gin, const __nv_bfloat16* prod, const float* gc
   } else if (halfKV) {
     static LF_TLS bool ready = false;
     launch(toutGin90K<false, false, false, false, false, true>, ready);
-  } else if (look && L > 576 && gin.k8 && gin.q8 && !useEdge) {
+  } else if (look && (L > 576 || packedKV) && gin.k8 && gin.q8 && !useEdge) {
     auto full = [&](auto layout) {
       constexpr bool kv = decltype(layout)::value;
       static LF_TLS bool ready[2] = {};

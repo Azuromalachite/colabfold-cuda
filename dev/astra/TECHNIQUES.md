@@ -7699,3 +7699,42 @@ stock medians for independently aligned chains were 1.49 and
 1.98 Å. For residues with stock pLDDT ≥70 at 1,200 the median rose
 from 0.148 to 0.168 Å and the maximum rose from 0.402 to 1.046 Å.
 The corresponding stock spread had median 0.434 and maximum 1.404 Å.
+
+### Packed short grids and attention descriptors on 114 SMs
+
+On H100 PCIe, the 8-bit `--approx` path can use NEON's packed KV
+layout for multiples of four in (384, 448]. Keep the 577–1,400
+dispatch and its original fallbacks. For the shorter range require
+scaled V, E4M3 Q/K and a complete four-head grid. Disable the extension
+with `AF3_DISABLE_PACK400=1`. The two sides of the row-layout probe
+share tensor maps, so both dispatchers must support packed stores.
+
+Against 9a7bb576, four warm pairs at 400 saved 33.7 ms OB0 wall
+(1.043×) and 84.4 ms AF3 internal (1.066×). Disabling only the
+extension cost 11–59 ms of OB0 trunk time at 388, 404, 420, 424,
+444 and 448. At 384, 398 and 452 all 19 files matched with the
+extension on and off. These timings include the full recycle count,
+five samples and 200 diffusion steps.
+
+For the synthetic 400-token dimer, match stock seeds 0–2 and sample
+indices, then fit each 200-residue chain separately. The table gives
+median / 90th percentile Cα RMSD in Å across 30 chain comparisons.
+The stock spread pools 300 ordered comparisons across distinct seeds.
+
+| Model | Previous vs stock | Packed vs stock | Stock spread | Packed vs stock, stock pLDDT ≥70 |
+|---|---:|---:|---:|---:|
+| OB0 R3 | 0.263 / 1.343 | 0.310 / 1.731 | 1.368 / 2.038 | 0.134 / 0.272 |
+| AF3 R10 | 0.227 / 1.071 | 0.391 / 1.042 | 1.296 / 1.964 | 0.086 / 0.163 |
+
+WARP's C182 reuses WGMMA descriptors. A 32-byte step adds two
+16-byte units. For half V, start at the last fragment and add positive
+offsets so the address and distance to the ones tile change together.
+This saves integer instructions with identical Tensor Core work,
+memory traffic and launch count. The compute and bandwidth lower bounds
+therefore stay fixed. In two 24-pair sweeps across both layouts at
+1,000, 1,200 and 1,400 the isolated kernel gained 2.3% in 8-bit and
+0.7% in 16-bit. The single-fence variant ran slower. Over 600–1,400
+in approximate mode, paired full folds gained 0.28% OB0 wall and
+0.23% AF3 internal in 8-bit. Treat 16-bit as flat. A 600-token OB0
+wall outlier cost 46.6 ms in the initial two pairs, then eight new
+pairs saved 1.3 ms on average.

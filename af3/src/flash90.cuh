@@ -35,9 +35,13 @@ static_assert(Lay<2, 3, 64>::BYTES <= 232448, "flash90 shared memory, 64-wide he
 // then reads no gate tiles and leaves O ungated (`att`); and gout90 makes the gate itself - LN(pair) Wg from the pair tile it
 // already loads for the residual - and applies it to its gathered tile before the output product (`out`). A kernel that did not
 // run its Hopper form leaves its flag down: the caller checks the chain is whole.
+inline bool shortPackedGrid(int n) {
+  static const bool enabled = !getenv("AF3_DISABLE_PACK400");
+  return enabled && n >= 385 && n <= 448 && n % 4 == 0;
+}
 inline bool packedKV(int n) {
   static const bool enabled = !getenv("AF3_DISABLE_PACKED_KV");
-  return enabled && n >= 577 && n <= 1400 && n % 4 == 0;
+  return enabled && ((n >= 577 && n <= 1400 && n % 4 == 0) || shortPackedGrid(n));
 }
 
 struct GateOut {
@@ -1740,7 +1744,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
 #ifdef LF_AF3_RING
             // At six query groups keep Q/K/V promotion and avoid overfetching bias.
-            if (scaledQuad && rb && sms == 114 && heads == 4 && r == (size_t)n && n >= 577 && n <= 1400) {
+            if (scaledQuad && rb && sms == 114 && heads == 4 && r == (size_t)n &&
+                ((n >= 577 && n <= 1400) || (shortPackedGrid(n) && GATE_OUT.scaledV))) {
               const bool linear = GATE_OUT.scaledV;
               GATE_OUT.scaledV = false;
               p.pvBad = scaledQuad;
