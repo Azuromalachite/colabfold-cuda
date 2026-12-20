@@ -5512,3 +5512,105 @@ All 532 outputs matched 93ec0940.
 | 1400 | 33648.50 | 16588.50 | 19344.05 | 12912.10 | 17412.90 |
 | Geomean | 1.0000× | 1.9179× | 1.6555× | 2.2369× | 1.7659× |
 | Change vs 93ec0940 | | -0.05% | -0.04% | +0.67% | -0.30% |
+
+### Score up to five samples concurrently on AVX-512 hosts
+
+At 200 tokens, sample ranking can extend past the GPU confidence
+heads. Adapt NEON's `scoresfast.cuh` from 4bb035a7 to process
+16 surface points at once. The original scorer runs at most two
+scores at a time in this pipeline and assigns threads to atoms.
+Here each sample uses at most four threads, bounded by the reported
+thread count divided by the batch size. The five samples can run
+concurrently with the heads. Keep the existing two-slot confidence
+readback and join every score and file write before returning.
+
+Use this path on eligible AF3 and OpenBind-0 fast folds with
+pipelined confidence readback, two to five samples in the batch
+and at least two hardware threads per sample. It requires GCC
+on x86-64 with AVX-512F. Other configurations retain the existing
+scorer. Set `AF3_DISABLE_BATCH_SCORE=1` for the control.
+
+The surface calculation uses the same 401 points. For each group of
+16, keep one bit per exposed point and stop testing neighbors once
+all bits clear. Test point 401 separately. A table of repeated sums
+keeps the original addition order for the surface weight. NVCC 12.8
+warns about the host GCC optimization pragma. The production x86
+instructions have separate vector multiplies and adds.
+
+On the EPYC 9334 host, a CPU-only test scored five copies of the
+same saved ATP complex with 5,337 atoms. Eight alternating batches
+averaged 33.87 ms with the original scorer, 9.80 ms with the NEON
+four-lane version, 7.19 ms with eight lanes and 6.92 ms with 16.
+The last three used up to four threads per sample. These times
+include clashes and disorder on all chains. No GPU kernel changed.
+
+Compare all per-residue accessibilities and the final two scores
+on saved PDBs, with small perturbations and with overlapping atoms.
+All 40 ATP samples passed all three cases.
+
+```bash
+nvcc -arch=sm_90a -O1 -std=c++17 --use_fast_math dev/probes/scorebatch.cu \
+  -lcublas -lcublasLt -ldl -o /tmp/check-scorebatch
+/tmp/check-scorebatch "$dir"/lig_seed*_sample*.pdb
+```
+
+#### Paired OB0 requests
+
+Two workers ran the same executable with batch scoring disabled by the
+environment switch for A. After one warmup each they ran BAABABBA
+three times through 400 tokens and once elsewhere. All 19 outputs
+matched a9834542 every time. The final column subtracts the changes
+in trunk, diffusion and confidence from the internal time saved.
+It includes host work and other overhead. Only the 200-token cases
+showed a clear reduction in this residual. The 400 and 800 wall
+averages include slow control requests of 990.6 and 2,372.1 ms.
+
+| Tokens | Mode | Control ms | Batch ms | Wall saved ms | Residual saved ms |
+|---:|:---|---:|---:|---:|---:|
+| 200 | 8-bit approx | 416.42 | 409.47 | 6.95 | 5.13 |
+| 200 | 16-bit default | 476.99 | 473.50 | 3.49 | 2.81 |
+| 400 | 8-bit default | 939.55 | 931.93 | 7.62 | 0.20 |
+| 800 | 8-bit approx | 2320.08 | 2294.07 | 26.01 | 0.58 |
+| 1400 | 8-bit approx | 6179.03 | 6180.58 | -1.55 | 0.26 |
+
+#### OB0 wall time across seven lengths
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 1, three recycles, 200 diffusion steps, five samples and 1,024
+MSA rows. Mean of two timed calls after one warmup. Main is
+28175e1d. Relative to a9834542 the two default modes gained 0.16%
+and 0.12%. Approximate 8-bit and 16-bit measured 0.03% and 0.12%
+slower. The paired 200-token gain motivates keeping this change.
+All 532 outputs matched a9834542. The ATP control matched 123
+files across eight seeds with 40 samples and 0.0534 Å mean ligand
+bond RMSD. AF2, EF2 and AF3 gates passed.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 425.65 | 480.92 | 410.95 | 476.01 |
+| 400 | 1643.77 | 935.11 | 1088.72 | 868.00 | 1069.98 |
+| 600 | 3106.51 | 1706.06 | 1950.04 | 1471.15 | 1841.03 |
+| 800 | 5164.52 | 2752.66 | 3158.58 | 2325.34 | 2926.42 |
+| 1000 | 7938.60 | 4083.80 | 4691.53 | 3307.74 | 4329.54 |
+| 1200 | 11492.65 | 5866.27 | 6763.86 | 4616.16 | 6172.93 |
+| 1400 | 16152.59 | 8026.08 | 9358.21 | 6180.79 | 8486.06 |
+| Geomean | 1.0000× | 1.8487× | 1.6071× | 2.1750× | 1.7092× |
+
+#### AF3 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 outputs matched a9834542.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 558.60 | 627.40 | 540.10 | 623.90 |
+| 400 | 2683.30 | 1431.00 | 1670.90 | 1381.50 | 1652.90 |
+| 600 | 5493.60 | 2869.15 | 3355.45 | 2481.85 | 3130.60 |
+| 800 | 9790.20 | 4988.90 | 5814.95 | 4149.60 | 5407.85 |
+| 1000 | 15623.00 | 7840.70 | 9101.60 | 6343.50 | 8305.70 |
+| 1200 | 23465.00 | 11765.55 | 13688.25 | 9411.55 | 12368.75 |
+| 1400 | 33648.50 | 16578.85 | 19334.75 | 12905.55 | 17420.05 |
+| Geomean | 1.0000× | 1.9192× | 1.6554× | 2.2406× | 1.7667× |
+| Change vs a9834542 | | +0.07% | -0.01% | +0.16% | +0.05% |

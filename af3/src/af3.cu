@@ -22,6 +22,7 @@
 #include "diffusion.cuh"
 #include "sampler.cuh"
 #include "../../cpp/af3/src/scores.cuh"
+#include "scorebatch.cuh"
 #include "confidence.cuh"
 #include "structural.cuh"
 #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
@@ -1209,11 +1210,15 @@ static int foldMain(int argc, char** argv) {
       d->xk.assign(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3);
       return d;
     };
-    // Coordinate scoring depends only on the sample. Start the remaining
-    // scores once the first head is queued. Bound concurrent scores since
-    // each one also parallelizes its own surface calculation.
-    auto startScoring = [](SampleDone* dp, std::shared_future<StructureScores> prev = {}) {
-      dp->scoring = std::async(std::launch::async, [dp, prev] {
+    // The sample scores can run together when their internal thread
+    // counts are bounded. The metadata prepared above stays read-only.
+    const int scoreThreads = std::min(4, (int)std::thread::hardware_concurrency() / (int)cn);
+    const bool batchScore = fast && sharedHopper && pipeline && cn <= 5 && scoreThreads >= 2 &&
+                            scorebatch::available() && !protenixScores() && !getenv("AF3_DISABLE_BATCH_SCORE");
+    const FoldAtoms* scoreInput = batchScore ? &foldAtoms() : nullptr;
+    auto startScoring = [scoreInput, scoreThreads](SampleDone* dp, std::shared_future<StructureScores> prev = {}) {
+      dp->scoring = std::async(std::launch::async, [dp, prev, scoreInput, scoreThreads] {
+        if (scoreInput) return scorebatch::run(dp->xk, *scoreInput, scoreThreads);
         if (prev.valid()) prev.wait();
         return structureScores(dp->xk);
       });
