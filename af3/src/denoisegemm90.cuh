@@ -1686,7 +1686,7 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
       int u = 0;
       for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
         // nt-outer: Wave 1 reads only ~6 weight columns shared 21-way across SMs (halves cold DRAM B reads vs mt-outer!).
-        const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+        const bool rmo = p.N == 3072 && p.K == 768; const int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;   // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
         const int m0 = mt * BM, n0 = nt * BN;
         if (u == 0) {
           // PRE_W=1: preload 1 W stage before PDL_WAIT (4.1 vs 16.5 MiB burst)
@@ -1801,7 +1801,7 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
     const int nPairs = nch >> 1;
     for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
       const bool hasNext = (tile + (int)gridDim.x) < totalTiles;
-      const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+      const bool rmo = p.N == 3072 && p.K == 768; const int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;   // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
       const int m0 = mt * BM, n0 = nt * BN;
       if constexpr (HACC) {
         uint32_t acc[64];
@@ -1876,7 +1876,7 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
     // Specialized KFIX=768, ST=4 (12 chunks -> phase flips each tile): unroll 4 with wgmma_wait<2> keeping 2-3 groups in flight.
     int phase = 0;
     for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
-      const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+      const bool rmo = p.N == 3072 && p.K == 768; const int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;   // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
       const int m0 = mt * BM, n0 = nt * BN;
       float acc[128];
       mbar_wait(full + 0, phase);
@@ -1902,7 +1902,7 @@ f16Tile256WsPersistK(const __grid_constant__ F16N256P p) {
     static_assert(ST >= 3, "f16Tile256WsPersistK wgmma_wait<2> requires ST >= 3");
     int u = 0;
     for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
-      const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+      const bool rmo = p.N == 3072 && p.K == 768; const int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;   // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
       const int m0 = mt * BM, n0 = nt * BN;
       float acc[128];
       {
@@ -3176,7 +3176,7 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16N256P p) {
     if (el) {
       int u = 0;
       for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
-        const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+        const bool rmo = p.N == 3072 && p.K == 768; const int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;   // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
         const int m0 = mt * BM, n0 = nt * BN;
         if (u == 0) {
           if (nch > 0) {
@@ -3257,7 +3257,7 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16N256P p) {
     const int nPairs = nch >> 1;
     for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
       const bool hasNext = (tile + (int)gridDim.x) < totalTiles;
-      const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+      const bool rmo = p.N == 3072 && p.K == 768; const int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;   // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
       const int m0 = mt * BM, n0 = nt * BN;
       uint32_t accH[64];
       auto pairBodyH = [&](auto sdTag, const int pr) {
@@ -3344,7 +3344,7 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16N256P p) {
     const int nPairs = nch >> 1;
     for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
       const bool hasNext = (tile + (int)gridDim.x) < totalTiles;
-      const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+      const bool rmo = p.N == 3072 && p.K == 768; const int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;   // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
       const int m0 = mt * BM, n0 = nt * BN;
       float a0[64], a1[64];
       // The zero-init pair is peeled out of the loop: a run-time SD=0 / SD=1 choice between wgmma issues makes
@@ -3378,7 +3378,7 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16N256P p) {
   }
   int phase = 0;
   for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
-    const int nt = tile / p.mTiles, mt = tile - nt * p.mTiles;
+    const bool rmo = p.N == 3072 && p.K == 768; const int nt = rmo ? tile % (3072 / BN) : tile / p.mTiles, mt = rmo ? tile / (3072 / BN) : tile - nt * p.mTiles;   // (claude #475, after ASTRA: the 16-bit QKVG tiles row-major - one X row block's 3,072 columns together. Same tiles, same bytes; q435 GH200 warm diffusion -0.56% at 800, -0.71% at 1,200, -0.24% at 1,400; the kernel alone is level)
     const int m0 = mt * BM, n0 = nt * BN;
     float a0[64], a1[64];
     mbar_wait(full + 0, phase);
