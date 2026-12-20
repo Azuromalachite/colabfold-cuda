@@ -4,6 +4,7 @@
 # ATOM_SPLIT=112 runs the experimental QKV channel split at the selected width.
 # ATOM_GROUP=adjacent|direct|linear|grid compares 64-row schedules with five samples.
 # ATOM_GROUP=qkv2 compares one and two resident 64-row QKV blocks on PCIe.
+# ATOM_GROUP=qkvfold isolates the specialization for full and half tiles after the residual add.
 # ATOM_GROUP=qkv2t uses the transposed 80-row kernel as the control.
 # ATOM_GROUP=partial masks the last tile of each sample independently.
 # ATOM_GROUP=aligned|stripe|tail|offset|combined|transposed|bundle compares transposed 80/96-row schedules.
@@ -61,6 +62,13 @@ fi
 if [[ -n ${ATOM_GROUP:-} ]]; then
   [[ -z ${ATOM_SPLIT:-} && -z ${ATOM_TILE:-} ]] || exit 2
   case "$ATOM_GROUP" in
+  qkvfold)
+    sed -i -e 's/arm ? tileMode : 0/1/g' -e 's/if (foldedQkv /if (arm \&\& foldedQkv /' "$d/ln.cuh"
+    grep -q 'if (arm && foldedQkv ' "$d/ln.cuh"
+    unset AF3_DISABLE_FOLDED_QKV
+    export AF3_ATOM_2XQ=1 ATOM_ROTATE=1 ATOM_GROUP=qkv2
+    if (( !$# )); then set -- 18560 18720 24000 24160 32000 32160 40000 40160 48000 48160 56000 56160 57440 57600; fi
+    ;;
   qkv2|qkv2t)
     control=1
     if [[ $ATOM_GROUP == qkv2t ]]; then control=80; fi

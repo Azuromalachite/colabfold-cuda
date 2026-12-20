@@ -5963,3 +5963,132 @@ All 532 outputs matched d991a8d5.
 | 1400 | 33648.50 | 16583.55 | 19340.75 | 12872.40 | 17394.55 |
 | Geomean | 1.0000× | 1.9187× | 1.6557× | 2.2414× | 1.7692× |
 | Change vs d991a8d5 | | -0.07% | -0.02% | +0.11% | +0.10% |
+
+### Specialize atom QKV after the residual update
+
+NEON's X130 measurements highlighted occupancy in atom projections.
+Our FP16 QKV path already fits two blocks per SM. Keep the two
+warpgroups, the order of the FP32 accumulations and the five-sample
+layout. When the preceding layer has already added the residual,
+the projection can load both sets of conditioning values immediately.
+Use complete 64-row input tiles and let each warp store a 16 × 16
+half patch with one stmatrix.x4 instruction. The low three row bits
+still select the XOR permutation used by the output reads.
+
+The grouped path has five samples and 18,560–57,600 total atom rows
+on a 114-SM Hopper. Every warp covers eight consecutive rows in
+order with the sample index varying fastest. A full warp always touches
+two positions and touches a third only when its first sample index
+is 3 or 4. Retain the third-load predicate. Pre-normalized inputs
+and pending updates retain the old kernel. Set
+`AF3_DISABLE_FOLDED_QKV=1` to restore it everywhere.
+
+The atom count per sample is a multiple of 32. If the last block
+has only 32 rows, move its input back by 32 rows. Compute the full
+tile, then skip the first two warps of each warpgroup during staging
+and stores. No other warp reads those slots. The overlap is safe
+because this specialization only reads the activation, and every
+output row has exactly one writer. A separate template keeps the
+shift and write checks out of the full-tile path. Predicating loads
+per warp instead lost up to 9% at 48,160 rows.
+
+#### Kernel comparison
+
+Run `ATOM_GROUP=qkvfold bash dev/probes/atom_tiles.sh`. All 56
+comparisons matched byte for byte with six rotating input sets.
+Path 7 has no pending residual. Times below are µs for path 7 at
+the indicated row counts. Matrix stores alone
+were flat or slower in the earlier probe. Starting the K/V product
+before draining Q/G also lost the gain.
+
+The tensor floor is four 128 × 128 projections per padded atom at 743
+TFLOP/s. The ideal streaming floor assumes 512 input bytes,
+1,024 output bytes and 2,048 conditioning bytes shared across
+five samples per atom, at 1.949 TB/s. It excludes cache reuse
+between launches, synchronization, weight loads and normalization.
+
+| Atom rows | Before | After | Speedup | Tensor floor | Stream floor | Multiple of stream floor |
+|---:|---:|---:|---:|---:|---:|---:|
+| 18560 | 25.776 | 23.275 | 1.107× | 3.27 | 18.53 | 1.26× |
+| 18720 | 25.908 | 23.998 | 1.080× | 3.31 | 18.69 | 1.28× |
+| 24000 | 36.310 | 34.262 | 1.060× | 4.23 | 23.96 | 1.43× |
+| 24160 | 36.486 | 34.648 | 1.053× | 4.27 | 24.12 | 1.44× |
+| 32000 | 47.988 | 43.766 | 1.096× | 5.65 | 31.94 | 1.37× |
+| 32160 | 48.445 | 44.572 | 1.087× | 5.68 | 32.10 | 1.39× |
+| 40000 | 57.460 | 53.430 | 1.075× | 7.06 | 39.93 | 1.34× |
+| 40160 | 57.264 | 54.154 | 1.057× | 7.09 | 40.09 | 1.35× |
+| 48000 | 68.329 | 62.127 | 1.100× | 8.47 | 47.92 | 1.30× |
+| 48160 | 68.415 | 62.938 | 1.087× | 8.50 | 48.08 | 1.31× |
+| 56000 | 75.956 | 71.667 | 1.060× | 9.88 | 55.90 | 1.28× |
+| 56160 | 76.066 | 72.933 | 1.043× | 9.91 | 56.06 | 1.30× |
+| 57440 | 77.043 | 73.934 | 1.042× | 10.14 | 57.34 | 1.29× |
+| 57600 | 77.026 | 73.355 | 1.050× | 10.16 | 57.50 | 1.28× |
+
+#### Matched runs
+
+One binary, one warm request per arm, then BAAB ABBA. A disables
+the specialization. Each arm matched all 19 files from 12ebd25f
+on every request. Means in milliseconds. Positive savings indicate
+faster runs. The diffusion difference is more consistent than
+whole-fold wall time. Small changes in trunk or confidence time
+can exceed the savings here.
+
+| Model | Tokens | Mode | Old wall | New wall | Wall saved | Diffusion saved |
+|---|---:|---|---:|---:|---:|---:|
+| OB0 | 600 | 8-bit | 1709.62 | 1709.02 | 0.6 | 2.25 |
+| OB0 | 800 | Approx 8-bit | 2233.04 | 2227.26 | 5.78 | 5.65 |
+| OB0 | 1000 | 16-bit | 4705.07 | 4700.64 | 4.43 | 3.5 |
+| OB0 | 1200 | Approx 16-bit | 6172.4 | 6166.73 | 5.66 | 6.03 |
+| OB0 | 1400 | Approx 8-bit | 6064.3 | 6064.83 | -0.53 | 2.78 |
+| AF3 | 800 | Approx 8-bit | 4195.52 | 4190.47 | 5.06 | 2.0 |
+| AF3 | 1200 | 16-bit | 13779.42 | 13782.29 | -2.87 | 2.15 |
+
+For AF3 16-bit at 1,200 tokens, 48,160 atom rows give a final
+half tile. A separate trace confirmed 800 specialized launches per
+fold. The median fell from 71.585 to 68.096 µs. Their combined
+time averaged 57.25 versus 54.40 ms over two warm requests.
+The full-tile-only prototype left this case unchanged.
+
+#### OB0 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB wall times in ms against
+28175e1d. Seed 1, three recycles, 200 diffusion steps, five samples,
+1,024 MSA rows. Average calls two and three. The first two sizes
+stay below the grouped dispatch threshold.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 423.36 | 478.08 | 413.10 | 473.98 |
+| 400 | 1643.77 | 935.03 | 1102.47 | 852.96 | 1067.06 |
+| 600 | 3106.51 | 1705.09 | 1947.51 | 1432.90 | 1835.30 |
+| 800 | 5164.52 | 2751.84 | 3160.45 | 2239.50 | 2918.11 |
+| 1000 | 7938.60 | 4082.96 | 4694.99 | 3238.66 | 4304.75 |
+| 1200 | 11492.65 | 5860.91 | 6769.71 | 4533.95 | 6169.16 |
+| 1400 | 16152.59 | 8000.36 | 9362.38 | 6067.86 | 8472.42 |
+| Geomean | 1.0000× | 1.8515× | 1.6053× | 2.2170× | 1.7143× |
+
+All 532 OB0 outputs and 123 ATP control files matched 12ebd25f.
+AF2, EF2 and AF3 gates and 39 unit tests passed. Seven-size
+geomeans changed by +0.19%, −0.01%, −0.22% and −0.08% in
+column order. Over just 600–1,400 tokens, changes were +0.26%,
++0.19%, +0.07% and −0.04%. The default modes improved on those
+sizes while the approximate modes were close to flat.
+
+#### AF3 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 outputs matched 12ebd25f.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 552.80 | 625.00 | 543.40 | 621.70 |
+| 400 | 2683.30 | 1430.00 | 1666.60 | 1396.20 | 1651.50 |
+| 600 | 5493.60 | 2868.95 | 3327.90 | 2491.45 | 3127.80 |
+| 800 | 9790.20 | 4990.90 | 5810.70 | 4157.35 | 5399.55 |
+| 1000 | 15623.00 | 7836.35 | 9119.40 | 6345.00 | 8294.60 |
+| 1200 | 23465.00 | 11766.50 | 13703.60 | 9429.30 | 12369.95 |
+| 1400 | 33648.50 | 16555.40 | 19322.60 | 12872.90 | 17402.45 |
+| Geomean | 1.0000× | 1.9227× | 1.6584× | 2.2335× | 1.7690× |
+| Change vs 12ebd25f | | +0.21% | +0.17% | -0.35% | -0.01% |

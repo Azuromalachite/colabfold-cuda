@@ -12,9 +12,13 @@ struct Q2Lay {
 };
 static_assert(2 * (Q2Lay::SMEM + 1024) <= 233472, "atomQkv90Ln2K shared memory");
 
-template <bool PRE_NORMED>
+// With the previous residual already applied, each block reads
+// 64 valid rows. A final half tile overlaps only on the input side.
+template <bool PRE_NORMED, bool FOLDED = false, bool HALF_TAIL = false>
 __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ QkvLnParams p) {
 #if LF_TRI90
+  static_assert(!FOLDED || !PRE_NORMED);
+  static_assert(!HALF_TAIL || FOLDED);
   constexpr bool S5 = !PRE_NORMED;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sXq = smem;
@@ -34,7 +38,10 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
       tma3(st + 16384u, &p.tm_w, full + s, 64, 0, s);
     }
   }
-  const int a0 = (int)blockIdx.x * 64;
+  // groupAtomTiles requires a multiple of 32 rows per sample.
+  // Shift only the last block back by 32 on an incomplete tile.
+  const bool shifted = HALF_TAIL && blockIdx.x == gridDim.x - 1;
+  const int a0 = (int)blockIdx.x * 64 - (shifted ? 32 : 0);
   {
     const uint32_t slab = (uint32_t)(lane >> 4), col8 = (uint32_t)(lane & 15);
     const uint32_t gran = col8 >> 1, sub = (col8 & 1u) << 3;
@@ -68,7 +75,7 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
         const int dp = dpOf(r), sample = s0 + r - dp * 5;
         return sample * p.q1 + pos0 + dp;
       };
-      auto liveOf = [&](int r) { return pos0 + dpOf(r) < p.q1; };
+      auto liveOf = [&](int r) { return FOLDED || pos0 + dpOf(r) < p.q1; };
       auto selC = [&](const auto& arr, auto rTag) {
         constexpr int r = decltype(rTag)::value;
         if constexpr (r % 5 == 0) return arr[r / 5];
@@ -78,7 +85,7 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
 #pragma unroll
       for (int d = 0; d < NC; ++d) {
         const int pr = pos0 + d;
-        if ((d < 2 || s0 >= 3) && pr < p.q1) {
+        if ((d < 2 || s0 >= 3) && (FOLDED || pr < p.q1)) {
           qs[d] = __ldca(reinterpret_cast<const float4*>(p.qScale + (size_t)pr * 128) + lane);
           qh[d] = __ldca(reinterpret_cast<const float4*>(p.qShift + (size_t)pr * 128) + lane);
         } else {
@@ -90,7 +97,7 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
 #pragma unroll
         for (int d = 0; d < NC; ++d) {
           const int pr = pos0 + d;
-          if ((d < 2 || s0 >= 3) && pr < p.q1) {
+          if ((d < 2 || s0 >= 3) && (FOLDED || pr < p.q1)) {
             ks[d] = __ldca(reinterpret_cast<const float4*>(p.kScale + (size_t)pr * 128) + lane);
             kh[d] = __ldca(reinterpret_cast<const float4*>(p.kShift + (size_t)pr * 128) + lane);
           } else {
@@ -98,13 +105,13 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
           }
         }
       };
-      if (!p.prevY) loadK();
+      if (FOLDED || !p.prevY) loadK();
       float4 v[8];
 #pragma unroll
       for (int r = 0; r < 8; ++r) {
         v[r] = liveOf(r) ? reinterpret_cast<const float4*>(p.act + (size_t)rowOf(r) * 128)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
       }
-      if (p.prevY) {
+      if (!FOLDED && p.prevY) {
         uint2 py8[8]; float4 pg[NC]; float pm[NC];
 #pragma unroll
         for (int d = 0; d < NC; ++d) {
@@ -206,13 +213,32 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
   const int rA = wiw * 16 + g, rB = rA + 8;
   uint8_t* stg = smem + (wg ? 0 : Q2Lay::O_S);          // warpgroup 0: the spare tile; warpgroup 1: Xq, dead after the first pair
   auto stageAndStore = [&](half* dstBase) __attribute__((always_inline)) {
+    // The first two warps of each group cover the preceding
+    // block's rows. Suppress both staging and stores for those warps.
+    if (shifted && wiw < 2) return;
     const int colOff = wg * 128;
-    uint32_t* myOut32 = reinterpret_cast<uint32_t*>(stg);
     const uint4* myOutU4 = reinterpret_cast<const uint4*>(stg);
+    if constexpr (FOLDED) {
+      // Four 8x8 matrices cover a 16x16 patch. Lane groups 0/1
+      // name the first eight columns and groups 2/3 the next eight.
+      const int row = wiw * 16 + (lane & 15);
+      const int cell = (lane >> 4) ^ (row & 7);
 #pragma unroll
-    for (int c = 0; c < 16; ++c) {
-      myOut32[rA * 64 + ((c ^ (rA & 7)) << 2) + q] = pack2h(acc[4 * c + 0], acc[4 * c + 1]);
-      myOut32[rB * 64 + ((c ^ (rB & 7)) << 2) + q] = pack2h(acc[4 * c + 2], acc[4 * c + 3]);
+      for (int c = 0; c < 16; c += 2) {
+        uint32_t a[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) a[i] = pack2h(acc[4 * c + 2 * i], acc[4 * c + 2 * i + 1]);
+        const uint32_t addr = su(stg) + row * 256 + ((c ^ cell) << 4);
+        asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};" ::
+                     "r"(addr), "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]) : "memory");
+      }
+    } else {
+      uint32_t* myOut32 = reinterpret_cast<uint32_t*>(stg);
+#pragma unroll
+      for (int c = 0; c < 16; ++c) {
+        myOut32[rA * 64 + ((c ^ (rA & 7)) << 2) + q] = pack2h(acc[4 * c + 0], acc[4 * c + 1]);
+        myOut32[rB * 64 + ((c ^ (rB & 7)) << 2) + q] = pack2h(acc[4 * c + 2], acc[4 * c + 3]);
+      }
     }
     // Warp wiw stages and drains only its own 16 rows. The XOR
     // permutes columns inside each row, never across warp boundaries.
@@ -224,7 +250,7 @@ __global__ void __launch_bounds__(256, 2) atomQkv90Ln2K(const __grid_constant__ 
       const int idx = a0 + srow;
       if constexpr (S5) {
         const int pos = idx / 5, samp = idx - pos * 5;
-        if (pos < p.q1) {
+        if (FOLDED || pos < p.q1) {
           const int row = samp * p.q1 + pos;
           *reinterpret_cast<uint4*>(dstBase + (size_t)row * 256 + colOff + col16 * 8) = myOutU4[srow * 16 + (col16 ^ (srow & 7))];
         }

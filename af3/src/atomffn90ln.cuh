@@ -655,7 +655,8 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   static const bool twoQ = !getenv("AF3_ATOM_2XQ") || atoi(getenv("AF3_ATOM_2XQ"));
   if (twoQ && groupAtomTiles(A, q1, tOn)) {
     static const bool ready = [] {
-      for (auto k : {atomQkv90Ln2K<true>, atomQkv90Ln2K<false>}) {
+      for (auto k : {atomQkv90Ln2K<true>, atomQkv90Ln2K<false>,
+                     atomQkv90Ln2K<false, true>, atomQkv90Ln2K<false, true, true>}) {
         CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, Q2Lay::SMEM));
         CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
       }
@@ -663,6 +664,9 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
     }();
     (void)ready;
     auto kernel = preNormed ? atomQkv90Ln2K<true> : atomQkv90Ln2K<false>;
+    static const bool foldedQkv = !getenv("AF3_DISABLE_FOLDED_QKV");
+    if (foldedQkv && !preNormed && !prevY)
+      kernel = A % 64 ? atomQkv90Ln2K<false, true, true> : atomQkv90Ln2K<false, true>;
     kernel<<<(A + 63) / 64, Q2Lay::THREADS, Q2Lay::SMEM, STREAM>>>(p);
     return;
   }
