@@ -310,6 +310,19 @@ FL90_DEVI void loadQK16_4x4(int tq, int t, int s, uint32_t ph, int n, int tig,
   wgCommit();
 }
 
+template <int N, int STG>
+FL90_DEVI void issueQK8_4x4(int s, uint32_t kd0Lo, uint32_t q, uint32_t (&S)[16]) {
+  const uint64_t qa = desc32(q);
+  fenceR(S); wgFence();
+  constexpr uint64_t KD32_HI = ((uint64_t)(256 >> 4) << 32) | ((uint64_t)3 << 62);
+  const uint64_t kd = KD32_HI | (uint64_t)(kd0Lo + (uint32_t)s * (STG >> 4));
+  if constexpr (N == 16) mmaS8Tail_SS(S, qa, kd);
+  else if constexpr (N == 32) mmaS8Half_SS(S, qa, kd);
+  else if constexpr (N == 48) mmaS8_48_SS(S, qa, kd);
+  else mmaS8_SS(S, qa, kd);
+  wgCommit();
+}
+
 template <int N, bool IS_LAST, int STG>
 FL90_DEVI void loadQK8_4x4(int tq, int t, int s, uint32_t ph, int n, int tig,
                            uint64_t* full, uint32_t bBase0, uint32_t bBase1, uint32_t bBase2, uint32_t bBase3,
@@ -965,6 +978,112 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     const uint64_t qd0 = desc32(q0Addr + off), qd1 = desc32(q1Addr + off);
     const uint64_t qd2 = desc32(q2Addr + off), qd3 = desc32(q3Addr + off);
     barWait(qFull + slot, (uint32_t)((k / QSLOTS) & 1));
+    if constexpr (VT && PACKED) {
+      // Share bias across row pairs as in the 16-bit kernel. The FP8
+      // pipeline rotates three K/V stages and two independent Q slots.
+      const int wgU = __shfl_sync(~0u, wg, 0);
+      const int tqA = wgU < 2 ? 0 : 2, rA0 = (wgU & 1) * 2;
+      const uint32_t kdBase0 = (uint32_t)desc32(__shfl_sync(~0u, smBase + 4u * BIAS_B, 0));
+      const uint32_t vStart0 = __shfl_sync(~0u, smBase + 4u * BIAS_B + K_BLK, 0);
+      constexpr uint32_t KD_RSTEP = 128u, V_RSTEP = 512u;
+      if (isTrip) {
+        const uint32_t qA0Addr = __shfl_sync(~0u, smBase + O_Q + off + (uint32_t)tqA * Q_TILE + (uint32_t)rA0 * 2048u, 0);
+        const uint32_t qBAddr  = __shfl_sync(~0u, smBase + O_Q + off + Q_TILE + (uint32_t)wgU * 2048u, 0);
+        PVAcc4x4 a0{}, a1{}, a2{};
+        __half2 peaks0 = __float2half2_rn(-65504.f), peaks1 = peaks0, peaks2 = peaks0;
+        uint32_t biasA[16], carry[16];
+        int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
+        barWait(full + curS, curPh);
+        loadBiasMaskXor4x4<64, false, STG>(0, tqA, curS, n, tig, bBase0, biasA);
+#define STEP3_8_BS(T_IDX, FIRST, CW, CLAST, HASNXT, NW, NLAST) do { \
+          copyBias4x4<CW>(biasA, carry); \
+          issueQK8_4x4<CW, STG>(curS, kdBase0 + (uint32_t)rA0 * KD_RSTEP, qA0Addr, carry); \
+          issueQK8_4x4<CW, STG>(curS, kdBase0 + (uint32_t)(rA0 + 1) * KD_RSTEP, qA0Addr + 2048u, biasA); \
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
+          fenceR(carry); \
+          softmaxPV8<FIRST, CW, PACKED>(carry, a0, peaks0, bad8, vStart0 + (uint32_t)rA0 * V_RSTEP + curS * STG); \
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
+          fenceR(biasA); \
+          softmaxPV8<FIRST, CW, PACKED>(biasA, a1, peaks1, bad8, vStart0 + (uint32_t)(rA0 + 1) * V_RSTEP + curS * STG); \
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
+          fenceR(carry); a0.fence(); \
+          loadBiasMaskXor4x4<CW, CLAST, STG>(T_IDX, 1, curS, n, tig, bBase0, carry); \
+          issueQK8_4x4<CW, STG>(curS, kdBase0 + (uint32_t)wgU * KD_RSTEP, qBAddr, carry); \
+          wgWait0(); fenceR(biasA); a1.fence(); fenceR(carry); \
+          if constexpr (!(HASNXT)) { if (lane == 0) barArrive(qEmpty + slot); } \
+          softmaxPV8<FIRST, CW, PACKED>(carry, a2, peaks2, bad8, vStart0 + (uint32_t)wgU * V_RSTEP + curS * STG); \
+          if constexpr (HASNXT) { \
+            int nxtS = (curS + 1) % NST; uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0); \
+            barWait(full + nxtS, nxtPh); \
+            loadBiasMaskXor4x4<NW, NLAST, STG>((T_IDX) + 1, tqA, nxtS, n, tig, bBase0, biasA); \
+            wgWait0(); fenceR(carry); a2.fence(); \
+            if (lane == 0) barArrive(empty + curS); \
+            curS = nxtS; curPh = nxtPh; \
+          } else { \
+            wgWait0(); fenceR(carry); a2.fence(); \
+            if (lane == 0) barArrive(empty + curS); \
+          } \
+        } while (0)
+        STEP3_8_BS(0, true, 64, false, true, 64, false); ++u;
+#pragma unroll 1
+        for (int t = 1; t < tiles - 2; ++t, ++u) {
+          STEP3_8_BS(t, false, 64, false, true, 64, false);
+        }
+        STEP3_8_BS(tiles - 2, false, 64, false, true, LAST, true); ++u;
+        STEP3_8_BS(tiles - 1, false, LAST, true, false, LAST, true); ++u;
+#undef STEP3_8_BS
+        writeOut4x4(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0);
+        writeOut4x4(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1);
+        writeOut4x4(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2);
+      } else {
+        // Issue rows in pairs, reloading the same bias for the
+        // second pair to keep both products in flight without spills.
+        const uint32_t qWgAddr = __shfl_sync(~0u, smBase + O_Q + off + (uint32_t)wgU * Q_TILE, 0);
+        PVAcc4x4 a0{}, a1{}, a2{}, a3{};
+        __half2 peaks0 = __float2half2_rn(-65504.f), peaks1 = peaks0, peaks2 = peaks0, peaks3 = peaks0;
+        uint32_t bias[16], carry[16];
+        int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
+        barWait(full + curS, curPh);
+        loadBiasMaskXor4x4<64, false, STG>(0, wgU, curS, n, tig, bBase0, bias);
+#define STEP4_8_QWG(T_IDX, FIRST, CW, CLAST, HASNXT, NW, NLAST) do { \
+          copyBias4x4<CW>(bias, carry); \
+          issueQK8_4x4<CW, STG>(curS, kdBase0, qWgAddr, carry); \
+          issueQK8_4x4<CW, STG>(curS, kdBase0 + 1u * KD_RSTEP, qWgAddr + 2048u, bias); \
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); fenceR(carry); \
+          softmaxPV8<FIRST, CW, PACKED>(carry, a0, peaks0, bad8, vStart0 + curS * STG); \
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); fenceR(bias); \
+          softmaxPV8<FIRST, CW, PACKED>(bias, a1, peaks1, bad8, vStart0 + 1u * V_RSTEP + curS * STG); \
+          wgWait0(); fenceR(carry); fenceR(bias); a0.fence(); a1.fence(); \
+          loadBiasMaskXor4x4<CW, CLAST, STG>(T_IDX, wgU, curS, n, tig, bBase0, bias); \
+          copyBias4x4<CW>(bias, carry); \
+          issueQK8_4x4<CW, STG>(curS, kdBase0 + 2u * KD_RSTEP, qWgAddr + 4096u, carry); \
+          issueQK8_4x4<CW, STG>(curS, kdBase0 + 3u * KD_RSTEP, qWgAddr + 6144u, bias); \
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); fenceR(carry); \
+          softmaxPV8<FIRST, CW, PACKED>(carry, a2, peaks2, bad8, vStart0 + 2u * V_RSTEP + curS * STG); \
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); fenceR(bias); \
+          if constexpr (!(HASNXT)) { if (lane == 0) barArrive(qEmpty + slot); } \
+          softmaxPV8<FIRST, CW, PACKED>(bias, a3, peaks3, bad8, vStart0 + 3u * V_RSTEP + curS * STG); \
+          wgWait0(); fenceR(carry); fenceR(bias); a2.fence(); a3.fence(); \
+          if (lane == 0) barArrive(empty + curS); \
+          if constexpr (HASNXT) { curS = (curS + 1) % NST; curPh ^= (curS == 0); barWait(full + curS, curPh); \
+            loadBiasMaskXor4x4<NW, NLAST, STG>((T_IDX) + 1, wgU, curS, n, tig, bBase0, bias); } \
+        } while (0)
+        STEP4_8_QWG(0, true, 64, false, true, 64, false); ++u;
+#pragma unroll 1
+        for (int t = 1; t < tiles - 2; ++t, ++u) {
+          STEP4_8_QWG(t, false, 64, false, true, 64, false);
+        }
+        STEP4_8_QWG(tiles - 2, false, 64, false, true, LAST, true); ++u;
+        STEP4_8_QWG(tiles - 1, false, LAST, true, false, LAST, true); ++u;
+#undef STEP4_8_QWG
+        const int qOff = q0 + wgU * BQ;
+        writeOut4x4(p, row0, 0, h, qOff, warp, g, tig, a0);
+        writeOut4x4(p, row0, 1, h, qOff, warp, g, tig, a1);
+        writeOut4x4(p, row0, 2, h, qOff, warp, g, tig, a2);
+        writeOut4x4(p, row0, 3, h, qOff, warp, g, tig, a3);
+      }
+      continue;
+    }
     if (isTrip) {
       PVAcc4x4 a0{}, a1{}, a2{};
       __half2 peaks0 = __float2half2_rn(-65504.f);

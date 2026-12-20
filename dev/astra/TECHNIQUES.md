@@ -5413,3 +5413,102 @@ All 532 outputs matched 2c996478.
 | 1400 | 33648.50 | 16580.20 | 19357.00 | 13019.80 | 17379.95 |
 | Geomean | 1.0000× | 1.9189× | 1.6561× | 2.2221× | 1.7713× |
 | Change vs 2c996478 | | -0.08% | -0.00% | +0.02% | +0.63% |
+
+### Share the packed FP8 attention bias across row pairs
+
+Apply the 16-bit query assignment above to `streamRows8_4x4K`
+when both packed K/V and transposed V are active. This path
+runs in 8-bit `--approx` on the 114-SM H100 at multiples of
+four from 580 through 1,400 tokens. The producer rotates three
+K/V stages independently of the two Q slots. Each consumer uses
+its slot offset for every Q descriptor, advances the K descriptor
+by 128 units per row and advances V by 512 bytes per row within
+each group of eight channels. A group signals Q reuse only after
+its last QK product completes.
+
+The synthetic OB0 probe alternated two kernels in batches of four
+calls, discarded four warmup batches and took the median of the
+remaining 32 per arm. Three-query items alone gave 1.005×, four-query
+items alone gave 1.037× and combining them gave 1.059× against
+the prior schedule in separate runs. The 1,000-token case uses
+the split grid. All five cases use the entire row range in one
+launch. The 1,400-token case disables bias L2 promotion.
+
+Ideal time counts QK and PV for four heads, 32 channels and
+eight extra denominator columns at 1,391 TFLOP/s. It excludes
+padding, softmax, data movement and synchronization.
+
+| Tokens | Prior µs | Paired µs | Speedup | Ideal µs | Paired / ideal |
+|---:|---:|---:|---:|---:|---:|
+| 600 | 296.35 | 282.70 | 1.048× | 89.44 | 3.16× |
+| 800 | 626.44 | 599.48 | 1.045× | 212.01 | 2.83× |
+| 1000 | 1161.88 | 1088.46 | 1.067× | 414.09 | 2.63× |
+| 1200 | 1987.10 | 1856.19 | 1.071× | 715.55 | 2.59× |
+| 1400 | 3146.97 | 2958.14 | 1.064× | 1136.26 | 2.60× |
+
+Both denominator scales (1/32 and 1/16) matched the prior kernel
+bit for bit at all 206 eligible packed lengths, including the split
+grid, for 412 synthetic comparisons. All eight isolated variants
+had zero spill loads and stores. All 56 production variants of
+`streamRows8_4x4K` still use 96 registers and zero stack or local
+memory.
+
+#### Alternating OB0 requests
+
+Two resident workers ran one warmup each and then BAABABBA
+with the same seed. A is 93ec0940. All 19 files matched on
+every call. The five wall-time ratios give a geometric mean of
+1.0046×. At 1,000 tokens the mean internal time fell by 17.25 ms
+while wall time fell by only 4.45 ms. The latter includes a
+3,343.2 ms call alongside three calls near 3,301 ms.
+
+| Tokens | Prior ms | Paired ms | Trunk ms saved |
+|---:|---:|---:|---:|
+| 600 | 1459.69 | 1455.12 | 3.68 |
+| 800 | 2281.30 | 2275.04 | 6.98 |
+| 1000 | 3315.98 | 3311.53 | 15.78 |
+| 1200 | 4651.48 | 4613.34 | 32.15 |
+| 1400 | 6232.66 | 6185.54 | 48.12 |
+
+#### OB0 wall time across seven lengths
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 1, three recycles, 200 diffusion steps, five samples and 1,024
+MSA rows. Mean of two timed calls after one warmup. Main is
+28175e1d. Relative to 93ec0940, 8-bit `--approx` gained 0.53%.
+The five affected lengths gained 0.41% in this sweep. The first
+two sizes use a different kernel, so their gains also reflect
+run-to-run variation. The unchanged 16-bit `--approx` mode measured
+0.36% slower. All 532 outputs matched 93ec0940. The ATP control
+matched 123 files across eight seeds with 40 samples and 0.0534 Å
+mean ligand bond RMSD. AF2, EF2 and AF3 gates passed.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 428.42 | 480.93 | 414.32 | 477.97 |
+| 400 | 1643.77 | 937.02 | 1086.83 | 867.65 | 1066.40 |
+| 600 | 3106.51 | 1705.89 | 1951.09 | 1473.65 | 1839.21 |
+| 800 | 5164.52 | 2757.12 | 3166.47 | 2296.47 | 2923.41 |
+| 1000 | 7938.60 | 4089.49 | 4701.66 | 3309.33 | 4306.54 |
+| 1200 | 11492.65 | 5869.17 | 6780.73 | 4615.36 | 6166.50 |
+| 1400 | 16152.59 | 8019.17 | 9379.28 | 6183.98 | 8481.77 |
+| Geomean | 1.0000× | 1.8457× | 1.6053× | 2.1757× | 1.7112× |
+
+#### AF3 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 outputs matched 93ec0940.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 559.90 | 628.90 | 543.10 | 627.20 |
+| 400 | 2683.30 | 1430.50 | 1669.20 | 1385.60 | 1652.10 |
+| 600 | 5493.60 | 2871.15 | 3333.00 | 2484.80 | 3130.70 |
+| 800 | 9790.20 | 4993.55 | 5818.70 | 4157.70 | 5407.35 |
+| 1000 | 15623.00 | 7838.15 | 9124.30 | 6342.70 | 8301.05 |
+| 1200 | 23465.00 | 11778.40 | 13705.40 | 9406.60 | 12361.80 |
+| 1400 | 33648.50 | 16588.50 | 19344.05 | 12912.10 | 17412.90 |
+| Geomean | 1.0000× | 1.9179× | 1.6555× | 2.2369× | 1.7659× |
+| Change vs 93ec0940 | | -0.05% | -0.04% | +0.67% | -0.30% |
