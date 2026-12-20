@@ -1901,6 +1901,7 @@ struct QkvHybridP {
   int M, nQkBlocks;
 };
 
+template <bool I8 = false>
 __global__ void packColW8K(const half* __restrict__ wKM, uint8_t* __restrict__ w8, float* __restrict__ wSc, int N, int K) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   const int n = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -1915,13 +1916,15 @@ __global__ void packColW8K(const half* __restrict__ wKM, uint8_t* __restrict__ w
   }
 #pragma unroll
   for (int o = 16; o; o >>= 1) { wmax = fmaxf(wmax, __shfl_xor_sync(~0u, wmax, o)); }
-  const float sc = (wmax > 1e-6f) ? (416.f / wmax) : 1.f;
+  const float sc = (wmax > 1e-6f) ? ((I8 ? 127.f : 416.f) / wmax) : 1.f;
   if (lane == 0) wSc[n] = 1.f / sc;
   uint16_t* op = reinterpret_cast<uint16_t*>(w8 + (size_t)n * K);
   for (int i = lane; i < pairs; i += 32) {
     const float2 v = __half22float2(*reinterpret_cast<const __half2*>(wp + i));
     uint16_t e;
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(e) : "f"(v.y * sc), "f"(v.x * sc));
+    if constexpr (I8)
+      e = uint8_t(__float2int_rn(v.x * sc)) | (uint16_t(uint8_t(__float2int_rn(v.y * sc))) << 8);
+    else asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(e) : "f"(v.y * sc), "f"(v.x * sc));
     op[i] = e;
   }
 #endif

@@ -7011,3 +7011,137 @@ The new schedule is limited to 8-bit approximate grids from 576 through 1400 tok
 | 1400 | 33648.50 | 16341.20 | 19310.50 | 12620.95 | 17388.70 |
 | Geomean | 1.0000× | 1.9412× | 1.6576× | 2.2746× | 1.7713× |
 | Change vs bff17605 | | -0.04% | -0.14% | +0.26% | -0.09% |
+
+### Signed INT8 projection in OpenBind-0 diffusion
+
+WARP's signed Q/K results suggested testing all four panels of
+the scaled QKVG projection with signed operands. Keep one scale
+per activation row and one per weight output channel. Map the
+largest absolute value to 127, rounding to nearest even. In the
+normalization kernel, adding 1.5 × 2²³ after a separately rounded
+multiply puts the integer in the low byte. Combine four bytes
+with three permutations. The largest possible dot product is
+768 × 127² = 12,387,072, exactly representable in FP32. Convert
+the S32 accumulator once, then apply both inverse scales.
+
+This changes numerical results. Only the OpenBind-0 five-sample
+compact residual path in 8-bit `--approx` on 114-SM Hopper uses
+it. The first transformer block, short monomers and all AF3
+requests keep their existing projections. Cache signed and E4M3
+weights separately so one server can switch input sizes. Q, K
+and gate outputs stay FP16. V uses the same FP16 or transposed
+E4M3 layout as before. Set `AF3_DISABLE_INT8_QKV=1` for the
+previous scaled E4M3 path. `AF3_DISABLE_SCALED_QKV=1` selects
+the mixed control with FP16 Q/K products on the tested long inputs.
+
+#### Kernel checks and timing
+
+Compile `dev/probes/signed_qkvg.cu` with the command in its header.
+All 20 lengths from 384 to 1,400 passed both V layouts, including
+the padding and guard regions. The probe checks the packed signed
+weights, inverse channel scales and output bytes against a cuBLAS
+S32 reference. The full signed projection used 128 registers and
+the input normalization used 32, both without local memory.
+
+At 1,400 tokens, 49 × 144 padded rows by 3,072 outputs with
+768 input channels give a nominal tensor floor of 23.94 µs at
+1,391 TOP/s, assuming the measured FP8 rate for INT8. The cold
+HBM estimate is 22.94 µs at 1,949 GB/s reads and 1,986 GB/s writes.
+A standalone signed projection with transposed V took 45.72 µs
+(1.91× the tensor estimate) versus 46.84 µs for E4M3. Across
+400–1,400 by 200, the isolated gain was only 0.17%.
+
+On an initial build with direct integer conversions, measure from
+the previous down projection's completion through normalization,
+QKVG, attention and the output projection. Averaging the medians
+of two traces per arm in ABBA order, each with 9,200 windows,
+gave 94.72 → 94.18 µs at 800 and 196.85 → 195.81 µs at 1,400.
+The final packed conversion matched the direct conversion on
+synthetic inputs. Two resident workers using the two conversions
+matched all 19 files per request when alternating 200, 400 and
+800 in different orders.
+
+#### Confidence
+
+Each entry is the paired mean change from scaled E4M3 to INT8
+± standard error over seeds 1–8 after averaging five samples per
+seed. pLDDT averages chain means. The last column divides the
+pTM change by the change from E4M3 to the mixed FP16 Q/K control.
+The signed projection moves pTM toward that control on all four
+inputs, while pLDDT drops on three. These are confidence metrics
+and do not establish structural accuracy.
+
+| Input | Tokens | Δ pLDDT | Δ pTM | Δ ipTM | pTM gap recovered |
+|---|---:|---:|---:|---:|---:|
+| Single chain | 800 | +0.108 ± 0.009 | +0.00295 ± 0.00033 | — | 57% |
+| Single chain | 1400 | -0.179 ± 0.037 | +0.00173 ± 0.00051 | — | 52% |
+| Repeated chain | 800 | -0.180 ± 0.097 | +0.00463 ± 0.00222 | +0.00682 ± 0.00324 | 54% |
+| Repeated chain | 1400 | -0.186 ± 0.092 | +0.00299 ± 0.00065 | +0.00361 ± 0.00080 | 73% |
+
+#### Paired timing
+
+Two resident workers served the same requests, one with the
+previous FP8 projection and one with INT8. After warming each
+worker once, the order was BAAB ABBA. Positive savings favor INT8.
+
+| Tokens | FP8 wall (ms) | INT8 wall (ms) | Diffusion saved (ms) | Wall saved (ms) |
+|---:|---:|---:|---:|---:|
+| 200 | 398.43 | 397.87 | 0.70 | 0.56 |
+| 400 | 849.56 | 844.02 | 4.40 | 5.54 |
+| 600 | 1428.39 | 1408.63 | 2.82 | 19.75 |
+| 800 | 2206.74 | 2196.45 | 8.55 | 10.29 |
+| 1000 | 3182.85 | 3169.18 | 12.05 | 13.67 |
+| 1200 | 4451.73 | 4432.23 | 16.35 | 19.51 |
+| 1400 | 5960.00 | 5940.07 | 18.85 | 19.93 |
+
+Across the six affected lengths, the paired wall geometric mean
+improved 0.62%. A slow baseline request at 600 tokens inflated
+the gain. Using medians gives 0.49%. The 200-token control keeps
+the previous path in both arms. The independent seven-length
+8-bit `--approx` sweep versus 488794f3 improved OB0 wall time by
+0.29% and diffusion by 0.73%. At 1,400 tokens, diffusion saved
+13.60 ms but wall time increased by 2.43 ms. AF3 measured 0.23%
+slower in this mode despite bypassing the signed path.
+
+All 950 output files from the 50 unaffected cases matched
+488794f3. The six changed cases repeated within each arm.
+All 32 signed seed means matched the direct integer conversion
+for each confidence metric reported above. The eight-seed ATP
+check matched all 123 files. AF2, AF3 and EF2 gates passed along
+with 39 unit tests.
+
+#### OpenBind-0 against 28175e1d
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 1, three recycles, 200 diffusion steps, five samples, 1,024
+MSA rows. Mean of two warm client wall times.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 421.38 | 478.22 | 392.37 | 472.39 |
+| 400 | 1643.77 | 936.58 | 1084.74 | 839.43 | 1065.38 |
+| 600 | 3106.51 | 1695.10 | 1947.04 | 1408.86 | 1835.14 |
+| 800 | 5164.52 | 2727.53 | 3159.11 | 2199.03 | 2919.22 |
+| 1000 | 7938.60 | 4046.57 | 4685.26 | 3172.13 | 4303.00 |
+| 1200 | 11492.65 | 5806.24 | 6788.21 | 4429.99 | 6165.21 |
+| 1400 | 16152.59 | 7935.09 | 9349.54 | 5958.93 | 8467.37 |
+| Geomean | 1.0000× | 1.8632× | 1.6093× | 2.2698× | 1.7159× |
+
+#### AF3 against 28175e1d
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+AF3 keeps its previous projection.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 552.70 | 624.00 | 536.60 | 621.90 |
+| 400 | 2683.30 | 1428.20 | 1666.10 | 1384.60 | 1648.10 |
+| 600 | 5493.60 | 2837.20 | 3327.60 | 2450.70 | 3128.35 |
+| 800 | 9790.20 | 4924.80 | 5838.30 | 4094.05 | 5401.25 |
+| 1000 | 15623.00 | 7747.80 | 9115.30 | 6221.15 | 8289.85 |
+| 1200 | 23465.00 | 11610.30 | 13705.05 | 9229.05 | 12363.90 |
+| 1400 | 33648.50 | 16353.00 | 19341.55 | 12646.20 | 17408.25 |
+| Geomean | 1.0000× | 1.9401× | 1.6576× | 2.2695× | 1.7695× |
+| Change vs 488794f3 | | -0.06% | +0.00% | -0.23% | -0.10% |

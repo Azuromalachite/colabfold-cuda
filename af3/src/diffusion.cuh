@@ -1124,10 +1124,11 @@ using TokenResidual = CompactTokenState<false>;
 // The compact state contains two bytes per channel. A lane can now read
 // and write eight adjacent channels in one aligned transaction. The first
 // residual still reads FP32, so keep its two separate four-channel spans.
-template <bool E8, bool Five = false, bool Retain = false, bool Mixed = false, bool Scaled = false>
+template <bool E8, bool Five = false, bool Retain = false, bool Mixed = false, bool Scaled = false, bool I8 = false>
 __global__ void __launch_bounds__(Five ? 160 : 96)
 compactNorm8K(const unsigned* rowOffset, __nv_bfloat16* state, const half* y, const half* gate, int ldg,
               const half* scale, int lds, half* out, int period, std::conditional_t<Scaled, VGOutput, std::conditional_t<Mixed, FixedVGOutput, float>> e8) {
+  static_assert(!I8 || Scaled);
   static_assert(!Mixed || !E8);
   static_assert(!Scaled || (!Five && !Mixed && !E8));
   float factor = 16.f;
@@ -1222,7 +1223,7 @@ compactNorm8K(const unsigned* rowOffset, __nv_bfloat16* state, const half* y, co
       if constexpr (!E8 && !Scaled) reinterpret_cast<half2*>(&dst)[j / 2] = __floats2half2_rn(w[0], w[1]);
     }
     if constexpr (Scaled) {
-      // Only the FP8 projection consumes this row. Skip the half copy.
+      // Only the byte projection consumes this row. Skip the half copy.
       float mx = 0.f;
 #pragma unroll
       for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(val[j]));
@@ -1232,11 +1233,26 @@ compactNorm8K(const unsigned* rowOffset, __nv_bfloat16* state, const half* y, co
       if (!(threadIdx.x & 31)) maxima[threadIdx.x / 32] = mx;
       __syncthreads();
       mx = fmaxf(maxima[0], fmaxf(maxima[1], maxima[2]));
-      const float k = mx > 1.e-6f ? 416.f / mx : 1.f;
+      const float k = mx > 1.e-6f ? (I8 ? 127.f : 416.f) / mx : 1.f;
       if (!threadIdx.x) e8.invScale[sample * period + token] = 1.f / k;
+      if constexpr (I8) {
+        // Row scaling bounds the values to [-127, 127]. Adding 1.5 * 2^23
+        // rounds to the nearest integer and puts its signed byte in bits
+        // 0..7. Round the product separately to preserve ties.
 #pragma unroll
-      for (int j = 0; j < 8; j += 2)
-        reinterpret_cast<unsigned short*>(&bytes)[j / 2] = __nv_fp8x2_e4m3(make_float2(val[j] * k, val[j+1] * k)).__x;
+        for (int j = 0; j < 8; j += 4) {
+          uint32_t z[4];
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            z[i] = __float_as_uint(__fadd_rn(12582912.f, __fmul_rn(val[j+i], k)));
+          reinterpret_cast<uint32_t*>(&bytes)[j/4] =
+              __byte_perm(__byte_perm(z[0], z[1], 0x40), __byte_perm(z[2], z[3], 0x40), 0x5410);
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < 8; j += 2)
+          reinterpret_cast<unsigned short*>(&bytes)[j / 2] = __nv_fp8x2_e4m3(make_float2(val[j] * k, val[j+1] * k)).__x;
+      }
     }
     if constexpr (Mixed || Scaled) *reinterpret_cast<uint2*>(e8.bytes + base) = bytes;
     if constexpr (E8) *reinterpret_cast<uint2*>((uint8_t*)out + base) = bytes;
@@ -2205,6 +2221,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       (transposeQkv || mix28) && rows144 >= 14 && !getenv("AF3_DISABLE_MIX144"));
   const bool mixWide = mixQkv && ldr % 8 == 0 && ldn % 8 == 0 && !getenv("AF3_DISABLE_MIX_WIDE");
   const bool scaledQkv = shortScaled || (mixWide && !getenv("AF3_DISABLE_SCALED_QKV"));
+  // Only the compact OpenBind-0 --approx path has a signed activation
+  // writer. The shorter monomer path still produces E4M3.
+  const bool intQkv = scaledQkv && !shortScaled && !getenv("AF3_DISABLE_INT8_QKV");
   float* mixScale = scaledQkv ? scratch<float>("dt.mixScale", prows) : nullptr;
   if (scaledQkv) zeroOnce(mixScale, prows * sizeof(float));
   uint8_t* mixInput = mixQkv ? scratch<uint8_t>("dt.mixInput", prows * C) : nullptr;
@@ -2296,7 +2315,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       } else if (mixQkv && b > 0) {
         if constexpr (std::is_same_v<T, half>) {
           if (scaledQkv) {
-            diffpdl::launch(diffpdl::Norm, compactNorm8K<false, false, true, false, true>, dim3(5, n), 96, 0,
+            auto norm = intQkv ? compactNorm8K<false, false, true, false, true, true> : compactNorm8K<false, false, true, false, true>;
+            diffpdl::launch(diffpdl::Norm, norm, dim3(5, n), 96, 0,
                             dtRows, residual, proj, zPrev, ldr, g, ldn, x, n, VGOutput{mixInput, mixScale});
           } else if (mixWide) {
             diffpdl::launch(diffpdl::Norm, compactNorm8K<false, false, true, true>, dim3(5, n), 96, 0,
@@ -2375,17 +2395,22 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               }
             }
             if (scaledQkv) {
-              static LF_TLS std::map<const half*, std::pair<uint8_t*, float*>> scaled;
+              // Resident workers can alternate long and short inputs.
+              // Keep the two weight encodings distinct across folds.
+              static LF_TLS std::map<std::pair<const half*, bool>, std::pair<uint8_t*, float*>> scaled;
               static const bool registered = (FORGET_HOOKS.push_back([] { scaled.clear(); }), true);
               (void)registered;
-              auto& w8 = scaled[km];
+              auto& w8 = scaled[{km, intQkv}];
               if (!w8.first) {
                 w8.first = tri90_wpool8(3072 * 768);
                 w8.second = wpool<float>(3072);
-                dgemm90::packColW8K<<<768, 128, 0, STREAM>>>(km, w8.first, w8.second, 3072, 768);
-                ef2sat::e8Sat("QKVG weights", w8.first, 3072 * 768);
+                if (intQkv) dgemm90::packColW8K<true><<<768, 128, 0, STREAM>>>(km, w8.first, w8.second, 3072, 768);
+                else dgemm90::packColW8K<<<768, 128, 0, STREAM>>>(km, w8.first, w8.second, 3072, 768);
+                if (!intQkv) ef2sat::e8Sat("QKVG weights", w8.first, 3072 * 768);
               }
-              if (vt) dgemm90::launchScaledQkv144<true>(mixInput, w8.first, mixScale, w8.second, qkvg, (int)grows, vt, n);
+              if (intQkv && vt) dgemm90::launchScaledQkv144<true, true>(mixInput, w8.first, mixScale, w8.second, qkvg, (int)grows, vt, n);
+              else if (intQkv) dgemm90::launchScaledQkv144<false, true>(mixInput, w8.first, mixScale, w8.second, qkvg, (int)grows);
+              else if (vt) dgemm90::launchScaledQkv144<true>(mixInput, w8.first, mixScale, w8.second, qkvg, (int)grows, vt, n);
               else dgemm90::launchScaledQkv144(mixInput, w8.first, mixScale, w8.second, qkvg, (int)grows);
             } else {
               const half* vg = km + 1536 * 768;

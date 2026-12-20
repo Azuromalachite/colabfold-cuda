@@ -30,6 +30,33 @@ template <int SD> __device__ __forceinline__ void stepVG144(float (&acc)[72], ui
     wgmma_fp8_n144<1>(acc, desc_sw128(a + 32 * i), desc_sw128(b + 32 * i));
   wgmma_commit();
 }
+// Same signed row and column scaling as WARP's INT8 experiment.
+// The worst dot product is 768 * 127^2 < 2^24, so conversion of
+// the S32 accumulator to FP32 is exact before rescaling.
+template <int SD> __device__ __forceinline__ void wgmma_i8_n144(int (&d)[72], uint64_t da, uint64_t db) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n144k32.s32.s8.s8 "
+               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,"
+               "%28,%29,%30,%31,%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%"
+               "53,%54,%55,%56,%57,%58,%59,%60,%61,%62,%63,%64,%65,%66,%67,%68,%69,%70,%71}, %72, %73, %74;\n"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
+                 "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15]),
+                 "+r"(d[16]), "+r"(d[17]), "+r"(d[18]), "+r"(d[19]), "+r"(d[20]), "+r"(d[21]), "+r"(d[22]), "+r"(d[23]),
+                 "+r"(d[24]), "+r"(d[25]), "+r"(d[26]), "+r"(d[27]), "+r"(d[28]), "+r"(d[29]), "+r"(d[30]), "+r"(d[31]),
+                 "+r"(d[32]), "+r"(d[33]), "+r"(d[34]), "+r"(d[35]), "+r"(d[36]), "+r"(d[37]), "+r"(d[38]), "+r"(d[39]),
+                 "+r"(d[40]), "+r"(d[41]), "+r"(d[42]), "+r"(d[43]), "+r"(d[44]), "+r"(d[45]), "+r"(d[46]), "+r"(d[47]),
+                 "+r"(d[48]), "+r"(d[49]), "+r"(d[50]), "+r"(d[51]), "+r"(d[52]), "+r"(d[53]), "+r"(d[54]), "+r"(d[55]),
+                 "+r"(d[56]), "+r"(d[57]), "+r"(d[58]), "+r"(d[59]), "+r"(d[60]), "+r"(d[61]), "+r"(d[62]), "+r"(d[63]),
+                 "+r"(d[64]), "+r"(d[65]), "+r"(d[66]), "+r"(d[67]), "+r"(d[68]), "+r"(d[69]), "+r"(d[70]), "+r"(d[71])
+               : "l"(da), "l"(db), "n"(SD));
+}
+template <int SD> __device__ __forceinline__ void stepI144(int (&acc)[72], uint32_t a, uint32_t b) {
+  wgmma_fence();
+  wgmma_i8_n144<SD>(acc, desc_sw128(a), desc_sw128(b));
+#pragma unroll
+  for (int i = 1; i < 4; i++)
+    wgmma_i8_n144<1>(acc, desc_sw128(a + 32 * i), desc_sw128(b + 32 * i));
+  wgmma_commit();
+}
 #endif
 struct MixedQkv144P {
   CUtensorMap x, w, v, g, tmOut64;
@@ -214,7 +241,7 @@ struct ScaledQkv144P {
   int tiles, tokens;
   int rows;
 };
-template <bool VT, bool Wide = false>
+template <bool VT, bool Wide = false, bool I8 = false>
 __global__ void __launch_bounds__(512, 1) scaledQkv144K(const __grid_constant__ ScaledQkv144P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int ST = 4, A = 144 * 128, B = 192 * 128, M = 144;
@@ -285,27 +312,30 @@ __global__ void __launch_bounds__(512, 1) scaledQkv144K(const __grid_constant__ 
       }
     };
     if constexpr (!Wide) readScale();
-    float acc[72];
+    std::conditional_t<I8, int, float> raw[72];
     const int first = offset % ST;
     mbar_wait(full + first, (offset / ST) & 1);
-    stepVG144<0>(acc, aw + first * B, ax + first * A);
+    if constexpr (I8) stepI144<0>(raw, aw + first * B, ax + first * A);
+    else stepVG144<0>(raw, aw + first * B, ax + first * A);
     if constexpr (Wide) readScale();
 #pragma unroll
     for (int ch = 1; ch < 6; ++ch) {
       const int s = (offset + ch) % ST;
       mbar_wait(full + s, ((offset + ch) / ST) & 1);
-      stepVG144<1>(acc, aw + s * B, ax + s * A);
+      if constexpr (I8) stepI144<1>(raw, aw + s * B, ax + s * A);
+      else stepVG144<1>(raw, aw + s * B, ax + s * A);
       wgmma_wait<1>();
       if (!lane) qkvRelease(empty + (offset + ch - 1) % ST);
     }
     wgmma_wait<0>();
     if (!lane) qkvRelease(empty + (offset + 5) % ST);
+    float acc[72];
 #pragma unroll
     for (int j = 0; j < 18; ++j) {
-      acc[4*j] *= w0 * rs[j].x;
-      acc[4*j+1] *= w0 * rs[j].y;
-      acc[4*j+2] *= w1 * rs[j].x;
-      acc[4*j+3] *= w1 * rs[j].y;
+      acc[4*j] = float(raw[4*j]) * (w0 * rs[j].x);
+      acc[4*j+1] = float(raw[4*j+1]) * (w0 * rs[j].y);
+      acc[4*j+2] = float(raw[4*j+2]) * (w1 * rs[j].x);
+      acc[4*j+3] = float(raw[4*j+3]) * (w1 * rs[j].y);
     }
       if constexpr (VT) {
         if (mn.y >= 8 && mn.y < 12) {
@@ -394,12 +424,12 @@ __global__ void __launch_bounds__(512, 1) scaledQkv144K(const __grid_constant__ 
 #endif
 }
 
-template<bool VT = false>
+template<bool VT = false, bool I8 = false>
 inline void launchScaledQkv144(const uint8_t* v, const uint8_t* g, const float* xs, const float* ws,
                        half* out, int rows, uint8_t* vt = nullptr, int tokens = 0) {
   constexpr int smem = 4 * 336 * 128 + 144 * 384 + 128;
   static const bool wide = VT && !getenv("AF3_DISABLE_VT_WIDE");
-  auto k = wide ? scaledQkv144K<VT, VT> : scaledQkv144K<VT>;
+  auto k = wide ? scaledQkv144K<VT, VT, I8> : scaledQkv144K<VT, false, I8>;
   static LF_TLS bool init = false;
   if (!init) {
     CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));

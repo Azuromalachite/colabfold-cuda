@@ -1,0 +1,138 @@
+// Check signed INT8 QKVG against a cuBLAS integer GEMM with and without transposed V.
+// nvcc -O1 -arch=sm_90a -std=c++17 --use_fast_math --split-compile 16 --default-stream per-thread dev/probes/signed_qkvg.cu \
+//   -lcuda -lcublas -o /tmp/signed_qkvg
+#include <cuda.h>
+#include <cuda_fp16.h>
+#include <cublas_v2.h>
+#include <cstdio>
+#include <cstdlib>
+#include <algorithm>
+#include <vector>
+#include <random>
+#include <cstring>
+#define CK(op)                                                               \
+  do {                                                                       \
+    cudaError_t cudaRc = (op);                                               \
+    if (cudaRc) {                                                            \
+      fprintf(stderr, "line %d %s\n", __LINE__, cudaGetErrorString(cudaRc)); \
+      exit(2);                                                               \
+    }                                                                        \
+  } while (0)
+#define CB(op)                                       \
+  do {                                               \
+    if ((op) != CUBLAS_STATUS_SUCCESS) {             \
+      fprintf(stderr, "cublas line %d\n", __LINE__); \
+      exit(2);                                       \
+    }                                                \
+  } while (0)
+namespace tc5a {
+inline auto encoder() { return cuTensorMapEncodeTiled; }
+}  // namespace tc5a
+static cudaStream_t STREAM;
+static bool hopperKernels() { return true; }
+static bool fp8TriHopper() { return false; }
+#define lfExit exit
+#define LF_TLS
+#include <cuda_fp8.h>
+#include <map>
+#include <tuple>
+namespace tri90 {
+int smCount() { return 114; }
+float absMaxH(const half*, size_t);
+}  // namespace tri90
+static std::vector<void (*)()> FORGET_HOOKS;
+template <class T>
+T* wpool(size_t);
+#include "../../af3/src/diffpdl.cuh"
+#include "../../af3/src/upswiglu90.cuh"
+#include "../../af3/src/denoisegemm90.cuh"
+using namespace dgemm90;
+static cublasHandle_t H;
+template <class T>
+T* alloc(size_t len) {
+  T* a;
+  CK(cudaMalloc(&a, len * sizeof(T)));
+  return a;
+}
+__global__ void oracle(int* dot, float* xs, float* ws, half* y, uint8_t* v, int rows, int n) {
+  int i = blockDim.x * blockIdx.x + threadIdx.x;
+  if (i >= rows * 3072) return;
+  int row = i / 3072, col = i % 3072;
+  float x = float(dot[i]) * (xs[row] * ws[col]);
+  if (!v || col < 1536 || col >= 2304)
+    y[i] = __float2half(x);
+  else if (row < 5 * n) {
+    int r = row % n, s = row / n, c = col - 1536;
+    int a = (((s * 16 + c / 48) * ((n + 63) / 64) + r / 64) * 3072) + (c % 48 / 8) * 512 + (r % 64 / 16) * 128 + (c % 8) * 16 +
+            (r % 8 / 2) * 4 + (r % 16 / 8) * 2 + r % 2;
+    v[a] = __nv_fp8_e4m3(x / 16.f).__x;
+  }
+}
+template <class T>
+void compare(T* a, T* b, size_t count) {
+  std::vector<T> x(count), y(count);
+  CK(cudaMemcpy(x.data(), a, count * sizeof(T), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(y.data(), b, count * sizeof(T), cudaMemcpyDeviceToHost));
+  if (memcmp(x.data(), y.data(), count * sizeof(T))) {
+    fprintf(stderr, "mismatch %zu\n", count);
+    exit(1);
+  }
+}
+int main() {
+  CK(cudaStreamCreate(&STREAM));
+  CB(cublasCreate(&H));
+  CB(cublasSetStream(H, STREAM));
+  std::mt19937 rng(114);
+  for (int n : {384, 392, 400, 584, 592, 600, 784, 792, 800, 984, 992, 1000, 1008, 1184, 1192, 1200, 1208, 1384, 1392, 1400}) {
+    int m = (5 * n + 15) / 16 * 16, k = 768, N = 3072, nt = (n + 63) / 64;
+    size_t vlen = 5 * 16 * nt * 3072 + 8192, ylen = m * N + 8192;
+    std::vector<int8_t> xx(m * k), ww(N * k);
+    std::vector<float> ss(m);
+    for (auto& x : xx) x = int(rng() % 255) - 127;
+    for (auto& w : ww) w = int(rng() % 255) - 127;
+    for (auto& s : ss) s = (rng() % 200 + 10) / 8192.f;
+    std::vector<half> wh(N * k);
+    // Every output channel contains an extremum. The other weights
+    // cover the signed range and the scale varies across channels.
+    for (int j = 0; j < N; j++) {
+      ww[j * k] = 127;
+      float factor = (1 + (j % 17)) / 2048.f;
+      for (int i = 0; i < k; i++) wh[j * k + i] = __float2half(ww[j * k + i] * factor);
+    }
+    auto x = alloc<uint8_t>(m * k), w = alloc<uint8_t>(N * k), wref = alloc<uint8_t>(N * k);
+    auto xs = alloc<float>(m), ws = alloc<float>(N);
+    auto h = alloc<half>(N * k), a = alloc<half>(ylen), b = alloc<half>(ylen);
+    auto av = alloc<uint8_t>(vlen), bv = alloc<uint8_t>(vlen);
+    auto dots = alloc<int>(m * N);
+    CK(cudaMemcpyAsync(x, xx.data(), m * k, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(h, wh.data(), N * k * 2, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(wref, ww.data(), N * k, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(xs, ss.data(), m * 4, cudaMemcpyHostToDevice, STREAM));
+    packColW8K<true><<<768, 128, 0, STREAM>>>(h, w, ws, N, k);
+    CK(cudaStreamSynchronize(STREAM));
+    compare(w, wref, N * k);
+    std::vector<float> inv(N);
+    CK(cudaMemcpy(inv.data(), ws, N * sizeof(float), cudaMemcpyDeviceToHost));
+    for (int j = 0; j < N; ++j)
+      if (!(fabsf(inv[j] - float(wh[j * k]) / 127.f) < 1.e-7f)) return 3;
+    int alpha = 1, beta = 0;
+    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, N, m, k, &alpha, wref, CUDA_R_8I, k, x, CUDA_R_8I, k, &beta, dots, CUDA_R_32I, N,
+                    CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
+    for (auto q : {av, bv}) CK(cudaMemsetAsync(q, 0xfd, vlen, STREAM));
+    for (auto q : {a, b}) CK(cudaMemsetAsync(q, 0xff, ylen * 2, STREAM));
+    oracle<<<m * N / 256, 256, 0, STREAM>>>(dots, xs, ws, a, av, m, n);
+    launchScaledQkv144<true, true>(x, w, xs, ws, b, m, bv, n);
+    CK(cudaStreamSynchronize(STREAM));
+    compare(a, b, ylen);
+    compare(av, bv, vlen);
+    CK(cudaMemsetAsync(b, 0xfd, m * N * 2, STREAM));
+    oracle<<<m * N / 256, 256, 0, STREAM>>>(dots, xs, ws, a, nullptr, m, n);
+    launchScaledQkv144<false, true>(x, w, xs, ws, b, m);
+    CK(cudaStreamSynchronize(STREAM));
+    compare(a, b, ylen);
+    printf("%d verified\n", n);
+    for (void* d : std::vector<void*>{x, w, wref, xs, ws, h, a, b, av, bv, dots}) CK(cudaFree(d));
+  }
+  CB(cublasDestroy(H));
+  CK(cudaStreamDestroy(STREAM));
+}
