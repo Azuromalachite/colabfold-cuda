@@ -214,7 +214,7 @@ struct ScaledQkv144P {
   int tiles, tokens;
   int rows;
 };
-template <bool VT>
+template <bool VT, bool Wide = false>
 __global__ void __launch_bounds__(512, 1) scaledQkv144K(const __grid_constant__ ScaledQkv144P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int ST = 4, A = 144 * 128, B = 192 * 128, M = 144;
@@ -228,6 +228,10 @@ __global__ void __launch_bounds__(512, 1) scaledQkv144K(const __grid_constant__ 
   auto coords = [&](int b) {
     return make_int2(b % (p.tiles / 16), b / (p.tiles / 16));
   };
+  if constexpr (Wide) {
+    if (tid == 384)
+      asm volatile("prefetch.tensormap [%0]; prefetch.tensormap [%1];" :: "l"(&p.x), "l"(&p.w));
+  }
   if (tid == 384) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) {
@@ -280,11 +284,12 @@ __global__ void __launch_bounds__(512, 1) scaledQkv144K(const __grid_constant__ 
         rs[j] = r < p.rows ? *reinterpret_cast<const float2*>(p.xs + r) : make_float2(0,0);
       }
     };
-    readScale();
+    if constexpr (!Wide) readScale();
     float acc[72];
     const int first = offset % ST;
     mbar_wait(full + first, (offset / ST) & 1);
     stepVG144<0>(acc, aw + first * B, ax + first * A);
+    if constexpr (Wide) readScale();
 #pragma unroll
     for (int ch = 1; ch < 6; ++ch) {
       const int s = (offset + ch) % ST;
@@ -317,17 +322,48 @@ __global__ void __launch_bounds__(512, 1) scaledQkv144K(const __grid_constant__ 
           // group owns eight rows, aligned to half of a 16-key segment.
           const int first = m0 / n;
           const int start = m0 - first * n;
+          auto address = [&](int j) {
+            const int next = start + 8 * j >= n;
+            const int t = start + 8 * j - next * n;
+            return p.vt + (((first + next) * 16 + head) * nt + t / 64) * 3072 +
+                   d * 512 + (t / 16 % 4) * 128 + lane * 4 + (t / 8 % 2) * 2;
+          };
+          auto single = [&](int j) {
+            if (m0 + 8 * j >= 5 * n) return;
+            uint8_t* ptr = address(j);
+            const float* a = acc + 4 * j;
+            *reinterpret_cast<uint16_t*>(ptr) = pack(a[0], a[1]);
+            *reinterpret_cast<uint16_t*>(ptr + 512) = pack(a[2], a[3]);
+          };
+          // NEON X134 pairs adjacent eight-row groups in each 16-key
+          // segment. Align once per interior tile. When a sample starts
+          // eight rows off the boundary, peel the first and last groups.
+          auto pair = [&](int j) {
+            uint8_t* ptr = address(j);
+            const float* a = acc + 4 * j;
+            *reinterpret_cast<uint32_t*>(ptr) = pack(a[0], a[1]) | (uint32_t(pack(a[4], a[5])) << 16);
+            *reinterpret_cast<uint32_t*>(ptr + 512) = pack(a[2], a[3]) | (uint32_t(pack(a[6], a[7])) << 16);
+          };
+          if (Wide && n % 16 == 0) {
+            // With aligned samples even the final pair fits. The CTA may
+            // span two samples, but a 16-key segment never does.
 #pragma unroll
-          for (int j = 0; j < 18; ++j) {
-            if (m0 + 8 * j < 5 * n) {
-              const int next = start + 8 * j >= n;
-              const int t = start + 8 * j - next * n;
-              uint8_t* ptr = p.vt + (((first + next) * 16 + head) * nt + t / 64) * 3072 +
-                             d * 512 + (t / 16 % 4) * 128 + lane * 4 + (t / 8 % 2) * 2;
-              const float* a = acc + 4 * j;
-              *reinterpret_cast<uint16_t*>(ptr) = pack(a[0], a[1]);
-              *reinterpret_cast<uint16_t*>(ptr + 512) = pack(a[2], a[3]);
+            for (int j = 0; j < 18; j += 2)
+              if (m0 + 8 * j < 5 * n) pair(j);
+          } else if (Wide && start + M <= n) {
+            if (start & 8) {
+              single(0);
+#pragma unroll
+              for (int j = 1; j < 17; j += 2) pair(j);
+              single(17);
+            } else {
+#pragma unroll
+              for (int j = 0; j < 18; j += 2) pair(j);
             }
+          } else {
+            // A tile crossing samples may also cross the padded tail.
+#pragma unroll
+            for (int j = 0; j < 18; ++j) single(j);
           }
           continue;
         }
@@ -362,7 +398,8 @@ template<bool VT = false>
 inline void launchScaledQkv144(const uint8_t* v, const uint8_t* g, const float* xs, const float* ws,
                        half* out, int rows, uint8_t* vt = nullptr, int tokens = 0) {
   constexpr int smem = 4 * 336 * 128 + 144 * 384 + 128;
-  auto k = scaledQkv144K<VT>;
+  static const bool wide = VT && !getenv("AF3_DISABLE_VT_WIDE");
+  auto k = wide ? scaledQkv144K<VT, VT> : scaledQkv144K<VT>;
   static LF_TLS bool init = false;
   if (!init) {
     CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));

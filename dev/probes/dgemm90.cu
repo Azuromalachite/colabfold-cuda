@@ -4,6 +4,8 @@
 // Add -DPROBE_MIX144 with -DPROBE_QKV144 to include mixed V/gate at 1888+ rows.
 // With both mix flags, PROBE_VT_TOKENS=1000 /tmp/dg 5008 3072 768
 // checks transposed E4M3 V against cuBLAS and guards the padded tail.
+// Set PROBE_SCALED_VT=1 with the same flags and tokens to check scaled
+// FP8 QKVG. AF3_DISABLE_VT_WIDE=1 selects the 16-bit V store control.
 // Add -DPROBE_QKV144 to check transposed QKVG against cuBLAS (3008 3072 768).
 // Add -DPROBE_SHORT for 200-token QKVG or output (1008 3072 768 or 1008 768 768).
 // Add -DPROBE_QKV to compare persistent QKVG against cuBLAS at 1312, 2624, 3920 and 6528 rows.
@@ -105,7 +107,12 @@ int main(int argc, char** argv) {
 #elif defined(PROBE_QKV144)
   int sms = 0;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
-  if (M < 1008 || N != 3072 || K != 768 || sms != 114) return 2;
+#ifdef PROBE_MIX144
+  const int minRows = getenv("PROBE_SCALED_VT") ? 880 : 1008;
+#else
+  constexpr int minRows = 1008;
+#endif
+  if (M < minRows || N != 3072 || K != 768 || sms != 114) return 2;
   auto transpose = [](const half* x, const half* w, half* y, int rows, int, int) {
     launchQkv144(x, w, y, rows);
   };
@@ -184,22 +191,35 @@ int main(int argc, char** argv) {
   const size_t guard = 192 * N;
   auto x = alloc(X * R), w = alloc(W * R), wt = alloc(W * R), y = alloc(Y + guard);
 #ifdef PROBE_MIX144
-  if (M < 1888 || K != 768 || N != 3072) return 2;
-  uint8_t *x8, *w8;
-  CK(cudaMalloc(&x8, X * R));
-  CK(cudaMalloc(&w8, W / 2 * R));
-  std::vector<uint8_t> v(X), vg(W / 2);
-  arms.push_back({"mixed144", nullptr});
+  const bool scaled = getenv("PROBE_SCALED_VT") != nullptr;
   const char* tokens = getenv("PROBE_VT_TOKENS");
   const int n = tokens ? atoi(tokens) : 0;
+  if (M < (scaled ? 880 : 1888) || K != 768 || N != 3072) return 2;
+  const size_t weights = scaled ? W : W / 2;
+  uint8_t *x8, *w8;
+  CK(cudaMalloc(&x8, X * R));
+  CK(cudaMalloc(&w8, weights * R));
+  std::vector<uint8_t> v(X), vg(weights);
+  float *xs = nullptr, *ws = nullptr;
+  std::vector<float> sx, sw;
+  if (scaled) {
+    if (!tokens) return 2;
+    arms.resize(1);  // Only the cuBLAS reference and the scaled kernel.
+    for (int i = 0; i < M; ++i) sx.push_back(1.f / (8 << ((i * 17 + i / 7) % 4)));
+    for (int i = 0; i < N; ++i) sw.push_back(1.f / (8 << ((i * 19 + i / 11) % 4)));
+    CK(cudaMalloc(&xs, M * sizeof(float)));
+    CK(cudaMalloc(&ws, N * sizeof(float)));
+    CK(cudaMemcpy(xs, sx.data(), M * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(ws, sw.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+  } else arms.push_back({"mixed144", nullptr});
   uint8_t* vt = nullptr;
   size_t vtBytes = 0;
   if (tokens) {
-    if (n < 384 || n > 1400 || n % 8 || M != ((5 * n + 15) & ~15)) return 2;
+    if (n < (scaled ? 176 : 384) || n > 1400 || n % 8 || M != ((5 * n + 15) & ~15)) return 2;
     vtBytes = 5 * 16 * ((n + 63) / 64) * 3072;
     CK(cudaMalloc(&vt, vtBytes + guard));
     CK(cudaMemsetAsync(vt, 0x7f, vtBytes + guard, STREAM));
-    arms.push_back({"vt144", nullptr});
+    arms.push_back({scaled ? "vtScaled" : "vt144", nullptr});
   }
 #endif
   std::mt19937 g(114);
@@ -226,13 +246,14 @@ int main(int argc, char** argv) {
       t[dest * K + i] = b[i * N + j] = rnd();
     }
 #ifdef PROBE_MIX144
-  for (size_t i = 0; i < X; ++i) v[i] = __nv_fp8_e4m3(float(a[i]) * 16.f).__x;
-  for (size_t i = 0; i < W / 2; ++i) vg[i] = __nv_fp8_e4m3(float(t[i + W / 2]) * 16.f).__x;
+  for (size_t i = 0; i < X; ++i) v[i] = __nv_fp8_e4m3(float(a[i]) / (scaled ? sx[i / K] : 1.f / 16)).__x;
+  for (size_t i = 0; i < weights; ++i)
+    vg[i] = __nv_fp8_e4m3(float(t[i + (W - weights)]) / (scaled ? sw[i / K] : 1.f / 16)).__x;
 #endif
   for (int i = 0; i < R; ++i) {
 #ifdef PROBE_MIX144
     CK(cudaMemcpy(x8 + i * X, v.data(), X, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(w8 + i * W / 2, vg.data(), W / 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(w8 + i * weights, vg.data(), weights, cudaMemcpyHostToDevice));
 #endif
     CK(cudaMemcpy(x + i * X, a.data(), 2 * X, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(w + i * W, b.data(), 2 * W, cudaMemcpyHostToDevice));
@@ -241,6 +262,8 @@ int main(int argc, char** argv) {
   for (auto& arm : arms) {
     auto call = [&](int i) {
 #ifdef PROBE_MIX144
+      if (scaled && !arm.run)
+        return launchScaledQkv144<true>(x8 + i * X, w8 + i * W, xs, ws, y, M, vt, n);
       if (!arm.run && arm.name[0] == 'v')
         return launchMixedQkv144<true>(x + i * X, wt + i * W, x8 + i * X, w8 + i * W / 2, y, M, 1.f / 256, vt, n);
       if (!arm.run) return launchMixedQkv144(x + i * X, wt + i * W, x8 + i * X, w8 + i * W / 2, y, M, 1.f / 256);
@@ -325,8 +348,16 @@ int main(int argc, char** argv) {
       CK(cudaEventElapsedTime(&ms, e, f));
       if (r >= 2) arm.times.push_back(ms * 1000 / (R * 5));
     }
-  printf("%d %d %d tensor %.2f stream %.2f", M, N, K, (double)M * N * K / 371.6e6,
-         (X + W) * 2 / 1.949e6 + Y * 2 / 1.986e6);
+  double tensor = (double)M * N * K / 371.6e6;
+  double stream = (X + W) * 2 / 1.949e6 + Y * 2 / 1.986e6;
+#ifdef PROBE_MIX144
+  if (scaled) {
+    // FP8 inputs, half Q/K/gate, transposed FP8 values for live rows.
+    tensor = 2. * M * N * K / 1391e6;
+    stream = (X + W) / 1.949e6 + (M * 2304 * 2 + n * 5 * 768) / 1.986e6;
+  }
+#endif
+  printf("%d %d %d tensor %.2f stream %.2f", M, N, K, tensor, stream);
   for (auto& arm : arms) {
     std::sort(arm.times.begin(), arm.times.end());
     printf(" %s %.2f", arm.name, arm.times[7]);

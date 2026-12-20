@@ -6525,3 +6525,128 @@ All 19 outputs matched 4bda8b1f.
 | 1400 | 33648.50 | 16352.20 | 19314.10 | 12733.85 | 17389.25 |
 | Geomean | 1.0000× | 1.9405× | 1.6601× | 2.2577× | 1.7717× |
 | Change vs 4bda8b1f | | +0.85% | +0.02% | -0.14% | +0.07% |
+
+### Combine FP8 value stores in the diffusion projection
+
+This is the five-sample OpenBind-0 protein path on the 114-SM H100
+with 8-bit `--approx`. The normalized activations and weights have
+independent row and channel scales. Keep FP32 accumulation and
+scaling, FP16 queries, keys and gates, and transposed FP8 values.
+The first block still uses the original projection. Set
+`AF3_DISABLE_VT_WIDE=1` before launch to run the previous schedule.
+
+NEON X134 packs adjacent eight-row groups within a 16-key segment.
+Each lane can store the two FP8 pairs as one 32-bit word. Every
+warp then writes all 128 bytes of its segment in one instruction.
+The output allocation and token attention reader stay the same.
+
+Each CTA covers 144 rows. WARP pointed out that when the number of
+tokens is a multiple of 16, all groups can pair even in tiles that
+span samples. Check each segment against the last live row. For
+lengths congruent to eight modulo 16, peel the first and last groups
+when the tile starts halfway through a segment. Use the original
+16-bit stores in tiles that cross a sample boundary at these lengths.
+A version that restarted pairing at each boundary cost more time at
+1,400 tokens. The producer also prefetches both TMA descriptors, and
+consumers issue the scale loads after the first WGMMA group.
+
+#### Isolated checks
+
+Compile the projection probe and compare both variants with cuBLAS.
+The scales are powers of two varying across rows and channels.
+The test decodes each transposed value and checks untouched padding
+and guard bytes. It uses 24 input and weight buffers, five graph
+launches per round and the median of rounds 3–17. The table shows
+microseconds per projection. The compute floor counts two operations
+per multiply-add on the padded rows at 1,391 TFLOP/s.
+
+```bash
+nvcc -arch=sm_90a -O1 -std=c++17 --use_fast_math --split-compile 16 \
+  -DPROBE_QKV144 -DPROBE_MIX144 dev/probes/dgemm90.cu -lcuda -lcublas -o /tmp/dg
+for n in 176 184 192 200 376 384 392 400 584 592 600 784 792 800 \
+         984 992 1000 1008 1184 1192 1200 1208 1384 1392 1400
+do
+  rows=$(( (5*n+15)/16*16 ))
+  PROBE_SCALED_VT=1 PROBE_VT_TOKENS=$n AF3_DISABLE_VT_WIDE=1 /tmp/dg "$rows" 3072 768
+  PROBE_SCALED_VT=1 PROBE_VT_TOKENS=$n /tmp/dg "$rows" 3072 768
+done
+```
+
+All 50 checks matched. The seven-length projection geometric mean
+improved 3.98%. Both variants used 128 registers per thread with
+no stack or local memory.
+
+| Tokens | Original (µs) | New (µs) | Speedup | Tensor floor (µs) | New / floor |
+|---|---:|---:|---:|---:|---:|
+| 200 | 8.65 | 8.57 | 1.009× | 3.42 | 2.51× |
+| 400 | 14.01 | 12.69 | 1.104× | 6.78 | 1.87× |
+| 600 | 21.31 | 20.76 | 1.026× | 10.20 | 2.04× |
+| 800 | 27.50 | 26.37 | 1.043× | 13.57 | 1.94× |
+| 1000 | 35.91 | 35.40 | 1.014× | 16.99 | 2.08× |
+| 1200 | 43.10 | 41.13 | 1.048× | 20.35 | 2.02× |
+| 1400 | 49.43 | 47.69 | 1.036× | 23.77 | 2.01× |
+
+#### OpenBind-0 paired comparisons
+
+Two resident workers ran the same binary on the 350 W H100 PCIe.
+A used the old schedule and B the new one. After one warmup each,
+the first series used ABBABAAB. The second reversed the length
+order and ran BAABABBA twice. The table pools 12 calls per arm.
+All requests used seed 1, three recycles, 200 steps, five samples,
+1,024 MSA rows and 8-bit `--approx`. Times are arithmetic means
+in milliseconds. Positive savings mean faster calls.
+
+| Tokens | Old wall | New wall | Wall saved | Diffusion saved | Internal total saved |
+|---|---:|---:|---:|---:|---:|
+| 200 | 397.98 | 398.09 | -0.11 | -0.36 | -0.10 |
+| 400 | 850.52 | 852.50 | -1.99 | 1.63 | 1.50 |
+| 600 | 1431.69 | 1426.98 | 4.71 | 0.06 | 4.11 |
+| 800 | 2228.59 | 2222.41 | 6.18 | 6.69 | 6.50 |
+| 1000 | 3207.83 | 3205.08 | 2.75 | 2.22 | 3.13 |
+| 1200 | 4493.69 | 4491.74 | 1.95 | 8.00 | 3.80 |
+| 1400 | 6025.29 | 6016.17 | 9.12 | 11.63 | 8.18 |
+
+Wall geometric mean gain using means 0.089%, medians 0.148%.
+
+The paired wall gains were small relative to variation in the
+unaffected stages. At 400 tokens the diffusion and internal timers
+improved, but average wall time increased. At 200 tokens both
+internal and wall times rose by about 0.1 ms.
+
+#### OpenBind-0 seven-length sweep
+
+Warm wall milliseconds against 28175e1d, mean of calls two and
+three. The 8-bit approximate path gained 0.15% over dd4bc1ea,
+including 8.2 ms less diffusion time at 1,400 tokens. The unchanged
+8-bit default path measured 0.52% slower. All 532 OB0 output files
+and all 123 ATP control files matched dd4bc1ea.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 421.10 | 477.94 | 396.38 | 473.72 |
+| 400 | 1643.77 | 935.86 | 1107.61 | 842.12 | 1065.03 |
+| 600 | 3106.51 | 1709.66 | 1951.77 | 1439.62 | 1836.67 |
+| 800 | 5164.52 | 2729.77 | 3155.48 | 2224.64 | 2913.27 |
+| 1000 | 7938.60 | 4048.62 | 4685.13 | 3206.26 | 4292.87 |
+| 1200 | 11492.65 | 5799.67 | 6752.61 | 4490.33 | 6152.72 |
+| 1400 | 16152.59 | 7924.03 | 9342.47 | 6018.89 | 8468.16 |
+| Geomean | 1.0000× | 1.8617× | 1.6057× | 2.2437× | 1.7166× |
+
+#### AF3 control sweep using internal fold time
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched dd4bc1ea.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 552.70 | 624.30 | 539.20 | 622.40 |
+| 400 | 2683.30 | 1429.50 | 1667.50 | 1379.10 | 1653.10 |
+| 600 | 5493.60 | 2843.15 | 3327.25 | 2462.50 | 3131.45 |
+| 800 | 9790.20 | 4927.10 | 5805.45 | 4133.25 | 5392.20 |
+| 1000 | 15623.00 | 7739.55 | 9096.85 | 6277.80 | 8287.15 |
+| 1200 | 23465.00 | 11589.90 | 13697.05 | 9318.65 | 12343.30 |
+| 1400 | 33648.50 | 16337.95 | 19310.45 | 12748.90 | 17363.15 |
+| Geomean | 1.0000× | 1.9401× | 1.6597× | 2.2559× | 1.7698× |
+| Change vs dd4bc1ea | | -0.02% | -0.02% | -0.08% | -0.11% |
