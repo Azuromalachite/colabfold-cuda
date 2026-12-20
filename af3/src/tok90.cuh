@@ -73,6 +73,13 @@ struct VtParams : Params {
 };
 __device__ unsigned TOK_S192_OVF_MASK = 0u;
 __device__ int TOK_S192_OVF_MAX = 0;
+// (diagnostics, but device state: cleared for every job beside the overflow flag - fl90::resetJobPvHacc's callers - so a
+// failed or overflowed job cannot colour a later one's report on a resident server; af3.cu clears them only when it reads them)
+inline void resetJobOvfDiag() {
+  const unsigned z0 = 0u; const int z1 = 0;
+  CK(cudaMemcpyToSymbol(TOK_S192_OVF_MASK, &z0, sizeof z0));
+  CK(cudaMemcpyToSymbol(TOK_S192_OVF_MAX, &z1, sizeof z1));
+}
 
 #if LF_FL90
 FL90_DEVI void wgWait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }

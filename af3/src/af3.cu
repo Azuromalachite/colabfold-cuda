@@ -1864,7 +1864,7 @@ static int foldMain(int argc, char** argv) {
       saveEmbeddings = embeddings0; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
       framesDir.clear(); affinityChain.clear();
       lfmath::setApproxLevel(approx0);
-      fl90::resetJobPvHacc();
+      fl90::resetJobPvHacc(); tk90::resetJobOvfDiag();
       bool jobSeed = false, jobDefaults = false, jobModelDefaults = false, setR = false, setS = false, setSteps = false; seed = seedArg; seedsArg = seedsArg0;
       bool jobApproxPos = false;
       int jobApprox = -1;
@@ -1917,7 +1917,7 @@ static int foldMain(int argc, char** argv) {
       freeTrunk(t); CHIRALITY = Chirality{};
       forgetEntries(M.unload(seg));
       lfmath::setApproxLevel(approx0);
-      fl90::resetJobPvHacc();
+      fl90::resetJobPvHacc(); tk90::resetJobOvfDiag();
       return code;
     });
     return 0;
@@ -1929,7 +1929,7 @@ static int foldMain(int argc, char** argv) {
     if (int code = foldWithAffinity()) return code;
   } else
   for (size_t which = 0; which < inputs.size(); ++which) {
-    fl90::resetJobPvHacc();
+    fl90::resetJobPvHacc(); tk90::resetJobOvfDiag();
     int seg = (int)M.segs.size();
     int code = runInput(which);
     if (code) return code;
