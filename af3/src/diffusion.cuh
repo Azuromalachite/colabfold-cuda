@@ -2070,9 +2070,19 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
     return w8;
   };
+  // Seven 144-row tiles fill 112 CTAs on short OpenBind-0 monomers.
+  // Leave complexes on the original path to preserve interface confidence.
+  const bool shortScaled = fl90::obScale32 && tokenQkv && fp8TriHopper() &&
+      std::is_same_v<T, half> && I == 1536 && rows144 == 7 && krows == 5 * n &&
+      ldr % 8 == 0 && ldn % 8 == 0 && !getenv("AF3_DISABLE_SCALED_QKV") &&
+      !getenv("AF3_DISABLE_MIX144") && !getenv("AF3_DISABLE_SHORT_SCALED") &&
+      M.has("batch.asymId") && M.len("batch.asymId") == n && [n] {
+        const int* ids = M.i("batch.asymId");
+        return std::all_of(ids + 1, ids + n, [ids](int id) { return id == ids[0]; });
+      }();
   // The first block lacks a previous residual update. Keep its original
   // projection and use the fused writer for the remaining blocks.
-  const bool useHybrid = AF3_HYBRID_QKV && std::is_same_v<T, half> && fp8TriHopper() &&
+  const bool useHybrid = !shortScaled && AF3_HYBRID_QKV && std::is_same_v<T, half> && fp8TriHopper() &&
                          (chain || (persistentQkv && qkvRows == 14)) && !noResidual &&
                          ldr % 4 == 0 && ldn % 4 == 0;
   uint8_t* hx = useHybrid ? scratch<uint8_t>("dt.hx", prows * C) : nullptr;
@@ -2117,10 +2127,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   // The mixed grid fills four waves of 112 blocks with 144 rows.
   const bool mix28 = rows144 == 28 && I == 1536 && !getenv("AF3_DISABLE_QKV144") &&
       !getenv("AF3_DISABLE_MIX28");
-  const bool mixQkv = compact && fl90::obScale32 && fp8TriHopper() && tokenQkv &&
-      (transposeQkv || mix28) && rows144 >= 14 && !getenv("AF3_DISABLE_MIX144");
+  const bool mixQkv = shortScaled || (compact && fl90::obScale32 && fp8TriHopper() && tokenQkv &&
+      (transposeQkv || mix28) && rows144 >= 14 && !getenv("AF3_DISABLE_MIX144"));
   const bool mixWide = mixQkv && ldr % 8 == 0 && ldn % 8 == 0 && !getenv("AF3_DISABLE_MIX_WIDE");
-  const bool scaledQkv = mixWide && !getenv("AF3_DISABLE_SCALED_QKV");
+  const bool scaledQkv = shortScaled || (mixWide && !getenv("AF3_DISABLE_SCALED_QKV"));
   float* mixScale = scaledQkv ? scratch<float>("dt.mixScale", prows) : nullptr;
   if (scaledQkv) zeroOnce(mixScale, prows * sizeof(float));
   uint8_t* mixInput = mixQkv ? scratch<uint8_t>("dt.mixInput", prows * C) : nullptr;
@@ -2185,13 +2195,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
     const bool hybrid = useHybrid && b > 0;
     if (krows) {
-      if (hybrid) {
+      if (hybrid || (shortScaled && b > 0)) {
         if constexpr (std::is_same_v<T, half>) {
+          // Share the hybrid writer while keeping the FP32 residual state.
+          VGOutput rows = shortScaled ? VGOutput{mixInput, mixScale} : VGOutput{hx, hs};
           auto kernel = gatedAddAdaLnSamplesK<false, false, false, true, VGOutput>;
           diffpdl::launch(diffpdl::Norm, kernel, dim3(5, n), 96, 0,
                           dtRows, at(act, C), at(proj, C), at(zPrev, ldr), ldr, at(g, ldn), at(g + C, ldn), ldn,
-                          at(x, C), n, nullptr, nullptr, nullptr, nullptr, nullptr, VGOutput{hx, hs});
-          ef2sat::e8Sat("QKV VG rows", hx, (size_t)krows * C);
+                          at(x, C), n, nullptr, nullptr, nullptr, nullptr, nullptr, rows);
+          ef2sat::e8Sat("QKV VG rows", rows.bytes, (size_t)krows * C);
         }
       } else if (noResidual) {
         if (nr8) ADALN_E8B = 16.f;
