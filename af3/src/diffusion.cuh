@@ -1124,13 +1124,14 @@ using TokenResidual = CompactTokenState<false>;
 // The compact state contains two bytes per channel. A lane can now read
 // and write eight adjacent channels in one aligned transaction. The first
 // residual still reads FP32, so keep its two separate four-channel spans.
-template <bool E8, bool Five = false, bool Retain = false, bool Mixed = false>
+template <bool E8, bool Five = false, bool Retain = false, bool Mixed = false, bool Scaled = false>
 __global__ void __launch_bounds__(Five ? 160 : 96)
 compactNorm8K(const unsigned* rowOffset, __nv_bfloat16* state, const half* y, const half* gate, int ldg,
-              const half* scale, int lds, half* out, int period, std::conditional_t<Mixed, FixedVGOutput, float> e8) {
+              const half* scale, int lds, half* out, int period, std::conditional_t<Scaled, VGOutput, std::conditional_t<Mixed, FixedVGOutput, float>> e8) {
   static_assert(!Mixed || !E8);
+  static_assert(!Scaled || (!Five && !Mixed && !E8));
   float factor = 16.f;
-  if constexpr (!Mixed) factor = e8;
+  if constexpr (!Mixed && !Scaled) factor = e8;
   constexpr bool RAW = false;
   // With the 114-block projection, keep one warp per sample and reduce
   // three spans locally. Otherwise distribute those spans over three warps.
@@ -1205,6 +1206,7 @@ compactNorm8K(const unsigned* rowOffset, __nv_bfloat16* state, const half* y, co
     float4* v = values[i];
     uint4 dst;
     uint2 bytes;
+    float val[8];
 #pragma unroll
     for (int j = 0; j < 8; j += 2) {
       float w[2];
@@ -1213,14 +1215,32 @@ compactNorm8K(const unsigned* rowOffset, __nv_bfloat16* state, const half* y, co
         float norm = (reinterpret_cast<float*>(v)[j + i] - mean) * inv;
         float a = sigmH(__half2float(reinterpret_cast<const half*>(&sc)[j + i]));
         w[i] = a * norm + __half2float(reinterpret_cast<const half*>(&sh)[j + i]);
+        if constexpr (Scaled) val[j + i] = w[i];
       }
       if constexpr (E8 || Mixed)
         reinterpret_cast<unsigned short*>(&bytes)[j / 2] = __nv_fp8x2_e4m3(make_float2(w[0] * factor, w[1] * factor)).__x;
-      if constexpr (!E8) reinterpret_cast<half2*>(&dst)[j / 2] = __floats2half2_rn(w[0], w[1]);
+      if constexpr (!E8 && !Scaled) reinterpret_cast<half2*>(&dst)[j / 2] = __floats2half2_rn(w[0], w[1]);
     }
-    if constexpr (Mixed) *reinterpret_cast<uint2*>(e8.bytes + base) = bytes;
+    if constexpr (Scaled) {
+      // Only the FP8 projection consumes this row. Skip the half copy.
+      float mx = 0.f;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(val[j]));
+#pragma unroll
+      for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+      __shared__ float maxima[3];
+      if (!(threadIdx.x & 31)) maxima[threadIdx.x / 32] = mx;
+      __syncthreads();
+      mx = fmaxf(maxima[0], fmaxf(maxima[1], maxima[2]));
+      const float k = mx > 1.e-6f ? 416.f / mx : 1.f;
+      if (!threadIdx.x) e8.invScale[sample * period + token] = 1.f / k;
+#pragma unroll
+      for (int j = 0; j < 8; j += 2)
+        reinterpret_cast<unsigned short*>(&bytes)[j / 2] = __nv_fp8x2_e4m3(make_float2(val[j] * k, val[j+1] * k)).__x;
+    }
+    if constexpr (Mixed || Scaled) *reinterpret_cast<uint2*>(e8.bytes + base) = bytes;
     if constexpr (E8) *reinterpret_cast<uint2*>((uint8_t*)out + base) = bytes;
-    else *reinterpret_cast<uint4*>(out + base) = dst;
+    else if constexpr (!Scaled) *reinterpret_cast<uint4*>(out + base) = dst;
   }
 }
 
@@ -2096,6 +2116,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool mixQkv = compact && fl90::obScale32 && fp8TriHopper() && tokenQkv &&
       (transposeQkv || mix28) && rows144 >= 14 && !getenv("AF3_DISABLE_MIX144");
   const bool mixWide = mixQkv && ldr % 8 == 0 && ldn % 8 == 0 && !getenv("AF3_DISABLE_MIX_WIDE");
+  const bool scaledQkv = mixWide && !getenv("AF3_DISABLE_SCALED_QKV");
+  float* mixScale = scaledQkv ? scratch<float>("dt.mixScale", prows) : nullptr;
+  if (scaledQkv) zeroOnce(mixScale, prows * sizeof(float));
   uint8_t* mixInput = mixQkv ? scratch<uint8_t>("dt.mixInput", prows * C) : nullptr;
   if (mixQkv) zeroOnce(mixInput, prows * C);
   const bool wideNorm = compact && n <= 640 && ldr % 8 == 0 && ldn % 8 == 0 &&
@@ -2175,7 +2198,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         ADALN_E8B = 0.f;
       } else if (mixQkv && b > 0) {
         if constexpr (std::is_same_v<T, half>) {
-          if (mixWide) {
+          if (scaledQkv) {
+            diffpdl::launch(diffpdl::Norm, compactNorm8K<false, false, true, false, true>, dim3(5, n), 96, 0,
+                            dtRows, residual, proj, zPrev, ldr, g, ldn, x, n, VGOutput{mixInput, mixScale});
+          } else if (mixWide) {
             diffpdl::launch(diffpdl::Norm, compactNorm8K<false, false, true, true>, dim3(5, n), 96, 0,
                             dtRows, residual, proj, zPrev, ldr, g, ldn, x, n, FixedVGOutput{mixInput});
           } else {
@@ -2233,16 +2259,6 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
             (void)hook;
             const half* km = ptc::kMajor(Wh(wq), C, 4 * Wd);
-            const half* vg = km + 1536 * 768;
-            auto& w8 = packed[vg];
-            if (!w8.first) {
-              constexpr int count = 1536 * 768;
-              float mx = tri90::absMaxH(vg, count);
-              float scale = mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
-              w8 = {tri90_wpool8(count), 1.f / (16.f * scale)};
-              tri90::transW1e4K<<<count / 256, 256, 0, STREAM>>>(vg, w8.first, scale, count);
-              ef2sat::e8Sat("Mixed VG weights", w8.first, count);
-            }
             // The mixed projection supplies eight aligned positions per
             // accumulator group. Select transposed V only when sample boundaries align.
             if (useO8 && heads == 16 && n % 8 == 0 &&
@@ -2260,8 +2276,34 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 previous = vt;
                 tokens = n;
               }
-              dgemm90::launchMixedQkv144<true>(x, km, mixInput, w8.first, qkvg, (int)grows, w8.second, vt, n);
-            } else dgemm90::launchMixedQkv144(x, km, mixInput, w8.first, qkvg, (int)grows, w8.second);
+            }
+            if (scaledQkv) {
+              static LF_TLS std::map<const half*, std::pair<uint8_t*, float*>> scaled;
+              static const bool registered = (FORGET_HOOKS.push_back([] { scaled.clear(); }), true);
+              (void)registered;
+              auto& w8 = scaled[km];
+              if (!w8.first) {
+                w8.first = tri90_wpool8(3072 * 768);
+                w8.second = wpool<float>(3072);
+                dgemm90::packColW8K<<<768, 128, 0, STREAM>>>(km, w8.first, w8.second, 3072, 768);
+                ef2sat::e8Sat("QKVG weights", w8.first, 3072 * 768);
+              }
+              if (vt) dgemm90::launchScaledQkv144<true>(mixInput, w8.first, mixScale, w8.second, qkvg, (int)grows, vt, n);
+              else dgemm90::launchScaledQkv144(mixInput, w8.first, mixScale, w8.second, qkvg, (int)grows);
+            } else {
+              const half* vg = km + 1536 * 768;
+              auto& w8 = packed[vg];
+              if (!w8.first) {
+                constexpr int count = 1536 * 768;
+                float mx = tri90::absMaxH(vg, count);
+                float scale = mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+                w8 = {tri90_wpool8(count), 1.f / (16.f * scale)};
+                tri90::transW1e4K<<<count / 256, 256, 0, STREAM>>>(vg, w8.first, scale, count);
+                ef2sat::e8Sat("Mixed VG weights", w8.first, count);
+              }
+              if (vt) dgemm90::launchMixedQkv144<true>(x, km, mixInput, w8.first, qkvg, (int)grows, w8.second, vt, n);
+              else dgemm90::launchMixedQkv144(x, km, mixInput, w8.first, qkvg, (int)grows, w8.second);
+            }
             qDone = true;
           } else if (transposeQkv) {
             // W @ X^T uses ordinary K-major weights. The shared-memory

@@ -5614,3 +5614,146 @@ All 532 outputs matched a9834542.
 | 1400 | 33648.50 | 16578.85 | 19334.75 | 12905.55 | 17420.05 |
 | Geomean | 1.0000× | 1.9192× | 1.6554× | 2.2406× | 1.7667× |
 | Change vs a9834542 | | +0.07% | -0.01% | +0.16% | +0.05% |
+
+### Scale diffusion QKVG by input row and output channel
+
+NEON's full FP8 QKVG experiment suggested extending the mixed
+projection to the Q and K panels. ASTRA uses one 144 × 192 tile
+with a producer warpgroup and three consumer warpgroups. Sweep
+row tiles first so adjacent CTAs share the weights. Fetch both
+channel scales and 18 pairs of row scales before the first MMA.
+The four-stage pipeline consumes six 128-channel panels. Apply
+both scales to the FP32 accumulator before writing Q, K and gate
+in half. The transposed V store converts directly from FP32 to
+E4M3. Rounding through half changes some values in the synthetic
+reference.
+
+This runs only on OpenBind-0 protein jobs with FP8 and `--approx`
+on the 114-SM Hopper. Reuse the mixed projection's dispatch for
+five samples, compact residuals, aligned strides and 14, 21, 28,
+35, 42 or 49 row tiles. The first block retains the half projection.
+Subsequent blocks pack normalized activations directly into E4M3
+with a maximum of 416 per row. Cache the weights with the same
+scale rule per output channel. Set `AF3_DISABLE_SCALED_QKV=1`
+to restore the mixed projection and its FP16 activation write.
+
+At 1,400 tokens, 49 × 144 padded rows, the FP8 tensor floor is
+23.94 µs at 1,391 TFLOP/s for K = 768 and N = 3,072. The synthetic
+kernel took 51.22 µs (2.14× the floor) versus 64.45 µs mixed.
+It averaged 1.230× over mixed from 400 to 1,400 by 200. This is
+a projection-only test with transposed V, varying power-of-two
+scales and 24 input and weight buffers. Eight variants built and
+ran in 19 seconds. All matched cuBLAS on representable synthetic
+inputs, including V, sample boundaries and padding.
+
+#### Paired resident OB0 wall time
+
+Each worker warmed once, then ran BAABABBA across two workers
+using the same binary. A disables the scaled projection. Both use
+five samples, 200 steps, seed 1 and 1,024 MSA rows. Values are
+means in ms over four calls per arm. The 400-token ten-recycle
+control includes one 1,441.9 ms request. Independent ten-recycle
+sweeps run at different times showed a slower trunk and no overall
+gain at the three sizes, so use the paired data to isolate this change.
+
+At 3 recycles the paired wall speedup was 1.0223× over the 6 measured sizes.
+
+At 10 recycles the paired wall speedup was 1.0173× over the 3 measured sizes.
+
+| Recycles | Tokens | Mixed | Scaled | Wall saved | Diffusion saved |
+|---:|---:|---:|---:|---:|---:|
+| 3 | 400 | 870.19 | 844.15 | 26.04 | 24.38 |
+| 3 | 600 | 1474.29 | 1438.98 | 35.31 | 37.1 |
+| 3 | 800 | 2284.59 | 2234.36 | 50.23 | 52.38 |
+| 3 | 1000 | 3308.94 | 3240.36 | 68.58 | 63.9 |
+| 3 | 1200 | 4620.64 | 4543.37 | 77.27 | 80.35 |
+| 3 | 1400 | 6171.81 | 6065.23 | 106.58 | 103.2 |
+| 10 | 400 | 1392.45 | 1351.79 | 40.66 | 19.15 |
+| 10 | 800 | 4104.91 | 4051.49 | 53.42 | 50.4 |
+| 10 | 1400 | 12593.78 | 12485.99 | 107.79 | 98.3 |
+
+#### OB0 accuracy
+
+At three recycles, average five samples for each of seeds 1–8.
+Deltas below are scaled minus 6c534c9e. SD is the standard deviation
+of the eight control means. Confidence shifts can be systematic even
+when small relative to the spread of single predictions.
+
+
+| Tokens | pLDDT SD | Δ pLDDT | pTM SD | Δ pTM | ipTM SD | Δ ipTM |
+|---:|---:|---:|---:|---:|---:|---:|
+| 400 | 0.2431 | -0.0862 | 0.0091 | -0.0090 | 0.0211 | -0.0118 |
+| 600 | 0.3014 | -0.0452 | 0.0071 | -0.0090 | 0.0129 | -0.0183 |
+| 800 | 0.3261 | +0.1062 | 0.0062 | -0.0093 | 0.0090 | -0.0125 |
+| 1000 | 0.4621 | +0.2609 | 0.0064 | -0.0058 | 0.0071 | -0.0085 |
+| 1200 | 0.4637 | +0.2392 | 0.0018 | -0.0048 | 0.0026 | -0.0052 |
+| 1400 | 0.4319 | +0.3729 | 0.0015 | -0.0045 | 0.0023 | -0.0052 |
+
+Relative to main a5678072 on the same three-recycle inputs, mean
+pLDDT increased by 0.24–0.60, pTM changed by −0.0065 to +0.0013
+and ipTM by −0.0090 to +0.0093. The decreases at longer lengths
+can exceed one SD of the five-sample means. These are repeated-chain
+protein inputs with low interface confidence. The changes do not
+establish accuracy on high-confidence complexes. Keep the path
+opt-in through `--approx`.
+
+The ten-recycle structure test used `dev/seedspread.py` with
+a5678072 as reference, anchor seed 42, then seeds 1–12 × five
+samples. At 600 tokens the whole-complex median Cα RMSD to the
+anchor was 15.179 Å vs 15.144 Å, p = 0.491. At 800 it was 17.029 Å
+vs 15.836 Å, p = 0.088. Both passed, including individual chains
+(median 1.239 vs 1.384 Å and 1.353 vs 1.496 Å). At 261 tokens
+the one-sided Mann–Whitney check failed at p = 0.045, median
+0.324 vs 0.281 Å. This input cannot select the new kernel. The
+previous commit produced the same failure and all 60 PDBs were
+byte-identical between builds.
+
+Ligands bypass these protein-only kernels. The ATP controls used
+eight seeds × five samples each. At 692 tokens all 123 files
+matched 6c534c9e. At 600 tokens the mean ligand bond RMSD remained
+0.0512 Å. Alternating lengths and modes on one resident worker
+matched 114 files from separate workers. Disabling programmatic
+dependent launch matched 76 files at 400, 600, 800 and 1,400 tokens.
+Each consumer calls `griddepcontrol.wait` before reading the row
+scales. Only the immutable weight tile loads before that wait.
+
+#### OB0 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB wall time in ms, seed 1,
+three recycles, 200 diffusion steps, five samples and 1,024 MSA
+rows. Mean of two timed calls after one warmup. The speed baseline
+is 28175e1d. The six affected 8-bit approximate cases changed
+outputs. All 418 files outside those cases matched 6c534c9e.
+The default 16-bit wall geomean fell by 0.51%. At 400 tokens one
+request took 1,157.7 ms wall despite 1,069.1 ms internal time. Keep
+both observations. AF2, EF2 and AF3 gates and 39 unit tests passed.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 425.24 | 479.45 | 414.20 | 477.90 |
+| 400 | 1643.77 | 938.18 | 1123.78 | 848.94 | 1069.79 |
+| 600 | 3106.51 | 1707.05 | 1951.59 | 1433.21 | 1841.43 |
+| 800 | 5164.52 | 2755.23 | 3163.85 | 2242.33 | 2925.11 |
+| 1000 | 7938.60 | 4085.33 | 4691.07 | 3244.40 | 4311.63 |
+| 1200 | 11492.65 | 5869.66 | 6790.29 | 4561.13 | 6165.84 |
+| 1400 | 16152.59 | 8030.12 | 9367.78 | 6073.71 | 8464.14 |
+| Geomean | 1.0000× | 1.8473× | 1.5989× | 2.2144× | 1.7103× |
+
+#### AF3 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 outputs matched 6c534c9e.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 557.60 | 625.20 | 542.10 | 627.10 |
+| 400 | 2683.30 | 1432.10 | 1671.30 | 1388.20 | 1654.30 |
+| 600 | 5493.60 | 2873.90 | 3333.35 | 2487.15 | 3143.25 |
+| 800 | 9790.20 | 5032.40 | 5812.75 | 4152.60 | 5403.40 |
+| 1000 | 15623.00 | 7832.00 | 9108.55 | 6332.25 | 8304.85 |
+| 1200 | 23465.00 | 11763.75 | 13697.10 | 9417.60 | 12362.65 |
+| 1400 | 33648.50 | 16561.95 | 19357.45 | 12901.95 | 17398.80 |
+| Geomean | 1.0000× | 1.9173× | 1.6572× | 2.2374× | 1.7648× |
+| Change vs 6c534c9e | | -0.10% | +0.11% | -0.14% | -0.11% |

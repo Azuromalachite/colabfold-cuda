@@ -204,3 +204,176 @@ inline void launchMixedQkv144(const half* x, const half* w, const uint8_t* v, co
   // This launcher requires at least fourteen row tiles.
   diffpdl::launch(diffpdl::Projection, k, dim3(112), 512, smem, p);
 }
+
+// OpenBind approximate QKVG. Scale each activation row and output channel
+// independently, keeping the product in FP32 until the final store.
+struct ScaledQkv144P {
+  CUtensorMap x, w, tmOut64;
+  const float *xs, *ws;
+  uint8_t* vt;
+  int tiles, tokens;
+  int rows;
+};
+template <bool VT>
+__global__ void __launch_bounds__(512, 1) scaledQkv144K(const __grid_constant__ ScaledQkv144P p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  constexpr int ST = 4, A = 144 * 128, B = 192 * 128, M = 144;
+  extern __shared__ __align__(1024) uint8_t sm[];
+  uint8_t *x = sm, *w = x + ST * A;
+  uint8_t* y = w + ST * B;
+  uint64_t *full = reinterpret_cast<uint64_t*>(y + M * 384), *empty = full + ST;
+  const int tid = threadIdx.x, wg = tid / 128, warp = tid / 32 % 4, lane = tid % 32;
+  const int bid = blockIdx.x, stride = gridDim.x;
+  // Sweep row tiles first to share the weight panel across CTAs.
+  auto coords = [&](int b) {
+    return make_int2(b % (p.tiles / 16), b / (p.tiles / 16));
+  };
+  if (tid == 384) {
+#pragma unroll
+    for (int s = 0; s < ST; ++s) {
+      mbar_init(full + s, 1);
+      mbar_init(empty + s, 12);
+    }
+    fence_barrier_init();
+  }
+  __syncthreads();
+  // The weight panel is immutable. Overlap its read with normalization.
+  if (tid == 384) {
+    mbar_expect(full, A + B);
+    tma_load_2d(w, &p.w, full, 0, coords(bid).y * 192);
+  }
+  diffpdl::depend();
+
+  if (wg == 3) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 32;");
+    if (tid != 384) return;
+    int u = 0;
+    for (int b = bid; b < p.tiles; b += stride) {
+      const auto mn = coords(b);
+#pragma unroll
+      for (int ch = 0; ch < 6; ++ch, ++u) {
+        const int s = u % ST;
+        if (u >= ST) mbar_wait(empty + s, (u / ST - 1) & 1);
+        if (u) {
+          mbar_expect(full + s, A + B);
+          tma_load_2d(w + s * B, &p.w, full + s, ch * 128, mn.y * 192);
+        }
+        tma_load_2d(x + s * A, &p.x, full + s, ch * 128, mn.x * 144);
+      }
+    }
+    return;
+  }
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 160;");
+  const uint32_t ax = smem_u32(x), aw = smem_u32(w + wg * 8192);
+  for (int b = bid, offset = 0; b < p.tiles; b += stride, offset += 6) {
+    const auto mn = coords(b);
+    const int m0 = mn.x * 144, n0 = mn.y * 192;
+    const int col = n0 + wg * 64 + warp * 16 + (lane >> 2);
+    float2 rs[18];
+    float w0, w1;
+    auto readScale = [&]() {
+      w0 = p.ws[col];
+      w1 = p.ws[col + 8];
+#pragma unroll
+      for (int j = 0; j < 18; ++j) {
+        int r = m0 + (lane & 3) * 2 + 8 * j;
+        rs[j] = r < p.rows ? *reinterpret_cast<const float2*>(p.xs + r) : make_float2(0,0);
+      }
+    };
+    readScale();
+    float acc[72];
+    const int first = offset % ST;
+    mbar_wait(full + first, (offset / ST) & 1);
+    stepVG144<0>(acc, aw + first * B, ax + first * A);
+#pragma unroll
+    for (int ch = 1; ch < 6; ++ch) {
+      const int s = (offset + ch) % ST;
+      mbar_wait(full + s, ((offset + ch) / ST) & 1);
+      stepVG144<1>(acc, aw + s * B, ax + s * A);
+      wgmma_wait<1>();
+      if (!lane) qkvRelease(empty + (offset + ch - 1) % ST);
+    }
+    wgmma_wait<0>();
+    if (!lane) qkvRelease(empty + (offset + 5) % ST);
+#pragma unroll
+    for (int j = 0; j < 18; ++j) {
+      acc[4*j] *= w0 * rs[j].x;
+      acc[4*j+1] *= w0 * rs[j].y;
+      acc[4*j+2] *= w1 * rs[j].x;
+      acc[4*j+3] *= w1 * rs[j].y;
+    }
+      if constexpr (VT) {
+        if (mn.y >= 8 && mn.y < 12) {
+          const int c = (mn.y - 8) * 192 + wg * 64 + warp * 16;
+          const int head = c / 48, d = (c % 48) / 8;
+          const int n = p.tokens, nt = (n + 63) / 64;
+          const float sc = 1.f / 16.f;
+          auto pack = [=](float lo, float hi) {
+            uint16_t e;
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(e) : "f"(hi * sc), "f"(lo * sc));
+            return e;
+          };
+          // One 144-row CTA can straddle two samples. Each accumulator
+          // group owns eight rows, aligned to half of a 16-key segment.
+          const int first = m0 / n;
+          const int start = m0 - first * n;
+#pragma unroll
+          for (int j = 0; j < 18; ++j) {
+            if (m0 + 8 * j < 5 * n) {
+              const int next = start + 8 * j >= n;
+              const int t = start + 8 * j - next * n;
+              uint8_t* ptr = p.vt + (((first + next) * 16 + head) * nt + t / 64) * 3072 +
+                             d * 512 + (t / 16 % 4) * 128 + lane * 4 + (t / 8 % 2) * 2;
+              const float* a = acc + 4 * j;
+              *reinterpret_cast<uint16_t*>(ptr) = pack(a[0], a[1]);
+              *reinterpret_cast<uint16_t*>(ptr + 512) = pack(a[2], a[3]);
+            }
+          }
+          continue;
+        }
+      }
+      // Each warpgroup writes 64 columns. Wait for the previous store
+      // only when its shared buffer is about to be reused.
+      if (warp == 0 && lane == 0)
+        asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+      asm volatile("bar.sync %0, 128;" ::"r"(1 + wg) : "memory");
+      auto base = y + wg * M * 128;
+      const int mtx = lane >> 3;
+      const uint32_t gran = 2 * warp + (mtx & 1);
+#pragma unroll
+      for (int j = 0; j < M / 16; ++j) {
+        const int row = j * 16 + 8 * (mtx >> 1) + (lane & 7);
+        const float* v = acc + 8 * j;
+        stsm_x4_t(smem_u32(base) + 128 * row + ((gran ^ (row & 7)) << 4), pack_h2(v[0], v[1]), pack_h2(v[2], v[3]),
+                  pack_h2(v[4], v[5]), pack_h2(v[6], v[7]));
+      }
+      asm volatile("fence.proxy.async.shared::cta; bar.sync %0, 128;" ::"r"(1 + wg) : "memory");
+      if (warp == 0 && lane == 0) {
+        tma_store_2d(&p.tmOut64, base, n0 + wg * 64, m0);
+        asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+      }
+  }
+  if (!warp && !lane)
+    asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
+#endif
+}
+
+template<bool VT = false>
+inline void launchScaledQkv144(const uint8_t* v, const uint8_t* g, const float* xs, const float* ws,
+                       half* out, int rows, uint8_t* vt = nullptr, int tokens = 0) {
+  constexpr int smem = 4 * 336 * 128 + 144 * 384 + 128;
+  auto k = scaledQkv144K<VT>;
+  static LF_TLS bool init = false;
+  if (!init) {
+    CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    init = true;
+  }
+  ScaledQkv144P p{};
+  p.vt = vt; p.tokens = tokens; p.rows = rows;
+  p.tiles = ((rows + 143) / 144) * 16;
+  p.xs = xs; p.ws = ws;
+  makeMap2D(&p.x, CU_TENSOR_MAP_DATA_TYPE_UINT8, v, 768, rows, 768, 128, 144);
+  makeMap2D(&p.w, CU_TENSOR_MAP_DATA_TYPE_UINT8, g, 768, 3072, 768, 128, 192);
+  makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, 3072, rows, 6144, 64, 144);
+  diffpdl::launch(diffpdl::Projection, k, dim3(112), 512, smem, p);
+}
