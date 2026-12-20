@@ -2559,12 +2559,11 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         const bool shortTile = n < 512 && tail > 16 && tail < 40;
         // A complete incoming projection lets row and column attention
         // share one QKV allocation and one bias. The old row limit was
-        // sized for standalone projections. Preserve chunks if their
-        // last slice would not run the same Hopper gate and Q/K formats.
+        // sized for standalone projections. Keep the last slice on its
+        // original Q/K format unless approximate attention is enabled.
         static const bool chain = !(getenv("AF3_GRID_CHAIN") && !atoi(getenv("AF3_GRID_CHAIN")));
         // The streamed kernels on the 114-SM H100 can now keep the
-        // full grid too. Retain the same admission and last-chunk
-        // checks below so a partial grid never changes Q/K precision.
+        // full grid too, subject to the same scratch budget.
         // Above 1,400, sharing projections saves time only with E4M3 Q/K.
         const bool longGrid = q8 && n > 1400 && n <= 2048 && n % 128 == 0 && tri90::smCount() == 114;
         const bool extend = longGrid || (n <= 1400 && (!k8 || (q8 && (n <= 13 * fl90::BK || tri90::smCount() == 114))));
@@ -2572,7 +2571,16 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           const size_t last = n % R ? n % R : R;
           const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half) +
                                (size_t)heads * n * fusedGridBiasStride(n, heads) * sizeof(half);
-          if (last >= 64 && last * n >= (size_t)h90Min() * h90Min() &&
+#ifdef LF_AF3_RING
+          // OPUS 83265dd7. A short final slab no longer needs its own
+          // projection when the complete grid fits. The original slab
+          // can have a different Q/K precision, so opt in with --approx.
+          const bool joinTail = fl90::approx && tin90::af3 && tri90::smCount() == 114 &&
+                                n <= 1400 && !getenv("AF3_DISABLE_JOIN_TAIL");
+#else
+          constexpr bool joinTail = false;
+#endif
+          if ((joinTail || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) &&
               !hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
               !hasW(pre + ".pairAttention2.gatingQueryBias") &&
               lever("grid.chain", bytes, {"tg.qkvg", "tg.bias", "grid.gathered"}))

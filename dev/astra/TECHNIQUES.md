@@ -7519,3 +7519,68 @@ files matched 6c4b20bc. The eight-seed ATP audit reproduced all
 123 files. All three ports passed their gates and 39 unit tests
 passed. The OB0 default 8-bit result crosses a rounding boundary
 from 1.8625× to 1.8659×. That path does not use this change.
+
+### Short final chunks in AF3 and OpenBind-0 grid attention
+
+With the standard Hopper row cap, a grid of 1,272 tokens splits into
+412 + 412 + 412 + 36 rows. The short final chunk used to prevent
+fusion for the whole grid. Following OPUS 83265dd7, allow the full
+projection when it fits the scratch budget. This can change the Q/K
+format on those last rows, so require `--approx`. The mask, bias and
+memory checks remain in force. Limit the change to unmodified protein
+jobs on the 114-SM H100 through 1,400 tokens. Set
+`AF3_DISABLE_JOIN_TAIL=1` to restore the previous check.
+
+At the standard cap and minimum tile size the affected intervals
+are 725–756, 1,025–1,055 and 1,255–1,285. None of the seven regular
+benchmark lengths triggers this optimization.
+
+#### Whole-fold timing
+
+The inputs use successive copies of 5CAJ chain A, with a separate
+chain ID per copy and the last copy cropped to length. Alignments
+use 1,024 rows. The table shows the average internal fold time in
+milliseconds on calls two and three, with seed 1, ten recycles,
+200 steps, five samples and CIF output. Both candidate modes use
+`--approx`. Original and joined use the same test binary with the
+environment switch above. The release binary reproduced all 152
+joined output files. This is a separate protocol from the OpenBind-0
+seven-length wall times used in commit titles.
+
+| Model | Tokens | Stock 28175e1d | Original 8-bit | Joined 8-bit | Original 16-bit | Joined 16-bit |
+|---|---:|---:|---:|---:|---:|---:|
+| OB0 | 736 | 8110.15 | 4598.45 | 3533.60 | 5477.25 | 4599.20 |
+| OB0 | 1033 | 17263.60 | 9883.25 | 7355.45 | 11117.45 | 9257.30 |
+| OB0 | 1272 | 26782.00 | 14892.90 | 10192.05 | 17980.55 | 14001.95 |
+| AF3 | 736 | 8230.25 | 4647.85 | 3572.55 | 5501.80 | 4624.20 |
+
+On the single-chain 1,272-token OB0 trace, the joined FP8 grid
+used 592 calls per orientation of `streamRows8_4x4K`. They averaged
+2.23 and 2.20 ms. The QK and PV tensor floor is 0.863 ms per
+orientation at 1,391 TFLOP/s with 1,280 padded queries and keys,
+four heads and 32 + 40 channels. These calls cost 2.59× and
+2.55× that floor including softmax and data movement.
+
+#### Accuracy checks
+
+Match seed, sample, chain ID, residue number and residue identity.
+Independently align each chain's Cα coordinates. At 1,272 tokens the
+median difference from stock over 25 chain fits was 0.59 Å in 8-bit
+and 0.22 Å in 16-bit. On residues with stock Cα pLDDT at least 70,
+the respective medians were 0.21 and 0.15 Å.
+
+At 736 tokens, five OB0 seeds with five samples each gave 75 matched
+8-bit chain fits. Median, 90th percentile and maximum differences
+were 0.38, 3.22 and 12.69 Å. Comparing stock across different seeds
+gave 1.17, 11.59 and 24.22 Å. The same comparisons restricted to
+stock Cα pLDDT at least 70 gave 0.18, 0.29 and 7.90 Å versus
+0.26, 7.32 and 23.91 Å. These synthetic inputs do not establish
+interface accuracy.
+
+The separate tiled 1,272-token input has one continuous chain.
+Joining changed mean pTM from 0.389 for stock to 0.586 across five
+seeds. Whole-chain median RMSD was 34.18 Å versus 28.22 Å between
+stock seeds. Fitting the four complete 261-residue repeats separately
+gave 0.45 Å versus 0.55 Å. The final 228 residues gave 0.51 Å
+versus 0.61 Å. Preserve the global and confidence diagnostics
+alongside the local fits.
