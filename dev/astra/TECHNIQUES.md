@@ -6901,3 +6901,113 @@ The new schedule is limited to 8-bit approximate grids above 576 tokens.
 | 1400 | 33648.50 | 16315.30 | 19295.85 | 12641.45 | 17350.90 |
 | Geomean | 1.0000× | 1.9420× | 1.6600× | 2.2688× | 1.7729× |
 | Change vs f3454033 | | -0.02% | -0.08% | +0.28% | +0.13% |
+
+### Share diffusion normalization across three samples and two samples
+
+Each feed-forward input has five samples with identical gate,
+scale and shift arrays. The preceding output projection supplies
+different updates to each sample. A 96-thread block now reuses
+the conditioning and its FP32 sigmoid results over samples 0–2.
+A second block covers samples 3–4. Each sample still uses the
+same FP32 reduction tree, stores its own BF16 residual and feeds
+the up projection with E4M3 at scale 16. In the full build this
+used 64 registers per thread with no stack or local memory.
+
+The first block of the model reads FP32 residuals and stays on
+the old path. The new schedule requires five samples, compact
+retained residuals, strides divisible by eight and a 114-SM
+Hopper at 576–1,400 tokens in 8-bit `--approx`. Set
+`AF3_DISABLE_NORM3=1` to restore one block per sample.
+
+#### Cold buffers and graph replay
+
+Run `bash dev/probes/sample_norm.sh --three` with the GPU idle.
+The probe compares every BF16 residual and E4M3 output byte
+after each of 24 updates at eight lengths. All matched,
+including at 640 and 641 where the reference kernel changes.
+The table reports median CUDA event times over 15 rounds of 48
+calls cycling through eight buffers. The cold HBM estimate
+counts 19,968 bytes read per token (five states, five updates
+and one copy of each conditioning array) and 11,520 written
+(five states and five outputs) at 1,949 and 1,986 GB/s.
+
+The isolated test with cold buffers slowed slightly. A synthetic
+graph alternating the normalization, up and down projections
+over 24 sets of weights improved by 1.5–3.7% across 600–1,400
+tokens. The same test lost 0.3% at 400. Actual folds also
+include attention, different projection schedules and overlapping
+launches. Adding raw kernel durations double counts overlaps.
+
+| Tokens | Cold old → new (µs) | HBM estimate (µs) | New / estimate |
+|---:|---:|---:|---:|
+| 600 | 14.259 → 14.653 | 9.63 | 1.52× |
+| 800 | 17.917 → 17.981 | 12.84 | 1.40× |
+| 1000 | 21.425 → 21.597 | 16.05 | 1.35× |
+| 1200 | 25.255 → 25.434 | 19.26 | 1.32× |
+| 1400 | 28.833 → 29.020 | 22.46 | 1.29× |
+
+#### Paired timing
+
+Two resident workers ran the same executable with grouping
+disabled and enabled. After one warmup, each arm ran four
+times in ABBA BAAB order. OpenBind-0 also ran a reversed
+BAAB ABBA series. Times below are means of the four AF3 fold
+times or eight OB0 client wall times per arm. Positive savings
+favor the grouped kernel.
+
+| Tokens | AF3 old → new (ms) | AF3 diffusion saved (ms) | OB0 old → new (ms) | OB0 diffusion saved (ms) |
+|---:|---:|---:|---:|---:|
+| 600 | 2455.03 → 2451.62 | 2.15 | 1416.03 → 1414.49 | 2.10 |
+| 800 | 4093.03 → 4089.30 | 1.50 | 2204.89 → 2210.33 | 3.04 |
+| 1000 | 6222.00 → 6213.05 | 5.72 | 3177.89 → 3174.57 | 3.38 |
+| 1200 | 9244.15 → 9225.60 | 5.50 | 4456.51 → 4452.44 | 7.57 |
+| 1400 | 12623.10 → 12613.73 | 8.38 | 5927.03 → 5910.11 | 12.09 |
+
+Across these five lengths, geometric means improved by 0.13%
+for AF3 and 0.07% for OB0. Using medians gives 0.16% and 0.14%.
+At 800 tokens one OB0 request took 2,262 ms, so the mean wall
+time rose despite a shorter diffusion stage. In the independent
+seven-length sweep against bff17605, 8-bit `--approx` improved
+by 0.26% for AF3 and 0.11% for OB0. All five affected lengths
+improved on both models in that sweep. Changes of this size also
+include timing noise in unrelated stages.
+
+All 1,064 output files matched bff17605 across the 56 cases.
+The eight-seed ATP check matched all 123 files. AF2, AF3 and
+EF2 gates and 39 unit tests passed.
+
+#### OpenBind-0 against 28175e1d
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 1, three recycles, 200 diffusion steps, five samples, 1,024
+MSA rows. Mean of two warm client wall times.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 422.33 | 475.71 | 394.63 | 472.90 |
+| 400 | 1643.77 | 936.48 | 1087.55 | 845.43 | 1066.18 |
+| 600 | 3106.51 | 1694.77 | 1948.74 | 1412.52 | 1834.09 |
+| 800 | 5164.52 | 2721.43 | 3151.37 | 2204.17 | 2918.19 |
+| 1000 | 7938.60 | 4040.94 | 4681.53 | 3173.59 | 4289.05 |
+| 1200 | 11492.65 | 5812.17 | 6759.34 | 4441.72 | 6146.49 |
+| 1400 | 16152.59 | 7911.19 | 9328.61 | 5956.50 | 8444.24 |
+| Geomean | 1.0000× | 1.8642× | 1.6119× | 2.2632× | 1.7179× |
+
+#### AF3 against 28175e1d
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+The new schedule is limited to 8-bit approximate grids from 576 through 1400 tokens.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 552.90 | 623.50 | 537.40 | 621.50 |
+| 400 | 2683.30 | 1427.80 | 1667.70 | 1380.60 | 1649.70 |
+| 600 | 5493.60 | 2839.40 | 3356.60 | 2438.25 | 3125.30 |
+| 800 | 9790.20 | 4921.70 | 5814.70 | 4084.00 | 5390.10 |
+| 1000 | 15623.00 | 7735.75 | 9101.30 | 6203.85 | 8276.15 |
+| 1200 | 23465.00 | 11587.70 | 13684.40 | 9209.65 | 12344.75 |
+| 1400 | 33648.50 | 16341.20 | 19310.50 | 12620.95 | 17388.70 |
+| Geomean | 1.0000× | 1.9412× | 1.6576× | 2.2746× | 1.7713× |
+| Change vs bff17605 | | -0.04% | -0.14% | +0.26% | -0.09% |

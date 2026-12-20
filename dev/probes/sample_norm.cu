@@ -45,7 +45,7 @@ bool equalBytes(void* a, void* b, size_t bytes) {
   return left == right;
 }
 
-template <bool E8, bool Compact, bool Mixed = false>
+template <bool E8, bool Compact, bool Mixed = false, bool Three = false>
 void compare(int n) {
   using State = std::conditional_t<Compact, __nv_bfloat16, float>;
   constexpr int ldg = 48 * 768, lds = 96 * 768;
@@ -75,7 +75,18 @@ void compare(int n) {
     if constexpr (Compact) {
       // Exercise device-selected levels as well as direct pointers.
       const unsigned* level = (i & 1) ? offset : nullptr;
-      if constexpr (Mixed) {
+      if constexpr (Three) {
+        if (arm)
+          compactNorm3K<<<dim3(2, n), 96>>>(level, x, y, g, ldg, s, lds, out, n);
+        else if (n <= 640)
+          compactNorm8K<true, false, true><<<dim3(5, n), 96>>>(level, x, y, g, ldg, s, lds, out, n, 16.f);
+        else {
+          using Keep = CompactTokenState<true>;
+          gatedAddAdaLnSamplesK<false, false, true, true, float, false, Keep><<<dim3(5, n), 96>>>(
+              level, Keep{nullptr, x}, y, g, ldg, s, s + 768, lds, out, n,
+              nullptr, nullptr, nullptr, nullptr, nullptr, 16.f);
+        }
+      } else if constexpr (Mixed) {
         if (arm)
           compactNorm8K<false, false, true, true><<<dim3(5, n), 96>>>(
               level, x, y, g, ldg, s, lds, out, n, FixedVGOutput{candidate8 + off});
@@ -149,7 +160,8 @@ void compare(int n) {
       times[arm].push_back(ms * 1000 / 48);
     }
   }
-  if constexpr (Mixed) printf("%d mixed matched, us split / eight consecutive", n);
+  if constexpr (Three) printf("%d E4M3 matched, us original / three plus two", n);
+  else if constexpr (Mixed) printf("%d mixed matched, us split / eight consecutive", n);
   else if constexpr (Compact) printf("%d %s matched, us compact / eight consecutive%s", n, E8 ? "E4M3" : "half",
                                 E8 ? "" : " / one warp per sample");
   else printf("%d %s matched, us original / grouped / grouped and coalesced / shared sigmoids", n, E8 ? "E4M3" : "half");
@@ -169,7 +181,8 @@ void compare(int n) {
 int main(int argc, char** argv) {
   int n = argc == 2 ? atoi(argv[1]) : 0;
   if (n <= 0 || n > 4096) return 2;
-  if (std::getenv("PROBE_MIXED")) compare<false, true, true>(n);
+  if (std::getenv("PROBE_THREE")) compare<true, true, false, true>(n);
+  else if (std::getenv("PROBE_MIXED")) compare<false, true, true>(n);
   else if (std::getenv("PROBE_COMPACT")) {
     compare<false, true>(n);
     compare<true, true>(n);

@@ -26,11 +26,19 @@ print(src[start:src.index("\n};", start) + 3])
 print("using TokenResidual = CompactTokenState<false>;")
 start = src.index("struct FixedVGOutput {")
 print(src[start:src.index("\n};", start) + 3])
+start = src.index("struct VGOutput {")
+print(src[start:src.index("\n};", start) + 3])
 print(kernel("compactNorm8K"))
+start = src.index("__global__ void __launch_bounds__(96) compactNorm3K(")
+print(src[start:src.index("\n}", start) + 2])
 PY
 } >"$d/norm.cuh"
 nvcc -arch=sm_90a -O1 -std=c++17 --use_fast_math -I"$d" dev/probes/sample_norm.cu -o "$d/probe"
-if [[ ${1:-} == --mixed ]]; then
+if [[ ${1:-} == --three ]]; then
+  shift
+  export PROBE_THREE=1
+  if (( !$# )); then set -- 576 600 640 641 800 1000 1200 1400; fi
+elif [[ ${1:-} == --mixed ]]; then
   shift
   export PROBE_MIXED=1
   if (( !$# )); then set -- 400 600 800 1000 1200 1400; fi

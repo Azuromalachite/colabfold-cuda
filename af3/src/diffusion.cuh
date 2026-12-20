@@ -1244,6 +1244,80 @@ compactNorm8K(const unsigned* rowOffset, __nv_bfloat16* state, const half* y, co
   }
 }
 
+// The five samples share gate, scale and shift. One CTA handles three
+// samples and a second handles two, with the original 96-thread reduction
+// for each. Only y depends on the preceding projection.
+
+__global__ void __launch_bounds__(96) compactNorm3K(const unsigned* offset, __nv_bfloat16* state, const half* y, const half* gate,
+                                                    int ldg, const half* scale, int lds, half* out, int n) {
+  constexpr int B = 3;
+  constexpr bool RAW = false;
+  const unsigned tok = blockIdx.y, c = threadIdx.x * 8, row = tok + (offset ? *offset : 0);
+  const unsigned start = blockIdx.x * B;
+  const unsigned base = (tok + start * n) * 768 + c;
+  const uint4 g = *reinterpret_cast<const uint4*>(gate + row * ldg + c), sc = *reinterpret_cast<const uint4*>(scale + row * lds + c),
+              sh = *reinterpret_cast<const uint4*>(scale + row * lds + c + 768);
+  uint4 saved[B], upd[B];
+  float v[B][8], ga[8], a[8];
+#pragma unroll
+  for (int s = 0; s < B; s++)
+    if (start + s < 5) saved[s] = *reinterpret_cast<const uint4*>(state + base + s * n * 768);
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    ga[j] = sigm(__half2float(reinterpret_cast<const half*>(&g)[j]));
+    a[j] = sigmH(__half2float(reinterpret_cast<const half*>(&sc)[j]));
+  }
+  diffpdl::depend();
+#pragma unroll
+  for (int s = 0; s < B; s++)
+    if (start + s < 5) upd[s] = *reinterpret_cast<const uint4*>(y + base + s * n * 768);
+  __shared__ float2 partial[B][3];
+#pragma unroll
+  for (int s = 0; s < B; s++)
+    if (start + s < 5) {
+      uint4 rounded;
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        float x = __bfloat162float(reinterpret_cast<__nv_bfloat16*>(&saved[s])[j]);
+        x += __half2float(reinterpret_cast<half*>(&upd[s])[j]) * ga[j];
+        v[s][j] = x;
+        reinterpret_cast<__nv_bfloat16*>(&rounded)[j] = __float2bfloat16_rn(x);
+      }
+      unsigned long long policy;
+      asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+      asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;" ::"l"(state + base + s * n * 768), "r"(rounded.x),
+                   "r"(rounded.y), "r"(rounded.z), "r"(rounded.w), "l"(policy)
+                   : "memory");
+      auto sum = [](const float* p) { return p[0] + p[1] + p[2] + p[3]; };
+      auto sq = [](const float* p) { return p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + p[3] * p[3]; };
+      float u = sum(v[s]) + sum(v[s] + 4), z = sq(v[s]) + sq(v[s] + 4);
+#pragma unroll
+      for (int i = 16; i; i >>= 1) {
+        u += __shfl_xor_sync(~0u, u, i);
+        z += __shfl_xor_sync(~0u, z, i);
+      }
+      if (!(threadIdx.x & 31)) partial[s][threadIdx.x / 32] = make_float2(u, z);
+    }
+  __syncthreads();
+#pragma unroll
+  for (int s = 0; s < B; s++)
+    if (start + s < 5) {
+      auto r = partial[s];
+      float mean = (r[0].x + r[1].x + r[2].x) * (1.f / 768.f);
+      float inv = rsqrtf(fmaxf((r[0].y + r[1].y + r[2].y) * (1.f / 768.f) - mean * mean, 0.f) + ADA_EPS);
+      uint2 bytes;
+#pragma unroll
+      for (int j = 0; j < 8; j += 2) {
+        float w[2];
+#pragma unroll
+        for (int k = 0; k < 2; k++)
+          w[k] = a[j + k] * ((v[s][j + k] - mean) * inv) + __half2float(reinterpret_cast<const half*>(&sh)[j + k]);
+        reinterpret_cast<unsigned short*>(&bytes)[j / 2] = __nv_fp8x2_e4m3(make_float2(w[0] * 16.f, w[1] * 16.f)).__x;
+      }
+      *reinterpret_cast<uint2*>((uint8_t*)out + base + s * n * 768) = bytes;
+    }
+}
+
 template <class TI, bool Compact = false>
 __global__ void addGatedStridedK(const unsigned* rowOffset, float* x, const TI* y, const TI* gate, int ld, size_t rows, int C, int period,
                                  const TI* y2 = nullptr, const TI* gate2 = nullptr, __nv_bfloat16* residual = nullptr) {
@@ -2142,6 +2216,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     if constexpr (std::is_same_v<T, half>) {
       constexpr bool retain = decltype(keep)::value;
       using State = CompactTokenState<retain>;
+      if constexpr (retain) {
+        if (!first && e8 == 16.f && n >= 576 && ldr % 8 == 0 && ldn % 8 == 0 && !getenv("AF3_DISABLE_NORM3")) {
+          diffpdl::launch(diffpdl::Norm, compactNorm3K, dim3(2, n), 96, 0,
+                          dtRows, residual, y, gate, ldr, scale, ldn, out, n);
+          return;
+        }
+      }
       if (wideNorm && !first) {
         if (fiveNorm && !(e8 > 0.f)) {
           diffpdl::launch(diffpdl::Norm, compactNorm8K<false, true, retain>, dim3(n), 160, 0,
