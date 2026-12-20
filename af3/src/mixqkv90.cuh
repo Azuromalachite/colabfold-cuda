@@ -241,7 +241,7 @@ struct ScaledQkv144P {
   int tiles, tokens;
   int rows;
 };
-template <bool VT, bool Wide = false, bool I8 = false>
+template <bool VT, bool Wide = false, bool I8 = false, bool Rotate = false>
 __global__ void __launch_bounds__(512, 1) scaledQkv144K(const __grid_constant__ ScaledQkv144P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int ST = 4, A = 144 * 128, B = 192 * 128, M = 144;
@@ -253,6 +253,7 @@ __global__ void __launch_bounds__(512, 1) scaledQkv144K(const __grid_constant__ 
   const int bid = blockIdx.x, stride = gridDim.x;
   // Sweep row tiles first to share the weight panel across CTAs.
   auto coords = [&](int b) {
+    if constexpr (Rotate) return qkvWaveTile(b);
     return make_int2(b % (p.tiles / 16), b / (p.tiles / 16));
   };
   if constexpr (Wide) {
@@ -430,10 +431,17 @@ inline void launchScaledQkv144(const uint8_t* v, const uint8_t* g, const float* 
   constexpr int smem = 4 * 336 * 128 + 144 * 384 + 128;
   static const bool wide = VT && !getenv("AF3_DISABLE_VT_WIDE");
   auto k = wide ? scaledQkv144K<VT, VT, I8> : scaledQkv144K<VT, false, I8>;
-  static LF_TLS bool init = false;
-  if (!init) {
+  bool rotate = false;
+  if constexpr (VT && I8) {
+    static const bool enabled = !getenv("AF3_DISABLE_QKV_ROTATE");
+    const int rowTiles = (rows + 143) / 144;
+    rotate = enabled && wide && rowTiles >= 21 && rowTiles % 7 == 0;
+    if (rotate) k = scaledQkv144K<true, true, true, true>;
+  }
+  static LF_TLS bool init[2] = {};
+  if (!init[rotate]) {
     CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    init = true;
+    init[rotate] = true;
   }
   ScaledQkv144P p{};
   p.vt = vt; p.tokens = tokens; p.rows = rows;

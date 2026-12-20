@@ -125,7 +125,10 @@ int main() {
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   std::mt19937 rng(114);
-  for (int n : {384, 392, 400, 584, 592, 600, 784, 792, 800, 984, 992, 1000, 1008, 1184, 1192, 1200, 1208, 1384, 1392, 1400}) {
+  // Check aligned lengths on both sides of each scheduled band.
+  // Return to the smaller kernel to exercise both attribute caches.
+  for (int n : {384, 392, 400, 576, 584, 592, 600, 608, 776, 784, 792, 800, 808, 976, 984,
+                992, 1000, 1008, 1016, 1176, 1184, 1192, 1200, 1208, 1216, 1376, 1384, 1392, 1400, 400}) {
     int m = (5 * n + 15) / 16 * 16, k = 768, N = 3072, nt = (n + 63) / 64;
     size_t vlen = 5 * 16 * nt * 3072 + 8192, ylen = m * N + 8192;
     std::vector<int8_t> xx(m * k), ww(N * k);

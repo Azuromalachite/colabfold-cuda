@@ -7263,3 +7263,145 @@ differed only in three occurrences of an internal symbol identifier.
 All three gates passed again, as did 40 featurizer tests. Repeating
 the ATP audit and the 400 and 1,000 token approximate OB0 checks
 in both precisions reproduced all 123 and 76 files respectively.
+
+### Rotate diffusion QKVG panels across seven row tiles
+
+On H100 PCIe, 112 persistent blocks cover seven 144-row tiles
+and all sixteen 192-column panels. Each block advances by 112.
+For logical tile b, wave g = floor(b / 112), use row tile
+7g + b mod 7 and column panel (floor(b / 7) + 4g) mod 16.
+Within a wave, seven adjacent blocks share a weight panel.
+For every row, adding 4g permutes the sixteen columns. Every
+output therefore has one writer. The first weight prefetch,
+the TMA producer and the consumers use the same mapping.
+
+The signed OpenBind-0 kernel previously visited all row tiles
+before advancing a column. Each wave now shares just seven
+activation tiles. Rotation distributes the four panels that
+directly write transposed V among different blocks. Use this
+for complete groups starting at 21 row tiles, with the original
+schedule for the shorter two-wave case. On the shared FP16
+projection, the old order already covered seven row tiles per
+wave. Grouping by weight improves locality without changing
+the activation footprint. Leave partial waves alone. Set
+`AF3_DISABLE_QKV_ROTATE=1` before launch to restore both controls.
+Kernel attributes are initialized separately for each schedule.
+
+#### Kernel tests
+
+Compare 24 paired timing batches per length in alternating order.
+Each batch replays eight graphs of 24 projections, rotating
+activation and weight buffers. The signed projection matched
+the cuBLAS integer reference for all 17 eligible multiples of
+eight from 584 to 1,400 tokens, with a 1.0533× geometric mean
+and a range of 1.0267–1.0978×. The signed regression probe
+checks both output layouts on 29 distinct lengths and repeats
+400 at the end. Both enabled and disabled runs passed. The
+half projection matched cuBLAS at 15 padded row counts including
+a partial wave. Both kernels used 128 registers with no spills.
+
+| Tokens | Signed µs before → after | FP16 µs before → after |
+|---:|---:|---:|
+| 400 | unchanged | 25.12 → 24.76 |
+| 600 | 21.12 → 20.44 | 37.51 → 36.30 |
+| 800 | 27.37 → 26.05 | unchanged |
+| 1000 | 38.16 → 34.99 | 63.69 → 60.48 |
+| 1200 | 44.53 → 41.56 | 74.44 → 71.74 |
+| 1400 | 51.50 → 49.11 | 86.64 → 84.08 |
+
+At 1,400 tokens, 49 × 144 padded rows by 3,072 columns by 768
+input channels give a nominal INT8 floor of 23.94 µs at 1,391
+TOP/s, assuming the measured FP8 rate. The cold memory estimate
+is 22.94 µs. The signed result is 2.05× the compute floor. The
+FP16 probe estimates 44.49 µs for 7,008 rows at 743 TFLOP/s
+and 29.62 µs for cold transfers, putting 84.08 µs at 1.89×
+the compute estimate.
+
+Increasing the signed tile height to 192 drops one wave at
+800–1,400. It leaves space for three pipeline stages. Delaying
+some scale loads eliminated the register spills but still lost
+7–14% at these lengths. The 144-row schedule keeps four stages.
+A separate experiment using NEON's per-sample V boundaries at
+984–1,008 gained another 0.5–2.3% in isolation. That change
+remains experimental.
+
+#### Production overlap and paired folds
+
+On OB0 at 1,000 tokens, measure four warm CUPTI traces in ABBA
+order with programmatic dependent launch enabled. Average the
+two medians per arm. Each signed trace contains 9,200 projection
+windows and each FP16 trace contains 9,600. The full window spans
+the preceding down projection's completion through normalization,
+QKVG, token attention and the output projection.
+
+| Mode | QKVG µs before → after | Full window µs before → after |
+|---|---:|---:|
+| OB0 8-bit approximate | 38.096 → 36.512 | 129.490 → 126.258 |
+| OB0 16-bit default | 62.633 → 62.289 | 184.883 → 184.531 |
+
+Use the same combined binary in both workers. Warm each once,
+then alternate ABBABAAB for signed and AF3, BAABABBA for OB0
+FP16. At the five tested lengths per mode, the geometric mean
+of ratios of mean times improved 0.20% for OB0 approximate
+8-bit wall, 0.07% for OB0 default 16-bit wall and 0.05% for
+AF3 default 16-bit total. The latter two are close to timing
+noise. Median-based gains were 0.29%, 0.01% and 0.06%.
+
+At 1,000 tokens, the combined change saved 11.75 ms of OB0
+approximate 8-bit diffusion and 12.03 ms of wall time. At 800,
+diffusion improved 5.88 ms while mean wall time increased
+4.36 ms, including one 2,243.8 ms request. A separate build
+with only the signed change improved wall time by 0.18% over
+the five affected lengths. The independent seven-length OB0
+approximate 8-bit sweep improved 0.24%. The 16-bit approximate
+geometric mean includes recovery from a slow 200-token control
+request in 65f258cd, outside the new schedule. AF3 default
+16-bit measured 0.03% slower in the independent sweep.
+
+All 1,064 model output files matched 65f258cd. The eight-seed
+ATP check matched all 123 files. AF2, AF3 and EF2 gates and
+39 unit tests passed.
+
+#### OpenBind-0 against 28175e1d
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 1, three recycles, 200 diffusion steps, five samples, 1,024
+MSA rows. Mean of two warm client wall times.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 425.30 | 475.89 | 393.56 | 473.77 |
+| 400 | 1643.77 | 936.02 | 1085.91 | 834.75 | 1064.22 |
+| 600 | 3106.51 | 1694.22 | 1945.02 | 1407.70 | 1832.94 |
+| 800 | 5164.52 | 2725.25 | 3152.40 | 2192.57 | 2916.08 |
+| 1000 | 7938.60 | 4040.07 | 4683.21 | 3153.26 | 4282.37 |
+| 1200 | 11492.65 | 5796.76 | 6749.65 | 4421.58 | 6144.11 |
+| 1400 | 16152.59 | 7923.83 | 9342.85 | 5928.14 | 8442.29 |
+| Geomean | 1.0000× | 1.8625× | 1.6125× | 2.2761× | 1.7187× |
+
+#### AF3 against 28175e1d
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+The half projection uses the same scheduling change.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 551.60 | 626.20 | 541.70 | 619.70 |
+| 400 | 2683.30 | 1427.80 | 1665.40 | 1379.60 | 1649.00 |
+| 600 | 5493.60 | 2837.95 | 3328.25 | 2452.65 | 3127.30 |
+| 800 | 9790.20 | 4925.05 | 5816.55 | 4088.35 | 5392.85 |
+| 1000 | 15623.00 | 7739.80 | 9102.55 | 6217.00 | 8265.25 |
+| 1200 | 23465.00 | 11592.45 | 13679.80 | 9220.40 | 12336.55 |
+| 1400 | 33648.50 | 16320.45 | 19293.10 | 12612.50 | 17388.45 |
+| Geomean | 1.0000× | 1.9419× | 1.6591× | 2.2692× | 1.7723× |
+| Change vs 65f258cd | | +0.09% | -0.03% | -0.06% | +0.20% |
+
+The timing sweeps used prepared inputs and cpp 918da94. After
+updating the native client to 5a877db, we rebuilt the three
+ports and reran their gates. All 1,763 GPU executable sections
+in the AF3 binary matched. The standalone CIF test and 40
+featurizer tests passed. Repeating the ATP audit and four
+approximate OB0 cases at 400 and 1,000 tokens in both precisions
+reproduced all 123 and 76 files respectively.

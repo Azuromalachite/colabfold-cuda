@@ -1264,16 +1264,29 @@ __device__ __forceinline__ void wgmma_ss_n192k16_f16h(uint32_t (&d)[48], uint64_
   }
 }
 
+// Each full wave covers seven row tiles and all sixteen column
+// panels. Adjacent blocks share weights. Rotate by four panels each
+// wave so the four direct V stores move to different blocks.
+__device__ __forceinline__ int2 qkvWaveTile(int tile) {
+  const int wave = tile / 112;
+  return make_int2(7 * wave + tile % 7, (tile / 7 + 4 * wave) % 16);
+}
+
 #endif
 // Half QKVG and half or FP8 SwiGLU at five samples on 114 SMs. Adapted from the persistent
 // producer/consumer schedule in da55884f. A 192-row tile gives
 // 224, 336 or 544 tiles at 522, 783 and 1305 tokens.
-template<bool Swi, bool E8 = false, bool Early = false, bool Transpose = false>
+template<bool Swi, bool E8 = false, bool Early = false, bool Transpose = false, bool Rotate = false>
 __global__ void __launch_bounds__(512, 1)
 tokenProductK(const __grid_constant__ TokenP<Swi || Transpose> p, half* out, float si, float so) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int M = Transpose ? 144 : 192, N = 192, ST = E8 ? 3 : 4;
   static_assert(!Transpose || (!Swi && Early));
+  static_assert(!Rotate || Transpose);
+  auto coords = [](int tile) {
+    if constexpr (Rotate) return qkvWaveTile(tile);
+    return make_int2(tile / 16, tile % 16);
+  };
   static_assert(!E8 || Swi);
   constexpr int K = E8 ? 128 : 64, panels = 768 / K;
   static_assert(panels % ST == 0);
@@ -1305,7 +1318,7 @@ tokenProductK(const __grid_constant__ TokenP<Swi || Transpose> p, half* out, flo
 #pragma unroll
       for (int s = 0; s < pre; ++s) {
         mbar_expect(full + s, A + B);
-        tma_load_2d(w + s * B, &p.tmW, full + s, s * K, (blockIdx.x % 16) * N);
+        tma_load_2d(w + s * B, &p.tmW, full + s, s * K, coords(blockIdx.x).y * N);
       }
     }
     diffpdl::depend();
@@ -1316,12 +1329,12 @@ tokenProductK(const __grid_constant__ TokenP<Swi || Transpose> p, half* out, flo
     if constexpr (Swi || Early) {
 #pragma unroll
       for (int s = 0; s < pre; ++s)
-        tma_load_2d(x + s * A, &p.tmX, full + s, s * K, (blockIdx.x / 16) * M);
+        tma_load_2d(x + s * A, &p.tmX, full + s, s * K, coords(blockIdx.x).x * M);
     }
     int u = pre;
     for (int tile = blockIdx.x; tile < count; tile += gridDim.x) {
-      const int m = tile / (3072 / N);
-      const int n = tile % (3072 / N);
+      const int m = coords(tile).x;
+      const int n = coords(tile).y;
 #pragma unroll 1
       for (int ch = tile == blockIdx.x ? pre : 0; ch < panels; ++ch, ++u) {
         const int s = u % ST;
@@ -1339,8 +1352,8 @@ tokenProductK(const __grid_constant__ TokenP<Swi || Transpose> p, half* out, flo
   // Half products cycle each slot three times per tile, FP8 twice.
   int phase = 0;
   for (int tile = blockIdx.x; tile < count; tile += gridDim.x) {
-    const int m0 = M * (tile / (3072 / N));
-    const int n0 = N * (tile % (3072 / N));
+    const int m0 = M * (coords(tile).x);
+    const int n0 = N * (coords(tile).y);
     // Only the persistent half SwiGLU uses half accumulation. QKVG
     // and the FP8 SwiGLU retain the original FP32 accumulators.
     constexpr bool narrow = Swi && !E8;
@@ -1469,11 +1482,12 @@ tokenProductK(const __grid_constant__ TokenP<Swi || Transpose> p, half* out, flo
 // wave. A fourth TMA stage and the output fit together in 227456 B.
 inline void launchQkv144(const half* x, const half* w, half* out, int rows) {
   constexpr int smem = 4 * (144 + 192) * 128 + 144 * 192 * 2 + 128;
-  static LF_TLS bool ready = false;
-  auto kernel = tokenProductK<false, false, true, true>;
-  if (!ready) {
+  const bool rotate = (rows + 143) / 144 % 7 == 0 && !getenv("AF3_DISABLE_QKV_ROTATE");
+  static LF_TLS bool ready[2] = {};
+  auto kernel = rotate ? tokenProductK<false, false, true, true, true> : tokenProductK<false, false, true, true>;
+  if (!ready[rotate]) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    ready = true;
+    ready[rotate] = true;
   }
   CtP p{};
   p.M = rows;
