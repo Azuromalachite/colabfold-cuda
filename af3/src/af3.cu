@@ -731,7 +731,7 @@ static int foldMain(int argc, char** argv) {
       // An eligibility estimate: the sampler may still decline its loop graph later - usePre / preLevels, alignment (sampler.cuh) -
       // and then this fold's eager fork costs its per-step replays the old penalty; Bench7's folds all take the loop)
       ST_EAGER_LOOP = diffLoopOn && GRAPHS && !STAGES && framesDir.empty() && diffusion.motifFile.empty() && !diffusion.multistep &&
-                      !M.flag("trunk.dialect.realignSampler") && steps >= 2 && mg::WORLD == 1 && !proc().noFp8;
+                      !M.flag("trunk.dialect.realignSampler") && steps >= 2 && mg::WORLD == 1 && (fp8TriHopper() || fp8Tensor());
 #else
       ST_EAGER_LOOP = false;
 #endif

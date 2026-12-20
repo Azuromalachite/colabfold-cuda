@@ -154,6 +154,7 @@ struct ProcessSettings {
   bool noFp8 = false;            // --no-fp8: no FP8 form on any card (fp8Tensor() false)
   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
   bool f32 = false;              // --f32 (left in argv for the port's parser): the float32 reference arm - no FP8 form
+  bool hopperFp8 = false;        // --approx[=1|2] at start-up (left in argv): the Hopper e4m3 forms (fp8TriHopper)
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
 inline const ProcessSettings& proc() { return processSettingsHeld(); }
@@ -192,7 +193,10 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
     else if (!strcmp(argv[i], "--fast")) noteFastRetired();
     else if (!strcmp(argv[i], "--f32")) { s.f32 = true; argv[kept++] = argv[i]; }
     else if (!strcmp(argv[i], "--exact")) { s.f32 = true; argv[kept++] = const_cast<char*>("--f32"); }   // (--f32's old name)
-    else argv[kept++] = argv[i];
+    else {
+      if (!strcmp(argv[i], "--approx") || !strcmp(argv[i], "--approx=1") || !strcmp(argv[i], "--approx=2")) s.hopperFp8 = true;
+      argv[kept++] = argv[i];
+    }
   }
   argc = kept;
   argv[argc] = nullptr;
@@ -2170,8 +2174,11 @@ inline void trunkPdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem,
 // are at 64 too, the trunk 38.7 / 41.1 / 59.8 ms.)
 inline int h90TriMin() { static const int m = getenv("AF3_TRI_MIN") ? atoi(getenv("AF3_TRI_MIN")) : 64; return m; }
 inline int h90Min() { static const int m = getenv("AF3_H90_MIN") ? atoi(getenv("AF3_H90_MIN")) : 64; return m; }
+// 🔴 OPT-IN (--approx at start-up): on an H100 the e4m3 forms doubled boltz-2's RMSD to the float32 fold (9g2g 1.06 -> 2.04 A,
+// 8ivx 0.81 -> 2.14) and chai-1's 9g2g read 4.75 A for 0.61, |dpTM| 0.095 - an approximation, so behind --approx as the
+// precision policy has every one. It is the process's (its buffers are laid out for it), so a served job's --approx leaves it
 inline bool fp8TriHopper() {
-  static const bool on = !proc().noFp8 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
+  static const bool on = proc().hopperFp8 && !proc().noFp8 && !proc().f32 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
   return on;
 }
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
