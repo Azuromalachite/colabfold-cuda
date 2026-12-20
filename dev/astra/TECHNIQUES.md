@@ -1214,7 +1214,7 @@ tile sets the threshold. This check excludes MMA rounding and the
 value-weighted numerator. A nonfinite result stops the run and
 reports how to retry with `AF3_DISABLE_SCALED_QUAD=1`.
 
-For half QKVG with 22 query tiles, the scaled path processes
+For half QKVG with 22 query tiles, the original scaled path used
 360 rows per launch. The maps advance by the row offset, and each
 launch uses the same bias. Clear the scaled-value flag only after
 the last slice. Check the final partial slice as well as a full one.
@@ -2147,7 +2147,7 @@ matched at each point. Both pairs improved in each case.
 | 1400 | 16-bit | 19913.60 | 19596.45 | 317.15 |
 | 1400 | 16-bit approx | 18137.50 | 17742.15 | 395.35 |
 
-At 1345–1400 the production approximate kernel slices the row
+At 1345–1400 the approximate kernel in this experiment sliced the row
 dimension into groups of at most 360. The standalone comparison
 above uses the entire row dimension. On a traced 1400-token fold
 both production orders launched 4736 attention kernels. Grouping
@@ -7584,3 +7584,39 @@ stock seeds. Fitting the four complete 261-residue repeats separately
 gave 0.45 Å versus 0.55 Å. The final 228 residues gave 0.51 Å
 versus 0.61 Å. Preserve the global and confidence diagnostics
 alongside the local fits.
+
+### One FP16 grid launch per orientation at 1,345–1,400 tokens
+
+The 114-SM H100 PCIe now groups the four heads of a row group
+together. Rechecking the earlier 360-row override with this schedule
+showed a benefit from removing it. At 1,400 tokens the old launches
+covered 360 + 360 + 360 + 320 rows. The new launch covers all
+1,400. This only changes the scaled FP16 grid path. It leaves the
+projection admission check for short final chunks unchanged.
+
+On this 350 W card with CUDA 12.8, the grid microbenchmark matched
+output bytes for every length in 1,345–1,400 at both denominator
+scales, plus packed K/V for multiples of four. Of the 140 shape,
+layout and scale combinations, 22 were timed at six lengths.
+The full grid was 1.016–1.038× faster with geometric mean 1.026×.
+Pairing the two final queries across eight rows helped at 864 and
+1,120 in isolation but lost at 600. At 1,400 the existing kernel
+on the full grid beat the paired variants tested.
+
+At 1,400 tokens with `--approx --no-fp8`, five samples and 200
+steps, a test binary switched the row limit at runtime. Warm
+ABBA-BAAB comparisons matched all 19 files per request against
+d7bd9604. AF3 with ten recycles averaged 17,377.98 → 17,336.68 ms
+internal fold time. OpenBind-0 with three recycles averaged
+8,331.65 → 8,311.58 ms wall time, with drift across the run.
+
+For a separate profiled ten-recycle OpenBind-0 ABBA comparison,
+CUPTI counted 4,736 → 1,184 launches of `streamRows16_4x4K`.
+Their combined time fell from 5,448.48 to 5,386.33 ms. The two
+orientations averaged 4.55 ms per full launch. The QK and PV
+compute floor at 743 TFLOP/s is 2.15 ms for four heads, 1,400
+rows, 1,408 padded query and key positions and 32 + 40 channels.
+The measured time was 2.11× this floor. Total fold time fell
+from 17,543.85 to 17,500.25 ms. Another ten-recycle test at 1,368
+tokens averaged 17,053.63 → 17,001.85 ms over four alternating
+groups of three calls, excluding the first call of each group.

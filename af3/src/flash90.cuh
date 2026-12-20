@@ -1569,16 +1569,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   if (!attr) { CK(cudaFuncSetAttribute((flash90K<R, NST, OT, MB, D>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attr = true; }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const bool rb = !(getenv("AF3_FL_RB") && !atoi(getenv("AF3_FL_RB")));
-  size_t per = (size_t)1 << 20;
-#ifdef LF_AF3_RING
-  // Bound the QKVG working set for the 22-query-tile scaled path.
-  // Each slice reuses the same bias and advances the Q/K/V and output maps.
-  if constexpr (D == 32 && R == 4 && NST == 3 && MB == 1 && std::is_same_v<OT, half>) {
-    if (scaledQuad && rb && sms == 114 && heads == 4 && rows == (size_t)n &&
-        n >= 1345 && n <= 1400 && GATE_OUT.in && GATE_OUT.scaledV && !GATE_OUT.k8)
-      per = 360;
-  }
-#endif
+  // The 114-SM row-head schedule can cover the full 22-tile grid
+  // in one launch. Keep the general limit for very large batches.
+  constexpr size_t per = (size_t)1 << 20;
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
     Params p;
@@ -1648,7 +1641,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           if (obScale32) p.denom16 = 0x28002800u;  // half2(1/32)
           p.items = ((qt1 + 3) / 4) * rg4 * heads;
           if (GATE_OUT.packed16) {
-            // The 360-row slices start on four-row group boundaries.
+            // Packed K/V starts on a four-row group boundary.
             const uint64_t nt = (n + 63) / 64;
             p.mk8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, GATE_OUT.packed16 + at * nt * 32768,
                                 {128, 256, r * nt}, {128, 32768}, {128, 256, 1}, CU_TENSOR_MAP_SWIZZLE_NONE);
