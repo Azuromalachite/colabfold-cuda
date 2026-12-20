@@ -180,6 +180,61 @@ __global__ void expectationK(const float* logits, float* out, const float* mask,
   if (out2) out2[r] = weighted2 / total * scale;
 }
 
+// Fuse the three 64-bin expectations as in NEON 07daddce. A half warp
+// loads each row contiguously, then one thread accumulates that row in
+// bin order. The extra float4 rotates shared banks between adjacent rows.
+__global__ void paeTm64K(const float* __restrict__ logits, float* __restrict__ paeOut,
+                          const float* __restrict__ mask, size_t rows, size_t r0, int n,
+                          const float* __restrict__ centres, float* __restrict__ tmOut,
+                          const float* __restrict__ perBin, float* __restrict__ tmChainOut,
+                          const int* __restrict__ chainOf, int nc, const float* __restrict__ tables) {
+  constexpr int B = 64;
+  const size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  __shared__ float4 tile[B][17];
+  const int t = threadIdx.x;
+#pragma unroll
+  for (int i = 0; i < B; i += B / 16) {
+    const int row = i + t / 16;
+    const size_t j = (size_t)blockIdx.x * B + row;
+    if (j < rows) {
+      auto src = reinterpret_cast<const float4*>(logits + j * 64) + (t & 15);
+      tile[row][t & 15] = *src;
+    }
+  }
+  __syncthreads();
+  if (r >= rows) return;
+  const float4* l0 = tile[t];
+  float mx = -INFINITY;
+  float4 reg[16];
+#pragma unroll
+  for (int k = 0; k < 16; ++k) {
+    float4 a = reg[k] = l0[k];
+    mx = fmaxf(mx, a.x); mx = fmaxf(mx, a.y); mx = fmaxf(mx, a.z); mx = fmaxf(mx, a.w);
+  }
+  const size_t p = r0 + r;
+  const int ca = chainOf[p / n], cb = chainOf[p % n];
+  const bool hasChain = (ca >= 0 && cb >= 0);
+  const float4* c1 = reinterpret_cast<const float4*>(centres);
+  const float4* c2 = reinterpret_cast<const float4*>(perBin);
+  const float4* ct = hasChain ? reinterpret_cast<const float4*>(tables + ((size_t)ca * nc + cb) * 64) : nullptr;
+  float total = 0.f, weighted = 0.f, weighted2 = 0.f, wChain = 0.f;
+#pragma unroll
+  for (int k = 0; k < 16; ++k) {
+    float4 a = reg[k], c = c1[k], d = c2[k];
+    float p0 = expf(a.x - mx); total += p0; weighted += p0 * c.x; weighted2 += p0 * d.x;
+    float p1 = expf(a.y - mx); total += p1; weighted += p1 * c.y; weighted2 += p1 * d.y;
+    float p2 = expf(a.z - mx); total += p2; weighted += p2 * c.z; weighted2 += p2 * d.z;
+    float p3 = expf(a.w - mx); total += p3; weighted += p3 * c.w; weighted2 += p3 * d.w;
+    if (ct) {
+      float4 w = ct[k];
+      wChain += p0 * w.x; wChain += p1 * w.y; wChain += p2 * w.z; wChain += p3 * w.w;
+    }
+  }
+  paeOut[r] = weighted / total * (mask ? mask[r] : 1.f);
+  tmOut[r] = weighted2 / total;
+  tmChainOut[r] = hasChain ? (wChain / total) : 0.f;
+}
+
 inline LF_TLS bool CONF_HALF = false;   // the head's four pairformer blocks in f16
 // rf3's parameter-free LayerNorm over a WHOLE tensor, real rows only (mask per row), the mean
 // and variance over `vendorWidth` columns (wider than C: the extra ones zero, each adding mean^2).
@@ -804,6 +859,18 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     co = chainTmTables(M.i("batch.asymId"), hostSeqMask(seqMask, n, seqBuf), n, dCentresBuf, NB, "conf.others", true);
     tmOthers = scratch<float>("conf.tmOthers", pairs);
   }
+  const bool fusePae = CONF_HALF && hopperKernels() && !needPde && !tmOthers &&
+                       !getenv("AF3_DISABLE_PAE_TM");
+  auto reducePae = [&](size_t r0, size_t cnt) {
+    if (fusePae) {
+      paeTm64K<<<(cnt + 63) / 64, 64, 0, STREAM>>>(logits, pae + r0, pairMask + r0, cnt, r0, n,
+          dCentres, tmTerm + r0, dPerBin, tmChain + r0, ct.chainOf, ct.nc, ct.tables);
+      return;
+    }
+    expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pae + r0, pairMask + r0, cnt, NB, dCentres, 0, 1.f, tmTerm + r0, dPerBin);
+    tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmChain + r0, cnt, r0, n, NB, ct.chainOf, ct.nc, ct.tables);
+    if (tmOthers) tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmOthers + r0, cnt, r0, n, NB, co.chainOf, co.nc, co.tables);
+  };
   if (chunked) {
     // the PDE: AF3 symmetrises AFTER the projection (expectation of l_ij + l_ji), protenix2 and boltz2 before it
     // (LN(z + z^T) W). Chunked, AF3's form is taken through linearity, W LN(z_ij) + W LN(z_ji) = W (LN(z_ij) +
@@ -838,9 +905,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
       size_t cnt = std::min(rowsPer, pairs - r0);
       chunkLogits(headNorm(ownRows(r0, cnt), ln, cnt, C, "paeLogitsLn"), r0, cnt, "paeLogits", "paeInterLogits");
-      expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pae + r0, pairMask + r0, cnt, NB, dCentres, 0, 1.f, tmTerm + r0, dPerBin);
-      tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmChain + r0, cnt, r0, n, NB, ct.chainOf, ct.nc, ct.tables);
-      if (tmOthers) tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmOthers + r0, cnt, r0, n, NB, co.chainOf, co.nc, co.tables);
+      reducePae(r0, cnt);
     }
   } else {
     if (needPde) {
@@ -855,9 +920,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       expectationK<<<blocks(pairs), 256, 0, STREAM>>>(logits, pde, pairMask, pairs, NB, dCentres, preSym ? 0 : n, 1.f);
     }
     project(headNorm(pair, ln, pairs, C, "paeLogitsLn"), "paeLogits", "paeInterLogits");
-    expectationK<<<blocks(pairs), 256, 0, STREAM>>>(logits, pae, pairMask, pairs, NB, dCentres, 0, 1.f, tmTerm, dPerBin);
-    tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmChain, pairs, 0, n, NB, ct.chainOf, ct.nc, ct.tables);
-    if (tmOthers) tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmOthers, pairs, 0, n, NB, co.chainOf, co.nc, co.tables);
+    reducePae(0, pairs);
   }
   // pTM and ipTM off the PAE logits: per pair the expected TM term, then the best anchor's
   // mean over the pairs it selects (ipTM: other chains only). shared/heads/tm-score.js.

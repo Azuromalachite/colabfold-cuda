@@ -5757,3 +5757,107 @@ All 532 outputs matched 6c534c9e.
 | 1400 | 33648.50 | 16561.95 | 19357.45 | 12901.95 | 17398.80 |
 | Geomean | 1.0000× | 1.9173× | 1.6572× | 2.2374× | 1.7648× |
 | Change vs 6c534c9e | | -0.10% | +0.11% | -0.14% | -0.11% |
+
+### Share one softmax across PAE and TM scores
+
+The confidence head needs three expectations from the same
+64 aligned-error logits. Reuse NEON's 07daddce single-pass idea.
+A half warp reads one row contiguously into shared memory. Pad
+the row to 17 float4 values to distribute adjacent rows across
+banks. After the barrier, each thread reads a row and accumulates
+all three sums in the original bin order. Masked chain IDs still
+yield a zero chain score. Chunk offsets only affect chain lookup.
+
+Use this on Hopper with the fast confidence head when PDE and
+the extra other-chain table are absent. Set `AF3_DISABLE_PAE_TM=1`
+to use the original two kernels. No new approximation is involved.
+The sharded gather keeps its existing path.
+
+#### Reproduce the kernel check
+
+Extract the kernels into a temporary header to avoid compiling
+the full model. The probe checks every output byte, including
+unchanged padding. For large inputs it times a single chunk of
+524,288 pairs at the last possible offset.
+
+```bash
+d=$(mktemp -d)
+sed -n '/^__global__ void tmChainK(/,/^inline LF_TLS bool CONF_HALF/{ /^inline LF_TLS bool CONF_HALF/!p; }' \
+  af3/src/confidence.cuh > "$d/pae_tm_kernels.cuh"
+nvcc -arch=sm_90a -O1 -std=c++17 --use_fast_math -I"$d" \
+  dev/probes/pae_tm.cu -o "$d/pae_tm"
+"$d/pae_tm"
+```
+
+All 13 cases matched, including the 2,048 and 4,096 token offsets.
+At 1,400 tokens the last window took 87.67 µs vs 513.73 µs for
+the two kernels. Reading 128 MiB of logits at 1.949 TB/s takes
+68.87 µs, a read-only floor. The fused kernel took 1.27× that time.
+Most of the gain comes from fusion. A separate trial at this size
+measured 90.97 µs with direct float4 loads, 87.79 µs with the
+64-row shared tile, and 86.49 µs with WARP's 32-row asynchronous
+tile. At 40,000 pairs the respective times were 9.83, 6.67 and
+7.22 µs. Keep the ordinary shared loads for simplicity.
+
+#### Paired wall tests
+
+Each arm used the same executable with the switch above controlling
+the reduction. Warm each worker once, then run BAABABBA. All files
+matched 6b13e5b5. Positive savings in ms favor the fused version.
+At 1,400 tokens both models saved about 3 ms in confidence. Trunk
+and diffusion noise is often larger than the total saving, especially
+at shorter lengths. The 200-token OB0 gain came from the trunk.
+
+| Model | Tokens | Mode | Separate wall | Fused wall | Confidence saved | Wall saved |
+|---|---:|---|---:|---:|---:|---:|
+| OB0 | 200 | 8-bit default | 429.45 | 425.86 | -0.08 | 3.59 |
+| OB0 | 400 | 8-bit approx | 839.32 | 840.33 | 0.3 | -1.01 |
+| OB0 | 600 | 16-bit default | 1952.85 | 1953.46 | 0.8 | -0.61 |
+| OB0 | 800 | 8-bit default | 2728.05 | 2728.18 | 1.1 | -0.13 |
+| OB0 | 1000 | 8-bit approx | 3242.84 | 3239.59 | 0.62 | 3.25 |
+| OB0 | 1200 | 16-bit approx | 6174.49 | 6166.39 | 1.73 | 8.1 |
+| OB0 | 1400 | 8-bit approx | 6083.97 | 6081.34 | 3.05 | 2.62 |
+| AF3 | 400 | 8-bit default | 1436.64 | 1435.28 | 0.03 | 1.36 |
+| AF3 | 800 | 8-bit approx | 4193.56 | 4190.48 | 0.33 | 3.08 |
+| AF3 | 1400 | 8-bit approx | 12990.34 | 12988.28 | 2.97 | 2.06 |
+
+#### OB0 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB wall time in ms, seed 1,
+three recycles, 200 diffusion steps, five samples and 1,024 MSA
+rows. Mean of two timed calls after one warmup. Main is 28175e1d.
+All 532 outputs and all 123 ATP control files matched 6b13e5b5.
+AF2, EF2 and AF3 gates and 39 unit tests passed. The measured
+geomean gains were 0.15%, 0.38%, 0.16% and 0.14% in column
+order. The 16-bit control had a slow wall request at 400 tokens
+in the previous sweep, so the 0.38% includes that variation.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 425.33 | 481.19 | 410.03 | 476.39 |
+| 400 | 1643.77 | 934.94 | 1089.89 | 850.16 | 1066.12 |
+| 600 | 3106.51 | 1703.24 | 1952.53 | 1435.33 | 1839.82 |
+| 800 | 5164.52 | 2753.52 | 3167.21 | 2245.82 | 2922.63 |
+| 1000 | 7938.60 | 4085.68 | 4701.86 | 3241.44 | 4304.55 |
+| 1200 | 11492.65 | 5862.47 | 6766.43 | 4536.71 | 6171.72 |
+| 1400 | 16152.59 | 8002.39 | 9366.52 | 6077.82 | 8460.31 |
+| Geomean | 1.0000× | 1.8501× | 1.6050× | 2.2180× | 1.7126× |
+
+#### AF3 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 outputs matched 6b13e5b5.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 556.70 | 627.10 | 538.90 | 625.10 |
+| 400 | 2683.30 | 1429.20 | 1669.70 | 1386.40 | 1651.30 |
+| 600 | 5493.60 | 2866.45 | 3333.75 | 2490.75 | 3129.85 |
+| 800 | 9790.20 | 4992.10 | 5826.40 | 4164.05 | 5403.85 |
+| 1000 | 15623.00 | 7838.30 | 9116.75 | 6335.40 | 8300.90 |
+| 1200 | 23465.00 | 11812.45 | 13701.00 | 9401.45 | 12367.60 |
+| 1400 | 33648.50 | 16553.65 | 19338.55 | 12893.20 | 17388.30 |
+| Geomean | 1.0000× | 1.9200× | 1.6561× | 2.2390× | 1.7673× |
+| Change vs 6b13e5b5 | | +0.14% | -0.07% | +0.07% | +0.14% |
