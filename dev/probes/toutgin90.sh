@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Run with bash dev/probes/toutgin90.sh [--column|--ring|--bridge|--input|--pack|--chain|--row-fold|--row-layout|--row-default|--row-half|--mixed-row|--mixed-column] [length ...] on Hopper.
+# Run with bash dev/probes/toutgin90.sh [--column|--ring|--bridge|--bridge-quad|--input|--pack|--chain|--row-fold|--row-layout|--row-default|--row-half|--mixed-row|--mixed-column] [length ...] on Hopper.
 # TOUT_REF=HEAD bash dev/probes/toutgin90.sh --row-layout 200 400 600 800 1000 1200 1400
+# --bridge-quad times the packed eight-bit bridge with both LayerNorm weight layouts.
 # --mixed-row and --mixed-column compare packed FP8 keys and FP16 values to the strided layout.
 # --row-half checks compact FP16 Q and packed K/V in both modes on a 114-SM H100.
 # --row-layout checks the 114-SM 8-bit approximate projection against a compatible revision.
@@ -79,6 +80,15 @@ elif [[ ${1:-} == --input || ${1:-} == --pack ]]; then
       af3/src/tin90.cuh >"$d/control.cuh"
     grep -q 'inline bool threeGroups()' "$d/control.cuh"
   fi
+elif [[ ${1:-} == --bridge-quad ]]; then
+  mode=$1
+  shift
+  if (( $# == 0 )); then set -- 600 800 1000 1200 1400; fi
+  flags=(-DCHECK_BRIDGE -DCHECK_QUAD -DLF_AF3_RING)
+  opt=-O1
+  bits=(8)
+  sed -n '/^template<bool Perm32 = false>/,/^}/p' af3/src/pair_tc5.cuh >"$d/bridge_weights.cuh"
+  sed -n '/^inline bool capturingNow()/,/^}/p' af3/src/common.cuh >"$d/capture.cuh"
 elif [[ ${1:-} == --bridge ]]; then
   shift
   flags=(-DCHECK_BRIDGE)
@@ -158,6 +168,10 @@ if [[ ${mode:-} == --pack ]]; then
 fi
 if (( $# == 0 )); then set -- 261 390 522 600; fi
 for n in "$@"; do
+  if [[ $mode == --bridge-quad ]]; then
+    for fold in 0 1; do PROBE_FOLD=$fold "$d/probe" "$n" 8; done
+    continue
+  fi
   if [[ $mode == --row-half ]]; then
     env -u PROBE_APPROX "$d/probe" "$n" 16
     PROBE_APPROX=1 "$d/probe" "$n" 16

@@ -59,7 +59,7 @@ TR90_DEVI void chainRS128(float (&acc)[64], const uint32_t (&af)[8][4], uint64_t
 }
 #endif
 
-template <bool K8, bool Q8, typename PT = ParamsGG, bool RETAIN = false, bool PREFETCH = false, bool FOLD = false>
+template <bool K8, bool Q8, typename PT = ParamsGG, bool RETAIN = false, bool PREFETCH = false, bool FOLD = false, bool QUAD = false>
 __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   using namespace tr90;
@@ -171,11 +171,44 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
 
   uint32_t xr0[16], xr1[16];   // the gathered tile's words, as phase 1b reads them
-  auto loadX = [&] {
+  // A warp owns two rows per four-lane group in the WGMMA layout.
+  auto quadStats = [](const uint32_t (&x0)[16], const uint32_t (&x1)[16],
+                      float& m0, float& m1, float& i0, float& i1) {
+    float s0 = 0.f, s1 = 0.f;
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
-      const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXY + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
-      xr0[nb] = r0[0]; xr1[nb] = r0[8 * 128 / 4];
+      s0 += bflo(x0[nb]) + bfhi(x0[nb]); s1 += bflo(x1[nb]) + bfhi(x1[nb]);
+    }
+    s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+    s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+    m0 = s0 * (1.f / 128.f); m1 = s1 * (1.f / 128.f);
+    float v0 = 0.f, v1 = 0.f;
+#pragma unroll
+    for (int nb = 0; nb < 16; ++nb) {
+      const float a = bflo(x0[nb]) - m0, b = bfhi(x0[nb]) - m0, c = bflo(x1[nb]) - m1, d = bfhi(x1[nb]) - m1;
+      v0 = fmaf(a, a, v0); v0 = fmaf(b, b, v0); v1 = fmaf(c, c, v1); v1 = fmaf(d, d, v1);
+    }
+    v0 += __shfl_xor_sync(0xffffffffu, v0, 1); v0 += __shfl_xor_sync(0xffffffffu, v0, 2);
+    v1 += __shfl_xor_sync(0xffffffffu, v1, 1); v1 += __shfl_xor_sync(0xffffffffu, v1, 2);
+    i0 = rsqrtf(v0 * (1.f / 128.f) + 1e-5f); i1 = rsqrtf(v1 * (1.f / 128.f) + 1e-5f);
+  };
+  auto loadX = [&] {
+    if constexpr (QUAD) {
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const uint32_t row = 16 * wiw + (lane & 15);
+        const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
+        const uint32_t ptr = su(sXY) + (u >> 2) * 8192 + swz(row, col);
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(xr0[2 * u]), "=r"(xr1[2 * u]), "=r"(xr0[2 * u + 1]), "=r"(xr1[2 * u + 1])
+                     : "r"(ptr) : "memory");
+      }
+    } else {
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXY + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
+        xr0[nb] = r0[0]; xr1[nb] = r0[8 * 128 / 4];
+      }
     }
   };
   for (int k = 0; k < nIter; ++k) {
@@ -199,23 +232,8 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
                      : "=r"(x0[2 * u]), "=r"(x1[2 * u]), "=r"(x0[2 * u + 1]), "=r"(x1[2 * u + 1])
                      : "r"(ptr) : "memory");
       }
-      float s0 = 0.f, s1 = 0.f;
-#pragma unroll
-      for (int nb = 0; nb < 16; ++nb) {
-        s0 += bflo(x0[nb]) + bfhi(x0[nb]); s1 += bflo(x1[nb]) + bfhi(x1[nb]);
-      }
-      s0 += __shfl_xor_sync(0xffffffffu, s0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
-      s1 += __shfl_xor_sync(0xffffffffu, s1, 1); s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
-      const float m0 = s0 * (1.f / 128.f), m1 = s1 * (1.f / 128.f);
-      float v0 = 0.f, v1 = 0.f;
-#pragma unroll
-      for (int nb = 0; nb < 16; ++nb) {
-        const float a = bflo(x0[nb]) - m0, b = bfhi(x0[nb]) - m0, c = bflo(x1[nb]) - m1, d = bfhi(x1[nb]) - m1;
-        v0 = fmaf(a, a, v0); v0 = fmaf(b, b, v0); v1 = fmaf(c, c, v1); v1 = fmaf(d, d, v1);
-      }
-      v0 += __shfl_xor_sync(0xffffffffu, v0, 1); v0 += __shfl_xor_sync(0xffffffffu, v0, 2);
-      v1 += __shfl_xor_sync(0xffffffffu, v1, 1); v1 += __shfl_xor_sync(0xffffffffu, v1, 2);
-      const float i0 = rsqrtf(v0 * (1.f / 128.f) + 1e-5f), i1 = rsqrtf(v1 * (1.f / 128.f) + 1e-5f);
+      float m0, m1, i0, i1;
+      quadStats(x0, x1, m0, m1, i0, i1);
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         if constexpr (FOLD) {
@@ -285,8 +303,19 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       uint32_t* r1 = r0 + 8 * 128 / 4;
       const uint32_t n0 = packB(bflo(x0[nb]) + accA[4 * nb],     bfhi(x0[nb]) + accA[4 * nb + 1]);
       const uint32_t n1 = packB(bflo(x1[nb]) + accA[4 * nb + 2], bfhi(x1[nb]) + accA[4 * nb + 3]);
-      *r0 = n0; *r1 = n1;
+      if constexpr (!QUAD) { *r0 = n0; *r1 = n1; }
       p0[nb] = n0; p1[nb] = n1;
+    }
+    if constexpr (QUAD) {
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const uint32_t row = 16 * wiw + (lane & 15);
+        const uint32_t col = (u & 3) * 32 + (lane >> 4) * 16;
+        const uint32_t ptr = sPu + (u >> 2) * 8192 + swz(row, col);
+        asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                     :: "r"(ptr), "r"(p0[2 * u]), "r"(p1[2 * u]), "r"(p0[2 * u + 1]), "r"(p1[2 * u + 1])
+                     : "memory");
+      }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + cw);
@@ -311,36 +340,42 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
       asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
     }
 
-    // Match gin90's half-warp LayerNorm on the rounded pair.
     {
-      const int l16 = lane & 15;
-      float savedM = 0.f, savedR = 0.f;
+      float m0, m1, i0, i1;
+      if constexpr (QUAD) {
+        // Reuse the BF16-rounded registers. This changes FP32 reduction order.
+        quadStats(p0, p1, m0, m1, i0, i1);
+      } else {
+        // Match gin90's half-warp LayerNorm on the rounded pair.
+        const int l16 = lane & 15;
+        float savedM = 0.f, savedR = 0.f;
 #pragma unroll
-      for (int u = 0; u < 8; ++u) {
-        const int row = 16 * wiw + u + (lane >> 4) * 8;
-        const uint32_t off = (l16 >> 3) * 8192 + swz(row, (l16 & 7) * 16);
-        const uint4 x = *reinterpret_cast<const uint4*>(sP + off);
-        const float v[8] = {bflo(x.x), bfhi(x.x), bflo(x.y), bfhi(x.y),
-                            bflo(x.z), bfhi(x.z), bflo(x.w), bfhi(x.w)};
-        float sum = 0.f;
+        for (int u = 0; u < 8; ++u) {
+          const int row = 16 * wiw + u + (lane >> 4) * 8;
+          const uint32_t off = (l16 >> 3) * 8192 + swz(row, (l16 & 7) * 16);
+          const uint4 x = *reinterpret_cast<const uint4*>(sP + off);
+          const float v[8] = {bflo(x.x), bfhi(x.x), bflo(x.y), bfhi(x.y),
+                              bflo(x.z), bfhi(x.z), bflo(x.w), bfhi(x.w)};
+          float sum = 0.f;
 #pragma unroll
-        for (int e = 0; e < 8; ++e) sum += v[e];
+          for (int e = 0; e < 8; ++e) sum += v[e];
 #pragma unroll
-        for (int delta = 8; delta; delta >>= 1) sum += __shfl_xor_sync(~0u, sum, delta);
-        const float mean = sum * (1.f / 128);
-        float ss = 0.f;
+          for (int delta = 8; delta; delta >>= 1) sum += __shfl_xor_sync(~0u, sum, delta);
+          const float mean = sum * (1.f / 128);
+          float ss = 0.f;
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-          const float d = v[e] - mean;
-          ss = fmaf(d, d, ss);
+          for (int e = 0; e < 8; ++e) {
+            const float d = v[e] - mean;
+            ss = fmaf(d, d, ss);
+          }
+#pragma unroll
+          for (int delta = 8; delta; delta >>= 1) ss += __shfl_xor_sync(~0u, ss, delta);
+          const float inv = rsqrtf(ss * (1.f / 128) + 1e-5f);
+          if (l16 == u) { savedM = mean; savedR = inv; }
         }
-#pragma unroll
-        for (int delta = 8; delta; delta >>= 1) ss += __shfl_xor_sync(~0u, ss, delta);
-        const float inv = rsqrtf(ss * (1.f / 128) + 1e-5f);
-        if (l16 == u) { savedM = mean; savedR = inv; }
+        m0 = __shfl_sync(~0u, savedM, g); m1 = __shfl_sync(~0u, savedM, g + 16);
+        i0 = __shfl_sync(~0u, savedR, g); i1 = __shfl_sync(~0u, savedR, g + 16);
       }
-      const float m0 = __shfl_sync(~0u, savedM, g), m1 = __shfl_sync(~0u, savedM, g + 16);
-      const float i0 = __shfl_sync(~0u, savedR, g), i1 = __shfl_sync(~0u, savedR, g + 16);
 #pragma unroll
       for (int nb = 0; nb < 16; ++nb) {
         if constexpr (FOLD) {
@@ -529,14 +564,14 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #endif
 }
 
-template <bool K8, bool Q8, bool RETAIN, bool PREFETCH = RETAIN, bool FOLD = false, class P>
+template <bool K8, bool Q8, bool RETAIN, bool PREFETCH = RETAIN, bool FOLD = false, bool QUAD = false, class P>
 inline void launchGG(const P& p, unsigned grid) {
   static LF_TLS bool attr = false;
   if (!attr) {
-    smemAttrNamed((goutgGin90K<K8, Q8, P, RETAIN, PREFETCH, FOLD>), (size_t)LayGG::SMEM, "gout90::goutgGin90K");
+    smemAttrNamed((goutgGin90K<K8, Q8, P, RETAIN, PREFETCH, FOLD, QUAD>), (size_t)LayGG::SMEM, "gout90::goutgGin90K");
     attr = true;
   }
-  goutgGin90K<K8, Q8, P, RETAIN, PREFETCH, FOLD><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
+  goutgGin90K<K8, Q8, P, RETAIN, PREFETCH, FOLD, QUAD><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
 }
 
 inline LF_TLS bool foldBridge = false;
@@ -670,6 +705,12 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
     const uint64_t tiles = (n + 63) / 64;
     col.transposedV = go.transposedV;
     fillBase(p, tiles, n * tiles);
+#ifdef LF_AF3_RING
+    if (fl90::approx && sms == 114 && p.packed && !getenv("AF3_DISABLE_GG_QUAD")) {
+      if (fold) launchGG<true, true, false, true, true, true>(p, sms);
+      else launchGG<true, true, false, true, false, true>(p, sms);
+    } else
+#endif
     if (fold) launchGG<true, true, false, true, true>(p, sms);
     else launchGG<true, true, false, true>(p, sms);
     col.k8 = k8; col.q8 = q8; col.done = true;

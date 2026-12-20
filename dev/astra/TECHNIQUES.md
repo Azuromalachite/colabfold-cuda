@@ -6650,3 +6650,127 @@ All 19 outputs matched dd4bc1ea.
 | 1400 | 33648.50 | 16337.95 | 19310.45 | 12748.90 | 17363.15 |
 | Geomean | 1.0000× | 1.9401× | 1.6597× | 2.2559× | 1.7698× |
 | Change vs dd4bc1ea | | -0.02% | -0.02% | -0.08% | -0.11% |
+
+### Reuse the updated pair for column LayerNorm
+
+In the fused row output and column input kernel, each four-lane
+group already has two full BF16 rows after the residual update.
+The old path reloaded them from shared memory to reduce each row
+with 16 lanes. The new one keeps both rows in registers and uses
+the same two-pass FP32 reduction as the first LayerNorm. It also
+moves the gathered input and residual in groups of four matrices
+with `ldmatrix` and `stmatrix`. These transfers alone gave 0.999×
+on the packed path and 1.006× with folded weights in an early probe.
+
+The reduction order changes, so this applies only to 8-bit
+`--approx` on 114-SM Hopper with packed column K/V and transposed
+values. The default, 16-bit and ligand paths keep the old reduction.
+Set `AF3_DISABLE_GG_QUAD=1` to restore it for a paired comparison.
+
+#### Isolated kernel
+
+Run `bash dev/probes/toutgin90.sh --bridge-quad` with the GPU
+idle. The two arms use identical value scaling. The probe checks
+the entire updated pair byte for byte and reports changes in the
+projected QKV and bias. The synthetic timing is the median of the
+last 20 of 80 alternating rounds, eight launches per arm per round.
+Geometric mean speedups were 1.085× with the AF3 layout and 1.036×
+with the folded OB0 layout. Both variants had zero stack and local
+bytes in the full binary. The new paths used 254 and 247 registers
+per thread respectively.
+
+The cold HBM estimate counts 512 bytes read per pair position
+(pair and gathered input), 392 bytes written (pair, Q and four
+bias values) and 256 bytes written per padded position for K/V.
+It uses 1,949 GB/s reads and 1,986 GB/s writes and assumes cached
+weights. At 1,400 tokens, the five padded 128-by-128 projections
+and the 128-by-8 bias product take at least 440 µs at 743 TFLOP/s.
+The HBM estimate is larger. Cache hits can reduce the traffic.
+
+| Tokens | AF3 old → new (µs) | OB0 old → new (µs) | HBM estimate (µs) | New / estimate AF3, OB0 |
+|---:|---:|---:|---:|---:|
+| 600 | 311.14 → 294.44 | 294.81 → 289.23 | 215.1 | 1.37×, 1.34× |
+| 800 | 537.13 → 500.27 | 493.64 → 484.51 | 380.2 | 1.32×, 1.27× |
+| 1000 | 894.01 → 809.02 | 811.16 → 767.18 | 592.1 | 1.37×, 1.30× |
+| 1200 | 1182.07 → 1087.54 | 1126.48 → 1071.03 | 850.6 | 1.28×, 1.26× |
+| 1400 | 1653.14 → 1501.10 | 1490.97 → 1444.78 | 1155.9 | 1.30×, 1.25× |
+
+#### Paired timing
+
+Two servers used the same executable with the switch disabled
+and enabled. After one warmup each, four timed requests per
+server ran in ABBA BAAB order. AF3 uses the internal fold timer
+and OpenBind-0 uses client wall time. Positive savings favor
+the new kernel. The other two sweep lengths bypass it.
+
+| Tokens | AF3 old → new (ms) | AF3 trunk saved (ms) | OB0 old → new (ms) | OB0 trunk saved (ms) |
+|---:|---:|---:|---:|---:|
+| 600 | 2476.00 → 2467.65 | 8.00 | 1426.68 → 1423.57 | 2.23 |
+| 800 | 4130.60 → 4111.80 | 18.62 | 2220.63 → 2213.98 | 4.02 |
+| 1000 | 6285.50 → 6250.82 | 33.00 | 3204.50 → 3195.21 | 6.73 |
+| 1200 | 9337.27 → 9281.88 | 52.30 | 4486.67 → 4488.73 | 10.03 |
+| 1400 | 12735.27 → 12683.98 | 50.07 | 5965.57 → 5952.72 | 8.28 |
+
+#### Confidence changes
+
+Each value is the mean paired change ± standard error across
+seeds 1–8 after averaging five samples per seed. The pLDDT
+column averages the chain means. Confidence is a proxy for
+accuracy. Seed variation can mask a small systematic change.
+
+| Model | Tokens | Δ pLDDT | Δ pTM | Δ ipTM |
+|---|---:|---:|---:|---:|
+| OB0 | 800 | +0.010 ± 0.101 | +0.00192 ± 0.00190 | +0.00248 ± 0.00280 |
+| AF3 | 800 | -0.195 ± 0.354 | +0.00094 ± 0.00474 | +0.00166 ± 0.00596 |
+| OB0 | 1400 | +0.031 ± 0.052 | +0.00070 ± 0.00062 | +0.00080 ± 0.00071 |
+
+Across the five affected lengths, paired fold speed improved 0.47%
+for AF3 and 0.20% for OB0. A separate seven-length sweep versus
+f3dc6231 improved 0.29% and 0.39% respectively in 8-bit
+`--approx`. The two unaffected short lengths also contribute
+timing noise in the latter comparison. At 1,200 tokens, the OB0
+trunk saved 10.03 ms in the paired run, while diffusion took
+14.00 ms longer. The net wall time increased 2.07 ms.
+
+All 19 output files matched f3dc6231 in each of the 23 unaffected
+cases per model. The two benchmarked lengths below 577 use the
+previous schedule. At the five longer lengths in 8-bit `--approx`,
+the new results repeated within each arm and differed between arms.
+The eight-seed ATP check matched all 123 files. AF2, AF3 and EF2
+gates and 39 unit tests passed.
+
+#### OpenBind-0 against 28175e1d
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 1, three recycles, 200 diffusion steps, five samples, 1,024
+MSA rows. Mean of two warm client wall times.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 420.99 | 478.09 | 394.30 | 471.01 |
+| 400 | 1643.77 | 932.76 | 1085.70 | 843.18 | 1065.42 |
+| 600 | 3106.51 | 1694.20 | 1946.31 | 1421.76 | 1833.51 |
+| 800 | 5164.52 | 2721.31 | 3150.28 | 2216.61 | 2912.57 |
+| 1000 | 7938.60 | 4046.50 | 4678.98 | 3197.31 | 4282.61 |
+| 1200 | 11492.65 | 5810.56 | 6746.40 | 4470.26 | 6145.09 |
+| 1400 | 16152.59 | 7911.25 | 9334.37 | 6018.76 | 8445.63 |
+| Geomean | 1.0000× | 1.8659× | 1.6120× | 2.2525× | 1.7200× |
+
+#### AF3 against 28175e1d
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+The new schedule is limited to 8-bit approximate grids above 576 tokens.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 551.50 | 623.60 | 539.00 | 624.30 |
+| 400 | 2683.30 | 1426.80 | 1667.80 | 1380.70 | 1648.30 |
+| 600 | 5493.60 | 2840.55 | 3323.70 | 2462.35 | 3127.05 |
+| 800 | 9790.20 | 4920.10 | 5804.50 | 4107.55 | 5392.75 |
+| 1000 | 15623.00 | 7739.05 | 9081.75 | 6253.35 | 8269.70 |
+| 1200 | 23465.00 | 11583.00 | 13668.80 | 9266.55 | 12338.85 |
+| 1400 | 33648.50 | 16315.80 | 19290.25 | 12680.25 | 17372.00 |
+| Geomean | 1.0000× | 1.9425× | 1.6613× | 2.2625× | 1.7706× |
+| Change vs f3dc6231 | | +0.12% | +0.10% | +0.29% | +0.04% |

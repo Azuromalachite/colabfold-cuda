@@ -90,7 +90,7 @@ __global__ void compareHalfKV(const half* orig, const half* packed, int n, unsig
 }
 #endif
 #if defined(CHECK_COLUMN) || defined(CHECK_BRIDGE) || defined(CHECK_INPUT)
-#ifdef CHECK_RING
+#if defined(CHECK_RING) || defined(CHECK_QUAD)
 #include <string>
 #include "capture.cuh"
 namespace fl90 { inline bool obScale32 = false, approx = false, scaledQuad = false; }
@@ -480,6 +480,15 @@ int main(int argc, char** argv) {
   half* gathered = alloc<half>(count * 128, 1);
   half* rowW = alloc<half>(128 * 512, .08);
   const bool swap = getenv("PROBE_SWAP") != nullptr;
+#ifdef CHECK_QUAD
+  int sms;
+  CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+  if (!fp8 || sms != 114 || !fl90::packedKV(n) || getenv("AF3_DISABLE_GG_QUAD")) return 2;
+  const bool fold = getenv("PROBE_FOLD") && atoi(getenv("PROBE_FOLD"));
+  gin90::foldGrid = gout90::foldBridge = fl90::obScale32 = fold;
+  fl90::scaledQuad = true;
+  printf("fold=%d ", int(fold));
+#endif
 #else
   bf* prod = alloc<bf>(size_t(np) * np * 128, 2);
 #endif
@@ -513,7 +522,15 @@ int main(int argc, char** argv) {
     fl90::GATE_OUT.gamma = g;
     fl90::GATE_OUT.beta = b;
     gin90::FuseGin col{true, false, false, false, g, b, wq, wb, a.out, a.bias, 4, stride, qs};
-#ifdef BRIDGE_REF
+#ifdef CHECK_QUAD
+    // Keep V scaling identical. Only the reduction switch differs.
+    fl90::approx = true;
+    fl90::GATE_OUT.transposedV = reinterpret_cast<uint8_t*>(a.out) + count * 128;
+    if (f) unsetenv("AF3_DISABLE_GG_QUAD");
+    else setenv("AF3_DISABLE_GG_QUAD", "1", 1);
+    if (!gout90::runGateGin(gathered, wo, pair, n, swap, col) ||
+        col.transposedV != fl90::GATE_OUT.transposedV || !col.scaledV) exit(3);
+#elif defined(BRIDGE_REF)
 #ifdef CHECK_MIXED
     fl90::GATE_OUT.mixedKV = f ? reinterpret_cast<uint8_t*>(a.out) + count * 128 : nullptr;
 #endif
@@ -567,7 +584,7 @@ int main(int argc, char** argv) {
       exit(3);
 #endif
 #endif
-#if !defined(BRIDGE_REF) && !defined(TOUT_REF) && !defined(CHECK_ROW_FOLD)
+#if !defined(CHECK_QUAD) && !defined(BRIDGE_REF) && !defined(TOUT_REF) && !defined(CHECK_ROW_FOLD)
     if (!f) {
       CK(cudaMemsetAsync(a.bias, 0, bsize * sizeof(half), STREAM));
       fl90::GATE_OUT.want = true;
@@ -637,7 +654,11 @@ int main(int argc, char** argv) {
   const auto db = diff(arm[0].bias, arm[1].bias, bsize * 2);
 #endif
   printf("n=%d bits=%s diff pair=%zu qkv=%zu bias=%zu ", n, argv[2], dp, dq, db);
-#ifdef CHECK_ROW_FOLD
+#ifdef CHECK_QUAD
+  // Only the second LayerNorm changes order. Keep the updated pair
+  // exact and detect a bypassed dispatch or a large layout error.
+  if (dp || !dq || !db || dq > count * 384 / 1000 || db > bsize * 2 / 1000) {
+#elif defined(CHECK_ROW_FOLD)
   const double ep = relativeError(pair[0], pair[1], count * 128);
   const double eb = relativeError(arm[0].bias, arm[1].bias, bsize);
   double eq[3];
