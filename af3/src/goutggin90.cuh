@@ -59,7 +59,7 @@ TR90_DEVI void chainRS128(float (&acc)[64], const uint32_t (&af)[8][4], uint64_t
 }
 #endif
 
-template <bool K8, bool Q8, typename PT = ParamsGG, bool RETAIN = false, bool PREFETCH = false, bool FOLD = false, bool QUAD = false>
+template <bool K8, bool Q8, typename PT = ParamsGG, bool RETAIN = false, bool PREFETCH = false, bool FOLD = false, bool QUAD = false, bool X8 = false>
 __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
 #if LF_GIN90
   using namespace tr90;
@@ -135,7 +135,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
   auto issueX = [&](int k) {
     int ar, b0; bool isEdge;
     tileCoords(k, ar, b0, isEdge);
-    barExpect(xFull + cw, L::HTILE);
+    barExpect(xFull + cw, X8 ? 8192 : L::HTILE);
     if constexpr (EDGE) {
       if (isEdge) {
 #pragma unroll
@@ -147,7 +147,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     }
     if constexpr (VT) {
 #pragma unroll
-      for (int sl = 0; sl < 2; ++sl)
+      for (int sl = 0; sl < (X8 ? 1 : 2); ++sl)
         asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
                      :: "r"(sXYu + sl * 8192u), "l"(&p.mx), "r"(su(xFull + cw)), "r"(64 * sl), "r"(b0), "r"(ar) : "memory");
       return;
@@ -193,7 +193,17 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     i0 = rsqrtf(v0 * (1.f / 128.f) + 1e-5f); i1 = rsqrtf(v1 * (1.f / 128.f) + 1e-5f);
   };
   auto loadX = [&] {
-    if constexpr (QUAD) {
+    if constexpr (X8) {
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const uint32_t row = 16 * wiw + (lane & 15);
+        const uint32_t col = 32 * u + (lane >> 4) * 16;
+        const uint32_t ptr = sXYu + swz(row, col);
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(xr0[2 * u]), "=r"(xr1[2 * u]), "=r"(xr0[2 * u + 1]), "=r"(xr1[2 * u + 1])
+                     : "r"(ptr) : "memory");
+      }
+    } else if constexpr (QUAD) {
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
         const uint32_t row = 16 * wiw + (lane & 15);
@@ -280,8 +290,15 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     }
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
-      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&xr0[nb]));
-      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&xr1[nb]));
+      auto unpack = [&](const uint32_t* x) {
+        uint32_t v;
+        if constexpr (X8) {
+          const uint16_t e = x[nb >> 1] >> ((nb & 1) * 16);
+          asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(v) : "h"(e));
+        } else v = x[nb];
+        return __half22float2(*reinterpret_cast<const __half2*>(&v));
+      };
+      const float2 a = unpack(xr0), b = unpack(xr1);
       af[nb >> 1][(nb & 1) * 2]     = packH(a.x * sg(accA[4 * nb]),     a.y * sg(accA[4 * nb + 1]));
       af[nb >> 1][(nb & 1) * 2 + 1] = packH(b.x * sg(accA[4 * nb + 2]), b.y * sg(accA[4 * nb + 3]));
     }
@@ -564,14 +581,14 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #endif
 }
 
-template <bool K8, bool Q8, bool RETAIN, bool PREFETCH = RETAIN, bool FOLD = false, bool QUAD = false, class P>
+template <bool K8, bool Q8, bool RETAIN, bool PREFETCH = RETAIN, bool FOLD = false, bool QUAD = false, bool X8 = false, class P>
 inline void launchGG(const P& p, unsigned grid) {
   static LF_TLS bool attr = false;
   if (!attr) {
-    smemAttrNamed((goutgGin90K<K8, Q8, P, RETAIN, PREFETCH, FOLD, QUAD>), (size_t)LayGG::SMEM, "gout90::goutgGin90K");
+    smemAttrNamed((goutgGin90K<K8, Q8, P, RETAIN, PREFETCH, FOLD, QUAD, X8>), (size_t)LayGG::SMEM, "gout90::goutgGin90K");
     attr = true;
   }
-  goutgGin90K<K8, Q8, P, RETAIN, PREFETCH, FOLD, QUAD><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
+  goutgGin90K<K8, Q8, P, RETAIN, PREFETCH, FOLD, QUAD, X8><<<grid, LayGG::NTHR, LayGG::SMEM, STREAM>>>(p);
 }
 
 inline LF_TLS bool foldBridge = false;
@@ -591,6 +608,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
 
   static const bool allowColVT = !getenv("AF3_DISABLE_COL_PV8T");
   const bool vt = go.transposedV && k8 && q8 && allowColVT;
+  if (go.gathered8 && (!vt || go.mixedKV || sms != 114 || !fl90::packedKV(n) || getenv("AF3_DISABLE_GG_QUAD"))) return false;
   const bool fold = foldBridge && sms == 114 && n >= 200 && (!k8 || q8) &&
                     (n <= 272 || (gin90::foldGrid && vt && n <= 1400));
   auto fillBase = [&](auto& p, int tilesRow, int tiles) {
@@ -599,8 +617,12 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
     const uint64_t N = n;
     if constexpr (VT) {
       // The input and updated pair share [a][b][128] coordinates.
-      p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, {128, N, N},
-                        {256, N * 256}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
+      if (go.gathered8)
+        p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gathered, {128, N, N},
+                          {128, N * 128}, {128, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
+      else
+        p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, {128, N, N},
+                          {256, N * 256}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
       p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {128, N, N},
                         {256, N * 256}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
     } else {
@@ -707,7 +729,10 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
     fillBase(p, tiles, n * tiles);
 #ifdef LF_AF3_RING
     if (fl90::approx && sms == 114 && p.packed && !getenv("AF3_DISABLE_GG_QUAD")) {
-      if (fold) launchGG<true, true, false, true, true, true>(p, sms);
+      if (go.gathered8) {
+        if (fold) launchGG<true, true, false, true, true, true, true>(p, sms);
+        else launchGG<true, true, false, true, false, true, true>(p, sms);
+      } else if (fold) launchGG<true, true, false, true, true, true>(p, sms);
       else launchGG<true, true, false, true, false, true>(p, sms);
     } else
 #endif

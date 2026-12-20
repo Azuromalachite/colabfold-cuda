@@ -6774,3 +6774,130 @@ The new schedule is limited to 8-bit approximate grids above 576 tokens.
 | 1400 | 33648.50 | 16315.80 | 19290.25 | 12680.25 | 17372.00 |
 | Geomean | 1.0000× | 1.9425× | 1.6613× | 2.2625× | 1.7706× |
 | Change vs f3dc6231 | | +0.12% | +0.10% | +0.29% | +0.04% |
+
+### Halve the row attention output traffic before the column projection
+
+Adapted WARP's 5f6a1bae for the 114-SM H100 PCIe. The row kernel
+rounds each normalized FP16 output to E4M3 before it reaches the
+gate. One XOR shuffle pairs adjacent lanes so each 32-bit word
+holds channels 0, 1, 8 and 9 or their counterparts. The column
+projection reads one 8 KiB tile with TMA and unpacks pairs to
+FP16 in registers. This saves 128 bytes each way per pair
+position. Specializing the writer at compile time avoided a
+1–3% penalty measured on the original writer with a runtime branch.
+
+Only 8-bit `--approx` uses this on full packed row grids with
+transposed V and lengths divisible by four from 580 to 1,400.
+Set `AF3_DISABLE_GATHER8=1` to restore the previous FP16 handoff.
+The existing FP16 overflow check precedes the store. Finite values
+outside the E4M3 range can saturate at ±448.
+
+#### Isolated kernels
+
+Build `dev/probes/gather8.cu` with the command in its header and
+run the binary. All 206 eligible lengths matched independently
+rounded output byte for byte and left the guard region intact.
+Run `PROBE_GATHER8=1 bash dev/probes/toutgin90.sh --bridge-quad 580 600 644 768 800 984 1000 1024 1200 1280 1348 1400`.
+Both layouts matched the pair, QKV and bias bytes exactly at
+all 12 lengths when given the same rounded values.
+
+Writer times are medians of the final 12 of 16 rounds with four
+launches per arm. Reader times use the final 20 of 80 rounds with
+eight launches per arm. The writer floor counts the two live
+attention products at 1,407 TFLOP/s. The cold reader estimate
+counts 384 bytes read and 392 written per position plus 256 bytes
+written per padded K/V position, at 1,949 GB/s read and 1,986 GB/s
+write. Ratios divide new time by the respective estimate.
+
+| Tokens | Writer (µs) | AF3 reader (µs) | OB0 reader (µs) | Writer ratio | Reader ratios AF3, OB0 |
+|---:|---:|---:|---:|---:|---:|
+| 600 | 236.7 → 226.8 | 291.9 → 282.6 | 286.9 → 262.8 | 2.89× | 1.48×, 1.37× |
+| 800 | 543.7 → 535.5 | 495.2 → 481.9 | 481.8 → 442.5 | 2.87× | 1.42×, 1.31× |
+| 1000 | 994.6 → 981.6 | 796.8 → 829.0 | 754.1 → 698.2 | 2.70× | 1.57×, 1.33× |
+| 1200 | 1814.7 → 1810.4 | 1075.7 → 1052.6 | 1061.5 → 999.5 | 2.88× | 1.39×, 1.32× |
+| 1400 | 2699.1 → 2683.3 | 1468.3 → 1426.0 | 1434.3 → 1314.6 | 2.69× | 1.39×, 1.28× |
+
+#### Paired timing
+
+Two servers used the same executable with the switch disabled
+and enabled. After one warmup each, four timed requests per
+server ran in ABBA BAAB order. AF3 uses the internal fold timer
+and OpenBind-0 uses client wall time. Positive savings favor
+the new kernel. The other two sweep lengths bypass it.
+
+| Tokens | AF3 old → new (ms) | AF3 trunk saved (ms) | OB0 old → new (ms) | OB0 trunk saved (ms) |
+|---:|---:|---:|---:|---:|
+| 600 | 2466.62 → 2458.05 | 7.67 | 1423.24 → 1417.85 | 4.35 |
+| 800 | 4116.18 → 4091.50 | 25.25 | 2234.46 → 2204.10 | 9.15 |
+| 1000 | 6259.93 → 6225.62 | 34.15 | 3203.46 → 3183.67 | 15.48 |
+| 1200 | 9283.65 → 9243.98 | 40.60 | 4478.72 → 4459.27 | 15.83 |
+| 1400 | 12694.92 → 12644.70 | 39.50 | 5942.12 → 5901.23 | 34.73 |
+
+#### Confidence changes
+
+Each value is the mean paired change ± standard error across
+seeds 1–8 after averaging five samples per seed. The pLDDT
+column averages the chain means. Confidence is a proxy for
+accuracy. Seed variation can mask a small systematic change.
+
+| Model | Tokens | Δ pLDDT | Δ pTM | Δ ipTM |
+|---|---:|---:|---:|---:|
+| OB0 | 800 | -0.021 ± 0.089 | +0.00032 ± 0.00192 | -0.00056 ± 0.00268 |
+| AF3 | 800 | +0.193 ± 0.226 | +0.00109 ± 0.00487 | +0.00114 ± 0.00657 |
+| OB0 | 1400 | +0.011 ± 0.068 | +0.00004 ± 0.00076 | -0.00001 ± 0.00090 |
+| AF3 | 1400 | +0.142 ± 0.149 | +0.00007 ± 0.00109 | +0.00002 ± 0.00121 |
+
+Across the five affected lengths, the paired geometric mean
+improved 0.47% for AF3 and 0.70% for OB0. A slow baseline request
+at 800 inflated the OB0 gain. Using medians gives 0.60%. In the
+separate seven-length sweep against f3454033, 8-bit `--approx`
+improved 0.28% for AF3 and 0.36% for OB0. Both comparisons found
+a gain at each affected length on both models.
+
+For AF3 at 800, seed 0 lost 1.13 mean chain pLDDT. The additional
+eight seeds averaged +0.193 with standard error 0.226. The seed
+checks ran in blocks, so their times include drift. For example,
+the 800-token OB0 block took 42 ms longer with the new path
+while alternating arms saved 30 ms on average.
+
+The five affected cases per model produced different outputs
+between arms and repeated exactly within each arm. All 19 files
+matched f3454033 in each of the 23 other cases per model. The ATP
+check matched all 123 files. AF2, AF3 and EF2 gates passed along
+with 39 unit tests.
+
+#### OpenBind-0 against 28175e1d
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 1, three recycles, 200 diffusion steps, five samples, 1,024
+MSA rows. Mean of two warm client wall times.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 422.06 | 476.97 | 393.21 | 474.69 |
+| 400 | 1643.77 | 936.15 | 1086.52 | 842.94 | 1065.52 |
+| 600 | 3106.51 | 1696.06 | 1946.61 | 1419.16 | 1837.35 |
+| 800 | 5164.52 | 2725.33 | 3153.63 | 2209.05 | 2915.70 |
+| 1000 | 7938.60 | 4048.51 | 4680.27 | 3182.63 | 4293.88 |
+| 1200 | 11492.65 | 5789.82 | 6747.93 | 4454.23 | 6149.29 |
+| 1400 | 16152.59 | 7906.76 | 9343.85 | 5967.52 | 8442.11 |
+| Geomean | 1.0000× | 1.8646× | 1.6117× | 2.2606× | 1.7165× |
+
+#### AF3 against 28175e1d
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+The new schedule is limited to 8-bit approximate grids above 576 tokens.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 551.80 | 623.90 | 539.10 | 619.80 |
+| 400 | 2683.30 | 1425.80 | 1665.70 | 1380.80 | 1650.50 |
+| 600 | 5493.60 | 2841.10 | 3325.85 | 2453.20 | 3126.55 |
+| 800 | 9790.20 | 4923.90 | 5813.40 | 4088.85 | 5388.45 |
+| 1000 | 15623.00 | 7733.80 | 9097.40 | 6221.10 | 8274.20 |
+| 1200 | 23465.00 | 11600.90 | 13701.85 | 9236.95 | 12321.10 |
+| 1400 | 33648.50 | 16315.30 | 19295.85 | 12641.45 | 17350.90 |
+| Geomean | 1.0000× | 1.9420× | 1.6600× | 2.2688× | 1.7729× |
+| Change vs f3454033 | | -0.02% | -0.08% | +0.28% | +0.13% |

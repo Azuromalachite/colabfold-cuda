@@ -476,6 +476,7 @@ FL90_DEVI void softmaxPV8(uint32_t (&S)[16], PVAcc4x4& acc, __half2& threshold, 
   wgCommit();
 }
 
+template<bool GATHER8 = false>
 FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
                            int warp, int g, int tig, const PVAcc4x4& acc) {
   const bool live = row0 + wg < p.rows;
@@ -488,6 +489,25 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
     uint32_t r[4];
 #pragma unroll
     for (int et = 0; et < 4; ++et) { r[et] = acc.packOut(et, side, inv); }
+    if constexpr (GATHER8) {
+      // WARP 5f6a1bae. Pair channels (0,1) with (8,9) in each
+      // 16-byte group so one LDSM word supplies two gate fragments.
+      uint16_t b[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(b[j]) : "r"(r[j]));
+      const uint32_t lo = b[0] | (uint32_t(b[1]) << 16);
+      const uint32_t hi = b[2] | (uint32_t(b[3]) << 16);
+      const uint32_t partner = __shfl_xor_sync(~0u, (tig & 1) ? lo : hi, 1);
+      if (live && i < p.n) {
+        const uint2 bytes = (tig & 1) ? make_uint2(partner, hi) : make_uint2(lo, partner);
+        const int offset = (tig & 1) * 16 + (tig >> 1) * 8;
+        *reinterpret_cast<uint2*>(static_cast<uint8_t*>(p.out) + size_t(row0 + wg) * p.outRowStride
+                                  + size_t(i) * p.outPosStride + h * 32 + offset) = bytes;
+        bad |= expCarry2_4(acc.sideSum(r, side));
+      }
+      continue;
+    }
     const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1);
     const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
     const uint32_t p0 = (tig & 1) ? s01 : r[0], p1 = (tig & 1) ? r[1] : s01;
@@ -872,7 +892,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 }
 
 // E4M3 Q/K, FP16 bias, FP16 or transposed E4M3 V, three K/V stages.
-template <int LAST, bool ROW_HEADS, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false, bool BT = false, int HOLD = 0>
+template <int LAST, bool ROW_HEADS, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false, bool BT = false, int HOLD = 0, bool GATHER8 = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
 #if LF_FL90
   static_assert(!BT || PACKED);
@@ -1075,9 +1095,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         STEP3_8_BS(tiles - 2, false, 64, false, true, LAST, true); ++u;
         STEP3_8_BS(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP3_8_BS
-        writeOut4x4(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0);
-        writeOut4x4(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1);
-        writeOut4x4(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2);
+        writeOut4x4<GATHER8>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig, a0);
+        writeOut4x4<GATHER8>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig, a1);
+        writeOut4x4<GATHER8>(p, row0, wgU,     h, q0 + BQ,       warp, g, tig, a2);
       } else {
         // WARP q209 suggested retaining a prefix. Keep it across the
         // first pair of PV products, then reload the other fragments.
@@ -1126,10 +1146,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         STEP4_8_QWG(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP4_8_QWG
         const int qOff = q0 + wgU * BQ;
-        writeOut4x4(p, row0, 0, h, qOff, warp, g, tig, a0);
-        writeOut4x4(p, row0, 1, h, qOff, warp, g, tig, a1);
-        writeOut4x4(p, row0, 2, h, qOff, warp, g, tig, a2);
-        writeOut4x4(p, row0, 3, h, qOff, warp, g, tig, a3);
+        writeOut4x4<GATHER8>(p, row0, 0, h, qOff, warp, g, tig, a0);
+        writeOut4x4<GATHER8>(p, row0, 1, h, qOff, warp, g, tig, a1);
+        writeOut4x4<GATHER8>(p, row0, 2, h, qOff, warp, g, tig, a2);
+        writeOut4x4<GATHER8>(p, row0, 3, h, qOff, warp, g, tig, a3);
       }
       continue;
     }
@@ -1176,9 +1196,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       STEP3_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
       STEP3_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP3_8
-      writeOut4x4(p, row0, wg, h, q0, warp, g, tig, a0);
-      writeOut4x4(p, row0, wg, h, q0 + BQ, warp, g, tig, a1);
-      writeOut4x4(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2);
+      writeOut4x4<GATHER8>(p, row0, wg, h, q0, warp, g, tig, a0);
+      writeOut4x4<GATHER8>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1);
+      writeOut4x4<GATHER8>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2);
     } else {
       PVAcc4x4 a0{}, a1{}, a2{}, a3{};
       __half2 peaks0 = __float2half2_rn(-65504.f);
@@ -1226,10 +1246,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       STEP4_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
       STEP4_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP4_8
-      writeOut4x4(p, row0, wg, h, q0, warp, g, tig, a0);
-      writeOut4x4(p, row0, wg, h, q0 + BQ, warp, g, tig, a1);
-      writeOut4x4(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2);
-      writeOut4x4(p, row0, wg, h, q0 + 3 * BQ, warp, g, tig, a3);
+      writeOut4x4<GATHER8>(p, row0, wg, h, q0, warp, g, tig, a0);
+      writeOut4x4<GATHER8>(p, row0, wg, h, q0 + BQ, warp, g, tig, a1);
+      writeOut4x4<GATHER8>(p, row0, wg, h, q0 + 2 * BQ, warp, g, tig, a2);
+      writeOut4x4<GATHER8>(p, row0, wg, h, q0 + 3 * BQ, warp, g, tig, a3);
     }
   }
   if constexpr (VT) if (bad8 && p.pvBad) atomicExch(p.pvBad, 1u);
@@ -1239,6 +1259,18 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 template <int LAST, bool E8, bool ROW, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false, bool BT = false, int HOLD = 0>
 inline void launchScaledLayout(const Params& p, int sms) {
   constexpr int bytes = VT ? 221264 : E8 ? 206912 : 198704;
+  if constexpr (E8 && VT && LINEAR && PACKED && !BT) {
+    if (GATE_OUT.gathered8) {
+      auto packed = streamRows8_4x4K<LAST, ROW, LINEAR, SPLIT, VT, PACKED, BT, HOLD, true>;
+      static LF_TLS bool ready8 = false;
+      if (!ready8) {
+        CK(cudaFuncSetAttribute(packed, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+        ready8 = true;
+      }
+      packed<<<sms, 640, bytes, STREAM>>>(p);
+      return;
+    }
+  }
   auto fn = E8 ? streamRows8_4x4K<LAST, ROW, LINEAR, SPLIT, VT, PACKED, BT, HOLD> : streamRows16_4x4K<LAST, ROW, LINEAR, SPLIT, PACKED && !E8>;
   static LF_TLS bool ready = false;
   if (!ready) {

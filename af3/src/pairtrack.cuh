@@ -2211,6 +2211,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
                     false, nullptr, r0 * n, r0 * n + prs);
         else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias);
+#ifdef LF_AF3_RING
+        // The compact output has exactly one consumer. Leave partial grids,
+        // column attention and every non-VT fallback in the half layout.
+        auto& gate = fl90::GATE_OUT;
+        gate.wantGather8 = next && !tr && whole && !outBias && !f8 && gate.in && gate.transposedV &&
+                           !gate.mixedKV && !gate.qb && gate.q8 && gate.k8 && gate.scaledV &&
+                           next->heads == 4 && next->qs > 0.f && fl90::approx && fl90::packedKV(n) &&
+                           !getenv("AF3_DISABLE_COL_PV8T") && !getenv("AF3_DISABLE_GG_QUAD") &&
+                           !getenv("AF3_DISABLE_GATHER8");
+#endif
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
@@ -2225,6 +2235,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             fl90::GATE_OUT = {};
             continue;
           }
+        }
+        if (fl90::GATE_OUT.gathered8) {
+          fprintf(stderr, "grid attention: packed gathered output has no column consumer\n");
+          lfExit(1);
         }
         if (!tr && !PAIR16 && !outBias) linear<half, float>(gathered, into(pair) + r0 * n * C, prs, Wd, C, pre + ".outputProjection", false, 1.f);
         else if (r0 == 0 && prs == pairs && C == 128 && Wd == 128 &&

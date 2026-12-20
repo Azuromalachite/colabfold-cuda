@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run with bash dev/probes/toutgin90.sh [--column|--ring|--bridge|--bridge-quad|--input|--pack|--chain|--row-fold|--row-layout|--row-default|--row-half|--mixed-row|--mixed-column] [length ...] on Hopper.
 # TOUT_REF=HEAD bash dev/probes/toutgin90.sh --row-layout 200 400 600 800 1000 1200 1400
+# PROBE_GATHER8=1 with --bridge-quad checks E4M3 loads against pre-rounded half values.
 # --bridge-quad times the packed eight-bit bridge with both LayerNorm weight layouts.
 # --mixed-row and --mixed-column compare packed FP8 keys and FP16 values to the strided layout.
 # --row-half checks compact FP16 Q and packed K/V in both modes on a 114-SM H100.

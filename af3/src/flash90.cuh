@@ -41,6 +41,8 @@ inline bool packedKV(int n) {
 }
 
 struct GateOut {
+  // A full row grid can feed the packed column projection directly.
+  bool wantGather8 = false, gathered8 = false;
   bool biasT = false;
   bool scaledV = false;
   uint8_t* transposedV = nullptr;
@@ -1781,6 +1783,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, GATE_OUT.transposedV,
                                      {128, 128, n * tiles}, {128, 16384},
                                      {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+                  GATE_OUT.gathered8 = GATE_OUT.wantGather8 && !GATE_OUT.biasT;
                   scaledGrid<true, true, true, true>(p, sms, true);
                   continue;
                 }

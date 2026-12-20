@@ -332,6 +332,18 @@ static int checkTinPack() {
 }
 #endif
 
+#ifdef CHECK_QUAD
+// Reference layout is contiguous half. Quantize once so both arms
+// use identical values and only the gather layout differs.
+__global__ void prepareGather(half* x, uint8_t* y, size_t count) {
+  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const __nv_fp8_e4m3 v(x[i]);
+  x[i] = half(v);
+  y[(i & ~size_t(15)) + ((i & 6) << 1) + ((i & 8) >> 2) + (i & 1)] = v.__x;
+}
+#endif
+
 int main(int argc, char** argv) {
 #ifdef CHECK_INPUT
   if (argc == 2 && !strcmp(argv[1], "--pack")) return checkTinPack();
@@ -487,6 +499,13 @@ int main(int argc, char** argv) {
   const bool fold = getenv("PROBE_FOLD") && atoi(getenv("PROBE_FOLD"));
   gin90::foldGrid = gout90::foldBridge = fl90::obScale32 = fold;
   fl90::scaledQuad = true;
+  const bool gather8 = getenv("PROBE_GATHER8") && atoi(getenv("PROBE_GATHER8"));
+  uint8_t* packedGather = nullptr;
+  if (gather8) {
+    packedGather = alloc<uint8_t>(count * 128);
+    prepareGather<<<(count * 128 + 255) / 256, 256, 0, STREAM>>>(gathered, packedGather, count * 128);
+    CK(cudaGetLastError());
+  }
   printf("fold=%d ", int(fold));
 #endif
 #else
@@ -526,9 +545,11 @@ int main(int argc, char** argv) {
     // Keep V scaling identical. Only the reduction switch differs.
     fl90::approx = true;
     fl90::GATE_OUT.transposedV = reinterpret_cast<uint8_t*>(a.out) + count * 128;
-    if (f) unsetenv("AF3_DISABLE_GG_QUAD");
+    fl90::GATE_OUT.gathered8 = gather8 && f;
+    const half* input = gather8 && f ? reinterpret_cast<const half*>(packedGather) : gathered;
+    if (gather8 || f) unsetenv("AF3_DISABLE_GG_QUAD");
     else setenv("AF3_DISABLE_GG_QUAD", "1", 1);
-    if (!gout90::runGateGin(gathered, wo, pair, n, swap, col) ||
+    if (!gout90::runGateGin(input, wo, pair, n, swap, col) ||
         col.transposedV != fl90::GATE_OUT.transposedV || !col.scaledV) exit(3);
 #elif defined(BRIDGE_REF)
 #ifdef CHECK_MIXED
@@ -657,7 +678,7 @@ int main(int argc, char** argv) {
 #ifdef CHECK_QUAD
   // Only the second LayerNorm changes order. Keep the updated pair
   // exact and detect a bypassed dispatch or a large layout error.
-  if (dp || !dq || !db || dq > count * 384 / 1000 || db > bsize * 2 / 1000) {
+  if (gather8 ? (dp || dq || db) : (dp || !dq || !db || dq > count * 384 / 1000 || db > bsize * 2 / 1000)) {
 #elif defined(CHECK_ROW_FOLD)
   const double ep = relativeError(pair[0], pair[1], count * 128);
   const double eb = relativeError(arm[0].bias, arm[1].bias, bsize);
