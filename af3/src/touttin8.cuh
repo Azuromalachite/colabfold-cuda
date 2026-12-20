@@ -130,7 +130,9 @@ inline CUtensorMap e8Map(const uint8_t* w) {
   return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w, { (uint64_t)C, (uint64_t)C, 1 }, { (uint64_t)C, (uint64_t)C * C }, { 128, 128, 1 },
                     CU_TENSOR_MAP_SWIZZLE_128B);
 }
-struct FuseTin8 {
+struct FuseTin {
+  const half* packedWin = nullptr;
+  __nv_bfloat16 *a16 = nullptr, *b16 = nullptr;
   bool done = false;
   const uint8_t* win8 = nullptr;
   uint8_t *a8 = nullptr, *b8 = nullptr;
@@ -578,7 +580,7 @@ __global__ void __launch_bounds__(LayTT8::NTHR, 1) toutgTin90K8(const __grid_con
 #endif
 }
 
-inline bool prepareTin8(FuseTin8& f, const float* gc, const float* bc, const float* gi, const float* bi,
+inline bool prepareTin8(FuseTin& f, const float* gc, const float* bc, const float* gi, const float* bi,
                         const half* Wout, const half* Wg) {
   f.fo = foldLn(Wout, gc, bc, nullptr);
   f.fg = foldLn(Wg, gi, bi, nullptr);
@@ -590,7 +592,7 @@ inline bool prepareTin8(FuseTin8& f, const float* gc, const float* bc, const flo
 
 // Transposed product uses the logical square. Only the two input
 // planes of the next contraction use the independently padded pitch.
-inline void runGatedTin8(FuseTin8& f, const __nv_bfloat16* prodT, float* pair, int L, int Lp) {
+inline void runGatedTin8(FuseTin& f, const __nv_bfloat16* prodT, float* pair, int L, int Lp) {
   const auto& eo = f.eo;
   const auto& eg = f.eg;
   const uint64_t plane = (uint64_t)Lp * Lp;

@@ -7620,3 +7620,82 @@ The measured time was 2.11× this floor. Total fold time fell
 from 17,543.85 to 17,500.25 ms. Another ten-recycle test at 1,368
 tokens averaged 17,053.63 → 17,001.85 ms over four alternating
 groups of three calls, excluding the first call of each group.
+
+### Fuse consecutive triangle updates in 16-bit approximate inference
+
+Adapted NEON df360f2c's two-warpgroup schedule for the 114-SM H100
+PCIe. The 200–1,400 token path requires an eligible protein job with
+an all-ones mask, 128 channels, BF16 pair storage and FP16 projections.
+Use `--approx --no-fp8` to exercise it and `AF3_DISABLE_TT16=1` for
+the previous path. The default and 8-bit paths retain their math.
+
+Exchange the operands of the outgoing contraction so the product
+arrives in incoming order. Each warpgroup applies the outgoing gate
+and rounds the updated pair to BF16 once. The same bits feed both the
+residual store and incoming LayerNorm. FP16 accumulators hold the two
+outgoing products and four incoming products. Keep the two outgoing
+weight matrices resident and stream incoming weights through two
+32 KiB buffers. At 1,400 tokens, avoiding the second pair load saves
+501.76 MB of logical reads per call.
+
+The last one to sixteen rows use four columns per tile. Preserve
+the actual row pitch even when it exceeds the contraction dimension.
+Each plane zeros the inner reduction padding for real rows. Its TMA
+map clips the outer dimension to the live width. WARP suggested
+poisoning these regions separately. Across 18 lengths including 1,025
+and 1,031 (reduction width 1,040, stride 1,088), NaNs in the reduction
+padding before the producer, outer padding or stride gap yielded
+identical live BF16 cuBLAS products and subsequent gated residuals
+to zero-filled buffers.
+
+Isolated CUDA events in µs, 12 paired batches of ten launches per
+arm. The control includes both kernels. The transposed product is
+supplied to the fused kernel. Full folds include the contraction.
+The cold HBM estimate counts 512 bytes read and 768 written per live
+position at 1,949 and 1,986 GB/s. The tensor estimate counts six
+128-wide projections per issued position at 743 TFLOP/s. The TMA
+estimate includes the pair and product, one 128 KiB incoming weight
+stream per 128 positions and 64 KiB of resident weights per block
+at 78 GB/s per SM. All exceed a 2.07 µs launch for these sizes.
+
+| Tokens | Separate | Fused | Tensor | TMA reads | Cold HBM | Fused / HBM |
+|---:|---:|---:|---:|---:|---:|---:|
+| 200 | 47.46 | 35.45 | 11.01 | 8.03 | 25.98 | 1.36× |
+| 400 | 170.83 | 135.8 | 42.34 | 28.48 | 103.90 | 1.31× |
+| 600 | 370.13 | 299.21 | 101.61 | 67.17 | 233.79 | 1.28× |
+| 800 | 663.8 | 538.79 | 176.13 | 115.82 | 415.62 | 1.30× |
+| 1000 | 1015.43 | 857.13 | 270.96 | 177.73 | 649.41 | 1.32× |
+| 1200 | 1445.45 | 1220.54 | 386.12 | 252.90 | 935.14 | 1.31× |
+| 1400 | 1964.65 | 1627.87 | 521.61 | 341.34 | 1272.84 | 1.28× |
+
+For the first prototype, 12 warm pairs per size (ABBABAAB three
+times after warmup) saved 4.18, −0.04, 8.51 and 10.56 ms of OB0
+R3 wall time at 200, 400, 600 and 800. The 400 result split six wins
+each. At 1,000, 1,200 and 1,400 the initial two pairs saved 26.56,
+26.70 and 51.85 ms. The release drops the unused outer padding
+clear. With ten recycles and five samples, a warm ABBABAAB against
+cc6e2e84 saved 8.58 ms internal on 5CAJ (261) and 54.85 ms on
+the 1,033-token four-chain input. Both had 1,024 MSA rows.
+
+For the original 5CAJ chain across five seeds and five samples,
+mean Cα pLDDT was 94.75 on stock, 94.62 previously and 94.63 with
+fusion. Median Cα RMSD against stock was 0.016 Å with fusion and
+0.017 Å previously. Across different stock seeds it was 0.303 Å.
+On the synthetic multichain checks, align each chain independently
+and match by chain ID, residue number and residue name.
+
+| Input | Median Cα RMSD vs stock before → after (Å) | Maximum after (Å) |
+|---|---:|---:|
+| OB0 736 | 0.124 → 0.070 | 0.856 |
+| OB0 1,033 | 0.507 → 0.343 | 1.212 |
+| OB0 1,272 | 0.224 → 0.403 | 1.011 |
+| AF3 736 | 0.524 → 0.266 | 1.176 |
+| AF3 800 | 1.632 → 1.527 | 1.848 |
+| AF3 1,200 | 0.949 → 0.773 | 1.629 |
+
+AF3 mean chain pLDDT fell from 84.00 to 82.24 at 800 and 79.43
+to 78.05 at 1,200. Stock scored 81.12 and 78.37. The between-seed
+stock medians for independently aligned chains were 1.49 and
+1.98 Å. For residues with stock pLDDT ≥70 at 1,200 the median rose
+from 0.148 to 0.168 Å and the maximum rose from 0.402 to 1.046 Å.
+The corresponding stock spread had median 0.434 and maximum 1.404 Å.

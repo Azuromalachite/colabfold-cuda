@@ -1138,8 +1138,9 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
 #include "tc272bf.cuh"
 #ifdef LF_AF3_RING
 #include "touttin8.cuh"
+#include "touttin16.cuh"
 #else
-namespace tout90 { struct FuseTin8 {}; }
+namespace tout90 { struct FuseTin {}; }
 #endif
 
 inline void pairContract(int np, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p) {
@@ -1201,7 +1202,7 @@ inline void triangle256(float* pair, const float* mask, int n, int np8, const st
 
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
-              bool divideByLength, tout90::FuseGin* grid = nullptr, tout90::FuseTin8* next = nullptr) {
+              bool divideByLength, tout90::FuseGin* grid = nullptr, tout90::FuseTin* next = nullptr) {
   if (MASK_ALL_ONES) mask = nullptr;     // every token real: the mask multiplies by one - skipped, in both paths
   size_t pairs = (size_t)n * n;
   // the hidden width H: the projection's 2H columns over two - C in every model but one, Protenix v1's (Helico's) template
@@ -1444,16 +1445,28 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       if (C == 128 && PAIR16 && bf16Tensor() && into(pair) == pair && hopperKernels() && n >= h90TriMin()) {
         __nv_bfloat16* a16 = scratch<__nv_bfloat16>("tri.abf16", abStride * C);
         __nv_bfloat16* b16 = scratch<__nv_bfloat16>("tri.bbf16", abStride * C);
-        if (tin90::run16(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+        bool consume16 = false, fuse16 = false;
+#ifdef LF_AF3_RING
+        consume16 = !outgoing && next && next->done && next->a16 == a16 && next->b16 == b16 && next->pitch == pitch;
+        if (outgoing && next && next->packedWin) {
+          next->fo = tout90::foldLn(Wh(pre + ".outputProjection"), W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), nullptr);
+          next->fg = tout90::foldLn(Wh(pre + ".gatingLinear"), W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), nullptr);
+          fuse16 = next->fo.w && next->fg.w;
+        }
+#endif
+        // Fuse the next (transposed) input by computing the outgoing
+        // product transposed. Both incoming paths already swap A and B.
+        const bool aFirst = outgoing && !fuse16;
+        if (consume16 || tin90::run16(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                          Wh(pre + ".projection"), Wh(pre + ".gate"), a16, b16, n, np8, !outgoing, nullptr, nullptr, pitch)) {
           __nv_bfloat16* pb16 = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
           if (np8 == 208 && n > 192 && n <= 208 && tc272::enabled<208, true>())
-            tc272::contract<208, true>(C, alpha, outgoing ? a16 : b16, outgoing ? b16 : a16, pb16, n);
+            tc272::contract<208, true>(C, alpha, aFirst ? a16 : b16, aFirst ? b16 : a16, pb16, n);
           else if (np8 == 272 && n > 256 && n <= 272 && tri90::smCount() == 114 && fitsSmem(tc272bf::SMEM))
-            tc272bf::contract<128>(n, alpha, outgoing ? a16 : b16, outgoing ? b16 : a16, pb16);
+            tc272bf::contract<128>(n, alpha, aFirst ? a16 : b16, aFirst ? b16 : a16, pb16);
           else if (pitch != np8 || (tin90::af3 && tri90::smCount() == 114 && (np8 == 400 || np8 == 608))) {
-            const auto* x = outgoing ? a16 : b16;
-            const auto* y = outgoing ? b16 : a16;
+            const auto* x = aFirst ? a16 : b16;
+            const auto* y = aFirst ? b16 : a16;
             // On the 800-wide padded contraction use NEON X118's tile
             // 29 for default jobs and tile 30 for approximate jobs.
             unsigned preferred = 0;
@@ -1463,8 +1476,17 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             if (!bf16ContractLt(np8, pitch, abStride, np8, cs8, C, alpha, x, y, pb16, preferred))
               bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np8, np8, np8, alpha, y, pitch, abStride, x, pitch, abStride, pb16, np8, cs8, C);
           }
-          else if (outgoing) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);
+          else if (aFirst) triContractTN(np8, cs8, C, alpha, a16, b16, pb16, false);
           else triContractTN(np8, cs8, C, alpha, b16, a16, pb16, false);
+#ifdef LF_AF3_RING
+          if (fuse16) {
+            next->a16 = a16;
+            next->b16 = b16;
+            next->pitch = pitch;
+            tout90::runGatedTin16(*next, pb16, pair, n, np8);
+            return;
+          }
+#endif
           if (!tout90::runGated(true, pb16, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                 W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                 Wh(pre + ".outputProjection"), Wh(pre + ".gatingLinear"), pair, n, np8, nullptr, nullptr, grid)) {
@@ -2513,14 +2535,26 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   if (tin90::LNH.want && tin90::af3 && n >= 576 && n <= 1024 && tri90::smCount() == 114 &&
       !getenv("AF3_DISABLE_LATE_SINGLE"))
     tin90::LNH.afterTriangles = true;
-  tout90::FuseTin8 fused{};
+  tout90::FuseTin fused{};
 #ifdef LF_AF3_RING
   if constexpr (std::is_same_v<T, half>) {
-    // Match the existing E4M3 input path and its diagnostic switches.
-    static const bool allow = !getenv("AF3_DISABLE_TT8") &&
+    static const bool folded =
         !(getenv("AF3_TIN_SWZ") && !atoi(getenv("AF3_TIN_SWZ"))) &&
         !(getenv("AF3_TIN_FOLD") && !atoi(getenv("AF3_TIN_FOLD")));
-    if (allow && tin90::pack8 && tin90::threeGroups() && C == 128 && PAIR16 && MASK_ALL_ONES &&
+    static const bool allow16 = folded && !getenv("AF3_DISABLE_TT16") &&
+        !(getenv("TIN90_P16") && !atoi(getenv("TIN90_P16")));
+    static const bool allow8 = folded && !getenv("AF3_DISABLE_TT8");
+    if (allow16 && fl90::approx && tin90::useFold(n) && !fp8TriHopper() && !fp8Tensor() &&
+        tin90::threeGroups() && C == 128 && PAIR16 && MASK_ALL_ONES && !releaseBetween &&
+        n >= h90TriMin() && hopperKernels() && tri90::smCount() == 114 && bf16Tensor() &&
+        !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED &&
+        !shortPair((size_t)n * n, C) && !TIGHT_STACK) {
+      const auto in = pre + ".triangleMultiplicationIncoming";
+      if (lenW(in + ".projection") == 2 * C * C && lenW(in + ".gate") == 2 * C * C)
+        fused.packedWin = tin90::packed4iFolded(Wh(in + ".projection"), Wh(in + ".gate"),
+                                              W(in + ".leftNormInputScale"), W(in + ".leftNormInputOffset"));
+    }
+    if (allow8 && tin90::pack8 && tin90::threeGroups() && C == 128 && PAIR16 && MASK_ALL_ONES &&
         n >= 576 && n <= 1400 && n >= h90TriMin() && hopperKernels() && tri90::smCount() == 114 &&
         fp8TriHopper() && bf16Tensor() && !mg::splitting(pair) && !RESIDUAL_INTO &&
         !RESIDUAL_UNTRANSPOSED && !releaseBetween && !shortPair((size_t)n * n, C) && !TIGHT_STACK) {
