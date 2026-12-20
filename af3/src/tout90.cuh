@@ -446,7 +446,7 @@ __device__ __forceinline__ void chainRS(float (&acc)[64], const uint32_t (&ax)[K
 }
 #endif
 
-template <bool K8, bool Q8, bool PREFETCH, bool EdgeFirst = false, bool FOLD = false, bool PACKED = false, bool FULL = PACKED>
+template <bool K8, bool Q8, bool PREFETCH, bool EdgeFirst = false, bool FOLD = false, bool PACKED = false, bool FULL = PACKED, bool MIXED = false>
 __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
 #if LF_GIN90
   using namespace tr90;
@@ -836,10 +836,14 @@ __global__ void __launch_bounds__(256, 1) toutGin90K(const __grid_constant__ Par
       }
       if constexpr (PACKED && K8) if (blk == 1 || blk == 2) {
         if (blk == 1) gin90::packKeys(Ys, acc, rl, q);
+        else if constexpr (MIXED) gin90::halfTile(su(Ys), acc, 1.f, wiw, lane);
         else gin90::packTransposedV(Ys, acc, p.vs, wiw, g, q);
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         barSync(1 + wg);
-        if (issuer) gin90::storePacked(blk == 1 ? &p.mo8E : &p.mvt, su(Ys), i, j0, p.bodyCols, blk == 1);
+        if (issuer) {
+          if (MIXED && blk == 2) gin90::storeMixedV(&p.mvt, su(Ys), i, j0, p.bodyCols);
+          else gin90::storePacked(blk == 1 ? &p.mo8E : &p.mvt, su(Ys), i, j0, p.bodyCols, blk == 1);
+        }
         return;
       }
       if (K8 && (blk == 1 || (Q8 && blk == 0))) {
@@ -978,7 +982,8 @@ inline bool runGatedGin(FuseGin& gin, const __nv_bfloat16* prod, const float* gc
   const float vs = gin90::vScale(L, sms, gin.k8, gin.q8);
   const bool vt = allowVT && gin.k8 && gin.q8 && vs != 1.f;
   const bool halfKV = !gin.k8 && gin90::packHalf(L, sms);
-  const bool useEdge = !vt && !halfKV && (L % 64) >= 1 && (L % 64) <= 16;
+  const bool mixed = gin.k8 && gin.q8 && gin90::packMixed(L, sms);
+  const bool useEdge = !mixed && !vt && !halfKV && (L % 64) >= 1 && (L % 64) <= 16;
   // The contraction may leave padding unwritten. Bound both maps
   // by live pairs while retaining the physical row and channel strides.
   ParamsTG p{};
@@ -1032,6 +1037,7 @@ inline bool runGatedGin(FuseGin& gin, const __nv_bfloat16* prod, const float* gc
   p.vt = vt;
   const bool packedKV = vt && fl90::packedKV(L);
   gin.packed16 = halfKV ? gin90::halfMaps(p.mo, p.mo8, gin.out, L) : nullptr;
+  gin.mixedKV = mixed ? gin90::mixedMaps(p.mo8, p.mo8E, p.mvt, gin.out, L) : nullptr;
   gin.transposedV = nullptr;
   if (vt) {
     const uint64_t tiles = (L + 63) / 64;
@@ -1070,7 +1076,11 @@ inline bool runGatedGin(FuseGin& gin, const __nv_bfloat16* prod, const float* gc
   const bool look = sms == 114 && L >= 200 && L <= 1400;
   // The packed layout pads the final tile. Regular grids also use
   // a single-row box whenever the host omits the four-row edge.
-  if (halfKV) {
+  if (mixed) {
+    static LF_TLS bool ready[2] = {};
+    if (fold) launch(toutGin90K<true, true, true, false, true, true, true, true>, ready[1]);
+    else launch(toutGin90K<true, true, true, false, false, true, true, true>, ready[0]);
+  } else if (halfKV) {
     static LF_TLS bool ready = false;
     launch(toutGin90K<false, false, false, false, false, true>, ready);
   } else if (look && L > 576 && gin.k8 && gin.q8 && !useEdge) {

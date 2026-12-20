@@ -6399,3 +6399,129 @@ All 19 outputs matched 09afc6f5.
 | 1400 | 33648.50 | 16526.30 | 19301.30 | 12761.95 | 17375.75 |
 | Geomean | 1.0000× | 1.9242× | 1.6597× | 2.2608× | 1.7705× |
 | Change vs 09afc6f5 | | -0.04% | +0.03% | +0.04% | -0.03% |
+
+### Pack FP8 keys with FP16 values for grid attention
+
+NEON X133 suggested packing keys and values together even when
+their element widths differ. This version keeps the existing
+weight packing, normalization, FP8 Q/K and FP16 V calculations.
+On the 114-SM H100 the default 8-bit path uses this layout for
+full four-head grids with 580–1,400 tokens divisible by four.
+Set `AF3_DISABLE_KV816=1` before launch to run the strided control.
+The 16-bit and approximate paths retain their existing layouts.
+
+Reserve 128 bytes per pair for Q at the start of the existing
+1,024-byte-per-pair allocation. Group the remainder by four rows,
+64 keys and one head. Each 24 KiB group starts with four 2 KiB
+key tiles with 32-byte swizzling, then four 4 KiB value tiles
+with 64-byte swizzling. Each producer writes one row across four
+heads with one TMA store for K and one for V. Attention reads
+the whole group with one raw TMA load. For column attention the
+projection can write contiguous bias and the reader transposes
+the bias in shared memory.
+
+#### Isolated checks
+
+Run `bash dev/probes/toutgin90.sh --mixed-row` and repeat with
+`--mixed-column`, then with `PROBE_SWAP=1` for the other column
+orientation. The probes unpack the three projections and compare
+their bits along with the pair update and bias. All 24 cases
+matched, including partial tiles at 580, 644 and 1,348 tokens.
+
+Compile `dev/probes/mixed_grid.cu` with the command in its header.
+It compares attention with strided data, packed data and packed
+data with transposed bias. All 206 supported sizes matched in
+both orientations. Timing rows report tokens, layout (0, 1, 2),
+round and microseconds per call. The starting layout rotates.
+Take the median of rounds 2–17, four launches per round.
+
+Compute floors use 1,391 TFLOP/s for FP8 and 743 TFLOP/s for
+FP16 on this card. Count four heads with 32 FP8 QK and 40 FP16
+PV channels. Each projection kernel performs five 128×128
+products and one 128×8 product per pair in FP16. These floors
+exclude padding, memory traffic, softmax and synchronization.
+
+| Kernel | Tokens | Before (µs) | After (µs) | Floor (µs) | After / floor |
+|---|---:|---:|---:|---:|---:|
+| Row projection | 600 | 305.97 | 303.26 | 80.38 | 3.77× |
+| Row attention | 600 | 482.76 | 475.08 | 132.78 | 3.58× |
+| Column projection | 600 | 323.78 | 321.26 | 80.38 | 4.00× |
+| Column attention | 600 | 482.76 | 474.62 | 132.78 | 3.57× |
+| Row projection | 800 | 532.84 | 525.99 | 142.89 | 3.68× |
+| Row attention | 800 | 1000.77 | 996.39 | 314.74 | 3.17× |
+| Column projection | 800 | 555.06 | 541.35 | 142.89 | 3.79× |
+| Column attention | 800 | 1000.77 | 995.19 | 314.74 | 3.16× |
+| Row projection | 1000 | 954.49 | 924.39 | 223.27 | 4.14× |
+| Row attention | 1000 | 1834.91 | 1831.74 | 614.73 | 2.98× |
+| Column projection | 1000 | 908.02 | 866.86 | 223.27 | 3.88× |
+| Column attention | 1000 | 1834.91 | 1826.22 | 614.73 | 2.97× |
+| Row projection | 1200 | 1259.88 | 1239.10 | 321.51 | 3.85× |
+| Row attention | 1200 | 3136.31 | 3143.70 | 1062.25 | 2.96× |
+| Column projection | 1200 | 1249.38 | 1180.71 | 321.51 | 3.67× |
+| Column attention | 1200 | 3136.31 | 3138.12 | 1062.25 | 2.95× |
+| Row projection | 1400 | 1780.60 | 1725.99 | 437.60 | 3.94× |
+| Row attention | 1400 | 5089.63 | 4988.47 | 1686.81 | 2.96× |
+| Column projection | 1400 | 1726.63 | 1650.43 | 437.60 | 3.77× |
+| Column attention | 1400 | 5089.63 | 5132.51 | 1686.81 | 3.04× |
+
+#### Paired warm wall times
+
+Two resident workers served the same binary on the 350 W H100
+PCIe. Each warmed once. Timed calls alternated in BAABABBA
+order with A using the old layout and B using the packed layout.
+Each call used five samples, 200 steps, 1,024 MSA rows and
+default 8-bit math. AF3 used seed 0 and ten recycles. OpenBind-0
+used seed 1 and three recycles. The table shows arithmetic means
+in milliseconds. Positive savings mean faster calls.
+
+| Model | Tokens | Strided | Packed | Wall saved | Trunk saved | Total saved |
+|---|---:|---:|---:|---:|---:|---:|
+| AF3 | 800 | 5038.96 | 4980.01 | 58.95 | 54.28 | 58.77 |
+| AF3 | 1400 | 16575.26 | 16370.42 | 204.84 | 199.00 | 204.98 |
+| OB0 | 600 | 1703.80 | 1694.87 | 8.93 | 7.60 | 8.65 |
+| OB0 | 800 | 2734.81 | 2711.44 | 23.37 | 20.85 | 22.97 |
+| OB0 | 1000 | 4071.76 | 4035.27 | 36.49 | 29.15 | 30.10 |
+| OB0 | 1200 | 5833.21 | 5780.40 | 52.82 | 46.80 | 54.73 |
+| OB0 | 1400 | 7978.57 | 7906.58 | 71.99 | 66.15 | 71.88 |
+
+Across the paired lengths the geometric mean speedup was
+1.22% for AF3 and 0.82% for OB0. All 19 outputs of each call matched
+4bda8b1f.
+
+#### OpenBind-0 seven-length sweep
+
+Warm wall milliseconds against 28175e1d, mean of calls two and
+three. The 8-bit default geometric mean improved 0.97%. The
+unchanged 200 and 400 cases also ran faster, so use the paired
+measurements above to estimate the benefit of the layout.
+The unchanged 8-bit approximate path measured 0.33% slower.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 417.10 | 476.02 | 397.65 | 472.54 |
+| 400 | 1643.77 | 926.30 | 1085.65 | 852.02 | 1065.22 |
+| 600 | 3106.51 | 1697.21 | 1945.36 | 1428.51 | 1836.06 |
+| 800 | 5164.52 | 2724.88 | 3155.85 | 2224.35 | 2912.94 |
+| 1000 | 7938.60 | 4035.11 | 4686.50 | 3204.73 | 4291.46 |
+| 1200 | 11492.65 | 5787.82 | 6756.98 | 4499.82 | 6154.70 |
+| 1400 | 16152.59 | 7907.15 | 9337.57 | 6030.91 | 8447.26 |
+| Geomean | 1.0000× | 1.8714× | 1.6119× | 2.2403× | 1.7179× |
+
+#### AF3 seven-length sweep using internal fold time
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched 4bda8b1f.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 553.40 | 623.50 | 537.50 | 621.10 |
+| 400 | 2683.30 | 1428.10 | 1667.50 | 1377.70 | 1649.70 |
+| 600 | 5493.60 | 2840.60 | 3327.40 | 2472.80 | 3125.70 |
+| 800 | 9790.20 | 4916.95 | 5807.05 | 4126.65 | 5391.55 |
+| 1000 | 15623.00 | 7735.45 | 9094.95 | 6269.10 | 8266.40 |
+| 1200 | 23465.00 | 11602.65 | 13686.95 | 9306.10 | 12339.60 |
+| 1400 | 33648.50 | 16352.20 | 19314.10 | 12733.85 | 17389.25 |
+| Geomean | 1.0000× | 1.9405× | 1.6601× | 2.2577× | 1.7717× |
+| Change vs 4bda8b1f | | +0.85% | +0.02% | -0.14% | +0.07% |

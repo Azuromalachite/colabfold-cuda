@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Run with bash dev/probes/toutgin90.sh [--column|--ring|--bridge|--input|--pack|--chain|--row-fold|--row-layout|--row-default|--row-half] [length ...] on Hopper.
+# Run with bash dev/probes/toutgin90.sh [--column|--ring|--bridge|--input|--pack|--chain|--row-fold|--row-layout|--row-default|--row-half|--mixed-row|--mixed-column] [length ...] on Hopper.
 # TOUT_REF=HEAD bash dev/probes/toutgin90.sh --row-layout 200 400 600 800 1000 1200 1400
+# --mixed-row and --mixed-column compare packed FP8 keys and FP16 values to the strided layout.
 # --row-half checks compact FP16 Q and packed K/V in both modes on a 114-SM H100.
 # --row-layout checks the 114-SM 8-bit approximate projection against a compatible revision.
 # Use --row-default for the same check in default 8-bit mode.
@@ -22,7 +23,24 @@ flags=()
 mode=
 bits=(8 16)
 opt=-O3
-if [[ ${1:-} == --row-half ]]; then
+if [[ ${1:-} == --mixed-row || ${1:-} == --mixed-column ]]; then
+  mode=$1
+  shift
+  if (( $# == 0 )); then set -- 580 600 644 800 1000 1200 1348 1400; fi
+  opt=-O1
+  bits=(8)
+  flags=(-DCHECK_MIXED)
+  sed -n '/^template<bool Perm32 = false>/,/^}/p' af3/src/pair_tc5.cuh >"$d/bridge_weights.cuh"
+  if [[ $mode == --mixed-row ]]; then
+    flags+=(-DTOUT_REF -DLF_AF3_RING)
+    sed -e 's/tout90/toutbase/g' -e 's/const bool mixed = .*/const bool mixed = false;/' \
+      af3/src/tout90.cuh >"$d/tout_ref.cuh"
+    grep -q 'const bool mixed = false;' "$d/tout_ref.cuh"
+  else
+    flags+=(-DCHECK_BRIDGE -DBRIDGE_REF)
+    cp af3/src/goutggin90.cuh "$d/bridge_ref.cuh"
+  fi
+elif [[ ${1:-} == --row-half ]]; then
   mode=$1
   shift
   if (( $# == 0 )); then set -- 580 600 800 1000 1200 1400; fi
@@ -120,7 +138,7 @@ CPP
   sed -n '/^inline bool packedKV(/,/^}/p' af3/src/flash90.cuh
   sed -n '/^struct GateOut {/,/^inline LF_TLS GateOut/p' af3/src/flash90.cuh
   echo '}'
-  if (( ${#flags[@]} == 0 )) || [[ $mode == --row-half || ${flags[0]:-} == -DCHECK_ROW_FOLD || ${flags[0]:-} == -DCHECK_ROW_LAYOUT ]]; then
+  if (( ${#flags[@]} == 0 )) || [[ $mode == --mixed-row || $mode == --row-half || ${flags[0]:-} == -DCHECK_ROW_FOLD || ${flags[0]:-} == -DCHECK_ROW_LAYOUT ]]; then
     sed '/^\/\/ W8: the up-projections/,$d' af3/src/trans90.cuh
     echo '}'
   fi

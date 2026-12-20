@@ -45,6 +45,7 @@ struct GateOut {
   bool scaledV = false;
   uint8_t* transposedV = nullptr;
   uint8_t* packed16 = nullptr;
+  uint8_t* mixedKV = nullptr;
   bool want = false, in = false, att = false, out = false;
   float qs = 0.f; bool q8 = false;   // (the caller's score scale times log2 e, armed with `want`; q8: gin90 wrote the queries e4m3 at qs / 4)
   bool k8 = false;           // (gin90 wrote the keys e4m3 at x4, bytes at the head of their quarter; flash90 must take them so)
@@ -1761,6 +1762,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                               { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 },
                               CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+              if (GATE_OUT.mixedKV) {
+                const uint64_t N = n, tiles = (N + BK - 1) / BK;
+                p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg, {128, N, N},
+                                   {128, 128 * N}, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_32B);
+                p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, GATE_OUT.mixedKV,
+                                  {128, 192, N * tiles}, {128, 24576}, {128, 192, 1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+                scaledGrid<true, true, false, true>(p, sms, false);
+                continue;
+              }
               if (GATE_OUT.transposedV) {
                 const uint64_t tiles = (n + 63) / 64;
                 if (packedKV(n)) {

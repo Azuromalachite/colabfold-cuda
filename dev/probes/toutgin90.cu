@@ -38,7 +38,7 @@ void smemAttrNamed(K k, size_t bytes, const char*) {
 #include <functional>
 std::vector<std::function<void()>> FORGET_HOOKS;
 namespace ptc {
-#if defined(CHECK_BRIDGE) || defined(CHECK_ROW_FOLD) || defined(CHECK_ROW_LAYOUT)
+#if defined(CHECK_BRIDGE) || defined(CHECK_ROW_FOLD) || defined(CHECK_ROW_LAYOUT) || defined(CHECK_MIXED)
 // A variant can prepack its own weights directly from the raw matrix.
 // Transpose the control weights exactly as the production path does.
 #include "bridge_weights.cuh"
@@ -47,6 +47,28 @@ const half* kMajor(const half* w, int, int) { return w; }
 #endif
 }  // namespace ptc
 #include "helpers.cuh"
+#ifdef CHECK_MIXED
+namespace fl90 { inline bool obScale32 = false, approx = false, scaledQuad = true; }
+__global__ void compareMixed(const half* orig, const half* packed, int n, unsigned* bad) {
+  const size_t count = size_t(n) * n * 128;
+  const auto* src = reinterpret_cast<const uint8_t*>(orig);
+  const auto* dst = reinterpret_cast<const uint8_t*>(packed);
+  const int tiles = (n + 63) / 64;
+  for (size_t t = blockIdx.x * blockDim.x + threadIdx.x; t < count; t += gridDim.x * blockDim.x) {
+    const int c = t % 128, j = (t / 128) % n, i = (t / 128) / n;
+    const auto* row = src + (t / 128) * 1024;
+    const int key = j % 64;
+    const int group = (i / 4 * tiles + j / 64) * 4 + c / 32;
+    const auto* kv = dst + count + group * 24576;
+    const int k = key * 32 + ((c % 32) ^ (((key >> 2) & 1) * 16));
+    const int v = key * 32 + ((c % 32) ^ (((key >> 1) & 3) * 8));
+    if (row[c] != dst[t]) atomicOr(bad, 1u);
+    if (row[256 + c] != kv[(i % 4) * 2048 + k]) atomicOr(bad, 2u);
+    if (reinterpret_cast<const uint16_t*>(row + 512)[c] !=
+        reinterpret_cast<const uint16_t*>(kv + 8192)[(i % 4) * 2048 + v]) atomicOr(bad, 4u);
+  }
+}
+#endif
 #ifdef CHECK_HALF_KV
 namespace fl90 { inline bool obScale32 = false, approx = false, scaledQuad = true; }
 __global__ void compareHalfKV(const half* orig, const half* packed, int n, unsigned* bad) {
@@ -320,6 +342,9 @@ int main(int argc, char** argv) {
   if (*endptr || length < 64 || length > 1400 || (strcmp(argv[2], "8") && strcmp(argv[2], "16"))) return 2;
   fp8 = atoi(argv[2]) == 8;
   const int n = int(length);
+#ifdef CHECK_MIXED
+  if (!fp8 || n < 577 || n % 4) return 2;
+#endif
 #ifdef CHECK_HALF_KV
   if (fp8 || n < 577 || n % 4) return 2;
   fl90::approx = getenv("PROBE_APPROX") != nullptr;
@@ -489,8 +514,14 @@ int main(int argc, char** argv) {
     fl90::GATE_OUT.beta = b;
     gin90::FuseGin col{true, false, false, false, g, b, wq, wb, a.out, a.bias, 4, stride, qs};
 #ifdef BRIDGE_REF
+#ifdef CHECK_MIXED
+    fl90::GATE_OUT.mixedKV = f ? reinterpret_cast<uint8_t*>(a.out) + count * 128 : nullptr;
+#endif
     auto launch = f ? gout90::runGateGin : bridge_ref::runGateGin;
     if (!launch(gathered, wo, pair, n, swap, col)) exit(3);
+#ifdef CHECK_MIXED
+    if (bool(col.mixedKV) != bool(f) || col.biasT != (f && !swap)) exit(3);
+#endif
 #else
     if (f ? !gout90::runGateGin(gathered, wo, pair, n, swap, col)
           : !gout90::run(true, gathered, wo, nullptr, pair, n, 0, count, false)) exit(3);
@@ -509,9 +540,15 @@ int main(int argc, char** argv) {
     rowV = separate[f];
 #endif
 #endif
+#ifdef CHECK_MIXED
+    tout90::foldRow = toutbase::foldRow = true;
+#endif
     auto launch = f ? tout90::runGated<> : toutbase::runGated<>;
     if (!launch(true, prod, g, b, g, b, wo, wg, pair, n, np, nullptr, nullptr, &gg) || !gg.done)
       exit(3);
+#ifdef CHECK_MIXED
+    if (bool(gg.mixedKV) != bool(f)) exit(3);
+#endif
 #ifdef CHECK_HALF_KV
     const auto* suffix = reinterpret_cast<const uint8_t*>(a.out) + count * 256;
     if (gg.packed16 != (f ? suffix : nullptr)) exit(3);
@@ -568,9 +605,13 @@ int main(int argc, char** argv) {
   printf("n=%d bits=%s column diff pair=%zu ", n, argv[2], dp);
   if (dp) {
 #else
-#ifdef CHECK_HALF_KV
+#if defined(CHECK_HALF_KV) || defined(CHECK_MIXED)
   unsigned* bad = alloc<unsigned>(1);
+#ifdef CHECK_MIXED
+  compareMixed<<<2048, 256>>>(arm[0].out, arm[1].out, n, bad);
+#else
   compareHalfKV<<<2048, 256>>>(arm[0].out, arm[1].out, n, bad);
+#endif
   CK(cudaGetLastError());
   unsigned h;
   CK(cudaMemcpy(&h, bad, sizeof(h), cudaMemcpyDeviceToHost));
@@ -583,7 +624,18 @@ int main(int argc, char** argv) {
   if (rowBytes) dq += diff(separate[0], separate[1], rowBytes);
   separate[1] = separate[0];
 #endif
+#if defined(CHECK_MIXED) && defined(CHECK_BRIDGE)
+  std::vector<uint16_t> ref(bsize), val(bsize);
+  CK(cudaMemcpy(ref.data(), arm[0].bias, bsize * 2, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(val.data(), arm[1].bias, bsize * 2, cudaMemcpyDeviceToHost));
+  size_t db = 0;
+  for (int h = 0; h < 4; ++h) for (int i = 0; i < n; ++i) for (int j = 0; j < stride; ++j) {
+    const int t = (h * n + i) * stride + j;
+    db += ref[t] != val[swap || j >= n ? t : (h * n + j) * stride + i];
+  }
+#else
   const auto db = diff(arm[0].bias, arm[1].bias, bsize * 2);
+#endif
   printf("n=%d bits=%s diff pair=%zu qkv=%zu bias=%zu ", n, argv[2], dp, dq, db);
 #ifdef CHECK_ROW_FOLD
   const double ep = relativeError(pair[0], pair[1], count * 128);

@@ -39,6 +39,7 @@ struct ParamsGG {
 // Read 64 consecutive a positions for one b. Each warpgroup then owns
 // one complete tile of keys for the next (column) attention.
 struct ParamsGGVT : ParamsGG { CUtensorMap packedK; bool packed; };
+struct ParamsGGMixed : ParamsGGVT {};
 
 struct ParamsGGE : ParamsGG {
   CUtensorMap mxEdge;   // gathered f16 [n][n][C]: box {64, 16, 4}, 128B swizzle
@@ -63,7 +64,8 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
 #if LF_GIN90
   using namespace tr90;
   using L = LayGG;
-  constexpr bool VT = std::is_same_v<PT, ParamsGGVT>;
+  constexpr bool VT = std::is_base_of_v<ParamsGGVT, PT>;
+  constexpr bool MIXED = std::is_same_v<PT, ParamsGGMixed>;
   constexpr bool EDGE = std::is_same_v<PT, ParamsGGE>;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sWout = smem + L::WOUT_O;
@@ -373,12 +375,16 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
         if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         barSync(1 + cw);
       }
-      if constexpr (VT) if (p.packed && (blk == 1 || blk == 2)) {
+      if constexpr (VT) if ((MIXED || p.packed) && (blk == 1 || blk == 2)) {
         if (blk == 1) gin90::packKeys(Ys, acc, rl, q);
+        else if constexpr (MIXED) gin90::halfTile(su(Ys), acc, 1.f, wiw, lane);
         else gin90::packTransposedV(Ys, acc, p.vs, wiw, g, q);
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         barSync(1 + cw);
-        if (issuer) gin90::storePacked(blk == 1 ? &p.packedK : &p.mo, su(Ys), b0, ar, p.tilesRow, blk == 1);
+        if (issuer) {
+          if (MIXED && blk == 2) gin90::storeMixedV(&p.mo, su(Ys), b0, ar, p.tilesRow);
+          else gin90::storePacked(blk == 1 ? &p.packedK : &p.mo, su(Ys), b0, ar, p.tilesRow, blk == 1);
+        }
         return;
       }
       if (K8 && (blk == 1 || (Q8 && blk == 0))) {
@@ -553,7 +559,8 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
   const bool fold = foldBridge && sms == 114 && n >= 200 && (!k8 || q8) &&
                     (n <= 272 || (gin90::foldGrid && vt && n <= 1400));
   auto fillBase = [&](auto& p, int tilesRow, int tiles) {
-    constexpr bool VT = std::is_same_v<std::decay_t<decltype(p)>, ParamsGGVT>;
+    constexpr bool VT = std::is_base_of_v<ParamsGGVT, std::decay_t<decltype(p)>>;
+    constexpr bool MIXED = std::is_same_v<std::decay_t<decltype(p)>, ParamsGGMixed>;
     const uint64_t N = n;
     if constexpr (VT) {
       // The input and updated pair share [a][b][128] coordinates.
@@ -581,7 +588,10 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
       p.mwqkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(col.Wq, C, gin90::NQ),
                            { (uint64_t)C, (uint64_t)gin90::NQ, 1 }, { (uint64_t)C * 2, (uint64_t)gin90::NQ * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
     }
-    if constexpr (VT) {
+    if constexpr (MIXED) {
+      p.packed = true;
+      col.mixedKV = gin90::mixedMaps(p.mo8, p.packedK, p.mo, col.out, N);
+    } else if constexpr (VT) {
       // Q/K are contiguous in a. Use the half-output descriptor slot
       // for V in [b][key tile][channel][permuted key] order.
       p.mo8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, col.out, {1024, N, N},
@@ -642,6 +652,16 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
     else launchGG<false, false, false>(p, grid);
   };
 
+  // Keep the original weight and normalization path. Only the
+  // output layout and the direction of the 64-position tiles change.
+  if (go.mixedKV && k8 && q8) {
+    ParamsGGMixed p{};
+    const int tiles = (n + 63) / 64;
+    fillBase(p, tiles, n * tiles);
+    launchGG<true, true, false, true>(p, sms);
+    col.k8 = k8; col.q8 = q8; col.done = true;
+    return true;
+  }
   // The row kernel has finished reading its V tile on this stream.
   // Its non-null pointer also proves full-grid scaled 8-bit --approx
   // eligibility, including AF3_DISABLE_PV8T and the 114-SM check.

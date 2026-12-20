@@ -50,6 +50,30 @@ inline uint8_t* halfMaps(CUtensorMap& q, CUtensorMap& kv, half* out, uint64_t n)
   return base;
 }
 
+// NEON X133 layout. Four 2 KiB FP8 key tiles precede four 4 KiB
+// FP16 value tiles in each 24 KiB box. A single TMA store scatters
+// one row across four heads. The grid already reserves 1024 B/pair.
+inline bool packMixed(int n, int sms) {
+#ifdef LF_AF3_RING
+  static const bool enabled = !getenv("AF3_DISABLE_KV816") &&
+      (!getenv("AF3_FL_RB") || atoi(getenv("AF3_FL_RB")));
+  return enabled && sms == 114 && !fl90::approx && fl90::scaledQuad && fl90::packedKV(n);
+#else
+  return false;
+#endif
+}
+inline uint8_t* mixedMaps(CUtensorMap& q, CUtensorMap& k, CUtensorMap& v, half* out, uint64_t n) {
+  uint8_t* base = reinterpret_cast<uint8_t*>(out) + n * n * 128;
+  const uint64_t groups = n * ((n + 63) / 64);
+  q = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {128, n, n},
+                  {128, 128 * n}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  k = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, base, {128, 192, groups},
+                  {128, 24576}, {128, 16, 4}, CU_TENSOR_MAP_SWIZZLE_NONE);
+  v = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, base, {128, 192, groups},
+                  {128, 24576}, {128, 32, 4}, CU_TENSOR_MAP_SWIZZLE_NONE);
+  return base;
+}
+
 // A single raw copy per head and key tile. The producer emits
 // four SW32 K tiles, then four groups of interleaved SW64 V tiles.
 inline void packedMaps(CUtensorMap& k, CUtensorMap& v, uint8_t* buf, uint64_t groups) {
@@ -82,6 +106,14 @@ TR90_DEVI void halfTile(uint32_t dst, const float (&acc)[64], float vs, int warp
 TR90_DEVI void storeHalf(const CUtensorMap* map, uint32_t src, int i, int j, int tiles, int blk) {
   const int group = (i / 4 * tiles + j / 64) * 4;
   const int y = ((i % 4) * 2 + blk - 1) * 32;
+  asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];"
+               :: "l"(map), "r"(src), "r"(0), "r"(y), "r"(group) : "memory");
+  asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+}
+
+TR90_DEVI void storeMixedV(const CUtensorMap* map, uint32_t src, int i, int j, int tiles) {
+  const int group = (i / 4 * tiles + j / 64) * 4;
+  const int y = 64 + (i % 4) * 32;
   asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];"
                :: "l"(map), "r"(src), "r"(0), "r"(y), "r"(group) : "memory");
   asm volatile("cp.async.bulk.commit_group;" ::: "memory");
@@ -141,6 +173,7 @@ struct FuseGin {
   bool scaledV = false;
   uint8_t* transposedV = nullptr;
   uint8_t* packed16 = nullptr;
+  uint8_t* mixedKV = nullptr;
   bool biasT = false;
 };
 
