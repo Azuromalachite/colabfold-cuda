@@ -57,11 +57,17 @@ int main(int argc, char** argv) {
     for (int n = 193; n <= 208; ++n) lengths.push_back(n);
   }
   for (int n : lengths) {
-    const int stride = (n + 7) & ~7;
+    // Check the production short-row padding against the original
+    // ungrouped layout with the same logical bias and random sequence.
+    const int original = (n + 7) & ~7;
+    const bool align = !dual && !five && !six && !paired && n <= 200 && !getenv("AF3_DISABLE_TOK112");
+    const int stride = align ? (n + 31) & ~31 : original;
     const size_t count = samples * n * width;
     std::vector<half> packed(4 * count), bias(heads * n * stride);
     for (auto& x : packed) x = __float2half(2 * rnd());
-    for (auto& x : bias) x = __float2half(4 * rnd());
+    for (int i = 0; i < heads * n; ++i)
+      for (int j = 0; j < original; ++j)
+        bias[(size_t)i * stride + j] = __float2half(4 * rnd());
     half *x, *b, *y;
     CK(cudaMalloc(&x, packed.size() * sizeof(half)));
     CK(cudaMalloc(&b, bias.size() * sizeof(half)));

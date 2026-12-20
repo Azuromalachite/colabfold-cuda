@@ -1473,7 +1473,11 @@ inline LF_TLS TransformerCache TCACHE;
 // spans four 32-byte sectors even when n rounds up to an odd multiple
 // of eight. Limit the extra storage to 24 half values per row.
 inline int diffusionBiasStride(int n, int heads) {
-  const bool aligned = n > 576 && n <= 1400 && heads == 16 && hopperKernels() && tri90::smCount() == 114;
+  // The seven-block short attention schedule fetches 64-key bias
+  // tiles. Keep the start of each row on a 64-byte boundary.
+  const bool shortRows = n >= 193 && n <= 200 && !getenv("AF3_DISABLE_SHORT_BIAS_ALIGN");
+  const bool aligned = (shortRows || (n > 576 && n <= 1400)) &&
+                       heads == 16 && hopperKernels() && tri90::smCount() == 114;
   return aligned ? (n + 31) / 32 * 32 : (n + 7) / 8 * 8;
 }
 

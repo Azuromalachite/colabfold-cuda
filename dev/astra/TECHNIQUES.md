@@ -5861,3 +5861,105 @@ All 532 outputs matched 6b13e5b5.
 | 1400 | 33648.50 | 16553.65 | 19338.55 | 12893.20 | 17388.30 |
 | Geomean | 1.0000× | 1.9200× | 1.6561× | 2.2390× | 1.7673× |
 | Change vs 6b13e5b5 | | +0.14% | -0.07% | +0.07% | +0.14% |
+
+### Align short diffusion bias rows to 64 bytes
+
+At 193–200 tokens the original FP16 bias pitch was 200 entries.
+An alternating row started halfway through a 32-byte sector.
+Pad the pitch to 224 on the 114-SM Hopper for 16 heads. Both
+memory estimators and the producer use the same stride helper.
+At 200 tokens, 24 blocks and 16 heads, this adds 3,686,400 bytes
+when all bias blocks are resident. Set `AF3_DISABLE_SHORT_BIAS_ALIGN=1`
+to compare with the previous layout. WARP independently uses
+32-half alignment through 288 tokens on GH200 (5b009821).
+
+The initial experiment replaced the L-shaped groups with five
+blocks of three full query tiles and two blocks for the short
+queries. That reduced K/V loads but the three-sample tail block
+was expensive. Keep the existing seven-block schedule. Use
+`bash dev/probes/tok112.sh` to compare all output bytes at
+193–208 tokens in four modes, including the new padding at
+193–200. The random sequence is independent of the pitch.
+
+#### Short attention probe
+
+At 200 tokens the grouped schedule executes 818 million tensor
+operations. At 743 TFLOP/s the floor is 1.10 µs. A busy block
+requests 169,984 bytes, or 2.30 µs at 74 GB/s per SM from L2.
+The padded rows reduce sector traffic while requesting the same
+payload. The table gives median times in µs over five runs of
+the isolated kernel with repeated graph replay.
+
+| Output | Packed math | Pitch 200 | Pitch 224 | Multiple of L2 floor |
+|---|---|---:|---:|---:|
+| FP16 | no | 8.419 | 7.643 | 3.32× |
+| E4M3 | no | 8.233 | 7.487 | 3.26× |
+| FP16 | yes | 7.672 | 6.876 | 2.99× |
+| E4M3 | yes | 7.714 | 6.924 | 3.01× |
+
+#### Matched runs at 200 tokens
+
+One warm call per arm, then BAAB ABBA three times using the same
+binary with alignment disabled (A) or enabled (B). Wall columns
+are medians in ms from 12 calls per arm rounded to 0.1 ms.
+Diffusion and total savings are differences of means from the
+internal timers. Positive values indicate faster runs. An OB0
+8-bit approximate control took 483.1 ms, so the 10.62 ms mean
+wall saving overstates the improvement. All 19 outputs matched
+d991a8d5 on every request.
+
+| Model | Mode | Old wall | New wall | Diffusion saved | Total saved |
+|---|---|---:|---:|---:|---:|
+| OB0 | 8-bit | 421.00 | 417.00 | 3.52 | 4.32 |
+| OB0 | 16-bit | 480.90 | 478.95 | 1.56 | 1.61 |
+| OB0 | Approx 8-bit | 411.15 | 407.00 | 3.28 | 3.51 |
+| OB0 | Approx 16-bit | 474.75 | 471.10 | 2.32 | 2.51 |
+| AF3 | 8-bit | 559.40 | 557.50 | -0.08 | -0.44 |
+| AF3 | 16-bit | 636.05 | 633.70 | 1.7 | 2.53 |
+| AF3 | Approx 8-bit | 551.45 | 549.05 | 2.75 | 2.69 |
+| AF3 | Approx 16-bit | 632.00 | 629.90 | 1.11 | 0.98 |
+
+AF3 8-bit had a 596.5 ms aligned request in the first comparison.
+Repeating with 20 timed calls per arm in ABBA BAAB order saved
+2.89 ms in diffusion, 2.42 ms in total and 1.99 ms in mean wall time.
+
+#### OB0 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB wall times in ms against
+28175e1d. Seed 1, three recycles, 200 diffusion steps, five samples,
+1,024 MSA rows. Average calls two and three. Only 200 tokens uses
+the new pitch among these sizes. Variation elsewhere reflects
+run-to-run noise.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 423.54 | 478.94 | 408.90 | 472.66 |
+| 400 | 1643.77 | 934.96 | 1089.36 | 845.36 | 1065.88 |
+| 600 | 3106.51 | 1705.22 | 1951.49 | 1432.69 | 1838.27 |
+| 800 | 5164.52 | 2755.48 | 3167.03 | 2240.97 | 2918.50 |
+| 1000 | 7938.60 | 4107.04 | 4704.94 | 3243.71 | 4289.48 |
+| 1200 | 11492.65 | 5869.72 | 6781.79 | 4538.90 | 6153.49 |
+| 1400 | 16152.59 | 8033.61 | 9375.33 | 6071.23 | 8494.29 |
+| Geomean | 1.0000× | 1.8480× | 1.6055× | 2.2219× | 1.7157× |
+
+All 532 OB0 outputs and 123 ATP control files matched d991a8d5.
+AF2, EF2 and AF3 gates and 39 unit tests passed.
+
+#### AF3 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 532 outputs matched d991a8d5.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 555.80 | 624.40 | 536.90 | 622.20 |
+| 400 | 2683.30 | 1430.50 | 1670.40 | 1385.50 | 1651.30 |
+| 600 | 5493.60 | 2873.90 | 3337.80 | 2482.85 | 3129.75 |
+| 800 | 9790.20 | 5002.30 | 5828.70 | 4175.65 | 5401.40 |
+| 1000 | 15623.00 | 7849.75 | 9136.65 | 6339.15 | 8286.75 |
+| 1200 | 23465.00 | 11784.25 | 13724.80 | 9384.70 | 12357.90 |
+| 1400 | 33648.50 | 16583.55 | 19340.75 | 12872.40 | 17394.55 |
+| Geomean | 1.0000× | 1.9187× | 1.6557× | 2.2414× | 1.7692× |
+| Change vs d991a8d5 | | -0.07% | -0.02% | +0.11% | +0.10% |
