@@ -6092,3 +6092,96 @@ All 532 outputs matched 12ebd25f.
 | 1400 | 33648.50 | 16555.40 | 19322.60 | 12872.90 | 17402.45 |
 | Geomean | 1.0000× | 1.9227× | 1.6584× | 2.2335× | 1.7690× |
 | Change vs 12ebd25f | | +0.21% | +0.17% | -0.35% | -0.01% |
+
+### Write column bias contiguously for packed grid attention
+
+WARP suggested keeping the producer's contiguous coordinate order.
+NEON tested the idea on H100 PCIe in X132. This version carries
+the layout through the fused projection and gate descriptors. It
+only applies when the packed FP8 K/V producer would have swapped
+the bias axes for column attention. Set `AF3_DISABLE_BIAS_T=1`
+to restore the old layout. The producer and consumer always agree
+on the layout for each request.
+
+The consumer swaps the query and key coordinates in the 64 × 64
+TMA load. Each warp reads a transposed fragment with
+`ldmatrix.x4.trans`. Advancing by 16 keys now adds 2,048 bytes
+and preserves the low swizzle bits. The existing final-key mask
+still operates in logical key order. No arithmetic changed.
+
+`dev/probes/column_bias.cu` compares every output byte at 19 lengths
+from 580 to 1,400 with the production strides. Padding contains
+different sentinels. An intentionally mismatched layout must also
+change the result. The test orders initialization and the launch
+on the same stream. A previous version with separate streams
+intermittently failed at 584 tokens.
+
+At 1,400 tokens, the two 32-channel products across four heads
+and 1,400 rows require 702.5 billion useful MACs per attention.
+At twice the local FP16 reference rate of 371.6 trillion MACs/s
+the compute-only bound is 0.945 ms. The packed column kernel took
+2.955 ms in a warm OB0 trace, 3.13× that bound including softmax,
+padding, the denominator and data movement.
+
+#### Paired warm wall timings
+
+Use the same binary in two resident workers on H100 PCIe. Warm both,
+then alternate in BAABABBA order. A disables the new layout. B uses
+the default layout for `--approx` in 8-bit mode. Each time is the mean
+of four PDB requests in milliseconds. Use five samples, 200 diffusion
+steps and 1,024 MSA rows. OB0 uses three recycles and seed 1. AF3
+uses ten recycles and seed 0.
+
+| Model | Tokens | Disabled | Enabled | Saved |
+|---|---:|---:|---:|---:|
+| AF3 | 800 | 4197.29 | 4179.86 | 17.44 |
+| AF3 | 1400 | 12925.09 | 12879.03 | 46.05 |
+| OB0 | 600 | 1424.40 | 1421.22 | 3.17 |
+| OB0 | 800 | 2197.57 | 2191.33 | 6.24 |
+| OB0 | 1000 | 3223.01 | 3214.06 | 8.95 |
+| OB0 | 1200 | 4530.47 | 4512.78 | 17.70 |
+| OB0 | 1400 | 6071.19 | 6049.64 | 21.55 |
+
+Across the five active OB0 sizes the paired geometric mean improved
+0.31%. The AF3 improvement across the two paired sizes was 0.39%.
+
+#### OB0 seven-length sweep
+
+Warm wall milliseconds against 28175e1d, using the mean of calls two
+and three. The approximate 8-bit geometric mean slipped from 2.2363×
+to 2.2288×. At 400 tokens the two calls took 845.8 and 915.1 ms
+with internal times of 827.8 and 829.1 ms. The layout is inactive
+at 400. Both calls remain in the reported result.
+
+| Tokens | Main | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 423.31 | 477.76 | 392.92 | 470.96 |
+| 400 | 1643.77 | 935.76 | 1087.24 | 880.47 | 1060.33 |
+| 600 | 3106.51 | 1700.63 | 1949.04 | 1429.36 | 1830.38 |
+| 800 | 5164.52 | 2747.64 | 3155.33 | 2236.39 | 2912.66 |
+| 1000 | 7938.60 | 4072.01 | 4690.21 | 3222.61 | 4287.05 |
+| 1200 | 11492.65 | 5854.74 | 6759.42 | 4508.27 | 6153.31 |
+| 1400 | 16152.59 | 8004.18 | 9380.52 | 6041.02 | 8450.08 |
+| Geomean | 1.0000× | 1.8533× | 1.6090× | 2.2288× | 1.7209× |
+
+All 532 OB0 outputs and 123 ATP control files matched 84a807ba.
+All 39 ASTRA unit tests and the AF2, EF2 and AF3 gates passed.
+
+#### AF3 seven-length sweep
+
+H100 PCIe 350 W, CUDA 12.8. Resident PDB requests in milliseconds,
+seed 0, 10 recycles, 200 diffusion steps, five samples, 1,024 MSA
+rows. Median of five warm calls at 200 and 400 and two elsewhere.
+All 19 outputs matched 84a807ba.
+
+| Tokens | 28175e1d | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---:|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 552.30 | 626.90 | 538.10 | 617.80 |
+| 400 | 2683.30 | 1428.30 | 1666.80 | 1377.80 | 1639.70 |
+| 600 | 5493.60 | 2862.25 | 3326.70 | 2471.40 | 3117.85 |
+| 800 | 9790.20 | 4981.70 | 5811.70 | 4153.00 | 5376.20 |
+| 1000 | 15623.00 | 7819.45 | 9114.20 | 6282.95 | 8272.35 |
+| 1200 | 23465.00 | 11755.45 | 13675.45 | 9309.65 | 12342.80 |
+| 1400 | 33648.50 | 16556.85 | 19301.10 | 12767.50 | 17384.10 |
+| Geomean | 1.0000× | 1.9253× | 1.6586× | 2.2537× | 1.7758× |
+| Change vs 84a807ba | | +0.12% | -0.00% | +0.19% | +0.42% |

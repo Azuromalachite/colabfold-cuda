@@ -41,6 +41,7 @@ inline bool packedKV(int n) {
 }
 
 struct GateOut {
+  bool biasT = false;
   bool scaledV = false;
   uint8_t* transposedV = nullptr;
   uint8_t* packed16 = nullptr;

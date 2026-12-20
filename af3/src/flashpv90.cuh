@@ -236,14 +236,25 @@ FL90_DEVI void softmaxPV_4x4(int s, uint32_t startBaseS, uint32_t startStepS,
 // Adapted from NEON 2606e525. Adjacent 16-channel bias fragments
 // differ by one bit of the swizzled shared address. Load one score
 // seed and copy it before the two independent row products.
-template <int N, bool IS_LAST, int STG>
+template <int N, bool IS_LAST, int STG, bool BT = false>
 FL90_DEVI void loadBiasMaskXor4x4(int t, int tq, int s, int n, int tig, uint32_t bBase0, uint32_t (&B)[16]) {
   const uint32_t b0 = bBase0 + (uint32_t)s * STG + (uint32_t)tq * BIAS_B;
-  uint32_t r4[4];
-  ldsm4x(r4, b0); B[0] = r4[0]; B[1] = r4[1]; B[2] = r4[2]; B[3] = r4[3];
-  if constexpr (N >= 32) { uint32_t a; asm volatile("xor.b32 %0, %1, 32;" : "=r"(a) : "r"(b0)); ldsm4x(r4, a); B[4] = r4[0]; B[5] = r4[1]; B[6] = r4[2]; B[7] = r4[3]; }
-  if constexpr (N >= 48) { uint32_t a; asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0)); ldsm4x(r4, a); B[8] = r4[0]; B[9] = r4[1]; B[10] = r4[2]; B[11] = r4[3]; }
-  if constexpr (N >= 64) { uint32_t a; asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0)); ldsm4x(r4, a); B[12] = r4[0]; B[13] = r4[1]; B[14] = r4[2]; B[15] = r4[3]; }
+  if constexpr (BT) {
+    // WARP and NEON. Consecutive 16-key fragments are 16 rows apart
+    // in the transposed plane, preserving the 128-byte TMA swizzle.
+#pragma unroll
+    for (int j = 0; j < N / 16; ++j) {
+      auto* r = B + 4 * j;
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(b0 + 2048u * j) : "memory");
+    }
+  } else {
+    uint32_t r4[4];
+    ldsm4x(r4, b0); B[0] = r4[0]; B[1] = r4[1]; B[2] = r4[2]; B[3] = r4[3];
+    if constexpr (N >= 32) { uint32_t a; asm volatile("xor.b32 %0, %1, 32;" : "=r"(a) : "r"(b0)); ldsm4x(r4, a); B[4] = r4[0]; B[5] = r4[1]; B[6] = r4[2]; B[7] = r4[3]; }
+    if constexpr (N >= 48) { uint32_t a; asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0)); ldsm4x(r4, a); B[8] = r4[0]; B[9] = r4[1]; B[10] = r4[2]; B[11] = r4[3]; }
+    if constexpr (N >= 64) { uint32_t a; asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0)); ldsm4x(r4, a); B[12] = r4[0]; B[13] = r4[1]; B[14] = r4[2]; B[15] = r4[3]; }
+  }
   if constexpr (IS_LAST) {
     const int baseJ = t * BK + 2 * tig;
 #pragma unroll
@@ -834,9 +845,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 }
 
 // E4M3 Q/K, FP16 bias, FP16 or transposed E4M3 V, three K/V stages.
-template <int LAST, bool ROW_HEADS, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false>
+template <int LAST, bool ROW_HEADS, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false, bool BT = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
 #if LF_FL90
+  static_assert(!BT || (VT && PACKED));
   constexpr int D = 32, NST = 3, QSLOTS = VT ? 2 : 1;
   constexpr int K_BLK = 4 * BK * D;
   constexpr int V_ROW = VT ? 2560 : BK * D * 2;
@@ -921,10 +933,13 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           if (u >= NST) barWait(empty + s, ((u / NST) - 1u) & 1u);
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, stgBytes - (VT ? 2048 : 0));
-          tma3(st,                    &p.mb,  full + s, t * BK,       q0,          h);
-          tma3(st + BIAS_B,           &p.mb,  full + s, t * BK,       q0 + BQ,     h);
-          tma3(st + 2 * BIAS_B,       &p.mb,  full + s, t * BK,       q0 + 2 * BQ, h);
-          if (!isTrip) tma3(st + 3 * BIAS_B, &p.mb, full + s, t * BK, q0 + 3 * BQ, h);
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            if (q != 3 || !isTrip) {
+              const int query = q0 + q * BQ;
+              tma3(st + q * BIAS_B, &p.mb, full + s, BT ? query : t * BK, BT ? t * BK : query, h);
+            }
+          }
           if constexpr (PACKED) {
             tma3(st + 4 * BIAS_B, &p.mq, full + s, 0, 0, (row0 / 4 * tiles + t) * 4 + h);
           } else {
@@ -956,7 +971,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   }
   asm volatile("setmaxnreg.inc.sync.aligned.u32 112;\n" ::: "memory");
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
-  const int brow = warp * 16 + (lane & 15), bkb = lane >> 4;
+  const int brow = BT ? (lane & 7) + (lane >> 4) * 8 : warp * 16 + (lane & 15);
+  const int bkb = BT ? warp * 2 + ((lane >> 3) & 1) : lane >> 4;
   const uint32_t smBase = su(smem);
   const uint32_t bBase0 = smBase + ((uint32_t)brow * 128u + (((uint32_t)(0 + bkb) ^ ((uint32_t)brow & 7u)) << 4));
   const uint32_t bBase1 = smBase + ((uint32_t)brow * 128u + (((uint32_t)(2 + bkb) ^ ((uint32_t)brow & 7u)) << 4));
@@ -994,7 +1010,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         uint32_t biasA[16], carry[16];
         int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
         barWait(full + curS, curPh);
-        loadBiasMaskXor4x4<64, false, STG>(0, tqA, curS, n, tig, bBase0, biasA);
+        loadBiasMaskXor4x4<64, false, STG, BT>(0, tqA, curS, n, tig, bBase0, biasA);
 #define STEP3_8_BS(T_IDX, FIRST, CW, CLAST, HASNXT, NW, NLAST) do { \
           copyBias4x4<CW>(biasA, carry); \
           issueQK8_4x4<CW, STG>(curS, kdBase0 + (uint32_t)rA0 * KD_RSTEP, qA0Addr, carry); \
@@ -1007,7 +1023,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           softmaxPV8<FIRST, CW, PACKED>(biasA, a1, peaks1, bad8, vStart0 + (uint32_t)(rA0 + 1) * V_RSTEP + curS * STG); \
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
           fenceR(carry); a0.fence(); \
-          loadBiasMaskXor4x4<CW, CLAST, STG>(T_IDX, 1, curS, n, tig, bBase0, carry); \
+          loadBiasMaskXor4x4<CW, CLAST, STG, BT>(T_IDX, 1, curS, n, tig, bBase0, carry); \
           issueQK8_4x4<CW, STG>(curS, kdBase0 + (uint32_t)wgU * KD_RSTEP, qBAddr, carry); \
           wgWait0(); fenceR(biasA); a1.fence(); fenceR(carry); \
           if constexpr (!(HASNXT)) { if (lane == 0) barArrive(qEmpty + slot); } \
@@ -1015,7 +1031,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           if constexpr (HASNXT) { \
             int nxtS = (curS + 1) % NST; uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0); \
             barWait(full + nxtS, nxtPh); \
-            loadBiasMaskXor4x4<NW, NLAST, STG>((T_IDX) + 1, tqA, nxtS, n, tig, bBase0, biasA); \
+            loadBiasMaskXor4x4<NW, NLAST, STG, BT>((T_IDX) + 1, tqA, nxtS, n, tig, bBase0, biasA); \
             wgWait0(); fenceR(carry); a2.fence(); \
             if (lane == 0) barArrive(empty + curS); \
             curS = nxtS; curPh = nxtPh; \
@@ -1044,7 +1060,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         uint32_t bias[16], carry[16];
         int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
         barWait(full + curS, curPh);
-        loadBiasMaskXor4x4<64, false, STG>(0, wgU, curS, n, tig, bBase0, bias);
+        loadBiasMaskXor4x4<64, false, STG, BT>(0, wgU, curS, n, tig, bBase0, bias);
 #define STEP4_8_QWG(T_IDX, FIRST, CW, CLAST, HASNXT, NW, NLAST) do { \
           copyBias4x4<CW>(bias, carry); \
           issueQK8_4x4<CW, STG>(curS, kdBase0, qWgAddr, carry); \
@@ -1054,7 +1070,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); fenceR(bias); \
           softmaxPV8<FIRST, CW, PACKED>(bias, a1, peaks1, bad8, vStart0 + 1u * V_RSTEP + curS * STG); \
           wgWait0(); fenceR(carry); fenceR(bias); a0.fence(); a1.fence(); \
-          loadBiasMaskXor4x4<CW, CLAST, STG>(T_IDX, wgU, curS, n, tig, bBase0, bias); \
+          loadBiasMaskXor4x4<CW, CLAST, STG, BT>(T_IDX, wgU, curS, n, tig, bBase0, bias); \
           copyBias4x4<CW>(bias, carry); \
           issueQK8_4x4<CW, STG>(curS, kdBase0 + 2u * KD_RSTEP, qWgAddr + 4096u, carry); \
           issueQK8_4x4<CW, STG>(curS, kdBase0 + 3u * KD_RSTEP, qWgAddr + 6144u, bias); \
@@ -1066,7 +1082,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           wgWait0(); fenceR(carry); fenceR(bias); a2.fence(); a3.fence(); \
           if (lane == 0) barArrive(empty + curS); \
           if constexpr (HASNXT) { curS = (curS + 1) % NST; curPh ^= (curS == 0); barWait(full + curS, curPh); \
-            loadBiasMaskXor4x4<NW, NLAST, STG>((T_IDX) + 1, wgU, curS, n, tig, bBase0, bias); } \
+            loadBiasMaskXor4x4<NW, NLAST, STG, BT>((T_IDX) + 1, wgU, curS, n, tig, bBase0, bias); } \
         } while (0)
         STEP4_8_QWG(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
@@ -1187,16 +1203,24 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #endif
 }
 
-template <int LAST, bool E8, bool ROW, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false>
-inline void launchScaledQuad(const Params& p, int sms) {
+template <int LAST, bool E8, bool ROW, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false, bool BT = false>
+inline void launchScaledLayout(const Params& p, int sms) {
   constexpr int bytes = VT ? 221264 : E8 ? 206912 : 198704;
-  auto fn = E8 ? streamRows8_4x4K<LAST, ROW, LINEAR, SPLIT, VT, PACKED> : streamRows16_4x4K<LAST, ROW, LINEAR, SPLIT, PACKED && !E8>;
+  auto fn = E8 ? streamRows8_4x4K<LAST, ROW, LINEAR, SPLIT, VT, PACKED, BT> : streamRows16_4x4K<LAST, ROW, LINEAR, SPLIT, PACKED && !E8>;
   static LF_TLS bool ready = false;
   if (!ready) {
     CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
     ready = true;
   }
   fn<<<sms, 640, bytes, STREAM>>>(p);
+}
+
+template <int LAST, bool E8, bool ROW, bool LINEAR, bool SPLIT, bool VT, bool PACKED>
+inline void launchScaledQuad(const Params& p, int sms) {
+  if constexpr (E8 && VT && PACKED) {
+    if (GATE_OUT.biasT) return launchScaledLayout<LAST, E8, ROW, LINEAR, SPLIT, VT, PACKED, true>(p, sms);
+  }
+  launchScaledLayout<LAST, E8, ROW, LINEAR, SPLIT, VT, PACKED>(p, sms);
 }
 
 template <bool E8, bool ROW, bool LINEAR, bool SPLIT = false, bool VT = false, bool PACKED = false>

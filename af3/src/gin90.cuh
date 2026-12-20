@@ -141,6 +141,7 @@ struct FuseGin {
   bool scaledV = false;
   uint8_t* transposedV = nullptr;
   uint8_t* packed16 = nullptr;
+  bool biasT = false;
 };
 
 // RW warpgroups a block (64 rows each: a tile is 64 RW rows) and NB resident weight blocks of 128 columns: four (q, k, v and the

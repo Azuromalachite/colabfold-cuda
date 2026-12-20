@@ -498,7 +498,7 @@ __global__ void __launch_bounds__(LayGG::NTHR, 1) goutgGin90K(const __grid_const
     wgWait0();
     fenceF(ab);
     // Bias is indexed by the original pair coordinates, independently
-    // of which axis spans the tile. The host flips p.swap for VT.
+    // of which axis spans the tile. Packed VT can defer the transpose.
     const int i = VT ? b0 : ar + ((EDGE && isEdge) ? wiw : 0);
     if (q < 2 && i < p.n) {
 #pragma unroll
@@ -619,7 +619,10 @@ inline bool runGateGin(const half* gathered, const half* Wout, float* pair, int 
     p.n = n; p.tilesRow = tilesRow; p.tiles = tiles; p.stride = col.stride;
     p.vs = gin90::vScale(n, sms, k8, q8);
     col.scaledV = p.vs != 1.f;
-    p.swap = swapBias != VT; p.q8s = q8 ? (0.25f * col.qs) : 0.f;
+    // With packed column K/V, write adjacent bias elements and let
+    // the consumer transpose its shared-memory fragments on load.
+    col.biasT = VT && !swapBias && fl90::packedKV(n) && !getenv("AF3_DISABLE_BIAS_T");
+    p.swap = (swapBias != VT) && !col.biasT; p.q8s = q8 ? (0.25f * col.qs) : 0.f;
   };
 
   // At 272 tokens the pair takes just over 18 MiB of the 50 MiB L2.
