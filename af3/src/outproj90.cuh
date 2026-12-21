@@ -185,27 +185,30 @@ inline void launch(const uint8_t* x8, const uint8_t* w8, half* out, int M, float
 
 #ifdef LF_AF3_DIFF_PDL
 // WARP #7901099340. Both shapes use 384 bytes per depth element.
-// The first 36 blocks cover the trailing nine 192-row stripes.
-// The remaining 78 cover rows [0,3328), filling the 114-SM grid.
-template<int K>
+// Launch the square tiles first, covering the rows above the split.
+// 5,056 rows use 36 square and 78 rectangular blocks, split at 3,328.
+// 5,440 rows use 108 square and 6 rectangular blocks, split at 256.
+template<int K, bool Tail>
 __global__ void __launch_bounds__(512, 1)
 mixedK(const __grid_constant__ CtP a, const __grid_constant__ CtP b) {
+  constexpr int square = Tail ? 108 : 36;
+  constexpr int split = Tail ? 256 : 3328;
   int i = blockIdx.x;
-  if (i < 36)
-    project<3, 192, false, K, 4, true>(a, (i % 4) * 192, 3328 + (i / 4) * 192);
+  if (i < square)
+    project<3, 192, false, K, 4, true>(a, (i % 4) * 192, split + (i / 4) * 192);
   else
-    project<4, 128, false, K, 4, true>(b, ((i - 36) % 3) * 256, ((i - 36) / 3) * 128);
+    project<4, 128, false, K, 4, true>(b, ((i - square) % 3) * 256, ((i - square) / 3) * 128);
 }
 
-template<int K>
+template<int K, bool Tail = false>
 inline void mixed(const uint8_t* x, const uint8_t* w, half* out, int rows, float alpha) {
   constexpr int smem = 4 * 384 * 128 + 256;
   static LF_TLS bool ready = false;
   if (!ready) {
-    CK(cudaFuncSetAttribute(mixedK<K>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CK(cudaFuncSetAttribute((mixedK<K, Tail>), cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     ready = true;
   }
-  diffpdl::launch(diffpdl::Projection, mixedK<K>, 114, 512, smem,
+  diffpdl::launch(diffpdl::Projection, mixedK<K, Tail>, 114, 512, smem,
                   maps<3, 192, K>(x, w, out, rows, alpha), maps<4, 128, K>(x, w, out, rows, alpha));
 }
 
@@ -214,6 +217,7 @@ inline void wave(const uint8_t* x, const uint8_t* w, half* out, int rows, float 
   if (rows <= 3040) launch<2, 160, false, K, 6, true>(x, w, out, rows, alpha);
   else if (rows <= 4032) launch<3, 144, false, K, 5, true>(x, w, out, rows, alpha);
   else if (rows <= 5040) mixed<K>(x, w, out, rows, alpha);
+  else if (rows <= 5440) mixed<K, true>(x, w, out, rows, alpha);
   else launch<4, 160, false, K, 4, true>(x, w, out, rows, alpha);
 }
 #endif

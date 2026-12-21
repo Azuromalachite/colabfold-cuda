@@ -2236,11 +2236,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool wideNorm = compact && n <= 640 && ldr % 8 == 0 && ldn % 8 == 0 &&
       !getenv("AF3_DISABLE_NORM8");
   const bool fiveNorm = wideNorm && wideChain && wave160 && !getenv("AF3_DISABLE_NORM5");
-  // Six, four or three channel tiles per row fill 114, 112, 108 or
-  // 114 blocks respectively on the H100 PCIe.
+  // On the 114-SM H100 PCIe, each selected grid fits one wave.
+  // Mask bits select output (1) and down (2) independently.
   static const int waveMask = getenv("AF3_WAVE8_MASK") ? atoi(getenv("AF3_WAVE8_MASK")) : 3;
-  const int wave8 = (compact && mixQkv && fl90::approx &&
-      (rows144 == 21 || rows144 == 28 || rows144 == 35 || rows144 == 42))
+  // Projection layout is independent of the upstream QKV schedule.
+  // Above 28 square stripes, cover the first 256 rows with wider tiles.
+  const bool mixedTail = grows > 28 * 192 && grows <= 5440;
+  const int wave8 = (compact && fp8TriHopper() && tokenQkv && I == 1536 &&
+      (rows144 == 21 || rows144 == 28 || rows144 == 35 || mixedTail || rows144 == 42))
       ? (waveMask & dgemm90::stageMask()) : 0;
   auto launchCompact = [&](auto keep, const T* y, const T* gate, const T* scale, T* out, bool first, float e8) {
     if constexpr (std::is_same_v<T, half>) {

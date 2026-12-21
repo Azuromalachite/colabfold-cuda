@@ -8160,3 +8160,123 @@ ligand checks reproduced all 123 files.
 | 1200 | 23465.00 | 11586.85 | 13654.00 | 9173.55 | 12225.45 |
 | 1400 | 33648.50 | 16316.80 | 19284.60 | 12517.75 | 17130.10 |
 | Geomean | | 1.94490× | 1.66354× | 2.30265× | 1.79036× |
+
+### Selecting token projections independently of QKV
+
+Use the output and down projections from 6975958f and 75ca4087
+for five-sample AF3 on the 114-SM H100 PCIe. Also cover the region
+just beyond 5,376 padded rows for both AF3 and OpenBind-0. QKV
+keeps its existing arithmetic. Both projections use continuous
+accumulation across panels, so enable them only for 8-bit
+`--approx`. The two mask bits in `AF3_WAVE8_MASK` remain independent.
+
+WARP suggested testing the first height where 28 square stripes
+no longer suffice. A 192 × 192 tile needs four blocks per stripe.
+The 29th stripe requires 116 blocks. Instead, use 27 square stripes
+and two 128 × 256 stripes to cover 5,440 rows in 114 blocks.
+The first 108 blocks cover rows starting at 256. Six rectangular
+blocks cover rows 0 through 255. This is separate from the
+1,000-token split at 3,328 rows. Both shapes use 196,608 bytes
+of shared memory for four input stages per block.
+
+Run `PROJ_WAVE=1 bash dev/probes/dgemm90_fp8.sh` with and without
+`PROJ_STRESS=1` to check the continuous-accumulation reference.
+All four aligned heights 5,392, 5,408, 5,424 and 5,440 matched at
+both input widths. On the isolated 5,392-row panel the mixed grid
+took 11.57 and 18.56 µs versus 17.11 and 29.91 µs for uniform
+square tiles and 11.85 and 19.14 µs for cuBLASLt. The previous
+release uses cuBLASLt in this band.
+
+#### Paired warm folds against 75ca4087
+
+Medians over four pairs in milliseconds. Use internal time for AF3
+with ten recycles and wall time for OpenBind-0 with three recycles.
+The two additional lengths do not enter either geometric mean.
+
+| Model | Tokens | Diffusion saved | Full fold saved |
+|---|---:|---:|---:|
+| AF3 | 600 | 6.15 | 6.15 |
+| AF3 | 800 | 29.25 | 28.20 |
+| AF3 | 1,000 | 11.95 | 16.45 |
+| AF3 | 1,080 | 26.10 | 32.50 |
+| AF3 | 1,088 | 19.40 | 27.65 |
+| AF3 | 1,200 | 1.75 | 12.40 |
+| OpenBind-0 | 1,080 | 20.25 | 24.15 |
+| OpenBind-0 | 1,088 | 17.90 | 21.35 |
+
+The 1,200-token AF3 change is small. One pair lost 0.1 ms in
+diffusion and 3.5 ms overall. Trunk and confidence timing also
+varies between runs.
+
+#### Within-chain checks
+
+Each cell gives median Cα RMSD in Å over all residues and then
+over the subset with stock Cα pLDDT ≥70. Fit each chain and
+each subset separately across five seeds and five samples.
+The synthetic chains have 200 residues at the standard lengths,
+180 at 1,080 and 136 at 1,088.
+
+| Model | Tokens | Stock seed spread | Previous vs stock | New vs stock |
+|---|---:|---:|---:|---:|
+| AF3 | 600 | 1.406 / 0.246 | 0.469 / 0.146 | 0.614 / 0.142 |
+| AF3 | 800 | 1.612 / 0.296 | 1.266 / 0.278 | 1.154 / 0.254 |
+| AF3 | 1,000 | 1.616 / 0.321 | 1.100 / 0.185 | 1.131 / 0.201 |
+| AF3 | 1,200 | 1.944 / 0.375 | 1.630 / 0.315 | 1.556 / 0.326 |
+| OpenBind-0 | 1,080 | 1.299 / 0.259 | 1.172 / 0.234 | 1.253 / 0.234 |
+| OpenBind-0 | 1,088 | 3.114 / 0.885 | 2.607 / 0.717 | 2.747 / 0.758 |
+
+The 1,080-token OpenBind-0 mean Cα pLDDT was 1.441 points below
+stock, similar to the previous 1.442-point difference. The 1,088
+input has substantial variation between stock seeds. These checks
+do not assess relative placement of the chains.
+
+The AF3 approximate 8-bit sweep was flat at 2.30214× against
+2.30265× previously. The 600-token sweep rose by 18.05 ms.
+Six additional warm pairs with the initial order reversed saved
+a median 8.5 ms at 600 and 28.25 ms at 800. All twelve pairs
+favored the new kernel. The tables retain the original sweep.
+The gains at 1,080 and 1,088 are outside the seven-length metric.
+
+All 28 OpenBind-0 sweep cases and 24 AF3 cases reproduced the
+parent outputs. The four remaining approximate AF3 folds matched
+the paired candidate. Disabling both projections restored all 19
+parent outputs in each of the six within-chain cases. AF3, AF2
+and ESMFold2 checks passed. Both ligand checks matched all 123 files.
+
+#### Atom fusion experiment
+
+A separate experiment carried the FP32 atom residual from the
+80-row feed-forward block directly into the next QKV projection.
+Each of ten variants matched the residual, QG and KV bytes with
+and without a mask across six rotating conditioning sets at
+24,000, 32,000, 40,000, 48,000 and 56,000 atom rows. The best
+geometric mean was 0.925×. Splitting the epilogue reduced spills
+but did not recover the loss. Two simultaneous projection rounds
+and TMA stores of 64 × 16 × 5 values were also slower. Retain
+the separate QKV kernel on the 114-SM card.
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 421.18 | 476.90 | 391.25 | 467.60 |
+| 400 | 1643.77 | 929.77 | 1083.25 | 788.51 | 1059.89 |
+| 600 | 3106.51 | 1689.93 | 1941.10 | 1371.35 | 1820.61 |
+| 800 | 5164.52 | 2720.84 | 3152.09 | 2129.15 | 2887.03 |
+| 1000 | 7938.60 | 4035.25 | 4675.97 | 3068.26 | 4247.96 |
+| 1200 | 11492.65 | 5787.85 | 6732.08 | 4327.82 | 6090.22 |
+| 1400 | 16152.59 | 7906.43 | 9333.34 | 5815.57 | 8345.52 |
+| Geomean | | 1.86933× | 1.61422× | 2.33747× | 1.73410× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 549.80 | 623.80 | 540.00 | 612.50 |
+| 400 | 2683.30 | 1423.50 | 1663.50 | 1294.50 | 1637.30 |
+| 600 | 5493.60 | 2836.55 | 3322.00 | 2441.50 | 3089.85 |
+| 800 | 9790.20 | 4920.00 | 5799.90 | 4047.00 | 5331.50 |
+| 1000 | 15623.00 | 7726.85 | 9073.50 | 6174.45 | 8175.75 |
+| 1200 | 23465.00 | 11580.40 | 13641.40 | 9172.85 | 12229.15 |
+| 1400 | 33648.50 | 16314.70 | 19276.05 | 12519.40 | 17166.05 |
+| Geomean | | 1.94489× | 1.66306× | 2.30214× | 1.79136× |
