@@ -687,6 +687,11 @@ static int foldMain(int argc, char** argv) {
       // 10-pass fold all read pass 3's 1,280 rows). Every fold that recycles through the graph (>= 7 recycles or >= 200
       // tokens) lost its later passes' fresh MSA draws; against genuine OpenDDE on CASP17 30zr seed 106 (same draws,
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
+#ifdef LF_AF3_RING
+      tout90::productPass = lastPass > 0 ? pass : -1;
+      if (!pass) tout90::productSlots.clear();
+      if (pass == 1) tout90::finishProductCalibration();
+#endif
       t.pass = pass;
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
@@ -724,6 +729,9 @@ static int foldMain(int argc, char** argv) {
       CK(cudaGraphLaunch(trunkGraph, STREAM));
       afterPass(pass); if (converged(pass)) break;
     }
+#ifdef LF_AF3_RING
+    tout90::productPass = -1;
+#endif
     if (trunkGraph) CK(cudaGraphExecDestroy(trunkGraph));
     CK(cudaDeviceSynchronize());
     // the trunk's scratch, given back where its MSA outweighs the pair: chai-1 reads its whole alignment (up to 16,384

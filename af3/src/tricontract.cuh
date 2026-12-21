@@ -76,12 +76,12 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
 // C (m x n, bf16 or `ct`, column-major, ld ldc) = A^T B, A k x m (ld lda) and B k x n (ld ldb) e4m3 - the one layout
 // (TN) an FP8 GEMM takes, batched over `batch` at the given strides; f32 accumulation. A plan a shape, cached
 inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
-                      long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f, int tile = 0, bool fastAccum = false) {
+                      long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f, int tile = 0, bool fastAccum = false, float* frozenScale = nullptr) {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
-  static LF_TLS std::map<std::tuple<int, int, int, int, long long, int, long long, int, long long, int, int, int, bool>, Plan> plans;
+  static LF_TLS std::map<std::tuple<int, int, int, int, long long, int, long long, int, long long, int, int, int, bool, bool>, Plan> plans;
   if (!lt) CB(cublasLtCreate(&lt));
-  auto key = std::make_tuple(m, n, k, lda, sA, ldb, sB, ldc, sC, batch, (int)ct, tile, fastAccum);
+  auto key = std::make_tuple(m, n, k, lda, sA, ldb, sB, ldc, sC, batch, (int)ct, tile, fastAccum, frozenScale != nullptr);
   auto it = plans.find(key);
   if (it == plans.end()) {
     Plan pl{};
@@ -96,7 +96,9 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
       CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &enable, sizeof(enable)));
     }
     const bool fp8Out = (ct == CUDA_R_8F_E4M3 || ct == CUDA_R_8F_E5M2);
-    if (fp8Out) {
+    if (fp8Out && frozenScale) {
+      CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &frozenScale, sizeof(frozenScale)));
+    } else if (fp8Out) {
       static LF_TLS float* dScale1 = nullptr;
       if (!dScale1) {
         CK(cudaMalloc(&dScale1, sizeof(float)));
@@ -144,6 +146,10 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     it = plans.emplace(key, pl).first;
   }
   const Plan& pl = it->second;
+  // Captured launches retain the scale pointer passed to that call.
+  // Keep the unscaled descriptor separate for subsequent unit-scale calls.
+  if (frozenScale)
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &frozenScale, sizeof(frozenScale)));
   void* ws = pl.ws ? scratch<unsigned char>("tri.fp8ws", pl.ws) : nullptr;
   CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, Cm, pl.lc, Cm, pl.ld, &pl.algo, ws, pl.ws, STREAM));
 }

@@ -1360,6 +1360,28 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const auto* left = outgoing && !fuse ? a8 : b8;
           const auto* right = outgoing && !fuse ? b8 : a8;
           int productPitch = np8;
+#ifdef LF_AF3_RING
+          // Calibrate each outgoing site on the initial BF16 product.
+          // Recompute the contraction on every recycle using its cached scale.
+          static const bool frozenProduct = !getenv("AF3_DISABLE_TT8_PRODUCT");
+          float* productScale = nullptr;
+          if (fuse && frozenProduct && fl90::approx && tin90::af3 && n >= (fl90::obScale32 ? 800 : 600) && n <= 1400 &&
+              tri90::smCount() == 114 && !divideByLength && tout90::productPass >= 0)
+            productScale = tout90::scaleFor(pre);
+          if (productScale && tout90::productPass > 0) {
+            const bool fast = !getenv("AF3_DISABLE_TRI_FAST_ACCUM") &&
+                (n >= 896 || (np8 == 800 && pitch == 896 && !getenv("AF3_DISABLE_TRI_FAST_800")));
+            const int tile = (np8 == 1024 || np8 == 1408 || (np8 == 1200 && pitch == 1280)) ? 201 : 0;
+            fp8GemmTN(np8, np8, np8, alpha, right, pitch, abStride, left, pitch, abStride, pb, np8, cs8,
+                      C, CUDA_R_8F_E4M3, 0.f, tile, fast, productScale);
+            ef2sat::e8Sat("tt8.product", pb, cs8 * C, cs8, np8, n);
+            next->a8 = (uint8_t*)a8;
+            next->b8 = (uint8_t*)b8;
+            next->pitch = pitch;
+            tout90::runGatedTin8<true>(*next, pb, pair, n, np8, productScale);
+            return;
+          }
+#endif
           if (np8 == 416 && n > 384 && n <= 400 && tri90::smCount() == 114 && fitsSmem(tc528::Shape<400>::SMEM)) {
             tc528::contract<400>(n, np8, alpha, left, right, pb);
           } else if (np8 == 544 && n > 512 && n <= 528 && tri90::smCount() == 114 && fitsSmem(tc528::Shape<528>::SMEM)) {
@@ -1394,7 +1416,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             next->a8 = (uint8_t*)a8;
             next->b8 = (uint8_t*)b8;
             next->pitch = pitch;
-            tout90::runGatedTin8(*next, pb, pair, n, productPitch);
+            if (productScale)
+              tout90::runGatedTin8<false, true>(*next, pb, pair, n, productPitch, productScale);
+            else tout90::runGatedTin8(*next, pb, pair, n, productPitch);
             return;
           }
 #endif

@@ -9327,3 +9327,68 @@ mean change in Cα pLDDT relative to stock.
 | 1200 | 23465.00 | 11539.65 | 13644.60 | 8399.05 | 12162.60 |
 | 1400 | 33648.50 | 16212.20 | 19279.45 | 11433.35 | 17094.90 |
 | Geomean | | 1.95257× | 1.66271× | 2.51192× | 1.79449× |
+
+### Calibrate FP8 outgoing triangle products on the first pass
+
+On the 114-SM H100 the 8-bit `--approx` path uses the initial BF16
+outgoing product to calibrate a power-of-two scale per projection.
+Subsequent passes recompute the product and store it as E4M3, with
+the normalization epsilon multiplied by the square of the scale.
+Incoming products remain BF16. The scale belongs to one fold.
+An invalid calibration falls back to BF16. This applies to AF3 at
+600–1400 tokens and OpenBind-0 at 800–1400 tokens. Set
+`AF3_DISABLE_TT8_PRODUCT=1` to disable it.
+
+The cuBLASLt plan cache separates scaled and ordinary operations.
+For each scaled launch, the descriptor takes the current projection's
+device scale pointer before submission. A CUDA Graph retains the
+pointer for each captured launch.
+
+#### Paired timing and accuracy checks
+
+Times are means of two warm runs per arm in ABBA order. AF3 uses
+internal milliseconds for ten recycles. OpenBind-0 uses wall
+milliseconds for three recycles. Both use five samples and 200 steps.
+A separate diagnostic pass checks the E4M3 ceiling. Its outputs match
+the timed runs. The accuracy check fits each 200-residue chain
+independently for five samples at each of five seeds. The table gives
+median Cα RMSD in Å against stock, with consecutive stock seeds as the
+control, and the mean change in Cα pLDDT relative to stock.
+
+| Model | Tokens | Previous ms | New ms | Wins | Stock seeds | Candidate | ΔpLDDT |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| AF3 | 600 | 2259.95 | 2241.30 | 2/2 | 1.406 | 0.932 | -0.426 |
+| AF3 | 800 | 3744.20 | 3705.65 | 2/2 | 1.612 | 1.257 | -0.617 |
+| AF3 | 1000 | 5679.60 | 5640.15 | 2/2 | 1.616 | 1.442 | -0.243 |
+| AF3 | 1200 | 8395.60 | 8346.30 | 2/2 | 1.944 | 1.427 | +0.454 |
+| AF3 | 1400 | 11454.45 | 11390.75 | 2/2 | 1.478 | 0.887 | +0.116 |
+| OB0 | 800 | 2067.09 | 2055.12 | 2/2 | 1.630 | 1.210 | -0.176 |
+| OB0 | 1000 | 2987.95 | 2977.04 | 2/2 | 1.420 | 0.702 | +0.063 |
+| OB0 | 1200 | 4185.00 | 4173.33 | 2/2 | 1.406 | 0.968 | -0.114 |
+| OB0 | 1400 | 5606.18 | 5594.26 | 2/2 | 1.497 | 0.909 | +0.310 |
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 417.11 | 475.43 | 376.85 | 472.63 |
+| 400 | 1643.77 | 929.92 | 1076.57 | 753.42 | 1058.93 |
+| 600 | 3106.51 | 1681.11 | 1942.62 | 1350.64 | 1824.75 |
+| 800 | 5164.52 | 2707.87 | 3138.31 | 2060.87 | 2854.33 |
+| 1000 | 7938.60 | 4009.70 | 4668.51 | 2973.47 | 4223.48 |
+| 1200 | 11492.65 | 5754.57 | 6738.93 | 4198.47 | 6072.37 |
+| 1400 | 16152.59 | 7860.06 | 9307.86 | 5588.79 | 8338.59 |
+| Geomean | | 1.87939× | 1.61795× | 2.41635× | 1.73630× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 547.60 | 622.30 | 495.90 | 611.80 |
+| 400 | 2683.30 | 1418.00 | 1660.80 | 1154.60 | 1642.60 |
+| 600 | 5493.60 | 2816.45 | 3322.15 | 2243.30 | 3093.60 |
+| 800 | 9790.20 | 4886.95 | 5791.60 | 3706.40 | 5329.85 |
+| 1000 | 15623.00 | 7681.95 | 9068.35 | 5638.50 | 8181.15 |
+| 1200 | 23465.00 | 11509.00 | 13631.95 | 8357.25 | 12170.25 |
+| 1400 | 33648.50 | 16170.85 | 19270.60 | 11377.55 | 17104.15 |
+| Geomean | | 1.95676× | 1.66471× | 2.52676× | 1.79258× |
