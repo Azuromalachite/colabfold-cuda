@@ -323,7 +323,9 @@ static int foldMain(int argc, char** argv) {
   fl90::templatePair = tin90::af3 && !getenv("AF3_DISABLE_TEMPLATE_PAIR");
   fl90::approx = approx && tin90::af3;
   fl90::obScale32 = fl90::approx && openBindHopper;
-  gin90::foldGrid = fl90::obScale32 && !getenv("AF3_DISABLE_FOLD_GRID");
+  // The folded grid projections work at both V scales. Keep the
+  // scale selection above specific to each model.
+  gin90::foldGrid = fl90::approx && !getenv("AF3_DISABLE_FOLD_GRID");
   atomWindows = tin90::af3 && ATOM_HALF && !getenv("AF3_DISABLE_WINDOWS") && consecutiveAtomKeys();
   atomBiasBF = atomWindows && fl90::obScale32 && !getenv("AF3_DISABLE_ATOM_BF");
   tin90::pack8 = fl90::approx && !getenv("AF3_DISABLE_TIN_E8");

@@ -9255,3 +9255,75 @@ All 19 output files matched in each case.
 | 1200 | 23465.00 | 11537.05 | 13637.45 | 8549.80 | 12160.35 |
 | 1400 | 33648.50 | 16207.10 | 19304.35 | 11691.10 | 17101.60 |
 | Geomean | | 1.95117× | 1.66082× | 2.49275× | 1.79367× |
+
+### Fold AF3 grid projections at the original attention scale
+
+On a 114-SM H100 the AF3 8-bit `--approx` path uses the same
+LayerNorm weight transformation as OpenBind-0 for the row and
+row-to-column grid projections. The value scale stays at 1/16
+for AF3 and 1/32 for OpenBind-0. The incoming triangle product
+stays in BF16. Set `AF3_DISABLE_FOLD_GRID=1` to disable this
+extension on both models. Rounding the transformed weights to
+half changes the arithmetic.
+
+#### Paired AF3 checks
+
+Each worker warmed up once. Each row gives the mean internal
+time from two runs per arm in ABBA order with ten recycles,
+five samples and 200 diffusion steps. The control used the
+previous AF3 dispatch. The candidate used folded projections.
+The 19 output files from each arm matched its corresponding
+seven-size sweep.
+
+| Tokens | Control ms | Candidate ms | Faster pairs |
+|---|---:|---:|---:|
+| 400 | 1165.95 | 1156.40 | 2/2 |
+| 600 | 2275.90 | 2265.10 | 2/2 |
+| 800 | 3760.70 | 3735.40 | 2/2 |
+| 1000 | 5795.20 | 5686.55 | 2/2 |
+| 1200 | 8538.80 | 8402.20 | 2/2 |
+| 1400 | 11679.90 | 11461.75 | 2/2 |
+
+#### Within-chain Cα RMSD in Å
+
+Compare five seeds and five samples per seed on the synthetic
+benchmark. Align each 200-residue chain separately. For stock seed
+variation, pair each sample with the same sample index at the next
+seed and wrap after the fifth. The final two RMSD columns use only
+residues with stock pLDDT of at least 70. Report median RMSD and
+mean change in Cα pLDDT relative to stock.
+
+| Tokens | Fits | Stock seeds | Stock vs candidate | Seeds ≥70 | Candidate ≥70 | ΔpLDDT |
+|---|---:|---:|---:|---:|---:|---:|
+| 400 | 50 | 1.393 | 0.581 | 0.221 | 0.222 | -0.098 |
+| 600 | 75 | 1.406 | 0.745 | 0.246 | 0.252 | -0.592 |
+| 800 | 100 | 1.612 | 1.125 | 0.296 | 0.348 | -0.479 |
+| 1000 | 125 | 1.616 | 1.184 | 0.321 | 0.253 | -0.377 |
+| 1200 | 150 | 1.944 | 1.738 | 0.375 | 0.391 | +0.263 |
+| 1400 | 175 | 1.478 | 1.043 | 0.290 | 0.305 | -0.066 |
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 420.56 | 472.71 | 376.53 | 464.20 |
+| 400 | 1643.77 | 928.39 | 1083.78 | 754.13 | 1065.33 |
+| 600 | 3106.51 | 1681.71 | 1941.35 | 1346.30 | 1800.14 |
+| 800 | 5164.52 | 2708.18 | 3142.05 | 2063.22 | 2882.77 |
+| 1000 | 7938.60 | 4021.03 | 4669.92 | 2992.28 | 4232.06 |
+| 1200 | 11492.65 | 5759.91 | 6734.74 | 4209.58 | 6055.01 |
+| 1400 | 16152.59 | 7856.83 | 9319.94 | 5620.39 | 8360.04 |
+| Geomean | | 1.87661× | 1.61739× | 2.41201× | 1.73975× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 549.70 | 625.90 | 497.40 | 609.50 |
+| 400 | 2683.30 | 1419.50 | 1663.20 | 1158.10 | 1641.90 |
+| 600 | 5493.60 | 2825.95 | 3311.75 | 2263.10 | 3095.60 |
+| 800 | 9790.20 | 4891.45 | 5796.45 | 3733.20 | 5329.80 |
+| 1000 | 15623.00 | 7686.85 | 9087.75 | 5691.20 | 8158.85 |
+| 1200 | 23465.00 | 11539.65 | 13644.60 | 8399.05 | 12162.60 |
+| 1400 | 33648.50 | 16212.20 | 19279.45 | 11433.35 | 17094.90 |
+| Geomean | | 1.95257× | 1.66271× | 2.51192× | 1.79449× |
