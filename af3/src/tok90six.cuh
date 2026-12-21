@@ -992,7 +992,7 @@ struct Lay5s3qVT {
   static_assert(BYTES <= 232448, "Lay5s3qVT smem");
   static constexpr int THREADS = 6 * 128;
 };
-template <int LAST_W, int Q, bool DEEP>
+template <int LAST_W, int Q, bool DEEP, bool QK8 = false>
 __global__ void __launch_bounds__(768, 1) tok90_5s3q_pv8tK(const __grid_constant__ VtParams p) {
 #if LF_FL90
   using L = Lay5s3qVT<Q, DEEP>;
@@ -1052,8 +1052,15 @@ __global__ void __launch_bounds__(768, 1) tok90_5s3q_pv8tK(const __grid_constant
     asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if ((tid & 127) == 0) {
       const uint32_t qg = su(smem) + L::Q_OFF;
-      barExpect(qFull, (uint32_t)(nq * L::KV_TX));
+      // Each 48-channel E4M3 head is padded to 64 bytes. One TMA
+      // transaction covers all five samples for a 64-row query tile.
+      constexpr int panel = 5 * 64 * 64;
+      barExpect(qFull, (uint32_t)(nq * (QK8 ? panel : L::KV_TX)));
       auto ldQ = [&](int tq, int qt) __attribute__((always_inline)) {
+        if constexpr (QK8) {
+          tma3(qg + tq * panel, &p.mq, qFull, h * 64, qt * BQ, 0);
+          return;
+        }
         const uint32_t dst = qg + (uint32_t)(3 * tq) * L::QCHUNK;
         tma3(dst + 0 * L::QCHUNK, &p.mq, qFull, h * D + 0,  qt * BQ, 0);
         tma3(dst + 1 * L::QCHUNK, &p.mq, qFull, h * D + 16, qt * BQ, 0);
@@ -1066,9 +1073,11 @@ __global__ void __launch_bounds__(768, 1) tok90_5s3q_pv8tK(const __grid_constant
 #pragma unroll 1
       for (int t = 0; t < tiles; ++t) {
         if (t >= NK) barWait(kEmpty + ks, kph ^ 1u);
-        barExpect(kFull + ks, L::KV_TX);
+        barExpect(kFull + ks, QK8 ? panel : L::KV_TX);
         const uint32_t dst = su(smem) + L::K_OFF + (uint32_t)ks * L::K_SLOT;
-        if constexpr (L::striped) {
+        if constexpr (QK8) {
+          tma3(dst, &p.mq, kFull + ks, 1024 + h * 64, t * BK, 0);
+        } else if constexpr (L::striped) {
 #pragma unroll
           for (int ch = 0; ch < 3; ++ch)
             tma3(dst + ch * L::QCHUNK, &p.mq, kFull + ks, Wd + h * D + 16 * ch, t * BK, 0);
@@ -1133,14 +1142,15 @@ __global__ void __launch_bounds__(768, 1) tok90_5s3q_pv8tK(const __grid_constant
   constexpr uint32_t K_D = (uint32_t)L::K_SLOT >> 4, V_D = (uint32_t)L::V_SLOT >> 4;
   constexpr uint32_t QC_D = (uint32_t)L::QCHUNK >> 4;
   const uint32_t smBase = __shfl_sync(~0u, su(smem), 0);
-  const uint32_t kd0 = (uint32_t)(((smBase + (uint32_t)(L::K_OFF + wg * (L::striped ? L::QCHUNK / 5 : L::PLANE128))) >> 4) & 0x3fffu);
+  const uint32_t kd0 = (uint32_t)(((smBase + (uint32_t)(L::K_OFF + wg * (QK8 ? 4096 : L::striped ? L::QCHUNK / 5 : L::PLANE128))) >> 4) & 0x3fffu);
   const uint32_t vd0 = (uint32_t)(((smBase + (uint32_t)(L::V_OFF + wg * VT_SLAB)) >> 4) & 0x3fffu);
-  const uint32_t q0BaseD = (uint32_t)(((smBase + (uint32_t)(L::Q_OFF + wg * 2048)) >> 4) & 0x3fffu);
+  const uint32_t q0BaseD = (uint32_t)(((smBase + (uint32_t)(L::Q_OFF + wg * (QK8 ? 4096 : 2048))) >> 4) & 0x3fffu);
   const int ql = warp * 16 + g;
   const float* qb = p.qBias ? (p.qBias + h * D) : nullptr;
   // Only this warpgroup has finished reading its own striped Q planes.
   // Keep the 768-byte warp stores inside its 2048-byte stripe per plane.
-  uint8_t* Ys = smem + L::Q_OFF + wg * 2048 + warp * L::QCHUNK;
+  // The packed Q layout instead leaves a contiguous 4 KiB per group.
+  uint8_t* Ys = smem + L::Q_OFF + (QK8 ? wg * 4096 + warp * 768 : wg * 2048 + warp * L::QCHUNK);
 
   barWait(qFull, 0);
   auto scaleQ32 = [&](int tq) __attribute__((always_inline)) {
@@ -1162,11 +1172,13 @@ __global__ void __launch_bounds__(768, 1) tok90_5s3q_pv8tK(const __grid_constant
       *ptr = v;
     }
   };
-  scaleQ32(0);
-  if constexpr (Q > 1) scaleQ32(1);
-  if (hasQ2) scaleQ32(2);
-  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-  asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+  if constexpr (!QK8) {
+    scaleQ32(0);
+    if constexpr (Q > 1) scaleQ32(1);
+    if (hasQ2) scaleQ32(2);
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+  }
 
   uint32_t acc0[14] = {0}, acc1[14] = {0}, acc2[14] = {0};
   __half2 peaks0 = __float2half2_rn(-INFINITY), thresh0{}; uint32_t bFold0 = 0u;
@@ -1199,16 +1211,28 @@ __global__ void __launch_bounds__(768, 1) tok90_5s3q_pv8tK(const __grid_constant
   auto runQK32 = [&](int tq, uint32_t kSD, auto& S, auto keysTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value;
     fenceR(S); wgFence();
-    const uint32_t qd = q0BaseD + (uint32_t)(3 * tq) * QC_D;
-    constexpr uint64_t step = L::striped ? QC_D : 2u;
-    const uint64_t dk0 = (L::striped ? D32_HI : D128_HI) | (uint64_t)(kd0 + kSD);
-    const uint64_t dq0 = D32_HI | (uint64_t)qd;
-    const uint64_t dq1 = D32_HI | (uint64_t)(qd + QC_D);
-    const uint64_t dq2 = D32_HI | (uint64_t)(qd + 2u * QC_D);
-    if constexpr (keys == 16)      { mmaSTail_SS(S, dq0, dk0); mmaSTail_SS(S, dq1, dk0 + step); mmaSTail_SS(S, dq2, dk0 + 2 * step); }
-    else if constexpr (keys == 32) { mmaSHalf_SS(S, dq0, dk0); mmaSHalf_SS(S, dq1, dk0 + step); mmaSHalf_SS(S, dq2, dk0 + 2 * step); }
-    else if constexpr (keys == 48) { mmaS48_SS(S, dq0, dk0);   mmaS48_SS(S, dq1, dk0 + step);   mmaS48_SS(S, dq2, dk0 + 2 * step); }
-    else                           { mmaS_SS(S, dq0, dk0);     mmaS_SS(S, dq1, dk0 + step);     mmaS_SS(S, dq2, dk0 + 2 * step); }
+    if constexpr (QK8) {
+      constexpr uint64_t hi = (2ull << 62) | (32ull << 32);
+      const uint64_t kd = hi | (kd0 + kSD), qa = hi | (q0BaseD + tq * 1280u);
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        if constexpr (keys == 16) mmaS8Tail_SS(S, qa + 2*j, kd + 2*j);
+        else if constexpr (keys == 32) mmaS8Half_SS(S, qa + 2*j, kd + 2*j);
+        else if constexpr (keys == 48) mmaS8_48_SS(S, qa + 2*j, kd + 2*j);
+        else mmaS8_SS(S, qa + 2*j, kd + 2*j);
+      }
+    } else {
+      const uint32_t qd = q0BaseD + (uint32_t)(3 * tq) * QC_D;
+      constexpr uint64_t step = L::striped ? QC_D : 2u;
+      const uint64_t dk0 = (L::striped ? D32_HI : D128_HI) | (uint64_t)(kd0 + kSD);
+      const uint64_t dq0 = D32_HI | (uint64_t)qd;
+      const uint64_t dq1 = D32_HI | (uint64_t)(qd + QC_D);
+      const uint64_t dq2 = D32_HI | (uint64_t)(qd + 2u * QC_D);
+      if constexpr (keys == 16)      { mmaSTail_SS(S, dq0, dk0); mmaSTail_SS(S, dq1, dk0 + step); mmaSTail_SS(S, dq2, dk0 + 2 * step); }
+      else if constexpr (keys == 32) { mmaSHalf_SS(S, dq0, dk0); mmaSHalf_SS(S, dq1, dk0 + step); mmaSHalf_SS(S, dq2, dk0 + 2 * step); }
+      else if constexpr (keys == 48) { mmaS48_SS(S, dq0, dk0);   mmaS48_SS(S, dq1, dk0 + step);   mmaS48_SS(S, dq2, dk0 + 2 * step); }
+      else                           { mmaS_SS(S, dq0, dk0);     mmaS_SS(S, dq1, dk0 + step);     mmaS_SS(S, dq2, dk0 + 2 * step); }
+    }
     wgCommit();
   };
   auto doStep = [&](int t, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
@@ -1308,15 +1332,21 @@ inline void runVT(const half* qkvg, const half* bias, int stride, half* out, int
   p.earlyBias = early && vtBiasReady;
   uint64_t nt = (n + 63) / 64, pitch = heads * D * 4;
   p.mvt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, vtInput, {128, nt * 24, rows * heads}, {128, nt * 3072}, {128,24,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
-  p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, {pitch,(uint64_t)n,rows}, {pitch * 2,n * pitch * 2}, {16,64,5}, CU_TENSOR_MAP_SWIZZLE_32B);
+  if (vtQK)
+    p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, vtQK, {2048, (uint64_t)n, rows},
+                      {2048, 2048ull * n}, {64, 64, 5}, CU_TENSOR_MAP_SWIZZLE_64B);
+  else
+    p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, {pitch,(uint64_t)n,rows}, {pitch * 2,n * pitch * 2}, {16,64,5}, CU_TENSOR_MAP_SWIZZLE_32B);
   auto go = [&](auto width, auto queries) {
     constexpr int Q = decltype(queries)::value;
     p.items = heads * ((n + Q * BQ - 1) / (Q * BQ));
     auto issue = [&](auto deep) {
       constexpr bool DEEP = decltype(deep)::value;
       using L = Lay5s3qVT<Q, DEEP>;
-      auto kernel = tok90_5s3q_pv8tK<decltype(width)::value, Q, DEEP>;
-      static LF_TLS bool ready = false;
+      auto kernel = vtQK ? tok90_5s3q_pv8tK<decltype(width)::value, Q, DEEP, true>
+                         : tok90_5s3q_pv8tK<decltype(width)::value, Q, DEEP>;
+      static LF_TLS bool initialized[2] = {};
+      bool& ready = initialized[vtQK != nullptr];
       if (!ready) {
         CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, L::BYTES));
         ready = true;

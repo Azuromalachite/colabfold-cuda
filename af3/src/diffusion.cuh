@@ -2343,7 +2343,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const bool bfork = DT_FORK && noResidual && !tok && krows && grows;
     if (bfork) CK(cudaEventRecord(sideStream().ev[2], STREAM));
     bool kqNorm = hasW(B + ".queryLayerNormScale");
-    uint8_t* vt = nullptr;
+    uint8_t *vt = nullptr, *vtQK = nullptr;
     bool useO8 = false, qkvOnly = false;
     if constexpr (std::is_same_v<T, half>) {
       static const bool o8on = fp8TriHopper() && !(getenv("AF3_OUT8") && !atoi(getenv("AF3_OUT8")));
@@ -2413,7 +2413,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 else dgemm90::packColW8K<<<768, 128, 0, STREAM>>>(km, w8.first, w8.second, 3072, 768);
                 if (!intQkv) ef2sat::e8Sat("QKVG weights", w8.first, 3072 * 768);
               }
-              if (intQkv && vt) dgemm90::launchScaledQkv144<true, true>(mixInput, w8.first, mixScale, w8.second, qkvg, (int)grows, vt, n);
+              if (intQkv && vt) {
+                // In the signed OpenBind-0 --approx path, blocks 6–8
+                // are sensitive to rounding the stored Q and K.
+                static const bool packed = !getenv("AF3_DISABLE_VT_QK8") && !getenv("AF3_DISABLE_VT_WIDE");
+                if (packed && !kqNorm && !qkvOnly && n <= 21 * 64 && (b < 6 || b > 8))
+                  vtQK = scratch<uint8_t>("dt.vtQK", grows * 2048);
+                dgemm90::launchScaledQkv144<true, true>(mixInput, w8.first, mixScale, w8.second, qkvg,
+                    (int)grows, vt, n, vtQK, vtQK ? W(B + ".qBias") : nullptr);
+              }
               else if (intQkv) dgemm90::launchScaledQkv144<false, true>(mixInput, w8.first, mixScale, w8.second, qkvg, (int)grows);
               else if (vt) dgemm90::launchScaledQkv144<true>(mixInput, w8.first, mixScale, w8.second, qkvg, (int)grows, vt, n);
               else dgemm90::launchScaledQkv144(mixInput, w8.first, mixScale, w8.second, qkvg, (int)grows);
@@ -2491,11 +2499,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         zeroOnce(o8, prows * Wd);
         tk90::TOK90_E8 = 2.f; tk90::TOK90_RAN = false;
         tk90::vtInput = vt;
+        tk90::vtQK = vtQK;
         tk90::vtBiasReady = vt && !tc.pn16;
         if (qkvOnly) tk90::run<true>(qkvg, tc.biasHalf[b], tc.stride, reinterpret_cast<half*>(o8), n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
         else flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, nullptr, reinterpret_cast<half*>(o8), n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
         tk90::vtInput = nullptr;
+        tk90::vtQK = nullptr;
         tk90::vtBiasReady = false;
         tk90::TOK90_E8 = 0.f;
         if (!tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to write e4m3\n"); lfExit(1); }

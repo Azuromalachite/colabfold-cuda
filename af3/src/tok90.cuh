@@ -59,6 +59,7 @@ struct Params {
 inline LF_TLS float TOK90_E8 = 0.f;
 inline LF_TLS uint8_t* vtInput = nullptr;
 inline LF_TLS bool vtBiasReady = false;
+inline LF_TLS uint8_t* vtQK = nullptr;
 inline LF_TLS bool linearPV = false;
 inline LF_TLS bool TOK90_RAN = false;
 

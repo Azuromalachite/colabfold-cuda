@@ -235,13 +235,15 @@ inline void launchMixedQkv144(const half* x, const half* w, const uint8_t* v, co
 // OpenBind approximate QKVG. Scale each activation row and output channel
 // independently, keeping the product in FP32 until the final store.
 struct ScaledQkv144P {
-  CUtensorMap x, w, tmOut64;
+  CUtensorMap x, w, tmOut64, tmQK;
   const float *xs, *ws;
   uint8_t* vt;
   int tiles, tokens;
   int rows;
+  const float* qBias;
+  float qscale;
 };
-template <bool VT, bool Wide = false, bool I8 = false, bool Rotate = false>
+template <bool VT, bool Wide = false, bool I8 = false, bool Rotate = false, bool QK8 = false>
 __global__ void __launch_bounds__(512, 1) scaledQkv144K(const __grid_constant__ ScaledQkv144P p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int ST = 4, A = 144 * 128, B = 192 * 128, M = 144;
@@ -302,10 +304,16 @@ __global__ void __launch_bounds__(512, 1) scaledQkv144K(const __grid_constant__ 
     const int m0 = mn.x * 144, n0 = mn.y * 192;
     const int col = n0 + wg * 64 + warp * 16 + (lane >> 2);
     float2 rs[18];
-    float w0, w1;
+    float w0, w1, bias0 = 0.f, bias1 = 0.f;
     auto readScale = [&]() {
       w0 = p.ws[col];
       w1 = p.ws[col + 8];
+      if (QK8 && col < 768) {
+        bias0 = p.qBias[col] * p.qscale;
+        bias1 = p.qBias[col + 8] * p.qscale;
+        w0 *= p.qscale;
+        w1 *= p.qscale;
+      }
 #pragma unroll
       for (int j = 0; j < 18; ++j) {
         int r = m0 + (lane & 3) * 2 + 8 * j;
@@ -333,11 +341,12 @@ __global__ void __launch_bounds__(512, 1) scaledQkv144K(const __grid_constant__ 
     float acc[72];
 #pragma unroll
     for (int j = 0; j < 18; ++j) {
-      acc[4*j] = float(raw[4*j]) * (w0 * rs[j].x);
-      acc[4*j+1] = float(raw[4*j+1]) * (w0 * rs[j].y);
-      acc[4*j+2] = float(raw[4*j+2]) * (w1 * rs[j].x);
-      acc[4*j+3] = float(raw[4*j+3]) * (w1 * rs[j].y);
+      acc[4*j] = float(raw[4*j]) * (w0 * rs[j].x) + bias0;
+      acc[4*j+1] = float(raw[4*j+1]) * (w0 * rs[j].y) + bias0;
+      acc[4*j+2] = float(raw[4*j+2]) * (w1 * rs[j].x) + bias1;
+      acc[4*j+3] = float(raw[4*j+3]) * (w1 * rs[j].y) + bias1;
     }
+
       if constexpr (VT) {
         if (mn.y >= 8 && mn.y < 12) {
           const int c = (mn.y - 8) * 192 + wg * 64 + warp * 16;
@@ -404,6 +413,42 @@ __global__ void __launch_bounds__(512, 1) scaledQkv144K(const __grid_constant__ 
       if (warp == 0 && lane == 0)
         asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
       asm volatile("bar.sync %0, 128;" ::"r"(1 + wg) : "memory");
+      if constexpr (QK8) {
+        // Three warpgroups jointly write four 48-channel heads. Wait for
+        // both previous TMA stores before reusing either shared slab.
+        asm volatile("bar.sync 4, 384;" ::: "memory");
+        if (n0 < 1536) {
+          const int group = lane >> 2;
+          const int head = (4 * wg + warp) / 3, part = (4 * wg + warp) % 3;
+          const int row = 2 * (lane & 3) + (group & 1);
+          const int sub = ((head & 1) * 4 + part) ^ row;
+          uint8_t* slab = y + (head >> 1) * M * 128;
+          const int word = (group & 4) + 4 * (group & 2);
+          // Transpose the four packed bytes per lane into row order.
+#pragma unroll
+          for (int j = 0; j < 18; ++j) {
+            const float* t = acc + 4 * j;
+            uint32_t v = uint32_t(__nv_fp8x2_e4m3(make_float2(t[0], t[1])).__x) |
+                        (uint32_t(__nv_fp8x2_e4m3(make_float2(t[2], t[3])).__x) << 16);
+            uint32_t r = __shfl_xor_sync(~0u, v, 4);
+            uint32_t u = (group & 1) ? __byte_perm(r, v, 0x7351) : __byte_perm(v, r, 0x6240);
+            r = __shfl_xor_sync(~0u, u, 8);
+            uint32_t val = (group & 2) ? __byte_perm(r, u, 0x7632) : __byte_perm(u, r, 0x5410);
+            *reinterpret_cast<uint32_t*>(slab + (8 * j + row) * 128 + 16 * sub + word) = val;
+          }
+          // The second K32 instruction reads all sixteen padding bytes.
+          if (part == 2) {
+            for (int r = lane; r < M; r += 32)
+              *reinterpret_cast<uint4*>(slab + r * 128 + 16 * (((head & 1) * 4 + 3) ^ (r & 7))) = make_uint4(0,0,0,0);
+          }
+          asm volatile("fence.proxy.async.shared::cta; bar.sync 4, 384;" ::: "memory");
+          if (wg < 2 && !warp && !lane) {
+            tma_store_2d(&p.tmQK, y + wg * M * 128, mn.y * 256 + wg * 128, m0);
+            asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+          }
+          continue;
+        }
+      }
       auto base = y + wg * M * 128;
       const int mtx = lane >> 3;
       const uint32_t gran = 2 * warp + (mtx & 1);
@@ -427,7 +472,8 @@ __global__ void __launch_bounds__(512, 1) scaledQkv144K(const __grid_constant__ 
 
 template<bool VT = false, bool I8 = false>
 inline void launchScaledQkv144(const uint8_t* v, const uint8_t* g, const float* xs, const float* ws,
-                       half* out, int rows, uint8_t* vt = nullptr, int tokens = 0) {
+                       half* out, int rows, uint8_t* vt = nullptr, int tokens = 0,
+                       uint8_t* qk = nullptr, const float* qb = nullptr) {
   constexpr int smem = 4 * 336 * 128 + 144 * 384 + 128;
   static const bool wide = VT && !getenv("AF3_DISABLE_VT_WIDE");
   auto k = wide ? scaledQkv144K<VT, VT, I8> : scaledQkv144K<VT, false, I8>;
@@ -438,12 +484,22 @@ inline void launchScaledQkv144(const uint8_t* v, const uint8_t* g, const float* 
     rotate = enabled && wide && rowTiles >= 21 && rowTiles % 7 == 0;
     if (rotate) k = scaledQkv144K<true, true, true, true>;
   }
-  static LF_TLS bool init[2] = {};
-  if (!init[rotate]) {
+  if constexpr (VT && I8) {
+    if (qk) k = rotate ? scaledQkv144K<true, true, true, true, true>
+                       : scaledQkv144K<true, true, true, false, true>;
+  }
+  static LF_TLS bool init[4] = {};
+  bool& ready = init[rotate + 2 * (qk != nullptr)];
+  if (!ready) {
     CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    init[rotate] = true;
+    ready = true;
   }
   ScaledQkv144P p{};
+  if (qk) {
+    p.qBias = qb;
+    p.qscale = 1.44269504f / sqrtf(48.f);
+    makeMap2D(&p.tmQK, CU_TENSOR_MAP_DATA_TYPE_UINT8, qk, 2048, rows, 2048, 128, 144);
+  }
   p.vt = vt; p.tokens = tokens; p.rows = rows;
   p.tiles = ((rows + 143) / 144) * 16;
   p.xs = xs; p.ws = ws;

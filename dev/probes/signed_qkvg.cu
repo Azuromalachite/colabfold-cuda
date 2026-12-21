@@ -55,10 +55,20 @@ T* alloc(size_t len) {
   CK(cudaMalloc(&a, len * sizeof(T)));
   return a;
 }
-__global__ void oracle(int* dot, float* xs, float* ws, half* y, uint8_t* v, int rows, int n) {
+__global__ void oracle(int* dot, float* xs, float* ws, half* y, uint8_t* v, int rows, int n,
+                       uint8_t* qk = nullptr, const float* bias = nullptr, float qscale = 1.f) {
   int i = blockDim.x * blockIdx.x + threadIdx.x;
   if (i >= rows * 3072) return;
   int row = i / 3072, col = i % 3072;
+  if (qk && col < 1536) {
+    const float scale = col < 768 ? qscale : 1.f;
+    float add = col < 768 ? bias[col] * scale : 0.f;
+    float value = fmaf(float(dot[i]), xs[row] * (ws[col] * scale), add);
+    int dst = row * 2048 + col / 48 * 64 + col % 48;
+    qk[dst] = __nv_fp8_e4m3(value).__x;
+    if (col % 48 < 16) qk[dst + 48] = 0;
+    return;
+  }
   float x = float(dot[i]) * (xs[row] * ws[col]);
   if (!v || col < 1536 || col >= 2304)
     y[i] = __float2half(x);
@@ -170,6 +180,23 @@ int main() {
     CK(cudaStreamSynchronize(STREAM));
     compare(a, b, ylen);
     compare(av, bv, vlen);
+    if (n <= 1344) {
+      // Distinguish missing padding stores from zero, and retain an
+      // untouched guard after the last row of each output.
+      size_t bytes = m * 2048 + 8192;
+      auto qa = alloc<uint8_t>(bytes), qb = alloc<uint8_t>(bytes);
+      for (auto q : {qa, qb}) CK(cudaMemsetAsync(q, 0xfd, bytes, STREAM));
+      for (auto q : {av, bv}) CK(cudaMemsetAsync(q, 0xfd, vlen, STREAM));
+      for (auto q : {a, b}) CK(cudaMemsetAsync(q, 0xff, ylen * 2, STREAM));
+      oracle<<<m * N / 256, 256, 0, STREAM>>>(dots, xs, ws, a, av, m, n, qa, xs, 1.44269504f / sqrtf(48.f));
+      launchScaledQkv144<true, true>(x, w, xs, ws, b, m, bv, n, qb, xs);
+      CK(cudaStreamSynchronize(STREAM));
+      compare(qa, qb, bytes);
+      compare(a, b, ylen);
+      compare(av, bv, vlen);
+      CK(cudaFree(qa));
+      CK(cudaFree(qb));
+    }
     CK(cudaMemsetAsync(b, 0xfd, m * N * 2, STREAM));
     oracle<<<m * N / 256, 256, 0, STREAM>>>(dots, xs, ws, a, nullptr, m, n);
     launchScaledQkv144<false, true>(x, w, xs, ws, b, m);

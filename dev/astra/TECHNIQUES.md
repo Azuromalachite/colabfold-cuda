@@ -7779,3 +7779,55 @@ For the token probe, match the transfer width to the selected
 kernel. The paired wide layout expects 48 channels. A 32-channel
 map leaves its transaction barrier waiting forever. Set this up
 independently for each revision under comparison.
+
+### Keep sensitive OpenBind-0 blocks in half when packing token Q and K
+
+Adapt NEON's E4M3 attention to the signed 144-row projection for
+OpenBind-0 8-bit `--approx`. The two kernels communicate through
+a separate scratch buffer of 2,048 bytes per padded row. The original
+allocation still carries the gate. Apply query bias and the base-two
+softmax scale before conversion. Each CTA writes four heads through
+two TMA stores. Pad 48 channels to 64 with zeros so two K32 instructions
+cover every head. V, gate and pair bias keep their previous formats.
+Set the dynamic shared memory attribute once per kernel specialization,
+including the Q/K format, since one fold uses both.
+
+Per 64-row tile for one head across five samples, a Q or K read
+falls from 30,720 to 20,480 bytes. At 78 GB/s per SM this reduces
+the transfer floor from 394 to 263 ns. A full 64 by 64 QK tile
+per sample takes 393,216 half FLOPs or 524,288 padded E4M3 FLOPs.
+At measured whole-device rates of 743 and 1,391 TFLOP/s the compute
+floor ratio is about 1.40×. The conversion shuffles and shared
+memory barriers cost time, especially at short lengths. Keep the
+short E4M3 projection and the six-warpgroup schedule unchanged.
+
+Block zero already takes another path. Leave zero-based blocks 6–8
+in half for QK. Earlier layer ablations on the NEON projection
+implicated block 8 and its neighbors. The table shows median Cα
+RMSD in Å after fitting each chain independently using only stock
+Cα pLDDT ≥70. The synthetic inputs contain 200-residue repeats.
+Match seeds 1–5 and five sample indices to stock. The spread
+column compares each stock seed to the next, wrapping 5 to 1.
+The last column reports median wall savings in four warm pairs
+against 1e8ed28b on the H100 PCIe.
+
+| Tokens | Stock spread | Half QK | Packed throughout eligible blocks | Keep 6–8 in half | Saved ms |
+|---:|---:|---:|---:|---:|---:|
+| 400 | 0.226 | 0.151 | 0.393 | 0.177 | 9.2 |
+| 600 | 0.221 | 0.173 | 0.439 | 0.185 | 14.0 |
+| 800 | 0.231 | 0.235 | 0.559 | 0.289 | 23.5 |
+| 1,000 | 0.200 | 0.179 | 0.582 | 0.229 | 40.2 |
+| 1,200 | 0.270 | 0.280 | 0.695 | 0.283 | 30.1 |
+
+At 800–1,200 the confident-residue median still exceeds stock
+seed spread. With all residues included the median was below stock
+seed spread at all five lengths. These checks cover internal chain
+geometry only. They do not establish interface accuracy.
+
+Use `AF3_DISABLE_VT_QK8=1` to restore half QK on this path. On
+12 extra lengths from 384 to 1,208 the switch reproduced the previous
+release byte for byte. The enabled path reproduced the prototype.
+The signed projection probe compares the packed rows, zero padding,
+V, gate and untouched guards to a cuBLAS integer product with a
+separate conversion kernel. The oracle uses the host's query scale
+to avoid device fast-math rounding differences at conversion ties.
