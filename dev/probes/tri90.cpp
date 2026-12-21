@@ -329,7 +329,7 @@ int main(int argc, char** argv) {
   // Rotating inputs approximate the footprint of successive diffusion blocks.
   const char* rotate = std::getenv("TOKEN_ROTATE");
   const int sets = !plateau && rotate && std::atoi(rotate) ? reps : 1;
-  tk90::Params tokens[reps]{}, alignedTokens[reps]{}, jointTokens[reps]{};
+  tk90::Params tokens[reps]{}, alignedTokens[reps]{}, jointTokens[reps]{}, wideTokens[reps]{};
   const unsigned tokenStride = (L + 7) / 8 * 8;
   const unsigned alignedStride = L > 576 && L <= 1400 ? (L + 31) / 32 * 32 : tokenStride;
   if (token) {
@@ -414,6 +414,10 @@ int main(int argc, char** argv) {
       encode(joint.mq32, 32, CU_TENSOR_MAP_SWIZZLE_64B, true);
       encode(joint.mq, 16, CU_TENSOR_MAP_SWIZZLE_32B, true);
       encode(joint.mg, 48, CU_TENSOR_MAP_SWIZZLE_NONE, false);
+      // A paired block can wait on one full 48-channel transfer for K and V.
+      // Supplying only 32 channels leaves its transaction barrier pending.
+      wideTokens[set] = joint;
+      encode(wideTokens[set].mq32, 48, CU_TENSOR_MAP_SWIZZLE_128B, true);
     }
     param = tokens;
     size = sizeof(tokens[0]);
@@ -796,7 +800,8 @@ int main(int argc, char** argv) {
     }
 #endif
 #ifdef TOKEN_PROBE
-    auto& tok = (k.streamTail ? jointTokens : k.alternateMaps ? alignedTokens : tokens)[index % sets];
+    auto& tok = (k.streamTail == 2 ? wideTokens : k.streamTail ? jointTokens :
+                 k.alternateMaps ? alignedTokens : tokens)[index % sets];
     args[0] = &tok;
     tok.items = tokenItems;
     if (k.layout == -2 || k.layout == -5) {

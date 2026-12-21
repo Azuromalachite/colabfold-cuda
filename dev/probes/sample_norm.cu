@@ -22,6 +22,7 @@
 #define LF_TLS
 static cudaStream_t STREAM;
 #include "../../af3/src/diffpdl.cuh"
+#include "../../af3/src/signedscale.cuh"
 #include "norm.cuh"
 
 static unsigned seed = 83;

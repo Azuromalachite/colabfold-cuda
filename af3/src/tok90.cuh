@@ -52,12 +52,13 @@ struct Params {
   half* out; const float* qBias;
   size_t outRowStride, outPosStride;
   int n, heads, rows, items; float scale;
-  bool linear;
+  bool linear, earlyBias;
   float e8;                  // > 0: the output e4m3 at that scale, a byte an element (the FP8 output projection's operand)
 };
 // (set around a call by the caller that wants e4m3 out; RAN says the kernel took it)
 inline LF_TLS float TOK90_E8 = 0.f;
 inline LF_TLS uint8_t* vtInput = nullptr;
+inline LF_TLS bool vtBiasReady = false;
 inline LF_TLS bool linearPV = false;
 inline LF_TLS bool TOK90_RAN = false;
 

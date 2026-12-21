@@ -326,8 +326,10 @@ def sources(root, target, short_grid=False, shape=None, long_length=0, quad=0, n
             tok = read('tok90')
             # Give both arms the same argument layout when comparing
             # revisions from before and after the token exponential switch.
-            if 'bool linear;' not in tok:
+            # earlyBias occupies padding before e8. Give older revisions the same declaration.
+            if 'bool linear;' not in tok and 'bool linear,' not in tok:
                 tok = tok.replace('  float e8;', '  bool linear;\n  float e8;', 1)
+            tok = tok.replace('bool linear;', 'bool linear, earlyBias;', 1)
             if 'expPVLift<' in tok or 'expTokenPacked(' in tok:
                 body += '#define LF_AF3_RING\n'
             if 'expPVLift<' in tok:
@@ -367,6 +369,8 @@ def sources(root, target, short_grid=False, shape=None, long_length=0, quad=0, n
             # Select the physical layout independently for each revision.
             aligned = int('tc.stride = diffusionBiasStride(n, heads)' in read('diffusion'))
             joint = int('auto bothPlanes =' in tok and mb < 0)
+            if joint and paired and not compact and 'encode(p.mq32, D, CU_TENSOR_MAP_SWIZZLE_128B' in tok:
+                joint = 2
             body += f'extern "C" __device__ __constant__ int config[] = {{Layout::THREADS, Layout::BYTES, sizeof(Params), {mb}, {aligned}, {joint}}};\n}}\n'
             return body, abi
         body += f'using Layout = RBLay<{layout}>;\n'

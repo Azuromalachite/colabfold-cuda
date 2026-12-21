@@ -2491,10 +2491,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         zeroOnce(o8, prows * Wd);
         tk90::TOK90_E8 = 2.f; tk90::TOK90_RAN = false;
         tk90::vtInput = vt;
+        tk90::vtBiasReady = vt && !tc.pn16;
         if (qkvOnly) tk90::run<true>(qkvg, tc.biasHalf[b], tc.stride, reinterpret_cast<half*>(o8), n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
         else flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, nullptr, reinterpret_cast<half*>(o8), n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
         tk90::vtInput = nullptr;
+        tk90::vtBiasReady = false;
         tk90::TOK90_E8 = 0.f;
         if (!tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to write e4m3\n"); lfExit(1); }
       } else if (qkvOnly) {

@@ -7738,3 +7738,44 @@ in approximate mode, paired full folds gained 0.28% OB0 wall and
 0.23% AF3 internal in 8-bit. Treat 16-bit as flat. A 600-token OB0
 wall outlier cost 46.6 ms in the initial two pairs, then eight new
 pairs saved 1.3 ms on average.
+
+### Overlap the first resident bias tile with the end of QKVG
+
+In OpenBind-0 8-bit `--approx`, the projection produces the Q/K/V
+and gate tensors. Token attention can initialize its barriers and
+start reading the first 64 by 64 FP16 bias tile while that projection
+finishes. The producer owns the first transaction and advances its
+slot counter once. All consumers still wait on the same barriers.
+A lazy pair refresh can write the bias, so keep that read after the
+dependency wait whenever `tc.pn16` is set. Use
+`AF3_DISABLE_VT_EARLY_BIAS=1` to defer the load in both cases.
+
+The first tile is 8 KiB per CTA, about 105 ns at 78 GB/s per SM.
+There is no change in FLOPs, bytes or launch count. The opportunity
+comes from hiding the first transfer and setup latency. In paired
+CUDA Graph replays with the projection and attention together,
+prefetching one tile gained 1.7–4.1%. Two and three early loads
+lost ground at 1,000 and 1,200.
+
+For R3, five samples and 200 steps, each row below reports the
+median paired savings in ms when only the load timing changes in
+the same binary. One warm-up per arm precedes ABBA BAAB rounds.
+
+| Tokens | Pairs | Diffusion | Wall |
+|---:|---:|---:|---:|
+| 200 | 16 | 3.15 | 2.10 |
+| 400 | 16 | 4.40 | 3.85 |
+| 600 | 8 | 2.30 | 2.95 |
+| 800 | 8 | 4.35 | 0.43 |
+| 1,000 | 8 | 0.20 | 0.26 |
+| 1,200 | 8 | 2.05 | 0.66 |
+
+The geometric mean of the six median paired wall ratios was
+1.0021×. Treat the long-input wall changes as noise. A second
+comparison against 313672ca gave 1.0032× over four pairs per
+length. The 1,400-token case uses a separate kernel.
+
+For the token probe, match the transfer width to the selected
+kernel. The paired wide layout expects 48 channels. A 32-channel
+map leaves its transaction barrier waiting forever. Set this up
+independently for each revision under comparison.

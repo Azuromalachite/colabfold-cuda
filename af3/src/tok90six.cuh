@@ -995,7 +995,6 @@ struct Lay5s3qVT {
 template <int LAST_W, int Q, bool DEEP>
 __global__ void __launch_bounds__(768, 1) tok90_5s3q_pv8tK(const __grid_constant__ VtParams p) {
 #if LF_FL90
-  diffpdl::depend();
   using L = Lay5s3qVT<Q, DEEP>;
   constexpr int NB = L::NB, NK = L::NK, NV = L::NV;
   static_assert(LAST_W == 16 || LAST_W == 32 || LAST_W == 48 || LAST_W == 64, "tok90_5s3q_pv8tK LAST_W");
@@ -1042,6 +1041,13 @@ __global__ void __launch_bounds__(768, 1) tok90_5s3q_pv8tK(const __grid_constant
   const int qt1 = min(qt0 + 1, QT - 1), qt2 = qt0 + 2;
   const int nq = Q == 3 ? (hasQ2 ? 3 : 2) : Q;
 
+  // Only resident bias is independent of the preceding projection.
+  // Issue its first tile before waiting for Q, K, V and the gate.
+  if (tid == 640 && p.earlyBias) {
+    barExpect(bFull, BIAS_B);
+    tma3(su(smem), &p.mb, bFull, 0, qt0 * BQ, h);
+  }
+  diffpdl::depend();
   if (wg == 5) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     if ((tid & 127) == 0) {
@@ -1056,7 +1062,7 @@ __global__ void __launch_bounds__(768, 1) tok90_5s3q_pv8tK(const __grid_constant
       ldQ(0, qt0);
       if constexpr (Q > 1) ldQ(1, qt1);
       if (hasQ2) ldQ(2, qt2);
-      uint32_t bu = 0; int ks = 0, vs = 0; uint32_t kph = 0, vph = 0;
+      uint32_t bu = p.earlyBias ? 1u : 0u; int ks = 0, vs = 0; uint32_t kph = 0, vph = 0;
 #pragma unroll 1
       for (int t = 0; t < tiles; ++t) {
         if (t >= NK) barWait(kEmpty + ks, kph ^ 1u);
@@ -1070,7 +1076,7 @@ __global__ void __launch_bounds__(768, 1) tok90_5s3q_pv8tK(const __grid_constant
           tma3(dst, &p.mq32, kFull + ks, Wd + h * D, t * BK, 0);
         }
         if (++ks == NK) { ks = 0; kph ^= 1u; }
-        {
+        if (t || !p.earlyBias) {
           const int bs = (int)(bu % NB); const uint32_t bph = (bu / NB) & 1u;
           if (bu >= (uint32_t)NB) barWait(bEmpty + bs, bph ^ 1u);
           barExpect(bFull + bs, BIAS_B);
@@ -1298,6 +1304,8 @@ inline Params fiveParams(const half* qkvg, const half* bias, int stride, half* o
 inline void runVT(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   VtParams p{};
   static_cast<Params&>(p) = fiveParams(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+  static const bool early = !getenv("AF3_DISABLE_VT_EARLY_BIAS");
+  p.earlyBias = early && vtBiasReady;
   uint64_t nt = (n + 63) / 64, pitch = heads * D * 4;
   p.mvt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, vtInput, {128, nt * 24, rows * heads}, {128, nt * 3072}, {128,24,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
   p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, {pitch,(uint64_t)n,rows}, {pitch * 2,n * pitch * 2}, {16,64,5}, CU_TENSOR_MAP_SWIZZLE_32B);
