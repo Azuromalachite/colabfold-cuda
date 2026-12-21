@@ -215,6 +215,7 @@ inline AtomShape atomShape() {
 // A window may start anywhere, including at a clamped boundary.
 // Validate every window once per input before bypassing the gather.
 inline LF_TLS bool atomWindows = false, atomBiasBF = false;
+inline LF_TLS bool atomHalfPair = false;
 inline bool consecutiveAtomKeys() {
   if (!M.has("batch.shape.subsets") || !M.has("batch.queriesToKeys.indices") ||
       !M.has("batch.queriesToKeys.mask")) return false;
@@ -236,6 +237,7 @@ inline bool consecutiveAtomKeys() {
 // Everything a cross-attention block derives from the conditioning, which is the same at
 // every denoiser step: the adaptive LayerNorms' scales and shifts and both zero-init gates.
 struct AtomBlockCache {
+  const half* packedHalf = nullptr;
   float *qScale, *qShift, *kScale, *kShift, *zg, *ffwScale, *ffwShift, *tg, *pairLogits;
   bool chained = false;     // the keys' adaptive LN reads the normalised queries (OpenDDE, protenix2)
 };
@@ -933,8 +935,9 @@ bool crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
 #if defined(LF_AF3_RING) && defined(LF_AF3_DIFF_PDL) && CUDART_VERSION >= 12050
       static const bool pair = !getenv("AF3_DISABLE_ATOM_PAIR");
       if (pair && five && atomWindows && heads == 4 && qBias && hasTr2 && hopperKernels()) {
-        atomheads::run(qg, qBias, kvAtomAll, st.queriesToKeys.idx, (int)q1, pairLogits, gathered,
-                       subs, 1.f / sqrtf((float)D), atomBiasBF, overlap);
+        atomheads::run(qg, qBias, kvAtomAll, st.queriesToKeys.idx, (int)q1,
+                       bc.packedHalf ? reinterpret_cast<const float*>(bc.packedHalf) : pairLogits, gathered,
+                       subs, 1.f / sqrtf((float)D), atomBiasBF, overlap, bc.packedHalf != nullptr);
       } else
 #endif
       diffpdl::launch(overlap ? diffpdl::AtomAtt : diffpdl::Serial,
@@ -1416,7 +1419,7 @@ inline std::vector<float*> atomPairLogits(const std::string& P, const float* pai
 template <bool BF>
 __global__ void packAtomPairLogitsMMAK(const float* __restrict__ pl, const float* __restrict__ qMask,
                                        const float* __restrict__ kMask, float4* __restrict__ out,
-                                       int subsets, int heads, bool keyMasked) {
+                                       int subsets, int heads, bool keyMasked, half* fp16) {
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total = (size_t)subsets * heads * 32 * 32;
   if (idx >= total) return;
@@ -1442,16 +1445,29 @@ __global__ void packAtomPairLogitsMMAK(const float* __restrict__ pl, const float
     dst[0] = __floats2bfloat162_rn(val.x, val.y);
     dst[1] = __floats2bfloat162_rn(val.z, val.w);
   } else out[idx] = val;
+  if (fp16) {
+    // The mask has magnitude 1e9. Keep both signs finite even for
+    // fully masked rows, so max subtraction never sees inf - inf.
+    auto clip = [](float x) { return x < -32768.f ? -32768.f : x > 32768.f ? 32768.f : x; };
+    half2* dst = reinterpret_cast<half2*>(fp16) + idx * 2;
+    dst[0] = __floats2half2_rn(clip(val.x), clip(val.y));
+    dst[1] = __floats2half2_rn(clip(val.z), clip(val.w));
+  }
 }
-inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float* qMask, const float* kMask,
+inline void packAtomPairLogitsMMA(const std::string& prefix, std::vector<half*>& extra,
+                                  const std::vector<float*>& logits, const float* qMask, const float* kMask,
                                   int subsets, int heads, int D, int queries, int keys, bool keyMasked) {
   if (!ATOM_HALF || D != 32 || queries != 32 || keys != 128 || logits.empty()) return;
   size_t per = (size_t)subsets * heads * 32 * 128;
   float* tmp = scratch<float>("apl.flat", per);
-  for (float* pl : logits) {
+  for (size_t b = 0; b < logits.size(); ++b) {
+    float* pl = logits[b];
+    // Keep the original bias for fallbacks, including split samples.
+    if (atomHalfPair && heads == 4 && subsets <= 65535)
+      extra[b] = scratch<half>(prefix + ".atomHalf." + std::to_string(b), per);
     auto pack = atomBiasBF ? packAtomPairLogitsMMAK<true> : packAtomPairLogitsMMAK<false>;
     pack<<<blocks(per / 4), 256, 0, STREAM>>>(
-      pl, qMask, kMask, reinterpret_cast<float4*>(tmp), subsets, heads, keyMasked);
+      pl, qMask, kMask, reinterpret_cast<float4*>(tmp), subsets, heads, keyMasked, extra[b]);
     CK(cudaMemcpyAsync(pl, tmp, per * (atomBiasBF ? sizeof(__nv_bfloat16) : sizeof(float)), cudaMemcpyDeviceToDevice, STREAM));
   }
 }
@@ -1593,9 +1609,11 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
   }
   o.keyMasked = M.flag(E + ".blocks.0.keyMaskedAtomAttention");
   o.noResidual = M.flag(E + ".blocks.0.diffusionNoResidual");
-  packAtomPairLogitsMMA(logits, o.qMask, o.kMask, sh.subsets, o.heads, o.D, sh.queries, sh.keys, o.keyMasked);
+  std::vector<half*> packedHalf(logits.size(), nullptr);
+  packAtomPairLogitsMMA(E, packedHalf, logits, o.qMask, o.kMask, sh.subsets, o.heads, o.D, sh.queries, sh.keys, o.keyMasked);
   for (int b = 0; b < nblocks; ++b)
     o.blocks.push_back(prepareAtomBlock(E + ".blocks." + std::to_string(b), o.qCond, qRows, C, logits[b]));
+  for (int b = 0; b < nblocks; ++b) o.blocks[b].packedHalf = packedHalf[b];
   return o;
 }
 // rf3's chirality signal: per atom, d/dx of sum over its centres of (improper dihedral - ideal)^2,

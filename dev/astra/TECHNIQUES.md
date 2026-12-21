@@ -9392,3 +9392,97 @@ control, and the mean change in Cα pLDDT relative to stock.
 | 1200 | 23465.00 | 11509.00 | 13631.95 | 8357.25 | 12170.25 |
 | 1400 | 33648.50 | 16170.85 | 19270.60 | 11377.55 | 17104.15 |
 | Geomean | | 1.95676× | 1.66471× | 2.52676× | 1.79258× |
+
+### Five-sample atom attention with FP16 accumulators
+
+Adapted from NEON b935cced. The paired kernel uses FP16 accumulation
+for both matrix products and a packed half softmax. On the 114-SM H100
+this requires `--approx`, five samples and compatible atom windows.
+The tested range is 200–1400 tokens in steps of 200. The selector
+starts at 193 tokens for AF3 and 16-bit OpenBind-0, and 384 tokens
+for 8-bit OpenBind-0. Set `AF3_DISABLE_ATOM_HALF_PAIR=1` for the
+previous arithmetic.
+
+#### OpenBind-0 timing variation
+
+The seven-size wall-time speedup in 16-bit `--approx` fell from
+1.73630× to 1.72541×. To check the short runs, alternate the old
+and new paths in the same binary after warmup. The paired repeats
+below use three recycles, five samples and 200 steps. They are
+separate from the seven-size numbers. Positive differences mean
+the new path was faster.
+
+| Tokens | Diffusion wins | Median diffusion saved (ms) | Wall wins | Median wall saved (ms) | Mean wall saved (ms) |
+|---|---:|---:|---:|---:|---:|
+| 200 | 22/24 | 2.05 | 22/24 | 3.15 | 3.19 |
+| 400 | 16/16 | 3.30 | 13/16 | 1.71 | −2.70 |
+| 800 | 12/12 | 5.40 | 12/12 | 6.81 | 7.45 |
+
+The largest wall-time loss at 400 tokens was 68.15 ms. The
+seven-size comparison retains the original measurements.
+
+#### Within-chain checks on synthetic repeats
+
+Each 200-residue chain is aligned independently, with five samples
+at each of five seeds. The table gives median Cα RMSD in Å against
+stock with consecutive stock seeds as the control. The ≥70 columns
+refit residues with stock Cα pLDDT ≥70 for each chain. These comparisons
+measure variation in predictions. Experimental accuracy and relative
+positions between chains are outside the scope of this test.
+
+| Model | Bits | Tokens | Stock seeds | Candidate | Stock seeds ≥70 | Candidate ≥70 | Mean ΔpLDDT |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| AF3 | 8 | 200 | 0.378 | 0.143 | 0.194 | 0.133 | -0.212 |
+| AF3 | 8 | 400 | 1.393 | 0.529 | 0.221 | 0.205 | -0.061 |
+| AF3 | 8 | 600 | 1.406 | 1.035 | 0.246 | 0.243 | -0.313 |
+| AF3 | 8 | 800 | 1.612 | 1.181 | 0.296 | 0.356 | -0.623 |
+| AF3 | 8 | 1000 | 1.616 | 1.107 | 0.321 | 0.284 | -0.140 |
+| AF3 | 8 | 1200 | 1.944 | 1.550 | 0.375 | 0.361 | +0.174 |
+| AF3 | 8 | 1400 | 1.478 | 1.218 | 0.290 | 0.342 | +0.144 |
+| AF3 | 16 | 200 | 0.378 | 0.016 | 0.194 | 0.014 | -0.004 |
+| AF3 | 16 | 400 | 1.393 | 0.065 | 0.221 | 0.027 | +0.054 |
+| AF3 | 16 | 600 | 1.406 | 0.307 | 0.246 | 0.083 | +0.114 |
+| AF3 | 16 | 800 | 1.612 | 1.452 | 0.296 | 0.252 | +0.383 |
+| AF3 | 16 | 1000 | 1.616 | 1.011 | 0.321 | 0.135 | +0.141 |
+| AF3 | 16 | 1200 | 1.944 | 1.472 | 0.375 | 0.316 | -0.026 |
+| AF3 | 16 | 1400 | 1.478 | 1.012 | 0.290 | 0.208 | +0.163 |
+| OB0 | 8 | 200 | 0.441 | 0.080 | 0.245 | 0.061 | +0.342 |
+| OB0 | 8 | 400 | 1.410 | 0.312 | 0.226 | 0.166 | +0.198 |
+| OB0 | 8 | 600 | 1.228 | 0.460 | 0.221 | 0.201 | +0.279 |
+| OB0 | 8 | 800 | 1.630 | 1.390 | 0.231 | 0.282 | -0.120 |
+| OB0 | 8 | 1000 | 1.420 | 0.842 | 0.200 | 0.227 | +0.063 |
+| OB0 | 8 | 1200 | 1.406 | 1.030 | 0.270 | 0.318 | -0.076 |
+| OB0 | 8 | 1400 | 1.497 | 0.929 | 0.232 | 0.299 | +0.396 |
+| OB0 | 16 | 200 | 0.441 | 0.020 | 0.245 | 0.016 | +0.005 |
+| OB0 | 16 | 400 | 1.410 | 0.037 | 0.226 | 0.018 | -0.010 |
+| OB0 | 16 | 600 | 1.228 | 0.116 | 0.221 | 0.042 | +0.088 |
+| OB0 | 16 | 800 | 1.630 | 0.173 | 0.231 | 0.042 | +0.260 |
+| OB0 | 16 | 1000 | 1.420 | 0.234 | 0.200 | 0.043 | +0.208 |
+| OB0 | 16 | 1200 | 1.406 | 0.585 | 0.270 | 0.068 | +0.339 |
+| OB0 | 16 | 1400 | 1.497 | 0.648 | 0.232 | 0.108 | +0.165 |
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 420.26 | 475.83 | 378.04 | 486.14 |
+| 400 | 1643.77 | 929.97 | 1079.39 | 753.25 | 1077.72 |
+| 600 | 3106.51 | 1675.10 | 1938.41 | 1340.87 | 1812.49 |
+| 800 | 5164.52 | 2702.95 | 3141.22 | 2042.71 | 2879.88 |
+| 1000 | 7938.60 | 3980.03 | 4663.56 | 2968.19 | 4225.57 |
+| 1200 | 11492.65 | 5740.36 | 6721.80 | 4188.99 | 6052.53 |
+| 1400 | 16152.59 | 7876.68 | 9313.57 | 5603.74 | 8329.29 |
+| Geomean | | 1.88090× | 1.61813× | 2.42138× | 1.72541× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 548.60 | 620.20 | 491.40 | 606.20 |
+| 400 | 2683.30 | 1417.10 | 1657.60 | 1148.30 | 1639.90 |
+| 600 | 5493.60 | 2820.75 | 3326.40 | 2233.20 | 3082.75 |
+| 800 | 9790.20 | 4899.20 | 5812.95 | 3686.60 | 5338.35 |
+| 1000 | 15623.00 | 7689.05 | 9079.20 | 5609.85 | 8127.50 |
+| 1200 | 23465.00 | 11514.45 | 13641.60 | 8308.85 | 12154.15 |
+| 1400 | 33648.50 | 16177.85 | 19282.65 | 11379.55 | 17112.60 |
+| Geomean | | 1.95479× | 1.66419× | 2.53949× | 1.79775× |

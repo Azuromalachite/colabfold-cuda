@@ -2962,10 +2962,12 @@ inline DecoderCache prepareDecoder(const EncoderOut& enc) {
       sameRefSpaceMaskK<<<blocks(per), 256, 0, STREAM>>>(pl, enc.qUid, tq.mask, enc.kUid, tk.mask, sh.subsets, d.heads,
                                                          sh.queries, sh.keys);
   }
-  packAtomPairLogitsMMA(logits, enc.qMask, enc.kMask, sh.subsets, d.heads, d.D, sh.queries, sh.keys,
+  std::vector<half*> packedHalf(logits.size(), nullptr);
+  packAtomPairLogitsMMA(Dd, packedHalf, logits, enc.qMask, enc.kMask, sh.subsets, d.heads, d.D, sh.queries, sh.keys,
                         M.flag(Dd + ".blocks.0.keyMaskedAtomAttention"));
   for (int b = 0; b < nblocks; ++b)
     d.blocks.push_back(prepareAtomBlock(Dd + ".blocks." + std::to_string(b), cond, qRows, d.C, logits[b]));
+  for (int b = 0; b < nblocks; ++b) d.blocks[b].packedHalf = packedHalf[b];
   return d;
 }
 inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const DecoderCache& d, bool queryOrder) {

@@ -327,6 +327,11 @@ static int foldMain(int argc, char** argv) {
   // scale selection above specific to each model.
   gin90::foldGrid = fl90::approx && !getenv("AF3_DISABLE_FOLD_GRID");
   atomWindows = tin90::af3 && ATOM_HALF && !getenv("AF3_DISABLE_WINDOWS") && consecutiveAtomKeys();
+  // Keep the short OpenBind-0 FP8 path on BF16 atom biases.
+  const int atomTokens = (int)M.meta("batch.tokens");
+  atomHalfPair = atomWindows && samples == 5 && fl90::approx && tri90::smCount() == 114 &&
+      atomTokens >= (openBindHopper && fp8TriHopper() ? 384 : 193) && atomTokens <= 1400 &&
+      !getenv("AF3_DISABLE_ATOM_HALF_PAIR") && !getenv("AF3_DISABLE_ATOM_PAIR");
   atomBiasBF = atomWindows && fl90::obScale32 && !getenv("AF3_DISABLE_ATOM_BF");
   tin90::pack8 = fl90::approx && !getenv("AF3_DISABLE_TIN_E8");
   tc5a::hardwareExp = sharedHopper && !fl90::approx;
