@@ -9107,3 +9107,83 @@ approximate mode.
 | 1200 | 23465.00 | 11550.80 | 13681.60 | 8594.30 | 12180.35 |
 | 1400 | 33648.50 | 16256.50 | 19303.40 | 11827.90 | 17136.30 |
 | Geomean | | 1.95204× | 1.66184× | 2.46184× | 1.79323× |
+
+### Short triangle projections, padded FP8 accumulation and single attention
+
+These changes target 8-bit `--approx` on the 114-SM H100.
+The first two change arithmetic. The third changes only launch order.
+
+* Fuse the outgoing projection with preparation of the incoming
+  pair planes at 385–400 tokens on both models and 200–208 on AF3.
+  The short transposed product uses E4M3 weights and half accumulation.
+  OpenBind-0 at 200 stayed on the old path after a small slowdown.
+  Set `AF3_DISABLE_SMALL_TT8=1` to disable the new sizes.
+* Enable cuBLASLt fast accumulation on the 800-wide triangle product
+  only when WARP's padded input pitch of 896 is available. Keep the
+  BF16 output pitch at 800. Set `AF3_DISABLE_TRI_FAST_800=1` to disable.
+* At 1345–1400 tokens launch single attention after both triangle
+  products to avoid competing with the first product. Set
+  `AF3_DISABLE_LONG_LATE=1` to disable. At 1400 the paired AF3 runs
+  improved while OpenBind-0 with three recycles was mixed.
+
+#### Isolated changes versus 5ccf9aae
+
+Each row compares warm runs in alternating order. Times in milliseconds
+use the AF3 internal timer with ten recycles and OpenBind-0 wall time
+with three. Wins count faster pairs. The 1400 runs preserved all 19
+output files for each model.
+
+| Model | Tokens | Parent | Candidate | Wins | Included |
+|---|---:|---:|---:|---:|---|
+| af3 | 200 | 505.07 | 493.62 | 4/4 | yes |
+| af3 | 400 | 1197.00 | 1172.97 | 4/4 | yes |
+| af3 | 800 | 3802.00 | 3759.93 | 4/4 | yes |
+| af3 | 1400 | 11823.70 | 11683.25 | 2/2 | yes |
+| openbind0 | 200 | 373.58 | 374.41 | 3/4 | no |
+| openbind0 | 400 | 761.39 | 752.58 | 4/4 | yes |
+| openbind0 | 800 | 2085.46 | 2062.76 | 4/4 | yes |
+| openbind0 | 1400 | 5638.58 | 5645.78 | 1/2 | yes |
+
+#### Within-chain Cα RMSD in Å
+
+Compare each isolated arithmetic change against stock on the synthetic
+benchmark. Fit each 200-residue chain separately over five seeds and
+five samples per seed. The seed reference pairs each stock sample
+with the same sample index at the next seed, wrapping at five.
+The last two columns repeat the fits on residues with stock pLDDT
+at least 70. All values are medians. These comparisons measure
+agreement and give no evidence about relative chain placement.
+
+| Model | Tokens | Fits | Stock seeds | Stock vs candidate | Seeds ≥70 | Candidate ≥70 |
+|---|---:|---:|---:|---:|---:|---:|
+| af3 | 200 | 25 | 0.378 | 0.144 | 0.194 | 0.130 |
+| af3 | 400 | 50 | 1.393 | 0.456 | 0.221 | 0.205 |
+| af3 | 800 | 100 | 1.612 | 1.145 | 0.296 | 0.299 |
+| openbind0 | 400 | 50 | 1.410 | 0.485 | 0.226 | 0.182 |
+| openbind0 | 800 | 100 | 1.630 | 1.153 | 0.231 | 0.256 |
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 419.21 | 476.02 | 375.92 | 464.83 |
+| 400 | 1643.77 | 928.78 | 1083.33 | 749.89 | 1057.14 |
+| 600 | 3106.51 | 1683.84 | 1940.55 | 1345.25 | 1810.75 |
+| 800 | 5164.52 | 2708.88 | 3148.61 | 2061.79 | 2911.13 |
+| 1000 | 7938.60 | 4015.06 | 4687.19 | 2988.85 | 4233.09 |
+| 1200 | 11492.65 | 5763.68 | 6746.49 | 4206.29 | 6077.46 |
+| 1400 | 16152.59 | 7867.53 | 9329.28 | 5617.03 | 8373.34 |
+| Geomean | | 1.87680× | 1.61400× | 2.41590× | 1.73607× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 551.10 | 622.10 | 491.80 | 609.30 |
+| 400 | 2683.30 | 1418.40 | 1667.30 | 1157.70 | 1641.90 |
+| 600 | 5493.60 | 2829.90 | 3319.95 | 2276.55 | 3099.15 |
+| 800 | 9790.20 | 4904.25 | 5799.15 | 3764.35 | 5341.70 |
+| 1000 | 15623.00 | 7685.10 | 9091.35 | 5790.80 | 8160.95 |
+| 1200 | 23465.00 | 11561.40 | 13669.25 | 8567.35 | 12233.30 |
+| 1400 | 33648.50 | 16195.00 | 19304.45 | 11684.45 | 17159.00 |
+| Geomean | | 1.95079× | 1.66204× | 2.48996× | 1.79120× |

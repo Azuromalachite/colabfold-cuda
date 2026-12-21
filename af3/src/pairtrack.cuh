@@ -1309,7 +1309,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         if (!f8) pitch = (np8 + 63) / 64 * 64;
         else if (np8 == 1200) pitch = 1280;
 #ifdef LF_AF3_RING
-        // WARP C123. Pad only the input stride and keep ordinary accumulation.
+        // WARP C123. Pad only the input stride and keep the BF16 result compact.
         else if (np8 == 800 && fl90::approx) pitch = 896;
 #endif
       }
@@ -1366,9 +1366,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             tc272::contract(C, alpha, left, right, pb, n);
 #ifdef LF_AF3_RING
           } else if (fl90::approx && C == 128 && tri90::smCount() == 114 &&
-                     n >= 896 && n <= 1400 && !getenv("AF3_DISABLE_TRI_FAST_ACCUM")) {
-            // Use the padded contraction width to select a zero-workspace
-            // plan. Leave the existing accumulator in place on short grids.
+                     ((n >= 896 && n <= 1400) ||
+                      (tin90::af3 && np8 == 800 && pitch == 896 && !getenv("AF3_DISABLE_TRI_FAST_800"))) &&
+                     !getenv("AF3_DISABLE_TRI_FAST_ACCUM")) {
+            // The 800-wide plan needs padded inputs. Preserve ordinary
+            // accumulation when the input pitch falls back to 800.
             const bool padded1200 = np8 == 1200 && pitch == 1280;
             const int tile = (np8 == 1024 || np8 == 1408 || padded1200) ? 201 : 0;
             fp8GemmTN(np8, np8, np8, alpha, right, pitch, abStride, left, pitch, abStride, pb, np8, cs8,
@@ -2532,9 +2534,17 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                  bool divide, int transitionFactor, bool releaseBetween = false) {
   // The outgoing input still computes logits before any pair update.
   // Leave the two products alone and overlap the single track with the grid.
-  if (tin90::LNH.want && tin90::af3 && n >= 576 && n <= 1024 && tri90::smCount() == 114 &&
-      !getenv("AF3_DISABLE_LATE_SINGLE"))
-    tin90::LNH.afterTriangles = true;
+  if (tin90::LNH.want && tin90::af3 && n >= 576 && tri90::smCount() == 114 &&
+      !getenv("AF3_DISABLE_LATE_SINGLE")) {
+    bool delay = n <= 1024;
+#ifdef LF_AF3_RING
+    // At 22 query tiles the persistent single attention competes
+    // with the first product. Start it alongside grid attention.
+    if (n > 1344 && n <= 1400 && fl90::approx && fp8TriHopper() && !getenv("AF3_DISABLE_LONG_LATE"))
+      delay = true;
+#endif
+    tin90::LNH.afterTriangles = delay;
+  }
   tout90::FuseTin fused{};
 #ifdef LF_AF3_RING
   if constexpr (std::is_same_v<T, half>) {
@@ -2554,8 +2564,13 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         fused.packedWin = tin90::packed4iFolded(Wh(in + ".projection"), Wh(in + ".gate"),
                                               W(in + ".leftNormInputScale"), W(in + ".leftNormInputOffset"));
     }
+    // The short contractions already support a transposed result.
+    // Keep the 208-wide OpenBind-0 path separate.
+    static const bool smallTT8 = !getenv("AF3_DISABLE_SMALL_TT8");
+    const bool shortGrid = smallTT8 && tin90::af3 &&
+        ((n >= 200 && n <= 208 && !fl90::obScale32) || (n >= 385 && n <= 400));
     if (allow8 && tin90::pack8 && tin90::threeGroups() && C == 128 && PAIR16 && MASK_ALL_ONES &&
-        n >= 576 && n <= 1400 && n >= h90TriMin() && hopperKernels() && tri90::smCount() == 114 &&
+        (n >= 576 || shortGrid) && n <= 1400 && n >= h90TriMin() && hopperKernels() && tri90::smCount() == 114 &&
         fp8TriHopper() && bf16Tensor() && !mg::splitting(pair) && !RESIDUAL_INTO &&
         !RESIDUAL_UNTRANSPOSED && !releaseBetween && !shortPair((size_t)n * n, C) && !TIGHT_STACK) {
       const auto in = pre + ".triangleMultiplicationIncoming";
