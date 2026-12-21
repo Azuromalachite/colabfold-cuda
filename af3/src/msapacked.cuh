@@ -20,20 +20,37 @@ struct Plan {
       spans.push_back({i, j, chainOf[i]});
     }
     std::vector<uint8_t> occ((size_t)rows * chains);
-    unsigned difference = 0;
+    fixedMask = true;
     for (int r = 0; r < rows; ++r) {
       const int32_t* row = pool + (size_t)r * n;
+      // Compare only bit 16. Once any row differs, varying coverage
+      // is established for the whole pool, independent of occupancy.
+      if (fixedMask && r != 0) {
+        uint64_t diff = 0;
+        int i = 0;
+        for (; i < n - 1; i += 2) {
+          uint64_t a, b;
+          std::memcpy(&a, row + i, sizeof(a));
+          std::memcpy(&b, pool + i, sizeof(b));
+          diff |= a ^ b;
+        }
+        if (i < n) diff |= unsigned(row[i] ^ pool[i]);
+        fixedMask = !(diff & 0x0001000000010000ULL);
+      }
       for (auto span : spans) {
-        unsigned hit = 0;
+        // A chain is occupied as soon as one unmasked non-gap cell
+        // is found. The same chain may appear in several spans.
+        auto& hit = occ[(size_t)r * chains + span.chain];
+        if (hit) continue;
         for (int i = span.first; i < span.end; ++i) {
           const unsigned cell = row[i], code = cell & 255;
-          hit |= ((cell >> 16) & 1u) & (code != 21) & (code != 31);
-          difference |= cell ^ pool[i];
+          if ((cell & (1u << 16)) && code != 21 && code != 31) {
+            hit = 1;
+            break;
+          }
         }
-        occ[(size_t)r * chains + span.chain] |= hit;
       }
     }
-    fixedMask = !(difference & (1u << 16));
     return occ;
   }
 

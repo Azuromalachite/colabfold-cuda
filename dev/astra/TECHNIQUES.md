@@ -8396,3 +8396,103 @@ The model gates passed and both ligand checks matched 123 files.
 | 1200 | 23465.00 | 11578.60 | 13649.55 | 8878.40 | 12233.55 |
 | 1400 | 33648.50 | 16325.50 | 19278.30 | 12240.85 | 17123.90 |
 | Geomean | | 1.94466× | 1.66438× | 2.38436× | 1.79162× |
+
+### Shorter packed MSA scans and wider one-wave FP8 projection coverage
+
+On the 114-SM H100 PCIe, inspect chain occupancy independently from
+mask equality. A chain needs only one unmasked non-gap cell, even
+when it occupies disjoint spans. Compare bit 16 in pairs of cells
+using unaligned-safe copies, handle an odd tail and retire the mask
+comparison after any mismatch. This applies to every precision mode
+that already uses the packed slot draw.
+
+On the EPYC 9334 with 7,740 rows, the isolated scan fell from 1.794
+to 0.382 ms at 200 tokens and from 12.614 to 2.779 ms at 1,400.
+The standalone host check covered 2,592 cases under ASan and UBSan.
+All six device cases in dev/probes/msa_packed.cu matched. In OB0,
+the mean warm CUPTI gap between targetFeatK and outerMaskK fell
+from 1.95 to 0.63 ms at 200, 3.51 to 0.80 at 400 and 7.00 to
+1.17 at 800. The isolated change preserved all output hashes in
+12 warm pairs per case. OB0 wall savings averaged −0.55, 1.37 and
+5.89 ms respectively. The shortest case was within run noise.
+
+For five samples in 8-bit mode with `--approx`, extend the existing
+112 × 128 output and down-projection tiles through 425 tokens.
+At 404–425 tokens, 19 stripes × 6 blocks cover all 114 SMs.
+At 1,383–1,400 tokens, four warpgroups per block and four stages
+cover 37 stripes × 3 blocks with 192 × 256 tiles. At 1,400 tokens
+the 7,008 padded rows entail at least one read of the input and
+weights and one write of the half output. At 1.949 TB/s read and
+1.986 TB/s write, the additive bandwidth estimates are 8.48 and
+11.55 µs for reductions over 768 and 1,536 channels. These estimates
+exclude cache reuse and overlap with other kernels.
+
+Median diffusion savings over four interleaved warm pairs against
+e338d8e5 on the same host, in milliseconds. At 426 the schedule
+is unchanged and both models retained identical outputs. At 1,400
+the AF3 full-fold mean was 4 ms slower while its paired median
+was 6 ms faster on a roughly 12 s fold.
+
+| Tokens | OB0 | AF3 |
+|---|---:|---:|
+| 404 | 4.90 | 6.45 |
+| 416 | 9.00 | 8.85 |
+| 425 | 5.50 | 8.50 |
+| 426 control | −0.95 | 1.35 |
+| 1400 | 13.50 | 11.10 |
+
+For each model compare five seeds with five samples apiece. Fit
+Cα positions separately for each chain. These are medians in Å
+over chains and samples, with stock seeds compared in cyclic order.
+The confident subset uses stock Cα pLDDT ≥ 70 and requires at least
+three positions to align. At 425, five 85-residue fragments give
+low stock confidence and no usable median on that subset. Report
+only the whole-chain result there. Confidence changes are means
+over the same matched chain comparisons.
+
+| Model | Tokens | Stock seed spread | Parent vs stock | Wider vs stock | Confident wider vs stock | Δ Cα pLDDT vs stock |
+|---|---:|---:|---:|---:|---:|---:|
+| OB0 | 416 | 2.321 | 0.297 | 0.361 | 0.074 | +0.175 |
+| OB0 | 425 | 11.248 | 6.884 | 7.034 | — | +0.633 |
+| OB0 | 1400 | 1.497 | 0.975 | 0.900 | 0.288 | +0.360 |
+| AF3 | 416 | 1.864 | 1.028 | 1.011 | 0.107 | +0.050 |
+| AF3 | 425 | 13.899 | 6.296 | 6.197 | — | +1.398 |
+| AF3 | 1400 | 1.478 | 1.201 | 1.234 | 0.352 | −0.145 |
+
+At all six model and length combinations, `AF3_WAVE8_MASK=0`
+restored all 19 parent files for the first seed. This comparison
+checks local agreement. Relative placement of chains can vary.
+
+Across the seven standard lengths, 54 of 56 outputs were identical
+to e338d8e5. The 1,400-token approximate 8-bit cases matched the
+separate projection trial. The AF3, AF2 and ESMFold2 checks passed.
+Both precision modes with `--approx` matched all 123 ligand files
+across eight seeds and 40 samples. The OB0 8-bit approximate
+geomean moved from 2.34387× to 2.35194×. The AF3 counterpart
+moved from 2.38436× to 2.38189×.
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 420.15 | 474.03 | 390.41 | 464.73 |
+| 400 | 1643.77 | 932.45 | 1079.39 | 769.29 | 1057.06 |
+| 600 | 3106.51 | 1686.26 | 1938.19 | 1364.38 | 1817.55 |
+| 800 | 5164.52 | 2714.74 | 3140.26 | 2124.78 | 2880.23 |
+| 1000 | 7938.60 | 4054.72 | 4648.22 | 3060.20 | 4241.21 |
+| 1200 | 11492.65 | 5770.46 | 6702.08 | 4319.64 | 6086.00 |
+| 1400 | 16152.59 | 7894.63 | 9312.59 | 5788.23 | 8335.83 |
+| Geomean | | 1.87032× | 1.62057× | 2.35194× | 1.73815× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 547.80 | 621.70 | 542.30 | 611.30 |
+| 400 | 2683.30 | 1423.30 | 1654.00 | 1214.00 | 1638.60 |
+| 600 | 5493.60 | 2833.55 | 3317.20 | 2325.10 | 3096.95 |
+| 800 | 9790.20 | 4920.40 | 5808.15 | 3909.85 | 5322.30 |
+| 1000 | 15623.00 | 7722.90 | 9092.50 | 5973.85 | 8164.10 |
+| 1200 | 23465.00 | 11565.35 | 13660.00 | 8851.30 | 12208.10 |
+| 1400 | 33648.50 | 16326.20 | 19342.30 | 12193.25 | 17120.20 |
+| Geomean | | 1.94652× | 1.66359× | 2.38189× | 1.79300× |

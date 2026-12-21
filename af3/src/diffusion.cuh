@@ -2243,7 +2243,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   // Above 28 square stripes, cover the first 256 rows with wider tiles.
   const bool mixedTail = grows > 28 * 192 && grows <= 5440;
   const int wave8 = (compact && fp8TriHopper() && tokenQkv && I == 1536 &&
-      (rows144 == 14 || rows144 == 21 || rows144 == 28 || rows144 == 35 || mixedTail || rows144 == 42))
+      ((grows >= 1920 && grows <= 19 * 112) || rows144 == 21 || rows144 == 28 ||
+       rows144 == 35 || mixedTail || rows144 == 42 || rows144 == 49))
       ? (waveMask & dgemm90::stageMask()) : 0;
   auto launchCompact = [&](auto keep, const T* y, const T* gate, const T* scale, T* out, bool first, float e8) {
     if constexpr (std::is_same_v<T, half>) {
