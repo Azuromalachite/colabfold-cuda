@@ -8879,3 +8879,74 @@ approximate mode.
 | 1200 | 23465.00 | 11583.80 | 13671.00 | 8632.55 | 12239.40 |
 | 1400 | 33648.50 | 16317.00 | 19328.80 | 11881.35 | 17138.90 |
 | Geomean | | 1.94091× | 1.66239× | 2.45733× | 1.79217× |
+
+### Pairing FP16 probability fragments for partial key tiles
+
+The linear FP16 grid kernel prepares two adjacent 16-key probability
+fragments before each WGMMA fence and issues their products in the
+original order. This halves the fence count for a full 64-key step.
+A final unpaired fragment gets its own fence. The kernel selects this
+schedule for the entire grid when the final key tile has 17–48 keys.
+Other shapes and the native exponential use the original schedule.
+For a 64-key tail, CUDA 12.8 serialized the paired products on this
+114-SM H100 PCIe. At 1,400 tokens that cost about 12% of throughput.
+
+A synthetic comparison with 81fa868f matched all output bytes at
+416 affected lengths from 577 to 1,400 tokens. The 1,040 cases cover
+both denominator scales, interleaved K/V and packed K/V for multiples
+of four. The timing probe alternated twelve pairs of five launches
+each at 600, 736, 800, 944, 1,000, 1,169, 1,200 and 1,368 tokens.
+The geometric mean across layouts and scales at each length ranged
+from 1.013× to 1.028× in the repeat run.
+
+At 1,200 tokens the QK and PV tensor floor per orientation is 1.357 ms
+at 743 TFLOP/s for four heads, 1,200 rows, 1,216 padded queries,
+1,200 keys and 32 + 40 channels.
+With the OpenBind-0 denominator, packed and interleaved K/V took
+2.658 and 2.731 ms, or 1.96× and 2.01× that floor including data
+movement and softmax.
+
+The paired comparison uses four warm pairs per model and length in
+16-bit approximate mode. Positive values are median milliseconds saved
+versus 81fa868f. OB0 uses wall time with three recycles and AF3 uses
+internal time with ten recycles. Both use five samples and 200 steps.
+The 1,400-token case is an unchanged control.
+
+| Tokens | OB0 trunk | OB0 wall | AF3 trunk | AF3 total |
+|---|---:|---:|---:|---:|
+| 600 | 3.65 | 0.72 | 6.30 | 7.55 |
+| 800 | 1.75 | -0.30 | 5.80 | 7.40 |
+| 1000 | 12.55 | 12.49 | 15.10 | 18.35 |
+| 1200 | 15.50 | 28.36 | 42.35 | 47.10 |
+| 1400 | -11.60 | -7.76 | -2.10 | -4.70 |
+
+The seven-length sweeps matched all 1,064 output files across two
+models and four modes. The AF3, AF2 and ESMFold2 gates passed. The
+eight-seed ligand comparison matched all 123 files in each approximate
+mode, including the 40 sample structures per mode.
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 419.34 | 474.78 | 376.79 | 463.71 |
+| 400 | 1643.77 | 933.09 | 1083.01 | 759.26 | 1057.15 |
+| 600 | 3106.51 | 1687.67 | 1935.09 | 1350.09 | 1817.97 |
+| 800 | 5164.52 | 2716.11 | 3140.59 | 2084.79 | 2877.06 |
+| 1000 | 7938.60 | 4033.84 | 4674.45 | 3004.26 | 4227.37 |
+| 1200 | 11492.65 | 5779.45 | 6726.66 | 4233.69 | 6083.27 |
+| 1400 | 16152.59 | 7901.87 | 9327.96 | 5677.93 | 8352.42 |
+| Geomean | | 1.87101× | 1.61725× | 2.39807× | 1.73931× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 552.60 | 623.10 | 505.40 | 609.60 |
+| 400 | 2683.30 | 1423.50 | 1664.30 | 1188.90 | 1643.90 |
+| 600 | 5493.60 | 2832.60 | 3325.25 | 2291.00 | 3096.85 |
+| 800 | 9790.20 | 4912.55 | 5801.10 | 3830.15 | 5331.25 |
+| 1000 | 15623.00 | 7725.05 | 9083.85 | 5844.55 | 8170.15 |
+| 1200 | 23465.00 | 11583.00 | 13658.30 | 8658.05 | 12197.15 |
+| 1400 | 33648.50 | 16332.60 | 19290.35 | 11915.15 | 17129.70 |
+| Geomean | | 1.94398× | 1.66219× | 2.44874× | 1.79236× |
