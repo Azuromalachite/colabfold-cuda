@@ -905,11 +905,12 @@ inline EncodeFn encoder() {
   return fn;
 }
 inline CUtensorMap map3(CUtensorMapDataType t, const void* p, std::array<uint64_t, 3> dims, std::array<uint64_t, 2> strides,
-                        std::array<uint32_t, 3> box, CUtensorMapSwizzle sw) {
+                        std::array<uint32_t, 3> box, CUtensorMapSwizzle sw,
+                        CUtensorMapL2promotion promotion = CU_TENSOR_MAP_L2_PROMOTION_L2_256B) {
   CUtensorMap m;
   const cuuint32_t es[3] = { 1, 1, 1 };
   CUresult r = encoder()(&m, t, 3, const_cast<void*>(p), dims.data(), strides.data(), box.data(), es, CU_TENSOR_MAP_INTERLEAVE_NONE,
-                         sw, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+                         sw, promotion, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   if (r != CUDA_SUCCESS) { fprintf(stderr, "cuTensorMapEncodeTiled failed (%d)\n", (int)r); lfExit(1); }
   return m;
 }

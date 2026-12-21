@@ -594,6 +594,10 @@ __global__ void atomAttentionFusedK(const T* qg, const float* qBias, const T* kv
 // two warps of 16 queries a (subset, head); S = Q K^T in registers (mma.sync m16n8k16), the pair
 // logits and mask added there, the softmax over the 128 keys in registers, O = P V with P's
 // accumulators reused as the A operand, the gate applied on the way out.
+#if defined(LF_AF3_RING) && defined(LF_AF3_DIFF_PDL) && CUDART_VERSION >= 12050
+#include "atompair90.cuh"
+#endif
+
 template <int D, int KEYS, bool FIVE = false, bool WINDOW = false, bool BF = false, bool OVERLAP = false>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(64, 4)
@@ -926,6 +930,13 @@ bool crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       if (overlap)
         kernel = atomBiasBF ? atomAttentionMMA<32, 128, true, true, true, true>
                             : atomAttentionMMA<32, 128, true, true, false, true>;
+#if defined(LF_AF3_RING) && defined(LF_AF3_DIFF_PDL) && CUDART_VERSION >= 12050
+      static const bool pair = !getenv("AF3_DISABLE_ATOM_PAIR");
+      if (pair && five && atomWindows && heads == 4 && qBias && hasTr2 && hopperKernels()) {
+        atomheads::run(qg, qBias, kvAtomAll, st.queriesToKeys.idx, (int)q1, pairLogits, gathered,
+                       subs, 1.f / sqrtf((float)D), atomBiasBF, overlap);
+      } else
+#endif
       diffpdl::launch(overlap ? diffpdl::AtomAtt : diffpdl::Serial,
                       kernel, five ? dim3(5, subs, heads) : grid, 64, 0,
 #else

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Run from the H100A checkout. Arguments are counts of 32-query subsets per sample.
+# ATOM_PAIR=1 compares ordinary and two-head attention with both bias formats.
 # ATOM_WINDOW=1 compares gather and consecutive windows with FP32 and BF16 bias.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -32,7 +33,16 @@ swizzle = base.replace("constexpr int shift = FIVE ? 1 : 0;", "constexpr int shi
 print(swizzle.replace("atomAttentionMMA", "swizzleOnly"))
 print(base.replace("constexpr bool split = FIVE;", "constexpr bool split = false;")
           .replace("atomAttentionMMA", "groupBias"))
+if os.environ.get("ATOM_PAIR") == "1":
+    print("#define CHECK_ATOM_PAIR")
+    print("namespace tc5a { inline auto encoder() { return cuTensorMapEncodeTiled; }")
+    code = (src / "flash_tc5.cuh").read_text()
+    start = code.index("inline CUtensorMap map3(")
+    print(code[start:code.index("\n}", start) + 2].replace("lfExit(1)", "exit(1)"))
+    print("}")
 PY
-nvcc -arch=sm_90a -O3 --use_fast_math -std=c++17 -I"$d" dev/probes/atom_attention.cu -o "$d/probe"
+flags=(-O3)
+if [[ ${ATOM_PAIR:-0} == 1 ]]; then flags=(-O1 -lcuda); fi
+nvcc -arch=sm_90a --use_fast_math -std=c++17 -I"$d" dev/probes/atom_attention.cu "${flags[@]}" -o "$d/probe"
 if (( !$# )); then set -- 66 98 132 198; fi
 for n in "$@"; do "$d/probe" "$n"; done

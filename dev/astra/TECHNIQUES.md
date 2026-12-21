@@ -7831,3 +7831,81 @@ The signed projection probe compares the packed rows, zero padding,
 V, gate and untouched guards to a cuBLAS integer product with a
 separate conversion kernel. The oracle uses the host's query scale
 to avoid device fast-math rounding differences at conversion ties.
+
+### Pair adjacent atom heads on Hopper
+
+The four warps in a block handle two heads. Each head contributes
+32 query rows and 32 channels. The two heads share a single 128-byte
+swizzled tensor map for K and V. Each transfer fetches both heads
+at once. Set L2 promotion to 128 bytes for this map only.
+
+The Q × K product pads each query with zeros in the other head's
+channels. Four dense m64n128k16 instructions cover all 128 keys.
+After the original FP32 softmax and row sums, eight dense m64n64k16
+products compute P × V. Each warp uses only its own head's columns.
+A runtime column offset made ptxas spill 64 bytes in each direction
+in the standalone probe. Branching by head before the unrolled stores
+makes both sets of offsets constant and eliminates those spills.
+Apply the original FP32 sigmoid and round the gated result once.
+This adapts WARP's one-warpgroup probe (28227ab8, Fable and Gemini).
+
+The dispatch requires the 114-SM Hopper path, five samples, four heads,
+32 queries and 128 consecutive valid keys per window. The host checks
+every window. Irregular or masked keys still use the gather path.
+Set `AF3_DISABLE_ATOM_PAIR=1` to restore the previous dispatch.
+Run `ATOM_PAIR=1 bash dev/probes/atom_attention.sh 50 100 150 200 250 300 350`
+to compare both bias formats and check all output words.
+
+At 350 subsets, reading Q/G, K/V and BF16 bias once each and writing
+the result once costs 68.81 MB of reads and 14.34 MB of writes.
+The cold memory floor is about 42.5 µs at 1,949/1,986 GB/s.
+The two dense products each execute 3.67 GFLOP across the 3,500
+blocks, about 9.9 µs in total at 743 TFLOP/s. The launch count
+stays fixed. With six rotating bias buffers the isolated kernel
+geometric means over 50 to 350 subsets were 1.097× for FP32 bias
+and 1.101× for BF16 bias. A warp-level MMA value product measured
+1.090× and 1.110× respectively. Delaying gate loads until after
+the value product gave no consistent advantage.
+
+Both production variants use 126 registers with zero local memory.
+The grid runs samples first, then subsets, then head pairs. Reversing
+the subset order and running head pairs first lost all 14 isolated
+comparisons. The sparse alternative also matched the original outputs
+but lost 0.78% in two fresh-process runs of OpenBind-0 at 1,000
+tokens (32 warm calls per arm). The mean diffusion clock fell from
+1,349 to 1,334 MHz. The production candidate uses dense products only.
+
+Against 0874a43b on H100 PCIe, the geometric mean of the per-length
+median paired speedups in 8-bit `--approx` was 1.00174× for OB0 wall
+time and 1.00101× for AF3 internal time. At 1,400 tokens OB0 diffusion
+saved 11.3 ms, but total wall time rose 1.6 ms. Separate sweeps gave
+1.00150× and 1.00044×. These are small effects. All 19 files matched
+byte for byte in each of 56 comparisons. The AF3, AF2 and EF2 gates
+passed. The eight-seed ligand checks matched all 123 files in each
+approximate precision.
+
+#### OB0 wall time in milliseconds with three recycles
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 421.23 | 477.09 | 391.28 | 465.62 |
+| 400 | 1643.77 | 929.74 | 1085.05 | 792.29 | 1058.52 |
+| 600 | 3106.51 | 1691.19 | 1942.27 | 1385.46 | 1818.37 |
+| 800 | 5164.52 | 2718.47 | 3148.93 | 2152.96 | 2886.03 |
+| 1000 | 7938.60 | 4034.82 | 4669.82 | 3093.90 | 4243.05 |
+| 1200 | 11492.65 | 5781.45 | 6742.97 | 4340.16 | 6093.61 |
+| 1400 | 16152.59 | 7909.23 | 9327.18 | 5872.92 | 8342.16 |
+| Geomean | | 1.86957× | 1.61392× | 2.32176× | 1.73612× |
+
+#### AF3 internal time in milliseconds with ten recycles
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 553.20 | 622.30 | 540.50 | 613.70 |
+| 400 | 2683.30 | 1424.20 | 1661.70 | 1300.80 | 1639.50 |
+| 600 | 5493.60 | 2839.85 | 3319.35 | 2442.65 | 3093.05 |
+| 800 | 9790.20 | 4920.80 | 5791.15 | 4068.05 | 5331.95 |
+| 1000 | 15623.00 | 7722.85 | 9082.15 | 6180.15 | 8187.50 |
+| 1200 | 23465.00 | 11584.05 | 13662.20 | 9171.70 | 12215.35 |
+| 1400 | 33648.50 | 16320.55 | 19292.40 | 12498.25 | 17152.15 |
+| Geomean | | 1.94263× | 1.66364× | 2.29867× | 1.79035× |
