@@ -1229,7 +1229,7 @@ static int foldMain(int argc, char** argv) {
                               if (last || !shortHere) return;
                               size_t f, tt; deviceMemInfo(&f, &tt);
                               if (f < (size_t)t.n * t.n * t.C * 2 + spareKept(tt, 20)) parkToHost(t.pair, trunkPairB);
-                            });
+                            }, /*needPde=*/false);     // (its PDE is read by no output file and no ranking: not made)
         // ...and short of room, the head's own pair goes once its sample is scored, or the next sample's call holds it
         // beside the unparked trunk pair and its triangle's b: 7,936 tokens on a 40 GB A100 ran out there, "trib.bbf
         // wants 16.12 GB" with conf.pair's 16.12 still held from the sample before (2026-12-01)
