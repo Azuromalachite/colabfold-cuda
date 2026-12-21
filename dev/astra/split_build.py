@@ -30,7 +30,7 @@ def declarations(source, count):
     return text
 
 
-NESTED = {'flash90': {'flashpair90': 1, 'flashquad90': 1, 'flashpv90': 2, 'flashtemplate90': 1}, 'tok90': {'tokshort90': 1, 'tok90six': 4}}
+NESTED = {'flash90': {'flashpair90': 1, 'flashquad90': 1, 'flashpv90': 2, 'flashtemplate90': 1}, 'tok90': {'tokshort90': 1, 'tok90six': 5}}
 OVERLAYS = set(HOT).union(*NESTED.values())
 
 
@@ -182,6 +182,7 @@ def device_sources(files):
     # The six-group token kernel uses the same shared-memory QK
     # instructions as the pair kernels, including partial key tiles.
     for header, functions in [('flashpair90', ('mmaS_SS', 'mmaSHalf_SS')),
+                              ('flashquad90', ('mmaS8_SS', 'mmaS8_48_SS', 'mmaS8Half_SS', 'mmaS8Tail_SS')),
                               ('flashpv90', ('mmaSTail_SS', 'mmaS48_SS'))]:
         for function in functions:
             token += '#if LF_FL90\nnamespace fl90 {\n'
@@ -286,7 +287,11 @@ def units(work, files, core, dispatch):
             inst.append('template __global__ void ' + signature + ';\n')
         for i in range(min(shards, len(inst))):
             source = work / f'{family}-{i}.cu'
-            source.write_text(body + '\n}\n' + ''.join(inst[i::shards]))
+            # The short VT kernel is a non-template definition. Emit it once.
+            extra = ''
+            if family == 'tok90' and i == 0:
+                extra = section(files['tok90six'], 'struct LayShortVt {', 'inline void runVT(')
+            source.write_text(body + '\n' + extra + '}\n' + ''.join(inst[i::shards]))
             yield source
 
 

@@ -8815,3 +8815,67 @@ steps throughout the seven-size benchmark.
 | 1200 | 23465.00 | 11593.15 | 13649.90 | 8642.70 | 12243.00 |
 | 1400 | 33648.50 | 16335.15 | 19270.85 | 11870.80 | 17132.60 |
 | Geomean | | 1.94243× | 1.66334× | 2.45085× | 1.79269× |
+
+### Half-precision queries and keys in short token attention
+
+Adapt NEON 56c9d729's seven-block schedule to the half Q/K output
+of ASTRA's short projection. Each head covers five samples and four
+query tiles. Six blocks each cover three (sample, query) pairs by
+sharing one query's bias and one sample's keys and values. The last
+block covers two pairs. All 112 blocks fit in one wave on the 114-SM
+H100. On the existing transposed FP8 value path, use this schedule
+only for 193–208 tokens with half Q/K. The producer currently needs
+eight-token alignment. Set AF3_DISABLE_SHORT_VT112=1 to compare the
+previous schedule. The 16-bit and default paths are unchanged.
+
+Each block loads all four key tiles. A single TMA transfer reads
+each 48-channel half tile into a 64-channel shared-memory stride.
+Apply query bias and scale in place, overlap QK with the preceding
+PV and reuse each query slot for that warpgroup's stores. Keep the
+same arithmetic, including the scale on the transposed values.
+
+Build dev/probes/vt_prefetch.cu with the command in its header and
+run with --short. Compare graph replays in ABBA BAAB order. At 200
+tokens the median per launch fell from 8.07 to 7.45 µs. At 208 it
+fell from 7.90 to 6.64 µs. All output bytes matched at 192, 200,
+208, 216 and 400. Zeroing V changed the output at each length.
+The original default and --six probe modes also passed.
+
+For an end-to-end comparison at 200 tokens, alternate 67e2f4c4
+and this build in ABBA BAAB order after warming both. With five
+samples and 200 diffusion steps, median OpenBind-0 wall time over
+four calls fell from 367.52 to 363.59 ms. AF3 median internal time
+fell from 492.50 to 488.05 ms. The two builds matched on all 19
+output files for both models. The schedule applies only to the
+shortest benchmark length, so expect a small geomean change.
+
+Across the seven lengths, both models and all four modes matched
+67e2f4c4 on all 1,064 output files. AF3, AF2 and ESMFold2 passed
+their gates. Eight-seed ligand checks matched 123 files in each
+approximate mode.
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 420.16 | 474.76 | 374.89 | 462.76 |
+| 400 | 1643.77 | 930.84 | 1079.68 | 758.93 | 1056.38 |
+| 600 | 3106.51 | 1684.41 | 1936.46 | 1344.01 | 1818.19 |
+| 800 | 5164.52 | 2717.62 | 3144.70 | 2081.08 | 2884.01 |
+| 1000 | 7938.60 | 4037.95 | 4671.94 | 3005.23 | 4249.65 |
+| 1200 | 11492.65 | 5782.01 | 6726.39 | 4234.81 | 6090.24 |
+| 1400 | 16152.59 | 7896.80 | 9312.98 | 5664.95 | 8342.70 |
+| Geomean | | 1.87129× | 1.61801× | 2.40269× | 1.73808× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 550.40 | 621.10 | 504.50 | 609.00 |
+| 400 | 2683.30 | 1424.10 | 1664.10 | 1187.50 | 1637.90 |
+| 600 | 5493.60 | 2834.75 | 3321.30 | 2272.60 | 3096.85 |
+| 800 | 9790.20 | 4982.20 | 5800.25 | 3814.50 | 5326.20 |
+| 1000 | 15623.00 | 7730.55 | 9091.90 | 5823.45 | 8189.35 |
+| 1200 | 23465.00 | 11583.80 | 13671.00 | 8632.55 | 12239.40 |
+| 1400 | 33648.50 | 16317.00 | 19328.80 | 11881.35 | 17138.90 |
+| Geomean | | 1.94091× | 1.66239× | 2.45733× | 1.79217× |

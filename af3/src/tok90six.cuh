@@ -1345,6 +1345,216 @@ inline Params fiveParams(const half* qkvg, const half* bias, int stride, half* o
   return p;
 }
 
+// Adapted from NEON 56c9d729. Seven blocks per head fit all five
+// samples in one wave on 114 SMs. Keep Q and K in half precision,
+// with a single 128-byte swizzled load per 64x48 tile. All four
+// key tiles stay resident while the next QK overlaps the current PV.
+struct LayShortVt {
+  static constexpr int R = 3, THREADS = R * 128;
+  static constexpr int QK_TILE = 8192;
+  static constexpr int STAGE = 2 * BIAS_B + 2 * QK_TILE + 2 * VT_SLAB;
+  static constexpr int STAGE_TX = 2 * BIAS_B + 2 * KV_B + 2 * VT_RAW;
+  static constexpr int STAGE_2_TX = 2 * BIAS_B + KV_B + VT_RAW;
+  static constexpr int QGS = 4 * STAGE;
+  static constexpr int GGS = QGS + 3 * QK_TILE;
+  static constexpr int BARS = GGS + 3 * KV_B;
+  static constexpr int BYTES = BARS + 256;
+};
+static_assert(LayShortVt::BYTES <= 232448, "tok90ShortVtK smem");
+
+__global__ void __launch_bounds__(LayShortVt::THREADS, 1) tok90ShortVtK(const __grid_constant__ VtParams p) {
+#if LF_FL90
+  using L = LayShortVt;
+  constexpr int Wd = 16 * D;
+  constexpr uint64_t D128_HI = ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)1 << 62);
+  extern __shared__ __align__(1024) uint8_t smem[];
+  uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
+  uint64_t* qFull = full + 4;
+  uint64_t* gFull = qFull + 1;
+  const int tid = threadIdx.x, wg = tid >> 7, warp = (tid >> 5) & 3, lane = tid & 31, tig = lane & 3;
+  const int n = p.n;
+  const int h = (int)blockIdx.x / 7, b = (int)blockIdx.x - h * 7;
+  const bool isTwo = (b == 6);
+  // Each nibble describes one block. Groups 0, 1 and 2 handle
+  // (sA,qA), (sB,qA) and (sA,qB). Block 6 handles just (4,1)
+  // and (4,2). All 20 sample/query pairs appear exactly once.
+  const int sA = (int)((0x04332200u >> (4 * b)) & 7u);
+  const int sB = (int)((0x04441111u >> (4 * b)) & 7u);
+  const int qA = (int)((0x01303120u >> (4 * b)) & 3u);
+  const int qB = (int)((0x02212031u >> (4 * b)) & 3u);
+  const int bSlot = (wg == 0) ? 0 : (wg == 2 ? 1 : (isTwo ? 1 : 0));
+  const int kvSlot = (wg == 1 && !isTwo) ? 1 : 0;
+  const int row = kvSlot ? sB : sA;
+  const int q0 = (bSlot ? qB : qA) * BQ;
+  const bool bPre = p.earlyBias;
+
+  if (tid < 128) {
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      uint32_t* v0 = reinterpret_cast<uint32_t*>(smem + t * L::STAGE + 2 * BIAS_B + 2 * L::QK_TILE);
+      uint32_t* v1 = reinterpret_cast<uint32_t*>(smem + t * L::STAGE + 2 * BIAS_B + 2 * L::QK_TILE + VT_SLAB);
+      v0[tid] = 0x20202020u;
+      v1[tid] = 0x20202020u;
+    }
+  }
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n prefetch.tensormap [%2];\n prefetch.tensormap [%3];\n"
+                 :: "l"(&p.mb), "l"(&p.mg), "l"(&p.mq32), "l"(&p.mvt));
+#pragma unroll
+    for (int t = 0; t < 4; ++t) barInit(full + t, 1);
+    barInit(qFull, 1); barInit(gFull, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    if (bPre) {
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const uint32_t st = su(smem) + (uint32_t)(t * L::STAGE);
+        barExpect(full + t, (uint32_t)(isTwo ? L::STAGE_2_TX : L::STAGE_TX));
+        tma3(st,          &p.mb, full + t, t * BK, qA * BQ, h);
+        tma3(st + BIAS_B, &p.mb, full + t, t * BK, qB * BQ, h);
+      }
+    }
+  }
+  __syncthreads();
+
+  diffpdl::depend();
+  if (isTwo && wg == 2) return;
+
+  const uint32_t smBase = __shfl_sync(~0u, su(smem), 0);
+  if (tid == 0) {
+    barExpect(qFull, (uint32_t)((isTwo ? 2 : 3) * KV_B));
+    tma3(smBase + L::QGS, &p.mq32, qFull, h * D, qA * BQ, sA);
+    if (isTwo) {
+      tma3(smBase + L::QGS + L::QK_TILE, &p.mq32, qFull, h * D, qB * BQ, sA);
+    } else {
+      tma3(smBase + L::QGS + L::QK_TILE,     &p.mq32, qFull, h * D, qA * BQ, sB);
+      tma3(smBase + L::QGS + 2 * L::QK_TILE, &p.mq32, qFull, h * D, qB * BQ, sA);
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      const uint32_t st = smBase + (uint32_t)(t * L::STAGE);
+      if (!bPre) {
+        barExpect(full + t, (uint32_t)(isTwo ? L::STAGE_2_TX : L::STAGE_TX));
+        tma3(st,          &p.mb, full + t, t * BK, qA * BQ, h);
+        tma3(st + BIAS_B, &p.mb, full + t, t * BK, qB * BQ, h);
+      }
+      const uint32_t k0 = st + 2 * BIAS_B;
+      const uint32_t v0 = k0 + 2 * L::QK_TILE;
+      tma3(k0,       &p.mq32, full + t, Wd + h * D, t * BK, sA);
+      tma3(v0 + 512, &p.mvt,  full + t, 0, t * 24, sA * p.heads + h);
+      if (!isTwo) {
+        tma3(k0 + L::QK_TILE,       &p.mq32, full + t, Wd + h * D, t * BK, sB);
+        tma3(v0 + VT_SLAB + 512,    &p.mvt,  full + t, 0, t * 24, sB * p.heads + h);
+      }
+    }
+    barExpect(gFull, (uint32_t)((isTwo ? 2 : 3) * KV_B));
+    tma3(smBase + L::GGS, &p.mg, gFull, 3 * Wd + h * D, qA * BQ, sA);
+    if (isTwo) {
+      tma3(smBase + L::GGS + KV_B, &p.mg, gFull, 3 * Wd + h * D, qB * BQ, sA);
+    } else {
+      tma3(smBase + L::GGS + KV_B,     &p.mg, gFull, 3 * Wd + h * D, qA * BQ, sB);
+      tma3(smBase + L::GGS + 2 * KV_B, &p.mg, gFull, 3 * Wd + h * D, qB * BQ, sA);
+    }
+  }
+
+  const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
+  const uint64_t dq = D128_HI | (uint64_t)(((smBase + (uint32_t)(L::QGS + wg * L::QK_TILE)) >> 4) & 0x3fffu);
+  uint32_t acc[14] = {0};
+  __half2 peaks = __float2half2_rn(-INFINITY), threshold{};
+  uint32_t bFold = 0u;
+
+  auto loadAndQK = [&](auto& S, uint32_t st, int t, auto keysTag, auto lastTag) __attribute__((always_inline)) {
+    constexpr int keys = decltype(keysTag)::value, LAST_M = decltype(lastTag)::value;
+    const uint32_t bS = st + (uint32_t)bSlot * BIAS_B;
+    const uint32_t kS = st + 2u * BIAS_B + (uint32_t)kvSlot * L::QK_TILE;
+#pragma unroll
+    for (int nb = 0; nb < keys / 8; nb += 2) {
+      uint32_t r4[4];
+      ldsm4x(r4, bS + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+      S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
+    }
+    if constexpr (LAST_M == 1) {
+#pragma unroll
+      for (int nb = 0; nb < keys / 8; ++nb) {
+        const int jg = t * BK + nb * 8 + tig * 2;
+        if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
+        if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
+      }
+    }
+    fenceR(S); wgFence();
+    const uint64_t dk = D128_HI | (uint64_t)((kS >> 4) & 0x3fffu);
+#pragma unroll
+    for (int ch = 0; ch < 3; ++ch) {
+      if constexpr (keys == 16) mmaSTail_SS(S, dq + ch * 2, dk + ch * 2);
+      else mmaS_SS(S, dq + ch * 2, dk + ch * 2);
+    }
+    wgCommit();
+  };
+
+  auto soft = [&](uint32_t st, auto& S, auto keys, auto first) {
+    const uint32_t vLo = ((st + 2u * BIAS_B + 2u * L::QK_TILE + (uint32_t)kvSlot * VT_SLAB) >> 4) & 0x3fffu;
+    doSoftPV8(vLo, S, acc, peaks, threshold, bFold, keys, first);
+  };
+  const uint32_t st0 = smBase;
+  const uint32_t st1 = st0 + (uint32_t)L::STAGE;
+  const uint32_t st2 = st0 + (uint32_t)(2 * L::STAGE);
+  const uint32_t st3 = st0 + (uint32_t)(3 * L::STAGE);
+  uint32_t S0[16], S1[16], S3[4];
+
+  barWait(qFull,0);
+  uint8_t* qp0 = smem + L::QGS + wg * L::QK_TILE;
+  const float* qb = p.qBias ? p.qBias + h * D : nullptr;
+  const float qs = p.scale * LOG2E;
+  auto scaleQ128 = [&](uint8_t* qp) __attribute__((always_inline)) {
+    const int ltid = tid & 127;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      const int sec = ltid + 128 * j;
+      const int r = sec / 6, c = sec - r * 6;
+      const int pChunk = c ^ (r & 7);
+      uint4* ptr = reinterpret_cast<uint4*>(qp + r * 128 + (pChunk << 4));
+      uint4 v = *ptr;
+      uint32_t* u4 = reinterpret_cast<uint32_t*>(&v);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        float2 f = __half22float2(asH2(u4[k]));
+        if (qb) { float2 qbv = __ldg(reinterpret_cast<const float2*>(qb + c * 8 + 2 * k)); f.x += qbv.x; f.y += qbv.y; }
+        u4[k] = pack2(f.x * qs, f.y * qs);
+      }
+      *ptr = v;
+    }
+  };
+  scaleQ128(qp0);
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+  asm volatile("barrier.cta.sync %0, 128;" :: "r"(wg + 1) : "memory");
+  barWait(full + 0, 0);
+  loadAndQK(S0, st0, 0, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
+  wgWait0(); fenceR(S0);
+  soft(st0, S0, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{});
+
+  barWait(full + 1, 0);
+  loadAndQK(S1, st1, 1, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
+  wgWait0(); fenceR(S1); fenceR14(acc);
+  soft(st1, S1, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
+
+  barWait(full + 2, 0);
+  loadAndQK(S0, st2, 2, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
+  wgWait0(); fenceR(S0); fenceR14(acc);
+  soft(st2, S0, std::integral_constant<int, 64>{}, std::integral_constant<int, 0>{});
+
+  barWait(full + 3, 0);
+  loadAndQK(S3, st3, 3, std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{});
+  wgWait0(); fenceR(S3); fenceR14(acc);
+  soft(st3, S3, std::integral_constant<int, 16>{}, std::integral_constant<int, 0>{});
+
+  barWait(gFull, 0);
+  wgWait0(); fenceR14(acc);
+  asm volatile("barrier.cta.sync %0, 128;" :: "r"(wg + 1) : "memory");
+  vtGate(p, reinterpret_cast<const half*>(smem + L::GGS + wg * KV_B), qp0 + warp * 768, acc, row, h, q0, warp, lane);
+#endif
+}
+
 inline void runVT(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   VtParams p{};
   static_cast<Params&>(p) = fiveParams(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
@@ -1352,6 +1562,19 @@ inline void runVT(const half* qkvg, const half* bias, int stride, half* out, int
   p.earlyBias = early && vtBiasReady;
   uint64_t nt = (n + 63) / 64, pitch = heads * D * 4;
   p.mvt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, vtInput, {128, nt * 24, rows * heads}, {128, nt * 3072}, {128,24,1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+  if (!vtQK && n >= 193 && n <= 208 && !getenv("AF3_DISABLE_SHORT_VT112")) {
+    using L = LayShortVt;
+    p.mq32 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, {pitch, (uint64_t)n, rows},
+                        {pitch * 2, n * pitch * 2}, {48, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.mg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, {pitch, (uint64_t)n, rows},
+                      {pitch * 2, n * pitch * 2}, {48, 64, 1}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    static LF_TLS bool ready = false;
+    if (!ready) {
+      CK(cudaFuncSetAttribute(tok90ShortVtK, cudaFuncAttributeMaxDynamicSharedMemorySize, L::BYTES));
+      ready = true;
+    }
+    return diffpdl::launch(diffpdl::Attention, tok90ShortVtK, dim3(heads * 7), L::THREADS, L::BYTES, p);
+  }
   if (vtQK)
     p.mq = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, vtQK, {2048, (uint64_t)n, rows},
                       {2048, 2048ull * n}, {64, 64, 5}, CU_TENSOR_MAP_SWIZZLE_64B);

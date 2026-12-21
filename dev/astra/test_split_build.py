@@ -94,10 +94,15 @@ template __global__ void tk90::tok90K<3>(const __grid_constant__ tk90::Params);
             grid += template_pair
             self.assertIn("streamRows16_D16_4x2K<48>(const __grid_constant__ fl90::Params)", grid)
             tok += five + six + vt
+            self.assertEqual(tok.count('tok90ShortVtK(const __grid_constant__ VtParams p) {'), 1)
+            self.assertIn('tok90ShortVtK(const __grid_constant__ VtParams p);', dispatch)
+            self.assertNotIn('tok90ShortVtK(const __grid_constant__ VtParams p) {', dispatch)
             self.assertIn("tok90_5s3q_pv8tK<48, 3>(const __grid_constant__ tk90::VtParams)", tok)
             self.assertIn('tok90FiveK<true, 32, false>(const __grid_constant__ tk90::Params)', tok)
             self.assertIn('tok90_6wgK<true, 16, true, false>(const __grid_constant__ tk90::SixParams)', tok)
             self.assertIn('FL90_DEVI void mmaSTail_SS(', tok)
+            for helper in ('mmaS8_SS', 'mmaS8_48_SS', 'mmaS8Half_SS', 'mmaS8Tail_SS'):
+                self.assertIn(f'FL90_DEVI void {helper}(', tok)
             self.assertIn('tok90R4OneWaveK<true, false, true>(const __grid_constant__ tk90::ShortParams)', tok)
             self.assertIn('streamRows8_4x4K<64, true, true, false>(const __grid_constant__ fl90::Params)', grid)
             self.assertIn('#define LF_AF3_RING', tok)
