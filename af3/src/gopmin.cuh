@@ -104,6 +104,16 @@ inK8(const float* __restrict__ msa, const half* __restrict__ lnIn,
   unsigned char* As = sm;
   unsigned char* Bs = sm + (size_t)R * LDA8;
   const int tok = blockIdx.x, s0 = blockIdx.y * R;
+  if constexpr (FUSED) {
+    // A final incomplete token group has no R rows for the extra tokens.
+    // Zero its unused L rows so the TMA tile is fully initialized.
+    if (tok >= n) {
+      const int col = threadIdx.x >> 2, seg = (threadIdx.x & 3) * 16;
+      const int row = (col / 8) * ((n + 7) / 8) * 64 + (tok / 8) * 64 + (col % 8) * 8 + tok % 8;
+      if (s0 + seg < Sp) *reinterpret_cast<uint4*>(Lt8 + (size_t)row * Sp + s0 + seg) = make_uint4(0, 0, 0, 0);
+      return;
+    }
+  }
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
 #pragma unroll
   for (int p = threadIdx.x; p < CM8 * NC / 8; p += 128) {
@@ -198,7 +208,7 @@ inK8(const float* __restrict__ msa, const half* __restrict__ lnIn,
       // Fused L packs each eight-token group by channel. R stays token-major.
       size_t left = dstRow;
       if constexpr (FUSED) {
-        const int row = (col / 8) * n * 8 + (tok / 8) * 64 + (col % 8) * 8 + tok % 8;
+        const int row = (col / 8) * ((n + 7) / 8) * 64 + (tok / 8) * 64 + (col % 8) * 8 + tok % 8;
         left = (size_t)row * Sp + s0 + seg;
       }
       *reinterpret_cast<uint4*>(Lt8 + left) = *reinterpret_cast<const uint4*>(sT + col * TSTR + seg);
@@ -215,9 +225,12 @@ inline bool hasGrouped8(int Cm, int o, int k) {
 inline void runPlain8(const float* msa, const half* lnIn, const float* lnS, const float* lnO,
                       const half* wl, const half* wr, const float* mask,
                       uint8_t* Lt8, uint8_t* Rt8, int S, int Sp, int n, int Cm, float scale8, bool fused = false) {
-  const dim3 grid((unsigned)n, (unsigned)((Sp + R - 1) / R));
+  const dim3 grid((unsigned)(fused ? ((n + 7) / 8) * 8 : n), (unsigned)((Sp + R - 1) / R));
   if (fused) {
-    inK8<64, 32, true, 0, true><<<grid, 128, SMEM8<64, 32>, STREAM>>>(msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
+    if (lnIn)
+      inK8<64, 32, true, 0, true><<<grid, 128, SMEM8<64, 32>, STREAM>>>(msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
+    else
+      inK8<64, 32, false, 0, true><<<grid, 128, SMEM8<64, 32>, STREAM>>>(msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
   } else if (Cm == 128) {
     inK8<128, 32, true><<<grid, 128, SMEM8<128, 32>, STREAM>>>(msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
   } else if (lnIn) {

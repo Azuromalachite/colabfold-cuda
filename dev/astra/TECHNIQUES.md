@@ -9029,3 +9029,81 @@ and the full rerun passed. The initial difference remains unexplained.
 | 1200 | 23465.00 | 11522.95 | 13659.55 | 8571.10 | 12203.00 |
 | 1400 | 33648.50 | 16224.00 | 19302.15 | 11808.40 | 17153.10 |
 | Geomean | | 1.95140× | 1.66258× | 2.46612× | 1.79493× |
+
+### Partial token and alignment tiles in fused FP8 outer products
+
+The packed left operand now rounds its token pitch up to eight.
+Extra threads zero the unused rows before reading any input. The right
+operand and the output still have exactly n tokens. Both inputs use
+the same depth rounded up to 128. Check the combined allocation against
+the scratch budget before selecting the fused kernel.
+
+On the 114-SM H100 the same contraction can now take a precomputed
+normalization or compute it in the projection. The shape range is
+200–4,096 tokens and 256–1,024 MSA rows, with the previous channel,
+precision and model checks. The change applies to both FP8 modes.
+The seven regular lengths at depth 1,024 already used the fused
+kernel with precomputed normalization.
+
+The isolated test filled the packed left buffer with 0xff before
+projection. All 108 combinations of six lengths, nine depths and two
+normalization paths matched the cuBLASLt reference byte for byte.
+The geometric mean speedup over that reference was 1.395× from
+projection through residual update. Separate kernel tests at depth
+1,024 also matched at 2,048 and 4,096 tokens, with speedups of 1.174×
+and 1.159×. Those two sizes stay outside the seven-length results.
+
+For the comparison with f91bf5b6, run two persistent workers at
+261, 404, 425 and 426 tokens. Warm each once, then run ABBA BAAB.
+For each length take the median of four paired time ratios, then
+the geometric mean across lengths. All 304 files matched the parent.
+The same hashes also matched the earlier comparison with 8cc893d3.
+
+| Model | FP8 mode | Trunk speedup | Whole fold speedup |
+|---|---|---:|---:|
+| AF3 | Default | 1.00769× | 1.00370× |
+| AF3 | Approximate | 1.00864× | 1.00443× |
+| OpenBind-0 | Default | 1.00873× | 1.00214× |
+| OpenBind-0 | Approximate | 1.01278× | 1.00302× |
+
+Whole fold uses internal time for AF3 and wall time for OpenBind-0.
+These small timing differences apply to the four partial tiles.
+The regular seven lengths below serve as controls.
+
+A second test kept the MSA pitch rounded to 64 and let TMA zero-fill
+the final partial tile. At 261, 400, 600, 801 and 1,272 tokens, both
+normalization paths matched the reference for depths 257, 320, 513,
+576, 769, 832, 960 and 1,024. Across the 70 cases with a partial tile,
+the smaller allocation gave 0.9895× the speed of explicit padding.
+Keep explicit padding when the scratch allocation fits.
+
+Across both models and all four modes the 1,064 seven-length output
+files matched f91bf5b6. The AF3, AF2 and ESMFold2 checks passed.
+The eight-seed ligand comparisons matched 123 files in each
+approximate mode.
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 418.07 | 479.82 | 375.73 | 462.99 |
+| 400 | 1643.77 | 925.90 | 1080.38 | 759.54 | 1057.25 |
+| 600 | 3106.51 | 1678.61 | 1940.26 | 1343.79 | 1812.46 |
+| 800 | 5164.52 | 2706.39 | 3133.48 | 2085.16 | 2874.79 |
+| 1000 | 7938.60 | 4011.36 | 4654.94 | 2990.10 | 4239.74 |
+| 1200 | 11492.65 | 5763.00 | 6716.67 | 4210.25 | 6088.27 |
+| 1400 | 16152.59 | 7880.44 | 9304.82 | 5641.72 | 8391.57 |
+| Geomean | | 1.87928× | 1.61716× | 2.40618× | 1.73854× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 550.70 | 622.20 | 505.10 | 610.40 |
+| 400 | 2683.30 | 1416.40 | 1661.90 | 1188.20 | 1641.60 |
+| 600 | 5493.60 | 2822.55 | 3326.95 | 2278.70 | 3090.25 |
+| 800 | 9790.20 | 4890.90 | 5802.55 | 3804.00 | 5331.05 |
+| 1000 | 15623.00 | 7685.90 | 9094.90 | 5791.05 | 8169.05 |
+| 1200 | 23465.00 | 11550.80 | 13681.60 | 8594.30 | 12180.35 |
+| 1400 | 33648.50 | 16256.50 | 19303.40 | 11827.90 | 17136.30 |
+| Geomean | | 1.95204× | 1.66184× | 2.46184× | 1.79323× |

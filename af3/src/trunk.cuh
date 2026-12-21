@@ -1589,14 +1589,17 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   // Keep the existing E4M3 inputs and FP16 intermediate. The fused
   // kernel adds each 128-row partial in FP32 before rounding to half.
   static const bool allowFused8 = !getenv("AF3_DISABLE_OPM_FUSED8");
-  const bool fuse8 = opm8 && allowFused8 && tin90::af3 && Sp8 <= 1024 &&
-      lnGiven && !sharded(t) && tri90::smCount() == 114 && n >= 200 && n <= 1400 &&
-      n % 8 == 0 && Sp8 % 128 == 0 && !hasW(pre + ".rightProjectionBias") &&
-      opm8Fused90::canRun(t.p16, n, S, Cm, O, C);
+  const int fusedSp8 = ((S + 127) / 128) * 128, nPad8 = ((n + 7) / 8) * 8;
+  const bool fuse8 = opm8 && allowFused8 && tin90::af3 && S <= 1024 && n <= 4096 &&
+      !sharded(t) && tri90::smCount() == 114 && !hasW(pre + ".rightProjectionBias") &&
+      opm8Fused90::canRun(t.p16, n, S, Cm, O, C) &&
+      roomFor((size_t)(nPad8 + n) * O * fusedSp8, {"opm.lr8"});
+  if (fuse8) Sp8 = fusedSp8;
+  const int leftRows8 = fuse8 ? nPad8 : n;
   bool fusedIn = false;
   if constexpr (std::is_same_v<T, half>)
     fusedIn = !opm8 && !lnGiven && gopm::hasPlain(Cm, O) && !hasW(pre + ".leftProjectionBias");
-  const int Sp16 = ((S + 63) / 64) * 64, nPad8 = ((n + 7) / 8) * 8;
+  const int Sp16 = ((S + 63) / 64) * 64;
   const size_t paddedLR = (size_t)(nPad8 + n) * O * Sp16;
   const bool fuse16 = std::is_same_v<T, half> && !opm8 && lnGiven && tin90::af3 && !sharded(t)
                     && !hasW(pre + ".leftProjectionBias") && !hasW(pre + ".rightProjectionBias")
@@ -1608,8 +1611,8 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   T* L = lr; T* R = lr ? lr + (fuse16 ? (size_t)nPad8 * O * Sp16 : rows * O) : nullptr;
   if (opm8) {
     if constexpr (std::is_same_v<T, half>) {
-      uint8_t* lr8 = scratch<uint8_t>("opm.lr8", (size_t)2 * n * O * Sp8);
-      Lt8 = lr8; Rt8 = lr8 + (size_t)n * O * Sp8;
+      uint8_t* lr8 = scratch<uint8_t>("opm.lr8", (size_t)(leftRows8 + n) * O * Sp8);
+      Lt8 = lr8; Rt8 = lr8 + (size_t)leftRows8 * O * Sp8;
       std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
                                                            {pre + ".rightProjection", Cm * O, false}});
       gopm::runPlain8(t.msa, lnGiven,
@@ -1682,7 +1685,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   if constexpr (std::is_same_v<T, half>) {
     if (fuse8) {
       const int shift = (int)std::ceil(std::log2((double)S / 32));
-      opm8Fused90::run(Lt8, Rt8, Wh(pre + ".outputW"), W(pre + ".outputB"), norm, pairBase(t), n, n, Sp8,
+      opm8Fused90::run(Lt8, Rt8, Wh(pre + ".outputW"), W(pre + ".outputB"), norm, pairBase(t), n, nPad8, Sp8,
                         std::ldexp(1.f, -shift - 4), std::ldexp(1.f, shift), after);
       return;
     }
