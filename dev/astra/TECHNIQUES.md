@@ -9187,3 +9187,71 @@ agreement and give no evidence about relative chain placement.
 | 1200 | 23465.00 | 11561.40 | 13669.25 | 8567.35 | 12233.30 |
 | 1400 | 33648.50 | 16195.00 | 19304.45 | 11684.45 | 17159.00 |
 | Geomean | | 1.95079× | 1.66204× | 2.48996× | 1.79120× |
+
+### Align FP8 triangle inputs and overlap single attention with the grid
+
+On the 114-SM H100, round the input stride to a multiple of 64 bytes
+for FP8 triangle planes at odd multiples of 16 starting at 545 tokens.
+This follows WARP C194. The logical plane size and BF16 output stride
+stay unchanged. The 608-wide plane also uses this layout except on the
+OpenBind-0 approximate path. Set `AF3_DISABLE_TRI_PITCH64=1` to opt out.
+
+At 19 and 22 query tiles (1153–1216 and 1345–1400 tokens), launch single
+attention after the incoming triangle output. The previous revision
+already did this at 22 tiles in 8-bit approximate mode. Set
+`AF3_DISABLE_LONG_LATE=1` to restore the earlier launch at both lengths.
+
+The seven-length suite matched all 1,064 output files from the parent.
+AF2, AF3 and ESMFold2 passed their regression tests. The eight-seed
+ligand checks matched 123 files in each approximate mode.
+
+#### Paired timing checks
+
+Each row reports mean warm milliseconds from two runs per arm. AF3
+uses the internal timer with ten recycles. OpenBind-0 uses wall time
+with three. The two FP8 lengths test the overlap of both changes on a
+build with the same FP8 dispatch. The 16-bit runs use the final build.
+All 19 output files matched in each case.
+
+| Model | Tokens | Mode | Parent | Candidate | Wins |
+|---|---:|---|---:|---:|---:|
+| AF3 | 1168 | 8-bit approx | 8979.60 | 8686.00 | 2/2 |
+| AF3 | 1168 | 8-bit | 11425.40 | 11159.55 | 2/2 |
+| AF3 | 1200 | 16-bit approx | 12212.95 | 12174.20 | 2/2 |
+| AF3 | 1200 | 16-bit | 13683.55 | 13663.35 | 2/2 |
+| AF3 | 1360 | 8-bit approx | 12220.70 | 11817.25 | 2/2 |
+| AF3 | 1360 | 8-bit | 16093.65 | 15488.75 | 2/2 |
+| AF3 | 1400 | 16-bit | 19338.70 | 19304.80 | 2/2 |
+| OB0 | 1168 | 8-bit approx | 4668.97 | 4552.62 | 2/2 |
+| OB0 | 1168 | 8-bit | 5740.13 | 5614.65 | 2/2 |
+| OB0 | 1200 | 16-bit approx | 6087.24 | 6080.64 | 2/2 |
+| OB0 | 1200 | 16-bit | 6726.08 | 6730.66 | 0/2 |
+| OB0 | 1360 | 8-bit approx | 6103.75 | 5905.75 | 2/2 |
+| OB0 | 1360 | 8-bit | 7779.10 | 7566.78 | 2/2 |
+| OB0 | 1400 | 16-bit | 9348.26 | 9344.72 | 1/2 |
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 420.12 | 474.75 | 374.84 | 464.09 |
+| 400 | 1643.77 | 954.55 | 1085.30 | 748.34 | 1057.02 |
+| 600 | 3106.51 | 1682.72 | 1964.56 | 1347.76 | 1823.07 |
+| 800 | 5164.52 | 2711.74 | 3152.25 | 2058.83 | 2914.65 |
+| 1000 | 7938.60 | 4019.20 | 4673.37 | 2988.95 | 4231.85 |
+| 1200 | 11492.65 | 5759.64 | 6749.47 | 4205.04 | 6068.74 |
+| 1400 | 16152.59 | 7864.91 | 9325.29 | 5618.91 | 8342.50 |
+| Geomean | | 1.86879× | 1.61178× | 2.41743× | 1.73585× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 550.60 | 624.50 | 490.50 | 611.10 |
+| 400 | 2683.30 | 1421.00 | 1664.10 | 1157.20 | 1641.10 |
+| 600 | 5493.60 | 2827.40 | 3330.05 | 2277.30 | 3099.80 |
+| 800 | 9790.20 | 4903.10 | 5814.40 | 3754.30 | 5327.65 |
+| 1000 | 15623.00 | 7686.50 | 9090.35 | 5785.40 | 8158.10 |
+| 1200 | 23465.00 | 11537.05 | 13637.45 | 8549.80 | 12160.35 |
+| 1400 | 33648.50 | 16207.10 | 19304.35 | 11691.10 | 17101.60 |
+| Geomean | | 1.95117× | 1.66082× | 2.49275× | 1.79367× |

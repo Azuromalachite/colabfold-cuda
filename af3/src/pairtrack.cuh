@@ -1304,13 +1304,18 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       // Adapted from Opus 22c280a0. Align the two input rows to 128
       // bytes, leaving the tensor extents and product plane untouched.
       int pitch = np8;
-      if (C == 128 && tin90::useFold(n) && n >= 640 && PAIR16 && into(pair) == pair &&
+      if (C == 128 && tin90::useFold(n) && n >= (f8 ? 545 : 640) && PAIR16 && into(pair) == pair &&
           hopperKernels() && tri90::smCount() == 114 && !getenv("AF3_DISABLE_TRI_PITCH")) {
         if (!f8) pitch = (np8 + 63) / 64 * 64;
         else if (np8 == 1200) pitch = 1280;
 #ifdef LF_AF3_RING
         // WARP C123. Pad only the input stride and keep the BF16 result compact.
         else if (np8 == 800 && fl90::approx) pitch = 896;
+        // WARP C194. A 64-byte row pitch avoids split input reads on
+        // odd 16-wide FP8 planes. Keep the compact BF16 output stride.
+        else if ((np8 % 32 || (np8 == 608 && !fl90::obScale32)) &&
+                 !getenv("AF3_DISABLE_TRI_PITCH64"))
+          pitch = (np8 + 63) / 64 * 64;
 #endif
       }
       const size_t abStride = (size_t)pitch * np8;
@@ -2538,10 +2543,13 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       !getenv("AF3_DISABLE_LATE_SINGLE")) {
     bool delay = n <= 1024;
 #ifdef LF_AF3_RING
-    // At 22 query tiles the persistent single attention competes
-    // with the first product. Start it alongside grid attention.
-    if (n > 1344 && n <= 1400 && fl90::approx && fp8TriHopper() && !getenv("AF3_DISABLE_LONG_LATE"))
-      delay = true;
+    // At 19 and 22 query tiles single attention competes with the
+    // first product. Start it alongside grid attention instead.
+    if (n > 1024 && n <= 1400 && !getenv("AF3_DISABLE_LONG_LATE")) {
+      const bool tiles19 = n > 1152 && n <= 1216;
+      const bool tiles22 = n > 1344;
+      delay = tiles19 || tiles22;
+    }
 #endif
     tin90::LNH.afterTriangles = delay;
   }
