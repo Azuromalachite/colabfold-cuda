@@ -8709,3 +8709,109 @@ only. Six of seven lengths do not use the changed path.
 | 1200 | 23465.00 | 11579.00 | 13657.30 | 8815.05 | 12230.15 |
 | 1400 | 33648.50 | 16325.50 | 19240.45 | 12134.55 | 17155.75 |
 | Geomean | | 1.94116× | 1.66365× | 2.41389× | 1.79148× |
+
+### Fused template blocks and overlapping FP8 projection stores
+
+Fable #556 and WARP c3bfe0b2 showed how to run the template stack
+through the fused pair kernels. On the 114-SM H100, use this path
+only for eligible 200–1,400-token FP8 `--approx` protein jobs with
+no real template in any slot. A real template anywhere in a job
+keeps every slot on the original path. Set `AF3_TMPL_PAD=0` to
+disable the change.
+
+The stack still reads the evolving pair query and computes the
+learned updates, repeat weights and output normalization. Store
+each 64-channel row as two bfloat16 copies in its float32 buffer.
+Duplicate hidden triangle channels and normalization parameters.
+Zero-pad each 16-wide attention head to 32 and multiply Q by √2.
+Scale the transition's linear branch by 1/32 and its down weights
+by 32 to protect the FP8 hidden activation from clipping. Casting
+and accumulation change rounding.
+
+For one-wave FP8 diffusion projections, each warpgroup now packs
+its result into its own retired weight stripes after the final
+WGMMA wait. Use a 128-thread barrier to start a TMA store as soon
+as a 64-row panel is ready. Keep the 112-row tile's original stores.
+The projection-only experiment matched all 19 files in all 56
+model, size and precision cases. In four paired runs per size
+at 400–1,400 tokens it improved diffusion by 0.34% for OpenBind-0
+and 0.18% for AF3. Whole-fold changes were under 0.05% on that
+paired comparison.
+
+#### Isolated template timing
+
+The same binary ran with padding disabled and enabled in alternating
+order. Entries give the median paired time saved in milliseconds.
+The geometric mean of per-size median ratios was 1.01435× for
+OpenBind-0 wall time and 1.01565× for AF3 internal time.
+
+| Tokens | Pairs per model | OB0 wall | AF3 internal |
+|---:|---:|---:|---:|
+| 200 | 4 | −0.12 | 3.05 |
+| 400 | 4 | 9.68 | 18.90 |
+| 600 | 2 | 42.38 | 30.75 |
+| 800 | 4 | 23.08 | 62.15 |
+| 1000 | 2 | 41.12 | 108.25 |
+| 1200 | 2 | 67.98 | 161.25 |
+| 1400 | 4 | 93.30 | 249.80 |
+
+#### Within-chain checks
+
+Each chain is a separate crop of 5CAJ chain A. We aligned each
+chain independently using Cα coordinates. Values are median RMSD
+in Å over five seeds and five samples per seed. The stock spread
+pairs adjacent seeds cyclically. Parent and padded compare with
+stock at matching seed and sample. The final column refits the
+padded comparison on residues with stock Cα pLDDT ≥70.
+
+| Model | Tokens | Chains | Stock spread | Parent | Padded | Padded ≥70 |
+|---|---:|---:|---:|---:|---:|---:|
+| OB0 | 200 | 1 | 0.441 | 0.084 | 0.080 | 0.061 |
+| OB0 | 416 | 2 | 2.321 | 0.323 | 0.388 | 0.079 |
+| OB0 | 1400 | 7 | 1.497 | 1.001 | 0.989 | 0.286 |
+| AF3 | 200 | 1 | 0.378 | 0.136 | 0.137 | 0.128 |
+| AF3 | 416 | 2 | 1.864 | 1.048 | 0.621 | 0.082 |
+| AF3 | 1400 | 7 | 1.478 | 1.105 | 1.077 | 0.336 |
+
+At 1,400 tokens, comparing padded directly with parent, median
+whole-assembly RMSD was 9.24 Å for OB0 and 11.53 Å for AF3.
+Among within-chain pairs less than 15 Å apart with both parent
+Cα pLDDT scores ≥70, 99.71% and 99.87% of distances respectively
+changed by less than 1 Å. These synthetic tests leave interface
+accuracy unresolved.
+
+#### Combined sweep
+
+All 14 FP8 approximate cases matched the isolated template build.
+The other 42 cases matched a71fd843 byte for byte. Interleaving
+a real 5CAJ template plus three empty slots with an empty-only
+job preserved all 19 real-template files in both models. AF3,
+AF2 and ESMFold2 gates passed. Both eight-seed ligand checks
+matched all 123 files. Runs used five samples and 200 diffusion
+steps throughout the seven-size benchmark.
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 419.38 | 475.77 | 381.05 | 463.79 |
+| 400 | 1643.77 | 928.48 | 1082.32 | 756.92 | 1056.34 |
+| 600 | 3106.51 | 1715.03 | 1938.63 | 1345.78 | 1814.27 |
+| 800 | 5164.52 | 2718.33 | 3146.43 | 2089.49 | 2885.63 |
+| 1000 | 7938.60 | 4032.36 | 4673.55 | 3002.40 | 4247.22 |
+| 1200 | 11492.65 | 5789.08 | 6737.53 | 4234.91 | 6083.56 |
+| 1400 | 16152.59 | 7922.01 | 9324.65 | 5662.58 | 8334.78 |
+| Geomean | | 1.86677× | 1.61582× | 2.39665× | 1.73858× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 552.30 | 622.90 | 510.00 | 608.50 |
+| 400 | 2683.30 | 1424.00 | 1662.70 | 1188.30 | 1636.50 |
+| 600 | 5493.60 | 2838.45 | 3321.40 | 2281.65 | 3090.95 |
+| 800 | 9790.20 | 4920.15 | 5795.30 | 3821.70 | 5332.90 |
+| 1000 | 15623.00 | 7733.85 | 9085.85 | 5828.25 | 8192.35 |
+| 1200 | 23465.00 | 11593.15 | 13649.90 | 8642.70 | 12243.00 |
+| 1400 | 33648.50 | 16335.15 | 19270.85 | 11870.80 | 17132.60 |
+| Geomean | | 1.94243× | 1.66334× | 2.45085× | 1.79269× |

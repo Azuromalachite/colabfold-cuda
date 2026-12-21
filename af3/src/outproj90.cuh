@@ -98,17 +98,26 @@ __device__ __forceinline__ void project(const CtP& p, int n0, int m0) {
       for (int i = 0; i < BM / 2; ++i) acc[i] += tmp[1][i];
     }
   }
-  __syncthreads();
-
+  // At 112 rows the pack is too short to hide the extra TMA commits.
+  constexpr bool localStore = CHAIN && BM != 112;
   constexpr int NBLK = (BM + 63) / 64;
-  uint8_t* sOutBase = sm + wg * (NBLK * 8192);
+  // After wait<0>, each warpgroup can reuse its own 64x128 weight
+  // stripe in each retired stage. No other group reads that stripe.
+  static_assert(NBLK <= ST);
+  if constexpr (localStore) {
+    asm volatile("barrier.cta.sync %0, 128;" :: "r"(wg + 1) : "memory");
+  } else {
+    __syncthreads();
+  }
+  constexpr int stride = localStore ? WB : 8192;
+  uint8_t* sOutBase = sm + wg * (localStore ? 8192 : NBLK * 8192);
   const int mtx = lane >> 3;
   const uint32_t gran = (uint32_t)(2 * wiw + (mtx & 1));
   const float al = p.alpha;
 #pragma unroll
   for (int rb = 0; rb < NBLK; ++rb) {
     const int rOff = rb * 64, rLim = (BM - rOff) < 64 ? (BM - rOff) : 64, n16 = rLim >> 4;
-    const uint32_t sO_u = smem_u32(sOutBase + rb * 8192);
+    const uint32_t sO_u = smem_u32(sOutBase + rb * stride);
 #pragma unroll
     for (int c2 = 0; c2 < 4; ++c2) {
       if (c2 < n16) {
@@ -128,6 +137,19 @@ __device__ __forceinline__ void project(const CtP& p, int n0, int m0) {
       const int srow = 16 * n16 + (lane & 7);
       stsm_x2_t(sO_u + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), hA0, hB0);
     }
+    if constexpr (localStore) {
+      // Start the transfer while the next panel is being packed.
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      asm volatile("barrier.cta.sync %0, 128;" :: "r"(wg + 1) : "memory");
+      if (wiw == 0 && lane == 0) {
+        tma_store_2d(rLim == 64 ? &p.tmOut64 : &p.tmOutTail, sOutBase + rb * stride, n0 + wg * 64, m0 + rOff);
+        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+      }
+    }
+  }
+  if constexpr (localStore) {
+    if (wiw == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+    return;
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
