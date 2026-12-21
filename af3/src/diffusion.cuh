@@ -4297,7 +4297,7 @@ inline PreGWBound preGWeightBound(const half* W, const half* bias, int M, int K)
 inline bool preGF16Active() {
 #if defined(LF_FL90) && !defined(LF_EF2_BUILD)
   static const bool on = !(getenv("AF3_PRE_G_F16") && !atoi(getenv("AF3_PRE_G_F16")));
-  return on && hopperKernels() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  return on && lfmath::allowApprox() && hopperKernels() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 #else
   return false;
 #endif
