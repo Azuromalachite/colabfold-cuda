@@ -2165,9 +2165,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
     return w8;
   };
-  // Seven 144-row tiles fill 112 CTAs on short OpenBind-0 monomers.
+  // Seven 144-row tiles fill 112 CTAs on short monomers.
   // Leave complexes on the original path to preserve interface confidence.
-  const bool shortScaled = fl90::obScale32 && tokenQkv && fp8TriHopper() &&
+  const bool shortMono = fl90::approx && tokenQkv && fp8TriHopper() &&
       std::is_same_v<T, half> && I == 1536 && rows144 == 7 && krows == 5 * n &&
       ldr % 8 == 0 && ldn % 8 == 0 && !getenv("AF3_DISABLE_SCALED_QKV") &&
       !getenv("AF3_DISABLE_MIX144") && !getenv("AF3_DISABLE_SHORT_SCALED") &&
@@ -2175,8 +2175,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         const int* ids = M.i("batch.asymId");
         return std::all_of(ids + 1, ids + n, [ids](int id) { return id == ids[0]; });
       }();
-  // The first block lacks a previous residual update. Keep its original
-  // projection and use the fused writer for the remaining blocks.
+  // Use the compact residual and signed QKV for the four-tile band.
+  // The first block still uses the original projection.
+  const bool shortCompact = shortMono && n >= 193 && n <= 201 && !getenv("AF3_DISABLE_SHORT_COMPACT") &&
+      !getenv("AF3_DISABLE_BF16_RESIDUAL") && !getenv("AF3_DISABLE_MIX_WIDE");
+  const bool shortScaled = shortMono && fl90::obScale32 && !shortCompact;
   const bool useHybrid = !shortScaled && AF3_HYBRID_QKV && std::is_same_v<T, half> && fp8TriHopper() &&
                          (chain || (persistentQkv && qkvRows == 14)) && !noResidual &&
                          ldr % 4 == 0 && ldn % 4 == 0;
@@ -2210,7 +2213,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   // final output use FP32. Every intervening residual has one layout.
 #ifdef LF_AF3_RING
   const bool compact = fl90::approx && tin90::af3 && std::is_same_v<T, half> &&
-      NS == 5 && C == 768 && n >= 384 && n <= 1400 && krows == 5 * n &&
+      NS == 5 && C == 768 && (n >= 384 || shortCompact) && n <= 1400 && krows == 5 * n &&
       !tok && !shardedQ && !noResidual && !ADA_RAW && !useHybrid && !anyUp &&
       ldr % 4 == 0 && ldn % 4 == 0 && hopperKernels() && tri90::smCount() == 114 &&
       !getenv("AF3_DISABLE_BF16_RESIDUAL");
@@ -2223,7 +2226,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool mix28 = rows144 == 28 && I == 1536 && !getenv("AF3_DISABLE_QKV144") &&
       !getenv("AF3_DISABLE_MIX28");
   const bool mixQkv = shortScaled || (compact && fp8TriHopper() && tokenQkv &&
-      (transposeQkv || mix28) && rows144 >= 14 && !getenv("AF3_DISABLE_MIX144"));
+      (shortCompact || ((transposeQkv || mix28) && rows144 >= 14)) && !getenv("AF3_DISABLE_MIX144"));
   const bool mixWide = mixQkv && ldr % 8 == 0 && ldn % 8 == 0 && !getenv("AF3_DISABLE_MIX_WIDE");
   const bool scaledQkv = shortScaled || (mixWide && !getenv("AF3_DISABLE_SCALED_QKV"));
   // The compact --approx path has a signed activation
@@ -2428,7 +2431,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 // are sensitive to rounding the stored Q and K.
                 static const bool packed = !getenv("AF3_DISABLE_VT_QK8") && !getenv("AF3_DISABLE_VT_WIDE");
                 static const bool longQK = !getenv("AF3_DISABLE_VT_LONG_QK8");
-                if (fl90::obScale32 && packed && !kqNorm && !qkvOnly && (n <= 21 * 64 || longQK) && (b < 6 || b > 8))
+                if (!shortCompact && fl90::obScale32 && packed && !kqNorm && !qkvOnly && (n <= 21 * 64 || longQK) && (b < 6 || b > 8))
                   vtQK = scratch<uint8_t>("dt.vtQK", grows * 2048);
                 dgemm90::launchScaledQkv144<true, true>(mixInput, w8.first, mixScale, w8.second, qkvg,
                     (int)grows, vt, n, vtQK, vtQK ? W(B + ".qBias") : nullptr);

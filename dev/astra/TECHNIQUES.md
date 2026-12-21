@@ -8496,3 +8496,102 @@ moved from 2.38436× to 2.38189×.
 | 1200 | 23465.00 | 11565.35 | 13660.00 | 8851.30 | 12208.10 |
 | 1400 | 33648.50 | 16326.20 | 19342.30 | 12193.25 | 17120.20 |
 | Geomean | | 1.94652× | 1.66359× | 2.38189× | 1.79300× |
+
+### Compact residuals in the four-tile monomer band
+
+For a 193–201 token monomer, five samples give 976–1,008 padded
+rows. Seven 144-row tiles times 16 column groups cover 112 SMs.
+The 8-bit `--approx` path on 114-SM Hopper now retains the BF16
+residual, normalizes into signed bytes with per-row scales and
+uses the signed QKV projection after block zero. Store Q and K
+as half. Transpose V only when samples align on eight positions.
+The first block still uses its original projection. Keep the
+original paths for complexes and for other precision modes.
+Use `AF3_DISABLE_SHORT_COMPACT=1` to reproduce the earlier path.
+
+At 200 tokens, 12 warm pairs on the H100 PCIe against e338d8e5
+all favored the new path for both models. OB0 wall time averaged
+394.07 → 383.15 ms and AF3 internal time 540.77 → 513.79 ms.
+With the old E4M3 QKV still active, the compact residual and
+normalization saved 7.32 ms of OB0 diffusion time. Switching QKV
+to signed bytes saved another 3.12 ms in a separate comparison.
+AF3 starts with a different projection. Its combined move to
+compact state and scaled E4M3 saved 24.19 ms in diffusion. Adding
+signed QKV alone saved a median 3.40 ms but cost 0.84 ms on
+average, including one 329.9 ms sample. Reversing the start order
+in a second 24 pairs saved 2.75 ms median and 2.06 ms mean.
+
+Three alternate attention grids at 200 tokens, half Q/K and
+transposed V preserved the outputs. With 224-element bias stride,
+80 blocks per grid reduced kernel time from 9.66 to 9.37 µs,
+112 from 9.38 to 9.12 and 160 from 9.60 to 9.33. Full-fold
+diffusion results varied by model. Leave all three out.
+
+A separate signed normalization probe kept all BF16 state bytes,
+signed activations and FP32 row scales unchanged. One warp per
+sample needed 72 registers instead of 32 and reached 0.974×
+over the seven lengths. Sharing FP32 gate, scale and shift in a
+480-thread block reached 0.919×. With the production conditioning
+strides, reusing registers across two, three or five samples gave
+0.956×, 0.915× and 0.893×. Padding both row strides by 256 half
+elements gave 1.0003×. Keep one 96-thread block per sample and token.
+
+#### Short-input comparisons against e9f7bdae
+
+Median paired savings are OB0 wall time or AF3 internal time with
+five samples and 200 diffusion steps. Use 12 pairs at 200 tokens
+and four at each other length. Both models kept identical files at
+192 and 202 tokens. Within the new range, disabling the short path
+restored all 19 parent files for the first seed in each case.
+
+For five seeds and five samples per seed, align each monomer's Cα
+coordinates to stock. Compare adjacent stock seeds cyclically.
+Report the median RMSD across 25 fits in Å and the mean change in
+Cα pLDDT. AF3 moves farther from stock than the previous build at
+each of these lengths. The median stays below stock seed variation.
+
+| Model | Tokens | Saved ms | Stock seed spread | Parent RMSD | New RMSD | New Δ pLDDT |
+|---|---:|---:|---:|---:|---:|---:|
+| OB0 | 193 | 11.57 | 0.347 | 0.121 | 0.079 | −0.020 |
+| OB0 | 196 | 6.89 | 0.398 | 0.117 | 0.069 | −0.026 |
+| OB0 | 200 | 9.50 | 0.441 | 0.108 | 0.076 | +0.322 |
+| OB0 | 201 | 5.09 | 0.428 | 0.123 | 0.103 | +0.369 |
+| AF3 | 193 | 38.35 | 0.273 | 0.032 | 0.133 | −0.250 |
+| AF3 | 196 | 32.50 | 0.355 | 0.030 | 0.124 | −0.229 |
+| AF3 | 200 | 28.85 | 0.378 | 0.039 | 0.141 | −0.292 |
+| AF3 | 201 | 32.55 | 0.413 | 0.040 | 0.143 | −0.445 |
+
+AF3, AF2 and ESMFold2 checks passed. Both 8-bit and 16-bit
+approximate ligand audits matched all 123 files from eight seeds.
+These ligand inputs bypass the short monomer projection. Across
+the seven standard lengths, 54 of 56 cases were byte-identical
+to e9f7bdae. Only 8-bit approximate results at 200 tokens changed.
+Both matched the independent prototype. In this mode the AF3
+geomean rose from 2.38189× to 2.39828×. The OB0 geomean rose
+from 2.35194× to 2.35710×.
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 419.46 | 476.96 | 379.91 | 468.98 |
+| 400 | 1643.77 | 929.20 | 1082.54 | 769.60 | 1058.35 |
+| 600 | 3106.51 | 1684.50 | 1936.70 | 1367.68 | 1814.19 |
+| 800 | 5164.52 | 2713.96 | 3141.47 | 2127.84 | 2876.08 |
+| 1000 | 7938.60 | 4020.49 | 4664.19 | 3061.86 | 4233.91 |
+| 1200 | 11492.65 | 5770.79 | 6723.31 | 4319.23 | 6085.50 |
+| 1400 | 16152.59 | 7892.43 | 9322.02 | 5830.17 | 8345.79 |
+| Geomean | | 1.87437× | 1.61680× | 2.35710× | 1.73656× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 549.30 | 622.50 | 509.80 | 614.50 |
+| 400 | 2683.30 | 1423.00 | 1666.20 | 1223.30 | 1636.30 |
+| 600 | 5493.60 | 2835.50 | 3321.25 | 2337.60 | 3092.40 |
+| 800 | 9790.20 | 4922.80 | 5790.90 | 3908.00 | 5326.75 |
+| 1000 | 15623.00 | 7725.80 | 9079.90 | 5971.55 | 8187.10 |
+| 1200 | 23465.00 | 11576.70 | 13647.85 | 8862.75 | 12224.35 |
+| 1400 | 33648.50 | 16310.80 | 19281.15 | 12197.50 | 17134.55 |
+| Geomean | | 1.94538× | 1.66325× | 2.39828× | 1.79091× |
