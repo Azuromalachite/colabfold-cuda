@@ -2222,11 +2222,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   // The mixed grid fills four waves of 112 blocks with 144 rows.
   const bool mix28 = rows144 == 28 && I == 1536 && !getenv("AF3_DISABLE_QKV144") &&
       !getenv("AF3_DISABLE_MIX28");
-  const bool mixQkv = shortScaled || (compact && fl90::obScale32 && fp8TriHopper() && tokenQkv &&
+  const bool mixQkv = shortScaled || (compact && fp8TriHopper() && tokenQkv &&
       (transposeQkv || mix28) && rows144 >= 14 && !getenv("AF3_DISABLE_MIX144"));
   const bool mixWide = mixQkv && ldr % 8 == 0 && ldn % 8 == 0 && !getenv("AF3_DISABLE_MIX_WIDE");
   const bool scaledQkv = shortScaled || (mixWide && !getenv("AF3_DISABLE_SCALED_QKV"));
-  // Only the compact OpenBind-0 --approx path has a signed activation
+  // The compact --approx path has a signed activation
   // writer. The shorter monomer path still produces E4M3.
   const bool intQkv = scaledQkv && !shortScaled && !getenv("AF3_DISABLE_INT8_QKV");
   float* mixScale = scaledQkv ? scratch<float>("dt.mixScale", prows) : nullptr;
@@ -2243,7 +2243,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   // Above 28 square stripes, cover the first 256 rows with wider tiles.
   const bool mixedTail = grows > 28 * 192 && grows <= 5440;
   const int wave8 = (compact && fp8TriHopper() && tokenQkv && I == 1536 &&
-      (rows144 == 21 || rows144 == 28 || rows144 == 35 || mixedTail || rows144 == 42))
+      (rows144 == 14 || rows144 == 21 || rows144 == 28 || rows144 == 35 || mixedTail || rows144 == 42))
       ? (waveMask & dgemm90::stageMask()) : 0;
   auto launchCompact = [&](auto keep, const T* y, const T* gate, const T* scale, T* out, bool first, float e8) {
     if constexpr (std::is_same_v<T, half>) {
@@ -2423,11 +2423,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 if (!intQkv) ef2sat::e8Sat("QKVG weights", w8.first, 3072 * 768);
               }
               if (intQkv && vt) {
-                // In the signed OpenBind-0 --approx path, blocks 6–8
+                // Keep AF3 Q and K in half precision. OpenBind-0 blocks 6–8
                 // are sensitive to rounding the stored Q and K.
                 static const bool packed = !getenv("AF3_DISABLE_VT_QK8") && !getenv("AF3_DISABLE_VT_WIDE");
                 static const bool longQK = !getenv("AF3_DISABLE_VT_LONG_QK8");
-                if (packed && !kqNorm && !qkvOnly && (n <= 21 * 64 || longQK) && (b < 6 || b > 8))
+                if (fl90::obScale32 && packed && !kqNorm && !qkvOnly && (n <= 21 * 64 || longQK) && (b < 6 || b > 8))
                   vtQK = scratch<uint8_t>("dt.vtQK", grows * 2048);
                 dgemm90::launchScaledQkv144<true, true>(mixInput, w8.first, mixScale, w8.second, qkvg,
                     (int)grows, vt, n, vtQK, vtQK ? W(B + ".qBias") : nullptr);

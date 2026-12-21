@@ -214,7 +214,8 @@ inline void mixed(const uint8_t* x, const uint8_t* w, half* out, int rows, float
 
 template<int K>
 inline void wave(const uint8_t* x, const uint8_t* w, half* out, int rows, float alpha) {
-  if (rows <= 3040) launch<2, 160, false, K, 6, true>(x, w, out, rows, alpha);
+  if (rows <= 2016) launch<2, 112, false, K, 5, true>(x, w, out, rows, alpha);
+  else if (rows <= 3040) launch<2, 160, false, K, 6, true>(x, w, out, rows, alpha);
   else if (rows <= 4032) launch<3, 144, false, K, 5, true>(x, w, out, rows, alpha);
   else if (rows <= 5040) mixed<K>(x, w, out, rows, alpha);
   else if (rows <= 5440) mixed<K, true>(x, w, out, rows, alpha);

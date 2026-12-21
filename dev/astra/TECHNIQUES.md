@@ -8280,3 +8280,119 @@ the separate QKV kernel on the 114-SM card.
 | 1200 | 23465.00 | 11580.40 | 13641.40 | 9172.85 | 12229.15 |
 | 1400 | 33648.50 | 16314.70 | 19276.05 | 12519.40 | 17166.05 |
 | Geomean | | 1.94489× | 1.66306× | 2.30214× | 1.79136× |
+
+### Signed AF3 token projections and the 112-row output schedule
+
+For five-sample protein folds on the 114-SM H100 PCIe, reuse the
+OpenBind-0 signed QKVG projection in AF3 8-bit `--approx`. The
+existing compact residual, row-count and layout checks still apply.
+Block zero uses the original projection. Later blocks quantize
+activations per row and weights per channel, accumulate in S32,
+then scale to half. Feed the transposed E4M3 values to attention
+where available. AF3 keeps Q and K in half. OpenBind-0 retains
+its existing packing rule. Set `AF3_DISABLE_MIX144=1` to disable
+the mixed projection.
+
+At 400 tokens, 2,000 rows fit 18 stripes of 112. Each stripe uses
+six CTAs, each producing 128 channels with two warpgroups. Launch
+108 blocks and preload five weight panels. For output and down,
+carry FP32 accumulators between panels. This changes rounding.
+`AF3_WAVE8_MASK=0` disables the schedule. The output and down
+bits are 1 and 2. At 400 tokens, set both environment controls to
+restore the previous AF3 path. For OpenBind-0 use only the wave mask.
+
+For the output projection, read 2,000 × 768 activation bytes and
+768 × 768 weight bytes and write 2,000 × 768 half values. At
+1.949 TB/s read and 1.986 TB/s write, the no-reuse estimate is
+2.64 µs. Doubling the input width gives 3.73 µs for down. In
+three rotations of 24 sets of weights, median standalone times
+were 5.72 and 8.26 µs versus 7.12 and 9.19 µs for cuBLASLt.
+The six-stage versions took 5.90 and 8.43 µs.
+
+#### Experiments behind the dispatch
+
+At 400 tokens, six consumer warpgroups with a 16-key final tile
+beat one-query attention in isolation by 1.071×. Twelve warm
+OpenBind-0 pairs matched all 19 files, but median diffusion rose
+5.2 ms and wall time rose 7.2 ms. Keep one-query attention.
+
+At 800 tokens, packing AF3 Q/K except in blocks 6–8 saved another
+21.8 ms of diffusion but lowered mean Cα pLDDT by 0.983 relative
+to stock. WARP suggested protecting blocks based on query/key
+weight magnitudes. Restoring the original projection in block 8,
+blocks 6–8, block 3, or blocks 3 and 8 gave changes of −0.939,
+−1.016, −1.051 and −0.846. Keeping all Q/K in half after the
+signed projection gave −0.088. In the same comparison at 1,400
+tokens, the change improved from −1.375 to −0.076.
+
+#### Paired timing against 51916eb6
+
+Interleave warm folds on the same GPU. Each cell reports the
+median paired saving in milliseconds. Use internal time for AF3
+and wall time for OpenBind-0. The comparison at 400 includes both
+new schedules for AF3 and only the projection schedule for OB0.
+For AF3 at 600–1,400, the paired build had only the signed change.
+The combined release sweep matched its 19 outputs at each length.
+
+| Model | Tokens | Pairs | Diffusion saved | Total saved | Speedup |
+|---|---:|---:|---:|---:|---:|
+| AF3 | 400 | 8 | 84.35 | 85.7 | 1.07011× |
+| AF3 | 600 | 4 | 105.15 | 104.1 | 1.04456× |
+| AF3 | 800 | 4 | 134.15 | 132.15 | 1.03404× |
+| AF3 | 1000 | 4 | 195.65 | 201.35 | 1.03364× |
+| AF3 | 1200 | 4 | 302.8 | 317.8 | 1.03581× |
+| AF3 | 1400 | 4 | 308.5 | 293.5 | 1.02401× |
+| OB0 | 400 | 8 | 17.85 | 18.366 | 1.02365× |
+
+#### Five seeds and five samples per seed
+
+Independently align the Cα coordinates of each 200-residue chain.
+The two medians in each cell are RMSD in Å over the whole chain
+and after refitting residues with stock Cα pLDDT ≥70. Stock spread
+compares adjacent seeds with wraparound. The final column is the
+mean Cα confidence change from stock. These synthetic repeats
+measure within-chain variation and do not test interface quality.
+
+| Model | Tokens | Stock spread | Parent vs stock | Candidate vs stock | ΔpLDDT |
+|---|---:|---:|---:|---:|---:|
+| AF3 | 400 | 1.393 / 0.221 | 0.383 / 0.098 | 0.500 / 0.199 | -0.119 |
+| AF3 | 600 | 1.406 / 0.246 | 0.614 / 0.142 | 0.731 / 0.217 | -0.107 |
+| AF3 | 800 | 1.612 / 0.296 | 1.154 / 0.254 | 1.214 / 0.339 | -0.088 |
+| AF3 | 1000 | 1.616 / 0.321 | 1.131 / 0.201 | 1.013 / 0.269 | -0.137 |
+| AF3 | 1200 | 1.944 / 0.375 | 1.556 / 0.326 | 1.537 / 0.431 | -0.080 |
+| AF3 | 1400 | 1.478 / 0.290 | 1.144 / 0.193 | 1.201 / 0.340 | -0.076 |
+| OB0 | 400 | 1.410 / 0.226 | 0.372 / 0.177 | 0.346 / 0.175 | +0.119 |
+
+All seven whole-chain medians stayed below the stock seed spread.
+On the confident subset, AF3 exceeded the stock median at 800,
+1,200 and 1,400 by 0.043, 0.056 and 0.050 Å respectively.
+
+Across both models, 49 of 56 sweep cases matched the parent.
+The seven changed 8-bit approximate folds matched the paired runs.
+The model gates passed and both ligand checks matched 123 files.
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 418.96 | 476.00 | 392.20 | 468.65 |
+| 400 | 1643.77 | 931.44 | 1108.49 | 768.23 | 1061.67 |
+| 600 | 3106.51 | 1686.83 | 1950.54 | 1365.48 | 1819.88 |
+| 800 | 5164.52 | 2722.04 | 3147.39 | 2127.13 | 2883.45 |
+| 1000 | 7938.60 | 4047.59 | 4706.62 | 3071.32 | 4249.44 |
+| 1200 | 11492.65 | 5790.95 | 6733.09 | 4339.95 | 6099.43 |
+| 1400 | 16152.59 | 7905.84 | 9325.83 | 5850.26 | 8353.73 |
+| Geomean | | 1.86970× | 1.60722× | 2.34387× | 1.73284× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 549.30 | 620.00 | 539.80 | 612.30 |
+| 400 | 2683.30 | 1423.90 | 1663.50 | 1208.50 | 1635.10 |
+| 600 | 5493.60 | 2840.45 | 3323.40 | 2318.05 | 3090.30 |
+| 800 | 9790.20 | 4919.00 | 5799.25 | 3899.40 | 5335.50 |
+| 1000 | 15623.00 | 7725.05 | 9069.30 | 5977.80 | 8190.90 |
+| 1200 | 23465.00 | 11578.60 | 13649.55 | 8878.40 | 12233.55 |
+| 1400 | 33648.50 | 16325.50 | 19278.30 | 12240.85 | 17123.90 |
+| Geomean | | 1.94466× | 1.66438× | 2.38436× | 1.79162× |
