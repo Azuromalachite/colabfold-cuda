@@ -1586,6 +1586,13 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     if (opm8) Sp8 = (S + pad8 - 1) / pad8 * pad8;
   }
   // (64 MSA channels to 32 + 32, f16: the LayerNorm, the stacked projection and the mask in one kernel - gopmin.cuh)
+  // Keep the existing E4M3 inputs and FP16 intermediate. The fused
+  // kernel adds each 128-row partial in FP32 before rounding to half.
+  static const bool allowFused8 = !getenv("AF3_DISABLE_OPM_FUSED8");
+  const bool fuse8 = opm8 && allowFused8 && tin90::af3 && Sp8 <= 1024 &&
+      lnGiven && !sharded(t) && tri90::smCount() == 114 && n >= 200 && n <= 1400 &&
+      n % 8 == 0 && Sp8 % 128 == 0 && !hasW(pre + ".rightProjectionBias") &&
+      opm8Fused90::canRun(t.p16, n, S, Cm, O, C);
   bool fusedIn = false;
   if constexpr (std::is_same_v<T, half>)
     fusedIn = !opm8 && !lnGiven && gopm::hasPlain(Cm, O) && !hasW(pre + ".leftProjectionBias");
@@ -1608,7 +1615,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
       gopm::runPlain8(t.msa, lnGiven,
                       lnGiven ? nullptr : W(pre + ".layerNormInputScale"),
                       lnGiven ? nullptr : W(pre + ".layerNormInputOffset"),
-                      Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, 4.f);
+                      Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, 4.f, fuse8);
     }
   } else if (fusedIn) {
     if constexpr (std::is_same_v<T, half>) {
@@ -1673,6 +1680,12 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     }
   }
   if constexpr (std::is_same_v<T, half>) {
+    if (fuse8) {
+      const int shift = (int)std::ceil(std::log2((double)S / 32));
+      opm8Fused90::run(Lt8, Rt8, Wh(pre + ".outputW"), W(pre + ".outputB"), norm, pairBase(t), n, n, Sp8,
+                        std::ldexp(1.f, -shift - 4), std::ldexp(1.f, shift), after);
+      return;
+    }
     if (fuse16) {
       const int shift = (S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
       opm16Fused90::run(L, R, Wh(pre + ".outputW"), W(pre + ".outputB"), norm, pairBase(t), n, nPad8, Sp16,

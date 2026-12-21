@@ -8950,3 +8950,82 @@ mode, including the 40 sample structures per mode.
 | 1200 | 23465.00 | 11583.00 | 13658.30 | 8658.05 | 12197.15 |
 | 1400 | 33648.50 | 16332.60 | 19290.35 | 11915.15 | 17129.70 |
 | Geomean | | 1.94398× | 1.66219× | 2.44874× | 1.79236× |
+
+### Fusing FP8 outer products and the half projection on H100 PCIe
+
+The kernel adapts the persistent schedule from WARP 1d1c1f33. The
+input projection writes the left operand in groups of eight tokens
+by eight channels. The right operand keeps its original order.
+A producer warpgroup supplies three input stages and two weight stages.
+Two consumer warpgroups each handle eight by eight token pairs.
+
+Each consumer processes four right tokens at a time. Two groups of
+four m64n64k32 FP8 products cover 128 MSA rows. The consumer waits
+for the first group, adds its partial in FP32 while the second group
+can still run, then waits for the second group and adds its partial.
+This keeps the accumulation boundaries used by the regular cuBLASLt
+path in the tested shapes. A single running WGMMA accumulator changed
+outputs. The kernel rounds the scaled contraction to FP16 in shared
+memory and projects it with FP16 weights and FP32 accumulation.
+The BF16 residual update preserves the two supported bias orders.
+
+This path applies to unsharded protein AF3 and OpenBind-0 on 114-SM
+Hopper with FP8 outer products and a precomputed LayerNorm. It requires
+200–1,400 tokens in multiples of eight, at least 256 MSA rows, padded
+depth divisible by 128 up to 1,024, a BF16 pair and 64/32/128 channels.
+Set `AF3_DISABLE_OPM_FUSED8=1` before starting the process to compare
+the existing cuBLASLt path. The default and `--approx` modes share
+this schedule.
+
+At seven lengths and seven MSA depths, all 49 synthetic comparisons
+matched the reference output bytes. The geometric mean speedup for
+input projection through residual update was 1.182× at depth 1,024,
+1.452× at 512 and 1.817× at 256. Two separate 1,400-token OB0 memory
+comparisons with `--approx` and 10 ms NVML polling both went from
+11,760 to 11,598 MiB of sampled peak device usage.
+
+#### Paired measurements against the same binary with fusion disabled
+
+Each cell is a geometric mean across seven lengths. Each length uses
+the median of four warm timing ratios from alternating runs. AF3 uses
+internal total time and OB0 uses wall time.
+
+| Model | 8-bit mode | Trunk | End to end |
+|---|---|---:|---:|
+| AF3 | default | 1.00777× | 1.00466× |
+| AF3 | approx | 1.00908× | 1.00659× |
+| OB0 | default | 1.00791× | 1.00431× |
+| OB0 | approx | 1.00855× | 1.00359× |
+
+All 1,064 output files across the two models, four modes and seven
+lengths matched 8cc893d3. The first regression run flagged the two
+served Intellifold2 comparisons against one cold prediction. The
+kernel is disabled for that model. Twelve targeted reruns produced
+the same cold PDB hash as the parent, all 24 served comparisons passed,
+and the full rerun passed. The initial difference remains unexplained.
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 420.07 | 475.86 | 373.82 | 464.58 |
+| 400 | 1643.77 | 928.05 | 1079.82 | 757.93 | 1058.73 |
+| 600 | 3106.51 | 1681.72 | 1940.56 | 1344.46 | 1816.69 |
+| 800 | 5164.52 | 2705.34 | 3167.49 | 2086.37 | 2874.84 |
+| 1000 | 7938.60 | 4010.71 | 4678.63 | 2986.72 | 4229.27 |
+| 1200 | 11492.65 | 5758.77 | 6724.50 | 4210.65 | 6072.83 |
+| 1400 | 16152.59 | 7866.41 | 9331.11 | 5640.49 | 8347.26 |
+| Geomean | | 1.87771× | 1.61458× | 2.40872× | 1.73932× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 550.30 | 621.80 | 502.60 | 609.30 |
+| 400 | 2683.30 | 1419.10 | 1663.90 | 1183.80 | 1636.40 |
+| 600 | 5493.60 | 2825.05 | 3326.75 | 2276.45 | 3091.85 |
+| 800 | 9790.20 | 4904.75 | 5796.60 | 3812.80 | 5316.35 |
+| 1000 | 15623.00 | 7700.05 | 9086.35 | 5788.35 | 8150.65 |
+| 1200 | 23465.00 | 11522.95 | 13659.55 | 8571.10 | 12203.00 |
+| 1400 | 33648.50 | 16224.00 | 19302.15 | 11808.40 | 17153.10 |
+| Geomean | | 1.95140× | 1.66258× | 2.46612× | 1.79493× |

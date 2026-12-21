@@ -92,7 +92,7 @@ inline void runPlain(const float* msa, const float* lnS, const float* lnO, const
 // (scale8 = 4.f covers |v| <= 112.0 with full e4m3 mantissa; zero-padded past S up to Sp).
 // Supports CM=64 (!LN_GIVEN or LN_GIVEN) and CM=128 (LN_GIVEN, e.g. Protenix-2 / OpenDDE).
 template <int CM8, int O> constexpr size_t SMEM8 = (size_t)R * (CM8 * 2 + 16) + (size_t)CM8 * (2 * O * 2 + 16);
-template <int CM8, int O, bool LN_GIVEN, int GROUP_K = 0>
+template <int CM8, int O, bool LN_GIVEN, int GROUP_K = 0, bool FUSED = false>
 __global__ void __launch_bounds__(128, 4)
 inK8(const float* __restrict__ msa, const half* __restrict__ lnIn,
      const float* __restrict__ lnS, const float* __restrict__ lnO,
@@ -195,7 +195,13 @@ inK8(const float* __restrict__ msa, const half* __restrict__ lnIn,
       } else {
         dstRow = (size_t)(tok * O + col) * Sp + s0 + seg;
       }
-      *reinterpret_cast<uint4*>(Lt8 + dstRow) = *reinterpret_cast<const uint4*>(sT + col * TSTR + seg);
+      // Fused L packs each eight-token group by channel. R stays token-major.
+      size_t left = dstRow;
+      if constexpr (FUSED) {
+        const int row = (col / 8) * n * 8 + (tok / 8) * 64 + (col % 8) * 8 + tok % 8;
+        left = (size_t)row * Sp + s0 + seg;
+      }
+      *reinterpret_cast<uint4*>(Lt8 + left) = *reinterpret_cast<const uint4*>(sT + col * TSTR + seg);
       *reinterpret_cast<uint4*>(Rt8 + dstRow) = *reinterpret_cast<const uint4*>(sT + (O + col) * TSTR + seg);
     }
   }
@@ -208,9 +214,11 @@ inline bool hasGrouped8(int Cm, int o, int k) {
 }
 inline void runPlain8(const float* msa, const half* lnIn, const float* lnS, const float* lnO,
                       const half* wl, const half* wr, const float* mask,
-                      uint8_t* Lt8, uint8_t* Rt8, int S, int Sp, int n, int Cm, float scale8) {
+                      uint8_t* Lt8, uint8_t* Rt8, int S, int Sp, int n, int Cm, float scale8, bool fused = false) {
   const dim3 grid((unsigned)n, (unsigned)((Sp + R - 1) / R));
-  if (Cm == 128) {
+  if (fused) {
+    inK8<64, 32, true, 0, true><<<grid, 128, SMEM8<64, 32>, STREAM>>>(msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
+  } else if (Cm == 128) {
     inK8<128, 32, true><<<grid, 128, SMEM8<128, 32>, STREAM>>>(msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
   } else if (lnIn) {
     inK8<64, 32, true><<<grid, 128, SMEM8<64, 32>, STREAM>>>(msa, lnIn, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, scale8);
