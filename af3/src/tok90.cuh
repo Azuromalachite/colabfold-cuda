@@ -697,7 +697,11 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
       // in one wave. The smaller grids favor the previous schedules.
       // linearPV is enabled only for eligible --approx protein jobs.
       if (vtInput) {
-        if (n > 21 * BQ) return runSix(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+        // A 16-tile grid fits six consumer warpgroups per block.
+        // Leave the half-input blocks on the three-query schedule.
+        static const bool sixPacked = !getenv("AF3_DISABLE_VT_SIX_QK8");
+        if (n > 21 * BQ || (sixPacked && vtQK && n > 15 * BQ && n <= 16 * BQ))
+          return runSix(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
         return runVT(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
       }
       if (linearPV && n > 9 * BQ && n <= 14 * BQ &&

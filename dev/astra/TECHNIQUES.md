@@ -7909,3 +7909,100 @@ approximate precision.
 | 1200 | 23465.00 | 11584.05 | 13662.20 | 9171.70 | 12215.35 |
 | 1400 | 33648.50 | 16320.55 | 19292.40 | 12498.25 | 17152.15 |
 | Geomean | | 1.94263× | 1.66364× | 2.29867× | 1.79035× |
+
+### Packed token attention with six consumer warpgroups
+
+Extend the signed OpenBind-0 projection under 8-bit `--approx`
+to feed packed E4M3 queries and keys to the six-warpgroup schedule.
+Use that schedule for packed inputs with 16 and 22 query tiles.
+Blocks 6–8 still keep Q and K in half. The first block uses its
+original projection. Only the 22-tile case adds new rounding.
+Keep the existing three-query schedule for 19 tiles.
+
+At 22 query tiles the three-query schedule needs 128 blocks and
+leaves 14 for a second wave on the 114-SM H100 PCIe. Grouping
+either two samples and three queries or three samples and two
+queries gives 19 blocks per head, exactly 304 blocks across 16
+heads. Six consumer groups each process just one query tile.
+The FP8 layout takes one 4 KiB TMA read per sample and head in
+place of 4 KiB plus 2 KiB. Preserve the 6 KiB slot spacing so the
+same shared memory holds the gate. Each 64-key score product uses
+two k32 WGMMA operations in place of three k16 operations.
+
+Compile `dev/probes/vt_prefetch.cu` as shown in its header and
+run with `--six`. The two grids agreed on every byte with padded
+packed inputs at 984, 992, 1,000, 1,008, 1,384, 1,392 and 1,400.
+The last tile at 984 or 992 uses a 32-key specialization. Masking
+the final 16 keys of a 48-key specialization would leave invalid
+keys unmasked. The probe also checks that zeroing either packed
+Q/K or V changes the output.
+
+Set `AF3_DISABLE_VT_LONG_QK8=1` to restore half inputs above 21
+tiles and `AF3_DISABLE_VT_SIX_QK8=1` to restore the three-query
+schedule for 16 tiles.
+
+At 1,400 tokens, each head uses six two-sample blocks and thirteen
+three-sample blocks. The latter include two partial blocks. The
+scheduled Q/K payload for one attention launch falls from
+(304 × 6 + 16 × 51 × 22) × 6 KiB to the same number of 4 KiB
+panels. At the measured 1,949 GB/s read bandwidth, that is about
+20.8 µs of reads before accounting for L2 reuse. The six-group
+kernel took 81.8 µs with packed inputs versus 98.3 µs in half
+on synthetic data. WARP's suggestion to schedule all three-query
+blocks first reduced the competing packed schedule from 113.1 to
+100.3 µs in separate runs. The simultaneous six-group control
+took 84.5 µs.
+
+Against 6cb46c55, four paired warm OpenBind-0 folds on the H100
+PCIe saved a median 1.1 ms at 1,000 tokens and 67.6 ms at 1,400.
+At 1,384 and 1,392 the two-pair mean savings were 61.1 and 72.1 ms.
+The 984, 992, 1,000 and 1,008 outputs matched the parent. Disabling
+long Q/K packing restored the parent outputs at 1,384, 1,392 and 1,400.
+
+The 1,400-token synthetic input has seven copies of a 200-residue
+chain. Fit each chain independently and compare corresponding sample
+indices across five seeds and five samples. Compare consecutive stock
+seeds cyclically for the spread. These are medians over 175 fits.
+The last column uses only stock Cα pLDDT ≥70 for both fit and score.
+
+| Comparison | Cα RMSD (Å) | Confident Cα RMSD (Å) |
+|---|---:|---:|
+| Stock seed spread | 1.497 | 0.232 |
+| Previous approximate release vs stock | 0.846 | 0.266 |
+| Packed long Q/K vs stock | 0.975 | 0.296 |
+
+The confident-residue median exceeds stock seed spread by 0.064 Å.
+This test measures within-chain agreement only. It does not assess
+interface accuracy.
+
+Across the two seven-length sweeps, 55 of 56 cases matched all 19
+parent outputs. The 1,400-token approximate 8-bit OpenBind-0 fold
+matched the paired candidate. The AF3, AF2 and ESMFold2 checks passed.
+Both precision modes matched all 123 files in the eight-seed ligand
+check. Timings outside the affected cases reflect run-to-run variation.
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 419.97 | 493.45 | 392.26 | 466.65 |
+| 400 | 1643.77 | 932.85 | 1080.93 | 794.82 | 1056.67 |
+| 600 | 3106.51 | 1697.26 | 1940.14 | 1380.55 | 1821.81 |
+| 800 | 5164.52 | 2721.59 | 3149.32 | 2148.68 | 2884.65 |
+| 1000 | 7938.60 | 4043.55 | 4676.38 | 3113.61 | 4244.86 |
+| 1200 | 11492.65 | 5784.56 | 6778.58 | 4344.44 | 6107.35 |
+| 1400 | 16152.59 | 7905.23 | 9336.41 | 5813.04 | 8368.07 |
+| Geomean | | 1.86763× | 1.60550× | 2.32268× | 1.73422× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 548.20 | 619.50 | 540.70 | 611.60 |
+| 400 | 2683.30 | 1421.90 | 1656.60 | 1305.40 | 1640.00 |
+| 600 | 5493.60 | 2830.20 | 3317.65 | 2430.60 | 3101.50 |
+| 800 | 9790.20 | 4912.25 | 5792.65 | 4049.25 | 5329.75 |
+| 1000 | 15623.00 | 7723.70 | 9054.95 | 6113.95 | 8198.25 |
+| 1200 | 23465.00 | 11584.15 | 13654.50 | 9179.00 | 12199.55 |
+| 1400 | 33648.50 | 16262.10 | 19332.95 | 12515.00 | 17152.15 |
+| Geomean | | 1.94800× | 1.66586× | 2.30337× | 1.79056× |

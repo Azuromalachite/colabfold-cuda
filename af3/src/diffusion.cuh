@@ -2417,7 +2417,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                 // In the signed OpenBind-0 --approx path, blocks 6–8
                 // are sensitive to rounding the stored Q and K.
                 static const bool packed = !getenv("AF3_DISABLE_VT_QK8") && !getenv("AF3_DISABLE_VT_WIDE");
-                if (packed && !kqNorm && !qkvOnly && n <= 21 * 64 && (b < 6 || b > 8))
+                static const bool longQK = !getenv("AF3_DISABLE_VT_LONG_QK8");
+                if (packed && !kqNorm && !qkvOnly && (n <= 21 * 64 || longQK) && (b < 6 || b > 8))
                   vtQK = scratch<uint8_t>("dt.vtQK", grows * 2048);
                 dgemm90::launchScaledQkv144<true, true>(mixInput, w8.first, mixScale, w8.second, qkvg,
                     (int)grows, vt, n, vtQK, vtQK ? W(B + ".qBias") : nullptr);
