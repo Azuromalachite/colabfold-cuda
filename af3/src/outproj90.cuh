@@ -1,4 +1,4 @@
-// H100 projection from 768 E4M3 channels to 768 half channels.
+// H100 projection from 768 or 1536 E4M3 channels to 768 half channels.
 // Adapted from cc113bd5's transposed projection with a fixed six-panel
 // reduction and no producer warp. Include after denoisegemm90.cuh.
 #pragma once
@@ -7,8 +7,7 @@ namespace outproj90 {
 using namespace dgemm90;
 
 template <int NW, int BM, bool PIPE, int K = 768, int ST = 6, bool CHAIN = false>
-__global__ void __launch_bounds__(128 * NW, 1)
-projK(const __grid_constant__ CtP p) {
+__device__ __forceinline__ void project(const CtP& p, int n0, int m0) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BW = 64 * NW, BK = 128, WB = BW * BK, XB = BM * BK, SB = WB + XB;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -16,7 +15,6 @@ projK(const __grid_constant__ CtP p) {
   uint8_t* sX = sm + ST * WB;
   uint64_t* fullB = reinterpret_cast<uint64_t*>(sm + ST * SB);
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
-  const int n0 = (int)blockIdx.x * BW, m0 = (int)blockIdx.y * BM;
   // In the captured chain, start resident weights while the previous
   // block produces activations. Preserve the eager path for short grids.
   if (tid == 0) {
@@ -34,6 +32,8 @@ projK(const __grid_constant__ CtP p) {
 #ifdef LF_AF3_DIFF_PDL
   if constexpr (CHAIN) {
     diffpdl::depend();
+    // In a mixed grid the fourth warpgroup only participates in setup.
+    if (wg >= NW) return;
     if (tid == 0) {
 #pragma unroll
       for (int s = 0; s < ST; ++s)
@@ -142,6 +142,25 @@ projK(const __grid_constant__ CtP p) {
 #endif
 }
 
+template <int NW, int BM, bool PIPE, int K, int ST, bool CHAIN>
+__global__ void __launch_bounds__(128 * NW, 1)
+projK(const __grid_constant__ CtP p) {
+  project<NW, BM, PIPE, K, ST, CHAIN>(p, blockIdx.x * (64 * NW), blockIdx.y * BM);
+}
+
+template<int NW, int BM, int K>
+inline CtP maps(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
+  constexpr int N = 768, BW = 64 * NW, BK = 128;
+  const int tailR = (BM % 64) ? (BM % 64) : 64;
+  CtP p{};
+  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, K, N, (size_t)K, BK, BW);
+  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, BM);
+  makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, 64);
+  makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
+  p.M = M; p.N = N; p.K = K; p.alpha = alpha;
+  return p;
+}
+
 template <int NW, int BM, bool PIPE, int K = 768, int ST = 6, bool CHAIN = false>
 inline void launch(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
   constexpr int N = 768, BW = 64 * NW, BK = 128;
@@ -153,13 +172,7 @@ inline void launch(const uint8_t* x8, const uint8_t* w8, half* out, int M, float
     CK(cudaFuncSetAttribute(projK<NW, BM, PIPE, K, ST, CHAIN>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     attrSet = true;
   }
-  const int tailR = (BM % 64) ? (BM % 64) : 64;
-  CtP p{};
-  makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, K, N, (size_t)K, BK, BW);
-  makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, K, M, (size_t)K, BK, BM);
-  makeMap2D(&p.tmOut64, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, 64);
-  makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
-  p.M = M; p.N = N; p.K = K; p.alpha = alpha;
+  CtP p = maps<NW, BM, K>(x8, w8, out, M, alpha);
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
 #ifdef LF_AF3_DIFF_PDL
   if constexpr (CHAIN)
@@ -171,10 +184,36 @@ inline void launch(const uint8_t* x8, const uint8_t* w8, half* out, int M, float
 }
 
 #ifdef LF_AF3_DIFF_PDL
+// WARP #7901099340. Both shapes use 384 bytes per depth element.
+// The first 36 blocks cover the trailing nine 192-row stripes.
+// The remaining 78 cover rows [0,3328), filling the 114-SM grid.
+template<int K>
+__global__ void __launch_bounds__(512, 1)
+mixedK(const __grid_constant__ CtP a, const __grid_constant__ CtP b) {
+  int i = blockIdx.x;
+  if (i < 36)
+    project<3, 192, false, K, 4, true>(a, (i % 4) * 192, 3328 + (i / 4) * 192);
+  else
+    project<4, 128, false, K, 4, true>(b, ((i - 36) % 3) * 256, ((i - 36) / 3) * 128);
+}
+
+template<int K>
+inline void mixed(const uint8_t* x, const uint8_t* w, half* out, int rows, float alpha) {
+  constexpr int smem = 4 * 384 * 128 + 256;
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(mixedK<K>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    ready = true;
+  }
+  diffpdl::launch(diffpdl::Projection, mixedK<K>, 114, 512, smem,
+                  maps<3, 192, K>(x, w, out, rows, alpha), maps<4, 128, K>(x, w, out, rows, alpha));
+}
+
 template<int K>
 inline void wave(const uint8_t* x, const uint8_t* w, half* out, int rows, float alpha) {
   if (rows <= 3040) launch<2, 160, false, K, 6, true>(x, w, out, rows, alpha);
   else if (rows <= 4032) launch<3, 144, false, K, 5, true>(x, w, out, rows, alpha);
+  else if (rows <= 5040) mixed<K>(x, w, out, rows, alpha);
   else launch<4, 160, false, K, 4, true>(x, w, out, rows, alpha);
 }
 #endif

@@ -8083,3 +8083,80 @@ for unmodified paths reflect run-to-run variation.
 | 1200 | 23465.00 | 11590.30 | 13676.25 | 9195.60 | 12250.45 |
 | 1400 | 33648.50 | 16342.60 | 19343.05 | 12519.75 | 17142.25 |
 | Geomean | | 1.94444× | 1.66241× | 2.29839× | 1.79236× |
+
+### Mixed output and down projection tiles
+
+WARP suggested combining 192 × 192 and 128 × 256 tiles inside
+one grid. For the 1,000-token OpenBind-0 fold, five samples give
+5,008 rows after alignment to 16. Use 26 stripes of 128 rows for
+the first 3,328 rows and nine stripes of 192 for the remainder.
+Three blocks per narrow stripe and four per wide stripe give
+114 blocks, one per SM. Both shapes need 384 × 128 bytes per
+pipeline stage. Launch the 36 square tiles first. All threads
+participate in the grid dependency before the fourth warpgroup
+exits on square tiles.
+
+The mixed grid covers 5,056 physical rows versus 5,184 for the
+uniform 192 × 192 grid. It uses 114 of 114 SMs versus 108. The
+two grids have the same continuous accumulation order. Like the
+other one-wave projections, this changes rounding from cuBLASLt
+and runs only on the 8-bit OpenBind-0 `--approx` path.
+
+| 1,000 tokens | cuBLASLt | Uniform | Mixed |
+|---|---:|---:|---:|
+| Output projection (µs) | 12.26 | 11.67 | 11.04 |
+| Down projection (µs) | 20.23 | 19.48 | 18.71 |
+
+Four paired warm folds against 6975958f saved a median 28.3 ms
+wall and 22.0 ms diffusion. In a separate comparison against the
+uniform grid the mixed schedule won seven of eight pairs, saving
+a median 5.4 ms wall and 3.0 ms diffusion. One 28.2 ms loss
+reduced the mean wall saving to 1.7 ms. The two grids produced
+identical files. The standalone projection probe matched the
+continuous reference at 984, 992, 1,000 and 1,008 tokens with
+ordinary and stress inputs.
+
+Fit each 200-residue chain separately over five seeds and five
+samples. The medians below use 125 independent fits per comparison.
+The confident subset uses stock Cα pLDDT ≥70 for both fit and score.
+
+| Comparison | Cα RMSD (Å) | Confident Cα RMSD (Å) |
+|---|---:|---:|
+| Stock seed spread | 1.420 | 0.200 |
+| Previous approximate release vs stock | 0.908 | 0.229 |
+| Mixed projection vs stock | 0.918 | 0.246 |
+
+The confident subset exceeds stock seed spread by 0.046 Å.
+These measurements do not establish interface accuracy.
+
+Across both sweeps, 55 of 56 cases matched 6975958f byte for byte.
+The 1,000-token 8-bit approximate OpenBind-0 fold matched the paired
+candidate. Setting `AF3_WAVE8_MASK=0` restored all 19 parent outputs
+at this length. AF3, AF2 and ESMFold2 checks passed. Both eight-seed
+ligand checks reproduced all 123 files.
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 421.14 | 478.17 | 391.10 | 468.60 |
+| 400 | 1643.77 | 931.10 | 1083.22 | 788.41 | 1059.71 |
+| 600 | 3106.51 | 1689.94 | 1942.78 | 1365.11 | 1820.69 |
+| 800 | 5164.52 | 2724.34 | 3151.93 | 2126.08 | 2885.13 |
+| 1000 | 7938.60 | 4038.45 | 4670.24 | 3067.88 | 4247.75 |
+| 1200 | 11492.65 | 5784.28 | 6740.57 | 4328.01 | 6113.34 |
+| 1400 | 16152.59 | 7917.21 | 9331.59 | 5810.78 | 8345.70 |
+| Geomean | | 1.86822× | 1.61346× | 2.33995× | 1.73283× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 549.40 | 621.80 | 540.40 | 613.40 |
+| 400 | 2683.30 | 1424.00 | 1663.60 | 1296.20 | 1640.00 |
+| 600 | 5493.60 | 2836.35 | 3323.20 | 2423.45 | 3093.35 |
+| 800 | 9790.20 | 4920.45 | 5792.75 | 4059.35 | 5332.75 |
+| 1000 | 15623.00 | 7724.10 | 9079.00 | 6179.45 | 8190.50 |
+| 1200 | 23465.00 | 11586.85 | 13654.00 | 9173.55 | 12225.45 |
+| 1400 | 33648.50 | 16316.80 | 19284.60 | 12517.75 | 17130.10 |
+| Geomean | | 1.94490× | 1.66354× | 2.30265× | 1.79036× |

@@ -146,7 +146,7 @@ int main(int argc, char** argv) {
   CK(cudaStreamCreate(&STREAM));
   int rows = (n * 5 + 15) / 16 * 16;
   int tiles = (rows + 143) / 144;
-  if (getenv("PROJ_WAVE") && tiles != 21 && tiles != 28 && tiles != 42) return 2;
+  if (getenv("PROJ_WAVE") && tiles != 21 && tiles != 28 && tiles != 35 && tiles != 42) return 2;
   run<768>(rows);
   if (rows <= 1008 || getenv("PROJ_WAVE")) run<1536>(rows);
   CK(cudaStreamDestroy(STREAM));

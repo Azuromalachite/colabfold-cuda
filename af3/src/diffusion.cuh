@@ -2236,11 +2236,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool wideNorm = compact && n <= 640 && ldr % 8 == 0 && ldn % 8 == 0 &&
       !getenv("AF3_DISABLE_NORM8");
   const bool fiveNorm = wideNorm && wideChain && wave160 && !getenv("AF3_DISABLE_NORM5");
-  // Six, four or three channel tiles per row fill 114, 112 or
+  // Six, four or three channel tiles per row fill 114, 112, 108 or
   // 114 blocks respectively on the H100 PCIe.
   static const int waveMask = getenv("AF3_WAVE8_MASK") ? atoi(getenv("AF3_WAVE8_MASK")) : 3;
   const int wave8 = (compact && mixQkv && fl90::approx &&
-      (rows144 == 21 || rows144 == 28 || rows144 == 42))
+      (rows144 == 21 || rows144 == 28 || rows144 == 35 || rows144 == 42))
       ? (waveMask & dgemm90::stageMask()) : 0;
   auto launchCompact = [&](auto keep, const T* y, const T* gate, const T* scale, T* out, bool first, float e8) {
     if constexpr (std::is_same_v<T, half>) {
