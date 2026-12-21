@@ -2167,19 +2167,20 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   };
   // Seven 144-row tiles fill 112 CTAs on short monomers.
   // Leave complexes on the original path to preserve interface confidence.
-  const bool shortMono = fl90::approx && tokenQkv && fp8TriHopper() &&
+  const bool shortMono = fl90::approx && tokenQkv &&
       std::is_same_v<T, half> && I == 1536 && rows144 == 7 && krows == 5 * n &&
-      ldr % 8 == 0 && ldn % 8 == 0 && !getenv("AF3_DISABLE_SCALED_QKV") &&
-      !getenv("AF3_DISABLE_MIX144") && !getenv("AF3_DISABLE_SHORT_SCALED") &&
+      ldr % 8 == 0 && ldn % 8 == 0 &&
+      (!fp8TriHopper() || (!getenv("AF3_DISABLE_MIX144") && !getenv("AF3_DISABLE_SHORT_SCALED") &&
+       !getenv("AF3_DISABLE_SCALED_QKV"))) &&
       M.has("batch.asymId") && M.len("batch.asymId") == n && [n] {
         const int* ids = M.i("batch.asymId");
         return std::all_of(ids + 1, ids + n, [ids](int id) { return id == ids[0]; });
       }();
-  // Use the compact residual and signed QKV for the four-tile band.
+  // Keep the 16-bit projections when using compact residuals without FP8.
   // The first block still uses the original projection.
   const bool shortCompact = shortMono && n >= 193 && n <= 201 && !getenv("AF3_DISABLE_SHORT_COMPACT") &&
-      !getenv("AF3_DISABLE_BF16_RESIDUAL") && !getenv("AF3_DISABLE_MIX_WIDE");
-  const bool shortScaled = shortMono && fl90::obScale32 && !shortCompact;
+      (fp8TriHopper() || !getenv("AF3_DISABLE_SHORT_16")) && !getenv("AF3_DISABLE_BF16_RESIDUAL") && !getenv("AF3_DISABLE_MIX_WIDE");
+  const bool shortScaled = shortMono && fp8TriHopper() && fl90::obScale32 && !shortCompact;
   const bool useHybrid = !shortScaled && AF3_HYBRID_QKV && std::is_same_v<T, half> && fp8TriHopper() &&
                          (chain || (persistentQkv && qkvRows == 14)) && !noResidual &&
                          ldr % 4 == 0 && ldn % 4 == 0;

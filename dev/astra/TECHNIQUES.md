@@ -8650,3 +8650,62 @@ These synthetic tests assess within-chain agreement only.
 | 1200 | 23465.00 | 11586.75 | 13654.10 | 8800.70 | 12213.50 |
 | 1400 | 33648.50 | 16329.10 | 19293.30 | 12133.75 | 17133.35 |
 | Geomean | | 1.94520× | 1.66447× | 2.41806× | 1.79353× |
+
+### Compact residuals for short 16-bit monomers
+
+Allow the compact residual buffer with `--approx --no-fp8` for the
+193–201 token monomer band. Keep the 16-bit projections and the original
+first block. Set `AF3_DISABLE_SHORT_16=1` to opt out.
+
+At 200 tokens, 24 paired warm runs split evenly between opposite launch
+orders gave a median saving of 3.90 ms wall time on OB0 and 3.65 ms
+internal time on AF3. Each improved in 21 of 24 pairs. Including one
+60 ms AF3 regression, mean savings were 3.57 and 1.53 ms. The isolated
+prototype kept all 19 output hashes at 192 and 202. Timings also moved
+by several ms at these unchanged controls, so the exact magnitude is
+uncertain. Five seeds with five samples at 200 gave median within-chain
+Cα RMSD against stock of 0.019 Å for OB0 and 0.016 Å for AF3.
+
+Repeating the 24 pairs with the same production binary and changing
+only `AF3_DISABLE_SHORT_16` gave median savings of 3.92 ms on OB0 and
+3.15 ms on AF3. Each again improved in 21 pairs.
+A separate 200-token control used two chains of 100 tokens each.
+For both models all 19 files matched 84ecba21 byte for byte.
+
+In a third test against the published 84ecba21 binary, 32 warm pairs at
+200 tokens gave a median 4.04 ms OB0 wall saving (31 wins) and 3.30 ms
+AF3 internal saving (28 wins). The full length sweep below times each
+build separately. Small differences in unchanged modes and the variation
+between paired and separate runs reflect the resolution of that sweep.
+
+The separate sweeps measured 611.6 ms for AF3 at 200 tokens on both
+builds, and 461.56 versus 462.94 ms for OB0. The approximate 16-bit
+geometric means moved from 1.79353× to 1.79148× on AF3 and 1.74041×
+to 1.73926× on OB0. The paired comparisons support a local improvement
+only. Six of seven lengths do not use the changed path.
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 433.02 | 474.83 | 380.84 | 462.94 |
+| 400 | 1643.77 | 931.13 | 1078.36 | 766.08 | 1057.10 |
+| 600 | 3106.51 | 1685.17 | 1936.78 | 1362.22 | 1815.67 |
+| 800 | 5164.52 | 2718.44 | 3138.98 | 2107.79 | 2878.76 |
+| 1000 | 7938.60 | 4031.90 | 4669.89 | 3047.79 | 4246.13 |
+| 1200 | 11492.65 | 5775.32 | 6725.38 | 4325.75 | 6087.11 |
+| 1400 | 16152.59 | 7896.47 | 9323.76 | 5775.64 | 8332.20 |
+| Geomean | | 1.86367× | 1.61851× | 2.36659× | 1.73926× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 551.20 | 623.60 | 509.90 | 611.60 |
+| 400 | 2683.30 | 1424.50 | 1660.50 | 1205.00 | 1638.80 |
+| 600 | 5493.60 | 2866.05 | 3320.15 | 2324.70 | 3092.35 |
+| 800 | 9790.20 | 4916.60 | 5799.20 | 3873.80 | 5334.25 |
+| 1000 | 15623.00 | 7726.75 | 9082.45 | 5938.05 | 8169.65 |
+| 1200 | 23465.00 | 11579.00 | 13657.30 | 8815.05 | 12230.15 |
+| 1400 | 33648.50 | 16325.50 | 19240.45 | 12134.55 | 17155.75 |
+| Geomean | | 1.94116× | 1.66365× | 2.41389× | 1.79148× |
