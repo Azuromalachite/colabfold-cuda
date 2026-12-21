@@ -2236,6 +2236,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const bool wideNorm = compact && n <= 640 && ldr % 8 == 0 && ldn % 8 == 0 &&
       !getenv("AF3_DISABLE_NORM8");
   const bool fiveNorm = wideNorm && wideChain && wave160 && !getenv("AF3_DISABLE_NORM5");
+  // Six, four or three channel tiles per row fill 114, 112 or
+  // 114 blocks respectively on the H100 PCIe.
+  static const int waveMask = getenv("AF3_WAVE8_MASK") ? atoi(getenv("AF3_WAVE8_MASK")) : 3;
+  const int wave8 = (compact && mixQkv && fl90::approx &&
+      (rows144 == 21 || rows144 == 28 || rows144 == 42))
+      ? (waveMask & dgemm90::stageMask()) : 0;
   auto launchCompact = [&](auto keep, const T* y, const T* gate, const T* scale, T* out, bool first, float e8) {
     if constexpr (std::is_same_v<T, half>) {
       constexpr bool retain = decltype(keep)::value;
@@ -2548,7 +2554,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         const bool direct = (direct8 || longDirect) && (dgemm90::stageMask() & 1);
         auto w8 = projection8(Wh(B + ".Transition2"), Wd, direct);
         const float outAlpha = (ADA_RAW ? 2.f : 1.f) / (2.f * w8.second);
-        if (direct && longDirect) {
+        if (wave8 & 1) {
+          outproj90::wave<768>(o8, w8.first, att, (int)grows, outAlpha);
+        } else if (direct && longDirect) {
           dgemm90::launchLongDirect<768>(o8, w8.first, att, (int)grows, outAlpha);
         } else if (direct) {
           dgemm90::launchDirect<768>(o8, w8.first, att, (int)grows, outAlpha);
@@ -2710,7 +2718,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             SWIGLU_E8 = 0.f;
           }
           const float downAlpha = 1.f / (downScale * w8.second);
-          if (direct) {
+          if (wave8 & 2) {
+            outproj90::wave<1536>(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
+          } else if (direct) {
             dgemm90::launchDirect<1536>(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
           } else if (dgemm90::useFp8Down((int)grows, I, C)) {
             if (chain) dgemm90::launchWave8<1536>(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);

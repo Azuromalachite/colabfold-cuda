@@ -6,19 +6,19 @@
 namespace outproj90 {
 using namespace dgemm90;
 
-template <int NW, int BM, bool PIPE>
+template <int NW, int BM, bool PIPE, int K = 768, int ST = 6, bool CHAIN = false>
 __global__ void __launch_bounds__(128 * NW, 1)
 projK(const __grid_constant__ CtP p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-  constexpr int ST = 6, BW = 64 * NW, BK = 128, WB = BW * BK, XB = BM * BK, SB = WB + XB;
+  constexpr int BW = 64 * NW, BK = 128, WB = BW * BK, XB = BM * BK, SB = WB + XB;
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sW = sm;
   uint8_t* sX = sm + ST * WB;
   uint64_t* fullB = reinterpret_cast<uint64_t*>(sm + ST * SB);
   const int tid = threadIdx.x, wg = tid >> 7, wiw = (tid >> 5) & 3, lane = tid & 31;
   const int n0 = (int)blockIdx.x * BW, m0 = (int)blockIdx.y * BM;
-  // Every 128-channel panel fits at once. Issue both operands together
-  // so the first multiply can start before later panels are ready.
+  // In the captured chain, start resident weights while the previous
+  // block produces activations. Preserve the eager path for short grids.
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < ST; ++s) mbar_init(fullB + s, 1);
@@ -27,38 +27,76 @@ projK(const __grid_constant__ CtP p) {
     for (int s = 0; s < ST; ++s) {
       mbar_expect(fullB + s, SB);
       tma_load_2d(sW + s * WB, &p.tmW, fullB + s, s * BK, n0);
-      tma_load_2d(sX + s * XB, &p.tmX, fullB + s, s * BK, m0);
+      if constexpr (!CHAIN) tma_load_2d(sX + s * XB, &p.tmX, fullB + s, s * BK, m0);
     }
   }
   __syncthreads();
+#ifdef LF_AF3_DIFF_PDL
+  if constexpr (CHAIN) {
+    diffpdl::depend();
+    if (tid == 0) {
+#pragma unroll
+      for (int s = 0; s < ST; ++s)
+        tma_load_2d(sX + s * XB, &p.tmX, fullB + s, s * BK, m0);
+    }
+  }
+#endif
   const uint32_t sw = smem_u32(sW) + wg * 64 * BK, sx = smem_u32(sX);
   // Match cuBLASLt's FP32 additions between panels. With two live
   // fragments, add the previous one while the current WGMMA runs.
-  float acc[BM / 2] = {}, tmp[PIPE ? 2 : 1][BM / 2];
+  float acc[BM / 2] = {};
+  if constexpr (CHAIN) {
+    // NEON b1cbd973. Carry the WGMMA accumulator across panels.
+    // This changes rounding, so use only for approximate folds.
+    static_assert(K % 128 == 0 && ST <= K / 128);
+    mbar_wait(fullB, 0);
+    stepFp8<BM, 0>(acc, sw, sx);
 #pragma unroll
-  for (int s = 0; s < ST; ++s) {
-    mbar_wait(fullB + s, 0);
-    auto& t = tmp[PIPE ? s % 2 : 0];
-    if constexpr (BM == 152) {
-      wgmma_fence();
-      wgmma_fp8_n152<0>(t, desc_sw128(sw + s * WB), desc_sw128(sx + s * XB));
-#pragma unroll
-      for (int k = 32; k < 128; k += 32)
-        wgmma_fp8_n152<1>(t, desc_sw128(sw + s * WB + k), desc_sw128(sx + s * XB + k));
-      wgmma_commit();
-    } else {
-      stepFp8<BM, 0>(t, sw + s * WB, sx + s * XB);
+    for (int ch = 1; ch < K / 128; ++ch) {
+      const int cur = ch % ST;
+      mbar_wait(fullB + cur, (ch / ST) & 1);
+      stepFp8<BM, 1>(acc, sw + cur * WB, sx + cur * XB);
+      const int next = ch - 1 + ST;
+      if (next < K / 128) {
+        // All warpgroups must retire the old panel before TMA refills it.
+        wgmma_wait<1>();
+        __syncthreads();
+        if (tid == 0) {
+          const int slot = next % ST;
+          mbar_expect(fullB + slot, SB);
+          tma_load_2d(sW + slot * WB, &p.tmW, fullB + slot, next * BK, n0);
+          tma_load_2d(sX + slot * XB, &p.tmX, fullB + slot, next * BK, m0);
+        }
+      }
     }
-    if (!PIPE || s) {
-      wgmma_wait<PIPE ? 1 : 0>();
-#pragma unroll
-      for (int i = 0; i < BM / 2; ++i) acc[i] += tmp[PIPE ? (s - 1) % 2 : 0][i];
-    }
-  }
-  if constexpr (PIPE) {
     wgmma_wait<0>();
+  } else {
+    float tmp[PIPE ? 2 : 1][BM / 2];
 #pragma unroll
-    for (int i = 0; i < BM / 2; ++i) acc[i] += tmp[1][i];
+    for (int s = 0; s < ST; ++s) {
+      mbar_wait(fullB + s, 0);
+      auto& t = tmp[PIPE ? s % 2 : 0];
+      if constexpr (BM == 152) {
+        wgmma_fence();
+        wgmma_fp8_n152<0>(t, desc_sw128(sw + s * WB), desc_sw128(sx + s * XB));
+#pragma unroll
+        for (int k = 32; k < 128; k += 32)
+          wgmma_fp8_n152<1>(t, desc_sw128(sw + s * WB + k), desc_sw128(sx + s * XB + k));
+        wgmma_commit();
+      } else {
+        stepFp8<BM, 0>(t, sw + s * WB, sx + s * XB);
+      }
+      if (!PIPE || s) {
+        wgmma_wait<PIPE ? 1 : 0>();
+#pragma unroll
+        for (int i = 0; i < BM / 2; ++i) acc[i] += tmp[PIPE ? (s - 1) % 2 : 0][i];
+      }
+    }
+    if constexpr (PIPE) {
+      wgmma_wait<0>();
+#pragma unroll
+      for (int i = 0; i < BM / 2; ++i) acc[i] += tmp[1][i];
+    }
   }
   __syncthreads();
 
@@ -104,15 +142,15 @@ projK(const __grid_constant__ CtP p) {
 #endif
 }
 
-template <int NW, int BM, bool PIPE>
+template <int NW, int BM, bool PIPE, int K = 768, int ST = 6, bool CHAIN = false>
 inline void launch(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
-  constexpr int K = 768, N = 768, ST = 6, BW = 64 * NW, BK = 128;
+  constexpr int N = 768, BW = 64 * NW, BK = 128;
   constexpr int smem = ST * (BW + BM) * BK + 256;
   static_assert(smem <= 232448 && N % BW == 0);
-  static_assert(BM == 112 || BM == 96 || BM == 128 || BM == 152);
-  static bool attrSet = false;
+  static_assert(CHAIN || BM == 112 || BM == 96 || BM == 128 || BM == 152);
+  static LF_TLS bool attrSet = false;
   if (!attrSet) {
-    CK(cudaFuncSetAttribute(projK<NW, BM, PIPE>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CK(cudaFuncSetAttribute(projK<NW, BM, PIPE, K, ST, CHAIN>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     attrSet = true;
   }
   const int tailR = (BM % 64) ? (BM % 64) : 64;
@@ -123,7 +161,21 @@ inline void launch(const uint8_t* x8, const uint8_t* w8, half* out, int M, float
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
   p.M = M; p.N = N; p.K = K; p.alpha = alpha;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
-  projK<NW, BM, PIPE><<<gr, 128 * NW, smem, STREAM>>>(p);
+#ifdef LF_AF3_DIFF_PDL
+  if constexpr (CHAIN)
+    return diffpdl::launch(diffpdl::Projection, projK<NW, BM, PIPE, K, ST, CHAIN>, gr, 128 * NW, smem, p);
+#else
+  static_assert(!CHAIN);
+#endif
+  projK<NW, BM, PIPE, K, ST, CHAIN><<<gr, 128 * NW, smem, STREAM>>>(p);
 }
 
+#ifdef LF_AF3_DIFF_PDL
+template<int K>
+inline void wave(const uint8_t* x, const uint8_t* w, half* out, int rows, float alpha) {
+  if (rows <= 3040) launch<2, 160, false, K, 6, true>(x, w, out, rows, alpha);
+  else if (rows <= 4032) launch<3, 144, false, K, 5, true>(x, w, out, rows, alpha);
+  else launch<4, 160, false, K, 4, true>(x, w, out, rows, alpha);
+}
+#endif
 }  // namespace outproj90

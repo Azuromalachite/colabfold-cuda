@@ -8006,3 +8006,80 @@ check. Timings outside the affected cases reflect run-to-run variation.
 | 1200 | 23465.00 | 11584.15 | 13654.50 | 9179.00 | 12199.55 |
 | 1400 | 33648.50 | 16262.10 | 19332.95 | 12515.00 | 17152.15 |
 | Geomean | | 1.94800× | 1.66586× | 2.30337× | 1.79056× |
+
+### Overlapping the token projections on H100 PCIe
+
+Adapt NEON b1cbd973 to the OpenBind-0 five-sample 8-bit
+`--approx` path. Preload weights during the previous kernel, wait
+for its activations, then issue four k32 WGMMA operations per
+128-channel panel. Reuse shared memory only after all consumer
+warpgroups retire the previous panel. Carrying the accumulator
+between panels changes rounding relative to cuBLASLt. Set
+`AF3_WAVE8_MASK=0` to restore the previous dispatch. Bits 1 and 2
+enable the output and down projections independently.
+
+| Tokens | Rows × output channels per block | Grid | Stages | Median diffusion saved | Median wall saved |
+|---|---|---|---:|---:|---:|
+| 600 | 160 × 128 | 19 × 6 | 6 | 14.2 ms | 15.9 ms |
+| 800 | 144 × 192 | 28 × 4 | 5 | 30.6 ms | 29.1 ms |
+| 1,200 | 160 × 256 | 38 × 3 | 4 | 19.7 ms | 19.6 ms |
+
+Each grid fits one wave on 114 SMs. At 800 tokens the output
+projection reads 4,000 × 768 activation bytes and 768 × 768 weight
+bytes and writes 4,000 × 768 half values. At 1.949 TB/s read and
+1.986 TB/s write that takes 4.97 µs with no cache reuse. Doubling
+the input width raises the down projection estimate to 6.85 µs.
+In a 24-block rotation the two projections took 8.59 and 13.62 µs
+versus 10.64 and 15.25 µs for cuBLASLt. Four paired warm folds per
+length gave a 1.00992× geometric mean over the three affected lengths.
+
+Fit each 200-residue chain independently across five seeds and five
+samples. Each cell gives the median Cα RMSD in Å over all residues
+and then over residues with stock Cα pLDDT ≥70, refitting the subset.
+
+| Tokens | Stock seed spread | Previous vs stock | New vs stock |
+|---|---:|---:|---:|
+| 600 | 1.228 / 0.221 | 0.431 / 0.185 | 0.462 / 0.203 |
+| 800 | 1.630 / 0.231 | 1.311 / 0.289 | 1.231 / 0.272 |
+| 1,200 | 1.406 / 0.270 | 1.305 / 0.283 | 1.305 / 0.295 |
+
+The confident subset exceeds stock seed spread at 800 and 1,200
+tokens by 0.041 and 0.025 Å. These synthetic tests measure
+within-chain agreement. They do not measure interface quality.
+
+Run `PROJ_WAVE=1 bash dev/probes/dgemm90_fp8.sh` with and without
+`PROJ_STRESS=1`. Both projections matched the continuous-accumulation
+reference byte for byte at ten lengths from 584 through 1,208,
+including partial row tiles. Turning off both projections restored
+all 19 parent outputs at 600, 800 and 1,200 tokens.
+
+Of the 56 sweep cases, 53 matched the parent. The other three matched
+the paired approximate candidate. All three model checks passed,
+and both ligand checks reproduced all 123 files. Changes in timing
+for unmodified paths reflect run-to-run variation.
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 421.67 | 476.24 | 391.55 | 466.02 |
+| 400 | 1643.77 | 928.32 | 1082.43 | 790.82 | 1059.74 |
+| 600 | 3106.51 | 1687.05 | 1944.07 | 1366.69 | 1820.83 |
+| 800 | 5164.52 | 2722.91 | 3147.14 | 2124.87 | 2903.92 |
+| 1000 | 7938.60 | 4038.85 | 4683.67 | 3094.98 | 4273.74 |
+| 1200 | 11492.65 | 5790.99 | 6742.46 | 4345.64 | 6081.44 |
+| 1400 | 16152.59 | 7908.23 | 9336.19 | 5816.19 | 8315.25 |
+| Geomean | | 1.86925× | 1.61391× | 2.33374× | 1.73326× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 547.90 | 622.50 | 541.70 | 609.10 |
+| 400 | 2683.30 | 1426.70 | 1661.30 | 1299.20 | 1629.70 |
+| 600 | 5493.60 | 2838.30 | 3316.05 | 2430.95 | 3092.20 |
+| 800 | 9790.20 | 4919.95 | 5795.15 | 4075.20 | 5347.95 |
+| 1000 | 15623.00 | 7724.15 | 9098.10 | 6171.50 | 8193.10 |
+| 1200 | 23465.00 | 11590.30 | 13676.25 | 9195.60 | 12250.45 |
+| 1400 | 33648.50 | 16342.60 | 19343.05 | 12519.75 | 17142.25 |
+| Geomean | | 1.94444× | 1.66241× | 2.29839× | 1.79236× |

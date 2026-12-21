@@ -29,6 +29,7 @@ template<class T> T* scratch(const char*, size_t size) {
 }
 #include "lt.cuh"
 #include "../../af3/src/denoisegemm90.cuh"
+#include "../../af3/src/diffpdl.cuh"
 #include "../../af3/src/outproj90.cuh"
 using Call = void (*)(const uint8_t*, const uint8_t*, half*, int, float);
 struct Arm {
@@ -56,7 +57,10 @@ template<int K>
 static void run(int M) {
   constexpr int R = 24, N = 768;
   std::vector<Arm> arms;
-  if (M <= 1008) {
+  if (getenv("PROJ_WAVE")) {
+    // Match continuous accumulation across panels, including the down projection.
+    arms = {{"continuous", shortRef<K>}, {"wave", outproj90::wave<K>}};
+  } else if (M <= 1008) {
     arms = {{"stock", shortRef<K>}, {"112", short112<K>}};
   } else {
     arms = {{"lt", ref<K>}, {"2x96", outproj90::launch<2, 96, false>},
@@ -141,7 +145,9 @@ int main(int argc, char** argv) {
   if (n < 200 || n > 1400) return 2;
   CK(cudaStreamCreate(&STREAM));
   int rows = (n * 5 + 15) / 16 * 16;
+  int tiles = (rows + 143) / 144;
+  if (getenv("PROJ_WAVE") && tiles != 21 && tiles != 28 && tiles != 42) return 2;
   run<768>(rows);
-  if (rows <= 1008) run<1536>(rows);
+  if (rows <= 1008 || getenv("PROJ_WAVE")) run<1536>(rows);
   CK(cudaStreamDestroy(STREAM));
 }
