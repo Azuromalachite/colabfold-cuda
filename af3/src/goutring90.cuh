@@ -7,12 +7,30 @@ inline LF_TLS bool enabled = false;
 
 struct Params : ParamsTE {
   const float* scales = nullptr;
-  unsigned long long *inputSat = nullptr, *hiddenSat = nullptr;
+  unsigned long long *inputSat = nullptr, *hiddenSat = nullptr, *overflow = nullptr;
   uint64_t xProp = 0, pOutProp = 0;
   float pOutFrac = 1.f;
 };
 
 #if LF_GIN90
+// Use packed FP16 accumulators for the FP8 widening projections only
+// in approximate mode. Based on NEON and WARP's half W1 schedule.
+template <int OFFB, int SD>
+TR90_DEVI void mmaRS64packed(uint32_t (&d)[16], const uint32_t (&a)[4], uint32_t blo, uint32_t bhi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 lb;\n.reg .b64 db;\nadd.u32 lb, %20, %22;\nmov.b64 db, {lb, %21};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, db, 0, 1, 1;\n}\n"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7]), "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(blo), "r"(bhi), "n"(OFFB >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 lb;\n.reg .b64 db;\nadd.u32 lb, %20, %22;\nmov.b64 db, {lb, %21};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, db, 1, 1, 1;\n}\n"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]), "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(blo), "r"(bhi), "n"(OFFB >> 4));
+  }
+}
 // Opus 6bae7e9b. Keep packed half pairs through the 128-channel
 // widening chains. The down projection accumulates in float.
 template <int OFFB, int SD>
@@ -137,7 +155,7 @@ __global__ void packF16RingFoldK(const half* __restrict__ w1, const half* __rest
 
 // Store the inverse hidden scale with the two per-matrix weight scales.
 constexpr float HiddenScale = 1.f;  // Scale both the gated activation and the inverse down projection.
-__global__ void scalesK(const half* w1, const half* w2, float* scales) {
+__global__ void scalesK(const half* w1, const half* w2, float* scales, float cap) {
   const int m = blockIdx.x;
   const half* w = m ? w2 : w1;
   float top = 0.f;
@@ -150,7 +168,7 @@ __global__ void scalesK(const half* w1, const half* w2, float* scales) {
     if (threadIdx.x < stride) maxima[threadIdx.x] = fmaxf(maxima[threadIdx.x], maxima[threadIdx.x + stride]);
   }
   if (!threadIdx.x) {
-    const float scale = maxima[0] > 0.f ? exp2f(floorf(log2f(400.f / maxima[0]))) : 1.f;
+    const float scale = maxima[0] > 0.f ? exp2f(floorf(log2f((m ? 400.f : cap) / maxima[0]))) : 1.f;
     scales[m] = scale;
     scales[m + 2] = 1.f / (m ? HiddenScale * scale : 8.f * scale);
   }
@@ -168,7 +186,7 @@ __global__ void packRing8K(const half* w1, const half* w2, const float* scales, 
   dst[i] = __nv_fp8_e4m3(__half2float(v) * scales[h == 2]).__x;
 }
 
-template <bool E8, bool EDGE, bool CHECK = false, int PACK = 4>
+template <bool E8, bool EDGE, bool CHECK = false, int PACK = 4, bool HalfUp = false>
 __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_constant__ Params p) {
 #if LF_GIN90
   using namespace tr90;
@@ -513,37 +531,96 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
           constexpr int H = decltype(HF)::value;
           if constexpr (H) barWait(wFull + s2, ((w + 1) / L::NSLOT) & 1);
           const uint32_t lo = H ? lo2 : lo1, hi = H ? hi2 : hi1;
-          float a2[32], b2[32];
-          {
+          if constexpr (HalfUp) {
+            uint32_t a2[16], b2[16];
             if (cw || j || H) asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(3 + cw) : "memory");
-          }
-          wgFence();
-          mma64e8z<0>(a2, af8[0], lo, hi); mma64e8<32>(a2, af8[1], lo, hi); mma64e8<64>(a2, af8[2], lo, hi); mma64e8<96>(a2, af8[3], lo, hi);
-          wgCommit();
-          wgFence();
-          mma64e8z<8192>(b2, af8[0], lo, hi); mma64e8<8224>(b2, af8[1], lo, hi); mma64e8<8256>(b2, af8[2], lo, hi); mma64e8<8288>(b2, af8[3], lo, hi);
-          wgCommit();
-          {
+            wgFence();
+            mmaRS64packed<0, 0>(a2, af8[0], lo, hi);
+            mmaRS64packed<32, 1>(a2, af8[1], lo, hi);
+            mmaRS64packed<64, 1>(a2, af8[2], lo, hi);
+            mmaRS64packed<96, 1>(a2, af8[3], lo, hi);
+            wgCommit();
+            wgFence();
+            mmaRS64packed<8192, 0>(b2, af8[0], lo, hi);
+            mmaRS64packed<8224, 1>(b2, af8[1], lo, hi);
+            mmaRS64packed<8256, 1>(b2, af8[2], lo, hi);
+            mmaRS64packed<8288, 1>(b2, af8[3], lo, hi);
+            wgCommit();
             if (!cw || j + 1 < NHC / 2 || H == 0) asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(4 - cw) : "memory");
-          }
-          wgWait1();
-          fenceF(a2);
-          if (H == 1 || j > 0) { fenceR4(hf8[0]); fenceR4(hf8[1]); }
-          if constexpr (H == 0) { __syncwarp(); if (lane == 0 && j > 0) barArrive(wEmpty + (w - 1) % L::NSLOT); }
+            wgWait1();
+            fenceR16(a2);
+            if (H == 1 || j > 0) { fenceR4(hf8[0]); fenceR4(hf8[1]); }
+            if constexpr (H == 0) { __syncwarp(); if (lane == 0 && j > 0) barArrive(wEmpty + (w - 1) % L::NSLOT); }
 #pragma unroll
-          for (int e = 0; e < 32; ++e) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(a2[e] * hinv1)); a2[e] = a2[e] * fmaf(hsi1, th, hsi1); }
-          wgWait0();
-          fenceF(b2);
-          __syncwarp(); if (lane == 0) barArrive(wEmpty + (H ? s2 : s1));
+            for (int e = 0; e < 16; ++e) {
+              unsigned h, t;
+              const unsigned hv = packH(hinv1, hinv1);
+              asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h) : "r"(a2[e]), "r"(hv));
+              asm("tanh.approx.f16x2 %0, %1;" : "=r"(t) : "r"(h));
+              asm("fma.rn.f16x2 %0, %1, %2, %1;" : "=r"(a2[e]) : "r"(h), "r"(t));
+            }
+            wgWait0();
+            fenceR16(b2);
+            if constexpr (CHECK) {
+              unsigned bad = 0;
 #pragma unroll
-          for (int sl = 0; sl < 2; ++sl) {
+              for (int k = 0; k < 16; ++k) {
+                unsigned v = b2[k], u = a2[k];
+                bad += ((v & 0x7c00u) == 0x7c00u) + ((v & 0x7c000000u) == 0x7c000000u);
+                bad += ((u & 0x7c00u) == 0x7c00u) + ((u & 0x7c000000u) == 0x7c000000u);
+              }
+              if (bad) atomicAdd(p.overflow, (unsigned long long)bad);
+              if (!lane) atomicAdd(p.overflow + 1, 2048ull);
+            }
+            __syncwarp();
+            if (lane == 0) barArrive(wEmpty + (H ? s2 : s1));
+            auto cvt = [&](int i) {
+              const unsigned bv = packH(inv1, inv1);
+              unsigned y, z;
+              unsigned short r;
+              asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(y) : "r"(b2[i]), "r"(bv));
+              asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(z) : "r"(a2[i]), "r"(y));
+              asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(r) : "r"(z));
+              return unsigned(r);
+            };
 #pragma unroll
-            for (int hh = 0; hh < 2; ++hh) {
-              const int c0 = 4 * sl + 2 * hh, c1 = c0 + 1;
-              hf8[sl][2 * hh] = e8x2(a2[4 * c0 + 0] * b2[4 * c0 + 0], a2[4 * c0 + 1] * b2[4 * c0 + 1]) |
-                                        (e8x2(a2[4 * c1 + 0] * b2[4 * c1 + 0], a2[4 * c1 + 1] * b2[4 * c1 + 1]) << 16);
-              hf8[sl][2 * hh + 1] = e8x2(a2[4 * c0 + 2] * b2[4 * c0 + 2], a2[4 * c0 + 3] * b2[4 * c0 + 3]) |
-                                            (e8x2(a2[4 * c1 + 2] * b2[4 * c1 + 2], a2[4 * c1 + 3] * b2[4 * c1 + 3]) << 16);
+            for (int k = 0; k < 8; ++k) {
+              const int i = (k / 2) * 4 + k % 2;
+              hf8[k / 4][k % 4] = cvt(i) | (cvt(i + 2) << 16);
+            }
+          } else {
+            float a2[32], b2[32];
+            {
+              if (cw || j || H) asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(3 + cw) : "memory");
+            }
+            wgFence();
+            mma64e8z<0>(a2, af8[0], lo, hi); mma64e8<32>(a2, af8[1], lo, hi); mma64e8<64>(a2, af8[2], lo, hi); mma64e8<96>(a2, af8[3], lo, hi);
+            wgCommit();
+            wgFence();
+            mma64e8z<8192>(b2, af8[0], lo, hi); mma64e8<8224>(b2, af8[1], lo, hi); mma64e8<8256>(b2, af8[2], lo, hi); mma64e8<8288>(b2, af8[3], lo, hi);
+            wgCommit();
+            {
+              if (!cw || j + 1 < NHC / 2 || H == 0) asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(4 - cw) : "memory");
+            }
+            wgWait1();
+            fenceF(a2);
+            if (H == 1 || j > 0) { fenceR4(hf8[0]); fenceR4(hf8[1]); }
+            if constexpr (H == 0) { __syncwarp(); if (lane == 0 && j > 0) barArrive(wEmpty + (w - 1) % L::NSLOT); }
+#pragma unroll
+            for (int e = 0; e < 32; ++e) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(a2[e] * hinv1)); a2[e] = a2[e] * fmaf(hsi1, th, hsi1); }
+            wgWait0();
+            fenceF(b2);
+            __syncwarp(); if (lane == 0) barArrive(wEmpty + (H ? s2 : s1));
+#pragma unroll
+            for (int sl = 0; sl < 2; ++sl) {
+#pragma unroll
+              for (int hh = 0; hh < 2; ++hh) {
+                const int c0 = 4 * sl + 2 * hh, c1 = c0 + 1;
+                hf8[sl][2 * hh] = e8x2(a2[4 * c0 + 0] * b2[4 * c0 + 0], a2[4 * c0 + 1] * b2[4 * c0 + 1]) |
+                                          (e8x2(a2[4 * c1 + 0] * b2[4 * c1 + 0], a2[4 * c1 + 1] * b2[4 * c1 + 1]) << 16);
+                hf8[sl][2 * hh + 1] = e8x2(a2[4 * c0 + 2] * b2[4 * c0 + 2], a2[4 * c0 + 3] * b2[4 * c0 + 3]) |
+                                              (e8x2(a2[4 * c1 + 2] * b2[4 * c1 + 2], a2[4 * c1 + 3] * b2[4 * c1 + 3]) << 16);
+              }
             }
           }
           if constexpr (CHECK) audit(p.hiddenSat, hf8, 2);
@@ -688,10 +765,10 @@ inline unsigned long long* counter(const char* site) {
   return ptr;
 }
 
-template <bool E8, bool Edge, bool Check = false, int Pack = 4>
+template <bool E8, bool Edge, bool Check = false, int Pack = 4, bool HalfUp = false>
 inline void launch(Params& p, int sms) {
   static LF_TLS bool attr = false;
-  auto k = goutTrans90K<E8, Edge, Check, Pack>;
+  auto k = goutTrans90K<E8, Edge, Check, Pack, HalfUp>;
   if (!attr) {
     smemAttrNamed(k, (size_t)LayT::SMEM, "gout90::ring::goutTrans90K");
     attr = true;
@@ -704,7 +781,12 @@ inline bool run(const ParamsT& maps, int n, int sms, const FuseTrans& ft, const 
   const bool e8 = fp8TriHopper();
   const bool edge = n % 64 && n % 64 <= 32;
   const uint32_t pack = n % 64 <= 16 ? 4 : 2;
-  using Key = std::tuple<const half*, const half*, const float*, const float*, bool>;
+  // Use smaller W1 scales to leave room for the packed accumulators.
+  // W2 still accumulates in float with the original scale.
+  static const bool allowHalf = !getenv("AF3_DISABLE_RING_HALF_UP");
+  const bool halfUp = e8 && fl90::approx && sms == 114 && allowHalf;
+  const float cap = halfUp ? 25.f : 400.f;
+  using Key = std::tuple<const half*, const half*, const float*, const float*, bool, bool>;
   static LF_TLS std::map<Key, uint8_t*> weights;
   static LF_TLS bool hook = false;
   if (!hook) {
@@ -714,7 +796,7 @@ inline bool run(const ParamsT& maps, int n, int sms, const FuseTrans& ft, const 
     });
     hook = true;
   }
-  auto& w = weights[{ft.W1, ft.W2, ft.gmT, ft.btT, e8}];
+  auto& w = weights[{ft.W1, ft.W2, ft.gmT, ft.btT, e8, halfUp}];
   const int slots = e8 ? 12 : 24;
   if (!w) {
     // Prepack only immutable weights on the eager pass.
@@ -722,7 +804,7 @@ inline bool run(const ParamsT& maps, int n, int sms, const FuseTrans& ft, const 
     CK(cudaMalloc(&w, slots * 16384 + (e8 ? 16 : 0)));
     if (e8) {
       auto* scales = reinterpret_cast<float*>(w + slots * 16384);
-      scalesK<<<2, 256, 0, STREAM>>>(ft.W1, ft.W2, scales);
+      scalesK<<<2, 256, 0, STREAM>>>(ft.W1, ft.W2, scales, cap);
       packRing8K<<<768, 256, 0, STREAM>>>(ft.W1, ft.W2, scales, w);
     } else {
       packF16RingFoldK<<<1536, 128, 0, STREAM>>>(ft.W1, ft.W2, ft.gmT, ft.btT, reinterpret_cast<half*>(w));
@@ -753,15 +835,21 @@ inline bool run(const ParamsT& maps, int n, int sms, const FuseTrans& ft, const 
     else launch<false, false>(p, sms);
   } else {
     p.scales = reinterpret_cast<const float*>(w + slots * 16384);
-    if (ef2sat::e8SatOn()) {
-      p.inputSat = counter("goutTrans.ln");
-      p.hiddenSat = counter("goutTrans.hidden");
-      if (edge && pack == 2) launch<true, true, true, 2>(p, sms);
-      else if (edge) launch<true, true, true>(p, sms);
-      else launch<true, false, true>(p, sms);
-    } else if (edge && pack == 2) launch<true, true, false, 2>(p, sms);
-    else if (edge) launch<true, true>(p, sms);
-    else launch<true, false>(p, sms);
+    auto project = [&](auto mode) {
+      constexpr bool packed = decltype(mode)::value;
+      if (ef2sat::e8SatOn()) {
+        p.inputSat = counter("goutTrans.ln");
+        p.hiddenSat = counter("goutTrans.hidden");
+        if (packed) p.overflow = counter("goutTrans.upNonfinite");
+        if (edge && pack == 2) launch<true, true, true, 2, packed>(p, sms);
+        else if (edge) launch<true, true, true, 4, packed>(p, sms);
+        else launch<true, false, true, 4, packed>(p, sms);
+      } else if (edge && pack == 2) launch<true, true, false, 2, packed>(p, sms);
+      else if (edge) launch<true, true, false, 4, packed>(p, sms);
+      else launch<true, false, false, 4, packed>(p, sms);
+    };
+    if (halfUp) project(std::true_type{});
+    else project(std::false_type{});
   }
   return true;
 }

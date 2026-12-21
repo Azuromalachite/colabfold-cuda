@@ -8595,3 +8595,58 @@ from 2.35194× to 2.35710×.
 | 1200 | 23465.00 | 11576.70 | 13647.85 | 8862.75 | 12224.35 |
 | 1400 | 33648.50 | 16310.80 | 19281.15 | 12197.50 | 17134.55 |
 | Geomean | | 1.94538× | 1.66325× | 2.39828× | 1.79091× |
+
+### Packed widening accumulators in the column transition
+
+NEON and WARP suggested half accumulators for the first projection.
+On 114-SM Hopper, protein-only AF3 and OpenBind-0 jobs with FP8 and
+`--approx` now use them in the four-slot column weight ring. Each thread
+holds two groups of 32 half values in 32 registers instead of 64 float
+registers. The same eight WGMMA operations feed 16 packed tanh operations
+per half tile. W1 uses a scale target of 25, down from 400, to leave room
+for the unscaled dot products. The weight cache distinguishes the two
+scales. W2 retains its float accumulators. Set
+`AF3_DISABLE_RING_HALF_UP=1` before launch to restore the previous path.
+
+Against 0908f809, the prototype reduced median trunk time at all seven
+sizes in paired runs. At 1,400 tokens that saved 23.35 ms for OB0 and
+45.35 ms for AF3. The comparison used four warm pairs at 200, 400 and
+800 and two elsewhere. Small changes at the short end are within run
+noise. These are incremental savings against the parent. The tables
+below report stock time divided by candidate time.
+
+With `LF_E8_SAT=1`, no nonfinite values appeared at the packed gate
+output or raw up projection at 200, 400, 416 and 1,400 tokens. The counter
+includes padding. Hidden E4M3 conversion still clipped up to 10.1 ppm
+on OB0. Five seeds with five samples each at 200, 416 and 1,400 gave
+median independently aligned chain Cα RMSDs against matched stock of
+0.084, 0.323 and 1.001 Å for OB0 and 0.136, 1.048 and 1.105 Å for AF3.
+At 1,400 the medians on residues with stock pLDDT ≥70 were 0.299 and
+0.378 Å, above the stock cross-seed medians of 0.232 and 0.290 Å.
+These synthetic tests assess within-chain agreement only.
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 419.06 | 472.82 | 377.94 | 461.56 |
+| 400 | 1643.77 | 927.87 | 1098.49 | 769.33 | 1056.86 |
+| 600 | 3106.51 | 1685.19 | 1938.75 | 1356.86 | 1809.65 |
+| 800 | 5164.52 | 2714.07 | 3145.95 | 2109.59 | 2880.97 |
+| 1000 | 7938.60 | 4035.35 | 4662.48 | 3041.33 | 4239.80 |
+| 1200 | 11492.65 | 5775.87 | 6727.65 | 4323.81 | 6099.73 |
+| 1400 | 16152.59 | 7897.24 | 9314.38 | 5766.53 | 8336.95 |
+| Geomean | | 1.87350× | 1.61499× | 2.37019× | 1.74041× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 549.50 | 623.40 | 510.60 | 611.60 |
+| 400 | 2683.30 | 1422.90 | 1654.00 | 1203.50 | 1636.70 |
+| 600 | 5493.60 | 2833.50 | 3319.10 | 2304.40 | 3087.20 |
+| 800 | 9790.20 | 4916.45 | 5793.20 | 3872.70 | 5322.40 |
+| 1000 | 15623.00 | 7728.50 | 9079.10 | 5929.30 | 8168.45 |
+| 1200 | 23465.00 | 11586.75 | 13654.10 | 8800.70 | 12213.50 |
+| 1400 | 33648.50 | 16329.10 | 19293.30 | 12133.75 | 17133.35 |
+| Geomean | | 1.94520× | 1.66447× | 2.41806× | 1.79353× |
