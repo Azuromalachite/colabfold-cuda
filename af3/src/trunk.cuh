@@ -2380,6 +2380,13 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
     if (!trn && M.flag("trunk.dialect.singleTransitionF32")) { transition<float>(single, n, Cs, 4, B + ".singleTransition"); return; }
     transition<T>(single, n, Cs, 4, B + ".singleTransition", trn);
   };
+  // an attention whose output projection is all zero adds nothing (common.cuh, isDeadSingleAttention): the transition
+  // alone - which skips itself when its transition2 is all zero. (Not in Chai-1's parallel block, whose transition
+  // reads the LayerNorm the attention's dual LayerNorm makes: none of its modules is zero, and its bytes stay its own)
+  if (isDeadSingleAttention(B) && (!parallel || isDeadTransition(B + ".singleTransition"))) {
+    if (!parallel) singleTransition();
+    return;
+  }
   size_t pairs = (size_t)n * n;
   std::string A = B + ".singleAttention";
   int heads = (int)M.meta(A + ".heads"), d = (int)M.meta(A + ".dimension"), Wd = heads * d;
