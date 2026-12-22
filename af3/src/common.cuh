@@ -2047,9 +2047,15 @@ template <class T> T* scratch(const std::string& name, size_t n, bool fatal = tr
 inline void serveJobs(const std::string& dir, const char* name,
                       const std::function<int(const std::string&, const std::vector<std::string>&)>& fold) {
   printf("%s: serving %s\n", name, dir.c_str()); fflush(stdout);
+  // (a --batch's queue is under /dev/shm, emptied when the user's last login session closes: said, where the answer's null file was a segfault)
+  auto gone = [&] { fprintf(stderr, "%s: the job queue %s was removed; the structures already written are complete\n", name, dir.c_str()); lfExit(1); };
+  bool seen = false;
   for (;;) {
     std::string id;
-    if (DIR* d = opendir(dir.c_str())) {
+    DIR* d = opendir(dir.c_str());
+    if (!d && seen && errno == ENOENT) gone();
+    if (d) {
+      seen = true;
       std::vector<std::string> jobs;
       while (dirent* e = readdir(d)) {
         std::string file = e->d_name;
@@ -2084,7 +2090,9 @@ inline void serveJobs(const std::string& dir, const char* name,
       CK(lfDeviceSynchronize());
     }
     lfdone::path.clear();
-    FILE* df = fopen((base + ".done.tmp").c_str(), "w"); fprintf(df, "%d\n", code); fclose(df);
+    FILE* df = fopen((base + ".done.tmp").c_str(), "w");
+    if (!df) gone();
+    fprintf(df, "%d\n", code); fclose(df);
     rename((base + ".done.tmp").c_str(), (base + ".done").c_str());
   }
 }
