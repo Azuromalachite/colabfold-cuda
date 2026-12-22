@@ -1435,7 +1435,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             p.outSc = 1.f / vScale; vsg.ok = true;
             checkPvHaccScale(p.outSc, p.n);
             p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
-            launchKeepKVHaccTU(p, sms, false, last, STREAM, usePdl3);
+            static const int kvTailEnv = getenv("AF3_KEEPKV_TAIL") ? atoi(getenv("AF3_KEEPKV_TAIL")) : 1;
+            static const int kvSplitApEnv = getenv("AF3_KEEPKV_SPLIT_AP") ? atoi(getenv("AF3_KEEPKV_SPLIT_AP")) : 1;
+            if (kvTailEnv > 0 && (!p.approx || kvSplitApEnv != 0) && n >= 385 && n <= 400) {
+              const CUtensorMap mTBias = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias,
+                  { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                  { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 16, 1 },
+                  CU_TENSOR_MAP_SWIZZLE_128B, kvL2);
+              const CUtensorMap mTQ = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
+                  dims, strides, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+              launchKeepKVHaccTailTU(p, mTBias, mTQ, sms, STREAM, usePdl3);
+            } else {
+              launchKeepKVHaccTU(p, sms, false, last, STREAM, usePdl3);
+            }
             continue;
           }
         }
@@ -1526,8 +1538,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           const bool use4x3_16 = use4x2 && pl16.use4x3;
           const bool rowHeads = (s16RhEnv >= 0) ? (s16RhEnv != 0) : ((use4x3_16 && sms >= 132 && n <= 1400) || n <= 1280);
           const int nst = (s16NstEnv == 3 || s16NstEnv == 4) ? s16NstEnv : (useQq ? 4 : 3);
+          static const int fl16HpEnv = getenv("AF3_FL16_HP") ? atoi(getenv("AF3_FL16_HP")) : 1;
+          const bool hp16Q = rowHeads && (fl16HpEnv >= 2 || (fl16HpEnv == 1 && n >= 1153 && n <= 1280));
           const CUtensorMapL2promotion l2p = l2pEnum(s16L2Env >= 0 ? s16L2Env : (rowHeads ? 3 : 1));
-          const CUtensorMapL2promotion qL2pS16 = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : (rowHeads ? 3 : 0));
+          const CUtensorMapL2promotion qL2pS16 = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : (hp16Q ? 2 : (rowHeads ? 3 : 0)));
           if (use4x2) p.items = qtp * rg4 * heads;
           else if (useQq) p.items = qtp * rg2 * heads;
           const cuuint32_t rr4 = (use4x2 || !useQq) ? 4u : 2u;

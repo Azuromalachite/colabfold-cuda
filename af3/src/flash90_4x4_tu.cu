@@ -62,7 +62,7 @@ struct BalSched {
 };
 
 struct SplitTail {
-  int on = 0, K = 0, qHeavy = 0, X = 0, S = 0, unsplitQ = 0, qtp = 0, groups = 0, kvFirst = 1;
+  int on = 0, K = 0, qHeavy = 0, X = 0, S = 0, unsplitQ = 0, qtp = 0, groups = 0, kvFirst = 1, headPair = 0;
 };
 
 static SplitTail computeSplitTail(int n, int rows, int heads, int G) {
@@ -924,8 +924,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       if (item >= p.items) return false;
       int qi;
       if constexpr (ROW_HEADS) {
-        const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
-        h = rem / qtp; qi = rem - h * qtp; row0 = rg * 4;
+        const int g = item / qtp;
+        qi = item - g * qtp;
+        if (st.headPair && heads == 4) {
+          const int hi = (g >= 2 * rg4), x = g - hi * (2 * rg4);
+          row0 = 4 * (x >> 1); h = (hi << 1) + (x & 1);
+        } else {
+          const int rg = g / heads; h = g - rg * heads; row0 = rg * 4;
+        }
       } else {
         const int hq = rg4 * qtp;
         h = item / hq; const int rem = item - h * hq, rg = rem / qtp;
@@ -2234,6 +2240,8 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   const int grid = std::min(p.items, sms);
   SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
   st.kvFirst = (fl16_3w >= 2 || (fl16_3w == 1 && useApprox)) ? 3 : fl16KvFirst;
+  static const int fl16Hp = getenv("AF3_FL16_HP") ? atoi(getenv("AF3_FL16_HP")) : 1;
+  st.headPair = (!st.on && (fl16Hp >= 2 || (fl16Hp == 1 && p.n >= 1153 && p.n <= 1280))) ? 1 : 0;
   static const int fl16Qwg = getenv("AF3_FL16_QWG") ? atoi(getenv("AF3_FL16_QWG")) : -1;
   static const int fl16Qwg16 = getenv("AF3_FL16_QWG16") ? atoi(getenv("AF3_FL16_QWG16")) : 1;
   static const int fl16Qwg16G2 = getenv("AF3_FL16_QWG16_G2") ? atoi(getenv("AF3_FL16_QWG16_G2")) : 1;
