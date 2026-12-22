@@ -2,6 +2,12 @@
 // Transcribed from cpu/af3/diffusion/diffusion-sampler.js.
 #pragma once
 #include <charconv>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <atomic>
+#include <cerrno>
 #include "matrixjson.cuh"
 #include "diffusion.cuh"
 #include "../../cpp/af3/src/rigid.cuh"
@@ -1295,7 +1301,7 @@ inline std::string cifNameLines(const std::string& path) {
 // (an atom line's numbers, "%.3f %.3f %.3f 1.00[ %.2f]" as writeCif prints them, into b - 160 bytes hold any. A finite
 // number through std::to_chars, whose fixed precision is defined as printf's conversion and is several times faster
 // (the PAE's text relies on the same); any other through snprintf itself)
-inline int cifNumbers(char* b, size_t cap, const float* x, size_t slot, const float* bfactors) {
+inline int cifNumbers(char* b, size_t cap, const float* x, size_t slot, const float* bfactors, int parts = 3) {
   char* p = b; char* const end = b + cap;
   auto put = [&](float v, int precision) {
     if (std::isfinite(v)) {
@@ -1306,8 +1312,8 @@ inline int cifNumbers(char* b, size_t cap, const float* x, size_t slot, const fl
     p += std::max(0, std::min(k, (int)(end - p) - 1));
   };
   auto text = [&](const char* t, size_t len) { if ((size_t)(end - p) > len) { memcpy(p, t, len); p += len; } };
-  put(x[slot * 3], 3); text(" ", 1); put(x[slot * 3 + 1], 3); text(" ", 1); put(x[slot * 3 + 2], 3); text(" 1.00", 5);
-  if (bfactors) { text(" ", 1); put(bfactors[slot], 2); }
+  if (parts & 1) { put(x[slot * 3], 3); text(" ", 1); put(x[slot * 3 + 1], 3); text(" ", 1); put(x[slot * 3 + 2], 3); text(" 1.00", 5); }
+  if ((parts & 2) && bfactors) { text(" ", 1); put(bfactors[slot], 2); }
   if (p < end) *p = 0;
   return (int)(p - b);
 }
@@ -1372,12 +1378,7 @@ inline void writeCifTemplated(const std::string& path, const CifTemplate& tpl, c
       out += l.pre; out.append(num, nn > 0 ? (size_t)nn : 0); out += l.suf;
     }
   };
-  {
-    std::vector<std::thread> th;
-    for (int k = 1; k < parts; ++k) th.emplace_back(fmt, k);
-    fmt(0);
-    for (auto& t : th) t.join();
-  }
+  matrixjson::forRanges(parts, parts, [&](int k, int, int) { fmt(k); });
   FILE* f = fopen(path.c_str(), "w");
   if (!f) throw std::runtime_error("cannot write " + path + ": " + std::strerror(errno));
   const std::string names = cifNameLines(path);
@@ -1386,6 +1387,51 @@ inline void writeCifTemplated(const std::string& path, const CifTemplate& tpl, c
   for (const auto& out : piece) fwrite(out.data(), 1, out.size(), f);
   fwrite(tpl.tail.data(), 1, tpl.tail.size(), f);
   fclose(f);
+}
+// Pre-render mmCIF atom lines up to the B-factor while the confidence head runs on GPU.
+struct CifPrerender {
+  bool ok = false;
+  std::string text;
+  std::vector<size_t> end;
+};
+inline CifPrerender cifPrerender(const CifTemplate& tpl, const std::vector<float>& x) {
+  CifPrerender pre;
+  const size_t nl = tpl.lines.size();
+  for (const auto& l : tpl.lines) if (l.slot * 3 + 2 >= x.size()) return pre;
+  pre.text.reserve(nl * 72);
+  pre.end.resize(nl);
+  char num[160];
+  for (size_t li = 0; li < nl; ++li) {
+    const CifTemplateLine& l = tpl.lines[li];
+    const int nn = cifNumbers(num, sizeof num, x.data(), l.slot, nullptr, 1);
+    pre.text += l.pre; pre.text.append(num, nn > 0 ? (size_t)nn : 0);
+    pre.end[li] = pre.text.size();
+  }
+  pre.ok = true;
+  return pre;
+}
+inline void writeCifPrerendered(const std::string& path, const CifTemplate& tpl, const CifPrerender& pre, const float* bfactors) {
+  const size_t nl = tpl.lines.size();
+  std::string out;
+  out.reserve(pre.text.size() + nl * 24);
+  char num[160];
+  size_t at = 0;
+  for (size_t li = 0; li < nl; ++li) {
+    const CifTemplateLine& l = tpl.lines[li];
+    out.append(pre.text, at, pre.end[li] - at); at = pre.end[li];
+    const int nn = cifNumbers(num, sizeof num, nullptr, l.slot, bfactors, 2);
+    out.append(num, nn > 0 ? (size_t)nn : 0); out += l.suf;
+  }
+  struct Out { FILE* f; ~Out() { if (f) fclose(f); } } o{ fopen(path.c_str(), "w") };
+  if (!o.f) throw std::runtime_error("cannot write " + path + ": " + std::strerror(errno));
+  auto wr = [&](const std::string& s) {
+    if (!s.empty() && fwrite(s.data(), 1, s.size(), o.f) != s.size())
+      throw std::runtime_error("short write " + path + ": " + std::strerror(errno));
+  };
+  const std::string names = cifNameLines(path);
+  wr(names); wr(tpl.head); wr(out); wr(tpl.tail);
+  FILE* f = o.f; o.f = nullptr;
+  if (fclose(f) != 0) throw std::runtime_error("cannot close " + path + ": " + std::strerror(errno));
 }
 
 // Returns the dense slot of every ATOM/HETATM record, in file order.
@@ -1418,12 +1464,7 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
         }
       }
     };
-    {
-      std::vector<std::thread> th;
-      for (int k = 1; k < parts; ++k) th.emplace_back(fmt, k);
-      fmt(0);
-      for (auto& t : th) t.join();
-    }
+    matrixjson::forRanges(parts, parts, [&](int k, int, int) { fmt(k); });
     for (const auto& out : piece) fwrite(out.data(), 1, out.size(), f);
     fclose(f);
     return tpl.order;
@@ -1556,15 +1597,85 @@ inline std::string confidencesChainId(int a) {
   std::string id; for (a = a - 1; ; a = a / 26 - 1) { id.insert(id.begin(), (char)('A' + a % 26)); if (a < 26) break; }
   return id;
 }
+// Overlapped confidences file pre-allocation and trunk contact placement while the confidence head runs.
+// Only used when the destination file does not already exist; falls back cleanly to plain write on any error.
+// AF3_FILE_AHEAD=0 disables pre-allocation.
+struct ConfidencesAhead {
+  int fd = -1;
+  std::string path, temp;
+  size_t ctAt = 0, ctSize = 0;
+  ConfidencesAhead() = default;
+  ConfidencesAhead(const ConfidencesAhead&) = delete;
+  ConfidencesAhead& operator=(const ConfidencesAhead&) = delete;
+  ~ConfidencesAhead() { drop(); }
+  void drop() {
+    if (fd >= 0) { ::close(fd); fd = -1; }
+    if (!temp.empty()) { ::unlink(temp.c_str()); temp.clear(); }
+    ctSize = 0;
+  }
+  static bool put(int fd, const char* p, size_t len, size_t at) {
+    while (len) {
+      const ssize_t w = ::pwrite(fd, p, len, (off_t)at);
+      if (w < 0 && errno == EINTR) continue;
+      if (w <= 0) return false;
+      p += w; at += (size_t)w; len -= (size_t)w;
+    }
+    return true;
+  }
+};
+inline int confidencesAheadMode() {
+  static const int m = getenv("AF3_FILE_AHEAD") ? atoi(getenv("AF3_FILE_AHEAD")) : 1;
+  return m;
+}
+inline bool confidencesAheadOn() { return confidencesAheadMode() != 0; }
+inline size_t confidencesHeadGuess(const std::vector<size_t>& order, int n, int dense, bool contacts) {
+  const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
+  std::vector<size_t> idLen(n);
+  for (int i = 0; i < n; ++i) idLen[i] = i > 0 && asym[i] == asym[i - 1] ? idLen[i - 1] : confidencesChainId(asym[i]).size() + 2;
+  size_t len = strlen("{\"atom_chain_ids\": [") + strlen("],\n \"atom_plddts\": [") + strlen("],\n");
+  for (size_t k = 0; k < order.size(); ++k) len += (k ? 4 : 0) + idLen[order[k] / dense] + 5;
+  if (contacts) len += strlen(" \"contact_probs\": ");
+  return len;
+}
+inline void confidencesAhead(ConfidencesAhead& a, const std::string& pdbPath, const std::vector<size_t>& order, int n,
+                             int dense, bool contacts, const std::string* contactText) {
+  try {
+    a.path = confidencesStem(pdbPath) + "_confidences.json";
+    struct stat st;
+    if (::lstat(a.path.c_str(), &st) == 0 || errno != ENOENT) return;
+    size_t head = confidencesHeadGuess(order, n, dense, contacts);
+    if (confidencesAheadMode() == 2) head += 3;
+    if (confidencesAheadMode() == 4 && head > 3) head -= 3;
+    const size_t rest = (size_t)n * n * 7 + (size_t)n * 16 + 256;
+    struct rlimit lim;
+    if (::getrlimit(RLIMIT_FSIZE, &lim) != 0) return;
+    if (lim.rlim_cur != RLIM_INFINITY && (rlim_t)(head + (contactText ? contactText->size() : 0) + rest) > lim.rlim_cur) return;
+    static std::atomic<unsigned> serial{0};
+    a.temp = a.path + ".part" + std::to_string((long)getpid()) + "-" + std::to_string(serial.fetch_add(1));
+    a.fd = ::open(a.temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (a.fd < 0) { a.temp.clear(); return; }
+    static const std::vector<char> zeros((size_t)1 << 20, 0);
+    auto fill = [&](size_t at, size_t len) {
+      for (; len; ) {
+        const size_t w = std::min(len, zeros.size());
+        if (!ConfidencesAhead::put(a.fd, zeros.data(), w, at)) return false;
+        at += w; len -= w;
+      }
+      return true;
+    };
+    bool ok = fill(0, head);
+    if (ok && contactText) { ok = ConfidencesAhead::put(a.fd, contactText->data(), contactText->size(), head); a.ctAt = head; a.ctSize = contactText->size(); }
+    ok = ok && fill(head + a.ctSize, rest);
+    if (!ok) a.drop();
+  } catch (...) { a.drop(); }
+}
 // <stem>_confidences.json. paeText(): the PAE's text in pieces (matrixjson::renderParts, or append's in one), asked for
 // once the head and the contact matrix are written - af3.cu's sample thread starts this file as soon as the sample's
 // pLDDT is on the host, while its PAE is still being rendered.
-// contactText: the contact matrix already rendered (renderMatrix2 above) - the distogram's, the same for every sample
-// of a trunk, so af3.cu renders it once a fold rather than once a sample (opus-55-opt-h100: the same bytes)
 template <class PaeText>
 inline void writeConfidencesFile(const std::string& pdbPath, const std::vector<size_t>& order, int n, int dense,
                                  const std::vector<float>& plddt, const std::vector<float>& contact,
-                                 const std::string* contactText, PaeText&& paeText) {
+                                 const std::string* contactText, PaeText&& paeText, ConfidencesAhead* ahead = nullptr) {
   const std::string stem = confidencesStem(pdbPath);
   const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
   const int* res = M.i("batch.residueIndex");
@@ -1609,15 +1720,42 @@ inline void writeConfidencesFile(const std::string& pdbPath, const std::vector<s
   tail += "],\n \"token_res_ids\": [";
   for (int i = 0; i < n; ++i) { if (i) tail += ", "; tail += std::to_string(res[i]); }
   tail += "]}\n";
-  struct Out { FILE* f; ~Out() { if (f) fclose(f); } } o{ openOut(stem + "_confidences.json", "w") };
-  fwrite(j.data(), 1, j.size(), o.f);
-  if (ct) fwrite(ct->data(), 1, ct->size(), o.f);
-  fwrite(mid.data(), 1, mid.size(), o.f);
-  {
-    const std::vector<std::string> parts = paeText();
-    for (const auto& part : parts) fwrite(part.data(), 1, part.size(), o.f);
+  std::vector<std::string> parts;
+  bool haveParts = false;
+  auto pae = [&]() -> const std::vector<std::string>& {
+    if (!haveParts) { parts = paeText(); haveParts = true; }
+    return parts;
+  };
+  if (ahead && ahead->fd >= 0) {
+    size_t at = 0;
+    bool ok = true;
+    auto put = [&](const std::string& t) { ok = ok && ConfidencesAhead::put(ahead->fd, t.data(), t.size(), at); at += t.size(); };
+    put(j);
+    if (ct) { if (ahead->ctSize && ahead->ctAt == at && ahead->ctSize == ct->size()) at += ct->size(); else put(*ct); }
+    put(mid);
+    for (const auto& part : pae()) put(part);
+    put(tail);
+    ok = ok && ::ftruncate(ahead->fd, (off_t)at) == 0 && confidencesAheadMode() != 3;
+    const int fd = ahead->fd;
+    ahead->fd = -1;
+    ok = ::close(fd) == 0 && ok;
+    if (ok) { ok = ::rename(ahead->temp.c_str(), ahead->path.c_str()) == 0; if (ok) ahead->temp.clear(); }
+    if (ok) return;
+    ahead->drop();
   }
-  fwrite(tail.data(), 1, tail.size(), o.f);
+  const std::string outPath = stem + "_confidences.json";
+  struct Out { FILE* f; ~Out() { if (f) fclose(f); } } o{ openOut(outPath, "w") };
+  auto wr = [&](const std::string& s) {
+    if (!s.empty() && fwrite(s.data(), 1, s.size(), o.f) != s.size())
+      throw std::runtime_error("short write " + outPath + ": " + std::strerror(errno));
+  };
+  wr(j);
+  if (ct) wr(*ct);
+  wr(mid);
+  for (const auto& part : pae()) wr(part);
+  wr(tail);
+  FILE* f = o.f; o.f = nullptr;
+  if (fclose(f) != 0) throw std::runtime_error("cannot close " + outPath + ": " + std::strerror(errno));
 }
 // The summary's two n x n reductions, apart from its writing, so that af3.cu's sample thread can run them ahead, from
 // the head's planes where they land on the host: the chains' TM scores (tmTerm: confidence.cuh's tmChainK term, or

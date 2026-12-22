@@ -630,7 +630,10 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q1
         hA[c] = pack_h2(acc[4 * c] + b0, acc[4 * c + 1] + b1);
         hB[c] = pack_h2(acc[4 * c + 2] + b0, acc[4 * c + 3] + b1);
       }
-      if (elect) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+      if (elect) {
+        if (wg0 + 64 < p.wRows) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
+        else                    asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
+      }
       named_bar_sync(bar, 128);
 #pragma unroll
       for (int c2 = 0; c2 < 4; ++c2) {
@@ -846,7 +849,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
     fence_proxy_async();
     named_bar_sync(bar, 128);
     auto store128 = [&](const float (&acc)[64], int b) {
-      if (row0 >= p.wRows) return;
+      if (wg0 >= p.wRows) return;
       auto storeHalf = [&](const float* a, int hh, int b64) {
         uint8_t* sbuf = sStage + cw * 16384 + hh * 8192;
         const uint32_t sb_u = smem_u32(sbuf);

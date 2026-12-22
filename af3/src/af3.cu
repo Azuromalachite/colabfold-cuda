@@ -1243,7 +1243,8 @@ static int foldMain(int argc, char** argv) {
     // thread beside the next sample's confidence head, joined at the batch's end (before the next batch's
     // swapBatch can change what the model's batch entries mean): 5 x ~23 ms of a 5-sample fold
     struct SampleDone { ConfidenceOut ck; std::vector<float> xk; uint64_t sd; int sk, k; std::string path;
-                        StructureScores ss; double score; std::future<StructureScores> scoring; };
+                        StructureScores ss; double score; std::future<StructureScores> scoring;
+                        ~SampleDone() { if (scoring.valid()) scoring.wait(); } };
     std::vector<std::unique_ptr<SampleDone>> done;
     std::vector<std::future<void>> hostWork;
     static const bool confDeferOn = !(getenv("AF3_CONF_DEFER") && !atoi(getenv("AF3_CONF_DEFER")));
@@ -1304,27 +1305,46 @@ static int foldMain(int argc, char** argv) {
                            ctPtr, maxContactPtr);
         return;
       }
+      const bool pool = matrixjson::hostPoolOn();
+      ConfidencesAhead ahead;
+      std::future<void> aheadF;
+      matrixjson::WaitAll waitAhead(aheadF);
+      if (pool && haveOrder && confidencesAheadOn())
+        aheadF = matrixjson::spawn([&ahead, dp, &knownOrder, n, dense, &contact, ctPtr] {
+          confidencesAhead(ahead, dp->path, knownOrder, n, dense, !contact.empty(), contact.empty() ? nullptr : ctPtr);
+        });
+      CifPrerender cifPre;
+      if (pool && haveOrder && cifTpl.ok && cifTpl.withB && cifPath(dp->path)) cifPre = cifPrerender(cifTpl, writtenCoordinates(dp->xk));
       confidenceWait(*slot);
-      // (a thread's start is ~70 us: below 256 tokens these three run where their results are asked for - the PAE's
-      // text in the file's thread, the two reductions in this one - and from 256 on threads of their own, now)
-      const auto ahead = n >= 256 ? std::launch::async : std::launch::deferred;
-      auto paeF = std::async(ahead, [slot, n] {
+      auto go = [&](auto&& f) {
+        return (pool || n >= 256) ? matrixjson::spawn(std::forward<decltype(f)>(f))
+                                  : std::async(std::launch::deferred, std::forward<decltype(f)>(f));
+      };
+      std::future<std::vector<std::string>> paeF;
+      std::future<ptm::Chains> chainsF;
+      std::future<std::vector<double>> paeMinF;
+      matrixjson::WaitAll waitHead(paeF, chainsF, paeMinF);
+      paeF = go([slot, n] {
         return matrixjson::renderParts(confidencePae(*slot), n, matrixjson::hostThreads((size_t)n * n, 65536));
       });
-      // (the summary's chain scores and PAE minima: two n x n passes, 6 ms of 1,400 tokens' summary, from the head's
-      // planes where they landed)
-      auto chainsF = std::async(ahead, [slot, n] { return confidencesChainScores(confidenceChainTerm(*slot), n); });
-      auto paeMinF = std::async(ahead, [slot, n] { return confidencesPaeMin(confidencePae(*slot), n); });
+      chainsF = go([slot, n] { return confidencesChainScores(confidenceChainTerm(*slot), n); });
+      paeMinF = go([slot, n] { return confidencesPaeMin(confidencePae(*slot), n); });
       confidenceFinishPlddt(*slot, dp->ck);
-      auto confFile = [dp, n, dense, &contact, ctPtr, &paeF](const std::vector<size_t>& order) {
-        writeConfidencesFile(dp->path, order, n, dense, dp->ck.plddt, contact, ctPtr, [&paeF] { return paeF.get(); });
+      auto confFile = [dp, n, dense, &contact, ctPtr, &paeF, &ahead, &aheadF, &knownOrder](const std::vector<size_t>& order) {
+        if (aheadF.valid()) aheadF.get();
+        writeConfidencesFile(dp->path, order, n, dense, dp->ck.plddt, contact, ctPtr, [&paeF] { return paeF.get(); },
+                             &order == &knownOrder ? &ahead : nullptr);
       };
       std::future<void> fileF;
-      if (haveOrder) fileF = std::async(std::launch::async, [&confFile, &knownOrder] { confFile(knownOrder); });
+      matrixjson::WaitAll waitFile(fileF);
+      if (haveOrder) fileF = matrixjson::spawn([&confFile, &knownOrder] { confFile(knownOrder); });
       const bool templated = haveOrder && cifTpl.ok && cifPath(dp->path) && cifTpl.withB == (dp->ck.plddt.data() != nullptr);
-      auto structF = std::async(std::launch::async, [dp, templated, &cifTpl]() -> std::vector<size_t> {
+      std::future<std::vector<size_t>> structF;
+      matrixjson::WaitAll waitStructure(structF);
+      structF = matrixjson::spawn([dp, templated, &cifTpl, &cifPre]() -> std::vector<size_t> {
         if (!templated) return writeStructure(dp->path, dp->xk, dp->ck.plddt.data());
-        writeCifTemplated(dp->path, cifTpl, writtenCoordinates(dp->xk), dp->ck.plddt.data());
+        if (cifPre.ok) writeCifPrerendered(dp->path, cifTpl, cifPre, dp->ck.plddt.data());
+        else writeCifTemplated(dp->path, cifTpl, writtenCoordinates(dp->xk), dp->ck.plddt.data());
         static const bool verify = getenv("AF3_CIF_VERIFY") && atoi(getenv("AF3_CIF_VERIFY"));
         if (verify) {
           auto slurp = [](const std::string& p) { std::string s; if (FILE* f = fopen(p.c_str(), "rb")) { char b[65536]; size_t g; while ((g = fread(b, 1, sizeof b, f)) > 0) s.append(b, g); fclose(f); } return s; };
@@ -1350,9 +1370,14 @@ static int foldMain(int argc, char** argv) {
         fprintf(stderr, "%s: the structure's record order is not the one its confidences were written in\n", dp->path.c_str()); lfExit(1);
       }
     };
+    struct JoinHostWork {
+      std::vector<std::future<void>>& v;
+      ~JoinHostWork() { for (auto& w : v) if (w.valid()) w.wait(); }
+    } joinHostWork{hostWork};
     const bool shortHereAll = shortPair((size_t)t.n * t.n, t.C);
     const bool fastLaunchFirst = confFastOn && confDeferOn && !structural && shardedConf.empty() && !shortHereAll &&
                                  !(M.flag("trunk.dialect.chaiConfidence")) && cn > 0;
+    hostWork.reserve(hostWork.size() + cn);
     if (fastLaunchFirst) {
       if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));
       std::vector<std::unique_ptr<SampleDone>> samplesFast(cn);
@@ -1380,7 +1405,7 @@ static int foldMain(int argc, char** argv) {
           // (the positions copied here, not in the scoring's thread: the sample's structure is written from them without
           // waiting for its scores)
           dp->xk.assign(xs.begin() + (size_t)dp->k * atoms3, xs.begin() + (size_t)(dp->k + 1) * atoms3);
-          dp->scoring = std::async(std::launch::async, [dp, &fa, cn] { return scoresfast::structureScoresFast(dp->xk, fa, (int)cn); });
+          dp->scoring = matrixjson::spawn([dp, &fa, cn] { return scoresfast::structureScoresFast(dp->xk, fa, (int)cn); });
           samplesFast[j] = std::move(d);
         }
       };
@@ -1388,14 +1413,14 @@ static int foldMain(int argc, char** argv) {
         SampleDone* dp = samplesFast[k].get();
         done.push_back(std::move(samplesFast[k]));
         ConfDeferred* slot = &confSlots[k];
-        hostWork.push_back(std::async(std::launch::async, [dp, slot, sampleHost, contactText, contactTextPtr, maxContactPtr] {
+        hostWork.push_back(matrixjson::spawn([dp, slot, sampleHost, contactText, contactTextPtr, maxContactPtr] {
           sampleHost(dp, slot, contactText, contactTextPtr, maxContactPtr);
         }));
       };
       auto confStart = clock();
-      // (the scoring started on its own thread while the first head is launched, not after it: at 200 tokens the five
-      // heads take 6 ms and a sample's surface scan 5, so the last sample's scores were what the fold waited for)
-      auto scoringStarted = std::async(std::launch::async, startAllScoring);
+      std::future<void> scoringStarted;
+      matrixjson::WaitAll waitScoring(scoringStarted);
+      scoringStarted = matrixjson::spawn(startAllScoring);
       for (int k = 0; k < (int)cn; ++k) {
         const float* xkSrc = xs.data() + (size_t)k * atoms3;
         float* beta = pinBeta + (size_t)k * nD * 3;
@@ -1436,7 +1461,7 @@ static int foldMain(int argc, char** argv) {
       d->sd = runs[c0 + k].first; d->sk = runs[c0 + k].second; d->k = k;
       d->xk.assign(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3);
       if (!structural)
-        d->scoring = std::async(std::launch::async, [dp = d.get(), &fa, cn] { return scoresfast::structureScoresFast(dp->xk, fa, (int)cn); });
+        d->scoring = matrixjson::spawn([dp = d.get(), &fa, cn] { return scoresfast::structureScoresFast(dp->xk, fa, (int)cn); });
       samplesD[k] = std::move(d);
     }
     auto post = [&](std::unique_ptr<SampleDone> d, ConfidenceOut ck, ConfDeferred* slot = nullptr) {
@@ -1446,7 +1471,7 @@ static int foldMain(int argc, char** argv) {
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
-      hostWork.push_back(std::async(std::launch::async, [dp, slot, sampleHost, contactText, contactTextPtr, maxContactPtr] {
+      hostWork.push_back(matrixjson::spawn([dp, slot, sampleHost, contactText, contactTextPtr, maxContactPtr] {
         sampleHost(dp, slot, contactText, contactTextPtr, maxContactPtr);
       }));
     };
@@ -1455,7 +1480,7 @@ static int foldMain(int argc, char** argv) {
     for (int k = 0; k < (int)cn; ++k) {
       auto d = std::move(samplesD[k]);
       std::vector<float>& xk = d->xk;
-      auto startScoring = [&] { d->scoring = std::async(std::launch::async, [dp = d.get(), &fa, cn] { return scoresfast::structureScoresFast(dp->xk, fa, (int)cn); }); };
+      auto startScoring = [&] { d->scoring = matrixjson::spawn([dp = d.get(), &fa, cn] { return scoresfast::structureScoresFast(dp->xk, fa, (int)cn); }); };
       auto s1 = clock();
       // pseudo-beta off the structure, then the confidence head
       float* beta = pinBeta + (size_t)k * nD * 3;

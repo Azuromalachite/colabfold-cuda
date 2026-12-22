@@ -6294,7 +6294,7 @@ __global__ void __launch_bounds__(Lay6WgVT_T<QK8>::THREADS, 1) tok90_6wg_pv8tK(c
         const float2 sf = __half22float2(both);
         const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 11.f), __float2half_ru(ceilf(sf.y) - 11.f));
         const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
-        const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-2048.f);
+        const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-8192.f);
         if constexpr (!FIRST_M) {
           uint32_t sc;
           asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc) : "r"(asU32(__hsub2(__hmax2(peaks, kLow), __hmax2(uNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
@@ -6608,7 +6608,7 @@ __global__ void __launch_bounds__(Lay5s1qVT_T<QK8>::THREADS, 1) tok90_5s1q_pv8tK
       const float2 sf = __half22float2(both);
       const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 11.f), __float2half_ru(ceilf(sf.y) - 11.f));
       const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
-      const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-2048.f);
+      const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-8192.f);
       if constexpr (!FIRST_M) {
         uint32_t sc;
         asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc) : "r"(asU32(__hsub2(__hmax2(peaks, kLow), __hmax2(uNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
@@ -6958,7 +6958,7 @@ __global__ void __launch_bounds__(Lay5sM32VT::THREADS, 1) tok90_m32_pv8tK(const 
       const float2 sf = __half22float2(both);
       const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 11.f), __float2half_ru(ceilf(sf.y) - 11.f));
       const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
-      const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-2048.f);
+      const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-8192.f);
       if constexpr (!FIRST_M) {
         uint32_t sc;
         asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc) : "r"(asU32(__hsub2(__hmax2(peaks, kLow), __hmax2(uNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
@@ -7324,7 +7324,7 @@ __global__ void __launch_bounds__(Lay5s2qVT_T<QK8>::THREADS, 1) tok90_5s2q_pv8tK
       const float2 sf = __half22float2(both);
       const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 11.f), __float2half_ru(ceilf(sf.y) - 11.f));
       const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
-      const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-2048.f);
+      const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-8192.f);
       if constexpr (!FIRST_M) {
         uint32_t sc;
         asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc) : "r"(asU32(__hsub2(__hmax2(peaks, kLow), __hmax2(uNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
@@ -7740,7 +7740,7 @@ __global__ void __launch_bounds__(Lay5s3qVT_T<QK8>::THREADS, 1) tok90_5s3q_pv8tK
       const float2 sf = __half22float2(both);
       const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 11.f), __float2half_ru(ceilf(sf.y) - 11.f));
       const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
-      const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-2048.f);
+      const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-8192.f);
       if constexpr (!FIRST_M) {
         uint32_t sc;
         asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc) : "r"(asU32(__hsub2(__hmax2(peaks, kLow), __hmax2(uNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
@@ -8028,7 +8028,7 @@ __global__ void __launch_bounds__(LayL112Vt::THREADS, 1) tok90L112Qk8VtK(const _
       const float2 sf = __half22float2(both);
       const __half2 uTile = __halves2half2(__float2half_ru(ceilf(sf.x) - 11.f), __float2half_ru(ceilf(sf.y) - 11.f));
       const __half2 uNew = FIRST_M ? uTile : __hmax2_nan(peaks, uTile);
-      const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-2048.f);
+      const float2 uf = __half22float2(uNew); const __half2 kLow = __float2half2_rn(-8192.f);
       if constexpr (!FIRST_M) {
         uint32_t sc;
         asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc) : "r"(asU32(__hsub2(__hmax2(peaks, kLow), __hmax2(uNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));

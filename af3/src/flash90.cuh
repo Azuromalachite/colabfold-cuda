@@ -1112,6 +1112,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_con
       writeOut(q0 + 2 * BQ, 2, o2, l2);
       writeOut(q0 + 3 * BQ, 3, o3, l3);
     }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     __syncwarp();
     if (lane == 0) barArrive(qEmpty);
   }
