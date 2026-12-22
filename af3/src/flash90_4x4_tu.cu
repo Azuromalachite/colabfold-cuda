@@ -436,7 +436,6 @@ FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& thresho
                               uint32_t& bFold, uint32_t& ovfMask, uint32_t ovfBitLo, uint64_t vd0,
                               uint32_t (&nextS)[16], int curS = 0,
                               uint32_t bBase0 = 0, uint32_t bBase1 = 0, uint32_t bBase2 = 0, uint32_t bBase3 = 0) {
-  constexpr float thOff = 4.5f;
   __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
   for (int nb = 1; nb < N / 8; ++nb) {
@@ -456,9 +455,7 @@ FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& thresho
     const float2 nf = __half22float2(both);
     if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 2038.f)) ovfMask |= ovfBitLo;
     if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 2038.f)) ovfMask |= (ovfBitLo << 1);
-    const __half2 cNew = __floats2half2_rn(
-        (nf.x <= 1024.f) ? ceilf(nf.x) : (2.f * ceilf(0.5f * nf.x)),
-        (nf.y <= 1024.f) ? ceilf(nf.y) : (2.f * ceilf(0.5f * nf.y)));
+    const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
     if constexpr (!IS_FIRST) {
       uint32_t sc;
       asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
@@ -467,8 +464,10 @@ FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& thresho
       const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
       acc.scaleH2(asU32(__low2half2(sch)), asU32(__high2half2(sch)));
     }
-    const __half2 th5 = __hadd2(cNew, __float2half2_rn(5.f));
-    threshold = __hfma2(__hlt2(th5, __float2half2_rn(1024.f)), __float2half2_rn(0.5f), th5);
+    uint32_t thU;
+    // Exact product 5.5 - 2^-17: rounds to c+5.5 below 1024 and c+5.0 at/above 1024 for all 3,063 anchors [-1024..2038] + -inf.
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(thU) : "r"(0x3de13de1u), "r"(0x437c437cu), "r"(asU32(cNew)));
+    threshold = asH2(thU);
     bFold = foldBpv8(asU32(__hmax2(cNew, kLow)));
   }
   const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
@@ -616,7 +615,6 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
                                   uint32_t (&S)[16], PVAcc4x4& acc, __half2& threshold,
                                   uint32_t& bFold, uint32_t& ovfMask, uint32_t ovfBitLo, uint64_t vd0,
                                   uint32_t (&nextS)[16]) {
-  constexpr float thOff = 4.5f;
   __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
   for (int nb = 1; nb < N / 8; ++nb) {
@@ -636,9 +634,7 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
     const float2 nf = __half22float2(both);
     if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 2038.f)) ovfMask |= ovfBitLo;
     if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 2038.f)) ovfMask |= (ovfBitLo << 1);
-    const __half2 cNew = __floats2half2_rn(
-        (nf.x <= 1024.f) ? ceilf(nf.x) : (2.f * ceilf(0.5f * nf.x)),
-        (nf.y <= 1024.f) ? ceilf(nf.y) : (2.f * ceilf(0.5f * nf.y)));
+    const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
     if constexpr (!IS_FIRST) {
       uint32_t sc;
       asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
@@ -647,8 +643,10 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
       const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
       acc.scaleH2(asU32(__low2half2(sch)), asU32(__high2half2(sch)));
     }
-    const __half2 th5 = __hadd2(cNew, __float2half2_rn(5.f));
-    threshold = __hfma2(__hlt2(th5, __float2half2_rn(1024.f)), __float2half2_rn(0.5f), th5);
+    uint32_t thU;
+    // Exact product 5.5 - 2^-17: rounds to c+5.5 below 1024 and c+5.0 at/above 1024 for all 3,063 anchors [-1024..2038] + -inf.
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(thU) : "r"(0x3de13de1u), "r"(0x437c437cu), "r"(asU32(cNew)));
+    threshold = asH2(thU);
     bFold = foldBpv8(asU32(__hmax2(cNew, kLow)));
   }
   const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
