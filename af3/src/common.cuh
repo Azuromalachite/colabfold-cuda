@@ -2123,7 +2123,7 @@ inline int trunkPdlMask() {
   static const int m = [] {
     if (!pdlOn()) return 0;
     const char* e = getenv("AF3_TRUNK_PDL");
-    return e ? atoi(e) : 62;
+    return e ? atoi(e) : 54;
   }();
   return m;
 }

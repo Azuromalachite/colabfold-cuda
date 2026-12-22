@@ -2784,18 +2784,45 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
     else fenceF(acc);
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
+    if constexpr (HACC_W2) {
+#pragma unroll
+      for (int i = 0; i < 32; ++i) {
+        uint32_t v;
+        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(v) : "r"(accH[i]), "r"(0x38003800u));
+        asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(accH[i]) : "r"(v));
+      }
+      barWait(xFull + cw, it & 1);
+      const uint32_t row = (uint32_t)(16 * wiw + (ln & 15));
+      const uint32_t rsw = row & 7u, hi16 = (uint32_t)(ln >> 4), rb = uXw + row * 128u;
+      const __half2 hh = __float2half2_rn(0.5f);
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const uint32_t ch = (uint32_t)(2 * (u & 3)) + hi16;
+        uint32_t m0, m1, m2, m3;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(m0), "=r"(m1), "=r"(m2), "=r"(m3)
+                     : "r"(rb + (uint32_t)(u >> 2) * 8192u + ((ch ^ rsw) << 4)) : "memory");
+        const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&m0), hh);
+        const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&m1), hh);
+        const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&m2), hh);
+        const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&m3), hh);
+        const __half2 g0 = __hfma2(h0, *reinterpret_cast<const __half2*>(&accH[4 * u + 0]), h0);
+        const __half2 g1 = __hfma2(h1, *reinterpret_cast<const __half2*>(&accH[4 * u + 1]), h1);
+        const __half2 g2 = __hfma2(h2, *reinterpret_cast<const __half2*>(&accH[4 * u + 2]), h2);
+        const __half2 g3 = __hfma2(h3, *reinterpret_cast<const __half2*>(&accH[4 * u + 3]), h3);
+        af[u][0] = *reinterpret_cast<const uint32_t*>(&g0);
+        af[u][1] = *reinterpret_cast<const uint32_t*>(&g1);
+        af[u][2] = *reinterpret_cast<const uint32_t*>(&g2);
+        af[u][3] = *reinterpret_cast<const uint32_t*>(&g3);
+      }
+    } else {
     barWait(xFull + cw, it & 1);
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
       const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
       uint32_t v0, v1, t0, t1;
-      if constexpr (HACC_W2) {
-        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(v0) : "r"(accH[2 * nb]), "r"(0x38003800u));
-        asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(v1) : "r"(accH[2 * nb + 1]), "r"(0x38003800u));
-      } else {
-        v0 = packH(0.5f * acc[4 * nb], 0.5f * acc[4 * nb + 1]);
-        v1 = packH(0.5f * acc[4 * nb + 2], 0.5f * acc[4 * nb + 3]);
-      }
+      v0 = packH(0.5f * acc[4 * nb], 0.5f * acc[4 * nb + 1]);
+      v1 = packH(0.5f * acc[4 * nb + 2], 0.5f * acc[4 * nb + 3]);
       asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t0) : "r"(v0));
       asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t1) : "r"(v1));
       const __half2 hh = __float2half2_rn(0.5f);
@@ -2804,6 +2831,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
       const __half2 g0 = __hfma2(h0, *reinterpret_cast<const __half2*>(&t0), h0), g1 = __hfma2(h1, *reinterpret_cast<const __half2*>(&t1), h1);
       af[nb >> 1][(nb & 1) * 2] = *reinterpret_cast<const uint32_t*>(&g0);
       af[nb >> 1][(nb & 1) * 2 + 1] = *reinterpret_cast<const uint32_t*>(&g1);
+    }
     }
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);

@@ -204,7 +204,10 @@ __global__ void __launch_bounds__(128, 4) st90K(const __grid_constant__ Params p
     constexpr bool IS_LAST = decltype(lastTag)::value;
     const int s = t % NST;
     if (t + 2 < tiles) {
-      if (t > 0) __syncthreads();
+      if (t > 0) {
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        __syncthreads();
+      }
       issueStage(t + 2);
       asm volatile("cp.async.wait_group 2;\n" ::: "memory");
     } else if (t + 1 < tiles) {
