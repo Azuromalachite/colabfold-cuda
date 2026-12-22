@@ -9486,3 +9486,96 @@ positions between chains are outside the scope of this test.
 | 1200 | 23465.00 | 11514.45 | 13641.60 | 8308.85 | 12154.15 |
 | 1400 | 33648.50 | 16177.85 | 19282.65 | 11379.55 | 17112.60 |
 | Geomean | | 1.95479× | 1.66419× | 2.53949× | 1.79775× |
+
+### Template embedding and paired attention
+
+For one live template pass, the query projection writes directly into
+the activation. With no geometry or template feature bias, the packed
+paths add the row and column projections as they convert to BF16.
+The addition order is query + (row + column). On exit, one warp
+per token pair computes LayerNorm, repeat weighting, scaling and
+ReLU. The padded layout reads the first 64 elements of each 128-wide
+BF16 row before overwriting it with 64 floats. The final projection
+still uses FP32 input. Set `AF3_DISABLE_TEMPLATE_ENTRY=1` or
+`AF3_DISABLE_TEMPLATE_EXIT=1` to isolate these changes.
+
+The 16-bit `--approx` path uses native 64-channel BF16 template blocks
+adapted from WARP 5254dfd9. Set `AF3_TMPL64=0` for the previous stack.
+The 8-bit approximate path retains the padded implementation.
+The one-pass optimizations follow WARP 8832b630 and the FP32 exit
+in WARP 5254dfd9. The 114-SM H100 selector uses paired D16 attention
+starting at 193 tokens by default and 257 with `--approx`.
+Both use packed hardware exponentials.
+
+At 261 tokens, traces across AF3 and OpenBind-0 in all four modes
+confirmed that two live slots (one with geometry and one empty)
+bypass both fusions. A single slot with geometry runs only the exit
+fusion. An empty slot alone runs the exit fusion in all modes and
+the entry fusion with `--approx`. All 19 outputs matched the control
+with the same template input in each of the 24 comparisons.
+
+#### Within-chain checks on synthetic repeats
+
+Each 200-residue chain is aligned independently, with five samples
+at each of five seeds. The table gives median Cα RMSD in Å against
+stock with consecutive stock seeds as the control. The ≥70 columns
+refit residues with stock Cα pLDDT ≥70 for each chain. These comparisons
+measure variation in predictions. Experimental accuracy and relative
+positions between chains are outside the scope of this test.
+
+| Model | Bits | Tokens | Stock seeds | Candidate | Stock seeds ≥70 | Candidate ≥70 | Mean ΔpLDDT |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| AF3 | 8 | 200 | 0.378 | 0.143 | 0.194 | 0.133 | -0.212 |
+| AF3 | 8 | 400 | 1.393 | 0.529 | 0.221 | 0.205 | -0.061 |
+| AF3 | 8 | 600 | 1.406 | 1.035 | 0.246 | 0.243 | -0.313 |
+| AF3 | 8 | 800 | 1.612 | 1.181 | 0.296 | 0.356 | -0.623 |
+| AF3 | 8 | 1000 | 1.616 | 1.107 | 0.321 | 0.284 | -0.140 |
+| AF3 | 8 | 1200 | 1.944 | 1.550 | 0.375 | 0.361 | +0.174 |
+| AF3 | 8 | 1400 | 1.478 | 1.218 | 0.290 | 0.342 | +0.144 |
+| AF3 | 16 | 200 | 0.378 | 0.016 | 0.194 | 0.015 | +0.006 |
+| AF3 | 16 | 400 | 1.393 | 0.052 | 0.221 | 0.024 | +0.010 |
+| AF3 | 16 | 600 | 1.406 | 0.310 | 0.246 | 0.099 | +0.077 |
+| AF3 | 16 | 800 | 1.612 | 1.326 | 0.296 | 0.242 | +0.253 |
+| AF3 | 16 | 1000 | 1.616 | 0.769 | 0.321 | 0.148 | +0.168 |
+| AF3 | 16 | 1200 | 1.944 | 1.540 | 0.375 | 0.262 | +0.282 |
+| AF3 | 16 | 1400 | 1.478 | 1.252 | 0.290 | 0.222 | +0.259 |
+| OB0 | 8 | 200 | 0.441 | 0.080 | 0.245 | 0.061 | +0.342 |
+| OB0 | 8 | 400 | 1.410 | 0.312 | 0.226 | 0.166 | +0.198 |
+| OB0 | 8 | 600 | 1.228 | 0.460 | 0.221 | 0.201 | +0.279 |
+| OB0 | 8 | 800 | 1.630 | 1.390 | 0.231 | 0.282 | -0.120 |
+| OB0 | 8 | 1000 | 1.420 | 0.842 | 0.200 | 0.227 | +0.063 |
+| OB0 | 8 | 1200 | 1.406 | 1.030 | 0.270 | 0.318 | -0.076 |
+| OB0 | 8 | 1400 | 1.497 | 0.929 | 0.232 | 0.299 | +0.396 |
+| OB0 | 16 | 200 | 0.441 | 0.017 | 0.245 | 0.016 | +0.011 |
+| OB0 | 16 | 400 | 1.410 | 0.033 | 0.226 | 0.018 | -0.017 |
+| OB0 | 16 | 600 | 1.228 | 0.132 | 0.221 | 0.031 | +0.104 |
+| OB0 | 16 | 800 | 1.630 | 0.301 | 0.231 | 0.039 | +0.132 |
+| OB0 | 16 | 1000 | 1.420 | 0.365 | 0.200 | 0.046 | +0.239 |
+| OB0 | 16 | 1200 | 1.406 | 0.566 | 0.270 | 0.071 | +0.141 |
+| OB0 | 16 | 1400 | 1.497 | 0.596 | 0.232 | 0.097 | +0.089 |
+
+#### OB0 wall time with three recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 682.40 | 419.45 | 471.90 | 376.84 | 458.28 |
+| 400 | 1643.77 | 926.19 | 1078.60 | 749.03 | 1045.90 |
+| 600 | 3106.51 | 1679.41 | 1935.53 | 1336.58 | 1793.50 |
+| 800 | 5164.52 | 2706.09 | 3137.34 | 2050.04 | 2860.32 |
+| 1000 | 7938.60 | 4021.98 | 4663.47 | 2969.93 | 4191.47 |
+| 1200 | 11492.65 | 5747.95 | 6724.76 | 4181.97 | 6001.60 |
+| 1400 | 16152.59 | 7853.83 | 9325.14 | 5587.71 | 8244.07 |
+| Geomean | | 1.87912× | 1.62047× | 2.42566× | 1.75855× |
+
+#### AF3 internal time with ten recycles in milliseconds
+
+| Tokens | Stock | 8-bit | 16-bit | Approx 8-bit | Approx 16-bit |
+|---|---:|---:|---:|---:|---:|
+| 200 | 942.80 | 545.30 | 621.40 | 489.50 | 605.20 |
+| 400 | 2683.30 | 1413.80 | 1656.10 | 1149.80 | 1618.60 |
+| 600 | 5493.60 | 2834.90 | 3311.15 | 2230.80 | 3048.15 |
+| 800 | 9790.20 | 4889.35 | 5793.45 | 3690.45 | 5255.80 |
+| 1000 | 15623.00 | 7667.10 | 9073.75 | 5616.25 | 8065.25 |
+| 1200 | 23465.00 | 11521.05 | 13622.80 | 8312.75 | 11977.30 |
+| 1400 | 33648.50 | 16190.30 | 19251.15 | 11362.10 | 16927.55 |
+| Geomean | | 1.95672× | 1.66670× | 2.54041× | 1.81707× |

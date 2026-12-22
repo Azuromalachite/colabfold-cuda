@@ -1593,7 +1593,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     p.items = (int)(((size_t)n + BQ - 1) / BQ * ((r + R - 1) / R) * heads);
 #ifdef LF_AF3_RING
     if constexpr (D == 16 && R == 4 && NST == 3 && MB == 1 && std::is_same_v<OT, half>) {
-      if (templatePair && sms == 114 && n >= 577 && n <= 1400) {
+      if (templatePair && sms == 114 && n >= (approx ? 257 : 193) && n <= 1400) {
         const size_t posS = 4 * W, rowS = n * posS;
         const int qt = (n + BK - 1) / BK, last = (n - 1) % BK + 1;
         const int rg4 = (r + 3) / 4;
