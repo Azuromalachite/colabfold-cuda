@@ -5,8 +5,10 @@ here="/home/shadeform/colabfold-cuda"
 obj="/tmp/af3_obj"
 mkdir -p "$obj"
 sobj="$here/cpp/featurise/standalone.o"
-archflags="-gencode arch=compute_90a,code=sm_90a --threads 0"
-rpath_dir="$(dirname "$(dirname "$(command -v nvcc)")")/lib64"
+archflags="-gencode arch=compute_90a,code=sm_90a"
+cuda_root="$(dirname "$(dirname "$(command -v nvcc)")")"
+cupti=(); [ -f "$cuda_root/extras/CUPTI/include/cupti.h" ] && cupti=(-I"$cuda_root/extras/CUPTI/include")
+rpath_dir="$cuda_root/lib64"
 rpath=(-Xlinker "-rpath,$rpath_dir")
 cd "$here/af3"
 
@@ -26,7 +28,7 @@ for x in src/*.cu; do
     sc=2; psc=4
     if [ "$b" = "af3" ]; then sc=0; psc=0; fi
     echo "  compiling $x (split-compile=$sc, ptxas=$psc) ..."
-    nvcc -O1 -std=c++17 $archflags --split-compile $sc -Xptxas --split-compile=$psc --default-stream per-thread --use_fast_math -c "$x" -o "$o" &
+    nvcc -O1 -std=c++17 $archflags --split-compile $sc -Xptxas --split-compile=$psc --default-stream per-thread --use_fast_math "${cupti[@]}" -c "$x" -o "$o" &
     pids+=($!)
   fi
 done
