@@ -2045,11 +2045,12 @@ template <class T> T* scratch(const std::string& name, size_t n, bool fatal = tr
 // its output goes to <id>.log and its exit status to <id>.done (renamed into place). Jobs run in name
 // order; one whose first line reads "quit" stops the server. `fold(input, flags)` returns the exit status.
 inline void serveJobs(const std::string& dir, const char* name,
-                      const std::function<int(const std::string&, const std::vector<std::string>&)>& fold) {
+                      const std::function<int(const std::string&, const std::vector<std::string>&)>& fold,
+                      bool made = false) {     // (made: the directory exists already - this process's own --batch queue)
   printf("%s: serving %s\n", name, dir.c_str()); fflush(stdout);
   // (a --batch's queue is under /dev/shm, emptied when the user's last login session closes: said, where the answer's null file was a segfault)
   auto gone = [&] { fprintf(stderr, "%s: the job queue %s was removed; the structures already written are complete\n", name, dir.c_str()); lfExit(1); };
-  bool seen = false;
+  bool seen = made;
   for (;;) {
     std::string id;
     DIR* d = opendir(dir.c_str());

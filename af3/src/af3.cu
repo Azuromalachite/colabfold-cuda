@@ -1493,7 +1493,7 @@ static int foldMain(int argc, char** argv) {
       freeTrunk(t); CHIRALITY = Chirality{};
       forgetEntries(M.unload(seg));
       return code;
-    });
+    }, lf::standalone::OWN_QUEUE == serveDir);
     return 0;
   }
   bool detach = false;

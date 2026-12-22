@@ -1106,7 +1106,7 @@ static int foldMain(int argc, char** argv) {
       CK(cudaStreamSynchronize(STREAM));
       forgetEntries(M.unload(seg));
       return code;
-    });
+    }, lf::standalone::OWN_QUEUE == serveDir);
     if (IN_MULTI) return 0;
     finish(0);
   }

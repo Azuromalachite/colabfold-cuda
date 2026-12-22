@@ -574,7 +574,7 @@ static int foldMain(int argc, char** argv) {
       CK(cudaStreamSynchronize(STREAM));
       forgetEntries(M.unload(seg));
       return code;
-    });
+    }, lf::standalone::OWN_QUEUE == serveDir);
     finish(0);
   }
   if (waitInput) {          // the exporter writes model.idx last, by a rename
