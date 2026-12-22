@@ -1259,6 +1259,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
       loadFa(isEdge);
       if constexpr (SEP_PROD) {
         if (k + 1 < nIter) {
+          asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
           barSync(1 + wg);
           if (issuer) issueProd(k + 1);
         }
@@ -3605,6 +3606,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutgTin90K8(const __grid_constan
         loadProdE8Fa(fa, sProdU, wiw, lane, g, q);
         if constexpr (SEP_PROD) {
           if (k + 1 < nIter) {
+            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
             barSync(1 + wg);
             if (issuer) issueProd(k + 1);
           }

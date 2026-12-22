@@ -447,13 +447,18 @@ FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& thresho
     __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-    const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
+    const __half2 kLow = __float2half2_rn(-1025.f);
     __half2 cOld = kLow;
-    if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
+    if constexpr (!IS_FIRST) {
+      cOld = h2floor(__hsub2(threshold, __float2half2_rn(5.f)));
+      both = __hmax2_nan(both, cOld);
+    }
     const float2 nf = __half22float2(both);
-    if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfMask |= ovfBitLo;
-    if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfMask |= (ovfBitLo << 1);
-    const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
+    if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 2038.f)) ovfMask |= ovfBitLo;
+    if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 2038.f)) ovfMask |= (ovfBitLo << 1);
+    const __half2 cNew = __floats2half2_rn(
+        (nf.x <= 1024.f) ? ceilf(nf.x) : (2.f * ceilf(0.5f * nf.x)),
+        (nf.y <= 1024.f) ? ceilf(nf.y) : (2.f * ceilf(0.5f * nf.y)));
     if constexpr (!IS_FIRST) {
       uint32_t sc;
       asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
@@ -462,7 +467,8 @@ FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& thresho
       const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
       acc.scaleH2(asU32(__low2half2(sch)), asU32(__high2half2(sch)));
     }
-    threshold = __hadd2(cNew, kOff);
+    const __half2 th5 = __hadd2(cNew, __float2half2_rn(5.f));
+    threshold = __hfma2(__hlt2(th5, __float2half2_rn(1024.f)), __float2half2_rn(0.5f), th5);
     bFold = foldBpv8(asU32(__hmax2(cNew, kLow)));
   }
   const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
@@ -621,13 +627,18 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
     __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
     both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-    const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
+    const __half2 kLow = __float2half2_rn(-1025.f);
     __half2 cOld = kLow;
-    if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
+    if constexpr (!IS_FIRST) {
+      cOld = h2floor(__hsub2(threshold, __float2half2_rn(5.f)));
+      both = __hmax2_nan(both, cOld);
+    }
     const float2 nf = __half22float2(both);
-    if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfMask |= ovfBitLo;
-    if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfMask |= (ovfBitLo << 1);
-    const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
+    if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 2038.f)) ovfMask |= ovfBitLo;
+    if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 2038.f)) ovfMask |= (ovfBitLo << 1);
+    const __half2 cNew = __floats2half2_rn(
+        (nf.x <= 1024.f) ? ceilf(nf.x) : (2.f * ceilf(0.5f * nf.x)),
+        (nf.y <= 1024.f) ? ceilf(nf.y) : (2.f * ceilf(0.5f * nf.y)));
     if constexpr (!IS_FIRST) {
       uint32_t sc;
       asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
@@ -636,7 +647,8 @@ FL90_DEVI void softmaxPV8_4x4_qwg(int t, int tq, int curS, int n, int tig,
       const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
       acc.scaleH2(asU32(__low2half2(sch)), asU32(__high2half2(sch)));
     }
-    threshold = __hadd2(cNew, kOff);
+    const __half2 th5 = __hadd2(cNew, __float2half2_rn(5.f));
+    threshold = __hfma2(__hlt2(th5, __float2half2_rn(1024.f)), __float2half2_rn(0.5f), th5);
     bFold = foldBpv8(asU32(__hmax2(cNew, kLow)));
   }
   const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
@@ -2241,7 +2253,6 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
   st.kvFirst = (fl16_3w >= 2 || (fl16_3w == 1 && useApprox)) ? 3 : fl16KvFirst;
   static const int fl16Hp = getenv("AF3_FL16_HP") ? atoi(getenv("AF3_FL16_HP")) : 1;
-  st.headPair = (!st.on && (fl16Hp >= 2 || (fl16Hp == 1 && p.n >= 1153 && p.n <= 1280))) ? 1 : 0;
   static const int fl16Qwg = getenv("AF3_FL16_QWG") ? atoi(getenv("AF3_FL16_QWG")) : -1;
   static const int fl16Qwg16 = getenv("AF3_FL16_QWG16") ? atoi(getenv("AF3_FL16_QWG16")) : 1;
   static const int fl16Qwg16G2 = getenv("AF3_FL16_QWG16_G2") ? atoi(getenv("AF3_FL16_QWG16_G2")) : 1;
@@ -2255,8 +2266,9 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   const int qt1 = (p.n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   const bool usePair8Shape = (fl16Pair8 > 0) && !st.on && qt1 >= 10 && ((qt1 & 3) == 2) && rg4 >= 2 && ((rg4 & 1) == 0);
   const bool usePair8 = usePair8Shape && (useBs3 || (!useApprox && qt1 >= 14));
+  st.headPair = (!st.on && !usePair8 && (fl16Hp >= 2 || (fl16Hp == 1 && p.n >= 769))) ? 1 : 0;
   const bool use16dQwgP8 = !useApprox && (fl16Qwg16 > 0) && (fl16Bs3 != 0) && (LAST == 64) && usePair8;
-  const bool use16dQwgG2 = !useApprox && (fl16Qwg16G2 > 0) && (fl16Bs3 != 0) && !st.on && !usePair8 && (LAST == 48) && (p.n >= fl16QwgMinN);
+  const bool use16dQwgG2 = !useApprox && (fl16Qwg16G2 > 0) && (fl16Bs3 != 0) && !st.on && !usePair8 && (LAST == 48 || LAST == 32) && (p.n >= fl16QwgMinN);
   const int gridP8 = usePair8 ? std::min((rg4 >> 1) * p.heads * (2 * ((qt1 - 2) >> 2) + 1), sms) : grid;
   constexpr size_t SMEM_P8 = 231552;
   auto go = [&](auto rhTag, auto apTag, auto spTag, auto btTag) {
@@ -2303,7 +2315,7 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
           return;
         }
       }
-      if constexpr (!decltype(spTag)::value && LAST == 48) {
+      if constexpr (!decltype(spTag)::value && (LAST == 48 || LAST == 32)) {
         if (use16dQwgG2) {
           auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, false, false, true, true, BT, false>;
           static thread_local bool ready = false;

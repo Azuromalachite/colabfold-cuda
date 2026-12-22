@@ -1539,7 +1539,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           const bool rowHeads = (s16RhEnv >= 0) ? (s16RhEnv != 0) : ((use4x3_16 && sms >= 132 && n <= 1400) || n <= 1280);
           const int nst = (s16NstEnv == 3 || s16NstEnv == 4) ? s16NstEnv : (useQq ? 4 : 3);
           static const int fl16HpEnv = getenv("AF3_FL16_HP") ? atoi(getenv("AF3_FL16_HP")) : 1;
-          const bool hp16Q = rowHeads && (fl16HpEnv >= 2 || (fl16HpEnv == 1 && n >= 1153 && n <= 1280));
+          const bool hp16Q = rowHeads && (fl16HpEnv >= 2 || (fl16HpEnv == 1 && n >= 769 && (qt1 & 3) != 2));
           const CUtensorMapL2promotion l2p = l2pEnum(s16L2Env >= 0 ? s16L2Env : (rowHeads ? 3 : 1));
           const CUtensorMapL2promotion qL2pS16 = l2pEnum(flQL2pEnv >= 0 ? flQL2pEnv : (hp16Q ? 2 : (rowHeads ? 3 : 0)));
           if (use4x2) p.items = qtp * rg4 * heads;

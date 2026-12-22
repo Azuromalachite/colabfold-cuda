@@ -873,11 +873,14 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
         t.dDrawIdx = poolAllocT<int>(needIdx);
         t.dDrawIdxCap = needIdx;
       }
-      int* hSlot = t.hostDrawIdx + (size_t)(t.drawRing & 15) * t.hostDrawIdxStride;
+      const int slotIdx = t.drawRing & 15;
+      if (t.drawRing >= 16 && slotIdx == 0) CK(cudaEventSynchronize(t.drawDone));
+      int* hSlot = t.hostDrawIdx + (size_t)slotIdx * t.hostDrawIdxStride;
       ++t.drawRing;
       memcpy(hSlot, chosen.data(), nChosen * sizeof(int));
       if (nSlot) memcpy(hSlot + nChosen, slotSrc->data(), nSlot * sizeof(int));
       CK(cudaMemcpyAsync(t.dDrawIdx, hSlot, needIdx * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      if (slotIdx == 15) CK(cudaEventRecord(t.drawDone, STREAM));
       unpackMsaPoolK<<<blocks((size_t)t.S * n), 256, 0, STREAM>>>(
           poolDev, t.dDrawIdx, nSlot ? (t.dDrawIdx + nChosen) : nullptr, t.dSlotChain,
           t.S, t.n, t.slotChains, t.msaRows, t.deletion, t.msaMask, t.msaPairedRows, t.queryDrawn);
