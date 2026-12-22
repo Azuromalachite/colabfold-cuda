@@ -2511,7 +2511,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // opendde trunk 1288.2 -> 1228.1 ms, intellifold2 trunk 1937.3 -> 1891.9 ms)
   const size_t perRow = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8));
   size_t maxR = shortPair(pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
-  R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
+  if (GRID_JOIN.want) R = (size_t)n;
+  else R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
   float scale = 1.f / sqrtf((float)D);
   int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);            // (multi-GPU: this rank's rows or columns)
   for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
@@ -2696,9 +2697,17 @@ inline bool gridAttentionJoined256(float* src, float* dst, const float* mask, in
   if (D != 64 || Wd != 256 || heads != 4 || !fl90::use(n, n) || flashRegStaged() || FLASH_QHI) return false;
   if (hasW(preRow + ".outputProjectionBias") || hasW(preCol + ".outputProjectionBias")) return false;
   const size_t pairs = (size_t)n * n;
-  if (pairs > (size_t)INT_MAX || pairs * 4 * Wd * 2 > (size_t)4 * 1024 * 1024 * 1024ULL) return false;
+  if (n < 64 || pairs > (size_t)INT_MAX || pairs * 4 * Wd * 2 > (size_t)4 * 1024 * 1024 * 1024ULL) return false;
   const bool f8 = fp8TriHopper() && !(getenv("AF3_GRID_OUT8") && !atoi(getenv("AF3_GRID_OUT8"))) &&
                   !(getenv("AF3_G256_Q8") && !atoi(getenv("AF3_G256_Q8")));
+  if (f8 && !tri90::gridIn256Use(4 * Wd, pairs, heads)) return false;
+  const size_t perRow = (size_t)n * (5 * Wd * sizeof(half) + C * (sizeof(half) + 8));
+  const size_t maxR = shortPair(pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
+  if ((size_t)n > maxR) return false;
+  const size_t joinBytes = pairs * 2 * Wd * (f8 ? 1 : 2) + 2 * (size_t)Wd * C * (f8 ? 1 : 2);
+  const size_t baseR = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * 4 * Wd)));
+  const size_t fitR = std::max<size_t>(baseR, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16) + joinBytes)));
+  if (fitR < (size_t)n) return false;
   if (f8) {
     static const char* const scaleOverride = getenv("AF3_GRID_OUT8_SC");
     const float baseSc = scaleOverride ? (float)atof(scaleOverride) :
