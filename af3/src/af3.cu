@@ -336,6 +336,7 @@ static int foldMain(int argc, char** argv) {
   tin90::pack8 = fl90::approx && !getenv("AF3_DISABLE_TIN_E8");
   tc5a::hardwareExp = sharedHopper && !fl90::approx;
   tk90::linearPV = fl90::approx && !getenv("AF3_DISABLE_TOK_LINEAR");
+  affn90::useE8 = atomHalfPair && fp8TriHopper() && !getenv("AF3_DISABLE_ATOM_E8");
   affn90::carry80 = tin90::af3 && !getenv("AF3_DISABLE_ATOM_CARRY80");
   affn90::finishAtoms = tin90::af3 && !getenv("AF3_DISABLE_ATOM_FINISH");
   atomAggregate16 = ATOM_HALF && tin90::af3 && !getenv("AF3_DISABLE_AGGR16");

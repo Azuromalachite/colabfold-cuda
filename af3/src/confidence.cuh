@@ -82,6 +82,36 @@ __global__ void confidencePairInitK(float* pair, const float* left, const float*
   if (!caBins && Wdist) v += sqrtf(sqOf[ij] + 1e-10f) * Wdist[c];
   pairSt<PT>(pair, t, pairLd<PT>(pair, t) + v);
 }
+// NEON 526e335b. Add the confidence features while reading the original
+// BF16 trunk pair. Only use this for distinct source and destination buffers.
+__global__ void confidencePairInitDirect128K(float* __restrict__ dstPair, const float* __restrict__ srcPair,
+                                             const float* __restrict__ left, const float* __restrict__ right,
+                                             const int* __restrict__ binOf, const float* __restrict__ sqOf,
+                                             const float* __restrict__ pairMask, const float* __restrict__ Wd,
+                                             const float* __restrict__ Wdist, int n, bool caBins, bool unmasked) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const size_t ij = ((size_t)blockIdx.x << 3) + (size_t)warp;
+  if (ij >= (size_t)n * n) return;
+  const int i = (int)(ij / n), j = (int)(ij % n);
+  const int c = lane << 2;
+  const float4 l = __ldg(reinterpret_cast<const float4*>(left + (size_t)j * 128 + c));
+  const float4 r = __ldg(reinterpret_cast<const float4*>(right + (size_t)i * 128 + c));
+  float4 v = make_float4(l.x + r.x, l.y + r.y, l.z + r.z, l.w + r.w);
+  const int bin = __ldg(binOf + ij);
+  if (bin >= 0) {
+    const float m = unmasked ? 1.f : __ldg(pairMask + ij);
+    const float4 wd = __ldg(reinterpret_cast<const float4*>(Wd + (size_t)bin * 128 + c));
+    v.x += wd.x * m; v.y += wd.y * m; v.z += wd.z * m; v.w += wd.w * m;
+  }
+  if (!caBins && Wdist) {
+    const float dist = sqrtf(__ldg(sqOf + ij) + 1e-10f);
+    const float4 wdi = __ldg(reinterpret_cast<const float4*>(Wdist + c));
+    v.x += dist * wdi.x; v.y += dist * wdi.y; v.z += dist * wdi.z; v.w += dist * wdi.w;
+  }
+  const float4 p = pairLd4<__nv_bfloat16>(srcPair, (ij << 7) + c);
+  pairSt4<__nv_bfloat16>(dstPair, (ij << 7) + c, make_float4(p.x + v.x, p.y + v.y, p.z + v.z, p.w + v.w));
+}
+
 // AlphaFold 3's interface TM term (confidence_head.py's tmscore_adjusted_pae, its second): the same expectation of
 // 1 / (1 + (e / d0)^2) over the PAE distribution as the global term, with d0 from the pair's own chains - the chain's
 // tokens on the diagonal, the two chains' summed off it - in place of every token's. chain_pair_iptm (and chain_ptm,
@@ -724,8 +754,11 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     boltz2Reembed(pair, single, trunkPair, trunkSingle, targetFeat, pseudoBeta, pairMask, n, C, Cs, F, p16);
     if (!inPlace && trunkPairRead) trunkPairRead();
   } else {
-  if (!inPlace) CK(cudaMemcpyAsync(pair, trunkPair, pairBytes, cudaMemcpyDeviceToDevice, STREAM));
-  if (!inPlace && trunkPairRead) trunkPairRead();
+  const bool directInit = !inPlace && n <= 1400 && p16 && C == 128 && pair != trunkPair &&
+      tin90::af3 && tri90::smCount() == 114 && !M.flag("trunk.dialect.confidenceGlobalNorm") &&
+      !getenv("AF3_DISABLE_CONF_DIRECT");
+  if (!inPlace && !directInit) CK(cudaMemcpyAsync(pair, trunkPair, pairBytes, cudaMemcpyDeviceToDevice, STREAM));
+  if (!inPlace && !directInit && trunkPairRead) trunkPairRead();
   CK(cudaMemcpyAsync(single, trunkSingle, (size_t)n * Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
   if (M.flag("trunk.dialect.confidenceGlobalNorm")) {
     // rf3 normalises every detached trunk input over the whole tensor first (target_feat over the
@@ -760,7 +793,12 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   const bool chai = M.flag("trunk.dialect.chaiConfidence");     // chai-1's 16-bin distance embedding, unmasked
   confidenceBinK<<<blocks(pairs), 256, 0, STREAM>>>(pseudoBeta, n, bins, 3.25f, 50.75f, caDgram, binOf, sqOf, chai);
   size_t initGrid = (C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C);
-  if (p16) confidencePairInitK<__nv_bfloat16><<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
+  if (directInit) {
+    confidencePairInitDirect128K<<<blocks(pairs * 32), 256, 0, STREAM>>>(pair, trunkPair, left, right, binOf, sqOf,
+        pairMask, W(P + ".distogramFeatProject"), Wopt(P + ".distanceFeatProject"), n, caDgram, chai);
+    // The source stays live until the fused initialization reads it.
+    if (trunkPairRead) trunkPairRead();
+  } else if (p16) confidencePairInitK<__nv_bfloat16><<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
     W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai);
   else confidencePairInitK<<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
     W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai);
@@ -904,7 +942,16 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     }
     for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
       size_t cnt = std::min(rowsPer, pairs - r0);
-      chunkLogits(headNorm(ownRows(r0, cnt), ln, cnt, C, "paeLogitsLn"), r0, cnt, "paeLogits", "paeInterLogits");
+      const float* xn;
+      if (p16 && n <= 1400 && C == 128 && tin90::af3 && tri90::smCount() == 114 &&
+          hasW(P + ".paeLogitsLnScale") && !getenv("AF3_DISABLE_CONF_DIRECT")) {
+        layerNorm2<__nv_bfloat16, float>(reinterpret_cast<const __nv_bfloat16*>(pair) + r0 * C, ln, cnt, C,
+                                         P + ".paeLogitsLnScale", P + ".paeLogitsLnOffset");
+        xn = ln;
+      } else {
+        xn = headNorm(ownRows(r0, cnt), ln, cnt, C, "paeLogitsLn");
+      }
+      chunkLogits(xn, r0, cnt, "paeLogits", "paeInterLogits");
       reducePae(r0, cnt);
     }
   } else {

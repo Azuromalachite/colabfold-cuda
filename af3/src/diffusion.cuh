@@ -2730,6 +2730,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             outproj90::wave<1536>(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
           } else if (direct) {
             dgemm90::launchDirect<1536>(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
+          } else if (tile112 && grows >= 1920 && tokenQkv && !fl90::approx &&
+                     (dgemm90::stageMask() & 2) && !getenv("AF3_DISABLE_EXACT_DOWN")) {
+            outproj90::launch<2, 112, true, 1536, 4, true>(
+                reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
           } else if (dgemm90::useFp8Down((int)grows, I, C)) {
             if (chain) dgemm90::launchWave8<1536>(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
             else if (tile112) dgemm90::launchFp8Ct<112, 9>(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, 768, 1536, downAlpha);

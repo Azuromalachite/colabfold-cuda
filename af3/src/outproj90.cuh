@@ -45,7 +45,36 @@ __device__ __forceinline__ void project(const CtP& p, int n0, int m0) {
   // Match cuBLASLt's FP32 additions between panels. With two live
   // fragments, add the previous one while the current WGMMA runs.
   float acc[BM / 2] = {};
-  if constexpr (CHAIN) {
+  if constexpr (CHAIN && PIPE) {
+    // Match cuBLASLt's FP32 additions between 128-channel panels.
+    // Refill only after all warpgroups retire the previous fragment.
+    static_assert(K == 1536 && ST == 4 && BM == 112 && NW == 2);
+    float tmp[2][BM / 2];
+#pragma unroll
+    for (int ch = 0; ch < K / 128; ++ch) {
+      const int cur = ch % ST;
+      mbar_wait(fullB + cur, (ch / ST) & 1);
+      stepFp8<BM, 0>(tmp[ch % 2], sw + cur * WB, sx + cur * XB);
+      if (ch > 0) {
+        wgmma_wait<1>();
+        const int next = ch - 1 + ST;
+        if (next < K / 128) {
+          __syncthreads();
+          if (tid == 0) {
+            const int slot = next % ST;
+            mbar_expect(fullB + slot, SB);
+            tma_load_2d(sW + slot * WB, &p.tmW, fullB + slot, next * BK, n0);
+            tma_load_2d(sX + slot * XB, &p.tmX, fullB + slot, next * BK, m0);
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < BM / 2; ++i) acc[i] += tmp[(ch - 1) % 2][i];
+      }
+    }
+    wgmma_wait<0>();
+#pragma unroll
+    for (int i = 0; i < BM / 2; ++i) acc[i] += tmp[1][i];
+  } else if constexpr (CHAIN) {
     // NEON b1cbd973. Carry the WGMMA accumulator across panels.
     // This changes rounding, so use only for approximate folds.
     static_assert(K % 128 == 0 && ST <= K / 128);

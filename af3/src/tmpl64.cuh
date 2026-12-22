@@ -1630,7 +1630,7 @@ inline void launchToutgTin64(const __nv_bfloat16* prodT, __nv_bfloat16* pair,
   constexpr int R = 3, NST = 2;
   const uint64_t plane = (uint64_t)Lp * (uint64_t)Lp;
   ToutgTin64Params p{};
-  p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prodT, { (uint64_t)Lp, (uint64_t)Lp, 64 },
+  p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prodT, { (uint64_t)n, (uint64_t)n, 64 },
                        { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mp    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { 64, (uint64_t)n, (uint64_t)n },
                        { 128, (uint64_t)n * 128 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1662,7 +1662,7 @@ inline void launchToutGin64(const __nv_bfloat16* prod, __nv_bfloat16* pair,
   constexpr int R = 3, NST = 2;
   const uint64_t plane = (uint64_t)Lp * (uint64_t)Lp;
   ToutGin64Params p{};
-  p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { (uint64_t)Lp, (uint64_t)Lp, 64 },
+  p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { (uint64_t)n, (uint64_t)n, 64 },
                        { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mp    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { 64, (uint64_t)n, (uint64_t)n },
                        { 128, (uint64_t)n * 128 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);

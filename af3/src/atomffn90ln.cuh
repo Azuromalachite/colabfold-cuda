@@ -597,6 +597,8 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
 
 #include "atomqkv2.cuh"
 #include "atomffn90t.cuh"
+#include "atomffn90e8.cuh"
+inline LF_TLS bool useE8 = false;
 
 inline LF_TLS bool carry80 = false;
 inline LF_TLS bool finishAtoms = false;
@@ -627,6 +629,36 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
                      const half* xqIn, const half* xkIn, half* qg, half* kv,
                      const half* wq, const half* wg, const half* wk, const half* wv,
                      int A, int q1, float eps, bool preNormed) {
+  if (useE8 && !prevY && !preNormed && A >= 19950 && A == 5 * q1 && q1 % 32 == 0 &&
+      !(((uintptr_t)qg | (uintptr_t)kv) & 15) && !getenv("AF3_DISABLE_ATOM_E8_QKV")) {
+    struct PackedE8 { uint8_t* w = nullptr; half* sc = nullptr; };
+    static LF_TLS std::map<const half*, PackedE8> packedE8;
+    static LF_TLS const bool hookE8 = (FORGET_HOOKS.push_back([] { packedE8.clear(); }), true);
+    (void)hookE8;
+    auto& pk = packedE8[wq];
+    if (!pk.w) {
+      pk.w = wpool<uint8_t>((size_t)4 * 128 * 128);
+      pk.sc = wpool<half>((size_t)4 * 128);
+      e8::packAtomQkv4WE8K<<<4 * 128, 32, 0, STREAM>>>(wq, wg, wk, wv, pk.w, pk.sc);
+    }
+    e8::QkvLnE8Params pe{};
+    pe.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.w, {128, 128, 4}, {128, 16384}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    pe.wSc = pk.sc; pe.act = act;
+    pe.qScale = qScale; pe.qShift = qShift; pe.kScale = kScale; pe.kShift = kShift;
+    pe.xqIn = xqIn; pe.xkIn = xkIn; pe.qg = qg; pe.kv = kv;
+    pe.A = A; pe.q1 = q1; pe.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; pe.eps = eps;
+    constexpr int sm = e8::QkvE8Lay64::SMEM;
+    static LF_TLS bool ready = false;
+    if (!ready) {
+      CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<false, false, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
+      CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<false, true, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
+      ready = true;
+    }
+    const int blocks64 = (A + 63) / 64;
+    if (A % 64) e8::atomQkv90LnE8K<false, false, true, false><<<blocks64, 512, sm, STREAM>>>(pe);
+    else e8::atomQkv90LnE8K<false, true, true, false><<<blocks64, 512, sm, STREAM>>>(pe);
+    return;
+  }
   static std::map<const half*, half*> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
@@ -701,6 +733,48 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
                   const float* tg, const float* postMask,
                   int A, int q1, int H, float eps, bool up = false, bool* folded = nullptr, const float* foldMask = nullptr,
                   bool finish = false, half* aggregate = nullptr) {
+  if (useE8 && !up && wtr2 && H == 256 && A >= 19950 && A == 5 * q1 && q1 % 32 == 0 &&
+      (!out || folded) && !getenv("AF3_DISABLE_ATOM_E8_FFN")) {
+    struct PackedE8 { uint8_t *up = nullptr, *dn = nullptr; half* upSc = nullptr; float* dnSc = nullptr; };
+    static LF_TLS std::map<const half*, PackedE8> packedE8;
+    static LF_TLS const bool hookE8 = (FORGET_HOOKS.push_back([] { packedE8.clear(); }), true);
+    (void)hookE8;
+    const int nChunks = H / 64;
+    const bool hasTr2 = wtr2 != nullptr;
+    auto& pk = packedE8[wup];
+    if (!pk.up) {
+      const int nSl = nChunks + (hasTr2 ? 1 : 0);
+      pk.up = wpool<uint8_t>((size_t)nSl * 128 * 128);
+      pk.upSc = wpool<half>((size_t)nSl * 128);
+      pk.dn = wpool<uint8_t>((size_t)nChunks * 128 * 64);
+      pk.dnSc = wpool<float>(128);
+      e8::packAtomFfnWUpE8K<<<nSl * 128, 32, 0, STREAM>>>(wtr2, wup, pk.up, pk.upSc, H, hasTr2 ? 1 : 0);
+      e8::packAtomFfnWDnE8K<<<128, 32, 0, STREAM>>>(wdn, pk.dn, pk.dnSc, H);
+    }
+    e8::LnE8Params pe{};
+    pe.tm_up = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.up, {128, 128, (uint64_t)(nChunks + (hasTr2 ? 1 : 0))}, {128, 16384}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    pe.tm_dn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.dn, {64, 128, (uint64_t)nChunks}, {64, 8192}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+    pe.wUpSc = pk.upSc; pe.wDnSc = pk.dnSc;
+    pe.act = act; pe.y = y; pe.gate = gate; pe.scale = scale; pe.shift = shift;
+    pe.tg = tg; pe.postMask = postMask;
+    pe.A = A; pe.q1 = q1; pe.nChunks = nChunks; pe.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; pe.eps = eps;
+    if (out) {
+      pe.postMask = finish ? nullptr : foldMask;
+      *folded = true;
+    }
+    pe.act16Out = aggregate;
+    constexpr int sm = e8::FfnE8Lay64<true, false>::SMEM;
+    static LF_TLS bool ready = false;
+    if (!ready) {
+      CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<true, false, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
+      CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<true, true, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
+      ready = true;
+    }
+    const int blocks64 = (A + 63) / 64;
+    if (A % 64) e8::atomFfn90LnE8K<true, false, true, false><<<blocks64, 384, sm, STREAM>>>(pe);
+    else e8::atomFfn90LnE8K<true, true, true, false><<<blocks64, 384, sm, STREAM>>>(pe);
+    return;
+  }
   struct Packed { half *up = nullptr, *dn = nullptr, *u = nullptr; bool hasTr2 = false; };
   static std::map<const half*, Packed> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
