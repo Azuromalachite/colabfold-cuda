@@ -1938,6 +1938,51 @@ gatedAddAdaLnTokW8K(float* __restrict__ act, const half* y, const half* gate, in
       if (!lane) redW[warp][sm] = make_float2(s[sm], ss[sm]);
     }
     __syncthreads();
+    if constexpr (DUAL_Q8 && !E8) {
+      __shared__ uint32_t rmxW[3][NS];
+#pragma unroll
+      for (int sm = 0; sm < NS; ++sm) {
+        const float mean = (redW[0][sm].x + redW[1][sm].x + redW[2][sm].x) * (1.f / 768.f);
+        const float inv = rsqrtf(fmaxf((redW[0][sm].y + redW[1][sm].y + redW[2][sm].y) * (1.f / 768.f) - mean * mean, 0.f) + ADA_EPS);
+        const __half2 negMean = __float2half2_rn(-mean), invH2 = __float2half2_rn(inv);
+        const size_t base = ((size_t)sm * period + token) * 768 + c;
+        uint4 packed;
+        packed.x = gaaAdaH2(vuH2[sm].x, negMean, invH2, scRaw.x, shRaw.x);
+        packed.y = gaaAdaH2(vuH2[sm].y, negMean, invH2, scRaw.y, shRaw.y);
+        packed.z = gaaAdaH2(vuH2[sm].z, negMean, invH2, scRaw.z, shRaw.z);
+        packed.w = gaaAdaH2(vuH2[sm].w, negMean, invH2, scRaw.w, shRaw.w);
+        if (out) *reinterpret_cast<uint4*>(out + base) = packed;
+        vuH2[sm] = packed;
+        const uint32_t mxH = gaaAbsMaxH2(gaaAbsMaxH2(packed.x, packed.y), gaaAbsMaxH2(packed.z, packed.w));
+        const uint32_t lo = mxH & 0xffffu, hi = mxH >> 16;
+        uint32_t mx16 = lo > hi ? lo : hi;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        mx16 = __reduce_max_sync(~0u, mx16);
+#else
+#pragma unroll
+        for (int o = 16; o; o >>= 1) { mx16 = max(mx16, __shfl_xor_sync(~0u, mx16, o)); }
+#endif
+        if (!lane) rmxW[warp][sm] = mx16;
+      }
+      __syncthreads();
+#pragma unroll
+      for (int sm = 0; sm < NS; ++sm) {
+        const uint32_t peak16 = max(max(rmxW[0][sm], rmxW[1][sm]), rmxW[2][sm]);
+        const uint16_t p16 = (uint16_t)peak16;
+        const float rowMax = __half2float(*reinterpret_cast<const half*>(&p16));
+        const float sc = (peak16 >= 0x7c00u) ? NAN : ((rowMax > 1e-6f) ? (416.f / rowMax) : 1.f);
+        if (threadIdx.x == 0) dualSc[(size_t)sm * period + token] = 1.f / sc;
+        const __half2 scH2 = __float2half2_rn(sc);
+        const size_t base = ((size_t)sm * period + token) * 768 + c;
+        const uint32_t q0 = gaaMulH2(vuH2[sm].x, scH2), q1 = gaaMulH2(vuH2[sm].y, scH2);
+        const uint32_t q2 = gaaMulH2(vuH2[sm].z, scH2), q3 = gaaMulH2(vuH2[sm].w, scH2);
+        uint2 w8;
+        w8.x = (uint32_t)gaaPackE8H2(q0) | ((uint32_t)gaaPackE8H2(q1) << 16);
+        w8.y = (uint32_t)gaaPackE8H2(q2) | ((uint32_t)gaaPackE8H2(q3) << 16);
+        *reinterpret_cast<uint2*>(dual8 + base) = w8;
+      }
+      return;
+    }
 #pragma unroll
     for (int sm = 0; sm < NS; ++sm) {
       const float mean = (redW[0][sm].x + redW[1][sm].x + redW[2][sm].x) * (1.f / 768.f);
@@ -2016,7 +2061,7 @@ gatedAddAdaLnTokW8K(float* __restrict__ act, const half* y, const half* gate, in
     preSh[j] = __half2float(shh[j]);
   }
   if constexpr (DUAL_Q8 && !E8) {
-    __shared__ float rmx[3][NS];
+    __shared__ uint32_t rmx[3][NS];
 #pragma unroll
     for (int sm = 0; sm < NS; ++sm) {
       const float mean = (red[0][sm].x + red[1][sm].x + red[2][sm].x) * (1.f / 768.f);
@@ -2025,12 +2070,12 @@ gatedAddAdaLnTokW8K(float* __restrict__ act, const half* y, const half* gate, in
       const float* v0 = reinterpret_cast<const float*>(&vu[sm][0]);
       const float* v1 = reinterpret_cast<const float*>(&vu[sm][1]);
       float o0[4], o1[4];
-      float mx = 0.f;
+      uint32_t mxU = 0u;
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         o0[j] = preSc[j]     * ((v0[j] - mean) * inv) + preSh[j];
         o1[j] = preSc[j + 4] * ((v1[j] - mean) * inv) + preSh[j + 4];
-        mx = fmaxf(mx, fmaxf(fabsf(o0[j]), fabsf(o1[j])));
+        mxU = max(mxU, max(__float_as_uint(o0[j]) & 0x7fffffffu, __float_as_uint(o1[j]) & 0x7fffffffu));
       }
       if (out) {
         uint4 packed;
@@ -2044,15 +2089,20 @@ gatedAddAdaLnTokW8K(float* __restrict__ act, const half* y, const half* gate, in
       }
       vu[sm][0] = make_float4(o0[0], o0[1], o0[2], o0[3]);
       vu[sm][1] = make_float4(o1[0], o1[1], o1[2], o1[3]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      mxU = __reduce_max_sync(~0u, mxU);
+#else
 #pragma unroll
-      for (int o = 16; o >= 1; o >>= 1) { mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o)); }
-      if (!lane) rmx[warp][sm] = mx;
+      for (int o = 16; o >= 1; o >>= 1) { mxU = max(mxU, __shfl_xor_sync(~0u, mxU, o)); }
+#endif
+      if (!lane) rmx[warp][sm] = mxU;
     }
     __syncthreads();
 #pragma unroll
     for (int sm = 0; sm < NS; ++sm) {
-      const float rowMax = fmaxf(fmaxf(rmx[0][sm], rmx[1][sm]), rmx[2][sm]);
-      const float sc = (rowMax > 1e-6f) ? (416.f / rowMax) : 1.f;
+      const uint32_t peak = max(max(rmx[0][sm], rmx[1][sm]), rmx[2][sm]);
+      const float rowMax = __uint_as_float(peak);
+      const float sc = (peak >= 0x7f800000u) ? NAN : ((rowMax > 1e-6f) ? (416.f / rowMax) : 1.f);
       if (threadIdx.x == 0) dualSc[(size_t)sm * period + token] = 1.f / sc;
       const size_t base = ((size_t)sm * period + token) * 768 + c;
       const float* v0 = reinterpret_cast<const float*>(&vu[sm][0]);
@@ -2152,15 +2202,41 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               using A = cuda::access_property;
               const uint64_t aProp = static_cast<uint64_t>((gaaL2 > 0 || (gaaL2 < 0 && rows > 1536)) ? A{A::persisting{}} : A{});
               if ((gaaTok & 1) && preCond && preAct && pdl8) {
-                if constexpr (A16 && !R) {
-                  if (lfmath::allowApprox() && gaaA2On()) {
-                    static const bool carve8A2 = [] {
+                static const int tokW8E8 = getenv("AF3_TOK_W8_ALL") ? atoi(getenv("AF3_TOK_W8_ALL")) : 1;
+                if constexpr (A16) {
+                  const bool w8Ok = tokW8E8 && ((ldg & 7) == 0) && ((lds & 7) == 0) &&
+                                    ((((uintptr_t)gate | (uintptr_t)scale | (uintptr_t)shift | (uintptr_t)y | (uintptr_t)actPtr) & 15) == 0) &&
+                                    (((uintptr_t)out & 7) == 0);
+                  if constexpr (!R) {
+                    if (lfmath::allowApprox() && gaaA2On()) {
+                      if (w8Ok) {
+                        static const bool carve8W8A2 = [] {
+                          if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
+                            cudaFuncSetAttribute((gatedAddAdaLnTokW8K<false, true, true, false, 0, true>), cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                          return true;
+                        }();
+                        (void)carve8W8A2;
+                        pdlLaunch(gatedAddAdaLnTokW8K<false, true, true, false, 0, true>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr, (float*)nullptr);
+                        return;
+                      }
+                      static const bool carve8A2 = [] {
+                        if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
+                          cudaFuncSetAttribute((gatedAddAdaLnTokK<false, true, true, false, true>), cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                        return true;
+                      }();
+                      (void)carve8A2;
+                      pdlLaunch(gatedAddAdaLnTokK<false, true, true, false, true>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr, (float*)nullptr);
+                      return;
+                    }
+                  }
+                  if (w8Ok) {
+                    static const bool carve8W8 = [] {
                       if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
-                        cudaFuncSetAttribute((gatedAddAdaLnTokK<false, true, true, false, true>), cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                        cudaFuncSetAttribute((gatedAddAdaLnTokW8K<R, true, true, false, 0, false>), cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
                       return true;
                     }();
-                    (void)carve8A2;
-                    pdlLaunch(gatedAddAdaLnTokK<false, true, true, false, true>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr, (float*)nullptr);
+                    (void)carve8W8;
+                    pdlLaunch(gatedAddAdaLnTokW8K<R, true, true, false, 0, false>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr, (float*)nullptr);
                     return;
                   }
                 }
@@ -2239,15 +2315,41 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               ADALN_DUAL_DONE = true;
               static const int dualTok = getenv("AF3_DUAL_TOK") ? atoi(getenv("AF3_DUAL_TOK")) : 1;
               if (dualTok && period >= 384 && (!fp8TriHopper() || pdl8)) {
-                if constexpr (A16 && !R) {
-                  if (period > 448 && lfmath::allowApprox() && gaaA2On()) {
-                    static const bool carveDA2 = [] {
+                static const int tokW8Dual = getenv("AF3_TOK_W8_ALL") ? atoi(getenv("AF3_TOK_W8_ALL")) : 1;
+                if constexpr (A16) {
+                  const bool w8Ok = tokW8Dual && ((ldg & 7) == 0) && ((lds & 7) == 0) &&
+                                    ((((uintptr_t)gate | (uintptr_t)scale | (uintptr_t)shift | (uintptr_t)y | (uintptr_t)actPtr | (uintptr_t)out) & 15) == 0) &&
+                                    (((uintptr_t)ADALN_DUAL8 & 7) == 0);
+                  if constexpr (!R) {
+                    if (period > 448 && lfmath::allowApprox() && gaaA2On()) {
+                      if (w8Ok) {
+                        static const bool carveDW8A2 = [] {
+                          if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
+                            cudaFuncSetAttribute((gatedAddAdaLnTokW8K<false, false, true, true, 0, true>), cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                          return true;
+                        }();
+                        (void)carveDW8A2;
+                        pdlLaunch(gatedAddAdaLnTokW8K<false, false, true, true, 0, true>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, ADALN_DUAL8, ADALN_DUALSC);
+                        return;
+                      }
+                      static const bool carveDA2 = [] {
+                        if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
+                          cudaFuncSetAttribute((gatedAddAdaLnTokK<false, false, true, true, true>), cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                        return true;
+                      }();
+                      (void)carveDA2;
+                      pdlLaunch(gatedAddAdaLnTokK<false, false, true, true, true>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, ADALN_DUAL8, ADALN_DUALSC);
+                      return;
+                    }
+                  }
+                  if (w8Ok) {
+                    static const bool carveDW8 = [] {
                       if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
-                        cudaFuncSetAttribute((gatedAddAdaLnTokK<false, false, true, true, true>), cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                        cudaFuncSetAttribute((gatedAddAdaLnTokW8K<R, false, true, true, 0, false>), cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
                       return true;
                     }();
-                    (void)carveDA2;
-                    pdlLaunch(gatedAddAdaLnTokK<false, false, true, true, true>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, ADALN_DUAL8, ADALN_DUALSC);
+                    (void)carveDW8;
+                    pdlLaunch(gatedAddAdaLnTokW8K<R, false, true, true, 0, false>, dim3(period), dim3(th), 0, actPtr, y, gate, ldg, scale, shift, lds, out, period, 0.f, aProp, ADALN_DUAL8, ADALN_DUALSC);
                     return;
                   }
                 }
@@ -4339,19 +4441,24 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   if (ATOM_HALF) launchSkip(half{}); else launchSkip(0.f);
   bool maskPerBlock = M.flag(Dd + ".blocks.0.maskAtomActPerBlock");
   bool prevFolded = false;
+  bool prevNextQkv = false;
   for (size_t b = 0; b < d.blocks.size(); ++b) {
     const bool last = b + 1 == d.blocks.size();
     const float* prevGate = (b > 0 && !prevFolded) ? d.blocks[b - 1].tg : nullptr;
     const float* prevAttGate = (b > 0 && st.noResidual) ? d.blocks[b - 1].zg : nullptr;
     const float* prevMask = (b > 0 && !prevFolded && maskPerBlock) ? enc.qMask : nullptr;
-    bool folded = false;
+    bool folded = false, nextQkvDone = false;
+    std::string nextBName = !last ? (Dd + ".blocks." + std::to_string(b + 1)) : std::string();
     crossAttentionBlock(act, st, d.blocks[b], sh, C, d.heads, d.D, Dd + ".blocks." + std::to_string(b),
                         prevGate, prevMask, true, nullptr,
                         prevAttGate, b == 0 && preNorm0,
                         maskPerBlock ? enc.qMask : nullptr, &folded,
                         nullptr, nullptr,
-                        actBf16, decC16, decAct16, decAct16 && !last);
+                        actBf16, decC16, decAct16, decAct16 && !last,
+                        !last ? &d.blocks[b + 1] : nullptr, !last ? &nextBName : nullptr,
+                        prevNextQkv, !last ? &nextQkvDone : nullptr);
     prevFolded = folded;
+    prevNextQkv = nextQkvDone;
   }
   if (lenW(Dd + ".atomFeaturesToPositionUpdate") != (size_t)C * 3) { fprintf(stderr, "decoder: position update is not C x 3\n"); lfExit(1); }
   if (DEC_RAW_UPD && DEC_FUSE_LN.request && ATOM_HALF && C == 128 && !part && !st.noResidual && prevFolded) {

@@ -40,7 +40,9 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
   static const int twoCtaEnv = getenv("AF3_ATOM_2CTA") ? atoi(getenv("AF3_ATOM_2CTA")) : 1;
   static const bool haccEnvTop = !(getenv("AF3_ATOM_HACC") && !atoi(getenv("AF3_ATOM_HACC")));
   static const int smsQ = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
-  const bool qkv2WaveWin = (((size_t)A + 63) / 64 + smsQ - 1) / smsQ * 64 < (((size_t)A + 79) / 80 + smsQ - 1) / smsQ * 80;
+  // atomQkv90Ln2K runs 2 CTAs/SM (2*smsQ CTAs/wave): prefer it above 2 full NA=80 waves (L >= 600 on 114 SMs)
+  // where 2-CTA/SM latency hiding beats 1-CTA/SM atomQkv90LnTK on both 16a and 16d.
+  const bool qkv2WaveWin = (((size_t)A + 79) / 80) > (size_t)(2 * smsQ);
   if (twoCtaEnv && tOn && qkvPre && haccEnvTop && !p.prevY && !p.prevAtt && A >= 64 &&
       (preNormed || (q1 > 0 && A == 5 * q1)) && (twoCtaEnv >= 2 || qkv2WaveWin)) {
     static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
@@ -371,6 +373,116 @@ void tu_launchFfnLnE8(const e8::LnE8Params& p, int A, int q1, bool hasTr2, bool 
       run(e8::atomFfn90LnE8K<false, false, false, false>, SM0_0);
     }
   }
+}
+
+bool tu_launchFfnQkvLn(const FfnQkvLnParams& p, int A, int q1, bool hasTr2, bool fresh, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  static const int tOn = getenv("AF3_AFFNT") ? atoi(getenv("AF3_AFFNT")) : 1;
+  static const int sactMode = getenv("AF3_ATOM_SACT") ? atoi(getenv("AF3_ATOM_SACT")) : 1;
+  static const bool fullEnv = !(getenv("AF3_ATOM_FULL") && !atoi(getenv("AF3_ATOM_FULL")));
+  static const bool regActEnv = !(getenv("AF3_ATOM_REGACT") && !atoi(getenv("AF3_ATOM_REGACT")));
+  static const bool s5Env = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
+  static const bool haccEnv = !(getenv("AF3_ATOM_HACC") && !atoi(getenv("AF3_ATOM_HACC")));
+  static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
+  if (!tOn || !s5Env || !regActEnv || !haccEnv || q1 <= 0 || A != 5 * q1) return false;
+  const int na = (tOn == 80 || tOn == 96) ? tOn : atomsTileN((size_t)A, false);
+  if (na != 80 && na != 96) return false;
+  const bool useSact = (sactMode == 1 || (sactMode == 2 && na == 80));
+  if (!useSact) return false;
+  static const int fqMode = getenv("AF3_ATOM_FQ") ? atoi(getenv("AF3_ATOM_FQ")) : 1;
+  static const int sms = [] { int d = 0, n = 0; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
+  static const size_t l2Bytes = [] { int d = 0, n = 0; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrL2CacheSize, d)); return (size_t)n; }();
+  // When cond16 (bf16 act = 256 B/atom), skip fusion in the L2-resident mid-range where unfused
+  // atomFfn -> 2-CTA/SM atomQkv hides wave-tail latency via PDL; fuse when <= 2 waves (launch-bound)
+  // or when actBf16 + qg + kv (1280 B/atom) exceeds L2 cache capacity (HBM-bound).
+  if (fqMode != 2 && p.cond16 && (unsigned)((A + na - 1) / na) > (unsigned)(2 * sms) && (size_t)A * 1280u <= l2Bytes) return false;
+  auto launchT = [&](auto tag) {
+    constexpr int NA = decltype(tag)::value;
+    constexpr bool REG_ACT = (NA == 80);
+    using L0 = TLay<NA, false, true, REG_ACT>;
+    using L1 = TLay<NA, true,  true, REG_ACT>;
+    static LF_TLS bool attrFq = false;
+    if (!attrFq) {
+      CK(cudaFuncSetAttribute((atomFfnQkv90LnTK<false, NA, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0::SMEM));
+      CK(cudaFuncSetAttribute((atomFfnQkv90LnTK<true,  NA, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1::SMEM));
+      CK(cudaFuncSetAttribute((atomFfnQkv90LnTK<false, NA, false, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, L0::SMEM));
+      CK(cudaFuncSetAttribute((atomFfnQkv90LnTK<true,  NA, false, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, L1::SMEM));
+      if constexpr (NA == 80) {
+        CK(cudaFuncSetAttribute((atomFfnQkv90LnTK<false, NA, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0::SMEM));
+        CK(cudaFuncSetAttribute((atomFfnQkv90LnTK<true,  NA, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1::SMEM));
+        CK(cudaFuncSetAttribute((atomFfnQkv90LnTK<false, NA, true, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, L0::SMEM));
+        CK(cudaFuncSetAttribute((atomFfnQkv90LnTK<true,  NA, true, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, L1::SMEM));
+      }
+      attrFq = true;
+    }
+    const unsigned gridT = (unsigned)((A + NA - 1) / NA);
+    const size_t sm = hasTr2 ? L1::SMEM : L0::SMEM;
+    auto run = [&](auto k) {
+      if (pdl && !fresh) pdlLaunch(k, dim3(gridT), dim3(384), sm, p);
+      else k<<<gridT, 384, sm, STREAM>>>(p);
+    };
+    if constexpr (NA == 80) {
+      const bool isFull = fullEnv && ((A % NA) == 0) && (q1 >= NA / 8) &&
+                          (((uintptr_t)p.qkvQg & 15) == 0) && (((uintptr_t)p.qkvKv & 15) == 0);
+      if (isFull) {
+        if (p.cond16) run(hasTr2 ? atomFfnQkv90LnTK<true, NA, true, true>  : atomFfnQkv90LnTK<false, NA, true, true>);
+        else          run(hasTr2 ? atomFfnQkv90LnTK<true, NA, true, false> : atomFfnQkv90LnTK<false, NA, true, false>);
+        return;
+      }
+    }
+    if (p.cond16) run(hasTr2 ? atomFfnQkv90LnTK<true, NA, false, true>  : atomFfnQkv90LnTK<false, NA, false, true>);
+    else          run(hasTr2 ? atomFfnQkv90LnTK<true, NA, false, false> : atomFfnQkv90LnTK<false, NA, false, false>);
+  };
+  if (na == 96) launchT(std::integral_constant<int, 96>{});
+  else          launchT(std::integral_constant<int, 80>{});
+  return true;
+}
+
+bool tu_launchFfnQkvLnE8(const e8::FfnQkvE8Params& p, int A, int q1, bool hasTr2, bool fresh, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
+  static const bool s5Env = !(getenv("AF3_ATOM_S5") && !atoi(getenv("AF3_ATOM_S5")));
+  static const bool fullEnv = !(getenv("AF3_ATOM_FULL") && !atoi(getenv("AF3_ATOM_FULL")));
+  if (!s5Env || q1 <= 0 || A != 5 * q1) return false;
+  constexpr int NA = 64;
+  constexpr size_t SM0_0 = e8::FfnQkvE8Lay64<false, false>::SMEM, SM0_1 = e8::FfnQkvE8Lay64<false, true>::SMEM;
+  constexpr size_t SM1_0 = e8::FfnQkvE8Lay64<true,  false>::SMEM, SM1_1 = e8::FfnQkvE8Lay64<true,  true>::SMEM;
+  static LF_TLS bool attr = false;
+  if (!attr) {
+    CK(cudaFuncSetAttribute((e8::atomFfnQkv90LnE8K<true,  true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_0));
+    CK(cudaFuncSetAttribute((e8::atomFfnQkv90LnE8K<true,  false, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_1));
+    CK(cudaFuncSetAttribute((e8::atomFfnQkv90LnE8K<true,  false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_0));
+    CK(cudaFuncSetAttribute((e8::atomFfnQkv90LnE8K<false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_0));
+    CK(cudaFuncSetAttribute((e8::atomFfnQkv90LnE8K<false, false, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
+    CK(cudaFuncSetAttribute((e8::atomFfnQkv90LnE8K<false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_0));
+    attr = true;
+  }
+  const unsigned grid = (unsigned)((A + NA - 1) / NA);
+  static const int fqMode = getenv("AF3_ATOM_FQ") ? atoi(getenv("AF3_ATOM_FQ")) : 1;
+  static const int sms = [] { int d = 0, n = 0; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
+  static const size_t l2Bytes = [] { int d = 0, n = 0; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrL2CacheSize, d)); return (size_t)n; }();
+  // E8 runs 2 CTAs/SM (wave = 2*sms): for float32 act (!cond16) fuse above 1 wave (HBM read savings win over
+  // 4-WG standalone QKV); for bf16 act (cond16) fuse when actBf16 + qg + kv (1280 B/atom) exceeds L2.
+  if (fqMode != 2) {
+    if (p.cond16) { if ((size_t)A * 1280u <= l2Bytes) return false; }
+    else          { if (grid <= (unsigned)(2 * sms)) return false; }
+  }
+  const bool isFull = fullEnv && ((A % NA) == 0) && (q1 >= NA / 8) &&
+                      (((uintptr_t)p.qkvQg & 15) == 0) && (((uintptr_t)p.qkvKv & 15) == 0);
+  auto run = [&](auto k, size_t sm) {
+    if (pdl && !fresh) pdlLaunch(k, dim3(grid), dim3(384), sm, p);
+    else k<<<grid, 384, sm, STREAM>>>(p);
+  };
+  if (hasTr2) {
+    if (p.cond16) run(e8::atomFfnQkv90LnE8K<true, false, true>, SM1_1);
+    else if (isFull) run(e8::atomFfnQkv90LnE8K<true, true, false>, SM1_0);
+    else             run(e8::atomFfnQkv90LnE8K<true, false, false>, SM1_0);
+  } else {
+    if (p.cond16) run(e8::atomFfnQkv90LnE8K<false, false, true>, SM0_1);
+    else if (isFull) run(e8::atomFfnQkv90LnE8K<false, true, false>, SM0_0);
+    else             run(e8::atomFfnQkv90LnE8K<false, false, false>, SM0_0);
+  }
+  return true;
 }
 
 }  // namespace affn90

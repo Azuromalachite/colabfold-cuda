@@ -3951,8 +3951,9 @@ inline bool triOutTransIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L
   const auto& w8Next = getTriInW8(NextOutN);
   using tc5a::map3;
   const bool customLd = ld > Lp;
-  const Grid gd = customLd ? Grid{(uint64_t)L, (uint64_t)L, (uint64_t)Lp, (uint64_t)Lp} : grid(L, Lp);
-  const uint64_t np = (uint64_t)Lp, pld = customLd ? (uint64_t)ld : np, xld = customLd ? (uint64_t)ld : gd.pc;
+  // triOutTransIn8K indexes tm_ab as 2D {pld, np} and masks Phase 3 with (iA < L && jA < L), so keep gd 2D even when Lp == L.
+  const Grid gd{(uint64_t)L, (uint64_t)L, (uint64_t)Lp, (uint64_t)Lp};
+  const uint64_t np = (uint64_t)Lp, pld = customLd ? (uint64_t)ld : np, xld = pld;
   if (L < Lp || customLd) zeroPlaneOnce(ab, L, Lp, (int)pld);
   auto fillBase = [&](FInParams& p) {
     p.tm_x   = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prod8, {xld, gd.pr, (uint64_t)CZ}, {xld, xld * gd.pr}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);

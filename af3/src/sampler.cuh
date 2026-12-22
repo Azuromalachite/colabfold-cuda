@@ -1379,14 +1379,18 @@ inline void writeCifTemplated(const std::string& path, const CifTemplate& tpl, c
     }
   };
   matrixjson::forRanges(parts, parts, [&](int k, int, int) { fmt(k); });
-  FILE* f = fopen(path.c_str(), "w");
+  struct Out { FILE* f; ~Out() { if (f) fclose(f); } } o{ fopen(path.c_str(), "w") };
+  FILE* f = o.f;
   if (!f) throw std::runtime_error("cannot write " + path + ": " + std::strerror(errno));
   const std::string names = cifNameLines(path);
   fwrite(names.data(), 1, names.size(), f);
   fwrite(tpl.head.data(), 1, tpl.head.size(), f);
   for (const auto& out : piece) fwrite(out.data(), 1, out.size(), f);
   fwrite(tpl.tail.data(), 1, tpl.tail.size(), f);
-  fclose(f);
+  const bool err = ferror(f) != 0;
+  o.f = nullptr;
+  const int rc = fclose(f);
+  if (err || rc != 0) throw std::runtime_error("cannot write " + path + ": " + std::strerror(errno));
 }
 // Pre-render mmCIF atom lines up to the B-factor while the confidence head runs on GPU.
 struct CifPrerender {
@@ -1839,7 +1843,9 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
   const ptm::Chains& cs = *csPre;
   const std::vector<double>& chainPtm = cs.ptm; const std::vector<double>& chainIptm = cs.iptm; const std::vector<double>& pairIptm = cs.pair;
   auto num = [](FILE* f, double v) { if (std::isfinite(v)) fprintf(f, "%.2f", v); else fprintf(f, "null"); };
-  FILE* f = openOut(stem + "_summary_confidences.json", "w");
+  const std::string outPath = stem + "_summary_confidences.json";
+  struct Out { FILE* f; ~Out() { if (f) fclose(f); } } o{ openOut(outPath, "w") };
+  FILE* f = o.f;
   // chain_ids: one entry per CHAIN, in the order of chain_pair_iptm and chain_ptm (AlphaFold 3 since
   // google-deepmind/alphafold3 97de3b2; one per token before it) - token_chain_ids is the per-token list
   fprintf(f, "{\n  \"chain_ids\": [");
@@ -1918,7 +1924,10 @@ inline void writeConfidencesSummary(const std::string& pdbPath, const std::vecto
     fprintf(f, "  \"fraction_disordered\": %.2f,\n  \"has_clash\": %.1f,\n  \"mean_plddt\": %.2f\n}\n",
             fractionDisordered, hasClash ? 1.0 : 0.0, meanPlddt);
   }
-  fclose(f);
+  const bool err = ferror(f) != 0;
+  o.f = nullptr;
+  const int rc = fclose(f);
+  if (err || rc != 0) throw std::runtime_error("cannot write " + outPath + ": " + std::strerror(errno));
 }
 inline void writeConfidences(const std::string& pdbPath, const std::vector<size_t>& order, int n, int dense,
                              const std::vector<float>& plddt, const std::vector<float>& pae,

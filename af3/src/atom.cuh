@@ -1504,9 +1504,12 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
                           const float* foldMaskAll = nullptr, bool* didFold = nullptr,
                           half* act16Out = nullptr, bool* didAct16Out = nullptr,
                           __nv_bfloat16* actBf16All = nullptr, bool cond16 = false,
-                          bool actIn16 = false, bool actOut16 = false) {
+                          bool actIn16 = false, bool actOut16 = false,
+                          const AtomBlockCache* nextBc = nullptr, const std::string* nextB = nullptr,
+                          bool qkvDone = false, bool* didNextQkv = nullptr) {
   if (didFold) *didFold = false;
   if (didAct16Out) *didAct16Out = false;
+  if (didNextQkv) *didNextQkv = false;
   size_t q1 = (size_t)sh.subsets * sh.queries;                  // one sample's query rows
   size_t qRows = q1 * NS;
   int Wd = heads * D;
@@ -1545,7 +1548,9 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   static const int atomE8Mode = getenv("AF3_ATOM_E8") ? atoi(getenv("AF3_ATOM_E8")) : 2;
   static const size_t atomE8MinA = getenv("AF3_ATOM_E8_MINA") ? (size_t)atol(getenv("AF3_ATOM_E8_MINA")) : (size_t)(175 * tri90::smCount());
   const bool useAtomE8 = fp8TriHopper() && R >= atomE8MinA && ((atomE8Mode >= 2) || (atomE8Mode == 1 && lfmath::allowApprox()));
-  if constexpr (std::is_same_v<T, half>) {
+  if (qkvDone) {
+    fusedQkv = true;
+  } else if constexpr (std::is_same_v<T, half>) {
     if ((!st.noResidual || canFuseFfn) && !bc.chained && !part && affn90::useQkvLn(C, Wd, R)) {
       const bool qC16 = cond16 && !preNormed && bc.qScale16 != nullptr;
       affn90::runQkvLn(act, prevY, prevGate, prevMask, qScale, qShift, kScale, kShift, xq, xk, qg, kvAtom,
@@ -1607,6 +1612,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
     if (D == 32 && sh.keys == 128 && sh.queries == 32) {
       // (Hopper: launched dependent on atomQkv90LnTK, so its blocks are resident when the projection drains; AF3_ATOM_PDL=0)
       static const bool pdl = !(getenv("AF3_ATOM_PDL") && !atoi(getenv("AF3_ATOM_PDL")));
+      const bool attPdl = pdl && fusedQkv && qBias != nullptr;
       static const int att1w = getenv("AF3_ATOM_ATT1W") ? atoi(getenv("AF3_ATOM_ATT1W")) : 1;
       static const bool subFirst = !(getenv("AF3_ATOM_SUBFIRST") && !atoi(getenv("AF3_ATOM_SUBFIRST")));
       const bool sf = subFirst && NS >= 2;
@@ -1636,7 +1642,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
               (const half*)qg, qBias, (const half*)kvAtomAll,
               st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, consecBase,
               q1, plH, gathered, subs, heads, NS, 1.f / sqrtf((float)D), outScale,
-              wOrd, STREAM, pdl && fusedQkv && qBias != nullptr && pdlOn(), atomAttHacc);
+              wOrd, STREAM, attPdl && pdlOn(), atomAttHacc);
         } else {
         static const int atomOrdEnv = getenv("AF3_ATOM_ORD") ? atoi(getenv("AF3_ATOM_ORD")) : -1;
         static const int atomOrdMin = getenv("AF3_ATOM_ORD_MIN") ? atoi(getenv("AF3_ATOM_ORD_MIN")) : 120;
@@ -1654,7 +1660,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           auto k = q4DescH ? atomAttentionMMAQ4H2<32, 128, false, true>
                            : (sf ? atomAttentionMMAQ4H2<32, 128, true, false>
                                  : atomAttentionMMAQ4H2<32, 128, false, false>);
-          if (pdl && fusedQkv && qBias != nullptr) pdlLaunch(k, gridQ4, dim3(64), (size_t)0,
+          if (attPdl) pdlLaunch(k, gridQ4, dim3(64), (size_t)0,
             (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
             plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale);
           else k<<<gridQ4, 64, 0, STREAM>>>(
@@ -1673,7 +1679,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
                                               : vec ? atomAttentionMMA1WH2<32, 128, false, true, true, false>
                                                     : atomAttentionMMA1WH2<32, 128, false, true, false, false>)
                                   : atomAttentionMMA1WH2<32, 128, false, false, false, false>);
-          if (pdl && fusedQkv && qBias != nullptr) pdlLaunch(k, gridH2, dim3(64), (size_t)0,
+          if (attPdl) pdlLaunch(k, gridH2, dim3(64), (size_t)0,
             (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
             plH, gathered, sh.queries, heads, 1.f / sqrtf((float)D), subs, outScale, packedIds, atomOrd);
           else k<<<gridH2, 64, 0, STREAM>>>(
@@ -1684,7 +1690,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       } else {
         auto k = useQ4 ? (sf ? atomAttentionMMAQ4<32, 128, true> : atomAttentionMMAQ4<32, 128, false>)
                        : (sf ? atomAttentionMMA<32, 128, true>   : atomAttentionMMA<32, 128, false>);
-        if (pdl && fusedQkv && qBias != nullptr) pdlLaunch(k, grid, dim3(64), (size_t)0,
+        if (attPdl) pdlLaunch(k, grid, dim3(64), (size_t)0,
           (const half*)qg, qBias, (const half*)kvAtomAll, st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, q1,
           qMask, kMask, pairLogits, gathered, sh.queries, heads, st.keyMasked, 1.f / sqrtf((float)D), subs, outScale);
         else k<<<grid, 64, 0, STREAM>>>(
@@ -1715,11 +1721,29 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       half* attOut = (st.noResidual && hasTr2 && deferAdd) ? (scratch<T>("ab.attention", qRows * C) + r0 * C) : nullptr;
       half* a16 = (!st.noResidual && !deferAdd && act16Out) ? act16Out : nullptr;
       const bool fC16 = cond16 && !st.noResidual && !up && bc.zg16 != nullptr;
+      affn90::NextQkvDesc nqDesc{};
+      const affn90::NextQkvDesc* nqPtr = nullptr;
+      if (doFold && !a16 && nextBc && nextB && didNextQkv && !nextBc->chained && affn90::useQkvLn(C, Wd, R)) {
+        const bool nextQC16 = fC16 && nextBc->qScale16 != nullptr;
+        if (!fC16 || nextQC16) {
+          nqDesc.qScale = nextBc->qScale; nqDesc.qShift = nextBc->qShift;
+          nqDesc.kScale = nextBc->kScale; nqDesc.kShift = nextBc->kShift;
+          nqDesc.qScale16 = nextQC16 ? nextBc->qScale16 : nullptr;
+          nqDesc.qShift16 = nextQC16 ? nextBc->qShift16 : nullptr;
+          nqDesc.kScale16 = nextQC16 ? nextBc->kScale16 : nullptr;
+          nqDesc.kShift16 = nextQC16 ? nextBc->kShift16 : nullptr;
+          nqDesc.wq = Wh(*nextB + ".qProjection"); nqDesc.wg = Wh(*nextB + ".gatingQuery");
+          nqDesc.wk = Wh(*nextB + ".kProjection"); nqDesc.wv = Wh(*nextB + ".vProjection");
+          nqDesc.qg = qg; nqDesc.kv = kvAtom;
+          nqPtr = &nqDesc;
+        }
+      }
       affn90::runLn(act, gathered, zg, ffwScale, ffwShift, (deferAdd && !doFold) ? projected : nullptr,
                     hasTr2 ? Wh(B + ".Transition2") : nullptr, Wh(w1), Wh(B + ".ffwTransition2"),
                     tg, doFold ? foldMask : postMask, (int)R, (int)q1, I, ADA_RAW ? 0.1f : 1e-5f, up, st.noResidual, attOut, doFold, a16,
                     fC16 ? bc.zg16 : nullptr, fC16 ? bc.ffwScale16 : nullptr, fC16 ? bc.ffwShift16 : nullptr,
-                    fC16 ? bc.tg16 : nullptr, fC16 ? actBf16All : nullptr, fC16, fC16 && actIn16, fC16 && actOut16, useAtomE8);
+                    fC16 ? bc.tg16 : nullptr, fC16 ? actBf16All : nullptr, fC16, fC16 && actIn16, fC16 && actOut16, useAtomE8,
+                    nqPtr, nqPtr ? didNextQkv : nullptr);
       if (doFold) *didFold = true;
       if (a16 && didAct16Out) *didAct16Out = true;
       fusedFfn = true;
@@ -1755,9 +1779,11 @@ inline void crossAttentionBlock(float* act, const AtomStep& st, const AtomBlockC
                                 const float* foldMask = nullptr, bool* didFold = nullptr,
                                 half* act16Out = nullptr, bool* didAct16Out = nullptr,
                                 __nv_bfloat16* actBf16 = nullptr, bool cond16 = false,
-                                bool actIn16 = false, bool actOut16 = false) {
-  if (ATOM_HALF) crossAttentionBlockT<half>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, foldMask, didFold, act16Out, didAct16Out, actBf16, cond16, actIn16, actOut16);
-  else crossAttentionBlockT<float>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, foldMask, didFold);
+                                bool actIn16 = false, bool actOut16 = false,
+                                const AtomBlockCache* nextBc = nullptr, const std::string* nextB = nullptr,
+                                bool qkvDone = false, bool* didNextQkv = nullptr) {
+  if (ATOM_HALF) crossAttentionBlockT<half>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, foldMask, didFold, act16Out, didAct16Out, actBf16, cond16, actIn16, actOut16, nextBc, nextB, qkvDone, didNextQkv);
+  else { if (didNextQkv) *didNextQkv = false; crossAttentionBlockT<float>(act, st, bc, sh, C, heads, D, B, prevGate, prevMask, deferAdd, postMask, prevAttGate, preNormed, foldMask, didFold); }
 }
 
 // pair[q][k] = row[q] + col[k] + valid * (offsets W + dist / (1 + |d|^2) + Wvalid)
@@ -2732,20 +2758,25 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   half* act16 = useAggr16 ? scratch<half>("enc.aggr.x16", qRows * C) : nullptr;
   bool didAct16 = false;
   bool prevFolded = false;
+  bool prevNextQkv = false;
   for (size_t b = 0; b < o.blocks.size(); ++b) {
     bool last = b + 1 == o.blocks.size();
     const float* prevGate = (b > 0 && !prevFolded) ? o.blocks[b - 1].tg : nullptr;
     const float* prevAttGate = (b > 0 && o.noResidual) ? o.blocks[b - 1].zg : nullptr;
     const float* prevMask = (b > 0 && !prevFolded && maskPerBlock) ? o.qMask : nullptr;
-    bool folded = false;
+    bool folded = false, nextQkvDone = false;
+    std::string nextBName = !last ? (E + ".blocks." + std::to_string(b + 1)) : std::string();
     crossAttentionBlock(act, st, o.blocks[b], sh, C, o.heads, o.D, E + ".blocks." + std::to_string(b),
                         prevGate, prevMask, !last, last ? o.qMask : nullptr,
                         prevAttGate, b == 0 && preNorm0,
                         (!last && maskPerBlock) ? o.qMask : nullptr, !last ? &folded : nullptr,
                         (last && fuseHalve && useAggr16) ? act16 : nullptr,
                         (last && fuseHalve && useAggr16) ? &didAct16 : nullptr,
-                        actBf16, encC16, encAct16, encAct16 && !last);
+                        actBf16, encC16, encAct16, encAct16 && !last,
+                        !last ? &o.blocks[b + 1] : nullptr, !last ? &nextBName : nullptr,
+                        prevNextQkv, !last ? &nextQkvDone : nullptr);
     prevFolded = folded;
+    prevNextQkv = nextQkvDone;
   }
   o.skip = act;
   if (useAggr16) {

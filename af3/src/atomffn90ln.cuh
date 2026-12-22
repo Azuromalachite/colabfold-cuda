@@ -51,6 +51,27 @@ struct LnParams {
   bool cond16, actIn16, actOut16;
 };
 
+struct FfnQkvLnParams {
+  CUtensorMap tm_up, tm_dn;         // tm_up: [128 k][128 n][nChunks + hasTr2] f16, tm_dn: [64 k][128 n][nChunks] f16
+  CUtensorMap tm_qkv;               // next block [128 k][128 n][4] f16 (0=Q, 1=G, 2=K, 3=V)
+  float* act;                       // [A][128] f32
+  const half* y;                    // [A][128] f16
+  const float *gate, *scale, *shift;// [q1][128] f32
+  const float* tg;                  // [q1][128] f32
+  const float* postMask;            // [q1] f32 (optional)
+  const float *qkvQScale, *qkvQShift;
+  const float *qkvKScale, *qkvKShift;
+  half *qkvQg, *qkvKv;              // [A][256] f16
+  int A, q1, nChunks; unsigned invQ; float eps;
+  bool roundOut;
+  const half *gate16, *scale16, *tg16;
+  const __nv_bfloat16 *shift16;
+  const half *qkvQScale16, *qkvKScale16;
+  const __nv_bfloat16 *qkvQShift16, *qkvKShift16;
+  __nv_bfloat16 *actBf16;
+  bool cond16, actIn16, actOut16;
+};
+
 __device__ __forceinline__ float4 h2f4(uint2 u) {
   const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
   const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
@@ -670,12 +691,14 @@ inline int atomsTileN(size_t A, bool strictRows = false) {
 }
 void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fresh, cudaStream_t stream, bool usePdl);
 void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool noResidual, bool attOutNonNull, bool fresh, cudaStream_t stream, bool usePdl);
+bool tu_launchFfnQkvLn(const FfnQkvLnParams& p, int A, int q1, bool hasTr2, bool fresh, cudaStream_t stream, bool usePdl);
 #endif
 
 #include "atomffn90e8.cuh"
 #if defined(LF_AF3_MAIN_TU)
 void tu_launchQkvLnE8(const e8::QkvLnE8Params& p, int A, int q1, bool preNormed, bool fresh, cudaStream_t stream, bool usePdl);
 void tu_launchFfnLnE8(const e8::LnE8Params& p, int A, int q1, bool hasTr2, bool fresh, cudaStream_t stream, bool usePdl);
+bool tu_launchFfnQkvLnE8(const e8::FfnQkvE8Params& p, int A, int q1, bool hasTr2, bool fresh, cudaStream_t stream, bool usePdl);
 #endif
 
 #if !defined(LF_ATOM90_TU)
@@ -683,6 +706,41 @@ inline bool useQkvLn(int C, int Wd, size_t A) {
   static const bool on = hopperKernels() && !(getenv("AF3_AQKV90") && !atoi(getenv("AF3_AQKV90")));
   return on && C == 128 && Wd == 128 && A >= 64;
 }
+
+struct PackedQkvE8 { uint8_t* w = nullptr; half* sc = nullptr; };
+inline PackedQkvE8 getPackedQkvE8(const half* wq, const half* wg, const half* wk, const half* wv, bool& fresh) {
+  static std::map<const half*, PackedQkvE8> packedE8;
+  static const bool hookE8 = (FORGET_HOOKS.push_back([] { packedE8.clear(); }), true);
+  (void)hookE8;
+  auto& pk = packedE8[wq];
+  fresh = !pk.w;
+  if (!pk.w) {
+    pk.w = wpool<uint8_t>((size_t)4 * 128 * 128);
+    pk.sc = wpool<half>((size_t)4 * 128);
+    e8::packAtomQkv4WE8K<<<4 * 128, 32, 0, STREAM>>>(wq, wg, wk, wv, pk.w, pk.sc);
+  }
+  return pk;
+}
+inline half* getPackedQkvF16(const half* wq, const half* wg, const half* wk, const half* wv, bool& fresh) {
+  static std::map<const half*, half*> packed;
+  static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
+  (void)hook;
+  half*& pw = packed[wq];
+  fresh = !pw;
+  if (!pw) {
+    pw = wpool<half>((size_t)4 * 128 * 128);
+    packAtomQkv4WK<<<(unsigned)(((size_t)4 * 128 * 128 + 255) / 256), 256, 0, STREAM>>>(wq, wg, wk, wv, pw);
+  }
+  return pw;
+}
+
+struct NextQkvDesc {
+  const float *qScale, *qShift, *kScale, *kShift;
+  const half *qScale16, *kScale16;
+  const __nv_bfloat16 *qShift16, *kShift16;
+  const half *wq, *wg, *wk, *wv;
+  half *qg, *kv;
+};
 
 inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const float* prevMask,
                      const float* qScale, const float* qShift, const float* kScale, const float* kShift,
@@ -697,17 +755,8 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
 #if defined(LF_AF3_MAIN_TU)
   static const bool e8Qkv = !(getenv("AF3_ATOM_E8_QKV") && !atoi(getenv("AF3_ATOM_E8_QKV")));
   if (useE8 && e8Qkv && !prevY && !prevAtt && A >= 80) {
-    struct PackedE8 { uint8_t* w = nullptr; half* sc = nullptr; };
-    static std::map<const half*, PackedE8> packedE8;
-    static const bool hookE8 = (FORGET_HOOKS.push_back([] { packedE8.clear(); }), true);
-    (void)hookE8;
-    auto& pk = packedE8[wq];
-    const bool fresh = !pk.w;
-    if (!pk.w) {
-      pk.w = wpool<uint8_t>((size_t)4 * 128 * 128);
-      pk.sc = wpool<half>((size_t)4 * 128);
-      e8::packAtomQkv4WE8K<<<4 * 128, 32, 0, STREAM>>>(wq, wg, wk, wv, pk.w, pk.sc);
-    }
+    bool fresh = false;
+    PackedQkvE8 pk = getPackedQkvE8(wq, wg, wk, wv, fresh);
     e8::QkvLnE8Params pe{};
     pe.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.w, {128, 128, 4}, {128, 16384}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     pe.wSc = pk.sc; pe.act = act;
@@ -722,15 +771,8 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
 #else
   (void)useE8;
 #endif
-  static std::map<const half*, half*> packed;
-  static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
-  (void)hook;
-  half*& pw = packed[wq];
-  const bool fresh = !pw;   // (packed just now: launched the ordinary way, the weight TMA must not run ahead of the pack)
-  if (!pw) {
-    pw = wpool<half>((size_t)4 * 128 * 128);
-    packAtomQkv4WK<<<(unsigned)(((size_t)4 * 128 * 128 + 255) / 256), 256, 0, STREAM>>>(wq, wg, wk, wv, pw);
-  }
+  bool fresh = false;
+  half* pw = getPackedQkvF16(wq, wg, wk, wv, fresh);
   QkvLnParams p{};
   p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pw, {128, 128, 4}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.act = act; p.prevY = prevY; p.prevGate = prevGate; p.prevAtt = prevAtt; p.prevAttGate = prevAttGate; p.prevMask = prevMask;
@@ -833,9 +875,12 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
                   const half* gate16 = nullptr, const half* scale16 = nullptr, const __nv_bfloat16* shift16 = nullptr,
                   const half* tg16 = nullptr, __nv_bfloat16* actBf16 = nullptr,
                   bool cond16 = false, bool actIn16 = false, bool actOut16 = false,
-                  bool useE8 = false) {
+                  bool useE8 = false, const NextQkvDesc* nextQkv = nullptr, bool* didNextQkv = nullptr) {
+  if (didNextQkv) *didNextQkv = false;
 #if defined(LF_AF3_MAIN_TU)
+  static const bool fqOn = !(getenv("AF3_ATOM_FQ") && !atoi(getenv("AF3_ATOM_FQ")));
   static const bool e8Ffn = !(getenv("AF3_ATOM_E8_FFN") && !atoi(getenv("AF3_ATOM_E8_FFN")));
+  static const bool e8Qkv = !(getenv("AF3_ATOM_E8_QKV") && !atoi(getenv("AF3_ATOM_E8_QKV")));
   if (useE8 && e8Ffn && !up && !noResidual && !out && !attOut && A >= 80) {
     struct PackedE8 { uint8_t *up = nullptr, *dn = nullptr; half* upSc = nullptr; float* dnSc = nullptr; };
     static std::map<const half*, PackedE8> packedE8;
@@ -854,6 +899,30 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
       e8::packAtomFfnWUpE8K<<<nSl * 128, 32, 0, STREAM>>>(wtr2, wup, pk.up, pk.upSc, H, hasTr2 ? 1 : 0);
       e8::packAtomFfnWDnE8K<<<128, 32, 0, STREAM>>>(wdn, pk.dn, pk.dnSc, H);
     }
+    if (fqOn && nextQkv && didNextQkv && e8Qkv && !act16Out && q1 > 0 && A == 5 * q1 &&
+        (!cond16 || nextQkv->qScale16 != nullptr)) {
+      bool freshQkv = false;
+      PackedQkvE8 pkq = getPackedQkvE8(nextQkv->wq, nextQkv->wg, nextQkv->wk, nextQkv->wv, freshQkv);
+      e8::FfnQkvE8Params fq{};
+      fq.tm_up = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.up, {128, 128, (uint64_t)(nChunks + (hasTr2 ? 1 : 0))}, {128, 16384}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+      fq.tm_dn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.dn, {64, 128, (uint64_t)nChunks}, {64, 8192}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+      fq.tm_qkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pkq.w, {128, 128, 4}, {128, 16384}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+      fq.wUpSc = pk.upSc; fq.wDnSc = pk.dnSc; fq.qkvWSc = pkq.sc;
+      fq.act = act; fq.y = y; fq.gate = gate; fq.scale = scale; fq.shift = shift;
+      fq.tg = tg; fq.postMask = postMask;
+      fq.qkvQScale = nextQkv->qScale; fq.qkvQShift = nextQkv->qShift;
+      fq.qkvKScale = nextQkv->kScale; fq.qkvKShift = nextQkv->kShift;
+      fq.qkvQg = nextQkv->qg; fq.qkvKv = nextQkv->kv;
+      fq.A = A; fq.q1 = q1; fq.nChunks = nChunks; fq.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; fq.eps = eps;
+      fq.gate16 = gate16; fq.scale16 = scale16; fq.shift16 = shift16; fq.tg16 = tg16;
+      fq.qkvQScale16 = nextQkv->qScale16; fq.qkvQShift16 = nextQkv->qShift16;
+      fq.qkvKScale16 = nextQkv->kScale16; fq.qkvKShift16 = nextQkv->kShift16;
+      fq.actBf16 = actBf16; fq.cond16 = cond16; fq.actIn16 = actIn16; fq.actOut16 = actOut16;
+      if (tu_launchFfnQkvLnE8(fq, A, q1, hasTr2, fresh || freshQkv, STREAM, pdlOn())) {
+        *didNextQkv = true;
+        return;
+      }
+    }
     e8::LnE8Params pe{};
     pe.tm_up = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.up, {128, 128, (uint64_t)(nChunks + (hasTr2 ? 1 : 0))}, {128, 16384}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     pe.tm_dn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pk.dn, {64, 128, (uint64_t)nChunks}, {64, 8192}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
@@ -868,7 +937,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
     return;
   }
 #else
-  (void)useE8;
+  (void)useE8; (void)nextQkv;
 #endif
   struct Packed { half *up = nullptr, *dn = nullptr, *u = nullptr; bool hasTr2 = false; };
   static std::map<const half*, Packed> packed;
@@ -892,6 +961,32 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
     }
     packAtomFfnWDnK<<<(unsigned)(((size_t)H * 128 + 255) / 256), 256, 0, STREAM>>>(wdn, pk.dn, H);
   }
+#if defined(LF_AF3_MAIN_TU)
+  if (fqOn && nextQkv && didNextQkv && !up && !noResidual && !out && !attOut && !act16Out &&
+      (!useE8 || !e8Qkv) && q1 > 0 && A == 5 * q1 && (!cond16 || nextQkv->qScale16 != nullptr)) {
+    bool freshQkv = false;
+    half* pwq = getPackedQkvF16(nextQkv->wq, nextQkv->wg, nextQkv->wk, nextQkv->wv, freshQkv);
+    FfnQkvLnParams fq{};
+    fq.tm_up = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.up, {128, 128, (uint64_t)(nChunks + (hasTr2 ? 1 : 0))}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    fq.tm_dn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.dn, {64, 128, (uint64_t)nChunks}, {128, 16384}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    fq.tm_qkv = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pwq, {128, 128, 4}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    fq.act = act; fq.y = y; fq.gate = gate; fq.scale = scale; fq.shift = shift;
+    fq.tg = tg; fq.postMask = postMask;
+    fq.qkvQScale = nextQkv->qScale; fq.qkvQShift = nextQkv->qShift;
+    fq.qkvKScale = nextQkv->kScale; fq.qkvKShift = nextQkv->kShift;
+    fq.qkvQg = nextQkv->qg; fq.qkvKv = nextQkv->kv;
+    fq.A = A; fq.q1 = q1; fq.nChunks = nChunks; fq.invQ = q1 > 0 ? (0xffffffffu / (unsigned)q1) : 0u; fq.eps = eps;
+    fq.roundOut = roundOut;
+    fq.gate16 = gate16; fq.scale16 = scale16; fq.shift16 = shift16; fq.tg16 = tg16;
+    fq.qkvQScale16 = nextQkv->qScale16; fq.qkvQShift16 = nextQkv->qShift16;
+    fq.qkvKScale16 = nextQkv->kScale16; fq.qkvKShift16 = nextQkv->kShift16;
+    fq.actBf16 = actBf16; fq.cond16 = cond16; fq.actIn16 = actIn16; fq.actOut16 = actOut16;
+    if (tu_launchFfnQkvLn(fq, A, q1, hasTr2, fresh || freshQkv, STREAM, pdlOn())) {
+      *didNextQkv = true;
+      return;
+    }
+  }
+#endif
   LnParams p{};
   p.tm_up = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.up, {128, 128, (uint64_t)(nChunks + (hasTr2 ? 1 : 0))}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_dn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.dn, {64, 128, (uint64_t)nChunks}, {128, 16384}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);

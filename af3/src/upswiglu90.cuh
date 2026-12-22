@@ -3046,11 +3046,12 @@ inline void makeMap2D128F16(CUtensorMap* m, const void* ptr, int rows, int cols,
   if (r != CUDA_SUCCESS) { fprintf(stderr, "upsw90: cuTensorMapEncodeTiled f16 err %d\n", (int)r); lfExit(1); }
 }
 template <int BN, int ST>
-UPSW_IMPL void launchPersF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
+UPSW_IMPL void launchPersF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowHacc = true) {
   constexpr int BM = 64, BK = 64, PARTS = (BN == 192 ? 3 : 2), HALF = BN / PARTS;
   constexpr int smem = ST * (BM * BK * 2 + BN * BK * 2) + 64 * HALF * 2 + 2 * ST * 8 + 1024;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  static const bool upHacc = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
+  static const bool upHaccEnv = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
+  const bool upHacc = upHaccEnv && allowHacc;
   PParams p{};
   makeMap2D128F16(&p.tmX, x, T, K, BM, BK);
   makeMap2D128F16(&p.tmW, w, PARTS * Hd, K, BN, BK);
@@ -3146,7 +3147,8 @@ inline bool ctWaveOk(int T, int Hd, int minPct = 85) {
 }
 inline bool useExactCtF16(int T, int K, int Hd) {
   static const int mask = getenv("AF3_UP_EXACT_CT") ? atoi(getenv("AF3_UP_EXACT_CT")) : 3;
-  static const bool upHacc = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
+  static const bool upHaccEnv = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
+  const bool upHacc = upHaccEnv && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
   if (!mask || !upHacc || !hopperKernels() || K != 768 || Hd != 1536) return false;
   if ((mask & 1) && T > 896  && T <= 1008) return true; // L=200: 16x7=112 CTAs (1 wave)
   if ((mask & 2) && T > 1792 && T <= 2016) return true; // L=400: 12x9=108 CTAs (1 wave)
@@ -3283,7 +3285,7 @@ UPSW_IMPL void runExactCtF16(const half* x, const half* wPlain, half* out, int T
   if (T <= 1008) launchExactCtF16<3, 144, 5>(x, wPlain, out, T, K, Hd, allowPdl);
   else           launchExactCtF16<4, 224, 3>(x, wPlain, out, T, K, Hd, allowPdl);
 }
-UPSW_IMPL void runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl = true) {
+UPSW_IMPL void runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl = true, bool allowHacc = true) {
   constexpr int smem = 4 * (192 + 192) * 64 * 2 + 256;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const bool persOn = !(getenv("AF3_UPSW_PERS") && !atoi(getenv("AF3_UPSW_PERS")));
@@ -3305,7 +3307,8 @@ UPSW_IMPL void runCtF16(const half* x, const half* w, half* out, int T, int K, i
                          && ((p.mTiles % 7) == 0 || tail112 <= tailSms + 4);
     p.preW = (tiles <= sms) ? upPreW : (useRot7 ? upRot7Env : 0);
     const unsigned pGrid = (unsigned)(useRot7 ? 112 : sms);
-    static const bool upHacc = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
+    static const bool upHaccEnv = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
+    const bool upHacc = upHaccEnv && allowHacc;
     auto launchZy = [&](auto haccTag) {
       constexpr bool H = decltype(haccTag)::value;
       if (persOn && tiles > sms) {
@@ -3365,7 +3368,7 @@ UPSW_IMPL void runCtF16(const half* x, const half* w, half* out, int T, int K, i
   if (usePdl) pdlLaunch(upSwigluF16CtK, gr, dim3(384), smem, p);
   else upSwigluF16CtK<<<gr, 384, smem, STREAM>>>(p);
 }
-UPSW_IMPL void runCtF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, bool allowPdl = true) {
+UPSW_IMPL void runCtF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, bool allowPdl = true, bool allowHacc = true) {
   constexpr int smem = 4 * (192 + 192) * 64 * 2 + 256;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const bool persOn = !(getenv("AF3_UPSW_PERS") && !atoi(getenv("AF3_UPSW_PERS")));
@@ -3387,7 +3390,8 @@ UPSW_IMPL void runCtF16Sp24(const half* x, const half* w, half* outComp, uint32_
                        && ((p.mTiles % 7) == 0 || tail112 <= tailSms + 4);
   p.preW = (tiles <= sms) ? upPreW : (useRot7 ? upRot7Env : 0);
   const unsigned pGrid = (unsigned)(useRot7 ? 112 : sms);
-  static const bool upHacc = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
+  static const bool upHaccEnv = !(getenv("AF3_UP_HACC") && !atoi(getenv("AF3_UP_HACC")));
+  const bool upHacc = upHaccEnv && allowHacc;
   auto launchSp = [&](auto haccTag, auto spTag) {
     constexpr bool H = decltype(haccTag)::value;
     constexpr int SP = decltype(spTag)::value;
@@ -3553,13 +3557,13 @@ UPSW_IMPL void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
 #else
 void tu_run(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPers, cudaStream_t stream, bool usePdl);
 void tu_run3(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, cudaStream_t stream, bool usePdl);
-void tu_launchPersF16(int BN, int ST, const half* x, const half* w, half* out, int T, int K, int Hd, cudaStream_t stream, bool usePdl);
+void tu_launchPersF16(int BN, int ST, const half* x, const half* w, half* out, int T, int K, int Hd, cudaStream_t stream, bool usePdl, bool allowHacc);
 void tu_runF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, cudaStream_t stream, bool usePdl);
 void tu_runF16_192x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd, cudaStream_t stream, bool usePdl);
 void tu_runF16_128x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd, cudaStream_t stream, bool usePdl);
 void tu_runExactCtF16(const half* x, const half* wPlain, half* out, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl);
-void tu_runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl);
-void tu_runCtF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl);
+void tu_runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl, bool allowHacc);
+void tu_runCtF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl, bool allowHacc);
 void tu_runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl, cudaStream_t stream, bool usePdl);
 void tu_runE8_192x256(const uint8_t* x8, const uint8_t* w8Perm64, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl, cudaStream_t stream, bool usePdl);
 void tu_runE8_128x256(const uint8_t* x8, const uint8_t* w8Perm64, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl, cudaStream_t stream, bool usePdl);
@@ -3577,10 +3581,10 @@ UPSW_IMPL void run3(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, 
 }
 template <int BN, int ST>
 UPSW_IMPL void launchPersF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
-  tu_launchPersF16(BN, ST, x, w, out, T, K, Hd, STREAM, pdlUse());
+  tu_launchPersF16(BN, ST, x, w, out, T, K, Hd, STREAM, pdlUse(), !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD);
 }
 UPSW_IMPL void runF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
-  tu_launchPersF16(128, 4, x, w, out, T, K, Hd, STREAM, pdlUse());
+  tu_launchPersF16(128, 4, x, w, out, T, K, Hd, STREAM, pdlUse(), !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD);
 }
 UPSW_IMPL void runF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd) {
   tu_runF16Sp24(x, w, outComp, outMeta, T, K, Hd, STREAM, pdlUse());
@@ -3592,16 +3596,16 @@ UPSW_IMPL void runF16_128x256(const half* x, const half* wPerm32, half* out, int
   tu_runF16_128x256(x, wPerm32, out, T, K, Hd, STREAM, pdlUse());
 }
 UPSW_IMPL void runF16_3(const half* x, const half* w, half* out, int T, int K, int Hd) {
-  tu_launchPersF16(192, 3, x, w, out, T, K, Hd, STREAM, pdlUse());
+  tu_launchPersF16(192, 3, x, w, out, T, K, Hd, STREAM, pdlUse(), !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD);
 }
 UPSW_IMPL void runExactCtF16(const half* x, const half* wPlain, half* out, int T, int K, int Hd, bool allowPdl = true) {
   tu_runExactCtF16(x, wPlain, out, T, K, Hd, allowPdl, STREAM, pdlUse());
 }
 UPSW_IMPL void runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl = true) {
-  tu_runCtF16(x, w, out, T, K, Hd, allowPdl, STREAM, pdlUse());
+  tu_runCtF16(x, w, out, T, K, Hd, allowPdl, STREAM, pdlUse(), !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD);
 }
 UPSW_IMPL void runCtF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, bool allowPdl = true) {
-  tu_runCtF16Sp24(x, w, outComp, outMeta, T, K, Hd, allowPdl, STREAM, pdlUse());
+  tu_runCtF16Sp24(x, w, outComp, outMeta, T, K, Hd, allowPdl, STREAM, pdlUse(), !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD);
 }
 UPSW_IMPL void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl = true) {
   tu_runCtE8(x8, w8, out8, T, K, Hd, scIn, scOut, allowPdl, STREAM, pdlUse());
