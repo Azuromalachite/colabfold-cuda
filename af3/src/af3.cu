@@ -1649,10 +1649,11 @@ static int foldMain(int argc, char** argv) {
     auto f3 = f2;
     if (lastGroup && !pvOverflow) {      // (the fold's outputs, once its every seed has run)
     std::vector<size_t> order;
-    try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
-    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
-    if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
-                                             conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
+    try {
+      order = writeStructure(out, x, conf.plddt.data());   // per-atom pLDDT in the B-factor column
+      if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
+                                               conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
+    } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
     if (STAGES) {
       double total = 0; for (auto& [k, v] : STAGE_MS) total += v;

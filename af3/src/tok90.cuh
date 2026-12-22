@@ -5565,15 +5565,16 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
     const uint32_t bph = (uint32_t)(t & 1);
     const uint32_t kdB_0 = kdA_0 + (sameQ ? (uint32_t)(L::PLANE128 >> 4) : 0u);
     uint32_t S0[keys / 4], S1[keys / 4];
-    barWait(kvFull + kSlot, kPh);
     if (sameQ) {
       loadBiasSlot(tqA, bph, t, S0, keysTag, lastTag, true);
 #pragma unroll
       for (int i = 0; i < keys / 4; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(S1[i]) : "r"(S0[i]));
+      barWait(kvFull + kSlot, kPh);
       runQKSlot(qaLo, kdA_0, kSD, S0, keysTag);
       runQKSlot(qbLo, kdB_0, kSD, S1, keysTag);
     } else {
       loadBiasSlot(0, bph, t, S0, keysTag, lastTag, true);
+      barWait(kvFull + kSlot, kPh);
       runQKSlot(qaLo, kdA_0, kSD, S0, keysTag);
       loadBiasSlot(1, bph, t, S1, keysTag, lastTag, true);
       runQKSlot(qbLo, kdB_0, kSD, S1, keysTag);
@@ -5847,7 +5848,7 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
   int cks = 0; uint32_t ckph = 0;
   auto advCK = [&]() __attribute__((always_inline)) { if (++cks == NKV) { cks = 0; ckph ^= 1u; } };
 
-  auto doQ = [&](int tq, int t, uint32_t kSD, uint32_t vSD, int ksRel, int vsWait, uint32_t vphWait,
+  auto doQ = [&](int tq, int t, uint32_t kSD, uint32_t vSD, int ksWait, uint32_t kphWait, int ksRel, int vsWait, uint32_t vphWait,
                  TokPvAcc<PV_HACC, MAT_L>& acc, __half2& peaks, __half2& threshold, uint32_t& bFold,
                  float& l0, float& l1, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value, LAST_M = decltype(lastTag)::value;
@@ -5862,6 +5863,9 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
       uint32_t r4[4]; ldsm4x(r4, bS + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
       S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
     }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    __syncwarp();
+    if (lane == 0) barArrive(bEmpty + bs);
     if constexpr (LAST_M == 1) {
 #pragma unroll
       for (int nb = keys / 8 - 2; nb < keys / 8; ++nb) {
@@ -5870,6 +5874,7 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
         if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
       }
     }
+    if (ksWait >= 0) barWait(kvFull + ksWait, kphWait);
     fenceR(S); wgFence();
     const uint64_t dk0 = D128_HI | (uint64_t)(kd128_0 + kSD);
     const uint32_t qStep = (uint32_t)(3 * tq) * QC_D;
@@ -5881,11 +5886,7 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
     else if constexpr (keys == 48) { mmaS48_SS(S, qd0, dk0);   mmaS48_SS(S, qd1, dk0 + 2ull);   mmaS48_SS(S, qd2, dk0 + 4ull); }
     else                           { mmaS_SS(S, qd0, dk0);     mmaS_SS(S, qd1, dk0 + 2ull);     mmaS_SS(S, qd2, dk0 + 4ull); }
     wgCommit(); wgWait0(); fenceR(S);
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    __syncwarp();
-    if (lane == 0) barArrive(bEmpty + bs);
     if (ksRel >= 0 && lane == 0) barArrive(kvEmpty + ksRel);
-    if (vsWait >= 0) barWait(kvFull + vsWait, vphWait);
     __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
     for (int nb = 1; nb < keys / 8; ++nb) { x0 = tokMax2<APPROX>(x0, asH2(S[2 * nb])); x1 = tokMax2<APPROX>(x1, asH2(S[2 * nb + 1])); }
@@ -5907,6 +5908,7 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
         b[kk] = __hadd2(asH2(z[1]), asH2(z[3]));
       }
       asm volatile("" : "+r"(z[0]), "+r"(z[1]), "+r"(z[2]), "+r"(z[3]) :: "memory");
+      if (kk == 0 && vsWait >= 0) barWait(kvFull + vsWait, vphWait);
       wgFence();
       acc.mma128(z, D128_HI | (uint64_t)(v128Lo + (uint32_t)(kk * 128)));
     }
@@ -5932,13 +5934,12 @@ __global__ void __launch_bounds__(Lay5s3q::THREADS, 1) tok90_5s3qK(const __grid_
     const int kSlot = cks; const uint32_t kPh = ckph; advCK();
     const int vSlot = cks; const uint32_t vPh = ckph; advCK();
     const uint32_t kSD = (uint32_t)kSlot * KV_D, vSD = (uint32_t)vSlot * KV_D;
-    barWait(kvFull + kSlot, kPh);
-    doQ(0, t, kSD, vSD, -1, vSlot, vPh, acc0, peaks0, thresh0, bFold0, l0_0, l1_0, keysTag, firstTag, lastTag);
+    doQ(0, t, kSD, vSD, kSlot, kPh, -1, vSlot, vPh, acc0, peaks0, thresh0, bFold0, l0_0, l1_0, keysTag, firstTag, lastTag);
     if (hasQ2) {
-      doQ(1, t, kSD, vSD, -1,    -1, 0u, acc1, peaks1, thresh1, bFold1, l0_1, l1_1, keysTag, firstTag, lastTag);
-      doQ(2, t, kSD, vSD, kSlot, -1, 0u, acc2, peaks2, thresh2, bFold2, l0_2, l1_2, keysTag, firstTag, lastTag);
+      doQ(1, t, kSD, vSD, -1, 0u, -1,    -1, 0u, acc1, peaks1, thresh1, bFold1, l0_1, l1_1, keysTag, firstTag, lastTag);
+      doQ(2, t, kSD, vSD, -1, 0u, kSlot, -1, 0u, acc2, peaks2, thresh2, bFold2, l0_2, l1_2, keysTag, firstTag, lastTag);
     } else {
-      doQ(1, t, kSD, vSD, kSlot, -1, 0u, acc1, peaks1, thresh1, bFold1, l0_1, l1_1, keysTag, firstTag, lastTag);
+      doQ(1, t, kSD, vSD, -1, 0u, kSlot, -1, 0u, acc1, peaks1, thresh1, bFold1, l0_1, l1_1, keysTag, firstTag, lastTag);
     }
     if (lane == 0) barArrive(kvEmpty + vSlot);
   };
@@ -7313,8 +7314,9 @@ __global__ void __launch_bounds__(Lay5s2qVT_T<QK8>::THREADS, 1) tok90_5s2q_pv8tK
     wgCommit();
   };
   auto doSoftPV8 = [&](uint32_t vLo, auto& S, uint32_t (&acc)[14], __half2& peaks, __half2& threshold, uint32_t& bFold,
-                       auto keysTag, auto firstTag) __attribute__((always_inline)) {
+                       auto keysTag, auto firstTag, auto waitVTag, int vSlotW, uint32_t vPhW) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value;
+    constexpr bool WAIT_V = decltype(waitVTag)::value;
     __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
     for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
@@ -7350,6 +7352,7 @@ __global__ void __launch_bounds__(Lay5s2qVT_T<QK8>::THREADS, 1) tok90_5s2q_pv8tK
       p8[4] = ex2_e4m3_pack4(S[8], S[10], b0); p8[5] = ex2_e4m3_pack4(S[9], S[11], b1);
       p8[6] = 0u; p8[7] = 0u;
     } else { p8[4] = 0u; p8[5] = 0u; p8[6] = 0u; p8[7] = 0u; }
+    if constexpr (WAIT_V) barWait(vFull + vSlotW, vPhW);
     fenceR14(acc); fenceR(p8); wgFence();
     mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
     if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
@@ -7363,25 +7366,25 @@ __global__ void __launch_bounds__(Lay5s2qVT_T<QK8>::THREADS, 1) tok90_5s2q_pv8tK
     const int bBase = (t & 1) * 2;
     const uint32_t bph = (uint32_t)((t >> 1) & 1);
     uint32_t S0[keys / 4], S1[keys / 4];
-    barWait(kFull + kSlot, kPh);
     if (sameQ) {
       loadBiasSlot(bBase + tqA, bph, t, S0, keysTag, lastTag);
 #pragma unroll
       for (int i = 0; i < keys / 4; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(S1[i]) : "r"(S0[i]));
+      barWait(kFull + kSlot, kPh);
       runQKSlot(dqA_0, kdA_0, kSD, S0, keysTag);
       runQKSlot(dqB_0, kdB_0, kSD, S1, keysTag);
     } else {
       loadBiasSlot(bBase + 0, bph, t, S0, keysTag, lastTag);
+      barWait(kFull + kSlot, kPh);
       runQKSlot(dqA_0, kdA_0, kSD, S0, keysTag);
       loadBiasSlot(bBase + 1, bph, t, S1, keysTag, lastTag);
       runQKSlot(dqB_0, kdB_0, kSD, S1, keysTag);
     }
     wgWait1(); fenceR(S0);
-    barWait(vFull + vSlot, vPh);
-    doSoftPV8(vdA_0 + vSD, S0, acc0, peaks0, thresh0, bFold0, keysTag, firstTag);
+    doSoftPV8(vdA_0 + vSD, S0, acc0, peaks0, thresh0, bFold0, keysTag, firstTag, std::true_type{}, vSlot, vPh);
     wgWait1(); fenceR(S1);
     if (lane == 0) barArrive(kEmpty + kSlot);
-    doSoftPV8(vdB_0 + vSD, S1, acc1, peaks1, thresh1, bFold1, keysTag, firstTag);
+    doSoftPV8(vdB_0 + vSD, S1, acc1, peaks1, thresh1, bFold1, keysTag, firstTag, std::false_type{}, 0, 0u);
     wgWait0(); fenceR(S0); fenceR(S1); fenceR14(acc0); fenceR14(acc1);
     if (lane == 0) barArrive(vEmpty + vSlot);
   };
@@ -7729,8 +7732,9 @@ __global__ void __launch_bounds__(Lay5s3qVT_T<QK8>::THREADS, 1) tok90_5s3q_pv8tK
     wgCommit();
   };
   auto doSoftPV8 = [&](uint32_t vLo, auto& S, uint32_t (&acc)[14], __half2& peaks, __half2& threshold, uint32_t& bFold,
-                       auto keysTag, auto firstTag) __attribute__((always_inline)) {
+                       auto keysTag, auto firstTag, auto waitVTag, int vSlotW, uint32_t vPhW) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value, FIRST_M = decltype(firstTag)::value;
+    constexpr bool WAIT_V = decltype(waitVTag)::value;
     __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
 #pragma unroll
     for (int nb = 1; nb < keys / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
@@ -7766,6 +7770,7 @@ __global__ void __launch_bounds__(Lay5s3qVT_T<QK8>::THREADS, 1) tok90_5s3q_pv8tK
       p8[4] = ex2_e4m3_pack4(S[8], S[10], b0); p8[5] = ex2_e4m3_pack4(S[9], S[11], b1);
       p8[6] = 0u; p8[7] = 0u;
     } else { p8[4] = 0u; p8[5] = 0u; p8[6] = 0u; p8[7] = 0u; }
+    if constexpr (WAIT_V) barWait(vFull + vSlotW, vPhW);
     fenceR14(acc); fenceR(p8); wgFence();
     mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
     if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
@@ -7777,19 +7782,18 @@ __global__ void __launch_bounds__(Lay5s3qVT_T<QK8>::THREADS, 1) tok90_5s3q_pv8tK
     const int vSlot = cvs; const uint32_t vPh = cvph; if (++cvs == NV) { cvs = 0; cvph ^= 1u; }
     const uint32_t kSD = (uint32_t)kSlot * K_D, vSD = (uint32_t)vSlot * V_D;
     uint32_t S[keys / 4];
-    barWait(kFull + kSlot, kPh);
     loadNextBias(t, S, keysTag, lastTag);
+    barWait(kFull + kSlot, kPh);
     runQK32(0, kSD, S, keysTag);
     wgWait0(); fenceR(S);
-    barWait(vFull + vSlot, vPh);
-    doSoftPV8(vd0 + vSD, S, acc0, peaks0, thresh0, bFold0, keysTag, firstTag);
+    doSoftPV8(vd0 + vSD, S, acc0, peaks0, thresh0, bFold0, keysTag, firstTag, std::true_type{}, vSlot, vPh);
     wgWait0(); fenceR14(acc0);
 
     loadNextBias(t, S, keysTag, lastTag);
     runQK32(1, kSD, S, keysTag);
     wgWait0(); fenceR(S);
     if (!hasQ2) { if (lane == 0) barArrive(kEmpty + kSlot); }
-    doSoftPV8(vd0 + vSD, S, acc1, peaks1, thresh1, bFold1, keysTag, firstTag);
+    doSoftPV8(vd0 + vSD, S, acc1, peaks1, thresh1, bFold1, keysTag, firstTag, std::false_type{}, 0, 0u);
     wgWait0(); fenceR14(acc1);
 
     if (hasQ2) {
@@ -7797,7 +7801,7 @@ __global__ void __launch_bounds__(Lay5s3qVT_T<QK8>::THREADS, 1) tok90_5s3q_pv8tK
       runQK32(2, kSD, S, keysTag);
       wgWait0(); fenceR(S);
       if (lane == 0) barArrive(kEmpty + kSlot);
-      doSoftPV8(vd0 + vSD, S, acc2, peaks2, thresh2, bFold2, keysTag, firstTag);
+      doSoftPV8(vd0 + vSD, S, acc2, peaks2, thresh2, bFold2, keysTag, firstTag, std::false_type{}, 0, 0u);
       wgWait0(); fenceR14(acc2);
     }
     if (lane == 0) barArrive(vEmpty + vSlot);

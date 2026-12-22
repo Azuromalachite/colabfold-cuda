@@ -128,7 +128,10 @@ namespace lfdone { inline LF_TLS std::string path, log; inline LF_TLS int consol
   fflush(stdout); fflush(stderr);
   if (!lfdone::path.empty()) {
     std::string tmp = lfdone::path + ".tmp";
-    if (FILE* f = fopen(tmp.c_str(), "w")) { fprintf(f, "%d\n", code); fclose(f); rename(tmp.c_str(), lfdone::path.c_str()); }
+    if (FILE* f = fopen(tmp.c_str(), "w")) {
+      const bool wOk = fprintf(f, "%d\n", code) >= 0 && !ferror(f);
+      if (!(fclose(f) == 0 && wOk && rename(tmp.c_str(), lfdone::path.c_str()) == 0)) unlink(tmp.c_str());
+    }
   }
   if (lfdone::console >= 0) {
     std::ifstream log(lfdone::log);
@@ -2401,8 +2404,18 @@ inline void serveJobs(const std::string& dir, const char* name,
       CK(lfDeviceSynchronize());
     }
     lfdone::path.clear();
-    FILE* df = fopen((base + ".done.tmp").c_str(), "w"); fprintf(df, "%d\n", code); fclose(df);
-    rename((base + ".done.tmp").c_str(), (base + ".done").c_str());
+    const std::string doneTmp = base + ".done.tmp", donePath = base + ".done";
+    FILE* df = fopen(doneTmp.c_str(), "w");
+    bool doneOk = false;
+    if (df) {
+      const bool wOk = fprintf(df, "%d\n", code) >= 0 && !ferror(df);
+      doneOk = (fclose(df) == 0) && wOk;
+    }
+    if (!doneOk || rename(doneTmp.c_str(), donePath.c_str()) != 0) {
+      unlink(doneTmp.c_str());
+      fprintf(stderr, "Error: failed to publish completion marker %s\n", donePath.c_str());
+      lfExit(1);
+    }
   }
 }
 // --mem: device memory in use at a phase boundary, and the largest scratch buffers
