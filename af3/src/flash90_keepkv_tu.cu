@@ -898,7 +898,7 @@ void launchKeepKVHaccTU(const Params& p, int sms, bool e8, int last, cudaStream_
 // ---- Producer-warp tail folding for L=385..400 (qt1=7, LAST=16) in keepKVHaccSplitK ----
 // Drops qRounds 4 -> 3 (eliminating the 12.5%-utilized qr=3 round) by assigning qt=6 (1..16 queries)
 // to producer warps 1 & 2 (setmaxnreg.dec 64 + 4x inc 104 = 480 == 5x96) in parallel with qr=1,2,
-// reusing K/V already resident in SMEM. 16-bit (16d/16a) only so all QK/PV stay 100% HMMA bit-exact.
+// reusing K/V already resident in SMEM. Supports both FP16 (m16n8k16, 100% bit-exact) and E4M3 (m16n8k32).
 struct KeepKvTailP : Params {
   CUtensorMap mTBias;
   CUtensorMap mTQ;
@@ -930,20 +930,20 @@ FL90_DEVI void warpPV16_H(uint32_t (&o)[8], uint32_t (&l)[2], const uint32_t* p,
 }
 #endif
 
-template <bool APPROX = false>
+template <bool E8, bool APPROX = false>
 __global__ void __launch_bounds__(640, 1) keepKVHaccTailK(const __grid_constant__ KeepKvTailP p, int splitTail) {
 #if LF_FL90
   constexpr int NQ = 2, NST = 4, D = 32, TILES = 7, QROUNDS = 3;
-  constexpr int K_B = 4096;
+  constexpr int K_B = E8 ? 2048 : 4096;
   constexpr int V_B = 4096;
   constexpr int KV_B = K_B + V_B;
-  constexpr int Q_B = 4096;
-  constexpr int TQ_B = 1024;
+  constexpr int Q_B = E8 ? 2048 : 4096;
+  constexpr int TQ_B = E8 ? 512 : 1024;
   constexpr int TBIAS_B = 2048;
 
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
   const int wr = wg & 1, wq = wg >> 1;
-  const int n = p.n, heads = p.heads;
+  const int n = p.n, heads = p.heads, Wd = heads * D;
   const int rowGroups = (p.rows + 1) >> 1;
   const int totalItems = rowGroups * heads;
   const int grid = (int)gridDim.x, bid = (int)blockIdx.x;
@@ -1038,7 +1038,8 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccTailK(const __grid_constant_
             for (int w = 0; w < 2; ++w) {
               for (int r = 0; r < 2; ++r) {
                 const int rr = min(row0 + r, p.rows - 1);
-                tma3U(smBase + oQ + (uint32_t)(w * 2 + r) * Q_B, &p.mq, barBase + B_QF, h * D, (qBase + w) * BQ, rr);
+                if constexpr (E8) tma3U(smBase + oQ + (uint32_t)(w * 2 + r) * Q_B, &p.mq8, barBase + B_QF, h * D, (qBase + w) * BQ, rr);
+                else              tma3U(smBase + oQ + (uint32_t)(w * 2 + r) * Q_B, &p.mq,  barBase + B_QF, h * D, (qBase + w) * BQ, rr);
               }
             }
             const bool needKV = (qr == qr0);
@@ -1056,7 +1057,8 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccTailK(const __grid_constant_
                 for (int r = 0; r < 2; ++r) {
                   const int rr = min(row0 + r, p.rows - 1);
                   const uint32_t dst = smBase + (uint32_t)r * kvRowBytes + (uint32_t)t * KV_B;
-                  tma4U(dst, &p.mk8, bf, h * D, t * BK, 1, rr);
+                  if constexpr (E8) { tma3U(dst, &p.mk8, bf, 2 * Wd + h * D, t * BK, rr); tma3U(dst + K_B, &p.mq, bf, 2 * Wd + h * D, t * BK, rr); }
+                  else              { tma4U(dst, &p.mk8, bf, h * D, t * BK, 1, rr); }
                 }
               }
             }
@@ -1079,27 +1081,29 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccTailK(const __grid_constant_
       const bool liveRow = ((item / heads) * 2 + twr) < p.rows;
 
       barWaitU(barBase + B_TF, tk & 1u);
-      if (liveRow) {
-        // Pre-scale tail Q in-place in oTQ (SW64 16x32 half = 256 half2 = 8 half2/lane) so qa need not stay live across t=0..6.
-        const int h = item % heads;
-        const float qs = p.scale * LOG2E;
-        const int c2 = (lane & 15) * 2;
-        const int rHalf = lane >> 4;
-        const int colChunk = c2 >> 3;
-        const int inChunk = (c2 & 7) * 2;
-        float qb0 = 0.f, qb1 = 0.f;
-        if (p.qBias) { qb0 = p.qBias[h * D + c2]; qb1 = p.qBias[h * D + c2 + 1]; }
+      if constexpr (!E8) {
+        if (liveRow) {
+          // Pre-scale tail Q in-place in oTQ (SW64 16x32 half = 256 half2 = 8 half2/lane) so qa need not stay live across t=0..6.
+          const int h = item % heads;
+          const float qs = p.scale * LOG2E;
+          const int c2 = (lane & 15) * 2;
+          const int rHalf = lane >> 4;
+          const int colChunk = c2 >> 3;
+          const int inChunk = (c2 & 7) * 2;
+          float qb0 = 0.f, qb1 = 0.f;
+          if (p.qBias) { qb0 = p.qBias[h * D + c2]; qb1 = p.qBias[h * D + c2 + 1]; }
 #pragma unroll
-        for (int ri = 0; ri < 8; ++ri) {
-          const int rr = rHalf * 8 + ri;
-          const uint32_t off = (uint32_t)(rr * 64 + ((colChunk ^ ((rr >> 1) & 3)) << 4) + inChunk);
-          uint32_t* ptr = reinterpret_cast<uint32_t*>(smem + oTQ + (uint32_t)twr * TQ_B + off);
-          const float2 f = __half22float2(asH2(*ptr));
-          const float x0 = p.qBias ? (f.x + qb0) : f.x;
-          const float x1 = p.qBias ? (f.y + qb1) : f.y;
-          *ptr = pack2(x0 * qs, x1 * qs);
+          for (int ri = 0; ri < 8; ++ri) {
+            const int rr = rHalf * 8 + ri;
+            const uint32_t off = (uint32_t)(rr * 64 + ((colChunk ^ ((rr >> 1) & 3)) << 4) + inChunk);
+            uint32_t* ptr = reinterpret_cast<uint32_t*>(smem + oTQ + (uint32_t)twr * TQ_B + off);
+            const float2 f = __half22float2(asH2(*ptr));
+            const float x0 = p.qBias ? (f.x + qb0) : f.x;
+            const float x1 = p.qBias ? (f.y + qb1) : f.y;
+            *ptr = pack2(x0 * qs, x1 * qs);
+          }
+          __syncwarp();
         }
-        __syncwarp();
       }
       barWaitU(barBase + B_KVR, tk & 1u);
 
@@ -1136,7 +1140,26 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccTailK(const __grid_constant_
           const uint32_t tqAddr = smBase + oTQ + (uint32_t)tw * TQ_B;
           const uint32_t kAddr = smBase + (uint32_t)tw * kvRowBytes + (uint32_t)t * KV_B;
           const uint32_t vAddr = kAddr + K_B;
-          {
+          if constexpr (E8) {
+            const int rr = lane & 15, sw = (rr >> 2) & 1;
+            const int m = lane >> 3, lr = lane & 7;
+            uint32_t qaK[4];
+            ldsm4x(qaK, tqAddr + (uint32_t)(rr * 32 + 16 * ((lane >> 4) ^ sw)));
+            auto mma8 = [](uint32_t& d0, uint32_t& d1, const uint32_t* a, uint32_t b0, uint32_t b1) {
+              asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+                           : "+r"(d0), "+r"(d1)
+                           : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+            };
+#pragma unroll
+            for (int nb = 0; nb < N / 16; ++nb) {
+              uint32_t k4[4];
+              const int kr = nb * 16 + (m >> 1) * 8 + lr;
+              ldsm4x(k4, kAddr + (uint32_t)(kr * 32 + 16 * ((m & 1) ^ ((kr >> 2) & 1))));
+              mma8(S[4 * nb + 0], S[4 * nb + 1], qaK, k4[0], k4[1]);
+              mma8(S[4 * nb + 2], S[4 * nb + 3], qaK, k4[2], k4[3]);
+              asm volatile("" ::: "memory");
+            }
+          } else {
             const int rr = lane & 15, sw = (rr >> 1) & 3;
             const int m = lane >> 3, lr = lane & 7;
             auto mma16 = [](uint32_t& d0, uint32_t& d1, const uint32_t* a, uint32_t b0, uint32_t b1) {
@@ -1299,10 +1322,11 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccTailK(const __grid_constant_
   const uint32_t qAddrBase = __shfl_sync(~0u, smBase + oQ + (uint32_t)wg * Q_B, 0);
   const uint32_t k0Addr = __shfl_sync(~0u, smBase + (uint32_t)wr * kvRowBytes, 0);
   const uint32_t v0Addr = k0Addr + K_B;
-  const uint32_t kd0Lo = (uint32_t)desc64(k0Addr);
+  const uint32_t kd0Lo = E8 ? (uint32_t)desc32(k0Addr) : (uint32_t)desc64(k0Addr);
   const uint32_t startBaseV = __shfl_sync(~0u, (v0Addr >> 4) + ((smBase + oOnes - v0Addr) << 12), 0);
   const uint32_t startStepV = ((uint32_t)KV_B >> 4) - ((uint32_t)KV_B << 12);
-  constexpr uint64_t KD_HI = ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62);
+  constexpr uint64_t KD_HI = E8 ? (((uint64_t)(256 >> 4) << 32) | ((uint64_t)3 << 62))
+                                : (((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62));
 
   uint32_t u = 0, qk = 0;
   for (int k = 0; k < nTasks; ++k) {
@@ -1317,22 +1341,27 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccTailK(const __grid_constant_
       const int q0 = qt * BQ;
 
       barWaitU(barBase + B_QF, (uint32_t)(qk & 1u));
-      uint32_t qa[2][4];
+      uint32_t qa[E8 ? 1 : 2][4];
       {
         const int rr = warp * 16 + (lane & 15);
-        const int sw = (rr >> 1) & 3;
+        if constexpr (E8) {
+          const int sw = (rr >> 2) & 1;
+          ldsm4x(qa[0], qAddrBase + (uint32_t)(rr * 32 + 16 * ((lane >> 4) ^ sw)));
+        } else {
+          const int sw = (rr >> 1) & 3;
 #pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-          uint32_t v[4];
-          ldsm4x(v, qAddrBase + (uint32_t)(rr * 64 + 16 * ((ks * 2 + (lane >> 4)) ^ sw)));
+          for (int ks = 0; ks < 2; ++ks) {
+            uint32_t v[4];
+            ldsm4x(v, qAddrBase + (uint32_t)(rr * 64 + 16 * ((ks * 2 + (lane >> 4)) ^ sw)));
 #pragma unroll
-          for (int j = 0; j < 4; ++j) {
-            float2 f = __half22float2(asH2(v[j]));
-            if (p.qBias) {
-              const int e = ks * 16 + tig * 2 + (j >= 2 ? 8 : 0);
-              f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1];
+            for (int j = 0; j < 4; ++j) {
+              float2 f = __half22float2(asH2(v[j]));
+              if (p.qBias) {
+                const int e = ks * 16 + tig * 2 + (j >= 2 ? 8 : 0);
+                f.x += p.qBias[h * D + e]; f.y += p.qBias[h * D + e + 1];
+              }
+              qa[ks][j] = pack2(f.x * qs, f.y * qs);
             }
-            qa[ks][j] = pack2(f.x * qs, f.y * qs);
           }
         }
       }
@@ -1371,9 +1400,14 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccTailK(const __grid_constant_
         fenceR(S); wgFence();
         const uint32_t kdLo = kd0Lo + (uint32_t)t * (KV_B >> 4);
         const uint64_t kd0 = KD_HI | (uint64_t)kdLo;
-        const uint64_t kd1 = KD_HI | (uint64_t)(kdLo + 2u);
-        if constexpr (N == 16) { mmaSTail(reinterpret_cast<uint32_t (&)[4]>(S), qa[0], kd0); mmaSTail(reinterpret_cast<uint32_t (&)[4]>(S), qa[1], kd1); }
-        else                   { mmaS(S, qa[0], kd0); mmaS(S, qa[1], kd1); }
+        if constexpr (E8) {
+          if constexpr (N == 16) mmaS8Tail(reinterpret_cast<uint32_t (&)[4]>(S), qa[0], kd0);
+          else                   mmaS8(S, qa[0], kd0);
+        } else {
+          const uint64_t kd1 = KD_HI | (uint64_t)(kdLo + 2u);
+          if constexpr (N == 16) { mmaSTail(reinterpret_cast<uint32_t (&)[4]>(S), qa[0], kd0); mmaSTail(reinterpret_cast<uint32_t (&)[4]>(S), qa[1], kd1); }
+          else                   { mmaS(S, qa[0], kd0); mmaS(S, qa[1], kd1); }
+        }
         wgCommit();
       };
 
@@ -1539,29 +1573,42 @@ __global__ void __launch_bounds__(640, 1) keepKVHaccTailK(const __grid_constant_
 }
 
 void launchKeepKVHaccTailTU(const Params& p, const CUtensorMap& mTBias, const CUtensorMap& mTQ,
-                            int sms, cudaStream_t stream, bool usePdl) {
+                            int sms, bool e8, cudaStream_t stream, bool usePdl) {
   KeepKvTailP pt{};
   static_cast<Params&>(pt) = p;
   pt.mTBias = mTBias;
   pt.mTQ = mTQ;
-  constexpr int KV_B = 8192;
-  constexpr int Q_B = 4096;
-  constexpr int TQ_B = 1024;
-  constexpr size_t smem = (size_t)(2 * 7 * KV_B + 4 * 2 * BIAS_B + 7 * 2048 + 2048 + 4 * Q_B + 2 * TQ_B + 16 * 8);
   const int rowGroups = (pt.rows + 1) >> 1;
   const int totalItems = rowGroups * pt.heads;
   static const int splitTail = getenv("AF3_KEEPKV_SPLIT") ? atoi(getenv("AF3_KEEPKV_SPLIT")) : 1;
   static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
-  if (pt.approx && fl192s && pt.outSc >= 16.f) {
-    auto k = keepKVHaccTailK<true>;
-    static thread_local bool ready = false;
-    setSmemOnceKV(k, ready, smem);
-    launchPdlKV(k, dim3((unsigned)std::min(totalItems, sms)), dim3(640), smem, stream, usePdl, pt, splitTail);
+  const bool useAp = pt.approx && fl192s && pt.outSc >= 16.f;
+  if (e8) {
+    constexpr size_t smem8 = (size_t)(2 * 7 * 6144 + 4 * 2 * BIAS_B + 7 * 2048 + 2048 + 4 * 2048 + 2 * 512 + 16 * 8);
+    if (useAp) {
+      auto k = keepKVHaccTailK<true, true>;
+      static thread_local bool ready = false;
+      setSmemOnceKV(k, ready, smem8);
+      launchPdlKV(k, dim3((unsigned)std::min(totalItems, sms)), dim3(640), smem8, stream, usePdl, pt, splitTail);
+    } else {
+      auto k = keepKVHaccTailK<true, false>;
+      static thread_local bool ready = false;
+      setSmemOnceKV(k, ready, smem8);
+      launchPdlKV(k, dim3((unsigned)std::min(totalItems, sms)), dim3(640), smem8, stream, usePdl, pt, splitTail);
+    }
   } else {
-    auto k = keepKVHaccTailK<false>;
-    static thread_local bool ready = false;
-    setSmemOnceKV(k, ready, smem);
-    launchPdlKV(k, dim3((unsigned)std::min(totalItems, sms)), dim3(640), smem, stream, usePdl, pt, splitTail);
+    constexpr size_t smem16 = (size_t)(2 * 7 * 8192 + 4 * 2 * BIAS_B + 7 * 2048 + 2048 + 4 * 4096 + 2 * 1024 + 16 * 8);
+    if (useAp) {
+      auto k = keepKVHaccTailK<false, true>;
+      static thread_local bool ready = false;
+      setSmemOnceKV(k, ready, smem16);
+      launchPdlKV(k, dim3((unsigned)std::min(totalItems, sms)), dim3(640), smem16, stream, usePdl, pt, splitTail);
+    } else {
+      auto k = keepKVHaccTailK<false, false>;
+      static thread_local bool ready = false;
+      setSmemOnceKV(k, ready, smem16);
+      launchPdlKV(k, dim3((unsigned)std::min(totalItems, sms)), dim3(640), smem16, stream, usePdl, pt, splitTail);
+    }
   }
 }
 

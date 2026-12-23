@@ -1484,7 +1484,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   CU_TENSOR_MAP_SWIZZLE_128B, kvL2);
               const CUtensorMap mTQ = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS,
                   dims, strides, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-              launchKeepKVHaccTailTU(p, mTBias, mTQ, sms, STREAM, usePdl3);
+              launchKeepKVHaccTailTU(p, mTBias, mTQ, sms, false, STREAM, usePdl3);
             } else {
               launchKeepKVHaccTU(p, sms, false, last, STREAM, usePdl3);
             }
@@ -1685,7 +1685,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 p.outSc = 1.f / vScale; vsg.ok = true;
                 checkPvHaccScale(p.outSc, p.n);
                 p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
-                launchKeepKVHaccTU(p, sms, true, last, STREAM, usePdl3);
+                static const int kvTail8Env = getenv("AF3_KEEPKV_TAIL8") ? atoi(getenv("AF3_KEEPKV_TAIL8")) : 1;
+                static const int kvSplitApEnv = getenv("AF3_KEEPKV_SPLIT_AP") ? atoi(getenv("AF3_KEEPKV_SPLIT_AP")) : 1;
+                if (kvTail8Env > 0 && (!p.approx || kvSplitApEnv != 0) && n >= 385 && n <= 400) {
+                  const CUtensorMap mTBias = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias,
+                      { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                      { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 16, 1 },
+                      CU_TENSOR_MAP_SWIZZLE_128B, bL2);
+                  const CUtensorMap mTQ = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W,
+                      dims8, strides8, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+                  launchKeepKVHaccTailTU(p, mTBias, mTQ, sms, true, STREAM, usePdl3);
+                } else {
+                  launchKeepKVHaccTU(p, sms, true, last, STREAM, usePdl3);
+                }
                 continue;
               }
             }

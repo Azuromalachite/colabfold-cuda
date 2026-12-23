@@ -87,6 +87,10 @@ inline bool bias8Supported(int n, int heads, int rows, bool fp8Mode) {
     if (QT == 7) return tokM32Env > 0;
     return true;
   }
+  static const int tokM32Env = getenv("AF3_TOK_M32") ? atoi(getenv("AF3_TOK_M32")) : 1;
+  static const int tokM32B8 = getenv("AF3_TOK_M32_B8") ? atoi(getenv("AF3_TOK_M32_B8")) : 1;
+  if (n < (tokM32B8 > 0 ? 385 : 577)) return false;
+  if (tokM32B8 > 0 && tokM32Env > 0 && QT == 7) return true;
   if (n < 577) return false;
   static const int tok5s1qEnv = getenv("AF3_TOK_5S1Q") ? atoi(getenv("AF3_TOK_5S1Q")) : 1;
   static const int tok5s2qEnv = getenv("AF3_TOK_5S2Q") ? atoi(getenv("AF3_TOK_5S2Q")) : 1;
@@ -8547,29 +8551,40 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
                         { 48, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_128B, kvL2);
       pm.mq32 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_128B, kvL2);
       pm.mq   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 3 }, CU_TENSOR_MAP_SWIZZLE_128B, kvL2);
-      pm.mb3 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
-                       { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 192, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2);
+      static const int tokM32B8 = getenv("AF3_TOK_M32_B8") ? atoi(getenv("AF3_TOK_M32_B8")) : 1;
+      const bool useB8 = (tokM32B8 > 0) && useAp && (TOK90_BIAS8 != nullptr) && (p.e8 <= 0.f);
+      if (useB8) {
+        TOK90_BIAS8_RAN = true;
+        pm.mb  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_BIAS8, { (uint64_t)TOK90_BIAS8_STRIDE, (uint64_t)n, (uint64_t)heads },
+                         { (uint64_t)TOK90_BIAS8_STRIDE, (uint64_t)n * TOK90_BIAS8_STRIDE }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, bL2);
+        pm.mb3 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_BIAS8, { (uint64_t)TOK90_BIAS8_STRIDE, (uint64_t)n, (uint64_t)heads },
+                         { (uint64_t)TOK90_BIAS8_STRIDE, (uint64_t)n * TOK90_BIAS8_STRIDE }, { 64, 192, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, bL2);
+      } else {
+        pm.mb3 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                         { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 192, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, bL2);
+      }
       pm.mq2q = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, kvL2);
       pm.mq3q = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 192, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, kvL2);
       pm.mg2q = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, kvL2);
       pm.mg3q = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 192, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, kvL2);
       pm.mg   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 2 },  CU_TENSOR_MAP_SWIZZLE_NONE, kvL2);
       pm.mg3s = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 3 },  CU_TENSOR_MAP_SWIZZLE_NONE, kvL2);
-      auto launchM32 = [&](auto e8Tag, auto apTag) {
-        constexpr bool E8 = decltype(e8Tag)::value, AP = decltype(apTag)::value;
+      auto launchM32 = [&](auto e8Tag, auto apTag, auto b8Tag) {
+        constexpr bool E8 = decltype(e8Tag)::value, AP = decltype(apTag)::value, B8 = decltype(b8Tag)::value;
         auto go = [&](auto lwTag) {
-          auto kernel = tok90_m32K<E8, decltype(lwTag)::value, true, AP, false>;
+          auto kernel = tok90_m32K<E8, decltype(lwTag)::value, true, AP, B8>;
           static LF_TLS bool ready = false;
-          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5sM32_T<false>::BYTES)); ready = true; }
-          pdlLaunch(kernel, dim3((unsigned)pm.items), dim3(Lay5sM32_T<false>::THREADS), (size_t)Lay5sM32_T<false>::BYTES, pm);
+          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5sM32_T<B8>::BYTES)); ready = true; }
+          pdlLaunch(kernel, dim3((unsigned)pm.items), dim3(Lay5sM32_T<B8>::THREADS), (size_t)Lay5sM32_T<B8>::BYTES, pm);
         };
         if (last <= 16)      go(std::integral_constant<int, 16>{});
         else if (last <= 32) go(std::integral_constant<int, 32>{});
         else if (last <= 48) go(std::integral_constant<int, 48>{});
         else                 go(std::integral_constant<int, 64>{});
       };
-      if (p.e8 > 0.f) { if (useAp) launchM32(std::true_type{}, std::true_type{}); else launchM32(std::true_type{}, std::false_type{}); }
-      else            { if (useAp) launchM32(std::false_type{}, std::true_type{}); else launchM32(std::false_type{}, std::false_type{}); }
+      if (p.e8 > 0.f) { if (useAp) launchM32(std::true_type{}, std::true_type{}, std::false_type{}); else launchM32(std::true_type{}, std::false_type{}, std::false_type{}); }
+      else if (useB8) { launchM32(std::false_type{}, std::true_type{}, std::true_type{}); }
+      else            { if (useAp) launchM32(std::false_type{}, std::true_type{}, std::false_type{}); else launchM32(std::false_type{}, std::false_type{}, std::false_type{}); }
       return;
     }
     const bool want5s1q = (tok5s1qEnv >= 2 && QT >= 2) ||

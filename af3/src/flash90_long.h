@@ -27,5 +27,5 @@ void launchBalancedQueriesTU(const Params& p, int sms, bool e8, cudaStream_t str
 void launchKeepKVTU(const Params& p, bool e8, int last, cudaStream_t stream, bool usePdl);
 void launchKeepKVHaccTU(const Params& p, int sms, bool e8, int last, cudaStream_t stream, bool usePdl);
 void launchKeepKVHaccTailTU(const Params& p, const CUtensorMap& mTBias, const CUtensorMap& mTQ,
-                            int sms, cudaStream_t stream, bool usePdl);
+                            int sms, bool e8, cudaStream_t stream, bool usePdl);
 }  // namespace fl90
