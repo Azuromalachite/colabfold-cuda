@@ -1447,7 +1447,7 @@ static int foldMain(int argc, char** argv) {
       diffusion = diffusion0; recycleTolerance = tolerance0;
       saveEmbeddings = embeddings0; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
       framesDir.clear(); affinityChain.clear();
-      bool jobSeed = false, jobDefaults = false, jobModelDefaults = false, setR = false, setS = false, setSteps = false; seed = seedArg; seedsArg = seedsArg0;
+      bool jobSeed = false, jobSeeds = false, jobDefaults = false, jobModelDefaults = false, setR = false, setS = false, setSteps = false; seed = seedArg; seedsArg = seedsArg0;
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) out = f.substr(6);
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, samples)) return 1; setS = true; }
@@ -1457,7 +1457,7 @@ static int foldMain(int argc, char** argv) {
         else if (!f.compare(0, 9, "--frames=")) framesDir = f.substr(9);
         else if (!f.compare(0, 11, "--recycles=")) { recycles = atoi(f.c_str() + 11); setR = true; }
         else if (!f.compare(0, 7, "--seed=")) { if (!seedFlag(f.c_str() + 7, seed)) return 1; jobSeed = true; }
-        else if (!f.compare(0, 8, "--seeds=")) { if (!seedsFlag(f.c_str() + 8, seedsArg)) return 1; }
+        else if (!f.compare(0, 8, "--seeds=")) { if (!seedsFlag(f.c_str() + 8, seedsArg)) return 1; jobSeeds = true; }
         else if (f == "--af3-defaults") jobDefaults = true;
         else if (f == "--defaults") jobModelDefaults = true;
         else if (!f.compare(0, 11, "--msa-draw=")) { if (!msaDrawFlag(f.substr(11))) return 1; }
@@ -1479,6 +1479,7 @@ static int foldMain(int argc, char** argv) {
       if (jobDefaults) { if (!setR) recycles = 10; if (!setS) samples = 5; }     // (as --af3-defaults does a cold fold)
       if (jobModelDefaults && !applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1;
       if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
+      if (jobSeed && !jobSeeds) seedsArg.clear();      // (a job's --seed over the server's --seeds; both on the job: --seeds, as a cold fold has it)
       seedGiven = jobSeed; seedNow = jobSeed ? seed : seedArg;
       if (!affinityChain.empty() && family != "boltz2") { fprintf(stderr, "--affinity: only boltz2 predicts affinity\n"); return 1; }
       inputs = {input}; outs = {out};
