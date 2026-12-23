@@ -2847,11 +2847,15 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #else
         constexpr bool toutFold = false;
 #endif
-        const half* win = toutFold
-            ? tin90::packed4iFolded(Wh(inPre + ".projection"), Wh(inPre + ".gate"), W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"))
-            : tin90::packed4<true>(Wh(inPre + ".projection"), Wh(inPre + ".gate"));
+        static const bool toutTin16_3wg = !(getenv("AF3_TOUT_TIN16_3WG") && !atoi(getenv("AF3_TOUT_TIN16_3WG")));
+        const bool use3wg = toutTin16_3wg && toutFold && !((n % 64) >= 1 && (n % 64) <= 16);
+        const half* win = use3wg
+            ? tin90::packed4iFolded64<true>(Wh(inPre + ".projection"), Wh(inPre + ".gate"), W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"))
+            : (toutFold
+               ? tin90::packed4iFolded(Wh(inPre + ".projection"), Wh(inPre + ".gate"), W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"))
+               : tin90::packed4<true>(Wh(inPre + ".projection"), Wh(inPre + ".gate")));
         tout90::FUSE_TIN16 = { true, false, W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
-                               MASK_ALL_ONES ? nullptr : mask, win, nullptr, nullptr, n, np8 };
+                               MASK_ALL_ONES ? nullptr : mask, win, nullptr, nullptr, n, np8, use3wg };
       }
     }
     static const bool toutTin8On = !(getenv("AF3_TOUT_TIN8") && !atoi(getenv("AF3_TOUT_TIN8")));

@@ -307,7 +307,7 @@ constexpr size_t SMEM_IN16 =
   + (size_t)64 * 8 * sizeof(float)
   + (LN_GIVEN ? 0 : (size_t)(DUAL ? 4 : 2) * CM8 * sizeof(float));
 
-template <int CM8, bool LN_GIVEN, bool DUAL = false, bool E8 = false>
+template <int CM8, bool LN_GIVEN, bool DUAL = false, bool E8 = false, bool MID5 = false>
 __global__ void __launch_bounds__(128, CM8 <= 64 ? 4 : 2)
 inK16Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
            const float* __restrict__ lnS, const float* __restrict__ lnO,
@@ -505,6 +505,20 @@ inK16Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
     }
     __syncthreads();
     if (t == BT - 1) PDL_TRIGGER();
+    auto trimU4 = [](uint4 v) -> uint4 {
+      if constexpr (!MID5) return v;
+      auto mid5 = [](uint32_t w) -> uint32_t {
+        // Branchless SWAR 5-bit midpoint rounding on f16x2: finite normals keep 5 mantissa bits + bit 4 midpoint,
+        // subnormals clear 5 low bits preserving signed zero, Inf/NaN payloads preserved verbatim.
+        const uint32_t z = w & 0x7fff7fffu;
+        const uint32_t A = z + 0x04000400u;                 // bit 15 = 1 iff nonfinite (Inf/NaN)
+        const uint32_t B = z + 0x7c007c00u;                 // bit 15 = 1 iff exp != 0
+        const uint32_t nonfin = (A >> 15) & 0x00010001u;
+        const uint32_t normal = ((A ^ B) >> 15) & 0x00010001u;
+        return (w & (0xffe0ffe0u | (nonfin * 0x1fu))) | (normal << 4);
+      };
+      return make_uint4(mid5(v.x), mid5(v.y), mid5(v.z), mid5(v.w));
+    };
 #pragma unroll
     for (int col = colBase; col < O; col += 16) {
       const int cb = col >> 3, clo = col & 7;
@@ -514,8 +528,8 @@ inK16Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
         *reinterpret_cast<uint2*>(Lt8 + lRow * Sp + s0 + seg) = *reinterpret_cast<const uint2*>(sT8 + col * TSTR8 + seg);
         *reinterpret_cast<uint2*>(Rt8 + rRow * Sp + s0 + seg) = *reinterpret_cast<const uint2*>(sT8 + (O + col) * TSTR8 + seg);
       } else {
-        *reinterpret_cast<uint4*>(Lt16 + lRow * Sp + s0 + seg) = *reinterpret_cast<const uint4*>(sT + col * TSTR + seg);
-        *reinterpret_cast<uint4*>(Rt16 + rRow * Sp + s0 + seg) = *reinterpret_cast<const uint4*>(sT + (O + col) * TSTR + seg);
+        *reinterpret_cast<uint4*>(Lt16 + lRow * Sp + s0 + seg) = trimU4(*reinterpret_cast<const uint4*>(sT + col * TSTR + seg));
+        *reinterpret_cast<uint4*>(Rt16 + rRow * Sp + s0 + seg) = trimU4(*reinterpret_cast<const uint4*>(sT + (O + col) * TSTR + seg));
       }
     }
     if (t + 1 < BT) __syncthreads();
@@ -1120,16 +1134,25 @@ void tu_runIn(const float* msa, const half* lnIn, const float* lnS, const float*
   static const bool init = [] {
     cudaFuncSetAttribute(inK16Tiled<64, false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     cudaFuncSetAttribute(inK16Tiled<64, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute(inK16Tiled<64, false, true, false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute(inK16Tiled<64, false, false, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     cudaFuncSetAttribute(inK16Tiled<128, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_IN16<128, true, false>);
     cudaFuncSetAttribute(inK16Tiled<192, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_IN16<192, true, false>);
     return true;
   }();
   (void)init;
+  static const int mid5Env = getenv("AF3_OPM16_MID5") ? atoi(getenv("AF3_OPM16_MID5")) : 1;
+  const bool useMid5 = (mid5Env > 0) && (scaleL < 1.f) && (mid5Env >= 2 ? (n >= 384) : (n >= 512));
   const int np = nPad > 0 ? nPad : ((n + 15) & ~15);
   const dim3 grid((unsigned)(np / 8), (unsigned)(Sp / 64));
   if (lnAtt && !lnIn && Cm == 64) {
-    lf_tu::launchPdl(inK16Tiled<64, false, true>, grid, dim3(128), SMEM_IN16<64, false, true>, stream, usePdl,
-                     msa, nullptr, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, lnAtt, lnS1, lnO1, scaleL, scaleR);
+    if (useMid5) {
+      lf_tu::launchPdl(inK16Tiled<64, false, true, false, true>, grid, dim3(128), SMEM_IN16<64, false, true>, stream, usePdl,
+                       msa, nullptr, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, lnAtt, lnS1, lnO1, scaleL, scaleR);
+    } else {
+      lf_tu::launchPdl(inK16Tiled<64, false, true>, grid, dim3(128), SMEM_IN16<64, false, true>, stream, usePdl,
+                       msa, nullptr, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, lnAtt, lnS1, lnO1, scaleL, scaleR);
+    }
   } else if (lnIn && Cm == 192) {
     lf_tu::launchPdl(inK16Tiled<192, true, false>, grid, dim3(128), SMEM_IN16<192, true, false>, stream, usePdl,
                      msa, lnIn, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, nullptr, nullptr, nullptr, scaleL, scaleR);
@@ -1140,8 +1163,13 @@ void tu_runIn(const float* msa, const half* lnIn, const float* lnS, const float*
     lf_tu::launchPdl(inK16Tiled<64, true, false>, grid, dim3(128), SMEM_IN16<64, true, false>, stream, usePdl,
                      msa, lnIn, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, nullptr, nullptr, nullptr, scaleL, scaleR);
   } else {
-    lf_tu::launchPdl(inK16Tiled<64, false, false>, grid, dim3(128), SMEM_IN16<64, false, false>, stream, usePdl,
-                     msa, nullptr, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, nullptr, nullptr, nullptr, scaleL, scaleR);
+    if (useMid5) {
+      lf_tu::launchPdl(inK16Tiled<64, false, false, false, true>, grid, dim3(128), SMEM_IN16<64, false, false>, stream, usePdl,
+                       msa, nullptr, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, nullptr, nullptr, nullptr, scaleL, scaleR);
+    } else {
+      lf_tu::launchPdl(inK16Tiled<64, false, false>, grid, dim3(128), SMEM_IN16<64, false, false>, stream, usePdl,
+                       msa, nullptr, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, nullptr, nullptr, nullptr, scaleL, scaleR);
+    }
   }
 }
 

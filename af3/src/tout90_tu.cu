@@ -236,6 +236,18 @@ void tu_launchToutTin16(bool useEdge, bool fold, const ParamsTT16& p, unsigned g
   }
 }
 
+void tu_launchToutTin16_3WG(bool ptrim, const ParamsTT16_3& p, unsigned grid, cudaStream_t stream, bool usePdl) {
+  if (ptrim) {
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((toutgTin90K16_3WG<true>), a, (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WG<P>");
+    lf_tu::launchPdl((toutgTin90K16_3WG<true>), dim3(grid), dim3(LayTT16_3::NTHR), (size_t)LayTT16_3::SMEM, stream, usePdl, p);
+  } else {
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((toutgTin90K16_3WG<false>), a, (size_t)LayTT16_3::SMEM, "tout90::toutgTin90K16_3WG");
+    lf_tu::launchPdl((toutgTin90K16_3WG<false>), dim3(grid), dim3(LayTT16_3::NTHR), (size_t)LayTT16_3::SMEM, stream, usePdl, p);
+  }
+}
+
 void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8) {
   static const bool tt8Hacc = !(getenv("AF3_TT8_HACC") && !atoi(getenv("AF3_TT8_HACC")));
   static const int tt8R3 = getenv("AF3_TT8_R3") ? atoi(getenv("AF3_TT8_R3")) : 1;
