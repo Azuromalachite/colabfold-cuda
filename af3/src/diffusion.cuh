@@ -999,14 +999,17 @@ inline void prepareTransformer(const float* pairCond, int n) {
     // (what is held counts toward what is needed only for what the need includes: a streamed preparation's pn16 is
     // handed in, not part of the need, and counting it admitted 12.2 GB of biases that did not fit at 6,916 tokens)
     for (auto& [k, v] : SCRATCH) if (!k.compare(0, 5, "dt.bh") || (!given && k == "dt.pn16")) held += v.second;
-    auto fits = [&](size_t need) { return lever("diff.biasesHeld", need > held ? need - held : 0); };
-    int kept = fits((size_t)tc.nblocks * heads * heldRows * tc.stride * 2) ? nSB : 0;
-    if (kept < nSB) while (kept + 1 < nSB && fits((size_t)(kept + 2) * sbBytes + pnBytes)) ++kept;   // kept + the shared set
+    // (each count its own lever: a lever declined stays declined for the fold, and under one name the first "no", to all of them, answered
+    // for every smaller count: none was kept where most fitted - CZ)
+    auto fits = [&](size_t need, const char* tier) {
+      return lever((std::string("diff.biasesHeld") + tier).c_str(), need > held ? need - held : 0); };
+    int kept = fits((size_t)tc.nblocks * heads * heldRows * tc.stride * 2, "") ? nSB : 0;
+    if (kept < nSB) while (kept + 1 < nSB && fits((size_t)(kept + 2) * sbBytes + pnBytes, std::to_string(kept + 2).c_str())) ++kept;   // kept + the shared set
     bool lazy = kept < nSB;
     // at the card's limit even one super block's set does not fit beside the f16 pair: one block's set, made as the step
     // reaches each block - the f16 pair read four times a super block where it was read once, so only there (AF3's
     // fused shape: 128 channels, 4 blocks of 16 heads)
-    tc.oneBlock = lazy && kept == 0 && Cz == 128 && perSuper * heads == 64 && tc.stride % 8 == 0 && !fits(sbBytes + pnBytes);
+    tc.oneBlock = lazy && kept == 0 && Cz == 128 && perSuper * heads == 64 && tc.stride % 8 == 0 && !fits(sbBytes + pnBytes, "1");
     if (given || lazy) {
       // the LayerNorm'd pair kept in f16 (half the f32 pair it is made from); with `lazy`, biases for one
       // super block at a time, made as the step reaches it - 24 blocks' biases held were 768 bytes a pair,
