@@ -1445,12 +1445,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                            (qt1 == 5 || qt1 == 7 || qt1 == 9);
         const bool long13Half = sms == 114 && heads == 4 && n >= 769 && n <= 784;
         const cuuint64_t shape[] = {W, (cuuint64_t)n, 4, r};
-        const cuuint64_t pitch[] = {8 * W, 2 * W, 8 * W * n};
+        const cuuint64_t pitch[] = {(cuuint64_t)posS * 2, 2 * W, (cuuint64_t)rowS * 2};
         auto kv4 = [&](CUtensorMap& map, cuuint32_t height, cuuint32_t depth = 1,
                        CUtensorMapL2promotion l2p = CU_TENSOR_MAP_L2_PROMOTION_L2_256B) {
           const cuuint32_t box[] = {32, height, 2, depth}, step[] = {1, 1, 1, 1};
           const CUresult rc = tc5a::encoder()(&map, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
-              const_cast<half*>(qkvg + at * n * 4 * W), shape, pitch, box, step,
+              const_cast<half*>(qkvg + at * rowS), shape, pitch, box, step,
               CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
               l2p, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
           if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
@@ -1466,7 +1466,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           if (plKv16.useKeepKV) {
             const int last = (n - 1) % BK + 1;
             const auto kvL2 = l2pEnum(flBL2pEnv >= 0 ? flBL2pEnv : 3);
-            p.mq = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W, dims, strides, {32, 64, 1},
+            p.mq = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, dims, strides, {32, 64, 1},
                            CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
             p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                            { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 },
@@ -1482,7 +1482,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                   { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 16, 1 },
                   CU_TENSOR_MAP_SWIZZLE_128B, kvL2);
-              const CUtensorMap mTQ = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
+              const CUtensorMap mTQ = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS,
                   dims, strides, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
               launchKeepKVHaccTailTU(p, mTBias, mTQ, sms, STREAM, usePdl3);
             } else {
@@ -1586,7 +1586,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           else if (useQq) p.items = qtp * rg2 * heads;
           const cuuint32_t rr4 = (use4x2 || !useQq) ? 4u : 2u;
           kv4(p.mk8, BK, rr4, l2p);
-          p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
+          p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS,
                           dims, strides, {32, 64, rr4},
                           use4x2 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE, qL2pS16);
           if (use4x2) {
@@ -1656,7 +1656,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           else launchStreamRows16TU(p, sms, last, useQq, rowHeads, nst, STREAM, usePdl3);
 #else
           kv4(p.mk8, BK, 4);
-          p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * n * 4 * W,
+          p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS,
                              dims, strides, {32, 64, 4}, CU_TENSOR_MAP_SWIZZLE_NONE);
           if (last <= 16) streamRows16<16>(p, sms);
           else if (last <= 32) streamRows16<32>(p, sms);
@@ -2070,10 +2070,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         if (mixedGOn16 && rb && sms >= 114 && !p.noGate && !GATE_OUT.k8 && (n - 1) % BK < 16 && (qt1 == 5 || qt1 == 7 || qt1 == 9)) {
           if (qt1 >= 7) {
             const cuuint64_t shape[] = {(uint64_t)W, (uint64_t)n, 4, r};
-            const cuuint64_t pitch[] = {(uint64_t)4 * W * 2, (uint64_t)W * 2, (uint64_t)n * 4 * W * 2};
+            const cuuint64_t pitch[] = {(uint64_t)posS * 2, (uint64_t)W * 2, (uint64_t)rowS * 2};
             const cuuint32_t box[] = {32, BK, 2, 1}, step[] = {1, 1, 1, 1};
             const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
-                const_cast<half*>(qkvg + at * n * 4 * W), shape, pitch, box, step,
+                const_cast<half*>(qkvg + at * rowS), shape, pitch, box, step,
                 CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
                 CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
             if (rc != CUDA_SUCCESS) { fprintf(stderr, "flash90 MG K/V tensor map failed (%d)\n", (int)rc); lfExit(1); }
