@@ -615,7 +615,8 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
 // come from the pool and go back when the passes are done. Held to the fold's end they were its largest tensor where a model reads its
 // whole alignment: Mol-1 at 2,199 tokens with 15,569 rows, 26.3 GB beside a confidence head that was then refused 2.2 on a 48 GB L40S
 inline void trunkMsa(Trunk& t) { if (!t.msa) t.msa = poolAlloc((size_t)t.Smax * t.n * t.Cm); }
-inline void releaseTrunkMsa(Trunk& t) { if (t.msa) { CK(cudaFreeAsync(t.msa, STREAM)); t.msa = nullptr; ++MEM_GEN; } }
+// (freeEither waits for the free: one still queued is "used" when the next decision asks what is free, and that answer is kept)
+inline void releaseTrunkMsa(Trunk& t) { if (t.msa) { freeEither(t.msa); t.msa = nullptr; } }
 inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 = false, const float* targetFeatDev = nullptr) {
   Trunk t{};
   t.n = (int)M.meta("batch.tokens");
