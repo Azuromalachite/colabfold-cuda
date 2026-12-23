@@ -1349,8 +1349,8 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   if (w1 % (2 * (size_t)C)) { fprintf(stderr, "%s.transition1 has %zu elements, not C %d x 2I\n", pre.c_str(), w1, C); lfExit(1); }
   int I = (int)(w1 / (2 * (size_t)C));
   // (the fused 128-channel kernel adds in place, so not under a redirected residual - nothing parallel is 128 wide)
-  // (an FP8 card at 128 channels: the transition on e4m3 MMAs, fp8host.cuh's SwiGLU form, else the f16 fused kernel)
-  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && f8a::transition8(x, rows, C, I, pre)) return;
+  // (16-bit on an FP8 card too: fp8host.cuh's transition8, on e4m3 MMAs, is built and not called - it pushes pTM up, and a B200's
+  // 16-bit kernel, pair_tc5.cuh, is faster than it; dev/af3.md)
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && fusedTransition(x, rows, C, I, pre)) return;
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use(C, I, rows)) {
     // Hopper, a bf16 pair: the widening as a wgmma GEMM with the LayerNorm folded into it (glu90.cuh), then the second GEMM into the

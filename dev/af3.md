@@ -403,6 +403,12 @@ K-contiguous, f32 accumulators scaled back, the f16 kernels' own epilogues. Meas
 the page's settings (25 steps, 3 recycles), on af3-any-model's blob as the Colab worker fetches it, resident server, two
 interleaved rounds against the tree before:
 
+The 128-channel pair transition is off that list since 2026-12-23: its products take f16 inputs (f32 sums) on every card. Its e4m3 form pushed pTM up
+against the 16-bit one (OpenBind-0 on an L40S, +0.015 over ten mid-confidence proteins, up in 9), and on a B200 the 16-bit kernel
+(`pair_tc5.cuh`) is the faster one: about 8% of a fold at 1,000 tokens on OpenBind-0, Boltz-2 and RoseTTAFold 3. An L40S pays 1.5-1.9%.
+FoldBench, 8-bit -> 16-bit, acceptable interfaces: B200, 966 (three models, up to three seeds), -0.31 points [-1.94, +1.49]; L40S, 276,
+0.00 [-1.89, +2.18]. One seed alone on the B200 read -1.45 [-3.20, 0.00]; two more did not hold it.
+
 | | 68 tokens | 261 | 522 | 261 + 512-row MSA |
 |---|---:|---:|---:|---:|
 | before | 77-79 ms | 202-205 | 747-749 | 231-233 |
