@@ -99,7 +99,6 @@ inline bool triIn8(const std::string& pre, const half* wt, const float* pair, co
   return true;
 }
 // the pair transition x += SwiGLU(LN(x) W1) W2 at C 128 through pairTransition8K's SwiGLU form; false where it does not apply
-// (not called: see transition in pairtrack.cuh)
 inline bool transition8(float* x, size_t rows, int C, int I, const std::string& pre) {
   constexpr int WM = 8;
   if (!on() || C != 128 || I % 32 || !fitsSmem(transition8Smem(WM))) return false;

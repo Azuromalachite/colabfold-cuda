@@ -403,18 +403,19 @@ K-contiguous, f32 accumulators scaled back, the f16 kernels' own epilogues. Meas
 the page's settings (25 steps, 3 recycles), on af3-any-model's blob as the Colab worker fetches it, resident server, two
 interleaved rounds against the tree before:
 
-The 128-channel pair transition is off that list since 2026-12-23: its products take f16 inputs (f32 sums) on every card. Its e4m3 form pushed pTM up
-against the 16-bit one (OpenBind-0 on an L40S, +0.015 over ten mid-confidence proteins, up in 9), and on a B200 the 16-bit kernel
-(`pair_tc5.cuh`) is the faster one: about 8% of a fold at 1,000 tokens on OpenBind-0, Boltz-2 and RoseTTAFold 3. An L40S pays 1.5-1.9%.
-FoldBench, 8-bit -> 16-bit, acceptable interfaces: B200, 966 (three models, up to three seeds), -0.31 points [-1.94, +1.49]; L40S, 276,
-0.00 [-1.89, +2.18]. One seed alone on the B200 read -1.45 [-3.20, 0.00]; two more did not hold it.
-
 | | 68 tokens | 261 | 522 | 261 + 512-row MSA |
 |---|---:|---:|---:|---:|
 | before | 77-79 ms | 202-205 | 747-749 | 231-233 |
 | the three forms, the transition all-e4m3 | 77-79 | 178-183 | 683-685 | 207-210 |
 | the three forms, the transition hybrid | 77-79 | 180-182 | 696 | 209-211 |
 | **the triangle input and the hybrid transition, the grid form off (shipped)** | 77-80 | **187-188** | **705** | **215-218** |
+
+On a B200 the 128-channel pair transition is off that list since 2026-12-23: its products take f16 inputs (f32 sums), because the 16-bit
+kernel (`pair_tc5.cuh`) is the faster one there, about 8% of a fold at 1,000 tokens on OpenBind-0, Boltz-2 and RoseTTAFold 3. FoldBench, 8-bit ->
+16-bit, acceptable interfaces: 966 (three models, up to three seeds), -0.31 points [-1.94, +1.49]; one seed alone read -1.45 [-3.20, 0.00], and two
+more did not hold it. Every other FP8 card keeps the e4m3 form, which is faster there: 16-bit costs a fold 2-2.6% on an RTX 5090, 1.5-1.9% on an
+L40S and 0.9-2.1% on an RTX 4500 Ada. The e4m3 form does push pTM up against the 16-bit one (OpenBind-0 on an L40S, +0.015 over ten mid-confidence
+proteins, up in 9), with no change in the structures: 276 interfaces, 0.00 points [-1.89, +2.18].
 
 Per kernel at 522 tokens, of the 4-pass fold: the triangle input 88 -> 55 ms, the transition 72 -> 46 (all-e4m3), the
 grid input 87 -> 74 (its epilogue - the flash layout, k and v e4m3 - is most of what is left, as AlphaFold 2 found).
