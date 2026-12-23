@@ -119,7 +119,8 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
                    : "r"(fa[ks][0]), "r"(fa[ks][1]), "r"(fa[ks][2]), "r"(fa[ks][3]), "r"(wlo), "r"(whi), "r"(off));
     }
     wgCommit();
-    if (issuer) {                          // (this tile's loads are in registers: the stage's next tile; and the last store has read Ys)
+    barSync(1 + wg);
+    if (issuer) {                          // (all warps' loads are in registers: the stage's next tile; and the last store has read Ys)
       if (k + 2 < nIter) issue(k + 2);
       asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
     }

@@ -2871,7 +2871,8 @@ __global__ void __launch_bounds__(128) pairBiasSuperK(const half* __restrict__ p
 // Bit-exact all-6-superblocks-in-1-pass pair bias projection on Hopper (AF3_PAIR_BIAS_ALL6):
 // reads pn16 ONCE (6x fewer HBM reads) and keeps all 6 super blocks' weights (108 KiB) resident in SMEM across tiles.
 struct PairBiasW6 { const half* w[6]; };
-struct PairBiasOut24 { half* p[24]; };
+struct PairBiasOut24 { void* p[24]; };
+template <bool BIAS8 = false>
 __global__ void __launch_bounds__(512, 1) pairBiasAll6K(const half* __restrict__ pn, PairBiasW6 W, PairBiasOut24 out,
                                                         int heads, int n, int stride, int rowsB) {
   constexpr int CZ = 128, O = 64, LDA = CZ + 8, LDW = O + 8, LDO = 64 + 8, KS = 8, NT = 8;
@@ -2927,13 +2928,37 @@ __global__ void __launch_bounds__(512, 1) pairBiasAll6K(const half* __restrict__
         Os[o * LDO + r1] = __float2half(l1 ? acc[nt][2] * LOG2E : 0.f); Os[(o + 1) * LDO + r1] = __float2half(l1 ? acc[nt][3] * LOG2E : 0.f);
       }
       asm volatile("bar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
-      for (int t = ltid; t < O * 8; t += 128) {
-        int o = t / 8, c = (t % 8) * 8, j = j0 + c;
-        int b = sb * 4 + (o / heads), h = o % heads;
-        half* dst = out.p[b];
-        if (j >= stride || !dst) continue;
-        *reinterpret_cast<uint4*>(dst + ((size_t)h * rowsB + ii) * stride + j) =
-          *reinterpret_cast<const uint4*>(Os + o * LDO + c);
+      if constexpr (BIAS8) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+        for (int t = ltid; t < O * 4; t += 128) {
+          int o = t >> 2, c16 = (t & 3) << 4, j = j0 + c16;
+          int b = sb * 4 + (o / heads), h = o % heads;
+          uint8_t* dst = reinterpret_cast<uint8_t*>(out.p[b]);
+          if (j >= stride || !dst) continue;
+          const uint4 u0 = *reinterpret_cast<const uint4*>(Os + o * LDO + c16);
+          const uint4 u1 = *reinterpret_cast<const uint4*>(Os + o * LDO + c16 + 8);
+          auto cvt2 = [](uint32_t h2) -> uint16_t {
+            uint16_t e;
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(h2));
+            return e;
+          };
+          uint4 packed;
+          packed.x = (uint32_t)cvt2(u0.x) | ((uint32_t)cvt2(u1.x) << 16);
+          packed.y = (uint32_t)cvt2(u0.y) | ((uint32_t)cvt2(u1.y) << 16);
+          packed.z = (uint32_t)cvt2(u0.z) | ((uint32_t)cvt2(u1.z) << 16);
+          packed.w = (uint32_t)cvt2(u0.w) | ((uint32_t)cvt2(u1.w) << 16);
+          *reinterpret_cast<uint4*>(dst + ((size_t)h * rowsB + ii) * stride + j) = packed;
+        }
+#endif
+      } else {
+        for (int t = ltid; t < O * 8; t += 128) {
+          int o = t / 8, c = (t % 8) * 8, j = j0 + c;
+          int b = sb * 4 + (o / heads), h = o % heads;
+          half* dst = reinterpret_cast<half*>(out.p[b]);
+          if (j >= stride || !dst) continue;
+          *reinterpret_cast<uint4*>(dst + ((size_t)h * rowsB + ii) * stride + j) =
+            *reinterpret_cast<const uint4*>(Os + o * LDO + c);
+        }
       }
       asm volatile("bar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
     }
@@ -3032,7 +3057,8 @@ struct TransformerCache {
   bool oneBlock = false;               // ...or, at the card's limit, one block's biases, refreshed block by block
   std::vector<float*> pairLogits;      // [h][i][j] per block
   std::vector<half*> biasHalf;         // the same, f16, log2(e)-scaled, rows padded: the flash kernel's
-  int stride = 0;
+  std::vector<uint8_t*> bias8;         // optional 16B-interleaved E4M3 pair bias for Hopper tok90 (--approx)
+  int stride = 0, stride8 = 0;
   std::string wNorm, wRaw;             // synthetic weight names
   float *bNorm, *bRaw;                 // the matching biases (zero where none)
 };
@@ -3045,7 +3071,7 @@ inline int diffusionBiasStride(int n, int heads) {
   return aligned ? ((n + 31) / 32 * 32) : ((n + 7) / 8 * 8);
 }
 
-inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup = nullptr) {
+inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup = nullptr, int expectedNS = 0) {
   const std::string T = "diffusion.transformer";
   int C = (int)M.meta(T + ".channels"), Cc = (int)M.meta(T + ".condChannels"), Cz = (int)M.meta(T + ".pairChannels");
   int heads = (int)M.meta(T + ".heads"), perSuper = (int)M.meta(T + ".blocksPerSuperBlock");
@@ -3105,7 +3131,13 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
   }
   // the pair logits of every block, from the (fold-constant) pair conditioning
   tc.stride = diffusionBiasStride(n, heads);
+  tc.stride8 = 0; tc.bias8.clear();
   tc.pn16 = nullptr; tc.kept = 0; tc.oneBlock = false;      // (an earlier fold's, in a resident process)
+  const bool wantBias8 = DIFF_HALF && !DIFF_EXTRA_BIAS && sh::DLO < 0 && MASK_ALL_ONES &&
+                         !ADA_RAW && expectedNS == 5 && heads == 16 && Cz == 128 && C == 768 &&
+                         tc.nblocks == 24 && perSuper == 4 &&
+                         !hasW(T + ".superBlocks.0.blocks.0.queryLayerNormScale") &&
+                         tk90::bias8Supported(n, heads, expectedNS, fp8TriHopper());
   // (recomputing costs a step time - 2.3 s of a 2096-token fold - so only where every block's biases would
   // not fit with room to spare)
   // a streamed preparation hands the LayerNorm'd pair in f16 (pairCond null): the biases are made from it,
@@ -3118,13 +3150,21 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
         tc.stride % 8 == 0 && sh::DLO < 0 && nSB == 6) {
       size_t held = 0;
       for (auto& [k, v] : SCRATCH) if (!k.compare(0, 5, "dt.bh")) held += v.second;
-      const size_t need = (size_t)tc.nblocks * heads * n * tc.stride * 2;
+      const int s8 = (n + 63) & ~63;
+      const size_t need = wantBias8 ? ((size_t)tc.nblocks * heads * n * s8) : ((size_t)tc.nblocks * heads * n * tc.stride * 2);
       if (lever("diff.biasesHeld", need > held ? need - held : 0)) {
         tc.perSuper = perSuper; tc.heads = heads; tc.Cz = Cz;
         tc.pairLogits.assign(tc.nblocks, nullptr);
         tc.biasHalf.assign(tc.nblocks, nullptr);
-        for (int b = 0; b < tc.nblocks; ++b)
-          tc.biasHalf[b] = scratch<half>("dt.bh" + std::to_string(b), (size_t)heads * n * tc.stride);
+        if (wantBias8) {
+          tc.stride8 = s8;
+          tc.bias8.assign(tc.nblocks, nullptr);
+          for (int b = 0; b < tc.nblocks; ++b)
+            tc.bias8[b] = scratch<uint8_t>("dt.bh8_" + std::to_string(b), (size_t)heads * n * s8);
+        } else {
+          for (int b = 0; b < tc.nblocks; ++b)
+            tc.biasHalf[b] = scratch<half>("dt.bh" + std::to_string(b), (size_t)heads * n * tc.stride);
+        }
         tc.n = n; tc.ready = true; tc.kept = 6;
         *megaBiasSetup = true;
       }
@@ -3169,24 +3209,41 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
       tc.pairLogits.assign(tc.nblocks, nullptr);
       tc.biasHalf.assign(tc.nblocks, nullptr);
       const int rowsB = sh::DLO >= 0 ? sh::DROWS : n;            // (a sharded pair: this rank's query rows)
-      for (int b = 0; b < tc.nblocks; ++b)
-        tc.biasHalf[b] = scratch<half>(b / perSuper < kept ? "dt.bh" + std::to_string(b) : "dt.bhL" + std::to_string(tc.oneBlock ? 0 : b % perSuper),
-                                       (size_t)heads * std::max(rowsB, 1) * tc.stride);
-      tc.n = n; tc.ready = true; tc.kept = kept;
       static const bool pairBiasAll6 = !(getenv("AF3_PAIR_BIAS_ALL6") && !atoi(getenv("AF3_PAIR_BIAS_ALL6")));
-      if (pairBiasAll6 && kept == 6 && tc.nblocks == 24 && perSuper == 4 && heads == 16 && Cz == 128 &&
-          tc.stride % 8 == 0 && rowsB > 0 && hopperKernels()) {
+      const bool all6Ok = pairBiasAll6 && kept == 6 && tc.nblocks == 24 && perSuper == 4 && heads == 16 && Cz == 128 &&
+                          tc.stride % 8 == 0 && rowsB > 0 && hopperKernels();
+      const bool all6Bias8 = all6Ok && wantBias8;
+      if (all6Bias8) {
+        tc.stride8 = (n + 63) & ~63;
+        tc.bias8.assign(tc.nblocks, nullptr);
+        for (int b = 0; b < tc.nblocks; ++b)
+          tc.bias8[b] = scratch<uint8_t>("dt.bh8_" + std::to_string(b), (size_t)heads * rowsB * tc.stride8);
+      } else {
+        for (int b = 0; b < tc.nblocks; ++b)
+          tc.biasHalf[b] = scratch<half>(b / perSuper < kept ? "dt.bh" + std::to_string(b) : "dt.bhL" + std::to_string(tc.oneBlock ? 0 : b % perSuper),
+                                         (size_t)heads * std::max(rowsB, 1) * tc.stride);
+      }
+      tc.n = n; tc.ready = true; tc.kept = kept;
+      if (all6Ok) {
         PairBiasW6 pw{}; PairBiasOut24 po{};
         for (int sb = 0; sb < 6; ++sb) pw.w[sb] = Wh(T + ".superBlocks." + std::to_string(sb) + ".pairLogitsProjection");
-        for (int b = 0; b < 24; ++b) po.p[b] = tc.biasHalf[b];
         constexpr int smemAll6 = (6 * 128 * 72 + 4 * 64 * 136 + 4 * 64 * 72) * 2;
-        static LF_TLS bool all6Attr = false;
-        if (!all6Attr) { smemAttr(pairBiasAll6K, smemAll6); all6Attr = true; }
         static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-        const int nJ = (tc.stride + 63) / 64, total = nJ * rowsB;
+        const int useStr = all6Bias8 ? tc.stride8 : tc.stride;
+        const int nJ = (useStr + 63) / 64, total = nJ * rowsB;
         const unsigned grid = (unsigned)std::min(sms, (total + 3) / 4);
-        pairBiasAll6K<<<grid, 512, smemAll6, STREAM>>>(tc.pn16, pw, po, heads, n, tc.stride, rowsB);
-        for (int b = 0; b < 24; ++b) addExtraBiasHalf(tc.biasHalf[b], heads, n, tc.stride);
+        if (all6Bias8) {
+          for (int b = 0; b < 24; ++b) po.p[b] = tc.bias8[b];
+          static LF_TLS bool all6Attr8 = false;
+          if (!all6Attr8) { smemAttr(pairBiasAll6K<true>, smemAll6); all6Attr8 = true; }
+          pairBiasAll6K<true><<<grid, 512, smemAll6, STREAM>>>(tc.pn16, pw, po, heads, n, tc.stride8, rowsB);
+        } else {
+          for (int b = 0; b < 24; ++b) po.p[b] = tc.biasHalf[b];
+          static LF_TLS bool all6Attr = false;
+          if (!all6Attr) { smemAttr(pairBiasAll6K<false>, smemAll6); all6Attr = true; }
+          pairBiasAll6K<false><<<grid, 512, smemAll6, STREAM>>>(tc.pn16, pw, po, heads, n, tc.stride, rowsB);
+          for (int b = 0; b < 24; ++b) addExtraBiasHalf(tc.biasHalf[b], heads, n, tc.stride);
+        }
       } else {
         for (int sb = 0; sb < kept; ++sb) refreshSuperBlockBias(sb, n);    // the kept super blocks' biases now
       }
@@ -3966,30 +4023,38 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (useO8) {
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
         zeroOnce(o8, prows * Wd);
+        const uint8_t* b8Ptr = b < (int)tc.bias8.size() ? tc.bias8[b] : nullptr;
         tk90::TOK90_E8 = 2.f; tk90::TOK90_RAN = false; tk90::TOK90_V512 = useTokV512;
         tk90::TOK90_VT8 = vtBlk; tk90::TOK90_VT8_SCALE = vtBlkScale; tk90::TOK90_VT8_RAN = false;
         tk90::TOK90_QK8 = qk8Buf;
+        tk90::TOK90_BIAS8 = b8Ptr; tk90::TOK90_BIAS8_STRIDE = b8Ptr ? tc.stride8 : 0; tk90::TOK90_BIAS8_RAN = false;
         tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
         if (qkvOnly) tk90::run<true>(qkvg, tc.biasHalf[b], tc.stride, reinterpret_cast<half*>(o8), n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
         else flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, nullptr, reinterpret_cast<half*>(o8), n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
         tk90::TOK90_E8 = 0.f; tk90::TOK90_BIASPRE = false; tk90::TOK90_V512 = false;
         tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f; tk90::TOK90_QK8 = nullptr;
+        tk90::TOK90_BIAS8 = nullptr; tk90::TOK90_BIAS8_STRIDE = 0;
         if (!tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to write e4m3\n"); lfExit(1); }
         if (vtBlk && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: tok90 did not consume TOK90_VT8\n"); lfExit(1); }
+        if (b8Ptr && !tc.biasHalf[b] && !tk90::TOK90_BIAS8_RAN) { fprintf(stderr, "diffusion: tok90 did not consume TOK90_BIAS8\n"); lfExit(1); }
       } else if (qkvOnly) {
         tk90::TOK90_BIASPRE = qkvEarly && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
         tk90::run<true>(qkvg, tc.biasHalf[b], tc.stride, o, n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
         tk90::TOK90_BIASPRE = false;
       } else if (!shardedQ || sh::DROWS) {
+        const uint8_t* b8Ptr = b < (int)tc.bias8.size() ? tc.bias8[b] : nullptr;
         tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
         tk90::TOK90_V512 = useTokV512;
         tk90::TOK90_VT8 = vtBlk; tk90::TOK90_VT8_SCALE = vtBlkScale; tk90::TOK90_VT8_RAN = false;
+        tk90::TOK90_BIAS8 = b8Ptr; tk90::TOK90_BIAS8_STRIDE = b8Ptr ? tc.stride8 : 0; tk90::TOK90_BIAS8_RAN = false;
         flashGrid<half>(qkvg, tc.biasHalf[b], tc.stride, MASK_ALL_ONES ? nullptr : maskRows, o, n, heads, D, 0, NS, false,
                         1.f / sqrtf((float)D), kqNorm ? nullptr : W(B + ".qBias"));
         tk90::TOK90_BIASPRE = false; tk90::TOK90_V512 = false;
         tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
+        tk90::TOK90_BIAS8 = nullptr; tk90::TOK90_BIAS8_STRIDE = 0;
         if (vtBlk && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: tok90 did not consume TOK90_VT8\n"); lfExit(1); }
+        if (b8Ptr && !tc.biasHalf[b] && !tk90::TOK90_BIAS8_RAN) { fprintf(stderr, "diffusion: tok90 did not consume TOK90_BIAS8\n"); lfExit(1); }
       }
       FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
       if (shardedQ && !tok) {   // every rank's query rows of o, each sample's
@@ -4790,7 +4855,7 @@ inline size_t diffusionBiasBytes(size_t n) {
   return nSB * perSuper * heads * n * (size_t)diffusionBiasStride((int)n, (int)heads) * 2;
 }
 inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* trunkPair, const float* targetFeat,
-                                      const float* seqMask, int n, bool pair16 = TRUNK_PAIR16) {
+                                      const float* seqMask, int n, bool pair16 = TRUNK_PAIR16, int expectedNS = 0) {
   DIFF_PAIR16 = pair16;     // (the pair's storage, for the conditioning: diffusionConditioning)
   DiffusionFold f{ trunkSingle, trunkPair, targetFeat, seqMask, n, {}, {} };
   DCACHE.ready = false;
@@ -4810,10 +4875,17 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
       (int)M.meta(Pc + ".trunkPairChannels") == 128 && (int)M.meta(Pc + ".relativeWidth") == 139 &&
       Cz == 128 && (int)M.meta(E + ".pairChannels") == 16 && hopperKernels()) {
     bool megaOk = false;
-    prepareTransformer(nullptr, n, &megaOk);
+    prepareTransformer(nullptr, n, &megaOk, expectedNS);
     if (megaOk) {
       float* tp = scratch<float>("enc.tp", pairs * 16);
-      pairmega::run(reinterpret_cast<const __nv_bfloat16*>(trunkPair), tp, TCACHE.biasHalf.data(), n, TCACHE.stride);
+      const bool useB8 = !TCACHE.bias8.empty();
+      if (useB8) {
+        void* ptrs[24]; for (int b = 0; b < 24; ++b) ptrs[b] = TCACHE.bias8[b];
+        pairmega::run(reinterpret_cast<const __nv_bfloat16*>(trunkPair), tp, ptrs, n, TCACHE.stride8, true);
+      } else {
+        void* ptrs[24]; for (int b = 0; b < 24; ++b) ptrs[b] = TCACHE.biasHalf[b];
+        pairmega::run(reinterpret_cast<const __nv_bfloat16*>(trunkPair), tp, ptrs, n, TCACHE.stride, false);
+      }
       PAIR_MEGA_SKIP = true;
       diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n);
       PAIR_MEGA_SKIP = false;
@@ -4864,7 +4936,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     if (shardedPair) mg::release({ "sh.enc.tp" });   // (read by the encoder's preparation alone, folded into its atom pairs)
     f.dec = prepareDecoder(f.enc);
     PN16_GIVEN = pn16;
-    prepareTransformer(nullptr, n);
+    prepareTransformer(nullptr, n, nullptr, expectedNS);
     PN16_GIVEN = nullptr;
     return f;
   }

@@ -13,7 +13,7 @@ struct PackWeights {
   float *W1[2] = {nullptr, nullptr}, *W2[2] = {nullptr, nullptr};
   float *Wtp = nullptr;
   half *Wbias = nullptr;
-  half **dBiasPtrs = nullptr;
+  void **dBiasPtrs = nullptr;
   const float* keyW0 = nullptr; // invalidation key if weights are reloaded
 };
 inline LF_TLS PackWeights PW;
@@ -26,7 +26,7 @@ struct Params {
   const float *encSc, *encOf, *trSc, *Wtp;
   const half* Wbias;
   float* tp;
-  half* const* biasOut;
+  void* const* biasOut;
   int n, stride;
 };
 
@@ -159,6 +159,7 @@ template <int SD> __device__ __forceinline__ void wgmma_tf32_n16k8(float (&d)[8]
 }
 #endif
 
+template <bool BIAS8 = false>
 __global__ void __launch_bounds__(256, 1) pairCondMegaBiasK(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ uint8_t smem_raw[];
@@ -456,14 +457,38 @@ __global__ void __launch_bounds__(256, 1) pairCondMegaBiasK(const __grid_constan
           Os[(o + 1) * LDO + r1] = __float2half(l1 ? x[4 * nb + 3] * LOG2E : 0.f);
         }
         asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+        if constexpr (BIAS8) {
 #pragma unroll
-        for (int t = 0; t < 8; ++t) {
-          const int idx = ltid + t * 128;
-          const int o = idx >> 3, c8 = (idx & 7) << 3, j = j0 + wg * 64 + c8;
-          if (j < p.stride) {
-            const int b = b0 + (o >> 4), h = o & 15;
-            *reinterpret_cast<uint4*>(p.biasOut[b] + ((size_t)h * p.n + ii) * p.stride + j) =
-              *reinterpret_cast<const uint4*>(Os + o * LDO + c8);
+          for (int t = 0; t < 4; ++t) {
+            const int idx = ltid + t * 128;
+            const int o = idx >> 2, c16 = (idx & 3) << 4, j = j0 + wg * 64 + c16;
+            if (j < p.stride) {
+              const uint4 u0 = *reinterpret_cast<const uint4*>(Os + o * LDO + c16);
+              const uint4 u1 = *reinterpret_cast<const uint4*>(Os + o * LDO + c16 + 8);
+              auto cvt2 = [](uint32_t h2) -> uint16_t {
+                uint16_t e;
+                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(h2));
+                return e;
+              };
+              uint4 out;
+              out.x = (uint32_t)cvt2(u0.x) | ((uint32_t)cvt2(u1.x) << 16);
+              out.y = (uint32_t)cvt2(u0.y) | ((uint32_t)cvt2(u1.y) << 16);
+              out.z = (uint32_t)cvt2(u0.z) | ((uint32_t)cvt2(u1.z) << 16);
+              out.w = (uint32_t)cvt2(u0.w) | ((uint32_t)cvt2(u1.w) << 16);
+              const int b = b0 + (o >> 4), h = o & 15;
+              *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.biasOut[b]) + ((size_t)h * p.n + ii) * p.stride + j) = out;
+            }
+          }
+        } else {
+#pragma unroll
+          for (int t = 0; t < 8; ++t) {
+            const int idx = ltid + t * 128;
+            const int o = idx >> 3, c8 = (idx & 7) << 3, j = j0 + wg * 64 + c8;
+            if (j < p.stride) {
+              const int b = b0 + (o >> 4), h = o & 15;
+              *reinterpret_cast<uint4*>(reinterpret_cast<half*>(p.biasOut[b]) + ((size_t)h * p.n + ii) * p.stride + j) =
+                *reinterpret_cast<const uint4*>(Os + o * LDO + c8);
+            }
           }
         }
         asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
@@ -499,7 +524,7 @@ inline void ensurePacked() {
     }
     CK(cudaMalloc(&PW.Wtp,   4 * 16 * 32 * sizeof(float)));
     CK(cudaMalloc(&PW.Wbias, 3 * 2 * 128 * 64 * sizeof(half)));
-    CK(cudaMalloc(&PW.dBiasPtrs, 24 * sizeof(half*)));
+    CK(cudaMalloc(&PW.dBiasPtrs, 24 * sizeof(void*)));
   }
   packW0K<<<(139 * 128 + 255) / 256, 256, 0, STREAM>>>(
     w0, W(P + ".pairCondInitialNormScale"), Wopt(P + ".pairCondInitialNormOffset"),
@@ -518,9 +543,9 @@ inline void ensurePacked() {
   PW.keyW0 = w0;
 }
 
-inline void run(const __nv_bfloat16* trunk16, float* tp, half* const* hostBiasPtrs, int n, int stride) {
+inline void run(const __nv_bfloat16* trunk16, float* tp, void* const* hostBiasPtrs, int n, int stride, bool bias8 = false) {
   ensurePacked();
-  CK(cudaMemcpyAsync(PW.dBiasPtrs, hostBiasPtrs, 24 * sizeof(half*), cudaMemcpyHostToDevice, STREAM));
+  CK(cudaMemcpyAsync(PW.dBiasPtrs, hostBiasPtrs, 24 * sizeof(void*), cudaMemcpyHostToDevice, STREAM));
   const std::string P = "diffusion.conditioning", E = "diffusion.encoder", T = "diffusion.transformer";
   Params p{};
   p.trunk16 = trunk16;
@@ -537,11 +562,17 @@ inline void run(const __nv_bfloat16* trunk16, float* tp, half* const* hostBiasPt
   p.trSc = W(T + ".pairInputLayerNormScale"); p.Wtp = PW.Wtp; p.Wbias = PW.Wbias;
   p.tp = tp; p.biasOut = PW.dBiasPtrs; p.n = n; p.stride = stride;
   constexpr int smem = (int)sizeof(MegaSmem) + 1024;
-  static LF_TLS bool attr = false;
-  if (!attr) { CK(cudaFuncSetAttribute(pairCondMegaBiasK, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int nJ = (stride + 127) / 128, totalTiles = n * nJ;
-  pairCondMegaBiasK<<<(unsigned)std::min(sms, totalTiles), 256, smem, STREAM>>>(p);
+  if (bias8) {
+    static LF_TLS bool attr8 = false;
+    if (!attr8) { CK(cudaFuncSetAttribute(pairCondMegaBiasK<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr8 = true; }
+    pairCondMegaBiasK<true><<<(unsigned)std::min(sms, totalTiles), 256, smem, STREAM>>>(p);
+  } else {
+    static LF_TLS bool attr = false;
+    if (!attr) { CK(cudaFuncSetAttribute(pairCondMegaBiasK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+    pairCondMegaBiasK<false><<<(unsigned)std::min(sms, totalTiles), 256, smem, STREAM>>>(p);
+  }
 }
 
 }  // namespace pairmega
