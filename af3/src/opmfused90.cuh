@@ -34,7 +34,7 @@ void tu_runFused8(const uint8_t* Lt8, const uint8_t* Rt8, const half* wKMajor,
 void tu_runFused8P8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMajor,
                     const float* bias, const float* norm, float* pair,
                     int n, int Sp, float down, float up, bool after,
-                    cudaStream_t stream, bool usePdl, unsigned* pvOvf);
+                    cudaStream_t stream, bool usePdl, unsigned* pvOvf, bool use3Wg = false);
 
 inline bool canRunShape(bool pair16, int n, int S, int Cm, int O, int C, bool hasBias, bool sharded) {
   return pair16 && !sharded && !hasBias && O == 32 && C == 128 &&
@@ -49,6 +49,11 @@ inline bool canRun(bool pair16, int n, int S, int Cm, int O, int C, bool hasBias
 inline bool canRun3Wg(bool approxOk, int n) {
   static const bool on = !(getenv("AF3_OPM16_3WG") && !atoi(getenv("AF3_OPM16_3WG")));
   return on && approxOk && n >= 192;
+}
+
+inline bool canRun8_3Wg(bool approxOk, int n, int S) {
+  static const bool on = !(getenv("AF3_OPM8_3WG") && !atoi(getenv("AF3_OPM8_3WG")));
+  return on && approxOk && n >= 512 && S > 128;
 }
 
 }  // namespace opmFused90

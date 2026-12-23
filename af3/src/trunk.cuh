@@ -1942,7 +1942,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   const size_t brows = lnBlocked ? std::max<size_t>(n, std::min(rows, (size_t)CHUNK / Cm / n * n)) : rows;
   // (Hopper FP8 e4m3 OPM: gopm::inK8 fuses LN + L/R proj + mask + transpose + e4m3 quant directly into
   // [n*O][Sp] for fp8GemmTN; AF3_OPM8=0 keeps the f16 path)
-  bool opm8 = false, opm8Fused = false;
+  bool opm8 = false, opm8Fused = false, opm8_3Wg = false;
   int Sp8 = 0, np8 = 0;
   static const int opmP8Env = getenv("AF3_OPM_P8") ? atoi(getenv("AF3_OPM_P8")) : 1;
   static const float opmP8Sc = [] {
@@ -1958,7 +1958,8 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
         && opmFused90::canRunShape(t.p16, n, S, Cm, O, C, hasW(pre + ".leftProjectionBias"), sharded(t))
         && (lnGiven || Cm == 64)) {
       Sp8 = (S + 127) & ~127;
-      np8 = (n + 15) & ~15;
+      opm8_3Wg = opmP8Env > 0 && opmFused90::canRun8_3Wg(lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, n, S);
+      np8 = opm8_3Wg ? (((n + 23) / 24) * 24) : ((n + 15) & ~15);
       const size_t lr8Bytes = (size_t)2 * np8 * O * Sp8;
       if (roomFor(lr8Bytes, {"opm.lr8", "opm.lr", "opm.Pt", "opm.Pp", "opm.X"}))
         opm8Fused = true;
@@ -1996,6 +1997,12 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     const float v = s ? (float)atof(s) : 4.f;
     return (v > 0.f && std::isfinite(v)) ? v : 4.f;
   }();
+  static const float opm8Sc3Env = [] {
+    const char* s = getenv("AF3_OPM8_3WG_SC");
+    const float v = s ? (float)atof(s) : 0.f;
+    return (v > 0.f && std::isfinite(v)) ? v : 0.f;
+  }();
+  const float opm8ScUse = (opm8Fused && opm8_3Wg) ? (opm8Sc3Env > 0.f ? opm8Sc3Env : (S > 1024 ? 0.25f : 0.5f)) : opm8Sc;
   T* lr = (opm8 || opm16Fused) ? nullptr : scratch<T>("opm.lr", 2 * rows * O);
   T* L = lr; T* R = lr ? lr + rows * O : nullptr;
   if (opm8Fused) {
@@ -2008,7 +2015,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       opmFused90::tu_runIn8(t.msa, lnGiven,
                             lnGiven ? nullptr : W(pre + ".layerNormInputScale"),
                             lnGiven ? nullptr : W(pre + ".layerNormInputOffset"),
-                            Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, opm8Sc,
+                            Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, opm8ScUse,
                             lnGiven ? nullptr : lnAttOut, (lnAttOut && !lnGiven) ? W(attLnScale) : nullptr,
                             (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr, STREAM, pdlUse(), np8);
       e8Sat("trunk: outer product operands (opm8Sc)", lr8, (size_t)2 * np8 * O * Sp8);
@@ -2125,13 +2132,13 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       const half* weight = Wh(pre + ".outputW");
       const uint8_t* w8Ptr = nullptr; float w8Sc = 1.f;
       if (opmP8Env > 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && getOpmW8(weight, w8Ptr, w8Sc)) {
-        const float downP8 = (std::ldexp(1.f, -shift) * opmP8Sc) / (opm8Sc * opm8Sc);
+        const float downP8 = (std::ldexp(1.f, -shift) * opmP8Sc) / (opm8ScUse * opm8ScUse);
         const float upP8 = std::ldexp(1.f, shift) / (opmP8Sc * w8Sc);
         fl90::PV_HACC_USED = true;
         opmFused90::tu_runFused8P8(Lt8, Rt8, w8Ptr, W(pre + ".outputB"), norm, pairBase(t), n, Sp8,
-                                   downP8, upP8, after, STREAM, pdlUse(), fl90::pvOvfDev());
+                                   downP8, upP8, after, STREAM, pdlUse(), fl90::pvOvfDev(), opm8_3Wg);
       } else {
-        const float down = std::ldexp(1.f, -shift) / (opm8Sc * opm8Sc), up = std::ldexp(1.f, shift);
+        const float down = std::ldexp(1.f, -shift) / (opm8ScUse * opm8ScUse), up = std::ldexp(1.f, shift);
         opmFused90::tu_runFused8(Lt8, Rt8, ptc::kMajor(weight, O * O, C),
                                  W(pre + ".outputB"), norm, pairBase(t), n, Sp8, down, up, after,
                                  STREAM, pdlUse());

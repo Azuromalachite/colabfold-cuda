@@ -2631,8 +2631,8 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                 }
               }
               if constexpr (!A16) {
-                static const bool tokSm = !(getenv("AF3_TOK_SM") && !atoi(getenv("AF3_TOK_SM")));
-                if (tokSm && period > 1024) {
+                static const int tokSmMin = [] { const char* s = getenv("AF3_TOK_SM"); if (!s) return 960; int v = atoi(s); return v <= 0 ? 1000000 : (v == 1 ? 0 : v); }();
+                if (period > tokSmMin) {
                   static const bool carveSm = [] {
                     if (!(getenv("AF3_GAA_CARVE") && !atoi(getenv("AF3_GAA_CARVE"))))
                       cudaFuncSetAttribute((gatedAddAdaLnTokSmK<R, false, false>), cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
