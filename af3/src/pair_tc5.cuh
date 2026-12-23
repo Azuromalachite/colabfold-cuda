@@ -125,7 +125,7 @@ __device__ __forceinline__ void tmaStore3(const CUtensorMap* map, const void* sr
 __device__ __forceinline__ void bulkCommit() { asm volatile("cp.async.bulk.commit_group;" ::: "memory"); }
 template <int N> __device__ __forceinline__ void bulkWaitRead() { asm volatile("cp.async.bulk.wait_group.read %0;" :: "n"(N) : "memory"); }
 template <int N> __device__ __forceinline__ void bulkWait() { asm volatile("cp.async.bulk.wait_group %0;" :: "n"(N) : "memory"); }
-__device__ __forceinline__ void epiSync() { asm volatile("bar.sync 1, 128;" ::: "memory"); }   // (warps 4-7)
+__device__ __forceinline__ void epiSync() { asm volatile("barrier.cta.sync 1, 128;" ::: "memory"); }   // (warps 4-7)
 
 __global__ void __launch_bounds__(320, 1) gridInTc(const __grid_constant__ CUtensorMap mapP, const __grid_constant__ CUtensorMap mapO,
     const __grid_constant__ CUtensorMap mapK, const __grid_constant__ CUtensorMap mapV, const float* __restrict__ lnScale,
@@ -603,7 +603,7 @@ inline const half* w2Chunks(const half* W2) {
   return made[W2] = d;
 }
 }  // namespace trs
-__device__ __forceinline__ void epi8Sync() { asm volatile("bar.sync 2, 256;" ::: "memory"); }   // (warps 4-11)
+__device__ __forceinline__ void epi8Sync() { asm volatile("barrier.cta.sync 2, 256;" ::: "memory"); }   // (warps 4-11)
 __device__ __forceinline__ uint32_t clusterRank() { uint32_t r; asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r)); return r; }
 __device__ __forceinline__ void clusterSync() { asm volatile("barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;" ::: "memory"); }
 // a TMA load multicast to the cluster's CTAs in mask: the data at dst's offset in each, completing on m's offset in each
@@ -1003,7 +1003,7 @@ namespace tout {
 // shared memory: [2 stages] { the product tile, then the normalised A 32 KB; t2 32 KB; the pair tile 32 KB }; Wout 32 KB
 struct Lay { static constexpr uint32_t STG = 98304, A = 0, T2 = 32768, PR = 65536, W = 2 * STG, OB = W + 32768, LN = OB + 512, BAR = LN + 1024, BYTES = BAR + 256; };
 }
-__device__ __forceinline__ void lnSync() { asm volatile("bar.sync 3, 128;" ::: "memory"); }   // (warps 2-5)
+__device__ __forceinline__ void lnSync() { asm volatile("barrier.cta.sync 3, 128;" ::: "memory"); }   // (warps 2-5)
 __global__ void __launch_bounds__(320, 1) triOutTc(const __grid_constant__ CUtensorMap mapProd, const __grid_constant__ CUtensorMap mapT2,
     const __grid_constant__ CUtensorMap mapP, const float* __restrict__ cnScale, const float* __restrict__ cnOffset, const half* __restrict__ WoT,
     const float* __restrict__ ob, int L, int Lp) {
