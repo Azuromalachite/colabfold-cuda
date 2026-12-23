@@ -403,6 +403,10 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             }
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
+              if (p.bfMask == 0xfff8fff8u) {
+                const uint32_t d = (u ^ (u >> 1)) & 0x20002000u;
+                return (u + (d >> 11)) & 0xfff8fff8u;
+              }
               return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
             };
             if (p.pk && (FOLD || !p.bias)) {
@@ -615,6 +619,10 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             const uint32_t gb = SWZ ? __byte_perm(acc[2 * ng + 1], acc[2 * ngb + 1], 0x7610u) : acc[2 * ng + 1];
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
+              if (p.bfMask == 0xfff8fff8u) {
+                const uint32_t d = (u ^ (u >> 1)) & 0x20002000u;
+                return (u + (d >> 11)) & 0xfff8fff8u;
+              }
               return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
             };
             pA[m] = maskBf2(gate2H(pa, ga, hmA));
@@ -808,6 +816,10 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
             };
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
+              if (p.bfMask == 0xfff8fff8u) {
+                const uint32_t d = (u ^ (u >> 1)) & 0x20002000u;
+                return (u + (d >> 11)) & 0xfff8fff8u;
+              }
               return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
             };
 #pragma unroll
@@ -819,6 +831,10 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
           } else {
             auto maskBf2 = [&](uint32_t u) -> uint32_t {
               if (p.bfMask == 0xffffffffu) return u;
+              if (p.bfMask == 0xfff8fff8u) {
+                const uint32_t d = (u ^ (u >> 1)) & 0x20002000u;
+                return (u + (d >> 11)) & 0xfff8fff8u;
+              }
               return (u + 0x00010001u + ((u >> 2) & 0x00010001u)) & p.bfMask;
             };
 #pragma unroll
@@ -1303,8 +1319,8 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
                     { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.gamma = lnScale; p.beta = lnOffset; p.mask = mask; p.bias = bias; p.L = L; p.Lp = Lp; setTilesRow(p, (Lp + 63) / 64); p.tiles = Lp * p.tilesRow; p.T = T;
   p.pk = tinPk;
-  static const int triBfMask = getenv("AF3_TRI_BF_MASK") ? atoi(getenv("AF3_TRI_BF_MASK")) : 1;
-  p.bfMask = (lfmath::allowApprox() && triBfMask > 0) ? 0xfffcfffcu : 0xffffffffu;
+  static const int triBfMask = getenv("AF3_TRI_BF_MASK") ? atoi(getenv("AF3_TRI_BF_MASK")) : 2;
+  p.bfMask = (lfmath::allowApprox() && triBfMask > 0) ? ((triBfMask >= 2 && L >= 700) ? 0xfff8fff8u : 0xfffcfffcu) : 0xffffffffu;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (L < Lp) {                              // (the padding rows are not tiles: zeroed once a buffer, as run's)
     static LF_TLS std::set<std::tuple<const void*, const void*, int, int>> zeroed;
