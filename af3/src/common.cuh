@@ -2065,27 +2065,45 @@ inline void serveJobs(const std::string& dir, const char* name,
     }
     if (id.empty()) { usleep(2000); continue; }
     std::string base = dir + "/" + id;
+    errno = 0;
     std::ifstream job(base + ".job");
+    const int jobErr = job.is_open() ? 0 : errno;
     std::string input, line; std::getline(job, input);
     std::vector<std::string> flags; while (std::getline(job, line)) if (!line.empty()) flags.push_back(line);
-    job.close(); unlink((base + ".job").c_str());
+    job.close();
+    // a job is this server's once its file is removed: one left in place would be folded again and again, ahead of every other. (Gone
+    // already: its client took it back, or another server has it.) A job that cannot be read or removed ends the server, by name
+    const int takeErr = jobErr ? jobErr : unlink((base + ".job").c_str()) != 0 ? errno : 0;
+    if (takeErr == ENOENT) continue;
+    if (takeErr) {
+      fprintf(stderr, "Error: cannot %s %s.job: %s\n", jobErr ? "read" : "remove", base.c_str(), strerror(takeErr));
+      lfdone::path = base + ".done"; lfExit(1);
+    }
     if (input == "quit") { printf("%s: stopped\n", name); return; }
     fflush(stdout); fflush(stderr);
     int code;
+    // (a job whose log cannot be written is not folded: it would report success with nothing said)
+    auto noLog = [&] { fprintf(stderr, "Error: cannot write %s.log: %s\n", base.c_str(), strerror(errno)); return 1; };
     lfdone::path = base + ".done";    // (a fatal error writes it: lfExit)
     SHORT_PAIR_OWN = 0;                // (every port: a job's own room, never its predecessor's - shortPair)
     if (lfio::perThread) {             // (--multi: this thread's lines to its job's log; the others' stay theirs)
-      lfio::log = fopen((base + ".log").c_str(), "w");
-      code = fold(input, flags);
-      fclose(lfio::log); lfio::log = nullptr;
+      if (FILE* log = fopen((base + ".log").c_str(), "w")) {
+        lfio::log = log;
+        code = fold(input, flags);
+        fclose(log); lfio::log = nullptr;
+      } else code = noLog();
       CK(cudaStreamSynchronize(STREAM));    // (its own stream: a device-wide sync would wait on the other threads' folds)
     } else {
-      int saved = dup(1), savedErr = dup(2), log = open((base + ".log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-      dup2(log, 1); dup2(log, 2); close(log);
-      lfdone::log = base + ".log"; lfdone::console = savedErr;
-      code = fold(input, flags);
-      lfdone::console = -1;
-      fflush(stdout); fflush(stderr); dup2(saved, 1); dup2(savedErr, 2); close(saved); close(savedErr);
+      const int log = open((base + ".log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (log < 0) code = noLog();
+      else {
+        int saved = dup(1), savedErr = dup(2);
+        dup2(log, 1); dup2(log, 2); close(log);
+        lfdone::log = base + ".log"; lfdone::console = savedErr;
+        code = fold(input, flags);
+        lfdone::console = -1;
+        fflush(stdout); fflush(stderr); dup2(saved, 1); dup2(savedErr, 2); close(saved); close(savedErr);
+      }
       CK(lfDeviceSynchronize());
     }
     lfdone::path.clear();
