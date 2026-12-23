@@ -3299,7 +3299,7 @@ UPSW_IMPL void runCtF16(const half* x, const half* w, half* out, int T, int K, i
     static const int upPreW = getenv("AF3_UP_PREW") ? atoi(getenv("AF3_UP_PREW")) : 1;
     p.out = out; p.T = T; p.Hd = Hd; p.K = K; p.mTiles = (T + 191) / 192; p.scIn = 1.f; p.scOut = 1.f;
     const int tiles = p.mTiles * (Hd / 96);
-    static const int upRot7Env = getenv("AF3_UP_ROT7") ? atoi(getenv("AF3_UP_ROT7")) : 1;
+    static const int upRot7Env = getenv("AF3_UP_ROT7") ? atoi(getenv("AF3_UP_ROT7")) : 2;
     const int tail112 = (p.mTiles % 7) ? (p.mTiles % 7) * 16 : 112;
     const int tailSms = (tiles % sms) ? (tiles % sms) : sms;
     const bool useRot7 = persOn && tiles > sms && (upRot7Env > 0) && (Hd / 96 == 16) && sms >= 112

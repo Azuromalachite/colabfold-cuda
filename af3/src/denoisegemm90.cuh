@@ -3493,6 +3493,22 @@ f16ZeroY192PersistK(const __grid_constant__ F16Zy192P p) {
   const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
   const int g = lane >> 2, tig = lane & 3, nch = KFIX > 0 ? (KFIX >> 6) : (p.K >> 6);
   const int mTiles = p.mTiles, nTiles = p.N / BN, count = mTiles * nTiles;
+  const int bid = (int)blockIdx.x;
+  const int rot7 = (nTiles == 16) ? (p.preW & 3) : 0;
+  const int rBase7 = bid % 7, cBase7 = bid / 7;
+  const int nMyTiles = rot7
+      ? ((rBase7 < mTiles) ? ((mTiles - 1 - rBase7) / 7 + 1) : 0)
+      : ((bid < count) ? ((count - 1 - bid) / (int)gridDim.x + 1) : 0);
+  auto decodeTile = [&](int it, int& m0, int& n0) __attribute__((always_inline)) {
+    if (rot7) {
+      m0 = BM * (7 * it + rBase7);
+      n0 = BN * ((rot7 >= 2) ? ((cBase7 + (it << 2)) & 15) : cBase7);
+    } else {
+      const int tile = bid + it * (int)gridDim.x;
+      m0 = BM * (tile / nTiles);
+      n0 = BN * (tile % nTiles);
+    }
+  };
   if (tid == 0) {
     asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmX), "l"(&p.tmW));
 #pragma unroll
@@ -3504,22 +3520,23 @@ f16ZeroY192PersistK(const __grid_constant__ F16Zy192P p) {
   if (wg == 3) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     if (tid != 384) return;
-    const int tile0 = (int)blockIdx.x;
-    if (tile0 < count) {
-      const int n0 = BN * (tile0 % nTiles);
+    if (nMyTiles > 0) {
+      int m0_0, n0_0;
+      decodeTile(0, m0_0, n0_0);
 #pragma unroll
       for (int s = 0; s < ST; ++s) {
         if (s < nch) {
           mbar_expect(full + s, SB);
-          tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, n0);
+          tma_load_2d(sB + s * BB, &p.tmW, full + s, s * BK, n0_0);
         }
       }
     }
     PDL_WAIT(); PDL_TRIGGER();
     uint32_t u = 0;
-    for (int tile = tile0; tile < count; tile += (int)gridDim.x) {
-      const int m0 = BM * (tile / nTiles), n0 = BN * (tile % nTiles);
-      if (tile == tile0) {
+    for (int it = 0; it < nMyTiles; ++it) {
+      int m0, n0;
+      decodeTile(it, m0, n0);
+      if (it == 0) {
 #pragma unroll
         for (int s = 0; s < ST; ++s) {
           if (s < nch) { tma_load_2d(sA + s * AB, &p.tmX, full + s, s * BK, m0); ++u; }
@@ -3549,14 +3566,15 @@ f16ZeroY192PersistK(const __grid_constant__ F16Zy192P p) {
   const uint32_t sB_u = smem_u32(sB);
   uint32_t u = 0;
   if constexpr (PP && KFIX == 768) {
-    if ((int)blockIdx.x >= count) return;
+    if (nMyTiles <= 0) return;
     auto ppBarSync = [](int id) { __syncwarp(); asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(id) : "memory"); };
     auto ppBarArr  = [](int id) { __syncwarp(); asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(id) : "memory"); };
     const int myBar = 1 + wg, nxtBar = 1 + (wg == 2 ? 0 : wg + 1);
     if (wg != 0) ppBarSync(myBar);
-    for (int tile = (int)blockIdx.x; tile < count; tile += (int)gridDim.x) {
-      const bool hasNext = (tile + (int)gridDim.x) < count;
-      const int m0 = BM * (tile / nTiles), n0 = BN * (tile % nTiles);
+    for (int it = 0; it < nMyTiles; ++it) {
+      const bool hasNext = (it + 1) < nMyTiles;
+      int m0, n0;
+      decodeTile(it, m0, n0);
       const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
       if constexpr (HACC) {
         uint32_t acc[48];
@@ -3641,8 +3659,9 @@ f16ZeroY192PersistK(const __grid_constant__ F16Zy192P p) {
     return;
   }
   const __half2 al2 = __float2half2_rn(p.alpha);
-  for (int tile = (int)blockIdx.x; tile < count; tile += (int)gridDim.x) {
-    const int m0 = BM * (tile / nTiles), n0 = BN * (tile % nTiles);
+  for (int it = 0; it < nMyTiles; ++it) {
+    int m0, n0;
+    decodeTile(it, m0, n0);
     const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
     if constexpr (HACC) {
       uint32_t acc[48];
@@ -3756,25 +3775,34 @@ f16ZeroY192PersistK(const __grid_constant__ F16Zy192P p) {
 }
 
 template <bool HACC>
-inline void launchF16ZeroY192Impl(const F16Zy192P& p, int N, int K, int sms, bool persOn) {
+inline void launchF16ZeroY192Impl(F16Zy192P p, int N, int K, int sms, bool persOn) {
   constexpr int smem = 4 * (192 + 192) * 64 * 2 + 256;
-  const int tiles = p.mTiles * (N / 192);
+  const int nTiles = N / 192;
+  const int tiles = p.mTiles * nTiles;
   if (persOn && tiles > sms) {
+    static const int rotEnv = getenv("AF3_F16ZY_ROT") ? atoi(getenv("AF3_F16ZY_ROT")) : 2;
+    const int tail112 = (p.mTiles % 7) ? (p.mTiles % 7) * 16 : 112;
+    const int tailSms = (tiles % sms) ? (tiles % sms) : sms;
+    const bool useRot7 = (rotEnv > 0) && (nTiles == 16) && sms >= 112 &&
+                         (((p.mTiles + 6) / 7) <= (tiles + sms - 1) / sms) &&
+                         ((p.mTiles % 7) == 0 || tail112 <= tailSms + 6);
+    p.preW = useRot7 ? (rotEnv & 3) : 0;
+    const unsigned pGrid = (unsigned)(useRot7 ? 112 : sms);
     if (K == 768) {
       static const bool f16Pp = !(getenv("AF3_F16_PP") && !atoi(getenv("AF3_F16_PP")));
       if (f16Pp) {
         static LF_TLS bool a = false;
         if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<768, true, true, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-        pdlLaunch(f16ZeroY192PersistK<768, true, true, false, HACC>, dim3((unsigned)sms), dim3(512), smem, p);
+        pdlLaunch(f16ZeroY192PersistK<768, true, true, false, HACC>, dim3(pGrid), dim3(512), smem, p);
       } else {
         static LF_TLS bool a = false;
         if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<768, false, true, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-        pdlLaunch(f16ZeroY192PersistK<768, false, true, false, HACC>, dim3((unsigned)sms), dim3(512), smem, p);
+        pdlLaunch(f16ZeroY192PersistK<768, false, true, false, HACC>, dim3(pGrid), dim3(512), smem, p);
       }
     } else {
       static LF_TLS bool a = false;
       if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<0, false, true, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-      pdlLaunch(f16ZeroY192PersistK<0, false, true, false, HACC>, dim3((unsigned)sms), dim3(512), smem, p);
+      pdlLaunch(f16ZeroY192PersistK<0, false, true, false, HACC>, dim3(pGrid), dim3(512), smem, p);
     }
     return;
   }
@@ -5457,7 +5485,7 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   static const int preW = getenv("AF3_PREW_N") ? atoi(getenv("AF3_PREW_N")) : 1;
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + 191) / 192; p.alpha = alpha;
-  p.preW = (p.mTiles * (N / 192) <= sms) ? preW : 4;
+  p.preW = (p.mTiles * (N / 192) <= sms) ? preW : 0;
   if (hacc) launchF16ZeroY192OutImpl<true>(p, N, K, alpha, sms);
   else      launchF16ZeroY192OutImpl<false>(p, N, K, alpha, sms);
 }
