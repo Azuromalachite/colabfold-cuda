@@ -1284,8 +1284,10 @@ static int foldMain(int argc, char** argv) {
     }
     }
     for (auto& name : pending) {
-      if (bestSeed == seedGroups[gi][0]) rename((name + ".part").c_str(), name.c_str());
-      else unlink((name + ".part").c_str());
+      if (bestSeed != seedGroups[gi][0]) unlink((name + ".part").c_str());
+      else if (rename((name + ".part").c_str(), name.c_str()) != 0) {       // (else one seed's structure beside another's embeddings)
+        fprintf(stderr, "Error: cannot write %s: %s\n", name.c_str(), strerror(errno)); lfExit(1);
+      }
     }
     trunkMs += ms(f0, f1);
     if (lastGroup && !framesDir.empty()) {

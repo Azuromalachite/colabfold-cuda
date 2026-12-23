@@ -768,14 +768,14 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
         out += line;
       }
       out += "END\n";
-      writeWhole(base + "pae-" + id + ".u8", host + at[3], pairs);
-      if (at.size() > 4) writeWhole(base + "contacts-" + id + ".u8", host + at[4], pairs);
+      bool whole = writeWhole(base + "pae-" + id + ".u8", host + at[3], pairs);
+      if (at.size() > 4) whole = writeWhole(base + "contacts-" + id + ".u8", host + at[4], pairs) && whole;
       std::string js = "{\"meanPlddt\": " + std::to_string(mean) + ", \"ptm\": " + std::to_string(ptm)
                        + (iptm >= 0 ? ", \"iptm\": " + std::to_string(iptm) : std::string()) + ", \"plddt\": [";
       for (int i = 0; i < L; ++i) { char v[16]; snprintf(v, sizeof v, "%s%.2f", i ? ", " : "", plddt[i]); js += v; }
       js += "]}\n";
-      writeWhole(base + "pass-" + id + ".json", js.data(), js.size());
-      writeWhole(base + "pass-" + id + ".pdb", out.data(), out.size());     // (last: the worker keys on it)
+      whole = writeWhole(base + "pass-" + id + ".json", js.data(), js.size()) && whole;
+      if (whole) writeWhole(base + "pass-" + id + ".pdb", out.data(), out.size());     // (last: the worker keys on it)
     });
   };
   auto settled = [&](int pass) {           // the early stop, after a pass has run

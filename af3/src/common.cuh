@@ -2891,9 +2891,16 @@ inline bool framesDirReady(const std::string& dir) {
   }
   return true;
 }
-inline void writeWhole(const std::string& path, const void* data, size_t bytes) {
-  FILE* f = fopen((path + ".tmp").c_str(), "wb"); fwrite(data, 1, bytes, f); fclose(f);
-  rename((path + ".tmp").c_str(), path.c_str());
+// a frame a page watches for, whole or not there at all: one that cannot be written is said and left out, and the fold goes on
+inline bool writeWhole(const std::string& path, const void* data, size_t bytes) {
+  const std::string tmp = path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  bool ok = f && fwrite(data, 1, bytes, f) == bytes;
+  int why = errno;
+  if (f && fclose(f) != 0) { if (ok) why = errno; ok = false; }
+  if (ok && rename(tmp.c_str(), path.c_str()) != 0) { why = errno; ok = false; }
+  if (!ok) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(why)); if (f) unlink(tmp.c_str()); }
+  return ok;
 }
 // a square matrix as the confidence files write it - rows "[a, b, ...]" joined by ",\n  ", two decimals - into j
 // (std::to_chars's fixed precision rounds as "%.2f" does; a fprintf a number was 27 ms of a 261 x 261 matrix)
