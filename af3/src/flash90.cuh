@@ -165,6 +165,7 @@ inline LF_TLS bool V8T_PACK = false;
 inline LF_TLS const uint8_t* KV16_BUF = nullptr;
 inline LF_TLS int KV16_L = 0, KV16_T = 0;
 inline LF_TLS bool BIAS_T = false;
+inline LF_TLS bool BIAS8 = false;
 inline LF_TLS float V_SHIFT = 0.f;
 inline LF_TLS bool Q_PACKED = false;
 inline bool qPackedOn(int n) {
@@ -203,6 +204,39 @@ inline bool kv816PackWillConsume(int n, int heads, int D) {
   if (pv8tWillConsume(n, heads, D)) return false;
   const PvHaccPlan pl = pvHaccPlan(n, heads, D, true, true);
   return pl.use4x3 && pl.use4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
+}
+// --approx asymmetric Q4.3 UINT8 pair attention bias (TRUNK_BIAS8, [-10.0, +21.875], step 0.125, AF3_TRUNK_BIAS8=0 opt-out):
+// emitted directly by toutGin90K (non-transposed 16B-interleaved) and goutgGin90K (transposed 2B-paired),
+// consumed by dedicated Hopper 4x4 B8 kernels (flash90_4x4_b8_tu.cu) via 1-cycle prmt.b32 (0x58585858 -> 128 + u/8).
+inline bool trunkBias8WillConsume(int n, int heads, int D, bool k8, int stride) {
+  static const int env = getenv("AF3_TRUNK_BIAS8") ? atoi(getenv("AF3_TRUNK_BIAS8")) : 1;
+  if (env <= 0 || !approxExpAllowed() || PV_HACC_OFF || PV_HACC_HOLD) return false;
+  if (D != 32 || heads != 4 || (stride & 15) != 0 || !hopperKernels()) return false;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (sms < 114 || n < 577 || n > 2048) return false;
+  static const bool fl192s = !(getenv("AF3_FL_192S") && !atoi(getenv("AF3_FL_192S")));
+  if (!fl192s) return false;
+  const int qt1 = (n + BQ - 1) / BQ;
+  const int last = (n - 1) % BK + 1;
+  if (!k8) {
+    static const int fl16Qwg = getenv("AF3_FL16_QWG") ? atoi(getenv("AF3_FL16_QWG")) : -1;
+    static const int fl16QwgMinN = getenv("AF3_FL16_QWG_MIN_N") ? atoi(getenv("AF3_FL16_QWG_MIN_N")) : 577;
+    static const int fl16Bs3 = getenv("AF3_FL16_BS3") ? atoi(getenv("AF3_FL16_BS3")) : 1;
+    static const int flSplit16Env = getenv("AF3_FL_SPLIT16") ? atoi(getenv("AF3_FL_SPLIT16")) : -1;
+    const bool flSplit16 = (flSplit16Env >= 0) ? (flSplit16Env != 0) : (sms >= 132);
+    if (flSplit16 || fl16Bs3 == 0 || (fl16Qwg == 0) || n < fl16QwgMinN) return false;
+    return kv16PackWillConsume(n, heads, D);
+  } else {
+    static const int fl8Qwg = getenv("AF3_FL8_QWG") ? atoi(getenv("AF3_FL8_QWG")) : -1;
+    static const int fl8QwgMinN = getenv("AF3_FL8_QWG_MIN_N") ? atoi(getenv("AF3_FL8_QWG_MIN_N")) : 700;
+    static const int fl8_1f = getenv("AF3_FL8_1F") ? atoi(getenv("AF3_FL8_1F")) : 1;
+    if (!fl8_1f || pv8Level() < 6 || !pv8tWillConsume(n, heads, D)) return false;
+    if ((qt1 & 3) == 3 && last > 32 && last <= 48) return false; // 8b row-per-WG ONE_FENCE triplet path stays in streamRows8_4x4K
+    if (fl8Qwg == 0 && qt1 != 10) return false;
+    const bool useQwg8 = (fl8Qwg >= 0) ? (fl8Qwg != 0) : (n >= fl8QwgMinN || (n >= 385 && n <= 448));
+    if (!useQwg8 && qt1 != 10) return false;
+    return true;
+  }
 }
 inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
   return pvHaccPlan(n, heads, D, k8, q8).vScale();
@@ -1317,9 +1351,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const uint8_t* v8tBuf = V8T_BUF; const int v8tL = V8T_L, v8tT = V8T_T; const bool v8tPack = V8T_PACK;
   const uint8_t* kv16Buf = KV16_BUF; const int kv16L = KV16_L, kv16T = KV16_T;
   const bool biasT = BIAS_T;
+  const bool bias8 = BIAS8;
   const float vShift = V_SHIFT;
   const bool qPacked = Q_PACKED;
-  V8T_BUF = nullptr; V8T_PACK = false; KV16_BUF = nullptr; BIAS_T = false; V_SHIFT = 0.f; Q_PACKED = false;
+  V8T_BUF = nullptr; V8T_PACK = false; KV16_BUF = nullptr; BIAS_T = false; BIAS8 = false; V_SHIFT = 0.f; Q_PACKED = false;
+  struct Bias8Guard {
+    bool on; bool ok = false; int n;
+    ~Bias8Guard() { if (on && !ok) { fprintf(stderr, "flash90: BIAS8 armed by producer but not consumed (n=%d)\n", n); lfExit(1); } }
+  } b8g{bias8, false, n};
   using L = RBLay<R, NST, D, false, false, false, false>;
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "flash90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
@@ -1588,7 +1627,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 p.items = qtp4 * rg4 * heads;
                 const int bh = bHintMode();
                 p.bHint = (uint8_t)((bh >= 2 || (bh == 1 && p.approx && n >= 768)) ? 1 : 0);
-                launchStreamRows16_4x4TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3);
+                if (bias8 && p.pv8tPack && p.approx && p.outSc >= 16.f) {
+                  const auto bL2_16 = l2pEnum(flBL2pEnv >= 0 ? flBL2pEnv : (n > 1024 ? 0 : 3));
+                  p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                                 { (uint64_t)stride, (uint64_t)n * stride }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, bL2_16);
+                  b8g.ok = true;
+                  launchStreamRows16_4x4B8TU(p, sms, last, rowHeads, STREAM, usePdl3);
+                } else {
+                  launchStreamRows16_4x4TU(p, sms, last, rowHeads, pl16.mode, pShift, STREAM, usePdl3);
+                }
               } else {
                 const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
                 const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
@@ -1806,7 +1853,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     GATE_OUT.gatherE8 = true;
                   }
                   const bool useRh8Run = (p.qHp > 0 && qOrderMode() != 0 && s8RhEnv < 0) ? false : useRh8;
-                  launchStreamRows8_4x4TU(p, sms, last, useRh8Run, doGatherE8 ? 10 : pl8.mode, pShift, STREAM, usePdl3);
+                  if (bias8 && p.pv8t && p.pv8tPack && p.approx && p.outSc >= 16.f) {
+                    p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                                   { (uint64_t)stride, (uint64_t)n * stride }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, bL2);
+                    b8g.ok = true;
+                    launchStreamRows8_4x4B8TU(p, sms, last, useRh8Run, doGatherE8, STREAM, usePdl3);
+                  } else {
+                    launchStreamRows8_4x4TU(p, sms, last, useRh8Run, doGatherE8 ? 10 : pl8.mode, pShift, STREAM, usePdl3);
+                  }
                 } else {
                   const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
                   const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;

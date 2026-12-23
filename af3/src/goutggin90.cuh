@@ -91,6 +91,7 @@ struct ParamsGG {
   float e8hg = 0.f, e8io = 0.f;
   const uint8_t* wb8Km = nullptr;
   const float *e8Sc = nullptr, *e8Bi = nullptr, *wb8Sc = nullptr, *wb8Bi = nullptr;
+  bool bias8 = false;
 };
 
 struct ParamsGGE : ParamsGG {
@@ -914,7 +915,20 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         }
       }
       const int bbB = bbA + 8;
-      if (rowA < p.n) {
+      if (p.bias8) {
+        if (rowA < p.n) {
+          const int bChunk = bbA & ~15;
+          if (bChunk < p.stride) {
+            const float vA = (bbA < p.n) ? (LOG2E * myA) : 0.f;
+            const float vB = (bbB < p.n) ? (LOG2E * myB) : 0.f;
+            float sA, sB;
+            asm("fma.rn.sat.f32 %0, %1, %2, %3;\n" : "=f"(sA) : "f"(vA), "f"(8.f / 255.f), "f"(80.f / 255.f));
+            asm("fma.rn.sat.f32 %0, %1, %2, %3;\n" : "=f"(sB) : "f"(vB), "f"(8.f / 255.f), "f"(80.f / 255.f));
+            const uint16_t e2 = (uint16_t)(__float2uint_rn(sA * 255.f) | (__float2uint_rn(sB * 255.f) << 8));
+            *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(p.bias) + ((size_t)q * p.n + rowA) * p.stride + bChunk + 2 * g) = e2;
+          }
+        }
+      } else if (rowA < p.n) {
         if (bbA < p.n) {
           const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
           p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * myA);
@@ -1005,7 +1019,20 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         }
       }
       const int bbB = bbA + 8;
-      if (rowA < p.n) {
+      if (p.bias8) {
+        if (rowA < p.n) {
+          const int bChunk = bbA & ~15;
+          if (bChunk < p.stride) {
+            const float vA = (bbA < p.n) ? (LOG2E * myA) : 0.f;
+            const float vB = (bbB < p.n) ? (LOG2E * myB) : 0.f;
+            float sA, sB;
+            asm("fma.rn.sat.f32 %0, %1, %2, %3;\n" : "=f"(sA) : "f"(vA), "f"(8.f / 255.f), "f"(80.f / 255.f));
+            asm("fma.rn.sat.f32 %0, %1, %2, %3;\n" : "=f"(sB) : "f"(vB), "f"(8.f / 255.f), "f"(80.f / 255.f));
+            const uint16_t e2 = (uint16_t)(__float2uint_rn(sA * 255.f) | (__float2uint_rn(sB * 255.f) << 8));
+            *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(p.bias) + ((size_t)q * p.n + rowA) * p.stride + bChunk + 2 * g) = e2;
+          }
+        }
+      } else if (rowA < p.n) {
         if (bbA < p.n) {
           const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
           p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * myA);
@@ -1447,7 +1474,20 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         }
       }
       const int bbB = bbA + 8;
-      if (rowA < p.n) {
+      if (p.bias8) {
+        if (rowA < p.n) {
+          const int bChunk = bbA & ~15;
+          if (bChunk < p.stride) {
+            const float vA = (bbA < p.n) ? (QKV_E8 ? fmaf(myA, wbSc, wbBi) : (LOG2E * myA)) : 0.f;
+            const float vB = (bbB < p.n) ? (QKV_E8 ? fmaf(myB, wbSc, wbBi) : (LOG2E * myB)) : 0.f;
+            float sA, sB;
+            asm("fma.rn.sat.f32 %0, %1, %2, %3;\n" : "=f"(sA) : "f"(vA), "f"(8.f / 255.f), "f"(80.f / 255.f));
+            asm("fma.rn.sat.f32 %0, %1, %2, %3;\n" : "=f"(sB) : "f"(vB), "f"(8.f / 255.f), "f"(80.f / 255.f));
+            const uint16_t e2 = (uint16_t)(__float2uint_rn(sA * 255.f) | (__float2uint_rn(sB * 255.f) << 8));
+            *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(p.bias) + ((size_t)q * p.n + rowA) * p.stride + bChunk + 2 * g) = e2;
+          }
+        }
+      } else if (rowA < p.n) {
         if (bbA < p.n) {
           const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
           p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(QKV_E8 ? fmaf(myA, wbSc, wbBi) : (LOG2E * myA));
@@ -1479,7 +1519,20 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       const float myA = __low2float(*reinterpret_cast<const __half2*>(&accKH[32]));
       const float myB = __low2float(*reinterpret_cast<const __half2*>(&accKH[33]));
       const int rowA = ar, bbA = b0 + (int)rl, bbB = bbA + 8;
-      if (rowA < p.n) {
+      if (p.bias8) {
+        if (rowA < p.n) {
+          const int bChunk = bbA & ~15;
+          if (bChunk < p.stride) {
+            const float vA = (bbA < p.n) ? (LOG2E * myA) : 0.f;
+            const float vB = (bbB < p.n) ? (LOG2E * myB) : 0.f;
+            float sA, sB;
+            asm("fma.rn.sat.f32 %0, %1, %2, %3;\n" : "=f"(sA) : "f"(vA), "f"(8.f / 255.f), "f"(80.f / 255.f));
+            asm("fma.rn.sat.f32 %0, %1, %2, %3;\n" : "=f"(sB) : "f"(vB), "f"(8.f / 255.f), "f"(80.f / 255.f));
+            const uint16_t e2 = (uint16_t)(__float2uint_rn(sA * 255.f) | (__float2uint_rn(sB * 255.f) << 8));
+            *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(p.bias) + ((size_t)q * p.n + rowA) * p.stride + bChunk + 2 * g) = e2;
+          }
+        }
+      } else if (rowA < p.n) {
         if (bbA < p.n) {
           const size_t ii = p.swap ? (size_t)bbA : (size_t)rowA, jj = p.swap ? (size_t)rowA : (size_t)bbA;
           p.bias[((size_t)q * p.n + ii) * p.stride + jj] = __float2half(LOG2E * myA);
@@ -1531,7 +1584,7 @@ void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bo
 inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const bool on = !(getenv("AF3_FUSE_GOUTG_GIN") && !atoi(getenv("AF3_FUSE_GOUTG_GIN")));
   const fl90::GateOut& go = fl90::GATE_OUT;
-  fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::Q_PACKED = false;
+  fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::BIAS8 = false; fl90::V_SHIFT = 0.f; fl90::Q_PACKED = false;
   if (!on || tr || ob || go.qb || q0 != 0 || rows != (size_t)n * n || !FUSE_GIN.out || !FUSE_GIN.bias) return false;
   static const bool k8on = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
   static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
@@ -1855,6 +1908,10 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
 #if defined(LF_AF3_MAIN_TU)
   static const int ggK136Env2 = getenv("AF3_GG_K136") ? atoi(getenv("AF3_GG_K136")) : -1;
   const bool ggK136_2 = lfmath::allowApprox() && ggFold && (ggK136Env2 >= 0 ? (ggK136Env2 != 0) : true);
+  if (ggK136_2 && fl90::BIAS_T && !p.swap && p.kvPack != nullptr &&
+      fl90::trunkBias8WillConsume(n, 4, 32, k8 && q8, p.stride)) {
+    p.bias8 = true; fl90::BIAS8 = true;
+  }
   static const int gg3wgEnv = getenv("AF3_GG_3WG") ? atoi(getenv("AF3_GG_3WG")) : 0;
   const bool gg3wg = goE8 && !qkvE8 && ggHacc && (gg3wgEnv > 0);
   const unsigned grid = (unsigned)std::min((p.tiles + (gg3wg ? 3 : LayGG::RW) - 1) / (gg3wg ? 3 : LayGG::RW), sms);

@@ -751,6 +751,7 @@ struct ParamsTG {
   const uint8_t* wb8Km = nullptr;
   const float *e8Sc = nullptr, *e8Bi = nullptr, *wb8Sc = nullptr, *wb8Bi = nullptr;
   float* scalePtr = nullptr;
+  bool bias8 = false;
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -2042,16 +2043,32 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
           chainRS136e8_tt(accB, go8, wklo, wkhi); wgCommit();
           wgWait0();
           fenceF(accB);
+          const float myA = accB[64], myB = accB[66];
+          epi(1, accB, false);
           {
-            const float myA = accB[64], myB = accB[66];
             const int row_i = isEdge ? (i + wiw) : i;
             const int jA = j0 + (isEdge ? g : (16 * wiw + g)), jB = jA + 8;
-            if (row_i < p.L) {
+            if (p.bias8) {
+              const float vA = (row_i < p.L && jA < p.L) ? fmaf(myA, wbSc, wbBi) : 0.f;
+              const float vB = (row_i < p.L && jB < p.L) ? fmaf(myB, wbSc, wbBi) : 0.f;
+              float sA, sB;
+              asm("fma.rn.sat.f32 %0, %1, %2, %3;\n" : "=f"(sA) : "f"(vA), "f"(8.f / 255.f), "f"(80.f / 255.f));
+              asm("fma.rn.sat.f32 %0, %1, %2, %3;\n" : "=f"(sB) : "f"(vB), "f"(8.f / 255.f), "f"(80.f / 255.f));
+              const uint32_t eAB = __float2uint_rn(sA * 255.f) | (__float2uint_rn(sB * 255.f) << 8);
+              const uint32_t peer = __shfl_xor_sync(~0u, eAB, 4);
+              if (row_i < p.L && (g & 1) == 0) {
+                const int bChunk = jA & ~15;
+                if (bChunk < p.stride) {
+                  uint32_t pk;
+                  asm("prmt.b32 %0, %1, %2, 0x5140;\n" : "=r"(pk) : "r"(eAB), "r"(peer));
+                  *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(p.bias) + ((size_t)q * p.L + row_i) * p.stride + bChunk + 2 * g) = pk;
+                }
+              }
+            } else if (row_i < p.L) {
               if (jA < p.stride) p.bias[((size_t)q * p.L + row_i) * p.stride + jA] = __float2half((jA < p.L) ? fmaf(myA, wbSc, wbBi) : 0.f);
               if (jB < p.stride) p.bias[((size_t)q * p.L + row_i) * p.stride + jB] = __float2half((jB < p.L) ? fmaf(myB, wbSc, wbBi) : 0.f);
             }
           }
-          epi(1, accB, false);
         }
         wgFence();
         chainRS128e8_tt(accA, go8, wvlo, wvhi); wgCommit();
@@ -2074,16 +2091,32 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         chainRS128e8_tt(accA, go8, wvlo, wvhi); wgCommit();
         wgWait1();
         fenceF(accB);
+        const float myA = accB[64], myB = accB[66];
+        epi(1, accB, false);
         {
-          const float myA = accB[64], myB = accB[66];
           const int row_i = isEdge ? (i + wiw) : i;
           const int jA = j0 + (isEdge ? g : (16 * wiw + g)), jB = jA + 8;
-          if (row_i < p.L) {
+          if (p.bias8) {
+            const float vA = (row_i < p.L && jA < p.L) ? fmaf(myA, wbSc, wbBi) : 0.f;
+            const float vB = (row_i < p.L && jB < p.L) ? fmaf(myB, wbSc, wbBi) : 0.f;
+            float sA, sB;
+            asm("fma.rn.sat.f32 %0, %1, %2, %3;\n" : "=f"(sA) : "f"(vA), "f"(8.f / 255.f), "f"(80.f / 255.f));
+            asm("fma.rn.sat.f32 %0, %1, %2, %3;\n" : "=f"(sB) : "f"(vB), "f"(8.f / 255.f), "f"(80.f / 255.f));
+            const uint32_t eAB = __float2uint_rn(sA * 255.f) | (__float2uint_rn(sB * 255.f) << 8);
+            const uint32_t peer = __shfl_xor_sync(~0u, eAB, 4);
+            if (row_i < p.L && (g & 1) == 0) {
+              const int bChunk = jA & ~15;
+              if (bChunk < p.stride) {
+                uint32_t pk;
+                asm("prmt.b32 %0, %1, %2, 0x5140;\n" : "=r"(pk) : "r"(eAB), "r"(peer));
+                *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(p.bias) + ((size_t)q * p.L + row_i) * p.stride + bChunk + 2 * g) = pk;
+              }
+            }
+          } else if (row_i < p.L) {
             if (jA < p.stride) p.bias[((size_t)q * p.L + row_i) * p.stride + jA] = __float2half((jA < p.L) ? fmaf(myA, wbSc, wbBi) : 0.f);
             if (jB < p.stride) p.bias[((size_t)q * p.L + row_i) * p.stride + jB] = __float2half((jB < p.L) ? fmaf(myB, wbSc, wbBi) : 0.f);
           }
         }
-        epi(1, accB, false);
         wgWait0();
 #pragma unroll
         for (int s = 0; s < 4; ++s) fenceR4(go8[s]);
@@ -2116,7 +2149,23 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         const float myB = __low2float(*reinterpret_cast<const __half2*>(&accBH[33]));
         const int row_i = isEdge ? (i + wiw) : i;
         const int jA = j0 + (isEdge ? g : (16 * wiw + g)), jB = jA + 8;
-        if (row_i < p.L) {
+        if (p.bias8) {
+          const float vA = (row_i < p.L && jA < p.L) ? (LOG2E * myA) : 0.f;
+          const float vB = (row_i < p.L && jB < p.L) ? (LOG2E * myB) : 0.f;
+          float sA, sB;
+          asm("fma.rn.sat.f32 %0, %1, %2, %3;\n" : "=f"(sA) : "f"(vA), "f"(8.f / 255.f), "f"(80.f / 255.f));
+          asm("fma.rn.sat.f32 %0, %1, %2, %3;\n" : "=f"(sB) : "f"(vB), "f"(8.f / 255.f), "f"(80.f / 255.f));
+          const uint32_t eAB = __float2uint_rn(sA * 255.f) | (__float2uint_rn(sB * 255.f) << 8);
+          const uint32_t peer = __shfl_xor_sync(~0u, eAB, 4);
+          if (row_i < p.L && (g & 1) == 0) {
+            const int bChunk = jA & ~15;
+            if (bChunk < p.stride) {
+              uint32_t pk;
+              asm("prmt.b32 %0, %1, %2, 0x5140;\n" : "=r"(pk) : "r"(eAB), "r"(peer));
+              *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(p.bias) + ((size_t)q * p.L + row_i) * p.stride + bChunk + 2 * g) = pk;
+            }
+          }
+        } else if (row_i < p.L) {
           if (jA < p.stride) p.bias[((size_t)q * p.L + row_i) * p.stride + jA] = __float2half((jA < p.L) ? (LOG2E * myA) : 0.f);
           if (jB < p.stride) p.bias[((size_t)q * p.L + row_i) * p.stride + jB] = __float2half((jB < p.L) ? (LOG2E * myB) : 0.f);
         }
@@ -2353,7 +2402,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   FUSE_GIN.vScale = fl90::pvHaccVScale(L, FUSE_GIN.heads, 32, FUSE_GIN.k8, FUSE_GIN.q8);
   p.vs = FUSE_GIN.vScale;
   {
-    fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::Q_PACKED = false;
+    fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::BIAS8 = false; fl90::V_SHIFT = 0.f; fl90::Q_PACKED = false;
     const int pv8 = fl90::pv8Level();
     if (pv8 >= 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32)) {
       const int T = (L + 63) / 64;
@@ -2422,6 +2471,10 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   const unsigned grid = (unsigned)std::min((p.tiles + LayTG::R - 1) / LayTG::R, sms);
   static const int tgK136Env = getenv("AF3_TG_K136") ? atoi(getenv("AF3_TG_K136")) : -1;
   const bool tgK136 = lfmath::allowApprox() && lm == 3 && (tgK136Env != 0);
+  if (tgK136 && !useEdge && p.kvPack != nullptr &&
+      fl90::trunkBias8WillConsume(L, FUSE_GIN.heads, 32, FUSE_GIN.k8 && FUSE_GIN.q8, FUSE_GIN.stride)) {
+    p.bias8 = true; fl90::BIAS8 = true;
+  }
 #if defined(LF_AF3_MAIN_TU)
   if (prodE8 && !(FUSE_GIN.k8 && FUSE_GIN.q8 && lm == 3 && goE8 && qkvE8 && !useEdge)) {
     fprintf(stderr, "tout90::runGatedGin: prodE8 armed without QKV_E8/no-edge path\n"); lfExit(1);
