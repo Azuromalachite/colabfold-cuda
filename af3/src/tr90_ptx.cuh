@@ -159,6 +159,14 @@ TR90_DEVI float bflo(uint32_t v) { return __uint_as_float(v << 16); }
 TR90_DEVI float bfhi(uint32_t v) { return __uint_as_float(v & 0xffff0000u); }
 TR90_DEVI uint32_t packH(float lo, float hi) { uint32_t r; asm("cvt.rn.f16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
 TR90_DEVI uint32_t packB(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
+template <int T>
+TR90_DEVI uint32_t kvRndConst(uint32_t w) {
+  if constexpr (T <= 0) return w;
+  constexpr uint32_t h = (1u << (T - 1)) - 1u, m = (0xffffu << T) & 0xffffu;
+  constexpr uint32_t a = h | (h << 16), mk = m | (m << 16);
+  const uint32_t x = (w + a + ((w >> T) & 0x00010001u)) & mk;
+  return __hblt2(__habs2(*reinterpret_cast<const __half2*>(&w)), __half2half2(__ushort_as_half((unsigned short)0x7be0u))) ? x : w;
+}
 TR90_DEVI float silu(float a) { float t; asm("tanh.approx.f32 %0, %1;\n" : "=f"(t) : "f"(0.5f * a)); return a * fmaf(0.5f, t, 0.5f); }
 #endif
 }  // namespace tr90

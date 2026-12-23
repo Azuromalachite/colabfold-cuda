@@ -1835,6 +1835,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
             : (row * 128u + ((n0 ^ (row & 7u)) << 4));
         const uint32_t qB = qA ^ (pkQ16 ? 4096u : 64u);
         const uint32_t ysu = su(Ys);
+        const bool doQ6 = (p.L >= 385);
 #pragma unroll
         for (int np = 0; np < 8; ++np) {
           const uint32_t addr = ysu + ((((np & 2) ? qB : qA) ^ ((np & 1) ? 32u : 0u)) + ((np & 4) ? 8192u : 0u));
@@ -1854,6 +1855,11 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
             const float2 f3 = __half22float2(__floats2half2_rn(acc[4 * nb1 + 2], acc[4 * nb1 + 3]));
             r0 = packH(f0.x * q16s, f0.y * q16s); r1 = packH(f1.x * q16s, f1.y * q16s);
             r2 = packH(f2.x * q16s, f2.y * q16s); r3 = packH(f3.x * q16s, f3.y * q16s);
+          }
+          if constexpr (KV_RND && !K8 && !QKV_E8) {
+            if (doQ6) {
+              r0 = kvRndConst<6>(r0); r1 = kvRndConst<6>(r1); r2 = kvRndConst<6>(r2); r3 = kvRndConst<6>(r3);
+            }
           }
           asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
                        :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
@@ -1901,11 +1907,11 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
           }
           if constexpr (KV_RND && !K8 && !QKV_E8) {
             if (blk == 1) {
-              auto r4 = [](uint32_t u) { return (u + 0x00070007u + ((u >> 4) & 0x00010001u)) & 0xfff0fff0u; };
-              r0 = r4(r0); r1 = r4(r1); r2 = r4(r2); r3 = r4(r3);
+              r0 &= 0xfff0fff0u; r1 &= 0xfff0fff0u; r2 &= 0xfff0fff0u; r3 &= 0xfff0fff0u;
             } else if (blk == 2) {
-              auto r5 = [](uint32_t u) { return (u + 0x000f000fu + ((u >> 5) & 0x00010001u)) & 0xffe0ffe0u; };
-              r0 = r5(r0); r1 = r5(r1); r2 = r5(r2); r3 = r5(r3);
+              r0 = kvRndConst<5>(r0); r1 = kvRndConst<5>(r1); r2 = kvRndConst<5>(r2); r3 = kvRndConst<5>(r3);
+            } else if (p.L >= 385) {
+              r0 = kvRndConst<6>(r0); r1 = kvRndConst<6>(r1); r2 = kvRndConst<6>(r2); r3 = kvRndConst<6>(r3);
             }
           }
           asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
