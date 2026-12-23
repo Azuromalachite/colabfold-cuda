@@ -394,6 +394,22 @@ template <class P> cudaError_t devMalloc(P** p, size_t bytes) {
   if (e == cudaErrorMemoryAllocation && (poolIdle() || pages::idle())) { cudaGetLastError(); trimPool(); pages::trim(); e = lfMalloc((void**)p, bytes); }
   return e;
 }
+// ...and for a small buffer kept for the process (a kernel's packed weights, a scale, a counter), first made wherever its kernel first
+// runs, which may be inside a graph capture: there nothing may wait for the device, so only what the pools can give back without one. From
+// the plain cudaMalloc 16 MB was refused with 11 GB idle in the pools: OpenDDE at 2,199 tokens on an L40S, "out of memory"
+template <class P> cudaError_t keptMalloc(P** p, size_t bytes) {
+  cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
+  if (capturing == cudaStreamCaptureStatusNone) return devMalloc(p, bytes);
+  ++MEM_GEN;
+  cudaError_t e = lfMalloc((void**)p, bytes);
+  if (e == cudaErrorMemoryAllocation && (poolIdle() || pages::idle())) {
+    cudaGetLastError(); CK(cudaMemPoolTrimTo(scratchPool(), 0)); CK(cudaMemPoolTrimTo(heldPool(), 0));
+    for (auto h : pages::IDLE) pages::calls().release(h);
+    pages::IDLE.clear();
+    e = lfMalloc((void**)p, bytes);
+  }
+  return e;
+}
 
 // ---------------------------------------------------------------- the exported model
 struct Entry { char kind; size_t offset, length; double value; int seg; size_t devOffset = 0; int rec = -1; };
