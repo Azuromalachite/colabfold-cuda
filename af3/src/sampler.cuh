@@ -660,8 +660,7 @@ struct FrameStreamer {
       } else { out += line; out += '\n'; }
     }
     char name[64]; snprintf(name, sizeof name, "/frame-%04d.pdb", step);
-    writeWhole(dir + name, out.data(), out.size());
-    ++written;
+    if (writeWhole(dir + name, out.data(), out.size())) ++written;
   }
   void finish() { FRAME_HOOK = nullptr; TAP().drain(); }
 };

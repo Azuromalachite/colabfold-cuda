@@ -554,7 +554,7 @@ static int foldMain(int argc, char** argv) {
     } else {
     const size_t pc = (size_t)t.n * t.n * t.C;
     mg::Shared& sp = mg::shared("trunk.pair", pc * 4);          // (f32's room: the pair may be held either way)
-    CK(cudaFree(t.pair)); t.pair = (float*)sp.local;
+    freeEither(t.pair); t.pair = (float*)sp.local;
     CK(cudaMemsetAsync(t.pair, 0, pc * 4, STREAM));
     mg::SPLIT = &sp;
     printf("trunk: the pair updates over %d GPUs\n", mg::WORLD);
@@ -673,6 +673,7 @@ static int foldMain(int argc, char** argv) {
       passesRun = pass + 1;
       return true;
     };
+    if (!sharded(t)) trunkMsa(t);     // (given back after the last trunk's passes)
     LEVERS.clear(); MEM_PHASE = "trunk";
     SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
     LEVER_FLOOR = SCRATCH_DIRECT ? (size_t)t.n * t.n * t.C * 2 : 0;
@@ -735,6 +736,7 @@ static int foldMain(int argc, char** argv) {
       mg::finish();
       mg::WORLD = 1; SHORT_PAIR_SHARE = 1;
     }
+    if (!sharded(t)) releaseTrunkMsa(t);
     memReport("trunk: passes done");
     // 🔴 THE PAIR STAYS bf16 PAST THE TRUNK on a card short of room, where every reader after it takes bf16 rows
     // (the distogram's contacts, the streamed diffusion preparation, the confidence head): the f32 pair it was widened
@@ -879,7 +881,7 @@ static int foldMain(int argc, char** argv) {
     // (several GPUs, the diffusion run whole on each: the gathered pair is read by nothing past its preparation - the
     // confidence head reads this rank's slab - so it goes now, not parked to the host where the card is short: on 8
     // ranks that was 8 x 9 GB pinned at once at 5928 tokens)
-    if (keptLo >= 0) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(t.pair)); t.pair = nullptr; df.trunkPair = nullptr; }
+    if (keptLo >= 0) { CK(cudaStreamSynchronize(STREAM)); freeEither(t.pair); t.pair = nullptr; df.trunkPair = nullptr; }
     // ...and the pair-sized tensors only the preparation reads, given back before the steps: the
     // transformer's and the encoder's pair LayerNorms and the per-super-block logits (1.4 GB at 1048
     // tokens, held through every step). Not the conditioning's chunk buffers (dc.f2*, pt.*): they are
@@ -1284,8 +1286,10 @@ static int foldMain(int argc, char** argv) {
     }
     }
     for (auto& name : pending) {
-      if (bestSeed == seedGroups[gi][0]) rename((name + ".part").c_str(), name.c_str());
-      else unlink((name + ".part").c_str());
+      if (bestSeed != seedGroups[gi][0]) unlink((name + ".part").c_str());
+      else if (rename((name + ".part").c_str(), name.c_str()) != 0) {       // (else one seed's structure beside another's embeddings)
+        fprintf(stderr, "Error: cannot write %s: %s\n", name.c_str(), strerror(errno)); lfExit(1);
+      }
     }
     trunkMs += ms(f0, f1);
     if (lastGroup && !framesDir.empty()) {
@@ -1447,7 +1451,7 @@ static int foldMain(int argc, char** argv) {
       diffusion = diffusion0; recycleTolerance = tolerance0;
       saveEmbeddings = embeddings0; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
       framesDir.clear(); affinityChain.clear();
-      bool jobSeed = false, jobDefaults = false, jobModelDefaults = false, setR = false, setS = false, setSteps = false; seed = seedArg; seedsArg = seedsArg0;
+      bool jobSeed = false, jobSeeds = false, jobDefaults = false, jobModelDefaults = false, setR = false, setS = false, setSteps = false; seed = seedArg; seedsArg = seedsArg0;
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) out = f.substr(6);
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, samples)) return 1; setS = true; }
@@ -1457,7 +1461,7 @@ static int foldMain(int argc, char** argv) {
         else if (!f.compare(0, 9, "--frames=")) framesDir = f.substr(9);
         else if (!f.compare(0, 11, "--recycles=")) { recycles = atoi(f.c_str() + 11); setR = true; }
         else if (!f.compare(0, 7, "--seed=")) { if (!seedFlag(f.c_str() + 7, seed)) return 1; jobSeed = true; }
-        else if (!f.compare(0, 8, "--seeds=")) { if (!seedsFlag(f.c_str() + 8, seedsArg)) return 1; }
+        else if (!f.compare(0, 8, "--seeds=")) { if (!seedsFlag(f.c_str() + 8, seedsArg)) return 1; jobSeeds = true; }
         else if (f == "--af3-defaults") jobDefaults = true;
         else if (f == "--defaults") jobModelDefaults = true;
         else if (!f.compare(0, 11, "--msa-draw=")) { if (!msaDrawFlag(f.substr(11))) return 1; }
@@ -1479,6 +1483,7 @@ static int foldMain(int argc, char** argv) {
       if (jobDefaults) { if (!setR) recycles = 10; if (!setS) samples = 5; }     // (as --af3-defaults does a cold fold)
       if (jobModelDefaults && !applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1;
       if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
+      if (jobSeed && !jobSeeds) seedsArg.clear();      // (a job's --seed over the server's --seeds; both on the job: --seeds, as a cold fold has it)
       seedGiven = jobSeed; seedNow = jobSeed ? seed : seedArg;
       if (!affinityChain.empty() && family != "boltz2") { fprintf(stderr, "--affinity: only boltz2 predicts affinity\n"); return 1; }
       inputs = {input}; outs = {out};

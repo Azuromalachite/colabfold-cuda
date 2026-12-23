@@ -32,7 +32,7 @@ inline void buildBonds(int T) {
     for (int j = 0; j < T; ++j) if (d[(size_t)i * T + j] != 0.f) { c.push_back(j); v.push_back(d[(size_t)i * T + j]); }
     s[i + 1] = (int)c.size();
   }
-  CK(cudaMalloc(&start, s.size() * 4)); CK(cudaMalloc(&col, std::max<size_t>(c.size(), 1) * 4)); CK(cudaMalloc(&val, std::max<size_t>(v.size(), 1) * 4));
+  CK(keptMalloc(&start, s.size() * 4)); CK(keptMalloc(&col, std::max<size_t>(c.size(), 1) * 4)); CK(keptMalloc(&val, std::max<size_t>(v.size(), 1) * 4));
   CK(cudaMemcpy(start, s.data(), s.size() * 4, cudaMemcpyHostToDevice));
   if (!c.empty()) { CK(cudaMemcpy(col, c.data(), c.size() * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(val, v.data(), v.size() * 4, cudaMemcpyHostToDevice)); }
   BONDS = { start, col, val };
@@ -1026,7 +1026,7 @@ inline const float* distogramBias() {
   (void)hook;
   if (!doubled) {
     const int n = (int)dimOf("f/distogram/bias", 0);
-    CK(cudaMalloc(&doubled, n * sizeof(float)));
+    CK(keptMalloc(&doubled, n * sizeof(float)));
     CK(cudaMemcpyAsync(doubled, F("distogram/bias"), n * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
     const float two = 2.f;
     CB(cublasSscal(H, n, &two, doubled, 1));
