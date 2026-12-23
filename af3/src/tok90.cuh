@@ -2597,9 +2597,8 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
 template <int KEYS>
 FL90_DEVI void loadBiasE8(uint32_t (&S)[KEYS / 4], uint32_t bS, int brow, int bkb) {
   auto unp = [](uint32_t u, uint32_t& lo, uint32_t& hi) __attribute__((always_inline)) {
-    const uint16_t a = (uint16_t)u, b = (uint16_t)(u >> 16);
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(lo) : "h"(a));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(hi) : "h"(b));
+    asm("prmt.b32 %0, %1, %2, 0x4140;\n" : "=r"(lo) : "r"(u), "r"(0x58585858u));
+    asm("prmt.b32 %0, %1, %2, 0x4342;\n" : "=r"(hi) : "r"(u), "r"(0x58585858u));
   };
   const int sw = (brow >> 1) & 3;
   if constexpr (KEYS == 16) {
@@ -7876,8 +7875,9 @@ __global__ void __launch_bounds__(Lay5s3qVT_T<QK8, BIAS8>::THREADS, 1) tok90_5s3
     __syncwarp();
     if (lane == 0) barArrive(bEmpty + bs);
     if constexpr (LAST_M == 1) {
+      constexpr int firstMask = (keys == 48) ? 2 : (keys / 8 - 2);
 #pragma unroll
-      for (int nb = keys / 8 - 2; nb < keys / 8; ++nb) {
+      for (int nb = firstMask; nb < keys / 8; ++nb) {
         const int jg = t * BK + nb * 8 + tig * 2;
         if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
         if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
@@ -8495,7 +8495,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
           pdlLaunch(kernel, dim3((unsigned)pv.items), dim3(Lay5s3qVT_T<QK8, B8>::THREADS), (size_t)Lay5s3qVT_T<QK8, B8>::BYTES, pv);
         };
         if (last <= 16)      go(std::integral_constant<int, 16>{});
-        else if (last <= 48 && last > 32) go(std::integral_constant<int, 48>{});
+        else if (last <= 48) go(std::integral_constant<int, 48>{});
         else                 go(std::integral_constant<int, 64>{});
       };
       if (useB8)           launch(std::true_type{}, std::true_type{}, std::true_type{});

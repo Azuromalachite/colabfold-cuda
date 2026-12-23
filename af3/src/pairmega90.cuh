@@ -448,38 +448,42 @@ __global__ void __launch_bounds__(256, 1) pairCondMegaBiasK(const __grid_constan
           loadW128H(reinterpret_cast<half*>(sm.wBuf[nxtBuf1]), p.Wbias + ((g3 + 1) * 2 + 1) * 128 * 64, tid); cpAsyncCommit();
         }
         wgWait0(); fenceF(x);
-#pragma unroll
-        for (int nb = 0; nb < 16; ++nb) {
-          const int o = nb * 8 + tig * 2;
-          Os[(o + 0) * LDO + r0] = __float2half(l0 ? x[4 * nb + 0] * LOG2E : 0.f);
-          Os[(o + 1) * LDO + r0] = __float2half(l0 ? x[4 * nb + 1] * LOG2E : 0.f);
-          Os[(o + 0) * LDO + r1] = __float2half(l1 ? x[4 * nb + 2] * LOG2E : 0.f);
-          Os[(o + 1) * LDO + r1] = __float2half(l1 ? x[4 * nb + 3] * LOG2E : 0.f);
-        }
-        asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
         if constexpr (BIAS8) {
+          constexpr int LDO8 = 80;
+          uint8_t* Os8 = reinterpret_cast<uint8_t*>(Os);
+          const int i0 = warp * 16 + ((g & 6) << 1) + (g & 1), i1 = i0 + 2;
+          auto q8 = [](float v) -> uint8_t {
+            return (uint8_t)__float2int_rn(fminf(fmaxf(fmaf(v, 8.f * LOG2E, 80.f), 0.f), 255.f));
+          };
+#pragma unroll
+          for (int nb = 0; nb < 16; ++nb) {
+            const int o = nb * 8 + tig * 2;
+            Os8[(o + 0) * LDO8 + i0] = l0 ? q8(x[4 * nb + 0]) : (uint8_t)80;
+            Os8[(o + 1) * LDO8 + i0] = l0 ? q8(x[4 * nb + 1]) : (uint8_t)80;
+            Os8[(o + 0) * LDO8 + i1] = l1 ? q8(x[4 * nb + 2]) : (uint8_t)80;
+            Os8[(o + 1) * LDO8 + i1] = l1 ? q8(x[4 * nb + 3]) : (uint8_t)80;
+          }
+          asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
 #pragma unroll
           for (int t = 0; t < 4; ++t) {
             const int idx = ltid + t * 128;
             const int o = idx >> 2, c16 = (idx & 3) << 4, j = j0 + wg * 64 + c16;
             if (j < p.stride) {
-              const uint4 u0 = *reinterpret_cast<const uint4*>(Os + o * LDO + c16);
-              const uint4 u1 = *reinterpret_cast<const uint4*>(Os + o * LDO + c16 + 8);
-              auto cvt2 = [](uint32_t h2) -> uint16_t {
-                uint16_t e;
-                asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(h2));
-                return e;
-              };
-              uint4 out;
-              out.x = (uint32_t)cvt2(u0.x) | ((uint32_t)cvt2(u1.x) << 16);
-              out.y = (uint32_t)cvt2(u0.y) | ((uint32_t)cvt2(u1.y) << 16);
-              out.z = (uint32_t)cvt2(u0.z) | ((uint32_t)cvt2(u1.z) << 16);
-              out.w = (uint32_t)cvt2(u0.w) | ((uint32_t)cvt2(u1.w) << 16);
               const int b = b0 + (o >> 4), h = o & 15;
-              *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.biasOut[b]) + ((size_t)h * p.n + ii) * p.stride + j) = out;
+              *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(p.biasOut[b]) + ((size_t)h * p.n + ii) * p.stride + j) =
+                *reinterpret_cast<const uint4*>(Os8 + o * LDO8 + c16);
             }
           }
         } else {
+#pragma unroll
+          for (int nb = 0; nb < 16; ++nb) {
+            const int o = nb * 8 + tig * 2;
+            Os[(o + 0) * LDO + r0] = __float2half(l0 ? x[4 * nb + 0] * LOG2E : 0.f);
+            Os[(o + 1) * LDO + r0] = __float2half(l0 ? x[4 * nb + 1] * LOG2E : 0.f);
+            Os[(o + 0) * LDO + r1] = __float2half(l1 ? x[4 * nb + 2] * LOG2E : 0.f);
+            Os[(o + 1) * LDO + r1] = __float2half(l1 ? x[4 * nb + 3] * LOG2E : 0.f);
+          }
+          asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
 #pragma unroll
           for (int t = 0; t < 8; ++t) {
             const int idx = ltid + t * 128;

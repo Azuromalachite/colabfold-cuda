@@ -2921,36 +2921,40 @@ __global__ void __launch_bounds__(512, 1) pairBiasAll6K(const half* __restrict__
           mma16816(acc[2 * n2 + 1], xa[ks], fb[2], fb[3]);
         }
       }
-#pragma unroll
-      for (int nt = 0; nt < NT; ++nt) {
-        int o = nt * 8 + tig * 2;
-        Os[o * LDO + r0] = __float2half(l0 ? acc[nt][0] * LOG2E : 0.f); Os[(o + 1) * LDO + r0] = __float2half(l0 ? acc[nt][1] * LOG2E : 0.f);
-        Os[o * LDO + r1] = __float2half(l1 ? acc[nt][2] * LOG2E : 0.f); Os[(o + 1) * LDO + r1] = __float2half(l1 ? acc[nt][3] * LOG2E : 0.f);
-      }
-      asm volatile("bar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
       if constexpr (BIAS8) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+        constexpr int LDO8 = 80;
+        uint8_t* Os8 = reinterpret_cast<uint8_t*>(Os);
+        const int i0 = warp * 16 + ((g & 6) << 1) + (g & 1), i1 = i0 + 2;
+        auto q8 = [](float v) -> uint8_t {
+          return (uint8_t)__float2int_rn(fminf(fmaxf(fmaf(v, 8.f * LOG2E, 80.f), 0.f), 255.f));
+        };
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+          int o = nt * 8 + tig * 2;
+          Os8[(o + 0) * LDO8 + i0] = l0 ? q8(acc[nt][0]) : (uint8_t)80;
+          Os8[(o + 1) * LDO8 + i0] = l0 ? q8(acc[nt][1]) : (uint8_t)80;
+          Os8[(o + 0) * LDO8 + i1] = l1 ? q8(acc[nt][2]) : (uint8_t)80;
+          Os8[(o + 1) * LDO8 + i1] = l1 ? q8(acc[nt][3]) : (uint8_t)80;
+        }
+        asm volatile("bar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
         for (int t = ltid; t < O * 4; t += 128) {
           int o = t >> 2, c16 = (t & 3) << 4, j = j0 + c16;
           int b = sb * 4 + (o / heads), h = o % heads;
           uint8_t* dst = reinterpret_cast<uint8_t*>(out.p[b]);
           if (j >= stride || !dst) continue;
-          const uint4 u0 = *reinterpret_cast<const uint4*>(Os + o * LDO + c16);
-          const uint4 u1 = *reinterpret_cast<const uint4*>(Os + o * LDO + c16 + 8);
-          auto cvt2 = [](uint32_t h2) -> uint16_t {
-            uint16_t e;
-            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(h2));
-            return e;
-          };
-          uint4 packed;
-          packed.x = (uint32_t)cvt2(u0.x) | ((uint32_t)cvt2(u1.x) << 16);
-          packed.y = (uint32_t)cvt2(u0.y) | ((uint32_t)cvt2(u1.y) << 16);
-          packed.z = (uint32_t)cvt2(u0.z) | ((uint32_t)cvt2(u1.z) << 16);
-          packed.w = (uint32_t)cvt2(u0.w) | ((uint32_t)cvt2(u1.w) << 16);
-          *reinterpret_cast<uint4*>(dst + ((size_t)h * rowsB + ii) * stride + j) = packed;
+          *reinterpret_cast<uint4*>(dst + ((size_t)h * rowsB + ii) * stride + j) =
+            *reinterpret_cast<const uint4*>(Os8 + o * LDO8 + c16);
         }
 #endif
       } else {
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+          int o = nt * 8 + tig * 2;
+          Os[o * LDO + r0] = __float2half(l0 ? acc[nt][0] * LOG2E : 0.f); Os[(o + 1) * LDO + r0] = __float2half(l0 ? acc[nt][1] * LOG2E : 0.f);
+          Os[o * LDO + r1] = __float2half(l1 ? acc[nt][2] * LOG2E : 0.f); Os[(o + 1) * LDO + r1] = __float2half(l1 ? acc[nt][3] * LOG2E : 0.f);
+        }
+        asm volatile("bar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
         for (int t = ltid; t < O * 8; t += 128) {
           int o = t / 8, c = (t % 8) * 8, j = j0 + c;
           int b = sb * 4 + (o / heads), h = o % heads;
@@ -3057,7 +3061,7 @@ struct TransformerCache {
   bool oneBlock = false;               // ...or, at the card's limit, one block's biases, refreshed block by block
   std::vector<float*> pairLogits;      // [h][i][j] per block
   std::vector<half*> biasHalf;         // the same, f16, log2(e)-scaled, rows padded: the flash kernel's
-  std::vector<uint8_t*> bias8;         // optional 16B-interleaved E4M3 pair bias for Hopper tok90 (--approx)
+  std::vector<uint8_t*> bias8;         // optional 16B-interleaved shifted Q4.3 UINT8 pair bias for Hopper tok90 (--approx)
   int stride = 0, stride8 = 0;
   std::string wNorm, wRaw;             // synthetic weight names
   float *bNorm, *bRaw;                 // the matching biases (zero where none)
@@ -5594,7 +5598,8 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)
   const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs;
-  if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
+  const bool firstCall = (f.calls++ == 0);
+  if (!GRAPHS || STAGES || firstCall || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
     f.eagerInput = positionsNoisy; f.eagerNs = NS;
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
