@@ -581,7 +581,7 @@ inline void usePair16(Trunk& t, bool on) {
   if ((on != t.p16 || !t.pair) && sharded(t)) { fprintf(stderr, "a sharded pair stays bf16\n"); lfExit(1); }
   if (on != t.p16 || !t.pair) {
     const bool shared = mg::splitting(t.pair);     // (several GPUs: the shared pair has f32's room, and is kept)
-    if (t.pair && !shared) { CK(cudaFree(t.pair)); ++MEM_GEN; }
+    if (t.pair && !shared) freeEither(t.pair);
     if (t.prevPair) { CK(cudaFreeAsync(t.prevPair, STREAM)); ++MEM_GEN; t.prevPair = nullptr; }
     if (!shared) t.pair = on ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>(pc)) : dalloc(pc);
     t.p16 = on;
@@ -799,7 +799,7 @@ inline void freeTrunk(Trunk& t) {
   releaseTrunkMsa(t);
   for (void* p : {(void*)t.pair, (void*)t.single, (void*)t.targetFeat, (void*)t.pairMask,
                   (void*)t.prevSingle})
-    if (p) { CK(cudaFree(p)); ++MEM_GEN; }
+    if (p) freeEither(p);
   t = Trunk{};
 }
 

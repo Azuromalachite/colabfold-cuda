@@ -1792,6 +1792,13 @@ inline LF_TLS bool TRUNK_PAIR16 = false;
 // OpenDDE's structural pair, held in bf16 on the fast path (structural.cuh) - read by the conditioning a chunk at a time
 inline LF_TLS bool DIFF_PAIR16 = false;
 inline bool parkWorthIt(const char* name, size_t bytes) { return !lever(name, bytes); }   // (kept on the card: the lever's yes)
+// A buffer that may be a pool's or the driver's, given back to whichever it came from. cudaFree takes a pool's too, but the pool then counts
+// it as used for the rest of the process (cudaMemPoolAttrUsedMemCurrent), so its idle pages were missing from every "how much is
+// free": OpenDDE at 2,199 tokens on a 48 GB L40S parked a 7.4 GB pair and had no more room for it
+inline void freeEither(void* p) {
+  CK(lfDeviceSynchronize());
+  CK(cudaFreeAsync(p, STREAM)); CK(cudaStreamSynchronize(STREAM)); ++MEM_GEN;
+}
 inline void parkToHost(float*& dev, size_t bytes) {
   if (PARK_HAVE < bytes) {
     if (PARK_HOST) CK(lfFreeHost(PARK_HOST));
@@ -1803,7 +1810,7 @@ inline void parkToHost(float*& dev, size_t bytes) {
   }
   CK(cudaMemcpyAsync(PARK_HOST, dev, bytes, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
-  CK(lfFree(dev)); dev = nullptr; ++MEM_GEN;
+  freeEither(dev); dev = nullptr;
 }
 inline void unparkFromHost(float*& dev, size_t bytes) {
   dev = dallocT<float>(bytes / 4);

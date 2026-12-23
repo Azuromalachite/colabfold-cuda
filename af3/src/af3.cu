@@ -554,7 +554,7 @@ static int foldMain(int argc, char** argv) {
     } else {
     const size_t pc = (size_t)t.n * t.n * t.C;
     mg::Shared& sp = mg::shared("trunk.pair", pc * 4);          // (f32's room: the pair may be held either way)
-    CK(cudaFree(t.pair)); t.pair = (float*)sp.local;
+    freeEither(t.pair); t.pair = (float*)sp.local;
     CK(cudaMemsetAsync(t.pair, 0, pc * 4, STREAM));
     mg::SPLIT = &sp;
     printf("trunk: the pair updates over %d GPUs\n", mg::WORLD);
@@ -881,7 +881,7 @@ static int foldMain(int argc, char** argv) {
     // (several GPUs, the diffusion run whole on each: the gathered pair is read by nothing past its preparation - the
     // confidence head reads this rank's slab - so it goes now, not parked to the host where the card is short: on 8
     // ranks that was 8 x 9 GB pinned at once at 5928 tokens)
-    if (keptLo >= 0) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(t.pair)); t.pair = nullptr; df.trunkPair = nullptr; }
+    if (keptLo >= 0) { CK(cudaStreamSynchronize(STREAM)); freeEither(t.pair); t.pair = nullptr; df.trunkPair = nullptr; }
     // ...and the pair-sized tensors only the preparation reads, given back before the steps: the
     // transformer's and the encoder's pair LayerNorms and the per-super-block logits (1.4 GB at 1048
     // tokens, held through every step). Not the conditioning's chunk buffers (dc.f2*, pt.*): they are
