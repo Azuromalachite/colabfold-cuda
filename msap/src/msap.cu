@@ -681,7 +681,7 @@ inline std::vector<float> jacobianContacts(std::vector<double>& X, int L, int K)
   for (int i = 0; i < L; ++i) for (int j = 0; j < L; ++j) { row[i] += sym[(size_t)i * L + j]; total += sym[(size_t)i * L + j]; }
   std::vector<float> out((size_t)L * L);
   for (int i = 0; i < L; ++i) for (int j = 0; j < L; ++j)
-    out[(size_t)i * L + j] = i == j ? 0.f : (float)(sym[(size_t)i * L + j] - row[i] * row[j] / total);   // (row sums = column sums)
+    out[(size_t)i * L + j] = (i == j || total == 0.0) ? 0.f : (float)(sym[(size_t)i * L + j] - row[i] * row[j] / total);   // (row sums = column sums)
   return out;
 }
 
@@ -862,8 +862,8 @@ int main(int argc, char** argv) {
   auto t0 = std::chrono::steady_clock::now();
   if (!oracle.empty()) {
     S = (int)M.meta("o/meta/depth"); L = (int)M.meta("o/meta/length");
-    if (checking && (S < 1 || L < 1 || M.len("o/tokens") != (size_t)S * L)) {
-      fprintf(stderr, "--check: invalid o/tokens length for %d x %d\n", S, L);
+    if (S < 1 || L < 1 || M.len("o/tokens") != (size_t)S * L) {
+      fprintf(stderr, "--oracle: invalid o/tokens length for %d x %d\n", S, L);
       return 1;
     }
     tokens.assign(M.i("o/tokens"), M.i("o/tokens") + (size_t)S * L);

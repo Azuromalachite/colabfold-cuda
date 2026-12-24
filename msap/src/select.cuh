@@ -58,7 +58,7 @@ inline Alignment readA3m(const std::string& path) {
     for (char c : line) if (!(c >= 'a' && c <= 'z') && c != '.' && c != '*') cur.push_back((char)toupper(c));
   }
   flush();
-  if (a.rows.empty()) { fprintf(stderr, "%s holds no sequences\n", path.c_str()); lfExit(1); }
+  if (a.rows.empty() || a.rows[0].empty()) { fprintf(stderr, "%s holds no non-empty query sequence\n", path.c_str()); lfExit(1); }
   return a;
 }
 
