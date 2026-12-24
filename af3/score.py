@@ -35,13 +35,22 @@ def _centre(v):
 def _eig3(a):
     """The eigenvalues of a symmetric 3 x 3, descending (Smith's closed form)."""
     p1 = a[0][1] ** 2 + a[0][2] ** 2 + a[1][2] ** 2
+    if not math.isfinite(p1):
+        raise ValueError("non-finite matrix")
     if p1 == 0:
-        return sorted([a[0][0], a[1][1], a[2][2]], reverse=True)
+        vals = [a[0][0], a[1][1], a[2][2]]
+        if not all(math.isfinite(v) for v in vals):
+            raise ValueError("non-finite matrix")
+        return sorted(vals, reverse=True)
     q = (a[0][0] + a[1][1] + a[2][2]) / 3
     p2 = (a[0][0] - q) ** 2 + (a[1][1] - q) ** 2 + (a[2][2] - q) ** 2 + 2 * p1
+    if not math.isfinite(q) or not math.isfinite(p2):
+        raise ValueError("non-finite matrix")
     p = math.sqrt(p2 / 6)
     b = [[(a[i][j] - (q if i == j else 0)) / p for j in range(3)] for i in range(3)]
     r = _det3(b) / 2
+    if not math.isfinite(r):
+        raise ValueError("non-finite matrix")
     phi = math.acos(max(-1.0, min(1.0, r))) / 3
     e1 = q + 2 * p * math.cos(phi)
     e3 = q + 2 * p * math.cos(phi + 2 * math.pi / 3)
@@ -95,7 +104,13 @@ def paired(pred, ref):
 
 
 def kabsch_rmsd(p, q):
+    if len(p) == 0 or len(p) != len(q):
+        raise ValueError(f"cannot compute RMSD on mismatched or empty arrays ({len(p)} vs {len(q)})")
     if np is not None:
+        p = np.asarray(p, dtype=float)
+        q = np.asarray(q, dtype=float)
+        if not (np.isfinite(p).all() and np.isfinite(q).all()):
+            raise ValueError("non-finite coordinates")
         p = p - p.mean(0)
         q = q - q.mean(0)
         u, s, vt = np.linalg.svd(p.T @ q)
@@ -105,6 +120,8 @@ def kabsch_rmsd(p, q):
     # 🔴 THE SINGULAR VALUES ALONE, because the rotation cancels out of the residual:
     # `N rmsd^2 = sum|p|^2 + sum|q|^2 - 2 (s1 + s2 + sign(det H) s3)` for `H = p^T q`. So there is no SVD to
     # write - the singular values are the square roots of the eigenvalues of `H^T H`, which is symmetric.
+    if not (all(math.isfinite(v) for row in p for v in row) and all(math.isfinite(v) for row in q for v in row)):
+        raise ValueError("non-finite coordinates")
     p, q = _centre(p), _centre(q)
     n = len(p)
     h = [[sum(p[t][i] * q[t][j] for t in range(n)) for j in range(3)] for i in range(3)]
@@ -113,23 +130,31 @@ def kabsch_rmsd(p, q):
     if _det3(h) < 0:
         sv[2] = -sv[2]
     sq = sum(v * v for r in p for v in r) + sum(v * v for r in q for v in r)
-    return math.sqrt(max(0.0, (sq - 2 * sum(sv)) / n))
+    val = (sq - 2 * sum(sv)) / n
+    if not math.isfinite(val):
+        raise ValueError("non-finite RMSD")
+    return math.sqrt(max(0.0, val))
 
 
-refChains = sys.argv[3].split(",") if len(sys.argv) > 3 else [None]
-if len(refChains) > 1:
-    ps, rs, alone = [], [], []
-    for k, rc in enumerate(refChains):
-        pk, rk, order = paired(ca(sys.argv[1], "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[k]), ca(sys.argv[2], rc))
-        steps = _steps(order)
-        alone.append(f"{rc} {kabsch_rmsd(pk, rk):.3f} A over {len(pk)} (CA-CA median {_median(steps):.3f})")
-        ps.append(pk); rs.append(rk)
-    cat = (lambda xs: np.concatenate(xs)) if np is not None else (lambda xs: [r for x in xs for r in x])
-    print(f"complex CA RMSD {kabsch_rmsd(cat(ps), cat(rs)):.3f} A over "
-          f"{sum(len(x) for x in ps)}; alone: " + ", ".join(alone))
-    sys.exit(0)
-p, r, chainOrder = paired(ca(sys.argv[1]), ca(sys.argv[2] if len(sys.argv) > 2 else "fixtures/6mrr-crystal.pdb",
-                                              refChains[0]))
-steps = _steps(chainOrder)
-print(f"CA RMSD {kabsch_rmsd(p, r):.3f} A over {len(p)}   "
-      f"CA-CA median {_median(steps):.3f} min {min(steps):.3f} max {max(steps):.3f}")
+def main():
+    refChains = sys.argv[3].split(",") if len(sys.argv) > 3 else [None]
+    if len(refChains) > 1:
+        ps, rs, alone = [], [], []
+        for k, rc in enumerate(refChains):
+            pk, rk, order = paired(ca(sys.argv[1], "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[k]), ca(sys.argv[2], rc))
+            steps = _steps(order)
+            alone.append(f"{rc} {kabsch_rmsd(pk, rk):.3f} A over {len(pk)} (CA-CA median {_median(steps):.3f})")
+            ps.append(pk); rs.append(rk)
+        cat = (lambda xs: np.concatenate(xs)) if np is not None else (lambda xs: [r for x in xs for r in x])
+        print(f"complex CA RMSD {kabsch_rmsd(cat(ps), cat(rs)):.3f} A over "
+              f"{sum(len(x) for x in ps)}; alone: " + ", ".join(alone))
+        sys.exit(0)
+    p, r, chainOrder = paired(ca(sys.argv[1]), ca(sys.argv[2] if len(sys.argv) > 2 else "fixtures/6mrr-crystal.pdb",
+                                                  refChains[0]))
+    steps = _steps(chainOrder)
+    print(f"CA RMSD {kabsch_rmsd(p, r):.3f} A over {len(p)}   "
+          f"CA-CA median {_median(steps):.3f} min {min(steps):.3f} max {max(steps):.3f}")
+
+
+if __name__ == "__main__":
+    main()
