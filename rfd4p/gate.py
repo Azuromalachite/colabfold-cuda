@@ -31,6 +31,7 @@ into ~/.cache/localfold/af3am-rfd4p.
 """
 import glob
 import json
+import math
 import os
 import re
 import subprocess
@@ -133,11 +134,21 @@ def job_path(job):
     sys.exit(f"no job {job} in {os.path.relpath(JOBS, REPO)}")
 
 
-def design(bundle, job, out, *flags, metrics=None):
-    """One job through the binary; (its stdout + stderr, its exit code)."""
-    for f in glob.glob(os.path.splitext(out)[0] + "*"):
+def cleanup_outputs(out, metrics=None):
+    """Remove only this case's own numbered structure/metrics outputs, never sibling prefix-matching cases."""
+    stem, ext = os.path.splitext(out)
+    targets = [out] + glob.glob(f"{stem}_*{ext}")
+    if metrics:
+        mstem, mext = os.path.splitext(metrics)
+        targets += [metrics] + glob.glob(f"{mstem}_*{mext}")
+    for f in targets:
         if os.path.isfile(f):
             os.remove(f)
+
+
+def design(bundle, job, out, *flags, metrics=None):
+    """One job through the binary; (its stdout + stderr, its exit code)."""
+    cleanup_outputs(out, metrics)
     cmd = [BINARY, f"--job={job}", f"--weights={bundle}", f"--work-dir={os.path.splitext(out)[0]}-work",
            f"--out={out}", "--seed=0", *flags] + ([f"--metrics={metrics}"] if metrics else [])
     p = subprocess.run(cmd, capture_output=True, text=True)
@@ -165,36 +176,55 @@ def signature(pdb, metrics):
     steps = ca_steps(pdb)
     got = {"residues": len({(ln[21], ln[22:27]) for ln in rows}), "atoms": len(rows)}
     if steps:
-        got["caca_mean"], got["caca_min"] = round(sum(steps) / len(steps), 3), round(min(steps), 3)
+        if all(math.isfinite(s) for s in steps):
+            got["caca_mean"], got["caca_min"] = round(sum(steps) / len(steps), 3), round(min(steps), 3)
+        else:
+            got["caca_mean"], got["caca_min"] = math.nan, math.nan
     if metrics and os.path.exists(metrics):
         m = json.load(open(metrics))
         rmsd = m.get("metrics", {}).get("design_motif_allatom_rmsd.rmsd")
-        if isinstance(rmsd, (int, float)):
-            got["motif_rmsd"] = round(rmsd, 3)
+        if type(rmsd) in (int, float):
+            got["motif_rmsd"] = round(rmsd, 3) if math.isfinite(rmsd) else math.nan
         if "preOracle" in m:
             got["pre_oracle"] = bool(m["preOracle"].get("pass"))
     return got
 
 
 def held(got, want):
-    """Whether a signature is its baseline's: counts and filters exactly, distances to the tolerances."""
+    """Whether a signature is its baseline's: counts and filters exactly, distances finite and within tolerances."""
     for k, v in want.items():
         if k not in got:
             return False
         if k in ("caca_mean", "caca_min"):
-            if abs(got[k] - v) > (TOL_CACA if k == "caca_mean" else 5 * TOL_CACA):
+            tol = TOL_CACA if k == "caca_mean" else 5 * TOL_CACA
+            if type(got[k]) not in (int, float) or not math.isfinite(got[k]) or not (abs(got[k] - v) <= tol):
                 return False
         elif k == "motif_rmsd":
-            if abs(got[k] - v) > TOL_MOTIF:
+            if type(got[k]) not in (int, float) or not math.isfinite(got[k]) or not (abs(got[k] - v) <= TOL_MOTIF):
                 return False
         elif got[k] != v:
             return False
     return True
 
 
+def case_name(job):
+    job, _, example = job.partition(":")
+    return job[len("gate-"):] + (f"-{example}" if example else "")
+
+
+def validate_only(only):
+    if only is None:
+        return
+    valid = {"designs", "coverage", "checks", "refusals"} | {case_name(j) for j in DESIGNS + COVERAGE}
+    unknown = [x for x in only if x not in valid]
+    if unknown:
+        sys.exit(f"unknown --only target(s): {', '.join(unknown)}")
+
+
 def main():
     write = "--write" in sys.argv
-    only = option("only").split(",") if option("only") else None
+    only = [x for x in option("only").split(",") if x] if option("only") else None
+    validate_only(only)
     bundle = option("weights", os.path.expanduser("~/.cache/localfold/af3am-rfd4p"))
     if not option("weights"):    # (the default: fetched as a user's first run fetches it)
         subprocess.run([os.path.join(REPO, "cpp", "featurise", "fetch-weights"), "rfd4p"], check=True)
@@ -211,8 +241,11 @@ def main():
         nonlocal failed
         want = base.get(name)
         if write:
-            base[name] = got
-            verdict = "recorded" if extra_ok else "recorded, but " + extra
+            if extra_ok:
+                base[name] = got
+                verdict = "recorded"
+            else:
+                verdict = "not recorded: " + extra
         elif want is None:
             verdict = "NEW (no baseline)"
         else:
@@ -240,9 +273,10 @@ def main():
             got = signature(out, metrics if arm == "designs" else None)
             ok, why = True, ""
             if arm == "designs":
-                if "caca_mean" in got and not (3.4 <= got["caca_mean"] <= 4.1 and got["caca_min"] > 2.8):
+                if "caca_mean" in got and not (math.isfinite(got["caca_mean"]) and math.isfinite(got["caca_min"])
+                                               and 3.4 <= got["caca_mean"] <= 4.1 and got["caca_min"] > 2.8):
                     ok, why = False, "NOT A CHAIN"
-                elif got.get("motif_rmsd", 0) > 1.0:
+                elif "motif_rmsd" in got and not (math.isfinite(got["motif_rmsd"]) and got["motif_rmsd"] <= 1.0):
                     ok, why = False, f"MOTIF NOT KEPT ({got['motif_rmsd']} A)"
             report(name, got, ok, why)
 
@@ -298,9 +332,12 @@ def main():
               f"{'ok' if not bad else 'NOT REFUSED: ' + '; '.join(bad)}", flush=True)
 
     if write:
-        json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True)
-        open(BASELINE, "a").write("\n")
-        print(f"wrote {os.path.relpath(BASELINE, REPO)}")
+        if failed:
+            print(f"not writing {os.path.relpath(BASELINE, REPO)} ({failed} case(s) failed)")
+        else:
+            json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True, allow_nan=False)
+            open(BASELINE, "a").write("\n")
+            print(f"wrote {os.path.relpath(BASELINE, REPO)}")
     print(f"{failed} case(s) failed" if failed else "rfd4p gate: ok")
     sys.exit(1 if failed else 0)
 
