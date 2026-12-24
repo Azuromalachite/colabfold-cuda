@@ -525,7 +525,6 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
       for (int a = 0; a < N * 3; ++a) np[a] = (float)(eps * Nd(rng[p]));
       if (preComp) {
         augment(companions[p], mask, nextR[p].data(), nextSh[p].data());
-        if (batch >= n) std::copy(companions[p].begin(), companions[p].end(), hc + per * p);
       }
     }
     compReady = preComp;
@@ -553,7 +552,7 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
       const int b = std::min(batch, n - p0);
       for (int k = 0; k < b; ++k) {
         std::copy(x[p0 + k].begin(), x[p0 + k].end(), hx + per * k);
-        if (comp && !(compReady && batch >= n))
+        if (comp)
           std::copy(companions[p0 + k].begin(), companions[p0 + k].end(), hc + per * k);
       }
       CK(cudaMemcpyAsync(dx, hx, per * b * 4, cudaMemcpyHostToDevice, STREAM));
