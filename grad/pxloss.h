@@ -146,6 +146,7 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
       continue;
     }
     const int b = L.start[t]; F.centre[t] = b;
+    if (b < 0) continue;
     const auto& g = space[uid[b]];
     if (g.size() < 3) { F.f[t] = {-1, b, -1}; continue; }
     // (the KD-tree's three nearest to b's reference position: b itself first)
