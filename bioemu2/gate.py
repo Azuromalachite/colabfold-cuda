@@ -186,7 +186,9 @@ def chain_ok(pdb):
 def fold(name, inputs, flags=()):
     os.makedirs(TMP, exist_ok=True)
     pdb = os.path.join(TMP, name + ".pdb")
-    for f in glob.glob(os.path.join(TMP, name + "*.pdb")):
+    if os.path.exists(pdb):
+        os.remove(pdb)
+    for f in glob.glob(os.path.join(TMP, f"{name}_sample-*.pdb")):
         os.remove(f)
     p = subprocess.run([os.path.join(REPO, "cf-bioemu2"), f"--out={pdb}", *inputs, "--samples=5", "--steps=200", "--seed=0", *flags],
                        capture_output=True, text=True)
@@ -336,7 +338,10 @@ def report(name, got, base, write):
     if want and not write:
         ok = True
         for k, v in want.items():
-            if k == "ms" or k not in got or got[k] is None:
+            if k == "ms":
+                continue
+            if k not in got or got[k] is None:
+                ok = False
                 continue
             tol = TOL_MEAN if k == "mean" else TOL_RMSD if k in ("rmsd", "best", "step1") else TOL_BOND if k in ("ligand", "nucleic") \
                 else 0.05 if k == "caca" else 0
