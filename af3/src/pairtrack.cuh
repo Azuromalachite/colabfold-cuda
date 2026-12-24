@@ -2433,6 +2433,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         static const bool q8on = true;
         if (fl90::GATE_OUT.want && (q8on || fl90::q16PreWant(n, heads, D, false))) fl90::GATE_OUT.qs = 1.f / sqrtf((float)D) * LOG2E;
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
+        // On sm_120, use gridInAt<16, 16, 128> (256 rows/block, 16-col stages, 74 KB SMEM) once the launch fills at least
+        // one full wave of SMs, matching af2/src/evoformer.cuh (bit-identical; --define=LF_GRID_IN_WIDE=0 disables).
+#ifndef LF_GRID_IN_WIDE
+#define LF_GRID_IN_WIDE 1
+#endif
+        static const int gridInSms = [] { int dev, s = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+        auto wideInFor = [&](size_t rowsN) { return LF_GRID_IN_WIDE && ccMajor() == 12 && (rowsN + 255) / 256 >= (size_t)gridInSms; };
         if (fusedRowGin && whole) {
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = tout90::FUSE_GIN.k8;
@@ -2465,8 +2472,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                        qkvgOut, n, pairs, tr, Wh(wb), bias, heads, stride, kv8, C, 4 * Wd, tr && swapBias)) {}
         else if (!lean && r0 == (size_t)glo)     // (every pair's LN and bias, this chunk's q, k, v and gate)
           gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
-                    false, nullptr, r0 * n, r0 * n + prs);
-        else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias);
+                    wideInFor(pairs), nullptr, r0 * n, r0 * n + prs);
+        else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias,
+                       wideInFor(prs));
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
         fl90::GATE_OUT.wantGatherE8 = whole && !f8 && PAIR16 && !outBias && fl90::GATE_OUT.want && fl90::GATE_OUT.in &&
                                       fl90::GATE_OUT.k8 && fl90::GATE_OUT.q8 && lfmath::allowApprox() &&
