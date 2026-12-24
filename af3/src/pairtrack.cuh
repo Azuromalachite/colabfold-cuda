@@ -2433,13 +2433,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         static const bool q8on = true;
         if (fl90::GATE_OUT.want && (q8on || fl90::q16PreWant(n, heads, D, false))) fl90::GATE_OUT.qs = 1.f / sqrtf((float)D) * LOG2E;
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
-        // On sm_120, use gridInAt<16, 16, 128> (256 rows/block, 16-col stages, 74 KB SMEM) once the launch fills at least
-        // one full wave of SMs, matching af2/src/evoformer.cuh (bit-identical; --define=LF_GRID_IN_WIDE=0 disables).
+        // On sm_120, use gridInAt<16, 16, 128> (256 rows/block, 16-col stages, 74 KB SMEM) once the launch has at least
+        // 3.5 waves of wide blocks (avoids short-length thin-tail wave quantization at 221/256/300 on 170 SMs; --define=LF_GRID_IN_WIDE=0 disables).
 #ifndef LF_GRID_IN_WIDE
 #define LF_GRID_IN_WIDE 1
 #endif
         static const int gridInSms = [] { int dev, s = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-        auto wideInFor = [&](size_t rowsN) { return LF_GRID_IN_WIDE && ccMajor() == 12 && (rowsN + 255) / 256 >= (size_t)gridInSms; };
+        auto wideInFor = [&](size_t rowsN) { return LF_GRID_IN_WIDE && ccOf() == 120 && ((rowsN + 255) / 256) * 2 >= (size_t)gridInSms * 7; };
         if (fusedRowGin && whole) {
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = tout90::FUSE_GIN.k8;
