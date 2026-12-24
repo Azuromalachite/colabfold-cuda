@@ -61,16 +61,25 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
                                std::vector<double>& xtOut, std::vector<double>& gmOut) {
   SymReport rep;
   const int D = P.dense, m = (int)keep.size();
-  // the chains, in P's order
-  std::vector<int> chainOf(P.n), first, count, ent;
+  // the chains, in P's order, and each chain's existing atom slots (flat, matching Boltz-2's atom_idx + offset)
+  std::vector<int> chainOf(P.n), count, ent;
+  std::vector<std::vector<size_t>> chainSlots;
+  std::vector<size_t> atomInChain((size_t)P.n * D, 0);
   for (int t = 0; t < P.n; ++t) {
-    if (t == 0 || P.asym[t] != P.asym[t - 1]) { first.push_back(t); count.push_back(0); ent.push_back(P.ent[t]); }
-    chainOf[t] = (int)first.size() - 1;
-    for (int s = 0; s < D; ++s) count.back() += !P.name[(size_t)t * D + s].empty();
+    if (t == 0 || P.asym[t] != P.asym[t - 1]) { count.push_back(0); ent.push_back(P.ent[t]); chainSlots.emplace_back(); }
+    chainOf[t] = (int)count.size() - 1;
+    for (int s = 0; s < D; ++s) {
+      const size_t slot = (size_t)t * D + s;
+      if (!P.name[slot].empty()) {
+        atomInChain[slot] = chainSlots.back().size();
+        chainSlots.back().push_back(slot);
+        ++count.back();
+      }
+    }
   }
-  const int nc = (int)first.size();
-  // the crop's atoms, in its order: the crop slot, and the chain, the token's place in it, the slot
-  struct At { size_t slot; int chain, u, s; };
+  const int nc = (int)count.size();
+  // the crop's atoms, in its order: the crop slot, its chain, its flat index within the chain, the dense slot
+  struct At { size_t slot; int chain; size_t inChain; int s; };
   std::vector<At> atoms;
   std::vector<char> inCrop(nc, 0);
   std::vector<size_t> tokenStart(m + 1, 0);
@@ -78,12 +87,14 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
     const int t = keep[k], c = chainOf[t];
     inCrop[c] = 1;
     tokenStart[k] = atoms.size();
-    for (int s = 0; s < D; ++s)
-      if (!P.name[(size_t)t * D + s].empty()) atoms.push_back({(size_t)k * D + s, c, t - first[c], s});
+    for (int s = 0; s < D; ++s) {
+      const size_t slot = (size_t)t * D + s;
+      if (!P.name[slot].empty()) atoms.push_back({(size_t)k * D + s, c, atomInChain[slot], s});
+    }
   }
   tokenStart[m] = atoms.size();
   const size_t A = atoms.size();
-  auto source = [&](const At& a, int to) { return (size_t)(first[to] + a.u) * D + a.s; };
+  auto source = [&](const At& a, int to) { return chainSlots[to][a.inChain]; };
   // the combinations: product over the crop's chains of their swaps
   std::vector<int> cropChains; for (int c = 0; c < nc; ++c) if (inCrop[c]) cropChains.push_back(c);
   std::vector<std::vector<int>> options;
