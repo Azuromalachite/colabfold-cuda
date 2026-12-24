@@ -63,7 +63,7 @@ inline void structureTokens(std::vector<Row>& rows) {
           float dx=rows[q].origin[d]-rows[i].origin[d];
           d2+=dx*dx;
         }
-        distances[i-1]={rows[q].valid && rows[i].valid ? d2 : INFINITY,i};
+        distances[i-1]={rows[q].valid && rows[i].valid ? (i == q ? -1.f : d2) : INFINITY,i};
       }
       std::partial_sort(distances.begin(),distances.begin()+k,distances.end());
       if (!rows[q].valid) distances[0].second=q;
