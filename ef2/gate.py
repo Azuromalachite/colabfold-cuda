@@ -58,7 +58,7 @@ else:   # (this card's own baseline, else the A100's: gate_baseline.py cuda_base
 SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE"
 # RMSD may move 0.05 A or 1% of itself, whichever is more: the no-template arms are unfolded answers
 # (17-22 A), whose RMSD swings a twentieth of an angstrom with an f16 path's rounding; pLDDT 0.5 points
-TOL_RMSD, TOL_RMSD_REL, TOL_PLDDT = 0.05, 0.01, 0.5
+TOL_RMSD, TOL_RMSD_REL, TOL_PLDDT, TOL_PTM = 0.05, 0.01, 0.5, 0.01
 # atoms, and the Evoformer's pair (the seam a kernel change reaches first): on an unconverged fold
 # (1BRS from its sequences, pLDDT 36) the structure module turns a 3e-4 change in its input into
 # 4e-3 in its atoms, so atoms alone cannot tell a reordered sum from a defect there
@@ -105,9 +105,11 @@ def run_fold(name, inputs, ref, codes=None):
         os.remove(pdb)
     p = subprocess.run([os.path.join(REPO, "cf-ef2"), f"--out={pdb}", *inputs], capture_output=True, text=True)
     text = p.stdout + p.stderr
-    m = re.search(r"mean pLDDT ([\d.]+)\s+pTM ([\d.nan]+)", text)
+    m = re.search(r"mean pLDDT ([\d.]+)\s+pTM (\S+)", text)
     if p.returncode or not m or not os.path.exists(pdb):
         return {"error": text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"}
+    if not re.fullmatch(r"\d+(?:\.\d+)?", m.group(2)):
+        return {"error": f"invalid pTM {m.group(2)}"}
     rmsd = None
     if ref:
         s = subprocess.run([sys.executable, os.path.join(REPO, "af3", "score.py"), pdb, *ref],
@@ -255,6 +257,8 @@ def main():
                 verdict, failed = "FAILED: " + got["error"], failed + 1
             elif want and not write:
                 ok = abs(got["plddt"] - want["plddt"]) <= TOL_PLDDT
+                if want.get("ptm") is not None:
+                    ok = ok and abs(float(got["ptm"]) - float(want["ptm"])) <= TOL_PTM
                 if want.get("rmsd") is not None:
                     ok = ok and got["rmsd"] is not None and abs(got["rmsd"] - want["rmsd"]) <= max(TOL_RMSD, TOL_RMSD_REL * want["rmsd"])
                 for cls in ("ligand", "nucleic"):        # bond rms may move 0.01 A
