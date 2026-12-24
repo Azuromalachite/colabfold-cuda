@@ -47,14 +47,26 @@ inline void svd3(const double C[3][3], double U[3][3], double S[3], double V[3][
   double Vs[3][3];
   for (int k = 0; k < 3; ++k) { S[k] = std::sqrt(std::max(0.0, A[o[k]][o[k]])); for (int i = 0; i < 3; ++i) Vs[i][k] = V[i][o[k]]; }
   for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) V[i][k] = Vs[i][k];
+  for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) U[i][k] = 0;
   for (int k = 0; k < 3; ++k) {
     double u[3] = {0, 0, 0};
     for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) u[i] += C[i][j] * V[j][k];
     double nu = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
-    if (nu < 1e-12) {   // (a degenerate direction: the cross of the other two)
-      const int a = (k + 1) % 3, b = (k + 2) % 3;
-      u[0] = U[1][a] * U[2][b] - U[2][a] * U[1][b]; u[1] = U[2][a] * U[0][b] - U[0][a] * U[2][b]; u[2] = U[0][a] * U[1][b] - U[1][a] * U[0][b];
-      nu = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+    if (nu < 1e-12) {   // (a degenerate direction: complete an orthonormal basis from earlier columns)
+      if (k == 0) {
+        u[0] = 1; u[1] = 0; u[2] = 0; nu = 1;
+      } else if (k == 1) {
+        const double e[3] = {std::fabs(U[0][0]) < 0.9 ? 1.0 : 0.0, std::fabs(U[0][0]) < 0.9 ? 0.0 : 1.0, 0.0};
+        u[0] = U[1][0] * e[2] - U[2][0] * e[1];
+        u[1] = U[2][0] * e[0] - U[0][0] * e[2];
+        u[2] = U[0][0] * e[1] - U[1][0] * e[0];
+        nu = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+      } else {
+        u[0] = U[1][0] * U[2][1] - U[2][0] * U[1][1];
+        u[1] = U[2][0] * U[0][1] - U[0][0] * U[2][1];
+        u[2] = U[0][0] * U[1][1] - U[1][0] * U[0][1];
+        nu = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+      }
     }
     for (int i = 0; i < 3; ++i) U[i][k] = u[i] / nu;
   }
@@ -65,6 +77,10 @@ inline void rmsAlign(const std::vector<std::array<double, 3>>& fixed, const std:
                      double mm[3], double R[3][3], double mf[3]) {
   const size_t n = fixed.size();
   for (int q = 0; q < 3; ++q) { mm[q] = 0; mf[q] = 0; }
+  if (n == 0) {
+    for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) R[i][k] = i == k ? 1.0 : 0.0;
+    return;
+  }
   for (size_t i = 0; i < n; ++i) for (int q = 0; q < 3; ++q) { mm[q] += moving[i][q] / n; mf[q] += fixed[i][q] / n; }
   double C[3][3] = {{0}};
   for (size_t a = 0; a < n; ++a) for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) C[i][k] += (moving[a][i] - mm[i]) * (fixed[a][k] - mf[k]);
