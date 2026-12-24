@@ -155,10 +155,15 @@ __global__ void qkNormRopeK(float* __restrict__ qkv, const float* __restrict__ q
   float v = threadIdx.x < D ? p[threadIdx.x] : 0.f;
   float sum = v * v;
   for (int o = 16; o; o >>= 1) sum += __shfl_down_sync(0xffffffff, sum, o);
-  __shared__ float red[2];
+  __shared__ float red[32];
   if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sum;
   __syncthreads();
-  if (!threadIdx.x) red[0] = rsqrtf((red[0] + (D > 32 ? red[1] : 0.f)) / (float)D + eps);
+  if (!threadIdx.x) {
+    float tot = 0.f;
+    const int nwarps = (blockDim.x + 31) / 32;
+    for (int w = 0; w < nwarps; ++w) tot += red[w];
+    red[0] = rsqrtf(tot / (float)D + eps);
+  }
   __syncthreads();
   if (threadIdx.x < D) s[threadIdx.x] = v * red[0] * scale[threadIdx.x];
   __syncthreads();
@@ -201,17 +206,17 @@ __global__ void attnK(const float* __restrict__ qkv, const float* __restrict__ K
     for (int idx = d; idx < n * D; idx += D)        // (coalesced: a whole key's row across the D threads)
       Ks[(idx / D) * (D + 1) + idx % D] = K[(size_t)(k0 + idx / D) * kStride + (size_t)kh * D + idx % D];
     __syncthreads();
-    if (d < n) {
+    for (int j = d; j < n; j += D) {
       float dot = 0.f;
-      for (int t = 0; t < D; ++t) dot += qs[t] * Ks[d * (D + 1) + t];
-      sc[d] = dot * scale;
+      for (int t = 0; t < D; ++t) dot += qs[t] * Ks[j * (D + 1) + t];
+      sc[j] = dot * scale;
     }
     __syncthreads();
     float tm = -INFINITY;                           // (every thread scans the tile: a broadcast read, no reduction)
     for (int i = 0; i < n; ++i) tm = fmaxf(tm, sc[i]);
     float mNew = fmaxf(m, tm);
     __syncthreads();                                // (every thread has read sc before it becomes the weights)
-    if (d < n) sc[d] = __expf(sc[d] - mNew);
+    for (int j = d; j < n; j += D) sc[j] = __expf(sc[j] - mNew);
     __syncthreads();
     float corr = __expf(m - mNew);
     acc *= corr; l *= corr; m = mNew;
