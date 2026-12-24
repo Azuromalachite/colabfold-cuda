@@ -141,6 +141,9 @@ def run(name, model, inputs, fold, ref, codes=None):
     if ref:
         s = subprocess.run([sys.executable, os.path.join(HERE, "score.py"), pdb, *ref], capture_output=True, text=True)
         r = re.search(r"CA RMSD ([\d.]+) A", s.stdout)
+        if s.returncode or not r:
+            detail = (s.stdout + s.stderr).strip().splitlines()
+            return {"error": "unscored: " + (detail[-1] if detail else f"exit {s.returncode}")}
     timing = re.search(r"total ([\d.]+) ms", text)
     got = {"rmsd": float(r.group(1)) if r else None, "plddt": float(m.group(1)), "ptm": m.group(2),
            "ms": float(timing.group(1)) if timing else None}
@@ -152,9 +155,12 @@ def run(name, model, inputs, fold, ref, codes=None):
             return {"error": "the binder was not standardised as Boltz-2 does it"}
         got["affinity"], got["binder"] = float(a.group(1)), float(a.group(2))
     if codes is not None:
-        b = subprocess.run([sys.executable, os.path.join(HERE, "bonds.py"), pdb, codes], capture_output=True, text=True).stdout
+        b = subprocess.run([sys.executable, os.path.join(HERE, "bonds.py"), pdb, codes], capture_output=True, text=True)
+        if b.returncode:
+            detail = (b.stdout + b.stderr).strip().splitlines()
+            return {"error": "bonds failed: " + (detail[-1] if detail else f"exit {b.returncode}")}
         for cls in ("ligand", "nucleic"):
-            v = re.search(cls + r" ([\d.]+)", b)
+            v = re.search(cls + r" ([\d.]+)", b.stdout)
             if v: got[cls] = float(v.group(1))
     return got
 
@@ -328,8 +334,9 @@ def main():
         extra = "".join(f"{cls} {got[cls]:.3f}  " for cls in ("ligand", "nucleic") if cls in got)
         if "affinity" in got: extra += f"log10 IC50 {got['affinity']:.4f}  p {got['binder']:.4f}  "
         rmsd = f"RMSD {got['rmsd']:.3f} A  " if got.get("rmsd") is not None else "RMSD   -      "
+        ms = f"{got['ms']:7.1f} ms  " if got.get("ms") is not None else "   -    ms  "
         line = (f"{name:22s} " + (f"{rmsd}pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {extra}"
-                                   f"{got['ms']:7.1f} ms  " if "error" not in got else "") + verdict)
+                                   f"{ms}" if "error" not in got else "") + verdict)
         print(line, flush=True)
     if not only or "defaults" in only:
         problem = run_defaults_rows()
@@ -348,8 +355,11 @@ def main():
     if not only or "batch" in only:
         failed += batch_arm()
     if write:
-        json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True)
-        print(f"wrote {BASELINE}")
+        if failed:
+            print(f"not writing {BASELINE} ({failed} case(s) failed)")
+        else:
+            json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True, allow_nan=False)
+            print(f"wrote {BASELINE}")
     if failed:
         print(f"{failed} case(s) failed")
         sys.exit(1)
