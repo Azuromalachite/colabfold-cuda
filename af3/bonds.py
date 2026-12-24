@@ -82,6 +82,11 @@ def ccd_url(code):
     return f"https://files.rcsb.org/ligands/download/{upper}.cif"
 
 
+def unquote_cif(v):
+    """Strip one matching pair of outer mmCIF quotes without truncating unquoted primed names like C1'."""
+    return v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"') else v
+
+
 def loop_of(text, prefix):
     """The column names of an mmCIF category and its rows - a one-row category is written unlooped (an ion's)."""
     columns, rows, single = [], [], {}
@@ -105,7 +110,7 @@ def loop_of(text, prefix):
             continue
         if t.startswith("_"):
             break
-        fields = [re.sub(r"^['\"]|['\"]$", "", v) for v in re.findall(r"'[^']*'|\"[^\"]*\"|\S+", t)]
+        fields = [unquote_cif(v) for v in re.findall(r"'[^']*'|\"[^\"]*\"|\S+", t)]
         if len(fields) != len(columns):         # a row is one line with every column
             if in_body:
                 break
@@ -113,7 +118,7 @@ def loop_of(text, prefix):
         in_body = True
         rows.append(fields)
     if not rows and single:
-        rows.append([re.sub(r"^['\"]|['\"]$", "", single.get(c, "")) for c in columns])
+        rows.append([unquote_cif(single.get(c, "")) for c in columns])
     return columns, rows
 
 
