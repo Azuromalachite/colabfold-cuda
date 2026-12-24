@@ -124,7 +124,10 @@ inline std::vector<int> capAtoms(const of3::Layout& L, const std::vector<int>& k
   auto cAtom = [&](int t) { return L.atomized[t] ? L.start[t] : L.lddtRep[t]; };
   auto resolved = [&](int t) { const int a = cAtom(t); return a >= 0 && gm[a] > 0; };
   double c[3] = {0, 0, 0}; bool cOk = true;
-  if (centre >= 0) { for (int q = 0; q < 3; ++q) c[q] = xt[(size_t)cAtom(centre) * 3 + q]; }
+  if (centre >= 0) {
+    if (centre >= L.n || !resolved(centre)) cOk = false;
+    else for (int q = 0; q < 3; ++q) c[q] = xt[(size_t)cAtom(centre) * 3 + q];
+  }
   else for (int t : keep) { if (!resolved(t)) { cOk = false; break; } for (int q = 0; q < 3; ++q) c[q] += xt[(size_t)cAtom(t) * 3 + q] / keep.size(); }
   std::vector<std::pair<double, size_t>> by;
   for (size_t k = 0; k < keep.size(); ++k) {
