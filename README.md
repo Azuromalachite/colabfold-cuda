@@ -13,6 +13,9 @@ AlphaFold 3 lineage) on an A100 and a GH200.
 These are the native backends of [LocalFold](https://github.com/sokrypton/localfold), whose
 [web page](https://localfold.org) and Colab notebook fold through them. This repository also stands alone.
 
+**[Support ColabFold CUDA on Buy Me a Coffee](https://buymeacoffee.com/sokrypton)**.
+Contributions help cover GPU time and token credits for the coding agents.
+
 Implementing everything in standalone C++ and CUDA, dropping Python, JAX and PyTorch altogether, grew out of
 discussions with [Milot Mirdita](https://github.com/milot-mirdita) and
 [Christian Dallago](https://github.com/sacdallago), and we all converged on it. Their own Pallas and CUDA
