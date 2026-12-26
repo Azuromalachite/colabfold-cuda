@@ -77,6 +77,17 @@ inline bool runLinear(const half* X, half* Y, size_t rows, int inK, int outN, co
   return launchGemm(x8, sfX, we->w8, we->sf, Y, M, outN, inK, Mp, we->Np, outN, alpha, ovf, STREAM);
 }
 
+#if LF_DT_QKV12
+inline bool runQkv16(const half* x, half* y, size_t rows, int K, int N, const std::string& wName) {
+  static LF_TLS int asked = 0;      // (ready() loads kernels: not inside a capture)
+  if (ccOf() != 120 || rows > 7100 || SCRATCH_DIRECT || !bf16Kernels() || ptc::f16WeightDropBits(3) != 0 || (((uintptr_t)x | (uintptr_t)y) & 15) ||
+      lenW(wName) != (size_t)K * N || (!asked && capturingNow())) return false;
+  asked = 1;
+  if (!takesQkv16((int)rows, N, K) || !roomFor((size_t)K * N * 2)) return false;      // (a second copy of the weight, 113 MB over the 24 blocks)
+  return launchQkv16(x, ptc::kMajor(Wh(wName), K, N), y, (int)rows, N, K, STREAM);
+}
+#endif
+
 // Hybrid QKVg: Q+K (cols [0 .. 2*Wd)) run in exact FP16 (CUBLAS_COMPUTE_32F, mirroring Hopper AF3_QKV_HYB),
 // while V+G (cols [2*Wd .. 4*Wd)) run on MXFP8 with row stride 4*Wd (zero weight copies, zero output copies).
 inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, const std::string& wqName) {

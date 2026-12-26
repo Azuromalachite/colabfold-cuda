@@ -5,6 +5,7 @@
 #if LF_MXFP8_DIFF_SM12
 #include <cuda.h>
 #include <cuda_fp8.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include "tu_common.cuh"
@@ -64,6 +65,10 @@ __device__ __forceinline__ void mx8(float* c, const uint32_t* a, uint32_t b0, ui
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%11,0}, %12, {%11,0};\n"
       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "n"(BID), "r"(sfb));
+}
+__device__ __forceinline__ void mf16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 #endif
 
@@ -167,7 +172,8 @@ quantUpSwigluWK(const half* __restrict__ w1, uint8_t* __restrict__ w8, uint32_t*
 template <int BM, int BN, int BK, int ST>
 constexpr size_t gemmSmem() { return (size_t)(8 * BK) + (size_t)ST * (BM + BN) * BK + 2 * ST * 8; }
 
-template <int BM, int BN, int BK, int WM_W, int WN_W, int ST, int MINB, int GRP>
+// F16: the same tiles on f16 operands, K and BK in bytes, f32 sums in K order (cuBLAS's f16 GEMM to the bit); no scales, ovf not read
+template <int BM, int BN, int BK, int WM_W, int WN_W, int ST, int MINB, int GRP, bool F16 = false>
 __global__ void __launch_bounds__(WM_W * WN_W * 32, MINB)
 mx8DiffGemmK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CUtensorMap tmB,
              const uint32_t* __restrict__ sfA, const uint32_t* __restrict__ sfB,
@@ -222,9 +228,9 @@ mx8DiffGemmK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) dstB[nt] = __ldg(pB + nt * 8);
   };
-  loadSF(0, sA, sB);
+  if constexpr (!F16) loadSF(0, sA, sB);
   const int nk128 = K >> 7;
-  if (1 < nk128) loadSF(1, sA_next, sB_next);
+  if constexpr (!F16) if (1 < nk128) loadSF(1, sA_next, sB_next);
 
   float af[MT][NT][4];
 #pragma unroll
@@ -277,7 +283,12 @@ mx8DiffGemmK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) ldsm4(aReg[nxt][mt], aT + offA(mt, kk + 1));
       }
-      if constexpr (BK == 64) {
+      if constexpr (F16) {
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+          for (int nt = 0; nt < NT; ++nt) mf16(af[mt][nt], aReg[cur][mt], bReg[cur][nt][0], bReg[cur][nt][1]);
+      } else if constexpr (BK == 64) {
         if (bidBase == 0) {
 #pragma unroll
           for (int mt = 0; mt < MT; ++mt)
@@ -311,7 +322,7 @@ mx8DiffGemmK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
     __syncwarp();
     if (lane == 0) mb_arrive(bars + 8 * (ST + s));
     const bool advanceSF = (BK == 128) || ((kt & 1) == 1);
-    if (advanceSF) {
+    if constexpr (!F16) if (advanceSF) {
       const int nextKb = (BK == 128) ? (kt + 1) : ((kt >> 1) + 1);
       if (nextKb < nk128) {
 #pragma unroll
@@ -340,7 +351,7 @@ mx8DiffGemmK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
       pk[mt][nt][0] = u0; pk[mt][nt][1] = u1;
     }
   }
-  if (__any_sync(~0u, bad) && lane == 0 && ovf) atomicExch(ovf, 1u);
+  if constexpr (!F16) if (__any_sync(~0u, bad) && lane == 0 && ovf) atomicExch(ovf, 1u);
   __syncthreads();
   const uint32_t sw = sbase + (uint32_t)(warp * WM * PITCH);
 #pragma unroll
@@ -385,7 +396,8 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
   const uint32_t bars = sbase + (uint32_t)(ST * STG);
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wm = warp >> 1, wn = warp & 1;
-  const int gridM = Mp / BM, gridN = I / 64;
+  constexpr bool RAG = 128 % BM != 0;      // (a tile of 96 rows: the last may end past Mp, the end of the scales)
+  const int gridM = RAG ? (M + BM - 1) / BM : Mp / BM, gridN = I / 64;
   const int lin = (int)blockIdx.x;
   const int grpTiles = GRP * gridN;
   const int grpId = lin / grpTiles, grpRem = lin - grpId * grpTiles;
@@ -413,10 +425,10 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
   const int rA_base = m0 + wm * WM + g + ((lane & 1) << 3);
   const int rB_base = n0 + wn * WN + g;
   auto loadSF = [&](int kb, uint32_t* dstA, uint32_t* dstB) {
-    const uint32_t* pA = sfA + (size_t)kb * Mp + rA_base;
+    const uint32_t* pA = sfA + (size_t)kb * Mp;
     const uint32_t* pB = sfB + (size_t)kb * Np + rB_base;
 #pragma unroll
-    for (int mt = 0; mt < MT; ++mt) dstA[mt] = __ldg(pA + mt * 16);
+    for (int mt = 0; mt < MT; ++mt) dstA[mt] = __ldg(pA + (RAG ? min(rA_base + mt * 16, Mp - 1) : rA_base + mt * 16));
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) dstB[nt] = __ldg(pB + nt * 8);
   };
@@ -586,7 +598,7 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
   }
   __syncthreads();
   uint16_t* sfG16 = reinterpret_cast<uint16_t*>(sfG + (size_t)(bn >> 1) * Mp);
-  for (int r = tid; r < BM; r += NW * 32) {
+  for (int r = tid; r < BM && (!RAG || m0 + r < Mp); r += NW * 32) {
     const uint16_t pair = (uint16_t)sScale[r * 2] | ((uint16_t)sScale[r * 2 + 1] << 8);
     sfG16[(size_t)(m0 + r) * 2 + (bn & 1)] = pair;
   }
@@ -598,6 +610,21 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
 static constexpr size_t SM_2CTA = gemmSmem<128, 128, 64, 3>();           // 49,712 B <= 50,176 B (2 CTAs/SM)
 static constexpr size_t SM_BK128 = gemmSmem<128, 128, 128, 3>();         // 99,376 B <= 101,376 B (1 CTA/SM)
 static_assert(SM_2CTA <= 50176 && SM_BK128 <= 101376, "sm_120 smem budget");
+
+// Blocks fill the SMs in waves, so a product whose last wave is mostly empty takes the tile that fits. Measured on 70 SMs (RTX PRO 4000).
+#ifndef LF_MX8_DOWN12
+#define LF_MX8_DOWN12 1      // 0: launchGemm's 128 x 128 tiles alone
+#endif
+#ifndef LF_MX8_UP12
+#define LF_MX8_UP12 1        // 0: launchUpSwiglu's 128 x 128 tiles alone
+#endif
+static bool sms70() {
+  static const bool on = [] { int d = 0, n = 0; return cudaGetDevice(&d) == cudaSuccess && cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d) == cudaSuccess && n == 70; }();
+  return on;
+}
+// a product's cost on 70 SMs: `one` a wave of a block an SM; with two blocks an SM `two` a full wave of 140 and `half` a last one of 70 or fewer
+static int waveCost(int tiles, int one) { return (tiles + 69) / 70 * one; }
+static int pairCost(int tiles, int two, int half) { const int w = (tiles + 69) / 70; return w / 2 * two + w % 2 * half; }
 
 static bool encode2D(CUtensorMap* m, const void* p, int K, int rows, uint32_t boxK, uint32_t boxR) {
   auto fn = lf_tu::tmaEncoder();
@@ -618,6 +645,19 @@ bool ready() {
   if (!lf_tu::tmaEncoder()) return false;
   auto g2 = mx8DiffGemmK<128, 128, 64, 2, 2, 3, 2, 4>;
   auto g1 = mx8DiffGemmK<128, 128, 128, 2, 4, 3, 1, 4>;
+#if LF_MX8_DOWN12
+  if (cudaFuncSetAttribute(mx8DiffGemmK<128, 96, 128, 4, 2, 3, 1, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<128, 96, 128, 3>()) != cudaSuccess ||
+      cudaFuncSetAttribute(mx8DiffGemmK<128, 96, 64, 2, 2, 3, 2, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<128, 96, 64, 3>()) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+#endif
+#if LF_MX8_UP12
+  if (cudaFuncSetAttribute(mx8UpSwigluK<96, 64, 2, 3, 2, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<96, 128, 64, 3>()) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+#endif
   auto u2 = mx8UpSwigluK<128, 64, 2, 3, 2, 4>;
   auto u1 = mx8UpSwigluK<128, 128, 4, 3, 1, 4>;
   if (cudaFuncGetAttributes(&a, g2) != cudaSuccess || cudaFuncGetAttributes(&a, g1) != cudaSuccess ||
@@ -658,8 +698,27 @@ bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const
   // Microbench-proven optimal split (Job 6874): 2-CTA BK64 for large grids (tiles >= 256: 584 TF @ L=1400),
   // 8-warp BK128 for small grids (L=400 Down/Out/VG: 335 TF beats 64x128 & 2-CTA!).
   const int tiles = ((M + 127) / 128) * ((N + 127) / 128);
-  const bool use2cta = tiles >= 256;
+  bool use2cta = tiles >= 256;
   CUtensorMap tmA, tmB;
+#if LF_MX8_DOWN12
+  // The transition's down product, 1,536 -> 768, 236 to 7,000 rows: 9 to 20% less where the rule leaves today's tile, never more. 96
+  // columns for 128 where that saves a wave: one block an SM (200 tokens: 64 of them for 48) or two (400 tokens: 128 in one wave of 140)
+  if (N == 768 && K == 1536 && sms70()) {
+    const int t96 = (M + 127) / 128 * (N / 96), one128 = waveCost(tiles, 22), two128 = pairCost(tiles, 42, 25);
+    const int one96 = waveCost(t96, 19), two96 = pairCost(t96, 32, 26), best = std::min({one128, two128, one96, two96});
+    if (best == one96 || best == two96) {
+      const bool two = best != one96;
+      const uint32_t k = two ? 64u : 128u;
+      if (!encode2D(&tmA, x8, K, M, k, 128u) || !encode2D(&tmB, w8, K, N, k, 96u)) return false;
+      if (two) mx8DiffGemmK<128, 96, 64, 2, 2, 3, 2, 4><<<(unsigned)t96, 128, gemmSmem<128, 96, 64, 3>(), stream>>>(
+          tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+      else mx8DiffGemmK<128, 96, 128, 4, 2, 3, 1, 4><<<(unsigned)t96, 256, gemmSmem<128, 96, 128, 3>(), stream>>>(
+          tmA, tmB, sfX, sfW, Y, M, N, K, Mp, Np, ldy, alpha, ovf);
+      return true;
+    }
+    use2cta = best == two128;
+  }
+#endif
   const uint32_t boxK = use2cta ? 64u : 128u;
   if (!encode2D(&tmA, x8, K, M, boxK, 128u) || !encode2D(&tmB, w8, K, N, boxK, 128u)) return false;
   if (use2cta) {
@@ -672,12 +731,54 @@ bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const
   return true;
 }
 
+#if LF_DT_QKV12
+// 0: cuBLASLt's tile. Tiles of 128 x 192 (costs of a wave: 147 for cuBLASLt's 100 at 128 x 128 and 180 at 256 x 128) or, from 2,800 rows, 128 x 256
+static int qkv16Cols(int M, int N, int K) {
+  if (N != 3072 || K != 768 || M < 256 || M > 7100 || !sms70()) return 0;
+  const int m = (M + 127) / 128, own = std::min(waveCost(m * 24, 100), waveCost(m * 12, 180));
+  if (M > 2800) return waveCost(m * 12, 177) <= waveCost(m * 24, 100) ? 256 : 0;
+  return waveCost(m * 16, 147) < own ? 192 : 0;
+}
+bool takesQkv16(int M, int N, int K) {
+  if (!qkv16Cols(M, N, K)) return false;
+  static const bool ok = ready() &&
+      cudaFuncSetAttribute(mx8DiffGemmK<128, 192, 128, 2, 4, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<128, 192, 128, 2>()) == cudaSuccess &&
+      cudaFuncSetAttribute(mx8DiffGemmK<128, 256, 128, 2, 4, 2, 1, 4, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)gemmSmem<128, 256, 128, 2>()) == cudaSuccess;
+  return ok;
+}
+bool launchQkv16(const half* x, const half* wt, half* y, int M, int N, int K, cudaStream_t stream) {
+  const int bn = qkv16Cols(M, N, K), tiles = bn ? (M + 127) / 128 * (N / bn) : 0;
+  CUtensorMap tmA, tmB;
+  if (!bn || !encode2D(&tmA, x, 2 * K, M, 128u, 128u) || !encode2D(&tmB, wt, 2 * K, N, 128u, (uint32_t)bn)) return false;
+  if (bn == 192) mx8DiffGemmK<128, 192, 128, 2, 4, 2, 1, 4, true><<<(unsigned)tiles, 256, gemmSmem<128, 192, 128, 2>(), stream>>>(
+      tmA, tmB, nullptr, nullptr, y, M, N, 2 * K, 0, 0, N, 1.f, nullptr);
+  else mx8DiffGemmK<128, 256, 128, 2, 4, 2, 1, 4, true><<<(unsigned)tiles, 256, gemmSmem<128, 256, 128, 2>(), stream>>>(
+      tmA, tmB, nullptr, nullptr, y, M, N, 2 * K, 0, 0, N, 1.f, nullptr);
+  return true;
+}
+#endif
+
 bool launchUpSwiglu(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
                     uint8_t* G8, uint32_t* sfG, int M, int I, int K, int Mp, int Np, unsigned* ovf, cudaStream_t stream) {
   // Microbench-proven optimal split (Job 6874): 2-CTA BK64 wins BOTH L=400 (384 tiles, 404 TF) & L=1400 (1320 tiles, 581 TF)!
   const int tiles = (Mp / 128) * (I / 64);
-  const bool use2cta = tiles >= 256;
+  bool use2cta = tiles >= 256;
   CUtensorMap tmA, tmB;
+#if LF_MX8_UP12
+  // The transition's 768 -> 2 x 1,536, 236 to 7,000 rows: 5% less at 200 tokens (96 rows a tile, two blocks an SM), 12% at 1,200 rows
+  // (the chain of two samples at 600: two blocks an SM below 256 tiles too), today's tile where that is the faster one
+  if (I == 1536 && K == 768 && sms70()) {
+    const int t96 = (M + 95) / 96 * (I / 64), one = waveCost(tiles, 13), two = pairCost(tiles, 22, 17);
+    // (96 rows to 1,100 only: at 1,452 to 1,600 they gain 4 to 9% alone, but lose beside another chain of samples)
+    if (M <= 1100 && pairCost(t96, 18, 15) < std::min(one, two)) {
+      if (!encode2D(&tmA, x8, K, M, 64u, 96u) || !encode2D(&tmB, w8, K, 2 * I, 64u, 128u)) return false;
+      mx8UpSwigluK<96, 64, 2, 3, 2, 4><<<(unsigned)t96, 128, gemmSmem<96, 128, 64, 3>(), stream>>>(
+          tmA, tmB, sfX, sfW, G8, sfG, M, I, K, Mp, Np, ovf);
+      return true;
+    }
+    use2cta = two < one;
+  }
+#endif
   const uint32_t boxK = use2cta ? 64u : 128u;
   if (!encode2D(&tmA, x8, K, M, boxK, 128u) || !encode2D(&tmB, w8, K, 2 * I, boxK, 128u)) return false;
   if (use2cta) {

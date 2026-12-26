@@ -4770,6 +4770,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             qDone = true;
           }
         }
+#if LF_MXFP8_DIFF_SM12 && LF_DT_QKV12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        if constexpr (std::is_same_v<T, half>)
+          if (!qDone && !blk16 && !tok && grows && mx8df12::runQkv16(at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq)) qDone = true;
+#endif
         if (!qDone) diffLinear16F<T>(blk16, at(x, C), at(qkvg, 4 * Wd), grows, C, 4 * Wd, wq);
       }
     }

@@ -55,5 +55,16 @@ bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const
 // Eliminates wide[M, 2*I], gated[M, I], swigluK, and quantF16K(gated). Traps non-finite SwiGLU into *ovf.
 bool launchUpSwiglu(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
                     uint8_t* G8, uint32_t* sfG, int M, int I, int K, int Mp, int Np, unsigned* ovf, cudaStream_t stream);
+
+// The token attention's q/k/v/gate product, 768 -> 3,072, in exact f16 (f32 sums, cuBLAS's bytes) on tiles that fill a 70-SM card's waves
+// (RTX PRO 4000): 4% less at 200 tokens, 9% at 1,500 to 1,664 rows, 1 to 6% from 2,800; the rows between keep cuBLASLt's tile.
+// wt: ptc::kMajor's. takesQkv16 false: not this call (never first asked inside a graph capture).
+#ifndef LF_DT_QKV12
+#define LF_DT_QKV12 1        // 0: linear()
+#endif
+#if LF_DT_QKV12
+bool takesQkv16(int M, int N, int K);
+bool launchQkv16(const half* x, const half* wt, half* y, int M, int N, int K, cudaStream_t stream);
+#endif
 }  // namespace mx8df12
 #endif
