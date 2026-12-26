@@ -55,7 +55,7 @@ inline bool tryRow(const half* qkvg, const half* bias, int stride, OT* o,
                    size_t rowStride, size_t posStride,
                    size_t outRowStride, size_t outPosStride, float vScale) {
   if (vScale != 1.f || rowStride != 0u || posStride != 0u) return false;
-  if (n < 128 || n > INT_MAX || rows < 8u || rows > (size_t)INT_MAX ||
+  if (n < 192 || n > INT_MAX || rows < 8u || rows > (size_t)INT_MAX ||
       heads < 1 || heads > 16 || !qkvg || !bias || !o ||
       stride < n || (stride & 7) != 0 || !std::isfinite(scale))
     return false;
@@ -89,7 +89,7 @@ template <class OT>
 inline bool tryCol(const half* qkvg, OT* o, int n, int heads, size_t rows, float scale,
                    size_t rowStride, size_t posStride,
                    size_t outRowStride, size_t outPosStride) {
-  if (n < 128 || n > INT_MAX || rows < 8u || rows > (size_t)INT_MAX ||
+  if (n < 192 || n > INT_MAX || rows < 8u || rows > (size_t)INT_MAX ||
       heads < 1 || heads > 16 || !qkvg || !o || !std::isfinite(scale))
     return false;
   if (!ready()) return false;
