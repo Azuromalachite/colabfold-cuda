@@ -10,7 +10,9 @@
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include <algorithm>
 #include <map>
+#include <type_traits>
 
 namespace mpwa90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -22,6 +24,18 @@ namespace mpwa90 {
 #ifndef LF_MPWA_WS
 #define LF_MPWA_WS 1
 #endif
+
+#ifndef LF_MPWA_FLAT_OUT
+#define LF_MPWA_FLAT_OUT 1
+#endif
+
+// Only the output projection sees dense [8][sc][n][32] heads and independent
+// residual rows. Tile sc*n together, with one 64-row tail per chunk. Each CTA
+// stages W before its two warpgroups check for work, so omit empty CTAs too.
+inline int outputGrid(int sm, int Cm, int sc, int n) {
+  const int grid = sm * (Cm == 64 ? 3 : 2);
+  return LF_MPWA_FLAT_OUT ? (int)std::min<size_t>(grid, ((size_t)sc * n + 127) / 128) : grid;
+}
 
 #define MP90_DEVI __device__ __forceinline__
 
@@ -1007,6 +1021,18 @@ pwa90ResVWs_K(const __grid_constant__ PwaParams p, int chunks) {
 #endif
 }
 
+// A flat tile can cross a sequence boundary. Keep the head stride S*n in
+// both layouts and use a wide index for the product and the final tail.
+using OutRow = std::conditional_t<LF_MPWA_FLAT_OUT != 0, size_t, int>;
+struct OutTiles {
+  const OutRow limit, jt, count;
+  MP90_DEVI OutTiles(int S, int n)
+      : limit(LF_MPWA_FLAT_OUT ? (size_t)S * n : n), jt((limit + 63) >> 6),
+        count(LF_MPWA_FLAT_OUT ? jt : S * jt) {}
+  MP90_DEVI int seq(OutRow tile) const { return LF_MPWA_FLAT_OUT ? 0 : tile / jt; }
+  MP90_DEVI OutRow start(OutRow tile) const { return (LF_MPWA_FLAT_OUT ? tile : tile % jt) * 64; }
+};
+
 // Kernel 3: msaOut8K<CM>
 // Reads contiguous out8 [8][S][n][32] e4m3, multiplies by W_out (e4m3 SW128B in SMEM), residual-adds to t.msa [S][n][CM] f32.
 template <int CM>
@@ -1032,16 +1058,16 @@ msaOut8K(const uint8_t* __restrict__ out8, const uint8_t* __restrict__ WoutSw,
   uint8_t* myX1 = myX0 + 8192;
   const uint32_t x0U = smem_u32(myX0), x1U = smem_u32(myX1);
   const uint32_t w0U = smem_u32(sW),   w1U = smem_u32(sW + WHALF);
-  const int jt = (n + 63) >> 6;
-  const int totalTiles = S * jt;
+  const OutTiles tiles(S, n);
   const int nWGs = gridDim.x * 2;
   const int wgId = blockIdx.x * 2 + wg;
 
   const int rLd = ltid >> 1, halfD = ltid & 1;
 
-  for (int tile = wgId; tile < totalTiles; tile += nWGs) {
-    const int s = tile / jt, j0 = (tile % jt) * 64;
-    const bool okLd = (j0 + rLd) < n;
+  for (OutRow tile = wgId; tile < tiles.count; tile += nWGs) {
+    const int s = tiles.seq(tile);
+    const OutRow j0 = tiles.start(tile);
+    const bool okLd = (j0 + rLd) < tiles.limit;
 #pragma unroll
     for (int h = 0; h < 4; ++h) {
       uint4 v = okLd ? __ldg(reinterpret_cast<const uint4*>(out8 + (((size_t)h * S + s) * n + j0 + rLd) * D + halfD * 16))
@@ -1081,8 +1107,8 @@ msaOut8K(const uint8_t* __restrict__ out8, const uint8_t* __restrict__ WoutSw,
     wgmma_commit();
     wgmma_wait0();
 
-    const int r0 = j0 + wiw * 16 + g, r1 = r0 + 8;
-    if (r0 < n) {
+    const OutRow r0 = j0 + wiw * 16 + g, r1 = r0 + 8;
+    if (r0 < tiles.limit) {
       float* dst = msa + ((size_t)s * n + r0) * CM;
 #pragma unroll
       for (int k = 0; k < CM / 8; ++k) {
@@ -1093,7 +1119,7 @@ msaOut8K(const uint8_t* __restrict__ out8, const uint8_t* __restrict__ WoutSw,
         *reinterpret_cast<float2*>(dst + c) = cur;
       }
     }
-    if (r1 < n) {
+    if (r1 < tiles.limit) {
       float* dst = msa + ((size_t)s * n + r1) * CM;
 #pragma unroll
       for (int k = 0; k < CM / 8; ++k) {
@@ -1191,7 +1217,6 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
   const int chunks = (n + 127) / 128;
   const bool useResV = (chunks <= 8);
   const int gridVg = (Cm == 64) ? (sm * 2) : sm;
-  const int gridOut = (Cm == 64) ? (sm * 3) : (sm * 2);
 
 #if !defined(LF_AF3_MAIN_TU)
   static LF_TLS bool attrSet = false;
@@ -1221,6 +1246,7 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
 
   for (int s0 = 0; s0 < S; s0 += Sc) {
     const int sc = std::min(Sc, S - s0);
+    const int gridOut = outputGrid(sm, Cm, sc, n);
     float* msaC = msa + (size_t)s0 * n * Cm;
     const half* lnC = lnIn ? (lnIn + (size_t)s0 * n * Cm) : nullptr;
     const float* maskC = chaiMask ? (msaMask + (size_t)s0 * n) : nullptr;
@@ -2114,23 +2140,25 @@ msaOut16K(const half* __restrict__ out16, const half* __restrict__ WoutSw,
   uint8_t* myX1 = myX0 + 8192;
   const uint32_t x0U = smem_u32(myX0), x1U = smem_u32(myX1);
   const uint32_t wU  = smem_u32(sW);
-  const int jt = (n + 63) >> 6;
-  const int totalTiles = S * jt;
+  const OutTiles tiles(S, n);
   const int nWGs = gridDim.x * 2;
   const int wgId = blockIdx.x * 2 + wg;
 
   const int rLd = ltid >> 1, halfH = ltid & 1;
 
-  for (int tile = wgId; tile < totalTiles; tile += nWGs) {
-    const int s = tile / jt, j0 = (tile % jt) * 64;
-    const bool okLd = (j0 + rLd) < n;
+  for (OutRow tile = wgId; tile < tiles.count; tile += nWGs) {
+    const int s = tiles.seq(tile);
+    const OutRow j0 = tiles.start(tile);
+    const bool okLd = (j0 + rLd) < tiles.limit;
     float acc[CM / 2];
 
 #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
       const int hBase = pass * 4;
       const uint4 z = make_uint4(0, 0, 0, 0);
-#pragma unroll
+      // Fully unrolling these loads spills with 128 channels and wide row indices.
+      constexpr int loadUnroll = (LF_MPWA_FLAT_OUT && CM == 128) ? 2 : 4;
+#pragma unroll loadUnroll
       for (int q = 0; q < 4; ++q) {
         const uint4 v0 = okLd ? __ldg(reinterpret_cast<const uint4*>(out16 + (((size_t)(hBase + halfH) * S + s) * n + j0 + rLd) * D + q * 8)) : z;
         const uint4 v1 = okLd ? __ldg(reinterpret_cast<const uint4*>(out16 + (((size_t)(hBase + 2 + halfH) * S + s) * n + j0 + rLd) * D + q * 8)) : z;
@@ -2169,8 +2197,8 @@ msaOut16K(const half* __restrict__ out16, const half* __restrict__ WoutSw,
       if (pass == 0) named_bar_sync(1 + wg, 128);
     }
 
-    const int r0 = j0 + wiw * 16 + g, r1 = r0 + 8;
-    if (r0 < n) {
+    const OutRow r0 = j0 + wiw * 16 + g, r1 = r0 + 8;
+    if (r0 < tiles.limit) {
       float* dst = msa + ((size_t)s * n + r0) * CM;
 #pragma unroll
       for (int k = 0; k < CM / 8; ++k) {
@@ -2181,7 +2209,7 @@ msaOut16K(const half* __restrict__ out16, const half* __restrict__ WoutSw,
         *reinterpret_cast<float2*>(dst + c) = cur;
       }
     }
-    if (r1 < n) {
+    if (r1 < tiles.limit) {
       float* dst = msa + ((size_t)s * n + r1) * CM;
 #pragma unroll
       for (int k = 0; k < CM / 8; ++k) {
@@ -2275,7 +2303,6 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
   const bool useResV = (chunks <= 10);
   const bool use4Wg = useResV && (chunks > 5);
   const int gridVg = (Cm == 64) ? (sm * 2) : sm;
-  const int gridOut = (Cm == 64) ? (sm * 3) : (sm * 2);
 
 #if !defined(LF_AF3_MAIN_TU)
   static LF_TLS bool attrSet = false;
@@ -2306,6 +2333,7 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
 
   for (int s0 = 0; s0 < S; s0 += Sc) {
     const int sc = std::min(Sc, S - s0);
+    const int gridOut = outputGrid(sm, Cm, sc, n);
     float* msaC = msa + (size_t)s0 * n * Cm;
     const half* lnC = lnIn ? (lnIn + (size_t)s0 * n * Cm) : nullptr;
     const float* maskC = chaiMask ? (msaMask + (size_t)s0 * n) : nullptr;
