@@ -507,4 +507,28 @@ void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvA
   }
 }
 
+void tu_launchAtomWin6(const half* qg, const float* qBias, const half* kvAtomAll, size_t q1, const half* pairLogitsH, half* out,
+                       int subsets, int ns, float scale, float outScale, const Windows& w, unsigned* ovf, cudaStream_t stream, bool usePdl) {
+  gStream = stream; gPdl = usePdl;
+  constexpr int SMEM = 32768 + 64;
+  static thread_local bool attr = false;
+  if (!attr) {
+    CK(cudaFuncSetAttribute(atomAttWin6K, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+    CK(cudaFuncSetAttribute(atomAttWin6K, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    attr = true;
+  }
+  WinParams p{};
+  cuuint64_t dims[3] = { 256u, (cuuint64_t)w.rows, (cuuint64_t)ns }, strides[2] = { 512u, (cuuint64_t)q1 * 512u };
+  cuuint32_t box[3] = { 64u, 128u, 1u }, elem[3] = { 1u, 1u, 1u };
+  const CUresult r = lf_tu::tmaEncoder()(&p.mKv, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, const_cast<half*>(kvAtomAll), dims, strides, box, elem,
+                                         CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                                         CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (r != CUDA_SUCCESS) { fprintf(stderr, "atomatt90: key and value map encode err %d\n", (int)r); exit(1); }
+  p.qg = qg; p.qBias = qBias; p.plH = pairLogitsH; p.out = out; p.ovf = ovf;
+  p.subsets = subsets; p.kBase = w.kBase; p.kLo = w.kLo; p.kHi = w.kHi; p.scale = scale; p.outScale = outScale;
+  const dim3 grid(2u, (unsigned)ns, (unsigned)subsets);
+  if (usePdl) pdlLaunch(atomAttWin6K, grid, dim3(128), (size_t)SMEM, p);
+  else atomAttWin6K<<<grid, 128, SMEM, STREAM>>>(p);
+}
+
 }  // namespace atomatt90

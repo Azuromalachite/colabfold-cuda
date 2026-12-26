@@ -70,9 +70,16 @@ struct LnQParams : LnParams {
 #define LF_ATOM_FQ 1
 #endif
 #if defined(LF_AF3_MAIN_TU)
-// five samples of q1 rows, q1 a multiple of 8, on a full-size Hopper, where 64-row tiles are atomsTileN's choice
+// LF_ATOM_FQ_LONG: atomsTileN prices the separate kernels, each on its own. The chain also wins where that picks 80- or 96-row
+// tiles, once those make three waves or more (opus-55-opt-h100's #903 rule, measured on 132 SMs; other cards keep the first rule)
+#ifndef LF_ATOM_FQ_LONG
+#define LF_ATOM_FQ_LONG 1
+#endif
+// five samples of q1 rows, q1 a multiple of 8, on a full-size Hopper
 inline bool takes(size_t A, size_t q1) {
-  return LF_ATOM_FQ && hopperKernels() && q1 >= 64 && (q1 & 7) == 0 && A == 5 * q1 && atomsTileN(A, false) == 64;
+  if (!(LF_ATOM_FQ && hopperKernels() && q1 >= 64 && (q1 & 7) == 0 && A == 5 * q1)) return false;
+  if (atomsTileN(A, false) == 64) return true;
+  return LF_ATOM_FQ_LONG && tri90::smCount() == 132 && (A + 79) / 80 > 2 * 132;
 }
 #endif
 void tu_launchStart(const QkvStParams& p, int src, bool fresh, cudaStream_t stream, bool usePdl);

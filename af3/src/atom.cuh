@@ -514,6 +514,42 @@ adaLn2K(float* __restrict__ x, const float* __restrict__ s1, const float* __rest
     if (o3) o3[row * C + c] = fromF<TO>(s3[k] * n + h3[k]);
   }
 }
+#if defined(LF_AF3_MAIN_TU)
+#ifndef LF_ATOM_WIN6
+#define LF_ATOM_WIN6 1
+#endif
+// The job's atom key table as a window of consecutive rows (atomatt90::Windows), checked entry by entry on the host:
+//  clamped: every key is live, and key k of subset ss is row min(max(32 ss + kBase, 0), rows - 128) + k;
+//  signed:  live key k of subset ss is row 32 ss + kBase + k, and every masked key's row lies outside [0, rows), which the copy
+//           engine fills with zeros as the other kernels' masked copies do.
+// (opus-55-opt-h100's atomwg::plan.) Neither: not ok, and the kernels that read the table run.
+inline LF_TLS atomatt90::Windows ATOM_WINDOWS;
+inline atomatt90::Windows atomKeyWindows(int subsets, int keys, int queries) {
+  atomatt90::Windows no;
+  const int* q2k = M.i("batch.queriesToKeys.indices"); const float* q2km = M.f("batch.queriesToKeys.mask");
+  const size_t n = (size_t)subsets * keys;
+  if (!q2k || !q2km || M.len("batch.queriesToKeys.indices") < n) return no;
+  long rows = 0, c0 = 0; bool any = false, allLive = true;
+  for (size_t i = 0; i < n; ++i) {
+    if (q2km[i] == 0.f || q2k[i] < 0) { allLive = false; continue; }
+    rows = std::max(rows, (long)q2k[i] + 1);
+    if (!any) { any = true; c0 = (long)q2k[i] - (long)(i % keys) - (long)(i / keys) * queries; }
+  }
+  if (!any || rows > (long)subsets * queries) return no;
+  if (allLive && rows >= keys) {
+    const long cb = queries / 2 - keys / 2, hi = rows - keys;
+    bool ok = true;
+    for (size_t i = 0; i < n && ok; ++i) ok = (long)q2k[i] == std::min(std::max((long)(i / keys) * queries + cb, 0L), hi) + (long)(i % keys);
+    if (ok) return { true, (int)cb, 0, (int)hi, (int)rows };
+  }
+  for (size_t i = 0; i < n; ++i) {
+    const long row = (long)(i / keys) * queries + c0 + (long)(i % keys);
+    const bool live = q2km[i] != 0.f && q2k[i] >= 0;
+    if (live ? (long)q2k[i] != row : (row >= 0 && row < rows)) return no;
+  }
+  return { true, (int)c0, -(1 << 30), 1 << 30, (int)rows };
+}
+#endif
 struct AtomStep {
   Gather queriesToKeys;
   const float *qMask, *kMask;
@@ -1860,6 +1896,13 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           // (not in the input embedder: its queries and keys reach 2,000, Q K^T passes 65,504 with some ligands, nothing there
           // raises the overflow flag and the fold's retry does not run it again - pLDDT 93 -> 28 with a ligand 032)
           const bool atomAttHacc = lfmath::allowApprox() && B.compare(0, 11, "targetFeat.") != 0;
+          // (several samples, more than one wave of blocks; with f32 sums asked for, or no flag to raise, the kernel below)
+          if (LF_ATOM_WIN6 && atomAttHacc && ATOM_WINDOWS.ok && NS > 1 && sh.keys == 128 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+              (long)NS * subs * 2 > 4L * tri90::smCount()) {
+            fl90::PV_HACC_USED = true;
+            atomatt90::tu_launchAtomWin6((const half*)qg, qBias, (const half*)kvAtomAll, q1, plH, gathered, subs, NS, 1.f / sqrtf((float)D),
+                                         outScale, ATOM_WINDOWS, fl90::pvOvfDev(), STREAM, pdl && fusedQkv && qBias != nullptr && pdlOn());
+          } else
           atomatt90::tu_launchAtomAtt2HDense(
               (const half*)qg, qBias, (const half*)kvAtomAll,
               st.queriesToKeys.idx + k0, st.queriesToKeys.mask + k0, consecBase,
@@ -2672,6 +2715,12 @@ inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float
   float* tmp = scratch<float>("apl.flat", per);
   if (atomAttH2On() && (LF_ATOM_H2_KM || !keyMasked)) {
     const bool packIds = atomU4On() && subsets <= 1024;
+#if defined(LF_AF3_MAIN_TU)
+    if (LF_ATOM_WIN6 && hopperKernels() && lfmath::allowApprox()) {
+      ATOM_WINDOWS = atomKeyWindows(subsets, keys, queries);
+      if (!capturingNow()) (void)fl90::pvOvfDev();      // (its first call allocates: not inside a graph's capture)
+    }
+#endif
     Gather q2k = packIds ? gatherOf("batch.queriesToKeys") : Gather{};
     const size_t copyBytes = per * sizeof(half) + (packIds ? ((size_t)subsets * 128 * sizeof(uint16_t) + (size_t)subsets * sizeof(int)) : 0);
     for (float* pl : logits) {

@@ -29,6 +29,14 @@ struct Params {
   int subsets, heads;
   float scale, outScale;
 };
+// The job's key table as one window rule (atomKeyWindows, atom.cuh): subset ss reads the 128 atom rows from
+// min(max(32 ss + kBase, kLo), kHi); rows = the live rows, where the tensor map ends, so the copy engine zero-fills the others.
+struct Windows { bool ok = false; int kBase = 0, kLo = 0, kHi = 0, rows = 0; };
+struct WinParams {
+  CUtensorMap mKv;                  // [256][live rows][samples] f16, box {64, 128, 1}
+  const half* qg; const float* qBias; const half* plH; half* out; unsigned* ovf;
+  int subsets, kBase, kLo, kHi; float scale, outScale;
+};
 
 #if defined(LF_ATOM90_TU)
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -549,6 +557,143 @@ atomAtt2HDenseRsHaccK(const __grid_constant__ Params p) {
   *reinterpret_cast<uint4*>(p.out + (size_t)(i0 + 8) * Wd + myH2 * 32 + tig * 8) = sr[(g + 8) * 4 + tig];
 #endif
 }
+// LF_ATOM_WIN6: the same attention with every product and the softmax in f16 registers alone (80 a thread), six blocks an SM: no
+// table is read (the window rule gives the rows), the gates come while P V runs, the output goes out through stmatrix. The pair and
+// q biases are loaded in front of the PDL wait. A sum past 65,504 raises the fold's overflow flag, and the fold runs again in f32.
+// opus-55-opt-h100's atomAttentionWg90K<true, 6, true, true> (#949 and before), with a null q bias allowed.
+__global__ void __launch_bounds__(128, 6) atomAttWin6K(const __grid_constant__ WinParams p) {
+#if LF_ATOMATT90_SM90
+  extern __shared__ __align__(1024) uint8_t smem[];
+  const int tid = threadIdx.x, wiw = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+  const int sample = (int)blockIdx.y, ss = p.subsets - 1 - (int)blockIdx.z, hBase = (int)blockIdx.x * 2, h = hBase + (wiw >> 1);
+  const uint32_t i0 = (uint32_t)(sample * p.subsets + ss) * 32u + (uint32_t)((wiw & 1) * 16 + g);
+  const bool topH = wiw < 2;        // warps 0, 1 hold head hBase's 32 query rows, warps 2, 3 the next head's
+  uint8_t *sK = smem, *sV = sK + 16384;
+  uint64_t *bK = reinterpret_cast<uint64_t*>(smem + 32768), *bV = bK + 1;
+  auto toH2 = [](uint32_t u) -> __half2 { __half2 r; memcpy(&r, &u, 4); return r; };
+  auto asU32 = [](__half2 v) -> uint32_t { uint32_t r; memcpy(&r, &v, 4); return r; };
+  auto sg2 = [](uint32_t u) -> uint32_t {
+    uint32_t a, t, r;
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(a) : "r"(u), "r"(0x38003800u));
+    asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(t) : "r"(a));
+    asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(r) : "r"(t), "r"(0x38003800u));
+    return r;
+  };
+  if (tid == 0) {
+    barInit(bK, 1); barInit(bV, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  const uint2* pl2 = reinterpret_cast<const uint2*>(p.plH) + (((size_t)ss * 4 + h) * 32 + (wiw & 1) * 16) * 32 + lane;
+  uint32_t d[32];
+#pragma unroll
+  for (int nt = 0; nt < 16; ++nt) { const uint2 u = __ldg(pl2 + nt * 32); d[2 * nt] = u.x; d[2 * nt + 1] = u.y; }
+  float2 qbb[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+    qbb[j] = p.qBias ? __ldg(reinterpret_cast<const float2*>(p.qBias + h * 32 + tig * 2 + j * 8)) : make_float2(0.f, 0.f);
+  __syncthreads();
+  PDL_WAIT();
+  PDL_TRIGGER();
+  if (tid == 0) {
+    const int ks = min(max(ss * 32 + p.kBase, p.kLo), p.kHi);
+    barExpect(bK, 16384);
+    asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
+                 :: "r"(su(sK)), "l"(&p.mKv), "r"(su(bK)), "r"(hBase * 32), "r"(ks), "r"(sample) : "memory");
+    barExpect(bV, 16384);
+    asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];\n"
+                 :: "r"(su(sV)), "l"(&p.mKv), "r"(su(bV)), "r"(128 + hBase * 32), "r"(ks), "r"(sample) : "memory");
+  }
+  const half* qrow = p.qg + (size_t)i0 * 256 + h * 32 + tig * 2;
+  const float qs = p.scale * LOG2E;
+  uint32_t a[4][4];
+#pragma unroll
+  for (int k2 = 0; k2 < 2; ++k2) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const float2 qb = qbb[k2 * 2 + j];
+      const float2 fa = __half22float2(__ldg(reinterpret_cast<const __half2*>(qrow + k2 * 16 + j * 8)));
+      const float2 fb = __half22float2(__ldg(reinterpret_cast<const __half2*>(qrow + 8 * 256 + k2 * 16 + j * 8)));
+      const uint32_t x = pack2((fa.x + qb.x) * qs, (fa.y + qb.y) * qs), y = pack2((fb.x + qb.x) * qs, (fb.y + qb.y) * qs);
+      a[k2][j * 2] = topH ? x : 0u;     a[k2][j * 2 + 1] = topH ? y : 0u;       // (the other head's two k steps are zeros)
+      a[k2 + 2][j * 2] = topH ? 0u : x; a[k2 + 2][j * 2 + 1] = topH ? 0u : y;
+    }
+  }
+  barWait(bK, 0);
+  const uint64_t dk = desc128(su(sK));
+#pragma unroll
+  for (int i = 0; i < 32; ++i) asm volatile("" : "+r"(d[i]));
+  asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+#pragma unroll
+  for (int k = 0; k < 4; ++k) mma_qk_rs_m64n128k16_h16(d, a[k][0], a[k][1], a[k][2], a[k][3], dk + 2ull * (unsigned)k);
+  asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+  // (the gates' rows, 512 bytes apart: one fetch a row for the head pair while Q K^T runs)
+  if (topH && tig == 0)
+    asm volatile("prefetch.global.L1 [%0];\n prefetch.global.L1 [%1];\n" :: "l"(qrow + 128), "l"(qrow + 8 * 256 + 128));
+  asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+#pragma unroll
+  for (int i = 0; i < 32; ++i) asm volatile("" : "+r"(d[i]));
+  __half2 x0 = toH2(d[0]), x1 = toH2(d[1]);
+#pragma unroll
+  for (int nt = 1; nt < 16; ++nt) { x0 = __hmax2_nan(x0, toH2(d[2 * nt])); x1 = __hmax2_nan(x1, toH2(d[2 * nt + 1])); }
+  __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
+  both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
+  both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
+  // (an Inf or NaN among the logits: seen here, before the exponentials can hide it)
+  bool bad = ((asU32(both) & 0x7c00u) == 0x7c00u) || ((asU32(both) & 0x7c000000u) == 0x7c000000u);
+  const __half2 m0 = __low2half2(both), m1 = __high2half2(both);
+  float l0 = 0.f, l1 = 0.f;
+#pragma unroll
+  for (int t = 0; t < 8; ++t) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      uint32_t r; asm("ex2.approx.f16x2 %0, %1;\n" : "=r"(r) : "r"(asU32(__hsub2(toH2(d[4 * t + i]), (i & 1) ? m1 : m0))));
+      d[4 * t + i] = r;
+    }
+    const float2 f0 = __half22float2(__hadd2(toH2(d[4 * t]), toH2(d[4 * t + 2])));
+    const float2 f1 = __half22float2(__hadd2(toH2(d[4 * t + 1]), toH2(d[4 * t + 3])));
+    l0 += f0.x + f0.y; l1 += f1.x + f1.y;
+  }
+  barWait(bV, 0);
+  const uint64_t dv = desc128(su(sV));
+  uint32_t o[16];
+  asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+  mma_pv_dense_m64n64k16_h16<0>(o, d[0], d[1], d[2], d[3], dv);
+#pragma unroll
+  for (int t = 1; t < 8; ++t) mma_pv_dense_m64n64k16_h16<1>(o, d[4 * t], d[4 * t + 1], d[4 * t + 2], d[4 * t + 3], dv + (uint64_t)t * 128ull);
+  asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+  uint32_t ga[4], gb[4];
+#pragma unroll
+  for (int et = 0; et < 4; ++et) {
+    ga[et] = __ldg(reinterpret_cast<const uint32_t*>(qrow + 128 + et * 8));
+    gb[et] = __ldg(reinterpret_cast<const uint32_t*>(qrow + 8 * 256 + 128 + et * 8));
+  }
+  l0 += __shfl_xor_sync(~0u, l0, 1); l0 += __shfl_xor_sync(~0u, l0, 2);
+  l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
+  const float inv0 = fdividef(p.outScale, l0), inv1 = fdividef(p.outScale, l1);
+  asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+#pragma unroll
+  for (int i = 0; i < 16; ++i) asm volatile("" : "+r"(o[i]));
+  uint32_t lo[4], hi[4];
+#pragma unroll
+  for (int et = 0; et < 4; ++et) {
+    const uint32_t ux = topH ? o[2 * et] : o[8 + 2 * et], uy = topH ? o[2 * et + 1] : o[8 + 2 * et + 1];
+    bad = bad || (ux & 0x7c00u) == 0x7c00u || (ux & 0x7c000000u) == 0x7c000000u || (uy & 0x7c00u) == 0x7c00u || (uy & 0x7c000000u) == 0x7c000000u;
+    const float2 fx = __half22float2(toH2(ux)), fy = __half22float2(toH2(uy));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(lo[et]) : "r"(pack2(fx.x * inv0, fx.y * inv0)), "r"(sg2(ga[et])));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(hi[et]) : "r"(pack2(fy.x * inv1, fy.y * inv1)), "r"(sg2(gb[et])));
+  }
+  if (bad) atomicExch(p.ovf, 1u);
+  // the warp's 16 rows x 32 columns through the K tile, read by nobody now, into two 16-byte stores a thread
+  uint8_t* sOut = sK + wiw * 1024;
+  const uint32_t sm = su(sOut + (lane & 7) * 64 + ((lane >> 3) ^ ((lane >> 1) & 3)) * 16);
+  asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};" :: "r"(sm), "r"(lo[0]), "r"(lo[1]), "r"(lo[2]), "r"(lo[3]) : "memory");
+  asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};" :: "r"(sm + 512), "r"(hi[0]), "r"(hi[1]), "r"(hi[2]), "r"(hi[3]) : "memory");
+  __syncwarp();
+  const uint8_t* rp = sOut + g * 64 + (tig ^ ((g >> 1) & 3)) * 16;
+  *reinterpret_cast<uint4*>(p.out + (size_t)i0 * 128 + h * 32 + tig * 8) = *reinterpret_cast<const uint4*>(rp);
+  *reinterpret_cast<uint4*>(p.out + (size_t)(i0 + 8u) * 128 + h * 32 + tig * 8) = *reinterpret_cast<const uint4*>(rp + 512);
+#endif
+}
 #endif
 
 void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvAtomAll,
@@ -556,5 +701,7 @@ void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvA
                              size_t q1, const half* pairLogitsH, half* out,
                              int subsets, int heads, int ns, float scale, float outScale,
                              int ord, cudaStream_t stream, bool usePdl, bool hacc = false);
+void tu_launchAtomWin6(const half* qg, const float* qBias, const half* kvAtomAll, size_t q1, const half* pairLogitsH, half* out,
+                       int subsets, int ns, float scale, float outScale, const Windows& w, unsigned* ovf, cudaStream_t stream, bool usePdl);
 
 }  // namespace atomatt90
