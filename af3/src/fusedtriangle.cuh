@@ -72,6 +72,7 @@ template <class PT> __device__ __forceinline__ void pairSt2(float* p, size_t i, 
   else if constexpr (std::is_same_v<PT, half>) *reinterpret_cast<half2*>(reinterpret_cast<PT*>(p) + i) = __floats2half2_rn(v.x, v.y);
   else *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<PT*>(p) + i) = __floats2bfloat162_rn(v.x, v.y);
 }
+#include "ln8.cuh"
 #ifndef LN_VEC16
 #define LN_VEC16 1
 #endif
@@ -81,9 +82,19 @@ template <class PT> __device__ __forceinline__ void pairSt2(float* p, size_t i, 
 #ifndef LN_ROWS_IN_FLIGHT
 #define LN_ROWS_IN_FLIGHT 8
 #endif
-template <int C, int R, int WARPS, class PT = float, bool FAST_VAR = false, int MAX_B = LN_ROWS_IN_FLIGHT, class RowOf>
+// EIGHT false: never ln8.cuh's form, whose registers a kernel of four blocks an SM does not have
+template <int C, int R, int WARPS, class PT = float, bool FAST_VAR = false, int MAX_B = LN_ROWS_IN_FLIGHT, bool EIGHT = true, class RowOf>
 __device__ __forceinline__ void lnRowsToShared(const float* __restrict__ x, RowOf rowOf, const float* __restrict__ scale,
                                                const float* __restrict__ offset, half* Xs, int LDX, int warp, int lane) {
+#if LN8_DEVICE
+  if constexpr (EIGHT && C == 128 && std::is_same_v<PT, __nv_bfloat16> && !FAST_VAR && (R / WARPS) % 8 == 0 && MAX_B == LN_ROWS_IN_FLIGHT) {
+    ln8Group<R / WARPS, WARPS>(reinterpret_cast<const __nv_bfloat16*>(x), rowOf, scale, offset, warp, lane, [&](int r, int c, float4 y) {
+      const half2 lo = __floats2half2_rn(y.x, y.y), hi = __floats2half2_rn(y.z, y.w);
+      *reinterpret_cast<uint2*>(Xs + r * LDX + c) = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+    });
+    return;
+  }
+#endif
   constexpr int RPW = R / WARPS, B = MAX_B > 0 && RPW % MAX_B == 0 ? MAX_B
                                   : (MAX_B >= 4 && RPW % 4 == 0) ? 4 : ((MAX_B >= 2 && RPW % 2 == 0) ? 2 : 1), K = C / 32;
 #if LN_VEC16
@@ -932,7 +943,7 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
     }
   }
   cpCommit();
-  lnRowsToShared<C, R, WARPS, PT>(x, [&](int r) { size_t row = row0 + r; return row < rows ? row : SIZE_MAX; },
+  lnRowsToShared<C, R, WARPS, PT, false, LN_ROWS_IN_FLIGHT, false>(x, [&](int r) { size_t row = row0 + r; return row < rows ? row : SIZE_MAX; },
                               lnScale, lnOffset, Xs, LDX, warp, lane);
   int lr0 = warp * 16 + g, lr1 = lr0 + 8;
   float rb0 = (rowBias && row0 + lr0 < rows) ? __ldg(rowBias + row0 + lr0) : 0.f;
@@ -2161,6 +2172,7 @@ inline LF_TLS GridQ8 GRID_Q8;
 #ifndef LF_GRID_VT16
 #define LF_GRID_VT16 1
 #endif
+#include "gridinp12.cuh"
 template <int WARPS, int NCI = 64, int C = 128, int MT = 1>
 void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb, half* out,
               int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap,
@@ -2169,7 +2181,7 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
   size_t smem = gridInSmem(WARPS, NCI, C);
   // v in flash8's transposed form, 16 bytes at a time (whole grid rows, each padded to 16 keys)
   constexpr bool V16 = LF_GRID_VT16 && C == 128 && WARPS == 8 && NCI == 64 && MT == 1;
-  const bool vt16 = V16 && vt8 && kv8 && (ccOf() == 89 || ccMajor() == 12) && n >= 240 && q0 % n == 0 && rows % n == 0 && wlo % n == 0;
+  const bool vt16 = V16 && vt8 && kv8 && (ccOf() == 89 || ccMajor() == 12) && n >= gp12::minTokens() && q0 % n == 0 && rows % n == 0 && wlo % n == 0;
   const unsigned blocksIn = vt16 ? (unsigned)((rows / n * (((size_t)n + 15) / 16) + WARPS - 1) / WARPS) : (unsigned)((rows + R - 1) / R);
   // q, k and v alone where the output projection makes the gate (go12, flash.cuh)
   constexpr bool NG = LF_GATE_OUT_SM12 && C == 128 && NCI == 64 && MT == 1;
@@ -2201,6 +2213,10 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
   using F = std::false_type; using T = std::true_type;
   auto go2 = [&](auto pt, auto H) {
     if constexpr (NG && std::is_same_v<decltype(pt), P16>) if (noGate) {
+#if LF_GRID_IN_P12
+      if constexpr (V16 && !decltype(H)::value)
+        if (vt16 && GRID_Q8.qs != 0.f && gp12::run(pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi, GRID_Q8.qs)) { GRID_Q8.done = true; return; }
+#endif
       if constexpr (V16) if (vt16) { go1(pt, H, T{}, T{}); return; }
       go1(pt, H, F{}, T{});
       return;

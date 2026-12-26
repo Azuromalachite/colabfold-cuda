@@ -3183,16 +3183,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         GRID_Q8 = GridQ8{};
         if (gridQ8Built() && f8 && (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) && gemm16Sms() < 150 && !lfmath::allowApprox() && !tc5a::ready() && C == 128 && Wd == 128) GRID_Q8.qs = scale * LOG2E;
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
-        // (sm_89/sm_12x: v straight into flash8's transposed form, 16 bytes at a time - no fp8VtK pass. From 240 tokens: a grid
+        // (sm_89/sm_12x: v straight into flash8's transposed form, 16 bytes at a time - no fp8VtK pass. From gp12::minTokens(), 240 for gridInK: a grid
         // row's last tile is padded to 16 keys, which cost more than the pass at 161, 209 and 225 on an RTX PRO 4000)
 #if LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU)
         const bool vtTc5G2 = f8 && LF_GRID_VT16 && PAIR16 && !LF_PAIR_FP16 && C == 128 && Wd == 128 && n >= 240 && (!bias || heads <= 16) && tc5grid128::ready();
 #endif
 #if LF_TC5_FP8 && defined(LF_AF3_MAIN_TU)
         const bool vtTc5 = f8 && LF_GRID_VT16 && PAIR16 && !LF_PAIR_FP16 && C == 128 && Wd == 128 && n >= 240 && (!bias || heads <= 16) && tc5fp8::ready();
-        bool vtDone = (f8 && LF_GRID_VT16 && (ccMajor() == 12 || (ccOf() == 89 && ((!lean && r0 == (size_t)glo) || (prs + 127) / 128 >= MIN_BLOCKS))) && Wd == 128 && n >= 240) || vtTc5;
+        bool vtDone = (f8 && LF_GRID_VT16 && (ccMajor() == 12 || (ccOf() == 89 && ((!lean && r0 == (size_t)glo) || (prs + 127) / 128 >= MIN_BLOCKS))) && Wd == 128 && n >= gp12::minTokens()) || vtTc5;
 #else
-        bool vtDone = f8 && LF_GRID_VT16 && (ccMajor() == 12 || (ccOf() == 89 && ((!lean && r0 == (size_t)glo) || (prs + 127) / 128 >= MIN_BLOCKS))) && Wd == 128 && n >= 240;
+        bool vtDone = f8 && LF_GRID_VT16 && (ccMajor() == 12 || (ccOf() == 89 && ((!lean && r0 == (size_t)glo) || (prs + 127) / 128 >= MIN_BLOCKS))) && Wd == 128 && n >= gp12::minTokens();
 #endif
 #if LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU)
         if (vtTc5G2) vtDone = true;
