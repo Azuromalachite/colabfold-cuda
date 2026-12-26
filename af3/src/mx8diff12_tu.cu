@@ -598,8 +598,9 @@ mx8UpSwigluK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
   }
   __syncthreads();
   uint16_t* sfG16 = reinterpret_cast<uint16_t*>(sfG + (size_t)(bn >> 1) * Mp);
-  for (int r = tid; r < BM && (!RAG || m0 + r < Mp); r += NW * 32) {
-    const uint16_t pair = (uint16_t)sScale[r * 2] | ((uint16_t)sScale[r * 2 + 1] << 8);
+  const int nr = RAG && m0 + BM >= M ? Mp - m0 : BM;      // (the last tile: up to the padded row count, neutral past its own rows)
+  for (int r = tid; r < nr; r += NW * 32) {
+    const uint16_t pair = r >= BM ? (uint16_t)0x7F7Fu : (uint16_t)((uint16_t)sScale[r * 2] | ((uint16_t)sScale[r * 2 + 1] << 8));
     sfG16[(size_t)(m0 + r) * 2 + (bn & 1)] = pair;
   }
 #else
