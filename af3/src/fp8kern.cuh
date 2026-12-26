@@ -7,6 +7,7 @@
 // power-of-two scale and K-contiguous, f32 accumulators scaled back by alpha; the few device helpers copied in, nothing
 // of the ports' headers. Measured on a Colab RTX PRO 6000 (dev/af2.md, dev/af3.md).
 #pragma once
+#include "ln8.cuh"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -112,6 +113,16 @@ template <int C, int R, int WARPS, class PT, class RowOf>
 __device__ __forceinline__ void ln8Rows(const float* __restrict__ x, RowOf rowOf, const float* __restrict__ scale,
                                         const float* __restrict__ offset, unsigned char* Xs, int warp, int lane) {
   static_assert(C == 128, "four channels a lane: one 32-bit word of e4m3");
+#if LN8_DEVICE
+  if constexpr (std::is_same_v<PT, __nv_bfloat16> && (R / WARPS) % 8 == 0) {
+    ln8Group<R / WARPS, WARPS>(reinterpret_cast<const __nv_bfloat16*>(x), rowOf, scale, offset, warp, lane, [&](int r, int c, float4 y) {
+      const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(y.x * XN_SCALE, y.y * XN_SCALE), __NV_SATFINITE, __NV_E4M3);
+      const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(y.z * XN_SCALE, y.w * XN_SCALE), __NV_SATFINITE, __NV_E4M3);
+      *reinterpret_cast<uint32_t*>(Xs + r * C + ((((c >> 4) ^ r) & 7) << 4) + (c & 15)) = (lo & 0xFFFFu) | hi << 16;
+    });
+    return;
+  }
+#endif
   constexpr int K = C / 32, RPW = R / WARPS, B = RPW % 4 == 0 ? 4 : (RPW % 2 == 0 ? 2 : 1);
   float sc[K], of[K];
 #pragma unroll
@@ -850,6 +861,40 @@ __global__ void __launch_bounds__(256, 2) pairTransition8hK(float* __restrict__ 
   load(0);
   uint32_t xa[4][4];
   if (warpLive) {
+#if LN8_DEVICE
+    // (ln8.cuh's eight rows at once, for this LayerNorm's own tree: a lane takes channels 4 t .. + 3 of every 16, so the first
+    // three of its five levels across the row are in the lane - 2 shuffles a statistic for eight rows where a row took 5)
+    float4 sc[8], of[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { sc[i] = *reinterpret_cast<const float4*>(lnScale + 4 * t + 16 * i); of[i] = *reinterpret_cast<const float4*>(lnOffset + 4 * t + 16 * i); }
+    for (int r = g; r < 16; r += 8) {
+      const bool ok = row0 + r < rows;
+      float4 v[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) v[i] = ok ? pairLd4<PT>(xf, (row0 + r) * C + 4 * t + 16 * i) : make_float4(0.f, 0.f, 0.f, 0.f);
+      auto tree = [&](const float* s) {
+        float a = ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]));
+        a += __shfl_xor_sync(~0u, a, 2);
+        return a + __shfl_xor_sync(~0u, a, 1);
+      };
+      float s[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) s[i] = (v[i].x + v[i].y) + (v[i].z + v[i].w);
+      const float mean = tree(s) * (1.f / 128.f);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        v[i].x -= mean; v[i].y -= mean; v[i].z -= mean; v[i].w -= mean;
+        s[i] = (v[i].x * v[i].x + v[i].y * v[i].y) + (v[i].z * v[i].z + v[i].w * v[i].w);
+      }
+      const float rstd = rsqrtf(tree(s) * (1.f / 128.f) + 1e-5f);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(v[i].x * rstd * sc[i].x + of[i].x, v[i].y * rstd * sc[i].y + of[i].y), __NV_SATFINITE, __NV_E4M3);
+        const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(v[i].z * rstd * sc[i].z + of[i].z, v[i].w * rstd * sc[i].w + of[i].w), __NV_SATFINITE, __NV_E4M3);
+        Xw[r * 32 + t + 4 * i] = ok ? lo | (hi << 16) : 0u;
+      }
+    }
+#else
     float sc[4], of[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) { sc[i] = lnScale[4 * lane + i] * XN_SCALE_H; of[i] = lnOffset[4 * lane + i] * XN_SCALE_H; }
@@ -873,6 +918,7 @@ __global__ void __launch_bounds__(256, 2) pairTransition8hK(float* __restrict__ 
       }
       Xw[r * 32 + lane] = q;
     }
+#endif
     __syncwarp();
 #pragma unroll
     for (int kt = 0; kt < 4; ++kt) {

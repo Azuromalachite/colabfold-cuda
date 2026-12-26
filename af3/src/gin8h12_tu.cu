@@ -22,6 +22,7 @@
 // Shared memory: [0, 16K) stage 0, [16K, 32K) stage 1, [32K, 48K) Ys, 2 KB a warp; the LayerNorm'd rows (Xs, [128][256 B])
 // lie over stage 1 and Ys until every warp holds its fragments. No f16 sum can overflow (gin8h12host.cuh bounds them below
 // 16,384); the test stays.
+#include "ln8.cuh"
 #include "gin8h12.h"
 #if LF_GRIDIN8H_SM12 || LF_GRIDIN8H_SM89
 #include <cuda_bf16.h>
@@ -128,6 +129,24 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
 #pragma unroll
     for (int k = 0; k < 4; ++k) { sc[k] = lnScale[lane + 32 * k]; of[k] = lnOffset[lane + 32 * k]; }
     unsigned char* const Xs = gin8hSm + ST;
+#if LN8_DEVICE
+    if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
+      float4 sc8[8], of8[8];
+      ln8Weights(lnScale, lnOffset, lane, sc8, of8);
+      ln8Rows8<16, 1>([&](int r) {
+          const unsigned q = tileRow0 + (unsigned)r;
+          const bool ok = q < rows && (!VT || (unsigned)r < tileLen);
+          const unsigned Q = q0 + q, a = tr ? Q / (unsigned)n : 0u;
+          const PT* x = reinterpret_cast<const PT*>(pair) + (!ok ? 0 : tr ? (size_t)(Q - a * (unsigned)n) * n + a : (size_t)Q) * C;
+          return [=](int c) { return ok ? *reinterpret_cast<const uint2*>(x + c) : make_uint2(0u, 0u); };
+        }, sc8, of8, 0, lane,
+        [&](int r, int c, float4 y) {
+          const half2 lo = __floats2half2_rn(y.x, y.y), hi = __floats2half2_rn(y.z, y.w);
+          *reinterpret_cast<uint2*>(Xs + (warp * 16 + r) * 256 + (((c >> 3) ^ (r & 7)) << 4) + (c & 7) * 2) =
+              make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+        });
+    } else
+#endif
 #pragma unroll 1
     for (int base = 0; base < 16; base += 8) {
       PT w[8][4];

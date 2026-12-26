@@ -72,6 +72,7 @@ template <class PT> __device__ __forceinline__ void pairSt2(float* p, size_t i, 
   else if constexpr (std::is_same_v<PT, half>) *reinterpret_cast<half2*>(reinterpret_cast<PT*>(p) + i) = __floats2half2_rn(v.x, v.y);
   else *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<PT*>(p) + i) = __floats2bfloat162_rn(v.x, v.y);
 }
+#include "ln8.cuh"
 #ifndef LN_VEC16
 #define LN_VEC16 1
 #endif
@@ -84,6 +85,15 @@ template <class PT> __device__ __forceinline__ void pairSt2(float* p, size_t i, 
 template <int C, int R, int WARPS, class PT = float, bool FAST_VAR = false, int MAX_B = LN_ROWS_IN_FLIGHT, class RowOf>
 __device__ __forceinline__ void lnRowsToShared(const float* __restrict__ x, RowOf rowOf, const float* __restrict__ scale,
                                                const float* __restrict__ offset, half* Xs, int LDX, int warp, int lane) {
+#if LN8_DEVICE
+  if constexpr (C == 128 && std::is_same_v<PT, __nv_bfloat16> && !FAST_VAR && (R / WARPS) % 8 == 0 && MAX_B == LN_ROWS_IN_FLIGHT) {
+    ln8Group<R / WARPS, WARPS>(reinterpret_cast<const __nv_bfloat16*>(x), rowOf, scale, offset, warp, lane, [&](int r, int c, float4 y) {
+      const half2 lo = __floats2half2_rn(y.x, y.y), hi = __floats2half2_rn(y.z, y.w);
+      *reinterpret_cast<uint2*>(Xs + r * LDX + c) = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+    });
+    return;
+  }
+#endif
   constexpr int RPW = R / WARPS, B = MAX_B > 0 && RPW % MAX_B == 0 ? MAX_B
                                   : (MAX_B >= 4 && RPW % 4 == 0) ? 4 : ((MAX_B >= 2 && RPW % 2 == 0) ? 2 : 1), K = C / 32;
 #if LN_VEC16
