@@ -97,8 +97,12 @@ __device__ __forceinline__ uint32_t bf16x2(float lo, float hi) {
 }
 template <class OT>
 __device__ __forceinline__ uint32_t out2(float lo, float hi) {
-  if constexpr (std::is_same_v<OT, half>) return f16x2(lo, hi);
-  else return bf16x2(lo, hi);
+  if constexpr (std::is_same_v<OT, half>) {
+    // FP16 P in P*V and FP32 P in lsum can overshoot the finite V range.
+    uint32_t r;
+    asm("cvt.rn.satfinite.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+  } else return bf16x2(lo, hi);
 }
 __device__ __forceinline__ float ex2f(float x) {
   float y;
@@ -363,7 +367,7 @@ void rowTc32IdBiasK(const __grid_constant__ CUtensorMap mapB, const __grid_const
           for (int c = 0; c < 8; ++c) m8[c] = fmaxf(m8[c], fmaxf(xf(u + c), xf(u + 8 + c)));
         const float rmax = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
         float alpha = 1.f;
-        if (j == 0 || rmax > mx + LAZYH) {
+        if (j == 0 || rmax - mx > LAZYH) {
           const float nm = rmax;
           alpha = (j == 0) ? 1.f : ex2f(mx - nm);
           mx = nm; lsum *= alpha;
@@ -530,7 +534,7 @@ void colTc32StreamK(const __grid_constant__ CUtensorMap mapKV, const half* qkvg,
     auto convQ = [&](int k) {
       int h, q0, rg; decode(k, h, q0, rg);
       const int q = q0 + ql, row = min(rg * R + r, rows - 1);
-      const half* p = qkvg + (size_t)row * inRowStride + (size_t)q * inPosStride + h * D32;
+      const half* p = qkvg + (size_t)row * inRowStride + (size_t)min(q, n - 1) * inPosStride + h * D32;
       unsigned char* Qs = sm + L::Q + (uint32_t)((k & 1) * R + r) * 8192u + (uint32_t)(ql >> 3) * 128u + (uint32_t)(ql & 7) * 16u;
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
@@ -572,7 +576,7 @@ void colTc32StreamK(const __grid_constant__ CUtensorMap mapKV, const half* qkvg,
           for (int c = 0; c < 8; ++c) m8[c] = fmaxf(m8[c], fmaxf(xf(u + c), xf(u + 8 + c)));
         const float rmax = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
         float alpha = 1.f;
-        if (j == 0 || rmax > mx + LAZYH) {
+        if (j == 0 || rmax - mx > LAZYH) {
           const float nm = rmax;
           alpha = (j == 0) ? 1.f : ex2f(mx - nm);
           mx = nm; lsum *= alpha;
@@ -747,7 +751,7 @@ void colTc32ResKvK(const __grid_constant__ CUtensorMap mapKV, const half* qkvg, 
         const int k = qSeq / nq, qi = qSeq - k * nq;
         int h, rg; decode(k, h, rg);
         const int q = qi * TQ + ql, rowCl = min(rg * R + r, rows - 1);
-        const half* p = qkvg + (size_t)rowCl * inRowStride + (size_t)q * inPosStride + h * D32;
+        const half* p = qkvg + (size_t)rowCl * inRowStride + (size_t)min(q, n - 1) * inPosStride + h * D32;
         unsigned char* Qr = sm + L::Q + (uint32_t)r * 8192u + (uint32_t)(ql >> 3) * 128u + (uint32_t)(ql & 7) * 16u;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
@@ -785,7 +789,7 @@ void colTc32ResKvK(const __grid_constant__ CUtensorMap mapKV, const half* qkvg, 
           for (int c = 0; c < 8; ++c) m8[c] = fmaxf(m8[c], fmaxf(xf(u + c), xf(u + 8 + c)));
         const float rmax = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
         float alpha = 1.f;
-        if (j == 0 || rmax > mx + LAZYH) {
+        if (j == 0 || rmax - mx > LAZYH) {
           const float nm = rmax;
           alpha = (j == 0) ? 1.f : ex2f(mx - nm);
           mx = nm; lsum *= alpha;
