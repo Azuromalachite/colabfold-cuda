@@ -21,12 +21,12 @@
 // GeForce Blackwell (sm_120 / sm_121): 2x-rate f16-accum m16n8k16 down-projection for wide pair transition
 // (all C in {320, 448, 512} with (I & 63) == 0, --approx only; --define=LF_TRANSDOWN_H16_SM12=0 restores base).
 #ifndef LF_TRANSDOWN_H16_SM12
-#define LF_TRANSDOWN_H16_SM12 0      // (off until FoldBench has scored the models it changes)
+#define LF_TRANSDOWN_H16_SM12 1      // (FoldBench: Mol-1 and OpenDDE pass)
 #endif
 // GeForce Blackwell (sm_120 / sm_121): 2x-rate f16-accum m16n8k16 QKV/gate input projection for wide gridAttention
 // with inline register Inf/NaN guard (0 extra DRAM reads, --approx only; --define=LF_GRIDIN_H16_SM12=0 restores base).
 #ifndef LF_GRIDIN_H16_SM12
-#define LF_GRIDIN_H16_SM12 0      // (off until FoldBench has scored the models it changes)
+#define LF_GRIDIN_H16_SM12 1      // (FoldBench: Mol-1 and OpenDDE pass; Chai-1 and Protenix-2, 256 channels, do not: from 320 only)
 #endif
 #if LF_WIDEGEMM80 && (LF_TRANSDOWN_H16_SM12 || LF_GRIDIN_H16_SM12) && defined(LF_AF3_MAIN_TU)
 namespace f8a { inline unsigned* pvHaccAcquire(); }
@@ -786,7 +786,7 @@ inline bool launchTransUpDownH16Chunk(const float* xRow, float* dstRow, const fl
 inline bool tryGridInH16(const half* X, half* Y, size_t rows, int K, int N, const half* W) {
   if ((ccOf() != 120 && ccOf() != 121) || !lfmath::allowApprox() || !haccAllowed() ||
       fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
-  if (rows < 16384 || K < 64 || (K & 31) != 0 || N < 64 || (N & 7) != 0) return false;
+  if (rows < 16384 || K < 320 || (K & 31) != 0 || N < 64 || (N & 7) != 0) return false;
   if (((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(Y)) & 15) != 0) return false;
   const int nT = (N + 127) >> 7;
   const size_t rowTiles = (rows + 127) / 128;

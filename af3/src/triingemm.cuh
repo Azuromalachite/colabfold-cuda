@@ -20,7 +20,7 @@
 // GeForce Blackwell (sm_120 / sm_121): 2x-rate f16-accum m16n8k16 MMAs in tgMain for wide-pair GEMMs
 // (C in {320, 384, 448, 512}, --approx only; --define=LF_TG_H16_SM12=0 restores base bit-exact).
 #ifndef LF_TG_H16_SM12
-#define LF_TG_H16_SM12 0      // (off until FoldBench has scored Mol-1 and OpenDDE with it)
+#define LF_TG_H16_SM12 1      // (FoldBench, with the two of widegemm80.cuh: Mol-1 and OpenDDE pass)
 #endif
 #if LF_TG_H16_SM12 && defined(LF_AF3_MAIN_TU)
 namespace f8a { inline unsigned* pvHaccAcquire(); }
