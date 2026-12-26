@@ -28,7 +28,7 @@ inline int msapToken(char c) {
 inline Alignment readA3m(const std::string& path) {
   std::ifstream in(path);
   if (!in) { fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1); }
-  Alignment a; std::string line, cur; bool inRecord = false;
+  Alignment a; std::string line, cur; bool inRecord = false, sawHeader = false;
   auto flush = [&]() {
     if (!inRecord) return;
     if (!a.rows.empty() && cur.size() != a.rows[0].size()) {
@@ -41,21 +41,44 @@ inline Alignment readA3m(const std::string& path) {
     line.erase(std::remove(line.begin(), line.end(), '\0'), line.end());     // (MMseqs2 ends an alignment with a NUL)
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.empty()) continue;
-    if (line[0] == '#') {               // ColabFold's paired header: "#len1,len2 card1,card2"
-      if (a.rows.empty() && !inRecord) {
-        int at = 0; const char* p = line.c_str() + 1;
+    if (line[0] == '#') {               // ColabFold's paired header: "#len1,len2[\t ]card1,card2"
+      if (a.rows.empty() && !inRecord && !sawHeader) {
+        sawHeader = true;
+        std::vector<int> lens, cards;
+        const char* p = line.c_str() + 1;
         while (*p && *p != ' ' && *p != '\t') {
-          int n = (int)strtol(p, (char**)&p, 10);
-          if (at > 0) a.chainBreaks.push_back(at);
-          at += n;
+          char* end = nullptr;
+          int n = (int)strtol(p, &end, 10);
+          if (end == p) break;
+          if (n > 0) lens.push_back(n);
+          p = end;
           if (*p == ',') ++p; else break;
+        }
+        while (*p == ' ' || *p == '\t') ++p;
+        while (*p && *p != ' ' && *p != '\t') {
+          char* end = nullptr;
+          int c = (int)strtol(p, &end, 10);
+          if (end == p) break;
+          if (c > 0) cards.push_back(c);
+          p = end;
+          if (*p == ',') ++p; else break;
+        }
+        int at = 0;
+        for (size_t i = 0; i < lens.size(); ++i) {
+          int copies = i < cards.size() ? cards[i] : 1;
+          for (int k = 0; k < copies; ++k) {
+            if (at > 0) a.chainBreaks.push_back(at);
+            at += lens[i];
+          }
         }
       }
       continue;
     }
     if (line[0] == '>') { flush(); inRecord = true; continue; }
     if (!inRecord) continue;
-    for (char c : line) if (!(c >= 'a' && c <= 'z') && c != '.' && c != '*') cur.push_back((char)toupper(c));
+    for (char c : line)
+      if (!(c >= 'a' && c <= 'z') && c != '.' && c != '*' && !std::isspace((unsigned char)c))
+        cur.push_back((char)toupper((unsigned char)c));
   }
   flush();
   if (a.rows.empty() || a.rows[0].empty()) { fprintf(stderr, "%s holds no non-empty query sequence\n", path.c_str()); lfExit(1); }
