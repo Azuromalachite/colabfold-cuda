@@ -1089,7 +1089,7 @@ inline void singleProjections(const Denoiser& d) {
 // The five samples use the same conditioning row. Keep their activations in registers
 // and their six warp sums separate, with one block-wide wait for all five reductions.
 #ifndef LF_EF2_ADALN5
-#define LF_EF2_ADALN5 1
+#define LF_EF2_ADALN5 0      // (off: 2 - 5% slower below 200 tokens on an H100 and B200, level above)
 #endif
 template <bool HAS_O, bool GH = false, bool TANH = false, bool OH = false, int NS = 1>
 __global__ void __launch_bounds__(192, NS == 1 ? 8 : 4)
