@@ -91,10 +91,9 @@ __device__ __forceinline__ uint32_t f16x2(float lo, float hi) {
   asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
   return r;
 }
-__device__ __forceinline__ float sigmTanh(float x) {
-  float t;
-  asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * x));
-  return fmaf(0.5f, t, 0.5f);
+__device__ __forceinline__ float siluFast(float a) {
+  // Exact negative-tail SiLU down to a=-88 (preserves a=-20, b=2^20 -> -0.043212890625; NaN/Inf-safe; zero CALL.ABS).
+  return (a <= -88.f) ? 0.f : __fdividef(a, 1.f + __expf(-a));
 }
 __device__ __forceinline__ void barInit(uint64_t* m, int n) {
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(su(m)), "r"(n) : "memory");
@@ -172,10 +171,12 @@ __device__ __forceinline__ void ldWait() { asm volatile("tcgen05.wait::ld.sync.a
 
 // Exact 2-pass FP32 LayerNorm in-place (BF16 -> FP16). Uses __fdiv_rn(sum, C) so constant 1e20 rows
 // stay bit-exact even for non-power-of-two C (320, 384, 448) without FFMA contraction.
-template <int C>
+// On mean or variance overflow (!isfinite(mean/q0/q1)), retries with 0x1p-72f scaling (handles full BF16 range +-3.38e38).
+template <int C, bool scaled = false>
 __device__ __forceinline__ void lnInPlaceF16(unsigned char* sA, const float* lnS, int r) {
   constexpr int KCH = C / 64;
   constexpr float invC = 1.f / (float)C;
+  constexpr float S = scaled ? 0x1p-72f : 1.f;
   const int rSw = r & 7;
 
   float sum0 = 0.f, sum1 = 0.f;
@@ -185,11 +186,19 @@ __device__ __forceinline__ void lnInPlaceF16(unsigned char* sA, const float* lnS
     for (int c8 = 0; c8 < 8; ++c8) {
       const uint4 w = *reinterpret_cast<const uint4*>(slab + ((c8 ^ rSw) << 4));
       const float2 f0 = bf2f(w.x), f1 = bf2f(w.y), f2 = bf2f(w.z), f3 = bf2f(w.w);
-      sum0 += (f0.x + f1.x) + (f2.x + f3.x);
-      sum1 += (f0.y + f1.y) + (f2.y + f3.y);
+      if constexpr (scaled) {
+        sum0 += (f0.x * S + f1.x * S) + (f2.x * S + f3.x * S);
+        sum1 += (f0.y * S + f1.y * S) + (f2.y * S + f3.y * S);
+      } else {
+        sum0 += (f0.x + f1.x) + (f2.x + f3.x);
+        sum1 += (f0.y + f1.y) + (f2.y + f3.y);
+      }
     }
   }
   const float mean = __fdiv_rn(fmaf(0.5f, sum0, 0.5f * sum1), (float)(C / 2));
+  if constexpr (!scaled) {
+    if (!isfinite(mean)) { lnInPlaceF16<C, true>(sA, lnS, r); return; }
+  }
 
   float q0 = 0.f, q1 = 0.f;
   for (int k = 0; k < KCH; ++k) {
@@ -198,14 +207,23 @@ __device__ __forceinline__ void lnInPlaceF16(unsigned char* sA, const float* lnS
     for (int c8 = 0; c8 < 8; ++c8) {
       const uint4 w = *reinterpret_cast<const uint4*>(slab + ((c8 ^ rSw) << 4));
       const float2 f0 = bf2f(w.x), f1 = bf2f(w.y), f2 = bf2f(w.z), f3 = bf2f(w.w);
-      const float d0 = f0.x - mean, d1 = f0.y - mean, d2 = f1.x - mean, d3 = f1.y - mean;
-      const float d4 = f2.x - mean, d5 = f2.y - mean, d6 = f3.x - mean, d7 = f3.y - mean;
+      const float d0 = scaled ? fmaf(f0.x, S, -mean) : (f0.x - mean);
+      const float d1 = scaled ? fmaf(f0.y, S, -mean) : (f0.y - mean);
+      const float d2 = scaled ? fmaf(f1.x, S, -mean) : (f1.x - mean);
+      const float d3 = scaled ? fmaf(f1.y, S, -mean) : (f1.y - mean);
+      const float d4 = scaled ? fmaf(f2.x, S, -mean) : (f2.x - mean);
+      const float d5 = scaled ? fmaf(f2.y, S, -mean) : (f2.y - mean);
+      const float d6 = scaled ? fmaf(f3.x, S, -mean) : (f3.x - mean);
+      const float d7 = scaled ? fmaf(f3.y, S, -mean) : (f3.y - mean);
       q0 = fmaf(d0, d0, fmaf(d2, d2, fmaf(d4, d4, fmaf(d6, d6, q0))));
       q1 = fmaf(d1, d1, fmaf(d3, d3, fmaf(d5, d5, fmaf(d7, d7, q1))));
     }
   }
-  // Scale each variance lane before summing so finite q0, q1 near FLT_MAX cannot overflow q0 + q1 to +Inf.
-  const float inv = rsqrtf(fmaf(q0, invC, fmaf(q1, invC, 1e-5f)));
+  if constexpr (!scaled) {
+    if (!isfinite(q0) || !isfinite(q1)) { lnInPlaceF16<C, true>(sA, lnS, r); return; }
+  }
+  const float eps = (scaled && (q0 > 0.f || q1 > 0.f)) ? 0.f : 1e-5f;
+  const float inv = rsqrtf(fmaf(q0, invC, fmaf(q1, invC, eps)));
 
   for (int k = 0; k < KCH; ++k) {
     unsigned char* slab = sA + (uint32_t)k * 16384u + (uint32_t)r * 128u;
@@ -219,10 +237,18 @@ __device__ __forceinline__ void lnInPlaceF16(unsigned char* sA, const float* lnS
       const float4 of0 = *reinterpret_cast<const float4*>(lnS + 512 + ch0);
       const float4 of1 = *reinterpret_cast<const float4*>(lnS + 512 + ch0 + 4);
       const float2 f0 = bf2f(w.x), f1 = bf2f(w.y), f2 = bf2f(w.z), f3 = bf2f(w.w);
-      const uint32_t o0 = f16x2((f0.x - mean) * inv * sc0.x + of0.x, (f0.y - mean) * inv * sc0.y + of0.y);
-      const uint32_t o1 = f16x2((f1.x - mean) * inv * sc0.z + of0.z, (f1.y - mean) * inv * sc0.w + of0.w);
-      const uint32_t o2 = f16x2((f2.x - mean) * inv * sc1.x + of1.x, (f2.y - mean) * inv * sc1.y + of1.y);
-      const uint32_t o3 = f16x2((f3.x - mean) * inv * sc1.z + of1.z, (f3.y - mean) * inv * sc1.w + of1.w);
+      const float d0 = scaled ? fmaf(f0.x, S, -mean) : (f0.x - mean);
+      const float d1 = scaled ? fmaf(f0.y, S, -mean) : (f0.y - mean);
+      const float d2 = scaled ? fmaf(f1.x, S, -mean) : (f1.x - mean);
+      const float d3 = scaled ? fmaf(f1.y, S, -mean) : (f1.y - mean);
+      const float d4 = scaled ? fmaf(f2.x, S, -mean) : (f2.x - mean);
+      const float d5 = scaled ? fmaf(f2.y, S, -mean) : (f2.y - mean);
+      const float d6 = scaled ? fmaf(f3.x, S, -mean) : (f3.x - mean);
+      const float d7 = scaled ? fmaf(f3.y, S, -mean) : (f3.y - mean);
+      const uint32_t o0 = f16x2(d0 * inv * sc0.x + of0.x, d1 * inv * sc0.y + of0.y);
+      const uint32_t o1 = f16x2(d2 * inv * sc0.z + of0.z, d3 * inv * sc0.w + of0.w);
+      const uint32_t o2 = f16x2(d4 * inv * sc1.x + of1.x, d5 * inv * sc1.y + of1.y);
+      const uint32_t o3 = f16x2(d6 * inv * sc1.z + of1.z, d7 * inv * sc1.w + of1.w);
       *ptr = make_uint4(o0, o1, o2, o3);
     }
   }
@@ -374,7 +400,7 @@ tc5GluUpAct2CtaK(const __grid_constant__ Up2Params p) {
             const float a1 = __uint_as_float(av[2 * e + 1]);
             const float b0 = __uint_as_float(bv[2 * e]);
             const float b1 = __uint_as_float(bv[2 * e + 1]);
-            o[e] = f2bf2(a0 * sigmTanh(a0) * b0, a1 * sigmTanh(a1) * b1);
+            o[e] = f2bf2(siluFast(a0) * b0, siluFast(a1) * b1);
           }
 #pragma unroll
           for (int u = 0; u < 4; ++u) {
