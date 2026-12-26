@@ -227,17 +227,10 @@ __global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(con
     barInit(qFull + 1, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     if (bPre) {
-#pragma unroll
-      for (int t = 0; t < 3; ++t) {
-        const uint32_t st = su(smem) + (uint32_t)(t * L::STAGE);
-        barExpect(full + t, fullTx);
-        for (int i = 0; i < nB; ++i)
-          tma3(st + (uint32_t)(i * BIAS_B), &p.mb, full + t, t * BK, bQtOf(i) * BQ, h);
-      }
-      const uint32_t stT = su(smem) + (uint32_t)L::OFF_T;
-      barExpect(full + 3, tailTx);
+      // the first keys' bias only; the later ones leave with their keys and values, behind the queries (DANIAL, from WARP's #1081, #1088)
+      barExpect(full, fullTx);
       for (int i = 0; i < nB; ++i)
-        tma3(stT + (uint32_t)(i * L::BIAS_T), &p.mbT, full + 3, 6 * BK, bQtOf(i) * BQ, h);
+        tma3(su(smem) + (uint32_t)(i * BIAS_B), &p.mb, full, 0, bQtOf(i) * BQ, h);
     }
   }
   __syncthreads();
@@ -252,9 +245,6 @@ __global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(con
   if (tid == 32) {
     issueFull(0, 0, !bPre);
   }
-  if (tid == 64) {
-    issueFull(1, 1, !bPre);
-  }
 
   float2 qbb[6];
 #pragma unroll
@@ -263,6 +253,7 @@ __global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(con
   const float qs = p.scale * LOG2E;
   const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, bkb = lane >> 4;
   barWait(qFull, 0);
+  if (tid == 64) { issueFull(1, 1, true); }
   uint32_t qa[3][4];
   const uint32_t qSu = su(smem) + (uint32_t)(L::QGS + wg * KV_B);
 #pragma unroll
@@ -283,7 +274,7 @@ __global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(con
   };
   syncAct();
   if (tid == 0) {
-    issueFull(2, 2, !bPre);
+    issueFull(2, 2, true);
   }
   if (tid == 32) {
     // (fable #766, CZ: every consumer thread has read its Q fragment from these bytes through the generic proxy and passed the
@@ -294,7 +285,7 @@ __global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(con
       tma3(su(smem) + (uint32_t)(L::QGS + w * KV_B), &p.mg, qFull + 1, 3 * Wd + h * D, bQtOf(wgBOf(w)) * BQ, sRowOf(wgSOf(w)));
   }
   if (tid == 64) {
-    issueTail(!bPre);
+    issueTail(true);
   }
 
   Acc acc; acc.zero();
