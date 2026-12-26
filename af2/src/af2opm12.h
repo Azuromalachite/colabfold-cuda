@@ -1,12 +1,12 @@
 // af2opm12.h - Blackwell (sm_120a / sm_121a) Single-Kernel Fused MXFP8 Deep Outer Product Mean (O=32, C=128) for cf-af2.
 // Separate translation unit (af2opm12_tu.cu) so af2.cu's unit is untouched and -DLF_AF2_OPM12=0 restores stock SASS bit-exact.
 //
-// Compile-time knob (-DLF_AF2_OPM12=<0|1>, default 1):
+// Compile-time knob (-DLF_AF2_OPM12=<0|1>, default 0 until its output is scored: the product and the output weight are 8-bit too):
 //   0 : compiled out (0-diff pure-SASS opt-out)
 //   1 : active on sm_120a / sm_121a for deep OPM (128 < S <= 1024, O=32, C=128) in default/--fp8 mode
 #pragma once
 #ifndef LF_AF2_OPM12
-#define LF_AF2_OPM12 1
+#define LF_AF2_OPM12 0
 #endif
 #if LF_AF2_OPM12
 #include <cstddef>
