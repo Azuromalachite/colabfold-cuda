@@ -190,9 +190,10 @@ __device__ __forceinline__ void ldWait() { asm volatile("tcgen05.wait::ld.sync.a
 #undef LF_G128_R32
 
 // Warp-a-row two-pass LayerNorm in place (BF16 -> FP16 in SW128 SMEM).
-// Sum-first mean avoids FTZ underflow on normal sub-scale constants (e.g. const 2^-120 under --use_fast_math),
-// falling back to 2^-7 pre-scaled mean only when !isfinite(mean) (e.g. const 3.38e38). Variance falls back to
-// 2^-72 pre-scaled differences only when !isfinite(var), handling all finite magnitudes up to +-3.38e38.
+// Hot loop is 100% branch-free: preserves the replaced kernels' exact left-to-right sum order (02941ebb) and
+// avoids --use_fast_math FTZ underflow on normal sub-scale constants (e.g. const 2^-120). Any row with
+// !isfinite(qd) (e.g. const 3.38e38 or +-1.5e19..+-3.38e38) leaves its BF16 SMEM intact and is recomputed in
+// the cold fallback with 2^-7 pre-scaled mean and 2^-72 pre-scaled variance.
 __device__ __forceinline__ void warpLnInPlace(unsigned char* Ab, const float sc[4], const float of[4],
                                               int warp, int lane) {
   constexpr float INV_C = 1.f / C128;   // exact 2^-7
@@ -206,18 +207,13 @@ __device__ __forceinline__ void warpLnInPlace(unsigned char* Ab, const float sc[
       const float2 y = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.y));
       v[u][0] = x.x; v[u][1] = x.y; v[u][2] = y.x; v[u][3] = y.y;
     }
+    uint32_t badMask = 0u;
 #pragma unroll
     for (int u = 0; u < 8; ++u) {
       float s = ((v[u][0] + v[u][1]) + v[u][2]) + v[u][3];      // (the order gridInTc16K and gridInTc1Vt8K add them in)
 #pragma unroll
       for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, o);
-      float mean = s * INV_C;
-      if (!isfinite(mean)) {
-        float s2 = (v[u][0] * INV_C + v[u][1] * INV_C) + (v[u][2] * INV_C + v[u][3] * INV_C);
-#pragma unroll
-        for (int o = 16; o; o >>= 1) s2 += __shfl_xor_sync(0xFFFFFFFFu, s2, o);
-        mean = s2;
-      }
+      const float mean = s * INV_C;
       float qd = 0.f;
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
@@ -226,32 +222,47 @@ __device__ __forceinline__ void warpLnInPlace(unsigned char* Ab, const float sc[
       }
 #pragma unroll
       for (int o = 16; o; o >>= 1) qd += __shfl_xor_sync(0xFFFFFFFFu, qd, o);
-      const float var = qd * INV_C;
-      float dScale = 1.f;
-      float inv;
-      if (isfinite(var)) {
-        inv = rsqrtf(var + 1e-5f);
-      } else {
-        dScale = S;
+      const bool ok = isfinite(qd);
+      badMask |= ok ? 0u : (1u << u);
+      const float inv = rsqrtf(fmaf(qd, INV_C, 1e-5f));
+      uint2 w;
+      w.x = f16x2(fmaf((v[u][0] - mean) * inv, sc[0], of[0]),
+                  fmaf((v[u][1] - mean) * inv, sc[1], of[1]));
+      w.y = f16x2(fmaf((v[u][2] - mean) * inv, sc[2], of[2]),
+                  fmaf((v[u][3] - mean) * inv, sc[3], of[3]));
+      if (ok) *reinterpret_cast<uint2*>(Ab + swOff(r0 + 4 * u, lane >> 1, TM) + (lane & 1) * 8) = w;
+    }
+    if (__builtin_expect(badMask != 0u, 0)) {
+#pragma unroll 1
+      for (int u = 0; u < 8; ++u) {
+        if (!(badMask & (1u << u))) continue;
+        const size_t off = swOff(r0 + 4 * u, lane >> 1, TM) + (lane & 1) * 8;
+        const uint2 raw = *reinterpret_cast<const uint2*>(Ab + off);
+        const float2 x = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        const float2 y = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        const float rv[4] = {x.x, x.y, y.x, y.y};
+        float s2 = ((rv[0] * INV_C + rv[1] * INV_C) + rv[2] * INV_C) + rv[3] * INV_C;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) s2 += __shfl_xor_sync(0xFFFFFFFFu, s2, o);
+        const float mean = s2;
         const float ms = mean * S;
         float qs = 0.f;
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
-          const float ds = fmaf(v[u][e], S, -ms);
+          const float ds = fmaf(rv[e], S, -ms);
           qs = fmaf(ds, ds, qs);
         }
 #pragma unroll
         for (int o = 16; o; o >>= 1) qs += __shfl_xor_sync(0xFFFFFFFFu, qs, o);
         const float vs = qs * INV_C;
-        inv = rsqrtf(vs == 0.f ? 1e-5f : vs);
+        const float inv = rsqrtf(vs == 0.f ? 1e-5f : vs);
+        uint2 w;
+        w.x = f16x2(fmaf(fmaf(rv[0], S, -ms) * inv, sc[0], of[0]),
+                    fmaf(fmaf(rv[1], S, -ms) * inv, sc[1], of[1]));
+        w.y = f16x2(fmaf(fmaf(rv[2], S, -ms) * inv, sc[2], of[2]),
+                    fmaf(fmaf(rv[3], S, -ms) * inv, sc[3], of[3]));
+        *reinterpret_cast<uint2*>(Ab + off) = w;
       }
-      const float ms = mean * dScale;
-      uint2 w;
-      w.x = f16x2(fmaf(fmaf(v[u][0], dScale, -ms) * inv, sc[0], of[0]),
-                  fmaf(fmaf(v[u][1], dScale, -ms) * inv, sc[1], of[1]));
-      w.y = f16x2(fmaf(fmaf(v[u][2], dScale, -ms) * inv, sc[2], of[2]),
-                  fmaf(fmaf(v[u][3], dScale, -ms) * inv, sc[3], of[3]));
-      *reinterpret_cast<uint2*>(Ab + swOff(r0 + 4 * u, lane >> 1, TM) + (lane & 1) * 8) = w;
     }
   }
 }
