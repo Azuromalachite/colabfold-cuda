@@ -174,7 +174,7 @@ toutTin80K(const __nv_bfloat16* __restrict__ prod,
   }
 
   uint32_t zNew[2][4][4];
-  float sumZ[2] = {0.f, 0.f}, sqZ[2] = {0.f, 0.f};
+  float sumZ[2] = {0.f, 0.f};
   const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
 #pragma unroll
   for (int nC = 0; nC < 4; ++nC) {
@@ -229,20 +229,34 @@ toutTin80K(const __nv_bfloat16* __restrict__ prod,
         zNew[h][nC][s] = o[s];
         float2 zf = p2f(b);
         sumZ[h] += zf.x + zf.y;
-        sqZ[h] += zf.x * zf.x + zf.y * zf.y;
       }
       *reinterpret_cast<uint4*>(const_cast<P16*>(pr2[h]) + nC * 32) = make_uint4(o[0], o[1], o[2], o[3]);
     }
   }
 
-  // Register-direct 2-shuffle LN + q4Transpose -> overwrite xa[8][4]
+  // Register-direct 2-shuffle LN (centered variance) + q4Transpose -> overwrite xa[8][4]
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     sumZ[h] += __shfl_xor_sync(~0u, sumZ[h], 1); sumZ[h] += __shfl_xor_sync(~0u, sumZ[h], 2);
-    sqZ[h]  += __shfl_xor_sync(~0u, sqZ[h], 1);  sqZ[h]  += __shfl_xor_sync(~0u, sqZ[h], 2);
   }
-  const float mean0 = sumZ[0] * (1.f / 128.f), inv0 = rsqrtf(fmaxf(sqZ[0] * (1.f / 128.f) - mean0 * mean0, 0.f) + 1e-5f);
-  const float mean1 = sumZ[1] * (1.f / 128.f), inv1 = rsqrtf(fmaxf(sqZ[1] * (1.f / 128.f) - mean1 * mean1, 0.f) + 1e-5f);
+  const float mean0 = sumZ[0] * (1.f / 128.f), mean1 = sumZ[1] * (1.f / 128.f);
+  float q0 = 0.f, q1 = 0.f;
+#pragma unroll
+  for (int nC = 0; nC < 4; ++nC) {
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      float2 v0 = p2f(*reinterpret_cast<const P162*>(&zNew[0][nC][s]));
+      float2 v1 = p2f(*reinterpret_cast<const P162*>(&zNew[1][nC][s]));
+      float d0x = v0.x - mean0, d0y = v0.y - mean0;
+      float d1x = v1.x - mean1, d1y = v1.y - mean1;
+      q0 += d0x * d0x + d0y * d0y;
+      q1 += d1x * d1x + d1y * d1y;
+    }
+  }
+  q0 += __shfl_xor_sync(~0u, q0, 1); q0 += __shfl_xor_sync(~0u, q0, 2);
+  q1 += __shfl_xor_sync(~0u, q1, 1); q1 += __shfl_xor_sync(~0u, q1, 2);
+  const float inv0 = rsqrtf(q0 * (1.f / 128.f) + 1e-5f);
+  const float inv1 = rsqrtf(q1 * (1.f / 128.f) + 1e-5f);
 #pragma unroll
   for (int nC = 0; nC < 4; ++nC) {
     uint32_t hA[4], hB[4];
@@ -314,7 +328,7 @@ toutTin80K(const __nv_bfloat16* __restrict__ prod,
 
 // -----------------------------------------------------------------------------
 // Kernel 2: toutGin80K — TriOut(incoming) + GridRow In (+bias), C=128 PAIR16
-//   32.0 KB SMEM (3 blk/SM on 100 KB, 4-5 on 164 KB), 4 warps (128t), 0 B spills.
+//   32.0 KB SMEM (3 blk/SM max on sm_80/sm_86, register-bound), 4 warps (128t), 0 B spills.
 //   Supports optional unshifted gateBias qb[0..127] and inline bias zero-padding to stride.
 // -----------------------------------------------------------------------------
 __global__ void __launch_bounds__(128, 3)
@@ -435,7 +449,7 @@ toutGin80K(const __nv_bfloat16* __restrict__ prod,
   }
 
   uint32_t zNew[2][4][4];
-  float sumZ[2] = {0.f, 0.f}, sqZ[2] = {0.f, 0.f};
+  float sumZ[2] = {0.f, 0.f};
   const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
 #pragma unroll
   for (int nC = 0; nC < 4; ++nC) {
@@ -490,20 +504,34 @@ toutGin80K(const __nv_bfloat16* __restrict__ prod,
         zNew[h][nC][s] = o[s];
         float2 zf = p2f(b);
         sumZ[h] += zf.x + zf.y;
-        sqZ[h] += zf.x * zf.x + zf.y * zf.y;
       }
       *reinterpret_cast<uint4*>(const_cast<P16*>(pr2[h]) + nC * 32) = make_uint4(o[0], o[1], o[2], o[3]);
     }
   }
 
-  // Register-direct 2-shuffle LN + q4Transpose -> overwrite xa[8][4]
+  // Register-direct 2-shuffle LN (centered variance) + q4Transpose -> overwrite xa[8][4]
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     sumZ[h] += __shfl_xor_sync(~0u, sumZ[h], 1); sumZ[h] += __shfl_xor_sync(~0u, sumZ[h], 2);
-    sqZ[h]  += __shfl_xor_sync(~0u, sqZ[h], 1);  sqZ[h]  += __shfl_xor_sync(~0u, sqZ[h], 2);
   }
-  const float mean0 = sumZ[0] * (1.f / 128.f), inv0 = rsqrtf(fmaxf(sqZ[0] * (1.f / 128.f) - mean0 * mean0, 0.f) + 1e-5f);
-  const float mean1 = sumZ[1] * (1.f / 128.f), inv1 = rsqrtf(fmaxf(sqZ[1] * (1.f / 128.f) - mean1 * mean1, 0.f) + 1e-5f);
+  const float mean0 = sumZ[0] * (1.f / 128.f), mean1 = sumZ[1] * (1.f / 128.f);
+  float q0 = 0.f, q1 = 0.f;
+#pragma unroll
+  for (int nC = 0; nC < 4; ++nC) {
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      float2 v0 = p2f(*reinterpret_cast<const P162*>(&zNew[0][nC][s]));
+      float2 v1 = p2f(*reinterpret_cast<const P162*>(&zNew[1][nC][s]));
+      float d0x = v0.x - mean0, d0y = v0.y - mean0;
+      float d1x = v1.x - mean1, d1y = v1.y - mean1;
+      q0 += d0x * d0x + d0y * d0y;
+      q1 += d1x * d1x + d1y * d1y;
+    }
+  }
+  q0 += __shfl_xor_sync(~0u, q0, 1); q0 += __shfl_xor_sync(~0u, q0, 2);
+  q1 += __shfl_xor_sync(~0u, q1, 1); q1 += __shfl_xor_sync(~0u, q1, 2);
+  const float inv0 = rsqrtf(q0 * (1.f / 128.f) + 1e-5f);
+  const float inv1 = rsqrtf(q1 * (1.f / 128.f) + 1e-5f);
 #pragma unroll
   for (int nC = 0; nC < 4; ++nC) {
     uint32_t hA[4], hB[4];
@@ -624,7 +652,7 @@ toutGin80K(const __nv_bfloat16* __restrict__ prod,
 
 // -----------------------------------------------------------------------------
 // Kernel 3: goutGin80K — GridRow Out + GridCol In (+bias), 8x8 2D Tile, C=128 PAIR16
-//   32.0 KB SMEM (3 blk/SM on 100 KB, 4-5 on 164 KB), 4 warps (128t), 0 B spills.
+//   32.0 KB SMEM (3 blk/SM max on sm_80/sm_86, register-bound), 4 warps (128t), 0 B spills.
 //   8x8 2D tiling keeps BOTH pair/gatheredRow[i,j] AND qkvgCol[j,i] inside 8 DRAM rows.
 // -----------------------------------------------------------------------------
 __global__ void __launch_bounds__(128, 3)
@@ -705,7 +733,7 @@ goutGin80K(const half* __restrict__ gatheredRow, const half* __restrict__ WoutRo
   }
 
   uint32_t zNew[2][16];
-  float sumZ[2] = {0.f, 0.f}, sqZ[2] = {0.f, 0.f};
+  float sumZ[2] = {0.f, 0.f};
   const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
 
 #pragma unroll
@@ -768,21 +796,32 @@ goutGin80K(const half* __restrict__ gatheredRow, const half* __restrict__ WoutRo
           zNew[h][(hh * 2 + h4) * 4 + s] = o[s];
           float2 zf = p2f(b);
           sumZ[h] += zf.x + zf.y;
-          sqZ[h] += zf.x * zf.x + zf.y * zf.y;
         }
         *reinterpret_cast<uint4*>(reinterpret_cast<P16*>(pair) + rowIdx[h] * C + colOff) = make_uint4(o[0], o[1], o[2], o[3]);
       }
     }
   }
 
-  // Register-direct 2-shuffle LN + q4Transpose -> overwrite xa[8][4]
+  // Register-direct 2-shuffle LN (centered variance) + q4Transpose -> overwrite xa[8][4]
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     sumZ[h] += __shfl_xor_sync(~0u, sumZ[h], 1); sumZ[h] += __shfl_xor_sync(~0u, sumZ[h], 2);
-    sqZ[h]  += __shfl_xor_sync(~0u, sqZ[h], 1);  sqZ[h]  += __shfl_xor_sync(~0u, sqZ[h], 2);
   }
-  const float mean0 = sumZ[0] * (1.f / 128.f), inv0 = rsqrtf(fmaxf(sqZ[0] * (1.f / 128.f) - mean0 * mean0, 0.f) + 1e-5f);
-  const float mean1 = sumZ[1] * (1.f / 128.f), inv1 = rsqrtf(fmaxf(sqZ[1] * (1.f / 128.f) - mean1 * mean1, 0.f) + 1e-5f);
+  const float mean0 = sumZ[0] * (1.f / 128.f), mean1 = sumZ[1] * (1.f / 128.f);
+  float q0 = 0.f, q1 = 0.f;
+#pragma unroll
+  for (int k = 0; k < 16; ++k) {
+    float2 v0 = p2f(*reinterpret_cast<const P162*>(&zNew[0][k]));
+    float2 v1 = p2f(*reinterpret_cast<const P162*>(&zNew[1][k]));
+    float d0x = v0.x - mean0, d0y = v0.y - mean0;
+    float d1x = v1.x - mean1, d1y = v1.y - mean1;
+    q0 += d0x * d0x + d0y * d0y;
+    q1 += d1x * d1x + d1y * d1y;
+  }
+  q0 += __shfl_xor_sync(~0u, q0, 1); q0 += __shfl_xor_sync(~0u, q0, 2);
+  q1 += __shfl_xor_sync(~0u, q1, 1); q1 += __shfl_xor_sync(~0u, q1, 2);
+  const float inv0 = rsqrtf(q0 * (1.f / 128.f) + 1e-5f);
+  const float inv1 = rsqrtf(q1 * (1.f / 128.f) + 1e-5f);
 #pragma unroll
   for (int nC = 0; nC < 4; ++nC) {
     uint32_t hA[4], hB[4];
@@ -989,7 +1028,7 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
 #pragma unroll
   for (int h = 0; h < 2; ++h) live[h] = idxOf(warp * 16 + g + 8 * h, gIdx[h], pIdx[h]);
 
-  float sumZ[2] = {0.f, 0.f}, sqZ[2] = {0.f, 0.f};
+  float sumZ[2] = {0.f, 0.f};
   const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
   uint32_t zReg[2][4][4];
 
@@ -1051,20 +1090,34 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
         zReg[h][nC][s] = o[s];
         float2 zf = p2f(b);
         sumZ[h] += zf.x + zf.y;
-        sqZ[h] += zf.x * zf.x + zf.y * zf.y;
       }
       *reinterpret_cast<uint4*>(Zmid + sw128(warp * 16 + g + 8 * h, cBase)) = make_uint4(o[0], o[1], o[2], o[3]);
     }
   }
 
-  // Register-direct 2-shuffle LN + q4Transpose -> overwrite xa[8][4]
+  // Register-direct 2-shuffle LN (centered variance) + q4Transpose -> overwrite xa[8][4]
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     sumZ[h] += __shfl_xor_sync(~0u, sumZ[h], 1); sumZ[h] += __shfl_xor_sync(~0u, sumZ[h], 2);
-    sqZ[h]  += __shfl_xor_sync(~0u, sqZ[h], 1);  sqZ[h]  += __shfl_xor_sync(~0u, sqZ[h], 2);
   }
-  const float mean0 = sumZ[0] * (1.f / 128.f), inv0 = rsqrtf(fmaxf(sqZ[0] * (1.f / 128.f) - mean0 * mean0, 0.f) + 1e-5f);
-  const float mean1 = sumZ[1] * (1.f / 128.f), inv1 = rsqrtf(fmaxf(sqZ[1] * (1.f / 128.f) - mean1 * mean1, 0.f) + 1e-5f);
+  const float mean0 = sumZ[0] * (1.f / 128.f), mean1 = sumZ[1] * (1.f / 128.f);
+  float q0 = 0.f, q1 = 0.f;
+#pragma unroll
+  for (int nC = 0; nC < 4; ++nC) {
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      float2 v0 = p2f(*reinterpret_cast<const P162*>(&zReg[0][nC][s]));
+      float2 v1 = p2f(*reinterpret_cast<const P162*>(&zReg[1][nC][s]));
+      float d0x = v0.x - mean0, d0y = v0.y - mean0;
+      float d1x = v1.x - mean1, d1y = v1.y - mean1;
+      q0 += d0x * d0x + d0y * d0y;
+      q1 += d1x * d1x + d1y * d1y;
+    }
+  }
+  q0 += __shfl_xor_sync(~0u, q0, 1); q0 += __shfl_xor_sync(~0u, q0, 2);
+  q1 += __shfl_xor_sync(~0u, q1, 1); q1 += __shfl_xor_sync(~0u, q1, 2);
+  const float inv0 = rsqrtf(q0 * (1.f / 128.f) + 1e-5f);
+  const float inv1 = rsqrtf(q1 * (1.f / 128.f) + 1e-5f);
 #pragma unroll
   for (int nC = 0; nC < 4; ++nC) {
     uint32_t hA[4], hB[4];
