@@ -187,7 +187,8 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   bool check = !oracle.empty() && !warm;
 #if LF_EF2_TRANS12
   ef2tr12::resetJobOvf();
-  ef2tr12::OVF_HOLD = check;
+  // on for ESMFold2-Fast alone: 81 complexes, four seeds, passed there and missed the limit on the full model (FASTER.md)
+  ef2tr12::OVF_HOLD = check || hasMsaEncoder() || !parcaeRecycle();
 #endif
   bool split = false;
   float *hidden = nullptr, *lmZ = nullptr, *sInputs = nullptr, *zi = nullptr, *z = nullptr;

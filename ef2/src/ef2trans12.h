@@ -2,7 +2,7 @@
 // Compiles cleanly across all target archs; set -DLF_EF2_TRANS12=0 for 0-diff opt-out.
 #pragma once
 #ifndef LF_EF2_TRANS12
-#define LF_EF2_TRANS12 0
+#define LF_EF2_TRANS12 1
 #endif
 #include <cuda.h>
 #include <cuda_runtime.h>
