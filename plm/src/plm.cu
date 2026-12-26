@@ -6,7 +6,7 @@
 #include "../../cpp/featurise/fetch.h"
 #include <fstream>
 
-static const std::string ALPHABET = "LAGVSERTIDPKQNFYMHWCX";
+static const std::string ALPHABET = "LAGVSERTIDPKQNFYMHWCXBUZO";
 
 struct Record { std::string name, sequence; };
 
@@ -36,7 +36,7 @@ static std::vector<Record> readFasta(const std::string& path) {
 static void checkSequence(const std::string& name, const std::string& sequence) {
   if (sequence.empty()) throw std::runtime_error(name + ": empty sequence");
   if (sequence.find_first_not_of(ALPHABET) != std::string::npos)
-    throw std::runtime_error(name + ": expected a single protein chain, standard uppercase letters or X");
+    throw std::runtime_error(name + ": expected a single protein chain, standard uppercase letters or X/B/U/Z/O");
   if (sequence.size() > 65534) throw std::runtime_error(name + ": longer than 65534 residues");
 }
 
