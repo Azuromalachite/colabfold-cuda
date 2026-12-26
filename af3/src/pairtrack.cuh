@@ -4198,7 +4198,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
     if constexpr (std::is_same_v<T, half>) {
       const std::string colPre = pre + ".pairAttention2";
-      if (!isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) &&
+      if (hopperKernels() && !isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) &&
           !M.flag("trunk.dialect.bf16TriAttBias") &&
           !mg::splitting(pair) && PAIR16 && C == 128 && heads * D == 128 && D == 32 && !RESIDUAL_INTO && MASK_ALL_ONES &&
           (gridbias90::enabled() ||
