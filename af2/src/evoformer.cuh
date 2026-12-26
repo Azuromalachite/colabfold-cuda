@@ -968,6 +968,7 @@ inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, fl
 
 // a transition's rows at a time where its widened rows are written: ~128 MB of them
 inline size_t transitionChunk(int I) { return std::max<size_t>(32768, ((size_t)128 << 20) / (2 * (size_t)(I + 8))); }
+#include "af2msatr12host.cuh" // (Blackwell: single-pass TMA C=256 ReLU+bias MSA transition, LF_AF2_MSATR12)
 inline void transition(float* x, size_t rows, int C, const std::string& T, int blk) {
   int I = (int)dimW(T + "/transition1/weights", blk < 0 ? 1 : 2);     // 4C in the stacks, 2C in the template's
   // at 128 channels (the pair stacks) af3's fused transition, its ReLU-with-bias form: the LayerNorm'd
@@ -1005,6 +1006,14 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
     // the cuBLASLt fallback below still receives it when transition256 declines)
     const bool msa16F8 = MSA16 && !MSA16_HALF && C == 256 && I == 4 * C && f8m::on();
     const f8m::F8* emittedF8 = msa16F8 ? (const f8m::F8*)takeEmittedLn(T + "/input_layer_norm", blk, x, rows) : nullptr;
+#if LF_AF2_MSATR12 && defined(LF_FLASH90_LINKED)
+    if (msa16F8 &&
+        af2tr12::run(T + "#" + std::to_string(blk), x, emittedF8, rows, I,
+                     P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                     PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                     P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
+      return;
+#endif
     if (msa16F8 &&
         f8m::transition256(T + "#" + std::to_string(blk), x, emittedF8, rows, I,
                            P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
