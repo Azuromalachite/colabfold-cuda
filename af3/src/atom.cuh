@@ -1992,12 +1992,12 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
   }
 #endif
   T* attention = gathered;
-  // (a Hopper card: optional Transition2 + gated add + adaptive LayerNorm + widening + SwiGLU + narrowing
-  //  + optional in-place !deferAdd epilogue in ONE kernel; AF3_AFFN90=0 for the separate kernels)
+#ifndef LF_ATOM_NORES_AGGR16
+#define LF_ATOM_NORES_AGGR16 1  // Both NO_RES FFN epilogues can pack the masked act for aggregation, saving halveRowsK.
+#endif
   bool fusedFfn = false;
   if constexpr (std::is_same_v<T, half>) {
-    static const int foldMode = 1;
-    static const int sactMode = 1;
+    static const int foldMode = 1, sactMode = 1;
     if (canFuseFfn) {
       // Folding deferAdd into atomFfn90LnTK wins whenever sAct is SMEM-cached (NA=80 or NA=96 with NST=2).
 #ifndef LF_AFFNT_UP
@@ -2008,7 +2008,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
       const bool upT = LF_AFFNT_UP && up && hasTr2 && !st.noResidual && q1 > 0 && R == 5 * q1 && (naT == 80 || naT == 96);
       const bool doFold = !st.noResidual && deferAdd && foldMode && didFold != nullptr && (!up || upT) && (foldMode >= 2 || ffnSact);
       half* attOut = (st.noResidual && hasTr2 && deferAdd) ? (scratch<T>("ab.attention", qRows * C) + r0 * C) : nullptr;
-      half* a16 = (!st.noResidual && !deferAdd && act16Out) ? act16Out : nullptr;
+      half* a16 = ((!st.noResidual || LF_ATOM_NORES_AGGR16) && !deferAdd && act16Out) ? act16Out : nullptr;
       const bool fC16 = cond16 && !st.noResidual && (!up || upT) && bc.zg16 != nullptr;
       affn90::runLn(act, gathered, zg, ffwScale, ffwShift, (deferAdd && !doFold) ? projected : nullptr,
                     hasTr2 ? Wh(B + ".Transition2") : nullptr, Wh(w1), Wh(B + ".ffwTransition2"),
@@ -2023,7 +2023,7 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
     else if (canFuseFfn80) {
       const bool doFold = !st.noResidual && deferAdd && foldMode && didFold != nullptr;
       half* attOut = (st.noResidual && hasTr2 && deferAdd) ? (scratch<T>("ab.attention", qRows * C) + r0 * C) : nullptr;
-      half* a16 = (!st.noResidual && !deferAdd && act16Out) ? act16Out : nullptr;
+      half* a16 = ((!st.noResidual || LF_ATOM_NORES_AGGR16) && !deferAdd && act16Out) ? act16Out : nullptr;
       atom80::runFfnLn(act, gathered, zg, ffwScale, ffwShift, (deferAdd && !doFold) ? projected : nullptr,
                        hasTr2 ? Wh(B + ".Transition2") : nullptr, Wh(w1), Wh(B + ".ffwTransition2"),
                        tg, doFold ? foldMask : postMask, (int)R, (int)q1, I, up, st.noResidual, ADA_RAW,
