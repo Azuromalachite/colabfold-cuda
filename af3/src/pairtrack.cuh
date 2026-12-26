@@ -2186,6 +2186,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #include "glu80.cuh"
 #include "../../ef2/src/transi8.cuh"
 #include "gridi8.cuh"
+#include "tc5glu.h"
+#if LF_TC5_GLU_WIDE && defined(LF_AF3_MAIN_TU)
+#include "tc5gluhost.cuh"
+#endif
 template <class T>
 // rowsMost: the most rows this call site is ever handed (an MSA's trunk.Smax x tokens) - its whole-rows levers are
 // decided against that, so a pass with few rows cannot take room a later pass with more needs elsewhere; NEVER_WHOLE
@@ -2209,6 +2213,9 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
 #endif
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && f8a::transition8(x, rows, C, I, pre)) return;
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && fusedTransition(x, rows, C, I, pre)) return;
+#if LF_TC5_GLU_WIDE && defined(LF_AF3_MAIN_TU)
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && tc5glu::run(x, into(x), rows, C, I, pre, neverWhole, rowsMost)) return;
+#endif
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C == tri90::CZ && (I == tri90::TI || I == 512) && rows >= (size_t)h90Min() * h90Min() && hopperKernels()) {
     // Hopper, C=256, I=1024 (Protenix-2): single fused wgmma SwiGLU kernel (no [rows, 1024] HBM round-trip)
     // (...with its e4m3 up-projection where the card's FP8 forms are on, as ESMFold2 runs it: that form measured FREE there - the
