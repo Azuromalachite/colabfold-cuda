@@ -1086,55 +1086,80 @@ inline void singleProjections(const Denoiser& d) {
                          CUDA_R_32F, C, &zero, (void* const*)(d.ptrs + 2 * d.entries), CUDA_R_32F, d.entries * C,
                          d.entries, ct, FAST ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT));
 }
-template <bool HAS_O, bool GH = false, bool TANH = false, bool OH = false>
-__global__ void __launch_bounds__(192, 8)
+// The five samples use the same conditioning row. Keep their activations in registers
+// and their six warp sums separate, with one block-wide wait for all five reductions.
+#ifndef LF_EF2_ADALN5
+#define LF_EF2_ADALN5 1
+#endif
+template <bool HAS_O, bool GH = false, bool TANH = false, bool OH = false, int NS = 1>
+__global__ void __launch_bounds__(192, NS == 1 ? 8 : 4)
 adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* __restrict__ gb,
               const float* __restrict__ sh, half* __restrict__ out, int ld,
               const float* __restrict__ o = nullptr, const float* __restrict__ og = nullptr,
               const float* __restrict__ ogb = nullptr, int T0 = 0) {
-  __shared__ float2 warpStat[6];
-  size_t row = blockIdx.x;
-  size_t grow = T0 ? (row % (size_t)T0) : row;
-  float* xr = a + row * 768;
-  auto sg = [](float v) {
-    if constexpr (TANH) { return sigmH(v); } else { return 1.f / (1.f + expf(-v)); }
-  };
-  int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  float4 x4 = __ldg(reinterpret_cast<const float4*>(xr) + tid);
+  __shared__ float2 warpStat[NS][6];
+  const size_t first = blockIdx.x;
+  const size_t grow = (NS == 1 && T0) ? first % (size_t)T0 : first;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  float4 updateGate;
   if constexpr (HAS_O) {
-    float4 o4 = OH ? gLoad4<true>(o, row, 768, tid) : __ldg(reinterpret_cast<const float4*>(o + row * 768) + tid);   // (OH: the update f16, [T][768] halves)
-    float4 og4 = gLoad4<GH>(og, grow, ld, tid);
-    float4 ogb4 = __ldg(reinterpret_cast<const float4*>(ogb) + tid);
-    x4.x = __fadd_rn(x4.x, __fmul_rn(o4.x, sg(og4.x + ogb4.x)));
-    x4.y = __fadd_rn(x4.y, __fmul_rn(o4.y, sg(og4.y + ogb4.y)));
-    x4.z = __fadd_rn(x4.z, __fmul_rn(o4.z, sg(og4.z + ogb4.z)));
-    x4.w = __fadd_rn(x4.w, __fmul_rn(o4.w, sg(og4.w + ogb4.w)));
-    reinterpret_cast<float4*>(xr)[tid] = x4;
+    const float4 og4 = gLoad4<GH>(og, grow, ld, tid);
+    const float4 ogb4 = __ldg(reinterpret_cast<const float4*>(ogb) + tid);
+    auto sg = [](float v) {
+      if constexpr (TANH) { return sigmH(v); } else { return 1.f / (1.f + expf(-v)); }
+    };
+    updateGate = make_float4(sg(og4.x + ogb4.x), sg(og4.y + ogb4.y), sg(og4.z + ogb4.z), sg(og4.w + ogb4.w));
   }
-  float4 g4 = gLoad4<GH>(g, grow, ld, tid);
-  float4 gb4 = __ldg(reinterpret_cast<const float4*>(gb) + tid);
-  float4 sh4 = gLoad4<GH>(sh, grow, ld, tid);
-  float s = (x4.x + x4.y) + (x4.z + x4.w);
-  float s2 = (x4.x * x4.x + x4.y * x4.y) + (x4.z * x4.z + x4.w * x4.w);
+  float4 x[NS];
   #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) {
-    s += __shfl_xor_sync(~0u, s, off);
-    s2 += __shfl_xor_sync(~0u, s2, off);
+  for (int k = 0; k < NS; ++k) {
+    const size_t row = first + (size_t)k * T0;
+    float4* xr = reinterpret_cast<float4*>(a + row * 768) + tid;
+    float4 x4 = *xr;
+    if constexpr (HAS_O) {
+      const float4 o4 = OH ? gLoad4<true>(o, row, 768, tid) : __ldg(reinterpret_cast<const float4*>(o + row * 768) + tid);
+      x4.x = __fadd_rn(x4.x, __fmul_rn(o4.x, updateGate.x));
+      x4.y = __fadd_rn(x4.y, __fmul_rn(o4.y, updateGate.y));
+      x4.z = __fadd_rn(x4.z, __fmul_rn(o4.z, updateGate.z));
+      x4.w = __fadd_rn(x4.w, __fmul_rn(o4.w, updateGate.w));
+      *xr = x4;
+    }
+    x[k] = x4;
+    float s = (x4.x + x4.y) + (x4.z + x4.w);
+    float s2 = (x4.x * x4.x + x4.y * x4.y) + (x4.z * x4.z + x4.w * x4.w);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      s += __shfl_xor_sync(~0u, s, off);
+      s2 += __shfl_xor_sync(~0u, s2, off);
+    }
+    if (lane == 0) warpStat[k][warp] = make_float2(s, s2);
   }
-  if (lane == 0) warpStat[warp] = make_float2(s, s2);
+  const float4 g4 = gLoad4<GH>(g, grow, ld, tid);
+  const float4 gb4 = __ldg(reinterpret_cast<const float4*>(gb) + tid);
+  const float4 sh4 = gLoad4<GH>(sh, grow, ld, tid);
+  // Keep the denominator for the original division on the non-tanh path.
+  auto gate = [](float v) {
+    if constexpr (TANH) { return sigmH(v); } else { return 1.f + expf(-v); }
+  };
+  const float4 scale = make_float4(gate(g4.x + gb4.x), gate(g4.y + gb4.y), gate(g4.z + gb4.z), gate(g4.w + gb4.w));
   __syncthreads();
-  float2 w0 = warpStat[0], w1 = warpStat[1], w2 = warpStat[2], w3 = warpStat[3], w4 = warpStat[4], w5 = warpStat[5];
-  float mean = ((w0.x + w1.x) + (w2.x + w3.x) + (w4.x + w5.x)) * (1.f / 768.f);
-  float var = fmaxf(((w0.y + w1.y) + (w2.y + w3.y) + (w4.y + w5.y)) * (1.f / 768.f) - mean * mean, 0.f);
-  float inv = rsqrtf(var + 1e-5f);
-  float y0 = TANH ? __fadd_rn(((x4.x - mean) * inv) * sg(g4.x + gb4.x), sh4.x) : __fadd_rn(((x4.x - mean) * inv) / (1.f + expf(-(g4.x + gb4.x))), sh4.x);
-  float y1 = TANH ? __fadd_rn(((x4.y - mean) * inv) * sg(g4.y + gb4.y), sh4.y) : __fadd_rn(((x4.y - mean) * inv) / (1.f + expf(-(g4.y + gb4.y))), sh4.y);
-  float y2 = TANH ? __fadd_rn(((x4.z - mean) * inv) * sg(g4.z + gb4.z), sh4.z) : __fadd_rn(((x4.z - mean) * inv) / (1.f + expf(-(g4.z + gb4.z))), sh4.z);
-  float y3 = TANH ? __fadd_rn(((x4.w - mean) * inv) * sg(g4.w + gb4.w), sh4.w) : __fadd_rn(((x4.w - mean) * inv) / (1.f + expf(-(g4.w + gb4.w))), sh4.w);
-  __half2 h0 = __floats2half2_rn(y0, y1);
-  __half2 h1 = __floats2half2_rn(y2, y3);
-  reinterpret_cast<uint2*>(out + row * 768)[tid] =
-      make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+  #pragma unroll
+  for (int k = 0; k < NS; ++k) {
+    const float2* w = warpStat[k];
+    const float mean = ((w[0].x + w[1].x) + (w[2].x + w[3].x) + (w[4].x + w[5].x)) * (1.f / 768.f);
+    const float var = fmaxf(((w[0].y + w[1].y) + (w[2].y + w[3].y) + (w[4].y + w[5].y)) * (1.f / 768.f) - mean * mean, 0.f);
+    const float inv = rsqrtf(var + 1e-5f);
+    auto norm = [&](float v, float f, float shift) {
+      const float n = (v - mean) * inv;
+      return __fadd_rn(TANH ? n * f : n / f, shift);
+    };
+    const float4 x4 = x[k];
+    const __half2 h0 = __floats2half2_rn(norm(x4.x, scale.x, sh4.x), norm(x4.y, scale.y, sh4.y));
+    const __half2 h1 = __floats2half2_rn(norm(x4.z, scale.z, sh4.z), norm(x4.w, scale.w, sh4.w));
+    const size_t row = first + (size_t)k * T0;
+    reinterpret_cast<uint2*>(out + row * 768)[tid] =
+        make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+  }
 }
 // adaLN: sigmoid(LN(s; scale) @ gate + gateBias) * LN(a) + LN(s; scale) @ shift, the projections from G
 template <class TY = float>
@@ -1147,9 +1172,13 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
       // (G f16 - gHalf: an entry is C halves, so the f32-typed pointers sit at half the byte offset)
       if (gHalf(d)) {
         auto hp = [&](const float* q) { return reinterpret_cast<const float*>(reinterpret_cast<const half*>(d.G) + (q - d.G)); };
-        if (o && oHalf) adaLNHalf768K<true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb, T0);
-        else if (o) adaLNHalf768K<true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb, T0);
-        else adaLNHalf768K<false, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, nullptr, nullptr, nullptr, T0);
+        const float *gate = hp(d.G + (size_t)e * C), *bias = F(B + "gateBias"), *shift = hp(d.G + (size_t)(e + 1) * C);
+        if (LF_EF2_ADALN5 && S == 5 && (!o || oHalf)) {
+          if (o) adaLNHalf768K<true, true, true, true, 5><<<(unsigned)T1, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, o, hp(og), ogb, T1);
+          else adaLNHalf768K<false, true, true, false, 5><<<(unsigned)T1, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, nullptr, nullptr, nullptr, T1);
+        } else if (o && oHalf) adaLNHalf768K<true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, o, hp(og), ogb, T0);
+        else if (o) adaLNHalf768K<true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, o, hp(og), ogb, T0);
+        else adaLNHalf768K<false, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, nullptr, nullptr, nullptr, T0);
         return;
       }
       if (o)
