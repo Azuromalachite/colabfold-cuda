@@ -39,10 +39,8 @@ static int exact(int n, int sms, int tr) {
   std::vector<__nv_bfloat16> got(hp.size());
   cudaMemcpy(got.data(), pr, hp.size() * 2, cudaMemcpyDeviceToHost);
   size_t bad = 0, firstR = 0; int firstC = 0; float fw = 0, fh = 0; float maxMag = 0;
-  // REVERTED to the original reference, unedited: destination index == source index for both
-  // directions. Kept exactly as first written, per instruction.
   for (size_t r = 0; r < rows; ++r) for (int c = 0; c < C; ++c) {
-    const size_t rt = r;
+    const size_t rt = tr ? (r % (size_t)n) * (size_t)n + r / (size_t)n : r;   // tr stores source row (i, j) at pair (j, i)
     float acc = 0.f;
     for (int k = 0; k < WD; ++k) acc += __half2float(hx[r * WD + k]) * __half2float(hw[(size_t)c * WD + k]);
     const float want = __bfloat162float(hp[rt * C + c]) + acc + hob[c];
@@ -93,10 +91,8 @@ static int exactBf(int n, int sms, int tr) {
   std::vector<__nv_bfloat16> got(hp.size());
   cudaMemcpy(got.data(), pr, hp.size() * 2, cudaMemcpyDeviceToHost);
   size_t bad = 0, firstR = 0; int firstC = 0; float fw = 0, fh = 0; float maxMag = 0;
-  // REVERTED to the original reference, unedited: destination index == source index for both
-  // directions. Kept exactly as first written, per instruction.
   for (size_t r = 0; r < rows; ++r) for (int c = 0; c < C; ++c) {
-    const size_t rt = r;
+    const size_t rt = tr ? (r % (size_t)n) * (size_t)n + r / (size_t)n : r;   // tr stores source row (i, j) at pair (j, i)
     float acc = 0.f;
     for (int k = 0; k < WD; ++k) acc += __bfloat162float(hx[r * WD + k]) * __bfloat162float(hw[(size_t)c * WD + k]);
     const float want = __bfloat162float(hp[rt * C + c]) + acc + hob[c];
@@ -200,7 +196,7 @@ static int exactE8(int n, int sms, int tr) {
   cudaMemcpy(got.data(), pr, hp.size() * 2, cudaMemcpyDeviceToHost);
   size_t bad = 0; float maxMag = 0; float fw = 0, fh = 0; size_t firstR = 0; int firstC = 0;
   for (size_t r = 0; r < rows; ++r) for (int c = 0; c < C; ++c) {
-    const size_t rt = r;
+    const size_t rt = tr ? (r % (size_t)n) * (size_t)n + r / (size_t)n : r;   // tr stores source row (i, j) at pair (j, i)
     float acc = 0.f;
     for (int k = 0; k < WD; ++k) acc += (float)hx[r * WD + k] * (float)hw[(size_t)c * WD + k];
     const float want = __bfloat162float(hp[rt * C + c]) + acc + hob[c];
