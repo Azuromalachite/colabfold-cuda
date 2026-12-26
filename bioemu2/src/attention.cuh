@@ -306,13 +306,19 @@ windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBi
   }
 }
 
-// Tensor Core m16n8k16 token attention for HD == 48: 2 warps (64 threads, BQ == 32 queries per block),
+#ifndef LF_BE2_KV64
+#define LF_BE2_KV64 1
+#endif
+
+// Tensor Core m16n8k16 token attention for HD == 48: 16 queries per warp, BQ queries per block,
 // key tiles of BK == 32 in conflict-free LD == 56 half smem, online softmax across tiles, fused sigm(g) gating.
-__global__ void __launch_bounds__(64, 8)
+template <int BQ>
+__global__ void __launch_bounds__(2 * BQ, 256 / BQ)
 tokenAttention48MMAK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
                      const float* __restrict__ bias, const int* __restrict__ keyMask,
                      half* __restrict__ out, int T, int heads) {
-  constexpr int BQ = 32, BK = 32, HD = 48, LD = 56;
+  static_assert(BQ == 32 || BQ == 64);
+  constexpr int BK = 32, HD = 48, LD = 56;
   __shared__ __align__(16) half Ks[BK * LD];
   __shared__ __align__(16) half Vs[BK * LD];
   __shared__ uint8_t sm[BK];
@@ -352,16 +358,25 @@ tokenAttention48MMAK(const half* __restrict__ qkvg, const float* __restrict__ qB
   const float* bRow0 = (r0 < T) ? (bias + ((size_t)h * T + r0) * T) : nullptr;
   const float* bRow1 = (r1 < T) ? (bias + ((size_t)h * T + r1) * T) : nullptr;
   for (int k0 = 0; k0 < T; k0 += BK) {
+    // At BQ=64 four lanes per key cover K and V channels 0..31. Each lane reuses
+    // its mask and row address for one more 16-byte copy. The tile stays 32 keys.
+    constexpr int lanes = BQ == 64 ? 4 : 6;
     #pragma unroll
-    for (int m = 0; m < 3; ++m) {
-      int u = m * 64 + threadIdx.x;
-      int kj = u / 6, c = (u - kj * 6) * 8;
+    for (int m = 0; m < BK * lanes / (2 * BQ); ++m) {
+      int u = m * (2 * BQ) + threadIdx.x;
+      int kj = u / lanes, c = (u - kj * lanes) * 8;
       int ka = k0 + kj;
       bool live = (ka < T && __ldg(keyMask + ka) != 0);
       if (c == 0) sm[kj] = live ? 1 : 0;
       const half* kv = qkvg + ((size_t)(smp * T + (live ? ka : 0)) * 4 * D + h * HD + c);
       cpAsync16(Ks + kj * LD + c, kv + D, live);
       cpAsync16(Vs + kj * LD + c, kv + 2 * D, live);
+      if constexpr (BQ == 64) {
+        // Lanes 0/1 finish K, 2/3 finish V. Both pairs land at channels 32 and 40.
+        const bool k = tig < 2;
+        const int offset = k ? 32 : 16;
+        cpAsync16((k ? Ks : Vs) + kj * LD + c + offset, kv + (k ? D : 2 * D) + offset, live);
+      }
     }
     cpCommit();
     cpWait<0>();
@@ -695,8 +710,18 @@ inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const floa
                                                                   Idev("atom_pad_mask"), hh, perSample, L.heads);
   } else {
     dim3 grid((unsigned)((perSample + 31) / 32), (unsigned)L.heads, (unsigned)(R / perSample));
-    tokenAttention48MMAK<<<grid, 64, 0, STREAM>>>(qkvg, lw(L, a + "proj_q_bias"), bias,
-                                                  Idev("token_pad_mask"), hh, perSample, L.heads);
+#if LF_BE2_KV64
+    // Require two pairs of nonempty 32-query tiles per SM even on a 148-SM card.
+    if ((size_t)(grid.x / 2) * grid.y * grid.z >= 2 * 148) {
+      grid.x = (grid.x + 1) / 2;
+      tokenAttention48MMAK<64><<<grid, 128, 0, STREAM>>>(qkvg, lw(L, a + "proj_q_bias"), bias,
+                                                        Idev("token_pad_mask"), hh, perSample, L.heads);
+    } else
+#endif
+    {
+      tokenAttention48MMAK<32><<<grid, 64, 0, STREAM>>>(qkvg, lw(L, a + "proj_q_bias"), bias,
+                                                       Idev("token_pad_mask"), hh, perSample, L.heads);
+    }
   }
   float* h = scratch<float>("be2.cl.h", (size_t)R * D);
   linearPre<half>(hh, halfMirror<half>(lw(L, a + "proj_o/weight"), (size_t)D * D), h, R, D, D);
