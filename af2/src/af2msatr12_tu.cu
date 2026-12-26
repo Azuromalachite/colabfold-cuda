@@ -227,7 +227,7 @@ af2MsaTr1P_64_8WK(const __grid_constant__ CUtensorMap tmW1, const __grid_constan
             const float2 f = ldBf16x2(&w[i]);
             v[2 * i] = f.x; v[2 * i + 1] = f.y;
             nfIn |= !(isfinite(f.x) && isfinite(f.y));
-            sum += f.x + f.y;
+            sum += f.x; sum += f.y;                 // (one at a time, as fp8msa.cuh sums them: pairs first can move the mean's last digit)
           }
         } else {
 #pragma unroll
