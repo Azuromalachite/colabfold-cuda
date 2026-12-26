@@ -2214,6 +2214,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #include "glu80.cuh"
 #include "../../ef2/src/transi8.cuh"
 #include "gridi8.cuh"
+#if LF_MX8_HYBTRANS12 && defined(LF_AF3_MAIN_TU)
+#include "mx8hyb12host.cuh"
+#endif
 template <class T>
 // rowsMost: the most rows this call site is ever handed (an MSA's trunk.Smax x tokens) - its whole-rows levers are
 // decided against that, so a pass with few rows cannot take room a later pass with more needs elsewhere; NEVER_WHOLE
@@ -2227,6 +2230,9 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   size_t w1 = lenW(pre + ".transition1");
   if (w1 % (2 * (size_t)C)) { fprintf(stderr, "%s.transition1 has %zu elements, not C %d x 2I\n", pre.c_str(), w1, C); lfExit(1); }
   int I = (int)(w1 / (2 * (size_t)C));
+#if LF_MX8_HYBTRANS12 && defined(LF_AF3_MAIN_TU)
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && mx8hyb12::run(x, into(x), rows, C, I, pre)) return;
+#endif
   // (the fused 128-channel kernel adds in place, so not under a redirected residual - nothing parallel is 128 wide)
   // (an FP8 card at 128 channels under --approx: the transition on e4m3 MMAs, fp8host.cuh's SwiGLU form; else the f16 fused kernel)
 #if LF_MXFP8_TRANS_SM12 && defined(LF_AF3_MAIN_TU)
