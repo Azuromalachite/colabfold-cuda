@@ -257,6 +257,12 @@ __global__ void pairMaskK(const float* seqMask, float* out, int L) {
 // a fold short of room (af2.cu): the chunked forms may engage, and no CUDA graph is captured, so a choice
 // made from the free memory cannot differ between a pass and its capture
 inline LF_TLS bool AF2_TIGHT = false;
+#ifndef LF_TC5_AF2_TRANS
+#define LF_TC5_AF2_TRANS 1
+#endif
+#if LF_TC5_AF2_TRANS && defined(LF_FLASH90_LINKED)
+#include "tc5af2trhost.cuh"
+#endif
 // prev: prevMsaRow [L, 256], prevPair [L, L, 128] (null: the pair itself, re-embedded in place), prevPos [L, 37, 3]
 inline void embed(Trunk& t, int pass, const float* prevMsaRow, const float* prevPair, const float* prevPos) {
   const std::string E = "evoformer/";
@@ -974,6 +980,14 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
   // at 128 channels (the pair stacks) af3's fused transition, its ReLU-with-bias form: the LayerNorm'd
   // rows and the widened ones never written
   // ...and on an FP8 card its e4m3 form (fp8pair.cuh), the f16 one where that does not apply
+#if LF_TC5_AF2_TRANS && defined(LF_FLASH90_LINKED)
+  if (FAST && PAIR16 && !LF_PAIR_FP16 && C == 128 && I == 512 &&
+      tc5af2tr::runPair(T + "#" + std::to_string(blk), reinterpret_cast<__nv_bfloat16*>(x), rows,
+                        P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                        PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                        P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
+    return;
+#endif
   if (FAST && C == 128 && f8p::transition8(T + "#" + std::to_string(blk), x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                                            PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                                            P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
@@ -1000,6 +1014,21 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
     // over 5CAJ's 576 calls against 117.8 for the LN plus this GEMM it replaced, and 181.6 at two tiles a
     // warp. At 256 channels its m16-a-warp MMAs read each weight fragment for one MMA; cuBLAS does better.)
     size_t chunk = std::min(rows, transitionChunk(I));
+#if LF_TC5_AF2_TRANS && defined(LF_FLASH90_LINKED)
+    if (MSA16 && !MSA16_HALF && C == 256 && I == 1024 && !sm::on(rows) && tc5af2tr::ready()) {
+      const bool hasEmittedBf16 = !f8m::on() && EMITTED_LN.ln == (T + "/input_layer_norm") &&
+                                  EMITTED_LN.blk == blk && EMITTED_LN.msa == x && EMITTED_LN.rows == rows &&
+                                  EMITTED_LN.xn != nullptr;
+      if (!hasEmittedBf16 &&
+          tc5af2tr::runMsa(T + "#" + std::to_string(blk), reinterpret_cast<__nv_bfloat16*>(x), nullptr, rows,
+                           P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                           PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                           P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk))) {
+        (void)takeEmittedLn(T + "/input_layer_norm", blk, x, rows);
+        return;
+      }
+    }
+#endif
     // (on sm_12x the MSA16 stack's MSA transition in one kernel, af3's fusedTransitionSplit256: 2.41 -> 2.00 ms a
     // call at 1,000 residues x 508 rows on an RTX PRO 6000; slower on an A100, which keeps the two GEMMs below)
     // (the FP8 tensor cores' one-kernel form first, fp8msa.cuh: take the emitted e4m3 LN once so Hopper msatr90f8 /
