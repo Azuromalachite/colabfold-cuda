@@ -116,6 +116,19 @@ __device__ __forceinline__ uint32_t gr128_q4s8(float a, float b, float c, float 
          ((uint32_t)(i2 & 0xff) << 16) | ((uint32_t)(i3 & 0xff) << 24);
 }
 
+__device__ __forceinline__ uint32_t gr128_h1NonFinite(half h) {
+  return (((uint32_t)__half_as_ushort(h) & 0x7C00u) == 0x7C00u) ? 1u : 0u;
+}
+
+__device__ __forceinline__ uint32_t gr128_h2NonFinite(uint32_t u) {
+  return (((u & 0x7C00u) == 0x7C00u) || ((u & 0x7C000000u) == 0x7C000000u)) ? 1u : 0u;
+}
+
+__device__ __forceinline__ bool gr128_anyNonFinite8(uint4 o) {
+  return (gr128_h2NonFinite(o.x) | gr128_h2NonFinite(o.y) |
+          gr128_h2NonFinite(o.z) | gr128_h2NonFinite(o.w)) != 0u;
+}
+
 template <class PT>
 __device__ __forceinline__ float2 gr128_u32ToF2(uint32_t w) {
   if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
@@ -258,7 +271,7 @@ __device__ __forceinline__ float gr128_regLnQuantRow(const PT* __restrict__ pair
   }
   qd += __shfl_xor_sync(~0u, qd, 1);
   qd += __shfl_xor_sync(~0u, qd, 2);
-  const float inv = (qd == 0.f && isfinite(mean)) ? 0.f : rsqrtf(qd * (1.f / 128.f) + 1e-5f);
+  const float inv = rsqrtf(qd * (1.f / 128.f) + 1e-5f);
   float v[32], mx = 0.f;
 #pragma unroll
   for (int ks = 0; ks < 4; ++ks) {
@@ -333,7 +346,7 @@ gridIn128P8I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
                const float* __restrict__ lnOffset, const uint8_t* __restrict__ packedW,
                const float* __restrict__ gateBias, half* __restrict__ qkvgOut, half* __restrict__ bias,
                int n, int stride, int heads, bool swapBias,
-               size_t q0, size_t count, size_t w0, size_t w1) {
+               size_t q0, size_t count, size_t w0, size_t w1, unsigned* __restrict__ ovf) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int LDO = 36;
   extern __shared__ __align__(16) unsigned char smem[];
@@ -442,7 +455,9 @@ gridIn128P8I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
           const unsigned qu = (unsigned)q, qa = qu / nu, qb_ = qu - qa * nu;
           const size_t base = (size_t)qa * stride + qb_, hStep = (size_t)n * stride;
           for (int h = 0; h < heads; ++h) {
-            bias[(size_t)h * hStep + base] = myOs[h * LDO + lane];
+            const half bv = myOs[h * LDO + lane];
+            if (gr128_h1NonFinite(bv) && ovf) atomicExch(ovf, 1u);
+            bias[(size_t)h * hStep + base] = bv;
             if (stride > n && qb_ + 1u == nu) {
               half* dstRow = bias + ((size_t)h * n + qa) * stride;
 #pragma unroll 1
@@ -469,7 +484,9 @@ gridIn128P8I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
               const float2 wbs = __ldg(reinterpret_cast<const float2*>(wbScale + hBase));
               if (hBase < heads) {
                 half* dstRow = bias + ((size_t)hBase * n + bi) * stride;
-                dstRow[bj] = __float2half(gr128_fi128(bacc[mt][nt][half8 * 2 + 0]) * (rs * wbs.x));
+                const half bv0 = __float2half(gr128_fi128(bacc[mt][nt][half8 * 2 + 0]) * (rs * wbs.x));
+                if (gr128_h1NonFinite(bv0) && ovf) atomicExch(ovf, 1u);
+                dstRow[bj] = bv0;
                 if (stride > n && bj + 1u == nu) {
 #pragma unroll 1
                   for (int pj = n; pj < stride; ++pj) dstRow[pj] = __float2half(0.f);
@@ -477,7 +494,9 @@ gridIn128P8I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
               }
               if (hBase + 1 < heads) {
                 half* dstRow = bias + ((size_t)(hBase + 1) * n + bi) * stride;
-                dstRow[bj] = __float2half(gr128_fi128(bacc[mt][nt][half8 * 2 + 1]) * (rs * wbs.y));
+                const half bv1 = __float2half(gr128_fi128(bacc[mt][nt][half8 * 2 + 1]) * (rs * wbs.y));
+                if (gr128_h1NonFinite(bv1) && ovf) atomicExch(ovf, 1u);
+                dstRow[bj] = bv1;
                 if (stride > n && bj + 1u == nu) {
 #pragma unroll 1
                   for (int pj = n; pj < stride; ++pj) dstRow[pj] = __float2half(0.f);
@@ -533,6 +552,7 @@ gridIn128P8I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
           h[1] = __floats2half2_rn(fmaf(gr128_fi128(acc[mt][1][0]), xs * wsA.z, gbA.z), fmaf(gr128_fi128(acc[mt][1][1]), xs * wsA.w, gbA.w));
           h[2] = __floats2half2_rn(fmaf(gr128_fi128(acc[mt][2][0]), xs * wsB.x, gbB.x), fmaf(gr128_fi128(acc[mt][2][1]), xs * wsB.y, gbB.y));
           h[3] = __floats2half2_rn(fmaf(gr128_fi128(acc[mt][3][0]), xs * wsB.z, gbB.z), fmaf(gr128_fi128(acc[mt][3][1]), xs * wsB.w, gbB.w));
+          if (gr128_anyNonFinite8(o) && ovf) atomicExch(ovf, 1u);
           *reinterpret_cast<uint4*>(qkvgOut + (qA - w0) * NQ128 + cStart) = o;
         }
         if (wholeWin || (qB >= w0 && qB < w1 && (full || qB < qEnd))) {
@@ -542,6 +562,7 @@ gridIn128P8I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
           h[1] = __floats2half2_rn(fmaf(gr128_fi128(acc[mt][1][2]), xs * wsA.z, gbA.z), fmaf(gr128_fi128(acc[mt][1][3]), xs * wsA.w, gbA.w));
           h[2] = __floats2half2_rn(fmaf(gr128_fi128(acc[mt][2][2]), xs * wsB.x, gbB.x), fmaf(gr128_fi128(acc[mt][2][3]), xs * wsB.y, gbB.y));
           h[3] = __floats2half2_rn(fmaf(gr128_fi128(acc[mt][3][2]), xs * wsB.z, gbB.z), fmaf(gr128_fi128(acc[mt][3][3]), xs * wsB.w, gbB.w));
+          if (gr128_anyNonFinite8(o) && ovf) atomicExch(ovf, 1u);
           *reinterpret_cast<uint4*>(qkvgOut + (qB - w0) * NQ128 + cStart) = o;
         }
       }
@@ -549,7 +570,7 @@ gridIn128P8I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
   }
 #else
   (void)pair; (void)lnScale; (void)lnOffset; (void)packedW; (void)gateBias; (void)qkvgOut; (void)bias;
-  (void)n; (void)stride; (void)heads; (void)swapBias; (void)q0; (void)count; (void)w0; (void)w1;
+  (void)n; (void)stride; (void)heads; (void)swapBias; (void)q0; (void)count; (void)w0; (void)w1; (void)ovf;
   __trap();
 #endif
 }
@@ -564,7 +585,7 @@ gridIn128S32I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
                 const float* __restrict__ lnOffset, const uint8_t* __restrict__ packedW,
                 const float* __restrict__ gateBias, half* __restrict__ qkvgOut, half* __restrict__ bias,
                 int n, int stride, int heads, bool swapBias,
-                size_t q0, size_t count, size_t w0, size_t w1) {
+                size_t q0, size_t count, size_t w0, size_t w1, unsigned* __restrict__ ovf) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   extern __shared__ __align__(16) unsigned char smem[];
   const uint32_t smBase = gr128_sm(smem);
@@ -673,7 +694,9 @@ gridIn128S32I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
           const unsigned a = TR ? qb_ : qa, b = TR ? qa : qb_;
           const unsigned bi = swapBias ? b : a, bj = swapBias ? a : b;
           half* dstRow = bias + ((size_t)h * nu + bi) * stride;
-          dstRow[bj] = Os[h * LDO + r];
+          const half bv = Os[h * LDO + r];
+          if (gr128_h1NonFinite(bv) && ovf) atomicExch(ovf, 1u);
+          dstRow[bj] = bv;
           if (stride > n && bj + 1u == nu) {
 #pragma unroll 1
             for (int pj = n; pj < stride; ++pj) dstRow[pj] = __float2half(0.f);
@@ -741,6 +764,7 @@ gridIn128S32I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
         h[1] = __floats2half2_rn(fmaf(gr128_fi128(acc[mt][1][0]), xs * wsA.z, gbA.z), fmaf(gr128_fi128(acc[mt][1][1]), xs * wsA.w, gbA.w));
         h[2] = __floats2half2_rn(fmaf(gr128_fi128(acc[mt][2][0]), xs * wsB.x, gbB.x), fmaf(gr128_fi128(acc[mt][2][1]), xs * wsB.y, gbB.y));
         h[3] = __floats2half2_rn(fmaf(gr128_fi128(acc[mt][3][0]), xs * wsB.z, gbB.z), fmaf(gr128_fi128(acc[mt][3][1]), xs * wsB.w, gbB.w));
+        if (gr128_anyNonFinite8(o) && ovf) atomicExch(ovf, 1u);
         *reinterpret_cast<uint4*>(qkvgOut + (qA - w0) * NQ128 + cStart) = o;
       }
       if (wholeWin || (qB >= w0 && qB < w1 && (full || qB < qEnd))) {
@@ -750,6 +774,7 @@ gridIn128S32I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
         h[1] = __floats2half2_rn(fmaf(gr128_fi128(acc[mt][1][2]), xs * wsA.z, gbA.z), fmaf(gr128_fi128(acc[mt][1][3]), xs * wsA.w, gbA.w));
         h[2] = __floats2half2_rn(fmaf(gr128_fi128(acc[mt][2][2]), xs * wsB.x, gbB.x), fmaf(gr128_fi128(acc[mt][2][3]), xs * wsB.y, gbB.y));
         h[3] = __floats2half2_rn(fmaf(gr128_fi128(acc[mt][3][2]), xs * wsB.z, gbB.z), fmaf(gr128_fi128(acc[mt][3][3]), xs * wsB.w, gbB.w));
+        if (gr128_anyNonFinite8(o) && ovf) atomicExch(ovf, 1u);
         *reinterpret_cast<uint4*>(qkvgOut + (qB - w0) * NQ128 + cStart) = o;
       }
     }
@@ -757,7 +782,131 @@ gridIn128S32I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
   gr128_cpWait<0>();
 #else
   (void)pair; (void)lnScale; (void)lnOffset; (void)packedW; (void)gateBias; (void)qkvgOut; (void)bias;
-  (void)n; (void)stride; (void)heads; (void)swapBias; (void)q0; (void)count; (void)w0; (void)w1;
+  (void)n; (void)stride; (void)heads; (void)swapBias; (void)q0; (void)count; (void)w0; (void)w1; (void)ovf;
+  __trap();
+#endif
+}
+
+// ============================================================================
+// GRID-IN EXACT FP32 FALLBACK KERNEL (Device-predicated, CUDA-Graph safe)
+// ============================================================================
+// Exits immediately on *ovf == 0 (normal path). When INT8 quantization overshoot produces a
+// non-finite half in qkvgOut or bias, recomputes every non-finite element in exact FP32 from
+// pair + original FP16 weights before attention runs.
+template <class PT>
+__device__ __forceinline__ void gr128_fp32LnWarp(const PT* __restrict__ pair, size_t srcRow,
+                                                 const float* __restrict__ lnScale,
+                                                 const float* __restrict__ lnOffset,
+                                                 int lane, float (&y)[4]) {
+  const int c0 = lane * 4;
+  const uint2 u2 = *reinterpret_cast<const uint2*>(pair + srcRow * C128 + c0);
+  const float2 f0 = gr128_u32ToF2<PT>(u2.x), f1 = gr128_u32ToF2<PT>(u2.y);
+  float s = (f0.x + f0.y) + (f1.x + f1.y);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  const float mean = s * (1.f / 128.f);
+  const float d0 = f0.x - mean, d1 = f0.y - mean, d2 = f1.x - mean, d3 = f1.y - mean;
+  float qd = (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) qd += __shfl_xor_sync(0xffffffffu, qd, o);
+  const float inv = rsqrtf(qd * (1.f / 128.f) + 1e-5f);
+  const float4 sc = __ldg(reinterpret_cast<const float4*>(lnScale + c0));
+  const float4 of = __ldg(reinterpret_cast<const float4*>(lnOffset + c0));
+  y[0] = fmaf(d0 * inv, sc.x, of.x);
+  y[1] = fmaf(d1 * inv, sc.y, of.y);
+  y[2] = fmaf(d2 * inv, sc.z, of.z);
+  y[3] = fmaf(d3 * inv, sc.w, of.w);
+}
+
+template <class PT, bool TR>
+__global__ void __launch_bounds__(128, 4)
+gridIn128FixupK(const PT* __restrict__ pair, const float* __restrict__ lnScale,
+                const float* __restrict__ lnOffset,
+                const half* __restrict__ Wq, const half* __restrict__ Wk,
+                const half* __restrict__ Wv, const half* __restrict__ Wg,
+                const half* __restrict__ Wb, const float* __restrict__ gateBias,
+                half* __restrict__ qkvgOut, half* __restrict__ bias,
+                int n, int stride, int heads, bool swapBias,
+                size_t q0, size_t count, size_t w0, size_t w1,
+                const unsigned* __restrict__ ovf) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+  if (!ovf || *ovf == 0u) return;
+  const int warp = (int)(blockIdx.x * 4u + (threadIdx.x >> 5));
+  const int nWarps = (int)(gridDim.x * 4u);
+  const int lane = (int)(threadIdx.x & 31);
+  const int k0 = lane * 4;
+  const unsigned nu = (unsigned)n;
+  const size_t qEnd = q0 + count;
+  auto srcOf = [&](size_t q) -> size_t {
+    if constexpr (!TR) return q;
+    const unsigned qu = (unsigned)q, rAtt = qu / nu, jAtt = qu - rAtt * nu;
+    return (size_t)jAtt * nu + rAtt;
+  };
+
+  // 1. Recompute any non-finite elements in qkvgOut [w0, w1)
+  const size_t nGemm = (w1 > w0) ? (w1 - w0) : 0;
+  for (size_t r = (size_t)warp; r < nGemm; r += (size_t)nWarps) {
+    const size_t q = w0 + r;
+    if (q < q0 || q >= qEnd) continue;
+    const uint4 a0 = *reinterpret_cast<const uint4*>(qkvgOut + r * NQ128 + lane * 16);
+    const uint4 a1 = *reinterpret_cast<const uint4*>(qkvgOut + r * NQ128 + lane * 16 + 8);
+    if (!__any_sync(0xffffffffu, gr128_anyNonFinite8(a0) || gr128_anyNonFinite8(a1))) continue;
+    float y[4];
+    gr128_fp32LnWarp<PT>(pair, srcOf(q), lnScale, lnOffset, lane, y);
+    for (int col = 0; col < NQ128; ++col) {
+      if (!gr128_h1NonFinite(qkvgOut[r * NQ128 + col])) continue;
+      const int sec = col >> 7, c = col & 127;
+      float w0v, w1v, w2v, w3v;
+      if (sec == 2) {
+        w0v = __half2float(Wv[(size_t)(k0 + 0) * C128 + c]);
+        w1v = __half2float(Wv[(size_t)(k0 + 1) * C128 + c]);
+        w2v = __half2float(Wv[(size_t)(k0 + 2) * C128 + c]);
+        w3v = __half2float(Wv[(size_t)(k0 + 3) * C128 + c]);
+      } else {
+        const half* Wp = (sec == 0) ? Wq : (sec == 1) ? Wk : Wg;
+        const uint2 u2 = *reinterpret_cast<const uint2*>(Wp + (size_t)c * C128 + k0);
+        const float2 wf0 = __half22float2(*reinterpret_cast<const half2*>(&u2.x));
+        const float2 wf1 = __half22float2(*reinterpret_cast<const half2*>(&u2.y));
+        w0v = wf0.x; w1v = wf0.y; w2v = wf1.x; w3v = wf1.y;
+      }
+      float dot = fmaf(y[0], w0v, fmaf(y[1], w1v, fmaf(y[2], w2v, y[3] * w3v)));
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+      if (sec == 3 && gateBias) dot += gateBias[c];
+      if (lane == 0) qkvgOut[r * NQ128 + col] = __float2half(dot);
+    }
+  }
+
+  // 2. Recompute any non-finite elements in bias [q0, q0 + count)
+  if (bias) {
+    for (size_t idx = (size_t)warp; idx < count; idx += (size_t)nWarps) {
+      const size_t q = q0 + idx;
+      const unsigned qu = (unsigned)q, qa = qu / nu, qb_ = qu - qa * nu;
+      const unsigned a = TR ? qb_ : qa, b = TR ? qa : qb_;
+      const unsigned bi = swapBias ? b : a, bj = swapBias ? a : b;
+      const bool laneBad = (lane < heads) && (gr128_h1NonFinite(bias[((size_t)lane * nu + bi) * stride + bj]) != 0u);
+      unsigned badMask = __ballot_sync(0xffffffffu, laneBad);
+      if (!badMask) continue;
+      float y[4];
+      gr128_fp32LnWarp<PT>(pair, srcOf(q), lnScale, lnOffset, lane, y);
+      while (badMask) {
+        const int h = __ffs((int)badMask) - 1;
+        badMask &= badMask - 1u;
+        const float w0v = __half2float(Wb[(size_t)(k0 + 0) * heads + h]);
+        const float w1v = __half2float(Wb[(size_t)(k0 + 1) * heads + h]);
+        const float w2v = __half2float(Wb[(size_t)(k0 + 2) * heads + h]);
+        const float w3v = __half2float(Wb[(size_t)(k0 + 3) * heads + h]);
+        float dot = fmaf(y[0], w0v, fmaf(y[1], w1v, fmaf(y[2], w2v, y[3] * w3v)));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        if (lane == 0) bias[((size_t)h * nu + bi) * stride + bj] = __float2half(dot * GR128_LOG2E);
+      }
+    }
+  }
+#else
+  (void)pair; (void)lnScale; (void)lnOffset; (void)Wq; (void)Wk; (void)Wv; (void)Wg; (void)Wb;
+  (void)gateBias; (void)qkvgOut; (void)bias; (void)n; (void)stride; (void)heads; (void)swapBias;
+  (void)q0; (void)count; (void)w0; (void)w1; (void)ovf;
   __trap();
 #endif
 }
@@ -1028,9 +1177,20 @@ inline bool ensureInP8Attr() {
   return true;
 }
 
+inline unsigned* ovfDev() {
+  static LF_TLS unsigned* d = nullptr;
+  if (!d) {
+    if (capturingNow()) return nullptr;
+    CK(cudaMalloc(&d, sizeof(unsigned)));
+    CK(cudaMemset(d, 0, sizeof(unsigned)));
+  }
+  return d;
+}
+
 inline bool prepare(const std::string& pre, int heads, size_t pairs, bool tr) {
 #if LF_GRID128_I8_SM80
   if (!canRun(heads, pairs)) return false;
+  if (!ovfDev()) return false;
   if (usePersistentIn() && ((pairs + 255) / 256 >= (size_t)deviceSms())) {
     const bool ok = tr ? ensureInP8Attr<true>() : ensureInP8Attr<false>();
     if (!ok) return false;
@@ -1044,9 +1204,12 @@ inline bool prepare(const std::string& pre, int heads, size_t pairs, bool tr) {
 
 template <bool TR>
 inline void launchIn(const float* pair, const float* sc, const float* of,
-                     const uint8_t* pw, const float* gateBias, half* qkvgOut, half* bias,
-                     int n, int stride, int heads, bool swapBias,
+                     const uint8_t* pw, const half* Wq, const half* Wk, const half* Wv,
+                     const half* Wg, const half* Wb, const float* gateBias,
+                     half* qkvgOut, half* bias, int n, int stride, int heads, bool swapBias,
                      size_t q0, size_t count, size_t w0, size_t w1) {
+  unsigned* ovf = ovfDev();
+  CK(cudaMemsetAsync(ovf, 0, sizeof(unsigned), STREAM));
   const bool runP8 = usePersistentIn() && ((count + 255) / 256 >= (size_t)deviceSms());
   if (runP8) {
     const size_t tiles = (count + 31) / 32;
@@ -1055,11 +1218,11 @@ inline void launchIn(const float* pair, const float* sc, const float* of,
 #if LF_PAIR_FP16
     gridIn128P8I8K<half, TR><<<grid, 256, IN_P8_SMEM, STREAM>>>(
       reinterpret_cast<const half*>(pair), sc, of, pw, gateBias, qkvgOut, bias,
-      n, stride, heads, swapBias, q0, count, w0, w1);
+      n, stride, heads, swapBias, q0, count, w0, w1, ovf);
 #else
     gridIn128P8I8K<__nv_bfloat16, TR><<<grid, 256, IN_P8_SMEM, STREAM>>>(
       reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, pw, gateBias, qkvgOut, bias,
-      n, stride, heads, swapBias, q0, count, w0, w1);
+      n, stride, heads, swapBias, q0, count, w0, w1, ovf);
 #endif
   } else {
     const unsigned grid = (unsigned)((count + 127) / 128);
@@ -1067,11 +1230,24 @@ inline void launchIn(const float* pair, const float* sc, const float* of,
 #if LF_PAIR_FP16
     gridIn128S32I8K<half, TR><<<grid, 128, IN_S32_SMEM, STREAM>>>(
       reinterpret_cast<const half*>(pair), sc, of, pw, gateBias, qkvgOut, bias,
-      n, stride, heads, swapBias, q0, count, w0, w1);
+      n, stride, heads, swapBias, q0, count, w0, w1, ovf);
 #else
     gridIn128S32I8K<__nv_bfloat16, TR><<<grid, 128, IN_S32_SMEM, STREAM>>>(
       reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, pw, gateBias, qkvgOut, bias,
-      n, stride, heads, swapBias, q0, count, w0, w1);
+      n, stride, heads, swapBias, q0, count, w0, w1, ovf);
+#endif
+  }
+  const size_t workRows = bias ? count : ((w1 > w0) ? (w1 - w0) : 0);
+  const unsigned fixGrid = (unsigned)std::min<size_t>((size_t)deviceSms() * 4, (workRows + 3) / 4);
+  if (fixGrid) {
+#if LF_PAIR_FP16
+    gridIn128FixupK<half, TR><<<fixGrid, 128, 0, STREAM>>>(
+      reinterpret_cast<const half*>(pair), sc, of, Wq, Wk, Wv, Wg, Wb, gateBias, qkvgOut, bias,
+      n, stride, heads, swapBias, q0, count, w0, w1, ovf);
+#else
+    gridIn128FixupK<__nv_bfloat16, TR><<<fixGrid, 128, 0, STREAM>>>(
+      reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, Wq, Wk, Wv, Wg, Wb, gateBias, qkvgOut, bias,
+      n, stride, heads, swapBias, q0, count, w0, w1, ovf);
 #endif
   }
 }
@@ -1083,8 +1259,13 @@ inline void runIn(const float* pair, const std::string& pre, const float* gateBi
   const uint8_t* pw = getPackedInW(pre, heads);
   const float* sc = W(pre + ".actNormScale");
   const float* of = W(pre + ".actNormOffset");
-  if (tr) launchIn<true>(pair, sc, of, pw, gateBias, qkvgOut, bias, n, stride, heads, swapBias, q0, count, w0, w1);
-  else    launchIn<false>(pair, sc, of, pw, gateBias, qkvgOut, bias, n, stride, heads, swapBias, q0, count, w0, w1);
+  const half* Wq = Wh(pre + ".qProjection");
+  const half* Wk = Wh(pre + ".kProjection");
+  const half* Wv = Wh(pre + ".vProjection");
+  const half* Wg = Wh(pre + ".gatingQuery");
+  const half* Wb = Wh(pre + ".pairBiasProjection");
+  if (tr) launchIn<true>(pair, sc, of, pw, Wq, Wk, Wv, Wg, Wb, gateBias, qkvgOut, bias, n, stride, heads, swapBias, q0, count, w0, w1);
+  else    launchIn<false>(pair, sc, of, pw, Wq, Wk, Wv, Wg, Wb, gateBias, qkvgOut, bias, n, stride, heads, swapBias, q0, count, w0, w1);
 #else
   (void)pair; (void)pre; (void)gateBias; (void)qkvgOut; (void)bias;
   (void)n; (void)stride; (void)heads; (void)tr; (void)swapBias;
