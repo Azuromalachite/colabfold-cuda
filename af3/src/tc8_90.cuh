@@ -524,17 +524,24 @@ struct Params400_1 {
   CUtensorMap ma128, ma32, mb128_0, mb128_1, mb32_0, mb32_1, mp0, mp1;
   int items, R, rows, trig;
   float alpha;
+  const float* dScale;       // the e4m3 product's frozen scale (OUT8)
 };
 
 #if LF_TC8
-template <int BN>
+__device__ __forceinline__ uint32_t packE8400(float a, float b) {
+  uint32_t r;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(*reinterpret_cast<uint16_t*>(&r)) : "f"(b), "f"(a));
+  return r & 0xFFFFu;
+}
+// OUT8 (WARP's contract400_1ctaK<true>, 629c2265): the product times dScale in e4m3, a 64-row store in place of two of 32 rows
+template <int BN, bool OUT8>
 TC8_DEVI void wg400_1cta(const Params400_1& p, uint32_t sA_u, uint32_t sB128_u, uint32_t sB32_u,
                          uint64_t* aFull, uint64_t* aEmpty, uint8_t* myC, const CUtensorMap* mp,
                          int wg, int col0, int wiw, int g, int q, bool wgLead) {
   constexpr int NR = BN / 2;
   const int bid = (int)blockIdx.x, gridN = (int)gridDim.x;
   const int nItems = (p.items - bid + gridN - 1) / gridN;
-  const float sc = p.alpha;
+  const float sc = OUT8 ? p.alpha * *p.dScale : p.alpha;
   const uint32_t rrHalf = (uint32_t)(16 * (wiw & 1) + g);
   bool stored = false;
   int seq = 0;
@@ -588,7 +595,14 @@ TC8_DEVI void wg400_1cta(const Params400_1& p, uint32_t sA_u, uint32_t sB128_u, 
       };
       if (stored && wgLead) { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
       asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
-      if (wiw < 2) {
+      if constexpr (OUT8) {
+        const uint32_t rr = (uint32_t)(16 * wiw + g);
+#pragma unroll
+        for (int j = 0; j < NR / 4; ++j) {
+          *reinterpret_cast<uint16_t*>(myC + rr * BN + 8 * j + 2 * q) = (uint16_t)packE8400(sc * acc[4 * j], sc * acc[4 * j + 1]);
+          *reinterpret_cast<uint16_t*>(myC + (rr + 8) * BN + 8 * j + 2 * q) = (uint16_t)packE8400(sc * acc[4 * j + 2], sc * acc[4 * j + 3]);
+        }
+      } else if (wiw < 2) {
         if (sc == 1.f) { stageHalf([](float x) { return x; }); }
         else           { stageHalf([sc](float x) { return sc * x; }); }
       }
@@ -600,7 +614,7 @@ TC8_DEVI void wg400_1cta(const Params400_1& p, uint32_t sA_u, uint32_t sB128_u, 
         asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
       }
       stored = true;
-      if (rBase + 32 < p.rows) {
+      if (!OUT8 && rBase + 32 < p.rows) {
         if (wgLead) { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
         asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + wg) : "memory");
         if (wiw >= 2) {
@@ -622,6 +636,7 @@ TC8_DEVI void wg400_1cta(const Params400_1& p, uint32_t sA_u, uint32_t sB128_u, 
 }
 #endif
 
+template <bool OUT8>
 __global__ void __launch_bounds__(384, 1) contract400_1ctaK(const __grid_constant__ Params400_1 p) {
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -676,22 +691,28 @@ __global__ void __launch_bounds__(384, 1) contract400_1ctaK(const __grid_constan
   }
   const bool wgLead = (wiw == 0 && lane == 0);
   if (wg == 0) {
-    wg400_1cta<BN4_0>(p, su(sA), su(sB), su(sB) + (uint32_t)(3 * BT128_4), aFull, aEmpty,
+    wg400_1cta<BN4_0, OUT8>(p, su(sA), su(sB), su(sB) + (uint32_t)(3 * BT128_4), aFull, aEmpty,
                                 sC, &p.mp0, 0, 0, wiw, lane >> 2, lane & 3, wgLead);
   } else {
-    wg400_1cta<BN4_1>(p, su(sA), su(sB) + (uint32_t)(BN4_0 * 128), su(sB) + (uint32_t)(3 * BT128_4 + BN4_0 * 32),
+    wg400_1cta<BN4_1, OUT8>(p, su(sA), su(sB) + (uint32_t)(BN4_0 * 128), su(sB) + (uint32_t)(3 * BT128_4 + BN4_0 * 32),
                                 aFull, aEmpty, sC + C4_0, &p.mp1, 1, BN4_0, wiw, lane >> 2, lane & 3, wgLead);
   }
 #endif
 }
 
 inline bool contract400_1ctaLaunch(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b,
-                                   __nv_bfloat16* p, int rows, int sms) {
+                                   void* p, int rows, int sms, const float* dScale = nullptr) {
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed(contract400_1ctaK, (size_t)SMEM400_1, "tc8::contract400_1ctaK"); attr = true; }
+  if (!attr) {
+    smemAttrNamed(contract400_1ctaK<false>, (size_t)SMEM400_1, "tc8::contract400_1ctaK");
+    smemAttrNamed(contract400_1ctaK<true>, (size_t)SMEM400_1, "tc8::contract400_1ctaK<E8>");
+    attr = true;
+  }
   const int pdc = std::min(400, (rows + 15) / 16 * 16);
   const std::array<uint64_t, 3> dimsP = { (uint64_t)pdc, (uint64_t)rows, (uint64_t)C };
-  const std::array<uint64_t, 2> strP = { (uint64_t)ldC * 2, (uint64_t)csC * 2 };
+  const std::array<uint64_t, 2> strP = { (uint64_t)ldC * (dScale ? 1 : 2), (uint64_t)csC * (dScale ? 1 : 2) };
+  const auto tyP = dScale ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
+  const uint32_t rowsP = dScale ? 64u : 32u;
   Params400_1 pr{};
   pr.ma128   = map3L256(a, np, ldA, csA, C, 128u, 64u, CU_TENSOR_MAP_SWIZZLE_128B, rows);
   pr.ma32    = map3L256(a, np, ldA, csA, C, 32u,  64u, CU_TENSOR_MAP_SWIZZLE_32B, rows);
@@ -699,11 +720,27 @@ inline bool contract400_1ctaLaunch(int np, int ldA, size_t csA, int ldC, size_t 
   pr.mb128_1 = map3L256(b, np, ldA, csA, C, 128u, (uint32_t)BN4_1, CU_TENSOR_MAP_SWIZZLE_128B, rows);
   pr.mb32_0  = map3L256(b, np, ldA, csA, C, 32u,  (uint32_t)BN4_0, CU_TENSOR_MAP_SWIZZLE_32B, rows);
   pr.mb32_1  = map3L256(b, np, ldA, csA, C, 32u,  (uint32_t)BN4_1, CU_TENSOR_MAP_SWIZZLE_32B, rows);
-  pr.mp0 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, dimsP, strP, { (uint32_t)BN4_0, 32u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE);
-  pr.mp1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p, dimsP, strP, { (uint32_t)BN4_1, 32u, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  pr.mp0 = tc5a::map3(tyP, p, dimsP, strP, { (uint32_t)BN4_0, rowsP, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  pr.mp1 = tc5a::map3(tyP, p, dimsP, strP, { (uint32_t)BN4_1, rowsP, 1u }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  pr.dScale = dScale;
   pr.items = C; pr.R = (rows + 63) / 64; pr.rows = rows; pr.alpha = alpha; pr.trig = 0;
-  pdlLaunch(contract400_1ctaK, dim3((unsigned)std::min(C, sms)), dim3(384), (size_t)SMEM400_1, pr);
+  const dim3 grid((unsigned)std::min(C, sms));
+  if (dScale) pdlLaunch(contract400_1ctaK<true>, grid, dim3(384), (size_t)SMEM400_1, pr);
+  else pdlLaunch(contract400_1ctaK<false>, grid, dim3(384), (size_t)SMEM400_1, pr);
   return true;
+}
+
+// 385 to 400 tokens with the e4m3 product (WARP 629c2265): whether the one-block kernel above takes the plane, and the launch.
+#ifndef LF_TC8_400_P8
+#define LF_TC8_400_P8 1
+#endif
+inline bool takes400P8(int np, int L, int C) {
+  static const bool hopper = hopperKernels();
+  return LF_TC8_400_P8 && LF_TC8_ONE_CTA && hopper && !(np & 15) && np > 384 && np <= 416 && L > 384 && L <= 400 && C == 128 && gemm16Sms() >= C;
+}
+inline bool contract400P8(int np, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p, int L, const float* dScale) {
+  if (!dScale || !takes400P8(np, L, C) || ((uintptr_t)p & 15)) return false;
+  return contract400_1ctaLaunch(np, np, cs, np, cs, C, alpha, a, b, p, L, gemm16Sms(), dScale);
 }
 
 inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,

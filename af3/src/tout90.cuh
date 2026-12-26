@@ -4235,7 +4235,9 @@ inline bool canFuseTin8(int L, int Lp) {
 inline bool canConsumeProdE8(int L, int Lp, bool outgoing) {
   static const bool hopper = hopperKernels();
   if (!hopper || L < h90TriMin() || (Lp % 16) != 0) return false;
-  if ((L % 64) >= 1 && (L % 64) <= 16) return false;
+  // (a last column of 1 to 16: only where both consumers run it as a whole tile - toutgTin90K8H, and toutGin90K with packed values)
+  if ((L % 64) >= 1 && (L % 64) <= 16 &&
+      !(outgoing ? FUSE_TIN8.win8 != nullptr : fl90::pv8Level() >= 6 && FUSE_GIN.k8 && FUSE_GIN.q8 && fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32))) return false;
   if (outgoing) {
     static const int tt8E8Env = 1;
     return tt8E8Env != 0 && canFuseTin8(L, Lp);

@@ -117,7 +117,7 @@ void tu_launchToutGin(bool k8q8, int lm, bool k136, bool goE8, bool qkvE8, const
     lf_tu::setSmemOnce(kern, a, (size_t)LayTGQ8R3::SMEM, nm);
     lf_tu::launchPdl(kern, dim3(grid3), dim3(LayTGQ8R3::NTHR), (size_t)LayTGQ8R3::SMEM, stream, usePdl, p);
   };
-  const bool useR3 = LF_TOUT_R3 && (LF_TOUT_R3 >= 2 || p.L >= 512);
+  const bool useR3 = LF_TOUT_R3 && (LF_TOUT_R3 >= 2 || p.L >= 512 || (p.L > 384 && p.L <= 400));
   if (k8q8) {
     if (qkvE8 && lm == 3 && goE8) {
       if (useR3 && prodE8 && pm == 2) {

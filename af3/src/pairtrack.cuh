@@ -1852,12 +1852,14 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const int mC = triangleContractM(n) < np8 ? triangleContractM(n) : np8;
           const bool prodE8Dir = outgoing ? ((TRI_PROD8.mode & 1) != 0) : ((TRI_PROD8.mode & 2) != 0);
           bool useProdE8 = false;
-          float* prodScPtr = (TRI_PROD8.enabled && prodE8Dir && n > 528 && tout90::canConsumeProdE8(n, np8, outgoing))
+          float* prodScPtr = (TRI_PROD8.enabled && prodE8Dir && (n > 528 || (mC == np8 && tc8::takes400P8(np8, n, C))) &&
+                              tout90::canConsumeProdE8(n, np8, outgoing))
                                  ? TRI_PROD8.lookupOrAdd(pre, useProdE8)
                                  : nullptr;
           const void* lhs = (outgoing && !fuseTin8) ? (const void*)a8 : (const void*)b8;
           const void* rhs = (outgoing && !fuseTin8) ? (const void*)b8 : (const void*)a8;
-          if (useProdE8) triContractTN8(mC, np8, cs8, C, alpha, lhs, rhs, reinterpret_cast<uint8_t*>(pb), CUDA_R_8F_E4M3, prodScPtr);
+          if (useProdE8 && tc8::contract400P8(np8, cs8, C, alpha, lhs, rhs, reinterpret_cast<uint8_t*>(pb), n, prodScPtr)) {}
+          else if (useProdE8) triContractTN8(mC, np8, cs8, C, alpha, lhs, rhs, reinterpret_cast<uint8_t*>(pb), CUDA_R_8F_E4M3, prodScPtr);
           else triContractTN(mC, np8, cs8, np8, cs8, C, alpha, lhs, rhs, pb, true, n);
           if (!outgoing && tin90::LNH.deferMode == 4) tin90::lnhFlushDeferred();
           if (fuseTin8) {
