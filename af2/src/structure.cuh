@@ -247,13 +247,14 @@ __global__ void ipaPairTermK(const float* __restrict__ attn, const float* __rest
       as[h][k] = attn[((size_t)q * Hh + h) * L + k0 + k];
     }
     __syncthreads();
-    if (c < C2)
+    if (c < C2) {
 #pragma unroll 8
       for (int k = 0; k < kt; ++k) {
         float v = act2d[((size_t)q * L + k0 + k) * C2 + c];
 #pragma unroll
         for (int h = 0; h < IPA_MAX_HEADS; ++h) if (h < Hh) acc[h] += as[h][k] * v;
       }
+    }
   }
   if (c < C2) {
     float* f = final_ + (size_t)q * Fw;

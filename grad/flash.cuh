@@ -1076,12 +1076,13 @@ __global__ void __launch_bounds__(THREADS, 3) bwdBf(Sdpa a, BiasTile bt, HSrc qs
         }
       // the bias pairs (queries 2t, 2t + 1 at key g) of the warp's 16 keys: tile jj * 2 + hk, transposed
       uint32_t bw[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-      if (tp)
+      if (tp) {
 #pragma unroll
         for (int x = 0; x < 2; ++x) {
           const int m = x * 4 + (lane >> 3);
           ldT4(bw + 4 * x, T + ((hq * 4 + (m >> 1)) * 8 + (lane & 7)) * LB + kl0 + (m & 1) * 8);
         }
+      }
 #pragma unroll
       for (int jj = 0; jj < 4; ++jj) {
         const int qe = (hq * 4 + jj) * 8 + 2 * t;   // the thread's two queries qe, qe + 1

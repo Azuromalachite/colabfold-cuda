@@ -1750,13 +1750,14 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
         uint32_t r4[4]; ldsm4(r4, rowp + nt * 8);
         sh[mt][nt][0] = r4[0]; sh[mt][nt][1] = r4[1]; sh[mt][nt + 1][0] = r4[2]; sh[mt][nt + 1][1] = r4[3];
       }
-      if (tile == tiles - 1)
+      if (tile == tiles - 1) {
 #pragma unroll
         for (int nt = 0; nt < BK / 8; ++nt) {
           int jg = tile * BK + nt * 8 + tig * 2;
           if (jg >= n) { sh[mt][nt][0] = (sh[mt][nt][0] & 0xFFFF0000u) | 0xFC00u; sh[mt][nt][1] = (sh[mt][nt][1] & 0xFFFF0000u) | 0xFC00u; }
           if (jg + 1 >= n) { sh[mt][nt][0] = (sh[mt][nt][0] & 0xFFFFu) | 0xFC000000u; sh[mt][nt][1] = (sh[mt][nt][1] & 0xFFFFu) | 0xFC000000u; }
         }
+      }
     }
     // S += Q K^T: two 8-key tiles an ldmatrix (keys x 16-byte halves of their 32 dims)
 #pragma unroll
