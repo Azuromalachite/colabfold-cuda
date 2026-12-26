@@ -91,15 +91,10 @@ __device__ __forceinline__ uint32_t f16x2(float lo, float hi) {
   asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
   return r;
 }
-__device__ __forceinline__ float siluOneMufu(float a) {
-  // Exact negative-tail SiLU with ONLY 1 MUFU op (MUFU.EX2), 0 MUFU.RCP, 0 branches!
-  // e = exp(-|a|) in [0, 1]; r = 1/(1+e) via deg-2 Chebyshev seed (exact at e=0) + 1 Newton step
-  // (max rel err 1.02e-4 << BF16 3.9e-3; preserves a=-20, b=2^20 -> -0.043212890625; -Inf->0, +Inf->+Inf, NaN->NaN).
-  const float e = __expf(-fabsf(a));
-  const float y0 = fmaf(e, fmaf(e, fmaf(e, -0.323232323f, 0.808080808f), -0.98989899f), 1.f);
-  const float r  = fmaf(y0, fmaf(-(1.f + e), y0, 1.f), y0);
-  const float num = (a < 0.f) ? ((a <= -88.f) ? 0.f : a * e) : a;
-  return num * r;
+__device__ __forceinline__ float sigmTanh(float x) {
+  float t;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * x));
+  return fmaf(0.5f, t, 0.5f);
 }
 __device__ __forceinline__ void barInit(uint64_t* m, int n) {
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(su(m)), "r"(n) : "memory");
@@ -209,44 +204,8 @@ __device__ __forceinline__ void lnInPlaceF16(unsigned char* sA, const float* lnS
       q1 = fmaf(d1, d1, fmaf(d3, d3, fmaf(d5, d5, fmaf(d7, d7, q1))));
     }
   }
-  // Fast path: 100% branch-free; single non-unrolled cold 0x1p-72f retry handles +-3.38e38 mean/var overflow.
-  float inv = rsqrtf(fmaf(q0, invC, fmaf(q1, invC, 1e-5f)));
-  float scale = 1.f;
-  float mUse = mean;
-  if (__builtin_expect(!(isfinite(q0) && isfinite(q1)), 0)) {
-    scale = 0x1p-72f;
-    float s0 = 0.f, s1 = 0.f;
-#pragma unroll 1
-    for (int k = 0; k < KCH; ++k) {
-      const unsigned char* slab = sA + (uint32_t)k * 16384u + (uint32_t)r * 128u;
-#pragma unroll 1
-      for (int c8 = 0; c8 < 8; ++c8) {
-        const uint4 w = *reinterpret_cast<const uint4*>(slab + ((c8 ^ rSw) << 4));
-        const float2 f0 = bf2f(w.x), f1 = bf2f(w.y), f2 = bf2f(w.z), f3 = bf2f(w.w);
-        s0 += (f0.x * scale + f1.x * scale) + (f2.x * scale + f3.x * scale);
-        s1 += (f0.y * scale + f1.y * scale) + (f2.y * scale + f3.y * scale);
-      }
-    }
-    mUse = __fdiv_rn(fmaf(0.5f, s0, 0.5f * s1), (float)(C / 2));
-    float sq0 = 0.f, sq1 = 0.f;
-#pragma unroll 1
-    for (int k = 0; k < KCH; ++k) {
-      const unsigned char* slab = sA + (uint32_t)k * 16384u + (uint32_t)r * 128u;
-#pragma unroll 1
-      for (int c8 = 0; c8 < 8; ++c8) {
-        const uint4 w = *reinterpret_cast<const uint4*>(slab + ((c8 ^ rSw) << 4));
-        const float2 f0 = bf2f(w.x), f1 = bf2f(w.y), f2 = bf2f(w.z), f3 = bf2f(w.w);
-        const float d0 = fmaf(f0.x, scale, -mUse), d1 = fmaf(f0.y, scale, -mUse);
-        const float d2 = fmaf(f1.x, scale, -mUse), d3 = fmaf(f1.y, scale, -mUse);
-        const float d4 = fmaf(f2.x, scale, -mUse), d5 = fmaf(f2.y, scale, -mUse);
-        const float d6 = fmaf(f3.x, scale, -mUse), d7 = fmaf(f3.y, scale, -mUse);
-        sq0 = fmaf(d0, d0, fmaf(d2, d2, fmaf(d4, d4, fmaf(d6, d6, sq0))));
-        sq1 = fmaf(d1, d1, fmaf(d3, d3, fmaf(d5, d5, fmaf(d7, d7, sq1))));
-      }
-    }
-    const float eps = (sq0 > 0.f || sq1 > 0.f) ? 0.f : 1e-5f;
-    inv = rsqrtf(fmaf(sq0, invC, fmaf(sq1, invC, eps)));
-  }
+  // Scale each variance lane before summing so finite q0, q1 near FLT_MAX cannot overflow q0 + q1 to +Inf.
+  const float inv = rsqrtf(fmaf(q0, invC, fmaf(q1, invC, 1e-5f)));
 
   for (int k = 0; k < KCH; ++k) {
     unsigned char* slab = sA + (uint32_t)k * 16384u + (uint32_t)r * 128u;
@@ -260,10 +219,10 @@ __device__ __forceinline__ void lnInPlaceF16(unsigned char* sA, const float* lnS
       const float4 of0 = *reinterpret_cast<const float4*>(lnS + 512 + ch0);
       const float4 of1 = *reinterpret_cast<const float4*>(lnS + 512 + ch0 + 4);
       const float2 f0 = bf2f(w.x), f1 = bf2f(w.y), f2 = bf2f(w.z), f3 = bf2f(w.w);
-      const uint32_t o0 = f16x2(fmaf(f0.x, scale, -mUse) * inv * sc0.x + of0.x, fmaf(f0.y, scale, -mUse) * inv * sc0.y + of0.y);
-      const uint32_t o1 = f16x2(fmaf(f1.x, scale, -mUse) * inv * sc0.z + of0.z, fmaf(f1.y, scale, -mUse) * inv * sc0.w + of0.w);
-      const uint32_t o2 = f16x2(fmaf(f2.x, scale, -mUse) * inv * sc1.x + of1.x, fmaf(f2.y, scale, -mUse) * inv * sc1.y + of1.y);
-      const uint32_t o3 = f16x2(fmaf(f3.x, scale, -mUse) * inv * sc1.z + of1.z, fmaf(f3.y, scale, -mUse) * inv * sc1.w + of1.w);
+      const uint32_t o0 = f16x2((f0.x - mean) * inv * sc0.x + of0.x, (f0.y - mean) * inv * sc0.y + of0.y);
+      const uint32_t o1 = f16x2((f1.x - mean) * inv * sc0.z + of0.z, (f1.y - mean) * inv * sc0.w + of0.w);
+      const uint32_t o2 = f16x2((f2.x - mean) * inv * sc1.x + of1.x, (f2.y - mean) * inv * sc1.y + of1.y);
+      const uint32_t o3 = f16x2((f3.x - mean) * inv * sc1.z + of1.z, (f3.y - mean) * inv * sc1.w + of1.w);
       *ptr = make_uint4(o0, o1, o2, o3);
     }
   }
@@ -415,7 +374,7 @@ tc5GluUpAct2CtaK(const __grid_constant__ Up2Params p) {
             const float a1 = __uint_as_float(av[2 * e + 1]);
             const float b0 = __uint_as_float(bv[2 * e]);
             const float b1 = __uint_as_float(bv[2 * e + 1]);
-            o[e] = f2bf2(siluOneMufu(a0) * b0, siluOneMufu(a1) * b1);
+            o[e] = f2bf2(a0 * sigmTanh(a0) * b0, a1 * sigmTanh(a1) * b1);
           }
 #pragma unroll
           for (int u = 0; u < 4; ++u) {

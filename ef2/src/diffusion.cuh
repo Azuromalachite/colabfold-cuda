@@ -1173,7 +1173,7 @@ inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string
       if (gHalf(d)) {
         auto hp = [&](const float* q) { return reinterpret_cast<const float*>(reinterpret_cast<const half*>(d.G) + (q - d.G)); };
         const float *gate = hp(d.G + (size_t)e * C), *bias = F(B + "gateBias"), *shift = hp(d.G + (size_t)(e + 1) * C);
-        if (LF_EF2_ADALN5 && S == 5 && (!o || oHalf)) {
+        if (LF_EF2_ADALN5 && S == 5 && T1 >= 384 && (!o || oHalf)) {   // (a fifth of the blocks: 3 - 4% slower on a B200 below 200 tokens)
           if (o) adaLNHalf768K<true, true, true, true, 5><<<(unsigned)T1, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, o, hp(og), ogb, T1);
           else adaLNHalf768K<false, true, true, false, 5><<<(unsigned)T1, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, nullptr, nullptr, nullptr, T1);
         } else if (o && oHalf) adaLNHalf768K<true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, gate, bias, shift, out, ld, o, hp(og), ogb, T0);
