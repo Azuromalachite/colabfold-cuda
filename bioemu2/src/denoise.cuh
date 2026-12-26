@@ -20,7 +20,7 @@ inline const std::string SM = "structure_module/";
 struct Denoiser {
   int T = 0, N = 0, Si = 0, layers = 0;
   float* buf = nullptr;        // single contiguous allocation backing z, q0, p, wbias, tbias, sc0, a0
-  float* z = nullptr;          // [P, 256] the pairwise conditioner's pair
+  float* z = nullptr;          // [P, 256] the conditioned pair, reused when tbias == z
   float* q0 = nullptr;         // [N, 128]
   float* p = nullptr;          // [N, 128, 16] the windowed pair
   float* wbias = nullptr;      // [layers][NW, 4, 32, 128]
@@ -179,6 +179,9 @@ singleCondCatLnK(const float* __restrict__ sTrunk, const float* __restrict__ sIn
   }
 }
 
+#ifndef LF_BE2_LONG_TBIAS
+#define LF_BE2_LONG_TBIAS 1
+#endif
 inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const float* sInputs, int Si,
                               const std::function<void(const char*, const float*, size_t)>& tap, bool ownZ = false) {
   Denoiser d; d.T = D_.T; d.N = D_.N; d.Si = Si; d.ownZ = ownZ;
@@ -293,6 +296,22 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
     layerNorm(sTrunk, sn2, T, Cs, P(SM + "s_trunk_to_a_0/weight"), P(SM + "s_trunk_to_a_0/bias"));
     linear(sn2, P(SM + "s_trunk_to_a_1/weight"), d.a0, T, Cs, Dt);
   }
+#if LF_BE2_LONG_TBIAS
+  // Above 1024 tokens the sampler would project the same pair once per layer at every step.
+  // Plain EDM owns z. Its last reader is tokenBias, and 16 layers x 16 heads fit z exactly.
+  // Stage the result separately until all layers have read z. foldInput drops this scratch
+  // before sampling. Allow another GiB for projection scratch and the half weight pool.
+  if (ownZ && GEMM_HALF && !d.tbias && Pn > ((size_t)1 << 20) && d.layers == 16 && Ht == 16 &&
+      roomFor(Pn * C * sizeof(float) + ((size_t)1 << 30))) {
+    if (float* staged = scratch<float>("be2.tb.staged", Pn * C, false)) {
+      // Keep the per-layer rounding. tokenBiasAll folds norm_z into the projection before casting.
+      for (int l = 0; l < d.layers; ++l)
+        tokenBias(d.z, PL(tb + "norm_z/weight", l), PL(tb + "proj_z/weight", l), staged + l * tbn, T, C, Ht);
+      CK(cudaMemcpyAsync(d.z, staged, Pn * C * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+      d.tbias = d.z;
+    }
+  }
+#endif
   return d;
 }
 inline void freeDenoiser(Denoiser& d) {
