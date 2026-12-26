@@ -299,7 +299,7 @@ __global__ void __launch_bounds__(384, 1) glu90FusedWide16R3K(const __grid_const
       }
     }
   }
-  asm volatile("fence.proxy.async.shared::cta;\nbar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+  asm volatile("fence.proxy.async.shared::cta;\nbarrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
   uint32_t acc0[ACC_R], acc1[ACC_R];
 #pragma unroll
   for (int i = 0; i < ACC_R; ++i) { acc0[i] = 0u; acc1[i] = 0u; }
@@ -342,7 +342,7 @@ __global__ void __launch_bounds__(384, 1) glu90FusedWide16R3K(const __grid_const
       const uint32_t o1 = hsU + r3Swz128(warp * 16 + gg + 8, (j * 8 + qq * 2) * 2);
       asm volatile("st.shared.u32 [%0], %1;\n st.shared.u32 [%2], %3;\n" :: "r"(o0), "r"(v0), "r"(o1), "r"(v1) : "memory");
     }
-    asm volatile("fence.proxy.async.shared::cta;\nbar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+    asm volatile("fence.proxy.async.shared::cta;\nbarrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
   };
   const uint32_t w1FU = smU + O_BAR;
   const uint32_t w1EU = w1FU + (uint32_t)(W1_NST * 8);
