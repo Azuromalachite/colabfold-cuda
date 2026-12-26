@@ -185,6 +185,10 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   const bool loadPair = !o.loadPairPath.empty() && !warm;
   int A = (int)M.meta("meta/atoms"), Si = (int)M.meta("meta/singleInputs"), C = (int)M.meta("meta/pairChannels");
   bool check = !oracle.empty() && !warm;
+#if LF_EF2_TRANS12
+  ef2tr12::resetJobOvf();
+  ef2tr12::OVF_HOLD = check;
+#endif
   bool split = false;
   float *hidden = nullptr, *lmZ = nullptr, *sInputs = nullptr, *zi = nullptr, *z = nullptr;
   bool zOwned = false;
@@ -434,6 +438,13 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       auto st = std::make_shared<msa16::Passes>();
       auto pass16 = [=](float*, int pass) { msa16::encodePass(*st, base, enc, sInputs, T, C, Si, seed, pass, depth, opts.msaMask); };
       pass16(nullptr, 0);
+#if LF_EF2_TRANS12
+      if (ef2tr12::overflowed()) {
+        fprintf(stderr, "warning: ef2trans12 overflowed in msa encoder; retrying with stock transition\n");
+        ef2tr12::OVF_OFF = true;
+        pass16(nullptr, 0);
+      }
+#endif
       EF2_ZI16 = enc;
       if ((int)M.meta("meta/msa_depth") > depth) EF2_PASS_MSA = pass16;     // (else every pass's draw is the whole alignment)
       CK(cudaStreamSynchronize(STREAM));
@@ -447,6 +458,14 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       auto m0 = std::chrono::steady_clock::now();
       const int depth = opts.msaDepth;
       msaEncode(zi, sInputs, T, C, Si, seed, check, 0, depth, opts.msaMask);     // (an oracle check: every row, no column mask - oracle_full.py's)
+#if LF_EF2_TRANS12
+      if (ef2tr12::overflowed()) {
+        fprintf(stderr, "warning: ef2trans12 overflowed in msa encoder; retrying with stock transition\n");
+        ef2tr12::OVF_OFF = true;
+        zInit(T, C, sInputs, Si, parcae ? nullptr : lmZ, zi, check);
+        msaEncode(zi, sInputs, T, C, Si, seed, check, 0, depth, opts.msaMask);
+      }
+#endif
       // biohub's encoder runs every pass on a fresh row draw: past msaMaxDepth rows each pass rebuilds z_init and
       // encodes its own (msa.cuh, msaEncode's pass); within it every draw is the whole alignment and pass 0's serves all
       if (!check && (int)M.meta("meta/msa_depth") > depth)
@@ -495,6 +514,21 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     if (world > 1) say("trunk across %d GPUs\n", world);
   } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost, check,
                       opts.lmDropout);   // (an oracle check: zero start, no dropout)
+#if LF_EF2_TRANS12
+  {
+    bool ovf = ef2tr12::overflowed();
+    if (split && mg::WORLD > 1) ovf = mg::minOverRanks(ovf ? 0 : 1) == 0;
+    if (ovf) {
+      if (mg::RANK == 0) fprintf(stderr, "warning: ef2trans12 overflowed; folding trunk again with stock transition\n");
+      ef2tr12::OVF_OFF = true;
+      if (split) z = shardedTrunkEf2(T, C, passes, seed, opts);
+      else {
+        if (EF2_PASS_MSA) EF2_PASS_MSA(zi, 0);
+        foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost, check, opts.lmDropout);
+      }
+    }
+  }
+#endif
   EF2_PASS_MSA = nullptr; EF2_ZI16 = nullptr;
   if (lmZ) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(lmZ)); lmZ = nullptr; }
   if (profile) { CK(cudaStreamSynchronize(STREAM)); trace.stop(25); }

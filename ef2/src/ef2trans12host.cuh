@@ -33,7 +33,54 @@ inline bool ensureReady() {
   return st == 1;
 }
 
-inline const PackedW* cachedWeights(const std::string& Tn, int I) {
+inline LF_TLS bool OVF_OFF = false;
+inline LF_TLS bool OVF_HOLD = false;
+inline LF_TLS bool OVF_USED = false;
+
+inline unsigned*& ovfSlot() {
+  static LF_TLS unsigned* d = nullptr;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      if (d) { CK(lfFree(d)); d = nullptr; }
+    });
+    hooked = true;
+  }
+  return d;
+}
+
+inline unsigned* ovfDev() {
+  unsigned*& d = ovfSlot();
+  if (!d) {
+    if (capturingNow()) return nullptr;
+    if (keptMalloc(&d, sizeof(unsigned)) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+    CK(cudaMemsetAsync(d, 0, sizeof(unsigned), STREAM));
+  }
+  return d;
+}
+
+inline void resetJobOvf() {
+  OVF_OFF = false;
+  OVF_HOLD = false;
+  OVF_USED = false;
+  if (unsigned* d = ovfSlot()) {
+    if (!capturingNow()) CK(cudaMemsetAsync(d, 0, sizeof(unsigned), STREAM));
+  }
+}
+
+inline bool overflowed() {
+  if (!OVF_USED || OVF_OFF || capturingNow()) return false;
+  unsigned v = 0u;
+  if (unsigned* d = ovfSlot()) {
+    CK(cudaMemcpyAsync(&v, d, sizeof(v), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    if (v) CK(cudaMemsetAsync(d, 0, sizeof(unsigned), STREAM));
+  }
+  OVF_USED = false;
+  return v != 0u;
+}
+
+inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf) {
   struct CacheEntry { PackedW pw; bool ok = false; };
   static LF_TLS std::map<std::string, CacheEntry> cache;
   static LF_TLS uint32_t* dTmp3 = nullptr;
@@ -75,9 +122,10 @@ inline const PackedW* cachedWeights(const std::string& Tn, int I) {
   bool ok = false;
   {
     CaptureRelaxed scope;
-    ok = packWeights(dW1, dW2, I, w1Dst, w2Dst, pw, nullptr, pStream, dTmp3);
+    ok = packWeights(dW1, dW2, I, w1Dst, w2Dst, pw, ovf, pStream, dTmp3);
   }
   if (!ok) {
+    OVF_USED = true;  // preserve sticky overflow report if packWeights tripped *ovf
     CK(lfFree(w1Dst));
     CK(lfFree(w2Dst));
     cache[Tn] = CacheEntry{PackedW{}, false};
@@ -88,16 +136,19 @@ inline const PackedW* cachedWeights(const std::string& Tn, int I) {
 }
 
 inline bool run(float* pair, size_t P, int C, int I, const std::string& Tn) {
-  if (ccMajor() != 12 || !PAIR16 || !fp8Tensor()) return false;
+  if (OVF_OFF || OVF_HOLD || ccMajor() != 12 || !PAIR16 || !fp8Tensor()) return false;
   if (C != C_WIDTH || I < 64 || (I & 63) != 0 || P == 0 || !pair) return false;
   const float* lnS = F(Tn + "inputLayerNormScale");
   const float* lnO = F(Tn + "inputLayerNormOffset");
   if (!lnS || !lnO) return false;
   if ((((uintptr_t)pair | (uintptr_t)lnS | (uintptr_t)lnO) & 15) != 0) return false;
   if (!fitsSmem(SMEM) || !ensureReady()) return false;
-  const PackedW* pw = cachedWeights(Tn, I);
+  unsigned* ovf = ovfDev();
+  if (!ovf) return false;
+  const PackedW* pw = cachedWeights(Tn, I, ovf);
   if (!pw) return false;
-  launch(*pw, reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, nullptr, STREAM);
+  OVF_USED = true;
+  launch(*pw, reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, ovf, STREAM);
   return true;
 }
 

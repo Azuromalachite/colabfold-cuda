@@ -557,6 +557,33 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     for (int b = 0; M.has("f/confidence/blocks/" + std::to_string(b) + "/pairTransition/transition1"); ++b)
       trunkBlock(reinterpret_cast<float*>(stack), mask, T, C, "confidence/blocks", b);
     PAIR16 = false;
+#if LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
+    if (ef2tr12::overflowed()) {
+      fprintf(stderr, "warning: ef2trans12 overflowed in confidence head; retrying with stock transition\n");
+      ef2tr12::OVF_OFF = true;
+      if (resid) {
+        CK(cudaMemcpyAsync(stack, resid, P * C * 2, cudaMemcpyDefault, STREAM));
+      } else {
+        releaseScratch({ "ftri.", "ftr.", "trib." });
+        s = nullptr; singles();
+        float* rzc = scratch<float>("cf.zc", per * C); float* rxn = scratch<float>("cf.xn", per * C);
+        float* rprod = scratch<float>("cf.prodc", per * C); B16* rstage = scratch<B16>("cf.z16", per * C);
+        for (size_t p0 = 0; p0 < P; p0 += per) {
+          size_t n = std::min(per, P - p0);
+          buildRows(p0, n, rzc, rxn, rprod, rstage);
+          ef2ToBf16K<<<blocks(n * C), 256, 0, STREAM>>>(rzc, stack + p0 * C, n * C);
+        }
+        releaseScratch({ "cf.zc", "cf.xn", "cf.prodc", "cf.z16" });
+        mask = scratch<float>("trunk.mask", P);
+        fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);
+      }
+      tri90::ONES_MASK = mask; tri90::invalidateZeroPlane();
+      PAIR16 = true;
+      for (int b = 0; M.has("f/confidence/blocks/" + std::to_string(b) + "/pairTransition/transition1"); ++b)
+        trunkBlock(reinterpret_cast<float*>(stack), mask, T, C, "confidence/blocks", b);
+      PAIR16 = false;
+    }
+#endif
     releaseScratch({ "ftri.", "ftr.", "trib." });
     pooled16 = scratch<float>("cf.pooled", (size_t)T * C);
     float* paeChunk = nullptr; float* tmChunk = nullptr; float* tmIChunk = nullptr;
@@ -642,6 +669,19 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     for (int b = 0; M.has("f/confidence/blocks/" + std::to_string(b) + "/pairTransition/transition1"); ++b)
       trunkBlock(reinterpret_cast<float*>(p16), mask, T, C, "confidence/blocks", b);
     PAIR16 = false;
+#if LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
+    if (ef2tr12::overflowed()) {
+      fprintf(stderr, "warning: ef2trans12 overflowed in confidence head; retrying with stock transition\n");
+      ef2tr12::OVF_OFF = true;
+      size_t n = P * C;
+      ef2ToBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(z, p16, n);
+      tri90::ONES_MASK = mask; tri90::invalidateZeroPlane();
+      PAIR16 = true;
+      for (int b = 0; M.has("f/confidence/blocks/" + std::to_string(b) + "/pairTransition/transition1"); ++b)
+        trunkBlock(reinterpret_cast<float*>(p16), mask, T, C, "confidence/blocks", b);
+      PAIR16 = false;
+    }
+#endif
     size_t n = P * C;
     ef2AddBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(z, p16, n);
   } else {

@@ -509,6 +509,38 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
     if (held) transition256(reinterpret_cast<float*>(zl), held, C, B + "pairTransition/");
   }
   PAIR16 = false;
+#if LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
+  {
+    bool ovf = ef2tr12::overflowed();
+    if (mg::WORLD > 1) ovf = mg::minOverRanks(ovf ? 0 : 1) == 0;
+    if (ovf) {
+      if (mg::RANK == 0) fprintf(stderr, "warning: ef2trans12 overflowed in confidence head; retrying with stock transition\n");
+      ef2tr12::OVF_OFF = true;
+      if (held) CK(cudaMemcpyAsync(zl, resid, held * C * 2, cudaMemcpyDefault, STREAM));
+      if (keepPair) {
+        releaseScratch({ "ftri.", "ftr.", "trib." });
+        singles();
+        float* rzc = scratch<float>("cf.zc", per * C); float* rxn = scratch<float>("cf.xn", per * C);
+        float* rprod = scratch<float>("cf.prodc", per * C);
+        for (int i0 = lo; i0 < lo + rows; i0 += rb) {
+          const int b = std::min(rb, lo + rows - i0); const size_t n = (size_t)b * T, q0 = (size_t)i0 * T, ql = (size_t)(i0 - lo) * T;
+          buildRows(zl + ql * C, n, q0, rzc, rxn, rprod);
+          ef2ToBf16K<<<blocks(n * C), 256, 0, STREAM>>>(rzc, zl + ql * C, n * C);
+        }
+        releaseScratch({ "cf.zc", "cf.xn", "cf.prodc" });
+      }
+      PAIR16 = true;
+      for (int b = 0; M.has("f/confidence/blocks/" + std::to_string(b) + "/pairTransition/transition1"); ++b) {
+        const std::string B = "confidence/blocks/" + std::to_string(b) + "/";
+        mg::fence();
+        sh::triangleOn<__nv_bfloat16>(*EF2_ZS, mask, T, C, B + "triangleMultiplicationOutgoing", false, false);
+        sh::triangleOn<__nv_bfloat16>(*EF2_ZS, mask, T, C, B + "triangleMultiplicationIncoming", false, true);
+        if (held) transition256(reinterpret_cast<float*>(zl), held, C, B + "pairTransition/");
+      }
+      PAIR16 = false;
+    }
+  }
+#endif
   releaseScratch({ "ftri.", "ftr.", "trib." });
   // the head's outputs off this rank's rows: the pooling's rows, the PAE and pTM rows - all-gathered
   const int pb = (int)dimOf("f/confidence/pae", 1), Tp = (T + 3) / 4 * 4;
