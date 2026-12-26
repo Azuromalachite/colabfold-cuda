@@ -2360,6 +2360,8 @@ inline bool MXFP8_MODEL = false;
 // ...and one it has passed with the wide pair track's (mx8wide12, mx8grid12, mx8triout12): IntelliFold-2, Chai-1, Protenix-2 and Mol-1.
 // Not OpenDDE: its mean DockQ moved by -0.009 [-0.037, +0.009]
 inline bool MXFP8_WIDE_MODEL = false;
+// (the models whose denoiser may run in INT8 on an A100 with --fp8: those FoldBench has passed. diffi8.cuh active())
+inline bool DIFF_I8_MODEL = false;
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();

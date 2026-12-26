@@ -469,6 +469,7 @@ static int foldMain(int argc, char** argv) {
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
     MXFP8_MODEL = m == "openbind0" || m == "boltz2" || m == "rosettafold3";
     MXFP8_WIDE_MODEL = m == "intellifold2" || m == "chai1" || m == "protenix2" || m == "mol1";
+    DIFF_I8_MODEL = m == "protenix2" || m == "opendde" || (LF_DIFF_I8_BOLTZ2 && m == "boltz2");
 #if LF_MXFP8_DIFF2_SM12
     const auto* dr = family.empty() ? nullptr : lf::weights::dialectNamed(family).t;
     const std::string mb = dr ? (dr->base.empty() ? dr->name : dr->base) : "";

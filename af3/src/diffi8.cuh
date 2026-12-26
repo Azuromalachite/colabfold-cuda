@@ -24,7 +24,11 @@
 #include "common.cuh"
 
 #ifndef LF_DIFF_I8_SM80
-#define LF_DIFF_I8_SM80 0
+#define LF_DIFF_I8_SM80 1
+#endif
+// (Boltz-2's, with Q and K in FP16, waits for its score; OpenBind-0's INT8 denoiser missed the DockQ limit)
+#ifndef LF_DIFF_I8_BOLTZ2
+#define LF_DIFF_I8_BOLTZ2 0
 #endif
 
 #ifndef LF_DIFF_I8_V2
@@ -656,7 +660,7 @@ inline int smCount() {
 
 inline bool active() {
 #if LF_DIFF_I8_SM80
-  if (!(bf16Kernels() && int8Asked() && !DENOISER16 && ccOf() >= 80 && ccOf() < 89)) return false;
+  if (!(DIFF_I8_MODEL && bf16Kernels() && int8Asked() && !DENOISER16 && ccOf() >= 80 && ccOf() < 89)) return false;
 #if LF_DIFF_I8_ROOM
   // Replace coarse !SCRATCH_DIRECT (set from the trunk's pair size) with a real free-VRAM check for
   // diffusion INT8 activation buffers + packed weights (~180-220 MB across 24 blocks), keeping a
