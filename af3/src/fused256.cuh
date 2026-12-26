@@ -1515,6 +1515,12 @@ inline const half* triangleOutTiles(const half* Wout, int C, int NC) {
 #if LF_MXFP8_TRIOUT_SM12 && defined(LF_AF3_MAIN_TU)
 #include "mx8triout12host.cuh"
 #endif
+#ifndef LF_TC5_WIDE
+#define LF_TC5_WIDE 1
+#endif
+#if LF_TC5_WIDE && defined(LF_AF3_MAIN_TU)
+#include "tc5widehost.cuh"
+#endif
 // the triangle's output side, launched: the bf16 tile at 16-column stages (the float tile's arm removed in 40aeaf6)
 // NCO: the output columns a weight stage holds on the bf16 tile's unbiased form (the last block): 16, or 32 (half the
 // stage barriers for twice the stage bytes - a card's choice, ef2/src/trunk.cuh)
@@ -1524,6 +1530,12 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   // (a B200: pair_tc5.cuh; tc false: the mma.sync forms there too - test_pair_tc5 compares the two)
   if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.J && !wtIn && ptc::triOutTcRun(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob)) return;
+#if LF_TC5_WIDE && defined(LF_AF3_MAIN_TU)
+  if constexpr ((C == 256 || C == 320 || C == 384 || C == 448 || C == 512) &&
+                std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
+    if (tc && !rm.J && !wtIn && Wout &&
+        tc5wide::triOutWideRun<C>(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob, K)) return;
+#endif
   // (a Hopper card: tout90.cuh)
   if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.J && Wout && tout90::run<TOUT90_R, TOUT90_NST>(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob)) return;      // (with a bias: AlphaFold 2's)

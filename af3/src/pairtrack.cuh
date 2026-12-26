@@ -1892,10 +1892,22 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             ptc::triInTcRun(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                             Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, !outgoing);
 #endif
-          // (...and wide_tc5.cuh's triWideTc from 256 channels)
+          // (...and tc5wide activation-stationary / wide_tc5.cuh's triWideTc from 256 channels)
+#if LF_TC5_WIDE && defined(LF_AF3_MAIN_TU)
+          bool tcWide = false;
+          if constexpr (CC == 256 || CC == 320 || CC == 384 || CC == 448 || CC == 512)
+            if (C == CC && PAIR16)
+              tcWide = tc5wide::triInWideRunF8<CC>(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                                   Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
+                                                   (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, live::planes(pre, C), !outgoing);
+          if (!tcWide && CC >= 256 && PAIR16)
+            tcWide = glu80::triWide(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
+                                    Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, CC, !outgoing);
+#else
           const bool tcWide = CC >= 256 && PAIR16 &&
             glu80::triWide(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                            Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, CC, !outgoing);
+#endif
           // (an FP8 card: the input kernel itself on e4m3 MMAs, fp8host.cuh - triIn256K's form at 128 channels, half its
           // fragments and stage bytes; the f16-MMA kernels where that form does not apply)
           // ...writing the output gate t2 e4m3 as well (half the bytes the output kernel, at the memory, reads back: AF2's
@@ -2061,6 +2073,14 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if constexpr (CC == 128)
             if (!i8In && C == 128 && K == 128 && tc5f16::triInTc16Run(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                                                        Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), ab, bb, t2, n, np, cs))
+              i8In = true;
+#endif
+#if LF_TC5_WIDE && defined(LF_AF3_MAIN_TU)
+          if constexpr (CC == 256 || CC == 320 || CC == 384 || CC == 448 || CC == 512)
+            if (!i8In && C == CC && PAIR16 &&
+                tc5wide::triInWideRunBf16<CC>(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                              Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
+                                              ab, bb, t2, n, np, cs, K, false))
               i8In = true;
 #endif
           if (i8In) {} else
