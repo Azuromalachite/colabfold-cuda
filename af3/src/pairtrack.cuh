@@ -2957,6 +2957,7 @@ __global__ void packJoinW2e4K(const half* __restrict__ w1, const half* __restric
   out[e] = *reinterpret_cast<const uint8_t*>(&q);
 }
 #include "grid80.cuh"
+#include "grid128_80.cuh"
 struct GridJoinState {
   bool want = false, done8 = false, done16 = false;
   uint8_t* g8 = nullptr;
@@ -3011,8 +3012,6 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       half* bias = fusedRowGin ? tout90::FUSE_GIN.bias
                  : fusedColGin ? gout90::FUSE_GIN.bias
                  : scratch<half>("grid.bias", (size_t)heads * n * stride);
-      std::string qkvg = qkvgWeight(pre, C, Wd, true);
-      std::string wb = paddedColumns(pre + ".pairBiasProjection", C, heads, 16);
       const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
       const float* outBias = hasW(pre + ".outputProjectionBias") ? W(pre + ".outputProjectionBias") : nullptr;
       float scale = 1.f / sqrtf((float)D);
@@ -3028,6 +3027,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // GH200 1.3% and 1.0% for 11 and 15 GB (and on a 40 GB A100 at 3,072 the 24 GB that crowded the card: 168 s
       // against 117)
       const bool lean = shortPair(pairs, C) || mg::splitting(pair);
+      const bool g128I8 = !fusedGin && !f8 && !lean && grid128_80::prepare(pre, heads, pairs, tr);
+      std::string qkvg = g128I8 ? std::string() : qkvgWeight(pre, C, Wd, true);
+      std::string wb = g128I8 ? std::string() : paddedColumns(pre + ".pairBiasProjection", C, heads, 16);
       if (fusedGin) {
         // toutGin90K already wrote bias with inline zero-padding to stride
       } else if (lean) {
@@ -3041,7 +3043,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           biasFromRawRowsK<half><<<blocks((size_t)heads * r), 256, 0, STREAM>>>(raw, bias, r0, r, n, stride, heads,
                                                                               tr && swapBias, LOG2E);
         }
-      } else CK(cudaMemsetAsync(bias, 0, (size_t)heads * n * stride * 2, STREAM));    // (the padding columns)
+      } else if (!g128I8) CK(cudaMemsetAsync(bias, 0, (size_t)heads * n * stride * 2, STREAM));    // (the padding columns)
       size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * 4 * Wd)));
       // as many rows a chunk (up to 256) as what is free allows, where 64M elements is ~18 rows at 6,916 tokens: 43,120
       // flash launches a trunk pass become 3,136, the grid attention 166.2 -> 163.2 s and gridInK 7.2 -> 6.3 of a 6,916-
@@ -3058,7 +3060,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         const size_t bytes = (size_t)n * perRow + 128 * 4 * Wd * sizeof(half);
         static const bool chainAll = true;
         if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) &&
-            ((!outBias && !gateBias) || gridbias90::enabled()) &&
+            ((!outBias && !gateBias) || gridbias90::enabled() || grid128_80::allowBiasChain()) &&
             lever("grid.chain", bytes, {"grid.qkvg", "grid.gathered"}))
           R = n;
       }
@@ -3180,6 +3182,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           fl90::GATE_OUT.beta = gout90::FUSE_GIN.btQ;
           fl90::GATE_OUT.qb = gateBias ? gateBias - 3 * C : nullptr;
           gout90::FUSE_GIN = {};
+        } else if (g128I8) {
+          if (r0 == (size_t)glo)
+            grid128_80::runIn(pair, pre, gateBias, qkvgOut, bias, n, stride, heads, tr, tr && swapBias, 0, pairs, r0 * n, r0 * n + prs);
+          else
+            grid128_80::runIn(pair, pre, gateBias, qkvgOut, nullptr, n, 0, heads, tr, false, r0 * n, prs, r0 * n, r0 * n + prs);
         } else if (whole &&     // (a small pair, every row in this chunk: the projection in warp sets)
             gridInSets(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), gateBias ? gateBias - 3 * C : nullptr,
                        qkvgOut, n, pairs, tr, Wh(wb), bias, heads, stride, kv8, C, 4 * Wd, tr && swapBias)) vtDone = false;
@@ -3224,7 +3231,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             gout90::FUSE_GIN.want = false;
           }
         }
-        if (!tr && !PAIR16 && !outBias) linear<half, float>(gathered, into(pair) + r0 * n * C, prs, Wd, C, pre + ".outputProjection", false, 1.f);
+        if (g128I8) grid128_80::runOut(gathered, pre, outBias, into(pair), n, r0 * n, prs, tr);
+        else if (!tr && !PAIR16 && !outBias) linear<half, float>(gathered, into(pair) + r0 * n * C, prs, Wd, C, pre + ".outputProjection", false, 1.f);
         else if (r0 == 0 && prs == pairs && C == 128 && Wd == 128 &&
                  gridOutSets<128>(gathered, Wh(pre + ".outputProjection"), outBias, into(pair), n, 0, prs, tr)) {}
         else gridOut128(gathered, pre + ".outputProjection", into(pair), n, r0 * n, prs, tr, outBias);
