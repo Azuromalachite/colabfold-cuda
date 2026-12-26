@@ -104,38 +104,69 @@ ipaWeightsK(const float* __restrict__ qs, const float* __restrict__ ks, const fl
   for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
   for (int k = lane; k < L; k += 32) row[k] /= sum;
 }
-// IPA's scalar and point outputs when the pair term runs in ipaPairTermK: a warp a (query, head), lanes 0..Cs-1
-// accumulating vs and lanes Cs..Cs+Pv-1 accumulating vp concurrently in one loop over k
+#ifndef LF_AF2_IPA_2Q
+#define LF_AF2_IPA_2Q 1
+#endif
+// IPA's scalar and point outputs with the pair term computed separately. A warp handles one head
+// for Q consecutive queries: the same 16 scalars and 24 point coordinates feed both sums in k order.
+template <int Q = 1>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+// Each block uses eight of the 32 warps per SM on Turing.
+__global__ void __launch_bounds__(256, 4)
+#else
 __global__ void __launch_bounds__(256, 6)
+#endif
 ipaOutputsFastK(const float* __restrict__ attn, const float* __restrict__ vs, const float* __restrict__ vp,
-                const float* __restrict__ rig, float* __restrict__ final_, int L, int Hh, int Cs, int Pv, int C2) {
+                const float* __restrict__ rig, float* __restrict__ final_, int L, int heads, int Cs, int Pv, int C2) {
+  const int Hh = Q == 2 ? 12 : heads;
   int wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  if (wid >= L * Hh) return;
-  int q = wid / Hh, h = wid % Hh;
-  const float* a = attn + (size_t)wid * L;
+  int q = (wid / Hh) * Q, h = wid % Hh;
+  if (q >= L) return;
+  const float* a = attn + ((size_t)q * Hh + h) * L;
   int Fw = Hh * Cs + 4 * Hh * Pv + Hh * C2;
   float* f = final_ + (size_t)q * Fw;
-  if (Cs == 16 && Pv == 8) {
-    __shared__ float sp[8][24];
+  if (Q == 2 || (Cs == 16 && Pv == 8)) {
+    __shared__ float sp[8][Q][24];
     const float* p0 = lane < 16 ? (vs + h * 16 + lane) : (vp + h * 24 + (lane - 16));
-    const float* p1 = vp + h * 24 + (lane - 8);
+    const float* p1 = vp + h * 24 + 16 + (lane & 7);
     int st0 = lane < 16 ? (Hh * 16) : (Hh * 24), st1 = Hh * 24;
-    float g0 = 0.f, g1 = 0.f;
-#pragma unroll 8
-    for (int k = 0; k < L; ++k) {
-      float ak = __ldg(a + k);
-      g0 += ak * __ldg(p0 + (size_t)k * st0);
-      if (lane >= 24) g1 += ak * __ldg(p1 + (size_t)k * st1);
-    }
-    if (lane < 16) f[h * 16 + lane] = g0;
-    else sp[warp][lane - 16] = g0;
-    if (lane >= 24) sp[warp][lane - 8] = g1;
+    // Select the odd tail once per warp, outside the key loop.
+    auto sum = [&](auto count) {
+      constexpr int N = decltype(count)::value;
+      float g0[N] = {}, g1[N] = {};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
+      // Four keys at a time spill registers for the paired sum on SM100.
+#pragma unroll (N == 2 ? 2 : 8)
+#else
+#pragma unroll (8 / N)
+#endif
+      for (int k = 0; k < L; ++k) {
+        float v0 = __ldg(p0 + (size_t)k * st0);
+        float v1 = lane >= 24 ? __ldg(p1 + (size_t)k * st1) : 0.f;
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+          float ak = __ldg(a + (size_t)j * Hh * L + k);
+          g0[j] += ak * v0;
+          if (lane >= 24) g1[j] += ak * v1;
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < N; ++j) {
+        if (lane < 16) f[j * Fw + h * 16 + lane] = g0[j];
+        else sp[warp][j][lane - 16] = g0[j];
+        if (lane >= 24) sp[warp][j][lane - 8] = g1[j];
+      }
+    };
+    if (Q == 2 && q + 1 == L) sum(std::integral_constant<int, 1>{});
+    else sum(std::integral_constant<int, Q>{});
     __syncwarp();
-    if (lane < 8) {
+#pragma unroll
+    for (int j = 0; j < Q; ++j) {
+      if (lane >= 8 || q + j >= L) continue;
       int p = lane;
-      float g[3] = {sp[warp][p * 3], sp[warp][p * 3 + 1], sp[warp][p * 3 + 2]}, loc[3];
-      rapplyInv(rig + q * 12, g, loc);
-      int base = Hh * 16, idx = h * 8 + p;
+      float g[3] = {sp[warp][j][p * 3], sp[warp][j][p * 3 + 1], sp[warp][j][p * 3 + 2]}, loc[3];
+      rapplyInv(rig + (q + j) * 12, g, loc);
+      int base = j * Fw + Hh * 16, idx = h * 8 + p;
       f[base + idx] = loc[0];
       f[base + Hh * 8 + idx] = loc[1];
       f[base + 2 * Hh * 8 + idx] = loc[2];
@@ -572,9 +603,13 @@ inline StructureOut structureModule(const float* single, const float* pair, int 
     ipaWeightsK<<<(unsigned)(((size_t)L * Hh + 7) / 8), 256, 0, STREAM>>>(qs, ks, qp, kp, b2d, pw, seqMask, attn, L, Hh, Cs, Pq);
     // (the pair term apart, a block a query: see ipaPairTermK)
     const bool pairApart = act2d && Hh <= IPA_MAX_HEADS && C2 <= 1024;
-    if ((pairApart || lean) && Cs + Pv <= 32)
-      ipaOutputsFastK<<<(unsigned)(((size_t)L * Hh + 7) / 8), 256, 0, STREAM>>>(attn, vs, vp, rig, fin, L, Hh, Cs, Pv, C2);
-    else
+    if ((pairApart || lean) && Cs + Pv <= 32) {
+      // Keep the full grid on short inputs. At 512 residues and 12 heads even the paired grid has 384 blocks.
+      if (LF_AF2_IPA_2Q && Cs == 16 && Pv == 8 && Hh == 12 && L >= 512)
+        ipaOutputsFastK<2><<<blocks(((size_t)L + 1) / 2 * Hh, 8), 256, 0, STREAM>>>(attn, vs, vp, rig, fin, L, Hh, Cs, Pv, C2);
+      else
+        ipaOutputsFastK<1><<<blocks((size_t)L * Hh, 8), 256, 0, STREAM>>>(attn, vs, vp, rig, fin, L, Hh, Cs, Pv, C2);
+    } else
       ipaOutputsK<<<L * Hh, 128, 0, STREAM>>>(attn, vs, vp, pairApart ? nullptr : act2d, rig, fin, L, Hh, Cs, Pv, C2);
     if (pairApart) ipaPairTermK<<<L, (C2 == 128 && Hh == 12) ? 128 : (C2 + 31) / 32 * 32, 0, STREAM>>>(attn, act2d, fin, L, Hh, Cs, Pv, C2);
     if (lean) ipaPairOutputsK<<<L * Hh, 128, 0, STREAM>>>(attn, pair, stats, P(S + "pair_layer_norm/scale"),
