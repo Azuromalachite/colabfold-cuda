@@ -821,7 +821,19 @@ int main(int argc, char** argv) {
     fprintf(stderr, "--conservation and --jacobian run the default path's whole pass once (not --f32, --contacts-only, --check)\n");
     return 1;
   }
-  for (char c : jacobian) if (msapToken(c) >= 20 || c != toupper(c) || !msapToken(c) && c != 'A') { fprintf(stderr, "--jacobian=%s: amino acids ARNDCEQGHILKMFPSTWYV\n", jacobian.c_str()); return 1; }
+  uint32_t jacSeen = 0;
+  for (char c : jacobian) {
+    const int tok = msapToken(c);
+    if (tok >= 20 || c != toupper((unsigned char)c) || (!tok && c != 'A')) {
+      fprintf(stderr, "--jacobian=%s: amino acids ARNDCEQGHILKMFPSTWYV\n", jacobian.c_str());
+      return 1;
+    }
+    if (jacSeen & (1u << tok)) {
+      fprintf(stderr, "--jacobian=%s: duplicate amino acid '%c'\n", jacobian.c_str(), c);
+      return 1;
+    }
+    jacSeen |= (1u << tok);
+  }
   if (contactsOnly && (embeddings || checking)) { fprintf(stderr, "--contacts-only writes neither embeddings nor every stage\n"); return 1; }
   if (checking && oracle.empty()) { fprintf(stderr, "--check requires --oracle=<dump dir>\n"); return 1; }
   if (a3m.empty() == oracle.empty() || (!a3m.empty() && out.empty()) || maxDepth < 1) { fputs(USAGE, stderr); return 1; }
