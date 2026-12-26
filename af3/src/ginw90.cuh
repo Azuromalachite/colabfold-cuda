@@ -1399,8 +1399,8 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K(const __grid_constant__ Pa
 }
 
 constexpr int SLOT256 = 256 * 64 * 2; // 32 KB per 256x64 f16 weight slot
-template <int C> __host__ __device__ constexpr int nslot16_256() { return C <= 448 ? 3 : 2; }
-template <int C> __host__ __device__ constexpr int stgn16_256()  { return C == 448 ? 1 : 2; }
+template <int C> __host__ __device__ constexpr int nslot16_256() { return C == 320 ? 4 : C <= 448 ? 3 : 2; }      // (320: a fourth weight slot is worth more than the second store buffer, -11%)
+template <int C> __host__ __device__ constexpr int stgn16_256()  { return C == 448 || C == 320 ? 1 : 2; }
 template <int C> __host__ __device__ constexpr int smemBytes16_256() {
   return BM * C * 2 + nslot16_256<C>() * SLOT256 + NCWG * stgn16_256<C>() * STG_BUF + 256;
 }
