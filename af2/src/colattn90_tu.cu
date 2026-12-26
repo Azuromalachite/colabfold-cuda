@@ -234,7 +234,7 @@ __global__ void __launch_bounds__(NTHR, 1) colAttn90K(const __grid_constant__ Pa
         }
         readsDone();
       }
-      asm volatile("bar.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
+      asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
       if (warp == 0 && lane == 0) {
         const int nk = (pass + 1 < nPass) ? k : (k + 1);
         const int np = (pass + 1 < nPass) ? (pass + 1) : 0;
