@@ -24,9 +24,9 @@ __device__ __forceinline__ uint32_t packB2(float lo, float hi) { uint32_t r; asm
 constexpr int C = 128, KS = C / 16, R = 2, NTHR = R * 128, STG = 16384;
 // (P16: the planes bf16 - the path without the 8-bit forms. A 64-channel block of a and b is then 16 KB, a whole stage: the
 // first block is staged in the tile's own stage and the second in 16 KB a warpgroup of its own, PL_O)
-template <bool GATE = true, int NST = 2, bool P16 = false, int RR = R> struct Lay {
+template <bool GATE = true, int NST = 2, bool P16 = false, int RR = R, bool E8 = false> struct Lay {      // (E8: the e4m3 weight, 64 KB whole)
   static constexpr int NB = GATE ? 5 : 4, WCH = NB * 128 * 128;      // (a 64-channel k-chunk of the weight: 80 KB with gate, 64 KB without)
-  static constexpr int W_O = RR * NST * STG, GB_O = W_O + 2 * WCH, BAR_O = GB_O + 2 * C * 4;
+  static constexpr int W_O = RR * NST * STG, GB_O = W_O + (E8 ? 65536 : 2 * WCH), BAR_O = GB_O + 2 * C * 4;
   static constexpr int PL_O = (BAR_O + (RR * NST + 1) * 8 + 1023) / 1024 * 1024, PL_B = P16 ? RR * STG : 0;
   static constexpr int SMEM = P16 ? PL_O + PL_B : BAR_O + (RR * NST + 1) * 8;
 };
@@ -46,6 +46,7 @@ struct Params {
   const float* bias;         // (AlphaFold 2's: the projection's [2 C], the gate's [2 C], the gating linear's [C], in the weights' column order; or null)
   int L, Lp, tilesRow, tiles; bool T;
   bool pk = false;
+  bool e8 = false;           // mw is the e4m3 weight (tin90K's E8 form)
   const uint4* lnhW = nullptr; float* lnhOut = nullptr; half* lnhOut16 = nullptr; long long lnhStride = 0;
   int pdlTrig = 0;
   int rowShift = 0;
@@ -137,17 +138,58 @@ __device__ __forceinline__ void fenceR16(uint32_t (&d)[16]) {
 #pragma unroll
   for (int i = 0; i < 16; ++i) asm volatile("" : "+r"(d[i]) :: "memory");
 }
+// E8 (WARP e149e7ab; --fp8 --approx): the eight 64-column products in e4m3 with k = 32 - half the instructions of the f16 chains, the
+// same half sums and epilogue. The normalised rows go to e4m3 in registers; tinE8Frag joins two fragments into one, no shuffles, and the
+// weight's K order is permuted to match when it is packed (tout90::tinE8Weight, toutgTin90K8H's own).
+__device__ __forceinline__ uint32_t tinE8x2(float lo, float hi) {
+  uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(r) : "f"(lo), "f"(hi)); return (uint32_t)r;
+}
+__device__ __forceinline__ uint32_t tinE8h2(uint32_t h2) {
+  uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(r) : "r"(h2)); return (uint32_t)r;
+}
+__device__ __forceinline__ void tinE8Frag(uint32_t (&a8)[4][4], const uint32_t (&a)[KS][4]) {
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    a8[j][0] = a[2 * j][0] | (a[2 * j][2] << 16); a8[j][1] = a[2 * j][1] | (a[2 * j][3] << 16);
+    a8[j][2] = a[2 * j + 1][0] | (a[2 * j + 1][2] << 16); a8[j][3] = a[2 * j + 1][1] | (a[2 * j + 1][3] << 16);
+  }
+}
+template <int OFF, int SD>
+__device__ __forceinline__ void mmaE8H(uint32_t (&d)[16], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %20, %22;\nmov.b64 ds, {l, %21};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, ds, 0, 1, 1;\n}\n"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7]),
+        "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %20, %22;\nmov.b64 ds, {l, %21};\n"
+      "wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, {%16, %17, %18, %19}, ds, 1, 1, 1;\n}\n"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7]),
+        "+r"(d[8]), "+r"(d[9]), "+r"(d[10]), "+r"(d[11]), "+r"(d[12]), "+r"(d[13]), "+r"(d[14]), "+r"(d[15])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
+}
+template <int P>
+__device__ __forceinline__ void prod64E8(uint32_t (&acc)[16], const uint32_t (&a8)[4][4], uint32_t lo, uint32_t hi) {
+  mmaE8H<P * 8192, 0>(acc, a8[0], lo, hi); mmaE8H<P * 8192 + 32, 1>(acc, a8[1], lo, hi);
+  mmaE8H<P * 8192 + 64, 1>(acc, a8[2], lo, hi); mmaE8H<P * 8192 + 96, 1>(acc, a8[3], lo, hi);
+}
+
 #endif
 
 __device__ __forceinline__ bool isWideEdge(const Params&) { return false; }
 __device__ __forceinline__ bool isWideEdge(const EdgeParams& p) { return !p.a; }
 
-template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true, bool HACC = false, bool AF2_BIAS = false>
+template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true, bool HACC = false, bool AF2_BIAS = false, bool E8 = false>
 __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p) {
 #if LF_GIN90
   constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
   using namespace tr90;
-  using LY = Lay<GATE, NST, P16 && RR != 3, RR>;      // (three warpgroups: the 16-bit planes staged in the tile's stage alone)
+  static_assert(!E8 || (N64PP && FOLD && PK && HACC && SWZ && !P16 && RR == 3 && !GATE && !EDGE), "tin90 E8: the 8-bit half-sum form only");
+  using LY = Lay<GATE, NST, P16 && RR != 3, RR, E8>;      // (three warpgroups: the 16-bit planes staged in the tile's stage alone)
   static_assert(!(P16 && GATE), "tin90 P16: the form without the gating linear");
   static_assert(!AF2_BIAS || (!GATE && RR == 3 && !SWZ && !FOLD && !N64PP && !PK && !HACC),
                 "AF2 tin3 requires unfused LN, FP32 accumulation and the scalar epilogue");
@@ -169,9 +211,14 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
     for (int s = 0; s < RR * NST; ++s) barInit(full + s, 1);
     barInit(wBar, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
-    barExpect(wBar, 2 * LY::WCH);
+    if constexpr (E8) {
+      barExpect(wBar, 65536);
+      tma3(su(sW), &p.mw, wBar, 0, 0); tma3(su(sW) + 32768, &p.mw, wBar, 0, 256);
+    } else {
+      barExpect(wBar, 2 * LY::WCH);
+    }
 #pragma unroll
-    for (int kc = 0; kc < 2; ++kc) {
+    for (int kc = 0; kc < (E8 ? 0 : 2); ++kc) {
       if constexpr (!GATE) {
 #pragma unroll
         for (int b = 0; b < 2; ++b) tma3(su(sW) + kc * LY::WCH + b * 32768, &p.mw, wBar, 64 * kc, 256 * b);
@@ -215,8 +262,19 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       }
     }
   }
-  const int stride = (int)gridDim.x * RR, first = (int)blockIdx.x * RR + wg;
-  const int nIter = first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
+  // Who runs which tile (WARP e149e7ab; the same tiles and bytes). At most two rounds: group wg of block b starts at b + wg * grid, so
+  // the last round's tiles spread over the blocks. More rounds and a last one of at most half a tile a block, no edge tiles: leftover
+  // tile j goes to group 0 of block j (400 tokens: 2,800 tiles = 7 rounds of 396 and 28 over). LF_TIN90_DEAL=0: b * RR + wg throughout
+#ifndef LF_TIN90_DEAL
+#define LF_TIN90_DEAL 1
+#endif
+  const int stride = (int)gridDim.x * RR;
+  const int first = (LF_TIN90_DEAL && p.tiles <= 2 * stride) ? (int)blockIdx.x + wg * (int)gridDim.x : (int)blockIdx.x * RR + wg;
+  const int qFull = p.tiles / stride, fLeft = p.tiles - qFull * stride;
+  const bool spread = LF_TIN90_DEAL && !EDGE && p.tiles > 2 * stride && fLeft > 0 && 2 * fLeft <= (int)gridDim.x;
+  const int nIter = spread ? qFull + ((wg == 0 && (int)blockIdx.x < fLeft) ? 1 : 0)
+                           : first < p.tiles ? (p.tiles - first + stride - 1) / stride : 0;
+  auto tileOf = [&](int k) { return spread && k == qFull ? qFull * stride + (int)blockIdx.x : first + k * stride; };
   const bool issuer = wiw == 0 && lane == 0;
   const CUtensorMap *maEdge = &p.ma, *mbEdge = &p.mb;
   int body = p.tiles;
@@ -244,7 +302,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
     }
   };
   auto issue = [&](int k) {
-    const int t = first + k * stride, s = wg * NST + (k % NST);
+    const int t = tileOf(k), s = wg * NST + (k % NST);
     const bool tail = EDGE && (useErot ? (t >= erotLo && t < erotHi) : (t >= body));
     const int bt = (useErot && t >= erotHi) ? (t - edgeCnt) : t;
     int bq = 0, br = 0;
@@ -268,7 +326,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
   auto step = [&](int k, auto tailTag) {
     constexpr bool tail = decltype(tailTag)::value;
-    const int t = first + k * stride, s = wg * NST + (k % NST);
+    const int t = tileOf(k), s = wg * NST + (k % NST);
     const int bt = (useErot && t >= erotHi) ? (t - edgeCnt) : t;
     int bq = 0, br = 0;
     if constexpr (!tail) divTilesRow(bt, bq, br);
@@ -320,6 +378,19 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       const float rB = rsqrtf(fmaxf(fmaf(-meanB, meanB, vb * (1.f / tin90::C)), 0.f) + 1e-5f);
       if constexpr (FOLD) {
         const float mArA = fmaf(-meanA, rA, 0.25f), mBrB = fmaf(-meanB, rB, 0.25f);
+        const bool straight = E8 && !p.lnhW;      // (straight to e4m3; with the pair logits to make, f16 first and converted after them)
+        if constexpr (E8) {
+          if (straight) {
+#pragma unroll
+            for (int ks = 0; ks < KS; ++ks) {
+              fa[ks][0] = tinE8x2(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
+              fa[ks][1] = tinE8x2(fmaf(bflo(fa[ks][1]), rB, mBrB), fmaf(bfhi(fa[ks][1]), rB, mBrB));
+              fa[ks][2] = tinE8x2(fmaf(bflo(fa[ks][2]), rA, mArA), fmaf(bfhi(fa[ks][2]), rA, mArA));
+              fa[ks][3] = tinE8x2(fmaf(bflo(fa[ks][3]), rB, mBrB), fmaf(bfhi(fa[ks][3]), rB, mBrB));
+            }
+          }
+        }
+        if (!straight)
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
           fa[ks][0] = packH(fmaf(bflo(fa[ks][0]), rA, mArA), fmaf(bfhi(fa[ks][0]), rA, mArA));
@@ -702,6 +773,30 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
         }
       };
       uint32_t accAH[16], accBH[16];
+      if constexpr (E8) {
+        if (p.lnhW) {
+#pragma unroll
+          for (int ks = 0; ks < KS; ++ks)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) fa[ks][r] = tinE8h2(fa[ks][r]);
+        }
+        uint32_t fa8[4][4];
+        tinE8Frag(fa8, fa);
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) fenceR4(fa8[jj]);
+        wgFence(); prod64E8<0>(accAH, fa8, wlo, whi); wgCommit();
+        wgFence(); prod64E8<1>(accBH, fa8, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 0>{}, accAH);
+        wgFence(); prod64E8<2>(accAH, fa8, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 1>{}, accBH);
+        wgFence(); prod64E8<3>(accBH, fa8, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 2>{}, accAH);
+        wgFence(); prod64E8<4>(accAH, fa8, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 3>{}, accBH);
+        wgFence(); prod64E8<5>(accBH, fa8, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 4>{}, accAH);
+        wgFence(); prod64E8<6>(accAH, fa8, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 5>{}, accBH);
+        wgFence(); prod64E8<7>(accBH, fa8, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 6>{}, accAH);
+        wgWait0();
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) fenceR4(fa8[jj]);      // (the fragments live until the last product has retired)
+        planes64H(std::integral_constant<int, 7>{}, accBH);
+      } else {
       wgFence(); prod64H<0, LY::WCH>(accAH, fa, wlo, whi); wgCommit();
       wgFence(); prod64H<1, LY::WCH>(accBH, fa, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 0>{}, accAH);
       wgFence(); prod64H<2, LY::WCH>(accAH, fa, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 1>{}, accBH);
@@ -711,6 +806,7 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       wgFence(); prod64H<6, LY::WCH>(accAH, fa, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 5>{}, accBH);
       wgFence(); prod64H<7, LY::WCH>(accBH, fa, wlo, whi); wgCommit(); wgWait1(); planes64H(std::integral_constant<int, 6>{}, accAH);
       wgWait0(); planes64H(std::integral_constant<int, 7>{}, accBH);
+      }
     } else if constexpr (HACC && !P16 && FOLD && interleaved && !GATE && !N64PP) {
       auto lowsH = [](uint32_t a, uint32_t b) -> uint32_t {
         __half2 r = __lows2half2(*reinterpret_cast<const __half2*>(&a), *reinterpret_cast<const __half2*>(&b));
@@ -1233,6 +1329,15 @@ inline bool launchAf2Three(const P& p, int sms) {
 template <bool P16, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool HACC64 = false, class P>
 inline bool launchThree(const P& p, int sms) {
   constexpr int bytes = Lay<false, 2, false, 3>::SMEM;
+  if constexpr (N64PP && FOLD && HACC64 && SWZ && !P16 && std::is_same_v<P, Params>) {
+    if (p.e8) {
+      constexpr int bytes8 = Lay<false, 2, false, 3, true>::SMEM;
+      static LF_TLS bool readyE8 = false;
+      if (!readyE8) { smemAttrNamed((tin90K<false, 2, P, false, 3, true, true, true, true, true, false, true>), bytes8, "tin90K<3wg,H,E8>"); readyE8 = true; }
+      trunkPdlLaunch<0>(tin90K<false, 2, P, false, 3, true, true, true, true, true, false, true>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)bytes8, p);
+      return true;
+    }
+  }
   if constexpr (N64PP && FOLD && HACC64) {
     static LF_TLS bool readyH64 = false;
     if (!readyH64) { smemAttrNamed((tin90K<false, 2, P, P16, 3, SWZ, true, true, true, true>), bytes, "tin90K<3wg,n64pp,H>"); readyH64 = true; }
@@ -1487,6 +1592,11 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
 }
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, planes padded to 16 (the FP8 contraction's)
 // (t2 == nullptr skips the gating linear so tout90::runGated computes it; packedW: [640][C] if t2 else [512][C]; bias: Params' bias)
+// The e4m3 form of the folded weight, or null: set by the triangle that may use it (af3's 8-bit trunk under --approx), for one call.
+#ifndef LF_TIN90_E8
+#define LF_TIN90_E8 1
+#endif
+inline LF_TLS const uint8_t* (*E8_WEIGHT)(const half*) = nullptr;
 inline bool run(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
                 const half* Wg, uint8_t* a, uint8_t* b, half* t2, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr,
                 [[maybe_unused]] bool af2Standalone = false, const half* wpgBiased = nullptr) {
@@ -1545,6 +1655,11 @@ inline bool run(bool pair16, const float* pair, const float* mask, const float* 
                       af2W3 ? af2W3 : (af2Fold8 ? packed4iFoldedBiased(wpgBiased, lnScale, lnOffset, bias) : (packedW ? packedW : (useTin8Hacc ? packed4iFolded64<true>(Wp, Wgate, lnScale, lnOffset) : (tinFold ? packed4iFolded(Wp, Wgate, lnScale, lnOffset) : (tin3 ? packed4<true>(Wp, Wgate) : packed4(Wp, Wgate)))))),
                       { (uint64_t)C, 512, 1 }, { (uint64_t)C * 2, (uint64_t)512 * C * 2 },
                       { 64, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    if (LF_TIN90_E8 && useTin8Hacc && E8_WEIGHT)
+      if (const uint8_t* w8 = E8_WEIGHT(packed4iFolded64<true>(Wp, Wgate, lnScale, lnOffset))) {
+        p.mw = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, { (uint64_t)C, 512, 1 }, { (uint64_t)C, (uint64_t)512 * C }, { 128, 256, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+        p.e8 = true;
+      }
 #if !defined(LF_AF3_MAIN_TU)
     static LF_TLS bool attr = false;
     constexpr int SM = Lay<false, 3>::SMEM;

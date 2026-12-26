@@ -1843,6 +1843,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         //  with FUSE_TIN8, TriOut's toutgTin90K8 also produces TriIn's e4m3 planes in registers, eliminating the 70 MB pair read)
         const bool skipTin8 = !outgoing && tout90::FUSE_TIN8.done && tout90::FUSE_TIN8.a8 == (uint8_t*)a8 && tout90::FUSE_TIN8.b8 == (uint8_t*)b8;
         if (skipTin8) tout90::FUSE_TIN8 = {};
+#if defined(LF_AF3_MAIN_TU)
+        // (tin90's products in e4m3 as toutgTin90K8H's already are, with its weight)
+        static const bool tinE8 = LF_TT8H && haccAllowed();
+        tin90::E8_WEIGHT = tinE8 && n >= LF_TT8H_MIN ? tout90::tinE8Weight : nullptr;
+        struct Drop { ~Drop() { tin90::E8_WEIGHT = nullptr; } } drop;
+#endif
         if (C == 128 && PAIR16 && fp8TriHopper() && into(pair) == pair &&
             (skipTin8 || tin90::run(true, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                     Wh(pre + ".projection"), Wh(pre + ".gate"), nullptr, (uint8_t*)a8, (uint8_t*)b8, nullptr, n, np8, !outgoing))) {
