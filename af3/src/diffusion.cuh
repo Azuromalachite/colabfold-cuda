@@ -4133,6 +4133,10 @@ inline LF_TLS bool DT_FORK = false;
 #if LF_MXFP8_DIFF_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include "mx8diff12host.cuh"
 #endif
+#include "mx8diff2_12.h"
+#if LF_MXFP8_DIFF2_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+#include "mx8diff2_12host.cuh"
+#endif
 inline bool diffBlk16Active() {     // (not cached: PV_HACC_OFF is set by the redo)
 #if (LF_DIFF_BLK16_SM12 || LF_DIFF_BLK16_SM89) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
   const int cc = ccOf();
@@ -4683,6 +4687,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             qDone = qkvEarly = true;
           }
         }
+#if (LF_MXFP8_DIFF2_SM12 & 4) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        if constexpr (std::is_same_v<T, half>)
+          if (!qDone && !blk16 && !tok && !shardedQ && !rope && !anyUp &&
+              mx8df2::runQkvHybrid(at(x, C), at(qkvg, 4 * Wd), krows, C, Wd, wq)) qDone = true;
+#endif
 #if (LF_MXFP8_DIFF_SM12 & 4) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
         if constexpr (std::is_same_v<T, half>)
           if (!qDone && !blk16 && !tok && mx8df12::runQkvHybrid(at(x, C), at(qkvg, 4 * Wd), krows, C, Wd, wq)) qDone = true;
@@ -4826,6 +4835,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           dgemm90::runF16Out(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows, ADA_RAW ? 2.f : 1.f);
           oDone = true;
         }
+#if (LF_MXFP8_DIFF2_SM12 & 2) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        if (!oDone && !blk16 && !tok && !shardedQ && !anyUp &&
+            mx8df2::runLinear(at(o, Wd), at(att, C), krows, Wd, C, B + ".Transition2", ADA_RAW ? 2.f : 1.f)) oDone = true;
+#endif
         // (an RTX PRO 4000: the tile that fills one wave, glu80.cuh)
         if (!oDone && !tok && !blk16 && glu80::gemm12(at(o, Wd), grows, Wd, C, Wh(B + ".Transition2"), at(att, C), ADA_RAW ? 2.f : 1.f)) oDone = true;
       }
@@ -4933,6 +4946,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           }
         }
       }
+#if (LF_MXFP8_DIFF2_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+      if constexpr (std::is_same_v<T, half>) {
+        if (!up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !shardedQ && !up &&
+            mx8df2::runFusedFfw(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) {
+          upSwF16Done = sp24Done = true;
+        }
+      }
+#endif
 #if (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>) {
         if (!up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !up && !noResidual &&
