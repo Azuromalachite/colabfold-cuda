@@ -158,7 +158,7 @@ Q90_DEVI void consume(float (&acc)[128], uint32_t sx, uint64_t dw, uint64_t* ful
   asm volatile("wgmma.commit_group.sync.aligned;\nwgmma.wait_group.sync.aligned 0;\n" ::: "memory");
   fenceAcc(acc);
   // A slot cannot be reused until both consumer WGs have retired its reads.
-  asm volatile("bar.sync %0, 128;\n" :: "r"(cw + 1) : "memory");
+  asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(cw + 1) : "memory");
   if ((tid & 127) == 0) barArrive(empty + slot);
 }
 #undef Q90_DEVI
