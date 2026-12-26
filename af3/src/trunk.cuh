@@ -2854,11 +2854,7 @@ __global__ void msaMaskedHeads8K(const uint4* v, const float* mask, uint4* out, 
   uint4 val = make_uint4(0, 0, 0, 0);
   if (j < n) {
     size_t row = (size_t)s * n + j;
-    val = v[row * 32 + c];
-    half2 mh = __float2half2_rn(mask[row]);
-    half2* h = reinterpret_cast<half2*>(&val);
-#pragma unroll
-    for (int k = 0; k < 4; ++k) h[k] = __hmul2(h[k], mh);
+    val = msa8::maskValues8(v[row * 32 + c], mask[row]);
   }
   out[(((size_t)(c / 4) * np + j) * S + s) * 4 + c % 4] = val;
 }
@@ -2965,6 +2961,9 @@ __global__ void addMsaColsK(float* msa, const float* x, int S, int n, int i0, in
 }
 #ifndef LF_PWAL
 #define LF_PWAL 1
+#endif
+#ifndef LF_CHAI_PWA
+#define LF_CHAI_PWA 1
 #endif
 template <class T>
 void msaAttentionSharded(Trunk& t, const std::string& pre) {
@@ -3119,10 +3118,10 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const bool use90_16 = std::is_same_v<T, half> && !use90_8 && mpwa90::enabled16(S, n, Cm, heads, d);
   const bool use90    = use90_8 || use90_16;
   const size_t ldwPlan = std::is_same_v<T, float> ? (size_t)n : (size_t)(n + 7) / 8 * 8;
-  // the 64-channel MSA (f16, 8 heads of 8 - AF3, OpenBind-0 - or of 32 - Boltz-2, RoseTTAFold3 - and the coverage mask): the
+  // the 64-channel MSA (f16, 8 heads of 8 - AF3, OpenBind-0 - or of 32 - Boltz-2, RoseTTAFold3, Chai-1): the
   // values and the gate made straight into the head layout, and the gate, the output projection and the residual on the way
   // out (msaatt8.cuh) - the v and gated tensors of Sc x n x Wd never written and read back (on Boltz-2's 8,213 x 536 MSA the
-  // two layout passes were 2.8% of a fold's kernels). Chai-1's masked values, and any other width, take the GEMMs below.
+  // two layout passes were 2.8% of a fold's kernels).
   // Decided before the plan: the fused form holds only the gate, vh and oh (2n + ldw a row of Wd), the GEMMs' v and gate,
   // vh, oh and gated (4n + ldw) - priced and allocated alike, so the fused form neither asks nor holds the two it never
   // touches (WARP's review: 256 MiB a 1,024-row chunk at 1,024 tokens, 4.2 GiB of Boltz-2's 8,213 x 536 whole)
@@ -3136,9 +3135,15 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
                      ((!lnGiven && parallelTransition.empty()) ? fitsSmem(msa8cm::smemVg<192, true>())
                                                                : fitsSmem(msa8cm::smemVg<192, false>()))));
   const bool cm8Ln = cm8 && Cm == 192 && !lnGiven && parallelTransition.empty();
+  // Chai-1's masked value projection on deep alignments. Decide before sizing scratch,
+  // including the last partial chunk. Keep the short-input plan (pwal through 512).
+  const bool chaiPwa = LF_CHAI_PWA && chaiMask && std::is_same_v<T, half> && Cm == 64 && heads == 8 && d == 32 &&
+                       n > 512 && S >= 1024 && ccMajor() >= 8 && !hasW(pre + ".outputProjectionBias") &&
+                       lenW(pre + ".outputProjection") == (size_t)Wd * Cm;
   bool fused = false;
   if constexpr (std::is_same_v<T, half>)
-    fused = !cm8 && !chaiMask && Cm == 64 && heads == 8 && (d == 8 || d == 32) && msa8::fits(d) && !hasW(pre + ".outputProjectionBias");
+    fused = chaiMask ? chaiPwa && !use90 && msa8::fits(d)
+                     : !cm8 && Cm == 64 && heads == 8 && (d == 8 || d == 32) && msa8::fits(d) && !hasW(pre + ".outputProjectionBias");
   bool fused128 = false;
   if constexpr (std::is_same_v<T, half>)
     fused128 = !cm8 && !fused && !use90 && !chaiMask && msa80::canAtt128(Cm, heads, d) && !hasW(pre + ".outputProjectionBias");
@@ -3159,7 +3164,10 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // (at most a fifth of the card in one block of rows, each row its own: whole, a deep alignment of a long input took what the block's
   // other steps need - Boltz-2's 8oqr, 16,350 rows x 2,455 tokens, held 62 GB of an H100 and its outer product had no 5)
   const size_t cap90 = std::max<size_t>(64, cardBytes() / 5 / row90 & ~(size_t)63), most90 = std::min<size_t>(t.Smax, cap90) * row90;
-  const bool defer = use90 && !lnGiven && !parallelTransition.empty() && Cm == 64 && chaiMask && tri90::smCount() == 114 &&
+  // On larger Hopper parts take the in-kernel Chai LayerNorm only within the usual one-chunk cap.
+  // The transition updates the whole MSA, so all original rows must have been consumed first.
+  const bool defer = use90 && !lnGiven && !parallelTransition.empty() && Cm == 64 && chaiMask &&
+                     (tri90::smCount() == 114 || (chaiPwa && tri90::smCount() >= 128 && (size_t)t.Smax <= cap90)) &&
                      !blocked && whole90 <= cardBytes() / 3 && roomFor(whole90 + FOLD_CACHE_BYTES, {use90_16 ? "msaatt.v16" : "msaatt.v8"});
   const bool lnBlocked = ((use90 || cm8Ln) && !lnGiven && parallelTransition.empty())
                          || (blocked && !lnGiven && parallelTransition.empty()
@@ -3268,6 +3276,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
       if constexpr (std::is_same_v<T, half>) {
         const half* wv = static_cast<const half*>(Wvg);
         if (d == 8) msa8::runVgToHeads<8>(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
+        else if (chaiMask) msa8::runVgToHeads<32, true>(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw,
+                                                       t.msaMask + (size_t)s0 * n);
         else msa8::runVgToHeads<32>(lnc, wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
       }
     } else if (fused128) {

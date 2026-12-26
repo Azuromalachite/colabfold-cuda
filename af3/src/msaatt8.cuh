@@ -1,5 +1,5 @@
 // msaatt8.cuh - fused MSA pair-weighted-averaging front end and back end for the AF3 family's 64-channel MSA, 8 heads of
-// D = 8 (AF3, OpenBind-0) or D = 32 (Boltz-2, RoseTTAFold3), f16:
+// D = 8 (AF3, OpenBind-0) or D = 32 (Boltz-2, RoseTTAFold3, Chai-1), f16:
 // 1) vgToHeadsK: [v, gate] = ln @ [Wv, Wg] with msaVToHeads' layout change in the same kernel - v straight into the head layout
 //    vh[h][j][s][0..D) (zero rows for the padded tokens [n, ldw)) and the gate into gate[s][j][Wd], never v [S][n][Wd] written
 //    and read back. A block is 4 adjacent tokens x 64 MSA rows x 64 of the Wd output columns (blockIdx.z: Wd / 64 of them).
@@ -15,10 +15,19 @@ constexpr int R = 64, C = 64, LDA = C * 2 + 16, LDB = C * 2 + 16, STAGE_B = 2 * 
 constexpr size_t SMEM_VG = (size_t)2 * C * LDB + (size_t)2 * R * LDA + (size_t)R * LDA;   // 46,080 B
 template <int D> constexpr size_t smemOut() { return (size_t)8 * D * LDB + (size_t)2 * STAGE_B; }   // 46,080 / 73,728 B
 
-template <int D>
+// Chai-1 applies the coverage mask to the rounded values only. The gate reads every row.
+__device__ __forceinline__ uint4 maskValues8(uint4 v, float m) {
+  const half2 mh = __float2half2_rn(m);
+  half2* h = reinterpret_cast<half2*>(&v);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) h[k] = __hmul2(h[k], mh);
+  return v;
+}
+
+template <int D, bool MASKED>
 __global__ void __launch_bounds__(128, 4)
 vgToHeadsK(const half* __restrict__ ln, const half* __restrict__ Wv, const half* __restrict__ Wg,
-           half* __restrict__ vh, half* __restrict__ gate, int sc, int n, int ldw) {
+           half* __restrict__ vh, half* __restrict__ gate, int sc, int n, int ldw, const float* __restrict__ mask) {
   constexpr int BT = 4, WD = 8 * D, HL = C / D;                // HL: the heads in a block's 64 columns
   const int j0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R, col0 = (int)blockIdx.z * C, h0 = col0 / D;
   const int nj = min(BT, ldw - j0);
@@ -105,9 +114,11 @@ vgToHeadsK(const half* __restrict__ ln, const half* __restrict__ Wv, const half*
     __syncthreads();
     for (int p = tid; p < HL * R * (D / 8); p += 128) {
       const int hl = p / (R * (D / 8)), rq = p % (R * (D / 8)), r = rq / (D / 8), q = rq % (D / 8);
-      if (s0 + r < sc)
-        *reinterpret_cast<uint4*>(vh + (((size_t)(h0 + hl) * ldw + j) * sc + (s0 + r)) * D + q * 8) =
-            *reinterpret_cast<const uint4*>(sOut + p * 16);
+      if (s0 + r < sc) {
+        uint4 v = *reinterpret_cast<const uint4*>(sOut + p * 16);
+        if constexpr (MASKED) v = maskValues8(v, mask[(size_t)(s0 + r) * n + j]);
+        *reinterpret_cast<uint4*>(vh + (((size_t)(h0 + hl) * ldw + j) * sc + (s0 + r)) * D + q * 8) = v;
+      }
     }
     __syncthreads();
 
@@ -273,12 +284,13 @@ fromHeadsOutK(const half* __restrict__ oh, const half* __restrict__ gate,
 // whether the fused forms take this head width on this card (the 32-wide back end's 72 KB of shared memory)
 inline bool fits(int d) { return d == 8 ? fitsSmem(smemOut<8>()) : d == 32 && fitsSmem(smemOut<32>()); }
 
-template <int D>
-inline void runVgToHeads(const half* ln, const half* Wv, const half* Wg, half* vh, half* gate, int sc, int n, int ldw) {
+template <int D, bool MASKED = false>
+inline void runVgToHeads(const half* ln, const half* Wv, const half* Wg, half* vh, half* gate, int sc, int n, int ldw,
+                         const float* mask = nullptr) {
   static LF_TLS bool attr = false;
-  if (!attr) { smemAttr(vgToHeadsK<D>, SMEM_VG); attr = true; }
+  if (!attr) { smemAttr((vgToHeadsK<D, MASKED>), SMEM_VG); attr = true; }
   dim3 grid((unsigned)((ldw + 3) / 4), (unsigned)((sc + R - 1) / R), 8 * D / C);
-  vgToHeadsK<D><<<grid, 128, SMEM_VG, STREAM>>>(ln, Wv, Wg, vh, gate, sc, n, ldw);
+  vgToHeadsK<D, MASKED><<<grid, 128, SMEM_VG, STREAM>>>(ln, Wv, Wg, vh, gate, sc, n, ldw, mask);
   CK(cudaGetLastError());
 }
 
