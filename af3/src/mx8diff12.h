@@ -16,10 +16,21 @@
 #if LF_MXFP8_DIFF_SM12
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
 namespace mx8df12 {
+// The UE8M0 code of a 32-channel block from its largest magnitude, and what its values are multiplied by before they are cast to e4m3.
+__device__ __forceinline__ uint32_t ue8m0Of(float amax) {
+  uint32_t u; memcpy(&u, &amax, 4);
+  const int code = (int)((u >> 23) & 0xFFu) - 8 + ((u & 0x7FFFFFu) > 0x600000u);
+  return (uint32_t)(code < 1 ? 1 : code > 253 ? 253 : code);
+}
+__device__ __forceinline__ float ue8m0Inv(uint32_t code) {
+  const uint32_t b = (254u - code) << 23; float f; memcpy(&f, &b, 4); return f;
+}
+
 // Returns true iff this binary carries sm_120a SASS (verified via runtime probe launch-bound == 32), raises dynamic SMEM
 // for all TMA MXFP8 kernels, and resolves cuTensorMapEncodeTiled. Never called during graph capture.
 bool ready();

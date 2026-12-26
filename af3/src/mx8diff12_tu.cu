@@ -18,14 +18,6 @@ static __global__ void __launch_bounds__(32) mx8df12ProbeK() {}
 static __global__ void mx8df12ProbeK() {}
 #endif
 
-__device__ __forceinline__ uint32_t ue8m0Of(float amax) {
-  uint32_t u; memcpy(&u, &amax, 4);
-  const int code = (int)((u >> 23) & 0xFFu) - 8 + ((u & 0x7FFFFFu) > 0x600000u);
-  return (uint32_t)(code < 1 ? 1 : code > 253 ? 253 : code);
-}
-__device__ __forceinline__ float ue8m0Inv(uint32_t code) {
-  const uint32_t b = (254u - code) << 23; float f; memcpy(&f, &b, 4); return f;
-}
 #if MX8DF12_DEV
 __device__ __forceinline__ uint32_t e4x4(float a, float b, float c, float d) {
   const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);

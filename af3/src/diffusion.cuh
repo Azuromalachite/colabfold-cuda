@@ -810,6 +810,51 @@ gatedAddAdaLnTokDualK(float* __restrict__ act, const half* __restrict__ y, const
   }
 }
 #endif
+// sm_120 under 114 SMs, default mode: the adaptive LayerNorm before the MXFP8 transition (mx8diff12.h) writes that kernel's input - e4m3
+// and a UE8M0 scale a 32 channels - in place of the f16 rows, which nothing else reads. quantF16K's bytes, from the same f16 values.
+// An RTX PRO 4000, a block's adaLN + transition: 200 tokens -4.4%, 400 -5.2%, 600 / 1,000 / 1,400 (chains of 3 and 2) -5.1 / -3.9 / -5.4%.
+// --define=LF_ADA_MX12=0: f16 rows, then quantF16K
+#ifndef LF_ADA_MX12
+#define LF_ADA_MX12 1
+#endif
+#include <cuda_fp8.h>
+#include "mx8diff12.h"
+#if (LF_MXFP8_DIFF_SM12 & 1) && LF_ADA_MX12
+#define LF_ADA_MX12_ON 1
+#else
+#define LF_ADA_MX12_ON 0
+#endif
+// A thread's eight f16 of row r from channel c on (a warp: 256 channels); sf is [C / 128][Mp]
+__device__ __forceinline__ void adaMxPut(uint4 v, uint8_t* q8, uint32_t* sf, size_t r, int c, int Mp, unsigned* ovf) {
+#if LF_ADA_MX12_ON
+  const int lane = threadIdx.x & 31;
+  const __half2* h = reinterpret_cast<const __half2*>(&v);
+  float2 f[4]; float m = 0.f; bool bad = false;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    f[k] = __half22float2(h[k]);
+    bad |= !(isfinite(f[k].x) && isfinite(f[k].y));
+    m = fmaxf(m, fmaxf(fabsf(f[k].x), fabsf(f[k].y)));
+  }
+  m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
+  m = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
+  if (bad) atomicExch(ovf, 1u);
+  const uint32_t code = mx8df12::ue8m0Of(m);
+  const float inv = mx8df12::ue8m0Inv(code);
+  uint32_t q[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) q[k] = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(f[k].x * inv, f[k].y * inv), __NV_SATFINITE, __NV_E4M3);
+  *reinterpret_cast<uint2*>(q8 + r * 768 + c) = make_uint2(q[0] | (q[1] << 16), q[2] | (q[3] << 16));
+  uint32_t w = code << (8 * ((lane >> 2) & 3));
+  w |= __shfl_xor_sync(~0u, w, 4);
+  w |= __shfl_xor_sync(~0u, w, 8);
+  if ((lane & 15) == 0) sf[(size_t)(c >> 7) * Mp + r] = w;
+#endif
+}
+// (block 0: the scales of the rows that pad the last tile)
+__device__ __forceinline__ void adaMxPad(uint32_t* sf, int rows, int Mp) {
+  if (blockIdx.x == 0) for (int i = threadIdx.x; i < (Mp - rows) * 6; i += blockDim.x) sf[(size_t)(i % 6) * Mp + rows + i / 6] = 0x7F7F7F7Fu;
+}
 template <class TO, class TI, bool RAW = false, int NW = 0, bool E8 = false, bool E8B = false, bool DUAL8 = false, bool ACT16 = false>
 __global__ void __launch_bounds__((NW == 6 && std::is_same_v<TO, half> && std::is_same_v<TI, half>) ? 96 : (NW ? NW * 32 : 1024),
                                   (NW == 6 || NW == 3) ? 8 : 1)
@@ -2301,7 +2346,8 @@ gatedAddAdaLnTokSmK(float* __restrict__ act, const half* y, const half* gate, in
 
 // 8-adjacent-channel token-grid form of gatedAddAdaLnTokK (uint4 half/BF16 loads+stores, uint2 E4M3 stores).
 // (SIG: the gate by sigm, as gatedAddAdaLnVecK has it, so its bytes are that kernel's)
-template <bool RAW, bool E8, bool ACT16 = false, bool DUAL_Q8 = false, int ADROP = 0, bool A2 = false, bool SIG = false, int NSV = 5>
+// (MX: dual8 and dualSc are mx8diff12's e4m3 and its scales, aProp the overflow flag's address; `out` is not written)
+template <bool RAW, bool E8, bool ACT16 = false, bool DUAL_Q8 = false, int ADROP = 0, bool A2 = false, bool SIG = false, int NSV = 5, bool MX = false>
 __global__ void __launch_bounds__(96)
 gatedAddAdaLnTokW8K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                     const half* scale, const half* shift, int lds, half* out, int period, float e8, uint64_t aProp = 0,
@@ -2580,9 +2626,11 @@ gatedAddAdaLnTokW8K(float* __restrict__ act, const half* y, const half* gate, in
         };
         packed.x = r2(packed.x); packed.y = r2(packed.y); packed.z = r2(packed.z); packed.w = r2(packed.w);
       }
-      *reinterpret_cast<uint4*>(out + base) = packed;
+      if constexpr (MX) adaMxPut(packed, dual8, reinterpret_cast<uint32_t*>(dualSc), (size_t)sm * period + token, c, (NS * period + 127) & ~127, reinterpret_cast<unsigned*>(aProp));
+      else *reinterpret_cast<uint4*>(out + base) = packed;
     }
   }
+  if constexpr (MX) adaMxPad(reinterpret_cast<uint32_t*>(dualSc), NS * period, (NS * period + 127) & ~127);
 }
 
 #include "pairmega90.cuh"
@@ -2591,6 +2639,8 @@ inline LF_TLS float ADALN_E8 = 0.f;        // (set around a call: the 768-wide f
 inline LF_TLS uint8_t* ADALN_DUAL8 = nullptr; // (set around a call: also writes per-row scaled e4m3 copy of `out` + row scales)
 inline LF_TLS float* ADALN_DUALSC = nullptr;
 inline LF_TLS bool ADALN_DUAL_DONE = false;
+struct AdaMx { uint8_t* q8 = nullptr; uint32_t* sf = nullptr; unsigned* ovf = nullptr; bool done = false; };
+inline LF_TLS AdaMx ADALN_MX;              // (set around a call: MXFP8 in place of `out`; done: the call wrote it, and `out` holds nothing)
 inline LF_TLS __nv_bfloat16* ADALN_ACT_BF = nullptr;      // (set around a call: read/write BF16 evolving residual act)
 inline LF_TLS __nv_bfloat16* ADALN_ACT_BF_INIT = nullptr; // (set on b==0 y==nullptr: seed BF16 residual act from FP32 act)
 // Adjacent CTAs process the same token across samples, reusing its conditioning in cache.
@@ -2861,6 +2911,19 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                                                          scale2, shift2, out2, y2, gate2);
               return;
             }
+#if LF_ADA_MX12_ON
+          // (5 samples, or a chain's 3 or 2: any other count keeps the f16 rows)
+          if constexpr (!R && !A16)
+            if (ADALN_MX.q8 && y && out && !noRes && !out2 && period >= 128 && period <= 65535 && ccOf() == 120 && tri90::smCount() < 114 &&
+                (rows == 5 * period || rows == 3 * period || rows == 2 * period)) {
+              auto kernel = rows == 5 * period ? gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 5, true>
+                          : rows == 3 * period ? gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 3, true>
+                                               : gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 2, true>;
+              kernel<<<period, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, nullptr, period, 0.f, (uint64_t)ADALN_MX.ovf, ADALN_MX.q8, reinterpret_cast<float*>(ADALN_MX.sf));
+              ADALN_MX.done = true;
+              return;
+            }
+#endif
           if constexpr (!R)
             if (LF_ADA_TOK12 && y && out && !noRes && !out2 && period >= 128 && period <= 65535 && adaTokNs(rows, period) && ccOf() == 120 &&
                 tri90::smCount() < 114 && !ADALN_DUAL8 && !(ADALN_E8B > 0.f)) {
@@ -4857,7 +4920,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool up; std::string w1 = upGatedTransition1(B, C, I, up);
     const float downScale = down8Scale();
     // (a Hopper card's FP8 forms: the up projection an e4m3 GEMM too - the adaptive LayerNorm writes its output e4m3 at adaln8Scale())
-    bool up8 = false, upSw90Done = false;
+    bool up8 = false, upSw90Done = false, tnMx = false;      // (tnMx: the transition's input is mx8diff12's, tn holds nothing)
     if constexpr (std::is_same_v<T, half>) {
       static const bool on = fp8Denoiser();
       static const bool dOn = fp8Denoiser();
@@ -4926,9 +4989,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     if (krows && !noResidual && !up8) {
       if (wUpI8 && !useAct16) { ADALN_I8_OUT = i8T; ADALN_I8_SC = i8TSc; ADALN_I8_DONE = false; }
       if (useAct16) ADALN_ACT_BF = actBf;
+#if LF_ADA_MX12_ON && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+      if constexpr (std::is_same_v<T, half>) {
+        mx8df12::FfwPlan p;
+        if (!useAct16 && !blk16 && !tok && !up && !wUpI8 && C == 768 && grows &&
+            mx8df12::planFfw(p, at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) ADALN_MX = {p.x8, p.sfX, p.ovf, false};
+      }
+#endif
       gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
       tnI8Ready = ADALN_I8_DONE;
       ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr; ADALN_I8_DONE = false;
+      tnMx = ADALN_MX.done; ADALN_MX = {};
       ADALN_ACT_BF = nullptr;
     }
     Side side = bfork ? Side(sideStream().ev[2], sideStream().ev[3]) : Side();      // (joined at the end of the block)
@@ -4950,7 +5021,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #if (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>) {
         if (!up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !up && !noResidual &&
-            mx8df12::runFusedFfw(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) {
+            mx8df12::runFusedFfw(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2", tnMx)) {
           upSwF16Done = sp24Done = true;
         }
       }
