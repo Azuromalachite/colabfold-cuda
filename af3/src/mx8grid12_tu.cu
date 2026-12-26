@@ -250,7 +250,7 @@ lnQuantPairGridInK(const P16* pair, uint8_t* __restrict__ x8, uint16_t* __restri
 #pragma unroll
   for (int o = 16; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
   badWarp |= !(isfinite(mean) && isfinite(var));
-  const float inv = (var == 0.f && isfinite(mean)) ? 0.f : rsqrtf(var * (1.f / (float)C) + 1e-5f);
+  const float inv = (var == 0.f && isfinite(mean)) ? rsqrtf(1e-5f) : rsqrtf(var * (1.f / (float)C) + 1e-5f);
   uint8_t* dstRow = x8 + (size_t)loc * (size_t)C;
 #pragma unroll
   for (int kb = 0; kb < NK64; ++kb) {
