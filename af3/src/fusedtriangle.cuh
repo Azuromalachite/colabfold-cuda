@@ -2217,6 +2217,12 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
 inline size_t gridOutSmem(int warps, int C = 128) { return (size_t)C * (C + 8) * 2 + (size_t)16 * warps * (C + 8) * 2; }
 inline bool gridFusedFits(int C = 128) { return fitsSmem(gridInSmem(2, 64, C)) && fitsSmem(gridOutSmem(2, C)); }
 #include "pair_tc5.cuh"
+#ifndef LF_TC5_GRID128
+#define LF_TC5_GRID128 1
+#endif
+#if LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU)
+#include "tc5grid128host.cuh"
+#endif
 #include "trans90.cuh"    // (Hopper: the pair transition, and the PTX helpers gin90.cuh shares)
 #include "gin90.cuh"      // (Hopper: this projection on wgmma)
 template <int C = 128>
@@ -2226,6 +2232,9 @@ inline void gridInRaw(const float* pair, const float* lnScale, const float* lnOf
                       uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX, bool tc = true) {
   // a B200: its common AF3 form on tcgen05 (pair_tc5.cuh; tc false: gridInK there too - test_pair_tc5 compares the two)
   if (C == 128 && tc && ptc::gridInTcRun(PAIR16, pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi)) return;
+#if LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU)
+  if (C == 128 && tc && tc5grid128::gridInTc2F16Run(PAIR16, pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi)) return;
+#endif
 #if LF_TC5_FP16 && defined(LF_AF3_MAIN_TU)
   if (C == 128 && tc && tc5f16::gridInTc16Run(PAIR16, pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi)) return;
 #endif

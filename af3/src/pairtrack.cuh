@@ -3144,11 +3144,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
         // (sm_89/sm_12x: v straight into flash8's transposed form, 16 bytes at a time - no fp8VtK pass. From 240 tokens: a grid
         // row's last tile is padded to 16 keys, which cost more than the pass at 161, 209 and 225 on an RTX PRO 4000)
+#if LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU)
+        const bool vtTc5G2 = f8 && LF_GRID_VT16 && PAIR16 && !LF_PAIR_FP16 && C == 128 && Wd == 128 && n >= 240 && (!bias || heads <= 16) && tc5grid128::ready();
+#endif
 #if LF_TC5_FP8 && defined(LF_AF3_MAIN_TU)
         const bool vtTc5 = f8 && LF_GRID_VT16 && PAIR16 && !LF_PAIR_FP16 && C == 128 && Wd == 128 && n >= 240 && (!bias || heads <= 16) && tc5fp8::ready();
         bool vtDone = (f8 && LF_GRID_VT16 && (ccMajor() == 12 || (ccOf() == 89 && ((!lean && r0 == (size_t)glo) || (prs + 127) / 128 >= MIN_BLOCKS))) && Wd == 128 && n >= 240) || vtTc5;
 #else
         bool vtDone = f8 && LF_GRID_VT16 && (ccMajor() == 12 || (ccOf() == 89 && ((!lean && r0 == (size_t)glo) || (prs + 127) / 128 >= MIN_BLOCKS))) && Wd == 128 && n >= 240;
+#endif
+#if LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU)
+        if (vtTc5G2) vtDone = true;
 #endif
         uint8_t* vt8 = vtDone ? scratch<uint8_t>("attn.vt8", rows * Wd * ((n + 63) / 64 * 64)) : nullptr;
         // GeForce Blackwell, v not written transposed (--no-fp8): gridInK at 16 warps and 16-column stages, 256 rows a block, from 3.5
@@ -3187,6 +3193,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         } else if (whole &&     // (a small pair, every row in this chunk: the projection in warp sets)
             gridInSets(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), gateBias ? gateBias - 3 * C : nullptr,
                        qkvgOut, n, pairs, tr, Wh(wb), bias, heads, stride, kv8, C, 4 * Wd, tr && swapBias)) vtDone = false;
+#if LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU)
+        else if (vtTc5G2 && !lean && r0 == (size_t)glo &&
+                 tc5grid128::gridInTc2Vt8Run(PAIR16, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg),
+                                             gateBias, qkvgOut, n, 0, pairs, tr, Wh(wb), bias,
+                                             heads, stride, tr && swapBias, kv8, vt8, r0 * n, r0 * n + prs)) {}
+        else if (vtTc5G2 && !(!lean && r0 == (size_t)glo) &&
+                 tc5grid128::gridInTc2Vt8Run(PAIR16, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg),
+                                             gateBias, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr,
+                                             0, 0, false, kv8, vt8, 0, SIZE_MAX)) {}
+#if !LF_TC5_FP8
+        else if (vtTc5G2 && (vtDone = false, vt8 = nullptr, false)) {}
+#endif
+#endif
 #if LF_TC5_FP8 && defined(LF_AF3_MAIN_TU)
         else if (!lean && r0 == (size_t)glo) {   // (every pair's LN and bias, this chunk's q, k, v and gate)
           if (!(vtTc5 && tc5fp8::gridInTc1Vt8Run(PAIR16, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg),
