@@ -479,6 +479,7 @@ static int foldMain(int argc, char** argv) {
     mx8df2::MODEL_ON = (m == "openbind0" || m == "rosettafold3" ||
                         mb == "opendde" || m == "mol1" || m == "protenix2" || m == "intellifold2") &&
                        m != "chai1" && m != "helixfold3" && m != "boltz2";
+    mx8df2::FORKS = m == "rosettafold3";
 #endif
   }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)

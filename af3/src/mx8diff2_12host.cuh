@@ -15,6 +15,7 @@ struct WEntry {
   int K = 0, N = 0, Np = 0;
 };
 
+inline bool FORKS = false;      // RosettaFold3: its transition runs beside its attention (af3.cu)
 inline bool ensureReady(unsigned*& ovfOut) {
   static LF_TLS int state = -1;
   static LF_TLS unsigned* ovf = nullptr;
@@ -160,6 +161,12 @@ inline bool runFusedFfw(const half* tn, half* proj, size_t rows, int C, int I,
   uint32_t* sfX = scratch<uint32_t>(isSide ? "dt.mx8sfx2.s" : "dt.mx8sfx2", (size_t)(C >> 7) * (size_t)Mp);
   uint8_t* g8 = scratch<uint8_t>(isSide ? "dt.mx8g2.s" : "dt.mx8g2", (size_t)M * (size_t)I);
   uint32_t* sfG = scratch<uint32_t>(isSide ? "dt.mx8sfg2.s" : "dt.mx8sfg2", (size_t)(I >> 7) * (size_t)Mp);
+  if (FORKS && !isSide && !capturingNow()) {   // (the graph's transition runs on the side stream: its scratch, before the capture)
+    scratch<uint8_t>("dt.mx8x2.s", (size_t)M * (size_t)C);
+    scratch<uint32_t>("dt.mx8sfx2.s", (size_t)(C >> 7) * (size_t)Mp);
+    scratch<uint8_t>("dt.mx8g2.s", (size_t)M * (size_t)I);
+    scratch<uint32_t>("dt.mx8sfg2.s", (size_t)(I >> 7) * (size_t)Mp);
+  }
   fl90::PV_HACC_USED = true;
   quantF16(tn, x8, sfX, M, Mp, C, ovf, STREAM);
   if (!launchUpSwiglu2(x8, sfX, we1->w8, we1->sf, g8, sfG, M, I, C, Mp, we1->Np, ovf, STREAM)) return false;
