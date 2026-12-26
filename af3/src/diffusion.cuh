@@ -2301,12 +2301,12 @@ gatedAddAdaLnTokSmK(float* __restrict__ act, const half* y, const half* gate, in
 
 // 8-adjacent-channel token-grid form of gatedAddAdaLnTokK (uint4 half/BF16 loads+stores, uint2 E4M3 stores).
 // (SIG: the gate by sigm, as gatedAddAdaLnVecK has it, so its bytes are that kernel's)
-template <bool RAW, bool E8, bool ACT16 = false, bool DUAL_Q8 = false, int ADROP = 0, bool A2 = false, bool SIG = false>
+template <bool RAW, bool E8, bool ACT16 = false, bool DUAL_Q8 = false, int ADROP = 0, bool A2 = false, bool SIG = false, int NSV = 5>
 __global__ void __launch_bounds__(96)
 gatedAddAdaLnTokW8K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                     const half* scale, const half* shift, int lds, half* out, int period, float e8, uint64_t aProp = 0,
                     uint8_t* __restrict__ dual8 = nullptr, float* __restrict__ dualSc = nullptr) {
-  constexpr int NS = 5;
+  constexpr int NS = NSV;
   auto ldActBf8 = [&](size_t off) -> uint4 {
     const uint4* ptr = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(act) + off);
     uint4 u;
@@ -2804,6 +2804,17 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
 #ifndef LF_ADALN_W8
 #define LF_ADALN_W8 1
 #endif
+// With two chains (LF_DT_SPLIT) a chain holds 3 or 2 samples: the same kernel on those, so the conditioning is still read once a chain
+// and not once a row. Same bytes. RTX PRO 4000, --approx, five samples, the diffusion: 600 tokens -1.9%, 640 -3.4%, 800 to 1,400 level;
+// the default mode's f16 output is slower with it. --define=LF_ADA_SPLIT12=0: five samples only
+#ifndef LF_ADA_SPLIT12
+#define LF_ADA_SPLIT12 1
+#endif
+inline int adaTokNs(int rows, int period) {
+  if (rows == 5 * period) return 5;
+  if (!LF_ADA_SPLIT12 || !(ADALN_E8 > 0.f) || period >= 768) return 0;
+  return rows == 3 * period ? 3 : rows == 2 * period ? 2 : 0;
+}
 inline bool adaTokGrid(bool a16) {
   static const int cc = ccOf();
   return hopperKernels() || (LF_ADA_TOKGRID && cc >= 100) || (LF_ADA_TOKGRID > 1 && a16 && cc == 89);
@@ -2851,9 +2862,12 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               return;
             }
           if constexpr (!R)
-            if (LF_ADA_TOK12 && y && out && !noRes && !out2 && period >= 128 && period <= 65535 && rows == 5 * period && ccOf() == 120 &&
+            if (LF_ADA_TOK12 && y && out && !noRes && !out2 && period >= 128 && period <= 65535 && adaTokNs(rows, period) && ccOf() == 120 &&
                 tri90::smCount() < 114 && !ADALN_DUAL8 && !(ADALN_E8B > 0.f)) {
-              auto kernel = ADALN_E8 > 0.f ? gatedAddAdaLnTokW8K<false, true, A16, false, 0, false, true>
+              const int nsv = adaTokNs(rows, period);
+              auto kernel = ADALN_E8 > 0.f ? (nsv == 3 ? gatedAddAdaLnTokW8K<false, true, A16, false, 0, false, true, 3>
+                                            : nsv == 2 ? gatedAddAdaLnTokW8K<false, true, A16, false, 0, false, true, 2>
+                                                       : gatedAddAdaLnTokW8K<false, true, A16, false, 0, false, true>)
                                            : gatedAddAdaLnTokW8K<false, false, A16, false, 0, false, true>;
               kernel<<<period, th, 0, STREAM>>>(actPtr, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, 0, nullptr, nullptr);
               return;
