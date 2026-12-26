@@ -861,12 +861,12 @@ static int foldMain(int argc, char** argv) {
         // (the first pass sizes the capture too - merge review R04: the graph from the second pass, not the third, on every
         // AF3-family model byte-identical, gate 49 ok; worth <1% of a fold on an A100)
         SCRATCH_ASKED.clear();
-        TRI_PROD8.beginPass(0, fast && t.C == 128 && t.n > 528 && lastPass > 0);
+        TRI_PROD8.beginPass(0, fast && t.C == 128 && (t.n > 528 || (t.n > 384 && t.n <= 400)) && lastPass > 0);
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
         recycledEagerly = true;
         afterPass(pass); if (converged(pass)) break; continue;
       }
-      TRI_PROD8.beginPass(pass, fast && t.C == 128 && t.n > 528 && lastPass > 0);
+      TRI_PROD8.beginPass(pass, fast && t.C == 128 && (t.n > 528 || (t.n > 384 && t.n <= 400)) && lastPass > 0);
       // (capturing and instantiating costs ~15 ms and a replayed pass saves ~2 ms at 68 tokens, more
       // as the launches grow: a first fold breaks even at 7 recycles there - AF3's 10 gain 6 ms - and
       // at 3 from ~200 tokens, so the graph is taken where it measured a gain)
