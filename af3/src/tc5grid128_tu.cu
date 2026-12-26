@@ -207,7 +207,7 @@ __device__ __forceinline__ void warpLnInPlace(unsigned char* Ab, const float sc[
     }
 #pragma unroll
     for (int u = 0; u < 8; ++u) {
-      float s = (v[u][0] * INV_C + v[u][1] * INV_C) + (v[u][2] * INV_C + v[u][3] * INV_C);
+      float s = ((v[u][0] * INV_C + v[u][1] * INV_C) + v[u][2] * INV_C) + v[u][3] * INV_C;      // (the order gridInTc16K and gridInTc1Vt8K add them in)
 #pragma unroll
       for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, o);
       const float mean = s;
