@@ -811,7 +811,8 @@ gatedAddAdaLnTokDualK(float* __restrict__ act, const half* __restrict__ y, const
 }
 #endif
 // sm_120 under 114 SMs, default mode: the adaptive LayerNorm before the MXFP8 transition (mx8diff12.h) writes that kernel's input - e4m3
-// and a UE8M0 scale a 32 channels - in place of the f16 rows, which nothing else reads. quantF16K's bytes, from the same f16 values.
+// and a UE8M0 scale a 32 channels - in place of the f16 rows, which nothing else reads. quantF16K's bytes from the same finite f16 values;
+// a NaN or Inf raises the same flag.
 // An RTX PRO 4000, a block's adaLN + transition: 200 tokens -4.4%, 400 -5.2%, 600 / 1,000 / 1,400 (chains of 3 and 2) -5.1 / -3.9 / -5.4%.
 // --define=LF_ADA_MX12=0: f16 rows, then quantF16K
 #ifndef LF_ADA_MX12
@@ -2368,7 +2369,7 @@ gatedAddAdaLnTokW8K(float* __restrict__ act, const half* y, const half* gate, in
   auto stAct8 = [&](size_t off, float4 r0, float4 r1) {
     uint64_t aPol = 0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
+    asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(MX ? (uint64_t)0 : aProp));
 #endif
     if constexpr (ACT16) {
       uint4 u;
@@ -2854,7 +2855,7 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
 #ifndef LF_ADALN_W8
 #define LF_ADALN_W8 1
 #endif
-// With two chains (LF_DT_SPLIT) a chain holds 3 or 2 samples: the same kernel on those, so the conditioning is still read once a chain
+// Two or three samples, as each chain of LF_DT_SPLIT holds: the same kernel on those, so the conditioning is still read once a chain
 // and not once a row. Same bytes. RTX PRO 4000, --approx, five samples, the diffusion: 600 tokens -1.9%, 640 -3.4%, 800 to 1,400 level;
 // the default mode's f16 output is slower with it. --define=LF_ADA_SPLIT12=0: five samples only
 #ifndef LF_ADA_SPLIT12

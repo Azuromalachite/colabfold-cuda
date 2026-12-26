@@ -1,5 +1,5 @@
 // mx8diff12.h - GeForce Blackwell (sm_120a) Hybrid MXFP8 Denoiser & Fused Up+SwiGLU+MXFP8-Quant (C=768, I=1536).
-// Separate translation unit (mx8diff12_tu.cu) so af3.cu's unit is untouched and --define=LF_MXFP8_DIFF_SM12=0 restores
+// Separate translation unit (mx8diff12_tu.cu; diffusion.cuh's adaptive LayerNorm writes its input, LF_ADA_MX12); --define=LF_MXFP8_DIFF_SM12=0 restores
 // stock feba8afa SASS 100% bit-exact.
 //
 // Compile-time scope bitmask (-DLF_MXFP8_DIFF_SM12=<mask>, default 1 since FoldBench passed it on an RTX PRO 6000):
