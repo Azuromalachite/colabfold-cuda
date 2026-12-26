@@ -2614,6 +2614,12 @@ inline void zeroTriangleBiasPadding(half* bias, int H, int L, int stride) {
     zeroedBias = sharedBias ? nullptr : bias; zeroedBiasN = biasN; zeroedBiasL = L; zeroedBiasRel = SCRATCH_RELEASES;
   }
 }
+#ifndef LF_TC5_AF2_GRID
+#define LF_TC5_AF2_GRID 1
+#endif
+#if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
+#include "tc5af2gridhost.cuh"
+#endif
 template <int C = 128>
 inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, const std::string& A, int blk,
                                   bool starting, bool pairOnes, float* dst) {
@@ -2661,7 +2667,13 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
                : scratch<half>("fatt.qkvg", (pairs + 128) * 4 * Wp);
     uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", pairs * 2 * Wp) : nullptr;
     // (sm_12x: V written straight into flash8's transposed form from L >= 512; below 512, fp8VtK is L2-resident and -2.8% to -8.2% faster, same bytes)
+#if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
+    const bool tc5Vt8 = C == 128 && PAIR16 && !LF_PAIR_FP16 && f8 && Wp == 128 && H <= 16 && L >= 384 &&
+                        !fusedRowGin && !fusedColGin && tc5af2grid::ready();
+    uint8_t* vt8 = ((f8 && ccMajor() == 12 && L >= 512) || tc5Vt8) ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
+#else
     uint8_t* vt8 = f8 && ccMajor() == 12 && L >= 512 ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
+#endif
     // (a Hopper card: the gate made by the output kernel from the pair, q, k and v alone projected and the attention af3's own four-query
     // kernels - flash90.cuh's GATE_OUT, as pairtrack.cuh asks for it)
     static const bool gateOutOn = hopperKernels();
@@ -2695,6 +2707,10 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
       fl90::GATE_OUT.beta = gout90::FUSE_GIN.btQ;
       fl90::GATE_OUT.qb = w.qkvgBias;
       gout90::FUSE_GIN = {};
+#if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
+    } else if (tc5af2grid::tryOnePass<C>(A + "#" + std::to_string(blk), f8, PAIR16, pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg,
+                                         L, pairs, tr, Wb, bias, H, Wp, stride, kv8, vt8)) {
+#endif
     } else if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, vt8, C, 4 * Wp))
       if (!gridInSets(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, pairs, tr, Wb, bias, H, stride, kv8, C, 4 * Wp, tr))
         gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12, vt8);
@@ -2737,11 +2753,33 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   half* qkvg = scratch<half>("fatt.qkvg", (R * L + 128) * 4 * Wp);
   half* o = scratch<half>("fatt.o", R * L * Wp);
   uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", R * L * 2 * Wp) : nullptr;
+#if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
+  uint8_t* vt8Base = (C == 128 && PAIR16 && !LF_PAIR_FP16 && f8 && Wp == 128 && L >= 384 && tc5af2grid::ready())
+                         ? scratch<uint8_t>("attn.vt8", R * (size_t)Wp * ((L + 63) / 64 * 64))
+                         : nullptr;
+#endif
   for (size_t b0 = 0; b0 < (size_t)L; b0 += R) {
     size_t bc = std::min(R, (size_t)L - b0), rows = bc * L;
+#if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
+    uint8_t* vt8 = nullptr;
+    bool tc5Ran = false;
+    if (C == 128 && PAIR16 && !LF_PAIR_FP16 && Wp == 128 && L >= 384 && tc5af2grid::ready()) {
+      const std::string key = A + "#" + std::to_string(blk);
+      if (f8 && vt8Base) {
+        tc5Ran = tc5af2grid::gridInTc2Vt8Run(key, PAIR16, pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, vt8Base, 0, rows);
+        if (tc5Ran) vt8 = vt8Base;
+      } else if (!f8) {
+        tc5Ran = tc5af2grid::gridInTc2F16Run(key, PAIR16, pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, nullptr, 0, rows);
+      }
+    }
+    if (!tc5Ran && !f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, nullptr, C, 4 * Wp))
+      gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, ccMajor() == 12);
+    if (f8) flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + rows * Wp, bias, stride, o, L, H, bc, scale, nullptr, -1, vt8 != nullptr);
+#else
     if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, nullptr, C, 4 * Wp))
       gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, ccMajor() == 12);
     if (f8) flash8Run(qkvg, kv8, kv8 + rows * Wp, bias, stride, o, L, H, bc, scale, nullptr);
+#endif
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, b0, bc, tr, scale);
     if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, dst + b0 * L * C, false, rows, Wp, C, ob, false, 1.f);
     else gridOutRaw<C>(o, w.out, ob, dst, L, b0 * L, rows, tr, true, true);
