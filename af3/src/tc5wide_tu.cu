@@ -88,7 +88,7 @@ __device__ __forceinline__ void barExpect(uint64_t* m, uint32_t bytes) {
   asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(su(m)), "r"(bytes) : "memory");
 }
 __device__ __forceinline__ void barWait(uint64_t* m, uint32_t parity) {
-  asm volatile("{\n\t.reg .pred p;\n\tW: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, %2;\n\t@!p bra W;\n\t}\n"
+  asm volatile("{\n\t.reg .pred p;\n\tW: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, %2;\n\t@!p bra W;\n\t}\n"
                :: "r"(su(m)), "r"(parity), "r"(0x989680u) : "memory");
 }
 __device__ __forceinline__ void fenceBefore() { asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory"); }
@@ -174,7 +174,7 @@ __device__ __forceinline__ void centerNormInPlace(unsigned char* sA, const float
       q1 = fmaf(d1, d1, q1);
     }
   }
-  const float inv = rsqrtf((q0 + q1) * invC + 1e-5f);
+  const float inv = rsqrtf(fmaf(0.5f, q0, 0.5f * q1) * (2.f * invC) + 1e-5f);
 
   for (int k = 0; k < kch; ++k) {
     unsigned char* slab = sA + (uint32_t)k * 16384u;
@@ -365,11 +365,11 @@ triOutWideResK(const __grid_constant__ TriOutParams p) {
         barWait(aFull + ab, (t / NA) & 1);
         arriveEven(aBoth + ab);
         barWait(aBoth + ab, (t / NA) & 1);
-        fenceAfter();
         const uint32_t aBase = base + L::A + (uint32_t)ab * L::A_ONE;
         for (int nt = 0; nt < N_TILES; ++nt, ++dseq) {
           const int db = dseq & 1;
           if (dseq >= 2) barWait(dFree + db, ((dseq - 2) >> 1) & 1);
+          fenceAfter();
           const uint32_t id = (nt == 0) ? ID0 : ID1;
           const uint32_t dCol = tm + 256u * (uint32_t)db;
           const uint32_t wBase = base + ((nt == 0) ? L::W0 : L::W1);
@@ -991,7 +991,7 @@ triInWideTcK(const __grid_constant__ TriInParams p) {
             q1 = fmaf(d1, d1, fmaf(d3, d3, fmaf(d5, d5, fmaf(d7, d7, q1))));
           }
         }
-        const float inv = rsqrtf((q0 + q1) * invC + 1e-5f);
+        const float inv = rsqrtf(fmaf(0.5f, q0, 0.5f * q1) * (2.f * invC) + 1e-5f);
         for (int k = 0; k < KCH; ++k) {
           unsigned char* slab = sm + L::A + (uint32_t)k * 16384u + (uint32_t)r * 128u;
 #pragma unroll 2
