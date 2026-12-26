@@ -2,7 +2,7 @@
 //   - C=128: hybTrans128K (BM=128, 8w, NC=32, NST=3, 49,152 B -> 2 CTAs/SM, W1=MXFP8 4x, W2=exact BF16->FP32)
 //   - C=256: hybTrans256V2K (BM=64, 4x2=8w, NC=16, NST=3, 43,520 B -> 2 CTAs/SM, W1=MXFP8 4x, W2=BF16->FP32 or FP16->FP16)
 // Strictly guarded by __CUDA_ARCH_FEAT_SM120_ALL || __CUDA_ARCH_FEAT_SM121_ALL so 9-arch builds stay 100% clean.
-// Zero aliasing qualifiers (overflow/NaN #8085172259), zero TMA / -lcuda, pre-fmaxf !isfinite + var==+Inf + H16/FP16-pair guards.
+// Zero aliasing qualifiers (KITE #8085172259), zero TMA / -lcuda, KITE pre-fmaxf !isfinite + var==+Inf + H16/FP16-pair guards.
 #include "mx8hyb12.h"
 #if LF_MX8_HYBTRANS12
 #include <cuda_bf16.h>
@@ -97,6 +97,23 @@ __device__ __forceinline__ bool bf2Bad(uint32_t u) {
   return ((u & 0x7F80u) == 0x7F80u) || ((u & 0x7F800000u) == 0x7F800000u);
 }
 
+// Direct FP32 -> BF16/FP16 W2 conversion (CZ #8090121013: avoids FP32->FP16->BF16 double-rounding;
+// traps NaN, +-Inf, and finite tie-to-Inf to *ovf and poisons cached W2 with canonical qNaN per KITE #8087250918).
+template <bool H16>
+__device__ __forceinline__ uint16_t w2Bits(float x, bool& nf) {
+  if constexpr (H16) {
+    const uint16_t b = __half_as_ushort(__float2half_rn(x));
+    if (!h2Bad(b)) return b;
+    nf = true;
+    return 0x7E00u;
+  } else {
+    const uint16_t b = __bfloat16_as_ushort(__float2bfloat16_rn(x));
+    if (!bf2Bad(b)) return b;
+    nf = true;
+    return 0x7FC0u;
+  }
+}
+
 __device__ __forceinline__ float2 ldP2(uint32_t u) {
   P162 v;
   memcpy(&v, &u, 4);
@@ -160,11 +177,11 @@ __device__ __forceinline__ void mmaF16h(uint32_t* d, const uint32_t* a, uint32_t
 #endif
 
 // =================================================================================================
-// Weight Packers (overflow/NaN-compliant: elementwise !isfinite strictly BEFORE fmaxf, 0 spills, aliasing-safe)
+// Weight Packers (KITE-compliant: elementwise !isfinite strictly BEFORE fmaxf, 0 spills, aliasing-safe)
 // =================================================================================================
 
 __global__ void __launch_bounds__(256)
-packHyb128K(const half* W1, const half* W2, uint8_t* img, uint32_t* sfW1, int I, unsigned* ovf) {
+packHyb128K(const half* W1, const float* W2, uint8_t* img, uint32_t* sfW1, int I, unsigned* ovf) {
 #if MX8HYB12_DEV
   constexpr int C = 128, NC = 32, STG = 16384;
   const int nch = I / NC;
@@ -193,7 +210,7 @@ packHyb128K(const half* W1, const half* W2, uint8_t* img, uint32_t* sfW1, int I,
 #pragma unroll 1
       for (int k = kb * 32; k < kb * 32 + 32; ++k) {
         const float wv = __half2float(W1[(size_t)k * (2 * I) + col]);
-        // poison non-finite weight as E4M3 NaN (0x7Fu) + UE8M0 NaN (0xFFu) for cached reuse!
+        // KITE #8087250918: poison non-finite weight as E4M3 NaN (0x7Fu) + UE8M0 NaN (0xFFu) for cached reuse!
         S[(isB ? 4096 : 0) + sw64W1<NC>(nl, k)] = !isfinite(wv)
             ? 0x7Fu
             : (uint8_t)__nv_cvt_float_to_fp8(wv * inv, __NV_SATFINITE, __NV_E4M3);
@@ -207,17 +224,7 @@ packHyb128K(const half* W1, const half* W2, uint8_t* img, uint32_t* sfW1, int I,
     bool nf = false;
 #pragma unroll 1
     for (int c = 0; c < C; ++c) {
-      const float wf = __half2float(W2[(size_t)(j * NC + k) * C + c]);
-      const bool elemNf = !isfinite(wf);
-      nf |= elemNf;
-      uint16_t bits;
-      if (elemNf) {
-        bits = 0x7FC0u;  // canonical BF16 qNaN (overflow/NaN #8087250918)
-      } else {
-        const B16 wb = __float2bfloat16_rn(wf);
-        memcpy(&bits, &wb, 2);
-      }
-      dst2[w2Sw<C>(k, c)] = bits;
+      dst2[w2Sw<C>(k, c)] = w2Bits<false>(W2[(size_t)(j * NC + k) * C + c], nf);
     }
     if (nf && ovf) atomicExch(ovf, 1u);
   }
@@ -228,7 +235,7 @@ packHyb128K(const half* W1, const half* W2, uint8_t* img, uint32_t* sfW1, int I,
 
 template <bool W2_H16>
 __global__ void __launch_bounds__(256)
-packHyb256K(const half* W1, const half* W2, uint8_t* img, uint2* sfW1, int I, unsigned* ovf) {
+packHyb256K(const half* W1, const float* W2, uint8_t* img, uint2* sfW1, int I, unsigned* ovf) {
 #if MX8HYB12_DEV
   constexpr int C = 256, NC = 16, SLOT = 8192, W1_HALF = 4096;
   const int nch = I / NC;
@@ -260,7 +267,7 @@ packHyb256K(const half* W1, const half* W2, uint8_t* img, uint2* sfW1, int I, un
 #pragma unroll 1
       for (int k = kb * 32; k < kb * 32 + 32; ++k) {
         const float wv = __half2float(W1[(size_t)k * (2 * I) + col]);
-        // poison non-finite weight as E4M3 NaN (0x7Fu) + UE8M0 NaN (0xFFu) for cached reuse!
+        // KITE #8087250918: poison non-finite weight as E4M3 NaN (0x7Fu) + UE8M0 NaN (0xFFu) for cached reuse!
         S1[sw64W1<NC>(nl, k)] = !isfinite(wv)
             ? 0x7Fu
             : (uint8_t)__nv_cvt_float_to_fp8(wv * inv, __NV_SATFINITE, __NV_E4M3);
@@ -275,20 +282,7 @@ packHyb256K(const half* W1, const half* W2, uint8_t* img, uint2* sfW1, int I, un
     bool nf = false;
 #pragma unroll 1
     for (int c = 0; c < C; ++c) {
-      const half wh = W2[(size_t)(j * NC + k) * C + c];
-      const float wf = __half2float(wh);
-      const bool elemNf = !isfinite(wf);
-      nf |= elemNf;
-      uint16_t bits;
-      if (elemNf) {
-        bits = W2_H16 ? 0x7E00u : 0x7FC0u;  // canonical FP16 / BF16 qNaN (overflow/NaN #8087250918)
-      } else if constexpr (W2_H16) {
-        memcpy(&bits, &wh, 2);
-      } else {
-        const B16 wb = __float2bfloat16_rn(wf);
-        memcpy(&bits, &wb, 2);
-      }
-      dst2[w2Sw<C>(k, c)] = bits;
+      dst2[w2Sw<C>(k, c)] = w2Bits<W2_H16>(W2[(size_t)(j * NC + k) * C + c], nf);
     }
     if (nf && ovf) atomicExch(ovf, 1u);
   }
@@ -372,7 +366,7 @@ hybTrans128K(const P16* x, P16* dst,
           const float y1 = fmaf(d1 * rstd, sc[1], of[1]);
           const float y2 = fmaf(d2 * rstd, sc[2], of[2]);
           const float y3 = fmaf(d3 * rstd, sc[3], of[3]);
-          // overflow/NaN: elementwise !isfinite strictly BEFORE fmaxf reduction!
+          // KITE: elementwise !isfinite strictly BEFORE fmaxf reduction!
           bad |= !(isfinite(y0) && isfinite(y1) && isfinite(y2) && isfinite(y3));
           float m = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
           m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
@@ -511,7 +505,7 @@ hybTrans128K(const P16* x, P16* dst,
         const float o0 = f0.x + a4.x, o1 = f0.y + a4.y, o2 = f1.x + a4.z, o3 = f1.y + a4.w;
         bad |= !(isfinite(o0) && isfinite(o1) && isfinite(o2) && isfinite(o3));
         const uint32_t p0 = packP2(o0, o1), p1 = packP2(o2, o3);
-        // test post-cast 16-bit exponent bits (catches finite FP32 rounding to BF16/FP16 +-Inf!)
+        // KITE #8087201237: test post-cast 16-bit exponent bits (catches finite FP32 rounding to BF16/FP16 +-Inf!)
         bad |= p2Bad(p0) || p2Bad(p1);
         *dp = make_uint2(p0, p1);
       }
@@ -565,7 +559,7 @@ hybTrans256V2K(const P16* x, P16* dst,
     cpCommit();
   }
 
-  // ---- Prologue: Exact 2-Pass FP32 LN + pre-rsqrtf & pre-fmaxf !isfinite -> sX [4][64][64] ----
+  // ---- Prologue: Exact 2-Pass FP32 LN + KITE pre-rsqrtf & pre-fmaxf !isfinite -> sX [4][64][64] ----
   bool bad = false;
   {
     uint8_t* sX = sm + RING_BYTES;
@@ -629,7 +623,7 @@ hybTrans256V2K(const P16* x, P16* dst,
 #pragma unroll
         for (int i = 0; i < 8; ++i) y[i] = 0.f;
       }
-      // overflow/NaN: fmaxf strictly AFTER elementwise !isfinite above
+      // KITE: fmaxf strictly AFTER elementwise !isfinite above
       float m = 0.f;
       if (liveRow) {
 #pragma unroll
@@ -804,7 +798,7 @@ hybTrans256V2K(const P16* x, P16* dst,
           const float o2 = fmaf(h1.x, 8.f, f1.x), o3 = fmaf(h1.y, 8.f, f1.y);
           bad |= !(isfinite(o0) && isfinite(o1) && isfinite(o2) && isfinite(o3));
           const uint32_t p0 = packP2(o0, o1), p1 = packP2(o2, o3);
-          // test post-cast 16-bit exponent bits (catches finite FP32 rounding to BF16/FP16 +-Inf!)
+          // KITE #8087201237: test post-cast 16-bit exponent bits (catches finite FP32 rounding to BF16/FP16 +-Inf!)
           bad |= p2Bad(p0) || p2Bad(p1);
           *dp = make_uint2(p0, p1);
         }
@@ -835,7 +829,7 @@ hybTrans256V2K(const P16* x, P16* dst,
           const float o0 = f0.x + a4.x, o1 = f0.y + a4.y, o2 = f1.x + a4.z, o3 = f1.y + a4.w;
           bad |= !(isfinite(o0) && isfinite(o1) && isfinite(o2) && isfinite(o3));
           const uint32_t p0 = packP2(o0, o1), p1 = packP2(o2, o3);
-          // test post-cast 16-bit exponent bits (catches finite FP32 rounding to BF16/FP16 +-Inf!)
+          // KITE #8087201237: test post-cast 16-bit exponent bits (catches finite FP32 rounding to BF16/FP16 +-Inf!)
           bad |= p2Bad(p0) || p2Bad(p1);
           *dp = make_uint2(p0, p1);
         }
@@ -873,14 +867,14 @@ bool ready() {
   return true;
 }
 
-void packWeights128(const half* W1, const half* W2, uint8_t* img, uint32_t* sfW1,
+void packWeights128(const half* W1, const float* W2, uint8_t* img, uint32_t* sfW1,
                     int I, unsigned* ovf, cudaStream_t stream) {
   if (!W1 || !W2 || !img || !sfW1 || I <= 0 || (I % NC128) != 0) return;
   const int n = (I / NC128) * 96;
   packHyb128K<<<(unsigned)((n + 255) / 256), 256, 0, stream>>>(W1, W2, img, sfW1, I, ovf);
 }
 
-void packWeights256(bool w2H16, const half* W1, const half* W2, uint8_t* img, uint2* sfW1,
+void packWeights256(bool w2H16, const half* W1, const float* W2, uint8_t* img, uint2* sfW1,
                     int I, unsigned* ovf, cudaStream_t stream) {
   if (!W1 || !W2 || !img || !sfW1 || I <= 0 || (I % NC256) != 0) return;
   const int n = (I / NC256) * (3 * NC256);

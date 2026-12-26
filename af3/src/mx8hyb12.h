@@ -43,10 +43,10 @@ inline size_t sfBytes256(int I)  { return (size_t)(I / NC256) * 32u * sizeof(uin
 // and dynamic SMEM attributes were raised cleanly. Called once outside graph capture.
 bool ready();
 
-// One-time weight packers (pre-fmaxf !isfinite traps to *ovf).
-void packWeights128(const half* W1, const half* W2, uint8_t* img, uint32_t* sfW1,
+// One-time weight packers (W2 packed directly from FP32 -> BF16/FP16 to avoid double-rounding; KITE pre-fmaxf !isfinite traps to *ovf).
+void packWeights128(const half* W1, const float* W2, uint8_t* img, uint32_t* sfW1,
                     int I, unsigned* ovf, cudaStream_t stream);
-void packWeights256(bool w2H16, const half* W1, const half* W2, uint8_t* img, uint2* sfW1,
+void packWeights256(bool w2H16, const half* W1, const float* W2, uint8_t* img, uint2* sfW1,
                     int I, unsigned* ovf, cudaStream_t stream);
 
 // Single-pass zero-scratch pair transitions (PAIR16 storage: P16 = BF16 or FP16 via pair16.h).
