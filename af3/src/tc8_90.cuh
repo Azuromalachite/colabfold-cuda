@@ -732,7 +732,7 @@ inline bool contract400_1ctaLaunch(int np, int ldA, size_t csA, int ldC, size_t 
 
 // 385 to 400 tokens with the e4m3 product (WARP 629c2265): whether the one-block kernel above takes the plane, and the launch.
 #ifndef LF_TC8_400_P8
-#define LF_TC8_400_P8 1
+#define LF_TC8_400_P8 0      // (scored with its companion, FASTER.md: just past the accuracy limit)
 #endif
 inline bool takes400P8(int np, int L, int C) {
   static const bool hopper = hopperKernels();

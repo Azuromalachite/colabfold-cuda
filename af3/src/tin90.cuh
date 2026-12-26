@@ -1594,7 +1594,7 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
 // (t2 == nullptr skips the gating linear so tout90::runGated computes it; packedW: [640][C] if t2 else [512][C]; bias: Params' bias)
 // The e4m3 form of the folded weight, or null: set by the triangle that may use it (af3's 8-bit trunk under --approx), for one call.
 #ifndef LF_TIN90_E8
-#define LF_TIN90_E8 1
+#define LF_TIN90_E8 0      // (scored with its companion, FASTER.md: just past the accuracy limit)
 #endif
 inline LF_TLS const uint8_t* (*E8_WEIGHT)(const half*) = nullptr;
 inline bool run(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
