@@ -64,7 +64,10 @@ inline bool pairStays16(int n, int C, bool fast, bool keep16) {
   return fast && DIFF_HALF && CONF_HALF && pair16Eligible(probe) && !M.flag("trunk.dialect.structuralTokens") &&
          !M.flag("confidence.hf3") &&     // (helixfold3's confidence encoder reads the raw trunk pair, in f32)
          hasW("diffusion.encoder.embedTrunkPairCond") && (int)M.meta("confidence.pairChannels") == C &&
-         (keep16 || (shortPair(pairs, C) &&
+         // (Ampere and Ada ask the room first, though keep16 answers: a fold's room is measured at its first ask, and asked
+         // after the inputs are up, Mol-1 at 1,000 tokens on 40 GB read 29.8 GB for 36.8 and took the short-of-room paths)
+         ((ccMajor() == 8 && shortPair(pairs, C) && shortPair(pairs, (int)M.meta("diffusion.conditioning.pairChannels"))) ||
+          keep16 || (shortPair(pairs, C) &&
                      shortPair(pairs, (int)M.meta("diffusion.conditioning.pairChannels"))));
 }
 
