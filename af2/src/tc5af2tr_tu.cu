@@ -463,6 +463,7 @@ af2MsaUp256Tc2K(const __grid_constant__ Af2MsaUpParams p) {
               else arriveEvenRelaxed(dFree + db);
             }
           }
+          if (row0 >= p.rows) continue;      // a padding tile stores nothing: its buffer may still be on its way out
           const int col0 = 256 * g + 32 * c8;
           uint32_t o[16];
 #pragma unroll
