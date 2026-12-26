@@ -1,7 +1,7 @@
 // tc5af2grid.h - Standalone B200 (sm_100a) cta_group::2 C=128 AlphaFold 2 grid-attention input kernels.
 //   - af2GridInTc2Vt8K: BF16 pair -> FP16 Q/Gate + E4M3 K + 4-group zero-stall TMA SW64 transposed/permuted Vt8
-//                       (eliminates software-emulated f8k::gridIn8K + separate fp8VtK pass on default L >= 256).
-//   - af2GridInTc2F16K: BF16 pair -> exact FP16 Q/K/V/Gate + bias (default 128 <= L < 256 and --no-fp8 L >= 128).
+//                       (eliminates software-emulated f8k::gridIn8K + separate fp8VtK pass in default runs).
+//   - af2GridInTc2F16K: BF16 pair -> exact FP16 Q/K/V/Gate + bias (--no-fp8). The host side runs both from 384 residues.
 // Compiled as a dedicated TU (af2/src/tc5af2grid_tu.cu); pure-SASS bit-exact opt-out via -DLF_TC5_AF2_GRID=0.
 #pragma once
 #include <cstddef>
