@@ -2685,7 +2685,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
 #ifndef LF_GOUT3_RELU_E8
 #define LF_GOUT3_RELU_E8 0
 #endif
-#if LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU) && !defined(LF_GOUT90_TU)
+#if LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU)
 // ---- goutTrans3ReluE8K: 3-consumer-WG Hopper FP8 e4m3 ReLU+bias pair transition for cf-af2 (128->512->128)
 // Keeps Wout and Wg in exact FP16 (preserving p.qb / p.ob support); streams W1 [512][128] & W2 [128][512] in e4m3
 // (PER = 2, 4 steps x 128 hidden in 64-col halves, XN_SCALE = 16, MID_SCALE = 8 matching af2/src/fp8pair.cuh).
@@ -2814,7 +2814,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluE8K(const __grid
     const bool valid = tIdx < p.tiles;
     int wiw = warp & 3, ln = lane;
     asm volatile("" : "+r"(wiw), "+r"(ln));
-    const int q = ln & 3;
+    const int q = lane & 3;
     const uint32_t rl = 16 * wiw + (ln >> 2);
     uint8_t* sPw = smem + L::P_O + cw * L::HTILE;
     uint8_t* sXw = smem + L::XY_O + cw * L::HTILE;
@@ -2957,7 +2957,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluE8K(const __grid
       const float inv1 = p.inv1;
       constexpr float MID_SC = 8.f;
       uint32_t hf8[2][4] = {};
-#pragma unroll 1
+      // Use the original lane for q and unroll the four steps to avoid spilling across the loop.
+#pragma unroll
       for (int j = 0; j < NHW; ++j, w += PER) {
         const int s1 = w % L::NSLOT, s2 = (w + 1) % L::NSLOT;
         barWait(wFull + s1, (w / L::NSLOT) & 1u);
@@ -3826,10 +3827,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
 #if LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU)
     } else if (e8Relu) {
       if (go.gatherE8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3K\n"); lfExit(1); }
-      static LF_TLS bool attr3RE = false;
-      if (!attr3RE) { smemAttrNamed(goutTrans3ReluE8K<ParamsTE>, (size_t)LayT3::SMEM, "gout90::goutTrans3ReluE8K<edge>"); attr3RE = true; }
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
-      trunkPdlLaunch<5>(goutTrans3ReluE8K<ParamsTE>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+      tu_launchGoutTrans(true, true, false, false, false, 2, nullptr, &p, sms, STREAM, usePdl, false);
 #endif
     } else {
       if (go.gatherE8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3K\n"); lfExit(1); }
@@ -3912,10 +3911,8 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
 #if LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU)
     } else if (e8Relu) {
       if (go.gatherE8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3K\n"); lfExit(1); }
-      static LF_TLS bool attr3R = false;
-      if (!attr3R) { smemAttrNamed(goutTrans3ReluE8K<ParamsT>, (size_t)LayT3::SMEM, "gout90::goutTrans3ReluE8K"); attr3R = true; }
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
-      trunkPdlLaunch<5>(goutTrans3ReluE8K<ParamsT>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+      tu_launchGoutTrans(false, true, false, false, false, 2, &p, nullptr, sms, STREAM, usePdl, false);
 #endif
     } else {
       if (go.gatherE8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3K\n"); lfExit(1); }

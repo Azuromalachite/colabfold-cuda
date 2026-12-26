@@ -51,6 +51,17 @@ void tu_launchGoutGate(const ParamsG& p, int sms, cudaStream_t stream) {
 template <class PT>
 static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int kind, const PT& p, int sms, cudaStream_t stream, bool usePdl, bool gatherE8) {
   if (use3) {
+#if LF_GOUT3_RELU_E8
+    // ReLU (kind 2) reads qb and ob directly from ParamsT, also on the edge.
+    if constexpr (!gridbias90::biased<PT>) {
+      if (kind == 2) {
+        static LF_TLS bool attr = false;
+        lf_tu::setSmemOnce(goutTrans3ReluE8K<PT>, attr, (size_t)LayT3::SMEM, "gout90::goutTrans3ReluE8K");
+        lf_tu::launchPdl(goutTrans3ReluE8K<PT>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p);
+        return;
+      }
+    }
+#endif
     if (ab3) {
       if (goE8) {
         static const int w2ResEnv = 1;
