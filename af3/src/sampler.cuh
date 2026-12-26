@@ -1,6 +1,7 @@
 // AF3's EDM sampler around the denoiser, and the PDB the fold writes.
 // Transcribed from cpu/af3/diffusion/diffusion-sampler.js.
 #pragma once
+#include "confidence_output.cuh"
 #ifndef LF_SAMPLER_OPTIONS_ONLY
 #include <charconv>
 #include "matrixjson.cuh"
@@ -1419,7 +1420,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
                              double ptm, double iptm, double ranking, double meanPlddt,
                              bool hasClash, double fractionDisordered,
                              const std::vector<std::string>* contactText = nullptr, std::vector<std::string> paeText = {},
-                             double ptmRna = NAN) {
+                             double ptmRna = NAN, bool detail = true) {
   std::string stem = pdbPath.size() > 4 && (pdbPath.substr(pdbPath.size() - 4) == ".pdb" ||
                                             pdbPath.substr(pdbPath.size() - 4) == ".cif")
     ? pdbPath.substr(0, pdbPath.size() - 4) : pdbPath;
@@ -1432,13 +1433,15 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   // (a matrix's rows formatted in ordered ranges on threads of their own, each range its own buffer, and the buffers
   // written in order - the bytes one thread wrote: one thread was 10.5 s for two 8,000 x 8,000 matrices)
   std::vector<std::string> parts;      // (what is written before j, in order)
+  std::vector<const std::string*> shared;
+  std::future<void> writing;
+  if (detail) {
   std::string j;
   j.reserve(order.size() * 16 + 4096);
   auto fixed2to = [](std::string& s, float v) {
     char b[64]; auto r = std::to_chars(b, b + sizeof b, v, std::chars_format::fixed, 2); s.append(b, r.ptr);
   };
   auto fixed2 = [&](float v) { fixed2to(j, v); };
-  std::vector<const std::string*> shared;       // (parts' twin: a piece the caller holds, or null)
   auto cut = [&] { parts.push_back(std::move(j)); shared.push_back(nullptr); j = std::string(); };
   auto matrix = [&](std::vector<std::string> text) { cut(); for (auto& p : text) { parts.push_back(std::move(p)); shared.push_back(nullptr); } };
   j += "{\"atom_chain_ids\": [";
@@ -1459,11 +1462,13 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   for (int i = 0; i < n; ++i) { if (i) j += ", "; j += std::to_string(res[i]); }
   j += "]}\n";
   cut();
-  std::future<void> writing = std::async(std::launch::async, [&] {      // (beside the summary: 13 MB at 1,000 tokens)
+  writing = std::async(std::launch::async, [&, failThrows = lfdone::failThrows] {
+    lfdone::failThrows = failThrows;
     FILE* f = openOut(stem + "_confidences.json", "w");
     for (size_t k = 0; k < parts.size(); ++k) { const std::string& p = shared[k] ? *shared[k] : parts[k]; fwrite(p.data(), 1, p.size(), f); }
     closeOut(f, stem + "_confidences.json");
   });
+  }
 
   // the chains, by asym id; chain_pair_iptm, chain_ptm and chain_iptm as AlphaFold 3 defines them (cpp/featurise/ptm.h,
   // every port's): tmTerm the INTERFACE term (confidence.cuh's tmChainK), anchored on the tokens with frames
@@ -1552,6 +1557,6 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
             fractionDisordered, hasClash ? 1.0 : 0.0, meanPlddt);
   }
   closeOut(f, stem + "_summary_confidences.json");
-  writing.get();
+  if (writing.valid()) writing.get();
 }
 #endif

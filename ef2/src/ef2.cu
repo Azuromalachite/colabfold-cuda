@@ -168,6 +168,30 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   // --samples=N: N diffusion samples from the one trunk. Sample k is the sampler from seed + (k << 32), so sample 0 is
   // the one-sample fold (to rounding: the samples are one batch, sampleBatch); each is scored by the whole confidence head (below), the best written as --out
   const int NSAMP = warm ? 1 : o.samples;
+  auto sampleOut = [&](int k) {
+    const auto stem = confidenceStem(out);
+    return stem + "_sample" + std::to_string(k) + out.substr(stem.size());
+  };
+  bool writeFailed = false;
+  const bool noConfidence = lf::unscored(opts.confidenceMode);
+  auto native = [&](const std::string& path) { return nativePath(opts.confidenceMode, o.dir, path); };
+  if (opts.confidenceMode != lf::ConfidenceMode::Full && !warm) {
+    if (o.embeddingsOnly || !oracle.empty() || (noConfidence && (opts.scores || mg::WORLD > 1))) {
+      fprintf(stderr, "--confidence excludes --embeddings-only and --oracle. --confidence=none requires one GPU and excludes --confidence-arrays\n");
+      return 1;
+    }
+    auto fresh = [&](const std::string& stem) {
+      if (!freshConfidence(stem, !noConfidence, false)) return false;
+      if (opts.scores) return true;
+      for (auto suffix : {"_ptm.npy", "_iptm.npy", "_plddt.npy", "_pae.npy", "_pair_chains_iptm.npy"})
+        if (!scoreFileAbsent(stem + suffix)) return false;
+      return true;
+    };
+    if (out != "/dev/null") {
+      if (!fresh(confidenceStem(out))) return 1;
+      if (NSAMP > 1) for (int k = 0; k < NSAMP; ++k) if (!fresh(confidenceStem(sampleOut(k)))) return 1;
+    }
+  }
   if (NSAMP > 1 && (!oracle.empty() || !FRAMES_DIR.empty() || o.embeddingsOnly)) {
     fprintf(stderr, "--samples=N: one sample with %s\n", !oracle.empty() ? "--oracle" : !FRAMES_DIR.empty() ? "--frames" : "--embeddings-only");
     return 1;
@@ -559,7 +583,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   // under each pair's threshold, the bins the exporter counted) - for the confidences file, and with
   // --frames tapped to the page before the sampler runs, as the page shows its own
   std::vector<float> contacts;
-  const bool haveBins = M.has("contact_bins");
+  const bool haveBins = M.has("contact_bins") && (!noConfidence || !FRAMES_DIR.empty());
   if (!warm && (haveBins || opts.distogram || opts.distogramProbs)) {
     const int bins = (int)dimOf("f/distogram/weights", 1);
     if (haveBins && (int)M.meta("meta/contactBinsFor") != bins) {
@@ -708,8 +732,18 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
           const double* p = &pts[q * 3];
           for (int k = 0; k < 3; ++k) moved[live[q] * 3 + k] = (float)(R[k * 3] * p[0] + R[k * 3 + 1] * p[1] + R[k * 3 + 2] * p[2] + frameCentre[k]);
         }
-        writePdb(o.dir + "/pdb.template", path + ".tmp", moved);
-        rename((path + ".tmp").c_str(), path.c_str());
+        // The tap has one writer. The fold reads its status after drain().
+        const auto tmp = path + ".tmp";
+        const bool prev = lfdone::failThrows;
+        lfdone::failThrows = true;
+        try {
+          writePdb(o.dir + "/pdb.template", tmp, moved);
+          if (rename(tmp.c_str(), path.c_str())) throw std::runtime_error("cannot publish " + path);
+        } catch (const std::exception& e) {
+          fprintf(stderr, "Error: %s\n", e.what());
+          writeFailed = true;
+        }
+        lfdone::failThrows = prev;
       });
     };
   }
@@ -731,6 +765,24 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   say("sampler %.1f ms (%d steps", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), stepsRun);
   if (NSAMP > 1) say(" x %d samples", NSAMP);
   say(")\n");
+  auto finishSplit = [&]() {
+    mg::release({ "" }, mg::FINAL);
+    if (mg::RANK != 0) mg::leave();
+    mg::finish();
+    mg::WORLD = 1; SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr; EF2_SPLIT = false;
+  };
+  const OutputFeatures outFt(T, A);
+  if (noConfidence || writeFailed) {
+    if (split) finishSplit();
+    if (!warm && !writeFailed && out != "/dev/null") {
+      const std::vector<float> zero(A, 0.f);
+      try {
+        if (NSAMP > 1) for (int k = 0; k < NSAMP; ++k)
+          writeStructure(o.dir, native(sampleOut(k)), k ? moreCoords[k - 1] : coords, zero, outFt);
+        writeStructure(o.dir, native(out), coords, zero, outFt);
+      } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); writeFailed = true; }
+    }
+  } else {
   if (!M.has("f/confidence/pae")) {
     fprintf(stderr, "the weights carry no confidence head: export them from model-esmfold2-conf-f32 (see dev/ef2.md)\n");
     cleanupSplit();
@@ -779,10 +831,9 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     CK(cudaMemcpy(xd, moreCoords[k - 1].data(), (size_t)A * 12, cudaMemcpyHostToDevice));
   };
   std::vector<std::string> contactText;
-  if (!warm && !contacts.empty() && mg::RANK == 0) contactText = matrixText2(contacts.data(), T);
+  const bool detail = opts.confidenceMode != lf::ConfidenceMode::Summary;
+  if (detail && !warm && !contacts.empty() && mg::RANK == 0) contactText = matrixText2(contacts.data(), T);
   int best = 0;
-  const OutputFeatures outFt(T, A);
-  auto sampleOut = [&](int k) { return confidenceStem(out) + "_sample" + std::to_string(k) + out.substr(confidenceStem(out).size()); };
   // (a sample's files are formatted and written on a thread while the next one is scored: 42 ms each at 1,000 tokens)
   std::shared_ptr<Confidence> bestConf; std::future<void> writing;
   auto written = [&] {
@@ -797,15 +848,15 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     say("  sample %d: mean pLDDT %.2f  pTM %.4f", k, 100 * c.meanPlddt, c.ptm);
     if (chains) say("  ipTM %.4f", c.iptm);
     say("  ranking %.4f\n", rankScore(c));
-    if (mg::RANK == 0) {
+    if (mg::RANK == 0 && out != "/dev/null") {
       written();
       const bool failThrows = lfdone::failThrows || !lfdone::path.empty();
       writing = std::async(std::launch::async, [&, k, held, failThrows, names = chainNames()] {
         struct FailMode { bool prev; FailMode(bool v) : prev(lfdone::failThrows) { lfdone::failThrows = v; } ~FailMode() { lfdone::failThrows = prev; } } fm(failThrows);
         chainNames() = names;                  // (a thread's own)
         std::vector<float> bk(A); for (int a = 0; a < A; ++a) bk[a] = 100.f * held->plddtAtom[a];
-        writeStructure(o.dir, sampleOut(k), k ? moreCoords[k - 1] : coords, bk, outFt);
-        writeConfidences(sampleOut(k), T, *held, contactText, outFt);
+        writeStructure(o.dir, native(sampleOut(k)), k ? moreCoords[k - 1] : coords, bk, outFt);
+        writeConfidences(native(sampleOut(k)), T, *held, contactText, outFt, "", detail);
       });
     }
     if (k == 0 || rankScore(c) > rankScore(*bestConf)) { bestConf = held; best = k; }
@@ -816,10 +867,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       if (k) restore(k);
       scored(k, confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept, opts.scores, keepPair));
     }
-    mg::release({ "" }, mg::FINAL);
-    if (mg::RANK != 0) mg::leave();
-    mg::finish();
-    mg::WORLD = 1; SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr; EF2_SPLIT = false;
+    finishSplit();
   } else {
     SharedConfPair shared;
     if (!EF2_Z16) shared.prepare(T, C, NSAMP);
@@ -845,15 +893,20 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   say("mean pLDDT %.2f  pTM %.4f", 100 * conf.meanPlddt, conf.ptm);
   if (chains) say("  ipTM %.4f", conf.iptm);
   say("\n");
-  try { if (!warm) { writeStructure(o.dir, out, coords, bf, outFt); writeConfidences(out, T, conf, contactText, outFt, NSAMP > 1 ? sampleOut(best) : ""); } }   // (a structure it cannot write: named, and the job ends - #6)
-  catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
-  say("-> %s\n", out.c_str());
+  try {
+    if (!warm && out != "/dev/null") {
+      writeStructure(o.dir, native(out), coords, bf, outFt);
+      writeConfidences(native(out), T, conf, contactText, outFt, NSAMP > 1 ? native(sampleOut(best)) : "", detail);
+    }
+  } catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
+  }
+  if (!writeFailed && !stagedOutput(opts.confidenceMode)) say("-> %s\n", out.c_str());
   // everything given back, so a warm-up leaves the real fold the card it had
   CK(cudaStreamSynchronize(STREAM));
   if (zOwned && z) { CK(cudaFree(z)); z = nullptr; zOwned = false; }
   for (float** p : {&sInputs, &xd, &hidden}) if (*p) { CK(cudaFree(*p)); *p = nullptr; }
   if (tight) releaseScratch();
-  return 0;
+  return writeFailed ? 1 : 0;
 }
 
 // --detach-output: on success the last line is "ef2: done" and stdout closes, so a caller reading it to
@@ -1085,6 +1138,7 @@ static int foldMain(int argc, char** argv) {
     // Measure before any job can park the tower. Temporary savings must not
     // move the following fold across the shortPair precision threshold.
     const size_t residentRoom = shortPairRoomHere();
+    o.options.confidenceSeen = false;  // Each request can override the server default once.
     const int window0 = INPUTS_HALF_WINDOW; const std::string draw0 = EF2_MSA_DRAW;
     serveJobs(serveDir, "ef2", [&](const std::string& input, const std::vector<std::string>& flags) {
       Opts j = o; j.dir = input; j.out = "fold.pdb"; FRAMES_DIR.clear(); INPUTS_HALF_WINDOW = window0; EF2_MSA_DRAW = draw0;
@@ -1154,6 +1208,8 @@ static int foldMain(int argc, char** argv) {
   M.load(argv[1]); loadChainNames(argv[1]);   // (the job's chain ids, which the output files name chains by: structure.h)
   if (!oracle.empty()) M.load(oracle);
   printf("loaded in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count());
+  // Let the standalone frontend clean up its staging directory on a failed write.
+  if (stagedOutput(o.options.confidenceMode)) lfdone::failThrows = true;
   int rc = foldInput(o, false);
   if (DETACH && rc == 0) { printf("ef2: done\n"); fflush(stdout); fflush(stderr); fclose(stdout); }
   return rc;
@@ -1174,6 +1230,7 @@ int main(int argc, char** argv) {
     mg::launch(world);
   }
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) {
+    lf::standalone::CONFIDENCE_OUTPUT = true;
     int rc = lf::standalone::main("ef2", argc, argv, foldMain);
     for (int i = 1; i < argc; ++i)
       if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { inferenceHelp(); break; }

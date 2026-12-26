@@ -182,6 +182,8 @@ static int foldMain(int argc, char** argv) {
   // --af3-defaults: AlphaFold 3's own run_alphafold.py settings - 10 recycles (11 trunk passes) and
   // 5 diffusion samples - where the command does not set them; the plain defaults are the page's
   bool embeddingsOnly = false, pairFp32 = false;
+  bool confidenceSeen = false;
+  lf::ConfidenceMode confidenceMode = lf::ConfidenceMode::Full;
   bool af3Defaults = false, modelDefaults = false, nativeSampler = false, saveEmbeddings = false, saveDistogram = false;
   std::string loadPairPath, loadSinglePath;
   uint64_t seed = 42; std::string out = "fold.pdb", bundleDir, family, framesDir, esmBundle;
@@ -219,6 +221,9 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--sigma-max=", 12)) SAMPLER_SIGMA_MAX = atof(argv[i] + 12);   // where diffusion starts
     else if (!strncmp(argv[i], "--frames=", 9)) framesDir = argv[i] + 9;   // each step's prediction, streamed (FrameStreamer)
     else if (!strcmp(argv[i], "--pair-precision=fp32")) pairFp32 = true;
+    else if (!strncmp(argv[i], "--confidence=", 13)) {
+      if (!lf::parseFoldConfidence(argv[i] + 13, confidenceMode, confidenceSeen)) return 1;
+    }
     else if (!strcmp(argv[i], "--embeddings-only")) embeddingsOnly = saveEmbeddings = true;
     else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
     else if (!strncmp(argv[i], "--load-pair-embedding=", 22)) loadPairPath = argv[i] + 22;
@@ -239,6 +244,10 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--affinity=", 11)) affinityChain = argv[i] + 11;
     else if (!strcmp(argv[i], "--detach-output")) {}                              // (read below)
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }     // (as af2 and ef2 refuse one)
+  }
+  if ((confidenceMode != lf::ConfidenceMode::Full && embeddingsOnly) ||
+      (lf::unscored(confidenceMode) && mg::WORLD > 1)) {
+    fprintf(stderr, "--confidence requires diffusion sampling and --confidence=none requires one GPU\n"); return 1;
   }
   if (pairFp32 && !embeddingsOnly) {
     fprintf(stderr, "--pair-precision=fp32 requires --embeddings-only\n"); return 1;
@@ -268,7 +277,8 @@ static int foldMain(int argc, char** argv) {
     // Boltz-2's affinity: genuine Boltz-2 runs a second inference over its first prediction's best structure, cropped
     // around the ligand (cpp/featurise/boltz_affinity.h) - featurised again from the flags the input's featurisation
     // recorded beside it (affinity.args)
-    const char* why = family != "boltz2" ? "only boltz2 predicts affinity"
+    const char* why = lf::unscored(confidenceMode) ? "requires confidence ranking"
+                    : family != "boltz2" ? "only boltz2 predicts affinity"
                     : !serveDir.empty() ? "a job's flag, not the server's: give it to each job (cf-af3 --server=<dir> --affinity=<chain>)"
                     : embeddingsOnly ? "it folds" : mg::WORLD > 1 ? "on one GPU" : nullptr;
     if (why) { fprintf(stderr, "--affinity: %s\n", why); return 1; }
@@ -462,6 +472,29 @@ static int foldMain(int argc, char** argv) {
   }
   if (uint64_t dup = 0; findDuplicateSeed(seedList, dup)) {
     fprintf(stderr, "modelSeeds requires distinct values (duplicate seed %llu)\n", (unsigned long long)dup); return 1;
+  }
+  const bool noConfidence = lf::unscored(confidenceMode);
+  const bool staged = stagedOutput(confidenceMode);
+  std::string ext = cifPath(out) ? ".cif" : ".pdb";     // --out=*.cif: mmCIF, as AlphaFold 3 writes
+  std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ext ? out.substr(0, out.size() - 4) : out;
+  bool many = seedList.size() > 1 || samples > 1;
+  auto sampleStem = [&](uint64_t sd, int sk) {
+    std::string tag = (seedList.size() > 1 ? "_seed" + std::to_string(sd) : std::string()) + "_sample" + std::to_string(sk);
+    return stem + tag;
+  };
+  const bool detail = confidenceMode != lf::ConfidenceMode::Summary;
+  auto native = [&](const std::string& path) { return nativePath(confidenceMode, inputs[which], path); };
+  if (confidenceMode != lf::ConfidenceMode::Full && seedList.empty()) {
+    fprintf(stderr, "--confidence requires at least one seed\n"); return 1;
+  }
+  if (confidenceMode != lf::ConfidenceMode::Full && out != "/dev/null") {
+    auto fresh = [&](const std::string& name, bool primary) {
+      return freshConfidence(name, !noConfidence, primary && many && !noConfidence) &&
+             ((primary && !affinityChain.empty()) || scoreFileAbsent(name + "_affinity.json"));
+    };
+    if (!fresh(stem, true)) return 1;
+    if (many) for (auto sd : seedList) for (int sk = 0; sk < samples; ++sk)
+      if (!fresh(sampleStem(sd, sk), false)) return 1;
   }
   if (embeddingsOnly && seedList.size() != 1) {
     fprintf(stderr, "--embeddings-only requires exactly one seed (no confidence ranking)\n"); return 1;
@@ -985,7 +1018,7 @@ static int foldMain(int argc, char** argv) {
     // the distogram's contact probabilities, for the confidences file (off the residue batch)
     // (a sharded pair: after the diffusion, once rank 0 holds the whole pair)
     // (out == "/dev/null": no confidences file is written unless many samples write their own)
-    const bool needContact = !embeddingsOnly && out != "/dev/null";
+    const bool needContact = !embeddingsOnly && !noConfidence && out != "/dev/null";
     static LF_TLS ContactAsyncBuf contactAsyncBuf;
     static LF_TLS bool contactAsyncHooked = false;
     if (!contactAsyncHooked) {
@@ -1009,11 +1042,11 @@ static int foldMain(int argc, char** argv) {
       if (!M.flag("trunk.dialect.structuralTokens") && contactProbabilitiesAsync(t, contactAsyncBuf, cPairs)) {
         cudaEvent_t ev = contactAsyncBuf.ev;
         const float* pin = contactAsyncBuf.pin;
-        contactFuture = std::async(std::launch::async, [ev, pin, cPairs, n = t.n]() -> ContactReady {
+        contactFuture = std::async(std::launch::async, [ev, pin, cPairs, detail, n = t.n]() -> ContactReady {
           CK(cudaEventSynchronize(ev));
           ContactReady cr;
           cr.contact.assign(pin, pin + cPairs);
-          if (!cr.contact.empty()) cr.text = matrixText2(cr.contact.data(), n);
+          if (detail && !cr.contact.empty()) cr.text = matrixText2(cr.contact.data(), n);
           return cr;
         });
       } else {
@@ -1033,7 +1066,7 @@ static int foldMain(int argc, char** argv) {
           contactText = cp.get_future().share();
         }
       }
-      if (!contact.empty() && !contactText.valid())
+      if (detail && !contact.empty() && !contactText.valid())
         contactText = std::async(std::launch::async, [&contact, n = t.n] { return matrixText2(contact.data(), n); }).share();
     };
     if (!contactFuture.valid()) renderContacts();
@@ -1042,7 +1075,7 @@ static int foldMain(int argc, char** argv) {
     // the distogram head's probabilities (tokens x tokens x bins) - as .npy files beside the structure
     std::vector<std::string> pending;      // (a later seed's go to <name>.part, and replace the files only if it ranks best)
     auto npyPath = [&](const std::string& name) { if (gi == 0) return name; pending.push_back(name); return name + ".part"; };
-    if ((saveEmbeddings || saveDistogram) && out != "/dev/null") {
+    if ((!noConfidence || !gi) && (saveEmbeddings || saveDistogram) && out != "/dev/null") {
       std::string base = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || out.substr(out.size() - 4) == ".cif")
         ? out.substr(0, out.size() - 4) : out;
       size_t n = t.n;
@@ -1165,15 +1198,13 @@ static int foldMain(int argc, char** argv) {
     releaseConcatCopies(); memReport("diffusion prepared");
     // (the input's atoms and chains, which the scores and the files read: template.pdb parsed while the GPU samples)
     std::future<void> atomsRead;
-    if (!structural) atomsRead = std::async(std::launch::async, [ids = chainNames()] { chainNames() = ids; foldAtoms(); });
+    if (!structural && !noConfidence) atomsRead = std::async(std::launch::async, [ids = chainNames()] { chainNames() = ids; foldAtoms(); });
     // --samples=N: N diffusion samples off one trunk (AF3 runs five) for every seed, each through the
     // confidence head and ranked by AF3's ranking score (src/scores.cuh). A seed's samples run as one
     // batch through the denoiser, sample k of seed s seeded sampleSeed(s, k); the best of them all is
     // written to --out, every one to <out>_sample<k>.pdb (<out>_seed<s>_sample<k>.pdb with several
     // seeds), and the scores to <out>_ranking_scores.csv.
-    std::string ext = cifPath(out) ? ".cif" : ".pdb";     // --out=*.cif: mmCIF, as AlphaFold 3 writes
-    std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ext ? out.substr(0, out.size() - 4) : out;
-    bool many = seedList.size() > 1 || samples > 1;
+
     // every (seed, sample) through the denoiser together, up to ten a batch: a batch's GEMMs cost far
     // less than its rows (five samples' diffusion is 1.6x one's at 68 tokens) - and all of them in one batch where the
     // card has room for their rows (~4.7 KB an atom slot a run, measured; 8 asked): OpenDDE's own 5 seeds x 5 samples
@@ -1412,6 +1443,41 @@ static int foldMain(int argc, char** argv) {
     std::vector<int> pbIdx(M.i("batch.tokenAtomsToPseudoBeta.indices"), M.i("batch.tokenAtomsToPseudoBeta.indices") + nD);
     std::vector<float> pbMask(M.f("batch.tokenAtomsToPseudoBeta.mask"), M.f("batch.tokenAtomsToPseudoBeta.mask") + nD);
     if (structural) swapBatch();     // back to the residues, for the confidence's layout and the structure
+    auto residueAtoms = [&](std::vector<float>& xk) {
+      const int* gather = M.i("structural.residueAtomGather");
+      std::vector<float> xr((size_t)t.n * dense * 3, 0.f);
+      for (size_t a = 0; a < (size_t)t.n * dense; ++a) {
+        if (gather[a] < 0) continue;
+        for (int d = 0; d < 3; ++d) xr[a * 3 + d] = xk[(size_t)gather[a] * 3 + d];
+      }
+      xk = std::move(xr);
+    };
+    auto retryGroup = [&]() {
+      if (!fl90::pvOverflowed()) return false;
+      if (pvRedo) { fprintf(stderr, "attention accumulators overflowed in a group's second run\n"); lfExit(1); }
+      fprintf(stderr, "warning: seed %llu: the attention's half-precision accumulators overflowed; running this seed%s again with "
+              "f32 accumulators\n", (unsigned long long)seedGroups[gi][0], seedGroups[gi].size() > 1 ? "'s group" : "");
+      fl90::PV_HACC_OFF = true; ++pvRedone; pvOverflow = true;
+      return true;
+    };
+    if (noConfidence) {
+      if (retryGroup()) break;
+      // Without a ranking the first requested sample owns --out and the trunk exports.
+      if (c0 + cn < runs.size() && !t.pair && !structural)
+        unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));
+      if (out == "/dev/null") continue;
+      std::vector<float> zero(structural ? (size_t)t.n * dense : mask.size(), 0.f);
+      for (size_t k = 0; k < cn; ++k) {
+        std::vector<float> xyz(xs.begin() + k * atoms3, xs.begin() + (k + 1) * atoms3);
+        if (structural) residueAtoms(xyz);
+        auto run = runs[c0 + k];
+        try {
+          if (many) writeStructure(native(sampleStem(run.first, run.second) + ext), xyz, zero.data());
+          if (!gi && !c0 && !k) writeStructure(native(out), xyz, zero.data());
+        } catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
+      }
+      continue;
+    }
     // each sample's host work - its clash and disorder scores and, with several samples, its files - runs on a
     // thread beside the next sample's confidence head, joined at the batch's end (before the next batch's
     // swapBatch can change what the model's batch entries mean): 5 x ~23 ms of a 5-sample fold
@@ -1492,13 +1558,7 @@ static int foldMain(int argc, char** argv) {
         // opendde_confidence does: on a 60-residue chain pLDDT 88.2 against native's 75.8-78.0, and a confidence that
         // barely moved between samples (9yw4: pTM 0.65 for samples at TM 0.47 and 0.86, native 0.65-0.82), so the
         // ranking picked by the disorder term alone. The sample's atoms first, onto the residues' dense slots
-        const int* gather = M.i("structural.residueAtomGather");
-        std::vector<float> xr((size_t)t.n * dense * 3, 0.f);
-        for (size_t a = 0; a < (size_t)t.n * dense; ++a) {
-          if (gather[a] < 0) continue;
-          for (int d = 0; d < 3; ++d) xr[a * 3 + d] = xk[(size_t)gather[a] * 3 + d];
-        }
-        xk = std::move(xr);
+        residueAtoms(xk);
         const int* rpb = M.i("batch.tokenAtomsToPseudoBeta.indices"); const float* rpm = M.f("batch.tokenAtomsToPseudoBeta.mask");
         std::vector<float> rbeta((size_t)t.n * 3, 0.f);
         for (int r = 0; r < t.n; ++r) if (rpm[r]) for (int d = 0; d < 3; ++d) rbeta[r * 3 + d] = xk[(size_t)rpb[r] * 3 + d];
@@ -1581,14 +1641,11 @@ static int foldMain(int argc, char** argv) {
       else confMs += ms(s1, clock());
       auto d = std::make_unique<SampleDone>();
       d->ck = std::move(ck); d->xk = std::move(xk); d->sd = sd; d->sk = sk; d->k = k;
-      if (many) {
-        std::string tag = (seedList.size() > 1 ? "_seed" + std::to_string(sd) : std::string()) + "_sample" + std::to_string(sk);
-        d->path = out == "/dev/null" ? out : stem + tag + ext;
-      }
+      if (many) d->path = out == "/dev/null" ? out : native(sampleStem(sd, sk) + ext);
       SampleDone* dp = d.get(); done.push_back(std::move(d));
       auto kOrder = k == 0 ? std::move(orderOut) : nullptr;
       const bool failThrows = lfdone::failThrows || !lfdone::path.empty();
-      hostWork.push_back(std::async(std::launch::async, [dp, slot, many, n = t.n, dense, &contact, contactText, &inputAtoms, cn,
+      hostWork.push_back(std::async(std::launch::async, [dp, slot, many, detail, n = t.n, dense, &contact, contactText, &inputAtoms, cn,
                                                          kOrder = std::move(kOrder), atomOrder, failThrows,
                                                          scores = structural ? std::future<StructureScores>() : std::move(scoring[k]),
                                                          ids = chainNames()]() mutable {
@@ -1601,7 +1658,7 @@ static int foldMain(int argc, char** argv) {
           if (slot) {
             confidenceFinishPlddt(*slot, dp->ck);
             if (many) {
-              if (dp->path != "/dev/null")
+              if (detail && dp->path != "/dev/null")
                 paeText = std::async(std::launch::async, [slot, n] { return matrixText2(confidencePae(*slot), n); });
               structure = std::async(std::launch::async, [dp, &ids, failThrows, myOrder = std::move(kOrder)]() mutable {
                 FailMode sfm(failThrows);
@@ -1613,7 +1670,7 @@ static int foldMain(int argc, char** argv) {
               });
             }
             confidenceFinishPairs(*slot, dp->ck);
-          } else if (many && dp->path != "/dev/null") {
+          } else if (many && detail && dp->path != "/dev/null") {
             paeText = std::async(std::launch::async, [dp, n] { return matrixText2(dp->ck.pae.data(), n); });
           }
           // AF3's clash and disorder terms, this sample's
@@ -1633,7 +1690,8 @@ static int foldMain(int argc, char** argv) {
           if (dp->path != "/dev/null")
             writeConfidences(dp->path, atomOrder.get(), n, dense, dp->ck.plddt, dp->ck.pae, dp->ck.tmTerm, contact, dp->ck.ptm,
                              dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered,
-                             contactText.valid() ? &contactText.get() : nullptr, paeText.get(), dp->ck.ptmRna);
+                             contactText.valid() ? &contactText.get() : nullptr, paeText.valid() ? paeText.get() : std::vector<std::string>{},
+                             dp->ck.ptmRna, detail);
           structure.get();
         } catch (...) { if (kOrder) kOrder->set_exception(std::current_exception()); throw; }
       }));
@@ -1650,20 +1708,14 @@ static int foldMain(int argc, char** argv) {
       catch (const std::exception& e) { if (hostErr.empty()) hostErr = e.what(); }
     }
     if (!hostErr.empty()) lfFailJob("Error: " + hostErr);
-    if (fl90::pvOverflowed()) {
-      if (pvRedo) { fprintf(stderr, "attention accumulators overflowed in a group's second run\n"); lfExit(1); }
-      fprintf(stderr, "warning: seed %llu: the attention's half-precision accumulators overflowed; running this seed%s again with "
-              "f32 accumulators\n", (unsigned long long)seedGroups[gi][0], seedGroups[gi].size() > 1 ? "'s group" : "");
-      fl90::PV_HACC_OFF = true; ++pvRedone; pvOverflow = true;
-      break;
-    }
+    if (retryGroup()) break;
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
       if (many) {
         // (ipTM only for a complex: one chain has none, and "nan" read as a fault)
         char ip[64] = ""; if (dp->ck.iptm == dp->ck.iptm) snprintf(ip, sizeof ip, "  ipTM %.4f", dp->ck.iptm);
         if (dp->ck.ptmRna == dp->ck.ptmRna) snprintf(ip + strlen(ip), sizeof ip - strlen(ip), "  pTM(RNA) %.4f", dp->ck.ptmRna);
-        printf("  seed %llu sample %d: mean pLDDT %.2f  pTM %.4f%s  ranking %.4f -> %s\n", (unsigned long long)dp->sd,
-               dp->sk, dp->ck.meanPlddt, dp->ck.ptm, ip, dp->score, dp->path.c_str());
+        printf("  seed %llu sample %d: mean pLDDT %.2f  pTM %.4f%s  ranking %.4f%s%s\n", (unsigned long long)dp->sd,
+               dp->sk, dp->ck.meanPlddt, dp->ck.ptm, ip, dp->score, staged ? "" : " -> ", staged ? "" : dp->path.c_str());
         char row[96]; snprintf(row, sizeof row, "%llu,%d,%.17g", (unsigned long long)dp->sd, dp->sk, dp->score);
         ranking.push_back(row);
       }
@@ -1698,11 +1750,11 @@ static int foldMain(int argc, char** argv) {
       frames.finish();
       printf("frames: %d written, %d dropped\n", frames.written, TAP().dropped);
     }
-    if (lastGroup && !pvOverflow && many && out != "/dev/null") {        // AlphaFold 3's ranking_scores.csv
-      FILE* rf = openOut(stem + "_ranking_scores.csv", "w");
+    if (lastGroup && !pvOverflow && !noConfidence && many && out != "/dev/null") {        // AlphaFold 3's ranking_scores.csv
+      FILE* rf = openOut(native(stem + "_ranking_scores.csv"), "w");
       fprintf(rf, "seed,sample,ranking_score\n");
       for (auto& r : ranking) fprintf(rf, "%s\n", r.c_str());
-      closeOut(rf, stem + "_ranking_scores.csv");
+      closeOut(rf, native(stem + "_ranking_scores.csv"));
     }
     if (pvOverflow) {
       std::tie(bestScore, best, bestSeed, bestSS) = keptScore; ranking.resize(keptRanked);
@@ -1743,24 +1795,26 @@ static int foldMain(int argc, char** argv) {
       affinityDone = true;
     }
     if (lastGroup && !pvOverflow) {      // (the fold's outputs, once its every seed has run)
+    if (!noConfidence) {
     std::vector<size_t> order;
-    try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
+    try { order = writeStructure(native(out), x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
     catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
     // (with several samples the best one's files are these already, but for the structure's name: copied, not rendered again)
     const std::string bestStem = many && bestPath != "/dev/null" ? bestPath.substr(0, bestPath.size() - ext.size()) : std::string();
-    if (out != "/dev/null" && (bestStem.empty() || !copyWhole(bestStem + "_summary_confidences.json", stem + "_summary_confidences.json") ||
-                               !copyWhole(bestStem + "_confidences.json", stem + "_confidences.json")))
-      writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
-                       conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered, nullptr, {}, conf.ptmRna);
+    if (out != "/dev/null" && (bestStem.empty() || !copyWhole(bestStem + "_summary_confidences.json", native(stem + "_summary_confidences.json")) ||
+                               (detail && !copyWhole(bestStem + "_confidences.json", native(stem + "_confidences.json")))))
+      writeConfidences(native(out), order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
+                       conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered, nullptr, {}, conf.ptmRna, detail);
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
+    }
     if (STAGES) {
       double total = 0; for (auto& [k, v] : STAGE_MS) total += v;
       for (auto& [k, v] : STAGE_MS) printf("  %-16s %9.1f ms  %4.1f%%\n", k.c_str(), v, 100 * v / total);
     }
-    {
+    if (!noConfidence) {
       char ip[64] = ""; if (conf.iptm == conf.iptm) snprintf(ip, sizeof ip, "  ipTM %.4f", conf.iptm);
       if (conf.ptmRna == conf.ptmRna) snprintf(ip + strlen(ip), sizeof ip - strlen(ip), "  pTM(RNA) %.4f", conf.ptmRna);
-      printf("mean pLDDT %.2f  pTM %.4f%s  -> %s\n", conf.meanPlddt, conf.ptm, ip, out.c_str());
+      printf("mean pLDDT %.2f  pTM %.4f%s%s%s\n", conf.meanPlddt, conf.ptm, ip, staged ? "" : "  -> ", staged ? "" : out.c_str());
     }
     printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms%s\n",
            trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, steps, samples,
@@ -1831,12 +1885,13 @@ static int foldMain(int argc, char** argv) {
     if (code) return code;
     if (!done) { fprintf(stderr, "--affinity: the pass gave no affinity\n"); return 1; }
     const std::string ext = cifPath(firstOut) ? ".cif" : ".pdb";
-    const std::string path = (firstOut.size() > 4 && firstOut.substr(firstOut.size() - 4) == ext ? firstOut.substr(0, firstOut.size() - 4) : firstOut)
-                             + "_affinity.json";
+    const std::string path = nativePath(confidenceMode, first, (firstOut.size() > 4 && firstOut.substr(firstOut.size() - 4) == ext ? firstOut.substr(0, firstOut.size() - 4) : firstOut)
+                             + "_affinity.json");
     const AffinityResult& r = affinityResult;
     const bool nowhere = firstOut == "/dev/null";
+    const bool showPath = !nowhere && !stagedOutput(confidenceMode);
     printf("affinity: log10(IC50 / uM) %.4f  binder probability %.4f  (ensemble 1: %.4f %.4f, 2: %.4f %.4f)%s%s\n",
-           r.value, r.prob, r.m1.value, r.m1.prob, r.m2.value, r.m2.prob, nowhere ? "" : " -> ", nowhere ? "" : path.c_str());
+           r.value, r.prob, r.m1.value, r.m1.prob, r.m2.value, r.m2.prob, showPath ? " -> " : "", showPath ? path.c_str() : "");
     if (!nowhere) {
       FILE* f = openOut(path, "w");
       fprintf(f, "{\n  \"affinity_pred_value\": %.9g,\n  \"affinity_probability_binary\": %.9g,\n"
@@ -1859,6 +1914,7 @@ static int foldMain(int argc, char** argv) {
     // though they were not there
     const int steps0 = steps, recycles0 = recycles, samples0 = samples;
     const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const DiffusionOptions diffusion0 = diffusion;
+    const auto confidence0 = confidenceMode;
     const bool embeddings0 = saveEmbeddings, embeddingsOnly0 = embeddingsOnly, pairFp320 = pairFp32, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
     const std::string loadPair0 = loadPairPath, loadSingle0 = loadSinglePath;
     const std::string msaDraw0 = MSA_DRAW;
@@ -1871,6 +1927,7 @@ static int foldMain(int argc, char** argv) {
       steps = steps0; recycles = recycles0; samples = samples0; out = "fold.pdb"; SAMPLER_SIGMA_MAX = sigmaMax0;
       MSA_DRAW = msaDraw0;
       diffusion = diffusion0; recycleTolerance = tolerance0;
+      confidenceSeen = false; confidenceMode = confidence0;
       saveEmbeddings = embeddings0; embeddingsOnly = embeddingsOnly0; pairFp32 = pairFp320; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
       loadPairPath = loadPair0; loadSinglePath = loadSingle0;
       framesDir.clear(); affinityChain.clear(); fastAffinity = false;
@@ -1894,6 +1951,9 @@ static int foldMain(int argc, char** argv) {
         else if (f == "--native-sampler") jobNativeSampler = true;
         else if (!f.compare(0, 11, "--msa-draw=")) { if (!msaDrawFlag(f.substr(11))) return 1; setMsaDraw = true; }
         else if (!f.compare(0, 20, "--recycle-tolerance=")) recycleTolerance = atof(f.c_str() + 20);
+        else if (!f.compare(0, 13, "--confidence=")) {
+          if (!lf::parseFoldConfidence(f.substr(13), confidenceMode, confidenceSeen)) return 1;
+        }
         else if (f == "--save-embeddings") saveEmbeddings = true;
         else if (f == "--embeddings-only") { embeddingsOnly = true; saveEmbeddings = true; }
         else if (f == "--pair-precision=fp32") pairFp32 = true;
@@ -1908,7 +1968,7 @@ static int foldMain(int argc, char** argv) {
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
                           "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --native-sampler, --msa-draw, --recycle-tolerance, --save-*, "
-                          "--chai-second-order, --affinity, --fast-affinity); the rest are the server's, given when it starts\n", f.c_str());
+                          "--chai-second-order, --confidence, --affinity, --fast-affinity); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
       }
@@ -1917,6 +1977,8 @@ static int foldMain(int argc, char** argv) {
       if (jobModelDefaults && !applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1;
       if (jobNativeSampler) applyNativeSampler(family, setUpdate, setSchedule, setMsaDraw, diffusion);
       if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
+      if (lf::unscored(confidenceMode) && !affinityChain.empty()) { fprintf(stderr, "--affinity requires confidence ranking\n"); return 1; }
+      if (confidenceMode != lf::ConfidenceMode::Full && embeddingsOnly) { fprintf(stderr, "--confidence requires diffusion sampling\n"); return 1; }
       if (jobSeed && !jobSeeds) seedsArg.clear();      // (a job's --seed over the server's --seeds; both on the job: --seeds, as a cold fold has it)
       seedGiven = jobSeed || seedGiven0; seedNow = jobSeed ? seed : seedArg;
       if (fastAffinity && affinityChain.empty()) { fprintf(stderr, "--fast-affinity: needs --affinity=<chain>\n"); return 1; }
@@ -1941,6 +2003,8 @@ static int foldMain(int argc, char** argv) {
     }, lf::standalone::OWN_QUEUE == serveDir);
     return 0;
   }
+  // Let the standalone frontend clean up its staging directory on a failed write.
+  if (stagedOutput(confidenceMode)) lfdone::failThrows = true;
   bool detach = false;
   for (int i = 2; i < argc; ++i) if (!strcmp(argv[i], "--detach-output")) detach = true;
   if (!affinityChain.empty()) {
@@ -1983,6 +2047,9 @@ int main(int argc, char** argv) {
     mg::launch(world);
   }
   lf::standalone::WIDE_TOKENS = true;
-  if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af3", argc, argv, foldMain);
+  if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) {
+    lf::standalone::CONFIDENCE_OUTPUT = true;
+    return lf::standalone::main("af3", argc, argv, foldMain);
+  }
   return foldMain(argc, argv);
 }

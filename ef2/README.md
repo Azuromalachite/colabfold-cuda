@@ -109,7 +109,8 @@ never fetched from the network behind it. Folds are the same either way.
 | `--save-embeddings`, `--embeddings-only` | | save the [embeddings](#output) with the fold or stop after the trunk (one GPU, without frames or oracle; a served job may carry them) |
 | `--load-pair-embedding=<npy>` | | fold from a given pair embedding, as `--save-embeddings` writes it (float32, tokens x tokens x pair width), without the language model or the trunk. One GPU, not with `--embeddings-only`; a served job may carry it |
 | `--seed=N` | a `--job`'s first `modelSeeds`, else 0 | the sampler's noise |
-| `--samples=N` | 1 | diffusion samples from one trunk (1 to 64). Each is written as `<out>_sample<k>` with its JSONs; `--out` is the best by pTM (0.8 ipTM + 0.2 pTM for a complex). The ranking is this port's: biohub's `fold()` returns the samples in order and picks none. Sample 0 is the one-sample fold. Not with `--frames` or `--embeddings-only` |
+| `--confidence=full\|summary\|none` | `full` | `summary` omits the detailed JSON while keeping the summary, ranking and pLDDT values in the structure. It honors `--confidence-arrays`. `none` requires one GPU and skips scoring and ranking. It writes all samples with zero B-factors and uses the first for `--out`. Arrays require scoring. Use a fresh output prefix. |
+| `--samples=N` | 1 | diffusion samples from one trunk (1 to 64). Each is written as `<out>_sample<k>` with the requested outputs. When scoring is enabled, `--out` is the best by pTM (0.8 ipTM + 0.2 pTM for a complex). The ranking is this port's: biohub's `fold()` returns the samples in order and picks none. Sample 0 is the one-sample fold. Not with `--frames` or `--embeddings-only` |
 | `--steps=N` | 200 | scheduled sampler steps, of which the levels above sigma 256 are dropped: 200 runs 134 - what biohub's own `ESMFold2Processor.fold` runs. The checkpoint's `inference_num_steps` (14, 10 run; 68 in 2.1) is only its `model.forward` default, and tears per-atom tokens apart; `--steps=64` (44 run) is the cheaper floor for those |
 | `--passes=N` | `21` on released 6B models (Biohub's `num_loops=20` + 1), `4` on experimental 600M/300M models (`meta/loops` + 1); `--oracle` uses the bundle's `meta/loops + 1` | trunk passes |
 | `--defaults` | | alias for Biohub's `ESMFold2Processor.fold` settings on released 6B models (21 passes, 200 steps, `lm_dropout` 0.3, MSA depth 1,024 with 10% column mask — all now the default for normal folds); experimental 600M/300M models stay at their checkpoint `meta/loops + 1` (4 passes) and `lm_dropout` 0 |
@@ -118,7 +119,7 @@ never fetched from the network behind it. Folds are the same either way.
 | `--save-plm-embeddings` | | save [per-residue ESM-C states](../plm/README.md#during-folding) for a single local job |
 | `--gpus=N\|all` | 1 | the trunk across several GPUs, one process a GPU - not with `--batch` or `--frames` |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
-| `--batch=<file>`, `--serve=<dir>`, `--server=<dir>` | | many folds on one warm process ([Many folds](../README.md#many-folds)). A line or a served job may set its own `--seed`, `--samples`, `--steps`, `--passes`, `--defaults`, `--msa-draw`, sampler flags, `--inputs-window`, `--frames` and the inference options below. Each output is byte-identical to folding that line alone |
+| `--batch=<file>`, `--serve=<dir>`, `--server=<dir>` | | many folds on one warm process ([Many folds](../README.md#many-folds)). A line or a served job may set its own `--seed`, `--confidence`, `--samples`, `--steps`, `--passes`, `--defaults`, `--msa-draw`, sampler flags, `--inputs-window`, `--frames` and the inference options below. Each output is byte-identical to folding that line alone |
 
 Advanced options:
 
@@ -151,7 +152,9 @@ The two MSA options require the alignment encoder in `ef2` or `ef2.1`.
 
 ## Output
 
-For `--out=fold.pdb`:
+With `--out=fold.pdb` and the default `--confidence=full`, the following files are available.
+For CIF inputs and JSON jobs with `--prepared`, both `summary` and `none` stage the sample CIFs in a temporary directory.
+`summary` also stages both confidence JSON files per sample until the frontend restores the original chain IDs.
 
 | file | |
 |---|---|

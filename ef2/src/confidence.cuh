@@ -9,6 +9,7 @@
 //   PAE = E[bin] over [0, 32] of z @ pae;  pTM / ipTM from the PAE logits (d0 from the live token count)
 #pragma once
 #include "trunk.cuh"
+#include "../../af3/src/confidence_output.cuh"
 #include "../../cpp/featurise/ptm.h"   // (the pTM family's one definition: AF3's chain-level scores, every port's)
 #include "../../cpp/structure.h"       // (cifPath)
 
@@ -839,7 +840,7 @@ inline std::string confidenceStem(const std::string& pdb) {
 // contacts: matrixText2's pieces, one text for every sample. paeFrom: a sample's --out already written with these confidences,
 // whose _confidences.json (it names no file) is copied rather than formatted again
 inline void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<std::string>& contacts,
-                             const OutputFeatures& ft, const std::string& paeFrom = "") {
+                             const OutputFeatures& ft, const std::string& paeFrom = "", bool detail = true) {
   const std::string stem = confidenceStem(pdb);
   const std::vector<int>&asym = ft.asym, &res = ft.res;
   auto chainId = [](int a) { return chainLabel(a); };   // (the job's own ids: structure.h)
@@ -850,7 +851,7 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
   if (!paeFrom.empty()) std::filesystem::copy_file(confidenceStem(paeFrom) + "_confidences.json", stem + "_confidences.json",
                                                    std::filesystem::copy_options::overwrite_existing, copied);
   FILE* f;
-  if (copied) {
+  if (detail && copied) {
   f = openOut(stem + "_confidences.json", "w");
   {
     auto put = [&](const std::string& s) { fwrite(s.data(), 1, s.size(), f); };
