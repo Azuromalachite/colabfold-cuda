@@ -612,6 +612,9 @@ ef2TransitionUp2K(const float* __restrict__ x, const float* __restrict__ lnScale
 #endif
 #include "transi8.cuh"
 #include "ef2trans12host.cuh"
+#if defined(LF_EF2_MAIN_TU) && (!defined(LF_TC5_EF2_TRANS) || LF_TC5_EF2_TRANS)
+#include "tc5ef2trhost.cuh"
+#endif
 #ifndef LF_EF2_TF8_H16
 #define LF_EF2_TF8_H16 1
 #endif
@@ -621,6 +624,9 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   if (C == tri90::CZ && tri90::useTrans(P, I)) { tri90::transition(pair, P, Tn, true, nullptr, tri90::TI, ef2SwScale(Tn)); return; }
 #if LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
   if (ef2tr12::run(pair, P, C, I, Tn)) return;
+#endif
+#if LF_TC5_EF2_TRANS && defined(LF_EF2_MAIN_TU)
+  if (tc5ef2tr::run(pair, P, C, I, Tn)) return;
 #endif
   // whole waves of transitionUpK within ~64 MB of widened rows (see transitionUpWaveRows) - or 1 GB where the card
   // has the room: fewer, larger down-projection GEMMs, which cuBLAS runs on a faster kernel past ~100k rows. The
