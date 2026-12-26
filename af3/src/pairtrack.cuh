@@ -1021,6 +1021,7 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #include "th16h.cuh"        // (sm_120 --approx: the bf16 contraction on TMA + f16 MMAs, the scale hoisted into triIn256K)
 #endif
 #include "triingemm.cuh"
+#include "widei8_80.cuh"
 namespace widegemm80 {
 // Wide pair transition (C in {320, 448} on all non-Hopper sm_80+; C = 384 on RTX 30, 512 on RTX 30 and 50: useTransition).
 inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre,
@@ -1029,10 +1030,13 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
   if (!useTransition(C, I, rows)) return false;
   const half* Wg = transUpWeights(Wh(pre + ".transition1"), C, I);
   // Budget accounts for BOTH gated [r, I] and xLn [r, C] (C = I/4 -> +25% of gated).
-  const size_t full = std::min<size_t>(std::max(rows, rowsMost) * (size_t)(I + C), (size_t)1 << 29);
-  const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gated", "tr.gatedbf", "tr.wg80ln"}))
-                      ? full : CHUNK / 2;
-  const size_t rowsPer = std::max<size_t>(128, (budget / (size_t)(I + C)) / 128 * 128);
+  const size_t budget = widei8::transitionBudget(rows, rowsMost, C, (size_t)(I + C), neverWhole, CHUNK / 2, {"tr.gated", "tr.gatedbf", "tr.wg80ln"});
+  const size_t budgetRows = budget / (size_t)(I + C);
+#if LF_WIDE_I8_80
+  const size_t rowsPer = (widei8::ampere80() && rows <= budgetRows) ? rows : std::max<size_t>(128, budgetRows / 128 * 128);
+#else
+  const size_t rowsPer = std::max<size_t>(128, budgetRows / 128 * 128);
+#endif
   const size_t allocRows = std::min(rowsPer, rows);
   P16* gated = scratch<P16>("tr.gatedbf", allocRows * (size_t)I);
   half* xLn = scratch<half>("tr.wg80ln", allocRows * (size_t)C);
@@ -2390,18 +2394,27 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     bool done = false;
     auto wide8 = [&](auto width) {
     constexpr int CW = decltype(width)::value;
+#if LF_WIDE_I8_80
+    if (!xnGiven && C == CW && widei8::runTransition<CW>(x, into(x), rows, I, pre, neverWhole, rowsMost, CHUNK / 2)) {
+      done = true;
+      return;
+    }
+#endif
     using G5 = ti8w::Geo<CW, 8, 16>;
     if (!xnGiven && PAIR16 && C == CW && I % 16 == 0 && int8Asked() && smHolds(2, G5::smem()) &&
         rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS) {
       using B16 = P16;
       const unsigned char* wq = i8Packed(pre + ".ti8w", (size_t)(I / 16) * G5::CHUNK,
                                          [&](unsigned char* d) { ti8w::quantiseW1<CW, 16>(Wh(pre + ".transition1"), d, I); });
-      const size_t full = std::min<size_t>(std::max(rows, rowsMost) * I, (size_t)1 << 29);
-      const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gated", "tr.gatedbf"})) ? full : CHUNK / 2;
+      const size_t budget = widei8::transitionBudget(rows, rowsMost, C, (size_t)I, neverWhole, CHUNK / 2, {"tr.gated", "tr.gatedbf"});
       static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
       const size_t wave = (size_t)sms * 2 * G5::R;                       // (whole waves of blocks a chunk)
       size_t rowsPer = std::max<size_t>(G5::R, budget / I);
+#if LF_WIDE_I8_80
+      rowsPer = (widei8::ampere80() && rows <= rowsPer) ? rows : (rowsPer >= wave ? rowsPer / wave * wave : rowsPer >= wave / 2 ? wave / 2 : rowsPer / G5::R * G5::R);
+#else
       rowsPer = rowsPer >= wave ? rowsPer / wave * wave : rowsPer >= wave / 2 ? wave / 2 : rowsPer / G5::R * G5::R;   // (...or a block an SM)
+#endif
       B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
       for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
         const size_t r = std::min(rowsPer, rows - r0);
@@ -2442,9 +2455,13 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
           constexpr int MB = decltype(mbTag)::value > 0 ? decltype(mbTag)::value
                            : (CC <= 256 && WU == 8 && XR == 1) ? 2 : 1;      // (transitionUpK's own default)
           constexpr size_t smem = transitionUpSmem<CC, WU, NC, XR>();
-          const size_t full = std::min<size_t>(std::max(rows, rowsMost) * I, (size_t)1 << 29);
-          const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gated", "tr.gatedbf"})) ? full : CHUNK / 2;
-          size_t rowsPer = transitionUpChunkRows<CC, WU, NC, XR>(smem, std::max<size_t>(R, budget / I));
+          const size_t budget = widei8::transitionBudget(rows, rowsMost, C, (size_t)I, neverWhole, CHUNK / 2, {"tr.gated", "tr.gatedbf"});
+          const size_t budgetRows = std::max<size_t>(R, budget / I);
+#if LF_WIDE_I8_80
+          size_t rowsPer = (widei8::ampere80() && rows <= budgetRows) ? rows : transitionUpChunkRows<CC, WU, NC, XR>(smem, budgetRows);
+#else
+          size_t rowsPer = transitionUpChunkRows<CC, WU, NC, XR>(smem, budgetRows);
+#endif
           if (PAIR16) {
             // a bf16 pair: the gated rows in bf16 and the second GEMM bf16 throughout, accumulating straight into the
             // pair - no f16 product and add pass
@@ -2522,10 +2539,13 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     // of 64, the LayerNorm folded into it (glu80.cuh), then the second GEMM into the pair. (Hopper takes glu90.cuh at every width; here
     // the per-width kernels stay where they exist, glu80 measuring 6-7% slower than them on an A100 and 2-14% on an RTX PRO 6000.)
     using B16 = P16;
-    const size_t full = std::min<size_t>(std::max(rows, rowsMost) * I, (size_t)1 << 29);
-    const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gatedbf"}))
-                        ? full : CHUNK / 2;
-    const size_t rowsPer = std::max<size_t>(glu80::BM, std::min<size_t>(rows, budget / I) / glu80::BM * glu80::BM);
+    const size_t budget = widei8::transitionBudget(rows, rowsMost, C, (size_t)I, neverWhole, CHUNK / 2, {"tr.gatedbf"});
+    const size_t budgetRows = budget / I;
+#if LF_WIDE_I8_80
+    const size_t rowsPer = (widei8::ampere80() && rows <= budgetRows) ? rows : std::max<size_t>(glu80::BM, std::min<size_t>(rows, budgetRows) / glu80::BM * glu80::BM);
+#else
+    const size_t rowsPer = std::max<size_t>(glu80::BM, std::min<size_t>(rows, budgetRows) / glu80::BM * glu80::BM);
+#endif
     B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
     for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
       size_t r = std::min(rowsPer, rows - r0);
