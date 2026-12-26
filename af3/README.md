@@ -211,6 +211,11 @@ than fetched. Folds are byte-identical either way.
 | `--stages` | each stage's time, the trunk's and the diffusion's |
 | `--profile` | the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`) |
 
+If a later `--profile` table looks surprising, repeat that input in a fresh process. In a
+[standalone CUDA 13.0 test on an H100](https://github.com/sokrypton/colabfold-agents/issues/5#issuecomment-8090316437)
+that rebuilt conditional graphs, the table sometimes showed kernel names from earlier calls even when
+the total launch count was correct.
+
 ### Many folds
 
 `--batch`, `--serve` and `--server` work as for every port ([Many folds](../README.md#many-folds)).
