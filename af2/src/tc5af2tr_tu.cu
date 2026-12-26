@@ -736,7 +736,7 @@ af2Pair1PBothResK(const __grid_constant__ Af2Pair1PParams p) {
           const uint32_t u = (e & 3) == 0 ? xr[e >> 2].x : ((e & 3) == 1 ? xr[e >> 2].y : ((e & 3) == 2 ? xr[e >> 2].z : xr[e >> 2].w));
           const float2 xv = bf2f(u);
           const float2 bb = *reinterpret_cast<const float2*>(b2s + col0 + 2 * e);
-          w[e] = f2bf2(xv.x + __uint_as_float(ov[2 * e]) + bb.x, xv.y + __uint_as_float(ov[2 * e + 1]) + bb.y);
+          w[e] = f2bf2(xv.x + (__uint_as_float(ov[2 * e]) + bb.x), xv.y + (__uint_as_float(ov[2 * e + 1]) + bb.y));   // (the order of the kernels it replaces)
         }
         unsigned char* dstSlab = Hs + (uint32_t)(c4 >> 1) * 16384u + (uint32_t)rl * 128u;
         const int jBase = (c4 & 1) * 4;
