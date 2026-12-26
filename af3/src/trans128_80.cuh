@@ -6,7 +6,7 @@
 //      silu(a)*b = fmaf(a/2, tanh.approx.f32(a/2), a/2) * b.
 //   3. Exact FP32 SwiGLU packed to BF16 in a 16 KB warp-private SMEM buffer (reused for prologue Xs_i8),
 //      enabling both 2-stage prologue weight prefetch during LN and literal 0 B stack / 0 B spills at 128 regs
-//      (2 CTAs/SM = 16 warps/SM on 164 KB sm_80 and 100 KB sm_86; 40.75 KB SMEM < baseline's 41.0 KB).
+//      (2 CTAs/SM = 16 warps/SM on 164 KB sm_80 and 100 KB sm_86; 41.25 KB SMEM incl. 512 B invW2).
 //   4. Quad-reduced per-row-per-64 dynamic int8 quantization (__byte_perm) -> direct m16n8k32 A-fragments
 //      via offline kperm32 on W2 -> W2 IMMA (64 -> 128) -> FP32 accumulation -> direct 16 B vectorized
 //      residual epilogue via offline nperm32 on W2 output columns (zero Os SMEM staging).
@@ -37,7 +37,8 @@ constexpr int NTH   = 32 * WARPS;                 // 256 threads/CTA
 constexpr int R_CTA = 16 * WARPS;                 // 128 rows/CTA
 constexpr uint32_t STG_BYTES = 64u * 128u + 64u * 4u;  // 8,448 B per ring stage (8,192 B int8 + 256 B invW)
 constexpr size_t HSM_BYTES   = (size_t)WARPS * 2048u;  // 16,384 B (prologue Xs_i8 / main-loop BF16 h-stash)
-constexpr size_t SMEM_BYTES  = (size_t)3u * STG_BYTES + HSM_BYTES;  // 41,728 B (40.75 KB -> 2 CTAs/SM)
+constexpr size_t INVW2_BYTES = (size_t)C_DIM * sizeof(float);  // 512 B (resident invW2[128] for K-tile scaling)
+constexpr size_t SMEM_BYTES  = (size_t)3u * STG_BYTES + HSM_BYTES + INVW2_BYTES;  // 42,240 B (41.25 KB -> 2 CTAs/SM)
 
 __host__ __device__ constexpr size_t packedBytes(int I) {
   return (size_t)(I >> 6) * 3u * STG_BYTES + (size_t)C_DIM * sizeof(float);
@@ -118,6 +119,21 @@ __device__ __forceinline__ void t128_mmaS8_0(int (&d)[4], const uint32_t (&a)[4]
 // Avoids XU/SFU I2F contention with tanh.approx.f32.
 __device__ __forceinline__ float t128_i2f(int n) {
   return __uint_as_float((uint32_t)(n + 0x400000) | 0x4B000000u) - 12582912.f;
+}
+
+// Fold invW2 into each K-tile partial; predicated PTX guards d == 0 (no 0 * Inf = NaN, no CFG explosion).
+__device__ __forceinline__ float t128_fmaScaled(int d, float invH, float invW, float acc) {
+  float out = acc;
+  const float df = t128_i2f(d);
+  const float s = invH * invW;
+  asm("{ .reg .pred p; setp.ne.s32 p, %1, 0; @p fma.rn.f32 %0, %2, %3, %0; }"
+      : "+f"(out) : "r"(d), "f"(df), "f"(s));
+  return out;
+}
+__device__ __forceinline__ float2 t128_ldSmemF2(uint32_t addr) {
+  float2 v;
+  asm volatile("ld.shared.v2.f32 {%0, %1}, [%2];" : "=f"(v.x), "=f"(v.y) : "r"(addr) : "memory");
+  return v;
 }
 
 // Half-Folded SiLU: given ha = 0.5 * a (0.5 folded offline into invWa), computes silu(a) = ha * (1 + tanh(ha)).
@@ -281,6 +297,11 @@ trans128I8K(PT* __restrict__ x, const float* __restrict__ lnScale, const float* 
   };
 
   // Prefetch mc=0 sub=0 and sub=1 into stages 0 and 1 concurrently with LayerNorm (Xs_i8 uses hSm at 3*STG_BYTES).
+  // Also stage invW2[128] (512 B) once into SMEM at 3*STG_BYTES + HSM_BYTES for zero-spill K-tile scaling.
+  if (tid < 128) {
+    reinterpret_cast<float*>(smem + 3u * STG_BYTES + HSM_BYTES)[tid] =
+        reinterpret_cast<const float*>(Wq + (size_t)nMC * 3u * STG_BYTES)[tid];
+  }
   issueW1(Wq, sb);
   issueW1(Wq + STG_BYTES, sb + STG_BYTES);
 
@@ -344,6 +365,7 @@ trans128I8K(PT* __restrict__ x, const float* __restrict__ lnScale, const float* 
   uint4* const hSm4 = reinterpret_cast<uint4*>(smem + 3u * STG_BYTES + (size_t)warp * 2048u);
 
   const unsigned char* mcPtr = Wq;
+  const uint32_t invW2Sb = sb + 3u * STG_BYTES + (uint32_t)HSM_BYTES + (uint32_t)(tig * 8);
   for (int mc = 0; mc < nMC; ++mc, mcPtr += (size_t)3u * STG_BYTES) {
     float mxA = 0.f, mxB = 0.f;
 
@@ -438,19 +460,24 @@ trans128I8K(PT* __restrict__ x, const float* __restrict__ lnScale, const float* 
       if (et + 2 < 16) t128_ldsm4(fb[0], w2Base + (uint32_t)(et + 2) * 512u);
       t128_mmaS8(d0, pa[1], fb[1][0], fb[1][1]);
       t128_mmaS8(d1, pa[1], fb[1][2], fb[1][3]);
-      acc[et][0]     = fmaf(t128_i2f(d0[0]), invH0, acc[et][0]);
-      acc[et][1]     = fmaf(t128_i2f(d0[1]), invH0, acc[et][1]);
-      acc[et][2]     = fmaf(t128_i2f(d0[2]), invH1, acc[et][2]);
-      acc[et][3]     = fmaf(t128_i2f(d0[3]), invH1, acc[et][3]);
-      acc[et + 1][0] = fmaf(t128_i2f(d1[0]), invH0, acc[et + 1][0]);
-      acc[et + 1][1] = fmaf(t128_i2f(d1[1]), invH0, acc[et + 1][1]);
-      acc[et + 1][2] = fmaf(t128_i2f(d1[2]), invH1, acc[et + 1][2]);
-      acc[et + 1][3] = fmaf(t128_i2f(d1[3]), invH1, acc[et + 1][3]);
+      {
+        const float2 iw0 = t128_ldSmemF2(invW2Sb + (uint32_t)(et * 32));
+        acc[et][0]     = t128_fmaScaled(d0[0], invH0, iw0.x, acc[et][0]);
+        acc[et][1]     = t128_fmaScaled(d0[1], invH0, iw0.y, acc[et][1]);
+        acc[et][2]     = t128_fmaScaled(d0[2], invH1, iw0.x, acc[et][2]);
+        acc[et][3]     = t128_fmaScaled(d0[3], invH1, iw0.y, acc[et][3]);
+      }
+      {
+        const float2 iw1 = t128_ldSmemF2(invW2Sb + (uint32_t)((et + 1) * 32));
+        acc[et + 1][0] = t128_fmaScaled(d1[0], invH0, iw1.x, acc[et + 1][0]);
+        acc[et + 1][1] = t128_fmaScaled(d1[1], invH0, iw1.y, acc[et + 1][1]);
+        acc[et + 1][2] = t128_fmaScaled(d1[2], invH1, iw1.x, acc[et + 1][2]);
+        acc[et + 1][3] = t128_fmaScaled(d1[3], invH1, iw1.y, acc[et + 1][3]);
+      }
     }
   }
 
-  // Direct zero-SMEM residual epilogue (invW2 tail sits at mcPtr == Wq + nMC * 3 * STG_BYTES).
-  const float* const invW2 = reinterpret_cast<const float*>(mcPtr);
+  // Direct zero-SMEM residual epilogue (invW2 already folded into each K-tile partial).
   const size_t r0 = row0 + (size_t)(warp * 16 + g), r1 = r0 + 8u;
   if constexpr (sizeof(PT) == 2) {
     uint4 p0[4], p1[4];
@@ -464,9 +491,6 @@ trans128I8K(PT* __restrict__ x, const float* __restrict__ lnScale, const float* 
     }
 #pragma unroll
     for (int grp = 0; grp < 4; ++grp) {
-      float2 iw[4];
-#pragma unroll
-      for (int nt = 0; nt < 4; ++nt) iw[nt] = *reinterpret_cast<const float2*>(invW2 + grp * 32 + nt * 8 + tig * 2);
       if (r0 < rows) {
         const uint32_t ps[4] = {p0[grp].x, p0[grp].y, p0[grp].z, p0[grp].w};
         uint32_t os[4];
@@ -475,10 +499,10 @@ trans128I8K(PT* __restrict__ x, const float* __restrict__ lnScale, const float* 
           const float a0 = acc[grp * 4 + nt][0], a1 = acc[grp * 4 + nt][1];
           if constexpr (IsSame<PT, __nv_bfloat16>::value) {
             const float2 pv = t128_bf2f(ps[nt]);
-            os[nt] = t128_packBf2(fmaf(a0, iw[nt].x, pv.x), fmaf(a1, iw[nt].y, pv.y));
+            os[nt] = t128_packBf2(a0 + pv.x, a1 + pv.y);
           } else {
             const float2 pv = __half22float2(*reinterpret_cast<const __half2*>(&ps[nt]));
-            const __half2 r2 = __floats2half2_rn(fmaf(a0, iw[nt].x, pv.x), fmaf(a1, iw[nt].y, pv.y));
+            const __half2 r2 = __floats2half2_rn(a0 + pv.x, a1 + pv.y);
             os[nt] = *reinterpret_cast<const uint32_t*>(&r2);
           }
         }
@@ -492,10 +516,10 @@ trans128I8K(PT* __restrict__ x, const float* __restrict__ lnScale, const float* 
           const float a0 = acc[grp * 4 + nt][2], a1 = acc[grp * 4 + nt][3];
           if constexpr (IsSame<PT, __nv_bfloat16>::value) {
             const float2 pv = t128_bf2f(ps[nt]);
-            os[nt] = t128_packBf2(fmaf(a0, iw[nt].x, pv.x), fmaf(a1, iw[nt].y, pv.y));
+            os[nt] = t128_packBf2(a0 + pv.x, a1 + pv.y);
           } else {
             const float2 pv = __half22float2(*reinterpret_cast<const __half2*>(&ps[nt]));
-            const __half2 r2 = __floats2half2_rn(fmaf(a0, iw[nt].x, pv.x), fmaf(a1, iw[nt].y, pv.y));
+            const __half2 r2 = __floats2half2_rn(a0 + pv.x, a1 + pv.y);
             os[nt] = *reinterpret_cast<const uint32_t*>(&r2);
           }
         }
@@ -505,18 +529,14 @@ trans128I8K(PT* __restrict__ x, const float* __restrict__ lnScale, const float* 
   } else {
 #pragma unroll
     for (int grp = 0; grp < 4; ++grp) {
-      const float2 iw0 = *reinterpret_cast<const float2*>(invW2 + grp * 32 + 0 + tig * 2);
-      const float2 iw1 = *reinterpret_cast<const float2*>(invW2 + grp * 32 + 8 + tig * 2);
-      const float2 iw2 = *reinterpret_cast<const float2*>(invW2 + grp * 32 + 16 + tig * 2);
-      const float2 iw3 = *reinterpret_cast<const float2*>(invW2 + grp * 32 + 24 + tig * 2);
       if (r0 < rows) {
         const size_t o = r0 * 128u + (size_t)(grp * 32 + tig * 8);
         float4 a = *reinterpret_cast<const float4*>(x + o);
         float4 b = *reinterpret_cast<const float4*>(x + o + 4);
-        a.x = fmaf(acc[grp * 4 + 0][0], iw0.x, a.x); a.y = fmaf(acc[grp * 4 + 0][1], iw0.y, a.y);
-        a.z = fmaf(acc[grp * 4 + 1][0], iw1.x, a.z); a.w = fmaf(acc[grp * 4 + 1][1], iw1.y, a.w);
-        b.x = fmaf(acc[grp * 4 + 2][0], iw2.x, b.x); b.y = fmaf(acc[grp * 4 + 2][1], iw2.y, b.y);
-        b.z = fmaf(acc[grp * 4 + 3][0], iw3.x, b.z); b.w = fmaf(acc[grp * 4 + 3][1], iw3.y, b.w);
+        a.x += acc[grp * 4 + 0][0]; a.y += acc[grp * 4 + 0][1];
+        a.z += acc[grp * 4 + 1][0]; a.w += acc[grp * 4 + 1][1];
+        b.x += acc[grp * 4 + 2][0]; b.y += acc[grp * 4 + 2][1];
+        b.z += acc[grp * 4 + 3][0]; b.w += acc[grp * 4 + 3][1];
         *reinterpret_cast<float4*>(x + o) = a;
         *reinterpret_cast<float4*>(x + o + 4) = b;
       }
@@ -524,10 +544,10 @@ trans128I8K(PT* __restrict__ x, const float* __restrict__ lnScale, const float* 
         const size_t o = r1 * 128u + (size_t)(grp * 32 + tig * 8);
         float4 a = *reinterpret_cast<const float4*>(x + o);
         float4 b = *reinterpret_cast<const float4*>(x + o + 4);
-        a.x = fmaf(acc[grp * 4 + 0][2], iw0.x, a.x); a.y = fmaf(acc[grp * 4 + 0][3], iw0.y, a.y);
-        a.z = fmaf(acc[grp * 4 + 1][2], iw1.x, a.z); a.w = fmaf(acc[grp * 4 + 1][3], iw1.y, a.w);
-        b.x = fmaf(acc[grp * 4 + 2][2], iw2.x, b.x); b.y = fmaf(acc[grp * 4 + 2][3], iw2.y, b.y);
-        b.z = fmaf(acc[grp * 4 + 3][2], iw3.x, b.z); b.w = fmaf(acc[grp * 4 + 3][3], iw3.y, b.w);
+        a.x += acc[grp * 4 + 0][2]; a.y += acc[grp * 4 + 0][3];
+        a.z += acc[grp * 4 + 1][2]; a.w += acc[grp * 4 + 1][3];
+        b.x += acc[grp * 4 + 2][2]; b.y += acc[grp * 4 + 2][3];
+        b.z += acc[grp * 4 + 3][2]; b.w += acc[grp * 4 + 3][3];
         *reinterpret_cast<float4*>(x + o) = a;
         *reinterpret_cast<float4*>(x + o + 4) = b;
       }
