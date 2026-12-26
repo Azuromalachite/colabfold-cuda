@@ -254,6 +254,9 @@ inline void msaTransition(TM* m, size_t R, int Cm, const std::string& Tn) {
 #include "fp8tri.cuh"
 #include "triout8.cuh"
 #include "pair90.cuh"      // (Hopper: the triangle's input and output kernels and the pair transition on wgmma and TMA)
+#if defined(LF_EF2_MAIN_TU)
+#include "tc5ef2trihost.cuh"
+#endif
 // --fp8 on a Hopper card (fp8TriHopper): the triangle's planes e4m3 and, where the output kernel takes it (outputMode 3: 256 tokens and
 // up), its product too - the kernels the AF3 port and the Hopper branches share (pair90.cuh, triin90.cuh; NEON's neon-opt-h100 form)
 struct Tri8 {
@@ -405,8 +408,16 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       F8* t2q = scratch<F8>("ftri.t28", plane * C);
       // ...and the input kernel itself on e4m3 MMAs where the card has them (fp8tri.cuh: triIn256K's form, half its
       // fragments and stage bytes), the f16-MMA kernel where that form does not apply
+#if defined(LF_EF2_MAIN_TU) && LF_TC5_EF2_TRI
+      if (!tc5ef2tri::runTriIn(true, Tn, pair, mask == tri90::ONES_MASK ? nullptr : mask,
+                               F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"),
+                               a, b, t2q, L, Lp, plane, rm.T, C) &&
+          !f8t::triIn(Tn, pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), a, b, t2q, L, Lp, plane, rm, C))
+        triIn256<F8, F8>(pair, mask, Tn, a, b, t2q, L, Lp, plane, rm);
+#else
       if (!f8t::triIn(Tn, pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), a, b, t2q, L, Lp, plane, rm, C))
         triIn256<F8, F8>(pair, mask, Tn, a, b, t2q, L, Lp, plane, rm);
+#endif
       TP* prod = scratch<TP>("ftri.prod", plane * C);
 #if LF_EF2_PROD8_SM12
       // sm_120 only (tuned/verified on RTX 5090; recycled trunk/lmEncoder blocks only so 1-pass stages pay no calibration cost).
@@ -434,6 +445,10 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       // (the output kernel's weight stages 32 columns wide on sm_12x - half the stage barriers for twice the stage bytes,
       // two 44 KB blocks an SM where the 16-column form's 37 KB fit two as well: on a Colab RTX PRO 6000 the kernel 159 ->
       // 152 ms of a 783-token fold, the fold 684 -> 674; 8-warp blocks lost, 167. dev/ef2.md)
+#if defined(LF_EF2_MAIN_TU) && LF_TC5_EF2_TRI
+      if (tc5ef2tri::runTriOut(true, Tn, prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp, C))
+        return false;
+#endif
       if (ccMajor() == 12) triangleOut<4, TP, F8, 32>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp);
       else triangleOut<4, TP, F8>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp);
       return false;
@@ -454,6 +469,14 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
   }
   if (!done) {
     a = scratch<TA>("ftri.a", plane * C); b = scratch<TA>("ftri.b", plane * C);
+#if defined(LF_EF2_MAIN_TU) && LF_TC5_EF2_TRI
+    if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
+      if (!tc5ef2tri::runTriIn(false, Tn, pair, mask == tri90::ONES_MASK ? nullptr : mask,
+                               F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"),
+                               a, b, t2, L, Lp, plane, false, C))
+        triIn256<TA>(pair, mask, Tn, a, b, t2, L, Lp, plane);
+    } else
+#endif
     triIn256<TA>(pair, mask, Tn, a, b, t2, L, Lp, plane);
   }
   TP* prod = scratch<TP>("ftri.prod", plane * C);
@@ -489,6 +512,12 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       return false;
     }
   }
+#if defined(LF_EF2_MAIN_TU) && LF_TC5_EF2_TRI
+  if constexpr (std::is_same_v<TP, __nv_bfloat16>) {
+    if (tc5ef2tri::runTriOut(false, Tn, prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp, C))
+      return false;
+  }
+#endif
   triangleOut<4>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp);
   return false;
 }
