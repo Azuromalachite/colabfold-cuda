@@ -2670,7 +2670,8 @@ __global__ void distogramChangeK(const float* logits, float* prev, double* acc, 
   float sq = 0.f;
   if (ij < pairs) {
     const float* l = logits + ij * bins;
-    const float fb = 2.3125f, lb = 21.6875f;
+    const bool dde = bins == 96;   // OpenDDE (v1 and v2): 96 bins over [2.25, 25.75] A
+    const float fb = dde ? 2.25f : 2.3125f, lb = dde ? 25.75f : 21.6875f;
     float mx = -INFINITY;
     for (int b = 0; b < bins; ++b) mx = fmaxf(mx, l[b]);
     float total = 0.f, weighted = 0.f;
