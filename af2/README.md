@@ -79,7 +79,7 @@ carries any of them is refused by name rather than folded without it, and so are
 - Omit templates for a template-free prediction. To supply two conformations of the same chain, use a single
   comma-separated argument, e.g. `--template=closed.cif:A@0,open.cif:A@0`. Each slot accepts a PDB or mmCIF
   chain. The supplied order determines the slot order. Query chain indices start at zero. Monomer checkpoints
-  accept templates on query chain 0.
+  take one part a slot, on any query chain.
 - Within a slot, `+` joins parts covering different query chains, e.g. `--template=1brs.pdb:A@0+1brs.pdb:D@1`
   or the shorthand `--template=1brs.pdb:A+D`.
 - In a job JSON, each protein's `templates` list supplies inline mmCIFs with optional `queryIndices` and
