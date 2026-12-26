@@ -10,6 +10,7 @@
 // the 16 x C output. The weights stream through shared memory, double-buffered.
 #pragma once
 #include "fusedtriangle.cuh"
+#include "trans128_80.cuh"
 
 constexpr int FT_NC = 32;
 
@@ -945,6 +946,10 @@ inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::stri
   // (a small pair: four warp sets - transitionSets)
   if (transitionSets<false>(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                             Wh(pre + ".transition1"), Wh(pre + ".transition2"), nullptr, nullptr)) return true;
+#if LF_TRANS128_I8_SM80
+  if (trans128_80::run(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                       Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
+#endif
 #if LF_FTRANS16H_SM12
   if (fusedTransitionH16Sm12(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                              Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
