@@ -409,12 +409,14 @@ triOutWideResK(const __grid_constant__ TriOutParams p) {
           unsigned char* sP = sm + L::PR + (uint32_t)es * 8192u;
           unsigned char* sT = sm + L::T2 + (uint32_t)es * 8192u;
           const int col0 = c32 * 32;
+          const int p0 = vt0 ? i0 : p.L;
+          const int p1 = vt1 ? i1 : p.L;
           if constexpr (RUN_R == 128) {
-            tma3(sP, &p.mapP,  col0, j0, i0, epFull + es);
+            tma3(sP, &p.mapP,  col0, j0, p0, epFull + es);
             tma3(sT, &p.mapT2, col0, j0, i0, epFull + es);
           } else {
-            tma3(sP,         &p.mapP,  col0, j0, i0, epFull + es);
-            tma3(sP + 4096u, &p.mapP,  col0, j1, i1, epFull + es);
+            tma3(sP,         &p.mapP,  col0, j0, p0, epFull + es);
+            tma3(sP + 4096u, &p.mapP,  col0, j1, p1, epFull + es);
             tma3(sT,         &p.mapT2, col0, j0, i0, epFull + es);
             tma3(sT + 4096u, &p.mapT2, col0, j1, i1, epFull + es);
           }
@@ -682,12 +684,14 @@ triOutWideStrK(const __grid_constant__ TriOutParams p) {
           unsigned char* sP = sm + L::PR + (uint32_t)es * 8192u;
           unsigned char* sT = sm + L::T2 + (uint32_t)es * 8192u;
           const int col0 = c32 * 32;
+          const int p0 = vt0 ? i0 : p.L;
+          const int p1 = vt1 ? i1 : p.L;
           if constexpr (RUN_R == 128) {
-            tma3(sP, &p.mapP,  col0, j0, i0, epFull + es);
+            tma3(sP, &p.mapP,  col0, j0, p0, epFull + es);
             tma3(sT, &p.mapT2, col0, j0, i0, epFull + es);
           } else {
-            tma3(sP,         &p.mapP,  col0, j0, i0, epFull + es);
-            tma3(sP + 4096u, &p.mapP,  col0, j1, i1, epFull + es);
+            tma3(sP,         &p.mapP,  col0, j0, p0, epFull + es);
+            tma3(sP + 4096u, &p.mapP,  col0, j1, p1, epFull + es);
             tma3(sT,         &p.mapT2, col0, j0, i0, epFull + es);
             tma3(sT + 4096u, &p.mapT2, col0, j1, i1, epFull + es);
           }
