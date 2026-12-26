@@ -8,7 +8,7 @@
 //   bit 1 (2, opt-in) : Attention OutProj (`mx8DiffGemmK`)
 //   bit 2 (4, opt-in) : Hybrid QKVg — keeps Q+K in exact FP16 (CUBLAS_COMPUTE_32F, mirroring Hopper AF3_QKV_HYB) and runs V+G on MXFP8
 // Active ONLY in `default` mode (fp8Tensor() && !allowApprox() && !DENOISER16 && ccOf() == 120), leaving --fp8 --approx,
-// --no-fp8, --no-fp8 --approx, --f32, and Chai-1 100% untouched.
+// --no-fp8, --no-fp8 --approx, --f32, and Chai-1 untouched, but for LF_DT_QKV12's f16 product below (cuBLAS's bytes).
 #pragma once
 #ifndef LF_MXFP8_DIFF_SM12
 #define LF_MXFP8_DIFF_SM12 1
@@ -51,14 +51,14 @@ bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const
                 half* Y, int M, int N, int K, int Mp, int Np, int ldy, float alpha, unsigned* ovf, cudaStream_t stream);
 
 // Launches Fused MXFP8 Up + FP32 SwiGLU + Per-32 UE8M0 MXFP8 Quantizer:
-//   X8[M, K] + sfX -> G8[M, I] e4m3 + sfG[I/128][Mp] uint32 (Mp = (M+127)&~127; padding rows -> 0x7F7F7F7F).
+//   X8[M, K] + sfX -> G8[M, I] e4m3 + sfG[I/128][Mp] uint32 (Mp = (M+127)&~127; the last tile's padding rows -> 0x7F7F7F7F).
 // Eliminates wide[M, 2*I], gated[M, I], swigluK, and quantF16K(gated). Traps non-finite SwiGLU into *ovf.
 bool launchUpSwiglu(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
                     uint8_t* G8, uint32_t* sfG, int M, int I, int K, int Mp, int Np, unsigned* ovf, cudaStream_t stream);
 
 // The token attention's q/k/v/gate product, 768 -> 3,072, in exact f16 (f32 sums, cuBLAS's bytes) on tiles that fill a 70-SM card's waves
-// (RTX PRO 4000): 4% less at 200 tokens, 9% at 1,500 to 1,664 rows, 1 to 6% from 2,800; the rows between keep cuBLASLt's tile.
-// wt: ptc::kMajor's. takesQkv16 false: not this call (never first asked inside a graph capture).
+// (RTX PRO 4000): 4% less at 1,000 rows (200 tokens, five samples), 9% at 1,500 to 1,664, 1 to 6% from 2,800. takesQkv16 has the rule.
+// wt: ptc::kMajor's. takesQkv16 false: linear() takes the call.
 #ifndef LF_DT_QKV12
 #define LF_DT_QKV12 1        // 0: linear()
 #endif
