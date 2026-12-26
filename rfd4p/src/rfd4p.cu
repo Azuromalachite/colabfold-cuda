@@ -531,6 +531,12 @@ static rfd4p::SamplerCfg samplerFromMeta() {
   static const char* MODES[] = {"vf_tsr", "vf", "sc"};
   static const char* SCHEDS[] = {"uniform", "power", "log"};
   static const char* GTS[] = {"1/t", "1-t/t", "tan", "ode"};
+  auto pick = [&](const std::string& key, const char* const* table, int count) -> const char* {
+    const int idx = (int)M.meta(key, 0);
+    if (idx < 0 || idx >= count)
+      throw std::runtime_error(key + "=" + std::to_string(idx) + " out of range [0, " + std::to_string(count - 1) + "]");
+    return table[idx];
+  };
   for (int dm = 0; dm < 2; ++dm) {
     const std::string tag = dm ? "meta/sampLl" : "meta/sampBb";
     auto get = [&](const char* k) { return M.meta(tag + k, 0); };
