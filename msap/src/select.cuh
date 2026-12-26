@@ -7,6 +7,7 @@
 // (msap.cu, greedyRows on the device).
 #pragma once
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +30,7 @@ inline Alignment readA3m(const std::string& path) {
   std::ifstream in(path);
   if (!in) { fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1); }
   Alignment a; std::string line, cur; bool inRecord = false, sawHeader = false;
+  std::vector<int> lens, cards;
   auto flush = [&]() {
     if (!inRecord) return;
     if (!a.rows.empty() && cur.size() != a.rows[0].size()) {
@@ -44,7 +46,6 @@ inline Alignment readA3m(const std::string& path) {
     if (line[0] == '#') {               // ColabFold's paired header: "#len1,len2[\t ]card1,card2"
       if (a.rows.empty() && !inRecord && !sawHeader) {
         sawHeader = true;
-        std::vector<int> lens, cards;
         const char* p = line.c_str() + 1;
         while (*p && *p != ' ' && *p != '\t') {
           char* end = nullptr;
@@ -63,14 +64,6 @@ inline Alignment readA3m(const std::string& path) {
           p = end;
           if (*p == ',') ++p; else break;
         }
-        int at = 0;
-        for (size_t i = 0; i < lens.size(); ++i) {
-          int copies = i < cards.size() ? cards[i] : 1;
-          for (int k = 0; k < copies; ++k) {
-            if (at > 0) a.chainBreaks.push_back(at);
-            at += lens[i];
-          }
-        }
       }
       continue;
     }
@@ -82,6 +75,15 @@ inline Alignment readA3m(const std::string& path) {
   }
   flush();
   if (a.rows.empty() || a.rows[0].empty()) { fprintf(stderr, "%s holds no non-empty query sequence\n", path.c_str()); lfExit(1); }
+  // Where each chain after the first starts. ColabFold's own rows hold every distinct chain once whatever the header's copies
+  // say (msa_to_str); an alignment written out copy by copy is told by its length
+  size_t whole = 0;
+  for (size_t i = 0; i < lens.size(); ++i) whole += (size_t)lens[i] * (i < cards.size() ? cards[i] : 1);
+  const bool copied = whole == a.rows[0].size();
+  int at = 0;
+  for (size_t i = 0; i < lens.size(); ++i)
+    for (int k = 0; k < (copied && i < cards.size() ? cards[i] : 1); ++k, at += lens[i])
+      if (at > 0) a.chainBreaks.push_back(at);
   return a;
 }
 

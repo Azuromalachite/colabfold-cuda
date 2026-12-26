@@ -585,10 +585,6 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     fprintf(stderr, "this checkpoint has no template embedder (models 3 to 5 are template-free): fold without --template\n");
     return 1;
   }
-  if (!warm && RELAX && cifPath(out)) {
-    fprintf(stderr, "Error: --relax requires PDB output (--out=*.pdb), not mmCIF (%s)\n", out.c_str());
-    return 1;
-  }
   // Template torsions become extra MSA rows when the checkpoint carries the single embedder.
   // The template pair stack uses its own masks even for a bundle with no single embedder.
   if ((multimer || monomerTemplates) && M.has("w/evoformer/template_single_embedding/weights")) t.T = templates;
@@ -1147,6 +1143,36 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   int firstAsym = *std::min_element(asym.begin(), asym.end());
   const auto modelRi = ri;
   if (M.has("output_residue_index")) ri.assign(M.i("output_residue_index"), M.i("output_residue_index") + L);
+  auto formatPdb = [&]() {
+    std::string pdb;
+    pdb.reserve((size_t)L * 8 * 82);
+    int serial = 1;
+    char line[128];
+    for (int i = 0; i < L; ++i) {
+      if (i > 0 && asym[i] != asym[i - 1]) pdb += "TER\n";
+      int aa = std::min(std::max(aatype[i], 0), 20);
+      char chain = pdbChain(asym[i] - firstAsym);     // asym ids count from the first chain's
+      const int resSeq = ri[i] + 1;
+      char resField[16];
+      if (resSeq >= -999 && resSeq <= 9999) snprintf(resField, sizeof resField, "%4d    ", resSeq);
+      else if (resSeq >= -9999 && resSeq <= 99999) snprintf(resField, sizeof resField, "%5d   ", resSeq);
+      else snprintf(resField, sizeof resField, "%5d   ", ((resSeq % 100000) + 100000) % 100000);
+      for (int a = 0; a < 37; ++a) {
+        if (mask37[aa * 37 + a] == 0) continue;
+        const float* p = &pos[((size_t)i * 37 + a) * 3];
+        const int s = (serial++) % 100000;
+        const int n = snprintf(line, sizeof line, "ATOM  %5d %-4s %3s %c%s%8.3f%8.3f%8.3f%6.2f%6.2f           %c\n",
+                               s, strlen(ATOM37[a]) < 4 ? (std::string(" ") + ATOM37[a]).c_str() : ATOM37[a],
+                               RESTYPE3[aatype[i] > 19 ? 20 : aa], chain, resField,
+                               p[0], p[1], p[2], 1.0, plddt[i], ATOM37[a][0]);
+        pdb.append(line, (size_t)n);
+      }
+    }
+    if (L > 0) pdb += "TER\n";
+    pdb += "END\n";
+    return pdb;
+  };
+  std::string pdbText;
   if (cifPath(out)) {
     std::vector<ScoreAtom> atoms;
     std::vector<float> bfactor((size_t)L * 37);
@@ -1175,21 +1201,11 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     try { writeCif(out, pos, bfactor.data(), atoms, links); }   // (a file it cannot write: named, and the job ends - #6)
     catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
   } else {
-  FILE* f = openOut(out, "w");
-  if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); return 1; }
-  int serial = 1;
-  for (int i = 0; i < L; ++i) {
-    int aa = std::min(std::max(aatype[i], 0), 20);
-    char chain = pdbChain(asym[i] - firstAsym);     // asym ids count from the first chain's
-    for (int a = 0; a < 37; ++a) {
-      if (mask37[aa * 37 + a] == 0) continue;
-      const float* p = &pos[((size_t)i * 37 + a) * 3];
-      fprintf(f, "ATOM  %5d %-4s %3s %c%4d    %8.3f%8.3f%8.3f%6.2f%6.2f           %c\n", serial++,
-              strlen(ATOM37[a]) < 4 ? (std::string(" ") + ATOM37[a]).c_str() : ATOM37[a], RESTYPE3[aatype[i] > 19 ? 20 : aa],
-              chain, ri[i] + 1, p[0], p[1], p[2], 1.0, plddt[i], ATOM37[a][0]);
-    }
-  }
-  fprintf(f, "END\n"); closeOut(f, out);
+    pdbText = formatPdb();
+    FILE* f = openOut(out, "w");
+    if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); return 1; }
+    fwrite(pdbText.data(), 1, pdbText.size(), f);
+    closeOut(f, out);
   }
   // (the last pass's pair as f32: the recycled copy where the pair itself is bf16)
   if (writeConfidences(out, AF2_P16 ? prevPair : t.pair, L, mask37, aatype, asym, ri, firstAsym, plddt, pae, ptm, iptm, mean,
@@ -1199,15 +1215,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   printf("  -> %s  (%d passes, %.1f ms)\n", out.c_str(), ran, foldMs);
   if (converged >= 0) printf("converged at %.2f A after %d passes\n", converged, ran);
   if (RELAX) {
-    if (cifPath(out)) { fprintf(stderr, "Error: --relax requires PDB output (--out=*.pdb), not mmCIF (%s)\n", out.c_str()); release(); return 1; }
     if (*std::max_element(aatype.begin(), aatype.end()) > 19) { fprintf(stderr, "Error: --relax takes the 20 standard residues: an X has no atoms\n"); release(); return 1; }
     const auto r0 = std::chrono::steady_clock::now();
-    std::string text;
-    {
-      FILE* rf = fopen(out.c_str(), "rb");
-      if (!rf) { fprintf(stderr, "Error: cannot read %s for --relax: %s\n", out.c_str(), strerror(errno)); release(); return 1; }
-      char buf[65536]; size_t k; while ((k = fread(buf, 1, sizeof buf, rf)) > 0) text.append(buf, k); fclose(rf);
-    }
+    const std::string& text = pdbText.empty() ? (pdbText = formatPdb()) : pdbText;
     // (under the capture lock: the relax allocates, frees and captures graphs of its own, which would break another
     // --multi thread's capture)
     std::string summary, relaxed;
@@ -1219,7 +1229,14 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       release();
       return 1;
     }
-    const std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ".pdb" ? out.substr(0, out.size() - 4) : out;
+    auto stripExt = [](const std::string& p) {
+      std::string lo = p;
+      for (char& c : lo) c = (char)tolower((unsigned char)c);
+      if (lo.size() > 6 && lo.compare(lo.size() - 6, 6, ".mmcif") == 0) return p.substr(0, p.size() - 6);
+      if (lo.size() > 4 && (lo.compare(lo.size() - 4, 4, ".pdb") == 0 || lo.compare(lo.size() - 4, 4, ".cif") == 0)) return p.substr(0, p.size() - 4);
+      return p;
+    };
+    const std::string stem = stripExt(out);
     { FILE* rf = openOut(stem + "_relaxed.pdb", "w"); fwrite(relaxed.data(), 1, relaxed.size(), rf); closeOut(rf, stem + "_relaxed.pdb"); }
     printf("relaxed: %s  -> %s_relaxed.pdb  (%.0f ms)\n", summary.c_str(), stem.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());
   }
@@ -1266,10 +1283,6 @@ static int foldMain(int argc, char** argv) {
   if (!lf::isFloat32ExportOrExit(weights)) { bundleDir = weights; weights.clear(); }
   if (saveEmbeddings && ((embeddingsOnly && RELAX) || TOLERANCE > 0 || !serveDir.empty() || !FRAMES_DIR.empty() || !oracle.empty() || out == "/dev/null")) {
     fprintf(stderr, "embedding export requires one local job with fixed passes and an output prefix\n");
-    return 1;
-  }
-  if (serveDir.empty() && RELAX && cifPath(out)) {
-    fprintf(stderr, "Error: --relax requires PDB output (--out=*.pdb), not mmCIF (%s)\n", out.c_str());
     return 1;
   }
   if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
