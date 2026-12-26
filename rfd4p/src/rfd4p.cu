@@ -293,16 +293,22 @@ static rfd4p::SamplerCfg samplerFromMeta() {
   static const char* MODES[] = {"vf_tsr", "vf", "sc"};
   static const char* SCHEDS[] = {"uniform", "power", "log"};
   static const char* GTS[] = {"1/t", "1-t/t", "tan", "ode"};
+  auto pick = [&](const std::string& key, const char* const* table, int count) -> const char* {
+    const int idx = (int)M.meta(key, 0);
+    if (idx < 0 || idx >= count)
+      throw std::runtime_error(key + "=" + std::to_string(idx) + " out of range [0, " + std::to_string(count - 1) + "]");
+    return table[idx];
+  };
   for (int dm = 0; dm < 2; ++dm) {
     const std::string tag = dm ? "meta/sampLl" : "meta/sampBb";
     auto get = [&](const char* k) { return M.meta(tag + k, 0); };
     rfd4p::ModalityCfg& m = sampler.m[dm];
-    m.step.mode = MODES[(int)get("Mode")];
-    m.schedule.mode = SCHEDS[(int)get("Sched")];
+    m.step.mode = pick(tag + "Mode", MODES, 3);
+    m.schedule.mode = pick(tag + "Sched", SCHEDS, 3);
     m.schedule.p = get("P");
     m.schedule.tailSteps = (int)get("Tail");
     m.schedule.tailMult = (int)get("TailMult");
-    m.gt.mode = GTS[(int)get("Gt")];
+    m.gt.mode = pick(tag + "Gt", GTS, 4);
     m.gt.p = get("GtP");
     m.gt.clamp = get("HasClamp") != 0;
     m.gt.clampVal = get("Clamp");
@@ -455,8 +461,8 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   float* xBb = upload(bb.data(), bb.size());
   float* xLl = upload(ll.data(), ll.size());
   float* x1Bb = scratch<float>("gen.x1bb", (size_t)n * 3);
-  float* x1Ll = scratch<float>("gen.x1ll", (size_t)n * 32);
-  float* epsBuf = scratch<float>("gen.eps", (size_t)n * 32);
+  float* x1Ll = scratch<float>("gen.x1ll", (size_t)n * latent);
+  float* epsBuf = scratch<float>("gen.eps", (size_t)n * latent);
   // The features are the exporter's, with the two state blocks overwritten each step.
   float* seqF = scratch<float>("gen.seq", (size_t)n * d.seqF);
   float* pairF = scratch<float>("gen.pair", (size_t)n * n * pairDim);
