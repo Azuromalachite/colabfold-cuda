@@ -290,8 +290,8 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
           t1 = fmaxf(t1, __shfl_xor_sync(0xFFFFFFFFu, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(0xFFFFFFFFu, t1, 2));
           if ((i0 < n && !isfinite(t0) && t0 != -INFINITY) || (i1 < n && !isfinite(t1) && t1 != -INFINITY)) bad = 1u;
           if (tile == 0) {
-            mx[mt][0] = fmaxf(t0, -32768.f);
-            mx[mt][1] = fmaxf(t1, -32768.f);
+            mx[mt][0] = fmaxf(t0, -65504.f);
+            mx[mt][1] = fmaxf(t1, -65504.f);
           } else {
             const float n0 = fmaxf(mx[mt][0], t0), n1 = fmaxf(mx[mt][1], t1);
             const float c0 = exp2f(mx[mt][0] - n0), c1 = exp2f(mx[mt][1] - n1);
