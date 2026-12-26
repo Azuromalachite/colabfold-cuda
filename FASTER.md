@@ -472,6 +472,16 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | `ginw90many.cuh` (`LF_GINW3`) | PLUMB | Hopper, 256 to 512 channels, `--fp8` | The wide attention's 8-bit input projection on three warpgroups. Only a seventh of the old kernel's time was the products. Same bytes. The kernel at 1,000 tokens: Protenix-2's 256 channels -13%, OpenDDE's 384 -8%, Mol-1's 320 -7% and 448 -5%; four warpgroups were no better. |
 | `st90_tu.cu` | PLUMB, after WARP's `singleAttn90K` | Hopper, models with 16 single-track heads | The single track's attention fetches its keys and values in block copies, and before its queries. Same bytes at 64 to 4,096 tokens; the kernel is 4 to 7% faster, 20% at 600 and 800. |
 | `qkvg90_tu.cu` | CZ | Hopper, AlphaFold 2 | #398's consumer barrier in the form that allows other warpgroups to be elsewhere. No fault was seen. |
+| `LF_ATOM_FQ_LONG`, `LF_ATOM_WIN6` | PLUMB, from WARP (#903, #949); the first kernel's rendezvous CZ, after KITE | Hopper, `--approx`, from about 300 tokens | The atom transition and projection run as one kernel at more lengths, and atom attention seats six blocks an SM. OpenBind-0's denoiser, warm: 16-bit -1 to -3% from 600 tokens, 8-bit up to -1%; level to 500 tokens, no length from 24 to 2,600 slower. The 8-bit mode's atoms are in FP16 there now, not e4m3. |
+| #423 | POKO | RTX 50 under 114 SMs | The denoiser's transition and wide products in smaller blocks. RTX PRO 4000 fold -0.3 to -2.5% (POKO). Same bytes. |
+| #424 | ANaka | documentation | A surprising `--profile` table should be checked in a fresh process: kernels can be mislabelled after a graph is rebuilt. |
+| #425 (`LF_TC5_AF2_TRANS`) | R | B200, AlphaFold 2 | The MSA and pair transitions as one 16-bit kernel each. Fold -12 to -18% (R). A row's sum stays in the old order. |
+| #427 (`LF_MPWA_FLAT_OUT`) | CZ | Hopper, the MSA's pair-weighted average | The output projection's tiles run across sequences, so a length that is no multiple of the tile pads once a chunk instead of once a sequence. |
+| #428 (`LF_TC5_EF2_TRANS`), #429 (`LF_TC5_EF2_TRI`) | R | B200, ESMFold2 | The pair transition and the triangle's input and output as 16-bit kernels. By default the transition and the triangle's input were e4m3 before. Together a third off a fold (R). |
+| #430 (`LF_GRID_Q8_SM89`) | rdk, after #330 (POKO) | RTX 40, default mode, 128-channel trunks | The pair attention's queries leave the projection in e4m3. RTX 4090 fold -0.4 to -3.4% (rdk). Same bytes. |
+| #431 (`LF_LN8`, `LF_GRID_IN_P12`) | POKO | RTX 50 | The pair LayerNorm takes eight rows a warp at once (every card); the attention's input projection in two smaller blocks an SM (under 114 SMs). RTX PRO 4000 fold -1.1 to -3.6% (POKO). Same bytes. |
+| #418, #421: last commits | R, after CZ's review | RTX 50; B200 | #418 (still off) packs its second weights from f32. #421's norm keeps extreme rows finite. |
+| colabfold-cpp #253 | CUBE | every card, templates | Template files are read and aligned faster. My comparison on 300 structures, 33,600 cases with damaged files among them, found no difference from the old reader. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
