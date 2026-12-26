@@ -156,14 +156,21 @@ __global__ void ropeK(float* __restrict__ qkv, const float2* __restrict__ cosSin
   pk[0] = ak * cs.x - bk * cs.y;
   pk[32] = ak * cs.y + bk * cs.x;
 }
+// Keep a score in the same thread through max, exp and normalisation. The 256-thread
+// stride and the two reductions stay in the streaming kernel's order.
+#ifndef LF_PLM_LONG_SOFTMAX
+#define LF_PLM_LONG_SOFTMAX 1
+#endif
+template <int K = 4>
 __global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
   float* s = S + (size_t)blockIdx.x * rows;
   __shared__ float red[32];
-  if (rows <= 1024) {
-    float sv[4];
+  // Only the original K=4 kernel also handles rows too wide for registers.
+  if (K > 4 || rows <= 1024) {
+    float sv[K];
     float m = -INFINITY;
     #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < K; ++k) {
       int j = threadIdx.x + k * 256;
       if (j < rows) { float v = s[j] * scale; sv[k] = v; m = fmaxf(m, v); }
     }
@@ -178,7 +185,7 @@ __global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
     __syncthreads(); m = red[0]; __syncthreads();
     float sum = 0;
     #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < K; ++k) {
       int j = threadIdx.x + k * 256;
       if (j < rows) { float e = __expf(sv[k] - m); sv[k] = e; sum += e; }
     }
@@ -193,7 +200,7 @@ __global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
     __syncthreads();
     float inv = __fdividef(1.f, red[0]);
     #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < K; ++k) {
       int j = threadIdx.x + k * 256;
       if (j < rows) s[j] = sv[k] * inv;
     }
@@ -217,6 +224,17 @@ __global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
   __syncthreads();
   float inv = __fdividef(1.f, red[0]);
   for (int j = threadIdx.x; j < rows; j += blockDim.x) s[j] *= inv;
+}
+inline void softmax(float* S, int rows, unsigned grid, float scale) {
+#if LF_PLM_LONG_SOFTMAX
+  if (rows > 1024 && rows <= 8192) {
+    if (rows <= 2048) softmaxK<8><<<grid, 256, 0, STREAM>>>(S, rows, scale);
+    else if (rows <= 4096) softmaxK<16><<<grid, 256, 0, STREAM>>>(S, rows, scale);
+    else softmaxK<32><<<grid, 256, 0, STREAM>>>(S, rows, scale);
+    return;
+  }
+#endif
+  softmaxK<<<grid, 256, 0, STREAM>>>(S, rows, scale);
 }
 __global__ void toHalfRowsK(const float* __restrict__ x, __half* __restrict__ y, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -329,7 +347,7 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
       const int g = std::min(group, t.heads - h0), o = h0 * 64;
       CB(cublasSgemmStridedBatched(H, CUBLAS_OP_T, CUBLAS_OP_N, R, R, 64, &one, qkv + C + o, 3 * C, 64, qkv + o, 3 * C, 64, &zero,
                                    S, R, (long long)R * R, g));
-      softmaxK<<<(unsigned)(g * R), 256, 0, STREAM>>>(S, R, 0.125f);
+      softmax(S, R, (unsigned)(g * R), 0.125f);
       CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_N, 64, R, R, &one, qkv + 2 * C + o, 3 * C, 64, S, R,
                                    (long long)R * R, &zero, ctx + o, C, 64, g));
     }
