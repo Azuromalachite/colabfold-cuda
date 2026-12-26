@@ -1709,7 +1709,7 @@ inline bool triangleWhole(float* pair, int n, int C, int np) {
     if (ld % 16 == 0 && !fp8Tensor())
       return leverForScratch("tri.whole", { {"tri.abf16", 2 * plane}, {"tri.bbf16", 2 * plane}, {"tri.pbf", 2 * plane} });
   }
-  // Preserve the off-Hopper estimate including the f16 gate (overflow/NaN, QWEN3).
+  // Preserve the off-Hopper estimate including the f16 gate (KITE, QWEN3).
   // Count the smaller FP8 planes only at C=128.
   const bool planesFused = wide && !hopper;
   if (planesFused && C == 128 && fp8Tensor()) {
@@ -3660,7 +3660,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           //
           // Off by default (goutw90.cuh); on with --define=LF_GOUTW90=1.
           // A card of 132 SMs or more, where it was timed, and launches of 360,000 rows and up (n = 600 whole): a chunk of a few
-          // rows would pay for the resident weight over few tiles (overflow/NaN).
+          // rows would pay for the resident weight over few tiles (KITE).
 #if LF_GOUTW90 && defined(LF_AF3_MAIN_TU)
           static const int gsms = [] { int d, s; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, d)); return s; }();
           if (!trOutChunk && C == 256 && Wd == 256 && heads == 8 && D == 32 && gsms >= 132 && prs >= (size_t)360000) {

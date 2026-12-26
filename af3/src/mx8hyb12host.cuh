@@ -9,7 +9,7 @@ struct Packed {
   uint8_t* img = nullptr;
   void* sf = nullptr;
   const half* w1 = nullptr;
-  const half* w2 = nullptr;
+  const float* w2 = nullptr;
   int C = 0;
   int I = 0;
   bool w2H16 = false;
@@ -42,7 +42,7 @@ inline int smCountOf() {
 }
 
 inline const Packed* packedWeights(const std::string& key, int C, int I, bool w2H16,
-                                   const half* W1, const half* W2, unsigned* ovf) {
+                                   const half* W1, const float* W2, unsigned* ovf) {
   static LF_TLS std::map<std::string, Packed> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
@@ -125,7 +125,7 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
   if (!ensureReady(ovf)) return false;
 
   const half* W1 = Wh(w1Key);
-  const half* W2 = Wh(w2Key);
+  const float* W2 = W(w2Key);
   if (!W1 || !W2) return false;
   const std::string pKey = pre + (w2H16 ? ".mx8hyb12.h16" : ".mx8hyb12.bf16");
   const Packed* p = packedWeights(pKey, C, I, w2H16, W1, W2, ovf);
