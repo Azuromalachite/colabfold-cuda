@@ -179,51 +179,6 @@ __device__ void settleLocal(const Cluster& C, const double3* x0, const double* w
                                                                           A1.z + com.z + ex.z * xd + ey.z * yd + ez.z * zd); };
     xq[0] = back(xa3d, ya3d, za3d); xq[1] = back(xb3d, yb3d, zb3d); xq[2] = back(xc3d, yc3d, zc3d);
 }
-__device__ void shakeLocal(const Cluster& C, const double3* x0, const double* w, double3* pr) {
-    double3 r0[3];
-    for (int k = 0; k < C.nc; k++) {
-        double3 a = x0[C.ca[k]], b = x0[C.cb[k]];
-        r0[k] = wrapv(a.x - b.x, a.y - b.y, a.z - b.z);
-    }
-    for (int it = 0; it < 200; it++) {
-        bool done = true;
-        for (int k = 0; k < C.nc; k++) {
-            int p = C.ca[k], q = C.cb[k];
-            const double3 rv_ = wrapv(pr[p].x - pr[q].x, pr[p].y - pr[q].y, pr[p].z - pr[q].z); double rx = rv_.x, ry = rv_.y, rz = rv_.z;
-            double diff = C.d2[k] - (rx * rx + ry * ry + rz * rz);
-            if (fabs(diff) > 2.0 * IC.tol * C.d2[k]) done = false;
-            double g = diff / (2.0 * (rx * r0[k].x + ry * r0[k].y + rz * r0[k].z) * (w[p] + w[q]));
-            pr[p].x += g * w[p] * r0[k].x; pr[p].y += g * w[p] * r0[k].y; pr[p].z += g * w[p] * r0[k].z;
-            pr[q].x -= g * w[q] * r0[k].x; pr[q].y -= g * w[q] * r0[k].y; pr[q].z -= g * w[q] * r0[k].z;
-        }
-        if (done) break;
-    }
-}
-__global__ void constrainPositions(int nc, const Cluster* cl, const double3* x, const double* invm, double3* xp) {
-    int c = blockIdx.x * blockDim.x + threadIdx.x; if (c >= nc) return;
-    Cluster C = cl[c];
-    if (C.water) { settle(C, x, invm, xp); return; }
-    double3 r0[3], pr[4]; double w[4];
-    for (int a = 0; a < C.na; a++) { pr[a] = xp[C.atom[a]]; w[a] = invm[C.atom[a]]; }
-    for (int k = 0; k < C.nc; k++) {
-        double3 a = x[C.atom[C.ca[k]]], b = x[C.atom[C.cb[k]]];
-        r0[k] = wrapv(a.x - b.x, a.y - b.y, a.z - b.z);
-    }
-    for (int it = 0; it < 200; it++) {
-        bool done = true;
-        for (int k = 0; k < C.nc; k++) {
-            int p = C.ca[k], q = C.cb[k];
-            const double3 rv_ = wrapv(pr[p].x - pr[q].x, pr[p].y - pr[q].y, pr[p].z - pr[q].z); double rx = rv_.x, ry = rv_.y, rz = rv_.z;
-            double diff = C.d2[k] - (rx * rx + ry * ry + rz * rz);
-            if (fabs(diff) > 2.0 * IC.tol * C.d2[k]) done = false;
-            double g = diff / (2.0 * (rx * r0[k].x + ry * r0[k].y + rz * r0[k].z) * (w[p] + w[q]));
-            pr[p].x += g * w[p] * r0[k].x; pr[p].y += g * w[p] * r0[k].y; pr[p].z += g * w[p] * r0[k].z;
-            pr[q].x -= g * w[q] * r0[k].x; pr[q].y -= g * w[q] * r0[k].y; pr[q].z -= g * w[q] * r0[k].z;
-        }
-        if (done) break;
-    }
-    for (int a = 0; a < C.na; a++) xp[C.atom[a]] = pr[a];
-}
 // v += (x'_c - x'_u)/dt, x = x'_c, the float copy the forces read; and the momentum sum for the centre-of-mass removal
 __global__ void finish(int n, double3* x, const double3* xp, const double3* xu, double3* v, const double* mass, const double* q, float4* posq,
                        double* mom, unsigned long long* step) {
@@ -240,12 +195,6 @@ __global__ void finish(int n, double3* x, const double3* xp, const double3* xu, 
     if ((threadIdx.x & 31) == 0) { atomicAdd(&mom[0], mx); atomicAdd(&mom[1], my); atomicAdd(&mom[2], mz); }
     if (i == 0) *step += 1;
 }
-__global__ void removeMomentum(int n, double3* v, double* mom, double invTotalMass) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return;
-    double3 u = v[i];
-    u.x -= mom[0] * invTotalMass; u.y -= mom[1] * invTotalMass; u.z -= mom[2] * invTotalMass; v[i] = u;
-}
-__global__ void zeroMomentum(double* mom) { if (threadIdx.x < 3) mom[threadIdx.x] = 0; }
 __global__ void kinetic(int n, const double3* v, const double* mass, double* ke) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     double e = 0;

@@ -570,24 +570,6 @@ __global__ void gateTK(T* o, const T* qkvg, int n, int Wd) {
   size_t i = t / Wd; int c = (int)(t % Wd);
   o[t] = fromF<T>(toF(o[t]) * sigm(toF(qkvg[i * 4 * Wd + 3 * Wd + c])));
 }
-// sigmoid(scale) * LN(x) + shift with scale/shift read at a row stride (a column slice), to T
-template <class TO, bool RAW = false>
-__global__ void adaLnStridedTK(const float* x, const float* scale, const float* shift, int ld, TO* out,
-                               size_t rows, int C) {
-  size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-  int lane = threadIdx.x & 31;
-  if (row >= rows) return;
-  const float* xr = x + row * C;
-  float s = 0;
-  for (int c = lane; c < C; c += 32) s += xr[c];
-  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
-  float mean = s / C, v = 0;
-  for (int c = lane; c < C; c += 32) { float d = xr[c] - mean; v += d * d; }
-  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
-  float inv = rsqrtf(v / C + ADA_EPS);
-  for (int c = lane; c < C; c += 32)
-    out[row * C + c] = fromF<TO>(ADA(scale[row * ld + c]) * ((xr[c] - mean) * inv) + shift[row * ld + c]);
-}
 // One row a block: act += y * sigmoid(gate) (if y), then out = sigmoid(scale) * LN(act) + shift,
 // scale/shift/gate read at their row strides. Fuses a residual add with the next adaptive LN.
 template <class TO, bool RAW = false>
@@ -627,49 +609,6 @@ __global__ void gatedAddAdaLnK(float* act, const float* y, const float* gate, in
     float n = (row[c] - mean) * inv;
     out[r * C + c] = fromF<TO>(ADA(scale[pr * lds + c]) * n + shift[pr * lds + c]);
     if (out2) out2[r * C + c] = fromF<TO>(ADA(scale2[pr * lds + c]) * n + shift2[pr * lds + c]);
-  }
-}
-// The same, a warp per row with float4 loads (C a multiple of 128): 68 rows of 768 are too
-// few for a block each to pay for its two block-wide reductions.
-template <class TO, bool RAW = false, int V = 6>
-__global__ void gatedAddAdaLnWarpK(float* act, const float* y, const float* gate, int ldg, const float* scale,
-                                   const float* shift, int lds, TO* out, int rows, int C) {
-  int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
-  if (r >= rows) return;
-  float4* a = (float4*)(act + (size_t)r * C);
-  float4 v[V];
-  float s = 0;
-#pragma unroll
-  for (int k = 0; k < V; ++k) {
-    int c4 = lane + k * 32;
-    float4 x = a[c4];
-    if (y) {
-      float4 yy = ((const float4*)(y + (size_t)r * C))[c4];
-      float4 g = ((const float4*)(gate + (size_t)r * ldg))[c4];
-      x.x += yy.x * sigm(g.x); x.y += yy.y * sigm(g.y); x.z += yy.z * sigm(g.z); x.w += yy.w * sigm(g.w);
-      a[c4] = x;
-    }
-    v[k] = x; s += x.x + x.y + x.z + x.w;
-  }
-  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
-  float mean = s / C, q = 0;
-#pragma unroll
-  for (int k = 0; k < V; ++k) {
-    float dx = v[k].x - mean, dy = v[k].y - mean, dz = v[k].z - mean, dw = v[k].w - mean;
-    q += dx * dx + dy * dy + dz * dz + dw * dw;
-  }
-  for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
-  float inv = rsqrtf(q / C + ADA_EPS);
-  if (!out) return;
-#pragma unroll
-  for (int k = 0; k < V; ++k) {
-    int c = (lane + k * 32) * 4;
-    float4 sc = *(const float4*)(scale + (size_t)r * lds + c), sh = *(const float4*)(shift + (size_t)r * lds + c);
-    TO* o = out + (size_t)r * C + c;
-    o[0] = fromF<TO>(ADA(sc.x) * ((v[k].x - mean) * inv) + sh.x);
-    o[1] = fromF<TO>(ADA(sc.y) * ((v[k].y - mean) * inv) + sh.y);
-    o[2] = fromF<TO>(ADA(sc.z) * ((v[k].z - mean) * inv) + sh.z);
-    o[3] = fromF<TO>(ADA(sc.w) * ((v[k].w - mean) * inv) + sh.w);
   }
 }
 // A block a row, one float4 a thread (C/4 threads), the row held in registers. TI: y, gate,
