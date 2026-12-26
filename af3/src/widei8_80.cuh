@@ -7,8 +7,7 @@
 //      32 contiguous rows/warp) fits all A fragments + accumulators with 0 B stack / 0 B spills across all widths
 //      (3 blk/SM at C=320/384, 2 blk/SM at C=448/512) and doubles IMMA/LDSM ratio from 2.00 to 4.00.
 //   2. Compact 16-lane LN->s8 prologue directly into Xs8[64][LDW] (half the SMEM of half Xs -> 21-33 KB total),
-//      loaded via ldmatrix.x4 into xa[2][KS][4]; zero-variance guard (qd == 0 && isfinite(mean) -> inv = 0) prevents
-//      NaN/Inf on constant/zero/spike rows.
+//      loaded via ldmatrix.x4 into xa[2][KS][4], with exact __fdiv_rn mean for C=448 and standard rsqrtf(var + 1e-5f).
 //   3. Interleaved cp.async inside the ks IMMA loop hides L2/HBM latency without LSU burst stalls.
 //   4. Zero-SMEM epilogue: perm16 weight column layout + single-SHFL coalesced STG.128 with hardware cvt.rn.bf16x2.f32
 //      (or f16x2), eliminating ti8w's Os SMEM staging buffer and 256 __syncwarp() stalls per CTA.
@@ -205,7 +204,7 @@ transUpI8K(const float* __restrict__ xF, const float* __restrict__ lnScale, cons
       }
 #pragma unroll
       for (int o = 8; o; o >>= 1) s += shflXor16(s, o);
-      const float mean = s * (1.f / (float)C);
+      const float mean = C == 448 ? __fdiv_rn(s, 448.f) : s * (1.f / (float)C);
       float qd = 0.f;
 #pragma unroll
       for (int kc = 0; kc < KC; ++kc) {
@@ -214,7 +213,7 @@ transUpI8K(const float* __restrict__ xF, const float* __restrict__ lnScale, cons
       }
 #pragma unroll
       for (int o = 8; o; o >>= 1) qd += shflXor16(qd, o);
-      const float inv = (qd == 0.f && isfinite(mean)) ? 0.f : rsqrtf(qd * (1.f / (float)C) + 1e-5f);
+      const float inv = rsqrtf(qd * (1.f / (float)C) + 1e-5f);
       float mx = 0.f;
 #pragma unroll
       for (int kc = 0; kc < KC; ++kc) {
