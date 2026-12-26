@@ -1,6 +1,7 @@
 // Per-fold overrides. A served request starts with a copy of the server defaults;
 // no request changes the loaded checkpoint or the defaults for the next one.
 #pragma once
+#include "../../cpp/featurise/confidence_mode.h"
 #include <cerrno>
 #include <charconv>
 #include <cmath>
@@ -12,6 +13,8 @@ struct InferenceOptions {
   double lmMask = 0, lmDropout = -1, msaMask = -1;
   int msaDepth = 0;
   bool distogram = false, distogramProbs = false, scores = false;
+  bool confidenceSeen = false;
+  lf::ConfidenceMode confidenceMode = lf::ConfidenceMode::Full;
 
   bool overrides() const {
     return lmMask > 0 || lmDropout >= 0 || msaMask >= 0 || msaDepth;
@@ -34,6 +37,7 @@ struct InferenceOptions {
     const auto eq = arg.find('=');
     const std::string key = arg.substr(0, eq);
     const std::string value = eq == std::string::npos ? "" : arg.substr(eq + 1);
+    if (key == "--confidence") return lf::parseFoldConfidence(value, confidenceMode, confidenceSeen) ? 1 : -1;
     if (key == "--msa-max-depth") {
       const char* end = value.data() + value.size();
       auto r = std::from_chars(value.data(), end, msaDepth);

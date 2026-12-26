@@ -175,7 +175,8 @@ than fetched. Folds are byte-identical either way.
 |---|---|---|
 | `--model=<model>` | `af3` | the checkpoint (see [Models](#models)) |
 | `--out=<path>` | `fold.pdb` | a `.cif` name writes mmCIF |
-| `--samples=N` | 1 | diffusion samples per seed, ranked by AlphaFold 3's ranking score |
+| `--samples=N` | 1 | diffusion samples per seed, ranked by AlphaFold 3's ranking score unless `--confidence=none` |
+| `--confidence=full\|summary\|none` | `full` | `summary` omits the detailed JSON while keeping the summary, ranking and pLDDT values in the structure. `none` requires one GPU and skips scoring and ranking. It writes all samples with zero B-factors and uses the first for `--out` and trunk exports. Affinity requires scoring. Use a fresh output prefix. |
 | `--seed=N`, `--seeds=a,b,c` | the job's `modelSeeds`, else 42 | every seed is folded, each with its own trunk where that depends on the seed (as with a deep alignment) |
 | `--recycles=N` | 3 | trunk recycles (N+1 passes; N for Chai-1) |
 | `--recycle-tolerance=<A>` | off | stop recycling once two consecutive passes move the predicted distances by less than this RMS |
@@ -224,7 +225,7 @@ the total launch count was correct.
   three folds in 1.0 s where three commands take 2.4. A line that fails is reported and skipped, and the batch exits 1.
 - `--serve=<dir> [--model=<model>]` stays up with that model's weights on the device (stop it with Ctrl-C);
   `./cf-af3 --server=<dir> --job=... --out=...` folds 6MRR on it in about 0.2 s a command.
-- A batch line or a served job may set `--samples`, `--steps`, `--recycles`, `--seed(s)`, sampler flags, `--sigma-max`,
+- A batch line or a served job may set `--confidence`, `--samples`, `--steps`, `--recycles`, `--seed(s)`, sampler flags, `--sigma-max`,
   `--defaults`, `--af3-defaults`, `--msa-draw`, `--recycle-tolerance`, `--save-*`, `--chai-second-order`, `--motif`
   and `--frames`. The outputs are byte-identical to folding each input alone.
 - One exception, for both: later folds in a process count about 1 GB less room than the first. An input just under the
@@ -233,7 +234,9 @@ the total launch count was correct.
 
 ## Output
 
-For `--out=fold.pdb`:
+With `--out=fold.pdb` and the default `--confidence=full`, the following files are available.
+For CIF inputs and JSON jobs with `--prepared`, both `summary` and `none` stage the sample CIFs in a temporary directory.
+`summary` also stages both confidence JSON files per sample until the frontend restores the original chain IDs.
 
 | file | |
 |---|---|
