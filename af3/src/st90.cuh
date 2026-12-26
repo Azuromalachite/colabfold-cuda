@@ -1,5 +1,5 @@
 // st90.cuh - Hopper (sm_90a) single-track attention (D=24, H=16) with half pair logits (pre-scaled by log2e).
-// 1 WG/CTA (128 threads), 64 query rows, 3-stage TMA bias {64,64,1} SW128 + cp.async K/V into SW64 [64][32],
+// 1 WG/CTA (128 threads), 64 query rows, 3 stages by TMA: the bias {64,64,1} SW128, K and V {24,64} into SW64 [64][32],
 // K[:,24..31]=0, V[:,24..31]=1.0h so m64n32k16 computes O[24] and softmax denominator l in one WGMMA.
 #pragma once
 #include <cuda.h>

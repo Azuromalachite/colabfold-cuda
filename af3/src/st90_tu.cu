@@ -14,6 +14,7 @@ constexpr int BYTES  = BARS + NST * 8 + 1024; // 50,200 B -> up to 4 CTAs/SM
 
 struct Params {
   CUtensorMap mb;            // half pair logits [n][n][16], pre-scaled by log2e, SW128 {64,64,1}
+  CUtensorMap mkv;           // qkvg as [n][4 * Wd], SW64 {24, 64}: a head's 64 keys or values, the padding columns of a stage untouched
   const half* qkvg;          // [n][4 * Wd], Wd = 16 * 24 = 384
   const float* qBias;        // [Wd]
   half* out;                 // [n][Wd]
@@ -45,6 +46,11 @@ static __device__ __forceinline__ void tma3(uint32_t dst, const CUtensorMap* m, 
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes "
                "[%0], [%1, {%3, %4, %5}], [%2];\n"
                :: "r"(dst), "l"(m), "r"(su(b)), "r"(x), "r"(y), "r"(z) : "memory");
+}
+static __device__ __forceinline__ void tma2(uint32_t dst, const CUtensorMap* m, uint64_t* b, int x, int y) {
+  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes "
+               "[%0], [%1, {%3, %4}], [%2];\n"
+               :: "r"(dst), "l"(m), "r"(su(b)), "r"(x), "r"(y) : "memory");
 }
 static __device__ __forceinline__ void ldsm4x(uint32_t (&r)[4], uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -145,6 +151,18 @@ __global__ void __launch_bounds__(128, 4) st90K(const __grid_constant__ Params p
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
   asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 
+  // A stage: the tile's bias, and its keys and values in one copy each. The first three are asked for before the queries are read.
+  auto issueStage = [&](int t) __attribute__((always_inline)) {
+    if (tid != 0) { return; }
+    const int s = t % NST;
+    const uint32_t st = smBase + (uint32_t)(s * STG);
+    barExpect(full + s, BIAS_B + 2u * 64u * D * 2u);
+    tma3(st, &p.mb, full + s, t * BK, q0, h);
+    tma2(st + BIAS_B, &p.mkv, full + s, Wd + h * D, t * BK);
+    tma2(st + BIAS_B + KV_B, &p.mkv, full + s, 2 * Wd + h * D, t * BK);
+  };
+  for (int t = 0; t < NST && t < tiles; ++t) issueStage(t);
+
   // Load Q[64][24] into registers qa[2][4], adding qBias and pre-scaling by scale * log2e.
   const float qs = p.scale * 1.4426950408889634f;
   const int r0 = q0 + warp * 16 + g, r1 = r0 + 8;
@@ -160,38 +178,6 @@ __global__ void __launch_bounds__(128, 4) st90K(const __grid_constant__ Params p
   qa[1][0] = loadQ2(r0, 16 + 2 * tig); qa[1][1] = loadQ2(r1, 16 + 2 * tig);
   qa[1][2] = 0u;                       qa[1][3] = 0u;
 
-  const int idx0_r = tid / 3, idx0_c = tid - idx0_r * 3;
-  const uint32_t sw0 = (uint32_t)(idx0_r * 64 + ((idx0_c ^ ((idx0_r >> 1) & 3)) << 4));
-  const int idx1_r = (tid + 128) / 3, idx1_c = (tid + 128) - idx1_r * 3;
-  const uint32_t sw1 = (uint32_t)(idx1_r * 64 + ((idx1_c ^ ((idx1_r >> 1) & 3)) << 4));
-
-  auto issueStage = [&](int t) __attribute__((always_inline)) {
-    const int s = t % NST;
-    const uint32_t st = smBase + (uint32_t)(s * STG);
-    const uint32_t stK = st + BIAS_B, stV = stK + KV_B;
-    if (tid == 0) {
-      barExpect(full + s, BIAS_B);
-      tma3(st, &p.mb, full + s, t * BK, q0, h);
-    }
-    {
-      const int j = t * BK + idx0_r;
-      const int bytes = (j < n) ? 16 : 0;
-      const half* kg = p.qkvg + (size_t)(j < n ? j : 0) * ld + Wd + h * D + idx0_c * 8;
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(stK + sw0), "l"(kg), "r"(bytes) : "memory");
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(stV + sw0), "l"(kg + Wd), "r"(bytes) : "memory");
-    }
-    if (tid < 64) {
-      const int j = t * BK + idx1_r;
-      const int bytes = (j < n) ? 16 : 0;
-      const half* kg = p.qkvg + (size_t)(j < n ? j : 0) * ld + Wd + h * D + idx1_c * 8;
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(stK + sw1), "l"(kg), "r"(bytes) : "memory");
-      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(stV + sw1), "l"(kg + Wd), "r"(bytes) : "memory");
-    }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-  };
-
-  issueStage(0);
-  if (tiles > 1) issueStage(1);
 
   float o[16];
 #pragma unroll
@@ -203,21 +189,7 @@ __global__ void __launch_bounds__(128, 4) st90K(const __grid_constant__ Params p
     constexpr int N = decltype(widthTag)::value;
     constexpr bool IS_LAST = decltype(lastTag)::value;
     const int s = t % NST;
-    if (t + 2 < tiles) {
-      if (t > 0) {                        // (the stage's bias was read by ldmatrix: ordered before the TMA load over it)
-        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-        __syncthreads();
-      }
-      issueStage(t + 2);
-      asm volatile("cp.async.wait_group 2;\n" ::: "memory");
-    } else if (t + 1 < tiles) {
-      asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-    } else {
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-    }
     barWait(full + s, (uint32_t)(t / NST) & 1u);
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-    __syncthreads();
 
     const uint32_t st = smBase + (uint32_t)(s * STG);
     const uint32_t stK = st + BIAS_B, stV = stK + KV_B;
@@ -283,6 +255,11 @@ __global__ void __launch_bounds__(128, 4) st90K(const __grid_constant__ Params p
     wgCommit();
     wgWait0();
     fenceF(o);
+    if (t + NST < tiles) {                // (the stage was read by ldmatrix and the products: ordered before the copies over it)
+      asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+      __syncthreads();
+      issueStage(t + NST);
+    }
   };
 
 #pragma unroll 1
@@ -320,6 +297,13 @@ void tu_run(const half* qkvg, const float* qBias, const half* pl, size_t plHead,
     CUresult r = lf_tu::tmaEncoder()(&p.mb, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, const_cast<half*>(pl),
                                      dims, strides, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
                                      CU_TENSOR_MAP_SWIZZLE_128B, bL2, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (r != CUDA_SUCCESS) { fprintf(stderr, "st90: cuTensorMapEncodeTiled err %d\n", (int)r); exit(1); }
+  }
+  {
+    const cuuint64_t dims[2] = { (cuuint64_t)(4 * heads * D), (cuuint64_t)n }, strides[1] = { (cuuint64_t)(4 * heads * D) * 2 };
+    const cuuint32_t box[2] = { (cuuint32_t)D, (cuuint32_t)BK }, es[2] = { 1u, 1u };
+    CUresult r = lf_tu::tmaEncoder()(&p.mkv, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 2, const_cast<half*>(qkvg), dims, strides, box, es,
+                                     CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "st90: cuTensorMapEncodeTiled err %d\n", (int)r); exit(1); }
   }
   p.qkvg = qkvg; p.qBias = qBias; p.out = out;
