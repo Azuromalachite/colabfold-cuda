@@ -586,7 +586,8 @@ void launch(int C, bool use8W,
             const half* t2, void* pair,
             int L, int Lp, RectDesc rm, int K, unsigned* ovf, cudaStream_t stream) {
   if (!tmW) return;
-  const size_t rows = rm.J ? rm.size : (size_t)Lp * (size_t)Lp;
+  size_t rows = rm.J ? rm.size : (size_t)Lp * (size_t)Lp;
+  if (!rm.J && L > 0 && L < Lp) rows = (size_t)(L - 1) * Lp + L;
   P16* p16 = reinterpret_cast<P16*>(pair);
   const size_t sm = smemBytes(C);
   auto go4 = [&](auto cTag, auto mbTag) {
