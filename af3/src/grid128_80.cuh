@@ -35,7 +35,7 @@
 #endif
 
 #ifndef LF_GRID128_I8_SM80
-#define LF_GRID128_I8_SM80 1
+#define LF_GRID128_I8_SM80 0      // (off: under --fp8 slower than the fused 16-bit kernels of pairfuse80.cuh, FASTER.md)
 #endif
 
 namespace grid128_80 {

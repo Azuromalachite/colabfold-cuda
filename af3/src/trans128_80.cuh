@@ -25,7 +25,7 @@ typedef unsigned long long size_t;
 #endif
 
 #ifndef LF_TRANS128_I8_SM80
-#define LF_TRANS128_I8_SM80 1
+#define LF_TRANS128_I8_SM80 0      // (off: see grid128_80.cuh)
 #endif
 
 namespace trans128_80 {
