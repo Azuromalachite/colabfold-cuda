@@ -270,7 +270,7 @@ __global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(con
   }
   auto syncAct = [&]() {
     if (nAct == 5) __syncthreads();
-    else asm volatile("bar.sync 1, %0;\n" :: "r"(nAct * 128) : "memory");
+    else asm volatile("barrier.cta.sync 1, %0;\n" :: "r"(nAct * 128) : "memory");
   };
   syncAct();
   if (tid == 0) {
