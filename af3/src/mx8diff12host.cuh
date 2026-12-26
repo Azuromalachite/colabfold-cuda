@@ -77,6 +77,17 @@ inline bool runLinear(const half* X, half* Y, size_t rows, int inK, int outN, co
   return launchGemm(x8, sfX, we->w8, we->sf, Y, M, outN, inK, Mp, we->Np, outN, alpha, ovf, STREAM);
 }
 
+#if LF_DT_QKV12
+inline bool runQkv16(const half* x, half* y, size_t rows, int K, int N, const std::string& wName) {
+  static LF_TLS int asked = 0;      // (ready() loads kernels: not inside a capture)
+  if (ccOf() != 120 || rows > 7100 || SCRATCH_DIRECT || !bf16Kernels() || ptc::f16WeightDropBits(3) != 0 || (((uintptr_t)x | (uintptr_t)y) & 15) ||
+      lenW(wName) != (size_t)K * N || (!asked && capturingNow())) return false;
+  asked = 1;
+  if (!takesQkv16((int)rows, N, K) || !roomFor((size_t)K * N * 2)) return false;      // (a second copy of the weight, 113 MB over the 24 blocks)
+  return launchQkv16(x, ptc::kMajor(Wh(wName), K, N), y, (int)rows, N, K, STREAM);
+}
+#endif
+
 // Hybrid QKVg: Q+K (cols [0 .. 2*Wd)) run in exact FP16 (CUBLAS_COMPUTE_32F, mirroring Hopper AF3_QKV_HYB),
 // while V+G (cols [2*Wd .. 4*Wd)) run on MXFP8 with row stride 4*Wd (zero weight copies, zero output copies).
 inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, const std::string& wqName) {
@@ -104,32 +115,41 @@ inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, 
   return launchGemm(x8, sfX, weVG->w8, weVG->sf, qkvg + nHalf, M, nHalf, C, Mp, weVG->Np, ldy, 1.f, ovf, STREAM);
 }
 
-// Fused FFW (standard 2-way SwiGLU, !up): quantF16(tn) -> mx8UpSwigluK -> mx8DiffGemmK(Down).
-// Eliminates wide[M, 2*I], gated[M, I], swigluK, and quantF16K(gated).
-inline bool runFusedFfw(const half* tn, half* proj, size_t rows, int C, int I,
-                        const std::string& w1Name, const std::string& w2Name) {
+// What a fused FFW of this call needs, its input's buffers with them. false: this path does not take the call.
+struct FfwPlan { const WEntry *up, *down; uint8_t* x8; uint32_t* sfX; unsigned* ovf; };
+inline bool planFfw(FfwPlan& p, const half* tn, const half* proj, size_t rows, int C, int I, const std::string& w1Name, const std::string& w2Name) {
   if (!active() || (DT_FORK && STREAM == sideStream().s) || rows < 64 ||
       C <= 0 || (C & 127) != 0 || I <= 0 || (I & 127) != 0 || !tn || !proj ||
       (((uintptr_t)tn | (uintptr_t)proj) & 15) ||
       lenW(w1Name) != (size_t)C * 2 * I || lenW(w2Name) != (size_t)I * C)
     return false;
-  unsigned* ovf = nullptr;
-  if (!ensureReady(ovf)) return false;
-  const half* w1Ptr = Wh(w1Name);
-  const half* w2Ptr = Wh(w2Name);
-  const WEntry* we1 = packedWeight(w1Ptr, C, 2 * I, 2 * I, 0, 1);
-  const WEntry* we2 = packedWeight(w2Ptr, I, C, C, 0, 0);
-  if (!we1 || !we2) return false;
-  const int M = (int)rows;
-  const int Mp = (M + 127) & ~127;
-  uint8_t* x8 = scratch<uint8_t>("dt.mx8x", (size_t)M * C);
-  uint32_t* sfX = scratch<uint32_t>("dt.mx8sfx", (size_t)(C >> 7) * Mp);
-  uint8_t* g8 = scratch<uint8_t>("dt.mx8g", (size_t)M * I);
-  uint32_t* sfG = scratch<uint32_t>("dt.mx8sfg", (size_t)(I >> 7) * Mp);
-  fl90::PV_HACC_USED = true;
-  quantF16(tn, x8, sfX, M, Mp, C, ovf, STREAM);
-  if (!launchUpSwiglu(x8, sfX, we1->w8, we1->sf, g8, sfG, M, I, C, Mp, we1->Np, ovf, STREAM)) return false;
-  return launchGemm(g8, sfG, we2->w8, we2->sf, proj, M, C, I, Mp, we2->Np, C, 1.f, ovf, STREAM);
+  if (!ensureReady(p.ovf)) return false;
+  p.up = packedWeight(Wh(w1Name), C, 2 * I, 2 * I, 0, 1);
+  p.down = packedWeight(Wh(w2Name), I, C, C, 0, 0);
+  if (!p.up || !p.down) return false;
+  p.x8 = scratch<uint8_t>("dt.mx8x", rows * C);
+  p.sfX = scratch<uint32_t>("dt.mx8sfx", (size_t)(C >> 7) * ((rows + 127) & ~(size_t)127));
+  return true;
+}
+
+// Fused FFW (standard 2-way SwiGLU, !up): quantF16(tn) -> mx8UpSwigluK -> mx8DiffGemmK(Down).
+// Eliminates wide[M, 2*I], gated[M, I], swigluK, and quantF16K(gated).
+// quantized: the adaptive LayerNorm has written planFfw's x8 and sfX itself, and tn holds nothing.
+inline bool runFusedFfw(const half* tn, half* proj, size_t rows, int C, int I,
+                        const std::string& w1Name, const std::string& w2Name, bool quantized = false) {
+  FfwPlan p;
+  bool ok = planFfw(p, tn, proj, rows, C, I, w1Name, w2Name);
+  if (ok) {
+    const int M = (int)rows, Mp = (M + 127) & ~127;
+    uint8_t* g8 = scratch<uint8_t>("dt.mx8g", (size_t)M * I);
+    uint32_t* sfG = scratch<uint32_t>("dt.mx8sfg", (size_t)(I >> 7) * Mp);
+    fl90::PV_HACC_USED = true;
+    if (!quantized) quantF16(tn, p.x8, p.sfX, M, Mp, C, p.ovf, STREAM);
+    ok = launchUpSwiglu(p.x8, p.sfX, p.up->w8, p.up->sf, g8, sfG, M, I, C, Mp, p.up->Np, p.ovf, STREAM) &&
+         launchGemm(g8, sfG, p.down->w8, p.down->sf, proj, M, C, I, Mp, p.down->Np, C, 1.f, p.ovf, STREAM);
+  }
+  if (!ok && quantized) { fprintf(stderr, "diffusion: the 8-bit transition did not take the input written for it\n"); lfExit(1); }
+  return ok;
 }
 }  // namespace mx8df12
 #endif
