@@ -2171,6 +2171,7 @@ inline LF_TLS GridQ8 GRID_Q8;
 #ifndef LF_GRID_VT16
 #define LF_GRID_VT16 1
 #endif
+#include "gridinp12.cuh"
 template <int WARPS, int NCI = 64, int C = 128, int MT = 1>
 void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb, half* out,
               int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap,
@@ -2179,7 +2180,7 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
   size_t smem = gridInSmem(WARPS, NCI, C);
   // v in flash8's transposed form, 16 bytes at a time (whole grid rows, each padded to 16 keys)
   constexpr bool V16 = LF_GRID_VT16 && C == 128 && WARPS == 8 && NCI == 64 && MT == 1;
-  const bool vt16 = V16 && vt8 && kv8 && (ccOf() == 89 || ccMajor() == 12) && n >= 240 && q0 % n == 0 && rows % n == 0 && wlo % n == 0;
+  const bool vt16 = V16 && vt8 && kv8 && (ccOf() == 89 || ccMajor() == 12) && n >= gp12::minTokens() && q0 % n == 0 && rows % n == 0 && wlo % n == 0;
   const unsigned blocksIn = vt16 ? (unsigned)((rows / n * (((size_t)n + 15) / 16) + WARPS - 1) / WARPS) : (unsigned)((rows + R - 1) / R);
   // q, k and v alone where the output projection makes the gate (go12, flash.cuh)
   constexpr bool NG = LF_GATE_OUT_SM12 && C == 128 && NCI == 64 && MT == 1;
@@ -2211,6 +2212,10 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
   using F = std::false_type; using T = std::true_type;
   auto go2 = [&](auto pt, auto H) {
     if constexpr (NG && std::is_same_v<decltype(pt), P16>) if (noGate) {
+#if LF_GRID_IN_P12
+      if constexpr (V16 && !decltype(H)::value)
+        if (vt16 && GRID_Q8.qs != 0.f && gp12::run(pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi, GRID_Q8.qs)) { GRID_Q8.done = true; return; }
+#endif
       if constexpr (V16) if (vt16) { go1(pt, H, T{}, T{}); return; }
       go1(pt, H, F{}, T{});
       return;
