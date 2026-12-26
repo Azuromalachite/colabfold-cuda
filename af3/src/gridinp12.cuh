@@ -18,7 +18,7 @@ template <bool BIAS>
 __global__ void __launch_bounds__(WARPS * 32, 2) gridInPK(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ Wq, uint8_t* __restrict__ out, uint8_t* __restrict__ k8, uint8_t* __restrict__ vt8,
     int n, int row0, int rows, bool tr, const half* __restrict__ Wb, half* __restrict__ bias, int heads, int stride, bool swap, float q8s) {
-#if LN8_DEVICE
+#if LF_GRID_IN_P12 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200      // (not LF_LN8's switch: this kernel has no other form)
   constexpr int NTH = WARPS * 32, KS = C / 16, CHUNKS = 3 * WQ / NC, ITEMS = CHUNKS + (BIAS ? 1 : 0);
   extern __shared__ __align__(16) unsigned char smem[];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
@@ -176,9 +176,9 @@ __global__ void __launch_bounds__(WARPS * 32, 2) gridInPK(const __nv_bfloat16* _
 #endif
 }
 // tokens from which v is written transposed (vt8): gridInK's 240, where a grid row's last tile of 16 costs it less than the pass it saves. gridInPK pads
-// nothing and transposes on the way: from 96 (3-5% of a pair block at 100 to 239 tokens; 64 loses 3%)
+// nothing and transposes on the way: from 96 (2-5% of a pair block at 100 to 239 tokens; 64 loses 3%)
 #if LF_GRID_IN_P12
-inline int minTokens() { return ccOf() == 120 && gemm16Sms() < 114 && !lfmath::allowApprox() ? 96 : 240; }
+inline int minTokens() { return ccOf() == 120 && gemm16Sms() < 114 && !lfmath::allowApprox() && gridQ8Built() ? 96 : 240; }
 #else
 inline int minTokens() { return 240; }
 #endif
