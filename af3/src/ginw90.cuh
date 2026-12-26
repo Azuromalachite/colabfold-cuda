@@ -1939,6 +1939,7 @@ void launchPackF16TU(const half* Wq, const half* Wb, half* w16, int C, int NQ, i
 void launchPackE4TU(const half* Wq, const half* Wb, uint8_t* w8, unsigned* mx, int C, int NQ, int heads, int secPad, size_t eQ, size_t eQp, bool k8q8, cudaStream_t stream);
 void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, cudaStream_t stream);
 void launchF16TurnTU(int C, unsigned grid, const Params& p, cudaStream_t stream);      // (ginw90pp.cuh)
+void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStream_t stream);          // (ginw90many.cuh)
 void launchF16_128TU(int C, unsigned grid, const Params& p, cudaStream_t stream);
 void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Params& p, cudaStream_t stream);
 void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, cudaStream_t stream);
@@ -1946,6 +1947,9 @@ void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, cudaStream
 
 #if !defined(LF_GINW90_TU)
 
+#if !defined(LF_GINW3)
+#define LF_GINW3 1                       // (ginw90many.cuh; 0: ginw90K256 at every size)
+#endif
 struct PackedW {
   uint8_t* w8 = nullptr;
   unsigned* mx = nullptr; // [0] = mxQ, [1] = mxB
@@ -2084,6 +2088,17 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     }
     const unsigned grid = (unsigned)std::min(p.tiles, tri90::smCount());
     static const bool pp = true;
+#if LF_GINW3 && defined(LF_AF3_MAIN_TU)
+    // three consumer warpgroups where they were as fast or faster on an H100 SXM: at every length to 320 channels, from 400 tokens at 384, from
+    // 700 above (448 channels at 400: +5%)
+    if (k8q8 && rows >= (C <= 320 ? (size_t)0 : C == 384 ? (size_t)400 * 400 : (size_t)700 * 700)) {
+      p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pw.w8, {(uint64_t)C, (uint64_t)NQ, 1},
+                          {(uint64_t)C, (uint64_t)NQ * C}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+      const int t64 = kvPack ? n * ((n + 63) / 64) : (int)((rows + 63) / 64);      // (its warpgroups take 64 rows each: three a tile)
+      launchE4_ManyTU(C, (unsigned)std::min((t64 + 2) / 3, tri90::smCount()), kvPack != nullptr, p, STREAM);
+      return true;
+    }
+#endif
     launchE4_256TU(C, grid, k8q8, pp, p, STREAM);
     return true;
   }

@@ -468,6 +468,10 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #417 (`LF_AF2_OPM12`, off) | R; CZ's review | RTX 50, PRO 6000, AlphaFold 2, 512 residues up | The outer product mean in one block-scaled 8-bit kernel. New arithmetic in default runs: off until it is scored. |
 | #418 (`LF_MX8_HYBTRANS12`, off) | R | RTX 50, PRO 6000, 128 and 256 channels | A pair transition with an 8-bit first layer and an exact 16-bit second one. By the pull request -1.1 to -1.8% on an RTX PRO 6000. Off until it is scored. |
 | #419 (`LF_TC5_GLU_WIDE`) | R | B200, 256 to 512 channels, 128 tokens up | The wide pair transition as one kernel over two blocks. The norm is taken in f32 and rounded to FP16, as on the other cards; the old B200 kernel folded it into the weights, so results there change beyond the last digit. |
+| #421 (`LF_TC5_GRID128`) | R | B200, 128 channels | The pair attention's input projection over two blocks, the weights split between them. Meant to give the old bytes: a row's sum is put back in the old order on top of the pull request. |
+| `ginw90many.cuh` (`LF_GINW3`) | PLUMB | Hopper, 256 to 512 channels, `--fp8` | The wide attention's 8-bit input projection on three warpgroups. Only a seventh of the old kernel's time was the products. Same bytes. The kernel at 1,000 tokens: Protenix-2's 256 channels -13%, OpenDDE's 384 -8%, Mol-1's 320 -7% and 448 -5%; four warpgroups were no better. |
+| `st90_tu.cu` | PLUMB, after WARP's `singleAttn90K` | Hopper, models with 16 single-track heads | The single track's attention fetches its keys and values in block copies, and before its queries. Same bytes at 64 to 4,096 tokens; the kernel is 4 to 7% faster, 20% at 600 and 800. |
+| `qkvg90_tu.cu` | CZ | Hopper, AlphaFold 2 | #398's consumer barrier in the form that allows other warpgroups to be elsewhere. No fault was seen. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
