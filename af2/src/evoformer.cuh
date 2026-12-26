@@ -451,6 +451,12 @@ inline float msaRowVScale(int L, int H, int D) {
   static const bool hopper = hopperKernels();
   return hopper ? fl90::gated4x4VScale(L, H, D) : 1.f;
 }
+#ifndef LF_TC5_AF2_ATTN
+#define LF_TC5_AF2_ATTN 1
+#endif
+#if LF_TC5_AF2_ATTN && defined(LF_FLASH90_LINKED)
+#include "tc5af2attnhost.cuh"
+#endif
 // the MSA16 stack's row (NB false: the pair bias) and column (NB: none) attention, bf16 out, with the pair track's
 // speculative softmax (flashGrid2R's SPEC), and the row attention its 64-key tiles where an SM holds two blocks of them
 // (flash2RWideKeysFor: unless 48-key tiles pad n meaningfully less). A100, 1,000 residues, 508 rows: the row attention 914 -> 862 ms, the column 524 -> 511 (64 keys
@@ -474,6 +480,17 @@ inline void msaFlash(const half* qkvg, const half* bias, int stride, B16* o, int
     }
   }
   if (vScale != 1.f) { fprintf(stderr, "af2 msa row attention: scaled V and no kernel for it\n"); lfExit(1); }
+#if LF_TC5_AF2_ATTN && defined(LF_FLASH90_LINKED)
+  if constexpr (!NB) {
+    if (tc5af2attn::tryRow<B16>(qkvg, bias, stride, o, n, heads, rows, scale,
+                                rowStride, posStride, outRowStride, outPosStride, vScale))
+      return;
+  } else {
+    if (tc5af2attn::tryCol<B16>(qkvg, o, n, heads, rows, scale,
+                                rowStride, posStride, outRowStride, outPosStride))
+      return;
+  }
+#endif
   // (NEON's: a Hopper card's flash90 for the columns too, in the MSA's strided layout, and for rows of an f16 output)
   static const bool msaFl90 = hopperKernels();
   if constexpr (NB) {
@@ -2654,6 +2671,10 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
         gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12, vt8);
     half* o = scratch<half>("fatt.o", pairs * Wp);
     if (f8) flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + pairs * Wp, bias, stride, o, L, H, L, scale, nullptr, -1, vt8 != nullptr);
+#if LF_TC5_AF2_ATTN && defined(LF_FLASH90_LINKED)
+    else if (!mask && !FLASH_QHI && w.Dp == 32 && !fl90::GATE_OUT.in &&
+             tc5af2attn::tryRow<half>(qkvg, bias, stride, o, L, H, (size_t)L, scale, 0, 0, 0, 0, 1.f)) {}
+#endif
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, 0, L, tr, scale);
     if (gout90::FUSE_GIN.want) {
       if (!tr && fl90::GATE_OUT.want && fl90::GATE_OUT.att && !f8 && PAIR16 && gridbias90::enabled()) {
