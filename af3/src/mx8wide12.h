@@ -9,7 +9,7 @@
 //   2 : active ONLY in `--fp8 --approx` (keeps `default` bit-exact)
 #pragma once
 #ifndef LF_MXFP8_WIDE_SM12
-#define LF_MXFP8_WIDE_SM12 0
+#define LF_MXFP8_WIDE_SM12 1      // (FoldBench, RTX PRO 6000, default mode, two seeds: on for the four models that passed, MXFP8_WIDE_MODEL)
 #endif
 #if LF_MXFP8_WIDE_SM12
 #include <cstdint>

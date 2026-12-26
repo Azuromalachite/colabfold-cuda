@@ -462,6 +462,7 @@ static int foldMain(int argc, char** argv) {
   {
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
     MXFP8_MODEL = m == "openbind0" || m == "boltz2" || m == "rosettafold3";
+    MXFP8_WIDE_MODEL = m == "intellifold2" || m == "chai1" || m == "protenix2" || m == "mol1";
   }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
   printf("loaded %zu entries in %.1f s; %d tokens\n", M.index.size(),

@@ -104,7 +104,7 @@ inline int chunkRows(size_t prs, int K, int N, bool isOut) {
 }
 
 inline bool canPairIn(const std::string& pre, const float* pair, int n, int C, int Wd, int heads, size_t pairs) {
-  if (!PAIR16 || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
+  if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
   if (C < LF_MXFP8_GRID_MIN_C || !supportedK(C) || Wd <= 0 || (4 * Wd) % 64 != 0) return false;
   if (heads <= 0 || heads > 16 || n <= 0 || pairs < 16384 || pairs > (size_t)UINT32_MAX) return false;
@@ -123,7 +123,7 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
                           const half* Wqkvg, const float* gateBias, half* qkvgOut,
                           int n, size_t r0, size_t rows, int C, int Wd, bool tr) {
   const size_t prs = rows * (size_t)n;
-  if (!PAIR16 || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
+  if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
   if (C < LF_MXFP8_GRID_MIN_C || !supportedK(C) || Wd <= 0 || (4 * Wd) % 64 != 0) return false;
   if (!pair || !lnScale || !lnOffset || !Wqkvg || !qkvgOut || prs == 0 || prs > (size_t)UINT32_MAX) return false;
@@ -150,7 +150,7 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
 
 inline bool runGridInAct(const std::string& pre, const half* act, const half* Wqkvg,
                          const float* gateBias, half* qkvgOut, size_t prs, int C, int Wd) {
-  if (!fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
+  if (!MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
   if (ccOf() == 121 && C < 320) return false;  // Gate-0 GB10: ACT C=256 is 0.93x (PairIn still wins 1.5x!)
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
   if (C < LF_MXFP8_GRID_MIN_C || !supportedK(C) || Wd <= 0 || (4 * Wd) % 64 != 0) return false;
@@ -178,7 +178,7 @@ inline bool runGridInAct(const std::string& pre, const half* act, const half* Wq
 inline bool runGridOutTrChunk(const std::string& pre, const P16* g16, const half* Wout,
                               float* pairRaw, int C, int Wd, int n, size_t r0, size_t rows) {
   const size_t prs = rows * (size_t)n;
-  if (!PAIR16 || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
+  if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
   if (C < LF_MXFP8_GRID_MIN_C || C <= 0 || (C % 64) != 0 || !supportedK(Wd)) return false;
   if (!g16 || !Wout || !pairRaw || n <= 0 || rows == 0 || rows >= (size_t)n) return false;

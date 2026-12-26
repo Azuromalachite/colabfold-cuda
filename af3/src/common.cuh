@@ -2357,6 +2357,9 @@ inline bool fp8Denoiser() { return fp8TriHopper() && !DENOISER16; }
 // A model FoldBench has passed on an RTX PRO 6000 with the block-scaled FP8 denoiser and outer product (mx8diff12, opmfused12): OpenBind-0,
 // Boltz-2 and RosettaFold3. Set as DENOISER16 is
 inline bool MXFP8_MODEL = false;
+// ...and one it has passed with the wide pair track's (mx8wide12, mx8grid12, mx8triout12): IntelliFold-2, Chai-1, Protenix-2 and Mol-1.
+// Not OpenDDE: its mean DockQ moved by -0.009 [-0.037, +0.009]
+inline bool MXFP8_WIDE_MODEL = false;
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();

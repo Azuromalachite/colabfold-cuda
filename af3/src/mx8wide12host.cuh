@@ -148,7 +148,7 @@ inline size_t chunkRows2P(size_t rows, int C, int I) {
 }
 
 inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre) {
-  if (!PAIR16 || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
+  if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
 #if LF_MXFP8_WIDE_SM12 == 2
   if (!lfmath::allowApprox()) return false;
 #endif

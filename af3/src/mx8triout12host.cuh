@@ -90,7 +90,7 @@ inline bool run(const __nv_bfloat16* prod, const float* cnScale, const float* cn
                 const half* Wout, const half* t2, float* pair,
                 int L, int Lp, RectMap rm, int K) {
   static_assert(C == 256 || C == 320 || C == 384 || C == 448 || C == 512, "wide C");
-  if (!PAIR16 || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
+  if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
 #if LF_MXFP8_TRIOUT_SM12 == 2
   if (!lfmath::allowApprox()) return false;
 #endif
