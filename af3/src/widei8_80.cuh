@@ -49,7 +49,7 @@ __device__ __forceinline__ void mmaS8(int (&d)[4], const uint32_t (&a)[4], uint3
 __device__ __forceinline__ void ldsm4U32(uint32_t (&r)[4], uint32_t a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 #else
   (void)r; (void)a;
 #endif
