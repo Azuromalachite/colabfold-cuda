@@ -82,11 +82,12 @@ template <class PT> __device__ __forceinline__ void pairSt2(float* p, size_t i, 
 #ifndef LN_ROWS_IN_FLIGHT
 #define LN_ROWS_IN_FLIGHT 8
 #endif
-template <int C, int R, int WARPS, class PT = float, bool FAST_VAR = false, int MAX_B = LN_ROWS_IN_FLIGHT, class RowOf>
+// EIGHT false: never ln8.cuh's form, whose registers a kernel of four blocks an SM does not have
+template <int C, int R, int WARPS, class PT = float, bool FAST_VAR = false, int MAX_B = LN_ROWS_IN_FLIGHT, bool EIGHT = true, class RowOf>
 __device__ __forceinline__ void lnRowsToShared(const float* __restrict__ x, RowOf rowOf, const float* __restrict__ scale,
                                                const float* __restrict__ offset, half* Xs, int LDX, int warp, int lane) {
 #if LN8_DEVICE
-  if constexpr (C == 128 && std::is_same_v<PT, __nv_bfloat16> && !FAST_VAR && (R / WARPS) % 8 == 0 && MAX_B == LN_ROWS_IN_FLIGHT) {
+  if constexpr (EIGHT && C == 128 && std::is_same_v<PT, __nv_bfloat16> && !FAST_VAR && (R / WARPS) % 8 == 0 && MAX_B == LN_ROWS_IN_FLIGHT) {
     ln8Group<R / WARPS, WARPS>(reinterpret_cast<const __nv_bfloat16*>(x), rowOf, scale, offset, warp, lane, [&](int r, int c, float4 y) {
       const half2 lo = __floats2half2_rn(y.x, y.y), hi = __floats2half2_rn(y.z, y.w);
       *reinterpret_cast<uint2*>(Xs + r * LDX + c) = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
@@ -942,7 +943,7 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
     }
   }
   cpCommit();
-  lnRowsToShared<C, R, WARPS, PT>(x, [&](int r) { size_t row = row0 + r; return row < rows ? row : SIZE_MAX; },
+  lnRowsToShared<C, R, WARPS, PT, false, LN_ROWS_IN_FLIGHT, false>(x, [&](int r) { size_t row = row0 + r; return row < rows ? row : SIZE_MAX; },
                               lnScale, lnOffset, Xs, LDX, warp, lane);
   int lr0 = warp * 16 + g, lr1 = lr0 + 8;
   float rb0 = (rowBias && row0 + lr0 < rows) ? __ldg(rowBias + row0 + lr0) : 0.f;
