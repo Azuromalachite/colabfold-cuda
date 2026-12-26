@@ -2367,13 +2367,16 @@ inline bool bf16Kernels() {
 #ifndef LF_GRID_Q8
 #define LF_GRID_Q8 1
 #endif
-#if LF_GRID_Q8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#ifndef LF_GRID_Q8_SM89
+#define LF_GRID_Q8_SM89 1
+#endif
+#if LF_GRID_Q8 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_GRID_Q8_SM89 && __CUDA_ARCH__ == 890))
 #define LF_GRID_Q8_DEVICE 1
 #else
 #define LF_GRID_Q8_DEVICE 0
 #endif
 inline bool gridQ8Built() {
-  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return LF_GRID_Q8 && a.ptxVersion == 120; }();
+  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return LF_GRID_Q8 && (a.ptxVersion == 120 || (LF_GRID_Q8_SM89 && a.ptxVersion == 89)); }();
   return on;
 }
 // The most each scratch buffer (a shared slot by its slot) has been asked for since the fold's trunk began - what a
