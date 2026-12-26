@@ -287,6 +287,93 @@ __global__ void attnGqa4K(const float* __restrict__ qkv, const float* __restrict
   out[((size_t)r * heads + h) * D + d] = acc / l;
 }
 
+#ifndef LF_MFOLD_GQA_2R
+#define LF_MFOLD_GQA_2R 1
+#endif
+
+#if LF_MFOLD_GQA_2R
+// Two rows share the prefix tile. One warp per (row, query head), two output columns per lane.
+__global__ void attnGqa4TwoRowsK(const float* __restrict__ qkv, const float* __restrict__ K, const float* __restrict__ V,
+                                 float* __restrict__ out, const int* __restrict__ limit, const int* __restrict__ own,
+                                 int rows, int heads, int qStride, int kStride, float scale) {
+  constexpr int D = 64, GROUP = 4, WARPS = 2 * GROUP;
+  int d = threadIdx.x, w = threadIdx.y, row = w / GROUP, g = w % GROUP;
+  int first = 2 * blockIdx.x, r = first + row, kh = blockIdx.y, h = kh * GROUP + g;
+  int lim0 = limit[first], lim1 = first + 1 < rows ? limit[first + 1] : 0;
+  int lim = row ? lim1 : lim0, end = max(lim0, lim1);
+  int mine = own && r < rows ? own[r] : -1;
+  size_t col = (size_t)kh * D + d;
+  __shared__ float qs[WARPS][D], tile[D][D + 1], weights[WARPS][D];
+  if (r < rows) {
+    const float* q = qkv + (size_t)r * qStride + h * D;
+    qs[w][d] = q[d];
+    qs[w][d + 32] = q[d + 32];
+  }
+
+  float acc0 = 0.f, acc1 = 0.f, m = -INFINITY, l = 0.f;
+  int tiles = (end + D - 1) / D;
+  for (int t = 0; t < tiles + (own != nullptr); ++t) {
+    // The whole block stages the longer prefix. The final update has a private slot per row.
+    bool self = t == tiles;
+    int k0 = self ? mine : t * D, offset = self ? row : 0;
+    int count = self ? (mine >= 0) : min(D, end - k0);
+    int n = self ? count : min(D, lim - k0);
+    int start = self ? g : w;
+    auto stage = [&](const float* cache) {
+      #pragma unroll 4
+      for (int j = 0; j < D; j += WARPS) {
+        int i = start + j;
+        if (i < count) {
+          size_t src = (size_t)(k0 + i) * kStride + col;
+          tile[offset + i][d] = cache[src];
+          tile[offset + i][d + 32] = cache[src + 32];
+        }
+      }
+    };
+    stage(K);
+    __syncthreads();
+
+    float dot0 = 0.f, dot1 = 0.f;
+    if (d < n) {
+      #pragma unroll
+      for (int i = 0; i < D; ++i) {
+        dot0 += qs[w][i] * tile[offset + d][i];
+        if (d + 32 < n) dot1 += qs[w][i] * tile[d + 32][i];
+      }
+    }
+    float s0 = d < n ? dot0 * scale : -INFINITY, s1 = d + 32 < n ? dot1 * scale : -INFINITY;
+    // Keep the two 32-key reductions and combine their maxima in the same order as attnGqa4K.
+    float mx0 = s0, mx1 = s1;
+    for (int o = 16; o; o >>= 1) {
+      mx0 = fmaxf(mx0, __shfl_down_sync(0xffffffff, mx0, o));
+      mx1 = fmaxf(mx1, __shfl_down_sync(0xffffffff, mx1, o));
+    }
+    float mNew = fmaxf(m, __shfl_sync(0xffffffff, fmaxf(mx0, mx1), 0));
+    if (d < n) weights[w][d] = __expf(s0 - mNew);
+    if (d + 32 < n) weights[w][d + 32] = __expf(s1 - mNew);
+    __syncthreads();      // all warps have finished reading K
+    stage(V);
+    __syncthreads();
+    if (n > 0) {
+      float corr = __expf(m - mNew);
+      acc0 *= corr; acc1 *= corr; l *= corr; m = mNew;
+      for (int i = 0; i < n; ++i) {
+        float a = weights[w][i];
+        l += a;
+        acc0 += a * tile[offset + i][d];
+        acc1 += a * tile[offset + i][d + 32];
+      }
+    }
+    __syncthreads();      // even an unpaired last row needs all eight warps to stage the next tile
+  }
+  if (r < rows) {
+    float* dst = out + ((size_t)r * heads + h) * D;
+    dst[d] = acc0 / l;
+    dst[d + 32] = acc1 / l;
+  }
+}
+#endif
+
 // the key and value halves of one block's qkv, copied into the cache at [slot0 ...]
 __global__ void stashKvK(const float* __restrict__ qkv, float* __restrict__ K, float* __restrict__ V,
                          int rows, int heads, int kvHeads, int D, int slot0) {
@@ -347,8 +434,17 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
     stashKvK<<<blocks((size_t)rows * c.kvHeads * D), 256, 0, STREAM>>>(qkv, Kl, Vl, rows, c.heads, c.kvHeads, D,
                                                                        slot0);
     if (D == 64 && c.heads == 4 * c.kvHeads) {
-      attnGqa4K<<<dim3(rows, c.kvHeads), dim3(64, 4), 0, STREAM>>>(qkv, Kl, Vl, ctx, limit, own, c.heads,
-                                                                   qkvCols, c.kvHeads * D, scale);
+#if LF_MFOLD_GQA_2R
+      // Keep the single-row grid for small jobs. Pair only if at least 512 blocks remain.
+      if ((size_t)rows * c.kvHeads >= 1024) {
+        attnGqa4TwoRowsK<<<dim3(blocks(rows, 2), c.kvHeads), dim3(32, 8), 0, STREAM>>>(
+            qkv, Kl, Vl, ctx, limit, own, rows, c.heads, qkvCols, c.kvHeads * D, scale);
+      } else
+#endif
+      {
+        attnGqa4K<<<dim3(rows, c.kvHeads), dim3(64, 4), 0, STREAM>>>(qkv, Kl, Vl, ctx, limit, own, c.heads,
+                                                                     qkvCols, c.kvHeads * D, scale);
+      }
     } else {
       dim3 ga(rows, c.heads);
       constexpr int TILE = 64;
