@@ -422,7 +422,8 @@ ef2UpSw128_2CtaK(const __grid_constant__ UpSw128Params p) {
             ld32(tm + 256u * (uint32_t)db + 128u + (uint32_t)(64 * c2 + 32 * s2) + lane0, bv);
             ldWait();
             if (c2 == 1 && s2 == 1) relaxedRelease(dFree + db, lane, rank);
-            swiglu32(av, bv, sO, s2, rSw);
+            // (a padding tile commits no store, so the wait above may leave the last real one still reading its buffer)
+            if (row0 < p.rows) swiglu32(av, bv, sO, s2, rSw);
           }
           fenceProxy(); epiSync();
           if (T0 && row0 < p.rows) {

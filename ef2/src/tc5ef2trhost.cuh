@@ -94,7 +94,7 @@ inline const void* weightPacked(const std::string& Tn, const T* src, int I) {
 }
 
 inline bool run(float* pair, size_t P, int C, int I, const std::string& Tn) {
-  if (!ready() || !PAIR16 || !bf16Mma()) return false;
+  if (!FAST || !ready() || !PAIR16 || !bf16Mma()) return false;   // (--f32 keeps its own arithmetic, several GPUs included)
   if (C != 256 || I < 128 || I > (INT_MAX / 2) || (I & 127) != 0 || P < 16384u) return false;
   if (!pair || ((uintptr_t)pair & 15u) != 0) return false;
   const int sms = devSms();
