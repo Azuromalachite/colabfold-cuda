@@ -499,6 +499,8 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #451 (`LF_BE2_KV64`) | CZ | BioEmu-2 | 64 queries of the token attention share one tile of keys and values, where 32 did. Same bytes. The sampler on an A100: -2% at 1,000 tokens, within 1% up to 512. |
 | #453 (`LF_KEEP16_SM8X`) | CUBE | A100, L40S, RTX 40 | The pair stays in 16 bits past the trunk, as on an H100, so the confidence head runs its 16-bit blocks. T453 |
 | #456 (`LF_FG2R48_L2_SM89`), #457 (`LF_DIFF_ATTN80_SM89`) | rdk; the kernels are R's and CUBE's | L40S, RTX 40, denoiser | Token attention takes two query rows a block: the A100's kernel up to 640 tokens, the 42 KB one above. T456 |
+| #458 (`LF_DIFFGLU80_SM89`), #459 (`LF_ATOM80_SM89`) | rdk; the kernels are CUBE's | L40S, RTX 40, denoiser | The token SwiGLU projection from 1,536 rows, and the atom blocks, in the A100's fused kernels. T456 |
+| #460 (`LF_RFD4P_PAIR_INIT`) | CZ | RFD4-Proteina | The pair's first norm, mask, conditioning and cast in one kernel, where five and a copy did it. T460 |
 | #428: fix | CZ | B200, ESMFold2 | A tile past the last row could fill a buffer that the last real store was still reading. The kernel also steps aside under `--f32` on several GPUs. |
 | af3/test_goutw90x | KITE, BIO-RAT, GENIE | test | The transposed store is compared at the cell it writes. |
 | colabfold-cpp #260, #261, #262 | kierandidi, CUBE | input readers | A template without occupancies reads whole. Deep alignments parse and pair faster: same output on 1,200 random and 146 other jobs. A lone calcium ion keeps its own coordinates in Boltz-2, Chai-1 and IntelliFold-2, where it took those of an unknown residue's CA. |
