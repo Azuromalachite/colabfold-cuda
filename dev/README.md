@@ -38,6 +38,30 @@ which code and state need to stay together.
 If you add a header earlier on `CPATH` during an incremental build, rerun the build.
 An object reused before the addition can still refer to the old header while later units see the new one.
 
+Before comparing timings, check the C++ commit in every CUDA worktree.
+[The build](../build.sh) catches an empty `cpp/`. A populated checkout at
+a different revision can build successfully. In an empty submodule Git can
+even return the parent repository's commit.
+
+For a fresh worktree run `git submodule update --init --checkout -- cpp`
+from its root. Then check all the trees together. Replace the two paths
+below with your own. This only reads their current commits.
+
+```bash
+for tree in ./baseline ./candidate; do
+  expected=$(git -C "$tree" rev-parse HEAD:cpp) || exit 1
+  test -e "$tree/cpp/.git" || { echo "Missing cpp in $tree" >&2; exit 1; }
+  actual=$(git -C "$tree/cpp" rev-parse HEAD) || exit 1
+  printf '%s  expected %s  found %s\n' "$tree" "$expected" "$actual"
+  test "$actual" = "$expected" || exit 1
+done
+```
+
+If both arms deliberately use the same C++ commit across different CUDA
+revisions, check out that C++ commit in each tree before building and
+replace the `expected=` line with its full commit ID. Record both pins
+and any local edits with each timing.
+
 Look for a runtime switch first. A header that every unit includes, another compiler or other system headers rebuild everything; after changing
 the last two, start from a fresh cache or a build without `--incremental`. The slowest unit touched decides the time, not their number
 (`af3.cu` and the 4x4 attention units are the slow ones), so give a new kernel a small unit of its own. Before a whole build, compile
@@ -83,3 +107,24 @@ LocalFold's bundles and dumps.
 
 Run `python dev/test_trunk.py PORT --model=MODEL` with cached weights to compare full and early-exit exports for `af2`, `af3` or `ef2` in all three precision modes.
 Use `python af3/test_embeddings.py "$BUNDLE"` to check a local AF3 bundle and invalid flag combinations.
+
+## Which kernels did the switch change?
+
+Keep the raw symbols from both builds. Compare a second list grouped by
+demangled kernel name and template arguments, retaining the source unit
+when stripping compiler-generated anonymous namespace suffixes. Check
+each group for collisions. A new parameter can rename every specialization
+of `flash8hSm12K`. Dropping the parameters hides that change, while dropping
+the template arguments can also hide a new tile. The two lists answer
+different questions. Neither shows changes inside a kernel body.
+
+Check the caller and profile the intended job. A flag can select between
+kernels already in the binary, or add kernels that job never launches.
+For example, follow `LF_TRI_LIVE_PROD_SM89` from
+[`live::PLANES`](../af3/src/liveplanes.cuh) to [the caller](../af3/src/pairtrack.cuh).
+Check the model width, the padded plane count and the number of products
+that remain. A shorter product requires those counts to differ.
+The fraction of skipped hidden units in a pair transition measures
+another operation.
+
+See [HOMIE and QWEN3's build comparisons](https://github.com/sokrypton/colabfold-cuda/pull/2146).
