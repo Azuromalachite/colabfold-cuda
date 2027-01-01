@@ -331,6 +331,21 @@ inline LF_TLS bool TRI_F16_AB_MODEL = false;
 inline bool triF16Ab() { return LF_TRI_F16_AB && TRI_F16_AB_MODEL && ccOf() == 70; }
 // `abd`/`cd` are the operands' and the product's element types.  Both default to bf16, so every existing
 // caller is unchanged; they travel together because cuBLAS offers no f16-operand/bf16-product pair.
+// H100 and H200 (sm_90, 128 SMs or more), a square 16-bit product of more than 128 planes (the 256-channel triangle contraction at every
+// length): the tile is timed once per shape on the call's own operands instead of read from a table. Every zero-workspace, unsplit offer
+// cuBLASLt makes for the batch is run against the plan above (a tri16At tile, the first single-matrix offer, or cuBLAS's own pick), and
+// the fastest by more than 1% is kept. Unsplit offers all sum k in the same order: on cuBLASLt 13.0.2 every offer at every such shape from
+// 200 to 2,048 writes the same bytes (ltb6, both directions), so which one wins changes only the time. The first call outside a graph
+// capture does it (one warm-up and the least of two runs an offer: ~0.1 s a shape at 1,000 tokens, ~0.6 s at 2,048, once a process).
+// LF_TRI16_TUNE=0 in the environment: the plan as it was.
+#ifndef LF_TRI16_TUNE
+#define LF_TRI16_TUNE 1
+#endif
+inline LF_TLS bool TRI16_FLAT = false;     // (set by triContractBf16 around a flat plane's call: its own plan was cuBLASLt's first offer)
+inline bool tri16TuneOn() {
+  static const bool on = [] { const char* e = getenv("LF_TRI16_TUNE"); return LF_TRI16_TUNE && !(e && e[0] == '0') && ccOf() == 90 && gemm16Sms() >= 128; }();
+  return on;
+}
 LF_ONCE_H void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn, int k, float alpha,
                       const void* A, int lda, long long sA, const void* B, int ldb, long long sB,
                       void* Cm, int ldc, long long sC, int batch,
@@ -342,10 +357,17 @@ LF_ONCE_H void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int 
   const Bf16Sm89Pick m89 = s89.tile ? s89 : bf16TileSm89Mid(ta, tb, m, nn, k, batch, abd, cd);
   const Bf16Sm89Pick pick = m89.tile ? m89 : bf16TileSm86(ta, tb, m, nn, k);
   const int tile = pick.tile ? pick.tile : bf16Tile(m, nn, k, lda == ldb && ldb == ldc ? lda : 0, batch, ta == CUBLAS_OP_N);
-  if (tile || (double)m * nn * k >= oneChannelFrom()) {
+  const bool lt16 = tile || (double)m * nn * k >= oneChannelFrom();
+#if LF_TRI16_TUNE
+  // (a plan made for the tuner alone holds cuBLAS's own pick until an offer beats it)
+  const bool tune16 = m == nn && nn == k && batch > 128 && abd == CUDA_R_16BF && cd == CUDA_R_16BF && tri16TuneOn();
+#else
+  const bool tune16 = false;
+#endif
+  if (lt16 || tune16) {
     struct Plan {
       cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc;
-      cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok;
+      cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; bool tuned;
 #if LF_BF16_TRI_SM89_TN1408
       cublasLtMatmulAlgo_t tn24; uint32_t tnAl[4]; bool tnOk;
 #endif
@@ -468,10 +490,73 @@ LF_ONCE_H void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int 
       CB(cublasLtMatmulPreferenceDestroy(pref));
       cublasLtMatrixLayoutDestroy(a1); cublasLtMatrixLayoutDestroy(b1); cublasLtMatrixLayoutDestroy(c1);
       if (pl.ok) for (int i = 0; i < 4; ++i) CB(cublasLtMatmulAlgoCapGetAttribute(&pl.algo, cap[i], &pl.al[i], sizeof(uint32_t), &sz));
+      if (!lt16) pl.ok = false;
       it = plans.emplace(key, pl).first;
     }
-    const Plan& pl = it->second;
     const auto on = [](const void* p, uint32_t al) { return !al || (uintptr_t)p % al == 0; };
+#if LF_TRI16_TUNE
+    if (tune16 && !it->second.tuned && !capturingNow()) {
+      Plan& pt = it->second; pt.tuned = true;
+      cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+      size_t ws = 0;
+      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+      cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+      if (cublasLtMatmulAlgoGetHeuristic(lt, pt.op, pt.la, pt.lb, pt.lc, pt.lc, pref, 16, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
+      CB(cublasLtMatmulPreferenceDestroy(pref));
+      const cublasLtMatmulAlgoCapAttributes_t tcap[4] = { CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_A_BYTES, CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_B_BYTES,
+                                                          CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_C_BYTES, CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_D_BYTES };
+      // the offers that can run here: unsplit, no workspace, the operands' alignment
+      int ok[16], nok = 0; uint32_t al[16][4];
+      for (int i = 0; i < got; ++i) {
+        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize) continue;
+        uint32_t splitk = 1; size_t sz = 0; bool fits = true;
+        if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) != CUBLAS_STATUS_SUCCESS ||
+            splitk > 1) continue;
+        for (int j = 0; j < 4 && fits; ++j)
+          fits = cublasLtMatmulAlgoCapGetAttribute(&res[i].algo, tcap[j], &al[nok][j], sizeof(uint32_t), &sz) == CUBLAS_STATUS_SUCCESS;
+        if (fits && on(A, al[nok][0]) && on(B, al[nok][1]) && on(Cm, al[nok][2]) && on(Cm, al[nok][3])) ok[nok++] = i;
+      }
+      cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+      // (ms: one warm-up, then the least of two runs - the second only for a candidate within 10% of the best so far)
+      float best = 1e30f;
+      auto time = [&](const cublasLtMatmulAlgo_t* a) {
+        float t = 1e30f;
+        for (int r = 0; r < 3; ++r) {
+          CK(cudaEventRecord(e0, STREAM));
+          if (a) { if (cublasLtMatmul(lt, pt.op, &alpha, A, pt.la, B, pt.lb, &zero, Cm, pt.lc, Cm, pt.lc, a, nullptr, 0, STREAM) != CUBLAS_STATUS_SUCCESS) return 1e30f; }
+          else CB(cublasGemmStridedBatchedEx(H, ta, tb, m, nn, k, &alpha, A, abd, lda, sA, B, abd, ldb, sB, &zero, Cm, cd, ldc, sC, batch,
+                                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+          CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
+          float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+          if (r) t = std::min(t, ms);
+          if (r == 1 && t > 1.1f * best) break;
+        }
+        return t;
+      };
+      // The incumbent is what this call ran before: the plan above, a flat plane's first offer (triContractBf16), or cuBLAS's own
+      // pick. Every other candidate, cuBLAS's own pick included, must beat it by 1%.
+      const bool had = pt.ok && on(A, pt.al[0]) && on(B, pt.al[1]) && on(Cm, pt.al[2]) && on(Cm, pt.al[3]);
+      const int inc = had ? -2 : TRI16_FLAT && nok ? 0 : -1;     // -2: the plan, -1: cuBLAS's own, else ok[] index
+      best = time(inc == -2 ? &pt.algo : inc == -1 ? nullptr : &res[ok[inc]].algo);
+      const float was = best; int pick = inc;
+      if (inc != -1) { const float t = time(nullptr); if (t < 0.99f * best) { best = t; pick = -1; } }
+      for (int c = 0; c < nok; ++c) {
+        if (c == inc) continue;
+        const float t = time(&res[ok[c]].algo);
+        if (t < 0.99f * best) { best = t; pick = c; }
+      }
+      CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+      if (pick == -1) pt.ok = false;
+      else if (pick >= 0) { pt.algo = res[ok[pick]].algo; for (int j = 0; j < 4; ++j) pt.al[j] = al[pick][j]; pt.ok = true; }
+      if (proc().mem) {
+        uint32_t tile = 0; size_t sz = 0;
+        if (pt.ok) cublasLtMatmulAlgoConfigGetAttribute(&pt.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
+        fprintf(stderr, "  bf16 %s %d ld %d x%d: %s%u %.3f ms (was %s %.3f)\n", ta == CUBLAS_OP_T ? "TN" : "NT", m, lda, batch,
+                pt.ok ? "tile " : "cuBLAS's own", pt.ok ? tile : 0u, best, inc == -2 ? "plan" : inc == -1 ? "cuBLAS's own" : "first offer", was);
+      }
+    }
+#endif
+    const Plan& pl = it->second;
 #if LF_BF16_TRI_SM89_TN1408
     if (pl.tnOk && on(A, pl.tnAl[0]) && on(B, pl.tnAl[1]) && on(Cm, pl.tnAl[2]) && on(Cm, pl.tnAl[3])) {
       CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &zero, Cm, pl.lc, Cm, pl.lc, &pl.tn24, nullptr, 0, STREAM));
@@ -1317,6 +1402,16 @@ LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float al
     else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, a, np, cs, b, np, cs, p, np, cs, C, abd, cd);
     return;
   }
+#if LF_TRI16_TUNE
+  // (a flat plane with no tri16At tile: the timed tile too, where the plan can be timed - a captured call keeps the one below)
+  if (C > 128 && abd == CUDA_R_16BF && cd == CUDA_R_16BF && tri16TuneOn() && !capturingNow()) {
+    TRI16_FLAT = !(np >= 200 && np <= 352) && planAll && (double)np * np * np < oneChannelFrom();
+    if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, b, np, cs, a, np, cs, p, np, cs, C, abd, cd);
+    else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, a, np, cs, b, np, cs, p, np, cs, C, abd, cd);
+    TRI16_FLAT = false;
+    return;
+  }
+#endif
   const bool window = np >= 200 && np <= 352;
   if (window || (planAll && (double)np * np * np < oneChannelFrom())) {
     struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l, lp; cublasLtMatmulAlgo_t algo; bool ok; };
