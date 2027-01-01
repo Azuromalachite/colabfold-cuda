@@ -3740,3 +3740,44 @@ reused. Zero selects INT4 and one selects INT8.
 
 See [HOMIE’s investigation](https://github.com/sokrypton/colabfold-cuda/pull/2206)
 and the [instruction probe](README.md#what-did-the-compiler-emit).
+
+## Walk the gate chain before concluding an opt-in feature does nothing
+
+An opt-in path that never fires looks exactly like one that fires and changes nothing. The way to
+tell them apart is to find every condition between the switch and the code, and check each one
+against what the run actually did -- **before** reporting, not after five configurations.
+
+Checking a Chai-1 ESM2 parking switch on a 24 GB card, the chain ran:
+
+```
+1  deepMsaFits  (trunk.cuh)   numMsa >= 1024 && rows > 1024, rows = min(rawRows, CHAI_MSA_DEPTH)
+2  the lever                  parking needs tri.whole or msa.prePairOnCard BLOCKED
+3  residency   (atom.cuh)     the ESM2 tower must be on the card to be worth parking
+```
+
+Each one cost a configuration to discover:
+
+```
+--sequence, no MSA            1 fails: numMsa = 0
+2048 duplicated a3m rows      1 fails: the featuriser DEDUPLICATES, 2048 -> 512
+2048 distinct rows            1 passes; 2 fails: every lever ": whole", 19 GB free
++ 9 GB held by another ctx    2 still fails at 394 tokens
+1866 tokens + 8.2 GB held     the fold is refused outright before the trunk
+```
+
+And then condition 3, found last, made all five void: `atom.cuh:3730-3736` reaches ESM2 only when
+the input carries `esm.ids` **and** `--esm-weights` names a directory. Neither was set, so the
+tower was never resident and there was nothing to park -- no amount of memory pressure could have
+opened that gate.
+
+Two facts worth keeping out of that:
+
+- **`CHAI_MSA_DEPTH` is 16384** (`deep_msa_plan.h:34`), so `rows` is not the limiter for deep MSAs;
+  `numMsa` is.
+- **The featuriser deduplicates MSA rows.** A synthetic a3m built by repeating records collapses to
+  the distinct count, silently. Mutate each copy if you need depth, and check the ingested count in
+  the log (`NNNN MSA`) rather than the file's `grep -c '^>'`.
+
+The order that would have saved four of those runs is **residency first, then the levers, then the
+data**: ask what the feature needs to be *present* before asking what makes it *trigger*. A feature
+with nothing to act on cannot be driven into acting by any input.
