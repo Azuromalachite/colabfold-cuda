@@ -1114,3 +1114,34 @@ the forward without its atomics, and its bias gradient's atomics a quarter of it
 batch row, so they grow with it; one sector-op an eight elements, the least an f32 atomic does on an A100); the rest
 is GEMMs and memory-bound passes around the float residual stream and the LayerNorms, which run near the bytes they
 move.
+
+## 640 with kept saves fails at a different site from the one #1933 fixed (2027-01-01)
+
+`--crop=640 --sample-batch=auto --diffusion-saves=keep` still runs out of memory on a stock
+450 W 4090 with 128 SMs:
+
+    grad/core.cuh:1013 out of memory
+
+The 512 failure that #1933's width cap fixed was at **`grad/core.cuh:203`**. Two different
+sites, so these are not one fault reached by two crops, and merging the cap has not moved
+this one. Reproduced with `--steps=1 --batch=4 --samples=48 --max-recycles=0 --warmup=1
+--tf32 --bf16 --bf16-confidence`, under the GPU lock, card otherwise idle at 62 MiB before
+and after.
+
+That is the whole of what this records, deliberately. The instrumented binary that produced
+the trace prints
+
+    MAPTO want=2.875 mapped=2.438 asking=0.438 | free=0.843/23.516 | used=2.058 | poolCur=0.031
+
+and `MAPTO` exists in no ref of this repo: it was patched in locally for #1933 and not kept.
+So there is a binary printing six fields and no source defining any of them, and the
+allocation arithmetic -- what is reserved before the first measuring chunk, and what keeping
+saves adds over replay -- cannot be done from it. Reading `free=0.843` beside `mapped=2.438`
+of `23.516` suggests ~20 GiB held elsewhere, which is almost certainly a misreading rather
+than a finding: a 368 M-parameter model in training carries weights, an fp32 master copy, two
+Adam moments and gradients, several GiB that `used=2.058` is plainly not counting.
+
+**Land a diagnostic as `#if LF_SBTRACE` in the tree, not as a local patch.** A binary whose
+instrumentation cannot be read is worth less than no binary, because its numbers invite
+exactly the interpretation above. The same rule that says to check which field the code reads
+before quoting a trace is unusable when the code is gone.
