@@ -3596,9 +3596,11 @@ Level 2 does reach the two at 256, and they do not behave alike. Reference again
 on targets 36 tokens apart. Both reproduce: `8g86` gave -3.672% and then -3.677% on an independent
 run, four reps in all, and `8jgg` -0.812%. So neither is noise and the spread is real and unexplained.
 
-Protenix-2's 16-bit calls go away where Chai-1's stay, so substitution against addition may be why
-Chai-1 is small, but **it cannot be read as predicting the size of a saving**: the two Protenix-2
-targets substitute identically and do not agree. The only thing separating them here is composition
+Protenix-2's 16-bit calls go away where Chai-1's stay, but **neither that contrast nor a kernel count
+is a reading of the work done**, which is PLUMB's correction and retires the vocabulary rather than
+qualifying it. The baseline specialises the transpose; on the new path normalisation absorbs it and
+the I8 GEMM reads packed rows, so two kernel names collapsing into one says nothing about launches
+saved. The counts below are kept as a record of what appeared in a trace, not as an account of work. The only thing separating them here is composition
 rather than length -- `8g86` has 8 protein chains with 2 DNA and a longest chain of 186 residues,
 `8jgg` has 6 protein chains, no DNA and a longest of 354 -- which is a correlation on two points, not
 a cause.
@@ -3651,9 +3653,24 @@ some of the spread at the bottom is resolution rather than signal. **The defensi
 `8g86` gains about 3.7% reproducibly, the rest gain roughly half a point to a point and a half, and
 nothing measured here explains why `8g86` differs.**
 
-That it varies at all means the gain depends on how much the substitution helps per unit of the
-kernel's time rather than on how much of the kernel there is, which is a question about what
-`gridInFullI8K<256>` does to its inputs and past what a timing harness can see.
+That it varies at all is where the trace stops being able to help, and PLUMB named the reason: the I8
+contraction does fixed work per full tile, so a value-dependent speedup cannot be inferred from trace
+shape at all. Every explanation attempted above was read off trace shape -- kernel share, work per
+launch, call count, token count, chain count, chain length, nucleic-acid presence -- which is why
+seven of them failed in turn against the next target. Whatever separates `8g86` is a question about
+what `gridInFullI8K<256>` does to its inputs, and no arrangement of launch counts will reach it.
+
+The kernel-level accounting here is also not re-auditable: the level-2 profiles were not kept beside
+the numbers taken from them, so the per-target launch counts and ms-per-call figures cannot be
+rechecked against a reference that includes `gridBias16Tail80K`. The ABBA timings and the
+byte-identical parity hashes are reproducible from the pinned arms; the launch accounting is not.
+
+For reading a candidate grid without inferring from shape, PLUMB's arithmetic: at C=256 the 52 MiB
+scratch holds 212,992 positions with `grid.x=8`, so one complete outer pass at n=1,348 is
+`grid.y=1,580` eight times and 1,559 once, and at n=1,033 it is 1,397 five times and 1,356 once --
+0.020% and 0.052% of rows unused. An outer cap of 256 instead shows itself directly as an extra
+bias-only `lnBiasFullAdaK` at `grid.x=23,205` or `12,627` on the first chunk, normalising the tail for
+bias before later chunks normalise it again to quantise.
 
 Both change the output -- `583118b8..` to `f658219a..` for Protenix-2 and `889efcbe..` to `eb0563f9..`
 for Chai-1, full settings at seed 50 with both arms written to one path, so the CIF basename is not
