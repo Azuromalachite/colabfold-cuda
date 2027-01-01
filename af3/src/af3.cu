@@ -1007,6 +1007,13 @@ static int foldMain(int argc, char** argv) {
     if (std::string(":" LF_STR(LF_BUILD_MODELS) ":").find(":" + (m == "alphafold3" ? std::string("af3") : m) + ":") == std::string::npos)
       lfFailJob("this cf-af3 was built with --models=" LF_STR(LF_BUILD_MODELS) " and cannot fold " + (m.empty() ? std::string("an unnamed model") : m));
 #endif
+#if LF_FG2R64_40K_DENSE16 && LF_FLASH64_SM80 && LF_FG2R64_40K_SM80 == 2 && !LF_FLASH80_64K
+    // On Ampere both implicit 16-bit and --no-fp8 use this path. Reset
+    // even on a different bundle or a server job requesting another mode.
+    const int fg64Bit = m == "openbind0" ? 1 : m == "boltz2" ? 2 : m == "rosettafold3" ? 4 : 0;
+    fg2r64Dense16Job = (LF_FG2R64_40K_DENSE16 & fg64Bit) && launchWorld == 1 && fast &&
+                       !proc().f32 && !proc().fp8Asked && proc().approx == 2 && !sparseAllowed() && ccOf() == 80;
+#endif
 #if LF_FG2R64_L2_SM12 == 1 || LF_FG2R64_L2_SM12 == 2
     // Reset on every job, including unnamed bundles and the next request in a server.
     const bool fg64Model = LF_FG2R64_L2_SM12 == 1 ? m == "chai1" : m == "intellifold2";

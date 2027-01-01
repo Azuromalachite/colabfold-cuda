@@ -3263,6 +3263,18 @@ inline bool flashGrid2R64_40kRun(const half* qkvg, const half* bias, int stride,
 #include "flash80_v2.cuh"
 #include "flash80_64k.cuh"
 #include "certflash80_grid.cuh"
+// #2336. Only mode 2 can extend the existing 64-key dispatch by model.
+// 1 OpenBind-0, 2 Boltz-2, 4 RosettaFold3. A100 dense 16-bit, --approx=2.
+// This changes the 48-key reduction order. Score each bit separately.
+#ifndef LF_FG2R64_40K_DENSE16
+#define LF_FG2R64_40K_DENSE16 0
+#endif
+#if LF_FG2R64_40K_DENSE16 < 0 || LF_FG2R64_40K_DENSE16 > 7
+#error "LF_FG2R64_40K_DENSE16 must be a mask from 0 to 7"
+#endif
+#if LF_FG2R64_40K_DENSE16 && LF_FLASH64_SM80 && LF_FG2R64_40K_SM80 == 2 && !LF_FLASH80_64K
+inline LF_TLS bool fg2r64Dense16Job = false;
+#endif
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16>
 void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale,
                     const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0,
@@ -3299,6 +3311,15 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
   if constexpr (D == 32 && WARPS == 2 && BK >= 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
                 (std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>)) {
 #if LF_FG2R64_40K_SM80 == 2 && !LF_FLASH80_64K
+#if LF_FG2R64_40K_DENSE16
+    // The short-grid kernel got first refusal. Leave BF16, 32-key tiles
+    // and the existing >4-head path alone, including their fallbacks.
+    if constexpr (BK == 48 && std::is_same_v<OT, half>) {
+      if (fg2r64Dense16Job && n >= 768 && heads <= 4 &&
+          flashGrid2R64_40kRun<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rowStride, posStride, outRowStride, outPosStride))
+        return;
+    }
+#endif
     // At these lengths flashGrid2R64Run declines four heads and smaller.
     // Keep its 48 KiB requirement too. The 40 KiB runner checks the other
     // conditions and accepts only SM80, with the same 64-key reduction.
