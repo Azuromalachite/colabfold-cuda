@@ -832,26 +832,24 @@ static cudaError_t launch(const Params& p, int sms, cudaStream_t stream, bool us
 
 }  // namespace d64_2x2
 
+// One form for every width of the last tile (LF_FL64_2X2_ANYTAIL), except with 8-bit inputs and 32-bit sums: there the
+// shared form took 1.5 to 2.1% longer on an H100 at 1,000 tokens.
+template <bool F8, bool HACCQ>
+static cudaError_t launch2x2Width(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
+  if constexpr (LF_FL64_2X2_ANYTAIL && !(F8 && !HACCQ)) {
+    return d64_2x2::launch<F8, HACCQ, 0>(p, sms, stream, usePdl);
+  } else {
+    const int last = (p.n - 1) % BK + 1;
+    if (last <= 16)      return d64_2x2::launch<F8, HACCQ, 16>(p, sms, stream, usePdl);
+    else if (last <= 32) return d64_2x2::launch<F8, HACCQ, 32>(p, sms, stream, usePdl);
+    else if (last <= 48) return d64_2x2::launch<F8, HACCQ, 48>(p, sms, stream, usePdl);
+    else                 return d64_2x2::launch<F8, HACCQ, 64>(p, sms, stream, usePdl);
+  }
+}
+
 cudaError_t launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStream_t stream, bool usePdl) {
-  auto go = [&](auto lTag) -> cudaError_t {
-    constexpr int L = decltype(lTag)::value;
-    if (f8) {
-      if (haccq) return d64_2x2::launch<true, true, L>(p, sms, stream, usePdl);
-      return d64_2x2::launch<true, false, L>(p, sms, stream, usePdl);
-    } else {
-      if (haccq) return d64_2x2::launch<false, true, L>(p, sms, stream, usePdl);
-      return d64_2x2::launch<false, false, L>(p, sms, stream, usePdl);
-    }
-  };
-#if LF_FL64_2X2_ANYTAIL
-  return go(std::integral_constant<int, 0>{});
-#else
-  const int last = (p.n - 1) % BK + 1;
-  if (last <= 16)      return go(std::integral_constant<int, 16>{});
-  else if (last <= 32) return go(std::integral_constant<int, 32>{});
-  else if (last <= 48) return go(std::integral_constant<int, 48>{});
-  else                 return go(std::integral_constant<int, 64>{});
-#endif
+  if (f8) return haccq ? launch2x2Width<true, true>(p, sms, stream, usePdl) : launch2x2Width<true, false>(p, sms, stream, usePdl);
+  return haccq ? launch2x2Width<false, true>(p, sms, stream, usePdl) : launch2x2Width<false, false>(p, sms, stream, usePdl);
 }
 #else
 #if LF_BILINEAR_QK_D32 != 0
@@ -924,26 +922,24 @@ static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
 
 }  // namespace d64_2x2
 
+// One form for every width of the last tile (LF_FL64_2X2_ANYTAIL), except with 8-bit inputs and 32-bit sums: there the
+// shared form took 1.5 to 2.1% longer on an H100 at 1,000 tokens.
+template <bool F8, bool HACCQ>
+static void launch2x2Width(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
+  if constexpr (LF_FL64_2X2_ANYTAIL && !(F8 && !HACCQ)) {
+    return d64_2x2::launch<F8, HACCQ, 0>(p, sms, stream, usePdl);
+  } else {
+    const int last = (p.n - 1) % BK + 1;
+    if (last <= 16)      return d64_2x2::launch<F8, HACCQ, 16>(p, sms, stream, usePdl);
+    else if (last <= 32) return d64_2x2::launch<F8, HACCQ, 32>(p, sms, stream, usePdl);
+    else if (last <= 48) return d64_2x2::launch<F8, HACCQ, 48>(p, sms, stream, usePdl);
+    else                 return d64_2x2::launch<F8, HACCQ, 64>(p, sms, stream, usePdl);
+  }
+}
+
 void launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStream_t stream, bool usePdl) {
-  auto go = [&](auto lTag) {
-    constexpr int L = decltype(lTag)::value;
-    if (f8) {
-      if (haccq) d64_2x2::launch<true, true, L>(p, sms, stream, usePdl);
-      else       d64_2x2::launch<true, false, L>(p, sms, stream, usePdl);
-    } else {
-      if (haccq) d64_2x2::launch<false, true, L>(p, sms, stream, usePdl);
-      else       d64_2x2::launch<false, false, L>(p, sms, stream, usePdl);
-    }
-  };
-#if LF_FL64_2X2_ANYTAIL
-  go(std::integral_constant<int, 0>{});
-#else
-  const int last = (p.n - 1) % BK + 1;
-  if (last <= 16)      go(std::integral_constant<int, 16>{});
-  else if (last <= 32) go(std::integral_constant<int, 32>{});
-  else if (last <= 48) go(std::integral_constant<int, 48>{});
-  else                 go(std::integral_constant<int, 64>{});
-#endif
+  if (f8) return haccq ? launch2x2Width<true, true>(p, sms, stream, usePdl) : launch2x2Width<true, false>(p, sms, stream, usePdl);
+  return haccq ? launch2x2Width<false, true>(p, sms, stream, usePdl) : launch2x2Width<false, false>(p, sms, stream, usePdl);
 }
 #endif
 
