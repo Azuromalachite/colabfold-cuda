@@ -50,7 +50,11 @@ if [ "$del" -ne 0 ]; then
 fi
 
 add=$(git diff --numstat -- "$f" | awk '{print $1}')
-git add "$f"
+git add -- "$f" || { echo "$br: could not stage $f"; exit 1; }
+staged=$(git diff --cached --numstat -- "$f" | awk '{print $1}')
+[ "${staged:-0}" = "$add" ] || { echo "$br: staged ${staged:-0} lines, expected $add"; exit 1; }
 echo "$br: +$add/-0 ($n lines) staged on _replay -- commit, then:"
+echo "  git commit -m '<message>'"
+echo "  git log -1 --format=%s                          # the commit EXISTS before you push"
 echo "  git push --force-with-lease origin _replay:$br"
 echo "  git merge-base --is-ancestor origin/$br HEAD   # your last push is an ancestor"
