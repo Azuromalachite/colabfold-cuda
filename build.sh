@@ -121,6 +121,7 @@ archflags="-arch=$arch"
 # compute_100 PTX - a newer card's JIT fallback, with every wgmma / tcgen05 kernel compiled out, which a build for this card
 # never runs. On the Hopper merge of WARP that second pass was 720 s of the build's hour; nvcc --time, CUDA 12.8)
 case "$arch" in *a) archflags="-gencode arch=compute_${arch#sm_},code=$arch" ;; esac
+arch_label="$arch"
 if [ ${#arch_list[@]} -gt 0 ]; then           # every listed card's SASS, and the newest's PTX for a card newer still
   # (90 as sm_90a: the wgmma kernels, and 100 as sm_100a: the B200's tcgen05 kernels, as a build on the card itself
   # takes them - a plain sm_100 compiled every __CUDA_ARCH_FEAT_SM100_ALL body out, and flash_tc5's probe sent a B200 to
@@ -129,16 +130,19 @@ if [ ${#arch_list[@]} -gt 0 ]; then           # every listed card's SASS, and th
   # (--threads 0 compiles the architectures in parallel; the LINK goes without it, because CUDA 13.0's parallel device
   # link of more than one object loses its own temp file: "nvlink fatal: Could not read file ..._dlink.reg.c")
   archflags=""; [ ${#arch_list[@]} -eq 1 ] && [ -n "$no_ptx" ] || archflags="--threads 0"
-  arch_names=()
+  # Keep the requested names in the build stamp, but report the SASS targets passed to nvcc.
+  arch_names=() sass_names=()
   for a in "${arch_list[@]}"; do
     t=$a; [ "$a" = 90 ] && t=90a; [ "$a" = 100 ] && t=100a; [ "$a" = 120 ] && t=120a; [ "$a" = 121 ] && t=121a
     archflags+="${archflags:+ }-gencode arch=compute_$t,code=sm_$t"
     arch_names+=("sm_$a")
+    sass_names+=("sm_$t")
   done
   if [ -z "$no_ptx" ]; then
     last_ptx="${arch_list[${#arch_list[@]}-1]%a}"
     archflags+=" -gencode arch=compute_${last_ptx},code=compute_${last_ptx}"
   fi
+  arch_label="$(IFS=,; echo "${sass_names[*]}")"
   arch="$(IFS=,; echo "${arch_names[*]}")"; cc="multi"
 fi
 # Native sm_90a emits only sm_90a SASS (skipping duplicate compute_90 PTX pass; use --archs=... for portable PTX).
@@ -1389,12 +1393,12 @@ for port in "${ports[@]}"; do
     && link_port >> "$log" 2>&1 \
     && { check_nvcc_options 2>> "$log" || { rm -f "$out.building"; exit 1; }; } \
     && { [ -n "$incremental" ] || rm -f "$out.o" "$out".*.o "$out.o.stamp" "$out".*.o.stamp; } \
-    && rm -f "$out.arch" && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \
-    || { echo "FAILED $port for $arch" >> "$log"; exit 1; } ) &
+    && rm -f "$out.arch" && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch_label" >> "$log" \
+    || { echo "FAILED $port for $arch_label" >> "$log"; exit 1; } ) &
   pids+=($!)
   [ "$port" != af3 ] || share_pid="$!"
 done
-[ ${#building[@]} = 0 ] || echo "compiling ${building[*]} for $arch - a few minutes (log: $log)"
+[ ${#building[@]} = 0 ] || echo "compiling ${building[*]} for $arch_label - a few minutes (log: $log)"
 status=0
 for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || status=1; done
 [ $status = 0 ] || { echo "native build failed - $log:" >&2; tail -20 "$log" >&2; exit 1; }

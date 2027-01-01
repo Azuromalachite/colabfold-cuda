@@ -287,6 +287,15 @@ if grep -q "code=compute_90a" "$SB3/bin/nvcc.log" || ! grep -q "arch=compute_90,
   exit 1
 fi
 
+# The log should name the SASS targets, even when the requested capabilities omit the suffix.
+targets=sm_89,sm_90a,sm_100a,sm_120a,sm_121a
+PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs="89 90 100 120 121" af3 > "$SB3/status" 2>&1
+if ! grep -Fq "compiling ./cf-af3 for $targets " "$SB3/status" || ! grep -Fxq "built af3 for $targets" "$SB3/build.log"; then
+  echo "FAIL: expected $targets in build messages" >&2
+  grep -h 'af3 for ' "$SB3/status" "$SB3/build.log" >&2
+  exit 1
+fi
+
 # --no-ptx requires --archs= and omits the portable PTX fallback while keeping exact SASS gencodes.
 if PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --no-ptx af3 >/dev/null 2>&1; then
   echo "FAIL: accepted --no-ptx without --archs=" >&2
