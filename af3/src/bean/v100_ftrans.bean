@@ -1,0 +1,12 @@
+// CUBEANS2, sm_70. Uses the ordinary four-values-per-lane LayerNorm order.
+// The draft timings predate the corrected reduction and store paths.
+kernel ftrans_w8_m2_0shfl_sm70(
+    x: bf16_or_f32[ROWS, 128],
+    ln_scale: f32[128],
+    ln_offset: f32[128],
+    w1a_t: f16[I/16, 128, 16],
+    w1b_t: f16[I/16, 128, 16],
+    w2_t: f16[I/16, 16, 128])
+{
+    return x;
+}

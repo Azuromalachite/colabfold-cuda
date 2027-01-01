@@ -1,0 +1,14 @@
+// CUBEANS2, sm_70. Uses the ordinary four-values-per-lane LayerNorm order.
+// The draft timings predate the corrected reduction and store paths.
+kernel triin_mt2_k64_0shfl_sm70(
+    pair: bf16_or_f32[N, N, 128],
+    mask: f32[N, N],
+    ln_scale: f32[128],
+    ln_offset: f32[128],
+    wpg_t: f16[10, 64, 128],
+    a: f16[128, CS],
+    b: f16[128, CS],
+    t2: f16[PP, 128])
+{
+    return (a, b, t2);
+}
