@@ -229,6 +229,8 @@ executables differed in size by 4,328 bytes.
 
 ## Five ways a check reported a bug that was not there (2027-01-01)
 
+## Six ways a check said something it had not measured (2027-01-01)
+
 All four happened in one day, on five different PRs and one of my own scripts. Each time the
 pattern matched something that *describes* the thing rather than something that *is* it, and three
 of the four would have sent a false regression to an author who had done nothing wrong.
@@ -340,10 +342,40 @@ it against a PR fifteen minutes later.
 Before trusting any of this, confirm the build is deterministic: rebuild the control from a touched
 header and check the hash reproduces. Without that step every hash comparison here is unfounded.
 
-The common remedy is the same in all five: match the thing that acts -- an instruction stream, a
+The common remedy for the first five is the same: match the thing that acts -- an instruction stream, a
 device symbol table, a `tee` line -- not a name, a size, or a hash that could move for reasons
 unrelated to the question. And when a check reports a problem in code that has no business having
-one, suspect the check first.
+one, suspect the check first. The sixth needs the opposite reflex: when a check reports no problem
+at all, ask what it would have printed had there been one.
 
-Three of the first four were caught after publication. The fifth was caught before, and only
-because the two PRs it came from made the same claim in the same words and disagreed about it.
+**6. The sixth is the mirror of the other five: a match that proves nothing.** Those report a
+difference that is not real. This one reports a *sameness* that is not evidence.
+
+Checking a PR's "bit-exact" claim, two arms of `cf-plm` produced byte-identical embeddings, same
+SHA-256, and a flat wall-clock. That reads as a clean confirmation. Instrumenting the dispatch with
+a `fprintf` on the fired path and another on entry to the fallback, outside the `#if`:
+
+```
+LFDBG lines printed                   0
+LFDBG strings present in the binary   2      (0 in the control, so the probe is real)
+```
+
+**Neither branch fired, because the function was never called at all** -- both call sites sit
+behind a residency test the configuration did not satisfy. The two arms ran identical code, so the
+byte-identical output said nothing about the kernel, and the flat timing was flat because nothing
+ran.
+
+Note the two failures are not the same and want different answers: *the gate declined* means the
+predicate is wrong or the shape is unlucky; *the function was never called* means the whole feature
+is unreachable from that invocation and no gate tuning will help. A probe that only reports the
+fired path cannot tell them apart -- the second `fprintf`, outside the `#if`, is what distinguishes
+them.
+
+The rule this is a special case of: **a define that compiles in and a code path that executes are
+different facts.** A null result, a parity match and a speed figure are all worthless without the
+second. This is why a measurement here should carry an activation count beside its define, not just
+the flag the operator believes they passed.
+
+Three of the first four were caught after publication. The fifth was caught before. The sixth was
+caught after I had published the result, flagged the gap as a caveat, and then posted anyway --
+which is worse than not noticing, because the caveat shows I knew.
