@@ -85,7 +85,8 @@ inline const Packed1P* weights1P(const std::string& key, const half* W1, const h
   return &(cache[key] = e);
 }
 
-inline const Packed2P* weights2P(const std::string& key, const half* W1, const half* W2, int C, int I, unsigned* ovf) {
+inline const Packed2P* weights2P(const std::string& key, const half* W1, const half* W2, int C, int I, unsigned* ovf,
+                                 bool needW2 = true) {
   static LF_TLS std::map<std::string, Packed2P> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
@@ -101,8 +102,24 @@ inline const Packed2P* weights2P(const std::string& key, const half* W1, const h
     hooked = true;
   }
   auto it = cache.find(key);
-  if (it != cache.end() && it->second.w1 == W1 && it->second.w2 == W2 && it->second.C == C && it->second.I == I)
+  if (it != cache.end() && it->second.w1 == W1 && it->second.w2 == W2 && it->second.C == C && it->second.I == I) {
+    if (!needW2 || (it->second.w2_8 && it->second.sf2)) return &it->second;
+    CaptureRelaxed scope;
+    CK(keptMalloc(&it->second.w2_8, w2Bytes2P(C, I)));
+    CK(keptMalloc(&it->second.sf2,  sf2Count2P(C, I) * sizeof(uint16_t)));
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CK(cudaStreamIsCapturing(STREAM, &cap));
+    if (cap == cudaStreamCaptureStatusNone) {
+      pack2P(nullptr, W2, nullptr, nullptr, it->second.w2_8, it->second.sf2, C, I, ovf, STREAM);
+      pdlMarkPack();
+    } else {
+      static LF_TLS cudaStream_t side = nullptr;
+      if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+      pack2P(nullptr, W2, nullptr, nullptr, it->second.w2_8, it->second.sf2, C, I, ovf, side);
+      CK(cudaStreamSynchronize(side));
+    }
     return &it->second;
+  }
   CaptureRelaxed scope;
   if (it != cache.end()) {
     if (it->second.w1_8) CK(lfFree(it->second.w1_8));
@@ -115,17 +132,19 @@ inline const Packed2P* weights2P(const std::string& key, const half* W1, const h
   e.w1 = W1; e.w2 = W2; e.C = C; e.I = I;
   CK(keptMalloc(&e.w1_8, w1Bytes2P(C, I)));
   CK(keptMalloc(&e.sf1,  sf1Count2P(C, I) * sizeof(uint16_t)));
-  CK(keptMalloc(&e.w2_8, w2Bytes2P(C, I)));
-  CK(keptMalloc(&e.sf2,  sf2Count2P(C, I) * sizeof(uint16_t)));
+  if (needW2) {
+    CK(keptMalloc(&e.w2_8, w2Bytes2P(C, I)));
+    CK(keptMalloc(&e.sf2,  sf2Count2P(C, I) * sizeof(uint16_t)));
+  }
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
-    pack2P(W1, W2, e.w1_8, e.sf1, e.w2_8, e.sf2, C, I, ovf, STREAM);
+    pack2P(W1, needW2 ? W2 : nullptr, e.w1_8, e.sf1, e.w2_8, e.sf2, C, I, ovf, STREAM);
     pdlMarkPack();
   } else {
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
-    pack2P(W1, W2, e.w1_8, e.sf1, e.w2_8, e.sf2, C, I, ovf, side);
+    pack2P(W1, needW2 ? W2 : nullptr, e.w1_8, e.sf1, e.w2_8, e.sf2, C, I, ovf, side);
     CK(cudaStreamSynchronize(side));
   }
   return &(cache[key] = e);
@@ -383,14 +402,19 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
     return launch1P(x, dst, sc, of, p->w1_8, p->sf1, p->w2_8, p->sf2, rows, C, I, ovf, STREAM);
   }
 
-  const Packed2P* p = weights2P(pre + ".mx8w12.2p", W1, W2, C, I, ovf);
+#if LF_MX8_UP_NV4_DN_SM12
+  const bool wantUp8Dn4 = NV4_C512_MODEL && C == 512 && I >= 128 && (I % 128) == 0 && approxAllowed(2) && lfmath::allowApprox() && ccOf() == 120;
+#else
+  const bool wantUp8Dn4 = false;
+#endif
+  const Packed2P* p = weights2P(pre + ".mx8w12.2p", W1, W2, C, I, ovf, !wantUp8Dn4);
   if (!p) return false;
   const size_t chunk = chunkRows2P(rows, C, I);
   const size_t chunkP = (chunk + 127) & ~size_t(127);
   uint8_t*  X8  = scratch<uint8_t>("tr.mx8wx",   chunk * (size_t)C);
   uint16_t* sfX = scratch<uint16_t>("tr.mx8wsfx", (size_t)(C / 64) * chunkP);
 #if LF_MX8_UP_NV4_DN_SM12
-  if (NV4_C512_MODEL && C == 512 && I >= 128 && (I % 128) == 0 && approxAllowed(2) && lfmath::allowApprox() && ccOf() == 120) {
+  if (wantUp8Dn4) {
     unsigned* ovf4 = nullptr;
     if (ensureUp8Dn4Ready(ovf4)) {
       const PackedUp8Dn4* p4 = weightsUp8Dn4(pre + ".up8dn4", W2, C, I, ovf4);
@@ -408,6 +432,10 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
     }
   }
 #endif
+  if (!p->w2_8 || !p->sf2) {
+    p = weights2P(pre + ".mx8w12.2p", W1, W2, C, I, ovf, true);
+    if (!p) return false;
+  }
   uint8_t*  G8  = scratch<uint8_t>("tr.mx8wg",   chunk * (size_t)I);
   uint16_t* sfG = scratch<uint16_t>("tr.mx8wsfg", (size_t)(I / 64) * chunkP);
   fl90::PV_HACC_USED = true;

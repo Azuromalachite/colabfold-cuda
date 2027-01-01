@@ -1207,7 +1207,7 @@ bool packWeightsNv4(const half* W, uint8_t* w4, uint32_t* sfW4, float* dScale, u
 
 template <bool TR>
 static bool launchMpfaPairW(const P16* pair, const float* lnScale, const float* lnOffset,
-                            const CUtensorMap& tmW, const uint16_t* sfW, const float* gateBias,
+                            const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias,
                             const mpfa12::Buffers& b, uint8_t* x8, uint16_t* sfX,
                             size_t r0, int rChunk, unsigned* ovf, cudaStream_t st,
                             const uint8_t* preX8, const uint16_t* preSfX8,
@@ -1287,15 +1287,17 @@ static bool launchMpfaPairW(const P16* pair, const float* lnScale, const float* 
       const cudaError_t nvErr = cudaGetLastError();
       if (nvErr != cudaSuccess) { if (launchErr) *launchErr = nvErr; return false; }
       if (nv4Mask != 0xF) {
+        if (!tmW || !sfW) return false;
         mx8GridInMpfa512K<<<dim3((unsigned)nT, (unsigned)(cntPad / 128)), 128, SMEM, st>>>(
-            tmX, tmW, sfXUse, sfW, gateBias, b.qPack, b.qSf, b.kPack, b.kSf, b.vt8, b.sfV, b.gOut,
+            tmX, *tmW, sfXUse, sfW, gateBias, b.qPack, b.qSf, b.kPack, b.kSf, b.vt8, b.sfV, b.gOut,
             b.n, b.nPad, fdN, b.heads, Wd, b.qScale, q0, cnt, cntPad, ovf, nv4Mask ^ 0xF);
         const cudaError_t mErr = cudaGetLastError();
         if (mErr != cudaSuccess) { if (launchErr) *launchErr = mErr; return false; }
       }
     } else {
+      if (!tmW || !sfW) return false;
       mx8GridInMpfa512K<<<dim3((unsigned)nT, (unsigned)(cntPad / 128)), 128, SMEM, st>>>(
-          tmX, tmW, sfXUse, sfW, gateBias, b.qPack, b.qSf, b.kPack, b.kSf, b.vt8, b.sfV, b.gOut,
+          tmX, *tmW, sfXUse, sfW, gateBias, b.qPack, b.qSf, b.kPack, b.kSf, b.vt8, b.sfV, b.gOut,
           b.n, b.nPad, fdN, b.heads, Wd, b.qScale, q0, cnt, cntPad, ovf, 0xF);
       const cudaError_t mErr = cudaGetLastError();
       if (mErr != cudaSuccess) { if (launchErr) *launchErr = mErr; return false; }
@@ -1353,10 +1355,12 @@ bool launchGridInPairMpfa(bool tr, const void* pairP16, const float* lnScale, co
                           const uint32_t* preSfX4, const float* preInvAX4,
                           cudaError_t* launchErr) {
   if (launchErr) *launchErr = cudaSuccess;
-  if (!tmWPtr || !pairP16 || !lnScale || !lnOffset || !sfW || !x8 || !sfX) return false;
-  if (!mx8g12::raiseMpfaSmem(stream)) return false;
-  const CUtensorMap& tmW = *reinterpret_cast<const CUtensorMap*>(tmWPtr);
+  if (!pairP16 || !lnScale || !lnOffset || !x8 || !sfX) return false;
+  const CUtensorMap* tmW = reinterpret_cast<const CUtensorMap*>(tmWPtr);
   const CUtensorMap* tmW4 = reinterpret_cast<const CUtensorMap*>(tmW4Ptr);
+  const bool doNv4All = (nv4Mask == 0xF && tmW4 && sfW4 && dScaleW4 && x4 && sfX4 && invAX4 && b.heads == 8);
+  if (!doNv4All && (!tmW || !sfW)) return false;
+  if (!mx8g12::raiseMpfaSmem(stream)) return false;
   const P16* pair = reinterpret_cast<const P16*>(pairP16);
   return tr ? mx8g12::launchMpfaPairW<true>(pair, lnScale, lnOffset, tmW, sfW, gateBias, b, x8, sfX, r0, rChunk, ovf, stream, preX8, preSfX8, tmW4, sfW4, dScaleW4, x4, sfX4, invAX4, nv4Mask, preSfX4, preInvAX4, launchErr)
             : mx8g12::launchMpfaPairW<false>(pair, lnScale, lnOffset, tmW, sfW, gateBias, b, x8, sfX, r0, rChunk, ovf, stream, preX8, preSfX8, tmW4, sfW4, dScaleW4, x4, sfX4, invAX4, nv4Mask, preSfX4, preInvAX4, launchErr);

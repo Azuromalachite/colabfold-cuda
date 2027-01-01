@@ -174,9 +174,7 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
 #else
   if (!ensureReady(C, shortWide, ovf, useDeep)) return false;
 #endif
-  const Packed* p = packedWeights(pre + ".mx8ti12", Wp, Wgate, Wgl, C, ovf);
-  if (!p) return false;
-
+  const Packed* p = nullptr;
 #if LF_MXFP8_TRIIN_1P256_SM12 || LF_MXFP8_TRIIN_1PWIDE_SM12 || LF_MXFP8_TRIIN_1P448_SM12
   const bool use1P =
 #if LF_MXFP8_TRIIN_1P256_SM12
@@ -268,6 +266,8 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
         return true;
     }
 #endif
+    p = packedWeights(pre + ".mx8ti12", Wp, Wgate, Wgl, C, ovf);
+    if (!p) return false;
     const bool launched = launch(PAIR16, tr, C, pair, mask, lnScale, lnOffset, &p->tmW, p->sfW,
                                  nullptr, nullptr, rChunk1P, a8, b8, t2, n, np, cs, liveAb, ovf, STREAM, useDeep);
 #if LF_MXFP8_TRIIN_1PWIDE_SM12 || LF_MXFP8_TRIIN_1P448_SM12
@@ -290,6 +290,8 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
   (void)prodLim;
   const int liveAb = (K + 31) / 32;
 #endif
+  p = packedWeights(pre + ".mx8ti12", Wp, Wgate, Wgl, C, ovf);
+  if (!p) return false;
   fl90::PV_HACC_USED = true;
   const CUtensorMap* tmW = &p->tmW;
 #if LF_MXFP8_TRIIN_1PWIDE_SM12 && !LF_MXFP8_TRIIN_1PBIG_SM12

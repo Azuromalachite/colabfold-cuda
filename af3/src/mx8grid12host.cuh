@@ -225,6 +225,13 @@ inline bool canPairIn(const std::string& pre, const float* pair, int n, int C, i
   if (lenW(qk) != (size_t)C * (size_t)(4 * Wd)) return false;
   unsigned* ovf = nullptr;
   if (!ensureReady(ovf)) return false;
+#if LF_MPFA12_SM12
+  if (C == 512 && Wd == 512 && heads == 8 && ccOf() == 120 && approxAllowed(2) && lfmath::allowApprox() &&
+      mpfa12::MODEL_ON && !mpfa12::IN_CONF_HEAD && MASK_ALL_ONES && n <= 4096 &&
+      mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM)) {
+    if (packedWeightsGiNv4(pre + ".mx8gi12.nv4", Wh(qk), ovf) != nullptr) return true;
+  }
+#endif
   return packedWeights(pre + ".mx8gi12", Wh(qk), C, 4 * Wd, ovf) != nullptr;
 }
 
@@ -651,8 +658,6 @@ inline bool runGridInPairMpfa(const std::string& pre, const float* pair,
   unsigned* ovf = nullptr;
   if (!ensureReady(ovf)) return false;
   if (!mpfa12::producerReady(STREAM)) return false;
-  const Packed* p = packedWeights(pre + ".mx8gi12", Wqkvg, C, 4 * Wd, ovf);
-  if (!p) return false;
 #if LF_MXFP8_GRID_BIAS_SM12
   if (Wb && biasOut) {
     const PackedBias* pb = packedBiasWeights(pre + ".mx8gb12", Wb, C, b.heads, ovf);
@@ -684,7 +689,10 @@ inline bool runGridInPairMpfa(const std::string& pre, const float* pair,
   } else {
     nv4Mask = 0;
   }
-  const bool ok = mpfa12::launchGridInPairMpfa(tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias,
+  // Skip packing the ~104 MB MXFP8 weight cache when NVFP4 covers all 4 projections.
+  const Packed* p = (nv4Mask == 0xF && pn) ? nullptr : packedWeights(pre + ".mx8gi12", Wqkvg, C, 4 * Wd, ovf);
+  if ((nv4Mask != 0xF || !pn) && !p) return false;
+  const bool ok = mpfa12::launchGridInPairMpfa(tr, pair, lnScale, lnOffset, p ? &p->tmW : nullptr, p ? p->sfW : nullptr, gateBias,
                                                b, x8, sfX, r0, rChunk, ovf, STREAM, preX8, preSfX8,
                                                pn ? &pn->tmW4 : nullptr, pn ? pn->sfW4 : nullptr,
                                                pn ? pn->dScale : nullptr, x4, sfX4, invAX4,

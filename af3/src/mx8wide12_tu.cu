@@ -2168,8 +2168,8 @@ void pack2P(const half* W1, const half* W2, uint8_t* w1_8, uint16_t* sf1, uint8_
   const int Np2 = (C + 127) & ~127;
   const size_t n1 = (size_t)Np1 * (size_t)(C / 64);
   const size_t n2 = (size_t)Np2 * (size_t)(I / 64);
-  packW1_2PK<<<(unsigned)((n1 + 255) / 256), 256, 0, stream>>>(W1, w1_8, sf1, C, I, Np1, ovf);
-  packW2_2PK<<<(unsigned)((n2 + 255) / 256), 256, 0, stream>>>(W2, w2_8, sf2, I, C, Np2, ovf);
+  if (W1 && w1_8 && sf1) packW1_2PK<<<(unsigned)((n1 + 255) / 256), 256, 0, stream>>>(W1, w1_8, sf1, C, I, Np1, ovf);
+  if (W2 && w2_8 && sf2) packW2_2PK<<<(unsigned)((n2 + 255) / 256), 256, 0, stream>>>(W2, w2_8, sf2, I, C, Np2, ovf);
 }
 
 bool launch1P(const float* x, float* dst, const float* lnScale, const float* lnOffset,

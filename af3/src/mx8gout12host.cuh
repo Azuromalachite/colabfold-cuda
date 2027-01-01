@@ -125,7 +125,8 @@ inline LF_TLS RowColInArm ROW_COL_IN{};
 inline bool allocRowColInBufs(int n, int nPad, int rChunk, int allocPad, int biasStride,
                               bool wantPreX4,
                               uint8_t*& x8, uint16_t*& sf8, half*& bias,
-                              uint32_t** sf4Out = nullptr, float** inv4Out = nullptr) {
+                              uint32_t** sf4Out = nullptr, float** inv4Out = nullptr,
+                              bool keepExistingOnFail = false) {
   const size_t prsPad = (size_t)n * (size_t)nPad;
   const size_t nCh = (prsPad + (size_t)rChunk - 1u) / (size_t)rChunk;
   const size_t needX = prsPad * 512u;
@@ -134,14 +135,14 @@ inline bool allocRowColInBufs(int n, int nPad, int rChunk, int allocPad, int bia
   const bool want4 = (sf4Out && inv4Out && wantPreX4);
   const size_t totalNeed = needX + needS * sizeof(uint16_t) + needB * sizeof(half) +
                            (want4 ? (needS * sizeof(uint32_t) + prsPad * sizeof(float)) : 0u);
-  if (!roomFor(totalNeed, { "rci.x8", "rci.sf8", "rci.bias", "rci.sf4", "rci.inv4" })) return false;
-  uint8_t* px = scratch<uint8_t>("rci.x8", needX, false);
-  uint16_t* ps = scratch<uint16_t>("rci.sf8", needS, false);
-  half* pb = scratch<half>("rci.bias", needB, false);
-  uint32_t* ps4 = want4 ? scratch<uint32_t>("rci.sf4", needS, false) : nullptr;
-  float* pi4 = want4 ? scratch<float>("rci.inv4", prsPad, false) : nullptr;
+  if (!roomFor(totalNeed, { "ri.x8", "ri.sf8", "ri.bias", "ri.sf4", "ri.inv4" })) return false;
+  uint8_t* px = scratch<uint8_t>("ri.x8", needX, false);
+  uint16_t* ps = scratch<uint16_t>("ri.sf8", needS, false);
+  half* pb = scratch<half>("ri.bias", needB, false);
+  uint32_t* ps4 = want4 ? scratch<uint32_t>("ri.sf4", needS, false) : nullptr;
+  float* pi4 = want4 ? scratch<float>("ri.inv4", prsPad, false) : nullptr;
   if (!px || !ps || !pb || (want4 && (!ps4 || !pi4))) {
-    releaseScratchStream({ "rci." });
+    if (!keepExistingOnFail) releaseScratchStream({ "ri." });
     return false;
   }
   x8 = px; sf8 = ps; bias = pb;
