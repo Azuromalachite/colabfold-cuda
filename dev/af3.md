@@ -3743,3 +3743,29 @@ of that shape is the grid.
 
 Choosing sweep points mid-interval costs nothing and removes the term. `ceilTo(n,128) ==
 ceilTo(n+1,128)` is the check.
+
+**The constant share does not survive a pair that separates the two axes.** Every crossing above
+moves both terms at once, because 1024, 1152 and 1280 are multiples of 128 *and* of 64, so one
+coefficient absorbs them both. 1472 is 23 x 64 exactly and 11.5 x 128, so its 128 term is already
+padded and only the 64 term moves:
+
+```
+1472:  1536 x 1472 = 2,260,992
+1473:  1536 x 1536 = 2,359,296        area +4.35%
+```
+
+| pair | measured | predicted at share 0.41 | implied share |
+|---|---:|---:|---:|
+| 1472 -> 1473 | **+3.27%** | +1.78% | **0.75** |
+
+7535.4 / 7563.1 against 7794.3 / 7819.6, so the gap is not noise. The 64 axis is charged at close
+to 1.8 times the rate the combined fit implies, and a single share fits the exact-multiple pairs
+only because it is averaging two different costs that always moved together.
+
+Separate coefficients for the two axes would fit all four pairs, but four points and two free
+parameters is a shape rather than a model, and the mirror measurement cannot be made: **every
+multiple of 128 is a multiple of 64**, so no pair crosses the 128 axis alone. What can be said is
+that the area term with one share under-predicts a 64-only crossing on this card by about 1.8x.
+
+The practical advice above is unaffected -- it depends on there being a step at the boundary, not on
+its size.
