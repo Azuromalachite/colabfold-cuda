@@ -319,6 +319,7 @@ __global__ void expandColumnsInt8V16K(const signed char* __restrict__ q, const f
 #if LF_ESMC_EXPAND8
 // Coalesced RPT=8 bit-exact int8->fp16 expander: loads the 8 float scales once per 8 consecutive
 // rows in the same scale block (g % 8 == 0) and emits one coalesced 16B uint4 store per row.
+// Invariant: r0 must be a multiple of 8 (from blockIdx.y << 3); the eight-row scale reuse depends on it.
 // Raises V100 HBM2 throughput from 453-471 GB/s (stock V16K) to 638-718 GB/s (1.41x-1.52x exact).
 __global__ void expandColumnsInt8R8K(const signed char* __restrict__ q, const float* __restrict__ scale,
                                      __half* __restrict__ w, int in, int out, int g)
