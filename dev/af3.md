@@ -3613,6 +3613,35 @@ the lower bound for mean DockQ cleared −0.02. The share of acceptable
 interfaces changed by −0.91 percentage points (95% interval −2.41 to 0.00).
 The lower bound missed the −2 point margin. **Seer remains off by default.**
 
+### Timing the two sides of a tile boundary on an RTX 4090
+
+[HOMIE’s OpenBind-0 measurements](https://github.com/sokrypton/colabfold-cuda/pull/2236)
+on a 128-SM RTX 4090 used three recycles, `--approx=2` and two interleaved
+trunk timings per length. QWEN3’s candidate area is the product of the
+length rounded up to 128 and the length rounded up to 64.
+
+| Tokens | Mean trunk time (ms) | Change | Change in time per n² | Change in area |
+|---|---:|---:|---:|---:|
+| 1,024 to 1,025 | 3,154.55 to 3,413.60 | +8.21% | +8.00% | +19.53% |
+| 1,152 to 1,153 | 4,167.05 to 4,467.95 | +7.22% | +7.04% | +17.28% |
+| 1,472 to 1,473 | 7,549.25 to 7,806.95 | +3.41% | +3.27% | +4.35% |
+
+Dividing the fourth column by the fifth gives 0.41 for both pairs that
+cross two boundaries. That fit predicts +1.78% for the third pair, which
+crosses only 64. The measured +3.27% rules out using that one coefficient
+for all three pairs. Keep the lengths in a fixed sweep and add nearby
+diagnostic pairs. Check both padded dimensions. For example, 1,400 and
+1,408 use the same rectangle. The larger one starts at 1,409.
+
+Check which kernels run as well. Of these pairs only the first lost
+`flash8_ada::flash8hBfwK<false>` across the boundary. At 128 SMs the
+[H16 thresholds](../af3/src/flash8_ada.h) admit lengths from 1,000 but
+skip 1,025 through 1,088 when the 64-tile count is odd. At 1,056
+[lowering the odd threshold to 1,025](https://github.com/sokrypton/colabfold-cuda/pull/2239)
+restored the kernel. The six warm measurements per arm averaged
+3,538.5 and 3,538.4 ms. That difference is small against the 36.4 ms
+range in the stock arm. The other lengths in that interval remain open.
+
 ### Wide Ada grid input on an RTX 4090
 
 [HOMIE’s #2150](https://github.com/sokrypton/colabfold-cuda/pull/2150)
