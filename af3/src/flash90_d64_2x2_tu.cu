@@ -27,7 +27,7 @@ __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 }
 #include "flash90_kern.cuh"
 #ifndef LF_FL64_2X2_ANYTAIL
-#define LF_FL64_2X2_ANYTAIL 1
+#define LF_FL64_2X2_ANYTAIL 0
 #endif
 #if LF_FL64_SEER_H8
 #include "seer_d64_h8.h"

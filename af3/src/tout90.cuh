@@ -17,7 +17,7 @@
 #endif
 // Also share the packed and unpacked layouts of the ordinary two-warpgroup forms.
 #ifndef LF_TOUTGIN_PACK
-#define LF_TOUTGIN_PACK 1
+#define LF_TOUTGIN_PACK 0
 #endif
 #ifndef LF_TOUTGIN16_NOEDGE
 #define LF_TOUTGIN16_NOEDGE 1

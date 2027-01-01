@@ -311,7 +311,7 @@ struct Params {
 #endif
 // 1: the streamed D = 64 form holds the 16-, 32-, 48- and 64-key last tile and picks one from n. 0: a form for each.
 #ifndef LF_FL90K_ANYTAIL
-#define LF_FL90K_ANYTAIL 1
+#define LF_FL90K_ANYTAIL 0
 #endif
 struct FlOut16 { uint16_t v; };
 template <class OT>
