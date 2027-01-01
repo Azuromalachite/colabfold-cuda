@@ -1335,7 +1335,12 @@ for port in "${ports[@]}"; do
           subpids+=("$build_pid")
           continue
         elif [ -n "$use_cut" ] && [ -n "$port_kcut" ] && [[ "$x" == */kshard[0-9]*_tu.cu ]] && grep -q LF_KSHARD_EXPLICIT "$x"; then
-          how=listed_shard full_mib=$unit_mib unit_mib=2816
+          # AF2's Blackwell selector changes flash8hSm12K's signature.
+          # Skip its incompatible default list, keeping the full source and memory ticket.
+          case "$port:${x##*/} ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in
+            af2:kshard5_tu.cu\ *-DLF_AF2_SEER_SM12=1\ *|af2:kshard5_tu.cu\ *-DLF_AF2_SEER_SM12\ *) ;;
+            *) how=listed_shard full_mib=$unit_mib unit_mib=2816 ;;
+          esac
         elif [ -n "$use_dcut" ] && [ -n "$dcut" ] && [[ "$port:${x##*/}" == af3:trunk_driver_tu.cu || "$port:${x##*/}" == af3:pair_driver_tu.cu || "$port:${x##*/}" == af3:heads_driver_tu.cu || "$port:${x##*/}" == af3:diffusion_driver_tu.cu ]]; then
           how=cut_driver
         fi

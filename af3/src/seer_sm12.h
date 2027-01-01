@@ -9,8 +9,15 @@
 #if LF_AF2_SEER_SM12 != 0 && LF_AF2_SEER_SM12 != 1
 #error "LF_AF2_SEER_SM12 must be 0 or 1"
 #endif
+// build.sh passes AF2 flags to every port. Only its pair driver includes the
+// AF2 side of fl90::prepareSeer16. Keep the shared kernel unit independent.
+#if defined(LF_PAIR90_TU_SPLIT) && LF_AF2_SEER_SM12
+#define LF_AF2_SEER_SM12_TU 1
+#else
+#define LF_AF2_SEER_SM12_TU 0
+#endif
 #ifndef LF_FL8_SP_SEER_SM12
-#if defined(LF_AF3_MAIN_TU) || defined(LF_SEER_KERNEL_TU) || LF_AF2_SEER_SM12
+#if defined(LF_AF3_MAIN_TU) || defined(LF_SEER_KERNEL_TU) || LF_AF2_SEER_SM12_TU
 #define LF_FL8_SP_SEER_SM12 1
 #define LF_SEER_SM12_AUTO 1
 #else
