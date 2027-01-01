@@ -255,3 +255,33 @@ match. Conversely, matching instructions alone tell us little about host code,
 launches, memory use or outputs. In [HOMIE’s check of #2189](https://github.com/sokrypton/colabfold-cuda/commit/5cc8ff8c6),
 the reported SM89 instruction text matched across the two builds while their
 executables differed in size by 4,328 bytes.
+
+## `git log A..B -- file` answers a different question than "did this file change"
+
+`A..B` means *reachable from B, not from A*. When `A` and `B` diverge -- which two batch pins
+usually do -- a commit that touched the file on A's side is simply not in the range, so the count
+comes back `0` for a file that is not the same on both sides.
+
+Comparing a built worktree's pin against a PR's merge-base:
+
+```
+git log 5dda99246..866ac7391 -- plm/src/plm.cu        0 commits
+git merge-base --is-ancestor 5dda99246 866ac7391      NO - they diverge
+```
+
+The `0` was true and meant nothing. What answers the question is the blob, which does not care
+about topology:
+
+```
+git rev-parse A:path/file    57be39c8cb32
+git rev-parse B:path/file    57be39c8cb32      equal -> identical content
+git diff --stat A B -- path/file                empty -> same
+```
+
+Here they really were identical and the conclusion survived, which is the uncomfortable part: the
+wrong method agreed with the right one, so nothing flagged it. On a pair that *had* differed it
+would have licensed reusing a binary built from other source.
+
+**Check `--is-ancestor` before trusting any two-dot range**, or skip the range and compare blobs.
+For "has this file changed between two arbitrary commits", the blob hash is the direct answer and
+the log is a proxy that holds only on a linear history.
