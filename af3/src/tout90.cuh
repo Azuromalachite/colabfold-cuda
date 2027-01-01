@@ -11,6 +11,14 @@
 #ifndef LF_QK_BALANCE
 #define LF_QK_BALANCE 0
 #endif
+// Share the unpacked, edge-capable form with full rows. Packed rows stay specialised.
+#ifndef LF_TOUTGIN_EDGE
+#define LF_TOUTGIN_EDGE 1
+#endif
+// Also share the packed and unpacked layouts of the ordinary two-warpgroup forms.
+#ifndef LF_TOUTGIN_PACK
+#define LF_TOUTGIN_PACK 1
+#endif
 #ifndef LF_TOUTGIN16_NOEDGE
 #define LF_TOUTGIN16_NOEDGE 1
 #endif
@@ -1094,8 +1102,10 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
   using namespace tr90;
   using LQ = std::conditional_t<R_ == 3, LayTGQ8R3, LayTGQ8>;
   using LY = std::conditional_t<QKV_E8, LQ, std::conditional_t<GO_E8, LayTGE8, LayTG>>;
-  constexpr bool NO_EDGE = (PACK_M >= 1);
-  constexpr bool PACKED  = (PACK_M == 2);
+  // Mode 3 follows the exact pm == 2 test from launchToutGinImpl. The choice is
+  // uniform across all warps. PROD_E8 only accepts full tiles, even in this mode.
+  constexpr bool NO_EDGE = PACK_M == 3 ? PROD_E8 : (PACK_M >= 1);
+  const bool PACKED = PACK_M == 2 || (PACK_M == 3 && p.kvPack && p.edgeTiles == 0);
   constexpr bool SEP_PROD = (R_ == 3 && PROD_E8);
   constexpr int R = R_, P_NST = (R == 2 && GO_E8) ? 2 : 1, Y_NST = (R == 2 && QKV_E8) ? 2 : 1, WS = 3 * 16384;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -1223,6 +1233,8 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
   auto tileOf = [&](int k) {
     const int t = first + k * stride;
     if constexpr (NO_EDGE) return t;
+    // The 114-SM hint can be set even with no edge. P1 always took forward order.
+    if constexpr ((LF_TOUTGIN_EDGE || PACK_M == 3) && LM == 3) if (!p.edgeTiles) return t;
     return p.edgeFirst ? (p.tiles - 1 - t) : t;
   };
   const bool issuer = wiw == 0 && lane == 0;
@@ -1876,7 +1888,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
     // 6) Pipelined Q, K, V, bias WGMMAs (sY = dead sProd 16 KB!), prefetching next tile's sP during K/V
     constexpr bool EPI_H = !QKV_E8 && (K136 || HACC);
 #if LF_FL_SP_SEER != 0
-    constexpr bool DEFER_SEER = LF_FL_SP_SEER_V3 && LF_FL_SP_SEER_V3_DEFER && QKV_E8 && K8 && Q8 && PACKED;
+    constexpr bool DEFER_SEER = LF_FL_SP_SEER_V3 && LF_FL_SP_SEER_V3_DEFER && QKV_E8 && K8 && Q8 && PACK_M == 2;
 #endif
     auto epi = [&](int blk, auto& acc, bool needWaitRead) {
       if constexpr (EPI_H) { fenceU(acc); } else { fenceF(acc); }
@@ -1885,8 +1897,8 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         barSync(1 + wg);
       }
-      if constexpr (LF_Q16_BYTES && PACKED && !K8 && EPI_H && HACC) {
-        if (blk == 0 && p.q16b) {
+      if constexpr (LF_Q16_BYTES && !K8 && EPI_H && HACC) {
+        if (PACKED && blk == 0 && p.q16b) {
           const __half2 scH2 = __float2half2_rn(p.q16s);
           const uint32_t sc2 = *reinterpret_cast<const uint32_t*>(&scH2);
           const uint32_t swB = ((uint32_t)rl >> 2) & 1u;
@@ -1918,8 +1930,8 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         }
       }
 #if LF_Q8O8_16_FULL
-      if constexpr (!PACKED && !K8 && LM == 3 && EPI_H && HACC) {
-        if (blk == 0 && p.q16b) {
+      if constexpr (!K8 && LM == 3 && EPI_H && HACC) {
+        if (!PACKED && blk == 0 && p.q16b) {
           const __half2 scH2 = __float2half2_rn(p.q16s);
           const uint32_t sc2 = *reinterpret_cast<const uint32_t*>(&scH2);
           const uint32_t sw = (uint32_t)(rl & 7);
@@ -1956,7 +1968,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
       }
 #endif
       if (K8 && (blk == 1 || (Q8 && blk == 0))) {
-        if constexpr (PACKED) {
+        if (PACKED) {
           if (blk == 1) {
             const uint32_t sw = (uint32_t)((rl >> 2) & 1);
             if constexpr (QKV_E8) {
@@ -2161,7 +2173,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + wg);
         if (issuer) {
-          if constexpr (PACKED) {
+          if (PACKED) {
             const int slot0 = ((i >> 2) * p.kvT + (j0 >> 6)) * 4;
             const int c0 = (i & 3) * 128;
 #pragma unroll
@@ -2298,7 +2310,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
       }
 #endif
       if (issuer) {
-        if constexpr (PACKED) {
+        if (PACKED) {
           if constexpr (!K8) {
             if (blk != 0) {
               const uint64_t gBase = (uint64_t)(p.kvPack + (((size_t)(i >> 2) * (size_t)p.kvT + (size_t)(j0 >> 6)) * 4u) * 32768u
@@ -2393,7 +2405,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         barSync(1 + wg);
         if (issuer) {
-          if constexpr (PACKED) {
+          if (PACKED) {
             const int slot0 = ((i >> 2) * p.kvT + (j0 >> 6)) * 4;
             const int c0 = (i & 3) * 128;
 #pragma unroll

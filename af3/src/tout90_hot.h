@@ -32,7 +32,18 @@
 #define TOUT90_HOT_SEER(X)
 #endif
 
+// Two pairs have just one layout in HOT_BASE. With shared packing, keep
+// both accessors in this module so the ordinary unit emits no second copy.
+#if LF_TOUTGIN_PACK
+#define TOUT90_HOT_PACK(X) \
+  X(FTG, true, true, 3, true, 2, true, true, false, false, false, 2, false, false, false) \
+  X(FTG, true, true, 3, true, 0, false, true, true, false, false, 2, false, false, false)
+#else
+#define TOUT90_HOT_PACK(X)
+#endif
+
 #define TOUT90_HOT_LIST(X) \
   TOUT90_HOT_BASE(X) \
+  TOUT90_HOT_PACK(X) \
   TOUT90_HOT_TRIM(X) \
   TOUT90_HOT_SEER(X)
