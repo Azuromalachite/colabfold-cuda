@@ -156,7 +156,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
-        for flag in ("--lm-mask-rate=nan", "--lm-dropout=-1", "--msa-column-mask-rate=1.1",
+        # The shapes a bare strtod took while "nan" and "-1" beside them were refused:
+        # 0x1 is a valid C99 hex float meaning 1.0, and strtod skips leading whitespace.
+        # A mistyped 0.1 dropped everything instead of being refused.
+        for flag in ("--lm-dropout=0x1", "--lm-dropout=0X1", "--lm-mask-rate=+0.5",
+                     "--msa-column-mask-rate= 0.5", "--lm-mask-rate=-0.0",
+                     "--lm-mask-rate=nan", "--lm-dropout=-1", "--msa-column-mask-rate=1.1",
                      "--lm-mask-rate=0.1x", "--msa-max-depth=0", "--msa-max-depth=3.5", "--msa-max-depth=9999999999"):
             run(work, "-", flag, error=flag.split("=")[0] + " requires")
         run(work, INPUT, "--msa-max-depth=2", error="MSA encoder")

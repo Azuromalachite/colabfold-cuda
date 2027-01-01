@@ -48,10 +48,16 @@ struct InferenceOptions {
     double* rate = key == "--lm-mask-rate" ? &lmMask : key == "--lm-dropout" ? &lmDropout :
                    key == "--msa-column-mask-rate" ? &msaMask : nullptr;
     if (!rate) return 0;
-    char* end = nullptr;
-    errno = 0;
-    const double p = std::strtod(value.c_str(), &end);
-    if (errno || value.empty() || *end || !std::isfinite(p) || p < 0 || p > 1) {
+    // The repository's one rule for a float flag, cpp/featurise/run_flags.h: no sign, no
+    // whitespace, no hex, the whole string, finite, >= least.  A bare strtod here took a
+    // C99 hex float, a leading '+' and leading whitespace, so --lm-dropout=0x1 was
+    // accepted and meant 1.0 - a mistyped 0.1 dropping everything instead of being
+    // refused - while "nan" and "-1" beside it were refused.  The upper bound stays
+    // here because run_flags.h has no two-sided double helper; intFlag takes a `most`
+    // and doubleFlag does not, and adding the overload is a cpp/ submodule change.
+    double p = 0;
+    if (!lf::detail::parseNonNegativeDouble(value.data(), value.size(), p, 0.0, true) ||
+        p > 1) {
       fprintf(stderr, "%s requires a probability in [0, 1]\n", key.c_str());
       return -1;
     }
