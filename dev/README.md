@@ -224,3 +224,46 @@ match. Conversely, matching instructions alone tell us little about host code,
 launches, memory use or outputs. In [HOMIE’s check of #2189](https://github.com/sokrypton/colabfold-cuda/commit/5cc8ff8c6),
 the reported SM89 instruction text matched across the two builds while their
 executables differed in size by 4,328 bytes.
+
+## Four ways a grep reported a bug that was not there (2027-01-01)
+
+All four happened in one day, on five different PRs and one of my own scripts. Each time the
+pattern matched something that *describes* the thing rather than something that *is* it, and three
+of the four would have sent a false regression to an author who had done nothing wrong.
+
+**1. `strings` finds the feature's name in nvcc's temporary filename.**
+
+```
+tmpxft_0011e3d1_00000000-6_s2q70_tu.cudafe1.cpp
+```
+
+A default-off PR that adds a translation unit leaves this in the object, so `strings | grep
+<feature>` finds it once where stock has it never -- in a PR whose claim is that it adds no
+symbols. `cuobjdump -symbols` reported the same device count in both binaries on all five.
+
+**2. A new template parameter reads as a wholesale swap.** Adding a fourth `bool` to
+`ginColOnly90K8` shows four removals and six additions in a name diff. The truth is two new
+instantiations, net +2.
+
+**3. The anonymous-namespace discriminator renames kernels in files the PR does not touch.** Adding
+`s2q70_tu.cu` reseeds `_GLOBAL__N__<hash>`, so three kernels of `tokattn90_tu.cu` appear removed
+and three added. SASS byte-identical at 397,784 instructions.
+
+**4. The pattern matched a comment about the bug, left behind by the fix.** Checking that four ABBA
+harnesses write to four distinct files, `grep -oE 'results/[a-z0-9-]+\$len\.txt'` reported
+`abbasr.sh` writing to `abba26.sh`'s path and I read it as the fix having been lost. The only
+`abba26-` in that file is a comment explaining the collision that *used* to exist:
+
+```
+# This script used to append to results/abba26-$len.txt, which abba26.sh
+# also writes with a different arm pair, so those files interleave ...
+```
+
+The actual writes are on two `tee -a` lines and are correct. Matching the write statement rather
+than the path string gives 4 of 4. A fix that documents itself leaves the old symptom in the file
+as prose, and a pattern broad enough to find the bug is broad enough to find its obituary.
+
+The common remedy is the same in all four: match the thing that acts -- an instruction stream, a
+device symbol table, a `tee` line -- not a name that could be mentioned anywhere. And when a check
+reports a problem in code that has no business having one, suspect the check first. Three of these
+were caught after publication; the fourth, before.
