@@ -131,6 +131,19 @@ inline Ctx buildCtx(const Host& h, std::vector<void*>& owned) {
     tokMask[t] = h.tokMask[t] ? 1.f : 0.f; modSafe[t] = h.tokMask[t] ? mod[t] : 0;
     if (h.tokMask[t]) std::copy(h.tokFeat.begin() + (size_t)t * h.FT, h.tokFeat.begin() + (size_t)(t + 1) * h.FT, tokFeat.begin() + (size_t)t * h.FT);
   }
+#if defined(LF_OFOLD_SPATT) && (LF_OFOLD_SPATT < 0 || LF_OFOLD_SPATT > 1)
+#error "LF_OFOLD_SPATT must be 0 or 1"
+#endif
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+#if !LF_OFOLD_FLASH90
+  bool allLive = (T > 0);
+  for (int t = 0; t < T; ++t) {
+    if (!h.tokMask[t]) { allLive = false; break; }
+  }
+  c.allTokLive = allLive;
+#endif
+  c.chainFloorMask = spatt::computeChainFloorMask(h.chain.data(), T);
+#endif
   for (int i = 0; i < T; ++i) for (int j = 0; j < T; ++j) {
     const size_t q = (size_t)i * T + j;
     pairMask[q] = tokMask[i] * tokMask[j];
@@ -773,6 +786,10 @@ inline int foldOne(const Opts& o) {
     rows.push_back(std::vector<int>(M.i(key), M.i(key) + M.len(key)));
   } else rows = drawRows(c.S, o.recycles + 1, o.seed);
   std::map<std::string, std::vector<float>> taps;
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+  spatt::FoldGuard spattGuard;
+  if (!oracle) spatt::beginFold(c.T, c.allTokLive, c.chainFloorMask, EXACT, (int)rows.size());
+#endif
 #if LF_OFOLD_GRAPH_V2
   if (!oracle) {
     graph80::MsaStagingV2 msaStage;
@@ -781,14 +798,72 @@ inline int foldOne(const Opts& o) {
     const int msaCm = dimP("msa_trunk/msa_projection/weight", 0);
     msaWork.init(c.T, msaStage.maxS, msaCm);
     for (size_t p = 0; p < rows.size(); ++p) {
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+      spatt::setPass((int)p, (int)rows.size());
+#endif
       MsaPass mp = msaStage.preparePass(p, h, rows[p]);
       graph80::trunkPassV2(c, t, mp, c.pairMask, msaWork, allowGraphV2, nullptr, (int)p, p + 1 < rows.size());
       msaStage.markPassQueued(p);
     }
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+    if (spatt::state().jobActive) {
+      CK(cudaStreamSynchronize(STREAM));
+      if (spatt::checkAndConsumeOverflow()) {
+        graph80::state().destroyTrunkGraphs();
+        const size_t pb = t.z16 ? 2u : 4u;
+        zero(t.s, (size_t)c.T * (size_t)t.Cs * sizeof(float));
+        zero(t.z, (size_t)c.T * (size_t)c.T * (size_t)t.Cz * pb);
+        for (size_t p = 0; p < rows.size(); ++p) {
+          spatt::setPass((int)p, (int)rows.size());
+          MsaPass mp = msaStage.preparePass(p, h, rows[p]);
+          graph80::trunkPassV2(c, t, mp, c.pairMask, msaWork, allowGraphV2, nullptr, (int)p, p + 1 < rows.size());
+          msaStage.markPassQueued(p);
+        }
+      }
+    }
+#endif
     msaStage.release();
     msaWork.release();
   } else
 #endif
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+  {
+    auto runLegacyTrunk = [&] {
+      for (size_t p = 0; p < rows.size(); ++p) {
+        if (!oracle) spatt::setPass((int)p, (int)rows.size());
+        auto& passOwned = storage.pass;
+        MsaPass mp = msaPass(c, h, rows[p], passOwned);
+        trunkPass(c, t, mp, c.pairMask, oracle ? &taps : nullptr, (int)p, p + 1 < rows.size());
+        CK(cudaStreamSynchronize(STREAM));
+        for (void* q : passOwned) CK(cudaFree(q));
+        passOwned.clear();
+        if (oracle)
+          for (const char* k : {"msa_pair_", "single_", "pair_"}) {
+            const std::string n = k + std::to_string(p);
+            seam("pass " + std::to_string(p) + " " + k, taps[n], "tap/" + n);
+          }
+        if (oracle) {
+          const std::string sk = "oracle/tap/single_" + std::to_string(p), zk = "oracle/tap/pair_" + std::to_string(p);
+          if (M.has(sk) && M.has(zk)) {
+            CK(cudaMemcpy(t.s, M.f(sk), M.len(sk) * 4, cudaMemcpyHostToDevice));
+            upPair(t.z, t.z16, M.f(zk), M.len(zk));
+          }
+        }
+        taps.clear();
+      }
+    };
+    runLegacyTrunk();
+    if (!oracle && spatt::state().jobActive && spatt::checkAndConsumeOverflow()) {
+#if LF_OFOLD_GRAPH
+      destroyTrunkGraph();
+#endif
+      const size_t pb = t.z16 ? 2u : 4u;
+      zero(t.s, (size_t)c.T * (size_t)t.Cs * sizeof(float));
+      zero(t.z, (size_t)c.T * (size_t)c.T * (size_t)t.Cz * pb);
+      runLegacyTrunk();
+    }
+  }
+#else
   for (size_t p = 0; p < rows.size(); ++p) {
     auto& passOwned = storage.pass;
     MsaPass mp = msaPass(c, h, rows[p], passOwned);
@@ -813,7 +888,11 @@ inline int foldOne(const Opts& o) {
     }
     taps.clear();
   }
+#endif
   CK(cudaStreamSynchronize(STREAM));
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+  if (!oracle) spatt::logTraceIfEnabled();
+#endif
 #if LF_OFOLD_GRAPH_V2
   graph80::state().destroyTrunkGraphs();
 #endif
@@ -1418,7 +1497,14 @@ inline int ofoldMainImpl(int argc, char** argv) {
       } catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
       catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaStreamSynchronize(STREAM));
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+      if (code) {
+        releaseScratch();   // (a job that failed: a finished one's buffers are kept warm for the next)
+        spatt::releaseResources(true);
+      }
+#else
       if (code) releaseScratch();   // (a job that failed: a finished one's buffers are kept warm for the next)
+#endif
       return code;
     }, lf::standalone::OWN_QUEUE == serveDir);
     return 0;

@@ -88,6 +88,12 @@ inline void primeAllReady() {
 #if LF_OFOLD_FLASH90
   ofo::flash90::prime();
 #endif
+#if defined(LF_OFOLD_SPATT) && (LF_OFOLD_SPATT < 0 || LF_OFOLD_SPATT > 1)
+#error "LF_OFOLD_SPATT must be 0 or 1"
+#endif
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+  ofo::spatt::primeReady();
+#endif
 }
 
 inline uint64_t arenaEpochNow() {
@@ -567,6 +573,9 @@ struct TrunkV2Key {
   const void* tRt = nullptr;
   const void* sameChainMask = nullptr;
   uint64_t weightTag = 0, arenaEpoch = 0, memGen = 0;
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+  ofo::spatt::GraphKeyFields spattKey{};
+#endif
   bool operator==(const TrunkV2Key& o) const {
     return T == o.T && A == o.A && Cs == o.Cs && Cz == o.Cz && NT == o.NT &&
            z16 == o.z16 && exact == o.exact &&
@@ -579,7 +588,11 @@ struct TrunkV2Key {
            tokGroup == o.tokGroup && tokMask == o.tokMask &&
            tDist == o.tDist && tPb == o.tPb && tUv == o.tUv && tFr == o.tFr &&
            tRt == o.tRt && sameChainMask == o.sameChainMask &&
-           weightTag == o.weightTag && arenaEpoch == o.arenaEpoch && memGen == o.memGen;
+           weightTag == o.weightTag && arenaEpoch == o.arenaEpoch && memGen == o.memGen
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+           && spattKey == o.spattKey
+#endif
+           ;
   }
 };
 
@@ -1136,6 +1149,9 @@ inline void trunkPassV2T(const Ctx& c, Trunk& t, const MsaPass& mp, const float*
     cur.weightTag = weightIdentityTag();
     cur.arenaEpoch = arenaEpochNow();
     cur.memGen = MEM_GEN;
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+    cur.spattKey = ofo::spatt::graphKeyFields(c.allTokLive);
+#endif
     if (!(cur == st.trunkKey)) {
       st.destroyTrunkGraphs();
       st.trunkKey = cur;

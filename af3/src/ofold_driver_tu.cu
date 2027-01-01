@@ -32,18 +32,42 @@ void ofo::configurePrecision(ProcessSettings& s) {
 #if defined(LF_OFOLD_MOE120_MX8) && LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
   ofo::moe120::userNoFp8() = s.noFp8;
 #endif
+#if defined(LF_OFOLD_SPATT) && (LF_OFOLD_SPATT < 0 || LF_OFOLD_SPATT > 1)
+#error "LF_OFOLD_SPATT must be 0 or 1"
+#endif
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+  const bool keepSpatt = s.spatt && s.approx >= 2 && !s.f32;
+#endif
 #if LF_OFOLD_RUNTIME_FP8
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+  if (s.approx && !keepSpatt) fprintf(stderr, "OFold ignores --approx and uses its own precision settings\n");
+#else
   if (s.approx) fprintf(stderr, "OFold ignores --approx and uses its own precision settings\n");
+#endif
   const bool explicitFp8 = s.fp8Asked && !s.noFp8 && !s.f32;
   s.fp8Asked = explicitFp8;
   s.noFp8 = !explicitFp8;
   s.hopper8 = false;
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+  s.approx = keepSpatt ? 2 : 0;
+  s.spatt = keepSpatt;
+#else
   s.approx = 0;
+#endif
+#else
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+  if (s.fp8Asked || (s.approx && !keepSpatt)) fprintf(stderr, "OFold ignores --fp8 and --approx and uses its own precision settings\n");
 #else
   if (s.fp8Asked || s.approx) fprintf(stderr, "OFold ignores --fp8 and --approx and uses its own precision settings\n");
+#endif
   s.noFp8 = true;
   s.fp8Asked = s.hopper8 = false;
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+  s.approx = keepSpatt ? 2 : 0;
+  s.spatt = keepSpatt;
+#else
   s.approx = 0;
+#endif
 #endif
 }
 #endif

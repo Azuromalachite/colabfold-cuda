@@ -40,8 +40,14 @@ struct Ctx {
   // local geometry [NW*32*128]: the windowed reference vector (3) and its mask
   float *dvec, *dmask;
   bool anyPolymer = false;
-#if LF_OFOLD_FLASH90
+#if defined(LF_OFOLD_SPATT) && (LF_OFOLD_SPATT < 0 || LF_OFOLD_SPATT > 1)
+#error "LF_OFOLD_SPATT must be 0 or 1"
+#endif
+#if LF_OFOLD_FLASH90 || (defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT)
   bool allTokLive = false;
+#endif
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+  uint64_t chainFloorMask = 0ull;
 #endif
 };
 

@@ -56,11 +56,20 @@ struct TrunkGraphKey {
   int flash90Mode = 0;
 #endif
   uint64_t arenaEpoch = 0, memGen = 0;
+#if defined(LF_OFOLD_SPATT) && (LF_OFOLD_SPATT < 0 || LF_OFOLD_SPATT > 1)
+#error "LF_OFOLD_SPATT must be 0 or 1"
+#endif
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+  spatt::GraphKeyFields spattKey{};
+#endif
   bool operator==(const TrunkGraphKey& o) const {
     return ctx == o.ctx && T == o.T && Cs == o.Cs && Cz == o.Cz && s == o.s && sInit == o.sInit &&
            z == o.z && mask2T == o.mask2T && z16 == o.z16 && exact == o.exact &&
 #if LF_OFOLD_FLASH90
            allTokLive == o.allTokLive && flash90Mode == o.flash90Mode &&
+#endif
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+           spattKey == o.spattKey &&
 #endif
            arenaEpoch == o.arenaEpoch && memGen == o.memGen;
   }
@@ -139,6 +148,9 @@ inline void trunkPassT(const Ctx& c, Trunk& t, const MsaPass& mp, const float* m
                       c.allTokLive, ofo::flash90::modeMask(),
 #endif
                       tempArena().epoch, MEM_GEN};
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+    cur.spattKey = spatt::graphKeyFields(c.allTokLive);
+#endif
     if (!(cur == gc.key)) { gc.destroy(); gc.key = cur; }
     if (!gc.warmed) {
       runSingleAndPairformer();

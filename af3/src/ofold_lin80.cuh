@@ -3548,6 +3548,14 @@ struct Lin80State {
   // Concatenated half weight cache: (w0, w1, w2, w3, o0, o1, o2, o3, in) -> half*
   using ConcatKey = std::tuple<const half*, const half*, const half*, const half*, int, int, int, int, int>;
   std::map<ConcatKey, const half*> concatCache;
+#if defined(LF_OFOLD_SPATT) && (LF_OFOLD_SPATT < 0 || LF_OFOLD_SPATT > 1)
+#error "LF_OFOLD_SPATT must be 0 or 1"
+#endif
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+  // Concatenated QKVg weight cache with power-of-2 prescaled V rows (keyed by vScale float bits).
+  using ConcatScaledKey = std::tuple<const half*, const half*, const half*, const half*, int, int, int, int, int, uint32_t>;
+  std::map<ConcatScaledKey, const half*> concatScaledCache;
+#endif
 
   // Folded AdaLN weight cache: (wBase, lnBase, nb, outPerBlk, in) -> half* (nullptr if invalid/overflow)
   using FoldKey = std::tuple<const half*, const float*, int, int, int>;
@@ -3635,6 +3643,9 @@ struct Lin80State {
       heldAllocs.clear();
     }
     concatCache.clear();
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+    concatScaledCache.clear();
+#endif
     foldCache.clear();
     for (auto& kv : f16Plans) kv.second.destroy();
     f16Plans.clear();
@@ -3771,6 +3782,51 @@ inline const half* getConcat4Half(const half* w0, int o0, const half* w1, int o1
   st.concatCache.emplace(key, dst);
   return dst;
 }
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+__global__ void __launch_bounds__(256)
+scaleHalfK(half* __restrict__ dst, const half* __restrict__ src, size_t n, float scale)
+#if LF_OFOLD_OWN(9)
+{
+  const size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+  if (i < n) dst[i] = __float2half_rn(__half2float(src[i]) * scale);
+}
+#else
+;
+#endif
+
+inline const half* getConcat4HalfScaledV(const half* w0, int o0, const half* w1, int o1,
+                                         const half* w2, int o2, const half* w3, int o3,
+                                         int in, float vScale) {
+  if (!w0 || !w1 || !w2 || !w3 || o0 <= 0 || o1 <= 0 || o2 <= 0 || o3 <= 0 || in <= 0) return nullptr;
+  uint32_t scaleBits = 0u;
+  std::memcpy(&scaleBits, &vScale, sizeof(scaleBits));
+  auto& st = state();
+  const Lin80State::ConcatScaledKey key{w0, w1, w2, w3, o0, o1, o2, o3, in, scaleBits};
+  auto it = st.concatScaledCache.find(key);
+  if (it != st.concatScaledCache.end()) return it->second;
+  if (capturingNow()) return nullptr;
+  const size_t n0 = (size_t)o0 * (size_t)in;
+  const size_t n1 = (size_t)o1 * (size_t)in;
+  const size_t n2 = (size_t)o2 * (size_t)in;
+  const size_t n3 = (size_t)o3 * (size_t)in;
+  half* dst = static_cast<half*>(st.allocHeld((n0 + n1 + n2 + n3) * sizeof(half)));
+  if (!dst) return nullptr;
+  if (cudaMemcpyAsync(dst, w0, n0 * sizeof(half), cudaMemcpyDeviceToDevice, STREAM) != cudaSuccess ||
+      cudaMemcpyAsync(dst + n0, w1, n1 * sizeof(half), cudaMemcpyDeviceToDevice, STREAM) != cudaSuccess ||
+      cudaMemcpyAsync(dst + n0 + n1 + n2, w3, n3 * sizeof(half), cudaMemcpyDeviceToDevice, STREAM) != cudaSuccess) {
+    cudaGetLastError();
+    st.discardHeld(dst);
+    return nullptr;
+  }
+  scaleHalfK<<<blocks(n2, 256), 256, 0, STREAM>>>(dst + n0 + n1, w2, n2, vScale);
+  if (cudaGetLastError() != cudaSuccess) {
+    st.discardHeld(dst);
+    return nullptr;
+  }
+  st.concatScaledCache.emplace(key, dst);
+  return dst;
+}
+#endif
 
 inline const half* requireConcat2HalfForI8(const half* w0, int o0, const half* w1, int o1, int in) {
   const half* p = getConcat2Half(w0, o0, w1, o1, in);

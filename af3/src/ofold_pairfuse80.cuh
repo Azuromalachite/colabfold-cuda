@@ -134,6 +134,310 @@
 #define LF_OFOLD_PAIRFUSE80 (LF_OFOLD_PAIRFUSE80_V3 || LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8 || LF_OFOLD_RUNTIME_FP8)
 #endif
 
+#if defined(LF_OFOLD_SPATT) && (LF_OFOLD_SPATT < 0 || LF_OFOLD_SPATT > 1)
+#error "LF_OFOLD_SPATT must be 0 or 1"
+#endif
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+#include "ofold_spatt.h"
+#include "ofold_spatt_bridge.h"
+#include "sparsegrid80.h"
+
+namespace ofo {
+namespace spatt {
+
+// In-place BF16 -> FP16 vectorized (8 elements / uint4) conversion with FP16 non-finite overflow flag.
+// Exact bit-shift BF16 -> FP32 unpack works across all GPU architectures (sm_70..sm_120a).
+__global__ void __launch_bounds__(256)
+bf16ToHalfInPlaceOvfK(void* __restrict__ buf, size_t nVec8, unsigned* __restrict__ pvOvf)
+#if LF_OFOLD_OWN(8)
+{
+  const size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+  unsigned bad = 0u;
+  if (i < nVec8) {
+    uint4* ptr = reinterpret_cast<uint4*>(buf);
+    const uint4 raw = ptr[i];
+    const uint32_t in[4] = {raw.x, raw.y, raw.z, raw.w};
+    uint32_t out[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float f0 = __uint_as_float((in[k] & 0xffffu) << 16);
+      const float f1 = __uint_as_float(in[k] & 0xffff0000u);
+      const __half2 h2 = __float22half2_rn(make_float2(f0, f1));
+      const uint32_t hu = *reinterpret_cast<const uint32_t*>(&h2);
+      out[k] = hu;
+      if (((hu & 0x7c00u) == 0x7c00u) || ((hu & 0x7c000000u) == 0x7c000000u)) bad = 1u;
+    }
+    ptr[i] = make_uint4(out[0], out[1], out[2], out[3]);
+  }
+  if (__any_sync(0xffffffffu, bad != 0u) && ((threadIdx.x & 31) == 0) && pvOvf) {
+    atomicExch(pvOvf, 1u);
+  }
+}
+#else
+;
+#endif
+
+struct RuntimeState {
+  bool probed = false;
+  bool hooked = false;
+  Backend backend = Backend::None;
+
+  void* scratch = nullptr;
+  size_t scratchCap = 0u;
+  unsigned* dPvOvf = nullptr;
+  float* bMax = nullptr;
+  uint32_t* spBuf64 = nullptr;
+  void* spMeta = nullptr;
+
+  int foldT = 0;
+  int maxChunkRows = 0;
+  uint64_t chainFloorMask = 0ull;
+  bool jobActive = false;
+  bool passActive = false;
+  bool blockActive = false;
+  bool allTokLive = false;
+  bool ovfDisabled = false;
+  bool traceLogged = false;
+  const char* skipReason = nullptr;
+  TraceStats stats{};
+};
+
+inline RuntimeState& state() {
+  static LF_TLS RuntimeState st;
+  return st;
+}
+
+inline void releaseResources(bool quiet = false) {
+  auto& st = state();
+  st.jobActive = false;
+  st.passActive = false;
+  st.blockActive = false;
+  st.ovfDisabled = false;
+  if (st.scratch) {
+    if (!capturingNow()) {
+      cudaError_t err = cudaStreamSynchronize(STREAM);
+      if (quiet) { if (err != cudaSuccess) cudaGetLastError(); } else CK(err);
+    }
+    cudaError_t err = lfFree(st.scratch);
+    st.scratch = nullptr;
+    if (quiet) { if (err != cudaSuccess) cudaGetLastError(); } else CK(err);
+  }
+  st.scratchCap = 0u;
+  st.dPvOvf = nullptr;
+  st.bMax = nullptr;
+  st.spBuf64 = nullptr;
+  st.spMeta = nullptr;
+  st.maxChunkRows = 0;
+}
+
+inline void ensureHook() {
+  auto& st = state();
+  if (st.hooked) return;
+  st.hooked = true;
+  FORGET_HOOKS.push_back([] { releaseResources(); });
+}
+
+inline void primeReady() {
+  auto& st = state();
+  if (st.probed || capturingNow()) return;
+  ensureHook();
+  const int cc = ccOf();
+  const bool hopOk = (cc == 90) && fl90::tu_ofoldSparse16Ready();
+  bool ampOk = false;
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80
+  if (cc == 80 || cc == 86) {
+    ampOk = sparsegrid80::wideReady();
+#if LF_SPARSE_GRID80_ADAPTIVE
+    if (ampOk && sparsegrid80::WIDE_ADAPT_ON) ampOk = sparsegrid80::wideAdaptReady();
+#endif
+  }
+#endif
+  st.backend = selectBackend(cc, hopOk, ampOk);
+  st.probed = true;
+}
+
+inline bool beginFold(int T, bool allTokLive, uint64_t chainFloorMask, bool exact, int totalPasses) {
+  auto& st = state();
+  primeReady();
+  st.foldT = T;
+  st.allTokLive = allTokLive;
+  st.chainFloorMask = chainFloorMask;
+  st.jobActive = false;
+  st.passActive = false;
+  st.blockActive = false;
+  st.ovfDisabled = false;
+  st.traceLogged = false;
+  st.skipReason = nullptr;
+  st.stats = TraceStats{};
+  st.stats.totalPasses = totalPasses;
+
+  const bool spFlag = sparseAllowed() && approxAllowed(2);
+  const bool optOut = runtimeOptOut();
+  const int minTOvr = runtimeMinTOverride();
+  if (!spFlag) { st.skipReason = "not_requested"; return false; }
+  if (exact) { st.skipReason = "exact_f32"; return false; }
+  if (optOut) { st.skipReason = "OFOLD_SPATT=0"; return false; }
+  if (st.backend == Backend::None) { st.skipReason = "backend_unavailable"; return false; }
+  if (!allTokLive) { st.skipReason = "masked_tokens"; return false; }
+  if (totalPasses < 2) { st.skipReason = "single_pass"; return false; }
+  if (!isJobEligible(st.backend, T, allTokLive, exact, spFlag, optOut, false, totalPasses, minTOvr)) {
+    st.skipReason = (T > MAX_T) ? "above_max_T" : "below_min_T";
+    return false;
+  }
+
+  int maxR = 0;
+  size_t needBytes = 0u;
+  HopperLayout hl{};
+  AmpereLayout al{};
+  if (st.backend == Backend::HopperSeer16) {
+    maxR = T;
+    hl = hopperLayout(maxR, HEADS);
+    needBytes = hl.totalBytes;
+  } else {
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80
+    maxR = maxChunkRowsBound(T);
+    const size_t metaB = sparsegrid80::metaBytesWide(T, (size_t)maxR, HEADS);
+    al = ampereLayout(metaB);
+    needBytes = al.totalBytes;
+#else
+    st.skipReason = "ampere_disabled";
+    return false;
+#endif
+  }
+
+  // Exception-safe allocation OUTSIDE CUDA graph capture: allocate into local pointer first,
+  // publish to state ONLY after success.
+  if (needBytes > st.scratchCap) {
+    if (capturingNow()) { st.skipReason = "in_capture"; return false; }
+    void* fresh = nullptr;
+    cudaError_t err = devMalloc(&fresh, needBytes);
+    if (err != cudaSuccess) {
+      cudaGetLastError();
+#if LF_OFOLD_GRAPH
+      tempArena().releaseIdle();
+#endif
+      trimPool();
+      err = devMalloc(&fresh, needBytes);
+    }
+    if (err != cudaSuccess || !fresh) {
+      cudaGetLastError();
+      st.skipReason = "scratch_oom";
+      return false;
+    }
+    if (st.scratch) {
+      CK(cudaStreamSynchronize(STREAM));
+      CK(lfFree(st.scratch));
+    }
+    st.scratch = fresh;
+    st.scratchCap = needBytes;
+  }
+
+  uint8_t* base = static_cast<uint8_t*>(st.scratch);
+  if (st.backend == Backend::HopperSeer16) {
+    st.dPvOvf = reinterpret_cast<unsigned*>(base + hl.offOvf);
+    st.bMax = reinterpret_cast<float*>(base + hl.offBMax);
+    st.spBuf64 = reinterpret_cast<uint32_t*>(base + hl.offSpBuf);
+    st.spMeta = nullptr;
+  } else {
+    st.dPvOvf = reinterpret_cast<unsigned*>(base + al.offOvf);
+    st.bMax = nullptr;
+    st.spBuf64 = nullptr;
+    st.spMeta = static_cast<void*>(base + al.offMeta);
+  }
+  st.maxChunkRows = maxR;
+  CK(cudaMemsetAsync(st.dPvOvf, 0, sizeof(unsigned), STREAM));
+  st.jobActive = true;
+  return true;
+}
+
+inline void setPass(int passIdx, int totalPasses) {
+  auto& st = state();
+  st.blockActive = false;
+  const bool active = st.jobActive && !st.ovfDisabled && isPassSparseEligible(passIdx, totalPasses);
+  st.passActive = active;
+  if (active) {
+    st.stats.sparsePasses++;
+  } else {
+    st.stats.densePasses++;
+    if (st.jobActive && !st.ovfDisabled && passIdx == totalPasses - 1) st.stats.denseFinalPass++;
+  }
+}
+
+struct BlockScope {
+  BlockScope(const char* prefix, int blockIdx) {
+    auto& st = state();
+    if (st.passActive && isPairformerStack(prefix)) {
+      if (isBlockSparseEligible(prefix, blockIdx)) {
+        st.blockActive = true;
+      } else {
+        st.blockActive = false;
+        st.stats.denseEarlyBlocks++;
+      }
+    } else {
+      st.blockActive = false;
+    }
+  }
+  ~BlockScope() noexcept { state().blockActive = false; }
+};
+
+inline bool checkAndConsumeOverflow() {
+  auto& st = state();
+  if (!st.jobActive || st.ovfDisabled || !st.dPvOvf) return false;
+  unsigned ovf = 0u;
+  CK(cudaMemcpy(&ovf, st.dPvOvf, sizeof(unsigned), cudaMemcpyDeviceToHost));
+  if (ovf == 0u) return false;
+  fprintf(stderr, "ofold spatt: FP16 PV overflow detected (flag=0x%x); retrying trunk with dense FP32 attention\n", ovf);
+  st.ovfDisabled = true;
+  st.passActive = false;
+  st.blockActive = false;
+  st.stats.ovfRetries++;
+  CK(cudaMemsetAsync(st.dPvOvf, 0, sizeof(unsigned), STREAM));
+  return true;
+}
+
+inline GraphKeyFields graphKeyFields(bool allTokLive) {
+  const auto& st = state();
+  GraphKeyFields k{};
+  k.passActive = st.passActive;
+  k.allTokLive = allTokLive;
+  k.backend = st.passActive ? (int)st.backend : 0;
+  k.scratch = st.passActive ? st.scratch : nullptr;
+  k.ovf = st.passActive ? (const void*)st.dPvOvf : nullptr;
+  return k;
+}
+
+inline void logTraceIfEnabled() {
+  auto& st = state();
+  if (st.traceLogged || !traceEnabled()) return;
+  st.traceLogged = true;
+  fprintf(stderr,
+          "ofold spatt: T=%d backend=%s active=%d reason=%s passes=%d sparse_passes=%d dense_passes=%d "
+          "sparse_chunks=%llu (hopper=%llu ampere=%llu) dense_chunks=%llu early_blocks=%llu final_pass=%llu "
+          "tail_fb=%llu ovf_retries=%llu\n",
+          st.foldT, backendName(st.backend), (int)(st.jobActive && !st.ovfDisabled),
+          st.skipReason ? st.skipReason : (st.ovfDisabled ? "ovf_retry_dense" : "active"),
+          st.stats.totalPasses, st.stats.sparsePasses, st.stats.densePasses,
+          (unsigned long long)st.stats.sparseChunks,
+          (unsigned long long)st.stats.sparseHopper, (unsigned long long)st.stats.sparseAmpere,
+          (unsigned long long)st.stats.denseChunks,
+          (unsigned long long)st.stats.denseEarlyBlocks, (unsigned long long)st.stats.denseFinalPass,
+          (unsigned long long)st.stats.denseFallbackTail, (unsigned long long)st.stats.ovfRetries);
+}
+
+struct FoldGuard {
+  ~FoldGuard() noexcept {
+    auto& st = state();
+    st.jobActive = false;
+    st.passActive = false;
+    st.blockActive = false;
+    st.ovfDisabled = false;
+  }
+};
+
+}  // namespace spatt
+}  // namespace ofo
+#endif  // LF_OFOLD_SPATT
+
 #if LF_OFOLD_PAIRFUSE80
 #define PF80_HAS_I8 (LF_OFOLD_PAIRFUSE80_I8 || LF_OFOLD_RUNTIME_FP8)
 #define PF80_HAS_HALF_BRIDGE (LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8)
@@ -4888,6 +5192,69 @@ inline bool mhaHalf80AttnOnly(const L& a, const half* xH, int B, int Lq, int Lk,
   fr(qH); fr(kH); fr(vH); fr(gH);
   return ok;
 }
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT && LF_OFOLD_LIN80
+inline bool mhaHalf80AttnOnlySparse(const L& a, const half* xH, const half* biasTH, int Tpad,
+                                    int nb, int T, int C, int H, int b0, bool& biasComputed, half* oH
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80
+                                    , sparsegrid80::WideBiasReuse* ampReuse = nullptr
+#endif
+                                    ) {
+  auto& st = ofo::spatt::state();
+  if (!st.blockActive || EXACT || H != ofo::spatt::HEADS || C != ofo::spatt::CHANNEL_Z) return false;
+  if (!biasTH || !oH || (Tpad & 7) != 0 || Tpad < T) return false;
+  if (a.has("query_projection/bias")) return false;
+  if (!ofo::spatt::isChunkEligible(st.backend, T, b0, nb) || nb > st.maxChunkRows) return false;
+  if ((((uintptr_t)biasTH | (uintptr_t)oH) & 15u) != 0) return false;
+  const Wp qw = a("query_projection/weight"), kw = a("key_projection/weight"),
+           vw = a("value_projection/weight"), gw = a("gate_projection/weight");
+  if (!qw.h || !kw.h || !vw.h || !gw.h) return false;
+  const int inner = a.dim("query_projection/weight", 0);
+  if (inner != ofo::spatt::INNER) return false;
+  const size_t nqRows = (size_t)nb * (size_t)T;
+  const float scale = 1.f / std::sqrt((float)ofo::spatt::HEAD_DIM);
+
+  if (st.backend == ofo::spatt::Backend::HopperSeer16) {
+    const float vScale = ofo::spatt::hopperVScale(T);
+    const float outSc = ofo::spatt::hopperOutScale(T);
+    const half* wQKVg = lin80::getConcat4HalfScaledV(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, C, vScale);
+    if (!wQKVg) return false;
+    half* qkvgH = tmp<half>(nqRows * (size_t)(4 * inner));
+    lin80::gemmHalfOutRaw(xH, wQKVg, qkvgH, nqRows, C, 4 * inner);
+    const bool ok = fl90::tu_runOfoldSparse16(
+        qkvgH, biasTH, Tpad, oH, T, H, (size_t)nb, b0, scale, outSc,
+        st.chainFloorMask, !biasComputed, st.bMax, st.spBuf64, st.dPvOvf, STREAM, false);
+    if (ok) {
+      const size_t nVec8 = (nqRows * (size_t)inner) >> 3;
+      ofo::spatt::bf16ToHalfInPlaceOvfK<<<blocks(nVec8, 256), 256, 0, STREAM>>>(oH, nVec8, st.dPvOvf);
+      biasComputed = true;
+      st.stats.sparseChunks++;
+      st.stats.sparseHopper++;
+    }
+    fr(qkvgH);
+    return ok;
+  }
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80
+  if (st.backend == ofo::spatt::Backend::AmpereWide80) {
+    const half* wQKVg = lin80::getConcat4Half(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, C);
+    if (!wQKVg || !st.spMeta) return false;
+    half* qkvgH = tmp<half>(nqRows * (size_t)(4 * inner));
+    lin80::gemmHalfOutRaw(xH, wQKVg, qkvgH, nqRows, C, 4 * inner);
+    const bool ok = sparsegrid80::launchWideF16(
+        qkvgH, biasTH, Tpad, oH, T, H, (size_t)nb, scale, false,
+        st.spMeta, st.dPvOvf, STREAM, ampReuse);
+    if (ok) {
+      biasComputed = true;
+      if (ampReuse) ampReuse->ready = true;
+      st.stats.sparseChunks++;
+      st.stats.sparseAmpere++;
+    }
+    fr(qkvgH);
+    return ok;
+  }
+#endif
+  return false;
+}
+#endif
 
 // All triangle calls here use the same tensor for Q, K and V. For
 // triAttnEnd the update may reuse x, so project only after all its reads.
@@ -6144,10 +6511,50 @@ inline void pairUpdateCore80(const L& p, __nv_bfloat16* z, int T, const float* m
           (((uintptr_t)saOutW | (uintptr_t)z | (uintptr_t)xEnd) & 15u) == 0) {
         const int rowsAtMax = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)84 << 20) / ((size_t)T * (size_t)C)));
         const int nSlices = (T + rowsAtMax - 1) / rowsAtMax;
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT && LF_OFOLD_LIN80
+        const bool spActiveSa = ofo::spatt::state().blockActive;
+        const int rowsAtV3 = spActiveSa
+            ? ofo::spatt::alignChunkStep(T, rowsAtMax, ofo::spatt::chunkQuantum(ofo::spatt::state().backend))
+            : ((T + nSlices - 1) / nSlices);
+        bool spBiasDoneSa = false;
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80
+        sparsegrid80::WideBiasReuse ampReuseSa{};
+        if (spActiveSa && ofo::spatt::state().backend == ofo::spatt::Backend::AmpereWide80) {
+          ampReuseSa.retain(ofo::spatt::state().spMeta, (size_t)rowsAtV3);
+        }
+#endif
+#else
         const int rowsAtV3 = (T + nSlices - 1) / nSlices;
+#endif
         half* oH = tmp<half>((size_t)rowsAtV3 * (size_t)T * 128u);
         for (int b0 = 0; b0 < T; b0 += rowsAtV3) {
           const int nb = std::min(rowsAtV3, T - b0);
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT && LF_OFOLD_LIN80
+          const half* xb = x + (size_t)b0 * (size_t)T * (size_t)C;
+          bool spRan = false;
+          if (spActiveSa) {
+            spRan = mhaHalf80AttnOnlySparse(saAp, xb, biasTH, Tpad, nb, T, C, H, b0, spBiasDoneSa, oH
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80
+                                            , &ampReuseSa
+#endif
+                                            );
+            if (!spRan) ofo::spatt::state().stats.denseFallbackTail++;
+          }
+          if (!spRan) {
+            ofoldFlash80::AttnP16 ap16{};
+            ap16.biasH = biasTH; ap16.bP = 1; ap16.bB = 0; ap16.bH = (long long)T * Tpad; ap16.bQ = Tpad;
+            ap16.mask = mask2 ? mask2 + (size_t)b0 * (size_t)T : nullptr;
+            ap16.mP = nb; ap16.mB = T;
+            if (!mhaHalf80AttnOnly(saAp, xb, nb, T, T, C, H, ap16, oH
+#if LF_OFOLD_FLASH90
+                                   , allTokLive
+#endif
+                                   )) {
+              lfFailJob("ofold: mhaHalf80AttnOnly launch failed in pairUpdateCore80 triAttnStart");
+            }
+            ofo::spatt::state().stats.denseChunks++;
+          }
+#else
           ofoldFlash80::AttnP16 ap16{};
           ap16.biasH = biasTH; ap16.bP = 1; ap16.bB = 0; ap16.bH = (long long)T * Tpad; ap16.bQ = Tpad;
           ap16.mask = mask2 ? mask2 + (size_t)b0 * (size_t)T : nullptr;
@@ -6160,6 +6567,7 @@ inline void pairUpdateCore80(const L& p, __nv_bfloat16* z, int T, const float* m
                                  )) {
             lfFailJob("ofold: mhaHalf80AttnOnly launch failed in pairUpdateCore80 triAttnStart");
           }
+#endif
           if (fuseEaBias) {
             triAttnStartOutProjAddTransposeLn512K<false, true><<<blocks((size_t)nb * (size_t)T, 128), 256, 0, STREAM>>>(
                 oH, saOutW, z, xEnd, nullptr, nullptr, b0, nb, T, P,
@@ -6274,6 +6682,48 @@ inline void pairUpdateCore80(const L& p, __nv_bfloat16* z, int T, const float* m
           (((uintptr_t)eaOutWLoc | (uintptr_t)z) & 15u) == 0) {
         oHAll = tmp<half>(P * 128u);
         eaOutW = eaOutWLoc;
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT && LF_OFOLD_LIN80
+        const bool spActiveEa = ofo::spatt::state().blockActive;
+        const int rowsAtEnd = spActiveEa
+            ? ofo::spatt::alignChunkStep(T, ofo::spatt::maxChunkRowsBound(T),
+                                         ofo::spatt::chunkQuantum(ofo::spatt::state().backend))
+            : rowsAt;
+        bool spBiasDoneEa = false;
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80
+        sparsegrid80::WideBiasReuse ampReuseEa{};
+        if (spActiveEa && ofo::spatt::state().backend == ofo::spatt::Backend::AmpereWide80) {
+          ampReuseEa.retain(ofo::spatt::state().spMeta, (size_t)rowsAtEnd);
+        }
+#endif
+        for (int b0 = 0; b0 < T; b0 += rowsAtEnd) {
+          const int nb = std::min(rowsAtEnd, T - b0);
+          const half* xb = xEnd + (size_t)b0 * (size_t)T * (size_t)C;
+          half* oHSlice = oHAll + (size_t)b0 * (size_t)T * 128u;
+          bool spRan = false;
+          if (spActiveEa) {
+            spRan = mhaHalf80AttnOnlySparse(eaAp, xb, biasTH, Tpad, nb, T, C, H, b0, spBiasDoneEa, oHSlice
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80
+                                            , &ampReuseEa
+#endif
+                                            );
+            if (!spRan) ofo::spatt::state().stats.denseFallbackTail++;
+          }
+          if (!spRan) {
+            ofoldFlash80::AttnP16 ap16{};
+            ap16.biasH = biasTH; ap16.bP = 1; ap16.bB = 0; ap16.bH = (long long)T * Tpad; ap16.bQ = Tpad;
+            ap16.mask = mask2T ? mask2T + (size_t)b0 * (size_t)T : nullptr;
+            ap16.mP = nb; ap16.mB = T;
+            if (!mhaHalf80AttnOnly(eaAp, xb, nb, T, T, C, H, ap16, oHSlice
+#if LF_OFOLD_FLASH90
+                                   , allTokLive
+#endif
+                                   )) {
+              lfFailJob("ofold: mhaHalf80AttnOnly launch failed in pairUpdateCore80 triAttnEnd");
+            }
+            ofo::spatt::state().stats.denseChunks++;
+          }
+        }
+#else
         for (int b0 = 0; b0 < T; b0 += rowsAt) {
           const int nb = std::min(rowsAt, T - b0);
           ofoldFlash80::AttnP16 ap16{};
@@ -6290,6 +6740,7 @@ inline void pairUpdateCore80(const L& p, __nv_bfloat16* z, int T, const float* m
             lfFailJob("ofold: mhaHalf80AttnOnly launch failed in pairUpdateCore80 triAttnEnd");
           }
         }
+#endif
       } else
 #endif
       {
@@ -6618,12 +7069,19 @@ inline bool tryPairformerStack(const std::string& prefix, float* s, PT* z, int T
       }
 
       // pairUpdateCore80 consumes & frees xCarry, then allocates & fills bias and xNext (after xEnd is freed!).
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+      {
+        ofo::spatt::BlockScope spattBlk(prefix.c_str(), b);
+#endif
       pairUpdateCore80(lp.sub("pair_update"), z, T, c.pairMask, mask2T, c.pairGroup, c.pairMask,
                        xCarry, &pa, bias, H, wantNext, xNext, nextW, nextB
 #if LF_OFOLD_FLASH90
                        , c.allTokLive
 #endif
                        );
+#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+      }
+#endif
       xCarry = xNext;
 
       // pair_attention (bias is already computed — zero zn alloc, zero pair LN!)
