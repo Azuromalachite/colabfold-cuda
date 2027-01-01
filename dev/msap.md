@@ -153,3 +153,29 @@ it. `diffAttn48K` is **not** this port's: it is defined in `af3/src/diffattn80.c
 `<2,false,48>`, so a single register figure quoted for "the differential attention" says nothing
 without the form beside it. Anything to be changed there belongs with whoever owns `diffattn80`, not
 here; `swigluUpK` and `select.cuh` are what this port actually owns.
+
+### The same tiling, two different stage counts
+
+`opmProjectK` in `msap.cu` shares the SwiGLU's staging exactly -- `SG_STAGE`, `SG_BM`, `SG_KT`, and
+the same `__launch_bounds__(SG_NTH, 2)` asking for two blocks an SM. What it does not share is the
+stage choice. It is templated on the output type alone, its pipeline runs `SG_STAGES - 1` stages with
+`SG_STAGES` fixed at 5 for anything sm_80 and later, and the host hands it `sgSmem()` directly:
+
+| kernel | stages on Ada | shared a block | two blocks | fits 102,400 B? | blocks an SM |
+|---|---:|---:|---:|---|---:|
+| `swigluUpK` | 3 (via `use3Stages()`) | 49,152 B | 98,304 B | yes | **2** |
+| `opmProjectK` | 5 (fixed) | 81,920 B | 163,840 B | no | **1** |
+
+So `opmProjectK` asks for two blocks an SM and cannot get them, and registers are not the reason:
+2 x 128 x 226 is 57,856 of 65,536, which would allow the second block. Shared memory alone decides it,
+leaving 128 of 1,536 threads resident, 8.3%.
+
+The asymmetry is the observation, not a proposed change. The mechanism for fitting two blocks already
+exists in this port and is applied one file away, but nothing here establishes that three stages would
+be faster for this kernel: a shorter ring hides less latency, and `opmProjectK`'s share of a real run
+is unmeasured, since everything above is a static reading of a binary with no weights and no fold
+behind it. What can be said is that the stage count was tuned for one of the two kernels that carry
+the same request, and that the Ada consequence of the other's 5 is a single block an SM.
+
+Of the port's own kernels, these two are the only register-heavy ones; the other twenty in `msap.cu`
+sit at `REG:26..40` with 4 KB of shared at most, nowhere near either limit.
