@@ -51,7 +51,7 @@ class TheDefectThisExistsFor(unittest.TestCase):
         out = run_check(tree)
         self.assertEqual(out.returncode, 1)
         self.assertIn("inference.cuh", out.stdout)
-        self.assertIn("parseNonNegativeDouble", out.stdout)
+        self.assertIn("calls lf::detail::parseNonNegativeDouble but", out.stdout)
 
     def test_the_real_fix_clears_it(self):
         tree = make_tree(self, {"ef2/src/inference.cuh":
@@ -69,6 +69,7 @@ class TheDefectThisExistsFor(unittest.TestCase):
         out = run_check(tree)
         self.assertEqual(out.returncode, 1)
         self.assertIn("inference.cuh", out.stdout)
+        self.assertIn("calls lf::intFlag but", out.stdout)
         self.assertNotIn("ef2.cu:", out.stdout)
 
 
@@ -175,6 +176,7 @@ class Reporting(unittest.TestCase):
         self.assertEqual(out.returncode, 0)
         self.assertIn("af3/src/ok.cuh", out.stdout)
         self.assertIn("reaches", out.stdout)
+        self.assertIn("lf::intFlag", out.stdout)
 
     def test_one_port_does_not_scan_another(self):
         tree = make_tree(self, {
