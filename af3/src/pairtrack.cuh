@@ -2454,7 +2454,7 @@ inline LF_TLS bool P2_TRI16_MODEL = false;
 #endif
 // The same for Protenix-2's 8-bit planes (triangle256). Same bytes.
 #ifndef LF_P2_TRI8_PRODUCTS
-#define LF_P2_TRI8_PRODUCTS 0
+#define LF_P2_TRI8_PRODUCTS 1
 #endif
 #if LF_P2_TRI8_PRODUCTS
 static_assert(LF_P2_TRI8_PRODUCTS == 1, "LF_P2_TRI8_PRODUCTS must be 0 or 1");
