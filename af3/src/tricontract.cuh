@@ -223,11 +223,6 @@ LF_ONCE_H int bf16TileBig(bool nt, int m, int batch = 0)
 struct Bf16Sm89Pick { int tile, fallback; bool oneFirst; };
 inline Bf16Sm89Pick bf16TileSm89Small(cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, int batch) {
   if (!LF_BF16_TRI_SM89_SMALL || m != n || n != k || ccOf() != 89 || gemm16Sms() > 72) return {0, 0, false};
-#if LF_BF16_TRI_SM89_TN1408
-  // QWEN3 on 60 SMs found tile 24 in the single-matrix list. Keep NT and batch 64 on their usual plans.
-  if (ta == CUBLAS_OP_T && tb == CUBLAS_OP_N && m == 1408 && gemm16Sms() == 60 && batch == 128)
-    return {24, 20, true};
-#endif
   if (m > 1088 && m < 1408) {
     // On 60 SMs, 128x128 wins for NT when the last 256-row tile is at most half full.
     if (ta == CUBLAS_OP_N && tb == CUBLAS_OP_T && batch == 128 && gemm16Sms() == 60 &&
@@ -347,7 +342,13 @@ LF_ONCE_H void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int 
   const Bf16Sm89Pick pick = m89.tile ? m89 : bf16TileSm86(ta, tb, m, nn, k);
   const int tile = pick.tile ? pick.tile : bf16Tile(m, nn, k, lda == ldb && ldb == ldc ? lda : 0, batch, ta == CUBLAS_OP_N);
   if (tile || (double)m * nn * k >= oneChannelFrom()) {
-    struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
+    struct Plan {
+      cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc;
+      cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok;
+#if LF_BF16_TRI_SM89_TN1408
+      cublasLtMatmulAlgo_t tn24; uint32_t tnAl[4]; bool tnOk;
+#endif
+    };
     static LF_TLS cublasLtHandle_t lt = nullptr;
     static LF_TLS std::map<std::tuple<int, int, int, int, int, int, int, int, long long, long long, long long, int, int, int>, Plan> plans;
     if (!lt) CB(cublasLtCreate(&lt));
@@ -429,16 +430,53 @@ LF_ONCE_H void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int 
               chk.workspaceSize == 0) { pl.algo = res[i].algo; pl.ok = true; }
         }
       }
-      CB(cublasLtMatmulPreferenceDestroy(pref));
-      cublasLtMatrixLayoutDestroy(a1); cublasLtMatrixLayoutDestroy(b1); cublasLtMatrixLayoutDestroy(c1);
       const cublasLtMatmulAlgoCapAttributes_t cap[4] = { CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_A_BYTES, CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_B_BYTES,
                                                          CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_C_BYTES, CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_D_BYTES };
       size_t sz;
+#if LF_BF16_TRI_SM89_TN1408
+      // Keep the normal eight-offer query and its cached result intact. A sixteen-offer
+      // list need not have the same prefix. Only promote a checked single-matrix 24.
+      if (LF_BF16_TRI_SM89_SMALL && !tile && m == 1408 && nn == m && k == m && batch == 128 &&
+          ta == CUBLAS_OP_T && tb == CUBLAS_OP_N && abd == CUDA_R_16BF && cd == CUDA_R_16BF &&
+          lda == m && ldb == m && ldc == m && sA == m * m && sB == sA && sC == sA &&
+          ccOf() == 89 && gemm16Sms() == 60) {
+        int count = 0;
+        if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, a1, b1, c1, c1, pref, 16, res, &count) != CUBLAS_STATUS_SUCCESS) count = 0;
+        for (int i = 0; i < count && !pl.tnOk; ++i) {
+          if (res[i].state != CUBLAS_STATUS_SUCCESS) continue;
+          const auto& algo = res[i].algo;
+          int id = 0, split = 0;
+          if (cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &id, sizeof(id), &sz) != CUBLAS_STATUS_SUCCESS ||
+              sz != sizeof(id) || id != 24 ||
+              cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split, sizeof(split), &sz) != CUBLAS_STATUS_SUCCESS ||
+              sz != sizeof(split) || split > 1) continue;
+          cublasLtMatmulHeuristicResult_t chk{};
+          if (cublasLtMatmulAlgoCheck(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, &algo, &chk) != CUBLAS_STATUS_SUCCESS ||
+              chk.state != CUBLAS_STATUS_SUCCESS || chk.workspaceSize) continue;
+          int j = 0;
+          for (; j < 4; ++j) {
+            if (cublasLtMatmulAlgoCapGetAttribute(&algo, cap[j], &pl.tnAl[j], sizeof(uint32_t), &sz) != CUBLAS_STATUS_SUCCESS ||
+                sz != sizeof(uint32_t)) break;
+          }
+          if (j == 4) { pl.tn24 = algo; pl.tnOk = true; }
+        }
+        if (proc().mem)
+          fprintf(stderr, "  bf16 TN 1408 batch 128: %s\n", pl.tnOk ? "tile 24 available" : "keep stock plan");
+      }
+#endif
+      CB(cublasLtMatmulPreferenceDestroy(pref));
+      cublasLtMatrixLayoutDestroy(a1); cublasLtMatrixLayoutDestroy(b1); cublasLtMatrixLayoutDestroy(c1);
       if (pl.ok) for (int i = 0; i < 4; ++i) CB(cublasLtMatmulAlgoCapGetAttribute(&pl.algo, cap[i], &pl.al[i], sizeof(uint32_t), &sz));
       it = plans.emplace(key, pl).first;
     }
     const Plan& pl = it->second;
     const auto on = [](const void* p, uint32_t al) { return !al || (uintptr_t)p % al == 0; };
+#if LF_BF16_TRI_SM89_TN1408
+    if (pl.tnOk && on(A, pl.tnAl[0]) && on(B, pl.tnAl[1]) && on(Cm, pl.tnAl[2]) && on(Cm, pl.tnAl[3])) {
+      CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &zero, Cm, pl.lc, Cm, pl.lc, &pl.tn24, nullptr, 0, STREAM));
+      return;
+    }
+#endif
     if (pl.ok && on(A, pl.al[0]) && on(B, pl.al[1]) && on(Cm, pl.al[2]) && on(Cm, pl.al[3])) {     // (else cuBLAS's own pick, below)
       CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &zero, Cm, pl.lc, Cm, pl.lc, &pl.algo, nullptr, 0, STREAM));
       return;
