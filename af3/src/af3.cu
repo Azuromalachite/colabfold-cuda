@@ -1110,6 +1110,10 @@ static int foldMain(int argc, char** argv) {
     tk90::TOK90_DDE_EDGE = m == "opendde_v2" && ccOf() == 90 && tri90::smCount() == 132 &&
                          mg::WORLD == 1 && fp8Asked90() && proc().approx == 2 && !sparseAllowed();
 #endif
+#if LF_P2_TRI16_PRODUCTS
+    P2_TRI16_MODEL = m == "protenix2" && launchWorld == 1 && fast && proc().noFp8 && !proc().f32 &&
+                     proc().approx == 2 && !sparseAllowed() && ccOf() == 90;
+#endif
 #if LF_TRANS256_HACC
     // The first 256-channel transition may be recorded in a graph.
     tri90::TRANS256_MODEL = m == "protenix2";
