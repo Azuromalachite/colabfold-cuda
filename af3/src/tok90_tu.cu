@@ -62,8 +62,8 @@ void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out,
             float scale, const float* qBias, float e8, bool biasPre, bool allowHacc, unsigned* pvOvf,
             bool* ranOut, cudaStream_t stream, bool usePdl, bool approx, bool v512,
             const uint8_t* vt8, float vt8Scale, bool* vt8RanOut, const uint8_t* qk8, bool biasE8
-#if defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE
-            , bool ddeR2
+#if (defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE) || (defined(LF_DDE_R3_EDGE) && LF_DDE_R3_EDGE)
+            , bool ddeEdge
 #endif
             ) {
   gStream = stream; gPdl = usePdl;
@@ -79,13 +79,21 @@ void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out,
   TOK90_QK8 = qk8;
   TOK90_BIAS_E8 = biasE8;
   TOK90_RAN = false;
+#if (defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE) || (defined(LF_DDE_R3_EDGE) && LF_DDE_R3_EDGE)
+  // DANIAL: replace 272 persistent work items with 176 three-tile
+  // groups at 33 query tiles. Do not widen to the losing 30-tile case.
+  bool takeR2 = false, takeR3 = false;
 #if defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE
-  // DANIAL: 144 pairs exceed one persistent wave but fit two resident blocks
-  // per SM. Keep the parent PV arithmetic and the ordinary half/E8 choice.
-  if (ddeR2 && !qkv && rows == 1 && heads == 16 && n > 1024 && n <= 1088 &&
+  takeR2 = n > 1024 && n <= 1088;
+#endif
+#if defined(LF_DDE_R3_EDGE) && LF_DDE_R3_EDGE
+  takeR3 = n > 32 * BQ && n <= 33 * BQ && stride == ((n + 31) & ~31);
+#endif
+  if (ddeEdge && !qkv && rows == 1 && heads == 16 && (takeR2 || takeR3) &&
       !biasE8 && !vt8 && !qk8 && !v512 && approx) {
     TOK90_APPROX = false;
-    runR2Single<2, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+    if (takeR3) runR3Full(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+    else        runR2Single<2, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     TOK90_APPROX = approx;
   } else
 #endif

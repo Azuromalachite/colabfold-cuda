@@ -76,8 +76,8 @@ void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out,
             float scale, const float* qBias, float e8, bool biasPre, bool allowHacc, unsigned* pvOvf,
             bool* ranOut, cudaStream_t stream, bool usePdl, bool approx, bool v512,
             const uint8_t* vt8, float vt8Scale, bool* vt8RanOut, const uint8_t* qk8 = nullptr, bool biasE8 = false
-#if defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE
-            , bool ddeR2 = false
+#if (defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE) || (defined(LF_DDE_R3_EDGE) && LF_DDE_R3_EDGE)
+            , bool ddeEdge = false
 #endif
             );
 #ifndef LF_TOK_LONG_HACC
@@ -91,8 +91,8 @@ static_assert(LF_TOK_RF3_HACC_MAX >= 1400 && LF_TOK_RF3_HACC_MAX <= 4096,
 // Set once per model. A wide sum needs ordinary V, so apply the same
 // length limit to the weight pack and the launch, including captured jobs.
 inline LF_TLS int TOK90_LONG_MAX = 4096;
-#if defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE
-inline LF_TLS bool TOK90_DDE_R2 = false;
+#if (defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE) || (defined(LF_DDE_R3_EDGE) && LF_DDE_R3_EDGE)
+inline LF_TLS bool TOK90_DDE_EDGE = false;
 #endif
 inline int tokHaccMaxN() {
   return (LF_TOK_LONG_HACC && lfmath::allowApprox()) ? TOK90_LONG_MAX : 1400;
@@ -155,8 +155,8 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
   const bool approx = lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
   if ((allowHacc && n >= 193) || approx) { ovf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
   tu_run(QKV, qkvg, bias, stride, out, n, heads, rows, scale, qBias, TOK90_E8, TOK90_BIASPRE, allowHacc, ovf, &TOK90_RAN, STREAM, pdlUse(), approx, TOK90_V512, TOK90_VT8, TOK90_VT8_SCALE, &TOK90_VT8_RAN, TOK90_QK8, TOK90_BIAS_E8
-#if defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE
-         , TOK90_DDE_R2
+#if (defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE) || (defined(LF_DDE_R3_EDGE) && LF_DDE_R3_EDGE)
+         , TOK90_DDE_EDGE
 #endif
         );
 #endif
@@ -2618,7 +2618,14 @@ inline void runR3Full(const half* qkvg, const half* bias, int stride, half* out,
   p.pvOvf = tokShortOvfPtr(p.approx);
   p.splitRel = false;
   p.biasPre = TOK90_BIASPRE;
+#if defined(LF_DDE_R3_EDGE) && LF_DDE_R3_EDGE
+  // The original 7, 8 and 9 tiles use three groups. The 33-tile case uses
+  // eleven full groups. The device handles partial final query and key tiles.
+  const unsigned groups = ((unsigned)n + 3 * BQ - 1) / (3 * BQ);
+  const dim3 grid((unsigned)heads, (unsigned)rows, groups);
+#else
   const dim3 grid((unsigned)heads, (unsigned)rows, 3u);
+#endif
   const bool useApprox = p.approx;
   auto go = [&](auto e8Tag, auto apTag) {
     auto k = tok90R3FullK<decltype(e8Tag)::value, decltype(apTag)::value>;

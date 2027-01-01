@@ -167,8 +167,8 @@ void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out,
             float scale, const float* qBias, float e8, bool biasPre, bool allowHacc, unsigned* pvOvf,
             bool* ranOut, cudaStream_t stream, bool usePdl, bool approx, bool v512,
             const uint8_t* vt8, float vt8Scale, bool* vt8RanOut, const uint8_t* qk8 = nullptr, bool biasE8 = false
-#if defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE
-            , bool ddeR2 = false
+#if (defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE) || (defined(LF_DDE_R3_EDGE) && LF_DDE_R3_EDGE)
+            , bool ddeEdge = false
 #endif
             );
 }  // namespace tk90
