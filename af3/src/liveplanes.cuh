@@ -13,6 +13,12 @@
 #if LF_TRI_LIVE_PROD_SM80 != 0 && LF_TRI_LIVE_PROD_SM80 != 1
 #error "LF_TRI_LIVE_PROD_SM80 must be 0 or 1"
 #endif
+#ifndef LF_TRI_LIVE_PROD_SM86
+#define LF_TRI_LIVE_PROD_SM86 0
+#endif
+#if LF_TRI_LIVE_PROD_SM86 != 0 && LF_TRI_LIVE_PROD_SM86 != 1
+#error "LF_TRI_LIVE_PROD_SM86 must be 0 or 1"
+#endif
 #include <map>
 #include <string>
 #ifndef LF_TLS

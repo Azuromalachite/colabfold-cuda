@@ -1048,7 +1048,7 @@ inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const 
 inline void triContractTN8(int np, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p) {
   triContractTN8(np, np, cs, C, alpha, a, b, p);
 }
-#if LF_TRI_LIVE_PROD_SM80
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
 // Pick a plan before omitting any input planes. Keep the padded heuristic query
 // and check the result on the shorter batch. Recheck addresses on every use.
 struct Live80Plan {
@@ -1062,7 +1062,8 @@ struct Live80Plan {
 LF_ONCE_H const Live80Plan* live80Plan(int np, bool outgoing, int C, int planBatch, size_t cs, cudaDataType abd, cudaDataType cd)
 #if LF_BODY_H
 {
-  if (!(planBatch > C && C > 0 && ccOf() == 80)) return nullptr;
+  if (!(planBatch > C && C > 0 &&
+        ((LF_TRI_LIVE_PROD_SM80 && ccOf() == 80) || (LF_TRI_LIVE_PROD_SM86 && ccOf() == 86)))) return nullptr;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return nullptr; }
   static LF_TLS cublasLtHandle_t lt80[64] = {};
@@ -1324,13 +1325,13 @@ LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float al
   }
 #endif
   const float zero = 0.f;
-#if LF_TRI_LIVE_PROD_SM80
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
   if (planBatch > C) {   // the producer shortened the batch only after live80Usable() said yes: no fall-through
     const Live80Plan* pl = planAll ? nullptr : live80Plan(np, outgoing, C, planBatch, cs, abd, cd);
     const void* lhs = outgoing ? b : a;
     const void* rhs = outgoing ? a : b;
     if (!pl || !live80Aligned(*pl, lhs, rhs, p)) {
-      fprintf(stderr, "LF_TRI_LIVE_PROD_SM80: no plan for %d of %d planes at np %d, after the producer chose them\n", C, planBatch, np);
+      fprintf(stderr, "LF_TRI_LIVE_PROD_SM%d: no plan for %d of %d planes at np %d, after the producer chose them\n", ccOf(), C, planBatch, np);
       lfExit(1);
     }
     CB(cublasLtMatmul(pl->lt, pl->op, &alpha, lhs, pl->l, rhs, pl->l, &zero, p, pl->lp, p, pl->lp,

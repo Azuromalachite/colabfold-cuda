@@ -36,7 +36,7 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
   static_assert(sizeof(PT) == 2, "a 16-bit pair");
   static_assert(C % 32 == 0 && (C * (XR / 8)) % NTH == 0 && TILE % 16 == 0 && TSM % 16 == 0, "whole pieces a thread");
   using B16 = __nv_bfloat16;
-#if LF_TRI_LIVE_PROD_SM80
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
   const int kLim = LIVE ? (K & 0xFFFF) : C;
   const int ksLim = LIVE ? (kLim >> 5) : (C / 32);
 #else
@@ -86,7 +86,7 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
   for (int mt = 0; mt < MT; ++mt) {
     // the round's rows: tile row p 8 + i is the block's row ((p / 2) MT + mt) 16 + (p % 2) 8 + i - 16 bytes of a channel
     if constexpr (LIVE) {
-#if LF_TRI_LIVE_PROD_SM80
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
       const int pEnc = (K >> 16);
       const int pLim = (pEnc > 0 && (pEnc - 1) < kLim) ? (pEnc - 1) : kLim;
       for (int t0_ = 0; t0_ < kLim * (XR / 8); t0_ += NTH) {
@@ -354,8 +354,8 @@ inline bool run(const __nv_bfloat16* prod, const float* sc, const float* of, con
   if (K < C && K > 0 && K % 64 == 0) {
     static LF_TLS bool attrL = false;
     if (!attrL) { smemAttr((triOutI8K<P16, T2, C, true>), bytes); attrL = true; }
-#if LF_TRI_LIVE_PROD_SM80
-    const int kArg = (ccOf() == 80 && prodLim >= 0 && prodLim < K) ? (K | ((prodLim + 1) << 16)) : K;
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
+    const int kArg = (((LF_TRI_LIVE_PROD_SM80 && ccOf() == 80) || (LF_TRI_LIVE_PROD_SM86 && ccOf() == 86)) && prodLim >= 0 && prodLim < K) ? (K | ((prodLim + 1) << 16)) : K;
     triOutI8K<P16, T2, C, true><<<(unsigned)((plane + R - 1) / R), NTH, bytes, STREAM>>>(prod, sc, of, packed<C>(Wout), t2, (P16*)pair, L, Lp, rm, kArg);
 #else
     (void)prodLim;
