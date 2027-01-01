@@ -780,6 +780,10 @@ diffAttnPvI8K(const PvI8Args p) {
 #endif
 }
 
+#if LF_PVI8_QKI8
+#include "diffattn80_qki8.inc"
+#endif
+
 constexpr int MAX_DEVS = 64;
 std::atomic<int> gReady[MAX_DEVS];
 std::mutex gReadyMu;
@@ -812,9 +816,32 @@ bool ready(int cc) {
     gReady[dev].store(-1, std::memory_order_release);
     return false;
   }
+#if LF_PVI8_QKI8
+  // 1 = original path, 2 = also ready for QKI8. Never change attributes in a captured call.
+  int state = 1;
+  if (cc == 86) {
+    if (okKernel(reinterpret_cast<const void*>(packDiffK8K)) &&
+        okKernel(reinterpret_cast<const void*>(diffAttnQki8K)) &&
+        cudaFuncSetAttribute(diffAttnQki8K, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             (int)SMEM_QKI8) == cudaSuccess)
+      state = 2;
+    else
+      cudaGetLastError();
+  }
+  gReady[dev].store(state, std::memory_order_release);
+#else
   gReady[dev].store(1, std::memory_order_release);
+#endif
   return true;
 }
+
+#if LF_PVI8_QKI8
+bool qki8Ready(int cc) {
+  int dev = 0;
+  return cc == 86 && cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < MAX_DEVS &&
+         gReady[dev].load(std::memory_order_acquire) == 2;
+}
+#endif
 
 void quantizeBias8(const half* biasHalf, int stride16, int8_t* blockBuf,
                    int n, int heads, cudaStream_t stream) {
@@ -827,7 +854,11 @@ void quantizeBias8(const half* biasHalf, int stride16, int8_t* blockBuf,
 bool run(const half* qkvg, const int8_t* biasI8Block, int biasStride8,
          const float* qBias, half* out, uint8_t* ws,
          int n, int heads, int rows, float scale,
-         unsigned* ovf, cudaStream_t stream) {
+         unsigned* ovf, cudaStream_t stream
+#if LF_PVI8_QKI8
+         , bool qki8
+#endif
+         ) {
   auto isAligned16 = [](const void* ptr) -> bool {
     return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
   };
@@ -859,6 +890,16 @@ bool run(const half* qkvg, const int8_t* biasI8Block, int biasStride8,
 
   statsDiffVK<<<dim3((unsigned)(rows * V_CHUNKS), (unsigned)((Wd + 127) / 128)), 256, 0, stream>>>(a);
   packDiffVK<<<dim3((unsigned)(rows * (np / 64)), (unsigned)heads), 96, 0, stream>>>(a);
+#if LF_PVI8_QKI8
+  if (qki8) {
+    // All V packing reads of partMnMx precede this write on the same stream.
+    uint8_t* const k = ws + vI8B + scB + muB;
+    Qki8Args qa{a, reinterpret_cast<int8_t*>(k), reinterpret_cast<float*>(k + packedKBytes(rh, n))};
+    packDiffK8K<<<dim3((unsigned)rows, (unsigned)heads), 256, 0, stream>>>(qa);
+    diffAttnQki8K<<<dim3((unsigned)(nq * heads), (unsigned)rows), 128, SMEM_QKI8, stream>>>(qa);
+    return true;
+  }
+#endif
   const dim3 grid((unsigned)(nq * heads), (unsigned)rows);
   diffAttnPvI8K<<<grid, 128, SMEM_PVI8, stream>>>(a);
   return true;

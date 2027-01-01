@@ -5604,6 +5604,9 @@ struct TransformerCache {
 #endif
 #if LF_DIFF_ATTN80_PVI8
   bool pvI8On = false;
+#if LF_PVI8_QKI8
+  bool pvI8Qk = false;
+#endif
   std::vector<int8_t*> pvI8Bias;
   int pvI8Stride = 0;
   uint8_t* pvI8Ws = nullptr;
@@ -6130,7 +6133,12 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     }
     const int initRows = 5;
     const size_t blkB = diffattn80_pvi8::bias8BlockBytes(heads, n);
+#if LF_PVI8_QKI8
+    tc.pvI8Qk = diffattn80_pvi8::qki8Ready(ccOf());
+    const size_t wsB  = diffattn80_pvi8::wsBytes(initRows, heads, n, tc.pvI8Qk);
+#else
     const size_t wsB  = diffattn80_pvi8::wsBytes(initRows, heads, n);
+#endif
     const size_t totalB = (size_t)tc.nblocks * blkB + wsB;
     const size_t extra = totalB > heldP ? totalB - heldP : 0;
     if (!lever("diff.pvi8", extra ? extra + ((size_t)256 << 20) : 0)) {
@@ -8660,7 +8668,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           uint8_t* wsPtr = tc.pvI8Ws;
           if ((int)NS > tc.pvI8MaxRows) {
             if (!capturingNow()) {
-              wsPtr = scratch<uint8_t>("dt.pvi8.ws", diffattn80_pvi8::wsBytes((int)NS, heads, n), false);
+#if LF_PVI8_QKI8
+              const size_t bytes = diffattn80_pvi8::wsBytes((int)NS, heads, n, tc.pvI8Qk);
+#else
+              const size_t bytes = diffattn80_pvi8::wsBytes((int)NS, heads, n);
+#endif
+              wsPtr = scratch<uint8_t>("dt.pvi8.ws", bytes, false);
               // scratchNamed gives up the previous allocation before trying to grow it.
               tc.pvI8Ws = wsPtr;
               tc.pvI8MaxRows = wsPtr ? (int)NS : 0;
@@ -8674,7 +8687,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             fl90::PV_HACC_USED = true;
             if (diffattn80_pvi8::run(qkvg, tc.pvI8Bias[b], tc.pvI8Stride,
                                      kqNorm || rope ? nullptr : Wopt(B + ".qBias"),
-                                     o, wsPtr, n, heads, (int)NS, 1.f / sqrtf((float)D), ovf, STREAM)) {
+                                     o, wsPtr, n, heads, (int)NS, 1.f / sqrtf((float)D), ovf, STREAM
+#if LF_PVI8_QKI8
+                                     , tc.pvI8Qk
+#endif
+                                     )) {
               dcDone = true;
             }
           }
