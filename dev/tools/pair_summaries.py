@@ -115,13 +115,20 @@ def compare(a_root, b_root, field="ranking_score", top_picks=False):
 
     deltas, clash = [], {(0, 0): 0, (0, 1): 0, (1, 0): 0, (1, 1): 0}
     missing_field = missing_clash = 0
+    # Equal counts are not the same rows: one key can carry the score and another
+    # the clash flag, and attribution would then move a flip from one row onto a
+    # mean computed from a different one. Compare per key, not by size.
+    same_cases = True
     for k in keys:
         da, db = load(a_idx[k]), load(b_idx[k])
-        if field in da and field in db:
+        has_score = field in da and field in db
+        has_clash = "has_clash" in da and "has_clash" in db
+        same_cases &= (has_score == has_clash)
+        if has_score:
             deltas.append(db[field] - da[field])
         else:
             missing_field += 1
-        if "has_clash" not in da or "has_clash" not in db:
+        if not has_clash:
             missing_clash += 1          # unknown, not clean
             continue
         ca = int(round(float(da["has_clash"])))
@@ -140,6 +147,7 @@ def compare(a_root, b_root, field="ranking_score", top_picks=False):
         "mean_delta": mean(deltas),
         "n_delta": len(deltas),
         "missing_field": missing_field,
+        "same_cases": bool(same_cases),
         "missing_clash": missing_clash,
         "clash": clash,
     }
@@ -180,9 +188,9 @@ def report(r, out=None):
     if r["field"] != "ranking_score":
         print(f"  (no attribution: --clash-penalty applies to ranking_score, not {r['field']})", file=out)
         return
-    if n_clash != r["n_delta"]:
-        print(f"  (no attribution: {r['n_delta']} pairs have {r['field']} but {n_clash} have "
-              f"has_clash; attribution needs the same complete cases)", file=out)
+    if not r["same_cases"]:
+        print(f"  (no attribution: the pairs carrying {r['field']} and the pairs carrying "
+              f"has_clash are not the same rows)", file=out)
         return
     net = c[(0, 1)] - c[(1, 0)]
     if net and n_clash:

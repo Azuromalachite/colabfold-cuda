@@ -252,5 +252,49 @@ class AttributionTests(unittest.TestCase):
         self.assertNotIn("-100", text)
 
 
+
+class DisjointCompleteCaseTests(unittest.TestCase):
+    """Equal counts are not the same rows (PLUMB's counterexample on #2195)."""
+
+    def setUp(self):
+        self.a = tempfile.mkdtemp()
+        self.b = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.a, True)
+        self.addCleanup(shutil.rmtree, self.b, True)
+        # sample0: carries ranking_score only.  sample1: carries has_clash only.
+        for root, score, clash in ((self.a, 0.5, 0.0), (self.b, 0.6, 1.0)):
+            with open(os.path.join(root, "j1_sample0" + ps.SUFFIX), "w") as fh:
+                json.dump({"ranking_score": score}, fh)
+            with open(os.path.join(root, "j1_sample1" + ps.SUFFIX), "w") as fh:
+                json.dump({"has_clash": clash}, fh)
+
+    def test_the_counts_match_but_the_rows_do_not(self):
+        r = ps.compare(self.a, self.b)
+        self.assertEqual(r["n_delta"], 1)
+        self.assertEqual(sum(r["clash"].values()), 1)   # equal sizes
+        self.assertFalse(r["same_cases"])               # different rows
+
+    def test_attribution_is_refused_on_disjoint_rows(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ps.main([self.a, self.b, "--clash-penalty=100"])
+        text = out.getvalue()
+        self.assertIn("no attribution", text)
+        self.assertNotIn("account for", text)
+
+    def test_a_row_missing_both_fields_is_still_allowed(self):
+        # sample0 carries both fields, sample1 carries neither: every row agrees
+        # with itself, so attribution stays available.
+        for root, score, clash in ((self.a, 0.5, 0.0), (self.b, 0.6, 1.0)):
+            with open(os.path.join(root, "j1_sample0" + ps.SUFFIX), "w") as fh:
+                json.dump({"ranking_score": score, "has_clash": clash}, fh)
+            with open(os.path.join(root, "j1_sample1" + ps.SUFFIX), "w") as fh:
+                json.dump({"ptm": 0.4}, fh)             # neither field
+        r = ps.compare(self.a, self.b)
+        self.assertTrue(r["same_cases"])
+        self.assertEqual(r["n_delta"], 1)
+        self.assertEqual(sum(r["clash"].values()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
