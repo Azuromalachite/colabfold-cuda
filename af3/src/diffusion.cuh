@@ -9194,6 +9194,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>) {
         const bool on = fp8Denoiser();
         if (
+#if LF_DIFF_NORES_ADA_APPROX && LF_DIFF_ADA_FP8
+            !down8 &&
+#endif
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
             !useRht64G &&
 #endif

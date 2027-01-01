@@ -28,6 +28,16 @@
 #define LF_DIFF_ADA_F16ACC 0
 #endif
 
+// Opt-in Ada (sm_89) --fp8 --approx FFN-only path for noResidual DIFF_E8_ADA_MODEL (RoseTTAFold3):
+// avoids dropping Up (768 -> 3072) to 165-TFLOPS FP16 diffLinear16F while leaving QKV/Out on diffE8Lt()
+// and excluding Chai-1 (DENOISER16) and Protenix-2 (!noResidual).
+#ifndef LF_DIFF_NORES_ADA_APPROX
+#define LF_DIFF_NORES_ADA_APPROX 0
+#endif
+#if LF_DIFF_NORES_ADA_APPROX < 0 || LF_DIFF_NORES_ADA_APPROX > 1
+#error "LF_DIFF_NORES_ADA_APPROX must be 0 or 1"
+#endif
+
 #include <cstring>
 
 namespace diff_ada_fp8 {
