@@ -840,7 +840,12 @@ int main(int argc, char** argv) {
   }
 
   cudaDeviceProp prop{};
-  cudaGetDeviceProperties(&prop, dev);
+  cudaError_t propErr = cudaGetDeviceProperties(&prop, dev);
+  if (propErr != cudaSuccess) {
+    fprintf(stderr, "probe_mma_rates: cudaGetDeviceProperties(%d) failed: %s (%d)\n",
+            dev, cudaGetErrorString(propErr), (int)propErr);
+    return 1;
+  }
   int maxOptinSmem = 0, driverVer = 0, runtimeVer = 0;
   cudaDeviceGetAttribute(&maxOptinSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
   cudaDriverGetVersion(&driverVer);
@@ -863,11 +868,6 @@ int main(int argc, char** argv) {
   uint32_t* dSink = nullptr;
   uint32_t* hSink = nullptr;
   cudaStream_t probeStream = nullptr;
-  cudaStreamCreateWithFlags(&probeStream, cudaStreamNonBlocking);
-  cudaMalloc(&dOut, sizeof(mma_probe::PhaseResult));
-  cudaHostAlloc(&hOut, sizeof(mma_probe::PhaseResult), cudaHostAllocDefault);
-  cudaMalloc(&dSink, mma_probe::kSinkElems * sizeof(uint32_t));
-  cudaHostAlloc(&hSink, mma_probe::kSinkElems * sizeof(uint32_t), cudaHostAllocDefault);
 
   // Optional background 1-CTA/SM stress stream with disjoint per-thread indexing,
   // per-CTA system-scope %smid publication, pre-timing snapshot, warp-uniform stop,
@@ -877,6 +877,34 @@ int main(int argc, char** argv) {
   int* dWarpExit = nullptr;
   int* hStopFlag = nullptr;
   int* hCtaSmid = nullptr;
+
+  auto cleanupAll = [&]() {
+    if (stressStream) (void)cudaStreamDestroy(stressStream);
+    if (dStressBuf) (void)cudaFree(dStressBuf);
+    if (dWarpExit) (void)cudaFree(dWarpExit);
+    if (hStopFlag) (void)cudaFreeHost((void*)hStopFlag);
+    if (hCtaSmid) (void)cudaFreeHost((void*)hCtaSmid);
+    if (dOut) (void)cudaFree(dOut);
+    if (hOut) (void)cudaFreeHost(hOut);
+    if (dSink) (void)cudaFree(dSink);
+    if (hSink) (void)cudaFreeHost(hSink);
+    if (probeStream) (void)cudaStreamDestroy(probeStream);
+  };
+  auto checkSetup = [&](const char* what, cudaError_t err) -> bool {
+    if (err == cudaSuccess) return true;
+    fprintf(stderr, "probe_mma_rates: %s failed: %s (%d)\n", what, cudaGetErrorString(err), (int)err);
+    cleanupAll();
+    return false;
+  };
+
+  if (!checkSetup("cudaStreamCreateWithFlags(probeStream)", cudaStreamCreateWithFlags(&probeStream, cudaStreamNonBlocking)) ||
+      !checkSetup("cudaMalloc(dOut)", cudaMalloc(&dOut, sizeof(mma_probe::PhaseResult))) ||
+      !checkSetup("cudaHostAlloc(hOut)", cudaHostAlloc(&hOut, sizeof(mma_probe::PhaseResult), cudaHostAllocDefault)) ||
+      !checkSetup("cudaMalloc(dSink)", cudaMalloc(&dSink, mma_probe::kSinkElems * sizeof(uint32_t))) ||
+      !checkSetup("cudaHostAlloc(hSink)", cudaHostAlloc(&hSink, mma_probe::kSinkElems * sizeof(uint32_t), cudaHostAllocDefault))) {
+    return 1;
+  }
+
   uint32_t startSmMask[mma_probe::kSmMaskWords] = {};
   int stressCtas = prop.multiProcessorCount;
   const int totalStressWarps = stressCtas * mma_probe::kStressWarps;
@@ -893,22 +921,26 @@ int main(int argc, char** argv) {
     // Ensure buffer size >= totalThreads * 64 slices for disjoint per-thread streaming.
     const size_t totalStressThreads = (size_t)stressCtas * 256u;
     const size_t kStressElems = std::max<size_t>(64u * 1024u * 1024u, totalStressThreads * 64u);
-    cudaStreamCreateWithFlags(&stressStream, cudaStreamNonBlocking);
-    cudaMalloc(&dStressBuf, kStressElems * sizeof(float));
-    cudaMemset(dStressBuf, 0, kStressElems * sizeof(float));
-    cudaMalloc(&dWarpExit, (size_t)totalStressWarps * sizeof(int));
-    cudaMemset(dWarpExit, 0, (size_t)totalStressWarps * sizeof(int));  // kWarpExitUnknown == 0
-    cudaHostAlloc((void**)&hStopFlag, sizeof(int), cudaHostAllocMapped);
-    cudaHostAlloc((void**)&hCtaSmid,  (size_t)stressCtas * sizeof(int), cudaHostAllocMapped);
+    int *dStop = nullptr, *dCtaSmid = nullptr;
+    if (!checkSetup("cudaStreamCreateWithFlags(stressStream)", cudaStreamCreateWithFlags(&stressStream, cudaStreamNonBlocking)) ||
+        !checkSetup("cudaMalloc(dStressBuf)", cudaMalloc(&dStressBuf, kStressElems * sizeof(float))) ||
+        !checkSetup("cudaMemsetAsync(dStressBuf)", cudaMemsetAsync(dStressBuf, 0, kStressElems * sizeof(float), stressStream)) ||
+        !checkSetup("cudaMalloc(dWarpExit)", cudaMalloc(&dWarpExit, (size_t)totalStressWarps * sizeof(int))) ||
+        !checkSetup("cudaMemsetAsync(dWarpExit)", cudaMemsetAsync(dWarpExit, 0, (size_t)totalStressWarps * sizeof(int), stressStream)) ||
+        !checkSetup("cudaHostAlloc(hStopFlag)", cudaHostAlloc((void**)&hStopFlag, sizeof(int), cudaHostAllocMapped)) ||
+        !checkSetup("cudaHostAlloc(hCtaSmid)", cudaHostAlloc((void**)&hCtaSmid, (size_t)stressCtas * sizeof(int), cudaHostAllocMapped)) ||
+        !checkSetup("cudaHostGetDevicePointer(hStopFlag)", cudaHostGetDevicePointer(&dStop, (void*)hStopFlag, 0)) ||
+        !checkSetup("cudaHostGetDevicePointer(hCtaSmid)", cudaHostGetDevicePointer(&dCtaSmid, (void*)hCtaSmid, 0))) {
+      return 1;
+    }
     __atomic_store_n(hStopFlag, 0, __ATOMIC_RELEASE);
     for (int i = 0; i < stressCtas; ++i) __atomic_store_n(&hCtaSmid[i], -1, __ATOMIC_RELEASE);
 
-    int *dStop = nullptr, *dCtaSmid = nullptr;
-    cudaHostGetDevicePointer(&dStop,    (void*)hStopFlag, 0);
-    cudaHostGetDevicePointer(&dCtaSmid, (void*)hCtaSmid,  0);
-
     mma_probe::stressLoadK<<<stressCtas, 256, 0, stressStream>>>(
         dStressBuf, kStressElems, stressMode == 2 ? 1 : 0, dStop, dCtaSmid, dWarpExit);
+    if (!checkSetup("stressLoadK launch", cudaGetLastError())) {
+      return 1;
+    }
 
     auto snapshotSms = [&](uint32_t* maskOut, int& startedOut, int& distinctOut) {
       std::memset(maskOut, 0, mma_probe::kSmMaskWords * sizeof(uint32_t));
@@ -1027,11 +1059,6 @@ int main(int argc, char** argv) {
            warpStop, totalStressWarps, warpCap, warpUnknown,
            stressSyncOk ? "OK" : "ERROR",
            overlapOk ? "COMPLETE" : "INCOMPLETE");
-    cudaStreamDestroy(stressStream);
-    cudaFree(dStressBuf);
-    cudaFree(dWarpExit);
-    cudaFreeHost((void*)hStopFlag);
-    cudaFreeHost((void*)hCtaSmid);
   } else {
     mma_probe::printSummary(s1, false);
     mma_probe::printSummary(s2, false);
@@ -1042,10 +1069,6 @@ int main(int argc, char** argv) {
   printf("  Measured ratios report hardware instruction throughput only; they do not enable\n");
   printf("  or widen model/precision dispatch policy without independent parity and timing.\n");
 
-  cudaFree(dOut);
-  cudaFreeHost(hOut);
-  cudaFree(dSink);
-  cudaFreeHost(hSink);
-  cudaStreamDestroy(probeStream);
+  cleanupAll();
   return 0;
 }
