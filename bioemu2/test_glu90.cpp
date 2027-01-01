@@ -7,10 +7,13 @@
 //   /opt/homebrew/bin/g++-15 -std=c++17 -O2 -Wall -Wextra -Werror -DLF_BE2_GLU_SM90=1 -DLF_BE2_GLU_SM90_ENV=1 -I. bioemu2/test_glu90.cpp -o /tmp/test_glu90_env && /tmp/test_glu90_env
 #undef NDEBUG
 
-#if !defined(LF_BE2_GLU_SM90) || (LF_BE2_GLU_SM90 == 0)
-// Default-OFF contract: glu90.h must compile cleanly with ZERO CUDA headers and leave LF_BE2_GLU_SM90 == 0.
+#ifndef LF_BE2_GLU_SM90
+#define LF_BE2_GLU_SM90 0
+#endif
+#if LF_BE2_GLU_SM90 == 0
+// Switched off, glu90.h must compile cleanly with ZERO CUDA headers and leave LF_BE2_GLU_SM90 == 0.
 #include "bioemu2/src/glu90.h"
-static_assert(LF_BE2_GLU_SM90 == 0, "LF_BE2_GLU_SM90 must default to 0");
+static_assert(LF_BE2_GLU_SM90 == 0, "LF_BE2_GLU_SM90=0 must stay 0");
 #elif LF_BE2_GLU_SM90 != 1
 #error "LF_BE2_GLU_SM90 must be 0 or 1"
 #endif

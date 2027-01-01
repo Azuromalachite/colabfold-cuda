@@ -1,4 +1,4 @@
-// Standalone TU for BioEmu-2's Hopper (sm_90a) fused WGMMA SwiGLU transitions (LF_BE2_GLU_SM90=0).
+// Standalone TU for BioEmu-2's Hopper (sm_90a) fused WGMMA SwiGLU transitions (LF_BE2_GLU_SM90).
 // Eliminates materializing h12 [rows, 2*I] in HBM and the separate swigluInterleaved8K kernel launch
 // while reading BioEmu-2's existing interleaved-4 w12 mirror directly (zero extra weight VRAM).
 //

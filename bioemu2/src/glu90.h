@@ -1,11 +1,11 @@
 // glu90.h - Hopper (sm_90a) fused WGMMA SwiGLU transition accelerator for BioEmu-2.
-// Default-OFF compile-time opt-in: --define=LF_BE2_GLU_SM90=1.
+// On; --define=LF_BE2_GLU_SM90=0 leaves it out.
 // Pure compile-time control by default (zero getenv, zero exit printers, zero per-launch locks).
 // Optional diagnostic env/trace ablation requires --define=LF_BE2_GLU_SM90_ENV=1 (default 0).
 #pragma once
 
 #ifndef LF_BE2_GLU_SM90
-#define LF_BE2_GLU_SM90 0
+#define LF_BE2_GLU_SM90 1
 #endif
 
 #if LF_BE2_GLU_SM90 != 0 && LF_BE2_GLU_SM90 != 1
