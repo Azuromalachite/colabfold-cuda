@@ -129,6 +129,9 @@ inline const PackedB* packedBias(const std::string& key, const half* Wb, int C, 
   return &(cache[key] = pb);
 }
 
+// Each cf-af3 rank stays on one GPU (multigpu.cuh selects it after fork).
+// ready() caches by device. The packed weight and bias caches above rely on
+// the rank's device staying fixed for the lifetime of their allocations.
 inline bool eligibleStatic(const std::string& pre, const float* pair, int n, int C, int Wd, int heads, int D,
                            bool tr, bool hasOutBias, bool hasMask) {
   const int mask = runtimeMask();
