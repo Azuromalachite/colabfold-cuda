@@ -18,6 +18,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -775,36 +776,33 @@ inline bool ready() {
   if (dev < 0 || dev >= 64) {
     return false;
   }
-#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
-  static thread_local int cached[64] = {};
-#else
-  static int cached[64] = {};
-#endif
-  if (cached[dev] != 0) {
-    return cached[dev] > 0;
+  static std::atomic<int> cached[64]{};
+  const int cur = cached[dev].load(std::memory_order_acquire);
+  if (cur != 0) {
+    return cur > 0;
   }
   int maxOptin = 0;
   if (!probeOk(cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev)) ||
       maxOptin < (int)SMEM_BYTES) {
-    cached[dev] = -1;
+    cached[dev].store(-1, std::memory_order_release);
     return false;
   }
   cudaFuncAttributes attr{};
   if (!probeOk(cudaFuncGetAttributes(&attr, triMx128x128_3st_128K))) {
-    cached[dev] = -1;
+    cached[dev].store(-1, std::memory_order_release);
     return false;
   }
   const int effArch = (attr.ptxVersion > 0) ? attr.ptxVersion : attr.binaryVersion;
   if (effArch < 80 || attr.numRegs < 32) {
-    cached[dev] = -1;
+    cached[dev].store(-1, std::memory_order_release);
     return false;
   }
   if (!probeOk(cudaFuncSetAttribute(triMx128x128_3st_128K, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                      (int)SMEM_BYTES))) {
-    cached[dev] = -1;
+    cached[dev].store(-1, std::memory_order_release);
     return false;
   }
-  cached[dev] = 1;
+  cached[dev].store(1, std::memory_order_release);
   return true;
 }
 

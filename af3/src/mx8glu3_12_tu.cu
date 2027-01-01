@@ -7,6 +7,7 @@
 #if LF_MX8_GLU3_SM12
 #include <cuda.h>
 #include <cuda_fp8.h>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <type_traits>
@@ -61,12 +62,22 @@ static TmaEncodeFn resolveTmaEncoder() {
 
 #if LF_MX8_GLU3_TILES_SM12
 static int deviceSmCount() {
-  int dev = 0, sms = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess ||
-      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+  static std::atomic<int> cache[64]{};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
     (void)cudaGetLastError();
     return 0;
   }
+  if (dev >= 0 && dev < 64) {
+    const int cached = cache[dev].load(std::memory_order_relaxed);
+    if (cached > 0) return cached;
+  }
+  int sms = 0;
+  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  if (dev >= 0 && dev < 64 && sms > 0) cache[dev].store(sms, std::memory_order_relaxed);
   return sms;
 }
 #endif
