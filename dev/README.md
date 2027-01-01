@@ -255,3 +255,38 @@ match. Conversely, matching instructions alone tell us little about host code,
 launches, memory use or outputs. In [HOMIE’s check of #2189](https://github.com/sokrypton/colabfold-cuda/commit/5cc8ff8c6),
 the reported SM89 instruction text matched across the two builds while their
 executables differed in size by 4,328 bytes.
+
+## Break the thing on purpose to find out whether the check can fail
+
+A passing test and a test that cannot fail look identical from the outside: both print nothing and
+exit 0. Reading the assertion is not enough either, because vacuity usually comes from the
+*state*, not the text -- an assertion about a file that is never created is true on every path, and
+reads as a perfectly reasonable check.
+
+The way to tell them apart is to introduce the failure the check exists to catch, and see whether
+it notices. One line, in a scratch copy:
+
+```python
+run(work, *args, error="refused")        # the operation under test
+next(iter(kept)).write_bytes(b"CLOBBERED")   # MUTATION: the damage the check should see
+assert ...                                    # does it?
+```
+
+Run the suite three times -- unmodified, mutated with the new check, mutated with the old one --
+and the verdicts separate them:
+
+```
+unmodified                      passed
+mutation + new assertion        AssertionError      <- the check works
+mutation + old assertion        passed              <- the check was vacuous
+```
+
+Two practical points. **Restore the file from a copy taken before the edit**, not by editing it
+back, so the worktree is provably clean afterwards (`git diff --stat` empty). And **an `all()` over
+an empty collection is `True`**, so a check of the form "every kept file is unchanged" becomes a
+no-op the moment the glob that filled it returns nothing; a guard that the collection is non-empty
+is what keeps the replacement from repeating the defect it fixes.
+
+The same argument applies to a guard you just wrote: run it against a case you know is broken *and*
+one you know is good. A guard that always fires is as useless as one that never does, and only the
+second arm distinguishes them.
