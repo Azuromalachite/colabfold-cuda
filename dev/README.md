@@ -436,6 +436,14 @@ both builds with just that warning demoted, for example with
 `-Wno-error=missing-field-initializers`. Report this flag alongside the
 result. A successful rerun still leaves the original build failure open.
 
+Count complete commands and distinct causes. Preserve continuation lines
+when collecting commands, then report how many ran at the stated revision.
+[HOMIE’s GCC 15.2 comparison](https://github.com/sokrypton/colabfold-cuda/pull/2317)
+found the same range-loop copy in two translation units. [C++ #768](https://github.com/sokrypton/colabfold-cpp/pull/768)
+removes that copy. A separate lifetime warning in the standalone program
+deserves a look at the [returned objects](https://github.com/sokrypton/colabfold-cpp/blob/27e5c37cc40d72fa80fadb98c8b6a0b6259ab210/featurise/standalone.cpp#L748-L787).
+Each has static storage, so the reference survives the call.
+
 For a numerical rewrite, compare the new scalar code to the previous
 scalar code as well as checking each vector path. With IEEE binary64
 rounding to nearest, `1.0 / 0.0016` rounds to exactly `625.0`. Yet
