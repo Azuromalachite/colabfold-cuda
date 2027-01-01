@@ -28,12 +28,8 @@ inline thread_local unsigned* gPvOvf = nullptr;
 static inline void lfExit(int c) { exit(c); }
 static inline bool pdlOn() { return fl90_tu::gPdl3; }
 static inline bool approxOn() { return fl90_tu::gApprox; }
-#if defined(LF_D16_PVOVF) && LF_D16_PVOVF
 static inline unsigned* d16PvOvf() { return fl90_tu::gPvOvf; }
-#endif
-#if defined(LF_D32_PVOVF) && LF_D32_PVOVF
 static inline unsigned* d32PvOvf() { return fl90_tu::gPvOvf; }
-#endif
 static inline int trunkPdlMask() { return fl90_tu::gPdl3 ? (1 << 3) : 0; }
 
 namespace tc5a {
