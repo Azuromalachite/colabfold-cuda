@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Run a command and report its peak resident set size and wall time.
+
+`/usr/bin/time -v` is not on every box these ports are measured on, and the
+obvious substitute - polling /proc/<pid>/status for VmHWM in a loop - has a
+hole: a command that finishes between two polls is never sampled at all, and
+one that finishes just after a poll is reported at whatever its high-water mark
+was at that poll rather than at exit.  VmHWM is monotonic, so polling can never
+overstate a peak, but it can understate one, and it reports nothing at all for a
+command shorter than the polling interval.
+
+os.wait4 returns the kernel's own rusage for the child, which is recorded at
+exit and so has neither hole.  That is all this does.
+
+    python3 dev/tools/maxrss.py -- ./cf-af3 --job=j.json --out=o
+    python3 dev/tools/maxrss.py --json -- python3 -c 'pass'
+
+The child keeps this process's stdin, stdout and stderr, and its exit status is
+propagated: a command killed by signal N exits 128+N here, which is the shell's
+convention.  The measurement goes to stderr by default, so a measured command's
+own stdout stays usable in a pipeline.
+
+--json writes one JSON object to stdout instead.  That is only safe for a child
+that prints nothing: the child owns stdout too, and its output lands in the same
+stream, which leaves nothing parseable.  --json-out PATH is the channel with no
+such hazard, and works whatever the child prints.
+"""
+
+import argparse
+import json
+import os
+import resource
+import sys
+import time
+
+
+# ru_maxrss is kilobytes on Linux and bytes on macOS (getrusage(2)).  Every box
+# in this repository's gates is Linux; the check is here so a macOS run reports
+# nothing rather than reporting a number 1024 times too large.
+_RU_MAXRSS_IS_KIB = sys.platform.startswith("linux")
+
+
+class MeasureError(Exception):
+    """The command could not be run at all, as opposed to running and failing."""
+
+
+def measure(argv):
+    """Run argv, returning (exit status, peak RSS in KiB or None, wall seconds).
+
+    The exit status follows the shell: 128+N for a command killed by signal N.
+    Peak RSS is None where this platform's ru_maxrss unit is not known.
+    """
+    if not argv:
+        raise MeasureError("no command given")
+    t0 = time.monotonic()
+    try:
+        pid = os.fork()
+    except OSError as e:                                  # pragma: no cover
+        raise MeasureError("fork failed: %s" % e)
+    if pid == 0:
+        # The child.  Anything that goes wrong here must not return into the
+        # caller's code, so failures exit directly with the shell's conventions.
+        try:
+            os.execvp(argv[0], argv)
+        except FileNotFoundError:
+            os._exit(127)
+        except PermissionError:
+            os._exit(126)
+        except OSError:
+            os._exit(126)
+        os._exit(127)                                     # pragma: no cover
+    _, status, usage = os.wait4(pid, 0)
+    wall = time.monotonic() - t0
+    if os.WIFSIGNALED(status):
+        code = 128 + os.WTERMSIG(status)
+    else:
+        code = os.WEXITSTATUS(status)
+    peak = usage.ru_maxrss if _RU_MAXRSS_IS_KIB else None
+    return code, peak, wall
+
+
+def report(code, peak, wall, as_json, out=None, err=None):
+    """Write one measurement.  Streams are resolved here, not at import."""
+    out = sys.stdout if out is None else out
+    err = sys.stderr if err is None else err
+    if as_json:
+        json.dump({"exit": code,
+                   "peak_rss_kib": peak,
+                   "wall_s": round(wall, 6)}, out)
+        out.write("\n")
+        return
+    if peak is None:
+        err.write("peak RSS unavailable on %s; %.3f s; exit %d\n"
+                  % (sys.platform, wall, code))
+    else:
+        err.write("peak RSS %d KiB (%.1f MiB); %.3f s; exit %d\n"
+                  % (peak, peak / 1024.0, wall, code))
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    p = argparse.ArgumentParser(
+        description="run a command and report its peak RSS and wall time",
+        epilog="put -- before the command so its own flags are not read here")
+    p.add_argument("--json", action="store_true",
+                   help="one JSON object on stdout; only safe if the child prints nothing")
+    p.add_argument("--json-out", metavar="PATH",
+                   help="write the JSON object to PATH; safe whatever the child prints")
+    p.add_argument("command", nargs=argparse.REMAINDER,
+                   help="the command, after --")
+    a = p.parse_args(argv)
+    cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
+    if not cmd:
+        p.error("no command given (use -- before it)")
+    try:
+        code, peak, wall = measure(cmd)
+    except MeasureError as e:
+        sys.stderr.write("maxrss: %s\n" % e)
+        return 2
+    if a.json_out:
+        with open(a.json_out, "w") as f:
+            report(code, peak, wall, True, out=f)
+    # The stderr line still prints alongside --json-out: it disturbs no pipeline
+    # and a silent measuring tool is a measuring tool nobody notices failed.
+    report(code, peak, wall, a.json)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
