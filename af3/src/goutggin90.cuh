@@ -3302,7 +3302,11 @@ LF_ONCE_H bool runGateGin(const half* gathered, const half* Wout, const float* o
 #endif
 #if LF_ROWCOL8
   if (ROWCOL8.want) {
+#if LF_RF3_ROWCOL8
+    if (go.gatherE8 && !tr && q0 == 0 && rows == (size_t)n * n && (!biased || ROWCOL8_BIASED) &&
+#else
     if (go.gatherE8 && !tr && q0 == 0 && rows == (size_t)n * n && !biased &&
+#endif
         k8 && q8 && goE8 && ggFold && (ggHacc || ggE8F32) && qkvE8 &&
         ggK136_2 && p.tt && p.v8t && p.v8tOnly && p.kvPack != nullptr) {
       ROWCOL8.rowGathered = gathered;
@@ -3311,6 +3315,11 @@ LF_ONCE_H bool runGateGin(const half* gathered, const half* Wout, const float* o
       ROWCOL8.gmRow = go.gamma;
       ROWCOL8.btRow = go.beta;
       ROWCOL8.n = n;
+#if LF_RF3_ROWCOL8
+      ROWCOL8.biased = ROWCOL8_BIASED;
+      ROWCOL8.qbRow = go.qb;
+      ROWCOL8.obRow = ob;
+#endif
       ROWCOL8.rowSaved = true;
       const unsigned grid4 = (unsigned)std::min((p.tiles + LayGC8::RW - 1) / LayGC8::RW, sms);
       tu_launchGinColOnly(&p, grid4, STREAM, n <= gout90::outPdlMaxN() && ((trunkPdlMask() & 16) != 0) && pdlUse());

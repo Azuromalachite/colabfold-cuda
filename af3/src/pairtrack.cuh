@@ -9978,15 +9978,25 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
             hopperKernels() && fp8Phase90() && PAIR16 && bf16Tensor() &&
             C == 128 && heads == 4 && D == 32 && n >= 385 &&
             !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && haccAllowed() &&
+#if LF_RF3_ROWCOL8
+            gout90::FUSE_GIN.want && (gout90::ROWCOL8_BIASED || !gout90::FUSE_GIN.biasChain) &&
+#else
             gout90::FUSE_GIN.want && !gout90::FUSE_GIN.biasChain &&
+#endif
             !hasW("trunk.embedder.helicoContact") &&
             !isDeadTransition(trP0) && !lastTrunkTransition(trP0) &&
             hasW(trP0 + ".transition1") &&
             lenW(trP0 + ".transition1") == (size_t)2 * 128 * 512 &&
             !hasW(trP0 + ".transition1Bias") && !hasW(trP0 + ".transition2Bias") &&
             !hasW(trP0 + ".transition1a") &&
+#if LF_RF3_ROWCOL8
+            (gout90::ROWCOL8_BIASED ||
+             (!hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
+              !hasW(colPre + ".gatingQueryBias") && !hasW(colPre + ".outputProjectionBias"))) &&
+#else
             !hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
             !hasW(colPre + ".gatingQueryBias") && !hasW(colPre + ".outputProjectionBias") &&
+#endif
             !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED &&
             !releaseBetween && !TIGHT_STACK && !shortPair((size_t)n * n, C) && gridFusedFits() &&
             MASK_ALL_ONES && fl90::pv8Level() >= 6 && fl90::pv8tWillConsume(n, 4, 32) &&
@@ -10485,7 +10495,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       if (tin8Eligible && gout90::FUSE_GIN.done && !nextOutPre.empty() &&
           !isDeadTriangle(nextOutPre) && !triangleBiased(nextOutPre) &&
           gout90::FUSE_TRANS.want && gout90::canFuseTin8(n) &&
+#if LF_ROWCOL8 && LF_RF3_ROWCOL8
+          ((rowCol8Saved && gout90::ROWCOL8.biased) ||
+           (!hasW(pre + ".pairAttention2.gatingQueryBias") && !hasW(pre + ".pairAttention2.outputProjectionBias"))) &&
+#else
           !hasW(pre + ".pairAttention2.gatingQueryBias") && !hasW(pre + ".pairAttention2.outputProjectionBias") &&
+#endif
           hopperKernels() && PAIR16 && bf16Tensor() && fp8TriHopper() && !hasW("trunk.embedder.helicoContact") &&
           C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
           !TIGHT_STACK && !shortPair((size_t)n * n, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS &&

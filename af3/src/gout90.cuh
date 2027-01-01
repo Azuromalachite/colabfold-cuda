@@ -24,6 +24,12 @@
 #if LF_RF3_GT3_HACC != 0 && LF_RF3_GT3_HACC != 1
 #error "LF_RF3_GT3_HACC must be 0 or 1"
 #endif
+#ifndef LF_RF3_ROWCOL8
+#define LF_RF3_ROWCOL8 0   // opt-in parallel Row+Col goutTrans3BothK with gate/output biases (RF3 dense --fp8 --approx=2, L >= 385)
+#endif
+#if LF_RF3_ROWCOL8 != 0 && LF_RF3_ROWCOL8 != 1
+#error "LF_RF3_ROWCOL8 must be 0 or 1"
+#endif
 #ifndef LF_GT3_RELU_HACC
 #define LF_GT3_RELU_HACC 0 // opt-in HACC f16 WGMMA + W1/W2 overlap in goutTrans3ReluF16HaccK (--approx=2, cf-af2)
 #endif
@@ -452,11 +458,18 @@ inline LF_TLS FuseTin8 FUSE_TIN8;
 #endif
 #if LF_ROWCOL8 && !defined(LF_GOUT90_TU)
 inline LF_TLS bool ROWCOL8_MODEL = false;
+#if LF_RF3_ROWCOL8
+inline LF_TLS bool ROWCOL8_BIASED = false;   // (RoseTTAFold-3: gate and output biases on the row and the column attention)
+#endif
 struct RowCol8 {
   bool want = false, rowSaved = false, done = false;
   const half *rowGathered = nullptr, *WoutRow = nullptr, *WqRow = nullptr;
   const float *gmRow = nullptr, *btRow = nullptr;
   int n = 0;
+#if LF_RF3_ROWCOL8
+  bool biased = false;
+  const float *qbRow = nullptr, *obRow = nullptr;   // (the row attention's qkvg bias, gate at + 384, and output bias)
+#endif
 };
 inline LF_TLS RowCol8 ROWCOL8;
 #endif
@@ -556,6 +569,31 @@ struct ParamsTTin8BothE : ParamsTTin8E {
   CUtensorMap mxRow, mxRowEdge, mwRow, mwgRow;
   float e8hgRow = 0.f, e8ioRow = 0.f;
 };
+#if LF_RF3_ROWCOL8
+// Row and column biases of the biased goutTrans3BothK, 128 floats each (gate biases without the qb - 384 offset).
+// gbRow starts a new aligned block for the same reason as gridbias90::Params::gateBias.
+template <class Base> struct BothBias : Base {
+  alignas(alignof(Base)) const float* gbRow = nullptr;
+  const float* gbCol = nullptr;
+  const float* obRow = nullptr;
+  const float* obCol = nullptr;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+#ifdef __CUDACC__
+#pragma nv_diagnostic push
+#pragma nv_diag_suppress 1427
+#endif
+  static constexpr bool oneLayout() {
+    return offsetof(BothBias, gbRow) == sizeof(Base) && offsetof(BothBias, obCol) == sizeof(Base) + 3 * sizeof(void*);
+  }
+#ifdef __CUDACC__
+#pragma nv_diagnostic pop
+#endif
+#pragma GCC diagnostic pop
+};
+template <class T> inline constexpr bool bothBiased = false;
+template <class Base> inline constexpr bool bothBiased<BothBias<Base>> = true;
+#endif
 #endif
 #if LF_ROWCOL16
 struct ParamsTF16Both : ParamsT {
@@ -1203,6 +1241,11 @@ struct LayT3W2 {
   static constexpr int WR_O = WG_O + 16384, W2_O = WR_O + NSLOT * 16384, F_O = W2_O + 65536, BAR_O = F_O + 4 * gout90::C * 4;
   static constexpr int SMEM = BAR_O + (NCWG + 2 + 2 * NSLOT + 2) * 8 + 16;
   static_assert(SMEM <= 232448, "goutTrans3K W2RES shared memory");
+#if LF_RF3_ROWCOL8
+  // (biased goutTrans3BothK: both gate biases in [F_O, F_O + 1 KiB), which it leaves unused, and the summed output bias here)
+  static constexpr int OB_O = (SMEM + 15) & ~15, SMEM_B = OB_O + 4 * gout90::C;
+  static_assert(SMEM_B <= 232448, "goutTrans3BothK biased shared memory");
+#endif
 };
 
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
@@ -3934,7 +3977,12 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3BothK(const __grid
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
   using L = LayT3W2;
-  constexpr bool EDGE = std::is_same_v<PT, ParamsTTin8BothE>;
+  constexpr bool EDGE = std::is_base_of_v<ParamsTTin8BothE, PT>;
+#if LF_RF3_ROWCOL8
+  constexpr bool BIASED = bothBiased<PT>;
+#else
+  constexpr bool BIASED = false;
+#endif
   constexpr int NHW = (tr90::I / tr90::BH) / 2;
   constexpr int WTIN_PAIRS = FUSE_TIN ? 2 : 0;
   constexpr int BOTH_STEP = 1 + NHW + WTIN_PAIRS;  // 5 (unfused) or 7 (fused tin90); odd -> phase uses (wStep + s) & 1u
@@ -3943,6 +3991,13 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3BothK(const __grid
   uint8_t* sWg   = smem + L::WG_O;
   float* sGmTF   = reinterpret_cast<float*>(smem + L::F_O) + 2 * gout90::C;
   float* sBtTF   = sGmTF + gout90::C;
+#if LF_RF3_ROWCOL8
+  [[maybe_unused]] float* sGbAcc = reinterpret_cast<float*>(smem + L::F_O);   // gate biases, [0, C): row, [C, 2C): column
+  [[maybe_unused]] float* sObAcc = reinterpret_cast<float*>(smem + L::OB_O);  // row + column output bias
+#else
+  [[maybe_unused]] float* sGbAcc = nullptr;
+  [[maybe_unused]] float* sObAcc = nullptr;
+#endif
   uint64_t* bars = reinterpret_cast<uint64_t*>(smem + L::BAR_O);
   uint64_t *xFull = bars, *pFull = bars + L::NCWG, *pEmpty = pFull + 1;
   uint64_t *wFull = pEmpty + 1, *wEmpty = wFull + L::NSLOT, *wRes = wEmpty + L::NSLOT;
@@ -3980,6 +4035,15 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3BothK(const __grid
   if (tid < gout90::C) {
     sGmTF[tid] = actScT * p.gmT[tid];
     sBtTF[tid] = actScT * p.btT[tid];
+  }
+  if constexpr (BIASED) {
+    // (each bias is the start value of its product's FP32 accumulator, in that product's units: the gate logit is
+    // 2 hg acc, so gb / (2 hg); the column Wout sum is scaled by e8io, then by e8ioRow / e8io with the row sum added)
+    if (tid < gout90::C) {
+      sGbAcc[tid] = p.gbRow ? __ldg(p.gbRow + tid) / (2.f * p.e8hgRow) : 0.f;
+      sGbAcc[gout90::C + tid] = p.gbCol ? __ldg(p.gbCol + tid) / (2.f * p.e8hg) : 0.f;
+      sObAcc[tid] = ((p.obRow ? __ldg(p.obRow + tid) : 0.f) + (p.obCol ? __ldg(p.obCol + tid) : 0.f)) / p.e8io;
+    }
   }
   if (tid == 0) {
     for (int c = 0; c < L::NCWG; ++c) barInit(xFull + c, 1);
@@ -4242,15 +4306,26 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3BothK(const __grid
       };
 
       float acc[64];
+      // (biased: seed a dead accumulator with its bias before wgmma.fence; the first product then accumulates)
+      [[maybe_unused]] auto seedAcc = [&](const float* sB) __attribute__((always_inline)) {
+        const int qS = lane & 3;
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          const float2 b = ldsF2(sB + 8 * nb + 2 * qS);
+          acc[4 * nb] = b.x; acc[4 * nb + 1] = b.y; acc[4 * nb + 2] = b.x; acc[4 * nb + 3] = b.y;
+        }
+      };
 #pragma unroll
       for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
       // Row gate Wg_row from WR_O + 0 -> gate X_row in-place back into uXw + 0
       barWait(wFull + 0, wStep0 & 1u);
+      if constexpr (BIASED) seedAcc(sGbAcc);
       wgFence();
       {
         const uint64_t dwgR = desc(su(smem + L::WR_O));
         const uint32_t lo = (uint32_t)dwgR, hi = (uint32_t)(dwgR >> 32);
-        mma128e8<0, 0>(acc, go8[0], lo, hi); mma128e8<32, 1>(acc, go8[1], lo, hi);
+        if constexpr (BIASED) mma128e8<0, 1>(acc, go8[0], lo, hi); else mma128e8<0, 0>(acc, go8[0], lo, hi);
+        mma128e8<32, 1>(acc, go8[1], lo, hi);
         mma128e8<64, 1>(acc, go8[2], lo, hi); mma128e8<96, 1>(acc, go8[3], lo, hi);
       }
       wgCommit();
@@ -4260,11 +4335,13 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3BothK(const __grid
       barWait(xFull + cw, it & 1);
       gateX8(uXw, p.e8hgRow, acc, go8, true);
       // Col gate Wg_col from resident sWg -> gate X_col into go8
+      if constexpr (BIASED) seedAcc(sGbAcc + gout90::C);
       wgFence();
       {
         const uint64_t dwg = desc(su(sWg));
         const uint32_t lo = (uint32_t)dwg, hi = (uint32_t)(dwg >> 32);
-        mma128e8<0, 0>(acc, go8[0], lo, hi); mma128e8<32, 1>(acc, go8[1], lo, hi);
+        if constexpr (BIASED) mma128e8<0, 1>(acc, go8[0], lo, hi); else mma128e8<0, 0>(acc, go8[0], lo, hi);
+        mma128e8<32, 1>(acc, go8[1], lo, hi);
         mma128e8<64, 1>(acc, go8[2], lo, hi); mma128e8<96, 1>(acc, go8[3], lo, hi);
       }
       wgCommit();
@@ -4277,11 +4354,13 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3BothK(const __grid
       // ---- Phase 1b: Wout_col (resident sWout, SD=0) -> scale by exact power-of-2 ratio -> reload gated X_row -> Wout_row (WR_O + 16384, SD=1)
 #pragma unroll
       for (int e = 0; e < 4; ++e) fenceR4(go8[e]);
+      if constexpr (BIASED) seedAcc(sObAcc);
       wgFence();
       {
         const uint64_t dw = desc(su(sWout));
         const uint32_t lo = (uint32_t)dw, hi = (uint32_t)(dw >> 32);
-        mma128e8<0, 0>(acc, go8[0], lo, hi); mma128e8<32, 1>(acc, go8[1], lo, hi);
+        if constexpr (BIASED) mma128e8<0, 1>(acc, go8[0], lo, hi); else mma128e8<0, 0>(acc, go8[0], lo, hi);
+        mma128e8<32, 1>(acc, go8[1], lo, hi);
         mma128e8<64, 1>(acc, go8[2], lo, hi); mma128e8<96, 1>(acc, go8[3], lo, hi);
       }
       wgCommit();
@@ -7150,6 +7229,10 @@ LF_H90_LAUNCH(void tu_launchGoutTransTin(bool useEdge, bool gatherE8, const Para
 #if LF_ROWCOL8
 LF_H90_LAUNCH(void tu_launchGoutTransBoth(bool useEdge, bool fuseTin, const ParamsTTin8Both* pt, const ParamsTTin8BothE* pte,
                             int sms, cudaStream_t stream, bool usePdl));
+#if LF_RF3_ROWCOL8
+LF_H90_LAUNCH(void tu_launchGoutTransBothBias(bool useEdge, bool fuseTin, const ParamsTTin8Both* pt, const ParamsTTin8BothE* pte,
+                                const float* qbRow, const float* obRow, int sms, cudaStream_t stream, bool usePdl));
+#endif
 #endif
 #if LF_ROWCOL16
 LF_H90_LAUNCH(void tu_launchGoutTransF16Both(bool useEdge, const ParamsTF16Both* pt, const ParamsTF16BothE* pte,
@@ -7518,7 +7601,11 @@ LF_ONCE_H bool runGateTrans(const half* gathered, const half* Wout, const float*
       p.narrow = gt3Narrow(p.tiles, sms);
       if (go.gatherE8 && !goE8) { fprintf(stderr, "runGateTrans<edge>: unconsumed gatherE8\n"); lfExit(1); }
 #if LF_ROWCOL8
+#if LF_RF3_ROWCOL8
+      if (ROWCOL8.rowSaved && goE8 && useW1h && (!biased || ROWCOL8.biased) && go.gatherE8 && tr && q0 == 0 && rows == (size_t)n * n && ROWCOL8.n == n) {
+#else
       if (ROWCOL8.rowSaved && goE8 && useW1h && !biased && go.gatherE8 && tr && q0 == 0 && rows == (size_t)n * n && ROWCOL8.n == n) {
+#endif
         const half* woutRowKm = ptc::kMajor(ROWCOL8.WoutRow, C, C);
         const half* wgRowF = foldZeroSumRows(ROWCOL8.WqRow, gin90::NQ, 384, 128, ROWCOL8.gmRow, ROWCOL8.btRow);
         auto woRow8 = packGoE8(woutRowKm);
@@ -7566,6 +7653,10 @@ LF_ONCE_H bool runGateTrans(const half* gathered, const half* Wout, const float*
           pt.lnhW = FUSE_TIN8.lnhW; pt.lnhOut = FUSE_TIN8.lnhOut; pt.lnhOut16 = FUSE_TIN8.lnhOut16; pt.lnhStride = FUSE_TIN8.lnhStride;
           pt.Lp = Lp;
         }
+#if LF_RF3_ROWCOL8
+        if (ROWCOL8.biased) tu_launchGoutTransBothBias(true, doTin, nullptr, &pt, ROWCOL8.qbRow, ROWCOL8.obRow, sms, STREAM, usePdl());
+        else
+#endif
         tu_launchGoutTransBoth(true, doTin, nullptr, &pt, sms, STREAM, usePdl());
         ROWCOL8.done = true;
         if (doTin) { FUSE_TIN8.done = true; FUSE_TIN8.lnhDone = pt.lnhW != nullptr; }
@@ -7788,7 +7879,11 @@ LF_ONCE_H bool runGateTrans(const half* gathered, const half* Wout, const float*
       p.narrow = gt3Narrow(p.tiles, sms);
       if (go.gatherE8 && !goE8) { fprintf(stderr, "runGateTrans: unconsumed gatherE8\n"); lfExit(1); }
 #if LF_ROWCOL8
+#if LF_RF3_ROWCOL8
+      if (ROWCOL8.rowSaved && goE8 && useW1h && (!biased || ROWCOL8.biased) && go.gatherE8 && tr && q0 == 0 && rows == (size_t)n * n && ROWCOL8.n == n) {
+#else
       if (ROWCOL8.rowSaved && goE8 && useW1h && !biased && go.gatherE8 && tr && q0 == 0 && rows == (size_t)n * n && ROWCOL8.n == n) {
+#endif
         const half* woutRowKm = ptc::kMajor(ROWCOL8.WoutRow, C, C);
         const half* wgRowF = foldZeroSumRows(ROWCOL8.WqRow, gin90::NQ, 384, 128, ROWCOL8.gmRow, ROWCOL8.btRow);
         auto woRow8 = packGoE8(woutRowKm);
@@ -7825,6 +7920,10 @@ LF_ONCE_H bool runGateTrans(const half* gathered, const half* Wout, const float*
           pt.lnhW = FUSE_TIN8.lnhW; pt.lnhOut = FUSE_TIN8.lnhOut; pt.lnhOut16 = FUSE_TIN8.lnhOut16; pt.lnhStride = FUSE_TIN8.lnhStride;
           pt.Lp = Lp;
         }
+#if LF_RF3_ROWCOL8
+        if (ROWCOL8.biased) tu_launchGoutTransBothBias(false, doTin, &pt, nullptr, ROWCOL8.qbRow, ROWCOL8.obRow, sms, STREAM, usePdl());
+        else
+#endif
         tu_launchGoutTransBoth(false, doTin, &pt, nullptr, sms, STREAM, usePdl());
         ROWCOL8.done = true;
         if (doTin) { FUSE_TIN8.done = true; FUSE_TIN8.lnhDone = pt.lnhW != nullptr; }
@@ -8107,7 +8206,11 @@ inline bool canConsumeGatherE8(int n, bool tr, bool hasOb, bool hasQb) {
     if (!enabled || !e8On || !pkOn || !gtOptEnv || !w1hOn || gt3E8Env == 0 || w2ResEnv == 0 || !gt3Ab()) return false;
     if (hasW("trunk.embedder.helicoContact") || ft.relu || ft.b1 || ft.b2) return false;
 #if LF_ROWCOL8
+#if LF_RF3_ROWCOL8
+    if (ROWCOL8.rowSaved && ROWCOL8.n == n && ((!hasOb && !hasQb) || ROWCOL8.biased)) return true;
+#else
     if (ROWCOL8.rowSaved && ROWCOL8.n == n && !hasOb && !hasQb) return true;
+#endif
 #endif
     const int rem = n & 63, bodyTilesRow = n / 64, tilesRow = (n + 63) / 64;
     const int fullPairs = (n * tilesRow + 1) / 2;
