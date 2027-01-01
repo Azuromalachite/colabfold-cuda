@@ -14,8 +14,13 @@
 #include "diffattn80_pvi8.h"
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+
+#ifndef LF_PVI8_QKI8
+#define LF_PVI8_QKI8 0
+#endif
 
 #if LF_DIFF_ATTN80_PVI8
 
@@ -780,6 +785,10 @@ diffAttnPvI8K(const PvI8Args p) {
 #endif
 }
 
+#if LF_PVI8_QKI8
+#include "diffattn80_qki8.inc"
+#endif
+
 constexpr int MAX_DEVS = 64;
 std::atomic<int> gReady[MAX_DEVS];
 std::mutex gReadyMu;
@@ -859,6 +868,9 @@ bool run(const half* qkvg, const int8_t* biasI8Block, int biasStride8,
 
   statsDiffVK<<<dim3((unsigned)(rows * V_CHUNKS), (unsigned)((Wd + 127) / 128)), 256, 0, stream>>>(a);
   packDiffVK<<<dim3((unsigned)(rows * (np / 64)), (unsigned)heads), 96, 0, stream>>>(a);
+#if LF_PVI8_QKI8
+  if (qki8RunIfEnabled(a, nq, stream)) return true;
+#endif
   const dim3 grid((unsigned)(nq * heads), (unsigned)rows);
   diffAttnPvI8K<<<grid, 128, SMEM_PVI8, stream>>>(a);
   return true;
