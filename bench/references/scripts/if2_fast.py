@@ -26,8 +26,8 @@ for name in only:
         ms = [float(x) for x in re.findall(r"H2H seed \d+ predict_and_save (\d+) ms", p.stdout + p.stderr)]
         made = list(out.rglob("*.pdb")) + list(out.rglob("*.cif"))   # IntelliFold-2 catches its own errors and exits 0: no structure, no number
         if os.environ.get("E2E") == "1" and not p.returncode and made: print("e2e", name, {"process_s": round(t, 1)}, flush=True); break
-        if os.environ.get("E2E") == "1": print(name, "FAILED: no structure written", (p.stdout + p.stderr)[-800:], flush=True); break
+        if os.environ.get("E2E") == "1": print(name, "FAILED rc", p.returncode, "structures", len(made), (p.stdout + p.stderr)[-2500:], flush=True); break
         if p.returncode or len(ms) < 2: print(name, seeds, "FAILED", (p.stdout + p.stderr)[-2500:]); break
         res[name] = {"process_s": round(t, 1), "first_ms": round(ms[0]), "warm_ms": round(ms[1]), "gpu_peak_mib": max(mem)}
         open(f"if2fast/{name}.log","w").write(p.stdout + p.stderr); print("intellifold2 fast", name, res[name], flush=True)
-json.dump(res, open("if2_fast.json", "w"), indent=1)
+if res: json.dump(res, open("if2_fast.json", "w"), indent=1)   # E2E breaks before res is filled: do not clobber the warm-arm record
