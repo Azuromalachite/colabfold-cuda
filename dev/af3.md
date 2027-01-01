@@ -3571,6 +3571,20 @@ small gain: the noise floor swamps the signal and the reps straddle zero.
 | Protenix-2 | ~40% | 1,838 | **-1.564%** |
 | Chai-1 | none | 1,348 | **-0.010%** |
 
+#2142's own OpenBind-0 row replicates here too, and lands on the other side of zero: `8jgg-assembly1`
+gives **+0.043%** pooled, reps +0.063% and +0.024%, against the -0.040% reported from a 480 W card.
+Same magnitude, opposite sign, and an A-drift of +0.621% and +0.212% dwarfing both. Two cards
+straddling zero at the same magnitude say the value is zero more convincingly than either sign
+reproduced would have: a matching -0.04% would have read as a small gain confirmed.
+
+| model | live units | card | tokens | pooled |
+|---|---|---|---:|---:|
+| Protenix-2 | ~40% | 450 W | 1,033 | **-1.593%** |
+| Protenix-2 | ~40% | 450 W | 1,838 | **-1.564%** |
+| Chai-1 | none | 450 W | 1,348 | -0.010% |
+| OpenBind-0 | none | 450 W | 1,120 | +0.043% |
+| OpenBind-0 | none | 480 W (#2142) | -- | -0.040% |
+
 A 150-fold separation, predicted from the source before either arm ran. That is the part worth having
 rather than the gain by itself: had Chai-1 come back near -1.5%, `liveunits.cuh` would be wrong and
 the model scoping in #2142 would need revisiting.
