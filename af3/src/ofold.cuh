@@ -1260,7 +1260,9 @@ inline void weightsF16() {
 }
 #if LF_OFOLD_RUNTIME_FP8
 inline bool ofoldRuntimeFp8Supported() {
-  if (!useW6OnDevice(2)) return false;
+  const int cc = ofo::currentDeviceCc();
+  const bool devOk = (cc == 80 || cc == 86 || cc == 87 || (LF_OFOLD_MOE80_W6 == 1 && cc == 89));
+  if (!devOk) return false;
 #if !LF_OFOLD_MOE80_ANY || !LF_OFOLD_MOE80_W6 || !LF_OFOLD_FLASH80_V2 || \
     !LF_OFOLD_PAIRFUSE80 || !LF_OFOLD_PAIRFUSE80_V3 || !LF_OFOLD_LIN80
   return false;
@@ -1280,7 +1282,7 @@ inline void resolveOfoldRuntimeFp8(bool f32) {
     return;
   }
   if (!ofoldRuntimeFp8Supported()) {
-    fprintf(stderr, "OFold --fp8 requires an Ampere GPU (sm_80/86/87) with sm_80 kernels loaded; keeping the 16-bit path\n");
+    fprintf(stderr, "OFold --fp8 requires an Ampere GPU (sm_80/86/87) or Ada (sm_89 with LF_OFOLD_MOE80_W6=1) with sm_80 kernels loaded; keeping the 16-bit path\n");
     OFOLD_RT_FP8_ACTIVE = false;
     s.fp8Asked = false;
     s.noFp8 = true;
@@ -1291,7 +1293,7 @@ inline void resolveOfoldRuntimeFp8(bool f32) {
   s.fp8Asked = true;
   s.noFp8 = false;
   s.hopper8 = false;
-  printf("OFold: Ampere --fp8 active (pruned INT8+RHad64)\n");
+  printf("OFold: %s --fp8 active (pruned INT8+RHad64)\n", ofo::currentDeviceCc() == 89 ? "Ada" : "Ampere");
 }
 #endif
 
