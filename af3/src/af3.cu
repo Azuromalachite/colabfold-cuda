@@ -995,6 +995,12 @@ static int foldMain(int argc, char** argv) {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
     // - openfold3, helico, protenix1, nucleo1, opendde_v2 - keeps the finer path until its own weights are scored; GENIE listed them)
     const std::string m = family.empty() ? "" : af3bundle::dialectName(family);
+#ifdef LF_BUILD_MODELS      // (build.sh --models=: the kernels of these models alone, names joined by a colon as nvcc splits a definition at commas)
+#define LF_STR2(...) #__VA_ARGS__
+#define LF_STR(...) LF_STR2(__VA_ARGS__)
+    if (std::string(":" LF_STR(LF_BUILD_MODELS) ":").find(":" + (m == "alphafold3" ? std::string("af3") : m) + ":") == std::string::npos)
+      lfFailJob("this cf-af3 was built with --models=" LF_STR(LF_BUILD_MODELS) " and cannot fold " + (m.empty() ? std::string("an unnamed model") : m));
+#endif
 #if LF_FG2R64_L2_SM12 == 1 || LF_FG2R64_L2_SM12 == 2
     // Reset on every job, including unnamed bundles and the next request in a server.
     const bool fg64Model = LF_FG2R64_L2_SM12 == 1 ? m == "chai1" : m == "intellifold2";
@@ -5062,6 +5068,11 @@ int main(int argc, char** argv) {
   bool ofold = false;
   for (int i = 1; i < argc; ++i)
     if (!strcmp(argv[i], "--model=ofold") || !strcmp(argv[i], "--family=ofold")) ofold = true;
+#ifdef LF_BUILD_MODELS
+  if (ofold && std::string(":" LF_STR(LF_BUILD_MODELS) ":").find(":ofold:") == std::string::npos) {
+    fprintf(stderr, "this cf-af3 was built with --models=" LF_STR(LF_BUILD_MODELS) " and cannot fold ofold\n"); return 1;
+  }
+#endif
   if (ofold) ofo::configurePrecision(processSettingsHeld());
   haccFlag() = lfmath::allowApprox();
   // --score-pdb=FILE scores a structure and folds nothing: straight to it, past the job front end (which would ask for a job)
