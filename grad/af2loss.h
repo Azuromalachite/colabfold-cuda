@@ -3234,8 +3234,16 @@ static inline void expShiftRowFast(const double* __restrict__ src, int K, double
   }
 }
 
+// Round the gradient product before adding it, including the +0.0 in the
+// overwrite case. A fused operation can give a different sign on underflow.
 template <bool Overwrite>
+#if !defined(__CUDACC__) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, optimize("fp-contract=off")))
+#endif
 inline double softmaxXentCore(const double* logits, int K, int label, double scale, double* g) {
+#if !defined(__CUDACC__) && defined(__clang__)
+#pragma clang fp contract(off)
+#endif
   if (K <= 0) return 0.0;
   if (!logits || label < 0 || label >= K) {
     if constexpr (Overwrite) {
