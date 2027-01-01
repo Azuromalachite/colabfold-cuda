@@ -1512,6 +1512,9 @@ static int foldMain(int argc, char** argv) {
     if (freed && proc().mem) fprintf(stderr, "  unused ESM2 parked before target_feat: %.2f GB\n", freed / 1e9);
   }
   bool willParkEsm = false;
+#if LF_PARK_ESM2 == 2
+  bool proactivePark = false;
+#endif
   if (needsEsmTower) {
     const int64_t liveDelta = -(int64_t)M.residentParkedBytes(esmSeg);
     const size_t savedOwn = SHORT_PAIR_OWN;
@@ -1528,7 +1531,8 @@ static int foldMain(int argc, char** argv) {
     // exact trunk.cuh / atom.cuh / pairtrack.cuh metadata and DeepMsaPlan so cold, prior-parked,
     // --batch, and --serve make identical physical memory decisions on non-Hopper fast Chai-1 folds.
     if (fitsLive && !embeddingsOnly && !loadEmbeddings && recycles >= 5 && tokens >= 1200 &&
-        fast && pairCh == 256 && !hopperKernels() && M.flag("trunk.dialect.groupedOuterProduct")) {
+        fast && deepPair16 && !pairFp32 && pairCh == 256 && !hopperKernels() && ccOf() != 100 &&
+        M.flag("trunk.dialect.groupedOuterProduct")) {
       size_t fSnap = 0, tCard = 0; deviceMemInfo(&fSnap, &tCard);
       for (auto& [name, slot] : SCRATCH) fSnap += slot.second;
       const int64_t liveD = -(int64_t)M.residentParkedBytes(esmSeg);
@@ -1668,13 +1672,16 @@ static int foldMain(int argc, char** argv) {
       bool msaLive = false, triLive = false, msaPark = false, triPark = false;
       predLevers(fLiveSnap, shortLive, prevPairLive, floorLive, deepFloorLive, msaLive, triLive);
       predLevers(fParkSnap, shortPark, prevPairPark, floorPark, deepFloorPark, msaPark, triPark);
-      if ((!msaLive && msaPark) || (!triLive && triPark)) willParkEsm = true;
+      if ((!msaLive && msaPark) || (!triLive && triPark)) { willParkEsm = true; proactivePark = true; }
     }
 #endif
     // Restore before fit checks when the job needs the tower and will keep it live.
     if (!willParkEsm && M.residentParked(esmSeg)) ensureEsmLive();
   }
   const int64_t parkExtra = willParkEsm ? (int64_t)M.residentLiveBytes(esmSeg) : 0;
+#if LF_PARK_ESM2 == 2
+  const size_t savedShortOwnBeforePark = SHORT_PAIR_OWN;
+#endif
   if (willParkEsm && parkExtra && !SHORT_PAIR_ROOM && !SHORT_PAIR_OWN)
     SHORT_PAIR_OWN = std::max<size_t>(1, shortPairRoomHere(parkExtra));
   const bool pairKeeps16 = keepsPairForFit();
@@ -1717,10 +1724,19 @@ static int foldMain(int argc, char** argv) {
     const double atomAndW16 = (double)tokens * 65536.0 + (double)(size_t(128) << 20);
     const double liveStageNeed = (double)M.pendingInputBytes() + esmRowsEmb + esmChainAct + atomAndW16 + (double)spareKept(tCard, 20);
     if (liveStageNeed > (double)fLive) {
-      fprintf(stderr, "%d tokens (max ESM2 chain %zu) do not fit beside live ESM2 weights for target_feat: needs ~%.1f GB and %.1f GB is free\n",
-              tokens, esmMaxChain, liveStageNeed / 1e9, (double)fLive / 1e9);
-      F32_TF32 = tf32;
-      return 1;
+#if LF_PARK_ESM2 == 2
+      if (proactivePark) {
+        willParkEsm = false;
+        SHORT_PAIR_OWN = savedShortOwnBeforePark;
+        if (M.residentParked(esmSeg)) ensureEsmLive();
+      } else
+#endif
+      {
+        fprintf(stderr, "%d tokens (max ESM2 chain %zu) do not fit beside live ESM2 weights for target_feat: needs ~%.1f GB and %.1f GB is free\n",
+                tokens, esmMaxChain, liveStageNeed / 1e9, (double)fLive / 1e9);
+        F32_TF32 = tf32;
+        return 1;
+      }
     }
     if (M.residentParked(esmSeg)) ensureEsmLive();
   }
