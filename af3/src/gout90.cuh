@@ -806,7 +806,9 @@ TR90_DEVI void w1Report(const PT& p, int tile, uint32_t lo, uint32_t hi) {
   const int r = 16 * ((threadIdx.x >> 5) & 3) + ((threadIdx.x & 31) >> 2);
   int col;
   if constexpr (std::is_base_of_v<ParamsTE, PT>) {
-    if (tile < p.bodyTiles) col = r;
+    // A promoted rectangular grid may pad its last 64-column tile. A real
+    // edge grid has only whole tiles in the body, so all its columns are live.
+    if (tile < p.bodyTiles) col = p.bodyTiles == p.tiles ? (tile % p.tilesRow) * 64 + r : r;
     else {
       const int et = tile - p.bodyTiles, width = p.er == 2 ? 32 : 16;
       const int group = p.ec == 3 ? et / 3 : et;

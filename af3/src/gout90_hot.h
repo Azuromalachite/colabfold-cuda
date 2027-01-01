@@ -3,6 +3,17 @@
 // unit's 12.7 MB module. A form left out only stays in gout90_tu.cu.
 #pragma once
 #include "af2_only.h"
+// Share the edge form with rectangular grids. Zero restores separate code.
+#ifndef LF_GT3_EDGE
+#define LF_GT3_EDGE 1
+#endif
+#if LF_GT3_EDGE
+#define GOUT90_HOT_GT3_FLAT(X)
+#else
+#define GOUT90_HOT_GT3_FLAT(X) \
+  X(FT3, gout90::ParamsT, true, true, true, true, true)
+#endif
+
 #if LF_AF2_ONLY_ON
 #define GOUT90_HOT_BASE(X) \
   X(FG90, 3, 5)
@@ -16,7 +27,7 @@
   X(FGG, true, true, gout90::ParamsGGE, true, true, false, false, true, false, false, 2, false, false, false, false, false) \
   X(FT90, false, gout90::ParamsT, false, true, true, true, false) \
   X(FT90, false, gout90::ParamsTE, false, true, true, true, false) \
-  X(FT3, gout90::ParamsT, true, true, true, true, true) \
+  GOUT90_HOT_GT3_FLAT(X) \
   X(FT3, gout90::ParamsTE, true, true, true, true, false) \
   X(FT3, gout90::ParamsTE, true, true, true, true, true) \
   X(FG90, 3, 5)
