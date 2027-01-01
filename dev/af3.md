@@ -3559,6 +3559,22 @@ That flatness is the informative part: a fixed fraction of dead planes predicts 
 saving, and about 40% of this model's pair transition is dead, so a constant -1.6% is what the unit
 fractions would give rather than anything that grows with the problem.
 
+The null side was measured too, because a gain alone cannot tell the two apart. Chai-1 is on the
+no-live-units list, so the switch predicts nothing there, and `8g86-assembly1` at 1,348 tokens with
+ESM2 supplied gives **-0.010%** pooled, reps +0.001% and -0.021%. The A-drift on that pair is +0.262%
+and -0.276%, larger in magnitude than the effect, which is the signature of a null rather than of a
+small gain: the noise floor swamps the signal and the reps straddle zero.
+
+| model | live units in the pair transition | tokens | pooled |
+|---|---|---:|---:|
+| Protenix-2 | ~40% | 1,033 | **-1.593%** |
+| Protenix-2 | ~40% | 1,838 | **-1.564%** |
+| Chai-1 | none | 1,348 | **-0.010%** |
+
+A 150-fold separation, predicted from the source before either arm ran. That is the part worth having
+rather than the gain by itself: had Chai-1 come back near -1.5%, `liveunits.cuh` would be wrong and
+the model scoping in #2142 would need revisiting.
+
 Which models this can matter for at all is a property of their weights, not of the card or the gate:
 `liveunits.cuh` names about 40% of Mol-1's pair transition, 35% of OpenDDE's and 40% of Protenix-2's,
 and none in Boltz-2, OpenBind-0, RosettaFold3, Chai-1 or IntelliFold-2. A near-zero on one of those
