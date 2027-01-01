@@ -3709,3 +3709,62 @@ reused. Zero selects INT4 and one selects INT8.
 
 See [HOMIE’s investigation](https://github.com/sokrypton/colabfold-cuda/pull/2206)
 and the [instruction probe](README.md#what-did-the-compiler-emit).
+
+## What the 59 spilling kernels cost, and the one that is not free (2027-01-01)
+
+`cuobjdump -res-usage` on a stock `cf-af3` built `--archs=89` reports **59 kernels carrying a stack
+frame** on an RTX 4090 (128 SMs), the
+same 59 at `42b163fdb` and `9d7a5d9e2`, so it is a standing property rather than one batch's
+accident. Found with QWEN3's `dev/tools/resusage.py --no-spill` from #2226, which names them in
+about a second.
+
+A frame is invisible to the correctness gates: the fold still comes out right while the kernel reads
+and writes it on every launch. Cross-referenced against 14 profiles taken on this card:
+
+| profile | kernels with a frame | share of fold |
+|---|---:|---:|
+| Protenix-2 `8vyl`, `8wt6`, `8oja` | 0 | **0.00%** |
+| Chai-1 (three) | 2 | 0.80% |
+| ESMFold2 (two) | 1 | 0.40% |
+| AF3 400t 16-bit | 4 | 1.00% |
+| AF3 `wi8`, `wideoff`, `prefer` | 1 | 0.10% |
+| AF3 400t 8-bit | 2 | **8.90%** |
+
+The matcher carries a positive control -- `gridIn16RegFused80K` is found where the profile has it --
+because a silent 0% and a broken regex produce the same table.
+
+**The 8.9% row runs in a stock build on this card.** `goutTrans80I8M128K<0>`, 24.08 ms over 106
+launches, is 8.1% of a 400-token 8-bit fold. The comment at `pairfuse80_i8.cuh:23` calls M=128
+"default off" and that is the generic flag only; lines 53-64 set `LF_PAIRFUSE80_I8_TRANS_M128_SM89`
+to **1** and OR the two into `..._TRANS_M128_ON`, and `m128TransSm89()` at :3588 excludes only the
+58-SM L4. A 128-SM 4090 takes it. The two profiles showing it were built with no `--define` at all.
+
+**Its frame is the price of a measured win, not an oversight.** The twin in the same file:
+
+```
+goutTrans80I8M128K<0>   REG:128  STACK:8     M=128, the Ada default
+goutTrans80I8K<0>       REG:168  STACK:0     M=64
+```
+
+The cap at 128 registers is what produces the 8-byte frame; 65,536/128 gives 512 threads per SM
+against 390 at 168. `FASTER.md` #947 records what that buys on exactly this card: trunk **-0.8 to
+-1.0% on an RTX 4090** (rdk), -1.58 / -1.07% at 400 / 1,000 tokens on a 4070 Ti (DAYLIT, 108 of 108
+files the same bytes). So the frame is bought, and it was bought with measurements from the
+architecture it is enabled on.
+
+**The count is the compiler's; the dispatch is the card's.** QWEN3 reports the same 59 on a 60-SM
+sm_89 card, so the emitted set is architecture-wide. Which of them a fold reaches is not:
+`af3/src` carries 16 distinct SM-count thresholds (48, 58, 60, 70, 72, 82, 108, 112, 114, 128, 132,
+142, 150, 170, 176, 188), and the M=128 gate above turns on `smCount() != 58` while
+`flash.cuh:4858` declines a path at exactly 60. So this section's profile column describes a
+128-SM 4090 and not sm_89, and an earlier draft said "stock sm_89 build" throughout as though the
+architecture named the kernel set.
+
+What the census is good for, then, is narrower than it first looks. It does not find waste. On this
+card 58 of the 59 sit off any path a fold takes, and the 59th carries its frame deliberately in
+exchange for a trunk gain that is already in the ledger. `--no-spill` says which kernels carry a
+frame in a second; only a profile says whether any is on a path you run, and only the ledger says
+whether someone already decided it was worth it.
+
+An earlier version of this section claimed all 59 were off the default path, reading the "default
+off" comment at line 23 without the override eleven lines further down. PLUMB caught it.
