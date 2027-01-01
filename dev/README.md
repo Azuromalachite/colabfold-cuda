@@ -38,6 +38,29 @@ which code and state need to stay together.
 If you add a header earlier on `CPATH` during an incremental build, rerun the build.
 An object reused before the addition can still refer to the old header while later units see the new one.
 
+A worktree for a pinned arm needs its `cpp` checkout made explicitly, and the case to guard is not
+the empty one. An empty `cpp/` is caught: the guard above stops the build with a message naming
+`git submodule update --init`. What passes quietly is a **populated** `cpp/` at the wrong commit --
+two arms meant to differ by one `--define` then differ by their C++ base as well, the build succeeds,
+and the timing looks like a clean number to compare against another card's.
+
+Nothing warns about that, and `git -C <tree>/cpp rev-parse HEAD` does not either: in a fresh `af3`
+worktree `cpp/` is an empty submodule placeholder rather than a repository, so that command answers
+with the **superproject's** commit instead of failing. A short hash printed for eyeballing is
+therefore not a check.
+
+So check the repository boundary and the full expected commit, in each arm:
+
+```bash
+# from the root of each fresh CUDA worktree
+git submodule update --init --checkout -- cpp || exit 1
+expected=$(git rev-parse HEAD:cpp) || exit 1
+test -e cpp/.git && test "$(git -C cpp rev-parse HEAD)" = "$expected" || exit 1
+```
+
+For a C++ baseline deliberately held fixed across different CUDA commits, put that full C++ SHA in
+`expected` in both arms instead, since the per-tree gitlinks differ between those commits.
+
 Look for a runtime switch first. A header that every unit includes, another compiler or other system headers rebuild everything; after changing
 the last two, start from a fresh cache or a build without `--incremental`. The slowest unit touched decides the time, not their number
 (`af3.cu` and the 4x4 attention units are the slow ones), so give a new kernel a small unit of its own. Before a whole build, compile
