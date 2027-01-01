@@ -395,3 +395,38 @@ that the counter can fire on a known case. Time uninstrumented builds.
   saw matching embeddings on the same GPU family with three requests for
   a V100-only path. The new kernel ran zero times. This checked fallback.
   The active path still needed a V100.
+
+## A test that will not build is a toolchain question before it is a finding
+
+Test files here carry their build line in a header comment, tested on whatever compiler the author
+had. `-Werror` in that line makes the test's buildability a function of the compiler version,
+because each GCC release promotes warnings the previous one did not emit.
+
+Two cases on g++ 15.2.0 in one session, both with `-Werror` in the committed build line:
+
+```
+cpp#750  base arm only     3 warnings in the BASE's own header
+                           -Wdangling-reference, -Wmisleading-indentation x2
+cpp#762  BOTH arms         9 errors, identical on each side
+                           -Wmissing-field-initializers on a struct the test never touches
+```
+
+Neither is a defect in the PR, and the second is not even asymmetric. Dropping `-Werror`, or the
+single `-Wno-` for the warning in question, gave a clean two-armed run in both cases -- which is
+the result the reviewer wanted and nearly did not get.
+
+**The rule that makes this cheap**: when a build fails, compile the *other* arm before reading
+anything into it.
+
+```
+fails on both arms     -> toolchain or environment, not the change
+fails on base only     -> possibly the point of the PR; check whether the fix adds the testability
+fails on head only     -> a real problem with the change
+```
+
+The middle row is the one that needs care: "base cannot build the test" is a legitimate shape when
+a PR adds the hook its test needs, and it looks identical to having picked the wrong base branch.
+
+Report the drift anyway, even though it is not a finding. A `-Werror` build line that passes on
+GCC 12 and fails on GCC 15 will stop a CI runner the day the image is updated, and the author is
+the person who can fix the committed line.
