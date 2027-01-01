@@ -179,3 +179,18 @@ and [checks with CUDA 12.2 and 13.0.88](https://github.com/sokrypton/colabfold-a
 Timing a full kernel still requires a card. Use `--report` to inspect other
 targets or instructions without comparing to this table. Both modes stop on
 compiler or disassembler failures. Check that your toolkit accepts every requested target.
+
+### Check the comparison first
+
+Use the same command, toolkit, GPU target and flags on the PR and its
+merge base. Confirm that both builds and both disassembly commands succeeded
+and that the intended kernel appears in each image. With an optional feature,
+also check the enabled build to show what changes when it runs.
+
+Compare instruction sequences within each architecture and function. Keep
+predicates, operands and control flow. An address comment or a different
+position in the dump can change a file comparison even when the instructions
+match. Conversely, matching instructions alone tell us little about host code,
+launches, memory use or outputs. In [HOMIE’s check of #2189](https://github.com/sokrypton/colabfold-cuda/commit/5cc8ff8c6),
+the reported SM89 instruction text matched across the two builds while their
+executables differed in size by 4,328 bytes.
