@@ -1,7 +1,7 @@
 #pragma once
 // Thin host boundary between af3.cu and the diffusion/sampler driver unit (diffusion_driver_tu.cu).
 // Keeps diffusion.cuh, sampler.cuh and their 40 device headers out of af3.cu's host compilation
-// while diffusion_driver_tu.cu owns LF_DT_OFF, its writers and all diffusion owner-0 kernels.
+// while kshard7_tu.cu owns LF_DT_OFF, its writers and the LF_OWN_DIFF kernels.
 #include "sampler_options.h"
 #include <cstddef>
 #include <cstdint>

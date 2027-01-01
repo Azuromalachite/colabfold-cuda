@@ -3,7 +3,7 @@
 The compiler used to finish most of the small files and then spend minutes on one driver.
 A single kernel definition in an included header can expand into hundreds of compiled versions.
 We separated a few components behind small interfaces and divided the remaining expensive
-definitions across five to eight extra compiler jobs. Each program still produces one executable.
+definitions across five to nine numbered workers. Each program still produces one executable.
 
 ## Follow a kernel from source to object
 
@@ -19,6 +19,9 @@ kshard3_tu.cu  includes af3.cu LF_KSHARD=3    bodies guarded by LF_OWN(3)
 kshard4_tu.cu  includes af3.cu LF_KSHARD=4    bodies guarded by LF_OWN(4)
 kshard5_tu.cu  includes af3.cu LF_KSHARD=5    bodies guarded by LF_OWN(5)
 kshard6_tu.cu  includes af3.cu LF_KSHARD=6    bodies guarded by LF_OWN(0)
+kshard7_tu.cu  LF_DIFF_OWNER=1                diffusion and sampler kernels
+kshard8_tu.cu  LF_OFOLD_SHARD=8               OFold pair fusion and diffusion AdaLN
+kshard9_tu.cu  LF_OFOLD_SHARD=9               OFold dense linear and mixture of experts
 ```
 
 [Worker 2](../af3/src/kshard2_tu.cu) sets its number before including the driver.
@@ -43,14 +46,15 @@ Count only the numbered `kshardN_tu.cu` files in the middle column.
 
 | Driver | Workers | Where `LF_OWN(0)` compiles |
 | --- | ---: | --- |
-| [AF3](../af3/src/af3.cu), [AF2](../af2/src/af2.cu), [MSAP](../msap/src/msap.cu) | 6 | Worker 6 |
+| [AF3](../af3/src/af3.cu) | 9 | Worker 6 |
+| [AF2](../af2/src/af2.cu), [MSAP](../msap/src/msap.cu) | 6 | Worker 6 |
 | [BioEmu-2](../bioemu2/src/bioemu2.cu), [RFD4-Proteina](../rfd4p/src/rfd4p.cu) | 6 | Worker 6 |
 | [ESMFold2](../ef2/src/ef2.cu) | 8 | Worker 6 |
 | [PLM](../plm/src/plm.cu) | 5 | Driver |
 
 The six drivers that define `LF_ZERO_PART` as 6 leave an empty file for the device compiler.
 Their host passes still launch kernels. ESMFold2 also defines `LF_MORE_PARTS`, so
-`LF_OWN2(n, m)` selects worker `m` (currently 1, 6, 7 or 8) there and owner `n` elsewhere.
+`LF_OWN2(n, m)` selects worker `m` there and owner `n` elsewhere.
 The driver still has `LF_KSHARD == 0` when its host code compiles. A raw test of that
 number misses the remapping. For example, RFD4-Proteina translates the numbers around
 the include of `cpp/rfd4p/src/generate.cuh`, which still uses the original numbering.
@@ -64,7 +68,7 @@ To see the current assignments from the repository root, read the signature abov
 
 ```sh
 git grep -n -E -B 6 '^#if LF_OWN\([1-5]\)' -- af3/src/fusedtransition.cuh
-git grep -n -E '^#if LF_OWN(2?\(|_DIFF)' -- af3/src af2/src ef2/src bioemu2/src rfd4p/src plm/src msap/src
+git grep -n -E '^#if (LF_OWN(2?\(|_DIFF)|LF_OFOLD_OWN\()' -- af3/src af2/src ef2/src bioemu2/src rfd4p/src plm/src msap/src
 ```
 
 **Give each new kernel in a shared header an owner.** Preserve the signature and template
@@ -95,13 +99,30 @@ bottom supplies [explicit instantiations](../af3/src/kshard_forms/1.inc).
 The ownership guards still select the definitions. The list tells the compiler
 which template arguments to use. Ordinary kernels need no list entry.
 
-[The build](../build.sh) makes one temporary source tree with
+[The build](../build.sh) prepares a source tree for kernel workers with
 [host_cut.py](host_cut.py). In that copy, a host function such as
 `inline void f(int x) { work(x); }` can become `inline void f(int x);`.
 Line numbers stay the same. Device functions, kernel bodies and definitions
-needed for compile-time evaluation stay in the copy. The driver and standalone
-implementation files still compile from the checkout. Incremental builds retain
-the copy under `.kcut/` so unchanged files can keep their dependency paths.
+needed for compile-time evaluation stay in the copy. Incremental builds keep
+the regular and wide copies under `.kcut/v1` and `.kcut/v1w` respectively.
+
+For incremental and `fastcc` builds, [device_cut.py](device_cut.py) also prepares
+a copy for eligible host drivers, omitting device definitions. A kernel-only
+edit can then leave the host object unchanged. The OFold driver still compiles
+private kernels, so it uses the original source.
+
+### Regular and wide AF3 builds
+
+The regular build keeps the output heads in `af3.cu`. A wide build moves their
+host code to [heads_driver_tu.cu](../af3/src/heads_driver_tu.cu) and can divide
+the template lists of workers 1–6 into two jobs each. The owner numbers and
+list filenames stay the same. Workers 7–9 stay whole.
+
+The automatic choice requires at least 20 compiler jobs, a 28 GiB build
+memory budget and a target set that can omit Hopper attention. Set
+`LF_BUILD_WIDE=0` or `LF_BUILD_WIDE=1` in the environment for a controlled
+comparison. More parallel jobs can cost more compiler CPU time. Check both
+the elapsed time and the available memory on the build host.
 
 ### When adding a kernel or changing its arguments
 
@@ -113,10 +134,11 @@ the copy under `.kcut/` so unchanged files can keep their dependency paths.
 4. Regenerate the affected list, inspect the diff and compare the normal
    build with the full build. Put the list change in the same PR.
 
-For AF3 worker 2 on an A100, the commands from the repository root are
+Use the regular layout to compare one full object to one short object. For AF3
+worker 2 on an A100, run these commands from the repository root.
 
 ```sh
-bash build.sh af3 --archs=80 --incremental --define=LF_KSHARD_EXPLICIT=0
+LF_BUILD_WIDE=0 bash build.sh af3 --archs=80 --incremental --define=LF_KSHARD_EXPLICIT=0
 python3 dev/gen_kshard_forms.py --check af3 2 cf-af3.kshard2_tu.o
 ```
 
@@ -128,7 +150,7 @@ tmp=$(mktemp -d)
 cp cf-af3.kshard2_tu.o "$tmp/full.o"
 python3 dev/gen_kshard_forms.py af3 2 "$tmp/full.o"
 git diff -- af3/src/kshard_forms/2.inc
-bash build.sh af3 --archs=80 --incremental
+LF_BUILD_WIDE=0 bash build.sh af3 --archs=80 --incremental
 python3 dev/fastcc/kernels.py --by-cubin "$tmp/full.o" cf-af3.kshard2_tu.o
 ```
 
@@ -136,6 +158,10 @@ python3 dev/fastcc/kernels.py --by-cubin "$tmp/full.o" cf-af3.kshard2_tu.o
 source declarations to recover `__grid_constant__`. Check any compiler retry in
 the build log before interpreting an equal comparison. Both objects could
 otherwise be full builds. A changed model path also needs a runtime check.
+If the header is shared by AF3 and AF2, compare the standalone AF2 program as
+well as the joint build. In [Batch 71](../FASTER.md#batch-71), an early build
+omitted 16 Hopper kernels needed by standalone 8-bit ColabFold. After restoring
+them, all 330 ColabFold comparisons matched across three models.
 
 ### How a contributor can keep building
 
@@ -188,6 +214,8 @@ worker can call the omitted code at runtime and that it supplies no device defin
 | OFold | [`ofold_driver_tu.cu`](../af3/src/ofold_driver_tu.cu) includes the model and owns its precision setup. | AF3's diffusion unit owns the sampler and its callbacks. [`ofold_driver.h`](../af3/src/ofold_driver.h) connects them. |
 | Sampler support | [`sampler_options.h`](../af3/src/sampler_options.h), [`sampler_shared.cuh`](../af3/src/sampler_shared.cuh) and [`sampler_pdb.cuh`](../af3/src/sampler_pdb.cuh) give both units the helpers they need. | AF3 parses the process flags. OFold saves the explicit `--no-fp8` choice before deriving its effective precision. |
 | ESMFold2 projections | [`ef2gemm90_tu.cu`](../ef2/src/ef2gemm90_tu.cu) compiles the projection launches. [`tma_encoder.cuh`](../af3/src/tma_encoder.cuh) supplies tensor-map support. | [`diffusion.cuh`](../ef2/src/diffusion.cuh) uses the small [interface](../ef2/src/ef2gemm90.h) when linked and the implementation for standalone consumers. |
+| AF3 input | [`bundle_driver_tu.cu`](../af3/src/bundle_driver_tu.cu) compiles the model weight walk. | [`bundle_driver.h`](../af3/src/bundle_driver.h) exposes it to the driver. |
+| AF3 pair track | [`pair_driver_tu.cu`](../af3/src/pair_driver_tu.cu) compiles the pair track without the MSA and template stacks. | The trunk keeps the calls. Both files include the declarations through `pairtrack.cuh`. |
 | AF3 trunk | [`trunk_driver_tu.cu`](../af3/src/trunk_driver_tu.cu) instantiates six host functions for `half` and `float`. Its device pass is empty. | [`trunk_driver.h`](../af3/src/trunk_driver.h) supplies `extern template` declarations to callers. Kernel ownership stays with the workers. |
 | AF3 diffusion | [`diffusion_driver_tu.cu`](../af3/src/diffusion_driver_tu.cu) owns the diffusion and sampler implementations. | [`diffusion_driver.h`](../af3/src/diffusion_driver.h) exposes the calls to AF3. The driver still uses [`sampler_io.cuh`](../af3/src/sampler_io.cuh) for input and output. |
 | Hopper attention | AF3 and AF2 link the `af3/src/flash90*.cu` objects. | AF2 checks whether it can reuse a matching AF3 object with its `LF_TLS=thread_local` setting. |
@@ -218,15 +246,23 @@ after a guard change.
 
 ### Follow the AF3 sampler offsets
 
-NEON moved the sampler and diffusion code out of `af3.cu`. When compiled on its own,
-`diffusion_driver_tu.cu` sets `LF_KSHARD=-1` and `LF_DIFF_OWNER=1`. This makes
-`LF_OWN_DIFF` true for the unit that writes `LF_DT_OFF` and compiles the kernels
-that read it. It also supplies the `rigidAlignK` instantiation used by the sampler.
+[Worker 7](../af3/src/kshard7_tu.cu) sets `LF_DIFF_OWNER=1` before including
+[the diffusion driver](../af3/src/diffusion_driver_tu.cu). That makes `LF_OWN_DIFF`
+true for the kernels that read `LF_DT_OFF`. Keep the offsets, their writers and
+the readers together. Worker 7 also supplies `rigidAlignK` for the sampler.
 
-The AF3 driver and its six numbered workers set `LF_DIFF_OWNER=0`. Each worker
-includes both drivers so that its existing `LF_OWN(n)` kernels still see the calls
-that instantiate them. In programs that leave `LF_DIFF_OWNER` undefined,
-`LF_OWN_DIFF` follows `LF_OWN(0)`. Check both kinds of ownership when moving a kernel.
+The separate host compilation of the diffusion driver sets `LF_KSHARD=-1` and
+`LF_DIFF_OWNER=0`. The main AF3 driver and workers 1–6 also set `LF_DIFF_OWNER=0`.
+In a program with numbered workers that leaves `LF_DIFF_OWNER` undefined,
+`LF_OWN_DIFF` follows `LF_OWN(0)`.
+
+### Follow an OFold kernel
+
+[Worker 8](../af3/src/kshard8_tu.cu) and [worker 9](../af3/src/kshard9_tu.cu)
+both set `LF_KSHARD=-1`. The [OFold selector](../af3/src/ofold_moe_flags.h)
+uses `LF_OFOLD_SHARD` instead. Its value is 8 or 9 in these workers and 0 in
+the separate OFold driver, which owns private kernels such as `nfpK`.
+An independent consumer without the selector sees all three sets of bodies.
 
 ### Cold builds with 16 CPUs
 
@@ -316,7 +352,7 @@ selector, where zero explicitly selects the driver.
 
 1. **Choose the boundary.** Use measured compile time and the expanded kernel list for each
    target. A private implementation behind a small header can also reduce rebuilds.
-   Every worker includes its driver, so editing a common header can still rebuild all of them.
+   Check the actual include chain. A shared header can still rebuild several workers.
 2. **Preserve the declaration.** Keep qualifiers, default arguments and alternative signatures
    visible in every compilation. Move a macro used outside a guarded body to a shared location.
    Give exported host helpers one owner. For example, the other attention units call

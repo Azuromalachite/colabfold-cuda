@@ -5,7 +5,7 @@
 // Nothing for the device compiler: every kernel launched here stands in a part or in a *_tu.cu (LF_ZERO_PART, below).
 #else
 #ifndef LF_DIFF_OWNER
-#define LF_DIFF_OWNER 0       // (diffusion_driver_tu.cu owns diffusion/sampler owner-0 kernels and LF_DT_OFF)
+#define LF_DIFF_OWNER 0       // (kshard7_tu.cu owns the LF_OWN_DIFF kernels and LF_DT_OFF)
 #endif
 #define LF_ZERO_PART 6         // (kshard.h: the kernels of part 0 compile in kshard6_tu.cu)
 #if LF_KSHARD == 0 && !defined(LF_HOST_UNIT)     // (host_once.h: which driver file this is)

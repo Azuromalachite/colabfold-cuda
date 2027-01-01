@@ -1,11 +1,11 @@
 #pragma once
 #include "host_once.h"
-// The heavy kernels of the five large drivers (AF3, AF2, ESMFold2, BioEmu-2, RFD4-Proteina) compile in several source
-// files at once (kshardN_tu.cu). Each file reads the same headers; a kernel's body stands in one of them and the others
-// only declare it. LF_KSHARD is 0 in the driver and N in kshardN_tu.cu. Where it is not defined (other programs, other
-// units) every body stands. A kernel that reads a variable on the card set by the driver (LF_DT_OFF) stays there: LF_OWN_DIFF.
-// LF_ZERO_PART (af3.cu, ef2.cu): part 0's kernels in a file of their own as well, kshard6_tu.cu, and none in the driver, whose host code
-// alone takes the compiler a minute and a half. (AF3's readers of LF_DT_OFF are LF_OWN_DIFF, in diffusion_driver_tu.cu.)
+// A numbered worker compiles a subset of the shared kernel bodies. Other parts see declarations.
+// With LF_KSHARD undefined, a standalone consumer sees all the guarded bodies.
+// LF_ZERO_PART moves ordinary owner-0 kernels to a worker, typically part 6. AF3 keeps LF_DT_OFF,
+// its writers and the LF_OWN_DIFF readers together in kshard7_tu.cu. OFold has its own selector.
+// See dev/compile-split.md for the driver and worker map.
+
 #ifdef LF_KSHARD
 #ifdef LF_ZERO_PART
 #define LF_OWN(n) (LF_KSHARD == ((n) == 0 ? LF_ZERO_PART : (n)))
