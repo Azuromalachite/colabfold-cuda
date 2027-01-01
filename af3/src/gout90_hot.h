@@ -16,7 +16,7 @@
 
 // 2: retain the full-grid transition with a bias. 1: also share that form.
 #ifndef LF_GT90_EDGE
-#define LF_GT90_EDGE 0
+#define LF_GT90_EDGE 2
 #endif
 #if LF_GT90_EDGE
 #define GOUT90_HOT_GT90_FLAT(X)
@@ -27,7 +27,7 @@
 
 // 2: keep both folded non-K136 forms. 1: also share the unbiased one.
 #ifndef LF_GG_EDGE
-#define LF_GG_EDGE 0
+#define LF_GG_EDGE 2
 #endif
 #if LF_GG_EDGE == 1
 #define GOUT90_HOT_GG_FLAT(X)

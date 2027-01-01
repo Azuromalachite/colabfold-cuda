@@ -14,7 +14,7 @@
 // Share the unpacked, edge-capable form with full rows. Packed rows stay specialised.
 // 2: share only K136 with 8-bit inputs or 32-bit sums. Keep the plain and 16-bit-sum schedules.
 #ifndef LF_TOUTGIN_EDGE
-#define LF_TOUTGIN_EDGE 0
+#define LF_TOUTGIN_EDGE 2
 #endif
 // Also share the packed and unpacked layouts of the ordinary two-warpgroup forms.
 #ifndef LF_TOUTGIN_PACK
