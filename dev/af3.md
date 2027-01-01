@@ -3642,6 +3642,31 @@ restored the kernel. The six warm measurements per arm averaged
 3,538.5 and 3,538.4 ms. That difference is small against the 36.4 ms
 range in the stock arm. The other lengths in that interval remain open.
 
+### Trying FP16 sums separately on smaller Ada cards
+
+`--define=LF_FLASH8_ADA_BFW_H16_LT128=1` lets 58–127 SM Ada cards try
+`flash8hBfwK` without opting into the FP32 variant. The switch is off.
+The existing `LF_FLASH8_ADA_BFW_LT128` still enables both, including
+when the new switch is zero. Both use `LF_FLASH8_ADA_BFW_MIN_LT128`
+(1,000 tokens by default). The L4 exception is unchanged.
+
+[ASEEBER](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8283072815)
+measured the original two-mode switch on an 80-SM RTX 4080 SUPER.
+On Batch 64 OpenBind-0, `--fp8 --approx=2`, two samples, the trace showed
+1,160 calls changing to `flash8hBfwK` at each length. These are the
+separate unprofiled ABBA means, with no retries and matching output files.
+
+| Tokens | Stock total | Both modes enabled | Time saved |
+|---:|---:|---:|---:|
+| 1,000 | 15,320.95 ms | 15,166.55 ms | 1.01% |
+| 1,400 | 33,618.75 ms | 32,907.70 ms | 2.12% |
+
+Earlier FP32 measurements on that card were slower. To check the new
+switch, leave the two-mode switch off. First compare `--fp8` and its
+kernel list to stock. Then check `--fp8 --approx=2` at the same lengths.
+Count the actual FP16 calls and retries, compare outputs, and time without
+profiling. The table predates this switch.
+
 ### Wide Ada grid input on an RTX 4090
 
 [HOMIE’s #2150](https://github.com/sokrypton/colabfold-cuda/pull/2150)

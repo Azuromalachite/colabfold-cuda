@@ -37,7 +37,13 @@
 #define LF_FLASH8_ADA_BFW_H16_ODD_128 1153
 #endif
 #ifndef LF_FLASH8_ADA_BFW_LT128
-#define LF_FLASH8_ADA_BFW_LT128 0      // opt-in for 58..127-SM Ada (timed on L4 58-SM 16F/32F=1.035x & RTX 4070 Ti S 66-SM fmla32=0; consumer fmla32=1 TBD)
+#define LF_FLASH8_ADA_BFW_LT128 0      // both accumulation modes on 58..127-SM Ada
+#endif
+#ifndef LF_FLASH8_ADA_BFW_H16_LT128
+#define LF_FLASH8_ADA_BFW_H16_LT128 0  // only FP16 sums. Uses the same length floor as LT128.
+#endif
+#if (LF_FLASH8_ADA_BFW_H16_LT128) != 0 && (LF_FLASH8_ADA_BFW_H16_LT128) != 1
+#error "LF_FLASH8_ADA_BFW_H16_LT128 must be 0 or 1"
 #endif
 #ifndef LF_FLASH8_ADA_BFW_WS_FP32
 #define LF_FLASH8_ADA_BFW_WS_FP32 0   // desktop RTX Ada on 58..127 SMs, FP32 sums only. Keep LT128 as the broader experiment.

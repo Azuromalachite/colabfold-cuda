@@ -5553,7 +5553,10 @@ LF_ONCE_H bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const ui
 #endif
 #if LF_FLASH8_ADA_BFW && defined(LF_AF3_MAIN_TU)
   const int bfwSmsH = gemm16Sms();
-  const bool bfwSmsHOk = bfwSmsH >= LF_FLASH8_ADA_BFW_SMS || (LF_FLASH8_ADA_BFW_L4 && flash8AdaBfwIsL4()) || (LF_FLASH8_ADA_BFW_LT128 && bfwSmsH >= 58 && bfwSmsH < 128);
+  const bool bfwSmsHOk = bfwSmsH >= LF_FLASH8_ADA_BFW_SMS ||
+                         (LF_FLASH8_ADA_BFW_L4 && flash8AdaBfwIsL4()) ||
+                         ((LF_FLASH8_ADA_BFW_LT128 || LF_FLASH8_ADA_BFW_H16_LT128) &&
+                          bfwSmsH >= 58 && bfwSmsH < 128);
   if (ccOf() == 89 && bfwSmsHOk && q8 && !qBias && (NK & 63) == 0 && fitsSmem(flash8_ada::SMEM_H16)) {
     const int q64 = (n + 63) >> 6;
     const int minN = bfwSmsH >= 140 ? 768 : bfwSmsH >= 128 ? LF_FLASH8_ADA_BFW_H16_MIN_128 : LF_FLASH8_ADA_BFW_MIN_LT128;
