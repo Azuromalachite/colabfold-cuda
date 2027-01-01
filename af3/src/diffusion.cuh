@@ -9155,6 +9155,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         } else if (!up8 && !tok && !up && down8Off && !diffE8Lt() && !blk16 && krows > 0 &&
                    diffglu80::runUpSwiglu(at(tn, C), Wh(w1), at(gated, I), krows, C, I)) {
           upSwF16Done = true;
+#if LF_DT_F16_SM12 && LF_DT_F16_UP_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        } else if (!up8 && !tok && down8Off && !diffE8Lt() && !blk16 && krows > 0 &&
+                   dtf16_12::runUpSwiglu(at(tn, C), w1, at(gated, I), (size_t)krows, C, I, up)) {
+          upSwF16Done = true;
+#endif
 #if LF_DIFF16_BOLTZ_UP_SM80
         } else if (!up8 && !tok && up && down8Off && !diffE8Lt() && !blk16 && krows > 0 &&
                    diffglu80::slabModel == diffglu80::SlabModel::Boltz2 && diffglu80::sm80SlabOk() &&

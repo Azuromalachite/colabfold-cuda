@@ -4,6 +4,7 @@
 // Zero -lcuda dependency (runtime cuTensorMapEncodeTiled via cudaGetDriverEntryPointByVersion).
 #include "mx8diff2_12.h"
 #include "mx8diff12.h"      // (launchFew)
+#include "dtf16_12.h"       // (LF_DT_F16_BN192_SM12)
 #if LF_MXFP8_DIFF2_SM12
 #include <cuda.h>
 #include <cuda_fp8.h>
@@ -1812,6 +1813,13 @@ bool wantQkvFork(int M, int N, int K) {
   if (cq1 < bestQ) { bestQ = cq1; tQK = q1; qMaxB = 2; }
   if (cq2 < bestQ) { bestQ = cq2; tQK = q2; qMaxB = 3; }
   if (cq3 < bestQ) { tQK = q3; qMaxB = 2; }
+#if LF_DT_F16_SM12 && LF_DT_F16_BN192_SM12
+  if (dtf16_12::bn192Ready() && N >= 192 && (N % 192) == 0) {
+    const int q4 = ((M + 63) / 64) * (N / 192);
+    const int cq4 = wc2(q4, 170, 305);
+    if (cq4 < (cq3 < bestQ ? cq3 : bestQ)) { tQK = q4; qMaxB = 2; }
+  }
+#endif
 
   const int v128 = ((M + 127) / 128) * (N / 128);
   const int v96  = ((M + 95) / 96) * (N / 96);

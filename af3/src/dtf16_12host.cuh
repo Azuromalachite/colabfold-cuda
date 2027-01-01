@@ -14,6 +14,7 @@
 #define LF_DT_F16_SM12_SLICE_MAX 3000
 #endif
 #if LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+#include <atomic>
 #include <climits>
 #include <map>
 #include <tuple>
@@ -30,13 +31,39 @@ struct ForkGuard {
 };
 
 inline bool ensureReady() {
-  static LF_TLS int state = -1;
-  if (state < 0) {
-    if (capturingNow()) return false;
-    state = ready() ? 1 : 0;
+  static std::atomic<int> sDevState[64]{};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
   }
-  return state == 1;
+  int st = sDevState[dev].load(std::memory_order_acquire);
+  if (st == 0) {
+    if (capturingNow()) return false;
+    st = ready() ? 1 : -1;
+    sDevState[dev].store(st, std::memory_order_release);
+  }
+  return st == 1;
 }
+
+#if LF_DT_F16_UP_SM12
+inline bool ensureReadyUp() {
+  static std::atomic<int> sDevUpState[64]{};
+  if (!upRuntimeOn()) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  int st = sDevUpState[dev].load(std::memory_order_acquire);
+  if (st == 0) {
+    if (capturingNow()) return false;
+    st = readyUp() ? 1 : -1;
+    sDevUpState[dev].store(st, std::memory_order_release);
+  }
+  return st == 1;
+}
+#endif
 
 inline bool active() {
   const int cc = ccOf();
@@ -83,7 +110,7 @@ inline const half* packedSlice(const half* wPtr, int K, int N, int ldw, int colO
 // Direct slice entry point (used for exact Q+K [0..2*Wd) inside hybrid QKVg with ldw=ldy=4*Wd).
 inline bool runSlice(const half* X, const half* wPtr, half* Y, size_t rows, int K, int N,
                      int ldw, int colOff, int ldy, float alpha = 1.f) {
-  if (rows > LF_DT_F16_SM12_SLICE_MAX) return false;
+  if (rows > (size_t)LF_DT_F16_SM12_SLICE_MAX) return false;
   if (!active() || rows < 256 || K <= 0 || (K & 31) != 0 || N < 64 || (N & 7) != 0 ||
       colOff < 0 || ldw < colOff + N || ldy < N || (ldy & 7) != 0 ||
       !X || !wPtr || !Y || X == Y || (((uintptr_t)X | (uintptr_t)Y) & 15u) != 0 ||
@@ -99,6 +126,75 @@ inline bool runSlice(const half* X, const half* wPtr, half* Y, size_t rows, int 
   if (ran) CK(cudaGetLastError());
   return ran;
 }
+
+#if LF_DT_F16_UP_SM12
+inline const half* packedUp(const half* wPtr, int K, int I, bool up3) {
+  using Key = std::tuple<const half*, int, int, int>;
+  static LF_TLS std::map<Key, half*> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& [k, v] : cache) {
+        if (v) CK(lfFree(v));
+      }
+      cache.clear();
+    });
+    hooked = true;
+  }
+  const Key key{wPtr, K, I, up3 ? 1 : 0};
+  auto it = cache.find(key);
+  if (it != cache.end()) return it->second;
+  if (capturingNow()) return nullptr;
+  const size_t bytes = (size_t)(up3 ? 3 : 2) * (size_t)I * (size_t)K * sizeof(half);
+  if (!roomFor(bytes)) return nullptr;
+  half* wt = nullptr;
+  if (keptMalloc(&wt, bytes) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return nullptr;
+  }
+  if (up3) packUpSwiglu3(wPtr, wt, K, I, STREAM);
+  else     packUpSwiglu2(wPtr, wt, K, I, STREAM);
+  if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) { CK(lfFree(wt)); CK(e); }
+  pdlMarkPack();
+  cache[key] = wt;
+  return wt;
+}
+
+// Fused exact FP16-F32 TMA SwiGLU up-projection (2-way and Boltz-2 3-way).
+inline bool runUpSwiglu(const half* X, const std::string& wName, half* Y, size_t rows, int K, int I, bool up3) {
+  if (!upRuntimeOn()) return false;
+  const int mult = up3 ? 3 : 2;
+  if (!active() || rows < 256 || K <= 0 || K > INT_MAX / 2 || (K & 31) != 0 ||
+      (up3 ? (I < 32 || I > INT_MAX / 3 || (I & 31) != 0) : (I < 64 || I > INT_MAX / 2 || (I & 63) != 0)) ||
+      !X || !Y || X == Y || (((uintptr_t)X | (uintptr_t)Y) & 15u) != 0 ||
+      rows > (size_t)INT_MAX / (size_t)std::max(2 * K, I) ||
+      lenW(wName) != (size_t)K * (size_t)(mult * I))
+    return false;
+  const int sms = tri90::smCount();
+  if (sms < LF_DT_F16_SM12_MIN_SMS) return false;
+  if (!ensureReadyUp()) return false;
+  const int minTiles = up3 ? (((int)rows + 95) / 96) * (I / 32)
+                           : (((int)rows + 63) / 64) * (I / 64);
+  if (minTiles < (sms * 2) / 3) return false;
+  const half* wPtr = nullptr;
+  auto it = WH.find(wName);
+  if (it != WH.end()) {
+    wPtr = it->second;
+  } else {
+    if (capturingNow()) return false;
+    const size_t bytes = (size_t)(mult * I) * (size_t)K * sizeof(half);
+    if (!roomFor(2u * bytes)) return false;
+    wPtr = Wh(wName);
+  }
+  if (!wPtr) return false;
+  const half* wt = packedUp(wPtr, K, I, up3);
+  if (!wt) return false;
+  const bool ran = up3 ? launchUpSwiglu3(X, wt, Y, (int)rows, I, K, STREAM)
+                       : launchUpSwiglu2(X, wt, Y, (int)rows, I, K, STREAM);
+  if (ran) CK(cudaGetLastError());
+  return ran;
+}
+#endif
 
 #if LF_CHAI_DIFF_SM12
 // Capture-safe readiness + weight-slice warmup check matching run() exact predicates.
