@@ -24,12 +24,22 @@
   X(FT90, false, gout90::ParamsT, false, true, true, true, false)
 #endif
 
+#ifndef LF_GG_EDGE
+#define LF_GG_EDGE 1
+#endif
+#if LF_GG_EDGE
+#define GOUT90_HOT_GG_FLAT(X)
+#else
+#define GOUT90_HOT_GG_FLAT(X) \
+  X(FGG, false, false, gout90::ParamsGG, true, true, false, false, false, false, false, 2, false, false, false, false, false)
+#endif
+
 #if LF_AF2_ONLY_ON
 #define GOUT90_HOT_BASE(X) \
   X(FG90, 3, 5)
 #else
 #define GOUT90_HOT_BASE(X) \
-  X(FGG, false, false, gout90::ParamsGG, true, true, false, false, false, false, false, 2, false, false, false, false, false) \
+  GOUT90_HOT_GG_FLAT(X) \
   X(FGG, false, false, gout90::ParamsGGE, true, true, false, false, false, false, false, 2, false, false, false, false, false) \
   X(FGG, false, false, gout90::ParamsGGE, true, true, false, false, true, false, false, 2, false, false, false, false, false) \
   X(FGG, false, false, gout90::ParamsGGE, true, true, false, true, true, false, false, 2, false, false, false, false, false) \
