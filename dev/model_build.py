@@ -4,7 +4,7 @@
     dev/model_build.py widths "<models>"            the pair widths to keep, comma separated (rc 1 and a message for an unknown name)
     dev/model_build.py units  "<models>"            the files of af3/src to leave out, space separated
     dev/model_build.py stubs  "<models>" <log> <out.cpp> <root>
-                                                    from a failed link's messages (-Wl,--no-demangle): a C++ file that defines each
+                                                    from a failed link's messages (--no-demangle): a C++ file that defines each
                                                     missing function as a stop that names it. rc 1 if anything is missing that this
                                                     build did not leave out on purpose
 
@@ -37,7 +37,7 @@ UNITS = {
     'bias': 'gout90_bias_tu.cu gout90_gin_bias_tu.cu'.split(),
     'chai1': 'chai_triout90_tu.cu chai_triout12_tu.cu'.split(),
     'opendde': 'ada384_attn_tu.cu ada384_pair_tu.cu ada384_trans_tu.cu'.split(),
-    'ofold': 'ofold_flash80_tu.cu ofold_moe90_tu.cu'.split(),
+    'ofold': 'ofold_flash80_tu.cu ofold_moe90_tu.cu kshard8_tu.cu kshard9_tu.cu'.split(),
 }
 
 # (launchers that a header shared with other files defines for the file)
@@ -124,6 +124,8 @@ def expected(plain, names, omitted):
     """True for a kernel of a width this build has not, or a function of a file it leaves out, by its namespace and name."""
     head = re.sub(r'^void ', '', plain)
     m = re.match(r'([\w:]+)<([^()]*)>\(', head)
+    if head.startswith('ofo::'):                          # (kshard8 and kshard9 hold OFold's kernels and no others)
+        return 'ofold' not in names
     if m and m[1] in PAIR_ARG:
         return not keep_form(f'template __global__ void {head}', widths(names))
     path = re.sub(r'<.*', '', head.split('(')[0]).split('::')

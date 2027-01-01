@@ -41,6 +41,13 @@ class ModelBuild(unittest.TestCase):
             self.assertIn('void triangleOutK<128,', kept)
             self.assertIn('void gridInK<', kept)
 
+    def test_ofolds_parts_hold_nothing_else(self):
+        for n in (8, 9):
+            with open(os.path.join(ROOT, f'af3/src/kshard_forms/{n}.inc')) as f:
+                forms = [l for l in f if l.startswith('template')]
+            self.assertTrue(forms)
+            self.assertFalse([l for l in forms if ' void ofo::' not in l])
+
     def test_two_models_keep_both(self):
         both = set(mb.filter_forms(FORMS, mb.widths(['mol1', 'opendde'])).splitlines())
         for m in ('mol1', 'opendde'):

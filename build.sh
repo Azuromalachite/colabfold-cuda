@@ -914,7 +914,7 @@ link_once() {
 # A build for chosen models: the kernels and launchers left out become stops that say so (dev/model_build.py).
 link_models() {
   local stub="$out.without.o"
-  no_demangle=(-Wl,--no-demangle)
+  no_demangle=(-Xlinker --no-demangle)      # (nvcc and g++ both take -Xlinker)
   if LC_ALL=C link_once > "$retry_dir/link" 2>&1; then return 0; fi
   no_demangle=()
   python3 "$here/dev/model_build.py" stubs "$models" "$retry_dir/link" "$retry_dir/without.cpp" "$here" &&
@@ -1377,6 +1377,7 @@ for port in "${ports[@]}"; do
         esac
         cmd=($prio nvcc $opt -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast
           ${cupti[@]+"${cupti[@]}"} ${target_defs[@]+"${target_defs[@]}"} ${defines[@]+"${defines[@]}"})
+        if [ "${x##*/}" = ofold_driver_tu.cu ]; then case " $models_omit " in *" kshard9_tu.cu "*) cmd+=(-DLF_BUILD_NO_OFOLD=1) ;; esac; fi
         if [ -n "$omit_h90_attn" ] && [ "${x##*/}" = flash90_4x4_8_tu.cu ]; then
           cmd+=(-DLF_BUILD_NO_FL90_TAILS=1)
         fi

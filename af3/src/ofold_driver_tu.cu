@@ -18,6 +18,10 @@
 #include "sampler_options.h"
 #include "sampler_shared.cuh"
 #include "profile.cuh"
+#if defined(LF_BUILD_NO_OFOLD)      // (build.sh --models= without ofold: this file keeps only the shared host functions it owns)
+void ofo::configurePrecision(ProcessSettings&) {}
+int ofo::ofoldMain(int, char**) { fprintf(stderr, "this cf-af3 was built without OFold (build.sh --models=)\n"); return 1; }
+#else
 #include "ofold.cuh"
 
 #if LF_OFOLD_OWN(0)
@@ -71,3 +75,4 @@ void ofo::configurePrecision(ProcessSettings& s) {
 #endif
 }
 #endif
+#endif      // LF_BUILD_NO_OFOLD
