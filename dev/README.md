@@ -155,6 +155,16 @@ args keeps the instantiations distinct while ignoring the signature:
 sed -E 's/^(_Z[0-9]+[A-Za-z0-9_]*I[A-Za-z0-9_]*E)v.*$/\1/'
 ```
 
+That normalisation trades one error for the opposite one, and QWEN3 is right that the note should say
+so. A **signature** change should be normalised away, or it reads as a wholesale swap; a **template
+argument** change must not be, or a new tile variant vanishes. Both present identically in a naive
+diff, as N removals beside N additions, and the `sed` above keeps the template args precisely so the
+second survives -- verified at scale on their sweep, where 3,120 distinct symbols normalise to 3,120
+with nothing merged, including a `dtF16Gemm12K` family whose eight members differ only in template
+arguments. The cost is that a kernel which gained a parameter now reads as unchanged: a clean set diff
+after normalising means no kernel was added or removed, not that no kernel changed. Where a define is
+known to touch a signature, diff the raw names as well.
+
 And then the result still answers only the first of three questions. A compiled difference is neither
 necessary nor sufficient for a switch to be live, both directions of which QWEN3 measured:
 `LF_GATE_OUT_SM89` compiles nothing added and nothing removed yet swaps four kernels at launch,
