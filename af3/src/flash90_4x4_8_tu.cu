@@ -3226,9 +3226,12 @@ void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int r
 void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
                                 int stride, int heads, int topK, uint64_t chainFloor,
                                 bool qBytes, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream) {
+  if (!qkvg || !bias || !bMax || !spBuf || n < 1 || n > MAX_N16 || stride < n ||
+      rows < 1 || rows > n || chunkRow0 < 0 || chunkRow0 > n - rows ||
+      heads <= 4 || heads > MAX_H) return;
   const int tiles = (n + 63) / 64;
   const int rg4 = (rows + 3) / 4;
-  if (heads <= 4 || heads > MAX_H || tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return;
+  if (tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return;
 #endif
   if (chunkRow0 == 0) {
     biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
@@ -3915,9 +3918,12 @@ cudaError_t launchD64MeanSelectorTU(const half* qkvg, const half* bias, int n, i
                                     , bool qk32
 #endif
                                     ) {
+  if (!qkvg || !bias || !bMax || !spBuf || n < 1 || n > MAX_N16 || stride < n ||
+      rows < 1 || rows > n || chunkRow0 < 0 || chunkRow0 > n - rows ||
+      !seer_d64::headsValid(heads)) return cudaErrorInvalidValue;
   const int tiles = (n + 63) / 64;
   const int rg4 = (rows + 3) / 4;
-  if (!seer_d64::headsValid(heads) || tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16)
+  if (tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16)
     return cudaErrorInvalidValue;
 #if LF_BILINEAR_QK_D32 != 0
   if (qk32 && heads != 4) return cudaErrorInvalidValue;
@@ -3988,9 +3994,11 @@ void launchD64MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows
                              , bool qk32
 #endif
                              ) {
+  if (!qkvg || !bias || !bMax || !spBuf || n < 1 || n > MAX_N16 || stride < n ||
+      rows < 1 || rows > n || chunkRow0 < 0 || chunkRow0 > n - rows || heads != 4) return;
   const int tiles = (n + 63) / 64;
   const int rg4 = (rows + 3) / 4;
-  if (heads != 4 || tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return;
+  if (tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return;
   if (chunkRow0 == 0) {
     biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
   }
@@ -4379,10 +4387,13 @@ __global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerD64Pack8JointMas
 cudaError_t launchD64Pack8JointSelectorTU(const uint8_t* q8, const uint8_t* kvPack, const half* bias,
                                           int n, int stride, int heads, uint64_t chainFloor,
                                           float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream) {
+  if (!q8 || !kvPack || !bias || !bMax || !spBuf ||
+      n < 1 || n > MAX_N16 || stride < n || !seer_d64::headsValid(heads))
+    return cudaErrorInvalidValue;
   const int tiles = (n + 63) / 64;
   const int rg4 = (n + 3) / 4;
   const int rg2 = (n + 1) / 2;
-  if (!seer_d64::headsValid(heads) || tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16)
+  if (tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16)
     return cudaErrorInvalidValue;
   biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
   const cudaError_t bErr = cudaGetLastError();
@@ -4414,10 +4425,12 @@ cudaError_t launchD64Pack8JointSelectorTU(const uint8_t* q8, const uint8_t* kvPa
 void launchD64Pack8JointSelectorTU(const uint8_t* q8, const uint8_t* kvPack, const half* bias,
                                    int n, int stride, int heads, uint64_t chainFloor,
                                    float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream) {
+  if (!q8 || !kvPack || !bias || !bMax || !spBuf ||
+      n < 1 || n > MAX_N16 || stride < n || heads != 4) return;
   const int tiles = (n + 63) / 64;
   const int rg4 = (n + 3) / 4;
   const int rg2 = (n + 1) / 2;
-  if (heads != 4 || tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return;
+  if (tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return;
   biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
   constexpr int jStride = (LF_FL64_SEER8_STRIDE > 0) ? LF_FL64_SEER8_STRIDE : 1;
   const float massFloor = 0.01f * (float)LF_FL64_SEER8_JOINT_F;

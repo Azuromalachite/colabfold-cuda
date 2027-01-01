@@ -303,9 +303,11 @@
 #endif
 
 #if LF_FL_SP_SEER != 0
+#if defined(__CUDACC__) || !defined(LF_SEER_META_HOST_TEST)
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#endif
 #include <stdint.h>
 #include <cstdio>
 #include <cstdlib>
@@ -411,6 +413,7 @@ using SeerQ = uint16_t;
 using SeerQ = half;
 #endif
 
+#ifdef __CUDACC__
 __device__ __forceinline__ float e4m3ToF(uint8_t b) {
   __nv_fp8_e4m3 x;
   *reinterpret_cast<uint8_t*>(&x) = b;
@@ -546,6 +549,7 @@ __device__ __forceinline__ void emitQ8(const uint8_t* Ys, half* seerQ, int row, 
       __float2half_rn(sv / fmaxf((float)tLen, 1.f));
 #endif
 }
+#endif
 
 #ifndef LF_FL16_SEER_MIN_N
 #define LF_FL16_SEER_MIN_N 961      // (OpenBind-0, H100: the trunk +1.5% at 900 tokens, -5% at 961, -4% at 1,000, -9% at 1,400)
@@ -557,6 +561,7 @@ __device__ __forceinline__ void emitQ8(const uint8_t* Ys, half* seerQ, int row, 
 #define LF_FL16_SEER_K (LF_FL_SEER_VARISO ? 4 : 6)
 #endif
 
+#ifdef __CUDACC__
 #if LF_FL16_SP_SEER != 0
 // 16-bit Fused producer helper 1: FP16 Ys (pack16=true: SW64 [4h][64][64B]; pack16=false: SW128 2x[64][128B]) -> 256B FP16 qMean.
 __device__ __forceinline__ void emitQ16(const uint8_t* Ys, half* seerQ, int row, int j0, int n, int T, int c, bool pack16, float qMul) {
@@ -791,6 +796,7 @@ __device__ __forceinline__ void emitK8Mean(const uint8_t* Ys, uint16_t* seerK, i
   emitQ8(Ys, reinterpret_cast<half*>(seerK), row, j0, n, T, c, true);
 }
 #endif
+#endif
 
 #if !defined(LF_TOUT90_TU) && !defined(LF_GOUT90_TU) && !defined(LF_SEER_KERNEL_TU)
 void launchSelectorTU(const half* bias, bool biasT, int n, int stride, int heads,
@@ -859,6 +865,7 @@ void launchD64Pack8JointSelectorTU(const uint8_t* q8, const uint8_t* kvPack, con
 #endif
 #endif
 
+#if defined(__CUDACC__) || !defined(LF_SEER_META_HOST_TEST)
 inline void ckCuda(cudaError_t e) {
   if (e != cudaSuccess) {
     fprintf(stderr, "seer_meta: %s\n", cudaGetErrorString(e));
@@ -929,6 +936,7 @@ inline void launchSelector(const half* bias, bool biasT, int n, int stride, int 
                    m.qMean, m.kBox, m.rowLse, m.bMax, m.tileBad, m.mask886, spBuf, stream);
 #endif
 }
+#endif
 #if LF_FL_SEER_MEAN64
 struct MetaBuf16 {
   half*     qMean   = nullptr; // [MAX_N16][MAX_TILES16][128] FP16 (64 MiB)
@@ -1123,11 +1131,15 @@ inline bool launchWide16MeanSelector(const half* qkvg, const half* bias, int n, 
   launchWide16MeanSelectorTU(qkvg, bias, n, rows, chunkRow0, stride, heads, topK, FL16_CHAIN_FLOOR_MASK,
                              qBytes, qScale, m.bMax, m.spBuf64, stream, rect);
 #else
-  const int rg4 = (rows + 3) / 4;
   if (!qkvg || !bias || heads <= 4 || heads > MAX_H ||
-      rows < 1 || chunkRow0 < 0 || chunkRow0 + rows > n ||
-      n < minN || n > MAX_N16 || stride < n || (n + 63) / 64 < 4) return false;
-  if (!chunkReady(m, n, chunkRow0) || !m.spBuf64 || !m.bMax || rg4 > m.maxRg4 || heads > m.maxH) return false;
+      n < 1 || n < minN || n > MAX_N16 || stride < n ||
+      rows < 1 || rows > n || chunkRow0 < 0 || chunkRow0 > n - rows) return false;
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (rows + 3) / 4;
+  if (tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return false;
+  if (!chunkReady(m, n, chunkRow0) || !m.spBuf64 || !m.bMax ||
+      m.maxRg4 < 1 || m.maxRg4 > MAX_RG4_16 || rg4 > m.maxRg4 ||
+      m.maxH <= 4 || m.maxH > MAX_H || heads > m.maxH) return false;
   launchWide16MeanSelectorTU(qkvg, bias, n, rows, chunkRow0, stride, heads, topK, FL16_CHAIN_FLOOR_MASK,
                              qBytes, qScale, m.bMax, m.spBuf64, stream);
 #endif
@@ -1211,11 +1223,14 @@ inline bool launchD64MeanSelector(const half* qkvg, const half* bias, int n, int
   return true;
 #else
   if (LF_FL64_SEER_AUTO && (f8 || m.packedOnly)) return false;
-  const int rg4 = (rows + 3) / 4;
   if (!qkvg || !bias || heads != SELECTOR_HEADS ||
-      rows < 1 || chunkRow0 < 0 || chunkRow0 + rows > n ||
-      n < minN || n > MAX_N16 || stride < n || (n + 63) / 64 < 4) return false;
-  if (!chunkReady(m, n, chunkRow0) || !m.spBuf64 || !m.bMax || rg4 > m.maxRg4) return false;
+      n < 1 || n < minN || n > MAX_N16 || stride < n ||
+      rows < 1 || rows > n || chunkRow0 < 0 || chunkRow0 > n - rows) return false;
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (rows + 3) / 4;
+  if (tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return false;
+  if (!chunkReady(m, n, chunkRow0) || !m.spBuf64 || !m.bMax ||
+      m.maxRg4 < 1 || m.maxRg4 > MAX_RG4_16 || rg4 > m.maxRg4) return false;
   launchD64MeanSelectorTU(qkvg, bias, n, rows, chunkRow0, stride, heads, topK, FL16_CHAIN_FLOOR_MASK,
                           f8, qScale, m.bMax, m.spBuf64, stream
 #if LF_BILINEAR_QK_D32 != 0
@@ -1251,10 +1266,13 @@ inline bool launchD64Pack8JointSelector(const uint8_t* q8, const uint8_t* kvPack
   m.biasReady = m.used = true;
   return true;
 #else
-  const int rg4 = (n + 3) / 4;
   if (!q8 || !kvPack || !bias || heads != SELECTOR_HEADS ||
-      n < minN || n > MAX_N16 || stride < n || (n + 63) / 64 < 4) return false;
-  if (!chunkReady(m, n, 0) || !m.spBuf64 || !m.bMax || rg4 > m.maxRg4) return false;
+      n < 1 || n < minN || n > MAX_N16 || stride < n) return false;
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (n + 3) / 4;
+  if (tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return false;
+  if (!chunkReady(m, n, 0) || !m.spBuf64 || !m.bMax ||
+      m.maxRg4 < 1 || m.maxRg4 > MAX_RG4_16 || rg4 > m.maxRg4) return false;
   launchD64Pack8JointSelectorTU(q8, kvPack, bias, n, stride, heads, FL16_CHAIN_FLOOR_MASK,
                                 qScale, m.bMax, m.spBuf64, stream);
   m.biasReady = m.used = true;
