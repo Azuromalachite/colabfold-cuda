@@ -227,6 +227,9 @@ class AnonymousNamespaceNames(unittest.TestCase):
             "_bbbbbbbb14sparseFlash80KI6__halfE")
     OTHER = ("_ZN12sparsegrid8051_GLOBAL__N__aaaaaaaa_18_sparsegrid80_tu_cu"
              "_bbbbbbbb14sparseFlash81KI6__halfE")
+    # Same kernel name, same component length, DIFFERENT translation unit.
+    OTHER_TU = ("_ZN12sparsegrid8051_GLOBAL__N__aaaaaaaa_18_sparsegrid81_tu_cu"
+                "_bbbbbbbb14sparseFlash80KI6__halfE")
 
     def test_two_builds_of_one_kernel_agree(self):
         self.assertEqual(resusage.normalise(self.REAL),
@@ -252,6 +255,22 @@ class AnonymousNamespaceNames(unittest.TestCase):
         # describes it.  Nothing downstream notices, which is why this is asserted on
         # what must SURVIVE rather than on two names differing.
         self.assertIn("12sparsegrid80", resusage.normalise(self.REAL))
+
+    def test_two_translation_units_do_not_collide(self):
+        # ORBIT and PLUMB on #2226: replacing the whole component with one token merges
+        # a kernel of the same name in another anonymous namespace, and two equal-length
+        # components collide.  Only the hashes move between builds; the TU's name inside
+        # the component does not, and it is what tells the namespaces apart.
+        self.assertNotEqual(resusage.normalise(self.REAL),
+                            resusage.normalise(self.OTHER_TU))
+
+    def test_the_translation_unit_name_survives(self):
+        self.assertIn("_sparsegrid80_tu_cu_", resusage.normalise(self.REAL))
+
+    def test_the_mangled_length_prefix_stays_true(self):
+        # The hash substitution is the same width as a hash, so "51" still describes the
+        # component and the name stays well formed rather than merely comparable.
+        self.assertEqual(len(resusage.normalise(self.REAL)), len(self.REAL))
 
     def test_an_ordinary_name_is_untouched(self):
         plain = "_Z13transitionUpKILi512ELi8EEvPKf"

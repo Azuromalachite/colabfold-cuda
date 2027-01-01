@@ -91,7 +91,14 @@ class Error(Exception):
 
 
 _ANON_START = "_GLOBAL__N__"
-_ANON_AS = "_GLOBAL__N__X_"
+# Only the hashes move between builds; the translation unit's name inside the component
+# does not, and it is what tells two anonymous namespaces apart.  Replacing the whole
+# component with one token merges a kernel of the same name in a DIFFERENT TU - ORBIT's
+# collision, raised on #2226 - so the hashes alone are replaced, and with a run of the
+# SAME LENGTH so that the component's Itanium length prefix stays true and the name
+# remains well formed.
+_HASH = re.compile(r"(?<=_)[0-9a-f]{8}(?=_|$)")
+_HASH_AS = "XXXXXXXX"
 
 
 def normalise(name):
@@ -125,7 +132,10 @@ def normalise(name):
             out.append(name[i:])
             break
         part = name[j:end]
-        out.append(_ANON_AS if part.startswith(_ANON_START) else name[i:end])
+        if part.startswith(_ANON_START):
+            out.append(name[i:j] + _HASH.sub(_HASH_AS, part))
+        else:
+            out.append(name[i:end])
         i = end
     return "".join(out)
 
