@@ -1,11 +1,15 @@
 // Standalone 0-ULP parity (all 4 IEEE-754 rounding modes + runtime SIMD overrides) and warm benchmark
-// for runtime AVX-512F/AVX2 SIMD + SoA PairStats in grad/of3perm.h.
+// for runtime AVX-512F/AVX2 SIMD + SoA PairStats in grad/of3perm.h (header-only and two-TU host-split).
 //
-// Build & run:
+// Build & run (header-only):
 //   g++ -std=c++17 -O3 -Wall -Wextra -Werror -pthread -Igrad grad/of3perm_simd_perf_parity_test.cpp -o /tmp/of3perm_simd_test
 //   /tmp/of3perm_simd_test
 //   /tmp/of3perm_simd_test --digest
-//   /tmp/of3perm_simd_test --bench
+//   /tmp/of3perm_simd_test --bench --mode auto
+//
+// Build & run (two-TU host-split, matching nvcc train-of3 host TU):
+//   g++ -std=c++17 -O2 -DLF_GRAD_OF3_PERM_HOST=1 -Igrad -c grad/of3perm_host.cpp -o /tmp/of3perm_host.o
+//   g++ -std=c++17 -O2 -DLF_GRAD_OF3_PERM_HOST=1 -Igrad grad/of3perm_simd_perf_parity_test.cpp /tmp/of3perm_host.o -pthread -o /tmp/of3perm_simd_host_test
 #include "of3perm.h"
 
 #include <algorithm>
@@ -369,7 +373,34 @@ static uint64_t runAllModesDigest(const std::vector<CaseData>& cases, uint64_t p
   return combined;
 }
 
+inline const char* currentDispatchTier() noexcept {
 #ifdef OF3PERM_HAS_RUNTIME_SIMD
+  return of3::detail::activeSimdTierName();
+#else
+  return "scalar";
+#endif
+}
+
+inline void applyModeOverride(const char* modeStr) noexcept {
+#ifdef OF3PERM_HAS_RUNTIME_SIMD
+  if (std::strcmp(modeStr, "scalar") == 0) of3::detail::simdModeOverride() = 1;
+  else if (std::strcmp(modeStr, "avx2") == 0) of3::detail::simdModeOverride() = 2;
+  else if (std::strcmp(modeStr, "avx512") == 0) of3::detail::simdModeOverride() = 3;
+  else of3::detail::simdModeOverride() = 0;
+#else
+  (void)modeStr;
+#endif
+}
+
+inline const char* buildLayoutName() noexcept {
+#if defined(LF_GRAD_OF3_PERM_HOST) && LF_GRAD_OF3_PERM_HOST
+  return "host-split";
+#else
+  return "header-only";
+#endif
+}
+
+#if defined(OF3PERM_HAS_RUNTIME_SIMD) && !(defined(LF_GRAD_OF3_PERM_HOST) && LF_GRAD_OF3_PERM_HOST)
 static uint64_t verifyDirectKernels(bool fast) {
   const int modes[4] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
   uint64_t diffs = 0;
@@ -459,14 +490,8 @@ struct BenchSpec {
 };
 
 static void runBench(const char* modeStr) {
-#ifdef OF3PERM_HAS_RUNTIME_SIMD
-  if (std::strcmp(modeStr, "scalar") == 0) of3::detail::simdModeOverride() = 1;
-  else if (std::strcmp(modeStr, "avx2") == 0) of3::detail::simdModeOverride() = 2;
-  else if (std::strcmp(modeStr, "avx512") == 0) of3::detail::simdModeOverride() = 3;
-  else of3::detail::simdModeOverride() = 0;
-#else
-  (void)modeStr;
-#endif
+  applyModeOverride(modeStr);
+  const char* tier = currentDispatchTier();
   std::mt19937_64 rng(42);
   const BenchSpec specs[] = {
       {"homotetramer_1200_crop384", 1, 4, 290, 2, 20, 2, 384, 60, false},
@@ -494,9 +519,10 @@ static void runBench(const char* modeStr) {
     digest = fnvDoubleVec(digest, xt);
     digest = fnvDoubleVec(digest, gm);
     digest = fnvStr(digest, rep);
-    std::printf("WORKLOAD %-30s %.4f ms\n", sp.label, ms);
+    std::printf("WORKLOAD %-30s BUILD=%-11s TIER=%-8s %.4f ms\n", sp.label, buildLayoutName(), tier, ms);
   }
-  std::printf("BENCH_TOTAL %.4f ms DIGEST=%016llx\n", totalMs, (unsigned long long)digest);
+  std::printf("BENCH_TOTAL BUILD=%-11s TIER=%-8s %.4f ms DIGEST=%016llx\n",
+              buildLayoutName(), tier, totalMs, (unsigned long long)digest);
 #ifdef OF3PERM_HAS_RUNTIME_SIMD
   of3::detail::simdModeOverride() = 0;
 #endif
@@ -525,13 +551,17 @@ int main(int argc, char** argv) {
   }
 
   const auto cases = buildParityCorpus(fast);
-  uint64_t perMode[4] = {};
-  uint64_t combined = runAllModesDigest(cases, perMode);
-
   if (digestOnly) {
-    std::printf("DIGEST=%016llx NEAREST=%016llx UPWARD=%016llx DOWNWARD=%016llx TOWARDZERO=%016llx\n",
-                (unsigned long long)combined, (unsigned long long)perMode[0], (unsigned long long)perMode[1],
-                (unsigned long long)perMode[2], (unsigned long long)perMode[3]);
+    applyModeOverride(modeStr);
+    const char* tier = currentDispatchTier();
+    uint64_t perMode[4] = {};
+    const uint64_t combined = runAllModesDigest(cases, perMode);
+    std::printf("DIGEST_ROW BUILD=%-11s TIER=%-8s DIGEST=%016llx NEAREST=%016llx UPWARD=%016llx DOWNWARD=%016llx TOWARDZERO=%016llx\n",
+                buildLayoutName(), tier, (unsigned long long)combined, (unsigned long long)perMode[0],
+                (unsigned long long)perMode[1], (unsigned long long)perMode[2], (unsigned long long)perMode[3]);
+#ifdef OF3PERM_HAS_RUNTIME_SIMD
+    of3::detail::simdModeOverride() = 0;
+#endif
     if (refDigestStr) {
       const uint64_t want = std::strtoull(refDigestStr, nullptr, 16);
       if (combined != want) {
@@ -543,34 +573,51 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  uint64_t perMode[4] = {};
+  uint64_t combined = 0;
   uint64_t totalDiffs = 0;
 #ifdef OF3PERM_HAS_RUNTIME_SIMD
+#if !(defined(LF_GRAD_OF3_PERM_HOST) && LF_GRAD_OF3_PERM_HOST)
   totalDiffs += verifyDirectKernels(fast);
+#endif
   const int overrides[] = {1, 2, 3, 0};  // scalar, AVX2, AVX-512F, auto
   const char* ovNames[] = {"scalar", "avx2", "avx512", "auto"};
   uint64_t scalarModes[4] = {};
   uint64_t scalarCombined = 0;
   for (int idx = 0; idx < 4; ++idx) {
     of3::detail::simdModeOverride() = overrides[idx];
+    const char* tier = currentDispatchTier();
     uint64_t curModes[4] = {};
     const uint64_t curCombined = runAllModesDigest(cases, curModes);
+    uint64_t rowDiffs = 0;
     if (idx == 0) {
       scalarCombined = curCombined;
       for (int m = 0; m < 4; ++m) scalarModes[m] = curModes[m];
     } else {
       for (int m = 0; m < 4; ++m) {
         if (curModes[m] != scalarModes[m]) {
-          ++totalDiffs;
-          std::fprintf(stderr, "FAIL: override=%s roundMode=%d digest=%016llx != scalar=%016llx\n",
-                       ovNames[idx], m, (unsigned long long)curModes[m], (unsigned long long)scalarModes[m]);
+          ++rowDiffs;
+          std::fprintf(stderr, "FAIL: override=%s tier=%s roundMode=%d digest=%016llx != scalar=%016llx\n",
+                       ovNames[idx], tier, m, (unsigned long long)curModes[m], (unsigned long long)scalarModes[m]);
         }
       }
-      if (curCombined != scalarCombined) ++totalDiffs;
+      if (curCombined != scalarCombined) ++rowDiffs;
     }
+    totalDiffs += rowDiffs;
+    std::printf("PARITY_ROW BUILD=%-11s REQ=%-6s TIER=%-8s DIFFS=%llu DIGEST=%016llx NEAREST=%016llx UPWARD=%016llx DOWNWARD=%016llx TOWARDZERO=%016llx\n",
+                buildLayoutName(), ovNames[idx], tier, (unsigned long long)rowDiffs, (unsigned long long)curCombined,
+                (unsigned long long)curModes[0], (unsigned long long)curModes[1],
+                (unsigned long long)curModes[2], (unsigned long long)curModes[3]);
   }
   of3::detail::simdModeOverride() = 0;
   combined = scalarCombined;
   for (int m = 0; m < 4; ++m) perMode[m] = scalarModes[m];
+#else
+  combined = runAllModesDigest(cases, perMode);
+  std::printf("PARITY_ROW BUILD=%-11s REQ=auto   TIER=%-8s DIFFS=0 DIGEST=%016llx NEAREST=%016llx UPWARD=%016llx DOWNWARD=%016llx TOWARDZERO=%016llx\n",
+              buildLayoutName(), currentDispatchTier(), (unsigned long long)combined,
+              (unsigned long long)perMode[0], (unsigned long long)perMode[1],
+              (unsigned long long)perMode[2], (unsigned long long)perMode[3]);
 #endif
 
   if (refDigestStr) {
@@ -582,8 +629,9 @@ int main(int argc, char** argv) {
     }
   }
 
-  std::printf("CASES=%zu DIFFS=%llu DIGEST=%016llx NEAREST=%016llx UPWARD=%016llx DOWNWARD=%016llx TOWARDZERO=%016llx\n",
-              cases.size(), (unsigned long long)totalDiffs, (unsigned long long)combined,
+  std::printf("%s BUILD=%s TIER=%s CASES=%zu DIFFS=%llu DIGEST=%016llx NEAREST=%016llx UPWARD=%016llx DOWNWARD=%016llx TOWARDZERO=%016llx\n",
+              totalDiffs == 0 ? "PASS" : "FAIL", buildLayoutName(), currentDispatchTier(), cases.size(),
+              (unsigned long long)totalDiffs, (unsigned long long)combined,
               (unsigned long long)perMode[0], (unsigned long long)perMode[1],
               (unsigned long long)perMode[2], (unsigned long long)perMode[3]);
   return totalDiffs == 0 ? 0 : 1;

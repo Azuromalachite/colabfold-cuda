@@ -89,8 +89,11 @@ build grad/test-af2tmpl -O1 grad/test_af2tmpl.cu "$BL/af2.a"
 build grad/test-af2model -O1 grad/test_af2model.cu
 build grad/test-af2model-f64 -O2 -DGRAD_F64 grad/test_af2model.cu
 build grad/train-af2-smoke -O2 grad/train_af2_smoke.cu
-build grad/train-of3 -O2 --default-stream per-thread grad/train_of3.cu -lnccl
-build grad/train-of3-gemm80 -O2 -ULF_GRAD_GEMM80 -DLF_GRAD_GEMM80=1 --default-stream per-thread grad/train_of3.cu -lnccl
+# Build the CPU permutation pass as C++ so nvcc-built OpenFold3 trainers reach
+# the runtime AVX-512F/AVX2 dispatch. One-file builds still use the header-only path.
+of3perm_host=(-DLF_GRAD_OF3_PERM_HOST=1 grad/of3perm_host.cpp)
+build grad/train-of3 -O2 --default-stream per-thread grad/train_of3.cu "${of3perm_host[@]}" -lnccl
+build grad/train-of3-gemm80 -O2 -ULF_GRAD_GEMM80 -DLF_GRAD_GEMM80=1 --default-stream per-thread grad/train_of3.cu "${of3perm_host[@]}" -lnccl
 # Build the CPU linear passes as C++. nvcc's CUDA frontend deliberately
 # sees no x86 intrinsics. One-file commands still use the scalar path.
 bfactor_host=(-DLF_GRAD_B2_BFACTOR_HOST=1 grad/boltz2_bfactor_host.cpp)
@@ -107,7 +110,7 @@ build grad/train-protenix -O2 --default-stream per-thread grad/train_protenix.cu
 build grad/train-mol1 -O2 --default-stream per-thread grad/train_mol1.cu ${pxcrop_host[@]+"${pxcrop_host[@]}"} -lnccl
 build grad/train-rf3 -O2 --default-stream per-thread grad/train_rf3.cu -lnccl
 build grad/train-rf3-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_rf3.cu -lnccl
-build grad/train-of3-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_of3.cu -lnccl
+build grad/train-of3-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_of3.cu "${of3perm_host[@]}" -lnccl
 build grad/train-boltz2-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_boltz2.cu "${bfactor_host[@]}" ${b2crop_host[@]+"${b2crop_host[@]}"} -lnccl
 build grad/train-protenix-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_protenix.cu ${pxcrop_host[@]+"${pxcrop_host[@]}"} -lnccl
 build grad/test-of3loss -O2 grad/test_of3loss.cu

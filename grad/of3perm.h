@@ -90,6 +90,25 @@ inline std::array<double, 3> applyRigid(const Rigid& r, const std::array<double,
   return o;
 }
 
+// With a host object, only that translation unit sees the ISA-specific
+// implementation. Keep the header-only path for standalone callers.
+#if defined(LF_GRAD_OF3_PERM_HOST) && LF_GRAD_OF3_PERM_HOST && !defined(LF_GRAD_OF3_PERM_HOST_IMPL)
+namespace detail {
+int& simdModeOverride() noexcept;
+int activeSimdLevel() noexcept;
+const char* activeSimdTierName() noexcept;
+}  // namespace detail
+std::vector<int> swappableEntities(const PermInput& P);
+void permuteTruth(const PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp,
+                  std::vector<double>& xtOut, std::vector<double>& gmOut, std::string* report = nullptr,
+                  bool spatial = false);
+#else
+#ifdef LF_GRAD_OF3_PERM_HOST_IMPL
+#define OF3PERM_API
+#else
+#define OF3PERM_API inline
+#endif
+
 namespace detail {
 
 inline uint64_t mix64(uint64_t v) {
@@ -120,7 +139,7 @@ inline bool rigidFinite(const Rigid& r) {
 }
 
 // Runtime SIMD dispatch override for testing: 0 = auto, 1 = force scalar, 2 = force AVX2, 3 = force AVX-512F.
-inline int& simdModeOverride() noexcept {
+OF3PERM_API int& simdModeOverride() noexcept {
   static int mode = 0;
   return mode;
 }
@@ -130,12 +149,22 @@ inline int hwSimdLevel() noexcept {
 #if defined(__AVX512F__)
   return 2;
 #elif OF3PERM_X86_RUNTIME_AVX512
-  static const int lvl = __builtin_cpu_supports("avx512f") ? 2 : (__builtin_cpu_supports("avx2") ? 1 : 0);
+  static const int lvl = []() noexcept {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx512f") ? 2 : (__builtin_cpu_supports("avx2") ? 1 : 0);
+  }();
   return lvl;
 #elif defined(__AVX2__)
   return 1;
 #elif OF3PERM_X86_RUNTIME_AVX2
-  static const int lvl = __builtin_cpu_supports("avx2") ? 1 : 0;
+  static const int lvl = []() noexcept {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") ? 1 : 0;
+  }();
   return lvl;
 #else
   return 0;
@@ -145,13 +174,18 @@ inline int hwSimdLevel() noexcept {
 #endif
 }
 
-inline int activeSimdLevel() noexcept {
+OF3PERM_API int activeSimdLevel() noexcept {
   const int ov = simdModeOverride();
   if (ov == 1) return 0;
   const int hw = hwSimdLevel();
   if (ov == 2) return hw >= 1 ? 1 : 0;
   if (ov == 3) return hw >= 2 ? 2 : hw;
   return hw;
+}
+
+OF3PERM_API const char* activeSimdTierName() noexcept {
+  const int lvl = activeSimdLevel();
+  return lvl >= 2 ? "AVX-512F" : (lvl == 1 ? "AVX2" : "scalar");
 }
 
 inline bool strEqFast(const std::string& a, const std::string& b) noexcept {
@@ -1638,7 +1672,7 @@ struct BaseEntry {
 
 // each token's entity, an entity split where its copies are tokenised differently (a residue atomised for its bond to a
 // ligand in some copies alone): only copies that match token for token can be swapped
-inline std::vector<int> swappableEntities(const PermInput& P) {
+OF3PERM_API std::vector<int> swappableEntities(const PermInput& P) {
   int numKinds = 0;
   return detail::swappableEntitiesImpl(P, numKinds);
 }
@@ -1646,8 +1680,9 @@ inline std::vector<int> swappableEntities(const PermInput& P) {
 // The permuted truth for a prediction over tokens `keep` (indices into the whole entry, ascending) with positions
 // `xp` in the crop's dense layout: xtOut/gmOut in that layout. `report` (optional) gets the chain matching;
 // `spatial`: the crop was a spatial one.
-inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp,
-                         std::vector<double>& xtOut, std::vector<double>& gmOut, std::string* report = nullptr, bool spatial = false) {
+OF3PERM_API void permuteTruth(const PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp,
+                              std::vector<double>& xtOut, std::vector<double>& gmOut, std::string* report = nullptr,
+                              bool spatial = false) {
   const int m = (int)keep.size(), D = P.dense;
   if (m == 0 || P.n <= 0) {
     const size_t outSlots = (m > 0 && D > 0) ? (size_t)m * (size_t)D : 0;
@@ -3416,5 +3451,8 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
     }
   }
 }
+
+#undef OF3PERM_API
+#endif
 
 }  // namespace of3
