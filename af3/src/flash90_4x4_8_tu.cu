@@ -73,7 +73,7 @@ void run8_4x4L64E1(const Params&, int, cudaStream_t, bool) { noE5(); }
 
 // The selector and its host entry point are defined once, in the hot unit (flash90_4x4_8_hot_tu.cu): its kernels launch
 // with the hot forms, and a fold then loads no 4x4 unit's whole module for them.
-#if LF_FL_SP_SEER != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER_ON || LF_AF2_SP || LF_AF2_MSA16_SP_ON) && defined(LF_FL8_4X4_HOT)
+#if LF_FL_SP_SEER != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER_ON || LF_AF2_SP || LF_AF2_MSA16_SP_ON || LF_AF2_MSA8_SP_ON) && defined(LF_FL8_4X4_HOT)
 namespace seer {
 #if LF_FL_SP_SEER_V3 != 0
 
@@ -1913,14 +1913,22 @@ __device__ __forceinline__ void jointPhaseC(
 template <int MAX_T, bool PAIR_HF>
 __global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::minBlocks) seerWideJointMaskK(
     const uint8_t* __restrict__ q8, const uint8_t* __restrict__ kv, const float* __restrict__ bMax,
+#if LF_AF2_MSA8_SP_ON
+    int n, int rows, int tiles, int heads, uint32_t spDiag, const __grid_constant__ WideFloor chainFloor,
+#else
     int n, int tiles, int heads, uint32_t spDiag, const __grid_constant__ WideFloor chainFloor,
+#endif
     float massFloor, float thr, int minKeep, int maxKeep, bool pinLast,
     uint32_t* __restrict__ spBuf) {
 #if LF_FL90
   const int blkIdx = (int)blockIdx.x;
   const int h = (int)blockIdx.y;
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+#if LF_AF2_MSA8_SP_ON
+  const int rg4 = (rows + 3) >> 2;
+#else
   const int rg4 = (n + 3) >> 2;
+#endif
   constexpr int N_HF = PAIR_HF ? 2 : 1;
   const int nLiveHf = PAIR_HF ? ((2 * blkIdx + 1 < rg4) ? 2 : 1) : 1;
   const int W = heads * 32;
@@ -1948,7 +1956,11 @@ __global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::min
 #pragma unroll 1
       for (int rr = 0; rr < 4; ++rr) {
         const int r = r0 + rr;
+#if LF_AF2_MSA8_SP_ON
+        if (r >= rows) { break; }
+#else
         if (r >= n) { break; }
+#endif
         const uint8_t* qr = q8 + ((size_t)r * (size_t)n + (size_t)(t * 64)) * (size_t)(2 * W) + (size_t)h * 32u + (size_t)c8;
         const uint8_t* kr = kv + (((size_t)rg * (size_t)tiles + (size_t)t) * (size_t)heads + (size_t)h) * 16384u + (size_t)rr * 2048u;
 #pragma unroll 1
@@ -1994,11 +2006,21 @@ __global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::min
     __syncthreads();
   }
 
-  jointPhaseC<MAX_T, PAIR_HF, LF_FL8_SEER_WIDE_PEAK>(blkIdx, h, n, 0, rg4, nLiveHf, tiles, heads, spDiag, chainFloor,
+#if LF_AF2_MSA8_SP_ON
+  jointPhaseC<MAX_T, PAIR_HF, LF_FL8_SEER_WIDE_PEAK>(blkIdx, h, rows, 0, rg4, nLiveHf, tiles, heads, spDiag, chainFloor,
                                                      massFloor, thr, minKeep, maxKeep, pinLast, tid, warp, lane, false, true, false,
                                                      sW, sBad, spBuf);
 #else
+  jointPhaseC<MAX_T, PAIR_HF, LF_FL8_SEER_WIDE_PEAK>(blkIdx, h, n, 0, rg4, nLiveHf, tiles, heads, spDiag, chainFloor,
+                                                     massFloor, thr, minKeep, maxKeep, pinLast, tid, warp, lane, false, true, false,
+                                                     sW, sBad, spBuf);
+#endif
+#else
+#if LF_AF2_MSA8_SP_ON
+  (void)q8; (void)kv; (void)bMax; (void)n; (void)rows; (void)tiles; (void)heads; (void)spDiag; (void)chainFloor;
+#else
   (void)q8; (void)kv; (void)bMax; (void)n; (void)tiles; (void)heads; (void)spDiag; (void)chainFloor;
+#endif
   (void)massFloor; (void)thr; (void)minKeep; (void)maxKeep; (void)pinLast; (void)spBuf;
 #endif
 }
@@ -2013,7 +2035,11 @@ constexpr int WIDE_WARPS = 8 * WIDE_TILE_WARPS;
 // order within a channel and the block-wide nonfinite fallback.
 __global__ void __launch_bounds__(32 * WIDE_WARPS, 1) seerWideMaskK(
     const uint8_t* __restrict__ q8, const uint8_t* __restrict__ kv, const float* __restrict__ bMax,
+#if LF_AF2_MSA8_SP_ON
+    int n, int rows, int tiles, int heads, int topK, uint32_t spDiag, uint64_t chainFloor, uint32_t* __restrict__ spBuf) {
+#else
     int n, int tiles, int heads, int topK, uint64_t chainFloor, uint32_t* __restrict__ spBuf) {
+#endif
 #if LF_FL90
   extern __shared__ __align__(16) half wideS[];
   const int g = blockIdx.x, W = heads * 32, KP = W + 2;   // (the keys' rows a word apart in the banks: 32 lanes read 32 tiles at once)
@@ -2041,7 +2067,11 @@ __global__ void __launch_bounds__(32 * WIDE_WARPS, 1) seerWideMaskK(
 #pragma unroll 1
     for (int rr = 0; rr < 4; ++rr) {
       const int r = 4 * g + rr;
+#if LF_AF2_MSA8_SP_ON
+      if (r >= rows) break;
+#else
       if (r >= n) break;
+#endif
       const uint8_t* qr = q8 + ((size_t)r * n + t * 64) * (size_t)(2 * W) + col;
       const uint8_t* kr = kv + (((size_t)g * tiles + t) * heads + (col >> 5)) * 16384u + rr * 2048;
       constexpr int step = LF_FL8_SEER_WIDE_ALL ? 1 : 2;
@@ -2138,14 +2168,79 @@ __global__ void __launch_bounds__(32 * WIDE_WARPS, 1) seerWideMaskK(
     if (lane == 0) out[h * MAX_TILES16 + qt] = m;
   }
   if (g == 0 && tid == 0) {
+#if LF_AF2_MSA8_SP_ON
+    spBuf[0] = 3u; spBuf[1] = spDiag; spBuf[2] = (uint32_t)tiles; spBuf[3] = (uint32_t)heads;
+#else
     spBuf[0] = 3u; spBuf[1] = 2u; spBuf[2] = (uint32_t)tiles; spBuf[3] = (uint32_t)heads;
+#endif
 #pragma unroll
     for (int z = 4; z < 16; ++z) spBuf[z] = 0u;
   }
 #else
+#if LF_AF2_MSA8_SP_ON
+  (void)q8; (void)kv; (void)bMax; (void)n; (void)rows; (void)tiles; (void)heads; (void)topK; (void)spDiag; (void)chainFloor; (void)spBuf;
+#else
   (void)q8; (void)kv; (void)bMax; (void)n; (void)tiles; (void)heads; (void)topK; (void)chainFloor; (void)spBuf;
 #endif
+#endif
 }
+#if LF_AF2_MSA8_SP_ON
+void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads, int topK,
+                          WideFloor chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream,
+                          int rows, bool rectRows) {
+  const int effRows = (rows > 0) ? rows : n;
+  if (!q8 || !kv || !bias || !bMax || !spBuf || n < 1 || n > MAX_N16 || stride < n ||
+      effRows < 1 || effRows > MAX_RG4_16 * 4 || heads < 1 || heads > MAX_H) return;
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (effRows + 3) / 4;
+  if (tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return;
+  const uint32_t spDiag = rectRows ? 0u : 2u;
+#if LF_FL_SEER_WIDE_JOINT
+  biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
+  const int g8Cnt = (rg4 + 1) / 2;
+  const int last = ((n - 1) & 63) + 1;
+  const float massFloor = 0.01f * (float)LF_FL8_SEER_WIDE_JOINT_F;
+  const float thr = 0.01f * (float)LF_FL8_SEER_WIDE_JOINT_T;
+  const bool pinLast = (last <= 48);
+  const bool needPair = jointNeedPair(tiles, rg4, false);
+#if LF_FL_SEER_JOINT_4W & 2
+  if (tiles <= 16 && !needPair) {
+    seerWideJointMaskK<16, false><<<dim3((unsigned)rg4, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
+        q8, kv, bMax, n, effRows, tiles, heads, spDiag, chainFloor,
+        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf);
+  } else if (tiles <= 16) {
+    seerWideJointMaskK<16, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
+        q8, kv, bMax, n, effRows, tiles, heads, spDiag, chainFloor,
+        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf);
+  } else
+#endif
+  if (tiles <= 32 && !needPair) {
+    seerWideJointMaskK<32, false><<<dim3((unsigned)rg4, (unsigned)heads), 256, 0, stream>>>(
+        q8, kv, bMax, n, effRows, tiles, heads, spDiag, chainFloor,
+        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf);
+  } else if (tiles <= 32) {
+    seerWideJointMaskK<32, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+        q8, kv, bMax, n, effRows, tiles, heads, spDiag, chainFloor,
+        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf);
+  } else {
+    seerWideJointMaskK<64, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+        q8, kv, bMax, n, effRows, tiles, heads, spDiag, chainFloor,
+        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf);
+  }
+  (void)topK;
+  return;
+#endif
+  static LF_TLS bool attr = false;
+  if (!attr) {
+    const cudaError_t e = cudaFuncSetAttribute(seerWideMaskK, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)((size_t)MAX_TILES16 * (MAX_H * 64 + 2) * sizeof(half)));
+    if (e != cudaSuccess) { fprintf(stderr, "seer: %s\n", cudaGetErrorString(e)); exit(1); }
+    attr = true;
+  }
+  biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
+  seerWideMaskK<<<rg4, 32 * WIDE_WARPS, (size_t)tiles * (heads * 64 + 2) * sizeof(half), stream>>>(
+      q8, kv, bMax, n, effRows, tiles, heads, topK, spDiag, fixedFloor(chainFloor), spBuf);
+}
+#else
 void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads, int topK,
                           WideFloor chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream) {
   const int tiles = (n + 63) / 64;
@@ -2196,6 +2291,7 @@ void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias
   seerWideMaskK<<<(n + 3) / 4, 32 * WIDE_WARPS, (size_t)tiles * (heads * 64 + 2) * sizeof(half), stream>>>(
       q8, kv, bMax, n, tiles, heads, topK, fixedFloor(chainFloor), spBuf);
 }
+#endif
 #endif
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
 // Hopper's body is also live in Hopper PTX. Require a Blackwell image
@@ -6531,6 +6627,12 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
     if (want && pp.spBuf == seer::af2SoftMask) bb.ticket = seer::af2SoftTicket;
     else
 #endif
+#if LF_AF2_MSA8_SP_ON
+    if (want && pp.spBuf == seer::af2Msa8Mask && seer::af2Msa8Ticket != nullptr) {
+      bb.ticket = seer::af2Msa8Ticket;
+      if (cudaMemsetAsync(bb.ticket, 0, sizeof(uint32_t), strm) != cudaSuccess) { fprintf(stderr, "flash90_4x4: ticket memset failed\n"); exit(1); }
+    } else
+#endif
     if (want && (bb.ticket = flTicketDev4x4(strm)) != nullptr) {
       if (cudaMemsetAsync(bb.ticket, 0, sizeof(uint32_t), strm) != cudaSuccess) { fprintf(stderr, "flash90_4x4: ticket memset failed\n"); exit(1); }
     }
@@ -6682,7 +6784,7 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
         if (useV8tPack) {     // (the packed keys and e4m3 values: OpenBind-0's kernel body, its gates read as before)
           constexpr bool F1 = LF_FL8_4X4_OPT ? true : (LAST == 16 || LAST == 48);
           constexpr int P8_M = (LAST == 32) ? 2 : 1;
-#if LF_FL_SP_PASSES != 0 && !LF_AF2_ONLY_ON
+#if LF_FL_SP_PASSES != 0 && (!LF_AF2_ONLY_ON || LF_AF2_MSA8_SP_ON)
           if (spRun && F1 && (usePair8 || !st.on)) {   // (split-tail launches stay dense)
             static thread_local bool s6 = false, s8 = false;
             if (usePair8) launchSp(std::false_type{}, fl8HotK<F8x4<LAST, E5, true, 2, F1, true, false, P8_M, true, true>>(), gridP8, SMEM8T_P8 + GLUT_B, s6);

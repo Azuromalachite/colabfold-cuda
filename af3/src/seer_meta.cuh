@@ -40,6 +40,13 @@
 #define LF_AF2_MSA16_SP 0
 #endif
 #define LF_AF2_MSA16_SP_ON (LF_AF2_MSA16_SP != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SEER_WIDE != 0)
+#ifndef LF_AF2_MSA8_SP
+#define LF_AF2_MSA8_SP 0
+#endif
+#if LF_AF2_MSA8_SP != 0 && LF_AF2_MSA8_SP != 1
+#error "LF_AF2_MSA8_SP must be 0 or 1"
+#endif
+#define LF_AF2_MSA8_SP_ON (LF_AF2_MSA8_SP != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0 && LF_FL8_SEER_WIDE != 0)
 #ifndef LF_FL8_SEER_4K_MIN_N
 #define LF_FL8_SEER_4K_MIN_N 900
 #endif
@@ -315,6 +322,12 @@ namespace seer {
 // Share the mask address with the launcher in the 4x4 tail units, without
 // changing the device parameter layout. Its final allocation also holds one ticket.
 inline thread_local uint32_t* af2Mask8 = nullptr;
+#endif
+#if LF_AF2_MSA8_SP_ON
+// Share the packed-KV MSA8 mask and pre-allocated dynamic-scheduler ticket with
+// the 4x4 tail units (which include this header with LF_SEER_KERNEL_TU=1).
+inline thread_local uint32_t* af2Msa8Mask = nullptr;
+inline thread_local uint32_t* af2Msa8Ticket = nullptr;
 #endif
 
 // The job gate checks the model before allocating the mean buffers. Both
@@ -927,6 +940,12 @@ struct MetaWide {
 #if LF_FL8_SEER_WIDE_CHAINS
   WideFloor floor{};
 #endif
+#if LF_AF2_MSA8_SP_ON
+  int maxRg4 = 0, maxH = 0;
+  bool rectRows = false;
+  bool lastLaunchUsed = false;
+  uint32_t* ticket = nullptr;
+#endif
   bool ready(int length, int h) {
     if (length != n || (h != heads && h != msaHeads)) return false;
     if (sp) return true;
@@ -936,8 +955,14 @@ struct MetaWide {
   }
 };
 inline MetaWide& metaWide() { static LF_TLS MetaWide m{}; return m; }
+#if LF_AF2_MSA8_SP_ON
+void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads, int topK,
+                          WideFloor chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream,
+                          int rows = 0, bool rectRows = false);
+#else
 void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads, int topK,
                           WideFloor chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+#endif
 #endif
 inline bool launchMeanSelector(const half* bias, bool biasT, int n, int stride, int heads, cudaStream_t stream,
                                int minN = LF_FL16_SEER_MIN_N, int topK = LF_FL16_SEER_K) {

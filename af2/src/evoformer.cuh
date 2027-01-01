@@ -50,6 +50,9 @@
 #if LF_AF2_MSA16_SP_ON
 #include "af2_msa16_sp.h"  // (Hopper sm_90a --no-fp8 --approx=2 --spatt: 16-bit Main MSA RowAttn SeerAttention, LF_AF2_MSA16_SP=0)
 #endif
+#if LF_AF2_MSA8_SP_ON
+#include "af2_msa8_sp.h"   // (Hopper sm_90a --fp8 --approx=2 --spatt: Packed-KV Main MSA RowAttn SeerAttention, LF_AF2_MSA8_SP=0)
+#endif
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -1047,8 +1050,38 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
             fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.vScale = vs;
             fl90::GATE_OUT.kvPack = kvPack;
             fl90::GATE_OUT.msaRows = true;
+#if LF_AF2_MSA8_SP_ON
+            int curDev = -1;
+            const bool shapeOk = af2msa8sp::isPassActive() &&
+                af2msa8sp::callShapeEligible(R.c_str(), blk, L, stride, w.H, (w.D == w.Dp) ? w.D : 0,
+                                             C, rowsN, !t.msaOnes, keep != nullptr);
+            auto& mw = seer::metaWide();
+            const bool devOk = shapeOk && (cudaGetDevice(&curDev) == cudaSuccess) && curDev >= 0;
+            const bool armSp = devOk &&
+                af2msa8sp::canArmCall(curDev, L, rowsN, w.H, mw.bMax != nullptr && mw.sp != nullptr && mw.n == L);
+            struct Msa8SpScope {
+              bool armed;
+              bool prevSpPass;
+              bool prevRect;
+              ~Msa8SpScope() {
+                if (armed) {
+                  fl90::SPARSE_PASS = prevSpPass;
+                  seer::metaWide().rectRows = prevRect;
+                }
+              }
+            } spScope{armSp, fl90::SPARSE_PASS, mw.rectRows};
+            if (armSp) {
+              fl90::GATE_OUT.sparseOk = true;
+              fl90::SPARSE_PASS = true;
+              mw.rectRows = true;
+              mw.lastLaunchUsed = false;
+            }
+#endif
             fl90::runGated8<32>(reinterpret_cast<const half*>(qg8), bias, stride, o8, L, w.H, rowsN,
                                 scale, (size_t)L * Wp, (size_t)Wp, msa90::OUT_E8_SCALE);
+#if LF_AF2_MSA8_SP_ON
+            af2msa8sp::recordLaunch(armSp && mw.lastLaunchUsed, !lfOutsideCapture(STREAM));
+#endif
             fl90::GATE_OUT = fl90::GateOut{};
             return true;
           }();

@@ -7,6 +7,13 @@
 // Joint af3+af2 builds omit LF_AF2_ONLY so both ports share objects cleanly.
 #pragma once
 
+#ifndef LF_AF2_MSA8_SP
+#define LF_AF2_MSA8_SP 0
+#endif
+#if LF_AF2_MSA8_SP != 0 && LF_AF2_MSA8_SP != 1
+#error "LF_AF2_MSA8_SP must be 0 or 1"
+#endif
+
 #if defined(LF_AF2_ONLY) && LF_AF2_ONLY
 #define LF_AF2_ONLY_ON 1
 
@@ -27,8 +34,10 @@
 #ifndef LF_TRIM16_RF3
 #define LF_TRIM16_RF3 0
 #endif
+#if LF_AF2_MSA8_SP == 0
 #ifndef LF_FL8_SEER_WIDE
 #define LF_FL8_SEER_WIDE 0
+#endif
 #endif
 #if LF_AF2_MSA16_SP == 0
 #ifndef LF_FL16_SEER_WIDE
@@ -44,7 +53,7 @@
 #ifndef LF_FL8_SP_SEER_SM12
 #define LF_FL8_SP_SEER_SM12 0
 #endif
-#if LF_AF2_MSA16_SP == 0
+#if LF_AF2_MSA16_SP == 0 && LF_AF2_MSA8_SP == 0
 #ifndef LF_FL_SEER_WIDE_JOINT
 #define LF_FL_SEER_WIDE_JOINT 0
 #endif
@@ -58,7 +67,7 @@
 #define LF_FL16_SP_SEER 0
 #endif
 #endif
-#if LF_AF2_SEER == 0 && LF_AF2_SEER16 == 0 && !LF_AF2_SP && LF_AF2_MSA16_SP == 0
+#if LF_AF2_SEER == 0 && LF_AF2_SEER16 == 0 && !LF_AF2_SP && LF_AF2_MSA16_SP == 0 && LF_AF2_MSA8_SP == 0
 #ifndef LF_FL_SP_PASSES
 #define LF_FL_SP_PASSES 0
 #endif

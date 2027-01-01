@@ -3687,13 +3687,53 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
         p.items = ((qt1 + 3) / 4) * rg4 * heads;
 #if LF_FL_SP_PASSES != 0
+#if LF_AF2_MSA8_SP_ON && defined(LF_AF2_ROWPACK) && LF_AF2_ROWPACK
+        const bool rectMsa8 = GATE_OUT.msaRows && heads == 8 && seer::metaWide().rectRows;
+        const bool sparse = SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack &&
+                            p.outSc >= 16.f && (rectMsa8 || r == (size_t)n) && qt1 >= 4;
+#else
         const bool sparse = SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack &&
                             p.outSc >= 16.f && r == (size_t)n && qt1 >= 4;
+#endif
 #if LF_FL_SP_SEER != 0 && LF_FL8_SEER_WIDE
         // Avoid allocating #886's separate scratch before replacing it with
         // the wide masks. An unselected stack in a wide job stays dense.
         if (auto& wide = seer::metaWide(); wide.n) {
           p.spBuf = nullptr;
+#if LF_AF2_MSA8_SP_ON && defined(LF_AF2_ROWPACK) && LF_AF2_ROWPACK
+          wide.lastLaunchUsed = false;
+          if (rectMsa8) {
+            if (sparse && n >= 385 && n <= 2047 && wide.n == n && stride >= n &&
+                qt1 <= seer::MAX_TILES16 && r >= 1 && r <= (size_t)seer::MAX_RG4_16 * 4u &&
+                rg4 >= 1 && rg4 <= wide.maxRg4 && wide.maxRg4 <= seer::MAX_RG4_16 &&
+                heads <= wide.maxH && wide.maxH <= seer::MAX_H && wide.bMax && wide.sp) {
+#if LF_FL8_SEER_WIDE_CHAINS
+              seer::WideFloor msaFloor{};
+              msaFloor.pinned = seer::FL16_CHAIN_FLOOR_MASK;
+#endif
+              seer::launchWideSelectorTU(p.gate8, GATE_OUT.kvPack, bias, n, stride, heads, LF_FL8_SEER_WIDE_K,
+#if LF_FL8_SEER_WIDE_CHAINS
+                                         msaFloor,
+#else
+                                         seer::FL16_CHAIN_FLOOR_MASK,
+#endif
+                                         wide.bMax, wide.sp, STREAM, (int)r, true);
+              p.spBuf = wide.sp;
+              p.spPrebuilt = true;
+              wide.lastLaunchUsed = true;
+            }
+          } else if (sparse && r == (size_t)n && qt1 <= seer::MAX_TILES16 && wide.ready(n, heads)) {
+            seer::launchWideSelectorTU(p.gate8, GATE_OUT.kvPack, bias, n, stride, heads, LF_FL8_SEER_WIDE_K,
+#if LF_FL8_SEER_WIDE_CHAINS
+                                       wide.floor,
+#else
+                                       seer::FL16_CHAIN_FLOOR_MASK,
+#endif
+                                       wide.bMax, wide.sp, STREAM);
+            p.spBuf = wide.sp;
+            p.spPrebuilt = true;
+          }
+#else
           if (sparse && qt1 <= seer::MAX_TILES16 && wide.ready(n, heads)) {
             seer::launchWideSelectorTU(p.gate8, GATE_OUT.kvPack, bias, n, stride, heads, LF_FL8_SEER_WIDE_K,
 #if LF_FL8_SEER_WIDE_CHAINS
@@ -3705,6 +3745,7 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
             p.spBuf = wide.sp;
             p.spPrebuilt = true;
           }
+#endif
         } else
 #endif
         {
