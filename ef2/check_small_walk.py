@@ -1,7 +1,8 @@
 """CPU gate: compile the actual small ESM walk and check every source/view bound.
 
 Input JSON holds {"shapes": {model: {source_name: [dimensions]}}}, extracted
-from the released blobs and their LM NPZ shims. No GPU or model values needed.
+from the released blobs and their LM NPZ shims by small_walk_shapes.cpp.
+See ef2/README.md. The walk itself needs no GPU or model values.
 """
 import json
 import math
@@ -11,19 +12,25 @@ import sys
 import tempfile
 
 root = Path(__file__).resolve().parent
+if len(sys.argv) != 2:
+    sys.exit("usage: python3 ef2/check_small_walk.py shapes.json (see ef2/README.md)")
 shapes = json.loads(Path(sys.argv[1]).read_text())["shapes"]
 reports = []
 for model in ("esmfold2_lm600m", "esmfold2_lm300m"):
     source = shapes[model]
     init = ",\n".join("{" + json.dumps(k) + ",{" + ",".join(map(str, v)) + "}}" for k, v in source.items())
     cpp = '#include <iostream>\n#include <vector>\n#include <string>\n#include "walks.inc"\n#include "small_walk.cuh"\n'
-    cpp += 'int main(){std::map<std::string,std::vector<long long>> s={' + init + '};\n'
+    cpp += 'int main() try {std::map<std::string,std::vector<long long>> s={' + init + '};\n'
     cpp += 'for(auto& l:walk_esmfold2_small(s,' + ("true" if "600" in model else "false") + '))std::cout<<l<<"\\n";}\n'
+    cpp += 'catch (const std::exception& e) {std::cerr << e.what() << "\\n"; return 1;}\n'
     with tempfile.TemporaryDirectory() as tmp:
         code, exe = Path(tmp) / "gate.cc", Path(tmp) / "gate"
         code.write_text(cpp)
         subprocess.run(["c++", "-std=c++17", "-I", str(root / "src"), str(code), "-o", str(exe)], check=True)
-        lines = subprocess.check_output([str(exe)], text=True).splitlines()
+        try:
+            lines = subprocess.check_output([str(exe)], text=True).splitlines()
+        except subprocess.CalledProcessError as e:
+            sys.exit(f"{model}: walk failed (exit {e.returncode})")
     targets, metadata = set(), {}
     for line in lines:
         t = line.split(); kind, name = t[:2]

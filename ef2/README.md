@@ -303,6 +303,26 @@ residue, a DNA duplex, an RNA hairpin and AlphaFold 3's KRAS/sotorasib job - sco
 structures and CCD bond ideals, and holds them to `gate-baseline.json`. `python3 ef2/gate.py --write` re-records the
 baseline after a deliberate change.
 
+### Check the 600M and 300M weight walks on CPU
+
+Use the two **folding** bundle directories, in that order. Each holds the
+model's `.bin.zst` or `.int8.bin.zst` and its `.lm.npz` shim. From the
+repository root, with `EF2_600M` and `EF2_300M` set to those paths, run
+
+```sh
+c++ -std=c++17 -O1 -pthread -Iaf3/src ef2/small_walk_shapes.cpp -ldl -o small_walk_shapes
+./small_walk_shapes "$EF2_600M" "$EF2_300M" > shapes.json &&
+  python3 ef2/check_small_walk.py shapes.json
+```
+
+The helper uses the loader's cache. On first use it can decompress a bundle
+beside the original files. Only tensor names and dimensions go into the JSON.
+The Python step compiles the real walks, checks the eight replacement shapes
+and verifies that every read stays within the source element count. It needs
+only the JSON and the source tree. A shared tensor reshaped to the same
+element count can still pass. The [synthetic tests](test_walk_validation.py)
+exercise the Python checks separately.
+
 ---
 
 Development notes: [dev/ef2.md](../dev/ef2.md).
