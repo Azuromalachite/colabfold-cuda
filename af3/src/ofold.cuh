@@ -4,6 +4,7 @@
 // an oracle (--oracle=<dir>, dev/tools/af3/ofold_oracle/) is checked seam by seam.
 #pragma once
 #include "sample_batches.h"
+#include "pdb_template_index.h"
 #include "ofold_net3.cuh"
 #include "../../cpp/featurise/json.h"      // (lf::parseJson: the confidence template's check, below and in ofold_graph80.cuh)
 #include "../../cpp/featurise/ptm.h"
@@ -325,14 +326,6 @@ struct OfoldPdbTemplate {
   std::vector<Slot> slots;
   bool loaded = false;
 };
-// one 8-column half of a record's atom index (atom / 1000, atom % 1000): a number and nothing else, or false
-inline bool ofoldPdbIndexField(const std::string& field, double& v) {
-  char* end = nullptr;
-  v = std::strtod(field.c_str(), &end);
-  if (end == field.c_str()) return false;
-  while (*end && std::isspace((unsigned char)*end)) ++end;
-  return !*end && std::isfinite(v) && std::fabs(v) <= 1e9;
-}
 // A record's atom index is read here (a number, and one an int holds) and bounded in writeOfoldPdb, against the pLDDT
 // it indexes. One outside the fold - a template copied from another input, a corrupt one - fails the job by name, where
 // writeOfoldPdb read past the sample and the pLDDT (a far index ended a --serve process; a near one wrote whatever
@@ -344,10 +337,9 @@ inline OfoldPdbTemplate loadOfoldPdbTemplate(const std::string& tmpl) {
   std::string line;
   while (std::getline(in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
-      double hi = 0, lo = 0;
-      if (!ofoldPdbIndexField(line.substr(30, 8), hi) || !ofoldPdbIndexField(line.substr(38, 8), lo))
+      int64_t atom;
+      if (!lfpdb::templateAtomIndex(line, atom))
         lfFailJob("ofold: bad atom index in pdb.template");
-      const int64_t atom = (int64_t)llround(hi) * 1000LL + (int64_t)llround(lo);
       if (atom < 0 || atom != (int64_t)(int)atom) lfFailJob("ofold: bad atom index " + std::to_string(atom) + " in pdb.template");
       t.slots.push_back({t.text.size() + 30, (int)atom});
     }

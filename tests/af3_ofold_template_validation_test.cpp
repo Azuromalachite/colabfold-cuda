@@ -34,6 +34,7 @@
 #include "cpp/featurise/json.h"                // (lf::parseJson: ofold.cuh includes it for the confidence template's check)
 #include "cpp/featurise/ptm.h"
 #define LF_TLS                                   // (common.cuh's default: one fold a process)
+#include "af3/src/pdb_template_index.h"
 #include "af3_ofold_template_extract.inc"
 
 namespace fs = std::filesystem;
@@ -293,6 +294,10 @@ int main() {
       const std::vector<float> bx = coordinates(big), bp = confidences(big);
       expectFolds(on + "with atom 1001 of 1002 (x = 1, y = 1)",
                   write(record(1, 0) + record(2, 1001) + "END\n", big, filled(1, bx, bp, 0) + filled(2, bx, bp, 1001) + "END\n"));
+      expectFolds(on + "with decimal exponent and padding",
+                  write(record(1, "    0e+0", "  +1e0  ") + "END\n", A, filled(1, x, p, 1) + "END\n"));
+      expectJobFails(on + "with low field equal to 1000",
+                     write(record(1, "   0.000", "1000.000"), big), "pdb.template");
       fs::remove(pdb);
       expectJobFails(on + "missing", serve(dir, [&] { return writePdb(w, dir, A, ""); }), "pdb.template");
     }
@@ -309,6 +314,13 @@ int main() {
       {"index columns that are not numbers", record(2, "     abc", "     xyz")},
       {"index columns that are blank", record(2, "        ", "        ")},
       {"an index column with a number and then text", record(2, "   0.0x0", "   1.000")},
+      // Each would select an in-range atom if parsed with strtod and rounded.
+      {"a hexadecimal high field", record(2, "    +0X0", "   1.000")},
+      {"a hexadecimal low field", record(2, "   0.000", "   0x1p0")},
+      {"a fractional low field", record(2, "   0.000", "   1.125")},
+      {"a low field cut short by NUL", record(2, "   0.000", std::string("1\0abcdef", 8))},
+      {"a negative low field borrowing from x", record(2, "   1.000", "-999.000")},
+      {"a high field below double range", record(2, "  1e-400", "   1.000")},
       {"an index that is nan", record(2, "     nan", "   1.000")},
       {"an index that is inf", record(2, "     inf", "   1.000")},
     };

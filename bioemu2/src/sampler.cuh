@@ -19,6 +19,7 @@
 // (and their companions) after the step. Neither is implemented here; a null hook is the plain sampler.
 #pragma once
 #include "../../af3/src/kshard.h"
+#include "../../af3/src/pdb_template_index.h"
 #include <cfenv>
 #include <random>
 #include "denoise_call.cuh"
@@ -765,15 +766,6 @@ struct PdbTemplate {
   bool loaded = false;
 };
 
-inline bool pdbIndexField(const std::string& field, double& v) {
-  if (field.find_first_of("xX") != std::string::npos) return false;     // (strtod reads 0x10 as 16: another atom)
-  char* end = nullptr;
-  v = std::strtod(field.c_str(), &end);
-  if (end == field.c_str()) return false;
-  while (*end && std::isspace((unsigned char)*end)) ++end;
-  return !*end && std::isfinite(v) && std::fabs(v) <= 1e9;
-}
-
 inline PdbTemplate loadPdbTemplate(const std::string& templatePath) {
   std::ifstream in(templatePath);
   if (!in) lfFailJob("no " + templatePath + " (cpp/featurise/bioemu2-featurise writes it)");
@@ -782,10 +774,9 @@ inline PdbTemplate loadPdbTemplate(const std::string& templatePath) {
   std::string line;
   while (std::getline(in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
-      double hi = 0, lo = 0;
-      if (!pdbIndexField(line.substr(30, 8), hi) || !pdbIndexField(line.substr(38, 8), lo))
+      int64_t atom;
+      if (!lfpdb::templateAtomIndex(line, atom))
         lfFailJob("BioEmu2: pdb.template has non-finite or out-of-range atom index");
-      const int64_t atom = (int64_t)llround(hi) * 1000LL + (int64_t)llround(lo);
       t.slots.push_back({t.text.size() + 30, atom});
     }
     t.text.append(line);
