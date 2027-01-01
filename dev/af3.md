@@ -3607,6 +3607,41 @@ So there is no single figure for this option on a model. `8g86` alone would put 
 -1.60% measured for level 1 on Mol-1 at 320 and 448; `8jgg` alone would put it level with that, and
 level 1's own figures held within 0.14 points across four workloads.
 
+Five Protenix-2 targets, with the reference arm profiled at full settings so the kernel's real share
+is in view rather than its load-time launch count:
+
+| target | DNA | share of GPU | calls | ms/call | trunk gain |
+|---|---:|---:|---:|---:|---:|
+| `8g86` | 2 | 11.9% | 1,149 | 6.283 | **-3.675%** |
+| `8wt6` | 4 | 11.7% | 22,206 | 0.662 | -1.683% |
+| `8oja` | 2 | 12.7% | 9,192 | 1.619 | -1.148% |
+| `8jgg` | 0 | 11.8% | 6,869 | 1.162 | -0.812% |
+| `8vyl` | 0 | 12.5% | 1,149 | 3.839 | -0.534% |
+
+**`gridIn16RegFused80K<256>` holds 11.7 to 12.7% of GPU time on every one of them** -- flat to a
+single point -- while replacing it saves between 0.534 and 3.675% of trunk. So the amount of the
+kernel is not the variable, and neither is anything else obvious:
+
+```
+kernel share        flat at 11.7-12.7%, explains nothing
+work per launch     8vyl has the second highest at 3.84 ms/call and the smallest gain
+call count          8vyl matches 8g86 exactly at 1,149 and sits at the opposite end of the range
+token count         1,840 and 1,838 fall either side of 1,348
+chain count         8oja has 2 and beats both 6-chain jobs
+chain length        8vyl is shortest at 147 residues and gains least
+DNA or RNA present  separates all five, 3 against 2, no overlap -- and has no mechanism here
+```
+
+What is left is that the gain varies in how much the substitution helps per unit of that kernel's
+time, from -0.309 to -0.043 points of trunk per point of share, rather than in how much of the kernel
+there is. That is a question about what `gridInFullI8K<256>` does to its inputs rather than about
+scheduling, and a timing harness cannot reach it. A distribution-dependent quantisation error, with
+nucleic-acid tokens carrying a different distribution, would fit every row above; nothing here
+establishes it.
+
+`8g86`'s -3.675% is four reps over two independent runs and is the only row worth quoting without a
+caveat. `8vyl`'s effect is the size of its own drift on one of its reps and `8oja` is a single rep.
+
 Both change the output -- `583118b8..` to `f658219a..` for Protenix-2 and `889efcbe..` to `eb0563f9..`
 for Chai-1, full settings at seed 50 with both arms written to one path, so the CIF basename is not
 the cause. So these are approximations and a timing alone does not settle one. One target, one length
