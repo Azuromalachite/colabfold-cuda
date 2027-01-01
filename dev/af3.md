@@ -3642,3 +3642,35 @@ baseline calls. The baseline specializes the transpose at compile time.
 The new path handles it during normalization. [`launchFullImpl`](../af3/src/gridin_wide_ada_tu.cu)
 can split a chunk again to fit scratch space and can make an extra bias
 pass when the first outer chunk covers fewer than all rows.
+
+## Ada triangle products on Protenix-2 and Chai-1
+
+[HOMIE, #2204](https://github.com/sokrypton/colabfold-cuda/pull/2204) compared
+`LF_TRI_LIVE_PROD_SM89` off and on using a 450 W RTX 4090 with 128 SMs,
+CUDA repository `3d55a56f8` and C++ `ac7fec7ef`. Both arms used
+`--fp8 --approx=2 --recycles=10 --samples=5 --steps=200 --seed=50`.
+Each repetition used a fresh process per slot, warmed before measuring,
+in the order off, on, on, off. The pooled change compares the sum of all
+four on times to the sum of all four off times.
+
+| Model | Input | Tokens | Change in each repetition | Pooled change | Output |
+|---|---|---:|---:|---:|---|
+| Protenix-2 | [8vyl](https://github.com/sokrypton/colabfold-cuda/pull/2142#issuecomment-8274779303) | 1,033 | −1.586%, −1.600% | −1.593% | Same bytes |
+| Protenix-2 | [8wt6](https://github.com/sokrypton/colabfold-cuda/pull/2142#issuecomment-8274999811) | 1,838 | −1.557%, −1.572% | −1.564% | Same bytes |
+| Chai-1 | [8g86](https://github.com/sokrypton/colabfold-cuda/pull/2142#issuecomment-8275320945) | 1,348 | +0.001%, −0.021% | −0.010% | Unreported |
+
+The Protenix-2 times cover the trunk. At 1,033 tokens the [largest memory reading](https://github.com/sokrypton/colabfold-cuda/pull/2142#issuecomment-8275061421)
+was 18,778 MiB on both arms, sampled every 0.5 s during the fold.
+Chai-1 used the ESM2 weights. Its two off times changed by +0.262% and
+−0.276% within the respective repetitions, larger than the apparent gain.
+
+The switch acts on the triangle multiplication. The hidden units of the
+pair transition are counted separately. [liveunits.cuh](../af3/src/liveunits.cuh)
+records a product count and a padded width `K` for each shortened triangle.
+It rounds the product count plus two places for the centre norm up to a
+multiple of 64. The [8-bit path](../af3/src/pairtrack.cuh) can omit products
+between that count and `K` when `K < C`. With no shortening,
+[the two counts](../af3/src/liveplanes.cuh) both default to `C`.
+Use `LF_LIVE_UNITS_LOG` to check those counts on a new set of weights.
+The two Protenix-2 lengths give similar savings. Neither measures the
+gain on Mol-1 or OpenDDE.
