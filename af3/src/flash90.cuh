@@ -57,6 +57,13 @@ inline LF_TLS int PV8_E5_FROM = 0;           // ...and the token count it starts
 #if LF_P2_PV8_E5
 inline LF_TLS bool PV8_E5_P2_DENSE = false;
 #endif
+#ifndef LF_P2_BHINT16
+#define LF_P2_BHINT16 0
+#endif
+#if LF_P2_BHINT16
+static_assert(LF_P2_BHINT16 == 1, "LF_P2_BHINT16 must be 0 or 1");
+inline LF_TLS bool P2_BHINT16_MODEL = false;
+#endif
 // The half-precision sums refused for a model whose folds overflow them as a rule: af3.cu sets it.
 inline bool PV_HACC_REFUSED = false;
 #if LF_FL64_SEER_H8
@@ -3668,6 +3675,10 @@ inline void runGated16(const half* qkvg, const half* bias, int stride, void* out
   }
   p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads }, { (uint64_t)stride * 2, (uint64_t)n * stride * 2 },
                  { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(n > 1024 || (sparseCall && (LF_FL_SEER_L2 & 1)) ? 0 : 3));
+#if LF_P2_BHINT16
+  // Different row groups read the same bias tiles. Leave the tensor map's promotion policy alone.
+  p.bHint = P2_BHINT16_MODEL && p.approx && !sparseCall && heads == 8 && n >= 768 && n <= 1024;
+#endif
   launchStreamRows16_4x4TU(p, sms, (n - 1) % BK + 1, rowHeads, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
 }
 #endif

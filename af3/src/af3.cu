@@ -1255,6 +1255,10 @@ static int foldMain(int argc, char** argv) {
     fl90::PV8_E5_P2_DENSE = m == "protenix2" && proc().fp8Asked && fp8Asked90() &&
                              approxAllowed(2) && !sparseAllowed();
 #endif
+#if LF_P2_BHINT16
+    fl90::P2_BHINT16_MODEL = m == "protenix2" && launchWorld == 1 && fast && proc().noFp8 && !proc().f32 &&
+                            proc().approx == 2 && !sparseAllowed() && ccOf() == 90;
+#endif
     fl90::SEER_JOINT_MODEL = LF_FL_SEER_JOINT && (((LF_FL_SEER_JOINT_MODELS & 1) && m == "openbind0") || ((LF_FL_SEER_JOINT_MODELS & 2) && m == "boltz2") ||
                                                   ((LF_FL_SEER_JOINT_MODELS & 4) && m == "rosettafold3"));
     fl90::VSMOOTH_MODEL_ON = (m == "openbind0" ||        // (Boltz-2 too, and RoseTTAFold3 once scored: vsmooth_b2_rf3.h)
