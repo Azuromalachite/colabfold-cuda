@@ -469,3 +469,42 @@ lines correctly. It is **what you replaced** -- every stub, in both directions:
 
 A demonstration is an instrument like any other, and this one fails toward accusing a colleague of
 a bug that cannot happen -- the most expensive direction, because they will go looking for it.
+
+## Mechanism 8: the output file carries the output filename
+
+The seven above are about comparing *binaries*. This one bites the other half of a parity check --
+comparing what two builds *produce* -- and like mechanism 7 it fails toward manufacturing a
+difference and handing it to an author.
+
+`cf-af3`'s `.cif` carries the entry id, and the entry id comes from `--out`. So two runs written to
+two paths differ no matter what the builds did:
+
+```
+< data_pA            < _entry.id 'pA'
+> data_pB            > _entry.id 'pB'
+
+4 differing lines out of 4,094 -- all of them the entry id
+```
+
+Writing each arm to its own file is the obvious thing to do, and it is what makes the comparison
+useless. I did it while checking an opt-in PR's exclusion claim, saw both excluded models
+"differing" between arms, and was a step from reporting the author's exclusions broken. The repeats
+differed too, so I then nearly posted that `cf-af3` is non-deterministic on sm_89. Both conclusions
+were my filenames.
+
+The fix is one line: **write every arm to the same path**, hashing between runs.
+
+```bash
+for a in off on; do
+  "$bin_$a" ... --out="$tmp/same.cif"; sha256sum "$tmp/same.cif"
+done
+```
+
+With that, the same check came back byte-identical on both models, and the determinism control --
+same binary, same path, twice -- reproduced exactly.
+
+The general form is worth stating, because `.cif` is not the only output with this property: **any
+field derived from the invocation rather than the computation breaks a file comparison.** Names,
+paths, timestamps, seeds echoed into a header, a run id. Before trusting a difference between two
+output files, look at the differing lines. Four out of four thousand, all in the header, is not a
+numerical result -- it is the harness leaking into the data.
