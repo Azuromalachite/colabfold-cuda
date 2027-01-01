@@ -332,12 +332,11 @@ inline bool triF16Ab() { return LF_TRI_F16_AB && TRI_F16_AB_MODEL && ccOf() == 7
 // `abd`/`cd` are the operands' and the product's element types.  Both default to bf16, so every existing
 // caller is unchanged; they travel together because cuBLAS offers no f16-operand/bf16-product pair.
 // H100 and H200 (sm_90, 128 SMs or more), a square 16-bit product of more than 128 planes (the 256-channel triangle contraction at every
-// length): the tile is timed once per shape on the call's own operands instead of read from a table. Every zero-workspace, unsplit offer
-// cuBLASLt makes for the batch is run against the plan above (a tri16At tile, the first single-matrix offer, or cuBLAS's own pick), and
-// the fastest by more than 1% is kept. Unsplit offers all sum k in the same order: on cuBLASLt 13.0.2 every offer at every such shape from
-// 200 to 2,048 writes the same bytes (ltb6, both directions), so which one wins changes only the time. The first call outside a graph
-// capture does it (one warm-up and the least of two runs an offer: ~0.1 s a shape at 1,000 tokens, ~0.6 s at 2,048, once a process).
-// LF_TRI16_TUNE=0 in the environment: the plan as it was.
+// length): the plan is checked once per shape on the call's own operands, against cuBLAS's own pick and every zero-workspace, unsplit
+// offer cuBLASLt makes for the batch, and replaced only by one that is far ahead and stays ahead at the card's power limit (tunedPick).
+// Unsplit offers all sum k in the same order: on cuBLASLt 13.0.2 every offer at every such shape from 200 to 2,048 writes the same
+// bytes (ltb6, both directions), so which one runs changes only the time. The first call outside a graph capture does it, once a
+// process. LF_TRI16_TUNE=0 (a define, or in the environment): the plan as it was.
 #ifndef LF_TRI16_TUNE
 #define LF_TRI16_TUNE 1
 #endif
@@ -345,6 +344,52 @@ inline LF_TLS bool TRI16_FLAT = false;     // (set by triContractBf16 around a f
 inline bool tri16TuneOn() {
   static const bool on = [] { const char* e = getenv("LF_TRI16_TUNE"); return LF_TRI16_TUNE && !(e && e[0] == '0') && ccOf() == 90 && gemm16Sms() >= 128; }();
   return on;
+}
+// The timed pick (the tri16 and tri8 tuners). run(i) enqueues one call of candidate i (-1: the incumbent) and says whether it ran.
+// A burst (one warm-up, the least of two runs) finds the candidates 10% or more ahead of the incumbent; the best two of those must then
+// stay 8% ahead in steady 150 ms windows, alternating with it after 300 ms of warm-up. A burst alone misjudges a tile the card's power
+// limit slows: 16-bit tile 29 at 2,560 NT is 3.5% ahead in a burst and 46% behind in steady windows, and the fold agrees (+6.2%); the
+// steady windows rank every case timed (1,232 to 2,560) as the fold does. So only a plan that is far behind is replaced - 16-bit
+// 1,936 TN's first offer (tile 467) runs 42% behind cuBLAS's own pick. Returns the candidate to keep, or -1.
+template <class Run> inline int tunedPick(int n, Run&& run, float* inc = nullptr, float* gain = nullptr) {
+  cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+  auto burst = [&](int i) {
+    float t = 1e30f;
+    for (int r = 0; r < 3; ++r) {
+      CK(cudaEventRecord(e0, STREAM));
+      if (!run(i)) return 1e30f;
+      CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
+      float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+      if (r) t = std::min(t, ms);
+    }
+    return t;
+  };
+  auto window = [&](int i, float ms) {
+    int calls = 0; float el = 0;
+    CK(cudaEventRecord(e0, STREAM));
+    while (el < ms) {
+      run(i); run(i); calls += 2;
+      CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1)); CK(cudaEventElapsedTime(&el, e0, e1));
+    }
+    return el / calls;
+  };
+  const float b0 = burst(-1);
+  std::vector<std::pair<float, int>> fast;
+  for (int i = 0; i < n; ++i) { const float t = burst(i); if (t < 0.9f * b0) fast.push_back({t, i}); }
+  std::sort(fast.begin(), fast.end());
+  int pick = -1; float best = 0.92f;
+  if (!fast.empty()) {
+    window(-1, 300.f);
+    for (size_t c = 0; c < fast.size() && c < 2; ++c) {
+      float a = 0, b = 0;
+      for (int w = 0; w < 6; ++w) { const float t = window(w & 1 ? fast[c].second : -1, 150.f); if (w >= 2) (w & 1 ? b : a) += t; }
+      if (b / a < best) { best = b / a; pick = fast[c].second; }
+    }
+  }
+  CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+  if (inc) *inc = b0;
+  if (gain) *gain = pick >= 0 ? best - 1.f : 0.f;
+  return pick;
 }
 LF_ONCE_H void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn, int k, float alpha,
                       const void* A, int lda, long long sA, const void* B, int ldb, long long sB,
@@ -516,43 +561,29 @@ LF_ONCE_H void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int 
           fits = cublasLtMatmulAlgoCapGetAttribute(&res[i].algo, tcap[j], &al[nok][j], sizeof(uint32_t), &sz) == CUBLAS_STATUS_SUCCESS;
         if (fits && on(A, al[nok][0]) && on(B, al[nok][1]) && on(Cm, al[nok][2]) && on(Cm, al[nok][3])) ok[nok++] = i;
       }
-      cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-      // (ms: one warm-up, then the least of two runs - the second only for a candidate within 10% of the best so far)
-      float best = 1e30f;
-      auto time = [&](const cublasLtMatmulAlgo_t* a) {
-        float t = 1e30f;
-        for (int r = 0; r < 3; ++r) {
-          CK(cudaEventRecord(e0, STREAM));
-          if (a) { if (cublasLtMatmul(lt, pt.op, &alpha, A, pt.la, B, pt.lb, &zero, Cm, pt.lc, Cm, pt.lc, a, nullptr, 0, STREAM) != CUBLAS_STATUS_SUCCESS) return 1e30f; }
-          else CB(cublasGemmStridedBatchedEx(H, ta, tb, m, nn, k, &alpha, A, abd, lda, sA, B, abd, ldb, sB, &zero, Cm, cd, ldc, sC, batch,
-                                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-          CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
-          float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
-          if (r) t = std::min(t, ms);
-          if (r == 1 && t > 1.1f * best) break;
-        }
-        return t;
-      };
       // The incumbent is what this call ran before: the plan above, a flat plane's first offer (triContractBf16), or cuBLAS's own
-      // pick. Every other candidate, cuBLAS's own pick included, must beat it by 1%.
+      // pick. The candidates: cuBLAS's own pick (unless it is the incumbent) and every other offer that can run here.
       const bool had = pt.ok && on(A, pt.al[0]) && on(B, pt.al[1]) && on(Cm, pt.al[2]) && on(Cm, pt.al[3]);
       const int inc = had ? -2 : TRI16_FLAT && nok ? 0 : -1;     // -2: the plan, -1: cuBLAS's own, else ok[] index
-      best = time(inc == -2 ? &pt.algo : inc == -1 ? nullptr : &res[ok[inc]].algo);
-      const float was = best; int pick = inc;
-      if (inc != -1) { const float t = time(nullptr); if (t < 0.99f * best) { best = t; pick = -1; } }
-      for (int c = 0; c < nok; ++c) {
-        if (c == inc) continue;
-        const float t = time(&res[ok[c]].algo);
-        if (t < 0.99f * best) { best = t; pick = c; }
-      }
-      CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+      std::vector<int> cand;                                       // -1: cuBLAS's own, else ok[] index
+      if (inc != -1) cand.push_back(-1);
+      for (int c = 0; c < nok; ++c) if (c != inc) cand.push_back(c);
+      auto launch = [&](int c) {
+        if (c == -2) return cublasLtMatmul(lt, pt.op, &alpha, A, pt.la, B, pt.lb, &zero, Cm, pt.lc, Cm, pt.lc, &pt.algo, nullptr, 0, STREAM) == CUBLAS_STATUS_SUCCESS;
+        if (c == -1) return cublasGemmStridedBatchedEx(H, ta, tb, m, nn, k, &alpha, A, abd, lda, sA, B, abd, ldb, sB, &zero, Cm, cd, ldc, sC, batch,
+                                                       CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+        return cublasLtMatmul(lt, pt.op, &alpha, A, pt.la, B, pt.lb, &zero, Cm, pt.lc, Cm, pt.lc, &res[ok[c]].algo, nullptr, 0, STREAM) == CUBLAS_STATUS_SUCCESS;
+      };
+      float was = 0, gain = 0;
+      const int w = tunedPick((int)cand.size(), [&](int i) { return launch(i < 0 ? inc : cand[i]); }, &was, &gain);
+      const int pick = w < 0 ? inc : cand[w];
       if (pick == -1) pt.ok = false;
       else if (pick >= 0) { pt.algo = res[ok[pick]].algo; for (int j = 0; j < 4; ++j) pt.al[j] = al[pick][j]; pt.ok = true; }
       if (proc().mem) {
         uint32_t tile = 0; size_t sz = 0;
         if (pt.ok) cublasLtMatmulAlgoConfigGetAttribute(&pt.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
-        fprintf(stderr, "  bf16 %s %d ld %d x%d: %s%u %.3f ms (was %s %.3f)\n", ta == CUBLAS_OP_T ? "TN" : "NT", m, lda, batch,
-                pt.ok ? "tile " : "cuBLAS's own", pt.ok ? tile : 0u, best, inc == -2 ? "plan" : inc == -1 ? "cuBLAS's own" : "first offer", was);
+        fprintf(stderr, "  bf16 %s %d ld %d x%d: %s%u, steady %+.1f%% (was %s, %.3f ms a call)\n", ta == CUBLAS_OP_T ? "TN" : "NT", m, lda,
+                batch, pt.ok ? "tile " : "cuBLAS's own", pt.ok ? tile : 0u, 100.f * gain, inc == -2 ? "plan" : inc == -1 ? "cuBLAS's own" : "first offer", was);
       }
     }
 #endif
