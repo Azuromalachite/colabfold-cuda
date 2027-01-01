@@ -4,6 +4,7 @@
 // fast path takes TF32 in cuBLAS. Shared infrastructure - the model file, scratch, cuBLAS - is af3's, and the
 // LayerNorm and SwiGLU kernels are ef2's.
 #pragma once
+#include "glu90.h"
 #include "../../af3/src/kshard.h"
 #include "../../ef2/src/ops.cuh"
 #include "../../af3/src/flash.cuh"     // (ldsm4, mma16816: s2qAtomSwigluK)
@@ -1436,7 +1437,15 @@ inline void transitionHalf(const float* x, const half* xh, float* out, size_t ro
   int lx = ldx ? ldx : C;
   // (fc1 | fc2's output in f16: the SwiGLU reads it once and it is the widest tensor of the layer - written f32 it was
   // 9 ms of an 82 ms step at 494 tokens)
+#if LF_BE2_GLU_SM90
+  const bool tryGlu90 = !plain && useInterleaved8 && hopperKernels() &&
+                        be2_glu90::isAligned16Ptr(w12) && (!xh || be2_glu90::isAligned16Ptr(xh)) &&
+                        be2_glu90::canDispatch(std::min(rows, chunk), C, I) &&
+                        be2_glu90::ready(capturingNow());
+  half* h12 = (plain || tryGlu90) ? nullptr : scratch<half>("be2.tr.h12", std::min(rows, chunk) * 2 * I);
+#else
   half* h12 = plain ? nullptr : scratch<half>("be2.tr.h12", std::min(rows, chunk) * 2 * I);
+#endif
   __nv_bfloat16* g = scratch<__nv_bfloat16>("be2.tr.g", std::min(rows, chunk) * I);
   for (size_t r0 = 0; r0 < rows; r0 += chunk) {
     size_t r = std::min(chunk, rows - r0);
@@ -1453,6 +1462,14 @@ inline void transitionHalf(const float* x, const half* xh, float* out, size_t ro
       linearPre<half>(reinterpret_cast<const half*>(g), w3h, out + r0 * Co, r, I, Co, residual ? 1.f : 0.f, 0, 64.f);
       continue;
     }
+#if LF_BE2_GLU_SM90
+    if (tryGlu90 && be2_glu90::launch(xChunk, w12, reinterpret_cast<half*>(g), r, C, I, capturingNow(), STREAM)) {
+      const half* w3h = halfMirror<half>(w("fc3/weight"), (size_t)Co * I);
+      linearPre<half>(reinterpret_cast<const half*>(g), w3h, out + r0 * Co, r, I, Co, residual ? 1.f : 0.f, 0, 64.f);
+      continue;
+    }
+    if (!h12) h12 = scratch<half>("be2.tr.h12", std::min(rows, chunk) * 2 * I);
+#endif
     {
       const float one = 1.f, zero = 0.f;
       gemmTN(w12, xChunk, CUDA_R_16F, h12, CUDA_R_16F, r, C, 2 * I, one, zero, 2 * I);
