@@ -3472,6 +3472,75 @@ __global__ void msaWeightsK(const float* flat, const float* keyMask, float* w, i
 #else
 ;
 #endif
+// ORBIT's eight-value row for the generic 16-bit MSA weights. The 32-thread
+// path, float output, and the separate Hopper PWA kernels stay as they were.
+#ifndef LF_MSA_WEIGHTS_REG8
+#define LF_MSA_WEIGHTS_REG8 0
+#endif
+#if LF_MSA_WEIGHTS_REG8 != 0 && LF_MSA_WEIGHTS_REG8 != 1
+#error "LF_MSA_WEIGHTS_REG8 must be 0 or 1"
+#endif
+#if LF_MSA_WEIGHTS_REG8
+// Same four-warp reduction as msaWeightsK. Each thread keeps at most eight logits, then their exponentials.
+__global__ void msaWeightsReg8K(const float* flat, const float* keyMask, int n, int heads, int rows,
+                               bool headMajor, half* outT, int ldw)
+#if LF_OWN(0)
+{
+  const size_t rowId = blockIdx.x;
+  const int R = rows ? rows : n;
+  const int h = (int)(rowId / R), i = (int)(rowId % R);
+  const float* fl = flat + (headMajor ? rowId * n : (size_t)i * n * heads + h);
+  const int stride = headMajor ? 1 : heads;
+  __shared__ float red[8];
+  float mx = -INFINITY, rv[8];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    int j = threadIdx.x + k * 128;
+    if (j < n) {
+      float v = fl[(size_t)j * stride] + 1e9f * (keyMask[j] - 1.f);
+      rv[k] = v; mx = fmaxf(mx, v);
+    }
+  }
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
+  __syncthreads();
+  mx = fmaxf(fmaxf(red[0], red[2]), fmaxf(red[1], red[3]));
+  float s = 0;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    int j = threadIdx.x + k * 128;
+    if (j < n) { float e = expf(rv[k] - mx); rv[k] = e; s += e; }
+  }
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  if ((threadIdx.x & 31) == 0) red[4 + (threadIdx.x >> 5)] = s;
+  __syncthreads();
+  float inv = 1.f / ((red[4] + red[6]) + (red[5] + red[7]));
+  half* oT = outT + rowId * ldw;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    int j = threadIdx.x + k * 128;
+    if (j < ldw) oT[j] = j < n ? fromF<half>(rv[k] * inv) : fromF<half>(0.f);
+  }
+}
+#else
+;
+#endif
+#endif
+template <class T>
+inline void launchMsaWeightsOut(const float* flat, const float* keyMask, float* w, int n, int heads,
+                                int rows, bool headMajor, T* outT, int ldw) {
+  const unsigned grid = (unsigned)((size_t)heads * (rows ? rows : n));
+#if LF_MSA_WEIGHTS_REG8
+  if constexpr (std::is_same_v<T, half>) {
+    if (n > 256 && n <= ldw && ldw <= 128 * 8) {
+      msaWeightsReg8K<<<grid, 128, 0, STREAM>>>(flat, keyMask, n, heads, rows, headMajor, outT, ldw);
+      return;
+    }
+  }
+#endif
+  const size_t dyn = n > 256 && n <= 4096 ? n * sizeof(float) : 0;
+  msaWeightsK<T><<<grid, (n <= 256 ? 32 : 128), dyn, STREAM>>>(flat, keyMask, w, n, heads, rows, headMajor, outT, ldw);
+}
 // (a WARP a token, a lane every 32nd row: a thread a token walked the S rows one dependent load after another - 0.26 ms a
 // call with 7,721 rows, 4.2 ms of a Boltz-2 fold for n floats. The same maximum, so the same bits)
 __global__ void keyMaskK(const float* msaMask, float* keyMask, int S, int n)
@@ -3675,7 +3744,7 @@ void msaAttentionSharded(Trunk& t, const std::string& pre) {
     if constexpr (std::is_same_v<T, float>)
       msaWeightsK<<<(unsigned)(heads * ni), (n <= 256 ? 32 : 128), 0, STREAM>>>(flat, keyMask, w, n, heads, ni, headMajor);
     else
-      msaWeightsK<T><<<(unsigned)(heads * ni), (n <= 256 ? 32 : 128), (n > 256 && n <= 4096 ? n * sizeof(float) : 0), STREAM>>>(flat, keyMask, w, n, heads, ni, headMajor, wT, ldw);
+      launchMsaWeightsOut(flat, keyMask, w, n, heads, ni, headMajor, wT, ldw);
   }
   int Sc = (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * Wd)));
   T* vg = scratch<T>("msaatt.vg", 2 * (size_t)Sc * n * Wd);
@@ -3916,7 +3985,7 @@ bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     // could only take the GEMM below on its align-1 kernels (261 tokens: 0.27 ms a call, sm75's own kernel)
     ldw = (n + 7) / 8 * 8;
     T* wh = scratch<T>("msaatt.wh", (size_t)heads * n * ldw);
-    msaWeightsK<T><<<(unsigned)(heads * n), (n <= 256 ? 32 : 128), (n > 256 && n <= 4096 ? n * sizeof(float) : 0), STREAM>>>(flat, keyMask, w, n, heads, 0, headMajor, wh, ldw);
+    launchMsaWeightsOut(flat, keyMask, w, n, heads, 0, headMajor, wh, ldw);
     wT = wh;
   }
   int Sc = blocked ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * std::max(Wd, Cm)))) : S;
