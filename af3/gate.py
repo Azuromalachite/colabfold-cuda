@@ -87,7 +87,7 @@ def ofold_template_job(seq, a3m):
     return path
 
 
-def cases(only=None):
+def cases(only=None, *, select=None):
     crystal_5caj = os.path.join(FIX, "5caj-crystal.pdb")
     crystal_1brs = os.path.join(FIX, "1brs-crystal.pdb")
     out = []
@@ -201,6 +201,8 @@ def cases(only=None):
             if name not in valid:
                 sys.exit(f"unknown --only selection {name!r}. Choose from {', '.join(sorted(valid))}")
         out = [case for case in out if case[0] in only or case[1] in only]
+    if select is not None:  # scratch_proof validates case names and skipped models against the full list
+        out = select(out)
     # Resolve generated inputs only after validation and filtering. The OFold job runs zstd and writes to TMP.
     return [(name, model, inputs() if callable(inputs) else inputs, *rest)
             for name, model, inputs, *rest in out]
