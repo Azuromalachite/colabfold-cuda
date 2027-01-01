@@ -265,7 +265,7 @@ esmcFaWmma64Sm70K(const __half* __restrict__ qkvg, __half* __restrict__ out,
 ;
 #endif
 
-// Per-device TLS readiness cache checking Volta sm_70 + ptxVersion >= 70.
+// Per-device TLS readiness cache verifying actual ordinal is sm_70 and loaded binary matches sm_70.
 inline bool ready() {
   static LF_TLS int cachedDev = -1;
   static LF_TLS bool cachedOk = false;
@@ -274,13 +274,19 @@ inline bool ready() {
   if (dev == cachedDev) return cachedOk;
   cachedDev = dev;
   cachedOk = false;
-  if (ccOf() != 70) return false;
+  int maj = 0, minr = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  if (maj != 7 || minr != 0) return false;
   cudaFuncAttributes attr{};
   if (cudaFuncGetAttributes(&attr, esmcFaWmma64Sm70K) != cudaSuccess) {
     cudaGetLastError();
     return false;
   }
-  cachedOk = (attr.ptxVersion >= 70);
+  cachedOk = (attr.binaryVersion == 70);
   return cachedOk;
 }
 
