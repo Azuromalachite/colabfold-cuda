@@ -67,7 +67,7 @@ def reaches(path, provider):
 
 
 def scan(root, ports, names, provider):
-    use = re.compile(r"\blf::(?:detail::)?(" + "|".join(map(re.escape, names)) + r")\b")
+    use = re.compile(r"\blf::(?:detail::)?(?:" + "|".join(map(re.escape, names)) + r")\b")
     rows = []
     for port in ports:
         base = os.path.join(root, port)
@@ -141,7 +141,7 @@ def main(argv):
         print()
     for path, used, _ in missing:
         print("%s: calls %s but %s is not reachable from its own includes"
-              % (path, ", ".join("lf::" + u for u in used), PROVIDER))
+              % (path, ", ".join(used), PROVIDER))
         print("  add  #include \"<relative path>/cpp/featurise/%s\"  to this file" % PROVIDER)
     print("checked %d file(s) against %d helper(s): %d reach %s, %d do not"
           % (len(rows), len(names), len(rows) - len(missing), PROVIDER, len(missing)))
