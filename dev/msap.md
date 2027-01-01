@@ -123,8 +123,12 @@ bytes for this layout even if two input stages need only 32,768.
 
 [Ada reserves 1 KiB per block and has up to 100 KiB per SM](https://docs.nvidia.com/cuda/ada-tuning-guide/index.html).
 Shared memory alone limits the five-stage version to one block. Both
-shorter rings fit two by this calculation. Actual occupancy and runtime
-need a profile. Shortening the ring also reduces the prefetch distance.
+shorter rings fit two by this calculation. Moving from three stages to
+two saves 28,672 bytes per two blocks. Cutting another stage saves
+nothing while the output still uses this layout. Change both the ring
+and the launch allocation in any experiment. Check the dynamic bytes
+at launch and separate the two output types in the profile. A shorter
+ring also reduces the prefetch distance.
 
 Separate full and tail launches in a trace. At length 512 one chunk
 launches 8,192 blocks. At 513 the first 511 rows launch 10,220 blocks

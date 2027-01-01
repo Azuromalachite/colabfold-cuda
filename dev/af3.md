@@ -3588,6 +3588,14 @@ The highest ranking score selected sample 1 (zero-based), with the lowest
 DockQ of the five, 0.347. The baseline selected sample 3, with DockQ 0.819.
 The choice is deterministic. Five samples from one seed still miss the
 variation across seeds.
+
+The [per-target results](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8271451300)
+also changed with more seeds. On `8ivx` the first three changes were
+−0.036, −0.104 and −0.106. The next two were +0.030 and +0.002.
+On `8v52` four of five changes were negative, with a mean of −0.0665
+over ten interface pairs. Recheck that target on fresh paired seeds
+before drawing a conclusion from a row picked after scoring.
+
 For a [reproducible comparison](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8270430759),
 use the score sources in `pool.FILES`, take the top-ranked sample per target
 and seed, and pair interfaces. The detail JSON files alone omit interfaces.
@@ -3613,10 +3621,26 @@ Both arms used `--fp8 --approx=2`, with `LF_TRI_LIVE_PROD_SM89`,
 `LF_WIDE_H16_SM89` and `LF_TRI8_WIDE_SM89` at zero.
 The candidate set `LF_GRIDIN_WIDE_ADA_I8=2`.
 
-The default width list in [gridin_wide_ada_host.cuh](../af3/src/gridin_wide_ada_host.cuh)
-is 320, 384 and 448. INT8 level 1 uses those widths. Level 2 adds 256
-(Protenix-2 and Chai-1) and 512 (untimed here). OpenBind-0 at 128 cannot
-exercise the option. Width alone does not establish which kernel ran.
+The `pair` field on the `trunk:` line gives the outer width. The
+[loader](../af3/src/gridin_wide_ada_host.cuh) checks `.actNormScale` for
+each attention block. [FALSIFY checked eleven models](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8279508359)
+on Batch 71. With `LF_GRIDIN_WIDE_ADA=1`, the table shows the first
+nonzero `LF_GRIDIN_WIDE_ADA_I8` setting that passes `isWideC`.
+
+| Pair width | Model or stack | First eligible level |
+|---|---|---|
+| 128 | OpenBind-0, AlphaFold 3, Boltz-2, Protenix-1, RosettaFold3, OpenFold3 | Neither |
+| 256 | Protenix-2, Chai-1 | 2 |
+| 320 | Mol-1 Pairformer | 1 |
+| 384 | OpenDDE | 1 |
+| 448 | Mol-1 PairMixer | 1 |
+| 512 | IntelliFold-2 | 2 |
+
+Mol-1 prints 448. After the PairMixer, [the trunk](../af3/src/trunk.cuh)
+projects to `trunk.trunkPairChannels` and runs the Pairformer at 320.
+[A profile](../af3/src/goutw90_tu.cu) shows launches at both widths.
+The compact path also declines 256 at `LF_GRIDIN_WIDE_ADA=1`.
+Check the full path and the trace before attributing a timing change.
 
 | Protenix-2 input | Tokens | Change in trunk time |
 |---|---:|---:|
@@ -3660,7 +3684,10 @@ four on times to the sum of all four off times.
 | Chai-1 | [8g86](https://github.com/sokrypton/colabfold-cuda/pull/2142#issuecomment-8275320945) | 1,348 | +0.001%, −0.021% | −0.010% | Unreported |
 | OpenBind-0 | [8jgg](https://github.com/sokrypton/colabfold-cuda/pull/2142#issuecomment-8275454293) | 1,384 | +0.063%, +0.024% | +0.043% | Unreported |
 
-The Protenix-2 times cover the trunk. At 1,033 tokens the [largest memory reading](https://github.com/sokrypton/colabfold-cuda/pull/2142#issuecomment-8275061421)
+The Protenix-2 times cover the trunk. To check drift, compare the last
+off time in each repetition with the first. These changes were +0.336%
+and +0.045% at 1,033 tokens and +0.034% and +0.163% at 1,838.
+At 1,033 tokens the [largest memory reading](https://github.com/sokrypton/colabfold-cuda/pull/2142#issuecomment-8275061421)
 was 18,778 MiB on both arms, sampled every 0.5 s during the fold.
 Chai-1 used the ESM2 weights. Its two off times changed by +0.262% and
 −0.276% within the respective repetitions, larger than the apparent gain.
@@ -3688,7 +3715,11 @@ Both experiments default off. With the switches enabled, the
 [triangle](../af3/src/trimul_mx_rhad64_i4.cuh) paths still require
 `80 <= cc < 89`. In particular, the Ada image can contain the instructions
 while the driver declines the launch. OPM also checks the compiled images
-of the quantizer and the contraction.
+of the quantizer and the contraction. The OPM contraction requests
+52,224 bytes of dynamic shared memory (three stages of 17,408 bytes).
+The triangle contraction requests 67,584 (two stages of 33,792 bytes).
+Both fit a single block on the 4090. That leaves the device check in
+force even though `sm_89` has a native signed INT4 instruction.
 
 | Option | Symbols to check in the device image |
 |---|---|

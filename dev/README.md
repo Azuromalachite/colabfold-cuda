@@ -134,6 +134,13 @@ from speedup estimates.
 
 ## Which kernels did the switch change?
 
+[HOMIE’s #2205](https://github.com/sokrypton/colabfold-cuda/pull/2205)
+found a source filename in `strings` even when a disabled option
+contributed no device kernel. Check `cuobjdump -res-usage` on the actual
+executable. Record the architecture and image with each function name.
+If a name occurs in two images, taking the maximum register count
+across them can hide a change in one image or the loss of that image.
+
 Keep the raw symbols from both builds. Compare a second list grouped by
 demangled kernel name and template arguments, retaining the source unit
 when stripping compiler-generated anonymous namespace suffixes. Check
