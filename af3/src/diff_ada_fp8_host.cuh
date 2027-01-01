@@ -259,7 +259,11 @@ inline void prepareModel() {
     e.w8 = nullptr; e.wSc = nullptr;
   };
 #if LF_DIFF_ADA_F16ACC
+#if LF_DIFF_NORES_ADA_APPROX
+  const bool useF16Acc = !ffwOnly && readyF16Acc();
+#else
   const bool useF16Acc = readyF16Acc();
+#endif
 #endif
   // (no overflow flag: a weight that is not finite is stored as NaN and raises it where a fold uses it)
   const bool ok = cache.prepare(

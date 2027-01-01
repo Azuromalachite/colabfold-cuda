@@ -4,7 +4,8 @@
 //   - LF_DIFF_ADA_FP8=0    : off (emits an empty TU)
 //   - LF_DIFF_ADA_FP8=1    : default --fp8 mode (!allowApprox): Hybrid FP16 Q/K + exact FP32-accum E4M3 V/G, Out,
 //                            and fused Up+SwiGLU (2-branch & Boltz-2 3-branch) -> block-32 E4M3 -> Down
-//                            (--approx is untouched and continues using cuBLASLt fastAccum diffE8Lt)
+//                            (--approx continues using cuBLASLt fastAccum diffE8Lt unless opt-in
+//                             LF_DIFF_NORES_ADA_APPROX=1 enables FFN-only diff_ada_fp8 for noResidual models)
 //   - LF_DIFF_ADA_F16ACC=0 : default OFF; when =1 (on CUDA >= 12.8 and Consumer GeForce Ada sm_89 fmla32=1 only),
 //                            routes row-scaled GEMMs (V+G, Out,
 //                            Up+SwiGLU; never block-32 Down) through K_acc=64 FP8->FP16 two-level accumulation
