@@ -1436,11 +1436,14 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
         w.find("fc1") == std::string::npos && w.find("fc2") == std::string::npos) {
       bool isI4 = false;
       size_t wNeed = 0;
+      bool ran = false;
       if (esmc_i4r::canRunLinear(r.codes, r.scales32, g, (int)rows, in, out, esmc_i4r::state().curLayer, isI4, wNeed)) {
         const size_t rp = isI4 ? rows : (((rows + 7) / 8) * 8);
         const size_t nQ = rp * (size_t)(isI4 ? (in >> 1) : in);
         const size_t nC = isI4 ? 0 : (rp * (size_t)out);
-        const size_t sBytes = nQ + rp * sizeof(float) + nC * sizeof(int);
+        const size_t sBytes = esmc_i4r::scratchNeedBytes("esmc.i4r.q", nQ, sizeof(uint8_t)) +
+                              esmc_i4r::scratchNeedBytes("esmc.i4r.sx", rp, sizeof(float)) +
+                              (isI4 ? 0 : esmc_i4r::scratchNeedBytes("esmc.i4r.c32", nC, sizeof(int)));
         if (esmc_i4r::checkRoom(wNeed + sBytes)) {
           auto* qSc = scratch<uint8_t>("esmc.i4r.q", nQ, /*fatal=*/false);
           auto* sxSc = qSc ? scratch<float>("esmc.i4r.sx", rp, /*fatal=*/false) : nullptr;
@@ -1448,10 +1451,12 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
           if (qSc && sxSc && (isI4 || c32Sc) &&
               esmc_i4r::runLinear(H, STREAM, xh, r.codes, r.scales32, g, Y, (int)rows, in, out, beta, alpha,
                                   esmc_i4r::state().curLayer, qSc, sxSc, c32Sc, 0)) {
-            return;
+            ran = true;
           }
         }
       }
+      if (ran) return;
+      esmc_i4r::state().callsDecline++;
     }
 #endif
     __half* w16 = scratch<__half>("tower.w16", r.elements);
@@ -1903,7 +1908,10 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
             const size_t nQ = rp * (isI4 ? (maxK >> 1) : maxK);
             const size_t nC = isI4 ? 0 : (rp * maxN);
             const size_t nF1 = isI4 ? (R * (size_t)(2 * fEff)) : 0;
-            const size_t sBytes = nQ + rp * sizeof(float) + nC * sizeof(int) + nF1 * sizeof(float);
+            const size_t sBytes = esmc_i4r::scratchNeedBytes("esmc.i4r.q", nQ, sizeof(uint8_t)) +
+                                  esmc_i4r::scratchNeedBytes("esmc.i4r.sx", rp, sizeof(float)) +
+                                  (isI4 ? esmc_i4r::scratchNeedBytes("esmc.i4r.f1", nF1, sizeof(float))
+                                        : esmc_i4r::scratchNeedBytes("esmc.i4r.c32", nC, sizeof(int)));
             if (esmc_i4r::canRunFfn(r1.codes, r1.scales32, g1, r2.codes, r2.scales32, g2,
                                     (int)R, C, e.ffn, layer, sBytes)) {
               auto* qSc = scratch<uint8_t>("esmc.i4r.q", nQ, /*fatal=*/false);
@@ -1916,9 +1924,8 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
                                                  qSc, sxSc, c32Sc, f1Sc, 0);
               }
             }
-          } else {
-            esmc_i4r::state().callsDecline++;
           }
+          if (!i4rFfnDone) esmc_i4r::state().callsDecline++;
         }
       }
     }

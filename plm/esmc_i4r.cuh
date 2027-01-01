@@ -610,6 +610,14 @@ inline void effectiveDims(int K, int N, int layer, int kind, int& K_eff, int& N_
   }
 }
 
+inline size_t scratchNeedBytes(const char* name, size_t n, size_t elemSize) {
+  const std::string raw = SCRATCH_NS ? (std::string(SCRATCH_NS) + name) : std::string(name);
+  const std::string key = SCRATCH_NS ? raw : heldAs(raw);
+  auto it = SCRATCH.find(key);
+  if (it != SCRATCH.end() && it->second.second >= n * elemSize) return 0;
+  return std::max<size_t>(n, 1) * elemSize;
+}
+
 inline bool checkRoom(size_t needBytes) {
   if (needBytes == 0) return true;
   size_t freeB = 0, totalB = 0;
@@ -670,9 +678,9 @@ inline bool runLinear(cublasHandle_t H, cudaStream_t stream, const __half* xh,
   State& st = state();
   bool isI4 = false;
   size_t wNeed = 0;
-  if (!canRunLinear(q, sc, g, R, K, N, layer, isI4, wNeed)) { st.callsDecline++; return false; }
-  if (!qScratch || !sxScratch || (!isI4 && !ci32Scratch)) { st.callsDecline++; return false; }
-  if (!checkRoom(wNeed + scratchBytes)) { st.callsDecline++; return false; }
+  if (!canRunLinear(q, sc, g, R, K, N, layer, isI4, wNeed)) return false;
+  if (!qScratch || !sxScratch || (!isI4 && !ci32Scratch)) return false;
+  if (!checkRoom(wNeed + scratchBytes)) return false;
   const WKey key = makeKey(q, sc, g, K, N, layer, 0, isI4);
   const WEntry& we = ensureWeight(key, nullptr, nullptr, 0, K, N, stream);
   if (we.isI4) {
@@ -747,10 +755,9 @@ inline bool tryRunFfn(cublasHandle_t H, cudaStream_t stream, const __half* xnh,
   const int *kIdx1, *nIdx1, *kIdx2, *nIdx2;
   if (!canRunFfn(q1, sc1, g1, q2, sc2, g2, R, C, F, layer, scratchBytes,
                  &isI4, nullptr, &k1, &k2, &K1e, &N1e, &kIdx1, &nIdx1, &nh1, &K2e, &N2e, &kIdx2, &nIdx2, &nh2)) {
-    st.callsDecline++;
     return false;
   }
-  if (!qScratch || !sxScratch || (isI4 ? !fc1fScratch : !ci32Scratch)) { st.callsDecline++; return false; }
+  if (!qScratch || !sxScratch || (isI4 ? !fc1fScratch : !ci32Scratch)) return false;
 
   const WEntry& w1 = ensureWeight(k1, kIdx1, nIdx1, nh1, K1e, N1e, stream);
   const WEntry& w2 = ensureWeight(k2, kIdx2, nIdx2, nh2, K2e, N2e, stream);
