@@ -395,3 +395,43 @@ that the counter can fire on a known case. Time uninstrumented builds.
   saw matching embeddings on the same GPU family with three requests for
   a V100-only path. The new kernel ran zero times. This checked fallback.
   The active path still needed a V100.
+
+## A compiler diagnostic is evidence, not a verdict
+
+Sweeping `colabfold-cpp`'s committed `-Werror` build lines on g++ 15.2.0 produced two failing
+files. Reporting "2 failures" would have been true and would have sent someone to change correct
+code:
+
+```
+ofold_features.h:443   -Werror=range-loop-construct   real: a std::string copied per iteration
+standalone.cpp x4      -Werror=dangling-reference     FALSE POSITIVE: static storage
+```
+
+The second:
+
+```c
+const PortSpec& p = portSpec("af3");      // portSpec returns const PortSpec&
+                                          // every returned object is a function-local
+                                          // `static const PortSpec`
+```
+
+Static storage duration, so the reference outlives every use. GCC 15 warns on the *shape* -- a
+reference-returning call bound to a const reference -- without proving the referent's lifetime.
+Silencing it by rewriting four correct lines would be a net loss.
+
+**Check the referent before acting on a lifetime warning**, and prefer `-Wno-<warning>` scoped to
+the file over a code change when the diagnostic is wrong. The same goes the other way: the
+`range-loop-construct` beside it was real, and one character fixed it.
+
+**Two counting traps in the same sweep**, both of which inflate a summary:
+
+- **Affected files are not distinct causes.** Both failures above included `ofold_features.h`, so
+  one fix cleared two files. Counting files would have doubled the apparent problem.
+- **A truncated command fails like a compile error.** An earlier pass of the sweep extracted
+  build lines that wrap onto continuation comment lines and silently cut them short: nine
+  `rc=127`s that look exactly like findings about other people's code. Check that your harness ran
+  what you think it ran before reading any failure as a result.
+
+The general claim to resist: a green build under a newer, stricter compiler is not by itself a
+quality bar, because part of what the new strictness catches is noise from diagnostics that are
+themselves unreliable in that release.
