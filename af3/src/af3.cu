@@ -2273,6 +2273,29 @@ static int foldMain(int argc, char** argv) {
     } else {
     if (!sharded(t)) trunkMsa(t);     // (given back after the last trunk's passes)
     trunkRoom();
+#if LF_FG2R_QK16 && LF_FG2R_SM86 && !defined(LF_BUILD_NO_SM86) && !defined(LF_SCRATCH_PROOF)
+    // #2220. Size once for the full input, even if a later grid call uses fewer rows.
+    // The scratch stays private to this stream and outlives every graph using it.
+    struct Qk16Scope { ~Qk16Scope() { fg2r86_qk16::work = {}; } } qk16Scope;
+    fg2r86_qk16::work = {};
+    if (fast && !proc().f32 && proc().approx == 2 && !sparseAllowed() && ccOf() == 86 &&
+        LF_FA2_A16 && !SCRATCH_DIRECT && !SCRATCH_NS && !SCRATCH_TALLY && !sharded(t) && mg::WORLD == 1 &&
+        !pvRedo && !trunkOracle && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+        t.n >= 64 && t.n <= 4096 && t.C == 128 && ownModelName() == "openbind0" &&
+        M.meta("trunk.pairformerBlocks.0.pairAttention1.dimension", 0) == 32 &&
+        fg2r86::ready(false) && fg2r86_qk16::nativeImage()) {
+      const int heads = (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.heads", 0);
+      if (heads >= 1 && heads <= 16) {
+        const char* key = fg2r86_qk16::workKey;
+        const size_t count = fg2r86_qk16::Work::elements(t.n, heads), bytes = count * sizeof(half);
+        if (bytes <= cardBytes() / 16 && roomFor(bytes + pendingCacheBytes() + othersReserved(key), {{key, bytes}})) {
+          half* buf = scratchNamed<half>(key, count, false);
+          SCRATCH_ASKED.erase(key);
+          if (buf) fg2r86_qk16::work = {buf, t.n, heads, STREAM};
+        }
+      }
+    }
+#endif
 #if (LF_B2_VG16_REUSE || LF_B2_VG8_REUSE) && !defined(LF_SCRATCH_PROOF)
     // (Not in a process's first fold, where the new buffer can cost more than the reuse saves: H100, 400 tokens, trunk 870 -> 911 ms in
     //  8 bits and 1,120 -> 1,175 in 16; 1,000 tokens with 2 recycles, 1,207 -> up to 1,423.)
@@ -3337,6 +3360,12 @@ static int foldMain(int argc, char** argv) {
     if (sp128Job) { fl90::releaseSp128(); sp128Guard.active = false; }
 #endif
     SLOT_CAPTURED.clear();      // (no graph holds them now: OpenDDE's structural stage could not give back 1.9 GB after a smaller job - CODEX)
+#if LF_FG2R_QK16 && LF_FG2R_SM86 && !defined(LF_BUILD_NO_SM86) && !defined(LF_SCRATCH_PROOF)
+    if (fg2r86_qk16::work.base) {
+      fg2r86_qk16::work = {};
+      releaseScratchStream({ fg2r86_qk16::workKey });
+    }
+#endif
     if (M.has("batch.rnaTemplates")) releaseScratchStream({ "nucleo." });     // (a replayed graph kept them: 1 to 2 GB at 1,440 tokens - CODEX)
     if (t.opm0Have || t.opm0U) { releaseScratch({ "keep894." }); SCRATCH_ASKED.erase("keep894.u"); SCRATCH_ASKED.erase("keep894.ln"); t.opm0U = nullptr; t.opm0Ln = nullptr; opm0::reset(t); }
 #if LF_B2_VG16_REUSE

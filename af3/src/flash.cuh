@@ -22,6 +22,7 @@
 #include "chernoff32_seer.h"
 #endif
 #include "fg2r86.h"
+#include "fg2r86_qk16.h"
 #include "f8l128.h"
 #if defined(LF_AF3_MAIN_TU)
 #include "diffnative48.h"
@@ -5990,6 +5991,19 @@ inline bool flashGrid2RSm86Try(const half* qkvg, const half* bias, int stride, O
     unsigned* const ovf = fl90::pvOvfDev();      // (allocated at the model's load: af3.cu)
     if (!ovf) return false;
     fl90::PV_HACC_USED = true;
+#if LF_FG2R_QK16 && LF_FG2R_SM86 && !defined(LF_BUILD_NO_SM86) && !defined(LF_SCRATCH_PROOF)
+    const auto& ws = fg2r86_qk16::work;
+    if (ws.base && n == ws.n && heads == ws.heads && !SCRATCH_NS && !SCRATCH_TALLY && STREAM == ws.stream) {
+      bool done;
+      if constexpr (std::is_same_v<OT, half>)
+        done = fg2r86_qk16::tryLaunchHalf(qkvg, bias, stride, out, n, heads, scale, qBias, rows,
+                                           rs, ps, ors, ops, sw, ovf, STREAM, ws);
+      else
+        done = fg2r86_qk16::tryLaunchBf16(qkvg, bias, stride, out, n, heads, scale, qBias, rows,
+                                           rs, ps, ors, ops, sw, ovf, STREAM, ws);
+      if (done) { CK(cudaGetLastError()); return true; }
+    }
+#endif
 #if LF_FG2R_PVSKIP
     if constexpr (std::is_same_v<OT, half>)
       fg2r86::launchHalf(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM, sparseAllowed());

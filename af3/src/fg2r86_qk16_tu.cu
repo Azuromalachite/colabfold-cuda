@@ -1,12 +1,11 @@
 // fg2r86_qk16_tu.cu - Standalone TU for Pure-FP16 QK-Rank-16 (D_QK=32->16, D_V=32) sm_86
-// Triangle Grid Attention (in-CTA 32x32 circle-method Jacobi eigensolver, ZERO cuSOLVER!).
+// Triangle Grid Attention (32x32 Gram subspace iteration).
 // Default OFF (LF_FG2R_QK16=0: empty TU, 0 symbols emitted).
 #include "fg2r86_qk16.h"
-#if LF_FG2R_QK16
+#if LF_FG2R_QK16 && !defined(LF_BUILD_NO_SM86)
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
-#include <mutex>
+#include <type_traits>
 
 namespace fg2r86_qk16 {
 namespace {
@@ -111,7 +110,7 @@ symBasis16K(const half* __restrict__ qkvg, int n, int heads, size_t rows,
         const float2 b0 = __half22float2(asH2(rk.x)), b1 = __half22float2(asH2(rk.y));
         fq = make_float4(a0.x, a0.y, a1.x, a1.y);
         fk = make_float4(b0.x, b0.y, b1.x, b1.y);
-        if (!isfinite(fq.x + fq.y + fq.z + fq.w + fk.x + fk.y + fk.z + fk.w)) sBad = 1;
+        if (!isfinite(fq.x + fq.y + fq.z + fq.w + fk.x + fk.y + fk.z + fk.w)) atomicExch(&sBad, 1);
       }
       sQ[tk][lane8 * 4 + 0] = fq.x; sQ[tk][lane8 * 4 + 1] = fq.y;
       sQ[tk][lane8 * 4 + 2] = fq.z; sQ[tk][lane8 * 4 + 3] = fq.w;
@@ -634,53 +633,14 @@ template <class OT>
 bool launchImpl(const half* qkvg, const half* bias, int biasStride, OT* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, unsigned* ovf, cudaStream_t stream) {
-  static const int on = [] {
-    if (const char* s = std::getenv("FG2R_QK16")) return std::atoi(s);
-    return 1;
-  }();
-  if (!on || !qkvg || !bias || !out || !ovf || n < 64 || heads <= 0 || rows < 2 || rows > 65535) return false;
-  if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15u) return false;
-  if ((posStride & 7) != 0 || (rowStride & 7) != 0 || (outPosStride & 7) != 0 || (outRowStride & 7) != 0 || (biasStride & 7) != 0) return false;
-  static int sOk = -1;
-  static std::mutex sMu;
-  if (sOk < 0) {
-    std::lock_guard<std::mutex> lk(sMu);
-    if (sOk < 0) {
-      int dev = 0; cudaDeviceProp pr{};
-      if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&pr, dev) != cudaSuccess ||
-          !(pr.major == 8 && pr.minor == 6)) {
-        sOk = 0;
-      } else {
-        auto a1 = cudaFuncSetAttribute(fg2rQk16K<half>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_QK16);
-        auto a2 = cudaFuncSetAttribute(fg2rQk16K<__nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_QK16);
-        sOk = (a1 == cudaSuccess && a2 == cudaSuccess) ? 1 : 0;
-      }
-    }
-  }
-  if (!sOk) return false;
+                int sw, unsigned* ovf, cudaStream_t stream, const Work& ws) {
+  // The caller validates alignment, output layout, bias stride, device and overflow state.
+  if (!ws.base || n != ws.n || heads != ws.heads || rows < 2 || rows > (size_t)n) return false;
   const int nPad = (n + 63) & ~63;
-  const size_t rh = rows * (size_t)heads;
   const size_t perHead = (rows + RR - 1) / RR;
-  if (perHead * (size_t)heads > 65535u) return false;
-  auto al = [](size_t x) { return (x + 255u) & ~size_t(255u); };
-  const size_t needK = rh * (size_t)nPad * DK * sizeof(half);
-  const size_t needU = (size_t)heads * 512u * sizeof(half);
-  const size_t tot = al(needK) + al(needU);
-
-  static thread_local uint8_t* ws = nullptr;
-  static thread_local size_t wsCap = 0;
-  if (tot > wsCap) {
-    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-    cudaStreamIsCapturing(stream, &st);
-    if (st != cudaStreamCaptureStatusNone) return false;
-    if (ws) cudaFree(ws);
-    if (cudaMalloc(&ws, tot) != cudaSuccess) { ws = nullptr; wsCap = 0; cudaGetLastError(); return false; }
-    wsCap = tot;
-  }
-  half* k16 = reinterpret_cast<half*>(ws);
-  half* U16 = reinterpret_cast<half*>(ws + al(needK));
-
+  if (perHead * heads > 65535u) return false;
+  half* k16 = ws.base;
+  half* U16 = k16 + (size_t)n * heads * nPad * DK;
   symBasis16K<<<(unsigned)heads, 256, 0, stream>>>(qkvg, n, heads, rows, rowStride, posStride, U16, ovf);
   packK16K<<<dim3((unsigned)rows, (unsigned)heads), 128, 0, stream>>>(qkvg, U16, k16, n, nPad, heads, rowStride, posStride);
   fg2rQk16K<OT><<<dim3((unsigned)((n + BQ - 1) / BQ), (unsigned)(perHead * heads)), 128, SMEM_QK16, stream>>>(
@@ -691,20 +651,31 @@ bool launchImpl(const half* qkvg, const half* bias, int biasStride, OT* out,
 
 }  // namespace
 
+// Probe the current device once per eligible fold, outside graph capture. The
+// 20 KiB dynamic allocation is smaller than fg2r86's and needs no opt-in.
+bool nativeImage() {
+  auto native = [](auto kernel) {
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, kernel) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    return a.binaryVersion == 86 && a.ptxVersion == 86 && a.numRegs > 4;
+  };
+  return native(symBasis16K) && native(packK16K) && native(fg2rQk16K<half>) && native(fg2rQk16K<__nv_bfloat16>);
+}
+
 bool tryLaunchHalf(const half* qkvg, const half* bias, int biasStride, half* out,
                    int n, int heads, float scale, const float* qBias, size_t rows,
                    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                   int sw, unsigned* ovf, cudaStream_t stream) {
+                   int sw, unsigned* ovf, cudaStream_t stream, const Work& ws) {
   return launchImpl<half>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows,
-                          rowStride, posStride, outRowStride, outPosStride, sw, ovf, stream);
+                          rowStride, posStride, outRowStride, outPosStride, sw, ovf, stream, ws);
 }
 
 bool tryLaunchBf16(const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
                    int n, int heads, float scale, const float* qBias, size_t rows,
                    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                   int sw, unsigned* ovf, cudaStream_t stream) {
+                   int sw, unsigned* ovf, cudaStream_t stream, const Work& ws) {
   return launchImpl<__nv_bfloat16>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows,
-                                   rowStride, posStride, outRowStride, outPosStride, sw, ovf, stream);
+                                   rowStride, posStride, outRowStride, outPosStride, sw, ovf, stream, ws);
 }
 
 }  // namespace fg2r86_qk16
