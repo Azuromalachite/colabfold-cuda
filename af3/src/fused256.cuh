@@ -12,10 +12,21 @@
 #include "kshard.h"
 #include "fusedtriangle.cuh"
 #include "liveplanes.cuh"
+#ifndef LF_NO_TOUT90
+#define LF_NO_TOUT90 0
+#endif
+#if LF_NO_TOUT90 != 0 && LF_NO_TOUT90 != 1
+#error "LF_NO_TOUT90 must be 0 or 1"
+#endif
 #if defined(LF_EF2_MAIN_TU) && LF_EF2_ONLY
 #define LF_EF2_NO_TOUT90 1
 #else
 #define LF_EF2_NO_TOUT90 0
+#endif
+#if LF_EF2_NO_TOUT90 || LF_NO_TOUT90
+#define LF_SKIP_TOUT90 1
+#else
+#define LF_SKIP_TOUT90 0
 #include "tout90.cuh"      // (Hopper: the triangle output kernel on wgmma)
 #endif
 #include "t2bytes16.h"
@@ -1997,8 +2008,12 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
 #endif
   // (a Hopper card: tout90.cuh)
   if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>) {
-#if LF_EF2_NO_TOUT90
+#if LF_SKIP_TOUT90
+#if LF_NO_TOUT90
+    fprintf(stderr, "triangleOutRun: C=128 tout90 unavailable with LF_NO_TOUT90=1. Rebuild with --define=LF_NO_TOUT90=0\n");
+#else
     fprintf(stderr, "cf-ef2: unexpected C=128 triangleOutRun. Rebuild with --define=LF_EF2_ONLY=0\n");
+#endif
     lfExit(1);
 #else
     if (tc && !rm.J && Wout && tout90::run<TOUT90_R, TOUT90_NST>(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob)) return;      // (with a bias: AlphaFold 2's)
@@ -2394,6 +2409,12 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
 // sets lose to both: 128 residues 94.2, 160 118.8 against the streaming kernel's 116.8.)
 inline bool triInSets(const float* pair, const float* mask, const float* lnS, const float* lnO, const half* wt,
                       __nv_bfloat16* a, __nv_bfloat16* b, half* t2, int L, int Lp, size_t plane, const float* bias) {
+#if LF_NO_C128_FUSED
+  (void)pair; (void)mask; (void)lnS; (void)lnO; (void)wt; (void)a; (void)b; (void)t2; (void)Lp; (void)bias;
+  fprintf(stderr, "triInSets: unavailable with LF_NO_C128_FUSED=1 (L=%d, plane=%zu). Rebuild with --define=LF_NO_C128_FUSED=0\n", L, plane);
+  lfExit(1);
+  return false;
+#else
   using B = __nv_bfloat16;
   static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
   static const int perSm = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return n; }();
@@ -2420,12 +2441,19 @@ inline bool triInSets(const float* pair, const float* mask, const float* lnS, co
   if (smallSetsCard() && nb64 <= seats(s42)) { TRI_IN_SETS(4, 2, s42, nb64); return true; }
 #undef TRI_IN_SETS
   return false;
+#endif  // !LF_NO_C128_FUSED
 }
 
 // The triangle's output kernel where every 64-row block has an SM to itself (triOutSK, two warp sets - a set a half of
 // the output columns: a call at 68 residues 12.9 -> 12.0 us, the fold 50.2 -> 49.7 ms; four sets 50.6). false: not taken.
 inline bool triOutSets(const __nv_bfloat16* prod, const float* cnS, const float* cnO, const half* Wout, const float* bias,
                        const half* t2, float* pair, int L, int Lp, size_t plane) {
+#if LF_NO_C128_FUSED
+  (void)prod; (void)cnS; (void)cnO; (void)Wout; (void)bias; (void)t2; (void)pair; (void)Lp;
+  fprintf(stderr, "triOutSets: unavailable with LF_NO_C128_FUSED=1 (L=%d, plane=%zu). Rebuild with --define=LF_NO_C128_FUSED=0\n", L, plane);
+  lfExit(1);
+  return false;
+#else
   using B = __nv_bfloat16;
   static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
   const size_t nb = (plane + 63) / 64, smem = triOutSSmem<128, 4, 2, B>();
@@ -2435,6 +2463,7 @@ inline bool triOutSets(const __nv_bfloat16* prod, const float* cnS, const float*
     if (!attr) { smemAttr((triOutSK<128, 4, 2, B, PT>), (int)smem); attr = true; }
     triOutSK<128, 4, 2, B, PT><<<(unsigned)nb, 32 * 4 * 2, smem, STREAM>>>(prod, cnS, cnO, Wout, t2, pair, L, Lp, plane, bias));
   return true;
+#endif  // !LF_NO_C128_FUSED
 }
 
 // The triangle attention's input projection while its 64-row blocks fit the card in ONE wave (gridInSK), as
@@ -2444,6 +2473,12 @@ inline bool triOutSets(const __nv_bfloat16* prod, const float* cnS, const float*
 inline bool gridInSets(const float* pair, const float* lnS, const float* lnO, const half* Wq, const float* qb, half* out,
                        int L, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, const uint8_t* kv8,
                        int C, int NQ, bool swap) {
+#if LF_NO_GRID90
+  (void)pair; (void)lnS; (void)lnO; (void)Wq; (void)qb; (void)out; (void)tr; (void)Wb; (void)bias; (void)heads; (void)stride; (void)kv8; (void)NQ; (void)swap;
+  fprintf(stderr, "gridInSets: unavailable with LF_NO_GRID90=1 (C=%d, L=%d, rows=%zu). Rebuild with --define=LF_NO_GRID90=0\n", C, L, rows);
+  lfExit(1);
+  return false;
+#else
   static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
   static const int perSm = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return n; }();
   if (!smallSetsCard() || C != 128 || NQ != 512 || kv8 || heads > 8) return false;
@@ -2458,6 +2493,7 @@ inline bool gridInSets(const float* pair, const float* lnS, const float* lnO, co
   if (nb <= std::min(seats(s2), (size_t)5 * sms / 2)) { GRID_IN_SETS(2, s2); return true; }
 #undef GRID_IN_SETS
   return false;
+#endif  // !LF_NO_GRID90
 }
 
 #if LF_CHAI_PING_SM12 && LF_TRIOUT_VST12 && !LF_REG_STAGES && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !(LF_TRIOUT80_F16_EXT & 2)

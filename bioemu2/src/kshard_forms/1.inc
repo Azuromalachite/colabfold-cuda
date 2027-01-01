@@ -1,10 +1,4 @@
 // The kernels of kshard1_tu.cu. Written by dev/gen_kshard_forms.py.
-template __global__ void fusedTransitionSK<128, 4, 2, __nv_bfloat16, false>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
-template __global__ void fusedTransitionSK<128, 4, 2, float, false>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
-template __global__ void gridInSK<128, 512, 4, 2, __nv_bfloat16>(float const*, float const*, float const*, __half const*, __half*, int, unsigned long, bool, __half const*, __half*, int, int, float const*, bool);
-template __global__ void gridInSK<128, 512, 4, 2, float>(float const*, float const*, float const*, __half const*, __half*, int, unsigned long, bool, __half const*, __half*, int, int, float const*, bool);
-template __global__ void gridInSK<128, 512, 4, 4, __nv_bfloat16>(float const*, float const*, float const*, __half const*, __half*, int, unsigned long, bool, __half const*, __half*, int, int, float const*, bool);
-template __global__ void gridInSK<128, 512, 4, 4, float>(float const*, float const*, float const*, __half const*, __half*, int, unsigned long, bool, __half const*, __half*, int, int, float const*, bool);
 template __global__ void layerNormK<__half>(float const*, __half*, unsigned long, int, float const*, float const*, float, int, int);
 template __global__ void layerNormK<float>(float const*, float*, unsigned long, int, float const*, float const*, float, int, int);
 template __global__ void layerNormWideK<10, __half>(float const*, __half*, int, int, float const*, float const*, float);
@@ -41,14 +35,6 @@ template __global__ void tri90::triOutG90K<3, tri90::GEdgeParams, 2, false>(cons
 template __global__ void tri90::triOutG90K<3, tri90::GParams, 2, false>(const __grid_constant__ tri90::GParams);
 template __global__ void tri90::triOutG90K<3, tri90::GParams, 4, false>(const __grid_constant__ tri90::GParams);
 template __global__ void tri90::triOutG90K<3, tri90::GParams, 4, true>(const __grid_constant__ tri90::GParams);
-template __global__ void triInSK<128, 4, 2, __nv_bfloat16, __nv_bfloat16, false>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
-template __global__ void triInSK<128, 4, 2, __nv_bfloat16, __nv_bfloat16, true>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
-template __global__ void triInSK<128, 4, 2, __nv_bfloat16, float, false>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
-template __global__ void triInSK<128, 4, 2, __nv_bfloat16, float, true>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
-template __global__ void triInSK<128, 4, 4, __nv_bfloat16, __nv_bfloat16, false>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
-template __global__ void triInSK<128, 4, 4, __nv_bfloat16, __nv_bfloat16, true>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
-template __global__ void triInSK<128, 4, 4, __nv_bfloat16, float, false>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
-template __global__ void triInSK<128, 4, 4, __nv_bfloat16, float, true>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
 template __global__ void triInSK<256, 4, 2, __nv_bfloat16, __nv_bfloat16, false>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
 template __global__ void triInSK<256, 4, 2, __nv_bfloat16, float, false>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
 template __global__ void triInSK<256, 8, 2, __nv_bfloat16, __nv_bfloat16, false>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);

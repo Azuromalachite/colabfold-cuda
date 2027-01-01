@@ -308,6 +308,11 @@ inline void pairTransition(float* pair, int L, int C, const std::string& Tn) { r
 // with its OPM change, trunk 137 -> 121 ms). Elsewhere, and in --f32, rowsTransition
 template <class TM>            // (TM: f32 rows, or bf16 - msa16.cuh - which have no form but these kernels)
 inline void msaTransition(TM* m, size_t R, int Cm, const std::string& Tn) {
+#if LF_NO_C128_FUSED
+  (void)m; (void)Tn;
+  fprintf(stderr, "msaTransition: unavailable with LF_NO_C128_FUSED=1 (Cm=%d, R=%zu). Rebuild with --define=LF_NO_C128_FUSED=0\n", Cm, R);
+  lfExit(1);
+#else
   constexpr bool B16 = std::is_same_v<TM, __nv_bfloat16>;
   const int I = (int)dimOf("f/" + Tn + "transition2", 0);
 #if LF_TC5_EF2_MSA_TRANS && defined(LF_EF2_MAIN_TU) && !defined(LF_EF2_TEST_COUNTERS)
@@ -336,6 +341,7 @@ inline void msaTransition(TM* m, size_t R, int Cm, const std::string& Tn) {
   }
   if constexpr (B16) { fprintf(stderr, "ef2: no bf16 MSA transition for %d -> %d channels here\n", Cm, I); lfExit(1); }
   else rowsTransition(m, R, Cm, Tn);
+#endif  // !LF_NO_C128_FUSED
 }
 // the 256-channel block on the fused kernels (fused256.cuh): triInK -> the f16 contraction -> triangleOutK,
 // and transitionUpK -> the second GEMM (cuBLASLt, the residual as beta)

@@ -20,6 +20,12 @@
 #ifndef LF_FL8_SP_SEER_SM100
 #define LF_FL8_SP_SEER_SM100 0
 #endif
+#ifndef LF_NO_FLASH_GRID
+#define LF_NO_FLASH_GRID 0
+#endif
+#if LF_NO_FLASH_GRID != 0 && LF_NO_FLASH_GRID != 1
+#error "LF_NO_FLASH_GRID must be 0 or 1"
+#endif
 
 namespace tc5a {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
@@ -240,6 +246,7 @@ template <int R> __host__ __device__ constexpr int tcWarps() { return TC_PERROW 
 // N = 64R (A the bias tile, B the stacked identity) lay the bias in every row's S, and each row's Q K^T accumulates on
 // top. P GOES TO TENSOR MEMORY (tcgen05.st) and the PV product reads it there as A: no shared-memory P, so no proxy fence
 // (MEMBAR.ALL.CTA + FENCE.VIEW.ASYNC on every tile of every warp).
+#if !LF_NO_FLASH_GRID
 template <int R, bool EMU_EX2 = true
 #if LF_FL8_SP_SEER_SM100 != 0
           , bool SPARSE = false
@@ -1095,6 +1102,7 @@ __global__ void __launch_bounds__(32 * th::WARPS, 1) flashTcH(const __grid_const
 #else
 ;
 #endif
+#endif  // !LF_NO_FLASH_GRID
 
 // whether this binary carries sm_100a code for the device it runs on (asked once, of the device)
 __global__ void probeK(int* o)
@@ -1144,6 +1152,7 @@ inline CUtensorMap map4(CUtensorMapDataType t, const void* p, std::array<uint64_
   return m;
 }
 constexpr int TC_GROUP = 8;     // the block order's row groups
+#if !LF_NO_FLASH_GRID
 // the attention from qkvg's q and gate (f16, [row][pos][4W]), K8 (e4m3 [row][pos][W]) and Vt8 (fp8VtK's [row][W][NK])
 template <int R, bool ALLOW_SPARSE = (R == 3)>
 LF_ONCE_H void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride, half* out, int n,
@@ -1270,4 +1279,22 @@ LF_ONCE_H void flashTcHRun(const half* qkvg, const half* bias, int stride, half*
 #else
 ;
 #endif
+#else  // LF_NO_FLASH_GRID
+inline void flashTcRun(const half*, const uint8_t*, const uint8_t*, const half*, int, half*, int n,
+                       int heads, size_t rows, float, const float*, int = 3
+#if LF_VSMOOTH_SM100
+                       , const float* = nullptr
+#endif
+#if LF_FL8_SP_SEER_SM100 != 0
+                       , const uint32_t* = nullptr, int = -1
+#endif
+                       ) {
+  fprintf(stderr, "tc5a::flashTcRun: unavailable with LF_NO_FLASH_GRID=1 (n=%d, heads=%d, rows=%zu). Rebuild with --define=LF_NO_FLASH_GRID=0\n", n, heads, rows);
+  lfExit(1);
+}
+inline void flashTcHRun(const half*, const half*, int, half*, int n, int heads, size_t rows, float, const float*) {
+  fprintf(stderr, "tc5a::flashTcHRun: unavailable with LF_NO_FLASH_GRID=1 (n=%d, heads=%d, rows=%zu). Rebuild with --define=LF_NO_FLASH_GRID=0\n", n, heads, rows);
+  lfExit(1);
+}
+#endif  // !LF_NO_FLASH_GRID
 }  // namespace tc5a

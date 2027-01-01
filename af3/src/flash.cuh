@@ -529,7 +529,15 @@ __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
   uint32_t y; asm("ex2.approx.f16x2 %0, %1;" : "=r"(y) : "r"(x)); return y;
 #endif
 }
+#ifndef LF_NO_FLASH_GRID
+#define LF_NO_FLASH_GRID 0
+#endif
+#if LF_NO_FLASH_GRID != 0 && LF_NO_FLASH_GRID != 1
+#error "LF_NO_FLASH_GRID must be 0 or 1"
+#endif
+
 constexpr uint32_t ONES_H2 = 0x3C003C00u;      // half2(1, 1)
+#if !LF_NO_FLASH_GRID
 // REG: the next key tile staged in REGISTERS while this one is computed, then stored into the one shared
 // buffer - for a device without cp.async (a T4), where the double buffer's "async" copies are synchronous
 // loads that stall the warp before every tile, and its two stages (39 KB at D 32) let one block an SM fit
@@ -7248,3 +7256,23 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
     else { fprintf(stderr, "flashGrid: invalid head width %d\n", D); lfExit(1); }
   }
 }
+#else  // LF_NO_FLASH_GRID
+#ifndef LF_ACC16
+#define LF_ACC16 0
+#endif
+#ifndef LF_GRID_LINES
+#define LF_GRID_LINES 0
+#endif
+#ifndef LF_SM12_MX8_UNIT_MMA
+#define LF_SM12_MX8_UNIT_MMA 0
+#endif
+#ifndef LF_TC5_FP16
+#define LF_TC5_FP16 0
+#endif
+#include "flash90.cuh"
+template <class T>
+void flashGrid(const T*, const T*, int, const float*, T*, int n, int, int D, size_t, size_t rows, bool, float, const float* = nullptr) {
+  fprintf(stderr, "flashGrid: unavailable with LF_NO_FLASH_GRID=1 (D=%d, n=%d, rows=%zu). Rebuild with --define=LF_NO_FLASH_GRID=0\n", D, n, rows);
+  lfExit(1);
+}
+#endif  // !LF_NO_FLASH_GRID

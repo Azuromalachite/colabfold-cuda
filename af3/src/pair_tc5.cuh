@@ -13,6 +13,18 @@
 #include "flash_tc5.cuh"
 #include "trim16_mode.h"
 #include "tc5pair2cta.h"
+#ifndef LF_NO_GRID90
+#define LF_NO_GRID90 0
+#endif
+#if LF_NO_GRID90 != 0 && LF_NO_GRID90 != 1
+#error "LF_NO_GRID90 must be 0 or 1"
+#endif
+#ifndef LF_NO_C128_FUSED
+#define LF_NO_C128_FUSED 0
+#endif
+#if LF_NO_C128_FUSED != 0 && LF_NO_C128_FUSED != 1
+#error "LF_NO_C128_FUSED must be 0 or 1"
+#endif
 
 
 namespace ptc {
@@ -180,6 +192,7 @@ struct QuadLn {
 // and rows outside the window, fall outside the stores' boxes, which TMA clips.)
 // The first form loaded a row a warp (8 KB in flight an SM, ~0.85 TB/s) and stored 16 bytes a thread a 1 KB-apart row:
 // no faster than gridInK (0.62 against 0.57 ms at 1M pairs).
+#if !LF_NO_GRID90
 struct Lay { static constexpr uint32_t A = 0, B = 65536, BB = B + 131072, ST = BB + 4096, LN = ST + 16384, BAR = LN + 1024, BYTES = BAR + 256; };
 __device__ __forceinline__ void tmaStore3(const CUtensorMap* map, const void* src, int c0, int c1, int c2) {
 #if LF_TC5A
@@ -442,7 +455,17 @@ LF_ONCE_H bool gridInTcRun(bool pair16, const float* pair, const float* lnScale,
 #else
 ;
 #endif
+#else  // LF_NO_GRID90
+inline bool gridInTcRun(bool, const float*, const float*, const float*, const half*, const float*,
+                        half*, int n, size_t, size_t rows, bool, const half*, half*, int, int,
+                        bool, uint8_t*, uint8_t*, size_t, size_t) {
+  fprintf(stderr, "ptc::gridInTcRun: unavailable with LF_NO_GRID90=1 (n=%d, rows=%zu). Rebuild with --define=LF_NO_GRID90=0\n", n, rows);
+  lfExit(1);
+  return false;
+}
+#endif  // !LF_NO_GRID90
 
+#if !LF_NO_C128_FUSED
 // ---- triInTc: the triangle multiplication's input kernel (triIn256K's FP8 form at C 128) on tcgen05: LN(pair) times the
 // projection [C, 2C] (column 2c a's channel c, 2c + 1 b's), the gate [C, 2C] and the gating linear [C, C]; a and b =
 // projection x sigmoid(gate) x mask, e4m3, channel-major planes [C][np8 np8] (the padding zero: its mask 0); t2 = the
@@ -1013,7 +1036,21 @@ inline bool transTcRun(bool pair16, float* x, size_t rows, int Cin, int I, const
   CK(cudaGetLastError());
   return true;
 }
+#else  // LF_NO_C128_FUSED
+inline bool triInTcRun(bool, const float*, const float*, const float*, const float*, const half*,
+                       const half*, const half*, uint8_t*, uint8_t*, half*, int n, int, size_t, bool) {
+  fprintf(stderr, "ptc::triInTcRun: unavailable with LF_NO_C128_FUSED=1 (n=%d). Rebuild with --define=LF_NO_C128_FUSED=0\n", n);
+  lfExit(1);
+  return false;
+}
+inline bool transTcRun(bool, float*, size_t rows, int Cin, int I, const float*, const float*, const half*, const half*) {
+  fprintf(stderr, "ptc::transTcRun: unavailable with LF_NO_C128_FUSED=1 (C=%d, I=%d, rows=%zu). Rebuild with --define=LF_NO_C128_FUSED=0\n", Cin, I, rows);
+  lfExit(1);
+  return false;
+}
+#endif  // !LF_NO_C128_FUSED
 
+#if !LF_NO_GRID90
 // ---- gridOutTc: the grid attention's output projection and residual (gridOutK at C 128, a bf16 pair) on tcgen05:
 // pair[pe(q)] += gathered[q] Wout (+ ob), pe the column direction's transpose. 128-row tiles that never cross a grid
 // row: TMA loads the gathered tile (f16, straight into the MMA's A layout) and the pair tile (the 3-d map gridInTc
@@ -1188,7 +1225,15 @@ LF_ONCE_H bool gridOutTcRun(bool pair16, const half* gathered, const half* Wout,
 #else
 ;
 #endif
+#else  // LF_NO_GRID90
+inline bool gridOutTcRun(bool, const half*, const half*, const float*, float*, int n, size_t, size_t rows, bool) {
+  fprintf(stderr, "ptc::gridOutTcRun: unavailable with LF_NO_GRID90=1 (n=%d, rows=%zu). Rebuild with --define=LF_NO_GRID90=0\n", n, rows);
+  lfExit(1);
+  return false;
+}
+#endif  // !LF_NO_GRID90
 
+#if !LF_NO_C128_FUSED
 // ---- triOutTc: the triangle multiplication's output side (triangleOutK's VEC form at C 128: a bf16 product, a bf16 pair)
 // on tcgen05: pair[i L + j] += (LN_centre(prod[:, q]) Wout (+ ob)) * sigmoid(t2[q]), q = i Lp + j the padded row, for
 // i, j < L. 128-row tiles (i, j0 ..) of real pairs: TMA loads the product tile channel-major ([ch][128 rows], no swizzle),
@@ -1407,4 +1452,12 @@ LF_ONCE_H bool triOutTcRun(bool pair16, const __nv_bfloat16* prod, const float* 
 #else
 ;
 #endif
+#else  // LF_NO_C128_FUSED
+inline bool triOutTcRun(bool, const __nv_bfloat16*, const float*, const float*, const half*, const half*,
+                        float*, int L, int, const float*) {
+  fprintf(stderr, "ptc::triOutTcRun: unavailable with LF_NO_C128_FUSED=1 (L=%d). Rebuild with --define=LF_NO_C128_FUSED=0\n", L);
+  lfExit(1);
+  return false;
+}
+#endif  // !LF_NO_C128_FUSED
 }  // namespace ptc

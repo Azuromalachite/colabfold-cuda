@@ -1400,20 +1400,41 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
 ;
 #endif
 // (Hopper: the single track's pair logits on wgmma - lnh90.cuh, included below once the helpers it shares are)
+#ifndef LF_NO_GRID90
+#define LF_NO_GRID90 0
+#endif
+#if LF_NO_GRID90 != 0 && LF_NO_GRID90 != 1
+#error "LF_NO_GRID90 must be 0 or 1"
+#endif
+#ifndef LF_NO_C128_FUSED
+#define LF_NO_C128_FUSED 0
+#endif
+#if LF_NO_C128_FUSED != 0 && LF_NO_C128_FUSED != 1
+#error "LF_NO_C128_FUSED must be 0 or 1"
+#endif
 #if defined(LF_EF2_MAIN_TU) && LF_EF2_ONLY
 #define LF_EF2_NO_GRID90 1
 #else
 #define LF_EF2_NO_GRID90 0
 #endif
+#define LF_SKIP_GRID90 (LF_EF2_NO_GRID90 || LF_NO_GRID90)
 namespace lnh90 {
-#if LF_EF2_NO_GRID90
+#if LF_SKIP_GRID90
 inline bool run(bool, const float*, const float*, const float*, const half*, float*, size_t, const float*) {
+#if LF_NO_GRID90
+  fprintf(stderr, "lnh90: unexpected lnh90::run with LF_NO_GRID90=1. Rebuild with --define=LF_NO_GRID90=0\n");
+#else
   fprintf(stderr, "cf-ef2: unexpected lnh90::run. Rebuild with --define=LF_EF2_ONLY=0\n");
+#endif
   lfExit(1);
   return false;
 }
 inline bool run16H8(bool, const float*, const float*, const float*, const half*, half*, size_t, int, int) {
+#if LF_NO_GRID90
+  fprintf(stderr, "lnh90: unexpected lnh90::run16H8 with LF_NO_GRID90=1. Rebuild with --define=LF_NO_GRID90=0\n");
+#else
   fprintf(stderr, "cf-ef2: unexpected lnh90::run16H8. Rebuild with --define=LF_EF2_ONLY=0\n");
+#endif
   lfExit(1);
   return false;
 }
@@ -2876,6 +2897,7 @@ inline LF_TLS GridQ8 GRID_Q8;
 #ifndef LF_GRID_VT16
 #define LF_GRID_VT16 1
 #endif
+#if !LF_NO_GRID90
 #include "gridinp12.cuh"
 template <int WARPS, int NCI = 64, int C = 128, int MT = 1>
 LF_ONCE_H void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb, half* out,
@@ -3061,6 +3083,7 @@ LF_ONCE_H void gridInAt(const float* pair, const float* lnScale, const float* ln
 #else
 ;
 #endif
+#endif  // !LF_NO_GRID90
 inline size_t gridOutSmem(int warps, int C = 128) { return (size_t)C * (C + 8) * 2 + (size_t)16 * warps * (C + 8) * 2; }
 inline bool gridFusedFits(int C = 128) { return fitsSmem(gridInSmem(2, 64, C)) && fitsSmem(gridOutSmem(2, C)); }
 #include "pair_tc5.cuh"
@@ -3070,8 +3093,37 @@ inline bool gridFusedFits(int C = 128) { return fitsSmem(gridInSmem(2, 64, C)) &
 #if LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU)
 #include "tc5grid128host.cuh"
 #endif
+#if !LF_NO_C128_FUSED
 #include "trans90.cuh"    // (Hopper: the pair transition, and the PTX helpers gin90.cuh shares)
-#if !LF_EF2_NO_GRID90
+#else
+#include "tr90_ptx.cuh"
+namespace tr90 {
+inline bool run(bool, float*, size_t rows, int Cin, int Iin, const float*, const float*, const half*, const half*,
+                const float* = nullptr, const float* = nullptr, const half* = nullptr, float* = nullptr) {
+  fprintf(stderr, "tr90::run: unavailable with LF_NO_C128_FUSED=1 (C=%d, I=%d, rows=%zu). Rebuild with --define=LF_NO_C128_FUSED=0\n", Cin, Iin, rows);
+  lfExit(1);
+  return false;
+}
+inline bool run64(float*, size_t rows, int Cin, int Iin, const float*, const float*, const half*, const half*) {
+  fprintf(stderr, "tr90::run64: unavailable with LF_NO_C128_FUSED=1 (C=%d, I=%d, rows=%zu). Rebuild with --define=LF_NO_C128_FUSED=0\n", Cin, Iin, rows);
+  lfExit(1);
+  return false;
+}
+inline bool runRelu(bool, float*, size_t rows, int Cin, int Iin, const float*, const float*, const half*, const half*,
+                    const float*, const float*) {
+  fprintf(stderr, "tr90::runRelu: unavailable with LF_NO_C128_FUSED=1 (C=%d, I=%d, rows=%zu). Rebuild with --define=LF_NO_C128_FUSED=0\n", Cin, Iin, rows);
+  lfExit(1);
+  return false;
+}
+inline bool runMsaOutTrans64(const half*, const half*, const half*, float*, int S, int n,
+                             const float*, const float*, const half*, const half*) {
+  fprintf(stderr, "tr90::runMsaOutTrans64: unavailable with LF_NO_C128_FUSED=1 (S=%d, n=%d). Rebuild with --define=LF_NO_C128_FUSED=0\n", S, n);
+  lfExit(1);
+  return false;
+}
+}  // namespace tr90
+#endif
+#if !LF_SKIP_GRID90
 #include "gin90.cuh"      // (Hopper: this projection on wgmma)
 #endif
 template <int C = 128>
@@ -3085,6 +3137,10 @@ LF_ONCE_H void gridInRaw(const float* pair, const float* lnScale, const float* l
                       )
 #if LF_BODY_H
 {
+#if LF_NO_GRID90
+  fprintf(stderr, "gridInRaw: unavailable with LF_NO_GRID90=1 (C=%d, n=%d, rows=%zu). Rebuild with --define=LF_NO_GRID90=0\n", C, n, rows);
+  lfExit(1);
+#else
   // a B200: its common AF3 form on tcgen05 (pair_tc5.cuh; tc false: gridInK there too - test_pair_tc5 compares the two)
   if (C == 128 && tc && ptc::gridInTcRun(PAIR16, pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi)) return;
 #if LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU)
@@ -3094,7 +3150,7 @@ LF_ONCE_H void gridInRaw(const float* pair, const float* lnScale, const float* l
   if (C == 128 && tc && tc5f16::gridInTc16Run(PAIR16, pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi)) return;
 #endif
   // a Hopper card: the same on wgmma (gin90.cuh; tc false: gridInK there too - test_gin90 compares the two)
-#if LF_EF2_NO_GRID90
+#if LF_SKIP_GRID90
   if (C == 128 && tc) { fprintf(stderr, "cf-ef2: unexpected gridInRaw. Rebuild with --define=LF_EF2_ONLY=0\n"); lfExit(1); }
 #else
   if (C == 128 && tc && gin90::run(PAIR16, pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi)) return;
@@ -3138,6 +3194,7 @@ LF_ONCE_H void gridInRaw(const float* pair, const float* lnScale, const float* l
 #endif
         );
   }
+#endif  // !LF_NO_GRID90
 }
 #else
 ;
@@ -3235,13 +3292,13 @@ inline bool gridOutPersist(const half* gathered, const half* Wout, const float* 
   gridOutPK<C, WARPS, P16, 1, SEAT><<<(unsigned)seats, 32 * WARPS, smem, STREAM>>>(gathered, Wout, pair, n, q0, rows, tr, ob);
   return true;
 }
-#if !LF_EF2_NO_GRID90
+#if !LF_SKIP_GRID90
 #include "gout90.cuh"     // (Hopper: this projection on wgmma)
 #include "goutw90.cuh"    // (the same projection, width-generic; kernel in goutw90_tu.cu)
 #include "lnh90.cuh"
 #include "opmout90.cuh"
 #endif
-#if LF_GATE_OUT_SM12
+#if LF_GATE_OUT_SM12 && !LF_NO_GRID90
 namespace go12 {
 // gridOutGK launched for a chunk whose attention left O ungated: a block an SM, each persistent over its warps' 16-row tiles
 inline void gridOutGate(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
@@ -3269,13 +3326,17 @@ LF_ONCE_H void gridOutRaw(const half* gathered, const half* Wout, const float* o
                        bool tc = true, bool persist = false)
 #if LF_BODY_H
 {
+#if LF_NO_GRID90
+  fprintf(stderr, "gridOutRaw: unavailable with LF_NO_GRID90=1 (C=%d, n=%d, rows=%zu). Rebuild with --define=LF_NO_GRID90=0\n", C, n, rows);
+  lfExit(1);
+#else
 #if LF_GATE_OUT_SM12
   if constexpr (C == 128) {
     if (go12::GATE_OUT12.att) { go12::gridOutGate(gathered, Wout, ob, pair, n, q0, rows, tr); return; }    // (go12: the gate is made here)
   }
 #endif
   if (C == 128 && tc && ptc::gridOutTcRun(PAIR16, gathered, Wout, ob, pair, n, q0, rows, tr)) return;   // (a B200: pair_tc5.cuh)
-#if LF_EF2_NO_GRID90
+#if LF_SKIP_GRID90
   if (C == 128 && tc) { fprintf(stderr, "cf-ef2: unexpected gridOutRaw. Rebuild with --define=LF_EF2_ONLY=0\n"); lfExit(1); }
 #else
   if (C == 128 && tc && gout90::run(PAIR16, gathered, Wout, ob, pair, n, q0, rows, tr)) return;      // (a Hopper card: gout90.cuh)
@@ -3301,6 +3362,7 @@ LF_ONCE_H void gridOutRaw(const half* gathered, const half* Wout, const float* o
     case 4: gridOutAt<4, 1, C>(gathered, Wout, ob, pair, n, q0, rows, tr); break;
     default: gridOutAt<GO_WARPS, 1, C>(gathered, Wout, ob, pair, n, q0, rows, tr);
   }
+#endif  // !LF_NO_GRID90
 }
 #else
 ;

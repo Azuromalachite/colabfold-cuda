@@ -30,7 +30,8 @@
 // accepted, as every port takes it) is the default: 3.2e-3 from the float32 reference on 5CAJ's contacts, where the reference's own bfloat16 is 5.3e-3 from it
 // (1B70). --f32 runs every activation float32 - every stage within 2.6e-6 - the arm the oracle checks the port with.
 #include "../../af3/src/kshard.h"
-// MSA Pairformer has pair C=256 (no wide Hopper pair C>=320), no D=48 token attention, and no flash90 grid attention.
+// MSA Pairformer has pair C=256 (no wide Hopper pair C>=320, no C=128 tout90), no D=48 token attention,
+// no grid/flash attention, and no ESM-C language-model shim.
 #ifndef LF_NO_WIDE90
 #define LF_NO_WIDE90 1
 #endif
@@ -40,7 +41,38 @@
 #ifndef LF_NO_FLASH90
 #define LF_NO_FLASH90 1
 #endif
+#ifndef LF_NO_FLASH_GRID
+#define LF_NO_FLASH_GRID 1
+#endif
+#ifndef LF_NO_GRID90
+#define LF_NO_GRID90 1
+#endif
+#ifndef LF_NO_TOUT90
+#define LF_NO_TOUT90 1
+#endif
+#ifndef LF_NO_C128_FUSED
+#define LF_NO_C128_FUSED 1
+#endif
+#ifndef LF_MSAP_NO_SHIM
+#define LF_MSAP_NO_SHIM 1
+#endif
+#if LF_MSAP_NO_SHIM != 0 && LF_MSAP_NO_SHIM != 1
+#error "LF_MSAP_NO_SHIM must be 0 or 1"
+#endif
+#if !LF_MSAP_NO_SHIM
 #include "../../ef2/src/shim.cuh"   // (trunk.cuh's streamed z_init reads it; unused here)
+#else
+#include <cstdio>
+#include <cstdlib>
+inline int lmPairBlock(int, int) {
+  fprintf(stderr, "cf-msap: unexpected lmPairBlock with LF_MSAP_NO_SHIM=1. Rebuild with --define=LF_MSAP_NO_SHIM=0\n");
+  exit(1);
+}
+inline void lmPairRows(const float*, int, int, int, int, float*) {
+  fprintf(stderr, "cf-msap: unexpected lmPairRows with LF_MSAP_NO_SHIM=1. Rebuild with --define=LF_MSAP_NO_SHIM=0\n");
+  exit(1);
+}
+#endif
 #include "../../ef2/src/msa.cuh"
 #include <chrono>
 #include <sys/stat.h>

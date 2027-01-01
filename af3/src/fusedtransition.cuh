@@ -12,7 +12,15 @@
 #include "kshard.h"
 #include <functional>
 #include "fusedtriangle.cuh"
+#ifndef LF_NO_C128_FUSED
+#define LF_NO_C128_FUSED 0
+#endif
+#if LF_NO_C128_FUSED != 0 && LF_NO_C128_FUSED != 1
+#error "LF_NO_C128_FUSED must be 0 or 1"
+#endif
+#if !LF_NO_C128_FUSED
 #include "trans128_80.cuh"
+#endif
 
 constexpr int FT_NC = 32;
 
@@ -76,6 +84,7 @@ LF_ONCE_H const half* transitionW1Tiles(const half* W1, int C, int I, int NC)
 // column, so the 16-byte piece cp.async copies is two columns - the same bytes, moved. BYROW false: the chunk
 // NC of W's COLUMNS and k its rows (W1: k = C, n = NC); true: NC of its ROWS and n all of them (W2: k = NC,
 // n = C). Kept and forgotten with transitionW1Tiles' tiles (the weights it derives from).
+#if !LF_NO_C128_FUSED
 __global__ void ftTileM8K(const half* __restrict__ W, int ld, int K, int NC, int cols, int nchunks, bool byRow,
                           half* __restrict__ out)
 #if LF_OWN(0)
@@ -1387,6 +1396,44 @@ inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::stri
   return fusedTransitionRaw(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                             Wh(pre + ".transition1"), Wh(pre + ".transition2"));
 }
+#else  // LF_NO_C128_FUSED
+#ifndef LF_FTRANS16H_SM12
+#define LF_FTRANS16H_SM12 0
+#endif
+#ifndef FT_SWIGLU_SETS
+#define FT_SWIGLU_SETS 0
+#endif
+#ifndef LF_TRANS_HEADS
+#define LF_TRANS_HEADS 0
+#endif
+#ifndef LF_TRANS_HEADS_SM89
+#define LF_TRANS_HEADS_SM89 0
+#endif
+#ifndef LF_TRANS_HEADS_SM80
+#define LF_TRANS_HEADS_SM80 0
+#endif
+#ifndef LF_TRANS16_SM12
+#define LF_TRANS16_SM12 0
+#endif
+#ifndef FT_ONE_STAGE
+#define FT_ONE_STAGE 0
+#endif
+struct TransHeads { std::function<void()> arm; size_t rows = 0; const float *scale = nullptr, *offset = nullptr; const half* w = nullptr; float* out = nullptr; bool made = false; };
+inline LF_TLS TransHeads TRANS_HEADS;
+inline bool fusedTransitionFits(size_t, int, int) { return false; }
+template <bool RELU = false>
+inline bool fusedTransitionRaw(float*, size_t rows, int C, int I, const float*, const float*,
+                               const half*, const half*, const float* = nullptr, const float* = nullptr) {
+  fprintf(stderr, "fusedTransitionRaw: unavailable with LF_NO_C128_FUSED=1 (C=%d, I=%d, rows=%zu). Rebuild with --define=LF_NO_C128_FUSED=0\n", C, I, rows);
+  lfExit(1);
+  return false;
+}
+inline bool fusedTransition(float*, size_t rows, int C, int I, const std::string&) {
+  fprintf(stderr, "fusedTransition: unavailable with LF_NO_C128_FUSED=1 (C=%d, I=%d, rows=%zu). Rebuild with --define=LF_NO_C128_FUSED=0\n", C, I, rows);
+  lfExit(1);
+  return false;
+}
+#endif  // !LF_NO_C128_FUSED
 
 // The atom block's feed-forward GEMMs in one kernel (the H100 agent's atomFfn90K idea, on mma.sync; af3's fusedTransitionK
 // without its ends): out = SwiGLU(xm W1) W2, f16 in and out, the 2 x hidden intermediate in registers 32 columns at a time
