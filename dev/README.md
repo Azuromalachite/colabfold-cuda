@@ -317,6 +317,26 @@ by the device instruction stream plus the host symbol table.
 PR B's raw counts overstate it too: 8 host symbols added and 7 removed is seven `esmcBlock`
 signature changes plus one genuinely new function -- mechanism 2 again, on the host side.
 
+**And mechanism 3 reaches the host table as well.** nvcc emits a host-side `__device_stub__` for
+every `__global__`, carrying the same `_GLOBAL__N__<hash>`. On a third PR the same day, 9 of 17,940
+host symbols differed and every one was a stub rename in two files the PR does not touch:
+
+```
+ctl   __device_stub__ZN8tc5ef2tr47_GLOBAL__N__78e81780_14_tc5ef2tr_tu_cu_...
+head  __device_stub__ZN8tc5ef2tr47_GLOBAL__N__2a04b90c_14_tc5ef2tr_tu_cu_...
+```
+
+Same count, different members -- so a check comparing counts passes and one comparing names fails,
+on identical code. The normalisation belongs on the host step too:
+
+```bash
+nm -C --defined-only "$bin" | awk '{$1="";$2="";print}' \
+  | sed -E 's/_GLOBAL__N__[0-9a-f]+_/_GLOBAL__N__X_/g' | LC_ALL=C sort
+```
+
+I found that by publishing a three-step recipe with the `sed` on step 2 and not step 3, and running
+it against a PR fifteen minutes later.
+
 Before trusting any of this, confirm the build is deterministic: rebuild the control from a touched
 header and check the hash reproduces. Without that step every hash comparison here is unfounded.
 
