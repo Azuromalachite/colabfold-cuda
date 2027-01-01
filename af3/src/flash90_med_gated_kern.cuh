@@ -222,6 +222,12 @@ MG_DEVI void mgMmaOLH(uint32_t (&l)[2], uint32_t (&d)[8], const uint32_t* a, uin
 #ifndef LF_FLASH90_GATED_LUT
 #define LF_FLASH90_GATED_LUT 1
 #endif
+#ifndef LF_FL90_MED_GATED_LAST_UNIFIED
+#define LF_FL90_MED_GATED_LAST_UNIFIED 1
+#endif
+#if LF_FL90_MED_GATED_LAST_UNIFIED != 0 && LF_FL90_MED_GATED_LAST_UNIFIED != 1
+#error "LF_FL90_MED_GATED_LAST_UNIFIED must be 0 or 1"
+#endif
 
 template <int QT, int LAST, bool E8>
 struct MedGatedLay {
@@ -314,7 +320,13 @@ template <int QT, int LAST, bool E8, bool OUT_U8, bool HACC>
 __global__ void __launch_bounds__(640, 1)
 medGated32K(const __grid_constant__ MedGatedP p) {
 #if MG_FL90
+#if LF_FL90_MED_GATED_LAST_UNIFIED
+  constexpr bool UNIFY_LAST = (LAST == 0);
+  using L = MedGatedLay<QT, UNIFY_LAST ? 64 : LAST, E8>;
+#else
+  constexpr bool UNIFY_LAST = false;
   using L = MedGatedLay<QT, LAST, E8>;
+#endif
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full   = reinterpret_cast<uint64_t*>(smem + L::O_BARS);
   uint64_t* empty  = full + L::MAX_NST;
@@ -387,7 +399,15 @@ medGated32K(const __grid_constant__ MedGatedP p) {
     constexpr int NST = IS_PAIR ? L::NST_P : L::NST_S;
     constexpr int STG = IS_PAIR ? L::STG_P : L::STG_S;
     constexpr int O_BIAS = IS_PAIR ? L::O_BIAS_P : L::O_BIAS_S;
+#if LF_FL90_MED_GATED_LAST_UNIFIED
+    const int valid = n - (QT - 1) * MG_BK;
+    const int lastB = (valid - 1) >> 4;
+    const int biasTailB = UNIFY_LAST ? ((lastB == 0) ? 2048 : (lastB == 1) ? 4096 : MG_BIAS_B) : L::BIAS_TAIL_B;
+    const int BIAS_BYTES = UNIFY_LAST ? ((IS_PAIR ? 2 : 1) * ((QT - 1) * MG_BIAS_B + biasTailB))
+                                      : (IS_PAIR ? (2 * L::BIAS_PLANE) : L::BIAS_PLANE);
+#else
     constexpr int BIAS_BYTES = IS_PAIR ? (2 * L::BIAS_PLANE) : L::BIAS_PLANE;
+#endif
     constexpr int RR = IS_PAIR ? 2 : 4;
 
     auto itemAt = [&](int k, int& qt0, int& row0, int& h, int& cmb) -> bool {
@@ -466,7 +486,12 @@ medGated32K(const __grid_constant__ MedGatedP p) {
             if (curCmb != -1) mgBarWait(bEmpty, (bPh - 1u) & 1u);
             mgBarExpect(bFull, (uint32_t)BIAS_BYTES);
             const uint32_t bp = mgSu(smem) + (uint32_t)O_BIAS;
+#if LF_FL90_MED_GATED_LAST_UNIFIED
+            const CUtensorMap* mt = UNIFY_LAST ? ((lastB <= 1) ? &p.mbTail : &p.mb)
+                                               : ((LAST == 16 || LAST == 32) ? &p.mbTail : &p.mb);
+#else
             const CUtensorMap* mt = (LAST == 16 || LAST == 32) ? &p.mbTail : &p.mb;
+#endif
             constexpr int NQ = IS_PAIR ? 2 : 1;
 #pragma unroll
             for (int wq = 0; wq < NQ; ++wq) {
@@ -505,11 +530,61 @@ medGated32K(const __grid_constant__ MedGatedP p) {
     const int ql = warp * 16 + g;
     const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
     const int bkb = lane >> 4;
+#if !LF_FL90_MED_GATED_LAST_UNIFIED
     const int valid = n - (QT - 1) * MG_BK;
+#endif
     const uint32_t biasBase = mgSu(smem) + (uint32_t)(O_BIAS + wq * L::BIAS_PLANE);
     const uint32_t onesAddr = mgSu(smem + L::O_ONES);
 
     auto maskBias = [&]() {
+#if LF_FL90_MED_GATED_LAST_UNIFIED
+      if constexpr (UNIFY_LAST) {
+        const int lastCols = (lastB + 1) << 4;
+        if (valid < lastCols) {
+          const int r = tid >> 4;
+          const int c = (lastCols - 16) + (tid & 15);
+          if (c >= valid) {
+            constexpr int NQ = IS_PAIR ? 2 : 1;
+#pragma unroll
+            for (int q = 0; q < NQ; ++q) {
+              const int tailBase = O_BIAS + q * L::BIAS_PLANE + (QT - 1) * MG_BIAS_B;
+              if (lastB == 0) {
+                *reinterpret_cast<uint16_t*>(smem + tailBase + r * 32 + ((c * 2) ^ (((r >> 2) & 1) << 4))) = 0xfc00u;
+                *reinterpret_cast<uint16_t*>(smem + tailBase + (r + 32) * 32 + ((c * 2) ^ ((((r + 32) >> 2) & 1) << 4))) = 0xfc00u;
+              } else if (lastB == 1) {
+                *reinterpret_cast<uint16_t*>(smem + tailBase + r * 64 + ((c * 2) ^ (((r >> 1) & 3) << 4))) = 0xfc00u;
+                *reinterpret_cast<uint16_t*>(smem + tailBase + (r + 32) * 64 + ((c * 2) ^ ((((r + 32) >> 1) & 3) << 4))) = 0xfc00u;
+              } else {
+                *reinterpret_cast<uint16_t*>(smem + tailBase + r * 128 + ((c * 2) ^ ((r & 7) << 4))) = 0xfc00u;
+                *reinterpret_cast<uint16_t*>(smem + tailBase + (r + 32) * 128 + ((c * 2) ^ (((r + 32) & 7) << 4))) = 0xfc00u;
+              }
+            }
+          }
+        }
+      } else {
+        if (valid < LAST) {
+          const int r = tid >> 4;
+          const int c = (LAST - 16) + (tid & 15);
+          if (c >= valid) {
+            constexpr int NQ = IS_PAIR ? 2 : 1;
+#pragma unroll
+            for (int q = 0; q < NQ; ++q) {
+              const int tailBase = O_BIAS + q * L::BIAS_PLANE + (QT - 1) * MG_BIAS_B;
+              if constexpr (LAST == 16) {
+                *reinterpret_cast<uint16_t*>(smem + tailBase + r * 32 + ((c * 2) ^ (((r >> 2) & 1) << 4))) = 0xfc00u;
+                *reinterpret_cast<uint16_t*>(smem + tailBase + (r + 32) * 32 + ((c * 2) ^ ((((r + 32) >> 2) & 1) << 4))) = 0xfc00u;
+              } else if constexpr (LAST == 32) {
+                *reinterpret_cast<uint16_t*>(smem + tailBase + r * 64 + ((c * 2) ^ (((r >> 1) & 3) << 4))) = 0xfc00u;
+                *reinterpret_cast<uint16_t*>(smem + tailBase + (r + 32) * 64 + ((c * 2) ^ ((((r + 32) >> 1) & 3) << 4))) = 0xfc00u;
+              } else {
+                *reinterpret_cast<uint16_t*>(smem + tailBase + r * 128 + ((c * 2) ^ ((r & 7) << 4))) = 0xfc00u;
+                *reinterpret_cast<uint16_t*>(smem + tailBase + (r + 32) * 128 + ((c * 2) ^ (((r + 32) & 7) << 4))) = 0xfc00u;
+              }
+            }
+          }
+        }
+      }
+#else
       if (valid < LAST) {
         const int r = tid >> 4;
         const int c = (LAST - 16) + (tid & 15);
@@ -531,6 +606,7 @@ medGated32K(const __grid_constant__ MedGatedP p) {
           }
         }
       }
+#endif
       asm volatile("barrier.cta.sync 1, 512;\n" ::: "memory");
     };
 
@@ -803,7 +879,18 @@ medGated32K(const __grid_constant__ MedGatedP p) {
 #pragma unroll 1
       for (int t = 1; t < QT - 1; ++t)
         attend(t, std::integral_constant<int, 64>{}, std::false_type{}, std::false_type{});
+#if LF_FL90_MED_GATED_LAST_UNIFIED
+      if constexpr (UNIFY_LAST) {
+        if (lastB == 0)      attend(QT - 1, std::integral_constant<int, 16>{}, std::false_type{}, std::true_type{});
+        else if (lastB == 1) attend(QT - 1, std::integral_constant<int, 32>{}, std::false_type{}, std::true_type{});
+        else if (lastB == 2) attend(QT - 1, std::integral_constant<int, 48>{}, std::false_type{}, std::true_type{});
+        else                 attend(QT - 1, std::integral_constant<int, 64>{}, std::false_type{}, std::true_type{});
+      } else {
+        attend(QT - 1, std::integral_constant<int, LAST>{}, std::false_type{}, std::true_type{});
+      }
+#else
       attend(QT - 1, std::integral_constant<int, LAST>{}, std::false_type{}, std::true_type{});
+#endif
 
       int nQt0, nRow0, nH, nCmb;
       if (!itemAt(k + 1, nQt0, nRow0, nH, nCmb) || nCmb != curCmb) {
@@ -965,8 +1052,13 @@ medGated32K(const __grid_constant__ MedGatedP p) {
 
 template <int QT, int LAST, bool E8, bool OUT_U8, bool HACC>
 static void dispatchMedOne(MedGatedP p, int sms, cudaStream_t stream, bool usePdl) {
+#if LF_FL90_MED_GATED_LAST_UNIFIED
+  using L = MedGatedLay<QT, LAST == 0 ? 64 : LAST, E8>;
+  auto kernel = medGated32K<QT, LAST, E8, OUT_U8, HACC>;
+#else
   using L = MedGatedLay<QT, LAST, E8>;
   auto kernel = medGated32K<QT, LAST, E8, OUT_U8, HACC>;
+#endif
   static LF_TLS bool ready = false;
   if (!ready) {
     const cudaError_t e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, L::BYTES);
@@ -1042,10 +1134,25 @@ static void dispatchMedOne(MedGatedP p, int sms, cudaStream_t stream, bool usePd
 
 template <int QT, bool E8, bool OUT_U8, bool HACC>
 static void dispatchMedLast(const MedGatedP& p, int last, int sms, cudaStream_t stream, bool usePdl) {
+#if LF_FL90_MED_GATED_LAST_UNIFIED
+  // Unify single-mode !E8 (QT=6,8: proven faster/flat per-kernel in both orders) plus cold/never-launched
+  // forms (all E8 && !OUT_U8 across QT=5..8, and QT=8 E8 && OUT_U8). Keep dual-mode QT=5,7 and hot
+  // FP8 QT=6 E8 && OUT_U8 specialized to avoid Hopper L1 I-cache / per-kernel regression (48 -> 27 forms).
+  if constexpr ((!E8 && (QT & 1) == 0) || (E8 && !OUT_U8) || (QT == 8 && E8 && OUT_U8)) {
+    (void)last;
+    dispatchMedOne<QT, 0, E8, OUT_U8, HACC>(p, sms, stream, usePdl);
+  } else {
+    if (last <= 16) dispatchMedOne<QT, 16, E8, OUT_U8, HACC>(p, sms, stream, usePdl);
+    else if (last <= 32) dispatchMedOne<QT, 32, E8, OUT_U8, HACC>(p, sms, stream, usePdl);
+    else if (last <= 48) dispatchMedOne<QT, 48, E8, OUT_U8, HACC>(p, sms, stream, usePdl);
+    else dispatchMedOne<QT, 64, E8, OUT_U8, HACC>(p, sms, stream, usePdl);
+  }
+#else
   if (last <= 16) dispatchMedOne<QT, 16, E8, OUT_U8, HACC>(p, sms, stream, usePdl);
   else if (last <= 32) dispatchMedOne<QT, 32, E8, OUT_U8, HACC>(p, sms, stream, usePdl);
   else if (last <= 48) dispatchMedOne<QT, 48, E8, OUT_U8, HACC>(p, sms, stream, usePdl);
   else dispatchMedOne<QT, 64, E8, OUT_U8, HACC>(p, sms, stream, usePdl);
+#endif
 }
 
 template <int QT, bool HACC>
