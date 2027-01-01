@@ -4,15 +4,33 @@
 // eight tiles of the whole launch, and a block that crosses from one pair into the next stages the keys and values of both: 130 blocks,
 // one wave. For the room (48 KB, two blocks an SM) K, V and the bias lie unpadded, and the bias has one stage, refilled behind a barrier
 // once the scores are seeded from it. The arithmetic is flashGridHalf's, in its order, on its 48-key tiles: the same bytes.
-// --define=LF_TOK_PACK12=0: off
+// --define=LF_TOK_PACK12=0: off. --define=LF_TOK_PACK_SM121=1: AF3 also tries GB10 below 114 SMs.
 #include "kshard.h"
+#include <type_traits>
 #ifndef LF_TOK_PACK12
 #define LF_TOK_PACK12 1
 #endif
 #ifndef LF_TOK_PACK_SM89
 #define LF_TOK_PACK_SM89 1
 #endif
-#if LF_TOK_PACK12
+#ifndef LF_TOK_PACK_SM121
+#define LF_TOK_PACK_SM121 0
+#endif
+#if (LF_TOK_PACK_SM121) != 0 && (LF_TOK_PACK_SM121) != 1
+#error "LF_TOK_PACK_SM121 must be 0 or 1"
+#endif
+// Unknown names evaluate to zero in #if. Require the same integer value in C++.
+static_assert(!std::is_same_v<std::decay_t<decltype((LF_TOK_PACK_SM121))>, bool> &&
+              (LF_TOK_PACK_SM121) ==
+#if (LF_TOK_PACK_SM121)
+              1,
+#else
+              0,
+#endif
+              "LF_TOK_PACK_SM121 must be 0 or 1");
+
+// The explicit shard lists both forms even with packing disabled. Keep their empty bodies.
+#if LF_TOK_PACK12 || (LF_KSHARD_EXPLICIT && LF_OWN(5))
 namespace tokpack12 {
 constexpr int D = 48, BK = 48, WARPS = 8, KV = BK * D * 2, STAGE = 4 * KV, BIAS = WARPS * 16 * BK * 2, SMEM = 2 * STAGE + BIAS;
 static_assert(2 * (SMEM + 1024) <= 100 << 10, "two blocks an SM");
@@ -25,7 +43,9 @@ __global__ void __launch_bounds__(WARPS * 32, 2) packK(const half* __restrict__ 
     half* __restrict__ out, int n, int heads, int rows, float scale, const float* qBias)
 #if LF_OWN(5)
 {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_TOK_PACK_SM89 && __CUDA_ARCH__ == 890))
+#if defined(__CUDA_ARCH__) && LF_TOK_PACK12 && \
+    (__CUDA_ARCH__ == 1200 || (LF_TOK_PACK_SM89 && __CUDA_ARCH__ == 890) || \
+     (defined(LF_AF3_MAIN_TU) && defined(LF_KSHARD) && LF_KSHARD == 5 && (LF_TOK_PACK_SM121) && __CUDA_ARCH__ == 1210))
   extern __shared__ __align__(16) unsigned char smem[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int T = (n + 15) >> 4, units = rows * heads, first = blockIdx.x * WARPS, u0 = first / T;
@@ -41,6 +61,36 @@ __global__ void __launch_bounds__(WARPS * 32, 2) packK(const half* __restrict__ 
   const int kvSlot = (unit - u0) * 2 * KV;
 
   constexpr int KV_PER = (2 * BK * 6 + WARPS * 32 - 1) / (WARPS * 32);
+#if __CUDA_ARCH__ == 1210
+  // Keep two integer pair offsets across the loop. Form source pointers only
+  // for valid chunks, even when the last tile or the second pair is partial.
+  auto kvOffset = [&](int u) { return (size_t)(u % rows) * n * W4 + (u / rows) * D + Wd; };
+  const size_t kv0 = kvOffset(u0), kv1 = kvOffset(u0 + 1);
+  auto issueKV = [&](int j0, int st) {
+#pragma unroll
+    for (int k = 0; k < KV_PER; ++k) {
+      const int u = k * WARPS * 32 + tid;
+      if (u >= (two ? 2 : 1) * BK * 6) continue;
+      const int s = u >= BK * 6, v = u - s * BK * 6, kj = v / 6, c8 = v - kj * 6;
+      const int at = st * STAGE + s * 2 * KV + off(kj, c8);
+      const bool ok = j0 + kj < n;
+      const size_t offset = (s ? kv1 : kv0) + (size_t)j0 * W4 + (kj * W4 + c8 * 8);
+      const half* src = ok ? qkvg + offset : qkvg;
+      cpAsync16((half*)(smem + at), src, ok);
+      cpAsync16((half*)(smem + KV + at), ok ? src + Wd : qkvg, ok);
+    }
+  };
+  auto issueB = [&](int j0) {
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+      const int u = k * 32 + lane, r = u / 6, c8 = u - r * 6;
+      const bool ok = warpLive && i00 + r < n && j0 + c8 * 8 < n;
+      const size_t offset = (size_t)(i00 + r) * biasStride + j0 + c8 * 8;
+      cpAsync16((half*)(Bs + off(warp * 16 + r, c8)), ok ? biasHead + offset : bias, ok);
+    }
+    cpCommit();
+  };
+#else
   const half* kvCur[KV_PER]; int kvMeta[KV_PER];       // its byte in the stage | its key in the tile << 16 (0x7FFF: nothing to load)
 #pragma unroll
   for (int k = 0; k < KV_PER; ++k) {
@@ -78,6 +128,7 @@ __global__ void __launch_bounds__(WARPS * 32, 2) packK(const half* __restrict__ 
     }
     cpCommit();
   };
+#endif
   const int tiles = (n + BK - 1) / BK;
   issueKV(0, 0); issueB(0);
 
@@ -210,27 +261,56 @@ __global__ void __launch_bounds__(WARPS * 32, 2) packK(const half* __restrict__ 
 ;
 #endif
 
+#if LF_TOK_PACK12
 inline int blocksFor(int n, size_t units) { return (int)(((size_t)((n + 15) / 16) * units + WARPS - 1) / WARPS); }
 // taken where it needs fewer waves than flashGridHalf's four- and eight-warp blocks (tokWide12), all two an SM; a block spans two pairs at most from
-// 113 queries. The first call outside a graph capture asks for the kernel (a binary without sm_120 code holds an empty one)
+// 113 queries. The first call outside graph capture checks the loaded kernel.
 template <bool OUT8> bool use(int n, int stride, size_t units) {
+#if defined(LF_AF3_MAIN_TU) && (LF_TOK_PACK_SM121)
+  // ccOf() and gemm16Sms() remember the first device. Keep the probe and smem setup together per device and output.
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+  struct Device { int cc, sms, ok; };
+  static thread_local Device devices[64] = {};
+  Device& d = devices[dev];
+  if (!d.sms) {
+    if (capturingNow()) return false;
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess || p.multiProcessorCount <= 0 || p.sharedMemPerBlockOptin < SMEM) return false;
+    d = {10 * p.major + p.minor, p.multiProcessorCount, -1};
+  }
+  const int cc = d.cc;
+  const size_t sms = d.sms;
+  int& ok = d.ok;
+  const bool gb10 = cc == 121 && sms < 114;
+#else
   const int cc = ccOf();
   const size_t sms = gemm16Sms();
-  if (!((cc == 120 && sms < 114) || (LF_TOK_PACK_SM89 && cc == 89 && sms < 150)) || n < 113 || n > 1100 || (stride & 7) || units > 65535) return false;
   static LF_TLS int ok = -1;
+  constexpr bool gb10 = false;
+#endif
+  if (!(gb10 || (cc == 120 && sms < 114) || (LF_TOK_PACK_SM89 && cc == 89 && sms < 150)) ||
+      n < 113 || n > 1100 || (stride & 7) || units > 65535) return false;
   if (ok < 0) {
     if (capturingNow()) return false;
     cudaFuncAttributes a{};
     ok = cudaFuncGetAttributes(&a, packK<OUT8>) == cudaSuccess &&
-         (cc == 89 ? (LF_TOK_PACK_SM89 && a.ptxVersion >= 89) : a.ptxVersion >= 120);
+         (gb10 ? a.binaryVersion == 121 && a.ptxVersion >= 121 && a.numRegs > 4 && a.maxThreadsPerBlock >= WARPS * 32 :
+          cc == 89 ? (LF_TOK_PACK_SM89 && a.ptxVersion >= 89) : a.ptxVersion >= 120);
+#if defined(LF_AF3_MAIN_TU) && (LF_TOK_PACK_SM121)
+    if (ok) smemAttr((packK<OUT8>), SMEM);
+#endif
   }
   auto waves = [&](size_t blocks) { return (blocks + 2 * sms - 1) / (2 * sms); };
   return ok > 0 && waves(blocksFor(n, units)) < waves((size_t)((n + 127) / 128) * units);
 }
 template <bool OUT8> void launch(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
+#if !defined(LF_AF3_MAIN_TU) || !(LF_TOK_PACK_SM121)
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((packK<OUT8>), SMEM); attr = true; }
+#endif
   packK<OUT8><<<blocksFor(n, rows * heads), WARPS * 32, SMEM, STREAM>>>(qkvg, bias, stride, out, n, heads, (int)rows, scale, qBias);
 }
+#endif
 }  // namespace tokpack12
 #endif
