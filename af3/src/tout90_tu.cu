@@ -87,8 +87,10 @@ TR90_DEVI void mma128e8hz(uint32_t (&d)[32], const uint32_t (&a)[4], uint32_t lo
 #include "tout90.cuh"
 
 namespace tout90 {
+#if !LF_AF2_ONLY_ON
 #include "touttin90h.cuh"
 #include "toutgtin3wg.cuh"
+#endif
 }
 
 namespace tout90 {
@@ -108,21 +110,25 @@ struct FTG {
 #if LF_AF2_TIN_PROD8
 }  // namespace incoming_prod8
 #endif
+#if !LF_AF2_ONLY_ON
 template <bool HACC = false, bool RF3_TRIM = false>
 struct FTT3 {
   using T = void (*)(ParamsTT16_3);
   static T k() { return toutgTin90K16_3WG<HACC, RF3_TRIM>; }
 };
+#endif
 template <bool EDGE, bool FOLD = false, bool HACC = false, bool OUT8 = false>
 struct FTT16 {
   using T = void (*)(ParamsTT16);
   static T k() { return toutgTin90K16<EDGE, FOLD, HACC, OUT8>; }
 };
+#if !LF_AF2_ONLY_ON
 template <int PROD_MODE>
 struct FTT8H {
   using T = void (*)(ParamsTT8H);
   static T k() { return toutgTin90K8H<PROD_MODE>; }
 };
+#endif
 template <class F> typename F::T toutHotK() { return F::k(); }
 #include "tout90_hot.h"
 #if !defined(LF_TOUT90_HOT)
@@ -133,6 +139,11 @@ TOUT90_HOT_LIST(TOUT90_HOT_EXTERN)
 
 #if !defined(LF_TOUT90_HOT)   // (the dispatch: tout90_tu.cu's only)
 void tu_launchTout(int R, int NST, const Params& p, int sms, cudaStream_t stream) {
+#if LF_AF2_ONLY_ON
+  (void)R; (void)NST; (void)p; (void)sms; (void)stream;
+  fprintf(stderr, "tout90: ungated tu_launchTout unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
+  std::exit(1);
+#else
   if (R == 2 && NST == 2) {
     using LY = Lay<2, 2>;
     static LF_TLS bool a = false;
@@ -144,6 +155,7 @@ void tu_launchTout(int R, int NST, const Params& p, int sms, cudaStream_t stream
     lf_tu::setSmemOnce((tout90K<4, 1>), a, (size_t)LY::SMEM, "tout90::tout90K<4,1>");
     tout90K<4, 1><<<(unsigned)std::min((p.tiles + 3) / 4, sms), LY::NTHR, LY::SMEM, stream>>>(p);
   }
+#endif
 }
 
 void tu_launchToutG(int R, int NST, bool fold, const ParamsG& p, int sms, cudaStream_t stream, bool usePdl) {
@@ -213,10 +225,18 @@ static void launchToutGinImpl(bool k8q8, bool tgHacc, int lm, bool k136, bool go
     fprintf(stderr, "toutGin90K: no such 8-bit form, L=%d tgHacc=%d goE8=%d pack=%d\n", p.L, (int)tgHacc, (int)goE8, pm);
     std::exit(1);
   }
+#if LF_AF2_ONLY_ON
+  // Nothing sets haccFlag() in cf-af2, so tgHacc (haccAllowed() / fl90::trunkHacc16()) is always false.
+  if (tgHacc) {
+    fprintf(stderr, "toutGin90K: tgHacc unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
+    std::exit(1);
+  }
+  (void)goE;
+#endif
   const bool useR3 = LF_TOUT_R3 && (LF_TOUT_R3 >= 2 || p.L > 384);
   if (k8q8) {
     if (qkvE8 && lm == 3 && goE8) {
-#if LF_TOUTGIN_HSUM
+#if LF_TOUTGIN_HSUM && (!LF_AF2_ONLY_ON || !LF_AF2_TIN_PROD8)
       // (the gate's factor as a normal f16 number)
       if ((!LF_AF2_TIN_PROD8 || tgHacc) && pm == 2 && 32.f * p.e8hg >= 6.2e-5f) {
         if (prodE8 && useR3) { static LF_TLS bool a = false; goQ3(toutHotK<FTG<true, true, 3, true, 2, false, true, true, false, true, 3, true, false, SEER>>(), a, "tout90::toutGin90K8<3,P2,QE8,PE8,R3,GH>"); }
@@ -245,8 +265,10 @@ static void launchToutGinImpl(bool k8q8, bool tgHacc, int lm, bool k136, bool go
     }
     if (k136 && lm == 3) {
       if (tgHacc) {
+#if !LF_AF2_ONLY_ON
         if (pm == 1)      { static LF_TLS bool a = false; goE(toutHotK<FTG<true, true, 3, true, P1K, true, true>>(), a, "tout90::toutGin90K8<3,K136,P1,H,E8>"); }
         else              { static LF_TLS bool a = false; goE(toutHotK<FTG<true, true, 3, true, 0, true, true>>(), a, "tout90::toutGin90K8<3,K136,H,E8>"); }
+#endif
       } else {
         if (goE8) { fprintf(stderr, "toutGin90K: goE8 packed without tgHacc\n"); std::exit(1); }
         if (pm == 2)      { static LF_TLS bool a = false; go(toutHotK<FTG<true, true, 3, true, 2, false, false, false, false, false, 2, false, false, SEER>>(), a, "tout90::toutGin90K8<3,K136,P2>"); }
@@ -267,6 +289,7 @@ static void launchToutGinImpl(bool k8q8, bool tgHacc, int lm, bool k136, bool go
     if (k136 && lm == 3) {
       static constexpr bool kvRnd = true;
       if (tgHacc) {
+#if !LF_AF2_ONLY_ON
         if constexpr (kvRnd) {
           trim16::dispatch([&](auto trimTag) {
             constexpr bool RF3 = decltype(trimTag)::value;
@@ -283,6 +306,7 @@ static void launchToutGinImpl(bool k8q8, bool tgHacc, int lm, bool k136, bool go
           else if (pm == 1) { static LF_TLS bool a = false; go(toutHotK<FTG<false, false, 3, true, P1, true>>(), a, "tout90::toutGin90K16<3,K136,P1,H>"); }
           else              { static LF_TLS bool a = false; go(toutHotK<FTG<false, false, 3, true, 0, true>>(), a, "tout90::toutGin90K16<3,K136,H>"); }
         }
+#endif
       } else {
 #if LF_AF2_SEER16 != 0 && LF_FL16_SP_SEER != 0
         if (pm == 2)      { static LF_TLS bool a = false; go(toutHotK<FTG<false, false, 3, true, 2, false, false, false, false, false, 2, false, false, SEER>>(), a, "tout90::toutGin90K16<3,K136,P2>"); }
@@ -364,6 +388,11 @@ void tu_launchToutTin16(bool useEdge, bool fold, bool ttHacc, const ParamsTT16& 
 }
 
 void tu_launchToutTin16_3(const ParamsTT16_3& p, bool hacc, unsigned grid, cudaStream_t stream, bool usePdl) {
+#if LF_AF2_ONLY_ON
+  (void)p; (void)hacc; (void)grid; (void)stream; (void)usePdl;
+  fprintf(stderr, "tout90: toutgTin90K16_3WG unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
+  std::exit(1);
+#else
   using LY = LayTT16_3;
   auto go = [&](auto kern, bool& a, const char* name) {
     lf_tu::setSmemOnce(kern, a, (size_t)LY::SMEM, name);
@@ -378,9 +407,15 @@ void tu_launchToutTin16_3(const ParamsTT16_3& p, bool hacc, unsigned grid, cudaS
     static LF_TLS bool a = false;
     go(toutHotK<FTT3<false>>(), a, "tout90::toutgTin90K16_3WG");
   }
+#endif
 }
 
 void tu_launchToutTin8H(int prodMode, const ParamsTT8H& p, int sms, cudaStream_t stream, bool usePdl) {
+#if LF_AF2_ONLY_ON
+  (void)prodMode; (void)p; (void)sms; (void)stream; (void)usePdl;
+  fprintf(stderr, "tout90: toutgTin90K8H unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
+  std::exit(1);
+#else
   using LY = LayTT8H;
   const dim3 grid((unsigned)std::min((p.tiles + LY::R - 1) / LY::R, sms));
   auto run = [&](auto mode, const char* name) {
@@ -392,10 +427,13 @@ void tu_launchToutTin8H(int prodMode, const ParamsTT8H& p, int sms, cudaStream_t
   if (prodMode == 2) run(std::integral_constant<int, 2>{}, "tout90::toutgTin90K8H<2>");
   else if (prodMode == 1) run(std::integral_constant<int, 1>{}, "tout90::toutgTin90K8H<1>");
   else run(std::integral_constant<int, 0>{}, "tout90::toutgTin90K8H<0>");
+#endif
 }
 
 void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8) {
+#if !LF_AF2_ONLY_ON
   static const bool tt8Hacc = haccAllowed();
+#endif
   const bool useR3 = LF_TOUT_R3 && (LF_TOUT_R3 >= 2 || p.L >= 512);
   const unsigned grid3 = (unsigned)std::min((unsigned)((p.tiles + 2) / 3), grid);
   if (useEdge) {
@@ -404,6 +442,12 @@ void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned gri
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((toutgTin90K8<true, false, true>), a, (size_t)LayTT8E8::SMEM, "tout90::toutgTin90K8<E,E8>");
       lf_tu::launchPdl((toutgTin90K8<true, false, true>), dim3(grid), dim3(LayTT8E8::NTHR), (size_t)LayTT8E8::SMEM, stream, usePdl, p);
+#if LF_AF2_ONLY_ON
+    } else {
+      fprintf(stderr, "toutgTin90K8: non-goE8 form unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
+      std::exit(1);
+    }
+#else
     } else if (tt8Hacc) {
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((toutgTin90K8<true, true>), a, (size_t)LayTT8::SMEM, "tout90::toutgTin90K8<E,H>");
@@ -413,6 +457,7 @@ void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned gri
       lf_tu::setSmemOnce((toutgTin90K8<true>), a, (size_t)LayTT8::SMEM, "tout90::toutgTin90K8<E>");
       lf_tu::launchPdl((toutgTin90K8<true>), dim3(grid), dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM, stream, usePdl, p);
     }
+#endif
   } else {
     if (goE8 && prodE8) {
       if (useR3) {
@@ -428,6 +473,12 @@ void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned gri
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((toutgTin90K8<false, false, true>), a, (size_t)LayTT8E8::SMEM, "tout90::toutgTin90K8<E8>");
       lf_tu::launchPdl((toutgTin90K8<false, false, true>), dim3(grid), dim3(LayTT8E8::NTHR), (size_t)LayTT8E8::SMEM, stream, usePdl, p);
+#if LF_AF2_ONLY_ON
+    } else {
+      fprintf(stderr, "toutgTin90K8: non-goE8 form unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
+      std::exit(1);
+    }
+#else
     } else if (tt8Hacc) {
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((toutgTin90K8<false, true>), a, (size_t)LayTT8::SMEM, "tout90::toutgTin90K8<H>");
@@ -437,6 +488,7 @@ void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned gri
       lf_tu::setSmemOnce((toutgTin90K8<false>), a, (size_t)LayTT8::SMEM, "tout90::toutgTin90K8");
       lf_tu::launchPdl((toutgTin90K8<false>), dim3(grid), dim3(LayTT8::NTHR), (size_t)LayTT8::SMEM, stream, usePdl, p);
     }
+#endif
   }
 }
 

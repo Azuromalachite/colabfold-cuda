@@ -3029,7 +3029,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         }
       }
       // Gated Q8/K8/G8 D=32 models (Protenix-2 / IntelliFold-2 / OpenDDE / Mol-1 from gin256K<8, true>, both half and bf16 out)
+      // In standalone cf-af2 (LF_AF2_ONLY=1), every gated E8 caller dispatches through runGated8<32> (uint8_t output).
       if (!p.noGate && GATE_OUT.k8 && GATE_OUT.q8) {
+#if LF_AF2_ONLY_ON
+        fprintf(stderr, "flash90: gated E8 non-u8 D=32 attention unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
+        lfExit(1);
+#else
         if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) { fprintf(stderr, "flash90: gated e4m3 queries written for another scale or under a query bias\n"); lfExit(1); }
         GATE_OUT.att = true;
 #if LF_FLASH90_GATED_SHORT && (defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU))
@@ -3151,6 +3156,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         if (shortTail(sms) && n >= 128 && (n - 1) % BK < 16) launchGS(std::true_type{});
         else launchGS(std::false_type{});
         continue;
+#endif
       }
       // Gated f16 D=32 models (OpenDDE / Mol-1 / Protenix-2 / IntelliFold-2, both half and bf16 out):
       // general-heads MIXED RB at odd query-tile counts (qt1 = 5, 7, 9) with 16-key tail, else resident bias to 512 at even qt1.

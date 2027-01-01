@@ -52,8 +52,16 @@ void tu_run16(bool bf16Out, const half* qkvg, const half* bias, int stride, void
   gPdl3 = usePdl3;
   gApprox = approx;
   gPvOvf = pvOvf;
-  if (bf16Out) runImpl<__nv_bfloat16, 16>(qkvg, bias, stride, static_cast<__nv_bfloat16*>(out), n, heads, rows, scale, qBias, ors, ops);
-  else runImpl<half, 16>(qkvg, bias, stride, static_cast<half*>(out), n, heads, rows, scale, qBias, ors, ops);
+  if (bf16Out) {
+#if LF_AF2_ONLY_ON
+    fprintf(stderr, "fl90: D=16 BF16 attention unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
+    exit(1);
+#else
+    runImpl<__nv_bfloat16, 16>(qkvg, bias, stride, static_cast<__nv_bfloat16*>(out), n, heads, rows, scale, qBias, ors, ops);
+#endif
+  } else {
+    runImpl<half, 16>(qkvg, bias, stride, static_cast<half*>(out), n, heads, rows, scale, qBias, ors, ops);
+  }
 }
 
 void tu_run64(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,

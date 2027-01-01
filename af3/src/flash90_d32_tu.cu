@@ -1,6 +1,7 @@
 // Separate translation unit for Hopper D=32 resident-bias grid attention kernels (flash90.cuh).
 #define LF_FLASH90_TU 1
 #define LF_D32_PVOVF 1
+#include "af2_only.h"
 #include "tu_common.cuh"
 
 static __device__ __forceinline__ __half2 asH2(uint32_t u) { return *reinterpret_cast<const __half2*>(&u); }

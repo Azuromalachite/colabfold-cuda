@@ -1,4 +1,5 @@
 // Separate translation unit for Hopper 16-bit 128-pair fused outerProductMean (opmfused90.cuh).
+#include "af2_only.h"
 #include "tu_common.cuh"
 #include "opmfused90.cuh"
 #include <cuda_bf16.h>
@@ -926,6 +927,7 @@ __global__ void __launch_bounds__(384, 1) opm16FusedKeepK(const __grid_constant_
   opm16FusedBody<E8, P8, true>(q.p, q.keep);
 }
 
+#if !LF_AF2_ONLY_ON
 // 3-consumer-WG (24 i x 8 j = 192 pairs/CTA, f16 Phase-1 accum + f32 Phase-3 accum, 0 spills, NST_LR=3, NST_W=2, SLABS_P=1) for 16a --approx.
 constexpr int NST_W3 = 2;
 constexpr int LR_B3 = 3 * L_WG + R_B;          // 56 KiB (3 WGs x 8 KiB L + 32 KiB R)
@@ -1430,6 +1432,7 @@ __global__ void __launch_bounds__(512, 1) opm8Fused3WgK(const __grid_constant__ 
 __global__ void __launch_bounds__(512, 1) opm8Fused3WgKeepK(const __grid_constant__ OpmFusedKeepP q) {
   opm8Fused3WgBody<true>(q.p, q.keep);
 }
+#endif  // !LF_AF2_ONLY_ON
 
 static void mkMap2d(CUtensorMap* m, const void* ptr, uint64_t d0, uint64_t d1, uint32_t b0, uint32_t b1, bool u8 = false) {
   uint64_t dims[2] = {d0, d1}, str[1] = {u8 ? d0 : d0 * 2};
@@ -1488,6 +1491,14 @@ void tu_runIn(const float* msa, const half* lnIn, const float* lnS, const float*
               cudaStream_t stream, bool usePdl,
               int nPad, float scaleL, float scaleR,
               const float* bL, const float* bR) {
+#if LF_AF2_ONLY_ON
+  (void)msa; (void)lnIn; (void)lnS; (void)lnO; (void)wl; (void)wr; (void)mask;
+  (void)Lt16; (void)Rt16; (void)S; (void)Sp; (void)n; (void)Cm;
+  (void)lnAtt; (void)lnS1; (void)lnO1; (void)stream; (void)usePdl;
+  (void)nPad; (void)scaleL; (void)scaleR; (void)bL; (void)bR;
+  fprintf(stderr, "opmFused90: tu_runIn unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
+  exit(1);
+#else
   static thread_local int initDev = -1;
   const int dev = currentDevId();
   if (initDev != dev) {
@@ -1517,6 +1528,7 @@ void tu_runIn(const float* msa, const half* lnIn, const float* lnS, const float*
     lf_tu::launchPdl(inK16Tiled<64, false, false>, grid, dim3(128), SMEM_IN16<64, false, false>, stream, usePdl,
                      msa, nullptr, lnS, lnO, wl, wr, mask, Lt16, Rt16, S, Sp, n, nullptr, nullptr, nullptr, scaleL, scaleR, bL, bR);
   }
+#endif
 }
 
 void tu_runFused(const half* Lt16, const half* Rt16, const half* wKMajor,
@@ -1527,6 +1539,11 @@ void tu_runFused(const half* Lt16, const half* Rt16, const half* wKMajor,
   const int dev = currentDevId();
   const int sms = currentDevSms(dev);
   if (use3Wg) {
+#if LF_AF2_ONLY_ON
+    (void)pvOvf;
+    fprintf(stderr, "opmFused90: 3WG opm16Fused unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
+    exit(1);
+#else
     static thread_local int ready3Dev = -1;
     if (ready3Dev != dev) {
       bool ok = false;
@@ -1553,13 +1570,16 @@ void tu_runFused(const half* Lt16, const half* Rt16, const half* wKMajor,
       lf_tu::launchPdl(opm16Fused3WgK, dim3(grid), dim3(512), SMEM_FUSED3, stream, usePdl, p);
     }
     return;
+#endif
   }
   static thread_local int readyDev = -1;
   if (readyDev != dev) {
     bool ok = false;
     lf_tu::setSmemOnce(opm16FusedK<false>, ok, SMEM_FUSED, "opm16FusedK<false>");
+#if !LF_AF2_ONLY_ON
     ok = false;
     lf_tu::setSmemOnce(opm16FusedKeepK<false>, ok, SMEM_FUSED, "opm16FusedKeepK<false>");
+#endif
     readyDev = dev;
   }
   const int np16 = (n + 15) & ~15;
@@ -1574,8 +1594,13 @@ void tu_runFused(const half* Lt16, const half* Rt16, const half* wKMajor,
   p.down = down; p.up = up; p.after = after;
   const unsigned grid = (unsigned)std::min(p.totalTiles, sms);
   if (keep) {
+#if LF_AF2_ONLY_ON
+    fprintf(stderr, "opmFused90: keep output unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
+    exit(1);
+#else
     const OpmFusedKeepP q{p, keep};
     lf_tu::launchPdl(opm16FusedKeepK<false>, dim3(grid), dim3(384), SMEM_FUSED, stream, usePdl, q);
+#endif
   } else {
     lf_tu::launchPdl(opm16FusedK<false>, dim3(grid), dim3(384), SMEM_FUSED, stream, usePdl, p);
   }
@@ -1587,6 +1612,14 @@ void tu_runIn8(const float* msa, const half* lnIn, const float* lnS, const float
                half* lnAtt, const float* lnS1, const float* lnO1,
                cudaStream_t stream, bool usePdl, int nPad,
                const float* bL, const float* bR) {
+#if LF_AF2_ONLY_ON
+  (void)msa; (void)lnIn; (void)lnS; (void)lnO; (void)wl; (void)wr; (void)mask;
+  (void)Lt8; (void)Rt8; (void)S; (void)Sp; (void)n; (void)Cm; (void)scale8;
+  (void)lnAtt; (void)lnS1; (void)lnO1; (void)stream; (void)usePdl; (void)nPad;
+  (void)bL; (void)bR;
+  fprintf(stderr, "opmFused90: tu_runIn8 unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
+  exit(1);
+#else
   static thread_local int initDev = -1;
   const int dev = currentDevId();
   if (initDev != dev) {
@@ -1616,6 +1649,7 @@ void tu_runIn8(const float* msa, const half* lnIn, const float* lnS, const float
     lf_tu::launchPdl(inK16Tiled<64, false, false, true>, grid, dim3(128), SMEM_IN16<64, false, false>, stream, usePdl,
                      msa, nullptr, lnS, lnO, wl, wr, mask, Lt8, Rt8, S, Sp, n, nullptr, nullptr, nullptr, scale8, scale8, bL, bR);
   }
+#endif
 }
 
 void tu_runFused8(const uint8_t* Lt8, const uint8_t* Rt8, const half* wKMajor,
@@ -1628,8 +1662,10 @@ void tu_runFused8(const uint8_t* Lt8, const uint8_t* Rt8, const half* wKMajor,
   if (ready8Dev != dev) {
     bool ok = false;
     lf_tu::setSmemOnce(opm16FusedK<true, false>, ok, SMEM_FUSED, "opm16FusedK<true,false>");
+#if !LF_AF2_ONLY_ON
     ok = false;
     lf_tu::setSmemOnce(opm16FusedKeepK<true, false>, ok, SMEM_FUSED, "opm16FusedKeepK<true,false>");
+#endif
     ready8Dev = dev;
   }
   const int np16 = (n + 15) & ~15;
@@ -1644,8 +1680,13 @@ void tu_runFused8(const uint8_t* Lt8, const uint8_t* Rt8, const half* wKMajor,
   p.down = down; p.up = up; p.after = after;
   const unsigned grid = (unsigned)std::min(p.totalTiles, sms);
   if (keep) {
+#if LF_AF2_ONLY_ON
+    fprintf(stderr, "opmFused90: keep output unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
+    exit(1);
+#else
     const OpmFusedKeepP q{p, keep};
     lf_tu::launchPdl(opm16FusedKeepK<true, false>, dim3(grid), dim3(384), SMEM_FUSED, stream, usePdl, q);
+#endif
   } else {
     lf_tu::launchPdl(opm16FusedK<true, false>, dim3(grid), dim3(384), SMEM_FUSED, stream, usePdl, p);
   }
@@ -1660,6 +1701,10 @@ void tu_runFused8P8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMa
   const int sms = currentDevSms(dev);
 #if LF_OPM8_3WG
   if (use3Wg && n >= 192 && Sp > 1024) {
+#if LF_AF2_ONLY_ON
+    fprintf(stderr, "opmFused90: 3WG opm8Fused unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
+    exit(1);
+#else
     static thread_local int ready8_3Dev = -1;
     if (ready8_3Dev != dev) {
       bool ok = false;
@@ -1686,14 +1731,17 @@ void tu_runFused8P8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMa
       lf_tu::launchPdl(opm8Fused3WgK, dim3(grid), dim3(512), SMEM_FUSED3, stream, usePdl, p);
     }
     return;
+#endif
   }
 #endif
   static thread_local int ready8p8Dev = -1;
   if (ready8p8Dev != dev) {
     bool ok = false;
     lf_tu::setSmemOnce(opm16FusedK<true, true>, ok, SMEM_FUSED, "opm16FusedK<true,true>");
+#if !LF_AF2_ONLY_ON
     ok = false;
     lf_tu::setSmemOnce(opm16FusedKeepK<true, true>, ok, SMEM_FUSED, "opm16FusedKeepK<true,true>");
+#endif
     ready8p8Dev = dev;
   }
   const int np16 = (n + 15) & ~15;
@@ -1708,8 +1756,13 @@ void tu_runFused8P8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMa
   p.down = down; p.up = up; p.after = after;
   const unsigned grid = (unsigned)std::min(p.totalTiles, sms);
   if (keep) {
+#if LF_AF2_ONLY_ON
+    fprintf(stderr, "opmFused90: keep output unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
+    exit(1);
+#else
     const OpmFusedKeepP q{p, keep};
     lf_tu::launchPdl(opm16FusedKeepK<true, true>, dim3(grid), dim3(384), SMEM_FUSED, stream, usePdl, q);
+#endif
   } else {
     lf_tu::launchPdl(opm16FusedK<true, true>, dim3(grid), dim3(384), SMEM_FUSED, stream, usePdl, p);
   }
@@ -2110,27 +2163,48 @@ void tu_runFusedWide(const half* Lt16, const half* Rt16, const half* wKMajor,
                      const float* bias, const float* norm, float* pair,
                      int n, int Sp, int C, float down, float up, bool after,
                      cudaStream_t stream, bool usePdl, float* keep) {
+#if LF_AF2_ONLY_ON
+  (void)Lt16; (void)Rt16; (void)wKMajor; (void)bias; (void)norm; (void)pair;
+  (void)n; (void)Sp; (void)down; (void)up; (void)after; (void)stream; (void)usePdl; (void)keep;
+  fprintf(stderr, "opmFused90: wide C=%d unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n", C);
+  exit(1);
+#else
   if (C == 320) launchWideImpl<320, false, false>(Lt16, Rt16, wKMajor, bias, norm, pair, n, Sp, down, up, after, stream, usePdl, nullptr, keep);
   else if (C == 448) launchWideImpl<448, false, false>(Lt16, Rt16, wKMajor, bias, norm, pair, n, Sp, down, up, after, stream, usePdl, nullptr, keep);
   else { fprintf(stderr, "opmFused90: unsupported wide C=%d\n", C); exit(1); }
+#endif
 }
 
 void tu_runFused8Wide(const uint8_t* Lt8, const uint8_t* Rt8, const half* wKMajor,
                       const float* bias, const float* norm, float* pair,
                       int n, int Sp, int C, float down, float up, bool after,
                       cudaStream_t stream, bool usePdl, float* keep) {
+#if LF_AF2_ONLY_ON
+  (void)Lt8; (void)Rt8; (void)wKMajor; (void)bias; (void)norm; (void)pair;
+  (void)n; (void)Sp; (void)down; (void)up; (void)after; (void)stream; (void)usePdl; (void)keep;
+  fprintf(stderr, "opmFused90: wide C=%d unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n", C);
+  exit(1);
+#else
   if (C == 320) launchWideImpl<320, true, false>(Lt8, Rt8, wKMajor, bias, norm, pair, n, Sp, down, up, after, stream, usePdl, nullptr, keep);
   else if (C == 448) launchWideImpl<448, true, false>(Lt8, Rt8, wKMajor, bias, norm, pair, n, Sp, down, up, after, stream, usePdl, nullptr, keep);
   else { fprintf(stderr, "opmFused90: unsupported wide C=%d\n", C); exit(1); }
+#endif
 }
 
 void tu_runFused8P8Wide(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMajor,
                         const float* bias, const float* norm, float* pair,
                         int n, int Sp, int C, float down, float up, bool after,
                         cudaStream_t stream, bool usePdl, unsigned* pvOvf, float* keep) {
+#if LF_AF2_ONLY_ON
+  (void)Lt8; (void)Rt8; (void)w8KMajor; (void)bias; (void)norm; (void)pair;
+  (void)n; (void)Sp; (void)down; (void)up; (void)after; (void)stream; (void)usePdl; (void)pvOvf; (void)keep;
+  fprintf(stderr, "opmFused90: wide C=%d unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n", C);
+  exit(1);
+#else
   if (C == 320) launchWideImpl<320, true, true>(Lt8, Rt8, w8KMajor, bias, norm, pair, n, Sp, down, up, after, stream, usePdl, pvOvf, keep);
   else if (C == 448) launchWideImpl<448, true, true>(Lt8, Rt8, w8KMajor, bias, norm, pair, n, Sp, down, up, after, stream, usePdl, pvOvf, keep);
   else { fprintf(stderr, "opmFused90: unsupported wide C=%d\n", C); exit(1); }
+#endif
 }
 #endif
 

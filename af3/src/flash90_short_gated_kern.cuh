@@ -15,6 +15,7 @@
 //  - Balanced 4+2+1 max tree + PEAKS + 4-way interleaved ex2/mmaOL + PV/loadBias overlap
 //  - ZERO_Y register-direct coalesced uint2 output stores (0 SMEM staging) + PDL
 #define LF_FLASH90_TU 1
+#include "af2_only.h"
 #include "tu_common.cuh"
 #include "flash90_long.h"
 
@@ -1217,15 +1218,31 @@ static bool dispatchShortGated32(bool e8, int outKind, const half* qkvg, const h
 
   if (qt == 3) {
     if (e8) {
-      if (outKind == 0) dispatchLast<3, true, true, HACC>(p, last, sms, stream, usePdl);
-      else dispatchLast<3, true, false, HACC>(p, last, sms, stream, usePdl);
+      if (outKind == 0) {
+        dispatchLast<3, true, true, HACC>(p, last, sms, stream, usePdl);
+      } else {
+#if LF_AF2_ONLY_ON
+        fprintf(stderr, "flash90_short_gated: E8 non-u8 attention unavailable in LF_AF2_ONLY (outKind=%d, rebuild with LF_AF2_ONLY=0)\n", outKind);
+        exit(1);
+#else
+        dispatchLast<3, true, false, HACC>(p, last, sms, stream, usePdl);
+#endif
+      }
     } else {
       dispatchLast<3, false, false, HACC>(p, last, sms, stream, usePdl);
     }
   } else {
     if (e8) {
-      if (outKind == 0) dispatchLast<4, true, true, HACC>(p, last, sms, stream, usePdl);
-      else dispatchLast<4, true, false, HACC>(p, last, sms, stream, usePdl);
+      if (outKind == 0) {
+        dispatchLast<4, true, true, HACC>(p, last, sms, stream, usePdl);
+      } else {
+#if LF_AF2_ONLY_ON
+        fprintf(stderr, "flash90_short_gated: E8 non-u8 attention unavailable in LF_AF2_ONLY (outKind=%d, rebuild with LF_AF2_ONLY=0)\n", outKind);
+        exit(1);
+#else
+        dispatchLast<4, true, false, HACC>(p, last, sms, stream, usePdl);
+#endif
+      }
     } else {
       dispatchLast<4, false, false, HACC>(p, last, sms, stream, usePdl);
     }

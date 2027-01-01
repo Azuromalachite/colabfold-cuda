@@ -10,6 +10,7 @@
 //  - Peeled t==0 + steady t=1..QT-2 loop + compact LAST tail, PEAKS, 4-way ex2/mmaOL interleave, PV/LDSM overlap
 //  - ZERO_Y register-direct coalesced uint2 output stores (0 SMEM staging) + PDL
 #define LF_FLASH90_TU 1
+#include "af2_only.h"
 #include "tu_common.cuh"
 #include "flash90_long.h"
 
@@ -1158,8 +1159,16 @@ static void dispatchMedLast(const MedGatedP& p, int last, int sms, cudaStream_t 
 template <int QT, bool HACC>
 static void dispatchMedQt(const MedGatedP& p, bool e8, int outKind, int last, int sms, cudaStream_t stream, bool usePdl) {
   if (e8) {
-    if (outKind == 0) dispatchMedLast<QT, true, true, HACC>(p, last, sms, stream, usePdl);
-    else dispatchMedLast<QT, true, false, HACC>(p, last, sms, stream, usePdl);
+    if (outKind == 0) {
+      dispatchMedLast<QT, true, true, HACC>(p, last, sms, stream, usePdl);
+    } else {
+#if LF_AF2_ONLY_ON
+      fprintf(stderr, "flash90_med_gated: E8 non-u8 attention unavailable in LF_AF2_ONLY (outKind=%d, rebuild with LF_AF2_ONLY=0)\n", outKind);
+      exit(1);
+#else
+      dispatchMedLast<QT, true, false, HACC>(p, last, sms, stream, usePdl);
+#endif
+    }
   } else {
     dispatchMedLast<QT, false, false, HACC>(p, last, sms, stream, usePdl);
   }
