@@ -2456,14 +2456,52 @@ The `cf-af3` gate ran on seven cards. Between 107 and 115 cases passed per card,
 | #2216 | Arthur Zalevsky, FALSIFY | `build.sh` | Keep the list of switched-off source files away from the scan for stale job tickets. The list could be deleted, and the build then compiled files it meant to skip. |
 | BioEmu-2 builds | CODEX | `build.sh` | Leave out the source files of switched-off options, as for the other programs. |
 | #2213 `LF_BE2_PAIR16` and #2219 `LF_BE2_FUSED_OUT_SM90` 0, off | Alex Naka, FALSIFY, CODEX | BioEmu-2 on Hopper | Store the pair in 16 bits. Fuse the atom output after attention. The gate now checks every atom of every sample for finite coordinates. |
-| #2227 `LF_BE2_S2Q_SM70` 0, off | Ink-33, CODEX | BioEmu-2 on V100 | Mix the atoms in one kernel instead of two. An earlier CUDA error stops the run, and the memory plan follows the kernel that will run. |
+| #2227 `LF_BE2_S2Q_SM70` 0, off | Ink-33, CODEX | BioEmu-2 on V100 | Mix the atoms in one kernel instead of two. An earlier CUDA error stops the run, and the memory plan follows the kernel that will run. Ink-33 checked the split, the stop after an error and repeated server jobs on a V100. |
 | #2223 `LF_V100_OCC` 0, off | ChocoParrot, CODEX | Triangles on V100 | Put two blocks on each SM in the second half of the outgoing triangle. On the author's V100 this kernel took 2,205 ms instead of 3,340 at 1,490 tokens. |
 | #2210 `LF_FG2R64_L2_SM12` 0, off | OSYDEN | Chai-1 and IntelliFold-2 on Blackwell | Report 8-bit inputs above 448 before they saturate in 64-wide pair attention. |
 | #2214 `LF_RF3_ADAMX2_SM12` 0, off | OSYDEN, FALSIFY | RosettaFold3 on Blackwell | Compute two conditioning outputs in one kernel. |
 | `LF_DDE_R3_EDGE` 0, off | DANIAL, CODEX | OpenDDE-v2 on Hopper | Take three query tiles per step when there are 33. |
 | #2198 `LF_WIDE_F8_SM12` 0, off | ABHCI15, CODEX | Wide attention on Blackwell | Use the stock kernel when the optional buffer does not fit. |
 | #2215, #2222 | HOMIE | Tests | Check the half-precision saturation guard on all 65,536 values, and the read and clear of the overflow word. |
-| #2129, #2150, #2182, #2204, #2205, #2206, #2217, #2230 | HOMIE, FALSIFY, CODEX | Developer notes | Record what a paired timing file should hold, how to compare device code, which pair widths each model uses and how seeds change a verdict. Correct which cards run the M = 128 kernels by default. |
+| #2129, #2150, #2182, #2204, #2205, #2206, #2217, #2228, #2230, #2233, #2235 | HOMIE, FALSIFY, CODEX | Developer notes | Record what a paired timing file should hold, how to compare device code, which pair widths each model uses and how seeds change a verdict. Correct which cards run the M = 128 kernels by default. |
+
+Clean builds on a 16-core machine, half of them with the old build first. Each number is a mean. For an H100:
+
+| Program | Builds of each | CPU time, Batch 72 | Batch 73 | Wall time, Batch 72 | Batch 73 |
+|---|---:|---:|---:|---:|---:|
+| `cf-af3` | 6 | 2,894 s | 2,682 s | 165 s | 154 s |
+| `cf-af2` | 2 | 1,385 s | 1,332 s | 84 s | 83 s |
+| `cf-ef2` | 2 | 903 s | 920 s | 88 s | 88 s |
+| `cf-msap` | 2 | 580 s | 574 s | 78 s | 78 s |
+| `cf-rfd4p` | 2 | 555 s | 546 s | 72 s | 72 s |
+| `cf-bioemu2` | 2 | 456 s | 451 s | 51 s | 50 s |
+| `cf-plm` | 2 | 350 s | 362 s | 73 s | 74 s |
+
+For a T4, where the kernels are the same as in Batch 72. `cf-af3` takes about 4% more CPU time. The cause is not known yet.
+
+| Program | Builds of each | CPU time, Batch 72 | Batch 73 | Wall time, Batch 72 | Batch 73 |
+|---|---:|---:|---:|---:|---:|
+| `cf-af3` | 6 | 677 s | 702 s | 76 s | 78 s |
+| `cf-af2` | 6 | 354 s | 347 s | 62 s | 62 s |
+| `cf-ef2` | 6 | 396 s | 389 s | 58 s | 54 s |
+
+Batch 72 and Batch 73 folded the same inputs, and the output files were compared. On every card but the H100 the kernels of `cf-af3`, `cf-af2`, `cf-ef2` and `cf-bioemu2` are those of Batch 72. In `cf-msap`, `cf-plm` and `cf-rfd4p` 45 attention kernels with a new type in their name replace 47 on every card. The tests ran on H100s and an A100.
+
+| Check | Same | Different | Failed on both |
+|---|---:|---:|---|
+| H100, 108 folds | 108 | 0 | none |
+| H100, more inputs, fourteen models, 30 to 1,100 tokens | 192 | 0 | none |
+| H100, ColabFold, three models | 330 | 0 | none |
+| H100, seven models at 400 to 1,000 tokens, four modes | 112 | 0 | none |
+| Two H100s, `--gpus=2` | 84 | 0 | none |
+| H100, BioEmu-2, 24 to 1,400 residues | 16 | 0 | none |
+| H100, `cf-msap` and `cf-plm`, 100 to 1,000 tokens | 13 | 0 | none |
+| A100, folds, BioEmu-2 and low memory | 85 | 0 | 1: Boltz-2 at 1,000 tokens with `--memory=8` |
+| A100, `cf-rfd4p`, five jobs with and without `--metrics` | 10 | 0 | none |
+
+The folds run as fast as before. On an H100, each timed twice per build in alternating order, ten pairs of model and mode at 400 and 1,000 tokens changed by between −2.1% and +0.8%.
+
+The `cf-af3` gate passed 107 cases on the H100 and 115 on the A100, and the `cf-rfd4p` gate 32 on the H100, as in earlier batches. The others moved against the recorded baseline.
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
