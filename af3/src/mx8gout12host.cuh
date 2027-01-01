@@ -157,6 +157,83 @@ struct PreparedContig {
   bool useRowColIn = false;
 };
 
+#if LF_CHAI_JOIN_GOUT_SM12
+struct ChaiJoinArm {
+  bool want = false;
+  bool rowDone = false;
+  const void* pairDst = nullptr;
+  int n = 0;
+  std::string rowPre;
+  std::string colPre;
+  P16* rowG16 = nullptr;
+  PreparedContig rowPrep{};
+};
+inline LF_TLS ChaiJoinArm CHAI_JOIN{};
+
+inline bool ensureReadyJoined256() {
+  static LF_TLS int state = -1;
+  static LF_TLS int lastDev = -1;
+  int dev = 0;
+  CK(cudaGetDevice(&dev));
+  if (state >= 0 && dev == lastDev) return state > 0;
+  if (capturingNow()) return false;
+  RelaxedCaptureGuard guard;
+  const bool ok = (ccOf() == 120 || ccOf() == 121) && readyJoined256() && (fl90::pvOvfDev() != nullptr);
+  lastDev = dev;
+  state = ok ? 1 : 0;
+  return ok;
+}
+
+inline void warmJoined256() {
+  if (!capturingNow()) (void)ensureReadyJoined256();
+}
+
+inline void flushChaiJoinRow() {
+  if (!CHAI_JOIN.rowDone) return;
+  const size_t prs = (size_t)CHAI_JOIN.n * (size_t)CHAI_JOIN.n;
+  if (!launchContig(256, &CHAI_JOIN.rowPrep.p->tmW, reinterpret_cast<const uint4*>(CHAI_JOIN.rowPrep.p->sfW),
+                    CHAI_JOIN.rowG16, const_cast<void*>(CHAI_JOIN.pairDst), prs, 256,
+                    CHAI_JOIN.rowPrep.ovf, STREAM)) {
+    fprintf(stderr, "mx8go12: failed to flush deferred Chai-1 GridRow output\n");
+    lfExit(1);
+  }
+  fl90::PV_HACC_USED = true;
+  CHAI_JOIN.rowDone = false;
+}
+
+struct ChaiJoinGuard {
+  bool active = false;
+  ChaiJoinGuard() = default;
+  void arm(const void* dst, int n, int C, const std::string& rowPre, const std::string& colPre) {
+    if (!PAIR16 || !MXFP8_GOUT_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return;
+#if LF_MXFP8_GOUT_SM12 == 2
+    if (!lfmath::allowApprox()) return;
+#endif
+    if (C != 256 || n < 128 || (size_t)n * (size_t)n > (size_t)UINT32_MAX) return;
+    if (TIGHT_STACK || !MASK_ALL_ONES || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return;
+    if (isExcludedPrefix(rowPre) || isExcludedPrefix(colPre)) return;
+    if (isDeadGridAttention(rowPre) || isDeadGridAttention(colPre)) return;
+    if (hasW(rowPre + ".outputProjectionBias") || hasW(colPre + ".outputProjectionBias")) return;
+    if (!fitsSmem(smemBytes(512)) || !ensureReadyJoined256()) return;
+    const size_t prs = (size_t)n * (size_t)n;
+    const size_t rowBytes = prs * 256u * sizeof(P16);
+    if (!roomFor(rowBytes, { "grid.row16" })) return;
+    P16* buf = scratch<P16>("grid.row16", prs * 256u, false);
+    if (!buf || (((uintptr_t)buf) & 15u) != 0) return;
+    CHAI_JOIN = ChaiJoinArm{ true, false, dst, n, rowPre, colPre, buf, {} };
+    active = true;
+  }
+  ~ChaiJoinGuard() {
+    if (active) {
+      flushChaiJoinRow();
+      CHAI_JOIN = ChaiJoinArm{};
+    }
+  }
+  ChaiJoinGuard(const ChaiJoinGuard&) = delete;
+  ChaiJoinGuard& operator=(const ChaiJoinGuard&) = delete;
+};
+#endif
+
 #if LF_GOUT_IF2_SM12
 inline bool rowColInCanLaunch(const std::string& pre, const void* pairDst, size_t prs, int Wd, int C) {
   return ROW_COL_IN.want && !ROW_COL_IN.done && Wd == 512 && C == 512 &&
@@ -211,6 +288,9 @@ inline bool runContig(const std::string& pre, const P16* g16,
   const Packed* p = prep.p;
   unsigned* ovf = prep.ovf;
   if (!p) {
+#if LF_CHAI_JOIN_GOUT_SM12
+    if (CHAI_JOIN.rowDone && pre == CHAI_JOIN.colPre) flushChaiJoinRow();
+#endif
     if (sfG8) { fprintf(stderr, "mx8go12: consumer declined packed MPFA output\n"); lfExit(1); }
     return false;
   }
@@ -227,7 +307,30 @@ inline bool runContig(const std::string& pre, const P16* g16,
     if (!ok && lerr != cudaSuccess) CK(lerr);
     if (ok) ROW_COL_IN.done = true;
   }
+#if LF_CHAI_JOIN_GOUT_SM12
+  if (!ok && !sfG8 && CHAI_JOIN.want && Wd == 256 && C == 256 &&
+      pairDst == CHAI_JOIN.pairDst && prs == (size_t)CHAI_JOIN.n * (size_t)CHAI_JOIN.n) {
+    if (!CHAI_JOIN.rowDone && pre == CHAI_JOIN.rowPre && g16 == CHAI_JOIN.rowG16) {
+      CHAI_JOIN.rowPrep = prep;
+      CHAI_JOIN.rowDone = true;
+      return true;
+    }
+    if (CHAI_JOIN.rowDone && pre == CHAI_JOIN.colPre) {
+      ok = launchJoined256(&CHAI_JOIN.rowPrep.p->tmW, reinterpret_cast<const uint4*>(CHAI_JOIN.rowPrep.p->sfW),
+                           CHAI_JOIN.rowG16, &p->tmW, reinterpret_cast<const uint4*>(p->sfW),
+                           g16, pairDst, prs, ovf, STREAM);
+      if (ok) {
+        CHAI_JOIN.rowDone = false;
+      } else {
+        flushChaiJoinRow();
+      }
+    }
+  }
+#endif
   if (!ok) {
+#if LF_CHAI_JOIN_GOUT_SM12
+    if (CHAI_JOIN.rowDone && pre == CHAI_JOIN.colPre) flushChaiJoinRow();
+#endif
     ok = launchContig(Wd, &p->tmW, reinterpret_cast<const uint4*>(p->sfW),
                       g16, pairDst, prs, C, ovf, STREAM, sfG8);
     if (ok && sfG8) CK(cudaGetLastError());

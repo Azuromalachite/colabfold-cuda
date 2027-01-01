@@ -7718,6 +7718,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   if (GRID_JOIN.want) GRID_JOIN.rows = R;
   float scale = 1.f / sqrtf((float)D);
   int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);            // (multi-GPU: this rank's rows or columns)
+#if LF_MXFP8_GOUT_SM12 && LF_CHAI_JOIN_GOUT_SM12 && defined(LF_AF3_MAIN_TU)
+  if (mx8go12::CHAI_JOIN.rowDone && pre == mx8go12::CHAI_JOIN.colPre &&
+      (R < (size_t)n || glo != 0 || ghi != n || !PAIR16 || !directOut || outBias ||
+       !(tr && RESIDUAL_UNTRANSPOSED) || into(pair) != mx8go12::CHAI_JOIN.pairDst ||
+       fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD)) {
+    mx8go12::flushChaiJoinRow();
+  }
+#endif
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
   // Keep RR=2 row-pair alignment without ever raising low-VRAM R < 2:
   // skip flash_d16_sp for the whole block if chunked R < RR or glo is odd; round R >= RR down to RR.
@@ -8761,10 +8769,24 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           continue;
         }
 #if LF_MOL1_SHORT320 && defined(LF_AF3_MAIN_TU)
-        P16* g16 = short320.out ? static_cast<P16*>(short320.out) : scratch<P16>("grid.gathered", prs * Wd);
+        P16* g16 = short320.out ? static_cast<P16*>(short320.out) :
+#if LF_MXFP8_GOUT_SM12 && LF_CHAI_JOIN_GOUT_SM12
+            (mx8go12::CHAI_JOIN.want && !mx8go12::CHAI_JOIN.rowDone && pre == mx8go12::CHAI_JOIN.rowPre &&
+             !tr && r0 == 0 && rows == (size_t)n && Wd == 256 && C == 256 &&
+             into(pair) == mx8go12::CHAI_JOIN.pairDst && mx8go12::CHAI_JOIN.rowG16)
+                ? mx8go12::CHAI_JOIN.rowG16 :
+#endif
+            scratch<P16>("grid.gathered", prs * Wd);
         bool directDone = short320.done;
 #else
-        P16* g16 = scratch<P16>("grid.gathered", prs * Wd);
+        P16* g16 =
+#if LF_MXFP8_GOUT_SM12 && LF_CHAI_JOIN_GOUT_SM12 && defined(LF_AF3_MAIN_TU)
+            (mx8go12::CHAI_JOIN.want && !mx8go12::CHAI_JOIN.rowDone && pre == mx8go12::CHAI_JOIN.rowPre &&
+             !tr && r0 == 0 && rows == (size_t)n && Wd == 256 && C == 256 &&
+             into(pair) == mx8go12::CHAI_JOIN.pairDst && mx8go12::CHAI_JOIN.rowG16)
+                ? mx8go12::CHAI_JOIN.rowG16 :
+#endif
+            scratch<P16>("grid.gathered", prs * Wd);
         bool directDone = false;
 #endif
 #if LF_WIDE_F8_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
@@ -9017,8 +9039,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #else
             if (!didOutC)
 #endif
-              didOutC = mx8w12::tryRunGout(pre, g16,
-                                           reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C);
+              didOutC =
+#if LF_MXFP8_GOUT_SM12 && LF_CHAI_JOIN_GOUT_SM12
+                  (mx8go12::CHAI_JOIN.want && (pre == mx8go12::CHAI_JOIN.rowPre || mx8go12::CHAI_JOIN.rowDone)) ? false :
+#endif
+                  mx8w12::tryRunGout(pre, g16,
+                                     reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C);
 #endif
 #if LF_MXFP8_GOUT_SM12 && defined(LF_AF3_MAIN_TU)
             if (!didOutC)
@@ -9055,6 +9081,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         }
       }
     }
+#if LF_MXFP8_GOUT_SM12 && LF_CHAI_JOIN_GOUT_SM12 && defined(LF_AF3_MAIN_TU)
+    if (mx8go12::CHAI_JOIN.rowDone && pre == mx8go12::CHAI_JOIN.colPre) mx8go12::flushChaiJoinRow();
+#endif
     T* gathered = scratch<T>("grid.gathered", prs * Wd);
     bool wideDone = false;
     if constexpr (std::is_same_v<T, half>) if (wide8) {
