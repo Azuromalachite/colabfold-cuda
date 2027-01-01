@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Tests for dev/tools/resusage.py: python3 dev/tools/test_resusage.py"""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import resusage  # noqa: E402
+
+
+# The shape cuobjdump 13.0 writes: the name carries the colon, the columns follow on one line.
+DUMP = """
+Fatbin elf code:
+================
+arch = sm_120a
+code version = [1,7]
+host = linux
+compile_size = 64bit
+
+  Function _ZN5wideK4fastEv:
+  REG:254 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:1208 TEXTURE:0 SURFACE:0 SAMPLER:0
+  Function _ZN5wideK4slowEv:
+  REG:86 STACK:16 SHARED:0 LOCAL:8 CONSTANT[0]:904 TEXTURE:0 SURFACE:0 SAMPLER:0
+  Function _ZN5other5plainEv:
+  REG:32 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:16 TEXTURE:0 SURFACE:0 SAMPLER:0
+"""
+
+# The older spelling, with the colon after the keyword instead of after the name.
+DUMP_OLD = """
+  Function : _ZN5wideK4fastEv
+  REG:100 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:8 TEXTURE:0 SURFACE:0 SAMPLER:0
+"""
+
+
+def write(text, suffix=".res"):
+    fh = tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False)
+    fh.write(text)
+    fh.close()
+    return fh.name
+
+
+class ParseTests(unittest.TestCase):
+    def test_parses_the_shipping_spelling_with_the_colon_on_the_name(self):
+        k = resusage.parse(DUMP)
+        self.assertEqual(sorted(k), ["_ZN5other5plainEv", "_ZN5wideK4fastEv", "_ZN5wideK4slowEv"])
+        self.assertEqual(k["_ZN5wideK4fastEv"],
+                         {"REG": 254, "STACK": 0, "SHARED": 1024, "LOCAL": 0})
+
+    def test_parses_the_older_spelling_with_the_colon_after_the_keyword(self):
+        k = resusage.parse(DUMP_OLD)
+        self.assertEqual(k["_ZN5wideK4fastEv"]["REG"], 100)
+
+    def test_a_name_is_never_left_carrying_its_trailing_colon(self):
+        for text in (DUMP, DUMP_OLD):
+            for name in resusage.parse(text):
+                self.assertFalse(name.endswith(":"), name)
+
+    def test_a_kernel_in_two_sections_keeps_the_worst_value_of_each_column(self):
+        both = DUMP + """
+  Function _ZN5wideK4fastEv:
+  REG:120 STACK:24 SHARED:0 LOCAL:0 CONSTANT[0]:8 TEXTURE:0 SURFACE:0 SAMPLER:0
+"""
+        row = resusage.parse(both)["_ZN5wideK4fastEv"]
+        self.assertEqual(row["REG"], 254)    # the larger of 254 and 120
+        self.assertEqual(row["STACK"], 24)   # the larger of 0 and 24, so a spill is never hidden
+
+    def test_text_without_any_function_line_yields_nothing_rather_than_raising(self):
+        self.assertEqual(resusage.parse("Fatbin elf code:\narch = sm_80\n"), {})
+
+
+class SelectTests(unittest.TestCase):
+    def test_no_pattern_selects_every_kernel(self):
+        self.assertEqual(len(resusage.select(resusage.parse(DUMP), None)), 3)
+
+    def test_a_pattern_selects_by_substring_match(self):
+        k = resusage.select(resusage.parse(DUMP), "wideK")
+        self.assertEqual(sorted(k), ["_ZN5wideK4fastEv", "_ZN5wideK4slowEv"])
+
+    def test_a_pattern_matching_nothing_selects_nothing(self):
+        self.assertEqual(resusage.select(resusage.parse(DUMP), "absent"), {})
+
+    def test_a_malformed_pattern_is_reported_rather_than_traced_back(self):
+        with self.assertRaises(resusage.Error):
+            resusage.select(resusage.parse(DUMP), "wide(")
+
+
+class FindingTests(unittest.TestCase):
+    def test_spilling_finds_stack_and_local_and_leaves_clean_kernels_out(self):
+        bad = resusage.spilling(resusage.parse(DUMP))
+        self.assertEqual([n for n, _ in bad], ["_ZN5wideK4slowEv"])
+
+    def test_a_kernel_with_local_but_no_stack_still_counts_as_spilling(self):
+        only_local = """
+  Function _ZN1k1aEv:
+  REG:10 STACK:0 SHARED:0 LOCAL:4 CONSTANT[0]:0 TEXTURE:0 SURFACE:0 SAMPLER:0
+"""
+        self.assertEqual(len(resusage.spilling(resusage.parse(only_local))), 1)
+
+    def test_tight_uses_a_strict_margin_so_the_boundary_register_passes(self):
+        k = resusage.parse(DUMP)
+        # REG:254 is 1 below 255: a margin of 1 leaves it alone, a margin of 2 catches it.
+        self.assertEqual(resusage.tight(k, 1), [])
+        self.assertEqual([n for n, _ in resusage.tight(k, 2)], ["_ZN5wideK4fastEv"])
+
+    def test_tight_reports_the_fullest_kernel_first(self):
+        k = resusage.parse(DUMP)
+        # A margin of REG_MAX catches every kernel above REG:0, so all three are ordered here.
+        self.assertEqual([n for n, _ in resusage.tight(k, resusage.REG_MAX)],
+                         ["_ZN5wideK4fastEv", "_ZN5wideK4slowEv", "_ZN5other5plainEv"])
+
+
+class CompareTests(unittest.TestCase):
+    def test_a_kernel_added_on_one_side_only_is_named_on_that_side(self):
+        before = resusage.parse(DUMP_OLD)
+        after = resusage.parse(DUMP)
+        out = resusage.compare(before, after)
+        self.assertEqual(out["only_after"], ["_ZN5other5plainEv", "_ZN5wideK4slowEv"])
+        self.assertEqual(out["only_before"], [])
+
+    def test_a_changed_column_is_reported_with_both_values(self):
+        out = resusage.compare(resusage.parse(DUMP_OLD), resusage.parse(DUMP))
+        self.assertEqual(out["changed"]["_ZN5wideK4fastEv"]["REG"], (100, 254))
+
+    def test_two_identical_dumps_report_no_difference_at_all(self):
+        k = resusage.parse(DUMP)
+        self.assertEqual(resusage.compare(k, k),
+                         {"only_before": [], "only_after": [], "changed": {}})
+
+
+class RunTests(unittest.TestCase):
+    def setUp(self):
+        self.out, self.err = io.StringIO(), io.StringIO()
+        self.dump = write(DUMP)
+        self.old = write(DUMP_OLD)
+        self.addCleanup(os.unlink, self.dump)
+        self.addCleanup(os.unlink, self.old)
+
+    def run_it(self, *argv):
+        return resusage.run(list(argv), stdout=self.out, stderr=self.err)
+
+    def test_a_clean_selection_passes_no_spill(self):
+        self.assertEqual(self.run_it(self.dump, "--match", "other", "--no-spill"), 0)
+
+    def test_a_spilling_kernel_fails_no_spill_and_is_named(self):
+        self.assertEqual(self.run_it(self.dump, "--no-spill"), 1)
+        self.assertIn("_ZN5wideK4slowEv", self.out.getvalue())
+
+    def test_without_no_spill_a_spilling_binary_still_reports_success(self):
+        # The tool describes by default and only fails when asked to assert.
+        self.assertEqual(self.run_it(self.dump), 0)
+
+    def test_reg_headroom_fails_and_prints_the_distance_to_the_ceiling(self):
+        self.assertEqual(self.run_it(self.dump, "--reg-headroom", "8"), 1)
+        self.assertIn("1 from 255", self.out.getvalue())
+
+    def test_a_negative_headroom_is_refused_before_any_work(self):
+        self.assertEqual(self.run_it(self.dump, "--reg-headroom", "-1"), 2)
+        self.assertIn("negative", self.err.getvalue())
+
+    def test_compare_needs_exactly_two_paths(self):
+        self.assertEqual(self.run_it(self.dump, "--compare"), 2)
+        self.assertEqual(self.run_it(self.dump, self.old, self.dump, "--compare"), 2)
+
+    def test_two_paths_without_compare_are_refused(self):
+        self.assertEqual(self.run_it(self.dump, self.old), 2)
+
+    def test_compare_succeeds_and_prints_the_added_kernels(self):
+        self.assertEqual(self.run_it(self.old, self.dump, "--compare"), 0)
+        self.assertIn("+ _ZN5other5plainEv", self.out.getvalue())
+
+    def test_comparing_a_dump_with_itself_says_so_plainly(self):
+        self.assertEqual(self.run_it(self.dump, self.dump, "--compare"), 0)
+        self.assertIn("identical", self.out.getvalue())
+
+    def test_a_missing_file_is_one_line_and_status_two(self):
+        self.assertEqual(self.run_it("/no/such/dump.res"), 2)
+        self.assertIn("cannot read", self.err.getvalue())
+
+    def test_json_goes_to_stdout_and_parses(self):
+        self.assertEqual(self.run_it(self.dump, "--json"), 0)
+        self.assertEqual(json.loads(self.out.getvalue())["counts"]["total"], 3)
+
+    def test_json_out_writes_a_file_and_leaves_the_text_report_on_stdout(self):
+        path = write("", suffix=".json")
+        self.addCleanup(os.unlink, path)
+        self.assertEqual(self.run_it(self.dump, "--json-out", path), 0)
+        with open(path) as fh:
+            self.assertEqual(json.load(fh)["counts"]["total"], 3)
+        self.assertIn("kernels selected", self.out.getvalue())
+
+    def test_json_out_to_an_unwritable_path_is_one_line_and_status_two(self):
+        self.assertEqual(self.run_it(self.dump, "--json-out", "/no/such/dir/x.json"), 2)
+        self.assertIn("cannot write", self.err.getvalue())
+
+    def test_a_failing_assertion_still_writes_the_requested_json(self):
+        # The findings are the reason to run it; a non-zero status must not swallow them.
+        path = write("", suffix=".json")
+        self.addCleanup(os.unlink, path)
+        self.assertEqual(self.run_it(self.dump, "--no-spill", "--json-out", path), 1)
+        with open(path) as fh:
+            self.assertEqual(len(json.load(fh)["spilling"]), 1)
+
+    def test_an_elf_input_without_cuobjdump_explains_what_to_run(self):
+        path = write("", suffix=".bin")
+        self.addCleanup(os.unlink, path)
+        with open(path, "wb") as fh:
+            fh.write(b"\x7fELF\x02\x01\x01\x00" + b"\0" * 64)
+        self.assertEqual(self.run_it(path, "--cuobjdump", "cuobjdump-that-is-absent"), 2)
+        self.assertIn("not on PATH", self.err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
