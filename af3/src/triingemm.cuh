@@ -14,6 +14,9 @@
 // ch, 2ch + 1 b's (the [projection | gate] matrix's interleave, as triIn256K reads it).
 #pragma once
 #include "kshard.h"
+#ifndef LF_DDE_LN_PAGE_SM89
+#define LF_DDE_LN_PAGE_SM89 0
+#endif
 #ifndef LF_SKIP_TRIIN_GEMM448_SM89
 #define LF_SKIP_TRIIN_GEMM448_SM89 1
 #endif
@@ -68,7 +71,11 @@ namespace f8a { inline unsigned* pvHaccAcquire(); }
 template <int C, class PT, bool TR = false, bool E8 = false>
 __global__ void __launch_bounds__(256, 6)
 lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, const float* __restrict__ sc,
-         const float* __restrict__ of)
+         const float* __restrict__ of
+#if LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU)
+         , size_t pageBase = 0
+#endif
+         )
 #if LF_OWN(1)
 {
 #if defined(LF_KSHARD)
@@ -80,8 +87,14 @@ lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, 
   constexpr int K = C / 32;
   size_t q = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5), pp = (size_t)np * np;
   int lane = threadIdx.x & 31;
-  if (q >= pp) return;
-  unsigned u = (unsigned)q, i = u / (unsigned)np, j = u - i * (unsigned)np;
+  // Keep q local for the FP16 destination. Only the input coordinates move.
+#if LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU)
+  const size_t origin = pageBase;
+#else
+  constexpr size_t origin = 0;
+#endif
+  if (q + origin >= pp) return;
+  unsigned u = (unsigned)(q + origin), i = u / (unsigned)np, j = u - i * (unsigned)np;
   bool real = i < (unsigned)n && j < (unsigned)n;
   size_t pr = TR ? ((size_t)j * n + i) : ((size_t)i * n + j);
   if constexpr (K % 4 == 0) {
@@ -439,7 +452,11 @@ inline unsigned* tgH16Acquire() {
 template <int C, class TA, bool TR = false, bool HACC = false>
 __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, const float* __restrict__ pair,
     const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
-    half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32, unsigned* pvOvf = nullptr)
+    half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32, unsigned* pvOvf = nullptr
+#if LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU)
+    , size_t pageBase = 0
+#endif
+    )
 #if LF_OWN(2)
 {
   if constexpr ((HACC && LF_NEVER_TG_H16) ||                    // (tgH16Acquire())
@@ -458,7 +475,13 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
   int wm = warp & 1, wn = warp >> 1;
   const int ti = gridDim.y > 1 ? (int)blockIdx.x : (int)(blockIdx.x % ntLive);   // the column tile (fastest: a row tile's run together)
   const int t = ti < liveAb ? ti : NAB + (ti - liveAb);
-  const size_t pp = (size_t)np * np, row0 = (gridDim.y > 1 ? (size_t)blockIdx.y : (size_t)(blockIdx.x / ntLive)) * 128;
+  // Both operand planes, mask and gate retain full padded coordinates.
+#if LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU)
+  const size_t origin = pageBase;
+#else
+  constexpr size_t origin = 0;
+#endif
+  const size_t pp = (size_t)np * np, row0 = origin + (gridDim.y > 1 ? (size_t)blockIdx.y : (size_t)(blockIdx.x / ntLive)) * 128;
   const half* Wt = Wg + (size_t)t * C * 128;
   // the thread's eight rows' masks, read before the main loop (issued under the pipeline's fill)
   float msk[4][2];
@@ -485,7 +508,7 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
 #endif
   } else {
     (void)pvOvf;
-    tgMain<C>(X, Wt, row0, pp, smem, acc);
+    tgMain<C>(X, Wt, row0 - origin, pp - origin, smem, acc);
   }
   __syncthreads();                      // the stages are free: the epilogue's staging takes them
   if (t < NAB) {
@@ -715,6 +738,30 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
       // changes the refiner's memory budget, chunking and GEMM reduction order.
       half* work = scratch<half>("tri.lnplane", pp * C);
       CK(ddeproj89::triangle(pair, sc, of, Wg, work, n, np, K, tr, mask, a, b, t2, STREAM));
+      return true;
+    }
+  }
+#endif
+#if LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !LF_WIDE_H16_SM89
+  if constexpr (C == 384 && MAY_TR && std::is_same_v<TA, __nv_fp8_e4m3>) {
+    constexpr size_t page = 142 * 128;
+    if (PAIR16 && ccOf() == 89 && gemm16Sms() == 142 && pp >= 2 * page &&
+        cs == pp && np >= n && !(np & 15) && t2 && a && b) {
+      half* X = scratch<half>("tri.lnplane", pp * C);  // the stock launch's scratch request: same name, same size
+      auto runPages = [&](auto dir) {
+        constexpr bool TR = decltype(dir)::value;
+        static LF_TLS bool attr = false;
+        if (!attr) { smemAttr((triInGemmK<C, TA, TR>), (int)smem); attr = true; }
+        for (size_t q = 0; q < pp;) {
+          const size_t r = pp - q < page + page / 2 ? pp - q : page;
+          lnPlaneK<C, __nv_bfloat16, TR><<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of, q);
+          const dim3 pg((unsigned)ntLive, (unsigned)((r + 127) / 128));
+          triInGemmK<C, TA, TR><<<pg, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb, nullptr, q);
+          q += r;
+        }
+      };
+      if (tr) { runPages(std::true_type{}); }
+      else { runPages(std::false_type{}); }
       return true;
     }
   }
