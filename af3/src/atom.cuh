@@ -405,7 +405,9 @@ LF_ONCE_H AtomBlockCache prepareAtomBlock(const std::string& B, const float* qCo
   } else
 #endif
   // Only atomC16Capable's 128-channel Hopper kernels consume these eight tables.
-  if (atomC16Mode(qRows) > 0 && !ADA_RAW && C == 128 && !c.chained && hopperKernels()) {
+  // Without Transition2 the generic residual FFN reads and writes p.act,
+  // never the bf16 activation buffer passed between C16 blocks.
+  if (atomC16Mode(qRows) > 0 && !ADA_RAW && C == 128 && !c.chained && hopperKernels() && hasW(B + ".Transition2")) {
     auto ah = [&](const std::string& tag, size_t n) { return scratch<half>(B + tag, n); };
     auto ab = [&](const std::string& tag, size_t n) { return scratch<__nv_bfloat16>(B + tag, n); };
     c.qScale16 = ah(".qs16", qRows * C); c.qShift16 = ab(".qh16", qRows * C);
@@ -3417,14 +3419,17 @@ LF_ONCE_H const Chirality& chirality(size_t atoms)
 // The encoder's per-step part: the activation from (scaled) positions, the blocks, the
 // per-token aggregation. Fills o.skip and o.tokenAct.
 inline bool atomC16Capable(size_t qRows, size_t q1, int C, int Wd, bool up0, bool noRes,
-                           bool chained0, bool hasScale16, bool chiral, bool part, size_t R) {
+                           const std::vector<AtomBlockCache>& blocks, bool chiral, bool part, size_t R) {
 #if !defined(LF_AF3_MAIN_TU)
   (void)qRows; (void)q1; (void)C; (void)Wd; (void)up0; (void)noRes;
-  (void)chained0; (void)hasScale16; (void)chiral; (void)part; (void)R;
+  (void)blocks; (void)chiral; (void)part; (void)R;
   return false;
 #else
   if (atomC16Mode(q1) <= 0) return false;
-  if (!ATOM_HALF || ADA_RAW || chiral || noRes || chained0 || !hasScale16 || up0 || part) return false;
+  if (!ATOM_HALF || ADA_RAW || chiral || noRes || up0 || part || blocks.empty()) return false;
+  // Each block must consume the previous activation in the same format.
+  // prepareAtomBlock sets qScale16 only for the complete C16 table set.
+  for (const auto& block : blocks) if (!block.qScale16) return false;
   if (NS != 5 || q1 == 0 || qRows != (size_t)NS * q1 || R != qRows || C != 128 || Wd != 128) return false;
   static const bool diffBnd = true;
   static const bool s5Env = true;
@@ -3465,8 +3470,7 @@ LF_ONCE_H void encoderStep(const std::string& E, EncoderOut& o, const float* ato
   if (!o.blocks.empty()) { int i0 = C * 2; upGatedTransition1(E + ".blocks.0", C, i0, encUp0); }
   const bool encPart = ATOM_S1 > ATOM_S0 && NS == 1;
   const bool encC16 = preNorm0 && atomC16Capable(qRows, q1, C, o.heads * o.D, encUp0, o.noResidual,
-                                                 o.blocks[0].chained, o.blocks[0].qScale16 != nullptr,
-                                                 chiral, encPart, qRows);
+                                                 o.blocks, chiral, encPart, qRows);
   const bool encAct16 = encC16 && c16m >= 2;
   __nv_bfloat16* actBf16 = encAct16 ? scratch<__nv_bfloat16>("ab.act16", qRows * C) : nullptr;
 #if defined(LF_AF3_MAIN_TU)

@@ -9922,8 +9922,7 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   bool decUp0 = false;
   if (!d.blocks.empty()) { int i0 = C * 2; upGatedTransition1(Dd + ".blocks.0", C, i0, decUp0); }
   const bool decC16 = preNorm0 && atomC16Capable(qRows, q1, C, d.heads * d.D, decUp0, st.noResidual,
-                                                 d.blocks[0].chained, d.blocks[0].qScale16 != nullptr,
-                                                 false, part, R);
+                                                 d.blocks, false, part, R);
   const bool decAct16 = decC16 && c16m >= 2;
   __nv_bfloat16* actBf16 = decAct16 ? scratch<__nv_bfloat16>("ab.act16", qRows * C) : nullptr;
   auto launchSkip = [&](auto typeTag) {
