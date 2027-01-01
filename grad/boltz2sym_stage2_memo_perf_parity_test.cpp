@@ -200,9 +200,18 @@ static Case buildSymmetricComplex(uint64_t seed, int nProtRes, int nArms, int at
 
 }  // namespace
 
+// The digest these cases produce on b2::symmetryTruth as it stood BEFORE the Stage-2 rewrite
+// (acf41db8e^, the commit this test was added for), so the sweep has a reference to differ from.
+// Nothing in the loop below ever increments diffs - there is one arm, not two - so without this
+// the whole parity run printed a digest and returned 0 whatever symmetryTruth did. Overridable
+// for a target whose bits legitimately differ; --ref-digest still wins over both.
+#ifndef B2SYM_STAGE2_REF_DIGEST
+#define B2SYM_STAGE2_REF_DIGEST "44f2ab480c51ec08"
+#endif
+
 int main(int argc, char** argv) {
   bool doBench = false;
-  std::string expectedDigest;
+  std::string expectedDigest = B2SYM_STAGE2_REF_DIGEST;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--bench") == 0) doBench = true;
     else if (std::strcmp(argv[i], "--ref-digest") == 0 && i + 1 < argc) expectedDigest = argv[++i];
