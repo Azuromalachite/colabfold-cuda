@@ -206,6 +206,13 @@ static void launchToutGinImpl(bool k8q8, bool tgHacc, int lm, bool k136, bool go
     fprintf(stderr, "toutGin90K: no such form, k8q8=%d lm=%d tgHacc=%d k136=%d\n", (int)k8q8, lm, (int)tgHacc, (int)k136);
     std::exit(1);
   }
+  // In 8 bits runGatedGin packs the gate's and the output's weights whenever the sums are 16-bit (packGoE8 cannot fail), and keys
+  // with values are packed from 385 tokens alone (pv8tWillConsume, kv816PackWillConsume), where the query, key and value weights
+  // are 8-bit ones and prodE8 takes three query tiles. The other combinations have no form.
+  if (k8q8 && lm == 3 && ((tgHacc && !goE8) || (goE8 && pm == 2 && p.L < 385))) {
+    fprintf(stderr, "toutGin90K: no such 8-bit form, L=%d tgHacc=%d goE8=%d pack=%d\n", p.L, (int)tgHacc, (int)goE8, pm);
+    std::exit(1);
+  }
   const bool useR3 = LF_TOUT_R3 && (LF_TOUT_R3 >= 2 || p.L > 384);
   if (k8q8) {
     if (qkvE8 && lm == 3 && goE8) {
@@ -223,8 +230,11 @@ static void launchToutGinImpl(bool k8q8, bool tgHacc, int lm, bool k136, bool go
         return;
       }
       if (prodE8) {
+#if !LF_TOUT_R3
         if (pm == 2)      { static LF_TLS bool a = false; goQ(toutHotK<FTG<true, true, 3, true, 2, false, true, true, false, true, 2, false, false, SEER>>(), a, "tout90::toutGin90K8<3,P2,QE8,PE8>"); }
-        else if (pm == 1) { static LF_TLS bool a = false; goQ(toutHotK<FTG<true, true, 3, true, 1, false, true, true, false, true>>(), a, "tout90::toutGin90K8<3,P1,QE8,PE8>"); }
+        else
+#endif
+        if (pm == 1)      { static LF_TLS bool a = false; goQ(toutHotK<FTG<true, true, 3, true, 1, false, true, true, false, true>>(), a, "tout90::toutGin90K8<3,P1,QE8,PE8>"); }
         else              { fprintf(stderr, "toutGin90K: prodE8 requires edgeTiles==0\n"); std::exit(1); }
         return;
       }
@@ -234,14 +244,9 @@ static void launchToutGinImpl(bool k8q8, bool tgHacc, int lm, bool k136, bool go
       return;
     }
     if (k136 && lm == 3) {
-      if (tgHacc && goE8) {
-        if (pm == 2)      { static LF_TLS bool a = false; goE(toutHotK<FTG<true, true, 3, true, 2, true, true, false, false, false, 2, false, false, SEER>>(), a, "tout90::toutGin90K8<3,K136,P2,H,E8>"); }
-        else if (pm == 1) { static LF_TLS bool a = false; goE(toutHotK<FTG<true, true, 3, true, P1K, true, true>>(), a, "tout90::toutGin90K8<3,K136,P1,H,E8>"); }
+      if (tgHacc) {
+        if (pm == 1)      { static LF_TLS bool a = false; goE(toutHotK<FTG<true, true, 3, true, P1K, true, true>>(), a, "tout90::toutGin90K8<3,K136,P1,H,E8>"); }
         else              { static LF_TLS bool a = false; goE(toutHotK<FTG<true, true, 3, true, 0, true, true>>(), a, "tout90::toutGin90K8<3,K136,H,E8>"); }
-      } else if (tgHacc) {
-        if (pm == 2)      { static LF_TLS bool a = false; go(toutHotK<FTG<true, true, 3, true, 2, true, false, false, false, false, 2, false, false, SEER>>(), a, "tout90::toutGin90K8<3,K136,P2,H>"); }
-        else if (pm == 1) { static LF_TLS bool a = false; go(toutHotK<FTG<true, true, 3, true, P1K, true>>(), a, "tout90::toutGin90K8<3,K136,P1,H>"); }
-        else              { static LF_TLS bool a = false; go(toutHotK<FTG<true, true, 3, true, 0, true>>(), a, "tout90::toutGin90K8<3,K136,H>"); }
       } else {
         if (goE8) { fprintf(stderr, "toutGin90K: goE8 packed without tgHacc\n"); std::exit(1); }
         if (pm == 2)      { static LF_TLS bool a = false; go(toutHotK<FTG<true, true, 3, true, 2, false, false, false, false, false, 2, false, false, SEER>>(), a, "tout90::toutGin90K8<3,K136,P2>"); }

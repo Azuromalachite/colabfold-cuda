@@ -3002,6 +3002,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
     p.edgeFirst = ef >= 0 ? (ef != 0) : (sms == 114 && L >= 257 && L <= 272); }
   const unsigned grid = (unsigned)std::min((p.tiles + LayTG::R - 1) / LayTG::R, sms);
 #if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
+  static_assert(LF_STREAM_PACK_MIN >= 385, "toutGin90K has no 8-bit form for packed values under 385 tokens");
   if (prodE8 && !(FUSE_GIN.k8 && FUSE_GIN.q8 && lm == 3 && goE8 && qkvE8 && !useEdge)) {
     fprintf(stderr, "tout90::runGatedGin: prodE8 armed without QKV_E8/no-edge path\n"); lfExit(1);
   }
