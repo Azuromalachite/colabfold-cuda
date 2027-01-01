@@ -1055,6 +1055,11 @@ inline std::string confidenceStem(const std::string& pdb) {
 // whose _confidences.json (it names no file) is copied rather than formatted again
 inline void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<std::string>& contacts,
                              const OutputFeatures& ft, const std::string& paeFrom = "", bool detail = true) {
+  // Use the same missing-value convention for the individual scores and the per-chain lists.
+  auto num = [](FILE* g, double v, int digits = 4) {
+    if (std::isfinite(v)) fprintf(g, "%.*f", digits, v);
+    else fputs("null", g);
+  };
   const std::string stem = confidenceStem(pdb);
   const std::vector<int>&asym = ft.asym, &res = ft.res;
   auto chainId = [](int a) { return chainLabel(a); };   // (the job's own ids: structure.h)
@@ -1074,7 +1079,10 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
     if (!contacts.empty()) { put(",\n \"contact_probs\": "); for (const auto& s : contacts) put(s); }
   }
   fprintf(f, ",\n \"token_plddts\": [");
-  for (int i = 0; i < T; ++i) fprintf(f, "%s%.2f", i ? ", " : "", 100.f * conf.plddtToken[i]);
+  for (int i = 0; i < T; ++i) {
+    if (i) fputs(", ", f);
+    num(f, 100.f * conf.plddtToken[i], 2);
+  }
   fprintf(f, "],\n \"token_chain_ids\": [");
   for (int i = 0; i < T; ++i) fprintf(f, "%s\"%s\"", i ? ", " : "", chainId(asym[i] - first + 1).c_str());
   fprintf(f, "],\n \"token_res_ids\": [");
@@ -1107,7 +1115,6 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
     frame = ptm::frameMask(T, lig.data(), asym.data(), res.data(), pos.data(), live.data());
   }
   const ptm::Chains cs = ptm::reduceRows(conf.tmChainRows.data(), T, L, frame.data());
-  auto num = [](FILE* g, double v) { if (std::isfinite(v)) fprintf(g, "%.4f", v); else fprintf(g, "null"); };
   auto list = [&](FILE* g, const char* key, const std::vector<double>& v) {
     fprintf(g, "\"%s\": [", key);
     for (int a = 0; a < (int)v.size(); ++a) { if (a) fprintf(g, ", "); num(g, v[a]); }
@@ -1157,7 +1164,11 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
     for (int c = 0; c < nc; ++c) if (cnt[c] > 0) plddt[c] = sum[c] / cnt[c];
     list(f, "chain_plddt", plddt);
   }
-  if (chains) fprintf(f, "\"ptm\": %.4f, \"iptm\": %.4f, \"mean_plddt\": %.2f}\n", conf.ptm, conf.iptm, 100 * conf.meanPlddt);
-  else fprintf(f, "\"ptm\": %.4f, \"iptm\": null, \"mean_plddt\": %.2f}\n", conf.ptm, 100 * conf.meanPlddt);
+  fputs("\"ptm\": ", f); num(f, conf.ptm);
+  fputs(", \"iptm\": ", f);
+  if (chains) num(f, conf.iptm);
+  else fputs("null", f);
+  fputs(", \"mean_plddt\": ", f); num(f, 100 * conf.meanPlddt, 2);
+  fputs("}\n", f);
   closeOut(f, stem + "_summary_confidences.json");
 }
