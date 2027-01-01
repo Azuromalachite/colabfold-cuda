@@ -22,6 +22,7 @@
 
 #include "../../af3/src/common.cuh"
 #include "../../cpp/featurise/run_flags.h"
+#include "contacts_io.h"
 #include "qwen3.cuh"
 #include "qwen3_fast.cuh"
 
@@ -204,28 +205,6 @@ static std::string readFasta(const std::string& path, std::string& name) {
   return seq;
 }
 
-static std::string jsonEscape(const std::string& s) {
-  std::string out;
-  for (unsigned char ch : s) {
-    switch (ch) {
-      case '"':  out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\b': out += "\\b"; break;
-      case '\f': out += "\\f"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (ch < 0x20) {
-          char buf[7];
-          snprintf(buf, sizeof buf, "\\u%04X", (unsigned)ch);
-          out += buf;
-        } else out += ch;
-    }
-  }
-  return out;
-}
-
 #ifndef LF_MFOLD_JOINT
 #define LF_MFOLD_JOINT 1
 #endif
@@ -360,28 +339,22 @@ static int foldOne(const mfold::Config& c, const std::vector<int>& aa, const std
   for (auto& v : score) v /= (float)ensemble;
 
   // every pair |i - j| >= 6, highest first: MarinFold's own record
-  std::vector<std::pair<int, int>> pairs;
-  for (int i = 0; i < L; ++i)
-    for (int j = i + MIN_SEP; j < L; ++j) pairs.push_back({i, j});
-  std::stable_sort(pairs.begin(), pairs.end(), [&](const std::pair<int, int>& a, const std::pair<int, int>& b) {
-    return score[(size_t)a.first * L + a.second] > score[(size_t)b.first * L + b.second];
-  });
-  if (top > 0 && (size_t)top < pairs.size()) pairs.resize(top);
+  const std::vector<std::pair<int, int>> pairs = mfold::rankContactPairs(score, L, MIN_SEP, top);
 
   std::error_code ec;
   std::filesystem::create_directories(out, ec);
   if (ec) { fprintf(stderr, "Error: cannot create %s: %s\n", out.c_str(), ec.message().c_str()); return 1; }
-  FILE* f = openOut(out + "/contacts.json", "w");
-  fprintf(f, "{\"entry_id\": \"%s\", \"n_residues\": %d, \"min_seq_separation\": %d, \"method\": \"pairwise\",\n",
-          jsonEscape(name).c_str(), L, MIN_SEP);
-  fprintf(f, " \"n_ensemble\": %d, \"pairs\": [", ensemble);
-  for (size_t k = 0; k < pairs.size(); ++k)
-    fprintf(f, "%s[%d, %d]", k ? ", " : "", pairs[k].first + 1, pairs[k].second + 1);
-  fprintf(f, "],\n \"score\": [");
-  for (size_t k = 0; k < pairs.size(); ++k)
-    fprintf(f, "%s%.6g", k ? ", " : "", score[(size_t)pairs[k].first * L + pairs[k].second]);
-  fprintf(f, "]}\n");
-  closeOut(f, out + "/contacts.json");
+  const std::string jsonPath = out + "/contacts.json";
+  FILE* f = openOut(jsonPath, "w");
+  bool wrote = false;
+  try {
+    wrote = mfold::writeContactsJson(f, name, L, MIN_SEP, ensemble, pairs, score);
+  } catch (const std::exception& e) {
+    std::fclose(f);
+    lfFailJob("Error: cannot write " + jsonPath + ": " + e.what());
+  }
+  closeOut(f, jsonPath);
+  if (!wrote) lfFailJob("Error: cannot write " + jsonPath);
   writeNpy(out + "/score.npy", score, {(size_t)L, (size_t)L});
 
   return 0;
