@@ -3709,3 +3709,44 @@ reused. Zero selects INT4 and one selects INT8.
 
 See [HOMIE’s investigation](https://github.com/sokrypton/colabfold-cuda/pull/2206)
 and the [instruction probe](README.md#what-did-the-compiler-emit).
+
+## Both INT4 kernels are opt-in, and opting in on Ada compiles them to be refused (2027-01-01)
+
+`opm_rhad64_i4.cuh` and `trimul_mx_rhad64_i4.cuh` contract in signed INT4 through
+`mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32`.
+
+**A default build contains neither.** The `__CUDA_ARCH__ >= 800` guard at
+`opm_rhad64_i4.cuh:53` sits inside `#if LF_OPM_RHAD64_I4` at line 44, and line 28 defaults
+that to 0. `cuobjdump -res-usage` on a stock `--archs=89` binary reports **0** symbols for
+each of `opmRHad64I4`, `triMxRHad64I4`, `packWeightI4` and `quantRowI4`. An earlier version
+of this section said a `--archs=89` build compiles both; that was asserted about a binary I
+had not read, and it is wrong.
+
+Pass `-DLF_OPM_RHAD64_I4=1` on a 4090 and the arch guard does admit them, and then:
+
+- `opm_rhad64_i4.cuh:388` -- `return cc >= 80 && cc < 89 && ...`
+- `opm_rhad64_i4.cuh:439` -- `if (eff < 80 || eff >= 89 || ... || qEff >= 89 ...)`
+
+refuse them at run time. Both headers say `sm_80..sm_88`, so this is deliberate and not a
+stray inequality. So the narrower claim holds: **opt in on a 128-SM Ada and the INT4 path is
+built and then unreachable**, which is a wasted compile rather than a silent fallback.
+
+Three things that might explain it do not:
+
+- The instruction is native here. `dev/probes/check_mma_arch_lowering.py` emits one
+  `IMMA.16864.S4.S4` at sm_89, identical to sm_86, where sm_90 is instead given two
+  `IMMA.16832.S8.S8`.
+- Shared memory fits. `SMEM_BYTES = 67,584` against 101,376 B a block and 102,400 a SM,
+  the same budget the header cites for sm_86.
+- The kernel was checked here. `opm_rhad64_i4.cuh:15` records `0 B stack / 0 B spills`
+  across `sm_75/80/86/89/90a`, so sm_89 was built and verified before being left out.
+
+What the source does not say is whether Ada was measured and declined, or whether 88 is
+just where the evolved sign masks and the `.bean` spec had been validated when the kernels
+landed. Those have opposite consequences -- one closes the question, the other leaves a
+one-character gate widening worth an ABBA -- and the author has been asked rather than
+guessed at (#2203).
+
+Recorded either way, because the reading cost is asymmetric: the next person on a 4090 will
+find `0 B spills across ... 89 ...` beside `sm_80..sm_88` and spend the same hour working
+out which of the two it means.
