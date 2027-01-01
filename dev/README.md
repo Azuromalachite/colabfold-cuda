@@ -262,6 +262,29 @@ And the replacement string must be **identical on both sides**: normalising one 
 other to `_GLOBAL__N__X_` reports every affected kernel as both added and removed, which reads
 exactly like a gate leaking.
 
+**Which checks this can reach, and which it cannot.** The rule follows from the question a check
+asks, not from how carefully it was written:
+
+| the check asks | how it matches | discriminator |
+|---|---|---|
+| is this kernel present? | substring of one name, one binary | irrelevant -- two names are never compared |
+| what changed between these builds? | set difference over exact names | part of every name in the set |
+
+A presence check cannot be bitten by this. A set comparison always can, and must normalise
+explicitly. Measured on a real pair -- a Hopper PR, default off, `+191/-0` in two files it adds,
+against its own base, both built for sm_89:
+
+```
+set difference, no normalisation    152 removed, 152 added
+of those, discriminator-only        152 pairs (100%)
+genuinely added or removed          0
+```
+
+The direction is what makes it worth a rule rather than a footnote: the tool manufactures evidence
+that a default-off gate leaked, against an author whose gate is intact. And the PRs where a set
+comparison is most worth running are exactly the ones that add a translation unit, which is what
+reseeds the hash -- so the check is least trustworthy where it is most useful.
+
 **4. The pattern matched a comment about the bug, left behind by the fix.** Checking that four ABBA
 harnesses write to four distinct files, `grep -oE 'results/[a-z0-9-]+\$len\.txt'` reported
 `abbasr.sh` writing to `abba26.sh`'s path and I read it as the fix having been lost. The only
