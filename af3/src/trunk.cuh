@@ -755,8 +755,16 @@ inline LF_TLS size_t DEEP_MSA_FLOOR = 0;     // (what the MSA's whole forms, ask
 #if LF_CHAI_GOPM_FIT
 namespace gopm { inline bool has(int Cm, int o, int k); }  // gopmin.cuh below
 #endif
-inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& seeds = {}, int lastPass = 0, bool pair16 = false, int64_t extraFree = 0, bool quiet = false, bool* clampedOut = nullptr) {
+inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& seeds = {}, int lastPass = 0, bool pair16 = false, int64_t extraFree = 0, bool quiet = false, bool* clampedOut = nullptr
+#if LF_PARK_ESM2 == 2
+                        , size_t* deepFloorOut = nullptr, size_t* clampRemOut = nullptr
+#endif
+                        ) {
   if (clampedOut) *clampedOut = false;
+#if LF_PARK_ESM2 == 2
+  if (deepFloorOut) *deepFloorOut = 0;
+  if (clampRemOut) *clampRemOut = 0;
+#endif
   if (!quiet) DEEP_MSA_FLOOR = 0;
   const bool chai = M.flag("trunk.dialect.chaiMsaFeatures");
   const bool native = !chai && M.flag("trunk.dialect.msaNativeSample") && MSA_DRAW != "prefix";
@@ -832,6 +840,10 @@ inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& se
     return false;
   }
   if (clampedOut) *clampedOut = plan.clampShortPair;
+#if LF_PARK_ESM2 == 2
+  if (deepFloorOut) *deepFloorOut = plan.clampShortPair ? 0 : plan.deepMsaFloor;
+  if (clampRemOut && plan.clampShortPair) *clampRemOut = plan.clampRem;
+#endif
   if (!quiet) {
     if (plan.clampShortPair) {
       SHORT_PAIR_OWN = SHORT_PAIR_OWN ? std::min(SHORT_PAIR_OWN, plan.clampRem) : plan.clampRem;

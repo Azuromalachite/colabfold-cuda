@@ -73,6 +73,9 @@
 #include "bundle_driver.h"   // the weight walk compiles in bundle_driver_tu.cu
 #include "profile.cuh"
 #include "ofold_driver.h"
+#if LF_PARK_ESM2 == 2
+#include "park_esm2_policy.h"
+#endif
 
 #if LF_KSHARD == 0
 namespace ofo {
@@ -1604,6 +1607,9 @@ static int foldMain(int argc, char** argv) {
     if (freed && proc().mem) fprintf(stderr, "  unused ESM2 parked before target_feat: %.2f GB\n", freed / 1e9);
   }
   bool willParkEsm = false;
+#if LF_PARK_ESM2 == 2
+  bool proactivePark = false;
+#endif
   if (needsEsmTower) {
     const int64_t liveDelta = -(int64_t)M.residentParkedBytes(esmSeg);
     const size_t savedOwn = SHORT_PAIR_OWN;
@@ -1614,6 +1620,168 @@ static int foldMain(int argc, char** argv) {
     const bool fitsLive = foldFits(tokens, pairCh, livePairKeeps16, /*quiet=*/true, liveDelta) &&
                           (loadEmbeddings || deepMsaFits(tokens, pairCh, fast, seedList, deepLastPass, deepPair16, liveDelta, /*quiet=*/true));
     willParkEsm = !fitsLive;
+#if LF_PARK_ESM2 == 2
+    // Proactive lever-flip trigger: compute BOTH live and parked counterfactuals from ONE pre-restore
+    // snapshot without mutating LEVERS or ROOM_ANSWERED, deriving every phase-specific deduction from
+    // exact trunk.cuh / atom.cuh / pairtrack.cuh metadata and DeepMsaPlan so cold, prior-parked,
+    // --batch, and --serve make identical physical memory decisions on non-Hopper fast Chai-1 folds.
+    parkesm2::ProactiveJob job;
+    job.fitsLive = fitsLive; job.embeddingsOnly = embeddingsOnly; job.loadEmbeddings = loadEmbeddings;
+    job.fast = fast; job.pair16 = deepPair16; job.pairFp32 = pairFp32;
+    job.hopper = hopperKernels(); job.groupedOuterProduct = M.flag("trunk.dialect.groupedOuterProduct");
+    job.cc = ccOf(); job.pairChannels = pairCh; job.tokens = tokens; job.recycles = recycles;
+    if (parkesm2::proactiveEligible(LF_PARK_ESM2, job)) {
+      size_t fSnap = 0, tCard = 0; deviceMemInfo(&fSnap, &tCard);
+      for (auto& [name, slot] : SCRATCH) fSnap += slot.second;
+      const int64_t liveD = -(int64_t)M.residentParkedBytes(esmSeg);
+      const int64_t parkD = +(int64_t)M.residentLiveBytes(esmSeg);
+      const size_t fLiveSnap = addSignedSaturating(fSnap, liveD);
+      const size_t fParkSnap = addSignedSaturating(fSnap, parkD);
+
+      // Query exact DeepMsaPlan floor & short-pair clamp for BOTH counterfactuals without mutating globals:
+      bool clampLive = false, clampPark = false;
+      size_t deepFloorLive = 0, deepFloorPark = 0, clampRemLive = 0, clampRemPark = 0;
+      (void)deepMsaFits(tokens, pairCh, fast, seedList, deepLastPass, deepPair16, liveD, /*quiet=*/true,
+                        &clampLive, &deepFloorLive, &clampRemLive);
+      (void)deepMsaFits(tokens, pairCh, fast, seedList, deepLastPass, deepPair16, parkD, /*quiet=*/true,
+                        &clampPark, &deepFloorPark, &clampRemPark);
+
+      const int Cs = (int)M.meta("trunk.embedder.singleChannels");
+      const int Cm = (int)M.meta("trunk.embedder.msaChannels");
+      const int F  = (int)M.meta("trunk.embedder.targetFeatWidth");
+      const int P  = (int)M.meta("batch.sequences");
+      int Smax = std::min(P, msaCap);
+      if (M.has("batch.numMsa")) Smax = std::min(Smax, (int)M.meta("batch.numMsa"));
+      if (M.flag("trunk.dialect.chaiMsaFeatures") && M.has("batch.numMsa")) {
+        const int asked = (int)M.meta("batch.numMsa");
+        Smax = std::min(P, asked < 1024 ? asked : CHAI_MSA_DEPTH);
+      }
+
+      const size_t pairs = (size_t)tokens * (size_t)tokens;
+      const size_t pairElem = deepPair16 ? 2u : 4u;
+      const size_t zBytes = pairs * (size_t)pairCh * pairElem;
+      const size_t perChunk = std::max<size_t>(1, std::min(pairs, (size_t)CHUNK / (size_t)pairCh));
+      // Retained TARGET_FEAT_STRUCTURE growth across folds (atom.cuh:3738-3746):
+      const size_t tfStructNeed = (size_t)tokens * (size_t)F;
+      const size_t tfStructGrowth = tfStructNeed > TARGET_FEAT_STRUCTURE_HAVE
+          ? (tfStructNeed - TARGET_FEAT_STRUCTURE_HAVE) * sizeof(float) : 0;
+      // Live scratch kept through buildTargetFeat -> runTrunk (tf.token + tf.cat + targetFeat = ~4*tfBytes):
+      const size_t tfBytes = (size_t)tokens * (size_t)F * sizeof(float);
+      const size_t tfScratchLive = 4u * tfBytes;
+      // Exact makeTrunk + trunkMsa persistent allocations live at msa.prePairOnCard (trunk.cuh:877,988-1023):
+      const size_t msaActBytes   = (size_t)Smax * (size_t)tokens * (size_t)Cm * sizeof(float);
+      const size_t singleBytes   = 2u * (size_t)tokens * (size_t)Cs * sizeof(float);
+      const size_t pairMaskBytes = pairs * sizeof(float);
+      const size_t msaStageBytes = (size_t)Smax * (size_t)tokens *
+                                   (M.meta("batch.msaPairedBits", 0) > 0 ? 16u : 12u);
+      const size_t fixedPreMsa = zBytes + msaActBytes + singleBytes + tfBytes + tfScratchLive +
+                                 tfStructGrowth + pairMaskBytes + msaStageBytes +
+                                 M.pendingInputBytes() + pendingCacheBytes();
+
+      // Exact non-tight embed() scratch retained through msa.prePairOnCard & tri.whole (trunk.cuh:1408-1414,6120):
+      const size_t embRetained = pairs * (size_t)pairCh * sizeof(half) +
+                                 perChunk * (size_t)pairCh * sizeof(float) +
+                                 (deepPair16 ? perChunk * (size_t)pairCh * sizeof(float) : 0);
+
+      // Exact prevPairOneRow sizing when !shortPair (trunk.cuh:520-533,988-996):
+      const bool oneRowRecycle = M.meta("trunk.dialect.recycleMcDropout", 0) <= 0 &&
+                                 LF_RECYCLE_FROM_PAIR && !M.has("oracle.trunk.stages.z_before_prev");
+
+      // Exact gopm.whole reservation & operand size (trunk.cuh:3219-3249):
+      size_t gopmRes = 0;
+      if (M.has("trunk.msaBlocks.0.outerProductMean.outerChannels")) {
+        const int O = (int)M.meta("trunk.msaBlocks.0.outerProductMean.outerChannels");
+        const int G = (int)M.meta("trunk.msaBlocks.0.outerProductMean.groups", 1);
+        const int K = G > 0 ? O / G : 0;
+        const bool in8  = fast && fp8Asked90() && Smax > 32 && gopm8::hasGrouped8(Cm, O, K);
+        const bool in16 = fast && !in8 && gopm::has(Cm, O, K);
+        if (in8)       gopmRes = 2u * (size_t)(Smax + 64) * (size_t)tokens * (size_t)O;
+        else if (in16) gopmRes = 2u * (size_t)Smax * (size_t)tokens * (size_t)O * sizeof(half);
+        else           gopmRes = 2u * (size_t)Smax * (size_t)tokens * (size_t)O * sizeof(float);
+      }
+
+      const size_t spare = spareKept(tCard, 8);
+      size_t liveRoom = shortPairRoomHere(liveD);
+      size_t parkRoom = shortPairRoomHere(parkD);
+      if (clampLive && clampRemLive) liveRoom = std::min(liveRoom, clampRemLive);
+      if (clampPark && clampRemPark) parkRoom = std::min(parkRoom, clampRemPark);
+      const bool shortLive = SHORT_PAIR_TIMES > 0 &&
+                             (double)pairs / SHORT_PAIR_SHARE * (double)pairCh * 4.0 * SHORT_PAIR_TIMES > (double)liveRoom;
+      const bool shortPark = SHORT_PAIR_TIMES > 0 &&
+                             (double)pairs / SHORT_PAIR_SHARE * (double)pairCh * 4.0 * SHORT_PAIR_TIMES > (double)parkRoom;
+      const size_t floorLive = shortLive ? blockedTriBFloor(tokens, pairCh, fast) : 0;
+      const size_t floorPark = shortPark ? blockedTriBFloor(tokens, pairCh, fast) : 0;
+      const size_t prevPairLive = shortLive ? 0 : (oneRowRecycle ? (size_t)pairCh * pairElem : zBytes);
+      const size_t prevPairPark = shortPark ? 0 : (oneRowRecycle ? (size_t)pairCh * pairElem : zBytes);
+
+      const size_t msaReq = 2u * zBytes + (size_t)((double)pairs * (double)pairCh * 6.5);
+      const size_t np = ((size_t)tokens + 15u) / 16u * 16u;
+#if LF_TRI_WHOLE_FIT_FIX
+      const size_t ld = trianglePlaneSize(tokens, pairCh);
+      const size_t triBase = fp8Tensor()
+          ? (6u * ld * ld * (size_t)pairCh + TRI_FP8_WS_LIMIT)
+          : 8u * np * np * (size_t)pairCh;
+#else
+      const size_t triBase = 8u * np * np * (size_t)pairCh;
+#endif
+      // Exact non-tight msaatt. live scratch retained across msaAttention -> tri.whole when !isShort (trunk.cuh:3777-3815,3883-3894,4023):
+      const int msaHeads = M.has("trunk.msaBlocks.0.msaAttention1.heads")
+          ? (int)M.meta("trunk.msaBlocks.0.msaAttention1.heads") : 8;
+      const int msaDim = M.has("trunk.msaBlocks.0.msaAttention1.dimension")
+          ? (int)M.meta("trunk.msaBlocks.0.msaAttention1.dimension") : 32;
+      const int msaWd = msaHeads * msaDim;
+      const size_t ldw = ((size_t)tokens + 7u) / 8u * 8u;
+      const bool chaiPwa = LF_CHAI_PWA && Cm == 64 && msaHeads == 8 && msaDim == 32 &&
+                           tokens > 512 && Smax >= 1024 && ccMajor() >= 8 &&
+                           !hasW("trunk.msaBlocks.0.msaAttention1.outputProjectionBias") &&
+                           lenW("trunk.msaBlocks.0.msaAttention1.outputProjection") == (size_t)msaWd * (size_t)Cm;
+      const bool msaFused = chaiPwa && msa8::fits(msaDim);
+      const size_t lnWholeBytes = (size_t)Smax * (size_t)tokens * (size_t)Cm * sizeof(half);
+      const size_t msaWholeBytes = (size_t)Smax * ((size_t)(msaFused ? 2u : 4u) * (size_t)tokens + ldw) * (size_t)msaWd * sizeof(half);
+      const size_t chunkSc = std::max<size_t>(1, std::min<size_t>((size_t)Smax, (size_t)CHUNK / ((size_t)tokens * (size_t)std::max(msaWd, Cm))));
+
+      auto predLevers = [&](size_t f0, bool isShort, size_t prevPairB, size_t flr, size_t dFloor, bool& msaW, bool& triW) {
+        const size_t preMsa = fixedPreMsa + prevPairB + (isShort ? 0 : embRetained);
+        const size_t fMsa = f0 > preMsa ? f0 - preMsa : 0;
+        msaW = fMsa > msaReq + spare + flr;
+        // trunk.cuh:3231-3249,3777-3815,3883-3894,4008-4024:
+        // - If isShort: gopm. & msaatt. are released before tri.whole, so gopmRes counts ONLY via othersReserved if gopmFits.
+        // - If !isShort: gopm.lg16/rg16 ALWAYS stay live (even if gopm.whole declined!) AND msaatt.ln (full Smax rows for Chai
+        //   parallelTransition!) + flat + wh + vg/vh/oh(/gated) stay live!
+        const size_t fAfterMsa = fMsa > (msaW ? zBytes : 0) ? fMsa - (msaW ? zBytes : 0) : 0;
+        const size_t gopmFloor = isShort ? flr : dFloor;
+        const bool gopmFits = gopmRes > 0 && fAfterMsa > gopmRes + spare + gopmFloor;
+        size_t msaAttRetained = 0;
+        if (!isShort) {
+          const size_t fForMsaAtt = fAfterMsa > gopmRes ? fAfterMsa - gopmRes : 0;
+          const bool msaBlocked = msaFused || !(fForMsaAtt > msaWholeBytes + lnWholeBytes + pendingCacheBytes() + spare + gopmFloor);
+          const size_t Sc = msaBlocked ? chunkSc : (size_t)Smax;
+          msaAttRetained = lnWholeBytes +
+                           pairs * (size_t)msaHeads * sizeof(float) +
+                           (size_t)msaHeads * (size_t)tokens * ldw * sizeof(half) +
+                           Sc * ((size_t)(msaFused ? 2u : 4u) * (size_t)tokens + ldw) * (size_t)msaWd * sizeof(half);
+        }
+        const size_t gopmCostAtTri = isShort ? (gopmFits ? gopmRes : 0) : gopmRes;
+        const size_t liveBeforeTri = zBytes + (isShort ? 0 : (gopmRes + msaAttRetained));
+        const size_t othersAtTri   = isShort ? gopmCostAtTri : 0;
+        const size_t fTri = fAfterMsa > liveBeforeTri ? fAfterMsa - liveBeforeTri : 0;
+        triW = fTri > triBase + othersAtTri + spare + flr;
+      };
+      bool msaLive = false, triLive = false, msaPark = false, triPark = false;
+      predLevers(fLiveSnap, shortLive, prevPairLive, floorLive, deepFloorLive, msaLive, triLive);
+      predLevers(fParkSnap, shortPark, prevPairPark, floorPark, deepFloorPark, msaPark, triPark);
+      // target_feat's preflight BEFORE the fit below is committed (park_esm2_policy.h). Nothing from here to
+      // buildTargetFeat allocates but the tower's own restore, so its answer stands until then.
+      const esm2::Tower tw = esm2::tower();
+      parkesm2::TargetFeatStage stage;
+      stage.pendingInput = M.pendingInputBytes(); stage.spare = spareKept(tCard, 20);
+      stage.esmTotalRes = esmTotalRes; stage.esmMaxChain = esmMaxChain;
+      stage.tokens = tokens; stage.towerChannels = tw.C; stage.towerFfn = tw.ffn;
+      proactivePark = parkesm2::parksProactively((!msaLive && msaPark) || (!triLive && triPark), stage, fSnap,
+                                                 M.residentParkedBytes(esmSeg));
+      if (proactivePark) willParkEsm = true;
+    }
+#endif
     // Restore before fit checks when the job needs the tower and will keep it live.
     if (!willParkEsm && M.residentParked(esmSeg)) ensureEsmLive();
   }
@@ -1645,6 +1813,12 @@ static int foldMain(int argc, char** argv) {
     return 1;
   }
 #if LF_PARK_ESM2
+#if LF_PARK_ESM2 == 2
+  // (a proactive park has passed this preflight already, and being optional may never refuse the job)
+  if (proactivePark) {
+    ensureEsmLive();
+  } else
+#endif
   if (willParkEsm && needsEsmTower) {
     // Preflight mandatory input upload + actual ESM2/target_feat workspace (sized from esm.chainLengths so
     // cropped proteinContext chains are accounted for accurately) against physically reclaimable live memory
