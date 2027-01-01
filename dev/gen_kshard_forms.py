@@ -4,8 +4,9 @@
     dev/gen_kshard_forms.py <port> <N> <object>        the object of kshard<N>_tu.cu compiled with --define=LF_KSHARD_EXPLICIT=0
     dev/gen_kshard_forms.py --check <port> <N> <object>        rc 1 if the list and the object's kernels differ
 
-The kernels of a part are the same on every card. A list that lacks a form does not break a build: build.sh compiles that part
-the full way and says so in its log.
+The kernels of a part are the same on every card from sm_80 on; an sm_7x device pass skips some, so generate from an object
+for sm_80 or later. A list that lacks a form does not break a build: build.sh compiles that part the full way and says so in
+its log.
 """
 import glob, os, re, subprocess, sys, tempfile
 

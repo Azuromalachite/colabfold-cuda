@@ -147,6 +147,12 @@ full build still reports an error. Use `--define=LF_KSHARD_EXPLICIT=0` to
 select the full path directly. The full path also covers a missing Python
 interpreter and builds that include an `sm_7x` target.
 
+`LF_BUILD_SHORT_SM7X=1` in the environment keeps AF3's short workers in a build that
+includes an `sm_7x` target (default 0; the other ports are unchanged). A worker that
+falls back is then compiled at host `-O0`, like every worker of the full path in such
+a build. Regenerate a list from a full object for `sm_80` or later: a full `sm_7x`
+object lacks the forms whose launches that device pass skips.
+
 ### First AF3 measurements
 
 The initial `sm_80` comparison ran three or four compiler jobs concurrently on
@@ -191,6 +197,7 @@ The driver and the workers use host `-O1`. There g++ drops the host functions th
 worker calls, which `-O0` compiles: 21 s for 56 in one AF3 worker, and an object of 10 MB for 48.
 Builds that include a card before `sm_80` keep `-O0` for the workers, because the driver names launchers
 of kernels that have no code on those cards.
+A short worker names its kernels one by one, so with `LF_BUILD_SHORT_SM7X=1` it stays at `-O1` there too.
 Worker objects go last at link time so the optimized
 objects can supply shared weak host functions. CUDA 13 defaults to local template launch stubs.
 The driver and its workers use `--static-global-template-stub=false` so a launch can resolve
