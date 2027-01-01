@@ -14,6 +14,7 @@
 //   - Partial final Q and K/V tiles (n = 150 = 128 + 22 = 4*32 + 22)
 //   - Exact +/-448.0h (0x5F00/0xDF00) -> +/-448.25h (0x5F01/0xDF01) -> +/-448.0h transitions
 //     on the final live K, V, and post-bias scaled Q row (r=2, p=149, h=3, d=63)
+//   - Non-unit scales in the low half of the final Q pair (d=62)
 //   - Both direct replay and CUDA-graph capture + replay, plus both launchBf16 and launchHalf
 //   - Every case keeps max|out| < 100 << 8192 so the |o|>8192 output guard cannot explain pvOvf
 //   - Exhaustive 65,536-pattern bitwise verification of (u & 0x7FFF) + 0x20FF (including Inf/NaN)
@@ -250,7 +251,17 @@ int main() {
   poke(qIdx, H_NEG_447_75); runDirectBf16(qUnityScale, dQBias, ovf, mx); check("Q_postbias[r=2,i=149]=-448.0  (reset)",    ovf, 0, mx);
   poke(qIdx, H_SMALL);
 
-  // 5. launchHalf (OT=half) sanity check on final live K
+  // 5. Change only the scale for the low half of the final Q pair.
+  // An input-only check misses 224.125 x 2 and misreports 448.25 x 0.5.
+  const size_t qLow = qIdx - 1;
+  poke(qLow, 0x5B01);  // 224.125h
+  runDirectBf16(qUnityScale, nullptr, ovf, mx);        check("Q[d=62]=224.125 x 1 (control)", ovf, 0, mx);
+  runDirectBf16(2.0f * qUnityScale, nullptr, ovf, mx); check("Q[d=62]=224.125 x 2 (scaled above)", ovf, 1, mx);
+  poke(qLow, H_POS_448_25);
+  runDirectBf16(0.5f * qUnityScale, nullptr, ovf, mx); check("Q[d=62]=448.25 x 0.5 (scaled below)", ovf, 0, mx);
+  poke(qLow, H_SMALL);
+
+  // 6. launchHalf (OT=half) sanity check on final live K
   poke(kIdx, H_POS_448);    runDirectHalf(defaultScale, nullptr, ovf, mx); check("Half K[r=2,j=149,h=3,d=63]=+448.0  (ctrl)", ovf, 0, mx);
   poke(kIdx, H_POS_448_25); runDirectHalf(defaultScale, nullptr, ovf, mx); check("Half K[r=2,j=149,h=3,d=63]=+448.25 (pos)",  ovf, 1, mx);
   poke(kIdx, H_POS_448);    runDirectHalf(defaultScale, nullptr, ovf, mx); check("Half K[r=2,j=149,h=3,d=63]=+448.0  (rst)",  ovf, 0, mx);
