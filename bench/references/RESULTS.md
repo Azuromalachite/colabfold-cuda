@@ -102,5 +102,5 @@ Chai-1 (matched, 4 passes, two calls) ColabFold (CUDA) 1.75 s warm, 2.47 s end t
 chai-lab pads every MSA to 16,384 rows (`MAX_MSA_DEPTH`) and its exported trunk runs the MSA module on all of them, in
 fixed 4,096-row slices (any other depth fails inside trunk.pt). On the kit's eager transpile of trunk.pt with no other
 lever (`c1pad2.sh`, depth set by `c1depth_sitecustomize.py`), A100 warm: 27.8 s at 16,384 rows, 23.5 s at the real rows
-(-16%); CA deviation between the two (max 1.67 A) is the same as two runs at one depth (1.49 A). The kit's fast mode
+(-15%); CA deviation between the two (max 1.67 A) is the same as two runs at one depth (1.49 A). The kit's fast mode
 already slices the rows (`msa_rows`); its `msa_pad` lever reported served=0 in exact and fast mode.
