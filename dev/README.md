@@ -131,6 +131,17 @@ When auditing a timing script, check the live redirections and `tee` arguments.
 [A comment about an old log path](https://github.com/sokrypton/colabfold-cuda/pull/2235)
 can still match a search for that path after the writers have been fixed.
 
+For a byte comparison of `cf-af3` structures, put the same filename
+in separate run directories, for example `off/model.cif` and
+`on/model.cif`. The [mmCIF writer](https://github.com/sokrypton/colabfold-cpp/blob/27e5c37cc/structure.h#L600-L619)
+derives the data block name and `_entry.id` from the filename stem.
+`off.cif` and `on.cif` can therefore differ even with identical coordinates.
+Keep the final `.cif` extension too. [The format selector](https://github.com/sokrypton/colabfold-cpp/blob/27e5c37cc/af3/src/scores.cuh#L1506)
+uses [the suffix](https://github.com/sokrypton/colabfold-cpp/blob/27e5c37cc/structure.h#L781),
+so `model.cif.on` selects PDB. [HOMIE’s comparison](https://github.com/sokrypton/colabfold-cuda/pull/2275#issuecomment-8283916705)
+illustrates both cases. Check that both runs completed and produced fresh
+files before comparing them.
+
 Track preparation and fold seeds separately. For AF3-family direct JSON
 jobs `--seed=N` sets both. Even with one value, `--seeds=N` sets the fold
 list alone. The preparation default [depends on the cpp revision](https://github.com/sokrypton/colabfold-agents/blob/ad3c4a31a1fcfebfb5e579308f2f5c5f6661b1c1/BENCHMARK.md#feature-seeds-and-fold-seeds).
