@@ -194,6 +194,23 @@ macro expands to `do {} while (0)`. The kernel still runs on sm_89 and the copie
 y/act loads, so nothing is dead -- but the larger half of the window it was designed around is gone,
 and the surviving half is the cheaper one.
 
+The sharpest instance is not a macro but the assembler. `mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32`,
+the signed INT4 contraction #2203 builds on, compiles at sm_80, sm_86, sm_89 and sm_90 alike. Reading
+the SASS shows what each target actually got:
+
+| target | emitted | per contraction |
+|---|---|---:|
+| sm_86 | `IMMA.16864.S4.S4` | 1 |
+| sm_89 | `IMMA.16864.S4.S4` | 1 |
+| sm_90 | `IMMA.16832.S8.S8` | **2** |
+
+Ada emits the native INT4 instruction. sm_90 is given two INT8 instructions at half the K each, which
+is numerically right -- S4 fits in S8 and two k=32 steps sum to the k=64 contraction -- and entirely
+silent: no warning, no note, exit 0. An INT4 kernel carried toward Hopper therefore yields correct
+answers, a flat or negative A/B, and nothing naming the cause. The check cost one probe file holding
+the bare instruction, four compiles and `cuobjdump -sass`, which is cheaper than any build it might
+have made pointless.
+
 Nothing in the changed code says this. The arch condition is 2,700 lines away in a macro that reads
 as a portability shim, and a flag whose rationale is three-quarters true on a card is far harder to
 spot than one that does nothing at all: the A/B still moves, just less, and a reviewer sees a real
