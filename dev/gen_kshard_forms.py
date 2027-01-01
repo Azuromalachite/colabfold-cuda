@@ -95,6 +95,19 @@ def forms(obj):
     return sorted(out)
 
 
+def made_in_headers():
+    """Forms a header instantiates itself beside the lists (under LF_KSHARD_EXPLICIT): in a list too, they would be defined twice."""
+    out = set()
+    for d in ('*/src/', 'cpp/*/src/'):
+        for e in ('*.cuh', '*.h'):
+            for f in glob.glob(os.path.join(ROOT, d + e)):
+                with open(f, encoding='utf-8', errors='replace') as h:
+                    t = h.read()
+                for block in re.findall(r'^#if [^\n]*(?<!!)\bLF_KSHARD_EXPLICIT\b[^\n]*\n(.*?)^#(?:else|elif|endif)', t, flags=re.S | re.M):
+                    out.update(re.sub(r'\s', '', x) for x in re.findall(r'^template __global__ void ([^(]+)\(', block, flags=re.M))
+    return out
+
+
 def main(argv=None):
     cli = sys.argv[1:] if argv is None else list(argv)
     check = bool(cli) and cli[0] == '--check'
@@ -104,7 +117,9 @@ def main(argv=None):
         sys.exit(2)
     port, n, obj = rest
     path = os.path.join(ROOT, port, 'src', 'kshard_forms', n + '.inc')
-    text = f'// The kernels of kshard{n}_tu.cu. Written by dev/gen_kshard_forms.py.\n' + ''.join(f + '\n' for f in forms(obj))
+    own = made_in_headers()
+    listed = [f for f in forms(obj) if re.sub(r'\s', '', f[len('template __global__ void '):].split('(')[0]) not in own]
+    text = f'// The kernels of kshard{n}_tu.cu. Written by dev/gen_kshard_forms.py.\n' + ''.join(f + '\n' for f in listed)
     if check:
         with open(path, encoding='utf-8') as f:
             old, new = set(f.read().splitlines()), set(text.splitlines())

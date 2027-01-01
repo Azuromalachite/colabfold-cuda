@@ -74,6 +74,24 @@ class TestGenKshardForms(unittest.TestCase):
         r = subprocess.run([sys.executable, '-O', '-c', code], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, msg=f'stdout={r.stdout!r} stderr={r.stderr!r}')
 
+    def test_form_a_header_instantiates_stays_out_of_the_list(self):
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / 'af3' / 'src').mkdir(parents=True)
+            (Path(td) / 'af3' / 'src' / 'page.cuh').write_text(
+                '#if LF_OWN(2) && LF_KSHARD_EXPLICIT && LF_KSHARD_HALF1\n'
+                'template __global__ void pageK<true, 3>(const float*, int);\n#endif\n'
+                'template __global__ void alwaysK<true>(int);\n')
+            mod.ROOT = td
+            mod.forms = lambda obj: ['template __global__ void pageK<false, 3>(float const*, int);',
+                                     'template __global__ void pageK<true, 3>(float const*, int);']
+            with mock.patch('sys.stdout', new_callable=io.StringIO):
+                mod.main(['af3', '2', 'unused.o'])
+            text = (Path(td) / 'af3' / 'src' / 'kshard_forms' / '2.inc').read_text()
+            self.assertIn('pageK<false, 3>', text)
+            self.assertNotIn('pageK<true, 3>', text)
+            self.assertEqual(mod.made_in_headers(), {'pageK<true,3>'})
+
     def test_main_validates_cli_usage(self):
         mod = _load_mod()
         for bad_argv in ([], ['--check'], ['af3', '1'], ['--check', 'af3', '1'], ['af3', '1', 'a.o', 'extra']):

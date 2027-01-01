@@ -189,5 +189,3 @@ template __global__ void triInGemmK<512, __nv_fp8_e4m3, false, false>(__half con
 template __global__ void triInGemmK<512, __nv_fp8_e4m3, false, true>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
 template __global__ void triInGemmK<512, __nv_fp8_e4m3, true, false>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
 template __global__ void triInGemmK<512, __nv_fp8_e4m3, true, true>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
-template __global__ void triInGemmPageK<false>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned long);
-template __global__ void triInGemmPageK<true>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned long);

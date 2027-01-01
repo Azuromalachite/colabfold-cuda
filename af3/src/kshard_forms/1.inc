@@ -102,8 +102,6 @@ template __global__ void lnPlaneK<512, float, false, false>(float const*, __half
 template __global__ void lnPlaneK<512, float, false, true>(float const*, __half*, int, int, float const*, float const*);
 template __global__ void lnPlaneK<512, float, true, false>(float const*, __half*, int, int, float const*, float const*);
 template __global__ void lnPlaneK<512, float, true, true>(float const*, __half*, int, int, float const*, float const*);
-template __global__ void lnPlanePageK<false>(float const*, __half*, int, int, float const*, float const*, unsigned long);
-template __global__ void lnPlanePageK<true>(float const*, __half*, int, int, float const*, float const*, unsigned long);
 template __global__ void pairfuse80::goutTrans80V2K<0>(__half const*, __half const*, float const*, float*, float const*, float const*, __half const*, __half const*, int, unsigned long, unsigned long, int, float const*, float const*, __half const*, float*);
 template __global__ void pairfuse80::goutTrans80V2K<16>(__half const*, __half const*, float const*, float*, float const*, float const*, __half const*, __half const*, int, unsigned long, unsigned long, int, float const*, float const*, __half const*, float*);
 template __global__ void pairfuse80::toutTin80V2K<false>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half*, float*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, int, int, unsigned long, int, float const*);
