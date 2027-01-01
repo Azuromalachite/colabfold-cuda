@@ -2599,6 +2599,52 @@ Batch 74 and Batch 75 folded the same inputs, and the output files were compared
 
 Both builds also ran on one H100 in both orders. OpenBind-0, Boltz-2 and Protenix-2 at 400 and 1,000 tokens changed by between -0.1% and +0.7%.
 
+### Batch 76
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| #2238 `LF_RF3_ROWCOL8` 1, now on | TAMARIND (azam-huss) | RosettaFold3, `--fp8 --approx=2`, H100 and H200, from 385 tokens | Run row and column attention in one kernel. Whole folds take 2.5 to 4.0% less time at 400 to 1,400 tokens on an H100. The output changes. FoldBench passed: over 88 targets and six seeds the mean DockQ changed by -0.0004 [-0.0066, +0.0069] and ligand success by 0.0 points [-1.6, +1.6]. |
+| `LF_EF2_ONLY` 1, on | NEON | `cf-ef2` | Leave out the kernels that only `cf-af3` launches: 750 on H100, 669 on A100 and T4. Same output. |
+| `LF_AF2_ONLY`, more forms | NEON | `cf-af2` built alone, H100 and H200 | Leave out 51 more kernels. Same output. |
+| `packVBias` in `ginw90.cuh` | MASON | `cf-af3` on H100 and H200 | Leave out 11 kernels that no model can ask for. Same output. |
+| #2291 `LF_MPWA_OT16_COALESCE` 0, off | TAMARIND (azam-huss) | MSA output on H100 and H200 in 16 bits | Load neighbouring values in neighbouring lanes. Same output. Not timed here with an alignment yet; the author measured 6.3% less time in the kernel and 0.2% in a Boltz-2 fold. |
+| #2277 `LF_PARK_ESM2=2`, off | ASEEBER | Chai-1 on small cards | Move the idle ESM2 tower off the card when the trunk can then run whole. The author measured 147.5 to 129.0 s for one cold fold of 1,600 tokens on a 16 GB RTX 4080 SUPER. |
+| #2283 `LF_CHAI_JOIN_GOUT_SM12` 0, off | OSYDEN | Chai-1 on RTX 50 and RTX PRO 6000 | Write the row and column attention output in one kernel. Not timed here yet. |
+| #2284 `LF_AF2_FLASH8_RR6_SM12` 0, off | OSYDEN, CODEX | ColabFold in 8-bit mode on RTX 50 and RTX PRO 6000 | Share one bias tile between six rows. Not timed here yet. |
+| AF2 training loss | FALSIFY, CODEX | `grad/` | The softmax gradient rounds its product before the sum, so every processor gives the same result. |
+| #2259 | Kieran Didi | `cf-rfd4p` | Check the lengths in the weight files and always close them. |
+| #2294 and `pdb_template_index.h` | NETOCE, CODEX | `cf-bioemu2`, `cf-ef2` and OFold | Read a template's atom numbers with one helper. `cf-bioemu2` refuses a hex number. |
+| #2290, #2292, #2293, #2296, #2298 | MAIZE, FALSIFY, CODEX | `cf-ef2` | Refuse an empty `--out=` or `--frames=`, fix three checks, and add a CPU helper that writes the input of `check_small_walk.py`. |
+| #2297 | NETOCE | `cf-plm` | Say what two of its flags expect. |
+| #2235, #2286, #2295, #2299 to #2301 | HOMIE, CODEX | Developer notes | How to check that a test can fail, and how to pin both revisions of a comparison. |
+
+Clean builds of `cf-ef2` on a 16-core machine, each the average of two runs in opposite order. NEON measured the A100 and T4 builds:
+
+| Card | CPU time, Batch 75 | Batch 76 | Wall time, Batch 75 | Batch 76 |
+|---|---:|---:|---:|---:|
+| H100 | 888 s | 565 s | 93 s | 73 s |
+| A100 | 439 s | 245 s | 54 s | 38 s |
+| T4 | 347 s | 251 s | 46 s | 42 s |
+
+The clean build of `cf-af3` and `cf-af2` for an H100 takes as long as before.
+
+Batch 75 and Batch 76 folded the same inputs, and the output files were compared:
+
+| Check | Same | Different |
+|---|---:|---:|
+| H100, 108 folds | 106 | 2 |
+| H100, ESMFold2 and ESMFold2-Fast, with and without an alignment | 138 | 0 |
+| H100 and two H100s, ESMFold2 | 78 | 0 |
+| H100 and two H100s, OpenBind-0, Boltz-2, RosettaFold3 and Protenix-2 | 84 | 0 |
+| H100, ColabFold with and without `--use-dropout` | 121 | 0 |
+| H100, `cf-msap`, `cf-plm` and the `cf-rfd4p` gate | 14 | 0 |
+| H100, `cf-bioemu2` | 16 | 0 |
+| A100, 85 folds | 85 | 0 |
+| L40S, B200 and RTX PRO 6000, ESMFold2 | 294 | 0 |
+| T4, ESMFold2 | 46 | 0 |
+
+The two that differ are RosettaFold3 with `--fp8 --approx=2` at 400 and 1,000 tokens, as intended (#2238). `cf-ef2 --gpus=2 --f32` stops in both builds, as before. ESMFold2 and ESMFold2-Fast on one H100, in both orders at 400 and 1,000 tokens: the trunk changed by between 0.0% and +0.1%.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
