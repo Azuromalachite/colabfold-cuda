@@ -10,9 +10,15 @@ and subnormals, and a 7-case test usually covers two of them.
 The input space is 65,536 values, so it does not need sampling at all. This
 enumerates it and compares the guard against a reference computed in float.
 
-  check_half_saturation_guard.py                    # E4M3's 448.0 bound, asserted
-  check_half_saturation_guard.py --bound 240        # another bound, K derived
-  check_half_saturation_guard.py --addend 0x20FF --bound 448 --report
+  check_half_saturation_guard.py                         # E4M3's 448.0, asserted
+  check_half_saturation_guard.py --bound 240 --report    # another bound, K derived
+  check_half_saturation_guard.py --addend 0x2100 --bound 447.9 --report
+
+Only the E4M3 pair is asserted; any other bound or addend needs --report and
+exits 1 without it, so a custom run cannot be mistaken for a passing assertion.
+The derived K uses the largest finite half <= the bound, because the comparison
+is strict: (_Float16)447.9 rounds up to 448, and a K from that pattern would let
++-448 through -- the values a bound just under 448 exists to catch.
 
 It needs a C++17 compiler with `_Float16` and no GPU. Exit 0 when the guard and the
 reference agree on all 65,536 patterns; 1 on any disagreement, with the first few
@@ -99,8 +105,17 @@ def main():
     if addend is None:
         # The guard carries into bit 15 when (u & 0x7FFF) > bound's pattern, so
         # addend = 0x8000 - (pattern of the bound) - 1.
-        src = ("#include <cstdio>\n#include <cstdint>\n#include <cstring>\nint main(){_Float16 h=(_Float16)%af;"
-               "uint16_t b;std::memcpy(&b,&h,2);std::printf(\"%%u\\n\",(unsigned)(b & 0x7FFFu));}\n") % args.bound
+        #
+        # The pattern must be the LARGEST FINITE HALF <= bound, not the nearest.
+        # (_Float16)447.9 rounds up to 448, whose pattern would let the guard pass
+        # +-448 itself -- the two values a bound just under 448 exists to catch.
+        # So walk down while the half exceeds the bound. Reported by PLUMB on #2215.
+        src = ("#include <cstdio>\n#include <cstdint>\n#include <cstring>\n"
+               "int main(){ double want = %a; _Float16 h=(_Float16)want; uint16_t b;"
+               "std::memcpy(&b,&h,2); b &= 0x7FFFu;"
+               "while (b > 0) { _Float16 t; std::memcpy(&t,&b,2);"
+               "  if ((double)t <= want) break; --b; }"
+               "std::printf(\"%%u\\n\",(unsigned)b);}\n") % args.bound
         with tempfile.TemporaryDirectory() as tmp:
             out, _ = run(src, tmp, "pat", args.cxx)
         addend = 0x8000 - int(out.strip()) - 1
