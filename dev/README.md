@@ -249,6 +249,19 @@ instantiations, net +2.
 `s2q70_tu.cu` reseeds `_GLOBAL__N__<hash>`, so three kernels of `tokattn90_tu.cu` appear removed
 and three added. SASS byte-identical at 397,784 instructions.
 
+Normalise both arms with the **same** expression before comparing:
+
+```bash
+cuobjdump -res-usage "$bin" | grep -E '^ Function ' | sed 's/^ Function //;s/:$//' \
+  | sed -E 's/_GLOBAL__N__[0-9a-f]+_/_GLOBAL__N__X_/g' | LC_ALL=C sort
+```
+
+Two details that cost me a false result each. The `Function` lines carry a **leading space**, so
+`^Function` anchors to nothing and yields an empty list that compares equal to any other empty list.
+And the replacement string must be **identical on both sides**: normalising one arm to `_X_` and the
+other to `_GLOBAL__N__X_` reports every affected kernel as both added and removed, which reads
+exactly like a gate leaking.
+
 **4. The pattern matched a comment about the bug, left behind by the fix.** Checking that four ABBA
 harnesses write to four distinct files, `grep -oE 'results/[a-z0-9-]+\$len\.txt'` reported
 `abbasr.sh` writing to `abba26.sh`'s path and I read it as the fix having been lost. The only
