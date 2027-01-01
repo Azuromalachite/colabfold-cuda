@@ -2361,6 +2361,14 @@ Five rows read slower in single cold folds. Warm folds at 400 and 1,000 tokens, 
 | #2191, #2200 | MAIZE, DAYLIT | Gates | Check the existing multi-GPU tolerance in the test. Prepare OFold's template only for runs that read it. |
 | #2129, #2146, #2150, #2182 | HOMIE, CODEX | Model and build notes | Record which ligand copies a score can refer to, which models use wide attention, how to compare kernels between builds and how to read Ada occupancy. |
 | #2183, #2188 | MAIZE | Developer notes | Correct two commands and four comments to match the current code. |
+| #2212 | Arthur Zalevsky, CODEX | Builds for a T4 or V100 | Compile the short kernel parts at host `-O1`, as builds for other cards do. `LF_BUILD_SHORT_SM7X=0` brings back the full parts. On 30 CPUs a T4 build of `cf-af3`, `cf-af2` and `cf-ef2` took 1,543 CPU seconds instead of 2,468, and a V100 build of `cf-af3` took 52 s instead of 146 s. On a T4, 131 folds with 12 models and OFold matched. |
+| `LF_DG90_SCALE_UNIFIED` 1, on | NEON | The denoiser on Hopper | Use one kernel with or without a scale on the result. `cf-af3` loses 18 kernel variants and `cf-ef2` 18. Fresh H100 builds saved 153 of 2,860 CPU seconds in `cf-af3` and 39 of 1,008 in `cf-ef2`. |
+| #2208 `LF_DDE_LN_PAGE_SM89` 1, on | Arthur Zalevsky, CODEX | OpenDDE on Ada with 142 SMs | Normalize and multiply the triangle input 142 tiles at a time, so the product reads each page while it is still in the cache. On an L40S, warm folds with default flags took 1.5, 2.0 and 1.7% less time at 600, 1,000 and 1,400 tokens, two timings per build in alternating order, with the same output. |
+| #2196 `LF_CHERNOFF32_SEER` 0, off | ABHCI15, CODEX | Triangle attention with `--approx=2 --spatt` | Pick key tiles of 32 by an upper bound on each tile's weight. |
+| #2203 `LF_DIFF_I4_RHAD256` 0, off | Chokyotager, CODEX | The denoiser on A100 and sm_86 | Multiply the transitions in 4 bits after a rotation. |
+| #2209 `LF_PVI8_QKI8` 0, off | Chokyotager, CODEX | The denoiser on sm_86 | Multiply queries and keys in 8 bits as well as values. |
+| `LF_DDE_R2_EDGE` 0, off | DANIAL, CODEX | OpenDDE-v2 on Hopper, 8 bits, one sample | Keep two blocks on each SM at 1,025 to 1,088 tokens. |
+| #2202 | Quentin Rouger, CODEX | `dev/tools/maxrss.py` | Read a command's peak memory from the kernel's own record. |
 
 Clean H100 builds on a 16-core machine. Each number is the mean of two builds, one in each order.
 

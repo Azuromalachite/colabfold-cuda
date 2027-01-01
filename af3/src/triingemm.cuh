@@ -61,7 +61,7 @@ namespace f8a { inline unsigned* pvHaccAcquire(); }
 #endif
 
 #ifndef LF_DDE_LN_PAGE_SM89
-#define LF_DDE_LN_PAGE_SM89 0
+#define LF_DDE_LN_PAGE_SM89 1
 #endif
 #if LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !LF_WIDE_H16_SM89
 #define LF_DDE_LN_PAGES 1
@@ -240,7 +240,10 @@ template <bool TR>
 __global__ void __launch_bounds__(256, 6) lnPlanePageK(const float* __restrict__ pair, half* __restrict__ out,
     int n, int np, const float* __restrict__ sc, const float* __restrict__ of, size_t base)
 #if LF_OWN(1)
-{ lnPlaneRows<384, __nv_bfloat16, TR, false>(pair, out, n, np, sc, of, base); }
+{
+  if constexpr (LF_NEVER_ONLY_89) LF_TRAP     // (triInGemm(): ccOf() == 89 && fp8Tensor())
+  else lnPlaneRows<384, __nv_bfloat16, TR, false>(pair, out, n, np, sc, of, base);
+}
 #else
 ;
 #endif
@@ -683,7 +686,10 @@ __global__ void __launch_bounds__(128) triInGemmPageK(const half* __restrict__ X
     const float* __restrict__ mask, const half* __restrict__ Wg, __nv_fp8_e4m3* __restrict__ a,
     __nv_fp8_e4m3* __restrict__ b, half* __restrict__ t2, int n, int np, size_t cs, int liveAb, size_t base)
 #if LF_OWN(2)
-{ triInGemmRows<384, __nv_fp8_e4m3, TR, false>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb, nullptr, base); }
+{
+  if constexpr (LF_NEVER_ONLY_89) LF_TRAP     // (triInGemm(): ccOf() == 89 && fp8Tensor())
+  else triInGemmRows<384, __nv_fp8_e4m3, TR, false>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb, nullptr, base);
+}
 #else
 ;
 #endif
@@ -807,7 +813,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
 #if LF_DDE_LN_PAGES
   if constexpr (C == 384 && MAY_TR && std::is_same_v<TA, __nv_fp8_e4m3>) {
     constexpr size_t page = 142 * 128;
-    if (PAIR16 && ccOf() == 89 && gemm16Sms() == 142 && pp >= 2 * page &&
+    if (PAIR16 && ccOf() == 89 && fp8Tensor() && gemm16Sms() == 142 && pp >= 2 * page &&
         cs == pp && pp <= INT_MAX && np >= n && !(np & 15) && t2 && a && b) {
       half* X = scratch<half>("tri.lnplane", pp * C);  // the stock launch's scratch request: same name, same size
       auto runPages = [&](auto dir) {
