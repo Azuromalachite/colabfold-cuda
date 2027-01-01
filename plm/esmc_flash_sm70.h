@@ -58,9 +58,9 @@ esmcFaWmma64Sm70K(const __half* __restrict__ qkvg, __half* __restrict__ out,
   const int r1 = r0 + 2;
   const int cBase = ((lane >> 1) & 1) * 2 + ((lane >> 3) & 1) * 8;
 
-  __shared__ __half sK[BK][STRIDE_D];
-  __shared__ __half sV[BK][STRIDE_D];
-  __shared__ __half sP[BQ][STRIDE_P];
+  __shared__ alignas(32) __half sK[BK][STRIDE_D];
+  __shared__ alignas(32) __half sV[BK][STRIDE_D];
+  __shared__ alignas(32) __half sP[BQ][STRIDE_P];
 
   // Stage Q [BQ, D] in two BK=32 chunks through sK and keep Q fragments in registers.
   wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qFrag[4];
