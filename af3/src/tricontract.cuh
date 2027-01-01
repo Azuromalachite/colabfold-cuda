@@ -15,6 +15,7 @@
 #include "tri_quad.h"
 #include "mx8tri12host.cuh"
 #include "triprod8w_host.cuh"
+#include "triprod16_sm12host.cuh"
 
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
@@ -994,6 +995,12 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
     if (ctrpp::contract(np, ldA, csA, ldC, csC, batch, alpha, x, y, p)) return;
     if (tc16::contract(np, ldA, csA, ldC, csC, batch, alpha, x, y, p)) return;
     if (ctr4s::contract(np, ldA, csA, ldC, csC, batch, alpha, x, y, p)) return;
+#if LF_TRIPROD16_SM12 && defined(LF_AF3_MAIN_TU)
+    if (triprod16sm12::tryContractTN(np, ldA, csA, ldC, csC, batch, alpha, x, y, p, STREAM)) {
+      CK(cudaGetLastError());
+      return;
+    }
+#endif
     if (bf16ContractLt(np, ldA, csA, ldC, csC, batch, alpha, x, y, p)) return;
     bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, y, ldA, csA, x, ldA, csA, p, ldC, csC, batch);
     return;
@@ -1186,6 +1193,13 @@ LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float al
       tribean80::run(outgoing, np, C, alpha, a16, b16, p16, tbBuf, STREAM);
       return;
     }
+  }
+#endif
+#if LF_TRIPROD16_SM12 && defined(LF_AF3_MAIN_TU)
+  if (bf16ab && cd == CUDA_R_16BF &&
+      triprod16sm12::tryContractBf16(outgoing, np, cs, C, alpha, a16, b16, p16, STREAM)) {
+    CK(cudaGetLastError());
+    return;
   }
 #endif
   const float zero = 0.f;

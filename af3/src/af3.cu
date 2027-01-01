@@ -1142,6 +1142,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_FG2R64_SM12
     fg2r64_sm12::warm();
 #endif
+#if LF_TRIPROD16_SM12 && defined(LF_AF3_MAIN_TU)
+    if (!proc().f32) triprod16sm12::warmIfNeeded();
+#endif
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
     flash_d16_sp::warm();
 #endif
