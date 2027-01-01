@@ -3625,3 +3625,36 @@ that fails in both arms. That is a row to look at first if anyone extends the sc
 
 None of this says a small real difference cannot exist. It says the instrument needs more seeds than
 feel necessary: single seeds here spanned -0.054 to +0.044, both signs, on the same two builds.
+
+### The ligand side of the same round reconstructs its verdict, and only sometimes safely
+
+The three ligand-only targets in that round were scored through `foldbench/ligands.py`, which decides
+success two different ways depending on one flag:
+
+```python
+return bool(v[2]) if len(v) == 3 else v[0] < 2 and v[1] > 0.8
+```
+
+With `--joint=<trusted FoldBench v1.1 checkout>` it takes v1.1's own `ligand_success` verdict. Without
+it -- the default, and what this round used -- success is **reconstructed** from `rmsd < 2 and
+lddt-pli > 0.8`, and the comment above that line warns that v1.1's separate RMSD and lDDT-PLI
+summaries may favour different copies of a ligand. The file refuses the mixture outright: a
+`ligand_success` column appearing in a legacy comparison raises rather than being silently preferred.
+
+So the reconstruction is exact when a target has one copy of its ligand and ambiguous when it has
+several. For these three it is exact:
+
+```
+rows per (target, ligand, sample): one, never several
+8oqr-assembly1  (VWT)    8rzk-assembly1  (TLA)    8w8l-assembly1  (W20)
+```
+
+Which means the legacy caveat attached to that round's `lDDT-PLI -0.0145 [-0.0447, +0.0032]` was
+weaker than it sounded: with a single copy there is nothing for the two summaries to disagree about.
+The caveat belongs on a multi-copy target, not on these, and stating it generally was the same mistake
+as quoting a flag without its caller.
+
+One consequence that does not depend on copies. `ligands.py` takes its mean over available scores and
+requires one on each side, and counts a missing verdict as a miss; so when two arms score different
+numbers of poses, part of any mean difference is which poses were scored rather than how well they
+scored. `--different-seeds` is what makes that explicit.
