@@ -20,7 +20,9 @@
 // --define=LF_PAIRFUSE80_I8=0: off. MODEL_ON is set as a model loads.
 // LF_PAIRFUSE80_I8_ALL 1, LF_PAIRFUSE80_I8_BRIDGES 1, or per-kernel switches
 // LF_PAIRFUSE80_I8_{TIN,GIN,GOUT_GIN} / LF_PAIRFUSE80_I8_{TOUTTIN,TOUTGIN,GOUTGIN,TRANS_HEADS,TRANS_V2,TRANS_M128}
-// opt in the V2 M=128 bridges, TRANS_HEADS, and M=128 goutTrans80I8M128K (default off).
+// opt in the V2 M=128 bridges and TRANS_HEADS (default off). M=128 goutTrans80I8M128K is NOT
+// default off: TRANS_M128 is 1 at :128 and TRANS_M128_SM89 is 1 at :57, OR'd into
+// TRANS_M128_ON at :64, and m128TransSm89() at :3588 excludes only the 58-SM L4 (#947).
 #pragma once
 #include "kshard.h"
 #include <cuda_bf16.h>
