@@ -2848,7 +2848,7 @@ inline bool flashGrid2R64Run(const half* qkvg, const half* bias, int stride, OT*
 // - cp.async hygiene: every !ok cp.async passes a valid 16 B-aligned in-bounds fallback (base or biasHead).
 // 0 off, 1 all eligible heads, 2 only the stock 64-key path at n >= 768.
 #ifndef LF_FG2R64_40K_SM80
-#define LF_FG2R64_40K_SM80 1
+#define LF_FG2R64_40K_SM80 (LF_FLASH64_SM80 ? 1 : 0)
 #endif
 #if LF_FG2R64_40K_SM80 < 0 || LF_FG2R64_40K_SM80 > 2
 #error "LF_FG2R64_40K_SM80 must be 0, 1 or 2"
