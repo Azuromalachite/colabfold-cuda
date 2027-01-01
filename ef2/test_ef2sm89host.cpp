@@ -216,8 +216,9 @@ static void testTriOutHost() {
 
   // 1. Warm A
   check(call("blkA."), "triout warm A succeeds");
-  check(mock::slabAllocAttempts == 1 && mock::packTriOutCalls == 1 && mock::launchTriOutCalls == 1,
-        "triout warm A: 1 slab alloc, 1 pack, 1 launch");
+  check(mock::slabAllocAttempts == 1 && mock::ovfAllocAttempts == 1 && mock::packTriOutCalls == 1 &&
+            mock::launchTriOutCalls == 1,
+        "triout warm A: 1 slab alloc, 1 ovf alloc, 1 pack, 1 launch");
 
   // 2. Force only B's slab allocation to fail (OOM), then revisit A and B with unchanged pointers
   mock::nextMallocErr = cudaErrorMemoryAllocation;
@@ -225,8 +226,9 @@ static void testTriOutHost() {
   check(mock_cudaPeekAtLastError() == cudaSuccess, "triout OOM error cleared");
   check(call("blkA."), "triout revisit A still hits after B OOM");
   check(!call("blkB."), "triout revisit B stays declined without realloc");
-  check(mock::slabAllocAttempts == 2 && mock::packTriOutCalls == 1 && mock::launchTriOutCalls == 2,
-        "triout after B OOM + revisits: 2 alloc attempts, 1 pack total, 2 launches");
+  check(mock::slabAllocAttempts == 2 && mock::ovfAllocAttempts == 1 && mock::packTriOutCalls == 1 &&
+            mock::launchTriOutCalls == 2,
+        "triout after B OOM + revisits: 2 slab attempts, ovf still allocated once, 1 pack total, 2 launches");
 
   // 3. During capture: A still hits, B and cold C decline without allocating, packing, or calling F()
   const int fBefore = mock::fCalls;
@@ -235,16 +237,18 @@ static void testTriOutHost() {
   check(!call("blkB."), "triout capture: B declines");
   check(!call("blkC."), "triout capture: cold C declines");
   mock::capturing = false;
-  check(mock::slabAllocAttempts == 2 && mock::packTriOutCalls == 1 && mock::fCalls == fBefore,
-        "triout capture: zero allocs, zero packs, zero F() calls");
+  check(mock::slabAllocAttempts == 2 && mock::ovfAllocAttempts == 1 && mock::packTriOutCalls == 1 &&
+            mock::fCalls == fBefore,
+        "triout capture: zero slab allocs, zero ovf allocs, zero packs, zero F() calls");
   check(mock::launchTriOutCalls == 3, "triout capture: only A launched");
 
   // 4. After teardown (FORGET_HOOKS): zero leaked allocs, B is eligible again
   runForgetHooks();
   check(mock::liveAllocs == 0, "triout teardown frees all slabs and ovf");
   check(call("blkB."), "triout post-teardown: B eligible and succeeds");
-  check(mock::slabAllocAttempts == 3 && mock::packTriOutCalls == 2 && mock::launchTriOutCalls == 4,
-        "triout post-teardown: B allocated and packed cleanly");
+  check(mock::slabAllocAttempts == 3 && mock::ovfAllocAttempts == 2 && mock::packTriOutCalls == 2 &&
+            mock::launchTriOutCalls == 4,
+        "triout post-teardown: B and the ovf both re-allocated, packed cleanly");
 
   // 5. Non-OOM CUDA error is NOT swallowed
   mock::nextMallocErr = cudaErrorInvalidValue;
@@ -284,8 +288,9 @@ static void testTrans89PcHost() {
 
   // 1. Warm A
   check(call("blkA."), "trans89pc warm A succeeds");
-  check(mock::slabAllocAttempts == 1 && mock::packTransCalls == 1 && mock::launchTransCalls == 1,
-        "trans89pc warm A: 1 slab alloc, 1 pack, 1 launch");
+  check(mock::slabAllocAttempts == 1 && mock::ovfAllocAttempts == 1 && mock::packTransCalls == 1 &&
+            mock::launchTransCalls == 1,
+        "trans89pc warm A: 1 slab alloc, 1 ovf alloc, 1 pack, 1 launch");
 
   // 2. Force only B's slab allocation to fail (OOM), then revisit A and B with unchanged pointers
   mock::nextMallocErr = cudaErrorMemoryAllocation;
@@ -293,8 +298,9 @@ static void testTrans89PcHost() {
   check(mock_cudaPeekAtLastError() == cudaSuccess, "trans89pc OOM error cleared");
   check(call("blkA."), "trans89pc revisit A still hits after B OOM");
   check(!call("blkB."), "trans89pc revisit B stays declined without realloc");
-  check(mock::slabAllocAttempts == 2 && mock::packTransCalls == 1 && mock::launchTransCalls == 2,
-        "trans89pc after B OOM + revisits: 2 alloc attempts, 1 pack total, 2 launches");
+  check(mock::slabAllocAttempts == 2 && mock::ovfAllocAttempts == 1 && mock::packTransCalls == 1 &&
+            mock::launchTransCalls == 2,
+        "trans89pc after B OOM + revisits: 2 slab attempts, ovf still allocated once, 1 pack total, 2 launches");
 
   // 3. During capture: A still hits, B and cold C decline without allocating, packing, or calling F()
   const int fBefore = mock::fCalls;
@@ -303,16 +309,18 @@ static void testTrans89PcHost() {
   check(!call("blkB."), "trans89pc capture: B declines");
   check(!call("blkC."), "trans89pc capture: cold C declines");
   mock::capturing = false;
-  check(mock::slabAllocAttempts == 2 && mock::packTransCalls == 1 && mock::fCalls == fBefore,
-        "trans89pc capture: zero allocs, zero packs, zero F() calls");
+  check(mock::slabAllocAttempts == 2 && mock::ovfAllocAttempts == 1 && mock::packTransCalls == 1 &&
+            mock::fCalls == fBefore,
+        "trans89pc capture: zero slab allocs, zero ovf allocs, zero packs, zero F() calls");
   check(mock::launchTransCalls == 3, "trans89pc capture: only A launched");
 
   // 4. After teardown (FORGET_HOOKS): zero leaked allocs, B is eligible again
   runForgetHooks();
   check(mock::liveAllocs == 0, "trans89pc teardown frees all slabs and ovf");
   check(call("blkB."), "trans89pc post-teardown: B eligible and succeeds");
-  check(mock::slabAllocAttempts == 3 && mock::packTransCalls == 2 && mock::launchTransCalls == 4,
-        "trans89pc post-teardown: B allocated and packed cleanly");
+  check(mock::slabAllocAttempts == 3 && mock::ovfAllocAttempts == 2 && mock::packTransCalls == 2 &&
+            mock::launchTransCalls == 4,
+        "trans89pc post-teardown: B and the ovf both re-allocated, packed cleanly");
 
   // 5. Non-OOM CUDA error is NOT swallowed
   mock::nextMallocErr = cudaErrorInvalidValue;
