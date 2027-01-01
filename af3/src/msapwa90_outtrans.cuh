@@ -13,7 +13,7 @@
 #endif
 
 #ifndef LF_MPWA_OT16_COALESCE
-#define LF_MPWA_OT16_COALESCE 0
+#define LF_MPWA_OT16_COALESCE 1
 #endif
 #if LF_MPWA_OT16_COALESCE != 0 && LF_MPWA_OT16_COALESCE != 1
 #error "LF_MPWA_OT16_COALESCE must be 0 or 1"
