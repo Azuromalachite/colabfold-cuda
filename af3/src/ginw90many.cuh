@@ -15,6 +15,12 @@
 #ifndef LF_GOUTW384_BRIDGE
 #define LF_GOUTW384_BRIDGE 0
 #endif
+#ifndef LF_WIDE90_PRUNE_DEAD
+#define LF_WIDE90_PRUNE_DEAD 1
+#endif
+#if LF_WIDE90_PRUNE_DEAD != 0 && LF_WIDE90_PRUNE_DEAD != 1
+#error "LF_WIDE90_PRUNE_DEAD must be 0 or 1"
+#endif
 
 namespace ginw90 {
 #if LF_GINW90_W40K
@@ -1911,6 +1917,36 @@ void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStrea
         }
       }
 #endif
+#if LF_WIDE90_PRUNE_DEAD && LF_GINW90_W40K
+      if constexpr (CC == 320 || (CC == 448 && LF_GINW90_FAST)) {
+        fprintf(stderr, "ginw90::launchE4_ManyTU: W40K=false pruned for C=%d (LF_WIDE90_PRUNE_DEAD)\n", CC);
+        exit(1);
+      } else {
+        using LP = LayMany<CC, 3, true>;
+        dispatchPackV(p, [&](auto tag) {
+          constexpr bool VBIAS = decltype(tag)::value;
+          if constexpr (ginmoments::at(CC)) {
+#if LF_GIN_MOMENTS_DEBUG
+            if (p.statsIn && p.vcnt) {
+              static LF_TLS bool av = false;
+              lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, true, VBIAS>), av, (size_t)LP::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,VERIFY>");
+              ginw90ManyK<CC, 3, true, true, false, true, VBIAS><<<grid, LP::NTH, LP::SMEM, stream>>>(p);
+              return;
+            }
+#endif
+            if (p.statsIn) {
+              static LF_TLS bool as = false;
+              lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, true, false, VBIAS>), as, (size_t)LP::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,STATSIN>");
+              ginw90ManyK<CC, 3, true, true, true, false, VBIAS><<<grid, LP::NTH, LP::SMEM, stream>>>(p);
+              return;
+            }
+          }
+          static LF_TLS bool a = false;
+          lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, false, VBIAS>), a, (size_t)LP::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK>");
+          ginw90ManyK<CC, 3, true, true, false, false, VBIAS><<<grid, LP::NTH, LP::SMEM, stream>>>(p);
+        });
+      }
+#else
       using LP = LayMany<CC, 3, true>;
       dispatchPackV(p, [&](auto tag) {
         constexpr bool VBIAS = decltype(tag)::value;
@@ -1936,6 +1972,7 @@ void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStrea
         lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, false, VBIAS>), a, (size_t)LP::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK>");
         ginw90ManyK<CC, 3, true, true, false, false, VBIAS><<<grid, LP::NTH, LP::SMEM, stream>>>(p);
       });
+#endif
     } else {
       using L = LayMany<CC, 3, false>;
       static LF_TLS bool a = false;

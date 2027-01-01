@@ -29,6 +29,12 @@
 #ifndef LF_P2_GIN256_HACC
 #define LF_P2_GIN256_HACC 0        // Protenix-2 16-bit C=256 RS-WGMMA FP16-accum + pvOvf + Q16_BYTES_256 (ginw90pp.cuh)
 #endif
+#ifndef LF_WIDE90_PRUNE_DEAD
+#define LF_WIDE90_PRUNE_DEAD 1
+#endif
+#if LF_WIDE90_PRUNE_DEAD != 0 && LF_WIDE90_PRUNE_DEAD != 1
+#error "LF_WIDE90_PRUNE_DEAD must be 0 or 1"
+#endif
 #if LF_P2_GIN256_HACC != 0 && LF_P2_GIN256_HACC != 1
 #error "LF_P2_GIN256_HACC must be 0 or 1"
 #endif
@@ -2923,6 +2929,13 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       }
 #if LF_GINW90_W40K
       if (kvPack && (C == 320 || (C == 448 && LF_GINW90_FAST) || (LF_W40K_384 && C == 384))) useW40K();
+#if LF_WIDE90_PRUNE_DEAD
+      if (kvPack && (C == 320 || (C == 448 && LF_GINW90_FAST)) && !p.w40k) {
+        flushTout();
+        launchE4_256TU(C, grid, k8q8, true, p, STREAM);
+        return true;
+      }
+#endif
 #endif
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
       if (fromTout && C == 320 && kvPack && p.w40k && !tr && !p.statsIn) {

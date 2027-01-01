@@ -25,6 +25,12 @@
 #ifndef LF_TINW90_W40K_STM
 #define LF_TINW90_W40K_STM 1
 #endif
+#ifndef LF_WIDE90_PRUNE_DEAD
+#define LF_WIDE90_PRUNE_DEAD 1
+#endif
+#if LF_WIDE90_PRUNE_DEAD != 0 && LF_WIDE90_PRUNE_DEAD != 1
+#error "LF_WIDE90_PRUNE_DEAD must be 0 or 1"
+#endif
 // Skip whole aligned K32 groups whose 448-channel output-gate weights
 // are exactly zero in every panel. No approximation threshold or reordering.
 #ifndef LF_TINW90_ZERO448
@@ -2975,12 +2981,20 @@ TINW90_API bool tu_readyFp8C512(bool gate8, bool pack32, cudaStream_t stream) {
   };
   if (pack32) {
 #if LF_MOL1_TMA_LIVE >= 2
+#if LF_WIDE90_PRUNE_DEAD && !LF_TINW90_FP8_C512_T2_E8
+    state = gate8 ? 0 : prep(tinw90Fp8K256PP<512, false, true>);
+#else
     state = gate8 ? prep(tinw90Fp8K256PP<512, true, true>) : prep(tinw90Fp8K256PP<512, false, true>);
+#endif
 #else
     state = 0;
 #endif
   } else {
+#if LF_WIDE90_PRUNE_DEAD && !LF_TINW90_FP8_C512_T2_E8
+    state = gate8 ? 0 : prep(tinw90Fp8K256PP<512, false>);
+#else
     state = gate8 ? prep(tinw90Fp8K256PP<512, true>) : prep(tinw90Fp8K256PP<512, false>);
+#endif
   }
   return state != 0;
 #else
@@ -3023,6 +3037,57 @@ static void launchRun8Impl(int mode, bool t2E8, bool e8, bool usePP, bool pairBf
         fprintf(stderr, "tinw90::tu_launchRun8: usePP=false disabled\n");
         exit(1);
       }
+#if LF_WIDE90_PRUNE_DEAD
+      if constexpr (LF_TINW90_W40K_STM && (C == 320 || C == 448)) {
+        fprintf(stderr, "tinw90::tu_launchRun8: tinw90Fp8K256PP pruned for C=%d (LF_WIDE90_PRUNE_DEAD)\n", C);
+        exit(1);
+      } else {
+#if LF_MOL1_TMA_LIVE >= 2
+#if LF_TINW90_FP8_C512
+        if constexpr (C == 320 || C == 448 || C == 512) {
+#else
+        if constexpr (C == 320 || C == 448) {
+#endif
+          if (p.idle & 1) {
+            if (t2E8) {
+              if constexpr (C != 512 || LF_TINW90_FP8_C512_T2_E8) {
+                static LF_TLS bool a = false;
+                lf_tu::setSmemOnce((tinw90Fp8K256PP<C, true, true>), a, (size_t)L2::SMEM, "tinw90Fp8K256PP<e8,pack32>");
+                tinw90Fp8K256PP<C, true, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
+              } else {
+                fprintf(stderr, "tinw90::tu_launchRun8: t2E8=true pruned for C=%d (LF_WIDE90_PRUNE_DEAD)\n", C);
+                exit(1);
+              }
+            } else {
+              static LF_TLS bool a = false;
+              lf_tu::setSmemOnce((tinw90Fp8K256PP<C, false, true>), a, (size_t)L2::SMEM, "tinw90Fp8K256PP<half,pack32>");
+              tinw90Fp8K256PP<C, false, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
+            }
+            return;
+          }
+        }
+#endif
+        if (t2E8) {
+          if constexpr (C != 512 || LF_TINW90_FP8_C512_T2_E8) {
+            static LF_TLS bool a = false;
+            lf_tu::setSmemOnce((tinw90Fp8K256PP<C, true>), a, (size_t)L2::SMEM, "tinw90::tinw90Fp8K256PP<t2e8>");
+            tinw90Fp8K256PP<C, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
+          } else {
+            fprintf(stderr, "tinw90::tu_launchRun8: t2E8=true pruned for C=%d (LF_WIDE90_PRUNE_DEAD)\n", C);
+            exit(1);
+          }
+        } else {
+          if constexpr (C != 384) {
+            static LF_TLS bool a = false;
+            lf_tu::setSmemOnce((tinw90Fp8K256PP<C, false>), a, (size_t)L2::SMEM, "tinw90::tinw90Fp8K256PP");
+            tinw90Fp8K256PP<C, false><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
+          } else {
+            fprintf(stderr, "tinw90::tu_launchRun8: t2E8=false pruned for C=%d (LF_WIDE90_PRUNE_DEAD)\n", C);
+            exit(1);
+          }
+        }
+      }
+#else
 #if LF_MOL1_TMA_LIVE >= 2
 #if LF_TINW90_FP8_C512
       if constexpr (C == 320 || C == 448 || C == 512) {
@@ -3052,6 +3117,7 @@ static void launchRun8Impl(int mode, bool t2E8, bool e8, bool usePP, bool pairBf
         lf_tu::setSmemOnce((tinw90Fp8K256PP<C, false>), a, (size_t)L2::SMEM, "tinw90::tinw90Fp8K256PP");
         tinw90Fp8K256PP<C, false><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
       }
+#endif
       return;
     }
   }
@@ -3284,6 +3350,14 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
                                {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
           }
         }
+      }
+#endif
+#if LF_WIDE90_PRUNE_DEAD
+      if constexpr (LF_TINW90_W40K_STM && (C == 320 || C == 448)) {
+        if (!t2E8 || !p.w40k) return false;
+      }
+      if constexpr (C == 384) {
+        if (!t2E8) return false;
       }
 #endif
       if (!p.mxBits) mapW8();

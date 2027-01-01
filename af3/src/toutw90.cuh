@@ -29,6 +29,15 @@
 #ifndef LF_TOUTW90_TIN8_MIN
 #define LF_TOUTW90_TIN8_MIN 512
 #endif
+// Compile-time pruning of dead/fallback-covered Hopper wide-pair forms across toutw90_tu.cu,
+// tinw90_tu.cu, and ginw90_many_tu.cu (-25 forms, ~1.32 MB sm_90a cubin, 0 B SASS change on every
+// surviving kernel; clean fallback on every pruned branch).
+#ifndef LF_WIDE90_PRUNE_DEAD
+#define LF_WIDE90_PRUNE_DEAD 1
+#endif
+#if LF_WIDE90_PRUNE_DEAD != 0 && LF_WIDE90_PRUNE_DEAD != 1
+#error "LF_WIDE90_PRUNE_DEAD must be 0 or 1"
+#endif
 #ifndef LF_TOUTW90_3CTA
 #define LF_TOUTW90_3CTA 1   // (Hopper FP8 C=320/448 Mol-1: 3-CTA/SM 65 KiB toutW90Fp8K3Cta for K<=128, up to 1,600 tiles, n x ceil(n / 64): 320 tokens)
 #endif
@@ -3867,6 +3876,55 @@ static void launchFp8Impl(int variant, bool t2E8, const Params& p, cudaStream_t 
   }
   constexpr bool TMA_OPT = (LF_TOUT8_TMA != 0);
   constexpr int phaseA = (C / 64) * 8192 + 16384 + 2 * C * 4;
+#if LF_WIDE90_PRUNE_DEAD
+#if defined(LF_TINW90_FP8_C512_T2_E8) && LF_TINW90_FP8_C512_T2_E8
+  constexpr bool C512_T2_E8 = true;
+#else
+  constexpr bool C512_T2_E8 = false;
+#endif
+  if (t2E8) {
+    if constexpr (C != 512 || C512_T2_E8) {
+#if LF_TOUTW90_3CTA
+      if constexpr (C == 320 || C == 448) {
+        if (p.slabs <= 2 && p.slabs > 0 && p.tiles > 0 && p.tiles <= LF_TOUTW90_3CTA_MAX_TILES) {
+          constexpr int sm3 = 33 * 1024 + 32768 + 128;
+          static LF_TLS bool a3 = false;
+          lf_tu::setSmemOnce((toutW90Fp8K3Cta<C>), a3, (size_t)sm3, "toutw90::toutW90Fp8K3Cta");
+          toutW90Fp8K3Cta<C><<<(unsigned)p.tiles, 128, sm3, stream>>>(p);
+          return;
+        }
+      }
+#endif
+      constexpr int t2b = TMA_OPT ? 8192 : 16384;
+      constexpr int pping = (TMA_OPT && C <= 384) ? 2 : 1;
+      constexpr int phaseC = ((C + 127) / 128) * 8192 + 3 * 16384 + t2b + pping * 16384;
+      constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
+      withLive(p.slabs < C / 64, [&](auto live) {
+        constexpr bool LV = decltype(live)::value;
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((toutW90Fp8K<C, true, LV>), a, (size_t)sm, "toutw90::toutW90Fp8K<t2e8>");
+        toutW90Fp8K<C, true, LV><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+      });
+    } else {
+      fprintf(stderr, "toutw90::launchFp8Impl: t2E8=true pruned for C=%d (LF_WIDE90_PRUNE_DEAD)\n", C);
+      exit(1);
+    }
+  } else {
+    if constexpr (C == 512) {
+      constexpr int phaseC = ((C + 127) / 128) * 8192 + 3 * 16384 + 32768;
+      constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
+      withLive(p.slabs < C / 64, [&](auto live) {
+        constexpr bool LV = decltype(live)::value;
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((toutW90Fp8K<C, false, LV>), a, (size_t)sm, "toutw90::toutW90Fp8K");
+        toutW90Fp8K<C, false, LV><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
+      });
+    } else {
+      fprintf(stderr, "toutw90::launchFp8Impl: t2E8=false pruned for C=%d (LF_WIDE90_PRUNE_DEAD)\n", C);
+      exit(1);
+    }
+  }
+#else
   if (t2E8) {
 #if LF_TOUTW90_3CTA
     if constexpr (C == 320 || C == 448) {
@@ -3899,6 +3957,7 @@ static void launchFp8Impl(int variant, bool t2E8, const Params& p, cudaStream_t 
       toutW90Fp8K<C, false, LV><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
     });
   }
+#endif
 }
 
 TW90_API void launchF16TU(int C, int variant, bool hacc, const Params& p, cudaStream_t stream) {
@@ -4079,6 +4138,16 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
     return true;
   }
 
+#if LF_WIDE90_PRUNE_DEAD
+  // Fallback to triangleOutRun if a pruned FP8 t2E8 combination ever arrives.
+  if constexpr (C == 512) {
+#if !defined(LF_TINW90_FP8_C512_T2_E8) || !LF_TINW90_FP8_C512_T2_E8
+    if (t2E8) return false;
+#endif
+  } else {
+    if (!t2E8) return false;
+  }
+#endif
   static const float scA = [] {
     return (C == 320 || C == 448) ? 1.f : 16.f;  // Mol-1 center_norm activations exceed 28 (448/16); 1x avoids E4M3 clipping
   }();

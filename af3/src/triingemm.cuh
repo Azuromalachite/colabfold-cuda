@@ -850,9 +850,16 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
 #else
       if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || (ln8Mode < 0 && (C == 320 || C == 448 || (fp8_256 && C == 384 && sizeof(TA) == 1))))) {
 #endif
+#if LF_WIDE90_PRUNE_DEAD
+        if (tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1,
+                           reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, K))
+          return true;
+        if constexpr ((C == 320 || C == 448) && sizeof(TA) == 1) return false;
+#else
         tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1,
                        reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, K);
         return true;
+#endif
       }
       if (uint8_t* x8 = tinw90::plane<C>(pp)) {      // (a Hopper card: the plane e4m3 straight from the LayerNorm)
         WITH_PAIR_T(lnPlaneK<C, PT, true, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, reinterpret_cast<half*>(x8), n, np, sc, of));
@@ -899,9 +906,16 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
 #else
       if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || ln8Mode == 2 || (ln8Mode < 0 && (C == 320 || C == 448 || (fp8_256 && C == 384 && sizeof(TA) == 1))))) {
 #endif
+#if LF_WIDE90_PRUNE_DEAD
+        if (tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1,
+                           reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, K))
+          return true;
+        if constexpr ((C == 320 || C == 448) && sizeof(TA) == 1) return false;
+#else
         tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1,
                        reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, K);
         return true;
+#endif
       }
       if (uint8_t* x8 = tinw90::plane<C>(pp)) {      // (a Hopper card: the plane e4m3 straight from the LayerNorm)
         WITH_PAIR_T(lnPlaneK<C, PT, false, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, reinterpret_cast<half*>(x8), n, np, sc, of));
