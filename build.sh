@@ -1293,6 +1293,7 @@ for port in "${ports[@]}"; do
     # Cards before sm_80 stay at -O0: their device pass skips launches the host pass compiles, LF_REG_STAGES in af3/src/flash.cuh, and the driver
     # then asks for launchers of kernels that have no code there, which -O1 drops. A part that takes the short compile names its kernels
     # one by one and is at -O1 on such a list too.)
+    # (Parts 1-6 go in halves on a wide machine. Part 7 stays whole: its kernels read and write LF_DT_OFF, and each half would have its own copy.)
     pnum="${x##*/kshard}"; pnum="${pnum%_tu.cu}"
     x_stem="${x##*/}"; x_stem="${x_stem%.cu}"
     if [ -n "$wide_af3" ] && [ -n "$use_cut" ] && [ -n "$port_kcut" ] && [[ "$x" == */kshard[1-6]_tu.cu ]] && grep -q LF_KSHARD_EXPLICIT "$x" && grep -q LF_KSHARD_HALF "$port_kcut/$port/src/kshard_forms/$pnum.inc" 2>/dev/null; then
