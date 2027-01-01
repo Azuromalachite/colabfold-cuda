@@ -336,7 +336,7 @@ targets() {
 }
 shard_retry() {
   local r scenario expected links status test_archs short7x at_O0
-  # (sm7x*: a list with an sm_7x card compiles every part the full way at -O0. LF_BUILD_SHORT_SM7X=1 keeps the short parts there;
+  # (sm7x*: a list with an sm_7x card takes the short parts. LF_BUILD_SHORT_SM7X=0 compiles every part the full way at -O0;
   #  a part that falls back is then compiled at -O0 too, and the ready check knows the switch.)
   for scenario in compile missing new broken permanent unrelated disabled sm7x sm7x_on sm7x_missing sm7x_wide_missing; do
     r="$(sandbox "$scenario")"; echo "${scenario#sm7x_}" > "$r/bin/retry"; test_archs=""; short7x=""; at_O0=""
@@ -356,11 +356,11 @@ shard_retry() {
       permanent) expected="1 short;2 full;2 short"; status=1; links=2 ;;
       unrelated) expected="1 short;2 short"; status=1 ;;
       disabled) args+=(--define=LF_KSHARD_EXPLICIT=0); expected="1 full;2 full" ;;
-      sm7x) test_archs=75; expected="1 full;2 full"; at_O0="1 full;2 full" ;;
-      sm7x_on) test_archs=75; short7x=1; expected="1 short;2 short" ;;
-      sm7x_missing) test_archs=75; short7x=1; expected="1 short;2 full;2 short"; at_O0="2 full"; links=2 ;;
+      sm7x) test_archs=75; short7x=0; expected="1 full;2 full"; at_O0="1 full;2 full" ;;
+      sm7x_on) test_archs=75; expected="1 short;2 short" ;;
+      sm7x_missing) test_archs=75; expected="1 short;2 full;2 short"; at_O0="2 full"; links=2 ;;
       sm7x_wide_missing)
-        test_archs=75; short7x=1; links=2; args+=(--incremental --jobs=20)
+        test_archs=75; links=2; args+=(--incremental --jobs=20)
         echo '// stub' > "$r/af3/src/heads_driver_tu.cu"
         echo 'template __global__ void aa::one<2>();' >> "$r/af3/src/kshard_forms/1.inc"
         echo 'template __global__ void two<4>(int);' >> "$r/af3/src/kshard_forms/2.inc"
@@ -378,7 +378,7 @@ shard_retry() {
     if [ "$scenario" = sm7x_on ]; then
       : > "$r/bin/shards"; LF_BUILD_SHORT_SM7X=1 NVCC_CCBIN=g++ run "$r" "${args[@]}"
       grep -q 'up to date' "$r/out"; want "sm7x_on again compiles" "$(cat "$r/bin/shards")" ""
-      NVCC_CCBIN=g++ run "$r" "${args[@]}"
+      LF_BUILD_SHORT_SM7X=0 NVCC_CCBIN=g++ run "$r" "${args[@]}"
       want "sm7x_on then off compiles" "$(sort "$r/bin/shards" | paste -sd';')" "1 full;2 full"
     fi
   done

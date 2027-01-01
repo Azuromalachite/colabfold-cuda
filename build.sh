@@ -353,12 +353,12 @@ case "$wide_override" in
   ""|0|1) ;;
   *) echo "LF_BUILD_WIDE must be 0 or 1" >&2; exit 1 ;;
 esac
-# (LF_BUILD_SHORT_SM7X=1: AF3 keeps the short kernel parts in a list with an sm_7x card, dev/compile-split.md. Default 0,
-#  and empty is 0: such a list compiles every part the full way.)
+# (LF_BUILD_SHORT_SM7X=0: a list with an sm_7x card compiles every kernel part the full way, dev/compile-split.md. Default 1,
+#  and empty is 1: such a list takes the short parts like any other.)
 short_sm7x="${LF_BUILD_SHORT_SM7X-}"; sm7x_list=""; short_on=""
 case "$short_sm7x" in
-  ""|0) short_sm7x="" ;;
-  1) ;;
+  0) short_sm7x="" ;;
+  ""|1) short_sm7x=1 ;;
   *) echo "LF_BUILD_SHORT_SM7X must be 0 or 1" >&2; exit 1 ;;
 esac
 : > "$log"
@@ -757,7 +757,7 @@ full_shard() {
   for arg in "$@"; do
     case "$arg" in
       -DLF_KSHARD_EXPLICIT|-DLF_KSHARD_EXPLICIT=*|-DLF_KSHARD_HALF|-DLF_KSHARD_HALF=*) ;;
-      # (a full part of a list with an sm_7x card is compiled at -O0, as below; only LF_BUILD_SHORT_SM7X=1 comes here with one)
+      # (a full part of a list with an sm_7x card is compiled at -O0, as below; LF_BUILD_SHORT_SM7X=0 never comes here with one)
       -O1) if [ -n "$sm7x_list" ]; then args+=(-O0); else args+=("$arg"); fi ;;
       *) args+=("$arg") ;;
     esac
@@ -1071,10 +1071,10 @@ for port in "${ports[@]}"; do
   # Keep standalone LF_AF2_ONLY binaries distinct from joint af3+af2 binaries in the ready check.
   [ -z "$af2_only" ] || stamp+=" af2only-shards"
   [ -z "$wide_af3" ] || stamp+=" wide-af3"
-  # (a list with an sm_7x card, seen the way the short-part gate below sees it. LF_BUILD_SHORT_SM7X=1 lets AF3 keep the short parts
+  # (a list with an sm_7x card, seen the way the short-part gate below sees it. LF_BUILD_SHORT_SM7X=0 compiles them the full way
   # there; the ready check must tell that build from the full one)
   sm7x_list=""; case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in *sm_7[0-9]*) sm7x_list=1 ;; esac
-  short_on=""; [ -z "$sm7x_list" ] || [ -z "$short_sm7x" ] || [ "$port" != af3 ] || [ -z "$use_cut" ] || short_on=1
+  short_on=""; [ -z "$sm7x_list" ] || [ -z "$short_sm7x" ] || [ -z "$use_cut" ] || short_on=1
   [ -z "$short_on" ] || stamp+=" short-sm7x"
   [ ${#target_defs[@]} -eq 0 ] || stamp+=" ${target_defs[*]}"
   # A header found via -I or CPATH can change outside the quoted-include walk above.
@@ -1258,7 +1258,7 @@ for port in "${ports[@]}"; do
     # then drops the host functions nothing in a shard calls. At -O0 it compiled them all, 56 s for 21 and 48 MB for 10.
     # Cards before sm_80 stay at -O0: their device pass skips launches the host pass compiles, LF_REG_STAGES in af3/src/flash.cuh, and the driver
     # then asks for launchers of kernels that have no code there, which -O1 drops. A part that takes the short compile names its kernels
-    # one by one and is at -O1 on such a list too, LF_BUILD_SHORT_SM7X=1.)
+    # one by one and is at -O1 on such a list too.)
     pnum="${x##*/kshard}"; pnum="${pnum%_tu.cu}"
     x_stem="${x##*/}"; x_stem="${x_stem%.cu}"
     if [ -n "$wide_af3" ] && [ -n "$use_cut" ] && [ -n "$port_kcut" ] && [[ "$x" == */kshard[1-6]_tu.cu ]] && grep -q LF_KSHARD_EXPLICIT "$x" && grep -q LF_KSHARD_HALF "$port_kcut/$port/src/kshard_forms/$pnum.inc" 2>/dev/null; then
