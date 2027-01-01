@@ -313,6 +313,24 @@ class ScratchProofTests(Files):
             m.configure(["--port", "af2", "--no-build", f"--tmp={self.tmp}"])
             self.assertEqual(Path(m.gate.__file__).resolve(), (ROOT / "af2/gate.py").resolve())
 
+    def test_af3_selection_precedes_template_generation(self):
+        m = self.subject()
+        args = ["--port=af3", f"--tmp={self.tmp}"]
+        with patch.object(sys, "path", sys.path[:]), patch.dict(sys.modules, {"gate_baseline": self.baseline_stub()}):
+            m.configure(args)
+            with patch.object(m.gate, "ofold_template_job", return_value="job.json") as prepare, \
+                    patch.object(m, "build", side_effect=SystemExit("build reached")):
+                for flag, message in (("--only=af3-6mrr,typo", "unknown --only"),
+                                      ("--skip-models=typo", "unknown --skip-models"),
+                                      ("--only=af3-6mrr", "build reached"),
+                                      ("--skip-models=ofold", "build reached")):
+                    with self.subTest(flag=flag), self.assertRaisesRegex(SystemExit, message):
+                        m.main(args + [flag])
+                    prepare.assert_not_called()
+                with self.assertRaisesRegex(SystemExit, "build reached"):
+                    m.main(args + ["--only=ofold-5caj-template"])
+                prepare.assert_called_once()
+
     def test_space_separated_tmp_flag_imports_real_port_gates(self):
         baseline_stub = self.baseline_stub()
         spec = importlib.util.spec_from_file_location("scratch_proof_tmp_space", ROOT / "dev/scratch_proof.py")

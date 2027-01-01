@@ -147,17 +147,28 @@ def build(mode):
     print(f"built mode {mode} in {time.time() - t:.0f} s", flush=True)
 
 
+def select_cases(available):
+    unknown = (ONLY or set()) - {n for n, *_ in available}
+    if unknown:
+        sys.exit("unknown --only case(s): " + ", ".join(sorted(unknown)))
+    unknown_models = SKIP - {m for _, m, *_ in available}
+    if unknown_models:
+        sys.exit("unknown --skip-models model(s): " + ", ".join(sorted(unknown_models)))
+    return [c for c in available if (not ONLY or c[0] in ONLY) and c[1] not in SKIP]
+
+
 def fold_cases():
-    """[(name, model, the cold fold's flags after the binary)] - the port's gate's fold cases."""
+    """[(name, model, the cold fold's flags after the binary)] - the selected gate cases."""
     if gate is None:
         _load_port(PORT)
     assert gate is not None
     if PORT == "af3":
-        return [(c[0], c[1], [f"--model={c[1]}", *c[2], *c[3]]) for c in gate.cases()]
+        return [(c[0], c[1], [f"--model={c[1]}", *c[2], *c[3]]) for c in gate.cases(select=select_cases)]
     if PORT == "ef2":
-        return [(c[0], "ef2-fast-600m", list(c[1])) for c in gate.fold_cases()]
-    return [(n, next((f.split("=", 1)[1] for f in i if f.startswith("--model=")), "model_1_ptm"), i)
-            for n, i, _ in gate.fold_cases()]
+        return select_cases([(c[0], "ef2-fast-600m", list(c[1])) for c in gate.fold_cases()])
+    available = [(n, next((f.split("=", 1)[1] for f in i if f.startswith("--model=")), "model_1_ptm"), i)
+                 for n, i, _ in gate.fold_cases()]
+    return select_cases(available)
 
 
 def server_for(model):
@@ -273,14 +284,7 @@ def main(argv=None):
         sys.exit("use distinct --modes from 0,1,2,ship (use --repeat to repeat the control)")
     if len(MODES) < 2 and not REPEAT:
         sys.exit("need at least two modes or --repeat for a comparison")
-    available = fold_cases()
-    unknown = (ONLY or set()) - {n for n, _, _ in available}
-    if unknown:
-        sys.exit("unknown --only case(s): " + ", ".join(sorted(unknown)))
-    unknown_models = SKIP - {m for _, m, _ in available}
-    if unknown_models:
-        sys.exit("unknown --skip-models model(s): " + ", ".join(sorted(unknown_models)))
-    picked = [(n, m, i) for n, m, i in available if (not ONLY or n in ONLY) and m not in SKIP]
+    picked = fold_cases()
     if not picked:
         sys.exit("no fold cases selected")
     os.makedirs(TMP, exist_ok=True)
