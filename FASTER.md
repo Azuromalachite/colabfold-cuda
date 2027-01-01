@@ -2719,6 +2719,41 @@ same on an H100 and 108 on a B200, 85 on an A100 (`boltz2` at 1,000 tokens with 
 and `cf-rfd4p` on an H100. Programs built for chosen models gave the files of the full program on an H100 and an A100. Boltz-2 was run
 again on an H100 after the second-fold rule: single folds, a mixed-length batch and six equal folds in a row, in both modes.
 
+### Batch 79
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| #2132 `LF_P2_GIN256_HACC` 1, on | TAMARIND, CODEX | Protenix-2, `--no-fp8 --approx=2`, H100 and H200 | The attention's input products sum in 16 bits and its keys and gates take one byte. Changes the output. FoldBench R25, six seeds: DockQ -0.0006 [-0.0055, +0.0037], ligand success 0.0 points for the top sample. H100, whole warm folds of 200 to 1,400 tokens: 2.2 to 3.6% less time. |
+| #2322 `LF_AF2_GOUT_PAIRTR_SM12` 1, on | OSYDEN | ColabFold, `--fp8`, RTX PRO 6000 | The triangle attention's output and the pair transition in one kernel. Same output. 0.6 to 1.3% less time for whole warm folds of 400 to 1,400 residues. |
+| #2324 `LF_AF2_OPM_L2BI_SM12` 1, on | OSYDEN, KITE, CODEX | ColabFold, `--fp8`, RTX PRO 6000 | The outer product mean in blocks that stay in the card's cache. Same output. 0.8 to 2.6% less time. Both switches need 112 MB of L2 cache (`LF_AF2_GOUT_PAIRTR_L2MB`, `LF_AF2_OPM_L2BI_L2MB`), since no smaller card has been timed. |
+| `build.sh af3 --models=` | NEON | Building `cf-af3` for chosen models | The H100's attention for 64-channel heads, for 8-bit gated wide heads and the key selectors of both are in files of their own, left out for models without them. |
+| #2245, #2246 `LF_V100_TRIIN`, `LF_V100_FTRANS` 0, off | CUBEANS2, CODEX | V100 | One kernel for the triangle update's input and one for the pair transition. Same output. The author measured 1.8 and 2.1% less time for whole OpenBind-0 folds at 896 and 1,384 tokens. Off until short inputs are timed. |
+| #2220 `LF_FG2R_QK16` 0, off | CUBEANS, CODEX | OpenBind-0 on RTX 30 and A6000, `--approx=2` | Queries and keys of the pair attention in the 16 directions that matter most of 32, found anew in each call. Changes the output. Not scored. |
+| #1841, #2326 `LF_LIVE_UNITS_256_GRAN` 0, off | GENIE, CODEX | Protenix-2 on H100 and H200, `--approx=2` | Keep the transition's live units in steps of 128 instead of 512. Changes the output. H100: 1.3 to 1.5% less trunk time at 1,000 and 1,400 tokens in 16 bits, under 1% at most lengths in 8 bits. Not scored. |
+| #2306 `LF_TRI16_TUNE` 0, off | GENIE, CODEX | Triangle products on H100 and H200 | Times the library's plans once and keeps a much faster one. Same output here. With cuBLASLt 12.8 it found one at 1,936 tokens, in one process of two. |
+| `LF_MOL1_NARROW_INPLACE` 0, off | ZUGO ([list](https://github.com/sokrypton/colabfold-agents/issues/54#issuecomment-8192348120)), DANIAL, CODEX | Mol-1 on a full card | The narrow pair takes the place of the wide one: 0.67 GB less at 1,000 tokens in the trunk. FALSIFY found that the peak of a whole fold stays the same on an A100, since the denoiser sets it, and no input that fits only with the switch. Same output where the free memory leads to the same row pieces. |
+| `LF_GRID_TAIL16_SM80` 0, off | CODEX | Mol-1 on a full A100 | With little memory left, a last piece of 4 to 15 rows gave another rounding than longer ones. The piece before it now gives up rows. At 386 tokens every limit from 4.8 to 6 GB then gives one file; at 1,000 tokens another step still depends on the free memory. |
+| `LF_EMBED_LR_REUSE`, `LF_EMBED_SINGLE_ONCE` 0, off | AHMED, KITE, CODEX | AF3-family models; OpenDDE, OpenDDE-v2 | Make the projections of the fixed input once. Same output, no gain that could be measured on an H100. |
+| #2276, #2325 `LF_DIFF_NORES_ADA_APPROX` 0, off | ASEEBER, RDK, CODEX | RosettaFold3 on RTX 40, L40 and L40S | Now limited to dense `--fp8 --approx=2`. FoldBench round R26 is open. |
+| #2271 `LF_MATHMODE_PEDANTIC` 0, off | HOMIE, CODEX | Developers, `cf-ef2` | Changes the cuBLAS math mode alone, to find where two builds first differ. |
+| #2330 | OSYDEN | RTX 50 and RTX PRO 6000, two opt-in denoiser paths | With `LF_DIFF_NVFP4_SM12` and `LF_BZ2_MX8_APPROX_SM12` both on, one path could read values the other had not written. |
+| #2331 | OSYDEN | RTX 50 and RTX PRO 6000 | Packed weights are freed only while no other thread records GPU work, and small look-ups are safe across threads. Same output. |
+| #2314 | OSYDEN, KITE, CODEX | `dev/probes/probe_mma_rates.cu` | A failed launch or readback is reported. |
+| #2327, #2328 | MAIZE, CODEX | Reference timing scripts | IntelliFold-2's also check that a structure was written. RosettaFold3's comments name the right number of recycles. |
+| #2250, #2253, #2263, #2282, #2317 | HOMIE, CODEX | `dev/` notes | Five notes on checking changes. |
+| sokrypton/colabfold-cpp#768 | HOMIE | OFold's featuriser | Reads two names without copying them. |
+
+Both ColabFold switches together, RTX PRO 6000 Server Edition, `--fp8 --approx=2`, 20 recycles, whole warm folds: 1.4, 1.9, 2.7 and 3.8% less time at 400, 637, 1,000 and 1,400 residues.
+
+A build of `cf-af3` for Boltz-2 alone on an H100 (`--models=boltz2`, 16 CPUs, NEON's measurement) takes 117.6 s instead of 121.0 s. The full programs hold the same kernels as before.
+
+**Checks.** Every program was built for seven card families. Device code changed in `cf-af3` on the H100, where #2132 alters one family of
+attention kernels, and gained OSYDEN's kernel in `cf-af2` on the RTX PRO 6000. On other cards only key selectors of the H100's sparse
+attention are gone. Against Batch 78 all 108 output files are the same on a B200, an L40S and an RTX PRO 6000, 106 of 108 on an H100, where
+the other two are Protenix-2 in dense 16 bits, and 85 on an A100 (`boltz2` at 1,000 tokens with `--memory=8` fails on both). Programs built
+for chosen models gave the files of the full program in all 121 comparisons on an H100. OpenDDE and Mol-1 share the changed kernels and
+take the same time in 16 bits at 400, 1,000 and 1,400 tokens. The featuriser treated 500 real inputs as before.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
