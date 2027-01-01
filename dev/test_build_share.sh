@@ -77,6 +77,7 @@ if [ -e "$dir/retry" ]; then
 fi
 if [ -n "$src" ]; then
   port=af3; [[ $all != *LF_TLS* && $out != *cf-af2* ]] || port=af2; [[ $out != *cf-ef2* ]] || port=ef2; [[ $out != *cf-rfd4p* ]] || port=rfd4p
+  [[ $out != *cf-bioemu2* ]] || port=bioemu2
   echo "$port $(basename "$src" .cu)" >> "$dir/calls"
   if [[ $all == *" -DLF_BUILD_NO_H90_ATTN=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no90"; fi
   if [[ $all == *" -DLF_BUILD_NO_SM120=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no120"; fi
@@ -421,6 +422,23 @@ wide_mode() {
   LF_BUILD_WIDE=0 run "$r" --jobs=24 af3
   [ ! -s "$r/bin/heads_split" ] && [ ! -s "$r/bin/halves" ]
 }
+bioemu2_optin() {
+  local r
+  r="$(sandbox bioemu2_optin)"
+  mkdir -p "$r/dev" "$r/bioemu2/src"
+  cp "$here/dev/optin_units.py" "$r/dev/"
+  : > "$r/ef2/src/fp8tri.cu"
+  : > "$r/bioemu2/src/bioemu2.cu"
+  : > "$r/bioemu2/src/always_tu.cu"
+  printf '%s\n' '#pragma once' '#ifndef LF_EXAMPLE' '#define LF_EXAMPLE 0' '#endif' \
+                '#if LF_EXAMPLE' 'void example();' '#endif' > "$r/bioemu2/src/example.h"
+  printf '%s\n' '#include "example.h"' '#if LF_EXAMPLE' 'void example() {}' '#endif' > "$r/bioemu2/src/example_tu.cu"
+  run "$r" bioemu2 || { cat "$r/out" "$r/build.log"; exit 1; }
+  want "BioEmu-2 dormant" "$(grep -c '^bioemu2 example_tu$' "$r/bin/calls")" 0
+  want "BioEmu-2 ordinary" "$(grep -c '^bioemu2 always_tu$' "$r/bin/calls")" 1
+  run "$r" bioemu2 --define=LF_EXAMPLE=1 || { cat "$r/out" "$r/build.log"; exit 1; }
+  want "BioEmu-2 explicitly enabled" "$(grep -c '^bioemu2 example_tu$' "$r/bin/calls")" 1
+}
 dormant_list() {        # every job admission scans the job folder for tickets: the list of dormant units is not one
   local r; r="$(sandbox dormant)"
   mkdir -p "$r/dev"; mkfifo "$r/bin/listed" "$r/bin/scanned"; : > "$r/bin/first"; : > "$r/bin/second"
@@ -433,5 +451,5 @@ dormant_list() {        # every job admission scans the job folder for tickets: 
   want "dormant unit compiles" "$(grep -c ' flash90_two_tu$' "$r/bin/calls")" 0
   want "other units compile" "$(grep -c ' flash90_one_tu$' "$r/bin/calls")" 1
 }
-pids=(); for t in both alone failing options targets shard_retry wide_mode dormant_list; do $t & pids+=($!); done
+pids=(); for t in both alone failing options targets shard_retry wide_mode dormant_list bioemu2_optin; do $t & pids+=($!); done
 ok=0; for p in "${pids[@]}"; do wait "$p" || ok=1; done; [ $ok = 0 ] && echo "PASS test_build_share"

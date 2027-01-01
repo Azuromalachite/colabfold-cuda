@@ -1050,7 +1050,7 @@ for port in "${ports[@]}"; do
     esac
   fi
   optin_filter=""
-  if [ "$port" = af3 ] && [ -f "$here/dev/optin_units.py" ]; then
+  if { [ "$port" = af3 ] || [ "$port" = bioemu2 ]; } && [ -f "$here/dev/optin_units.py" ]; then
     optin_filter="$here/dev/optin_units.py"
     inc_files+=("$optin_filter")
   fi
