@@ -912,7 +912,7 @@ inline void streamRows8(const Params& p, int sms) {
   using Layout = RBLay<4, stages, 32, true, false, true, false, GATED, cap, 0, false, false, false, false, (int)sizeof(OT)>;
   static_assert(Layout::BYTES <= 232448, "flash90 streamRows8 smem");
   constexpr bool usePeaks = (!GATED && (LAST == 32 || LAST == 48));
-  auto kernel = flash90K<4, stages, OT, 1, 32, true, false, true, false, false, GATED, LAST < BK, cap, false, 0, LAST, false, false, false, false, false, usePeaks, 0>;
+  auto kernel = flash90K<4, stages, FlOut<OT>, 1, 32, true, false, true, false, false, GATED, LAST < BK, cap, false, 0, LAST, false, false, false, false, false, usePeaks, 0>;
   static LF_TLS bool ready = false;
   if (!ready) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
@@ -1004,7 +1004,7 @@ inline bool mixedQueriesGated(const Params& p, int sms) {
   if (rg2 < pairedCTAs / pairGroups || rg4 < singCTAs / singGroups) return false;
   Params q = p;
   q.items = pairedCTAs;
-  auto kernel = flash90K<4, NST, OT, 1, 32, E8, false, E8, true, false, E8, true, 2 * TILES, false, 0, 16, false, false, false, true, false, PEAKS, 0>;
+  auto kernel = flash90K<4, NST, FlOut<OT>, 1, 32, E8, false, E8, true, false, E8, true, 2 * TILES, false, 0, 16, false, false, false, true, false, PEAKS, 0>;
   static LF_TLS bool ready = false;
   if (!ready) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
@@ -1906,7 +1906,7 @@ inline void mixedStream64(const Params& p, int sms) {
   q.items = (nO == 0) ? blocks
                       : std::max(1, std::min(blocks - 1, (int)((blocks * nP * 100 + (nP * 100 + nO * oddPct) / 2) / (nP * 100 + nO * oddPct))));
   auto go = [&](auto pkTag, auto efTag) {
-    auto kernel = flash90K<4, NST, OT, 1, 64, E8, false, E8, false, false, E8, LAST < BK, 8, false, 0, LAST, false, false, false, true, false,
+    auto kernel = flash90K<4, NST, FlOut<OT>, 1, 64, E8, false, E8, false, false, E8, LAST < BK, 8, false, 0, LAST, false, false, false, true, false,
                            decltype(pkTag)::value, decltype(efTag)::value>;
     static LF_TLS bool ready = false;
     if (!ready) {
@@ -1924,7 +1924,8 @@ inline void mixedStream64(const Params& p, int sms) {
 template <bool E8, class OT>
 inline void launchMixedStream64(const Params& p, int sms) {
   const int last = (p.n - 1) % BK + 1;
-  if (last <= 16) mixedStream64<E8, OT, 16>(p, sms);
+  if constexpr (LF_FL90K_ANYTAIL) mixedStream64<E8, OT, 0>(p, sms);
+  else if (last <= 16) mixedStream64<E8, OT, 16>(p, sms);
   else if (last <= 32) mixedStream64<E8, OT, 32>(p, sms);
   else if (last <= 48) mixedStream64<E8, OT, 48>(p, sms);
   else mixedStream64<E8, OT, BK>(p, sms);
@@ -2037,7 +2038,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "flash90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
   static LF_TLS bool attr = false;
-  if (!attr) { CK(cudaFuncSetAttribute((flash90K<R, NST, OT, MB, D>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attr = true; }
+  if (!attr) { CK(cudaFuncSetAttribute((flash90K<R, NST, FlOut<OT>, MB, D>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); attr = true; }
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const long perEnv = -1L;
   const bool canSlice = (D == 32 && R == 4 && NST == 3 && MB == 1 && std::is_same_v<OT, half> &&
@@ -2123,6 +2124,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     }
 #endif
     Params p;
+    p.outBf16 = flOutBf16<OT>;
     const std::array<uint64_t, 3> dims = { (uint64_t)4 * W, (uint64_t)n, r };
     const std::array<uint64_t, 2> strides = { (uint64_t)posS * 2, (uint64_t)rowS * 2 };
     static const int flQL2pEnv = -1;
@@ -2621,7 +2623,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 using Layout = RBLay<4, stages, 32, true, two, true, true>;
                 auto launch = [&](auto shortKeys) {
                   constexpr bool tail = decltype(shortKeys)::value;
-                  auto kernel = flash90K<4, stages, OT, 1, 32, true, two, true, true, !two, false, tail>;
+                  auto kernel = flash90K<4, stages, FlOut<OT>, 1, 32, true, two, true, true, !two, false, tail>;
                   static LF_TLS bool ready = false;
                   if (!ready) {
                     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
@@ -2926,7 +2928,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 static_assert(LL::BYTES <= 232448, "flash90 RB long smem");
                 auto launch = [&](auto shortKeys) {
                   constexpr bool tail = decltype(shortKeys)::value;
-                  auto kernel = flash90K<4, 3, OT, 1, 32, true, false, true, true, true, false, tail, 13>;
+                  auto kernel = flash90K<4, 3, FlOut<OT>, 1, 32, true, false, true, true, true, false, tail, 13>;
                   static LF_TLS bool ready = false;
                   if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LL::BYTES)); ready = true; }
                   kernel<<<(unsigned)(g1 * qt1), LL::THREADS, LL::BYTES, STREAM>>>(p);
@@ -2991,7 +2993,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             using LS = RBLay<4, 4, 32, true, true, true, false>;
             auto launchS = [&](auto shortKeys) {
               constexpr bool tail = decltype(shortKeys)::value;
-              auto kernel = flash90K<4, 4, OT, 1, 32, true, true, true, false, false, false, tail, 8, true>;
+              auto kernel = flash90K<4, 4, FlOut<OT>, 1, 32, true, true, true, false, false, false, tail, 8, true>;
               static LF_TLS bool ready = false;
               if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LS::BYTES)); ready = true; }
               kernel<<<(unsigned)std::min(p.items, sms), LS::THREADS, LS::BYTES, STREAM>>>(p);
@@ -3004,15 +3006,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           if (rb && n <= 512 && nc <= sms && rg2 >= 1 && (qt1 & 1) == 0) {
             using LA = RBLay<4, 4, 32, true, true, false, true>;
             static LF_TLS bool attrRBA = false;
-            if (!attrRBA) { CK(cudaFuncSetAttribute((flash90K<4, 4, OT, 1, 32, true, true, false, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LA::BYTES)); attrRBA = true; }
-            flash90K<4, 4, OT, 1, 32, true, true, false, true, false><<<(unsigned)std::min((long long)nc * rg2, (long long)sms), LA::THREADS, LA::BYTES, STREAM>>>(p);
+            if (!attrRBA) { CK(cudaFuncSetAttribute((flash90K<4, 4, FlOut<OT>, 1, 32, true, true, false, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LA::BYTES)); attrRBA = true; }
+            flash90K<4, 4, FlOut<OT>, 1, 32, true, true, false, true, false><<<(unsigned)std::min((long long)nc * rg2, (long long)sms), LA::THREADS, LA::BYTES, STREAM>>>(p);
             continue;
           }
           p.items = qtp * rg2 * heads;
           using LA4 = RBLay<4, 4, 32, true, true, false, false>;
           static LF_TLS bool attr8S = false;
-          if (!attr8S) { CK(cudaFuncSetAttribute((flash90K<4, 4, OT, 1, 32, true, true, false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LA4::BYTES)); attr8S = true; }
-          flash90K<4, 4, OT, 1, 32, true, true, false, false, false><<<(unsigned)std::min(p.items, sms), LA4::THREADS, LA4::BYTES, STREAM>>>(p);
+          if (!attr8S) { CK(cudaFuncSetAttribute((flash90K<4, 4, FlOut<OT>, 1, 32, true, true, false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LA4::BYTES)); attr8S = true; }
+          flash90K<4, 4, FlOut<OT>, 1, 32, true, true, false, false, false><<<(unsigned)std::min(p.items, sms), LA4::THREADS, LA4::BYTES, STREAM>>>(p);
           continue;
         }
       }
@@ -3091,7 +3093,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             using Layout = RBLay<4, 4, 32, true, two, true, true, true>;
             auto launch = [&](auto shortKeys) {
               constexpr bool tail = decltype(shortKeys)::value;
-              auto kernel = flash90K<4, 4, OT, 1, 32, true, two, true, true, !two, true, tail>;
+              auto kernel = flash90K<4, 4, FlOut<OT>, 1, 32, true, two, true, true, !two, true, tail>;
               static LF_TLS bool ready = false;
               if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES)); ready = true; }
               kernel<<<blocks, Layout::THREADS, Layout::BYTES, STREAM>>>(p);
@@ -3117,7 +3119,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             static_assert(LLG::BYTES <= 232448, "flash90 RB long gated smem");
             auto launch = [&](auto shortKeys) {
               constexpr bool tail = decltype(shortKeys)::value;
-              auto kernel = flash90K<4, 3, OT, 1, 32, true, false, true, true, true, true, tail, 13>;
+              auto kernel = flash90K<4, 3, FlOut<OT>, 1, 32, true, false, true, true, true, true, tail, 13>;
               static LF_TLS bool ready = false;
               if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LLG::BYTES)); ready = true; }
               kernel<<<(unsigned)(g1 * qt1), LLG::THREADS, LLG::BYTES, STREAM>>>(p);
@@ -3131,7 +3133,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         using LGS = RBLay<4, 4, 32, true, true, true, false, true>;
         auto launchGS = [&](auto shortKeys) {
           constexpr bool tail = decltype(shortKeys)::value;
-          auto kernel = flash90K<4, 4, OT, 1, 32, true, true, true, false, false, true, tail, 8, true>;
+          auto kernel = flash90K<4, 4, FlOut<OT>, 1, 32, true, true, true, false, false, true, tail, 8, true>;
           static LF_TLS bool ready = false;
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LGS::BYTES)); ready = true; }
           kernel<<<(unsigned)std::min(p.items, sms), LGS::THREADS, LGS::BYTES, STREAM>>>(p);
@@ -3224,8 +3226,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       if (rb && n <= 512 && nc <= sms && rg2 >= 1 && (qt1 & 1) == 0) {
         using LP = RBLay<4, 3, 32, false, true, false, true>;
         static LF_TLS bool attrRBP = false;
-        if (!attrRBP) { CK(cudaFuncSetAttribute((flash90K<4, 3, OT, 1, 32, false, true, false, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LP::BYTES)); attrRBP = true; }
-        flash90K<4, 3, OT, 1, 32, false, true, false, true, false><<<(unsigned)std::min((long long)nc * rg2, (long long)sms), LP::THREADS, LP::BYTES, STREAM>>>(p);
+        if (!attrRBP) { CK(cudaFuncSetAttribute((flash90K<4, 3, FlOut<OT>, 1, 32, false, true, false, true, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LP::BYTES)); attrRBP = true; }
+        flash90K<4, 3, FlOut<OT>, 1, 32, false, true, false, true, false><<<(unsigned)std::min((long long)nc * rg2, (long long)sms), LP::THREADS, LP::BYTES, STREAM>>>(p);
         continue;
       }
     }
@@ -3253,7 +3255,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             using L64R = RBLay<2, 4, 64, true, false, true, true, true>;
             auto launch = [&](auto shortKeys) {
               constexpr bool tail = decltype(shortKeys)::value;
-              auto kernel = flash90K<2, 4, OT, 1, 64, true, false, true, true, true, true, tail>;
+              auto kernel = flash90K<2, 4, FlOut<OT>, 1, 64, true, false, true, true, true, true, tail>;
               static LF_TLS bool ready = false;
               if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L64R::BYTES)); ready = true; }
               kernel<<<(unsigned)(g1 * qt1), L64R::THREADS, L64R::BYTES, STREAM>>>(p);
@@ -3264,8 +3266,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         }
         using L64S = RBLay<2, 4, 64, true, false, true, false, true>;
         static LF_TLS bool attr64S = false;
-        if (!attr64S) { CK(cudaFuncSetAttribute((flash90K<2, 4, OT, 1, 64, true, false, true, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L64S::BYTES)); attr64S = true; }
-        flash90K<2, 4, OT, 1, 64, true, false, true, false, false, true><<<(unsigned)std::min(p.items, sms), L64S::THREADS, L64S::BYTES, STREAM>>>(p);
+        if (!attr64S) { CK(cudaFuncSetAttribute((flash90K<2, 4, FlOut<OT>, 1, 64, true, false, true, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L64S::BYTES)); attr64S = true; }
+        flash90K<2, 4, FlOut<OT>, 1, 64, true, false, true, false, false, true><<<(unsigned)std::min(p.items, sms), L64S::THREADS, L64S::BYTES, STREAM>>>(p);
         continue;
       }
       if (GATE_OUT.vScale != 1.f) {                // (gin256F16 wrote the values scaled: d64f16VScale)
@@ -3401,7 +3403,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         auto launch = [&](auto tail) {
           using Layout = RBLay<5, 3, 32, false, false, false, true, false, 5>;
           static_assert(Layout::BYTES <= 232448, "flash90 FP16 five-group shared memory");
-          auto kernel = flash90K<5, 3, OT, 1, 32, false, false, false, true, true, false, decltype(tail)::value, 5>;
+          auto kernel = flash90K<5, 3, FlOut<OT>, 1, 32, false, false, false, true, true, false, decltype(tail)::value, 5>;
           static LF_TLS bool ready = false;
           if (!ready) {
             CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
@@ -3428,7 +3430,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         auto launch = [&](auto tail) {
           using Layout = RBLay<R, NST, D, false, false, false, resident, false, capacity>;
           static_assert(Layout::BYTES <= 232448, "flash90 FP16 shared memory");
-          auto kernel = flash90K<R, NST, OT, MB, D, false, false, false, resident, resident, false, decltype(tail)::value, capacity>;
+          auto kernel = flash90K<R, NST, FlOut<OT>, MB, D, false, false, false, resident, resident, false, decltype(tail)::value, capacity>;
           static LF_TLS bool ready = false;
           if (!ready) {
             CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
@@ -3512,7 +3514,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           constexpr bool tail = decltype(tailTag)::value;
           using Layout = RBLay<4, 4, 16, false, false, false, true, false, capacity>;
           static_assert(Layout::BYTES <= 232448, "flash90 D=16 RB shared memory");
-          auto kernel = flash90K<4, 4, OT, 1, 16, false, false, false, true, true, false, tail, capacity, false, 0, 16, false, false, false, false, false, true>;
+          auto kernel = flash90K<4, 4, FlOut<OT>, 1, 16, false, false, false, true, true, false, tail, capacity, false, 0, 16, false, false, false, false, false, true>;
           static LF_TLS bool ready = false;
           if (!ready) {
             CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
@@ -3524,7 +3526,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         continue;
       }
     }
-    flash90K<R, NST, OT, MB, D><<<(unsigned)std::min(p.items, sms * MB), L::THREADS, L::BYTES, STREAM>>>(p);
+    flash90K<R, NST, FlOut<OT>, MB, D><<<(unsigned)std::min(p.items, sms * MB), L::THREADS, L::BYTES, STREAM>>>(p);
   }
 }
 // the shipped form: four rows a block, a ring of three, one block an SM - on a GH200, against flashGrid2R's 64-key form (ms a call,

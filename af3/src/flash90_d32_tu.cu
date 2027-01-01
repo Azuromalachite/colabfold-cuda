@@ -114,7 +114,7 @@ bool tu_ofoldSparse16Ready() {
     return false;
   }
   cudaFuncAttributes aD32{};
-  const bool d32Ok = (cudaFuncGetAttributes(&aD32, flash90K<4, 3, half, 1, 32>) == cudaSuccess) &&
+  const bool d32Ok = (cudaFuncGetAttributes(&aD32, flash90K<4, 3, FlOut<half>, 1, 32>) == cudaSuccess) &&
                      (aD32.ptxVersion >= 90 || aD32.binaryVersion >= 90);
   if (!d32Ok) (void)cudaGetLastError();
   const bool ok = d32Ok && (tc5a::encoder() != nullptr) && seer::ofold16SelectorReadyTU();

@@ -279,6 +279,7 @@ struct Params {
   bool qBytes = false;       // (LF_Q16_BYTES: 16b Q stored as prescaled e4m3 SW32; wide GATED also stores gate x16 as e4m3)
   bool out8 = false;         // (LF_O16_BYTES: 16b ungated row-attention output written as e4m3 in GATHER_E8 channel order)
   bool spJoint = false;      // (joint masks for the 16b path or the short 8b experiment)
+  bool outBf16 = false;      // (flash90K<.., FlOut16, ..>: the 16-bit output is bf16, else half)
   int qHp = 0;               // (head-major packed Q: row stride per head; 0 = interleaved [row][pos][4*D])
   float vShift = 0.f;        // (--approx 16b V shift folded into Wv; subtracted in writeOut4x4 after 1/l normalization)
   const uint8_t* gate8 = nullptr;   // (gated 4 x 4: qkvg's rows as bytes, a row [n][8 W], the gates e4m3 x16 in its last quarter's head)
@@ -303,6 +304,20 @@ struct Params {
 };
 
 #define FL90_DEVI __device__ __forceinline__
+// 1: flash90K takes the 16-bit output's type (half or bf16: one conversion at the end of a work item) from
+// Params::outBf16 instead of having a form for each. 0: a form for each.
+#ifndef LF_FL90K_OUT16
+#define LF_FL90K_OUT16 1
+#endif
+// 1: the streamed D = 64 form holds the 16-, 32-, 48- and 64-key last tile and picks one from n. 0: a form for each.
+#ifndef LF_FL90K_ANYTAIL
+#define LF_FL90K_ANYTAIL 1
+#endif
+struct FlOut16 { uint16_t v; };
+template <class OT>
+using FlOut = std::conditional_t<LF_FL90K_OUT16 && (std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>), FlOut16, OT>;
+template <class OT>
+inline constexpr bool flOutBf16 = std::is_same_v<OT, __nv_bfloat16>;
 #if LF_FL90
 FL90_DEVI uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 FL90_DEVI void barInit(uint64_t* b, uint32_t c) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(su(b)), "r"(c) : "memory"); }
@@ -1582,6 +1597,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
     // running max, accumulation order, and producer/consumer phase for every live key.
     static_assert(!SHORT_K || D == 16 || D == 32 || D == 64, "short keys need 16-, 32-, or 64-wide heads");
     static_assert(TAIL_K == 16 || D == 16 || D == 32 || D == 64, "32/48-key tails need D=16, 32, or 64");
+    static_assert(TAIL_K != 0 || (SHORT_K && MIXED && !RB), "a last tile of any width: the streamed D=64 form alone");
     constexpr bool overlap = L::PIPE && !shortQuery && (SHORT_K || L::STREAM_E8 || L::WRAP13 || L::STREAM_HALF || (long13 && K8) || L::MED2Q || L::SHORT200 || L::D16_OPT);
     // H100A cc41d5f9: resident bias already passed bBar, so defer K/V barWait until after bias ldmatrix and PV drain.
     constexpr bool lateWait = RB && (MIXED || LONG_BIAS || L::SHORT200);
@@ -1615,7 +1631,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         if constexpr (!PRE_MASK) {
           // H100A 7d9c4b8d + 0ce3d792: streamed E4M3 rounds the last tile up to 16 keys so only the last two 8-key groups can hold padding.
           constexpr int firstMask = L::STREAM_E8 ? (N / 8 - 2) : ((stream32 && !SHORT_K) ? (K8 ? 4 : 6) : 0);
-          if (N < BK || (!SHORT_K && ((stream32 || L::MED2Q || L::SHORT200 || L::D16_OPT) ? lastStreamTile : t == tiles - 1))) {                 // keys past n: -inf
+          if (N < BK || (TAIL_K == 0 && lastStreamTile) || (!SHORT_K && ((stream32 || L::MED2Q || L::SHORT200 || L::D16_OPT) ? lastStreamTile : t == tiles - 1))) {                 // keys past n: -inf
 #pragma unroll
             for (int nb = firstMask; nb < N / 8; ++nb) {
               const int jg = t * BK + nb * 8 + tig * 2;
@@ -2058,7 +2074,13 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
           for (int t = 1; t < tiles - 1; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
         }
       }
-      attend(tiles - 1, std::integral_constant<int, TAIL_K>{}, true);
+      if constexpr (TAIL_K == 0) {
+        const int lastKeys = n - (tiles - 1) * BK;
+        if (lastKeys <= 16) attend(tiles - 1, std::integral_constant<int, 16>{}, true);
+        else if (lastKeys <= 32) attend(tiles - 1, std::integral_constant<int, 32>{}, true);
+        else if (lastKeys <= 48) attend(tiles - 1, std::integral_constant<int, 48>{}, true);
+        else attend(tiles - 1, std::integral_constant<int, BK>{}, true);
+      } else attend(tiles - 1, std::integral_constant<int, TAIL_K>{}, true);
       ++u;
     } else {
       for (int t = 0; t < tiles; ++t, ++u) attend(t, std::integral_constant<int, BK>{});
@@ -2100,14 +2122,20 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       const bool bad1 = live && i1 < n && ((m1 & 0x80008000u) || !isfinite(inv1));
       if ((bad0 || bad1) && p.pvOvf) atomicExch(p.pvOvf, 1u);
     }
+    auto out16 = [&](float x, float y) -> uint32_t {          // (FlOut16: the type p.outBf16 names)
+      if (p.outBf16) { const __nv_bfloat162 v = __floats2bfloat162_rn(x, y); return *reinterpret_cast<const uint32_t*>(&v); }
+      const half2 v = __floats2half2_rn(x, y); return *reinterpret_cast<const uint32_t*>(&v);
+    };
+    (void)out16;
     auto getO = [&](int et, int side) -> float2 {
       if constexpr (HACCQ) return __half22float2(asH2(oh[2 * et + side]));
       else return make_float2(o[4 * et + 2 * side], o[4 * et + 2 * side + 1]);
     };
     if constexpr (L::ZERO_Y) {
       // Zero-SMEM 4-shuffle register-to-global transpose (100% bit-exact, 0 SMEM, 0 __syncwarp, unlocks NST=4 for 522 16-bit!).
-      auto cv = [](float x, float y) -> uint32_t {
-        if constexpr (std::is_same_v<OT, half>) {
+      auto cv = [&](float x, float y) -> uint32_t {
+        if constexpr (std::is_same_v<OT, FlOut16>) return out16(x, y);
+        else if constexpr (std::is_same_v<OT, half>) {
           const half2 h = __floats2half2_rn(x, y);
           return *reinterpret_cast<const uint32_t*>(&h);
         } else {
@@ -2198,8 +2226,9 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
         for (int et = 0; et < D / 8; ++et) {
           const int e = et * 8 + tig * 2;
           const float2 ov = getO(et, side);
-          auto cv = [](float x, float y) {
-            if constexpr (std::is_same_v<OT, half>) return __floats2half2_rn(x, y);
+          auto cv = [&](float x, float y) {
+            if constexpr (std::is_same_v<OT, FlOut16>) return out16(x, y);
+            else if constexpr (std::is_same_v<OT, half>) return __floats2half2_rn(x, y);
             else return __floats2bfloat162_rn(x, y);
           };
           using OT2 = decltype(cv(0.f, 0.f));
@@ -2246,8 +2275,9 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       for (int et = 0; et < D / 8; ++et) {
         const int e = et * 8 + tig * 2;
         const float2 ov0 = getO(et, 0), ov1 = getO(et, 1);
-        auto cv = [](float x, float y) {
-          if constexpr (std::is_same_v<OT, uint8_t>) {
+        auto cv = [&](float x, float y) {
+          if constexpr (std::is_same_v<OT, FlOut16>) return out16(x, y);
+          else if constexpr (std::is_same_v<OT, uint8_t>) {
             uint16_t r;
             asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(y), "f"(x));
             return r;
