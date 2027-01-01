@@ -1258,6 +1258,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRIPROD8_WIDE && defined(LF_AF3_MAIN_TU)
     if (ccOf() == 120 || ccOf() == 121) triprod8w::warm12();
 #endif
+#if LF_GRIDIN16_TMA_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+    gridin16sm12::warmIfNeeded();
+#endif
     grid80::I8_SM89_MODEL_ON = LF_GRID80_I8_SM89_ALL || m == "mol1";   // (Protenix-2 missed its score with it, OpenDDE-v2 has none: LF_GRID80_I8_SM89_ALL)
 #if LF_ADA384_ON
     ada384::MODEL_ON = m == "opendde";
