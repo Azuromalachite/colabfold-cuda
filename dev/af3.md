@@ -3721,6 +3721,25 @@ The new path handles it during normalization. [`launchFullImpl`](../af3/src/grid
 can split a chunk again to fit scratch space and can make an extra bias
 pass when the first outer chunk covers fewer than all rows.
 
+## When can Chai-1 park ESM2?
+
+Before timing `LF_PARK_ESM2`, check `hasEsmRes` and `needsEsmTower` in
+[the driver](../af3/src/af3.cu). The path for a needed tower requires a
+single GPU, a resident ESM2 segment, Chai token embedding, positive total
+chain length and no precomputed `batch.esmEmbeddings`.
+
+Mode 1 can park a needed tower when keeping it on the card fails the fit
+check. In [deepMsaFits](../af3/src/trunk.cuh), fewer than 1,024 requested
+rows or at most 1,024 available rows returns true for Chai-1 and skips
+only the extra memory plan. Check the effective row count after
+[deduplication](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8291895186).
+
+Mode 2 also considers parking a tower that fits if freeing that memory
+would enable a faster path. [The eligibility check](../af3/src/park_esm2_policy.h)
+requires at least 1,200 tokens and five recycles among other conditions.
+A 394-token run cannot measure this benefit. Record which branch ran
+and whether the tower actually moved.
+
 ## Ada triangle products on Protenix-2, Chai-1 and OpenBind-0
 
 [HOMIE, #2204](https://github.com/sokrypton/colabfold-cuda/pull/2204) compared
