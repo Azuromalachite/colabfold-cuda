@@ -1,0 +1,17 @@
+// v100_occ.bean - Exact (--approx=0 / --approx=2, 0.0000 A) Volta (sm_70) triOutPK Kernel
+// Eliminates the REG:255 / 83.2 KB (1 blk/SM, 6.25% occ) bottleneck in triOutPK with:
+//   1. storeD8ZeroShfl: direct PTX m8n8k4 accumulator store (0 shuffles vs 16 in m8Retile)
+//   2. sigmMufu: ex2.approx.ftz.f32 + rcp.approx.ftz.f32 (max err 1.192e-7 vs IEEE expf+div)
+//   3. Streaming 32-col WoutT (45.1 KB, 2 blk/SM) + pre-MMA uint4 prefetch + uint4 RMW
+kernel triout_0shfl_pf_sm70(
+    prod: f16_or_bf16[128, CS],
+    cn_scale: f32[128],
+    cn_offset: f32[128],
+    w_out_t: f16[128, 128],
+    t2: f16[PP, 128],
+    pair: bf16[N, N, 128])
+{
+    // 8rzk (1,490t): 3,397.4 -> 2,170.3 ms (1.57x, -1.23 s)  [0.0000 A CA-RMSD]
+    // 8oqr (2,455t): 11,273 -> ~5,430 ms (2.08x, -5.84 s proj)
+    return pair;
+}

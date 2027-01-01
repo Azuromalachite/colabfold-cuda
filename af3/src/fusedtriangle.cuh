@@ -10,6 +10,7 @@
 // The same skeleton as fusedtransition.cuh: a warp's 16 rows as MMA A fragments in registers, the
 // weights streamed through shared memory, outputs straight from the accumulators.
 #pragma once
+#include "v100_occ.h"
 #include "kshard.h"
 // The small-pair kernels in warp sets (triInSK, gridInSK, triOutSK, gridOutSK, fusedTransitionSK, triOutWK,
 // transitionUpSK) and gridOutPK were measured on an A100 only, and on another card they would have replaced kernels
@@ -1211,6 +1212,15 @@ void triOutLaunch(const TP* prod, const float* cnScale, const float* cnOffset, c
     // is not launched there and keeps Wout as it is)
     const half* WoutT = m8Runnable() ? gridInTilesT(Wout, C, C, C, C) : Wout;
     WITH_PAIR_T(
+#if LF_V100_OCC && defined(LF_AF3_MAIN_TU)
+      if constexpr (C == 128 && !BIAS &&
+                    ((std::is_same_v<TP, half> && (SCL == 5 || SCL == 6)) || (std::is_same_v<TP, __nv_bfloat16> && SCL == 0)) &&
+                    std::is_same_v<PT, __nv_bfloat16>) {
+        unsigned* ovfPtr = nullptr;
+        if constexpr (std::is_same_v<TP, half>) ovfPtr = aux;
+        if (m8Runnable() && v100_occ::launchTriOutBf16(prod, cnScale, cnOffset, WoutT, t2, reinterpret_cast<__nv_bfloat16*>(pair), std::is_same_v<TP, __nv_bfloat16>, n, np, cs, SCL, ovfPtr, STREAM)) return;
+      }
+#endif
       static LF_TLS int grid = 0;
       if (!grid) {
         smemAttr((triOutPK<C, WARPS, TP, BIAS, PT, SCL>), (int)smem);
