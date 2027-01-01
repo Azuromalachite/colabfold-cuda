@@ -2268,6 +2268,14 @@ static int foldMain(int argc, char** argv) {
     } else {
     if (!sharded(t)) trunkMsa(t);     // (given back after the last trunk's passes)
     trunkRoom();
+#if LF_B2_VG16_REUSE && !defined(LF_SCRATCH_PROOF)
+    t.vg0 = {};
+    t.vg0.enabled = fast && t.p16 && t.C == 128 && t.Cm == 64 && t.n >= 200 && t.n <= 600 && lastPass > 0 &&
+        t.S > 1024 && t.S <= 8192 && t.S == t.P && t.S == t.Smax && !t.drawn && !t.native && !t.slot && !t.mcOn &&
+        !trunkOracle && !STAGES && !SCRATCH_DIRECT && !sharded(t) && mg::WORLD == 1 && !pvRedo &&
+        proc().noFp8 && !proc().f32 && proc().approx == 2 && !sparseAllowed() && ccOf() == 90 &&
+        !family.empty() && af3bundle::dialectName(family) == std::string("boltz2") && cardBytes() >= (size_t(64) << 30);
+#endif
 #if LF_MOL1_MSA_NARROW && !defined(LF_SCRATCH_PROOF)
     // Tight native draws run eagerly. Leave all captured storage unchanged.
     t.allowMsaNarrow = SCRATCH_DIRECT && fast && t.native && t.drawn && t.p16 && t.C == 448 &&
@@ -3314,6 +3322,9 @@ static int foldMain(int argc, char** argv) {
     SLOT_CAPTURED.clear();      // (no graph holds them now: OpenDDE's structural stage could not give back 1.9 GB after a smaller job - CODEX)
     if (M.has("batch.rnaTemplates")) releaseScratchStream({ "nucleo." });     // (a replayed graph kept them: 1 to 2 GB at 1,440 tokens - CODEX)
     if (t.opm0Have || t.opm0U) { releaseScratch({ "keep894." }); SCRATCH_ASKED.erase("keep894.u"); SCRATCH_ASKED.erase("keep894.ln"); t.opm0U = nullptr; t.opm0Ln = nullptr; opm0::reset(t); }
+#if LF_B2_VG16_REUSE
+    t.vg0 = {};  // S > n for every eligible job. The release below frees the private buffer after graph teardown.
+#endif
     // the trunk's scratch, given back where its MSA outweighs the pair: chai-1 reads its whole alignment (up to 16,384
     // rows), and on CASP17 12er (947 tokens, 10,000 rows) the trunk's 32.75 GB of MSA-sized scratch, taken while the
     // card had the room, left the distogram's contacts 0.27 GB short on a 40 GB A100 (pairToF32 releases it only for

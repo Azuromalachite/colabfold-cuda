@@ -3100,6 +3100,7 @@ LF_H90_LAUNCH(void tu_launchPwaOut16(int Cm, bool useResV, bool use4Wg, int chun
 #endif
 
 #if !defined(LF_MSAPWA90_TU)
+#include "b2_vg16.h"
 struct PackedW16 {
   half* WvSw = nullptr;
   half* WgSw = nullptr;
@@ -3128,6 +3129,9 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
                    int S, int n, int Cm, int Sc, const std::string& pre, bool defer, Transition transition
 #if LF_MPWA_OUT_TRANS64
                    , const std::string& transPre = "", bool* transDone = nullptr
+#endif
+#if LF_B2_VG16_REUSE
+                   , B2Vg16::Use vg = {}
 #endif
                    ) {
   const int heads = 8, D = 32, Wd = 256;
@@ -3159,6 +3163,9 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
   half* v16   = scratch<half>("msaatt.v16",   (size_t)heads * Sc * D * n_pad);
   half* sig16 = scratch<half>("msaatt.sig16", (size_t)Sc * n * Wd);
   half* out16 = scratch<half>("msaatt.out16", (size_t)Sc * n * Wd);
+#if LF_B2_VG16_REUSE && defined(LF_AF3_MAIN_TU)
+  const bool reuse = !defer && !lnIn && !chaiMask && Sc == S && vg.bind(v16, sig16, n, n_pad, S);
+#endif
 
   const int sm = tri90::smCount();
   const int chunks = (n + 63) / 64;
@@ -3216,6 +3223,9 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
     const bool fromLn = (lnC != nullptr);
 
 #if defined(LF_AF3_MAIN_TU)
+#if LF_B2_VG16_REUSE
+    if (!reuse)
+#endif
     tu_launchVg16(Cm, defer, fromLn, chaiMask, gridVg, msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v16, sig16, sc, n, n_pad, STREAM);
     if (Cm == 64 && defer) transition();
     PwaParams16 pp{};
