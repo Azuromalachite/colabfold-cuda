@@ -12,6 +12,7 @@
 #define LF_QK_BALANCE 0
 #endif
 // Share the unpacked, edge-capable form with full rows. Packed rows stay specialised.
+// 2: share only K136 with 8-bit inputs or 32-bit sums. Keep the plain and 16-bit-sum schedules.
 #ifndef LF_TOUTGIN_EDGE
 #define LF_TOUTGIN_EDGE 0
 #endif
@@ -1234,7 +1235,8 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
     const int t = first + k * stride;
     if constexpr (NO_EDGE) return t;
     // The 114-SM hint can be set even with no edge. P1 always took forward order.
-    if constexpr ((LF_TOUTGIN_EDGE || PACK_M == 3) && LM == 3) if (!p.edgeTiles) return t;
+    constexpr bool shareEdge = LF_TOUTGIN_EDGE == 1 || (LF_TOUTGIN_EDGE == 2 && K136 && (K8 || !HACC));
+    if constexpr ((shareEdge || PACK_M == 3) && LM == 3) if (!p.edgeTiles) return t;
     return p.edgeFirst ? (p.tiles - 1 - t) : t;
   };
   const bool issuer = wiw == 0 && lane == 0;

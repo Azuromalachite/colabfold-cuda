@@ -14,6 +14,7 @@
   X(FT3, gout90::ParamsT, true, true, true, true, true)
 #endif
 
+// 2: retain the full-grid transition with a bias. 1: also share that form.
 #ifndef LF_GT90_EDGE
 #define LF_GT90_EDGE 0
 #endif
@@ -24,10 +25,11 @@
   X(FT90, false, gout90::ParamsT, false, true, true, true, false)
 #endif
 
+// 2: keep both folded non-K136 forms. 1: also share the unbiased one.
 #ifndef LF_GG_EDGE
 #define LF_GG_EDGE 0
 #endif
-#if LF_GG_EDGE
+#if LF_GG_EDGE == 1
 #define GOUT90_HOT_GG_FLAT(X)
 #else
 #define GOUT90_HOT_GG_FLAT(X) \

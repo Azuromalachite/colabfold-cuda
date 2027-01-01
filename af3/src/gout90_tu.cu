@@ -278,7 +278,8 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
   if (gatherE8) { fprintf(stderr, "goutTrans90K: gatherE8 packed without use3/goutTrans3F16K\n"); std::exit(1); }
   // Promote only after the F16 three-warpgroup returns. GT_HALF on
   // E8 uses the edge schedule (same four W2 MMAs in two commit groups).
-  const auto& p90 = goutEdgeParams<LF_GT90_EDGE, ParamsT, ParamsTE>(p, p.tiles);
+  constexpr bool share90 = LF_GT90_EDGE == 1 || (LF_GT90_EDGE == 2 && !gridbias90::biased<PT>);
+  const auto& p90 = goutEdgeParams<share90, ParamsT, ParamsTE>(p, p.tiles);
   using PT90 = std::decay_t<decltype(p90)>;
   auto go = [&](auto kern, bool& attr) {
     lf_tu::setSmemOnce(kern, attr, (size_t)LayT::SMEM, "gout90::goutTrans90K");
@@ -572,12 +573,12 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
   // grid has a null dynCtr. Construct the larger parameter only for an
   // unpacked form which also has a corresponding edge instantiation.
   auto body = [&]() -> decltype(auto) {
-    return goutEdgeParams<LF_GG_EDGE, ParamsGG, ParamsGGE>(p, 0);
+    return goutEdgeParams<(LF_GG_EDGE != 0), ParamsGG, ParamsGGE>(p, 0);
   };
   using PGBody = std::decay_t<decltype(body())>;
   // Folded non-K136 with a bias caches that bias only on the plain path.
   auto plain = [&]() -> decltype(auto) {
-    return goutEdgeParams<LF_GG_EDGE && !gridbias90::biased<PG>, ParamsGG, ParamsGGE>(p, 0);
+    return goutEdgeParams<LF_GG_EDGE == 1 && !gridbias90::biased<PG>, ParamsGG, ParamsGGE>(p, 0);
   };
   using PGPlain = std::decay_t<decltype(plain())>;
   const bool pk = (p.kvPack != nullptr);
