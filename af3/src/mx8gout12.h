@@ -23,6 +23,12 @@
 #ifndef LF_MXFP8_GOUT_MIN_C
 #define LF_MXFP8_GOUT_MIN_C 256
 #endif
+#ifndef LF_CHAI_JOIN_GOUT_SM12
+#define LF_CHAI_JOIN_GOUT_SM12 0
+#endif
+#if LF_CHAI_JOIN_GOUT_SM12 != 0 && LF_CHAI_JOIN_GOUT_SM12 != 1
+#error "LF_CHAI_JOIN_GOUT_SM12 must be 0 or 1"
+#endif
 #if LF_MXFP8_GOUT_SM12
 #include "h90_api.h"
 #include <cuda.h>
@@ -70,6 +76,14 @@ LF_SM120_FALSE(bool launchContigRowColIn(const CUtensorMap* tmW, const uint4* sf
 #else
 LF_SM120_FALSE(bool launchContig(int K, const CUtensorMap* tmW, const uint4* sfW,
                   const void* g16, void* pairDst, size_t prs, int C, unsigned* ovf, cudaStream_t stream));
+#endif
+
+#if LF_CHAI_JOIN_GOUT_SM12
+LF_SM120_FALSE(bool readyJoined256());
+LF_SM120_FALSE(bool launchJoined256(
+    const CUtensorMap* tmWRow, const uint4* sfWRow, const void* g16Row,
+    const CUtensorMap* tmWCol, const uint4* sfWCol, const void* g16Col,
+    void* pairDst, size_t prs, unsigned* ovf, cudaStream_t stream));
 #endif
 
 }  // namespace mx8go12

@@ -111,6 +111,17 @@ void parallelPairUpdates(float* pair, const float* mask, int n, int C, const std
   size_t pc = (size_t)n * n * C, e = PAIR16 ? 2 : 4;
   float* base = scratch<float>("par.base", (pc * e + 3) / 4);
   CK(cudaMemcpyAsync(base, pair, pc * e, cudaMemcpyDeviceToDevice, STREAM));
+#if LF_MXFP8_GOUT_SM12 && LF_CHAI_JOIN_GOUT_SM12 && defined(LF_AF3_MAIN_TU)
+  mx8go12::ChaiJoinGuard chaiJoinGuard;
+  if constexpr (std::is_same_v<T, half>) {
+    bool hasRow = false, hasCol = false;
+    for (PairUpdate u : updates) {
+      if (u == PairUpdate::GridRow) hasRow = true;
+      if (u == PairUpdate::GridCol) hasCol = true;
+    }
+    if (hasRow && hasCol) chaiJoinGuard.arm(pair, n, C, pre + ".pairAttention1", pre + ".pairAttention2");
+  }
+#endif
   bool first = true;
   for (PairUpdate u : updates) {
     if (first && u != PairUpdate::GridCol) {     // the first runs on the pair itself
@@ -6478,10 +6489,20 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
             g, dst, n, np, src, RectMap{}, C, false);
         }
         RESIDUAL_INTO = dst;
-        for (auto u : {PairUpdate::TriIn, PairUpdate::GridRow, PairUpdate::GridCol, PairUpdate::Transition}) {
-          RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;
-          runPairUpdate<T>(u, src, t.pairMask, n, C, B, t.swap, t.divide, 4);
+        RESIDUAL_UNTRANSPOSED = false;
+        runPairUpdate<T>(PairUpdate::TriIn, src, t.pairMask, n, C, B, t.swap, t.divide, 4);
+        {
+#if LF_MXFP8_GOUT_SM12 && LF_CHAI_JOIN_GOUT_SM12 && defined(LF_AF3_MAIN_TU)
+          mx8go12::ChaiJoinGuard chaiJoinGuard;
+          chaiJoinGuard.arm(dst, n, C, B + ".pairAttention1", B + ".pairAttention2");
+#endif
+          for (auto u : {PairUpdate::GridRow, PairUpdate::GridCol}) {
+            RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;
+            runPairUpdate<T>(u, src, t.pairMask, n, C, B, t.swap, t.divide, 4);
+          }
         }
+        RESIDUAL_UNTRANSPOSED = false;
+        runPairUpdate<T>(PairUpdate::Transition, src, t.pairMask, n, C, B, t.swap, t.divide, 4);
         RESIDUAL_INTO = nullptr;
         singleTrack<T>(t.single, src, t.seqMask, n, C, t.Cs, B, nullptr); stage("single");
 #if LF_PAIR_MLA
@@ -6570,10 +6591,18 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
           triangle<T>(src, t.pairMask, n, C, preOut, true, t.divide);
           runPairUpdate<T>(PairUpdate::TriIn, src, t.pairMask, n, C, B, t.swap, t.divide, 4);
         }
-        for (auto u : {PairUpdate::GridRow, PairUpdate::GridCol, PairUpdate::Transition}) {
-          RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;
-          runPairUpdate<T>(u, src, t.pairMask, n, C, B, t.swap, t.divide, 4);
+        {
+#if LF_MXFP8_GOUT_SM12 && LF_CHAI_JOIN_GOUT_SM12 && defined(LF_AF3_MAIN_TU)
+          mx8go12::ChaiJoinGuard chaiJoinGuard;
+          chaiJoinGuard.arm(dst, n, C, B + ".pairAttention1", B + ".pairAttention2");
+#endif
+          for (auto u : {PairUpdate::GridRow, PairUpdate::GridCol}) {
+            RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;
+            runPairUpdate<T>(u, src, t.pairMask, n, C, B, t.swap, t.divide, 4);
+          }
         }
+        RESIDUAL_UNTRANSPOSED = false;
+        runPairUpdate<T>(PairUpdate::Transition, src, t.pairMask, n, C, B, t.swap, t.divide, 4);
         RESIDUAL_INTO = nullptr;
         RESIDUAL_UNTRANSPOSED = false;
 #if LF_PAIR_MLA
