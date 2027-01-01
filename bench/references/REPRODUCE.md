@@ -39,7 +39,7 @@ re-run it. Scripts and inputs are in `scripts/`. Results, with every arm that wa
 ### Boltz-2 (Boltz 2.2.1)
 - Own code: Boltz 2.2.1 with its cuEquivariance kernels (`boltz predict` without `--no_kernels`).
 - Kit: `boltz2` kit, venv per its STOCK.md (torch 2.12.0+cu130, cuEquivariance 0.10). `b2run.sh` runs
-  `fast`, `exact` and `off` with `--seeds 1,2`. All 28 levers report `state=on`.
+  `fast` and `exact` with `--seeds 1,2`, and `off` over a directory of two copies of the input (its single-path arm). All 28 levers report `state=on`.
 
 ### Chai-1 (chai-lab 0.6.1)
 - Own code: chai-lab 0.6.1, `low_memory=False` (`chai_fair.py`).
