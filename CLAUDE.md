@@ -17,7 +17,8 @@ work here and the traps that cost time more than once.
   `git submodule update --init`; `build.sh` refuses an empty `cpp/`. To change it: commit INSIDE `cpp/` (a branch, not
   the detached HEAD), `dev/check_cpp.sh push`, commit the pin here, then `dev/check_cpp.sh pull` and commit the pin in
   colabfold-metal. `dev/check_cpp.sh` alone fails unless `cpp/` is checked out at the pinned commit, clean, and that commit is
-  colabfold-cpp's main - run it before pushing. A Colab tarball is `git ls-files --recurse-submodules | tar -cf - -T -`.
+  colabfold-cpp's main - run it before pushing. On this branch the pin is colabfold-cpp's `faster`, so the
+  bare form always fails here: run `dev/check_cpp.sh --faster`. A Colab tarball is `git ls-files --recurse-submodules | tar -cf - -T -`.
 - **Still shared by hand, byte for byte:** `af2/gate.py` (whose header differs on the Metal side), `ef2/gate.py`,
   `rfd4p/gate.py`, `af3/score.py`, `af3/bonds.py`, `served.py` and `gate_baseline.py`, which Metal runs as they are -
   a change to one is made in both repositories (`diff` them before committing).
