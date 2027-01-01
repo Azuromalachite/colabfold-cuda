@@ -598,9 +598,13 @@ inline bool msaQkvg90(const void* x, const void* w, const float* bias, half* y,
 // Full QKV+G only: the shape gate also leaves the extra/template/pair uses of
 // attentionCore/Across on their baseline. With the switch off these execute
 // exactly the original GEMM, including its bias, alpha, beta and destination.
+#include "af2qkvg12host.cuh"
 inline void msaQkvg16(const half* x, const half* w, half* y, size_t rows, int C, int out, const float* bias) {
 #if LF_AF2_QKVG90
   if (msaQkvg90(x, w, bias, y, rows, C, out, false, 1.f)) return;
+#endif
+#if LF_AF2_QKVG12
+  if (af2qkvg12::runHost(x, w, bias, y, rows, C, out, false, 1.f)) return;
 #endif
   ltGemm(x, w, y, true, rows, C, out, bias, false, 0.f);
 }
@@ -609,6 +613,10 @@ inline void msaQkvg8(const f8m::F8* x, const f8m::W& w, half* y, size_t rows, in
 #if LF_AF2_QKVG90
   if (!LF_FP8_EMULATE && f8m::hasFp8() &&
       msaQkvg90(x, w.wt, bias, y, rows, C, out, true, w.inv / f8m::XN_SCALE)) return;
+#endif
+#if LF_AF2_QKVG12
+  if (!LF_FP8_EMULATE && f8m::hasFp8() &&
+      af2qkvg12::runHost(x, w.wt, bias, y, rows, C, out, true, w.inv / f8m::XN_SCALE)) return;
 #endif
   f8m::gemm(x, w, y, CUDA_R_16F, rows, C, out, bias, false, 0.f, 1.f / f8m::XN_SCALE);
 }
