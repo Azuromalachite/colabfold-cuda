@@ -423,10 +423,41 @@ inline const Ef2TriProd8hW* ef2TriProd8hTiles(const std::string& Tn, int C) {
 #endif
 // --fp8 on a Hopper card (fp8TriHopper): the triangle's planes e4m3 and, where the output kernel takes it (outputMode 3: 256 tokens and
 // up), its product too - the kernels the AF3 port and the Hopper branches share (pair90.cuh, triin90.cuh; NEON's neon-opt-h100 form)
+// H100 SXM (cuBLASLt 13): a wider contraction square where cuBLASLt's e4m3 plan runs faster. The extra rows and columns are zeros (triIn
+// zeroes the planes once and skips the pad tiles), and every offer gives the same bytes at one split, so the output does not change.
+// {Lp, 1 when L == Lp (rows of Lp, so the pad widens them too), the square to use}. Every offer timed at 256 planes for each Lp from 208 to
+// 2,048 in 16s, on rows of Lp and of the padded stride: a pad is here when the tile the tables pick there is 1.5% faster on the same row
+// stride, or 6% on a wider one (the planes' extra bytes: 800 on rows of 800 -> 832 was 3.3% faster and level end to end), on cuBLASLt
+// 13.0.2, and faster on 13.3.0 and 13.8.2 too (272, 304, 1,872 and 1,952 were not, so they are left out). --fp8 trunk, byte-exact, H100
+// SXM: ESMFold2 1,000 tokens -0.8%, 1,200 -2.1%; ESMFold2-Fast 368 -1.7%, 457 -1.3%, 624 -2.5%, 880 -1.1%, 1,000 -0.8%, 1,104 -2.3%,
+// 1,113 -2.0%, 1,200 -1.9%, 1,232 -2.9%, 1,392 -4.8%, 1,584 -2.9% (+128 MiB peak). LF_EF2_LPPAD=0: off
+inline int tri8PadLp(int L, int Lp) {
+  static const bool on = [] {
+    const char* e = getenv("LF_EF2_LPPAD");
+    const size_t v = cublasLtGetVersion();
+    return !(e && atoi(e) == 0) && ccOf() == 90 && tri90::smCount() >= 128 && v >= 130000 && v < 140000;
+  }();
+  if (!on) return Lp;
+  static const short P[][3] = {
+      {368, 0, 384}, {368, 1, 384}, {400, 0, 416}, {432, 0, 448}, {432, 1, 448}, {464, 0, 480}, {496, 1, 512},
+      {528, 0, 544}, {528, 1, 544}, {560, 1, 576}, {592, 0, 608}, {592, 1, 608}, {624, 1, 640}, {656, 1, 672}, {688, 0, 704}, {688, 1, 704},
+      {720, 1, 736}, {752, 0, 768}, {752, 1, 768}, {784, 0, 832}, {784, 1, 832}, {800, 0, 832}, {816, 1, 832}, {848, 1, 864}, {880, 0, 896},
+      {880, 1, 896}, {912, 1, 928}, {944, 1, 960}, {976, 1, 992}, {1008, 0, 1024}, {1008, 1, 1024}, {1040, 1, 1056}, {1072, 0, 1088},
+      {1072, 1, 1104}, {1104, 1, 1152}, {1120, 0, 1152}, {1136, 0, 1152}, {1136, 1, 1152}, {1168, 1, 1216}, {1200, 1, 1216}, {1232, 1, 1280},
+      {1248, 0, 1280}, {1264, 0, 1280}, {1264, 1, 1280}, {1296, 1, 1328}, {1328, 1, 1344}, {1360, 1, 1408}, {1392, 1, 1408}, {1424, 0, 1440},
+      {1552, 1, 1568}, {1584, 1, 1616}, {1616, 1, 1648}, {1744, 1, 1760}, {1808, 1, 1840}, {1904, 1, 1920},
+      {2000, 0, 2016}, {2000, 1, 2016},
+  };
+  const int sq = Lp == L && L % 8 == 0;
+  for (const auto& e : P) if (e[0] == Lp && e[1] == sq) return e[2];
+  return Lp;
+}
 struct Tri8 {
   int Lp = 0, ld = 0; size_t plane = 0; float scale = 1.f;     // the contraction's square, the planes' row stride, a plane's bytes
+  int Lp0 = 0;                                                  // (the square before tri8PadLp: the BF16 calibration product keeps it)
   explicit Tri8(int L) {
-    Lp = (L + 15) / 16 * 16;
+    Lp = Lp0 = (L + 15) / 16 * 16;
+    if (tri90::outputMode(L) == 3) Lp = tri8PadLp(L, Lp);
     // (every row on a sector of its own - the 64-byte swizzle's from 512 - without widening the contraction)
     ld = Lp == L && L % 8 == 0 ? Lp : Lp < 512 ? (Lp + 31) & ~31 : (Lp + 63) & ~63;
     if (tri90::outputMode(L) != 3) ld = Lp;                     // (a bf16 product: the planes as wide as it)
@@ -556,14 +587,15 @@ inline bool triangle8(float* pair, const float* mask, int L, int C, const std::s
     tri90::triOutGated8(prod, pair, L, t.Lp, Tn, sc, t.ld, cns);
     return false;
   }
-  const size_t plane16 = (size_t)t.Lp * t.Lp;
+  const int lp = t.Lp0;                                         // (the unpadded square: tri8PadLp widens the e4m3 arm only)
+  const size_t plane16 = (size_t)lp * lp;
   uint8_t* a = scratch<uint8_t>("ftri.ab90f8", 2 * plane16 * C); uint8_t* b = a + plane16 * C;
-  tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, nullptr, L, t.Lp, !outgoing, true, t.Lp);
+  tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, nullptr, L, lp, !outgoing, true, lp);
   const uint8_t *x = outgoing ? a : b, *y = outgoing ? b : a;
   __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.prod", plane16 * C);
-  triContractTN(t.Lp, plane16, C, 1.f, x, y, prod, true);
-  if (!fuse.empty() && tri90::triOutTrans(prod, pair, L, t.Lp, Tn, fuse, cns, sws, amaxP)) return true;
-  tri90::triOutGated(prod, pair, L, t.Lp, Tn, nullptr, nullptr, cns, amaxP);
+  triContractTN(lp, plane16, C, 1.f, x, y, prod, true);
+  if (!fuse.empty() && tri90::triOutTrans(prod, pair, L, lp, Tn, fuse, cns, sws, amaxP)) return true;
+  tri90::triOutGated(prod, pair, L, lp, Tn, nullptr, nullptr, cns, amaxP);
   return false;
 }
 template <class TA, class TP>
