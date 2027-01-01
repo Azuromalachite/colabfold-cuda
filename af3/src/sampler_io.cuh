@@ -44,9 +44,9 @@ struct FrameStreamer {
     for (std::string l; std::getline(tf, l);) {
       lines.push_back(l);
       if (isAtom(l)) {
-        size_t slot;
-        try { slot = (size_t)std::lround(std::stod(l.substr(30, 8 + templateSpill(l)))); }
-        catch (const std::exception&) { lfFailJob("invalid atom slot in template.pdb"); }
+        size_t slot = 0;
+        if (!parseTemplateSlot(l, templateSpill(l), slot))
+          lfFailJob("invalid atom slot in template.pdb");
         if (slot >= count) lfFailJob("template.pdb slot " + std::to_string(slot) + " is outside the batch");
         slots.push_back(slot);
       }
@@ -82,7 +82,7 @@ struct FrameStreamer {
           snprintf(buf, sizeof buf, "%8.3f", R[d * 3] * p[0] + R[d * 3 + 1] * p[1] + R[d * 3 + 2] * p[2] + refCentre[d]);
           out += buf;
         }
-        out += line.substr(54 + templateSpill(line)); out += '\n'; ++a;
+        out += templateFrameTail(line); out += '\n'; ++a;
       } else { out += line; out += '\n'; }
     }
     char name[64]; snprintf(name, sizeof name, "/frame-%04d.pdb", step);
