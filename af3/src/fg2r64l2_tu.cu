@@ -61,6 +61,11 @@ __device__ __forceinline__ void mma16816_lsum(float& d0, float& d2, const uint32
   asm volatile("" :: "f"(d[0]), "f"(d[1]));
 }
 #if FG2R64L2_E8_DEV
+// Exact bitwise half2 pre-saturation flag for E4M3 (448.0h = 0x5F00): sets bit 15/31 iff |x| > 448.0 or Inf/NaN.
+// Max half 0x7FFF + 0x20FF = 0xA0FE < 0x10000 so low half never carries into high half.
+__device__ __forceinline__ uint32_t h2Over448(uint32_t u) {
+  return (u & 0x7FFF7FFFu) + 0x20FF20FFu;
+}
 __device__ __forceinline__ uint32_t e4m3x2(uint32_t h2) {
   uint16_t r;
   asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(r) : "r"(h2));
@@ -452,6 +457,7 @@ fg2r64E8hK(const half* __restrict__ qkvg, const half* __restrict__ bias, int bia
   uint32_t qa[MT][2][4];
   {
     const float qScale = scale * LOG2E;
+    uint32_t qBad = 0u;
     auto q4p = [&](int i, int e0) -> uint32_t {
       if (i >= n) return 0u;
       const half2 v0 = *reinterpret_cast<const half2*>(base + (size_t)i * posStride + e0);
@@ -461,7 +467,10 @@ fg2r64E8hK(const half* __restrict__ qkvg, const half* __restrict__ bias, int bia
         f0.x += qBias[h * D + e0];     f0.y += qBias[h * D + e0 + 1];
         f1.x += qBias[h * D + e0 + 8]; f1.y += qBias[h * D + e0 + 9];
       }
-      return e4m3x2(pack2(f0.x * qScale, f0.y * qScale)) | (e4m3x2(pack2(f1.x * qScale, f1.y * qScale)) << 16);
+      const uint32_t qh0 = pack2(f0.x * qScale, f0.y * qScale);
+      const uint32_t qh1 = pack2(f1.x * qScale, f1.y * qScale);
+      qBad |= h2Over448(qh0) | h2Over448(qh1);
+      return e4m3x2(qh0) | (e4m3x2(qh1) << 16);
     };
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
@@ -473,6 +482,8 @@ fg2r64E8hK(const half* __restrict__ qkvg, const half* __restrict__ bias, int bia
         qa[mt][k2][2] = q4p(i0, e + 16); qa[mt][k2][3] = q4p(i1, e + 16);
       }
     }
+    if (__builtin_expect(__any_sync(0xFFFFFFFFu, (live && warpLive && (qBad & 0x80008000u) != 0u)) != 0, 0) && lane == 0 && pvOvf)
+      atomicExch(pvOvf, 1u);
   }
 
   uint32_t o[MT][8][2] = {};
@@ -486,6 +497,21 @@ fg2r64E8hK(const half* __restrict__ qkvg, const half* __restrict__ bias, int bia
     const int st = tile & 1;
     cpWait<0>(); __syncthreads();
     if (tile + 1 < tiles) issue((tile + 1) * BK, st ^ 1);
+    if (q0 == 0) {
+      const uint8_t* sCur = smem + (size_t)st * STAGE + (size_t)rg * 2 * KV_BYTES;
+      uint32_t kvBad = 0u;
+#pragma unroll
+      for (int k = 0; k < KV_PER; ++k) {
+        const int u = k * NTR + tr;
+        const uint32_t off = (uint32_t)u << 4;
+        const uint4 kw = *reinterpret_cast<const uint4*>(sCur + off);
+        const uint4 vw = *reinterpret_cast<const uint4*>(sCur + KV_BYTES + off);
+        kvBad |= h2Over448(kw.x) | h2Over448(kw.y) | h2Over448(kw.z) | h2Over448(kw.w) |
+                 h2Over448(vw.x) | h2Over448(vw.y) | h2Over448(vw.z) | h2Over448(vw.w);
+      }
+      if (__builtin_expect(__any_sync(0xFFFFFFFFu, (live && (kvBad & 0x80008000u) != 0u)) != 0, 0) && lane == 0 && pvOvf)
+        atomicExch(pvOvf, 1u);
+    }
     if (warpLive) {
       const uint32_t stBase = sb + (uint32_t)(st * STAGE);
       const uint32_t K = stBase + (uint32_t)(rg * 2 * KV_BYTES);
@@ -701,12 +727,27 @@ fg2r64E8hK(const half* __restrict__ qkvg, const half* __restrict__ bias, int bia
 #endif
 }
 
+struct RelaxedCaptureGuard {
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  bool active = false;
+  RelaxedCaptureGuard() {
+    if (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess) active = true;
+    else (void)cudaGetLastError();
+  }
+  ~RelaxedCaptureGuard() {
+    if (active) {
+      if (cudaThreadExchangeStreamCaptureMode(&mode) != cudaSuccess) (void)cudaGetLastError();
+    }
+  }
+};
 bool ready() {
+  RelaxedCaptureGuard guard;
+  auto ptxOk = [](int v) { return v == 120 || v == 121; };
   cudaFuncAttributes a{}, b{}, c{}, d{};
-  if (cudaFuncGetAttributes(&a, fg2r64A16K<half>) != cudaSuccess || a.ptxVersion < 120 ||
-      cudaFuncGetAttributes(&b, fg2r64A16K<__nv_bfloat16>) != cudaSuccess || b.ptxVersion < 120 ||
-      cudaFuncGetAttributes(&c, fg2r64E8hK<half>) != cudaSuccess || c.ptxVersion < 120 ||
-      cudaFuncGetAttributes(&d, fg2r64E8hK<__nv_bfloat16>) != cudaSuccess || d.ptxVersion < 120) {
+  if (cudaFuncGetAttributes(&a, fg2r64A16K<half>) != cudaSuccess || !ptxOk(a.ptxVersion) ||
+      cudaFuncGetAttributes(&b, fg2r64A16K<__nv_bfloat16>) != cudaSuccess || !ptxOk(b.ptxVersion) ||
+      cudaFuncGetAttributes(&c, fg2r64E8hK<half>) != cudaSuccess || !ptxOk(c.ptxVersion) ||
+      cudaFuncGetAttributes(&d, fg2r64E8hK<__nv_bfloat16>) != cudaSuccess || !ptxOk(d.ptxVersion)) {
     (void)cudaGetLastError();
     return false;
   }
