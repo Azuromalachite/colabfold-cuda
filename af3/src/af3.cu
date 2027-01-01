@@ -1129,7 +1129,8 @@ static int foldMain(int argc, char** argv) {
     if (tri90::TRANS256_MODEL && hopperKernels() && !fp8Asked90() && lfmath::allowApprox()) (void)fl90::pvOvfDev();
 #endif
 #if LF_P2_GIN256_HACC
-    ginw90::P2_HACC256_MODEL = (m == "protenix2");
+    ginw90::P2_HACC256_MODEL = m == "protenix2" && launchWorld == 1 && fast && proc().noFp8 && !proc().f32 &&
+                               proc().approx == 2 && !sparseAllowed() && ccOf() == 90;
     if (ginw90::P2_HACC256_MODEL && hopperKernels() && !fp8Asked90() && lfmath::allowApprox()) (void)fl90::pvOvfDev();
 #endif
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
