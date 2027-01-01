@@ -1079,7 +1079,10 @@ inline int foldOne(const Opts& o) {
 // a fold's own settings, from its flags over `o` (a cold fold's command, or a served job's over the server's): 1 taken,
 // 0 not one of them, -1 refused (said)
 inline int foldFlag(const std::string& a, Opts& o, bool& seedGiven, bool& defaults, bool& af3Defaults) {
-  if (!a.compare(0, 6, "--out=")) o.out = a.substr(6);
+  if (!a.compare(0, 6, "--out=")) {
+    if (a.size() == 6) { fprintf(stderr, "--out requires a path\n"); return -1; }
+    o.out = a.substr(6);
+  }
   else if (!a.compare(0, 9, "--oracle=")) o.oracle = a.substr(9);
   else if (!a.compare(0, 7, "--seed=")) { if (!lf::seedFlag(a.c_str() + 7, o.seed)) return -1; seedGiven = true; }
   else if (!a.compare(0, 10, "--samples=")) { if (!lf::samplesFlag(a.c_str() + 10, o.samples)) return -1; o.samplesGiven = true; }
