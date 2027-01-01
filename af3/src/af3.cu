@@ -1134,6 +1134,14 @@ static int foldMain(int argc, char** argv) {
     tri90::TRANS256_MODEL = m == "protenix2";
     if (tri90::TRANS256_MODEL && hopperKernels() && !fp8Asked90() && lfmath::allowApprox()) (void)fl90::pvOvfDev();
 #endif
+#if LF_GOUTW90 && LF_GOUTW_SHORT && !LF_SKIP_GRID90 && defined(LF_AF3_MAIN_TU)
+    goutw90::shortWidth = 0;
+    if (launchWorld == 1 && fast && proc().fp8Asked && !proc().noFp8 && !proc().f32 &&
+        proc().approx == 2 && !sparseAllowed() && ccOf() == 90 && fp8Asked90()) {
+      if ((LF_GOUTW_SHORT & 1) && m == "protenix2") goutw90::shortWidth = 256;
+      if ((LF_GOUTW_SHORT & 2) && m == "mol1") goutw90::shortWidth = 320;
+    }
+#endif
 #if LF_P2_GIN256_HACC
     ginw90::P2_HACC256_MODEL = m == "protenix2" && launchWorld == 1 && fast && proc().noFp8 && !proc().f32 &&
                                proc().approx == 2 && !sparseAllowed() && ccOf() == 90;

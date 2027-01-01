@@ -51,6 +51,16 @@
 #ifndef LF_GOUTW_MINPRS
 #define LF_GOUTW_MINPRS 360000   // (rows of the output product from which this kernel is asked for: 600 tokens)
 #endif
+// #2333. Bit 0 is Protenix-2, bit 1 is Mol-1. Each model needs its own score.
+#ifndef LF_GOUTW_SHORT
+#define LF_GOUTW_SHORT 0
+#endif
+#if LF_GOUTW_SHORT < 0 || LF_GOUTW_SHORT > 3
+#error "LF_GOUTW_SHORT takes a mask in 0..3"
+#endif
+#if LF_GOUTW90 && LF_GOUTW_SHORT && defined(LF_AF3_MAIN_TU)
+namespace goutw90 { inline LF_TLS int shortWidth = 0; }
+#endif
 #ifndef LF_GOUTW_MORE
 #define LF_GOUTW_MORE 0      // (512 channels, OpenDDE-v2 and IntelliFold-2, trunk -0.3% at 1,000 tokens; and heads of 64, Chai-1: slower, +0.6 to +0.8% on GENIE's H100)
 #endif

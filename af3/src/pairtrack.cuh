@@ -8729,8 +8729,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // (448: LF_GOUTW448. 512 and heads of 64, Chai-1's: LF_GOUTW_MORE. Nothing below reads the head width, runGated8 writes g8
           // for both; they wait for an accuracy score of their own. goutw90.cuh)
           const bool gwMore = (C == 512 || D == 64) && LF_GOUTW_MORE;
+          bool sizeOk = prs >= (size_t)LF_GOUTW_MINPRS;
+#if LF_GOUTW_SHORT
+          // prs is local to a chunk. Never lower the floor for a partial
+          // row pass, even when trOutChunk is false.
+          if (!sizeOk && LF_GOUTW_MINPRS == 360000 && n >= 200 && n < 600 && r0 == 0 &&
+              rows == (size_t)n && D == 32 && C == goutw90::shortWidth && !mg::splitting(pair))
+            sizeOk = true;
+#endif
           if (haccAllowed() && !trOutChunk && Wd == C && (C == 256 || C == 320 || C == 512 || (LF_GOUTW448 && C == 448) || ((LF_GOUTW384 || LF_GOUTW384_BRIDGE) && C == 384)) &&
-              ((D == 32 && C != 512) || gwMore) && gsms >= 132 && prs >= (size_t)LF_GOUTW_MINPRS) {
+              ((D == 32 && C != 512) || gwMore) && gsms >= 132 && sizeOk) {
             goutw90::Params gp{};
             gp.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, g8, { (uint64_t)Wd, prs, 1 }, { (uint64_t)Wd, prs * Wd }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
             gp.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, into(pair), { (uint64_t)C, (uint64_t)n, (uint64_t)n }, { (uint64_t)C * 2, (uint64_t)n * C * 2 },
