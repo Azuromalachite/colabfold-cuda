@@ -696,7 +696,6 @@ static Summary runProbe(const char* name, const char* slowInstr, const char* fas
 
   std::vector<RawSample> samples;
   std::vector<double> warmUs;
-  *hOut = PhaseResult{};
 
   // Measure first-call wall overhead (r==0, discarded from ratio stats) and verify per-chain sink readback.
   for (int r = 0; r <= repeats; ++r) {
@@ -707,7 +706,10 @@ static Summary runProbe(const char* name, const char* slowInstr, const char* fas
     if (r == 0 && err == cudaSuccess) {
       err = cudaMemcpyAsync(hSink, dSink, kSinkElems * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
     }
-    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+    // Even if the second copy fails, the first may still be writing hOut.
+    // All three probes share these buffers. Finish queued work before reuse.
+    const cudaError_t syncErr = cudaStreamSynchronize(stream);
+    if (err == cudaSuccess) err = syncErr;
     auto t1 = std::chrono::steady_clock::now();
     const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
     if (err != cudaSuccess) {
@@ -1042,7 +1044,7 @@ int main(int argc, char** argv) {
       if (s.verdict == mma_probe::Verdict::kUnsupported) return;
       if (!stressSyncOk) {
         s.verdict = mma_probe::Verdict::kInconclusive;
-        s.reason = "stress stream failed to synchronize cleanly";
+        s.reason = "stress synchronization or exit readback failed";
       } else if (!allWarpsStopped) {
         s.verdict = mma_probe::Verdict::kInconclusive;
         s.reason = "one or more stress warps hit loop cap or did not record STOP";
