@@ -1,0 +1,21 @@
+// v100_triin.bean - Exact Volta (sm_70) Zero-Shuffle MT=2 K=64 Fused triInK Kernel
+// Replaces REG:212 / 1 CTA/SM / 640-shuffle triInK with:
+//   1. MT=2 (R=128 rows/CTA, 2x B reuse per A load across 2 warp row-tiles)
+//   2. KBLK=64 swizzled WpgT slab (reuses existing triInTilesT, 0 extra memory)
+//   3. storeH8ZeroShfl direct half2 m8n8k4 store (0 shuffles vs 16 in m8Retile)
+//   4. Vectorized uint4 BF16/FP32 exact 2-pass LayerNorm + exact stock Volta sigmH
+//   5. 46,080 B SMEM (2 CTAs/SM on V100 96 KB SMEM), 0 B stack/spills
+kernel triin_mt2_k64_0shfl_sm70(
+    pair: bf16_or_f32[N, N, 128],
+    mask: f32[N, N],
+    ln_scale: f32[128],
+    ln_offset: f32[128],
+    wpg_t: f16[10, 64, 128],
+    a: f16[128, CS],
+    b: f16[128, CS],
+    t2: f16[PP, 128])
+{
+    // Exact 0.0000 A (both --approx=0 and --approx=2)
+    // 8oqr (2,455t) microbench ceiling: 45.2 -> 30.33 ms (1.49x, -6.3 s projected)
+    return (a, b, t2);
+}

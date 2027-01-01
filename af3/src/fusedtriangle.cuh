@@ -1161,6 +1161,7 @@ template <class F> int warpsFitting(int w, std::initializer_list<int> options, F
   return 0;
 }
 // the launchers on raw pointers (AlphaFold 2 calls these with its own weights and biases), then AF3's by name
+#include "v100_triin.h"
 template <class TA, int WARPS, bool BIAS>
 void triInLaunch(const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wpg,
                  const half* Wg, const float* bias, TA* a, TA* b, half* t2, int n, int np, size_t cs) {
@@ -1171,6 +1172,11 @@ void triInLaunch(const float* pair, const float* mask, const float* lnScale, con
   // weight), so Wpg is that tile's base and Wg is not read at all
   const half* WpgT = m8Runnable() ? triInTilesT(Wpg, Wg, C) : Wpg;
   WITH_PAIR_T(
+#if LF_V100_TRIIN
+    if constexpr (C == 128 && !BIAS && std::is_same_v<TA, half>) {
+      if (v100_triin::launch<PT>(pair, mask, lnScale, lnOffset, WpgT, a, b, t2, n, np, cs, STREAM)) return;
+    }
+#endif
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((triInK<C, WARPS, TA, BIAS, PT>), (int)smem); attr = true; }
     triInK<C, WARPS, TA, BIAS, PT><<<(unsigned)((pp + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
