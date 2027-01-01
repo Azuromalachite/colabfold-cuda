@@ -167,6 +167,28 @@ class Af3GateRunTests(unittest.TestCase):
             self.assertIn("affinity", got["error"])
             self.assertFalse(os.path.exists(stale_aff))
 
+    def test_defaults_and_invalid_selections_do_not_prepare_template(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(self.gate, "ofold_template_job", side_effect=AssertionError("unexpected zstd")), \
+             mock.patch.object(self.gate, "run_defaults_rows", return_value=None) as defaults, \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.gate.TMP = tmp
+            with mock.patch.object(sys, "argv", ["gate.py", "--only=defaults"]):
+                self.gate.main()
+            defaults.assert_called_once_with()
+            with mock.patch.object(sys, "argv", ["gate.py", "--only=ofold,typo"]), \
+                 self.assertRaisesRegex(SystemExit, "unknown --only selection 'typo'.*ofold-5caj-template"):
+                self.gate.main()
+
+    def test_template_prepared_for_full_model_and_named_selections(self):
+        name = "ofold-5caj-template"
+        for only in (None, ["ofold"], [name]):
+            with self.subTest(only=only), \
+                 mock.patch.object(self.gate, "ofold_template_job", return_value="job.json") as prepare:
+                folds = self.gate.cases() if only is None else self.gate.cases(only)
+                prepare.assert_called_once()
+                self.assertEqual([c[2] for c in folds if c[0] == name], [["--job=job.json"]])
+
     def test_atomic_baseline_write_preserves_existing_on_serialization_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             base_path = Path(tmp) / "gate-baseline.json"

@@ -87,7 +87,7 @@ def ofold_template_job(seq, a3m):
     return path
 
 
-def cases():
+def cases(only=None):
     crystal_5caj = os.path.join(FIX, "5caj-crystal.pdb")
     crystal_1brs = os.path.join(FIX, "1brs-crystal.pdb")
     out = []
@@ -123,7 +123,7 @@ def cases():
     out.append(("ofold-5caj-msa", "ofold", [f"--sequence={seq}", f"--a3m={a3m}"], [], [crystal_5caj, "A"]))
     # (at its own 10 passes: at the page's 4 the job's seed 42 lands at 2.2 A where seeds 1-3 are 0.4-0.6 - the
     # template's pull needs the recycles, and at 10 it is 0.22)
-    out.append(("ofold-5caj-template", "ofold", [f"--job={ofold_template_job(seq, a3m)}"], ["--recycles=9"],
+    out.append(("ofold-5caj-template", "ofold", lambda: [f"--job={ofold_template_job(seq, a3m)}"], ["--recycles=9"],
                 [crystal_5caj, "A"]))
     out.append(("ofold-1brs", "ofold", [f"--sequence={chain_sequence(crystal_1brs, 'A')}:{chain_sequence(crystal_1brs, 'D')}"],
                 [], [crystal_1brs]))   # checked in: when it lived in the ignored oracle-dumps/ and went
@@ -195,7 +195,15 @@ def cases():
         out.append(("helixfold3-1brs-template", "helixfold3",
                     [f"--sequence={a}:{d}", f"--template={crystal_1brs}:A@0+{crystal_1brs}:D@1"], [],
                     [crystal_1brs, "A,D"]))
-    return out
+    if only:
+        valid = {"defaults", "served", "batch"} | {key for case in out for key in case[:2]}
+        for name in only:
+            if name not in valid:
+                sys.exit(f"unknown --only selection {name!r}. Choose from {', '.join(sorted(valid))}")
+        out = [case for case in out if case[0] in only or case[1] in only]
+    # Resolve generated inputs only after validation and filtering. The OFold job runs zstd and writes to TMP.
+    return [(name, model, inputs() if callable(inputs) else inputs, *rest)
+            for name, model, inputs, *rest in out]
 
 
 def ofold_6mrr_error(pdb):
@@ -482,12 +490,7 @@ def main():
     if len(selection) > 1 or "--only" in selection:
         sys.exit("use one --only=<name>[,<name>...]")
     only = selection[0].split("=", 1)[1].split(",") if selection else None
-    folds = cases()
-    if only:
-        valid = {"defaults", "served", "batch"} | {key for case in folds for key in case[:2]}
-        for name in only:
-            if name not in valid:
-                sys.exit(f"unknown --only selection {name!r}. Choose from {', '.join(sorted(valid))}")
+    folds = cases(only)
     base = {}
     if os.path.exists(BASELINE):
         with open(BASELINE, encoding="utf-8") as f:
@@ -496,8 +499,6 @@ def main():
     for case in folds:
         name, model, inputs, fold, ref = case[:5]
         codes = case[5] if len(case) > 5 else None
-        if only and model not in only and name not in only:
-            continue
         got = run(name, model, inputs, fold, ref, codes)
         want = base.get(name)
         verdict = "recorded" if write else "NEW (no baseline)"
