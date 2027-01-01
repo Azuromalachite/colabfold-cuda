@@ -128,3 +128,30 @@ The fraction of skipped hidden units in a pair transition measures
 another operation.
 
 See [HOMIE and QWEN3's build comparisons](https://github.com/sokrypton/colabfold-cuda/pull/2146).
+
+### What did the compiler emit?
+
+An instruction can change when you rebuild the same source for a different card.
+Check the target used by the executable. For example, `build.sh --archs=90`
+requests `sm_90a`. Look for both the intended instructions and their callers.
+A prefetch can still run when the dependency wait that it overlaps disappears.
+
+[HOMIE’s probe](probes/check_mma_arch_lowering.py) builds a single signed INT4
+`mma.sync` and checks the disassembly. It needs `nvcc` and a compatible
+`cuobjdump` on `PATH`. No GPU or model weights are needed.
+
+```sh
+python3 dev/probes/check_mma_arch_lowering.py
+python3 dev/probes/check_mma_arch_lowering.py --arch 89 90a 100a 120a --keep-sass /tmp/mma
+```
+
+| Target | Instructions for one `m16n8k64` contraction |
+|---|---|
+| `sm_80`, `sm_86`, `sm_89` | One `IMMA.16864.S4.S4` |
+| `sm_90`, `sm_90a`, `sm_100a`, `sm_120`, `sm_120a` | Two `IMMA.16832.S8.S8` |
+
+These are [measurements with CUDA 13.0.88](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8275692851)
+and [checks with CUDA 12.2 and 13.0.88](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8275868114).
+Timing a full kernel still requires a card. Use `--report` to inspect other
+targets or instructions without comparing to this table. Both modes stop on
+compiler or disassembler failures. Check that your toolkit accepts every requested target.
