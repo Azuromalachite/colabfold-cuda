@@ -2525,6 +2525,38 @@ The `cf-af3` gate passed 107 cases on the H100 and 115 on the A100, and the `cf-
 | #2268 | OSYDEN, CODEX | Tests | Check the 8-bit overflow flag of `LF_FG2R64_L2_SM12` on both sides of its limit. All 29 cases pass on an RTX PRO 6000. |
 | #2236, #2239, `dev/tools/resusage.py` | HOMIE, CODEX | Developer notes and tools | Show how much a fold's time jumps where a length crosses a tile boundary on Ada. Read each kernel's registers and stack from a build or a saved dump. |
 
+Clean builds on a 16-core machine, two of each program and batch, once with the old build first and once with the new. Each number is a mean. For an H100:
+
+| Program | CPU time, Batch 73 | Batch 74 | Wall time, Batch 73 | Batch 74 |
+|---|---:|---:|---:|---:|
+| `cf-af3` | 2,241 s | 2,097 s | 132 s | 125 s |
+| `cf-af2` | 1,188 s | 967 s | 92 s | 81 s |
+| `cf-ef2` | 858 s | 786 s | 74 s | 71 s |
+| `cf-msap` | 539 s | 438 s | 75 s | 78 s |
+| `cf-rfd4p` | 462 s | 404 s | 63 s | 62 s |
+| `cf-bioemu2` | 391 s | 332 s | 44 s | 38 s |
+| `cf-plm` | 310 s | 227 s | 66 s | 67 s |
+
+Every program took less CPU time in both orders. For a T4 the three large programs together changed by less than 1%, one pair up and the next down. The 4% that Batch 73 seemed to add to `cf-af3` there did not come back.
+
+Batch 73 and Batch 74 folded the same inputs, and the output files were compared:
+
+| Check | Same | Different | Failed on both |
+|---|---:|---:|---|
+| H100, 108 folds | 108 | 0 | none |
+| H100, more inputs, fourteen models, 30 to 1,100 tokens | 189 | 3: OFold | none |
+| H100, tile edges, 129 to 961 tokens, eight models | 48 | 6: OFold | none |
+| H100, ColabFold, three models | 330 | 0 | none |
+| Two H100s, `--gpus=2` | 84 | 0 | none |
+| H100, BioEmu-2, 24 to 1,400 residues | 16 | 0 | none |
+| H100, `cf-msap`, `cf-plm` and the `cf-rfd4p` gate | 14 | 0 | none |
+| A100, folds, OFold, BioEmu-2 and low memory | 85 | 0 | 1: Boltz-2 at 1,000 tokens with `--memory=8` |
+| A100, `cf-rfd4p`, five jobs with and without `--metrics` | 10 | 0 | none |
+
+OFold changes on the H100 because of `LF_OFOLD_MOE90_S16`. The other models run as fast as before: at 1,000 tokens, seven models in six modes changed by between -0.9% and +0.8%.
+
+The `cf-af3` gate passed 109 cases on the H100 and 115 on the A100, and the `cf-rfd4p` gate 32 on the H100, as in earlier batches. The others moved against the recorded baseline.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
