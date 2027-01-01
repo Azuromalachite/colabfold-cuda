@@ -20,7 +20,7 @@
 #error "LF_AF2_FLASH8_128_SM12 must be 0 or 1"
 #endif
 #ifndef LF_AF2_FLASH8_RR6_SM12
-#define LF_AF2_FLASH8_RR6_SM12 0
+#define LF_AF2_FLASH8_RR6_SM12 1
 #endif
 #if LF_AF2_FLASH8_RR6_SM12 != 0 && LF_AF2_FLASH8_RR6_SM12 != 1
 #error "LF_AF2_FLASH8_RR6_SM12 must be 0 or 1"
