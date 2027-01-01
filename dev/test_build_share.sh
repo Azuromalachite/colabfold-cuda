@@ -19,7 +19,7 @@ out=""; while [ $# -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; shift; fi; shift
 E
   cat > "$r/bin/nvcc" <<'E'
 #!/usr/bin/env bash
-dir="$(dirname "$0")"; all=" $* "; src=""; out=""; dep=""; quoted=""
+dir="$(dirname "$0")"; argv=("$@"); all=" $* "; src=""; out=""; dep=""; quoted=""
 for arg in "$@"; do [ "$arg" != "-DNAME=two words" ] || quoted=1; done
 while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; -MF) dep="$2"; shift ;; *.cu) src="$1" ;; esac; shift; done
 if [[ $all == *" -E "* ]]; then cat "$src"; ! grep -q LF_TLS "$src" || [[ $all != *LF_TLS* ]] || echo differs; exit 0; fi
@@ -34,13 +34,33 @@ if [ -e "$dir/retry" ]; then
     echo "$part $mode" >> "$dir/shards"
     [[ "$all" != *" -O0 "* ]] || echo "$part $mode" >> "$dir/shards_O0"
     # (the short form comes from the copy without host bodies, the full form from the sources)
-    case "$mode:$src" in short:*cut/af3/src/*|short:*/.kcut/v1/af3/src/*|full:"${dir%/bin}"/af3/src/*) ;; *) echo "$mode part from $src" >&2; exit 1 ;; esac
+    case "$mode:$src" in short:*cut/af3/src/*|short:*/.kcut/v1/af3/src/*|short:*cut_w/af3/src/*|short:*/.kcut/v1w/af3/src/*|full:"${dir%/bin}"/af3/src/*) ;; *) echo "$mode part from $src" >&2; exit 1 ;; esac
     [ -n "$quoted" ] || exit 1
+    if [ "$scenario" = wide_missing ]; then
+      case "$mode:${out%.building}:$all" in
+        short:*.h1.o:*" -DLF_KSHARD_HALF=1 "*|short:*.h2.o:*" -DLF_KSHARD_HALF=2 "*) ;;
+        full:*.kshard2_tu.o:*) [[ $all == *" -DLF_KSHARD_EXPLICIT=0 "* && $all != *" -DLF_KSHARD_HALF"* && $all != *" -O1 "* ]] || exit 1 ;;
+        *) exit 1 ;;
+      esac
+    fi
     if [[ "$part" == 1 && ( "$scenario" == broken || ( "$scenario" == compile && "$mode" == short ) ) ]]; then exit 1; fi
     echo "$mode" > "$out"; exit 0
   elif [[ "$out" == */cf-af3.building ]]; then
     echo link >> "$dir/links"
     if [[ "$scenario" == unrelated ]]; then echo 'no space left' >&2; exit 1; fi
+    if [[ "$scenario" == wide_missing ]]; then
+      # Validate the actual object list. A full object on disk alone proves little.
+      parts=""
+      for obj in "${argv[@]}"; do
+        case "$obj" in *.kshard[12]_tu.*) parts+=" ${obj##*.kshard}" ;; esac
+      done
+      if [ "$(wc -l < "$dir/links")" = 1 ]; then
+        [[ "$parts" == " 1_tu.h1.o 1_tu.h2.o 2_tu.h1.o 2_tu.h2.o" ]] || exit 1
+        echo "undefined reference to 'void aa::two<3>(int)'" >&2
+        exit 1
+      fi
+      [[ "$parts" == " 1_tu.h1.o 1_tu.h2.o 2_tu.o" ]] || exit 1
+    fi
     if [[ "$scenario" == missing || "$scenario" == permanent ]]; then
       if [[ "$scenario" == permanent || "$(cat "${out%.building}.kshard2_tu.o")" != full ]]; then
         echo "undefined reference to 'void aa::two<2>(int)'" >&2
@@ -318,7 +338,7 @@ shard_retry() {
   local r scenario expected links status test_archs short7x at_O0
   # (sm7x*: a list with an sm_7x card compiles every part the full way at -O0. LF_BUILD_SHORT_SM7X=1 keeps the short parts there;
   #  a part that falls back is then compiled at -O0 too, and the ready check knows the switch.)
-  for scenario in compile missing new broken permanent unrelated disabled sm7x sm7x_on sm7x_missing; do
+  for scenario in compile missing new broken permanent unrelated disabled sm7x sm7x_on sm7x_missing sm7x_wide_missing; do
     r="$(sandbox "$scenario")"; echo "${scenario#sm7x_}" > "$r/bin/retry"; test_archs=""; short7x=""; at_O0=""
     mkdir "$r/dev"; cp "$here/dev/host_cut.py" "$r/dev/"
     mkdir "$r/af3/src/kshard_forms"
@@ -339,8 +359,14 @@ shard_retry() {
       sm7x) test_archs=75; expected="1 full;2 full"; at_O0="1 full;2 full" ;;
       sm7x_on) test_archs=75; short7x=1; expected="1 short;2 short" ;;
       sm7x_missing) test_archs=75; short7x=1; expected="1 short;2 full;2 short"; at_O0="2 full"; links=2 ;;
+      sm7x_wide_missing)
+        test_archs=75; short7x=1; links=2; args+=(--incremental --jobs=20)
+        echo '// stub' > "$r/af3/src/heads_driver_tu.cu"
+        echo 'template __global__ void aa::one<2>();' >> "$r/af3/src/kshard_forms/1.inc"
+        echo 'template __global__ void two<4>(int);' >> "$r/af3/src/kshard_forms/2.inc"
+        expected="1 short;1 short;2 full;2 short;2 short"; at_O0="2 full" ;;
     esac
-    case "$scenario" in sm7x*) args+=(--jobs=16) ;; esac     # (the narrow layout: 20 jobs would halve the parts, wide_mode below)
+    case "$scenario" in sm7x_wide_missing) ;; sm7x*) args+=(--jobs=16) ;; esac     # (the narrow layout: 20 jobs would halve the parts, wide_mode below)
     : > "$r/bin/links"; : > "$r/bin/shards_O0"
     actual=0; LF_BUILD_SHORT_SM7X="$short7x" NVCC_CCBIN=g++ run "$r" "${args[@]}" || actual=$?
     want "$scenario status" "$actual" "$status"
