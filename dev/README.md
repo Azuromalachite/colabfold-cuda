@@ -395,3 +395,46 @@ that the counter can fire on a known case. Time uninstrumented builds.
   saw matching embeddings on the same GPU family with three requests for
   a V100-only path. The new kernel ran zero times. This checked fallback.
   The active path still needed a V100.
+
+## Surveying for blind spots: the grep is not the finding
+
+A test that passes for the wrong reason is worse than no test -- it is a standing claim that a
+guard is covered, and it stays green after the guard is refactored away. The shape that produces
+them is common:
+
+```c
+  if (x < 0) throw std::runtime_error("foo: negative count");   // the guard a test names
+  const size_t n = (size_t)x;                                   // (size_t)(-1) == SIZE_MAX
+  if (buf.size() < n) throw std::runtime_error("foo: buffer shorter than count");  // answers instead
+```
+
+Delete the first guard and the second throws: same exception type, different sentence, and
+`assert(throwsRuntime(...))` cannot tell them apart.
+
+**Surveying for this in `featurise/` gave a number that looked like a result and was not:**
+
+```
+grep the shape                    33 sites, 14 headers    <- not findings
+intersect with type-only tests    12 files
+mutate each candidate              3 real
+```
+
+Only the mutation distinguishes the two cases, and the negatives failed for three different
+reasons -- which is why the survey cannot be shortened:
+
+- **A combined guard where the term is redundant.** `if (b.tokens < 0 || b.msa.size() < (size_t)b.tokens || ...)`
+  throwing one message. Deleting the negative term leaves the same line throwing the same
+  sentence; the input is still refused. Nothing is wrong, and a message-matching test would be
+  blind here too.
+- **A test that already matches the sentence.** A per-file count of type-only helper calls does not
+  tell you how the *specific* case is asserted. One file used the bare helper elsewhere and a
+  substring match for the negative case.
+- **No such case in the test at all.**
+
+The fix, where it is real, costs nothing at runtime: match a substring of the message rather than
+the type. Prefer a substring to the whole sentence -- the same subject often arrives under several
+context prefixes, and pinning the full text trades one brittleness for another.
+
+**The general rule this is an instance of**: a pattern's hit rate is only meaningful if the misses
+were checked. Three out of twelve is an argument; three out of three leads you picked because they
+looked right is not.
