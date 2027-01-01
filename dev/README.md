@@ -176,6 +176,13 @@ A failed assertion exits 1. An unusable dump or invalid option combination
 exits 2. The comparison lists both sides of a change and exits 0 on a
 completed report. A name can match just one side.
 
+Before trusting a check of a switched-off option, run it on two builds of the
+same commit made in two directories. Every difference it reports there is
+build noise. [HOMIE](https://github.com/sokrypton/colabfold-cuda/pull/2235)
+did this on one commit: the instruction streams matched, while 304 kernel
+names and 92 host symbols differed, all through the hashes in
+`_GLOBAL__N__<hex>` and `tmpxft_<hex>_<hex>`.
+
 A symbol can also name a stub. In [one two-image build](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8280342672),
 three `glu90UpK128K` variants each had 16 instructions on sm_80 and 736 to
 760 on sm_90a. Check the body in the image for the card you measured.
