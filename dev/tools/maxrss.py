@@ -31,8 +31,29 @@ such hazard, and works whatever the child prints.
 import argparse
 import json
 import os
+import signal
 import sys
 import time
+
+
+# The signals that mean "stop now".  Left to Python's defaults, a SIGTERM or
+# SIGHUP aimed at this process alone kills the wrapper and leaves the measured
+# command running with nobody left to record it - on a shared card, a benchmark
+# that keeps the GPU and reports nothing.
+_STOP = frozenset(s for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+                  if s is not None)
+
+# How long each sigtimedwait waits before looking at the child again.  It only
+# bounds how quickly the child's exit is noticed; a signal wakes it at once.
+_POLL_S = 0.05
+
+# siginfo.si_code for a signal the kernel raised rather than one a process sent
+# with kill(2).  Python does not export SI_KERNEL and the value is Linux's.
+# Measured on this box: a pty's INTR character gives si_code=128 si_pid=0, and
+# an explicit kill() gives si_code=0 with the sender's pid.  That difference is
+# what lets this forward a stop without ever signalling a child twice - a
+# terminal's Ctrl-C reaches the whole foreground group, the child included.
+_SI_KERNEL = 0x80
 
 
 # ru_maxrss is kilobytes on Linux and bytes on macOS (getrusage(2)).  Every box
@@ -45,32 +66,80 @@ class MeasureError(Exception):
     """The command could not be run at all, as opposed to running and failing."""
 
 
+def _forward(info, pid, already):
+    """Pass one stop signal on to the child, unless it has already had it.
+
+    `info` is the siginfo sigtimedwait returned.  A signal the kernel raised -
+    a terminal's Ctrl-C, which goes to every process in the foreground group -
+    has reached the child on its own, and sending a second one would cut short
+    a child that is shutting down cleanly.  One sent with kill(2) to this
+    process alone has not reached it, so it is forwarded, once per signal.
+    """
+    sig = info.si_signo
+    if info.si_code == _SI_KERNEL or sig in already:
+        return
+    already.add(sig)
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:               # it exited between wait and kill
+        pass
+
+
 def measure(argv):
     """Run argv, returning (exit status, peak RSS in KiB or None, wall seconds).
 
     The exit status follows the shell: 128+N for a command killed by signal N.
     Peak RSS is None where this platform's ru_maxrss unit is not known.
+
+    A stop signal aimed at this process is passed to the command and then
+    waited out, so that one arrives at one clean shutdown and one final
+    measurement rather than at a dead wrapper and a command still holding the
+    card.  Only the direct child is signalled: a command that forks further
+    children of its own is responsible for its own group, and this does not
+    reach them.
+
+    No signal handler is installed.  The stop signals are blocked for the
+    duration and read with sigtimedwait, so an importing caller's handlers are
+    untouched and its mask is restored before this returns, by whichever path
+    it returns.  A blocked signal that is never consumed here stays pending
+    and reaches the caller once the mask goes back.
     """
     if not argv:
         raise MeasureError("no command given")
     t0 = time.monotonic()
+    # Block before forking, so a signal arriving in the window between fork and
+    # the first wait cannot be lost: it stays pending and sigtimedwait finds it.
+    prior = signal.pthread_sigmask(signal.SIG_BLOCK, _STOP)
     try:
-        pid = os.fork()
-    except OSError as e:                                  # pragma: no cover
-        raise MeasureError("fork failed: %s" % e)
-    if pid == 0:
-        # The child.  Anything that goes wrong here must not return into the
-        # caller's code, so failures exit directly with the shell's conventions.
         try:
-            os.execvp(argv[0], argv)
-        except FileNotFoundError:
-            os._exit(127)
-        except PermissionError:
-            os._exit(126)
-        except OSError:
-            os._exit(126)
-        os._exit(127)                                     # pragma: no cover
-    _, status, usage = os.wait4(pid, 0)
+            pid = os.fork()
+        except OSError as e:                              # pragma: no cover
+            raise MeasureError("fork failed: %s" % e)
+        if pid == 0:
+            # The child.  Restore the inherited mask first: a command that
+            # started with SIGTERM blocked would ignore the stop this wrapper
+            # forwards, which is the opposite of the point.
+            try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, prior)
+                os.execvp(argv[0], argv)
+            except FileNotFoundError:
+                os._exit(127)
+            except PermissionError:
+                os._exit(126)
+            except OSError:
+                os._exit(126)
+            os._exit(127)                                 # pragma: no cover
+        forwarded = set()
+        while True:
+            info = signal.sigtimedwait(_STOP, _POLL_S)
+            if info is not None:
+                _forward(info, pid, forwarded)
+                continue            # drain every signal before waiting again
+            done, status, usage = os.wait4(pid, os.WNOHANG)
+            if done == pid:
+                break
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, prior)
     wall = time.monotonic() - t0
     if os.WIFSIGNALED(status):
         code = 128 + os.WTERMSIG(status)
