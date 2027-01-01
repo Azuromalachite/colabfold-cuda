@@ -2183,6 +2183,7 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
   }
   int step = width;
 #if LF_TRI_TAIL128_SM80
+  bool reserve128 = false;
   // Keep the buffers at their fitted width. Change only the rectangles,
   // not the projection of b or the space available to normalize a.
   if (width < n && C == 320 && PAIR16 && SCRATCH_DIRECT && mg::WORLD == 1 &&
@@ -2193,9 +2194,18 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
       // Clamping to the old width keeps its 8-row alignment and capacity.
       const int even = ((np - 1) / pieces / 16 + 1) * 16;
       step = std::min(width, even);
+      reserve128 = np / pieces >= 128 && np - (pieces - 1) * step < 128;
     }
   }
 #endif
+  auto takeRows = [&](int k0, int hi) {
+#if LF_TRI_TAIL128_SM80
+    // Only in the single-card case (hi == np). Take the usual step until
+    // doing so would leave fewer than 128 rows per remaining product.
+    if (reserve128) return std::min(step, hi - k0 - 128 * ((n - 1 - k0) / step));
+#endif
+    return std::min(step, hi - k0);
+  };
   const float* lnS = W(pre + ".leftNormInputScale"); const float* lnO = W(pre + ".leftNormInputOffset");
   wideTriWidths(C, [&](auto cw) {
     constexpr int CC = decltype(cw)::value, WO = 4;
@@ -2206,8 +2216,8 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
         widegemm80::runBlockedB<CC, __nv_bfloat16>(pair, mask, lnS, lnO, wBlk, t2, (size_t)width * np, b, n, np, cs, false, K);
         const size_t xLnRows = ((size_t)width * (size_t)np * (size_t)K) / (size_t)C;
         int lo, hi; mg::myShare(pair, np, 8, lo, hi);        // (multi-GPU: this rank's blocks)
-        for (int k0 = lo; k0 < std::min(hi, n); k0 += step) {
-          int w = std::min(step, hi - k0);
+        for (int k0 = lo, w = 0; k0 < std::min(hi, n); k0 += w) {
+          w = takeRows(k0, hi);
           RectMap rm = outgoing ? RectMap{k0, np, 0, (size_t)w * np} : RectMap{0, w, k0, (size_t)np * w};
           widegemm80::runBlockedAT2<CC, __nv_bfloat16>(pair, mask, lnS, lnO, wBlk, reinterpret_cast<half*>(prod), xLnRows, a, t2, n, np, false, rm.i0, rm.J, rm.j0, rm.size, K);
           if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, w, np, alpha, b, np, cs, a, np, rm.size, prod, np, rm.size, K);
@@ -2225,8 +2235,8 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
     RectMap rmWhole{}; if (K < C) rmWhole.ab1 = K / 8;
     in(rmWhole, cs, nullptr, b, nullptr);
     int lo, hi; mg::myShare(pair, np, 8, lo, hi);        // (multi-GPU: this rank's blocks)
-    for (int k0 = lo; k0 < std::min(hi, n); k0 += step) {
-      int w = std::min(step, hi - k0);
+    for (int k0 = lo, w = 0; k0 < std::min(hi, n); k0 += w) {
+      w = takeRows(k0, hi);
       RectMap rm = outgoing ? RectMap{k0, np, 0, (size_t)w * np} : RectMap{0, w, k0, (size_t)np * w};
       RectMap rmIn = rm; if (K < C) rmIn.ab1 = K / 8;
       in(rmIn, rm.size, a, nullptr, t2);
