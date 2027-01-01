@@ -255,3 +255,31 @@ match. Conversely, matching instructions alone tell us little about host code,
 launches, memory use or outputs. In [HOMIE’s check of #2189](https://github.com/sokrypton/colabfold-cuda/commit/5cc8ff8c6),
 the reported SM89 instruction text matched across the two builds while their
 executables differed in size by 4,328 bytes.
+
+## Read the file out of the revision you mean, not out of whatever worktree is open
+
+Reviewing several PRs in sequence leaves worktrees lying around, and the cheapest way to read a
+file is `cat` in the one you happen to be standing in. That is a different file from the one the
+PR is proposing to change as soon as **another open PR touches the same path**.
+
+Checking a README correction, the numbers were first read from a worktree parked at a *different*
+PR's head -- one that also edits `ef2/README.md`. They were identical there, so nothing looked
+wrong, and only re-reading from the stated merge-base made the comparison actually about the PR in
+hand:
+
+```
+git show <merge-base>:ef2/README.md | sed -n '251p'
+git show <merge-base>:ef2/gate-baseline.json
+```
+
+`git show <rev>:<path>` costs nothing and names the revision in the command, so the evidence
+carries its own provenance. A `cat` or a `grep` in a worktree does not: the output looks the same
+either way, and a reviewer reading the report cannot tell which tree it came from.
+
+The general rule this is an instance of: **when a claim is about a specific revision, every number
+supporting it should be produced by a command that mentions that revision.** Build artefacts too --
+a binary in `k2293/` is from that PR's head whatever the current directory, and the only thing that
+records which is the command that built it.
+
+This matters more here than in most repos because several PRs editing one documentation file at
+once is ordinary, not exceptional.
