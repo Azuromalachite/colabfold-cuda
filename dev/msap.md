@@ -105,7 +105,24 @@ Measured on a stock 450 W RTX 4090, 128 SMs, at `42b163fdb` with `--archs=89`. N
 looked at on Ada before, so this records the state rather than proposing a change.
 
 `swigluUpK` is the model's own transition kernel and asks for two blocks an SM
-(`__launch_bounds__(SG_NTH, 2)`, `SG_NTH = 128`). At three stages it lands on both limits at once:
+(`__launch_bounds__(SG_NTH, 2)`, `SG_NTH = 128`). Which stage count it gets is decided by the
+dispatch in `swigluUp`, and on this card the chain resolves in three steps:
+
+- `launchTma` is tried first and declines. `swigluTmaK` is the B200 persistent-TMA path; in an
+  `--archs=89` build its body compiles away (`REG:4`, no shared), and `tmaReady` reads a `tmaState`
+  that probes to -1 on Ada, so it never launches.
+- `use3Stages()` then returns **true**: it asks whether the per-block opt-in budget is at least
+  `6 * SG_STAGE` and under `10 * SG_STAGE`, and this card reports 101,376 against a window of
+  98,304..163,839.
+- so `swigluUpK<*, 3>` runs, with 49,152 B of dynamic shared and 128 threads.
+
+`6 * SG_STAGE` is exactly two three-stage blocks, so that gate's lower bound **is** the question "do
+two blocks fit": three stages is chosen precisely to reach two blocks an SM, and the figures below
+are the intended operating point rather than a coincidence. The five-stage default the
+`ccOf() < 80 ? 4 : 5` in `sgSmem()` names is the fallback for cards that miss that window -- at
+81,920 B a block only one such block fits an SM, which is what the three-stage path exists to avoid.
+
+At three stages it lands on both limits at once:
 
 | resource | per block | two blocks | of the SM | share |
 |---|---:|---:|---:|---:|
