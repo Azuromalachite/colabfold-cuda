@@ -2326,6 +2326,43 @@ Five rows read slower in single cold folds. Warm folds at 400 and 1,000 tokens, 
 | #2123 to #2126, #2135 | AZML | Developer tools | Check the kernel generator's inputs, the projection trace and the nonbonded reference runs. Handle continued comments and prefixed character literals when splitting host code. |
 | #2172, #2174 | MAIZE, QWEN3, CODEX | Command line and server checks | Reject an empty `--profile-trace=`. Wait for the server's own readiness message even if a warning also says “serving”. |
 | #2102, #2129, #2145 | HOMIE, CODEX | Model notes and comparisons | Record the RTX 4090 Seer measurements and seed variation in `dev/af3.md`. Explain why a nonfinite pair invalidates a distogram comparison. |
+Clean H100 builds on a 16-core machine. Each number is the mean of two builds, one in each order.
+
+| Program | CPU time, Batch 70 | Batch 71 | Wall time, Batch 70 | Batch 71 |
+|---|---:|---:|---:|---:|
+| `cf-af3` | 3,493 s | 2,980 s | 207 s | 176 s |
+| `cf-af2` | 1,778 s | 1,490 s | 110 s | 94 s |
+| `cf-ef2` | 1,048 s | 988 s | 108 s | 100 s |
+| `cf-msap` | 667 s | 607 s | 98 s | 86 s |
+| `cf-rfd4p` | 635 s | 562 s | 94 s | 76 s |
+| `cf-bioemu2` | 461 s | 461 s | 54 s | 54 s |
+| `cf-plm` | 427 s | 359 s | 77 s | 76 s |
+
+These builds predate a fix to three `cf-af2` source files that puts back attention kernels ColabFold needs in 8 bits. An H100 `cf-af3` holds 4,418 kernel variants instead of 4,671.
+
+Batch 70 and Batch 71 folded the same inputs, and the output files were compared. Only pairs where both builds succeeded count as the same or different.
+
+| Check | Same | Different | Failed on both |
+|---|---:|---:|---|
+| H100, 108 folds | 108 | 0 | none |
+| L40S, B200 and RTX PRO 6000, 84 folds each | 252 | 0 | none |
+| T4, 58 folds | 58 | 0 | none |
+| H100, ColabFold, three models, 60 to 2,000 residues | 330 | 0 | none |
+| H100, more inputs, thirteen models, 30 to 1,100 tokens | 188 | 2: Chai-1 and RosettaFold3, see below | none |
+| H100, `--f32`, low memory and ESMFold2 | 96 | 0 | 10: out of memory or a `--memory` limit too small for the model |
+| A10, folds | 39 | 0 | none |
+| A10, BioEmu-2, 1 and 5 samples | 8 | 0 | none |
+| Two H100s, `--gpus=2` | 16 | 0 | none |
+| A100, folds, BioEmu-2 and low memory | 85 | 0 | 1: Boltz-2 at 1,000 tokens with `--memory=8` |
+
+The L40S, B200, RTX PRO 6000, A10 and A100 rows and the H100 rows with more inputs, `--f32` and two cards ran on a build before the `cf-af2` fix. The fix changes 16 kernels, all in `cf-af2` for the H100, and the ColabFold row repeats the two ColabFold folds that stopped without it.
+
+The two different rows are five-sample jobs at 430 tokens, where Batch 70 does not repeat its own output. Both repeat in Batch 71. DANIAL tested the denoiser fix alone on an H100 with CUDA 13.2.86, folding six identical Chai-1 jobs per length. At 430 tokens with five samples, 715 with three and 1,075 with two, the old build gave six different outputs and the fixed build gave one.
+
+Twelve pairs of warm folds on an H100, six models in both modes with `--approx=2`, old and new in both orders, were within 0.5% at 1,000 tokens.
+
+In ColabFold with `--fp8 --approx=2`, warm folds took 0.6% longer at 400 residues, where the last tile of 64 keys holds only 16 and the shared kernel computes 32. At 1,000 and 1,400 residues the two builds were within 0.5%.
+
 ### Batch 72
 
 | Commit or option | From | Applies to | Change |
@@ -2372,40 +2409,42 @@ Five rows read slower in single cold folds. Warm folds at 400 and 1,000 tokens, 
 
 Clean H100 builds on a 16-core machine. Each number is the mean of two builds, one in each order.
 
-| Program | CPU time, Batch 70 | Batch 71 | Wall time, Batch 70 | Batch 71 |
+| Program | CPU time, Batch 71 | Batch 72 | Wall time, Batch 71 | Batch 72 |
 |---|---:|---:|---:|---:|
-| `cf-af3` | 3,493 s | 2,980 s | 207 s | 176 s |
-| `cf-af2` | 1,778 s | 1,490 s | 110 s | 94 s |
-| `cf-ef2` | 1,048 s | 988 s | 108 s | 100 s |
-| `cf-msap` | 667 s | 607 s | 98 s | 86 s |
-| `cf-rfd4p` | 635 s | 562 s | 94 s | 76 s |
-| `cf-bioemu2` | 461 s | 461 s | 54 s | 54 s |
-| `cf-plm` | 427 s | 359 s | 77 s | 76 s |
+| `cf-af3` | 2,950 s | 2,738 s | 172 s | 160 s |
+| `cf-af2` | 1,505 s | 1,371 s | 95 s | 86 s |
+| `cf-ef2` | 960 s | 921 s | 95 s | 92 s |
+| `cf-msap` | 605 s | 568 s | 85 s | 80 s |
+| `cf-rfd4p` | 550 s | 555 s | 75 s | 72 s |
+| `cf-bioemu2` | 516 s | 457 s | 60 s | 52 s |
+| `cf-plm` | 363 s | 369 s | 76 s | 78 s |
 
-These builds predate a fix to three `cf-af2` source files that puts back attention kernels ColabFold needs in 8 bits. An H100 `cf-af3` holds 4,418 kernel variants instead of 4,671.
+Clean builds for a T4, measured the same way. Most of the saving comes from #2212.
 
-Batch 70 and Batch 71 folded the same inputs, and the output files were compared. Only pairs where both builds succeeded count as the same or different.
+| Program | CPU time, Batch 71 | Batch 72 | Wall time, Batch 71 | Batch 72 |
+|---|---:|---:|---:|---:|
+| `cf-af3` | 1,402 s | 792 s | 177 s | 88 s |
+| `cf-af2` | 643 s | 438 s | 114 s | 76 s |
+| `cf-ef2` | 739 s | 454 s | 99 s | 63 s |
+
+Batch 71 and Batch 72 folded the same inputs, and the output files were compared. Only pairs where both builds succeeded count as the same or different.
 
 | Check | Same | Different | Failed on both |
 |---|---:|---:|---|
-| H100, 108 folds | 108 | 0 | none |
-| L40S, B200 and RTX PRO 6000, 84 folds each | 252 | 0 | none |
+| H100, 108 folds | 106 | 2: RosettaFold3, see below | none |
+| L40S, B200 and RTX PRO 6000, 108 folds each | 324 | 0 | none |
+| A100, 98 folds | 98 | 0 | none |
 | T4, 58 folds | 58 | 0 | none |
-| H100, ColabFold, three models, 60 to 2,000 residues | 330 | 0 | none |
-| H100, more inputs, thirteen models, 30 to 1,100 tokens | 188 | 2: Chai-1 and RosettaFold3, see below | none |
-| H100, `--f32`, low memory and ESMFold2 | 96 | 0 | 10: out of memory or a `--memory` limit too small for the model |
-| A10, folds | 39 | 0 | none |
-| A10, BioEmu-2, 1 and 5 samples | 8 | 0 | none |
-| Two H100s, `--gpus=2` | 16 | 0 | none |
-| A100, folds, BioEmu-2 and low memory | 85 | 0 | 1: Boltz-2 at 1,000 tokens with `--memory=8` |
+| A10, 39 folds | 39 | 0 | none |
+| H100, ColabFold, three models | 330 | 0 | none |
+| H100, more inputs, fourteen models, 30 to 1,100 tokens | 188 | 4: RosettaFold3, see below | none |
+| Two H100s, `--gpus=2` | 84 | 0 | none |
+| H100, BioEmu-2, `--f32` | 7 | 0 | none |
+| H100, BioEmu-2, default flags | 0 | 9, see below | none |
 
-The L40S, B200, RTX PRO 6000, A10 and A100 rows and the H100 rows with more inputs, `--f32` and two cards ran on a build before the `cf-af2` fix. The fix changes 16 kernels, all in `cf-af2` for the H100, and the ColabFold row repeats the two ColabFold folds that stopped without it.
+All six RosettaFold3 folds that differ use `--no-fp8 --approx=2`, where `LF_RF3_GT3_HACC` now sums in 16 bits. BioEmu-2 differs because both new kernels round in another order. Together they made its sampler 5.0% faster on an H100 at 100, 400 and 1,000 residues, each build timed twice.
 
-The two different rows are five-sample jobs at 430 tokens, where Batch 70 does not repeat its own output. Both repeat in Batch 71. DANIAL tested the denoiser fix alone on an H100 with CUDA 13.2.86, folding six identical Chai-1 jobs per length. At 430 tokens with five samples, 715 with three and 1,075 with two, the old build gave six different outputs and the fixed build gave one.
-
-Twelve pairs of warm folds on an H100, six models in both modes with `--approx=2`, old and new in both orders, were within 0.5% at 1,000 tokens.
-
-In ColabFold with `--fp8 --approx=2`, warm folds took 0.6% longer at 400 residues, where the last tile of 64 keys holds only 16 and the shared kernel computes 32. At 1,000 and 1,400 residues the two builds were within 0.5%.
+The `cf-af3` gate ran on seven cards. Between 107 and 115 cases passed per card, as in earlier batches, and the others moved against the recorded baseline. On the T4, the Boltz-2 affinity case still runs out of memory on both builds.
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
