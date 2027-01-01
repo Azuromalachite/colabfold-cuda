@@ -115,6 +115,13 @@ file can interleave different builds and make a change of settings look
 like timing noise. Keep the header with the observations, including the
 first call, the warm calls and the order of the two arms (ABBA or BAAB).
 
+Report the sample count, median and mean including slow calls. Keep the
+individual times. In [HOMIE’s RTX 4090 comparison](https://github.com/sokrypton/colabfold-cuda/pull/2275#issuecomment-8284438623)
+the median time for diffusion fell from 73.5 to 62.6 ms. Two of the 50 INT8
+calls took 77.6 and 77.9 ms, longer than any of the 50 E4M3 calls. The first
+six INT8 measurements missed both. Two calls tell us little about how often
+the slowdown recurs or what causes it.
+
 Record the UTC start, GPU, power limit, model, input identity, token count,
 full flags and relevant environment settings. For each arm keep the CUDA
 and cpp revisions used at build time, any local changes, the build options
