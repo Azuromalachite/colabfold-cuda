@@ -7040,6 +7040,10 @@ inline LF_TLS bool DT_FORK_PLAN = false;      // (the captured steps of this fol
 #if LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include "dtf16_12host.cuh"
 #endif
+#include "dtf8_12.h"
+#if LF_DT_F8_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+#include "dtf8_12host.cuh"
+#endif
 #include "mx8diff12.h"
 #if LF_MXFP8_DIFF_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include "mx8diff12host.cuh"
@@ -7371,9 +7375,19 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
         if (sc > 0.f) {
         condE8K<<<blocks(ne / 8), 256, 0, STREAM>>>(ADA_RAW ? condT : cn, condT, c8, c8 + ne, (size_t)held, Ca, Kp, sc);
-        if (part & 1) fp8GemmTN(ldn, (int)held, Kp, 1.f / (sc * wn8.second), wn8.first, Kp, 0, c8, Kp, 0, gNorm, ldn, 0, 1, CUDA_R_16F);
+        if (part & 1) {
+#if LF_DT_F8_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+          if (!dtf8_12::runGemm(c8, wn8.first, gNorm, held, Kp, ldn, 1.f / (sc * wn8.second)))
+#endif
+            fp8GemmTN(ldn, (int)held, Kp, 1.f / (sc * wn8.second), wn8.first, Kp, 0, c8, Kp, 0, gNorm, ldn, 0, 1, CUDA_R_16F);
+        }
         else linear<T, T>(ADA_RAW ? at(condT, Ca) : at(cn, Ca), at(gNorm, ldn), held, Ca, ldn, tc.wNorm);
-        if (part & 2) fp8GemmTN(ldr, (int)held, Kp, 1.f / (sc * wr8.second), wr8.first, Kp, 0, c8 + ne, Kp, 0, gRaw, ldr, 0, 1, CUDA_R_16F);
+        if (part & 2) {
+#if LF_DT_F8_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+          if (!dtf8_12::runGemm(c8 + ne, wr8.first, gRaw, held, Kp, ldr, 1.f / (sc * wr8.second)))
+#endif
+            fp8GemmTN(ldr, (int)held, Kp, 1.f / (sc * wr8.second), wr8.first, Kp, 0, c8 + ne, Kp, 0, gRaw, ldr, 0, 1, CUDA_R_16F);
+        }
         else linear<T, T>(at(condT, Ca), at(gRaw, ldr), held, Ca, ldr, tc.wRaw);
         }
         cond8 = sc > 0.f;
@@ -8249,7 +8263,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         auto& w8 = qkvPacked8[wPtr];
 #endif
         if (!w8.first) packDenW8(w8, wPtr, C, NQ, false);
-        fp8GemmTN(NQ, (int)grows, C, 1.f / (qkv8Sc * w8.second), w8.first, C, 0, x8, C, 0, qkvg, NQ, 0, 1, CUDA_R_16F);
+#if LF_DT_F8_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        if (!dtf8_12::runGemm(x8, w8.first, qkvg, grows, C, NQ, 1.f / (qkv8Sc * w8.second)))
+#endif
+          fp8GemmTN(NQ, (int)grows, C, 1.f / (qkv8Sc * w8.second), w8.first, C, 0, x8, C, 0, qkvg, NQ, 0, 1, CUDA_R_16F);
       }
     } else if (qkvOnly) {
 #if LF_CHAI_QKV_NOGATE
@@ -8739,8 +8756,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           dgemm90::runZy8(o8, w8.first, att, (int)grows, Wd, outAlpha);
         else if (dgemm90::useFp8Out((int)grows, Wd, C))
           dgemm90::runFp8Out(o8, w8.first, att, (int)grows, outAlpha, !qkvOnly);
-        else
-          fp8GemmTN(C, (int)grows, Wd, outAlpha, w8.first, Wd, 0, o8, Wd, 0, att, C, 0, 1, CUDA_R_16F);
+        else {
+#if LF_DT_F8_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+          if (!dtf8_12::runGemm(o8, w8.first, att, grows, Wd, C, outAlpha))
+#endif
+            fp8GemmTN(C, (int)grows, Wd, outAlpha, w8.first, Wd, 0, o8, Wd, 0, att, C, 0, 1, CUDA_R_16F);
+        }
       }
     } else if (grows) {
       bool oDone = false;
@@ -8857,14 +8878,30 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           upsw90::run3(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale);
           upSw90Done = true;
         } else {
-          const int N = up ? 3 * I : 2 * I;
-          static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
-          static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
-          (void)hook;
-          const half* wu = Wh(w1);
-          auto& w8 = packed8[wu];
-          if (!w8.first) packDenW8(w8, wu, C, N, false);
-          fp8GemmTN(N, (int)grows, C, 1.f / (adaln8Scale() * w8.second), w8.first, C, 0, tn8, C, 0, wide, N, 0, 1, CUDA_R_16F);
+          bool dtf8UpDone = false;
+#if LF_DT_F8_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+          if (I == 1536 && krows >= 64 && !tok
+#if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
+              && !useRht64G
+#endif
+              && dtf8_12::runUpSwiglu(tn8, w1, reinterpret_cast<uint8_t*>(gated), (size_t)krows, C, I, up, adaln8Scale(), downScale)) {
+            upSw90Done = true;
+            dtf8UpDone = true;
+          }
+#endif
+          if (!dtf8UpDone) {
+            const int N = up ? 3 * I : 2 * I;
+            static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
+            static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+            (void)hook;
+            const half* wu = Wh(w1);
+            auto& w8 = packed8[wu];
+            if (!w8.first) packDenW8(w8, wu, C, N, false);
+#if LF_DT_F8_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+            if (!dtf8_12::runGemm(tn8, w8.first, wide, grows, C, N, 1.f / (adaln8Scale() * w8.second)))
+#endif
+              fp8GemmTN(N, (int)grows, C, 1.f / (adaln8Scale() * w8.second), w8.first, C, 0, tn8, C, 0, wide, N, 0, 1, CUDA_R_16F);
+          }
         }
         up8 = true;
       }
@@ -9212,8 +9249,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             dgemm90::runZy8(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, I, downAlpha);
           else if (dgemm90::useFp8Down((int)grows, I, C))
             dgemm90::runFp8Down(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, (int)grows, downAlpha);
-          else
-            fp8GemmTN(C, (int)grows, I, downAlpha, w8.first, I, 0, gated, I, 0, proj, C, 0, 1, CUDA_R_16F);
+          else {
+#if LF_DT_F8_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+            if (!dtf8_12::runGemm(reinterpret_cast<const uint8_t*>(gated), w8.first, proj, grows, I, C, downAlpha))
+#endif
+              fp8GemmTN(C, (int)grows, I, downAlpha, w8.first, I, 0, gated, I, 0, proj, C, 0, 1, CUDA_R_16F);
+          }
           down8 = true;
         }
       }
