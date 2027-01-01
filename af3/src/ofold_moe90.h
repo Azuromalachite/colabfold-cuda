@@ -18,6 +18,20 @@
 #error "LF_OFOLD_MOE90 must be 0 or 1"
 #endif
 
+// Default-OFF Hopper compact 16-bit YbS16 (int16 + per-64-col float scale) Down-projection extension.
+#ifndef LF_OFOLD_MOE90_S16
+#define LF_OFOLD_MOE90_S16 0
+#endif
+#if LF_OFOLD_MOE90_S16 != 0 && LF_OFOLD_MOE90_S16 != 1
+#error "LF_OFOLD_MOE90_S16 must be 0 or 1"
+#endif
+#ifndef LF_OFOLD_MOE90_S16_ENV
+#define LF_OFOLD_MOE90_S16_ENV 0
+#endif
+#if LF_OFOLD_MOE90_S16_ENV != 0 && LF_OFOLD_MOE90_S16_ENV != 1
+#error "LF_OFOLD_MOE90_S16_ENV must be 0 or 1"
+#endif
+
 #if LF_OFOLD_MOE90
 namespace ofo {
 namespace moe90 {
@@ -49,6 +63,25 @@ bool tryGroupedDown(int bm, bool tileX,
                     const half* W3, long long wStride,
                     int N, int K, const int* tileExpert, const int* nTiles,
                     unsigned tiles, float* out, cudaStream_t stream);
+
+#if LF_OFOLD_MOE90_S16
+// Returns true iff Hopper sm_90a compact YbS16 Down kernels are ready and enabled.
+bool s16Active();
+
+// Preflight check before allocating compact YbS16 scratch buffers for an OFold MoE call.
+bool canUseDownS16(size_t P, int C, int Hd, const void* w3Ptr);
+
+// Hopper-tuned monotonic BM for compact YbS16 Down (always 64 or 128; 128 only when C % 128 == 0).
+int chooseDownS16BM(size_t np, int C, int Hd);
+
+// Hopper WGMMA Down-projection grouped GEMM writing compact int16_t YbS16 + per-64-col float yScale.
+// Returns true if dispatched on Hopper WGMMA; false if preconditions are not satisfied.
+bool tryGroupedDownS16(int bm, bool tileX,
+                       const half* Hb, const int* slotPos,
+                       const half* W3, long long wStride,
+                       int N, int K, const int* tileExpert, const int* nTiles,
+                       unsigned tiles, int16_t* outS16, float* yScale, cudaStream_t stream);
+#endif
 
 }  // namespace moe90
 }  // namespace ofo

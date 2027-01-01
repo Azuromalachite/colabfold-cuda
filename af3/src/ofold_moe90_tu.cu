@@ -182,6 +182,18 @@ __device__ __forceinline__ void stepDownWgmma64(float (&acc)[32], uint32_t aLo, 
   wgmma_f16_n64<96, 96, 1>(acc, aLo, dHi, bLo, dHi);
   wgmma_commit();
 }
+
+#if LF_OFOLD_MOE90_S16
+__device__ __forceinline__ uint32_t absBitsF32_90(float v) {
+  return __float_as_uint(v) & 0x7fffffffu;
+}
+
+__device__ __forceinline__ uint32_t packS16x2_90(float a, float b) {
+  const uint32_t b0 = __float_as_uint(__fadd_rn(fminf(S16_MAX_Q, fmaxf(-S16_MAX_Q, a)), 12582912.f));
+  const uint32_t b1 = __float_as_uint(__fadd_rn(fminf(S16_MAX_Q, fmaxf(-S16_MAX_Q, b)), 12582912.f));
+  return __byte_perm(b0, b1, 0x5410);
+}
+#endif
 #endif
 
 // Hopper WGMMA Up+Gate+SiLU grouped GEMM:
@@ -552,6 +564,241 @@ groupedDown90K(const half* __restrict__ Hb, const int* __restrict__ slotPos,
 #endif
 }
 
+#if LF_OFOLD_MOE90_S16
+// Hopper WGMMA Down-projection grouped GEMM with exact per-64-col compact YbS16 epilogue:
+//   outS16[slot, n] = round_rn_clamp(val * (32767 / amax_64)), yScale[slot, n >> 6] = amax_64 / 32767
+// Matches groupedDown80F16S16W6K + combine80S16W6K format bit-for-bit, with register-direct 4-lane
+// quad absmax reduction, 0-bank-conflict swizzled int16 SMEM staging, and coalesced STG.128 writes.
+template <int BM, int BN, int STAGES, bool TILE_X>
+__global__ void __launch_bounds__(DownS16SmemLayout<BM, BN, STAGES>::NTHR,
+                                  DownS16SmemLayout<BM, BN, STAGES>::MIN_BLOCKS)
+groupedDown90S16K(const half* __restrict__ Hb, const int* __restrict__ slotPos,
+                  const half* __restrict__ W3, long long wStride, int N, int K,
+                  const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
+                  int16_t* __restrict__ outS16, float* __restrict__ yScale) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  using L = DownS16SmemLayout<BM, BN, STAGES>;
+  constexpr int NTHR = L::NTHR;
+  constexpr int R_STEP = L::R_STEP;
+  constexpr int PA = L::PA;
+  constexpr int PB = L::PB;
+  constexpr uint32_t SA_B = L::SA_B;
+  constexpr uint32_t STAGE_B = L::STAGE_B;
+  constexpr uint32_t RING_B = L::RING_B;
+  constexpr uint32_t PASS_B = static_cast<uint32_t>(R_STEP * 128);
+
+  const int tile = TILE_X ? static_cast<int>(blockIdx.x) : static_cast<int>(blockIdx.y);
+  const int nTile = TILE_X ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.x);
+  const int n0 = nTile * BN;
+  if (tile >= *nTiles) return;
+  const int e = tileExpert[tile];
+  const half* w3 = W3 + static_cast<long long>(e) * wStride;
+
+  extern __shared__ __align__(1024) uint8_t dynSmem[];
+  int* rows = reinterpret_cast<int*>(dynSmem + L::ROWS_OFF);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid < BM) {
+    rows[tid] = slotPos[static_cast<size_t>(tile) * static_cast<size_t>(BM) + static_cast<size_t>(tid)];
+  }
+  __syncthreads();
+
+  const uint32_t smBase = su32(dynSmem);
+  const int kc = K >> 6;
+  const uint32_t r0 = static_cast<uint32_t>(tid >> 3);
+  const uint32_t c16 = static_cast<uint32_t>(tid & 7);
+  const size_t c8 = static_cast<size_t>(c16) << 3;
+  const uint32_t dBase = smBase + swz128Chunk16(r0, c16);
+
+  uint32_t okAMask = 0u;
+#pragma unroll
+  for (int p = 0; p < PA; ++p) {
+    if (rows[r0 + static_cast<uint32_t>(p * R_STEP)] >= 0) okAMask |= (1u << p);
+  }
+  uint32_t okBMask = 0u;
+#pragma unroll
+  for (int p = 0; p < PB; ++p) {
+    if (n0 + static_cast<int>(r0) + p * R_STEP < N) okBMask |= (1u << p);
+  }
+
+  const size_t hbRowBase = (static_cast<size_t>(tile) * static_cast<size_t>(BM) + static_cast<size_t>(r0)) *
+                           static_cast<size_t>(K) + c8;
+  const size_t wRowBase = static_cast<size_t>(n0 + static_cast<int>(r0)) * static_cast<size_t>(K) + c8;
+  const size_t rowStep = static_cast<size_t>(R_STEP) * static_cast<size_t>(K);
+
+  auto nextOff = [](uint32_t o) -> uint32_t {
+    o += STAGE_B;
+    return (o == RING_B) ? 0u : o;
+  };
+  auto issue = [&](uint32_t stByte, int k) {
+    const size_t kOff = static_cast<size_t>(k) * static_cast<size_t>(BK);
+    const uint32_t dA = dBase + stByte;
+    const uint32_t dB = dA + SA_B;
+#pragma unroll
+    for (int p = 0; p < PA; ++p) {
+      const bool ok = ((okAMask >> p) & 1u) != 0u;
+      cp16(dA + static_cast<uint32_t>(p) * PASS_B,
+           ok ? (Hb + hbRowBase + static_cast<size_t>(p) * rowStep + kOff) : Hb, ok);
+    }
+#pragma unroll
+    for (int p = 0; p < PB; ++p) {
+      const bool ok = ((okBMask >> p) & 1u) != 0u;
+      cp16(dB + static_cast<uint32_t>(p) * PASS_B,
+           ok ? (w3 + wRowBase + static_cast<size_t>(p) * rowStep + kOff) : w3, ok);
+    }
+  };
+
+  const int wg = (BM == 128) ? (tid >> 7) : 0;
+  const uint32_t aLo0 = wgmmaDescSw128Lo(smBase + static_cast<uint32_t>(wg) * 8192u);
+  const uint32_t bLo0 = wgmmaDescSw128Lo(smBase + SA_B);
+
+  constexpr int ACC_N = BN / 2;
+  float acc[ACC_N];
+
+  // Prologue: prefetch k=0 -> stage 0, k=1 -> stage 1.
+  issue(0u, 0);
+  cp_commit();
+  if (1 < kc) {
+    issue(STAGE_B, 1);
+  }
+  cp_commit();
+
+  // k = 0 (SD=0).
+  cp_wait<1>();
+  fence_proxy_async();
+  __syncthreads();
+  if constexpr (BN == 128) {
+    stepDownWgmma128<0>(acc, aLo0, bLo0);
+  } else {
+    stepDownWgmma64<0>(acc, aLo0, bLo0);
+  }
+  if (2 < kc) {
+    issue(2u * STAGE_B, 2);
+  }
+  cp_commit();
+
+  // Steady-state loop k = 1 .. kc - 1.
+  uint32_t rdOff = STAGE_B;
+  uint32_t wrOff = 0u;
+#pragma unroll 1
+  for (int k = 1; k < kc; ++k) {
+    cp_wait<1>();
+    fence_proxy_async();
+    __syncthreads();
+    const uint32_t rdQ = rdOff >> 4;
+    if constexpr (BN == 128) {
+      stepDownWgmma128<1>(acc, aLo0 + rdQ, bLo0 + rdQ);
+    } else {
+      stepDownWgmma64<1>(acc, aLo0 + rdQ, bLo0 + rdQ);
+    }
+    if (k + 2 < kc) {
+      wgmma_wait<1>();
+      __syncthreads();
+      issue(wrOff, k + 2);
+    }
+    cp_commit();
+    rdOff = nextOff(rdOff);
+    wrOff = nextOff(wrOff);
+  }
+
+  cp_wait<0>();
+  wgmma_wait<0>();
+  fence_acc(acc);
+  __syncthreads();
+
+  // Register-direct per-64-col absmax (4-lane quad shuffles) -> swizzled int16 SMEM + scale SMEM.
+  int16_t* epiS16 = reinterpret_cast<int16_t*>(dynSmem);
+  float* epiSc = reinterpret_cast<float*>(dynSmem + L::EPI_S16_B);
+  const int warpInWg = (tid >> 5) & 3;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const uint32_t rA = static_cast<uint32_t>(wg * 64 + warpInWg * 16 + g);
+  const uint32_t rB = rA + 8u;
+  constexpr int NG64 = L::NG64;
+#pragma unroll
+  for (int grp = 0; grp < NG64; ++grp) {
+    uint32_t muA = 0u;
+    uint32_t muB = 0u;
+#pragma unroll
+    for (int jj = 0; jj < 8; ++jj) {
+      const int j = grp * 8 + jj;
+      muA = max(muA, max(absBitsF32_90(acc[4 * j + 0]), absBitsF32_90(acc[4 * j + 1])));
+      muB = max(muB, max(absBitsF32_90(acc[4 * j + 2]), absBitsF32_90(acc[4 * j + 3])));
+    }
+    muA = max(muA, __shfl_xor_sync(0xffffffffu, muA, 1));
+    muA = max(muA, __shfl_xor_sync(0xffffffffu, muA, 2));
+    muB = max(muB, __shfl_xor_sync(0xffffffffu, muB, 1));
+    muB = max(muB, __shfl_xor_sync(0xffffffffu, muB, 2));
+
+    const bool badA = (muA >= S16_INF_BITS);
+    const float mxA = __uint_as_float(muA);
+    const bool finA = (!badA) && (muA > S16_MIN_ABS_BITS);
+    const float invSA = finA ? __fdiv_rn(S16_MAX_Q, mxA) : 0.f;
+    const float scA = badA ? __uint_as_float(S16_QNAN_BITS) : (finA ? (mxA * (1.f / S16_MAX_Q)) : 0.f);
+
+    const bool badB = (muB >= S16_INF_BITS);
+    const float mxB = __uint_as_float(muB);
+    const bool finB = (!badB) && (muB > S16_MIN_ABS_BITS);
+    const float invSB = finB ? __fdiv_rn(S16_MAX_Q, mxB) : 0.f;
+    const float scB = badB ? __uint_as_float(S16_QNAN_BITS) : (finB ? (mxB * (1.f / S16_MAX_Q)) : 0.f);
+
+    if (t == 0) {
+      epiSc[rA * static_cast<uint32_t>(NG64) + static_cast<uint32_t>(grp)] = scA;
+      epiSc[rB * static_cast<uint32_t>(NG64) + static_cast<uint32_t>(grp)] = scB;
+    }
+
+    const uint32_t grpOff = static_cast<uint32_t>(grp * 64);
+#pragma unroll
+    for (uint32_t jj = 0; jj < 8u; ++jj) {
+      const uint32_t j = static_cast<uint32_t>(grp * 8) + jj;
+      const uint32_t qA = finA ? packS16x2_90(acc[4u * j + 0u] * invSA, acc[4u * j + 1u] * invSA) : 0u;
+      const uint32_t qB = finB ? packS16x2_90(acc[4u * j + 2u] * invSB, acc[4u * j + 3u] * invSB) : 0u;
+      const uint32_t colSwz = grpOff + ((jj ^ static_cast<uint32_t>(g)) << 3) + (static_cast<uint32_t>(t) << 1);
+      *reinterpret_cast<uint32_t*>(&epiS16[rA * static_cast<uint32_t>(BN) + colSwz]) = qA;
+      *reinterpret_cast<uint32_t*>(&epiS16[rB * static_cast<uint32_t>(BN) + colSwz]) = qB;
+    }
+  }
+  __syncthreads();
+
+  // Coalesced 128-bit STG.128 to outS16[slot, n] and coalesced STG.64/32 to yScale[slot, g64].
+  constexpr int VPR = BN / 8;
+  constexpr int TOT_V = BM * VPR;
+  const size_t tileSlotBase = static_cast<size_t>(tile) * static_cast<size_t>(BM);
+  const bool fullN = (n0 + BN <= N);
+#pragma unroll
+  for (int q = tid; q < TOT_V; q += NTHR) {
+    const uint32_t r = static_cast<uint32_t>(q / VPR);
+    const uint32_t j = static_cast<uint32_t>(q % VPR);
+    const int c = static_cast<int>(j << 3);
+    if (rows[r] >= 0 && (fullN || n0 + c < N)) {
+      const uint32_t grpOff = (j & ~7u) << 3;
+      const uint32_t jjSwz = (j & 7u) ^ (r & 7u);
+      *reinterpret_cast<uint4*>(outS16 + (tileSlotBase + static_cast<size_t>(r)) * static_cast<size_t>(N) +
+                                static_cast<size_t>(n0 + c)) =
+          *reinterpret_cast<const uint4*>(&epiS16[r * static_cast<uint32_t>(BN) + grpOff + (jjSwz << 3)]);
+    }
+  }
+
+  const int numG64 = N >> 6;
+  const int g64Base = n0 >> 6;
+  if (tid < BM && rows[tid] >= 0) {
+    const size_t s = tileSlotBase + static_cast<size_t>(tid);
+    if constexpr (BN == 128) {
+      *reinterpret_cast<float2*>(yScale + s * static_cast<size_t>(numG64) + static_cast<size_t>(g64Base)) =
+          *reinterpret_cast<const float2*>(&epiSc[tid * 2]);
+    } else {
+      yScale[s * static_cast<size_t>(numG64) + static_cast<size_t>(g64Base)] = epiSc[tid];
+    }
+  }
+#else
+  (void)Hb; (void)slotPos; (void)W3; (void)wStride; (void)N; (void)K;
+  (void)tileExpert; (void)nTiles; (void)outS16; (void)yScale;
+  __trap();
+#endif
+}
+#endif  // LF_OFOLD_MOE90_S16
+
 namespace {
 
 // With the master switch on, build the two halves independently for comparisons.
@@ -579,6 +826,11 @@ struct TraceCounters {
   std::atomic<uint64_t> upShared64{0};
   std::atomic<uint64_t> down128{0};
   std::atomic<uint64_t> down64{0};
+#if LF_OFOLD_MOE90_S16
+  std::atomic<uint64_t> downS16_128{0};
+  std::atomic<uint64_t> downS16_64{0};
+  std::atomic<uint64_t> downS16Fallback{0};
+#endif
   std::atomic<uint64_t> upFallback{0};
   std::atomic<uint64_t> downFallback{0};
   ~TraceCounters() {
@@ -593,6 +845,29 @@ struct TraceCounters {
     const uint64_t dfb = downFallback.load(std::memory_order_relaxed);
     const uint64_t uTot = ur128 + ur64 + us128 + us64;
     const uint64_t dTot = d128 + d64;
+#if LF_OFOLD_MOE90_S16
+    const uint64_t ds128 = downS16_128.load(std::memory_order_relaxed);
+    const uint64_t ds64 = downS16_64.load(std::memory_order_relaxed);
+    const uint64_t dsfb = downS16Fallback.load(std::memory_order_relaxed);
+    std::fprintf(stderr,
+                 "[ofold-moe90] up90=%llu (routed128=%llu routed64=%llu shared128=%llu shared64=%llu) "
+                 "down90=%llu (bm128=%llu bm64=%llu) down90_s16=%llu (bm128=%llu bm64=%llu) "
+                 "fallback=(up=%llu down=%llu down_s16=%llu)\n",
+                 static_cast<unsigned long long>(uTot),
+                 static_cast<unsigned long long>(ur128),
+                 static_cast<unsigned long long>(ur64),
+                 static_cast<unsigned long long>(us128),
+                 static_cast<unsigned long long>(us64),
+                 static_cast<unsigned long long>(dTot),
+                 static_cast<unsigned long long>(d128),
+                 static_cast<unsigned long long>(d64),
+                 static_cast<unsigned long long>(ds128 + ds64),
+                 static_cast<unsigned long long>(ds128),
+                 static_cast<unsigned long long>(ds64),
+                 static_cast<unsigned long long>(ufb),
+                 static_cast<unsigned long long>(dfb),
+                 static_cast<unsigned long long>(dsfb));
+#else
     std::fprintf(stderr,
                  "[ofold-moe90] up90=%llu (routed128=%llu routed64=%llu shared128=%llu shared64=%llu) "
                  "down90=%llu (bm128=%llu bm64=%llu) fallback=(up=%llu down=%llu)\n",
@@ -606,6 +881,7 @@ struct TraceCounters {
                  static_cast<unsigned long long>(d64),
                  static_cast<unsigned long long>(ufb),
                  static_cast<unsigned long long>(dfb));
+#endif
   }
 };
 
@@ -643,6 +919,10 @@ bool streamCapturing(cudaStream_t stream) {
   }
   return cap != cudaStreamCaptureStatusNone;
 }
+
+#if LF_OFOLD_MOE90_S16
+std::atomic<int> s16State[64] = {};
+#endif
 
 }  // namespace
 
@@ -694,6 +974,18 @@ bool ready() {
       probeKernel90(groupedDown90K<64,  128, 3, true>,  Down64x128Layout::NTHR,  Down64x128Layout::TOTAL_B) &&
       probeKernel90(groupedDown90K<64,  64,  3, true>,  Down64x64Layout::NTHR,   Down64x64Layout::TOTAL_B);
 
+#if LF_OFOLD_MOE90_S16
+  if (ok) {
+    const bool s16Ok =
+        probeKernel90(groupedDown90S16K<128, 128, 3, false>, DownS16_128x128Layout::NTHR, DownS16_128x128Layout::TOTAL_B) &&
+        probeKernel90(groupedDown90S16K<128, 128, 3, true>,  DownS16_128x128Layout::NTHR, DownS16_128x128Layout::TOTAL_B) &&
+        probeKernel90(groupedDown90S16K<64,  128, 3, true>,  DownS16_64x128Layout::NTHR,  DownS16_64x128Layout::TOTAL_B) &&
+        probeKernel90(groupedDown90S16K<64,  64,  3, true>,  DownS16_64x64Layout::NTHR,   DownS16_64x64Layout::TOTAL_B);
+    s16State[dev].store(s16Ok ? 1 : -1, std::memory_order_release);
+  } else {
+    s16State[dev].store(-1, std::memory_order_release);
+  }
+#endif
   state[dev].store(ok ? 1 : -1, std::memory_order_release);
   if (ok && kTrace) (void)trace();
   return ok;
@@ -825,6 +1117,83 @@ bool tryGroupedDown(int bm, bool tileX,
   if (kTrace) trace().downFallback.fetch_add(1u, std::memory_order_relaxed);
   return false;
 }
+
+#if LF_OFOLD_MOE90_S16
+bool s16Active() {
+  if (!kDown || !s16EnvEnabled() || !ready()) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return s16State[dev].load(std::memory_order_acquire) > 0;
+}
+
+bool canUseDownS16(size_t P, int C, int Hd, const void* w3Ptr) {
+  return s16Active() && eligibleDownS16Call(P, C, Hd, isAligned16Ptr(w3Ptr));
+}
+
+int chooseDownS16BM(size_t np, int C, int Hd) {
+  return chooseDownS16BmHopper(np, C, Hd);
+}
+
+bool tryGroupedDownS16(int bm, bool tileX,
+                       const half* Hb, const int* slotPos,
+                       const half* W3, long long wStride,
+                       int N, int K, const int* tileExpert, const int* nTiles,
+                       unsigned tiles, int16_t* outS16, float* yScale, cudaStream_t stream) {
+  if (!s16Active()) {
+    if constexpr (kTrace) { trace().downS16Fallback.fetch_add(1u, std::memory_order_relaxed); }
+    return false;
+  }
+  if (!eligibleDownShape(bm, N, K, tiles)) {
+    if constexpr (kTrace) { trace().downS16Fallback.fetch_add(1u, std::memory_order_relaxed); }
+    return false;
+  }
+  if (!Hb || !slotPos || !W3 || !tileExpert || !nTiles || !outS16 || !yScale) {
+    if constexpr (kTrace) { trace().downS16Fallback.fetch_add(1u, std::memory_order_relaxed); }
+    return false;
+  }
+  if (!isAligned16Ptr(Hb) || !isAligned16Ptr(W3) || !isAligned16Ptr(outS16) ||
+      !isAligned16Ptr(yScale) || ((wStride & 7LL) != 0LL)) {
+    if constexpr (kTrace) { trace().downS16Fallback.fetch_add(1u, std::memory_order_relaxed); }
+    return false;
+  }
+  if (tiles == 0u) return true;
+
+  if (bm == 128) {
+    const unsigned nDn = static_cast<unsigned>(N / BN_DN_WIDE);
+    if (tileX) {
+      groupedDown90S16K<128, 128, 3, true><<<dim3(tiles, nDn), DownS16_128x128Layout::NTHR, DownS16_128x128Layout::TOTAL_B, stream>>>(
+          Hb, slotPos, W3, wStride, N, K, tileExpert, nTiles, outS16, yScale);
+    } else {
+      groupedDown90S16K<128, 128, 3, false><<<dim3(nDn, tiles), DownS16_128x128Layout::NTHR, DownS16_128x128Layout::TOTAL_B, stream>>>(
+          Hb, slotPos, W3, wStride, N, K, tileExpert, nTiles, outS16, yScale);
+    }
+    if constexpr (kTrace) { trace().downS16_128.fetch_add(1u, std::memory_order_relaxed); }
+    return true;
+  }
+  if (bm == 64) {
+    const int bn = chooseDownBnHopper(bm, N);
+    if (bn == BN_DN_WIDE) {
+      const unsigned nDn = static_cast<unsigned>(N / BN_DN_WIDE);
+      groupedDown90S16K<64, 128, 3, true><<<dim3(tiles, nDn), DownS16_64x128Layout::NTHR, DownS16_64x128Layout::TOTAL_B, stream>>>(
+          Hb, slotPos, W3, wStride, N, K, tileExpert, nTiles, outS16, yScale);
+      if constexpr (kTrace) { trace().downS16_64.fetch_add(1u, std::memory_order_relaxed); }
+      return true;
+    }
+    if (bn == BN_DN_NARROW) {
+      const unsigned nDn = static_cast<unsigned>(N / BN_DN_NARROW);
+      groupedDown90S16K<64, 64, 3, true><<<dim3(tiles, nDn), DownS16_64x64Layout::NTHR, DownS16_64x64Layout::TOTAL_B, stream>>>(
+          Hb, slotPos, W3, wStride, N, K, tileExpert, nTiles, outS16, yScale);
+      if constexpr (kTrace) { trace().downS16_64.fetch_add(1u, std::memory_order_relaxed); }
+      return true;
+    }
+  }
+  if constexpr (kTrace) { trace().downS16Fallback.fetch_add(1u, std::memory_order_relaxed); }
+  return false;
+}
+#endif
 
 }  // namespace moe90
 }  // namespace ofo

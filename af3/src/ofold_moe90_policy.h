@@ -5,6 +5,23 @@
 #include <cstddef>
 #include <cstdint>
 
+#ifndef LF_OFOLD_MOE90_S16
+#define LF_OFOLD_MOE90_S16 0
+#endif
+#if LF_OFOLD_MOE90_S16 != 0 && LF_OFOLD_MOE90_S16 != 1
+#error "LF_OFOLD_MOE90_S16 must be 0 or 1"
+#endif
+#ifndef LF_OFOLD_MOE90_S16_ENV
+#define LF_OFOLD_MOE90_S16_ENV 0
+#endif
+#if LF_OFOLD_MOE90_S16_ENV != 0 && LF_OFOLD_MOE90_S16_ENV != 1
+#error "LF_OFOLD_MOE90_S16_ENV must be 0 or 1"
+#endif
+#if LF_OFOLD_MOE90_S16 && LF_OFOLD_MOE90_S16_ENV
+#include <atomic>
+#include <cstdlib>
+#endif
+
 namespace ofo {
 namespace moe90 {
 
@@ -205,6 +222,194 @@ LF_MOE90_HD constexpr bool eligibleDownShape(int bm, int N, int K, unsigned tile
   if (static_cast<unsigned>(N / bn) > static_cast<unsigned>(MAX_GRID_DIM)) return false;
   return true;
 }
+
+#if LF_OFOLD_MOE90_S16
+// Exact 16-bit compact YbS16 (int16_t + per-64-col float yScale) constants matching combine80S16W6K.
+static constexpr int S16_GRP = 64;
+static constexpr uint32_t S16_MIN_ABS_BITS = 0x0d800000u;  // 2^-100: prevents 32767.f / mx overflow
+static constexpr uint32_t S16_INF_BITS = 0x7f800000u;
+static constexpr uint32_t S16_QNAN_BITS = 0x7fc00000u;
+static constexpr float S16_MAX_Q = 32767.f;
+static constexpr size_t S16_SCRATCH_CAP = static_cast<size_t>(192) << 20;
+static constexpr size_t S16_MAX_BY_L2 = 32768u;
+static constexpr int S16_NE = 64;
+static constexpr int S16_TOPK = 7;
+
+// Compile-time SMEM layout descriptor for groupedDown90S16K<BM, BN, ST>.
+// Reuses the exact same SMEM footprint (<= 128 KiB) and occupancy as DownSmemLayout<BM, BN, ST>.
+template <int BM, int BN, int STAGES = ST>
+struct DownS16SmemLayout {
+  using Base = DownSmemLayout<BM, BN, STAGES>;
+  static constexpr int NTHR = Base::NTHR;
+  static constexpr int NWG = Base::NWG;
+  static constexpr int MIN_BLOCKS = Base::MIN_BLOCKS;
+  static constexpr int R_STEP = Base::R_STEP;
+  static constexpr int PA = Base::PA;
+  static constexpr int PB = Base::PB;
+
+  static constexpr uint32_t SA_B = Base::SA_B;
+  static constexpr uint32_t SB_B = Base::SB_B;
+  static constexpr uint32_t STAGE_B = Base::STAGE_B;
+  static constexpr uint32_t RING_B = Base::RING_B;
+  static constexpr uint32_t ROWS_OFF = Base::ROWS_OFF;
+  static constexpr uint32_t ROWS_B = Base::ROWS_B;
+  static constexpr uint32_t TOTAL_B = Base::TOTAL_B;
+
+  // Swizzled int16_t staging [BM, BN] followed by per-64-col float scales [BM, BN / 64].
+  static constexpr int NG64 = BN / S16_GRP;
+  static constexpr uint32_t EPI_S16_B = static_cast<uint32_t>(BM * BN * 2);
+  static constexpr uint32_t EPI_SC_B = static_cast<uint32_t>(BM * NG64 * 4);
+  static constexpr uint32_t EPI_TOTAL_B = EPI_S16_B + EPI_SC_B;
+
+  static_assert(BN % S16_GRP == 0 && (NG64 == 1 || NG64 == 2), "BN must be 64 or 128");
+  static_assert(EPI_S16_B % 16u == 0u, "epiSc base must be 16-byte aligned");
+  static_assert(EPI_TOTAL_B <= RING_B, "S16 epilogue staging must not overlap rows[BM] at RING_B");
+  static_assert(TOTAL_B <= 131072u, "DownS16SmemLayout must stay <= 128 KiB");
+  static_assert(static_cast<int>(TOTAL_B) * MIN_BLOCKS <= HOPPER_MAX_SMEM,
+                "DownS16SmemLayout exceeds Hopper SMEM budget for target occupancy");
+};
+
+using DownS16_128x128Layout = DownS16SmemLayout<128, 128, 3>;
+using DownS16_64x128Layout = DownS16SmemLayout<64, 128, 3>;
+using DownS16_64x64Layout = DownS16SmemLayout<64, 64, 3>;
+
+// Bank-conflict-free int16_t index in groupedDown90S16 epilogue staging [BM, BN].
+// grp in [0 .. BN/64 - 1], jj in [0..7] (8 int16 = 16B), t in [0..3] (2 int16 = 4B), b in [0..1].
+LF_MOE90_HD constexpr uint32_t epiDownS16SwzIdx(uint32_t row, uint32_t bn, uint32_t grp,
+                                                uint32_t jj, uint32_t t, uint32_t b = 0u) noexcept {
+  return row * bn + grp * 64u + (((jj ^ (row & 7u)) << 3) + (t << 1) + b);
+}
+
+// Matching 16-byte uint4 load offset in int16_t elements for row r and 8-element chunk j in [0 .. BN/8 - 1].
+LF_MOE90_HD constexpr uint32_t epiDownS16LoadOff(uint32_t row, uint32_t bn, uint32_t j) noexcept {
+  return row * bn + ((j & ~7u) << 3) + (((j & 7u) ^ (row & 7u)) << 3);
+}
+
+// Preflight eligibility for compact YbS16 Down on Hopper (all OFold Pair/Token/Atom MoE shapes).
+LF_MOE90_HD constexpr bool eligibleDownS16Call(size_t P, int C, int Hd, bool w3Aligned16) noexcept {
+  if (!w3Aligned16) return false;
+  if (P < MIN_NP_FOR_BM64) return false;
+  if (C < 64 || (C % 64) != 0) return false;
+  if (Hd < 64 || (Hd % 64) != 0) return false;
+  if (static_cast<unsigned>(C / 64) > static_cast<unsigned>(MAX_GRID_DIM)) return false;
+  return true;
+}
+
+// Monotonic BM for compact YbS16 Down: always 64 or 128 (128 only when C % 128 == 0), so even
+// a tiny tail page (np < 192) on a multi-page call dispatches cleanly on Hopper WGMMA.
+LF_MOE90_HD constexpr int chooseDownS16BmHopper(size_t np, int C, int Hd) noexcept {
+  const int bm = chooseBmHopper(np, C, Hd);
+  return (bm < 64) ? 64 : bm;
+}
+
+// Exact page-budget planner matching moeSwiglu80V3 (hasXph=true) and moeSwiglu80F16Half (hasXph=false).
+struct MoePagePlan {
+  size_t fixed;
+  size_t perRow;
+  size_t maxByL2;
+  size_t page;
+};
+
+LF_MOE90_HD constexpr MoePagePlan computeMoePagePlan(size_t P, int C, int Hd,
+                                                     bool useS16, bool hasXph) noexcept {
+  const size_t c = static_cast<size_t>(C);
+  const size_t hd = static_cast<size_t>(Hd);
+  const size_t maxNumN = static_cast<size_t>((C + 63) / 64);
+  const size_t xphB = hasXph ? (2u * c) : 0u;
+  const size_t fixed = useS16
+      ? (8192u + static_cast<size_t>(S16_NE + 1) * 128u * (4u + 2u * c + 4u * maxNumN + 2u * hd))
+      : (8192u + static_cast<size_t>(S16_NE + 1) * 128u * (4u + 4u * c + 2u * hd));
+  const size_t perRow = useS16
+      ? (4u * (2u * static_cast<size_t>(S16_TOPK) + 1u)
+         + 4u * (static_cast<size_t>(S16_TOPK) + static_cast<size_t>(S16_TOPK) * maxNumN)
+         + xphB + 2u * static_cast<size_t>(S16_TOPK) * (hd + c))
+      : (4u * (2u * static_cast<size_t>(S16_TOPK) + 1u)
+         + 4u * (static_cast<size_t>(S16_TOPK) + static_cast<size_t>(S16_TOPK) * c)
+         + xphB + 2u * static_cast<size_t>(S16_TOPK) * hd);
+  const size_t maxByL2 = useS16 ? S16_MAX_BY_L2 : 16384u;
+  if (fixed >= S16_SCRATCH_CAP || perRow == 0u || perRow > S16_SCRATCH_CAP - fixed) {
+    return {fixed, perRow, maxByL2, 0u};
+  }
+  const size_t byCap = (S16_SCRATCH_CAP - fixed) / perRow;
+  const size_t lim = (byCap < maxByL2) ? byCap : maxByL2;
+  const size_t pLim = (P < lim) ? P : lim;
+  return {fixed, perRow, maxByL2, (pLim > 0u) ? pLim : 1u};
+}
+
+// Fail-closed ASCII boolean env parser (zero heap allocations, zero locale dependence).
+// Unset or whitespace-only -> true (compiled default ON when LF_OFOLD_MOE90_S16=1).
+// "1"/"true"/"on"/"yes" (case-insensitive) -> true; "0"/"false"/"off"/"no" -> false; anything else -> false.
+namespace detail {
+
+constexpr bool isAsciiSpace(unsigned char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+constexpr unsigned char toAsciiLower(unsigned char c) noexcept {
+  return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c - 'A' + 'a') : c;
+}
+
+constexpr bool eqLowerLiteral(const char* b, size_t len, const char* lit, size_t litLen) noexcept {
+  if (len != litLen) return false;
+  for (size_t i = 0; i < len; ++i) {
+    if (toAsciiLower(static_cast<unsigned char>(b[i])) != static_cast<unsigned char>(lit[i])) return false;
+  }
+  return true;
+}
+
+}  // namespace detail
+
+inline constexpr bool parseS16EnvValue(const char* raw) noexcept {
+  if (!raw) return true;
+  const char* b = raw;
+  while (*b && detail::isAsciiSpace(static_cast<unsigned char>(*b))) ++b;
+  if (!*b) return true;
+  const char* e = b;
+  while (*e) ++e;
+  while (e > b && detail::isAsciiSpace(static_cast<unsigned char>(*(e - 1)))) --e;
+  const size_t len = static_cast<size_t>(e - b);
+  if (detail::eqLowerLiteral(b, len, "1", 1) ||
+      detail::eqLowerLiteral(b, len, "true", 4) ||
+      detail::eqLowerLiteral(b, len, "on", 2) ||
+      detail::eqLowerLiteral(b, len, "yes", 3)) {
+    return true;
+  }
+  if (detail::eqLowerLiteral(b, len, "0", 1) ||
+      detail::eqLowerLiteral(b, len, "false", 5) ||
+      detail::eqLowerLiteral(b, len, "off", 3) ||
+      detail::eqLowerLiteral(b, len, "no", 2)) {
+    return false;
+  }
+  return false;  // Fail closed on any invalid token.
+}
+
+#if LF_OFOLD_MOE90_S16_ENV
+// Lock-free process-once atomic latch (constant-initialized, trivial dtor: 0 pthread_mutex, 0 __cxa_atexit).
+struct S16EnvLatch {
+  std::atomic<int> state{0};  // 0 = uninitialized, 1 = enabled, -1 = disabled
+
+  bool get(const char* varName = "LF_OFOLD_MOE90_S16") noexcept {
+    const int cached = state.load(std::memory_order_acquire);
+    if (cached != 0) return cached > 0;
+    const bool en = parseS16EnvValue(std::getenv(varName));
+    int expected = 0;
+    if (!state.compare_exchange_strong(expected, en ? 1 : -1,
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire)) {
+      return expected > 0;
+    }
+    return en;
+  }
+};
+
+inline bool s16EnvEnabled() noexcept {
+  static S16EnvLatch latch;
+  return latch.get();
+}
+#else
+inline constexpr bool s16EnvEnabled() noexcept { return true; }
+#endif  // LF_OFOLD_MOE90_S16_ENV
+#endif  // LF_OFOLD_MOE90_S16
 
 #undef LF_MOE90_HD
 
