@@ -6,7 +6,7 @@
 #if LF_AF2_FLASH16_8X
 #include <atomic>
 #endif
-#if LF_AF2_FLASH16_8X || LF_AF2_FLASH16_RR4_SM12
+#if LF_AF2_FLASH16_8X || LF_AF2_FLASH16_RR4_SM12 || LF_AF2_FLASH16_RR6_SM12
 #include <map>
 #endif
 
@@ -105,6 +105,36 @@ inline bool ensureReadyRr4() {
 }
 #endif
 
+#if LF_AF2_FLASH16_RR6_SM12
+inline bool ensureReadyRr6() {
+  static LF_TLS std::map<int, int> cache;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  auto it = cache.find(dev);
+  if (it != cache.end()) return it->second == 1;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(STREAM, &cap) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (cap != cudaStreamCaptureStatusNone) return false;
+  static LF_TLS const bool hooked = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
+  (void)hooked;
+  int major = 0, minor = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  const int cc = major * 10 + minor;
+  const int ok = (cc == 120 && fitsSmem(SMEM_BIAS_6) && readyRr6(cc)) ? 1 : 0;
+  return cache.emplace(dev, ok).first->second == 1;
+}
+#endif
+
 template <bool NB, class OT>
 inline bool runMsa(const half* qkvg, const half* bias, int stride, OT* out,
                    int n, int heads, size_t rows, float scale,
@@ -135,6 +165,14 @@ inline bool runMsa(const half* qkvg, const half* bias, int stride, OT* out,
       else
         launchNoBiasHalf(qkvg, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, STREAM);
     } else {
+#if LF_AF2_FLASH16_RR6_SM12
+      if (n >= MIN_N_RR6 && rows >= 16 && ensureReadyRr6()) {
+        if constexpr (std::is_same_v<OT, __nv_bfloat16>)
+          launchBiasBf16Rr6(qkvg, bias, stride, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, STREAM);
+        else
+          launchBiasHalfRr6(false, qkvg, bias, stride, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, STREAM);
+      } else
+#endif
 #if LF_AF2_FLASH16_RR4_SM12
       if (n >= MIN_N_RR4 && rows >= 16 && ensureReadyRr4()) {
         if constexpr (std::is_same_v<OT, __nv_bfloat16>)
@@ -166,6 +204,11 @@ inline bool runPair(const half* qkvg, const half* bias, int stride, const float*
   bool nogate = false;
 #if LF_GATE_OUT_SM12
   if (go12::GATE_OUT12.in) nogate = true;
+#endif
+#if LF_AF2_FLASH16_RR6_SM12
+  if (n >= MIN_N_RR6 && rows >= 16 && ensureReadyRr6())
+    launchBiasHalfRr6(nogate, qkvg, bias, stride, out, n, heads, scale, rows, rs, ps, ors, ops, sw, STREAM);
+  else
 #endif
 #if LF_AF2_FLASH16_RR4_SM12
   if (n >= MIN_N_RR4 && rows >= 16 && ensureReadyRr4())
