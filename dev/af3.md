@@ -3542,7 +3542,8 @@ matters when dating a driver change against a run.
 ## One seed is not a verdict: what three seeds did to a FoldBench comparison (2026-12-31)
 
 A registered 128-SM check of `LF_SEER_SM89` against stock, both arms from B66 `32f55d8e4`, OpenBind-0,
-`--fp8 --approx=2 --spatt`, the 21 inputs of the frozen 150 that fall inside the 900..4096 token gate,
+`--fp8 --approx=2 --spatt`, the original 21 inputs of the frozen 150 that fall inside the 900..4096
+token gate (44 scored interface pairs a seed, so 132 paired observations over three),
 `compare.py` over the same three seeds on each side:
 
 | seeds | mean DockQ | 95% interval |
@@ -3560,13 +3561,17 @@ pooled point estimate is four times smaller than the first seed's and its interv
 wide. Read one seed and you will publish the draw.
 
 The mechanism here was one bimodal target. `8wt6-assembly1`, 1,838 tokens, scores either about
-0.78..0.85 or about 0.29..0.51, **and the whole seed moves together** -- all five samples, in both
-arms:
+0.78..0.85 or about 0.29..0.51, **and the distribution shifts by seed in both arms** rather than by
+sample. All five samples of each run, both arms, all three seeds:
 
 ```
-base  seed 50   0.749 0.849 0.830 0.819 0.708        base  seed 51   0.348 0.414 0.431 0.287 0.426
-seer  seed 50   0.483 0.347 0.356 0.735 0.617        seer  seed 51   0.796 0.817 0.763 0.783 0.801
+base  seed 50   0.749 0.849 0.830 0.819 0.708     seer  seed 50   0.483 0.347 0.356 0.735 0.617
+base  seed 51   0.348 0.414 0.431 0.287 0.426     seer  seed 51   0.796 0.817 0.763 0.783 0.801
+base  seed 52   0.833 0.766 0.806 0.778 0.811     seer  seed 52   0.801 0.841 0.791 0.792 0.806
 ```
+
+Five of those six runs sit inside a 0.15 band; `seer` at seed 50 spans 0.347 to 0.735 in one run, so
+"the seed moves as a block" is too strong -- and that is the run the single-seed reading rested on.
 
 At seed 50 that reads as the candidate destroying a target, 0.8194 against 0.3473 on the top-ranked
 sample. The base arm does the same thing one seed later, 0.4258 against the candidate's 0.8010. Per
@@ -3584,11 +3589,22 @@ per interface, the entries total 132 with none missing on either side and the ra
 to count is -0.012401 against the -0.0124 reported -- and the two largest contributors are targets
 that the narrower join does not show at all.
 
-Two practical notes. `8wt6-assembly1` is also the only target in either arm whose ranking scores go
-degenerate, five samples at about -99.3 with its DockQ unaffected, so "the top-ranked sample" there
-is an arbitrary pick among ties -- worth knowing before using that target for anything. And a target
-with modes this far apart deserves to be named in a report rather than averaged in silently: it
-widens an interval far more than it shifts a mean.
+Two practical notes. `8wt6-assembly1` is the only target in either arm whose ranking scores sit near
+-99.3, which is a common penalty applied to all five samples rather than a failure, and **not a tie**:
+
+```
+base seed 50   -99.2703 -99.2676 -99.2644 -99.2610 -99.3044   -> selects s3, DockQ 0.819 of 0.708..0.849
+seer seed 50   -99.3097  +0.7309  +0.7253 -99.3035  +0.6911   -> selects s1, DockQ 0.347, the worst
+```
+
+The penalised values differ in the fourth decimal and the maximum is taken, so selection is ordered
+and deterministic. What happens at `seer` seed 50 is more specific than an arbitrary pick: three
+samples escape the penalty entirely, rank far above the two that do not, and the one selected from
+them carries the lowest DockQ in the run. A check of the actual values and the selected index is
+worth making before calling any of this arbitrary -- I called it that first and it was wrong.
+
+And a target with modes this far apart deserves to be named in a report rather than averaged in
+silently: it widens an interval far more than it shifts a mean.
 
 The screen ran to five seeds on a precommitted stopping point, and the pooled estimate walked
 -0.0541, then -0.0124, then -0.0017. At three seeds the interval excluded zero, which reads as a
