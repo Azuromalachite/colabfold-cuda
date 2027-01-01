@@ -254,7 +254,13 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   auto say = [&](const char* fmt, auto... v) { if (!warm && mg::RANK == 0) printf(fmt, v...); };
   // --mem: device memory in use at each phase boundary (common.cuh's report, with the largest holders)
   auto mem = [&](const char* at) { if (!warm) memReport(at); };
+#ifdef LF_MATHMODE_PEDANTIC
+  // Probe, off by default: take the handle off TF32 while leaving FAST true, so shim.cuh's BF16
+  // join/weights/hidden storage is unchanged. --f32 moves both at once and cannot attribute either.
+  CB(cublasSetMathMode(H, CUBLAS_PEDANTIC_MATH));
+#else
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
+#endif
   int T = (int)M.meta("meta/tokens");
   if (T < 1) { fprintf(stderr, "invalid token count %d\n", T); return 1; }
   prodCalState().reset();
