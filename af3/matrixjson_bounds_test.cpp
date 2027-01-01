@@ -2,6 +2,7 @@
 #include "src/matrixjson.cuh"
 #include <atomic>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -106,6 +107,97 @@ int main() {
     if (caught != fail || done != 2) {
       std::fprintf(stderr, "FAIL forRanges exception in range %d\n", fail);
       ++failures;
+    }
+  }
+
+  // 6. Non-finite values (NaN, -NaN, +Inf, -Inf) must emit JSON null instead of invalid tokens.
+  {
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const std::vector<float> nf = {
+        qnan, 1.5f, pinf,
+        -pinf, -qnan, 0.25f,
+        100.0f, qnan, -2.5f,
+    };
+    std::string row0;
+    matrixjson::appendRow(row0, nf.data(), 3);
+    failures += expectEq("appendRow non-finite", row0, "null, 1.50, null");
+
+    std::string singleNan;
+    matrixjson::appendRow(singleNan, &qnan, 1);
+    failures += expectEq("appendRow single NaN", singleNan, "null");
+
+    std::string full;
+    matrixjson::append(full, nf, 3);
+    const std::string wantFull =
+        "[[null, 1.50, null],\n  [null, null, 0.25],\n  [100.00, null, -2.50]]";
+    failures += expectEq("append non-finite", full, wantFull);
+
+    const auto parts = matrixjson::renderParts(nf.data(), 3, 2);
+    std::string joined;
+    for (const auto& p : parts) joined += p;
+    failures += expectEq("renderParts non-finite parity", joined, full);
+
+    // 7. Signaling NaN, +/-FLT_MAX, and multi-flush rows (> 8192 bytes) across the buffer boundary.
+    const float snan = std::numeric_limits<float>::signaling_NaN();
+    const float fmax = std::numeric_limits<float>::max();
+    std::vector<float> longRow(1500, 12.34f);
+    longRow[0] = snan;
+    longRow[1] = fmax;
+    longRow[2] = -fmax;
+    longRow[1350] = pinf;
+    longRow[1351] = -pinf;
+    longRow[1352] = fmax;
+    longRow[1353] = -fmax;
+    longRow[1498] = qnan;
+    longRow[1499] = -qnan;
+    std::string gotLong;
+    matrixjson::appendRow(gotLong, longRow.data(), (int)longRow.size());
+    std::string wantLong;
+    for (size_t k = 0; k < longRow.size(); ++k) {
+      if (k) wantLong += ", ";
+      float v = longRow[k];
+      if (!std::isfinite(v)) {
+        wantLong += "null";
+      } else {
+        char b[64];
+        auto r = std::to_chars(b, b + sizeof b, v, std::chars_format::fixed, 2);
+        wantLong.append(b, r.ptr);
+      }
+    }
+    failures += expectEq("appendRow long flush boundary", gotLong, wantLong);
+
+    // 8. Exact out - buf == 8126 (sizeof(buf) - 66) boundary for both appendRow and appendRows:
+    //    1354 * 6 bytes ("0.00, ") = 8124 bytes, wait: 1160 * 7 ("12.34, ") + 6 ("0.00, ") = 8126 bytes.
+    auto makeRef = [](const std::vector<float>& row) {
+      std::string want;
+      for (size_t k = 0; k < row.size(); ++k) {
+        if (k) want += ", ";
+        float v = row[k];
+        if (!std::isfinite(v)) {
+          want += "null";
+        } else {
+          char b[64];
+          auto r = std::to_chars(b, b + sizeof b, v, std::chars_format::fixed, 2);
+          want.append(b, r.ptr);
+        }
+      }
+      return want;
+    };
+    for (float probe : {-fmax, fmax, qnan, pinf, 0.0f}) {
+      for (bool isLast : {true, false}) {
+        std::vector<float> exactRow(1160, 12.34f);  // 8120 bytes
+        exactRow.push_back(0.0f);                   // +6 = 8126 bytes (exact threshold)
+        exactRow.push_back(probe);
+        if (!isLast) exactRow.push_back(1.25f);
+        const std::string wantExact = makeRef(exactRow);
+        std::string gotRow;
+        matrixjson::appendRow(gotRow, exactRow.data(), (int)exactRow.size());
+        failures += expectEq("appendRow exact 8126 boundary", gotRow, wantExact);
+        std::string gotRows;
+        matrixjson::appendRows(gotRows, exactRow.data(), (int)exactRow.size(), 0, 1);
+        failures += expectEq("appendRows exact 8126 boundary", gotRows, "[" + wantExact + "]");
+      }
     }
   }
 

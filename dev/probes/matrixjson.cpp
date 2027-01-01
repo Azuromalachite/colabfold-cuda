@@ -12,9 +12,14 @@ static void reference(std::string& j, const std::vector<float>& m, int n) {
     j += i ? ",\n  [" : "[";
     for (int k = 0; k < n; ++k) {
       if (k) j += ", ";
-      char b[64];
-      auto r = std::to_chars(b, b + sizeof b, m[(size_t)i * n + k], std::chars_format::fixed, 2);
-      j.append(b, r.ptr);
+      float v = m[(size_t)i * n + k];
+      if (!std::isfinite(v)) {
+        j += "null";
+      } else {
+        char b[64];
+        auto r = std::to_chars(b, b + sizeof b, v, std::chars_format::fixed, 2);
+        j.append(b, r.ptr);
+      }
     }
     j += "]";
   }
