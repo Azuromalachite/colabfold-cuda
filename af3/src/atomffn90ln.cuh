@@ -12,6 +12,23 @@
 #include "../../ef2/src/atomffn90.cuh"
 #include "atomatt90_store.cuh"
 
+// Compile-time pruning of dead/fallback-covered Hopper atom90_tu.cu specializations (-28 forms,
+// ~1.41 MB sm_90a cubin, 0 B SASS change on every active kernel):
+//   1. atomFfn90LnTK<false, NA, false, true, ...> (12 forms) & e8::atomFfn90LnE8K<false, ...> (5 forms):
+//      !noResidual && !hasTr2 is unused (only Chai-1 omits Transition2 and always has noResidual=true);
+//      if ever hit, falls back cleanly to atomFfn90LnK<false, false, false>.
+//   2. NA=80, FULL=false, S5=true forms in atomFfn90LnTK (6 forms, +1 under LF_ATOM_NORES_S5) and
+//      atomQkv90LnTK (4 forms): q1 = subsets * 32 => A = 5 * q1 is always divisible by 80 and q1 >= 32;
+//      if ever !full80, routes cleanly to NA=96.
+//   3. atomQkv90Ln2K<false, false, false, false> (1 form): unreachable dead else (outer guard already
+//      requires preNormed || (q1 > 0 && A == 5 * q1) with s5Env == true).
+#ifndef LF_ATOM90_PRUNE_DEAD
+#define LF_ATOM90_PRUNE_DEAD 1
+#endif
+#if LF_ATOM90_PRUNE_DEAD != 0 && LF_ATOM90_PRUNE_DEAD != 1
+#error "LF_ATOM90_PRUNE_DEAD must be 0 or 1"
+#endif
+
 namespace affn90 {
 
 static constexpr int Q4LN_SMEM = 2 * SX_B + 4 * WUP_B + 256; // 164,096 <= 232,448 (sOut overlaps sW after wgmma)
@@ -914,6 +931,9 @@ LF_ONCE_H void runLn(float* act, const half* y, const float* gate, const float* 
 #if defined(LF_AF3_MAIN_TU)
   static const bool e8Ffn = true;
   if (useE8 && e8Ffn && !up && !noResidual && !out && !attOut && A >= 80 &&
+#if LF_ATOM90_PRUNE_DEAD
+      wtr2 != nullptr &&
+#endif
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
     struct PackedE8 { uint8_t *up = nullptr, *dn = nullptr; half* upSc = nullptr; float* dnSc = nullptr; };
     static LF_TLS std::map<const half*, PackedE8> packedE8;
