@@ -2928,7 +2928,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     fprintf(stderr, "%s.projection has %zu elements, not C %d x 2H\n", pre.c_str(), lenW(pre + ".projection"), C); lfExit(1);
   }
   if (HW != C && (mg::splitting(pair) || TIGHT_STACK)) {
-    fprintf(stderr, "%s: a triangle %d wide on a %d-channel pair runs unsharded and with room only\n", pre.c_str(), HW, C); lfExit(1);
+    fprintf(stderr, "%s: %d tokens do not fit here: this model's template triangle (%d wide on a %d-channel pair) runs on one GPU and not in pieces, so it needs more free memory or a shorter input\n", pre.c_str(), n, HW, C); lfExit(1);
   }
   // (LNH, trunk.cuh: armed single-track pair logits go to tin90's first call here; run standalone unless this surely reaches tin90)
   if (tin90::LNH.want) {
