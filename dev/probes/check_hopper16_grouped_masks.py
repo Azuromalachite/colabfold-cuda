@@ -19,7 +19,7 @@ def main():
     try:
         reader = (src / "flash90_4x4_16_tu.cu").read_text()
         common = (src / "flash90_4x4_common.cuh").read_text()
-        producer = (src / "flash90_4x4_8_tu.cu").read_text()
+        producer = (src / "flash90_seer_wide_tu.cu").read_text()
         end = "\n#else\n  (void)qkvg; (void)n; (void)rows;"
         wide = excerpt(producer, "__global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(", end)
         fragments = {
