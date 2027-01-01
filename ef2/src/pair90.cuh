@@ -1315,13 +1315,21 @@ T90_DEVI void reduceAmaxWarp(uint32_t mx, float* dst) {
   }
 }
 #endif
+// ABHCI15, #2193. Bit 0 starts the FP8 gate before the product norm, like BF16.
+// Bit 1 reuses the gate registers through the store before issuing the next gate.
+#ifndef LF_TRI90_OUT_SCHED
+#define LF_TRI90_OUT_SCHED 0
+#endif
+#if LF_TRI90_OUT_SCHED < 0 || LF_TRI90_OUT_SCHED > 3
+#error "LF_TRI90_OUT_SCHED must be in [0,3]"
+#endif
 template <int E8M = 0, class GP = GParams, int SLOTS = 2, bool P8 = false>   // (bit 0: gate e4m3, bit 1: proj e4m3; P8: prod e4m3)
 __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP p)
 #if LF_OWN2(1, 6)
 {
   constexpr bool E8G = E8M & 1, E8P = E8M & 2, EDGE = std::is_same_v<GP, GEdgeParams>;
   constexpr bool SEPARATE = std::is_same_v<GP, GResidualParams>;
-  constexpr bool EARLY = (E8M == 0);
+  constexpr bool EARLY = E8M == 0 || (LF_TRI90_OUT_SCHED & 1);
   static_assert(SLOTS == 2 || (SLOTS == 3 && E8M == 1) || (SLOTS == 4 && E8M == 3));
   static_assert(!P8 || E8P);
   constexpr bool DBL_O = E8G && (SLOTS == 2 || P8);
@@ -1454,9 +1462,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
     } else {
       ln_frag(fz, sZ_u, rho0, sGi, sBi, lane, p.eps);     // LN_in(z): the gate's operand
     }
-    // On the BF16 path, consume the packed gate operand before normalizing the product
-    // so both norms' FP32 temporaries do not overlap and spill, and overlap gate(w+1)
-    // with storeGated32 (H100A 811bcb2).
+    // Starting early separates the two norms' FP32 temporaries (H100A 811bcb2).
     float ag[16];
     auto gate = [&](uint32_t slot) {
       const int sw = slot % SLOTS;
@@ -1539,7 +1545,11 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
       }
       wgmma_wait1();
       fence_regs(ag);
+#if LF_TRI90_OUT_SCHED & 2
+      float (&activated)[16] = ag;
+#else
       float activated[16];
+#endif
       const float hinvG = E8G ? 0.5f * p.invG : 0.5f;
       const float halfScale = E8P ? 0.5f * p.invP : 0.5f;
 #pragma unroll
@@ -1548,7 +1558,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
       fence_regs(ap);
       __syncwarp();
       if (lane == 0) mbar_arrive(wEmpty + sw);
-      if constexpr (EARLY) { if (b < 7) gate(w + 1); }    // overlap next gate with this store
+      if constexpr (EARLY && !(LF_TRI90_OUT_SCHED & 2)) { if (b < 7) gate(w + 1); }
       if (b & 1) {                                        // chunk b / 2's last residual read: the producer may refill it
         fence_proxy_async();
         __syncwarp();
@@ -1561,6 +1571,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
         __syncwarp();
       }
       storeGated32(ob_u, b, lane, rA, rB, ap, activated);
+      if constexpr (EARLY && (LF_TRI90_OUT_SCHED & 2)) {
+        if (b < 7) { __syncwarp(); gate(w + 1); }
+      }
       if (b & 1) {                                        // the pair's 64 channels of this warp's 16 tokens, one bulk store
         fence_proxy_async();
         __syncwarp();
