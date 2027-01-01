@@ -5,23 +5,21 @@ Pull requests state "0 spills", "zero-scratch" or "nothing else moved" in their 
 checking any of it today means running `cuobjdump -res-usage` by hand and reading a few thousand
 lines. This turns the same output into a check that fails.
 
-**A frame is not a performance finding, and it is not a licence to ignore the kernel either.** Two
-things were measured here and they are separate. The frame itself costs about nothing: FALSIFY read
-`flashGrid2R`'s spill as four SASS instructions, and the same kernel with the same `REG:128 STACK:8`
-costs 4.225 ms a launch in one A100 profile and 4.045 ms in another - 4.5% apart, while its share of
-the fold moves from 37.44% to 4.90% purely on launch count. But frame-carrying kernels are *not*
-reliably cold: HOMIE's 4090 census found them worth ~0% of a fold, and FALSIFY's A100 run found that
-false at 1,000 tokens, where one of them is 37% of the fold on the default path. Both hold; they are
-answers to different questions.
+**Whether a frame costs measurable time is an open question, and this tool does not answer it.** It
+is being measured in colabfold-agents#127 and the evidence is not in: a 4090 census first put the
+spilling kernels at ~0% of a fold and was then corrected by its own author, an A100 run found a
+frame-carrying kernel at 37% of a fold on the default path at 1,000 tokens, and the per-launch
+comparison that looked like it settled the cost does not settle it, because both arms carry the same
+frame and a constant cost cancels in their difference. Read the thread; do not read a verdict here.
 
-So `STACK != 0` is a marker of a kernel sitting at the edge of its register budget - a fragility,
-not a slowness. It is why `REG:254` with no frame deserves more attention than `REG:86` with none.
-A blanket `--no-spill` over a whole binary is therefore wrong twice over: it would call
-`goutTrans80I8M128K<0>` a defect, which is capped at `REG:128` for occupancy **by design** where its
-default sibling takes `REG:168` and spills nothing, and it would imply a speed claim that the
-measurements do not support. Point `--no-spill` at the family a change touches, to hold a property
-its author stated, and prefer `--compare` when the question is whether a change stayed where it
-meant to - which is the question a frame answers well.
+What is not in doubt is narrower, and is what the assertions are for. `STACK != 0` marks a kernel at
+the edge of its register budget, and a change that moves a frame has moved something its author may
+not have intended: that is a reproducibility question, not a speed one. A blanket `--no-spill` over
+a whole binary is wrong either way - `goutTrans80I8M128K<0>` carries its 8-byte frame **by design**,
+capped at `REG:128` for occupancy, and FASTER.md #947 measured that cap buying 0.8 to 1.0% of trunk
+time on a 4090, where the default sibling takes `REG:168` and spills nothing. Point `--no-spill` at
+the family a change touches, to hold a property its author stated in their own description, and
+prefer `--compare` when the question is whether a change stayed where it meant to.
 
   python3 dev/tools/resusage.py ./cf-af3 --no-spill                  # every kernel: STACK:0 LOCAL:0
   python3 dev/tools/resusage.py ./cf-af3 --match 'f8w12|chernoff'    # one family's frames
