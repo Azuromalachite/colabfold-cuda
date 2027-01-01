@@ -211,6 +211,25 @@ its output before the next operation. Record which call ran and whether the
 optional scratch allocation succeeded. A whole run answers a different
 question about the resulting coordinates.
 
+### Does the order of the projection matter?
+
+In [the shim](../ef2/src/shim.cuh), projecting a weighted sum once and
+summing the projected states agree in real arithmetic. They round at
+different points. Check that `shimMixAccK` ran. Even with
+`LF_EF2_SHIM_FUSE=1`, the float32 reference and the fallback when the
+accumulator does not fit still project each state.
+
+[HOMIE](https://github.com/sokrypton/colabfold-cuda/pull/2250) measured
+0.926 Å RMSD between the two orders on one 394-residue `ef2-fast-600m`
+input. Each arm repeated exactly. The 0.55 ms saving on the language model
+was inside the 1.8 ms spread of the control.
+
+On two different inputs [FALSIFY](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8291839682)
+compared ten matched seeds per input on an A100. Median aligned all-atom
+RMSD was 0.033 Å and 0.048 Å, with maxima of 0.283 Å and 0.540 Å.
+Report the input, paired seeds and alignment method. Repeating a seed
+tests repeatability. Comparing seeds shows how much the effect varies.
+
 ## Exactness
 
 `oracle.py` runs biohub's forward on the CPU in float32, with its own ESM-C (biohub/ESMC-600M-1500000)
