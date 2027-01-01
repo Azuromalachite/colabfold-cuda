@@ -90,10 +90,10 @@ inline void clearBMax() {
 }
 
 inline bool maskSaturated(int n) {
-  const int T = (n + 63) / 64;
-  if (T <= 0) return false;
-  const uint64_t fullM = (T >= 64) ? ~0ull : ((1ull << T) - 1ull);
-  const int kWant = LF_SEER_SM89_K > 3 ? LF_SEER_SM89_K : 3;
+  if (n <= 0) return false;
+  const uint64_t T = ((uint64_t)n + 63u) / 64u;
+  const uint64_t fullM = (T >= 64u) ? ~0ull : ((1ull << T) - 1ull);
+  const uint64_t kWant = (uint64_t)(LF_SEER_SM89_K > 3 ? LF_SEER_SM89_K : 3);
   return ((CHAIN_FLOOR_MASK & fullM) == fullM) || (kWant >= T);
 }
 
@@ -132,41 +132,89 @@ inline void clearFused() {
   m.fusedRows = 0;
 }
 
-inline size_t metaBytesFor(int n, int C) {
+inline bool align256Checked(size_t x, size_t& out) {
+  if (x > (~(size_t)0) - 255u) return false;
+  out = (x + 255u) & ~(size_t)255u;
+  return true;
+}
+
+inline bool mulSizeChecked(size_t a, size_t b, size_t& out) {
+  if (a != 0u && b > (~(size_t)0) / a) return false;
+  out = a * b;
+  return true;
+}
+
+inline bool addSizeChecked(size_t a, size_t b, size_t& out) {
+  if (b > (~(size_t)0) - a) return false;
+  out = a + b;
+  return true;
+}
+
+struct MetaLayout {
+  size_t qk = 0;
+  size_t bm = 0;
+  size_t mk = 0;
+  size_t total = 0;
+  int T = 0;
+  int H = 0;
+  int RG4 = 0;
+  bool ok = false;
+};
+
+inline MetaLayout metaLayoutFor(int n, int C) {
+  if (n <= 0 || n > LF_SEER_SM89_MAX_N || C < 32 || (C % 32) != 0) return {};
   const int T = (n + 63) / 64;
   const int H = C / 32;
   const int RG4 = (n + 3) / 4;
-  const size_t qk = (size_t)n * T * C * sizeof(half);
-  const size_t bm = (size_t)H * T * T * sizeof(float);
-  const size_t mk = (size_t)RG4 * H * T * sizeof(uint64_t);
-  // Align each section to 256 B.
-  auto a256 = [](size_t x) { return (x + 255u) & ~(size_t)255u; };
-  return a256(qk) + a256(qk) + a256(bm) + a256(mk);
+  size_t qkRaw = 0, bmRaw = 0, mkRaw = 0;
+  size_t qk = 0, bm = 0, mk = 0, qk2 = 0, qk2Bm = 0, total = 0;
+  if (!mulSizeChecked((size_t)n, (size_t)T, qkRaw) ||
+      !mulSizeChecked(qkRaw, (size_t)C, qkRaw) ||
+      !mulSizeChecked(qkRaw, sizeof(half), qkRaw) ||
+      !align256Checked(qkRaw, qk)) return {};
+  if (!mulSizeChecked((size_t)H, (size_t)T, bmRaw) ||
+      !mulSizeChecked(bmRaw, (size_t)T, bmRaw) ||
+      !mulSizeChecked(bmRaw, sizeof(float), bmRaw) ||
+      !align256Checked(bmRaw, bm)) return {};
+  if (!mulSizeChecked((size_t)RG4, (size_t)H, mkRaw) ||
+      !mulSizeChecked(mkRaw, (size_t)T, mkRaw) ||
+      !mulSizeChecked(mkRaw, sizeof(uint64_t), mkRaw) ||
+      !align256Checked(mkRaw, mk)) return {};
+  if (!addSizeChecked(qk, qk, qk2) ||
+      !addSizeChecked(qk2, bm, qk2Bm) ||
+      !addSizeChecked(qk2Bm, mk, total)) return {};
+  return MetaLayout{qk, bm, mk, total, T, H, RG4, true};
+}
+
+inline size_t metaBytesFor(int n, int C) {
+  const MetaLayout l = metaLayoutFor(n, C);
+  return l.ok ? l.total : 0u;
 }
 
 inline void bindMeta(void* base, int n, int C) {
-  auto a256 = [](size_t x) { return (x + 255u) & ~(size_t)255u; };
-  const int T = (n + 63) / 64;
-  const int H = C / 32;
-  const int RG4 = (n + 3) / 4;
-  const size_t qk = a256((size_t)n * T * C * sizeof(half));
-  const size_t bm = a256((size_t)H * T * T * sizeof(float));
-  auto* p = static_cast<uint8_t*>(base);
   auto& m = meta();
+  const MetaLayout l = metaLayoutFor(n, C);
+  if (!base || !l.ok) {
+    m = MetaBuf{};
+    return;
+  }
+  auto* p = static_cast<uint8_t*>(base);
   m.qMean    = reinterpret_cast<half*>(p);
-  m.kMean    = reinterpret_cast<half*>(p + qk);
-  m.bMax     = reinterpret_cast<float*>(p + 2 * qk);
-  m.itemMask = reinterpret_cast<uint64_t*>(p + 2 * qk + bm);
-  m.maxN = n; m.maxT = T; m.maxW = C; m.maxH = H; m.maxRG4 = RG4;
+  m.kMean    = reinterpret_cast<half*>(p + l.qk);
+  m.bMax     = reinterpret_cast<float*>(p + 2u * l.qk);
+  m.itemMask = reinterpret_cast<uint64_t*>(p + 2u * l.qk + l.bm);
+  m.maxN = n; m.maxT = l.T; m.maxW = C; m.maxH = l.H; m.maxRG4 = l.RG4;
   m.bMaxBias = nullptr; m.bMaxN = 0; m.bMaxH = 0; m.bMaxStride = 0;
   m.fusedQkvg = nullptr; m.fusedK8 = nullptr; m.fusedN = 0; m.fusedRows = 0;
 }
 
 inline bool canLaunchShape(int n, int heads, size_t rows) {
   const auto& m = meta();
-  return SPARSE_PASS && m.itemMask != nullptr &&
+  return SPARSE_PASS && m.qMean != nullptr && m.kMean != nullptr &&
+         m.bMax != nullptr && m.itemMask != nullptr &&
+         m.maxN > 0 && m.maxN <= LF_SEER_SM89_MAX_N &&
          n >= LF_SEER_SM89_MIN_N && n <= m.maxN &&
-         heads > 0 && heads <= m.maxH && heads * 32 <= m.maxW &&
+         heads > 0 && heads <= m.maxH && heads <= m.maxW / 32 &&
          rows > 0 && rows <= (size_t)n && ((n + 63) / 64) >= 4;
 }
 
