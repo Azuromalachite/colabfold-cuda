@@ -12,7 +12,11 @@
 
 namespace {
 
+// As in af2loss.h, the product is rounded before it is added. A native build would join the two.
 template <bool Overwrite>
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, optimize("fp-contract=off")))
+#endif
 double refSoftmaxXentCore(const double* logits, int K, int label, double scale, double* g) {
   if (K <= 0) return 0.0;
   if (!logits || label < 0 || label >= K) {
