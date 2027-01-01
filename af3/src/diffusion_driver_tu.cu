@@ -213,7 +213,7 @@ void configureForModel(const std::string& m, bool framesEmpty, bool embeddingsOn
                      m == "mol1" || m == "protenix2" || m == "intellifold2" || mx8df2::BZ2_ON;
   mx8df2::FORKS = m == "rosettafold3";
 #if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-  mx8df2::APPROX_READY = ((LF_MX8DF2_APPROX_ALL_SM12 && m != "boltz2") || m == "openbind0") && mx8df2::warmApprox();
+  mx8df2::APPROX_READY = ((LF_MX8DF2_APPROX_ALL_SM12 && (m != "boltz2" || LF_BZ2_MX8_APPROX_SM12)) || m == "openbind0") && mx8df2::warmApprox();
 #endif
 #endif
 #if LF_DIFF_NVFP4_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
