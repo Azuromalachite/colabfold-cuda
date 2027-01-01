@@ -120,8 +120,10 @@ Report the sample count, median and mean including slow calls. Keep the
 individual times. In [HOMIE’s RTX 4090 comparison](https://github.com/sokrypton/colabfold-cuda/pull/2275#issuecomment-8284438623)
 the median time for diffusion fell from 73.5 to 62.6 ms. Two of the 50 INT8
 calls took 77.6 and 77.9 ms, longer than any of the 50 E4M3 calls. The first
-six INT8 measurements missed both. Two calls tell us little about how often
-the slowdown recurs or what causes it.
+six INT8 measurements missed both. [In 115 more calls](https://github.com/sokrypton/colabfold-cuda/pull/2286/commits/2073a60be051177605b884c3b8973c472c6e0f1d)
+one reached 64.0 ms and none reached 77 ms. The pooled median was 62.7 ms.
+Two of 165 calls (1.2%) reached 77 ms. That fraction describes this sample.
+The cause and long-run frequency remain unknown.
 
 Record the UTC start, GPU, power limit, model, input identity, token count,
 full flags and relevant environment settings. For each arm keep the CUDA
@@ -150,6 +152,11 @@ so `model.cif.on` selects PDB. [HOMIE’s comparison](https://github.com/sokrypt
 illustrates both cases. Check that both runs completed and produced fresh
 files before comparing them.
 
+If the files differ, inspect the differing lines and repeat the control
+under the same filename. In [HOMIE’s example](https://github.com/sokrypton/colabfold-cuda/pull/2235)
+all four changed lines out of 4,094 carried the entry ID. The control and
+both excluded models matched byte for byte with a common filename.
+
 Track preparation and fold seeds separately. For AF3-family direct JSON
 jobs `--seed=N` sets both. Even with one value, `--seeds=N` sets the fold
 list alone. The preparation default [depends on the cpp revision](https://github.com/sokrypton/colabfold-agents/blob/ad3c4a31a1fcfebfb5e579308f2f5c5f6661b1c1/BENCHMARK.md#feature-seeds-and-fold-seeds).
@@ -161,6 +168,30 @@ The same executable can select different paths at run time. Verify that
 the proposed path ran on the measured input. If a file mixes runs and
 you cannot recover the settings, keep it for diagnosis and exclude it
 from speedup estimates.
+
+### Which source did you compare?
+
+When switching between PRs, read the file directly from the commit you
+intend to describe. To compare a PR against its branch point, use its
+recorded base and head commits.
+
+```sh
+base=5dda99246
+head=866ac7391
+path=af2/src/af2.cu
+common=$(git merge-base "$base" "$head")
+git show "$common:$path"        # file at the branch point
+git show "$head:$path"          # file in the second revision
+git diff "$base" "$head" -- "$path"  # difference between the two snapshots
+```
+
+The example uses two batch revisions. The second is an ancestor of the
+first. `git log "$base..$head" -- "$path"` lists no commits, yet the two
+files differ. The range only reports commits reachable from the second
+revision that the first lacks. A direct file comparison works in either
+order. Check `git rev-parse "$base:$path" "$head:$path"` for the two blob
+IDs when the contents alone matter. Record the build revision, submodule
+revision, local edits and flags when comparing binaries.
 
 ### Can the check catch a wrong result?
 
