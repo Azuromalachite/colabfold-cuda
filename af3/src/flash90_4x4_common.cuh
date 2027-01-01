@@ -19,9 +19,7 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 #include "flash90_long.h"
 #include "q16bytes.h"
 // 8-bit 4x4: a last block of 16 or 32 keys takes the form for 32, one of 48 or 64 that for 64 (V8T==2, and V8T==0 with --approx).
-#ifndef LF_FL8_4X4_UNIFIED
-#define LF_FL8_4X4_UNIFIED 1
-#endif
+#include "fl8_4x4_unified.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>

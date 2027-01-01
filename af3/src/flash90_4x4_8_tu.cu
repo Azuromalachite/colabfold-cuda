@@ -1,8 +1,8 @@
 #include "af2_only.h"
+#include "fl8_4x4_unified.h"
 // cf-af2 alone never launches the e5m2 softmax, so its E1 units stay empty. Only with the separate forms: the combined ones
-// (LF_FL8_4X4_UNIFIED, on in flash90_4x4_common.cuh) keep every 8-bit V form in these units.
-#if defined(LF_FL8_4X4_UNIFIED) && LF_FL8_4X4_UNIFIED == 0 && \
-    defined(FL8_4X4_LAST) && defined(FL8_4X4_E5) && FL8_4X4_E5 == 1 && defined(LF_FL8_PV8_E5) && LF_FL8_PV8_E5 == 0
+// keep every 8-bit V form in these units.
+#if !LF_FL8_4X4_UNIFIED && defined(FL8_4X4_LAST) && defined(FL8_4X4_E5) && FL8_4X4_E5 == 1 && defined(LF_FL8_PV8_E5) && LF_FL8_PV8_E5 == 0
 #include <cstdio>
 #include <cstdlib>
 #include <cuda_runtime.h>
