@@ -98,3 +98,34 @@ The variants run up to 16 a pass (`--batch=N`; by default as many as the free me
 - the outer product skips the query scores and the k projection;
 - the pair side runs a variant at a time;
 - the final MSA update touches only the query rows.
+
+## Shared memory for the two MSA Pairformer projections on Ada
+
+[HOMIE’s #2182](https://github.com/sokrypton/colabfold-cuda/pull/2182)
+examined an RTX 4090 build at `42b163fdb`. In that build
+[`swigluUp`](../msap/src/swiglu.cuh) selects three stages on a card with
+101,376 bytes of opt-in shared memory per block. The reported 254 registers
+per thread amount to 65,024 for two blocks of 128 threads before rounding.
+The object file’s static shared-memory size omits the dynamic allocation.
+
+[`opmProjectK`](../msap/src/msap.cu) uses the same 16 KiB stage size but
+defaults to five stages on Ada. Both the query and fixed-weight paths use
+this kernel. It processes eight tiles of 32 channels. After the last wait
+its output uses the same storage for 128 rows of 64 floats with stride 68.
+The last float starts at byte 34,796 and ends at byte 34,799. Allow 34,816
+bytes for this layout even if two input stages need only 32,768.
+
+| Stages | Dynamic bytes per block | Bytes for two blocks including CUDA's reserve |
+|---|---:|---:|
+| 5 | 81,920 | 165,888 |
+| 3 | 49,152 | 100,352 |
+| 2 | 34,816 | 71,680 |
+
+[Ada reserves 1 KiB per block and has up to 100 KiB per SM](https://docs.nvidia.com/cuda/ada-tuning-guide/index.html).
+Shared memory alone limits the five-stage version to one block. Both
+shorter rings fit two by this calculation. Actual occupancy and runtime
+need a profile. Shortening the ring also reduces the prefetch distance.
+
+Separate full and tail launches in a trace. At length 512 one chunk
+launches 8,192 blocks. At 513 the first 511 rows launch 10,220 blocks
+and the last two rows launch just 40. That tail cannot fill 128 SMs.
