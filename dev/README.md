@@ -61,6 +61,23 @@ test -e cpp/.git && test "$(git -C cpp rev-parse HEAD)" = "$expected" || exit 1
 For a C++ baseline deliberately held fixed across different CUDA commits, put that full C++ SHA in
 `expected` in both arms instead, since the per-tree gitlinks differ between those commits.
 
+With several pinned arms on one box it is worth checking them together, since the wrong one is not
+the one you would guess:
+
+```bash
+for t in */; do t=${t%/}; [ -x "$t/cf-af3" ] || continue
+  exp=$(git -C "$t" rev-parse HEAD:cpp 2>/dev/null)
+  act=$(git -C "$t/cpp" rev-parse HEAD 2>/dev/null)
+  [ -e "$t/cpp/.git" ] && [ "$act" = "$exp" ] || echo "$t: wants ${exp:0:9}, has ${act:0:9}"
+done
+```
+
+Run over 41 built worktrees here it named three: a matched pair sharing one `cpp` that was not either
+arm's recorded base -- their A-against-B delta survives, an absolute figure against that commit does
+not -- and the main checkout, five commits off its own gitlink. All three had built and run without a
+warning. A pair being wrong together is what saves the comparison, and that is luck rather than
+method.
+
 Look for a runtime switch first. A header that every unit includes, another compiler or other system headers rebuild everything; after changing
 the last two, start from a fresh cache or a build without `--incremental`. The slowest unit touched decides the time, not their number
 (`af3.cu` and the 4x4 attention units are the slow ones), so give a new kernel a small unit of its own. Before a whole build, compile
