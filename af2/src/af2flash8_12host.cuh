@@ -4,6 +4,7 @@
 #include "af2flash8_12.h"
 #include "af2grid12host.cuh"
 #if LF_AF2_FLASH8_12 && LF_GATE_OUT_SM12
+#include <climits>
 
 namespace af2flash8 {
 
@@ -23,11 +24,14 @@ inline bool run(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
   const int cc = ccOf();
   if (cc != 120 && cc != 121 && !(AF2GRID12_ADA && cc == 89)) return false;
   if (n < 256 || heads != 4 || rows == 0 || stride < n || (stride & 7) != 0) return false;
-  if (((rows + (size_t)RR - 1) / (size_t)RR) * (size_t)heads > 65535u) return false;
+  const size_t maxRows = (65535u / (size_t)heads) * (size_t)RR;
+  if (rows > maxRows) return false;
+  const uint64_t nk64 = (((uint64_t)n + 63u) / 64u) * 64u;
+  if (nk64 > (uint64_t)INT_MAX) return false;
   if (!qkvg || !K8 || !bias || !out) return false;
   if ((((uintptr_t)qkvg | (uintptr_t)K8 | (uintptr_t)Vt8 | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
   if (!fitsSmem(SMEM) || !ensureReady()) return false;
-  const int NK = (n + 63) / 64 * 64;
+  const int NK = (int)nk64;
   const int sw = (n >= 3500) ? 4 : 0;
   const bool spec = flash8Spec(-1, n);
 #if LF_AF2_FLASH8_128_SM12
