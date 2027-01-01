@@ -256,7 +256,7 @@ launches, memory use or outputs. In [HOMIE’s check of #2189](https://github.co
 the reported SM89 instruction text matched across the two builds while their
 executables differed in size by 4,328 bytes.
 
-## Three git operations that report success after doing the wrong thing
+## Four operations that report success after doing the wrong thing
 
 Each of these prints something that reads as "it worked". Each has a one-command check that runs
 before the damage, not after it.
@@ -285,6 +285,31 @@ ate something.
 
 **`strings` on a build whose TU is new.** Covered above: `git diff --name-status` distinguishes the
 `A` case (string on one arm, reads as a leak) from the `M` case (both arms, proves nothing).
+
+**A build wrapper whose last statement is `echo`.** A script that runs a compiler, prints its
+status and ends there **exits 0 whatever the compiler did** -- the exit status of a shell script is
+that of its last command, and `echo` always succeeds. A caller that discards stdout and reads `$?`
+then cannot tell a failed build from a good one:
+
+```
+./build.sh tree port > /dev/null 2>&1; echo "rc=$?"     # prints rc=0 for a build that emitted no binary
+```
+
+This happened here while checking a stacked PR: the compile stopped with two errors, no binary was
+written, and the caller reported success. The missing output was noticed only because a later
+`stat` on the binary came back empty.
+
+```
+rc=$?
+sz=$(stat -c%s "cf-$p" 2>/dev/null)
+echo "$t $p rc=$rc ${sz:-NO-BINARY}"
+[ "$rc" -eq 0 ] && [ -n "$sz" ]        # last statement, so it becomes the exit status
+```
+
+Require **both** the status and the artefact: a compiler can exit 0 and write nothing, and a
+wrapper that only forwards the status will not catch it. Test such a guard in both directions --
+on a build you know fails and one you know passes -- since a guard that always fails is as useless
+as one that never does.
 
 The shape they share is that **the failure is silent and the success message is real** -- the
 commit really did run, the rebase really did finish, the grep really did match. None of the three
