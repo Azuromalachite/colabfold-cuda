@@ -380,7 +380,17 @@ case "$short_sm7x" in
   ""|1) short_sm7x=1 ;;
   *) echo "LF_BUILD_SHORT_SM7X must be 0 or 1" >&2; exit 1 ;;
 esac
-: > "$log"
+# The port stamp records a key for the defines. Keep the arguments in
+# the log as well, before parallel workers start writing diagnostics.
+{
+  printf 'requested ports'
+  printf ' %q' "${ports[@]}"
+  printf '\ncommand-line defines (%d)' "${#defines[@]}"
+  if [ ${#defines[@]} -gt 0 ]; then printf ' %q' "${defines[@]}"; fi
+  if [ -n "${NVCC_PREPEND_FLAGS-}" ]; then printf ' [NVCC_PREPEND_FLAGS set]'; fi
+  if [ -n "${NVCC_APPEND_FLAGS-}" ]; then printf ' [NVCC_APPEND_FLAGS set]'; fi
+  printf '\n'
+} > "$log"
 pids=()
 # every file a port's sources reach through #include "...", followed header by header (a quoted include is resolved
 # beside the file that names it; one that resolves nowhere is a toolkit header and left out), one sorted path a line:
