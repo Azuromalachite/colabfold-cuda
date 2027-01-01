@@ -5,6 +5,9 @@
 // direction's 64 pair rows come and go as one box), the weight resident (K-major, 32 KB), one m64n128 product a tile, the residual
 // formed in the pair tile in shared memory and stored by TMA.
 #pragma once
+#ifndef LF_GG_E8_F32
+#define LF_GG_E8_F32 0
+#endif
 #include "h90_api.h"
 #include "kshard.h"
 #include "tu_common.cuh"
@@ -8103,9 +8106,6 @@ LF_ONCE_H bool runGateTrans(const half* gathered, const half* Wout, const float*
 #endif
 
 #if !defined(LF_GOUT90_TU)
-#ifndef LF_GG_E8_F32
-#define LF_GG_E8_F32 0
-#endif
 inline bool ggE8F32On() {
   return (LF_GG_E8_F32 != 0) && (LF_VSMOOTH_V8T >= 2) && fl90::vsmoothV8tOn();
 }
