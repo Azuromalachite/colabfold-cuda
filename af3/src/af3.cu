@@ -1100,7 +1100,7 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if !LF_PAIR_FP16 && LF_DDE_PROJ_SM89
     ddeproj89::MODEL_ON = false;
-    if (m == "opendde" && ccOf() == 89 && gemm16Sms() == 128 && mg::WORLD == 1 && fitsSmem(ddeproj89::SHARED))
+    if (m == "opendde" && ccOf() == 89 && gemm16Sms() == LF_DDE_PROJ_SM89_SMS && mg::WORLD == 1 && fitsSmem(ddeproj89::SHARED))
       CK(ddeproj89::probe(ddeproj89::MODEL_ON));
 #endif
     MXFP8_WIDE_MODEL = m == "intellifold2" || m == "chai1" || m == "protenix2" || m == "mol1";

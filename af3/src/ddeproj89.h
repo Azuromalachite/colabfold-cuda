@@ -7,6 +7,11 @@
 #ifndef LF_DDE_PROJ_SM89
 #define LF_DDE_PROJ_SM89 0
 #endif
+// The SM count the kernels run on: 128, an RTX 4090, where they were measured. --define=LF_DDE_PROJ_SM89_SMS=80 takes
+// an RTX 4080 SUPER instead (dev/ddeproj89.md). A build runs on one count; the device must report it exactly.
+#ifndef LF_DDE_PROJ_SM89_SMS
+#define LF_DDE_PROJ_SM89_SMS 128
+#endif
 
 #if LF_DDE_PROJ_SM89
 namespace ddeproj89 {

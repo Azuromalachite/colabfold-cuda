@@ -4,7 +4,7 @@ The 384-channel pair is large enough that the cost of writing, then rereading, t
 
 ## Scope
 
-Use an sm_89 build on a single 128-SM Ada device with the actual sm_89 kernel available, OpenDDE, explicit `--fp8`, BF16 pair, no approximation, no float32 override and no imposed memory ballast or stage profiling. The kernels are off by default. Enable them with `--define=LF_DDE_PROJ_SM89=1`. All other model and hardware paths use the existing implementation.
+Use an sm_89 build on a single 128-SM Ada device (an 80-SM one with --define=LF_DDE_PROJ_SM89_SMS=80, see the last section) with the actual sm_89 kernel available, OpenDDE, explicit `--fp8`, BF16 pair, no approximation, no float32 override and no imposed memory ballast or stage profiling. The kernels are off by default. Enable them with `--define=LF_DDE_PROJ_SM89=1`. All other model and hardware paths use the existing implementation.
 
 - Starting at 256 tokens the triangle has at least two waves of two resident blocks per SM. It requires whole padded squares with pitch divisible by 16, widths of 32 through 384 in steps of 32 and the existing E4M3 plus T2 path.
 - Grid projections replace standalone streamed normalization and its FP16 GEMM, only when the parent already streams, with 32,768 or more pairs in the chunk. Short final chunks keep the original GEMM in both orientations. The cutoff is one full wave. In direct adversarial replays at 1,998 and 2,048 pairs the original small GEMM rounded differently even with identical normalized halves. No equivalence claim applies to other cuBLAS versions.
@@ -36,3 +36,20 @@ Standard CUDA 12.8.93, cuBLAS 12.8.4, driver 595.112.07, one 24 GB RTX 4090. Par
 Medians in seconds. Cold is the first reported fold per process. Warm host uses monotonic intervals between fold reports. Device usage is the largest sample across both cold and warm calls at about 100 ms resolution. The 1,000-token warm fold ranges were 58.277–58.424 s and 55.275–55.411 s. The separate round means fell 5.10% and 5.15%. Only the triangle path ran at 400 and 800. [Per-process measurements and control runs](ddeproj89.json) include the smaller or negative results. Single comparisons at 255 tokens and under the 20 GB cap were 0.14% and 0.06% slower on unchanged paths. The mixed batch had different sampled peaks at some calls. No memory reduction is claimed.
 
 The full sweep covered 200, 255, 256, 257, 400, 600, 777, 800, 913, 999, 1,000, 1,001, 1,030, 1,200 and 1,400 tokens plus both chains of 1TIM. Every paired full call matched all 19 files, including the ranking and all five samples. A separate 11-pass 1,000-token pair took 63.381 → 60.107 s. These additional length and schedule checks are single comparisons. Kernel replay used captured tensors at 494, 999, 1,000 and 1,001 with the 64 MiB cuBLAS workspace, then finite stress rows, masks, every live width and tail tests. All 662 admitted checks matched. The four kernels use 255 registers/thread, no spills and two resident CTAs/SM. A directly forced 1,998-pair column projection differed in 2,581 bytes, max absolute 0.00390625, with identical normalized values. The size guard excludes that case.
+
+## 80 SMs: RTX 4080 SUPER
+
+The gate is `gemm16Sms() == LF_DDE_PROJ_SM89_SMS`, 128 unless redefined. `--define=LF_DDE_PROJ_SM89=1 --define=LF_DDE_PROJ_SM89_SMS=80` runs the same kernels on an 80-SM card. With the switch off the build is binary-identical to its parent, and with the switch on but the SM count left at 128 an 80-SM card runs the parent's path (same 57 files, same time at 400 tokens).
+
+One RTX 4080 SUPER (80 SMs, 64 MB of L2, 16,376 MiB, 320 W, stock consumer Ada), CUDA 12.8.1, driver 621.24, cuBLAS as shipped in the 12.8.1 image. Parent `99b10562f` (Batch 78), cpp `bb65608d3`. `--fp8`, 10 recycles, 5 samples, 200 steps, seed 1, on the Bench7 OpenDDE inputs at 400 and 1,000 tokens. Each arm is a fresh process that folds the input three times; the first fold is dropped and the other two averaged. ABBA then BAAB, four processes an arm. No other process used the GPU (memory in use was under 1,000 MiB before every process).
+
+| Tokens | Total, ms | Trunk | Files |
+|---:|---:|---:|---|
+| 400 | 15,047 → 14,792 (-1.70%) | -2.2% | all 57 identical |
+| 1,000 | 96,435 → 90,888 (-5.75%) | -6.81% | 57 of 57 differ |
+
+Tokens above about 1,274 do not fit this card with OpenDDE, so 1,000 is the longest length measured in an ABBA. An earlier single-triplet screen on Batch 73 gave -5.4% at 1,200 tokens, with 51 of 57 files differing.
+
+**The 1,000-token files are not the parent's.** On the 4090 every paired call matched all files. Here the grid projection replaces a standalone normalisation and a cuBLAS FP16 GEMM, and the kernel is checked against that GEMM on a 128-SM card; this card's cuBLAS probably chooses another kernel. Against the parent, at 1,000 tokens and seed 1, the C-alpha RMSD after superposition is 0.020 to 0.026 Å over the five samples (largest single-residue shift 0.27 Å), mean pLDDT changes by at most 0.006, pTM stays 0.53, and the five ranking scores move by 1e-4 or less. The parent's own seed 1 against seed 2 differs by 1.1 to 2.9 Å. The parent is bit-deterministic against itself. At 400 tokens only the triangle kernel runs and the files are identical. There is no FoldBench result for OpenDDE here.
+
+A resident server was checked: a 400-token job, a 1,000-token job, then the 400-token job again. Both 400-token jobs matched a cold fold byte for byte. `dev/check_ddeproj89.py` was not run: it compares complete files and would report the 1,000-token difference above.
