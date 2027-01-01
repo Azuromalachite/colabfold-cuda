@@ -1152,6 +1152,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_F8L128_SM12 && LF_F8L128_RR4_SM12 && defined(LF_AF3_MAIN_TU)
     if (!proc().f32) flash8L128RR4Sm12Warm();
 #endif
+#if LF_F8L128_SM12 && LF_F8L128_RR6_SM12 && defined(LF_AF3_MAIN_TU)
+    if (!proc().f32) flash8L128RR6Sm12Warm();
+#endif
     if (grid80::eligibleI8Card()) (void)fl90::pvOvfDev();      // (its first ask allocates: not inside a graph's capture)
 #if LF_TRI_OB0_SM75 && LF_TRI_F16_AB == 1
     if (TRI_F16_AB_T4) (void)fl90::pvOvfDev();

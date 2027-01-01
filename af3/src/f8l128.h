@@ -17,6 +17,17 @@
 #ifndef LF_F8L128_RR4_MIN_N
 #define LF_F8L128_RR4_MIN_N 500
 #endif
+// Opt-in 1-CTA/SM RR=6 BFW (384 threads = 12 warps/SM, 80 KB SMEM, 168-reg budget, 0 B spills, 0-ULP bit-exact):
+// cuts logical bias-tile loads 3.0x vs RR=2 (1.5x vs RR=4) for full row-groups across LINES and GRID paths.
+#ifndef LF_F8L128_RR6_SM12
+#define LF_F8L128_RR6_SM12 0
+#endif
+#if LF_F8L128_RR6_SM12 != 0 && LF_F8L128_RR6_SM12 != 1
+#error "LF_F8L128_RR6_SM12 must be 0 or 1"
+#endif
+#ifndef LF_F8L128_RR6_MIN_N
+#define LF_F8L128_RR6_MIN_N 640
+#endif
 #ifndef LF_F8L128_SM89
 #define LF_F8L128_SM89 1
 #endif
@@ -75,6 +86,27 @@ inline void launchGridRR4(bool, bool, const half*, const uint8_t*, const uint8_t
   std::abort();
 }
 #endif
+#if LF_F8L128_SM12 && LF_F8L128_RR6_SM12
+constexpr int RR6 = 6;
+constexpr int WARPS6 = 2;
+constexpr int MT6 = 4;
+constexpr size_t STAGE_RR6 = (size_t)RR6 * (BK * 32 + 32 * BK) + (size_t)BQ * LDB * 2;
+constexpr size_t SMEM_RR6 = 2 * STAGE_RR6;
+static_assert(SMEM_RR6 == 81920 && SMEM_RR6 + 1024 <= (100 << 10), "fits sm_120 100 KB SMEM");
+static_assert((size_t)WARPS6 * RR6 * 16 * (32 * 4 + 32) <= SMEM_RR6, "epilogue Es fits stages");
+inline bool readyRR6() { return false; }
+inline void launchLinesRR6(bool, const half*, const uint8_t*, const uint8_t*, const half*,
+                           int, half*, int, int, int, size_t, int, cudaStream_t) {
+  std::fprintf(stderr, "Error: f8l128::launchLinesRR6 called in build without sm_89/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchGridRR6(bool, bool, const half*, const uint8_t*, const uint8_t*,
+                          const half*, int, half*, int, int, int, size_t,
+                          int, bool, cudaStream_t) {
+  std::fprintf(stderr, "Error: f8l128::launchGridRR6 called in build without sm_89/sm_120 kernels\n");
+  std::abort();
+}
+#endif
 #else
 // Returns true iff native sm_12x device code is present and dynamic SMEM is configured for all 6 instantiations.
 bool ready();
@@ -104,6 +136,25 @@ void launchLinesRR4(bool spec, const half* q, const uint8_t* K8, const uint8_t* 
                     cudaStream_t stream);
 
 void launchGridRR4(bool spec, bool nogate, const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
+                   const half* bias, int biasStride, half* out, int n, int NK, int heads, size_t rows,
+                   int sw, bool qgPack, cudaStream_t stream);
+#endif
+#if LF_F8L128_SM12 && LF_F8L128_RR6_SM12
+constexpr int RR6 = 6;
+constexpr int WARPS6 = 2;
+constexpr int MT6 = 4;
+constexpr size_t STAGE_RR6 = (size_t)RR6 * (BK * 32 + 32 * BK) + (size_t)BQ * LDB * 2;  // 40,960 B
+constexpr size_t SMEM_RR6 = 2 * STAGE_RR6;                                               // 81,920 B (80 KB, 1 CTA/SM)
+static_assert(SMEM_RR6 == 81920 && SMEM_RR6 + 1024 <= (100 << 10), "fits sm_120 100 KB SMEM");
+static_assert((size_t)WARPS6 * RR6 * 16 * (32 * 4 + 32) <= SMEM_RR6, "epilogue Es fits stages");
+
+bool readyRR6();
+
+void launchLinesRR6(bool spec, const half* q, const uint8_t* K8, const uint8_t* Vt8, const half* bias,
+                    int biasStride, half* out, int n, int NK, int heads, size_t rows, int sw,
+                    cudaStream_t stream);
+
+void launchGridRR6(bool spec, bool nogate, const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
                    const half* bias, int biasStride, half* out, int n, int NK, int heads, size_t rows,
                    int sw, bool qgPack, cudaStream_t stream);
 #endif
