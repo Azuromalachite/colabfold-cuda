@@ -27,6 +27,15 @@
 #error "LF_OFOLD_SPATT must be 0 or 1"
 #endif
 
+// Unconditionally default-OFF: normal -DLF_OFOLD_SPATT=1 builds make 0 std::getenv() calls.
+// Opt in explicitly via -DLF_OFOLD_SPATT_ENV=1 for same-binary A/B or trace diagnostics.
+#ifndef LF_OFOLD_SPATT_ENV
+#define LF_OFOLD_SPATT_ENV 0
+#endif
+#if LF_OFOLD_SPATT_ENV != 0 && LF_OFOLD_SPATT_ENV != 1
+#error "LF_OFOLD_SPATT_ENV must be 0 or 1"
+#endif
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -443,11 +452,13 @@ inline int readEnvMinT(const char* name, FILE* warnOut = stderr) noexcept {
   return val;
 }
 
-// Runtime opt-out and diagnostics (only invoked when compiled with LF_OFOLD_SPATT=1).
-// Latched once per process via C++11 thread-safe static init for resident-server consistency.
+// Runtime opt-out and diagnostics: active ONLY when both LF_OFOLD_SPATT=1 and LF_OFOLD_SPATT_ENV=1.
+// Normal -DLF_OFOLD_SPATT=1 builds make 0 std::getenv() calls (pure compile-time control).
 inline bool runtimeOptOut() noexcept {
 #if LF_OFOLD_SPATT == 0
   return true;
+#elif LF_OFOLD_SPATT_ENV == 0
+  return false;
 #else
   static const bool optOut = !readEnvBool("OFOLD_SPATT", true);
   return optOut;
@@ -455,7 +466,7 @@ inline bool runtimeOptOut() noexcept {
 }
 
 inline bool traceEnabled() noexcept {
-#if LF_OFOLD_SPATT == 0
+#if LF_OFOLD_SPATT == 0 || LF_OFOLD_SPATT_ENV == 0
   return false;
 #else
   static const bool on = readEnvBool("OFOLD_SPATT_TRACE", false);
@@ -464,7 +475,7 @@ inline bool traceEnabled() noexcept {
 }
 
 inline int runtimeMinTOverride() noexcept {
-#if LF_OFOLD_SPATT == 0
+#if LF_OFOLD_SPATT == 0 || LF_OFOLD_SPATT_ENV == 0
   return 0;
 #else
   static const int minT = readEnvMinT("OFOLD_SPATT_MIN_T");

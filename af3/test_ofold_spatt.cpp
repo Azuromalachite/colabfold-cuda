@@ -1,7 +1,8 @@
 // Standalone C++17 host unit test for OFold Block-Sparse TriAttn policy (ofold_spatt.h).
-// Build & run (both switch states):
+// Build & run (all switch states):
 //   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_OFOLD_SPATT=0 af3/test_ofold_spatt.cpp -o /tmp/test_ofold_spatt_off && /tmp/test_ofold_spatt_off
 //   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_OFOLD_SPATT=1 af3/test_ofold_spatt.cpp -o /tmp/test_ofold_spatt_on && /tmp/test_ofold_spatt_on
+//   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_OFOLD_SPATT=1 -DLF_OFOLD_SPATT_ENV=1 af3/test_ofold_spatt.cpp -o /tmp/test_ofold_spatt_env && /tmp/test_ofold_spatt_env
 #undef NDEBUG
 #include "src/ofold_spatt.h"
 
@@ -358,7 +359,8 @@ int main() {
   testGraphKeySeparation();
   testMultiChainFloor();
   testVScaleAndSizing();
-  std::printf("PASS: test_ofold_spatt (LF_OFOLD_SPATT=%d, mode=%s)\n",
-              LF_OFOLD_SPATT, LF_OFOLD_SPATT ? "opt-in-ON" : "default-OFF");
+  std::printf("PASS: test_ofold_spatt (LF_OFOLD_SPATT=%d, ENV=%d, mode=%s)\n",
+              LF_OFOLD_SPATT, LF_OFOLD_SPATT_ENV,
+              LF_OFOLD_SPATT ? "opt-in-ON" : "default-OFF");
   return 0;
 }
