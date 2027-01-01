@@ -4,23 +4,18 @@
 // inside the same scale block per thread loads scales once and emits one coalesced uint4
 // store per row (638-718 GB/s, 1.41x-1.52x bit-exact speedup across all 4 ESM-C 6B shapes).
 
-const RPT = 8
-
+// For positive G divisible by 8 the scale at the start of an eight-row
+// tile is also the scale of every live row in that tile. The last tile
+// and the last scale group can both be short. GROUPS = (IN + G - 1) / G.
 spec esmc_expand_i8_rpt8(
     Q:     i8[IN, OUT],
-    Scale: f32[IN / G, OUT]
+    Scale: f32[GROUPS, OUT]
 ) -> (
     W:     f16[IN, OUT]
 ) {
-    par rb in 0..(IN / RPT) {
-        par col8 in 0..(OUT / 8) {
-            let s0: f32[8] = Scale[(rb * RPT) / G, col8*8 : col8*8+8]
-            for k in 0..RPT {
-                let row = rb * RPT + k
-                par j in 0..8 {
-                    W[row, col8*8 + j] = f16(s0[j] * f32(Q[row, col8*8 + j]))
-                }
-            }
+    par row in 0..IN {
+        par col in 0..OUT {
+            W[row, col] = f16(Scale[row / G, col] * f32(Q[row, col]))
         }
     }
 }

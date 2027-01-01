@@ -344,7 +344,11 @@ __global__ void expandColumnsInt8R8K(const signed char* __restrict__ q, const fl
     h[1] = __floats2half2_rn(s0.z * (float)(signed char)((u0 >> 16) & 255), s0.w * (float)(signed char)(u0 >> 24));
     h[2] = __floats2half2_rn(s1.x * (float)(signed char)(u1 & 255), s1.y * (float)(signed char)((u1 >> 8) & 255));
     h[3] = __floats2half2_rn(s1.z * (float)(signed char)((u1 >> 16) & 255), s1.w * (float)(signed char)(u1 >> 24));
-    *reinterpret_cast<uint4*>(w + idx) = *reinterpret_cast<const uint4*>(&h[0]);
+    // The output is aligned for a vector store. The half2 array need
+    // not have uint4 alignment, so copy its representation first.
+    uint4 packed;
+    memcpy(&packed, h, sizeof(packed));
+    *reinterpret_cast<uint4*>(w + idx) = packed;
   }
 }
 #else
@@ -355,7 +359,7 @@ __global__ void expandColumnsInt8R8K(const signed char* __restrict__ q, const fl
 // (the launch: the sixteen-column form where the shapes and addresses allow it)
 inline void expandColumnsInt8(const signed char* q, const float* scale, __half* w, int in, int out, int g) {
 #if LF_ESMC_EXPAND8
-  if (in > 0 && ((in + 7) >> 3) <= 65535 && g >= 8 && (g & 7) == 0 && (out & 7) == 0 &&
+  if (in > 0 && in <= 8 * 65535 && g >= 8 && (g & 7) == 0 && (out & 7) == 0 &&
       (((uintptr_t)q | (uintptr_t)scale | (uintptr_t)w) & 15) == 0) {
     const dim3 gr((unsigned)(((out >> 3) + 255) / 256), (unsigned)((in + 7) >> 3));
     expandColumnsInt8R8K<<<gr, 256, 0, STREAM>>>(q, scale, w, in, out, g);
