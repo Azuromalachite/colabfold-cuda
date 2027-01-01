@@ -1,8 +1,13 @@
 // The sticky pv-overflow word is written by a kernel and read back by fl90::pvOverflowed(),
 // which clears it on a positive. This checks that read-and-clear against a real device word
 // rather than a host-side flag: setting `v` after the copy would bypass the very read under
-// test. Requested by PLUMB on #2210; the producers that signal through this word include
-// fg2r86 (sm_86/sm_89), deadqk_tu.cu and chai_triout90_tu.cu, so the contract is shared.
+// test. Requested by PLUMB on #2210.
+//
+// What is pinned here is the reader, fl90::pvOverflowed(), which many producers across
+// several architectures signal through and which has no architecture test of its own. So the
+// contract holds wherever it is called, and a card that cannot run a given producer can still
+// check it. (An earlier version of this comment named fg2r86 as an sm_89 producer. It is not:
+// flashGrid2RSm86Try declines on ccOf() != 86, so it never runs on sm_89. PLUMB caught it.)
 //
 // nvcc -std=c++17 -arch=sm_89 -O2 --default-stream per-thread af3/test_pvovf_read_clear.cu \
 //   -o test-pvovf-read-clear -lcublas -lcublasLt -ldl
