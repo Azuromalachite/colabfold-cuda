@@ -285,16 +285,24 @@ inline bool runContig(const std::string& pre, const P16* g16,
                       ) {
 #if LF_GOUT_IF2_SM12
   const PreparedContig prep = (prepped && prepped->p) ? *prepped : prepareContig(pre, g16, pairDst, prs, Wd, C);
+  const bool hasSfG8 = (sfG8 != nullptr);
+#else
+  const PreparedContig prep = prepareContig(pre, g16, pairDst, prs, Wd, C);
+  constexpr bool hasSfG8 = false;
+#endif
   const Packed* p = prep.p;
   unsigned* ovf = prep.ovf;
   if (!p) {
 #if LF_CHAI_JOIN_GOUT_SM12
     if (CHAI_JOIN.rowDone && pre == CHAI_JOIN.colPre) flushChaiJoinRow();
 #endif
+#if LF_GOUT_IF2_SM12
     if (sfG8) { fprintf(stderr, "mx8go12: consumer declined packed MPFA output\n"); lfExit(1); }
+#endif
     return false;
   }
   bool ok = false;
+#if LF_GOUT_IF2_SM12
   if (prep.useRowColIn && rowColInCanLaunch(pre, pairDst, prs, Wd, C)) {
     cudaError_t lerr = cudaSuccess;
     ok = launchContigRowColIn(&p->tmW, reinterpret_cast<const uint4*>(p->sfW),
@@ -307,8 +315,9 @@ inline bool runContig(const std::string& pre, const P16* g16,
     if (!ok && lerr != cudaSuccess) CK(lerr);
     if (ok) ROW_COL_IN.done = true;
   }
+#endif
 #if LF_CHAI_JOIN_GOUT_SM12
-  if (!ok && !sfG8 && CHAI_JOIN.want && Wd == 256 && C == 256 &&
+  if (!ok && !hasSfG8 && CHAI_JOIN.want && Wd == 256 && C == 256 &&
       pairDst == CHAI_JOIN.pairDst && prs == (size_t)CHAI_JOIN.n * (size_t)CHAI_JOIN.n) {
     if (!CHAI_JOIN.rowDone && pre == CHAI_JOIN.rowPre && g16 == CHAI_JOIN.rowG16) {
       CHAI_JOIN.rowPrep = prep;
@@ -331,16 +340,17 @@ inline bool runContig(const std::string& pre, const P16* g16,
 #if LF_CHAI_JOIN_GOUT_SM12
     if (CHAI_JOIN.rowDone && pre == CHAI_JOIN.colPre) flushChaiJoinRow();
 #endif
+#if LF_GOUT_IF2_SM12
     ok = launchContig(Wd, &p->tmW, reinterpret_cast<const uint4*>(p->sfW),
                       g16, pairDst, prs, C, ovf, STREAM, sfG8);
     if (ok && sfG8) CK(cudaGetLastError());
-  }
-  if (sfG8 && !ok) { fprintf(stderr, "mx8go12: failed to consume packed MPFA output\n"); lfExit(1); }
 #else
-  const PreparedContig prep = prepareContig(pre, g16, pairDst, prs, Wd, C);
-  if (!prep.p) return false;
-  const bool ok = launchContig(Wd, &prep.p->tmW, reinterpret_cast<const uint4*>(prep.p->sfW),
-                               g16, pairDst, prs, C, prep.ovf, STREAM);
+    ok = launchContig(Wd, &p->tmW, reinterpret_cast<const uint4*>(p->sfW),
+                      g16, pairDst, prs, C, ovf, STREAM);
+#endif
+  }
+#if LF_GOUT_IF2_SM12
+  if (sfG8 && !ok) { fprintf(stderr, "mx8go12: failed to consume packed MPFA output\n"); lfExit(1); }
 #endif
   if (ok) fl90::PV_HACC_USED = true;
   return ok;
