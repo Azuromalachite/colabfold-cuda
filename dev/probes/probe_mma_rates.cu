@@ -702,7 +702,8 @@ static Summary runProbe(const char* name, const char* slowInstr, const char* fas
   for (int r = 0; r <= repeats; ++r) {
     auto t0 = std::chrono::steady_clock::now();
     fn<<<1, kThreads, 0, stream>>>(dOut, dSink, iters, (uint32_t)(0x9E3779B9u + r));
-    cudaError_t err = cudaMemcpyAsync(hOut, dOut, sizeof(PhaseResult), cudaMemcpyDeviceToHost, stream);
+    cudaError_t err = cudaGetLastError();
+    if (err == cudaSuccess) err = cudaMemcpyAsync(hOut, dOut, sizeof(PhaseResult), cudaMemcpyDeviceToHost, stream);
     if (r == 0 && err == cudaSuccess) {
       err = cudaMemcpyAsync(hSink, dSink, kSinkElems * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
     }
@@ -834,8 +835,10 @@ int main(int argc, char** argv) {
     fprintf(stderr, "CUDA device %d unavailable (count=%d)\n", dev, devCount);
     return 1;
   }
-  if (cudaSetDevice(dev) != cudaSuccess) {
-    fprintf(stderr, "cudaSetDevice(%d) failed\n", dev);
+  cudaError_t setErr = cudaSetDevice(dev);
+  if (setErr != cudaSuccess) {
+    fprintf(stderr, "probe_mma_rates: cudaSetDevice(%d) failed: %s (%d)\n",
+            dev, cudaGetErrorString(setErr), (int)setErr);
     return 1;
   }
 
@@ -1017,6 +1020,7 @@ int main(int argc, char** argv) {
       if (cpyErr != cudaSuccess) {
         (void)cudaGetLastError();
         stressSyncOk = false;
+        warpUnknown = totalStressWarps;
       } else {
         for (int v : hWarpExit) {
           if (v == mma_probe::kWarpExitStop) ++warpStop;
