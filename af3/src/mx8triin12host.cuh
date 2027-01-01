@@ -2,6 +2,7 @@
 // Included inside pairtrack.cuh when LF_MXFP8_TRIIN_SM12 != 0 && defined(LF_AF3_MAIN_TU).
 #pragma once
 #include "mx8triin12.h"
+#include "chai_triout12.h"
 #if LF_MXFP8_TRIIN_SM12 && defined(LF_AF3_MAIN_TU)
 namespace mx8ti12 {
 struct Packed {
@@ -123,7 +124,11 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0) return false;
   if (C != 256 && C != 320 && C != 384 && C != 448 && C != 512) return false;
+#if LF_CHAI_DUAL_TRI_SM12 && LF_MXFP8_TRIIN_1P256_SM12
+  if (!pair || !lnScale || !lnOffset || !Wp || !Wgate || !Wgl || !a8 || !b8 || (!t2 && !(C == 256 && tr))) return false;
+#else
   if (!pair || !lnScale || !lnOffset || !Wp || !Wgate || !Wgl || !a8 || !b8 || !t2) return false;
+#endif
   if (n <= 0 || np <= 0 || np > 65535 || (np & 15) != 0 || cs != (size_t)np * (size_t)np) return false;
   if (K <= 0 || K > C) return false;
   if (!fitsSmem(SMEM)) return false;

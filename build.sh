@@ -1170,7 +1170,7 @@ for port in "${ports[@]}"; do
         af3:mx8trans12_tu.cu|af3:mx8tri12_tu.cu|af3:mx8triin12_tu.cu|af3:mx8triout12_tu.cu|\
         af3:mx8wide12_tu.cu|\
         af3:dtf16_12_tu.cu|af3:f8l2_tu.cu|af3:fg2r64_sm12_tu.cu|af3:goutgin12_tu.cu|af3:goutgin8h12_tu.cu|\
-        af3:toutgin8h12_tu.cu|af3:triprod8w12_tu.cu|\
+        af3:chai_triout12_tu.cu|af3:toutgin8h12_tu.cu|af3:triprod8w12_tu.cu|\
         af2:af2_msa8_12_tu.cu|af2:af2fp8gemm12_tu.cu|af2:af2msatr12_tu.cu|af2:af2opm12_tu.cu|af2:af2pairtr12_tu.cu|\
         ef2:ef2mx8_tu.cu|rfd4p:triin8_12_tu.cu)
           [ -z "$omit_sm120" ] || continue ;;
