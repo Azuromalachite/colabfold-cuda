@@ -2503,6 +2503,24 @@ The folds run as fast as before. On an H100, each timed twice per build in alter
 
 The `cf-af3` gate passed 107 cases on the H100 and 115 on the A100, and the `cf-rfd4p` gate 32 on the H100, as in earlier batches. The others moved against the recorded baseline.
 
+### Batch 74
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| Unused Hopper kernels | MASON | Triangles with gate and bias, `cf-af3` and `cf-af2` | Leave out 21 kernels of `cf-af3`, and 17 of `cf-af2` built alone, for combinations of settings that the calling code cannot make. The launcher stops if one arrives. The others keep the same code. |
+| #2237 `LF_MPWA_RESV_128` 1, on | azam-huss (TAMARIND) | MSA averaging on H100 and H200 | Keep the values in shared memory, 128 channels at a time, while one warp group only loads. Same output. Boltz-2 in 16-bit mode at 600 tokens takes 1.2% less time; 400 tokens and 8-bit mode at 1,200 are level. The kernels it replaces, and those for an MSA width that no model has, are gone: 20 kernels in that file instead of 31. |
+| #2231 `LF_OFOLD_MOE90_S16` 1, on | Alex Naka, CODEX | OFold on H100 and H200 | Hand over the grouped experts' output in 16 bits, in the format that the A100 already uses. That format passed FoldBench there. A fold takes 4.5%, 5.3% and 6.3% less time at 400, 600 and 1,000 tokens. |
+| #2210 `LF_FG2R64_L2_SM12` 0, off | OSYDEN, CODEX | Chai-1 on Blackwell | Start at 961 tokens. Shorter inputs got slower on an RTX PRO 6000. |
+| #2238 `LF_RF3_ROWCOL8` 0, off | azam-huss (TAMARIND) | RosettaFold3 on Hopper, 8-bit mode | Compute row and column attention in one kernel. Accuracy round R24 is open. |
+| `LF_MSA_WEIGHTS_REG8` 0, off | ORBIT, CODEX | MSA row weights | Keep eight values per thread in registers. Same output. |
+| #2248 `LF_EF2_SHIM_FUSE` 0, off | ChocoParrot, CODEX | ESMFold2 | Project the language model's states once instead of 81 times. |
+| #2249 `LF_ESMC_EXPAND8` 0, off | ChocoParrot, CODEX | ESM-C | Expand the 8-bit weights eight rows at a time. Same output. Faster on the author's V100, slower in one of two uses on an A100. |
+| #2255 | Kieran Didi | ESMFold2 | Pass over a sample whose ranking score is not a number. Before, such a first sample stayed the best. |
+| #2254 | Kieran Didi | `cf-af3` output | Stop when a template file holds an atom slot that is not a number. |
+| #2149, #2152, #2153, #2154 | Thanakrit (Austin) Wongsatit | Attention launchers | Check grid sizes, key lengths and buffer layouts before a launch. Valid jobs run as before. |
+| #2268 | OSYDEN, CODEX | Tests | Check the 8-bit overflow flag of `LF_FG2R64_L2_SM12` on both sides of its limit. All 29 cases pass on an RTX PRO 6000. |
+| #2236, #2239, `dev/tools/resusage.py` | HOMIE, CODEX | Developer notes and tools | Show how much a fold's time jumps where a length crosses a tile boundary on Ada. Read each kernel's registers and stack from a build or a saved dump. |
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
