@@ -313,3 +313,46 @@ that the counter can fire on a known case. Time uninstrumented builds.
   saw matching embeddings on the same GPU family with three requests for
   a V100-only path. The new kernel ran zero times. This checked fallback.
   The active path still needed a V100.
+
+## When the PR supplies the hook its own test needs, the evidence is one-armed
+
+A fix whose test compiles against both revisions gives a before and an after. A fix that **adds the
+hook making its own test buildable** cannot: there is no base arm, and "head passes" is then a
+weaker claim than the same words next to a two-armed result.
+
+Two PRs from one author, in the same file, added:
+
+```c
+#ifndef RFD4P_GENERATE_STUB_INCLUDED
+#include "generate.cuh"
+#endif
+```
+
+so their tests could stub a chain that otherwise reaches `generate.cuh` -> `decoder.cuh` ->
+`af3/src/kshard.h`. Without the guard a host `g++ -Werror` build meets device code and dies:
+**2,907 errors** on one, **6,366** on the other, dominated by `expected primary-expression before
+'<<'`, `right operand of comma operator has no effect` and `ignoring '#pragma unroll'`.
+
+That is a legitimate thing for a PR to do. It is also a fact about the evidence, and it should be
+stated in the review rather than left for the reader to infer from an absent table.
+
+**What a one-armed check can still establish**, and what it cannot:
+
+```
+can:     the new code's own paths agree with each other
+         (three SIMD tiers, four rounding modes, digests identical)
+can:     the suite is not a vacuous pass -- remove a guard, watch it name the case
+cannot:  a speedup, which needs a base to divide by
+cannot:  that head reproduces the BASE's numerics, as opposed to head's tiers
+         reproducing one another
+```
+
+The last line is the one to guard against. Cross-tier agreement looks like bit-exactness and reads
+like it in a summary, but it is a statement about the new code being internally consistent.
+
+**Two cheap ways to close it**, worth asking the author for: a reference digest from the base
+algorithm committed alongside the test, or the stub guard backported far enough that base builds.
+
+One more hazard, from reviewing three PRs by one author in a row: the pull toward writing "all
+confirmed" over evidence of two different strengths is strong, and nothing in the individual
+results resists it. Say which arms each one had.
