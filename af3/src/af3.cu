@@ -285,7 +285,10 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--msa-draw=", 11)) { if (!msaDrawFlag(argv[i] + 11)) return 1; }   // slot (default) | pass
     else if (int r = diffusionFlag(argv[i], diffusion)) { if (r < 0) return 1; }                 // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--sigma-max=", 12)) { if (!lf::doubleFlag("--sigma-max", argv[i] + 12, SAMPLER_SIGMA_MAX, 0)) return 1; }   // where diffusion starts
-    else if (!strncmp(argv[i], "--frames=", 9)) framesDir = argv[i] + 9;   // each step's prediction, streamed (FrameStreamer)
+    else if (!strncmp(argv[i], "--frames=", 9)) {   // each step's prediction, streamed (FrameStreamer)
+      if (!argv[i][9]) { fprintf(stderr, "--frames requires a directory\n"); return 1; }
+      framesDir = argv[i] + 9;
+    }
     else if (!strncmp(argv[i], "--profile-trace=", 16)) {                                                      // one row a launch, with its stream
       if (!argv[i][16]) { fprintf(stderr, "--profile-trace requires a path\n"); return 1; }
       profile = true; prof::tracePath = argv[i] + 16;
@@ -4522,7 +4525,10 @@ static int foldMain(int argc, char** argv) {
           if (!f.compare(0, 11, "--schedule=") || !f.compare(0, 17, "--schedule-split=")) setSchedule = true;
         }
         else if (!f.compare(0, 12, "--sigma-max=")) { if (!lf::doubleFlag("--sigma-max", f.c_str() + 12, SAMPLER_SIGMA_MAX, 0)) return 1; }
-        else if (!f.compare(0, 9, "--frames=")) framesDir = f.substr(9);
+        else if (!f.compare(0, 9, "--frames=")) {
+          if (f.size() == 9) { fprintf(stderr, "--frames requires a directory\n"); return 1; }
+          framesDir = f.substr(9);
+        }
         else if (!f.compare(0, 11, "--recycles=")) { if (!lf::intFlag("--recycles", f.c_str() + 11, recycles, 0, 1000)) return 1; setR = true; }
         else if (!f.compare(0, 7, "--seed=")) { if (!seedFlag(f.c_str() + 7, seed)) return 1; jobSeed = true; }
         else if (!f.compare(0, 8, "--seeds=")) { if (!uniqueSeedsFlag(f.c_str() + 8, seedsArg)) return 1; jobSeeds = true; }
