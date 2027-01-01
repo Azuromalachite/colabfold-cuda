@@ -39,6 +39,12 @@
 #ifndef LF_DG_BOUNDS_CLIFF
 #define LF_DG_BOUNDS_CLIFF 1
 #endif
+#ifndef LF_DG90_SCALE_UNIFIED
+#define LF_DG90_SCALE_UNIFIED 0
+#endif
+#if LF_DG90_SCALE_UNIFIED != 0 && LF_DG90_SCALE_UNIFIED != 1
+#error "LF_DG90_SCALE_UNIFIED must be 0 or 1"
+#endif
 #include "chai_qkv_nogate.h"
 #include "chai_hn8_rht.h"
 
@@ -1268,7 +1274,18 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
     }
     wgmma_wait<0>();
     if constexpr (NW > 1) { __syncthreads(); }
+#if LF_DG90_SCALE_UNIFIED
+    static_assert(!SCALE, "LF_DG90_SCALE_UNIFIED expects SCALE=false");
+    if constexpr (NW == 2 && BM == 144 && ST == 6 && KFIX == 768) {
+      if (al != 1.f) {
+        const __half2 al2 = __float2half2_rn(al);
+#pragma unroll
+        for (int i = 0; i < BM / 4; ++i) acc[i] = scale_h2(acc[i], al2);
+      }
+    }
+#else
     const __half2 al2 = __float2half2_rn(al);
+#endif
 #pragma unroll
     for (int rb = 0; rb < NBLK; ++rb) {
       const int rOff = rb * 64, rLim = (BM - rOff) < 64 ? (BM - rOff) : 64, n16 = rLim >> 4;
@@ -1278,7 +1295,9 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
         if (c2 < n16) {
           const int g0 = (rOff >> 3) + 2 * c2;
           uint32_t hA0 = acc[2 * g0], hB0 = acc[2 * g0 + 1], hA1 = acc[2 * (g0 + 1)], hB1 = acc[2 * (g0 + 1) + 1];
+#if !LF_DG90_SCALE_UNIFIED
           if constexpr (SCALE) { hA0 = scale_h2(hA0, al2); hB0 = scale_h2(hB0, al2); hA1 = scale_h2(hA1, al2); hB1 = scale_h2(hB1, al2); }
+#endif
           const int srow = 16 * c2 + 8 * (mtx >> 1) + (lane & 7);
           stsm_x4_t(sO_u + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), hA0, hB0, hA1, hB1);
         }
@@ -1286,7 +1305,9 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
       if ((rLim & 15) == 8) {
         const int g0 = (rOff >> 3) + 2 * n16;
         uint32_t hA0 = acc[2 * g0], hB0 = acc[2 * g0 + 1];
+#if !LF_DG90_SCALE_UNIFIED
         if constexpr (SCALE) { hA0 = scale_h2(hA0, al2); hB0 = scale_h2(hB0, al2); }
+#endif
         const int srow = 16 * n16 + (lane & 7);
         stsm_x2_t(sO_u + (uint32_t)srow * 128u + ((gran ^ (uint32_t)(srow & 7)) << 4), hA0, hB0);
       }
@@ -1325,6 +1346,15 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
     }
     wgmma_wait<0>();
     if constexpr (NW > 1) { __syncthreads(); }
+#if LF_DG90_SCALE_UNIFIED
+    static_assert(!SCALE, "LF_DG90_SCALE_UNIFIED expects SCALE=false");
+    if constexpr (NW == 2 && BM == 144 && ST == 6 && KFIX == 768) {
+      if (al != 1.f) {
+#pragma unroll
+        for (int i = 0; i < BM / 2; ++i) acc[i] *= al;
+      }
+    }
+#endif
 #pragma unroll
     for (int rb = 0; rb < NBLK; ++rb) {
       const int rOff = rb * 64, rLim = (BM - rOff) < 64 ? (BM - rOff) : 64, n16 = rLim >> 4;
@@ -2016,11 +2046,12 @@ DG90_IMPL void launchF16Ct(const half* x, const half* wKMajor, half* out, int M,
   makeMap2D(&p.tmOutTail, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, N, M, (size_t)N * 2, 64, tailR);
   static const int qkvPreW = 1;
   p.M = M; p.N = N; p.K = K; p.preW = (N == 3072 && qkvPreW > 0) ? qkvPreW : ST; p.alpha = alpha;
+  constexpr bool K_SCALE = LF_DG90_SCALE_UNIFIED ? false : SCALE;
   dim3 gr((unsigned)(N / BW), (unsigned)((M + BM - 1) / BM));
   if constexpr (NW == 4 && BM >= 192) {
     static LF_TLS bool attrSetH = false;
-    if (!attrSetH) { CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSetH = true; }
-    pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, true>, gr, dim3(128 * NW), smem, p);
+    if (!attrSetH) { CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM, K_SCALE, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSetH = true; }
+    pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, K_SCALE, KFIX, true>, gr, dim3(128 * NW), smem, p);
     return;
   } else {
   // Only the unaligned qkvHand == 3 fallback calls this shape, with the default hacc=false.
@@ -2031,30 +2062,30 @@ DG90_IMPL void launchF16Ct(const half* x, const half* wKMajor, half* out, int M,
     }
   } else if (hacc) {
     static LF_TLS bool attrSetH = false;
-    if (!attrSetH) { CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSetH = true; }
+    if (!attrSetH) { CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM, K_SCALE, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSetH = true; }
     if constexpr (NW == 1 && BM == 152) {
       const int clX = (cl4Mask() & 1) ? 4 : 1;
-      clusterLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, true>, gr, dim3(128 * NW), smem, clX, true, p);
+      clusterLaunch(f16CtK<NW, BM, ST, CTA_SM, K_SCALE, KFIX, true>, gr, dim3(128 * NW), smem, clX, true, p);
     } else if ((zyCl12Mask() & 8) && N == 768 && (K == 768 || K == 1536)) {
       const int clX = ((gr.x & 1u) == 0) ? 2 : 1;
       const int clY = (clX == 1 && (gr.y & 1u) == 0) ? 2 : 1;
-      clusterLaunch2D(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, true>, gr, dim3(128 * NW), smem, clX, clY, true, p);
+      clusterLaunch2D(f16CtK<NW, BM, ST, CTA_SM, K_SCALE, KFIX, true>, gr, dim3(128 * NW), smem, clX, clY, true, p);
     } else {
-      pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, true>, gr, dim3(128 * NW), smem, p);
+      pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, K_SCALE, KFIX, true>, gr, dim3(128 * NW), smem, p);
     }
     return;
   }
   static LF_TLS bool attrSet = false;
-  if (!attrSet) { CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
+  if (!attrSet) { CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM, K_SCALE, KFIX, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
   if constexpr (NW == 1 && BM == 152) {
     const int clX = (cl4Mask() & 1) ? 4 : 1;
-    clusterLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, false>, gr, dim3(128 * NW), smem, clX, true, p);
+    clusterLaunch(f16CtK<NW, BM, ST, CTA_SM, K_SCALE, KFIX, false>, gr, dim3(128 * NW), smem, clX, true, p);
   } else if ((zyCl12Mask() & 8) && N == 768 && (K == 768 || K == 1536)) {
     const int clX = ((gr.x & 1u) == 0) ? 2 : 1;
     const int clY = (clX == 1 && (gr.y & 1u) == 0) ? 2 : 1;
-    clusterLaunch2D(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, false>, gr, dim3(128 * NW), smem, clX, clY, true, p);
+    clusterLaunch2D(f16CtK<NW, BM, ST, CTA_SM, K_SCALE, KFIX, false>, gr, dim3(128 * NW), smem, clX, clY, true, p);
   } else {
-    pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, false>, gr, dim3(128 * NW), smem, p);
+    pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, K_SCALE, KFIX, false>, gr, dim3(128 * NW), smem, p);
   }
   }
 }
@@ -4165,7 +4196,18 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p)
       for (int ch = 1; ch < nch; ++ch) { stepCh(ch); }
     }
     wgmma_wait<0>();
+#if LF_DG90_SCALE_UNIFIED
+    static_assert(!SCALE, "LF_DG90_SCALE_UNIFIED expects SCALE=false");
+    if constexpr (!PERM32 && KFIX == 768) {
+      if (p.alpha != 1.f) {
+        const __half2 al2 = __float2half2_rn(p.alpha);
+#pragma unroll
+        for (int i = 0; i < 48; ++i) acc[i] = scale_h2(acc[i], al2);
+      }
+    }
+#else
     const __half2 al2 = __float2half2_rn(p.alpha);
+#endif
 #pragma unroll
     for (int gg = 0; gg < 6; ++gg) {
       const int b = gg * 8;
@@ -4179,7 +4221,9 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p)
           }
         } else {
           uint32_t w0 = acc[b+o+0], w1 = acc[b+o+2], w2 = acc[b+o+4], w3 = acc[b+o+6];
+#if !LF_DG90_SCALE_UNIFIED
           if constexpr (SCALE) { w0 = scale_h2(w0, al2); w1 = scale_h2(w1, al2); w2 = scale_h2(w2, al2); w3 = scale_h2(w3, al2); }
+#endif
           const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
           const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
           const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
@@ -4218,6 +4262,16 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p)
       for (int ch = 1; ch < nch; ++ch) { stepCh(ch); }
     }
     wgmma_wait<0>();
+#if LF_DG90_SCALE_UNIFIED
+    static_assert(!SCALE, "LF_DG90_SCALE_UNIFIED expects SCALE=false");
+    if constexpr (!PERM32 && KFIX == 768) {
+      const float al = p.alpha;
+      if (al != 1.f) {
+#pragma unroll
+        for (int i = 0; i < 96; ++i) acc[i] *= al;
+      }
+    }
+#endif
 #pragma unroll
     for (int gg = 0; gg < 6; ++gg) {
       const int b = gg * 16;
@@ -4439,7 +4493,9 @@ f16ZeroY192PersistK(const __grid_constant__ F16Zy192P p)
     }
     return;
   }
+#if !LF_DG90_SCALE_UNIFIED
   const __half2 al2 = __float2half2_rn(p.alpha);
+#endif
   for (int it = 0; it < nMyTiles; ++it) {
     int m0, n0;
     decodeTile(it, m0, n0);
@@ -4468,6 +4524,16 @@ f16ZeroY192PersistK(const __grid_constant__ F16Zy192P p)
       }
       wgmma_wait<0>();
       if (wiw == 0 && lane == 0) { mbar_arrive_cta(empty + ((u - 1u) & 3u)); }
+#if LF_DG90_SCALE_UNIFIED
+      static_assert(!SCALE, "LF_DG90_SCALE_UNIFIED expects SCALE=false");
+      if constexpr (!PERM32 && KFIX == 768) {
+        if (p.alpha != 1.f) {
+          const __half2 al2 = __float2half2_rn(p.alpha);
+#pragma unroll
+          for (int i = 0; i < 48; ++i) acc[i] = scale_h2(acc[i], al2);
+        }
+      }
+#endif
 #pragma unroll
       for (int gg = 0; gg < 6; ++gg) {
         const int b = gg * 8;
@@ -4481,7 +4547,9 @@ f16ZeroY192PersistK(const __grid_constant__ F16Zy192P p)
             }
           } else {
             uint32_t w0 = acc[b+o+0], w1 = acc[b+o+2], w2 = acc[b+o+4], w3 = acc[b+o+6];
+#if !LF_DG90_SCALE_UNIFIED
             if constexpr (SCALE) { w0 = scale_h2(w0, al2); w1 = scale_h2(w1, al2); w2 = scale_h2(w2, al2); w3 = scale_h2(w3, al2); }
+#endif
             const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
             const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
             const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
@@ -4519,6 +4587,16 @@ f16ZeroY192PersistK(const __grid_constant__ F16Zy192P p)
       }
       wgmma_wait<0>();
       if (wiw == 0 && lane == 0) { mbar_arrive_cta(empty + ((u - 1u) & 3u)); }
+#if LF_DG90_SCALE_UNIFIED
+      static_assert(!SCALE, "LF_DG90_SCALE_UNIFIED expects SCALE=false");
+      if constexpr (!PERM32 && KFIX == 768) {
+        const float al = p.alpha;
+        if (al != 1.f) {
+#pragma unroll
+          for (int i = 0; i < 96; ++i) acc[i] *= al;
+        }
+      }
+#endif
 #pragma unroll
       for (int gg = 0; gg < 6; ++gg) {
         const int b = gg * 16;
@@ -6209,7 +6287,18 @@ f16ZeroYTileK(const __grid_constant__ F16Zy192P p)
       for (int ch = 1; ch < nch; ++ch) { stepCh(ch); }
     }
     wgmma_wait<0>();
+#if LF_DG90_SCALE_UNIFIED
+    static_assert(!SCALE, "LF_DG90_SCALE_UNIFIED expects SCALE=false");
+    if constexpr (BN != 96 && KFIX == 768) {
+      if (p.alpha != 1.f) {
+        const __half2 al2 = __float2half2_rn(p.alpha);
+#pragma unroll
+        for (int i = 0; i < BN / 4; ++i) acc[i] = scale_h2(acc[i], al2);
+      }
+    }
+#else
     const __half2 al2 = __float2half2_rn(p.alpha);
+#endif
 #pragma unroll
     for (int gg = 0; gg < BN / 32; ++gg) {
       const int b = gg * 8;
@@ -6217,7 +6306,9 @@ f16ZeroYTileK(const __grid_constant__ F16Zy192P p)
       for (int side = 0; side < 2; ++side) {
         const int row = side ? r1 : r0, o = side ? 1 : 0;
         uint32_t w0 = acc[b+o+0], w1 = acc[b+o+2], w2 = acc[b+o+4], w3 = acc[b+o+6];
+#if !LF_DG90_SCALE_UNIFIED
         if constexpr (SCALE) { w0 = scale_h2(w0, al2); w1 = scale_h2(w1, al2); w2 = scale_h2(w2, al2); w3 = scale_h2(w3, al2); }
+#endif
         const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
         const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
         const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
@@ -6286,6 +6377,15 @@ f16ZeroYTileK(const __grid_constant__ F16Zy192P p)
     }
     wgmma_wait<0>();
     const float al = p.alpha;
+#if LF_DG90_SCALE_UNIFIED
+    static_assert(!SCALE, "LF_DG90_SCALE_UNIFIED expects SCALE=false");
+    if constexpr (BN != 96 && KFIX == 768) {
+      if (al != 1.f) {
+#pragma unroll
+        for (int i = 0; i < BN / 2; ++i) acc[i] *= al;
+      }
+    }
+#endif
     auto storeGrp = [&](const float* ap, int gg, int colOff) {
       const int b = gg * 16;
 #pragma unroll
@@ -6327,14 +6427,15 @@ inline void launchF16ZeroYTile(const half* x, const half* wKMajor, half* out, in
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   static const int preW = 1;
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + BM - 1) / BM; p.alpha = alpha; p.preW = preW;
+  constexpr bool K_SCALE = LF_DG90_SCALE_UNIFIED ? false : SCALE;
   static LF_TLS bool a = false;
-  if (!a) { CK(cudaFuncSetAttribute(f16ZeroYTileK<NW, BN, ST, KFIX, SCALE, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
+  if (!a) { CK(cudaFuncSetAttribute(f16ZeroYTileK<NW, BN, ST, KFIX, K_SCALE, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
   const int nTiles = N / BN;
   const bool nf = LF_ZY_NFAST && N == 768 && M > N && (nTiles & 1);
   p.nFast = nf ? 1 : 0;
   const dim3 gr = nf ? dim3((unsigned)nTiles, (unsigned)p.mTiles) : dim3((unsigned)p.mTiles, (unsigned)nTiles);
   const int clY = (!nf && (zyCl12Mask() & 2) && (gr.y & 1u) == 0) ? 2 : 1;
-  clusterLaunch2D(f16ZeroYTileK<NW, BN, ST, KFIX, SCALE, HACC>, gr, dim3(128 * NW), smem, 1, clY, true, p);
+  clusterLaunch2D(f16ZeroYTileK<NW, BN, ST, KFIX, K_SCALE, HACC>, gr, dim3(128 * NW), smem, 1, clY, true, p);
 }
 
 // --- Mixed-stripe 192x192 + 128x256 exact-SM 1-wave ZeroY GEMMs (y = 3u - 2S square + x = 3S - 4u narrow) ---
@@ -6456,7 +6557,18 @@ f16ZeroYMixK(const __grid_constant__ ZyMixP p)
         }
       }
       wgmma_wait<0>();
+#if LF_DG90_SCALE_UNIFIED
+      static_assert(!SCALE, "LF_DG90_SCALE_UNIFIED expects SCALE=false");
+      if constexpr (KFIX == 768) {
+        if (p.alpha != 1.f) {
+          const __half2 al2 = __float2half2_rn(p.alpha);
+#pragma unroll
+          for (int i = 0; i < 48; ++i) acc[i] = scale_h2(acc[i], al2);
+        }
+      }
+#else
       const __half2 al2 = __float2half2_rn(p.alpha);
+#endif
 #pragma unroll
       for (int gg = 0; gg < 6; ++gg) {
         const int b = gg * 8;
@@ -6464,7 +6576,9 @@ f16ZeroYMixK(const __grid_constant__ ZyMixP p)
         for (int side = 0; side < 2; ++side) {
           const int row = side ? r1 : r0, o = side ? 1 : 0;
           uint32_t w0 = acc[b+o+0], w1 = acc[b+o+2], w2 = acc[b+o+4], w3 = acc[b+o+6];
+#if !LF_DG90_SCALE_UNIFIED
           if constexpr (SCALE) { w0 = scale_h2(w0, al2); w1 = scale_h2(w1, al2); w2 = scale_h2(w2, al2); w3 = scale_h2(w3, al2); }
+#endif
           const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
           const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
           const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
@@ -6490,6 +6604,15 @@ f16ZeroYMixK(const __grid_constant__ ZyMixP p)
       }
       wgmma_wait<0>();
       const float al = p.alpha;
+#if LF_DG90_SCALE_UNIFIED
+      static_assert(!SCALE, "LF_DG90_SCALE_UNIFIED expects SCALE=false");
+      if constexpr (KFIX == 768) {
+        if (al != 1.f) {
+#pragma unroll
+          for (int i = 0; i < 96; ++i) acc[i] *= al;
+        }
+      }
+#endif
 #pragma unroll
       for (int gg = 0; gg < 6; ++gg) {
         const int b = gg * 16;
@@ -6528,7 +6651,18 @@ f16ZeroYMixK(const __grid_constant__ ZyMixP p)
         }
       }
       wgmma_wait<0>();
+#if LF_DG90_SCALE_UNIFIED
+      static_assert(!SCALE, "LF_DG90_SCALE_UNIFIED expects SCALE=false");
+      if constexpr (KFIX == 768) {
+        if (p.alpha != 1.f) {
+          const __half2 al2 = __float2half2_rn(p.alpha);
+#pragma unroll
+          for (int i = 0; i < 64; ++i) acc[i] = scale_h2(acc[i], al2);
+        }
+      }
+#else
       const __half2 al2 = __float2half2_rn(p.alpha);
+#endif
 #pragma unroll
       for (int gg = 0; gg < 8; ++gg) {
         const int b = gg * 8;
@@ -6536,7 +6670,9 @@ f16ZeroYMixK(const __grid_constant__ ZyMixP p)
         for (int side = 0; side < 2; ++side) {
           const int row = side ? r1 : r0, o = side ? 1 : 0;
           uint32_t w0 = acc[b+o+0], w1 = acc[b+o+2], w2 = acc[b+o+4], w3 = acc[b+o+6];
+#if !LF_DG90_SCALE_UNIFIED
           if constexpr (SCALE) { w0 = scale_h2(w0, al2); w1 = scale_h2(w1, al2); w2 = scale_h2(w2, al2); w3 = scale_h2(w3, al2); }
+#endif
           const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w0 : w1, 1);
           const uint32_t s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? w2 : w3, 1);
           const uint32_t p0 = (tig & 1) ? s01 : w0, p1 = (tig & 1) ? w1 : s01;
@@ -6563,6 +6699,15 @@ f16ZeroYMixK(const __grid_constant__ ZyMixP p)
       }
       wgmma_wait<0>();
       const float al = p.alpha;
+#if LF_DG90_SCALE_UNIFIED
+      static_assert(!SCALE, "LF_DG90_SCALE_UNIFIED expects SCALE=false");
+      if constexpr (KFIX == 768) {
+        if (al != 1.f) {
+#pragma unroll
+          for (int i = 0; i < 128; ++i) acc[i] *= al;
+        }
+      }
+#endif
 #pragma unroll
       for (int gg = 0; gg < 8; ++gg) {
         const int b = gg * 16;
@@ -6750,9 +6895,10 @@ inline void launchF16ZeroYMix(const half* x, const half* wKMajor, half* out, int
   makeMap2D(&p.tmX128, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, 64, 128, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   makeMap2D(&p.tmW256, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wKMajor, K, N, (size_t)K * 2, 64, 256, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   p.out = out; p.M = M; p.N = N; p.K = K; p.nSqBlocks = 4 * y; p.sqRows = 192 * y; p.preW = preW; p.alpha = alpha;
+  constexpr bool K_SCALE = LF_DG90_SCALE_UNIFIED ? false : SCALE;
   static LF_TLS bool a = false;
-  if (!a) { CK(cudaFuncSetAttribute(f16ZeroYMixK<KFIX, SCALE, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-  pdlLaunch(f16ZeroYMixK<KFIX, SCALE, HACC>, dim3((unsigned)sms), dim3(384), smem, p);
+  if (!a) { CK(cudaFuncSetAttribute(f16ZeroYMixK<KFIX, K_SCALE, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
+  pdlLaunch(f16ZeroYMixK<KFIX, K_SCALE, HACC>, dim3((unsigned)sms), dim3(384), smem, p);
 }
 
 #if LF_DG90_PART(2)
@@ -6872,11 +7018,14 @@ inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alp
   const int tiles = p.mTiles * (N / 192);
   if (LF_ZY192_PERSIST_1W || tiles > sms) {
     const dim3 grid((unsigned)std::min(tiles, sms));
+#if !LF_DG90_SCALE_UNIFIED
     if (alpha != 1.f) {
       static LF_TLS bool a = false;
       if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<768, false, false, true, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
       pdlLaunch(f16ZeroY192PersistK<768, false, false, true, HACC>, grid, dim3(512), smem, p);
-    } else if (K == 768) {
+    } else
+#endif
+    if (K == 768) {
       static LF_TLS bool a = false;
       if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<768, false, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
       pdlLaunch(f16ZeroY192PersistK<768, false, false, false, HACC>, grid, dim3(512), smem, p);
@@ -6894,11 +7043,14 @@ inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alp
 #if !LF_ZY192_PERSIST_1W
   const dim3 gr((unsigned)p.mTiles, (unsigned)(N / 192));
   const int clY = ((zyCl12Mask() & 2) && (gr.y & 1u) == 0) ? 2 : 1;
+#if !LF_DG90_SCALE_UNIFIED
   if (alpha != 1.f) {
     static LF_TLS bool a = false;
     if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<768, false, true, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
     clusterLaunch2D(f16ZeroY192K<768, false, true, HACC>, gr, dim3(384), smem, 1, clY, true, p);
-  } else if (K == 768) {
+  } else
+#endif
+  if (K == 768) {
     static LF_TLS bool a = false;
     if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<768, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
     clusterLaunch2D(f16ZeroY192K<768, false, false, HACC>, gr, dim3(384), smem, 1, clY, true, p);
