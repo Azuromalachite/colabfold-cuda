@@ -5707,6 +5707,9 @@ LF_ONCE_H bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const ui
 #include "tok90.cuh"
 #include "diffattn80.cuh"
 #else
+// (diffattn80.cuh's switch, read below for 48-wide heads: off with its kernel)
+#undef LF_DIFF_ATTN80
+#define LF_DIFF_ATTN80 0
 [[noreturn]] inline void unexpectedTok48(const char* what, int n, size_t rows) {
   fprintf(stderr, "tok48: unexpected %s launch (D=48, n=%d, rows=%zu) with LF_NO_TOK48=1. Rebuild with --define=LF_NO_TOK48=0\n",
           what, n, rows);

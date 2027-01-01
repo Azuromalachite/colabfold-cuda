@@ -43,6 +43,20 @@ inline bool eligible(const std::string& pre, int n) {
 #if !LF_NO_WIDE90
 #include "tinw90.cuh"       // (Hopper: the wide pair's input on wgmma - a weight tile resident a block)
 #else
+// (tinw90.cuh's switches, read by the callers for pairs of 320 channels and more: off with its kernels)
+#undef LF_TINW90_FP8_C512
+#define LF_TINW90_FP8_C512 0
+#undef LF_TINW90_F16_C512
+#define LF_TINW90_F16_C512 0
+#undef LF_TOUTW16_TIN16
+#define LF_TOUTW16_TIN16 0
+#undef LF_TRI16_LIVE_H90
+#define LF_TRI16_LIVE_H90 0
+#undef LF_MOL1_TMA_LIVE
+#define LF_MOL1_TMA_LIVE 0
+#ifndef LF_WIDE90_PRUNE_DEAD
+#define LF_WIDE90_PRUNE_DEAD 1      // (ginw90.cuh reads it too)
+#endif
 namespace tinw90 {
 [[noreturn]] inline void unexpectedWide90(const char* what, int C, int n) {
   fprintf(stderr, "wide90: unexpected %s launch (C=%d, n=%d) with LF_NO_WIDE90=1. Rebuild with --define=LF_NO_WIDE90=0\n",

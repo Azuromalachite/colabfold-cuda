@@ -212,9 +212,7 @@ template __global__ void lnh90::lnh90K<false>(const __grid_constant__ lnh90::Par
 template __global__ void lnh90::lnh90K<true>(const __grid_constant__ lnh90::Params);
 template __global__ void maskedSumK<__nv_bfloat16>(float const*, float const*, unsigned long, int, double const*, double*, double*);
 template __global__ void maskedSumK<float>(float const*, float const*, unsigned long, int, double const*, double*, double*);
-template __global__ void mpwa90::packMsaWeights16K<128>(float const*, float const*, float const*, __half*, __half*, __half*);
 template __global__ void mpwa90::packMsaWeights16K<64>(float const*, float const*, float const*, __half*, __half*, __half*);
-template __global__ void mpwa90::packMsaWeightsK<128>(float const*, float const*, float const*, float const*, __half*, __half*, unsigned char*, float*);
 template __global__ void mpwa90::packMsaWeightsK<64>(float const*, float const*, float const*, float const*, __half*, __half*, unsigned char*, float*);
 template __global__ void msa80::opmInWideK<128, false>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
 template __global__ void msa80::opmInWideK<128, true>(float const*, float const*, float const*, __half*, float const*, float const*, __half const*, __half const*, float const*, __half*, __half*, unsigned long);
