@@ -1,14 +1,14 @@
 #pragma once
 
 #ifndef LF_B2_VG16_REUSE
-#define LF_B2_VG16_REUSE 0
+#define LF_B2_VG16_REUSE 1
 #endif
 #if LF_B2_VG16_REUSE != 0 && LF_B2_VG16_REUSE != 1
 #error "LF_B2_VG16_REUSE must be 0 or 1"
 #endif
 
 #ifndef LF_B2_VG8_REUSE
-#define LF_B2_VG8_REUSE 0
+#define LF_B2_VG8_REUSE 1
 #endif
 #if LF_B2_VG8_REUSE != 0 && LF_B2_VG8_REUSE != 1
 #error "LF_B2_VG8_REUSE must be 0 or 1"
