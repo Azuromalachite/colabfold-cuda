@@ -613,21 +613,24 @@ bool launchWindow(const half* qkvg, const float* qBias, const float* bias, const
   if ((((uintptr_t)qBias) & 7u) != 0u || (((uintptr_t)out) & 3u) != 0u) return false;
 
   const uint8_t mask = readyMaskForDevice(cc);
-  const int NW = N / WQ;
+  const unsigned nw = (unsigned)(N / WQ);
+  const unsigned gz4 = (unsigned)(S - 1) / 4u + 1u;
+  const unsigned gz2 = (unsigned)(S - 1) / 2u + 1u;
+  const unsigned gz1 = (unsigned)S;
 
   // Prefer RR=4 when S >= 4 and (S % 4 == 0 || S >= 8), RR=2 when S >= 2, RR=1 otherwise.
-  if (S >= 4 && (S % 4 == 0 || S >= 8) && (mask & BIT_WIN_RR4) && ((S + 3) / 4) <= 65535) {
-    windowAttentionSm80K<4, 2><<<dim3((unsigned)NW, (unsigned)H, (unsigned)((S + 3) / 4)),
+  if (S >= 4 && (S % 4 == 0 || S >= 8) && (mask & BIT_WIN_RR4) && gz4 <= 65535u) {
+    windowAttentionSm80K<4, 2><<<dim3(nw, (unsigned)H, gz4),
                                  256, winSmemBytes<4>(), stream>>>(qkvg, qBias, bias, pad, out, N, H, S);
     return true;
   }
-  if (S >= 2 && (mask & BIT_WIN_RR2) && ((S + 1) / 2) <= 65535) {
-    windowAttentionSm80K<2, 3><<<dim3((unsigned)NW, (unsigned)H, (unsigned)((S + 1) / 2)),
+  if (S >= 2 && (mask & BIT_WIN_RR2) && gz2 <= 65535u) {
+    windowAttentionSm80K<2, 3><<<dim3(nw, (unsigned)H, gz2),
                                  128, winSmemBytes<2>(), stream>>>(qkvg, qBias, bias, pad, out, N, H, S);
     return true;
   }
-  if ((mask & BIT_WIN_RR1) && S <= 65535) {
-    windowAttentionSm80K<1, 5><<<dim3((unsigned)NW, (unsigned)H, (unsigned)S),
+  if ((mask & BIT_WIN_RR1) && gz1 <= 65535u) {
+    windowAttentionSm80K<1, 5><<<dim3(nw, (unsigned)H, gz1),
                                  64, winSmemBytes<1>(), stream>>>(qkvg, qBias, bias, pad, out, N, H, S);
     return true;
   }
@@ -644,16 +647,18 @@ bool launchToken48(const half* qkvg, const float* qBias, const float* bias, cons
   }
 
   const uint8_t mask = readyMaskForDevice(cc);
-  const unsigned gx = (unsigned)((T + 63) / 64);
+  const unsigned gx = (unsigned)(T - 1) / 64u + 1u;
+  const unsigned gz2 = (unsigned)(S - 1) / 2u + 1u;
+  const unsigned gz1 = (unsigned)S;
 
   // Prefer RR=2 when S >= 2 && T > 96, RR=1 when S == 1 || T <= 96.
-  if (S >= 2 && T > 96 && (mask & BIT_TOK_RR2) && ((S + 1) / 2) <= 65535) {
-    tokenAttention48Sm80K<2, 2><<<dim3(gx, (unsigned)H, (unsigned)((S + 1) / 2)),
+  if (S >= 2 && T > 96 && (mask & BIT_TOK_RR2) && gz2 <= 65535u) {
+    tokenAttention48Sm80K<2, 2><<<dim3(gx, (unsigned)H, gz2),
                                   256, tokSmemBytes<2>(), stream>>>(qkvg, qBias, bias, keyMask, out, T, H, S);
     return true;
   }
-  if ((mask & BIT_TOK_RR1) && S <= 65535) {
-    tokenAttention48Sm80K<1, 4><<<dim3(gx, (unsigned)H, (unsigned)S),
+  if ((mask & BIT_TOK_RR1) && gz1 <= 65535u) {
+    tokenAttention48Sm80K<1, 4><<<dim3(gx, (unsigned)H, gz1),
                                   128, tokSmemBytes<1>(), stream>>>(qkvg, qBias, bias, keyMask, out, T, H, S);
     return true;
   }
