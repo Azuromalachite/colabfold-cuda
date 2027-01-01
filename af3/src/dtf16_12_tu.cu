@@ -178,6 +178,22 @@ __host__ __device__ constexpr size_t gemmSmem() {
   return (size_t)(8 * BK) + (size_t)ST * (BM + BN) * BK + 2 * ST * 8;
 }
 
+#if LF_DT_F16_WIDE192_SM12
+// Only the plain 96/128 x 192 stages need the tight epilogue. The fused
+// 3-way epilogue writes just 64 columns and keeps its old pitch and bars.
+template <int BM>
+__host__ __device__ constexpr size_t wide192Data() {
+  constexpr size_t stages = 2u * (BM + 192) * 64;
+  constexpr size_t stores = BM * 192u * sizeof(half);
+  return stages > stores ? stages : stores;
+}
+template <int BM>
+__host__ __device__ constexpr size_t wide192Smem() {
+  return 512 + wide192Data<BM>() + 2 * 2 * 8;
+}
+static_assert(wide192Smem<96>() == 37408 && wide192Smem<128>() == 49696, "plain WIDE192 storage");
+#endif
+
 // BK is in bytes (64 B = 32 FP16 elements, 64B TMA swizzle). Kbytes = 2 * K.
 // FUSE: 0 = plain GEMM (BN_OUT = BN), 1 = 2-way SwiGLU (BN_OUT = BN/2, 0-ULP vs diffglu80::upSwiglu80K),
 //       2 = 3-way SwiGLU (BN_OUT = BN/3, 0-ULP vs dtF16Gemm12K + swigluK<half, true>).
@@ -191,17 +207,24 @@ dtF16Gemm12K(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
   constexpr int NW = WM_W * WN_W, WM = BM / WM_W, WN = BN / WN_W, MT = WM / 16, NT = WN / 8;
   constexpr int WN_OUT = WN / DIV, NT_OUT = NT / DIV, BN_OUT = BN / DIV;
   constexpr int A_BYTES = BM * BK, B_BYTES = BN * BK, STG = A_BYTES + B_BYTES;
+#if LF_DT_F16_WIDE192_SM12
+  constexpr bool WIDE = FUSE == 0 && BN == 192 && ST == 2 && (BM == 96 || BM == 128);
+  constexpr int PITCH = WN_OUT * 2 + (WIDE ? 0 : 16);
+  constexpr uint32_t BAR_OFF = WIDE ? (uint32_t)wide192Data<BM>() : (uint32_t)(ST * STG);
+#else
   constexpr int PITCH = WN_OUT * 2 + 16;
+  constexpr uint32_t BAR_OFF = (uint32_t)(ST * STG);
+#endif
   constexpr uint32_t ALIGN = 512u;
   static_assert(NT_OUT % 2 == 0 && WM % 16 == 0 && (FUSE != 2 || WN == 48), "tile/epilogue layout");
-  static_assert(NW * WM * PITCH <= ST * STG, "epilogue fits in SMEM");
+  static_assert(NW * WM * PITCH <= BAR_OFF, "epilogue fits in SMEM");
   static_assert(gemmSmem<BM, BN, BK, ST>() <= 50176u, "multi-CTA sm_120/121 SMEM budget");
   extern __shared__ __align__(1024) uint8_t smraw[];
   const uint32_t s0 = su(smraw);
   const uint32_t pad = (ALIGN - (s0 & (ALIGN - 1u))) & (ALIGN - 1u);
   const uint32_t sbase = s0 + pad;
   uint8_t* sg = smraw + pad;
-  const uint32_t bars = sbase + (uint32_t)(ST * STG);
+  const uint32_t bars = sbase + BAR_OFF;
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wm = warp / WN_W, wn = warp % WN_W;
   const int gridM = (M + BM - 1) / BM, gridN = (N + BN_OUT - 1) / BN_OUT;
@@ -386,7 +409,7 @@ static bool prepKernel(Fn k, size_t smem) {
 
 static constexpr int kMaxDevs = 64;
 // Per-device readiness bitmask: 0=uninit, -1=stock unavailable,
-// bit 1=stock tiles ok, bit 2=BN192 ok, bit 4=UP ok, bit 8=UP failed.
+// bit 1=stock tiles ok, bit 2=BN192 ok, bit 4=UP ok, bit 8=UP failed, bit 16=plain WIDE192 ok.
 static std::atomic<int> sMaskCache[kMaxDevs]{};
 
 static int currentDeviceIdx() {
@@ -439,6 +462,11 @@ static int initBaseMask(int dev) {
     if (prepKernel(dtF16Gemm12K<64, 192, 2, 4, 3, 2, 4, 0>, SM_64x192_2C)) mask |= 2;
     else (void)cudaGetLastError();
   }
+#endif
+#if LF_DT_F16_WIDE192_SM12
+  if (deviceSmCount() >= 170 &&
+      prepKernel(dtF16Gemm12K<96, 192, 2, 4, 2, 2, 4, 0>, wide192Smem<96>()) &&
+      prepKernel(dtF16Gemm12K<128, 192, 2, 4, 2, 1, 4, 0>, wide192Smem<128>())) mask |= 16;
 #endif
   int expected = 0;
   if (!sMaskCache[dev].compare_exchange_strong(expected, mask, std::memory_order_acq_rel)) {
@@ -525,6 +553,38 @@ static int waveCost3(int sms, int tiles, int w1, int w2, int w3) {
   const int tail = (rem == 0) ? 0 : (rem <= sms ? w1 : (rem <= 2 * sms ? w2 : w3));
   return full * w3 + tail;
 }
+
+#if LF_DT_F16_WIDE192_SM12
+bool wide192Ready() {
+  const int dev = currentDeviceIdx();
+  if (dev < 0) return false;
+  const int mask = sMaskCache[dev].load(std::memory_order_acquire);
+  return mask > 0 && (mask & 16) != 0;
+}
+
+int launchWide192(const half* X, const half* Wt, half* Y, int M, int N, int K, int ldy,
+                  float alpha, cudaStream_t stream) {
+  const int bm = wide192Tile(M, N, K, ldy, deviceSmCount());
+  if (!bm || !wide192Ready() || !X || !Wt || !Y ||
+      (((uintptr_t)X | (uintptr_t)Wt | (uintptr_t)Y) & 15u)) return 0;
+  // The selector bounds all dimensions, including M <= 8192.
+  const size_t yBytes = ((size_t)(M - 1) * ldy + N) * sizeof(half);
+  if (rangesOverlap(Y, yBytes, X, (size_t)M * K * sizeof(half)) ||
+      rangesOverlap(Y, yBytes, Wt, (size_t)N * K * sizeof(half))) return 0;
+  CUtensorMap tmA{}, tmB{};
+  const int Kbytes = K * 2;
+  if (!encode2D(&tmA, X, Kbytes, M, (unsigned)bm, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+      !encode2D(&tmB, Wt, Kbytes, N, 192u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B)) return 0;
+  const unsigned tiles = (unsigned)((M + bm - 1) / bm * (N / 192));
+  if (bm == 96)
+    dtF16Gemm12K<96, 192, 2, 4, 2, 2, 4, 0><<<tiles, 256, wide192Smem<96>(), stream>>>(
+        tmA, tmB, Y, M, N, Kbytes, ldy, alpha);
+  else
+    dtF16Gemm12K<128, 192, 2, 4, 2, 1, 4, 0><<<tiles, 256, wide192Smem<128>(), stream>>>(
+        tmA, tmB, Y, M, N, Kbytes, ldy, alpha);
+  return bm;
+}
+#endif
 
 bool launchGemm(const half* X, const half* Wt, half* Y, int M, int N, int K, int ldy, float alpha, cudaStream_t stream) {
   if (!X || !Wt || !Y || M <= 0 || N <= 0 || K <= 0 || K > (INT_MAX / 2) || (K & 31) != 0 || (N & 7) != 0 ||

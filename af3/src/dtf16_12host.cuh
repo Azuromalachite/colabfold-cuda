@@ -110,7 +110,13 @@ inline const half* packedSlice(const half* wPtr, int K, int N, int ldw, int colO
 // Direct slice entry point (used for exact Q+K [0..2*Wd) inside hybrid QKVg with ldw=ldy=4*Wd).
 inline bool runSlice(const half* X, const half* wPtr, half* Y, size_t rows, int K, int N,
                      int ldw, int colOff, int ldy, float alpha = 1.f) {
+#if LF_DT_F16_WIDE192_SM12
+  const bool wide = rows > (size_t)LF_DT_F16_SM12_SLICE_MAX;
+  if (wide && (LF_DT_F16_SM12_SLICE_MAX != 3000 || rows > 8192 || colOff != 0 || ldw != ldy ||
+               CONCURRENT_FORK || !active() || !wide192Tile((int)rows, N, K, ldy, gemm16Sms()))) return false;
+#else
   if (rows > (size_t)LF_DT_F16_SM12_SLICE_MAX) return false;
+#endif
   if (!active() || rows < 256 || K <= 0 || (K & 31) != 0 || N < 64 || (N & 7) != 0 ||
       colOff < 0 || ldw < colOff + N || ldy < N || (ldy & 7) != 0 ||
       !X || !wPtr || !Y || X == Y || (((uintptr_t)X | (uintptr_t)Y) & 15u) != 0 ||
@@ -120,8 +126,18 @@ inline bool runSlice(const half* X, const half* wPtr, half* Y, size_t rows, int 
   const int sms = tri90::smCount();
   if (sms <= 0 || (((int)rows + 63) / 64) * ((N + 127) / 128) < (sms * 2) / 3) return false;
   if (CONCURRENT_FORK && (((int)rows + 127) / 128) * ((N + 127) / 128) < 3 * sms) return false;
+#if LF_DT_F16_WIDE192_SM12
+  if (wide && !wide192Ready()) return false;
+#endif
   const half* wt = packedSlice(wPtr, K, N, ldw, colOff);
   if (!wt) return false;
+#if LF_DT_F16_WIDE192_SM12
+  if (wide) {
+    const int tile = launchWide192(X, wt, Y, (int)rows, N, K, ldy, alpha, STREAM);
+    if (tile) CK(cudaGetLastError());
+    return tile != 0;
+  }
+#endif
   const bool ran = launchGemm(X, wt, Y, (int)rows, N, K, ldy, alpha, STREAM);
   if (ran) CK(cudaGetLastError());
   return ran;

@@ -9,6 +9,12 @@
 #ifndef LF_DT_F16_WAVE12
 #define LF_DT_F16_WAVE12 1   // 1: recalibrated ST=2 vs ST=3 sm_120a waveCost weights; 0: stock weights
 #endif
+#ifndef LF_DT_F16_WIDE192_SM12
+#define LF_DT_F16_WIDE192_SM12 0  // 1: try two wider tiles for the hybrid 768 -> 1536 Q+K slice
+#endif
+#if LF_DT_F16_WIDE192_SM12 != 0 && LF_DT_F16_WIDE192_SM12 != 1
+#error "LF_DT_F16_WIDE192_SM12 must be 0 or 1"
+#endif
 #ifndef LF_DT_F16_UP_SM12
 #define LF_DT_F16_UP_SM12 0  // 1: native sm_120a TMA FP16-F32 fused 2-way & 3-way SwiGLU; 0: off (single-card opt-in)
 #endif
@@ -76,6 +82,22 @@ LF_SM120_FALSE(bool bn192Ready());
 // (zero -lcuda link dependency), and dynamic SMEM attributes succeed for all stock tiles.
 // Call once outside CUDA graph capture.
 LF_SM120_FALSE(bool ready());
+
+#if LF_DT_F16_WIDE192_SM12
+// For the measured slice only. A grid of 64x64 tiles must exceed eight
+// waves, while the chosen 192-wide grid stays within twice the SM count.
+inline int wide192Tile(int M, int N, int K, int ldy, int sms) {
+  if (sms < 170 || M <= 3000 || M > 8192 || N != 1536 || K != 768 || ldy != 3072) return 0;
+  if (((M + 63) / 64) * 24 <= 8LL * sms) return 0;
+  if (((M + 95) / 96) * 8 <= 2LL * sms) return 96;
+  if (((M + 127) / 128) * 8 <= 2LL * sms) return 128;
+  return 0;
+}
+LF_SM120_FALSE(bool wide192Ready());
+// Returns the launched tile height, or zero to leave Q+K to the caller.
+LF_SM120_ZERO(int launchWide192(const half* X, const half* Wt, half* Y, int M, int N, int K,
+                               int ldy, float alpha, cudaStream_t stream));
+#endif
 
 // One-time transpose of a column slice [0..K) x [colOff..colOff+N) from row-major W [K, ldw]
 // into contiguous K-major Wt [N, K] for TMA loading.
