@@ -1225,7 +1225,7 @@ void triOutLaunch(const TP* prod, const float* cnScale, const float* cnOffset, c
     // is not launched there and keeps Wout as it is)
     const half* WoutT = m8Runnable() ? gridInTilesT(Wout, C, C, C, C) : Wout;
     WITH_PAIR_T(
-#if LF_V100_OCC && defined(LF_AF3_MAIN_TU)
+#if LF_V100_OCC && defined(LF_AF3_MAIN_TU) && !(defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70)
       if constexpr (C == 128 && !BIAS &&
                     ((std::is_same_v<TP, half> && (SCL == 5 || SCL == 6)) || (std::is_same_v<TP, __nv_bfloat16> && SCL == 0)) &&
                     std::is_same_v<PT, __nv_bfloat16>) {
