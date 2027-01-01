@@ -152,6 +152,30 @@ executable. Record the architecture and image with each function name.
 If a name occurs in two images, taking the maximum register count
 across them can hide a change in one image or the loss of that image.
 
+Before sharing a [PR check](https://github.com/sokrypton/colabfold-cuda/pull/2242),
+compare the revision you built with the result of
+`gh pr view NUMBER --json headRefOid --jq .headRefOid`. Name the revision you
+actually tested. A new head can keep the same merge base.
+
+[resusage.py](tools/resusage.py) reads a binary or a complete saved dump.
+It numbers ELF images from zero, counting Common-only images and skipping
+PTX sections. It uses raw names and image positions. A change of build
+path or link order can therefore produce a difference. Inspect those names
+before normalizing them. Two local symbols can have the same short name.
+
+```sh
+cuobjdump -res-usage ./cf-bioemu2 > stock.res
+python3 dev/tools/resusage.py stock.res --arch sm_90a --kernel glu90Up --expect-present
+python3 dev/tools/resusage.py stock.res --match 'glu90Up' --no-frame
+python3 dev/tools/resusage.py stock.res head.res --compare
+```
+
+The first query requires a matching symbol in at least one sm_90a image.
+The second requires zero STACK and LOCAL on every matching row.
+A failed assertion exits 1. An unusable dump or invalid option combination
+exits 2. The comparison lists both sides of a change and exits 0 on a
+completed report. A name can match just one side.
+
 A symbol can also name a stub. In [one two-image build](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8280342672),
 three `glu90UpK128K` variants each had 16 instructions on sm_80 and 736 to
 760 on sm_90a. Check the body in the image for the card you measured.
