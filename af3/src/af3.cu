@@ -582,7 +582,13 @@ static int foldMain(int argc, char** argv) {
   // the float segment was skipped. Rebuild the same half mirror in that case.
   std::function<bool(const std::string&)> skipWarmHalf;
   if (haveWeights) {
-    M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast);
+    M.upload(0);
+    // This choice changes the resident weights. Use the process settings, before any job or capture.
+    const bool fine256 = LF_LIVE_UNITS_256_GRAN && launchWorld == 1 && fast && !proc().f32 &&
+                         proc().approx == 2 && !sparseAllowed() && !family.empty() &&
+                         af3bundle::dialectName(family) == std::string("protenix2") && hopperKernels();
+    live::compactTransitions(0, !fast, fine256);
+    live::orderPlanes(0, !fast);
 #if LF_DEAD_QK_HEADS
     deadqk::orderHeads(0, !fast);
     if (!deadqk::HEAD_INFO.empty()) (void)fl90::pvOvfDev();

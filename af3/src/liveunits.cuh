@@ -111,7 +111,7 @@ __global__ void gatherUnitsK(const float* __restrict__ W1, const float* __restri
 
 // segment `seg`'s wide transitions cut to their live units. Before scanZeroWeights (a layer left with no unit is a dead module) and
 // before any copy is derived from the weights.
-inline void compactTransitions(int seg, bool f32) {
+inline void compactTransitions(int seg, bool f32, bool fine256) {
 #if LF_LIVE_UNITS
   struct Layer { std::string pre; int C, I; size_t at; };
   std::vector<Layer> layers; size_t units = 0;
@@ -157,9 +157,8 @@ inline void compactTransitions(int seg, bool f32) {
     if (!live) CK(cudaMemsetAsync(W2, 0, (size_t)l.I * l.C * 4, STREAM));
     int K = std::max(GRAN, (live + GRAN - 1) / GRAN * GRAN);
     // (Hopper's one-kernel transition at 256 channels is built for 1,024 and 512 units, and 1,024 there beats two passes at 640 or more)
-#if !LF_LIVE_UNITS_256_GRAN
-    if (l.C == 256 && hopperKernels()) K = K <= 512 ? std::min(512, l.I) : l.I;
-#endif
+    if (l.C == 256 && hopperKernels() && !(fine256 && l.I == 1024))
+      K = K <= 512 ? std::min(512, l.I) : l.I;
     if (K >= l.I) continue;
     order.resize(K); std::sort(order.begin(), order.end());
     keeps.push_back(std::move(order));
@@ -176,7 +175,7 @@ inline void compactTransitions(int seg, bool f32) {
   for (float* p : tmp) CK(cudaFree(p));
   CK(cudaFree(h)); CK(cudaFree(dScore)); CK(cudaFree(tot));
 #else
-  (void)seg;
+  (void)seg; (void)f32; (void)fine256;
 #endif
 }
 
