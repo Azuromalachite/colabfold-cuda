@@ -44,6 +44,19 @@ inline unsigned* resolveOvf() {
   return ovf;
 }
 
+// A cold miss must be able to decline before the producer is selected.
+// keptMalloc already retries after trimming idle storage. Keep all other errors fatal.
+template <class T>
+inline bool tryPackAlloc(T** dst, size_t bytes) {
+  const cudaError_t status = keptMalloc(dst, bytes);
+  if (status == cudaErrorMemoryAllocation) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  CK(status);
+  return true;
+}
+
 inline const PackedW* packedWeights(const std::string& key, const half* W, int K, int N, unsigned* ovf) {
   static LF_TLS std::map<std::string, PackedW> cache;
   static LF_TLS bool hooked = false;
@@ -70,8 +83,11 @@ inline const PackedW* packedWeights(const std::string& key, const half* W, int K
   const int nk64 = K >> 6;
   PackedW p{};
   p.wSrc = W; p.K = K; p.N = N;
-  CK(keptMalloc(&p.w8, (size_t)nT * 128u * (size_t)K));
-  CK(keptMalloc(&p.sfW, (size_t)nT * (size_t)nk64 * 128u * sizeof(uint16_t)));
+  if (!tryPackAlloc(&p.w8, (size_t)nT * 128u * (size_t)K)) return nullptr;
+  if (!tryPackAlloc(&p.sfW, (size_t)nT * (size_t)nk64 * 128u * sizeof(uint16_t))) {
+    CK(lfFree(p.w8));
+    return nullptr;
+  }
   if (!encodeWeightMap64(&p.tmW64, p.w8, K, N) || !packWeights(W, p.w8, p.sfW, K, N, ovf, STREAM)) {
     CK(lfFree(p.w8));
     CK(lfFree(p.sfW));
@@ -104,7 +120,7 @@ inline const PackedB* packedBias(const std::string& key, const half* Wb, int C, 
   const int hPad = (C == 256) ? 8 : 12;
   PackedB pb{};
   pb.wSrc = Wb; pb.C = C; pb.heads = heads;
-  CK(keptMalloc(&pb.wbT, (size_t)hPad * (size_t)C * sizeof(half)));
+  if (!tryPackAlloc(&pb.wbT, (size_t)hPad * (size_t)C * sizeof(half))) return nullptr;
   if (!packBiasWeights(Wb, pb.wbT, C, heads, hPad, ovf, STREAM)) {
     CK(lfFree(pb.wbT));
     return nullptr;
