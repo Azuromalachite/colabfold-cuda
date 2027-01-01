@@ -3662,6 +3662,9 @@ __global__ void concatColsK(const float* a, const float* b, float* out, size_t r
 ;
 #endif
 inline LF_TLS float* TARGET_FEAT_STRUCTURE = nullptr;     // chai-1's second projection: the diffusion module's target_feat
+#if LF_PARK_ESM2 == 2
+inline LF_TLS size_t TARGET_FEAT_STRUCTURE_HAVE = 0;      // retained capacity in floats (atom.cuh:buildTargetFeat)
+#endif
 __global__ void gatherEsmRowsK(const float* rows, const int* tokenRow, float* out, int tokens, int E)
 #if LF_OWN(0)
 {
@@ -3742,7 +3745,11 @@ inline float* buildTargetFeat(const std::string& plmOut = {}) {
     {   // kept past the phases' scratch releases: the diffusion reads it after the trunk
       static LF_TLS size_t have = 0;
       size_t need = (size_t)tokens * out;
-      if (need > have) { if (TARGET_FEAT_STRUCTURE) CK(cudaFree(TARGET_FEAT_STRUCTURE)); TARGET_FEAT_STRUCTURE = dalloc(need); have = need; }
+      if (need > have) { if (TARGET_FEAT_STRUCTURE) CK(cudaFree(TARGET_FEAT_STRUCTURE)); TARGET_FEAT_STRUCTURE = dalloc(need); have = need;
+#if LF_PARK_ESM2 == 2
+        TARGET_FEAT_STRUCTURE_HAVE = have;
+#endif
+      }
     }
     linear<float, float>(cat, TARGET_FEAT_STRUCTURE, tokens, Cp + C, out, P + "singleProjInStructure");
     return tf;

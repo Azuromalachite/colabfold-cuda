@@ -1900,6 +1900,9 @@ struct Model {
 #ifndef LF_PARK_ESM2
 #define LF_PARK_ESM2 0
 #endif
+#if LF_PARK_ESM2 < 0 || LF_PARK_ESM2 > 2
+#error "LF_PARK_ESM2 must be 0 (off), 1 (fit-only), or 2 (proactive lever-flip)"
+#endif
 #if LF_PARK_ESM2
   size_t residentLiveBytes(int seg) const {
     return seg >= 0 && (size_t)seg < segs.size() && segs[seg].resident ? segs[seg].residentBytes : 0;
