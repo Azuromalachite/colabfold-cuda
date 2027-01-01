@@ -2446,6 +2446,25 @@ All six RosettaFold3 folds that differ use `--no-fp8 --approx=2`, where `LF_RF3_
 
 The `cf-af3` gate ran on seven cards. Between 107 and 115 cases passed per card, as in earlier batches, and the others moved against the recorded baseline. On the T4, the Boltz-2 affinity case still runs out of memory on both builds.
 
+### Batch 73
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| Shared attention and token kernels | MASON, CODEX | Hopper | One kernel now serves every width of the last key tile, or both 8-bit and 16-bit output, in 64-wide attention (`LF_FL90K_OUT16`, `LF_FL64_2X2_ANYTAIL`, `LF_FL64_4X2_ANYTAIL`), the token attention (`LF_TOK_2X2_SHARED`, `LF_TOK_7WG_SHARED`) and the triangle outputs (`LF_GT3_EDGE`, `LF_GT90_EDGE`, `LF_GG_EDGE`, `LF_TOUTGIN_EDGE`). Each was timed kernel by kernel on an H100. Merges that cost time were taken back. |
+| `LF_ATOM90_PRUNE_DEAD` and `LF_WIDE90_PRUNE_DEAD` 1, on | NEON | Atom and wide pair kernels on Hopper | Leave out 28 and 25 kernels that no caller reaches or that another kernel covers. The others keep the same code. |
+| `LF_FL90_MED_GATED_LAST_UNIFIED` 1, on | NEON | Gated attention on Hopper, `cf-af3` and `cf-af2` | Share the last tile's widths in the kernels for a single mode. 48 kernels become 27. |
+| #2216 | Arthur Zalevsky, FALSIFY | `build.sh` | Keep the list of switched-off source files away from the scan for stale job tickets. The list could be deleted, and the build then compiled files it meant to skip. |
+| BioEmu-2 builds | CODEX | `build.sh` | Leave out the source files of switched-off options, as for the other programs. |
+| #2213 `LF_BE2_PAIR16` and #2219 `LF_BE2_FUSED_OUT_SM90` 0, off | Alex Naka, FALSIFY, CODEX | BioEmu-2 on Hopper | Store the pair in 16 bits. Fuse the atom output after attention. The gate now checks every atom of every sample for finite coordinates. |
+| #2227 `LF_BE2_S2Q_SM70` 0, off | Ink-33, CODEX | BioEmu-2 on V100 | Mix the atoms in one kernel instead of two. An earlier CUDA error stops the run, and the memory plan follows the kernel that will run. |
+| #2223 `LF_V100_OCC` 0, off | ChocoParrot, CODEX | Triangles on V100 | Put two blocks on each SM in the second half of the outgoing triangle. On the author's V100 this kernel took 2,205 ms instead of 3,340 at 1,490 tokens. |
+| #2210 `LF_FG2R64_L2_SM12` 0, off | OSYDEN | Chai-1 and IntelliFold-2 on Blackwell | Report 8-bit inputs above 448 before they saturate in 64-wide pair attention. |
+| #2214 `LF_RF3_ADAMX2_SM12` 0, off | OSYDEN, FALSIFY | RosettaFold3 on Blackwell | Compute two conditioning outputs in one kernel. |
+| `LF_DDE_R3_EDGE` 0, off | DANIAL, CODEX | OpenDDE-v2 on Hopper | Take three query tiles per step when there are 33. |
+| #2198 `LF_WIDE_F8_SM12` 0, off | ABHCI15, CODEX | Wide attention on Blackwell | Use the stock kernel when the optional buffer does not fit. |
+| #2215, #2222 | HOMIE | Tests | Check the half-precision saturation guard on all 65,536 values, and the read and clear of the overflow word. |
+| #2129, #2150, #2182, #2204, #2205, #2206, #2217, #2230 | HOMIE, FALSIFY, CODEX | Developer notes | Record what a paired timing file should hold, how to compare device code, which pair widths each model uses and how seeds change a verdict. Correct which cards run the M = 128 kernels by default. |
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
