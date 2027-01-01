@@ -38,28 +38,46 @@ struct Fields {
   }
 };
 
+inline const Fields& fieldsTable() {
+  static const Fields fields;
+  return fields;
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
+inline char* appendField(char* out, float v, const Fields& fields) {
+  if (v >= 0 && v < 99.99f && !std::signbit(v)) {
+    // Scaling binary32 by 100 is exact in binary64. Round half to
+    // even as in to_chars, including exactly representable ties.
+    double x = (double)v * 100;
+    unsigned q = (unsigned)(x + 0.5);
+    q -= (q - x == 0.5) & (q & 1);
+    unsigned skip = q < 1000;
+    std::memcpy(out, fields.text[q] + skip, 7);
+    return out + 7 - skip;
+  }
+  if (!std::isfinite(v)) {
+    std::memcpy(out, "null, ", 6);
+    return out + 6;
+  }
+  out = std::to_chars(out, out + 64, v, std::chars_format::fixed, 2).ptr;
+  *out++ = ','; *out++ = ' ';
+  return out;
+}
+
 // one row's values, ", "-separated (no brackets)
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3")))
+#endif
 inline void appendRow(std::string& json, const float* row, int n) {
   if (n <= 0) return;
-  static const Fields fields;
+  const Fields& fields = fieldsTable();
   char buf[8192];
   char* out = buf;
   for (int k = 0; k < n; ++k) {
     if (out - buf > (int)sizeof(buf) - 66) { json.append(buf, out); out = buf; }
-    float v = row[k];
-    if (v >= 0 && v < 99.99f && !std::signbit(v)) {
-      // Scaling binary32 by 100 is exact in binary64. Round half to
-      // even as in to_chars, including exactly representable ties.
-      double x = (double)v * 100;
-      unsigned q = (unsigned)(x + 0.5);
-      q -= (q - x == 0.5) & (q & 1);
-      unsigned skip = q < 1000;
-      std::memcpy(out, fields.text[q] + skip, 7);
-      out += 7 - skip;
-    } else {
-      out = std::to_chars(out, out + 64, v, std::chars_format::fixed, 2).ptr;
-      *out++ = ','; *out++ = ' ';
-    }
+    out = appendField(out, row[k], fields);
   }
   if (out - buf >= 2) json.append(buf, out - 2);
 }
@@ -67,27 +85,14 @@ inline void appendRow(std::string& json, const float* row, int n) {
 __attribute__((optimize("O3")))
 #endif
 inline void appendRows(std::string& json, const float* values, int n, int i0, int i1) {
-  static const Fields fields;
+  const Fields& fields = fieldsTable();
   char buf[8192];
   for (int i = i0; i < i1; ++i) {
     json += i ? ",\n  [" : "[";
     char* out = buf;
     for (int k = 0; k < n; ++k) {
       if (out - buf > (int)sizeof(buf) - 66) { json.append(buf, out); out = buf; }
-      float v = values[(size_t)i * n + k];
-      if (v >= 0 && v < 99.99f && !std::signbit(v)) {
-        // Scaling binary32 by 100 is exact in binary64. Round half to
-        // even as in to_chars, including exactly representable ties.
-        double x = (double)v * 100;
-        unsigned q = (unsigned)(x + 0.5);
-        q -= (q - x == 0.5) & (q & 1);
-        unsigned skip = q < 1000;
-        std::memcpy(out, fields.text[q] + skip, 7);
-        out += 7 - skip;
-      } else {
-        out = std::to_chars(out, out + 64, v, std::chars_format::fixed, 2).ptr;
-        *out++ = ','; *out++ = ' ';
-      }
+      out = appendField(out, values[(size_t)i * n + k], fields);
     }
     if (out - buf >= 2) json.append(buf, out - 2);
     json += ']';
