@@ -18,9 +18,10 @@
 // decline fallback to 16-bit pairfuse80 on OOM (--serve safe).
 // On for OpenBind-0, Boltz-2 and RosettaFold3 since FoldBench passed them on an A100 (--fp8, seeds 42 and 43);
 // --define=LF_PAIRFUSE80_I8=0: off. MODEL_ON is set as a model loads.
-// LF_PAIRFUSE80_I8_ALL 1, LF_PAIRFUSE80_I8_BRIDGES 1, or per-kernel switches
-// LF_PAIRFUSE80_I8_{TIN,GIN,GOUT_GIN} / LF_PAIRFUSE80_I8_{TOUTTIN,TOUTGIN,GOUTGIN,TRANS_HEADS,TRANS_V2,TRANS_M128}
-// opt in the V2 M=128 bridges, TRANS_HEADS, and M=128 goutTrans80I8M128K (default off).
+// The M=128 bridges and transition default to 1. On Ampere their default model gate
+// is sm_80 Boltz-2 --fp8 (V2_MODEL_ON in af3.cu). TRANS_HEADS remains opt-in.
+// On Ada, m128TransSm89() separately enables the M=128 transition by default except
+// on 58-SM cards. Both paths still check model, mode, shared memory and tile counts.
 #pragma once
 #include "kshard.h"
 #include <cuda_bf16.h>
