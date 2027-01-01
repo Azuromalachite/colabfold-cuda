@@ -26,9 +26,9 @@ struct Ready {
 Ready ready();
 size_t packedBytes(int I);
 void packFromF32(const float* w1, const float* w2, half* out, int I, cudaStream_t stream);
-bool launch(const half* xa, const half* slab, const half* h12U, const half* h12Vb,
-            const float2* atomScale, const int* atomTok, const int* atomPad, half* g,
-            size_t rBase, int rCount, int sBase, int N, int T, int I, cudaStream_t stream);
+cudaError_t launchChecked(const half* xa, const half* slab, const half* h12U, const half* h12Vb,
+                          const float2* atomScale, const int* atomTok, const int* atomPad, half* g,
+                          size_t rBase, int rCount, int sBase, int N, int T, int I, cudaStream_t stream);
 
 }  // namespace be2_s2q70
 #endif

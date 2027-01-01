@@ -2112,6 +2112,7 @@ inline bool prepareS2Q70Slab(const std::string& p, int layers, int I) {
     if (allPresent) return true;
   }
 
+  CK(cudaGetLastError());  // A pending producer failure is not a reason to decline the optional slab.
   const be2_s2q70::Ready r = be2_s2q70::ready();
   if (!r.fused) { cache.decline(); return false; }
 
@@ -2572,21 +2573,15 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
         }
       } else {
 #if LF_BE2_S2Q_SM70 && !(defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70)
-        if (s2q70Fused && be2_s2q70::launch(sqhAtom + r0 * 128, w12Atom70, h12U, h12Vb, atomScale,
-                                            atomTok, atomPad, g, r0, (int)r, s0, N, T, I, STREAM)) {
+        if (s2q70Fused) {
+          // A launch error can also belong to an earlier producer. The
+          // stock path needs its output too, so it cannot recover here.
+          CK(cudaGetLastError());
+          CK(be2_s2q70::launchChecked(sqhAtom + r0 * 128, w12Atom70, h12U, h12Vb, atomScale,
+                                      atomTok, atomPad, g, r0, (int)r, s0, N, T, I, STREAM));
         } else
 #endif
         {
-#if LF_BE2_S2Q_SM70 && !(defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70)
-          // s2qFusedK geometry was checked above, so reaching here with the slab active means a CUDA launch error,
-          // and h12Atom was not allocated. Allocate it now (the memory plan always counted it, since useFused is
-          // false here) and run the stock two-step path, which rewrites all of h12Atom and g; a capture cannot
-          // allocate, so fail the job explicitly rather than passing a null buffer.
-          if (s2q70Fused && !h12Atom) {
-            if (capturingNow()) lfFailJob("s2qMixerHalf: s2qFusedK launch failed without an h12Atom fallback buffer");
-            h12Atom = s2qScratch<half>("be2.tr.h12", maxAtomRows * 2 * (size_t)I);
-          }
-#endif
           gemmTN(w12 + 768, sqhAtom + r0 * 128, CUDA_R_16F, h12Atom, CUDA_R_16F, r, 128, 2 * I, one, zero, 2 * I, C, 128);
           const size_t nBase = (size_t)alCount * (size_t)(I >> 3);
           swigluS2QInterleaved8K<<<blocks(nBase), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(h12Atom),

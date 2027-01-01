@@ -237,16 +237,16 @@ void packFromF32(const float* w1, const float* w2, half* out, int I, cudaStream_
   packW12AtomFromF32K<<<grid, 256, 0, stream>>>(w1, w2, out, I);
 }
 
-bool launch(const half* xa, const half* slab, const half* h12U, const half* h12Vb,
-            const float2* atomScale, const int* atomTok, const int* atomPad, half* g,
-            size_t rBase, int rCount, int sBase, int N, int T, int I, cudaStream_t stream) {
-  if (rCount <= 0 || I <= 0 || (I & 63) != 0 || N <= 0 || T <= 0) return false;
+cudaError_t launchChecked(const half* xa, const half* slab, const half* h12U, const half* h12Vb,
+                          const float2* atomScale, const int* atomTok, const int* atomPad, half* g,
+                          size_t rBase, int rCount, int sBase, int N, int T, int I, cudaStream_t stream) {
+  if (rCount <= 0 || I <= 0 || (I & 63) != 0 || N <= 0 || T <= 0) return cudaErrorInvalidConfiguration;
   const int nTiles = I / 64;                        // BN = 128 w12 rows = 64 g columns
-  const int mTiles = (rCount + BM - 1) / BM;
-  if (nTiles > 65535 || mTiles > 65535) return false;
+  const int mTiles = 1 + (rCount - 1) / BM;
+  if (nTiles > 65535 || mTiles > 65535) return cudaErrorInvalidConfiguration;
   s2qFusedK<<<dim3((unsigned)nTiles, (unsigned)mTiles), THREADS, 0, stream>>>(
       xa, slab, h12U, h12Vb, atomScale, atomTok, atomPad, g, rBase, rCount, sBase, N, T, I);
-  return cudaGetLastError() == cudaSuccess;
+  return cudaGetLastError();
 }
 
 }  // namespace be2_s2q70
