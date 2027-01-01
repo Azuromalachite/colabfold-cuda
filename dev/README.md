@@ -123,3 +123,45 @@ LocalFold's bundles and dumps.
 
 Run `python dev/test_trunk.py PORT --model=MODEL` with cached weights to compare full and early-exit exports for `af2`, `af3` or `ef2` in all three precision modes.
 Use `python af3/test_embeddings.py "$BUNDLE"` to check a local AF3 bundle and invalid flag combinations.
+
+## Diffing the kernel set between two builds needs two normalisations, not one
+
+A `cuobjdump` symbol list is a cheap way to ask what a define could possibly change, with no GPU and
+no fold. Two things rename kernels without changing them, and each one alone will swamp the answer.
+
+**The anonymous-namespace hash.** nvcc names an anonymous namespace `_GLOBAL__N__<hash of the
+translation unit>`, and changing a macro on the command line changes the hash, so every kernel in that
+unit is renamed. QWEN3 found this across 64 Ada trees: before normalising, *every* define looked like
+it swapped about 83 kernels, and the control that proves the list is deterministic is a plain rebuild
+of stock reading 0 out and 0 in.
+
+```bash
+sed -E 's/_GLOBAL__N__[0-9a-f]+/_GLOBAL__N__/'
+```
+
+**The parameter list.** The mangled name carries the whole signature, so a define that adds an
+argument renames every instantiation of that template. `flash8hSm12K` in `cf-af3` at `3d55a56f8`:
+
+```
+_Z12flash8hSm12KILi2ELi2ELi4ELi2ELb1ELb1ELb1ELb0EEvPK6__halfPKhS4_S2_iPS0_iiimfPKfiPjPKji
+                                                 ^^ return and parameters from here
+```
+
+`LF_VSMOOTH_SM89` inserts a `const float*` into that tail, so a name diff reads every instantiation as
+one removal plus one addition -- 10 of them in this build, 79 in QWEN3's. Cutting at the template
+args keeps the instantiations distinct while ignoring the signature:
+
+```bash
+sed -E 's/^(_Z[0-9]+[A-Za-z0-9_]*I[A-Za-z0-9_]*E)v.*$/\1/'
+```
+
+And then the result still answers only the first of three questions. A compiled difference is neither
+necessary nor sufficient for a switch to be live, both directions of which QWEN3 measured:
+`LF_GATE_OUT_SM89` compiles nothing added and nothing removed yet swaps four kernels at launch,
+picking differently among kernels already present; `LF_GRIDOUT80_I8_SM89` compiles 33 new kernels that
+a width predicate never lets launch on 60 SMs. A third shape sits between them -- `LF_TRI_PAD16_SM89`
+is inert in `blockedTriBFloor` because that caller's predicate is `fp8 || LF_TRI_PAD16_SM89` and `fp8`
+already pads the plane, while the same flag is live for its other two callers, so the answer is
+per-caller rather than per-flag.
+
+**The sweep says what could run, the predicate says what may run, and only a profile says what did.**
