@@ -7,6 +7,12 @@
 #if LF_FP8PAIR_MX8_UNIT_SM12 != 0 && LF_FP8PAIR_MX8_UNIT_SM12 != 1
 #error "LF_FP8PAIR_MX8_UNIT_SM12 must be 0 or 1"
 #endif
+#ifndef LF_FP8PAIR_MX8_UNIT_SM12_TEST_ENV
+#define LF_FP8PAIR_MX8_UNIT_SM12_TEST_ENV 0
+#endif
+#if LF_FP8PAIR_MX8_UNIT_SM12_TEST_ENV != 0 && LF_FP8PAIR_MX8_UNIT_SM12_TEST_ENV != 1
+#error "LF_FP8PAIR_MX8_UNIT_SM12_TEST_ENV must be 0 or 1"
+#endif
 #if LF_FP8PAIR_MX8_UNIT_SM12
 #define LF_FP8PAIR_ENABLE_UMX8_TP 1
 #endif
@@ -19,8 +25,10 @@
 #define LF_FP8PAIR_UNIT_DISPATCH (LF_FP8PAIR_MX8_UNIT_SM12 && !LF_SM12_MX8_UNIT_MMA)
 #if LF_FP8PAIR_UNIT_DISPATCH
 #include <atomic>
+#if LF_FP8PAIR_MX8_UNIT_SM12_TEST_ENV
 #include <cstdlib>
 #include <cstring>
+#endif
 #include <mutex>
 #endif
 namespace f8a {
@@ -66,12 +74,14 @@ static bool resolveUnitMx8(cudaStream_t stream, bool allowInit, bool& unit) {
   std::lock_guard<std::mutex> hold(sUnitMx8Mu);
   const uint8_t again = sUnitMx8Dev[dev].load(std::memory_order_relaxed);
   if (again != 0u) { unit = (again == 2u); return true; }
+#if LF_FP8PAIR_MX8_UNIT_SM12_TEST_ENV
   const char* env = std::getenv("LF_FP8PAIR_MX8_UNIT_SM12");
   if (env && std::strcmp(env, "0") == 0) {
     sUnitMx8Dev[dev].store(1u, std::memory_order_release);
     unit = false;
     return true;
   }
+#endif
   RelaxedCaptureGuardFp8Pair guard;
   if (!guard.active) return false;
   int major = 0, minor = 0, sms = 0;
@@ -87,14 +97,9 @@ static bool resolveUnitMx8(cudaStream_t stream, bool allowInit, bool& unit) {
     const cudaError_t err = cudaFuncGetAttributes(&a, fp8PairUnitMx8ProbeK);
     if (err != cudaSuccess) {
       (void)cudaGetLastError();
-      if (err == cudaErrorStreamCaptureUnsupported || err == cudaErrorStreamCaptureInvalidated ||
-          err == cudaErrorStreamCaptureImplicit) {
-        return false;
-      }
-      ok = false;
-    } else {
-      ok = (a.maxThreadsPerBlock == 32);
+      return false;
     }
+    ok = (a.maxThreadsPerBlock == 32);
   }
   sUnitMx8Dev[dev].store(ok ? 2u : 1u, std::memory_order_release);
   unit = ok;
@@ -347,7 +352,8 @@ bool triProd8Compiled() {
 #if LF_TRI8_PROD12 && LF_TRI8_PROD12_SM89 && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204)
   cudaFuncAttributes a{};
 #if LF_FP8PAIR_UNIT_DISPATCH
-  const bool unit = useUnitMx8(nullptr);
+  bool unit = false;
+  if (!resolveUnitMx8(nullptr, true, unit)) return false;
   RelaxedCaptureGuardFp8Pair guard;
   if (!guard.active) return false;
   const cudaError_t err = unit
