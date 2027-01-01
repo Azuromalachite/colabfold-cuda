@@ -10,7 +10,8 @@
 #endif
 
 #if LF_EF2_SHIM_FUSE
-// Exact streaming FP32 weighted accumulation for (L+1) -> 1 lm/projection fusion.
+// Sum normalized states before projecting once. This reassociates
+// floating-point operations so the reference path keeps the original order.
 // Row/element-isolated: dst[i] = first ? (w * src[i]) : (dst[i] + w * src[i]).
 __global__ void shimMixAccK(float* __restrict__ dst, const float* __restrict__ src, float w, size_t n, int first)
 #if LF_OWN(0)
@@ -208,36 +209,28 @@ inline void languageModel(const Esmc& e, const int* ids, const int* seq, const i
   const float* lmScale = Cw("lm/norm/scale");
   const float* lmOffset = Cw("lm/norm/offset");
 #if LF_EF2_SHIM_FUSE
-  // Exact algebraic fusion: sum_k mix[k] * (LN(h_k) @ W_proj) == (sum_k mix[k] * LN(h_k)) @ W_proj.
-  // Non-fatal scratch allocation falls back cleanly to stock (L+1) GEMMs on OOM.
-  float* accC = scratch<float>("shim.accc", R * C, false);
-  bool fusedWritten = false;
+  // The embedding is state 0. If the extra buffer does not fit, use the
+  // same per-state projection as the reference for the whole tower.
+  const size_t n = R * (size_t)C;
+  float* accC = FAST ? scratch<float>("shim.accc", n, false) : nullptr;
+  const size_t nWork = ((n & 3u) == 0u && (((uintptr_t)accC | (uintptr_t)xn) & 15u) == 0u) ? (n >> 2) : n;
+#endif
   auto mixIn = [&](int k, const float* state) {
     if (onState) onState(k, state);
     if (k == e.layers) layerNorm(state, xn, R, C, lmScale, lmOffset);
+#if LF_EF2_SHIM_FUSE
     if (accC) {
-      const size_t n = R * (size_t)C;
-      const size_t nWork = ((n & 3u) == 0u && (((uintptr_t)accC | (uintptr_t)xn) & 15u) == 0u) ? (n >> 2) : n;
-      shimMixAccK<<<blocks(nWork), 256, 0, STREAM>>>(accC, xn, mix[k], n, fusedWritten ? 0 : 1);
-      fusedWritten = true;
-    } else {
-      gemm(xn, Cw("lm/projection/weights"), acc, R, C, P, k == 0 ? 0.f : 1.f, 0, 0, mix[k]);
+      shimMixAccK<<<blocks(nWork), 256, 0, STREAM>>>(accC, xn, mix[k], n, k == 0);
+      return;
     }
-  };
-  esmcTower(e, ids, seq, mixIn, xn, lmScale, lmOffset);
-  if (accC) {
-    if (fusedWritten) gemm(accC, Cw("lm/projection/weights"), acc, R, C, P, 0.f, 0, 0, 1.f);
-    else CK(cudaMemsetAsync(acc, 0, R * (size_t)P * sizeof(float), STREAM));
-  }
-#else
-  auto mixIn = [&](int k, const float* state) {
-    if (onState) onState(k, state);
-    if (k == e.layers) layerNorm(state, xn, R, C, lmScale, lmOffset);
+#endif
     // each layer's projection accumulated in the GEMM itself (alpha = its mix weight, beta = 1 after the first): the
     // same sum as a projection and an axpy pass, in one call and without the R x P buffer - both paths
     gemm(xn, Cw("lm/projection/weights"), acc, R, C, P, k == 0 ? 0.f : 1.f, 0, 0, mix[k]);
   };
   esmcTower(e, ids, seq, mixIn, xn, lmScale, lmOffset);
+#if LF_EF2_SHIM_FUSE
+  if (accC) gemm(accC, Cw("lm/projection/weights"), acc, R, C, P);
 #endif
   gemm(acc, Cw("lm/downproject/weights"), single, R, P, P);
   addBias(single, Cw("lm/downproject/bias"), R, P);
