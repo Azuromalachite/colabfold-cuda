@@ -9,6 +9,7 @@
 #include "../../af3/src/flash.cuh"     // (ldsm4, mma16816: s2qAtomSwigluK)
 #include "../../af3/src/glu80.cuh"     // (upPlainW: transitionHalf on an Ampere card)
 #include "s2q80.h"
+#include "s2q90.h"
 
 namespace be2 {
 
@@ -2022,6 +2023,107 @@ inline const half* lookupS2Q80(const float* w1, const float* w2, int I) {
 }
 #endif
 
+#if LF_BE2_S2Q_SM90
+// Contiguous heldPool() slab holding pre-packed FP16 atom-side w12Atom[2*I, 128] weights for all
+// denoiser layers (~14 MiB for 16 layers, I=1792). Primed once at staticContext() prep time so
+// s2qMixerHalf() never allocates or probes inside CUDA Graph capture; falls back to stock
+// s2qAtomSwigluK on OOM, BE2_S2Q_SM90=0 opt-out, or non-Hopper / incompatible PTX builds.
+using S2Q90Key = std::tuple<const float*, const float*, int>;
+struct S2Q90SlabCache {
+  wide_ada_slab::HeldSlab storage{};
+  uint8_t* slab = nullptr;
+  bool ready = false;
+  bool hooked = false;
+  bool declined = false;
+  std::map<S2Q90Key, const half*> entries;
+
+  void evict() {
+    wide_ada_slab::freeHeldSlabOne(storage);
+    slab = nullptr;
+    ready = false;
+    declined = false;
+    entries.clear();
+  }
+
+  void decline() {
+    evict();
+    declined = true;
+  }
+
+  void ensureHook() {
+    if (hooked) return;
+    FORGET_HOOKS.push_back([this] { evict(); });
+    hooked = true;
+  }
+};
+inline LF_TLS S2Q90SlabCache S2Q90_SLAB;
+
+inline bool prepareS2Q90Slab(const std::string& p, int layers, int I) {
+  if (capturingNow()) return false;
+  auto& cache = S2Q90_SLAB;
+  cache.ensureHook();
+  if (cache.declined) return false;
+  if (!hopperKernels()) { cache.decline(); return false; }
+  if (layers <= 0 || I <= 0 || (I & 7) != 0 || (2 * I) % 128 != 0 || (2 * I) / 128 > 65535) return false;
+
+  struct LayerSpec { const float* w1; const float* w2; const half** slot; };
+  std::vector<LayerSpec> uniq;
+  uniq.reserve((size_t)layers);
+  decltype(cache.entries) entries;
+  const size_t layerBytes = wide_ada_slab::alignUp256(be2_s2q90::packedBytes(I));
+  size_t totalBytes = 0;
+  for (int l = 0; l < layers; ++l) {
+    const float* w1 = PL(p + "fc1/weight", l);
+    const float* w2 = PL(p + "fc2/weight", l);
+    auto [it, inserted] = entries.emplace(S2Q90Key(w1, w2, I), nullptr);
+    if (inserted) {
+      if (totalBytes > SIZE_MAX - layerBytes) { cache.decline(); return false; }
+      totalBytes += layerBytes;
+      uniq.push_back({w1, w2, &it->second});
+    }
+  }
+  if (uniq.empty()) return true;
+
+  if (cache.slab != nullptr && cache.ready) {
+    bool allPresent = true;
+    for (const auto& kv : entries) {
+      if (!cache.entries.count(kv.first)) { allPresent = false; break; }
+    }
+    if (allPresent) return true;
+  }
+
+  if (!be2_s2q90::ready(false)) { cache.decline(); return false; }
+
+  cache.evict();
+  wide_ada_slab::HeldSlabGuard guard;
+  if (!wide_ada_slab::allocHeldSlab(guard.slab, totalBytes)) {
+    cache.decline();
+    return false;
+  }
+
+  size_t off = 0;
+  for (const auto& u : uniq) {
+    half* dst = reinterpret_cast<half*>(guard.slab.ptr + off);
+    off += layerBytes;
+    be2_s2q90::packFromF32(u.w1, u.w2, dst, I, STREAM);
+    CK(cudaGetLastError());
+    *u.slot = dst;
+  }
+  cache.entries.swap(entries);
+  cache.storage = guard.release();
+  cache.slab = cache.storage.ptr;
+  cache.ready = true;
+  return true;
+}
+
+inline const half* lookupS2Q90(const float* w1, const float* w2, int I) {
+  const auto& cache = S2Q90_SLAB;
+  if (cache.declined || !cache.slab || !cache.ready) return nullptr;
+  auto it = cache.entries.find(S2Q90Key(w1, w2, I));
+  return (it != cache.entries.end()) ? it->second : nullptr;
+}
+#endif
+
 template <class T> inline T* s2qScratch(const char* name, size_t n) {
   T* ptr = scratch<T>(name, n, false);
   if (!ptr) {
@@ -2299,6 +2401,9 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
   const half* w12Atom80 = useFused ? lookupS2Q80(w1Ptr, w("fc2/weight"), I) : nullptr;
   const be2_s2q80::Ready s2q80R = w12Atom80 ? S2Q80_SLAB.readyState : be2_s2q80::Ready{};
 #endif
+#if LF_BE2_S2Q_SM90
+  const half* w12Atom90 = (useFused && hopperKernels()) ? lookupS2Q90(w1Ptr, w("fc2/weight"), I) : nullptr;
+#endif
   for (int s0 = 0; s0 < S; ) {
     const int sc = std::min(sChunk, S - s0);
     const size_t scT = (size_t)sc * (size_t)T;
@@ -2320,6 +2425,12 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
         } else if (w12Atom80 && s2q80R.v1 && (r + 127) / 128 <= 65535) {
           be2_s2q80::launchV1(sqhAtom + r0 * 128, w12Atom80, h12U, h12Vb, atomScale,
                               atomTok, atomPad, g, r0, (int)r, s0, N, T, I, STREAM);
+        } else
+#endif
+#if LF_BE2_S2Q_SM90
+        if (w12Atom90 && be2_s2q90::launch(sqhAtom + r0 * 128, w12Atom90, h12U, h12Vb, atomScale,
+                                           atomTok, atomPad, g, r0, (int)r, s0, N, T, I,
+                                           capturingNow(), STREAM)) {
         } else
 #endif
         {

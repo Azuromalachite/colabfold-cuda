@@ -409,6 +409,9 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
 #else
   (void)s2qI;
 #endif
+#if LF_BE2_S2Q_SM90
+  if (GEMM_HALF) (void)prepareS2Q90Slab(SM + "layers/coupling/s_to_q_mixer/", d.layers, s2qI);
+#endif
   ctxGuard.commit = true;
   return d;
 }
