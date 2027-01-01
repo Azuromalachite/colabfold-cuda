@@ -107,6 +107,12 @@ inline bool eligibleBase(int cc, bool fp8Ok, bool approx, bool denoiser16,
   return eligibleModel(cc, fp8Ok, approx, denoiser16, rope, hf3Conf, smemOk) && !pvOff && !pvHold;
 }
 
+#if LF_DIFF_NORES_ADA_APPROX
+inline bool approxFfwOnly(bool approx) {
+  return approx && DIFF_E8_ADA_MODEL && M.flag("diffusion.transformer.noResidual");
+}
+#endif
+
 inline PreparedCache<WKey, WEntry>& modelCache() {
   static LF_TLS PreparedCache<WKey, WEntry> cache;
   static LF_TLS bool hooked = false;
@@ -146,7 +152,13 @@ inline void prepareModel() {
   if (capturingNow()) return;   // defensive: never pack or poison state inside capture
 
   const bool isChai = DENOISER16 || M.flag("trunk.dialect.chaiAtomStack");
-  if (!DIFF_E8_ADA_MODEL || !eligibleModel(ccOf(), fp8Tensor(), lfmath::allowApprox(), isChai,
+#if LF_DIFF_NORES_ADA_APPROX
+  const bool ffwOnly = approxFfwOnly(lfmath::allowApprox());
+  const bool effApprox = lfmath::allowApprox() && !ffwOnly;
+#else
+  const bool effApprox = lfmath::allowApprox();
+#endif
+  if (!DIFF_E8_ADA_MODEL || !eligibleModel(ccOf(), fp8Tensor(), effApprox, isChai,
                      M.flag("trunk.dialect.seqIndexRope"), M.flag("confidence.hf3"),
                      fitsSmem(49152u))) {
     cache.state = PrepState::Failed;
@@ -197,6 +209,9 @@ inline void prepareModel() {
   for (int sb = 0; hasW(Tn + ".superBlocks." + std::to_string(sb) + ".pairLogitsProjection"); ++sb) {
     for (int k = 0; k < perSuper; ++k) {
       const std::string B = Tn + ".superBlocks." + std::to_string(sb) + ".blocks." + std::to_string(k);
+#if LF_DIFF_NORES_ADA_APPROX
+      if (!ffwOnly) {
+#endif
       // 1) Hybrid QKVg V+G slice (mode=1)
       if (hasW(B + ".qProjection") && hasW(B + ".kProjection") &&
           hasW(B + ".vProjection") && hasW(B + ".gatingQuery")) {
@@ -208,6 +223,9 @@ inline void prepareModel() {
       const std::string wOut = B + ".Transition2";
       if (hasW(wOut) && lenW(wOut) == (size_t)Wd * (size_t)C)
         addNamed(wOut, Wd, C, 0, kOutPackArg, C);
+#if LF_DIFF_NORES_ADA_APPROX
+      }
+#endif
       // 3) Fused SwiGLU FFN: ALWAYS pack BOTH W1 (mode=2/3) and W2 (mode=0) together atomically.
       if (hasW(B + ".ffwTransition1") && hasW(B + ".ffwTransition2")) {
         bool up = false;
@@ -241,7 +259,11 @@ inline void prepareModel() {
     e.w8 = nullptr; e.wSc = nullptr;
   };
 #if LF_DIFF_ADA_F16ACC
+#if LF_DIFF_NORES_ADA_APPROX
+  const bool useF16Acc = !ffwOnly && readyF16Acc();
+#else
   const bool useF16Acc = readyF16Acc();
+#endif
 #endif
   // (no overflow flag: a weight that is not finite is stored as NaN and raises it where a fold uses it)
   const bool ok = cache.prepare(
@@ -295,8 +317,16 @@ inline const WEntry* lookupPacked(const half* wPtr, int K, int N, int mode, int 
 }
 
 inline bool active() {
+#if LF_DIFF_NORES_ADA_APPROX
+  const bool approx = lfmath::allowApprox();
+  const bool ffwOnly = approxFfwOnly(approx);
+  if (ffwOnly && diffStep16()) return false;
+  const bool effApprox = approx && !ffwOnly;
+#else
+  const bool effApprox = lfmath::allowApprox();
+#endif
   return modelCache().state == PrepState::Ready &&
-         eligibleBase(ccOf(), fp8Tensor(), lfmath::allowApprox(), DENOISER16,
+         eligibleBase(ccOf(), fp8Tensor(), effApprox, DENOISER16,
                       fl90::PV_HACC_OFF, fl90::PV_HACC_HOLD,
                       M.flag("trunk.dialect.seqIndexRope"), M.flag("confidence.hf3"),
                       fitsSmem(49152u));
