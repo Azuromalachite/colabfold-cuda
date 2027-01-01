@@ -19,6 +19,7 @@ Host-only.  No CUDA, no card, no compiler: it reads source.
   python3 dev/check_flag_helpers.py              # every port
   python3 dev/check_flag_helpers.py af3 ef2      # only these
   python3 dev/check_flag_helpers.py --list       # what is scanned, and what it uses
+  python3 dev/check_flag_helpers.py --root DIR   # check that tree instead (tests)
 
 Exit 0 clean, 1 on a finding, 2 if it cannot run (which is not a pass).
 """
@@ -116,7 +117,22 @@ def scan(root, ports, names):
 def main(argv):
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     show = "--list" in argv
-    ports = [a for a in argv if not a.startswith("-")] or list(PORTS)
+    rest = []
+    it = iter(argv)
+    for a in it:
+        if a == "--root":
+            root = next(it, None)
+            if root is None:
+                print("check_flag_helpers: --root needs a directory", file=sys.stderr)
+                return 2
+        elif a.startswith("--root="):
+            root = a[len("--root="):]
+        elif not a.startswith("-"):
+            rest.append(a)
+    if not os.path.isdir(root):
+        print("check_flag_helpers: not a directory: %s" % root, file=sys.stderr)
+        return 2
+    ports = rest or list(PORTS)
     bad = [p for p in ports if p not in PORTS]
     if bad:
         print("check_flag_helpers: not a port: %s" % ", ".join(bad), file=sys.stderr)
