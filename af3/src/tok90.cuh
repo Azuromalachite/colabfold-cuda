@@ -75,7 +75,11 @@ inline LF_TLS bool TOK90_BIAS_E8 = false;
 void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
             float scale, const float* qBias, float e8, bool biasPre, bool allowHacc, unsigned* pvOvf,
             bool* ranOut, cudaStream_t stream, bool usePdl, bool approx, bool v512,
-            const uint8_t* vt8, float vt8Scale, bool* vt8RanOut, const uint8_t* qk8 = nullptr, bool biasE8 = false);
+            const uint8_t* vt8, float vt8Scale, bool* vt8RanOut, const uint8_t* qk8 = nullptr, bool biasE8 = false
+#if defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE
+            , bool ddeR2 = false
+#endif
+            );
 #ifndef LF_TOK_LONG_HACC
 #define LF_TOK_LONG_HACC 1
 #endif
@@ -87,6 +91,9 @@ static_assert(LF_TOK_RF3_HACC_MAX >= 1400 && LF_TOK_RF3_HACC_MAX <= 4096,
 // Set once per model. A wide sum needs ordinary V, so apply the same
 // length limit to the weight pack and the launch, including captured jobs.
 inline LF_TLS int TOK90_LONG_MAX = 4096;
+#if defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE
+inline LF_TLS bool TOK90_DDE_R2 = false;
+#endif
 inline int tokHaccMaxN() {
   return (LF_TOK_LONG_HACC && lfmath::allowApprox()) ? TOK90_LONG_MAX : 1400;
 }
@@ -147,7 +154,11 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
   unsigned* ovf = nullptr;
   const bool approx = lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
   if ((allowHacc && n >= 193) || approx) { ovf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
-  tu_run(QKV, qkvg, bias, stride, out, n, heads, rows, scale, qBias, TOK90_E8, TOK90_BIASPRE, allowHacc, ovf, &TOK90_RAN, STREAM, pdlUse(), approx, TOK90_V512, TOK90_VT8, TOK90_VT8_SCALE, &TOK90_VT8_RAN, TOK90_QK8, TOK90_BIAS_E8);
+  tu_run(QKV, qkvg, bias, stride, out, n, heads, rows, scale, qBias, TOK90_E8, TOK90_BIASPRE, allowHacc, ovf, &TOK90_RAN, STREAM, pdlUse(), approx, TOK90_V512, TOK90_VT8, TOK90_VT8_SCALE, &TOK90_VT8_RAN, TOK90_QK8, TOK90_BIAS_E8
+#if defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE
+         , TOK90_DDE_R2
+#endif
+        );
 #endif
 }
 inline bool use(int n, size_t rows) {

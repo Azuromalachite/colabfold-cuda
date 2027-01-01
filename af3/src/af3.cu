@@ -1095,6 +1095,11 @@ static int foldMain(int argc, char** argv) {
 #define LF_IF2_HACC 0
 #endif
     tk90::TOK90_LONG_MAX = m == "rosettafold3" ? LF_TOK_RF3_HACC_MAX : 4096;
+#if defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE
+    // 132 SMs, nine pairs of query tiles per head. Refresh on every model change.
+    tk90::TOK90_DDE_R2 = m == "opendde_v2" && ccOf() == 90 && tri90::smCount() == 132 &&
+                         mg::WORLD == 1 && fp8Asked90() && proc().approx == 2 && !sparseAllowed();
+#endif
 #if LF_TRANS256_HACC
     // The first 256-channel transition may be recorded in a graph.
     tri90::TRANS256_MODEL = m == "protenix2";

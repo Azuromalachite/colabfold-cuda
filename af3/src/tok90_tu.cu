@@ -61,7 +61,11 @@ void tu_run2x2_e8(const half* qkvg, const half* bias, int stride, half* out, int
 void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
             float scale, const float* qBias, float e8, bool biasPre, bool allowHacc, unsigned* pvOvf,
             bool* ranOut, cudaStream_t stream, bool usePdl, bool approx, bool v512,
-            const uint8_t* vt8, float vt8Scale, bool* vt8RanOut, const uint8_t* qk8, bool biasE8) {
+            const uint8_t* vt8, float vt8Scale, bool* vt8RanOut, const uint8_t* qk8, bool biasE8
+#if defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE
+            , bool ddeR2
+#endif
+            ) {
   gStream = stream; gPdl = usePdl;
   TOK90_E8 = e8;
   TOK90_BIASPRE = biasPre;
@@ -75,6 +79,16 @@ void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out,
   TOK90_QK8 = qk8;
   TOK90_BIAS_E8 = biasE8;
   TOK90_RAN = false;
+#if defined(LF_DDE_R2_EDGE) && LF_DDE_R2_EDGE
+  // DANIAL: 144 pairs exceed one persistent wave but fit two resident blocks
+  // per SM. Keep the parent PV arithmetic and the ordinary half/E8 choice.
+  if (ddeR2 && !qkv && rows == 1 && heads == 16 && n > 1024 && n <= 1088 &&
+      !biasE8 && !vt8 && !qk8 && !v512 && approx) {
+    TOK90_APPROX = false;
+    runR2Single<2, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+    TOK90_APPROX = approx;
+  } else
+#endif
   if (qkv) run<true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   else     run<false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   TOK90_VT8 = nullptr; TOK90_VT8_SCALE = 0.f; TOK90_QK8 = nullptr; TOK90_BIAS_E8 = false;
