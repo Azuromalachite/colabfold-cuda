@@ -356,7 +356,7 @@ inline LF_TLS AdaMx2DualReq ADALN_MX2_DUAL;
 // Loads (gate, scale, shift, gate2, scale2, shift2) once per token, writes FP16 out (for hybrid Q+K),
 // skips FP16 out2 (tn) HBM store completely, and emits both MXFP8 streams (q8_1/sf_1 for QKV V+G on main
 // stream and q8_2/sf_2 for FFW on side stream).
-template <int NS>
+template <int NS, bool RAW = false>
 __global__ void __launch_bounds__(96, 8)
 gatedAddAdaLnTokDualMxK(float* __restrict__ act, const half* __restrict__ y, const half* __restrict__ gate, int ldg,
                         const half* __restrict__ scale, const half* __restrict__ shift, int lds,
@@ -367,6 +367,7 @@ gatedAddAdaLnTokDualMxK(float* __restrict__ act, const half* __restrict__ y, con
                         unsigned* __restrict__ ovf, int period, uint64_t aProp)
 #if LF_OWN_DIFF
 {
+  static_assert(!RAW, "gatedAddAdaLnTokDualMxK is non-RAW (eps = 1e-5f) only");
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
   { const ulonglong2 dtOff = *reinterpret_cast<const ulonglong2*>(LF_DT_OFF);
     scale += dtOff.x; shift += dtOff.x; gate += dtOff.y;
