@@ -465,6 +465,8 @@ inline bool gridInTcRun(bool, const float*, const float*, const float*, const ha
 }
 #endif  // !LF_NO_GRID90
 
+__device__ __forceinline__ uint32_t clusterRank() { uint32_t r; asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r)); return r; }
+__device__ __forceinline__ void clusterSync() { asm volatile("barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;" ::: "memory"); }
 #if !LF_NO_C128_FUSED
 // ---- triInTc: the triangle multiplication's input kernel (triIn256K's FP8 form at C 128) on tcgen05: LN(pair) times the
 // projection [C, 2C] (column 2c a's channel c, 2c + 1 b's), the gate [C, 2C] and the gating linear [C, C]; a and b =
@@ -763,8 +765,6 @@ inline const half* w2Chunks(const half* W2) {
 }
 }  // namespace trs
 __device__ __forceinline__ void epi8Sync() { asm volatile("barrier.cta.sync 2, 256;" ::: "memory"); }   // (warps 4-11)
-__device__ __forceinline__ uint32_t clusterRank() { uint32_t r; asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r)); return r; }
-__device__ __forceinline__ void clusterSync() { asm volatile("barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;" ::: "memory"); }
 // a TMA load multicast to the cluster's CTAs in mask: the data at dst's offset in each, completing on m's offset in each
 __device__ __forceinline__ void tma3mc(void* dst, const CUtensorMap* map, int c0, int c1, int c2, uint64_t* m, uint16_t mask) {
 #if LF_TC5A
