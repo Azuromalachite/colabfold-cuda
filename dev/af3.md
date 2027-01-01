@@ -3539,3 +3539,31 @@ its increment, not the path. `flash.cuh`'s `smsOk` is a disjunction whose first 
 parts both satisfy it already; the switch adds `sms >= 58 && sms < 128` on top. So the path runs here
 by default and the switch contributes nothing, rather than the path being unavailable. A combined
 figure that credits the switch on a card of 128 SMs or more is crediting the default.
+
+## LF_TRI_LIVE_PROD_SM89 on Protenix-2: flat at about -1.6% (2027-01-01)
+
+RDK's promotion of this switch to on-by-default (#2142) is timed on Mol-1 and OpenBind-0. Protenix-2
+carries parity there but no timing, and it is the third model on the live-units list, so this is the
+second-card point for it. Stock 450 W RTX 4090, 128 SMs, against RDK's 480 W card; base `3d55a56f8`
+with `cpp` `ac7fec7ef`, both arms verified against the recorded gitlink; `g69off` stock against a tree
+built `--define=LF_TRI_LIVE_PROD_SM89=1` and nothing else; warm mirrored ABBA, fresh process a slot,
+`--fp8 --approx=2 --recycles=10 --samples=5 --steps=200 --seed=50`.
+
+| target | tokens | pooled | reps | A-drift | parity |
+|---|---:|---:|---|---:|---|
+| `8vyl-assembly1` | 1,033 | **-1.593%** | -1.586 / -1.600 | +0.336 / +0.045 | identical |
+| `8wt6-assembly1` | 1,838 | **-1.564%** | -1.557 / -1.572 | +0.034 / +0.163 | identical |
+
+Four reps spanning 0.043 points in total, and 800 tokens of length buys 0.029 points of difference.
+That flatness is the informative part: a fixed fraction of dead planes predicts a length-independent
+saving, and about 40% of this model's pair transition is dead, so a constant -1.6% is what the unit
+fractions would give rather than anything that grows with the problem.
+
+Which models this can matter for at all is a property of their weights, not of the card or the gate:
+`liveunits.cuh` names about 40% of Mol-1's pair transition, 35% of OpenDDE's and 40% of Protenix-2's,
+and none in Boltz-2, OpenBind-0, RosettaFold3, Chai-1 or IntelliFold-2. A near-zero on one of those
+five is the expected reading rather than evidence the switch is harmless where it acts.
+
+Not covered here: Mol-1 and OpenDDE, whose weights this box does not hold, so the -2.92% to -3.65%
+headline remains a single-card result. And no in-flight peak VRAM -- sampling after the process exits
+reports the idle figure, which is what I did and why there is no peak column above.
