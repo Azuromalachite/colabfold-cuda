@@ -1203,7 +1203,7 @@ for port in "${ports[@]}"; do
         af3:diff_qkv_mc_i8_tu.cu|af3:diffattn80_pvi8_tu.cu|af3:th16_sm86_tu.cu|af3:trimul_chroute_q4_tu.cu|\
         af3:triattn_ada_tu.cu|af3:sparsegrid80_long_tu.cu|af3:sparsegrid80_s32_tu.cu)
           [ -z "$omit_sm8x" ] || continue ;;
-        af3:fg2r48l2_tu.cu|af3:fg2rl2_tu.cu|af3:pairh16_sm86_tu.cu|af3:pair_mla_tu.cu)
+        af3:chernoff32_seer_tu.cu|af3:fg2r48l2_tu.cu|af3:fg2rl2_tu.cu|af3:pairh16_sm86_tu.cu|af3:pair_mla_tu.cu)
           [ -z "$omit_sm8x_120" ] || continue ;;
         af3:diff_ada_fp8_tu.cu|af3:gridin_wide_ada_tu.cu|af3:seer_sm89_tu.cu|af3:trans_wide_ada_tu.cu|\
         af2:af2_attn89_tu.cu|af2:af2_pair_ada_tu.cu|\

@@ -6791,7 +6791,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           }
         }
 #endif
-        else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
+        else {
+#if LF_CHERNOFF32_SEER && defined(LF_AF3_MAIN_TU)
+          chernoff32_seer::Scope ch32Arm128(chernoff32_seer::SPARSE_PASS && fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
+                                            D == 32 && !q8 && (MASK_ALL_ONES || !mask) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && !FLASH_QHI && !FLASH_QLO, (int)r0);
+#endif
+          flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
+        }
 #if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
         BW_SELECTOR.clearFused();
 #endif
@@ -8875,6 +8881,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             seer_sm89::Scope seerSm89Arm16(seer_sm89::SPARSE_PASS && fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
                                             D == 32 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && !m && !FLASH_QHI && !FLASH_QLO, (int)r0);
 #endif
+#if LF_CHERNOFF32_SEER && defined(LF_AF3_MAIN_TU)
+            chernoff32_seer::Scope ch32Arm16(chernoff32_seer::SPARSE_PASS && fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
+                                             D == 32 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && !m && !FLASH_QHI && !FLASH_QLO, (int)r0);
+#endif
 #if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && \
     LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
     LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
@@ -9045,6 +9055,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
       if (!PAIR16 && !outBias && trOut) {
         half* gh = scratch<half>("grid.gathered", prs * Wd);
+#if LF_CHERNOFF32_SEER && defined(LF_AF3_MAIN_TU)
+        chernoff32_seer::Scope ch32Arm32(chernoff32_seer::SPARSE_PASS && fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
+                                         D == 32 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && !m && !FLASH_QHI && !FLASH_QLO, (int)r0);
+#endif
         if (flashGrid2RDirect<half>(qkvgOut, bias, stride, m, gh, n, heads, D, rows, scale, true)) {
           endG256K8();
           if (trOutChunk)

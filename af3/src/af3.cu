@@ -2599,6 +2599,71 @@ static int foldMain(int argc, char** argv) {
       }
     } seerSm89Guard{seerSm89Buf, trunkGraph};
 #endif
+#if LF_CHERNOFF32_SEER
+    void* chernoff32Buf = nullptr;
+    bool chernoff32Job = false;
+    chernoff32_seer::SPARSE_PASS = false;
+    chernoff32_seer::CHAIN_FLOOR_MASK = 0ull;
+    const int ch32PairD = M.has("trunk.pairformerBlocks.0.pairAttention1.dimension")
+        ? (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.dimension") : 0;
+    if (chernoff32_seer::runtimeEnabled() && chernoff32_seer::supportedCc(ccOf()) &&
+        fast && !proc().f32 && approxAllowed(2) && sparseAllowed() && lfmath::allowApprox() && lastPass > 0 &&
+        t.n >= LF_CHERNOFF32_SEER_MIN_N && t.n <= LF_CHERNOFF32_SEER_MAX_N &&
+        ch32PairD == 32 && (t.C & 31) == 0 && !(t.C == 128 && fp8Attn()) &&
+        !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n) {
+      uint64_t ch32ChainFloor = 0ull;
+      {
+        const int* asym = M.i("batch.asymId");
+        const int tileK = chernoff32_seer::tileKFor(t.n);
+        struct ChainTilesCh32 { uint64_t mask = 0; bool full64 = false; };
+        std::map<int, ChainTilesCh32> chains;
+        for (int j0 = 0; j0 < t.n; j0 += 64) {
+          const int j1 = std::min(t.n, j0 + 64);
+          bool same = (j1 == j0 + 64);
+          for (int j = j0; j < j1; ++j) {
+            chains[asym[j]].mask |= 1ull << (j / tileK);
+            if (asym[j] != asym[j0]) same = false;
+          }
+          if (same) chains[asym[j0]].full64 = true;
+        }
+        for (const auto& c : chains) if (!c.second.full64) ch32ChainFloor |= c.second.mask;
+      }
+      const size_t sb = chernoff32_seer::metaBytesFor(t.n, t.C);
+      if (!chernoff32_seer::maskSaturated(t.n, ch32ChainFloor) &&
+          fitsSmem(chernoff32_seer::SMEM) && roomFor(sb) &&
+          chernoff32_seer::ready(ccOf(), false)) {
+        ++MEM_GEN;
+        const auto err = lfMalloc(&chernoff32Buf, sb);
+        if (err == cudaErrorMemoryAllocation) {
+          (void)cudaGetLastError();
+          chernoff32Buf = nullptr;
+        } else {
+          CK(err);
+          chernoff32_seer::bindMeta(chernoff32Buf, t.n, t.C);
+          (void)fl90::pvOvfDev();
+          chernoff32_seer::CHAIN_FLOOR_MASK = ch32ChainFloor;
+          chernoff32Job = true;
+        }
+      }
+    }
+    struct Chernoff32Guard {
+      void*& buf;
+      cudaGraphExec_t& graph;
+      ~Chernoff32Guard() {
+        chernoff32_seer::SPARSE_PASS = false;
+        chernoff32_seer::ARMED = false;
+        chernoff32_seer::CHAIN_FLOOR_MASK = 0ull;
+        if (!buf) return;
+        if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; }
+        CK(cudaDeviceSynchronize());
+        chernoff32_seer::meta() = chernoff32_seer::MetaBuf{};
+        CK(lfFree(buf));
+        ++MEM_GEN;
+        buf = nullptr;
+      }
+    } chernoff32Guard{chernoff32Buf, trunkGraph};
+#endif
 #if LF_SPARSE_GRID80_D64
     struct D64PassGuard {
       bool on;
@@ -2830,6 +2895,17 @@ static int foldMain(int argc, char** argv) {
         } else if (wantSm89Sp != seer_sm89::SPARSE_PASS) {
           if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
           seer_sm89::SPARSE_PASS = wantSm89Sp;
+        }
+      }
+#endif
+#if LF_CHERNOFF32_SEER
+      {
+        const bool wantCh32Sp = chernoff32Job && pass < lastPass;
+        if (pass == 0) {
+          chernoff32_seer::SPARSE_PASS = wantCh32Sp;
+        } else if (wantCh32Sp != chernoff32_seer::SPARSE_PASS) {
+          if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+          chernoff32_seer::SPARSE_PASS = wantCh32Sp;
         }
       }
 #endif

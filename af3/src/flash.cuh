@@ -18,6 +18,9 @@
 #if LF_SEER_SM89
 #include "seer_sm89.h"
 #endif
+#if LF_CHERNOFF32_SEER && defined(LF_AF3_MAIN_TU)
+#include "chernoff32_seer.h"
+#endif
 #include "fg2r86.h"
 #include "f8l128.h"
 #if defined(LF_AF3_MAIN_TU)
@@ -5761,24 +5764,65 @@ inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride,
     const int cc = ccOf();
     const bool sm80Ok = (LF_FG2R_L2_SM80 && cc == 80);
     const bool sm86Ok = (fg2rl2::ST3_SM86 && cc == 86);
-    if (!((LF_FG2R_L2_SM12 && cc == 120) || (LF_FG2R_L2_SM89 && cc == 89) || sm80Ok || sm86Ok) || rows == 0 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out) return false;
-    // Locked RTX 4090 (--no-fp8): L=400 -0.26%, L=600 +1.94%, L=800 +4.41%, L=1000 +4.65%, L=1400 +5.72%
-    if (cc == 89 && n < 512) return false;
-    if (sm80Ok && n < LF_FG2R_L2_SM80_MIN_N) return false;
-    if (sm86Ok) {
-      // Match the existing sm_86 caller contract. HOLD has no retry or
-      // overflow slot, and cp.async / uint4 require aligned rows.
-      if (n < LF_FG2R_L2_SM86_MIN_N || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
-      if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
-      if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15u) return false;
-      if (qBias && ((uintptr_t)qBias & 3u)) return false;
+#if LF_CHERNOFF32_SEER && defined(LF_AF3_MAIN_TU)
+    const bool ch32Ok = chernoff32_seer::canLaunch(n, heads, rows) && chernoff32_seer::supportedCc(cc) &&
+                        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+                        (!qBias || ((uintptr_t)qBias & 3u) == 0);
+#else
+    constexpr bool ch32Ok = false;
+#endif
+    if (!((LF_FG2R_L2_SM12 && cc == 120) || (LF_FG2R_L2_SM89 && cc == 89) || sm80Ok || sm86Ok || ch32Ok) || rows == 0 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out) return false;
+    // Ada, sm_80 and sm_86 already gate on n; ch32Ok carries its own n >= MIN_N gate.
+    if (!ch32Ok) {
+      // Locked RTX 4090 (--no-fp8): L=400 -0.26%, L=600 +1.94%, L=800 +4.41%, L=1000 +4.65%, L=1400 +5.72%
+      if (cc == 89 && n < 512) return false;
+      if (sm80Ok && n < LF_FG2R_L2_SM80_MIN_N) return false;
+      if (sm86Ok) {
+        // Match the existing sm_86 caller contract. HOLD has no retry or
+        // overflow slot, and cp.async / uint4 require aligned rows.
+        if (n < LF_FG2R_L2_SM86_MIN_N || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+        if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
+        if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15u) return false;
+        if (qBias && ((uintptr_t)qBias & 3u)) return false;
+      }
+      const size_t blks = (size_t)((n + fg2rl2::BQ - 1) / fg2rl2::BQ) * ((rows + fg2rl2::RR - 1) / fg2rl2::RR) * (size_t)heads;
+      // Ada, sm_80 and sm_86 already gate on n. A short final chunk can fall below 256 CTAs
+      // and switch kernels solely because the row budget changed.
+      if (cc != 89 && !sm80Ok && !sm86Ok && blks < 256) return false;
     }
-    const size_t blks = (size_t)((n + fg2rl2::BQ - 1) / fg2rl2::BQ) * ((rows + fg2rl2::RR - 1) / fg2rl2::RR) * (size_t)heads;
-    // Ada, sm_80 and sm_86 already gate on n. A short final chunk can fall below 256 CTAs
-    // and switch kernels solely because the row budget changed.
-    if (cc != 89 && !sm80Ok && !sm86Ok && blks < 256) return false;
     if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
     if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
+#if LF_CHERNOFF32_SEER && defined(LF_AF3_MAIN_TU)
+    if (ch32Ok && fitsSmem(chernoff32_seer::SMEM) && chernoff32_seer::ready(cc, capturingNow())) {
+      unsigned* chOvf = fl90::pvOvfSlot();
+      if (!chOvf && !capturingNow()) chOvf = fl90::pvOvfDev();
+      if (chOvf) {
+        fl90::PV_HACC_USED = true;
+#if LF_DEAD_QK_HEADS
+        const int runHeads = deadqk::activeHeads(heads);
+#else
+        const int runHeads = heads;
+#endif
+        bool chLaunched = false;
+        if constexpr (std::is_same_v<OT, half>)
+          chLaunched = chernoff32_seer::launchHalf(NOGATE, qkvg, bias, stride, out, n, heads, runHeads, scale, qBias,
+                                                   rows, rs, ps, ors, ops, sw, chOvf, STREAM);
+        else
+          chLaunched = chernoff32_seer::launchBf16(qkvg, bias, stride, out, n, heads, runHeads, scale, qBias,
+                                                   rows, rs, ps, ors, ops, sw, chOvf, STREAM);
+        CK(cudaGetLastError());
+        if (chLaunched) return true;
+      }
+    }
+    if (!((LF_FG2R_L2_SM12 && cc == 120) || (LF_FG2R_L2_SM89 && cc == 89) || sm80Ok || sm86Ok)) return false;
+    if (cc == 89 && n < 512) return false;
+    if (sm80Ok && n < LF_FG2R_L2_SM80_MIN_N) return false;
+    if (sm86Ok && (n < LF_FG2R_L2_SM86_MIN_N || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || (qBias && ((uintptr_t)qBias & 3u)))) return false;
+    {
+      const size_t blks = (size_t)((n + fg2rl2::BQ - 1) / fg2rl2::BQ) * ((rows + fg2rl2::RR - 1) / fg2rl2::RR) * (size_t)heads;
+      if (cc != 89 && !sm80Ok && !sm86Ok && blks < 256) return false;
+    }
+#endif
 #if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
     const bool useRR4 = (cc == 120 && n >= LF_FG2RL2_RR4_MIN_N &&
                          ((size_t)((n + fg2rl2::BQ - 1) / fg2rl2::BQ) *
