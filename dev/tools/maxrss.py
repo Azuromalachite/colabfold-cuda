@@ -43,8 +43,14 @@ import time
 _STOP = frozenset(s for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
                   if s is not None)
 
-# How long each sigtimedwait waits before looking at the child again.  It only
-# bounds how quickly the child's exit is noticed; a signal wakes it at once.
+# Waited on alongside them, so the child's exit ends the wait at once instead of
+# at the next tick.  Without it every run, however short, paid a full _POLL_S.
+_WAIT = frozenset(_STOP | {signal.SIGCHLD})
+
+# The longest one sigtimedwait may block.  SIGCHLD ends it when the child exits
+# and a stop signal ends it immediately, so this is only a backstop against a
+# SIGCHLD that arrived before the wait began; it is not a polling interval and
+# no run should pay it.
 _POLL_S = 0.05
 
 # siginfo.si_code for a signal the kernel raised rather than one a process sent
@@ -98,6 +104,23 @@ def measure(argv):
     children of its own is responsible for its own group, and this does not
     reach them.
 
+    **The two deliveries behave differently and both are supported scope.**
+
+      - Aimed at this process (`kill -TERM <wrapper>`): the command has not had
+        it, so it is forwarded, once per signal number.
+      - Aimed at the group, which is what a terminal's Ctrl-C does and what
+        `timeout N maxrss.py ...` does: the kernel has already delivered it to
+        the command.  A terminal signal is recognised by siginfo.si_code and
+        not forwarded, so the command gets exactly one.  A group signal sent
+        with killpg(2) is indistinguishable from a targeted kill(2) - same
+        si_code, same si_pid - so it **is** forwarded and the command receives
+        **two**.  Under `timeout`, a command expecting one SIGTERM gets two,
+        which can tear it down mid-write.
+
+    The second case is a real limitation and not an edge: `timeout N
+    maxrss.py ./cf-af3` is an ordinary way to reach for this.  It is written
+    here rather than left to be discovered, and pinned by a test.
+
     No signal handler is installed.  The stop signals are blocked for the
     duration and read with sigtimedwait, so an importing caller's handlers are
     untouched and its mask is restored before this returns, by whichever path
@@ -109,7 +132,12 @@ def measure(argv):
     t0 = time.monotonic()
     # Block before forking, so a signal arriving in the window between fork and
     # the first wait cannot be lost: it stays pending and sigtimedwait finds it.
-    prior = signal.pthread_sigmask(signal.SIG_BLOCK, _STOP)
+    # Any stop signal already pending when we are called belongs to the caller,
+    # not to this run: sigtimedwait would consume it and the caller would never
+    # see it, which restoring the mask does not undo.  Note them now and raise
+    # them again on the way out.
+    inherited = signal.sigpending() & _STOP
+    prior = signal.pthread_sigmask(signal.SIG_BLOCK, _WAIT)
     try:
         try:
             pid = os.fork()
@@ -131,14 +159,16 @@ def measure(argv):
             os._exit(127)                                 # pragma: no cover
         forwarded = set()
         while True:
-            info = signal.sigtimedwait(_STOP, _POLL_S)
-            if info is not None:
-                _forward(info, pid, forwarded)
-                continue            # drain every signal before waiting again
             done, status, usage = os.wait4(pid, os.WNOHANG)
             if done == pid:
                 break
+            info = signal.sigtimedwait(_WAIT, _POLL_S)
+            if info is not None and info.si_signo != signal.SIGCHLD:
+                _forward(info, pid, forwarded)
     finally:
+        for sig in sorted(inherited):
+            if sig not in signal.sigpending():
+                signal.raise_signal(sig)      # we ate the caller's; hand it back
         signal.pthread_sigmask(signal.SIG_SETMASK, prior)
     wall = time.monotonic() - t0
     if os.WIFSIGNALED(status):

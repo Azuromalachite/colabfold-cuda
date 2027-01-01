@@ -178,6 +178,28 @@ class TerminalInterrupt(StopBase):
         self.assertEqual(sigs, [signal.SIGINT])
 
 
+class GroupDirectedSignal(StopBase):
+    """killpg: the kernel delivers to the command too, and we cannot tell.
+
+    Pinned rather than claimed fixed.  A killpg(2) carries the same si_code and
+    si_pid as a targeted kill(2), so the wrapper forwards a signal the command
+    already has.  `timeout N maxrss.py ...` is this case.  FALSIFY constructed
+    it and HOMIE reproduced it 6 of 6; if a later change makes the count 1,
+    this test should be updated, not deleted.
+    """
+
+    def test_a_group_signal_reaches_the_command_twice_known_limitation(self):
+        p = subprocess.Popen(self.argv(), stderr=subprocess.PIPE,
+                             preexec_fn=os.setsid)         # its own group
+        self.assertTrue(wait_for(self.ready), "command never started")
+        os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+        err = p.communicate(timeout=20)[1].decode()
+        n, sigs = read_count(self.count)
+        self.assertEqual(n, 2, "expected the documented double, saw %d: %s" % (n, sigs))
+        self.assertEqual(sigs, [signal.SIGTERM, signal.SIGTERM])
+        self.assertIn("peak RSS", err)      # a measurement is still written
+
+
 class CallerIsLeftAlone(unittest.TestCase):
     """measure() is importable, so it must not leave the caller's signals changed."""
 
@@ -217,6 +239,41 @@ class CallerIsLeftAlone(unittest.TestCase):
             self.assertIs(signal.getsignal(signal.SIGTERM), mine)
         finally:
             signal.signal(signal.SIGTERM, prior)
+
+    def test_a_short_command_does_not_pay_the_backstop(self):
+        # PLUMB on #2232: the loop waited before each check, so even a command
+        # that exits at once paid a full tick and wall time was rounded up.
+        # "wall >= 0" would pass with a one-second floor, so the backstop is
+        # made long here and the run must finish far inside it.
+        prior = self.maxrss._POLL_S
+        self.maxrss._POLL_S = 5.0
+        try:
+            t0 = time.monotonic()
+            code, _, wall = self.maxrss.measure([sys.executable, "-c", "pass"])
+            elapsed = time.monotonic() - t0
+        finally:
+            self.maxrss._POLL_S = prior
+        self.assertEqual(code, 0)
+        self.assertLess(elapsed, 2.0, "paid the backstop: %.3f s of 5.0" % elapsed)
+        self.assertLess(wall, 2.0, "reported wall rounded up to the backstop")
+
+    def test_a_stop_signal_pending_before_the_call_is_given_back(self):
+        # PLUMB on #2232: sigtimedwait would eat a signal the caller already had
+        # pending, and restoring the mask does not give it back.
+        prior = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        seen = []
+        handler = signal.signal(signal.SIGTERM, lambda s, f: seen.append(s))
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)          # now pending, blocked
+            self.assertIn(signal.SIGTERM, signal.sigpending())
+            self.maxrss.measure([sys.executable, "-c", "pass"])
+            self.assertIn(signal.SIGTERM, signal.sigpending(),
+                          "the wrapper consumed a signal that was the caller's")
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            self.assertEqual(seen, [signal.SIGTERM])
+        finally:
+            signal.signal(signal.SIGTERM, handler)
+            signal.pthread_sigmask(signal.SIG_SETMASK, prior)
 
     def test_an_ordinary_run_still_measures(self):
         code, peak, wall = self.maxrss.measure([sys.executable, "-c", "pass"])
