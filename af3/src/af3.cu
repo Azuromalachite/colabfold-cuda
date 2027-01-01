@@ -2650,17 +2650,22 @@ static int foldMain(int argc, char** argv) {
     struct Chernoff32Guard {
       void*& buf;
       cudaGraphExec_t& graph;
-      ~Chernoff32Guard() {
+      void releaseAfterSync() {
         chernoff32_seer::SPARSE_PASS = false;
         chernoff32_seer::ARMED = false;
+        chernoff32_seer::ROW_BASE = 0;
         chernoff32_seer::CHAIN_FLOOR_MASK = 0ull;
-        if (!buf) return;
-        if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; }
-        CK(cudaDeviceSynchronize());
         chernoff32_seer::meta() = chernoff32_seer::MetaBuf{};
+        if (!buf) return;
         CK(lfFree(buf));
         ++MEM_GEN;
         buf = nullptr;
+      }
+      ~Chernoff32Guard() {
+        if (!buf) return;
+        if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; }
+        CK(cudaDeviceSynchronize());
+        releaseAfterSync();
       }
     } chernoff32Guard{chernoff32Buf, trunkGraph};
 #endif
@@ -3067,6 +3072,10 @@ static int foldMain(int argc, char** argv) {
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
     sg80_wide_safe::onGraphDestroy();
     sg80WideSafeScope.finish();
+#endif
+#if LF_CHERNOFF32_SEER
+    // The metadata belongs to the trunk. Return it before allocating the next stage.
+    chernoff32Guard.releaseAfterSync();
 #endif
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
 #if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
