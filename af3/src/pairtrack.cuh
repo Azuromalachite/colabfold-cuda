@@ -5235,6 +5235,9 @@ inline int gridBiasStride(int n) {
 #ifndef LF_GRID_EVEN_CHUNKS
 #define LF_GRID_EVEN_CHUNKS 1
 #endif
+#ifndef LF_GRID_TAIL16_SM80
+#define LF_GRID_TAIL16_SM80 0
+#endif
 
 #ifndef LF_GRID_CHAIN_F8
 #define LF_GRID_CHAIN_F8 1
@@ -7887,6 +7890,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     }
   }
 #endif
+#if LF_GRID_TAIL16_SM80
+  // At a 386-row grid a cap of 191 leaves a four-row output GEMM.
+  // Keep the same chunk count and cap. R >= 32 leaves both pieces >= 16.
+  const bool keep16 = LF_GRID_EVEN_CHUNKS && std::is_same_v<T, half> && C == 320 && Wd == 320 && D == 32 &&
+                      gridTotal > R && R >= 32 && streamNorm && PAIR16 && directOut && !GRID_JOIN.want &&
+                      mg::WORLD == 1 && ccOf() == 80 && !sparseAllowed();
+#endif
   const size_t pairR = R / 2 * 2;
   const bool paired = ada64 && gridTotal >= 16 * ((gridTotal - 1) / pairR + 1) + 3 * (gridTotal & 1);
   auto chunkRows = [&](size_t left) -> size_t {
@@ -7897,6 +7907,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     }
 #else
     if (keep64) return std::min(R, left - 64 * ((left - 1) / R));
+#endif
+#if LF_GRID_TAIL16_SM80
+    if (keep16 && left > R && left - R < 16) return left - 16;
 #endif
     if (adaWide) return adaWideChunkRows(left, evenR);
     if (ada64) {
