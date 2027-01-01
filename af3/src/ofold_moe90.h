@@ -18,9 +18,9 @@
 #error "LF_OFOLD_MOE90 must be 0 or 1"
 #endif
 
-// Default-OFF Hopper compact 16-bit YbS16 (int16 + per-64-col float scale) Down-projection extension.
+// Hopper compact 16-bit YbS16 (int16 + per-64-col float scale) Down-projection extension.
 #ifndef LF_OFOLD_MOE90_S16
-#define LF_OFOLD_MOE90_S16 0
+#define LF_OFOLD_MOE90_S16 1
 #endif
 #if LF_OFOLD_MOE90_S16 != 0 && LF_OFOLD_MOE90_S16 != 1
 #error "LF_OFOLD_MOE90_S16 must be 0 or 1"
