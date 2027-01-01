@@ -26,7 +26,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <limits.h>
 #include <algorithm>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -488,6 +491,7 @@ struct LayerComp { int dev = -1; int F_kept = 0; int* idx_dev = nullptr; };
 
 struct State {
   bool inited = false, enabled = false, compact = false, declineFc2Set = false, logged = false;
+  bool shapeWarned = false, statsPrinted = false;
   int splitLayer = -1, declineFc2Layer = -2, boundDev = -1, boundLayers = 0, compactLayers = 0, compactFfn = 0;
   float clip = 0.80f;
   uint64_t callsI4 = 0, callsI8 = 0, callsDecline = 0;
@@ -499,15 +503,40 @@ struct State {
 inline State& state() { static LF_TLS State s; return s; }
 inline int curDevice() { int d = 0; return (cudaGetDevice(&d) == cudaSuccess) ? d : -1; }
 
+inline void printStats(const char* why = "exit") {
+  State& st = state();
+  if (st.statsPrinted) return;
+  if (!(st.callsI4 || st.callsI8 || st.callsDecline)) return;
+  if (const char* sv = getenv("LF_ESMC_I4R_STATS"); sv && sv[0] && sv[0] != '0') {
+    st.statsPrinted = true;
+    fprintf(stderr, "LF_ESMC_I4R_STATS (%s; host decisions, captured graph replays not counted): i4=%llu i8=%llu decline=%llu\n",
+            why, (unsigned long long)st.callsI4, (unsigned long long)st.callsI8, (unsigned long long)st.callsDecline);
+  }
+}
+
+inline void noteShape(int C, int F) {
+  State& st = state();
+  if (!st.enabled || st.shapeWarned) return;
+  if ((C & 127) != 0 || (F & 127) != 0) {
+    st.shapeWarned = true;
+    fprintf(stderr, "LF_ESMC_I4R: unsupported width C=%d F=%d (need C%%128==0 and F%%128==0 for IMMA.16864/INT8 paths), declining to stock path\n", C, F);
+  }
+}
+
+inline bool parseStrictInt(const char* s, int& out) {
+  if (!s || !s[0]) return false;
+  errno = 0;
+  char* end = nullptr;
+  long v = strtol(s, &end, 10);
+  if (errno == ERANGE || end == s || *end != '\0' || v < INT_MIN || v > INT_MAX) return false;
+  out = (int)v;
+  return true;
+}
+
 inline void reset() {
   State& st = state();
   const int prevDev = curDevice();
-  if (st.callsI4 || st.callsI8 || st.callsDecline) {
-    if (const char* sv = getenv("LF_ESMC_I4R_STATS"); sv && sv[0] && sv[0] != '0') {
-      fprintf(stderr, "LF_ESMC_I4R_STATS: i4=%llu i8=%llu decline=%llu\n",
-              (unsigned long long)st.callsI4, (unsigned long long)st.callsI8, (unsigned long long)st.callsDecline);
-    }
-  }
+  printStats("reset");
   for (auto& kv : st.wcache) {
     if (kv.second.dev >= 0 && kv.second.dev != prevDev) cudaSetDevice(kv.second.dev);
     if (kv.second.w) cudaFree(kv.second.w);
@@ -526,7 +555,8 @@ inline void reset() {
   if (prevDev >= 0) cudaSetDevice(prevDev);
   st.inited = false; st.enabled = false; st.compact = false; st.declineFc2Set = false;
   st.declineFc2Layer = -2; st.boundDev = -1; st.boundLayers = 0; st.compactLayers = 0; st.compactFfn = 0;
-  st.curLayer = -1; st.maxK = 0; st.maxN = 0; st.logged = false; st.splitLayer = -1; st.clip = 0.80f;
+  st.curLayer = -1; st.maxK = 0; st.maxN = 0; st.logged = false; st.shapeWarned = false; st.statsPrinted = false;
+  st.splitLayer = -1; st.clip = 0.80f;
   st.callsI4 = 0; st.callsI8 = 0; st.callsDecline = 0;
 }
 
@@ -543,6 +573,7 @@ inline void ensureInit(int layers, int ffn) {
   if (!hookInstalled) {
     hookInstalled = true;
     FORGET_HOOKS.push_back([] { esmc_i4r::reset(); });
+    std::atexit([] { esmc_i4r::printStats("exit"); });
   }
   const char* ev = getenv("LF_ESMC_I4R");
   if (!ev || !ev[0] || ev[0] == '0') return;
@@ -551,7 +582,15 @@ inline void ensureInit(int layers, int ffn) {
     return;
   }
   if (const char* sv = getenv("LF_ESMC_I4R_SPLIT"); sv && sv[0]) {
-    st.splitLayer = atoi(sv);
+    int parsed = 0;
+    if (!parseStrictInt(sv, parsed)) {
+      fprintf(stderr, "LF_ESMC_I4R: invalid LF_ESMC_I4R_SPLIT='%s' (expected integer), staying on stock path\n", sv);
+      return;
+    }
+    st.splitLayer = parsed;
+    if (st.splitLayer < 0) {
+      fprintf(stderr, "LF_ESMC_I4R: LF_ESMC_I4R_SPLIT=%d (< 0) keeps all %d layers on the INT8 path\n", st.splitLayer, layers);
+    }
   } else if (layers == 80) {
     st.splitLayer = 44;  // default tested on ESM-C 6B (80 layers)
   } else {
@@ -564,9 +603,14 @@ inline void ensureInit(int layers, int ffn) {
     if (c > 0.f && c <= 1.f) st.clip = c;
   }
   if (const char* dv = getenv("LF_ESMC_I4R_DECLINE_FC2"); dv && dv[0]) {
-    st.declineFc2Set = true;
-    st.declineFc2Layer = atoi(dv);
-    fprintf(stderr, "LF_ESMC_I4R_DECLINE_FC2: forcing FC2 decline on layer %d\n", st.declineFc2Layer);
+    int dl = -2;
+    if (parseStrictInt(dv, dl)) {
+      st.declineFc2Set = true;
+      st.declineFc2Layer = dl;
+      fprintf(stderr, "LF_ESMC_I4R_DECLINE_FC2: forcing FC2 decline on layer %d\n", st.declineFc2Layer);
+    } else {
+      fprintf(stderr, "LF_ESMC_I4R_DECLINE_FC2: ignoring malformed value '%s'\n", dv);
+    }
   }
   if (const char* mp = getenv("LF_ESMC_I4R_COMPACT"); mp && mp[0]) {
     FILE* f = fopen(mp, "rb");

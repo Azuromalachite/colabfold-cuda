@@ -1679,6 +1679,7 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
 #if LF_ESMC_I4R_BUILD
   if (useHalf && !fp8) {
     esmc_i4r::active(e.layers, e.ffn);
+    esmc_i4r::noteShape(C, e.ffn);
     esmc_i4r::state().curLayer = layer;
     esmc_i4r::state().maxK = std::max(C, e.ffn);
     esmc_i4r::state().maxN = std::max(3 * C, 2 * e.ffn);
