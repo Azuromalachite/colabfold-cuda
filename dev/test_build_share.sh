@@ -381,5 +381,17 @@ wide_mode() {
   LF_BUILD_WIDE=0 run "$r" --jobs=24 af3
   [ ! -s "$r/bin/heads_split" ] && [ ! -s "$r/bin/halves" ]
 }
-pids=(); for t in both alone failing options targets shard_retry wide_mode; do $t & pids+=($!); done
+dormant_list() {        # every job admission scans the job folder for tickets: the list of dormant units is not one
+  local r; r="$(sandbox dormant)"
+  mkdir -p "$r/dev"; mkfifo "$r/bin/listed" "$r/bin/scanned"; : > "$r/bin/first"; : > "$r/bin/second"
+  # One slot. The first host compile keeps it until the filter has its list open. The filter then waits for the second
+  # host compile, whose admission scans the folder, and only after that does the build read the list.
+  printf '%s\n' 'import sys' 'b = sys.argv[0].rsplit("/", 2)[0] + "/bin/"' 'open(b + "listed", "w").close()' 'open(b + "scanned").close()' \
+                'print("flash90_two_tu.cu")' > "$r/dev/optin_units.py"
+  sed -i '2i dir="$(dirname "$0")"; if rm "$dir/first" 2>/dev/null; then : < "$dir/listed"; elif rm "$dir/second" 2>/dev/null; then : > "$dir/scanned"; fi' "$r/bin/g++"
+  run "$r" --jobs=1 af3 || { echo "FAIL dormant list: build status $? (124 is the 60 s limit: a FIFO was never opened)" >&2; cat "$r/out" "$r/build.log"; exit 1; }
+  want "dormant unit compiles" "$(grep -c ' flash90_two_tu$' "$r/bin/calls")" 0
+  want "other units compile" "$(grep -c ' flash90_one_tu$' "$r/bin/calls")" 1
+}
+pids=(); for t in both alone failing options targets shard_retry wide_mode dormant_list; do $t & pids+=($!); done
 ok=0; for p in "${pids[@]}"; do wait "$p" || ok=1; done; [ $ok = 0 ] && echo "PASS test_build_share"

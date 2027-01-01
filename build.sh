@@ -308,6 +308,7 @@ build_memory_mib() {
 
 # One launcher per port waits here, before forking the next compiler. Only admission needs a lock.
 # Completions never wait on it. A killed worker's ticket is reclaimed by its PID on the next pass.
+# Every regular file named *.* directly in $job_dir is taken for a ticket.
 start_build_job() {
   local mib="$1" ticket pid used count
   shift
@@ -1084,7 +1085,7 @@ for port in "${ports[@]}"; do
   # omm/relax, the shared code in cpp/relax, both on its include path)
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu" "${af2_hopper[@]}")
   # Overlap source-tree preparation (host_cut, device_cut, optin_units) before launching compiles.
-  port_kcut=""; kcut_pid=""; dcut_pid=""; optin_pid=""; optin_out="$job_dir/dormant.$port"
+  port_kcut=""; kcut_pid=""; dcut_pid=""; optin_pid=""; optin_out="$job_dir/dormant-$port"      # (no dot in the name: start_build_job takes a *.* file here for a ticket)
   if [ -n "$use_cut" ]; then
     case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in *sm_7[0-9]*|*"LF_KSHARD_EXPLICIT=0 "*) port_kcut="" ;; *)
       if [ -n "$wide_af3" ]; then
