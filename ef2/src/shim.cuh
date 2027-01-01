@@ -5,6 +5,42 @@
 #include "../../af3/src/kshard.h"
 #include "../../plm/esmc.cuh"
 
+#ifndef LF_EF2_SHIM_FUSE
+#define LF_EF2_SHIM_FUSE 0
+#endif
+
+#if LF_EF2_SHIM_FUSE
+// Exact streaming FP32 weighted accumulation for (L+1) -> 1 lm/projection fusion.
+// Row/element-isolated: dst[i] = first ? (w * src[i]) : (dst[i] + w * src[i]).
+__global__ void shimMixAccK(float* __restrict__ dst, const float* __restrict__ src, float w, size_t n, int first)
+#if LF_OWN(0)
+{
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if ((n & 3u) == 0u && (((uintptr_t)dst | (uintptr_t)src) & 15u) == 0u) {
+    const size_t n4 = n >> 2;
+    if (t >= n4) return;
+    const float4 s = __ldg(reinterpret_cast<const float4*>(src) + t);
+    float4 d;
+    if (first) {
+      d = make_float4(w * s.x, w * s.y, w * s.z, w * s.w);
+    } else {
+      const float4 prev = reinterpret_cast<const float4*>(dst)[t];
+      d = make_float4(prev.x + w * s.x, prev.y + w * s.y, prev.z + w * s.z, prev.w + w * s.w);
+    }
+    reinterpret_cast<float4*>(dst)[t] = d;
+    return;
+  }
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) {
+    const float v = w * src[i];
+    dst[i] = first ? v : (dst[i] + v);
+  }
+}
+#else
+;
+#endif
+#endif
+
 // the tower's rows onto the tokens; a token the tower never saw takes the shim at a zero state
 __global__ void scatterRowsK(const float* __restrict__ rows, const int* __restrict__ tokenToRow, const float* __restrict__ zero,
                              float* __restrict__ out, int T, int C)
@@ -171,6 +207,29 @@ inline void languageModel(const Esmc& e, const int* ids, const int* seq, const i
   float* xn = scratch<float>("shim.xn", R * C);
   const float* lmScale = Cw("lm/norm/scale");
   const float* lmOffset = Cw("lm/norm/offset");
+#if LF_EF2_SHIM_FUSE
+  // Exact algebraic fusion: sum_k mix[k] * (LN(h_k) @ W_proj) == (sum_k mix[k] * LN(h_k)) @ W_proj.
+  // Non-fatal scratch allocation falls back cleanly to stock (L+1) GEMMs on OOM.
+  float* accC = scratch<float>("shim.accc", R * C, false);
+  bool fusedWritten = false;
+  auto mixIn = [&](int k, const float* state) {
+    if (onState) onState(k, state);
+    if (k == e.layers) layerNorm(state, xn, R, C, lmScale, lmOffset);
+    if (accC) {
+      const size_t n = R * (size_t)C;
+      const size_t nWork = ((n & 3u) == 0u && (((uintptr_t)accC | (uintptr_t)xn) & 15u) == 0u) ? (n >> 2) : n;
+      shimMixAccK<<<blocks(nWork), 256, 0, STREAM>>>(accC, xn, mix[k], n, fusedWritten ? 0 : 1);
+      fusedWritten = true;
+    } else {
+      gemm(xn, Cw("lm/projection/weights"), acc, R, C, P, k == 0 ? 0.f : 1.f, 0, 0, mix[k]);
+    }
+  };
+  esmcTower(e, ids, seq, mixIn, xn, lmScale, lmOffset);
+  if (accC) {
+    if (fusedWritten) gemm(accC, Cw("lm/projection/weights"), acc, R, C, P, 0.f, 0, 0, 1.f);
+    else CK(cudaMemsetAsync(acc, 0, R * (size_t)P * sizeof(float), STREAM));
+  }
+#else
   auto mixIn = [&](int k, const float* state) {
     if (onState) onState(k, state);
     if (k == e.layers) layerNorm(state, xn, R, C, lmScale, lmOffset);
@@ -179,6 +238,7 @@ inline void languageModel(const Esmc& e, const int* ids, const int* seq, const i
     gemm(xn, Cw("lm/projection/weights"), acc, R, C, P, k == 0 ? 0.f : 1.f, 0, 0, mix[k]);
   };
   esmcTower(e, ids, seq, mixIn, xn, lmScale, lmOffset);
+#endif
   gemm(acc, Cw("lm/downproject/weights"), single, R, P, P);
   addBias(single, Cw("lm/downproject/bias"), R, P);
   }
