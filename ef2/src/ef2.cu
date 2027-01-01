@@ -19,6 +19,9 @@
 #ifndef LF_EF2_ONLY
 #define LF_EF2_ONLY 1
 #endif
+#if LF_EF2_ONLY != 0 && LF_EF2_ONLY != 1
+#error "LF_EF2_ONLY must be 0 or 1"
+#endif
 // ESMFold2 has pair C=256 (no wide Hopper pair C>=320); diffusion uses D=48 so TOK48 stays on.
 #ifndef LF_NO_WIDE90
 #define LF_NO_WIDE90 1

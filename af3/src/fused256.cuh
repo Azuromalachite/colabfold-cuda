@@ -12,7 +12,12 @@
 #include "kshard.h"
 #include "fusedtriangle.cuh"
 #include "liveplanes.cuh"
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_ONLY
+#define LF_EF2_NO_TOUT90 1
+#else
+#define LF_EF2_NO_TOUT90 0
 #include "tout90.cuh"      // (Hopper: the triangle output kernel on wgmma)
+#endif
 #include "t2bytes16.h"
 #ifndef LF_NO_WIDE90
 #define LF_NO_WIDE90 0
@@ -1991,8 +1996,14 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
         tc5wide::triOutWideRun<C>(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob, K)) return;
 #endif
   // (a Hopper card: tout90.cuh)
-  if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
+  if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>) {
+#if LF_EF2_NO_TOUT90
+    fprintf(stderr, "cf-ef2: unexpected C=128 triangleOutRun. Rebuild with --define=LF_EF2_ONLY=0\n");
+    lfExit(1);
+#else
     if (tc && !rm.J && Wout && tout90::run<TOUT90_R, TOUT90_NST>(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob)) return;      // (with a bias: AlphaFold 2's)
+#endif
+  }
   // (a Hopper card: toutw90.cuh, wide pairs 320 / 384 / 448 / 512 channels)
   if constexpr ((C == 320 || C == 384 || C == 448 || C == 512) && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.J && !ob && Wout && toutw90::run<C>(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, K)) return;

@@ -12,7 +12,73 @@
 //     chunks; column attention is row attention on z^T with the bias flipped (swap -> !swap);
 //   the transition - local.
 // z^T comes from an all-to-all transpose (transpose()), four a block. multigpu.cuh has the transport.
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_ONLY
+#define LF_SHARDED_EF2_ONLY 1
+#include "fused256.cuh"
+#else
+#define LF_SHARDED_EF2_ONLY 0
 #include "pairtrack.cuh"
+#endif
+
+#if LF_SHARDED_EF2_ONLY
+// Minimal C=256-only helpers for sh::triangleOn in standalone cf-ef2 (skips pairtrack.cuh and 100+ AF3 headers).
+// Rebuild with --define=LF_EF2_ONLY=0 to restore full AF3 pairtrack & non-256 widths.
+namespace sh_ef2 {
+constexpr int TRIIN_ROUNDED = 16, TRIIN_XROUNDS = 8, TRIIN_TWO_TILES = 2;
+constexpr int triInWarpsOf(int form) { return form == TRIIN_TWO_TILES ? 4 : form; }
+constexpr int triInRowsOf(int form) { return form == TRIIN_TWO_TILES ? 128 : 16 * form; }
+constexpr size_t wideTriInSmemW(int C, int warps) {
+  return warps == TRIIN_ROUNDED ? triIn256Smem<__nv_bfloat16>(C, warps, TRIIN_XROUNDS)
+       : warps == TRIIN_TWO_TILES ? triIn256Smem<__nv_bfloat16>(C, 8) : triIn256Smem<__nv_bfloat16>(C, warps);
+}
+inline int wideTriInWarps(int C) {
+  if (C > 256) return 4;
+  if (fitsSmem(wideTriInSmemW(C, 8))) {
+    int dev, perSm = 0; CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
+    if ((size_t)perSm >= 2 * (wideTriInSmemW(C, 8) + 1024)) return TRIIN_TWO_TILES;
+    if (C == 256 && fitsSmem(wideTriInSmemW(C, TRIIN_ROUNDED))) return TRIIN_ROUNDED;
+    if (ccMajor() < 8 && fitsSmem(wideTriInSmemW(C, TRIIN_ROUNDED))) return TRIIN_ROUNDED;
+    return 8;
+  }
+  return fitsSmem(wideTriInSmemW(C, TRIIN_ROUNDED)) ? TRIIN_ROUNDED : 4;
+}
+template <class F> void wideWidth256(int C, F f) {
+  if (C != 256) {
+    fprintf(stderr, "cf-ef2: unexpected sharded triangle width C=%d. Rebuild with --define=LF_EF2_ONLY=0\n", C);
+    lfExit(1);
+  }
+  f(std::integral_constant<int, 256>{});
+}
+template <int CC = 256, class F> void wideWarps(int C, F f) {
+  int w = wideTriInWarps(C);
+  if (w == 8) f(std::integral_constant<int, 8>{});
+  else if (w == TRIIN_TWO_TILES) f(std::integral_constant<int, TRIIN_TWO_TILES>{});
+  else if (w == TRIIN_ROUNDED) f(std::integral_constant<int, TRIIN_ROUNDED>{});
+  else f(std::integral_constant<int, 4>{});
+}
+#if LF_TRIM16_SM89
+template <int CC, int WI, class TA, class PT = float, bool TRIM16 = false> constexpr auto triIn256For() {
+#if LF_TRICONTRACT_H16_SM12 || LF_TRICONTRACT_H16_SM86
+  if constexpr (WI == TRIIN_ROUNDED) return triIn256K<CC, WI, TA, TRIIN_XROUNDS, false, PT, 1, triInDefaultMinB(CC, WI, TRIIN_XROUNDS, 1), half, false, TRIM16>;
+  else if constexpr (WI == TRIIN_TWO_TILES) return triIn256K<CC, 4, TA, 1, false, PT, 2, triInDefaultMinB(CC, 4, 1, 2), half, false, TRIM16>;
+  else return triIn256K<CC, WI, TA, 1, false, PT, 1, triInDefaultMinB(CC, WI, 1, 1), half, false, TRIM16>;
+#else
+  if constexpr (WI == TRIIN_ROUNDED) return triIn256K<CC, WI, TA, TRIIN_XROUNDS, false, PT, 1, triInDefaultMinB(CC, WI, TRIIN_XROUNDS, 1), half, TRIM16>;
+  else if constexpr (WI == TRIIN_TWO_TILES) return triIn256K<CC, 4, TA, 1, false, PT, 2, triInDefaultMinB(CC, 4, 1, 2), half, TRIM16>;
+  else return triIn256K<CC, WI, TA, 1, false, PT, 1, triInDefaultMinB(CC, WI, 1, 1), half, TRIM16>;
+#endif
+}
+#else
+template <int CC, int WI, class TA, class PT = float> constexpr auto triIn256For() {
+  if constexpr (WI == TRIIN_ROUNDED) return triIn256K<CC, WI, TA, TRIIN_XROUNDS, false, PT>;
+  else if constexpr (WI == TRIIN_TWO_TILES) return triIn256K<CC, 4, TA, 1, false, PT, 2>;
+  else return triIn256K<CC, WI, TA, 1, false, PT>;
+}
+#endif
+inline float* into(float* x) { return x; }
+}  // namespace sh_ef2
+#endif
 
 namespace sh {
 // (the default with several GPUs; off where af3.cu replicates the trunk on every rank)
@@ -521,6 +587,9 @@ LF_ONCE_H void triangleOn(const mg::Shared& z, const float* mask, int n, int C, 
   // window is its rows' loads - 2.26 -> 1.60 ms a C / 32 window at 4,940 tokens on a simulated rank of 8, with
   // lnRowsToShared's 16-byte rows)
   auto inputPass = [&](const RectMap& win, size_t cells, TQ* a, TQ* b, half* gate, bool window) {
+#if LF_SHARDED_EF2_ONLY
+    using namespace sh_ef2;
+#endif
     wideWidth256(C, [&](auto cw) {
       constexpr int CC = decltype(cw)::value;
       wideWarps<CC>(C, [&](auto warps) {
@@ -554,6 +623,9 @@ LF_ONCE_H void triangleOn(const mg::Shared& z, const float* mask, int n, int C, 
   };
   // rows r0 on of the product, normalized, projected and gated into the pair
   auto outputPass = [&](size_t r0, const RectMap& rm) {
+#if LF_SHARDED_EF2_ONLY
+    using namespace sh_ef2;
+#endif
     wideWidth256(C, [&](auto cw) {
       triangleOutRun<decltype(cw)::value, 4, B16, half, 16, false>((const B16*)pS.local + r0 * np, W(WNAME(pre, "centerNormScale")), W(WNAME(pre, "centerNormOffset")),
                                   Wh(WNAME(pre, "outputProjection")), t2, into(base), n, np, nullptr, rm);
@@ -624,6 +696,7 @@ LF_ONCE_H void triangleOn(const mg::Shared& z, const float* mask, int n, int C, 
 #else
 ;
 #endif
+#if !LF_SHARDED_EF2_ONLY
 template <class T>
 inline void triangleSharded(const mg::Shared& z, const float* mask, int n, int C, const std::string& pre, bool divide,
                             bool incoming = false) {
@@ -1088,5 +1161,6 @@ inline void pairUpdates(const mg::Shared& z, mg::Shared*& zTp, const std::string
   if (rowsHere) transition<T>((float*)z.local, (size_t)rowsHere * n, C, transitionFactor, pre + ".pairTransition");
   stage("transition");
 }
+#endif  // !LF_SHARDED_EF2_ONLY
 
 }  // namespace sh

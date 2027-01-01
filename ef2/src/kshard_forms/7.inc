@@ -1,25 +1,4 @@
 // The kernels of kshard7_tu.cu. Written by dev/gen_kshard_forms.py.
-template __global__ void tin90::tin90K<false, 2, tin90::EdgeParams, false, 3, false, false, false, false, false, true, false, false>(const __grid_constant__ tin90::EdgeParams);
-template __global__ void tin90::tin90K<false, 2, tin90::EdgeParams, false, 3, true, true, false, true, false, false, false, false>(const __grid_constant__ tin90::EdgeParams);
-template __global__ void tin90::tin90K<false, 2, tin90::EdgeParams, false, 3, true, true, false, true, true, false, false, false>(const __grid_constant__ tin90::EdgeParams);
-template __global__ void tin90::tin90K<false, 2, tin90::EdgeParams, true, 3, false, false, false, false, false, true, false, false>(const __grid_constant__ tin90::EdgeParams);
-template __global__ void tin90::tin90K<false, 2, tin90::EdgeParams, true, 3, true, true, false, true, false, false, false, false>(const __grid_constant__ tin90::EdgeParams);
-template __global__ void tin90::tin90K<false, 2, tin90::EdgeParams, true, 3, true, true, true, true, false, false, false, false>(const __grid_constant__ tin90::EdgeParams);
-template __global__ void tin90::tin90K<false, 2, tin90::EdgeParams, true, 3, true, true, true, true, true, false, false, false>(const __grid_constant__ tin90::EdgeParams);
-template __global__ void tin90::tin90K<false, 2, tin90::EdgeParams, true, 3, true, true, true, true, true, false, false, true>(const __grid_constant__ tin90::EdgeParams);
-template __global__ void tin90::tin90K<false, 2, tin90::Params, false, 3, false, false, false, false, false, true, false, false>(const __grid_constant__ tin90::Params);
-template __global__ void tin90::tin90K<false, 2, tin90::Params, false, 3, true, true, false, true, false, false, false, false>(const __grid_constant__ tin90::Params);
-template __global__ void tin90::tin90K<false, 2, tin90::Params, false, 3, true, true, false, true, true, false, false, false>(const __grid_constant__ tin90::Params);
-template __global__ void tin90::tin90K<false, 2, tin90::Params, false, 3, true, true, true, true, true, false, false, false>(const __grid_constant__ tin90::Params);
-template __global__ void tin90::tin90K<false, 2, tin90::Params, true, 2, false, false, false, true, false, false, false, false>(const __grid_constant__ tin90::Params);
-template __global__ void tin90::tin90K<false, 2, tin90::Params, true, 3, false, false, false, false, false, true, false, false>(const __grid_constant__ tin90::Params);
-template __global__ void tin90::tin90K<false, 2, tin90::Params, true, 3, true, true, false, true, false, false, false, false>(const __grid_constant__ tin90::Params);
-template __global__ void tin90::tin90K<false, 2, tin90::Params, true, 3, true, true, true, true, false, false, false, false>(const __grid_constant__ tin90::Params);
-template __global__ void tin90::tin90K<false, 2, tin90::Params, true, 3, true, true, true, true, true, false, false, false>(const __grid_constant__ tin90::Params);
-template __global__ void tin90::tin90K<false, 2, tin90::Params, true, 3, true, true, true, true, true, false, false, true>(const __grid_constant__ tin90::Params);
-template __global__ void tin90::tin90K<false, 3, tin90::EdgeParams, false, 2, false, false, false, true, false, false, false, false>(const __grid_constant__ tin90::EdgeParams);
-template __global__ void tin90::tin90K<false, 3, tin90::Params, false, 2, false, false, false, true, false, false, false, false>(const __grid_constant__ tin90::Params);
-template __global__ void tin90::tin90K<true, 2, tin90::Params, false, 2, false, false, false, true, false, false, false, false>(const __grid_constant__ tin90::Params);
 template __global__ void tk90::tok90_2x2K<false, 32, true, true, true, false, false, false, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90_2x2K<false, 32, true, true, true, false, false, false, true>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90_2x2K<false, 32, true, true, true, true, true, false, false>(const __grid_constant__ tk90::Params);

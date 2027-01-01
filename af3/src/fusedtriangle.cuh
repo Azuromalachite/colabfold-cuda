@@ -1400,9 +1400,27 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
 ;
 #endif
 // (Hopper: the single track's pair logits on wgmma - lnh90.cuh, included below once the helpers it shares are)
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_ONLY
+#define LF_EF2_NO_GRID90 1
+#else
+#define LF_EF2_NO_GRID90 0
+#endif
 namespace lnh90 {
+#if LF_EF2_NO_GRID90
+inline bool run(bool, const float*, const float*, const float*, const half*, float*, size_t, const float*) {
+  fprintf(stderr, "cf-ef2: unexpected lnh90::run. Rebuild with --define=LF_EF2_ONLY=0\n");
+  lfExit(1);
+  return false;
+}
+inline bool run16H8(bool, const float*, const float*, const float*, const half*, half*, size_t, int, int) {
+  fprintf(stderr, "cf-ef2: unexpected lnh90::run16H8. Rebuild with --define=LF_EF2_ONLY=0\n");
+  lfExit(1);
+  return false;
+}
+#else
 inline bool run(bool pair16, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, const float* rowBias);
 inline bool run16H8(bool pair16, const float* x, const float* scale, const float* offset, const half* W, half* out, size_t rows, int L, int stride);
+#endif
 }
 template <int N, int C = 128>
 LF_ONCE_H void lnHeadsRaw(const float* x, const float* scale, const float* offset, const half* w, float* out, size_t rows,
@@ -3053,7 +3071,9 @@ inline bool gridFusedFits(int C = 128) { return fitsSmem(gridInSmem(2, 64, C)) &
 #include "tc5grid128host.cuh"
 #endif
 #include "trans90.cuh"    // (Hopper: the pair transition, and the PTX helpers gin90.cuh shares)
+#if !LF_EF2_NO_GRID90
 #include "gin90.cuh"      // (Hopper: this projection on wgmma)
+#endif
 template <int C = 128>
 LF_ONCE_H void gridInRaw(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb,
                       half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb = nullptr, half* bias = nullptr,
@@ -3074,7 +3094,11 @@ LF_ONCE_H void gridInRaw(const float* pair, const float* lnScale, const float* l
   if (C == 128 && tc && tc5f16::gridInTc16Run(PAIR16, pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi)) return;
 #endif
   // a Hopper card: the same on wgmma (gin90.cuh; tc false: gridInK there too - test_gin90 compares the two)
+#if LF_EF2_NO_GRID90
+  if (C == 128 && tc) { fprintf(stderr, "cf-ef2: unexpected gridInRaw. Rebuild with --define=LF_EF2_ONLY=0\n"); lfExit(1); }
+#else
   if (C == 128 && tc && gin90::run(PAIR16, pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi)) return;
+#endif
   // wide (AF2 on sm_12x): 16 warps, 256 rows a block, the weight in 16-column stages to fit (88 KB) - each stage spread
   // over twice the rows: an RTX PRO 6000's 1,000-residue triangle attention 3.63 -> 3.41 ms a call (--bench-pair: 16
   // warps at 32-column stages 3.43, at the 64-column ones 3.63), bit-identical
@@ -3211,10 +3235,12 @@ inline bool gridOutPersist(const half* gathered, const half* Wout, const float* 
   gridOutPK<C, WARPS, P16, 1, SEAT><<<(unsigned)seats, 32 * WARPS, smem, STREAM>>>(gathered, Wout, pair, n, q0, rows, tr, ob);
   return true;
 }
+#if !LF_EF2_NO_GRID90
 #include "gout90.cuh"     // (Hopper: this projection on wgmma)
 #include "goutw90.cuh"    // (the same projection, width-generic; kernel in goutw90_tu.cu)
 #include "lnh90.cuh"
 #include "opmout90.cuh"
+#endif
 #if LF_GATE_OUT_SM12
 namespace go12 {
 // gridOutGK launched for a chunk whose attention left O ungated: a block an SM, each persistent over its warps' 16-row tiles
@@ -3249,7 +3275,11 @@ LF_ONCE_H void gridOutRaw(const half* gathered, const half* Wout, const float* o
   }
 #endif
   if (C == 128 && tc && ptc::gridOutTcRun(PAIR16, gathered, Wout, ob, pair, n, q0, rows, tr)) return;   // (a B200: pair_tc5.cuh)
+#if LF_EF2_NO_GRID90
+  if (C == 128 && tc) { fprintf(stderr, "cf-ef2: unexpected gridOutRaw. Rebuild with --define=LF_EF2_ONLY=0\n"); lfExit(1); }
+#else
   if (C == 128 && tc && gout90::run(PAIR16, gathered, Wout, ob, pair, n, q0, rows, tr)) return;      // (a Hopper card: gout90.cuh)
+#endif
   if (persist && gridOutPersist<C>(gathered, Wout, ob, pair, n, q0, rows, tr)) return;
   // 4 warps where an SM holds three of their blocks (an A100's 164 KB): the 8-warp block's 166 registers a thread and
   // 70 KB held one block an SM, the kernel latency-bound at 41% of the memory's bandwidth - 212 -> 149 ms of a 988-token

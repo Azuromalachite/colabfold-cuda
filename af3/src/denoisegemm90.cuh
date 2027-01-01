@@ -54,6 +54,12 @@
 #else
 #define DG90_CVT_E4M3X2(e, hi, lo) ((e) = 0)
 #endif
+#if defined(LF_EF2_GEMM90_TU) && LF_EF2_ONLY
+#define LF_DG90_EF2_ONLY 1
+#else
+#define LF_DG90_EF2_ONLY 0
+#endif
+
 namespace dgemm90 {
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -2060,6 +2066,11 @@ DG90_IMPL void launchF16Ct(const half* x, const half* wKMajor, half* out, int M,
       fprintf(stderr, "dgemm90::launchF16Ct: unexpected 16-bit sums for 3 x 192\n");
       exit(1);
     }
+  } else if constexpr (LF_DG90_EF2_ONLY && KFIX == 1536) {
+    if (hacc) {
+      fprintf(stderr, "cf-ef2: unexpected hacc=1 in launchF16Ct(K=1536). Rebuild with --define=LF_EF2_ONLY=0\n");
+      exit(1);
+    }
   } else if (hacc) {
     static LF_TLS bool attrSetH = false;
     if (!attrSetH) { CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM, K_SCALE, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSetH = true; }
@@ -3237,7 +3248,7 @@ inline void launchQkvHybridT(const half* x16, const half* w16KM, const uint8_t* 
   }
 }
 
-#if LF_DG90_PART(2)
+#if LF_DG90_PART(2) && !LF_DG90_EF2_ONLY
 DG90_IMPL void launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
                             const float* xSc, const float* wSc, half* out, int M, int NQ,
                             uint8_t* vt = nullptr, int ntok = 0) {
@@ -3264,7 +3275,7 @@ struct alignas(64) QkvAllE8P {
 // pre-PDL weight preload, per-WG barrier.cta.sync TMA store overlap, and optional fused E4M3 V^T write.
 __global__ void __launch_bounds__(512, 1)
 qkvAllE8_144WsPersistK(const __grid_constant__ QkvAllE8P p)
-#if LF_OWN_DIFF && LF_DG90_PART(2)
+#if LF_OWN_DIFF && LF_DG90_PART(2) && !LF_DG90_EF2_ONLY
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BW = 192, BM = 144, ST = 4;
@@ -3615,7 +3626,7 @@ qkvAllE8_144WsPersistK(const __grid_constant__ QkvAllE8P p)
 // 100% SHA-256 bit-exact to qkvAllE8_144WsPersistK.
 __global__ void __launch_bounds__(512, 1)
 qkvAllE8_144WResK(const __grid_constant__ QkvAllE8P p)
-#if LF_OWN_DIFF && LF_DG90_PART(2)
+#if LF_OWN_DIFF && LF_DG90_PART(2) && !LF_DG90_EF2_ONLY
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BW = 192, BM = 144, ST_X = 3;
@@ -3946,7 +3957,7 @@ qkvAllE8_144WResK(const __grid_constant__ QkvAllE8P p)
 #ifndef LF_QKV_WRES
 #define LF_QKV_WRES 1
 #endif
-#if LF_DG90_PART(2)
+#if LF_DG90_PART(2) && !LF_DG90_EF2_ONLY
 DG90_IMPL void launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc,
                               half* out, int M, int NQ, uint8_t* vt = nullptr, int ntok = 0,
                               uint8_t* qk8 = nullptr, const float* qBiasSc = nullptr) {
@@ -4043,7 +4054,7 @@ inline bool fp8Exact144() {
 #ifndef LF_DG_EXACT1W_132
 #define LF_DG_EXACT1W_132 1
 #endif
-#if LF_DG90_PART(2)
+#if LF_DG90_PART(2) && !LF_DG90_EF2_ONLY
 DG90_IMPL void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall = true) {
   const int e1w = fp8Exact1wMask();
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -4662,9 +4673,14 @@ inline void launchF16ZeroY192Impl(F16Zy192P p, int N, int K, int sms) {
         pdlLaunch(f16ZeroY192PersistK<768, false, true, false, HACC>, dim3(pGrid), dim3(512), smem, p);
       }
     } else {
+#if LF_DG90_EF2_ONLY
+      fprintf(stderr, "cf-ef2: unexpected K=%d in launchF16ZeroY192Impl. Rebuild with --define=LF_EF2_ONLY=0\n", K);
+      exit(1);
+#else
       static LF_TLS bool a = false;
       if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<0, false, true, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
       pdlLaunch(f16ZeroY192PersistK<0, false, true, false, HACC>, dim3(pGrid), dim3(512), smem, p);
+#endif
     }
     return;
   }
@@ -4674,9 +4690,14 @@ inline void launchF16ZeroY192Impl(F16Zy192P p, int N, int K, int sms) {
     if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<768, true, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
     pdlLaunch(f16ZeroY192K<768, true, false, HACC>, dim3((unsigned)p.mTiles, (unsigned)(N / 192)), dim3(384), smem, p);
   } else {
+#if LF_DG90_EF2_ONLY
+    fprintf(stderr, "cf-ef2: unexpected K=%d in launchF16ZeroY192Impl. Rebuild with --define=LF_EF2_ONLY=0\n", K);
+    exit(1);
+#else
     static LF_TLS bool a = false;
     if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<0, true, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
     pdlLaunch(f16ZeroY192K<0, true, false, HACC>, dim3((unsigned)p.mTiles, (unsigned)(N / 192)), dim3(384), smem, p);
+#endif
   }
 #endif
 }
@@ -5666,6 +5687,10 @@ f16TileHyb192_256WsPersistK(const __grid_constant__ F16HybP p)
 DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, int N, int K) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (LF_STRIP192_128 && (dgemm16HaccMask() & 1) && sms >= 132 && N == 3072 && K == 768 && M > 6720 && M <= 7040) {
+#if LF_DG90_EF2_ONLY
+    fprintf(stderr, "cf-ef2: unexpected M=%d in launchF16ZeroY192. Rebuild with --define=LF_EF2_ONLY=0\n", M);
+    exit(1);
+#else
     constexpr int BK = 64, smem3 = 4 * (192 * BK * 2 + 256 * BK * 2) + 128;
     static_assert(smem3 <= 232448, "f16TileStrip192_128WsPersistK smem");
     QkvStrip16P ps{};
@@ -5680,6 +5705,7 @@ DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, 
     if (!as) { CK(cudaFuncSetAttribute(f16TileStrip192_128WsPersistK<4, 768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); as = true; }
     pdlLaunch(f16TileStrip192_128WsPersistK<4, 768>, dim3(132), dim3(512), smem3, ps);
     return;
+#endif
   }
   static const int qkv192x256 = 1;
   static const int qkv128x256 = 1;
@@ -6901,7 +6927,7 @@ inline void launchF16ZeroYMix(const half* x, const half* wKMajor, half* out, int
   pdlLaunch(f16ZeroYMixK<KFIX, K_SCALE, HACC>, dim3((unsigned)sms), dim3(384), smem, p);
 }
 
-#if LF_DG90_PART(2)
+#if LF_DG90_PART(2) && !LF_DG90_EF2_ONLY
 inline void launchFp8ZeroY192(const uint8_t* x8, const uint8_t* w8, half* out, int M, int N, int K, float alpha) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int e1w = fp8Exact1wMask();
@@ -7020,9 +7046,14 @@ inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alp
     const dim3 grid((unsigned)std::min(tiles, sms));
 #if !LF_DG90_SCALE_UNIFIED
     if (alpha != 1.f) {
+#if LF_DG90_EF2_ONLY
+      fprintf(stderr, "cf-ef2: unexpected alpha=%.4f in launchF16ZeroY192OutImpl. Rebuild with --define=LF_EF2_ONLY=0\n", alpha);
+      exit(1);
+#else
       static LF_TLS bool a = false;
       if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<768, false, false, true, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
       pdlLaunch(f16ZeroY192PersistK<768, false, false, true, HACC>, grid, dim3(512), smem, p);
+#endif
     } else
 #endif
     if (K == 768) {
@@ -7030,13 +7061,23 @@ inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alp
       if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<768, false, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
       pdlLaunch(f16ZeroY192PersistK<768, false, false, false, HACC>, grid, dim3(512), smem, p);
     } else if (K == 1536) {
-      static LF_TLS bool a = false;
-      if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<1536, false, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-      pdlLaunch(f16ZeroY192PersistK<1536, false, false, false, HACC>, grid, dim3(512), smem, p);
+      if constexpr (LF_DG90_EF2_ONLY && HACC) {
+        fprintf(stderr, "cf-ef2: unexpected hacc=1 K=1536 in launchF16ZeroY192OutImpl. Rebuild with --define=LF_EF2_ONLY=0\n");
+        exit(1);
+      } else {
+        static LF_TLS bool a = false;
+        if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<1536, false, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
+        pdlLaunch(f16ZeroY192PersistK<1536, false, false, false, HACC>, grid, dim3(512), smem, p);
+      }
     } else {
+#if LF_DG90_EF2_ONLY
+      fprintf(stderr, "cf-ef2: unexpected K=%d in launchF16ZeroY192OutImpl. Rebuild with --define=LF_EF2_ONLY=0\n", K);
+      exit(1);
+#else
       static LF_TLS bool a = false;
       if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<0, false, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
       pdlLaunch(f16ZeroY192PersistK<0, false, false, false, HACC>, grid, dim3(512), smem, p);
+#endif
     }
     return;
   }
@@ -7045,9 +7086,14 @@ inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alp
   const int clY = ((zyCl12Mask() & 2) && (gr.y & 1u) == 0) ? 2 : 1;
 #if !LF_DG90_SCALE_UNIFIED
   if (alpha != 1.f) {
+#if LF_DG90_EF2_ONLY
+    fprintf(stderr, "cf-ef2: unexpected alpha=%.4f in launchF16ZeroY192OutImpl. Rebuild with --define=LF_EF2_ONLY=0\n", alpha);
+    exit(1);
+#else
     static LF_TLS bool a = false;
     if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<768, false, true, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
     clusterLaunch2D(f16ZeroY192K<768, false, true, HACC>, gr, dim3(384), smem, 1, clY, true, p);
+#endif
   } else
 #endif
   if (K == 768) {
@@ -7055,13 +7101,23 @@ inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alp
     if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<768, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
     clusterLaunch2D(f16ZeroY192K<768, false, false, HACC>, gr, dim3(384), smem, 1, clY, true, p);
   } else if (K == 1536) {
-    static LF_TLS bool a = false;
-    if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<1536, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-    clusterLaunch2D(f16ZeroY192K<1536, false, false, HACC>, gr, dim3(384), smem, 1, clY, true, p);
+    if constexpr (LF_DG90_EF2_ONLY && HACC) {
+      fprintf(stderr, "cf-ef2: unexpected hacc=1 K=1536 in launchF16ZeroY192OutImpl. Rebuild with --define=LF_EF2_ONLY=0\n");
+      exit(1);
+    } else {
+      static LF_TLS bool a = false;
+      if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<1536, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
+      clusterLaunch2D(f16ZeroY192K<1536, false, false, HACC>, gr, dim3(384), smem, 1, clY, true, p);
+    }
   } else {
+#if LF_DG90_EF2_ONLY
+    fprintf(stderr, "cf-ef2: unexpected K=%d in launchF16ZeroY192OutImpl. Rebuild with --define=LF_EF2_ONLY=0\n", K);
+    exit(1);
+#else
     static LF_TLS bool a = false;
     if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<0, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
     clusterLaunch2D(f16ZeroY192K<0, false, false, HACC>, gr, dim3(384), smem, 1, clY, true, p);
+#endif
   }
 #endif
 }
@@ -7077,8 +7133,18 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
   if (LF_OUT_ONE_WAVE && alpha == 1.f && N == 768 && (K == 768 || K == 1536) && (((uintptr_t)out & 15) == 0)) {
     auto go96 = [&](auto nwTag, auto stTag) {
       constexpr int NW = decltype(nwTag)::value, ST = decltype(stTag)::value;
+#if LF_DG90_EF2_ONLY
+      if (hacc) {
+        if (K == 768) launchF16ZeroYTile<NW, 96, ST, 768, false, true>(x, wKMajor, out, M, N, K, 1.f);
+        else { fprintf(stderr, "cf-ef2: unexpected hacc=1 K=%d in go96. Rebuild with --define=LF_EF2_ONLY=0\n", K); exit(1); }
+      } else {
+        if (K == 768) launchF16ZeroYTile<NW, 96, ST, 768, false, false>(x, wKMajor, out, M, N, K, 1.f);
+        else launchF16ZeroYTile<NW, 96, ST, 1536, false, false>(x, wKMajor, out, M, N, K, 1.f);
+      }
+#else
       if (hacc) { if (K == 768) launchF16ZeroYTile<NW, 96, ST, 768, false, true>(x, wKMajor, out, M, N, K, 1.f);  else launchF16ZeroYTile<NW, 96, ST, 1536, false, true>(x, wKMajor, out, M, N, K, 1.f); }
       else      { if (K == 768) launchF16ZeroYTile<NW, 96, ST, 768, false, false>(x, wKMajor, out, M, N, K, 1.f); else launchF16ZeroYTile<NW, 96, ST, 1536, false, false>(x, wKMajor, out, M, N, K, 1.f); }
+#endif
     };
     if ((M + 63) / 64 * 8 <= sms)                { go96(std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}); return; }
     if (M > (LF_DG16_OUTDOWN_GAPS ? 1368 : 1536) && (M + 127) / 128 * 8 <= sms)  { go96(std::integral_constant<int, 2>{}, std::integral_constant<int, 6>{}); return; }
@@ -7127,6 +7193,19 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
     const int m64 = (M + 63) / 64, m128 = (M + 127) / 128, m192 = (M + 191) / 192;
     auto go1w = [&](auto nwTag, auto bnTag, auto stTag) {
       constexpr int NW = decltype(nwTag)::value, BN = decltype(bnTag)::value, ST = decltype(stTag)::value;
+#if LF_DG90_EF2_ONLY
+      if (alpha != 1.f) {
+        fprintf(stderr, "cf-ef2: unexpected alpha=%.4f in go1w. Rebuild with --define=LF_EF2_ONLY=0\n", alpha);
+        exit(1);
+      }
+      if (hacc) {
+        if (K == 768) launchF16ZeroYTile<NW, BN, ST, 768, false, true>(x, wKMajor, out, M, N, K, 1.f);
+        else { fprintf(stderr, "cf-ef2: unexpected hacc=1 K=%d in go1w. Rebuild with --define=LF_EF2_ONLY=0\n", K); exit(1); }
+      } else {
+        if (K == 768) launchF16ZeroYTile<NW, BN, ST, 768, false, false>(x, wKMajor, out, M, N, K, 1.f);
+        else          launchF16ZeroYTile<NW, BN, ST, 1536, false, false>(x, wKMajor, out, M, N, K, 1.f);
+      }
+#else
       if (hacc) {
         if (alpha != 1.f) launchF16ZeroYTile<NW, BN, ST, 768,  true,  true>(x, wKMajor, out, M, N, K, alpha);
         else if (K == 768) launchF16ZeroYTile<NW, BN, ST, 768,  false, true>(x, wKMajor, out, M, N, K, 1.f);
@@ -7136,6 +7215,7 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
         else if (K == 768) launchF16ZeroYTile<NW, BN, ST, 768,  false, false>(x, wKMajor, out, M, N, K, 1.f);
         else               launchF16ZeroYTile<NW, BN, ST, 1536, false, false>(x, wKMajor, out, M, N, K, 1.f);
       }
+#endif
     };
     if (m64 * 6 <= sms)  { go1w(std::integral_constant<int, 1>{}, std::integral_constant<int, 128>{}, std::integral_constant<int, 8>{}); return; }
     if (m128 * 6 <= sms) { go1w(std::integral_constant<int, 2>{}, std::integral_constant<int, 128>{}, std::integral_constant<int, 6>{}); return; }
@@ -7144,6 +7224,19 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
     if (mixZeroYOn() && (K == 768 || alpha == 1.f)) {
       const int u = (M + 63) / 64, y = 3 * u - 2 * sms, xMix = 3 * sms - 4 * u;
       if (y > 0 && xMix > 0) {
+#if LF_DG90_EF2_ONLY
+        if (alpha != 1.f) {
+          fprintf(stderr, "cf-ef2: unexpected alpha=%.4f in launchF16ZeroYMix. Rebuild with --define=LF_EF2_ONLY=0\n", alpha);
+          exit(1);
+        }
+        if (hacc) {
+          if (K == 768) launchF16ZeroYMix<768, false, true>(x, wKMajor, out, M, N, K, 1.f, y, sms);
+          else { fprintf(stderr, "cf-ef2: unexpected hacc=1 K=%d in launchF16ZeroYMix. Rebuild with --define=LF_EF2_ONLY=0\n", K); exit(1); }
+        } else {
+          if (K == 768) launchF16ZeroYMix<768, false, false>(x, wKMajor, out, M, N, K, 1.f, y, sms);
+          else          launchF16ZeroYMix<1536, false, false>(x, wKMajor, out, M, N, K, 1.f, y, sms);
+        }
+#else
         if (hacc) {
           if (alpha != 1.f) launchF16ZeroYMix<768,  true,  true>(x, wKMajor, out, M, N, K, alpha, y, sms);
           else if (K == 768) launchF16ZeroYMix<768,  false, true>(x, wKMajor, out, M, N, K, 1.f, y, sms);
@@ -7153,6 +7246,7 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
           else if (K == 768) launchF16ZeroYMix<768,  false, false>(x, wKMajor, out, M, N, K, 1.f, y, sms);
           else               launchF16ZeroYMix<1536, false, false>(x, wKMajor, out, M, N, K, 1.f, y, sms);
         }
+#endif
         return;
       }
     }
@@ -7386,7 +7480,7 @@ inline void launchSpTmaShape(const half* xComp, const uint32_t* meta, const half
   }
 }
 
-#if LF_DG90_PART(2)
+#if LF_DG90_PART(2) && !LF_DG90_EF2_ONLY
 DG90_IMPL void launchF16SpDown(const half* xComp, const uint32_t* meta, const half* wKMajor, half* out, int M, int N, int K, bool hacc = true) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const int spMode = 0; // 0=auto, 1=64x128, 2=128x128, 3=192x128, 4=192x192
@@ -7434,9 +7528,11 @@ DG90_IMPL void runF16Qkv(const half* x, const half* wKMajor, half* out, int M) {
 inline bool useF16QkvChai(int M, int K, int N) {
   return hopperKernels() && (stageMask() & 4) && (f16WsMask() & 8) && K == 768 && N == 2304 && M > 1216 && M <= 1344;
 }
+#if !LF_DG90_EF2_ONLY
 DG90_IMPL void runF16QkvChai(const half* x, const half* wKMajor, half* out, int M) {
   launchF16Ws<2, 224, 4, false>(x, wKMajor, out, M, 2304, 768, 1.f, (dgemm16HaccMask() & 1) != 0);
 }
+#endif
 
 // --- Stage 4: FP16 outProj (M x 768 @ 768 x 768^T -> f16[M, 768], ESMFold2 & AF3 --no-fp8) ---
 inline bool f16Exact144() {
@@ -7492,13 +7588,23 @@ DG90_IMPL void runF16Out(const half* x, const half* wKMajor, half* out, int M, f
 #endif
   if (M > 2160 && M <= 2736 && f16Exact144()) {
     // 6 x 19 = 114 CTAs = exact 1.000 wave on 114 SMs, ST=6, K=768 unrolled, full PDL!
+#if LF_DG90_EF2_ONLY
+    if (alpha != 1.f) { fprintf(stderr, "cf-ef2: unexpected alpha=%.4f in runF16Out. Rebuild with --define=LF_EF2_ONLY=0\n", alpha); exit(1); }
+    launchF16Ct<2, 144, 6, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, h);
+#else
     if (alpha != 1.f) launchF16Ct<2, 144, 6, 1, true, 768>(x, wKMajor, out, M, 768, 768, alpha, h);
     else              launchF16Ct<2, 144, 6, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, h);
+#endif
     return;
   }
   if (alpha != 1.f) {
+#if LF_DG90_EF2_ONLY
+    fprintf(stderr, "cf-ef2: unexpected alpha=%.4f in runF16Out. Rebuild with --define=LF_EF2_ONLY=0\n", alpha);
+    exit(1);
+#else
     launchF16Ws<1, 152, 5, true>(x, wKMajor, out, M, 768, 768, alpha, h);
     return;
+#endif
   }
   static const bool out200_112 = true;
   if (M <= 512)       launchF16Ct<1,  64, 12, 1>(x, wKMajor, out, M, 768, 768, 1.f, h);
@@ -7509,7 +7615,7 @@ DG90_IMPL void runF16Out(const half* x, const half* wKMajor, half* out, int M, f
 }
 #endif
 
-#if LF_DG90_PART(2)
+#if LF_DG90_PART(2) && !LF_DG90_EF2_ONLY
 #if LF_CHAI_HN8_RHT
 DG90_IMPL void launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, bool bent = false) {
 #if LF_QKV_HAD256 == 2
