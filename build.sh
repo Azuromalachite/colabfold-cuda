@@ -1310,22 +1310,23 @@ for port in "${ports[@]}"; do
       for x in ${ordered[@]+"${ordered[@]}"}; do
         s=0
         case "${x##*/}" in
-          kshard6_tu.cu) s=80 ;;
-          denoisegemm90_tu.cu|kshard5_tu.cu) s=70 ;;
-          atom90_tu.cu|flash90_4x4_8_hot_tu.cu|flash90_d1664_tu.cu|flash90_d32_tu.cu|flash90_long_4x2_16_tu.cu|\
-          heads_driver_tu.cu|kshard1_tu.cu|kshard4_tu.cu) s=60 ;;
-          denoisegemm90_b_tu.cu|flash90_4x4_8_e0_tu.cu|flash90_4x4_8_l32_tu.cu|flash90_4x4_8_l48_tu.cu|\
-          flash90_4x4_8_l64_tu.cu|ginw90_many_tu.cu|gout90_gin_bias_tu.cu|kshard2_tu.cu|kshard3_tu.cu|\
-          ofold_driver_tu.cu|pair_driver_tu.cu|tinw90_tu.cu|tok90_hot_tu.cu|tok90_tu.cu|tout90_tu.cu) s=50 ;;
-          diffusion_driver_tu.cu|flash90_4x4_16_l64_tu.cu|flash90_d64_2x2_tu.cu|flash90_long_4x2_8_tu.cu|\
-          flash90_med_gated_tu.cu|gout90_gin_tu.cu|gout90_tu.cu|kshard7_tu.cu|toutw90_tu.cu) s=40 ;;
-          flash90_4x4_16_hot_tu.cu|flash90_4x4_16_l32_b_tu.cu|flash90_4x4_16_l32_tu.cu|flash90_4x4_8_l32_e1_tu.cu|\
-          flash90_4x4_8_tu.cu|ginw90_tu.cu|gout90_bias_tu.cu|kshard9_tu.cu|trunk_driver_tu.cu) s=30 ;;
-          flash90_4x2_16_tu.cu|flash90_4x4_16_l48_tu.cu|flash90_4x4_16_tu.cu|flash90_4x4_8_l48_e1_tu.cu|\
-          flash90_4x4_8_l64_e1_tu.cu|flash90_d64v8_tu.cu|flash90_med_nogate_tu.cu|flash90_short_gated_tu.cu|\
-          glu90_tu.cu|glu90_wide.cu|gout90_hot_tu.cu|kshard8_tu.cu|tin90_tu.cu|tok90_e8_tu.cu|tokw8_tu.cu|\
-          tout90_hot_tu.cu|upswiglu90_tu.cu) s=20 ;;
-          flash90_short_nogate_tu.cu|msapwa90_tu.cu|ofold_flash80_tu.cu|opmfused90_tu.cu|trioutin16_tu.cu) s=10 ;;
+          kshard6_tu.cu) s=75 ;;
+          flash90_4x4_8_hot_tu.cu|kshard5_tu.cu) s=65 ;;
+          denoisegemm90_tu.cu|kshard1_tu.cu) s=55 ;;
+          denoisegemm90_b_tu.cu|flash90_d1664_tu.cu|kshard3_tu.cu|kshard4_tu.cu) s=50 ;;
+          flash90_d32_tu.cu|kshard2_tu.cu|ofold_driver_tu.cu|tok90_hot_tu.cu) s=45 ;;
+          atom90_tu.cu|flash90_4x4_16_l64_tu.cu|ginw90_many_tu.cu|kshard7_tu.cu|pair_driver_tu.cu) s=40 ;;
+          diffusion_driver_tu.cu|gout90_gin_bias_tu.cu|tinw90_tu.cu|tok90_tu.cu|tout90_tu.cu|toutw90_tu.cu) s=35 ;;
+          flash90_4x4_16_l32_b_tu.cu|flash90_4x4_8_l32_e1_tu.cu|gout90_tu.cu|trunk_driver_tu.cu) s=30 ;;
+          flash90_4x4_16_hot_tu.cu|flash90_4x4_16_l32_tu.cu|flash90_4x4_8_l32_tu.cu|flash90_4x4_8_l48_e1_tu.cu|\
+          flash90_4x4_8_l48_tu.cu|flash90_4x4_8_l64_e1_tu.cu|flash90_d64_2x2_tu.cu|flash90_med_gated_tu.cu|ginw90_tu.cu|\
+          kshard9_tu.cu) s=25 ;;
+          flash90_4x2_16_tu.cu|flash90_4x4_16_l48_tu.cu|flash90_4x4_16_tu.cu|flash90_4x4_8_e0_tu.cu|flash90_4x4_8_l64_tu.cu|\
+          flash90_4x4_8_tu.cu|flash90_long_4x2_16_tu.cu|flash90_med_nogate_tu.cu|glu90_tu.cu|gout90_bias_tu.cu|gout90_gin_tu.cu|\
+          kshard8_tu.cu|upswiglu90_tu.cu) s=20 ;;
+          flash90_short_gated_tu.cu|glu90_wide.cu|gout90_hot_tu.cu|tin90_tu.cu|tokw8_tu.cu|tout90_hot_tu.cu) s=15 ;;
+          flash90_d64v8_tu.cu|flash90_keepkv_tu.cu|flash90_short_nogate_tu.cu|ofold_flash80_tu.cu|opmfused90_tu.cu|\
+          tok90_e8_tu.cu|trioutin16_tu.cu) s=10 ;;
         esac
         printf '%s %s\n' "$s" "$x"
       done | sort -s -k1,1nr)
