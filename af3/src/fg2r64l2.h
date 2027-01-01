@@ -26,6 +26,8 @@
 #include <cuda_bf16.h>
 
 namespace fg2r64l2 {
+// Mode 1 only. The warm Chai-1 trunk first got faster here on an RTX PRO 6000.
+constexpr int CHAI_MIN_TOKENS = 961;
 constexpr int D = 64;
 constexpr int MT = 2;
 constexpr int RR = 2;

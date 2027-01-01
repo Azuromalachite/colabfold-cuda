@@ -6446,6 +6446,9 @@ inline bool flashGrid2R64L2Sm12Try(const half* qkvg, const half* bias, int strid
 #if LF_FG2R64_L2_SM12 != 3
     if (!fg2r64l2::JOB_HEADS || heads != fg2r64l2::JOB_HEADS) return false;
 #endif
+#if LF_FG2R64_L2_SM12 == 1
+    if (n < fg2r64l2::CHAI_MIN_TOKENS) return false;
+#endif
     const int cc = ccOf();
     if ((cc != 120 && cc != 121) || rows < 16 || n <= 0 || heads <= 0 || heads > 65535 || !bias || !qkvg || !out)
       return false;
