@@ -313,3 +313,36 @@ that the counter can fire on a known case. Time uninstrumented builds.
   saw matching embeddings on the same GPU family with three requests for
   a V100-only path. The new kernel ran zero times. This checked fallback.
   The active path still needed a V100.
+
+## Read the PR's base branch before building a base arm
+
+Both repositories here carry more than one long-lived branch, and a PR's base is whichever one it
+targets -- not the default branch, and not the one you last checked out. Building the base arm
+against the wrong branch does not produce an obvious error. It produces a **pile of compile
+errors that look exactly like a finding**:
+
+```
+213 errors against cpp main:
+    'lf::detail' has not been declared
+    'FlatMsaRows' is not a member of 'lf'; did you mean 'MsaRows'?
+
+against cpp faster, which the PR actually targets:   0 errors, and the test runs
+```
+
+The reading those errors invite -- "the test cannot compile against base, so testability is part
+of this change" -- is a real pattern that does occur, which is what makes this dangerous. Having
+just confirmed that pattern on two other PRs, the third pile of errors slots into it without
+resistance.
+
+```bash
+gh pr view <n> -R <owner>/<repo> --json baseRefName --jq .baseRefName
+```
+
+One call, before `git archive`. The symbol counts are a second cheap check: `faster` had 22
+occurrences of the type the test needed and `main` had none, which says "wrong branch" rather than
+"new API" the moment you look.
+
+**The general shape**, worth more than the specific trap: a conclusion you have recently verified
+becomes the cheapest available explanation for the next anomaly. Two correct applications of a
+pattern earlier the same day is not evidence that the third case fits it -- it is the reason the
+third case needs a check the first two did not.
