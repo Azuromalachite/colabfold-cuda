@@ -16,6 +16,22 @@ ESM2 uses explicit CUDA intrinsics for division and softmax exponentials to matc
 Compare both paths on the same GPU with the same input, weights and precision.
 Use `--no-fp8` if only one path has enough memory for the FP8 weights.
 
+### Which ESM-C weight path ran?
+
+Record the checkpoint revision and file size. In [esmc.cuh](../plm/esmc.cuh),
+count `M.isResident(towerKey(w))` for the matrix, then check the conversion
+that actually ran. A resident matrix can feed `towerW8` directly.
+Zero visits to `expandColumnsInt8` alone do not determine the weight format.
+Count the host decisions separately from device work replayed in a graph.
+
+For example, [FALSIFY](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8291551185)
+found 145 INT8 records with scales in `esmc_600m.bin.zst` (519,169,409
+compressed bytes, cache revision `6527d516`). Two records of input made
+288 calls to the half expander on A100. That is 144 per input. [KITE](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8291583004)
+matched the file size and object identifier at the download and cache
+revisions. [Another run](https://github.com/sokrypton/colabfold-cuda/pull/2253)
+reported no visits. The model name alone cannot establish it used this file.
+
 ## Masked predictions
 
 `cf-plm` masks one residue per copy, including the first and last but never BOS or EOS. Short copies share up
