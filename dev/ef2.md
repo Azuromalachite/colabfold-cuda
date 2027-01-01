@@ -708,7 +708,8 @@ inline void lmPairRows(const float* s, int T, int P, int i0, int b, float* o) {
 
 so the join, the weights and the hidden storage move from BF16 to float at the same time, on both
 the materialized and the streamed path, and the join at `shim.cuh:104-106` writes through
-`__float2bfloat16` before either pair GEMM. The two effects cannot be separated by any flag.
+`__float2bfloat16` before either pair GEMM. No *flag* separates the two effects -- but a build does,
+and the decomposition is below.
 
 How much that matters: `1 x (1 + 1/512)` is `1.001953125` exactly, and `1.0` in BF16. `1/512` is
 `2^-9`, inside TF32's 10 explicit mantissa bits and outside BF16's 7 -- so such a term survives the
@@ -724,9 +725,40 @@ default (TF32 math mode + BF16 shim storage)   ff630caf334d30d2   x4, determinis
 RMSD 1.1364 A   max 5.6257 A   3250/3250 atoms moved
 ```
 
-This is whole-mode context and nothing finer. **It is not evidence about any single GEMM**, and it
-does not attribute drift to the math mode: it bounds the two together. Isolating the projection
-needs a two-arm binary differing only in the `cublasSetMathMode` argument, which no flag exposes.
+That bounds the two together. To separate them, build an arm that changes the math mode and nothing
+else, leaving `FAST` true so the shim keeps its BF16 storage on both sides:
+
+```c
+#ifdef LF_MATHMODE_PEDANTIC   // probe: math mode only, FAST and the BF16 shim untouched
+  CB(cublasSetMathMode(H, CUBLAS_PEDANTIC_MATH));
+#else
+  CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
+#endif
+```
+
+Build both arms in the **same worktree** so only the define differs, and check the probe fired
+before reading anything into a number -- different binaries, different repeatable outputs. The
+stock arm reproduces `ff630caf334d30d2`, the same hash a separately built binary gives, which also
+says neither build is path-contaminated.
+
+```
+stock (TF32 + BF16 shim)        ff630caf334d30d2   x2
+pedantic math only (BF16 shim)  d4deecbd692889bf   x2
+--f32 (FP32 + float shim)       c1d63fc894355de2   x2
+
+math mode only  (TF32 -> FP32)   RMSD 0.5042 A   max 5.5433 A   3250/3250
+shim only       (BF16 -> float)  RMSD 0.7843 A   max 6.4186 A   3250/3250
+whole mode      (--f32)          RMSD 1.1364 A   max 5.6257 A   3250/3250
+```
+
+**The BF16 shim storage is the larger contributor, not the math mode**: 0.78 against 0.50 A. On the
+language-model path, where `GEMM16` is false and `gemm()` reaches `cublasSgemm`, taking that handle
+off TF32 is worth 0.50 A here -- less than half the whole-mode gap that usually gets quoted.
+
+The two do not combine in quadrature: `sqrt(0.5042^2 + 0.7843^2) = 0.9324` against a measured
+1.1364, and the linear sum is 1.2885. The errors are correlated, which is what two perturbations of
+the same pair track ahead of the same non-linearities would do. Three points say "they interact"
+and nothing finer.
 
 For scale, a fused rewrite that is algebraically exact measured 0.926 A against its own control. So
 **the default path sits further from the float32 reference than the rewrites whose exactness gets
