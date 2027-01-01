@@ -59,10 +59,23 @@ class RequiredScores(unittest.TestCase):
             with mock.patch.object(cm.subprocess, "run", return_value=bad):
                 self.assertIsNone(cm.rmsd("a", "b", "A"), token)
 
-    def test_finite_results_do_not_need_to_clear_a_new_cutoff(self):
-        good = subprocess.CompletedProcess([], 0, "CA RMSD 15.125 A\n", "")
-        row = self.check_run([good] * 3, 0)
-        self.assertEqual(row["many_vs_one"], 15.125)
+    def test_crystal_columns_do_not_have_to_clear_a_cutoff(self):
+        # one_vs_crystal and many_vs_crystal are recorded, not gated: check-multigpu.py keeps no baseline for
+        # them to drift from, which TOL_MANY_VS_ONE's own comment states. So a large crystal RMSD must still
+        # exit 0. many_vs_one IS gated, so it is held inside the tolerance here rather than sharing the 15.125.
+        far = subprocess.CompletedProcess([], 0, "CA RMSD 15.125 A\n", "")
+        near = subprocess.CompletedProcess([], 0, "CA RMSD 0.010 A\n", "")
+        row = self.check_run([far, far, near], 0)
+        self.assertEqual(row["one_vs_crystal"], 15.125)
+        self.assertEqual(row["many_vs_crystal"], 15.125)
+        self.assertEqual(row["many_vs_one"], 0.010)
+
+    def test_many_vs_one_past_the_tolerance_fails(self):
+        near = subprocess.CompletedProcess([], 0, "CA RMSD 0.010 A\n", "")
+        over = cm.TOL_MANY_VS_ONE + 0.01
+        far = subprocess.CompletedProcess([], 0, f"CA RMSD {over:.3f} A\n", "")
+        row = self.check_run([near, near, far], 1)
+        self.assertGreater(row["many_vs_one"], cm.TOL_MANY_VS_ONE)
 
 
 if __name__ == "__main__":
