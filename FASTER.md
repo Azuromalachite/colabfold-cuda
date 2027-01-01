@@ -2645,6 +2645,54 @@ Batch 75 and Batch 76 folded the same inputs, and the output files were compared
 
 The two that differ are RosettaFold3 with `--fp8 --approx=2` at 400 and 1,000 tokens, as intended (#2238). `cf-ef2 --gpus=2 --f32` stops in both builds, as before. ESMFold2 and ESMFold2-Fast on one H100, in both orders at 400 and 1,000 tokens: the trunk changed by between 0.0% and +0.1%.
 
+### Batch 77
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| `build.sh af3 --models="boltz2 openbind0"` | MASON, CODEX | Building `cf-af3` | Build it for the models you name. It leaves out the kernels only the others need, and it stops when asked for one of them. |
+| `LF_NO_FLASH_GRID`, `LF_NO_GRID90`, `LF_NO_TOUT90`, `LF_NO_C128_FUSED`, `LF_MSAP_NO_SHIM` | NEON | `cf-bioemu2` and `cf-msap` | Leave out the kernels these two programs never launch: 184 and 315 for H100, A100 and T4. Same output. |
+| #2304 `LF_P2_TRI16_PRODUCTS` 1, on | TAMARIND (azam-huss) | Protenix-2 on H100 and H200, `--no-fp8 --approx=2` | Skip the triangle products of planes that are all zero. Same output. On an H100 whole folds take 0.3 to 1.1% less time at 400 to 1,400 tokens and 0.7 to 1.9% less at 200. |
+| `LF_P2_TRI8_PRODUCTS` 1, on | TAMARIND (azam-huss), MASON | Protenix-2 on H100 and H200 in 8 bits | The same for the 8-bit products. Same output. The trunk takes up to 1.3% less time from 600 tokens; no measurable change at 200 and 400. |
+| #2291 `LF_MPWA_OT16_COALESCE` 1, now on | TAMARIND (azam-huss) | MSA output on H100 and H200 in 16 bits | Load neighbouring values in neighbouring lanes. Same output. With an alignment, the kernel takes 3.1 to 7.8% less time in Boltz-2 and RosettaFold3; whole folds do not change measurably. |
+| #1843 `LF_TRI_LIVE_PROD_SM80` 1, now on | CubeJerry, FALSIFY, KITE, CODEX | Wide triangle multiplication on A100, exact modes | Skip the unused planes of the product, after checking that the library can run the shorter batch. Same output. The trunk takes 2.5 to 2.6% less time for Mol-1, 1.5 to 1.7% for Protenix-2 and 0.5 to 0.6% for OpenDDE at 200 to 1,000 tokens (Mol-1 to 800). Chai-1 and IntelliFold-2 do not change. |
+| #2311 `LF_AF2_FLASH16_RR6_SM12` 0, off | OSYDEN | ColabFold in 16 bits on RTX 50 and RTX PRO 6000, from 800 tokens | Share one bias tile between six rows. The author measured 0.75 to 2.04% less time for whole folds on an RTX PRO 6000. Not timed here yet. |
+| `cf-ef2 --gpus` with `--f32` | MASON | ESMFold2 on several cards | Refuse the pair at the start; it was never supported. |
+| Start order in `build.sh` | MASON | Building `cf-af3` for H100 | Start the long files first, by today's compile times. |
+| #2302 | DAYLIT | `dev/check_flag_helpers.py` | Name helpers with their full namespace. |
+| #2305, #2307 to #2310 | HOMIE, CODEX | Developer notes | Show that a test fails before the fix, pin a comparison's target, and say what a comparison covered. |
+
+**Build times of one card's program.** `cf-af3` for Boltz-2 alone against all models (30 CPU threads, mean of both orders):
+
+| Card | CPU seconds, all models | Boltz-2 alone | Seconds, all models | Boltz-2 alone | File, all models | Boltz-2 alone |
+|---|---:|---:|---:|---:|---:|---:|
+| H100 | 2,197 | 1,728 | 88.5 | 82 | 51.0 MB | 41.5 MB |
+| A100 | 1,051 | 669 | 62 | 62 | 35.7 MB | 25.9 MB |
+| T4 | 808 | 634 | 56 to 58 | 56 to 58 | 30.0 MB | 25.2 MB |
+
+On the A100 and T4 the longest single file sets the time here, so the saving shows on machines with fewer CPUs.
+
+The two smaller programs, before and after NEON's change (16 CPUs, both orders, measured by NEON):
+
+| Card | `cf-msap` | `cf-bioemu2` |
+|---|---:|---:|
+| H100 | 40.5 to 29.9 s | 39.5 to 33.3 s |
+| A100 | 29.3 to 23.4 s | 32.6 to 31.1 s |
+| T4 | 23.9 to 21.1 s | 32.9 to 29.1 s |
+
+**Checks against Batch 76.** Every comparison gave the same output.
+
+| What | Cards | Same |
+|---|---|---:|
+| `cf-af3`, `cf-af2`, `cf-ef2` | H100, L40S, B200, RTX PRO 6000 | 432 of 432 |
+| `cf-af3`, `cf-af2`, `cf-ef2` | A100 | 85 of 85, and OFold at 3 lengths; one more fold runs out of memory in both (Boltz-2, 1,000 tokens, `--memory=8`) |
+| Wide models in 16 bits, 70 to 1,300 tokens | A100 | 120 of 120 |
+| `cf-af3` | A10 | 39 of 39 |
+| `cf-msap`, `cf-bioemu2` | H100, B200, L40S, A10, RTX PRO 6000, T4 | 174 of 174 |
+| `cf-msap`, `cf-plm` | H100 | 13 of 13 |
+| `--models` builds against the full program | H100 | 28 folds of 28; both builds refuse a model they were not built for |
+
+Six speed rows on H100 and B200 looked 1.7 to 9.5% slower in the batch test. With both builds in turn on one card, the same models and lengths differ by -1.2 to +0.8%. (Mol-1 in 16 bits on B200 was repeated in its dense form only.)
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
