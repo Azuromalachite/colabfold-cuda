@@ -90,16 +90,16 @@ class SelectTests(unittest.TestCase):
 
 
 class FindingTests(unittest.TestCase):
-    def test_spilling_finds_stack_and_local_and_leaves_clean_kernels_out(self):
-        bad = resusage.spilling(resusage.parse(DUMP))
+    def test_framed_finds_stack_and_local_and_leaves_clean_kernels_out(self):
+        bad = resusage.framed(resusage.parse(DUMP))
         self.assertEqual([n for n, _ in bad], ["_ZN5wideK4slowEv"])
 
-    def test_a_kernel_with_local_but_no_stack_still_counts_as_spilling(self):
+    def test_a_kernel_with_local_but_no_stack_still_counts_as_framed(self):
         only_local = """
   Function _ZN1k1aEv:
   REG:10 STACK:0 SHARED:0 LOCAL:4 CONSTANT[0]:0 TEXTURE:0 SURFACE:0 SAMPLER:0
 """
-        self.assertEqual(len(resusage.spilling(resusage.parse(only_local))), 1)
+        self.assertEqual(len(resusage.framed(resusage.parse(only_local))), 1)
 
     def test_tight_uses_a_strict_margin_so_the_boundary_register_passes(self):
         k = resusage.parse(DUMP)
@@ -144,10 +144,10 @@ class RunTests(unittest.TestCase):
         return resusage.run(list(argv), stdout=self.out, stderr=self.err)
 
     def test_a_clean_selection_passes_no_spill(self):
-        self.assertEqual(self.run_it(self.dump, "--match", "other", "--no-spill"), 0)
+        self.assertEqual(self.run_it(self.dump, "--match", "other", "--no-frame"), 0)
 
     def test_a_spilling_kernel_fails_no_spill_and_is_named(self):
-        self.assertEqual(self.run_it(self.dump, "--no-spill"), 1)
+        self.assertEqual(self.run_it(self.dump, "--no-frame"), 1)
         self.assertIn("_ZN5wideK4slowEv", self.out.getvalue())
 
     def test_without_no_spill_a_spilling_binary_still_reports_success(self):
@@ -201,9 +201,9 @@ class RunTests(unittest.TestCase):
         # The findings are the reason to run it; a non-zero status must not swallow them.
         path = write("", suffix=".json")
         self.addCleanup(os.unlink, path)
-        self.assertEqual(self.run_it(self.dump, "--no-spill", "--json-out", path), 1)
+        self.assertEqual(self.run_it(self.dump, "--no-frame", "--json-out", path), 1)
         with open(path) as fh:
-            self.assertEqual(len(json.load(fh)["spilling"]), 1)
+            self.assertEqual(len(json.load(fh)["framed"]), 1)
 
     def test_an_elf_input_without_cuobjdump_explains_what_to_run(self):
         path = write("", suffix=".bin")

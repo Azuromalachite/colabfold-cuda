@@ -14,16 +14,16 @@ frame and a constant cost cancels in their difference. Read the thread; do not r
 
 What is not in doubt is narrower, and is what the assertions are for. `STACK != 0` marks a kernel at
 the edge of its register budget, and a change that moves a frame has moved something its author may
-not have intended: that is a reproducibility question, not a speed one. A blanket `--no-spill` over
+not have intended: that is a reproducibility question, not a speed one. A blanket `--no-frame` over
 a whole binary is wrong either way - `goutTrans80I8M128K<0>` carries its 8-byte frame **by design**,
 capped at `REG:128` for occupancy, and FASTER.md #947 measured that cap buying 0.8 to 1.0% of trunk
-time on a 4090, where the default sibling takes `REG:168` and spills nothing. Point `--no-spill` at
+time on a 4090, where the default sibling takes `REG:168` and spills nothing. Point `--no-frame` at
 the family a change touches, to hold a property its author stated in their own description, and
 prefer `--compare` when the question is whether a change stayed where it meant to.
 
-  python3 dev/tools/resusage.py ./cf-af3 --no-spill                  # every kernel: STACK:0 LOCAL:0
+  python3 dev/tools/resusage.py ./cf-af3 --no-frame                # STACK == 0 and LOCAL == 0
   python3 dev/tools/resusage.py ./cf-af3 --match 'f8w12|chernoff'    # one family's frames
-  python3 dev/tools/resusage.py ./cf-ef2 --match ef2tr12 --no-spill --reg-headroom 8
+  python3 dev/tools/resusage.py ./cf-ef2 --match ef2tr12 --no-frame --reg-headroom 8
   python3 dev/tools/resusage.py stock.res head.res --compare         # what a change moved
   python3 dev/tools/resusage.py ./cf-af3 --json-out frames.json
 
@@ -44,7 +44,7 @@ reaching further than its author meant.
 
 SHARED here is the **static** allocation only. A kernel taking shared memory through
 `extern __shared__` shows SHARED:0 while using a large dynamic allocation, so this tool cannot say
-whether a kernel fits the per-block budget, and `--no-spill` passing is not that claim. Pin a
+whether a kernel fits the per-block budget, and `--no-frame` passing is not that claim. Pin a
 dynamic allocation with a `static_assert` at its own computation instead.
 """
 
@@ -138,8 +138,14 @@ def select(kernels, pattern):
     return {k: v for k, v in kernels.items() if rx.search(k)}
 
 
-def spilling(kernels):
-    """Those carrying a frame or local traffic, worst first."""
+def framed(kernels):
+    """Those failing `STACK == 0 and LOCAL == 0`, largest frame first.
+
+    That predicate, literally, is what --no-frame asserts: it says a kernel
+    carries no stack frame and no local traffic, and it says nothing about
+    speed.  The name is the predicate rather than a word for its consequences,
+    because what a frame costs is not settled (see above).
+    """
     bad = [(n, r) for n, r in kernels.items() if r["STACK"] or r["LOCAL"]]
     bad.sort(key=lambda kv: (-(kv[1]["STACK"] + kv[1]["LOCAL"]), kv[0]))
     return bad
@@ -180,8 +186,8 @@ def report(result, stream):
             print("identical: %d kernels, no column differs" % result["counts"]["after"],
                   file=stream)
         return
-    for name, row in result.get("spilling", []):
-        print("spills %s REG:%d STACK:%d LOCAL:%d"
+    for name, row in result.get("framed", []):
+        print("frame  %s REG:%d STACK:%d LOCAL:%d"
               % (name, row["REG"], row["STACK"], row["LOCAL"]), file=stream)
     for name, row in result.get("tight", []):
         print("tight  %s REG:%d (%d from %d)"
@@ -201,8 +207,8 @@ def run(argv, stdout=None, stderr=None):
     ap.add_argument("paths", nargs="+", metavar="PATH",
                     help="a binary, or a file holding cuobjdump -res-usage output")
     ap.add_argument("--match", metavar="REGEX", help="only kernels whose name matches")
-    ap.add_argument("--no-spill", action="store_true",
-                    help="fail if any selected kernel has STACK or LOCAL above 0")
+    ap.add_argument("--no-frame", action="store_true",
+                    help="fail unless every selected kernel has STACK == 0 and LOCAL == 0")
     ap.add_argument("--reg-headroom", type=int, metavar="N",
                     help="fail if any selected kernel is within N registers of %d" % REG_MAX)
     ap.add_argument("--compare", action="store_true",
@@ -242,9 +248,9 @@ def run(argv, stdout=None, stderr=None):
             "counts": {"selected": len(kernels), "total": len(dumps[0])},
             "kernels": kernels,
         }
-        if args.no_spill:
-            result["spilling"] = spilling(kernels)
-            failed = failed or bool(result["spilling"])
+        if args.no_frame:
+            result["framed"] = framed(kernels)
+            failed = failed or bool(result["framed"])
         if args.reg_headroom is not None:
             result["tight"] = tight(kernels, args.reg_headroom)
             failed = failed or bool(result["tight"])
