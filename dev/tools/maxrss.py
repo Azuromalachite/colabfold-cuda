@@ -9,8 +9,10 @@ was at that poll rather than at exit.  VmHWM is monotonic, so polling can never
 overstate a peak, but it can understate one, and it reports nothing at all for a
 command shorter than the polling interval.
 
-os.wait4 returns the kernel's own rusage for the child, which is recorded at
-exit and so has neither hole.  That is all this does.
+os.wait4 returns the child's host memory high-water mark at exit, including
+the time before exec. Linux preserves usage across exec (getrusage(2)).
+For a tiny command the reported peak can come from the forked Python
+process. It does not measure GPU memory or sum concurrent child peaks.
 
     python3 dev/tools/maxrss.py -- ./cf-af3 --job=j.json --out=o
     python3 dev/tools/maxrss.py --json -- python3 -c 'pass'
@@ -29,7 +31,6 @@ such hazard, and works whatever the child prints.
 import argparse
 import json
 import os
-import resource
 import sys
 import time
 

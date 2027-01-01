@@ -57,7 +57,6 @@ class MeasureTests(unittest.TestCase):
         """A child that holds 192 MiB must be reported well above a child that
         holds nothing - otherwise the number is this process's, not the
         child's, which is the mistake this tool exists to avoid."""
-        small, _, _ = maxrss.measure([PY, "-c", "pass"]), None, None
         _, small_peak, _ = maxrss.measure([PY, "-c", "pass"])
         _, big_peak, _ = maxrss.measure(
             [PY, "-c", "b = bytearray(192 * 1024 * 1024); b[::4096] = b'x' * (len(b) // 4096)"])
@@ -68,9 +67,9 @@ class MeasureTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "ru_maxrss unit")
     def test_a_command_too_short_to_poll_is_still_measured(self):
-        """The whole point: /proc polling reports nothing for a command that
-        exits between two samples.  rusage is recorded at exit, so a command
-        of any duration still yields a peak."""
+        """Even a short-lived child returns a record. The peak can include
+        memory inherited before exec. The allocation test above checks
+        sensitivity to memory used by the command itself."""
         code, peak, wall = maxrss.measure(["/bin/true"])
         self.assertEqual(code, 0)
         self.assertIsNotNone(peak)
