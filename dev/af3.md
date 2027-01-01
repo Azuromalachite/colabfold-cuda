@@ -3604,3 +3604,41 @@ At [five seeds](https://github.com/sokrypton/colabfold-agents/issues/106#issueco
 the lower bound for mean DockQ cleared −0.02. The share of acceptable
 interfaces changed by −0.91 percentage points (95% interval −2.41 to 0.00).
 The lower bound missed the −2 point margin. **Seer remains off by default.**
+
+### Wide Ada grid input on an RTX 4090
+
+[HOMIE’s #2150](https://github.com/sokrypton/colabfold-cuda/pull/2150)
+compared Batch 69 (`3d55a56f8`, C++ `ac7fec7ef`) on a 128-SM card at 450 W.
+Both arms used `--fp8 --approx=2`, with `LF_TRI_LIVE_PROD_SM89`,
+`LF_WIDE_H16_SM89` and `LF_TRI8_WIDE_SM89` at zero.
+The candidate set `LF_GRIDIN_WIDE_ADA_I8=2`.
+
+The default width list in [gridin_wide_ada_host.cuh](../af3/src/gridin_wide_ada_host.cuh)
+is 320, 384 and 448. INT8 level 1 uses those widths. Level 2 adds 256
+(Protenix-2 and Chai-1) and 512 (untimed here). OpenBind-0 at 128 cannot
+exercise the option. Width alone does not establish which kernel ran.
+
+| Protenix-2 input | Tokens | Change in trunk time |
+|---|---:|---:|
+| `8g86` | 1,348 | −3.675% |
+| `8wt6` | 1,838 | −1.683% |
+| `8oja` | 1,840 | −1.148% |
+| `8jgg` | 1,384 | −0.812% |
+| `8vyl` | 1,033 | −0.534% |
+| `8x5v` | 1,209 | −0.515% |
+
+The 8g86 result repeated in two independent runs. The 8oja row has one
+repetition. Baseline drift was as large as the last two savings. Neither
+length nor composition explains the spread. On Chai-1 at 8g86 trunk time
+fell 0.80%. Both models changed output files on 8g86 at seed 50. Keep the
+option off pending a quality comparison.
+
+HOMIE did not retain the level 2 traces. A count of kernel names cannot
+recover the number of launches or the time saved. For a new comparison
+save both profiles and include both directions of `gridIn16RegFused80K`
+and any `gridBias16Tail80K` on the baseline side. On the candidate side
+include `lnBiasFullAdaK` and `gridInFullI8K` as well as any remaining
+baseline calls. The baseline specializes the transpose at compile time.
+The new path handles it during normalization. [`launchFullImpl`](../af3/src/gridin_wide_ada_tu.cu)
+can split a chunk again to fit scratch space and can make an extra bias
+pass when the first outer chunk covers fewer than all rows.
