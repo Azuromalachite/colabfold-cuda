@@ -1173,6 +1173,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 #if LF_AF2_MSA8_SP_ON
     af2msa8sp::beginCapture();
 #endif
+#if LF_AF2_FLASH16_12 && LF_AF2_FLASH16_RR6_SM12
+    (void)af2flash16::ensureReadyRr6();
+#endif
     const auto prevCaptured = SLOT_CAPTURED;
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
     const char* const prevScribble = SCRIBBLE_LAST;

@@ -13,6 +13,12 @@
 #if LF_AF2_FLASH16_RR4_SM12 < 0 || LF_AF2_FLASH16_RR4_SM12 > 1
 #error "LF_AF2_FLASH16_RR4_SM12 must be 0 or 1"
 #endif
+#ifndef LF_AF2_FLASH16_RR6_SM12
+#define LF_AF2_FLASH16_RR6_SM12 0
+#endif
+#if LF_AF2_FLASH16_RR6_SM12 != 0 && LF_AF2_FLASH16_RR6_SM12 != 1
+#error "LF_AF2_FLASH16_RR6_SM12 must be 0 or 1"
+#endif
 
 #if LF_AF2_FLASH16_12
 // Native --no-fp8 trial. 0 off, 1 Ada, 2 Ampere sm_86, 3 both.
@@ -49,6 +55,14 @@ constexpr int MIN_N_RR4 = 800;
 constexpr size_t STAGE_BIAS_4 = (size_t)RR_BIAS_4 * 2 * BK * D * 2 + (size_t)BQ * BK * 2;
 constexpr size_t SMEM_BIAS_4 = 2 * STAGE_BIAS_4;  // 73,728 B (72 KB -> 1 CTA/SM = 16 warps/SM)
 #endif
+#if LF_AF2_FLASH16_RR6_SM12
+constexpr int WARPS_RR6 = 2;
+constexpr int MT_RR6 = 4;
+constexpr int RR_BIAS_6 = 6;
+constexpr int MIN_N_RR6 = 800;
+constexpr size_t STAGE_BIAS_6 = (size_t)RR_BIAS_6 * 2 * BK * D * 2 + (size_t)BQ * BK * 2;
+constexpr size_t SMEM_BIAS_6 = 2 * STAGE_BIAS_6;  // 98,304 B (96 KB -> 1 CTA/SM = 12 warps/SM)
+#endif
 
 // Bias-free MSA column path (NB=true): RR=1 row/CTA, 4 CTAs/SM (16 warps/SM).
 constexpr int RR_NOBIAS = 1;
@@ -83,6 +97,18 @@ void launchBiasHalfRr4(bool nogate, const half* qkvg, const half* bias, int bias
                        size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                        int sw, cudaStream_t stream);
 void launchBiasBf16Rr4(const half* qkvg, const half* bias, int biasStride,
+                       __nv_bfloat16* out, int n, int heads, float scale, size_t rows,
+                       size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                       int sw, cudaStream_t stream);
+#endif
+
+#if LF_AF2_FLASH16_RR6_SM12
+bool readyRr6(int cc);
+void launchBiasHalfRr6(bool nogate, const half* qkvg, const half* bias, int biasStride,
+                       half* out, int n, int heads, float scale, size_t rows,
+                       size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                       int sw, cudaStream_t stream);
+void launchBiasBf16Rr6(const half* qkvg, const half* bias, int biasStride,
                        __nv_bfloat16* out, int n, int heads, float scale, size_t rows,
                        size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                        int sw, cudaStream_t stream);
