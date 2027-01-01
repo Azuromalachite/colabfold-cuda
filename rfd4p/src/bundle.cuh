@@ -6,24 +6,74 @@
 // 🔴 AND IT USES af3/src/common.cuh's OWN `Json`, not cpp/featurise/json.h's. Both are called
 // `Json` at a scope this file can see, and including the second one makes every use ambiguous.
 #pragma once
+#ifndef LF_RFD4P_BUNDLE_IO_ONLY
 #include "trunk.cuh"
+#endif
 #include <cctype>
-#include <fstream>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <limits>
 #include <map>
+#include <memory>
+#include <string>
+#include <vector>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace rfd4p {
+
+namespace bundle_detail {
+struct FdGuard {
+  int fd = -1;
+  explicit FdGuard(int f) : fd(f) {}
+  ~FdGuard() {
+    if (fd >= 0) ::close(fd);
+  }
+  FdGuard(const FdGuard&) = delete;
+  FdGuard& operator=(const FdGuard&) = delete;
+  int release() {
+    int out = fd;
+    fd = -1;
+    return out;
+  }
+};
+struct FileCloser {
+  void operator()(FILE* p) const noexcept {
+    if (p) std::fclose(p);
+  }
+};
+}  // namespace bundle_detail
 
 // 🔴 ONE `read`, NOT AN ITERATOR. `std::istreambuf_iterator` walks a file a CHARACTER at a time;
 // over 331 MB of shards that alone was most of a cold run, and it looked exactly like the int8
 // format being slow to load.
 inline std::string readBlob(const std::string& path) {
-  std::ifstream in(path, std::ios::binary | std::ios::ate);
-  if (!in) { fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1); }
-  const std::streamsize size = in.tellg();
-  std::string out((size_t)size, '\0');
-  in.seekg(0);
-  in.read(out.data(), size);
+  bundle_detail::FdGuard fg(::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+  if (fg.fd < 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1); }
+  struct stat st;
+  if (::fstat(fg.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    fprintf(stderr, "cannot read non-regular file %s\n", path.c_str()); lfExit(1);
+  }
+  const uint64_t fileSize = (uint64_t)st.st_size;
+  if (fileSize > std::string().max_size()) {
+    fprintf(stderr, "cannot size %s\n", path.c_str()); lfExit(1);
+  }
+  std::string out((size_t)fileSize, '\0');
+  size_t off = 0;
+  while (off < out.size()) {
+    const ssize_t n = ::read(fg.fd, out.data() + off, out.size() - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1);
+    }
+    if (n == 0) {
+      fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1);
+    }
+    off += (size_t)n;
+  }
   return out;
 }
 
@@ -33,36 +83,53 @@ inline bool fileReadable(const std::string& path) {
 }
 
 inline std::string readBlobMetaRecord(const std::string& dir, const char* recordName) {
+  if (!recordName) return "";
+  const size_t recordNameLen = std::strlen(recordName);
+  constexpr int32_t kMaxScope = 65536;
+  constexpr int32_t kMaxName = 65536;
+  constexpr int32_t kMaxDtype = 256;
+  constexpr int32_t kMaxNdim = 128;
+  constexpr uint64_t kMaxMetaBytes = 64ull * 1024ull * 1024ull;
   const std::vector<std::string> shards = blobShards(findBlob(dir));
   for (const std::string& shard : shards) {
-    FILE* f = fopen(shard.c_str(), "rb");
+    bundle_detail::FdGuard fg(::open(shard.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    if (fg.fd < 0) continue;
+    struct stat st;
+    if (::fstat(fg.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) continue;
+    std::unique_ptr<FILE, bundle_detail::FileCloser> f(::fdopen(fg.fd, "rb"));
     if (!f) continue;
-    size_t at = 0;
+    fg.release();
+    const uint64_t fileSize = (uint64_t)st.st_size;
+    uint64_t at = 0;
     for (;;) {
+      if (fileSize - at < 20) break;
       int32_t h[5];
-      if (fread(h, 4, 5, f) != 5) break;
-      std::string scope(h[0], 0), name(h[1], 0), dtype(h[2], 0);
-      std::vector<int32_t> shape(h[3]);
-      if (fread(scope.data(), 1, h[0], f) != (size_t)h[0] ||
-          fread(name.data(), 1, h[1], f) != (size_t)h[1] ||
-          fread(dtype.data(), 1, h[2], f) != (size_t)h[2] ||
-          fread(shape.data(), 4, h[3], f) != (size_t)h[3]) break;
-      at += 20 + (size_t)h[0] + (size_t)h[1] + (size_t)h[2] + 4 * (size_t)h[3];
-      const size_t nbytes = (size_t)(uint32_t)h[4];
-      if (scope == "__meta__" && name == recordName && nbytes > 0) {
-        std::string payload(nbytes, '\0');
-        const size_t got = fread(payload.data(), 1, nbytes, f);
-        fclose(f);
-        if (got == nbytes) return payload;
-        return "";
+      if (std::fread(h, 4, 5, f.get()) != 5) break;
+      if (h[0] < 0 || h[1] < 0 || h[2] < 0 || h[3] < 0 ||
+          h[0] > kMaxScope || h[1] > kMaxName || h[2] > kMaxDtype || h[3] > kMaxNdim) break;
+      const uint64_t headerBytes = 20ull + (uint64_t)h[0] + (uint64_t)h[1] + (uint64_t)h[2] + 4ull * (uint64_t)h[3];
+      const uint64_t nbytes = (uint64_t)(uint32_t)h[4];
+      if (headerBytes > fileSize - at || nbytes > fileSize - at - headerBytes) break;
+      if ((size_t)h[0] == 8 && (size_t)h[1] == recordNameLen && nbytes > 0 && nbytes <= kMaxMetaBytes) {
+        std::string scope(8, '\0'), name(recordNameLen, '\0');
+        if (std::fread(scope.data(), 1, 8, f.get()) != 8) break;
+        if (recordNameLen > 0 && std::fread(name.data(), 1, recordNameLen, f.get()) != recordNameLen) break;
+        if (scope == "__meta__" && name == recordName) {
+          const uint64_t payloadOff = at + headerBytes;
+          if (payloadOff > (uint64_t)std::numeric_limits<off_t>::max() ||
+              fseeko(f.get(), (off_t)payloadOff, SEEK_SET) != 0) break;
+          std::string payload((size_t)nbytes, '\0');
+          if (std::fread(payload.data(), 1, (size_t)nbytes, f.get()) == (size_t)nbytes) return payload;
+          break;
+        }
       }
-      at += nbytes;
-      fseek(f, (long)at, SEEK_SET);
+      at += headerBytes + nbytes;
+      if (at > (uint64_t)std::numeric_limits<off_t>::max() || fseeko(f.get(), (off_t)at, SEEK_SET) != 0) break;
     }
-    fclose(f);
   }
   return "";
 }
+#ifndef LF_RFD4P_BUNDLE_IO_ONLY
 
 /**
  * The architecture scalars, from `dir`/config.json (or manifest.json / __meta__/__manifest__),
@@ -321,5 +388,6 @@ inline void loadBlob(const std::string& dir) {
     return lines;
   });
 }
+#endif  // LF_RFD4P_BUNDLE_IO_ONLY
 
 }  // namespace rfd4p
