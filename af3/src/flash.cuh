@@ -68,7 +68,7 @@ inline void flash8L128RR4Sm12Warm() {
 #endif
 #if LF_F8L128_RR6_SM12
 inline bool flash8L128RR6Sm12Ready() {
-  if ((ccOf() != 120 && ccOf() != 121) || !fitsSmem(f8l128::SMEM_RR6)) return false;
+  if (ccOf() != 120 || !fitsSmem(f8l128::SMEM_RR6)) return false;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
     (void)cudaGetLastError();
@@ -80,6 +80,9 @@ inline bool flash8L128RR6Sm12Ready() {
     state[dev] = f8l128::readyRR6() ? 1 : -1;
   }
   return state[dev] > 0;
+}
+inline void flash8L128RR6Sm12Warm() {
+  if (!capturingNow()) (void)flash8L128RR6Sm12Ready();
 }
 #endif
 inline bool flash8L128Sm12Try(bool lines, bool spec, bool nogate, const half* qkvg, const uint8_t* K8,

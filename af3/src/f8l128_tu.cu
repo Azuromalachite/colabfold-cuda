@@ -1150,7 +1150,7 @@ void launchGridRR4(bool spec, bool nogate, const half* qkvg, const uint8_t* K8, 
 #endif
 
 #if LF_F8L128_SM12 && LF_F8L128_RR6_SM12
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210) && \
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && \
     defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
 #define F8L128_RR6_DEV 1
 #else
@@ -1480,7 +1480,7 @@ flash8L128RR6Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8
 static bool prepKernelRR6(const void* fn, size_t maxSmem) {
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, fn) != cudaSuccess ||
-      (a.ptxVersion != 120 && a.ptxVersion != 121) || a.numRegs <= 4 ||
+      a.binaryVersion != 120 || a.ptxVersion != 120 || a.numRegs <= 4 ||
       (size_t)a.sharedSizeBytes + SMEM_RR6 > maxSmem) {
     (void)cudaGetLastError();
     return false;
@@ -1496,11 +1496,13 @@ bool readyRR6() {
   cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
   const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
   if (!swapped) (void)cudaGetLastError();
-  int dev = 0, maxSmem = 0;
+  int dev = 0, maj = 0, min = 0, maxSmem = 0;
   bool ok = false;
   if (cudaGetDevice(&dev) == cudaSuccess &&
+      cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+      cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
       cudaDeviceGetAttribute(&maxSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
-      maxSmem >= (int)SMEM_RR6) {
+      maj == 12 && min == 0 && maxSmem >= (int)SMEM_RR6) {
     const size_t limit = (size_t)maxSmem;
     ok = prepKernelRR6((const void*)flash8L128RR6Sm12K<false, true,  true>,  limit) &&
          prepKernelRR6((const void*)flash8L128RR6Sm12K<true,  true,  true>,  limit) &&

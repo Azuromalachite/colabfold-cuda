@@ -18,7 +18,7 @@
 #define LF_F8L128_RR4_MIN_N 500
 #endif
 // Opt-in 1-CTA/SM RR=6 BFW (384 threads = 12 warps/SM, 80 KB SMEM, 168-reg budget, 0 B spills, 0-ULP bit-exact):
-// cuts Bias L2/HBM reads 3.0x vs RR=2 (1.5x vs RR=4) across LINES and GRID paths.
+// cuts logical bias-tile loads 3.0x vs RR=2 (1.5x vs RR=4) for full row-groups across LINES and GRID paths.
 #ifndef LF_F8L128_RR6_SM12
 #define LF_F8L128_RR6_SM12 0
 #endif
