@@ -146,5 +146,10 @@ Two traps worth naming, because both nearly produced the opposite reading:
   bounds asked for. The register count has to be read against the thread count and the requested
   blocks, never alone.
 
-`diffAttn48K` (the query-biased differential attention) sits at `REG:224` in its widest instance on
-the same rules.
+One kernel in the earlier reading needs its ownership stated, since the distinction decides who tunes
+it. `diffAttn48K` is **not** this port's: it is defined in `af3/src/diffattn80.cuh` and shared, and
+`msap` instantiates nine forms of it from `src/kshard_forms` -- `<1,false,16|32|48>`,
+`<2,false,16|32|48>` and `<2,true,16|32|48>`. Those span `REG:151` at `<1,false,16>` to `REG:224` at
+`<2,false,48>`, so a single register figure quoted for "the differential attention" says nothing
+without the form beside it. Anything to be changed there belongs with whoever owns `diffattn80`, not
+here; `swigluUpK` and `select.cuh` are what this port actually owns.
