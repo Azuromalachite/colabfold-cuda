@@ -445,14 +445,20 @@ __device__ __forceinline__ int ldAcquireSysS32(const int* ptr) {
   return v;
 }
 
+constexpr int kStressWarps = 8;
+constexpr int kWarpExitUnknown = 0;
+constexpr int kWarpExitStop = 1;
+constexpr int kWarpExitCap = 2;
+
 __global__ void stressLoadK(float* buf, size_t n, int tcMode,
-                            const int* stopFlag, int* ctaSmid, int* finishedCount) {
+                            const int* stopFlag, int* ctaSmid, int* warpExit) {
   if (threadIdx.x == 0) {
     stReleaseSysS32(ctaSmid + blockIdx.x, (int)readSmid());
   }
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t totalThreads = (size_t)gridDim.x * blockDim.x;
   const size_t slices = (totalThreads > 0 && n >= totalThreads) ? (n / totalThreads) : 1u;
+  const int warp = (int)(threadIdx.x >> 5);
   const int lane = (int)(threadIdx.x & 31u);
 
   float a = 1.0001f + (float)(idx & 31) * 1e-4f;
@@ -462,13 +468,17 @@ __global__ void stressLoadK(float* buf, size_t n, int tcMode,
   const uint32_t mb = 0x28002800u;
 
   uint32_t l = 0;
-  // High loop cap (host clears via stopFlag) so stress CTAs do not exit early before final repeat.
+  bool stoppedByHost = false;
+  // High loop cap (host clears via stopFlag) so stress warps do not exit early before final repeat.
   while (l < 20000000u) {
     if ((l & 15u) == 0u) {
       // Single system-scope acquire load by lane 0, then warp-uniform broadcast before mma.sync.aligned.
       int stop = (lane == 0) ? ldAcquireSysS32(stopFlag) : 0;
       stop = __shfl_sync(0xffffffffu, stop, 0);
-      if (stop != 0) break;
+      if (stop != 0) {
+        stoppedByHost = true;
+        break;
+      }
     }
     if (tcMode) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -494,10 +504,11 @@ __global__ void stressLoadK(float* buf, size_t n, int tcMode,
   if ((a == -123456.0f) || (d0 == 0xDEAD1234u && d1 == 0xBEEF5678u)) {
     if (idx < n) buf[idx] = a;  // Private per-thread sink slot (no race).
   }
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    __threadfence_system();
-    atomicAdd_system(finishedCount, 1);
+  // Lane 0 of each warp writes STOP or CAP into its own device-memory slot (initialized UNKNOWN);
+  // host reads after cudaStreamSynchronize(stressStream) (no mapped RMW / atomicAdd_system).
+  if (lane == 0 && warp < kStressWarps) {
+    warpExit[(size_t)blockIdx.x * (size_t)kStressWarps + (size_t)warp] =
+        stoppedByHost ? kWarpExitStop : kWarpExitCap;
   }
 }
 
@@ -859,14 +870,16 @@ int main(int argc, char** argv) {
   cudaHostAlloc(&hSink, mma_probe::kSinkElems * sizeof(uint32_t), cudaHostAllocDefault);
 
   // Optional background 1-CTA/SM stress stream with disjoint per-thread indexing,
-  // per-CTA system-scope %smid publication, pre-timing snapshot, and warp-uniform stop.
+  // per-CTA system-scope %smid publication, pre-timing snapshot, warp-uniform stop,
+  // and per-warp device exit-reason slots (UNKNOWN / STOP / CAP, checked after sync).
   cudaStream_t stressStream = nullptr;
   float* dStressBuf = nullptr;
+  int* dWarpExit = nullptr;
   int* hStopFlag = nullptr;
   int* hCtaSmid = nullptr;
-  int* hFinished = nullptr;
   uint32_t startSmMask[mma_probe::kSmMaskWords] = {};
   int stressCtas = prop.multiProcessorCount;
+  const int totalStressWarps = stressCtas * mma_probe::kStressWarps;
   int startedBefore = 0;
   int distinctSmsBefore = 0;
   bool stressStartTimedOut = false;
@@ -883,20 +896,19 @@ int main(int argc, char** argv) {
     cudaStreamCreateWithFlags(&stressStream, cudaStreamNonBlocking);
     cudaMalloc(&dStressBuf, kStressElems * sizeof(float));
     cudaMemset(dStressBuf, 0, kStressElems * sizeof(float));
+    cudaMalloc(&dWarpExit, (size_t)totalStressWarps * sizeof(int));
+    cudaMemset(dWarpExit, 0, (size_t)totalStressWarps * sizeof(int));  // kWarpExitUnknown == 0
     cudaHostAlloc((void**)&hStopFlag, sizeof(int), cudaHostAllocMapped);
     cudaHostAlloc((void**)&hCtaSmid,  (size_t)stressCtas * sizeof(int), cudaHostAllocMapped);
-    cudaHostAlloc((void**)&hFinished, sizeof(int), cudaHostAllocMapped);
     __atomic_store_n(hStopFlag, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(hFinished, 0, __ATOMIC_RELEASE);
     for (int i = 0; i < stressCtas; ++i) __atomic_store_n(&hCtaSmid[i], -1, __ATOMIC_RELEASE);
 
-    int *dStop = nullptr, *dCtaSmid = nullptr, *dFin = nullptr;
+    int *dStop = nullptr, *dCtaSmid = nullptr;
     cudaHostGetDevicePointer(&dStop,    (void*)hStopFlag, 0);
     cudaHostGetDevicePointer(&dCtaSmid, (void*)hCtaSmid,  0);
-    cudaHostGetDevicePointer(&dFin,     (void*)hFinished, 0);
 
     mma_probe::stressLoadK<<<stressCtas, 256, 0, stressStream>>>(
-        dStressBuf, kStressElems, stressMode == 2 ? 1 : 0, dStop, dCtaSmid, dFin);
+        dStressBuf, kStressElems, stressMode == 2 ? 1 : 0, dStop, dCtaSmid, dWarpExit);
 
     auto snapshotSms = [&](uint32_t* maskOut, int& startedOut, int& distinctOut) {
       std::memset(maskOut, 0, mma_probe::kSmMaskWords * sizeof(uint32_t));
@@ -946,9 +958,9 @@ int main(int argc, char** argv) {
       "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0",
       mma_probe::probeFp8vsMxFp8K, 120, cc, dOut, hOut, dSink, hSink, activeSmSnapshot, probeStream, repeats, iters, verbose);
 
-  // Enforce strict pre-timing + post-timing overlap validity AND stress stream completion BEFORE publishing verdicts.
+  // Enforce strict pre-timing + post-timing overlap validity, stress stream completion,
+  // and per-warp exit-reason (every warp must exit via host STOP, zero CAP/UNKNOWN) BEFORE publishing verdicts.
   if (stressMode != 0) {
-    const int finBeforeStop = __atomic_load_n(hFinished, __ATOMIC_ACQUIRE);
     uint32_t endSmMask[mma_probe::kSmMaskWords] = {};
     int startedAfter = 0;
     for (int i = 0; i < stressCtas; ++i) {
@@ -962,19 +974,42 @@ int main(int argc, char** argv) {
 
     __atomic_store_n(hStopFlag, 1, __ATOMIC_RELEASE);
     const cudaError_t stressErr = cudaStreamSynchronize(stressStream);
-    const bool stressSyncOk = (stressErr == cudaSuccess);
+    bool stressSyncOk = (stressErr == cudaSuccess);
     if (!stressSyncOk) (void)cudaGetLastError();
 
+    int warpStop = 0, warpCap = 0, warpUnknown = 0;
+    std::vector<int> hWarpExit((size_t)totalStressWarps, mma_probe::kWarpExitUnknown);
+    if (stressSyncOk) {
+      const cudaError_t cpyErr = cudaMemcpy(
+          hWarpExit.data(), dWarpExit, (size_t)totalStressWarps * sizeof(int), cudaMemcpyDeviceToHost);
+      if (cpyErr != cudaSuccess) {
+        (void)cudaGetLastError();
+        stressSyncOk = false;
+      } else {
+        for (int v : hWarpExit) {
+          if (v == mma_probe::kWarpExitStop) ++warpStop;
+          else if (v == mma_probe::kWarpExitCap) ++warpCap;
+          else ++warpUnknown;
+        }
+      }
+    } else {
+      warpUnknown = totalStressWarps;
+    }
+
+    const bool allWarpsStopped = (warpStop == totalStressWarps && warpCap == 0 && warpUnknown == 0);
     const bool overlapOk = !stressStartTimedOut &&
                            startedBefore == stressCtas &&
                            distinctSmsBefore == prop.multiProcessorCount &&
-                           finBeforeStop == 0 &&
+                           allWarpsStopped &&
                            stressSyncOk;
     auto enforceOverlap = [&](mma_probe::Summary& s) {
       if (s.verdict == mma_probe::Verdict::kUnsupported) return;
       if (!stressSyncOk) {
         s.verdict = mma_probe::Verdict::kInconclusive;
         s.reason = "stress stream failed to synchronize cleanly";
+      } else if (!allWarpsStopped) {
+        s.verdict = mma_probe::Verdict::kInconclusive;
+        s.reason = "one or more stress warps hit loop cap or did not record STOP";
       } else if (!overlapOk || s.onStressedSmHits != s.repeats) {
         s.verdict = mma_probe::Verdict::kInconclusive;
         s.reason = "incomplete full-interval stress overlap (pre-timing coverage unverified)";
@@ -986,16 +1021,17 @@ int main(int argc, char** argv) {
     mma_probe::printSummary(s1, true);
     mma_probe::printSummary(s2, true);
     mma_probe::printSummary(s3, true);
-    printf("  stress_after : before=%d/%d (sms=%d/%d)  after=%d/%d (sms=%d/%d)  finished_before_stop=%d/%d  sync=%s  overlap=%s\n",
+    printf("  stress_after : before=%d/%d (sms=%d/%d)  after=%d/%d (sms=%d/%d)  warp_exit=STOP:%d/%d,CAP:%d,UNK:%d  sync=%s  overlap=%s\n",
            startedBefore, stressCtas, distinctSmsBefore, prop.multiProcessorCount,
            startedAfter, stressCtas, distinctSmsAfter, prop.multiProcessorCount,
-           finBeforeStop, stressCtas, stressSyncOk ? "OK" : "ERROR",
+           warpStop, totalStressWarps, warpCap, warpUnknown,
+           stressSyncOk ? "OK" : "ERROR",
            overlapOk ? "COMPLETE" : "INCOMPLETE");
     cudaStreamDestroy(stressStream);
     cudaFree(dStressBuf);
+    cudaFree(dWarpExit);
     cudaFreeHost((void*)hStopFlag);
     cudaFreeHost((void*)hCtaSmid);
-    cudaFreeHost((void*)hFinished);
   } else {
     mma_probe::printSummary(s1, false);
     mma_probe::printSummary(s2, false);
