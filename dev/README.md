@@ -155,3 +155,56 @@ and [checks with CUDA 12.2 and 13.0.88](https://github.com/sokrypton/colabfold-a
 Timing a full kernel still requires a card. Use `--report` to inspect other
 targets or instructions without comparing to this table. Both modes stop on
 compiler or disassembler failures. Check that your toolkit accepts every requested target.
+
+## A results file that cannot say what produced it
+
+An ABBA harness that appends bare timing lines produces a file nobody can quote later, including
+the person who wrote it. Two failures do this, and the second is the one that bites:
+
+**No provenance.** The arms of a paired run are worktrees, and a worktree can be rebuilt between
+sessions. A line reading `rep1 A1=7445.9 B1=7377.5 B2=7385.0 A2=7475.9` does not say which commit
+either arm held, whether the flag under test actually compiled in, what model or flags ran, or on
+which card. A header costs one line and settles all of it:
+
+```
+# run=2027-01-01T08:52Z-a91f len=1400 tokens=1400 input=sha256:3f9a1c28 \
+  model=openbind0 reps=2 scope=wall_ms_per_fold unit=ms \
+  flags='--recycles=10 --samples=5 --steps=200 --seed=1 --approx=2' \
+  armoff=499bf67a4/feaa28c0 define_off='(none)' fired_off=0 \
+  armon=499bf67a4/2548becb  define_on='LF_TRI_PAD16_SM89=1' fired_on=192 \
+  gpu=NVIDIA_GeForce_RTX_4090
+```
+
+Three separate things are recorded there, and a header that stops at the first one is the trap:
+
+**Different binary hashes prove the files differ. Nothing more.** Not that the define reached the
+compiler, not that the new code was built, and not that the measured fold ever entered it. A
+header showing only `armoff`/`armon` hashes licenses a conclusion it cannot support, and I wrote
+one that did.
+
+**`define_*` answers whether the switch compiled in**, by recording the effective define per arm
+rather than the flag the operator believes they passed. A typo, a define consumed by the wrong
+`#if`, or a guard nested inside another gate all give two different binaries and no new code path.
+
+**`fired_*` answers whether the measured job used it**, from a counter or a separate trace. This
+is the one people skip, and FALSIFY's #2211 run is the counterexample worth keeping in mind: the
+hook was present and activations were **zero** in the measured cases. Two different binaries, the
+define compiled in, and a timing difference that cannot be the kernel under test.
+
+A count of zero on the "on" arm is not a failed run; it is the run telling you the number belongs
+to something else. `fired_off=0, fired_on=192` is the pair being valid.
+
+The rest earns its place the first time someone quotes a row: `run=` gives each invocation its own
+id so concurrent copies of a harness cannot interleave invisibly, `input=` pins the actual
+sequence rather than its length, and `scope=`/`unit=` say what was timed and in what -- a
+whole-fold wall number and a kernel-sum number differ by more than their noise, and the one below
+a table is not always the one measured.
+
+**Two producers, one path.** Worse, and silent: two harnesses that append to the same file with
+different arm pairs. The result interleaves two experiments with nothing marking the boundary, and
+the only symptom is that the numbers sit in two magnitude families -- which reads as variance, or
+as a length effect, long before it reads as a mistake. One harness, one output path, named after
+the harness.
+
+Neither rule recovers a file written without them. Mark such a file unusable at the top rather
+than deleting it: the numbers may still be worth looking at, but nobody should quote them.
