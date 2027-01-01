@@ -20,6 +20,9 @@
 #include <cstdlib>
 #endif
 #endif
+#if LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+#include <atomic>
+#endif
 
 // Opt-in warp vote for the fixed launch's flattened head and row-pair index.
 #ifndef LF_SPARSE_GRID80_WIDE_HEAD_VOTE
@@ -4885,6 +4888,757 @@ inline bool launchWideAdaptImpl(const half* qkvg, const half* bias, int stride, 
 }
 #endif  // LF_SPARSE_GRID80_ADAPTIVE
 
+#if LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || (LF_SPARSE_GRID80_WIDE_SAFE_SM86 && __CUDA_ARCH__ == 860))
+#define SG80_WIDE_SAFE_DEV 1
+#else
+#define SG80_WIDE_SAFE_DEV 0
+#endif
+#if defined(__CUDACC__) && (__CUDACC_VER_MAJOR__ >= 12 || (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 7))
+#define SG80_WIDE_SAFE_GRID_CONST __grid_constant__
+#else
+#define SG80_WIDE_SAFE_GRID_CONST
+#endif
+
+// ---------------------------------------------------------------------------
+// Safe Wide Kernel 1: All-8-Row Peak-Preserving Anisotropic Q/K/V Pooler
+//   - Pools ALL valid rows b in [b0, b1) (up to WIDE_RB=8; fixes stride-2 odd-row blindness!).
+//   - Computes exact shifted-moment per-channel mean + peak-preserving envelope
+//     env = max(std, PEAK_ALPHA * (max - min)) so single-token ligands/metals on any row
+//     retain channel-localized signal without noise inflation.
+//   - Checks EVERY Q, K, and V half across all rows for non-finite bits (q_bad, k_bad).
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(128, 4)
+wide_safe_pool_qk_k(
+    const half* __restrict__ qkvg,     // [B, N, 4 * heads, 32]
+    half* __restrict__ q_env_out,      // [G*H, NQ_BLK, 64] ([mean[32], env[32]])
+    uint8_t* __restrict__ q_bad_out,   // [G*H, NQ_BLK]
+    half* __restrict__ k_env_out,      // [G*H, 8, NK_BLK, 8] (transposed 4 mean + 4 env)
+    uint8_t* __restrict__ k_bad_out,   // [G*H, NK_BLK]
+    int B, int N, int heads, int NQ_BLK, int NK_BLK) {
+#if SG80_WIDE_SAFE_DEV
+  const int warp = (int)(threadIdx.x >> 5);
+  const int d = (int)(threadIdx.x & 31);
+  const int qb = (int)blockIdx.x;
+  const int gh = (int)blockIdx.y;
+  const int g = gh / heads;
+  const int h = gh % heads;
+
+  const int b0 = g * WIDE_RB;
+  const int b1 = min(B, b0 + WIDE_RB);
+  const int nRows = b1 - b0;
+  const int kb = qb * 4 + warp;
+  const int k0 = kb * BK;
+  const int k1 = min(N, k0 + BK);
+  const int nTok = (k0 < N) ? (k1 - k0) : 0;
+  const int nSamples = nRows * nTok;
+
+  const size_t Wd = (size_t)heads * D_HEAD;
+  const size_t posStride = 4 * Wd;
+  const size_t rowStride = (size_t)N * posStride;
+
+  __shared__ float sQmu[4][32];
+  __shared__ float sQm2[4][32];
+  __shared__ float sQmin[4][32];
+  __shared__ float sQmax[4][32];
+  __shared__ int sQcnt[4];
+  __shared__ int sQbad[4];
+
+  float q0 = 0.0f, qS1 = 0.0f, qS2 = 0.0f, qMin = 0.0f, qMax = 0.0f;
+  float k0v = 0.0f, kS1 = 0.0f, kS2 = 0.0f, kMin = 0.0f, kMax = 0.0f;
+  bool qBad = false, kBad = false;
+
+  if (nSamples > 0) {
+    const half* base = qkvg + (size_t)b0 * rowStride + (size_t)k0 * posStride + (size_t)h * D_HEAD + d;
+    q0 = __half2float(base[0]);
+    k0v = __half2float(base[Wd]);
+    qMin = q0; qMax = q0;
+    kMin = k0v; kMax = k0v;
+    qBad = !isfinite(q0);
+    kBad = !isfinite(k0v) || (__half_as_ushort(base[2 * Wd]) & 0x7C00u) == 0x7C00u;
+
+    auto add = [&](const half* pos) {
+      const float qv = __half2float(pos[0]);
+      const float kv = __half2float(pos[Wd]);
+      const uint16_t vu = __half_as_ushort(pos[2 * Wd]);
+      qBad |= !isfinite(qv);
+      kBad |= !isfinite(kv) || (vu & 0x7C00u) == 0x7C00u;
+      const float dq = qv - q0;
+      qS1 += dq;
+      qS2 = fmaf(dq, dq, qS2);
+      qMin = fminf(qMin, qv);
+      qMax = fmaxf(qMax, qv);
+      const float dk = kv - k0v;
+      kS1 += dk;
+      kS2 = fmaf(dk, dk, kS2);
+      kMin = fminf(kMin, kv);
+      kMax = fmaxf(kMax, kv);
+    };
+
+    if (nTok == BK) {
+#pragma unroll
+      for (int t = 1; t < BK; ++t) add(base + (size_t)t * posStride);
+#pragma unroll 1
+      for (int b = 1; b < nRows; ++b) {
+        const half* rowQ = base + (size_t)b * rowStride;
+#pragma unroll
+        for (int t = 0; t < BK; ++t) add(rowQ + (size_t)t * posStride);
+      }
+    } else {
+      for (int t = 1; t < nTok; ++t) add(base + (size_t)t * posStride);
+      for (int b = 1; b < nRows; ++b) {
+        const half* rowQ = base + (size_t)b * rowStride;
+        for (int t = 0; t < nTok; ++t) add(rowQ + (size_t)t * posStride);
+      }
+    }
+
+    const float inv = 1.0f / (float)nSamples;
+    const float kOff = kS1 * inv;
+    const float kMu = k0v + kOff;
+    const float kVar = fmaxf(0.0f, kS2 * inv - kOff * kOff);
+    const float kStd = sqrtf(kVar);
+    const float kEnv = fmaxf(kStd, sg80_wide_safe::PEAK_ALPHA * (kMax - kMin));
+    const bool anyKBad = __any_sync(0xffffffffu, kBad || !isfinite(kMu) || !isfinite(kEnv));
+
+    if (kb < NK_BLK) {
+      half* kDst = k_env_out + (((size_t)gh * 8 + (d >> 2)) * NK_BLK + kb) * 8;
+      kDst[d & 3] = __float2half_rn(kMu);
+      kDst[4 + (d & 3)] = __float2half_rn(kEnv);
+      if (d == 0) {
+        k_bad_out[(size_t)gh * NK_BLK + kb] = (uint8_t)anyKBad;
+      }
+    }
+
+    const float qOff = qS1 * inv;
+    const float qMu = q0 + qOff;
+    const float qM2 = fmaxf(0.0f, qS2 - qS1 * qOff);
+    sQmu[warp][d] = qMu;
+    sQm2[warp][d] = qM2;
+    sQmin[warp][d] = qMin;
+    sQmax[warp][d] = qMax;
+  } else {
+    sQmu[warp][d] = 0.0f;
+    sQm2[warp][d] = 0.0f;
+    sQmin[warp][d] = 0.0f;
+    sQmax[warp][d] = 0.0f;
+  }
+
+  const bool anyQBadW = __any_sync(0xffffffffu, qBad);
+  if (d == 0) {
+    sQcnt[warp] = nSamples;
+    sQbad[warp] = anyQBadW ? 1 : 0;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    const int totCnt = sQcnt[0] + sQcnt[1] + sQcnt[2] + sQcnt[3];
+    float qMu = 0.0f, qEnv = 0.0f;
+    if (totCnt > 0) {
+      float wSum = 0.0f;
+      float qMinAll = 0.0f, qMaxAll = 0.0f;
+      bool haveMinMax = false;
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        if (sQcnt[w] > 0) {
+          wSum += (float)sQcnt[w] * sQmu[w][d];
+          if (!haveMinMax) {
+            qMinAll = sQmin[w][d];
+            qMaxAll = sQmax[w][d];
+            haveMinMax = true;
+          } else {
+            qMinAll = fminf(qMinAll, sQmin[w][d]);
+            qMaxAll = fmaxf(qMaxAll, sQmax[w][d]);
+          }
+        }
+      }
+      qMu = wSum / (float)totCnt;
+      float m2 = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        if (sQcnt[w] > 0) {
+          const float delta = sQmu[w][d] - qMu;
+          m2 += sQm2[w][d] + (float)sQcnt[w] * delta * delta;
+        }
+      }
+      const float qStd = sqrtf(fmaxf(0.0f, m2 / (float)totCnt));
+      qEnv = fmaxf(qStd, sg80_wide_safe::PEAK_ALPHA * (qMaxAll - qMinAll));
+    }
+    const bool badMoment = __any_sync(0xffffffffu, !isfinite(qMu) || !isfinite(qEnv));
+    const bool anyQBad = badMoment || (sQbad[0] | sQbad[1] | sQbad[2] | sQbad[3]);
+    half* qDst = q_env_out + ((size_t)gh * NQ_BLK + qb) * 64;
+    qDst[d] = __float2half_rn(qMu);
+    qDst[32 + d] = __float2half_rn(qEnv);
+    if (d == 0) {
+      q_bad_out[(size_t)gh * NQ_BLK + qb] = (uint8_t)anyQBad;
+    }
+  }
+#else
+  (void)qkvg; (void)q_env_out; (void)q_bad_out; (void)k_env_out; (void)k_bad_out;
+  (void)B; (void)N; (void)heads; (void)NQ_BLK; (void)NK_BLK;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Safe Wide Kernel 2: Exact Per-Query-Normalized Bias Avg & Peak Aggregator
+//   - Softmax-invariant per-query row_lse normalization; protects single-token
+//     ligand/metal queries via b_qmax alongside b_qavg.
+//   - Non-finite bias entries write qNaN to all kb -> triggers pvOvf fail-safe.
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(128, 4)
+wide_safe_agg_bias_k(
+    const half* __restrict__ bias_log2,  // [H, N, stride]
+    float* __restrict__ b_qavg_out,      // [H, NQ_BLK, NK_BLK]
+    float* __restrict__ b_qmax_out,      // [H, NQ_BLK, NK_BLK]
+    int N, int stride, int NQ_BLK, int NK_BLK) {
+#if SG80_WIDE_SAFE_DEV
+  const int qb = (int)blockIdx.x;
+  const int h = (int)blockIdx.y;
+  const int tid = (int)threadIdx.x;
+  const int q0 = qb * WIDE_QB;
+  const int q1 = min(N, q0 + WIDE_QB);
+  const int qCnt = q1 - q0;
+  if (qCnt <= 0) return;
+  const half* bHead = bias_log2 + (size_t)h * N * stride;
+  const size_t outBase = ((size_t)h * NQ_BLK + qb) * NK_BLK;
+
+  __shared__ float s_row_lse[32];
+  __shared__ int s_any_bad;
+  if (tid == 0) s_any_bad = 0;
+  __syncthreads();
+
+  {
+    const int qIdx = tid >> 2;
+    const int sub = tid & 3;
+    const bool liveQ = (qIdx < qCnt);
+    const half* qRow = bHead + (size_t)(liveQ ? (q0 + qIdx) : 0) * stride;
+    const float ninf = __int_as_float(0xff800000);
+    float mx = ninf;
+    int bad = 0;
+    if (liveQ) {
+      for (int kb = sub; kb < NK_BLK; kb += 4) {
+        const int k0 = kb * BK;
+        if (k0 + BK <= N) {
+          const uint4 v4 = *reinterpret_cast<const uint4*>(qRow + k0);
+          const half2* h2 = reinterpret_cast<const half2*>(&v4);
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(h2[j]);
+            const float v0 = f.x * INV_LOG2E, v1 = f.y * INV_LOG2E;
+            if (!isfinite(v0) || !isfinite(v1)) bad = 1;
+            else mx = fmaxf(mx, fmaxf(v0, v1));
+          }
+        } else {
+          for (int k = k0; k < N; ++k) {
+            const float v = __half2float(qRow[k]) * INV_LOG2E;
+            if (!isfinite(v)) bad = 1;
+            else mx = fmaxf(mx, v);
+          }
+        }
+      }
+    }
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+    bad |= __shfl_xor_sync(0xffffffffu, bad, 1);
+    bad |= __shfl_xor_sync(0xffffffffu, bad, 2);
+    if (liveQ && !isfinite(mx)) bad = 1;
+
+    float esum = 0.0f;
+    if (liveQ && !bad) {
+      for (int kb = sub; kb < NK_BLK; kb += 4) {
+        const int k0 = kb * BK;
+        if (k0 + BK <= N) {
+          const uint4 v4 = *reinterpret_cast<const uint4*>(qRow + k0);
+          const half2* h2 = reinterpret_cast<const half2*>(&v4);
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(h2[j]);
+            esum += __expf(f.x * INV_LOG2E - mx) + __expf(f.y * INV_LOG2E - mx);
+          }
+        } else {
+          for (int k = k0; k < N; ++k) {
+            esum += __expf(__half2float(qRow[k]) * INV_LOG2E - mx);
+          }
+        }
+      }
+    }
+    esum += __shfl_xor_sync(0xffffffffu, esum, 1);
+    esum += __shfl_xor_sync(0xffffffffu, esum, 2);
+
+    if (sub == 0) {
+      s_row_lse[qIdx] = (liveQ && !bad) ? (mx + logf(fmaxf(esum, 1.0f))) : 0.0f;
+      if (liveQ && bad) atomicOr(&s_any_bad, 1);
+    }
+  }
+  __syncthreads();
+
+  if (s_any_bad != 0) {
+    const float qnan = __int_as_float(0x7fc00000);
+    for (int kb = tid; kb < NK_BLK; kb += 128) {
+      b_qavg_out[outBase + kb] = qnan;
+      b_qmax_out[outBase + kb] = qnan;
+    }
+    return;
+  }
+
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const bool liveLane = (lane < qCnt);
+  const float rlse = liveLane ? s_row_lse[lane] : 0.0f;
+  const half* qRow = bHead + (size_t)(liveLane ? (q0 + lane) : 0) * stride;
+  const float invQ = 1.0f / (float)qCnt;
+  const float ninf = __int_as_float(0xff800000);
+
+  for (int kb = warp; kb < NK_BLK; kb += 4) {
+    float lp = ninf;
+    if (liveLane) {
+      const int k0 = kb * BK;
+      float bmx = ninf;
+      float bsum = 0.0f;
+      if (k0 + BK <= N) {
+        const uint4 v4 = *reinterpret_cast<const uint4*>(qRow + k0);
+        const half2* h2 = reinterpret_cast<const half2*>(&v4);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 f = __half22float2(h2[j]);
+          bmx = fmaxf(bmx, fmaxf(f.x * INV_LOG2E, f.y * INV_LOG2E));
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 f = __half22float2(h2[j]);
+          bsum += __expf(f.x * INV_LOG2E - bmx) + __expf(f.y * INV_LOG2E - bmx);
+        }
+      } else {
+        for (int k = k0; k < N; ++k) {
+          bmx = fmaxf(bmx, __half2float(qRow[k]) * INV_LOG2E);
+        }
+        for (int k = k0; k < N; ++k) {
+          bsum += __expf(__half2float(qRow[k]) * INV_LOG2E - bmx);
+        }
+      }
+      lp = (bmx + logf(fmaxf(bsum, 1.0f))) - rlse;
+    }
+    float m_lp = lp;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      m_lp = fmaxf(m_lp, __shfl_xor_sync(0xffffffffu, m_lp, off));
+    }
+    float sumE = liveLane ? __expf(lp - m_lp) : 0.0f;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      sumE += __shfl_down_sync(0xffffffffu, sumE, off);
+    }
+    if (lane == 0) {
+      b_qavg_out[outBase + kb] = m_lp + logf(sumE * invQ);
+      b_qmax_out[outBase + kb] = m_lp;
+    }
+  }
+#else
+  (void)bias_log2; (void)b_qavg_out; (void)b_qmax_out; (void)N; (void)stride; (void)NQ_BLK; (void)NK_BLK;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Safe Wide Kernel 3: 4-QB-Tiled Anisotropic + ChainFloorSpec Top-K Selector
+//   - Loads K_env ONCE per 4 query blocks (4x less K_env HBM traffic, 0 B spills).
+//   - Pins diagonal [4*qb..min(NK_BLK, 4*qb+4)), tail NK_BLK-1, floor.pinned short-chain
+//     blocks, and best-scoring BK=8 block for every full chain in ChainFloorSpec.
+//   - Flags pvOvf immediately on any non-finite Q/K/V/bias/score and prioritizes non-finite
+//     blocks into BlkIdx so sparseFlash80K also propagates NaN/Inf.
+//   - Outputs strictly ascending distinct BlkIdx[0..NK_KEEP_T-1] via warp binary search.
+// ---------------------------------------------------------------------------
+template <int NK_KEEP_T>
+__global__ void __launch_bounds__(128, 4)
+wide_safe_topk_k(
+    const half* __restrict__ Q_env,      // [G*H, NQ_BLK, 64]
+    const uint8_t* __restrict__ q_bad,   // [G*H, NQ_BLK]
+    const half* __restrict__ K_env,      // [G*H, 8, NK_BLK, 8]
+    const uint8_t* __restrict__ k_bad,   // [G*H, NK_BLK]
+    const float* __restrict__ b_qavg,    // [H, NQ_BLK, NK_BLK]
+    const float* __restrict__ b_qmax,    // [H, NQ_BLK, NK_BLK]
+    int32_t* __restrict__ BlkIdx,        // [G*H, NQ_BLK, NK_KEEP_T]
+    unsigned* __restrict__ pvOvf,
+    const SG80_WIDE_SAFE_GRID_CONST sg80_wide_safe::ChainFloorSpec floor,
+    int heads, int NQ_BLK, int NK_BLK, float scale) {
+#if SG80_WIDE_SAFE_DEV
+  const int qb0 = (int)blockIdx.x * 4;
+  const int gh = (int)blockIdx.y;
+  const int h = gh % heads;
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  __shared__ float s_qm[4][32];
+  __shared__ float s_qs[4][32];
+  __shared__ uint32_t s_ord[4][MAX_NK_BLK];
+  __shared__ uint32_t s_must[4][16];
+  __shared__ uint8_t s_qbad[4];
+  __shared__ int s_any_bad[4];
+
+  if (tid < 4) s_any_bad[tid] = 0;
+  {
+    const int qb = qb0 + warp;
+    float qm = 0.0f, qs = 0.0f;
+    bool bad = false;
+    if (qb < NQ_BLK) {
+      const size_t ghq = (size_t)gh * NQ_BLK + qb;
+      const half* qp = Q_env + ghq * 64;
+      qm = __half2float(qp[lane]);
+      qs = __half2float(qp[32 + lane]);
+      bad = !isfinite(qm) || !isfinite(qs) || (q_bad[ghq] != 0u);
+    }
+    s_qm[warp][lane] = qm;
+    s_qs[warp][lane] = qs;
+    const bool anyBad = __any_sync(0xffffffffu, bad);
+    if (lane == 0) s_qbad[warp] = (uint8_t)anyBad;
+  }
+  __syncthreads();
+
+  const uint4* k_base4 = reinterpret_cast<const uint4*>(K_env + (size_t)gh * NK_BLK * 64);
+  const uint8_t* k_bad_base = k_bad + (size_t)gh * NK_BLK;
+
+  auto storeOrd = [&](int qbi, float dot, float varQk, uint8_t kbBad, int kb) {
+    const int qb = qb0 + qbi;
+    if (qb >= NQ_BLK) return;
+    const size_t b_off = ((size_t)h * NQ_BLK + qb) * NK_BLK + kb;
+    const float ba = b_qavg[b_off];
+    const float bp = b_qmax[b_off];
+    const float sig = sqrtf(fmaxf(varQk, 0.0f)) * scale;
+    const float sc = dot * scale + sg80_wide_safe::ANISO_WEIGHT * sig +
+                     fmaxf(ba, bp - sg80_wide_safe::BIAS_PEAK_PENALTY);
+    if (s_qbad[qbi] != 0u || kbBad != 0u || !isfinite(ba) || !isfinite(bp) || !isfinite(sc)) {
+      atomicOr(&s_any_bad[qbi], 1);
+      s_ord[qbi][kb] = 0xFFFFFFFFu;
+      return;
+    }
+    uint32_t u = __float_as_uint(sc);
+    if (u == 0x80000000u) u = 0u;
+    uint32_t k = u ^ ((u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
+    if (k == 0xFFFFFFFFu) k = 0xFFFFFFFEu;
+    s_ord[qbi][kb] = k;
+  };
+
+  for (int kb = tid; kb < NK_BLK; kb += 128) {
+    const uint8_t kbBad = k_bad_base[kb];
+    float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
+    float var0 = 0.0f, var1 = 0.0f, var2 = 0.0f, var3 = 0.0f;
+#pragma unroll 1
+    for (int g4 = 0; g4 < 8; ++g4) {
+      const uint4 kv = k_base4[(size_t)g4 * NK_BLK + kb];
+      const half2* h2 = reinterpret_cast<const half2*>(&kv);
+      const float2 km01 = __half22float2(h2[0]);
+      const float2 km23 = __half22float2(h2[1]);
+      const float2 ks01 = __half22float2(h2[2]);
+      const float2 ks23 = __half22float2(h2[3]);
+      const int d0 = g4 * 4;
+      auto acc4 = [&](int qbi, float& dAcc, float& vAcc) {
+        const float qm0 = s_qm[qbi][d0], qm1 = s_qm[qbi][d0 + 1], qm2 = s_qm[qbi][d0 + 2], qm3 = s_qm[qbi][d0 + 3];
+        const float qs0 = s_qs[qbi][d0], qs1 = s_qs[qbi][d0 + 1], qs2 = s_qs[qbi][d0 + 2], qs3 = s_qs[qbi][d0 + 3];
+        dAcc += qm0 * km01.x + qm1 * km01.y + qm2 * km23.x + qm3 * km23.y;
+        const float a0 = qm0 * ks01.x, b0 = qs0 * km01.x, c0 = qs0 * ks01.x;
+        const float a1 = qm1 * ks01.y, b1 = qs1 * km01.y, c1 = qs1 * ks01.y;
+        const float a2 = qm2 * ks23.x, b2 = qs2 * km23.x, c2 = qs2 * ks23.x;
+        const float a3 = qm3 * ks23.y, b3 = qs3 * km23.y, c3 = qs3 * ks23.y;
+        vAcc += a0 * a0 + b0 * b0 + c0 * c0 + a1 * a1 + b1 * b1 + c1 * c1 +
+                a2 * a2 + b2 * b2 + c2 * c2 + a3 * a3 + b3 * b3 + c3 * c3;
+      };
+      acc4(0, dot0, var0);
+      acc4(1, dot1, var1);
+      acc4(2, dot2, var2);
+      acc4(3, dot3, var3);
+    }
+    storeOrd(0, dot0, var0, kbBad, kb);
+    storeOrd(1, dot1, var1, kbBad, kb);
+    storeOrd(2, dot2, var2, kbBad, kb);
+    storeOrd(3, dot3, var3, kbBad, kb);
+  }
+  __syncthreads();
+
+  const int qb = qb0 + warp;
+  if (qb >= NQ_BLK) return;
+
+  if (s_any_bad[warp] != 0 && lane == 0 && pvOvf) {
+    atomicExch(pvOvf, 1u);
+  }
+
+  const uint32_t* ordPtr = s_ord[warp];
+  int32_t* out_idx = BlkIdx + ((size_t)gh * NQ_BLK + qb) * NK_KEEP_T;
+
+  // Step 1: initialize must-keep bitmask from floor.pinned (masked to < NK_BLK) + diag + tail.
+  if (lane < 16) {
+    const uint64_t pw = floor.pinned[lane >> 1];
+    const uint32_t w32 = (lane & 1) ? (uint32_t)(pw >> 32) : (uint32_t)(pw & 0xFFFFFFFFu);
+    const int wordBase = lane * 32;
+    const uint32_t validMask = (wordBase + 32 <= NK_BLK)
+        ? 0xFFFFFFFFu
+        : ((wordBase < NK_BLK) ? ((1u << (NK_BLK - wordBase)) - 1u) : 0u);
+    s_must[warp][lane] = w32 & validMask;
+  }
+  __syncwarp();
+  if (lane == 0) {
+    for (int d = 0; d < 4; ++d) {
+      const int dkb = qb * 4 + d;
+      if (dkb < NK_BLK) s_must[warp][dkb >> 5] |= (1u << (dkb & 31));
+    }
+    const int tailKb = NK_BLK - 1;
+    s_must[warp][tailKb >> 5] |= (1u << (tailKb & 31));
+  }
+  __syncwarp();
+
+  if (s_any_bad[warp] != 0) {
+    for (int wIdx = 0; wIdx < 16; ++wIdx) {
+      const int kb = wIdx * 32 + lane;
+      const unsigned mBad = __ballot_sync(0xffffffffu, (kb < NK_BLK) && (ordPtr[kb] == 0xFFFFFFFFu));
+      if (lane == 0 && mBad != 0u) s_must[warp][wIdx] |= mBad;
+    }
+    __syncwarp();
+  }
+
+  auto isMust = [&](int kb) -> bool {
+    return ((s_must[warp][kb >> 5] >> (kb & 31)) & 1u) != 0u;
+  };
+
+  // Step 2: ChainFloorSpec per-chain best-block rescue (guaranteed 1 block per full chain).
+  if constexpr (sg80_wide_safe::CHAIN_RESCUE) {
+    const int nChains = floor.chainCount;
+    if (nChains > 0) {
+      unsigned hit = 0u;
+      for (int base = 0; base < NK_BLK; base += 32) {
+        const int kb = base + lane;
+        if (kb < NK_BLK && isMust(kb)) {
+          const uint8_t cid = floor.blockChain[kb];
+          if (cid < (uint8_t)nChains) hit |= (1u << cid);
+        }
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        hit |= __shfl_xor_sync(0xffffffffu, hit, off);
+      }
+      for (int c = 0; c < nChains; ++c) {
+        if ((hit >> c) & 1u) continue;
+        int bestKb = -1;
+        uint32_t bestOrd = 0u;
+        for (int base = 0; base < NK_BLK; base += 32) {
+          const int kb = base + lane;
+          if (kb < NK_BLK && floor.blockChain[kb] == (uint8_t)c) {
+            const uint32_t k = ordPtr[kb];
+            if (bestKb < 0 || k > bestOrd) {
+              bestOrd = k;
+              bestKb = kb;
+            }
+          }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          const uint32_t oOrd = __shfl_xor_sync(0xffffffffu, bestOrd, off);
+          const int oKb = __shfl_xor_sync(0xffffffffu, bestKb, off);
+          if (oKb >= 0 && (bestKb < 0 || oOrd > bestOrd || (oOrd == bestOrd && oKb < bestKb))) {
+            bestOrd = oOrd;
+            bestKb = oKb;
+          }
+        }
+        if (lane == 0 && bestKb >= 0) {
+          s_must[warp][bestKb >> 5] |= (1u << (bestKb & 31));
+        }
+      }
+      __syncwarp();
+    }
+  }
+
+  // Step 3: exact warp binary search + ascending compaction into out_idx[0..NK_KEEP_T-1].
+  int nMust = (lane < 16) ? __popc(s_must[warp][lane]) : 0;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    nMust += __shfl_xor_sync(0xffffffffu, nMust, off);
+  }
+
+  const bool overflowMust = (nMust > NK_KEEP_T);
+  const int target = overflowMust ? NK_KEEP_T : (NK_KEEP_T - nMust);
+
+  uint32_t thr = 0xFFFFFFFFu;
+  int eqNeed = 0;
+  if (target > 0) {
+    uint32_t hiKey = 0u, loKey = 0xFFFFFFFFu;
+    for (int idx = lane; idx < NK_BLK; idx += 32) {
+      const bool m = isMust(idx);
+      if (overflowMust ? m : !m) {
+        const uint32_t k = ordPtr[idx];
+        hiKey = max(hiKey, k);
+        loKey = min(loKey, k);
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      hiKey = max(hiKey, __shfl_xor_sync(0xffffffffu, hiKey, off));
+      loKey = min(loKey, __shfl_xor_sync(0xffffffffu, loKey, off));
+    }
+
+    uint32_t lo = loKey, hi = hiKey;
+    thr = lo;
+    int gtCnt = -1;
+    for (int it = 0; it < 32; ++it) {
+      const uint32_t mid = lo + ((hi - lo) >> 1);
+      int cnt = 0;
+      for (int baseIdx = 0; baseIdx < NK_BLK; baseIdx += 32) {
+        const int idx = baseIdx + lane;
+        const bool ok = idx < NK_BLK;
+        const bool cand = ok && (overflowMust ? isMust(idx) : !isMust(idx));
+        cnt += __popc(__ballot_sync(0xffffffffu, cand && (ordPtr[idx] > mid)));
+      }
+      if (cnt == target) {
+        thr = mid;
+        gtCnt = cnt;
+        break;
+      }
+      if (cnt > target) {
+        lo = mid + 1u;
+      } else {
+        hi = mid;
+      }
+      if (lo >= hi) {
+        thr = lo;
+        break;
+      }
+    }
+
+    if (gtCnt == target) {
+      eqNeed = 0;
+    } else {
+      int gtTot = 0;
+      for (int baseIdx = 0; baseIdx < NK_BLK; baseIdx += 32) {
+        const int idx = baseIdx + lane;
+        const bool ok = idx < NK_BLK;
+        const bool cand = ok && (overflowMust ? isMust(idx) : !isMust(idx));
+        gtTot += __popc(__ballot_sync(0xffffffffu, cand && (ordPtr[idx] > thr)));
+      }
+      eqNeed = target - gtTot;
+    }
+  }
+
+  const unsigned bit = 1u << lane;
+  int pos = 0, eqTaken = 0;
+  for (int baseIdx = 0; baseIdx < NK_BLK; baseIdx += 32) {
+    const int idx = baseIdx + lane;
+    const bool ok = idx < NK_BLK;
+    const bool m = ok && isMust(idx);
+    const bool isAuto = !overflowMust && m;
+    const bool isCand = ok && (overflowMust ? m : !m);
+    const uint32_t k = isCand ? ordPtr[idx] : 0u;
+    const bool isGt = isCand && (target > 0) && (k > thr);
+    const bool isEq = isCand && (target > 0) && (k == thr);
+    const unsigned mEq = __ballot_sync(0xffffffffu, isEq);
+    const int eqBefore = eqTaken + __popc(mEq & (bit - 1u));
+    const unsigned mTake = __ballot_sync(0xffffffffu, isAuto || isGt || (isEq && eqBefore < eqNeed));
+    if (mTake & bit) {
+      const int dst = pos + __popc(mTake & (bit - 1u));
+      if (dst < NK_KEEP_T) out_idx[dst] = idx;
+    }
+    pos += __popc(mTake);
+    eqTaken += __popc(mEq);
+  }
+#else
+  (void)Q_env; (void)q_bad; (void)K_env; (void)k_bad; (void)b_qavg; (void)b_qmax;
+  (void)BlkIdx; (void)pvOvf; (void)floor; (void)heads; (void)NQ_BLK; (void)NK_BLK; (void)scale;
+#endif
+}
+
+template <class OT, int NK_KEEP_T>
+inline bool launchWideSafeForK(const half* qkvg, const half* bias, int stride, OT* out,
+                               int n, int heads, size_t rows, float scale, bool trOut,
+                               const sg80_wide_safe::ChainFloorSpec& floor,
+                               void* metaBuf, unsigned* pvOvf, cudaStream_t stream,
+                               const WideBiasReuse* reuse) {
+  if (!bias || !metaBuf || heads <= 4 || heads > 16 || rows == 0 || (stride & 7) != 0) return false;
+  if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out | (uintptr_t)metaBuf) & 15) != 0) return false;
+  if (floor.overflow != 0u) return false;
+  const int nqBlk = (n + WIDE_QB - 1) / WIDE_QB;
+  const int nkBlk = (n + BK - 1) / BK;
+  if (stride < nkBlk * BK || nkBlk > MAX_NK_BLK || NK_KEEP_T >= nkBlk) return false;
+
+  const size_t Wd = (size_t)heads * D_HEAD;
+  const size_t posStride = 4 * Wd;
+  const size_t rowStride = (size_t)n * posStride;
+  const size_t outRowStride = trOut ? Wd : (size_t)n * Wd;
+  const size_t outPosStride = trOut ? rows * Wd : Wd;
+  if ((rowStride & 7) != 0 || (posStride & 7) != 0 || (outRowStride & 7) != 0 || (outPosStride & 7) != 0) return false;
+
+  const int B = (int)rows;
+  const int G = (B + WIDE_RB - 1) / WIDE_RB;
+  const bool retained = LF_SPARSE_GRID80_WIDE_REUSE_BIAS &&
+                        reuse && reuse->storage == metaBuf && reuse->capacity >= rows;
+  const size_t metaRows = retained ? reuse->capacity : rows;
+  const MetaLayout m = layoutWideSafe(n, metaRows, heads, NK_KEEP_T);
+  char* base = static_cast<char*>(metaBuf);
+  half* Q_env = reinterpret_cast<half*>(base + m.offQblk);
+  uint8_t* q_bad = reinterpret_cast<uint8_t*>(base + m.offQrad);
+  half* K_env = reinterpret_cast<half*>(base + m.offKblk);
+  uint8_t* k_bad = reinterpret_cast<uint8_t*>(base + m.offKrad);
+  float* b_qavg = reinterpret_cast<float*>(base + m.offBlse);
+  float* b_qmax = reinterpret_cast<float*>(base + m.offBmean);
+  int32_t* BlkIdx = reinterpret_cast<int32_t*>(base + m.offBidx);
+
+  wide_safe_pool_qk_k<<<dim3((unsigned)nqBlk, (unsigned)(G * heads)), 128, 0, stream>>>(
+      qkvg, Q_env, q_bad, K_env, k_bad, B, n, heads, nqBlk, nkBlk);
+  if (!retained || !reuse->ready) {
+    wide_safe_agg_bias_k<<<dim3((unsigned)nqBlk, (unsigned)heads), 128, 0, stream>>>(
+        bias, b_qavg, b_qmax, n, stride, nqBlk, nkBlk);
+  }
+  wide_safe_topk_k<NK_KEEP_T><<<dim3((unsigned)((nqBlk + 3) / 4), (unsigned)(G * heads)), 128, 0, stream>>>(
+      Q_env, q_bad, K_env, k_bad, b_qavg, b_qmax, BlkIdx, pvOvf, floor, heads, nqBlk, nkBlk, scale);
+
+#if LF_SPARSE_GRID80_WIDE_S32 == 1
+  if ((NK_KEEP_T == WIDE_NK_KEEP || NK_KEEP_T == WIDE_NK_LONG) && sparsegrid80_s32::useS32Flash()) {
+    if constexpr (std::is_same_v<OT, half>) {
+      return sparsegrid80_s32::launchFlashHalf(
+          qkvg, bias, stride, BlkIdx, out, n, heads, scale,
+          rows, rowStride, posStride, outRowStride, outPosStride,
+          NK_KEEP_T, LF_SPARSE_GRID80_WIDE_HYB_EXP, pvOvf, stream);
+    } else {
+      return sparsegrid80_s32::launchFlashBf16(
+          qkvg, bias, stride, BlkIdx, out, n, heads, scale,
+          rows, rowStride, posStride, outRowStride, outPosStride,
+          NK_KEEP_T, LF_SPARSE_GRID80_WIDE_HYB_EXP, pvOvf, stream);
+    }
+  }
+#endif
+
+  size_t per = (size_t)(65535 / heads) * 2;
+  per &= ~(size_t)(WIDE_RB - 1);
+  if (per == 0) per = WIDE_RB;
+  for (size_t at = 0; at < rows; at += per) {
+    const size_t r = (rows - at < per) ? (rows - at) : per;
+    const size_t gOff = (at / WIDE_RB) * (size_t)heads * nqBlk * NK_KEEP_T;
+    const dim3 grid((unsigned)nqBlk, (unsigned)(heads * ((r + 1) / 2)));
+    if constexpr (std::is_same_v<OT, half>) {
+      sparseFlash80K<half, NK_KEEP_T, LF_SPARSE_GRID80_WIDE_HYB_EXP><<<grid, 128, WIDE_SMEM_BYTES, stream>>>(
+          qkvg + at * rowStride, bias, stride, BlkIdx + gOff, out + at * outRowStride,
+          n, heads, scale, r, rowStride, posStride, outRowStride, outPosStride, pvOvf);
+    } else {
+      sparseFlash80K<__nv_bfloat16, NK_KEEP_T, LF_SPARSE_GRID80_WIDE_HYB_EXP><<<grid, 128, WIDE_SMEM_BYTES, stream>>>(
+          qkvg + at * rowStride, bias, stride, BlkIdx + gOff, out + at * outRowStride,
+          n, heads, scale, r, rowStride, posStride, outRowStride, outPosStride, pvOvf);
+    }
+  }
+  return true;
+}
+
+template <class OT>
+inline bool launchWideSafeImpl(const half* qkvg, const half* bias, int stride, OT* out,
+                               int n, int heads, size_t rows, float scale, bool trOut,
+                               int nkKeep, const sg80_wide_safe::ChainFloorSpec& floor,
+                               void* metaBuf, unsigned* pvOvf, cudaStream_t stream,
+                               const WideBiasReuse* reuse) {
+  if (nkKeep == 16) {
+    return launchWideSafeForK<OT, 16>(qkvg, bias, stride, out, n, heads, rows, scale, trOut,
+                                      floor, metaBuf, pvOvf, stream, reuse);
+  }
+  if (nkKeep == 24) {
+    return launchWideSafeForK<OT, 24>(qkvg, bias, stride, out, n, heads, rows, scale, trOut,
+                                      floor, metaBuf, pvOvf, stream, reuse);
+  }
+  return false;
+}
+#endif  // LF_SPARSE_GRID80_WIDE_SAFE != 0
+
 template <class OT>
 inline bool launchWideImpl(const half* qkvg, const half* bias, int stride, OT* out,
                            int n, int heads, size_t rows, float scale, bool trOut,
@@ -5104,6 +5858,113 @@ bool launchWideBf16(const half* qkvg, const half* bias, int stride, __nv_bfloat1
   return false;
 #endif
 }
+
+#if LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+bool wideSafeReady() {
+#if LF_SPARSE_GRID80_WIDE_SM80
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  // Lock-free per-device cache (0 = uninit, 1 = disabled, 2 = ready); zero mutexes.
+  static std::atomic<int> devState[64]{};
+  if (dev < 64) {
+    const int cached = devState[dev].load(std::memory_order_acquire);
+    if (cached != 0) return cached == 2;
+  }
+  int major = -1, minor = -1, maxSmemOptIn = 0, perSm = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&maxSmemOptIn, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    if (dev < 64) devState[dev].store(1, std::memory_order_release);
+    return false;
+  }
+  const int cc = major * 10 + minor;
+  if (!sg80_wide_safe::archEligible(cc)) {
+    if (dev < 64) devState[dev].store(1, std::memory_order_release);
+    return false;
+  }
+  auto imgOk = [](const cudaFuncAttributes& a) {
+    const int sm = a.binaryVersion > 0 ? a.binaryVersion : a.ptxVersion;
+    return a.ptxVersion >= 80 && a.numRegs > 4 && sg80_wide_safe::archEligible(sm);
+  };
+  cudaFuncAttributes aP{}, aA{}, aT16{}, aT24{};
+  bool ok =
+      cudaFuncGetAttributes(&aP, wide_safe_pool_qk_k) == cudaSuccess && imgOk(aP) &&
+      cudaFuncGetAttributes(&aA, wide_safe_agg_bias_k) == cudaSuccess && imgOk(aA) &&
+      cudaFuncGetAttributes(&aT16, wide_safe_topk_k<16>) == cudaSuccess && imgOk(aT16) &&
+      cudaFuncGetAttributes(&aT24, wide_safe_topk_k<24>) == cudaSuccess && imgOk(aT24);
+
+  bool useS32 = false;
+#if LF_SPARSE_GRID80_WIDE_S32 == 1
+  if (ok && cc == 86 &&
+      ((WIDE_NK_KEEP == 16 && WIDE_NK_LONG == 24) || (WIDE_NK_KEEP == 24 && WIDE_NK_LONG == 16)) &&
+      sparsegrid80_s32::ready(cc, WIDE_NK_KEEP, WIDE_NK_LONG, LF_SPARSE_GRID80_WIDE_HYB_EXP)) {
+    useS32 = sparsegrid80_s32::useS32Flash();
+  }
+#endif
+  if (ok && !useS32) {
+    ok = (size_t)maxSmemOptIn >= WIDE_SMEM_BYTES && (size_t)perSm >= 2 * WIDE_SMEM_BYTES;
+    cudaFuncAttributes aH16{}, aB16{}, aH24{}, aB24{};
+    ok = ok &&
+        cudaFuncGetAttributes(&aH16, sparseFlash80K<half, 16, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
+        cudaFuncGetAttributes(&aB16, sparseFlash80K<__nv_bfloat16, 16, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
+        cudaFuncGetAttributes(&aH24, sparseFlash80K<half, 24, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
+        cudaFuncGetAttributes(&aB24, sparseFlash80K<__nv_bfloat16, 24, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
+        wideSelectorImage(aH16) && wideSelectorImage(aB16) &&
+        wideSelectorImage(aH24) && wideSelectorImage(aB24);
+    if (ok) {
+      ok = cudaFuncSetAttribute(sparseFlash80K<half, 16, LF_SPARSE_GRID80_WIDE_HYB_EXP>,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)WIDE_SMEM_BYTES) == cudaSuccess &&
+           cudaFuncSetAttribute(sparseFlash80K<__nv_bfloat16, 16, LF_SPARSE_GRID80_WIDE_HYB_EXP>,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)WIDE_SMEM_BYTES) == cudaSuccess &&
+           cudaFuncSetAttribute(sparseFlash80K<half, 24, LF_SPARSE_GRID80_WIDE_HYB_EXP>,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)WIDE_SMEM_BYTES) == cudaSuccess &&
+           cudaFuncSetAttribute(sparseFlash80K<__nv_bfloat16, 24, LF_SPARSE_GRID80_WIDE_HYB_EXP>,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)WIDE_SMEM_BYTES) == cudaSuccess;
+    }
+  }
+  if (!ok) (void)cudaGetLastError();
+  if (dev < 64) devState[dev].store(ok ? 2 : 1, std::memory_order_release);
+  return ok;
+#else
+  return false;
+#endif
+}
+
+bool launchWideSafeF16(const half* qkvg, const half* bias, int stride, half* out,
+                       int n, int heads, size_t rows, float scale, bool trOut,
+                       int nkKeep, const sg80_wide_safe::ChainFloorSpec& floor,
+                       void* metaBuf, unsigned* pvOvf, cudaStream_t stream,
+                       const WideBiasReuse* reuse) {
+#if LF_SPARSE_GRID80_WIDE_SM80
+  return launchWideSafeImpl<half>(qkvg, bias, stride, out, n, heads, rows, scale, trOut,
+                                  nkKeep, floor, metaBuf, pvOvf, stream, reuse);
+#else
+  (void)qkvg; (void)bias; (void)stride; (void)out; (void)n; (void)heads; (void)rows;
+  (void)scale; (void)trOut; (void)nkKeep; (void)floor; (void)metaBuf; (void)pvOvf; (void)stream; (void)reuse;
+  return false;
+#endif
+}
+
+bool launchWideSafeBf16(const half* qkvg, const half* bias, int stride, __nv_bfloat16* out,
+                        int n, int heads, size_t rows, float scale, bool trOut,
+                        int nkKeep, const sg80_wide_safe::ChainFloorSpec& floor,
+                        void* metaBuf, unsigned* pvOvf, cudaStream_t stream,
+                        const WideBiasReuse* reuse) {
+#if LF_SPARSE_GRID80_WIDE_SM80
+  return launchWideSafeImpl<__nv_bfloat16>(qkvg, bias, stride, out, n, heads, rows, scale, trOut,
+                                           nkKeep, floor, metaBuf, pvOvf, stream, reuse);
+#else
+  (void)qkvg; (void)bias; (void)stride; (void)out; (void)n; (void)heads; (void)rows;
+  (void)scale; (void)trOut; (void)nkKeep; (void)floor; (void)metaBuf; (void)pvOvf; (void)stream; (void)reuse;
+  return false;
+#endif
+}
+#endif
 
 bool ready() {
   cudaFuncAttributes a{};

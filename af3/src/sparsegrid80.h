@@ -200,8 +200,23 @@
 #ifndef LF_SPARSE_GRID80_LONG_K
 #define LF_SPARSE_GRID80_LONG_K 256
 #endif
+#ifndef LF_SPARSE_GRID80_WIDE_SAFE
+#define LF_SPARSE_GRID80_WIDE_SAFE 0
+#endif
+#if LF_SPARSE_GRID80_WIDE_SAFE != 0 && LF_SPARSE_GRID80_WIDE_SAFE != 1
+#error "LF_SPARSE_GRID80_WIDE_SAFE must be 0 or 1"
+#endif
+#ifndef LF_SPARSE_GRID80_WIDE_SAFE_ENV
+#define LF_SPARSE_GRID80_WIDE_SAFE_ENV 0
+#endif
+#if LF_SPARSE_GRID80_WIDE_SAFE_ENV != 0 && LF_SPARSE_GRID80_WIDE_SAFE_ENV != 1
+#error "LF_SPARSE_GRID80_WIDE_SAFE_ENV must be 0 or 1"
+#endif
 
 #if LF_SPARSE_GRID80
+#if LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+#include "sg80_wide_safe.h"
+#endif
 #include "sparsegrid80_long_common.h"
 #include <cstddef>
 #include <cstdint>
@@ -606,5 +621,64 @@ inline bool launchWide(const half* qkvg, const half* bias, int stride, OT* out,
     return launchWideBf16(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream, reuse);
   }
 }
+#if LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+inline MetaLayout layoutWideSafe(int n, size_t rows, int heads, int nkKeep) {
+  const auto l = sg80_wide_safe::safeBufLayout(n, rows, heads, nkKeep);
+  MetaLayout m{};
+  m.offQblk  = l.offQenv;
+  m.offQrad  = l.offQbad;
+  m.offKblk  = l.offKenv;
+  m.offKrad  = l.offKbad;
+  m.offBlse  = l.offBqavg;
+  m.offBmean = l.offBqmax;
+  m.offBpm   = 0u;
+  m.offBidx  = l.offBidx;
+  m.totalBytes = l.totalBytes;
+  return m;
+}
+inline size_t metaBytesWideSafe(int n, size_t rows, int heads, int nkKeep) {
+  return layoutWideSafe(n, rows, heads, nkKeep).totalBytes;
+}
+inline size_t groupBytesWideSafe(int n, int heads, int nkKeep) {
+  return metaBytesWideSafe(n, WIDE_RB, heads, nkKeep) - metaBytesWideSafe(n, 0, heads, nkKeep);
+}
+inline size_t bytesPerRowWideSafe(int n, int heads, int nkKeep) {
+  return (groupBytesWideSafe(n, heads, nkKeep) + WIDE_RB - 1) / WIDE_RB;
+}
+inline size_t fixedBytesWideSafe(int n, int heads, int nkKeep) {
+  return metaBytesWideSafe(n, 0, heads, nkKeep) + groupBytesWideSafe(n, heads, nkKeep);
+}
+
+// True iff compiled binary has sm_80/sm_86 safe wide selector + sparseFlash80K device code
+// and dynamic SMEM opt-in is configured on the active device. Call outside capture.
+bool wideSafeReady();
+
+bool launchWideSafeF16(const half* qkvg, const half* bias, int stride, half* out,
+                       int n, int heads, size_t rows, float scale, bool trOut,
+                       int nkKeep, const sg80_wide_safe::ChainFloorSpec& floor,
+                       void* metaBuf, unsigned* pvOvf, cudaStream_t stream,
+                       const WideBiasReuse* reuse = nullptr);
+bool launchWideSafeBf16(const half* qkvg, const half* bias, int stride, __nv_bfloat16* out,
+                        int n, int heads, size_t rows, float scale, bool trOut,
+                        int nkKeep, const sg80_wide_safe::ChainFloorSpec& floor,
+                        void* metaBuf, unsigned* pvOvf, cudaStream_t stream,
+                        const WideBiasReuse* reuse = nullptr);
+
+template <class OT>
+inline bool launchWideSafe(const half* qkvg, const half* bias, int stride, OT* out,
+                           int n, int heads, size_t rows, float scale, bool trOut,
+                           int nkKeep, const sg80_wide_safe::ChainFloorSpec& floor,
+                           void* metaBuf, unsigned* pvOvf, cudaStream_t stream,
+                           const WideBiasReuse* reuse = nullptr) {
+  static_assert(std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>, "OT must be half or __nv_bfloat16");
+  if constexpr (std::is_same_v<OT, half>) {
+    return launchWideSafeF16(qkvg, bias, stride, out, n, heads, rows, scale, trOut,
+                             nkKeep, floor, metaBuf, pvOvf, stream, reuse);
+  } else {
+    return launchWideSafeBf16(qkvg, bias, stride, out, n, heads, rows, scale, trOut,
+                              nkKeep, floor, metaBuf, pvOvf, stream, reuse);
+  }
+}
+#endif
 }  // namespace sparsegrid80
 #endif

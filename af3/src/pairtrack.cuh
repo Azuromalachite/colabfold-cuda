@@ -5543,6 +5543,23 @@ struct GridWideBias {
     nextRow = r0 + rows;
     return reuse.ready;
   }
+#if LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+  template<class OT>
+  bool launchSafe(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads,
+                  size_t step, size_t r0, size_t rows, float scale, bool trOut,
+                  int nkKeep, const sg80_wide_safe::ChainFloorSpec& floor) {
+    if (r0 != nextRow) reuse = {};
+    const size_t capacity = reuse.layoutRows(rows);
+    char* meta = scratch<char>("grid.sp.meta", sparsegrid80::metaBytesWideSafe(n, capacity, heads, nkKeep));
+    if (LF_SPARSE_GRID80_WIDE_REUSE_BIAS && step < (size_t)n &&
+        (SCRATCH_NS || !SHARED_SLOT.count("grid.sp.meta"))) reuse.retain(meta, capacity);
+    else reuse = {};
+    reuse.ready = sparsegrid80::launchWideSafe<OT>(qkvg, bias, stride, out, n, heads, rows, scale, trOut,
+                                                   nkKeep, floor, meta, fl90::pvOvfDev(), STREAM, &reuse);
+    nextRow = r0 + rows;
+    return reuse.ready;
+  }
+#endif
 };
 #endif
 
@@ -7493,6 +7510,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     perRow += spWidePerRow;
     spWideFixed = sparsegrid80::fixedBytesWide(n, heads);
   }
+#if LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+  const bool spWideSafe = !spWide && std::is_same_v<T, half> && lfmath::allowApprox() && !wide8 && PAIR16 && !outBias &&
+                          (!tr || RESIDUAL_UNTRANSPOSED || LF_GRID_DIRECT) &&
+                          MASK_ALL_ONES && !GRID_JOIN.want && !mg::splitting(pair) &&
+                          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                          sg80_wide_safe::eligibleCall(ccOf(), n, C, heads, D, (size_t)n, pre.c_str());
+  if (spWideSafe) {
+    spWidePerRow = sparsegrid80::bytesPerRowWideSafe(n, heads, sg80_wide_safe::STATE.nkKeep);
+    perRow += spWidePerRow;
+    spWideFixed = sparsegrid80::fixedBytesWideSafe(n, heads, sg80_wide_safe::STATE.nkKeep);
+  }
+#endif
 #endif
 #if LF_SPARSE_GRID80_D64 && defined(LF_AF3_MAIN_TU)
   const bool spD64 = std::is_same_v<T, half> && lfmath::allowApprox() && !wide8 && PAIR16 && !outBias &&
@@ -7594,6 +7623,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     }
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
     if (spWide && R < (size_t)n && R > (size_t)sparsegrid80::WIDE_RB) R -= R % sparsegrid80::WIDE_RB;
+#if LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+    if (spWideSafe && R < (size_t)n && R > (size_t)sparsegrid80::WIDE_RB) R -= R % sparsegrid80::WIDE_RB;
+#endif
 #endif
 #if LF_SPARSE_GRID80_D64 && defined(LF_AF3_MAIN_TU)
     if (spD64 && R < (size_t)n && R > (size_t)sparsegrid80_d64::D64_RB) R -= R % sparsegrid80_d64::D64_RB;
@@ -7752,11 +7784,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
   GridWideBias gridWideBias;
+#if LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+  size_t sg80SafeChunks = 0, sg80SafeSparseChunks = 0;
+#endif
 #endif
 #if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
   bool deadPComputed = false, deadPUnavailable = false;
 #endif
   for (size_t r0 = glo, rows; r0 < (size_t)ghi; r0 += rows) {
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0) && defined(LF_AF3_MAIN_TU)
+    ++sg80SafeChunks;
+#endif
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
     flash_d16_sp::STATE.row0 = (int)r0;
 #endif
@@ -8605,6 +8643,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             directDone = true;
           }
         }
+#if LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+        if (!directDone && spWideSafe && !m && (R >= (size_t)n || R % sparsegrid80::WIDE_RB == 0) &&
+            (r0 % sparsegrid80::WIDE_RB == 0) && (rows % sparsegrid80::WIDE_RB == 0 || r0 + rows == (size_t)ghi) &&
+            sg80_wide_safe::eligibleCall(ccOf(), n, C, heads, D, rows, pre.c_str())) {
+          if (gridWideBias.launchSafe(qkvgOut, bias, stride, g16, n, heads, R, r0, rows, scale, trOut,
+                                      sg80_wide_safe::STATE.nkKeep, sg80_wide_safe::STATE.chainFloor)) {
+            fl90::PV_HACC_USED = true;
+            CK(cudaGetLastError());
+            directDone = true;
+            ++sg80SafeSparseChunks;
+          }
+        }
+#endif
 #endif
 #if LF_SPARSE_GRID80_D64 && defined(LF_AF3_MAIN_TU)
         if (!directDone && spD64 && !m && (R >= (size_t)n || R % sparsegrid80_d64::D64_RB == 0) &&
@@ -8893,6 +8944,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     if (outBias) launchAddBiasK(o, outBias, prs, C);
     WITH_PAIR_T(addGridK<PT, float><<<blocks(prs * C / 4), 256, 0, STREAM>>>(into(pair), o, n, C, r0, rows, tr && !RESIDUAL_UNTRANSPOSED));
   }
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0) && defined(LF_AF3_MAIN_TU)
+  if (sg80_wide_safe::STATE.active) {
+    if (sg80SafeSparseChunks > 0 && sg80SafeSparseChunks == sg80SafeChunks) {
+      sg80_wide_safe::recordSparse(capturingNow());
+    } else if (sg80_wide_safe::isPairformerBlock(pre.c_str())) {
+      sg80_wide_safe::recordDensePairformer(capturingNow());
+    } else {
+      sg80_wide_safe::recordDenseOther(capturingNow());
+    }
+  }
+#endif
 #if LF_GRID90_STREAM_WHOLE_MODELS
   const bool g90StreamRelease = g90Whole && streamNorm && !GRID_JOIN.want;
 #else

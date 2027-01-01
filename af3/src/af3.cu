@@ -810,6 +810,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
     flash_d16_sp::resetJobState();
 #endif
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+    sg80_wide_safe::resetState();
+#endif
 #if LF_FL_SP_128TILE != 0
     fl90::SP128_ALLOWED = false;
     fl90::sp128::meta().resetJobFlags();
@@ -978,6 +981,9 @@ static int foldMain(int argc, char** argv) {
   bool seerD64H8Model = false;
 #endif
 #endif
+#endif
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+  sg80_wide_safe::Model sg80WideSafeModel = sg80_wide_safe::Model::None;
 #endif
   {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
@@ -1316,6 +1322,11 @@ static int foldMain(int argc, char** argv) {
     sparsegrid80::WIDE_ON = sparseAllowed() && wideFixed && sparsegrid80::wideReady();
 #endif
     if (sparsegrid80::WIDE_ON) (void)fl90::pvOvfDev();
+#if LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+    sg80WideSafeModel = sg80_wide_safe::enabled()
+        ? sg80_wide_safe::classifyModel(m.c_str())
+        : sg80_wide_safe::Model::None;
+#endif
 #if LF_SPARSE_GRID80_LONG
     const bool wideLongAllowed = sparseAllowed() && approxAllowed(2) && lfmath::allowApprox() &&
                                  !proc().f32 && ccOf() == 80 && sparsegrid80::wideLongEnvEnabled();
@@ -2585,6 +2596,52 @@ static int foldMain(int argc, char** argv) {
       ~D64PassGuard() { if (on) sparsegrid80_d64::setPassConfig(false, STREAM); }
     } d64PassGuard{sparsegrid80_d64::ON};
 #endif
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+    bool sg80WideSafeJob = false;
+    sg80_wide_safe::JobScope sg80WideSafeScope(sg80_wide_safe::traceEnabled());
+    if (sg80WideSafeModel != sg80_wide_safe::Model::None) {
+      sg80_wide_safe::JobGate g{};
+      g.model = sg80WideSafeModel;
+      g.runtimeOn = sg80_wide_safe::enabled();
+      g.fast = fast;
+      g.f32 = proc().f32;
+      g.cc = ccOf();
+      g.allowApprox = lfmath::allowApprox();
+      g.approx2 = approxAllowed(2);
+      g.spatt = sparseAllowed();
+      g.stockWideOn = sparsegrid80::WIDE_ON;
+      g.n = t.n;
+      g.C = t.C;
+      g.pairHeads = M.has("trunk.pairformerBlocks.0.pairAttention1.heads")
+          ? (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.heads") : 0;
+      g.pairDim = M.has("trunk.pairformerBlocks.0.pairAttention1.dimension")
+          ? (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.dimension") : 0;
+      g.sharded = sharded(t);
+      g.recycleTolerance = recycleTolerance;
+      g.pvHaccOff = fl90::PV_HACC_OFF;
+      g.pvHaccHold = fl90::PV_HACC_HOLD;
+      g.lastPass = lastPass;
+      g.hasAsymId = M.has("batch.asymId");
+      g.asymLen = g.hasAsymId ? M.len("batch.asymId") : 0u;
+      g.ready = g.fast && !g.f32 && g.spatt && g.approx2 && g.allowApprox && !g.stockWideOn &&
+                sg80_wide_safe::archEligible(g.cc) && sparsegrid80::wideSafeReady();
+      if (sg80_wide_safe::jobEligible(g)) {
+        // Complete all potentially throwing host ops & pre-allocations BEFORE noexcept TLS commit.
+        const auto localFloor = sg80_wide_safe::buildChainFloor(M.i("batch.asymId"), t.n);
+        const int localNkKeep = sg80_wide_safe::chooseNkKeep(t.n, localFloor);
+        if (localNkKeep > 0) {
+          (void)fl90::pvOvfDev();  // allocate overflow slot before graph capture
+          static LF_TLS bool sg80SafeHooked = false;
+          if (!sg80SafeHooked) {
+            FORGET_HOOKS.push_back([] { sg80_wide_safe::resetState(); });
+            sg80SafeHooked = true;
+          }
+          sg80_wide_safe::beginJob(sg80WideSafeModel, t.n, g.pairHeads, localNkKeep, localFloor);
+          sg80WideSafeJob = sg80_wide_safe::STATE.active;
+        }
+      }
+    }
+#endif
 #if LF_TRILSE16
     trilse16::clearChainFloor();
     struct TriLse16Guard {
@@ -2783,6 +2840,19 @@ static int foldMain(int argc, char** argv) {
         flash_d16_sp::STATE.passActive = wantFlashD16Sp;
       }
 #endif
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+      const bool wantSg80Safe = sg80WideSafeJob && sg80_wide_safe::passEligible(pass, lastPass);
+      if (pass == 0) {
+        sg80_wide_safe::setPassActive(wantSg80Safe);
+      } else if (wantSg80Safe != sg80_wide_safe::STATE.passActive) {
+        if (trunkGraph) {
+          CK(cudaGraphExecDestroy(trunkGraph));
+          trunkGraph = nullptr;
+          sg80_wide_safe::onGraphDestroy();
+        }
+        sg80_wide_safe::setPassActive(wantSg80Safe);
+      }
+#endif
       opm0::pass(t, pass, lastPass);
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
@@ -2832,6 +2902,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
           (flashD16SpJob && !trunkGraph && pass == lastPass) ||
 #endif
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+          (sg80WideSafeJob && !trunkGraph && pass == lastPass) ||
+#endif
           // (and from 192 tokens to 255 the first three passes, with 7 recycles or more: a pass's kernels there outlast
           // the launches that queue them, so three eager passes leave the GPU enough queued work to hide the capture and
           // instantiation below - ~8 ms of host time that left the GPU idle after one. OpenBind-0 on an H100 at 200
@@ -2846,21 +2919,25 @@ static int foldMain(int argc, char** argv) {
         if (fast && t.C == 256) glu256_80::prepare();
 #endif
         pdlClearPack();
-#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
         cudaGraph_t g = nullptr;
         {
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
           seer_wide_safe::CaptureScope wideSafeCap;
+#endif
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+          sg80_wide_safe::CaptureScope sg80SafeCap;
+#endif
           g = lfCaptureJobGraph(STREAM, [&] { recyclePass(); });
         }
-#else
-        cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { recyclePass(); });
-#endif
         const cudaError_t made = cudaGraphInstantiate(&trunkGraph, g, 0);
         CK(cudaGraphDestroy(g));
         if (made == cudaErrorMemoryAllocation && !shardGraph) {     // (room for the pass's buffers, but not for its graph too)
           cudaGetLastError(); trunkGraph = nullptr; graphRefused = true;
 #if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
           seer_wide_safe::onGraphDestroy();
+#endif
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+          sg80_wide_safe::onGraphDestroy();
 #endif
           t.pass = pass;     // (the capture advanced it, and ran nothing)
           recyclePass(); afterPass(pass); if (converged(pass)) break; continue;
@@ -2870,6 +2947,9 @@ static int foldMain(int argc, char** argv) {
       CK(cudaGraphLaunch(trunkGraph, STREAM));
 #if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
       seer_wide_safe::onGraphLaunch();
+#endif
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+      sg80_wide_safe::onGraphLaunch();
 #endif
       afterPass(pass); if (converged(pass)) break;
     }
@@ -2899,6 +2979,10 @@ static int foldMain(int argc, char** argv) {
     if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
 #endif
     CK(cudaDeviceSynchronize());
+#if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_SAFE != 0 && (!defined(LF_AF2_ONLY) || LF_AF2_ONLY == 0)
+    sg80_wide_safe::onGraphDestroy();
+    sg80WideSafeScope.finish();
+#endif
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
 #if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
     wideSafeScope.finish();
