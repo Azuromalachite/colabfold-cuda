@@ -1468,7 +1468,9 @@ inline void transitionHalf(const float* x, const half* xh, float* out, size_t ro
       linearPre<half>(reinterpret_cast<const half*>(g), w3h, out + r0 * Co, r, I, Co, residual ? 1.f : 0.f, 0, 64.f);
       continue;
     }
-    if (!h12) h12 = scratch<half>("be2.tr.h12", std::min(rows, chunk) * 2 * I);
+    // A final partial chunk may be the only one below the fused kernel’s 64-row floor.
+    // Every following chunk is at most this large.
+    if (!h12) h12 = scratch<half>("be2.tr.h12", r * 2 * I);
 #endif
     {
       const float one = 1.f, zero = 0.f;

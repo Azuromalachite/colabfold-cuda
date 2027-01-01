@@ -10,6 +10,10 @@
 #if LF_BE2_S2Q_SM90 != 0 && LF_BE2_S2Q_SM90 != 1
 #error "LF_BE2_S2Q_SM90 must be 0 or 1"
 #endif
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BE2_S2Q_SM90
+#undef LF_BE2_S2Q_SM90
+#define LF_BE2_S2Q_SM90 0
+#endif
 
 namespace be2_s2q90 {
 

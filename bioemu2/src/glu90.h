@@ -11,6 +11,10 @@
 #if LF_BE2_GLU_SM90 != 0 && LF_BE2_GLU_SM90 != 1
 #error "LF_BE2_GLU_SM90 must be 0 or 1"
 #endif
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BE2_GLU_SM90
+#undef LF_BE2_GLU_SM90
+#define LF_BE2_GLU_SM90 0
+#endif
 
 #if LF_BE2_GLU_SM90
 #ifndef LF_BE2_GLU_SM90_ENV

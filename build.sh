@@ -1163,7 +1163,8 @@ for port in "${ports[@]}"; do
         af3:glu90_tu.cu|af3:goutw90_tu.cu|af3:msapwa90_tu.cu|af3:st90_tu.cu|af3:tin90_tu.cu|\
         af2:colattn90_tu.cu|af2:colfp8_90_tu.cu|af2:msa_attn90_tu.cu|af2:msa_colpack90_tu.cu|\
         af2:msa_rowqkvg90_tu.cu|af2:msatr90_3wg_tu.cu|af2:opm90_af2_tu.cu|af2:qkvg90_tu.cu|af2:rowfp8_90_tu.cu|\
-        af3:trioutin16_tu.cu|af3:glu90_wide.cu|af3:ofold_moe90_tu.cu|bioemu2:tokattn90_tu.cu|ef2:ef2gemm90_tu.cu|ef2:pass90_tu.cu|ef2:trioutin16_tu.cu)
+        af3:trioutin16_tu.cu|af3:glu90_wide.cu|af3:ofold_moe90_tu.cu|bioemu2:tokattn90_tu.cu|bioemu2:s2q90_tu.cu|bioemu2:glu90_tu.cu|\
+        ef2:ef2gemm90_tu.cu|ef2:pass90_tu.cu|ef2:trioutin16_tu.cu)
           [ -z "$omit_h90_attn" ] || continue ;;
         af3:mpfa12_tu.cu|af3:mx8diff12_tu.cu|af3:mx8diff2_12_tu.cu|af3:mx8glu3_12_tu.cu|\
         af3:mx8gout12_tu.cu|af3:mx8grid12_tu.cu|af3:mx8hyb12_tu.cu|af3:mx8touttin12_tu.cu|\

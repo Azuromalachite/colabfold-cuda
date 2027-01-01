@@ -345,14 +345,16 @@ bool streamIsCapturing(cudaStream_t stream) {
   return st != cudaStreamCaptureStatusNone;
 }
 
-bool probeKernelPtx(const void* fn) {
+bool probeKernelPtx(const void* fn, bool marker = false) {
   cudaFuncAttributes attr{};
   const cudaError_t err = cudaFuncGetAttributes(&attr, fn);
   if (err != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
-  return attr.binaryVersion >= 90 || attr.ptxVersion >= 90;
+  // The bound is present only in this unit’s sm_90a image. A generic
+  // sm_90 image reports the same version but its kernel bodies trap.
+  return attr.binaryVersion == 90 && (!marker || attr.maxThreadsPerBlock == 32);
 }
 
 bool configureKernelSmem(const void* fn, size_t smemBytes) {
@@ -394,7 +396,7 @@ bool initDeviceReady(bool capturing) {
   // Strictly Hopper (sm_90 / sm_90a): WGMMA instructions are Hopper-specific.
   bool ok = (major == 9 && minor == 0) &&
             ((size_t)maxSmem >= S2Q90_SMEM_BYTES) &&
-            probeKernelPtx(reinterpret_cast<const void*>(s2q90ProbeK)) &&
+            probeKernelPtx(reinterpret_cast<const void*>(s2q90ProbeK), true) &&
             probeKernelPtx(reinterpret_cast<const void*>(packW12Atom90FromF32K)) &&
             configureKernelSmem(reinterpret_cast<const void*>(s2q90PipeK), S2Q90_SMEM_BYTES);
 
