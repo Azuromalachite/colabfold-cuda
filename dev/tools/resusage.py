@@ -91,6 +91,12 @@ class Error(Exception):
 
 
 _ANON_START = "_GLOBAL__N__"
+# nvcc also derives host-side component names from its temporary file:
+# tmpxft_<hex8>_<hex8>_<n>_<basename>_cpp1_ii_<hex8>.  Those three hex groups move
+# between builds of identical source exactly as the anonymous-namespace hashes do -
+# HOMIE measured them among the 304 phantoms on #2226 - while <basename> does not and
+# is what tells two translation units apart.  Same treatment, same reason.
+_TU_START = "tmpxft_"
 # Only the hashes move between builds; the translation unit's name inside the component
 # does not, and it is what tells two anonymous namespaces apart.  Replacing the whole
 # component with one token merges a kernel of the same name in a DIFFERENT TU - ORBIT's
@@ -114,7 +120,7 @@ def normalise(name):
     and a component is replaced only when it begins with _GLOBAL__N__.  Anything that
     does not parse as a component sequence is returned unchanged.
     """
-    if _ANON_START not in name:
+    if _ANON_START not in name and _TU_START not in name:
         return name
     out = []
     i = 0
@@ -132,7 +138,7 @@ def normalise(name):
             out.append(name[i:])
             break
         part = name[j:end]
-        if part.startswith(_ANON_START):
+        if part.startswith(_ANON_START) or part.startswith(_TU_START):
             out.append(name[i:j] + _HASH.sub(_HASH_AS, part))
         else:
             out.append(name[i:end])
@@ -333,6 +339,14 @@ def run(argv, stdout=None, stderr=None):
 
     failed = False
     if args.compare:
+        if not selected[0] and not selected[1]:
+            # Two empty sides match, and "identical" is the one answer that cannot be
+            # wrong - which is what makes it worthless.  HOMIE hit this while testing
+            # this tool: a run that passed extracted name lists instead of dumps found
+            # no records and reported 0 differences.  Neither a pass nor a failure.
+            print("resusage: nothing to compare; neither side holds a kernel"
+                  " (wrong input, or --match selected none)", file=stderr)
+            return 2
         result = {
             "compare": compare(selected[0], selected[1]),
             "counts": {"before": len(selected[0]), "after": len(selected[1])},

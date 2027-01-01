@@ -311,5 +311,70 @@ class AnonymousNamespaceNames(unittest.TestCase):
         self.assertEqual(len(d["only_after"]), 1)
 
 
+
+def _tu(h1, h2, h3, base):
+    """One nvcc temporary-file component, with a true Itanium length prefix."""
+    c = "tmpxft_%s_%s_6_%s_cpp1_ii_%s" % (h1, h2, base, h3)
+    return "_ZN%d%s3barEv" % (len(c), c)
+
+
+TU_A = _tu("0000a1b2", "00000000", "deadbeef", "foo")
+TU_B = _tu("ffff9999", "11111111", "cafebabe", "foo")   # same TU, rebuilt
+TU_C = _tu("0000a1b2", "00000000", "deadbeef", "bar")   # a different TU
+
+
+class TemporaryFileNames(unittest.TestCase):
+    """nvcc's tmpxft_ components move between builds exactly as the anonymous
+    namespace hashes do.  HOMIE measured them among the 304 phantom differences
+    on #2226, and the first fix there handled only _GLOBAL__N__."""
+
+    def test_two_builds_of_one_unit_agree(self):
+        self.assertEqual(resusage.normalise(TU_A), resusage.normalise(TU_B))
+
+    def test_two_different_units_still_differ(self):
+        self.assertNotEqual(resusage.normalise(TU_A), resusage.normalise(TU_C))
+
+    def test_the_unit_name_survives(self):
+        self.assertIn("_6_foo_", resusage.normalise(TU_A))
+
+    def test_the_mangled_length_prefix_stays_true(self):
+        out = resusage.normalise(TU_A)
+        body = out[len("_ZN"):]
+        digits = ""
+        while body and body[0].isdigit():
+            digits, body = digits + body[0], body[1:]
+        self.assertEqual(len(body) - len("3barEv"), int(digits))
+
+    def test_an_anonymous_name_is_still_handled(self):
+        anon = ("_ZN12sparsegrid8051_GLOBAL__N__59965a77_18_sparsegrid80_tu_cu"
+                "_f38563ac14sparseFlash80KEv")
+        self.assertIn("XXXXXXXX", resusage.normalise(anon))
+        self.assertIn("12sparsegrid80", resusage.normalise(anon))
+
+    def test_an_ordinary_name_is_untouched(self):
+        self.assertEqual(resusage.normalise("_Z3fooi"), "_Z3fooi")
+
+    def test_compare_sees_no_change_across_a_rebuild(self):
+        before = {TU_A: {"REG": 32, "STACK": 0, "SHARED": 0, "LOCAL": 0}}
+        after = {TU_B: {"REG": 32, "STACK": 0, "SHARED": 0, "LOCAL": 0}}
+        d = resusage.compare(resusage._renamed(before), resusage._renamed(after))
+        self.assertEqual(d["only_before"], [])
+        self.assertEqual(d["only_after"], [])
+        self.assertEqual(d["changed"], {})
+
+
+class NothingToCompare(unittest.TestCase):
+    """Two empty sides match, and "identical" is the one answer that cannot be
+    wrong - which is what makes it worthless."""
+
+    def test_two_empty_dumps_are_refused(self):
+        out, err = io.StringIO(), io.StringIO()
+        a, b = write(""), write("")
+        self.addCleanup(os.unlink, a)
+        self.addCleanup(os.unlink, b)
+        self.assertEqual(resusage.run([a, b, "--compare"], stdout=out, stderr=err), 2)
+        self.assertIn("nothing to compare", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
