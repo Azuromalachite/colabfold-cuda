@@ -28,7 +28,7 @@
 #error "LF_RF3_GT3_HACC must be 0 or 1"
 #endif
 #ifndef LF_RF3_ROWCOL8
-#define LF_RF3_ROWCOL8 0   // opt-in parallel Row+Col goutTrans3BothK with gate/output biases (RF3 dense --fp8 --approx=2, L >= 385)
+#define LF_RF3_ROWCOL8 1   // RosettaFold3, dense --fp8 --approx=2, from 385 tokens: row and column attention in one kernel, with their gate and output biases (#2238, round R24)
 #endif
 #if LF_RF3_ROWCOL8 != 0 && LF_RF3_ROWCOL8 != 1
 #error "LF_RF3_ROWCOL8 must be 0 or 1"
