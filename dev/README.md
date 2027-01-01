@@ -255,3 +255,37 @@ match. Conversely, matching instructions alone tell us little about host code,
 launches, memory use or outputs. In [HOMIE’s check of #2189](https://github.com/sokrypton/colabfold-cuda/commit/5cc8ff8c6),
 the reported SM89 instruction text matched across the two builds while their
 executables differed in size by 4,328 bytes.
+
+## A test for a validation gap has to land in the existing checks' blind spot
+
+When a PR says one malformed input gets through a validator, the obvious test is to feed it a
+malformed input. That usually fails for the wrong reason: the value trips one of the checks that
+*do* work, both arms refuse it, and the reading is "the base is already safe, this fix is
+unnecessary."
+
+Checking a claim that `strtod` accepts a C99 hex float where the validator meant to take a decimal,
+the field feeds `atom = llround(hi) * 1000 + llround(lo)` against a 573-atom model:
+
+```
+"    0x10" in the HIGH field   atom = 16 * 1000 = 16000   outside [0, 573)
+                               -> BOTH arms refuse it, via the range check that already worked
+"     0x5" in the LOW field    atom = 0 * 1000 + 5 = 5    inside the model
+                               -> base exits 0 and writes; head refuses
+```
+
+Same defect, same input shape, opposite conclusions -- and only the second is a test of the change.
+Before building the input, read **every** check the value passes through and pick one that satisfies
+all of them except the one under test. Here that meant solving for an index inside the model rather
+than picking a hex string that looked wrong.
+
+The confirmation that the test is aimed correctly is not the failing arm but the **passing** one:
+
+```
+clean template, base     exit 0, first ATOM record   2.067 -14.350  12.186
+hex in lo,      base     exit 0, first ATOM record  -1.266 -11.526   9.967
+clean template, base     6th ATOM record (index 5)  -1.266 -11.526   9.967
+```
+
+The corrupted run wrote a *different, identifiable* atom's coordinates rather than failing or
+producing noise. A test that only shows "it was refused" cannot distinguish the defect from any
+other refusal; one that shows **which** wrong thing happened does.
