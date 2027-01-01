@@ -84,14 +84,6 @@ inline void prepareModel() {
   if (s.prepared || s.declined) return;
   if (capturingNow()) return;
   if (ccOf() != 89 || !fp8Tensor() || !lfmath::allowApprox()) return;
-  if (s.readySt < 0) {
-    s.readySt = ready() ? 1 : 0;
-    if (s.readySt && !s.ovf) {
-      s.ovf = fl90::pvOvfDev();
-      if (!s.ovf) s.readySt = 0;
-    }
-  }
-  if (s.readySt != 1 || !s.ovf) return;
 
   struct Target {
     std::string pre;
@@ -126,6 +118,16 @@ inline void prepareModel() {
     if (wbLen == 0 || wbLen % (size_t)C != 0 || wbLen / (size_t)C > 16u) continue;
     targets.push_back({pre, C});
   }
+  // (after the search: a build for narrow models has no such kernel, and its ready() stops)
+  if (targets.empty()) { s.prepared = true; return; }
+  if (s.readySt < 0) {
+    s.readySt = ready() ? 1 : 0;
+    if (s.readySt && !s.ovf) {
+      s.ovf = fl90::pvOvfDev();
+      if (!s.ovf) s.readySt = 0;
+    }
+  }
+  if (s.readySt != 1 || !s.ovf) return;
 
   size_t packedBytes = 0;
   std::vector<std::string> cold;
