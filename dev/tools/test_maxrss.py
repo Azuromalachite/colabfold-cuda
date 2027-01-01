@@ -9,6 +9,7 @@ import io
 import json
 import os
 import subprocess
+import tempfile
 import sys
 import unittest
 
@@ -136,6 +137,43 @@ class CliTests(unittest.TestCase):
         rc, _, err = self.run_tool()
         self.assertNotEqual(rc, 0)
         self.assertIn("no command", err)
+
+    def test_json_on_stdout_is_unparseable_when_the_child_prints(self):
+        """The hazard --json-out exists for.  Pinned by a test rather than only
+        by prose, so nobody 'fixes' the docs and leaves the trap."""
+        rc, out, _ = self.run_tool("--json", "--", PY, "-c", "print('hello')")
+        self.assertEqual(rc, 0)
+        self.assertIn("hello", out)
+        with self.assertRaises(json.JSONDecodeError):
+            json.loads(out)
+
+    def test_json_out_is_clean_whatever_the_child_prints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "m.json")
+            rc, out, err = self.run_tool("--json-out", path, "--",
+                                         PY, "-c", "print('hello')")
+            self.assertEqual(rc, 0)
+            self.assertIn("hello", out)
+            with open(path) as f:
+                self.assertEqual(json.load(f)["exit"], 0)
+            self.assertIn("peak RSS", err)
+
+    def test_json_out_with_json_writes_both(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "m.json")
+            rc, out, err = self.run_tool("--json", "--json-out", path, "--",
+                                         PY, "-c", "pass")
+            self.assertEqual(rc, 0)
+            self.assertEqual(err, "")
+            self.assertEqual(json.loads(out), json.load(open(path)))
+
+    def test_json_out_records_a_failing_child(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "m.json")
+            rc, _, _ = self.run_tool("--json-out", path, "--",
+                                     PY, "-c", "import sys; sys.exit(4)")
+            self.assertEqual(rc, 4)
+            self.assertEqual(json.load(open(path))["exit"], 4)
 
     def test_cli_does_not_eat_the_childs_flags(self):
         """--json after -- belongs to the child, not to this tool."""

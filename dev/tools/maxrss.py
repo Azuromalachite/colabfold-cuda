@@ -17,8 +17,13 @@ exit and so has neither hole.  That is all this does.
 
 The child keeps this process's stdin, stdout and stderr, and its exit status is
 propagated: a command killed by signal N exits 128+N here, which is the shell's
-convention.  Measurements go to stderr, or to stdout as one JSON object with
---json, so that a measured command's own stdout stays usable in a pipeline.
+convention.  The measurement goes to stderr by default, so a measured command's
+own stdout stays usable in a pipeline.
+
+--json writes one JSON object to stdout instead.  That is only safe for a child
+that prints nothing: the child owns stdout too, and its output lands in the same
+stream, which leaves nothing parseable.  --json-out PATH is the channel with no
+such hazard, and works whatever the child prints.
 """
 
 import argparse
@@ -98,7 +103,9 @@ def main(argv=None):
         description="run a command and report its peak RSS and wall time",
         epilog="put -- before the command so its own flags are not read here")
     p.add_argument("--json", action="store_true",
-                   help="one JSON object on stdout instead of a line on stderr")
+                   help="one JSON object on stdout; only safe if the child prints nothing")
+    p.add_argument("--json-out", metavar="PATH",
+                   help="write the JSON object to PATH; safe whatever the child prints")
     p.add_argument("command", nargs=argparse.REMAINDER,
                    help="the command, after --")
     a = p.parse_args(argv)
@@ -110,6 +117,11 @@ def main(argv=None):
     except MeasureError as e:
         sys.stderr.write("maxrss: %s\n" % e)
         return 2
+    if a.json_out:
+        with open(a.json_out, "w") as f:
+            report(code, peak, wall, True, out=f)
+    # The stderr line still prints alongside --json-out: it disturbs no pipeline
+    # and a silent measuring tool is a measuring tool nobody notices failed.
     report(code, peak, wall, a.json)
     return code
 
