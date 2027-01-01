@@ -55,6 +55,24 @@ def _to_shell_path(bash, path):
     return r.stdout.strip()
 
 
+def _host_compiler():
+    """The compiler check_param_layout.sh will use, so the suite gates on that one.
+
+    The checker reads NVCC_CCBIN and treats a directory as holding g++ (see
+    check_param_layout.sh, "cxx=${NVCC_CCBIN:-g++}" and the -d test below it).
+    Looking only at g++ on PATH left the suite skipped on a host where the
+    checker itself runs: NVCC_CCBIN pointed at a newer compiler and the suite
+    never saw it.  The -ccbin flags are not mirrored here; this suite invokes
+    the checker without them.
+    """
+    cand = os.environ.get("NVCC_CCBIN") or "g++"
+    if os.path.isdir(cand):
+        cand = os.path.join(cand, "g++")
+    if os.path.sep in cand or (os.path.altsep and os.path.altsep in cand):
+        return cand if os.path.isfile(cand) else None
+    return shutil.which(cand)
+
+
 def _gxx_abi_version(gxx):
     r = subprocess.run(
         [gxx, "-dM", "-E", "-x", "c++", "-"],
@@ -81,9 +99,11 @@ class CheckParamLayoutTests(unittest.TestCase):
         cls.bash = _find_bash()
         if not cls.bash:
             raise unittest.SkipTest("bash not found")
-        cls.gxx = shutil.which("g++")
+        cls.gxx = _host_compiler()
         if not cls.gxx:
-            raise unittest.SkipTest("g++ not found")
+            raise unittest.SkipTest(
+                "g++ not found (NVCC_CCBIN=%r)" % os.environ.get("NVCC_CCBIN")
+            )
         cls.host_abi = _gxx_abi_version(cls.gxx)
         if cls.host_abi is None or cls.host_abi < 1017:
             raise unittest.SkipTest(f"need host g++ with __GXX_ABI_VERSION >= 1017 (got {cls.host_abi})")
