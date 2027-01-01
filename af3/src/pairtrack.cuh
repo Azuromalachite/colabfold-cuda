@@ -1295,6 +1295,7 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #include "mx8triin12.h"
 #if LF_MXFP8_TRIIN_SM12 && defined(LF_AF3_MAIN_TU)
 #include "mx8triin12host.cuh"
+#include "chai_triout12host.cuh"
 #endif
 #include "mx8touttin12.h"
 #if LF_MXFP8_TOUT_TIN_SM12 && LF_MXFP8_TRIOUT_SM12 && LF_MXFP8_TRIIN_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12 && defined(LF_AF3_MAIN_TU)
