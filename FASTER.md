@@ -2518,6 +2518,7 @@ The `cf-af3` gate passed 107 cases on the H100 and 115 on the A100, and the `cf-
 | #2255 | Kieran Didi | ESMFold2 | Pass over a sample whose ranking score is not a number. Before, such a first sample stayed the best. |
 | #2254 | Kieran Didi | `cf-af3` output | Stop when a template file holds an atom slot that is not a number. |
 | #2149, #2152, #2153, #2154 | Thanakrit (Austin) Wongsatit | Attention launchers | Check grid sizes, key lengths and buffer layouts before a launch. Valid jobs run as before. |
+| #2270 | DAYLIT | `build.sh` | Name the code that was built in the messages, for example `sm_90a` for `--archs=90`. |
 | #2257 | Kieran Didi | `cf-af3` output | Write `null` in the confidence matrices for a value that is not finite. JSON has no word for NaN or infinity. |
 | #2268 | OSYDEN, CODEX | Tests | Check the 8-bit overflow flag of `LF_FG2R64_L2_SM12` on both sides of its limit. All 29 cases pass on an RTX PRO 6000. |
 | #2236, #2239, `dev/tools/resusage.py` | HOMIE, CODEX | Developer notes and tools | Show how much a fold's time jumps where a length crosses a tile boundary on Ada. Read each kernel's registers and stack from a build or a saved dump. |
