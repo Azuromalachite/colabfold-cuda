@@ -2362,6 +2362,43 @@ Five rows read slower in single cold folds. Warm folds at 400 and 1,000 tokens, 
 | #2129, #2146, #2150, #2182 | HOMIE, CODEX | Model and build notes | Record which ligand copies a score can refer to, which models use wide attention, how to compare kernels between builds and how to read Ada occupancy. |
 | #2183, #2188 | MAIZE | Developer notes | Correct two commands and four comments to match the current code. |
 
+Clean H100 builds on a 16-core machine. Each number is the mean of two builds, one in each order.
+
+| Program | CPU time, Batch 70 | Batch 71 | Wall time, Batch 70 | Batch 71 |
+|---|---:|---:|---:|---:|
+| `cf-af3` | 3,493 s | 2,980 s | 207 s | 176 s |
+| `cf-af2` | 1,778 s | 1,490 s | 110 s | 94 s |
+| `cf-ef2` | 1,048 s | 988 s | 108 s | 100 s |
+| `cf-msap` | 667 s | 607 s | 98 s | 86 s |
+| `cf-rfd4p` | 635 s | 562 s | 94 s | 76 s |
+| `cf-bioemu2` | 461 s | 461 s | 54 s | 54 s |
+| `cf-plm` | 427 s | 359 s | 77 s | 76 s |
+
+These builds predate a fix to three `cf-af2` source files that puts back attention kernels ColabFold needs in 8 bits. An H100 `cf-af3` holds 4,418 kernel variants instead of 4,671.
+
+Batch 70 and Batch 71 folded the same inputs, and the output files were compared. Only pairs where both builds succeeded count as the same or different.
+
+| Check | Same | Different | Failed on both |
+|---|---:|---:|---|
+| H100, 108 folds | 108 | 0 | none |
+| L40S, B200 and RTX PRO 6000, 84 folds each | 252 | 0 | none |
+| T4, 58 folds | 58 | 0 | none |
+| H100, ColabFold, three models, 60 to 2,000 residues | 330 | 0 | none |
+| H100, more inputs, thirteen models, 30 to 1,100 tokens | 188 | 2: Chai-1 and RosettaFold3, see below | none |
+| H100, `--f32`, low memory and ESMFold2 | 96 | 0 | 10: out of memory or a `--memory` limit too small for the model |
+| A10, folds | 39 | 0 | none |
+| A10, BioEmu-2, 1 and 5 samples | 8 | 0 | none |
+| Two H100s, `--gpus=2` | 16 | 0 | none |
+| A100, folds, BioEmu-2 and low memory | 86 | 0 | none |
+
+The L40S, B200, RTX PRO 6000, A10 and A100 rows and the H100 rows with more inputs, `--f32` and two cards ran on a build before the `cf-af2` fix. The fix changes 16 kernels, all in `cf-af2` for the H100, and the ColabFold row repeats the two ColabFold folds that stopped without it.
+
+The two different rows are five-sample jobs at 430 tokens, where Batch 70 does not repeat its own output. Both repeat in Batch 71. DANIAL tested the denoiser fix alone on an H100 with CUDA 13.2.86, folding six identical Chai-1 jobs per length. At 430 tokens with five samples, 715 with three and 1,075 with two, the old build gave six different outputs and the fixed build gave one.
+
+Twelve pairs of warm folds on an H100, six models in both modes with `--approx=2`, old and new in both orders, were within 0.5% at 1,000 tokens.
+
+In ColabFold with `--fp8 --approx=2`, warm folds took 0.6% longer at 400 residues, where the last tile of 64 keys holds only 16 and the shared kernel computes 32. At 1,000 and 1,400 residues the two builds were within 0.5%.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
