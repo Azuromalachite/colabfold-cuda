@@ -11,8 +11,7 @@
   X(FGG, false, false, gout90::ParamsGG, true, true, false, false, false, false, false, 2, false, false, false, false, false) \
   X(FGG, false, false, gout90::ParamsGGE, true, true, false, false, false, false, false, 2, false, false, false, false, false) \
   X(FGG, false, false, gout90::ParamsGGE, true, true, false, false, true, false, false, 2, false, false, false, false, false) \
-  X(FGG, false, false, gout90::ParamsGGE, true, true, true, false, false, false, false, 2, false, false, false, false, false) \
-  X(FGG, false, false, gout90::ParamsGGE, true, true, true, true, true, false, false, 2, false, false, false, false, false) \
+  X(FGG, false, false, gout90::ParamsGGE, true, true, false, true, true, false, false, 2, false, false, false, false, false) \
   X(FGG, true, true, gout90::ParamsGG, true, true, false, false, true, true, true, 3, true, false, true, false, false) \
   X(FGG, true, true, gout90::ParamsGGE, true, true, false, false, true, false, false, 2, false, false, false, false, false) \
   X(FT90, false, gout90::ParamsT, false, true, true, true, false) \

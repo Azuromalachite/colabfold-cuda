@@ -340,6 +340,10 @@ __device__ __forceinline__ uint32_t ggRoundH2Rne(uint32_t u) {
   return __hblt2(__habs2(h), lim) ? r : u;
 }
 
+// 1: the edge forms (ParamsGGE) ask Params::dynCtr at run time whether the blocks share a tile counter; 0: a form each.
+#ifndef LF_GG_DYN_RUN
+#define LF_GG_DYN_RUN 1
+#endif
 template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool HACC = false, bool K136 = false, bool PACKED = false, bool GO_E8 = false, int RW = 2, bool QKV_E8 = false, bool KV_RND = false, bool X_E8 = false, bool RF3_TRIM = false, bool SEER = false>
 __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_constant__ PT p)
 #if LF_OWN2(3, 8)
@@ -355,6 +359,8 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   using namespace tr90;
   using L = LayGG_<RW>;
   constexpr bool EDGE = std::is_base_of_v<ParamsGGE, PT>;
+  // The next tile: first + k * stride, or (Params::dynCtr set) the next one of a counter all blocks share.
+  const bool dyn = DYN || (LF_GG_DYN_RUN && EDGE && !QKV_E8 && p.dynCtr != nullptr);
 #if LF_FL16_SP_SEER != 0
   static_assert(!SEER || (((K8 && Q8) || (LF_FL16_SP_SEER && !K8 && !Q8)) && PACKED && !EDGE), "SEER requires packed columns");
 #else
@@ -612,7 +618,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     return sTile[slot];
   };
   int tCur = 0;
-  if constexpr (DYN) {
+  if (dyn) {
     tCur = claimTile(cw);
     if (issuer && tCur < p.tiles) { issuePId(tCur); if (!p.prePair) issueXId(tCur); }
     if (p.prePair && tCur >= p.tiles) { PDL_WAIT(); PDL_TRIGGER(); }
@@ -671,9 +677,9 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   constexpr bool pfStatic = (RW == 2) && !QKV_E8;
   const bool pf = pfStatic && (p.pf != 0);
 
-  for (int k = 0; DYN ? (tCur < p.tiles) : (k < nIter); ++k) {
+  for (int k = 0; dyn ? (tCur < p.tiles) : (k < nIter); ++k) {
     int ar, b0; bool isEdge;
-    if constexpr (DYN) tileCoordsById(tCur, ar, b0, isEdge);
+    if (dyn) tileCoordsById(tCur, ar, b0, isEdge);
     else tileCoords(k, ar, b0, isEdge);
     const int cur = NST_BUF == 2 ? (k & 1) : 0;
     const int ph  = NST_BUF == 2 ? ((k >> 1) & 1) : (k & 1);
@@ -784,7 +790,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     if (p.prePair && k == 0) {
       PDL_WAIT(); PDL_TRIGGER();
       if (issuer) {
-        if constexpr (DYN) issueXId(tCur);
+        if (dyn) issueXId(tCur);
         else { issueX(0); if constexpr (NST_BUF == 2) { if (nIter > 1) issueX(1); } }
       }
     }
@@ -823,7 +829,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       }
     }
     int tNxt = 0;
-    if constexpr (DYN) {
+    if (dyn) {
       if (pf && k == 0) { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
       tNxt = claimTile(L::RW + cw);
       if (pf && issuer) {
@@ -1558,7 +1564,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
                          :: "l"(&p.mo8), "r"(su(Ys)), "r"(0), "r"(b0), "r"(ar), "r"(0) : "memory");
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
-            if constexpr (DYN) {
+            if (dyn) {
               if (startNextP && tNxt < p.tiles) {
                 asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
                 issuePId(tNxt);
@@ -1614,7 +1620,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               tma3StoreHint(&p.mo8, su(Ys), 0, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
             }
             asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
-            if constexpr (DYN) {
+            if (dyn) {
               if (startNextP && tNxt < p.tiles) {
                 asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
                 issuePId(tNxt);
@@ -1764,7 +1770,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             else     tma3StoreHint(&p.mo8, su(Ys), 256 * blk, p.tt ? b0 : ar, p.tt ? ar : b0, qkvPol);
           }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
-          if constexpr (DYN) {
+          if (dyn) {
             if (startNextP && tNxt < p.tiles) {
               asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
               issuePId(tNxt);
@@ -1990,7 +1996,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
         }
         asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
-        if constexpr (DYN) {
+        if (dyn) {
           if (startNextP && tNxt < p.tiles) {
             asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
             issuePId(tNxt);
@@ -2055,14 +2061,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
     };
 
     if constexpr (RW == 2) {
-    if (pf && (DYN ? (tNxt < p.tiles) : (k + 1 < nIter))) {
+    if (pf && (dyn ? (tNxt < p.tiles) : (k + 1 < nIter))) {
       barWait(xFull + cw, (k + 1) & 1);
       loadX();
       barSync(1 + cw);
     }
     wgWait1();
-    if constexpr (HACC) { epiStore(0, accAH, pf && k > 0 && (DYN ? (tNxt >= p.tiles) : (k + 1 == nIter)), true); }
-    else                { epiStore(0, accA,  pf && k > 0 && (DYN ? (tNxt >= p.tiles) : (k + 1 == nIter)), true); }
+    if constexpr (HACC) { epiStore(0, accAH, pf && k > 0 && (dyn ? (tNxt >= p.tiles) : (k + 1 == nIter)), true); }
+    else                { epiStore(0, accA,  pf && k > 0 && (dyn ? (tNxt >= p.tiles) : (k + 1 == nIter)), true); }
 
     wgFence();
     if constexpr (QKV_E8) { chainRS128e8(accA, go8, dwV); }
@@ -2215,11 +2221,11 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
       for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     }
 
-    if (!pf && !SEP_X && issuer && (DYN ? (tNxt < p.tiles) : (k + NST_BUF < nIter))) {
+    if (!pf && !SEP_X && issuer && (dyn ? (tNxt < p.tiles) : (k + NST_BUF < nIter))) {
       asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
-      if constexpr (DYN) issueXId(tNxt); else issueX(k + NST_BUF);
+      if (dyn) issueXId(tNxt); else issueX(k + NST_BUF);
     }
-    if constexpr (DYN) tCur = tNxt;
+    if (dyn) tCur = tNxt;
   }
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
