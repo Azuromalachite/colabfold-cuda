@@ -665,3 +665,53 @@ The closing pointer:
 
 Development notes - what was measured, tried, taken and not taken, the kernels, start-up, memory, exactness tables,
 the released models' internals and the traps: [dev/ef2.md](../dev/ef2.md).
+
+## The precision switch is `--f32`, not `--fast`, and the default is 1.1 A from the reference
+
+`--fast` is retired. The binary says so and carries on:
+
+```
+--fast is retired (it named the default, the one precision path) and is ignored
+```
+
+So a comparison of `--fast` against no flag is **two runs of the same configuration**. It produces
+identical hashes and reads as "precision makes no difference here", which is wrong. I nearly
+reported that. The log line giving it away is printed on the run itself.
+
+The switch is `--f32`, and it sets the flag the other way round (`ef2.cu:1111-1113`):
+
+```c
+bool ex = false;
+for (int i = 2; i < argc; ++i) ex |= !strcmp(argv[i], "--f32");
+FAST = !ex;
+```
+
+`FAST` is therefore **true by default**, and `ef2.cu:257` takes the handle's math mode from it:
+
+```c
+cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH);
+```
+
+That matters away from the denoiser, because `GEMM16` (`ops.cuh:12`) starts false and is only ever
+assigned inside scoped blocks in `diffusion.cuh` and `sampler.cuh`. Everywhere else -- the language
+model included -- `gemm()` falls through to `cublasSgemm` **on a TF32 handle**. `GEMM16` is not the
+variable on those GEMMs; the math mode is.
+
+Measured on sm_89, 394 tokens, `ef2-fast-600m`:
+
+```
+default (FAST=true, TF32)       ff630caf334d30d2   x4, deterministic
+--f32   (FAST=false, PEDANTIC)  c1d63fc894355de2   x2, deterministic
+
+RMSD 1.1364 A   max 5.6257 A   3250/3250 atoms moved
+```
+
+For scale, a fused rewrite that is algebraically exact measured 0.926 A against its own control. So
+**the default path sits further from the float32 reference than the rewrites whose exactness gets
+argued about**, and any such argument should say which baseline it means.
+
+Single seed, one length, one model. No timing claim: the f32 language-model stage read 74.2 and
+60.2 ms on two runs, a spread too wide to report.
+
+Note the `## --fast` section above still names the retired flag. Its content is about the
+256-channel pair track and is not wrong; the heading is a historical name.
