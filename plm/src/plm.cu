@@ -287,14 +287,20 @@ static int run(int argc, char** argv) {
 #if LF_PLM_ESMC_SLAB_DIRECT
     else if (!a.find("--batch-tokens=")) {
       size_t used = 0;
-      batchTokens = std::stoi(a.substr(15), &used);
+      // stoi THROWS on "abc", on "" and on a value past int; uncaught, main's
+      // handler prints what() - "stoi" - and the sentence below is never
+      // reached.  --layer does this already at the top of this file.
+      try { batchTokens = std::stoi(a.substr(15), &used); }
+      catch (const std::exception&) { used = 0; }
       if (!used || used != a.size() - 15 || batchTokens < 0)
         throw std::runtime_error("--batch-tokens expects a non-negative integer");
     }
     else if (a == "--direct-load") directLoadOn = true;
     else if (!a.find("--direct-stage-mb=")) {
       size_t used = 0;
-      int mb = std::stoi(a.substr(18), &used);
+      int mb = 0;
+      try { mb = std::stoi(a.substr(18), &used); }
+      catch (const std::exception&) { used = 0; }
       if (!used || used != a.size() - 18 || mb < 32 || mb > 512)
         throw std::runtime_error("--direct-stage-mb expects an integer in [32, 512]");
       directStageMb = (size_t)mb;
