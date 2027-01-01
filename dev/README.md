@@ -108,6 +108,30 @@ LocalFold's bundles and dumps.
 Run `python dev/test_trunk.py PORT --model=MODEL` with cached weights to compare full and early-exit exports for `af2`, `af3` or `ef2` in all three precision modes.
 Use `python af3/test_embeddings.py "$BUNDLE"` to check a local AF3 bundle and invalid flag combinations.
 
+## Keeping a paired timing run reproducible
+
+Give each run its own output file. Two harnesses appending to the same
+file can interleave different builds and make a change of settings look
+like timing noise. Keep the header with the observations, including the
+first call, the warm calls and the order of the two arms (ABBA or BAAB).
+
+Record the UTC start, GPU, power limit, model, input identity, token count,
+full flags and relevant environment settings. For each arm keep the CUDA
+and cpp revisions used at build time, any local changes, the build options
+and the identity of the executable that ran. A later checkout can differ.
+
+Track preparation and fold seeds separately. For AF3-family direct JSON
+jobs `--seed=N` sets both. Even with one value, `--seeds=N` sets the fold
+list alone. The preparation default [depends on the cpp revision](https://github.com/sokrypton/colabfold-agents/blob/ad3c4a31a1fcfebfb5e579308f2f5c5f6661b1c1/BENCHMARK.md#feature-seeds-and-fold-seeds).
+For prepared inputs keep the identity of the files consumed by both arms.
+
+A binary hash identifies an artifact. [Two build paths](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8278300337)
+can change generated symbol names while the instructions stay the same.
+The same executable can select different paths at run time. Verify that
+the proposed path ran on the measured input. If a file mixes runs and
+you cannot recover the settings, keep it for diagnosis and exclude it
+from speedup estimates.
+
 ## Which kernels did the switch change?
 
 Keep the raw symbols from both builds. Compare a second list grouped by
