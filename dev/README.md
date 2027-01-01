@@ -379,3 +379,54 @@ the flag the operator believes they passed.
 Three of the first four were caught after publication. The fifth was caught before. The sixth was
 caught after I had published the result, flagged the gap as a caveat, and then posted anyway --
 which is worse than not noticing, because the caveat shows I knew.
+
+## Calibrate a default-off check against a null pair, not against one PR at a time
+
+The six mechanisms above were each found the same way: publish a check, run it on the next PR,
+discover it accuses an innocent author. Three of them were gaps in a recipe I had already posted.
+There is a cheaper method, and it finds them all at once.
+
+**Build the same commit in two different directories.** Same source, same compiler, same flags.
+Every difference the two binaries show is build noise by construction, so any check that reports a
+difference on this pair will report one on a clean PR.
+
+```
+b71ctl/  and  ctlB/   both at 9d7a5d9e2, cpp@27e5c37cc
+
+size      66,494,024  ==  66,494,024
+sha256    1dcabdcd...  !=  c041361e...
+```
+
+Note the hash differs while the tree is identical. A same-tree rebuild in place reproduces its hash
+exactly, so determinism is real -- what varies is **path-dependent**, which is why it survives a
+determinism check and then bites a cross-tree comparison.
+
+Run each check against that pair and count:
+
+| check | raw differences on a null pair |
+|---|---:|
+| SASS instruction stream | **0** |
+| kernel list | 304 |
+| host symbols (`nm -C`) | 92 |
+
+And the tokens responsible, enumerated rather than guessed one at a time:
+
+```
+88  _GLOBAL__N__<hex>_            anonymous-namespace discriminator
+ 4  tmpxft_<hex>_<hex>            nvcc temp filename, in _GLOBAL__sub_I_ static initialisers
+ 0  anything else
+```
+
+So two substitutions cover everything this toolchain varies, and both are needed on the kernel list
+**and** the host symbols:
+
+```bash
+sed -E 's/_GLOBAL__N__[0-9a-f]+_/_GLOBAL__N__X_/g; s/tmpxft_[0-9a-f]+_[0-9a-f]+/tmpxft_X/g'
+```
+
+With those applied, the null pair gives **0 residual on both**. The SASS stream needs neither,
+because it carries instructions and not names -- which is why it is the check to trust when the
+others disagree.
+
+The rule: **a check you have not run against a null pair is a check whose false-positive rate you do
+not know.** One extra build, once, and it replaces finding these one PR at a time.
