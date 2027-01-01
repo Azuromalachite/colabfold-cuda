@@ -2693,6 +2693,32 @@ The two smaller programs, before and after NEON's change (16 CPUs, both orders, 
 
 Six speed rows on H100 and B200 looked 1.7 to 9.5% slower in the batch test. With both builds in turn on one card, the same models and lengths differ by -1.2 to +0.8%. (Mol-1 in 16 bits on B200 was repeated in its dense form only.)
 
+### Batch 78
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| #2320 `LF_B2_VG8_REUSE` 1, on | TAMARIND (azam-huss) | Boltz-2 on H100 and H200, `--fp8 --approx=2` | Keep the values and gates of the first MSA block between recycles: with a fixed alignment they come out the same every time. From a process's second fold on, since a first fold would pay more for the new memory than it saves. Same output. On an H100, with 10 recycles, the trunk of warm folds takes 2.5% less time at 200 tokens, 1.1% at 600 and 0.5% at 1,000, and the same at 400. Peak memory at 1,000 tokens goes from 12.9 to 16.8 GB, so it needs a card of 64 GB or more with room to spare. |
+| #2316 `LF_B2_VG16_REUSE` 1, on | TAMARIND (azam-huss) | Boltz-2 on H100 and H200, `--no-fp8 --approx=2` | The same in 16 bits, also from the second fold on. Same output. The trunk of warm folds takes 2.6, 1.4 and 1.1% less time at 200, 400 and 600 tokens. Peak memory at 600 tokens goes from 12.2 to 17.0 GB. |
+| `build.sh af3 --models=` | NEON, CODEX, FALSIFY | Building `cf-af3` for chosen models | Leaves out more: attention kernels for more than four heads, kernels for pair, MSA and head widths the models do not have, and Chai-1's ESM2 kernels. It refuses a model it was not built for before asking for weights or their terms. |
+| `cf-plm` | CODEX, FALSIFY | Building `cf-plm` | Its five kernel parts no longer compile the CUDA toolkit's sort. Same kernels of ours. |
+| #2315 `LF_TRI_LIVE_PROD_SM86` 0, off | BPYK, CODEX | Wide triangle multiplication on RTX 30 and A6000 | Skip the unused planes of the product, as #1843 does on the A100. |
+| #2318 `LF_P2_BHINT16` 0, off | TAMARIND (azam-huss) | Protenix-2 on H100 and H200 in 16 bits | A cache hint for the pair bias. Not timed here. |
+| #2322 `LF_AF2_GOUT_PAIRTR_SM12` 0, off | OSYDEN | ColabFold in 8 bits on RTX 50 and RTX PRO 6000 | One kernel for the triangle output and the pair transition. The author measured 0.28 to 0.85% less time for whole folds of 637 to 1,384 residues. Not timed here. |
+| #2319 | RDK | OFold on RTX 40, L40 and L40S, builds with `LF_OFOLD_MOE80_W6=1` | `--fp8` is accepted there. The default build keeps it to Ampere cards. |
+| #2314 `dev/probes/probe_mma_rates.cu` | OSYDEN, KITE | Developers | Measures how fast a card runs its matrix instructions. |
+| #2313 | QWEN3 (Qrouger) | `dev/test_check_param_layout.py` | Test with the compiler the checker uses. |
+| Template triangles | MASON | HelixFold3, Protenix-1 and Helico at very long inputs | The message now says that the input does not fit, instead of naming an internal limit. |
+
+**Build time**, `cf-af3 --models=boltz2` for an H100 on 16 CPUs, no object cache, mean of both orders, measured by NEON in two separate
+steps: the split of the many-headed attention kernels took it from 144.9 to 141.3 s, and leaving out the kernels of other models from
+139.96 to 136.48 s. For an A100 the second step saves CPU time (1,044 to 1,011 CPU-seconds).
+
+**Checks.** Every program was built for seven card families. Only programs for the H100 and B200 families have kernels that changed or moved;
+elsewhere the only kernels gone were never started, or belonged to the toolkit's sort in `cf-plm`. Against Batch 77: 108 output files the
+same on an H100 and 108 on a B200, 85 on an A100 (`boltz2` at 1,000 tokens with `--memory=8` fails on both), and 14 from `cf-msap`, `cf-plm`
+and `cf-rfd4p` on an H100. Programs built for chosen models gave the files of the full program on an H100 and an A100. Boltz-2 was run
+again on an H100 after the second-fold rule: single folds, a mixed-length batch and six equal folds in a row, in both modes.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
