@@ -1851,8 +1851,8 @@ inline LF_TLS bool ATOM12_FQ_ACTIVE = false;
 LF_ONCE_H half* atomFqQkvW(const std::string& B, bool& fresh)
 #if LF_BODY_H
 {
-  static LF_TLS std::map<const half*, half*> packed;
-  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
+  static std::map<const half*, half*> packed;
+  static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
   half*& pw = packed[Wh(B + ".qProjection")];
   if (!pw) {
@@ -2009,8 +2009,8 @@ LF_ONCE_H void atomFqFfn(const AtomFq& fq, const std::string& B, const AtomBlock
 #endif
   (void)deferAdd;
   struct Packed { half *up = nullptr, *dn = nullptr; };
-  static LF_TLS std::map<const half*, Packed> packed;
-  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
+  static std::map<const half*, Packed> packed;
+  static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
   int I = 256; bool up; const half* wup = Wh(upGatedTransition1(B, 128, I, up));
   Packed& pk = packed[wup];

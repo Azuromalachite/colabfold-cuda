@@ -1642,8 +1642,8 @@ inline void packDenW8(std::pair<uint8_t*, float>& w8, const half* w, int K, int 
   }
 }
 inline std::pair<const uint8_t*, float> denW8(const half* w, int K, int N, bool perm) {
-  static LF_TLS std::map<std::pair<const half*, bool>, std::pair<uint8_t*, float>> made;      // (by the weight, as ptc::kMajor's: forgotten with it)
-  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { made.clear(); }), true);
+  static std::map<std::pair<const half*, bool>, std::pair<uint8_t*, float>> made;      // (by the weight, as ptc::kMajor's: forgotten with it)
+  static const bool hook = (FORGET_HOOKS.push_back([] { made.clear(); }), true);
   (void)hook;
   auto& w8 = made[{w, perm}];
   if (!w8.first) packDenW8(w8, w, K, N, perm);
@@ -7417,8 +7417,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       const int part = c8env == 1 ? 3 : 2;
       if (on && !tok && held >= 64 && (Ca & 7) == 0) {
         const int Kp = (Ca + 31) / 32 * 32;
-        static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
-        static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+        static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
+        static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
         (void)hook;
         auto pack = [&](const std::string& wn, int N) -> std::pair<uint8_t*, float>& {
           const half* w = Wh(wn);
@@ -7438,8 +7438,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         uint8_t* c8 = scratch<uint8_t>("dt.cond8", 2 * ne);
         // (the operands' scale from their own range, measured at the model's first eager step with a factor of four to spare:
         // AlphaFold 3's conditioning fits x4, Boltz-2's does not - at a fixed x4 its 6mrr lost 3.7 pLDDT)
-        static LF_TLS std::map<const half*, float> scales;
-        static LF_TLS const bool hook2 = (FORGET_HOOKS.push_back([] { scales.clear(); }), true);
+        static std::map<const half*, float> scales;
+        static const bool hook2 = (FORGET_HOOKS.push_back([] { scales.clear(); }), true);
         (void)hook2;
         float& sc = scales[Wh(tc.wNorm)];
         if (sc == 0.f) {
@@ -8365,14 +8365,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                                                                   {B + ".vProjection", Wd, false}})
                                  : qkvgWeight(B, C, Wd, false);
         const int NQ = qkvOnly ? 3 * Wd : 4 * Wd;
-        static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> qkvPacked8;
-        static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { qkvPacked8.clear(); }), true);
+        static std::map<const half*, std::pair<uint8_t*, float>> qkvPacked8;
+        static const bool hook = (FORGET_HOOKS.push_back([] { qkvPacked8.clear(); }), true);
         (void)hook;
         const half* wPtr = Wh(wq);
 #if LF_QKV_HAD256_SM89
         // 🔴 (the turned pack in a map of its own, chosen by the flag that turned this block's rows: the two forms can never meet)
-        static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> qkvPackedHad8;
-        static LF_TLS const bool hookHad = (FORGET_HOOKS.push_back([] { qkvPackedHad8.clear(); }), true);
+        static std::map<const half*, std::pair<uint8_t*, float>> qkvPackedHad8;
+        static const bool hookHad = (FORGET_HOOKS.push_back([] { qkvPackedHad8.clear(); }), true);
         (void)hookHad;
         auto& w8 = qkvHad89 ? qkvPackedHad8[wPtr] : qkvPacked8[wPtr];
         if (!w8.first && qkvHad89) {      // (its scale too is the turned copy's: packDenW8 takes it from what it is given)
@@ -9059,8 +9059,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #endif
           if (!dtf8UpDone) {
             const int N = up ? 3 * I : 2 * I;
-            static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
-            static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+            static std::map<const half*, std::pair<uint8_t*, float>> packed8;      // (by the weight, as ptc::kMajor's: forgotten with it)
+            static const bool hook = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
             (void)hook;
             const half* wu = Wh(w1);
             auto& w8 = packed8[wu];
