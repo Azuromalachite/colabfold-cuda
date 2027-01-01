@@ -1262,6 +1262,20 @@ FL90_DEVI uint2 lanes4x4(int tig, uint32_t w0, uint32_t w1) {
   return (tig & 1) ? make_uint2((s & 0xffffu) | (a & 0xffff0000u), (s >> 16) | (b & 0xffff0000u))
                    : make_uint2((a & 0xffffu) | (s << 16), (b & 0xffffu) | (s & 0xffff0000u));
 }
+#if defined(LF_FL8_4X4_HOT) && LF_FL8_GATE_L2
+// Transpose four groups of four 16-bit words across four adjacent lanes.
+// Transpose lane bit 1, then use three selectors for lane bit 0. The same
+// permutation serves both the incoming gate and the outgoing gated bytes.
+FL90_DEVI uint2 lanesGated4x4(int tig, uint32_t w0, uint32_t w1) {
+  const bool hi = (tig & 2) != 0, odd = (tig & 1) != 0;
+  const uint32_t r = __shfl_xor_sync(~0u, hi ? w0 : w1, 2);
+  const uint32_t a = hi ? r : w0, b = hi ? w1 : r;
+  const uint32_t t = __byte_perm(a, b, odd ? 0x5410 : 0x7632);
+  const uint32_t x = __shfl_xor_sync(~0u, t, 1);
+  return make_uint2(__byte_perm(a, x, odd ? 0x3254 : 0x5410),
+                    __byte_perm(b, x, odd ? 0x3276 : 0x7610));
+}
+#endif
 // (the same for 4-byte pairs)
 FL90_DEVI void lanes4x4w(int tig, uint32_t (&r)[4]) {
   const uint32_t s01 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[0] : r[1], 1), s23 = __shfl_xor_sync(0xffffffffu, (tig & 1) ? r[2] : r[3], 1);
@@ -1491,7 +1505,11 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
       uint2 gw = make_uint2(0u, 0u);
       if (LF_FL8_GPRE && gp) gw = gp->w[side];
       else if (on) gw = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)(row0 + wg) * p.n + i) * (VSUB ? 2 : 8) * W8 + (VSUB ? 1 : 6) * W8 + h * 32 + tig * 8);
+#if defined(LF_FL8_4X4_HOT) && LF_FL8_GATE_L2
+      gw = lanesGated4x4(tig, gw.x, gw.y);
+#else
       gw = lanes4x4(tig, gw.x, gw.y);
+#endif
       const float num = inv * p.e8Sc;
 #if LF_VSMOOTH_WIDE
       const float cm = (inv > 0.f && isfinite(inv)) ? 1.f : 0.f;
@@ -1532,7 +1550,11 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
 #endif
         e[et] = q;
       }
+#if defined(LF_FL8_4X4_HOT) && LF_FL8_GATE_L2
+      const uint2 out2 = lanesGated4x4(tig, e[0] | (e[1] << 16), e[2] | (e[3] << 16));
+#else
       const uint2 out2 = lanes4x4(tig, e[0] | (e[1] << 16), e[2] | (e[3] << 16));
+#endif
       if (on) {
 #ifndef LF_FL8_OUT_L2LAST
 #define LF_FL8_OUT_L2LAST 0

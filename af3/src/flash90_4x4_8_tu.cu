@@ -6109,16 +6109,41 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         const int gRow = LF_FL8_4X4_OPT ? (int)(outRowQPack >> 16) : (row0 + ((PAIR8 && isPair && wg >= 2) ? 4 : 0));
         const int gQ = LF_FL8_4X4_OPT ? (int)(outRowQPack & 0xffffu) : (q0 + bSlot * BQ);
         const size_t W8g = (size_t)p.heads * 32;
+#if defined(LF_FL8_4X4_HOT) && LF_FL8_GATE_L2
+        if constexpr (!SPARSE) {
+          // The packed Q/G allocation also backs the Q tensor map. Each
+          // head starts on a 32-byte boundary relative to that aligned base.
+          // Two lanes copy one head. The two half-warps fill opposite sides
+          // in the same [row][side][thread][8] layout the consumer reads.
+          static_assert(O_GSM % 16 == 0);
+          const int i = gQ + warp * 16 + (lane >> 1);
+          const uint32_t dst0 = su(smem + O_GSM) + 8u * (tid & ~31)
+                              + 4096u * (lane >> 4) + 16u * (lane & 15);
+          const size_t stride = (size_t)p.n * 2 * W8g;
+          const size_t base = (size_t)gRow * stride + (2 * i + 1) * W8g + 32 * h + 16 * (lane & 1);
+          // A slot may have been read by another lane of this warp.
+          __syncwarp();
 #pragma unroll
-        for (int a = 0; a < 4; ++a) {
+          for (int a = 0; a < 4; ++a) {
+            const bool on = gRow + a < p.rows && i < p.n;
+            const uint8_t* src = p.gate8 + (on ? base + a * stride : 0);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                         :: "r"(dst0 + a * 8192u), "l"(src), "r"(on ? 16 : 0) : "memory");
+          }
+        } else
+#endif
+        {
 #pragma unroll
-          for (int side = 0; side < 2; ++side) {
-            const int i = gQ + warp * 16 + side * 8 + g;
-            const bool on = (gRow + a < p.rows) && (i < p.n);
-            const uint8_t* src = p.gate8 + ((size_t)(gRow + a) * p.n + i) * 2 * W8g + W8g + h * 32 + tig * 8;
-            const uint32_t dst = su(smem + O_GSM) + (uint32_t)(8 * ((2 * a + side) * 512 + tid));
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
-                         :: "r"(dst), "l"(src), "r"(on ? 8 : 0) : "memory");
+          for (int a = 0; a < 4; ++a) {
+#pragma unroll
+            for (int side = 0; side < 2; ++side) {
+              const int i = gQ + warp * 16 + side * 8 + g;
+              const bool on = (gRow + a < p.rows) && (i < p.n);
+              const uint8_t* src = p.gate8 + ((size_t)(gRow + a) * p.n + i) * 2 * W8g + W8g + h * 32 + tig * 8;
+              const uint32_t dst = su(smem + O_GSM) + (uint32_t)(8 * ((2 * a + side) * 512 + tid));
+              asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
+                           :: "r"(dst), "l"(src), "r"(on ? 8 : 0) : "memory");
+            }
           }
         }
         asm volatile("cp.async.commit_group;\n" ::: "memory");
