@@ -187,11 +187,33 @@ staging buffer through float index 127 x 68 + 63, so it needs 34,796 B:
 | 3 | 49,152 B | yes | **yes** |
 | 5 | 81,920 B | yes | no |
 
-So two stages is not available at all -- it would starve the epilogue, not merely shorten the ring --
-and five cannot reach a second block. Three is the unique value that satisfies both, which is what
-`swigluUpK` already runs. Any attempt would also have to carry the wait depth and the ring indexing
+So five cannot reach a second block, and three is the value `swigluUpK` already runs. Two stages is
+not ruled out the way the table above suggests, which is RDK's correction: the allocation does not
+have to be a whole number of stages. Sizing it `max(stages * SG_STAGE, epilogue floor)` makes two
+stages legal at **34,816 B** a block -- the floor padded to 1 KiB rather than 32,768 B of staging --
+and two such blocks take 69,632 B, which is 68.0% of the SM against three stages' 96.0%. A third
+block still does not fit either way (104,448 B and 147,456 B).
+
+| configuration | a block | two blocks | of the SM |
+|---|---:|---:|---:|
+| 2 stages, padded to the epilogue floor | 34,816 B | 69,632 B | 68.0% |
+| 3 stages | 49,152 B | 98,304 B | 96.0% |
+| 5 stages (what runs now) | 81,920 B | -- | one block only |
+
+That makes a depth-2 variant a usable control rather than an impossibility: it tests whether ring
+depth matters at all once two blocks are resident. Any attempt would also have to carry the wait depth and the ring indexing
 with the allocation, since both are written against `SG_STAGES` rather than against the bytes handed
 to the launch.
+
+On which way the trade falls, RDK's reasoning from the tile count, unmeasured and worth recording as
+theory rather than result: with only 8 K tiles the steady-state difference between a 5-deep and a
+3-deep ring is small, because a 3-stage ring fills 2 tiles in its prologue and overlaps 6 iterations
+while a 5-stage ring fills 4 and overlaps 4 -- the same `cp.async` issue count a block, front-loaded.
+The occupancy difference is not small: one CTA an SM leaves 4 warps, one a sub-partition, to hide MMA,
+shared-memory and epilogue barriers for the whole CTA, where two CTAs put two warps a sub-partition
+and let one block's prologue and epilogue overlap the other's compute. At 8 tiles the prologue and
+epilogue are a large share of a block's lifetime, so that overlap matters more here than it would at a
+larger tile count. On paper, then, two blocks at three stages ought to beat one block at five.
 
 The asymmetry is the observation, not a proposed change. The mechanism for fitting two blocks already
 exists in this port and is applied one file away, but nothing here establishes that three stages would
