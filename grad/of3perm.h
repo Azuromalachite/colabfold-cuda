@@ -23,6 +23,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <optional>
@@ -36,12 +37,26 @@
 #include "of3loss.h"
 
 #if !defined(__CUDACC__)
-#if defined(__AVX512F__) || defined(__AVX2__)
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #elif defined(__ARM_NEON) && defined(__aarch64__)
 #include <arm_neon.h>
 #endif
 #endif
+
+#if !defined(__CUDACC__) && defined(__x86_64__) && \
+    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define OF3PERM_X86_RUNTIME_AVX2 1
+#else
+#define OF3PERM_X86_RUNTIME_AVX2 0
+#endif
+#if OF3PERM_X86_RUNTIME_AVX2 && \
+    ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 9) || (defined(__clang__) && __clang_major__ >= 10))
+#define OF3PERM_X86_RUNTIME_AVX512 1
+#else
+#define OF3PERM_X86_RUNTIME_AVX512 0
+#endif
+#define OF3PERM_HAS_RUNTIME_SIMD 1
 
 namespace of3 {
 
@@ -104,8 +119,57 @@ inline bool rigidFinite(const Rigid& r) {
   return true;
 }
 
+// Runtime SIMD dispatch override for testing: 0 = auto, 1 = force scalar, 2 = force AVX2, 3 = force AVX-512F.
+inline int& simdModeOverride() noexcept {
+  static int mode = 0;
+  return mode;
+}
+
+inline int hwSimdLevel() noexcept {
+#if !defined(__CUDACC__) && defined(__x86_64__)
+#if defined(__AVX512F__)
+  return 2;
+#elif OF3PERM_X86_RUNTIME_AVX512
+  static const int lvl = __builtin_cpu_supports("avx512f") ? 2 : (__builtin_cpu_supports("avx2") ? 1 : 0);
+  return lvl;
+#elif defined(__AVX2__)
+  return 1;
+#elif OF3PERM_X86_RUNTIME_AVX2
+  static const int lvl = __builtin_cpu_supports("avx2") ? 1 : 0;
+  return lvl;
+#else
+  return 0;
+#endif
+#else
+  return 0;
+#endif
+}
+
+inline int activeSimdLevel() noexcept {
+  const int ov = simdModeOverride();
+  if (ov == 1) return 0;
+  const int hw = hwSimdLevel();
+  if (ov == 2) return hw >= 1 ? 1 : 0;
+  if (ov == 3) return hw >= 2 ? 2 : hw;
+  return hw;
+}
+
+inline bool strEqFast(const std::string& a, const std::string& b) noexcept {
+  const size_t n = a.size();
+  if (n != b.size()) return false;
+  if (n == 0) return true;
+  const char* pa = a.data();
+  const char* pb = b.data();
+  if (pa[0] != pb[0]) return false;
+  if (n <= 4) {
+    for (size_t i = 1; i < n; ++i) if (pa[i] != pb[i]) return false;
+    return true;
+  }
+  return std::memcmp(pa + 1, pb + 1, n - 1) == 0;
+}
+
 // Pack non-empty 1..8 byte ASCII/non-NUL atom names into big-endian uint64_t (preserves unsigned lexicographic order).
-inline bool packAtomName(const std::string& s, uint64_t& key) {
+inline bool packAtomName(const std::string& s, uint64_t& key) noexcept {
   const size_t n = s.size();
   if (n == 0 || n > 8) return false;
   const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
@@ -123,10 +187,13 @@ inline bool packAtomName(const std::string& s, uint64_t& key) {
       if (!p[0] || !p[1] || !p[2]) return false;
       k = ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) | ((uint64_t)p[2] << 40);
       break;
-    case 4:
-      if (!p[0] || !p[1] || !p[2] || !p[3]) return false;
+    case 4: {
+      uint32_t w = 0;
+      std::memcpy(&w, p, 4);
+      if ((w - 0x01010101u) & ~w & 0x80808080u) return false;
       k = ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) | ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32);
       break;
+    }
     default:
       for (size_t i = 0; i < n; ++i) {
         if (!p[i]) return false;
@@ -146,6 +213,12 @@ struct NameHash {
   size_t mask = 0;
   uint32_t gen = 0;
 
+  static inline size_t slotFor(uint64_t k, size_t m) noexcept {
+    // Fold MSB-packed 1..4 byte names into low bits before multiplicative mixing.
+    const uint64_t h = ((k >> 32) ^ (uint32_t)k) * 0x9e3779b97f4a7c15ULL;
+    return (size_t)(h >> 32) & m;
+  }
+
   void reset(size_t expected) {
     const size_t need = tableCap(expected);
     if (need > keys.size()) {
@@ -161,7 +234,7 @@ struct NameHash {
   }
   // Returns false if key already present in current generation.
   bool insertUnique(uint64_t k, int v) {
-    size_t idx = (size_t)((k * 0x9e3779b97f4a7c15ULL) >> 32) & mask;
+    size_t idx = slotFor(k, mask);
     while (gens[idx] == gen) {
       if (keys[idx] == k) return false;
       idx = (idx + 1) & mask;
@@ -172,7 +245,7 @@ struct NameHash {
     return true;
   }
   int find(uint64_t k) const {
-    size_t idx = (size_t)((k * 0x9e3779b97f4a7c15ULL) >> 32) & mask;
+    size_t idx = slotFor(k, mask);
     while (gens[idx] == gen) {
       if (keys[idx] == k) return vals[idx];
       idx = (idx + 1) & mask;
@@ -432,35 +505,200 @@ inline std::vector<int> swappableEntitiesImpl(const PermInput& P, int& numKindsO
   return ent;
 }
 
-// Compute squared distance matrix d2[p * gCnt + g] = |pd[p] - gt[g]|^2 with exact mul+add order (0-ULP vs scalar under -ffp-contract=off).
-inline void computeDist2Matrix(const double* px, const double* py, const double* pz, size_t pCnt,
-                               const double* gx, const double* gy, const double* gz, size_t gCnt,
-                               double* d2Out) {
+// Fast bit-exact unit-weight (w == 1.0) rigid alignment matching of3::weightedAlign to 0-ULP across all
+// 4 IEEE-754 rounding modes and compiler contraction settings; falls back to of3::weightedAlign on extreme/non-finite inputs.
+// Runtime probe for whether the current translation unit contracts scalar `a * b + c` into FMA.
+// Exact across all 4 IEEE-754 rounding modes: exact value is 2^-104 (power of 2), whereas unfused mul+add
+// rounds (1 + 2^-52)^2 to 1 + 2^-51 (or 1 + 2^-51 + 2^-52 in FE_UPWARD), yielding 0.0 or 2^-52 != 2^-104.
+#if !defined(__CUDACC__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((noinline))
+#endif
+inline bool tuUsesFmaContract() noexcept {
+  static const bool usesFma = []() noexcept {
+    volatile double va = 1.0 + 0x1p-52;
+    volatile double vb = 1.0 + 0x1p-52;
+    volatile double vc = -1.0 - 0x1p-51;
+    const double a = va, b = vb, c = vc;
+    const double r = a * b + c;
+    return r == 0x1p-104;
+  }();
+  return usesFma;
+}
+
+inline int normalFrexpExp(double v) noexcept {
+  uint64_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  return (int)((bits >> 52) & 0x7FFu) - 1022;
+}
+
+inline void weightedAlignUnit(const double* __restrict__ ax, const double* __restrict__ ay, const double* __restrict__ az,
+                              const double* __restrict__ bx, const double* __restrict__ by, const double* __restrict__ bz,
+                              size_t n, double R[3][3], double t[3]) {
+  auto setIdentity = [&](const double ca[3], const double cb[3]) {
+    for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) R[p][q] = p == q ? 1.0 : 0.0;
+    for (int p = 0; p < 3; ++p) {
+      const double diff = (std::isfinite(ca[p]) && std::isfinite(cb[p])) ? (cb[p] - ca[p]) : 0.0;
+      t[p] = std::isfinite(diff) ? diff : 0.0;
+    }
+  };
+  if (n == 0) {
+    const double z[3] = {0.0, 0.0, 0.0};
+    setIdentity(z, z);
+    return;
+  }
+  auto fallback = [&]() {
+    std::vector<double> a(n * 3), b(n * 3), w(n, 1.0);
+    for (size_t i = 0; i < n; ++i) {
+      a[i * 3 + 0] = ax[i]; a[i * 3 + 1] = ay[i]; a[i * 3 + 2] = az[i];
+      b[i * 3 + 0] = bx[i]; b[i * 3 + 1] = by[i]; b[i * 3 + 2] = bz[i];
+    }
+    weightedAlign(a, b, w, R, t);
+  };
+
+  constexpr double kMinNorm = 1e-100;
+  constexpr double kMaxNorm = 1e100;
+  double maxCoordA = 0.0, maxCoordB = 0.0;
+  bool hasA[3] = {false, false, false}, hasB[3] = {false, false, false};
+  int maxExpA[3] = {0, 0, 0}, maxExpB[3] = {0, 0, 0};
+  double sumA[3] = {0.0, 0.0, 0.0}, sumB[3] = {0.0, 0.0, 0.0};
+  for (size_t i = 0; i < n; ++i) {
+    const double ac[3] = {ax[i], ay[i], az[i]};
+    const double bc[3] = {bx[i], by[i], bz[i]};
+    for (int c = 0; c < 3; ++c) {
+      const double aa = std::fabs(ac[c]), bb = std::fabs(bc[c]);
+      if (!std::isfinite(aa) || !std::isfinite(bb) || aa > kMaxNorm || bb > kMaxNorm ||
+          (aa > 0.0 && aa < kMinNorm) || (bb > 0.0 && bb < kMinNorm)) {
+        fallback();
+        return;
+      }
+      if (aa > maxCoordA) maxCoordA = aa;
+      if (bb > maxCoordB) maxCoordB = bb;
+      if (aa > 0.0) {
+        const int ea = normalFrexpExp(aa);
+        if (!hasA[c] || ea > maxExpA[c]) { maxExpA[c] = ea; hasA[c] = true; }
+        sumA[c] += ac[c];
+      }
+      if (bb > 0.0) {
+        const int eb = normalFrexpExp(bb);
+        if (!hasB[c] || eb > maxExpB[c]) { maxExpB[c] = eb; hasB[c] = true; }
+        sumB[c] += bc[c];
+      }
+    }
+  }
+  const double denomScaled = 0.5 * (double)n + std::ldexp(EPS, -1);
+  double ca[3] = {0.0, 0.0, 0.0}, cb[3] = {0.0, 0.0, 0.0};
+  for (int c = 0; c < 3; ++c) {
+    if (hasA[c]) {
+      const double caScaled = std::ldexp(sumA[c], -(1 + maxExpA[c]));
+      ca[c] = std::ldexp(caScaled / denomScaled, maxExpA[c]);
+    }
+    if (hasB[c]) {
+      const double cbScaled = std::ldexp(sumB[c], -(1 + maxExpB[c]));
+      cb[c] = std::ldexp(cbScaled / denomScaled, maxExpB[c]);
+    }
+  }
+  if (!std::isfinite(ca[0]) || !std::isfinite(ca[1]) || !std::isfinite(ca[2]) ||
+      !std::isfinite(cb[0]) || !std::isfinite(cb[1]) || !std::isfinite(cb[2])) {
+    setIdentity(ca, cb);
+    return;
+  }
+
+  bool anyTerm = false;
+  int maxExpS = std::numeric_limits<int>::min();
+  double Sraw[3][3] = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+  const bool useFma = tuUsesFmaContract();
+  for (size_t i = 0; i < n; ++i) {
+    const double da0 = ax[i] - ca[0], da1 = ay[i] - ca[1], da2 = az[i] - ca[2];
+    const double db0 = bx[i] - cb[0], db1 = by[i] - cb[1], db2 = bz[i] - cb[2];
+    const double aMag = std::max(std::fabs(da0), std::max(std::fabs(da1), std::fabs(da2)));
+    const double bMag = std::max(std::fabs(db0), std::max(std::fabs(db1), std::fabs(db2)));
+    if (!(aMag > 0.0) || !(bMag > 0.0)) continue;
+    if (aMag < kMinNorm || bMag < kMinNorm || aMag > kMaxNorm || bMag > kMaxNorm) {
+      fallback();
+      return;
+    }
+    const int termExp = 1 + normalFrexpExp(aMag) + normalFrexpExp(bMag);
+    if (!anyTerm || termExp > maxExpS) { maxExpS = termExp; anyTerm = true; }
+    if (useFma) {
+      Sraw[0][0] = std::fma(da0, db0, Sraw[0][0]); Sraw[0][1] = std::fma(da0, db1, Sraw[0][1]); Sraw[0][2] = std::fma(da0, db2, Sraw[0][2]);
+      Sraw[1][0] = std::fma(da1, db0, Sraw[1][0]); Sraw[1][1] = std::fma(da1, db1, Sraw[1][1]); Sraw[1][2] = std::fma(da1, db2, Sraw[1][2]);
+      Sraw[2][0] = std::fma(da2, db0, Sraw[2][0]); Sraw[2][1] = std::fma(da2, db1, Sraw[2][1]); Sraw[2][2] = std::fma(da2, db2, Sraw[2][2]);
+    } else {
+      Sraw[0][0] += da0 * db0; Sraw[0][1] += da0 * db1; Sraw[0][2] += da0 * db2;
+      Sraw[1][0] += da1 * db0; Sraw[1][1] += da1 * db1; Sraw[1][2] += da1 * db2;
+      Sraw[2][0] += da2 * db0; Sraw[2][1] += da2 * db1; Sraw[2][2] += da2 * db2;
+    }
+  }
+  if (!anyTerm) {
+    setIdentity(ca, cb);
+    return;
+  }
+  double S[3][3];
+  for (int p = 0; p < 3; ++p) {
+    for (int q = 0; q < 3; ++q) {
+      const double v = Sraw[p][q];
+      if (!std::isfinite(v) || (v != 0.0 && std::fabs(v) < kMinNorm)) {
+        fallback();
+        return;
+      }
+      S[p][q] = std::ldexp(v, -maxExpS);
+    }
+  }
+  const double N[4][4] = {{S[0][0] + S[1][1] + S[2][2], S[1][2] - S[2][1], S[2][0] - S[0][2], S[0][1] - S[1][0]},
+                          {S[1][2] - S[2][1], S[0][0] - S[1][1] - S[2][2], S[0][1] + S[1][0], S[2][0] + S[0][2]},
+                          {S[2][0] - S[0][2], S[0][1] + S[1][0], -S[0][0] + S[1][1] - S[2][2], S[1][2] + S[2][1]},
+                          {S[0][1] - S[1][0], S[2][0] + S[0][2], S[1][2] + S[2][1], -S[0][0] - S[1][1] + S[2][2]}};
+  double maxAbsN = 0.0;
+  for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) maxAbsN = std::max(maxAbsN, std::fabs(N[i][j]));
+  if (!(maxAbsN > 0.0) || !std::isfinite(maxAbsN)) {
+    setIdentity(ca, cb);
+    return;
+  }
+  double A[4][4], V[4][4];
+  for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) { A[i][j] = N[i][j] / maxAbsN; V[i][j] = i == j; }
+  for (int sweep = 0; sweep < 60; ++sweep) {
+    double off = 0.0; for (int i = 0; i < 4; ++i) for (int j = i + 1; j < 4; ++j) off += A[i][j] * A[i][j];
+    if (off < 1e-30) break;
+    for (int p = 0; p < 4; ++p) for (int q = p + 1; q < 4; ++q) {
+      if (std::fabs(A[p][q]) < 1e-300) continue;
+      const double th = (A[q][q] - A[p][p]) / (2 * A[p][q]);
+      const double tt = (th >= 0 ? 1 : -1) / (std::fabs(th) + std::hypot(th, 1.0)), c = 1 / std::hypot(tt, 1.0), s = tt * c;
+      for (int k = 0; k < 4; ++k) { const double x = A[k][p], y = A[k][q]; A[k][p] = c * x - s * y; A[k][q] = s * x + c * y; }
+      for (int k = 0; k < 4; ++k) { const double x = A[p][k], y = A[q][k]; A[p][k] = c * x - s * y; A[q][k] = s * x + c * y; }
+      for (int k = 0; k < 4; ++k) { const double x = V[k][p], y = V[k][q]; V[k][p] = c * x - s * y; V[k][q] = s * x + c * y; }
+    }
+  }
+  int best = 0; for (int i = 1; i < 4; ++i) if (A[i][i] > A[best][best]) best = i;
+  const double q0 = V[0][best], q1 = V[1][best], q2 = V[2][best], q3 = V[3][best];
+  const double Rm[3][3] = {{q0 * q0 + q1 * q1 - q2 * q2 - q3 * q3, 2 * (q1 * q2 - q0 * q3), 2 * (q1 * q3 + q0 * q2)},
+                           {2 * (q1 * q2 + q0 * q3), q0 * q0 - q1 * q1 + q2 * q2 - q3 * q3, 2 * (q2 * q3 - q0 * q1)},
+                           {2 * (q1 * q3 - q0 * q2), 2 * (q2 * q3 + q0 * q1), q0 * q0 - q1 * q1 - q2 * q2 + q3 * q3}};
+  for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) R[p][q] = Rm[p][q];
+  const double scaleT = (maxCoordA > 1e300 || maxCoordB > 1e300) ? 0.25 : 1.0;
+  for (int p = 0; p < 3; ++p) {
+    double v = cb[p] * scaleT;
+    for (int q = 0; q < 3; ++q) v -= R[p][q] * (ca[q] * scaleT);
+    t[p] = std::fabs(v) <= std::numeric_limits<double>::max() * scaleT ? v / scaleT : 0.0;
+  }
+}
+
+// Compute squared distance matrix d2[p * gCnt + g] = |pd[p] - gt[g]|^2 with exact mul+add order (0-ULP across scalar/AVX2/AVX-512F and all 4 rounding modes).
+#if !defined(__CUDACC__) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, optimize("fp-contract=off")))
+#endif
+static inline void computeDist2MatrixScalar(const double* __restrict__ px, const double* __restrict__ py,
+                                            const double* __restrict__ pz, size_t pCnt,
+                                            const double* __restrict__ gx, const double* __restrict__ gy,
+                                            const double* __restrict__ gz, size_t gCnt,
+                                            double* __restrict__ d2Out) noexcept {
+#if !defined(__CUDACC__) && defined(__clang__)
+#pragma clang fp contract(off)
+#endif
   for (size_t p = 0; p < pCnt; ++p) {
     const double x = px[p], y = py[p], z = pz[p];
     double* row = d2Out + p * gCnt;
     size_t g = 0;
-#if !defined(__CUDACC__) && defined(__AVX512F__)
-    const __m512d vx = _mm512_set1_pd(x), vy = _mm512_set1_pd(y), vz = _mm512_set1_pd(z);
-    for (; g + 8 <= gCnt; g += 8) {
-      const __m512d dx = _mm512_sub_pd(vx, _mm512_loadu_pd(gx + g));
-      const __m512d dy = _mm512_sub_pd(vy, _mm512_loadu_pd(gy + g));
-      const __m512d dz = _mm512_sub_pd(vz, _mm512_loadu_pd(gz + g));
-      const __m512d s = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
-                                      _mm512_mul_pd(dz, dz));
-      _mm512_storeu_pd(row + g, s);
-    }
-#elif !defined(__CUDACC__) && defined(__AVX2__)
-    const __m256d vx = _mm256_set1_pd(x), vy = _mm256_set1_pd(y), vz = _mm256_set1_pd(z);
-    for (; g + 4 <= gCnt; g += 4) {
-      const __m256d dx = _mm256_sub_pd(vx, _mm256_loadu_pd(gx + g));
-      const __m256d dy = _mm256_sub_pd(vy, _mm256_loadu_pd(gy + g));
-      const __m256d dz = _mm256_sub_pd(vz, _mm256_loadu_pd(gz + g));
-      const __m256d s = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
-                                      _mm256_mul_pd(dz, dz));
-      _mm256_storeu_pd(row + g, s);
-    }
-#elif !defined(__CUDACC__) && defined(__ARM_NEON) && defined(__aarch64__)
+#if !defined(__CUDACC__) && defined(__ARM_NEON) && defined(__aarch64__)
     const float64x2_t vx = vdupq_n_f64(x), vy = vdupq_n_f64(y), vz = vdupq_n_f64(z);
     for (; g + 2 <= gCnt; g += 2) {
       const float64x2_t dx = vsubq_f64(vx, vld1q_f64(gx + g));
@@ -475,6 +713,899 @@ inline void computeDist2Matrix(const double* px, const double* py, const double*
       row[g] = (dx * dx + dy * dy) + dz * dz;
     }
   }
+}
+
+#if !defined(__CUDACC__) && (OF3PERM_X86_RUNTIME_AVX2 || defined(__AVX2__))
+#if OF3PERM_X86_RUNTIME_AVX2
+#if defined(__clang__)
+__attribute__((target("avx2")))
+#else
+__attribute__((noinline, target("avx2"), optimize("fp-contract=off")))
+#endif
+#elif defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, optimize("fp-contract=off")))
+#endif
+static inline void computeDist2MatrixAvx2(const double* __restrict__ px, const double* __restrict__ py,
+                                          const double* __restrict__ pz, size_t pCnt,
+                                          const double* __restrict__ gx, const double* __restrict__ gy,
+                                          const double* __restrict__ gz, size_t gCnt,
+                                          double* __restrict__ d2Out) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  size_t p = 0;
+  for (; p + 4 <= pCnt; p += 4) {
+    const __m256d vx0 = _mm256_set1_pd(px[p + 0]), vy0 = _mm256_set1_pd(py[p + 0]), vz0 = _mm256_set1_pd(pz[p + 0]);
+    const __m256d vx1 = _mm256_set1_pd(px[p + 1]), vy1 = _mm256_set1_pd(py[p + 1]), vz1 = _mm256_set1_pd(pz[p + 1]);
+    const __m256d vx2 = _mm256_set1_pd(px[p + 2]), vy2 = _mm256_set1_pd(py[p + 2]), vz2 = _mm256_set1_pd(pz[p + 2]);
+    const __m256d vx3 = _mm256_set1_pd(px[p + 3]), vy3 = _mm256_set1_pd(py[p + 3]), vz3 = _mm256_set1_pd(pz[p + 3]);
+    double* r0 = d2Out + (p + 0) * gCnt;
+    double* r1 = d2Out + (p + 1) * gCnt;
+    double* r2 = d2Out + (p + 2) * gCnt;
+    double* r3 = d2Out + (p + 3) * gCnt;
+    size_t g = 0;
+    for (; g + 4 <= gCnt; g += 4) {
+      const __m256d vgx = _mm256_loadu_pd(gx + g);
+      const __m256d vgy = _mm256_loadu_pd(gy + g);
+      const __m256d vgz = _mm256_loadu_pd(gz + g);
+      const __m256d dx0 = _mm256_sub_pd(vx0, vgx), dy0 = _mm256_sub_pd(vy0, vgy), dz0 = _mm256_sub_pd(vz0, vgz);
+      const __m256d dx1 = _mm256_sub_pd(vx1, vgx), dy1 = _mm256_sub_pd(vy1, vgy), dz1 = _mm256_sub_pd(vz1, vgz);
+      const __m256d dx2 = _mm256_sub_pd(vx2, vgx), dy2 = _mm256_sub_pd(vy2, vgy), dz2 = _mm256_sub_pd(vz2, vgz);
+      const __m256d dx3 = _mm256_sub_pd(vx3, vgx), dy3 = _mm256_sub_pd(vy3, vgy), dz3 = _mm256_sub_pd(vz3, vgz);
+      _mm256_storeu_pd(r0 + g, _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx0, dx0), _mm256_mul_pd(dy0, dy0)), _mm256_mul_pd(dz0, dz0)));
+      _mm256_storeu_pd(r1 + g, _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx1, dx1), _mm256_mul_pd(dy1, dy1)), _mm256_mul_pd(dz1, dz1)));
+      _mm256_storeu_pd(r2 + g, _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx2, dx2), _mm256_mul_pd(dy2, dy2)), _mm256_mul_pd(dz2, dz2)));
+      _mm256_storeu_pd(r3 + g, _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx3, dx3), _mm256_mul_pd(dy3, dy3)), _mm256_mul_pd(dz3, dz3)));
+    }
+    for (; g < gCnt; ++g) {
+      const double gxv = gx[g], gyv = gy[g], gzv = gz[g];
+      for (size_t k = 0; k < 4; ++k) {
+        const double dx = px[p + k] - gxv, dy = py[p + k] - gyv, dz = pz[p + k] - gzv;
+        d2Out[(p + k) * gCnt + g] = (dx * dx + dy * dy) + dz * dz;
+      }
+    }
+  }
+  for (; p < pCnt; ++p) {
+    const double x = px[p], y = py[p], z = pz[p];
+    double* row = d2Out + p * gCnt;
+    const __m256d vx = _mm256_set1_pd(x), vy = _mm256_set1_pd(y), vz = _mm256_set1_pd(z);
+    size_t g = 0;
+    for (; g + 4 <= gCnt; g += 4) {
+      const __m256d dx = _mm256_sub_pd(vx, _mm256_loadu_pd(gx + g));
+      const __m256d dy = _mm256_sub_pd(vy, _mm256_loadu_pd(gy + g));
+      const __m256d dz = _mm256_sub_pd(vz, _mm256_loadu_pd(gz + g));
+      _mm256_storeu_pd(row + g, _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)), _mm256_mul_pd(dz, dz)));
+    }
+    for (; g < gCnt; ++g) {
+      const double dx = x - gx[g], dy = y - gy[g], dz = z - gz[g];
+      row[g] = (dx * dx + dy * dy) + dz * dz;
+    }
+  }
+}
+#endif
+
+#if !defined(__CUDACC__) && (OF3PERM_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+#if OF3PERM_X86_RUNTIME_AVX512
+#if defined(__clang__)
+__attribute__((target("avx512f")))
+#else
+__attribute__((noinline, target("avx512f"), optimize("fp-contract=off")))
+#endif
+#elif defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, optimize("fp-contract=off")))
+#endif
+static inline void computeDist2MatrixAvx512(const double* __restrict__ px, const double* __restrict__ py,
+                                            const double* __restrict__ pz, size_t pCnt,
+                                            const double* __restrict__ gx, const double* __restrict__ gy,
+                                            const double* __restrict__ gz, size_t gCnt,
+                                            double* __restrict__ d2Out) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  size_t p = 0;
+  for (; p + 4 <= pCnt; p += 4) {
+    const __m512d vx0 = _mm512_set1_pd(px[p + 0]), vy0 = _mm512_set1_pd(py[p + 0]), vz0 = _mm512_set1_pd(pz[p + 0]);
+    const __m512d vx1 = _mm512_set1_pd(px[p + 1]), vy1 = _mm512_set1_pd(py[p + 1]), vz1 = _mm512_set1_pd(pz[p + 1]);
+    const __m512d vx2 = _mm512_set1_pd(px[p + 2]), vy2 = _mm512_set1_pd(py[p + 2]), vz2 = _mm512_set1_pd(pz[p + 2]);
+    const __m512d vx3 = _mm512_set1_pd(px[p + 3]), vy3 = _mm512_set1_pd(py[p + 3]), vz3 = _mm512_set1_pd(pz[p + 3]);
+    double* r0 = d2Out + (p + 0) * gCnt;
+    double* r1 = d2Out + (p + 1) * gCnt;
+    double* r2 = d2Out + (p + 2) * gCnt;
+    double* r3 = d2Out + (p + 3) * gCnt;
+    size_t g = 0;
+    for (; g + 8 <= gCnt; g += 8) {
+      const __m512d vgx = _mm512_loadu_pd(gx + g);
+      const __m512d vgy = _mm512_loadu_pd(gy + g);
+      const __m512d vgz = _mm512_loadu_pd(gz + g);
+      const __m512d dx0 = _mm512_sub_pd(vx0, vgx), dy0 = _mm512_sub_pd(vy0, vgy), dz0 = _mm512_sub_pd(vz0, vgz);
+      const __m512d dx1 = _mm512_sub_pd(vx1, vgx), dy1 = _mm512_sub_pd(vy1, vgy), dz1 = _mm512_sub_pd(vz1, vgz);
+      const __m512d dx2 = _mm512_sub_pd(vx2, vgx), dy2 = _mm512_sub_pd(vy2, vgy), dz2 = _mm512_sub_pd(vz2, vgz);
+      const __m512d dx3 = _mm512_sub_pd(vx3, vgx), dy3 = _mm512_sub_pd(vy3, vgy), dz3 = _mm512_sub_pd(vz3, vgz);
+      _mm512_storeu_pd(r0 + g, _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx0, dx0), _mm512_mul_pd(dy0, dy0)), _mm512_mul_pd(dz0, dz0)));
+      _mm512_storeu_pd(r1 + g, _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx1, dx1), _mm512_mul_pd(dy1, dy1)), _mm512_mul_pd(dz1, dz1)));
+      _mm512_storeu_pd(r2 + g, _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx2, dx2), _mm512_mul_pd(dy2, dy2)), _mm512_mul_pd(dz2, dz2)));
+      _mm512_storeu_pd(r3 + g, _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx3, dx3), _mm512_mul_pd(dy3, dy3)), _mm512_mul_pd(dz3, dz3)));
+    }
+    for (; g < gCnt; ++g) {
+      const double gxv = gx[g], gyv = gy[g], gzv = gz[g];
+      for (size_t k = 0; k < 4; ++k) {
+        const double dx = px[p + k] - gxv, dy = py[p + k] - gyv, dz = pz[p + k] - gzv;
+        d2Out[(p + k) * gCnt + g] = (dx * dx + dy * dy) + dz * dz;
+      }
+    }
+  }
+  for (; p < pCnt; ++p) {
+    const double x = px[p], y = py[p], z = pz[p];
+    double* row = d2Out + p * gCnt;
+    const __m512d vx = _mm512_set1_pd(x), vy = _mm512_set1_pd(y), vz = _mm512_set1_pd(z);
+    size_t g = 0;
+    for (; g + 8 <= gCnt; g += 8) {
+      const __m512d dx = _mm512_sub_pd(vx, _mm512_loadu_pd(gx + g));
+      const __m512d dy = _mm512_sub_pd(vy, _mm512_loadu_pd(gy + g));
+      const __m512d dz = _mm512_sub_pd(vz, _mm512_loadu_pd(gz + g));
+      _mm512_storeu_pd(row + g, _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)), _mm512_mul_pd(dz, dz)));
+    }
+    for (; g < gCnt; ++g) {
+      const double dx = x - gx[g], dy = y - gy[g], dz = z - gz[g];
+      row[g] = (dx * dx + dy * dy) + dz * dz;
+    }
+  }
+}
+#endif
+
+inline void computeDist2Matrix(const double* px, const double* py, const double* pz, size_t pCnt,
+                               const double* gx, const double* gy, const double* gz, size_t gCnt,
+                               double* d2Out) noexcept {
+  if (pCnt == 0 || gCnt == 0) return;
+#if !defined(__CUDACC__)
+  const int lvl = activeSimdLevel();
+#if OF3PERM_X86_RUNTIME_AVX512 || defined(__AVX512F__)
+  if (lvl >= 2 && gCnt >= 8) {
+    computeDist2MatrixAvx512(px, py, pz, pCnt, gx, gy, gz, gCnt, d2Out);
+    return;
+  }
+#endif
+#if OF3PERM_X86_RUNTIME_AVX2 || defined(__AVX2__)
+  if (lvl >= 1 && gCnt >= 4) {
+    computeDist2MatrixAvx2(px, py, pz, pCnt, gx, gy, gz, gCnt, d2Out);
+    return;
+  }
+#endif
+#endif
+  computeDist2MatrixScalar(px, py, pz, pCnt, gx, gy, gz, gCnt, d2Out);
+}
+
+// SoA PairStats storage with +16 zeroed tail padding per row for ASan-safe SIMD candidate matching.
+struct PairStatsSoA {
+  size_t nP = 0, nG = 0, stride = 0, plane = 0;
+  std::vector<double> buf;     // 14 contiguous SoA planes of size `plane`
+  std::vector<uint8_t> flags;  // 0x00: !hasPts, 0x80: hasPts && finite, 0x81: hasPts && !finite
+
+  inline double* pDiv0() noexcept { return buf.data() + 0 * plane; }
+  inline double* pDiv1() noexcept { return buf.data() + 1 * plane; }
+  inline double* pDiv2() noexcept { return buf.data() + 2 * plane; }
+  inline double* gtDiv0() noexcept { return buf.data() + 3 * plane; }
+  inline double* gtDiv1() noexcept { return buf.data() + 4 * plane; }
+  inline double* gtDiv2() noexcept { return buf.data() + 5 * plane; }
+  inline double* gtAbsDiv0() noexcept { return buf.data() + 6 * plane; }
+  inline double* gtAbsDiv1() noexcept { return buf.data() + 7 * plane; }
+  inline double* gtAbsDiv2() noexcept { return buf.data() + 8 * plane; }
+  inline double* pcErr0() noexcept { return buf.data() + 9 * plane; }
+  inline double* pcErr1() noexcept { return buf.data() + 10 * plane; }
+  inline double* pcErr2() noexcept { return buf.data() + 11 * plane; }
+  inline double* cScaled() noexcept { return buf.data() + 12 * plane; }
+  inline double* epsMul() noexcept { return buf.data() + 13 * plane; }
+
+  inline const double* pDiv0() const noexcept { return buf.data() + 0 * plane; }
+  inline const double* pDiv1() const noexcept { return buf.data() + 1 * plane; }
+  inline const double* pDiv2() const noexcept { return buf.data() + 2 * plane; }
+  inline const double* gtDiv0() const noexcept { return buf.data() + 3 * plane; }
+  inline const double* gtDiv1() const noexcept { return buf.data() + 4 * plane; }
+  inline const double* gtDiv2() const noexcept { return buf.data() + 5 * plane; }
+  inline const double* gtAbsDiv0() const noexcept { return buf.data() + 6 * plane; }
+  inline const double* gtAbsDiv1() const noexcept { return buf.data() + 7 * plane; }
+  inline const double* gtAbsDiv2() const noexcept { return buf.data() + 8 * plane; }
+  inline const double* pcErr0() const noexcept { return buf.data() + 9 * plane; }
+  inline const double* pcErr1() const noexcept { return buf.data() + 10 * plane; }
+  inline const double* pcErr2() const noexcept { return buf.data() + 11 * plane; }
+  inline const double* cScaled() const noexcept { return buf.data() + 12 * plane; }
+  inline const double* epsMul() const noexcept { return buf.data() + 13 * plane; }
+
+  void init(size_t np, size_t ng) {
+    nP = np;
+    nG = ng;
+    stride = (ng + 16 + 7) & ~size_t(7);
+    plane = np * stride + 16;
+    buf.assign(14 * plane, 0.0);
+    flags.assign(plane, 0);
+  }
+
+  inline void setFinalized(size_t pIdx, size_t gIdx, const double pc[3], const double pcAbs[3],
+                           const double gtSum[3], const double gtAbs[3], double cnt) noexcept {
+    const size_t idx = pIdx * stride + gIdx;
+    if (!(cnt > 0.0)) {
+      flags[idx] = 0;
+      return;
+    }
+    const double denom = cnt + 1e-4;
+    const double invDenom = 1.0 / denom;
+    const double em = 8.0 * (cnt + 8.0) * 1.12e-16;
+    const double cs = cnt * invDenom;
+    cScaled()[idx] = cs;
+    epsMul()[idx] = em;
+    const double pd0 = pc[0] / denom, pd1 = pc[1] / denom, pd2 = pc[2] / denom;
+    const double gd0 = gtSum[0] * invDenom, gd1 = gtSum[1] * invDenom, gd2 = gtSum[2] * invDenom;
+    const double ga0 = gtAbs[0] * invDenom, ga1 = gtAbs[1] * invDenom, ga2 = gtAbs[2] * invDenom;
+    const double pe0 = em * (pcAbs[0] * invDenom) + 1e-300;
+    const double pe1 = em * (pcAbs[1] * invDenom) + 1e-300;
+    const double pe2 = em * (pcAbs[2] * invDenom) + 1e-300;
+    pDiv0()[idx] = pd0; pDiv1()[idx] = pd1; pDiv2()[idx] = pd2;
+    gtDiv0()[idx] = gd0; gtDiv1()[idx] = gd1; gtDiv2()[idx] = gd2;
+    gtAbsDiv0()[idx] = ga0; gtAbsDiv1()[idx] = ga1; gtAbsDiv2()[idx] = ga2;
+    pcErr0()[idx] = pe0; pcErr1()[idx] = pe1; pcErr2()[idx] = pe2;
+    const bool ok = std::isfinite(cs) && std::isfinite(em) &&
+                    std::isfinite(pd0) && std::isfinite(pd1) && std::isfinite(pd2) &&
+                    std::isfinite(gd0) && std::isfinite(gd1) && std::isfinite(gd2) &&
+                    std::isfinite(ga0) && std::isfinite(ga1) && std::isfinite(ga2) &&
+                    std::isfinite(pe0) && std::isfinite(pe1) && std::isfinite(pe2) &&
+                    std::isfinite(pcAbs[0]) && std::isfinite(pcAbs[1]) && std::isfinite(pcAbs[2]) &&
+                    std::isfinite(gtAbs[0]) && std::isfinite(gtAbs[1]) && std::isfinite(gtAbs[2]);
+    flags[idx] = ok ? 0x80u : 0x81u;
+  }
+};
+
+struct PairAccum {
+  double pc[3], pcAbs[3], gtSum[3], gtAbs[3], cnt;
+};
+
+static inline PairAccum accumPairDenseScalar(const int* __restrict__ lmt,
+                                             const double* __restrict__ px, const double* __restrict__ py, const double* __restrict__ pz,
+                                             const double* __restrict__ pax, const double* __restrict__ pay, const double* __restrict__ paz,
+                                             size_t nPts, const uint8_t* __restrict__ hasRes,
+                                             const double* __restrict__ gx, const double* __restrict__ gy, const double* __restrict__ gz,
+                                             const double* __restrict__ gax, const double* __restrict__ gay, const double* __restrict__ gaz) noexcept {
+  PairAccum out = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, 0.0};
+  for (size_t i = 0; i < nPts; ++i) {
+    const size_t idx = (size_t)lmt[i];
+    if (!hasRes[idx]) continue;
+    out.pc[0] += px[i]; out.pc[1] += py[i]; out.pc[2] += pz[i];
+    out.pcAbs[0] += pax[i]; out.pcAbs[1] += pay[i]; out.pcAbs[2] += paz[i];
+    out.gtSum[0] += gx[idx]; out.gtSum[1] += gy[idx]; out.gtSum[2] += gz[idx];
+    out.gtAbs[0] += gax[idx]; out.gtAbs[1] += gay[idx]; out.gtAbs[2] += gaz[idx];
+    out.cnt += 1.0;
+  }
+  return out;
+}
+
+#if !defined(__CUDACC__) && (OF3PERM_X86_RUNTIME_AVX2 || defined(__AVX2__))
+#if OF3PERM_X86_RUNTIME_AVX2
+#if defined(__clang__)
+__attribute__((target("avx2")))
+#else
+__attribute__((target("avx2"), optimize("fp-contract=off")))
+#endif
+#elif defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+static inline double hsum256d(__m256d v) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  alignas(32) double tmp[4];
+  _mm256_store_pd(tmp, v);
+  return (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+}
+
+#if OF3PERM_X86_RUNTIME_AVX2
+#if defined(__clang__)
+__attribute__((target("avx2")))
+#else
+__attribute__((target("avx2"), optimize("fp-contract=off")))
+#endif
+#elif defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+static inline PairAccum accumPairDenseAvx2(const int* __restrict__ lmt, bool isContig,
+                                           const double* __restrict__ px, const double* __restrict__ py, const double* __restrict__ pz,
+                                           const double* __restrict__ pax, const double* __restrict__ pay, const double* __restrict__ paz,
+                                           size_t nPts, const uint8_t* __restrict__ hasRes,
+                                           const double* __restrict__ gx, const double* __restrict__ gy, const double* __restrict__ gz,
+                                           const double* __restrict__ gax, const double* __restrict__ gay, const double* __restrict__ gaz) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  __m256d vpx = _mm256_setzero_pd(), vpy = _mm256_setzero_pd(), vpz = _mm256_setzero_pd();
+  __m256d vpax = _mm256_setzero_pd(), vpay = _mm256_setzero_pd(), vpaz = _mm256_setzero_pd();
+  __m256d vgx = _mm256_setzero_pd(), vgy = _mm256_setzero_pd(), vgz = _mm256_setzero_pd();
+  __m256d vgax = _mm256_setzero_pd(), vgay = _mm256_setzero_pd(), vgaz = _mm256_setzero_pd();
+  const __m256d vzero = _mm256_setzero_pd();
+  int cntI = 0;
+  if (isContig) {
+    const size_t base = (size_t)lmt[0];
+    for (size_t i = 0; i < nPts; i += 4) {
+      const size_t rem = nPts - i;
+      uint32_t m = 0;
+      const size_t lim = rem < 4 ? rem : 4;
+      for (size_t k = 0; k < lim; ++k) m |= (uint32_t)(hasRes[base + i + k] != 0) << k;
+      if (!m) continue;
+      if (m == 0xFu) {
+        vpx = _mm256_add_pd(vpx, _mm256_loadu_pd(px + i));
+        vpy = _mm256_add_pd(vpy, _mm256_loadu_pd(py + i));
+        vpz = _mm256_add_pd(vpz, _mm256_loadu_pd(pz + i));
+        vpax = _mm256_add_pd(vpax, _mm256_loadu_pd(pax + i));
+        vpay = _mm256_add_pd(vpay, _mm256_loadu_pd(pay + i));
+        vpaz = _mm256_add_pd(vpaz, _mm256_loadu_pd(paz + i));
+        vgx = _mm256_add_pd(vgx, _mm256_loadu_pd(gx + base + i));
+        vgy = _mm256_add_pd(vgy, _mm256_loadu_pd(gy + base + i));
+        vgz = _mm256_add_pd(vgz, _mm256_loadu_pd(gz + base + i));
+        vgax = _mm256_add_pd(vgax, _mm256_loadu_pd(gax + base + i));
+        vgay = _mm256_add_pd(vgay, _mm256_loadu_pd(gay + base + i));
+        vgaz = _mm256_add_pd(vgaz, _mm256_loadu_pd(gaz + base + i));
+        cntI += 4;
+      } else {
+        const __m256d vm = _mm256_castsi256_pd(_mm256_setr_epi64x(
+            (m & 1u) ? -1LL : 0LL, (m & 2u) ? -1LL : 0LL, (m & 4u) ? -1LL : 0LL, (m & 8u) ? -1LL : 0LL));
+        vpx = _mm256_add_pd(vpx, _mm256_and_pd(vm, _mm256_loadu_pd(px + i)));
+        vpy = _mm256_add_pd(vpy, _mm256_and_pd(vm, _mm256_loadu_pd(py + i)));
+        vpz = _mm256_add_pd(vpz, _mm256_and_pd(vm, _mm256_loadu_pd(pz + i)));
+        vpax = _mm256_add_pd(vpax, _mm256_and_pd(vm, _mm256_loadu_pd(pax + i)));
+        vpay = _mm256_add_pd(vpay, _mm256_and_pd(vm, _mm256_loadu_pd(pay + i)));
+        vpaz = _mm256_add_pd(vpaz, _mm256_and_pd(vm, _mm256_loadu_pd(paz + i)));
+        vgx = _mm256_add_pd(vgx, _mm256_and_pd(vm, _mm256_loadu_pd(gx + base + i)));
+        vgy = _mm256_add_pd(vgy, _mm256_and_pd(vm, _mm256_loadu_pd(gy + base + i)));
+        vgz = _mm256_add_pd(vgz, _mm256_and_pd(vm, _mm256_loadu_pd(gz + base + i)));
+        vgax = _mm256_add_pd(vgax, _mm256_and_pd(vm, _mm256_loadu_pd(gax + base + i)));
+        vgay = _mm256_add_pd(vgay, _mm256_and_pd(vm, _mm256_loadu_pd(gay + base + i)));
+        vgaz = _mm256_add_pd(vgaz, _mm256_and_pd(vm, _mm256_loadu_pd(gaz + base + i)));
+        cntI += __builtin_popcount(m);
+      }
+    }
+  } else {
+    for (size_t i = 0; i < nPts; i += 4) {
+      const size_t rem = nPts - i;
+      const size_t lim = rem < 4 ? rem : 4;
+      uint32_t m = 0;
+      for (size_t k = 0; k < lim; ++k) m |= (uint32_t)(hasRes[(size_t)lmt[i + k]] != 0) << k;
+      if (!m) continue;
+      const __m128i vidx = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lmt + i));
+      const __m256d vm = _mm256_castsi256_pd(_mm256_setr_epi64x(
+          (m & 1u) ? -1LL : 0LL, (m & 2u) ? -1LL : 0LL, (m & 4u) ? -1LL : 0LL, (m & 8u) ? -1LL : 0LL));
+      vpx = _mm256_add_pd(vpx, _mm256_and_pd(vm, _mm256_loadu_pd(px + i)));
+      vpy = _mm256_add_pd(vpy, _mm256_and_pd(vm, _mm256_loadu_pd(py + i)));
+      vpz = _mm256_add_pd(vpz, _mm256_and_pd(vm, _mm256_loadu_pd(pz + i)));
+      vpax = _mm256_add_pd(vpax, _mm256_and_pd(vm, _mm256_loadu_pd(pax + i)));
+      vpay = _mm256_add_pd(vpay, _mm256_and_pd(vm, _mm256_loadu_pd(pay + i)));
+      vpaz = _mm256_add_pd(vpaz, _mm256_and_pd(vm, _mm256_loadu_pd(paz + i)));
+      vgx = _mm256_add_pd(vgx, _mm256_mask_i32gather_pd(vzero, gx, vidx, vm, 8));
+      vgy = _mm256_add_pd(vgy, _mm256_mask_i32gather_pd(vzero, gy, vidx, vm, 8));
+      vgz = _mm256_add_pd(vgz, _mm256_mask_i32gather_pd(vzero, gz, vidx, vm, 8));
+      vgax = _mm256_add_pd(vgax, _mm256_mask_i32gather_pd(vzero, gax, vidx, vm, 8));
+      vgay = _mm256_add_pd(vgay, _mm256_mask_i32gather_pd(vzero, gay, vidx, vm, 8));
+      vgaz = _mm256_add_pd(vgaz, _mm256_mask_i32gather_pd(vzero, gaz, vidx, vm, 8));
+      cntI += __builtin_popcount(m);
+    }
+  }
+  PairAccum out;
+  out.pc[0] = hsum256d(vpx); out.pc[1] = hsum256d(vpy); out.pc[2] = hsum256d(vpz);
+  out.pcAbs[0] = hsum256d(vpax); out.pcAbs[1] = hsum256d(vpay); out.pcAbs[2] = hsum256d(vpaz);
+  out.gtSum[0] = hsum256d(vgx); out.gtSum[1] = hsum256d(vgy); out.gtSum[2] = hsum256d(vgz);
+  out.gtAbs[0] = hsum256d(vgax); out.gtAbs[1] = hsum256d(vgay); out.gtAbs[2] = hsum256d(vgaz);
+  out.cnt = (double)cntI;
+  return out;
+}
+#endif
+
+#if !defined(__CUDACC__) && (OF3PERM_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+#if OF3PERM_X86_RUNTIME_AVX512
+#if defined(__clang__)
+__attribute__((target("avx512f")))
+#else
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#endif
+#elif defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+static inline double hsum512d(__m512d v) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  alignas(64) double tmp[8];
+  _mm512_store_pd(tmp, v);
+  return ((tmp[0] + tmp[1]) + (tmp[2] + tmp[3])) + ((tmp[4] + tmp[5]) + (tmp[6] + tmp[7]));
+}
+
+#if OF3PERM_X86_RUNTIME_AVX512
+#if defined(__clang__)
+__attribute__((target("avx512f")))
+#else
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#endif
+#elif defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+static inline PairAccum accumPairDenseAvx512(const int* __restrict__ lmt, bool isContig,
+                                             const double* __restrict__ px, const double* __restrict__ py, const double* __restrict__ pz,
+                                             const double* __restrict__ pax, const double* __restrict__ pay, const double* __restrict__ paz,
+                                             size_t nPts, const uint8_t* __restrict__ hasRes,
+                                             const double* __restrict__ gx, const double* __restrict__ gy, const double* __restrict__ gz,
+                                             const double* __restrict__ gax, const double* __restrict__ gay, const double* __restrict__ gaz) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  __m512d vpx = _mm512_setzero_pd(), vpy = _mm512_setzero_pd(), vpz = _mm512_setzero_pd();
+  __m512d vpax = _mm512_setzero_pd(), vpay = _mm512_setzero_pd(), vpaz = _mm512_setzero_pd();
+  __m512d vgx = _mm512_setzero_pd(), vgy = _mm512_setzero_pd(), vgz = _mm512_setzero_pd();
+  __m512d vgax = _mm512_setzero_pd(), vgay = _mm512_setzero_pd(), vgaz = _mm512_setzero_pd();
+  const __m512d vzero = _mm512_setzero_pd();
+  int cntI = 0;
+  if (isContig) {
+    const size_t base = (size_t)lmt[0];
+    for (size_t i = 0; i < nPts; i += 8) {
+      const size_t rem = nPts - i;
+      const uint8_t tailMask = rem >= 8 ? 0xFFu : (uint8_t)((1u << rem) - 1u);
+      const __m128i vh = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(hasRes + base + i));
+      const uint8_t m = (uint8_t)(_mm_movemask_epi8(vh) & tailMask);
+      if (!m) continue;
+      if (m == 0xFFu) {
+        vpx = _mm512_add_pd(vpx, _mm512_loadu_pd(px + i));
+        vpy = _mm512_add_pd(vpy, _mm512_loadu_pd(py + i));
+        vpz = _mm512_add_pd(vpz, _mm512_loadu_pd(pz + i));
+        vpax = _mm512_add_pd(vpax, _mm512_loadu_pd(pax + i));
+        vpay = _mm512_add_pd(vpay, _mm512_loadu_pd(pay + i));
+        vpaz = _mm512_add_pd(vpaz, _mm512_loadu_pd(paz + i));
+        vgx = _mm512_add_pd(vgx, _mm512_loadu_pd(gx + base + i));
+        vgy = _mm512_add_pd(vgy, _mm512_loadu_pd(gy + base + i));
+        vgz = _mm512_add_pd(vgz, _mm512_loadu_pd(gz + base + i));
+        vgax = _mm512_add_pd(vgax, _mm512_loadu_pd(gax + base + i));
+        vgay = _mm512_add_pd(vgay, _mm512_loadu_pd(gay + base + i));
+        vgaz = _mm512_add_pd(vgaz, _mm512_loadu_pd(gaz + base + i));
+        cntI += 8;
+      } else {
+        const __mmask8 km = (__mmask8)m;
+        vpx = _mm512_mask_add_pd(vpx, km, vpx, _mm512_loadu_pd(px + i));
+        vpy = _mm512_mask_add_pd(vpy, km, vpy, _mm512_loadu_pd(py + i));
+        vpz = _mm512_mask_add_pd(vpz, km, vpz, _mm512_loadu_pd(pz + i));
+        vpax = _mm512_mask_add_pd(vpax, km, vpax, _mm512_loadu_pd(pax + i));
+        vpay = _mm512_mask_add_pd(vpay, km, vpay, _mm512_loadu_pd(pay + i));
+        vpaz = _mm512_mask_add_pd(vpaz, km, vpaz, _mm512_loadu_pd(paz + i));
+        vgx = _mm512_mask_add_pd(vgx, km, vgx, _mm512_loadu_pd(gx + base + i));
+        vgy = _mm512_mask_add_pd(vgy, km, vgy, _mm512_loadu_pd(gy + base + i));
+        vgz = _mm512_mask_add_pd(vgz, km, vgz, _mm512_loadu_pd(gz + base + i));
+        vgax = _mm512_mask_add_pd(vgax, km, vgax, _mm512_loadu_pd(gax + base + i));
+        vgay = _mm512_mask_add_pd(vgay, km, vgay, _mm512_loadu_pd(gay + base + i));
+        vgaz = _mm512_mask_add_pd(vgaz, km, vgaz, _mm512_loadu_pd(gaz + base + i));
+        cntI += __builtin_popcount(m);
+      }
+    }
+  } else {
+    for (size_t i = 0; i < nPts; i += 8) {
+      const size_t rem = nPts - i;
+      const size_t lim = rem < 8 ? rem : 8;
+      uint8_t m = 0;
+      for (size_t k = 0; k < lim; ++k) m |= (uint8_t)((hasRes[(size_t)lmt[i + k]] != 0) << k);
+      if (!m) continue;
+      const __mmask8 km = (__mmask8)m;
+      const __m256i vidx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lmt + i));
+      vpx = _mm512_mask_add_pd(vpx, km, vpx, _mm512_loadu_pd(px + i));
+      vpy = _mm512_mask_add_pd(vpy, km, vpy, _mm512_loadu_pd(py + i));
+      vpz = _mm512_mask_add_pd(vpz, km, vpz, _mm512_loadu_pd(pz + i));
+      vpax = _mm512_mask_add_pd(vpax, km, vpax, _mm512_loadu_pd(pax + i));
+      vpay = _mm512_mask_add_pd(vpay, km, vpay, _mm512_loadu_pd(pay + i));
+      vpaz = _mm512_mask_add_pd(vpaz, km, vpaz, _mm512_loadu_pd(paz + i));
+      vgx = _mm512_add_pd(vgx, _mm512_mask_i32gather_pd(vzero, km, vidx, gx, 8));
+      vgy = _mm512_add_pd(vgy, _mm512_mask_i32gather_pd(vzero, km, vidx, gy, 8));
+      vgz = _mm512_add_pd(vgz, _mm512_mask_i32gather_pd(vzero, km, vidx, gz, 8));
+      vgax = _mm512_add_pd(vgax, _mm512_mask_i32gather_pd(vzero, km, vidx, gax, 8));
+      vgay = _mm512_add_pd(vgay, _mm512_mask_i32gather_pd(vzero, km, vidx, gay, 8));
+      vgaz = _mm512_add_pd(vgaz, _mm512_mask_i32gather_pd(vzero, km, vidx, gaz, 8));
+      cntI += __builtin_popcount(m);
+    }
+  }
+  PairAccum out;
+  out.pc[0] = hsum512d(vpx); out.pc[1] = hsum512d(vpy); out.pc[2] = hsum512d(vpz);
+  out.pcAbs[0] = hsum512d(vpax); out.pcAbs[1] = hsum512d(vpay); out.pcAbs[2] = hsum512d(vpaz);
+  out.gtSum[0] = hsum512d(vgx); out.gtSum[1] = hsum512d(vgy); out.gtSum[2] = hsum512d(vgz);
+  out.gtAbs[0] = hsum512d(vgax); out.gtAbs[1] = hsum512d(vgay); out.gtAbs[2] = hsum512d(vgaz);
+  out.cnt = (double)cntI;
+  return out;
+}
+#endif
+
+inline PairAccum accumPairDense(const int* lmt, bool isContig,
+                                const double* px, const double* py, const double* pz,
+                                const double* pax, const double* pay, const double* paz,
+                                size_t nPts, const uint8_t* hasRes,
+                                const double* gx, const double* gy, const double* gz,
+                                const double* gax, const double* gay, const double* gaz) noexcept {
+  if (nPts == 0) return PairAccum{{0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, 0.0};
+#if !defined(__CUDACC__)
+  const int lvl = activeSimdLevel();
+#if OF3PERM_X86_RUNTIME_AVX512 || defined(__AVX512F__)
+  if (lvl >= 2 && nPts >= 8) {
+    return accumPairDenseAvx512(lmt, isContig, px, py, pz, pax, pay, paz, nPts, hasRes, gx, gy, gz, gax, gay, gaz);
+  }
+#endif
+#if OF3PERM_X86_RUNTIME_AVX2 || defined(__AVX2__)
+  if (lvl >= 1 && nPts >= 4) {
+    return accumPairDenseAvx2(lmt, isContig, px, py, pz, pax, pay, paz, nPts, hasRes, gx, gy, gz, gax, gay, gaz);
+  }
+#endif
+#endif
+  return accumPairDenseScalar(lmt, px, py, pz, pax, pay, paz, nPts, hasRes, gx, gy, gz, gax, gay, gaz);
+}
+
+struct RigidCandParams {
+  double r00, r01, r02, t0;
+  double r10, r11, r12, t1;
+  double r20, r21, r22, t2;
+  double ar00, ar01, ar02, at0;
+  double ar10, ar11, ar12, at1;
+  double ar20, ar21, ar22, at2;
+};
+
+struct PairScanResult {
+  int bestGIdx = -1;
+  double bestMid = std::numeric_limits<double>::max();
+  double bestLo = std::numeric_limits<double>::max();
+  double bestHi = std::numeric_limits<double>::max();
+  double secondLo = std::numeric_limits<double>::max();
+  bool needExact = false;
+};
+
+static inline PairScanResult scanPairStatsRowScalar(const PairStatsSoA& soa, size_t rowOff, size_t nG,
+                                                    const uint8_t* __restrict__ usedGt,
+                                                    const RigidCandParams& C) noexcept {
+  constexpr double BIG = std::numeric_limits<double>::max();
+  PairScanResult res;
+  for (size_t gIdx = 0; gIdx < nG; ++gIdx) {
+    if (usedGt[gIdx]) continue;
+    const size_t idx = rowOff + gIdx;
+    const uint8_t fl = soa.flags[idx];
+    double dLo = BIG, dHi = BIG, dMid = BIG;
+    if (fl & 0x80u) {
+      if (fl & 0x01u) { res.needExact = true; return res; }
+      const double cs = soa.cScaled()[idx], em = soa.epsMul()[idx];
+      const double gd0 = soa.gtDiv0()[idx], gd1 = soa.gtDiv1()[idx], gd2 = soa.gtDiv2()[idx];
+      const double ga0 = soa.gtAbsDiv0()[idx], ga1 = soa.gtAbsDiv1()[idx], ga2 = soa.gtAbsDiv2()[idx];
+      const double pd0 = soa.pDiv0()[idx], pd1 = soa.pDiv1()[idx], pd2 = soa.pDiv2()[idx];
+      const double g0 = ((cs * C.t0 + C.r00 * gd0) + C.r01 * gd1) + C.r02 * gd2;
+      const double g1 = ((cs * C.t1 + C.r10 * gd0) + C.r11 * gd1) + C.r12 * gd2;
+      const double g2 = ((cs * C.t2 + C.r20 * gd0) + C.r21 * gd1) + C.r22 * gd2;
+      const double m0 = cs * C.at0 + C.ar00 * ga0 + C.ar01 * ga1 + C.ar02 * ga2;
+      const double m1 = cs * C.at1 + C.ar10 * ga0 + C.ar11 * ga1 + C.ar12 * ga2;
+      const double m2 = cs * C.at2 + C.ar20 * ga0 + C.ar21 * ga1 + C.ar22 * ga2;
+      const double v0 = pd0 - g0, v1 = pd1 - g1, v2 = pd2 - g2;
+      const double e0 = em * m0 + soa.pcErr0()[idx] + 1.6e-15 * (std::fabs(pd0) + std::fabs(g0));
+      const double e1 = em * m1 + soa.pcErr1()[idx] + 1.6e-15 * (std::fabs(pd1) + std::fabs(g1));
+      const double e2 = em * m2 + soa.pcErr2()[idx] + 1.6e-15 * (std::fabs(pd2) + std::fabs(g2));
+      const double av0 = std::fabs(v0), av1 = std::fabs(v1), av2 = std::fabs(v2);
+      const double lo0 = av0 > e0 ? (av0 - e0) : 0.0, hi0 = av0 + e0;
+      const double lo1 = av1 > e1 ? (av1 - e1) : 0.0, hi1 = av1 + e1;
+      const double lo2 = av2 > e2 ? (av2 - e2) : 0.0, hi2 = av2 + e2;
+      const double loSum = lo0 * lo0 + lo1 * lo1 + lo2 * lo2;
+      const double hiSum = hi0 * hi0 + hi1 * hi1 + hi2 * hi2;
+      const double midSum = v0 * v0 + v1 * v1 + v2 * v2;
+      if (!std::isfinite(hiSum) || !std::isfinite(m0) || !std::isfinite(m1) || !std::isfinite(m2)) {
+        res.needExact = true;
+        return res;
+      }
+      const double sumErr = 1.0e-15 * hiSum + 1e-300;
+      dLo = loSum > sumErr ? (loSum - sumErr) : 0.0;
+      dHi = hiSum + sumErr;
+      dMid = midSum;
+      if (!std::isfinite(dHi)) { res.needExact = true; return res; }
+    }
+    if (res.bestGIdx < 0 || dMid < res.bestMid) {
+      if (res.bestGIdx >= 0 && res.bestLo < res.secondLo) res.secondLo = res.bestLo;
+      res.bestGIdx = (int)gIdx;
+      res.bestMid = dMid;
+      res.bestLo = dLo;
+      res.bestHi = dHi;
+    } else if (dLo < res.secondLo) {
+      res.secondLo = dLo;
+    }
+  }
+  return res;
+}
+
+#if !defined(__CUDACC__) && (OF3PERM_X86_RUNTIME_AVX2 || defined(__AVX2__))
+#if OF3PERM_X86_RUNTIME_AVX2
+#if defined(__clang__)
+__attribute__((target("avx2")))
+#else
+__attribute__((target("avx2"), optimize("fp-contract=off")))
+#endif
+#elif defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+static inline PairScanResult scanPairStatsRowAvx2(const PairStatsSoA& soa, size_t rowOff, size_t nG,
+                                                  const uint8_t* __restrict__ usedGt,
+                                                  const RigidCandParams& C) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  constexpr double BIG = std::numeric_limits<double>::max();
+  PairScanResult res;
+  const __m256d vr00 = _mm256_set1_pd(C.r00), vr01 = _mm256_set1_pd(C.r01), vr02 = _mm256_set1_pd(C.r02), vt0 = _mm256_set1_pd(C.t0);
+  const __m256d vr10 = _mm256_set1_pd(C.r10), vr11 = _mm256_set1_pd(C.r11), vr12 = _mm256_set1_pd(C.r12), vt1 = _mm256_set1_pd(C.t1);
+  const __m256d vr20 = _mm256_set1_pd(C.r20), vr21 = _mm256_set1_pd(C.r21), vr22 = _mm256_set1_pd(C.r22), vt2 = _mm256_set1_pd(C.t2);
+  const __m256d var00 = _mm256_set1_pd(C.ar00), var01 = _mm256_set1_pd(C.ar01), var02 = _mm256_set1_pd(C.ar02), vat0 = _mm256_set1_pd(C.at0);
+  const __m256d var10 = _mm256_set1_pd(C.ar10), var11 = _mm256_set1_pd(C.ar11), var12 = _mm256_set1_pd(C.ar12), vat1 = _mm256_set1_pd(C.at1);
+  const __m256d var20 = _mm256_set1_pd(C.ar20), var21 = _mm256_set1_pd(C.ar21), var22 = _mm256_set1_pd(C.ar22), vat2 = _mm256_set1_pd(C.at2);
+  const __m256d vAbsMask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fffffffffffffffLL));
+  const __m256d vZero = _mm256_setzero_pd();
+  const __m256d vE16 = _mm256_set1_pd(1.6e-15);
+  const __m256d vE10 = _mm256_set1_pd(1.0e-15);
+  const __m256d vE300 = _mm256_set1_pd(1e-300);
+  const __m256d vBig = _mm256_set1_pd(BIG);
+
+  const double* pDiv0 = soa.pDiv0() + rowOff;
+  const double* pDiv1 = soa.pDiv1() + rowOff;
+  const double* pDiv2 = soa.pDiv2() + rowOff;
+  const double* gtDiv0 = soa.gtDiv0() + rowOff;
+  const double* gtDiv1 = soa.gtDiv1() + rowOff;
+  const double* gtDiv2 = soa.gtDiv2() + rowOff;
+  const double* gtAbs0 = soa.gtAbsDiv0() + rowOff;
+  const double* gtAbs1 = soa.gtAbsDiv1() + rowOff;
+  const double* gtAbs2 = soa.gtAbsDiv2() + rowOff;
+  const double* pcErr0 = soa.pcErr0() + rowOff;
+  const double* pcErr1 = soa.pcErr1() + rowOff;
+  const double* pcErr2 = soa.pcErr2() + rowOff;
+  const double* cSc = soa.cScaled() + rowOff;
+  const double* epsM = soa.epsMul() + rowOff;
+  const uint8_t* fl = soa.flags.data() + rowOff;
+
+  for (size_t g = 0; g < nG; g += 4) {
+    uint32_t u4 = 0, f4 = 0;
+    std::memcpy(&u4, usedGt + g, 4);
+    const int activeMask = (~_mm_movemask_epi8(_mm_cvtsi32_si128((int)u4))) & 0xF;
+    if (!activeMask) continue;
+    std::memcpy(&f4, fl + g, 4);
+    const __m128i vf = _mm_cvtsi32_si128((int)f4);
+    const int hasPtsMask = _mm_movemask_epi8(vf) & activeMask;
+    const int badFinMask = _mm_movemask_epi8(_mm_slli_epi16(vf, 7)) & activeMask;
+    if (badFinMask) { res.needExact = true; return res; }
+    if (!hasPtsMask) {
+      if (res.bestGIdx < 0) {
+        const int firstLane = __builtin_ctz((unsigned)activeMask);
+        res.bestGIdx = (int)(g + (size_t)firstLane);
+      }
+      continue;
+    }
+
+    const __m256d vcs = _mm256_loadu_pd(cSc + g);
+    const __m256d vem = _mm256_loadu_pd(epsM + g);
+    const __m256d vgd0 = _mm256_loadu_pd(gtDiv0 + g), vgd1 = _mm256_loadu_pd(gtDiv1 + g), vgd2 = _mm256_loadu_pd(gtDiv2 + g);
+    const __m256d vga0 = _mm256_loadu_pd(gtAbs0 + g), vga1 = _mm256_loadu_pd(gtAbs1 + g), vga2 = _mm256_loadu_pd(gtAbs2 + g);
+    const __m256d vpd0 = _mm256_loadu_pd(pDiv0 + g), vpd1 = _mm256_loadu_pd(pDiv1 + g), vpd2 = _mm256_loadu_pd(pDiv2 + g);
+
+    const __m256d vg0 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vcs, vt0), _mm256_mul_pd(vr00, vgd0)), _mm256_mul_pd(vr01, vgd1)), _mm256_mul_pd(vr02, vgd2));
+    const __m256d vg1 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vcs, vt1), _mm256_mul_pd(vr10, vgd0)), _mm256_mul_pd(vr11, vgd1)), _mm256_mul_pd(vr12, vgd2));
+    const __m256d vg2 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vcs, vt2), _mm256_mul_pd(vr20, vgd0)), _mm256_mul_pd(vr21, vgd1)), _mm256_mul_pd(vr22, vgd2));
+
+    const __m256d vm0 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vcs, vat0), _mm256_mul_pd(var00, vga0)), _mm256_mul_pd(var01, vga1)), _mm256_mul_pd(var02, vga2));
+    const __m256d vm1 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vcs, vat1), _mm256_mul_pd(var10, vga0)), _mm256_mul_pd(var11, vga1)), _mm256_mul_pd(var12, vga2));
+    const __m256d vm2 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vcs, vat2), _mm256_mul_pd(var20, vga0)), _mm256_mul_pd(var21, vga1)), _mm256_mul_pd(var22, vga2));
+
+    const __m256d vv0 = _mm256_sub_pd(vpd0, vg0), vv1 = _mm256_sub_pd(vpd1, vg1), vv2 = _mm256_sub_pd(vpd2, vg2);
+    const __m256d ve0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vem, vm0), _mm256_loadu_pd(pcErr0 + g)),
+                                      _mm256_mul_pd(vE16, _mm256_add_pd(_mm256_and_pd(vpd0, vAbsMask), _mm256_and_pd(vg0, vAbsMask))));
+    const __m256d ve1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vem, vm1), _mm256_loadu_pd(pcErr1 + g)),
+                                      _mm256_mul_pd(vE16, _mm256_add_pd(_mm256_and_pd(vpd1, vAbsMask), _mm256_and_pd(vg1, vAbsMask))));
+    const __m256d ve2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vem, vm2), _mm256_loadu_pd(pcErr2 + g)),
+                                      _mm256_mul_pd(vE16, _mm256_add_pd(_mm256_and_pd(vpd2, vAbsMask), _mm256_and_pd(vg2, vAbsMask))));
+
+    const __m256d vav0 = _mm256_and_pd(vv0, vAbsMask), vav1 = _mm256_and_pd(vv1, vAbsMask), vav2 = _mm256_and_pd(vv2, vAbsMask);
+    const __m256d vlo0 = _mm256_max_pd(vZero, _mm256_sub_pd(vav0, ve0)), vhi0 = _mm256_add_pd(vav0, ve0);
+    const __m256d vlo1 = _mm256_max_pd(vZero, _mm256_sub_pd(vav1, ve1)), vhi1 = _mm256_add_pd(vav1, ve1);
+    const __m256d vlo2 = _mm256_max_pd(vZero, _mm256_sub_pd(vav2, ve2)), vhi2 = _mm256_add_pd(vav2, ve2);
+
+    const __m256d vloSum = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vlo0, vlo0), _mm256_mul_pd(vlo1, vlo1)), _mm256_mul_pd(vlo2, vlo2));
+    const __m256d vhiSum = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vhi0, vhi0), _mm256_mul_pd(vhi1, vhi1)), _mm256_mul_pd(vhi2, vhi2));
+    const __m256d vmidSum = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vv0, vv0), _mm256_mul_pd(vv1, vv1)), _mm256_mul_pd(vv2, vv2));
+
+    const __m256d vsumErr = _mm256_add_pd(_mm256_mul_pd(vE10, vhiSum), vE300);
+    const __m256d vdLo = _mm256_max_pd(vZero, _mm256_sub_pd(vloSum, vsumErr));
+    const __m256d vdHi = _mm256_add_pd(vhiSum, vsumErr);
+
+    const __m256d vFin = _mm256_and_pd(_mm256_and_pd(_mm256_cmp_pd(vdHi, vBig, _CMP_LE_OQ), _mm256_cmp_pd(vm0, vBig, _CMP_LE_OQ)),
+                                       _mm256_and_pd(_mm256_cmp_pd(vm1, vBig, _CMP_LE_OQ), _mm256_cmp_pd(vm2, vBig, _CMP_LE_OQ)));
+    const int finMask = _mm256_movemask_pd(vFin);
+    if ((hasPtsMask & ~finMask) != 0) { res.needExact = true; return res; }
+
+    if (res.bestGIdx >= 0) {
+      const int interesting = (_mm256_movemask_pd(_mm256_cmp_pd(vmidSum, _mm256_set1_pd(res.bestMid), _CMP_LT_OQ)) |
+                               _mm256_movemask_pd(_mm256_cmp_pd(vdLo, _mm256_set1_pd(res.secondLo), _CMP_LT_OQ))) & hasPtsMask;
+      if (!interesting) continue;
+    }
+
+    alignas(32) double aMid[4], aLo[4], aHi[4];
+    _mm256_store_pd(aMid, vmidSum);
+    _mm256_store_pd(aLo, vdLo);
+    _mm256_store_pd(aHi, vdHi);
+    int m = activeMask;
+    while (m) {
+      const int lane = __builtin_ctz((unsigned)m);
+      m &= (m - 1);
+      const bool hp = (hasPtsMask & (1 << lane)) != 0;
+      const double dMid = hp ? aMid[lane] : BIG;
+      const double dLo = hp ? aLo[lane] : BIG;
+      const double dHi = hp ? aHi[lane] : BIG;
+      if (res.bestGIdx < 0 || dMid < res.bestMid) {
+        if (res.bestGIdx >= 0 && res.bestLo < res.secondLo) res.secondLo = res.bestLo;
+        res.bestGIdx = (int)(g + (size_t)lane);
+        res.bestMid = dMid;
+        res.bestLo = dLo;
+        res.bestHi = dHi;
+      } else if (dLo < res.secondLo) {
+        res.secondLo = dLo;
+      }
+    }
+  }
+  return res;
+}
+#endif
+
+#if !defined(__CUDACC__) && (OF3PERM_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+#if OF3PERM_X86_RUNTIME_AVX512
+#if defined(__clang__)
+__attribute__((target("avx512f")))
+#else
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#endif
+#elif defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+static inline PairScanResult scanPairStatsRowAvx512(const PairStatsSoA& soa, size_t rowOff, size_t nG,
+                                                    const uint8_t* __restrict__ usedGt,
+                                                    const RigidCandParams& C) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  constexpr double BIG = std::numeric_limits<double>::max();
+  PairScanResult res;
+  const __m512d vr00 = _mm512_set1_pd(C.r00), vr01 = _mm512_set1_pd(C.r01), vr02 = _mm512_set1_pd(C.r02), vt0 = _mm512_set1_pd(C.t0);
+  const __m512d vr10 = _mm512_set1_pd(C.r10), vr11 = _mm512_set1_pd(C.r11), vr12 = _mm512_set1_pd(C.r12), vt1 = _mm512_set1_pd(C.t1);
+  const __m512d vr20 = _mm512_set1_pd(C.r20), vr21 = _mm512_set1_pd(C.r21), vr22 = _mm512_set1_pd(C.r22), vt2 = _mm512_set1_pd(C.t2);
+  const __m512d var00 = _mm512_set1_pd(C.ar00), var01 = _mm512_set1_pd(C.ar01), var02 = _mm512_set1_pd(C.ar02), vat0 = _mm512_set1_pd(C.at0);
+  const __m512d var10 = _mm512_set1_pd(C.ar10), var11 = _mm512_set1_pd(C.ar11), var12 = _mm512_set1_pd(C.ar12), vat1 = _mm512_set1_pd(C.at1);
+  const __m512d var20 = _mm512_set1_pd(C.ar20), var21 = _mm512_set1_pd(C.ar21), var22 = _mm512_set1_pd(C.ar22), vat2 = _mm512_set1_pd(C.at2);
+  const __m512i vAbsMaskI = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  const __m512d vZero = _mm512_setzero_pd();
+  const __m512d vE16 = _mm512_set1_pd(1.6e-15);
+  const __m512d vE10 = _mm512_set1_pd(1.0e-15);
+  const __m512d vE300 = _mm512_set1_pd(1e-300);
+  const __m512d vBig = _mm512_set1_pd(BIG);
+
+  const double* pDiv0 = soa.pDiv0() + rowOff;
+  const double* pDiv1 = soa.pDiv1() + rowOff;
+  const double* pDiv2 = soa.pDiv2() + rowOff;
+  const double* gtDiv0 = soa.gtDiv0() + rowOff;
+  const double* gtDiv1 = soa.gtDiv1() + rowOff;
+  const double* gtDiv2 = soa.gtDiv2() + rowOff;
+  const double* gtAbs0 = soa.gtAbsDiv0() + rowOff;
+  const double* gtAbs1 = soa.gtAbsDiv1() + rowOff;
+  const double* gtAbs2 = soa.gtAbsDiv2() + rowOff;
+  const double* pcErr0 = soa.pcErr0() + rowOff;
+  const double* pcErr1 = soa.pcErr1() + rowOff;
+  const double* pcErr2 = soa.pcErr2() + rowOff;
+  const double* cSc = soa.cScaled() + rowOff;
+  const double* epsM = soa.epsMul() + rowOff;
+  const uint8_t* fl = soa.flags.data() + rowOff;
+
+  for (size_t g = 0; g < nG; g += 8) {
+    const __m128i vu = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(usedGt + g));
+    const uint8_t activeMask = (uint8_t)((~_mm_movemask_epi8(vu)) & 0xFF);
+    if (!activeMask) continue;
+    const __m128i vf = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(fl + g));
+    const uint8_t hasPtsMask = (uint8_t)(_mm_movemask_epi8(vf) & activeMask);
+    const uint8_t badFinMask = (uint8_t)(_mm_movemask_epi8(_mm_slli_epi16(vf, 7)) & activeMask);
+    if (badFinMask) { res.needExact = true; return res; }
+    if (!hasPtsMask) {
+      if (res.bestGIdx < 0) {
+        const int firstLane = __builtin_ctz((unsigned)activeMask);
+        res.bestGIdx = (int)(g + (size_t)firstLane);
+      }
+      continue;
+    }
+
+    const __m512d vcs = _mm512_loadu_pd(cSc + g);
+    const __m512d vem = _mm512_loadu_pd(epsM + g);
+    const __m512d vgd0 = _mm512_loadu_pd(gtDiv0 + g), vgd1 = _mm512_loadu_pd(gtDiv1 + g), vgd2 = _mm512_loadu_pd(gtDiv2 + g);
+    const __m512d vga0 = _mm512_loadu_pd(gtAbs0 + g), vga1 = _mm512_loadu_pd(gtAbs1 + g), vga2 = _mm512_loadu_pd(gtAbs2 + g);
+    const __m512d vpd0 = _mm512_loadu_pd(pDiv0 + g), vpd1 = _mm512_loadu_pd(pDiv1 + g), vpd2 = _mm512_loadu_pd(pDiv2 + g);
+
+    const __m512d vg0 = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vcs, vt0), _mm512_mul_pd(vr00, vgd0)), _mm512_mul_pd(vr01, vgd1)), _mm512_mul_pd(vr02, vgd2));
+    const __m512d vg1 = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vcs, vt1), _mm512_mul_pd(vr10, vgd0)), _mm512_mul_pd(vr11, vgd1)), _mm512_mul_pd(vr12, vgd2));
+    const __m512d vg2 = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vcs, vt2), _mm512_mul_pd(vr20, vgd0)), _mm512_mul_pd(vr21, vgd1)), _mm512_mul_pd(vr22, vgd2));
+
+    const __m512d vm0 = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vcs, vat0), _mm512_mul_pd(var00, vga0)), _mm512_mul_pd(var01, vga1)), _mm512_mul_pd(var02, vga2));
+    const __m512d vm1 = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vcs, vat1), _mm512_mul_pd(var10, vga0)), _mm512_mul_pd(var11, vga1)), _mm512_mul_pd(var12, vga2));
+    const __m512d vm2 = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vcs, vat2), _mm512_mul_pd(var20, vga0)), _mm512_mul_pd(var21, vga1)), _mm512_mul_pd(var22, vga2));
+
+    const __m512d vv0 = _mm512_sub_pd(vpd0, vg0), vv1 = _mm512_sub_pd(vpd1, vg1), vv2 = _mm512_sub_pd(vpd2, vg2);
+    const __m512d vapd0 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(vpd0), vAbsMaskI));
+    const __m512d vapd1 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(vpd1), vAbsMaskI));
+    const __m512d vapd2 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(vpd2), vAbsMaskI));
+    const __m512d vag0 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(vg0), vAbsMaskI));
+    const __m512d vag1 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(vg1), vAbsMaskI));
+    const __m512d vag2 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(vg2), vAbsMaskI));
+
+    const __m512d ve0 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vem, vm0), _mm512_loadu_pd(pcErr0 + g)), _mm512_mul_pd(vE16, _mm512_add_pd(vapd0, vag0)));
+    const __m512d ve1 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vem, vm1), _mm512_loadu_pd(pcErr1 + g)), _mm512_mul_pd(vE16, _mm512_add_pd(vapd1, vag1)));
+    const __m512d ve2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vem, vm2), _mm512_loadu_pd(pcErr2 + g)), _mm512_mul_pd(vE16, _mm512_add_pd(vapd2, vag2)));
+
+    const __m512d vav0 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(vv0), vAbsMaskI));
+    const __m512d vav1 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(vv1), vAbsMaskI));
+    const __m512d vav2 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(vv2), vAbsMaskI));
+    const __m512d vlo0 = _mm512_max_pd(vZero, _mm512_sub_pd(vav0, ve0)), vhi0 = _mm512_add_pd(vav0, ve0);
+    const __m512d vlo1 = _mm512_max_pd(vZero, _mm512_sub_pd(vav1, ve1)), vhi1 = _mm512_add_pd(vav1, ve1);
+    const __m512d vlo2 = _mm512_max_pd(vZero, _mm512_sub_pd(vav2, ve2)), vhi2 = _mm512_add_pd(vav2, ve2);
+
+    const __m512d vloSum = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vlo0, vlo0), _mm512_mul_pd(vlo1, vlo1)), _mm512_mul_pd(vlo2, vlo2));
+    const __m512d vhiSum = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vhi0, vhi0), _mm512_mul_pd(vhi1, vhi1)), _mm512_mul_pd(vhi2, vhi2));
+    const __m512d vmidSum = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vv0, vv0), _mm512_mul_pd(vv1, vv1)), _mm512_mul_pd(vv2, vv2));
+
+    const __m512d vsumErr = _mm512_add_pd(_mm512_mul_pd(vE10, vhiSum), vE300);
+    const __m512d vdLo = _mm512_max_pd(vZero, _mm512_sub_pd(vloSum, vsumErr));
+    const __m512d vdHi = _mm512_add_pd(vhiSum, vsumErr);
+
+    const __mmask8 finMask = _mm512_cmp_pd_mask(vdHi, vBig, _CMP_LE_OQ) &
+                             _mm512_cmp_pd_mask(vm0, vBig, _CMP_LE_OQ) &
+                             _mm512_cmp_pd_mask(vm1, vBig, _CMP_LE_OQ) &
+                             _mm512_cmp_pd_mask(vm2, vBig, _CMP_LE_OQ);
+    if ((hasPtsMask & (uint8_t)(~finMask)) != 0) { res.needExact = true; return res; }
+
+    if (res.bestGIdx >= 0) {
+      const uint8_t interesting = (uint8_t)((_mm512_cmp_pd_mask(vmidSum, _mm512_set1_pd(res.bestMid), _CMP_LT_OQ) |
+                                             _mm512_cmp_pd_mask(vdLo, _mm512_set1_pd(res.secondLo), _CMP_LT_OQ)) & hasPtsMask);
+      if (!interesting) continue;
+    }
+
+    alignas(64) double aMid[8], aLo[8], aHi[8];
+    _mm512_store_pd(aMid, vmidSum);
+    _mm512_store_pd(aLo, vdLo);
+    _mm512_store_pd(aHi, vdHi);
+    uint8_t m = activeMask;
+    while (m) {
+      const int lane = __builtin_ctz((unsigned)m);
+      m &= (uint8_t)(m - 1);
+      const bool hp = (hasPtsMask & (1u << lane)) != 0;
+      const double dMid = hp ? aMid[lane] : BIG;
+      const double dLo = hp ? aLo[lane] : BIG;
+      const double dHi = hp ? aHi[lane] : BIG;
+      if (res.bestGIdx < 0 || dMid < res.bestMid) {
+        if (res.bestGIdx >= 0 && res.bestLo < res.secondLo) res.secondLo = res.bestLo;
+        res.bestGIdx = (int)(g + (size_t)lane);
+        res.bestMid = dMid;
+        res.bestLo = dLo;
+        res.bestHi = dHi;
+      } else if (dLo < res.secondLo) {
+        res.secondLo = dLo;
+      }
+    }
+  }
+  return res;
+}
+#endif
+
+inline PairScanResult scanPairStatsRow(const PairStatsSoA& soa, size_t pIdx, size_t nG,
+                                       const uint8_t* usedGt, const RigidCandParams& C) noexcept {
+  const size_t rowOff = pIdx * soa.stride;
+#if !defined(__CUDACC__)
+  const int lvl = activeSimdLevel();
+#if OF3PERM_X86_RUNTIME_AVX512 || defined(__AVX512F__)
+  if (lvl >= 2 && nG >= 4) {
+    return scanPairStatsRowAvx512(soa, rowOff, nG, usedGt, C);
+  }
+#endif
+#if OF3PERM_X86_RUNTIME_AVX2 || defined(__AVX2__)
+  if (lvl >= 1 && nG >= 4) {
+    return scanPairStatsRowAvx2(soa, rowOff, nG, usedGt, C);
+  }
+#endif
+#endif
+  return scanPairStatsRowScalar(soa, rowOff, nG, usedGt, C);
 }
 
 struct NamedSlot {
@@ -710,7 +1841,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
   }
 
   // ---- candidate alignments: anchor slice's resolved centres onto each predicted copy of anchor.ent
-  std::vector<double> fitA, fitB, fitW;
+  std::vector<double> fitAx, fitAy, fitAz, fitBx, fitBy, fitBz;
   std::vector<Rigid> cands;
   if (anchor.ent > 0 && anchor.slice >= 0) {
     std::vector<std::pair<int, int>> anchorPd;
@@ -738,13 +1869,14 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
           ancGtMap.set(P.molTok[(size_t)t], t);
         }
       }
-      fitA.reserve((size_t)m * 3);
-      fitB.reserve((size_t)m * 3);
-      fitW.reserve((size_t)m);
+      fitAx.reserve((size_t)m); fitAy.reserve((size_t)m); fitAz.reserve((size_t)m);
+      fitBx.reserve((size_t)m); fitBy.reserve((size_t)m); fitBz.reserve((size_t)m);
       for (size_t i = 0; i < anchorPd.size();) {
         const int s = anchorPd[i].first;
         size_t j = i;
-        fitA.clear(); fitB.clear(); fitW.clear();
+        fitAx.clear(); fitAy.clear(); fitAz.clear();
+        fitBx.clear(); fitBy.clear(); fitBz.clear();
+        bool anyPair = false;
         while (j < anchorPd.size() && anchorPd[j].first == s) {
           const int k = anchorPd[j].second;
           const int mt = P.molTok[(size_t)keep[(size_t)k]];
@@ -755,16 +1887,19 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
             if (const int* p = ancGtMap.find(mt)) gtT = *p;
           }
           if (gtT >= 0 && (tokFlags[(size_t)gtT] & 2) && hasPdCentre[(size_t)k]) {
-            const size_t a = (size_t)P.centre[(size_t)gtT];
-            fitA.push_back(P.xt[3 * a]); fitA.push_back(P.xt[3 * a + 1]); fitA.push_back(P.xt[3 * a + 2]);
-            fitB.push_back(pdCentre[(size_t)k][0]); fitB.push_back(pdCentre[(size_t)k][1]); fitB.push_back(pdCentre[(size_t)k][2]);
-            fitW.push_back((tokFlags[(size_t)gtT] & 4) ? 1.0 : 0.0);
+            anyPair = true;
+            if (tokFlags[(size_t)gtT] & 4) {
+              const size_t a = (size_t)P.centre[(size_t)gtT];
+              fitAx.push_back(P.xt[3 * a]); fitAy.push_back(P.xt[3 * a + 1]); fitAz.push_back(P.xt[3 * a + 2]);
+              fitBx.push_back(pdCentre[(size_t)k][0]); fitBy.push_back(pdCentre[(size_t)k][1]); fitBz.push_back(pdCentre[(size_t)k][2]);
+            }
           }
           ++j;
         }
-        if (!fitW.empty()) {
+        if (anyPair) {
           Rigid r;
-          weightedAlign(fitA, fitB, fitW, r.R, r.t);
+          detail::weightedAlignUnit(fitAx.data(), fitAy.data(), fitAz.data(),
+                                    fitBx.data(), fitBy.data(), fitBz.data(), fitAx.size(), r.R, r.t);
           cands.push_back(r);
         }
         i = j;
@@ -793,48 +1928,17 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
     if (sliceInTruth[c] > 0) entSlices[(size_t)slices[c].kind].push_back((int)c);
   }
 
-  struct PdPtEntry { int localMt; double x, y, z; };
-  struct PairStats {
-    double pDiv[3] = {0, 0, 0};
-    double gtDiv[3] = {0, 0, 0};
-    double gtAbsDiv[3] = {0, 0, 0};
-    double pcErr[3] = {0, 0, 0};
-    double cScaled = 0;
-    double epsMul = 0;
-    bool hasPts = false;
-    bool finite = true;
-  };
-  auto finalizePairStats = [](const double pc[3], const double pcAbs[3], const double gtSum[3],
-                              const double gtAbs[3], double cnt) -> PairStats {
-    PairStats out;
-    if (!(cnt > 0)) return out;
-    out.hasPts = true;
-    const double denom = cnt + 1e-4;
-    const double invDenom = 1.0 / denom;
-    const double epsMul = 8.0 * (cnt + 8.0) * 1.12e-16;
-    out.cScaled = cnt * invDenom;
-    out.epsMul = epsMul;
-    bool ok = std::isfinite(out.cScaled) && std::isfinite(epsMul);
-    for (int q = 0; q < 3; ++q) {
-      out.pDiv[q] = pc[q] / denom;
-      out.gtDiv[q] = gtSum[q] * invDenom;
-      out.gtAbsDiv[q] = gtAbs[q] * invDenom;
-      out.pcErr[q] = epsMul * (pcAbs[q] * invDenom) + 1e-300;
-      if (!std::isfinite(out.pDiv[q]) || !std::isfinite(out.gtDiv[q]) || !std::isfinite(out.gtAbsDiv[q]) ||
-          !std::isfinite(out.pcErr[q]) || !std::isfinite(pcAbs[q]) || !std::isfinite(gtAbs[q])) {
-        ok = false;
-      }
-    }
-    out.finite = ok;
-    return out;
-  };
   struct GtCopy {
     int sym;
     int sliceIdx;
   };
   struct PdCopy {
-    int sym;
-    std::vector<PdPtEntry> densePts;      // populated when ed.useDense
+    int sym = 0;
+    size_t nDense = 0;
+    bool isContig = false;
+    std::vector<int> localMt;             // [+16 zeroed tail] populated when ed.useDense
+    std::vector<double> px, py, pz;       // [+16 zeroed tail] populated when ed.useDense
+    std::vector<double> pax, pay, paz;    // [+16 zeroed tail] fabs(px/py/pz)
     std::vector<int> uniqueMolToks;       // populated when !ed.useDense
     detail::IntMap<Point> pdAt;           // populated when !ed.useDense
   };
@@ -849,7 +1953,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
     std::vector<PdCopy> pdCopies;
     std::vector<int> order;
     bool hasPairStats = false;
-    std::vector<PairStats> pairStats;     // [nP * nG]
+    detail::PairStatsSoA pairStatsSoA;    // SoA [nP * (nG + 16)]
   };
 
   std::vector<EntityMatchData> entData;
@@ -902,7 +2006,10 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
         while (pi < pdEntToks.size() && pdEntToks[pi].e == e && pdEntToks[pi].s == ps) ++pi;
         PdCopy pc;
         pc.sym = ps;
-        pc.densePts.reserve(pi - pStart);
+        const size_t cap = (pi - pStart) + 16;
+        pc.localMt.reserve(cap);
+        pc.px.reserve(cap); pc.py.reserve(cap); pc.pz.reserve(cap);
+        pc.pax.reserve(cap); pc.pay.reserve(cap); pc.paz.reserve(cap);
         if (++curPdGen == 0) { std::fill(pdSeenGen.begin(), pdSeenGen.end(), 0); curPdGen = 1; }
         for (size_t u = pStart; u < pi; ++u) {
           const int k = pdEntToks[u].idx;
@@ -910,19 +2017,34 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
           const int lmt = P.molTok[(size_t)keep[(size_t)k]] - ed.minMt;
           const Point& pt = pdCentre[(size_t)k];
           if (pdSeenGen[(size_t)lmt] == curPdGen) {
-            pc.densePts[(size_t)pdSeenPos[(size_t)lmt]] = {lmt, pt[0], pt[1], pt[2]};
+            const size_t pos = (size_t)pdSeenPos[(size_t)lmt];
+            pc.px[pos] = pt[0]; pc.py[pos] = pt[1]; pc.pz[pos] = pt[2];
+            pc.pax[pos] = std::fabs(pt[0]); pc.pay[pos] = std::fabs(pt[1]); pc.paz[pos] = std::fabs(pt[2]);
           } else {
             pdSeenGen[(size_t)lmt] = curPdGen;
-            pdSeenPos[(size_t)lmt] = (int)pc.densePts.size();
-            pc.densePts.push_back({lmt, pt[0], pt[1], pt[2]});
+            pdSeenPos[(size_t)lmt] = (int)pc.localMt.size();
+            pc.localMt.push_back(lmt);
+            pc.px.push_back(pt[0]); pc.py.push_back(pt[1]); pc.pz.push_back(pt[2]);
+            pc.pax.push_back(std::fabs(pt[0])); pc.pay.push_back(std::fabs(pt[1])); pc.paz.push_back(std::fabs(pt[2]));
           }
         }
+        pc.nDense = pc.localMt.size();
+        bool contig = (pc.nDense > 0);
+        for (size_t i = 1; i < pc.nDense; ++i) {
+          if (pc.localMt[i] != pc.localMt[i - 1] + 1) { contig = false; break; }
+        }
+        pc.isContig = contig;
+        // +16 zeroed tail padding for ASan-safe SIMD loads.
+        pc.localMt.resize(pc.nDense + 16, 0);
+        pc.px.resize(pc.nDense + 16, 0.0); pc.py.resize(pc.nDense + 16, 0.0); pc.pz.resize(pc.nDense + 16, 0.0);
+        pc.pax.resize(pc.nDense + 16, 0.0); pc.pay.resize(pc.nDense + 16, 0.0); pc.paz.resize(pc.nDense + 16, 0.0);
         ed.pdCopies.push_back(std::move(pc));
       }
       std::vector<std::pair<int, int>> ord(ed.pdCopies.size());
       for (size_t pIdx = 0; pIdx < ed.pdCopies.size(); ++pIdx) {
         int r = 0;
-        for (const auto& pt : ed.pdCopies[pIdx].densePts) r += resCountDense[(size_t)pt.localMt];
+        const auto& pc = ed.pdCopies[pIdx];
+        for (size_t i = 0; i < pc.nDense; ++i) r += resCountDense[(size_t)pc.localMt[i]];
         ord[pIdx] = {r, (int)pIdx};
       }
       std::stable_sort(ord.begin(), ord.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
@@ -979,14 +2101,16 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
     }
 
     const size_t nP = ed.pdCopies.size();
-    // Precompute affine pair sums (pc, pcAbs, gtSum, gtAbs, cnt) for O(1) certified distance evaluation across candidates.
+    // Precompute affine pair sums (pc, pcAbs, gtSum, gtAbs, cnt) into SoA PairStats for SIMD certified matching.
     if (nP * nG > 0 && nP * nG <= 4096) {
       ed.hasPairStats = true;
-      ed.pairStats.resize(nP * nG);
+      ed.pairStatsSoA.init(nP, nG);
       if (ed.useDense && !ed.dupGtMolTok) {
-        // Gather each GT copy's resolved centres once into L1-resident arrays, then score all PD copies against it.
-        std::vector<uint8_t> gtHasRes(ed.span, 0);
-        std::vector<double> gtRx(ed.span), gtRy(ed.span), gtRz(ed.span);
+        // Gather each GT copy's resolved centres once into L1-resident padded SoA arrays, then score all PD copies against it.
+        const size_t padSpan = ed.span + 16;
+        std::vector<uint8_t> gtHasRes(padSpan, 0);
+        std::vector<double> gtRx(padSpan, 0.0), gtRy(padSpan, 0.0), gtRz(padSpan, 0.0);
+        std::vector<double> gtAx(padSpan, 0.0), gtAy(padSpan, 0.0), gtAz(padSpan, 0.0);
         for (size_t gIdx = 0; gIdx < nG; ++gIdx) {
           const auto& sl = slices[(size_t)ed.gtCopies[gIdx].sliceIdx];
           for (int i = sl.lo; i < sl.hi; ++i) {
@@ -994,30 +2118,22 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
             if (!(tokFlags[(size_t)t] & 4)) continue;
             const size_t lmt = (size_t)(P.molTok[(size_t)t] - ed.minMt);
             const size_t a = (size_t)P.centre[(size_t)t];
-            gtHasRes[lmt] = 1;
-            gtRx[lmt] = P.xt[3 * a + 0];
-            gtRy[lmt] = P.xt[3 * a + 1];
-            gtRz[lmt] = P.xt[3 * a + 2];
+            const double gx = P.xt[3 * a + 0], gy = P.xt[3 * a + 1], gz = P.xt[3 * a + 2];
+            gtHasRes[lmt] = 0xFFu;
+            gtRx[lmt] = gx; gtRy[lmt] = gy; gtRz[lmt] = gz;
+            gtAx[lmt] = std::fabs(gx); gtAy[lmt] = std::fabs(gy); gtAz[lmt] = std::fabs(gz);
           }
           const uint8_t* hasPtr = gtHasRes.data();
           const double *gxPtr = gtRx.data(), *gyPtr = gtRy.data(), *gzPtr = gtRz.data();
+          const double *gaxPtr = gtAx.data(), *gayPtr = gtAy.data(), *gazPtr = gtAz.data();
           for (size_t pIdx = 0; pIdx < nP; ++pIdx) {
-            const auto& pts = ed.pdCopies[pIdx].densePts;
-            const size_t nPts = pts.size();
-            const PdPtEntry* ptData = pts.data();
-            double pc[3] = {0, 0, 0}, pcAbs[3] = {0, 0, 0}, gtSum[3] = {0, 0, 0}, gtAbs[3] = {0, 0, 0}, cnt = 0;
-            for (size_t i = 0; i < nPts; ++i) {
-              const auto& pt = ptData[i];
-              const size_t lmt = (size_t)pt.localMt;
-              if (!hasPtr[lmt]) continue;
-              const double gx = gxPtr[lmt], gy = gyPtr[lmt], gz = gzPtr[lmt];
-              pc[0] += pt.x; pc[1] += pt.y; pc[2] += pt.z;
-              pcAbs[0] += std::fabs(pt.x); pcAbs[1] += std::fabs(pt.y); pcAbs[2] += std::fabs(pt.z);
-              gtSum[0] += gx; gtSum[1] += gy; gtSum[2] += gz;
-              gtAbs[0] += std::fabs(gx); gtAbs[1] += std::fabs(gy); gtAbs[2] += std::fabs(gz);
-              cnt += 1.0;
-            }
-            ed.pairStats[pIdx * nG + gIdx] = finalizePairStats(pc, pcAbs, gtSum, gtAbs, cnt);
+            const auto& pc = ed.pdCopies[pIdx];
+            const detail::PairAccum acc = detail::accumPairDense(
+                pc.localMt.data(), pc.isContig,
+                pc.px.data(), pc.py.data(), pc.pz.data(),
+                pc.pax.data(), pc.pay.data(), pc.paz.data(),
+                pc.nDense, hasPtr, gxPtr, gyPtr, gzPtr, gaxPtr, gayPtr, gazPtr);
+            ed.pairStatsSoA.setFinalized(pIdx, gIdx, acc.pc, acc.pcAbs, acc.gtSum, acc.gtAbs, acc.cnt);
           }
           for (int i = sl.lo; i < sl.hi; ++i) {
             const int t = sliceTok(i);
@@ -1027,35 +2143,35 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
       } else if (ed.useDense) {
         std::vector<int> pdIdxByMt(ed.span, -1);
         for (size_t pIdx = 0; pIdx < nP; ++pIdx) {
-          const auto& pts = ed.pdCopies[pIdx].densePts;
-          for (size_t i = 0; i < pts.size(); ++i) pdIdxByMt[(size_t)pts[i].localMt] = (int)i;
+          const auto& pc = ed.pdCopies[pIdx];
+          for (size_t i = 0; i < pc.nDense; ++i) pdIdxByMt[(size_t)pc.localMt[i]] = (int)i;
           for (size_t gIdx = 0; gIdx < nG; ++gIdx) {
             const auto& sl = slices[(size_t)ed.gtCopies[gIdx].sliceIdx];
-            double pc[3] = {0, 0, 0}, pcAbs[3] = {0, 0, 0}, gtSum[3] = {0, 0, 0}, gtAbs[3] = {0, 0, 0}, cnt = 0;
+            double pv[3] = {0, 0, 0}, pvAbs[3] = {0, 0, 0}, gtSum[3] = {0, 0, 0}, gtAbs[3] = {0, 0, 0}, cnt = 0;
             for (int i = sl.lo; i < sl.hi; ++i) {
               const int t = sliceTok(i);
               if (!(tokFlags[(size_t)t] & 4)) continue;
               const int idx = pdIdxByMt[(size_t)(P.molTok[(size_t)t] - ed.minMt)];
               if (idx < 0) continue;
-              const auto& pt = pts[(size_t)idx];
+              const size_t ui = (size_t)idx;
               const size_t a = (size_t)P.centre[(size_t)t];
               const double gx = P.xt[3 * a], gy = P.xt[3 * a + 1], gz = P.xt[3 * a + 2];
-              pc[0] += pt.x; pc[1] += pt.y; pc[2] += pt.z;
-              pcAbs[0] += std::fabs(pt.x); pcAbs[1] += std::fabs(pt.y); pcAbs[2] += std::fabs(pt.z);
+              pv[0] += pc.px[ui]; pv[1] += pc.py[ui]; pv[2] += pc.pz[ui];
+              pvAbs[0] += pc.pax[ui]; pvAbs[1] += pc.pay[ui]; pvAbs[2] += pc.paz[ui];
               gtSum[0] += gx; gtSum[1] += gy; gtSum[2] += gz;
               gtAbs[0] += std::fabs(gx); gtAbs[1] += std::fabs(gy); gtAbs[2] += std::fabs(gz);
               cnt += 1.0;
             }
-            ed.pairStats[pIdx * nG + gIdx] = finalizePairStats(pc, pcAbs, gtSum, gtAbs, cnt);
+            ed.pairStatsSoA.setFinalized(pIdx, gIdx, pv, pvAbs, gtSum, gtAbs, cnt);
           }
-          for (size_t i = 0; i < pts.size(); ++i) pdIdxByMt[(size_t)pts[i].localMt] = -1;
+          for (size_t i = 0; i < pc.nDense; ++i) pdIdxByMt[(size_t)pc.localMt[i]] = -1;
         }
       } else {
         for (size_t pIdx = 0; pIdx < nP; ++pIdx) {
           const auto& pdAt = ed.pdCopies[pIdx].pdAt;
           for (size_t gIdx = 0; gIdx < nG; ++gIdx) {
             const auto& sl = slices[(size_t)ed.gtCopies[gIdx].sliceIdx];
-            double pc[3] = {0, 0, 0}, pcAbs[3] = {0, 0, 0}, gtSum[3] = {0, 0, 0}, gtAbs[3] = {0, 0, 0}, cnt = 0;
+            double pv[3] = {0, 0, 0}, pvAbs[3] = {0, 0, 0}, gtSum[3] = {0, 0, 0}, gtAbs[3] = {0, 0, 0}, cnt = 0;
             for (int i = sl.lo; i < sl.hi; ++i) {
               const int t = sliceTok(i);
               if (!(tokFlags[(size_t)t] & 4)) continue;
@@ -1063,13 +2179,13 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
               if (!p) continue;
               const size_t a = (size_t)P.centre[(size_t)t];
               const double gx = P.xt[3 * a], gy = P.xt[3 * a + 1], gz = P.xt[3 * a + 2];
-              pc[0] += (*p)[0]; pc[1] += (*p)[1]; pc[2] += (*p)[2];
-              pcAbs[0] += std::fabs((*p)[0]); pcAbs[1] += std::fabs((*p)[1]); pcAbs[2] += std::fabs((*p)[2]);
+              pv[0] += (*p)[0]; pv[1] += (*p)[1]; pv[2] += (*p)[2];
+              pvAbs[0] += std::fabs((*p)[0]); pvAbs[1] += std::fabs((*p)[1]); pvAbs[2] += std::fabs((*p)[2]);
               gtSum[0] += gx; gtSum[1] += gy; gtSum[2] += gz;
               gtAbs[0] += std::fabs(gx); gtAbs[1] += std::fabs(gy); gtAbs[2] += std::fabs(gz);
               cnt += 1.0;
             }
-            ed.pairStats[pIdx * nG + gIdx] = finalizePairStats(pc, pcAbs, gtSum, gtAbs, cnt);
+            ed.pairStatsSoA.setFinalized(pIdx, gIdx, pv, pvAbs, gtSum, gtAbs, cnt);
           }
         }
       }
@@ -1084,29 +2200,29 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
   // ---- greedy matching under each candidate with certified affine-linearity bounds and exact fallback
   constexpr double BIG = std::numeric_limits<double>::max();
   struct MatchEntry { int e, s, gs, gIdx; };
-  std::vector<uint8_t> usedGt(maxGtCopies, 0);
+  std::vector<uint8_t> usedGt(maxGtCopies + 16, 0xFFu);
   std::vector<int> pdMapScratch;
 
   auto exactPairD2 = [&](const Rigid& T, const EntityMatchData& ed, int pIdx, size_t gIdx) -> double {
     const auto& sl = slices[(size_t)ed.gtCopies[gIdx].sliceIdx];
     double gc[3] = {0, 0, 0}, pc[3] = {0, 0, 0}, cnt = 0;
     if (ed.useDense) {
-      const auto& pts = ed.pdCopies[(size_t)pIdx].densePts;
+      const auto& pdc = ed.pdCopies[(size_t)pIdx];
       if (pdMapScratch.size() < ed.span) pdMapScratch.assign(ed.span, -1);
-      for (size_t i = 0; i < pts.size(); ++i) pdMapScratch[(size_t)pts[i].localMt] = (int)i;
+      for (size_t i = 0; i < pdc.nDense; ++i) pdMapScratch[(size_t)pdc.localMt[i]] = (int)i;
       for (int i = sl.lo; i < sl.hi; ++i) {
         const int t = sliceTok(i);
         if (!(tokFlags[(size_t)t] & 4)) continue;
         const int idx = pdMapScratch[(size_t)(P.molTok[(size_t)t] - ed.minMt)];
         if (idx < 0) continue;
-        const auto& pt = pts[(size_t)idx];
+        const size_t ui = (size_t)idx;
         const size_t a = (size_t)P.centre[(size_t)t];
         const Point g = applyRigid(T, Point{P.xt[3 * a], P.xt[3 * a + 1], P.xt[3 * a + 2]});
         gc[0] += g[0]; gc[1] += g[1]; gc[2] += g[2];
-        pc[0] += pt.x; pc[1] += pt.y; pc[2] += pt.z;
+        pc[0] += pdc.px[ui]; pc[1] += pdc.py[ui]; pc[2] += pdc.pz[ui];
         cnt += 1.0;
       }
-      for (size_t i = 0; i < pts.size(); ++i) pdMapScratch[(size_t)pts[i].localMt] = -1;
+      for (size_t i = 0; i < pdc.nDense; ++i) pdMapScratch[(size_t)pdc.localMt[i]] = -1;
     } else {
       const auto& pdAt = ed.pdCopies[(size_t)pIdx].pdAt;
       for (int i = sl.lo; i < sl.hi; ++i) {
@@ -1152,7 +2268,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
             first = false;
           }
         }
-        if (bestGIdx >= 0) usedGt[(size_t)bestGIdx] = 1;
+        if (bestGIdx >= 0) usedGt[(size_t)bestGIdx] = 0xFFu;
         outPerm[permBase + (size_t)pIdx] = {ed.entId, ed.pdCopies[(size_t)pIdx].sym, bs, bestGIdx};
         dists.push_back(bd);
       }
@@ -1173,7 +2289,6 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
   std::vector<CandEval> candEvals(cands.size());
   std::vector<MatchEntry> candPerms(cands.size() * totalPairs);
   std::vector<double> dLoBuf, dHiBuf;
-  std::vector<int> unusedGt(maxGtCopies);
   dLoBuf.reserve(totalPairs);
   dHiBuf.reserve(totalPairs);
 
@@ -1187,12 +2302,14 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
       ce.exact = true;
       continue;
     }
-    const double r00 = T.R[0][0], r01 = T.R[0][1], r02 = T.R[0][2], t0 = T.t[0];
-    const double r10 = T.R[1][0], r11 = T.R[1][1], r12 = T.R[1][2], t1 = T.t[1];
-    const double r20 = T.R[2][0], r21 = T.R[2][1], r22 = T.R[2][2], t2 = T.t[2];
-    const double ar00 = std::fabs(r00), ar01 = std::fabs(r01), ar02 = std::fabs(r02), at0 = std::fabs(t0);
-    const double ar10 = std::fabs(r10), ar11 = std::fabs(r11), ar12 = std::fabs(r12), at1 = std::fabs(t1);
-    const double ar20 = std::fabs(r20), ar21 = std::fabs(r21), ar22 = std::fabs(r22), at2 = std::fabs(t2);
+    const detail::RigidCandParams C = {
+        T.R[0][0], T.R[0][1], T.R[0][2], T.t[0],
+        T.R[1][0], T.R[1][1], T.R[1][2], T.t[1],
+        T.R[2][0], T.R[2][1], T.R[2][2], T.t[2],
+        std::fabs(T.R[0][0]), std::fabs(T.R[0][1]), std::fabs(T.R[0][2]), std::fabs(T.t[0]),
+        std::fabs(T.R[1][0]), std::fabs(T.R[1][1]), std::fabs(T.R[1][2]), std::fabs(T.t[1]),
+        std::fabs(T.R[2][0]), std::fabs(T.R[2][1]), std::fabs(T.R[2][2]), std::fabs(T.t[2]),
+    };
     dLoBuf.clear();
     dHiBuf.clear();
     bool candValid = true;
@@ -1201,70 +2318,22 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
     for (const auto& ed : entData) {
       const size_t nG = ed.gtCopies.size();
       std::fill(usedGt.begin(), usedGt.begin() + (ptrdiff_t)nG, 0);
+      std::fill(usedGt.begin() + (ptrdiff_t)nG, usedGt.begin() + (ptrdiff_t)(nG + 16), 0xFFu);
       size_t nUnused = nG;
-      for (size_t g = 0; g < nG; ++g) unusedGt[g] = (int)g;
       if (!ed.hasPairStats) { candValid = false; break; }
 
       for (int pIdx : ed.order) {
-        const PairStats* row = ed.pairStats.data() + (size_t)pIdx * nG;
-        int bestGIdx = -1;
-        size_t bestUnusedPos = 0;
-        double bestMid = BIG, bestLo = BIG, bestHi = BIG;
-        double secondLo = BIG;
-        bool needExact = false;
+        const detail::PairScanResult sr = (nUnused > 0)
+            ? detail::scanPairStatsRow(ed.pairStatsSoA, (size_t)pIdx, nG, usedGt.data(), C)
+            : detail::PairScanResult{};
 
-        for (size_t u = 0; u < nUnused; ++u) {
-          const size_t gIdx = (size_t)unusedGt[u];
-          const PairStats& ps = row[gIdx];
-          double dLo = BIG, dHi = BIG, dMid = BIG;
-          if (ps.hasPts) {
-            if (!ps.finite) { needExact = true; break; }
-            const double g0 = ((ps.cScaled * t0 + r00 * ps.gtDiv[0]) + r01 * ps.gtDiv[1]) + r02 * ps.gtDiv[2];
-            const double g1 = ((ps.cScaled * t1 + r10 * ps.gtDiv[0]) + r11 * ps.gtDiv[1]) + r12 * ps.gtDiv[2];
-            const double g2 = ((ps.cScaled * t2 + r20 * ps.gtDiv[0]) + r21 * ps.gtDiv[1]) + r22 * ps.gtDiv[2];
-            const double m0 = ps.cScaled * at0 + ar00 * ps.gtAbsDiv[0] + ar01 * ps.gtAbsDiv[1] + ar02 * ps.gtAbsDiv[2];
-            const double m1 = ps.cScaled * at1 + ar10 * ps.gtAbsDiv[0] + ar11 * ps.gtAbsDiv[1] + ar12 * ps.gtAbsDiv[2];
-            const double m2 = ps.cScaled * at2 + ar20 * ps.gtAbsDiv[0] + ar21 * ps.gtAbsDiv[1] + ar22 * ps.gtAbsDiv[2];
-            const double v0 = ps.pDiv[0] - g0, v1 = ps.pDiv[1] - g1, v2 = ps.pDiv[2] - g2;
-            const double e0 = ps.epsMul * m0 + ps.pcErr[0] + 1.6e-15 * (std::fabs(ps.pDiv[0]) + std::fabs(g0));
-            const double e1 = ps.epsMul * m1 + ps.pcErr[1] + 1.6e-15 * (std::fabs(ps.pDiv[1]) + std::fabs(g1));
-            const double e2 = ps.epsMul * m2 + ps.pcErr[2] + 1.6e-15 * (std::fabs(ps.pDiv[2]) + std::fabs(g2));
-            const double av0 = std::fabs(v0), av1 = std::fabs(v1), av2 = std::fabs(v2);
-            const double lo0 = av0 > e0 ? (av0 - e0) : 0.0, hi0 = av0 + e0;
-            const double lo1 = av1 > e1 ? (av1 - e1) : 0.0, hi1 = av1 + e1;
-            const double lo2 = av2 > e2 ? (av2 - e2) : 0.0, hi2 = av2 + e2;
-            const double loSum = lo0 * lo0 + lo1 * lo1 + lo2 * lo2;
-            const double hiSum = hi0 * hi0 + hi1 * hi1 + hi2 * hi2;
-            const double midSum = v0 * v0 + v1 * v1 + v2 * v2;
-            if (!std::isfinite(hiSum) || !std::isfinite(m0) || !std::isfinite(m1) || !std::isfinite(m2)) {
-              needExact = true;
-              break;
-            }
-            const double sumErr = 1.0e-15 * hiSum + 1e-300;
-            dLo = loSum > sumErr ? (loSum - sumErr) : 0.0;
-            dHi = hiSum + sumErr;
-            dMid = midSum;
-            if (!std::isfinite(dHi)) { needExact = true; break; }
-          }
-          if (bestGIdx < 0 || dMid < bestMid) {
-            if (bestGIdx >= 0 && bestLo < secondLo) secondLo = bestLo;
-            bestGIdx = (int)gIdx;
-            bestUnusedPos = u;
-            bestMid = dMid;
-            bestLo = dLo;
-            bestHi = dHi;
-          } else if (dLo < secondLo) {
-            secondLo = dLo;
-          }
-        }
-
-        if (!needExact && nUnused > 0 && bestGIdx >= 0 && bestHi < secondLo) {
-          usedGt[(size_t)bestGIdx] = 1;
-          unusedGt[bestUnusedPos] = unusedGt[--nUnused];
-          curPerm[permBase + (size_t)pIdx] = {ed.entId, ed.pdCopies[(size_t)pIdx].sym, ed.gtCopies[(size_t)bestGIdx].sym,
-                                              bestGIdx};
-          dLoBuf.push_back(bestLo);
-          dHiBuf.push_back(bestHi);
+        if (!sr.needExact && nUnused > 0 && sr.bestGIdx >= 0 && sr.bestHi < sr.secondLo) {
+          usedGt[(size_t)sr.bestGIdx] = 0xFFu;
+          --nUnused;
+          curPerm[permBase + (size_t)pIdx] = {ed.entId, ed.pdCopies[(size_t)pIdx].sym, ed.gtCopies[(size_t)sr.bestGIdx].sym,
+                                              sr.bestGIdx};
+          dLoBuf.push_back(sr.bestLo);
+          dHiBuf.push_back(sr.bestHi);
         } else {
           double bd = BIG;
           int bs = -1, bg = -1;
@@ -1280,10 +2349,8 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
             }
           }
           if (bg >= 0) {
-            usedGt[(size_t)bg] = 1;
-            for (size_t u = 0; u < nUnused; ++u) {
-              if (unusedGt[u] == bg) { unusedGt[u] = unusedGt[--nUnused]; break; }
-            }
+            usedGt[(size_t)bg] = 0xFFu;
+            --nUnused;
           }
           curPerm[permBase + (size_t)pIdx] = {ed.entId, ed.pdCopies[(size_t)pIdx].sym, bs, bg};
           if (bd != BIG && !std::isfinite(bd)) { candValid = false; break; }
@@ -1434,18 +2501,20 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
 
   Rigid A;
   {
-    fitA.clear(); fitB.clear(); fitW.clear();
-    fitA.reserve((size_t)m * 3); fitB.reserve((size_t)m * 3); fitW.reserve((size_t)m);
+    fitAx.clear(); fitAy.clear(); fitAz.clear();
+    fitBx.clear(); fitBy.clear(); fitBz.clear();
+    fitAx.reserve((size_t)m); fitAy.reserve((size_t)m); fitAz.reserve((size_t)m);
+    fitBx.reserve((size_t)m); fitBy.reserve((size_t)m); fitBz.reserve((size_t)m);
     for (int k = 0; k < m; ++k) {
       const int gtT = toGt[(size_t)k];
-      if (hasPdCentre[(size_t)k] && (tokFlags[(size_t)gtT] & 2)) {
+      if (hasPdCentre[(size_t)k] && (tokFlags[(size_t)gtT] & 4)) {
         const size_t a = (size_t)P.centre[(size_t)gtT];
-        fitA.push_back(pdCentre[(size_t)k][0]); fitA.push_back(pdCentre[(size_t)k][1]); fitA.push_back(pdCentre[(size_t)k][2]);
-        fitB.push_back(P.xt[3 * a]); fitB.push_back(P.xt[3 * a + 1]); fitB.push_back(P.xt[3 * a + 2]);
-        fitW.push_back((tokFlags[(size_t)gtT] & 4) ? 1.0 : 0.0);
+        fitAx.push_back(pdCentre[(size_t)k][0]); fitAy.push_back(pdCentre[(size_t)k][1]); fitAz.push_back(pdCentre[(size_t)k][2]);
+        fitBx.push_back(P.xt[3 * a]); fitBy.push_back(P.xt[3 * a + 1]); fitBz.push_back(P.xt[3 * a + 2]);
       }
     }
-    weightedAlign(fitA, fitB, fitW, A.R, A.t);
+    detail::weightedAlignUnit(fitAx.data(), fitAy.data(), fitAz.data(),
+                              fitBx.data(), fitBy.data(), fitBz.data(), fitAx.size(), A.R, A.t);
   }
 
   // ---- each component's naming: the automorphism nearest the aligned prediction over the resolved atoms
@@ -1609,16 +2678,20 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
       }
     }
 
-    // Monotonic cursor into P.perms (sorted std::map<(chain, ri), ...>) avoids O(log |perms|) per residue.
+    // Monotonic cursor into P.perms (sorted std::map<(chain, ri), ...>) with bounded 2-step lookahead.
     auto permIt = P.perms.end();
     std::pair<int, int> prevPermKey{0, 0};
     bool permCursorValid = false;
     auto findPerms = [&](const std::pair<int, int>& key) -> const std::vector<std::vector<std::string>>* {
       if (P.perms.empty()) return nullptr;
       if (permCursorValid && !(key < prevPermKey)) {
-        int steps = 0;
-        while (steps < 8 && permIt != P.perms.end() && permIt->first < key) { ++permIt; ++steps; }
-        if (permIt != P.perms.end() && permIt->first < key) permIt = P.perms.lower_bound(key);
+        if (permIt != P.perms.end() && permIt->first < key) {
+          ++permIt;
+          if (permIt != P.perms.end() && permIt->first < key) {
+            ++permIt;
+            if (permIt != P.perms.end() && permIt->first < key) permIt = P.perms.lower_bound(key);
+          }
+        }
       } else {
         permIt = P.perms.lower_bound(key);
       }
@@ -1683,11 +2756,9 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
           const bool pe = pn.empty(), ge = gn.empty();
           if (pe != ge) { sameLayout = false; break; }
           if (pe) continue;
-          uint64_t pk = 0, gk = 0;
+          if (pdTok != gtTok && !detail::strEqFast(pn, gn)) { sameLayout = false; break; }
+          uint64_t pk = 0;
           if (!detail::packAtomName(pn, pk)) { sameLayout = false; break; }
-          if (pdTok != gtTok) {
-            if (!detail::packAtomName(gn, gk) || pk != gk) { sameLayout = false; break; }
-          }
           if (useStack) {
             for (int j = 0; j < nNonEmpty; ++j) {
               if (sKeys[j] == pk) { sameLayout = false; break; }
@@ -1740,15 +2811,11 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
           uint64_t bKeys[32];
           bool directOk = true;
           for (size_t i = 0; i < B; ++i) {
-            uint64_t bk = 0, pk = 0, gk = 0;
-            if (!detail::packAtomName(base[i], bk) || !detail::packAtomName(P.name[pdBase + i], pk) || pk != bk) {
-              directOk = false;
-              break;
-            }
-            if (pdTok != gtTok && (!detail::packAtomName(P.name[gtBase + i], gk) || gk != bk)) {
-              directOk = false;
-              break;
-            }
+            const auto& bn = base[i];
+            if (!detail::strEqFast(P.name[pdBase + i], bn)) { directOk = false; break; }
+            if (pdTok != gtTok && !detail::strEqFast(P.name[gtBase + i], bn)) { directOk = false; break; }
+            uint64_t bk = 0;
+            if (!detail::packAtomName(bn, bk)) { directOk = false; break; }
             for (size_t j = 0; j < i; ++j) {
               if (bKeys[j] == bk) { directOk = false; break; }
             }
@@ -1768,12 +2835,12 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
             uint32_t seenBits = 0;
             bool altValid = true;
             for (size_t i = 0; i < B; ++i) {
-              uint64_t ak = 0;
-              if (!detail::packAtomName(alt[i], ak)) { altValid = false; break; }
               int pos = -1;
-              if (ak == bKeys[i]) {
+              if (detail::strEqFast(alt[i], base[i])) {
                 pos = (int)i;
               } else {
+                uint64_t ak = 0;
+                if (!detail::packAtomName(alt[i], ak)) { altValid = false; break; }
                 for (size_t j = 0; j < B; ++j) {
                   if (bKeys[j] == ak) { pos = (int)j; break; }
                 }
@@ -1946,6 +3013,8 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
             seenRow.assign(B, 0);
             altGtForPd.resize(pCnt);
             altBasePos.resize(pCnt);
+            namingGt.reserve(permRows->size() * pCnt);
+            namingBasePos.reserve(permRows->size() * pCnt);
             size_t numNamings = 1;
             bool altPackOk = true;
             for (size_t q = 1; q < permRows->size(); ++q) {
@@ -1954,13 +3023,18 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
               bool ok = true;
               size_t mapped = 0;
               for (size_t i = 0; i < B; ++i) {
-                uint64_t ak = 0;
-                if (!detail::packAtomName(alt[i], ak)) {
-                  if (alt[i].size() > 8 || alt[i].empty()) { altPackOk = false; break; }
-                  ok = false;
-                  break;
+                int pos = -1;
+                if (detail::strEqFast(alt[i], base[i])) {
+                  pos = (int)i;
+                } else {
+                  uint64_t ak = 0;
+                  if (!detail::packAtomName(alt[i], ak)) {
+                    if (alt[i].size() > 8 || alt[i].empty()) { altPackOk = false; break; }
+                    ok = false;
+                    break;
+                  }
+                  pos = nameHash.find(ak);
                 }
-                const int pos = (ak == baseKeys[i]) ? (int)i : nameHash.find(ak);
                 if (pos < 0 || seenRow[(size_t)pos] == q) { ok = false; break; }
                 seenRow[(size_t)pos] = q;
                 const int aIdx = baseToActive[i];
@@ -2097,14 +3171,29 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
                       bool needEx = false;
                       const int* resIdxByBase = gtSlotToResIdx.data();
                       const double* matData = d2Mat.data();
+                      const bool allBaseRes = (gResCnt == B);
                       for (size_t q = 0; q < numNamings; ++q) {
                         const int* bPos = &namingBasePos[q * pCnt];
                         double s2 = 0, cnt = 0;
-                        for (size_t p = 0; p < pCnt; ++p) {
-                          const int rIdx = resIdxByBase[(size_t)bPos[p]];
-                          if (rIdx < 0) continue;
-                          s2 += matData[p * gResCnt + (size_t)rIdx];
-                          cnt += 1.0;
+                        if (allBaseRes) {
+                          size_t p = 0;
+                          double s0 = 0, s1 = 0, s2v = 0, s3 = 0;
+                          for (; p + 4 <= pCnt; p += 4) {
+                            s0 += matData[(p + 0) * gResCnt + (size_t)bPos[p + 0]];
+                            s1 += matData[(p + 1) * gResCnt + (size_t)bPos[p + 1]];
+                            s2v += matData[(p + 2) * gResCnt + (size_t)bPos[p + 2]];
+                            s3 += matData[(p + 3) * gResCnt + (size_t)bPos[p + 3]];
+                          }
+                          s2 = (s0 + s1) + (s2v + s3);
+                          for (; p < pCnt; ++p) s2 += matData[p * gResCnt + (size_t)bPos[p]];
+                          cnt = (double)pCnt;
+                        } else {
+                          for (size_t p = 0; p < pCnt; ++p) {
+                            const int rIdx = resIdxByBase[(size_t)bPos[p]];
+                            if (rIdx < 0) continue;
+                            s2 += matData[p * gResCnt + (size_t)rIdx];
+                            cnt += 1.0;
+                          }
                         }
                         if (!(cnt > 0) || !std::isfinite(s2)) { needEx = true; break; }
                         const double mean = s2 / cnt;
