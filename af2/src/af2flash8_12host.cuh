@@ -30,6 +30,13 @@ inline bool run(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
   const int NK = (n + 63) / 64 * 64;
   const int sw = (n >= 3500) ? 4 : 0;
   const bool spec = flash8Spec(-1, n);
+#if LF_AF2_FLASH8_RR6_SM12
+  if (n >= MIN_N_RR6 && (cc == 120 || cc == 121) && fitsSmem(SMEM_RR6) &&
+      ((rows + (size_t)RR_RR6 - 1) / (size_t)RR_RR6) * (size_t)heads <= 65535u &&
+      af2grid12::cachedReady([] { return readyRR6(ccOf()) ? 1 : 0; }) != 0) {
+    launchRR6(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw, spec, STREAM);
+  } else
+#endif
 #if LF_AF2_FLASH8_128_SM12
   if (n >= MIN_N_128 && (cc == 120 || cc == 121) && fitsSmem(SMEM_128) &&
       af2grid12::cachedReady([] { return ready128(ccOf()) ? 1 : 0; }) != 0) {

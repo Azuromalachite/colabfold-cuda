@@ -650,5 +650,288 @@ void launch128(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
 }
 #endif
 
+
+#if LF_AF2_FLASH8_RR6_SM12
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+static __global__ void __launch_bounds__(32) af2Flash8_RR6ProbeK() {}
+#else
+static __global__ void af2Flash8_RR6ProbeK() {}
+#endif
+
+template <bool SPEC>
+static __global__ void __launch_bounds__(WARPS_RR6 * RR_RR6 * 32, 1)
+af2Flash8_RR6K(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
+               const half* bias, int biasStride, half* out,
+               int n, int NK, int heads, size_t rows, int sw) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+  constexpr int WARPS = WARPS_RR6, MT = MT_RR6, D = 32, HEADS = 4, W = HEADS * D;
+  constexpr int KT = BK * D, VT = D * BK, BSZ = BQ_RR6 * BK * 2;
+  constexpr int STAGE = BSZ + RR_RR6 * (KT + VT);
+  static_assert((size_t)2 * STAGE == SMEM_RR6 && (size_t)WARPS * RR_RR6 * 16 * 64 <= SMEM_RR6, "81,920 B SMEM");
+  (void)heads;
+
+  extern __shared__ __align__(16) uint8_t smem[];
+  const uint32_t smemBase = su(smem);
+
+  auto kOff = [](int r, int c) -> uint32_t { return (uint32_t)(r * 32 + ((c ^ ((r >> 2) & 1)) << 4)); };
+  auto vOff = [](int r, int c) -> uint32_t { return (uint32_t)(r * 64 + ((c ^ ((r >> 1) & 3)) << 4)); };
+  auto bSwz = [](int r, int c8) -> uint32_t { return (uint32_t)(r * 128 + ((c8 ^ (r & 7)) << 4)); };
+  auto asH2 = [](uint32_t u) -> __half2 { __half2 hh; asm("mov.b32 %0, %1;" : "=r"(*(uint32_t*)&hh) : "r"(u)); return hh; };
+  auto asU32 = [](__half2 hh) -> uint32_t { uint32_t u; asm("mov.b32 %0, %1;" : "=r"(u) : "r"(*(const uint32_t*)&hh)); return u; };
+
+  auto decodeBlock = [&](int tidV, int& hOut, int& q0Out, uint32_t& rlOut, bool& liveOut) {
+    const uint32_t perHead = (uint32_t)((rows + RR_RR6 - 1) / RR_RR6);
+    uint32_t b = blockIdx.y, qt = blockIdx.x;
+    if (sw > 0) {
+      const uint32_t nq = gridDim.x, L = blockIdx.y * nq + blockIdx.x, phb = perHead * nq;
+      const uint32_t r = L % phb, group = r / ((uint32_t)sw * nq), within = r % ((uint32_t)sw * nq);
+      const uint32_t left = perHead - group * (uint32_t)sw, gsz = left < (uint32_t)sw ? left : (uint32_t)sw;
+      b = (L / phb) * perHead + group * (uint32_t)sw + within % gsz;
+      qt = within / gsz;
+    }
+    hOut = (int)(b / perHead);
+    q0Out = (int)qt * BQ_RR6;
+    const uint32_t rowIdx = (b % perHead) * (uint32_t)RR_RR6 + (uint32_t)(tidV >> 6);
+    liveOut = (size_t)rowIdx < rows;
+    rlOut = liveOut ? rowIdx : (uint32_t)(rows - 1);
+  };
+
+  auto issue = [&](int j0, uint32_t sOff, bool isTail) {
+    uint32_t tidU;
+    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tidU));
+    const int tidI = (int)tidU, rgI = tidI >> 6, trI = tidI & 63;
+    int hI, q0I; uint32_t rlI; bool liveI;
+    decodeBlock(tidI, hI, q0I, rlI, liveI);
+    (void)liveI;
+
+    const int bQi0 = tidI >> 3, bC8 = tidI & 7;
+    const uint32_t bDst0 = sOff + bSwz(bQi0, bC8);
+    const bool bCok = !isTail || (j0 + bC8 * 8 < n);
+    const bool ok0 = ((q0I + bQi0) < n) && bCok;
+    const bool ok1 = ((q0I + bQi0 + 48) < n) && bCok;
+    const half* bBase0 = bias + ((size_t)hI * (size_t)n + (size_t)(ok0 ? (q0I + bQi0) : 0)) * (size_t)biasStride + bC8 * 8 + j0;
+    const half* bBase1 = bias + ((size_t)hI * (size_t)n + (size_t)(ok1 ? (q0I + bQi0 + 48) : 0)) * (size_t)biasStride + bC8 * 8 + j0;
+    cpAsync16u(bDst0,        ok0 ? bBase0 : bias, ok0);
+    cpAsync16u(bDst0 + 6144, ok1 ? bBase1 : bias, ok1);
+    if (tidI < 256) {
+      const bool ok2 = ((q0I + bQi0 + 96) < n) && bCok;
+      const half* bBase2 = bias + ((size_t)hI * (size_t)n + (size_t)(ok2 ? (q0I + bQi0 + 96) : 0)) * (size_t)biasStride + bC8 * 8 + j0;
+      cpAsync16u(bDst0 + 12288, ok2 ? bBase2 : bias, ok2);
+    }
+
+    const int kR0 = trI >> 1;
+    const uint32_t kDst0 = sOff + (uint32_t)(BSZ + rgI * (KT + VT)) + kOff(kR0, trI & 1);
+    const uint8_t* ks = K8 + (((size_t)rlI * (size_t)n + (size_t)(j0 + kR0)) * (size_t)W) + hI * D + (trI & 1) * 16;
+    const bool kOk0 = !isTail || (j0 + kR0 < n);
+    const bool kOk1 = !isTail || (j0 + kR0 + 32 < n);
+    cpAsync16u(kDst0,        kOk0 ? ks : K8,            kOk0);
+    cpAsync16u(kDst0 + 1024, kOk1 ? (ks + 32 * W) : K8, kOk1);
+
+    const uint32_t vDst0 = sOff + (uint32_t)(BSZ + rgI * (KT + VT) + KT) + vOff(trI >> 2, trI & 3);
+    const uint8_t* vs = Vt8 + ((((size_t)rlI * HEADS + (size_t)hI) * (size_t)D + (size_t)(trI >> 2)) * (size_t)NK) + j0 + (trI & 3) * 16;
+    cpAsync16u(vDst0,        vs,                           true);
+    cpAsync16u(vDst0 + 1024, vs + (size_t)16 * (size_t)NK, true);
+    cpCommit();
+  };
+
+  const int tiles = (n + BK - 1) / BK;
+  issue(0, smemBase, tiles == 1);
+
+  uint32_t qa[MT][4];
+  {
+    const int tid0 = (int)threadIdx.x, lane0 = tid0 & 31, wq0 = (tid0 >> 5) & 1, g0 = lane0 >> 2, tig0 = lane0 & 3;
+    int h0, q00; uint32_t rl0; bool live0;
+    decodeBlock(tid0, h0, q00, rl0, live0);
+    (void)live0;
+    const uint8_t* qBase = reinterpret_cast<const uint8_t*>(qkvg + ((size_t)rl0 * (size_t)n) * (size_t)(4 * W)) + h0 * D;
+    constexpr size_t strideQ = (size_t)(4 * W) * 2;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      const int i0 = q00 + (wq0 * MT + mt) * 16 + g0, i1 = i0 + 8;
+      qa[mt][0] = (i0 < n) ? *reinterpret_cast<const uint32_t*>(qBase + (size_t)i0 * strideQ + 4 * tig0) : 0u;
+      qa[mt][1] = (i1 < n) ? *reinterpret_cast<const uint32_t*>(qBase + (size_t)i1 * strideQ + 4 * tig0) : 0u;
+      qa[mt][2] = (i0 < n) ? *reinterpret_cast<const uint32_t*>(qBase + (size_t)i0 * strideQ + 16 + 4 * tig0) : 0u;
+      qa[mt][3] = (i1 < n) ? *reinterpret_cast<const uint32_t*>(qBase + (size_t)i1 * strideQ + 16 + 4 * tig0) : 0u;
+    }
+  }
+
+  float o[MT][4][4] = {}, lsum[MT][2] = {};
+  uint32_t mxH[MT] = {0xFC00FC00u, 0xFC00FC00u, 0xFC00FC00u, 0xFC00FC00u};
+
+  for (int tile = 0; tile < tiles; ++tile) {
+    const int st = tile & 1;
+    const bool isLast = (tile == tiles - 1);
+    cpWait<0>();
+    __syncthreads();
+    if (!isLast) {
+      issue((tile + 1) * BK, smemBase + (uint32_t)((st ^ 1) * STAGE), tile + 2 >= tiles);
+    }
+    uint32_t tidL;
+    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tidL));
+    const int lnL = (int)(tidL & 31u), rgL = (int)(tidL >> 6), wpL = (int)((tidL >> 5) & 1u);
+    const int qm = lnL >> 3, l7 = lnL & 7, tigL = lnL & 3;
+    const int bRowL = l7 + ((lnL >> 3) & 1) * 8, bCAdd = lnL >> 4;
+    const uint32_t sOff = smemBase + (uint32_t)(st * STAGE);
+    const uint32_t bRowBase = sOff + (uint32_t)((wpL * 64 + bRowL) * 128);
+    const uint32_t kLdBase  = sOff + (uint32_t)(BSZ + rgL * (KT + VT)) + kOff((qm >> 1) * 8 + l7, qm & 1);
+    const uint32_t vLdBase0 = sOff + (uint32_t)(BSZ + rgL * (KT + VT) + KT) + vOff((qm >> 1) * 8 + l7, qm & 1);
+    const uint32_t vLdBase1 = sOff + (uint32_t)(BSZ + rgL * (KT + VT) + KT) + vOff((qm >> 1) * 8 + l7, 2 + (qm & 1));
+
+    // Process 1 mt tile at a time (sh[8][2] = 16 regs) -> <=168 regs, 0 B stack / 0 B spills!
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      if (mt > 0) asm volatile("" ::: "memory");
+      uint32_t sh[8][2];
+      const uint32_t rOff = bRowBase + (uint32_t)(mt * 16 * 128);
+#pragma unroll
+      for (int nt = 0; nt < 8; nt += 2) {
+        uint32_t r4[4], kb[4];
+        ldsm4u(r4, rOff + (uint32_t)(((nt + bCAdd) ^ l7) << 4));
+        ldsm4u(kb, kLdBase + (uint32_t)(nt * 8 * D));
+        sh[nt][0] = r4[0]; sh[nt][1] = r4[1]; sh[nt + 1][0] = r4[2]; sh[nt + 1][1] = r4[3];
+        mma8h(sh[nt],     qa[mt], kb[0], kb[1]);
+        mma8h(sh[nt + 1], qa[mt], kb[2], kb[3]);
+      }
+      if (__builtin_expect(isLast, 0)) {
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+          const int jg = tile * BK + nt * 8 + tigL * 2;
+          if (jg >= n) {
+            sh[nt][0] = (sh[nt][0] & 0xFFFF0000u) | 0xFC00u;
+            sh[nt][1] = (sh[nt][1] & 0xFFFF0000u) | 0xFC00u;
+          }
+          if (jg + 1 >= n) {
+            sh[nt][0] = (sh[nt][0] & 0xFFFFu) | 0xFC000000u;
+            sh[nt][1] = (sh[nt][1] & 0xFFFFu) | 0xFC000000u;
+          }
+        }
+      }
+
+      uint32_t x0 = sh[0][0], x1 = sh[0][1];
+#pragma unroll
+      for (int nt = 1; nt < 8; ++nt) { x0 = hmax2u(x0, sh[nt][0]); x1 = hmax2u(x1, sh[nt][1]); }
+      uint32_t bm = asU32(__hmax2(asH2(__byte_perm(x0, x1, 0x5410u)),
+                                  asH2(__byte_perm(x0, x1, 0x7632u))));
+      bool doFull = true;
+      if constexpr (SPEC) {
+        const float2 mf0 = __half22float2(asH2(mxH[mt]));
+        const uint32_t thr = asU32(__halves2half2(__float2half_rd(mf0.x + 0.5f), __float2half_rd(mf0.y + 0.5f)));
+        const bool over = (tile == 0) || (asU32(__hgt2(asH2(bm), asH2(thr))) != 0u);
+        doFull = (__any_sync(~0u, over) != 0);
+      }
+      if (doFull) {
+        bm = asU32(__hmax2(asH2(bm), asH2(__shfl_xor_sync(~0u, bm, 1))));
+        bm = asU32(__hmax2(asH2(bm), asH2(__shfl_xor_sync(~0u, bm, 2))));
+        const uint32_t nm = asU32(__hmax2(asH2(mxH[mt]), asH2(bm)));
+        const float2 mf = __half22float2(asH2(mxH[mt])), nf = __half22float2(asH2(nm));
+        const float c0 = exp2f(mf.x - nf.x), c1 = exp2f(mf.y - nf.y);
+        mxH[mt] = nm;
+#pragma unroll
+        for (int et = 0; et < 4; ++et) { o[mt][et][0] *= c0; o[mt][et][1] *= c0; o[mt][et][2] *= c1; o[mt][et][3] *= c1; }
+        lsum[mt][0] *= c0; lsum[mt][1] *= c1;
+      }
+
+      const uint32_t hnPair = asU32(__hsub2(asH2(mxH[mt]), asH2(0x48004800u)));
+      const __half2 hn0 = asH2(__byte_perm(hnPair, hnPair, 0x1010u));
+      const __half2 hn1 = asH2(__byte_perm(hnPair, hnPair, 0x3232u));
+#pragma unroll
+      for (int t = 0; t < 2; ++t) {
+        auto e = [&](int nt, int hr) {
+          __half2 d = __hsub2(asH2(sh[nt][hr]), hr ? hn1 : hn0);
+          return e4m3x2(ex2h2(asU32(d)));
+        };
+        uint32_t pa[4];
+        pa[0] = e(4 * t, 0)     | (e(4 * t + 1, 0) << 16);
+        pa[1] = e(4 * t, 1)     | (e(4 * t + 1, 1) << 16);
+        pa[2] = e(4 * t + 2, 0) | (e(4 * t + 3, 0) << 16);
+        pa[3] = e(4 * t + 2, 1) | (e(4 * t + 3, 1) << 16);
+        mma8f_lsum(lsum[mt][0], lsum[mt][1], pa, 0x38383838u, 0x38383838u);
+        const uint32_t vBase = (t == 0) ? vLdBase0 : vLdBase1;
+#pragma unroll
+        for (int et = 0; et < 4; et += 2) {
+          uint32_t vb[4];
+          ldsm4u(vb, vBase + (uint32_t)(et * 8 * BK));
+          mma8f(o[mt][et],     pa, vb[0], vb[1]);
+          mma8f(o[mt][et + 1], pa, vb[2], vb[3]);
+        }
+      }
+      asm volatile("" : "+f"(lsum[mt][0]), "+f"(o[mt][0][0]), "+f"(o[mt][3][3]) :: "memory");
+    }
+  }
+
+  __syncthreads();
+  const int tidE = (int)threadIdx.x, laneE = tidE & 31, warpE = tidE >> 5;
+  const int gE = laneE >> 2, tigE = laneE & 3, wqE = warpE & 1;
+  int hE, q0E; uint32_t rlE; bool liveE;
+  decodeBlock(tidE, hE, q0E, rlE, liveE);
+  if (!liveE) return;
+  uint8_t* Os = smem + (size_t)warpE * (16 * 64);
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+    const float l0 = lsum[mt][0], l1 = lsum[mt][1];
+    const int sw0 = (gE >> 1) & 3, sw1 = ((gE + 8) >> 1) & 3;
+#pragma unroll
+    for (int et = 0; et < 4; ++et) {
+      const half2 z0 = __floats2half2_rn(o[mt][et][0] / l0, o[mt][et][1] / l0);
+      const half2 z1 = __floats2half2_rn(o[mt][et][2] / l1, o[mt][et][3] / l1);
+      *reinterpret_cast<uint32_t*>(Os + gE * 64 + ((et ^ sw0) << 4) + tigE * 4)       = *reinterpret_cast<const uint32_t*>(&z0);
+      *reinterpret_cast<uint32_t*>(Os + (gE + 8) * 64 + ((et ^ sw1) << 4) + tigE * 4) = *reinterpret_cast<const uint32_t*>(&z1);
+    }
+    __syncwarp();
+#pragma unroll
+    for (int u = laneE; u < 64; u += 32) {
+      const int r = u >> 2, c = u & 3, i = q0E + (wqE * MT + mt) * 16 + r;
+      if (i < n) {
+        *reinterpret_cast<uint4*>(out + ((size_t)rlE * (size_t)n + (size_t)i) * (size_t)W + hE * D + c * 8) =
+            *reinterpret_cast<const uint4*>(Os + r * 64 + ((c ^ ((r >> 1) & 3)) << 4));
+      }
+    }
+    __syncwarp();
+  }
+#else
+  (void)qkvg; (void)K8; (void)Vt8; (void)bias; (void)biasStride; (void)out;
+  (void)n; (void)NK; (void)heads; (void)rows; (void)sw;
+#endif
+}
+
+bool readyRR6(int cc) {
+  if (cc != 120 && cc != 121) return false;
+  RelaxedCaptureGuard guard;
+  if (!guard.active) return false;
+  int dev = 0, major = 0, minor = 0, maxSmem = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&maxSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  const int devCc = major * 10 + minor;
+  if (devCc != 120 && devCc != 121) return false;
+  if ((size_t)maxSmem < SMEM_RR6) return false;
+  cudaFuncAttributes attr{};
+  if (!af2grid12::checked(cudaFuncGetAttributes(&attr, af2Flash8_RR6ProbeK)) ||
+      attr.maxThreadsPerBlock != 32 || (attr.ptxVersion != 120 && attr.ptxVersion != 121)) return false;
+  if (cudaFuncSetAttribute(af2Flash8_RR6K<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_RR6) != cudaSuccess ||
+      cudaFuncSetAttribute(af2Flash8_RR6K<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_RR6) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  return true;
+}
+
+void launchRR6(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
+               const half* bias, int biasStride, half* out,
+               int n, int NK, int heads, size_t rows, int sw, bool spec, cudaStream_t stream) {
+  if (n <= 0 || rows == 0 || heads <= 0) return;
+  const dim3 grid((unsigned)((n + BQ_RR6 - 1) / BQ_RR6), (unsigned)((rows + RR_RR6 - 1) / RR_RR6 * (size_t)heads));
+  if (spec) {
+    af2Flash8_RR6K<true><<<grid, WARPS_RR6 * RR_RR6 * 32, SMEM_RR6, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw);
+  } else {
+    af2Flash8_RR6K<false><<<grid, WARPS_RR6 * RR_RR6 * 32, SMEM_RR6, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw);
+  }
+}
+#endif
+
 }  // namespace af2flash8
 #endif
