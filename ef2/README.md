@@ -214,7 +214,7 @@ the diagonal. The summary JSON keeps AF3's symmetric `chain_pair_iptm` scores.
 Logits take 4 × T² × bins bytes plus a small header (1 GiB at T = 2048 with 64 bins).
 The writer stages at most 8 MiB at a time. On several GPUs, rank 0 writes each rank's rows in order.
 
-Run `python3 ef2/check_inference.py` with NumPy to check the exports, batch and resident server.
+Run `python3 ef2/check_inference.py` with NumPy to check the exports, batch and resident server. `ef2/check_confidence_output.py` and `ef2/check_rescore.py` are the confidence-output and rescoring checks, run the same way.
 Add `--full` for the released `ef2` model and its MSA encoder, and `--gpus=2` for sharded folds.
 The batch and server checks always run on one GPU.
 
