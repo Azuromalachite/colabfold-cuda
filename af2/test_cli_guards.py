@@ -15,11 +15,11 @@ value whatsoever would pass.
 
 NOT covered here, and both need a checkpoint:
 
-  - the second `--recycles` site, af2.cu:1906, which parses the flag again for a line
-    of a `--batch` file.  The `--weights` check at :1810 runs first, so that path
-    cannot be reached without real weights.  ef2/test_sample_args.py covers the
-    equivalent batch behaviour for cf-ef2, including that a refused line leaves the
-    lines beside it as they were.
+  - the second parse site, in `serveJobs` under `--serve`, which reads both flags
+    again per request.  The `--weights` check runs before it, so that path cannot
+    be reached without real weights.  ef2/test_sample_args.py covers the
+    equivalent per-request behaviour for cf-ef2, including that a refused request
+    leaves the ones beside it as they were.
   - `--warm=L,N,E,T`, which is validated after the checkpoint is open.
 
 The --tolerance cases fail on faster before this branch: af2 read that flag with a bare
@@ -44,7 +44,9 @@ RECYCLES_SENTENCE = "--recycles takes an integer in [0, 1024], not "
 # instead of being refused.
 BAD_TOLERANCE = ("abc", "", "0x1", "0x10", "+1", "1,6", " 1", "-1", "-0.0", "inf",
                  "nan", "1.5x")
-GOOD_TOLERANCE = ("0.5", "0", "1e-3", "1e2")
+# ".5" has no leading digit and "1e+2" carries a plus INSIDE the exponent: both are
+# accepted, which keeps "no leading sign" distinct from "no plus anywhere".
+GOOD_TOLERANCE = ("0.5", "0", "1e-3", "1e2", ".5", "1e+2")
 TOLERANCE_SENTENCE = "--tolerance takes a number >= 0, not "
 
 # What a value that cleared the parser hits next, with no --weights given.
@@ -82,6 +84,10 @@ def main():
         code, out = run(binary, "--tolerance=" + value)
         assert code == 1, (value, code, out[-400:])
         assert PAST_THE_PARSER not in out, (value, out[-400:])
+        # Exit 1 and the absence of a later message are also what an unrelated
+        # early failure looks like.  Requiring the flag to be NAMED is what makes
+        # this loop say "refused for this reason" rather than "refused".
+        assert "--tolerance" in out, (value, out[-400:])
 
     # Then the wording, once, so the sentence a user sees is pinned somewhere.
     code, out = run(binary, "--tolerance=0x5")
