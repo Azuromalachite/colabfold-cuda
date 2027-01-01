@@ -224,3 +224,33 @@ match. Conversely, matching instructions alone tell us little about host code,
 launches, memory use or outputs. In [HOMIE’s check of #2189](https://github.com/sokrypton/colabfold-cuda/commit/5cc8ff8c6),
 the reported SM89 instruction text matched across the two builds while their
 executables differed in size by 4,328 bytes.
+
+## A verification carries the head it ran against, or it is noise (2027-01-01)
+
+Two results I had measured and not yet posted were both stale by the time I went to deliver them,
+and in one case the staleness would have been invisible in the text.
+
+**#2213**, checked at an older head. By the time I posted, the author had pushed three more commits
+-- an INT8 hold, a late `roomFor` refusal routed to `BlockedFused16`, and a reviewer's
+`!hopperKernels() || I != tri90::TI` float-view predicate. Posting the old "3 of 3 pass" would have
+reported a clean bill for code that no longer existed, on the exact revisions a reviewer had just
+asked for. Re-run at `076db4686`: still 3 of 3, in all three switch states, `-Werror`.
+
+**#2218**, checked against its merge-base. The head had moved to `7444bc801`; the merge-base had
+not. So the control was still valid and the head was not -- the half that changes is not the half
+you tend to re-check. Re-run: kernel lists identical, `-res-usage` identical, SASS stream
+byte-identical at 1,387,064 instructions, binary +136 bytes host-side.
+
+Neither re-run changed the verdict. That is the point: had either flipped, the stale post would
+have been a false clean bill with a plausible-looking table under it, and the author would have had
+no way to tell from the text.
+
+Practical form, and it costs one line:
+
+```bash
+gh pr view <n> --json headRefOid --jq .headRefOid   # before, and again before posting
+```
+
+State that SHA in the post. If it moved between measuring and writing, re-run or say plainly which
+head the numbers came from. A table without a head is a claim about an unnamed artifact, and on
+this board the heads move in hours.
