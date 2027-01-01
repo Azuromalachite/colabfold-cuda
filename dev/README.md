@@ -83,3 +83,31 @@ LocalFold's bundles and dumps.
 
 Run `python dev/test_trunk.py PORT --model=MODEL` with cached weights to compare full and early-exit exports for `af2`, `af3` or `ef2` in all three precision modes.
 Use `python af3/test_embeddings.py "$BUNDLE"` to check a local AF3 bundle and invalid flag combinations.
+
+## A results file that cannot say what produced it
+
+An ABBA harness that appends bare timing lines produces a file nobody can quote later, including
+the person who wrote it. Two failures do this, and the second is the one that bites:
+
+**No provenance.** The arms of a paired run are worktrees, and a worktree can be rebuilt between
+sessions. A line reading `rep1 A1=7445.9 B1=7377.5 B2=7385.0 A2=7475.9` does not say which commit
+either arm held, whether the flag under test actually compiled in, what model or flags ran, or on
+which card. A header costs one line and settles all of it:
+
+```
+# 2027-01-01T08:52Z len=1400 reps=2 model=openbind0 \
+  flags='--recycles=10 --samples=5 --steps=200 --seed=1 --approx=2' \
+  armoff=499bf67a4/feaa28c0 armon=499bf67a4/2548becb gpu=NVIDIA_GeForce_RTX_4090
+```
+
+Two arms at the same commit with **different binary hashes** is the pair being valid and the
+switch having compiled in -- a check worth making every run rather than by hand some runs.
+
+**Two producers, one path.** Worse, and silent: two harnesses that append to the same file with
+different arm pairs. The result interleaves two experiments with nothing marking the boundary, and
+the only symptom is that the numbers sit in two magnitude families -- which reads as variance, or
+as a length effect, long before it reads as a mistake. One harness, one output path, named after
+the harness.
+
+Neither rule recovers a file written without them. Mark such a file unusable at the top rather
+than deleting it: the numbers may still be worth looking at, but nobody should quote them.
