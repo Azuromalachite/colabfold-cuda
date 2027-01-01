@@ -177,12 +177,42 @@ So `opmProjectK` asks for two blocks an SM and cannot get them, and registers ar
 2 x 128 x 226 is 57,856 of 65,536, which would allow the second block. Shared memory alone decides it,
 leaving 128 of 1,536 threads resident, 8.3%.
 
+Three is the only stage count that would change this, and KITE settled why. The kernel has eight K
+tiles at every length (`C` 256 over `SG_KT` 32), and after its final wait the Ada epilogue reuses the
+staging buffer through float index 127 x 68 + 63, so it needs 34,796 B:
+
+| stages | shared a block | epilogue fits (>= 34,796 B) | two blocks an SM |
+|---:|---:|---|---|
+| 2 | 32,768 B | **no** | yes |
+| 3 | 49,152 B | yes | **yes** |
+| 5 | 81,920 B | yes | no |
+
+So two stages is not available at all -- it would starve the epilogue, not merely shorten the ring --
+and five cannot reach a second block. Three is the unique value that satisfies both, which is what
+`swigluUpK` already runs. Any attempt would also have to carry the wait depth and the ring indexing
+with the allocation, since both are written against `SG_STAGES` rather than against the bytes handed
+to the launch.
+
 The asymmetry is the observation, not a proposed change. The mechanism for fitting two blocks already
 exists in this port and is applied one file away, but nothing here establishes that three stages would
 be faster for this kernel: a shorter ring hides less latency, and `opmProjectK`'s share of a real run
 is unmeasured, since everything above is a static reading of a binary with no weights and no fold
 behind it. What can be said is that the stage count was tuned for one of the two kernels that carry
 the same request, and that the Ada consequence of the other's 5 is a single block an SM.
+
+A trace of this kernel has to separate the tail launch from the full chunk, or the tail will be read
+as the kernel's behaviour. `Ib` is `max(1, min(L, (64 << 20) / (L * 256)))`, which gives L=512 one
+chunk and L=513 two:
+
+```
+L=512   ib=512   grid (4, 4, 512)    8,192 CTAs
+L=513   ib=511   grid (4, 5, 511)   10,220 CTAs
+L=513   ib=2     grid (4, 5, 2)         40 CTAs
+```
+
+Forty CTAs cannot put one block on each of 128 SMs, so for that launch the blocks-an-SM question does
+not arise: two thirds of the card is idle whatever the stage count. A length one token past a chunk
+boundary therefore carries a launch whose occupancy is set by the grid, not by the ring.
 
 Of the port's own kernels, these two are the only register-heavy ones; the other twenty in `msap.cu`
 sit at `REG:26..40` with 4 KB of shared at most, nowhere near either limit.
