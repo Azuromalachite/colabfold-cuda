@@ -1618,7 +1618,7 @@ inline size_t& diffE8ResidentBytes() {
 #error "LF_QKV_HAD256_SM89 packs its turned weight through LF_DIFF_E8_DIRECT's packer"
 #endif
 inline bool directDenW8(bool perm) {
-  return LF_DIFF_E8_DIRECT && !perm && ccOf() == 89 && fp8Tensor() && lfmath::allowApprox();
+  return LF_DIFF_E8_DIRECT && !perm && (ccOf() == 89 || ccOf() == 120) && fp8Tensor() && lfmath::allowApprox();
 }
 inline size_t denW8Bytes(size_t elements, bool direct) {
   return elements * (direct ? 1 : 3);
