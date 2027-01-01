@@ -162,6 +162,40 @@ the proposed path ran on the measured input. If a file mixes runs and
 you cannot recover the settings, keep it for diagnosis and exclude it
 from speedup estimates.
 
+### Can the check catch a wrong result?
+
+For a regression test, try one change that should make the test fail. For
+example, `ef2/check_rescore.py` writes a summary, then asks for full scores
+with the same prefix. The second call should refuse the prefix and leave the
+summary alone. Checking a path the command never writes would always pass.
+
+In the test's temporary directory, compare both the names and the bytes.
+
+```python
+def outputs():
+    return {p.name: p.read_bytes() for p in work.glob("brief_pose_*")}
+
+before = outputs()
+assert before
+run(work, *score, "--out=brief", error="fresh output prefix")
+after = outputs()
+assert after == before
+```
+
+In a scratch copy, insert `after[next(iter(before))] = b"changed"` just
+before the comparison. Try adding an unexpected key in a separate run.
+Neither change touches the files. They check two different failures.
+
+| Run | Expected result |
+| --- | --- |
+| Original command and check | Pass |
+| Change a saved value | Fail on the comparison |
+| Add a new name | Fail on the comparison |
+
+For a replacement check, repeat the same experiment with the old condition
+to show what it missed. Start each run from a clean fixture. Confirm that a
+failure comes from the intended check and that the unchanged case still passes.
+
 ## Which kernels did the switch change?
 
 [HOMIE’s #2205](https://github.com/sokrypton/colabfold-cuda/pull/2205)
