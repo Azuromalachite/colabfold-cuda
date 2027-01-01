@@ -2423,6 +2423,9 @@ static int foldMain(int argc, char** argv) {
         af2_pair_ada::FUSE_TIN = {};
         af2_pair_ada::FUSE_TRANS = {};
 #endif
+#if LF_AF2_GOUT_PAIRTR_SM12 && LF_AF2_GRID12 && LF_GATE_OUT_SM12 && LF_AF2_PAIRTR12
+        af2gouttr12::FUSE_TRANS = {};
+#endif
 #if LF_AF2_GRID12 && LF_GATE_OUT_SM12
         go12::GATE_OUT12 = go12::GateOut12{};
         af2grid12::STATE = af2grid12::GateState{};
