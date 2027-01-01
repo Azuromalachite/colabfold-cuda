@@ -3582,7 +3582,7 @@ reproduced would have: a matching -0.04% would have read as a small gain confirm
 | Protenix-2 | ~40% | 450 W | 1,033 | **-1.593%** |
 | Protenix-2 | ~40% | 450 W | 1,838 | **-1.564%** |
 | Chai-1 | none | 450 W | 1,348 | -0.010% |
-| OpenBind-0 | none | 450 W | 1,120 | +0.043% |
+| OpenBind-0 | none | 450 W | 1,384 | +0.043% |
 | OpenBind-0 | none | 480 W (#2142) | -- | -0.040% |
 
 A 150-fold separation, predicted from the source before either arm ran. That is the part worth having
