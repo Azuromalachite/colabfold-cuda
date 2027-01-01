@@ -10307,7 +10307,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           const auto* pbC = mx8g12::packedBiasWeights(colPre + ".mx8gb12", Wh(colPre + ".pairBiasProjection"), 512, 8, ovfB);
           uint8_t* px8 = nullptr; uint16_t* psf8 = nullptr; half* pbOut = nullptr;
           uint32_t* psf4 = nullptr; float* pinv4 = nullptr;
-          if (pbC && mx8go12::allocRowColInBufs(n, nPadC, rcC, apC, strC, true, px8, psf8, pbOut, &psf4, &pinv4)) {
+#if LF_MXFP8_TRIOUT_SM12 && LF_TRIOUT_ROWIN_SM12 && defined(LF_AF3_MAIN_TU)
+          const bool triRiLive = mx8to12::TRI_ROW_IN.done;
+#else
+          const bool triRiLive = false;
+#endif
+          if (pbC && mx8go12::allocRowColInBufs(n, nPadC, rcC, apC, strC, true, px8, psf8, pbOut, &psf4, &pinv4, triRiLive)) {
             mx8go12::ROW_COL_IN = { true, false, (const void*)pair, n, nPadC, rcC, apC, strC, swap, LOG2E,
                                     W(colPre + ".actNormScale"), W(colPre + ".actNormOffset"),
                                     pbC->wbT, pbOut, px8, psf8, psf4, pinv4 };
