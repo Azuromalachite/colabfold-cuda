@@ -3564,6 +3564,11 @@ Which models this can matter for at all is a property of their weights, not of t
 and none in Boltz-2, OpenBind-0, RosettaFold3, Chai-1 or IntelliFold-2. A near-zero on one of those
 five is the expected reading rather than evidence the switch is harmless where it acts.
 
+Peak VRAM is unchanged, sampled every 0.5 s during the fold rather than after it: 18,778 MiB on both
+arms at 1,033 tokens, identical to the MiB over 66 and 65 samples. Sampling after the process exits
+reports the idle figure instead -- 62 MiB here, which says only that the card went quiet -- so the
+timing of the sample is the whole measurement.
+
 Not covered here: Mol-1 and OpenDDE, whose weights this box does not hold, so the -2.92% to -3.65%
-headline remains a single-card result. And no in-flight peak VRAM -- sampling after the process exits
-reports the idle figure, which is what I did and why there is no peak column above.
+headline remains a single-card result. No `memcheck` and no overflow counters either; #2142 carries
+both, but from its own card.
