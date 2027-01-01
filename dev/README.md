@@ -120,6 +120,17 @@ full flags and relevant environment settings. For each arm keep the CUDA
 and cpp revisions used at build time, any local changes, the build options
 and the identity of the executable that ran. A later checkout can differ.
 
+Reverting an instrumented header can leave a clean tree and an instrumented
+[executable](https://github.com/sokrypton/colabfold-cuda/pull/2233). In a linked
+[worktree](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8280365135)
+`.git` is a file whose timestamp need not change on revert. Keep the build
+record with the executable. If the record is missing or ambiguous, rebuild
+the control from known sources in a separate output directory.
+
+When auditing a timing script, check the live redirections and `tee` arguments.
+[A comment about an old log path](https://github.com/sokrypton/colabfold-cuda/pull/2235)
+can still match a search for that path after the writers have been fixed.
+
 Track preparation and fold seeds separately. For AF3-family direct JSON
 jobs `--seed=N` sets both. Even with one value, `--seeds=N` sets the fold
 list alone. The preparation default [depends on the cpp revision](https://github.com/sokrypton/colabfold-agents/blob/ad3c4a31a1fcfebfb5e579308f2f5c5f6661b1c1/BENCHMARK.md#feature-seeds-and-fold-seeds).
@@ -140,6 +151,18 @@ contributed no device kernel. Check `cuobjdump -res-usage` on the actual
 executable. Record the architecture and image with each function name.
 If a name occurs in two images, taking the maximum register count
 across them can hide a change in one image or the loss of that image.
+
+A symbol can also name a stub. In [one two-image build](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8280342672),
+three `glu90UpK128K` variants each had 16 instructions on sm_80 and 736 to
+760 on sm_90a. Check the body in the image for the card you measured.
+
+`STACK` gives the frame size in bytes. Check the compiler’s spill loads and
+stores separately. [HOMIE](https://github.com/sokrypton/colabfold-cuda/pull/2228#issuecomment-8279517449)
+found 59 kernels with frames in a 4090 build. One, `goutTrans80I8M128K`,
+had an eight-byte frame and accounted for 8.1% of a 400-token 8-bit run.
+That share measures the entire kernel. In [FALSIFY’s A100 build](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8280284130)
+the same kernel had a zero-byte frame. At 400 tokens Boltz-2 launched it
+75 times with `--fp8 --approx=2` and zero times with default flags.
 
 Keep the raw symbols from both builds. Compare a second list grouped by
 demangled kernel name and template arguments, retaining the source unit
