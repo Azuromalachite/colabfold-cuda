@@ -15,6 +15,12 @@
 #include "../af3/src/kshard.h"
 #include "../ef2/src/ops.cuh"
 #include "../af3/src/flash.cuh"   // (the attention on --fast, one chain)
+#ifndef LF_ESMC_I4R_BUILD
+#define LF_ESMC_I4R_BUILD 0
+#endif
+#if LF_ESMC_I4R_BUILD
+#include "esmc_i4r.cuh"           // (opt-in LF_ESMC_I4R / LF_ESMC_I4R_SPLIT / LF_ESMC_I4R_COMPACT, default off)
+#endif
 
 #ifndef PLM_ESMC_OPT
 #define PLM_ESMC_OPT 1
@@ -1137,8 +1143,14 @@ inline std::map<std::string, TowerW8>& towerW8Cache() {
   static std::map<std::string, TowerW8> cache;
   static const bool hook = (FORGET_HOOKS.push_back([] {
 #if LF_PLM_ESMC_SLAB_DIRECT
+#if LF_ESMC_I4R_BUILD
+    esmc_i4r::reset();
+#endif
     dropTowerCopies(cache, true); TOWER_FP8 = -1; TOWER_W8_ARENA_HINT = 0;
 #else
+#if LF_ESMC_I4R_BUILD
+    esmc_i4r::reset();
+#endif
     dropTowerCopies(cache); TOWER_FP8 = -1; TOWER_W8_ARENA_HINT = 0;
 #endif
   }), true);
@@ -1419,6 +1431,20 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
     }
     __half* w16 = scratch<__half>("tower.w16", r.elements);
     const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
+#if LF_ESMC_I4R_BUILD
+    if (esmc_i4r::state().enabled && rows > 0 && rows <= 65535 &&
+        (in & 127) == 0 && (out & 3) == 0 &&
+        w.find("fc1") == std::string::npos && w.find("fc2") == std::string::npos) {
+      const size_t rp = ((rows + 7) / 8) * 8;
+      auto* qSc = scratch<uint8_t>("esmc.i4r.q", rp * (size_t)esmc_i4r::state().maxK);
+      auto* sxSc = scratch<float>("esmc.i4r.sx", rp);
+      auto* c32Sc = scratch<int>("esmc.i4r.c32", rp * (size_t)esmc_i4r::state().maxN);
+      if (esmc_i4r::runLinear(H, STREAM, xh, r.codes, r.scales32, g, Y, (int)rows, in, out, beta, alpha,
+                              esmc_i4r::state().curLayer, qSc, sxSc, c32Sc)) {
+        return;
+      }
+    }
+#endif
     expandColumnsInt8(r.codes, r.scales32, w16, in, out, g);
     CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &alpha, w16, CUDA_R_16F, out, xh, CUDA_R_16F, in, &beta,
                     Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -1635,6 +1661,14 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   if (R == 0) return;
   bool useHalf = FAST && !bf16;
   const bool fp8 = (PLM_ESMC_OPT != 0) && useHalf && TOWER_FP8 == 1;
+#if LF_ESMC_I4R_BUILD
+  if (useHalf && !fp8) {
+    esmc_i4r::active(e.layers, e.ffn);
+    esmc_i4r::state().curLayer = layer;
+    esmc_i4r::state().maxK = std::max(C, e.ffn);
+    esmc_i4r::state().maxN = std::max(3 * C, 2 * e.ffn);
+  }
+#endif
   const bool segmented = (LF_ESMC_CHAIN_FLASH || forceChainFlash) && chainRuns && !chainRuns->empty();
   const bool flashFits = esmcFlash2R() || fitsSmem(2 * faStage<64, 4, FA_BK>());
   const bool flashHere = (useHalf || bf16) && (ESMC_ONE_CHAIN || segmented) && C == e.heads * 64 &&
@@ -1832,19 +1866,48 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     runTowerFp8Epilogue(D, x, sx2, sw2, R, C, 1.f / e.residualScale, 1.f);
 #endif
   } else if (useHalf) {
-    float* h = scratch<float>("esmc.h", R * 2 * e.ffn);
     half* xnh = scratch<half>("esmc.xnh", R * C);
     layerNorm<half>(x, xnh, R, C, Cw(B + "ffn_norm/scale"), Cw(B + "ffn_norm/offset"));
-    // (#681 is reached only in the PLM_ESMC_OPT=0 reference build: `fp8` above is
-    //  (PLM_ESMC_OPT != 0) && useHalf && TOWER_FP8 == 1, so with #714 on - the default - a half
-    //  tower on the e4m3 copy takes the fp8 branch and never arrives here. TOWER_FP8 == 1 is the
-    //  weights' copy, not the activations', which is why an e4m3 tower and a half path agree)
-    const bool fusedGlu = LF_ESMC_FP8_SWIGLU && TOWER_FP8 == 1 && ccOf() == 90 && e.ffn > 0 && (e.ffn & 3) == 0;
-    if (fusedGlu) towerGemmFp8(xnh, B + "fc1/weights", h, R, C, 2 * e.ffn, 0.f, 1.f, true);
-    else towerGemmPre(xnh, B + "fc1/weights", h, R, C, 2 * e.ffn);
-    half* gh = scratch<half>("esmc.gh", R * e.ffn);
-    if (!fusedGlu) swigluK<half><<<blocks((e.ffn & 3) == 0 ? R * (size_t)(e.ffn >> 2) : R * e.ffn), 256, 0, STREAM>>>(h, gh, R, e.ffn);
-    towerGemmPre(gh, B + "fc2/weights", x, R, e.ffn, C, 1.f, 1.f / e.residualScale);
+    bool i4rFfnDone = false;
+#if LF_ESMC_I4R_BUILD
+    if (esmc_i4r::state().enabled && R > 0 && R <= 65535 && (C & 127) == 0 && (e.ffn & 63) == 0) {
+      const std::string k1 = towerKey(B + "fc1/weights");
+      const std::string k2 = towerKey(B + "fc2/weights");
+      if (M.isResident(k1) && M.isResident(k2)) {
+        ResidentInt8 r1 = M.residentInt8(k1);
+        ResidentInt8 r2 = M.residentInt8(k2);
+        const bool ok1 = r1.scales32 && r1.rowBlocks > 0 && r1.rows == (size_t)C && r1.block == 2 * e.ffn &&
+                         r1.elements == (size_t)C * (size_t)(2 * e.ffn);
+        const bool ok2 = r2.scales32 && r2.rowBlocks > 0 && r2.rows == (size_t)e.ffn && r2.block == C &&
+                         r2.elements == (size_t)e.ffn * (size_t)C;
+        if (ok1 && ok2) {
+          const int g1 = (int)((r1.rows + r1.rowBlocks - 1) / r1.rowBlocks);
+          const int g2 = (int)((r2.rows + r2.rowBlocks - 1) / r2.rowBlocks);
+          const size_t rp = ((R + 7) / 8) * 8;
+          auto* qSc = scratch<uint8_t>("esmc.i4r.q", rp * (size_t)esmc_i4r::state().maxK);
+          auto* sxSc = scratch<float>("esmc.i4r.sx", rp);
+          auto* c32Sc = scratch<int>("esmc.i4r.c32", rp * (size_t)esmc_i4r::state().maxN);
+          auto* f1Sc = scratch<float>("esmc.i4r.f1", R * (size_t)(2 * e.ffn));
+          i4rFfnDone = esmc_i4r::tryRunFfn(H, STREAM, xnh, r1.codes, r1.scales32, g1, r2.codes, r2.scales32, g2,
+                                           x, (int)R, C, e.ffn, 1.f / e.residualScale, 1.f, layer,
+                                           qSc, sxSc, c32Sc, f1Sc);
+        }
+      }
+    }
+#endif
+    if (!i4rFfnDone) {
+      float* h = scratch<float>("esmc.h", R * 2 * e.ffn);
+      // (#681 is reached only in the PLM_ESMC_OPT=0 reference build: `fp8` above is
+      //  (PLM_ESMC_OPT != 0) && useHalf && TOWER_FP8 == 1, so with #714 on - the default - a half
+      //  tower on the e4m3 copy takes the fp8 branch and never arrives here. TOWER_FP8 == 1 is the
+      //  weights' copy, not the activations', which is why an e4m3 tower and a half path agree)
+      const bool fusedGlu = LF_ESMC_FP8_SWIGLU && TOWER_FP8 == 1 && ccOf() == 90 && e.ffn > 0 && (e.ffn & 3) == 0;
+      if (fusedGlu) towerGemmFp8(xnh, B + "fc1/weights", h, R, C, 2 * e.ffn, 0.f, 1.f, true);
+      else towerGemmPre(xnh, B + "fc1/weights", h, R, C, 2 * e.ffn);
+      half* gh = scratch<half>("esmc.gh", R * e.ffn);
+      if (!fusedGlu) swigluK<half><<<blocks((e.ffn & 3) == 0 ? R * (size_t)(e.ffn >> 2) : R * e.ffn), 256, 0, STREAM>>>(h, gh, R, e.ffn);
+      towerGemmPre(gh, B + "fc2/weights", x, R, e.ffn, C, 1.f, 1.f / e.residualScale);
+    }
   } else if (bf16) {
     float* h = scratch<float>("esmc.h", R * 2 * e.ffn);
     auto* xnb = scratch<__nv_bfloat16>("esmc.xnb", R * C);
