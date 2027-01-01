@@ -376,6 +376,31 @@ void tu_launchGinColOnly(const ParamsGG* pg, unsigned grid, cudaStream_t stream,
   lf_tu::launchPdl((ginColOnly90K<false>), dim3(grid), dim3(LayGC8::NTHR), (size_t)LayGC8::SMEM, stream, usePdl, *pg);
 #endif
 }
+#if LF_RF3_ROWCOL8
+void tu_launchGoutTransBothBias(bool useEdge, bool fuseTin, const ParamsTTin8Both* pt, const ParamsTTin8BothE* pte,
+                                const float* qbRow, const float* obRow, int sms, cudaStream_t stream, bool usePdl) {
+#if LF_AF2_ONLY_ON
+  (void)useEdge; (void)fuseTin; (void)pt; (void)pte; (void)qbRow; (void)obRow; (void)sms; (void)stream; (void)usePdl;
+  fprintf(stderr, "gout90: goutTransBothBias unavailable in LF_AF2_ONLY\n"); std::exit(1);
+#else
+  auto launch = [&](const auto& base, auto tin) {
+    using Base = std::decay_t<decltype(base)>;
+    constexpr bool TIN = decltype(tin)::value;
+    BothBias<Base> p{};
+    static_assert(BothBias<Base>::oneLayout());
+    static_cast<Base&>(p) = base;
+    p.gbRow = qbRow ? qbRow + 384 : nullptr; p.obRow = obRow;
+    p.gbCol = p.qb ? p.qb + 384 : nullptr;   p.obCol = p.ob;
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((goutTrans3BothK<BothBias<Base>, TIN>), a, (size_t)LayT3W2::SMEM_B, "gout90::goutTrans3BothK<bias>");
+    lf_tu::launchPdl((goutTrans3BothK<BothBias<Base>, TIN>), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR),
+                     (size_t)LayT3W2::SMEM_B, stream, usePdl, p);
+  };
+  if (useEdge) { if (fuseTin) launch(*pte, std::true_type{}); else launch(*pte, std::false_type{}); }
+  else         { if (fuseTin) launch(*pt, std::true_type{});  else launch(*pt, std::false_type{}); }
+#endif
+}
+#endif
 #endif
 #if LF_ROWCOL16
 void tu_launchGoutTransF16Both(bool useEdge, const ParamsTF16Both* pt, const ParamsTF16BothE* pte,

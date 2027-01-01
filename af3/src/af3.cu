@@ -1204,6 +1204,11 @@ static int foldMain(int argc, char** argv) {
 #else
     gout90::ROWCOL8_MODEL = (m == "openbind0");
 #endif
+#if LF_RF3_ROWCOL8
+    // (RoseTTAFold-3 dense only: its row and column attention carry gate and output biases, staged by goutTrans3BothK)
+    gout90::ROWCOL8_BIASED = m == "rosettafold3" && !sparseAllowed();
+    gout90::ROWCOL8_MODEL = gout90::ROWCOL8_MODEL || gout90::ROWCOL8_BIASED;
+#endif
 #endif
 #if LF_ROWCOL16
     gout90::ROWCOL16_MODEL = (m == "openbind0");
