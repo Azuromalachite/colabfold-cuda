@@ -1,0 +1,26 @@
+// Exact algebraic projection fusion for ESMFold2's language-model shim (ef2/src/shim.cuh).
+// Linearity of lm/projection allows collapsing (L+1) GEMMs into a single GEMM:
+//   sum_{k=0}^{L} mix[k] * (LN(h_k) @ W_proj)  ==  (sum_{k=0}^{L} mix[k] * LN(h_k)) @ W_proj
+// Reduces (L+1) = 81 (ESM-C 6B) or 37 (ESM-C 600M) cuBLAS GEMMs of shape [R, C] @ [C, P]
+// down to 1 GEMM + streaming FP32 weighted accumulation in one [R, C] scratch buffer.
+
+const C = 2560
+const P = 256
+
+spec ef2_shim_fuse(
+    XN:    f32[L_PLUS_1, R, C],
+    mix:   f32[L_PLUS_1],
+    Wproj: f32[C, P]
+) -> (
+    Out:   f32[R, P]
+) {
+    let accC: f32[R, C] = 0.0
+    for k in 0..L_PLUS_1 {
+        par r in 0..R {
+            par c in 0..C {
+                accC[r, c] = accC[r, c] + mix[k] * XN[k, r, c]
+            }
+        }
+    }
+    Out = matmul_f32(accC, Wproj)
+}
