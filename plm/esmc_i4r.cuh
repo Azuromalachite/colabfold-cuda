@@ -80,6 +80,7 @@ immaI4RowK(const uint8_t* __restrict__ A, const float* __restrict__ SA,
            float* __restrict__ C, int M, int N, int K_bytes, float alpha, float beta)
 #if LF_OWN(0)
 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int BK_B = 64, T_M = BM / (16 * WM), T_N = BN / (8 * WN), NTHREADS = T_M * T_N * 32;
   constexpr int A_ST = BM * BK_B, B_ST = BN * BK_B;
   extern __shared__ uint8_t smem_i4r[];
@@ -174,6 +175,7 @@ immaI4RowK(const uint8_t* __restrict__ A, const float* __restrict__ SA,
       }
     }
   }
+#endif  // __CUDA_ARCH__ >= 800
 }
 #else
 ;
@@ -488,17 +490,24 @@ struct State {
   bool inited = false, enabled = false, compact = false, declineFc2Set = false, logged = false;
   int splitLayer = 44, declineFc2Layer = -2, boundDev = -1, compactLayers = 0, compactFfn = 0;
   float clip = 0.80f;
+  uint64_t callsI4 = 0, callsI8 = 0, callsDecline = 0;
   std::vector<LayerComp> lcomp;
   std::unordered_map<WKey, WEntry, WKeyHash> wcache;
   int curLayer = -1, maxK = 0, maxN = 0;
 };
 
-inline State& state() { static State s; return s; }
+inline State& state() { static LF_TLS State s; return s; }
 inline int curDevice() { int d = 0; return (cudaGetDevice(&d) == cudaSuccess) ? d : -1; }
 
 inline void reset() {
   State& st = state();
   const int prevDev = curDevice();
+  if (st.callsI4 || st.callsI8 || st.callsDecline) {
+    if (const char* sv = getenv("LF_ESMC_I4R_STATS"); sv && sv[0] && sv[0] != '0') {
+      fprintf(stderr, "LF_ESMC_I4R_STATS: i4=%llu i8=%llu decline=%llu\n",
+              (unsigned long long)st.callsI4, (unsigned long long)st.callsI8, (unsigned long long)st.callsDecline);
+    }
+  }
   for (auto& kv : st.wcache) {
     if (kv.second.dev >= 0 && kv.second.dev != prevDev) cudaSetDevice(kv.second.dev);
     if (kv.second.w) cudaFree(kv.second.w);
@@ -518,6 +527,7 @@ inline void reset() {
   st.inited = false; st.enabled = false; st.compact = false; st.declineFc2Set = false;
   st.declineFc2Layer = -2; st.boundDev = -1; st.compactLayers = 0; st.compactFfn = 0;
   st.curLayer = -1; st.maxK = 0; st.maxN = 0; st.logged = false; st.splitLayer = 44; st.clip = 0.80f;
+  st.callsI4 = 0; st.callsI8 = 0; st.callsDecline = 0;
 }
 
 inline void ensureInit(int layers, int ffn) {
@@ -527,7 +537,7 @@ inline void ensureInit(int layers, int ffn) {
   if (st.inited) return;
   st.inited = true;
   st.boundDev = dev;
-  static bool hookInstalled = false;
+  static LF_TLS bool hookInstalled = false;
   if (!hookInstalled) {
     hookInstalled = true;
     FORGET_HOOKS.push_back([] { esmc_i4r::reset(); });
@@ -560,22 +570,26 @@ inline void ensureInit(int layers, int ffn) {
     fclose(f);
     st.lcomp.resize(layers);
     st.compactLayers = layers; st.compactFfn = ffn;
-    long keptTot = 0, fullTot = 0; int prunedLayers = 0;
+    long keptTot = 0, fullTot = 0; int prunedLayers = 0, skippedLayers = 0;
     for (int l = 0; l < layers; ++l) {
       std::vector<int> alive; alive.reserve(ffn);
       for (int c = 0; c < ffn; ++c) if (mask[(size_t)l * ffn + c] == 0) alive.push_back(c);
-      const int k64 = ((int)alive.size() + 63) / 64 * 64;
-      if (k64 > 0 && k64 < ffn) {
-        for (int c = 0; c < ffn && (int)alive.size() < k64; ++c) if (mask[(size_t)l * ffn + c] != 0) alive.push_back(c);
-        st.lcomp[l].dev = dev; st.lcomp[l].F_kept = k64;
-        CK(cudaMalloc(&st.lcomp[l].idx_dev, (size_t)k64 * sizeof(int)));
-        CK(cudaMemcpy(st.lcomp[l].idx_dev, alive.data(), (size_t)k64 * sizeof(int), cudaMemcpyHostToDevice));
-        keptTot += k64; fullTot += ffn; ++prunedLayers;
+      // Round up to the admitted 128-channel multiple required by IMMA.16864 (K_eff % 128 == 0).
+      const int k128 = ((int)alive.size() + 127) / 128 * 128;
+      if (k128 > 0 && k128 < ffn) {
+        for (int c = 0; c < ffn && (int)alive.size() < k128; ++c) if (mask[(size_t)l * ffn + c] != 0) alive.push_back(c);
+        st.lcomp[l].dev = dev; st.lcomp[l].F_kept = k128;
+        CK(cudaMalloc(&st.lcomp[l].idx_dev, (size_t)k128 * sizeof(int)));
+        CK(cudaMemcpy(st.lcomp[l].idx_dev, alive.data(), (size_t)k128 * sizeof(int), cudaMemcpyHostToDevice));
+        keptTot += k128; fullTot += ffn; ++prunedLayers;
+      } else if ((int)alive.size() < ffn) {
+        ++skippedLayers;
       }
     }
     st.compact = prunedLayers > 0;
-    fprintf(stderr, "LF_ESMC_I4R_COMPACT: loaded %s (%d layers, %ld/%ld = %.1f%% kept)\n",
-            mp, prunedLayers, keptTot, fullTot, fullTot ? 100.0 * (double)keptTot / (double)fullTot : 100.0);
+    fprintf(stderr, "LF_ESMC_I4R_COMPACT: loaded %s (%d layers admitted, %d rounded to full width, %ld/%ld = %.1f%% kept)\n",
+            mp, prunedLayers, skippedLayers, keptTot, fullTot,
+            fullTot ? 100.0 * (double)keptTot / (double)fullTot : 100.0);
   }
 }
 
@@ -636,23 +650,36 @@ inline const WEntry& ensureWeight(const WKey& key, const int* kIdx, const int* n
   return st.wcache.emplace(key, e).first->second;
 }
 
+inline bool canRunLinear(const signed char* q, const float* sc, int g, int R, int K, int N, int layer,
+                         bool& isI4Out, size_t& wNeedOut) {
+  State& st = state();
+  if (!st.enabled || R <= 0 || R > 65535 || (K & 127) != 0 || (N & 3) != 0) return false;
+  isI4Out = (layer < st.splitLayer);
+  const WKey key = makeKey(q, sc, g, K, N, layer, 0, isI4Out);
+  wNeedOut = 0;
+  if (st.wcache.find(key) == st.wcache.end()) {
+    wNeedOut = (size_t)N * (isI4Out ? (size_t)(K >> 1) : (size_t)K) + (size_t)N * sizeof(float);
+  }
+  return true;
+}
+
 inline bool runLinear(cublasHandle_t H, cudaStream_t stream, const __half* xh,
                       const signed char* q, const float* sc, int g,
                       float* Y, int R, int K, int N, float beta, float alpha, int layer,
-                      uint8_t* qScratch, float* sxScratch, int* ci32Scratch) {
+                      uint8_t* qScratch, float* sxScratch, int* ci32Scratch, size_t scratchBytes = 0) {
   State& st = state();
-  if (!st.enabled || R <= 0 || R > 65535 || (K & 127) != 0 || (N & 3) != 0) return false;
-  const bool isI4 = (layer < st.splitLayer);
+  bool isI4 = false;
+  size_t wNeed = 0;
+  if (!canRunLinear(q, sc, g, R, K, N, layer, isI4, wNeed)) { st.callsDecline++; return false; }
+  if (!qScratch || !sxScratch || (!isI4 && !ci32Scratch)) { st.callsDecline++; return false; }
+  if (!checkRoom(wNeed + scratchBytes)) { st.callsDecline++; return false; }
   const WKey key = makeKey(q, sc, g, K, N, layer, 0, isI4);
-  if (st.wcache.find(key) == st.wcache.end()) {
-    const size_t need = (size_t)N * (isI4 ? (size_t)(K >> 1) : (size_t)K) + (size_t)N * sizeof(float);
-    if (!checkRoom(need)) return false;
-  }
   const WEntry& we = ensureWeight(key, nullptr, nullptr, 0, K, N, stream);
   if (we.isI4) {
     rotQuantActRowK<4><<<R, 256, (size_t)we.K_eff * sizeof(__half), stream>>>(xh, qScratch, sxScratch, R, R, we.K_eff, st.clip);
     dim3 gr((we.N_eff + 127) / 128, (R + 127) / 128);
     immaI4RowK<128, 128, 3, 4, 4><<<gr, 256, 49152, stream>>>(qScratch, sxScratch, we.w, we.sw, Y, R, we.N_eff, we.K_eff >> 1, alpha, beta);
+    st.callsI4++;
   } else {
     const int Rp = ((R + 7) / 8) * 8;
     const int one = 1, zero = 0;
@@ -662,15 +689,18 @@ inline bool runLinear(cublasHandle_t H, cudaStream_t stream, const __half* xh,
                     ci32Scratch, CUDA_R_32I, we.N_eff, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     const size_t tot4 = (size_t)R * (size_t)(we.N_eff >> 2);
     i8EpiV4K<<<(unsigned)((tot4 + 255) / 256), 256, 0, stream>>>(ci32Scratch, sxScratch, we.sw, Y, R, we.N_eff, alpha, beta);
+    st.callsI8++;
   }
   return true;
 }
 
-inline bool tryRunFfn(cublasHandle_t H, cudaStream_t stream, const __half* xnh,
-                      const signed char* q1, const float* sc1, int g1,
+inline bool canRunFfn(const signed char* q1, const float* sc1, int g1,
                       const signed char* q2, const float* sc2, int g2,
-                      float* xOut, int R, int C, int F, float alpha2, float beta2, int layer,
-                      uint8_t* qScratch, float* sxScratch, int* ci32Scratch, float* fc1fScratch) {
+                      int R, int C, int F, int layer, size_t scratchBytes,
+                      bool* isI4Out = nullptr, int* fEffOut = nullptr,
+                      WKey* k1Out = nullptr, WKey* k2Out = nullptr,
+                      int* K1eOut = nullptr, int* N1eOut = nullptr, const int** kIdx1Out = nullptr, const int** nIdx1Out = nullptr, int* nh1Out = nullptr,
+                      int* K2eOut = nullptr, int* N2eOut = nullptr, const int** kIdx2Out = nullptr, const int** nIdx2Out = nullptr, int* nh2Out = nullptr) {
   State& st = state();
   if (!st.enabled || R <= 0 || R > 65535 || C <= 0 || F <= 0) return false;
   if ((C & 127) != 0 || (F & 63) != 0 || (C & 3) != 0) return false;
@@ -683,10 +713,44 @@ inline bool tryRunFfn(cublasHandle_t H, cudaStream_t stream, const __half* xnh,
   effectiveDims(C, 2 * F, layer, 1, K1e, N1e, kIdx1, nIdx1, nh1);
   effectiveDims(F, C, layer, 2, K2e, N2e, kIdx2, nIdx2, nh2);
   if ((N1e & 1) != 0 || (N1e >> 1) != K2e || (K2e & 127) != 0 || (K1e & 127) != 0 || (N2e & 3) != 0) return false;
-  size_t need = 0;
+  size_t need = scratchBytes;
   if (st.wcache.find(k1) == st.wcache.end()) need += (size_t)N1e * (isI4 ? (size_t)(K1e >> 1) : (size_t)K1e) + (size_t)N1e * sizeof(float);
   if (st.wcache.find(k2) == st.wcache.end()) need += (size_t)N2e * (isI4 ? (size_t)(K2e >> 1) : (size_t)K2e) + (size_t)N2e * sizeof(float);
   if (!checkRoom(need)) return false;
+  if (isI4Out) *isI4Out = isI4;
+  if (fEffOut) *fEffOut = N1e >> 1;
+  if (k1Out) *k1Out = k1;
+  if (k2Out) *k2Out = k2;
+  if (K1eOut) *K1eOut = K1e;
+  if (N1eOut) *N1eOut = N1e;
+  if (kIdx1Out) *kIdx1Out = kIdx1;
+  if (nIdx1Out) *nIdx1Out = nIdx1;
+  if (nh1Out) *nh1Out = nh1;
+  if (K2eOut) *K2eOut = K2e;
+  if (N2eOut) *N2eOut = N2e;
+  if (kIdx2Out) *kIdx2Out = kIdx2;
+  if (nIdx2Out) *nIdx2Out = nIdx2;
+  if (nh2Out) *nh2Out = nh2;
+  return true;
+}
+
+inline bool tryRunFfn(cublasHandle_t H, cudaStream_t stream, const __half* xnh,
+                      const signed char* q1, const float* sc1, int g1,
+                      const signed char* q2, const float* sc2, int g2,
+                      float* xOut, int R, int C, int F, float alpha2, float beta2, int layer,
+                      uint8_t* qScratch, float* sxScratch, int* ci32Scratch, float* fc1fScratch,
+                      size_t scratchBytes = 0) {
+  State& st = state();
+  bool isI4 = false;
+  WKey k1, k2;
+  int K1e, N1e, nh1, K2e, N2e, nh2;
+  const int *kIdx1, *nIdx1, *kIdx2, *nIdx2;
+  if (!canRunFfn(q1, sc1, g1, q2, sc2, g2, R, C, F, layer, scratchBytes,
+                 &isI4, nullptr, &k1, &k2, &K1e, &N1e, &kIdx1, &nIdx1, &nh1, &K2e, &N2e, &kIdx2, &nIdx2, &nh2)) {
+    st.callsDecline++;
+    return false;
+  }
+  if (!qScratch || !sxScratch || (isI4 ? !fc1fScratch : !ci32Scratch)) { st.callsDecline++; return false; }
 
   const WEntry& w1 = ensureWeight(k1, kIdx1, nIdx1, nh1, K1e, N1e, stream);
   const WEntry& w2 = ensureWeight(k2, kIdx2, nIdx2, nh2, K2e, N2e, stream);
@@ -698,6 +762,7 @@ inline bool tryRunFfn(cublasHandle_t H, cudaStream_t stream, const __half* xnh,
     swigluRotI4RowK<<<R, 256, (size_t)fEff * sizeof(__half), stream>>>(fc1fScratch, qScratch, sxScratch, R, fEff, st.clip);
     dim3 g2d((w2.N_eff + 127) / 128, (R + 127) / 128);
     immaI4RowK<128, 128, 3, 4, 4><<<g2d, 256, 49152, stream>>>(qScratch, sxScratch, w2.w, w2.sw, xOut, R, w2.N_eff, fEff >> 1, alpha2, beta2);
+    st.callsI4++;
   } else {
     const int Rp = ((R + 7) / 8) * 8;
     const int one = 1, zero = 0;
@@ -711,6 +776,7 @@ inline bool tryRunFfn(cublasHandle_t H, cudaStream_t stream, const __half* xnh,
                     ci32Scratch, CUDA_R_32I, w2.N_eff, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     const size_t tot4 = (size_t)R * (size_t)(w2.N_eff >> 2);
     i8EpiV4K<<<(unsigned)((tot4 + 255) / 256), 256, 0, stream>>>(ci32Scratch, sxScratch, w2.sw, xOut, R, w2.N_eff, alpha2, beta2);
+    st.callsI8++;
   }
   return true;
 }

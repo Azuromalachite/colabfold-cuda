@@ -1429,22 +1429,32 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
     if (!r.scales32 || r.rowBlocks <= 0 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
       fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); lfExit(1);
     }
-    __half* w16 = scratch<__half>("tower.w16", r.elements);
     const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
 #if LF_ESMC_I4R_BUILD
     if (esmc_i4r::state().enabled && rows > 0 && rows <= 65535 &&
         (in & 127) == 0 && (out & 3) == 0 &&
         w.find("fc1") == std::string::npos && w.find("fc2") == std::string::npos) {
-      const size_t rp = ((rows + 7) / 8) * 8;
-      auto* qSc = scratch<uint8_t>("esmc.i4r.q", rp * (size_t)esmc_i4r::state().maxK);
-      auto* sxSc = scratch<float>("esmc.i4r.sx", rp);
-      auto* c32Sc = scratch<int>("esmc.i4r.c32", rp * (size_t)esmc_i4r::state().maxN);
-      if (esmc_i4r::runLinear(H, STREAM, xh, r.codes, r.scales32, g, Y, (int)rows, in, out, beta, alpha,
-                              esmc_i4r::state().curLayer, qSc, sxSc, c32Sc)) {
-        return;
+      bool isI4 = false;
+      size_t wNeed = 0;
+      if (esmc_i4r::canRunLinear(r.codes, r.scales32, g, (int)rows, in, out, esmc_i4r::state().curLayer, isI4, wNeed)) {
+        const size_t rp = isI4 ? rows : (((rows + 7) / 8) * 8);
+        const size_t nQ = rp * (size_t)(isI4 ? (in >> 1) : in);
+        const size_t nC = isI4 ? 0 : (rp * (size_t)out);
+        const size_t sBytes = nQ + rp * sizeof(float) + nC * sizeof(int);
+        if (esmc_i4r::checkRoom(wNeed + sBytes)) {
+          auto* qSc = scratch<uint8_t>("esmc.i4r.q", nQ, /*fatal=*/false);
+          auto* sxSc = qSc ? scratch<float>("esmc.i4r.sx", rp, /*fatal=*/false) : nullptr;
+          int* c32Sc = (sxSc && !isI4) ? scratch<int>("esmc.i4r.c32", nC, /*fatal=*/false) : nullptr;
+          if (qSc && sxSc && (isI4 || c32Sc) &&
+              esmc_i4r::runLinear(H, STREAM, xh, r.codes, r.scales32, g, Y, (int)rows, in, out, beta, alpha,
+                                  esmc_i4r::state().curLayer, qSc, sxSc, c32Sc, 0)) {
+            return;
+          }
+        }
       }
     }
 #endif
+    __half* w16 = scratch<__half>("tower.w16", r.elements);
     expandColumnsInt8(r.codes, r.scales32, w16, in, out, g);
     CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &alpha, w16, CUDA_R_16F, out, xh, CUDA_R_16F, in, &beta,
                     Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -1883,14 +1893,32 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
         if (ok1 && ok2) {
           const int g1 = (int)((r1.rows + r1.rowBlocks - 1) / r1.rowBlocks);
           const int g2 = (int)((r2.rows + r2.rowBlocks - 1) / r2.rowBlocks);
-          const size_t rp = ((R + 7) / 8) * 8;
-          auto* qSc = scratch<uint8_t>("esmc.i4r.q", rp * (size_t)esmc_i4r::state().maxK);
-          auto* sxSc = scratch<float>("esmc.i4r.sx", rp);
-          auto* c32Sc = scratch<int>("esmc.i4r.c32", rp * (size_t)esmc_i4r::state().maxN);
-          auto* f1Sc = scratch<float>("esmc.i4r.f1", R * (size_t)(2 * e.ffn));
-          i4rFfnDone = esmc_i4r::tryRunFfn(H, STREAM, xnh, r1.codes, r1.scales32, g1, r2.codes, r2.scales32, g2,
-                                           x, (int)R, C, e.ffn, 1.f / e.residualScale, 1.f, layer,
-                                           qSc, sxSc, c32Sc, f1Sc);
+          bool isI4 = false;
+          int fEff = e.ffn;
+          const size_t maxK = (size_t)std::max(C, e.ffn);
+          const size_t maxN = (size_t)std::max(C, 2 * e.ffn);
+          if (esmc_i4r::canRunFfn(r1.codes, r1.scales32, g1, r2.codes, r2.scales32, g2,
+                                  (int)R, C, e.ffn, layer, 0, &isI4, &fEff)) {
+            const size_t rp = isI4 ? R : (((R + 7) / 8) * 8);
+            const size_t nQ = rp * (isI4 ? (maxK >> 1) : maxK);
+            const size_t nC = isI4 ? 0 : (rp * maxN);
+            const size_t nF1 = isI4 ? (R * (size_t)(2 * fEff)) : 0;
+            const size_t sBytes = nQ + rp * sizeof(float) + nC * sizeof(int) + nF1 * sizeof(float);
+            if (esmc_i4r::canRunFfn(r1.codes, r1.scales32, g1, r2.codes, r2.scales32, g2,
+                                    (int)R, C, e.ffn, layer, sBytes)) {
+              auto* qSc = scratch<uint8_t>("esmc.i4r.q", nQ, /*fatal=*/false);
+              auto* sxSc = qSc ? scratch<float>("esmc.i4r.sx", rp, /*fatal=*/false) : nullptr;
+              int* c32Sc = (sxSc && !isI4) ? scratch<int>("esmc.i4r.c32", nC, /*fatal=*/false) : nullptr;
+              float* f1Sc = (sxSc && isI4) ? scratch<float>("esmc.i4r.f1", nF1, /*fatal=*/false) : nullptr;
+              if (qSc && sxSc && (isI4 ? (f1Sc != nullptr) : (c32Sc != nullptr))) {
+                i4rFfnDone = esmc_i4r::tryRunFfn(H, STREAM, xnh, r1.codes, r1.scales32, g1, r2.codes, r2.scales32, g2,
+                                                 x, (int)R, C, e.ffn, 1.f / e.residualScale, 1.f, layer,
+                                                 qSc, sxSc, c32Sc, f1Sc, 0);
+              }
+            }
+          } else {
+            esmc_i4r::state().callsDecline++;
+          }
         }
       }
     }
