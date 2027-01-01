@@ -30,7 +30,11 @@ static inline void ensureAttr8() {
   CK(cudaFuncSetAttribute(pwa90ResV_K,   cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * 16384 + 8 * 16384 + 64));
   CK(cudaFuncSetAttribute(pwa90StreamK,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemStream));
 #if LF_MPWA_WS
+#if LF_MPWA_RESV_128
+  CK(cudaFuncSetAttribute(pwa90ResVWs_K, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 10 * 16384 + 128));
+#else
   CK(cudaFuncSetAttribute(pwa90ResVWs_K, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 8 * 16384 + 128));
+#endif
 #if LF_MPWA_STREAM_WS
   CK(cudaFuncSetAttribute(pwa90Stream8WsK, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
 #endif
@@ -144,6 +148,9 @@ static inline void ensureAttr16() {
   CK(cudaFuncSetAttribute(pwa90Stream16K,      cudaFuncAttributeMaxDynamicSharedMemorySize, smemStream));
 #if LF_MPWA_WS
   CK(cudaFuncSetAttribute(pwa90Stream16WsK,    cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
+#if LF_MPWA_RESV_128
+  CK(cudaFuncSetAttribute(pwa90ResV16WsK<128, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 10 * 16384 + 128));
+#endif
 #if LF_MPWA_STREAM_WS
   CK(cudaFuncSetAttribute(pwa90Stream16WsLongK, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
 #endif
@@ -179,8 +186,13 @@ static inline void launchPwa16(bool useResV, bool use4Wg, int chunks, const PwaP
   const int smemPwa = useResV ? (2 * (use4Wg ? 32768 : 16384) + chunks * 16384 + 64) : smemStream;
   const int nsg = (sc + 3) / 4;
   if (useResV) {
+#if LF_MPWA_RESV_128 && LF_MPWA_WS
+    const int smemWs = 4 * 16384 + chunks * 16384 + 128;
+    pwa90ResV16WsK<128, 4><<<(unsigned)(pp.heads * nsg), 384, smemWs, stream>>>(pp, chunks);
+#else
     if (use4Wg) pwa90ResV16_K<4, 1><<<(unsigned)(pp.heads * nsg), 512, smemPwa, stream>>>(pp, chunks);
     else        pwa90ResV16_K<2, 2><<<(unsigned)(pp.heads * nsg), 256, smemPwa, stream>>>(pp, chunks);
+#endif
   } else {
 #if LF_MPWA_WS
     if (chunks <= 20) {

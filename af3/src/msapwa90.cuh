@@ -42,6 +42,13 @@ namespace mpwa90 {
 #error "LF_MPWA_SIG_HOIST must be 0 or 1"
 #endif
 
+#ifndef LF_MPWA_RESV_128
+#define LF_MPWA_RESV_128 0
+#endif
+#if LF_MPWA_RESV_128 != 0 && LF_MPWA_RESV_128 != 1
+#error "LF_MPWA_RESV_128 must be 0 or 1"
+#endif
+
 // Only the output projection sees dense [8][sc][n][32] heads and independent
 // residual rows. Tile sc*n together, with one 64-row tail per chunk. Each CTA
 // stages W before its two warpgroups check for work, so omit empty CTAs too.
@@ -1511,7 +1518,11 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
 
   const int sm = tri90::smCount();
   const int chunks = (n + 127) / 128;
+#if LF_MPWA_RESV_128 && LF_MPWA_WS
+  const bool useResV = (chunks <= 10);
+#else
   const bool useResV = (chunks <= 8);
+#endif
   const int gridVg = (Cm == 64) ? (sm * 2) : sm;
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -1534,7 +1545,11 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
     CK(cudaFuncSetAttribute(msaOut8K<128>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemOut128));
     CK(cudaFuncSetAttribute(pwa90ResV_K,   cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * 16384 + 8 * 16384 + 64));
     CK(cudaFuncSetAttribute(pwa90StreamK,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemStream));
+#if LF_MPWA_RESV_128 && LF_MPWA_WS
+    CK(cudaFuncSetAttribute(pwa90ResVWs_K, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 10 * 16384 + 128));
+#else
     CK(cudaFuncSetAttribute(pwa90ResVWs_K, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 8 * 16384 + 128));
+#endif
 #if LF_MPWA_WS && LF_MPWA_STREAM_WS
     CK(cudaFuncSetAttribute(pwa90Stream8WsK, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
 #endif
@@ -2237,6 +2252,159 @@ pwa90ResV16_K(const __grid_constant__ PwaParams16 p, int chunks)
 }
 #else
 ;
+#endif
+
+#if LF_MPWA_RESV_128 && LF_MPWA_WS
+// Kernel 2a-ws (FP16): 3-WG warp-specialized pwa90ResV16WsK<BN, NST> (NST-stage sA ring + resident sB for n <= 640, wgmma_wait1, bit-exact)
+// BN=128, NST=4: chunks <= 10 (L <= 640, SG=4, <= 229,504 B SMEM)
+template <int BN, int NST>
+__global__ void __launch_bounds__(384, 1)
+pwa90ResV16WsK(const __grid_constant__ PwaParams16 p, int chunks)
+#if LF_OWN(0)
+{
+#if LF_MPWA90
+  static_assert(BN == 128 && NST > 0, "pwa90ResV16WsK requires BN == 128 and NST > 0");
+  constexpr int BM = 128, BK = 64, D = 32, SG = BN / D;
+  constexpr int ABYTES = BM * BK * 2, BBYTES = BN * BK * 2;
+  extern __shared__ __align__(128) uint8_t sm[];
+  uint8_t* sA = sm;
+  uint8_t* sB = sA + NST * ABYTES;
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sB + chunks * BBYTES);
+  uint64_t* aFull = bars;
+  uint64_t* aEmpty = bars + NST;
+  uint64_t* barV = aEmpty + NST;
+
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int it = (p.n + BM - 1) / BM;
+  const int h = blockIdx.x % p.heads;
+  const int sg = blockIdx.x / p.heads;
+  const int s0 = sg * SG;
+  const int vRowBase = (h * p.S + s0) * D;
+
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmW), "l"(&p.tmV));
+    for (int i = 0; i < NST; ++i) { mbar_init(aFull + i, 1); mbar_init(aEmpty + i, 2); }
+    mbar_init(barV, 1);
+    fence_barrier_init();
+  }
+  __syncthreads();
+
+  if (wg == 2) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
+    if (tid == 256) {
+      mbar_expect(barV, (uint32_t)(chunks * BBYTES));
+      for (int c = 0; c < chunks; ++c)
+        tma_load_2d(sB + c * BBYTES, &p.tmV, barV, c * BK, vRowBase);
+      int s = 0;
+      uint32_t lap = 0u;
+      bool wrapped = false;
+      for (int ti = 0; ti < it; ++ti) {
+        const int wRowBase = h * p.n + ti * BM;
+        for (int ch = 0; ch < chunks; ++ch) {
+          if (wrapped) mbar_wait(aEmpty + s, lap ^ 1u);
+          mbar_expect(aFull + s, ABYTES);
+          tma_load_2d(sA + s * ABYTES, &p.tmW, aFull + s, ch * BK, wRowBase);
+          if (++s == NST) { s = 0; lap ^= 1u; wrapped = true; }
+        }
+      }
+    }
+    return;
+  }
+
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
+  const int g = lane >> 2, tig = lane & 3;
+  const bool lead = (wiw == 0 && lane == 0);
+  const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK * 2);
+  const uint32_t sB_u = smem_u32(sB);
+  mbar_wait(barV, 0);
+
+  int s = 0;
+  uint32_t lap = 0u;
+  for (int ti = 0; ti < it; ++ti) {
+    const int i0 = ti * BM;
+    const int r0 = i0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+    float acc[64];
+    int prevS;
+    {
+      mbar_wait(aFull + s, lap);
+      const uint32_t a0 = sA_u + (uint32_t)(s * ABYTES);
+      const uint32_t b0 = sB_u;
+      wgmma_fence();
+      wgmma_ss_n128k16_f16<0>(acc, desc_sw128(a0),      desc_sw128(b0));
+      wgmma_ss_n128k16_f16<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+      wgmma_ss_n128k16_f16<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+      wgmma_ss_n128k16_f16<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+      wgmma_commit();
+      prevS = s;
+      if (++s == NST) { s = 0; lap ^= 1u; }
+    }
+    for (int ch = 1; ch < chunks; ++ch) {
+      mbar_wait(aFull + s, lap);
+      const uint32_t a0 = sA_u + (uint32_t)(s * ABYTES);
+      const uint32_t b0 = sB_u + (uint32_t)(ch * BBYTES);
+      wgmma_fence();
+      wgmma_ss_n128k16_f16<1>(acc, desc_sw128(a0),      desc_sw128(b0));
+      wgmma_ss_n128k16_f16<1>(acc, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+      wgmma_ss_n128k16_f16<1>(acc, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+      wgmma_ss_n128k16_f16<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+      wgmma_commit();
+      wgmma_wait1();
+      if (lead) mbar_arrive(aEmpty + prevS);
+      prevS = s;
+      if (++s == NST) { s = 0; lap ^= 1u; }
+    }
+
+    uint4 sgR0[SG], sgR1[SG];
+#pragma unroll
+    for (int ss = 0; ss < SG; ++ss) {
+      const int sAbs = s0 + ss;
+      if (sAbs < p.S && r0 < p.n)
+        sgR0[ss] = __ldg(reinterpret_cast<const uint4*>(p.sig16 + (((size_t)h * p.S + sAbs) * p.n + r0) * D + tig * 8));
+      if (sAbs < p.S && r1 < p.n)
+        sgR1[ss] = __ldg(reinterpret_cast<const uint4*>(p.sig16 + (((size_t)h * p.S + sAbs) * p.n + r1) * D + tig * 8));
+    }
+    wgmma_wait0();
+    wgmma_fence64(acc);
+    if (lead) mbar_arrive(aEmpty + prevS);
+
+#pragma unroll
+    for (int ss = 0; ss < SG; ++ss) {
+      const int sAbs = s0 + ss;
+      if (sAbs >= p.S) continue;
+      const int b = ss * 16;
+      if (r0 < p.n) {
+        const size_t baseOff = (((size_t)h * p.S + sAbs) * p.n + r0) * D;
+        const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].x));
+        const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].y));
+        const float2 g2 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].z));
+        const float2 g3 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].w));
+        const uint4 out = make_uint4(
+          pack_h2(acc[b + 0] * g0.x,  acc[b + 1] * g0.y),
+          pack_h2(acc[b + 4] * g1.x,  acc[b + 5] * g1.y),
+          pack_h2(acc[b + 8] * g2.x,  acc[b + 9] * g2.y),
+          pack_h2(acc[b + 12] * g3.x, acc[b + 13] * g3.y));
+        *reinterpret_cast<uint4*>(p.out16 + baseOff + tig * 8) = out;
+      }
+      if (r1 < p.n) {
+        const size_t baseOff = (((size_t)h * p.S + sAbs) * p.n + r1) * D;
+        const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].x));
+        const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].y));
+        const float2 g2 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].z));
+        const float2 g3 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].w));
+        const uint4 out = make_uint4(
+          pack_h2(acc[b + 2] * g0.x,  acc[b + 3] * g0.y),
+          pack_h2(acc[b + 6] * g1.x,  acc[b + 7] * g1.y),
+          pack_h2(acc[b + 10] * g2.x, acc[b + 11] * g2.y),
+          pack_h2(acc[b + 14] * g3.x, acc[b + 15] * g3.y));
+        *reinterpret_cast<uint4*>(p.out16 + baseOff + tig * 8) = out;
+      }
+    }
+  }
+#endif
+}
+#else
+;
+#endif
 #endif
 
 // Kernel 2b (FP16): pwa90Stream16K (n > 640, 2 ping-pong stages of A + B = 64 KB SMEM)
@@ -3006,7 +3174,11 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
   const int sm = tri90::smCount();
   const int chunks = (n + 63) / 64;
   const bool useResV = (chunks <= 10);
+#if LF_MPWA_RESV_128 && LF_MPWA_WS
+  const bool use4Wg = false;
+#else
   const bool use4Wg = useResV && (chunks > 5);
+#endif
   const int gridVg = (Cm == 64) ? (sm * 2) : sm;
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -3031,6 +3203,9 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
     CK(cudaFuncSetAttribute(pwa90ResV16_K<4, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * 32768 + 10 * 16384 + 64));
     CK(cudaFuncSetAttribute(pwa90Stream16K,      cudaFuncAttributeMaxDynamicSharedMemorySize, smemStream));
     CK(cudaFuncSetAttribute(pwa90Stream16WsK,    cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
+#if LF_MPWA_RESV_128 && LF_MPWA_WS
+    CK(cudaFuncSetAttribute(pwa90ResV16WsK<128, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 10 * 16384 + 128));
+#endif
 #if LF_MPWA_WS && LF_MPWA_STREAM_WS
     CK(cudaFuncSetAttribute(pwa90Stream16WsLongK, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
 #endif
@@ -3093,8 +3268,12 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
     pp.sig16 = sig16; pp.out16 = out16; pp.S = sc; pp.n = n; pp.heads = heads;
     const int nsg = (sc + 3) / 4;
     if (useResV) {
+#if LF_MPWA_RESV_128 && LF_MPWA_WS
+      pwa90ResV16WsK<128, 4><<<(unsigned)(heads * nsg), 384, 4 * 16384 + chunks * 16384 + 128, STREAM>>>(pp, chunks);
+#else
       if (use4Wg) pwa90ResV16_K<4, 1><<<(unsigned)(heads * nsg), 512, smemPwa, STREAM>>>(pp, chunks);
       else        pwa90ResV16_K<2, 2><<<(unsigned)(heads * nsg), 256, smemPwa, STREAM>>>(pp, chunks);
+#endif
     } else {
 #if LF_MPWA_WS
       if (chunks <= 20) {
