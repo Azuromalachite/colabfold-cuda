@@ -2793,7 +2793,7 @@ inline bool flashGrid2R64Run(const half* qkvg, const half* bias, int stride, OT*
 }
 #endif
 // Opt-in 40 KB (2 KV + 1 B) 4-CTA/SM Ampere (sm_80 only) 64-key grid attention for D=32, 0-ULP vs flashGrid2R64K:
-// - Strict compile guard: LF_FG2R64_40K_SM80=0 (default OFF), __CUDA_ARCH__ == 800 device body, 0 B static SMEM.
+// - Strict compile guard: LF_FG2R64_40K_SM80 (default 2, see the mode list below), __CUDA_ARCH__ == 800 device body, 0 B static SMEM.
 // - Runtime gate: bf16Kernels() && ccOf() == 80 && bias != nullptr && n >= LF_FG2R64_40K_SM80_MIN_N (768) && fitsSmem(40960) (all heads > 0,
 //   disjoint from D=64 paths and non-sm_80 architectures; sm_86/sm_87 stay on existing paths because 100 KB SMEM
 //   cannot seat 4 CTAs/SM at 40,960 B).

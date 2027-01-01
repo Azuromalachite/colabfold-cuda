@@ -48,7 +48,7 @@
 #ifndef LF_OFOLD_FLASH80_SPARSE_K
 #define LF_OFOLD_FLASH80_SPARSE_K 256
 #endif
-// Wave-6D opt-in switches (default OFF -> verbatim PR #921 baseline):
+// Wave-6D switches (LF_OFOLD_FLASH80_W6 defaults to 2, Ampere only, on since batch 37; 0 -> verbatim PR #921 baseline):
 //   LF_OFOLD_FLASH80_W6          : 0 off, 1 all eligible devices, 2 Ampere only (64KB RR=2 shared-bias cp.async +
 //                                  FP16 QK^T / exact FP32 PV + <=1-ULP ex2Deg3 DualPipe-Exp2 +
 //                                  V2W6K<48> + HaccW6K<48> + 24KB localAtomW6K + BG=16 Sparse32K)
