@@ -3762,10 +3762,32 @@ padded and only the 64 term moves:
 to 1.8 times the rate the combined fit implies, and a single share fits the exact-multiple pairs
 only because it is averaging two different costs that always moved together.
 
-Separate coefficients for the two axes would fit all four pairs, but four points and two free
-parameters is a shape rather than a model, and the mirror measurement cannot be made: **every
-multiple of 128 is a multiple of 64**, so no pair crosses the 128 axis alone. What can be said is
-that the area term with one share under-predicts a 64-only crossing on this card by about 1.8x.
+**The two shares are not two axes. They are a contaminated measurement and a clean one.** Counting
+`n <= k` / `n < k` / `n >= k` tests in `af3/src`: 1024 has **27** sites, 768 has 35, 1152 has 1, and
+**1472 and 1473 have none** -- no `n`-threshold in the port lies between that pair. Profiling both
+crossings confirms it reaches dispatch:
+
+```
+1024 -> 1025      38 of 40 kernel groups shared
+  only at 1024    void flash8_ada::flash8hBfwK<false>
+                  ampere_fp16_s1688gemm_fp16_128x64_sliced1x2_ldg8_f2f_nn
+  only at 1025    void flash8hSm12K<2, 2, 4, 2, true, false, true, false>
+                  ampere_fp16_s1688gemm_fp16_128x128_ldg8_f2f_stages_32x1_nn
+
+1472 -> 1473      40 of 40 shared, nothing added, nothing dropped
+```
+
+At 1024 the fold runs an Ada-specialised flash kernel and loses it at 1025, and cuBLAS re-tiles at
+the same time. The direction settles which way the contamination runs: if padding were charged at
+0.75, the 1024 crossing should read 19.53% x 0.75 = **+14.6%**, and it reads **+8.00%**. The swap
+is cancelling about six points of padding cost, not adding to it, so the fit reports a share below
+the true padding cost because it is netting a penalty against a saving.
+
+The number measured with the kernel set held fixed is **0.75**, from the only pair with no
+predicate between its two lengths.
+
+The profile prints `Showing 40 of 140 kernel groups by total GPU time`, so the control means no
+change among the kernels holding nearly all the time, not no change anywhere.
 
 The practical advice above is unaffected -- it depends on there being a step at the boundary, not on
 its size.
