@@ -186,4 +186,19 @@ near-zero result on a model with no live units is not evidence that the switch i
 acts, and a second card measuring that model corroborates nothing. The models with live units are
 where it has to be measured, whatever the card.
 
+A fifth shape is not inertness but a silent fraction of it, and it is the one most likely to survive
+review. #2176 stages gate, scale and shift into SMEM with `cp.async` and issues the copies before
+`PDL_WAIT()`, so on sm_90a they are in flight across both the `griddepcontrol.wait` and the y/act
+loads that follow. `diffusion.cuh:2738` gates that macro on `__CUDA_ARCH__ >= 900`: below it, the
+macro expands to `do {} while (0)`. The kernel still runs on sm_89 and the copies still overlap the
+y/act loads, so nothing is dead -- but the larger half of the window it was designed around is gone,
+and the surviving half is the cheaper one.
+
+Nothing in the changed code says this. The arch condition is 2,700 lines away in a macro that reads
+as a portability shim, and a flag whose rationale is three-quarters true on a card is far harder to
+spot than one that does nothing at all: the A/B still moves, just less, and a reviewer sees a real
+if smaller gain rather than a contradiction. Any optimisation whose benefit comes from overlapping
+work with an arch-gated primitive has this shape, so it is worth asking of a ported switch what the
+latency it hides expands to on the target arch.
+
 **The sweep says what could run, the predicate says what may run, and only a profile says what did.**
