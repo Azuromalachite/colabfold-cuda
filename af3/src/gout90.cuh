@@ -19,7 +19,7 @@
 #define LF_GT3F16_BIAS 1   // 3-WG goutTrans3F16K<HACC_W2=false> for gridbias90 (RF3 16-bit, bit-exact to goutTrans90K)
 #endif
 #ifndef LF_RF3_GT3_HACC
-#define LF_RF3_GT3_HACC 0  // opt-in HACC_W2=true + RF3_TRIM in biased goutTrans3F16K (dense RF3 16-bit --approx=2)
+#define LF_RF3_GT3_HACC 1  // HACC_W2=true + RF3_TRIM in biased goutTrans3F16K (dense RF3 16-bit --approx=2)
 #endif
 #if LF_RF3_GT3_HACC != 0 && LF_RF3_GT3_HACC != 1
 #error "LF_RF3_GT3_HACC must be 0 or 1"
