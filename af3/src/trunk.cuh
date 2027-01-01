@@ -6422,6 +6422,99 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       }
     }
 #endif
+#if LF_CHAI_DUAL_TRI_SM12 && LF_MXFP8_TRIIN_SM12 && !LF_REG_STAGES && LF_MXFP8_TRIIN_1P256_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+    // Check the entire simultaneous working set before taking par.base. A sized entry
+    // credits only the part of a held slot this operation can actually use.
+    auto dualRoom12 = [&]() {
+      if (t.n > 65535) return false;
+      const int np = trianglePlaneSize(t.n, 256);
+      if (np < t.n || np > 65535 || (np & 15)) return false;
+      const size_t plane = (size_t)np * np * 256;
+      const size_t ab = plane * sizeof(__nv_fp8_e4m3), pb = plane * sizeof(__nv_bfloat16);
+      const size_t gate = plane * sizeof(half), base = pairs * 256 * sizeof(__nv_bfloat16);
+      return roomFor(2 * ab + 2 * pb + gate + base + TRI_FP8_WS_LIMIT,
+                     { {"tri.pbf2", pb}, {"tri.pbf", pb}, {"tri.a8", ab}, {"tri.b8", ab},
+                       {"tri.t2whole", gate}, {"par.base", base}, {"tri.fp8ws", TRI_FP8_WS_LIMIT} });
+    };
+    // Blackwell (sm_120a / sm_121a): 0-ULP Chai-1 parallelPairformer ping-pong + side-stream singleTrack +
+    // dual TriOut/TriIn output fusion with shared-gate t2 skip (eliminates D2D copy, dst RMW, TriIn t2 write/read,
+    // 20% of TriIn MMA tiles, and 50% of Wout traffic).
+    if (k == 0 && blocks_ >= 2 && (ccOf() == 120 || ccOf() == 121) && M.flag("trunk.dialect.parallelPairformer") &&
+        t.C == 256 && PAIR16 && fp8Tensor() && bf16Tensor() && !sharded(t) && !TIGHT_STACK && !shortPair(pairs, t.C) &&
+        t.n >= FUSED_WIDE_MIN_TOKENS && fitsSmem(wideTriFitsSmem(t.C)) &&
+        fitsSmem(triangleOutSmem<256, 4, __nv_bfloat16, 16, __nv_bfloat16>()) && chai_dt12::readyCached() && dualRoom12()) {
+      const int n = t.n;
+      constexpr int C = 256;
+      const int np8 = trianglePlaneSize(n, C);
+      const size_t cs8 = (size_t)np8 * (size_t)np8;
+      const size_t abElems8 = triPlaneElements<__nv_fp8_e4m3>(cs8, C, C);
+      const size_t pbElems8 = triPlaneElements<__nv_bfloat16>(cs8, C, C);
+      const float alpha = t.divide ? 1.f / n : 1.f;
+      const float* maskIn = MASK_ALL_ONES ? nullptr : t.pairMask;
+      float* src = t.pair;
+      float* dst = scratch<float>("par.base", pairs * C / 2);
+      struct DualPingGuard {
+        ~DualPingGuard() { RESIDUAL_INTO = nullptr; RESIDUAL_UNTRANSPOSED = false; }
+      } dualPingGuard;
+      for (; k < (blocks_ & ~1); ++k) {
+        const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
+        const std::string preOut = B + ".triangleMultiplicationOutgoing";
+        const std::string preIn  = B + ".triangleMultiplicationIncoming";
+#if LF_PAIR_MLA
+        pair_mla::beginBlock(t.pass - 1, k);
+#endif
+        scheduleSingleTrack<T>(src, t.single, t.seqMask, n, C, t.Cs, B, nullptr);
+        bool didDual = false;
+        if (!fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+            !isDeadTriangle(preOut) && !isDeadTriangle(preIn) &&
+            !triangleBiased(preOut) && !triangleBiased(preIn) &&
+            lenW(preOut + ".projection") == (size_t)2 * C * C &&
+            lenW(preIn  + ".projection") == (size_t)2 * C * C &&
+            live::planes(preOut, C) == C && live::planes(preIn, C) == C &&
+            chai_dt12::sharedWeightsOk(preOut, preIn)) {
+          auto* pb1 = scratch<__nv_bfloat16>("tri.pbf",  pbElems8);
+          auto* pb2 = scratch<__nv_bfloat16>("tri.pbf2", pbElems8);
+          auto* a8  = scratch<__nv_fp8_e4m3>("tri.a8",   abElems8);
+          auto* b8  = scratch<__nv_fp8_e4m3>("tri.b8",   abElems8);
+          auto* t2  = scratch<half>("tri.t2whole", cs8 * C);
+          if (mx8ti12::run(preOut, src, maskIn, W(preOut + ".leftNormInputScale"), W(preOut + ".leftNormInputOffset"),
+                           Wh(preOut + ".projection"), Wh(preOut + ".gate"), Wh(preOut + ".gatingLinear"),
+                           a8, b8, t2, n, np8, cs8, C, C, /*tr=*/false, C)) {
+            triContractTN(np8, cs8, C, alpha, a8, b8, pb1, true, 0, C);
+            if (mx8ti12::run(preIn, src, maskIn, W(preIn + ".leftNormInputScale"), W(preIn + ".leftNormInputOffset"),
+                             Wh(preIn + ".projection"), Wh(preIn + ".gate"), Wh(preIn + ".gatingLinear"),
+                             a8, b8, /*t2=*/nullptr, n, np8, cs8, C, C, /*tr=*/true, C)) {
+              triContractTN(np8, cs8, C, alpha, b8, a8, pb2, true, 0, C);
+              const half* wout = triangleOutTiles(Wh(preOut + ".outputProjection"), C, 32);
+              didDual = chai_dt12::launchDual256(
+                  pb1, pb2, W(preOut + ".centerNormScale"), W(preOut + ".centerNormOffset"),
+                  wout, t2, reinterpret_cast<const __nv_bfloat16*>(src),
+                  reinterpret_cast<__nv_bfloat16*>(dst), n, np8, STREAM);
+              if (didDual) CK(cudaGetLastError());
+            }
+          }
+        }
+        RESIDUAL_INTO = dst;
+        if (!didDual) {
+          CK(cudaMemcpyAsync(dst, src, pairs * C * sizeof(P16), cudaMemcpyDeviceToDevice, STREAM));
+          RESIDUAL_UNTRANSPOSED = false;
+          triangle<T>(src, t.pairMask, n, C, preOut, true, t.divide);
+          runPairUpdate<T>(PairUpdate::TriIn, src, t.pairMask, n, C, B, t.swap, t.divide, 4);
+        }
+        for (auto u : {PairUpdate::GridRow, PairUpdate::GridCol, PairUpdate::Transition}) {
+          RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;
+          runPairUpdate<T>(u, src, t.pairMask, n, C, B, t.swap, t.divide, 4);
+        }
+        RESIDUAL_INTO = nullptr;
+        RESIDUAL_UNTRANSPOSED = false;
+#if LF_PAIR_MLA
+        pair_mla::endBlock();
+#endif
+        std::swap(src, dst);
+      }
+      singleTrackJoin();
+    }
+#endif
 #if LF_CHAI_PING_SM12 && LF_TRIOUT_VST12 && !LF_REG_STAGES && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !(LF_TRIOUT80_F16_EXT & 2)
     // Blackwell (sm_120a / sm_121a): 0-ULP ping-pong + side-stream singleTrack overlap for Chai-1 parallel pairformer.
     if (k == 0 && blocks_ >= 2 && (ccOf() == 120 || ccOf() == 121) && M.flag("trunk.dialect.parallelPairformer") &&

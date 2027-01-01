@@ -2,6 +2,7 @@
 // (C in {256, 320, 384, 448, 512}, T2=half). Guarded strictly by #if defined(__CUDA_ARCH_FEAT_SM120_ALL) ||
 // defined(__CUDA_ARCH_FEAT_SM121_ALL) so multi-arch builds (sm_75..121a) compile clean with zero warnings and zero spills.
 #include "mx8triin12.h"
+#include "chai_triout12.h"
 #if LF_MXFP8_TRIIN_SM12
 #ifndef LF_MX8TI12_WIDE320_NOSPILL
 #define LF_MX8TI12_WIDE320_NOSPILL 1
@@ -631,7 +632,11 @@ mx8TriIn1P256K(const float* __restrict__ pairRaw, const float* __restrict__ mask
   const int wm = warp >> 1, wn = warp & 1;
   const size_t row0 = (size_t)blockIdx.x * BM;
   const size_t pp = (size_t)np * np;
+#if LF_CHAI_DUAL_TRI_SM12
+  const int ntLive = liveAb64 + (t2 ? NT2_64 : 0);
+#else
   const int ntLive = liveAb64 + NT2_64;
+#endif
   const int gSteps = ntLive * NK64;
 
   if (tid == 0) {
