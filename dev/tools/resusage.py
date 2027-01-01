@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
 """Per-kernel register, stack and local-memory frames from `cuobjdump -res-usage`, as assertions.
 
-A kernel that spills is slower in a way no gate here notices: the fold still comes out right, so
-`<port>/gate.py` stays green while the kernel reads and writes its frame on every launch. Several
-pull requests state "0 spills" or "zero-scratch" in their description, and checking that claim today
-means running `cuobjdump -res-usage` by hand and reading a few thousand lines. This turns the same
-output into a check that fails.
+Pull requests state "0 spills", "zero-scratch" or "nothing else moved" in their descriptions, and
+checking any of it today means running `cuobjdump -res-usage` by hand and reading a few thousand
+lines. This turns the same output into a check that fails.
+
+**What a frame is not.** It is not, on the evidence, a performance problem. HOMIE cross-referenced
+the spill list against 14 profiles on a 4090 and found the spilling kernels worth ~0% of a fold in
+every model but one; the single 8.9% outlier, `goutTrans80I8M128K<0>`, does not run in a default
+fold and carries its 8-byte frame **by design** - capped at `REG:128` for occupancy, where the
+default sibling `goutTrans80I8K<0>` takes `REG:168` and spills nothing. So `--no-spill` is not a
+speed assertion and must not be read as one: a blanket `--no-spill` over a whole binary would call
+that deliberate trade a defect. Point it at the family a change touches, to hold a property its
+author stated, and prefer `--compare` when the question is whether a change stayed where it meant
+to - which is the question a frame actually answers well.
 
   python3 dev/tools/resusage.py ./cf-af3 --no-spill                  # every kernel: STACK:0 LOCAL:0
   python3 dev/tools/resusage.py ./cf-af3 --match 'f8w12|chernoff'    # one family's frames
