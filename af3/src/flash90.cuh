@@ -176,6 +176,36 @@ inline bool prepareSeer16Wide(int n) {
   return true;
 }
 #endif
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON && defined(LF_AF3_MAIN_TU)
+// Transactional pre-capture allocator for LF_FL_SEER_WIDE_SAFE: allocates into local
+// output pointers without publishing to TLS (PLUMB PR #2085 exception-safety rule).
+// Never consults free-VRAM heuristics (deterministic cold vs --serve); fails only the
+// current job via lfFailJob on CUDA allocation failure or capture misuse.
+inline void allocWideSafeBuf(int n, int heads, float*& outBMax, uint32_t*& outSp) {
+  outBMax = nullptr;
+  outSp = nullptr;
+  if (capturingNow()) {
+    lfFailJob("flash90 seer_wide_safe: cannot pre-allocate selector buffers during CUDA graph capture");
+  }
+  const auto lay = seer_wide_safe::wideBufLayout(n, heads);
+  if (!lay.valid) {
+    lfFailJob("flash90 seer_wide_safe: invalid dimensions (n=" + std::to_string(n) +
+              ", heads=" + std::to_string(heads) + ")");
+  }
+  float* b = nullptr;
+  ++MEM_GEN;
+  const cudaError_t err = lfMalloc(&b, lay.totalBytes);
+  if (err != cudaSuccess) {
+    if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
+    if (err == cudaErrorMemoryAllocation) scratchReportOOM("fl90.seer_wide_safe", lay.totalBytes);
+    lfFailJob("flash90 seer_wide_safe: failed to allocate selector buffers (" +
+              std::to_string(lay.totalBytes) + " B, n=" + std::to_string(n) +
+              ", heads=" + std::to_string(heads) + "): " + std::string(cudaGetErrorString(err)));
+  }
+  outBMax = b;
+  outSp = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + lay.bMaxBytes);
+}
+#endif
 #if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
 #if LF_FL64_SEER_H8 && defined(LF_AF3_MAIN_TU)
 inline void prepareSeerD64Exact(int n, int heads, bool packedOnly) {
@@ -338,6 +368,9 @@ inline void resetJobPvHacc() {
 #endif
 #if LF_FL_SP_SEER != 0
   SEER_READY = false;
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+  seer_wide_safe::resetState();
+#endif
 #if LF_AF2_SP != 0
   AF2_SP_FN = nullptr;
   AF2_SP_CTX = nullptr;
@@ -3528,6 +3561,24 @@ inline void runGated16(const half* qkvg, const half* bias, int stride, void* out
   seer::metaDev16Wide().lastLaunchUsed = false;
 #endif
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SEER_WIDE != 0
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+  if (seer_wide_safe::STATE.active && !seer_wide_safe::STATE.is8Bit) {
+    if (
+#if LF_BILINEAR_QK_D16
+        !GATE_OUT.qk16 &&
+#endif
+        SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.outSc >= 16.f &&
+        !PV_HACC_OFF && !PV_HACC_HOLD && p.heads > 4 && p.heads <= seer::MAX_H &&
+        seer::launchWide16SafeMeanSelector(qkvg, bias, p.n, (int)rows, GATE_OUT.row0, stride, p.heads,
+                                           p.qBytes, p.qBytes ? 1.f : (scale * LOG2E), STREAM)) {
+      p.spBuf = seer::metaDev16Wide().spBuf64;
+      p.spPrebuilt = true;
+      seer_wide_safe::recordSparse(seer_wide_safe::STATE.capturing);
+    } else {
+      seer_wide_safe::recordDense(seer_wide_safe::STATE.capturing);
+    }
+  } else
+#endif
 #if LF_BILINEAR_QK_D16
   if (!GATE_OUT.qk16 && SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.outSc >= 16.f &&
 #else
@@ -3698,6 +3749,23 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
 #if LF_FL_SP_SEER != 0 && LF_FL8_SEER_WIDE
         // Avoid allocating #886's separate scratch before replacing it with
         // the wide masks. An unselected stack in a wide job stays dense.
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+        if (seer_wide_safe::STATE.active && seer_wide_safe::STATE.is8Bit) {
+          auto& wide = seer::metaWide();
+          p.spBuf = nullptr;
+          if (sparse && qt1 <= seer::MAX_TILES16 && n == seer_wide_safe::STATE.n &&
+              heads == seer_wide_safe::STATE.heads && wide.ready(n, heads)) {
+            seer::launchWide8SafeSelectorTU(p.gate8, GATE_OUT.kvPack, bias, n, stride, heads,
+                                            seer_wide_safe::STATE.chainFloor,
+                                            wide.bMax, wide.sp, STREAM);
+            p.spBuf = wide.sp;
+            p.spPrebuilt = true;
+            seer_wide_safe::recordSparse(seer_wide_safe::STATE.capturing);
+          } else {
+            seer_wide_safe::recordDense(seer_wide_safe::STATE.capturing);
+          }
+        } else
+#endif
         if (auto& wide = seer::metaWide(); wide.n) {
           p.spBuf = nullptr;
 #if LF_AF2_MSA8_SP_ON && defined(LF_AF2_ROWPACK) && LF_AF2_ROWPACK

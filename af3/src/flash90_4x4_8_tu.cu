@@ -1416,6 +1416,9 @@ static __host__ __device__ __forceinline__ uint64_t fixedFloor(uint64_t f) { ret
 #if LF_FL8_SEER_WIDE_CHAINS
 static __host__ __device__ __forceinline__ uint64_t fixedFloor(const WideFloor& f) { return f.pinned; }
 #endif
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+static __host__ __device__ __forceinline__ uint64_t fixedFloor(const seer_wide_safe::ChainFloorSpec& f) { return f.pinned; }
+#endif
 
 #if LF_FL_SEER_JOINT || LF_FL_SEER_WIDE_JOINT
 // Phase B writes a full warp of probabilities, including zeroes for
@@ -1707,6 +1710,25 @@ __device__ __forceinline__ void jointPhaseC(
       }
     }
 #endif
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+    if constexpr (std::is_same_v<Floor, seer_wide_safe::ChainFloorSpec>) {
+      if constexpr (LF_FL_SEER_WIDE_SAFE_CHAINS != 0) {
+        for (int c = 0; c < floor.count && m != fullM; ++c) {
+          const uint64_t keys = floor.mask[c] & fullM;
+          if (!keys || (m & keys)) { continue; }
+          if (!(keys & (keys - 1ull))) { m |= keys; continue; }
+          const unsigned k0 = ((keys >> lane) & 1ull) ? keyOf(p0) : 0u;
+          unsigned k1 = 0u;
+          if constexpr (MAX_T > 32) { k1 = ((keys >> (lane + 32)) & 1ull) ? keyOf(p1) : 0u; }
+          const unsigned bestK = __reduce_max_sync(~0u, max(k0, k1));
+          if (!bestK) { continue; }
+          const unsigned b0 = __ballot_sync(~0u, k0 == bestK);
+          const int bestI = b0 ? (__ffs(b0) - 1) : (32 + __ffs(__ballot_sync(~0u, k1 == bestK)) - 1);
+          m |= (1ull << bestI);
+        }
+      }
+    }
+#endif
     return m & fullM;
   };
 
@@ -1909,7 +1931,19 @@ __device__ __forceinline__ void jointPhaseC(
 
 #if LF_FL8_SEER_WIDE
 #if LF_FL_SEER_WIDE_JOINT
-// Wide 8-bit joint per-item selector (Mol-1 H=10/14, Protenix-2 H=8, OpenDDE H=6).
+// Wide 8-bit joint per-item selector (Mol-1 H=10/14, Protenix-2 H=8, OpenDDE H=12, OpenDDE-v2 H=16).
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+template <int MAX_T, bool PAIR_HF, int PEAK = LF_FL8_SEER_WIDE_PEAK, class FloorT = WideFloor>
+__global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::minBlocks) seerWideJointMaskK(
+    const uint8_t* __restrict__ q8, const uint8_t* __restrict__ kv, const float* __restrict__ bMax,
+    int n,
+#if LF_AF2_MSA8_SP_ON
+    int rows,
+#endif
+    int tiles, int heads, uint32_t spDiag, const __grid_constant__ FloorT chainFloor,
+    float massFloor, float thr, int minKeep, int maxKeep, bool pinLast,
+    uint32_t* __restrict__ spBuf) {
+#else
 template <int MAX_T, bool PAIR_HF>
 __global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::minBlocks) seerWideJointMaskK(
     const uint8_t* __restrict__ q8, const uint8_t* __restrict__ kv, const float* __restrict__ bMax,
@@ -1920,6 +1954,7 @@ __global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::min
 #endif
     float massFloor, float thr, int minKeep, int maxKeep, bool pinLast,
     uint32_t* __restrict__ spBuf) {
+#endif
 #if LF_FL90
   const int blkIdx = (int)blockIdx.x;
   const int h = (int)blockIdx.y;
@@ -2006,15 +2041,20 @@ __global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::min
     __syncthreads();
   }
 
-#if LF_AF2_MSA8_SP_ON
-  jointPhaseC<MAX_T, PAIR_HF, LF_FL8_SEER_WIDE_PEAK>(blkIdx, h, rows, 0, rg4, nLiveHf, tiles, heads, spDiag, chainFloor,
-                                                     massFloor, thr, minKeep, maxKeep, pinLast, tid, warp, lane, false, true, false,
-                                                     sW, sBad, spBuf);
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+  jointPhaseC<MAX_T, PAIR_HF, PEAK>(
 #else
-  jointPhaseC<MAX_T, PAIR_HF, LF_FL8_SEER_WIDE_PEAK>(blkIdx, h, n, 0, rg4, nLiveHf, tiles, heads, spDiag, chainFloor,
-                                                     massFloor, thr, minKeep, maxKeep, pinLast, tid, warp, lane, false, true, false,
-                                                     sW, sBad, spBuf);
+  jointPhaseC<MAX_T, PAIR_HF, LF_FL8_SEER_WIDE_PEAK>(
 #endif
+      blkIdx, h,
+#if LF_AF2_MSA8_SP_ON
+      rows,
+#else
+      n,
+#endif
+      0, rg4, nLiveHf, tiles, heads, spDiag, chainFloor,
+      massFloor, thr, minKeep, maxKeep, pinLast, tid, warp, lane, false, true, false,
+      sW, sBad, spBuf);
 #else
 #if LF_AF2_MSA8_SP_ON
   (void)q8; (void)kv; (void)bMax; (void)n; (void)rows; (void)tiles; (void)heads; (void)spDiag; (void)chainFloor;
@@ -2290,6 +2330,66 @@ void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias
   biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
   seerWideMaskK<<<(n + 3) / 4, 32 * WIDE_WARPS, (size_t)tiles * (heads * 64 + 2) * sizeof(half), stream>>>(
       q8, kv, bMax, n, tiles, heads, topK, fixedFloor(chainFloor), spBuf);
+}
+#endif  // LF_AF2_MSA8_SP_ON
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+void launchWide8SafeSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads,
+                               seer_wide_safe::ChainFloorSpec chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream) {
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (n + 3) / 4;
+  if (heads <= 4 || heads > MAX_H || tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return;
+  biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
+  const int g8Cnt = (rg4 + 1) / 2;
+  const float massFloor = 0.01f * (float)LF_FL_SEER_WIDE_SAFE_F;
+  const float thr = 0.01f * (float)LF_FL_SEER_WIDE_SAFE_T;
+  const bool pinLast = seer_wide_safe::pinTailFor(n, true);
+  const bool needPair = jointNeedPair(tiles, rg4, false);
+  constexpr int kPeak = LF_FL_SEER_WIDE_SAFE_PEAK;
+  using FloorT = seer_wide_safe::ChainFloorSpec;
+#if LF_FL_SEER_JOINT_4W & 2
+  if (tiles <= 16 && !needPair) {
+    seerWideJointMaskK<16, false, kPeak, FloorT><<<dim3((unsigned)rg4, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
+        q8, kv, bMax, n,
+#if LF_AF2_MSA8_SP_ON
+        n,  // This AF3 selector always uses a square grid.
+#endif
+        tiles, heads, 2u, chainFloor,
+        massFloor, thr, LF_FL_SEER_WIDE_SAFE_MIN_K, LF_FL_SEER_WIDE_SAFE_MAX_K, pinLast, spBuf);
+  } else if (tiles <= 16) {
+    seerWideJointMaskK<16, true, kPeak, FloorT><<<dim3((unsigned)g8Cnt, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
+        q8, kv, bMax, n,
+#if LF_AF2_MSA8_SP_ON
+        n,  // This AF3 selector always uses a square grid.
+#endif
+        tiles, heads, 2u, chainFloor,
+        massFloor, thr, LF_FL_SEER_WIDE_SAFE_MIN_K, LF_FL_SEER_WIDE_SAFE_MAX_K, pinLast, spBuf);
+  } else
+#endif
+  if (tiles <= 32 && !needPair) {
+    seerWideJointMaskK<32, false, kPeak, FloorT><<<dim3((unsigned)rg4, (unsigned)heads), 256, 0, stream>>>(
+        q8, kv, bMax, n,
+#if LF_AF2_MSA8_SP_ON
+        n,  // This AF3 selector always uses a square grid.
+#endif
+        tiles, heads, 2u, chainFloor,
+        massFloor, thr, LF_FL_SEER_WIDE_SAFE_MIN_K, LF_FL_SEER_WIDE_SAFE_MAX_K, pinLast, spBuf);
+  } else if (tiles <= 32) {
+    seerWideJointMaskK<32, true, kPeak, FloorT><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+        q8, kv, bMax, n,
+#if LF_AF2_MSA8_SP_ON
+        n,  // This AF3 selector always uses a square grid.
+#endif
+        tiles, heads, 2u, chainFloor,
+        massFloor, thr, LF_FL_SEER_WIDE_SAFE_MIN_K, LF_FL_SEER_WIDE_SAFE_MAX_K, pinLast, spBuf);
+  } else {
+    seerWideJointMaskK<64, true, kPeak, FloorT><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+        q8, kv, bMax, n,
+#if LF_AF2_MSA8_SP_ON
+        n,  // This AF3 selector always uses a square grid.
+#endif
+        tiles, heads, 2u, chainFloor,
+        massFloor, thr, LF_FL_SEER_WIDE_SAFE_MIN_K, LF_FL_SEER_WIDE_SAFE_MAX_K, pinLast, spBuf);
+  }
 }
 #endif
 #endif
@@ -2982,7 +3082,17 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
 #endif
 }
 #if LF_FL_SEER_WIDE_JOINT
-// Wide 16-bit joint per-item selector (Mol-1, Protenix-2, OpenDDE; supports chunked rows & QBYTES).
+// Wide 16-bit joint per-item selector (Mol-1, Protenix-2, OpenDDE, OpenDDE-v2; supports chunked rows & QBYTES).
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+template <bool QBYTES, int JSTRIDE, int MAX_T, bool PAIR_HF, int PEAK = 0, class FloorT = uint64_t>
+__global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::minBlocks) seerGated16JointMaskK(
+    const half* __restrict__ qkvg,
+    int n, int rows, int chunkRow0, int tiles, int heads, uint32_t spDiag,
+    const __grid_constant__ FloorT chainFloor, float qScale,
+    float massFloor, float thr, int minKeep, int maxKeep, bool pinLast,
+    const float* __restrict__ bMax,
+    uint32_t* __restrict__ spBuf) {
+#else
 template <bool QBYTES, int JSTRIDE, int MAX_T, bool PAIR_HF>
 __global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::minBlocks) seerGated16JointMaskK(
     const half* __restrict__ qkvg,
@@ -2991,6 +3101,7 @@ __global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::min
     float massFloor, float thr, int minKeep, int maxKeep, bool pinLast,
     const float* __restrict__ bMax,
     uint32_t* __restrict__ spBuf) {
+#endif
 #if LF_FL90
   const int blkIdx = (int)blockIdx.x;
   const int h = (int)blockIdx.y;
@@ -3078,9 +3189,15 @@ __global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::min
   }
 
   const bool noPair = (LF_FL16_SEER_NOPAIR != 0) && ((tiles & 3) == 2);
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+  jointPhaseC<MAX_T, PAIR_HF, PEAK>(blkIdx, h, rows, chunkRow0, rg4, nLiveHf, tiles, heads, spDiag, chainFloor,
+                                    massFloor, thr, minKeep, maxKeep, pinLast, tid, warp, lane, true, false, noPair,
+                                    sW, sBad, spBuf);
+#else
   jointPhaseC<MAX_T, PAIR_HF>(blkIdx, h, rows, chunkRow0, rg4, nLiveHf, tiles, heads, spDiag, chainFloor,
                               massFloor, thr, minKeep, maxKeep, pinLast, tid, warp, lane, true, false, noPair,
                               sW, sBad, spBuf);
+#endif
 #else
   (void)qkvg; (void)n; (void)rows; (void)chunkRow0; (void)tiles; (void)heads; (void)spDiag;
   (void)chainFloor; (void)qScale; (void)massFloor; (void)thr; (void)minKeep; (void)maxKeep;
@@ -3163,6 +3280,56 @@ void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int r
 }
 #undef LF_WIDE16_JOINT_DIAG
 #undef LF_WIDE16_MEAN_DIAG
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+void launchWide16SafeSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
+                                int stride, int heads, seer_wide_safe::ChainFloorSpec chainFloor,
+                                bool qBytes, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream) {
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (rows + 3) / 4;
+  if (heads <= 4 || heads > MAX_H || tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return;
+  if (chunkRow0 == 0) {
+    biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
+  }
+  constexpr int jStride = (LF_FL16_SEER_WIDE_STRIDE > 0) ? LF_FL16_SEER_WIDE_STRIDE : 1;
+  const int g8Cnt = (rg4 + 1) / 2;
+  const float massFloor = 0.01f * (float)LF_FL_SEER_WIDE_SAFE_F;
+  const float thr       = 0.01f * (float)LF_FL_SEER_WIDE_SAFE_T;
+  const bool pinLast    = seer_wide_safe::pinTailFor(n, false);
+  const bool noPair     = (LF_FL16_SEER_NOPAIR != 0) && ((tiles & 3) == 2);
+  const bool needPair   = jointNeedPair(tiles, rg4, noPair);
+  constexpr int kPeak   = LF_FL_SEER_WIDE_SAFE_PEAK;
+  using FloorT          = seer_wide_safe::ChainFloorSpec;
+  auto launchG16 = [&](auto qbTag) {
+    constexpr bool QB = decltype(qbTag)::value;
+#if LF_FL_SEER_JOINT_4W & 4
+    if (tiles <= 16 && !needPair) {
+      seerGated16JointMaskK<QB, jStride, 16, false, kPeak, FloorT><<<dim3((unsigned)rg4, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
+          qkvg, n, rows, chunkRow0, tiles, heads, 2u, chainFloor, qScale,
+          massFloor, thr, LF_FL_SEER_WIDE_SAFE_MIN_K, LF_FL_SEER_WIDE_SAFE_MAX_K, pinLast, bMax, spBuf);
+    } else if (tiles <= 16) {
+      seerGated16JointMaskK<QB, jStride, 16, true, kPeak, FloorT><<<dim3((unsigned)g8Cnt, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
+          qkvg, n, rows, chunkRow0, tiles, heads, 2u, chainFloor, qScale,
+          massFloor, thr, LF_FL_SEER_WIDE_SAFE_MIN_K, LF_FL_SEER_WIDE_SAFE_MAX_K, pinLast, bMax, spBuf);
+    } else
+#endif
+    if (tiles <= 32 && !needPair) {
+      seerGated16JointMaskK<QB, jStride, 32, false, kPeak, FloorT><<<dim3((unsigned)rg4, (unsigned)heads), 256, 0, stream>>>(
+          qkvg, n, rows, chunkRow0, tiles, heads, 2u, chainFloor, qScale,
+          massFloor, thr, LF_FL_SEER_WIDE_SAFE_MIN_K, LF_FL_SEER_WIDE_SAFE_MAX_K, pinLast, bMax, spBuf);
+    } else if (tiles <= 32) {
+      seerGated16JointMaskK<QB, jStride, 32, true, kPeak, FloorT><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+          qkvg, n, rows, chunkRow0, tiles, heads, 2u, chainFloor, qScale,
+          massFloor, thr, LF_FL_SEER_WIDE_SAFE_MIN_K, LF_FL_SEER_WIDE_SAFE_MAX_K, pinLast, bMax, spBuf);
+    } else {
+      seerGated16JointMaskK<QB, jStride, 64, true, kPeak, FloorT><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+          qkvg, n, rows, chunkRow0, tiles, heads, 2u, chainFloor, qScale,
+          massFloor, thr, LF_FL_SEER_WIDE_SAFE_MIN_K, LF_FL_SEER_WIDE_SAFE_MAX_K, pinLast, bMax, spBuf);
+    }
+  };
+  if (qBytes) { launchG16(std::true_type{}); }
+  else        { launchG16(std::false_type{}); }
+}
+#endif
 #endif
 #if LF_FL64_SEER != 0
 // D64 16-bit mean selector only. 1 = paired loads and a packed finite

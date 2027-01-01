@@ -295,6 +295,13 @@
 #endif
 #include "seer_box_config.h"
 
+#if defined(LF_FL_SEER_WIDE_SAFE) && (LF_FL_SEER_WIDE_SAFE != 0 && LF_FL_SEER_WIDE_SAFE != 1)
+#error "LF_FL_SEER_WIDE_SAFE must be 0 or 1"
+#endif
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON && !LF_FL_SP_SEER
+#error "LF_FL_SEER_WIDE_SAFE requires LF_FL_SP_SEER=1"
+#endif
+
 #if LF_FL_SP_SEER != 0
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -315,6 +322,12 @@
 
 #if defined(LF_AF2_SP) && LF_AF2_SP && LF_FL_SP_SEER
 #include "af2_soft_mask.h"
+#endif
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON && !defined(LF_TOUT90_TU) && !defined(LF_GOUT90_TU) && (!defined(LF_SEER_KERNEL_TU) || defined(LF_FL8_4X4_HOT))
+#include "seer_wide_safe.h"
+#if !LF_FL8_SEER_WIDE || !LF_FL16_SEER_WIDE || !LF_FL_SEER_WIDE_JOINT || (defined(LF_FL_SP_PASSES) && !LF_FL_SP_PASSES)
+#error "LF_FL_SEER_WIDE_SAFE requires LF_FL_SP_SEER, LF_FL_SP_PASSES, LF_FL8_SEER_WIDE, LF_FL16_SEER_WIDE, and LF_FL_SEER_WIDE_JOINT"
+#endif
 #endif
 
 namespace seer {
@@ -807,6 +820,11 @@ void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int r
 void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
                                 int stride, int heads, int topK, uint64_t chainFloor,
                                 bool qBytes, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+void launchWide16SafeSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
+                                int stride, int heads, seer_wide_safe::ChainFloorSpec chainFloor,
+                                bool qBytes, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+#endif
 #endif
 #endif
 #if LF_FL64_SEER != 0
@@ -962,6 +980,10 @@ void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias
 #else
 void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads, int topK,
                           WideFloor chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+#endif  // LF_AF2_MSA8_SP_ON
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+void launchWide8SafeSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads,
+                               seer_wide_safe::ChainFloorSpec chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream);
 #endif
 #endif
 inline bool launchMeanSelector(const half* bias, bool biasT, int n, int stride, int heads, cudaStream_t stream,
@@ -1112,6 +1134,25 @@ inline bool launchWide16MeanSelector(const half* qkvg, const half* bias, int n, 
   m.biasReady = m.used = true;
   return true;
 }
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+inline bool launchWide16SafeMeanSelector(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
+                                         int stride, int heads, bool qBytes, float qScale, cudaStream_t stream) {
+  auto& m = metaDev16Wide();
+  const auto& st = seer_wide_safe::STATE;
+  if (chunkRow0 == 0) m.biasReady = false;
+  const int rg4 = (rows + 3) / 4;
+  if (!st.active || st.is8Bit || !qkvg || !bias || heads != st.heads || heads <= 4 || heads > MAX_H ||
+      n != st.n || rows < 1 || chunkRow0 < 0 || chunkRow0 + rows > n ||
+      n < LF_FL_SEER_WIDE_SAFE_MIN_N16 || n > LF_FL_SEER_WIDE_SAFE_MAX_N ||
+      stride < n || (n + 63) / 64 < 4) return false;
+  if (!m.spBuf64 || !m.bMax || rg4 > m.maxRg4 || heads > m.maxH) return false;
+  if (chunkRow0 != 0 && !m.biasReady) return false;
+  launchWide16SafeSelectorTU(qkvg, bias, n, rows, chunkRow0, stride, heads, st.chainFloor,
+                             qBytes, qScale, m.bMax, m.spBuf64, stream);
+  m.biasReady = m.used = true;
+  return true;
+}
+#endif
 #endif
 #if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
 struct MetaBufD64 {

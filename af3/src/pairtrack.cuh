@@ -7933,6 +7933,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           sparseBlock = n == wide.n && C == 448 && D == 32 && pre.compare(0, sizeof(prefix) - 1, prefix) == 0;
         }
 #endif
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON && LF_FL_SP_SEER != 0 && defined(LF_AF3_MAIN_TU)
+        if (seer_wide_safe::STATE.active) {
+          sparseBlock = seer_wide_safe::blockEligible(pre.c_str()) &&
+                        n == seer_wide_safe::STATE.n &&
+                        heads == seer_wide_safe::STATE.heads &&
+                        C == heads * 32 && D == 32;
+        }
+#endif
 #if LF_FL64_SEER_H8
         fl90::GATE_OUT.sparseOk = sparseBlock && lfmath::allowApprox() &&
                                   !fl90::PV_HACC_HOLD &&

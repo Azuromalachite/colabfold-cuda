@@ -803,6 +803,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL_SEER_MEAN64
     seer::FL16_CHAIN_FLOOR_MASK = 0;
 #endif
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+    seer_wide_safe::resetState();
+#endif
 #endif
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
     flash_d16_sp::resetJobState();
@@ -966,6 +969,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL16_SEER_WIDE != 0
   bool seer16WideModel = false;
 #endif
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+  seer_wide_safe::Model seerWideSafeModel = seer_wide_safe::Model::None;
+#endif
 #if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
   bool seerD64Model = false;
 #if LF_FL64_SEER_H8
@@ -1040,6 +1046,15 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL16_SEER_WIDE != 0
     const int wideBit = m == "protenix2" ? 1 : m == "mol1" ? 2 : m == "opendde" ? 4 : 0;
     seer16WideModel = (LF_FL16_SEER_WIDE_MODELS & wideBit) != 0;
+#endif
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+    seerWideSafeModel = seer_wide_safe::enabled() ? seer_wide_safe::classifyModel(m.c_str())
+                                                  : seer_wide_safe::Model::None;
+    if (seerWideSafeModel != seer_wide_safe::Model::None) {
+      seerWideHeads = seer_wide_safe::expectedHeads(seerWideSafeModel);
+      seerWideMsaHeads = 0;
+      seer16WideModel = true;
+    }
 #endif
 #if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
 #if LF_FL64_SEER_H8
@@ -2126,9 +2141,25 @@ static int foldMain(int argc, char** argv) {
     constexpr bool wantMean8 = false, seer8MeanJob = false;
 #endif
 #if LF_FL8_SEER_WIDE
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+    const bool wideSafeMetaOk = (seerWideSafeModel != seer_wide_safe::Model::None) &&
+        ccOf() == 90 && seer_wide_safe::trunkChannelsMatch(seerWideSafeModel, t.C) &&
+        fl90::gated4x4VScale(t.n, seerWideHeads, seer_wide_safe::HEAD_DIM) != 1.f &&
+        M.has("trunk.pairformerBlocks.0.pairAttention1.heads") &&
+        (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.heads") == seerWideHeads &&
+        M.has("trunk.pairformerBlocks.0.pairAttention1.dimension") &&
+        (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.dimension") == seer_wide_safe::HEAD_DIM;
+    const bool seer8WideJob = (seerWideHeads > 0 || seerWideMsaHeads > 0) && fast && hopperKernels() && fp8Asked90() && lfmath::allowApprox() && approxAllowed(2) &&
+        flSpLimit > 0 && !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        (seerWideSafeModel != seer_wide_safe::Model::None
+             ? (wideSafeMetaOk && t.n >= LF_FL_SEER_WIDE_SAFE_MIN_N && t.n <= LF_FL_SEER_WIDE_SAFE_MAX_N)
+             : (t.n >= LF_FL8_SEER_WIDE_MIN_N && t.n <= seer::MAX_N16)) &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
+#else
     const bool seer8WideJob = (seerWideHeads > 0 || seerWideMsaHeads > 0) && fast && hopperKernels() && fp8Asked90() && lfmath::allowApprox() && approxAllowed(2) &&
         flSpLimit > 0 && !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
         t.n >= LF_FL8_SEER_WIDE_MIN_N && t.n <= seer::MAX_N16 && M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
+#endif
 #else
     constexpr bool seer8WideJob = false;
 #endif
@@ -2151,12 +2182,24 @@ static int foldMain(int argc, char** argv) {
     const bool seer16Job = false;
 #endif
 #if LF_FL16_SEER_WIDE != 0
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+    const bool seer16WideJob = seer16WideModel && fast && approxAllowed(2) && lfmath::allowApprox() &&
+        !fp8Asked90() && hopperKernels() && flSpLimit > 0 && t.C > 128 &&
+        (seerWideSafeModel != seer_wide_safe::Model::None
+             ? (wideSafeMetaOk && t.n >= LF_FL_SEER_WIDE_SAFE_MIN_N16 && t.n <= LF_FL_SEER_WIDE_SAFE_MAX_N)
+             : (t.n >= LF_FL16_SEER_WIDE_MIN_N && t.n <= seer::MAX_N16 &&
+                fl90::gated4x4VScale(t.n, t.C / 32, 32) != 1.f)) &&
+        !sharded(t) && recycleTolerance <= 0 &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
+#else
     const bool seer16WideJob = seer16WideModel && fast && approxAllowed(2) && lfmath::allowApprox() &&
         !fp8Asked90() && hopperKernels() && flSpLimit > 0 && t.C > 128 &&
         t.n >= LF_FL16_SEER_WIDE_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
         fl90::gated4x4VScale(t.n, t.C / 32, 32) != 1.f &&
         M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
+#endif
 #else
     constexpr bool seer16WideJob = false;
 #endif
@@ -2267,12 +2310,25 @@ static int foldMain(int argc, char** argv) {
         seer::FL16_CHAIN_FLOOR_MASK = 0;
       }
     } seerGuard{seerMeanJob, trunkGraph};
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+    seer_wide_safe::JobScope wideSafeScope(seer_wide_safe::traceEnabled());
+    const bool wantWideSafe = (seerWideSafeModel != seer_wide_safe::Model::None) && (seer8WideJob || seer16WideJob);
+    bool wideSafePreAllocOk = false;
+#endif
 #if LF_FL8_SEER_WIDE
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+    if (seer8WideJob && !wantWideSafe)
+#else
     if (seer8WideJob)
+#endif
       seer::metaWide() = {nullptr, nullptr, t.n, seerWideHeads, seerWideMsaHeads, fl90::prepareSeerWide};
 #endif
 #if LF_FL16_SEER_WIDE
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+    if (seer16WideJob && !wantWideSafe) {
+#else
     if (seer16WideJob) {
+#endif
       auto& mw = seer::metaDev16Wide();
       mw.pendingN = t.n;
       mw.prepare = fl90::prepareSeer16Wide;
@@ -2298,7 +2354,11 @@ static int foldMain(int argc, char** argv) {
 #endif
     }
 #endif
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+    if (seerMeanJob && !wantWideSafe) {
+#else
     if (seerMeanJob) {
+#endif
       // Modified residues can expand to several tokens with the polymer's asym ID.
       // Keep every tile touched by a chain without a whole, unmixed 64-token tile.
       const int* asym = M.i("batch.asymId");
@@ -2329,6 +2389,49 @@ static int foldMain(int argc, char** argv) {
       }
 #endif
     }
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+    if (wantWideSafe) {
+      // PLUMB PR #2085 exception safety: execute ALL potentially throwing host ops
+      // (FORGET_HOOKS.push_back, M.i("batch.asymId"), std::map in buildChainFloor,
+      // lfMalloc) into locals BEFORE publishing any device pointer, CHAIN_FLOOR_MASK,
+      // or STATE into TLS.
+      static LF_TLS bool wideSafeForgetHooked = false;
+      if (!wideSafeForgetHooked) {
+        FORGET_HOOKS.push_back([] {
+          fl90::releaseSeer16();
+          seer_wide_safe::resetState();
+        });
+        wideSafeForgetHooked = true;
+      }
+      const auto floor = seer_wide_safe::buildChainFloor(M.i("batch.asymId"), t.n);
+      float* rawBMax = nullptr;
+      uint32_t* rawSp = nullptr;
+      fl90::allocWideSafeBuf(t.n, seerWideHeads, rawBMax, rawSp);
+      // Strictly noexcept commit into TLS (owned by seerGuard + wideSafeScope):
+      seer::FL16_CHAIN_FLOOR_MASK = floor.pinned;
+      if (seer8WideJob) {
+        auto& mw = seer::metaWide();
+        mw = {};
+        mw.bMax = rawBMax;
+        mw.sp = rawSp;
+        mw.n = t.n;
+        mw.heads = seerWideHeads;
+        mw.msaHeads = 0;
+        mw.prepare = nullptr;
+      } else {
+        auto& mw = seer::metaDev16Wide();
+        mw = {};
+        mw.bMax = rawBMax;
+        mw.spBuf64 = rawSp;
+        mw.maxRg4 = (t.n + 3) / 4;
+        mw.maxH = seerWideHeads;
+        mw.pendingN = t.n;
+        mw.prepare = nullptr;
+      }
+      seer_wide_safe::beginJob(seerWideSafeModel, seer8WideJob, t.n, seerWideHeads, floor);
+      wideSafePreAllocOk = true;
+    }
+#endif
 #endif
 #endif
 #if LF_FL_SP_128TILE != 0
@@ -2582,10 +2685,18 @@ static int foldMain(int argc, char** argv) {
       // consumer before splitting the graph for the final dense pass.
       bool seerJob = seer8Job || seer16Job;
 #if LF_FL8_SEER_WIDE
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+      if (seer8WideJob && (wantWideSafe ? wideSafePreAllocOk : (pass == 0 || seer::metaWide().sp))) seerJob = true;
+#else
       if (seer8WideJob && (pass == 0 || seer::metaWide().sp)) seerJob = true;
 #endif
+#endif
 #if LF_FL16_SEER_WIDE
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+      if (seer16WideJob && (wantWideSafe ? (wideSafePreAllocOk && (pass == 0 || seer::metaDev16Wide().used)) : (pass == 0 || seer::metaDev16Wide().used))) seerJob = true;
+#else
       if (seer16WideJob && (pass == 0 || seer::metaDev16Wide().used)) seerJob = true;
+#endif
 #endif
 #if LF_FL64_SEER || LF_FL64_SEER8
       if (seerD64Job && (pass == 0 || seer::metaDevD64().used)) seerJob = true;
@@ -2625,7 +2736,11 @@ static int foldMain(int argc, char** argv) {
       if (pass == 0) {
         fl90::SPARSE_PASS = wantFlSp;
       } else if (wantFlSp != fl90::SPARSE_PASS) {
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+        if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; seer_wide_safe::onGraphDestroy(); }
+#else
         if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+#endif
         fl90::SPARSE_PASS = wantFlSp;
       }
 #if LF_FL16_SEER_ADAPT != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
@@ -2728,17 +2843,31 @@ static int foldMain(int argc, char** argv) {
         if (fast && t.C == 256) glu256_80::prepare();
 #endif
         pdlClearPack();
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+        cudaGraph_t g = nullptr;
+        {
+          seer_wide_safe::CaptureScope wideSafeCap;
+          g = lfCaptureJobGraph(STREAM, [&] { recyclePass(); });
+        }
+#else
         cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { recyclePass(); });
+#endif
         const cudaError_t made = cudaGraphInstantiate(&trunkGraph, g, 0);
         CK(cudaGraphDestroy(g));
         if (made == cudaErrorMemoryAllocation && !shardGraph) {     // (room for the pass's buffers, but not for its graph too)
           cudaGetLastError(); trunkGraph = nullptr; graphRefused = true;
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+          seer_wide_safe::onGraphDestroy();
+#endif
           t.pass = pass;     // (the capture advanced it, and ran nothing)
           recyclePass(); afterPass(pass); if (converged(pass)) break; continue;
         }
         CK(made);
       }
       CK(cudaGraphLaunch(trunkGraph, STREAM));
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+      seer_wide_safe::onGraphLaunch();
+#endif
       afterPass(pass); if (converged(pass)) break;
     }
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
@@ -2761,9 +2890,16 @@ static int foldMain(int argc, char** argv) {
 #if LF_MOL1_NARROW_GRAPH
     molGraph.drop();
 #endif
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+    if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; seer_wide_safe::onGraphDestroy(); }
+#else
     if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+#endif
     CK(cudaDeviceSynchronize());
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+    wideSafeScope.finish();
+#endif
     if (seerMeanJob) { fl90::releaseSeer16(); seerGuard.active = false; }
 #endif
 #if LF_SEER_SM89
