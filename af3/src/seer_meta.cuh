@@ -289,9 +289,11 @@
 #include "seer_box_config.h"
 
 #if LF_FL_SP_SEER != 0
+#if defined(__CUDACC__) || !defined(LF_SEER_META_HOST_TEST)
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#endif
 #include <stdint.h>
 #include <cstdio>
 #include <cstdlib>
@@ -385,6 +387,7 @@ using SeerQ = uint16_t;
 using SeerQ = half;
 #endif
 
+#ifdef __CUDACC__
 __device__ __forceinline__ float e4m3ToF(uint8_t b) {
   __nv_fp8_e4m3 x;
   *reinterpret_cast<uint8_t*>(&x) = b;
@@ -520,6 +523,7 @@ __device__ __forceinline__ void emitQ8(const uint8_t* Ys, half* seerQ, int row, 
       __float2half_rn(sv / fmaxf((float)tLen, 1.f));
 #endif
 }
+#endif
 
 #ifndef LF_FL16_SEER_MIN_N
 #define LF_FL16_SEER_MIN_N 961      // (OpenBind-0, H100: the trunk +1.5% at 900 tokens, -5% at 961, -4% at 1,000, -9% at 1,400)
@@ -531,6 +535,7 @@ __device__ __forceinline__ void emitQ8(const uint8_t* Ys, half* seerQ, int row, 
 #define LF_FL16_SEER_K (LF_FL_SEER_VARISO ? 4 : 6)
 #endif
 
+#ifdef __CUDACC__
 #if LF_FL16_SP_SEER != 0
 // 16-bit Fused producer helper 1: FP16 Ys (pack16=true: SW64 [4h][64][64B]; pack16=false: SW128 2x[64][128B]) -> 256B FP16 qMean.
 __device__ __forceinline__ void emitQ16(const uint8_t* Ys, half* seerQ, int row, int j0, int n, int T, int c, bool pack16, float qMul) {
@@ -765,6 +770,7 @@ __device__ __forceinline__ void emitK8Mean(const uint8_t* Ys, uint16_t* seerK, i
   emitQ8(Ys, reinterpret_cast<half*>(seerK), row, j0, n, T, c, true);
 }
 #endif
+#endif
 
 #if !defined(LF_TOUT90_TU) && !defined(LF_GOUT90_TU) && !defined(LF_SEER_KERNEL_TU)
 void launchSelectorTU(const half* bias, bool biasT, int n, int stride, int heads,
@@ -828,6 +834,7 @@ void launchD64Pack8JointSelectorTU(const uint8_t* q8, const uint8_t* kvPack, con
 #endif
 #endif
 
+#if defined(__CUDACC__) || !defined(LF_SEER_META_HOST_TEST)
 inline void ckCuda(cudaError_t e) {
   if (e != cudaSuccess) {
     fprintf(stderr, "seer_meta: %s\n", cudaGetErrorString(e));
@@ -898,6 +905,7 @@ inline void launchSelector(const half* bias, bool biasT, int n, int stride, int 
                    m.qMean, m.kBox, m.rowLse, m.bMax, m.tileBad, m.mask886, spBuf, stream);
 #endif
 }
+#endif
 #if LF_FL_SEER_MEAN64
 struct MetaBuf16 {
   half*     qMean   = nullptr; // [MAX_N16][MAX_TILES16][128] FP16 (64 MiB)
