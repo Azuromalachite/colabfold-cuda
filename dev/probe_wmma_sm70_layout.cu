@@ -6,7 +6,7 @@
 #include <mma.h>
 #include <cstdio>
 
-__global__ void probeAccumLayoutK(int* errors) {
+__global__ void probeAccumLayoutK(int* matched) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700)
   using namespace nvcuda;
   __shared__ alignas(32) float tile[16][16];
@@ -15,18 +15,22 @@ __global__ void probeAccumLayoutK(int* errors) {
   __syncwarp();
   wmma::fragment<wmma::accumulator, 16, 16, 16, float> f;
   wmma::load_matrix_sync(f, &tile[0][0], 16, wmma::mem_row_major);
+  int correct = 0;
   for (int k = 0; k < 8; ++k) {
     const int r = (lane & 1) + ((lane & 16) >> 2) + ((lane & 4) << 1) + (k & 2);
     const int c = (lane & 10) + (k & 5);
     const int expected = r * 16 + c;
-    if ((int)f.x[k] != expected) {
-      atomicAdd(errors, 1);
+    if (f.x[k] == (float)expected) {
+      ++correct;
+    } else {
       printf("MISMATCH lane=%d k=%d got=%d expected=%d (r=%d c=%d)\n",
              lane, k, (int)f.x[k], expected, r, c);
     }
   }
+  // Count observed matches so the empty non-Volta body cannot pass.
+  atomicAdd(matched, correct);
 #else
-  (void)errors;
+  (void)matched;
 #endif
 }
 
@@ -42,16 +46,24 @@ int main() {
     fprintf(stderr, "Skipping: requires sm_70 (got sm_%d%d)\n", maj, minr);
     return 0;
   }
-  int* dErr = nullptr;
-  if (cudaMalloc(&dErr, sizeof(int)) != cudaSuccess) return 1;
-  cudaMemset(dErr, 0, sizeof(int));
-  probeAccumLayoutK<<<1, 32>>>(dErr);
-  if (cudaDeviceSynchronize() != cudaSuccess) { cudaFree(dErr); return 1; }
-  int hErr = 0;
-  cudaMemcpy(&hErr, dErr, sizeof(int), cudaMemcpyDeviceToHost);
-  cudaFree(dErr);
-  if (hErr != 0) {
-    fprintf(stderr, "FAIL: %d/256 accumulator elements mismatched\n", hErr);
+  int* dMatched = nullptr;
+  if (cudaMalloc(&dMatched, sizeof(int)) != cudaSuccess) return 1;
+  cudaError_t status = cudaMemset(dMatched, 0, sizeof(int));
+  int matched = 0;
+  if (status == cudaSuccess) {
+    probeAccumLayoutK<<<1, 32>>>(dMatched);
+    status = cudaGetLastError();
+  }
+  if (status == cudaSuccess) status = cudaDeviceSynchronize();
+  if (status == cudaSuccess)
+    status = cudaMemcpy(&matched, dMatched, sizeof(int), cudaMemcpyDeviceToHost);
+  cudaFree(dMatched);
+  if (status != cudaSuccess) {
+    fprintf(stderr, "CUDA error in the layout probe: %s\n", cudaGetErrorString(status));
+    return 1;
+  }
+  if (matched != 256) {
+    fprintf(stderr, "FAIL: %d/256 accumulator elements matched\n", matched);
     return 1;
   }
   printf("PASS: 256/256 sm_70 wmma::accumulator<16,16,16,float> elements matched\n");

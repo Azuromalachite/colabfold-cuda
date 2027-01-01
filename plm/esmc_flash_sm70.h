@@ -7,7 +7,7 @@
 // register-prefetched K/V tiles, zero sS shared memory, zero O-rescale SMEM round-trips, and
 // 2-shuffle warp-cooperative online softmax (33.7-39.4 TFLOPS, 9.6x-11.1x exact speedup on V100).
 //
-// Strictly allowlisted to Volta sm_70 (__CUDA_ARCH__ == 700, runtime ccOf() == 70, TLS ptxVersion check).
+// Strictly allowlisted to Volta sm_70 (__CUDA_ARCH__ == 700, current device and kernel image both sm_70).
 #pragma once
 
 #ifndef LF_ESMC_FLASH_SM70
@@ -272,6 +272,7 @@ inline bool ready() {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) return false;
   if (dev == cachedDev) return cachedOk;
+  if (capturingNow()) return false;
   cachedDev = dev;
   cachedOk = false;
   int maj = 0, minr = 0;
@@ -286,7 +287,9 @@ inline bool ready() {
     cudaGetLastError();
     return false;
   }
-  cachedOk = (attr.binaryVersion == 70);
+  // A JIT-compiled empty body can have the right binary target. Check the
+  // virtual target too, since the kernel body requires __CUDA_ARCH__ == 700.
+  cachedOk = (attr.binaryVersion == 70 && attr.ptxVersion == 70);
   return cachedOk;
 }
 
