@@ -512,6 +512,9 @@ struct Trunk {
   // every MSA-side memory choice is made against it, once: decided on a pass's own S, protenix's count (1 to P afresh each
   // pass) let a small early pass take a whole-rows lever whose room a later, larger one then lacked (Mol-1 on a GH200)
   int Smax = 0;
+#if LF_B2_VG16_REUSE
+  mpwa90::B2Vg16 vg0;
+#endif
   // the outer product mean's count, sum_s mask[s][i] mask[s][j]: the same in every MSA block of a pass (the pass's rows and
   // mask are drawn before its stack), so made by the first block's and kept - where opm.norm is private (no shared slot);
   // cleared at each stack's start (merge review R66)
@@ -3988,10 +3991,18 @@ bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
       const bool otShape = Cm == 64 && (size_t)S * n >= (size_t)h90Min() * h90Min();
       const std::string otPre = (otShape && !defer && !PAIR16 && !RESIDUAL_INTO && !MSA_OT_PRE.empty() &&
                                  !isDeadTransition(MSA_OT_PRE)) ? MSA_OT_PRE : std::string();
-      if (use90_16) mpwa90::runF16(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update, otPre, &MSA_OT_DONE);
+#endif
+      if (use90_16) mpwa90::runF16(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update
+#if LF_MPWA_OUT_TRANS64
+                                   , otPre, &MSA_OT_DONE
+#endif
+#if LF_B2_VG16_REUSE
+                                   , blk90 || SCRATCH_NS || projected ? mpwa90::B2Vg16::Use{} : t.vg0.select(pre, t.pass)
+#endif
+                                   );
+#if LF_MPWA_OUT_TRANS64
       else          mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update, otPre, &MSA_OT_DONE);
 #else
-      if (use90_16) mpwa90::runF16(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
       else          mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
 #endif
       if (shortPair(pairs, C)) releaseScratch({ "msaatt." });
