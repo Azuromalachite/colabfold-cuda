@@ -640,11 +640,61 @@ static int foldInput(const Opts& given) {
       GEMM_HALF = false;
     }
   } guard{d, sInputs, sInit, zInit, s, z};
+#if LF_BE2_PAIR16
+  __nv_bfloat16* z16 = nullptr;
+  struct Pair16FoldGuard {
+    __nv_bfloat16*& z16;
+    ~Pair16FoldGuard() noexcept {
+      if (z16) {
+        (void)cudaStreamSynchronize(STREAM);
+        (void)cudaFree(z16);
+        z16 = nullptr;
+      }
+      BE2_Z16 = false;
+      PAIR16 = false;
+    }
+  } pair16Guard{z16};
+#endif
   sInputs = dalloc((size_t)T * Si);
   inputEmbedder(sInputs, Si, tap);
   sInit = dalloc((size_t)T * Cs);
   zInit = (reuseZ && Pn > ((size_t)1 << 20)) ? nullptr : dalloc(Pn * C);
   trunkInit(sInputs, Si, sInit, zInit, tap);
+#if LF_BE2_PAIR16
+  if (shouldUsePair16(T, C)) {
+    s = dalloc((size_t)T * Cs);
+    z16 = dallocT<__nv_bfloat16>(Pn * C);
+    CK(cudaMemsetAsync(s, 0, (size_t)T * Cs * 4, STREAM));
+    CK(cudaMemsetAsync(z16, 0, Pn * C * sizeof(__nv_bfloat16), STREAM));
+    if (check) z = dalloc(Pn * C);
+    CK(cudaStreamSynchronize(STREAM));
+    printf("inputs %.1f ms\n", ms(t0)); t0 = std::chrono::steady_clock::now();
+    {
+      be2_pair16::ScopedValue<bool> z16Guard(BE2_Z16, true);
+      for (int k = 0; k < o.passes; ++k) {
+        trunkPass(sInputs, Si, sInit, zInit, s, reinterpret_cast<float*>(z16));
+        std::string ks = "pass" + std::to_string(k + 1);
+        tap((ks + ".single").c_str(), s, (size_t)T * Cs);
+        if (check) {
+          be2_pair16::fromBf16(z16, z, Pn * C, STREAM);
+          tap((ks + ".pair").c_str(), z, Pn * C);
+        }
+      }
+    }
+    CK(cudaStreamSynchronize(STREAM));
+    CK(cudaFree(sInit)); sInit = nullptr;
+    if (zInit) { CK(cudaFree(zInit)); zInit = nullptr; }
+    releaseScratch();
+    if (!z) {
+      z = dalloc(Pn * C);
+      be2_pair16::fromBf16(z16, z, Pn * C, STREAM);
+    }
+    CK(cudaStreamSynchronize(STREAM));
+    CK(cudaFree(z16)); z16 = nullptr;
+    memReport("trunk");
+    printf("trunk %.1f ms (%d passes)\n", ms(t0), o.passes); t0 = std::chrono::steady_clock::now();
+  } else {
+#endif
   s = dalloc((size_t)T * Cs); z = dalloc(Pn * C);
   CK(cudaMemsetAsync(s, 0, (size_t)T * Cs * 4, STREAM)); CK(cudaMemsetAsync(z, 0, Pn * C * 4, STREAM));
   CK(cudaStreamSynchronize(STREAM));
@@ -661,6 +711,9 @@ static int foldInput(const Opts& given) {
   CK(cudaFree(sInit)); sInit = nullptr;
   if (zInit) { CK(cudaFree(zInit)); zInit = nullptr; }
   releaseScratch();      // (the trunk's buffers - a gigabyte of triangle operands at 500 tokens - are the denoiser's room)
+#if LF_BE2_PAIR16
+  }
+#endif
   const int B = dimP("distogram_module/distogram/weight", 0);
   std::vector<float> contacts;
   if (check || (o.samples > 0 && o.out != "/dev/null")) {
@@ -931,6 +984,9 @@ static int foldMain(int argc, char** argv) {
   CB(cublasSetMathMode(H, fast ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
   FAST_PATH = fast;
   if (fast) { FAST = true; TRIMUL = trimulFast; PAIR_TRANSITION = pairTransitionFast; }   // (ef2's FAST: its fused forms)
+#if LF_BE2_PAIR16
+  if (fast) PAIR_BLOCKS16 = pairBlocksFast16;
+#endif
   printf("weights up in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count());
   memReport("weights up");
   const int weightSegs = (int)M.segs.size();

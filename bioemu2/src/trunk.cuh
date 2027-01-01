@@ -12,6 +12,7 @@
 #pragma once
 #include "../../af3/src/kshard.h"
 #include "attention.cuh"
+#include "pair16.h"
 
 #ifndef LF_BIOEMU2_PWA_REUSE
 #define LF_BIOEMU2_PWA_REUSE 0
@@ -27,6 +28,10 @@ inline const std::string SE = "sequence_embedder/";
 
 struct Dims { int T = 0, N = 0, S = 0, nValidRows = 1; };
 inline Dims D_;
+#if LF_BE2_PAIR16
+inline LF_TLS bool BE2_Z16 = false;
+inline void (*PAIR_BLOCKS16)(__nv_bfloat16*, const std::string&, const std::string&, const std::string&, int, int) = nullptr;
+#endif
 
 // each token's atoms: contiguous in BioEmu2's layout - [start[t], start[t + 1])
 inline int* TOK_START = nullptr;
@@ -624,6 +629,10 @@ inline void pairWeightedAveraging(float* m, const float* z, int l) {
     CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, (int)Rp, Hh * Ch, Cm, &one, mnp, CUDA_R_16F, Cm, Wg, CUDA_R_16F, Cm,
                     &zero, gh, CUDA_R_16F, (int)Rp, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     float* b = scratch<float>("be2.pwa.b", Pn * Hh);
+#if LF_BE2_PAIR16
+    if (BE2_Z16) be2_pair16::pwaNormProjBf16(reinterpret_cast<const __nv_bfloat16*>(z), w("norm_z/weight"), w("norm_z/bias"), w("proj_z/weight"), b, Pn, STREAM);
+    else
+#endif
     pwaNormProjK<<<(unsigned)((Pn + 7) / 8), 256, 0, STREAM>>>(z, w("norm_z/weight"), w("norm_z/bias"), w("proj_z/weight"), b, Pn);
     const size_t biasSmem = pwaSoftmaxSmem(T, Hh);
 #if LF_BE2_PWA_PAD_DIRECT
@@ -670,6 +679,10 @@ inline void pairWeightedAveraging(float* m, const float* z, int l) {
     linear(mn, w("proj_g/weight"), g, R, Cm, Hh * Ch);
   }
   float* b = scratch<float>("be2.pwa.b", Pn * Hh);
+#if LF_BE2_PAIR16
+  if (BE2_Z16) be2_pair16::pwaNormProjBf16(reinterpret_cast<const __nv_bfloat16*>(z), w("norm_z/weight"), w("norm_z/bias"), w("proj_z/weight"), b, Pn, STREAM);
+  else
+#endif
   pwaNormProjK<<<(unsigned)((Pn + 7) / 8), 256, 0, STREAM>>>(z, w("norm_z/weight"), w("norm_z/bias"), w("proj_z/weight"), b, Pn);
   float* wts = scratch<float>("be2.pwa.w", (size_t)Hh * Pn);
   const size_t biasSmem = pwaSoftmaxSmem(T, Hh);
@@ -751,6 +764,14 @@ inline void outerProductMean(const float* m, float* z, int l) {
                       ah + (size_t)i0 * Co, CUDA_R_16F, (int)TC, &zero, x, CUDA_R_32F, (int)TC,
                       CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
       opmPermuteRowsK<half><<<blocks((size_t)n * T * Co * Co), 256, 0, STREAM>>>(x, yh, n, T, Co, inv);
+#if LF_BE2_PAIR16
+      if (BE2_Z16) {
+        float* opmOut = scratch<float>("be2.opm.out", (size_t)n * T * C);
+        linearPre<half>(yh, wProjO, opmOut, (size_t)n * T, Co * Co, C, 0.f);
+        be2_pair16::addBiasIntoBf16(reinterpret_cast<__nv_bfloat16*>(z) + (size_t)i0 * T * C, opmOut, w("proj_o/bias"), (size_t)n * T, C, STREAM);
+        continue;
+      }
+#endif
       float* zr = z + (size_t)i0 * T * C;
       linearPre<half>(yh, wProjO, zr, (size_t)n * T, Co * Co, C, 1.f);
       addBiasRows(zr, w("proj_o/bias"), (size_t)n * T, C);
@@ -772,6 +793,14 @@ inline void outerProductMean(const float* m, float* z, int l) {
       CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, (int)TC, n * Co, S, &one, b, (int)TC, a + (size_t)i0 * Co, (int)TC, &zero,
                      x, (int)TC));
       opmPermuteRowsK<half><<<blocks((size_t)n * T * Co * Co), 256, 0, STREAM>>>(x, yh, n, T, Co, inv);
+#if LF_BE2_PAIR16
+      if (BE2_Z16) {
+        float* opmOut = scratch<float>("be2.opm.out", (size_t)n * T * C);
+        linearPre<half>(yh, wProjO, opmOut, (size_t)n * T, Co * Co, C, 0.f);
+        be2_pair16::addBiasIntoBf16(reinterpret_cast<__nv_bfloat16*>(z) + (size_t)i0 * T * C, opmOut, w("proj_o/bias"), (size_t)n * T, C, STREAM);
+        continue;
+      }
+#endif
       float* zr = z + (size_t)i0 * T * C;
       linearPre<half>(yh, wProjO, zr, (size_t)n * T, Co * Co, C, 1.f);
       addBiasRows(zr, w("proj_o/bias"), (size_t)n * T, C);
@@ -812,6 +841,28 @@ inline void trunkPass(const float* sInputs, int Si, const float* sInit, const fl
     linear(sInputs, P(SE + "z_init_1/weight"), ziRows, T, Si, C);
     linear(sInputs, P(SE + "z_init_2/weight"), ziCols, T, Si, C);
   }
+#if LF_BE2_PAIR16
+  if (BE2_Z16) {
+    const size_t pChunk16 = be2_pair16::recycleChunkRows(Pn);
+    half* znh = scratch<half>("be2.p16.znh", pChunk16 * C);
+    float* zChunk = scratch<float>("be2.p16.rec", pChunk16 * C);
+    const half* wRec = halfMirror<half>(P(SE + "z_recycle/weight"), (size_t)C * C);
+    __nv_bfloat16* z16 = reinterpret_cast<__nv_bfloat16*>(z);
+    for (size_t r0 = 0; r0 < Pn; r0 += pChunk16) {
+      const size_t r = std::min(pChunk16, Pn - r0);
+      be2_pair16::lnBf16ToHalf(z16 + r0 * C, znh, r, P(SE + "z_norm/weight"), P(SE + "z_norm/bias"), STREAM);
+      if (zInit) {
+        linearPre<half>(znh, wRec, zChunk, r, C, C, 0.f);
+        be2_pair16::addToBf16(zInit + r0 * C, zChunk, z16 + r0 * C, r * C, STREAM);
+      } else {
+        zInitRows(zChunk, ziRows, ziCols, T, C, r0, r);
+        linearPre<half>(znh, wRec, zChunk, r, C, C, 1.f);
+        be2_pair16::toBf16(zChunk, z16 + r0 * C, r * C, STREAM);
+      }
+    }
+    releaseScratchStream({ "be2.p16." });
+  } else
+#endif
   if (FAST) {
     half* znh = reinterpret_cast<half*>(scratch<__nv_bfloat16>("ftri.a", pChunk * C));
     const half* wRec = halfMirror<half>(P(SE + "z_recycle/weight"), (size_t)C * C);
@@ -845,12 +896,23 @@ inline void trunkPass(const float* sInputs, int Si, const float* sInit, const fl
     if (FAST && S > 4) transitionHalf(m, nullptr, m, (size_t)S * T, Cm, ml + "msa_transition/", l, true, true, 0);
     else transition(m, m, (size_t)S * T, Cm, ml + "msa_transition/", l);
     outerProductMean(m, z, l);
+#if LF_BE2_PAIR16
+    if (BE2_Z16 && PAIR_BLOCKS16) {
+      PAIR_BLOCKS16(reinterpret_cast<__nv_bfloat16*>(z), ml + "tri_mul_out/", ml + "tri_mul_in/", ml + "z_transition/", l, l + 1);
+      continue;
+    }
+#endif
     TRIMUL(z, ml + "tri_mul_out/", l, true);
     TRIMUL(z, ml + "tri_mul_in/", l, false);
     PAIR_TRANSITION(z, ml + "z_transition/", l);
   }
   const std::string pm = SE + "pairmixer_module/layers/";
   const int mixers = dimP(pm + "transition_z/fc1/weight", 0);
+#if LF_BE2_PAIR16
+  if (BE2_Z16 && PAIR_BLOCKS16) {
+    PAIR_BLOCKS16(reinterpret_cast<__nv_bfloat16*>(z), pm + "tri_mul_out/", pm + "tri_mul_in/", pm + "transition_z/", 0, mixers);
+  } else
+#endif
   for (int l = 0; l < mixers; ++l) {
     TRIMUL(z, pm + "tri_mul_out/", l, true);
     TRIMUL(z, pm + "tri_mul_in/", l, false);

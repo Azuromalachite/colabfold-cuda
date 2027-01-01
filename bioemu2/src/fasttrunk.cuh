@@ -203,4 +203,181 @@ inline void pairTransitionFast(float* z, const std::string& p, int l) {
   else transitionFast(z, (size_t)T * T, C, Tn);
 }
 
+#if LF_BE2_PAIR16
+inline std::string ef2Transition16(const std::string& p, int l) {
+  const std::string Tn = ef2Transition(p, l);
+  const int I = dimP(p + "fc1/weight", 1);
+  if (be2_pair16::needsTransition2F32(hopperKernels(), I, tri90::TI)) {
+    const std::string fk2 = "f/" + Tn + "transition2";
+    if (!WF.count(fk2)) {
+      const int C = 256;
+      float* d = wpool<float>((size_t)I * C);
+      be2_pair16::transposeColsFloat(PL(p + "fc3/weight", l), d, C, I, STREAM);
+      viewWeight(fk2, d, (size_t)I * C);
+    }
+  }
+  return Tn;
+}
+
+inline be2_pair16::TrunkConfig buildPair16Config(int T, int C, bool fitsWhole = true) {
+  be2_pair16::TrunkConfig cfg{};
+  cfg.fast = FAST;
+  cfg.T = T;
+  cfg.C = C;
+  const int cc = ccOf();
+  cfg.ccMajor = cc / 10;
+  cfg.ccMinor = cc % 10;
+  cfg.sms = tri90::smCount();
+  cfg.fused256Fits = fused256Fits();
+  cfg.fused256Big = fused256Big();
+  cfg.bf16Mma = bf16Mma();
+  cfg.m8Runnable = m8Runnable();
+  cfg.hopper = hopperKernels();
+  cfg.fp8TriHopper = fp8TriHopper();
+  cfg.fp8Tensor = fp8Tensor();
+  cfg.hasOutIn16 = be2_pair16::hasOutIn16Support();
+  cfg.fitsWhole = fitsWhole;
+#if LF_BE2_PAIR16_ENV
+  cfg.envEnabled = be2_pair16::envEnabled();
+  cfg.outIn16MinT = be2_pair16::envOutIn16MinT();
+#else
+  cfg.envEnabled = true;
+  cfg.outIn16MinT = be2_pair16::OUTIN16_MIN_T;
+#endif
+  return cfg;
+}
+
+inline bool shouldUsePair16(int T, int C) {
+  return be2_pair16::usePair16(buildPair16Config(T, C));
+}
+
+// 16-bit pair transition for BioEmu-2 PAIR16: on Hopper, call tri90::transition with explicit
+// allowF8=false so --fp8 never enters uncalibrated ESMFold2-Fast E4M3 transition weights.
+inline void transitionPair16(float* pair, size_t P, int C, const std::string& Tn) {
+  const int I = (int)dimOf("f/" + Tn + "transition2", 0);
+  if (C == tri90::CZ && tri90::useTrans(P, I)) {
+    tri90::transition(pair, P, Tn, /*allowF8=*/false, nullptr, tri90::TI);
+    return;
+  }
+  transition256(pair, P, C, Tn);
+}
+
+inline void pairBlocksFast16(__nv_bfloat16* z16, const std::string& outP, const std::string& inP,
+                             const std::string& trP, int from, int to) {
+  if (from >= to) return;
+  const int T = D_.T, C = 256;
+  const int count = to - from;
+  float* pair = reinterpret_cast<float*>(z16);
+  be2_pair16::ScopedValue<bool> pair16Guard(PAIR16, true);
+  be2_pair16::ScopedValue<bool> int8Guard(INT8_HELD, true);
+  tri90::invalidateZeroPlane();
+
+  std::vector<std::string> tOut(count), tIn(count), tTr(count);
+  for (int idx = 0; idx < count; ++idx) {
+    const int b = from + idx;
+    tOut[idx] = ef2Triangle(outP, b, false);
+    tIn[idx]  = ef2Triangle(inP, b, true);
+    tTr[idx]  = ef2Transition16(trP, b);
+  }
+  const int I = (int)dimOf("f/" + tTr[0] + "transition2", 0);
+  const bool canFuseTr = be2_pair16::canFuseTransition(I, tri90::TI);
+
+  bool fitsWhole = true;
+  if (shortPair((size_t)T * T, C)) {
+    const bool hop = hopperKernels() && !fp8Tensor();
+    const size_t need = hop
+        ? 3u * (size_t)tri16Ld(T, be2_pair16::pad16(T)) * (size_t)tri16Ld(T, be2_pair16::pad16(T)) * (size_t)C * 2u
+        : be2_pair16::wholeScratchBytes(T, C, hop, fp8Tensor());
+    if (hop) {
+      fitsWhole = roomFor(need, { "ftri.ab90", "ftri.prod" });
+    } else if (fp8Tensor()) {
+      fitsWhole = roomFor(need, { "ftri.a8", "ftri.b8", "ftri.t28", "ftri.prod" });
+    } else {
+      fitsWhole = roomFor(need, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" });
+    }
+  }
+
+  const auto path = be2_pair16::resolveCommittedBlockPath(buildPair16Config(T, C, fitsWhole));
+#if LF_BE2_PAIR16_ENV
+  if (be2_pair16::envTraceEnabled()) {
+    fprintf(stderr, "bioemu2(pair16): T=%d blocks=[%d,%d) path=%s fitsWhole=%d canFuseTr=%d\n",
+            T, from, to, be2_pair16::pathName(path), (int)fitsWhole, (int)canFuseTr);
+  }
+#endif
+
+  switch (path) {
+    case be2_pair16::PairBlockPath::BlockedFused16:
+    case be2_pair16::PairBlockPath::Disabled:
+    default: {
+      releaseScratch({ "ftri.", "ftr.", "be2.pwa.", "be2.opm.", "be2.tr.", "be2.ie.", "be2.cl.", "be2.pt.", "be2.zi." });
+      for (int idx = 0; idx < count; ++idx) {
+        triangleBlockedFusedEf2(pair, nullptr, T, C, tOut[idx], true);
+        triangleBlockedFusedEf2(pair, nullptr, T, C, tIn[idx], false);
+        transitionPair16(pair, (size_t)T * T, C, tTr[idx]);
+      }
+      return;
+    }
+    case be2_pair16::PairBlockPath::HopperBlocks16: {
+      const int Lp = tri16Ld(T, be2_pair16::pad16(T));
+      const int Le = be2_pair16::pad8(T);
+      const size_t plane = (size_t)Lp * Lp;
+      using B16 = __nv_bfloat16;
+      B16* a = scratch<B16>("ftri.ab90", 2 * plane * C);
+      B16* b16 = a + plane * C;
+      B16* prod = scratch<B16>("ftri.prod", plane * C);
+      const bool flat = be2_pair16::isFlatOutIn16(T, Lp);
+      if (Lp > T) {
+        const size_t rowBytes = (size_t)Lp * sizeof(B16);
+        const size_t planeBytes = (size_t)Lp * rowBytes;
+        const size_t tailBytes = (size_t)(Lp - T) * rowBytes;
+        CK(cudaMemset2DAsync(reinterpret_cast<uint8_t*>(a) + (size_t)T * rowBytes, planeBytes, 0, tailBytes, (size_t)2 * C, STREAM));
+      }
+      auto contractT = [&](const B16* x, const B16* y) {
+        if (Lp != T) {
+          bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, Le, Le, Le, 1.f, x, Lp, plane, y, Lp, plane, prod, Lp, plane, C);
+        } else {
+          triContractBf16(true, Lp, plane, C, 1.f, y, x, prod, true);
+        }
+      };
+      tri90::triIn(pair, nullptr, tOut[0], a, nullptr, T, Lp, false, false, 0, 16.f, Le);
+      const int sms = tri90::smCount();
+      for (int idx = 0; idx < count; ++idx) {
+        if (flat) triContractBf16(true, Lp, plane, C, 1.f, a, b16, prod, true);
+        else contractT(a, b16);
+        const tri90::TriOutW& ow = tri90::getTriOutW(tOut[idx], false);
+        half* wIn = tri90::getTriInW16(tIn[idx]);
+        if (!be2_pair16::launchTriOutIn16(prod, pair, a, ow.wp, wIn,
+                                          TRI90_F(tOut[idx] + "leftNormInputScale"), TRI90_F(tOut[idx] + "leftNormInputOffset"),
+                                          TRI90_F(tOut[idx] + "centerNormScale"), TRI90_F(tOut[idx] + "centerNormOffset"),
+                                          TRI90_F(tIn[idx] + "leftNormInputScale"), TRI90_F(tIn[idx] + "leftNormInputOffset"),
+                                          T, Lp, sms, STREAM)) {
+          fprintf(stderr, "bioemu2: triOutIn16 refused a pair blocks16 took\n");
+          lfExit(1);
+        }
+        if (flat) triContractBf16(false, Lp, plane, C, 1.f, a, b16, prod, true);
+        else contractT(a, b16);
+        if (!canFuseTr || !tri90::triOutTrans16(prod, pair, T, Lp, tIn[idx], tTr[idx])) {
+          if (fp8TriHopper()) {
+            triangleBlockedFusedEf2(pair, nullptr, T, C, tIn[idx], false);
+          } else {
+            tri90::triOutGated(prod, pair, T, Lp, tIn[idx]);
+          }
+          transitionPair16(pair, (size_t)T * T, C, tTr[idx]);
+        }
+        if (idx + 1 < count) tri90::triIn(pair, nullptr, tOut[idx + 1], a, nullptr, T, Lp, false, false, 0, 16.f, Le);
+      }
+      return;
+    }
+    case be2_pair16::PairBlockPath::Standard16: {
+      for (int idx = 0; idx < count; ++idx) {
+        triangle256(pair, nullptr, T, C, tOut[idx], true);
+        if (!triangle256(pair, nullptr, T, C, tIn[idx], false, canFuseTr ? tTr[idx] : ""))
+          transitionPair16(pair, (size_t)T * T, C, tTr[idx]);
+      }
+      return;
+    }
+  }
+}
+#endif
+
 }  // namespace be2
