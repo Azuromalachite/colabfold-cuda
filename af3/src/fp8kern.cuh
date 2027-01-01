@@ -45,15 +45,41 @@ __device__ __forceinline__ void ldsm4(uint32_t* r, const void* p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204
-#define LF_P8_DEVICE 1
 #ifndef LF_SM12_MX8_UNIT_MMA
 #define LF_SM12_MX8_UNIT_MMA 0
 #endif
+#ifndef LF_FP8PAIR_ENABLE_UMX8_TP
+#define LF_FP8PAIR_ENABLE_UMX8_TP 0
+#endif
+#if LF_FP8PAIR_ENABLE_UMX8_TP && !LF_SM12_MX8_UNIT_MMA
+#define LF_FP8_UMX8_TP , bool UNIT_MX8 = false
+#define LF_FP8_UMX8_CALL <UNIT_MX8>
+#else
+#define LF_FP8_UMX8_TP
+#define LF_FP8_UMX8_CALL
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204
+#define LF_P8_DEVICE 1
 __device__ __forceinline__ void mma8fLegacy(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+#if LF_FP8PAIR_ENABLE_UMX8_TP && !LF_SM12_MX8_UNIT_MMA
+template <bool UNIT_MX8 = false>
+__device__ __forceinline__ void mma8f(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+  if constexpr (UNIT_MX8) {
+    asm volatile("{\n .reg .b32 s;\n mov.b32 s, 0x7F7F;\n "
+                 "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, s, {0,0}, s, {0,0};\n}"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    return;
+  }
+#endif
+  mma8fLegacy(c, a, b0, b1);
+}
+#else
 __device__ __forceinline__ void mma8f(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
   asm volatile("{\n .reg .b32 s;\n mov.b32 s, 0x7F7F;\n "
@@ -65,6 +91,7 @@ __device__ __forceinline__ void mma8f(float* c, const uint32_t* a, uint32_t b0, 
   mma8fLegacy(c, a, b0, b1);
 #endif
 }
+#endif
 #else
 #define LF_P8_DEVICE 0
 #endif
@@ -207,7 +234,7 @@ __device__ __forceinline__ void ldA8(uint32_t* xa, const unsigned char* Xs, int 
   ldsm4(xa, Xs + swx8(r0 + (lane & 15), ks * 32 + (lane >> 4) * 16));
 }
 
-template <int WARPS, class PT>
+template <int WARPS, class PT LF_FP8_UMX8_TP>
 __global__ void __launch_bounds__(WARPS * 32, WARPS == 8 ? 2 : 3) gridIn8K(const float* __restrict__ pair, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const F8* __restrict__ W8, float alpha, half* __restrict__ out, int n, size_t q0,
     size_t rows, bool tr, const F8* __restrict__ Wb8, float alphaB, half* __restrict__ bias, int heads, int stride, bool swap,
@@ -287,7 +314,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 8 ? 2 : 3) gridIn8K(const
       for (int n2 = 0; n2 < NC / 16; ++n2) {
         uint32_t fb[4];
         ldB8(fb, w, n2 * 16, ks, lane);
-        mma8f(acc[2 * n2], xa[ks], fb[0], fb[1]); mma8f(acc[2 * n2 + 1], xa[ks], fb[2], fb[3]);
+        mma8f LF_FP8_UMX8_CALL(acc[2 * n2], xa[ks], fb[0], fb[1]); mma8f LF_FP8_UMX8_CALL(acc[2 * n2 + 1], xa[ks], fb[2], fb[3]);
       }
     }
 #pragma unroll
@@ -355,8 +382,8 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 8 ? 2 : 3) gridIn8K(const
     for (int ks = 0; ks < KS; ++ks) {
       uint32_t fb[4];
       ldB8(fb, Wbs, 0, ks, lane);
-      mma8f(acc[0], xa[ks], fb[0], fb[1]);
-      if (heads > 8) mma8f(acc[1], xa[ks], fb[2], fb[3]);
+      mma8f LF_FP8_UMX8_CALL(acc[0], xa[ks], fb[0], fb[1]);
+      if (heads > 8) mma8f LF_FP8_UMX8_CALL(acc[1], xa[ks], fb[2], fb[3]);
     }
     if (swap == tr) {
       half* Ys = YsBase + warp * 16 * 20;
@@ -411,7 +438,7 @@ template <int WM, int WN, int MT, int NT2, int KC, int ST> constexpr int tp8Smem
   const int st = ST * (WM * MT * 16 + WN * NT2 * 16) * KC, y = WM * WN * MT * 16 * NT2 * 32;
   return st > y ? st : y;
 }
-template <int WM, int WN, int MT, int NT2, int KC, int ST, int MINB>
+template <int WM, int WN, int MT, int NT2, int KC, int ST, int MINB LF_FP8_UMX8_TP>
 __global__ void __launch_bounds__(WM * WN * 32, MINB) triProd8K(const F8* __restrict__ a, const F8* __restrict__ b, __nv_bfloat16* __restrict__ p,
     int np, int ld, size_t csA, int ldC, size_t csC, float alpha, int tm, int tn, int tilesM, int tilesN) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -471,7 +498,7 @@ __global__ void __launch_bounds__(WM * WN * 32, MINB) triProd8K(const F8* __rest
           uint32_t f[4];
           f8k::ldsm4(f, B + sw(c0 + n2 * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 32 + ((lane >> 3) & 1) * 16));
 #pragma unroll
-          for (int mt = 0; mt < MT; ++mt) { mma8f(acc[mt][2 * n2], xa[mt], f[0], f[1]); mma8f(acc[mt][2 * n2 + 1], xa[mt], f[2], f[3]); }
+          for (int mt = 0; mt < MT; ++mt) { mma8f LF_FP8_UMX8_CALL(acc[mt][2 * n2], xa[mt], f[0], f[1]); mma8f LF_FP8_UMX8_CALL(acc[mt][2 * n2 + 1], xa[mt], f[2], f[3]); }
         }
       }
     }
@@ -500,7 +527,7 @@ __global__ void __launch_bounds__(WM * WN * 32, MINB) triProd8K(const F8* __rest
 #endif
 }
 
-template <class PT, class T2, bool BIAS = true>
+template <class PT, class T2, bool BIAS = true LF_FP8_UMX8_TP>
 __global__ void __launch_bounds__(128, 4) triIn8K(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ Wt8, float alpha,
     F8* __restrict__ a, F8* __restrict__ b, T2* __restrict__ t2, int n, int np, size_t cs,
@@ -582,8 +609,8 @@ __global__ void __launch_bounds__(128, 4) triIn8K(const float* __restrict__ pair
       ldB8(f0, w0, 0, ks, lane); ldB8(f1, w1, 0, ks, lane);
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
-        mma8f(p[mt][0], xa[mt][ks], f0[0], f0[1]); mma8f(p[mt][1], xa[mt][ks], f0[2], f0[3]);
-        mma8f(q[mt][0], xa[mt][ks], f1[0], f1[1]); mma8f(q[mt][1], xa[mt][ks], f1[2], f1[3]);
+        mma8f LF_FP8_UMX8_CALL(p[mt][0], xa[mt][ks], f0[0], f0[1]); mma8f LF_FP8_UMX8_CALL(p[mt][1], xa[mt][ks], f0[2], f0[3]);
+        mma8f LF_FP8_UMX8_CALL(q[mt][0], xa[mt][ks], f1[0], f1[1]); mma8f LF_FP8_UMX8_CALL(q[mt][1], xa[mt][ks], f1[2], f1[3]);
       }
     }
 #pragma unroll
@@ -690,7 +717,7 @@ __global__ void __launch_bounds__(128, 4) triIn8K(const float* __restrict__ pair
 // 32 columns a pass. WM row tiles of 16 (2 WM warps).
 constexpr float MID_SCALE = 8.f;      // (= f8m::MID_SCALE)
 constexpr int PT8_NC = 32;
-template <int WM, class PT, bool SWIGLU = false>
+template <int WM, class PT, bool SWIGLU = false LF_FP8_UMX8_TP>
 __global__ void __launch_bounds__(WM * 64, WM == 4 ? 2 : 1) pairTransition8K(float* __restrict__ xf, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const F8* __restrict__ W1t, const void* __restrict__ W2p, size_t rows, int I,
     const float* __restrict__ b1, const float* __restrict__ b2, float s1, float s2) {
@@ -763,10 +790,10 @@ __global__ void __launch_bounds__(WM * 64, WM == 4 ? 2 : 1) pairTransition8K(flo
     for (int ks = 0; ks < KS; ++ks) {            // this warp's 16 of the chunk's 32 columns
       uint32_t fb[4];
       ldB8(fb, a, wn * 16, ks, lane);
-      mma8f(ha[0], xa[ks], fb[0], fb[1]); mma8f(ha[1], xa[ks], fb[2], fb[3]);
+      mma8f LF_FP8_UMX8_CALL(ha[0], xa[ks], fb[0], fb[1]); mma8f LF_FP8_UMX8_CALL(ha[1], xa[ks], fb[2], fb[3]);
       if constexpr (SWIGLU) {
         ldB8(fb, a + NC * C, wn * 16, ks, lane);
-        mma8f(hb[0], xa[ks], fb[0], fb[1]); mma8f(hb[1], xa[ks], fb[2], fb[3]);
+        mma8f LF_FP8_UMX8_CALL(hb[0], xa[ks], fb[0], fb[1]); mma8f LF_FP8_UMX8_CALL(hb[1], xa[ks], fb[2], fb[3]);
       }
     }
     auto gate = [&](int nt, int e, float bb) {
@@ -810,7 +837,7 @@ __global__ void __launch_bounds__(WM * 64, WM == 4 ? 2 : 1) pairTransition8K(flo
       for (int et = 0; et < NTO; et += 2) {
         uint32_t vb[4];
         ldsm4(vb, w2 + swH(wn * (C / 2) + et * 8 + (lane & 7) + ((lane >> 4) << 3), ((lane >> 3) & 1) * 16));
-        mma8f(acc[et], pa, vb[0], vb[1]); mma8f(acc[et + 1], pa, vb[2], vb[3]);
+        mma8f LF_FP8_UMX8_CALL(acc[et], pa, vb[0], vb[1]); mma8f LF_FP8_UMX8_CALL(acc[et + 1], pa, vb[2], vb[3]);
       }
     }
   }
