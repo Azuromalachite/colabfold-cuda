@@ -1609,7 +1609,7 @@ inline size_t& diffE8ResidentBytes() {
   (void)hook;
   return bytes;
 }
-// Ada --approx: the maximum is unchanged by a plain transpose. Pack straight from
+// SM89/120 --approx: the maximum is unchanged by a plain transpose. Pack straight from
 // the source instead of retaining an f16 K-major copy alongside each e4m3 weight.
 #ifndef LF_DIFF_E8_DIRECT
 #define LF_DIFF_E8_DIRECT 1
@@ -6441,7 +6441,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
 #endif
         ((!noRes && C == 768) ? (size_t)(anyUp ? 3 : 2) * I * C : 0) +
         ((I == 1536) ? (size_t)I * C : 0);
-    // The permuted output and down packs are Hopper-only. Ada uses the plain layout for all four.
+    // The permuted output and down packs are Hopper-only. SM89/120 use the plain layout for all four.
     const size_t stepW8Total = diffE8Lt() ? denW8Bytes((size_t)tc.nblocks * w8PerBlk, directDenW8(false)) : 0;
     const size_t stepW8Res = diffE8ResidentBytes();
     const size_t stepW8 = stepW8Total > stepW8Res ? stepW8Total - stepW8Res : 0;
@@ -7887,7 +7887,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       // 🔴 (directDenW8: sm_89 with --fp8 --approx, and a packer that keeps nothing by its source's address - the turned copy is scratch,
       //  one address for every block. Nothing here reads fl90::PV_HACC_OFF: a redone seed takes the same form. qkvHadRowsE8K reads the
       //  row as half: T is asked here too, whatever encloses this line)
-      qkvHad89 = std::is_same_v<T, half> && qkv8 && QKV_HAD256_SM89_MODEL && directDenW8(false) && !noResidual && !qkvOnly;
+      // SM120 shares the direct weight packer, but not the Ada rotation.
+      qkvHad89 = std::is_same_v<T, half> && qkv8 && QKV_HAD256_SM89_MODEL && ccOf() == 89 &&
+                 directDenW8(false) && !noResidual && !qkvOnly;
 #endif
       // Hybrid FP16 Q/K + per-row/col E4M3 V/G via 144x192 warp-specialized persistent kernel (M > 1344)
       // and token-grid 8-channel dual AdaLN writer beats full-FP16 persistent QKV across L=400..1400.
