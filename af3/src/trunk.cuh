@@ -492,12 +492,24 @@ __global__ void msaEmbedK(const int* rows, const float* deletion, const float* W
 #define LF_MOL1_MSA_NARROW 0
 #endif
 
+// Reuse only the two projections of the fixed target. Every recycle still updates the pair.
+#ifndef LF_EMBED_LR_REUSE
+#define LF_EMBED_LR_REUSE 0
+#endif
+#if LF_EMBED_LR_REUSE != 0 && LF_EMBED_LR_REUSE != 1
+#error "LF_EMBED_LR_REUSE must be 0 or 1"
+#endif
+
 // CHAI_MSA_DEPTH is defined in deep_msa_plan.h.
 struct Trunk {
   int n, S;                 // tokens, MSA rows used
   int C, Cs, Cm, F;         // pair, single, msa channels, target-feature width
   float *pair, *single, *msa, *targetFeat, *pairMask, *seqMask, *msaMask;
   float *prevPair, *prevSingle;
+#if LF_EMBED_LR_REUSE && !defined(LF_SCRATCH_PROOF)
+  const float* embedLR = nullptr;
+  uint64_t embedLRRelease = 0;
+#endif
   bool inPlaceRecycle = false;         // the recycled pair is t.pair (makeTrunk)
   bool prevRow = false;                // t.prevPair is one zero row (prevPairOneRow)
   bool p16 = false;                    // t.pair and t.prevPair hold bf16 (usePair16): AF3's own activation precision
@@ -1412,15 +1424,34 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   float* lr = scratch<float>("emb.lr", 2 * (size_t)n * C);
   float* left = lr;
   float* right = lr + (size_t)n * C;
-  // the pair from target_feat (AF3), or from s_init = target_feat's single projection (OpenDDE)
-  const float* pairSource = t.targetFeat; int sourceWidth = t.F;
-  if (M.flag("trunk.dialect.pairInitFromSingle")) {
-    float* sInit = scratch<float>("emb.sInit", (size_t)n * t.Cs);
-    linear<float, float>(t.targetFeat, sInit, n, t.F, t.Cs, E + "singleActivations");
-    pairSource = sInit; sourceWidth = t.Cs;
+#if LF_EMBED_LR_REUSE && !defined(LF_SCRATCH_PROOF)
+  // Only pass zero can furnish the data. A capture can consume it, never establish it.
+  // A returned allocation can come back at the very same address. Shared slots can be
+  // overwritten without any release. Neither can carry these planes across recycles.
+  const bool ownLR = !SCRATCH_NS && !SCRATCH_TALLY && !SCRATCH_DIRECT && !sharded(t) &&
+      !shortPair(pairs, C) && !sharedFamily("emb.lr", 2 * (size_t)n * C * sizeof(float));
+  if (t.pass == 0) t.embedLR = nullptr;
+  const bool haveLR = ownLR && t.pass > 0 && t.embedLR == lr && t.embedLRRelease == SCRATCH_RELEASES;
+#else
+  constexpr bool haveLR = false;
+#endif
+  if (!haveLR) {
+    // the pair from target_feat (AF3), or from s_init = target_feat's single projection (OpenDDE)
+    const float* pairSource = t.targetFeat; int sourceWidth = t.F;
+    if (M.flag("trunk.dialect.pairInitFromSingle")) {
+      float* sInit = scratch<float>("emb.sInit", (size_t)n * t.Cs);
+      linear<float, float>(t.targetFeat, sInit, n, t.F, t.Cs, E + "singleActivations");
+      pairSource = sInit; sourceWidth = t.Cs;
+    }
+    linear<float, float>(pairSource, left, n, sourceWidth, C, E + "leftSingle");
+    linear<float, float>(pairSource, right, n, sourceWidth, C, E + "rightSingle");
+#if LF_EMBED_LR_REUSE && !defined(LF_SCRATCH_PROOF)
+    if (ownLR && t.pass == 0 && !capturingNow()) {
+      t.embedLR = lr;
+      t.embedLRRelease = SCRATCH_RELEASES;
+    }
+#endif
   }
-  linear<float, float>(pairSource, left, n, sourceWidth, C, E + "leftSingle");
-  linear<float, float>(pairSource, right, n, sourceWidth, C, E + "rightSingle");
   const bool chai = M.flag("trunk.dialect.recycleFromInit");
   const size_t hp = heldPairs(t), hf = heldFirst(t);      // (the whole pair, or a sharded pair's held rows)
   float* base = pairBase(t);
