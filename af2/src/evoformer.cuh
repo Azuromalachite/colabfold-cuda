@@ -2976,23 +2976,10 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
 #error "LF_AF2_OPM_L2BI_SM12 must be 0 or 1"
 #endif
     const bool directOut = ccOf() >= 80;
-    static const bool l2HoldsBlock = [] { int d, l2; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, d)); return l2 >= (96 << 20); }();
-    size_t budget = directOut && !l2HoldsBlock && roomFor(((size_t)256 << 20) * 2, {"fopm.P"}) ? (size_t)256 << 20 : (size_t)64 << 20;
-#if LF_AF2_OPM_L2BI_SM12
-    const bool l2Bi12 = directOut && l2HoldsBlock && O == 32 && !LF_FP8_EMULATE &&
-                        (ccOf() == 120 || ccOf() == 121) && (fp8Tensor() || fp8TriHopper());
-    if (l2Bi12) {
-      int d = 0, l2 = 0;
-      if (cudaGetDevice(&d) == cudaSuccess && cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, d) == cudaSuccess && l2 >= (96 << 20)) {
-        const size_t l2Target = ((size_t)l2 * 11u / 16u) / sizeof(half);
-        if (l2Target < budget) budget = l2Target;
-      } else { (void)cudaGetLastError(); }
-    }
-#endif
+    static const int l2Bytes = [] { int d, l2; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, d)); return l2; }();
+    const bool l2HoldsBlock = l2Bytes >= (96 << 20);
+    const size_t budget = directOut && !l2HoldsBlock && roomFor(((size_t)256 << 20) * 2, {"fopm.P"}) ? (size_t)256 << 20 : (size_t)64 << 20;
     int Bi = (int)std::max<size_t>(1, std::min<size_t>(L, budget / per));
-#if LF_AF2_OPM_L2BI_SM12
-    if (l2Bi12 && Bi < L && Bi >= 4) Bi &= ~3;
-#endif
     // the sum over the rows scaled by 2^-k - exact, as a power of two is - so it fits float16, and opmAddK scales it back:
     // unscaled, 7GYV's alignment at 1,945 extra rows overflowed it and NaN'd the fold (ColabFold's 512:5120 asks 5,120).
     // 2^k the row count / 64: the largest entry there was ~34 a row, so ~2,200 scaled, and the small ones stay clear of
@@ -3029,6 +3016,21 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
                           PH(Op + "/output_w", blk), P(Op + "/output_b", blk),
                           norm, t.pair, L, rowsN, O))
       return;
+#endif
+#if LF_AF2_OPM_L2BI_SM12 && LF_AF2_FP8GEMM12
+    // Osyden #2324. Cap the product tile and align its interior M dimension to 128.
+    // runOpmF16 declines chunks below four rows. Do not introduce, move or remove a cuBLASLt tail.
+    if (l2HoldsBlock && O == 32 && !LF_FP8_EMULATE && (ccOf() == 120 || ccOf() == 121) &&
+        (fp8Tensor() || fp8TriHopper()) && (af2fp8gemm12::readyMask() & af2fp8gemm12::READY_48K)) {
+      const size_t cap = (size_t)l2Bytes * 11 / 16 / sizeof(half);
+      const int limit = (int)std::min<size_t>(Bi, cap / per);
+      if (limit < L && limit >= 4) {
+        const int aligned = limit & ~3;
+        const int oldLast = 1 + (L - 1) % Bi;
+        const int newLast = 1 + (L - 1) % aligned;
+        if (oldLast == newLast || (oldLast >= 4 && newLast >= 4)) Bi = aligned;
+      }
+    }
 #endif
     half* Pm = scratch<half>("fopm.P", (size_t)Bi * per);
     // FP8 where the card has FP8 tensor instructions (fp8Tensor): both operands e4m3 over the rows padded to 16. From
