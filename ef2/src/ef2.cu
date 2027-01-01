@@ -31,6 +31,9 @@
 #include <thread>
 #include "../../cpp/featurise/standalone_api.h"
 #include "../../cpp/featurise/run_flags.h"
+#ifndef LF_MATHMODE_PEDANTIC
+#define LF_MATHMODE_PEDANTIC 0      // control for the whole cuBLAS handle, with FAST unchanged
+#endif
 #ifndef LF_EF2_STATS8
 #define LF_EF2_STATS8 1      // (fused256.cuh: the A100's 256-channel triangle output, its statistics read bank by bank)
 #endif
@@ -261,7 +264,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   auto say = [&](const char* fmt, auto... v) { if (!warm && mg::RANK == 0) printf(fmt, v...); };
   // --mem: device memory in use at each phase boundary (common.cuh's report, with the largest holders)
   auto mem = [&](const char* at) { if (!warm) memReport(at); };
-  CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
+  CB(cublasSetMathMode(H, FAST && !LF_MATHMODE_PEDANTIC ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
   int T = (int)M.meta("meta/tokens");
   if (T < 1) { fprintf(stderr, "invalid token count %d\n", T); return 1; }
   prodCalState().reset();

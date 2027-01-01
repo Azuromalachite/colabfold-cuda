@@ -191,6 +191,14 @@ MLP in [`lmPairRows`](../ef2/src/shim.cuh), the
 [denoiser matrix products](../ef2/src/diffusion.cuh). With
 `LF_EF2_SHIM_FUSE=1`, the reference still projects each state separately.
 
+To reproduce the handle-only control, build `cf-ef2` with
+`--define=LF_MATHMODE_PEDANTIC=1` and use the usual default precision.
+Omitting the definition or setting it to zero keeps the normal setting.
+`--f32` selects pedantic math in either build. The probe changes the main
+handle for the whole fold. The [sampler](../ef2/src/sampler.cuh) also
+copies its mode to other handles. A difference can come from more than
+one operation.
+
 In [HOMIE’s experiment](https://github.com/sokrypton/colabfold-cuda/pull/2266)
 on one 394-token input with `ef2-fast-600m` on SM89, the final coordinates
 differed by 1.1364 Å RMSD between default and reference. Changing only the
