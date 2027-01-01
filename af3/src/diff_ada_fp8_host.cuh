@@ -109,7 +109,10 @@ inline bool eligibleBase(int cc, bool fp8Ok, bool approx, bool denoiser16,
 
 #if LF_DIFF_NORES_ADA_APPROX
 inline bool approxFfwOnly(bool approx) {
-  return approx && DIFF_E8_ADA_MODEL && M.flag("diffusion.transformer.noResidual");
+  // #2325 compares dense level 2 only. Keep both the load-time pack and
+  // the per-block lookup out of the other modes and the 16-bit ablation.
+  return LF_DIFF_E8 && approx && proc().approx == 2 && !sparseAllowed() &&
+         DIFF_E8_ADA_MODEL && ccOf() == 89 && M.flag("diffusion.transformer.noResidual");
 }
 #endif
 
