@@ -1208,6 +1208,10 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
 #else
 ;
 #endif
+#if LF_BILINEAR_QK_D32 != 0 && LF_OWN(0) && LF_KSHARD_EXPLICIT && LF_KSHARD_HALF1
+// (opt-in, so no list in kshard_forms names it)
+template __global__ void gin256F16W128K<6, false, true>(const __grid_constant__ Q16Params);
+#endif
 
 #if LF_Q16_BYTES
 inline LF_TLS bool Q8_WRITTEN = false;      // (gridIn256F16's last launch stored its queries and gates as bytes: its caller tells flash90, Q_BYTES)

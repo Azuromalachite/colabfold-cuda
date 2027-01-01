@@ -930,8 +930,18 @@ link_models() {
   no_demangle=(-Xlinker --no-demangle)      # (nvcc and g++ both take -Xlinker)
   if LC_ALL=C link_once > "$retry_dir/link" 2>&1; then return 0; fi
   no_demangle=()
-  python3 "$here/dev/model_build.py" stubs "$models" "$retry_dir/link" "$retry_dir/without.cpp" "$here" &&
-    g++ -O1 -c "$retry_dir/without.cpp" -o "$stub" || { tail -n 30 "$retry_dir/link"; return 1; }
+  local -a saved=("$retry_dir"/[0-9]*)
+  if ! python3 "$here/dev/model_build.py" stubs "$models" "$retry_dir/link" "$retry_dir/without.cpp" "$here"; then
+    # (a kernel form that an opt-in switch asks for and no list names: its part in full, as in a build for every model)
+    [ -s "$retry_dir/without.cpp.missing" ] && [ -f "${saved[0]-}" ] || { tail -n 30 "$retry_dir/link"; return 1; }
+    mv -f -- "$retry_dir/without.cpp.missing" "$retry_dir/link"
+    retry_shards || { tail -n 30 "$retry_dir/link"; return 1; }
+    no_demangle=(-Xlinker --no-demangle)
+    if LC_ALL=C link_once > "$retry_dir/link" 2>&1; then return 0; fi
+    no_demangle=()
+    python3 "$here/dev/model_build.py" stubs "$models" "$retry_dir/link" "$retry_dir/without.cpp" "$here" || { tail -n 30 "$retry_dir/link"; return 1; }
+  fi
+  g++ -O1 -c "$retry_dir/without.cpp" -o "$stub" || return 1
   objs+=("$stub")
   link_once
 }

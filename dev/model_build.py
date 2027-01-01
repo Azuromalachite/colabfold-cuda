@@ -245,6 +245,9 @@ def stubs(names, log, out, root):
     plain = subprocess.run(['c++filt'], input='\n'.join(syms), capture_output=True, text=True, check=True).stdout.splitlines() if syms else []
     omitted = _omitted_texts(names, root)
     data = [p for p in plain if '(' not in p or not expected(p, names, omitted)]      # (a variable cannot be replaced by a stop)
+    if data and not other:      # (for build.sh, which then compiles the parts that hold them in full)
+        with open(out + '.missing', 'w') as f:
+            f.writelines(f"undefined reference to `{p}'\n" for p in data)
     if not syms or other or data:
         print('the link failed for another reason' if not syms and not other else 'missing, and not left out on purpose: ' + ', '.join((other + data)[:5]), file=sys.stderr)
         return 1
