@@ -2389,7 +2389,7 @@ Batch 70 and Batch 71 folded the same inputs, and the output files were compared
 | A10, folds | 39 | 0 | none |
 | A10, BioEmu-2, 1 and 5 samples | 8 | 0 | none |
 | Two H100s, `--gpus=2` | 16 | 0 | none |
-| A100, folds, BioEmu-2 and low memory | 86 | 0 | none |
+| A100, folds, BioEmu-2 and low memory | 85 | 0 | 1: Boltz-2 at 1,000 tokens with `--memory=8` |
 
 The L40S, B200, RTX PRO 6000, A10 and A100 rows and the H100 rows with more inputs, `--f32` and two cards ran on a build before the `cf-af2` fix. The fix changes 16 kernels, all in `cf-af2` for the H100, and the ColabFold row repeats the two ColabFold folds that stopped without it.
 
