@@ -471,6 +471,12 @@ gatedAddAdaLnTokDualMxK(float* __restrict__ act, const half* __restrict__ y, con
   __trap();
 #endif
 }
+#if defined(LF_KSHARD_EXPLICIT) && LF_KSHARD_EXPLICIT
+template __global__ void gatedAddAdaLnTokDualMxK<5, false>(
+    float*, const half*, const half*, int, const half*, const half*, int,
+    half*, const half*, const half*, const half*, const half*,
+    uint8_t*, uint32_t*, uint8_t*, uint32_t*, uint32_t*, int, size_t);
+#endif
 #else
 ;
 #endif
@@ -485,7 +491,7 @@ inline bool dualReadyCached() {
   const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
   if (!swapped) (void)cudaGetLastError();
   cudaFuncAttributes a5{};
-  bool ok = (cudaFuncGetAttributes(&a5, gatedAddAdaLnTokDualMxK<5>) == cudaSuccess &&
+  bool ok = (cudaFuncGetAttributes(&a5, gatedAddAdaLnTokDualMxK<5, false>) == cudaSuccess &&
              (a5.ptxVersion == 120 || a5.ptxVersion == 121));
   if (!ok) (void)cudaGetLastError();
   if (swapped) {
