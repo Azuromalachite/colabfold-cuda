@@ -13,7 +13,7 @@ predicted protein PDB.
 
 ## Quick start
 
-`cf-af2` links the relax in when it is built (`./build.sh` at the top of the checkout). `omm-relax` is built by hand
+`cf-af2` links the relax in when it is built (`bash build.sh af2` at the top of the checkout). `omm-relax` is built by hand
 (`-arch=native` builds for this machine's GPU; or give a compute capability, `-arch=sm_80` for an A100):
 
 ```
