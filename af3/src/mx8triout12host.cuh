@@ -83,8 +83,8 @@ inline const Packed* packedWeights(const half* Wout, int C, unsigned* ovf) {
     FORGET_HOOKS.push_back([] {
       CaptureRelaxed scope;
       for (auto& [k, v] : cache) {
-        if (v.w8) CK(cudaFree(v.w8));
-        if (v.sfW) CK(cudaFree(v.sfW));
+        if (v.w8) CK(lfFree(v.w8));
+        if (v.sfW) CK(lfFree(v.sfW));
       }
       cache.clear();
     });
@@ -102,8 +102,8 @@ inline const Packed* packedWeights(const half* Wout, int C, unsigned* ovf) {
   CK(keptMalloc(&p.sfW, sfBytes));
   if (!encodeWeightMap(&p.tmW, p.w8, C)) {
     CaptureRelaxed scope;
-    CK(cudaFree(p.w8));
-    CK(cudaFree(p.sfW));
+    CK(lfFree(p.w8));
+    CK(lfFree(p.sfW));
     return nullptr;
   }
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;

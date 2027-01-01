@@ -45,10 +45,10 @@ inline const Packed1P* weights1P(const std::string& key, const half* W1, const h
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
       for (auto& [k, p] : cache) {
-        if (p.w1_8) CK(cudaFree(p.w1_8));
-        if (p.sf1)  CK(cudaFree(p.sf1));
-        if (p.w2_8) CK(cudaFree(p.w2_8));
-        if (p.sf2)  CK(cudaFree(p.sf2));
+        if (p.w1_8) CK(lfFree(p.w1_8));
+        if (p.sf1)  CK(lfFree(p.sf1));
+        if (p.w2_8) CK(lfFree(p.w2_8));
+        if (p.sf2)  CK(lfFree(p.sf2));
       }
       cache.clear();
     });
@@ -59,10 +59,10 @@ inline const Packed1P* weights1P(const std::string& key, const half* W1, const h
     return &it->second;
   CaptureRelaxed scope;  // PLUMB law: packing first met inside CUDA Graph capture relaxes thread capture mode safely
   if (it != cache.end()) {
-    if (it->second.w1_8) CK(cudaFree(it->second.w1_8));
-    if (it->second.sf1)  CK(cudaFree(it->second.sf1));
-    if (it->second.w2_8) CK(cudaFree(it->second.w2_8));
-    if (it->second.sf2)  CK(cudaFree(it->second.sf2));
+    if (it->second.w1_8) CK(lfFree(it->second.w1_8));
+    if (it->second.sf1)  CK(lfFree(it->second.sf1));
+    if (it->second.w2_8) CK(lfFree(it->second.w2_8));
+    if (it->second.sf2)  CK(lfFree(it->second.sf2));
     cache.erase(it);
   }
   Packed1P e;
@@ -91,10 +91,10 @@ inline const Packed2P* weights2P(const std::string& key, const half* W1, const h
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
       for (auto& [k, p] : cache) {
-        if (p.w1_8) CK(cudaFree(p.w1_8));
-        if (p.sf1)  CK(cudaFree(p.sf1));
-        if (p.w2_8) CK(cudaFree(p.w2_8));
-        if (p.sf2)  CK(cudaFree(p.sf2));
+        if (p.w1_8) CK(lfFree(p.w1_8));
+        if (p.sf1)  CK(lfFree(p.sf1));
+        if (p.w2_8) CK(lfFree(p.w2_8));
+        if (p.sf2)  CK(lfFree(p.sf2));
       }
       cache.clear();
     });
@@ -105,10 +105,10 @@ inline const Packed2P* weights2P(const std::string& key, const half* W1, const h
     return &it->second;
   CaptureRelaxed scope;
   if (it != cache.end()) {
-    if (it->second.w1_8) CK(cudaFree(it->second.w1_8));
-    if (it->second.sf1)  CK(cudaFree(it->second.sf1));
-    if (it->second.w2_8) CK(cudaFree(it->second.w2_8));
-    if (it->second.sf2)  CK(cudaFree(it->second.sf2));
+    if (it->second.w1_8) CK(lfFree(it->second.w1_8));
+    if (it->second.sf1)  CK(lfFree(it->second.sf1));
+    if (it->second.w2_8) CK(lfFree(it->second.w2_8));
+    if (it->second.sf2)  CK(lfFree(it->second.sf2));
     cache.erase(it);
   }
   Packed2P e;

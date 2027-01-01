@@ -2786,8 +2786,8 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   }
   bool after = M.flag("trunk.dialect.opmBiasAfterNorm");
   auto getOpmW8 = [&](const half* weight, const uint8_t*& w8Ptr, float& w8Sc) -> bool {
-    static std::map<const half*, std::pair<uint8_t*, float>> opmW8Cache;
-    static const bool hook = (FORGET_HOOKS.push_back([] { opmW8Cache.clear(); }), true);
+    static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> opmW8Cache;
+    static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { opmW8Cache.clear(); }), true);
     (void)hook;
     auto itW = opmW8Cache.find(weight);
     if (itW != opmW8Cache.end()) {

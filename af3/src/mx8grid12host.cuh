@@ -92,8 +92,8 @@ inline const Packed* packedWeights(const std::string& key, const half* W, int K,
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
       for (auto& [k, v] : cache) {
-        if (v.w8) CK(cudaFree(v.w8));
-        if (v.sfW) CK(cudaFree(v.sfW));
+        if (v.w8) CK(lfFree(v.w8));
+        if (v.sfW) CK(lfFree(v.sfW));
       }
       cache.clear();
     });
@@ -104,8 +104,8 @@ inline const Packed* packedWeights(const std::string& key, const half* W, int K,
     return &it->second;
   if (it != cache.end()) {
     CaptureRelaxed scope;
-    if (it->second.w8) CK(cudaFree(it->second.w8));
-    if (it->second.sfW) CK(cudaFree(it->second.sfW));
+    if (it->second.w8) CK(lfFree(it->second.w8));
+    if (it->second.sfW) CK(lfFree(it->second.sfW));
     cache.erase(it);
   }
   const int nT = (N + 127) >> 7;
@@ -116,8 +116,8 @@ inline const Packed* packedWeights(const std::string& key, const half* W, int K,
   CK(keptMalloc(&p.sfW, (size_t)nT * (size_t)nk64 * 128 * sizeof(uint16_t)));
   if (!encodeWeightMap(&p.tmW, p.w8, K, N)) {
     CaptureRelaxed scope;
-    CK(cudaFree(p.w8));
-    CK(cudaFree(p.sfW));
+    CK(lfFree(p.w8));
+    CK(lfFree(p.sfW));
     return nullptr;
   }
 #if LF_MXFP8_GRID_1P256_SM12 || LF_MXFP8_GRID_1PWIDE_SM12
@@ -380,7 +380,7 @@ inline const PackedBias* packedBiasWeights(const std::string& key, const half* W
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
       for (auto& [k, v] : cache) {
-        if (v.wbT) CK(cudaFree(v.wbT));
+        if (v.wbT) CK(lfFree(v.wbT));
       }
       cache.clear();
     });
@@ -391,7 +391,7 @@ inline const PackedBias* packedBiasWeights(const std::string& key, const half* W
     return &it->second;
   if (it != cache.end()) {
     CaptureRelaxed scope;
-    if (it->second.wbT) CK(cudaFree(it->second.wbT));
+    if (it->second.wbT) CK(lfFree(it->second.wbT));
     cache.erase(it);
   }
   const int hPad = heads <= 4 ? 4 : (heads <= 8 ? 8 : (heads <= 12 ? 12 : 16));

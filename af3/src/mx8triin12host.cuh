@@ -65,8 +65,8 @@ inline const Packed* packedWeights(const std::string& key, const half* Wp, const
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
       for (auto& [k, v] : cache) {
-        if (v.w8) CK(cudaFree(v.w8));
-        if (v.sfW) CK(cudaFree(v.sfW));
+        if (v.w8) CK(lfFree(v.w8));
+        if (v.sfW) CK(lfFree(v.sfW));
       }
       cache.clear();
     });
@@ -78,8 +78,8 @@ inline const Packed* packedWeights(const std::string& key, const half* Wp, const
     return &it->second;
   if (it != cache.end()) {
     CaptureRelaxed scope;
-    if (it->second.w8) CK(cudaFree(it->second.w8));
-    if (it->second.sfW) CK(cudaFree(it->second.sfW));
+    if (it->second.w8) CK(lfFree(it->second.w8));
+    if (it->second.sfW) CK(lfFree(it->second.sfW));
     cache.erase(it);
   }
   const int ntot = (C >> 5) + ((C + 127) >> 7);
@@ -94,8 +94,8 @@ inline const Packed* packedWeights(const std::string& key, const half* Wp, const
 #endif
   if (!encoded) {
     CaptureRelaxed scope;
-    CK(cudaFree(p.w8));
-    CK(cudaFree(p.sfW));
+    CK(lfFree(p.w8));
+    CK(lfFree(p.sfW));
     return nullptr;
   }
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
