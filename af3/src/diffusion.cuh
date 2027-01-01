@@ -7457,7 +7457,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   constexpr bool lowDown = false;
 #endif
   const diffi8::AdaShape i8Shape{tc.nblocks, perSuper, C, Wd, I, prows,
-      SCRATCH_DIRECT && !noResidual && C == 768 && diffE8Lt()};
+      SCRATCH_DIRECT && !noResidual && C == 768 && diffE8Lt()
+#if LF_DIFF_I8_ADA_APPROX_FIX
+      && ccOf() != 89
+#endif
+  };
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
   const bool useRht64G = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 2500 && (C & 127) == 0 && (Wd & 127) == 0 && (I & 127) == 0 &&
                          diff_rht64::active(LF_DIFF_I8_RHT64, lowDown);
@@ -7648,6 +7652,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const bool rope = M.flag("trunk.dialect.seqIndexRope");
     const bool blk16 = std::is_same_v<T, half> && !tok && !shardedQ && C == 768 && diffBlk16Active();
     bool useO8 = false, useO8Lt = false, qkvOnly = false, tokNoGateOk = false;
+#if LF_DIFF_I8_ADA_APPROX_FIX
+    const diffi8::PackedW* wOutI8 = nullptr;
+#endif
 #if LF_CHAI_QKV_NOGATE_SM80 && LF_DIFF_ATTN80 && defined(LF_AF3_MAIN_TU) && !defined(LF_EF2_BUILD)
     bool sm80NoGateOk = false;
 #endif
@@ -7662,10 +7669,18 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #define LF_DIFF_OUT_E8 1
 #endif
       const bool tokenAttention = !tok && !shardedQ && MASK_ALL_ONES && D == 48 && tc.stride % 8 == 0 && !FLASH_QHI && tk90::use(n, NS) && krows >= 64;
+#if LF_DIFF_I8_ADA_APPROX_FIX
+      if (useDiffI8 && !blk16 && ccOf() == 89 && diffE8Lt() && grows) {
+        wOutI8 = diffi8::prepareLinear(Wh(B + ".Transition2"), krows, Wd, C, at(o, Wd), i8O, at(att, C));
+      }
+#endif
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
       useO8Lt =
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
                 !useRht64 &&
+#endif
+#if LF_DIFF_I8_ADA_APPROX_FIX
+                !wOutI8 &&
 #endif
                 LF_DIFF_OUT_E8 && diffE8Lt() && (ccOf() == 120 || ccOf() == 121 || (LF_TOK2R_SM89 && ccOf() == 89)) &&
                 (!tc.biasIsE8 || ccOf() == 89) && !tok && !shardedQ && MASK_ALL_ONES &&
@@ -7673,6 +7688,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       useO8Lt =
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
                 !useRht64 &&
+#endif
+#if LF_DIFF_I8_ADA_APPROX_FIX
+                !wOutI8 &&
 #endif
                 LF_DIFF_OUT_E8 && diffE8Lt() && (ccOf() == 120 || ccOf() == 121 || (LF_TOK2R_SM89 && ccOf() == 89)) && !tc.biasIsE8 && !tok && !shardedQ && MASK_ALL_ONES &&
 #endif
@@ -8788,6 +8806,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!oDone && useRht64 && !blk16 &&
             diff_rht64::runLinear(at(o, Wd), rhtX8, rhtXSc, false, Wh(B + ".Transition2"), at(att, C), krows, Wd, C, ADA_RAW ? 2.f : 1.f)) oDone = true;
 #endif
+#if LF_DIFF_I8_ADA_APPROX_FIX
+        if (!oDone && wOutI8) {
+          diffi8::launchLinear(wOutI8, at(o, Wd), i8O, i8OSc, false, at(att, C), krows, Wd, C, ADA_RAW ? 2.f : 1.f);
+          oDone = true;
+        }
+#endif
         if (!oDone && useDiffI8 && !blk16 &&
             diffi8::runLinear(at(o, Wd), i8O, i8OSc, false, Wh(B + ".Transition2"), at(att, C), krows, Wd, C, ADA_RAW ? 2.f : 1.f))
           oDone = true;
@@ -8825,6 +8849,31 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       return planMx3;
     };
 #endif
+#if LF_DIFF_I8_ADA_APPROX_FIX
+    const diffi8::PackedW *wUpI8Pre = nullptr, *wDownI8Pre = nullptr;
+    bool upI8Fused3Pre = false;
+    bool takeI8Ffn = false;
+    if constexpr (std::is_same_v<T, half>) {
+      if (useDiffI8 && !blk16 && !noResidual && ccOf() == 89 && diffE8Lt() && grows) {
+        if (up) {
+          wUpI8Pre = diffi8::prepareUpSwiglu3(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
+          if (wUpI8Pre) upI8Fused3Pre = true;
+          else wUpI8Pre = diffi8::prepareLinear(Wh(w1), krows, C, 3 * I, at(tn, C), i8T, at(wide, (size_t)3 * I));
+        } else {
+          wUpI8Pre = diffi8::prepareUpSwiglu(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
+        }
+        if (wUpI8Pre) {
+          wDownI8Pre = diffi8::prepareLinear(Wh(B + ".ffwTransition2"), krows, I, C, at(gated, I), i8G, at(proj, C));
+        }
+        takeI8Ffn = (wUpI8Pre != nullptr && wDownI8Pre != nullptr);
+        if (!takeI8Ffn) {
+          wUpI8Pre = nullptr;
+          wDownI8Pre = nullptr;
+          upI8Fused3Pre = false;
+        }
+      }
+    }
+#endif
     if constexpr (std::is_same_v<T, half>) {
       const bool on = fp8Denoiser();
       const bool dOn = fp8Denoiser();
@@ -8832,6 +8881,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
           !useRht64 &&
+#endif
+#if LF_DIFF_I8_ADA_APPROX_FIX
+          !takeI8Ffn &&
 #endif
           (on || diffE8Lt()) && !tok && !noResidual && C == 768 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0) {
         uint8_t* tn8 = scratch<uint8_t>("dt.tn8", prows * C);
@@ -8879,6 +8931,27 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool tnI8Ready = noResidual ? nrTnI8Ready : false;
     bool upI8Fused3 = noResidual ? nrUpI8Fused3 : false;
     if constexpr (std::is_same_v<T, half>) {
+#if LF_DIFF_I8_ADA_APPROX_FIX
+      if (takeI8Ffn) {
+        wUpI8 = wUpI8Pre;
+        wDownI8 = wDownI8Pre;
+        upI8Fused3 = upI8Fused3Pre;
+      } else {
+        if (useDiffI8 && !blk16 && !up8 && grows && !(ccOf() == 89 && diffE8Lt() && !noResidual)) {
+          if (!noResidual) {
+            if (up) {
+              wUpI8 = diffi8::prepareUpSwiglu3(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
+              if (wUpI8) upI8Fused3 = true;
+              else wUpI8 = diffi8::prepareLinear(Wh(w1), krows, C, 3 * I, at(tn, C), i8T, at(wide, (size_t)3 * I));
+            } else {
+              wUpI8 = diffi8::prepareUpSwiglu(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
+            }
+          }
+        }
+        if (useDiffI8G && (!blk16 || lowDown) && !up8 && grows && !(ccOf() == 89 && diffE8Lt() && !noResidual))
+          wDownI8 = diffi8::prepareLinear(Wh(B + ".ffwTransition2"), krows, I, C, at(gated, I), i8G, at(proj, C), lowDown);
+      }
+#else
       if (useDiffI8 && !blk16 && !up8 && grows) {
         if (!noResidual) {
           if (up) {
@@ -8892,6 +8965,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       }
       if (useDiffI8G && (!blk16 || lowDown) && !up8 && grows)
         wDownI8 = diffi8::prepareLinear(Wh(B + ".ffwTransition2"), krows, I, C, at(gated, I), i8G, at(proj, C), lowDown);
+#endif
     }
 #if LF_DIFF16_ANY_SM80
     if (krows && !noResidual && !up8 && !oAdaFused) {
@@ -9196,6 +9270,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
             !useRht64G &&
+#endif
+#if LF_DIFF_I8_ADA_APPROX_FIX
+            !takeI8Ffn &&
 #endif
             (on || diffE8Lt()) && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
           const bool zy8 = dgemm90::zy8Takes((int)grows, I, C, proj);

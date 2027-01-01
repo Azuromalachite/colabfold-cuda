@@ -77,7 +77,12 @@ bool hasModelSlabs() {
 void setupModel(const std::string& m, bool haveWeights, bool fast) {
   DIFF_I8_ADA_MODEL = m == "openbind0" || m == "boltz2" || m == "opendde" || (LF_DIFF_I8_MOL1_ADA && m == "mol1");
   DIFF_E8_ADA_MODEL = m == "protenix2" || m == "rosettafold3";
+#if LF_DIFF_I8_ADA_APPROX_FIX == 2
+  DIFF_I8_ADA_APPROX = m == "boltz2" || m == "opendde" || (LF_DIFF_I8_MOL1_ADA && m == "mol1") ||
+                       (LF_DIFF_I8_ADA_APPROX_OB0 && !LF_DIFF_E8_OB0_SM89 && m == "openbind0");
+#else
   DIFF_I8_ADA_APPROX = m == "boltz2" || (LF_DIFF_I8_ADA_APPROX_OB0 && !LF_DIFF_E8_OB0_SM89 && m == "openbind0");
+#endif
   DIFF_E8LT_ADA_OFF = !LF_DIFF_E8_OB0_SM89 && m == "openbind0";
 #if LF_QKV_HAD256_SM89
   QKV_HAD256_SM89_MODEL = LF_QKV_HAD256_SM89 == 1 || m == "openbind0";

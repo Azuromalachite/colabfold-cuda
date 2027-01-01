@@ -94,6 +94,18 @@
 #ifndef LF_DIFF_I8_ALL
 #define LF_DIFF_I8_ALL 0
 #endif
+// Opt-in consumer-Ada (sm_89) --fp8 --approx fix: let prepared INT8 IMMA (660 TOPS) take
+// precedence over E4M3 cuBLASLt (330 TFLOPS) on Out and atomic Up+Down FFN pairs while
+// keeping diffE8Lt() intact for FG2R48_E8 and fallback safety.
+//   0 (default): off (0/0 SASS invariance)
+//   1          : Boltz-2 (existing DIFF_I8_ADA_APPROX models)
+//   2          : Boltz-2 + Mol-1/OpenDDE hybrid (keeps qkv8, upgrades Out/Up/Down to INT8)
+#ifndef LF_DIFF_I8_ADA_APPROX_FIX
+#define LF_DIFF_I8_ADA_APPROX_FIX 0
+#endif
+#if LF_DIFF_I8_ADA_APPROX_FIX < 0 || LF_DIFF_I8_ADA_APPROX_FIX > 2
+#error "LF_DIFF_I8_ADA_APPROX_FIX must be 0 (off), 1 (boltz2), or 2 (+mol1/opendde)"
+#endif
 
 #ifndef LF_DIFF_I8_V2
 #define LF_DIFF_I8_V2 1
@@ -1189,6 +1201,43 @@ inline bool prepareAda(const AdaShape& s) {
   if (capturingNow() || s.blocks <= 0 || s.perSuper <= 0 || s.C <= 0 || s.Wd <= 0 || s.I <= 0 ||
       (s.C & 127) || (s.Wd & 63) || (s.I & 63)) return false;
   auto& cache = weightCache();
+#if LF_DIFF_I8_ADA_APPROX_FIX
+  struct NamedNeed { std::string name; int K, N, mode; };
+  std::vector<NamedNeed> missingNames;
+  std::set<std::string> coldJoined;
+  size_t bytes = 0;
+  size_t coldHalfBytes = 0;
+  auto need = [&](const std::string& name, int K, int N, int mode = 0) {
+    auto whIt = WH.find(name);
+    if (whIt != WH.end()) {
+      const PackKey key(whIt->second, K, N, mode, mode ? s.I : 0, 0);
+      if (cache.count(key)) return;
+    } else if (CONCAT.count(name) && coldJoined.insert(name).second) {
+      coldHalfBytes += lenW(name) * sizeof(half);
+    }
+    missingNames.push_back({name, K, N, mode});
+    bytes += (size_t)N * (K + sizeof(float));
+  };
+  for (int b = 0; b < s.blocks; ++b) {
+    const std::string B = "diffusion.transformer.superBlocks." + std::to_string(b / s.perSuper) +
+                          ".blocks." + std::to_string(b % s.perSuper);
+    need(B + ".Transition2", s.Wd, s.C);
+    if (s.ffwE8) continue;
+    bool up;
+    const auto w1 = upGatedTransition1(B, s.C, s.I, up);
+    need(w1, s.C, (up ? 3 : 2) * s.I, up ? (LF_DIFF_I8_V2 ? 2 : 0) : 1);
+    need(B + ".ffwTransition2", s.I, s.C);
+  }
+  const size_t o = s.rows * s.Wd, t = s.rows * s.C, g = s.rows * s.I;
+  const size_t scratch = std::max((size_t)256 << 20, o + t + g + 3 * (s.rows + 16) * sizeof(float));
+  if (!roomFor(bytes + coldHalfBytes + scratch, { {"dt.i8o", o}, {"dt.i8t", t}, {"dt.i8g", g} })) return false;
+  std::vector<PackKey> missing;
+  missing.reserve(missingNames.size());
+  for (const auto& nn : missingNames) {
+    const PackKey key(Wh(nn.name), nn.K, nn.N, nn.mode, nn.mode ? s.I : 0, 0);
+    if (!cache.count(key)) missing.push_back(key);
+  }
+#else
   std::vector<PackKey> missing;
   size_t bytes = 0;
   auto need = [&](const std::string& name, int K, int N, int mode = 0) {
@@ -1213,6 +1262,7 @@ inline bool prepareAda(const AdaShape& s) {
   const size_t scratch = std::max((size_t)256 << 20, o + t + g + 3 * (s.rows + 16) * sizeof(float));
   // A larger shared scratch slot cannot pay for weights that stay resident.
   if (!roomFor(bytes + scratch, { {"dt.i8o", o}, {"dt.i8t", t}, {"dt.i8g", g} })) return false;
+#endif
   // All or none before the first INT8 operation. A failed reservation can
   // discard this attempt without touching a previous fold's cached weights.
   for (const auto& key : missing) {
