@@ -3,6 +3,7 @@
 // and incremental O(m_ai * K) intra-group delta scoring.
 // Supports --ref-digest <hex> (exits non-zero on mismatch) and --bench.
 #include "boltz2sym.h"
+#include "boltz2sym_test_ref.h"
 #include <algorithm>
 #include <cfenv>
 #include <chrono>
@@ -208,7 +209,7 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--ref-digest") == 0 && i + 1 < argc) expectedDigest = argv[++i];
   }
 
-  size_t diffs = 0;
+  size_t diffs = 0, checked = 0;
   uint64_t digest = 14695981039346656037ULL;
 
   // Stress b2::symmetryTruth Stage-2 across all 4 IEEE-754 rounding modes + partial/full swaps + edge cases.
@@ -221,8 +222,34 @@ int main(int argc, char** argv) {
       const int perArm = 3 + (tc % 3);
       Case C = buildSymmetricComplex(0xB25900ULL + (uint64_t)tc * 31ULL, nProt, nArms, perArm, 120, (tc & 1) != 0);
       std::mt19937_64 gen(12345ULL + (uint64_t)tc);
+      auto genRef = gen;
       std::vector<double> xtOut, gmOut;
       const b2::SymReport rep = b2::symmetryTruth(C.P, C.keep, C.xp, C.standard, gen, xtOut, gmOut);
+      std::vector<double> xtRef, gmRef;
+      const auto reference = ref::symmetryTruth(C.P, C.keep, C.xp, C.standard, genRef, xtRef, gmRef);
+      ++checked;
+      auto checkVector = [&](const char* label, const std::vector<double>& got, const std::vector<double>& want) {
+        if (got.size() != want.size()) {
+          std::fprintf(stderr, "case %d rounding %d %s size %zu expected %zu\n", tc, rm, label, got.size(), want.size());
+          return false;
+        }
+        for (size_t j = 0; j < got.size(); ++j) {
+          if (canonBits(got[j]) != canonBits(want[j])) {
+            std::fprintf(stderr, "case %d rounding %d %s[%zu] %a expected %a\n", tc, rm, label, j, got[j], want[j]);
+            return false;
+          }
+        }
+        return true;
+      };
+      if (rep.combos != reference.combos || rep.chosen != reference.chosen ||
+          rep.atomSwaps != reference.atomSwaps || canonBits(rep.lddt) != canonBits(reference.lddt) || gen != genRef) {
+        std::fprintf(stderr, "case %d rounding %d report (%d %d %d %a) expected (%d %d %d %a), RNG equal %d\n",
+                     tc, rm, rep.combos, rep.chosen, rep.atomSwaps, rep.lddt,
+                     reference.combos, reference.chosen, reference.atomSwaps, reference.lddt, int(gen == genRef));
+        ++diffs;
+      }
+      if (!checkVector("xt", xtOut, xtRef)) ++diffs;
+      if (!checkVector("gm", gmOut, gmRef)) ++diffs;
       digest = fnvMix(digest, (uint64_t)(uint32_t)rep.combos);
       digest = fnvMix(digest, (uint64_t)(uint32_t)rep.chosen);
       digest = fnvMix(digest, (uint64_t)(uint32_t)rep.atomSwaps);
@@ -236,6 +263,7 @@ int main(int argc, char** argv) {
   char hexBuf[32];
   std::snprintf(hexBuf, sizeof(hexBuf), "%016llx", (unsigned long long)digest);
   std::printf("DIFFS=%zu DIGEST=%s\n", diffs, hexBuf);
+  if (!checked) { std::fprintf(stderr, "no supported rounding mode\n"); return 1; }
   if (diffs != 0) return 1;
   if (!expectedDigest.empty() && expectedDigest != hexBuf) {
     std::fprintf(stderr, "REF DIGEST MISMATCH: got=%s expected=%s\n", hexBuf, expectedDigest.c_str());
