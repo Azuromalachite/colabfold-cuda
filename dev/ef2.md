@@ -665,3 +665,46 @@ The closing pointer:
 
 Development notes - what was measured, tried, taken and not taken, the kernels, start-up, memory, exactness tables,
 the released models' internals and the traps: [dev/ef2.md](../dev/ef2.md).
+
+## An algebraically exact rewrite is not output-equivalent: 600M amplifies it to 0.93 A (2027-01-01)
+
+Measured on an opt-in shim fusion that replaces 37 `[R,C] @ [C,P]` GEMMs with one streaming FP32
+weighted accumulator, using the identity
+
+```
+sum_k mix[k] * (LN(h_k) @ W)  ==  (sum_k mix[k] * LN(h_k)) @ W
+```
+
+exact in real arithmetic, and not in floating point: summing the weighted `LN(h_k)` before one GEMM
+rounds differently from rounding each GEMM and summing after.
+
+`ef2-fast-600m`, 394 residues, default flags, 3,250 atoms:
+
+| | |
+|---|---:|
+| atoms moved | **3,250 of 3,250 (100%)** |
+| max displacement | 4.773 A |
+| mean displacement | 0.836 A |
+| **RMSD** | **0.926 A** |
+| max pLDDT delta | 3.32 |
+
+**The control is what makes this a number rather than an anecdote.** Each arm reproduces itself
+exactly -- stock three runs, fused two runs, identical SHA-256 within each arm -- so ESMFold2 is
+deterministic here and the difference is the rewrite:
+
+```
+off   ff630caf...  ff630caf...  ff630caf...
+on    fd63ba5e...  fd63ba5e...
+```
+
+**The useful number is the amplification.** A last-bit FP32 perturbation in the shim projection
+comes out as ~0.9 A RMSD through the trunk. Anyone proposing a reassociation anywhere upstream of
+the trunk should expect that order of structural change and should measure it rather than reason
+about it from the identity.
+
+The same fusion timed on the stage it sits in: `language model` 77.97 ms -> 77.42 ms, **-0.71%**,
+inside the 1.8 ms spread of the control arm. Both halves of the tradeoff scale with the number of
+GEMMs fused -- 37 here, 81 on ESM-C 6B -- so a 600M measurement settles neither.
+
+The wording to avoid is "exact", which a reader takes as same output. "Algebraically exact,
+not bit-exact" is both true and falsifiable in one run.
