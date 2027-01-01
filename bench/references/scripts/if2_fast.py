@@ -14,7 +14,8 @@ for name in only:
     y = pathlib.Path(f"if2fast/{name}.yaml").absolute(); y.parent.mkdir(exist_ok=True)
     y.write_text(f"version: 1\nsequences:\n  - protein:\n      id: A\n      sequence: {seq}\n      msa: {a3m or 'empty'}\n")
     for seeds in (("42",) if os.environ.get("E2E") == "1" else ("42,43",)):
-        out = pathlib.Path(f"if2fast/out-{name}-{len(seeds)}").absolute(); shutil.rmtree(out, ignore_errors=True)
+        out = pathlib.Path(f"if2fast/out-{name}-{len(seeds)}").absolute()
+        if out.exists(): shutil.rmtree(out)  # Stale files would turn a failed fold into a timing.
         stop = threading.Event(); mem = []; th = threading.Thread(target=peak_watch, args=(stop, mem)); th.start()
         t0 = time.time()
         p = subprocess.run([f"{H}/venv_intellifold/bin/python", f"{H}/h2h/if2_timed.py", str(y), "--cache", f"{H}/h2h/if2cache",
@@ -24,10 +25,19 @@ for name in only:
         t = time.time() - t0; stop.set(); th.join()
         import re
         ms = [float(x) for x in re.findall(r"H2H seed \d+ predict_and_save (\d+) ms", p.stdout + p.stderr)]
-        made = list(out.rglob("*.pdb")) + list(out.rglob("*.cif"))   # IntelliFold-2 catches its own errors and exits 0: no structure, no number
-        if os.environ.get("E2E") == "1" and not p.returncode and made: print("e2e", name, {"process_s": round(t, 1)}, flush=True); break
-        if os.environ.get("E2E") == "1": print(name, "FAILED: no structure written", (p.stdout + p.stderr)[-800:], flush=True); break
-        if p.returncode or len(ms) < 2 or not made: print(name, seeds, "FAILED", (p.stdout + p.stderr)[-2500:]); break
+        # IntelliFold-2 can exit successfully after handling an error.
+        if p.returncode:
+            print(name, seeds, "FAILED: exit", p.returncode, (p.stdout + p.stderr)[-2500:], flush=True)
+            break
+        if not any(q.is_file() and q.stat().st_size for q in out.rglob("*") if q.suffix in (".pdb", ".cif")):
+            print(name, seeds, "FAILED: no nonempty structure", (p.stdout + p.stderr)[-800:], flush=True)
+            break
+        if os.environ.get("E2E") == "1":
+            print("e2e", name, {"process_s": round(t, 1)}, flush=True)
+            break
+        if len(ms) < 2:
+            print(name, seeds, "FAILED: missing seed timing", (p.stdout + p.stderr)[-2500:], flush=True)
+            break
         res[name] = {"process_s": round(t, 1), "first_ms": round(ms[0]), "warm_ms": round(ms[1]), "gpu_peak_mib": max(mem)}
         open(f"if2fast/{name}.log","w").write(p.stdout + p.stderr); print("intellifold2 fast", name, res[name], flush=True)
 json.dump(res, open("if2_fast.json", "w"), indent=1)
