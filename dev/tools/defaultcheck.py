@@ -28,18 +28,35 @@ Exit 1 if an --expect-absent kernel is present, or an --expect-present one is mi
 import argparse, re, subprocess, sys, pathlib
 
 def symbols(binary, cuobjdump):
+    """Parse cuobjdump -res-usage. Raises rather than returning an empty dict, because an empty
+    dict from a failed run and one from a clean scan are indistinguishable, and --expect-absent
+    would pass on a mistyped path."""
     try:
-        out = subprocess.run([cuobjdump, '-res-usage', binary], capture_output=True, text=True, timeout=1800).stdout
+        r = subprocess.run([cuobjdump, '-res-usage', binary], capture_output=True, text=True, timeout=1800)
     except FileNotFoundError:
-        sys.exit(f"{cuobjdump}: not found (pass --cuobjdump)")
-    found, name = {}, None
-    for line in out.splitlines():
+        raise SystemExit(f"{cuobjdump}: not found (pass --cuobjdump)")
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"{cuobjdump} -res-usage {binary}: timed out")
+    if r.returncode != 0:
+        raise SystemExit(f"{cuobjdump} -res-usage {binary}: exit {r.returncode}\n{r.stderr.strip()[:400]}")
+    found, name, images = {}, None, 0
+    for line in r.stdout.splitlines():
+        if line.startswith('Fatbin elf code:'): images += 1; continue
         m = re.match(r'\s*Function\s+([_A-Za-z0-9]+)', line)
-        if m: name = m.group(1); continue
+        if m:
+            if name is not None:
+                raise SystemExit(f"{binary}: Function {name} has no resource row -- dump truncated?")
+            name = m.group(1); continue
         m = re.search(r'REG:(\d+)\s+STACK:(\d+)\s+SHARED:(\d+)', line)
         if m and name:
             found.setdefault(name, []).append(tuple(int(g) for g in m.groups())); name = None
+    if name is not None:
+        raise SystemExit(f"{binary}: Function {name} has no resource row -- dump truncated?")
+    if not found:
+        raise SystemExit(f"{binary}: no complete function records in {len(r.stdout)} bytes of output "
+                         f"({images} image(s)) -- not a CUDA binary, or cuobjdump produced nothing")
     return found
+
 
 def flag_defs(root, flag):
     hits = []
@@ -64,6 +81,10 @@ def main():
     ap.add_argument('--expect-present', action='store_true')
     ap.add_argument('--cuobjdump', default='cuobjdump')
     a = ap.parse_args()
+    if (a.expect_absent or a.expect_present) and not a.kernel:
+        sys.exit("--expect-absent/--expect-present need at least one --kernel")
+    if not (a.kernel or a.flag or a.sm_gates):
+        sys.exit("nothing to do: pass --kernel, --flag or --sm-gates")
     rc = 0
 
     if a.flag:
@@ -71,7 +92,9 @@ def main():
         if not hits:
             print(f"{a.flag}: no #define found under {a.source}")
         else:
-            print(f"{a.flag}: {len(hits)} definition(s) -- read them together, the last one wins")
+            print(f"{a.flag}: {len(hits)} candidate definition(s) -- read them together")
+            print("  (candidates, not a resolution: a guarded default can be overridden by a")
+            print("   compiler -D, and file order carries no preprocessing meaning)")
             for f, i, line in hits: print(f"  {f}:{i}  {line[:110]}")
             sibs = {re.search(re.escape(a.flag) + r'(_SM\d+\w*|_L4)', l).group(0)
                     for _, _, l in hits if re.search(re.escape(a.flag) + r'(_SM\d+\w*|_L4)', l)}
@@ -109,8 +132,10 @@ def main():
             match = {n: v for n, v in found.items() if k in n}
             if match:
                 for n, frames in sorted(match.items()):
-                    reg, stack, shared = frames[0]
-                    print(f"PRESENT  {k}: {len(frames)} instantiation(s), REG:{reg} STACK:{stack} SHARED:{shared}")
+                    per = "  ".join(f"img{i}:REG:{r} STACK:{st} SHARED:{sh}"
+                                    for i, (r, st, sh) in enumerate(frames))
+                    print(f"PRESENT  {n}")
+                    print(f"         {per}")
                 print(f"         compiled in -- this does NOT mean the measured job launched it")
                 if a.expect_absent: print(f"FAIL     {k} expected absent"); rc = 1
             else:
