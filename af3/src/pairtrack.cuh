@@ -3572,8 +3572,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           int inputPlanes = 0;      // 0: triInGemm's own count
 #if LF_TRI_LIVE_PROD_SM80
           if constexpr (CC == 256 || CC == 320 || CC == 384 || CC == 448 || CC == 512) {
+            // Approximate products can bypass this plan, even at the caller (Q4).
             if (products == K && C == CC && K > 0 && K < C && (K % 64 == 0) &&
-                ccOf() == 80 && bf16Kernels()) {
+                ccOf() == 80 && bf16Kernels() && !lfmath::allowApprox()) {
               const int rawProd = std::max(1, live::products(pre, C));
               if (rawProd < K) {
                 products = rawProd;
@@ -3609,6 +3610,13 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             products = K; live90 = false; liveProd80 = false; inputPlanes = 0;
             if (elems < cs * C) reservePlanes(cs * C);
           }
+#if LF_TRI_LIVE_PROD_SM80
+          if (liveProd80 && !live80Usable(np, outgoing, products, K, cs, CUDA_R_16BF, CUDA_R_16BF, ab, bb, pb)) {
+            // This arm reserved the full C planes. Keep the padded input and contraction.
+            products = K;
+            liveProd80 = false;
+          }
+#endif
 #if LF_TRICONTRACT_H16_SM12
           // (a 5090 / GB10 under --approx: a and b f16 at the weights' per-channel scale, th16h.cuh's contraction, the same output)
           if constexpr (CC == 128) {

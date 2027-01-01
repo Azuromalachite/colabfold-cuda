@@ -35,7 +35,7 @@
 #include "liveplanes.cuh"
 #else
 #ifndef LF_TRI_LIVE_PROD_SM80
-#define LF_TRI_LIVE_PROD_SM80 0
+#define LF_TRI_LIVE_PROD_SM80 1
 #endif
 #endif
 
