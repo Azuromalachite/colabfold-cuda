@@ -29,6 +29,10 @@ static inline void pdlLaunch(K kernel, dim3 grid, dim3 block, size_t smem, Args&
 }
 
 #include "denoisegemm90.cuh"
+#include "orbit_aggr90.h"
+#if LF_ORBIT_AGG90 && !defined(LF_BUILD_NO_H90_ATTN)
+#include "orbit_proj90.cuh"
+#endif
 
 namespace dgemm90 {
 

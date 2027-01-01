@@ -3443,6 +3443,12 @@ inline bool atomC16Capable(size_t qRows, size_t q1, int C, int Wd, bool up0, boo
   return true;
 #endif
 }
+#if defined(LF_AF3_MAIN_TU)
+#include "orbit_aggr90.h"
+#if LF_ORBIT_AGG90 && !defined(LF_BUILD_NO_H90_ATTN) && LF_BODY_H
+#include "orbit_plan90.cuh"
+#endif
+#endif
 LF_ONCE_H void encoderStep(const std::string& E, EncoderOut& o, const float* atomPositions, const float* snProj = nullptr)
 #if LF_BODY_H
 {
@@ -3584,6 +3590,10 @@ LF_ONCE_H void encoderStep(const std::string& E, EncoderOut& o, const float* ato
   if (useAggr16) {
     half* projected = scratch<half>("enc.aggr16", qRows * o.perToken);
     if (!didAct16) halveRowsK<<<blocks(qRows * C / 4), 256, 0, STREAM>>>(act, act16, qRows * C / 4);
+#if LF_ORBIT_AGG90 && !defined(LF_BUILD_NO_H90_ATTN) && defined(LF_AF3_MAIN_TU)
+    // Keep enc.aggr16 sized even on a hit. A cold graph must be able to fall back.
+    if (orbit90::tryProject(E, sh, NS, q1, C, o.perToken, act16, snProj, o.tokenAct)) return;
+#endif
     linear<half, half>(act16, projected, qRows, C, o.perToken, E + ".projectAtomFeaturesForAggr");
     const size_t rows = (size_t)sh.tokens * NS;
     o.tokenAct = scratch<float>(E + ".tokenAct", rows * o.perToken);
