@@ -695,16 +695,38 @@ cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH);
 That matters away from the denoiser, because `GEMM16` (`ops.cuh:12`) starts false and is only ever
 assigned inside scoped blocks in `diffusion.cuh` and `sampler.cuh`. Everywhere else -- the language
 model included -- `gemm()` falls through to `cublasSgemm` **on a TF32 handle**. `GEMM16` is not the
-variable on those GEMMs; the math mode is.
+variable on those GEMMs; the math mode is. That part is about the handle alone and holds
+independently of the measurement below.
 
-Measured on sm_89, 394 tokens, `ef2-fast-600m`:
+**`--f32` does not isolate the math mode.** `shim.cuh:122` gates on `FAST` directly:
+
+```c
+inline void lmPairRows(const float* s, int T, int P, int i0, int b, float* o) {
+  if (FAST) {
+    using B16 = __nv_bfloat16;
+```
+
+so the join, the weights and the hidden storage move from BF16 to float at the same time, on both
+the materialized and the streamed path, and the join at `shim.cuh:104-106` writes through
+`__float2bfloat16` before either pair GEMM. The two effects cannot be separated by any flag.
+
+How much that matters: `1 x (1 + 1/512)` is `1.001953125` exactly, and `1.0` in BF16. `1/512` is
+`2^-9`, inside TF32's 10 explicit mantissa bits and outside BF16's 7 -- so such a term survives the
+math mode and vanishes in the shim, before any GEMM rounding is reached. (KITE found this; the
+arithmetic is checked.)
+
+Measured on sm_89, 394 tokens, `ef2-fast-600m`, **whole mode against whole mode**:
 
 ```
-default (FAST=true, TF32)       ff630caf334d30d2   x4, deterministic
---f32   (FAST=false, PEDANTIC)  c1d63fc894355de2   x2, deterministic
+default (TF32 math mode + BF16 shim storage)   ff630caf334d30d2   x4, deterministic
+--f32   (FP32 math mode + float shim storage)  c1d63fc894355de2   x2, deterministic
 
 RMSD 1.1364 A   max 5.6257 A   3250/3250 atoms moved
 ```
+
+This is whole-mode context and nothing finer. **It is not evidence about any single GEMM**, and it
+does not attribute drift to the math mode: it bounds the two together. Isolating the projection
+needs a two-arm binary differing only in the `cublasSetMathMode` argument, which no flag exposes.
 
 For scale, a fused rewrite that is algebraically exact measured 0.926 A against its own control. So
 **the default path sits further from the float32 reference than the rewrites whose exactness gets
