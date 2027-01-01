@@ -111,7 +111,7 @@ never fetched from the network behind it. Folds are the same either way.
 | `--seed=N` | a `--job`'s first `modelSeeds`, else 0 | the sampler's noise |
 | `--confidence=full\|summary\|none` | `full` | `summary` omits the detailed JSON while keeping the summary, ranking and pLDDT values in the structure. It honors `--confidence-arrays`. `none` requires one GPU and skips scoring and ranking. It writes all samples with zero B-factors and uses the first for `--out`. Arrays require scoring. Use a fresh output prefix. |
 | `--samples=N` | 1 | diffusion samples from one trunk (1 to 64). Each is written as `<out>_sample<k>` with the requested outputs. When scoring is enabled, `--out` is the best by pTM (0.8 ipTM + 0.2 pTM for a complex). The ranking is this port's: biohub's `fold()` returns the samples in order and picks none. Sample 0 is the one-sample fold. Not with `--frames` or `--embeddings-only` |
-| `--steps=N` | 200 | scheduled sampler steps, of which the levels above sigma 256 are dropped: 200 runs 134 - what biohub's own `ESMFold2Processor.fold` runs. The checkpoint's `inference_num_steps` (14, 10 run; 68 in 2.1) is only its `model.forward` default, and tears per-atom tokens apart; `--steps=64` (44 run) is the cheaper floor for those |
+| `--steps=N` | 200 | scheduled sampler steps, of which the levels above sigma 256 are dropped: 200 runs 134 on the released 6B models (rho 7) and 138 on the experimental 600M/300M ones (rho 8) - what biohub's own `ESMFold2Processor.fold` runs. The checkpoint's `inference_num_steps` (released 14, 10 run; 15 on the 600M/300M models, 11 run; 68 in 2.1) is only its `model.forward` default, and tears per-atom tokens apart; `--steps=64` (44 run, 45 on the 600M/300M models) is the cheaper floor for those |
 | `--passes=N` | `21` on released 6B models (Biohub's `num_loops=20` + 1), `4` on experimental 600M/300M models (`meta/loops` + 1); `--oracle` uses the bundle's `meta/loops + 1` | trunk passes |
 | `--defaults` | | alias for Biohub's `ESMFold2Processor.fold` settings on released 6B models (21 passes, 200 steps, `lm_dropout` 0.3, MSA depth 1,024 with 10% column mask — all now the default for normal folds); experimental 600M/300M models stay at their checkpoint `meta/loops + 1` (4 passes) and `lm_dropout` 0 |
 | `--msa-draw=slot\|native` | slot | how the encoder's 1,024 drawn alignment rows are filled. The alignment is each chain's a3m stacked row for row, so a chain shallower than the deepest is all gap past its own depth, and the draw keeps that ratio (CASP17's 12ER: an 886-row chain present in ~70 of the 1,024). `slot` fills each drawn row's all-gap chain segment from that chain's own undrawn rows, shuffled from the seed (the AF3 ports' slot draw); `native` is biohub's stack as drawn. On CASP17's six cases with a shallow chain (25 seeds): top-ranked lDDT 0.678 -> 0.739, TM 0.450 -> 0.510, DockQ 0.380 -> 0.405; a case with none folds byte-identical. A served job may set its own |
@@ -239,7 +239,7 @@ gate's four cases the int8 trunks fold within 0.011 Å CA RMSD and 0.41 pLDDT of
 
 With `--f32`, every stage agrees with biohub's float32 forward to about 1e-6 (relative), and the confidence head
 with Synthyra's. The default fast path moves the trunk by 8.2e-4 and pTM in the fourth decimal (6MRR 0.751067 against
-0.750974). On the int8 weights 6MRR folds at 0.70 Å median over eight seeds (0.88 mean). Against deposited structures (the gate's cases, seed 1, on an A100):
+0.750974). On the int8 weights 6MRR folds at 0.70 Å median over eight seeds (0.88 mean). Against deposited structures (the gate's cases at their default seeds, on an A100):
 
 | case | CA RMSD | pLDDT | pTM |
 |---|---:|---:|---:|
@@ -248,7 +248,7 @@ with Synthyra's. The default fast path moves the trunk by 8.2e-4 and pTM in the 
 | 5CAJ from its sequence | 2.046 Å | 92.03 | 0.949 |
 | 1BRS A:D from its two sequences | 0.518 Å | 94.60 | 0.968 |
 | 6MRR + glycerol + phosphoserine at 3 | 1.650 Å, ligand bonds 0.040 | 78.81 | 0.765 |
-| KRAS + sotorasib (AF3's job) | ligand bonds 0.018, SG-C25 1.86 Å | 88.31 | 0.941 |
+| KRAS + sotorasib (AF3's job) | ligand bonds 0.017, SG-C25 1.74 Å | 88.32 | 0.940 |
 
 On the covalent KRAS/sotorasib job the ligand is bonded to Cys12 through the declared bond. The atom-inputs window
 (`--inputs-window`) wins on some targets and loses on others: 6MRR 0.92 Å windowed against 1.59 dense, 5CAJ 2.10
