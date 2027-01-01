@@ -2311,15 +2311,28 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
     const size_t held = (it != SCRATCH.end() && it->second.first != nullptr) ? it->second.second : 0;
     return bytes > held ? bytes - held : 0;
   };
+#if LF_BE2_S2Q_SM70 && !(defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70)
+  const half* w12Atom70 = useFused ? nullptr : lookupS2Q70(w1Ptr, w("fc2/weight"), I);
+#endif
+  // The V100 cache and grid bound determine whether an atom chunk
+  // needs h12. Size each candidate chunk as we will actually launch it.
+  auto fusedAtom = [&](size_t rows) {
+#if LF_BE2_S2Q_SM70 && !(defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70)
+    return useFused || (w12Atom70 && rows <= (size_t)65535 * 64);
+#else
+    (void)rows;
+    return useFused;
+#endif
+  };
   auto factoredExtra = [&](size_t tokRows, size_t atomRows, size_t& extraOut) -> bool {
     const size_t rowB = (size_t)I * sizeof(half);
     if (tokRows > (SIZE_MAX / 8) / (2 * rowB) || atomRows > (SIZE_MAX / 8) / (3 * rowB)) return false;
     const size_t tokB = tokRows * 2 * rowB;
     const size_t gB = atomRows * rowB;
-    const size_t h12B = useFused ? 0 : atomRows * 2 * rowB;
+    const size_t h12B = fusedAtom(atomRows) ? 0 : atomRows * 2 * rowB;
     size_t ex = extraFor("be2.s2q.h12t", tokB);
     ex = addSat(ex, extraFor("be2.tr.g", gB));
-    if (!useFused) ex = addSat(ex, extraFor("be2.tr.h12", h12B));
+    if (h12B) ex = addSat(ex, extraFor("be2.tr.h12", h12B));
     ex = addSat(ex, extraFor("be2.s2q.sqha", sqhAtomBytes));
     ex = addSat(ex, extraFor("be2.s2q.ascl", asclBytes));
     ex = addSat(ex, extraFor("be2.s2q.uvb", uvbBytes));
@@ -2338,13 +2351,13 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
     const size_t rowB = (size_t)I * sizeof(half);
     const size_t tokB = tokRows * 2 * rowB;
     const size_t gB = atomRows * rowB;
-    const size_t h12B = useFused ? 0 : atomRows * 2 * rowB;
+    const size_t h12B = fusedAtom(atomRows) ? 0 : atomRows * 2 * rowB;
     size_t total = addSat(addSat(tokB, gB), h12B);
     total = addSat(total, addSat(sqhAtomBytes, asclBytes));
     total = addSat(total, addSat(uvbBytes, tstatBytes));
     total = addSat(total, facMirrorExtra);
     if (total == SIZE_MAX) return false;
-    if (useFused) {
+    if (!h12B) {
       return roomFor(total, {
         { "be2.s2q.h12t", tokB }, { "be2.tr.g", gB },
         { "be2.s2q.sqha", sqhAtomBytes }, { "be2.s2q.ascl", asclBytes },
@@ -2489,13 +2502,6 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
   }
   const half* w12 = interleavedSwigluMirror(w("fc1/weight"), w("fc2/weight"), I, C);
   const half* w3 = halfMirror<half>(w("fc3/weight"), (size_t)Co * I);
-#if LF_BE2_S2Q_SM70 && !(defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70)
-  const half* w12Atom70 = useFused ? nullptr : lookupS2Q70(w1Ptr, w("fc2/weight"), I);
-  // The h12Atom scratch may only be skipped when every chunk is within the fused launch geometry (grid.y <= 65535;
-  // I and N/T were validated by prepareS2Q70Slab and at the top of this function). A larger atom chunk keeps
-  // h12Atom so the stock two-step path below is always able to run.
-  const bool s2q70Fused = w12Atom70 && maxAtomRows <= (size_t)65535 * 64;
-#endif
   half* uvbBuf = needTokPrep ? s2qScratch<half>("be2.s2q.uvb", Rtok * 768) : nullptr;
   float4* tsBuf = needTokPrep ? s2qScratch<float4>("be2.s2q.tstat", RT) : nullptr;
   half* sqhAtom = s2qScratch<half>("be2.s2q.sqha", RN * 128);
@@ -2503,11 +2509,7 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
   // Single token scratch buffer: [U | V | B] unsplit or [V | B | U_chunk] (<= 128 MiB) when split.
   half* h12Tok = s2qScratch<half>("be2.s2q.h12t", tokBufRows * 2 * (size_t)I);
   half* g = s2qScratch<half>("be2.tr.g", maxAtomRows * (size_t)I);
-#if LF_BE2_S2Q_SM70 && !(defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70)
-  half* h12Atom = (useFused || s2q70Fused) ? nullptr : s2qScratch<half>("be2.tr.h12", maxAtomRows * 2 * (size_t)I);
-#else
-  half* h12Atom = useFused ? nullptr : s2qScratch<half>("be2.tr.h12", maxAtomRows * 2 * (size_t)I);
-#endif
+  half* h12Atom = fusedAtom(maxAtomRows) ? nullptr : s2qScratch<half>("be2.tr.h12", maxAtomRows * 2 * (size_t)I);
   const half* uvb = preUvb;
   const float4* tokStats = preTokStats;
   if (needTokPrep) {
@@ -2573,7 +2575,7 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
         }
       } else {
 #if LF_BE2_S2Q_SM70 && !(defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70)
-        if (s2q70Fused) {
+        if (fusedAtom(maxAtomRows)) {
           // A launch error can also belong to an earlier producer. The
           // stock path needs its output too, so it cannot recover here.
           CK(cudaGetLastError());
