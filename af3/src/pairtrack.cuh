@@ -2446,7 +2446,7 @@ inline LF_TLS OutIn16 OUTIN16;
 #define AF3_OUTIN16 0
 #endif
 #ifndef LF_P2_TRI16_PRODUCTS
-#define LF_P2_TRI16_PRODUCTS 0
+#define LF_P2_TRI16_PRODUCTS 1
 #endif
 #if LF_P2_TRI16_PRODUCTS
 static_assert(LF_P2_TRI16_PRODUCTS == 1, "LF_P2_TRI16_PRODUCTS must be 0 or 1");
