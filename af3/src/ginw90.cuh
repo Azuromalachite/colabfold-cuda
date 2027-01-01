@@ -27,7 +27,7 @@
 #define LF_GINW90_KEEP_F16_NOHACC 0 // 1 for standalone af3/test_ginw90pp.cu; af3 sends !hacc to launchF16TurnTU/RS128
 #endif
 #ifndef LF_P2_GIN256_HACC
-#define LF_P2_GIN256_HACC 0        // Protenix-2 16-bit C=256 RS-WGMMA FP16-accum + pvOvf + Q16_BYTES_256 (ginw90pp.cuh)
+#define LF_P2_GIN256_HACC 1        // Protenix-2 16-bit C=256 RS-WGMMA FP16-accum + pvOvf + Q16_BYTES_256 (ginw90pp.cuh)
 #endif
 #ifndef LF_WIDE90_PRUNE_DEAD
 #define LF_WIDE90_PRUNE_DEAD 1
