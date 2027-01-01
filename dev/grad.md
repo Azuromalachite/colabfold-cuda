@@ -384,6 +384,21 @@ one-hot one - the MSA stack, the pairformer, the distogram, the denoiser, the co
   the samples' tokens, the attention batched with the pair logits shared). `--check-batch` holds it to the samples one
   at a time: **1.4e-14** in float64 (`train-of3-f64`), the same function; 2e-5 in float32, the batched sums' order. At
   384 tokens the 48 samples go 3.52 s -> 1.82 s (8 a pass), 1.68 s (16).
+- **Estimating memory for the first chunk.** The [automatic planner](../grad/train_core.cuh)
+  initially tries up to four samples. Once a chunk completes, [the width cap](../grad/sb_plan.h)
+  limits growth to twice the largest completed sample count times its atom count, divided by
+  the current atom count and rounded down, with a minimum of one. A cold start has no
+  such measurement. Retaining the forward buffers also changes the memory needed.
+
+  [HOMIE’s RTX 4090 report](https://github.com/sokrypton/colabfold-cuda/pull/2207)
+  used a build from [#1933](https://github.com/sokrypton/colabfold-cuda/pull/1933).
+  With `--crop=640 --sample-batch=auto --diffusion-saves=keep` the error surfaced
+  [while synchronizing an event during cuBLASLt selection](https://github.com/sokrypton/colabfold-cuda/blob/63690012062e79b3eb844a0b66c4255a770bea69/grad/core.cuh#L1000-L1013).
+  The earlier 512 case stopped [when creating an arena allocation](https://github.com/sokrypton/colabfold-cuda/blob/63690012062e79b3eb844a0b66c4255a770bea69/grad/core.cuh#L200-L204).
+  These sites alone cannot identify the allocation responsible for the 640 failure.
+  To compare runs, keep the exact source and record the requested bytes, device free
+  memory, mapped and used arena bytes, and current and peak pool reservations at the same
+  points in both traces.
 - **the update** - `of3train.cuh`: each example's gradient clipped to norm 10 and accumulated (`grad_manager.py`), each
   parameter averaged over the examples it took part in, Adam (0.9, 0.95, eps 1e-8, no decay) after `--batch` examples
   with `AlphaFoldLRScheduler` (1.8e-3, a 1000-step warmup from 0, x0.95 every 50k past 50k), the EMA (0.999);
