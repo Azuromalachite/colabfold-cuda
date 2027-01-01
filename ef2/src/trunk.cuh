@@ -341,6 +341,7 @@ inline void msaTransition(TM* m, size_t R, int Cm, const std::string& Tn) {
 // and transitionUpK -> the second GEMM (cuBLASLt, the residual as beta)
 #include "../../af3/src/tricontract.cuh"
 #include "ef2mx8.h"
+#include "ef2trans12_bm128host.cuh"
 #include "ef2trans12host.cuh"
 #include "ef2trans89pchost.cuh"
 #include "ef2triout89host.cuh"
@@ -1413,6 +1414,16 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
           qit = w1qCache.emplace(Tn, W1q{d, 1.f / sc}).first;
         }
       }
+#if LF_EF2_TRANS12_BM128 && defined(LF_EF2_MAIN_TU)
+      bool bm128H16 = false;
+#if LF_EF2_TF8_H16 && LF_EF2_TRANS12 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+      bm128H16 = (!ef2tr12::OVF_OFF && lfmath::allowApprox() && (ccOf() == 120 || ef2tr12::mma8hSm89Ok()));
+#endif
+      if (useTF8 && !bm128H16 &&
+          ef2tr12bm128::runExact(pair, P, C, I, Tn, qit->second.w, qit->second.invS, wit->second.w, wit->second.alpha)) {
+        return;
+      }
+#endif
       constexpr size_t smemM = transitionUpSmem<256, WU, 16, 4>();
       size_t chunkM = transitionUpChunkRows<256, WU, 16, 4>(smemM, budget / (2 * (size_t)I));
       F8* gm = scratch<F8>("ftr.g8", std::min(P, chunkM) * I);

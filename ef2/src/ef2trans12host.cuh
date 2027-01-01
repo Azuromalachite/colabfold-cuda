@@ -257,6 +257,12 @@ inline bool run(float* pair, size_t P, int C, int I, const std::string& Tn) {
     return true;
   }
 #endif
+#if LF_EF2_TRANS12_BM128 && defined(LF_EF2_MAIN_TU)
+  if (!sm89 && ef2tr12bm128::runFast(pw->tmW1, pw->tmW2, pw->invS1, pw->invS2,
+                                     reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, pw->I, ovf)) {
+    return true;
+  }
+#endif
 #if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
   if (sm89 || !ef2mx8::launchEf2Trans1P(pw->tmW1, pw->tmW2, pw->invS1, pw->invS2,
                                 reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, pw->I, ovf, STREAM))

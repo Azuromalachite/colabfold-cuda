@@ -1173,7 +1173,7 @@ for port in "${ports[@]}"; do
         af3:dtf16_12_tu.cu|af3:dtf8_12_tu.cu|af3:f8l2_tu.cu|af3:fg2r64_sm12_tu.cu|af3:goutgin12_tu.cu|af3:goutgin8h12_tu.cu|\
         af3:toutgin8h12_tu.cu|af3:triprod8w12_tu.cu|af3:triprod16_sm12_tu.cu|\
         af2:af2_msa8_12_tu.cu|af2:af2fp8gemm12_tu.cu|af2:af2msatr12_tu.cu|af2:af2opm12_tu.cu|af2:af2pairtr12_tu.cu|af2:af2qkvg12_tu.cu|\
-        ef2:ef2mx8_tu.cu|rfd4p:triin8_12_tu.cu)
+        ef2:ef2mx8_tu.cu|ef2:ef2trans12_bm128_tu.cu|rfd4p:triin8_12_tu.cu)
           [ -z "$omit_sm120" ] || continue ;;
         af3:f8l128_tu.cu|af3:gin8h12_tu.cu|af[23]:flash8_ada_tu.cu|af3:gout_trans8h_ada_tu.cu|\
         af2:af2_msa_ada_tu.cu|af2:af2_opm_ada_tu.cu|af2:af2flash8_12_tu.cu|af2:af2grid12_tu.cu|\
