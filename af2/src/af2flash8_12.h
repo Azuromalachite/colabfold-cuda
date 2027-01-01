@@ -19,8 +19,11 @@
 #if LF_AF2_FLASH8_128_SM12 < 0 || LF_AF2_FLASH8_128_SM12 > 1
 #error "LF_AF2_FLASH8_128_SM12 must be 0 or 1"
 #endif
+#if !(defined(LF_AF2_FLASH8_12_NO_CUDA_HEADERS) && LF_AF2_FLASH8_12_NO_CUDA_HEADERS)
 #include "af2grid12.h"  // shared Ada switch and kernel attribute checks
 #include <cuda_fp16.h>
+#endif
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 
@@ -37,6 +40,43 @@ constexpr size_t SMEM_128 = (size_t)2 * (BQ_128 * BK * 2 + RR * (BK * D_HEAD + D
 #endif
 
 #if LF_AF2_FLASH8_12
+struct LaunchGrid {
+  unsigned x = 0;
+  unsigned y = 0;
+};
+
+struct RunDims {
+  int nk = 0;
+  int sw = 0;
+};
+
+constexpr size_t maxValidRows(int heads) {
+  return (heads > 0) ? (65535u / (size_t)heads) * (size_t)RR : 0u;
+}
+
+// Overflow-free grid computation shared by launch() (bq=BQ) and launch128() (bq=BQ_128).
+constexpr bool computeGrid(int n, int heads, size_t rows, int bq, LaunchGrid& out) {
+  if (n <= 0 || rows == 0 || heads <= 0 || bq <= 0) return false;
+  const size_t maxRows = maxValidRows(heads);
+  if (rows > maxRows) return false;
+  const uint64_t gx = ((uint64_t)n + (uint64_t)bq - 1u) / (uint64_t)bq;
+  const size_t gy = ((rows - 1u) / (size_t)RR + 1u) * (size_t)heads;
+  out.x = (unsigned)gx;
+  out.y = (unsigned)gy;
+  return true;
+}
+
+// Pure host arithmetic bounds check for run(): guards grid.y size_t wraparound and signed int NK overflow.
+constexpr bool validateRunDims(int n, int heads, size_t rows, int stride, RunDims& out) {
+  if (n < 256 || heads != 4 || rows == 0 || stride < n || (stride & 7) != 0) return false;
+  const size_t maxRows = maxValidRows(heads);
+  if (rows > maxRows) return false;
+  const uint64_t nk64 = (((uint64_t)n + 63u) / 64u) * 64u;
+  if (nk64 > (uint64_t)INT_MAX) return false;
+  out.nk = (int)nk64;
+  out.sw = (n >= 3500) ? 4 : 0;
+  return true;
+}
 #if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
 inline bool ready(int cc) { return false; }
 inline void launch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
