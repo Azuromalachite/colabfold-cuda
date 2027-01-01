@@ -5697,8 +5697,36 @@ LF_ONCE_H bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const ui
 ;
 #endif
 #endif
+#ifndef LF_NO_TOK48
+#define LF_NO_TOK48 0
+#endif
+#if LF_NO_TOK48 != 0 && LF_NO_TOK48 != 1
+#error "LF_NO_TOK48 must be 0 or 1"
+#endif
+#if !LF_NO_TOK48
 #include "tok90.cuh"
 #include "diffattn80.cuh"
+#else
+[[noreturn]] inline void unexpectedTok48(const char* what, int n, size_t rows) {
+  fprintf(stderr, "tok48: unexpected %s launch (D=48, n=%d, rows=%zu) with LF_NO_TOK48=1. Rebuild with --define=LF_NO_TOK48=0\n",
+          what, n, rows);
+  lfExit(1);
+}
+namespace tk90 {
+inline bool use(int n, size_t rows) {
+  static const bool on = hopperKernels();
+  return on && n >= 64 && rows * n < ((size_t)1 << 24);
+}
+inline void run(const half*, const half*, int, half*, int n, int, size_t rows, float, const float* = nullptr) {
+  unexpectedTok48("tk90::run", n, rows);
+}
+}  // namespace tk90
+namespace diffattn80 {
+inline bool tryRun(const half*, const half*, int, half*, int n, int, size_t rows, float, const float* = nullptr) {
+  unexpectedTok48("diffattn80::tryRun", n, rows);
+}
+}  // namespace diffattn80
+#endif
 // the register-staged form (see flashGridHalf's REG) where the device has no cp.async - before Ampere, a T4
 inline bool flashRegStaged() { return ccMajor() < 8; }
 // several GPUs on a sharded pair (the diffusion transformer's token attention): this rank's queries [FLASH_QLO,
@@ -6087,6 +6115,7 @@ inline bool flashGridHalfOut8Ready() {
 #if LF_FG2R48_R1_SM12 != 0 && LF_FG2R48_R1_SM12 != 1
 #error "LF_FG2R48_R1_SM12 must be 0 or 1"
 #endif
+#if !LF_NO_TOK48
 #include "tokpack12.cuh"
 template <bool OUT8>
 bool tokWide12(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
@@ -6118,6 +6147,12 @@ bool tokWide12(const half* qkvg, const half* bias, int stride, half* out, int n,
   return false;
 #endif
 }
+#else
+template <bool OUT8>
+bool tokWide12(const half*, const half*, int, half*, int n, int, size_t rows, float, const float*) {
+  unexpectedTok48("tokWide12", n, rows);
+}
+#endif
 #include "fg2r48l2.h"
 #if LF_FG2R48_L2_SM12 && defined(LF_AF3_MAIN_TU)
 #if LF_CHAI_DIFF_SM12
@@ -6337,6 +6372,10 @@ inline void flashGridHalfOut8(const half* qkvg, const half* bias, int stride, ui
                               , bool biasE8 = false
 #endif
                               ) {
+#if LF_NO_TOK48
+  (void)qkvg; (void)bias; (void)stride; (void)out8; (void)heads; (void)scale; (void)qBias;
+  unexpectedTok48("flashGridHalfOut8", n, rows);
+#else
 #if LF_FG2R48_L2_SM12 && defined(LF_AF3_MAIN_TU)
   if (flashGrid2R48L2Sm12Try<uint8_t>(qkvg, bias, stride, out8, n, heads, rows, scale, qBias
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
@@ -6362,6 +6401,7 @@ inline void flashGridHalfOut8(const half* qkvg, const half* bias, int stride, ui
   if (!attr) { smemAttr((flashGridHalf<D, WARPS, false, BK, false, MINB, false, true>), bytes); attr = true; }
   flashGridHalf<D, WARPS, false, BK, false, MINB, false, true><<<grid, 32 * WARPS, bytes, STREAM>>>(
     qkvg, bias, stride, nullptr, reinterpret_cast<half*>(out8), n, heads, 0, false, scale, qBias, 0, 0, 0, 0, 0, 0, 0);
+#endif
 }
 template <int D, int WARPS, int BK = FA_BK>
 void flashGridHalfAt(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
@@ -6718,6 +6758,9 @@ inline bool flashGridD16SpTry(const half* qkvg, const half* bias, int stride, OT
 template <int D>
 void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                          int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias = nullptr) {
+#if LF_NO_TOK48
+  if constexpr (D == 48) { unexpectedTok48("flashGridHalfLaunch", n, rows); }
+#endif
 #if LF_GATE_OUT_SM12
   if constexpr (D == 32) {
     if (go12::GATE_OUT12.in) {      // (go12: no gate quarter was written - the unmasked whole-row form, ungated; r0 and tr unread)
@@ -7121,6 +7164,9 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
     // (the diffusion's token attention on a B200: flash_tc5.cuh's flashTcH - no mask, every query, rows from 0 - from 512
     // tokens, where it is measured faster: test_flash_tc5 h, 5 samples, 0.044 against 0.047 ms at 512, 0.084 / 0.112 at
     // 1,000, 0.242 / 0.458 at 2,048, 0.772 / 1.720 at 4,096; 0.025 / 0.022 at 256, its 96 work items short of the SMs)
+#if LF_NO_TOK48
+    else if (D == 48) unexpectedTok48("flashGrid<half>", n, rows);
+#else
 #if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
     else if (D == 48 &&
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
@@ -7144,6 +7190,7 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
              diffnative48::launch(qkvg, bias, stride, out, n, heads, rows, scale, qBias, STREAM)) {}
 #endif
     else if (D == 48) flashGridHalfLaunch<48>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
+#endif
     else if (D == 16) flashGridHalfLaunch<16>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     else if (D == 8 && flashNarrow(mask)) {
       // (the 32-wide form's geometry and its speculative softmax: at 1,000 residues and 5,120 rows 704 ms padded to 16,

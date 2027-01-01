@@ -1,6 +1,5 @@
 // The kernels of kshard4_tu.cu. Written by dev/gen_kshard_forms.py.
 template __global__ void flashGridHalf<48, 4, false, 48, false, 4, false, true>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
-template __global__ void flashGridHalf<48, 8, false, 48, false, 2, false, true>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
 template __global__ void tout90::toutgTin90K16<false, false, false, false>(const __grid_constant__ tout90::ParamsTT16);
 template __global__ void tout90::toutgTin90K16<false, true, false, false>(const __grid_constant__ tout90::ParamsTT16);
 template __global__ void tout90::toutgTin90K16<false, true, false, true>(const __grid_constant__ tout90::ParamsTT16);
@@ -11,30 +10,6 @@ template __global__ void tout90::toutgTin90K8<false, false, false, false, 2>(con
 template __global__ void tout90::toutgTin90K8<false, false, true, false, 2>(const __grid_constant__ tout90::ParamsTT8);
 template __global__ void tout90::toutgTin90K8<true, false, false, false, 2>(const __grid_constant__ tout90::ParamsTT8);
 template __global__ void tout90::toutgTin90K8<true, false, true, false, 2>(const __grid_constant__ tout90::ParamsTT8);
-template __global__ void toutw90::toutTinW90Fp8K<320, 1>(const __grid_constant__ toutw90::ParamsFuse);
-template __global__ void toutw90::toutTinW90Fp8K<320, 2>(const __grid_constant__ toutw90::ParamsFuse);
-template __global__ void toutw90::toutW90F16R3B128K<512, false, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R3B128K<512, false, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R3B128K<512, true, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R3B128K<512, true, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K3Cta<320>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K3Cta<448>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<320, false, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<320, false, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<320, true, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<320, true, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<384, false, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<384, false, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<384, true, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<384, true, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<448, false, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<448, false, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<448, true, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<448, true, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<512, false, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<512, false, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<512, true, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8K<512, true, true>(const __grid_constant__ toutw90::Params);
 template __global__ void tr90::trans90K<0, false>(const __grid_constant__ tr90::Params);
 template __global__ void tr90::trans90K<0, true>(const __grid_constant__ tr90::Params);
 template __global__ void tr90::trans90K<1, false>(const __grid_constant__ tr90::Params);

@@ -33,7 +33,40 @@ inline bool eligible(const std::string& pre, int n) {
 }  // namespace ddeproj89
 #endif
 #endif
+#include "t2bytes16.h"
+#ifndef LF_NO_WIDE90
+#define LF_NO_WIDE90 0
+#endif
+#if LF_NO_WIDE90 != 0 && LF_NO_WIDE90 != 1
+#error "LF_NO_WIDE90 must be 0 or 1"
+#endif
+#if !LF_NO_WIDE90
 #include "tinw90.cuh"       // (Hopper: the wide pair's input on wgmma - a weight tile resident a block)
+#else
+namespace tinw90 {
+[[noreturn]] inline void unexpectedWide90(const char* what, int C, int n) {
+  fprintf(stderr, "wide90: unexpected %s launch (C=%d, n=%d) with LF_NO_WIDE90=1. Rebuild with --define=LF_NO_WIDE90=0\n",
+          what, C, n);
+  lfExit(1);
+}
+inline bool enabled() { return hopperKernels(); }
+inline bool enabled16() { return hopperKernels(); }
+inline bool canFuse512(const float*, const float*, const float*, void*, void*, half*, int, int, size_t, int) { return false; }
+template <int C> inline uint8_t* plane(size_t) {
+  if (hopperKernels()) unexpectedWide90("tinw90::plane", C, 0);
+  return nullptr;
+}
+template <int C> inline void run16(const half*, const half*, const float*, void*, void*, half*, int n, int, bool = false,
+                                   const __nv_bfloat16* = nullptr, const float* = nullptr, const float* = nullptr, int = C) {
+  unexpectedWide90("tinw90::run16", C, n);
+}
+template <int C> inline bool run(const uint8_t*, const half*, const std::string&, const float*, void*, void*, half*,
+                                 int n, int, size_t, bool, bool, const __nv_bfloat16* = nullptr,
+                                 const float* = nullptr, const float* = nullptr, int = C, unsigned* = nullptr) {
+  unexpectedWide90("tinw90::run", C, n);
+}
+}  // namespace tinw90
+#endif
 
 // GeForce Blackwell (sm_120 / sm_121): 2x-rate f16-accum m16n8k16 MMAs in tgMain for wide-pair GEMMs
 // (C in {320, 384, 448, 512}, --approx only; --define=LF_TG_H16_SM12=0 restores base bit-exact).

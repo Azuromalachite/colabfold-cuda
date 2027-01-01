@@ -21,6 +21,13 @@
 //   cf-bioemu2 --job=<job.json> --out=<pdb> [...]  (any first argument that is a flag): the weights fetched, the
 // input featurised in this process while the device starts, the fold (cpp/featurise/standalone.h)
 #include "../../af3/src/kshard.h"
+// BioEmu2 has pair C=128 (no wide Hopper pair C>=320) and its own be2_tok90 (no AF3 D=48 token attention).
+#ifndef LF_NO_WIDE90
+#define LF_NO_WIDE90 1
+#endif
+#ifndef LF_NO_TOK48
+#define LF_NO_TOK48 1
+#endif
 #include <cmath>
 #include "fasttrunk.cuh"
 // The explicit lists for parts 1-5 need no further headers. Part 6 owns the remaining kernels.

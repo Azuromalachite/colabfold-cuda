@@ -212,6 +212,13 @@ inline bool run(bool pair16, const float* x, const float* scale, const float* of
 #define LF_LNH90_WIDE 1
 #endif
 #if LF_LNH90_WIDE
+#ifndef LF_NO_WIDE90
+#define LF_NO_WIDE90 0
+#endif
+#if LF_NO_WIDE90 != 0 && LF_NO_WIDE90 != 1
+#error "LF_NO_WIDE90 must be 0 or 1"
+#endif
+#if !LF_NO_WIDE90
 struct ParamsW {
   CUtensorMap mp;            // the pair bf16 [rows][CW]: dims {CW, rows, 1}, box {64, 64, 1}, 128B swizzle
   CUtensorMap mw;            // W K-major f16 [16 (n)][CW (k)]: dims {CW, 16, 1}, box {64, 16, 1}, 128B swizzle
@@ -433,6 +440,7 @@ inline bool runWideImpl(const float* x, const float* scale, const float* offset,
   trunkPdlLaunch<6>((lnh90WK<CW, RW, NST>), dim3((unsigned)std::min((p.tiles + RW - 1) / RW, sms)), dim3(L::NTHR), (size_t)L::SMEM, p);
   return true;
 }
+#endif  // !LF_NO_WIDE90
 
 inline bool canRunWide(bool pair16, int CW, const float* x, size_t rows, int heads) {
   static const bool hopper = hopperKernels();
@@ -449,6 +457,11 @@ inline bool runWide(bool pair16, int CW, const float* x, const float* scale, con
 #endif
                     ) {
   if (!canRunWide(pair16, CW, x, rows, heads)) return false;
+#if LF_NO_WIDE90
+  fprintf(stderr, "wide90: unexpected lnh90::runWide launch (C=%d, rows=%zu) with LF_NO_WIDE90=1. Rebuild with --define=LF_NO_WIDE90=0\n",
+          CW, rows);
+  lfExit(1);
+#else
   switch (CW) {
 #if LF_STRUCTURAL_FAST
     case 256: return runWideImpl<256>(x, scale, offset, W, out, rows, heads, extraBias);
@@ -465,6 +478,7 @@ inline bool runWide(bool pair16, int CW, const float* x, const float* scale, con
 #endif
     default: return false;
   }
+#endif
 }
 #else
 inline bool canRunWide(bool, int, const float*, size_t, int) { return false; }

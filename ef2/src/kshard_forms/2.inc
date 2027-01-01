@@ -121,11 +121,6 @@ template __global__ void layerNormRegK<4, true, float>(float const*, float*, uns
 template __global__ void layerNormRegK<8, true, __half>(float const*, __half*, unsigned long, int, float const*, float const*, float, int, int);
 template __global__ void layerNormRegK<8, true, __nv_bfloat16>(float const*, __nv_bfloat16*, unsigned long, int, float const*, float const*, float, int, int);
 template __global__ void layerNormRegK<8, true, float>(float const*, float*, unsigned long, int, float const*, float const*, float, int, int);
-template __global__ void lnh90::lnh90WK<256, 2, 2>(const __grid_constant__ lnh90::ParamsW);
-template __global__ void lnh90::lnh90WK<320, 2, 2>(const __grid_constant__ lnh90::ParamsW);
-template __global__ void lnh90::lnh90WK<384, 2, 2>(const __grid_constant__ lnh90::ParamsW);
-template __global__ void lnh90::lnh90WK<448, 2, 1>(const __grid_constant__ lnh90::ParamsW);
-template __global__ void lnh90::lnh90WK<512, 2, 1>(const __grid_constant__ lnh90::ParamsW);
 template __global__ void qkNormRopeK<30, false, false>(float const*, float*, float*, unsigned long, float const*, float const*, float2 const*, float, __half*, float const*, float const*);
 template __global__ void qkNormRopeK<30, true, false>(float const*, float*, float*, unsigned long, float const*, float const*, float2 const*, float, __half*, float const*, float const*);
 template __global__ void qkNormRopeK<30, true, true>(float const*, float*, float*, unsigned long, float const*, float const*, float2 const*, float, __half*, float const*, float const*);
@@ -146,10 +141,6 @@ template __global__ void tk90::tok90R3OneWaveK<false, tk90::R2TailParams, true, 
 template __global__ void tk90::tok90R3OneWaveK<false, tk90::R2TailParams, true, 9, true>(const __grid_constant__ tk90::R2TailParams);
 template __global__ void tk90::tok90R3OneWaveK<true, tk90::R2TailParams, true, 9, false>(const __grid_constant__ tk90::R2TailParams);
 template __global__ void tk90::tok90R3OneWaveK<true, tk90::R2TailParams, true, 9, true>(const __grid_constant__ tk90::R2TailParams);
-template __global__ void toutw90::toutW90F16K<320>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16K<384>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16K<448>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16K<512>(const __grid_constant__ toutw90::Params);
 template __global__ void tri90::transIn90K<false, false, 1024, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90K<true, false, 1024, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90K<true, false, 1024, true>(const __grid_constant__ tri90::TParams);

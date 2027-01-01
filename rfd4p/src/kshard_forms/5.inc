@@ -45,16 +45,6 @@ template __global__ void rfd4p::hadamardThenLnK<float, float, 8, false>(float co
 template __global__ void rfd4p::hadamardThenLnK<float, float, 8, true>(float const*, float const*, float*, float*, float const*, float const*, int, int, float2*);
 template __global__ void rfd4p::triInK<384, 256, false>(__half const*, float const*, __half const*, __half*, __half*, __half*, unsigned long, unsigned long, float2 const*, float2 const*, unsigned int, unsigned int);
 template __global__ void rfd4p::triInK<384, 256, true>(__half const*, float const*, __half const*, __half*, __half*, __half*, unsigned long, unsigned long, float2 const*, float2 const*, unsigned int, unsigned int);
-template __global__ void tinw90::tinw90RK<320, false, tinw90::Params, true>(const __grid_constant__ tinw90::Params);
-template __global__ void tinw90::tinw90RK<320, false, tinw90::PlaneParams, true>(const __grid_constant__ tinw90::PlaneParams);
-template __global__ void tinw90::tinw90RK<384, false, tinw90::Params, false>(const __grid_constant__ tinw90::Params);
-template __global__ void tinw90::tinw90RK<384, false, tinw90::PlaneParams, false>(const __grid_constant__ tinw90::PlaneParams);
-template __global__ void tinw90::tinw90RK<384, true, tinw90::Params, false>(const __grid_constant__ tinw90::Params);
-template __global__ void tinw90::tinw90RK<448, false, tinw90::Params, true>(const __grid_constant__ tinw90::Params);
-template __global__ void tinw90::tinw90RK<448, false, tinw90::PlaneParams, true>(const __grid_constant__ tinw90::PlaneParams);
-template __global__ void tinw90::tinw90RK<512, false, tinw90::Params, false>(const __grid_constant__ tinw90::Params);
-template __global__ void tinw90::tinw90RK<512, false, tinw90::PlaneParams, false>(const __grid_constant__ tinw90::PlaneParams);
-template __global__ void tinw90::tinw90RK<512, true, tinw90::Params, false>(const __grid_constant__ tinw90::Params);
 template __global__ void tk90::tok90K<1, 2, 4, false, false, false, false, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90K<1, 2, 4, false, false, false, true, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90K<1, 4, 2, false, false, false, false, false>(const __grid_constant__ tk90::Params);
@@ -115,7 +105,3 @@ template __global__ void tk90::tok90_6wgK<true, 64, true, true, false>(const __g
 template __global__ void tk90::tok90_6wgK<true, 64, true, true, true>(const __grid_constant__ tk90::SixWgRectP);
 template __global__ void tokpack12::packK<false>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
 template __global__ void tokpack12::packK<true>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void toutw90::toutW90F16R3K<384, false, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R3K<384, false, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R3K<384, true, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R3K<384, true, true>(const __grid_constant__ toutw90::Params);

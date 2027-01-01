@@ -125,8 +125,6 @@ template __global__ void tc5a::flashTc<2, false>(const __grid_constant__ CUtenso
 template __global__ void tc5a::flashTc<2, true>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __half const*, __half*, int, int, int, float, float const*, int);
 template __global__ void tc5a::flashTc<3, false>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __half const*, __half*, int, int, int, float, float const*, int);
 template __global__ void tc5a::flashTc<3, true>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __half const*, __half*, int, int, int, float, float const*, int);
-template __global__ void tinw90::tinw90W40KStmK<320, 3>(const __grid_constant__ tinw90::Params);
-template __global__ void tinw90::tinw90W40KStmK<448, 3>(const __grid_constant__ tinw90::Params);
 template __global__ void tk90::r400::tok90R400_128ctaK<false>(const __grid_constant__ tk90::R2TailParams);
 template __global__ void tk90::r400::tok90R400_128ctaK<true>(const __grid_constant__ tk90::R2TailParams);
 template __global__ void tk90::tok90Single1K<4, 2, false, false>(const __grid_constant__ tk90::Params);

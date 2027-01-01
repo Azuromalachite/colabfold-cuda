@@ -13,7 +13,40 @@
 #include "fusedtriangle.cuh"
 #include "liveplanes.cuh"
 #include "tout90.cuh"      // (Hopper: the triangle output kernel on wgmma)
+#include "t2bytes16.h"
+#ifndef LF_NO_WIDE90
+#define LF_NO_WIDE90 0
+#endif
+#if LF_NO_WIDE90 != 0 && LF_NO_WIDE90 != 1
+#error "LF_NO_WIDE90 must be 0 or 1"
+#endif
+#if !LF_NO_WIDE90
 #include "toutw90.cuh"     // (Hopper: wide-pair 384/512-ch triangle output on wgmma)
+#else
+#undef LF_TOUTW90_TIN8
+#define LF_TOUTW90_TIN8 0
+#undef LF_TOUTW90_GIN8
+#define LF_TOUTW90_GIN8 0
+namespace toutw90 {
+inline LF_TLS const void* WIDE_T2_E8_PTR = nullptr;
+inline bool willUseFp8T2E8() { return false; }
+inline bool willUseBytes16() { return false; }
+inline void zeroPlanes(__nv_bfloat16* p, size_t plane, int K, int C) {
+  if (K < C) CK(cudaMemsetAsync(p + plane * K, 0, plane * (C - K) * sizeof(__nv_bfloat16), STREAM));
+}
+[[noreturn]] inline void unexpectedWide90(const char* what, int C, int L) {
+  fprintf(stderr, "wide90: unexpected %s launch (C=%d, L=%d) with LF_NO_WIDE90=1. Rebuild with --define=LF_NO_WIDE90=0\n",
+          what, C, L);
+  lfExit(1);
+}
+template <int C, class T2>
+inline bool run(bool pair16, const __nv_bfloat16*, const float*, const float*, const half*,
+                const T2*, float*, int L, int, int = C, int = C) {
+  if (hopperKernels() && pair16) unexpectedWide90("toutw90", C, L);
+  return false;
+}
+}  // namespace toutw90
+#endif
 #ifndef TOUT90_R
 #define TOUT90_R 2
 #define TOUT90_NST 2

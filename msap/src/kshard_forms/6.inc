@@ -8,15 +8,6 @@ template __global__ void contactK<__nv_bfloat16>(__nv_bfloat16 const*, float con
 template __global__ void contactK<float>(float const*, float const*, float const*, float const*, float const*, float*, unsigned long);
 template __global__ void ctr4s::contract4sK<1>(const __grid_constant__ ctr4s::Params);
 template __global__ void ctr4s::contract4sK<2>(const __grid_constant__ ctr4s::Params);
-template __global__ void diffattn80::diffAttn48K<1, false, 16>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<1, false, 32>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<1, false, 48>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<2, false, 16>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<2, false, 32>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<2, false, 48>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<2, true, 16>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<2, true, 32>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
-template __global__ void diffattn80::diffAttn48K<2, true, 48>(__half const*, __half const*, int, __half*, int, int, int, float, float const*);
 template __global__ void dropoutK<__nv_bfloat16>(float const*, __nv_bfloat16*, unsigned long, float, unsigned long, unsigned long, unsigned long);
 template __global__ void dropoutK<float>(float const*, float*, unsigned long, float, unsigned long, unsigned long, unsigned long);
 template __global__ void flash80v2::flashGrid80_64x2K<__half>(__half const*, __half const*, int, __half*, int, int, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, int);
@@ -101,12 +92,6 @@ template __global__ void tc8::contract528K<4, false>(const __grid_constant__ tc8
 template __global__ void tc8::contract528K<4, true>(const __grid_constant__ tc8::Params528);
 template __global__ void tf8::transitionUpF8K<__nv_bfloat16, false>(float const*, float const*, float const*, __nv_fp8_e4m3 const*, float, __nv_fp8_e4m3*, unsigned long, int);
 template __global__ void ti8f::transitionI8K<__nv_bfloat16>(float const*, float*, float const*, float const*, unsigned char const*, unsigned long, int);
-template __global__ void tk90::r400::tok90R400_128ctaK<false>(const __grid_constant__ tk90::R2TailParams);
-template __global__ void tk90::r400::tok90R400_128ctaK<true>(const __grid_constant__ tk90::R2TailParams);
-template __global__ void tk90::tok90Single1K<4, 2, false, false>(const __grid_constant__ tk90::Params);
-template __global__ void tk90::tok90Single1K<4, 2, false, true>(const __grid_constant__ tk90::Params);
-template __global__ void tk90::tok90Single1K<4, 2, true, false>(const __grid_constant__ tk90::Params);
-template __global__ void tk90::tok90Single1K<4, 2, true, true>(const __grid_constant__ tk90::Params);
 template __global__ void towerFp8Epilogue2DK<false>(float const*, float*, float const*, float const*, int, float, float);
 template __global__ void towerFp8Epilogue2DK<true>(float const*, float*, float const*, float const*, int, float, float);
 template __global__ void towerQuantXRegK<1>(__half const*, __nv_fp8_e4m3*, float*, int);

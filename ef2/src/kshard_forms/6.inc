@@ -265,8 +265,6 @@ template __global__ void ti8w::quantiseW1K<448, 16>(__half const*, unsigned char
 template __global__ void ti8w::quantiseW1K<512, 16>(__half const*, unsigned char*, int);
 template __global__ void tin90::foldZeroSum4i64K<false>(__half const*, __half const*, float const*, float const*, __half*);
 template __global__ void tin90::foldZeroSum4i64K<true>(__half const*, __half const*, float const*, float const*, __half*);
-template __global__ void tinw90::tinw90W40KStmK<320, 3>(const __grid_constant__ tinw90::Params);
-template __global__ void tinw90::tinw90W40KStmK<448, 3>(const __grid_constant__ tinw90::Params);
 template __global__ void tk90::r400::tok90R400_128ctaK<false>(const __grid_constant__ tk90::R2TailParams);
 template __global__ void tk90::r400::tok90R400_128ctaK<true>(const __grid_constant__ tk90::R2TailParams);
 template __global__ void tk90::tok90Single1K<4, 2, false, false>(const __grid_constant__ tk90::Params);

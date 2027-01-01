@@ -1,6 +1,5 @@
 // The kernels of kshard3_tu.cu. Written by dev/gen_kshard_forms.py.
 template __global__ void flashGrid2R<32, 2, 48, 2, 2, false, false, __half, true, true, false>(__half const*, __half const*, int, __half*, int, int, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, int);
-template __global__ void flashGrid2R<48, 4, 48, 2, 1, false, false, unsigned char, true, false, false>(__half const*, __half const*, int, unsigned char*, int, int, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, int);
 template __global__ void gin90::gin90K<2, 3, false, false>(const __grid_constant__ gin90::Params);
 template __global__ void gin90::gin90K<2, 3, true, false>(const __grid_constant__ gin90::Params);
 template __global__ void gin90::gin90K<2, 3, true, true>(const __grid_constant__ gin90::Params);
@@ -27,10 +26,6 @@ template __global__ void gout90::goutgGin90K<true, true, gout90::ParamsGGE, true
 template __global__ void gout90::goutgGin90K<true, true, gout90::ParamsGGE, true, true, false, true, false, false, false, 2, false, false, false, false, false>(const __grid_constant__ gout90::ParamsGGE);
 template __global__ void gout90::goutgGin90K<true, true, gout90::ParamsGGE, true, true, true, false, false, false, false, 2, false, false, false, false, false>(const __grid_constant__ gout90::ParamsGGE);
 template __global__ void gout90::goutgGin90K<true, true, gout90::ParamsGGE, true, true, true, true, false, false, false, 2, false, false, false, false, false>(const __grid_constant__ gout90::ParamsGGE);
-template __global__ void tk90::tok90R3FullK<false, false>(const __grid_constant__ tk90::Params);
-template __global__ void tk90::tok90R3FullK<false, true>(const __grid_constant__ tk90::Params);
-template __global__ void tk90::tok90R3FullK<true, false>(const __grid_constant__ tk90::Params);
-template __global__ void tk90::tok90R3FullK<true, true>(const __grid_constant__ tk90::Params);
 template __global__ void tout90::toutGin90K<false, false, 0, false, 0, false, false, false, false, false, 2, false, false, false>(const __grid_constant__ tout90::ParamsTG);
 template __global__ void tout90::toutGin90K<false, false, 2, false, 0, false, false, false, false, false, 2, false, false, false>(const __grid_constant__ tout90::ParamsTG);
 template __global__ void tout90::toutGin90K<false, false, 3, false, 0, false, false, false, false, false, 2, false, false, false>(const __grid_constant__ tout90::ParamsTG);
@@ -39,14 +34,6 @@ template __global__ void tout90::toutGin90K<true, true, 0, false, 0, false, fals
 template __global__ void tout90::toutGin90K<true, true, 2, false, 0, false, false, false, false, false, 2, false, false, false>(const __grid_constant__ tout90::ParamsTG);
 template __global__ void tout90::toutGin90K<true, true, 3, false, 0, false, false, false, false, false, 2, false, false, false>(const __grid_constant__ tout90::ParamsTG);
 template __global__ void tout90::toutGin90K<true, true, 3, true, 0, false, false, false, false, false, 2, false, false, false>(const __grid_constant__ tout90::ParamsTG);
-template __global__ void toutw90::toutW90F16R2K<320, false, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R2K<320, false, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R2K<320, true, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R2K<320, true, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R2K<448, false, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R2K<448, false, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R2K<448, true, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R2K<448, true, true>(const __grid_constant__ toutw90::Params);
 template __global__ void tri90::goutTrans256SRK<1024>(const __grid_constant__ tri90::GoutTParams);
 template __global__ void tri90::goutTrans256SRK<512>(const __grid_constant__ tri90::GoutTParams);
 template __global__ void triangleOutK<256, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 3, __half, false, false>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap, int, bool);

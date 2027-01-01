@@ -52,14 +52,6 @@ template __global__ void tout90::toutGin90K<true, true, 0, false, 0, false, fals
 template __global__ void tout90::toutGin90K<true, true, 2, false, 0, false, false, false, false, false, 2, false, false, false>(const __grid_constant__ tout90::ParamsTG);
 template __global__ void tout90::toutGin90K<true, true, 3, false, 0, false, false, false, false, false, 2, false, false, false>(const __grid_constant__ tout90::ParamsTG);
 template __global__ void tout90::toutGin90K<true, true, 3, true, 0, false, false, false, false, false, 2, false, false, false>(const __grid_constant__ tout90::ParamsTG);
-template __global__ void toutw90::toutW90F16R2K<320, false, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R2K<320, false, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R2K<320, true, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R2K<320, true, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R2K<448, false, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R2K<448, false, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R2K<448, true, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R2K<448, true, true>(const __grid_constant__ toutw90::Params);
 template __global__ void tri90::goutTrans256SRK<1024>(const __grid_constant__ tri90::GoutTParams);
 template __global__ void tri90::goutTrans256SRK<512>(const __grid_constant__ tri90::GoutTParams);
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 4, __half, false, false>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap, int, bool);

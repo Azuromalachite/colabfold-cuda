@@ -51,7 +51,3 @@ template __global__ void tk90::tok90_7wg600K<true, 64, false, false, false>(cons
 template __global__ void tk90::tok90_7wg600K<true, 64, true, false, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90_7wg600K<true, 64, true, true, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90_7wg600K<true, 64, true, true, true>(const __grid_constant__ tk90::Params);
-template __global__ void toutw90::toutW90F16R3K<384, false, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R3K<384, false, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R3K<384, true, false>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90F16R3K<384, true, true>(const __grid_constant__ toutw90::Params);

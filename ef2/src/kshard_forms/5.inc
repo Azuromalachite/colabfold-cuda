@@ -75,16 +75,6 @@ template __global__ void ti8w::transitionUpI8WK<__nv_bfloat16, __nv_bfloat16, 32
 template __global__ void ti8w::transitionUpI8WK<__nv_bfloat16, __nv_bfloat16, 384, 8, 16, 2>(float const*, float const*, float const*, unsigned char const*, __nv_bfloat16*, unsigned long, int);
 template __global__ void ti8w::transitionUpI8WK<__nv_bfloat16, __nv_bfloat16, 448, 8, 16, 2>(float const*, float const*, float const*, unsigned char const*, __nv_bfloat16*, unsigned long, int);
 template __global__ void ti8w::transitionUpI8WK<__nv_bfloat16, __nv_bfloat16, 512, 8, 16, 2>(float const*, float const*, float const*, unsigned char const*, __nv_bfloat16*, unsigned long, int);
-template __global__ void tinw90::tinw90RK<320, false, tinw90::Params, true>(const __grid_constant__ tinw90::Params);
-template __global__ void tinw90::tinw90RK<320, false, tinw90::PlaneParams, true>(const __grid_constant__ tinw90::PlaneParams);
-template __global__ void tinw90::tinw90RK<384, false, tinw90::Params, false>(const __grid_constant__ tinw90::Params);
-template __global__ void tinw90::tinw90RK<384, false, tinw90::PlaneParams, false>(const __grid_constant__ tinw90::PlaneParams);
-template __global__ void tinw90::tinw90RK<384, true, tinw90::Params, false>(const __grid_constant__ tinw90::Params);
-template __global__ void tinw90::tinw90RK<448, false, tinw90::Params, true>(const __grid_constant__ tinw90::Params);
-template __global__ void tinw90::tinw90RK<448, false, tinw90::PlaneParams, true>(const __grid_constant__ tinw90::PlaneParams);
-template __global__ void tinw90::tinw90RK<512, false, tinw90::Params, false>(const __grid_constant__ tinw90::Params);
-template __global__ void tinw90::tinw90RK<512, false, tinw90::PlaneParams, false>(const __grid_constant__ tinw90::PlaneParams);
-template __global__ void tinw90::tinw90RK<512, true, tinw90::Params, false>(const __grid_constant__ tinw90::Params);
 template __global__ void tk90::tok90L112K<false, false, false, false>(const __grid_constant__ tk90::R2TailParams);
 template __global__ void tk90::tok90L112K<false, false, false, true>(const __grid_constant__ tk90::R2TailParams);
 template __global__ void tk90::tok90L112K<false, false, true, false>(const __grid_constant__ tk90::R2TailParams);
