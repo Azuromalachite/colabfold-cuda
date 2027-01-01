@@ -3654,6 +3654,14 @@ weaker than it sounded: with a single copy there is nothing for the two summarie
 The caveat belongs on a multi-copy target, not on these, and stating it generally was the same mistake
 as quoting a flag without its caller.
 
+It is narrower still, because the pool has no multi-copy target at all. Across all 12 shipped
+reference runs carrying ligand data, covering 31 distinct ligand targets, every target has exactly one
+`ligand_id` and exactly one row a (target, seed, sample) -- no duplicated rows, no second copy,
+anywhere. So on this pool `--joint` and the legacy reconstruction agree by construction, and the
+distinction is worth knowing only for a target from outside it. That is checkable from
+`reference/*/eval/run/raw/interface_protein_ligand_ost.csv` without any local run, which is the useful
+part: the copy structure is a property of the benchmark, not of whoever folded it.
+
 One consequence that does not depend on copies. `ligands.py` takes its mean over available scores and
 requires one on each side, and counts a missing verdict as a miss; so when two arms score different
 numbers of poses, part of any mean difference is which poses were scored rather than how well they
