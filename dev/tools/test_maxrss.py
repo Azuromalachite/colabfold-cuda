@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import maxrss  # noqa: E402
@@ -23,6 +24,18 @@ TOOL = os.path.join(HERE, "maxrss.py")
 
 
 class MeasureTests(unittest.TestCase):
+    def test_no_signal_wait_uses_original_wait4(self):
+        with mock.patch.object(maxrss.signal, "sigtimedwait", None, create=True):
+            code, _, _ = maxrss.measure([PY, "-c", "import sys; sys.exit(3)"])
+        self.assertEqual(code, 3)
+
+    def test_forwarding_requires_signal_wait_before_fork(self):
+        with mock.patch.object(maxrss.signal, "sigtimedwait", None, create=True), \
+             mock.patch.object(maxrss.os, "fork") as fork:
+            with self.assertRaisesRegex(maxrss.MeasureError, "forward-stops"):
+                maxrss.measure([PY, "-c", "pass"], forward_stops=True)
+            fork.assert_not_called()
+
     def test_exit_status_zero(self):
         code, peak, wall = maxrss.measure([PY, "-c", "pass"])
         self.assertEqual(code, 0)

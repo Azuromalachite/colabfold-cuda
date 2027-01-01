@@ -112,6 +112,9 @@ def measure(argv, forward_stops=False):
     sigtimedwait, so an importing caller's handlers are untouched and its mask
     is restored before this returns, by whichever path it returns.
 
+    On a host without the Linux signal wait API the default is the
+    original blocking wait4 measurement. Forwarding requires that API.
+
     **Which mode to use.**
 
       - *Default, `forward_stops=False`.*  The ordinary benchmark path, and
@@ -144,9 +147,18 @@ def measure(argv, forward_stops=False):
     t0 = time.monotonic()
     # Block before forking, so a signal arriving in the window between fork and
     # the first wait cannot be lost: it stays pending and sigtimedwait finds it.
-    held = signal.pthread_sigmask(signal.SIG_BLOCK, set())   # read, change none
-    ours = (_STOP | {_WAKE}) - held
-    prior = signal.pthread_sigmask(signal.SIG_BLOCK, ours)
+    # Probe before fork. Some Unix platforms have wait4 but no sigtimedwait.
+    use_signals = (sys.platform.startswith("linux")
+                   and callable(getattr(signal, "pthread_sigmask", None))
+                   and callable(getattr(signal, "sigtimedwait", None)))
+    if forward_stops and not use_signals:
+        raise MeasureError("--forward-stops requires Linux with sigtimedwait and pthread_sigmask")
+    prior = None
+    ours = set()
+    if use_signals:
+        held = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        ours = (_STOP | {_WAKE}) - held
+        prior = signal.pthread_sigmask(signal.SIG_BLOCK, ours)
     try:
         try:
             pid = os.fork()
@@ -157,7 +169,8 @@ def measure(argv, forward_stops=False):
             # started with SIGTERM blocked would ignore the stop this wrapper
             # forwards, which is the opposite of the point.
             try:
-                signal.pthread_sigmask(signal.SIG_SETMASK, prior)
+                if prior is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, prior)
                 os.execvp(argv[0], argv)
             except FileNotFoundError:
                 os._exit(127)
@@ -168,19 +181,17 @@ def measure(argv, forward_stops=False):
             os._exit(127)                                 # pragma: no cover
         forwarded = set()
         while True:
-            done, status, usage = os.wait4(pid, os.WNOHANG)
+            done, status, usage = os.wait4(pid, os.WNOHANG if ours else 0)
             if done == pid:
                 break
-            if not ours:
-                time.sleep(_POLL_S)         # caller blocked everything we want
-                continue
             info = signal.sigtimedwait(ours, _POLL_S)
             if info is None or info.si_signo == _WAKE:
                 continue
             if forward_stops and _should_forward(info, forwarded):
                 _forward(info, pid, forwarded)
     finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, prior)
+        if prior is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, prior)
     wall = time.monotonic() - t0
     if os.WIFSIGNALED(status):
         code = 128 + os.WTERMSIG(status)

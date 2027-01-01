@@ -26,6 +26,13 @@ import tempfile
 import time
 import unittest
 
+def setUpModule():
+    if not (sys.platform.startswith("linux")
+            and callable(getattr(signal, "pthread_sigmask", None))
+            and callable(getattr(signal, "sigtimedwait", None))):
+        raise unittest.SkipTest("Linux signal wait API required for stop tests")
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAXRSS = os.path.join(HERE, "maxrss.py")
 
