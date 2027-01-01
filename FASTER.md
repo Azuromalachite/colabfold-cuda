@@ -2513,11 +2513,12 @@ The `cf-af3` gate passed 107 cases on the H100 and 115 on the A100, and the `cf-
 | #2210 `LF_FG2R64_L2_SM12` 0, off | OSYDEN, CODEX | Chai-1 on Blackwell | Start at 961 tokens. Shorter inputs got slower on an RTX PRO 6000. |
 | #2238 `LF_RF3_ROWCOL8` 0, off | azam-huss (TAMARIND) | RosettaFold3 on Hopper, 8-bit mode | Compute row and column attention in one kernel. Accuracy round R24 is open. |
 | `LF_MSA_WEIGHTS_REG8` 0, off | ORBIT, CODEX | MSA row weights | Keep eight values per thread in registers. Same output. |
-| #2248 `LF_EF2_SHIM_FUSE` 0, off | ChocoParrot, CODEX | ESMFold2 | Project the language model's states once instead of 81 times. |
-| #2249 `LF_ESMC_EXPAND8` 0, off | ChocoParrot, CODEX | ESM-C | Expand the 8-bit weights eight rows at a time. Same output. Faster on the author's V100, slower in one of two uses on an A100. |
+| #2248 `LF_EF2_SHIM_FUSE` 0, off | ChocoParrot, CODEX | ESMFold2 | Project the weighted sum of the language model's states once, instead of each of its 37 or 81 states. The output changes slightly. |
+| #2249 `LF_ESMC_EXPAND8` 0, off | ChocoParrot, CODEX | ESM-C | Expand the 8-bit weights eight rows at a time. Same output. Faster on the author's V100. On an A100 the expansion took 4% less time in the 6B model and 3% more in ESMFold2. |
 | #2255 | Kieran Didi | ESMFold2 | Pass over a sample whose ranking score is not a number. Before, such a first sample stayed the best. |
 | #2254 | Kieran Didi | `cf-af3` output | Stop when a template file holds an atom slot that is not a number. |
 | #2149, #2152, #2153, #2154 | Thanakrit (Austin) Wongsatit | Attention launchers | Check grid sizes, key lengths and buffer layouts before a launch. Valid jobs run as before. |
+| #2257 | Kieran Didi | `cf-af3` output | Write `null` in the confidence matrices for a value that is not finite. JSON has no word for NaN or infinity. |
 | #2268 | OSYDEN, CODEX | Tests | Check the 8-bit overflow flag of `LF_FG2R64_L2_SM12` on both sides of its limit. All 29 cases pass on an RTX PRO 6000. |
 | #2236, #2239, `dev/tools/resusage.py` | HOMIE, CODEX | Developer notes and tools | Show how much a fold's time jumps where a length crosses a tile boundary on Ada. Read each kernel's registers and stack from a build or a saved dump. |
 
