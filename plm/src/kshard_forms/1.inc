@@ -1,7 +1,4 @@
 // The kernels of kshard1_tu.cu. Written by dev/gen_kshard_forms.py.
-template __global__ void cub::DeviceSegmentedRadixSortKernel<cub::DeviceRadixSortPolicy<float, int, int>::Policy900, false, true, float, int, int*, int*, int, cub::detail::identity_decomposer_t>(float const*, float*, int const*, int*, int*, int*, int, int, int, cub::detail::identity_decomposer_t);
-template __global__ void cub::DeviceSegmentedRadixSortKernel<cub::DeviceRadixSortPolicy<float, int, int>::Policy900, true, true, float, int, int*, int*, int, cub::detail::identity_decomposer_t>(float const*, float*, int const*, int*, int*, int*, int, int, int, cub::detail::identity_decomposer_t);
-template __global__ void cub::EmptyKernel<void>();
 template __global__ void esm2::layerNormK<__half>(float const*, __half*, int, int, float const*, float const*);
 template __global__ void esm2::layerNormK<float>(float const*, float*, int, int, float const*, float const*);
 template __global__ void esm2::layerNormWideK<5, __half, false>(float*, __half*, float const*, float const*, float const*);

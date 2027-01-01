@@ -58,12 +58,16 @@ def declarations():
     return marked
 
 
-def forms(obj):
+def forms(obj, *, skip_cub=False):
     marked = declarations()
     found = sorted({n[len('.text.'):] for n, sm, h in kernels.kernels(obj)[0] if n.startswith('.text.')})
     out = set()
     for x in subprocess.run(['c++filt'], input='\n'.join(found), capture_output=True, text=True, check=True).stdout.splitlines():
         x = re.sub(r'\b(?:CUB|THRUST)_\d+(?:_\d+)*(?:_\w+?)?_NS::', '', x)      # (an inline namespace named after the target card)
+        # PLM's driver compiles the SAE sort itself. The same CUB kernels appear incidentally in each
+        # full part. Their names and policy types vary by toolkit, so never pin them in the part lists.
+        if skip_cub and x.startswith('void cub::'):
+            continue
         m = re.match(r'^void ((?:\w+::)*(\w+))<', x)
         if not m:
             continue                           # not a template: its definition is enough
@@ -118,7 +122,8 @@ def main(argv=None):
     port, n, obj = rest
     path = os.path.join(ROOT, port, 'src', 'kshard_forms', n + '.inc')
     own = made_in_headers()
-    listed = [f for f in forms(obj) if re.sub(r'\s', '', f[len('template __global__ void '):].split('(')[0]) not in own]
+    listed = [f for f in forms(obj, skip_cub=(os.path.normpath(port) == 'plm'))
+              if re.sub(r'\s', '', f[len('template __global__ void '):].split('(')[0]) not in own]
     text = f'// The kernels of kshard{n}_tu.cu. Written by dev/gen_kshard_forms.py.\n' + ''.join(f + '\n' for f in listed)
     if check:
         with open(path, encoding='utf-8') as f:

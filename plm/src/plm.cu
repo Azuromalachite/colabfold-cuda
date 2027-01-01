@@ -15,11 +15,12 @@
 #include <chrono>
 #endif
 #include "../esm2.cuh"
+// Only the driver owns the kernels in these headers, including the toolkit's CUB sort in sae.cuh.
+// Keep the callers when inferring the forms from a full part.
+#if !LF_KSHARD_EXPLICIT || LF_KSHARD == 0
 #include "../esm3_input.cuh"
 #include "../sae.cuh"
 #include "../masked.cuh"
-// Explicit parts still need the CUB headers in sae.cuh. The remaining code is for the caller.
-#if !LF_KSHARD_EXPLICIT || LF_KSHARD == 0
 #include "../../cpp/featurise/fetch.h"
 #include <fstream>
 

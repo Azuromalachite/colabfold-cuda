@@ -1,7 +1,4 @@
 // The kernels of kshard4_tu.cu. Written by dev/gen_kshard_forms.py.
-template __global__ void cub::DeviceSegmentedRadixSortKernel<cub::DeviceRadixSortPolicy<float, int, int>::Policy900, false, true, float, int, int*, int*, int, cub::detail::identity_decomposer_t>(float const*, float*, int const*, int*, int*, int*, int, int, int, cub::detail::identity_decomposer_t);
-template __global__ void cub::DeviceSegmentedRadixSortKernel<cub::DeviceRadixSortPolicy<float, int, int>::Policy900, true, true, float, int, int*, int*, int, cub::detail::identity_decomposer_t>(float const*, float*, int const*, int*, int*, int*, int, int, int, cub::detail::identity_decomposer_t);
-template __global__ void cub::EmptyKernel<void>();
 template __global__ void flashGridHalf<16, 4, false, 64, false, 1, false, false>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
 template __global__ void flashGridHalf<16, 4, false, 64, true, 1, false, false>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
 template __global__ void flashGridHalf<16, 4, false, 64, true, 3, false, false>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);

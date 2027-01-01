@@ -36,6 +36,21 @@ class TestGenKshardForms(unittest.TestCase):
             self.assertIn('realK', marked)
             self.assertEqual(marked['realK'], {(2, frozenset({0}))})
 
+    def test_plm_skips_driver_cub_kernels_only_in_its_part_lists(self):
+        mod = _load_mod()
+        syms = ('void cub::CUB_200700_800_NS::DeviceSegmentedRadixSortKernel<int>(int)\n'
+                'void cub::EmptyKernel<void>()\n'
+                'void esm2::layerNormK<float>(float*)\n')
+        proc = mock.Mock(returncode=0, stdout=syms, stderr='')
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(mod, 'ROOT', td), \
+             mock.patch.object(mod.kernels, 'kernels', return_value=([('.text._Z3foo', 'sm_80', '')],)), \
+             mock.patch.object(mod.subprocess, 'run', return_value=proc), mock.patch.object(sys, 'stdout', io.StringIO()):
+            for port in ('plm', 'af3'):
+                mod.main([port, '1', 'dummy.o'])
+                text = (Path(td) / port / 'src' / 'kshard_forms' / '1.inc').read_text(encoding='utf-8')
+                self.assertIn('void esm2::layerNormK<float>(float*);', text)
+                self.assertEqual(text.count('void cub::'), 0 if port == 'plm' else 2)
+
     def test_forms_rejects_unbalanced_templates_malformed_parens_and_empty_args(self):
         mod = _load_mod()
         bad_demangled = [
@@ -83,7 +98,7 @@ class TestGenKshardForms(unittest.TestCase):
                 'template __global__ void pageK<true, 3>(const float*, int);\n#endif\n'
                 'template __global__ void alwaysK<true>(int);\n')
             mod.ROOT = td
-            mod.forms = lambda obj: ['template __global__ void pageK<false, 3>(float const*, int);',
+            mod.forms = lambda obj, **_: ['template __global__ void pageK<false, 3>(float const*, int);',
                                      'template __global__ void pageK<true, 3>(float const*, int);']
             with mock.patch('sys.stdout', new_callable=io.StringIO):
                 mod.main(['af3', '2', 'unused.o'])
