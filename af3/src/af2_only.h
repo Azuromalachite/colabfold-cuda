@@ -50,8 +50,14 @@
 #ifndef LF_FL64_SEER8
 #define LF_FL64_SEER8 0
 #endif
+#if defined(LF_AF2_SEER_SM12) && LF_AF2_SEER_SM12
+#ifndef LF_FL8_SP_SEER_SM12
+#define LF_FL8_SP_SEER_SM12 1
+#endif
+#else
 #ifndef LF_FL8_SP_SEER_SM12
 #define LF_FL8_SP_SEER_SM12 0
+#endif
 #endif
 #if LF_AF2_MSA16_SP == 0 && LF_AF2_MSA8_SP == 0
 #ifndef LF_FL_SEER_WIDE_JOINT
@@ -67,7 +73,7 @@
 #define LF_FL16_SP_SEER 0
 #endif
 #endif
-#if LF_AF2_SEER == 0 && LF_AF2_SEER16 == 0 && !LF_AF2_SP && LF_AF2_MSA16_SP == 0 && LF_AF2_MSA8_SP == 0
+#if LF_AF2_SEER == 0 && LF_AF2_SEER16 == 0 && !LF_AF2_SP && (!defined(LF_AF2_SEER_SM12) || !LF_AF2_SEER_SM12) && LF_AF2_MSA16_SP == 0 && LF_AF2_MSA8_SP == 0
 #ifndef LF_FL_SP_PASSES
 #define LF_FL_SP_PASSES 0
 #endif
