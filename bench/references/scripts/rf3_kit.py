@@ -1,6 +1,6 @@
 # rf3_kit.py <mode> <cfg> <case>: rf3_h2h_r4.py run in the Anthropic rosettafold3 kit's opt interpreter with ROSETTAFOLD3_OPT=<mode> (its README: `source configs/<card>.env && ROSETTAFOLD3_OPT=<mode> opt/venv/bin/python -m rf3.cli fold`)
 # rf3_h2h.py: RoseTTAFold3 (foundry, rf3_foundry_01_24_latest_remapped.ckpt) through rf3_run.py - two copies of each case in
-# one process, each prediction's validation step timed; 4 passes (n_recycles 3), 200 steps, 1 sample, early stop off
+# one process, each prediction's validation step timed; 4 passes (n_recycles 4), 200 steps, 1 sample, early stop off
 import json, os, re, subprocess, sys, time, threading, pathlib, shutil
 MODE, CFG = sys.argv[1], sys.argv[2]
 cases = json.load(open("cases.json")); only = sys.argv[3:] or list(cases)
