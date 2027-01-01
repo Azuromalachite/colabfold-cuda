@@ -430,12 +430,17 @@ inline const Ef2TriProd8hW* ef2TriProd8hTiles(const std::string& Tn, int C) {
 // stride, or 6% on a wider one (the planes' extra bytes: 800 on rows of 800 -> 832 was 3.3% faster and level end to end), on cuBLASLt
 // 13.0.2, and faster on 13.3.0 and 13.8.2 too (272, 304, 1,872 and 1,952 were not, so they are left out). --fp8 trunk, byte-exact, H100
 // SXM: ESMFold2 1,000 tokens -0.8%, 1,200 -2.1%; ESMFold2-Fast 368 -1.7%, 457 -1.3%, 624 -2.5%, 880 -1.1%, 1,000 -0.8%, 1,104 -2.3%,
-// 1,113 -2.0%, 1,200 -1.9%, 1,232 -2.9%, 1,392 -4.8%, 1,584 -2.9% (+128 MiB peak). LF_EF2_LPPAD=0: off
+// 1,113 -2.0%, 1,200 -1.9%, 1,232 -2.9%, 1,392 -4.8%, 1,584 -2.9% (+128 MiB peak). Off: --define=LF_EF2_LPPAD=0
+#ifndef LF_EF2_LPPAD
+#define LF_EF2_LPPAD 1
+#endif
+#if LF_EF2_LPPAD != 0 && LF_EF2_LPPAD != 1
+#error "LF_EF2_LPPAD must be 0 or 1"
+#endif
 inline int tri8PadLp(int L, int Lp) {
   static const bool on = [] {
-    const char* e = getenv("LF_EF2_LPPAD");
     const size_t v = cublasLtGetVersion();
-    return !(e && atoi(e) == 0) && ccOf() == 90 && tri90::smCount() >= 128 && v >= 130000 && v < 140000;
+    return LF_EF2_LPPAD && ccOf() == 90 && tri90::smCount() >= 128 && v >= 130000 && v < 140000;
   }();
   if (!on) return Lp;
   static const short P[][3] = {
