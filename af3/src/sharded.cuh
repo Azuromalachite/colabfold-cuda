@@ -513,105 +513,112 @@ LF_ONCE_H void triangleOn(const mg::Shared& z, const float* mask, int n, int C, 
     if (rounds) { const int k0 = q * K, k1 = std::min(C, k0 + K); from = std::min(k1, k0 + r * gR); to = std::min(k1, from + gR); }
     else { from = std::min(cHi[r], cLo[r] + q * g); to = std::min(cHi[r], from + g); }
   };
-  wideWidth256(C, [&](auto cw) {
-    constexpr int CC = decltype(cw)::value, WO = 4;
-    wideWarps<CC>(C, [&](auto warps) {
-      constexpr int WI = decltype(warps)::value;
-      WITH_PAIR_T(
-        static LF_TLS bool attr = false;
-        constexpr auto kern = triIn256For<CC, WI, TQ, PT>();
-        const unsigned grid = (unsigned)(((size_t)rows * np + triInRowsOf(WI) - 1) / triInRowsOf(WI));
-        // this rank's rows of a and b, channels [k0, k1) (the gate's too where t2 is handed), at aL's channel 0
-        // (a window - rounds' a few channels, one or two of the kernel's 8-channel steps a block - on the plain 8-warp form
-        // where the whole pass takes the two-tile one: two tiles a warp pay off over 32 steps' weight fragments, and a
-        // window is its rows' loads - 2.26 -> 1.60 ms a C / 32 window at 4,940 tokens on a simulated rank of 8, with
-        // lnRowsToShared's 16-byte rows)
-        auto produce = [&](int k0, int k1, half* gate) {
-          if (rows <= 0) return;
-          RectMap win = mineRm; win.ab0 = k0 / 8; win.ab1 = k1 / 8;
-          const size_t back = (size_t)k0 * mineRm.size;
+  // The width, the warps and the pair's type pick a kernel. Only the launches are compiled for each of them, not the
+  // exchange below (32 copies of it were a quarter of heads_driver_tu's host code).
+  // The input pass over `win`, `cells` of the pair: a and b at the addresses channel 0 would have, and the gate where handed.
+  // (`window`: rounds' few channels, one or two of the kernel's 8-channel steps a block - on the plain 8-warp form
+  // where the whole pass takes the two-tile one: two tiles a warp pay off over 32 steps' weight fragments, and a
+  // window is its rows' loads - 2.26 -> 1.60 ms a C / 32 window at 4,940 tokens on a simulated rank of 8, with
+  // lnRowsToShared's 16-byte rows)
+  auto inputPass = [&](const RectMap& win, size_t cells, TQ* a, TQ* b, half* gate, bool window) {
+    wideWidth256(C, [&](auto cw) {
+      constexpr int CC = decltype(cw)::value;
+      wideWarps<CC>(C, [&](auto warps) {
+        constexpr int WI = decltype(warps)::value;
+        WITH_PAIR_T(
           if constexpr (WI == TRIIN_TWO_TILES) {
-            if (rounds) {
+            if (window) {
               constexpr auto kernW = triIn256For<CC, 8, TQ, PT>();
               static LF_TLS bool attrW = false;
               if (!attrW) { smemAttr(kernW, (int)wideTriInSmemW(CC, 8)); attrW = true; }
-              kernW<<<(unsigned)(((size_t)rows * np + triInRowsOf(8) - 1) / triInRowsOf(8)), 32 * 8, wideTriInSmemW(CC, 8), STREAM>>>(
-                base, mask, lnS, lnO, wt, (TQ*)aL - back, (TQ*)bL - back, gate, n, np, cs, nullptr, win, /*m8tile=*/false LF_TRIIN_NO_OVF);
+              kernW<<<(unsigned)((cells + triInRowsOf(8) - 1) / triInRowsOf(8)), 32 * 8, wideTriInSmemW(CC, 8), STREAM>>>(
+                base, mask, lnS, lnO, wt, a, b, gate, n, np, cs, nullptr, win, /*m8tile=*/false LF_TRIIN_NO_OVF);
               return;
             }
           }
+          constexpr auto kern = triIn256For<CC, WI, TQ, PT>();
+          static LF_TLS bool attr = false;
           if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
-          kern<<<grid, 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-            base, mask, lnS, lnO, wt, (TQ*)aL - back, (TQ*)bL - back, gate, n, np, cs, nullptr, win, /*m8tile=*/false LF_TRIIN_NO_OVF);
-        };
-        if (!rounds) produce(0, C, t2);
-        // step q's slots filled: this rank's rows of every rank's channels for the step, into that rank's slot (on `st`)
-        auto fill = [&](int q, cudaStream_t st) {
-          const int sl = q % 2, k0 = rounds ? q * K : 0;
-          PushSlots ps{}; ps.world = mg::WORLD; ps.rank = mg::RANK;
-          for (int r = 0; r < mg::WORLD; ++r) {
-            int f, t; range(q, r, f, t);
-            ps.a[r] = (uint4*)slotA[sl]->peer[r]; ps.b[r] = (uint4*)slotB[sl]->peer[r]; ps.ch[r] = f - k0; ps.cnt[r] = t - f;
-          }
-          if (rows > 0) copyPlanes(ps, aL, bL, rows, lo, np, vecsW, g, st);
-        };
-        // OVERLAPPED (not in rounds): step q + 1's slots pushed on a side stream while step q's GEMM runs - its slots were
-        // last read by step q - 1's GEMM, which every rank finished before passing step q's fence. Through a PCIe host
-        // bridge the pushes were 107 of a triangle's 135 ms at 2,964 tokens on 4 x A6000, beside a 12 ms GEMM, in series
-        bool used[2] = {};
-        if (!direct) {
-          if (rounds) produce(0, std::min(C, K), nullptr);
-          fill(0, STREAM);
-          mg::fence();
-        }
-        for (int q = 0; q < steps; ++q) {
-          int m0, m1; range(q, mg::RANK, m0, m1);
-          const int gc = m1 - m0;
-          if (direct) {
-            // In rounds produce rebases the current window to plane zero. The product always
-            // spans all C planes. Reuse of the input window is ordered by STREAM.
-            if (rounds) produce(m0, m1, nullptr);
-            const size_t at = rounds ? 0 : (size_t)m0 * plane;
-            gemmAll(gc, (TQ*)aL + at, (TQ*)bL + at, (B16*)pS.local + (size_t)m0 * plane);
-            continue;
-          }
-          const int sl = q % 2, sp = pAll[1] ? sl : 0;
-          const bool next = q + 1 < steps;
-          if (next && !rounds) { CK(cudaEventRecord(fenced, STREAM)); CK(cudaStreamWaitEvent(xS, fenced, 0)); fill(q + 1, xS); CK(cudaEventRecord(filled, xS)); }
-          if (gc > 0) {
-            if (used[sp]) CK(cudaStreamWaitEvent(STREAM, pushed[sp], 0));    // (the last pushes from this product done)
-            TQ *A = (TQ*)slotA[sl]->local, *Bm = (TQ*)slotB[sl]->local;
-            gemmAll(gc, A, Bm, pAll[sp]);
-            CK(cudaEventRecord(gemmed[sp], STREAM));
-            CK(cudaStreamWaitEvent(pushS, gemmed[sp], 0));
-            copyRows(pPlanes, pAll[sp], m0, gc, np, vecsP, pushS);
-            CK(cudaEventRecord(pushed[sp], pushS));
-            used[sp] = true;
-          }
-          if (!next) break;
-          if (rounds) { const int k1 = (q + 1) * K; produce(k1, std::min(C, k1 + K), nullptr); mg::fence(); fill(q + 1, STREAM); }
-          else CK(cudaStreamWaitEvent(STREAM, filled, 0));
-          mg::fence();                                // (every rank's rows in this rank's next slot)
-        }
-        for (int k = 0; k < 2; ++k) if (used[k]) CK(cudaStreamWaitEvent(STREAM, pushed[k], 0));
-        mg::fence();                                  // (every rank's product rows here)
-        if (rows > 0 && !rounds)
-          triangleOutRun<CC, WO, B16, half, 16, false>((const B16*)pS.local, W(WNAME(pre, "centerNormScale")), W(WNAME(pre, "centerNormOffset")),
-                                      Wh(WNAME(pre, "outputProjection")), t2, into(base), n, np, nullptr, mineRm);
-        for (int r0 = 0; rounds && r0 < rows; r0 += gateRows) {      // (rows are independent: a chunk's gate reads its
-          const int cr = std::min(gateRows, rows - r0);                //  own rows, unwritten until its output)
-          RectMap rm{lo + r0, np, 0, (size_t)cr * np};
-          RectMap gm = rm; gm.ab0 = gm.ab1 = 0;                        // (the gating linear alone)
-          if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
-          kern<<<(unsigned)((rm.size + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-            base, mask, lnS, lnO, wt, (TQ*)nullptr, (TQ*)nullptr, t2, n, np, cs, nullptr, gm, /*m8tile=*/false LF_TRIIN_NO_OVF);
-          rm.stride = mineRm.size;
-          triangleOutRun<CC, WO, B16, half, 16, false>((const B16*)pS.local + (size_t)r0 * np, W(WNAME(pre, "centerNormScale")), W(WNAME(pre, "centerNormOffset")),
-                                      Wh(WNAME(pre, "outputProjection")), t2, into(base), n, np, nullptr, rm);
-        }
-      );
+          kern<<<(unsigned)((cells + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
+            base, mask, lnS, lnO, wt, a, b, gate, n, np, cs, nullptr, win, /*m8tile=*/false LF_TRIIN_NO_OVF);
+        );
+      });
     });
-  });
+  };
+  // this rank's rows of a and b, channels [k0, k1) (the gate's too where t2 is handed), at aL's channel 0
+  auto produce = [&](int k0, int k1, half* gate) {
+    if (rows <= 0) return;
+    RectMap win = mineRm; win.ab0 = k0 / 8; win.ab1 = k1 / 8;
+    const size_t back = (size_t)k0 * mineRm.size;
+    inputPass(win, mineRm.size, (TQ*)aL - back, (TQ*)bL - back, gate, rounds);
+  };
+  // rows r0 on of the product, normalized, projected and gated into the pair
+  auto outputPass = [&](size_t r0, const RectMap& rm) {
+    wideWidth256(C, [&](auto cw) {
+      triangleOutRun<decltype(cw)::value, 4, B16, half, 16, false>((const B16*)pS.local + r0 * np, W(WNAME(pre, "centerNormScale")), W(WNAME(pre, "centerNormOffset")),
+                                  Wh(WNAME(pre, "outputProjection")), t2, into(base), n, np, nullptr, rm);
+    });
+  };
+  if (!rounds) produce(0, C, t2);
+  // step q's slots filled: this rank's rows of every rank's channels for the step, into that rank's slot (on `st`)
+  auto fill = [&](int q, cudaStream_t st) {
+    const int sl = q % 2, k0 = rounds ? q * K : 0;
+    PushSlots ps{}; ps.world = mg::WORLD; ps.rank = mg::RANK;
+    for (int r = 0; r < mg::WORLD; ++r) {
+      int f, t; range(q, r, f, t);
+      ps.a[r] = (uint4*)slotA[sl]->peer[r]; ps.b[r] = (uint4*)slotB[sl]->peer[r]; ps.ch[r] = f - k0; ps.cnt[r] = t - f;
+    }
+    if (rows > 0) copyPlanes(ps, aL, bL, rows, lo, np, vecsW, g, st);
+  };
+  // OVERLAPPED (not in rounds): step q + 1's slots pushed on a side stream while step q's GEMM runs - its slots were
+  // last read by step q - 1's GEMM, which every rank finished before passing step q's fence. Through a PCIe host
+  // bridge the pushes were 107 of a triangle's 135 ms at 2,964 tokens on 4 x A6000, beside a 12 ms GEMM, in series
+  bool used[2] = {};
+  if (!direct) {
+    if (rounds) produce(0, std::min(C, K), nullptr);
+    fill(0, STREAM);
+    mg::fence();
+  }
+  for (int q = 0; q < steps; ++q) {
+    int m0, m1; range(q, mg::RANK, m0, m1);
+    const int gc = m1 - m0;
+    if (direct) {
+      // In rounds produce rebases the current window to plane zero. The product always
+      // spans all C planes. Reuse of the input window is ordered by STREAM.
+      if (rounds) produce(m0, m1, nullptr);
+      const size_t at = rounds ? 0 : (size_t)m0 * plane;
+      gemmAll(gc, (TQ*)aL + at, (TQ*)bL + at, (B16*)pS.local + (size_t)m0 * plane);
+      continue;
+    }
+    const int sl = q % 2, sp = pAll[1] ? sl : 0;
+    const bool next = q + 1 < steps;
+    if (next && !rounds) { CK(cudaEventRecord(fenced, STREAM)); CK(cudaStreamWaitEvent(xS, fenced, 0)); fill(q + 1, xS); CK(cudaEventRecord(filled, xS)); }
+    if (gc > 0) {
+      if (used[sp]) CK(cudaStreamWaitEvent(STREAM, pushed[sp], 0));    // (the last pushes from this product done)
+      TQ *A = (TQ*)slotA[sl]->local, *Bm = (TQ*)slotB[sl]->local;
+      gemmAll(gc, A, Bm, pAll[sp]);
+      CK(cudaEventRecord(gemmed[sp], STREAM));
+      CK(cudaStreamWaitEvent(pushS, gemmed[sp], 0));
+      copyRows(pPlanes, pAll[sp], m0, gc, np, vecsP, pushS);
+      CK(cudaEventRecord(pushed[sp], pushS));
+      used[sp] = true;
+    }
+    if (!next) break;
+    if (rounds) { const int k1 = (q + 1) * K; produce(k1, std::min(C, k1 + K), nullptr); mg::fence(); fill(q + 1, STREAM); }
+    else CK(cudaStreamWaitEvent(STREAM, filled, 0));
+    mg::fence();                                // (every rank's rows in this rank's next slot)
+  }
+  for (int k = 0; k < 2; ++k) if (used[k]) CK(cudaStreamWaitEvent(STREAM, pushed[k], 0));
+  mg::fence();                                  // (every rank's product rows here)
+  if (rows > 0 && !rounds) outputPass(0, mineRm);
+  for (int r0 = 0; rounds && r0 < rows; r0 += gateRows) {      // (rows are independent: a chunk's gate reads its
+    const int cr = std::min(gateRows, rows - r0);                //  own rows, unwritten until its output)
+    RectMap rm{lo + r0, np, 0, (size_t)cr * np};
+    RectMap gm = rm; gm.ab0 = gm.ab1 = 0;                        // (the gating linear alone)
+    inputPass(gm, rm.size, nullptr, nullptr, t2, false);
+    rm.stride = mineRm.size;
+    outputPass((size_t)r0, rm);
+  }
   releaseIfShort(n, C, { "trib." });
 }
 #else
