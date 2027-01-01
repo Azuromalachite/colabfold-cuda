@@ -254,6 +254,15 @@ from the clean run. That identifies the wrong choice even though the program
 returned success. For a check like this, keep the value inside all the other
 limits and compare the output with a known record.
 
+When [HOMIE surveyed the C++ tests](https://github.com/sokrypton/colabfold-cuda/pull/2309),
+several checks accepted any exception of the right type. Removing a
+negative-count check could still let a size check throw after the count
+became unsigned. In a scratch copy, remove just the condition you mean
+to cover. Check that the test fails and passes again when you restore it.
+If two checks throw different messages, match a short, distinctive phrase.
+If they share a message, find an input that distinguishes them or explain
+why both paths always give the same result.
+
 ## Which kernels did the switch change?
 
 [HOMIE’s #2205](https://github.com/sokrypton/colabfold-cuda/pull/2205)
@@ -417,6 +426,15 @@ To compare outputs with the parent, apply just the test hook to that tree
 and show the diff, or compare against a saved parent output or digest.
 Record the revision, input and settings that produced the reference.
 A speed comparison still needs timings from both builds on the same work.
+
+If compilation fails, build both revisions with the same compiler, test
+source and flags. Compare the first diagnostics. [HOMIE found](https://github.com/sokrypton/colabfold-cuda/pull/2310)
+that GCC 15.2 with `-Werror` stopped on warnings in the parent alone in
+one comparison and on the same warning in both builds in another. If a
+warning blocks the comparison, keep the original diagnostics and repeat
+both builds with just that warning demoted, for example with
+`-Wno-error=missing-field-initializers`. Report this flag alongside the
+result. A successful rerun still leaves the original build failure open.
 
 For a numerical rewrite, compare the new scalar code to the previous
 scalar code as well as checking each vector path. With IEEE binary64
