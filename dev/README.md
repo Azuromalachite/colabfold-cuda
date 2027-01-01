@@ -427,6 +427,16 @@ and show the diff, or compare against a saved parent output or digest.
 Record the revision, input and settings that produced the reference.
 A speed comparison still needs timings from both builds on the same work.
 
+When reviewing a fix, report which assertion exposed the original bug.
+[A check of #2257](https://github.com/sokrypton/colabfold-cuda/pull/2257#issuecomment-8282378205)
+failed 12 assertions on the parent and passed on the candidate in both
+host modes. A case that passes on both can still cover unchanged behavior.
+
+If the parent lacks the new helper, the old condition can be reconstructed
+in a separate fixture. [Five ranking cases](https://github.com/sokrypton/colabfold-cuda/pull/2255#issuecomment-8282437983)
+distinguished the old predicate from the new one that way. Label that
+comparison as a reconstruction. It leaves the parent executable unchecked.
+
 If compilation fails, build both revisions with the same compiler, test
 source and flags. Compare the first diagnostics. [HOMIE found](https://github.com/sokrypton/colabfold-cuda/pull/2310)
 that GCC 15.2 with `-Werror` stopped on warnings in the parent alone in
