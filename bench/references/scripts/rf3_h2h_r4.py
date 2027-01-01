@@ -1,5 +1,5 @@
 # rf3_h2h.py: RoseTTAFold3 (foundry, rf3_foundry_01_24_latest_remapped.ckpt) through rf3_run.py - two copies of each case in
-# one process, each prediction's validation step timed; 4 passes (n_recycles 3), 200 steps, 1 sample, early stop off
+# one process, each prediction's validation step timed; 4 passes (n_recycles 4), 200 steps, 1 sample, early stop off
 import json, os, re, subprocess, sys, time, threading, pathlib, shutil
 cases = json.load(open("cases.json")); only = sys.argv[1:] or list(cases)
 H = os.path.expanduser("~")

@@ -1,6 +1,6 @@
 # rf3_cueq.py: rf3_h2h_r4.py with cuEquivariance 0.14 (cu13) installed in venv_rf3 - RF3 uses it automatically when importable
 # rf3_h2h.py: RoseTTAFold3 (foundry, rf3_foundry_01_24_latest_remapped.ckpt) through rf3_run.py - two copies of each case in
-# one process, each prediction's validation step timed; 4 passes (n_recycles 3), 200 steps, 1 sample, early stop off
+# one process, each prediction's validation step timed; 4 passes (n_recycles 4), 200 steps, 1 sample, early stop off
 import json, os, re, subprocess, sys, time, threading, pathlib, shutil
 cases = json.load(open("cases.json")); only = sys.argv[1:] or list(cases)
 H = os.path.expanduser("~")
