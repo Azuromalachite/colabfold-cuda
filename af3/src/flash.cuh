@@ -6427,6 +6427,9 @@ void flashGrid2RNoGate(const half* qkvg, const half* bias, int stride, half* out
 #include "fg2r64l2.h"
 #if LF_FG2R64_L2_SM12 && defined(LF_AF3_MAIN_TU)
 namespace fg2r64l2 {
+#if LF_FG2R64_L2_SM12 == 1 || LF_FG2R64_L2_SM12 == 2
+inline LF_TLS int JOB_HEADS = 0;
+#endif
 inline LF_TLS bool IN_CONF_HEAD = false;
 struct Conf16Scope {
   bool was;
@@ -6440,13 +6443,16 @@ inline bool flashGrid2R64L2Sm12Try(const half* qkvg, const half* bias, int strid
                                    size_t rs, size_t ps, size_t ors, size_t ops, int sw) {
   if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
   else {
+#if LF_FG2R64_L2_SM12 != 3
+    if (!fg2r64l2::JOB_HEADS || heads != fg2r64l2::JOB_HEADS) return false;
+#endif
     const int cc = ccOf();
     if ((cc != 120 && cc != 121) || rows < 16 || n <= 0 || heads <= 0 || heads > 65535 || !bias || !qkvg || !out)
       return false;
     if (fg2r64l2::IN_CONF_HEAD || !lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
     const bool useE8 = fp8Attn();
-    const bool useA16 = !useE8 && LF_FA2_A16;
-    if (!useE8 && !useA16) return false;
+    // A request for 8-bit arithmetic can still load a binary without it.
+    if (!useE8 && !(LF_FG2R64_L2_SM12 == 3 && LF_FA2_A16)) return false;
     const int bq = useE8 ? fg2r64l2::E8_BQ : fg2r64l2::A16_BQ;
     const size_t blks = (size_t)((n + bq - 1) / bq) * ((rows + fg2r64l2::RR - 1) / fg2r64l2::RR) * (size_t)heads;
     if (blks < 128) return false;
@@ -6644,7 +6650,8 @@ inline void checkLaunch(cudaError_t err, const char* stage) {
 inline bool flashGridD16SpEnvOk() {
   const auto& spPol = flash_d16_sp::policy();
   return flash_d16_sp::archSupported(ccOf()) &&
-#if LF_FG2R64_L2_SM12
+#if LF_FG2R64_L2_SM12 == 3
+         // The two model-specific settings are dense only. Keep D16 sparse dispatch unchanged.
          !fg2r64l2::IN_CONF_HEAD &&
 #endif
 #if LF_FG2R64_ADA

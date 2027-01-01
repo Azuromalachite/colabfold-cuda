@@ -992,6 +992,13 @@ static int foldMain(int argc, char** argv) {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
     // - openfold3, helico, protenix1, nucleo1, opendde_v2 - keeps the finer path until its own weights are scored; GENIE listed them)
     const std::string m = family.empty() ? "" : af3bundle::dialectName(family);
+#if LF_FG2R64_L2_SM12 == 1 || LF_FG2R64_L2_SM12 == 2
+    // Reset on every job, including unnamed bundles and the next request in a server.
+    const bool fg64Model = LF_FG2R64_L2_SM12 == 1 ? m == "chai1" : m == "intellifold2";
+    fg2r64l2::JOB_HEADS = fg64Model && launchWorld == 1 && fast && !proc().f32 && proc().fp8Asked &&
+                          !proc().noFp8 && proc().approx == 2 && !sparseAllowed() && ccOf() == 120 && gemm16Sms() == 188
+                              ? (LF_FG2R64_L2_SM12 == 1 ? 4 : 8) : 0;
+#endif
 #if LF_TRI_NATIVE32 == 2 || LF_DIFF_NATIVE48 == 2
     // R6 paired both widths on a native V100 build with explicit --no-fp8.
     // This selects only flashGrid attention. The separate triangle product

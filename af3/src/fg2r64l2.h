@@ -3,17 +3,20 @@
 // Separate translation unit (fg2r64l2_tu.cu) so af3.cu's unit stays minimal and -DLF_FG2R64_L2_SM12=0
 // restores stock SASS 100% bit-exact. Pure sm_80+/sm_89+ mma.sync + cp.async + ldmatrix (ZERO TMA).
 //
-// Scope control:
-//   -DLF_FG2R64_L2_SM12=0 : compiled out (0 SASS diff vs stock)
-//   -DLF_FG2R64_L2_SM12=1 : 2-CTA/SM <= 48 KB kernels (--approx trunk only; default, --no-fp8, --f32, and
-//     confidence heads stay 100% bit-exact stock FP32 P*V; 0 spills on sm_89, sm_120, sm_121):
-//     * A16 (WARPS=3, MT=2, RR=2, BQ=96, BK=32, 44 KB, 12w/SM, <=168 regs, FP16 Q/K/V + FP16 PV + F32 lsum,
-//       P_ADD=8.0h, SPEC_RISE=4.0h, pvOvf sticky guard): --no-fp8 --approx
-//     * E8h (WARPS=4, MT=2, RR=2, BQ=128, BK=32, 48 KB, 16w/SM, <=128 regs, on-the-fly E4M3 m16n8k32 + FP16 PV +
-//       F32 lsum, active |o|>8192 rescale + pvOvf sticky guard): --fp8 --approx
+// 0 omits both kernels. 1 selects Chai-1 (four heads) on the card and in the
+// mode OSYDEN scored in #2210. 2 selects only IntelliFold-2 (eight heads) for
+// a separate comparison under the same conditions. 3 restores the earlier
+// experiment on both sm_120 and sm_121, including the A16 path.
 #pragma once
 #ifndef LF_FG2R64_L2_SM12
-#define LF_FG2R64_L2_SM12 0                                  // (on once FoldBench has scored it: Chai-1 and IntelliFold-2, --approx)
+#define LF_FG2R64_L2_SM12 1
+#endif
+#if LF_FG2R64_L2_SM12 < 0 || LF_FG2R64_L2_SM12 > 3
+#error "LF_FG2R64_L2_SM12 must be 0, 1, 2 or 3"
+#endif
+#if defined(LF_BUILD_NO_SM120) && LF_BUILD_NO_SM120
+#undef LF_FG2R64_L2_SM12
+#define LF_FG2R64_L2_SM12 0
 #endif
 #if LF_FG2R64_L2_SM12
 #include <cstddef>
@@ -44,7 +47,7 @@ constexpr size_t E8_SMEM = 2 * E8_STAGE;                             // 49,152 B
 
 constexpr size_t MAX_SMEM = E8_SMEM;                                 // 49,152 B (48 KB)
 
-// Returns true iff native sm_120/sm_121 device code is present (ptxVersion >= 120) and dynamic SMEM is
+// Returns true iff native sm_120/sm_121 device code is present (ptxVersion 120 or 121) and dynamic SMEM is
 // configured for all 4 instantiations (A16/E8h x half/bf16). Called once outside capture.
 bool ready();
 

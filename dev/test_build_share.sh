@@ -143,7 +143,7 @@ targets() {
   for f in flash90_4x4_8_tu flash90_4x4_8_hot_tu flash90_4x4_16_hot_tu flash90_long flash90_d32_tu tok90_tu kshard1_tu diffusion_driver_tu \
            gout90_{hot,bias,gin,gin_bias}_tu {ginw90,ginw90_many,tinw90,toutw90,atom90,upswiglu90}_tu ada384_{attn,pair,trans}_tu \
            opmfused90_tu glu90_tu denoisegemm90_tu denoisegemm90_b_tu tin90_tu st90_tu msapwa90_tu goutw90_tu chai_triout90_tu \
-           mpfa12_tu mx8grid12_tu mx8tri12_tu mx8wide12_tu tc5attn2_tu tc5f16_tu tc5grid128_tu tc5wide_tu dtf16_12_tu fg2r64_sm12_tu gin8h12_tu opmfused12_tu diff_ada_fp8_tu fg2r64_ada_tu fg2r86_tu flash8_ada_tu gout_trans8h_ada_tu; do
+           mpfa12_tu mx8grid12_tu mx8tri12_tu mx8wide12_tu tc5attn2_tu tc5f16_tu tc5grid128_tu tc5wide_tu dtf16_12_tu fg2r64_sm12_tu fg2r64l2_tu gin8h12_tu opmfused12_tu diff_ada_fp8_tu fg2r64_ada_tu fg2r86_tu flash8_ada_tu gout_trans8h_ada_tu; do
     echo "// $f" > "$r/af3/src/$f.cu"
   done
   local extra=' (gout90(_hot|_bias|_gin|_gin_bias)?|tout90(_hot)?|ginw90(_many)?|tinw90|toutw90|atom90|upswiglu90|opmfused90|glu90|denoisegemm90|denoisegemm90_b|tin90|st90|msapwa90|goutw90|chai_triout90)_tu$'
@@ -177,17 +177,17 @@ targets() {
   : > "$r/bin/no120"
   test_archs="80"
   run "$r" af3
-  if grep -Eq ' (mpfa12_tu|mx8grid12_tu|mx8tri12_tu|mx8wide12_tu)$' "$r/bin/calls"; then return 1; fi
+  if grep -Eq ' (mpfa12_tu|mx8grid12_tu|mx8tri12_tu|mx8wide12_tu|fg2r64l2_tu)$' "$r/bin/calls"; then return 1; fi
   want "sm80 no120 flag" "$(grep -c '^af3 af3$' "$r/bin/no120")" 1
   : > "$r/bin/no120"
   test_archs="80 120a"
   run "$r" af3
   [ ! -s "$r/bin/no120" ]
-  want "sm120 kept" "$(grep -Ec ' (mpfa12_tu|mx8grid12_tu|mx8tri12_tu|mx8wide12_tu)$' "$r/bin/calls")" 4
+  want "sm120 kept" "$(grep -Ec ' (mpfa12_tu|mx8grid12_tu|mx8tri12_tu|mx8wide12_tu|fg2r64l2_tu)$' "$r/bin/calls")" 5
   test_archs=80
   NVCC_APPEND_FLAGS="-gencode arch=compute_120a,code=sm_120a" run "$r" af3
   [ ! -s "$r/bin/no120" ]
-  want "sm120 appended" "$(grep -Ec ' (mpfa12_tu|mx8grid12_tu|mx8tri12_tu|mx8wide12_tu)$' "$r/bin/calls")" 4
+  want "sm120 appended" "$(grep -Ec ' (mpfa12_tu|mx8grid12_tu|mx8tri12_tu|mx8wide12_tu|fg2r64l2_tu)$' "$r/bin/calls")" 5
   : > "$r/bin/no100"
   test_archs="80"
   run "$r" af3
