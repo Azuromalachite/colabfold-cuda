@@ -224,3 +224,37 @@ match. Conversely, matching instructions alone tell us little about host code,
 launches, memory use or outputs. In [HOMIE’s check of #2189](https://github.com/sokrypton/colabfold-cuda/commit/5cc8ff8c6),
 the reported SM89 instruction text matched across the two builds while their
 executables differed in size by 4,328 bytes.
+
+## A clean tree is not a clean binary (2027-01-01)
+
+Every provenance check in this file asks the *tree* a question: which commit is it at, does its
+`cpp` gitlink match, is anything modified. A binary built from an edit that has since been reverted
+passes all of them, because the edit is gone and the artifact is not.
+
+This nearly cost a review. A worktree here held an instrumented `flash90.cuh` and a binary built
+from it. Reverting the header left:
+
+```
+$ git status --porcelain          # nothing
+$ strings cf-af3 | grep -c lftmp: # 4
+```
+
+The tree now reads clean, so a dirty-tree guard admits it, and the commit sha and `cpp` pin are both
+correct. It was also the only binary on the box at the right merge-base for an incoming PR, which is
+exactly when one gets reached for. Comparing that PR against it would have measured someone else's
+work against local debug code, and every check would have said the arm was sound.
+
+Reverting made it worse, not better: before the revert the modified file was visible.
+
+A timestamp is enough to catch it, since any checkout, revert or reset touches the repository:
+
+```bash
+[ "$bin" -ot "$tree/.git" ] && echo "WARNING $bin predates the last git operation in this tree"
+```
+
+Verified in both directions before trusting it -- five clean trees produce no warning, a binary
+backdated two hours produces one, restoring it silences it again. A guard that has only been
+reasoned about is the same failure as a 0% that was never checked: it reads as evidence and is not.
+
+The durable habit is narrower than the check: **delete the binary when you revert the edit.** A
+missing arm fails loudly at build time; a stale one measures.
