@@ -21,6 +21,8 @@
 #   --cuda-home=<toolkit dir>                  where to look for CUPTI headers and the static runtime (default: nvcc on PATH)
 # A TEST build only: --define=NAME[=VALUE] (repeatable) compiles the ports with -DNAME[=VALUE] - the shared-scratch
 # proof (af3/src/common.cuh, LF_SCRATCH_PROOF; dev/scratch_proof.py), never a shipped binary's.
+# --models="boltz2 openbind0" builds a cf-af3 for these models alone: it leaves out the GPU kernels none of them can reach
+# (dev/model_build.py) and stops with a message when asked for another model. Same kernels, same bytes, for the models named.
 # --jobs=N replaces the automatic CPU and memory budget with a fixed limit for the whole build.
 # --incremental keeps CUDA objects for local edits. Recheck includes and relink on every invocation.
 # --uncompressed stores each unit's device code uncompressed (nvcc --compress-mode=none, CUDA 12.8 or newer): a binary
@@ -36,7 +38,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # cpp/ is the submodule sokrypton/colabfold-cpp: a clone without --recursive (or a tarball made without
 # git ls-files --recurse-submodules) has it empty
 [ -f "$here/cpp/featurise/featurise.cpp" ] || { echo "cpp/ is empty: run  git submodule update --init  (it is sokrypton/colabfold-cpp)" >&2; exit 1; }
-archs=""; no_ptx=""; rpath_dir=""; cuda_home=""; ports=(); defines=(); incremental=""; uncompressed=""; jobs_override=""
+archs=""; no_ptx=""; rpath_dir=""; cuda_home=""; ports=(); defines=(); incremental=""; uncompressed=""; jobs_override=""; models=""
 for a in "$@"; do
   case "$a" in
     --archs=?*) archs="${a#--archs=}" ;;
@@ -48,14 +50,25 @@ for a in "$@"; do
       jobs_override="${a#--jobs=}"
       [[ $jobs_override =~ ^[1-9][0-9]{0,8}$ ]] || { echo "--jobs=N needs a positive integer" >&2; exit 1; } ;;
     --incremental) incremental=1 ;;
+    --models=?*) models="${a#--models=}" ;;
     --uncompressed) uncompressed=1 ;;
-    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --no-ptx, --rpath=<dir>, --cuda-home=<dir>, --define=NAME[=VALUE], --incremental, --uncompressed, --jobs=N)" >&2; exit 1 ;;
+    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --no-ptx, --rpath=<dir>, --cuda-home=<dir>, --define=NAME[=VALUE], --incremental, --uncompressed, --jobs=N, --models=\"<model> ...\")" >&2; exit 1 ;;
     *) ports+=("$a") ;;
   esac
 done
 # (a port named twice is built once: two builds of one port at a time would share their objects)
 named=(${ports[@]+"${ports[@]}"}); ports=()
 for a in ${named[@]+"${named[@]}"}; do case " ${ports[*]-} " in *" $a "*) ;; *) ports+=("$a") ;; esac; done
+# --models="boltz2 openbind0": a cf-af3 with the kernels those models can reach and no others (dev/model_build.py). It stops with a
+# message when asked to fold another model. The other programs of the same call are built whole.
+models_omit=""; models_widths=""
+if [ -n "$models" ]; then
+  case " ${ports[*]-af3} " in *" af3 "*) ;; *) echo "--models= is for cf-af3: name af3 too" >&2; exit 1 ;; esac
+  command -v python3 >/dev/null || { echo "--models= needs python3" >&2; exit 1; }
+  models="$(tr -s ',[:space:]' ' ' <<< "$models")"; models="${models# }"; models="${models% }"
+  models_widths="$(python3 "$here/dev/model_build.py" widths "$models")" || exit 1
+  models_omit="$(python3 "$here/dev/model_build.py" units "$models")" || exit 1
+fi
 arch_list=()
 if [ -n "$archs" ]; then
   read -r -a arch_list <<< "${archs//$'\n'/ }"
@@ -891,14 +904,26 @@ link_once() {
     esac
   done
   if [ ${#cuda_link_libs[@]} -gt 0 ]; then
-    run_build_job 1024 g++ -Wl,--start-group "$out.o" ${link_objs[@]+"${link_objs[@]}"} ${link[@]+"${link[@]}"} \
+    run_build_job 1024 g++ ${no_demangle[@]+"${no_demangle[@]}"} -Wl,--start-group "$out.o" ${link_objs[@]+"${link_objs[@]}"} ${link[@]+"${link[@]}"} \
       "${cuda_link_libs[@]}" -lcublas -lcublasLt -lcudart_static -lrt -lpthread -ldl -Wl,--end-group \
       ${rpath[@]+"${rpath[@]}"} -o "$out.building"
   else
-    run_build_job 1024 nvcc ${archflags/--threads 0/} "$out.o" ${link_objs[@]+"${link_objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building"
+    run_build_job 1024 nvcc ${no_demangle[@]+"${no_demangle[@]}"} ${archflags/--threads 0/} "$out.o" ${link_objs[@]+"${link_objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building"
   fi
 }
+# A build for chosen models: the kernels and launchers left out become stops that say so (dev/model_build.py).
+link_models() {
+  local stub="$out.without.o"
+  no_demangle=(-Xlinker --no-demangle)      # (nvcc and g++ both take -Xlinker)
+  if LC_ALL=C link_once > "$retry_dir/link" 2>&1; then return 0; fi
+  no_demangle=()
+  python3 "$here/dev/model_build.py" stubs "$models" "$retry_dir/link" "$retry_dir/without.cpp" "$here" &&
+    g++ -O1 -c "$retry_dir/without.cpp" -o "$stub" || { tail -n 30 "$retry_dir/link"; return 1; }
+  objs+=("$stub")
+  link_once
+}
 link_port() {
+  if [ -n "$models" ] && [ "$port" = af3 ]; then link_models; return; fi
   # Every port has its own diagnostics. Keep both attempts in the build log.
   local -a saved=("$retry_dir"/[0-9]*)
   if [ ! -f "${saved[0]-}" ]; then link_once; return; fi
@@ -1077,6 +1102,7 @@ for port in "${ports[@]}"; do
   # Keep standalone LF_AF2_ONLY binaries distinct from joint af3+af2 binaries in the ready check.
   [ -z "$af2_only" ] || stamp+=" af2only-shards"
   [ -z "$wide_af3" ] || stamp+=" wide-af3"
+  [ -z "$models" ] || [ "$port" != af3 ] || stamp+=" models=${models// /,}"
   # (a list with an sm_7x card, seen the way the short-part gate below sees it. LF_BUILD_SHORT_SM7X=0 compiles them the full way
   # there; the ready check must tell that build from the full one)
   sm7x_list=""; case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in *sm_7[0-9]*) sm7x_list=1 ;; esac
@@ -1115,16 +1141,16 @@ for port in "${ports[@]}"; do
       if [ -n "$wide_af3" ]; then
         if [ -z "$kcut_w_done" ]; then
           kcut_w_done=1
-          kcut_w="$job_dir/cut_w"; [ -z "$incremental" ] || kcut_w="$here/.kcut/v1w"
-          python3 "$here/dev/host_cut.py" --half-forms "$here" "$kcut_w" >> "$log" 2>&1 &
+          kcut_w="$job_dir/cut_w"; [ -z "$incremental" ] || kcut_w="$here/.kcut/v1w${models:+-${models_widths:-128}}"
+          python3 "$here/dev/host_cut.py" ${models:+--widths="$models_widths"} --half-forms "$here" "$kcut_w" >> "$log" 2>&1 &
           kcut_pid=$!
         fi
         port_kcut="$kcut_w"
       else
         if [ -z "$kcut_done" ]; then
           kcut_done=1
-          kcut="$job_dir/cut"; [ -z "$incremental" ] || kcut="$here/.kcut/v1"      # (its paths stand in the kept objects' lists of dependencies)
-          python3 "$here/dev/host_cut.py" "$here" "$kcut" >> "$log" 2>&1 &
+          kcut="$job_dir/cut"; [ -z "$incremental" ] || kcut="$here/.kcut/v1${models:+-${models_widths:-128}}"      # (its paths stand in the kept objects' lists of dependencies)
+          python3 "$here/dev/host_cut.py" ${models:+--widths="$models_widths"} "$here" "$kcut" >> "$log" 2>&1 &
           kcut_pid=$!
         fi
         port_kcut="$kcut"
@@ -1156,6 +1182,8 @@ for port in "${ports[@]}"; do
     heavy=(); med=(); rest=(); shards=()
     for x in "${others[@]}"; do
       case " $dormant " in *" ${x##*/} "*) continue ;; esac
+      # (a file that serves only models this build was not asked for: dev/model_build.py)
+      if [ "$port" = af3 ]; then case " $models_omit " in *" ${x##*/} "*) continue ;; esac; fi
       # The optional D16 unit is empty by default. Keep it with the other
       # shared Hopper objects only in builds requesting the switch.
       if [ "${x##*/}" = flash90_4x4_16_qk16_tu.cu ]; then
@@ -1325,6 +1353,7 @@ for port in "${ports[@]}"; do
           fi ;;
       esac
       wide_driver_def=(); [ -z "$wide_af3" ] || wide_driver_def=(-DLF_AF3_HEADS_SPLIT=1)
+      [ -z "$models" ] || [ "$port" != af3 ] || wide_driver_def+=("-DLF_BUILD_MODELS=${models// /:}")
       start_build_job "$driver_mib" "$driver_how" "$out.o" "$driver_src" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} ${stub[@]+"${stub[@]}"} \
         --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
         ${target_defs[@]+"${target_defs[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"} ${wide_driver_def[@]+"${wide_driver_def[@]}"} ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 || { wait; exit 1; }
@@ -1348,6 +1377,7 @@ for port in "${ports[@]}"; do
         esac
         cmd=($prio nvcc $opt -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast
           ${cupti[@]+"${cupti[@]}"} ${target_defs[@]+"${target_defs[@]}"} ${defines[@]+"${defines[@]}"})
+        if [ "${x##*/}" = ofold_driver_tu.cu ]; then case " $models_omit " in *" kshard9_tu.cu "*) cmd+=(-DLF_BUILD_NO_OFOLD=1) ;; esac; fi
         if [ -n "$omit_h90_attn" ] && [ "${x##*/}" = flash90_4x4_8_tu.cu ]; then
           cmd+=(-DLF_BUILD_NO_FL90_TAILS=1)
         fi

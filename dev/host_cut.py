@@ -506,7 +506,7 @@ def prepare_copy(root, copy, jobs):
     os.replace(f.name, path)
 
 
-def main(root, copy, half_forms=False):
+def main(root, copy, half_forms=False, widths=None):
     jobs = collect_files(root)
     script_key = file_sha256(os.path.abspath(__file__), extra=f'half={int(half_forms)}')
     raw, shas = {}, {}
@@ -514,6 +514,8 @@ def main(root, copy, half_forms=False):
         src = os.path.join(root, f)
         with open(src, 'rb') as h:
             data = h.read()
+        if widths is not None and re.match(r'^af3/src/kshard_forms/\d+\.inc$', f.replace(os.sep, '/')):      # (build.sh --models=)
+            data = model_build.filter_forms(data.decode('utf-8', errors='surrogateescape'), widths).encode('utf-8', errors='surrogateescape')
         raw[f] = data
         shas[f] = hashlib.sha256(data).hexdigest()
 
@@ -568,8 +570,15 @@ def main(root, copy, half_forms=False):
 
 if __name__ == '__main__':
     args = sys.argv[1:]
-    half_forms = False
-    if args and args[0] == '--half-forms':
-        half_forms = True
-        args = args[1:]
-    main(args[0], args[1], half_forms=half_forms)
+    half_forms, widths = False, None
+    while args and args[0].startswith('--'):
+        a = args.pop(0)
+        if a == '--half-forms':
+            half_forms = True
+        elif a.startswith('--widths='):      # (the pair widths of 256 and more that the build's models have: dev/model_build.py)
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import model_build
+            widths = [int(w) for w in a[9:].split(',') if w]
+        else:
+            sys.exit(f'host_cut.py: unknown flag {a}')
+    main(args[0], args[1], half_forms=half_forms, widths=widths)
