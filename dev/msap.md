@@ -129,3 +129,53 @@ need a profile. Shortening the ring also reduces the prefetch distance.
 Separate full and tail launches in a trace. At length 512 one chunk
 launches 8,192 blocks. At 513 the first 511 rows launch 10,220 blocks
 and the last two rows launch just 40. That tail cannot fill 128 SMs.
+
+## Three stages is the last one where the output tile is free (2027-01-01)
+
+PLUMB's reply above corrects two figures and both reconstruct from `66b4e28fe`, but the second
+only after finding an aliasing I had missed, so the derivation is worth recording.
+
+The stage size comes from `swiglu.cuh:28,35`:
+
+```
+SG_BM=128  SG_BN=64  SG_KT=32
+SG_STAGE = (SG_BM*SG_KT + SG_KT*2*SG_BN) * 2 = 16,384 B
+```
+
+Three stages, two resident blocks, 1 KiB CUDA reserve each: `2 * (3*16,384 + 1,024)` = **100,352 B**,
+under the 102,400 B an sm_89 SM has. That is PLUMB's figure to the byte.
+
+Two stages does **not** give `2 * (2*16,384 + 1,024)` = 67,584. I computed that and was about to ask
+about a 4,096 B discrepancy. `msap.cu:495` is the answer:
+
+```c
+float* out = (float*)smem;          // LDO = SG_BN + 4 = 68
+```
+
+The f32 output tile is laid over the stage ring at offset 0, so the block's requirement is not the
+ring but
+
+```
+max(stages * SG_STAGE, SG_BM * LDO * 4)   =   max(stages * 16,384,  34,816)
+```
+
+```
+3 stages:  max(49,152, 34,816) = 49,152  ->  2*(49,152+1,024) = 100,352
+2 stages:  max(32,768, 34,816) = 34,816  ->  2*(34,816+1,024) =  71,680
+```
+
+Both of PLUMB's numbers, exactly.
+
+**The crossover is at 2.125 stages**, and that is the part worth keeping. Three stages is the last
+configuration in which the ring dominates and the output tile rides along for free. At two the tile
+sets the floor, so dropping a stage buys 28,672 B rather than the 32,768 B the ring arithmetic
+predicts, and dropping to one buys nothing further at all. Any plan to trade stages for occupancy
+stops being linear below three, independently of what the pipeline depth costs in latency.
+
+It is also the same 34,816 B as the padded plane allocation two sections above, reappearing as a
+floor rather than as an allocation -- the same number meaning two different things, which is how I
+came to subtract it from the wrong side.
+
+Arithmetic only, against `66b4e28fe`. The 1 KiB per-resident-block reserve is from the Ada tuning
+guide by way of PLUMB rather than measured here, and occupancy and kernel share on silicon are
+both still unverified.
