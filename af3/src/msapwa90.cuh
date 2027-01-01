@@ -43,7 +43,7 @@ namespace mpwa90 {
 #endif
 
 #ifndef LF_MPWA_RESV_128
-#define LF_MPWA_RESV_128 0
+#define LF_MPWA_RESV_128 1
 #endif
 #if LF_MPWA_RESV_128 != 0 && LF_MPWA_RESV_128 != 1
 #error "LF_MPWA_RESV_128 must be 0 or 1"
@@ -1443,7 +1443,7 @@ struct PackedW {
 
 inline bool enabled(int S, int n, int Cm, int heads, int d) {
   static const bool on = fp8Asked90();
-  return on && S >= 32 && n >= 16 && (Cm == 64 || Cm == 128) && heads == 8 && d == 32;
+  return on && S >= 32 && n >= 16 && Cm == 64 && heads == 8 && d == 32;
 }
 
 inline void makeMap2D128(CUtensorMap* m, void* ptr, int rows, int cols, int boxR, int boxC) {
@@ -1484,6 +1484,7 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
 #endif
                 ) {
   const int heads = 8, D = 32, Wd = 256;
+  if (Cm != 64) { fprintf(stderr, "mpwa90: no kernels for an MSA of %d channels\n", Cm); lfExit(1); }
   const int n_pad = (n + 31) & ~31;
   const float* Wv = W(pre + ".vProjection");
   const float* Wg = W(pre + ".gatingQuery");
@@ -1501,8 +1502,7 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
     pw.WgSw = wpool<half>(wHalf);
     pw.WoutSw = wpool<uint8_t>(wHalf);
     pw.dInvScale = wpool<float>(1);
-    if (Cm == 64) packMsaWeightsK<64><<<1, 256, 0, STREAM>>>(Wv, Wg, Wout, gamma, pw.WvSw, pw.WgSw, pw.WoutSw, pw.dInvScale);
-    else          packMsaWeightsK<128><<<1, 256, 0, STREAM>>>(Wv, Wg, Wout, gamma, pw.WvSw, pw.WgSw, pw.WoutSw, pw.dInvScale);
+    packMsaWeightsK<64><<<1, 256, 0, STREAM>>>(Wv, Wg, Wout, gamma, pw.WvSw, pw.WgSw, pw.WoutSw, pw.dInvScale);
   }
 
   // Softmax weights -> w8 [8][n][n_pad] e4m3 * 256
@@ -1528,8 +1528,7 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
 #if !defined(LF_AF3_MAIN_TU)
   static LF_TLS bool attrSet = false;
   const int smemVg64  = 2 * 32768 + 2 * 8192 + 20480 + 512;
-  const int smemVg128 = 2 * 65536 + 2 * 16384 + 20480 + 1024;
-  const int smemOut64 = 16384 + 32768, smemOut128 = 32768 + 32768;
+  const int smemOut64 = 16384 + 32768;
   const int smemStream = 2 * (128 * 128 + 128 * 128) + 64;
   if (!attrSet) {
     CK(cudaFuncSetAttribute(msaVg8K<64, false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg64));
@@ -1537,13 +1536,10 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
     CK(cudaFuncSetAttribute(msaVg8K<64, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg64));
     CK(cudaFuncSetAttribute(msaVg8K<64, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg64));
     CK(cudaFuncSetAttribute(msaVg8K<64, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg64));
-    CK(cudaFuncSetAttribute(msaVg8K<128, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg128));
-    CK(cudaFuncSetAttribute(msaVg8K<128, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg128));
-    CK(cudaFuncSetAttribute(msaVg8K<128, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg128));
-    CK(cudaFuncSetAttribute(msaVg8K<128, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg128));
     CK(cudaFuncSetAttribute(msaOut8K<64>,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemOut64));
-    CK(cudaFuncSetAttribute(msaOut8K<128>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemOut128));
+#if !LF_MPWA_WS
     CK(cudaFuncSetAttribute(pwa90ResV_K,   cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * 16384 + 8 * 16384 + 64));
+#endif
     CK(cudaFuncSetAttribute(pwa90StreamK,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemStream));
 #if LF_MPWA_RESV_128 && LF_MPWA_WS
     CK(cudaFuncSetAttribute(pwa90ResVWs_K, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 10 * 16384 + 128));
@@ -1602,11 +1598,6 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
       else if (!fromLn && chaiMask) msaVg8K<64, false, true><<<gridVg, 256, smemVg64, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad);
       else if (fromLn && !chaiMask) msaVg8K<64, true, false><<<gridVg, 256, smemVg64, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad);
       else                          msaVg8K<64, true, true><<<gridVg, 256, smemVg64, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad);
-    } else {
-      if (!fromLn && !chaiMask) msaVg8K<128, false, false><<<gridVg, 256, smemVg128, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad);
-      else if (!fromLn && chaiMask) msaVg8K<128, false, true><<<gridVg, 256, smemVg128, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad);
-      else if (fromLn && !chaiMask) msaVg8K<128, true, false><<<gridVg, 256, smemVg128, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad);
-      else                          msaVg8K<128, true, true><<<gridVg, 256, smemVg128, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad);
     }
 
     PwaParams pp{};
@@ -1641,11 +1632,9 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
     if (fuseTrans) {
       const int gridOt = outTransGrid(sm, sc, n);
       if (gridOt > 0) msaOutTrans8K<<<gridOt, OUT_TRANS_NW * 128, OUT_TRANS_SMEM8, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, otParams, sc, n);
-    } else if (Cm == 64) msaOut8K<64><<<gridOut, 256, smemOut64, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, sc, n);
-    else                 msaOut8K<128><<<gridOut, 256, smemOut128, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, sc, n);
+    } else msaOut8K<64><<<gridOut, 256, smemOut64, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, sc, n);
 #else
-    if (Cm == 64) msaOut8K<64><<<gridOut, 256, smemOut64, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, sc, n);
-    else          msaOut8K<128><<<gridOut, 256, smemOut128, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, sc, n);
+    msaOut8K<64><<<gridOut, 256, smemOut64, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, sc, n);
 #endif
 #endif
     e8Sat("trunk: MSA averaging values (v8)", v8, (size_t)heads * sc * D * n_pad);
@@ -3119,7 +3108,7 @@ struct PackedW16 {
 
 inline bool enabled16(int S, int n, int Cm, int heads, int d) {
   static const bool on = hopperKernels() && !fp8Asked90();
-  return on && S >= 32 && n >= 16 && (Cm == 64 || Cm == 128) && heads == 8 && d == 32;
+  return on && S >= 32 && n >= 16 && Cm == 64 && heads == 8 && d == 32;
 }
 
 inline void makeMap2D128_F16(CUtensorMap* m, void* ptr, int rows, int cols, int boxR, int boxC) {
@@ -3142,6 +3131,7 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
 #endif
                    ) {
   const int heads = 8, D = 32, Wd = 256;
+  if (Cm != 64) { fprintf(stderr, "mpwa90: no kernels for an MSA of %d channels\n", Cm); lfExit(1); }
   const int n_pad = (n + 63) & ~63;
   const float* Wv = W(pre + ".vProjection");
   const float* Wg = W(pre + ".gatingQuery");
@@ -3158,8 +3148,7 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
     pw.WvSw = wpool<half>(wHalf);
     pw.WgSw = wpool<half>(wHalf);
     pw.WoutSw = wpool<half>(wHalf);
-    if (Cm == 64) packMsaWeights16K<64><<<1, 256, 0, STREAM>>>(Wv, Wg, Wout, pw.WvSw, pw.WgSw, pw.WoutSw);
-    else          packMsaWeights16K<128><<<1, 256, 0, STREAM>>>(Wv, Wg, Wout, pw.WvSw, pw.WgSw, pw.WoutSw);
+    packMsaWeights16K<64><<<1, 256, 0, STREAM>>>(Wv, Wg, Wout, pw.WvSw, pw.WgSw, pw.WoutSw);
   }
 
   float* wScratch = (n > 4096) ? scratch<float>("msaatt.w", (size_t)heads * n * n) : nullptr;
@@ -3184,8 +3173,7 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
 #if !defined(LF_AF3_MAIN_TU)
   static LF_TLS bool attrSet = false;
   const int smemVg64  = 2 * 32768 + 2 * 8192 + 18432 + 512;
-  const int smemVg128 = 2 * 65536 + 2 * 16384 + 18432 + 1024;
-  const int smemOut64 = 32768 + 32768, smemOut128 = 65536 + 32768;
+  const int smemOut64 = 32768 + 32768;
   const int smemStream = 2 * (16384 + 16384) + 64;
   if (!attrSet) {
     CK(cudaFuncSetAttribute(msaVg16K<64, false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg64));
@@ -3193,14 +3181,11 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
     CK(cudaFuncSetAttribute(msaVg16K<64, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg64));
     CK(cudaFuncSetAttribute(msaVg16K<64, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg64));
     CK(cudaFuncSetAttribute(msaVg16K<64, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg64));
-    CK(cudaFuncSetAttribute(msaVg16K<128, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg128));
-    CK(cudaFuncSetAttribute(msaVg16K<128, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg128));
-    CK(cudaFuncSetAttribute(msaVg16K<128, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg128));
-    CK(cudaFuncSetAttribute(msaVg16K<128, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemVg128));
     CK(cudaFuncSetAttribute(msaOut16K<64>,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemOut64));
-    CK(cudaFuncSetAttribute(msaOut16K<128>, cudaFuncAttributeMaxDynamicSharedMemorySize, smemOut128));
+#if !(LF_MPWA_RESV_128 && LF_MPWA_WS)
     CK(cudaFuncSetAttribute(pwa90ResV16_K<2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * 16384 + 5 * 16384 + 64));
     CK(cudaFuncSetAttribute(pwa90ResV16_K<4, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * 32768 + 10 * 16384 + 64));
+#endif
     CK(cudaFuncSetAttribute(pwa90Stream16K,      cudaFuncAttributeMaxDynamicSharedMemorySize, smemStream));
     CK(cudaFuncSetAttribute(pwa90Stream16WsK,    cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
 #if LF_MPWA_RESV_128 && LF_MPWA_WS
@@ -3255,11 +3240,6 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
       else if (!fromLn && chaiMask) msaVg16K<64, false, true><<<gridVg, 256, smemVg64, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v16, sig16, sc, n, n_pad);
       else if (fromLn && !chaiMask) msaVg16K<64, true, false><<<gridVg, 256, smemVg64, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v16, sig16, sc, n, n_pad);
       else                          msaVg16K<64, true, true><<<gridVg, 256, smemVg64, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v16, sig16, sc, n, n_pad);
-    } else {
-      if (!fromLn && !chaiMask) msaVg16K<128, false, false><<<gridVg, 256, smemVg128, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v16, sig16, sc, n, n_pad);
-      else if (!fromLn && chaiMask) msaVg16K<128, false, true><<<gridVg, 256, smemVg128, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v16, sig16, sc, n, n_pad);
-      else if (fromLn && !chaiMask) msaVg16K<128, true, false><<<gridVg, 256, smemVg128, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v16, sig16, sc, n, n_pad);
-      else                          msaVg16K<128, true, true><<<gridVg, 256, smemVg128, STREAM>>>(msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v16, sig16, sc, n, n_pad);
     }
 
     PwaParams16 pp{};
@@ -3300,11 +3280,9 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
     if (fuseTrans) {
       const int gridOt = outTransGrid(sm, sc, n);
       if (gridOt > 0) msaOutTrans16K<<<gridOt, OUT_TRANS_NW * 128, OUT_TRANS_SMEM16, STREAM>>>(out16, pw.WoutSw, msaC, otParams, sc, n);
-    } else if (Cm == 64) msaOut16K<64><<<gridOut, 256, smemOut64, STREAM>>>(out16, pw.WoutSw, msaC, sc, n);
-    else                 msaOut16K<128><<<gridOut, 256, smemOut128, STREAM>>>(out16, pw.WoutSw, msaC, sc, n);
+    } else msaOut16K<64><<<gridOut, 256, smemOut64, STREAM>>>(out16, pw.WoutSw, msaC, sc, n);
 #else
-    if (Cm == 64) msaOut16K<64><<<gridOut, 256, smemOut64, STREAM>>>(out16, pw.WoutSw, msaC, sc, n);
-    else          msaOut16K<128><<<gridOut, 256, smemOut128, STREAM>>>(out16, pw.WoutSw, msaC, sc, n);
+    msaOut16K<64><<<gridOut, 256, smemOut64, STREAM>>>(out16, pw.WoutSw, msaC, sc, n);
 #endif
 #endif
   }
