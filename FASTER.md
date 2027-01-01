@@ -2515,7 +2515,7 @@ The `cf-af3` gate passed 107 cases on the H100 and 115 on the A100, and the `cf-
 | `LF_MSA_WEIGHTS_REG8` 0, off | ORBIT, CODEX | MSA row weights | Keep eight values per thread in registers. Same output. |
 | #2248 `LF_EF2_SHIM_FUSE` 0, off | ChocoParrot, CODEX | ESMFold2 | Project the weighted sum of the language model's states once, instead of each of its 37 or 81 states. The output changes slightly. |
 | #2249 `LF_ESMC_EXPAND8` 0, off | ChocoParrot, CODEX | ESM-C | Expand the 8-bit weights eight rows at a time. Same output. Faster on the author's V100. On an A100 the expansion took 4% less time in the 6B model and 3% more in ESMFold2. |
-| #2255 | Kieran Didi | ESMFold2 | Pass over a sample whose ranking score is not a number. Before, such a first sample stayed the best. |
+| #2255 | Kieran Didi, FALSIFY, CODEX | ESMFold2 | Pass over a sample whose ranking score is not a number. Before, such a first sample stayed the best. The summary files write `null` for such a score. |
 | #2254 | Kieran Didi | `cf-af3` output | Stop when a template file holds an atom slot that is not a number. |
 | #2149, #2152, #2153, #2154 | Thanakrit (Austin) Wongsatit | Attention launchers | Check grid sizes, key lengths and buffer layouts before a launch. Valid jobs run as before. |
 | #2270 | DAYLIT | `build.sh` | Name the code that was built in the messages, for example `sm_90a` for `--archs=90`. |
