@@ -26,6 +26,9 @@ __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
   uint32_t r; asm("ex2.approx.f16x2 %0, %1;\n" : "=r"(r) : "r"(x)); return r;
 }
 #include "flash90_kern.cuh"
+#ifndef LF_FL64_2X2_ANYTAIL
+#define LF_FL64_2X2_ANYTAIL 1
+#endif
 #if LF_FL64_SEER_H8
 #include "seer_d64_h8.h"
 #endif
@@ -542,7 +545,7 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
     __half2 pk = __float2half2_rn(-INFINITY), th = __float2half2_rn(-65504.f);
     uint32_t bf = 0u, ovf = 0u, S0[16], S1[16];
     using T = std::true_type; using F = std::false_type;
-    using I64 = std::integral_constant<int, 64>; using IL = std::integral_constant<int, LAST>;
+    using I64 = std::integral_constant<int, 64>;
 
     auto runOne = [&](uint32_t (&cur)[16], uint32_t (&nxt)[16], int t, auto firstTag, auto nTag, auto moreTag, auto nwTag, auto nwLastTag) {
       constexpr int N = decltype(nTag)::value, NW = decltype(nwTag)::value;
@@ -589,13 +592,27 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
       runOne(S1, S0, t,     F{}, I64{}, T{}, I64{}, F{});
       runOne(S0, S1, t + 1, F{}, I64{}, T{}, I64{}, F{});
     }
-    if (t == nAct - 2) {
-      runOne(S1, S0, tiles - 2, F{}, I64{}, T{}, IL{}, T{});
-      runOne(S0, S1, tiles - 1, F{}, IL{},  F{}, IL{}, T{});
+    // LAST=0 shares the kernel. Every warp group sees the same width.
+    // Use the physical final tile even when a sparse mask skips earlier tiles.
+    const bool odd = t == nAct - 2;
+    if (!odd) runOne(S1, S0, t, F{}, I64{}, T{}, I64{}, F{});
+    auto finish = [&](auto width) {
+      if (odd) {
+        runOne(S1, S0, tiles - 2, F{}, I64{}, T{}, width, T{});
+        runOne(S0, S1, tiles - 1, F{}, width, F{}, width, T{});
+      } else {
+        runOne(S0, S1, tiles - 2, F{}, I64{}, T{}, width, T{});
+        runOne(S1, S0, tiles - 1, F{}, width, F{}, width, T{});
+      }
+    };
+    if constexpr (LAST != 0) {
+      finish(std::integral_constant<int, LAST>{});
     } else {
-      runOne(S1, S0, t,         F{}, I64{}, T{}, I64{}, F{});
-      runOne(S0, S1, tiles - 2, F{}, I64{}, T{}, IL{},  T{});
-      runOne(S1, S0, tiles - 1, F{}, IL{},  F{}, IL{},  T{});
+      const int last = (n - 1) % BK + 1;
+      if (last <= 16)      finish(std::integral_constant<int, 16>{});
+      else if (last <= 32) finish(std::integral_constant<int, 32>{});
+      else if (last <= 48) finish(std::integral_constant<int, 48>{});
+      else                 finish(I64{});
     }
 
     barWait(gFull, (uint32_t)k & 1u);
@@ -812,7 +829,6 @@ static cudaError_t launch(const Params& p, int sms, cudaStream_t stream, bool us
 }  // namespace d64_2x2
 
 cudaError_t launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStream_t stream, bool usePdl) {
-  const int last = (p.n - 1) % BK + 1;
   auto go = [&](auto lTag) -> cudaError_t {
     constexpr int L = decltype(lTag)::value;
     if (f8) {
@@ -823,10 +839,15 @@ cudaError_t launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, 
       return d64_2x2::launch<false, false, L>(p, sms, stream, usePdl);
     }
   };
+#if LF_FL64_2X2_ANYTAIL
+  return go(std::integral_constant<int, 0>{});
+#else
+  const int last = (p.n - 1) % BK + 1;
   if (last <= 16)      return go(std::integral_constant<int, 16>{});
   else if (last <= 32) return go(std::integral_constant<int, 32>{});
   else if (last <= 48) return go(std::integral_constant<int, 48>{});
   else                 return go(std::integral_constant<int, 64>{});
+#endif
 }
 #else
 #if LF_BILINEAR_QK_D32 != 0
@@ -900,7 +921,6 @@ static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
 }  // namespace d64_2x2
 
 void launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStream_t stream, bool usePdl) {
-  const int last = (p.n - 1) % BK + 1;
   auto go = [&](auto lTag) {
     constexpr int L = decltype(lTag)::value;
     if (f8) {
@@ -911,10 +931,15 @@ void launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStr
       else       d64_2x2::launch<false, false, L>(p, sms, stream, usePdl);
     }
   };
+#if LF_FL64_2X2_ANYTAIL
+  go(std::integral_constant<int, 0>{});
+#else
+  const int last = (p.n - 1) % BK + 1;
   if (last <= 16)      go(std::integral_constant<int, 16>{});
   else if (last <= 32) go(std::integral_constant<int, 32>{});
   else if (last <= 48) go(std::integral_constant<int, 48>{});
   else                 go(std::integral_constant<int, 64>{});
+#endif
 }
 #endif
 

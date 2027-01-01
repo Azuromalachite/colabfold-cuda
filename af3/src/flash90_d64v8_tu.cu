@@ -24,6 +24,9 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
   uint32_t r; asm("ex2.approx.f16x2 %0, %1;\n" : "=r"(r) : "r"(x)); return r;
 }
 #include "flash90_kern.cuh"
+#ifndef LF_FL64_4X2_ANYTAIL
+#define LF_FL64_4X2_ANYTAIL 1
+#endif
 #if LF_FL64_SEER_H8
 #include "seer_d64_h8.h"
 #endif
@@ -618,7 +621,7 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
       }
     };
     using T = std::true_type; using F = std::false_type;
-    using I64 = std::integral_constant<int, 64>; using IL = std::integral_constant<int, LAST>;
+    using I64 = std::integral_constant<int, 64>;
     barWait(full + s, ph);
     loadBias<64, false>(bA + (uint32_t)s * STG, 0, n, tig, carry);
     issueQK<F8, 64, QK32>(qA, kA + (uint32_t)s * STG, carry);
@@ -626,8 +629,21 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
     step(0, T{}, I64{}, F{}, T{}, I64{}, F{});
 #pragma unroll 1
     for (int t = 1; t < nAct - 2; ++t) step(t, F{}, I64{}, F{}, T{}, I64{}, F{});
-    step(tiles - 2, F{}, I64{}, F{}, T{}, IL{}, T{});
-    step(tiles - 1, F{}, IL{}, T{}, F{}, IL{}, T{});
+    // LAST=0 shares one form across lengths. The preceding step issues
+    // QK for the last tile, so it needs the same width as the final PV.
+    auto finish = [&](auto width) {
+      step(tiles - 2, F{}, I64{}, F{}, T{}, width, T{});
+      step(tiles - 1, F{}, width, T{}, F{}, width, T{});
+    };
+    if constexpr (LAST != 0) {
+      finish(std::integral_constant<int, LAST>{});
+    } else {
+      const int last = (n - 1) % BK + 1;
+      if (last <= 16)      finish(std::integral_constant<int, 16>{});
+      else if (last <= 32) finish(std::integral_constant<int, 32>{});
+      else if (last <= 48) finish(std::integral_constant<int, 48>{});
+      else                 finish(I64{});
+    }
     u += nAct;
     const int outRow = row0 + ((two && wgU >= 2) ? 2 : 0), qOut = q0 + tq * BQ;
 #if LF_BILINEAR_QK_D32_8 != 0
@@ -709,7 +725,7 @@ static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
 }  // namespace d64v8
 
 void launchStream64x4x2TU(const Params& p, bool f8, int sms, cudaStream_t stream, bool usePdl) {
-  const int last = (p.n - 1) % BK + 1, rem = ((p.n + BQ - 1) / BQ) & 3;
+  const int rem = ((p.n + BQ - 1) / BQ) & 3;
   auto go = [&](auto lTag) {
     constexpr int L = decltype(lTag)::value;
     auto by = [&](auto fTag) {
@@ -729,10 +745,15 @@ void launchStream64x4x2TU(const Params& p, bool f8, int sms, cudaStream_t stream
 #endif
     }
   };
+#if LF_FL64_4X2_ANYTAIL
+  go(std::integral_constant<int, 0>{});
+#else
+  const int last = (p.n - 1) % BK + 1;
   if (last <= 16) go(std::integral_constant<int, 16>{});
   else if (last <= 32) go(std::integral_constant<int, 32>{});
   else if (last <= 48) go(std::integral_constant<int, 48>{});
   else go(std::integral_constant<int, 64>{});
+#endif
 }
 }  // namespace fl90
 #endif
