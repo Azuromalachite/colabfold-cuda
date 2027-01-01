@@ -1,5 +1,5 @@
 // s2q90.h - Hopper (sm_90a) WGMMA packed-weight s2qAtomSwiglu accelerator for BioEmu-2.
-// Default-OFF compile-time opt-in: --define=LF_BE2_S2Q_SM90=1 (0 std::getenv() calls).
+// On; --define=LF_BE2_S2Q_SM90=0 leaves it out.
 #pragma once
 
 #include "s2q90_policy.h"

@@ -5,7 +5,7 @@
 #include <cstdint>
 
 #ifndef LF_BE2_S2Q_SM90
-#define LF_BE2_S2Q_SM90 0
+#define LF_BE2_S2Q_SM90 1
 #endif
 #if LF_BE2_S2Q_SM90 != 0 && LF_BE2_S2Q_SM90 != 1
 #error "LF_BE2_S2Q_SM90 must be 0 or 1"

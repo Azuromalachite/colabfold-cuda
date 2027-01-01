@@ -4,7 +4,7 @@
 //   - Bit-near-exact (0.0000 A whole-fold CA-RMSD) to stock be2::s2qAtomSwigluK and preserves
 //     NaN/+-Inf propagation and S-invariance.
 //
-// Default-OFF (LF_BE2_S2Q_SM90=0); compiles as an empty stub when disabled and on non-sm_90a archs.
+// An empty stub with LF_BE2_S2Q_SM90=0 and on non-sm_90a archs.
 #include "s2q90.h"
 
 #if LF_BE2_S2Q_SM90
