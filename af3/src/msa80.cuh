@@ -1,5 +1,5 @@
 // msa80.cuh - exact Ampere (sm_80+) deep-MSA & outer-product-mean fusion engine (f16/f32 arithmetic):
-//   1) opmOut80K<PT, AFTER>: fused outerProductMean tail for all pair widths C in {128, 256, 320, 384, 448, 512}
+//   1) opmOut80K<PT, C, AFTER>: fused outerProductMean tail for all pair widths C in {128, 256, 320, 384, 448, 512}
 //      and O = 32, reading P[bi][32][n][32] directly via XOR-swizzled 3-stage cp.async + mma16816 (f32 accum) and
 //      updating pair[i0..i0+bi][n][C] (plus optional opm0 keep plane) in place. Eliminates opmPermuteHK, opm.Pp,
 //      opm.X, scaleK, and opmAddK (-70.6% to -75.0% HBM traffic, 4 launches -> 1, exact f16/f32 arithmetic).
@@ -74,7 +74,7 @@ __global__ void packOpmWOutK(const half* __restrict__ W, int C, half* __restrict
 #endif
 
 // PT: __nv_bfloat16, __half, or float (pair storage); C in {128, 256, 320, 384, 448, 512}; AFTER: opmBiasAfterNorm
-template <class PT, bool AFTER>
+template <class PT, int C, bool AFTER>
 __global__ void __launch_bounds__(256, 2)
 #if M80_TC5_OPM
 opmOut80K(const half* __restrict__ P, OpmWeight Wt, const float* __restrict__ bias,
@@ -82,12 +82,13 @@ opmOut80K(const half* __restrict__ P, OpmWeight Wt, const float* __restrict__ bi
 opmOut80K(const half* __restrict__ P, const half* __restrict__ Wt, const float* __restrict__ bias,
 #endif
           const float* __restrict__ norm, float* __restrict__ pair, float* __restrict__ keep,
-          int i0, int bi, int n, float up, int C)
+          int i0, int bi, int n, float up)
 #if LF_OWN(2)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  const int grp = (int)blockIdx.x;
-  const size_t tileIdx = (size_t)blockIdx.y + (size_t)blockIdx.z * gridDim.y;
+  constexpr int GROUPS = (C + 127) / 128;
+  const int grp = (gridDim.y > 1) ? (int)blockIdx.x : (int)(blockIdx.x % GROUPS);
+  const size_t tileIdx = (gridDim.y > 1) ? (size_t)blockIdx.y : (size_t)(blockIdx.x / GROUPS);
   const size_t row0 = tileIdx * OPM_BM;
   const size_t pp = (size_t)bi * n;
   if (row0 >= pp) return;
@@ -209,7 +210,7 @@ opmOut80K(const half* __restrict__ P, const half* __restrict__ Wt, const float* 
   float* Ys = reinterpret_cast<float*>(smem) + (size_t)warp * 16 * LDY;
   const int c4 = (lane & 15) * 4;
   const int f = grp * 128 + wn * 64 + c4;
-  const bool colValid = f < C;
+  const bool colValid = (C % 128 == 0) || (f < C);
   const float4 b4 = colValid ? __ldg(reinterpret_cast<const float4*>(bias + f)) : make_float4(0.f, 0.f, 0.f, 0.f);
   const size_t pairBaseIdx = (size_t)i0 * n;
 
@@ -265,7 +266,7 @@ opmOut80K(const half* __restrict__ P, const half* __restrict__ Wt, const float* 
     if (mi == 0) __syncwarp();
   }
 #else
-  (void)P; (void)Wt; (void)bias; (void)norm; (void)pair; (void)keep; (void)i0; (void)bi; (void)n; (void)up; (void)C;
+  (void)P; (void)Wt; (void)bias; (void)norm; (void)pair; (void)keep; (void)i0; (void)bi; (void)n; (void)up;
   if (threadIdx.x == 0) __trap();
 #endif
 }
@@ -1016,13 +1017,10 @@ fromHeadsOut128K(const half* __restrict__ oh, const half* __restrict__ gate,
 // =================================================================================================
 #ifndef LF_MSA80_DEVICE_ONLY
 
-inline bool isOpmOutWidth(int C) {
-  return C == 128 || C == 256 || C == 320 || C == 384 || C == 448 || C == 512;
-}
-
 inline bool canOpmOut(int n, int O, int C) {
   return LF_MSA80 && ccMajor() >= 8 && O == OPM_O && n >= 1 &&
-         isOpmOutWidth(C) && fitsSmem(OPM_OUT_SMEM);
+         (C == 128 || C == 256 || C == 320 || C == 384 || C == 448 || C == 512) &&
+         fitsSmem(OPM_OUT_SMEM);
 }
 
 inline const half* packOpmWOut(const half* W, int C) {
@@ -1054,27 +1052,43 @@ inline const half* packOpmWOut(const half* W, int C) {
   return cache[key] = Wt;
 }
 
-template <class PT>
+template <class PT, int C>
 inline void launchOpmOut(const half* P, OpmWeight Wt, const float* bias, const float* norm, float* pair,
-                         float* keep, int i0, int bi, int n, float up, bool after, int C) {
-  const unsigned groups = (C + 127) / 128;
+                         float* keep, int i0, int bi, int n, float up, bool after) {
+  constexpr int GROUPS = (C + 127) / 128;
   const size_t pp = (size_t)bi * n;
   const size_t rowTiles = (pp + OPM_BM - 1) / OPM_BM;
   if (rowTiles == 0) return;
-  // Keep x as the output group even past the y limit. Balance the row
-  // tiles over z so only the last slab can contain padding (row0 >= pp).
-  const size_t slabs = (rowTiles + 65534) / 65535;
-  const dim3 grid(groups, (unsigned)((rowTiles + slabs - 1) / slabs), (unsigned)slabs);
+  const dim3 grid = rowTiles <= 65535 ? dim3(GROUPS, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * GROUPS), 1);
   if (after) {
     static LF_TLS bool attr = false;
-    if (!attr) { smemAttr((opmOut80K<PT, true>), (int)OPM_OUT_SMEM); attr = true; }
-    opmOut80K<PT, true><<<grid, 256, OPM_OUT_SMEM, STREAM>>>(P, Wt, bias, norm, pair, keep, i0, bi, n, up, C);
+    if (!attr) { smemAttr((opmOut80K<PT, C, true>), (int)OPM_OUT_SMEM); attr = true; }
+    opmOut80K<PT, C, true><<<grid, 256, OPM_OUT_SMEM, STREAM>>>(P, Wt, bias, norm, pair, keep, i0, bi, n, up);
   } else {
     static LF_TLS bool attr = false;
-    if (!attr) { smemAttr((opmOut80K<PT, false>), (int)OPM_OUT_SMEM); attr = true; }
-    opmOut80K<PT, false><<<grid, 256, OPM_OUT_SMEM, STREAM>>>(P, Wt, bias, norm, pair, keep, i0, bi, n, up, C);
+    if (!attr) { smemAttr((opmOut80K<PT, C, false>), (int)OPM_OUT_SMEM); attr = true; }
+    opmOut80K<PT, C, false><<<grid, 256, OPM_OUT_SMEM, STREAM>>>(P, Wt, bias, norm, pair, keep, i0, bi, n, up);
   }
   CK(cudaGetLastError());
+}
+
+template <int C>
+inline void runOpmOutWidth(bool p16, const half* P, const half* Wout, const float* bias, const float* norm,
+                           float* pair, float* keep, int i0, int bi, int n, float up, bool after) {
+#if M80_TC5_OPM
+  const half* packed = packOpmWOut(Wout, C);
+  if (!packed && !tc5msa::aligned(Wout)) {
+    lfFailStreamJob("the MSA stack's outer product has no aligned weights inside a graph capture");
+  }
+  const OpmWeight Wt{packed ? packed : Wout, !packed};
+#else
+  const half* Wt = packOpmWOut(Wout, C);
+#endif
+  if (p16) {
+    launchOpmOut<P16, C>(P, Wt, bias, norm, pair, keep, i0, bi, n, up, after);
+  } else {
+    launchOpmOut<float, C>(P, Wt, bias, norm, pair, keep, i0, bi, n, up, after);
+  }
 }
 
 inline void runOpmOut(bool p16, int C, const half* P, const half* Wout, const float* bias, const float* norm,
@@ -1086,20 +1100,14 @@ inline void runOpmOut(bool p16, int C, const half* P, const half* Wout, const fl
     if (tc5msa::tryOpm(p16, C, P, Wout, bias, norm, pair, keep, i0, bi, n, up, after)) return;
   }
 #endif
-  if (!isOpmOutWidth(C)) return;
-#if M80_TC5_OPM
-  const half* packed = packOpmWOut(Wout, C);
-  if (!packed && !tc5msa::aligned(Wout)) {
-    lfFailStreamJob("the MSA stack's outer product has no aligned weights inside a graph capture");
-  }
-  const OpmWeight Wt{packed ? packed : Wout, !packed};
-#else
-  const half* Wt = packOpmWOut(Wout, C);
-#endif
-  if (p16) {
-    launchOpmOut<P16>(P, Wt, bias, norm, pair, keep, i0, bi, n, up, after, C);
-  } else {
-    launchOpmOut<float>(P, Wt, bias, norm, pair, keep, i0, bi, n, up, after, C);
+  switch (C) {
+    case 128: runOpmOutWidth<128>(p16, P, Wout, bias, norm, pair, keep, i0, bi, n, up, after); break;
+    case 256: runOpmOutWidth<256>(p16, P, Wout, bias, norm, pair, keep, i0, bi, n, up, after); break;
+    case 320: runOpmOutWidth<320>(p16, P, Wout, bias, norm, pair, keep, i0, bi, n, up, after); break;
+    case 384: runOpmOutWidth<384>(p16, P, Wout, bias, norm, pair, keep, i0, bi, n, up, after); break;
+    case 448: runOpmOutWidth<448>(p16, P, Wout, bias, norm, pair, keep, i0, bi, n, up, after); break;
+    case 512: runOpmOutWidth<512>(p16, P, Wout, bias, norm, pair, keep, i0, bi, n, up, after); break;
+    default: break;
   }
 }
 
