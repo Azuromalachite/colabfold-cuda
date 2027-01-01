@@ -4240,7 +4240,7 @@ inline bool tryLinI8(const TX* X, const half* wH, TOUT* Y, size_t rows, int in, 
   int sms = 56, cc = 0;
   const bool has80 = ready80(&sms, &cc);
 #if LF_OFOLD_LIN80_I8_V2 || OL80_HAS_I8_V3
-  // Roofline guard on full-rate datacenter Ampere/Hopper (cc==80 || cc>=90):
+  // Roofline guard on full-rate datacenter Ampere/Hopper (cc==80 || (cc>=90 && cc!=120) under OL80_HAS_I8_V3; cc==80 || cc>=90 otherwise):
   // For half inputs with large M > 8192 and N < 768, standalone quantRowI8 HBM traffic alone costs ~280/N (>54%)
   // of full-rate FP16 s16816 time, EXCEPT for K == 128 && N >= 512 (under LIN80_I8_V3) where F16V2 is ~23% SOL
   // while half-warp quantRowI8Half128K + 8-warp I8 V3 (fi64Fast) wins 1.55x A100 / 1.92x A30!
