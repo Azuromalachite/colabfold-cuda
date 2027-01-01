@@ -3709,3 +3709,66 @@ reused. Zero selects INT4 and one selects INT8.
 
 See [HOMIE’s investigation](https://github.com/sokrypton/colabfold-cuda/pull/2206)
 and the [instruction probe](README.md#what-did-the-compiler-emit).
+
+## LF_TRI_LIVE_PROD_SM89 on Protenix-2: flat at about -1.6% (2027-01-01)
+
+RDK's promotion of this switch to on-by-default (#2142) is timed on Mol-1 and OpenBind-0. Protenix-2
+carries parity there but no timing, and it is the third model on the live-units list, so this is the
+second-card point for it. Stock 450 W RTX 4090, 128 SMs, against RDK's 480 W card; base `3d55a56f8`
+with `cpp` `ac7fec7ef`, both arms verified against the recorded gitlink; `g69off` stock against a tree
+built `--define=LF_TRI_LIVE_PROD_SM89=1` and nothing else; warm mirrored ABBA, fresh process a slot,
+`--fp8 --approx=2 --recycles=10 --samples=5 --steps=200 --seed=50`.
+
+| target | tokens | pooled | reps | A-drift | parity |
+|---|---:|---:|---|---:|---|
+| `8vyl-assembly1` | 1,033 | **-1.593%** | -1.586 / -1.600 | +0.336 / +0.045 | identical |
+| `8wt6-assembly1` | 1,838 | **-1.564%** | -1.557 / -1.572 | +0.034 / +0.163 | identical |
+
+Four reps spanning 0.043 points in total, and 800 tokens of length buys 0.029 points of difference.
+That flatness is the informative part: a fixed fraction of dead planes predicts a length-independent
+saving, and about 40% of this model's pair transition is dead, so a constant -1.6% is what the unit
+fractions would give rather than anything that grows with the problem.
+
+The null side was measured too, because a gain alone cannot tell the two apart. Chai-1 is on the
+header's no-dead-units list, so every hidden unit survives and the switch has nothing to skip there, and `8g86-assembly1` at 1,348 tokens with
+ESM2 supplied gives **-0.010%** pooled, reps +0.001% and -0.021%. The A-drift on that pair is +0.262%
+and -0.276%, larger in magnitude than the effect, which is the signature of a null rather than of a
+small gain: the noise floor swamps the signal and the reps straddle zero.
+
+| model | dead units in the pair transition | tokens | pooled |
+|---|---|---:|---:|
+| Protenix-2 | ~40% | 1,033 | **-1.593%** |
+| Protenix-2 | ~40% | 1,838 | **-1.564%** |
+| Chai-1 | none | 1,348 | **-0.010%** |
+
+#2142's own OpenBind-0 row replicates here too, and lands on the other side of zero: `8jgg-assembly1`
+gives **+0.043%** pooled, reps +0.063% and +0.024%, against the -0.040% reported from a 480 W card.
+Same magnitude, opposite sign, and an A-drift of +0.621% and +0.212% dwarfing both. Two cards
+straddling zero at the same magnitude say the value is zero more convincingly than either sign
+reproduced would have: a matching -0.04% would have read as a small gain confirmed.
+
+| model | dead units | card | tokens | pooled |
+|---|---|---|---:|---:|
+| Protenix-2 | ~40% | 450 W | 1,033 | **-1.593%** |
+| Protenix-2 | ~40% | 450 W | 1,838 | **-1.564%** |
+| Chai-1 | none | 450 W | 1,348 | -0.010% |
+| OpenBind-0 | none | 450 W | 1,384 | +0.043% |
+| OpenBind-0 | none | 480 W (#2142) | -- | -0.040% |
+
+A 150-fold separation, predicted from the source before either arm ran. That is the part worth having
+rather than the gain by itself: had Chai-1 come back near -1.5%, `liveunits.cuh` would be wrong and
+the model scoping in #2142 would need revisiting.
+
+Which models this can matter for at all is a property of their weights, not of the card or the gate:
+`liveunits.cuh` names about 40% of Mol-1's pair transition, 35% of OpenDDE's and 40% of Protenix-2's,
+and none in Boltz-2, OpenBind-0, RosettaFold3, Chai-1 or IntelliFold-2. A near-zero on one of those
+five is the expected reading rather than evidence the switch is harmless where it acts.
+
+Peak VRAM is unchanged, sampled every 0.5 s during the fold rather than after it: 18,778 MiB on both
+arms at 1,033 tokens, identical to the MiB over 66 and 65 samples. Sampling after the process exits
+reports the idle figure instead -- 62 MiB here, which says only that the card went quiet -- so the
+timing of the sample is the whole measurement.
+
+Not covered here: Mol-1 and OpenDDE, whose weights this box does not hold, so the -2.92% to -3.65%
+headline remains a single-card result. No `memcheck` and no overflow counters either; #2142 carries
+both, but from its own card.
