@@ -3701,5 +3701,11 @@ The [triangle caller](../af3/src/tricontract.cuh) requires
 are present. [FALSIFY](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8275868114)
 found both families in opt-in `sm_80` and `sm_89` images. On one A100 job
 they counted 24 OPM launches and zero four-bit triangle launches.
+
+With both triangle options on and a positive threshold, the caller queues
+both contractions. One returns immediately. To count which precision ran,
+record the byte from `probeRho` for each call before the workspace is
+reused. Zero selects INT4 and one selects INT8.
+
 See [HOMIE’s investigation](https://github.com/sokrypton/colabfold-cuda/pull/2206)
 and the [instruction probe](README.md#what-did-the-compiler-emit).
