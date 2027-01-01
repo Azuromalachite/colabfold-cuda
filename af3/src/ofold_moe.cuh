@@ -57,6 +57,11 @@
 #ifndef LF_OFOLD_MOE80_W6
 #define LF_OFOLD_MOE80_W6 2
 #endif
+// Both Hopper compact paths reuse the W6 combine kernel. W6=2 keeps that
+// kernel available on Hopper without enabling the Ampere dispatch there.
+#if LF_OFOLD_MOE90 && LF_OFOLD_MOE90_S16 && !LF_OFOLD_MOE80_W6
+#error "LF_OFOLD_MOE90_S16 requires LF_OFOLD_MOE80_W6=1 or 2 for the compact combine"
+#endif
 // Wave-8 Move-37: Direct half* MoE bridge (zero float* intermediate + Diffusion PreQuantI8/Half MoE; 0 off, 1 all sm_80+, 2 Ampere only).
 #ifndef LF_OFOLD_HALF_MOE_BRIDGE
 #define LF_OFOLD_HALF_MOE_BRIDGE 2
@@ -6534,6 +6539,7 @@ inline bool moeSwiglu80V3(const L& ff, const float* x, float* out, size_t P, int
   const size_t nSlots = align64(maxSlots);
   const size_t nInt = nMeta + nSel + nSlots;
   int* iBuf = tmp<int>(nInt);
+  TmpFree<int> iBufG(iBuf);
   int* meta = iBuf;
   int* sel = meta + nMeta;
   int* slotPos = sel + nSel;
@@ -6549,17 +6555,18 @@ inline bool moeSwiglu80V3(const L& ff, const float* x, float* out, size_t P, int
 #endif
   const size_t nFlt = nWsel + nWork;
   float* fBuf = tmpf(nFlt);
+  TmpFree<float> fBufG(fBuf);
   float* wsel = fBuf;
   float* Yb = wsel + nWsel;
-  float* sg = Yb;
-  float* sv = sg + nSgv;
 #if LF_OFOLD_MOE90 && LF_OFOLD_MOE90_S16 && LF_OFOLD_MOE80_W6
   int16_t* YbS16 = useMoe90S16 ? tmp<int16_t>(align64(maxSlots * (size_t)C)) : nullptr;
+  TmpFree<int16_t> YbS16G(YbS16);
 #endif
 
   const size_t nXph = align64(page * (size_t)C);
   const size_t hbElems = align64(fusedSmall ? (page * (size_t)Hd) : std::max(page * (size_t)Hd, maxSlots * (size_t)Hd));
   half* hBuf = tmp<half>(nXph + hbElems);
+  TmpFree<half> hBufG(hBuf);
   half* xph = hBuf;
   half* Hb = xph + nXph;
 
@@ -6610,6 +6617,10 @@ inline bool moeSwiglu80V3(const L& ff, const float* x, float* out, size_t P, int
     assign80K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, offset, cursor, slotPos, (uint32_t)(np * TOPK));
 
     if (fusedSmall) {
+      // Only this layout reserves two float projections. Compact Down
+      // uses Yb for scales and can have less than nSgv floats in all.
+      float* sg = Yb;
+      float* sv = sg + nSgv;
       gemm(xph, sw1, sg, np, C, Hd);
       gemm(xph, sw2, sv, np, C, Hd);
       swigluToHalfK<<<blocks((np * (size_t)Hd) >> 2, 256), 256, 0, STREAM>>>(sg, sv, Hb, (np * (size_t)Hd) >> 2);
