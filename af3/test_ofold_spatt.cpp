@@ -1,6 +1,7 @@
 // Standalone C++17 host unit test for OFold Block-Sparse TriAttn policy (ofold_spatt.h).
-// Build & run:
-//   /opt/homebrew/bin/g++-15 -std=c++17 -O2 -Wall -Wextra -Werror af3/test_ofold_spatt.cpp -o /tmp/test_ofold_spatt && /tmp/test_ofold_spatt
+// Build & run (both switch states):
+//   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_OFOLD_SPATT=0 af3/test_ofold_spatt.cpp -o /tmp/test_ofold_spatt_off && /tmp/test_ofold_spatt_off
+//   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_OFOLD_SPATT=1 af3/test_ofold_spatt.cpp -o /tmp/test_ofold_spatt_on && /tmp/test_ofold_spatt_on
 #undef NDEBUG
 #include "src/ofold_spatt.h"
 
@@ -13,7 +14,12 @@
 using namespace ofo::spatt;
 
 static void testDefaultMacroAndConstants() {
-  static_assert(LF_OFOLD_SPATT == 0, "LF_OFOLD_SPATT must default to 0");
+#if LF_OFOLD_SPATT == 0
+  assert(runtimeOptOut());
+  assert(!traceEnabled());
+  assert(runtimeMinTOverride() == 0);
+#endif
+  static_assert(LF_OFOLD_SPATT == 0 || LF_OFOLD_SPATT == 1, "LF_OFOLD_SPATT must be 0 or 1");
   static_assert(DEFAULT_MIN_T_HOPPER == 577, "Hopper default min T");
   static_assert(DEFAULT_MIN_T_AMPERE == 600, "Ampere default min T");
   static_assert(HARD_MIN_T_HOPPER == 577, "Hopper hard min T");
@@ -253,8 +259,98 @@ static void testVScaleAndSizing() {
   }
 }
 
+static void testEnvSwitchesAndLatch() {
+  auto checkBool = [](const char* raw, bool defVal, bool expVal, bool expInv) {
+    bool inv = false;
+    assert(parseEnvBool(raw, defVal, &inv) == expVal);
+    assert(inv == expInv);
+  };
+  checkBool(nullptr, true, true, false);
+  checkBool(nullptr, false, false, false);
+  checkBool("0", true, false, false);
+  checkBool("00", true, false, false);
+  checkBool(" 0", true, false, false);
+  checkBool("0 ", true, false, false);
+  checkBool("-0", true, false, false);
+  checkBool("false", true, false, false);
+  checkBool("FALSE", true, false, false);
+  checkBool(" off ", true, false, false);
+  checkBool("no", true, false, false);
+  checkBool("disable", true, false, false);
+  checkBool("1", false, true, false);
+  checkBool(" 1 ", false, true, false);
+  checkBool("true", false, true, false);
+  checkBool("on", false, true, false);
+  checkBool("yes", false, true, false);
+  checkBool("", true, false, true);
+  checkBool("   ", true, false, true);
+  checkBool("0x0", true, false, true);
+  checkBool("1foo", true, false, true);
+  checkBool("abc", true, false, true);
+
+  auto checkMinT = [](const char* raw, int expVal, bool expInv) {
+    bool inv = false;
+    assert(parseEnvMinT(raw, &inv) == expVal);
+    assert(inv == expInv);
+  };
+  checkMinT(nullptr, 0, false);
+  checkMinT("600", 600, false);
+  checkMinT(" 1024 ", 1024, false);
+  checkMinT("4096", 4096, false);
+  checkMinT("4097", 0, true);
+  checkMinT("0", 0, true);
+  checkMinT("-10", 0, true);
+  checkMinT("", 0, true);
+  checkMinT("600x", 0, true);
+
+  // Verify stderr warning fires on malformed values and stays silent on valid values.
+  auto checkReadWarn = [](const char* val, bool expVal, bool expWarn) {
+    if (val) setenv("OFOLD_SPATT", val, 1);
+    else unsetenv("OFOLD_SPATT");
+    FILE* tmp = std::tmpfile();
+    assert(tmp != nullptr);
+    const bool got = readEnvBool("OFOLD_SPATT", true, tmp);
+    std::rewind(tmp);
+    char buf[256]{};
+    const size_t nRead = std::fread(buf, 1, sizeof(buf) - 1, tmp);
+    std::fclose(tmp);
+    assert(got == expVal);
+    if (expWarn) {
+      assert(nRead > 0 && std::strstr(buf, "failing closed") != nullptr);
+    } else {
+      assert(nRead == 0);
+    }
+  };
+  checkReadWarn(nullptr, true, false);
+  checkReadWarn("0 ", false, false);
+  checkReadWarn("false", false, false);
+  checkReadWarn("0x0", false, true);
+  checkReadWarn("", false, true);
+  unsetenv("OFOLD_SPATT");
+
+#if LF_OFOLD_SPATT == 1
+  unsetenv("OFOLD_SPATT");
+  unsetenv("OFOLD_SPATT_TRACE");
+  unsetenv("OFOLD_SPATT_MIN_T");
+  assert(!runtimeOptOut());
+  assert(!traceEnabled());
+  assert(runtimeMinTOverride() == 0);
+  // Process-once latch: subsequent setenv does not alter latched runtime flags.
+  setenv("OFOLD_SPATT", "0", 1);
+  setenv("OFOLD_SPATT_TRACE", "1", 1);
+  setenv("OFOLD_SPATT_MIN_T", "900", 1);
+  assert(!runtimeOptOut());
+  assert(!traceEnabled());
+  assert(runtimeMinTOverride() == 0);
+  unsetenv("OFOLD_SPATT");
+  unsetenv("OFOLD_SPATT_TRACE");
+  unsetenv("OFOLD_SPATT_MIN_T");
+#endif
+}
+
 int main() {
   testDefaultMacroAndConstants();
+  testEnvSwitchesAndLatch();
   testBackendSelection();
   testJobEligibilityAndMinT();
   testStackBlockAndPassPolicy();
@@ -262,6 +358,7 @@ int main() {
   testGraphKeySeparation();
   testMultiChainFloor();
   testVScaleAndSizing();
-  std::printf("PASS: test_ofold_spatt (all policy, chunk alignment, graph-key, chain-floor, and sizing checks)\n");
+  std::printf("PASS: test_ofold_spatt (LF_OFOLD_SPATT=%d, mode=%s)\n",
+              LF_OFOLD_SPATT, LF_OFOLD_SPATT ? "opt-in-ON" : "default-OFF");
   return 0;
 }

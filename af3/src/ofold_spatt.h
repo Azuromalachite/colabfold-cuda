@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -328,24 +329,147 @@ struct TraceStats {
   uint64_t ovfRetries = 0;
 };
 
+inline bool asciiEqIgnoreCase(const char* s, size_t n, const char* lit) noexcept {
+  for (size_t i = 0; i < n; ++i) {
+    if (lit[i] == '\0') return false;
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+    if (c != static_cast<unsigned char>(lit[i])) return false;
+  }
+  return lit[n] == '\0';
+}
+
+// Fail-closed boolean env parser:
+//   - raw == nullptr (unset): returns defVal (*invalidOut = false).
+//   - Trims leading & trailing ASCII whitespace.
+//   - Accepts 0/1, true/false, on/off, yes/no, enable/disable (case-insensitive)
+//     and strict base-10 integers (0 -> false, non-zero -> true).
+//   - Empty/whitespace-only or unrecognized values set *invalidOut = true and FAIL CLOSED (false).
+inline bool parseEnvBool(const char* raw, bool defVal, bool* invalidOut = nullptr) noexcept {
+  if (invalidOut) *invalidOut = false;
+  if (!raw) return defVal;
+  auto isSpace = [](unsigned char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+  };
+  const char* b = raw;
+  while (*b && isSpace(static_cast<unsigned char>(*b))) ++b;
+  const char* e = b + std::strlen(b);
+  while (e > b && isSpace(static_cast<unsigned char>(*(e - 1)))) --e;
+  const size_t len = static_cast<size_t>(e - b);
+  if (len == 0u) {
+    if (invalidOut) *invalidOut = true;
+    return false;
+  }
+  if (asciiEqIgnoreCase(b, len, "false") || asciiEqIgnoreCase(b, len, "off") ||
+      asciiEqIgnoreCase(b, len, "no") || asciiEqIgnoreCase(b, len, "disable") ||
+      asciiEqIgnoreCase(b, len, "disabled")) {
+    return false;
+  }
+  if (asciiEqIgnoreCase(b, len, "true") || asciiEqIgnoreCase(b, len, "on") ||
+      asciiEqIgnoreCase(b, len, "yes") || asciiEqIgnoreCase(b, len, "enable") ||
+      asciiEqIgnoreCase(b, len, "enabled")) {
+    return true;
+  }
+  size_t i = 0;
+  if (b[i] == '+' || b[i] == '-') ++i;
+  if (i == len) {
+    if (invalidOut) *invalidOut = true;
+    return false;
+  }
+  bool anyNonZero = false;
+  for (; i < len; ++i) {
+    if (b[i] < '0' || b[i] > '9') {
+      if (invalidOut) *invalidOut = true;
+      return false;
+    }
+    if (b[i] != '0') anyNonZero = true;
+  }
+  return anyNonZero;
+}
+
+inline bool readEnvBool(const char* name, bool defVal, FILE* warnOut = stderr) noexcept {
+  const char* raw = std::getenv(name);
+  bool invalid = false;
+  const bool val = parseEnvBool(raw, defVal, &invalid);
+  if (invalid && warnOut) {
+    std::fprintf(warnOut, "[OFOLD_SPATT] warning: unrecognized %s=\"%s\"; failing closed (disabled)\n",
+                 name, raw);
+  }
+  return val;
+}
+
+inline int parseEnvMinT(const char* raw, bool* invalidOut = nullptr) noexcept {
+  if (invalidOut) *invalidOut = false;
+  if (!raw) return 0;
+  auto isSpace = [](unsigned char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+  };
+  const char* b = raw;
+  while (*b && isSpace(static_cast<unsigned char>(*b))) ++b;
+  const char* e = b + std::strlen(b);
+  while (e > b && isSpace(static_cast<unsigned char>(*(e - 1)))) --e;
+  const size_t len = static_cast<size_t>(e - b);
+  if (len == 0u) {
+    if (invalidOut) *invalidOut = true;
+    return 0;
+  }
+  long val = 0;
+  for (size_t i = 0; i < len; ++i) {
+    if (b[i] < '0' || b[i] > '9') {
+      if (invalidOut) *invalidOut = true;
+      return 0;
+    }
+    val = val * 10 + (b[i] - '0');
+    if (val > MAX_T) {
+      if (invalidOut) *invalidOut = true;
+      return 0;
+    }
+  }
+  if (val <= 0) {
+    if (invalidOut) *invalidOut = true;
+    return 0;
+  }
+  return static_cast<int>(val);
+}
+
+inline int readEnvMinT(const char* name, FILE* warnOut = stderr) noexcept {
+  const char* raw = std::getenv(name);
+  bool invalid = false;
+  const int val = parseEnvMinT(raw, &invalid);
+  if (invalid && warnOut) {
+    std::fprintf(warnOut, "[OFOLD_SPATT] warning: invalid %s=\"%s\"; ignoring override (using default minT)\n",
+                 name, raw);
+  }
+  return val;
+}
+
 // Runtime opt-out and diagnostics (only invoked when compiled with LF_OFOLD_SPATT=1).
-inline bool runtimeOptOut() {
-  const char* v = std::getenv("OFOLD_SPATT");
-  return v != nullptr && v[0] == '0' && v[1] == '\0';
+// Latched once per process via C++11 thread-safe static init for resident-server consistency.
+inline bool runtimeOptOut() noexcept {
+#if LF_OFOLD_SPATT == 0
+  return true;
+#else
+  static const bool optOut = !readEnvBool("OFOLD_SPATT", true);
+  return optOut;
+#endif
 }
 
-inline bool traceEnabled() {
-  const char* v = std::getenv("OFOLD_SPATT_TRACE");
-  return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+inline bool traceEnabled() noexcept {
+#if LF_OFOLD_SPATT == 0
+  return false;
+#else
+  static const bool on = readEnvBool("OFOLD_SPATT_TRACE", false);
+  return on;
+#endif
 }
 
-inline int runtimeMinTOverride() {
-  const char* v = std::getenv("OFOLD_SPATT_MIN_T");
-  if (!v || !v[0]) return 0;
-  char* end = nullptr;
-  const long val = std::strtol(v, &end, 10);
-  if (end == v || (end && *end != '\0') || val <= 0 || val > MAX_T) return 0;
-  return (int)val;
+inline int runtimeMinTOverride() noexcept {
+#if LF_OFOLD_SPATT == 0
+  return 0;
+#else
+  static const int minT = readEnvMinT("OFOLD_SPATT_MIN_T");
+  return minT;
+#endif
 }
 
 }  // namespace spatt
