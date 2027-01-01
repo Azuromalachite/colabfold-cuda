@@ -430,3 +430,42 @@ others disagree.
 
 The rule: **a check you have not run against a null pair is a check whose false-positive rate you do
 not know.** One extra build, once, and it replaces finding these one PR at a time.
+
+## Mechanism 7: an extracted repro that reproduces what the real code cannot do
+
+The six above make a check report **nothing wrong** when something is, or report a difference that
+is only build noise. This one runs the other way, which is worse: it manufactures a failure and
+hands it to an author as a bug in their base.
+
+Reviewing a PR that hardens a file reader, I pulled the pre-fix function into a standalone TU so I
+could demonstrate the defect instead of arguing it from the diff. It calls `lfExit` on a failed
+open, so I stubbed that to print rather than exit -- otherwise the process ends and I see nothing.
+On a FIFO it aborted:
+
+```
+cannot read .../pipe.bin
+[lfExit 1]
+terminate called after throwing an instance of 'std::length_error'
+  what():  basic_string::_M_create
+```
+
+`tellg()` returns -1, `(size_t)(-1)` is `SIZE_MAX`, `std::string out(SIZE_MAX, '\0')` throws. It
+reads as a clean demonstration of an unchecked `tellg`, with a reproducible abort behind it.
+
+**It is an artifact of the stub.** The real `lfExit` is `[[noreturn]]` (`af3/src/common.cuh:116`),
+so the `if (!in)` branch terminates and every line after it is unreachable by that route. The crash
+exists only in the extraction.
+
+The extraction was faithful line by line. What changed was a **property of a function it calls** --
+and `[[noreturn]]` is exactly the kind of property that is invisible at the call site, which reads
+like any other void call.
+
+So: when you lift code out to demonstrate a bug, the thing to check is not whether you copied the
+lines correctly. It is **what you replaced** -- every stub, in both directions:
+
+- does the real one return at all (`[[noreturn]]`, `exit`, `longjmp`, a throw)?
+- does it have side effects the copied lines depend on?
+- could the real one have made your failing path unreachable?
+
+A demonstration is an instrument like any other, and this one fails toward accusing a colleague of
+a bug that cannot happen -- the most expensive direction, because they will go looking for it.
