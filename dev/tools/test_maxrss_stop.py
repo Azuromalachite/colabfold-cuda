@@ -82,16 +82,20 @@ class StopBase(unittest.TestCase):
             os.unlink(os.path.join(self.dir, name))
         os.rmdir(self.dir)
 
-    def argv(self):
-        return [sys.executable, MAXRSS, "--",
-                sys.executable, self.child_py, self.count, self.ready]
+    def argv(self, *flags):
+        return ([sys.executable, MAXRSS] + list(flags) +
+                ["--", sys.executable, self.child_py, self.count, self.ready])
 
 
 class SignalToTheWrapperAlone(StopBase):
-    """kill(2) at the wrapper: the command only stops if the wrapper passes it on."""
+    """kill(2) at the wrapper alone, under --forward-stops.
+
+    The supervisor case PLUMB scoped the flag to: the command cannot have had
+    the signal, so the wrapper is the only thing that can pass it on.
+    """
 
     def run_and_signal(self, sig):
-        p = subprocess.Popen(self.argv(), stderr=subprocess.PIPE)
+        p = subprocess.Popen(self.argv("--forward-stops"), stderr=subprocess.PIPE)
         self.assertTrue(wait_for(self.ready), "command never started")
         os.kill(p.pid, sig)
         err = p.communicate(timeout=20)[1].decode()
@@ -119,7 +123,7 @@ class SignalToTheWrapperAlone(StopBase):
         # wrapper only ever sees one.  The gap here is what makes the first
         # arrive, be consumed and be forwarded before the second is sent, so
         # that a wrapper forwarding every time would deliver two.
-        p = subprocess.Popen(self.argv(), stderr=subprocess.PIPE)
+        p = subprocess.Popen(self.argv("--forward-stops"), stderr=subprocess.PIPE)
         self.assertTrue(wait_for(self.ready))
         os.kill(p.pid, signal.SIGTERM)
         time.sleep(0.12)                    # longer than one sigtimedwait poll
@@ -179,25 +183,61 @@ class TerminalInterrupt(StopBase):
 
 
 class GroupDirectedSignal(StopBase):
-    """killpg: the kernel delivers to the command too, and we cannot tell.
+    """killpg, the default mode: the kernel delivers, the wrapper does not.
 
-    Pinned rather than claimed fixed.  A killpg(2) carries the same si_code and
-    si_pid as a targeted kill(2), so the wrapper forwards a signal the command
-    already has.  `timeout N maxrss.py ...` is this case.  FALSIFY constructed
-    it and HOMIE reproduced it 6 of 6; if a later change makes the count 1,
-    this test should be updated, not deleted.
+    This is `timeout N maxrss.py ./cf-af3` and it is the ordinary path, so it
+    is the default.  The wrapper only reaps and reports.
     """
 
-    def test_a_group_signal_reaches_the_command_twice_known_limitation(self):
+    def test_a_group_signal_reaches_the_command_once(self):
         p = subprocess.Popen(self.argv(), stderr=subprocess.PIPE,
                              preexec_fn=os.setsid)         # its own group
         self.assertTrue(wait_for(self.ready), "command never started")
         os.killpg(os.getpgid(p.pid), signal.SIGTERM)
         err = p.communicate(timeout=20)[1].decode()
         n, sigs = read_count(self.count)
-        self.assertEqual(n, 2, "expected the documented double, saw %d: %s" % (n, sigs))
-        self.assertEqual(sigs, [signal.SIGTERM, signal.SIGTERM])
+        self.assertEqual(n, 1, "the kernel's one delivery became %d: %s" % (n, sigs))
         self.assertIn("peak RSS", err)      # a measurement is still written
+
+
+class TheForwardingDecisionItself(unittest.TestCase):
+    """Counting deliveries cannot check the decision: standard signals coalesce.
+
+    PLUMB's point on #2232 - two sends can land as one arrival, so a passing
+    count is not proof the wrapper chose right.  _should_forward is therefore
+    checked on its own, on constructed siginfo.
+    """
+
+    def setUp(self):
+        sys.path.insert(0, HERE)
+        import maxrss
+        self.maxrss = maxrss
+
+    def tearDown(self):
+        sys.path.remove(HERE)
+
+    @staticmethod
+    def info(code, sig=signal.SIGTERM):
+        class I(object):
+            si_signo = sig
+            si_code = code
+        return I()
+
+    def test_a_kernel_raised_signal_is_never_forwarded(self):
+        # A terminal's Ctrl-C: it went to the whole foreground group already.
+        self.assertFalse(self.maxrss._should_forward(
+            self.info(self.maxrss._SI_KERNEL), set()))
+
+    def test_a_targeted_signal_is_forwarded(self):
+        self.assertTrue(self.maxrss._should_forward(self.info(0), set()))
+
+    def test_the_same_signal_is_not_forwarded_twice(self):
+        self.assertFalse(self.maxrss._should_forward(
+            self.info(0), {signal.SIGTERM}))
+
+    def test_a_different_signal_still_is(self):
+        self.assertTrue(self.maxrss._should_forward(
+            self.info(0, signal.SIGHUP), {signal.SIGTERM}))
 
 
 class CallerIsLeftAlone(unittest.TestCase):
@@ -257,9 +297,11 @@ class CallerIsLeftAlone(unittest.TestCase):
         self.assertLess(elapsed, 2.0, "paid the backstop: %.3f s of 5.0" % elapsed)
         self.assertLess(wall, 2.0, "reported wall rounded up to the backstop")
 
-    def test_a_stop_signal_pending_before_the_call_is_given_back(self):
+    def test_a_stop_signal_pending_before_the_call_is_never_taken(self):
         # PLUMB on #2232: sigtimedwait would eat a signal the caller already had
-        # pending, and restoring the mask does not give it back.
+        # pending, and restoring the mask does not give it back.  It is now left
+        # out of the wait set rather than consumed and re-raised, so it keeps
+        # its original sender as well as its pending status.
         prior = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
         seen = []
         handler = signal.signal(signal.SIGTERM, lambda s, f: seen.append(s))
@@ -273,6 +315,47 @@ class CallerIsLeftAlone(unittest.TestCase):
             self.assertEqual(seen, [signal.SIGTERM])
         finally:
             signal.signal(signal.SIGTERM, handler)
+            signal.pthread_sigmask(signal.SIG_SETMASK, prior)
+
+    def test_a_signal_the_caller_blocked_is_never_forwarded_to_the_child(self):
+        # PLUMB's negative control on #2232: the caller's own pending TERM must
+        # never reach the new child.  The child unblocks TERM right after exec
+        # and records anything it gets, so if the wrapper forwarded the
+        # caller's signal the child would see it.
+        prior = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        handler = signal.signal(signal.SIGTERM, lambda s, f: None)
+        out = os.path.join(tempfile.mkdtemp(prefix="maxrss-neg-"), "got")
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)          # the caller's, pending
+            code, _, _ = self.maxrss.measure([
+                sys.executable, "-c",
+                "import signal,sys,time\n"
+                "signal.signal(signal.SIGTERM, lambda s,f: open(sys.argv[1],'a').write('x'))\n"
+                "signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})\n"
+                "time.sleep(0.4)\n", out],
+                forward_stops=True)           # even asked to forward, it must not
+            self.assertEqual(code, 0)
+            self.assertFalse(os.path.exists(out),
+                             "the caller's pending signal was sent to the child")
+            self.assertIn(signal.SIGTERM, signal.sigpending(),
+                          "the caller's signal was consumed")
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            signal.signal(signal.SIGTERM, handler)
+            signal.pthread_sigmask(signal.SIG_SETMASK, prior)
+            if os.path.exists(out):
+                os.unlink(out)
+            os.rmdir(os.path.dirname(out))
+
+    def test_a_sigchld_the_caller_blocked_stays_theirs(self):
+        # Also PLUMB's: an importing caller that blocks SIGCHLD keeps it.  The
+        # wrapper falls back to the backstop for noticing the exit, which is
+        # slower but never steals the caller's signal.
+        prior = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD})
+        try:
+            code, _, _ = self.maxrss.measure([sys.executable, "-c", "pass"])
+            self.assertEqual(code, 0)       # still reaped, via the backstop
+        finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, prior)
 
     def test_an_ordinary_run_still_measures(self):

@@ -45,7 +45,10 @@ _STOP = frozenset(s for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 # Waited on alongside them, so the child's exit ends the wait at once instead of
 # at the next tick.  Without it every run, however short, paid a full _POLL_S.
-_WAIT = frozenset(_STOP | {signal.SIGCHLD})
+# The set is narrowed per call: a signal the caller already had blocked stays
+# out of it, so it keeps its pending status and its original sender rather than
+# being consumed here.
+_WAKE = signal.SIGCHLD
 
 # The longest one sigtimedwait may block.  SIGCHLD ends it when the child exits
 # and a stop signal ends it immediately, so this is only a backstop against a
@@ -72,18 +75,23 @@ class MeasureError(Exception):
     """The command could not be run at all, as opposed to running and failing."""
 
 
-def _forward(info, pid, already):
-    """Pass one stop signal on to the child, unless it has already had it.
+def _should_forward(info, already):
+    """Whether this stop signal has to be passed on to the child.
 
-    `info` is the siginfo sigtimedwait returned.  A signal the kernel raised -
-    a terminal's Ctrl-C, which goes to every process in the foreground group -
-    has reached the child on its own, and sending a second one would cut short
-    a child that is shutting down cleanly.  One sent with kill(2) to this
-    process alone has not reached it, so it is forwarded, once per signal.
+    Only in forwarding mode, and only for a signal the child cannot have had.
+    A signal the kernel raised - a terminal's Ctrl-C - went to the whole
+    foreground group, the child included, so a copy would be a second one.
+    Kept separate from the sending so a test can check the decision itself:
+    standard signals coalesce, so counting deliveries at the child cannot tell
+    a correct decision from a lucky merge.
     """
     sig = info.si_signo
-    if info.si_code == _SI_KERNEL or sig in already:
-        return
+    return sig not in already and info.si_code != _SI_KERNEL
+
+
+def _forward(info, pid, already):
+    """Send it, once per signal number."""
+    sig = info.si_signo
     already.add(sig)
     try:
         os.kill(pid, sig)
@@ -91,53 +99,54 @@ def _forward(info, pid, already):
         pass
 
 
-def measure(argv):
+def measure(argv, forward_stops=False):
     """Run argv, returning (exit status, peak RSS in KiB or None, wall seconds).
 
     The exit status follows the shell: 128+N for a command killed by signal N.
     Peak RSS is None where this platform's ru_maxrss unit is not known.
 
-    A stop signal aimed at this process is passed to the command and then
-    waited out, so that one arrives at one clean shutdown and one final
-    measurement rather than at a dead wrapper and a command still holding the
-    card.  Only the direct child is signalled: a command that forks further
-    children of its own is responsible for its own group, and this does not
-    reach them.
+    A stop signal is not allowed to kill this process before the command has
+    finished, so that a run ends in one clean shutdown and one final
+    measurement rather than in a dead wrapper and a command still holding the
+    card.  No handler is installed: the stop signals are blocked and read with
+    sigtimedwait, so an importing caller's handlers are untouched and its mask
+    is restored before this returns, by whichever path it returns.
 
-    **The two deliveries behave differently and both are supported scope.**
+    **Which mode to use.**
 
-      - Aimed at this process (`kill -TERM <wrapper>`): the command has not had
-        it, so it is forwarded, once per signal number.
-      - Aimed at the group, which is what a terminal's Ctrl-C does and what
-        `timeout N maxrss.py ...` does: the kernel has already delivered it to
-        the command.  A terminal signal is recognised by siginfo.si_code and
-        not forwarded, so the command gets exactly one.  A group signal sent
-        with killpg(2) is indistinguishable from a targeted kill(2) - same
-        si_code, same si_pid - so it **is** forwarded and the command receives
-        **two**.  Under `timeout`, a command expecting one SIGTERM gets two,
-        which can tear it down mid-write.
+      - *Default, `forward_stops=False`.*  The ordinary benchmark path, and
+        what `timeout N maxrss.py ./cf-af3` or a terminal's Ctrl-C needs: both
+        send to the whole group, so the kernel has already delivered to the
+        command.  Nothing is forwarded; the wrapper only reaps and reports.
+        The command gets exactly the one delivery the kernel made.
+      - *`forward_stops=True`, the `--forward-stops` flag.*  For a supervisor
+        that signals the wrapper alone, by pid.  The command has not had the
+        signal, so it is sent on, once per signal number.  A signal the kernel
+        raised is still recognised by siginfo.si_code and not doubled.
 
-    The second case is a real limitation and not an edge: `timeout N
-    maxrss.py ./cf-af3` is an ordinary way to reach for this.  It is written
-    here rather than left to be discovered, and pinned by a test.
+        Do not use it under a group-directed sender.  killpg(2) is
+        indistinguishable from a targeted kill(2) - same si_code, same si_pid -
+        so the command would receive the kernel's copy and ours.
 
-    No signal handler is installed.  The stop signals are blocked for the
-    duration and read with sigtimedwait, so an importing caller's handlers are
-    untouched and its mask is restored before this returns, by whichever path
-    it returns.  A blocked signal that is never consumed here stays pending
-    and reaches the caller once the mask goes back.
+    Only the direct child is ever signalled: a command that forks further
+    children of its own is responsible for its own group.  The child's process
+    group is left alone, so it stays in the foreground group and keeps normal
+    terminal behaviour.
+
+    A stop signal the caller had already blocked is left out of the wait set
+    entirely, rather than consumed and re-raised: that preserves both its
+    pending status and its original sender, and guarantees it can never be
+    forwarded to a child it was not meant for.  The same goes for SIGCHLD,
+    at the cost of falling back to _POLL_S for noticing the child's exit.
     """
     if not argv:
         raise MeasureError("no command given")
     t0 = time.monotonic()
     # Block before forking, so a signal arriving in the window between fork and
     # the first wait cannot be lost: it stays pending and sigtimedwait finds it.
-    # Any stop signal already pending when we are called belongs to the caller,
-    # not to this run: sigtimedwait would consume it and the caller would never
-    # see it, which restoring the mask does not undo.  Note them now and raise
-    # them again on the way out.
-    inherited = signal.sigpending() & _STOP
-    prior = signal.pthread_sigmask(signal.SIG_BLOCK, _WAIT)
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, set())   # read, change none
+    ours = (_STOP | {_WAKE}) - held
+    prior = signal.pthread_sigmask(signal.SIG_BLOCK, ours)
     try:
         try:
             pid = os.fork()
@@ -162,13 +171,15 @@ def measure(argv):
             done, status, usage = os.wait4(pid, os.WNOHANG)
             if done == pid:
                 break
-            info = signal.sigtimedwait(_WAIT, _POLL_S)
-            if info is not None and info.si_signo != signal.SIGCHLD:
+            if not ours:
+                time.sleep(_POLL_S)         # caller blocked everything we want
+                continue
+            info = signal.sigtimedwait(ours, _POLL_S)
+            if info is None or info.si_signo == _WAKE:
+                continue
+            if forward_stops and _should_forward(info, forwarded):
                 _forward(info, pid, forwarded)
     finally:
-        for sig in sorted(inherited):
-            if sig not in signal.sigpending():
-                signal.raise_signal(sig)      # we ate the caller's; hand it back
         signal.pthread_sigmask(signal.SIG_SETMASK, prior)
     wall = time.monotonic() - t0
     if os.WIFSIGNALED(status):
@@ -208,12 +219,18 @@ def main(argv=None):
                    help="write the JSON object to PATH; safe whatever the child prints")
     p.add_argument("command", nargs=argparse.REMAINDER,
                    help="the command, after --")
+    p.add_argument("--forward-stops", action="store_true",
+                   help="pass INT/TERM/HUP on to the command; for a supervisor "
+                        "that signals this wrapper alone, by pid. Leave it off "
+                        "under a group-directed sender such as timeout(1) or a "
+                        "terminal: those reach the command already, and "
+                        "forwarding would deliver a second one")
     a = p.parse_args(argv)
     cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
     if not cmd:
         p.error("no command given (use -- before it)")
     try:
-        code, peak, wall = measure(cmd)
+        code, peak, wall = measure(cmd, forward_stops=a.forward_stops)
     except MeasureError as e:
         sys.stderr.write("maxrss: %s\n" % e)
         return 2
