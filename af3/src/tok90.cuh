@@ -21,6 +21,10 @@
 #ifndef LF_TOK_2X2_SHARED
 #define LF_TOK_2X2_SHARED 2
 #endif
+// The ten-tile, seven-warpgroup form can use the same output flag as 2x2.
+#ifndef LF_TOK_7WG_SHARED
+#define LF_TOK_7WG_SHARED 1
+#endif
 #ifndef LF_TOK_TAIL2
 #define LF_TOK_TAIL2 1
 #endif
@@ -215,8 +219,8 @@ struct Params {
 #if LF_CHAI_QKV_NOGATE
   bool noGate = false;       // Chai-1 qkvOnly (3*Wd stride, literal zero gate -> exact sigmoid(0)=0.5)
 #endif
-#if LF_TOK_2X2_SHARED == 2 && LF_TOK_TAIL2
-  bool outByte2x2 = false;   // host decision in the padding before pvOvf
+#if (LF_TOK_2X2_SHARED == 2 || LF_TOK_7WG_SHARED) && LF_TOK_TAIL2
+  bool outByte = false;   // host decision in the padding before pvOvf
 #endif
   unsigned* pvOvf = nullptr;
 };
@@ -4105,7 +4109,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
     }
     tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
 #if LF_TOK_2X2_SHARED == 2 && LF_TOK_TAIL2
-    const bool out8 = LAST_W == 0 ? p.outByte2x2 : E8;
+    const bool out8 = LAST_W == 0 ? p.outByte : E8;
 #else
     constexpr bool out8 = E8;
 #endif
@@ -5031,7 +5035,7 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   using L = Lay7Wg;
   constexpr int NST = L::NST;
   constexpr uint32_t BIAS_TX = BIAS_E8 ? 4096u : (uint32_t)BIAS_B;
-  static_assert(LAST_W == 16 || LAST_W == 32 || LAST_W == 48 || LAST_W == 64, "tok90_7wg600K LAST_W");
+  static_assert((LAST_W == 0 && LF_TOK_TAIL2) || LAST_W == 16 || LAST_W == 32 || LAST_W == 48 || LAST_W == 64, "tok90_7wg600K LAST_W");
   static_assert((2 * NST + 7) * 8 <= (L::O_ONES - L::BARS), "tok90_7wg600K per-WG Q barrier room");
   extern __shared__ uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
@@ -5334,7 +5338,13 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
 #pragma unroll 1
   for (int t = 1; t < tiles - 1; ++t)
     doStep(t, std::integral_constant<int, BK>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
-  doStep(tiles - 1, std::integral_constant<int, LAST_W>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
+  auto lastStep = [&](auto width) {
+    doStep(tiles - 1, width, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
+  };
+  if constexpr (LAST_W == 0) {
+    if ((n - 1) % BK < 32) lastStep(std::integral_constant<int, 32>{});
+    else                   lastStep(std::integral_constant<int, 64>{});
+  } else lastStep(std::integral_constant<int, LAST_W>{});
 
   if constexpr (MAT_L) {
     acc.extractL(l0, l1);
@@ -5345,7 +5355,12 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   const int q0 = rl.qt * BQ, i0 = q0 + ql, i1 = q0 + ql + 8;
   acc.template checkOvf<APPROX>(p.pvOvf, i0, n);
   tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
-  const float outSc = (!MAT_L && APPROX && PV_HACC) ? (E8 ? p.e8 * 512.f : 512.f) : (E8 ? p.e8 : 1.f);
+#if LF_TOK_7WG_SHARED && LF_TOK_TAIL2
+  const bool out8 = LAST_W == 0 ? p.outByte : E8;
+#else
+  constexpr bool out8 = E8;
+#endif
+  const float outSc = (!MAT_L && APPROX && PV_HACC) ? (out8 ? p.e8 * 512.f : 512.f) : (out8 ? p.e8 : 1.f);
   const float inv0 = outSc / l0, inv1 = outSc / l1;
   const size_t pitch = (size_t)4 * Wd;
   const half* gRow0 = p.qkvg + ((size_t)rl.row * n + (i0 < n ? i0 : n - 1)) * pitch + 3 * Wd + h * D;
@@ -5365,7 +5380,7 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
       g0x = sg(a.x); g0y = sg(a.y); g1x = sg(b.x); g1y = sg(b.y);
     }
     float op0, op1, op2, op3; acc.load4(et, op0, op1, op2, op3);
-    if constexpr (E8) {
+    if (out8) {
       *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op0 * inv0 * g0x, op1 * inv0 * g0y);
       *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * g1x, op3 * inv1 * g1y);
       continue;
@@ -5384,7 +5399,7 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
     const float2 b = __half22float2(__ldg(reinterpret_cast<const half2*>(gRow1 + e)));
     float op0, op1, op2, op3; acc.load4(et, op0, op1, op2, op3);
     auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
-    if constexpr (E8) {
+    if (out8) {
       *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
       *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
       continue;
@@ -5396,9 +5411,9 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
     *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
   }
 #endif
-  tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
+  if (!out8) tokFlushOutH2<PV_HACC || APPROX>(outBad, p.pvOvf);
   __syncwarp();
-  if constexpr (E8) {
+  if (out8) {
 #pragma unroll
     for (int kk = 0; kk < 2; ++kk) {
       const int uu = kk * 32 + lane, r = uu / 3, c = (uu % 3) * 16, i = q0 + warp * 16 + r;
@@ -10100,14 +10115,24 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     p7.biasPre = (LF_TOK_7WG_PRE != 0) && TOK90_BIASPRE;
     p7.items = 128; p7.qkvg = qkvg;
     auto launch7 = [&](auto e8Tag, auto haccTag, auto apTag) {
-      constexpr bool E8 = decltype(e8Tag)::value, HA = decltype(haccTag)::value, AP = decltype(apTag)::value;
+      constexpr bool HA = decltype(haccTag)::value, AP = decltype(apTag)::value;
+#if LF_TOK_7WG_SHARED && LF_TOK_TAIL2 && defined(LF_TOK90_TU)
+      p7.outByte = decltype(e8Tag)::value;
+      constexpr bool E8 = false;  // both callers use K7wg600<false, 0, ...>
+#else
+      constexpr bool E8 = decltype(e8Tag)::value;
+#endif
       auto go7 = [&](auto lwTag, auto be8Tag) {
         constexpr int LW = decltype(lwTag)::value;
         constexpr bool BE8 = decltype(be8Tag)::value;
         tokLaunchForm<K7wg600<E8, LW, HA, AP, BE8>>(dim3(128u), dim3(Lay7Wg::THREADS), (size_t)Lay7Wg::BYTES, p7, TOK90_STREAM_PDL);
       };
       auto goLw = [&](auto be8Tag) {
+#if LF_TOK_7WG_SHARED && LF_TOK_TAIL2 && defined(LF_TOK90_TU)
+        go7(std::integral_constant<int, 0>{}, be8Tag);
+#else
         tokTail(last, [&](auto lwTag) { go7(lwTag, be8Tag); });
+#endif
       };
       if constexpr (HA) {
         if (TOK90_BIAS_E8) {
@@ -10288,7 +10313,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
 #if LF_TOK_2X2_SHARED == 2 && LF_TOK_TAIL2 && defined(LF_TOK90_TU)
         if constexpr (LW == 0) {
           // Use the actual dispatch tag. Do not re-evaluate the scale under device FTZ.
-          p.outByte2x2 = E8;
+          p.outByte = E8;
           tokLaunchForm<K2x2<ER, HA, AP, BE8>>(dim3(grid), dim3(L::THREADS), (size_t)L::BYTES, p, TOK90_STREAM_PDL);
         } else
 #endif

@@ -73,6 +73,31 @@
 #else
 #define TOK90_HOT_SHARED2X2(X)
 #endif
+#if LF_TOK_7WG_SHARED && LF_TOK_TAIL2
+#define TOK90_HOT_7WG600(X) \
+  X(tk90::Params, tk90::K7wg600<false, 0, true, true, true>) \
+  X(tk90::Params, tk90::K7wg600<false, 0, true, true, false>) \
+  X(tk90::Params, tk90::K7wg600<false, 0, true, false, false>) \
+  X(tk90::Params, tk90::K7wg600<false, 0, false, false, false>)
+#else
+#define TOK90_HOT_7WG600(X) \
+  X(tk90::Params, tk90::K7wg600<true, 32, true, true, true>) \
+  X(tk90::Params, tk90::K7wg600<true, 32, true, true, false>) \
+  X(tk90::Params, tk90::K7wg600<true, 32, true, false, false>) \
+  X(tk90::Params, tk90::K7wg600<true, 32, false, false, false>) \
+  X(tk90::Params, tk90::K7wg600<true, 64, true, true, true>) \
+  X(tk90::Params, tk90::K7wg600<true, 64, true, true, false>) \
+  X(tk90::Params, tk90::K7wg600<true, 64, true, false, false>) \
+  X(tk90::Params, tk90::K7wg600<true, 64, false, false, false>) \
+  X(tk90::Params, tk90::K7wg600<false, 32, true, true, true>) \
+  X(tk90::Params, tk90::K7wg600<false, 32, true, true, false>) \
+  X(tk90::Params, tk90::K7wg600<false, 32, true, false, false>) \
+  X(tk90::Params, tk90::K7wg600<false, 32, false, false, false>) \
+  X(tk90::Params, tk90::K7wg600<false, 64, true, true, true>) \
+  X(tk90::Params, tk90::K7wg600<false, 64, true, true, false>) \
+  X(tk90::Params, tk90::K7wg600<false, 64, true, false, false>) \
+  X(tk90::Params, tk90::K7wg600<false, 64, false, false, false>)
+#endif
 #define TOK90_HOT_RUN2X2(X) \
   TOK90_HOT_SHARED2X2(X) \
   X(tk90::M32Params, tk90::KM32<true, 32, true>) \
@@ -103,22 +128,7 @@
   X(tk90::Params, tk90::K5s3q<false, true, false, false>) \
   X(tk90::Params, tk90::K5s3q<false, false, false, true>) \
   X(tk90::Params, tk90::K5s3q<false, false, false, false>) \
-  X(tk90::Params, tk90::K7wg600<true, 32, true, true, true>) \
-  X(tk90::Params, tk90::K7wg600<true, 32, true, true, false>) \
-  X(tk90::Params, tk90::K7wg600<true, 32, true, false, false>) \
-  X(tk90::Params, tk90::K7wg600<true, 32, false, false, false>) \
-  X(tk90::Params, tk90::K7wg600<true, 64, true, true, true>) \
-  X(tk90::Params, tk90::K7wg600<true, 64, true, true, false>) \
-  X(tk90::Params, tk90::K7wg600<true, 64, true, false, false>) \
-  X(tk90::Params, tk90::K7wg600<true, 64, false, false, false>) \
-  X(tk90::Params, tk90::K7wg600<false, 32, true, true, true>) \
-  X(tk90::Params, tk90::K7wg600<false, 32, true, true, false>) \
-  X(tk90::Params, tk90::K7wg600<false, 32, true, false, false>) \
-  X(tk90::Params, tk90::K7wg600<false, 32, false, false, false>) \
-  X(tk90::Params, tk90::K7wg600<false, 64, true, true, true>) \
-  X(tk90::Params, tk90::K7wg600<false, 64, true, true, false>) \
-  X(tk90::Params, tk90::K7wg600<false, 64, true, false, false>) \
-  X(tk90::Params, tk90::K7wg600<false, 64, false, false, false>) \
+  TOK90_HOT_7WG600(X) \
   TOK90_HOT_TAIL_RUN2X2(X)
 #define TOK90_HOT_VT8(X) \
   X(tk90::VtParams, tk90::K5s3qVt<true, 16, true, false>) \
