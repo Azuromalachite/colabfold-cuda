@@ -69,10 +69,14 @@ class ModelBuild(unittest.TestCase):
         self.assertNotEqual(mb.formkey(['chai1']), mb.formkey(['protenix2']))
 
     def test_rosettafold3_keeps_its_templates_attention(self):
-        self.assertNotIn('flash90_d64_2x2_tu.cu', mb.units(['rosettafold3']))
-        self.assertIn('flash90_d64_2x2_tu.cu', mb.units(['boltz2']))
-        self.assertIn('triattn_ada_tu.cu', mb.units(['boltz2']))
-        self.assertNotIn('triattn_ada_tu.cu', mb.units(['protenix2']))
+        for u in ('flash90_d64_tu.cu', 'flash90_d64_2x2_tu.cu', 'flash90_d64v8_tu.cu', 'flash90_seer_d64_tu.cu'):
+            self.assertNotIn(u, mb.units(['rosettafold3']), u)
+            self.assertIn(u, mb.units(['boltz2']), u)
+            self.assertIn(u, mb.units(['protenix2']), u)
+        for u in ('triattn_ada_tu.cu', 'flash90_d32_gated_tu.cu', 'flash90_seer_wide_tu.cu'):
+            self.assertIn(u, mb.units(['boltz2']), u)
+            self.assertIn(u, mb.units(['rosettafold3']), u)
+            self.assertNotIn(u, mb.units(['protenix2']), u)
 
     def test_unknown_names(self):
         for bad in ('boltz3', '', 'boltz2 nope'):
@@ -124,6 +128,22 @@ class ModelBuild(unittest.TestCase):
         self.assertEqual(self.stubs([d64], ('protenix2',))[0], 0)
         self.assertEqual(self.stubs([d64], ('rosettafold3',))[0], 1)
         self.assertEqual(self.stubs([d64], ('chai1',))[0], 1)
+        # Split Hopper D64 / D32-gated / wide-seer / d64-seer launchers.
+        run64 = symbol('namespace fl90 { void tu_run64(int); } void f() { fl90::tu_run64(0); }')
+        self.assertEqual(self.stubs([run64], ('boltz2',))[0], 0)
+        self.assertEqual(self.stubs([run64], ('protenix2',))[0], 0)
+        self.assertEqual(self.stubs([run64], ('rosettafold3',))[0], 1)
+        g8_32 = symbol('namespace fl90 { void tu_runGated8_32(int); } void f() { fl90::tu_runGated8_32(0); }')
+        self.assertEqual(self.stubs([g8_32], ('boltz2',))[0], 0)
+        self.assertEqual(self.stubs([g8_32], ('rosettafold3',))[0], 0)
+        self.assertEqual(self.stubs([g8_32], ('protenix2',))[0], 1)
+        sw16 = symbol('namespace seer { void launchWide16MeanSelectorTU(int); } void f() { seer::launchWide16MeanSelectorTU(0); }')
+        self.assertEqual(self.stubs([sw16], ('boltz2',))[0], 0)
+        self.assertEqual(self.stubs([sw16], ('protenix2',))[0], 1)
+        sd64 = symbol('namespace seer { void launchD64MeanSelectorTU(int); } void f() { seer::launchD64MeanSelectorTU(0); }')
+        self.assertEqual(self.stubs([sd64], ('boltz2',))[0], 0)
+        self.assertEqual(self.stubs([sd64], ('protenix2',))[0], 0)
+        self.assertEqual(self.stubs([sd64], ('rosettafold3',))[0], 1)
 
     def test_an_unrelated_function_or_a_variable_is_an_error(self):
         self.assertEqual(self.stubs(['_Z13notOneOfThesev'])[0], 1)

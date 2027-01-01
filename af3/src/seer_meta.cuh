@@ -325,7 +325,7 @@
 #if defined(LF_AF2_SP) && LF_AF2_SP && LF_FL_SP_SEER
 #include "af2_soft_mask.h"
 #endif
-#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON && !defined(LF_TOUT90_TU) && !defined(LF_GOUT90_TU) && (!defined(LF_SEER_KERNEL_TU) || defined(LF_FL8_4X4_HOT))
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON && !defined(LF_TOUT90_TU) && !defined(LF_GOUT90_TU) && (!defined(LF_SEER_KERNEL_TU) || defined(LF_FL8_4X4_HOT) || defined(LF_SEER_WIDE_TU))
 #include "seer_wide_safe.h"
 #if !LF_FL8_SEER_WIDE || !LF_FL16_SEER_WIDE || !LF_FL_SEER_WIDE_JOINT || (defined(LF_FL_SP_PASSES) && !LF_FL_SP_PASSES)
 #error "LF_FL_SEER_WIDE_SAFE requires LF_FL_SP_SEER, LF_FL_SP_PASSES, LF_FL8_SEER_WIDE, LF_FL16_SEER_WIDE, and LF_FL_SEER_WIDE_JOINT"
@@ -796,6 +796,12 @@ __device__ __forceinline__ void emitK8Mean(const uint8_t* Ys, uint16_t* seerK, i
   emitQ8(Ys, reinterpret_cast<half*>(seerK), row, j0, n, T, c, true);
 }
 #endif
+#endif
+
+#if LF_FL_SEER_MEAN64 && !defined(LF_TOUT90_TU) && !defined(LF_GOUT90_TU)
+void launchBiasMaxTile16TU(const half* bias, int n, int stride, int tiles, int heads,
+                           float* bMax, cudaStream_t stream);
+bool biasMaxTile16ReadyTU();
 #endif
 
 #if !defined(LF_TOUT90_TU) && !defined(LF_GOUT90_TU) && !defined(LF_SEER_KERNEL_TU)

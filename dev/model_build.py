@@ -38,8 +38,9 @@ UNITS = {
              'mx8wide12_tu.cu gridin_wide_ada_tu.cu trans_wide_ada_tu.cu triattn_ada_tu.cu '
              'tc5wide_tu.cu tc5gridwide_tu.cu f8wide12_sm12_tu.cu '
              'flash90_4x4_16_gated_tu.cu flash90_4x4_16_gated_exact_tu.cu '
-             'flash90_4x4_8_gated_hot_tu.cu flash90_4x4_8_gated_tu.cu flash90_4x4_8_gated_e0_tu.cu').split(),
-    'd64': 'flash90_d64_2x2_tu.cu flash90_d64v8_tu.cu'.split(),
+             'flash90_4x4_8_gated_hot_tu.cu flash90_4x4_8_gated_tu.cu flash90_4x4_8_gated_e0_tu.cu '
+             'flash90_d32_gated_tu.cu flash90_seer_wide_tu.cu').split(),
+    'd64': 'flash90_d64_tu.cu flash90_d64_2x2_tu.cu flash90_d64v8_tu.cu flash90_seer_d64_tu.cu'.split(),
     'bias': 'gout90_bias_tu.cu gout90_gin_bias_tu.cu'.split(),
     'chai1': 'chai_triout90_tu.cu chai_triout12_tu.cu'.split(),
     'opendde': 'ada384_attn_tu.cu ada384_pair_tu.cu ada384_trans_tu.cu'.split(),
