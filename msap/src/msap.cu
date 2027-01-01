@@ -30,12 +30,15 @@
 // accepted, as every port takes it) is the default: 3.2e-3 from the float32 reference on 5CAJ's contacts, where the reference's own bfloat16 is 5.3e-3 from it
 // (1B70). --f32 runs every activation float32 - every stage within 2.6e-6 - the arm the oracle checks the port with.
 #include "../../af3/src/kshard.h"
-// MSA Pairformer has pair C=256 (no wide Hopper pair C>=320) and no D=48 token attention.
+// MSA Pairformer has pair C=256 (no wide Hopper pair C>=320), no D=48 token attention, and no flash90 grid attention.
 #ifndef LF_NO_WIDE90
 #define LF_NO_WIDE90 1
 #endif
 #ifndef LF_NO_TOK48
 #define LF_NO_TOK48 1
+#endif
+#ifndef LF_NO_FLASH90
+#define LF_NO_FLASH90 1
 #endif
 #include "../../ef2/src/shim.cuh"   // (trunk.cuh's streamed z_init reads it; unused here)
 #include "../../ef2/src/msa.cuh"

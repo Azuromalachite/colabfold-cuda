@@ -1,8 +1,4 @@
 // The kernels of kshard2_tu.cu. Written by dev/gen_kshard_forms.py.
-template __global__ void fl90::streamRows16_D16_4x2K<16, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x2K<32, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x2K<48, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x2K<64, 0>(const __grid_constant__ fl90::Params);
 template __global__ void flash8<2, 64, 2, 3, false, false, false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long, float, float const*, int, bool, bool);
 template __global__ void flash8<2, 64, 2, 3, false, true, false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long, float, float const*, int, bool, bool);
 template __global__ void flash8<2, 64, 2, 3, true, false, false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long, float, float const*, int, bool, bool);
@@ -13,13 +9,6 @@ template __global__ void flash8<4, 64, 1, 3, false, true, true>(__half const*, u
 template __global__ void flash8<4, 64, 1, 3, true, false, false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long, float, float const*, int, bool, bool);
 template __global__ void flash8<4, 64, 1, 3, true, true, false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long, float, float const*, int, bool, bool);
 template __global__ void flash8<4, 64, 1, 3, true, true, true>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long, float, float const*, int, bool, bool);
-template __global__ void gout90::goutTrans3K<gout90::ParamsT, false, false, false, false, false>(const __grid_constant__ gout90::ParamsT);
-template __global__ void gout90::goutTrans3K<gout90::ParamsT, true, false, false, false, false>(const __grid_constant__ gout90::ParamsT);
-template __global__ void gout90::goutTrans3K<gout90::ParamsTE, false, false, false, false, false>(const __grid_constant__ gout90::ParamsTE);
-template __global__ void gout90::goutTrans3K<gout90::ParamsTE, true, false, false, false, false>(const __grid_constant__ gout90::ParamsTE);
-template __global__ void gout90::goutTrans3ReluF16K<gout90::ParamsT>(const __grid_constant__ gout90::ParamsT);
-template __global__ void gout90::goutTrans3ReluF16K<gout90::ParamsTE>(const __grid_constant__ gout90::ParamsTE);
-template __global__ void gridOutGK<__nv_bfloat16>(__half const*, __half const*, __half const*, float const*, float const*, float const*, float*, int, unsigned long, unsigned long, bool, float const*);
 template __global__ void layerNormRegK<12, true, __half>(float const*, __half*, unsigned long, int, float const*, float const*, float, int, int);
 template __global__ void layerNormRegK<12, true, float>(float const*, float*, unsigned long, int, float const*, float const*, float, int, int);
 template __global__ void layerNormRegK<16, false, __half>(float const*, __half*, unsigned long, int, float const*, float const*, float, int, int);

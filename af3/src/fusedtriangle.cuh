@@ -276,15 +276,7 @@ inline void tileColumns(const half* W, int K, int ld, int col0, int cols, int NC
   size_t n8 = (size_t)K * cols / 8;
   tileColumnsK<<<(unsigned)((n8 + 255) / 256), 256, 0, STREAM>>>(W, K, ld, col0, cols, NC, out);
 }
-// A weight stage of NC = 16 or 32 halves a row, unpadded, its 16-byte chunks XOR-swizzled so both the
-// cp.async writes (a warp's 512 contiguous bytes) and the ldmatrix.trans reads (8 consecutive rows at one
-// chunk) are conflict-free - padded rows kept the reads clean and serialised the writes
-template <int NC>
-__device__ __forceinline__ int stageSw(int k, int c) {
-  static_assert(NC == 16 || NC == 32, "a 32- or 64-byte stage row");
-  if constexpr (NC == 16) return k * NC + (c ^ (((k >> 2) & 1) << 3));
-  else return k * NC + (c ^ (((k >> 1) & 3) << 3));
-}
+#include "tri_helpers.cuh"
 
 // triIn256K's weights as it streams them (5 C^2 halves, NC columns a tile): the
 // projection's first half (a and b), its second (their gates), then the gating linear - so step j's

@@ -14,7 +14,7 @@
 #include "ops.cuh"
 #include "fp8.cuh"
 #include "tc5triout.h"
-#include "../../af3/src/fusedtriangle.cuh"
+#include "../../af3/src/tri_helpers.cuh"
 
 namespace rfd4p {
 void triOut90Launch(const half* xT, const float* cnScale, const float* cnOffset,

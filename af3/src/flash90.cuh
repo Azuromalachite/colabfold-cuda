@@ -874,8 +874,16 @@ static inline bool shortTail(int sms) {
 #endif
 #endif
 
+#ifndef LF_NO_FLASH90
+#define LF_NO_FLASH90 0
+#endif
+#if LF_NO_FLASH90 != 0 && LF_NO_FLASH90 != 1
+#error "LF_NO_FLASH90 must be 0 or 1"
+#endif
+
 #if (defined(LF_BUILD_NO_H90_ATTN) && defined(LF_FLASH90_LINKED)) || \
-    (defined(LF_EF2_MAIN_TU) && LF_EF2_ONLY && !defined(LF_FLASH90_TU) && !defined(LF_FLASH90_LINKED))
+    (defined(LF_EF2_MAIN_TU) && LF_EF2_ONLY && !defined(LF_FLASH90_TU) && !defined(LF_FLASH90_LINKED)) || \
+    (LF_NO_FLASH90 && !defined(LF_FLASH90_TU) && !defined(LF_FLASH90_LINKED))
 // No grid attention in ESMFold2's trunk or MSA. The denoiser passes at most five rows
 // (sampler.cuh, sampleBatch), below use()'s 64. Keep the separate D=48 tok90 kernels.
 // ESM-C's D=64, even for many chains, uses flashGrid2RRun on Hopper: esmcFlash2R()
@@ -883,6 +891,8 @@ static inline bool shortTail(int sms) {
 [[noreturn]] inline void unexpectedFlash90Grid(int d, int n, size_t rows) {
 #if defined(LF_BUILD_NO_H90_ATTN)
   fprintf(stderr, "flash90: Hopper grid requested without an sm_90a image (D=%d, n=%d, rows=%zu)\n", d, n, rows);
+#elif LF_NO_FLASH90
+  fprintf(stderr, "flash90: unexpected flash90 grid (D=%d, n=%d, rows=%zu) with LF_NO_FLASH90=1. Rebuild with --define=LF_NO_FLASH90=0\n", d, n, rows);
 #else
   fprintf(stderr, "cf-ef2: unexpected flash90 grid (D=%d, n=%d, rows=%zu). Rebuild with --define=LF_EF2_ONLY=0\n", d, n, rows);
 #endif

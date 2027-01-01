@@ -1,8 +1,4 @@
 // The kernels of kshard2_tu.cu. Written by dev/gen_kshard_forms.py.
-template __global__ void fl90::streamRows16_D16_4x2K<16, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x2K<32, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x2K<48, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x2K<64, 0>(const __grid_constant__ fl90::Params);
 template __global__ void flash8<2, 64, 2, 3, false, false, false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long, float, float const*, int, bool, bool);
 template __global__ void flash8<2, 64, 2, 3, false, true, false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long, float, float const*, int, bool, bool);
 template __global__ void flash8<2, 64, 2, 3, true, false, false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long, float, float const*, int, bool, bool);

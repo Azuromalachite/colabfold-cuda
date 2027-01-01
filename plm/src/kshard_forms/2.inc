@@ -2,10 +2,6 @@
 template __global__ void cub::DeviceSegmentedRadixSortKernel<cub::DeviceRadixSortPolicy<float, int, int>::Policy900, false, true, float, int, int*, int*, int, cub::detail::identity_decomposer_t>(float const*, float*, int const*, int*, int*, int*, int, int, int, cub::detail::identity_decomposer_t);
 template __global__ void cub::DeviceSegmentedRadixSortKernel<cub::DeviceRadixSortPolicy<float, int, int>::Policy900, true, true, float, int, int*, int*, int, cub::detail::identity_decomposer_t>(float const*, float*, int const*, int*, int*, int*, int, int, int, cub::detail::identity_decomposer_t);
 template __global__ void cub::EmptyKernel<void>();
-template __global__ void fl90::streamRows16_D16_4x2K<16, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x2K<32, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x2K<48, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x2K<64, 0>(const __grid_constant__ fl90::Params);
 template __global__ void flash8<2, 64, 2, 3, false, false, false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long, float, float const*, int, bool, bool);
 template __global__ void flash8<2, 64, 2, 3, false, true, false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long, float, float const*, int, bool, bool);
 template __global__ void flash8<2, 64, 2, 3, true, false, false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long, float, float const*, int, bool, bool);

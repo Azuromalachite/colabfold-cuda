@@ -17,7 +17,7 @@
 #endif
 #include <climits>
 #include <set>
-#include "../../af3/src/triingemm.cuh"
+#include "../../af3/src/tri_helpers.cuh"
 #include "tc5triin.h"
 
 namespace rfd4p {

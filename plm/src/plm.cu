@@ -3,9 +3,12 @@
 #endif
 // Standalone protein language models (ESM-C, ESM2, ESM3 Small Open), masked predictions and ESM-C SAEs.
 #include "../../af3/src/kshard.h"
-// PLM (ESM-C, ESM2, ESM3) uses D=64 only (no D=48 token attention).
+// PLM (ESM-C, ESM2, ESM3) uses D=64 only (no D=48 token attention) and flashGrid2RRun/flashGridHalfRun on Hopper (no flash90 grid).
 #ifndef LF_NO_TOK48
 #define LF_NO_TOK48 1
+#endif
+#ifndef LF_NO_FLASH90
+#define LF_NO_FLASH90 1
 #endif
 #include "../esmc.cuh"
 #if LF_PLM_ESMC_SLAB_DIRECT

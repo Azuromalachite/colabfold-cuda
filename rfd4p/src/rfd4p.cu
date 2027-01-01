@@ -22,9 +22,13 @@
 // 🔴 THIS HEADER SAID "WHAT THIS IS NOT, YET: A FOLD" LONG AFTER IT WAS ONE, and said the int8
 // bundle "is not wired yet" while `gate.py`'s `int8 job` arm folded from it alone. A file's own
 // first paragraph is the one thing nobody re-reads; both claims are gone rather than softened.
-// RFD4-Proteina uses its own rfd4p/src/tri90.cu (no AF3 wide90); D is read from checkpoint meta so TOK48 stays on.
+// RFD4-Proteina uses its own rfd4p/src/tri90.cu (no AF3 wide90) and only calls flashGrid with rows=1
+// (below fl90::use()'s 64); D is read from checkpoint meta so TOK48 stays on.
 #ifndef LF_NO_WIDE90
 #define LF_NO_WIDE90 1
+#endif
+#ifndef LF_NO_FLASH90
+#define LF_NO_FLASH90 1
 #endif
 #include "trunk.cuh"
 // The explicit lists for parts 1-5 need no further headers. Part 6 owns the remaining kernels.

@@ -1,12 +1,4 @@
 // The kernels of kshard4_tu.cu. Written by dev/gen_kshard_forms.py.
-template __global__ void fl90::streamRows16_D16_4x4K<16, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x4K<16, 19>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x4K<32, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x4K<32, 19>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x4K<48, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x4K<48, 19>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x4K<64, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x4K<64, 19>(const __grid_constant__ fl90::Params);
 template __global__ void flashGridHalf<16, 4, false, 64, false, 1, false, false>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
 template __global__ void flashGridHalf<16, 4, false, 64, true, 1, false, false>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
 template __global__ void flashGridHalf<16, 4, false, 64, true, 3, false, false>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
