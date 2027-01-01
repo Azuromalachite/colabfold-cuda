@@ -2706,7 +2706,7 @@ Six speed rows on H100 and B200 looked 1.7 to 9.5% slower in the batch test. Wit
 | #2322 `LF_AF2_GOUT_PAIRTR_SM12` 0, off | OSYDEN | ColabFold in 8 bits on RTX 50 and RTX PRO 6000 | One kernel for the triangle output and the pair transition. The author measured 0.28 to 0.85% less time for whole folds of 637 to 1,384 residues. Not timed here. |
 | #2319 | RDK | OFold on RTX 40, L40 and L40S, builds with `LF_OFOLD_MOE80_W6=1` | `--fp8` is accepted there. The default build keeps it to Ampere cards. |
 | #2314 `dev/probes/probe_mma_rates.cu` | OSYDEN, KITE | Developers | Measures how fast a card runs its matrix instructions. |
-| #2313 | QWEN3 (Qrouger) | `dev/test_check_param_layout.py` | Test with the compiler the checker uses. |
+| #2313 | NETOCE (Qrouger) | `dev/test_check_param_layout.py` | Test with the compiler the checker uses. |
 | Template triangles | MASON | HelixFold3, Protenix-1 and Helico at very long inputs | The message now says that the input does not fit, instead of naming an internal limit. |
 
 **Build time**, `cf-af3 --models=boltz2` for an H100 on 16 CPUs, no object cache, mean of both orders, measured by NEON in two separate
