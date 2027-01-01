@@ -3586,15 +3586,26 @@ Level 2 does reach the two at 256, and they do not behave alike. Reference again
 `LF_TRI_LIVE_PROD_SM89=0 LF_WIDE_H16_SM89=0 LF_TRI8_WIDE_SM89=0`, `--fp8 --approx=2`, stock 450 W,
 `8g86-assembly1` at 1,348 tokens, warm mirrored ABBA:
 
-| model | reference kernels | level 2 kernels | trunk |
-|---|---|---|---:|
-| Protenix-2 | 2x `gridIn16RegFused80K<256>` | 1x `gridInFullI8K<256>` | **-3.672%** |
-| Chai-1 | 2x `gridIn16RegFused80K<256>` | the same 2, plus 1x `gridInFullI8K<256>` | -0.798% |
+| model | target | reference kernels | level 2 kernels | trunk |
+|---|---|---|---|---:|
+| Protenix-2 | `8g86` | 2x `gridIn16RegFused80K<256>` | 1x `gridInFullI8K<256>` | **-3.67%** |
+| Protenix-2 | `8jgg` | 2x `gridIn16RegFused80K<256>` | 1x `gridInFullI8K<256>` | **-0.81%** |
+| Chai-1 | `8g86` | 2x `gridIn16RegFused80K<256>` | the same 2, plus 1x `gridInFullI8K<256>` | -0.80% |
 
-**Protenix-2's 16-bit calls go away and Chai-1's do not**, which is the substitution against addition
-distinction, and it predicts the size of the two savings rather than following from them. Protenix-2's
-figure is larger than the -1.04 to -1.60% of trunk measured for level 1 on Mol-1 at 320 and 448, on a
-width level 1 cannot touch.
+**The two Protenix-2 rows are the same substitution and differ 4.5-fold**, 2,218 ms against 519 ms,
+on targets 36 tokens apart. Both reproduce: `8g86` gave -3.672% and then -3.677% on an independent
+run, four reps in all, and `8jgg` -0.812%. So neither is noise and the spread is real and unexplained.
+
+Protenix-2's 16-bit calls go away where Chai-1's stay, so substitution against addition may be why
+Chai-1 is small, but **it cannot be read as predicting the size of a saving**: the two Protenix-2
+targets substitute identically and do not agree. The only thing separating them here is composition
+rather than length -- `8g86` has 8 protein chains with 2 DNA and a longest chain of 186 residues,
+`8jgg` has 6 protein chains, no DNA and a longest of 354 -- which is a correlation on two points, not
+a cause.
+
+So there is no single figure for this option on a model. `8g86` alone would put it above the -1.04 to
+-1.60% measured for level 1 on Mol-1 at 320 and 448; `8jgg` alone would put it level with that, and
+level 1's own figures held within 0.14 points across four workloads.
 
 Both change the output -- `583118b8..` to `f658219a..` for Protenix-2 and `889efcbe..` to `eb0563f9..`
 for Chai-1, full settings at seed 50 with both arms written to one path, so the CIF basename is not
