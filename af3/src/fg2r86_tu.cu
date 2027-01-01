@@ -2,6 +2,7 @@
 // Guarded strictly by #if LF_FG2R_SM86 (empty TU when 0) and device body guarded by __CUDA_ARCH__ == 860
 // so multi-arch builds (sm_75, 80, 86, 89, 90a, 100a, 120a) compile cleanly with 0 spills on every arch.
 #include "fg2r86.h"
+#include "fg2r86_qk16.h"
 #if LF_FG2R_SM86
 #include <algorithm>
 #include <atomic>
@@ -593,6 +594,17 @@ static void launchImpl(const half* qkvg, const half* bias, int biasStride, OT* o
                        , bool pvSkip
 #endif
                        ) {
+#if LF_FG2R_QK16
+  if constexpr (std::is_same_v<OT, half>) {
+    if (fg2r86_qk16::tryLaunchHalf(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows,
+                                   rowStride, posStride, outRowStride, outPosStride, sw, ovf, stream))
+      return;
+  } else {
+    if (fg2r86_qk16::tryLaunchBf16(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows,
+                                   rowStride, posStride, outRowStride, outPosStride, sw, ovf, stream))
+      return;
+  }
+#endif
   const size_t per = (size_t)(65535 / heads) * RR;
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);

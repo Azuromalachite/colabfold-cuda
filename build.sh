@@ -1191,7 +1191,7 @@ for port in "${ports[@]}"; do
           [ -z "$omit_sm89" ] || continue ;;
         af3:fg2r64_ada_tu.cu)
           [ -z "$omit_fg2r64_ada" ] || continue ;;
-        af3:fg2r86_tu.cu)
+        af3:fg2r86_tu.cu|af3:fg2r86_qk16_tu.cu)
           [ -z "$omit_sm86" ] || continue ;;
         af3:opmfused12_tu.cu)
           [ -z "$omit_sm90plus" ] || continue ;;
