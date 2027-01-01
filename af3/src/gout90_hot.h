@@ -15,7 +15,7 @@
 #endif
 
 #ifndef LF_GT90_EDGE
-#define LF_GT90_EDGE 1
+#define LF_GT90_EDGE 0
 #endif
 #if LF_GT90_EDGE
 #define GOUT90_HOT_GT90_FLAT(X)
@@ -25,7 +25,7 @@
 #endif
 
 #ifndef LF_GG_EDGE
-#define LF_GG_EDGE 1
+#define LF_GG_EDGE 0
 #endif
 #if LF_GG_EDGE
 #define GOUT90_HOT_GG_FLAT(X)

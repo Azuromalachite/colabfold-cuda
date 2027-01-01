@@ -13,7 +13,7 @@
 #endif
 // Share the unpacked, edge-capable form with full rows. Packed rows stay specialised.
 #ifndef LF_TOUTGIN_EDGE
-#define LF_TOUTGIN_EDGE 1
+#define LF_TOUTGIN_EDGE 0
 #endif
 // Also share the packed and unpacked layouts of the ordinary two-warpgroup forms.
 #ifndef LF_TOUTGIN_PACK

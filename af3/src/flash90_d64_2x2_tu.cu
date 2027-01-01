@@ -27,7 +27,7 @@ __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 }
 #include "flash90_kern.cuh"
 #ifndef LF_FL64_2X2_ANYTAIL
-#define LF_FL64_2X2_ANYTAIL 0
+#define LF_FL64_2X2_ANYTAIL 1
 #endif
 #if LF_FL64_SEER_H8
 #include "seer_d64_h8.h"
@@ -592,27 +592,31 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
       runOne(S1, S0, t,     F{}, I64{}, T{}, I64{}, F{});
       runOne(S0, S1, t + 1, F{}, I64{}, T{}, I64{}, F{});
     }
-    // LAST=0 shares the kernel. Every warp group sees the same width.
-    // Use the physical final tile even when a sparse mask skips earlier tiles.
-    const bool odd = t == nAct - 2;
-    if (!odd) runOne(S1, S0, t, F{}, I64{}, T{}, I64{}, F{});
-    auto finish = [&](auto width) {
-      if (odd) {
-        runOne(S1, S0, tiles - 2, F{}, I64{}, T{}, width, T{});
-        runOne(S0, S1, tiles - 1, F{}, width, F{}, width, T{});
+    // LAST = 0: one form for every width of the last tile, picked from n once a query tile. The two branches stay apart and
+    // in this order: one shared tail after a common branch cost this kernel 4-8% on an H100, at fixed widths too.
+    // (the physical last tile, also when a sparse mask skips earlier ones)
+    auto pick = [&](auto f) __attribute__((always_inline)) {
+      if constexpr (LAST != 0) {
+        f(std::integral_constant<int, LAST>{});
       } else {
-        runOne(S0, S1, tiles - 2, F{}, I64{}, T{}, width, T{});
-        runOne(S1, S0, tiles - 1, F{}, width, F{}, width, T{});
+        const int last = (n - 1) % BK + 1;
+        if (last <= 16)      f(std::integral_constant<int, 16>{});
+        else if (last <= 32) f(std::integral_constant<int, 32>{});
+        else if (last <= 48) f(std::integral_constant<int, 48>{});
+        else                 f(I64{});
       }
     };
-    if constexpr (LAST != 0) {
-      finish(std::integral_constant<int, LAST>{});
+    if (t == nAct - 2) {
+      pick([&](auto w) __attribute__((always_inline)) {
+        runOne(S1, S0, tiles - 2, F{}, I64{}, T{}, w, T{});
+        runOne(S0, S1, tiles - 1, F{}, w,     F{}, w, T{});
+      });
     } else {
-      const int last = (n - 1) % BK + 1;
-      if (last <= 16)      finish(std::integral_constant<int, 16>{});
-      else if (last <= 32) finish(std::integral_constant<int, 32>{});
-      else if (last <= 48) finish(std::integral_constant<int, 48>{});
-      else                 finish(I64{});
+      runOne(S1, S0, t, F{}, I64{}, T{}, I64{}, F{});
+      pick([&](auto w) __attribute__((always_inline)) {
+        runOne(S0, S1, tiles - 2, F{}, I64{}, T{}, w, T{});
+        runOne(S1, S0, tiles - 1, F{}, w,     F{}, w, T{});
+      });
     }
 
     barWait(gFull, (uint32_t)k & 1u);
