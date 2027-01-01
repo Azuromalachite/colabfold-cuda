@@ -2273,8 +2273,8 @@ static int foldMain(int argc, char** argv) {
     if (!sharded(t)) trunkMsa(t);     // (given back after the last trunk's passes)
     trunkRoom();
 #if (LF_B2_VG16_REUSE || LF_B2_VG8_REUSE) && !defined(LF_SCRATCH_PROOF)
-    // (In a fresh process the new buffer costs a short fold more than the reuse saves: H100, 400 tokens, trunk 870 -> 911 ms in 8 bits
-    //  and 1,120 -> 1,175 in 16. Level or faster from 600, and at every length once the process has folded.)
+    // (Not in a process's first fold, where the new buffer can cost more than the reuse saves: H100, 400 tokens, trunk 870 -> 911 ms in
+    //  8 bits and 1,120 -> 1,175 in 16; 1,000 tokens with 2 recycles, 1,207 -> up to 1,423.)
     static int foldsHere = 0;
     const int foldsBefore = foldsHere++;
     const bool fixedB2 = fast && t.p16 && t.C == 128 && t.Cm == 64 && t.n >= 200 && t.n <= 1024 && lastPass > 0 &&
@@ -2282,7 +2282,7 @@ static int foldMain(int argc, char** argv) {
         !trunkOracle && !STAGES && !SCRATCH_DIRECT && !sharded(t) && mg::WORLD == 1 && !pvRedo &&
         !proc().f32 && proc().approx == 2 && !sparseAllowed() && ccOf() == 90 &&
         !family.empty() && af3bundle::dialectName(family) == std::string("boltz2") && cardBytes() >= (size_t(64) << 30) &&
-        (t.n >= 600 || foldsBefore > 0);
+        foldsBefore > 0;
 #if LF_B2_VG16_REUSE
     t.vg0 = {};
     t.vg0.enabled = fixedB2 && t.n <= 600 && proc().noFp8;
