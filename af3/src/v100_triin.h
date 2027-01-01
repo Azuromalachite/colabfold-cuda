@@ -1,8 +1,4 @@
-// v100_triin.h - Exact Volta (sm_70) Zero-Shuffle MT=2 K=64 Fused triInK Kernel.
-// Replaces REG:212 / 1 CTA/SM / 640-shuffle triInK with W4_MT2_K64_sW (0 shuffles, 4x B reuse,
-// 2 CTAs/SM, vectorized BF16 uint4 LayerNorm loads, exact stock Volta sigmH, 0 extra memory).
-// Default OFF (LF_V100_TRIIN=0 -> 0-byte diff).
-// Formal spec: af3/src/bean/v100_triin.bean
+// Optional Volta triangle input (CUBEANS2). Compiled out by default.
 #pragma once
 
 #ifndef LF_V100_TRIIN

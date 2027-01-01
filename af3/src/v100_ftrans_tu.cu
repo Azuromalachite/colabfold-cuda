@@ -1,20 +1,15 @@
-// v100_ftrans_tu.cu - Standalone Volta (sm_70) Zero-Shuffle 8-Warp 2-CTA/SM SwiGLU Transition.
-// Reuses ftWeightsM8's existing W1aT/W1bT/W2T layout (0 extra weight memory, 0 extra scratch).
-// Zero env vars, zero raw exits, 0 B stack frame / 0 B spills, capture-safe, exact stock sigmH.
-#ifndef LF_TLS
-#define LF_TLS thread_local
-#endif
+// CUBEANS2, sm_70 SwiGLU transition. Reuses the existing transposed weights.
 #include "v100_ftrans.h"
 
 #if LF_V100_FTRANS
 
-#include <cstdint>
+#include "v100_ln128.cuh"
 
 namespace v100_ftrans {
 namespace {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-// Exact stock Volta sigmH expression (common.cuh:4216, preserves NaN/Inf).
+// Volta branch of sigmH in common.cuh.
 __device__ __forceinline__ float sigmStock(float x) {
   return 1.f / (1.f + __expf(-x));
 }
@@ -34,56 +29,33 @@ __device__ __forceinline__ void storeH8ZeroShfl(half* Yw, int LDY, const float (
   *reinterpret_cast<half2*>(Yw + pr0 * LDY + c0 + 4) = __floats2half2_rn(d[4], d[5]);
   *reinterpret_cast<half2*>(Yw + pr2 * LDY + c0 + 4) = __floats2half2_rn(d[6], d[7]);
 }
-template <class PT> __device__ __forceinline__ void load8(const PT* p, float (&v)[8]);
-template <> __device__ __forceinline__ void load8<__nv_bfloat16>(const __nv_bfloat16* p, float (&v)[8]) {
-  uint4 raw = *reinterpret_cast<const uint4*>(p);
-  const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    float2 f = __bfloat1622float2(b2[k]);
-    v[2 * k] = f.x;
-    v[2 * k + 1] = f.y;
-  }
+__device__ __forceinline__ void storeD8ZeroShfl(float* Yw, int LDY, int colOff, const float (&d)[8]) {
+  const int lane = threadIdx.x & 31;
+  const int pr0 = 8 * ((lane >> 2) & 1) + (lane & 1) + 4 * (lane >> 4);
+  const int pr2 = pr0 + 2;
+  const int c0  = colOff + 8 * ((lane >> 3) & 1) + (lane & 2);
+  *reinterpret_cast<float2*>(Yw + pr0 * LDY + c0)     = make_float2(d[0], d[1]);
+  *reinterpret_cast<float2*>(Yw + pr2 * LDY + c0)     = make_float2(d[2], d[3]);
+  *reinterpret_cast<float2*>(Yw + pr0 * LDY + c0 + 4) = make_float2(d[4], d[5]);
+  *reinterpret_cast<float2*>(Yw + pr2 * LDY + c0 + 4) = make_float2(d[6], d[7]);
 }
-template <> __device__ __forceinline__ void load8<float>(const float* p, float (&v)[8]) {
-  float4 f0 = *reinterpret_cast<const float4*>(p);
-  float4 f1 = *reinterpret_cast<const float4*>(p + 4);
-  v[0] = f0.x; v[1] = f0.y; v[2] = f0.z; v[3] = f0.w;
-  v[4] = f1.x; v[5] = f1.y; v[6] = f1.z; v[7] = f1.w;
+
+__device__ __forceinline__ void add4(float* p, float4 d) {
+  float4 v = *reinterpret_cast<const float4*>(p);
+  v.x += d.x; v.y += d.y; v.z += d.z; v.w += d.w;
+  *reinterpret_cast<float4*>(p) = v;
 }
-template <class PT> __device__ __forceinline__ void addStore8(PT* p, const half* ah, const float* b2);
-template <> __device__ __forceinline__ void addStore8<__nv_bfloat16>(__nv_bfloat16* p, const half* ah, const float* b2) {
-  uint4 pv = *reinterpret_cast<const uint4*>(p);
-  __nv_bfloat162* pb = reinterpret_cast<__nv_bfloat162*>(&pv);
-  const half2* h2 = reinterpret_cast<const half2*>(ah);
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    float2 pf = __bfloat1622float2(pb[k]);
-    float2 af = __half22float2(h2[k]);
-    pf.x += af.x + (b2 ? b2[2 * k] : 0.f);
-    pf.y += af.y + (b2 ? b2[2 * k + 1] : 0.f);
-    pb[k] = __float22bfloat162_rn(pf);
-  }
-  *reinterpret_cast<uint4*>(p) = pv;
-}
-template <> __device__ __forceinline__ void addStore8<float>(float* p, const half* ah, const float* b2) {
-  float4 f0 = *reinterpret_cast<const float4*>(p);
-  float4 f1 = *reinterpret_cast<const float4*>(p + 4);
-  const half2* h2 = reinterpret_cast<const half2*>(ah);
-  float2 a0 = __half22float2(h2[0]), a1 = __half22float2(h2[1]);
-  float2 a2 = __half22float2(h2[2]), a3 = __half22float2(h2[3]);
-  f0.x += a0.x + (b2 ? b2[0] : 0.f); f0.y += a0.y + (b2 ? b2[1] : 0.f);
-  f0.z += a1.x + (b2 ? b2[2] : 0.f); f0.w += a1.y + (b2 ? b2[3] : 0.f);
-  f1.x += a2.x + (b2 ? b2[4] : 0.f); f1.y += a2.y + (b2 ? b2[5] : 0.f);
-  f1.z += a3.x + (b2 ? b2[6] : 0.f); f1.w += a3.y + (b2 ? b2[7] : 0.f);
-  *reinterpret_cast<float4*>(p)     = f0;
-  *reinterpret_cast<float4*>(p + 4) = f1;
+__device__ __forceinline__ void add4(__nv_bfloat16* p, float4 d) {
+  uint2 raw = *reinterpret_cast<const uint2*>(p);
+  auto* v = reinterpret_cast<__nv_bfloat162*>(&raw);
+  const float2 a = __bfloat1622float2(v[0]), b = __bfloat1622float2(v[1]);
+  v[0] = __floats2bfloat162_rn(a.x + d.x, a.y + d.y);
+  v[1] = __floats2bfloat162_rn(b.x + d.z, b.y + d.w);
+  *reinterpret_cast<uint2*>(p) = raw;
 }
 #endif
 
-// Exact fusedTransitionK8 replacement (C=128, WARPS=8, R=128 rows/CTA, NC=16, 2 CTAs/SM = 16 warps/SM).
-// SMEM: sX[128][136] (34,816 B) + sW1a(4,096) + sW1b(4,096) + sW2(4,096) = 47,104 B.
-// sH[8][16][24] (6,144 B) aliases sW1a+sW1b (8,192 B) cleanly between barriers.
+// W1a and W1b share one allocation. The half intermediate takes its place after the first MMA.
 template <class PT>
 __global__ void __launch_bounds__(256, 2) ftransOccSm70K(
     PT* __restrict__ x,
@@ -92,55 +64,30 @@ __global__ void __launch_bounds__(256, 2) ftransOccSm70K(
     const half* __restrict__ W1aT,
     const half* __restrict__ W1bT,
     const half* __restrict__ W2T,
-    size_t rows, int I,
-    const float* __restrict__ b2) {
+    size_t rows, int I) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
   constexpr int C = 128, WARPS = 8, R = 16 * WARPS, LDX = C + 8, NC = 16, N2 = C / 16;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const size_t row0 = (size_t)blockIdx.x * (size_t)R;
 
-  __shared__ __align__(16) half sX[R * LDX];
-  __shared__ __align__(16) half sW1a[C * NC];
-  __shared__ __align__(16) half sW1b[C * NC];
+  __shared__ __align__(16) unsigned char sRows[R * LDX * sizeof(half)];
+  __shared__ __align__(16) half sW1[2 * C * NC];
   __shared__ __align__(16) half sW2[NC * C];
-  half* sH = sW1a;  // [8][16][24] = 6,144 B <= 8,192 B (sW1a + sW1b)
-
-  // 1) Vectorized exact 2-pass LayerNorm -> sX (16 lanes/row, 8 cols/lane).
-  {
-    const int subRow = lane >> 4, c8 = (lane & 15) * 8;
-    float sc[8], of[8];
-    *reinterpret_cast<float4*>(sc)     = *reinterpret_cast<const float4*>(lnScale + c8);
-    *reinterpret_cast<float4*>(sc + 4) = *reinterpret_cast<const float4*>(lnScale + c8 + 4);
-    *reinterpret_cast<float4*>(of)     = *reinterpret_cast<const float4*>(lnOffset + c8);
-    *reinterpret_cast<float4*>(of + 4) = *reinterpret_cast<const float4*>(lnOffset + c8 + 4);
-    for (int rr = warp * 2 + subRow; rr < R; rr += WARPS * 2) {
-      const size_t gr = row0 + (size_t)rr;
-      float v[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      if (gr < rows) load8<PT>(x + gr * (size_t)C + c8, v);
-      float s = 0.f;
-#pragma unroll
-      for (int k = 0; k < 8; ++k) s += v[k];
-#pragma unroll
-      for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-      const float mean = s * (1.f / 128.f);
-      float q = 0.f;
-#pragma unroll
-      for (int k = 0; k < 8; ++k) { const float d = v[k] - mean; q += d * d; }
-#pragma unroll
-      for (int o = 8; o > 0; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
-      const float inv = rsqrtf(q * (1.f / 128.f) + 1e-5f);
-      alignas(16) half oh[8];
-#pragma unroll
-      for (int k = 0; k < 8; ++k) oh[k] = __float2half_rn((v[k] - mean) * inv * sc[k] + of[k]);
-      *reinterpret_cast<uint4*>(sX + rr * LDX + c8) = *reinterpret_cast<const uint4*>(oh);
-    }
-  }
+  static_assert(WARPS * 16 * 24 <= 2 * C * NC, "all warp intermediates fit in W1");
+  static_assert(sizeof(sRows) + sizeof(sW1) + sizeof(sW2) == 47104, "Volta transition staging");
+  half* const sX = reinterpret_cast<half*>(sRows);
+  half* const sW1a = sW1;
+  half* const sW1b = sW1 + C * NC;
+  v100_ln128::stage<R, WARPS, LDX>(x, [&](int r) {
+    const size_t row = row0 + r;
+    return row < rows ? row : SIZE_MAX;
+  }, lnScale, lnOffset, sX, warp, lane);
   __syncthreads();
 
   const int arow = 8 * ((lane >> 2) & 1) + (lane & 3) + 4 * (lane >> 4);
   const int bcol = 8 * ((lane >> 3) & 1) + (lane & 3) + 4 * (lane >> 4);
   const half* Xw = sX + (warp * 16 + arow) * LDX;
-  half* Hw = sH + warp * 16 * 24;
+  half* Hw = sW1 + warp * 16 * 24;
   const half* Hrow = Hw + arow * 24;
 
   float d8o[N2][8] = {};
@@ -161,7 +108,7 @@ __global__ void __launch_bounds__(256, 2) ftransOccSm70K(
       mmaM8N8K4(dg, av.x, av.y, bg.x, bg.y);
       mmaM8N8K4(du, av.x, av.y, bu.x, bu.y);
     }
-    __syncthreads();  // all warps finished reading sW1a/sW1b before sH alias writes
+    __syncthreads();  // read both W1 tiles before reusing their storage
 
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
@@ -180,19 +127,28 @@ __global__ void __launch_bounds__(256, 2) ftransOccSm70K(
         mmaM8N8K4(d8o[o], pa.x, pa.y, bv.x, bv.y);
       }
     }
-    __syncthreads();  // all warps finished reading sH/sW2 before next chunk loads
+    __syncthreads();  // finish the intermediate and W2 before the next chunk
   }
 
-  // Zero-shuffle residual RMW via sH[warp][16][24] (safe: loop exited after __syncthreads).
-  const int pr = lane >> 1, c8 = (lane & 1) << 3;
-  const size_t gr = row0 + (size_t)warp * 16u + (size_t)pr;
-  for (int o = 0; o < N2; ++o) {
-    storeH8ZeroShfl(Hw, 24, d8o[o]);
+  // The last CTA barrier frees X. Reuse each warp's rows as 16 x 68 floats, as in fusedTransitionK8.
+  constexpr int LDY = C / 2 + 4;
+  static_assert(16 * LDY * sizeof(float) == 16 * LDX * sizeof(half), "per-warp residual tile");
+  float* const Y = reinterpret_cast<float*>(sRows) + warp * 16 * LDY;
+  const int r0 = lane / 16, c4 = (lane % 16) * 4;
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+#pragma unroll
+    for (int i = 0; i < N2 / 2; ++i) storeD8ZeroShfl(Y, LDY, i * 16, d8o[h * (N2 / 2) + i]);
     __syncwarp();
-    if (gr < rows) {
-      addStore8<PT>(x + gr * (size_t)C + o * 16 + c8, Hw + pr * 24 + c8, b2 ? (b2 + o * 16 + c8) : nullptr);
+#pragma unroll
+    for (int r = r0; r < 16; r += 2) {
+      const size_t row = row0 + warp * 16 + r;
+      if (row < rows) {
+        const float4 d = *reinterpret_cast<const float4*>(Y + r * LDY + c4);
+        add4(x + row * C + h * (C / 2) + c4, d);
+      }
     }
-    __syncwarp();
+    if (h == 0) __syncwarp();
   }
 #endif
 }
@@ -221,7 +177,7 @@ bool readyT() {
     if (dev < MAX_DEVS) cached[dev] = -1;
     return false;
   }
-  const bool ok = (attr.ptxVersion == 70 || attr.binaryVersion == 70) && attr.sharedSizeBytes >= 40960u;
+  const bool ok = attr.ptxVersion == 70 && attr.sharedSizeBytes >= 47104u;
   if (dev < MAX_DEVS) cached[dev] = ok ? 1 : -1;
   return ok;
 }
@@ -233,28 +189,27 @@ bool ready() { return readyT<__nv_bfloat16>() && readyT<float>(); }
 template <class PT>
 bool launch(float* x, const float* lnScale, const float* lnOffset,
             const half* W1aT, const half* W1bT, const half* W2T,
-            size_t rows, int I, const float* b2,
+            size_t rows, int I,
             cudaStream_t stream) {
   if (!readyT<PT>()) return false;
   if (!x || !lnScale || !lnOffset || !W1aT || !W1bT || !W2T) return false;
   if (rows == 0u || I <= 0 || (I & 15) != 0) return false;
   if ((((uintptr_t)x | (uintptr_t)lnScale | (uintptr_t)lnOffset |
         (uintptr_t)W1aT | (uintptr_t)W1bT | (uintptr_t)W2T) & 15u) != 0u) return false;
-  if (b2 && (((uintptr_t)b2) & 15u) != 0u) return false;
   constexpr size_t R = 128u;
   const size_t grid = (rows + R - 1u) / R;
   if (grid == 0u || grid > 0x7fffffffu) return false;
   ftransOccSm70K<PT><<<(unsigned)grid, 256, 0, stream>>>(
-      reinterpret_cast<PT*>(x), lnScale, lnOffset, W1aT, W1bT, W2T, rows, I, b2);
+      reinterpret_cast<PT*>(x), lnScale, lnOffset, W1aT, W1bT, W2T, rows, I);
   return true;
 }
 
 template bool launch<__nv_bfloat16>(float*, const float*, const float*,
                                     const half*, const half*, const half*,
-                                    size_t, int, const float*, cudaStream_t);
+                                    size_t, int, cudaStream_t);
 template bool launch<float>(float*, const float*, const float*,
                             const half*, const half*, const half*,
-                            size_t, int, const float*, cudaStream_t);
+                            size_t, int, cudaStream_t);
 
 }  // namespace v100_ftrans
 

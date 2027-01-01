@@ -1,20 +1,15 @@
-// v100_triin_tu.cu - Standalone Volta (sm_70) Zero-Shuffle MT=2 K=64 Exact triInK Kernel.
-// Reuses triInTilesT's existing WpgT layout (0 extra weight memory, 0 extra scratch).
-// Zero env vars, zero raw exits, 0 B stack frame / 0 B spills, capture-safe, exact stock sigmH.
-#ifndef LF_TLS
-#define LF_TLS thread_local
-#endif
+// CUBEANS2, sm_70 triangle input. Reuses the existing transposed weights.
 #include "v100_triin.h"
 
 #if LF_V100_TRIIN
 
-#include <cstdint>
+#include "v100_ln128.cuh"
 
 namespace v100_triin {
 namespace {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-// Exact stock Volta sigmH expression (common.cuh:4216, preserves NaN/Inf).
+// Volta branch of sigmH in common.cuh.
 __device__ __forceinline__ float sigmStock(float x) {
   return 1.f / (1.f + __expf(-x));
 }
@@ -40,27 +35,9 @@ __device__ __forceinline__ size_t pairOfIdx(size_t q, int n, int np, size_t pp) 
   unsigned u = (unsigned)q, i = u / (unsigned)np, j = u - i * (unsigned)np;
   return (i < (unsigned)n && j < (unsigned)n) ? (size_t)i * (size_t)n + (size_t)j : SIZE_MAX;
 }
-template <class PT> __device__ __forceinline__ void load8(const PT* p, float (&v)[8]);
-template <> __device__ __forceinline__ void load8<__nv_bfloat16>(const __nv_bfloat16* p, float (&v)[8]) {
-  uint4 raw = *reinterpret_cast<const uint4*>(p);
-  const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
-#pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    float2 f = __bfloat1622float2(b2[k]);
-    v[2 * k] = f.x;
-    v[2 * k + 1] = f.y;
-  }
-}
-template <> __device__ __forceinline__ void load8<float>(const float* p, float (&v)[8]) {
-  float4 f0 = *reinterpret_cast<const float4*>(p);
-  float4 f1 = *reinterpret_cast<const float4*>(p + 4);
-  v[0] = f0.x; v[1] = f0.y; v[2] = f0.z; v[3] = f0.w;
-  v[4] = f1.x; v[5] = f1.y; v[6] = f1.z; v[7] = f1.w;
-}
 #endif
 
-// Exact triInK replacement (C=128, WARPS=4, MT=2 -> R=128 rows/CTA, KBLK=64, 2 CTAs/SM).
-// SMEM: sX[128][136] (34,816 B) + sW[64][64] (8,192 B) + sH[4][16][24] (3,072 B) = 46,080 B.
+// R=128, LDW=72. Static storage in bytes: 34816 (X) + 9216 (W) + 3072 (H).
 template <class PT>
 __global__ void __launch_bounds__(128, 2) triInMegaSm70K(
     const PT* __restrict__ pair,
@@ -81,37 +58,10 @@ __global__ void __launch_bounds__(128, 2) triInMegaSm70K(
   __shared__ __align__(16) half sX[R * LDX];
   __shared__ __align__(16) half sW[64 * LDW];
   __shared__ __align__(16) half sH[WARPS][16 * 24];
+  static_assert(sizeof(sX) + sizeof(sW) + sizeof(sH) == 47104, "Volta input staging");
 
-  // 1) Vectorized exact 2-pass LayerNorm -> sX (16 lanes/row, 8 cols/lane).
-  {
-    const int subRow = lane >> 4, c8 = (lane & 15) * 8;
-    float sc[8], of[8];
-    *reinterpret_cast<float4*>(sc)     = *reinterpret_cast<const float4*>(lnScale + c8);
-    *reinterpret_cast<float4*>(sc + 4) = *reinterpret_cast<const float4*>(lnScale + c8 + 4);
-    *reinterpret_cast<float4*>(of)     = *reinterpret_cast<const float4*>(lnOffset + c8);
-    *reinterpret_cast<float4*>(of + 4) = *reinterpret_cast<const float4*>(lnOffset + c8 + 4);
-    for (int rr = warp * 2 + subRow; rr < R; rr += WARPS * 2) {
-      const size_t pr = pairOfIdx(row0 + rr, n, np, pp);
-      float v[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      if (pr != SIZE_MAX) load8<PT>(pair + pr * (size_t)C + c8, v);
-      float s = 0.f;
-#pragma unroll
-      for (int k = 0; k < 8; ++k) s += v[k];
-#pragma unroll
-      for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-      const float mean = s * (1.f / 128.f);
-      float q = 0.f;
-#pragma unroll
-      for (int k = 0; k < 8; ++k) { const float d = v[k] - mean; q += d * d; }
-#pragma unroll
-      for (int o = 8; o > 0; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
-      const float inv = rsqrtf(q * (1.f / 128.f) + 1e-5f);
-      alignas(16) half oh[8];
-#pragma unroll
-      for (int k = 0; k < 8; ++k) oh[k] = __float2half_rn((v[k] - mean) * inv * sc[k] + of[k]);
-      *reinterpret_cast<uint4*>(sX + rr * LDX + c8) = *reinterpret_cast<const uint4*>(oh);
-    }
-  }
+  v100_ln128::stage<R, WARPS, LDX>(pair, [&](int r) { return pairOfIdx(row0 + r, n, np, pp); },
+                                    lnScale, lnOffset, sX, warp, lane);
   __syncthreads();
 
   const int arow = 8 * ((lane >> 2) & 1) + (lane & 3) + 4 * (lane >> 4);
@@ -131,7 +81,7 @@ __global__ void __launch_bounds__(128, 2) triInMegaSm70K(
   }
 
   // WpgT layout (tileTriInTK): [10 steps][64 n][128 k] where k is stored at (k ^ ((n & 15) << 3)).
-  // We load logical k in [kBase, kBase + 64) unswizzled into sW[64][64] (or bank-conflict-free swizzled).
+  // Load logical k in [kBase, kBase + 64) into a shared row of 72 halves.
   auto loadW64 = [&](int sIdx, int kBase) {
     const half* stepW = WpgT + (size_t)sIdx * 64u * (size_t)C;
     // 64 rows * 8 uint4/row = 512 uint4s / 128 threads = 4 uint4s per thread.
@@ -207,15 +157,13 @@ __global__ void __launch_bounds__(128, 2) triInMegaSm70K(
     if (sIdx < 8) {
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
-        const float mm0 = m0[mt], mm2 = m2[mt];
-        p0[mt][0] *= sigmStock(q0[mt][0]) * mm0; p0[mt][1] *= sigmStock(q0[mt][1]) * mm0;
-        p0[mt][2] *= sigmStock(q0[mt][2]) * mm2; p0[mt][3] *= sigmStock(q0[mt][3]) * mm2;
-        p0[mt][4] *= sigmStock(q0[mt][4]) * mm0; p0[mt][5] *= sigmStock(q0[mt][5]) * mm0;
-        p0[mt][6] *= sigmStock(q0[mt][6]) * mm2; p0[mt][7] *= sigmStock(q0[mt][7]) * mm2;
-        p1[mt][0] *= sigmStock(q1[mt][0]) * mm0; p1[mt][1] *= sigmStock(q1[mt][1]) * mm0;
-        p1[mt][2] *= sigmStock(q1[mt][2]) * mm2; p1[mt][3] *= sigmStock(q1[mt][3]) * mm2;
-        p1[mt][4] *= sigmStock(q1[mt][4]) * mm0; p1[mt][5] *= sigmStock(q1[mt][5]) * mm0;
-        p1[mt][6] *= sigmStock(q1[mt][6]) * mm2; p1[mt][7] *= sigmStock(q1[mt][7]) * mm2;
+        // Keep the stock left-to-right products even for nonbinary masks.
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const float m = (k & 2) ? m2[mt] : m0[mt];
+          p0[mt][k] = p0[mt][k] * sigmStock(q0[mt][k]) * m;
+          p1[mt][k] = p1[mt][k] * sigmStock(q1[mt][k]) * m;
+        }
         emitAB16(sIdx, 0, mt, p0[mt]);
         emitAB16(sIdx, 1, mt, p1[mt]);
       }
@@ -257,7 +205,7 @@ bool readyT() {
     if (dev < MAX_DEVS) cached[dev] = -1;
     return false;
   }
-  const bool ok = (attr.ptxVersion == 70 || attr.binaryVersion == 70) && attr.sharedSizeBytes >= 40960u;
+  const bool ok = attr.ptxVersion == 70 && attr.sharedSizeBytes >= 47104u;
   if (dev < MAX_DEVS) cached[dev] = ok ? 1 : -1;
   return ok;
 }
@@ -277,7 +225,7 @@ bool launch(const float* pair, const float* mask,
   if (!pair || !lnScale || !lnOffset || !WpgT || !a || !b || !t2) return false;
   if (n <= 0 || np < n || (np & 7) != 0) return false;
   const size_t pp = (size_t)np * (size_t)np;
-  if (cs < pp || (cs & 7u) != 0u) return false;
+  if (pp > UINT32_MAX || cs < pp || (cs & 7u) != 0u) return false;
   if ((((uintptr_t)pair | (uintptr_t)lnScale | (uintptr_t)lnOffset |
         (uintptr_t)WpgT | (uintptr_t)a | (uintptr_t)b | (uintptr_t)t2) & 15u) != 0u) return false;
   constexpr int R = 128;

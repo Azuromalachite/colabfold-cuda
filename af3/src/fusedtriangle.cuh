@@ -1172,9 +1172,9 @@ void triInLaunch(const float* pair, const float* mask, const float* lnScale, con
   // weight), so Wpg is that tile's base and Wg is not read at all
   const half* WpgT = m8Runnable() ? triInTilesT(Wpg, Wg, C) : Wpg;
   WITH_PAIR_T(
-#if LF_V100_TRIIN
-    if constexpr (C == 128 && !BIAS && std::is_same_v<TA, half>) {
-      if (v100_triin::launch<PT>(pair, mask, lnScale, lnOffset, WpgT, a, b, t2, n, np, cs, STREAM)) return;
+#if LF_V100_TRIIN && defined(LF_AF3_MAIN_TU) && !(defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70) && !LF_PAIR_FP16
+    if constexpr (C == 128 && TI_NC == 32 && !BIAS && std::is_same_v<TA, half> && (!LN_VEC16 || LN_VEC_MIN_K > 4 || std::is_same_v<PT, float>)) {
+      if (m8Runnable() && v100_triin::launch<PT>(pair, mask, lnScale, lnOffset, WpgT, a, b, t2, n, np, cs, STREAM)) return;
     }
 #endif
     static LF_TLS bool attr = false;

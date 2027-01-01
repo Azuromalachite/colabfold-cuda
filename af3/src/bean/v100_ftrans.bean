@@ -1,19 +1,12 @@
-// v100_ftrans.bean - Exact Volta (sm_70) Zero-Shuffle 8-Warp 2-CTA/SM SwiGLU Transition
-// Replaces REG:241 / 4-warp / 2,304-shuffle fusedTransitionK8 with:
-//   1. WARPS=8 (R=128 rows/CTA, 2x B reuse vs 4-warp, 128 regs/th, 2 CTAs/SM = 16 warps/SM)
-//   2. storeH8ZeroShfl direct half2 m8n8k4 store (0 shuffles vs m8Retile + gate gather)
-//   3. sH[8][16][24] aliased onto sW1a+sW1b (47,104 B SMEM, 0 extra memory)
-//   4. Vectorized uint4 BF16/FP32 exact 2-pass LayerNorm + exact stock Volta sigmH
+// CUBEANS2, sm_70. Uses the ordinary four-values-per-lane LayerNorm order.
+// The draft timings predate the corrected reduction and store paths.
 kernel ftrans_w8_m2_0shfl_sm70(
     x: bf16_or_f32[ROWS, 128],
     ln_scale: f32[128],
     ln_offset: f32[128],
     w1a_t: f16[I/16, 128, 16],
     w1b_t: f16[I/16, 128, 16],
-    w2_t: f16[I/16, 16, 128],
-    b2: f32[128]?)
+    w2_t: f16[I/16, 16, 128])
 {
-    // Exact 0.0000 A (both --approx=0 and --approx=2)
-    // 8oqr (2,455t) microbench ceiling: 71.0 -> 51.52 ms (1.38x, -4.13 s projected)
     return x;
 }
