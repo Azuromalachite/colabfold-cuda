@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """build.sh af3 --models="<model> ...": which kernels the named models can reach, and a loud stop for each of the others.
 
-    dev/model_build.py widths "<models>"            the pair widths to keep, comma separated (rc 1 and a message for an unknown name)
-    dev/model_build.py units  "<models>"            the files of af3/src to leave out, space separated
+    dev/model_build.py widths  "<models>"           the pair widths to keep, comma separated (rc 1 and a message for an unknown name)
+    dev/model_build.py formkey "<models>"           cache key for filtered kshard_forms (pair widths, MSA widths, D=64, Chai-1)
+    dev/model_build.py units   "<models>"           the files of af3/src to leave out, space separated
     dev/model_build.py stubs  "<models>" <log> <out.cpp> <root>
                                                     from a failed link's messages (--no-demangle): a C++ file that defines each
                                                     missing function as a stop that names it. rc 1 if anything is missing that this
@@ -17,22 +18,25 @@ import re
 import subprocess
 import sys
 
-# model: (pair widths of 256 and more, channels a head of 64 in any pair attention, biases in the pair attention's gate and output)
+# model: (pair widths >= 256, channels/head == 64 in any pair/template attention, biases in pair attn gate/output, MSA width)
 MODELS = {
-    'af3': ((), False, False), 'openbind0': ((), False, False), 'boltz2': ((), False, False), 'protenix1': ((), False, False), 'openfold3': ((), False, False),
-    'helico': ((), False, False), 'helixfold3': ((), False, True),
-    'rosettafold3': ((), True, True),                     # (its templates: 4 heads of 64 channels)
-    'chai1': ((256,), True, False), 'protenix2': ((256,), False, False),
-    'mol1': ((320, 448), False, False),                   # (trunk 320, MSA stack, pair mixer and confidence 448)
-    'opendde': ((384,), False, False), 'opendde_v2': ((256, 512), False, False),
-    'intellifold2': ((256, 512), True, False),            # (templates 256)
-    'ofold': ((256, 512), True, True),
+    'af3': ((), False, False, 64), 'openbind0': ((), False, False, 64), 'boltz2': ((), False, False, 64),
+    'protenix1': ((), False, False, 64), 'openfold3': ((), False, False, 64),
+    'helico': ((), False, False, 64), 'helixfold3': ((), False, True, 64),
+    'rosettafold3': ((), True, True, 64),                 # (its templates: 4 heads of 64 channels)
+    'chai1': ((256,), True, False, 64), 'protenix2': ((256,), False, False, 128),
+    'mol1': ((320, 448), False, False, 192),              # (trunk 320, MSA stack, pair mixer and confidence 448; MSA 192)
+    'opendde': ((384,), False, False, 128), 'opendde_v2': ((256, 512), False, False, 128),
+    'intellifold2': ((256, 512), True, False, 256),       # (templates 256; MSA 256)
+    'ofold': ((256, 512), True, True, 64),
 }
 WIDE = (256, 320, 384, 448, 512)
+MSA_WIDE = (128, 192, 256)
 
 UNITS = {
     'wide': ('ginw90_tu.cu ginw90_many_tu.cu tinw90_tu.cu toutw90_tu.cu goutw90_tu.cu glu90_wide.cu trioutin16_tu.cu glu256_80_tu.cu '
-             'mx8wide12_tu.cu gridin_wide_ada_tu.cu trans_wide_ada_tu.cu tc5wide_tu.cu tc5gridwide_tu.cu f8wide12_sm12_tu.cu '
+             'mx8wide12_tu.cu gridin_wide_ada_tu.cu trans_wide_ada_tu.cu triattn_ada_tu.cu '
+             'tc5wide_tu.cu tc5gridwide_tu.cu f8wide12_sm12_tu.cu '
              'flash90_4x4_16_gated_tu.cu flash90_4x4_16_gated_exact_tu.cu '
              'flash90_4x4_8_gated_hot_tu.cu flash90_4x4_8_gated_tu.cu flash90_4x4_8_gated_e0_tu.cu').split(),
     'd64': 'flash90_d64_2x2_tu.cu flash90_d64v8_tu.cu'.split(),
@@ -61,8 +65,44 @@ PAIR_ARG = {
     'widegemm80::lnPlaneRectK': 0, 'lnh90::lnh90WK': 0, 'glu90::lnPairE4K': 0, 'glu90::lnPairF16K': 0, 'glu90::rowStatsFastK': 0,
     'grid16_80::packGridIn16_80K': 0, 'grid80::packRF80I8K': 0, 'triout80::packF16K': 0, 'triout80::packI8K': 0, 'gi8::packK': 0,
     'gi8::rowsI8K': 1, 'to8::packK': 0, 'tri8::packK': 0, 'ti8w::quantiseW1K': 0, 'widegemm80::lnRowsVecK': 0, 'widei8::packTransW1K': 0,
-    'ti8w::transitionUpI8WK': 2, 'widei8::transUpI8K': 1, 'centerNormK': 1,
+    'ti8w::transitionUpI8WK': 2, 'widei8::transUpI8K': 1, 'centerNormK': 1, 'fusedTransitionSplitK': 0,
 }
+
+# Hopper C=256 (tri90::CZ == 256) kernels with no width template parameter; kept only when 256 is in widths(names).
+TRI90_256 = frozenset((
+    'tri90::triIn90K', 'tri90::triIn90W8K', 'tri90::triOut90K', 'tri90::triOutG90K',
+    'tri90::triOutDual90K', 'tri90::triOutDualTrans90F16K', 'tri90::transIn90K',
+    'tri90::transIn90SRK', 'tri90::goutTrans256SRK', 'tri90::gin256K',
+    'tri90::gin256F16K', 'tri90::gin256F16W128K',
+))
+
+# Kernels whose template argument i is the MSA channel width (128, 192, 256).
+MSA_ARG = {
+    'msa80::opmInWideK': 0,
+}
+
+# Float-track glu90 kernels (192 = Mol-1 MSA, 256 = wide pair/MSA, 384 = single track, always kept).
+FLOAT_TRACK_ARG = {
+    'glu90::floatToBf16StatsK': 0,
+    'glu90::lnFloatE4K': 0,
+}
+
+# Pair/template grid attention kernels whose template argument i is head width D (64 kept only for d64 models).
+D64_ARG = {
+    'flashGridF32': 0,
+    'flashGrid2R': 0,
+    'flashGridHalf': 0,
+    'flashSplitHalf': 0,
+}
+
+# Chai-1-only template kernels (trunk.dialect.chaiTokenEmbedding / trunk.dialect.recycleFromInit).
+CHAI1_FUNCS = frozenset((
+    'chaiRelativeEncodingK',
+    'esm2::embedK', 'esm2::layerNormK', 'esm2::layerNormWideK',
+    'esm2::softmaxK', 'esm2::softmaxWarpK',
+))
+
+ALL_FILTERED = frozenset(PAIR_ARG) | TRI90_256 | frozenset(MSA_ARG) | frozenset(FLOAT_TRACK_ARG) | frozenset(D64_ARG) | CHAI1_FUNCS
 
 
 def parse(models):
@@ -75,6 +115,23 @@ def parse(models):
 
 def widths(names):
     return sorted({w for m in names for w in MODELS[m][0]})
+
+
+def msa_widths(names):
+    return sorted({MODELS[m][3] for m in names if MODELS[m][3] in MSA_WIDE})
+
+
+def formkey(names):
+    """Canonical cache key for the kshard_forms filter of this model set."""
+    parts = ['_'.join(map(str, widths(names))) or '128']
+    mw = msa_widths(names)
+    if mw:
+        parts.append('m' + '_'.join(map(str, mw)))
+    if any(MODELS[m][1] for m in names):
+        parts.append('d64')
+    if 'chai1' in names:
+        parts.append('chai1')
+    return '-'.join(parts)
 
 
 def units(names):
@@ -91,18 +148,43 @@ def units(names):
 _FORM = re.compile(r'template __global__ void ([\w:]+)<([^()]*)>\(')
 
 
-def keep_form(line, kept):
-    """False for an explicit instantiation of a pair kernel whose width no model of the build has."""
+def keep_form(line, kept, names=None):
+    """False for an explicit instantiation no model of the build can reach."""
     m = _FORM.match(line.lstrip())
-    if not m or m[1] not in PAIR_ARG:
+    if not m:
         return True
+    fn = m[1]
     args = [a.strip() for a in m[2].split(',')]
-    i = PAIR_ARG[m[1]]
-    return i >= len(args) or not args[i].isdigit() or int(args[i]) not in WIDE or int(args[i]) in kept
+    if fn in PAIR_ARG:
+        i = PAIR_ARG[fn]
+        return i >= len(args) or not args[i].isdigit() or int(args[i]) not in WIDE or int(args[i]) in kept
+    if fn in TRI90_256:
+        return 256 in kept
+    if names is None:
+        return True
+    if fn in MSA_ARG:
+        i = MSA_ARG[fn]
+        return i >= len(args) or not args[i].isdigit() or int(args[i]) not in MSA_WIDE or int(args[i]) in msa_widths(names)
+    if fn in FLOAT_TRACK_ARG:
+        i = FLOAT_TRACK_ARG[fn]
+        if i >= len(args) or not args[i].isdigit():
+            return True
+        c = int(args[i])
+        if c == 192:
+            return 192 in msa_widths(names)
+        if c == 256:
+            return 256 in kept or 256 in msa_widths(names)
+        return True
+    if fn in D64_ARG:
+        i = D64_ARG[fn]
+        return i >= len(args) or args[i] != '64' or any(MODELS[n][1] for n in names)
+    if fn in CHAI1_FUNCS:
+        return 'chai1' in names
+    return True
 
 
-def filter_forms(text, kept):
-    return ''.join(l for l in text.splitlines(True) if keep_form(l, kept))
+def filter_forms(text, kept, names=None):
+    return ''.join(l for l in text.splitlines(True) if keep_form(l, kept, names))
 
 
 def _omitted_texts(names, root):
@@ -132,8 +214,8 @@ def expected(plain, names, omitted):
     m = re.match(r'([\w:]+)<([^()]*)>\(', head)
     if head.startswith('ofo::'):                          # (kshard8 and kshard9 hold OFold's kernels and no others)
         return 'ofold' not in names
-    if m and m[1] in PAIR_ARG:
-        return not keep_form(f'template __global__ void {head}', widths(names))
+    if m and m[1] in ALL_FILTERED:
+        return not keep_form(f'template __global__ void {head}', widths(names), names)
     path = re.sub(r'<.*', '', head.split('(')[0]).split('::')
     if not all(re.fullmatch(r'\w+', x) for x in path):
         return False
@@ -169,6 +251,8 @@ if __name__ == '__main__':
     what, names = sys.argv[1], parse(sys.argv[2])
     if what == 'widths':
         print(','.join(map(str, widths(names))))
+    elif what == 'formkey':
+        print(formkey(names))
     elif what == 'units':
         print(' '.join(units(names)))
     elif what == 'stubs':

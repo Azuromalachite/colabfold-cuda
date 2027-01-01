@@ -506,7 +506,7 @@ def prepare_copy(root, copy, jobs):
     os.replace(f.name, path)
 
 
-def main(root, copy, half_forms=False, widths=None):
+def main(root, copy, half_forms=False, widths=None, models=None):
     jobs = collect_files(root)
     script_key = file_sha256(os.path.abspath(__file__), extra=f'half={int(half_forms)}')
     raw, shas = {}, {}
@@ -514,8 +514,8 @@ def main(root, copy, half_forms=False, widths=None):
         src = os.path.join(root, f)
         with open(src, 'rb') as h:
             data = h.read()
-        if widths is not None and re.match(r'^af3/src/kshard_forms/\d+\.inc$', f.replace(os.sep, '/')):      # (build.sh --models=)
-            data = model_build.filter_forms(data.decode('utf-8', errors='surrogateescape'), widths).encode('utf-8', errors='surrogateescape')
+        if (widths is not None or models is not None) and re.match(r'^af3/src/kshard_forms/\d+\.inc$', f.replace(os.sep, '/')):      # (build.sh --models=)
+            data = model_build.filter_forms(data.decode('utf-8', errors='surrogateescape'), widths, models).encode('utf-8', errors='surrogateescape')
         raw[f] = data
         shas[f] = hashlib.sha256(data).hexdigest()
 
@@ -570,7 +570,7 @@ def main(root, copy, half_forms=False, widths=None):
 
 if __name__ == '__main__':
     args = sys.argv[1:]
-    half_forms, widths = False, None
+    half_forms, widths, models = False, None, None
     while args and args[0].startswith('--'):
         a = args.pop(0)
         if a == '--half-forms':
@@ -579,6 +579,11 @@ if __name__ == '__main__':
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
             import model_build
             widths = [int(w) for w in a[9:].split(',') if w]
+        elif a.startswith('--models='):
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import model_build
+            models = model_build.parse(a[9:])
+            widths = model_build.widths(models)
         else:
             sys.exit(f'host_cut.py: unknown flag {a}')
-    main(args[0], args[1], half_forms=half_forms, widths=widths)
+    main(args[0], args[1], half_forms=half_forms, widths=widths, models=models)

@@ -61,12 +61,13 @@ named=(${ports[@]+"${ports[@]}"}); ports=()
 for a in ${named[@]+"${named[@]}"}; do case " ${ports[*]-} " in *" $a "*) ;; *) ports+=("$a") ;; esac; done
 # --models="boltz2 openbind0": a cf-af3 with the kernels those models can reach and no others (dev/model_build.py). It stops with a
 # message when asked to fold another model. The other programs of the same call are built whole.
-models_omit=""; models_widths=""
+models_omit=""; models_widths=""; models_formkey=""
 if [ -n "$models" ]; then
   case " ${ports[*]-af3} " in *" af3 "*) ;; *) echo "--models= is for cf-af3: name af3 too" >&2; exit 1 ;; esac
   command -v python3 >/dev/null || { echo "--models= needs python3" >&2; exit 1; }
   models="$(tr -s ',[:space:]' ' ' <<< "$models")"; models="${models# }"; models="${models% }"
   models_widths="$(python3 "$here/dev/model_build.py" widths "$models")" || exit 1
+  models_formkey="$(python3 "$here/dev/model_build.py" formkey "$models")" || exit 1
   models_omit="$(python3 "$here/dev/model_build.py" units "$models")" || exit 1
 fi
 arch_list=()
@@ -1143,16 +1144,16 @@ for port in "${ports[@]}"; do
       if [ -n "$wide_af3" ]; then
         if [ -z "$kcut_w_done" ]; then
           kcut_w_done=1
-          kcut_w="$job_dir/cut_w"; [ -z "$incremental" ] || kcut_w="$here/.kcut/v1w${models:+-${models_widths:-128}}"
-          python3 "$here/dev/host_cut.py" ${models:+--widths="$models_widths"} --half-forms "$here" "$kcut_w" >> "$log" 2>&1 &
+          kcut_w="$job_dir/cut_w"; [ -z "$incremental" ] || kcut_w="$here/.kcut/v1w${models:+-${models_formkey}}"
+          python3 "$here/dev/host_cut.py" ${models:+--models="$models"} --half-forms "$here" "$kcut_w" >> "$log" 2>&1 &
           kcut_pid=$!
         fi
         port_kcut="$kcut_w"
       else
         if [ -z "$kcut_done" ]; then
           kcut_done=1
-          kcut="$job_dir/cut"; [ -z "$incremental" ] || kcut="$here/.kcut/v1${models:+-${models_widths:-128}}"      # (its paths stand in the kept objects' lists of dependencies)
-          python3 "$here/dev/host_cut.py" ${models:+--widths="$models_widths"} "$here" "$kcut" >> "$log" 2>&1 &
+          kcut="$job_dir/cut"; [ -z "$incremental" ] || kcut="$here/.kcut/v1${models:+-${models_formkey}}"      # (its paths stand in the kept objects' lists of dependencies)
+          python3 "$here/dev/host_cut.py" ${models:+--models="$models"} "$here" "$kcut" >> "$log" 2>&1 &
           kcut_pid=$!
         fi
         port_kcut="$kcut"
