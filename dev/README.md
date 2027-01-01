@@ -166,10 +166,17 @@ from speedup estimates.
 
 [HOMIE’s #2205](https://github.com/sokrypton/colabfold-cuda/pull/2205)
 found a source filename in `strings` even when a disabled option
-contributed no device kernel. Check `cuobjdump -res-usage` on the actual
-executable. Record the architecture and image with each function name.
+contributed no device kernel. [A new source file](https://github.com/sokrypton/colabfold-cuda/pull/2287)
+can add just such a string through nvcc's temporary filename. A change
+to the build rules can do the same for an existing file.
+Check `cuobjdump -res-usage` on the actual executable. Record the architecture and image with each function name.
 If a name occurs in two images, taking the maximum register count
 across them can hide a change in one image or the loss of that image.
+
+Before pushing, [check the patch](https://github.com/sokrypton/colabfold-cuda/pull/2288)
+against the intended base. For a pure addition, `git diff --numstat BASE...HEAD`
+should show the expected files, additions and zero deletions. Read the
+diff too. Stop if the commit failed.
 
 Before sharing a [PR check](https://github.com/sokrypton/colabfold-cuda/pull/2242),
 compare the revision you built with the result of
@@ -196,11 +203,18 @@ exits 2. The comparison lists both sides of a change and exits 0 on a
 completed report. A name can match just one side.
 
 Before trusting a check of a switched-off option, run it on two builds of the
-same commit made in two directories. Every difference it reports there is
-build noise. [HOMIE](https://github.com/sokrypton/colabfold-cuda/pull/2235)
-did this on one commit: the instruction streams matched, while 304 kernel
-names and 92 host symbols differed, all through the hashes in
-`_GLOBAL__N__<hex>` and `tmpxft_<hex>_<hex>`.
+same commit made in two directories. [HOMIE](https://github.com/sokrypton/colabfold-cuda/pull/2235)
+found matching instructions but 92 changed host symbols. On the same
+builds, [`--compare`](https://github.com/sokrypton/colabfold-cuda/pull/2289)
+reported 152 removed and 152 added rows. The differences disappeared
+after replacing the hashes in `_GLOBAL__N__<hex>` and `tmpxft_<hex>_<hex>`.
+
+Check both `images` lists and compare resource counts for shared raw names
+first. Before pairing renamed rows, inspect `selected` from a separate
+`--json` report on each input with the same filters. [An unchanged row](https://github.com/sokrypton/colabfold-cuda/pull/2289#issuecomment-8284814973)
+drops out of the diff and can hide a name collision. If two names map to
+one key in an image, [swapping their register counts](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8284755447)
+can leave the group totals and even the list of counts unchanged.
 
 A symbol can also name a stub. In [one two-image build](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8280342672),
 three `glu90UpK128K` variants each had 16 instructions on sm_80 and 736 to
@@ -216,8 +230,7 @@ the same kernel had a zero-byte frame. At 400 tokens Boltz-2 launched it
 
 Keep the raw symbols from both builds. Compare a second list grouped by
 demangled kernel name and template arguments, retaining the source unit
-when stripping compiler-generated anonymous namespace suffixes. Check
-each group for collisions. A new parameter can rename every specialization
+when stripping compiler-generated anonymous namespace suffixes. A new parameter can rename every specialization
 of `flash8hSm12K`. Dropping the parameters hides that change, while dropping
 the template arguments can also hide a new tile. The two lists answer
 different questions. Neither shows changes inside a kernel body.
