@@ -686,20 +686,13 @@ static double caPairChange(const std::vector<float>& a, const std::vector<float>
 // <stem>_relaxed.pdb - natively, on this GPU (omm/relax/relax_lib.cu)
 namespace omm_relax { std::string relaxPdbText(const std::string& pdb, int maxOuter, int maxIterations, unsigned seed, std::string& summary); }
 static LF_TLS bool RELAX = false;
+// The repository's one rule for a float flag, cpp/featurise/run_flags.h: no sign, no
+// whitespace, no hex, the whole string, finite, >= 0.  This read it with a bare strtod,
+// which takes a C99 hex float - so --tolerance=0x5 was accepted and meant 5.0, and
+// --tolerance=+1 was accepted, where every other port refuses both (colabfold-cuda #574).
+// A mistyped 0.5 became a fold at a different tolerance instead of a refusal.
 static bool parseTolerance(const char* s, double& out) {
-  if (!s || !*s || std::isspace((unsigned char)*s)) {
-    fprintf(stderr, "Error: invalid --tolerance=%s (expected a finite non-negative number)\n", s ? s : "");
-    return false;
-  }
-  errno = 0;
-  char* end = nullptr;
-  double v = std::strtod(s, &end);
-  if (errno == ERANGE || end == s || *end != '\0' || !std::isfinite(v) || v < 0.0 || std::signbit(v)) {
-    fprintf(stderr, "Error: invalid --tolerance=%s (expected a finite non-negative number)\n", s);
-    return false;
-  }
-  out = v;
-  return true;
+  return lf::doubleFlag("--tolerance", s, out, 0.0);
 }
 struct DropoutOptions {
   bool enabled = false;
