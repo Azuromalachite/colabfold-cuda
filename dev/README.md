@@ -264,7 +264,7 @@ arms were bimodal. They are not:
 
 ```
 E4M3   n=50  median 73.50  core sd 0.346   second mode:   0/50        max 74.8  (+1.8%)
-INT8   n=50  median 62.60  core sd 0.259   second mode:   2/50 = 4%   at 77.6, 77.9  (+24%)
+INT8   n=50  median 62.60  core sd 0.259   second mode:   2/50        at 77.6, 77.9  (+24%)
 ```
 
 The E4M3 arm is unimodal over fifty runs -- its worst sample is 1.8% above the median, ordinary
@@ -273,7 +273,28 @@ which makes them a discrete second mode rather than a tail. The 74.8 I had calle
 samples was never one.
 
 That matters beyond the statistics: the INT8 second mode at ~77.8 ms is **slower than the E4M3
-median of 73.5 ms**, so on about 4% of runs the faster path finishes behind the path it replaced.
+median of 73.5 ms**, so when it fires the faster path finishes behind the path it replaced.
+
+**How often it fires took 165 samples to pin down, and `2/50 = 4%` above was an overestimate.**
+
+```
+first 50      events >= 64 ms:  2   (77.9, 77.6)    4.0%
+115 since     events >= 64 ms:  1   (64.0)          0.9%
+pooled 165    the ~77.8 mode:   2                   1.2%
+```
+
+`P(0 of the 77.8-class events in 115 runs | true rate 4%)` is about **0.9%**, so the small sample
+flattered the rate rather than the rate changing. Two events 0.3 ms apart are still a real mode;
+**1.2% is how often it was seen, and it could not be produced on demand.**
+
+Two hypotheses died here. Concurrent compile load does not cause it -- 30 folds with a compiler
+running gave a centre 0.1 ms higher and **no event**. Nor is the card thermally limited at this
+size: over 85 logged runs `corr(time, temp) = +0.137` and `corr(time, sm clock) = +0.114`, with
+temperature 49-59 C and no throttle reason ever active. **Warm-up drift is not a bias worth
+correcting for in a short ABBA here**, which is worth knowing because it is the usual suspect.
+
+The centre never moved through any of this: the pooled 165-sample median is 62.70, within 0.1 ms
+of the 50-sample figure, and the core `sd` is 0.206 over 162 samples.
 
 Over fifty an arm the comparison is `-14.83%` median-based and `-14.85%` core-mean, against the
 `-14.99%` six samples gave.
