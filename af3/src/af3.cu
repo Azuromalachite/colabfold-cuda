@@ -1114,6 +1114,9 @@ static int foldMain(int argc, char** argv) {
     P2_TRI16_MODEL = m == "protenix2" && launchWorld == 1 && fast && proc().noFp8 && !proc().f32 &&
                      proc().approx == 2 && !sparseAllowed() && ccOf() == 90;
 #endif
+#if LF_P2_TRI8_PRODUCTS
+    P2_TRI8_MODEL = m == "protenix2" && launchWorld == 1 && fast && hopperKernels() && fp8Asked90();
+#endif
 #if LF_TRANS256_HACC
     // The first 256-channel transition may be recorded in a graph.
     tri90::TRANS256_MODEL = m == "protenix2";

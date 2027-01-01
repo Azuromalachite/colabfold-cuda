@@ -2452,6 +2452,14 @@ inline LF_TLS OutIn16 OUTIN16;
 static_assert(LF_P2_TRI16_PRODUCTS == 1, "LF_P2_TRI16_PRODUCTS must be 0 or 1");
 inline LF_TLS bool P2_TRI16_MODEL = false;
 #endif
+// The same for Protenix-2's 8-bit planes (triangle256). Same bytes.
+#ifndef LF_P2_TRI8_PRODUCTS
+#define LF_P2_TRI8_PRODUCTS 0
+#endif
+#if LF_P2_TRI8_PRODUCTS
+static_assert(LF_P2_TRI8_PRODUCTS == 1, "LF_P2_TRI8_PRODUCTS must be 0 or 1");
+inline LF_TLS bool P2_TRI8_MODEL = false;
+#endif
 LF_ONCE_H void triangle256Bf16(float* pair, const float* mask, int n, int np, const std::string& pre,
                             bool outgoing, float alpha, float* residual, float* output = nullptr)
 #if LF_BODY_H
@@ -2531,15 +2539,21 @@ LF_ONCE_H void triangle256(float* pair, const float* mask, int n, int np8, const
                     ? (np8 < 512 ? ((np8 + 31) & ~31) : ((np8 + 63) & ~63)) : np8;
   const size_t csA = (size_t)np8 * ld8, csC = (size_t)np8 * np8;
   const int K = live::planes(pre, C);
+#if LF_P2_TRI8_PRODUCTS
+  // (the inputs keep the padded count; the product and its map stop at the live ones, as in triangle256Bf16)
+  const int KP = P2_TRI8_MODEL && K < C ? std::min(K, std::max(8, (live::products(pre, C) + 7) & ~7)) : K;
+#else
+  const int KP = K;
+#endif
   uint8_t* ab8 = scratch<uint8_t>("tri.ab90f8", 2 * csA * C);
   tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", ab8, nullptr, n, np8, !outgoing, true, ld8, 16.f, 0, K);   // (planes [K, C) not made)
   e8Sat("trunk: triangle planes, 256 channels", ab8, csA * K, csA, (size_t)ld8, (size_t)n);            // (a's live planes)
   e8Sat("trunk: triangle planes, 256 channels", ab8 + csA * C, csA * K, csA, (size_t)ld8, (size_t)n);   // (b's)
   const int mC = triangleWideContractM(n, np8);
-  if (outgoing) triContractTN(mC, ld8, csA, np8, csC, K, 1.f, ab8, ab8 + csA * C, pb, true);
-  else triContractTN(mC, ld8, csA, np8, csC, K, 1.f, ab8 + csA * C, ab8, pb, true);
-  // (planes [K, C) were not contracted: the output kernel's TMA reads them as zeros past its plane bound, so they need no memset)
-  tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output, 16.f, nullptr, K);
+  if (outgoing) triContractTN(mC, ld8, csA, np8, csC, KP, 1.f, ab8, ab8 + csA * C, pb, true);
+  else triContractTN(mC, ld8, csA, np8, csC, KP, 1.f, ab8 + csA * C, ab8, pb, true);
+  // (planes [KP, C) were not contracted: the output kernel's TMA reads them as zeros past its plane bound, so they need no memset)
+  tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output, 16.f, nullptr, KP);
 }
 #else
 ;
