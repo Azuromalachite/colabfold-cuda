@@ -78,6 +78,7 @@ and the traps that repeat across ports, are in [`CLAUDE.md`](../CLAUDE.md).
 | script | |
 |---|---|
 | `dev/scratch_proof.py` | the shared-scratch proof: TEST builds of the ports (`build.sh --define=LF_SCRATCH_PROOF=`) held to the unshared control |
+| `dev/check_flag_helpers.py` | checks whether each file using a flag helper includes `cpp/featurise/run_flags.h` directly or through its own relative includes. Use `--list` to show each caller. |
 | `dev/check_if_constexpr.py` | finds the unbraced `if constexpr` bodies after which nvcc can delete a loop; no GPU, under a second |
 | `dev/check_cpp.sh` | checks, pulls or pushes the `cpp/` submodule pin against `colabfold-cpp`'s `main` (`CLAUDE.md`). Use `--faster` or `--next` to check the corresponding branch |
 | `dev/probes/matrixjson.cpp`, `msatr90_test.cu` | standalone checks for `af3/src/matrixjson.cuh` and Hopper's `af2/src/msatr90.cuh` (`dev/af2.md`) |
