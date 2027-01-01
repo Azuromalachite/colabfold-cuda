@@ -171,9 +171,19 @@ from speedup estimates.
 
 ### Which source did you compare?
 
-When switching between PRs, read the file directly from the commit you
-intend to describe. To compare a PR against its branch point, use its
-recorded base and head commits.
+Before building the reference, check the target branch and record both
+commit IDs from the same PR snapshot. This works from any checkout.
+
+```sh
+gh api repos/sokrypton/colabfold-cpp/pulls/767 \
+    --jq '[.base.ref, .base.sha, .head.sha] | @tsv'
+```
+
+Use the reported commits even if the local checkout or default branch
+differs. A missing type can mean the reference came from the wrong
+branch. To inspect only the changes since the branch point, compare the
+merge base with the head. To reproduce a comparison of two builds, use
+the two source snapshots those builds actually used.
 
 ```sh
 base=5dda99246
@@ -407,3 +417,15 @@ To compare outputs with the parent, apply just the test hook to that tree
 and show the diff, or compare against a saved parent output or digest.
 Record the revision, input and settings that produced the reference.
 A speed comparison still needs timings from both builds on the same work.
+
+For a numerical rewrite, compare the new scalar code to the previous
+scalar code as well as checking each vector path. With IEEE binary64
+rounding to nearest, `1.0 / 0.0016` rounds to exactly `625.0`. Yet
+`0.09 / 0.0016` gives `56.24999999999999`, while `0.09 * 625.0` gives
+`56.25`. The stored divisor is slightly larger than 1/625. Rounding its
+reciprocal before multiplying changes this result by one ULP.
+
+In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8286614259),
+the largest cases still differed from the base with both vector paths
+disabled. When a rewrite also changes evaluation order, isolate each
+change before attributing the final difference to one of them.
