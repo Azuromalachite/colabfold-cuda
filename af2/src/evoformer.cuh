@@ -2969,10 +2969,30 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
     // (40 MB of L2) 600 / 1,000 / 1,500 residues 4.91 / 11.95 / 23.19 -> 4.84 / 11.83 / 22.95 s at 2^28, 2^27 and 2^29
     // level or slower, 2^23-2^25 slower; RTX PRO 6000 (128 MB of L2) 3.02 / 6.93 / 46.94 s (2,500) at 2^26 against
     // 3.05 / 6.98 / 47.14 at 2^28, opmOutK 104 -> 138 ms at 600, and 2^24-2^25 level or slower
+#ifndef LF_AF2_OPM_L2BI_SM12
+#define LF_AF2_OPM_L2BI_SM12 0
+#endif
+#if LF_AF2_OPM_L2BI_SM12 != 0 && LF_AF2_OPM_L2BI_SM12 != 1
+#error "LF_AF2_OPM_L2BI_SM12 must be 0 or 1"
+#endif
     const bool directOut = ccOf() >= 80;
     static const bool l2HoldsBlock = [] { int d, l2; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, d)); return l2 >= (96 << 20); }();
-    const size_t budget = directOut && !l2HoldsBlock && roomFor(((size_t)256 << 20) * 2, {"fopm.P"}) ? (size_t)256 << 20 : (size_t)64 << 20;
+    size_t budget = directOut && !l2HoldsBlock && roomFor(((size_t)256 << 20) * 2, {"fopm.P"}) ? (size_t)256 << 20 : (size_t)64 << 20;
+#if LF_AF2_OPM_L2BI_SM12
+    const bool l2Bi12 = directOut && l2HoldsBlock && O == 32 && !LF_FP8_EMULATE &&
+                        (ccOf() == 120 || ccOf() == 121) && (fp8Tensor() || fp8TriHopper());
+    if (l2Bi12) {
+      int d = 0, l2 = 0;
+      if (cudaGetDevice(&d) == cudaSuccess && cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, d) == cudaSuccess && l2 >= (96 << 20)) {
+        const size_t l2Target = ((size_t)l2 * 11u / 16u) / sizeof(half);
+        if (l2Target < budget) budget = l2Target;
+      } else { (void)cudaGetLastError(); }
+    }
+#endif
     int Bi = (int)std::max<size_t>(1, std::min<size_t>(L, budget / per));
+#if LF_AF2_OPM_L2BI_SM12
+    if (l2Bi12 && Bi < L && Bi >= 4) Bi &= ~3;
+#endif
     // the sum over the rows scaled by 2^-k - exact, as a power of two is - so it fits float16, and opmAddK scales it back:
     // unscaled, 7GYV's alignment at 1,945 extra rows overflowed it and NaN'd the fold (ColabFold's 512:5120 asks 5,120).
     // 2^k the row count / 64: the largest entry there was ~34 a row, so ~2,200 scaled, and the small ones stay clear of
