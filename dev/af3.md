@@ -3709,3 +3709,149 @@ reused. Zero selects INT4 and one selects INT8.
 
 See [HOMIE’s investigation](https://github.com/sokrypton/colabfold-cuda/pull/2206)
 and the [instruction probe](README.md#what-did-the-compiler-emit).
+
+## One seed is not a verdict: what three seeds did to a FoldBench comparison (2026-12-31)
+
+A registered 128-SM check of `LF_SEER_SM89` against stock, both arms from B66 `32f55d8e4`, OpenBind-0,
+`--fp8 --approx=2 --spatt`, the original 21 inputs of the frozen 150 that fall inside the 900..4096
+token gate (44 scored interface pairs a seed, so 132 paired observations over three),
+`compare.py` over the same three seeds on each side:
+
+| seeds | mean DockQ | 95% interval |
+|---|---:|---|
+| 50 alone | -0.0541 | [-0.1669, +0.0072] |
+| 51 alone | **+0.0344** | [-0.0280, +0.1250] |
+| 52 alone | -0.0175 | [-0.0453, +0.0004] |
+| 50, 51, 52 | -0.0124 | [-0.0277, -0.0014] |
+| 53 alone | -0.0155 | [-0.0470, +0.0118] |
+| 54 alone | **+0.0443** | [-0.0070, +0.1308] |
+| all five | **-0.0017** | [-0.0193, +0.0175] |
+
+**Single seeds land from -0.054 to +0.034 on the same two builds**, and the sign is not stable. The
+pooled point estimate is four times smaller than the first seed's and its interval is an eighth as
+wide. Read one seed and you will publish the draw.
+
+The same shape reaches timing, where it is cheaper to fall for. Reviewing #2218 on 2027-01-01 I
+measured one fold per arm and read a guard's default mode at 59.7 ms of diffusion against 44.9 ms
+for its base -- a 33% cost, written up and nearly posted. Two more repeats per arm:
+
+```
+rep1   base 44.5    rollback 43.2    default 43.2
+rep2   base 43.0    rollback 58.9    default 44.6
+```
+
+The ~59 ms lands on the **rollback** arm the second time, which by that PR's design is bit-exact
+with the base and cannot cost anything. So it is noise on a 20-step fold that happened to fall on
+the arm under test, and a single run of it would have become a public claim that someone's default
+costs a third of their diffusion time. Three runs per arm show no difference separable from it.
+
+Timing invites this more than scoring does, because a number like 59.7 carries no visible
+uncertainty and a 33% gap looks far outside noise until the noise is measured. An arm that cannot
+move by construction, run alongside the others, prices that noise for free.
+
+The mechanism in the scoring case was one bimodal target. `8wt6-assembly1`, 1,838 tokens, scores either about
+0.78..0.85 or about 0.29..0.51, **and the distribution shifts by seed in both arms** rather than by
+sample. All five samples of each run, both arms, all three seeds:
+
+```
+base  seed 50   0.749 0.849 0.830 0.819 0.708     seer  seed 50   0.483 0.347 0.356 0.735 0.617
+base  seed 51   0.348 0.414 0.431 0.287 0.426     seer  seed 51   0.796 0.817 0.763 0.783 0.801
+base  seed 52   0.833 0.766 0.806 0.778 0.811     seer  seed 52   0.801 0.841 0.791 0.792 0.806
+```
+
+Five of those six runs sit inside a 0.15 band; `seer` at seed 50 spans 0.347 to 0.735 in one run, so
+"the seed moves as a block" is too strong -- and that is the run the single-seed reading rested on.
+
+At seed 50 that reads as the candidate destroying a target, 0.8194 against 0.3473 on the top-ranked
+sample. The base arm does the same thing one seed later, 0.4258 against the candidate's 0.8010. Per
+seed the paired change is -0.4722, +0.3753 and +0.0234, pooling to -0.0245 over fifteen interface
+entries: a target whose single-seed answers span 0.85 of DockQ contributes a mean an order of
+magnitude smaller than any of them. A per-sample mean does not rescue a single seed here either,
+because the modes are seed-level rather than sample-level, so five samples of one seed are one
+observation of the thing that varies.
+
+Read the right table, too. `pool.FILES` takes `_ost.csv` for protein-protein, antibody-antigen and
+peptide and `_dockqv2.csv` for DNA and RNA; `eval/run/detail/*_dockqv2.json` exists for a handful of
+targets only, so a table built from those files is a sub-sample of one measure rather than the
+quantity `compare.py` reports. Rebuilt from `FILES`, top-ranked sample per target and seed, paired
+per interface, the entries total 132 with none missing on either side and the ratio of summed delta
+to count is -0.012401 against the -0.0124 reported -- and the two largest contributors are targets
+that the narrower join does not show at all.
+
+Two practical notes. `8wt6-assembly1` is the only target in either arm whose ranking scores sit near
+-99.3, which is a common penalty applied to all five samples rather than a failure, and **not a tie**:
+
+```
+base seed 50   -99.2703 -99.2676 -99.2644 -99.2610 -99.3044   -> selects s3, DockQ 0.819 of 0.708..0.849
+seer seed 50   -99.3097  +0.7309  +0.7253 -99.3035  +0.6911   -> selects s1, DockQ 0.347, the worst
+```
+
+The penalised values differ in the fourth decimal and the maximum is taken, so selection is ordered
+and deterministic. What happens at `seer` seed 50 is more specific than an arbitrary pick: three
+samples escape the penalty entirely, rank far above the two that do not, and the one selected from
+them carries the lowest DockQ in the run. A check of the actual values and the selected index is
+worth making before calling any of this arbitrary -- I called it that first and it was wrong.
+
+And a target with modes this far apart deserves to be named in a report rather than averaged in
+silently: it widens an interval far more than it shifts a mean.
+
+The screen ran to five seeds on a precommitted stopping point, and the pooled estimate walked
+-0.0541, then -0.0124, then -0.0017. At three seeds the interval excluded zero, which reads as a
+small real effect; at five it straddles zero and mean DockQ sits inside the -0.02 margin. **The
+apparent effect at three seeds was itself the draw.** Share acceptable still misses its own margin at
+-0.91 [-2.41, +0.00], so the screen ends marginal rather than clean, which is why the option stays
+off.
+
+The per-target claims dissolved twice, the same way. `8wt6-assembly1` looked like a destroyed target
+at one seed. Then `8ivx-assembly1` was negative on all three of the first seeds, which made it "the
+one candidate for a real effect rather than a draw" -- and seeds 53 and 54 returned +0.030 and +0.002.
+**A target is the unit that keeps dissolving here**, so per-target signs want five seeds before they
+are worth saying out loud, and the interval over targets is the thing to read.
+
+What survived five seeds is one row: `8v52-assembly1`, negative on four of five with the fifth at
++0.008, mean -0.0665 over ten entries, on a target the reference folds at about 0.77 rather than one
+that fails in both arms. That is a row to look at first if anyone extends the screen, not a finding.
+
+None of this says a small real difference cannot exist. It says the instrument needs more seeds than
+feel necessary: single seeds here spanned -0.054 to +0.044, both signs, on the same two builds.
+
+### The ligand side of the same round reconstructs its verdict, and only sometimes safely
+
+The three ligand-only targets in that round were scored through `foldbench/ligands.py`, which decides
+success two different ways depending on one flag:
+
+```python
+return bool(v[2]) if len(v) == 3 else v[0] < 2 and v[1] > 0.8
+```
+
+With `--joint=<trusted FoldBench v1.1 checkout>` it takes v1.1's own `ligand_success` verdict. Without
+it -- the default, and what this round used -- success is **reconstructed** from `rmsd < 2 and
+lddt-pli > 0.8`, and the comment above that line warns that v1.1's separate RMSD and lDDT-PLI
+summaries may favour different copies of a ligand. The file refuses the mixture outright: a
+`ligand_success` column appearing in a legacy comparison raises rather than being silently preferred.
+
+So the reconstruction is exact when a target has one copy of its ligand and ambiguous when it has
+several. For these three it is exact:
+
+```
+rows per (target, ligand, sample): one, never several
+8oqr-assembly1  (VWT)    8rzk-assembly1  (TLA)    8w8l-assembly1  (W20)
+```
+
+Which means the legacy caveat attached to that round's `lDDT-PLI -0.0145 [-0.0447, +0.0032]` was
+weaker than it sounded: with a single copy there is nothing for the two summaries to disagree about.
+The caveat belongs on a multi-copy target, not on these, and stating it generally was the same mistake
+as quoting a flag without its caller.
+
+It is narrower still, because the pool has no multi-copy target at all. Across all 12 shipped
+reference runs carrying ligand data, covering 31 distinct ligand targets, every target has exactly one
+`ligand_id` and exactly one row a (target, seed, sample) -- no duplicated rows, no second copy,
+anywhere. So on this pool `--joint` and the legacy reconstruction agree by construction, and the
+distinction is worth knowing only for a target from outside it. That is checkable from
+`reference/*/eval/run/raw/interface_protein_ligand_ost.csv` without any local run, which is the useful
+part: the copy structure is a property of the benchmark, not of whoever folded it.
+
+One consequence that does not depend on copies. `ligands.py` takes its mean over available scores and
+requires one on each side, and counts a missing verdict as a miss; so when two arms score different
+numbers of poses, part of any mean difference is which poses were scored rather than how well they
+scored. `--different-seeds` is what makes that explicit.
