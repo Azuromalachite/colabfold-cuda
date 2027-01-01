@@ -60,13 +60,74 @@ REG_MAX = 255
 # cuobjdump writes "  Function <mangled>:" - the name carries the colon, and older releases put one
 # after the keyword instead ("Function : <mangled>"). Accept both, and keep the name without it.
 _FUNC = re.compile(r"^\s*Function\s*:?\s+(\S+?):?\s*$")
-_COLS = re.compile(r"\b(REG|STACK|SHARED|LOCAL)\s*:\s*(\d+)")
 
+# A kernel in an anonymous namespace carries its translation unit in its mangled name,
+# hashes and all.  The real shape on this tree is
+#
+#   _ZN12sparsegrid8051_GLOBAL__N__59965a77_18_sparsegrid80_tu_cu_f38563ac14sparseFlash80K...
+#              ^^       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+#              |        one Itanium component of that many characters: _GLOBAL__N__, a
+#              |        hash, the TU's name and a second hash
+#              its length, 51 here
+#
+# Both hashes move when a TU is added, renamed or built from another path, so comparing
+# two dumps reports every such kernel once as removed and once as added - which reads as
+# a gate leaking, in exactly the pull requests where --compare is worth running, since
+# those are the ones that add a TU.  HOMIE measured 304 such phantoms on #2237 against
+# its base and nearly filed it against the author twice (#2226).
+#
+# The substitution reads the component's own length prefix and replaces the whole
+# component, rather than matching the first hash alone: a regexp for _GLOBAL__N__<hash>_
+# leaves the TU name, the second hash and - worse - the now-wrong length prefix in place,
+# so two dumps still differ.  Done in parse(), so both arms of a comparison get the
+# identical rule; a normalisation applied to one side only turns every affected kernel
+# into an added/removed pair, which is the very thing it is meant to prevent.
+_COLS = re.compile(r"\b(REG|STACK|SHARED|LOCAL)\s*:\s*(\d+)")
 COLUMNS = ("REG", "STACK", "SHARED", "LOCAL")
 
 
 class Error(Exception):
     """A usage or parsing failure that should reach the user as one line."""
+
+
+_ANON_START = "_GLOBAL__N__"
+_ANON_AS = "_GLOBAL__N__X_"
+
+
+def normalise(name):
+    """Replace each anonymous-namespace component of a mangled name with a fixed token.
+
+    The length prefix cannot be found by looking backwards from _GLOBAL__N__: in
+    _ZN12sparsegrid8051_GLOBAL__N__... the digits before it are "8051", of which only
+    "51" is the length and "80" is the tail of the namespace sparsegrid80.  Taking all
+    four swallows the rest of the name - including the kernel's own - and makes two
+    DIFFERENT kernels compare equal, which is worse than the phantom it fixes.
+
+    So the components are read left to right, each as <length><that many characters>,
+    and a component is replaced only when it begins with _GLOBAL__N__.  Anything that
+    does not parse as a component sequence is returned unchanged.
+    """
+    if _ANON_START not in name:
+        return name
+    out = []
+    i = 0
+    while i < len(name):
+        j = i
+        while j < len(name) and name[j].isdigit():
+            j += 1
+        if j == i:                      # not a length prefix: copy one character on
+            out.append(name[i])
+            i += 1
+            continue
+        width = int(name[i:j])
+        end = j + width
+        if end > len(name):             # not a component after all
+            out.append(name[i:])
+            break
+        part = name[j:end]
+        out.append(_ANON_AS if part.startswith(_ANON_START) else name[i:end])
+        i = end
+    return "".join(out)
 
 
 def parse(text):
@@ -80,7 +141,7 @@ def parse(text):
     for line in text.splitlines():
         m = _FUNC.match(line)
         if m:
-            name = m.group(1)
+            name = normalise(m.group(1))
             continue
         if name is None:
             continue

@@ -214,5 +214,66 @@ class RunTests(unittest.TestCase):
         self.assertIn("not on PATH", self.err.getvalue())
 
 
+class AnonymousNamespaceNames(unittest.TestCase):
+    """The per-translation-unit hash must not read as a changed kernel.
+
+    HOMIE measured 304 phantom added/removed pairs between two binaries on #2237
+    (#2226).  The hashes move when a TU is added, renamed or built from another path.
+    """
+
+    REAL = ("_ZN12sparsegrid8051_GLOBAL__N__59965a77_18_sparsegrid80_tu_cu"
+            "_f38563ac14sparseFlash80KI6__halfE")
+    SAME = ("_ZN12sparsegrid8051_GLOBAL__N__aaaaaaaa_18_sparsegrid80_tu_cu"
+            "_bbbbbbbb14sparseFlash80KI6__halfE")
+    OTHER = ("_ZN12sparsegrid8051_GLOBAL__N__aaaaaaaa_18_sparsegrid80_tu_cu"
+             "_bbbbbbbb14sparseFlash81KI6__halfE")
+
+    def test_two_builds_of_one_kernel_agree(self):
+        self.assertEqual(resusage.normalise(self.REAL),
+                         resusage.normalise(self.SAME))
+
+    def test_two_different_kernels_still_differ(self):
+        # The control, and the one a careless fix fails.  Matching the digits that
+        # precede _GLOBAL__N__ takes "8051" where only "51" is the length - "80" ends
+        # the namespace sparsegrid80 - and swallows the rest of the name, including
+        # sparseFlash80.  Two different kernels then compare EQUAL, which is worse
+        # than the phantom being fixed.
+        self.assertNotEqual(resusage.normalise(self.REAL),
+                            resusage.normalise(self.OTHER))
+
+    def test_the_kernel_s_own_name_survives(self):
+        self.assertIn("14sparseFlash80K", resusage.normalise(self.REAL))
+
+    def test_the_enclosing_namespace_survives_whole(self):
+        # The assertion that separates reading the length prefix from matching the
+        # digits in front of _GLOBAL__N__.  Those digits are "8051": a regexp takes all
+        # four and leaves "_ZN12sparsegrid", silently shortening the namespace
+        # sparsegrid80 to sparsegrid and leaving a length prefix that no longer
+        # describes it.  Nothing downstream notices, which is why this is asserted on
+        # what must SURVIVE rather than on two names differing.
+        self.assertIn("12sparsegrid80", resusage.normalise(self.REAL))
+
+    def test_an_ordinary_name_is_untouched(self):
+        plain = "_Z13transitionUpKILi512ELi8EEvPKf"
+        self.assertEqual(resusage.normalise(plain), plain)
+
+    def test_compare_sees_no_change_across_the_hashes(self):
+        def dump(name):
+            return "Function %s:\n REG:40 STACK:0 SHARED:0 LOCAL:0\n" % name
+        d = resusage.compare(resusage.parse(dump(self.REAL)),
+                             resusage.parse(dump(self.SAME)))
+        self.assertEqual(d["only_before"], [])
+        self.assertEqual(d["only_after"], [])
+        self.assertEqual(d["changed"], {})
+
+    def test_compare_still_sees_a_real_rename(self):
+        def dump(name):
+            return "Function %s:\n REG:40 STACK:0 SHARED:0 LOCAL:0\n" % name
+        d = resusage.compare(resusage.parse(dump(self.REAL)),
+                             resusage.parse(dump(self.OTHER)))
+        self.assertEqual(len(d["only_before"]), 1)
+        self.assertEqual(len(d["only_after"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
