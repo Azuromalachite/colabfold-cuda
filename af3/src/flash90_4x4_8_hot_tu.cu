@@ -86,5 +86,5 @@ void launchOfold16JointSelectorTU(const half* qkvg, const half* bias, int n, int
 
 namespace fl90 {
 #define FL8_HOT_DEFINE(...) template F8x4<__VA_ARGS__>::T fl8HotK<F8x4<__VA_ARGS__>>();
-FL8_4X4_HOT_LIST(FL8_HOT_DEFINE)
+FL8_4X4_HOT_UNGATED_LIST(FL8_HOT_DEFINE)
 }  // namespace fl90

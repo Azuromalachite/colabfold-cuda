@@ -1694,6 +1694,8 @@ void run16_4x4L32(const Params&, int, cudaStream_t, bool);
 void run16_4x4L32B(const Params&, int, cudaStream_t, bool);
 void run16_4x4L48(const Params&, int, cudaStream_t, bool);
 void run16_4x4L64(const Params&, int, cudaStream_t, bool);
+void run16_4x4GatedApprox(const Params&, int, int, cudaStream_t, bool);
+void run16_4x4GatedExact(const Params&, int, int, cudaStream_t, bool);
 template <int LAST, bool GATED, int APPROX_MODE = 0, int SPARSE_MODE = 0, int QWG_MODE = 0>
 static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
   constexpr bool DROP_NOQWG = (QWG_MODE == 1) && (LF_FL16_4X4_OPT != 0);
@@ -2080,7 +2082,7 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
 // set), so the four slices compile in parallel instead of forming a serial tail.
 #define FL16_4X4_UNIT(L, FN) \
   void FN(const Params& p, int sms, cudaStream_t s, bool pdl) { \
-    p.gate8 ? run16_4x4<L, true>(p, sms, s, pdl) : run16_4x4<L, false>(p, sms, s, pdl); \
+    run16_4x4<L, false>(p, sms, s, pdl); \
   }
 #if defined(FL16_4X4_QK16)
 template <int LAST>
@@ -2151,6 +2153,55 @@ void launchStreamRows16_4x4Qk16TU(const Params& p, int sms, int last, bool rowHe
 }
 #elif defined(LF_FL16_4X4_HOT)
 // (the hot unit holds forms only: no entry point)
+#elif defined(LF_FL16_4X4_GATED)
+#if LF_FL16_4X4_GATED == 1
+void run16_4x4GatedApprox(const Params& p, int sms, int last, cudaStream_t s, bool pdl) {
+#if LF_FL16_4X4_UNIFIED
+  if (p.n >= 577) {
+    run16_4x4<0, true, 1, 0, 1>(p, sms, s, pdl);
+  } else if (last <= 16) {
+    run16_4x4<16, true, 1, 1, 2>(p, sms, s, pdl);
+  } else if (last <= 32) {
+    run16_4x4<32, true, 1, 1, 2>(p, sms, s, pdl);
+  } else if (last <= 48) {
+    run16_4x4<48, true, 1, 1, 2>(p, sms, s, pdl);
+  } else {
+    run16_4x4<64, true, 1, 1, 2>(p, sms, s, pdl);
+  }
+#else
+  if (last <= 16)      run16_4x4<16, true, 1>(p, sms, s, pdl);
+  else if (last <= 32) run16_4x4<32, true, 1>(p, sms, s, pdl);
+  else if (last <= 48) run16_4x4<48, true, 1>(p, sms, s, pdl);
+  else                 run16_4x4<64, true, 1>(p, sms, s, pdl);
+#endif
+}
+#elif LF_FL16_4X4_GATED == 2
+void run16_4x4GatedExact(const Params& p, int sms, int last, cudaStream_t s, bool pdl) {
+#if LF_FL16_4X4_UNIFIED
+  if (p.n >= 577) {
+    const int lastRaw = (p.n - 1) % BK + 1;
+    if (lastRaw <= 16)      run16_4x4<16, true, 2, 1, 1>(p, sms, s, pdl);
+    else if (lastRaw <= 32) run16_4x4<32, true, 2, 1, 1>(p, sms, s, pdl);
+    else                    run16_4x4<0, true, 2, 1, 1>(p, sms, s, pdl);
+  } else if (last <= 16) {
+    run16_4x4<16, true, 2, 1, 2>(p, sms, s, pdl);
+  } else if (last <= 32) {
+    run16_4x4<32, true, 2, 1, 2>(p, sms, s, pdl);
+  } else if (last <= 48) {
+    run16_4x4<48, true, 2, 1, 2>(p, sms, s, pdl);
+  } else {
+    run16_4x4<64, true, 2, 1, 2>(p, sms, s, pdl);
+  }
+#else
+  if (last <= 16)      run16_4x4<16, true, 2>(p, sms, s, pdl);
+  else if (last <= 32) run16_4x4<32, true, 2>(p, sms, s, pdl);
+  else if (last <= 48) run16_4x4<48, true, 2>(p, sms, s, pdl);
+  else                 run16_4x4<64, true, 2>(p, sms, s, pdl);
+#endif
+}
+#else
+#error "unsupported LF_FL16_4X4_GATED"
+#endif
 #elif defined(FL16_4X4_LAST)
 #if LF_FL16_4X4_UNIFIED
 #if FL16_4X4_LAST == 32
@@ -2160,8 +2211,6 @@ void run16_4x4L32B(const Params& p, int sms, cudaStream_t s, bool pdl) {
     const int lastRaw = (p.n - 1) % BK + 1;
     if (lastRaw <= 16) run16_4x4<16, false, 2, 1, 1>(p, sms, s, pdl);
     else               run16_4x4<32, false, 2, 1, 1>(p, sms, s, pdl);
-  } else if (p.gate8) {
-    run16_4x4<32, true, 2, 1, 2>(p, sms, s, pdl);
   } else {
     run16_4x4<32, false, 2, 1, 2>(p, sms, s, pdl);
   }
@@ -2169,7 +2218,6 @@ void run16_4x4L32B(const Params& p, int sms, cudaStream_t s, bool pdl) {
 #elif defined(FL16_4X4_L32_PART) && FL16_4X4_L32_PART == 1
 void run16_4x4L32(const Params& p, int sms, cudaStream_t s, bool pdl) {
   if (p.n >= 577)   run16_4x4<0, false, 1, 2, 1>(p, sms, s, pdl);
-  else if (p.gate8) run16_4x4<32, true, 1, 1, 2>(p, sms, s, pdl);
   else              run16_4x4<32, false, 1, 1, 2>(p, sms, s, pdl);
 }
 #else
@@ -2177,14 +2225,11 @@ void run16_4x4L32(const Params& p, int sms, cudaStream_t s, bool pdl) {
   const bool useApprox = p.approx && p.outSc >= 16.f;
   if (useApprox) {
     if (p.n >= 577)   run16_4x4<0, false, 1, 2, 1>(p, sms, s, pdl);
-    else if (p.gate8) run16_4x4<32, true, 1, 1, 2>(p, sms, s, pdl);
     else              run16_4x4<32, false, 1, 1, 2>(p, sms, s, pdl);
   } else if (p.n >= 577) {
     const int lastRaw = (p.n - 1) % BK + 1;
     if (lastRaw <= 16) run16_4x4<16, false, 2, 1, 1>(p, sms, s, pdl);
     else               run16_4x4<32, false, 2, 1, 1>(p, sms, s, pdl);
-  } else if (p.gate8) {
-    run16_4x4<32, true, 2, 1, 2>(p, sms, s, pdl);
   } else {
     run16_4x4<32, false, 2, 1, 2>(p, sms, s, pdl);
   }
@@ -2192,25 +2237,15 @@ void run16_4x4L32(const Params& p, int sms, cudaStream_t s, bool pdl) {
 #endif
 #elif FL16_4X4_LAST == 48
 void run16_4x4L48(const Params& p, int sms, cudaStream_t s, bool pdl) {
-  if (p.approx && p.outSc >= 16.f && p.n >= 577) run16_4x4<0, true, 1, 0, 1>(p, sms, s, pdl);
-  else if (p.gate8)                              run16_4x4<48, true, 0, 1, 2>(p, sms, s, pdl);
-  else                                           run16_4x4<48, false, 0, 1, 2>(p, sms, s, pdl);
+  run16_4x4<48, false, 0, 1, 2>(p, sms, s, pdl);
 }
 #elif FL16_4X4_LAST == 64
 void run16_4x4L64(const Params& p, int sms, cudaStream_t s, bool pdl) {
   const bool useApprox = p.approx && p.outSc >= 16.f;
   if (!useApprox && p.n >= 577) {
-    if (p.gate8) {
-      const int lastRaw = (p.n - 1) % BK + 1;
-      if (lastRaw <= 16)      run16_4x4<16, true, 2, 1, 1>(p, sms, s, pdl);
-      else if (lastRaw <= 32) run16_4x4<32, true, 2, 1, 1>(p, sms, s, pdl);
-      else                    run16_4x4<0, true, 2, 1, 1>(p, sms, s, pdl);
-    } else {
-      run16_4x4<0, false, 2, 1, 1>(p, sms, s, pdl);
-    }
+    run16_4x4<0, false, 2, 1, 1>(p, sms, s, pdl);
   } else {
-    if (p.gate8) run16_4x4<64, true, 0, 1, 2>(p, sms, s, pdl);
-    else         run16_4x4<64, false, 0, 1, 2>(p, sms, s, pdl);
+    run16_4x4<64, false, 0, 1, 2>(p, sms, s, pdl);
   }
 }
 #else
@@ -2220,11 +2255,11 @@ void run16_4x4L64(const Params& p, int sms, cudaStream_t s, bool pdl) {
 #if FL16_4X4_LAST == 32
 #if defined(FL16_4X4_L32_PART) && FL16_4X4_L32_PART == 2
 void run16_4x4L32B(const Params& p, int sms, cudaStream_t s, bool pdl) {
-  p.gate8 ? run16_4x4<32, true, 0>(p, sms, s, pdl) : run16_4x4<32, false, 2>(p, sms, s, pdl);
+  run16_4x4<32, false, 2>(p, sms, s, pdl);
 }
 #elif defined(FL16_4X4_L32_PART) && FL16_4X4_L32_PART == 1
 void run16_4x4L32(const Params& p, int sms, cudaStream_t s, bool pdl) {
-  if (p.gate8 || !(p.approx && p.outSc >= 16.f)) run16_4x4L32B(p, sms, s, pdl);
+  if (!(p.approx && p.outSc >= 16.f)) run16_4x4L32B(p, sms, s, pdl);
   else run16_4x4<32, false, 1>(p, sms, s, pdl);
 }
 #else
@@ -2249,7 +2284,6 @@ static_assert(BK == 64, "the l64 unit instantiates LAST = BK");
 #if LF_FL16_4X4_UNIFIED
 void run16_4x4L16(const Params& p, int sms, cudaStream_t s, bool pdl) {
   if (p.approx && p.outSc >= 16.f && p.n >= 577) run16_4x4<0, false, 1, 1, 1>(p, sms, s, pdl);
-  else if (p.gate8)                              run16_4x4<16, true, 0, 1, 2>(p, sms, s, pdl);
   else                                           run16_4x4<16, false, 0, 1, 2>(p, sms, s, pdl);
 }
 #else
@@ -2261,13 +2295,17 @@ void launchStreamRows16_4x4TU(const Params& p, int sms, int last, bool rowHeads,
   (void)mode; (void)peakShift;
   Params pr = p;
   pr.rowHeads = rowHeads;
-#if LF_FL16_4X4_UNIFIED
   const bool useApprox = pr.approx && pr.outSc >= 16.f;
+  if (pr.gate8) {
+    if (useApprox) run16_4x4GatedApprox(pr, sms, last, stream, usePdl);
+    else           run16_4x4GatedExact(pr, sms, last, stream, usePdl);
+    return;
+  }
+#if LF_FL16_4X4_UNIFIED
   if (useApprox) {
     if (pr.n >= 577) {
-      if (pr.gate8)      { run16_4x4L48(pr, sms, stream, usePdl); }
-      else if (pr.spBuf) { run16_4x4L32(pr, sms, stream, usePdl); }
-      else               { run16_4x4L16(pr, sms, stream, usePdl); }
+      if (pr.spBuf) { run16_4x4L32(pr, sms, stream, usePdl); }
+      else          { run16_4x4L16(pr, sms, stream, usePdl); }
     } else {
       if (last <= 16)      { run16_4x4L16(pr, sms, stream, usePdl); }
       else if (last <= 32) { run16_4x4L32(pr, sms, stream, usePdl); }
@@ -2276,9 +2314,8 @@ void launchStreamRows16_4x4TU(const Params& p, int sms, int last, bool rowHeads,
     }
   } else {
     if (pr.n >= 577) {
-      if (pr.gate8)        { run16_4x4L64(pr, sms, stream, usePdl); }
-      else if (last <= 32) { run16_4x4L32B(pr, sms, stream, usePdl); }
-      else                 { run16_4x4L64(pr, sms, stream, usePdl); }
+      if (last <= 32) { run16_4x4L32B(pr, sms, stream, usePdl); }
+      else            { run16_4x4L64(pr, sms, stream, usePdl); }
     } else {
       if (last <= 16)      { run16_4x4L16(pr, sms, stream, usePdl); }
       else if (last <= 32) { run16_4x4L32B(pr, sms, stream, usePdl); }

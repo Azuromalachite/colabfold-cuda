@@ -32,7 +32,9 @@ WIDE = (256, 320, 384, 448, 512)
 
 UNITS = {
     'wide': ('ginw90_tu.cu ginw90_many_tu.cu tinw90_tu.cu toutw90_tu.cu goutw90_tu.cu glu90_wide.cu trioutin16_tu.cu glu256_80_tu.cu '
-             'mx8wide12_tu.cu gridin_wide_ada_tu.cu trans_wide_ada_tu.cu tc5wide_tu.cu tc5gridwide_tu.cu f8wide12_sm12_tu.cu').split(),
+             'mx8wide12_tu.cu gridin_wide_ada_tu.cu trans_wide_ada_tu.cu tc5wide_tu.cu tc5gridwide_tu.cu f8wide12_sm12_tu.cu '
+             'flash90_4x4_16_gated_tu.cu flash90_4x4_16_gated_exact_tu.cu '
+             'flash90_4x4_8_gated_hot_tu.cu flash90_4x4_8_gated_tu.cu flash90_4x4_8_gated_e0_tu.cu').split(),
     'd64': 'flash90_d64_2x2_tu.cu flash90_d64v8_tu.cu'.split(),
     'bias': 'gout90_bias_tu.cu gout90_gin_bias_tu.cu'.split(),
     'chai1': 'chai_triout90_tu.cu chai_triout12_tu.cu'.split(),
@@ -44,6 +46,10 @@ UNITS = {
 LAUNCHERS = {
     'gout90_bias_tu.cu': 'namespace gout90 { tu_launchGoutTransBias( tu_launchGoutTransBothBias( }',
     'gout90_gin_bias_tu.cu': 'namespace gout90 { tu_launchGoutGinBias( }',
+    'flash90_4x4_16_gated_tu.cu': 'namespace fl90 { run16_4x4GatedApprox( }',
+    'flash90_4x4_16_gated_exact_tu.cu': 'namespace fl90 { run16_4x4GatedExact( }',
+    'flash90_4x4_8_gated_tu.cu': 'namespace fl90 { run8_4x4GatedV8t( }',
+    'flash90_4x4_8_gated_e0_tu.cu': 'namespace fl90 { run8_4x4GatedE0( }',
 }
 
 # The kernels whose template argument number i is the width of the pair track they read or write. A kernel missing here stays.

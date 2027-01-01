@@ -6415,7 +6415,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         const int gRow = LF_FL8_4X4_OPT ? (int)(outRowQPack >> 16) : (row0 + ((PAIR8 && isPair && wg >= 2) ? 4 : 0));
         const int gQ = LF_FL8_4X4_OPT ? (int)(outRowQPack & 0xffffu) : (q0 + bSlot * BQ);
         const size_t W8g = (size_t)p.heads * 32;
-#if defined(LF_FL8_4X4_HOT) && LF_FL8_GATE_L2
+#if (defined(LF_FL8_4X4_HOT) || defined(LF_FL8_4X4_GATED_HOT)) && LF_FL8_GATE_L2
         if constexpr (!SPARSE) {
           // The packed Q/G allocation also backs the Q tensor map. Each
           // head starts on a 32-byte boundary relative to that aligned base.
@@ -6813,9 +6813,12 @@ struct F8x4 {
 };
 template <class F> typename F::T fl8HotK() { return F::k(); }
 #include "flash90_4x4_8_hot.h"
-#if !defined(LF_FL8_4X4_HOT)
 #define FL8_HOT_EXTERN(...) extern template F8x4<__VA_ARGS__>::T fl8HotK<F8x4<__VA_ARGS__>>();
-FL8_4X4_HOT_LIST(FL8_HOT_EXTERN)
+#if !defined(LF_FL8_4X4_HOT)
+FL8_4X4_HOT_UNGATED_LIST(FL8_HOT_EXTERN)
+#endif
+#if !defined(LF_FL8_4X4_GATED_HOT)
+FL8_4X4_HOT_GATED(FL8_HOT_EXTERN)
 #endif
 #if LF_FL8_4X4_UNIFIED
 void run8_4x4L16E1(const Params&, int, cudaStream_t, bool);
@@ -7436,47 +7439,97 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
 // FL8_4X4_LAST and FL8_4X4_E5 set), so the eight slices compile in parallel.
 #define FL8_4X4_UNIT_E0(L, FN) \
   void FN(const Params& p, int sms, cudaStream_t s, bool pdl) { \
-    run8_4x4Impl<L, false>(p, sms, s, pdl); \
+    run8_4x4Impl<L, false, 0, 2>(p, sms, s, pdl); \
   }
 #if LF_FL8_PV8_E5 != 0
 #define FL8_4X4_UNIT_E1(L, FN) \
   void FN(const Params& p, int sms, cudaStream_t s, bool pdl) { \
-    run8_4x4Impl<L, true>(p, sms, s, pdl); \
+    run8_4x4Impl<L, true, 0, 2>(p, sms, s, pdl); \
   }
 #else
 #define FL8_4X4_UNIT_E1(L, FN) \
   void FN(const Params&, int, cudaStream_t, bool) {}
 #endif
-#if defined(LF_FL8_4X4_HOT)
-// (the hot unit holds forms only: no entry point)
+#if defined(LF_FL8_4X4_HOT) || defined(LF_FL8_4X4_GATED_HOT)
+// (the hot units hold forms only: no entry point)
+#elif defined(LF_FL8_4X4_GATED)
+#if LF_FL8_4X4_GATED == 1
+void run8_4x4GatedV8t(const Params& p, int sms, int last, bool wantE5, cudaStream_t s, bool pdl) {
+#if LF_FL8_4X4_UNIFIED
+  if (wantE5) {
+#if LF_FL8_PV8_E5 != 0 && (LF_MOL1_PV8_E5 || LF_P2_PV8_E5)
+    if (((p.n - 1) % BK + 1) <= 32) { run8_4x4Impl<32, true, 1, 1, 1, 0>(p, sms, s, pdl); }
+    else                            { run8_4x4Impl<64, true, 1, 1, 0, 0>(p, sms, s, pdl); }
+#else
+    (void)sms; (void)last; (void)s; (void)pdl;
+    fprintf(stderr, "flash90_4x4: gated E5 launch with LF_MOL1_PV8_E5=0 and LF_P2_PV8_E5=0 (n=%d)\n", p.n);
+    exit(1);
+#endif
+    return;
+  }
+  if (last <= 32) { run8_4x4Impl<32, false, 1, 1, 0, 0>(p, sms, s, pdl); }
+  else            { run8_4x4Impl<64, false, 1, 1, 0, 0>(p, sms, s, pdl); }
+#else
+  (void)wantE5;
+#if LF_FL8_PV8_E5 != 0
+  if (last <= 16)      run8_4x4Impl<16, true, 0, 1>(p, sms, s, pdl);
+  else if (last <= 32) run8_4x4Impl<32, true, 0, 1>(p, sms, s, pdl);
+  else if (last <= 48) run8_4x4Impl<48, true, 0, 1>(p, sms, s, pdl);
+  else                 run8_4x4Impl<64, true, 0, 1>(p, sms, s, pdl);
+#else
+  (void)p; (void)sms; (void)last; (void)s; (void)pdl;
+#endif
+#endif
+}
+#elif LF_FL8_4X4_GATED == 2
+void run8_4x4GatedE0(const Params& p, int sms, int last, bool useApprox, cudaStream_t s, bool pdl) {
+#if LF_FL8_4X4_UNIFIED
+  if (useApprox) {
+    if (last <= 32) { run8_4x4Impl<32, false, 2, 1, 0, 0>(p, sms, s, pdl); }
+    else            { run8_4x4Impl<64, false, 2, 1, 0, 0>(p, sms, s, pdl); }
+  } else {
+    if (last <= 16)      { run8_4x4Impl<16, false, 2, 1, 0, 2>(p, sms, s, pdl); }
+    else if (last <= 32) { run8_4x4Impl<32, false, 2, 1, 0, 0>(p, sms, s, pdl); }
+    else if (last <= 48) { run8_4x4Impl<48, false, 2, 1, 0, 2>(p, sms, s, pdl); }
+    else                 { run8_4x4Impl<64, false, 2, 1, 0, 0>(p, sms, s, pdl); }
+  }
+#else
+  (void)useApprox;
+  if (last <= 16)      run8_4x4Impl<16, false, 0, 1>(p, sms, s, pdl);
+  else if (last <= 32) run8_4x4Impl<32, false, 0, 1>(p, sms, s, pdl);
+  else if (last <= 48) run8_4x4Impl<48, false, 0, 1>(p, sms, s, pdl);
+  else                 run8_4x4Impl<64, false, 0, 1>(p, sms, s, pdl);
+#endif
+}
+#else
+#error "unsupported LF_FL8_4X4_GATED"
+#endif
 #elif defined(FL8_4X4_LAST)
 #ifndef FL8_4X4_E5
 #define FL8_4X4_E5 0
 #endif
 #if LF_FL8_4X4_UNIFIED
 #if FL8_4X4_LAST == 16 && FL8_4X4_E5 == 0
-void run8_4x4L16E0(const Params& p, int sms, cudaStream_t s, bool pdl) { run8_4x4Impl<16, false, 2, 0, 0, 2>(p, sms, s, pdl); }
+void run8_4x4L16E0(const Params& p, int sms, cudaStream_t s, bool pdl) { run8_4x4Impl<16, false, 2, 2, 0, 2>(p, sms, s, pdl); }
 #elif FL8_4X4_LAST == 32 && FL8_4X4_E5 == 0
-void run8_4x4L32E0(const Params& p, int sms, cudaStream_t s, bool pdl) { run8_4x4Impl<32, false, 2, 0, 0, 0>(p, sms, s, pdl); }
+void run8_4x4L32E0(const Params& p, int sms, cudaStream_t s, bool pdl) { run8_4x4Impl<32, false, 2, 2, 0, 0>(p, sms, s, pdl); }
 #elif FL8_4X4_LAST == 32 && FL8_4X4_E5 == 1
 void run8_4x4L32E1(const Params& p, int sms, cudaStream_t s, bool pdl) {
-  if (p.gate8) { run8_4x4Impl<32, false, 1, 1, 0, 0>(p, sms, s, pdl); }
 #if LF_FL8_PV8_E5 != 0
-  else         { run8_4x4Impl<32, true, 1, 2, 2, 0>(p, sms, s, pdl); }
+  run8_4x4Impl<32, true, 1, 2, 2, 0>(p, sms, s, pdl);
 #else
-  else         { fprintf(stderr, "flash90_4x4: E5 launch with LF_FL8_PV8_E5=0 (n=%d)\n", p.n); exit(1); }
+  fprintf(stderr, "flash90_4x4: E5 launch with LF_FL8_PV8_E5=0 (n=%d)\n", p.n); exit(1);
 #endif
 }
 #elif FL8_4X4_LAST == 48 && FL8_4X4_E5 == 0
-void run8_4x4L48E0(const Params& p, int sms, cudaStream_t s, bool pdl) { run8_4x4Impl<48, false, 2, 0, 0, 2>(p, sms, s, pdl); }
+void run8_4x4L48E0(const Params& p, int sms, cudaStream_t s, bool pdl) { run8_4x4Impl<48, false, 2, 2, 0, 2>(p, sms, s, pdl); }
 #elif FL8_4X4_LAST == 48 && FL8_4X4_E5 == 1
 void run8_4x4L48E1(const Params& p, int sms, cudaStream_t s, bool pdl) { run8_4x4Impl<32, false, 1, 2, 0, 0>(p, sms, s, pdl); }
 #elif FL8_4X4_LAST == 64 && FL8_4X4_E5 == 0
-void run8_4x4L64E0(const Params& p, int sms, cudaStream_t s, bool pdl) { run8_4x4Impl<64, false, 2, 0, 0, 0>(p, sms, s, pdl); }
+void run8_4x4L64E0(const Params& p, int sms, cudaStream_t s, bool pdl) { run8_4x4Impl<64, false, 2, 2, 0, 0>(p, sms, s, pdl); }
 #elif FL8_4X4_LAST == 64 && FL8_4X4_E5 == 1
 void run8_4x4L64E1(const Params& p, int sms, cudaStream_t s, bool pdl) {
-  if (p.gate8) { run8_4x4Impl<64, false, 1, 1, 0, 0>(p, sms, s, pdl); }
-  else         { run8_4x4Impl<64, false, 1, 2, 0, 0>(p, sms, s, pdl); }
+  run8_4x4Impl<64, false, 1, 2, 0, 0>(p, sms, s, pdl);
 }
 #else
 #error "unsupported (FL8_4X4_LAST, FL8_4X4_E5)"
@@ -7515,12 +7568,13 @@ void run8_4x4L48E0(const Params&, int, cudaStream_t, bool);
 void run8_4x4L48E1(const Params&, int, cudaStream_t, bool);
 void run8_4x4L64E0(const Params&, int, cudaStream_t, bool);
 void run8_4x4L64E1(const Params&, int, cudaStream_t, bool);
+void run8_4x4GatedV8t(const Params&, int, int, bool, cudaStream_t, bool);
+void run8_4x4GatedE0(const Params&, int, int, bool, cudaStream_t, bool);
 #if LF_FL8_4X4_UNIFIED
 void run8_4x4L16E1(const Params& p, int sms, cudaStream_t s, bool pdl) {
 #if LF_FL8_PV8_E5 != 0
-  constexpr int G_E5 = (LF_MOL1_PV8_E5 || LF_P2_PV8_E5) ? 0 : 2;
-  if (((p.n - 1) % BK + 1) <= 32) { run8_4x4Impl<32, true, 1, G_E5, 1, 0>(p, sms, s, pdl); }
-  else                            { run8_4x4Impl<64, true, 1, G_E5, 0, 0>(p, sms, s, pdl); }
+  if (((p.n - 1) % BK + 1) <= 32) { run8_4x4Impl<32, true, 1, 2, 1, 0>(p, sms, s, pdl); }
+  else                            { run8_4x4Impl<64, true, 1, 2, 0, 0>(p, sms, s, pdl); }
 #else
   (void)p; (void)sms; (void)s; (void)pdl;
   fprintf(stderr, "flash90_4x4: E5 launch with LF_FL8_PV8_E5=0\n");
@@ -7551,13 +7605,17 @@ void launchStreamRows8_4x4TU(const Params& p, int sms, int last, bool rowHeads, 
   const bool wantE5 = false;
 #endif
 #if LF_FL8_4X4_UNIFIED
+  if (pr.gate8) {
+    if (needV8t) { run8_4x4GatedV8t(pr, sms, last, wantE5, stream, usePdl); }
+    else         { run8_4x4GatedE0(pr, sms, last, useApprox, stream, usePdl); }
+    return;
+  }
   if (needV8t) {
     if (wantE5) {
-      if (last <= 32 && pr.spBuf != nullptr && !pr.gate8) { run8_4x4L32E1(pr, sms, stream, usePdl); }
-      else                                                { run8_4x4L16E1(pr, sms, stream, usePdl); }
+      if (last <= 32 && pr.spBuf != nullptr) { run8_4x4L32E1(pr, sms, stream, usePdl); }
+      else                                   { run8_4x4L16E1(pr, sms, stream, usePdl); }
     } else if (last <= 32) {
-      if (pr.gate8) { run8_4x4L32E1(pr, sms, stream, usePdl); }
-      else          { run8_4x4L48E1(pr, sms, stream, usePdl); }
+      run8_4x4L48E1(pr, sms, stream, usePdl);
     } else {
       run8_4x4L64E1(pr, sms, stream, usePdl);
     }
@@ -7571,10 +7629,15 @@ void launchStreamRows8_4x4TU(const Params& p, int sms, int last, bool rowHeads, 
     else                 { run8_4x4L64E0(pr, sms, stream, usePdl); }
   }
 #else
+  if (pr.gate8) {
+    if (wantE5) { run8_4x4GatedV8t(pr, sms, last, true, stream, usePdl); }
+    else        { run8_4x4GatedE0(pr, sms, last, useApprox, stream, usePdl); }
+    return;
+  }
   if (last <= 16) {
     if (wantE5) {
 #if LF_FL8_PV8_E5 != 0
-      run8_4x4Impl<16, true>(pr, sms, stream, usePdl);
+      run8_4x4Impl<16, true, 0, 2>(pr, sms, stream, usePdl);
 #endif
     } else {
       run8_4x4L16E0(pr, sms, stream, usePdl);
