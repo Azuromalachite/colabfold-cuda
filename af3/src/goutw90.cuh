@@ -49,7 +49,10 @@
 #define LF_GOUTW_RING320 1   // (320 channels, the weights a slab at a time; same bytes, LF_GOUTW_WALK is for the undivided block)
 #endif
 #ifndef LF_GOUTW_MINPRS
-#define LF_GOUTW_MINPRS 360000   // (rows of the output product from which this kernel is asked for: 600 tokens)
+#define LF_GOUTW_MINPRS 0   // (rows of the output product from which this kernel is asked for. Was 360,000, 600 tokens: Mol-1's
+                             //  lone 320-channel kernel lost to cuBLAS at 400 in #506. The gate now also decides the row-to-column
+                             //  bridge and the 256-channel projection-plus-transition, and at 0 both models gain below 600:
+                             //  Protenix-2 8-bit --approx=2 -1.5% at 200, -4.0% at 400; Mol-1 -2.9% at 400. 600 up is unchanged.)
 #endif
 #ifndef LF_GOUTW_MORE
 #define LF_GOUTW_MORE 0      // (512 channels, OpenDDE-v2 and IntelliFold-2, trunk -0.3% at 1,000 tokens; and heads of 64, Chai-1: slower, +0.6 to +0.8% on GENIE's H100)
