@@ -174,4 +174,16 @@ is inert in `blockedTriBFloor` because that caller's predicate is `fp8 || LF_TRI
 already pads the plane, while the same flag is live for its other two callers, so the answer is
 per-caller rather than per-flag.
 
+A fourth shape is not in the code at all. `LF_TRI_LIVE_PROD_SM89` skips triangle planes whose hidden
+units carry no weight, and `liveunits.cuh` records which models have any: about 40% of Mol-1's pair
+transition, 35% of OpenDDE's, 40% of Protenix-2's, and **none** in Boltz-2, OpenBind-0, RosettaFold3,
+Chai-1 or IntelliFold-2. So on OpenBind-0 the flag is live, its kernel runs, and nothing changes --
+because that model's weight decay never produced the units the optimisation exploits. No gate is
+closed and no caller is redundant; the data gives it nothing to do.
+
+That one is worth separating from the other three, because it decides what a measurement can show. A
+near-zero result on a model with no live units is not evidence that the switch is harmless where it
+acts, and a second card measuring that model corroborates nothing. The models with live units are
+where it has to be measured, whatever the card.
+
 **The sweep says what could run, the predicate says what may run, and only a profile says what did.**
