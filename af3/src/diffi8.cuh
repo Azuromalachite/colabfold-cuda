@@ -1137,6 +1137,9 @@ inline void quantRow(const half* x, int8_t* out8, float* outSc, int rows, int K)
 struct PackedW {
   int8_t* w8 = nullptr;
   float* sc = nullptr;
+#if LF_DIFF_I4_RHAD256
+  const half* rawW = nullptr;
+#endif
 };
 
 using PackKey = std::tuple<const half*, int, int, int, int, int>;
@@ -1167,6 +1170,9 @@ inline const PackedW* packedWeightEx(const half* wPtr, int K, int N, int mode, i
   const size_t wBytes = (size_t)N * K, scBytes = (size_t)N * sizeof(float);
   if (!budgeted && !roomFor(wBytes + scBytes)) return nullptr;
   PackedW e;
+#if LF_DIFF_I4_RHAD256
+  e.rawW = wPtr;
+#endif
   if (keptMalloc(&e.w8, wBytes) != cudaSuccess) { cudaGetLastError(); return nullptr; }
   if (keptMalloc(&e.sc, scBytes) != cudaSuccess) {
     cudaGetLastError();

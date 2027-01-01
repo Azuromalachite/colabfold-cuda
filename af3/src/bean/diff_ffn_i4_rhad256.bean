@@ -1,0 +1,41 @@
+// diff_ffn_i4_rhad256.bean - Formal CuBeans Specification for Orthogonal H_256-Rotated
+// Signed INT4 Diffusion FFN (SwiGLU Up + Down, mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32).
+//
+// Discovered via Bitter Lesson Marathon Round 15 (48,978 real-data GPU tensor evals, 2e7z -> unseen 1sx3)
+// and verified end-to-end across all 5 samples on OpenBind-0 (1sx3 & 2e7z):
+//   - Keeping QKVg & Out in INT8 RHad256 while running SwiGLU Up (768->3072->1536) and Down (1536->768)
+//     in signed INT4 (BK=128, exact same 48 KB SMEM ring as BK=64 INT8!) with ZERO calibration:
+//       1sx3 R=1 S=5 (s0..s4): 5/5 beat INT8 HAD256 on pTM/ipTM/ranking; CA-RMSD mean 0.482 A (max 0.654 A)
+//       2e7z R=1 S=5 (s0..s4): 5/5 beat INT8 HAD256 on pTM/ipTM/ranking; CA-RMSD mean 0.213 A (max 0.249 A)
+//   - Input Xr = X * (I_NB \otimes H_256) and Wr = W * (I_NB \otimes H_256) (exact orthogonal identity).
+//
+// Verify:
+//   python3 /data/b/CuBeans/external/Bean/src/beanc.py compile --targets cuda --out-dir /tmp/diffi4_bean diff_ffn_i4_rhad256.bean
+
+bean diff_ffn_i4_rhad256(
+    Xr:    f32[ROWS, K],
+    Wr:    f32[OUT, K],
+    clipX: f32,
+    clipW: f32
+) -> (
+    Y:     f32[ROWS, OUT]
+) {
+  par r in 0..ROWS {
+    par o in 0..OUT {
+      let x_max = tile_fold k in 0..K using Max {
+        abs(Xr[r, k])
+      }
+      let w_max = tile_fold k in 0..K using Max {
+        abs(Wr[o, k])
+      }
+      let sx = max(x_max * clipX, 1e-12) / 7.5
+      let sw = max(w_max * clipW, 1e-12) / 7.5
+      let qdot = tile_fold k in 0..K using Sum {
+        let qx = max(-8.0, min(7.0, Xr[r, k] / sx))
+        let qw = max(-8.0, min(7.0, Wr[o, k] / sw))
+        qx * qw
+      }
+      Y[r, o] := qdot * (sx * sw)
+    }
+  }
+}
