@@ -17,7 +17,7 @@
 //        mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32
 //        vs
 //        mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16
-//   3) fp8_vs_mxfp8    (sm_120a / sm_121a):
+//   3) fp8_vs_mxfp8_unity (sm_120a / sm_121a):
 //        mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32
 //        vs
 //        mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0
@@ -50,13 +50,16 @@ namespace mma_probe {
 constexpr int kThreads = 256;          // 8 warps = 2 warps per SM sub-partition
 constexpr int kWarps = kThreads / 32;  // 8
 constexpr int kChains = 4;             // 4 independent MMA accumulator chains per warp
-constexpr int kDefaultIters = 64;      // 64 * 4 = 256 MMAs/warp/phase (2048 MMAs/CTA/phase)
-constexpr int kDefaultRepeats = 7;     // 7 symmetric A-B-B-A repeats
+constexpr int kSinkStride = 2 * kChains;  // fast[0..3], slow[0..3] per thread (no XOR cancellation)
+constexpr int kSinkElems = kThreads * kSinkStride;
+constexpr int kSmMaskWords = 16;       // tracks up to 512 distinct SM IDs
+constexpr int kDefaultIters = 64;      // 64 * 4 = 256 MMAs/warp/phase (512 MMAs/subp/phase)
+constexpr int kDefaultRepeats = 7;     // 7 symmetric A-B-B-A warm repeats
 
 enum class Verdict {
-  kFullRate,       // ratio in [0.80, 1.25], low spread
-  kHalfRate,       // ratio in [1.65, 2.40], low spread
-  kInconclusive,   // deadband, excessive spread, or invalid cycles
+  kFullRate,       // ratio in [0.80, 1.25], low spread, >=2 repeats, valid phases
+  kHalfRate,       // ratio in [1.65, 2.40], low spread, >=2 repeats, valid phases
+  kInconclusive,   // deadband, excessive spread, single repeat, invalid phase, or incomplete stress overlap
   kUnsupported,    // instruction not compiled/supported for active arch
 };
 
@@ -77,6 +80,7 @@ struct PhaseResult {
   uint64_t fastCyclesA2;
   uint32_t mmasPerWarp;  // MMAs per warp in one phase (= iters * kChains)
   uint32_t supported;    // 1 if compiled for active arch, 0 if stub
+  uint32_t probeSmid;    // hardware %smid of the probe CTA
 };
 
 struct Summary {
@@ -91,6 +95,8 @@ struct Summary {
   int binaryVersion;
   int ptxVersion;
   int numRegs;
+  int sinkOk;
+  int onStressedSmHits;
   double firstCallUs;
   double warmMedianUs;
   double warmMaxUs;
@@ -103,6 +109,12 @@ struct Summary {
   double ratioMax;
   double relSpread;  // (max - min) / median
 };
+
+__device__ __forceinline__ uint32_t readSmid() {
+  uint32_t s = 0;
+  asm volatile("mov.u32 %0, %%smid;" : "=r"(s));
+  return s;
+}
 
 // ============================================================================
 // Device MMA helpers (explicit PTX instructions & operand layouts)
@@ -179,8 +191,20 @@ probeHmmaF32vsF16K(PhaseResult* out, uint32_t* sink, int iters, uint32_t seed) {
   const uint32_t a2 = 0x28002800u | tag, a3 = 0x28002800u | (tag << 16);
   const uint32_t b0 = 0x2C002C00u,       b1 = 0x28002800u;
 
-  uint32_t h0[kChains] = {}, h1[kChains] = {};
-  float f0[kChains] = {}, f1[kChains] = {}, f2[kChains] = {}, f3[kChains] = {};
+  // Distinct per-chain initial accumulators so each chain produces a distinct, non-zero output.
+  uint32_t h0[kChains], h1[kChains];
+  float f0[kChains], f1[kChains], f2[kChains], f3[kChains];
+#pragma unroll
+  for (int c = 0; c < kChains; ++c) {
+    // Distinct small positive FP16 values in [0.0625, 0.25] packed into half2
+    const uint32_t hc = 0x2C00u + (uint32_t)c * 0x0400u;
+    h0[c] = hc | (hc << 16);
+    h1[c] = (hc + 0x0100u) | ((hc + 0x0100u) << 16);
+    f0[c] = 0.125f * (float)(c + 1);
+    f1[c] = 0.250f * (float)(c + 1);
+    f2[c] = 0.375f * (float)(c + 1);
+    f3[c] = 0.500f * (float)(c + 1);
+  }
 
   auto runFast = [&]() -> uint64_t {
     __syncthreads();
@@ -213,12 +237,13 @@ probeHmmaF32vsF16K(PhaseResult* out, uint32_t* sink, int iters, uint32_t seed) {
   const uint64_t b2c = runSlow();
   const uint64_t a2c = runFast();
 
-  uint32_t acc = 0;
+  // Store every chain and variant separately outside the clock64() window (no XOR cancellation).
+  uint32_t* mySink = sink + tid * kSinkStride;
 #pragma unroll
   for (int c = 0; c < kChains; ++c) {
-    acc ^= h0[c] ^ h1[c] ^ __float_as_uint(f0[c] + f1[c] + f2[c] + f3[c]);
+    mySink[c] = h0[c] + h1[c];
+    mySink[kChains + c] = __float_as_uint(f0[c] + f1[c] + f2[c] + f3[c]);
   }
-  sink[tid] = acc;
   if (tid == 0) {
     out->fastCyclesA1 = a1c;
     out->slowCyclesB1 = b1c;
@@ -226,6 +251,7 @@ probeHmmaF32vsF16K(PhaseResult* out, uint32_t* sink, int iters, uint32_t seed) {
     out->fastCyclesA2 = a2c;
     out->mmasPerWarp = (uint32_t)(iters * kChains);
     out->supported = 1u;
+    out->probeSmid = readSmid();
   }
 #else
   (void)sink; (void)iters; (void)seed;
@@ -233,6 +259,7 @@ probeHmmaF32vsF16K(PhaseResult* out, uint32_t* sink, int iters, uint32_t seed) {
     out->fastCyclesA1 = out->slowCyclesB1 = out->slowCyclesB2 = out->fastCyclesA2 = 0;
     out->mmasPerWarp = 0;
     out->supported = 0u;
+    out->probeSmid = 0u;
   }
 #endif
 }
@@ -250,8 +277,18 @@ probeFp8F32vsF16K(PhaseResult* out, uint32_t* sink, int iters, uint32_t seed) {
   const uint32_t a2 = 0x28282828u | tag, a3 = 0x28282828u | (tag << 8);
   const uint32_t b0 = 0x20202020u,       b1 = 0x28282828u;
 
-  uint32_t h0[kChains] = {}, h1[kChains] = {};
-  float f0[kChains] = {}, f1[kChains] = {}, f2[kChains] = {}, f3[kChains] = {};
+  uint32_t h0[kChains], h1[kChains];
+  float f0[kChains], f1[kChains], f2[kChains], f3[kChains];
+#pragma unroll
+  for (int c = 0; c < kChains; ++c) {
+    const uint32_t hc = 0x2C00u + (uint32_t)c * 0x0400u;
+    h0[c] = hc | (hc << 16);
+    h1[c] = (hc + 0x0100u) | ((hc + 0x0100u) << 16);
+    f0[c] = 0.125f * (float)(c + 1);
+    f1[c] = 0.250f * (float)(c + 1);
+    f2[c] = 0.375f * (float)(c + 1);
+    f3[c] = 0.500f * (float)(c + 1);
+  }
 
   auto runFast = [&]() -> uint64_t {
     __syncthreads();
@@ -283,12 +320,12 @@ probeFp8F32vsF16K(PhaseResult* out, uint32_t* sink, int iters, uint32_t seed) {
   const uint64_t b2c = runSlow();
   const uint64_t a2c = runFast();
 
-  uint32_t acc = 0;
+  uint32_t* mySink = sink + tid * kSinkStride;
 #pragma unroll
   for (int c = 0; c < kChains; ++c) {
-    acc ^= h0[c] ^ h1[c] ^ __float_as_uint(f0[c] + f1[c] + f2[c] + f3[c]);
+    mySink[c] = h0[c] + h1[c];
+    mySink[kChains + c] = __float_as_uint(f0[c] + f1[c] + f2[c] + f3[c]);
   }
-  sink[tid] = acc;
   if (tid == 0) {
     out->fastCyclesA1 = a1c;
     out->slowCyclesB1 = b1c;
@@ -296,6 +333,7 @@ probeFp8F32vsF16K(PhaseResult* out, uint32_t* sink, int iters, uint32_t seed) {
     out->fastCyclesA2 = a2c;
     out->mmasPerWarp = (uint32_t)(iters * kChains);
     out->supported = 1u;
+    out->probeSmid = readSmid();
   }
 #else
   (void)sink; (void)iters; (void)seed;
@@ -303,6 +341,7 @@ probeFp8F32vsF16K(PhaseResult* out, uint32_t* sink, int iters, uint32_t seed) {
     out->fastCyclesA1 = out->slowCyclesB1 = out->slowCyclesB2 = out->fastCyclesA2 = 0;
     out->mmasPerWarp = 0;
     out->supported = 0u;
+    out->probeSmid = 0u;
   }
 #endif
 }
@@ -320,8 +359,19 @@ probeFp8vsMxFp8K(PhaseResult* out, uint32_t* sink, int iters, uint32_t seed) {
   const uint32_t b0 = 0x20202020u,       b1 = 0x28282828u;
   const uint32_t sfa = 0x7F7F7F7Fu,      sfb = 0x7F7F7F7Fu;  // UE8M0 = 1.0
 
-  float m0[kChains] = {}, m1[kChains] = {}, m2[kChains] = {}, m3[kChains] = {};
-  float f0[kChains] = {}, f1[kChains] = {}, f2[kChains] = {}, f3[kChains] = {};
+  float m0[kChains], m1[kChains], m2[kChains], m3[kChains];
+  float f0[kChains], f1[kChains], f2[kChains], f3[kChains];
+#pragma unroll
+  for (int c = 0; c < kChains; ++c) {
+    m0[c] = 0.125f * (float)(c + 1);
+    m1[c] = 0.250f * (float)(c + 1);
+    m2[c] = 0.375f * (float)(c + 1);
+    m3[c] = 0.500f * (float)(c + 1);
+    f0[c] = 0.1875f * (float)(c + 1);
+    f1[c] = 0.3125f * (float)(c + 1);
+    f2[c] = 0.4375f * (float)(c + 1);
+    f3[c] = 0.5625f * (float)(c + 1);
+  }
 
   auto runFast = [&]() -> uint64_t {
     __syncthreads();
@@ -353,13 +403,12 @@ probeFp8vsMxFp8K(PhaseResult* out, uint32_t* sink, int iters, uint32_t seed) {
   const uint64_t b2c = runSlow();
   const uint64_t a2c = runFast();
 
-  uint32_t acc = 0;
+  uint32_t* mySink = sink + tid * kSinkStride;
 #pragma unroll
   for (int c = 0; c < kChains; ++c) {
-    acc ^= __float_as_uint(m0[c] + m1[c] + m2[c] + m3[c]) ^
-           __float_as_uint(f0[c] + f1[c] + f2[c] + f3[c]);
+    mySink[c] = __float_as_uint(m0[c] + m1[c] + m2[c] + m3[c]);
+    mySink[kChains + c] = __float_as_uint(f0[c] + f1[c] + f2[c] + f3[c]);
   }
-  sink[tid] = acc;
   if (tid == 0) {
     out->fastCyclesA1 = a1c;
     out->slowCyclesB1 = b1c;
@@ -367,6 +416,7 @@ probeFp8vsMxFp8K(PhaseResult* out, uint32_t* sink, int iters, uint32_t seed) {
     out->fastCyclesA2 = a2c;
     out->mmasPerWarp = (uint32_t)(iters * kChains);
     out->supported = 1u;
+    out->probeSmid = readSmid();
   }
 #else
   (void)sink; (void)iters; (void)seed;
@@ -374,27 +424,40 @@ probeFp8vsMxFp8K(PhaseResult* out, uint32_t* sink, int iters, uint32_t seed) {
     out->fastCyclesA1 = out->slowCyclesB1 = out->slowCyclesB2 = out->fastCyclesA2 = 0;
     out->mmasPerWarp = 0;
     out->supported = 0u;
+    out->probeSmid = 0u;
   }
 #endif
 }
 
 // ============================================================================
 // Optional concurrent all-SM stress kernels (--stress=mem / --stress=tc)
-// Runs 1 CTA/SM (256 threads) across every SM so probe CTAs MUST co-reside on
-// an actively loaded SM, proving true overlap via atomic start/finish counters.
+// Runs 1 CTA/SM (256 threads) with strictly disjoint per-thread memory indices,
+// recording distinct hardware %smid coverage and start/finish overlap counters.
 // ============================================================================
 __global__ void stressLoadK(float* buf, size_t n, int tcMode,
-                            volatile int* stopFlag, int* startedCount, int* finishedCount) {
-  if (threadIdx.x == 0) atomicAdd(startedCount, 1);
+                            volatile int* stopFlag, int* startedCount,
+                            int* finishedCount, uint32_t* smMask) {
+  if (threadIdx.x == 0) {
+    const uint32_t smid = readSmid();
+    if ((smid >> 5) < (uint32_t)kSmMaskWords) {
+      atomicOr(&smMask[smid >> 5], 1u << (smid & 31u));
+    }
+    atomicAdd(startedCount, 1);
+  }
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t totalThreads = (size_t)gridDim.x * blockDim.x;
+  const size_t slices = (totalThreads > 0 && n >= totalThreads) ? (n / totalThreads) : 1u;
+
   float a = 1.0001f + (float)(idx & 31) * 1e-4f;
   float b = 0.9997f;
-  uint32_t d0 = 0, d1 = 0;
+  uint32_t d0 = 0x2C002C00u, d1 = 0x28002800u;
   const uint32_t ma = 0x2C002C00u | (uint32_t)(idx & 3u);
   const uint32_t mb = 0x28002800u;
-  int l = 0;
-  while (l < 500000) {
-    if ((l & 15) == 0 && *stopFlag) break;
+
+  uint32_t l = 0;
+  // High loop cap (host clears via *stopFlag) so stress CTAs do not exit early before final repeat.
+  while (l < 20000000u) {
+    if ((l & 15u) == 0u && *stopFlag) break;
     if (tcMode) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #pragma unroll 8
@@ -404,7 +467,8 @@ __global__ void stressLoadK(float* buf, size_t n, int tcMode,
       for (int k = 0; k < 64; ++k) a = fmaf(a, b, 0.0001f);
 #endif
     } else {
-      size_t p = (idx + (size_t)l * 4099u) % n;
+      // Disjoint per-thread slot even across wrap: idx + (l % slices) * totalThreads.
+      const size_t p = idx + ((size_t)l % slices) * totalThreads;
       float v = buf[p];
 #pragma unroll 8
       for (int k = 0; k < 64; ++k) {
@@ -415,17 +479,29 @@ __global__ void stressLoadK(float* buf, size_t n, int tcMode,
     }
     ++l;
   }
-  if ((a == -123456.0f) || (d0 == 0xDEAD1234u && d1 == 0xBEEF5678u)) buf[0] = a;
+  if ((a == -123456.0f) || (d0 == 0xDEAD1234u && d1 == 0xBEEF5678u)) {
+    if (idx < n) buf[idx] = a;  // Private per-thread sink slot (no race).
+  }
   __syncthreads();
   if (threadIdx.x == 0) atomicAdd(finishedCount, 1);
 }
 
 // ============================================================================
-// Pure host classifier with explicit INCONCLUSIVE state & unit self-test
+// Pure host classifier with per-phase validation, >=2 repeat check & self-test
 // ============================================================================
+struct RawSample {
+  uint64_t a1;
+  uint64_t b1;
+  uint64_t b2;
+  uint64_t a2;
+  double mmasPerSubp;
+};
+
 struct Classification {
   Verdict verdict;
   const char* reason;
+  double fastCycMed;
+  double slowCycMed;
   double ratioMed;
   double ratioP25;
   double ratioP75;
@@ -449,21 +525,44 @@ static double medianOf(std::vector<double> v) {
   return percentileOf(std::move(v), 0.5);
 }
 
-static Classification classifySamples(const std::vector<double>& ratios,
-                                      const std::vector<double>& fastCycPerMma,
-                                      const std::vector<double>& slowCycPerMma) {
-  Classification c{Verdict::kInconclusive, "no samples", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-  if (ratios.empty() || ratios.size() != fastCycPerMma.size() || ratios.size() != slowCycPerMma.size()) {
-    return c;
-  }
-  for (size_t i = 0; i < ratios.size(); ++i) {
-    if (!std::isfinite(ratios[i]) || ratios[i] <= 0.0 ||
-        !std::isfinite(fastCycPerMma[i]) || fastCycPerMma[i] < 0.5 ||
-        !std::isfinite(slowCycPerMma[i]) || slowCycPerMma[i] < 0.5) {
-      c.reason = "invalid or near-zero cycle count";
+static Classification classifyRawSamples(const std::vector<RawSample>& samples) {
+  Classification c{Verdict::kInconclusive, "no samples", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  if (samples.empty()) return c;
+
+  std::vector<double> ratios, fastCyc, slowCyc;
+  ratios.reserve(samples.size());
+  fastCyc.reserve(samples.size());
+  slowCyc.reserve(samples.size());
+
+  // Validate every individual phase (A1, B1, B2, A2) BEFORE averaging pairs.
+  for (const auto& s : samples) {
+    if (!std::isfinite(s.mmasPerSubp) || s.mmasPerSubp <= 0.0) {
+      c.reason = "invalid mmasPerSubp";
       return c;
     }
+    const double ca1 = (double)s.a1 / s.mmasPerSubp;
+    const double cb1 = (double)s.b1 / s.mmasPerSubp;
+    const double cb2 = (double)s.b2 / s.mmasPerSubp;
+    const double ca2 = (double)s.a2 / s.mmasPerSubp;
+    if (!std::isfinite(ca1) || !std::isfinite(cb1) || !std::isfinite(cb2) || !std::isfinite(ca2) ||
+        ca1 < 0.5 || cb1 < 0.5 || cb2 < 0.5 || ca2 < 0.5) {
+      c.reason = "invalid or near-zero individual phase cycle count";
+      return c;
+    }
+    const double fCyc = 0.5 * (ca1 + ca2);
+    const double sCyc = 0.5 * (cb1 + cb2);
+    const double r = sCyc / fCyc;
+    if (!std::isfinite(r) || r <= 0.0) {
+      c.reason = "non-finite ratio";
+      return c;
+    }
+    fastCyc.push_back(fCyc);
+    slowCyc.push_back(sCyc);
+    ratios.push_back(r);
   }
+
+  c.fastCycMed = medianOf(fastCyc);
+  c.slowCycMed = medianOf(slowCyc);
   c.ratioMed = medianOf(ratios);
   c.ratioP25 = percentileOf(ratios, 0.25);
   c.ratioP75 = percentileOf(ratios, 0.75);
@@ -471,7 +570,13 @@ static Classification classifySamples(const std::vector<double>& ratios,
   c.ratioMax = *std::max_element(ratios.begin(), ratios.end());
   c.relSpread = (c.ratioMed > 0.0) ? ((c.ratioMax - c.ratioMin) / c.ratioMed) : 1e9;
 
-  // Reject noisy runs before looking at the band.
+  // A single warm repeat has zero spread by construction; print raw sample but mark inconclusive.
+  if (samples.size() < 2) {
+    c.verdict = Verdict::kInconclusive;
+    c.reason = "single warm repeat cannot bound spread (need repeats >= 2)";
+    return c;
+  }
+
   constexpr double kMaxRelSpread = 0.15;
   if (c.relSpread > kMaxRelSpread) {
     c.verdict = Verdict::kInconclusive;
@@ -495,28 +600,46 @@ static Classification classifySamples(const std::vector<double>& ratios,
 
 static int runSelfTest() {
   int fails = 0;
-  auto expect = [&](const char* label, Verdict want,
-                    std::vector<double> r, std::vector<double> f, std::vector<double> s) {
-    auto got = classifySamples(r, f, s);
+  auto expect = [&](const char* label, Verdict want, const std::vector<RawSample>& ss) {
+    auto got = classifyRawSamples(ss);
     const bool ok = got.verdict == want;
-    printf("SELF_TEST %-28s  got=%-16s  want=%-16s  (%s)  %s\n",
+    printf("SELF_TEST %-30s  got=%-16s  want=%-16s  (%s)  %s\n",
            label, verdictStr(got.verdict), verdictStr(want), got.reason, ok ? "PASS" : "FAIL");
     if (!ok) fails++;
   };
-  expect("clean_full_rate",      Verdict::kFullRate,     {1.00, 1.01, 0.99, 1.00, 1.02}, {16,16,16,16,16}, {16,16,16,16,16});
-  expect("clean_half_rate",      Verdict::kHalfRate,     {1.98, 2.00, 2.01, 1.99, 2.00}, {16,16,16,16,16}, {32,32,32,32,32});
-  expect("deadband_1p45x",       Verdict::kInconclusive, {1.44, 1.45, 1.46, 1.45, 1.45}, {16,16,16,16,16}, {23,23,23,23,23});
-  expect("high_spread_noisy",    Verdict::kInconclusive, {1.00, 1.22, 0.98, 1.01, 1.02}, {16,16,16,16,16}, {16,20,16,16,16});
-  expect("out_of_range_3p5x",    Verdict::kInconclusive, {3.50, 3.51, 3.49, 3.50, 3.50}, {16,16,16,16,16}, {56,56,56,56,56});
-  expect("zero_cycles_stub",     Verdict::kInconclusive, {1.00, 1.00, 1.00},             {0.0, 0.0, 0.0},  {0.0, 0.0, 0.0});
+  constexpr double M = 512.0;
+  expect("clean_full_rate",      Verdict::kFullRate,     {{8192,8192,8192,8192,M}, {8192,8240,8240,8192,M}, {8200,8192,8192,8200,M}});
+  expect("clean_half_rate",      Verdict::kHalfRate,     {{8192,16384,16384,8192,M}, {8200,16400,16380,8190,M}, {8192,16300,16350,8192,M}});
+  expect("deadband_1p45x",       Verdict::kInconclusive, {{8192,11878,11878,8192,M}, {8192,11880,11880,8192,M}, {8192,11875,11875,8192,M}});
+  expect("high_spread_noisy",    Verdict::kInconclusive, {{8192,8192,8192,8192,M}, {8192,10000,10000,8192,M}, {8192,8200,8200,8192,M}});
+  expect("out_of_range_3p5x",    Verdict::kInconclusive, {{8192,28672,28672,8192,M}, {8192,28700,28700,8192,M}});
+  expect("zero_phase_masked",    Verdict::kInconclusive, {{0,8192,8192,16384,M}, {8192,8192,8192,8192,M}});
+  expect("single_warm_repeat",   Verdict::kInconclusive, {{8192,8192,8192,8192,M}});
+  expect("zero_cycles_stub",     Verdict::kInconclusive, {{0,0,0,0,M}, {0,0,0,0,M}});
   return fails == 0 ? 0 : 1;
+}
+
+static int popcountSmMask(const uint32_t* mask) {
+  int cnt = 0;
+  for (int i = 0; i < kSmMaskWords; ++i) {
+    uint32_t x = mask[i];
+    while (x) { cnt += (int)(x & 1u); x >>= 1; }
+  }
+  return cnt;
+}
+
+static bool smBitSet(const uint32_t* mask, uint32_t smid) {
+  if ((smid >> 5) >= (uint32_t)kSmMaskWords) return false;
+  return (mask[smid >> 5] & (1u << (smid & 31u))) != 0u;
 }
 
 template <class KernelFn>
 static Summary runProbe(const char* name, const char* slowInstr, const char* fastInstr,
                         KernelFn fn, int minCc, int activeCc,
-                        PhaseResult* dOut, PhaseResult* hOut, uint32_t* dSink, cudaStream_t stream,
-                        int repeats, int iters, bool verbose) {
+                        PhaseResult* dOut, PhaseResult* hOut,
+                        uint32_t* dSink, uint32_t* hSink,
+                        const uint32_t* hSmMask,
+                        cudaStream_t stream, int repeats, int iters, bool verbose) {
   Summary s{};
   s.name = name;
   s.slowInstr = slowInstr;
@@ -545,14 +668,18 @@ static Summary runProbe(const char* name, const char* slowInstr, const char* fas
     return s;
   }
 
-  std::vector<double> ratios, fastCyc, slowCyc, warmUs;
+  std::vector<RawSample> samples;
+  std::vector<double> warmUs;
   *hOut = PhaseResult{};
 
-  // Measure first-call wall overhead (includes lazy kernel load/init if any) separately from warm repeats.
+  // Measure first-call wall overhead (r==0, discarded from ratio stats) and verify per-chain sink readback.
   for (int r = 0; r <= repeats; ++r) {
     auto t0 = std::chrono::steady_clock::now();
     fn<<<1, kThreads, 0, stream>>>(dOut, dSink, iters, (uint32_t)(0x9E3779B9u + r));
     cudaError_t err = cudaMemcpyAsync(hOut, dOut, sizeof(PhaseResult), cudaMemcpyDeviceToHost, stream);
+    if (r == 0 && err == cudaSuccess) {
+      err = cudaMemcpyAsync(hSink, dSink, kSinkElems * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
+    }
     if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
     auto t1 = std::chrono::steady_clock::now();
     const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
@@ -570,50 +697,67 @@ static Summary runProbe(const char* name, const char* slowInstr, const char* fas
         s.reason = "kernel compiled as stub for active arch (check -gencode)";
         return s;
       }
+      // Verify all 4 chains x 2 variants on lane 0 are non-zero and pairwise distinct per variant.
+      bool ok = true;
+      for (int v = 0; v < 2; ++v) {
+        for (int c = 0; c < kChains; ++c) {
+          uint32_t val = hSink[v * kChains + c];
+          if (val == 0u) ok = false;
+          for (int c2 = c + 1; c2 < kChains; ++c2) {
+            if (val == hSink[v * kChains + c2]) ok = false;
+          }
+        }
+      }
+      s.sinkOk = ok ? 1 : 0;
       continue;
     }
     warmUs.push_back(us);
-    // Average the symmetric pair: fast = (A1 + A2)/2, slow = (B1 + B2)/2.
-    // Divide total CTA cycles by (mmasPerWarp * 2 warps/sub-partition) to report cycles per MMA per sub-partition.
-    const double fastTot = 0.5 * ((double)hOut->fastCyclesA1 + (double)hOut->fastCyclesA2);
-    const double slowTot = 0.5 * ((double)hOut->slowCyclesB1 + (double)hOut->slowCyclesB2);
     const double mmasPerSubp = (double)hOut->mmasPerWarp * (double)(kWarps / 4);  // 2 warps/sub-partition
-    const double fCyc = fastTot / mmasPerSubp;
-    const double sCyc = slowTot / mmasPerSubp;
-    const double ratio = (fastTot > 0.0) ? (slowTot / fastTot) : 0.0;
-    fastCyc.push_back(fCyc);
-    slowCyc.push_back(sCyc);
-    ratios.push_back(ratio);
+    samples.push_back(RawSample{hOut->fastCyclesA1, hOut->slowCyclesB1, hOut->slowCyclesB2, hOut->fastCyclesA2, mmasPerSubp});
+    if (hSmMask && smBitSet(hSmMask, hOut->probeSmid)) s.onStressedSmHits++;
     if (verbose) {
-      printf("    rep %2d: fast=%.2f slow=%.2f cyc/mma/subp  ratio=%.4f  wall=%.1f us\n",
-             r, fCyc, sCyc, ratio, us);
+      const double fCyc = 0.5 * ((double)hOut->fastCyclesA1 + (double)hOut->fastCyclesA2) / mmasPerSubp;
+      const double sCyc = 0.5 * ((double)hOut->slowCyclesB1 + (double)hOut->slowCyclesB2) / mmasPerSubp;
+      const double ratio = (fCyc > 0.0) ? (sCyc / fCyc) : 0.0;
+      printf("    rep %2d (sm=%3u): A1=%llu B1=%llu B2=%llu A2=%llu  fast=%.2f slow=%.2f  ratio=%.4f  wall=%.1f us\n",
+             r, hOut->probeSmid,
+             (unsigned long long)hOut->fastCyclesA1, (unsigned long long)hOut->slowCyclesB1,
+             (unsigned long long)hOut->slowCyclesB2, (unsigned long long)hOut->fastCyclesA2,
+             fCyc, sCyc, ratio, us);
     }
   }
 
-  auto cls = classifySamples(ratios, fastCyc, slowCyc);
+  auto cls = classifyRawSamples(samples);
   s.verdict = cls.verdict;
   s.reason = cls.reason;
+  s.fastCycPerMmaMed = cls.fastCycMed;
+  s.slowCycPerMmaMed = cls.slowCycMed;
   s.ratioMed = cls.ratioMed;
   s.ratioP25 = cls.ratioP25;
   s.ratioP75 = cls.ratioP75;
   s.ratioMin = cls.ratioMin;
   s.ratioMax = cls.ratioMax;
   s.relSpread = cls.relSpread;
-  s.fastCycPerMmaMed = medianOf(fastCyc);
-  s.slowCycPerMmaMed = medianOf(slowCyc);
   s.warmMedianUs = medianOf(warmUs);
   s.warmMaxUs = *std::max_element(warmUs.begin(), warmUs.end());
+  if (!s.sinkOk) {
+    s.verdict = Verdict::kInconclusive;
+    s.reason = "warm-up per-chain sink verification failed";
+  }
   return s;
 }
 
-static void printSummary(const Summary& s) {
+static void printSummary(const Summary& s, bool stressMode) {
   printf("Probe: %s\n", s.name);
   printf("  slow instr : %s\n", s.slowInstr);
   printf("  fast instr : %s\n", s.fastInstr);
   printf("  config     : %d threads (%d warps, %d independent chains/warp, %d iters -> %d MMAs/warp/phase, symmetric A-B-B-A x %d)\n",
          kThreads, kWarps, kChains, s.iters, s.iters * kChains, s.repeats);
-  printf("  image      : binaryVersion=%d ptxVersion=%d numRegs=%d\n",
-         s.binaryVersion, s.ptxVersion, s.numRegs);
+  const char* sinkStr = (s.verdict == Verdict::kUnsupported)
+                            ? "N/A"
+                            : (s.sinkOk ? "OK(8_distinct_nonzero)" : "FAIL");
+  printf("  image      : binaryVersion=%d ptxVersion=%d numRegs=%d sink_check=%s\n",
+         s.binaryVersion, s.ptxVersion, s.numRegs, sinkStr);
   if (s.verdict == Verdict::kUnsupported) {
     printf("  verdict    : %s (%s)\n", verdictStr(s.verdict), s.reason);
     return;
@@ -622,8 +766,10 @@ static void printSummary(const Summary& s) {
          s.fastCycPerMmaMed, s.slowCycPerMmaMed);
   printf("  ratio      : median=%.4f  iqr=[%.4f, %.4f]  range=[%.4f, %.4f]  rel_spread=%.2f%%\n",
          s.ratioMed, s.ratioP25, s.ratioP75, s.ratioMin, s.ratioMax, s.relSpread * 100.0);
-  printf("  overhead   : first_call=%.1f us  warm_median=%.1f us  warm_max=%.1f us\n",
+  printf("  overhead   : first_call=%.1f us  warm_median=%.1f us  warm_max=%.1f us",
          s.firstCallUs, s.warmMedianUs, s.warmMaxUs);
+  if (stressMode) printf("  on_stressed_sm=%d/%d", s.onStressedSmHits, s.repeats);
+  printf("\n");
   printf("  verdict    : %s (%s)\n", verdictStr(s.verdict), s.reason);
 }
 
@@ -689,46 +835,63 @@ int main(int argc, char** argv) {
   mma_probe::PhaseResult* dOut = nullptr;
   mma_probe::PhaseResult* hOut = nullptr;
   uint32_t* dSink = nullptr;
+  uint32_t* hSink = nullptr;
   cudaStream_t probeStream = nullptr;
   cudaStreamCreateWithFlags(&probeStream, cudaStreamNonBlocking);
   cudaMalloc(&dOut, sizeof(mma_probe::PhaseResult));
   cudaHostAlloc(&hOut, sizeof(mma_probe::PhaseResult), cudaHostAllocDefault);
-  cudaMalloc(&dSink, mma_probe::kThreads * sizeof(uint32_t));
+  cudaMalloc(&dSink, mma_probe::kSinkElems * sizeof(uint32_t));
+  cudaHostAlloc(&hSink, mma_probe::kSinkElems * sizeof(uint32_t), cudaHostAllocDefault);
 
-  // Optional background 1-CTA/SM stress stream with mapped start/finish counters to prove true co-residency.
+  // Optional background 1-CTA/SM stress stream with disjoint per-thread indexing,
+  // distinct hardware %smid bitmask, and start/finish counters to strictly verify overlap.
   cudaStream_t stressStream = nullptr;
   float* dStressBuf = nullptr;
   volatile int* hStopFlag = nullptr;
   volatile int* hStarted = nullptr;
   volatile int* hFinished = nullptr;
+  uint32_t* hSmMask = nullptr;
   int stressCtas = prop.multiProcessorCount;
+  bool stressStartTimedOut = false;
   if (stressMode != 0) {
-    // Pre-touch probe kernels once so CUDA module lazy-loading does not serialize behind stressStream.
     cudaFuncAttributes tmpAttr{};
     (void)cudaFuncGetAttributes(&tmpAttr, mma_probe::probeHmmaF32vsF16K);
     (void)cudaFuncGetAttributes(&tmpAttr, mma_probe::probeFp8F32vsF16K);
     (void)cudaFuncGetAttributes(&tmpAttr, mma_probe::probeFp8vsMxFp8K);
     (void)cudaGetLastError();
 
-    constexpr size_t kStressElems = 64u * 1024u * 1024u;  // 256 MiB
+    // Ensure buffer size >= totalThreads * 64 slices for disjoint per-thread streaming.
+    const size_t totalStressThreads = (size_t)stressCtas * 256u;
+    const size_t kStressElems = std::max<size_t>(64u * 1024u * 1024u, totalStressThreads * 64u);
     cudaStreamCreateWithFlags(&stressStream, cudaStreamNonBlocking);
     cudaMalloc(&dStressBuf, kStressElems * sizeof(float));
     cudaMemset(dStressBuf, 0, kStressElems * sizeof(float));
     cudaHostAlloc((void**)&hStopFlag, sizeof(int), cudaHostAllocMapped);
     cudaHostAlloc((void**)&hStarted,  sizeof(int), cudaHostAllocMapped);
     cudaHostAlloc((void**)&hFinished, sizeof(int), cudaHostAllocMapped);
+    cudaHostAlloc((void**)&hSmMask,   mma_probe::kSmMaskWords * sizeof(uint32_t), cudaHostAllocMapped);
     *hStopFlag = 0; *hStarted = 0; *hFinished = 0;
+    std::memset(hSmMask, 0, mma_probe::kSmMaskWords * sizeof(uint32_t));
     int *dStop = nullptr, *dStart = nullptr, *dFin = nullptr;
-    cudaHostGetDevicePointer(&dStop,  (void*)hStopFlag, 0);
-    cudaHostGetDevicePointer(&dStart, (void*)hStarted,  0);
-    cudaHostGetDevicePointer(&dFin,   (void*)hFinished, 0);
+    uint32_t* dSmMask = nullptr;
+    cudaHostGetDevicePointer(&dStop,   (void*)hStopFlag, 0);
+    cudaHostGetDevicePointer(&dStart,  (void*)hStarted,  0);
+    cudaHostGetDevicePointer(&dFin,    (void*)hFinished, 0);
+    cudaHostGetDevicePointer(&dSmMask, (void*)hSmMask,   0);
+
     mma_probe::stressLoadK<<<stressCtas, 256, 0, stressStream>>>(
-        dStressBuf, kStressElems, stressMode == 2 ? 1 : 0, dStop, dStart, dFin);
+        dStressBuf, kStressElems, stressMode == 2 ? 1 : 0, dStop, dStart, dFin, dSmMask);
     auto wt0 = std::chrono::steady_clock::now();
     while (*hStarted < stressCtas) {
-      if (std::chrono::duration<double>(std::chrono::steady_clock::now() - wt0).count() > 2.0) break;
+      if (std::chrono::duration<double>(std::chrono::steady_clock::now() - wt0).count() > 2.0) {
+        stressStartTimedOut = true;
+        break;
+      }
     }
-    printf("  stress_sync  : started=%d/%d before probes\n", (int)*hStarted, stressCtas);
+    const int distinctSms = mma_probe::popcountSmMask(hSmMask);
+    printf("  stress_sync  : started=%d/%d  distinct_sms=%d/%d%s\n",
+           (int)*hStarted, stressCtas, distinctSms, prop.multiProcessorCount,
+           stressStartTimedOut ? " (START_TIMEOUT)" : "");
   }
 
   printf("\n=== 2. Measured Hardware Throughput Ratios (Raw Observations) ===\n");
@@ -736,27 +899,45 @@ int main(int argc, char** argv) {
       "hmma_f32_vs_f16",
       "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32",
       "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16",
-      mma_probe::probeHmmaF32vsF16K, 80, cc, dOut, hOut, dSink, probeStream, repeats, iters, verbose);
-  mma_probe::printSummary(s1);
+      mma_probe::probeHmmaF32vsF16K, 80, cc, dOut, hOut, dSink, hSink, hSmMask, probeStream, repeats, iters, verbose);
 
   auto s2 = mma_probe::runProbe(
       "fp8_f32_vs_f16",
       "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32",
       "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16",
-      mma_probe::probeFp8F32vsF16K, 89, cc, dOut, hOut, dSink, probeStream, repeats, iters, verbose);
-  mma_probe::printSummary(s2);
+      mma_probe::probeFp8F32vsF16K, 89, cc, dOut, hOut, dSink, hSink, hSmMask, probeStream, repeats, iters, verbose);
 
   auto s3 = mma_probe::runProbe(
       "fp8_vs_mxfp8_unity",
       "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32",
       "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0",
-      mma_probe::probeFp8vsMxFp8K, 120, cc, dOut, hOut, dSink, probeStream, repeats, iters, verbose);
-  mma_probe::printSummary(s3);
+      mma_probe::probeFp8vsMxFp8K, 120, cc, dOut, hOut, dSink, hSink, hSmMask, probeStream, repeats, iters, verbose);
 
+  // Enforce strict overlap validity in stress mode BEFORE finalizing verdicts.
   if (stressMode != 0) {
+    const int startedBeforeStop = (int)*hStarted;
     const int finBeforeStop = (int)*hFinished;
-    printf("  stress_after : finished_before_stop=%d/%d (still_active=%d/%d)\n",
-           finBeforeStop, stressCtas, stressCtas - finBeforeStop, stressCtas);
+    const int distinctSms = mma_probe::popcountSmMask(hSmMask);
+    const bool overlapOk = !stressStartTimedOut &&
+                           startedBeforeStop == stressCtas &&
+                           finBeforeStop == 0 &&
+                           distinctSms == prop.multiProcessorCount;
+    auto enforceOverlap = [&](mma_probe::Summary& s) {
+      if (s.verdict == mma_probe::Verdict::kUnsupported) return;
+      if (!overlapOk || s.onStressedSmHits != s.repeats) {
+        s.verdict = mma_probe::Verdict::kInconclusive;
+        s.reason = "incomplete stress overlap (not all SMs or probe SM active throughout)";
+      }
+    };
+    enforceOverlap(s1);
+    enforceOverlap(s2);
+    enforceOverlap(s3);
+    mma_probe::printSummary(s1, true);
+    mma_probe::printSummary(s2, true);
+    mma_probe::printSummary(s3, true);
+    printf("  stress_after : started=%d/%d  distinct_sms=%d/%d  finished_before_stop=%d/%d  overlap=%s\n",
+           startedBeforeStop, stressCtas, distinctSms, prop.multiProcessorCount,
+           finBeforeStop, stressCtas, overlapOk ? "COMPLETE" : "INCOMPLETE");
     *hStopFlag = 1;
     cudaStreamSynchronize(stressStream);
     cudaStreamDestroy(stressStream);
@@ -764,6 +945,11 @@ int main(int argc, char** argv) {
     cudaFreeHost((void*)hStopFlag);
     cudaFreeHost((void*)hStarted);
     cudaFreeHost((void*)hFinished);
+    cudaFreeHost((void*)hSmMask);
+  } else {
+    mma_probe::printSummary(s1, false);
+    mma_probe::printSummary(s2, false);
+    mma_probe::printSummary(s3, false);
   }
 
   printf("\n=== 3. Policy Separation Note ===\n");
@@ -773,6 +959,7 @@ int main(int argc, char** argv) {
   cudaFree(dOut);
   cudaFreeHost(hOut);
   cudaFree(dSink);
+  cudaFreeHost(hSink);
   cudaStreamDestroy(probeStream);
   return 0;
 }
