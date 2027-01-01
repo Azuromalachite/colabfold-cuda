@@ -26,7 +26,7 @@
   X(FTT8H, 2)
 #endif
 
-#if LF_TRIM16_RF3
+#if LF_TRIM16_RF3 && !(defined(LF_BUILD_NO_TRIM16) && LF_BUILD_NO_TRIM16)
 #define TOUT90_HOT_TRIM(X) \
   X(FTG, false, false, 3, true, 0, true, false, false, true, false, 2, false, true, false) \
   X(FTG, false, false, 3, true, 2, true, false, false, true, false, 2, false, true, false) \

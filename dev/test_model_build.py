@@ -77,6 +77,15 @@ class ModelBuild(unittest.TestCase):
             self.assertIn(u, mb.units(['boltz2']), u)
             self.assertIn(u, mb.units(['rosettafold3']), u)
             self.assertNotIn(u, mb.units(['protenix2']), u)
+        for m in ('protenix2', 'mol1', 'openbind0', 'opendde'):
+            self.assertNotIn('tokw8_tu.cu', mb.units([m]), m)
+        for m in ('boltz2', 'rosettafold3', 'chai1', 'af3'):
+            self.assertIn('tokw8_tu.cu', mb.units([m]), m)
+        for m in ('rosettafold3', 'openbind0'):
+            self.assertEqual(mb.defines([m]), [], m)
+            self.assertEqual(mb.defines(['boltz2', m]), [], m)
+        for m in ('boltz2', 'chai1', 'protenix2', 'mol1', 'af3'):
+            self.assertEqual(mb.defines([m]), ['-DLF_BUILD_NO_TRIM16=1'], m)
 
     def test_unknown_names(self):
         for bad in ('boltz3', '', 'boltz2 nope'):
@@ -144,6 +153,12 @@ class ModelBuild(unittest.TestCase):
         self.assertEqual(self.stubs([sd64], ('boltz2',))[0], 0)
         self.assertEqual(self.stubs([sd64], ('protenix2',))[0], 0)
         self.assertEqual(self.stubs([sd64], ('rosettafold3',))[0], 1)
+        tw8 = symbol('namespace tokw8 { struct Job {}; void launch(const Job&, int, void*, bool); } void f() { tokw8::Job j; tokw8::launch(j, 0, nullptr, false); }')
+        self.assertEqual(self.stubs([tw8], ('boltz2',))[0], 0)
+        self.assertEqual(self.stubs([tw8], ('rosettafold3',))[0], 0)
+        self.assertEqual(self.stubs([tw8], ('chai1',))[0], 0)
+        self.assertEqual(self.stubs([tw8], ('protenix2',))[0], 1)
+        self.assertEqual(self.stubs([tw8], ('openbind0',))[0], 1)
 
     def test_an_unrelated_function_or_a_variable_is_an_error(self):
         self.assertEqual(self.stubs(['_Z13notOneOfThesev'])[0], 1)

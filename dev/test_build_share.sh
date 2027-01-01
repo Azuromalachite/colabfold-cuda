@@ -140,7 +140,7 @@ options() {     # same preprocessed source, different code generation in each po
 targets() {
   local r test_archs
   r="$(sandbox targets)"
-  for f in flash90_4x4_8_tu flash90_4x4_8_hot_tu flash90_4x4_16_hot_tu flash90_long flash90_d32_tu tok90_tu kshard1_tu diffusion_driver_tu \
+  for f in flash90_4x4_8_tu flash90_4x4_8_hot_tu flash90_4x4_16_hot_tu flash90_long flash90_d32_tu tok90_tu tokw8_tu kshard1_tu diffusion_driver_tu \
            gout90_{hot,bias,gin,gin_bias}_tu {ginw90,ginw90_many,tinw90,toutw90,atom90,upswiglu90}_tu ada384_{attn,pair,trans}_tu \
            opmfused90_tu glu90_tu denoisegemm90_tu denoisegemm90_b_tu tin90_tu st90_tu msapwa90_tu goutw90_tu chai_triout90_tu \
            mpfa12_tu mx8grid12_tu mx8tri12_tu mx8wide12_tu tc5attn2_tu tc5f16_tu tc5grid128_tu tc5wide_tu dtf16_12_tu fg2r64_sm12_tu fg2r64l2_tu gin8h12_tu opmfused12_tu diff_ada_fp8_tu fg2r64_ada_tu fg2r86_tu flash8_ada_tu gout_trans8h_ada_tu; do
@@ -155,7 +155,7 @@ targets() {
   want "8-bit dispatcher" "$(grep -c ' flash90_4x4_8_tu$' "$r/bin/calls")" 1
   want "Blackwell selector" "$(grep -c ' flash90_4x4_8_hot_tu$' "$r/bin/calls")" 1
   want "selector target flags" "$(grep -c ' flash90_4x4_8_hot_tu$' "$r/bin/no90")" 1
-  if grep -Eq ' (flash90_4x4_16_hot_tu|flash90_long|flash90_d32_tu|tok90_tu)$' "$r/bin/calls"; then return 1; fi
+  if grep -Eq ' (flash90_4x4_16_hot_tu|flash90_long|flash90_d32_tu|tok90_tu|tokw8_tu)$' "$r/bin/calls"; then return 1; fi
   want stubs "$(grep -E ' (af[23]|kshard1_tu|diffusion_driver_tu)$' "$r/bin/no90" | sort | paste -sd';')" \
     "af2 af2;af2 kshard1_tu;af3 af3;af3 diffusion_driver_tu;af3 kshard1_tu"
   : > "$r/bin/no90"
@@ -164,11 +164,11 @@ targets() {
   [ ! -s "$r/bin/no90" ]
   want "mixed Hopper units" "$(grep -E "$extra" "$r/bin/calls" | awk '{print $2}' | sort -u | wc -l)" 22
   want "mixed hot unit" "$(grep -c ' flash90_4x4_8_hot_tu$' "$r/bin/calls")" 1
-  want mixed "$(grep -Ec ' (flash90_4x4_16_hot_tu|flash90_long|flash90_d32_tu|tok90_tu)$' "$r/bin/calls")" 4
+  want mixed "$(grep -Ec ' (flash90_4x4_16_hot_tu|flash90_long|flash90_d32_tu|tok90_tu|tokw8_tu)$' "$r/bin/calls")" 5
   test_archs=89
   NVCC_APPEND_FLAGS="-gencode arch=compute_90a,code=sm_90a" run "$r" af3
   [ ! -s "$r/bin/no90" ]
-  want appended "$(grep -c ' tok90_tu$' "$r/bin/calls")" 1
+  want appended "$(grep -Ec ' (tok90_tu|tokw8_tu)$' "$r/bin/calls")" 2
   want "external Hopper target" "$(grep -Ec "$extra" "$r/bin/calls")" 22
   test_archs=80
   run "$r" af2
@@ -218,8 +218,11 @@ targets() {
   test_archs="90"
   run "$r" af3
   [ ! -s "$r/bin/no90plus" ]
-  want "sm90 keeps opm12" "$(grep -Ec ' opmfused12_tu$' "$r/bin/calls")" 1
+  want "sm90 omits opm12" "$(grep -Ec ' opmfused12_tu$' "$r/bin/calls")" 0
   want "sm90 omits gin8h12" "$(grep -Ec ' gin8h12_tu$' "$r/bin/calls")" 0
+  test_archs="120a"
+  run "$r" af3
+  want "sm120a keeps opm12" "$(grep -Ec ' opmfused12_tu$' "$r/bin/calls")" 1
   : > "$r/bin/no89"; : > "$r/bin/nofg64"; : > "$r/bin/no86"
   test_archs="80"
   run "$r" af3

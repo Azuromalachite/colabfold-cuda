@@ -61,7 +61,7 @@ named=(${ports[@]+"${ports[@]}"}); ports=()
 for a in ${named[@]+"${named[@]}"}; do case " ${ports[*]-} " in *" $a "*) ;; *) ports+=("$a") ;; esac; done
 # --models="boltz2 openbind0": a cf-af3 with the kernels those models can reach and no others (dev/model_build.py). It stops with a
 # message when asked to fold another model. The other programs of the same call are built whole.
-models_omit=""; models_widths=""; models_formkey=""
+models_omit=""; models_widths=""; models_formkey=""; models_defs=()
 if [ -n "$models" ]; then
   case " ${ports[*]-af3} " in *" af3 "*) ;; *) echo "--models= is for cf-af3: name af3 too" >&2; exit 1 ;; esac
   command -v python3 >/dev/null || { echo "--models= needs python3" >&2; exit 1; }
@@ -69,6 +69,8 @@ if [ -n "$models" ]; then
   models_widths="$(python3 "$here/dev/model_build.py" widths "$models")" || exit 1
   models_formkey="$(python3 "$here/dev/model_build.py" formkey "$models")" || exit 1
   models_omit="$(python3 "$here/dev/model_build.py" units "$models")" || exit 1
+  models_defs_str="$(python3 "$here/dev/model_build.py" defines "$models")" || exit 1
+  read -r -a models_defs <<< "$models_defs_str"
 fi
 arch_list=()
 if [ -n "$archs" ]; then
@@ -957,7 +959,7 @@ fi
 # Each port builds in its own directory. An override can resolve to a different compiler,
 # options file or include path there, and preprocessing in af2 cannot compare codegen flags.
 share_pair="" share_key="" share_pid="" share_dir="$job_dir/shared"
-if [ -z "$incremental" ] && [ -z "$nvcc_env_base" ] && [[ " ${ports[*]} " == *" af3 "* && " ${ports[*]} " == *" af2 "* ]]; then
+if [ -z "$incremental" ] && [ -z "$nvcc_env_base" ] && [ ${#models_defs[@]} -eq 0 ] && [[ " ${ports[*]} " == *" af3 "* && " ${ports[*]} " == *" af2 "* ]]; then
   share_pair=1
   first=(af3); for port in "${ports[@]}"; do [ "$port" = af3 ] || first+=("$port"); done; ports=("${first[@]}")
 fi
@@ -1050,6 +1052,7 @@ for port in "${ports[@]}"; do
     [ -z "$omit_sm70" ] || target_defs+=(-DLF_BUILD_NO_SM70=1)
     [ -z "$omit_sm8x" ] || target_defs+=(-DLF_BUILD_NO_SM8X=1)
     [ -z "$omit_sm8x_120" ] || target_defs+=(-DLF_BUILD_NO_SM8X_120=1)
+    [ ${#models_defs[@]} -eq 0 ] || target_defs+=("${models_defs[@]}")
   fi
   wide_af3=""
   if [ "$port" = af3 ]; then
@@ -1226,7 +1229,7 @@ for port in "${ports[@]}"; do
         af[23]:gout90_tu.cu|af[23]:gout90_hot_tu.cu|af[23]:gout90_bias_tu.cu|af[23]:gout90_gin_tu.cu|af[23]:gout90_gin_bias_tu.cu|\
         af[23]:tout90_tu.cu|af[23]:tout90_hot_tu.cu|\
         af3:ginw90_tu.cu|af3:ginw90_many_tu.cu|af3:tinw90_tu.cu|af3:toutw90_tu.cu|af3:atom90_tu.cu|af3:upswiglu90_tu.cu|\
-        af3:tok90_tu.cu|af3:tok90_e8_tu.cu|af3:tok90_vt8_tu.cu|af3:tok90_hot_tu.cu|af3:tok90_hot_vt8_tu.cu|\
+        af3:tok90_tu.cu|af3:tok90_e8_tu.cu|af3:tok90_vt8_tu.cu|af3:tok90_hot_tu.cu|af3:tok90_hot_vt8_tu.cu|af3:tokw8_tu.cu|\
         af[23]:opmfused90_tu.cu|af3:chai_triout90_tu.cu|af3:denoisegemm90_tu.cu|af3:denoisegemm90_b_tu.cu|\
         af3:glu90_tu.cu|af3:goutw90_tu.cu|af3:msapwa90_tu.cu|af3:st90_tu.cu|af3:tin90_tu.cu|\
         af2:colattn90_tu.cu|af2:colfp8_90_tu.cu|af2:msa_attn90_tu.cu|af2:msa_colpack90_tu.cu|\
@@ -1239,7 +1242,7 @@ for port in "${ports[@]}"; do
         af3:mx8trans12_tu.cu|af3:mx8tri12_tu.cu|af3:mx8triin12_tu.cu|af3:mx8triout12_tu.cu|\
         af3:mx8wide12_tu.cu|\
         af3:dtf16_12_tu.cu|af3:dtf8_12_tu.cu|af3:f8l2_tu.cu|af3:f8wide12_sm12_tu.cu|af3:fg2r64_sm12_tu.cu|af3:fg2r64l2_tu.cu|af3:goutgin12_tu.cu|af3:goutgin8h12_tu.cu|\
-        af3:gridin16_sm12_tu.cu|af3:chai_triout12_tu.cu|af3:toutgin8h12_tu.cu|af3:triprod8w12_tu.cu|af3:triprod16_sm12_tu.cu|\
+        af3:gridin16_sm12_tu.cu|af3:chai_triout12_tu.cu|af3:opmfused12_tu.cu|af3:toutgin8h12_tu.cu|af3:triprod8w12_tu.cu|af3:triprod16_sm12_tu.cu|\
         af2:af2_msa8_12_tu.cu|af2:af2fp8gemm12_tu.cu|af2:af2msatr12_tu.cu|af2:af2opm12_tu.cu|af2:af2pairtr12_tu.cu|af2:af2gouttr12_tu.cu|af2:af2qkvg12_tu.cu|\
         ef2:ef2mx8_tu.cu|ef2:ef2trans12_bm128_tu.cu|rfd4p:triin8_12_tu.cu)
           [ -z "$omit_sm120" ] || continue ;;
@@ -1263,8 +1266,6 @@ for port in "${ports[@]}"; do
           [ -z "$omit_fg2r64_ada" ] || continue ;;
         af3:fg2r86_tu.cu|af3:fg2r86_qk16_tu.cu)
           [ -z "$omit_sm86" ] || continue ;;
-        af3:opmfused12_tu.cu)
-          [ -z "$omit_sm90plus" ] || continue ;;
         af3:tc5atom_tu.cu|af3:tc5attn2_tu.cu|af3:tc5diff16_tu.cu|af3:tc5diffup_tu.cu|\
         af3:tc5f16_tu.cu|af3:tc5fp8_tu.cu|af3:tc5glu_tu.cu|af3:tc5grid128_tu.cu|\
         af3:tc5gridwide_tu.cu|af3:tc5msa_tu.cu|af3:tc5wide_tu.cu|\

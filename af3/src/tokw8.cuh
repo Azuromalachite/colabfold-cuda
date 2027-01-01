@@ -43,7 +43,7 @@ inline bool takesTokens(int n, int sms) {
   if (n < 577 || n > 1408 || sms < 128) return false;
   return (n + 63) / 64 != 19 || sms >= 132;
 }
-#if defined(LF_AF3_MAIN_TU) || defined(LF_TOKW8_TU)
+#if (defined(LF_AF3_MAIN_TU) || defined(LF_TOKW8_TU)) && !defined(LF_BUILD_NO_H90_ATTN)
 void launch(const Job& j, int sms, cudaStream_t stream, bool usePdl);
 #else
 inline void launch(const Job&, int, cudaStream_t, bool) { fprintf(stderr, "tokw8: not in this program\n"); exit(1); }

@@ -9,7 +9,7 @@
   X(0, false, true, true, false, 0, false, false) \
   X(0, false, true, true, false, 1, false, false)
 
-#if LF_TRIM16_RF3
+#if LF_TRIM16_RF3 && !(defined(LF_BUILD_NO_TRIM16) && LF_BUILD_NO_TRIM16)
 #define FL16_4X4_HOT_TRIM(X) \
   X(0, true, true, true, false, 2, false, true) \
   X(0, true, true, true, true, 2, false, true) \
@@ -26,7 +26,7 @@
   X(48, false, true, true, false, 0, false, false) \
   X(64, false, true, true, false, 1, false, false)
 
-#if LF_TRIM16_RF3
+#if LF_TRIM16_RF3 && !(defined(LF_BUILD_NO_TRIM16) && LF_BUILD_NO_TRIM16)
 #define FL16_4X4_HOT_TRIM(X) \
   X(32, true, true, true, false, 2, false, true) \
   X(32, true, true, true, true, 2, false, true) \

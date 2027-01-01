@@ -55,7 +55,7 @@
   X(FG90, 3, 5)
 #endif
 
-#if LF_TRIM16_RF3 && !LF_AF2_ONLY_ON
+#if LF_TRIM16_RF3 && !(defined(LF_BUILD_NO_TRIM16) && LF_BUILD_NO_TRIM16) && !LF_AF2_ONLY_ON
 #define GOUT90_HOT_TRIM(X) \
   X(FGG, false, false, gout90::ParamsGG, true, true, false, true, true, true, false, 2, false, true, false, true, false) \
   X(FT3F, gout90::ParamsT, true, true, false, true) \

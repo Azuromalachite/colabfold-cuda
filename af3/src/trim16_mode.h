@@ -2,9 +2,14 @@
 // still apply to every other input and to builds with LF_TRIM16_RF3=0.
 #pragma once
 #include "af2_only.h"
+#include <cstdio>
 #include <type_traits>
+#include <unistd.h>
 #ifndef LF_TRIM16_RF3
 #define LF_TRIM16_RF3 1
+#endif
+#ifndef LF_BUILD_NO_TRIM16
+#define LF_BUILD_NO_TRIM16 0
 #endif
 // (OpenBind-0 on Hopper too: the same seven settings, scored on it alone)
 #ifndef LF_TRIM16_OB0
@@ -32,7 +37,16 @@ template <bool Eligible = true, class Launch>
 inline void dispatch(Launch&& launch) {
 #if LF_TRIM16_RF3
   if constexpr (Eligible) {
-    if (rf3) { launch(std::true_type{}); return; }
+    if (rf3) {
+#if LF_BUILD_NO_TRIM16
+      fprintf(stderr, "cf-af3 was built without trim16 (rosettafold3/openbind0)\n");
+      fflush(stderr);
+      _exit(1);
+#else
+      launch(std::true_type{});
+      return;
+#endif
+    }
   }
 #endif
   launch(std::false_type{});

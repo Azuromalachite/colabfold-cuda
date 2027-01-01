@@ -4,6 +4,7 @@
     dev/model_build.py widths  "<models>"           the pair widths to keep, comma separated (rc 1 and a message for an unknown name)
     dev/model_build.py formkey "<models>"           cache key for filtered kshard_forms (pair widths, MSA widths, D=64, Chai-1)
     dev/model_build.py units   "<models>"           the files of af3/src to leave out, space separated
+    dev/model_build.py defines "<models>"           compile-time -D flags for af3/src, space separated
     dev/model_build.py stubs  "<models>" <log> <out.cpp> <root>
                                                     from a failed link's messages (--no-demangle): a C++ file that defines each
                                                     missing function as a stop that names it. rc 1 if anything is missing that this
@@ -32,6 +33,8 @@ MODELS = {
 }
 WIDE = (256, 320, 384, 448, 512)
 MSA_WIDE = (128, 192, 256)
+TOKW8_MODELS = frozenset(('protenix2', 'mol1', 'openbind0', 'opendde'))
+TRIM16_MODELS = frozenset(('rosettafold3', 'openbind0'))
 
 UNITS = {
     'wide': ('ginw90_tu.cu ginw90_many_tu.cu tinw90_tu.cu toutw90_tu.cu goutw90_tu.cu glu90_wide.cu trioutin16_tu.cu glu256_80_tu.cu '
@@ -42,6 +45,7 @@ UNITS = {
              'flash90_d32_gated_tu.cu flash90_seer_wide_tu.cu').split(),
     'd64': 'flash90_d64_tu.cu flash90_d64_2x2_tu.cu flash90_d64v8_tu.cu flash90_seer_d64_tu.cu'.split(),
     'bias': 'gout90_bias_tu.cu gout90_gin_bias_tu.cu'.split(),
+    'tokw8': ['tokw8_tu.cu'],
     'chai1': 'chai_triout90_tu.cu chai_triout12_tu.cu'.split(),
     'opendde': 'ada384_attn_tu.cu ada384_pair_tu.cu ada384_trans_tu.cu'.split(),
     'ofold': 'ofold_flash80_tu.cu ofold_moe90_tu.cu kshard8_tu.cu kshard9_tu.cu'.split(),
@@ -143,7 +147,16 @@ def units(names):
         keep.add('d64')
     if any(MODELS[m][2] for m in names):
         keep.add('bias')
+    if any(m in TOKW8_MODELS for m in names):
+        keep.add('tokw8')
     return [u for k, us in UNITS.items() if k not in keep for u in us]
+
+
+def defines(names):
+    out = []
+    if not any(m in TRIM16_MODELS for m in names):
+        out.append('-DLF_BUILD_NO_TRIM16=1')
+    return out
 
 
 _FORM = re.compile(r'template __global__ void ([\w:]+)<([^()]*)>\(')
@@ -256,6 +269,8 @@ if __name__ == '__main__':
         print(formkey(names))
     elif what == 'units':
         print(' '.join(units(names)))
+    elif what == 'defines':
+        print(' '.join(defines(names)))
     elif what == 'stubs':
         sys.exit(stubs(names, *sys.argv[3:6]))
     else:

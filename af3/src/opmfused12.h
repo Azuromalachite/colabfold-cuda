@@ -39,32 +39,32 @@ inline constexpr size_t MX_WIDE_SMEM = 91744;   // 3-stage sLR + 4-slab sP + 3-s
 // Runtime capability probes (never called during CUDA graph capture):
 //   readyMx8() verifies sm_120a SASS via 32-thread launch-bound probe, raises MX_SMEM, and resolves TMA encoder.
 //   readyH16() verifies sm_90+ TMA SASS via 32-thread launch-bound probe, raises H16_SMEM, and resolves TMA encoder.
-LF_SM90PLUS_FALSE(bool readyMx8());
-LF_SM90PLUS_FALSE(bool readyH16());
+LF_SM120_FALSE(bool readyMx8());
+LF_SM120_FALSE(bool readyH16());
 
 // One-time W_out [1024][128] f16 packers (pre-baking the 32-element e-block permutation bijection for zero-shuffle sP).
-LF_SM90PLUS_ACTION(void packWOutMx8(const half* wOut, uint8_t* w8, uint32_t* sfW, cudaStream_t stream, unsigned* ovf = nullptr));
-LF_SM90PLUS_ACTION(void packWOutH16(const half* wOut, half* w16, cudaStream_t stream));
+LF_SM120_ACTION(void packWOutMx8(const half* wOut, uint8_t* w8, uint32_t* sfW, cudaStream_t stream, unsigned* ovf = nullptr));
+LF_SM120_ACTION(void packWOutH16(const half* wOut, half* w16, cudaStream_t stream));
 
 // Single-kernel fused MXFP8 OPM (`opmPackLRMx8K` + `opmFusedMx8K`):
 //   Eliminates intermediate P[bi][32][n][32] GDDR7 traffic and runs contraction + output projection on sm_120a
 //   kind::mxf8f6f4 (native f32 accum, per-32 UE8M0) with pre-quant and epilogue non-finite traps into *ovf.
-LF_SM90PLUS_ACTION(void runMx8(bool pair16, const half* L, const half* R, uint8_t* lrBuf, uint32_t* sfBuf,
+LF_SM120_ACTION(void runMx8(bool pair16, const half* L, const half* R, uint8_t* lrBuf, uint32_t* sfBuf,
             const uint8_t* w8, const uint32_t* sfW, const float* bias, const float* norm,
             float* pair, float* keep, int n, int S, bool after, unsigned* ovf, cudaStream_t stream));
 
 // Single-kernel fused HMMA.F16 OPM (`opmPackLRH16K` + `opmFusedH16K`, for `--no-fp8 --approx`):
 //   Pow2-prescaled HMMA.F16 contraction (0x7C00 trap -> *ovf) + exact f16.f32 output projection + norm/bias/pair RMW.
-LF_SM90PLUS_ACTION(void runH16(bool pair16, const half* L, const half* R, half* lrBuf, const half* w16,
+LF_SM120_ACTION(void runH16(bool pair16, const half* L, const half* R, half* lrBuf, const half* w16,
             const float* bias, const float* norm, float* pair, float* keep,
             int n, int S, float scL, float scR, float up, bool after, unsigned* ovf, cudaStream_t stream));
 
 #if LF_OPM_FUSED_WIDE_SM12
 // Opt-in wide (C in {256, 320, 384, 448, 512}) single-kernel fused MXFP8 OPM on sm_120a / sm_121a:
 //   Exact bit-for-bit column parity with C=128 opmFusedMx8K; 0 B stack/spills; no opm.Pt/Pp/X HBM traffic.
-LF_SM90PLUS_FALSE(bool readyWideMx8());
-LF_SM90PLUS_ACTION(void packWOutWideMx8(const half* wOut, uint8_t* w8, uint32_t* sfW, int C, cudaStream_t stream, unsigned* ovf = nullptr));
-LF_SM90PLUS_FALSE(bool runWideMx8(int C, bool pair16, const half* L, const half* R, uint8_t* lrBuf, uint32_t* sfBuf,
+LF_SM120_FALSE(bool readyWideMx8());
+LF_SM120_ACTION(void packWOutWideMx8(const half* wOut, uint8_t* w8, uint32_t* sfW, int C, cudaStream_t stream, unsigned* ovf = nullptr));
+LF_SM120_FALSE(bool runWideMx8(int C, bool pair16, const half* L, const half* R, uint8_t* lrBuf, uint32_t* sfBuf,
                 const uint8_t* w8, const uint32_t* sfW, const float* bias, const float* norm,
                 float* pair, float* keep, int n, int S, bool after, unsigned* ovf, cudaStream_t stream));
 #endif
