@@ -257,7 +257,28 @@ one outlier out / arm  -14.61%
 mean moved 2.3%, and the sd moved by a factor of ten. If a decision turns on the spread rather than
 the centre, the spread needs far more than six.
 
-Two things this is **not**: it is not contention (stock 450 W card, `flock` held, nothing else
-resident), and it is not one arm's property (both arms show it). Ten samples gives one outlier
-each, which is not enough to compare their rates or to say whether a single external cause hits
-both. Recording the shape is worth more here than guessing the mechanism.
+It is not contention: stock 450 W card, `flock` held, nothing else resident.
+
+**And fifty samples an arm corrected this again, in the other direction.** On ten I wrote that both
+arms were bimodal. They are not:
+
+```
+E4M3   n=50  median 73.50  core sd 0.346   second mode:   0/50        max 74.8  (+1.8%)
+INT8   n=50  median 62.60  core sd 0.259   second mode:   2/50 = 4%   at 77.6, 77.9  (+24%)
+```
+
+The E4M3 arm is unimodal over fifty runs -- its worst sample is 1.8% above the median, ordinary
+scatter. The INT8 arm's two outliers sit 24% above its median and **within 0.3 ms of each other**,
+which makes them a discrete second mode rather than a tail. The 74.8 I had called an outlier on ten
+samples was never one.
+
+That matters beyond the statistics: the INT8 second mode at ~77.8 ms is **slower than the E4M3
+median of 73.5 ms**, so on about 4% of runs the faster path finishes behind the path it replaced.
+
+Over fifty an arm the comparison is `-14.83%` median-based and `-14.85%` core-mean, against the
+`-14.99%` six samples gave.
+
+Two events in fifty establishes that the mode exists and where it sits. It does not characterise
+what triggers it, and no mechanism is offered here. **Recording the shape beats guessing the
+cause** -- and a correction deserves the same sample-size scrutiny as the claim it replaces, which
+the ten-sample one did not get.
