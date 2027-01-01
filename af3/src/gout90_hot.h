@@ -14,6 +14,16 @@
   X(FT3, gout90::ParamsT, true, true, true, true, true)
 #endif
 
+#ifndef LF_GT90_EDGE
+#define LF_GT90_EDGE 1
+#endif
+#if LF_GT90_EDGE
+#define GOUT90_HOT_GT90_FLAT(X)
+#else
+#define GOUT90_HOT_GT90_FLAT(X) \
+  X(FT90, false, gout90::ParamsT, false, true, true, true, false)
+#endif
+
 #if LF_AF2_ONLY_ON
 #define GOUT90_HOT_BASE(X) \
   X(FG90, 3, 5)
@@ -25,7 +35,7 @@
   X(FGG, false, false, gout90::ParamsGGE, true, true, false, true, true, false, false, 2, false, false, false, false, false) \
   X(FGG, true, true, gout90::ParamsGG, true, true, false, false, true, true, true, 3, true, false, true, false, false) \
   X(FGG, true, true, gout90::ParamsGGE, true, true, false, false, true, false, false, 2, false, false, false, false, false) \
-  X(FT90, false, gout90::ParamsT, false, true, true, true, false) \
+  GOUT90_HOT_GT90_FLAT(X) \
   X(FT90, false, gout90::ParamsTE, false, true, true, true, false) \
   GOUT90_HOT_GT3_FLAT(X) \
   X(FT3, gout90::ParamsTE, true, true, true, true, false) \

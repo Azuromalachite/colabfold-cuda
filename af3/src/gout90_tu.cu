@@ -221,10 +221,6 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
 #if !(LF_O16_COL_BYTES && (LF_O16_BYTES == 1))
   if (gatherE8) { fprintf(stderr, "goutTrans90K: gatherE8 packed without use3\n"); std::exit(1); }
 #endif
-  auto go = [&](auto kern, bool& attr) {
-    lf_tu::setSmemOnce(kern, attr, (size_t)LayT::SMEM, "gout90::goutTrans90K");
-    lf_tu::launchPdl(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, stream, usePdl, p);
-  };
   static LF_TLS bool a1 = false, a1h = false, a2 = false, a3 = false, a4 = false;
   static const int gt3F16Env = -1;
   const bool useGt3F16 = (gt3F16Env > 0) || (gt3F16Env < 0 && (p.three || (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500)));
@@ -280,8 +276,16 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
   (void)useGt3F16; (void)a1; (void)a1h; (void)a3; (void)a4;
 #endif
   if (gatherE8) { fprintf(stderr, "goutTrans90K: gatherE8 packed without use3/goutTrans3F16K\n"); std::exit(1); }
+  // Promote only after the F16 three-warpgroup returns. GT_HALF on
+  // E8 uses the edge schedule (same four W2 MMAs in two commit groups).
+  const auto& p90 = goutEdgeParams<LF_GT90_EDGE, ParamsT, ParamsTE>(p, p.tiles);
+  using PT90 = std::decay_t<decltype(p90)>;
+  auto go = [&](auto kern, bool& attr) {
+    lf_tu::setSmemOnce(kern, attr, (size_t)LayT::SMEM, "gout90::goutTrans90K");
+    lf_tu::launchPdl(kern, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT::NTHR), (size_t)LayT::SMEM, stream, usePdl, p90);
+  };
   if constexpr (LF_AF2_ONLY_ON) {
-    if (kind == 2) { go(goutHotK<FT90<true, PT, false, false, false, false>>(), a2); }
+    if (kind == 2) { go(goutHotK<FT90<true, PT90, false, false, false, false>>(), a2); }
     else { fprintf(stderr, "goutTrans90K: non-ReLU kind %d unavailable in LF_AF2_ONLY\n", kind); std::exit(1); }
   } else {
     switch (kind) {
@@ -293,22 +297,22 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
           fprintf(stderr, "goutTrans90K: E8 requires gtOpt\n"); std::exit(1);
         } else {
           static LF_TLS bool a0 = false;
-          go(goutHotK<FT90<false, PT, true, false, false, false>>(), a0);
+          go(goutHotK<FT90<false, PT90, true, false, false, false>>(), a0);
         }
         break;
-      case 1: if (w1h) go(goutHotK<FT90<false, PT, true, true, false, false, true>>(), a1h); else go(goutHotK<FT90<false, PT, true, true, false, false>>(), a1); break;
-      case 2: go(goutHotK<FT90<true,  PT, false, false, false, false>>(), a2); break;
-      case 3: go(goutHotK<FT90<false, PT, false, true,  true,  true >>(), a3); break;
+      case 1: if (w1h) go(goutHotK<FT90<false, PT90, true, true, false, false, true>>(), a1h); else go(goutHotK<FT90<false, PT90, true, true, false, false>>(), a1); break;
+      case 2: go(goutHotK<FT90<true,  PT90, false, false, false, false>>(), a2); break;
+      case 3: go(goutHotK<FT90<false, PT90, false, true,  true,  true >>(), a3); break;
       case 4:
         if constexpr (GT_ALU) { fprintf(stderr, "goutTrans90K: packed weights without the fold\n"); std::exit(1); }
-        else go(goutHotK<FT90<false, PT, false, true,  true,  false>>(), a4);
+        else go(goutHotK<FT90<false, PT90, false, true,  true,  false>>(), a4);
         break;
       case 6:
         if constexpr (gridbias90::biased<PT> || LF_RF3_FUSE) {
           fprintf(stderr, "goutTrans90K: non-ReLU requires gtOpt\n"); std::exit(1);
         } else {
           static LF_TLS bool a6 = false;
-          go(goutHotK<FT90<false, PT, false, false, false, false>>(), a6);
+          go(goutHotK<FT90<false, PT90, false, false, false, false>>(), a6);
         }
         break;
       default: fprintf(stderr, "goutTrans90K: unsupported kind %d\n", kind); std::exit(1);
