@@ -12,6 +12,13 @@
 #error "LF_MPWA_OUT_TRANS64 must be 0 or 1"
 #endif
 
+#ifndef LF_MPWA_OT16_COALESCE
+#define LF_MPWA_OT16_COALESCE 0
+#endif
+#if LF_MPWA_OT16_COALESCE != 0 && LF_MPWA_OT16_COALESCE != 1
+#error "LF_MPWA_OT16_COALESCE must be 0 or 1"
+#endif
+
 #if LF_MPWA_OUT_TRANS64
 
 namespace mpwa90 {
@@ -341,12 +348,18 @@ msaOutTrans16K(const half* __restrict__ out16, const half* __restrict__ WoutSw,
   const OutTiles tiles(S, n);
   const int nWGs = gridDim.x * OUT_TRANS_NW;
   const int wgId = blockIdx.x * OUT_TRANS_NW + wg;
+#if LF_MPWA_OT16_COALESCE
+  const int halfH = (ltid >> 2) & 1, q = ltid & 3;
+#else
   const int rLd = ltid >> 1, halfH = ltid & 1;
+#endif
 
   for (OutRow tile = wgId; tile < tiles.count; tile += nWGs) {
     const int s = tiles.seq(tile);
     const OutRow j0 = tiles.start(tile);
+#if !LF_MPWA_OT16_COALESCE
     const bool okLd = (j0 + rLd) < tiles.limit;
+#endif
     float m[32];
 
     const OutRow r0 = j0 + wiw * 16 + g, r1 = r0 + 8;
@@ -360,7 +373,14 @@ msaOutTrans16K(const half* __restrict__ out16, const half* __restrict__ WoutSw,
       const int hBase = pass * 4;
       const uint4 z = make_uint4(0, 0, 0, 0);
 #pragma unroll 4
+#if LF_MPWA_OT16_COALESCE
+      // Eight lanes fill one swizzled row, four contiguous vectors per head.
+      for (int i = 0; i < 4; ++i) {
+        const int rLd = (ltid >> 3) + 16 * i;
+        const bool okLd = (j0 + rLd) < tiles.limit;
+#else
       for (int q = 0; q < 4; ++q) {
+#endif
         const uint4 v0 = okLd ? __ldg(reinterpret_cast<const uint4*>(out16 + (((size_t)(hBase + halfH) * S + s) * n + j0 + rLd) * D + q * 8)) : z;
         const uint4 v1 = okLd ? __ldg(reinterpret_cast<const uint4*>(out16 + (((size_t)(hBase + 2 + halfH) * S + s) * n + j0 + rLd) * D + q * 8)) : z;
         *reinterpret_cast<uint4*>(myX0 + sw128(rLd, halfH * 4 + q)) = v0;
