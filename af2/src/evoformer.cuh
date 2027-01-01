@@ -3878,6 +3878,7 @@ inline void zeroTriangleBiasPadding(half* bias, int H, int L, int stride) {
 #include "tc5af2gridhost.cuh"
 #endif
 #include "af2grid12host.cuh"
+#include "af2gouttr12host.cuh"
 #include "af2flash8_12host.cuh" // (Blackwell: 2-CTA/SM RR=4 FP32-accum FP8 pair attention, LF_AF2_FLASH8_12)
 #if LF_AF2_ATTN89
 // Mathematically bounded E4M3 weight cache for 724 TFLOP/s mma8h (FP16-accum) projections on sm_89 (--approx opt-in).
@@ -4380,6 +4381,10 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     if (!outFused80)
 #endif
     {
+#if LF_AF2_GOUT_PAIRTR_SM12 && LF_AF2_GRID12 && LF_GATE_OUT_SM12 && LF_AF2_PAIRTR12
+    if (C == 128 && tr && dst == pair && af2gouttr12::runOutTrans(o, w.out, ob, dst, L, 0, pairs, tr)) {}
+    else
+#endif
 #if LF_AF2_GRID12 && LF_GATE_OUT_SM12
     if (af2grid12::runOut(o, w.out, ob, dst, L, 0, pairs, tr)) {}
     else
@@ -4549,6 +4554,10 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
         af2pf80::runGoutTrans(o, w.out, ob, dst,
                               [&] { return transitionW1Tiles<true>(af2pf80::FUSE_TRANS.W1, 128, af2pf80::FUSE_TRANS.I, 16); },
                               L, b0, bc)) {}
+    else
+#endif
+#if LF_AF2_GOUT_PAIRTR_SM12 && LF_AF2_GRID12 && LF_GATE_OUT_SM12 && LF_AF2_PAIRTR12
+    if (C == 128 && tr && dst == pair && af2gouttr12::runOutTrans(o, w.out, ob, dst, L, b0 * L, rows, tr)) {}
     else
 #endif
 #if LF_AF2_GRID12 && LF_GATE_OUT_SM12
@@ -5022,6 +5031,16 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned ch
                                  PH(trT + "/transition1/weights", blk), P(trT + "/transition1/bias", blk),
                                  PH(trT + "/transition2/weights", blk), P(trT + "/transition2/bias", blk), trIAda };
 #endif
+#if LF_AF2_GOUT_PAIRTR_SM12 && LF_AF2_GRID12 && LF_GATE_OUT_SM12 && LF_AF2_PAIRTR12
+  af2gouttr12::FUSE_TRANS = {};
+  const int trI12 = (int)dimW(trT + "/transition1/weights", 2);
+  if (FAST && PAIR16 && !shortPair((size_t)t.L * t.L, 128) &&
+      af2gouttr12::canArm(t.L, PAIR16, keep != nullptr, trI12))
+    af2gouttr12::FUSE_TRANS = { true, 0, trT + "#" + std::to_string(blk),
+                                P(trT + "/input_layer_norm/scale", blk), P(trT + "/input_layer_norm/offset", blk),
+                                PH(trT + "/transition1/weights", blk), P(trT + "/transition1/bias", blk),
+                                PH(trT + "/transition2/weights", blk), P(trT + "/transition2/bias", blk), trI12 };
+#endif
 #if LF_AF2_SEER_SM12
   AF2_SEER_SM12_OK = !extraStack && !keep && fl90::SPARSE_PASS;
 #endif
@@ -5051,7 +5070,14 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned ch
 #else
   constexpr bool transDoneAda = false;
 #endif
-  if (!transDone && !transDone80 && !transDoneAda) transition(t.pair, pairs, 128, trT, blk);
+#if LF_AF2_GOUT_PAIRTR_SM12 && LF_AF2_GRID12 && LF_GATE_OUT_SM12 && LF_AF2_PAIRTR12
+  const bool transDone12 = af2gouttr12::FUSE_TRANS.doneRows == pairs;
+  if (af2gouttr12::FUSE_TRANS.doneRows && !transDone12) { fprintf(stderr, "evoformerBlock: partial af2gouttr12 fusion\n"); lfExit(1); }
+  af2gouttr12::FUSE_TRANS = {};
+#else
+  constexpr bool transDone12 = false;
+#endif
+  if (!transDone && !transDone80 && !transDoneAda && !transDone12) transition(t.pair, pairs, 128, trT, blk);
   PAIR16 = false;
 }
 // whether every update both stacks run takes a bf16 pair (each route below has a bf16 form; the f32-only ones
