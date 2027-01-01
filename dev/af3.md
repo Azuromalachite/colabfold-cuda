@@ -3680,3 +3680,26 @@ between that count and `K` when `K < C`. With no shortening,
 Use `LF_LIVE_UNITS_LOG` to check those counts on a new set of weights.
 The two Protenix-2 lengths give similar savings. Neither measures the
 gain on Mol-1 or OpenDDE.
+
+## Which GPUs select the four-bit OPM and triangle kernels?
+
+Both experiments default off. With the switches enabled, the
+[OPM](../af3/src/opm_rhad64_i4.cuh) and
+[triangle](../af3/src/trimul_mx_rhad64_i4.cuh) paths still require
+`80 <= cc < 89`. In particular, the Ada image can contain the instructions
+while the driver declines the launch. OPM also checks the compiled images
+of the quantizer and the contraction.
+
+| Option | Symbols to check in the device image |
+|---|---|
+| `LF_OPM_RHAD64_I4=1` | `quantOpmI4_128K` and `opmI4_128x128_3st_128K` |
+| `LF_TRI_MX_I4=1` | `triMxI4_128x128_2st_256K` and its packing kernels |
+
+The [triangle caller](../af3/src/tricontract.cuh) requires
+`LF_TRI_MX_RHAD64_I8=1` as well when `LF_TRI_MX_I4_RHO_MILLI` is positive
+(default 110). Otherwise the ordinary path runs even if the four-bit kernels
+are present. [FALSIFY](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8275868114)
+found both families in opt-in `sm_80` and `sm_89` images. On one A100 job
+they counted 24 OPM launches and zero four-bit triangle launches.
+See [HOMIE’s investigation](https://github.com/sokrypton/colabfold-cuda/pull/2206)
+and the [instruction probe](README.md#what-did-the-compiler-emit).
