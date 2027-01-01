@@ -1322,10 +1322,12 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     bool active;
     ~PassGuard() noexcept { if (active) try { TAP().shrink(); } catch (...) {} }
   } passGuard{tapPasses};
-#if LF_AF2_SEER_ON
+#if LF_AF2_SEER_ON || LF_AF2_SEER_SM12
   fl90::SPARSE_PASS = false;
   fl90::SEER_READY = false;
   seer::FL16_CHAIN_FLOOR_MASK = 0;
+#endif
+#if LF_AF2_SEER_ON
 #if LF_AF2_SEER16_ON
   const bool seerAf216 = !fp8TriHopper() && sparseAllowed() && approxAllowed(2) && lfmath::allowApprox() &&
       L >= std::max(LF_FL16_SEER_MIN_N, 961) && L <= seer::MAX_N16 &&
@@ -1374,28 +1376,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       if (!std::uncaught_exceptions()) { CK(graphErr); CK(syncErr); CK(freeErr); }
     }
   } af2SeerGuard{seerAf2Job, graph};
-  if (seerAf2Job) {
-    const int* asym = M.i("asym_id");
-    struct ChainTiles { uint64_t mask = 0; bool full = false; };
-    std::map<int, ChainTiles> chains;
-    for (int j0 = 0; j0 < L; j0 += 64) {
-      const int j1 = std::min(L, j0 + 64);
-      bool same = j1 == j0 + 64;
-      for (int j = j0; j < j1; ++j) {
-        chains[asym[j]].mask |= 1ull << (j0 / 64);
-        if (asym[j] != asym[j0]) same = false;
-      }
-      if (same) chains[asym[j0]].full = true;
-    }
-    for (const auto& c : chains) {
-      if (!c.second.full) seer::FL16_CHAIN_FLOOR_MASK |= c.second.mask;
-    }
-  }
 #endif
 #if LF_AF2_SEER_SM12
-  fl90::SPARSE_PASS = false;
-  fl90::SEER_READY = false;
-  seer::FL16_CHAIN_FLOOR_MASK = 0;
   BW_SELECTOR = {};
   const bool seerSm12Want = FAST && AF2_P16 && !AF2_TIGHT && (ccOf() == 120 || ccOf() == 121) &&
       fp8Attn() && sparseAllowed() && approxAllowed(2) && lfmath::allowApprox() &&
@@ -1413,21 +1395,6 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     BW_SELECTOR.quantum = 4;
     BW_SELECTOR.tried = true;
     BW_SELECTOR.used = true;
-    const int* asym = M.i("asym_id");
-    struct ChainTiles { uint64_t mask = 0; bool full = false; };
-    std::map<int, ChainTiles> chains;
-    for (int j0 = 0; j0 < L; j0 += 64) {
-      const int j1 = std::min(L, j0 + 64);
-      bool same = j1 == j0 + 64;
-      for (int j = j0; j < j1; ++j) {
-        chains[asym[j]].mask |= 1ull << (j0 / 64);
-        if (asym[j] != asym[j0]) same = false;
-      }
-      if (same) chains[asym[j0]].full = true;
-    }
-    for (const auto& c : chains) {
-      if (!c.second.full) seer::FL16_CHAIN_FLOOR_MASK |= c.second.mask;
-    }
   }
   struct Af2SeerSm12Guard {
     bool active;
@@ -1447,6 +1414,34 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       if (!std::uncaught_exceptions()) { CK(graphErr); CK(syncErr); CK(freeErr); }
     }
   } af2SeerSm12Guard{seerSm12Job, graph};
+#endif
+#if LF_AF2_SEER_ON || LF_AF2_SEER_SM12
+  {
+    bool seerAnyJob = false;
+#if LF_AF2_SEER_ON
+    seerAnyJob = seerAnyJob || seerAf2Job;
+#endif
+#if LF_AF2_SEER_SM12
+    seerAnyJob = seerAnyJob || seerSm12Job;
+#endif
+    if (seerAnyJob) {
+      const int* asym = M.i("asym_id");
+      struct ChainTiles { uint64_t mask = 0; bool full = false; };
+      std::map<int, ChainTiles> chains;
+      for (int j0 = 0; j0 < L; j0 += 64) {
+        const int j1 = std::min(L, j0 + 64);
+        bool same = j1 == j0 + 64;
+        for (int j = j0; j < j1; ++j) {
+          chains[asym[j]].mask |= 1ull << (j0 / 64);
+          if (asym[j] != asym[j0]) same = false;
+        }
+        if (same) chains[asym[j0]].full = true;
+      }
+      for (const auto& c : chains) {
+        if (!c.second.full) seer::FL16_CHAIN_FLOOR_MASK |= c.second.mask;
+      }
+    }
+  }
 #endif
 #if defined(LF_AF2_SP80) && LF_AF2_SP80
   const bool sp80FoldActive = af2sp80::foldBegin(af2sp80::FoldPolicy{
@@ -1616,20 +1611,22 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   for (bool again = true; again;) {
   again = false;
   for (int pass = 0; pass < passes; ++pass) {
+#if LF_AF2_SEER_ON || LF_AF2_SEER_SM12
 #if LF_AF2_SEER_ON
     const bool wantSpAf2 = seerAf2Job && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && pass < sparseEnd;
-    if (graph && fl90::SPARSE_PASS != wantSpAf2) {
-      CK(cudaGraphExecDestroy(graph)); graph = nullptr; SLOT_CAPTURED.clear();
-    }
-    fl90::SPARSE_PASS = wantSpAf2;
-    fl90::SEER_READY = false;
+#else
+    constexpr bool wantSpAf2 = false;
 #endif
 #if LF_AF2_SEER_SM12
     const bool wantSpSm12 = seerSm12Job && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && pass < sparseEndSm12;
-    if (graph && fl90::SPARSE_PASS != wantSpSm12) {
+#else
+    constexpr bool wantSpSm12 = false;
+#endif
+    const bool wantSp = wantSpAf2 || wantSpSm12;
+    if (graph && fl90::SPARSE_PASS != wantSp) {
       CK(cudaGraphExecDestroy(graph)); graph = nullptr; SLOT_CAPTURED.clear();
     }
-    fl90::SPARSE_PASS = wantSpSm12;
+    fl90::SPARSE_PASS = wantSp;
     fl90::SEER_READY = false;
 #endif
 #if defined(LF_AF2_SP80) && LF_AF2_SP80
