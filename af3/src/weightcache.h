@@ -1,6 +1,7 @@
 // Pure-C++ weight cache validation and single-walk metadata retention for af3-any-model blobs and companion .lm.npz.
 // Included by af3/src/common.cuh and directly testable on CPU without CUDA headers.
 #pragma once
+#include "host_once.h"
 
 #include <algorithm>
 #include <cerrno>
