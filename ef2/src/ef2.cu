@@ -1129,14 +1129,20 @@ static int foldMain(int argc, char** argv) {
       if (!argv[i][22]) { fprintf(stderr, "--load-pair-embedding requires a path\n"); return 1; }
       loadPairPath = argv[i] + 22;
     }
-    else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
+    else if (!strncmp(argv[i], "--out=", 6)) {
+      if (!argv[i][6]) { fprintf(stderr, "--out requires a path\n"); return 1; }
+      out = argv[i] + 6;
+    }
     else if (!strcmp(argv[i], "--f32")) {}   // (above)
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;     // start up while the input is still being exported
     else if (!strcmp(argv[i], "--wait-input=0")) waitInput = waitForever = true;   // ...with no timeout (the standalone mode: its own featuriser)
     else if (!strncmp(argv[i], "--warm=", 7)) warmShape = argv[i] + 7;    // T,A: fold a synthetic input of that size meanwhile
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--detach-output")) DETACH = true;
-    else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;   // stream the trunk's contacts and the sampler's frames
+    else if (!strncmp(argv[i], "--frames=", 9)) {   // stream the trunk's contacts and the sampler's frames
+      if (!argv[i][9]) { fprintf(stderr, "--frames requires a directory\n"); return 1; }
+      FRAMES_DIR = argv[i] + 9;
+    }
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!lf::seedFlag(argv[i] + 7, seed)) return 1; seedGiven = true; }
     else if (!strncmp(argv[i], "--steps=", 8)) { if (!lf::intFlag("--steps", argv[i] + 8, sampler.steps, 1, 100000)) return 1; stepsGiven = true; }
     else if (!strncmp(argv[i], "--samples=", 10)) { if (!samplesFlag(argv[i] + 10, samples)) return 1; }
@@ -1342,7 +1348,10 @@ static int foldMain(int argc, char** argv) {
       Opts j = o; j.dir = input; j.out = "fold.pdb"; FRAMES_DIR.clear(); INPUTS_HALF_WINDOW = window0; EF2_MSA_DRAW = draw0;
       bool jobDefaults = false, jobPasses = false;
       for (auto& f : flags) {
-        if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
+        if (!f.compare(0, 6, "--out=")) {
+          if (f.size() == 6) { fprintf(stderr, "--out requires a path\n"); return 1; }
+          j.out = f.substr(6);
+        }
         else if (!f.compare(0, 7, "--seed=")) { if (!lf::seedFlag(f.c_str() + 7, j.seed)) return 1; j.seedGiven = true; }
         else if (!f.compare(0, 8, "--steps=")) { if (!lf::intFlag("--steps", f.c_str() + 8, j.sampler.steps, 1, 100000)) return 1; j.stepsGiven = true; }
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, j.samples)) return 1; }
@@ -1353,7 +1362,10 @@ static int foldMain(int argc, char** argv) {
         }
         else if (int r = j.options.flag(f)) { if (r < 0) return 1; }
         else if (int r = samplerFlag(f.c_str(), j.sampler)) { if (r < 0) return 1; }
-        else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
+        else if (!f.compare(0, 9, "--frames=")) {
+          if (f.size() == 9) { fprintf(stderr, "--frames requires a directory\n"); return 1; }
+          FRAMES_DIR = f.substr(9);
+        }
         else if (int r = inputsWindowFlag(f.c_str())) { if (r < 0) return 1; }
         else if (int r = msaDrawFlag(f.c_str())) { if (r < 0) return 1; }
         else if (f == "--save-embeddings") j.saveEmbeddings = true;
