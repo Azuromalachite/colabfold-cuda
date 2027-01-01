@@ -395,3 +395,15 @@ that the counter can fire on a known case. Time uninstrumented builds.
   saw matching embeddings on the same GPU family with three requests for
   a V100-only path. The new kernel ran zero times. This checked fallback.
   The active path still needed a V100.
+
+### Which revisions ran the check?
+
+Report which builds ran the same input. In [HOMIE’s check of C++ #764](https://github.com/sokrypton/colabfold-cpp/pull/764#issuecomment-8286018953),
+three implementations agreed in four rounding modes. The test needed a
+new hook, so the comparison covered only the candidate. In [C++ #765](https://github.com/sokrypton/colabfold-cpp/pull/765#issuecomment-8285935902),
+the same test also ran on the parent.
+
+To compare outputs with the parent, apply just the test hook to that tree
+and show the diff, or compare against a saved parent output or digest.
+Record the revision, input and settings that produced the reference.
+A speed comparison still needs timings from both builds on the same work.
