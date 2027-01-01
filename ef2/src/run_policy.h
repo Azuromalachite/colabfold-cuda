@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 
 namespace ef2_policy {
 
@@ -21,6 +22,14 @@ inline int resolveTrunkPasses(int requestedPasses, bool oracleCheck, bool warm,
   if (requestedPasses > 0) return requestedPasses;
   if (oracleCheck || !parcae) return hasMetaLoops ? metaLoops + 1 : 4;
   return RUN_DEFAULT_PASSES;
+}
+
+// True when a candidate sample's ranking score should replace the current best.
+// Any finite score beats a non-finite (NaN/Inf) score; ties keep the earlier sample.
+inline bool betterRankScore(double candidate, double current) {
+  if (!std::isfinite(candidate)) return false;
+  if (!std::isfinite(current)) return true;
+  return candidate > current;
 }
 
 }  // namespace ef2_policy

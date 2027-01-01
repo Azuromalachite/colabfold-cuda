@@ -1028,7 +1028,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
         writeConfidences(native(sampleOut(k)), T, *held, contactText, outFt, "", detail);
       });
     }
-    if (k == 0 || rankScore(c) > rankScore(*bestConf)) { bestConf = held; best = k; }
+    if (!bestConf || ef2_policy::betterRankScore(rankScore(c), rankScore(*bestConf))) { bestConf = held; best = k; }
   };
   if (split) {                          // (several GPUs: the head sharded as the trunk is - mgtrunk.cuh - then the others leave)
     unparkShareEf2(T, C, shareKept);
@@ -1057,9 +1057,11 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   } else {
   if (NSAMP > 1) {
     written();
-    conf = std::move(*bestConf);
-    say("best: sample %d\n", best);
-    if (best) coords = moreCoords[best - 1];
+    if (bestConf) {
+      conf = std::move(*bestConf);
+      say("best: sample %d\n", best);
+      if (best) coords = moreCoords[best - 1];
+    }
   }
   mem("confidence");
   say("confidence %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
