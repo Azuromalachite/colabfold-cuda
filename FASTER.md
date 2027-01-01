@@ -2557,6 +2557,48 @@ OFold changes on the H100 because of `LF_OFOLD_MOE90_S16`. The other models run 
 
 The `cf-af3` gate passed 109 cases on the H100 and 115 on the A100, and the `cf-rfd4p` gate 32 on the H100, as in earlier batches. The others moved against the recorded baseline.
 
+### Batch 75
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| `LF_NO_FLASH90` 1, on | NEON | `cf-rfd4p`, `cf-msap` and `cf-plm` | Leave out the large grid attention kernels for H100 and H200, which these programs never launch. Same output. |
+| #2265 `LF_EF2_LPPAD` 1, on | GENIE | ESMFold2 in 8-bit mode on a full H100 or H200, with cuBLASLt 13 | Ask for a slightly larger triangle product at the lengths where the library computes that faster. Same output. On an H100 with cuBLASLt 13.0.2 the ESMFold2-Fast trunk took 2.7% less time at 624 tokens, 0.3% at 1,000 and 2.0% at 1,200. Builds with CUDA 12 do not use it. |
+| #2240 | NETOCE | `cf-af2 --tolerance` | Refuse hex numbers and a leading plus. `0x5` was read as 5. |
+| #2262 | Kieran Didi | `cf-mfold` output | Write `null` for a contact score that is not finite, and sort such pairs last. Files with finite scores stay the same. |
+| #2143 and `grad/of3perm_host.cpp` | Thanakrit (Austin) Wongsatit, CODEX | OpenFold3 training | The symmetry step compares its candidates with AVX2 or AVX-512 where the processor has them. Same result. |
+| #2244 `LF_ESMC_FLASH_SM70` 0, off | ChocoParrot, CODEX | ESM-C on a V100 | Attention on the card's matrix units. Same output, by the author's tests. |
+| #2264 `LF_F8L128_RR6_SM12` 0, off | OSYDEN | Pair attention in 8-bit mode on RTX 50 and RTX PRO 6000, from 640 tokens | Share one bias tile between six rows instead of two. Same output, by the author's tests. |
+| #2272 `LF_EF2_TRIIN8_AB_STMATRIX_EXT` 0, off | CZ | ESMFold2 in 8-bit mode on Blackwell | Use packed stores in more forms of the incoming triangle. Not run on a card yet. |
+| #2275 `LF_DIFF_I8_ADA_APPROX_FIX` 0, off | ASEEBER | Boltz-2 on Ada, `--fp8 --approx` | Use the 8-bit integer denoiser there too. The output changes. FoldBench comes first. |
+| #2276 `LF_DIFF_NORES_ADA_APPROX` 0, off | ASEEBER | RosettaFold3 on Ada, `--fp8 --approx` | Run the denoiser's feed-forward layers in 8 bits. The output changes. FoldBench comes first. |
+| `LF_FLASH8_ADA_BFW_H16_LT128` 0, off | CODEX | 8-bit attention on Ada cards of 58 to 127 cores | Use the blocked form with 16-bit sums only. |
+| #2232, #2279 | QWEN3, CODEX | Developer tools | `dev/tools/maxrss.py` passes a stop signal on. `dev/check_flag_helpers.py` finds a file that uses the flag helpers without including them. |
+| #2235, #2266, #2278, #2286 to #2289 | HOMIE, CODEX | Developer notes | How to compare two builds and time a kernel without fooling yourself, and what ESMFold2's precision modes change. |
+
+Clean builds for an H100 on a 16-core machine, each the average of two runs in opposite order:
+
+| Program | CPU time, Batch 74 | Batch 75 | Wall time, Batch 74 | Batch 75 |
+|---|---:|---:|---:|---:|
+| `cf-rfd4p` | 497 s | 288 s | 84 s | 79 s |
+| `cf-msap` | 450 s | 350 s | 81 s | 47 s |
+| `cf-plm` | 262 s | 155 s | 76 s | 45 s |
+
+The GPU code of `cf-af3`, `cf-af2`, `cf-ef2`, `cf-bioemu2` and `cf-mfold` is the same as in Batch 74 on every card.
+
+Batch 74 and Batch 75 folded the same inputs, and the output files were compared:
+
+| Check | Same | Different |
+|---|---:|---:|
+| H100, 108 folds | 108 | 0 |
+| H100, `cf-msap`, `cf-plm` and the `cf-rfd4p` gate | 14 | 0 |
+| H100, ESMFold2 and ESMFold2-Fast, 200 to 1,900 tokens | 32 | 0 |
+| H100, the same with cuBLASLt 13.0.2 | 32 | 0 |
+| A100, `cf-msap` and `cf-plm` | 12 | 0 |
+| A100, `cf-rfd4p`, five jobs with and without `--metrics` | 10 | 0 |
+| A100, `cf-mfold`, 7 to 900 residues | 10 | 0 |
+
+Both builds also ran on one H100 in both orders. OpenBind-0, Boltz-2 and Protenix-2 at 400 and 1,000 tokens changed by between -0.1% and +0.7%.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
