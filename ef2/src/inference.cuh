@@ -2,6 +2,7 @@
 // no request changes the loaded checkpoint or the defaults for the next one.
 #pragma once
 #include "../../cpp/featurise/confidence_mode.h"
+#include "../../cpp/featurise/run_flags.h"   // lf::detail::parseNonNegativeDouble, used below
 #include <cerrno>
 #include <charconv>
 #include <cmath>

@@ -41,6 +41,27 @@ int main() {{
   assert(explicit_off.flag("--lm-dropout=0") == 1);
   assert(std::fabs(explicit_off.resolvedLmDropout(true, 0.25, 0.3) - 0.0) < 1e-12);
 
+  // The upper bound is the one the call site carries, not run_flags.h: intFlag takes a
+  // `most` and doubleFlag does not.  Pin it here, on both sides.
+  InferenceOptions at_one;
+  assert(at_one.flag("--lm-dropout=1") == 1);
+  assert(std::fabs(at_one.resolvedLmDropout(true, 0.25, 0.3) - 1.0) < 1e-12);
+  InferenceOptions past_one;
+  assert(past_one.flag("--lm-dropout=1.0000001") == -1);
+
+  // A malformed rate is refused.  0x1 is the one that used to be taken, as 1.0.
+  InferenceOptions malformed;
+  assert(malformed.flag("--lm-dropout=0x1") == -1);
+  assert(malformed.flag("--lm-mask-rate= 0.5") == -1);
+  assert(malformed.flag("--msa-column-mask-rate=+0.5") == -1);
+
+  // A refusal leaves the previous value intact: the flag that fails must not have
+  // written anything on its way out.
+  InferenceOptions kept;
+  assert(kept.flag("--lm-dropout=0.2") == 1);
+  assert(kept.flag("--lm-dropout=0x9") == -1);
+  assert(std::fabs(kept.resolvedLmDropout(true, 0.25, 0.3) - 0.2) < 1e-12);
+
   // --defaults pass count: 0 (checkpoint meta/loops+1 = 4) for !parcae, 21 for parcae
   assert(resolvedDefaultPasses(0, true, false, 21) == 0);
   assert(resolvedDefaultPasses(0, true, true, 21) == 21);
