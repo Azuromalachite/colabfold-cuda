@@ -139,11 +139,7 @@ TOUT90_HOT_LIST(TOUT90_HOT_EXTERN)
 
 #if !defined(LF_TOUT90_HOT)   // (the dispatch: tout90_tu.cu's only)
 void tu_launchTout(int R, int NST, const Params& p, int sms, cudaStream_t stream) {
-#if LF_AF2_ONLY_ON
-  (void)R; (void)NST; (void)p; (void)sms; (void)stream;
-  fprintf(stderr, "tout90: ungated tu_launchTout unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
-  std::exit(1);
-#else
+  // (cf-af2 --use-dropout comes here: its update goes to a buffer of its own, which the gated form does not take)
   if (R == 2 && NST == 2) {
     using LY = Lay<2, 2>;
     static LF_TLS bool a = false;
@@ -155,7 +151,6 @@ void tu_launchTout(int R, int NST, const Params& p, int sms, cudaStream_t stream
     lf_tu::setSmemOnce((tout90K<4, 1>), a, (size_t)LY::SMEM, "tout90::tout90K<4,1>");
     tout90K<4, 1><<<(unsigned)std::min((p.tiles + 3) / 4, sms), LY::NTHR, LY::SMEM, stream>>>(p);
   }
-#endif
 }
 
 void tu_launchToutG(int R, int NST, bool fold, const ParamsG& p, int sms, cudaStream_t stream, bool usePdl) {
