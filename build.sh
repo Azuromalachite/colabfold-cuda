@@ -65,7 +65,7 @@ models_omit=""; models_widths=""
 if [ -n "$models" ]; then
   case " ${ports[*]-af3} " in *" af3 "*) ;; *) echo "--models= is for cf-af3: name af3 too" >&2; exit 1 ;; esac
   command -v python3 >/dev/null || { echo "--models= needs python3" >&2; exit 1; }
-  models="$(tr -s ', ' ' ' <<< "$models")"; models="${models# }"; models="${models% }"
+  models="$(tr -s ',[:space:]' ' ' <<< "$models")"; models="${models# }"; models="${models% }"
   models_widths="$(python3 "$here/dev/model_build.py" widths "$models")" || exit 1
   models_omit="$(python3 "$here/dev/model_build.py" units "$models")" || exit 1
 fi

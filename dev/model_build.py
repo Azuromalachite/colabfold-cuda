@@ -41,7 +41,10 @@ UNITS = {
 }
 
 # (launchers that a header shared with other files defines for the file)
-LAUNCHERS = {'gout90_bias_tu.cu': 'tu_launchGoutTransBias tu_launchGoutTransBothBias', 'gout90_gin_bias_tu.cu': 'tu_launchGoutGinBias'}
+LAUNCHERS = {
+    'gout90_bias_tu.cu': 'namespace gout90 { tu_launchGoutTransBias( tu_launchGoutTransBothBias( }',
+    'gout90_gin_bias_tu.cu': 'namespace gout90 { tu_launchGoutGinBias( }',
+}
 
 # The kernels whose template argument number i is the width of the pair track they read or write. A kernel missing here stays.
 PAIR_ARG = {
@@ -96,32 +99,38 @@ def filter_forms(text, kept):
     return ''.join(l for l in text.splitlines(True) if keep_form(l, kept))
 
 
-def _omitted_text(names, root):
-    """The files this build leaves out and the headers of their own they include: where a missing launcher has to be named."""
+def _omitted_texts(names, root):
+    """Each file this build leaves out, with the headers of its own that it includes: where a missing launcher has to be defined."""
     src = os.path.join(root, 'af3', 'src')
-    text = []
+    texts = []
     for u in units(names):
         p = os.path.join(src, u)
         if not os.path.exists(p):
             continue
-        t = open(p, errors='replace').read()
-        text += [t, LAUNCHERS.get(u, '')]
+        with open(p, errors='replace') as f:
+            t = f.read()
+        text = [t, LAUNCHERS.get(u, '')]
         stem = re.sub(r'(_many|_wide)?(_tu)?\.cu$', '', u)
         for h in re.findall(r'^\s*#\s*include\s+"([^"]+)"', t, re.M):
             q = os.path.join(src, h)
             if os.path.basename(h).startswith(stem) and os.path.exists(q):
-                text.append(open(q, errors='replace').read())
-    return '\n'.join(text)
+                with open(q, errors='replace') as f:
+                    text.append(f.read())
+        texts.append('\n'.join(text))
+    return texts
 
 
 def expected(plain, names, omitted):
-    """True for a kernel of a width this build has not, or a function of a file it leaves out."""
+    """True for a kernel of a width this build has not, or a function of a file it leaves out, by its namespace and name."""
     head = re.sub(r'^void ', '', plain)
     m = re.match(r'([\w:]+)<([^()]*)>\(', head)
     if m and m[1] in PAIR_ARG:
         return not keep_form(f'template __global__ void {head}', widths(names))
-    last = re.match(r'(?:[\w:]+::)?(\w+)', re.sub(r'<.*', '', head.split('(')[0]))
-    return bool(last) and re.search(r'\b%s\b' % last[1], omitted) is not None
+    path = re.sub(r'<.*', '', head.split('(')[0]).split('::')
+    if not all(re.fullmatch(r'\w+', x) for x in path):
+        return False
+    return any(re.search(r'\b%s\s*\(' % path[-1], t) and all(re.search(r'\bnamespace\s+(\w+::)*%s\b' % n, t) for n in path[:-1])
+               for t in omitted)
 
 
 def stubs(names, log, out, root):
@@ -130,7 +139,7 @@ def stubs(names, log, out, root):
     syms = sorted(set(re.findall(r'undefined (?:reference to|symbol:?) [`\']?(_Z[\w.$]+)', text)))
     other = sorted(set(re.findall(r'undefined (?:reference to|symbol:?) [`\']?(?!_Z)([\w.$@]+)', text)))
     plain = subprocess.run(['c++filt'], input='\n'.join(syms), capture_output=True, text=True, check=True).stdout.splitlines() if syms else []
-    omitted = _omitted_text(names, root)
+    omitted = _omitted_texts(names, root)
     data = [p for p in plain if '(' not in p or not expected(p, names, omitted)]      # (a variable cannot be replaced by a stop)
     if not syms or other or data:
         print('the link failed for another reason' if not syms and not other else 'missing, and not left out on purpose: ' + ', '.join((other + data)[:5]), file=sys.stderr)

@@ -88,6 +88,9 @@ class ModelBuild(unittest.TestCase):
     def test_an_unrelated_function_or_a_variable_is_an_error(self):
         self.assertEqual(self.stubs(['_Z13notOneOfThesev'])[0], 1)
         self.assertEqual(self.stubs(['_ZN6ginw903fooE'])[0], 1)
+        # (glu256_80_tu.cu, left out, has a ready() of its own)
+        self.assertEqual(self.stubs(['_ZN9glu256_805readyEv'])[0], 0)
+        self.assertEqual(self.stubs(['_ZN14triin16_reg805readyEv'])[0], 1)
         self.assertEqual(self.stubs(['cublasLtCreate'])[0], 1)
         self.assertEqual(self.stubs([])[0], 1)
 
