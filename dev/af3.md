@@ -3545,3 +3545,38 @@ Two smaller instrument notes from the same day. A CIF carries `--out`'s basename
 `_entry.id`, so two folds written to different paths always differ: write both arms to one path, or
 normalise before hashing. And a package file's mtime is its build date, not its install date, which
 matters when dating a driver change against a run.
+
+## Which models a wide-pair option can reach, measured (2026-12-31)
+
+`gridin_wide_ada_host.cuh`'s `isWideC` decides what the wide Ada grid-in paths may touch:
+
+```cpp
+inline bool isWideC(int C) {
+  return C == 320 || C == 384 || C == 448 ||
+         ((LF_GRIDIN_WIDE_ADA >= 2 || LF_GRIDIN_WIDE_ADA_I8 >= 2) && (C == 256 || C == 512));
+}
+```
+
+So at level 1 the option exists only for 320, 384 and 448, and level 2 adds 256 and 512. That is a
+statement about the model's pair width rather than the card, and it decides before any kernel runs
+whether an arm can differ from its reference at all. Pair widths as they launch on a 128-SM RTX 4090,
+from profiles rather than from the weights:
+
+| model | pair width | the grid-in kernel that launches |
+|---|---:|---|
+| OpenBind-0 | 128 | `gp12::gridInP16K<true,true,true>` -- no `gridInFull*` at all |
+| Chai-1 | 256 | `gridIn16RegFused80K<256, __nv_bfloat16, ...>` |
+| Protenix-2 | 256 | `gridIn16RegFused80K<256, __nv_bfloat16, ...>` |
+| Mol-1 | 320 and 448 | `gridInFullE8F32K<320>`, `<448>` (RDK, 4090) |
+
+Read across that table before building an arm. **OpenBind-0 cannot exercise these options at any
+level**, and Chai-1 and Protenix-2 cannot at level 1, so a run of any of the three against a level-1
+reference produces identical bytes and a flat timing -- which reads as "the option does nothing on
+this card" and means "the option was never compiled in for this model". I spent two builds and about
+an hour of card time on exactly that, having put the same warning in three other notes first.
+
+Chai-1 and Protenix-2 sitting at 256 on a 16-bit fused path is also where level 2 would act, which is
+the reason to know the widths rather than only the predicate.
+
+Boltz-2 is untested here: it needs its own featurised input, and running it against another family's
+input loads but launches nothing comparable.
