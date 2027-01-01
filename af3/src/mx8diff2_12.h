@@ -47,8 +47,14 @@
 #ifndef LF_MX8DF2_APPROX_ALL_SM12
 #define LF_MX8DF2_APPROX_ALL_SM12 1  // the other models that take these projections in plain --fp8 keep them under --approx
 #endif
+#ifndef LF_BZ2_MX8_APPROX_SM12
+#define LF_BZ2_MX8_APPROX_SM12 0
+#endif
+#if LF_BZ2_MX8_APPROX_SM12 != 0 && LF_BZ2_MX8_APPROX_SM12 != 1
+#error "LF_BZ2_MX8_APPROX_SM12 must be 0 or 1"
+#endif
 #ifndef LF_BZ2_MX8DF2_SM12
-#define LF_BZ2_MX8DF2_SM12 0
+#define LF_BZ2_MX8DF2_SM12 LF_BZ2_MX8_APPROX_SM12
 #endif
 #if LF_MXFP8_DIFF2_SM12
 #include "h90_api.h"

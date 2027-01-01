@@ -83,6 +83,9 @@ inline bool warmApprox() {
   return ensureReady(ovf);
 }
 inline bool approxMode() {
+#if LF_BZ2_MX8_APPROX_SM12
+  if (BZ2_ON && NS < 2) return false;
+#endif
   // Preserve the existing Lt route for held groups. On overflow, stay on the
   // unquantized retry. Otherwise check the MX budget before dropping Lt or BF16.
   return !diffStep16() && APPROX_READY && !fl90::PV_HACC_HOLD &&
@@ -103,6 +106,9 @@ inline bool defaultEligible() {
 }
 
 inline bool active() {
+#if LF_BZ2_MX8_APPROX_SM12
+  if (BZ2_ON && NS < 2) return false;
+#endif
 #if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7)
   if (lfmath::allowApprox()) return !fl90::PV_HACC_OFF && approxMode();
 #endif
