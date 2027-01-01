@@ -196,6 +196,23 @@ For a replacement check, repeat the same experiment with the old condition
 to show what it missed. Start each run from a clean fixture. Confirm that a
 failure comes from the intended check and that the unchanged case still passes.
 
+### Is the intended check deciding the result?
+
+[HOMIE’s BioEmu2 comparison](https://github.com/sokrypton/colabfold-cuda/pull/2294#issuecomment-8285440242)
+used a 573-atom template. It stores an index in two decimal fields, with
+`index = 1000 * high + low`. The old reader accepted hexadecimal numbers.
+One example can hide that error.
+
+| High field | Low field | Old reader | Updated reader |
+| ---: | ---: | --- | --- |
+| `0x10` | `0` | Rejects 16,000 as out of range | Rejects the hexadecimal field |
+| `0` | `0x5` | Accepts index 5 and writes the wrong coordinates | Rejects the hexadecimal field |
+
+With the second input, the first output record matched the **sixth** record
+from the clean run. That identifies the wrong choice even though the program
+returned success. For a check like this, keep the value inside all the other
+limits and compare the output with a known record.
+
 ## Which kernels did the switch change?
 
 [HOMIE’s #2205](https://github.com/sokrypton/colabfold-cuda/pull/2205)
