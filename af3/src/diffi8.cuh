@@ -218,7 +218,7 @@ DI8_DEV void wht256_lane8_h2(uint4& u, int lane) {
 }
 
 // Cold FP32 Had256 fallback for extreme-magnitude (FP16 overflow), tiny (<1e-2), or non-finite rows.
-__device__ __noinline__ void quantRowHadF32Cold(const uint4* __restrict__ xr, int8_t* __restrict__ out8,
+static __device__ __noinline__ void quantRowHadF32Cold(const uint4* __restrict__ xr, int8_t* __restrict__ out8,
                                                 float* __restrict__ outSc, int row, int K, int lane) {
   const int n8 = K >> 3;
   float mx = 0.f, chk = 0.f;
