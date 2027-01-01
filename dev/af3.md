@@ -3643,7 +3643,7 @@ The new path handles it during normalization. [`launchFullImpl`](../af3/src/grid
 can split a chunk again to fit scratch space and can make an extra bias
 pass when the first outer chunk covers fewer than all rows.
 
-## Ada triangle products on Protenix-2 and Chai-1
+## Ada triangle products on Protenix-2, Chai-1 and OpenBind-0
 
 [HOMIE, #2204](https://github.com/sokrypton/colabfold-cuda/pull/2204) compared
 `LF_TRI_LIVE_PROD_SM89` off and on using a 450 W RTX 4090 with 128 SMs,
@@ -3658,11 +3658,17 @@ four on times to the sum of all four off times.
 | Protenix-2 | [8vyl](https://github.com/sokrypton/colabfold-cuda/pull/2142#issuecomment-8274779303) | 1,033 | −1.586%, −1.600% | −1.593% | Same bytes |
 | Protenix-2 | [8wt6](https://github.com/sokrypton/colabfold-cuda/pull/2142#issuecomment-8274999811) | 1,838 | −1.557%, −1.572% | −1.564% | Same bytes |
 | Chai-1 | [8g86](https://github.com/sokrypton/colabfold-cuda/pull/2142#issuecomment-8275320945) | 1,348 | +0.001%, −0.021% | −0.010% | Unreported |
+| OpenBind-0 | [8jgg](https://github.com/sokrypton/colabfold-cuda/pull/2142#issuecomment-8275454293) | 1,384 | +0.063%, +0.024% | +0.043% | Unreported |
 
 The Protenix-2 times cover the trunk. At 1,033 tokens the [largest memory reading](https://github.com/sokrypton/colabfold-cuda/pull/2142#issuecomment-8275061421)
 was 18,778 MiB on both arms, sampled every 0.5 s during the fold.
 Chai-1 used the ESM2 weights. Its two off times changed by +0.262% and
 −0.276% within the respective repetitions, larger than the apparent gain.
+For OpenBind-0 the off times drifted by +0.621% and +0.212% within the two
+repetitions. The [480 W measurements in #2142](https://github.com/sokrypton/colabfold-cuda/pull/2142)
+used 400 tokens and a different base. They give −0.04% total and +0.03%
+for the trunk. The runs cover different lengths. Width 128 excludes both
+from the 8-bit branch below.
 
 The switch acts on the triangle multiplication. The hidden units of the
 pair transition are counted separately. [liveunits.cuh](../af3/src/liveunits.cuh)

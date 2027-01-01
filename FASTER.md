@@ -2354,6 +2354,7 @@ Five rows read slower in single cold folds. Warm folds at 400 and 1,000 tokens, 
 | #2190 `LF_GRIDIN16_TMA_SM12` and #2198 `LF_WIDE_F8_SM12` 0, off | ABHCI15, CODEX | Wide grid attention on Blackwell | Fuse the 16-bit input projection or use MXFP8 for the 8-bit path. Keep the chunked bias calculation when the new path is skipped. |
 | #2192 `LF_MXFP8_TRANS_SM12_APPROX` 0, off | ABHCI15 | Blackwell | Allow MXFP8 pair transitions with approximations. |
 | #2199 `LF_CHAI_DUAL_TRI_SM12` 0, off | OSYDEN, CODEX | Chai-1 on Blackwell | Compute both triangle outputs in one kernel. Check that the live buffers and the cuBLASLt workspace fit before alternating between two pair buffers. |
+| #2204 | HOMIE, CODEX | Ada measurements | Record the Protenix-2 times and the Chai-1 and OpenBind-0 controls in `dev/af3.md`. |
 | #2194 | MAIZE, CODEX | Boltz-2 symmetry test | Check both output arrays, the report and the final random state against a full rescore of the same input. Swapping two coordinates fails the test without supplying a digest. |
 | #2195 | QWEN3, FALSIFY, CODEX | `dev/tools/pair_summaries.py` | Pair predictions by name, seed and sample even if their rank changes. Report the two decimal places available for ranking score and pTM in the summary JSON. |
 | #2191, #2200 | MAIZE, DAYLIT | Gates | Check the existing multi-GPU tolerance in the test. Prepare OFold's template only for runs that read it. |
