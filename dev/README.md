@@ -183,6 +183,25 @@ did this on one commit: the instruction streams matched, while 304 kernel
 names and 92 host symbols differed, all through the hashes in
 `_GLOBAL__N__<hex>` and `tmpxft_<hex>_<hex>`.
 
+**`git diff --name-status` tells you in advance whether `strings` will mislead you.** nvcc embeds
+its temp filename, which carries the translation unit's name, so a `strings` grep for a new
+kernel's TU finds a hit whether or not the kernel was built for your architecture:
+
+```
+tmpxft_001a269d_00000000-6_af2flash8_12_tu.cudafe1.cpp
+```
+
+Whether that hit is a trap depends on one letter in the diff:
+
+- **`A`** -- the TU is new, so the string appears on the head arm only. It reads exactly like an
+  architecture gate leaking, and it is not.
+- **`M`** -- the TU already existed, so **both arms carry the string** and the grep says nothing
+  either way.
+
+Checking a Blackwell-gated kernel from an sm_89 build, all three files were `M`, so the hit was on
+both arms. Read the name-status before the grep and you know which case you are in; read it after
+and you have already written the finding.
+
 A symbol can also name a stub. In [one two-image build](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8280342672),
 three `glu90UpK128K` variants each had 16 instructions on sm_80 and 736 to
 760 on sm_90a. Check the body in the image for the card you measured.
