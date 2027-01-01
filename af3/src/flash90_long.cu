@@ -51,6 +51,10 @@ static void setSmemOnce(K kernel, bool& ready, size_t bytes) {
 #ifndef LF_FLASH90_LONG_RCP
 #define LF_FLASH90_LONG_RCP 1
 #endif
+// Opt-in 4x2 fallback unification: collapses FP32 overflow fallbacks (64->4) while leaving all 16 active HACC_PV=true forms bit-identical (80->20 forms, default 0).
+#ifndef LF_FL90_4X2_UNIFIED
+#define LF_FL90_4X2_UNIFIED 0
+#endif
 
 #if LF_FLASH90_LONG_RCP
 // Host-precomputed unsigned reciprocals for division-free itemAt in 4x2 / 4x3 streaming kernels
@@ -194,6 +198,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
     if (item >= p.items) return false;
     const uint32_t grp = __umulhi((uint32_t)item + 1u, div.invQ);
     const int qi = item - (int)grp * qtp;
+#if LF_FL90_4X2_UNIFIED
+    if constexpr (!HACC_PV) {
+      if (p.rowHeads) {
+        const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, div.invH);
+        h = (int)grp - rg * heads;
+        row0 = rg * 4;
+      } else {
+        h = (int)__umulhi(grp + 1u, div.invRg);
+        row0 = ((int)grp - h * rg4) * 4;
+      }
+    } else if constexpr (ROW_HEADS) {
+      const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, div.invH);
+      h = (int)grp - rg * heads;
+      row0 = rg * 4;
+    } else {
+      h = (int)__umulhi(grp + 1u, div.invRg);
+      row0 = ((int)grp - h * rg4) * 4;
+    }
+#else
     if constexpr (ROW_HEADS) {
       const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, div.invH);
       h = (int)grp - rg * heads;
@@ -202,6 +225,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       h = (int)__umulhi(grp + 1u, div.invRg);
       row0 = ((int)grp - h * rg4) * 4;
     }
+#endif
     q0 = qi * (2 * BQ);
     return true;
   };
@@ -217,6 +241,33 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
                 : (((int)blockIdx.x + k * (soloMode == 2 ? 1 : 3)) % G);
     const int item = b + k * G;
     if (item >= p.items) return false;
+#if LF_FL90_4X2_UNIFIED
+    if constexpr (!HACC_PV) {
+      if (p.rowHeads) {
+        const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
+        h = rem / qtp;
+        q0 = (rem - h * qtp) * (2 * BQ);
+        row0 = rg * 4;
+      } else {
+        const int hq = rg4 * qtp;
+        h = item / hq;
+        const int rem = item - h * hq, rg = rem / qtp;
+        q0 = (rem - rg * qtp) * (2 * BQ);
+        row0 = rg * 4;
+      }
+    } else if constexpr (ROW_HEADS) {
+      const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
+      h = rem / qtp;
+      q0 = (rem - h * qtp) * (2 * BQ);
+      row0 = rg * 4;
+    } else {
+      const int hq = rg4 * qtp;
+      h = item / hq;
+      const int rem = item - h * hq, rg = rem / qtp;
+      q0 = (rem - rg * qtp) * (2 * BQ);
+      row0 = rg * 4;
+    }
+#else
     if constexpr (ROW_HEADS) {
       const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
       h = rem / qtp;
@@ -229,6 +280,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       q0 = (rem - rg * qtp) * (2 * BQ);
       row0 = rg * 4;
     }
+#endif
     return true;
   };
 #endif
@@ -368,7 +420,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       }
     };
     constexpr auto W64 = std::integral_constant<int, 64>{};
-    constexpr auto WL  = std::integral_constant<int, LAST>{};
+    constexpr int LAST_W = (LAST == 0) ? 64 : LAST;
+    constexpr auto WL  = std::integral_constant<int, LAST_W>{};
     if constexpr (ODD_SOLO) {
       if (q0 + BQ >= n) {
         scaleQTile(q0Off);
@@ -393,8 +446,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
           if constexpr (N >= 64) loadB(12, bBase3 + bStg);
           if constexpr (IS_LAST) {
             const int baseJ = t * BK + 2 * tig;
+            constexpr int NB0 = (LAST == 0) ? 0 : (N / 8 - 2);
 #pragma unroll
-            for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
+            for (int nb = NB0; nb < N / 8; ++nb) {
               const int j = baseJ + nb * 8;
               if (j + 1 >= n) {
                 if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
@@ -544,8 +598,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
       if constexpr (N >= 64) loadB(12, bBase3 + bStg);
       if constexpr (IS_LAST) {
         const int baseJ = t * BK + 2 * tig;
+        constexpr int NB0 = (LAST == 0) ? 0 : (N / 8 - 2);
 #pragma unroll
-        for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
+        for (int nb = NB0; nb < N / 8; ++nb) {
           const int j = baseJ + nb * 8;
           if (j + 1 >= n) {
             if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
@@ -692,6 +747,53 @@ bool launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
   ItemDiv4x div{};
   if (!buildItemDiv4x(p, sms, qtp, sm, false, div)) return false;
 #endif
+#if LF_FL90_4X2_UNIFIED
+  auto goU = [&](auto lastTag, auto efTag, auto soloTag, auto haccTag) {
+    constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
+    constexpr bool SOLO = decltype(soloTag)::value, HA = decltype(haccTag)::value;
+    auto kernel = streamRows16_4x2K<L, true, EF, SOLO, HA>;
+    static thread_local bool ready = false;
+    setSmemOnce(kernel, ready, SMEM);
+    if constexpr (!HA) {
+      Params pr = p;
+      pr.rowHeads = rowHeads;
+#if LF_FLASH90_LONG_RCP
+      launchPdlDiv(kernel, dim3((unsigned)std::min(pr.items, sms)), dim3(640), SMEM, pr, div, stream, usePdl);
+#else
+      launchPdl(kernel, dim3((unsigned)std::min(pr.items, sms)), dim3(640), SMEM, pr, stream, usePdl);
+#endif
+    } else {
+#if LF_FLASH90_LONG_RCP
+      launchPdlDiv(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, div, stream, usePdl);
+#else
+      launchPdl(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
+#endif
+    }
+  };
+  constexpr int EF_NOHACC = (s16EfEnv >= 0) ? s16EfEnv : 14;
+  if (flHacc) {
+    if (!rowHeads) {
+      fprintf(stderr, "flash90_long: unreachable 16b 4x2 hacc with rowHeads=false (n=%d)\n", p.n);
+      exit(1);
+    }
+    auto goH = [&](auto lastTag, auto soloTag) {
+      if (p.approx) goU(lastTag, std::integral_constant<int, 18>{}, soloTag, std::true_type{});
+      else          goU(lastTag, std::integral_constant<int, 0>{},  soloTag, std::true_type{});
+    };
+    auto goHSolo = [&](auto lastTag) {
+      if (oddSolo) goH(lastTag, std::true_type{});
+      else         goH(lastTag, std::false_type{});
+    };
+    if (last <= 16)      goHSolo(std::integral_constant<int, 16>{});
+    else if (last <= 32) goHSolo(std::integral_constant<int, 32>{});
+    else if (last <= 48) goHSolo(std::integral_constant<int, 48>{});
+    else                 goHSolo(std::integral_constant<int, BK>{});
+  } else {
+    if (p.approx) goU(std::integral_constant<int, 0>{}, std::integral_constant<int, EF_NOHACC>{}, std::true_type{}, std::false_type{});
+    else          goU(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{},         std::true_type{}, std::false_type{});
+  }
+  return true;
+#else
   auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
     constexpr bool RH = decltype(rhTag)::value, SOLO = decltype(soloTag)::value, HA = decltype(haccTag)::value;
@@ -735,6 +837,7 @@ bool launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
   else if (last <= 48) goSolo(std::integral_constant<int, 48>{});
   else                 goSolo(std::integral_constant<int, BK>{});
   return true;
+#endif
 }
 #endif  // FL90_LONG_PART == 1
 
@@ -792,6 +895,25 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
     if (item >= p.items) return false;
     const uint32_t grp = __umulhi((uint32_t)item + 1u, div.invQ);
     const int qi = item - (int)grp * qtp;
+#if LF_FL90_4X2_UNIFIED
+    if constexpr (!HACC_PV) {
+      if (p.rowHeads) {
+        const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, div.invH);
+        h = (int)grp - rg * heads;
+        row0 = rg * 4;
+      } else {
+        h = (int)__umulhi(grp + 1u, div.invRg);
+        row0 = ((int)grp - h * rg4) * 4;
+      }
+    } else if constexpr (ROW_HEADS) {
+      const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, div.invH);
+      h = (int)grp - rg * heads;
+      row0 = rg * 4;
+    } else {
+      h = (int)__umulhi(grp + 1u, div.invRg);
+      row0 = ((int)grp - h * rg4) * 4;
+    }
+#else
     if constexpr (ROW_HEADS) {
       const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, div.invH);
       h = (int)grp - rg * heads;
@@ -800,6 +922,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
       h = (int)__umulhi(grp + 1u, div.invRg);
       row0 = ((int)grp - h * rg4) * 4;
     }
+#endif
     q0 = qi * (2 * BQ);
     return true;
   };
@@ -815,6 +938,33 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
                 : (((int)blockIdx.x + k * (soloMode == 2 ? 1 : 3)) % G);
     const int item = b + k * G;
     if (item >= p.items) return false;
+#if LF_FL90_4X2_UNIFIED
+    if constexpr (!HACC_PV) {
+      if (p.rowHeads) {
+        const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
+        h = rem / qtp;
+        q0 = (rem - h * qtp) * (2 * BQ);
+        row0 = rg * 4;
+      } else {
+        const int hq = rg4 * qtp;
+        h = item / hq;
+        const int rem = item - h * hq, rg = rem / qtp;
+        q0 = (rem - rg * qtp) * (2 * BQ);
+        row0 = rg * 4;
+      }
+    } else if constexpr (ROW_HEADS) {
+      const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
+      h = rem / qtp;
+      q0 = (rem - h * qtp) * (2 * BQ);
+      row0 = rg * 4;
+    } else {
+      const int hq = rg4 * qtp;
+      h = item / hq;
+      const int rem = item - h * hq, rg = rem / qtp;
+      q0 = (rem - rg * qtp) * (2 * BQ);
+      row0 = rg * 4;
+    }
+#else
     if constexpr (ROW_HEADS) {
       const int rg = item / (heads * qtp), rem = item - rg * (heads * qtp);
       h = rem / qtp;
@@ -827,6 +977,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
       q0 = (rem - rg * qtp) * (2 * BQ);
       row0 = rg * 4;
     }
+#endif
     return true;
   };
 #endif
@@ -945,7 +1096,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
       }
     };
     constexpr auto W64 = std::integral_constant<int, 64>{};
-    constexpr auto WL  = std::integral_constant<int, LAST>{};
+    constexpr int LAST_W = (LAST == 0) ? 64 : LAST;
+    constexpr auto WL  = std::integral_constant<int, LAST_W>{};
     if constexpr (ODD_SOLO) {
       if (q0 + BQ >= n) {
         const uint64_t qd0 = desc32(q0Addr);
@@ -967,8 +1119,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
           if constexpr (N >= 64) loadB(12, bBase3 + bStg);
           if constexpr (IS_LAST) {
             const int baseJ = t * BK + 2 * tig;
+            constexpr int NB0 = (LAST == 0) ? 0 : (N / 8 - 2);
 #pragma unroll
-            for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
+            for (int nb = NB0; nb < N / 8; ++nb) {
               const int j = baseJ + nb * 8;
               if (j + 1 >= n) {
                 if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
@@ -1111,8 +1264,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
       if constexpr (N >= 64) loadB(12, bBase3 + bStg);
       if constexpr (IS_LAST) {
         const int baseJ = t * BK + 2 * tig;
+        constexpr int NB0 = (LAST == 0) ? 0 : (N / 8 - 2);
 #pragma unroll
-        for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
+        for (int nb = NB0; nb < N / 8; ++nb) {
           const int j = baseJ + nb * 8;
           if (j + 1 >= n) {
             if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
@@ -1260,6 +1414,25 @@ bool launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
   ItemDiv4x div{};
   if (!buildItemDiv4x(p, sms, qtp, sm, false, div)) return false;
 #endif
+#if LF_FL90_4X2_UNIFIED
+  Params pr = p;
+  pr.rowHeads = rowHeads;
+  auto goU8 = [&](auto efTag) {
+    constexpr int EF = decltype(efTag)::value;
+    auto kernel = streamRows8_4x2K<0, true, EF, true, false>;
+    static thread_local bool ready = false;
+    setSmemOnce(kernel, ready, SMEM);
+#if LF_FLASH90_LONG_RCP
+    launchPdlDiv(kernel, dim3((unsigned)std::min(pr.items, sms)), dim3(640), SMEM, pr, div, stream, usePdl);
+#else
+    launchPdl(kernel, dim3((unsigned)std::min(pr.items, sms)), dim3(640), SMEM, pr, stream, usePdl);
+#endif
+  };
+  constexpr int EF_NOHACC = (s8EfEnv >= 0) ? s8EfEnv : 14;
+  if (p.approx) goU8(std::integral_constant<int, EF_NOHACC>{});
+  else          goU8(std::integral_constant<int, 0>{});
+  return true;
+#else
   auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
     constexpr bool RH = decltype(rhTag)::value, SOLO = decltype(soloTag)::value;
@@ -1290,6 +1463,7 @@ bool launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
   else if (last <= 48) goSolo(std::integral_constant<int, 48>{});
   else                 goSolo(std::integral_constant<int, BK>{});
   return true;
+#endif
 }
 #endif  // FL90_LONG_PART == 2
 
