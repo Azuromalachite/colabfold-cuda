@@ -16,12 +16,8 @@ template __global__ void tk90::tok90K<1, 4, 2, true, false, false, false, false>
 template __global__ void tk90::tok90K<1, 4, 2, true, false, false, true, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90K<2, 4, 1, false, false, false, false, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90K<2, 4, 1, false, false, false, true, false>(const __grid_constant__ tk90::Params);
-template __global__ void tk90::tok90K<2, 4, 1, false, false, true, false, false>(const __grid_constant__ tk90::Params);
-template __global__ void tk90::tok90K<2, 4, 1, false, false, true, true, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90K<2, 4, 1, true, false, false, false, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90K<2, 4, 1, true, false, false, true, false>(const __grid_constant__ tk90::Params);
-template __global__ void tk90::tok90K<2, 4, 1, true, false, true, false, false>(const __grid_constant__ tk90::Params);
-template __global__ void tk90::tok90K<2, 4, 1, true, false, true, true, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90_5wgK<false, 32, false, false, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90_5wgK<false, 32, false, false, true>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90_5wgK<false, 32, true, false, false>(const __grid_constant__ tk90::Params);
