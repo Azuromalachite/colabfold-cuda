@@ -3709,3 +3709,40 @@ reused. Zero selects INT4 and one selects INT8.
 
 See [HOMIE’s investigation](https://github.com/sokrypton/colabfold-cuda/pull/2206)
 and the [instruction probe](README.md#what-did-the-compiler-emit).
+
+## The odd-q64 floor on the Ada H16 flash kernel costs nothing at 128 SMs (2027-01-01)
+
+`flash.cuh:5558-5561` skips `flash8_ada::flash8hBfwK` when `ceil(n/64)` is odd and
+`n < LF_FLASH8_ADA_BFW_H16_ODD_128`. On a 128-SM card that constant is **1153**, so the excluded
+set is exactly one contiguous run:
+
+```
+n in [1025, 1088]   -- 64 lengths, all with q64 = 17
+```
+
+Worth probing because the FP32 path's own odd floor in the same header, `LF_FLASH8_ADA_BFW_ODD_128`,
+is **896** -- 257 residues less conservative than the H16 constant beside it, with no comment
+explaining the gap.
+
+Built with `--define=LF_FLASH8_ADA_BFW_H16_ODD_128=1025` on a clean tree. The switch fires:
+
+```
+n=1056 profile, flash8_ada::flash8hBfwK<false>
+  stock            absent
+  ODD_128:=1025    present
+```
+
+Warm mirrored ABBA, n=1056, three reps, OpenBind-0, 3 recycles, `--approx=2`:
+
+| arm | samples | mean | sd |
+|---|---|---:|---:|
+| stock | 3519.4 3529.4 3536.7 3555.8 3542.9 3546.7 | 3538.5 | 12.9 |
+| `ODD_128:=1025` | 3522.5 3531.3 3547.6 3536.5 3551.5 3540.9 | 3538.4 | 10.7 |
+
+**-0.00%**: 0.1 ms, against a 36.4 ms spread inside the stock arm alone. The kernel runs, does the
+work, and finishes in the same time as the generic path. The constant is not holding back a win on
+this card; if it was tuned where it mattered, 128 SMs is not that card.
+
+Scope: one length (1056), one model, one config, measured mid-band. A shape appearing only at 1025
+or 1088 would not show here. The value of recording it is that the next person reaching for this
+constant can skip the build.
