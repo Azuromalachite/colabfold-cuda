@@ -3592,6 +3592,14 @@ For a [reproducible comparison](https://github.com/sokrypton/colabfold-agents/is
 use the score sources in `pool.FILES`, take the top-ranked sample per target
 and seed, and pair interfaces. The detail JSON files alone omit interfaces.
 
+The three ligand-only targets in [#2129](https://github.com/sokrypton/colabfold-cuda/pull/2129)
+used legacy scores. A single score row per sample can cover several possible
+copies of the named ligand. The [frozen inputs](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8274531924)
+contain six copies of VWT in 8oqr, three of TLA in 8rzk and two of W20 in 8w8l.
+Keep lDDT-PLI separate from success. RMSD and lDDT-PLI can select different
+copies. To check joint success, rescore both sides with
+[`ligands.py --joint`](https://github.com/sokrypton/colabfold-agents-foldbench/blob/c8873eb05513b74ad68eacba91d8116b55cefea9/ligands.py#L40-L43).
+
 At [five seeds](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8271451300)
 the lower bound for mean DockQ cleared −0.02. The share of acceptable
 interfaces changed by −0.91 percentage points (95% interval −2.41 to 0.00).
