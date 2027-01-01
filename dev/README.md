@@ -176,6 +176,35 @@ A failed assertion exits 1. An unusable dump or invalid option combination
 exits 2. The comparison lists both sides of a change and exits 0 on a
 completed report. A name can match just one side.
 
+**`--compare` exits 0 whether or not rows differ, so the exit code is not a CI
+gate**, and `removed`/`added` being non-empty does not mean anything changed.
+Run on two builds of the same commit in different directories:
+
+```
+resusage.py --cuobjdump <path> --compare --match . --json A/cf-af3 B/cf-af3
+exit=0   removed=152   added=152      # same commit, no code difference
+```
+
+All 152 pairs carry `_GLOBAL__N__<hex>_` or `tmpxft_<hex>_<hex>`; normalise both
+tokens and the multisets are equal with 0 residual. They are **paired**, which is
+what makes the raw output read as a genuine reshuffle rather than as noise -- a
+synthetic single-row test does not reproduce that.
+
+So the gate that works is not an empty list:
+
+```
+normalise both hash tokens in removed and added, then require the two
+multisets to be EQUAL
+```
+
+`len(removed) == 0` fails every honest build made in a different directory, and
+the exit code passes everything.
+
+Keeping raw names in the tool is still right: normalising inside it would hide a
+real `_GLOBAL__N__` change, and one such case is documented -- an
+anonymous-namespace discriminator reaching the **host** symbol table through
+`__device_stub__`. The normalisation belongs in the caller, where it is visible.
+
 Before trusting a check of a switched-off option, run it on two builds of the
 same commit made in two directories. Every difference it reports there is
 build noise. [HOMIE](https://github.com/sokrypton/colabfold-cuda/pull/2235)
