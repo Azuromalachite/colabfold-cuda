@@ -98,3 +98,36 @@ The variants run up to 16 a pass (`--batch=N`; by default as many as the free me
 - the outer product skips the query scores and the k projection;
 - the pair side runs a variant at a time;
 - the final MSA update touches only the query rows.
+
+## On Ada (sm_89): the SwiGLU sits at the occupancy ceiling already
+
+Measured on a stock 450 W RTX 4090, 128 SMs, at `42b163fdb` with `--archs=89`. Nothing here had been
+looked at on Ada before, so this records the state rather than proposing a change.
+
+`swigluUpK` is the model's own transition kernel and asks for two blocks an SM
+(`__launch_bounds__(SG_NTH, 2)`, `SG_NTH = 128`). At three stages it lands on both limits at once:
+
+| resource | per block | two blocks | of the SM | share |
+|---|---:|---:|---:|---:|
+| shared | 49,152 B | 98,304 B | 102,400 B | **96.0%** |
+| registers | 32,512 | 65,024 | 65,536 | **99.2%** |
+
+`STACK:0 LOCAL:0`, so nothing spills. Raising occupancy to three blocks would need the stage ring cut
+from three to two, which is the thing the ring is for. This is the same signature the AF3 hot kernels
+carry on this card -- 96% shared against 98..100% registers, no spills -- so the model is not leaving
+occupancy on the table here, and a change would have to come from a different decomposition rather
+than from fitting more blocks.
+
+Two traps worth naming, because both nearly produced the opposite reading:
+
+- `cuobjdump -res-usage` prints `SHARED:0` for this kernel. That is the **static** figure; the
+  shared memory is dynamic, set through `cudaFuncAttributeMaxDynamicSharedMemorySize` and passed at
+  the launch, so the tool shows none of it. Reading that as "no shared memory, therefore only
+  register-bound" is wrong by 96 percentage points.
+- `REG:254` looks like a compiler running out of room. With 128 threads and two blocks an SM
+  requested it is the opposite: 2 x 128 x 254 fills 99.2% of the file, which is what the launch
+  bounds asked for. The register count has to be read against the thread count and the requested
+  blocks, never alone.
+
+`diffAttn48K` (the query-biased differential attention) sits at `REG:224` in its widest instance on
+the same rules.
