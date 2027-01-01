@@ -19,6 +19,12 @@
 #if LF_AF2_FLASH8_128_SM12 < 0 || LF_AF2_FLASH8_128_SM12 > 1
 #error "LF_AF2_FLASH8_128_SM12 must be 0 or 1"
 #endif
+#ifndef LF_AF2_FLASH8_RR6_SM12
+#define LF_AF2_FLASH8_RR6_SM12 0
+#endif
+#if LF_AF2_FLASH8_RR6_SM12 != 0 && LF_AF2_FLASH8_RR6_SM12 != 1
+#error "LF_AF2_FLASH8_RR6_SM12 must be 0 or 1"
+#endif
 #if !(defined(LF_AF2_FLASH8_12_NO_CUDA_HEADERS) && LF_AF2_FLASH8_12_NO_CUDA_HEADERS)
 #include "af2grid12.h"  // shared Ada switch and kernel attribute checks
 #include <cuda_fp16.h>
@@ -38,6 +44,14 @@ constexpr int BQ_128      = 128;
 constexpr int MIN_N_128   = 800;
 constexpr size_t SMEM_128 = (size_t)2 * (BQ_128 * BK * 2 + RR * (BK * D_HEAD + D_HEAD * BK));  // 65,536 B (1 CTA/SM = 16 warps/SM)
 #endif
+#if LF_AF2_FLASH8_RR6_SM12
+constexpr int BQ_RR6      = 128;
+constexpr int RR_RR6      = 6;
+constexpr int WARPS_RR6   = 2;
+constexpr int MT_RR6      = 4;
+constexpr int MIN_N_RR6   = 800;
+constexpr size_t SMEM_RR6 = (size_t)2 * (BQ_RR6 * BK * 2 + RR_RR6 * (BK * D_HEAD + D_HEAD * BK));  // 81,920 B (1 CTA/SM = 12 warps/SM)
+#endif
 
 #if LF_AF2_FLASH8_12
 struct LaunchGrid {
@@ -50,17 +64,17 @@ struct RunDims {
   int sw = 0;
 };
 
-constexpr size_t maxValidRows(int heads) {
-  return (heads > 0) ? (65535u / (size_t)heads) * (size_t)RR : 0u;
+constexpr size_t maxValidRows(int heads, int rr = RR) {
+  return (heads > 0 && rr > 0) ? (65535u / (size_t)heads) * (size_t)rr : 0u;
 }
 
-// Overflow-free grid computation shared by launch() (bq=BQ) and launch128() (bq=BQ_128).
-constexpr bool computeGrid(int n, int heads, size_t rows, int bq, LaunchGrid& out) {
-  if (n <= 0 || rows == 0 || heads <= 0 || bq <= 0) return false;
-  const size_t maxRows = maxValidRows(heads);
+// Use the selected tile height for the grid. The dispatch gate still requires a valid RR=4 fallback.
+constexpr bool computeGrid(int n, int heads, size_t rows, int bq, LaunchGrid& out, int rr = RR) {
+  if (n <= 0 || rows == 0 || heads <= 0 || bq <= 0 || rr <= 0) return false;
+  const size_t maxRows = maxValidRows(heads, rr);
   if (rows > maxRows) return false;
   const uint64_t gx = ((uint64_t)n + (uint64_t)bq - 1u) / (uint64_t)bq;
-  const size_t gy = ((rows - 1u) / (size_t)RR + 1u) * (size_t)heads;
+  const size_t gy = ((rows - 1u) / (size_t)rr + 1u) * (size_t)heads;
   out.x = (unsigned)gx;
   out.y = (unsigned)gy;
   return true;
@@ -88,6 +102,12 @@ inline void launch128(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
             const half* bias, int biasStride, half* out,
             int n, int NK, int heads, size_t rows, int sw, bool spec, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_120a/sm_121a image\n", __func__); std::exit(1); }
 #endif
+#if LF_AF2_FLASH8_RR6_SM12
+inline bool readyRR6(int cc) { (void)cc; return false; }
+inline void launchRR6(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
+            const half* bias, int biasStride, half* out,
+            int n, int NK, int heads, size_t rows, int sw, bool spec, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_120a/sm_121a image\n", __func__); std::exit(1); }
+#endif
 #else
 bool ready(int cc);
 void launch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
@@ -96,6 +116,12 @@ void launch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
 #if LF_AF2_FLASH8_128_SM12
 bool ready128(int cc);
 void launch128(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
+            const half* bias, int biasStride, half* out,
+            int n, int NK, int heads, size_t rows, int sw, bool spec, cudaStream_t stream);
+#endif
+#if LF_AF2_FLASH8_RR6_SM12
+bool readyRR6(int cc);
+void launchRR6(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
             const half* bias, int biasStride, half* out,
             int n, int NK, int heads, size_t rows, int sw, bool spec, cudaStream_t stream);
 #endif

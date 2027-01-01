@@ -22,6 +22,9 @@
 #ifndef LF_AF2_FLASH8_128_SM12
 #define LF_AF2_FLASH8_128_SM12 1
 #endif
+#ifndef LF_AF2_FLASH8_RR6_SM12
+#define LF_AF2_FLASH8_RR6_SM12 1
+#endif
 #ifndef LF_GATE_OUT_SM12
 #define LF_GATE_OUT_SM12 1
 #endif
@@ -96,6 +99,7 @@ namespace af2flash8 {
 struct LaunchRecord {
   int calls = 0;
   int calls128 = 0;
+  int callsRR6 = 0;
   int lastN = 0;
   int lastNK = 0;
   int lastHeads = 0;
@@ -133,6 +137,21 @@ void launch128(const half*, const uint8_t*, const uint8_t*,
 }
 #endif
 
+#if LF_AF2_FLASH8_RR6_SM12
+inline bool gReadyRR6 = false;
+bool readyRR6(int) { return gReadyRR6; }
+void launchRR6(const half*, const uint8_t*, const uint8_t*,
+               const half*, int, half*,
+               int n, int NK, int heads, size_t rows, int sw, bool, cudaStream_t) {
+  ++gRec.callsRR6;
+  gRec.lastN = n;
+  gRec.lastNK = NK;
+  gRec.lastHeads = heads;
+  gRec.lastRows = rows;
+  gRec.lastSw = sw;
+}
+#endif
+
 }  // namespace af2flash8
 
 namespace {
@@ -156,6 +175,9 @@ void resetState() {
   gFitsSmemCalls = 0;
   gReady = true;
   gReady128 = true;
+#if LF_AF2_FLASH8_RR6_SM12
+  af2flash8::gReadyRR6 = false;
+#endif
 #if LF_AF2_FLASH8_12_NO_CUDA_HEADERS
   af2grid12::gCachedReadyCalls = 0;
   af2grid12::gDeviceLookupAvailable = true;
@@ -393,6 +415,24 @@ int main() {
     check(af2flash8::gRec.calls == 1 && af2flash8::gRec.lastNK == nMaxValid && af2flash8::gRec.lastSw == 4,
           "n == INT_MAX - 63 must pass exact NK and sw == 4 to launch()");
   }
+
+#if LF_AF2_FLASH8_RR6_SM12
+  {
+    using namespace af2flash8;
+    LaunchGrid g{};
+    check(computeGrid(3505, 4, 25, BQ_RR6, g, RR_RR6) && g.x == 28 && g.y == 20,
+          "RR6 covers the last partial query tile and the fifth row group");
+    check(computeGrid(kIntMax - 63, 4, 98298u, BQ_RR6, g, RR_RR6) &&
+          g.x == 16777216u && g.y == 65532u, "RR6 grid at both arithmetic limits");
+    check(!computeGrid(3505, 4, 98299u, BQ_RR6, g, RR_RR6) &&
+          !computeGrid(3505, 4, kSizeMax, BQ_RR6, g, RR_RR6), "RR6 rejects excess rows");
+    resetState();
+    gReadyRR6 = true;
+    check(run(qkvgBuf, k8Buf, vt8Buf, biasBuf, 3520, outBuf, 3505, 4, 25, true) &&
+          gRec.callsRR6 == 1 && !gRec.calls && !gRec.calls128 &&
+          gRec.lastNK == 3520 && gRec.lastSw == 4, "ready RR6 takes precedence over ready128");
+  }
+#endif
 
   // 2c. Standard launch & launch128 dispatch and basic argument rejections stay intact.
   resetState();
