@@ -3543,10 +3543,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           bool live90 = false;
           bool liveProd80 = false;
           int inputPlanes = 0;      // 0: triInGemm's own count
-#if LF_TRI_LIVE_PROD_SM80
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
           if constexpr (CC == 256 || CC == 320 || CC == 384 || CC == 448 || CC == 512) {
             if (products == K && C == CC && K > 0 && K < C && (K % 64 == 0) &&
-                ccOf() == 80 && bf16Kernels()) {
+                ((LF_TRI_LIVE_PROD_SM80 && ccOf() == 80) || (LF_TRI_LIVE_PROD_SM86 && ccOf() == 86)) && bf16Kernels()) {
               const int rawProd = std::max(1, live::products(pre, C));
               if (rawProd < K) {
                 products = rawProd;
@@ -3755,7 +3755,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             // (256 channels on an A100: trii8.cuh's INT8 form - ESMFold2's, 1.37-1.41x of triIn256K from 512 tokens)
             if (CC == 256 && C == 256 && PAIR16 && int8Asked() && smHolds(4, tri8::smem<256>())) {
               const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<256>(), [&](unsigned char* d) { tri8::pack<256>(wt, d); });
-#if LF_TRI_LIVE_PROD_SM80
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
               tri8::run<P16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, liveProd80 ? ((products + 31) & ~31) : K);
 #else
               tri8::run<P16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, K);
@@ -3832,7 +3832,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_TRI_CHROUTE_Q4 && defined(LF_AF3_MAIN_TU)
           if (!trimul_chroute_q4::tryProduct(pre, outgoing, np, cs, C, products, alpha, ab, bb, pb))
 #endif
-#if LF_TRI_LIVE_PROD_SM80
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
             triContractBf16(outgoing, np, cs, products, alpha, ab, bb, pb, false, CUDA_R_16BF, CUDA_R_16BF, liveProd80 ? K : 0);
 #else
             triContractBf16(outgoing, np, cs, products, alpha, ab, bb, pb);

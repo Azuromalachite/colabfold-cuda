@@ -1203,8 +1203,8 @@ LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float al
   }
 #endif
   const float zero = 0.f;
-#if LF_TRI_LIVE_PROD_SM80
-  if (planBatch > C && C > 0 && ccOf() == 80 && !planAll) {
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
+  if (planBatch > C && C > 0 && ((LF_TRI_LIVE_PROD_SM80 && ccOf() == 80) || (LF_TRI_LIVE_PROD_SM86 && ccOf() == 86)) && !planAll) {
     // Choose a zero-workspace Lt plan for the padded batch, then check it on the shorter batch.
     // Outside the 128x128 window the original GEMM may use a different algorithm.
     struct Plan80 {

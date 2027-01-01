@@ -548,7 +548,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   // LIVE form, and it does not have to: the two want products of different widths)
   static_assert(!(M8T && LIVE), "the m8 tile takes a 4-byte product; LIVE only exists for the 16-bit one");
   constexpr int R = 16 * WARPS, NTH = 32 * WARPS, LDP = R + (VEC ? 8 : 0), KS = C / 16;
-#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM89
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86 || LF_TRI_LIVE_PROD_SM89
   const int kLim = LIVE ? (K & 0xFFFF) : C;
   const int ksLim = LIVE ? (kLim >> 4) : KS;
 #else
@@ -586,7 +586,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   auto paddedAt = [&](size_t row) -> size_t { if constexpr (VEC) return row; else return padded(row); };
   if constexpr (VEC) {
     if constexpr (LIVE) {
-#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM89
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86 || LF_TRI_LIVE_PROD_SM89
       const int pEnc = (K >> 16);
       const int pLim = (pEnc > 0 && (pEnc - 1) < kLim) ? (pEnc - 1) : kLim;
       for (int t0_ = 0; t0_ < kLim * (R / 8); t0_ += NTH) {
@@ -2019,10 +2019,10 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   // (and at 512 channels - IntelliFold-2 - two blocks an SM: 1.21x of the f16 form at 256 tokens, 1.33x at 512, 1.40x at 1,024)
   // (and at 384 - OpenDDE - and Mol-1's 320 and 448)
   [[maybe_unused]] bool zeroedShort = false;
-#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM89
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86 || LF_TRI_LIVE_PROD_SM89
   // One encoding for vectorized LIVE forms. A full-width fallback has to materialize the zeros first.
   const bool shortProd = prodLim >= 0 && prodLim < K &&
-      ((LF_TRI_LIVE_PROD_SM80 && ccOf() == 80) || (LF_TRI_LIVE_PROD_SM89 && ccOf() == 89));
+      ((LF_TRI_LIVE_PROD_SM80 && ccOf() == 80) || (LF_TRI_LIVE_PROD_SM86 && ccOf() == 86) || (LF_TRI_LIVE_PROD_SM89 && ccOf() == 89));
   [[maybe_unused]] const int kLiveArg = shortProd ? (K | ((prodLim + 1) << 16)) : K;
 #endif
 #if LF_TRIOUT80_I8
@@ -2072,7 +2072,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   (void)prodLim;
 #if LF_MX8TRI_LIVE_SM12
   if constexpr (std::is_same_v<TP, __nv_bfloat16>) {
-    if (!zeroedShort && (!LF_TRI_LIVE_PROD_SM89 || ccOf() != 89) && (!LF_TRI_LIVE_PROD_SM80 || ccOf() != 80) && prodLim >= 0 && prodLim < K)
+    if (!zeroedShort && (!LF_TRI_LIVE_PROD_SM89 || ccOf() != 89) && (!LF_TRI_LIVE_PROD_SM80 || ccOf() != 80) && (!LF_TRI_LIVE_PROD_SM86 || ccOf() != 86) && prodLim >= 0 && prodLim < K)
       toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, prodLim, K);
   }
 #endif
@@ -2182,7 +2182,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
           if (ptxL >= 80 && fitsSmem(bytes)) {
             kernL<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
               prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm,
-#if LF_TRI_LIVE_PROD_SM80
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
               kLiveArg
 #else
               K
@@ -2201,8 +2201,8 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
         if (ptx >= 80 && fitsSmem(bytes)) smemAttrNamed(kern, bytes, "triangleOutK<VST>");
       }
       if (!useLive && ptx >= 80 && fitsSmem(bytes)) {
-#if LF_TRI_LIVE_PROD_SM80
-        if (!zeroedShort && ccOf() == 80 && prodLim >= 0 && prodLim < K) {
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
+        if (!zeroedShort && ((LF_TRI_LIVE_PROD_SM80 && ccOf() == 80) || (LF_TRI_LIVE_PROD_SM86 && ccOf() == 86)) && prodLim >= 0 && prodLim < K) {
           toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, prodLim, K);
           zeroedShort = true;
         }
@@ -2350,7 +2350,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
           static LF_TLS bool attrL16 = false;
           if (!attrL16) { smemAttr((triangleOutK<C, WARPS, __nv_bfloat16, NCO, __nv_bfloat16, false, P16, MB, T2, false, true>), (int)smem); attrL16 = true; }
           triangleOutK<C, WARPS, __nv_bfloat16, NCO, __nv_bfloat16, false, P16, MB, T2, false, true><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(prod, sc, of, wtG, t2, pair, L, Lp, nullptr, rm,
-#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM89
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86 || LF_TRI_LIVE_PROD_SM89
             kLiveArg
 #else
             K
@@ -2360,7 +2360,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
           static LF_TLS bool attrL32 = false;
           if (!attrL32) { smemAttr((triangleOutK<C, WARPS, __nv_bfloat16, NCO, __nv_bfloat16, false, float, MB, T2, false, true>), (int)smem); attrL32 = true; }
           triangleOutK<C, WARPS, __nv_bfloat16, NCO, __nv_bfloat16, false, float, MB, T2, false, true><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(prod, sc, of, wtG, t2, pair, L, Lp, nullptr, rm,
-#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM89
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86 || LF_TRI_LIVE_PROD_SM89
             kLiveArg
 #else
             K
@@ -2372,7 +2372,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
     }
 #endif
     if constexpr (std::is_same_v<TP, __nv_bfloat16>) {
-#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM89
+#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86 || LF_TRI_LIVE_PROD_SM89
       if (!zeroedShort && shortProd) {
         toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, prodLim, K);
         zeroedShort = true;
