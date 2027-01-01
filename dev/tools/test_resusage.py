@@ -272,6 +272,23 @@ class AnonymousNamespaceNames(unittest.TestCase):
         # component and the name stays well formed rather than merely comparable.
         self.assertEqual(len(resusage.normalise(self.REAL)), len(self.REAL))
 
+    def test_two_names_colliding_in_one_dump_both_survive(self):
+        # ORBIT's narrow case on #2226: one dump, same TU text, different hashes.
+        # Normalising both to one key loses a kernel through the max-merge - the same
+        # fault as the phantom, in the other direction and silent. The group keeps its
+        # raw names instead.
+        dump = ("Function %s:\n REG:64 STACK:0 SHARED:0 LOCAL:0\n"
+                "Function %s:\n REG:96 STACK:0 SHARED:0 LOCAL:0\n") % (self.REAL, self.SAME)
+        got = resusage.parse(dump)
+        self.assertEqual(len(got), 2, sorted(got))
+        self.assertEqual({v["REG"] for v in got.values()}, {64, 96})
+        self.assertIn(self.REAL, got)
+        self.assertIn(self.SAME, got)
+
+    def test_a_name_with_no_twin_is_still_normalised(self):
+        dump = "Function %s:\n REG:64 STACK:0 SHARED:0 LOCAL:0\n" % self.REAL
+        self.assertEqual(list(resusage.parse(dump)), [resusage.normalise(self.REAL)])
+
     def test_an_ordinary_name_is_untouched(self):
         plain = "_Z13transitionUpKILi512ELi8EEvPKf"
         self.assertEqual(resusage.normalise(plain), plain)

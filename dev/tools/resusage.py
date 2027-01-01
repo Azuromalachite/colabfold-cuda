@@ -151,7 +151,7 @@ def parse(text):
     for line in text.splitlines():
         m = _FUNC.match(line)
         if m:
-            name = normalise(m.group(1))
+            name = m.group(1)
             continue
         if name is None:
             continue
@@ -162,7 +162,31 @@ def parse(text):
         for key, value in cols:
             row[key] = max(row[key], int(value))
         name = None
-    return out
+    return _renamed(out)
+
+
+def _renamed(out):
+    """Apply normalise() to the keys, except where it would merge two of them.
+
+    ORBIT on #2226: one dump can hold two names whose translation unit text is the
+    same and whose hashes differ.  Normalising both gives one key, the second set of
+    columns overwrites the first through the max-merge, and a kernel disappears -
+    which is the same class of fault as the phantom this normalisation exists to
+    remove, in the opposite direction.  A collision is rarer than a phantom but it is
+    silent, so the colliding group keeps its raw names: those may still read as
+    changed across builds, which is the lesser harm and a visible one.
+    """
+    groups = {}
+    for raw in out:
+        groups.setdefault(normalise(raw), []).append(raw)
+    renamed = {}
+    for norm, raws in groups.items():
+        if len(raws) == 1:
+            renamed[norm] = out[raws[0]]
+        else:
+            for raw in raws:
+                renamed[raw] = out[raw]
+    return renamed
 
 
 def dump_of(path, cuobjdump="cuobjdump"):
