@@ -1076,11 +1076,15 @@ inline bool launchWide16MeanSelector(const half* qkvg, const half* bias, int n, 
   launchWide16MeanSelectorTU(qkvg, bias, n, rows, chunkRow0, stride, heads, topK, FL16_CHAIN_FLOOR_MASK,
                              qBytes, qScale, m.bMax, m.spBuf64, stream, rect);
 #else
-  const int rg4 = (rows + 3) / 4;
   if (!qkvg || !bias || heads <= 4 || heads > MAX_H ||
-      rows < 1 || chunkRow0 < 0 || chunkRow0 + rows > n ||
-      n < minN || n > MAX_N16 || stride < n || (n + 63) / 64 < 4) return false;
-  if (!chunkReady(m, n, chunkRow0) || !m.spBuf64 || !m.bMax || rg4 > m.maxRg4 || heads > m.maxH) return false;
+      n < 1 || n < minN || n > MAX_N16 || stride < n ||
+      rows < 1 || rows > n || chunkRow0 < 0 || chunkRow0 > n - rows) return false;
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (rows + 3) / 4;
+  if (tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return false;
+  if (!chunkReady(m, n, chunkRow0) || !m.spBuf64 || !m.bMax ||
+      m.maxRg4 < 1 || m.maxRg4 > MAX_RG4_16 || rg4 > m.maxRg4 ||
+      m.maxH <= 4 || m.maxH > MAX_H || heads > m.maxH) return false;
   launchWide16MeanSelectorTU(qkvg, bias, n, rows, chunkRow0, stride, heads, topK, FL16_CHAIN_FLOOR_MASK,
                              qBytes, qScale, m.bMax, m.spBuf64, stream);
 #endif
@@ -1145,11 +1149,14 @@ inline bool launchD64MeanSelector(const half* qkvg, const half* bias, int n, int
   return true;
 #else
   if (LF_FL64_SEER_AUTO && (f8 || m.packedOnly)) return false;
-  const int rg4 = (rows + 3) / 4;
   if (!qkvg || !bias || heads != SELECTOR_HEADS ||
-      rows < 1 || chunkRow0 < 0 || chunkRow0 + rows > n ||
-      n < minN || n > MAX_N16 || stride < n || (n + 63) / 64 < 4) return false;
-  if (!chunkReady(m, n, chunkRow0) || !m.spBuf64 || !m.bMax || rg4 > m.maxRg4) return false;
+      n < 1 || n < minN || n > MAX_N16 || stride < n ||
+      rows < 1 || rows > n || chunkRow0 < 0 || chunkRow0 > n - rows) return false;
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (rows + 3) / 4;
+  if (tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return false;
+  if (!chunkReady(m, n, chunkRow0) || !m.spBuf64 || !m.bMax ||
+      m.maxRg4 < 1 || m.maxRg4 > MAX_RG4_16 || rg4 > m.maxRg4) return false;
   launchD64MeanSelectorTU(qkvg, bias, n, rows, chunkRow0, stride, heads, topK, FL16_CHAIN_FLOOR_MASK,
                           f8, qScale, m.bMax, m.spBuf64, stream
 #if LF_BILINEAR_QK_D32 != 0
@@ -1185,10 +1192,13 @@ inline bool launchD64Pack8JointSelector(const uint8_t* q8, const uint8_t* kvPack
   m.biasReady = m.used = true;
   return true;
 #else
-  const int rg4 = (n + 3) / 4;
   if (!q8 || !kvPack || !bias || heads != SELECTOR_HEADS ||
-      n < minN || n > MAX_N16 || stride < n || (n + 63) / 64 < 4) return false;
-  if (!chunkReady(m, n, 0) || !m.spBuf64 || !m.bMax || rg4 > m.maxRg4) return false;
+      n < 1 || n < minN || n > MAX_N16 || stride < n) return false;
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (n + 3) / 4;
+  if (tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return false;
+  if (!chunkReady(m, n, 0) || !m.spBuf64 || !m.bMax ||
+      m.maxRg4 < 1 || m.maxRg4 > MAX_RG4_16 || rg4 > m.maxRg4) return false;
   launchD64Pack8JointSelectorTU(q8, kvPack, bias, n, stride, heads, FL16_CHAIN_FLOOR_MASK,
                                 qScale, m.bMax, m.spBuf64, stream);
   m.biasReady = m.used = true;
