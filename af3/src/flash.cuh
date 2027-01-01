@@ -66,12 +66,40 @@ inline void flash8L128RR4Sm12Warm() {
   if (!capturingNow()) (void)flash8L128RR4Sm12Ready();
 }
 #endif
+#if LF_F8L128_RR6_SM12
+inline bool flash8L128RR6Sm12Ready() {
+  if ((ccOf() != 120 && ccOf() != 121) || !fitsSmem(f8l128::SMEM_RR6)) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  static LF_TLS int8_t state[64] = {};
+  if (state[dev] == 0) {
+    if (capturingNow()) return false;
+    state[dev] = f8l128::readyRR6() ? 1 : -1;
+  }
+  return state[dev] > 0;
+}
+#endif
 inline bool flash8L128Sm12Try(bool lines, bool spec, bool nogate, const half* qkvg, const uint8_t* K8,
                               const uint8_t* Vt8, const half* bias, int stride, half* out, int n, int NK,
                               int heads, size_t rows, int sw, bool qgPack) {
   if (ccOf() != 120 || rows == 0 || n <= 0 || heads <= 0 || heads > 65535 || !qkvg || !K8 || !Vt8 || !bias || !out) return false;
   if ((stride & 7) != 0) return false;
   if (((uintptr_t)qkvg | (uintptr_t)K8 | (uintptr_t)Vt8 | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
+#if LF_F8L128_RR6_SM12
+  if (n >= LF_F8L128_RR6_MIN_N) {
+    const size_t blksRR6 = (size_t)((n + f8l128::BQ - 1) / f8l128::BQ) *
+                           ((rows + f8l128::RR6 - 1) / f8l128::RR6) * (size_t)heads;
+    if (blksRR6 >= (size_t)4 * (size_t)gemm16Sms() && flash8L128RR6Sm12Ready()) {
+      if (lines) f8l128::launchLinesRR6(spec, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw, STREAM);
+      else       f8l128::launchGridRR6(spec, nogate, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw, qgPack, STREAM);
+      CK(cudaGetLastError());
+      return true;
+    }
+  }
+#endif
 #if LF_F8L128_RR4_SM12
   if (n >= LF_F8L128_RR4_MIN_N) {
     const size_t blksRR4 = (size_t)((n + f8l128::BQ - 1) / f8l128::BQ) *
