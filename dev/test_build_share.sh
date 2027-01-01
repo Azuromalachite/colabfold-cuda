@@ -30,8 +30,9 @@ if [ -e "$dir/retry" ]; then
   scenario="$(cat "$dir/retry")"
   if [[ "$src" == */kshard*_tu.cu ]]; then
     part="${src##*/kshard}"; part="${part%_tu.cu}"
-    mode=short; [[ "$all" != *" -DLF_KSHARD_EXPLICIT=0 "* ]] || mode=full
+    mode=full; [[ "$all" != *" -DLF_KSHARD_EXPLICIT=1 "* ]] || mode=short     # (neither define: an ordinary unit, as in a list with an sm_7x card)
     echo "$part $mode" >> "$dir/shards"
+    [[ "$all" != *" -O0 "* ]] || echo "$part $mode" >> "$dir/shards_O0"
     # (the short form comes from the copy without host bodies, the full form from the sources)
     case "$mode:$src" in short:*cut/af3/src/*|short:*/.kcut/v1/af3/src/*|full:"${dir%/bin}"/af3/src/*) ;; *) echo "$mode part from $src" >&2; exit 1 ;; esac
     [ -n "$quoted" ] || exit 1
@@ -314,9 +315,11 @@ targets() {
   if grep -Eq ' (difflse16_tu|diffnative48_tu|tribg16_tu|trilse16_tu|trinative32_tu|glu90_wide|diff_qkv_mc_i8_tu|diffattn80_pvi8_tu|th16_sm86_tu|trimul_chroute_q4_tu|triattn_ada_tu|sparsegrid80_long_tu|sparsegrid80_s32_tu)$' "$r/bin/calls"; then return 1; fi
 }
 shard_retry() {
-  local r scenario expected links status
-  for scenario in compile missing new broken permanent unrelated disabled; do
-    r="$(sandbox "$scenario")"; echo "$scenario" > "$r/bin/retry"
+  local r scenario expected links status test_archs short7x at_O0
+  # (sm7x*: a list with an sm_7x card compiles every part the full way at -O0. LF_BUILD_SHORT_SM7X=1 keeps the short parts there;
+  #  a part that falls back is then compiled at -O0 too, and the ready check knows the switch.)
+  for scenario in compile missing new broken permanent unrelated disabled sm7x sm7x_on sm7x_missing; do
+    r="$(sandbox "$scenario")"; echo "${scenario#sm7x_}" > "$r/bin/retry"; test_archs=""; short7x=""; at_O0=""
     mkdir "$r/dev"; cp "$here/dev/host_cut.py" "$r/dev/"
     mkdir "$r/af3/src/kshard_forms"
     for n in 1 2; do
@@ -333,14 +336,25 @@ shard_retry() {
       permanent) expected="1 short;2 full;2 short"; status=1; links=2 ;;
       unrelated) expected="1 short;2 short"; status=1 ;;
       disabled) args+=(--define=LF_KSHARD_EXPLICIT=0); expected="1 full;2 full" ;;
+      sm7x) test_archs=75; expected="1 full;2 full"; at_O0="1 full;2 full" ;;
+      sm7x_on) test_archs=75; short7x=1; expected="1 short;2 short" ;;
+      sm7x_missing) test_archs=75; short7x=1; expected="1 short;2 full;2 short"; at_O0="2 full"; links=2 ;;
     esac
-    : > "$r/bin/links"
-    actual=0; NVCC_CCBIN=g++ run "$r" "${args[@]}" || actual=$?
+    case "$scenario" in sm7x*) args+=(--jobs=16) ;; esac     # (the narrow layout: 20 jobs would halve the parts, wide_mode below)
+    : > "$r/bin/links"; : > "$r/bin/shards_O0"
+    actual=0; LF_BUILD_SHORT_SM7X="$short7x" NVCC_CCBIN=g++ run "$r" "${args[@]}" || actual=$?
     want "$scenario status" "$actual" "$status"
     want "$scenario compiles" "$(sort "$r/bin/shards" | paste -sd';')" "$expected"
     want "$scenario links" "$(wc -l < "$r/bin/links")" "$links"
     if [ "$status" = 0 ]; then [ -x "$r/cf-af3" ]; else [ ! -e "$r/cf-af3" ] && [ ! -e "$r/cf-af3.arch" ]; fi
     if [ "$scenario" = missing ]; then grep -q 'kshard2: 2 missing forms' "$r/out"; fi
+    case "$scenario" in sm7x*) want "$scenario parts at -O0" "$(sort "$r/bin/shards_O0" | paste -sd';')" "$at_O0" ;; esac
+    if [ "$scenario" = sm7x_on ]; then
+      : > "$r/bin/shards"; LF_BUILD_SHORT_SM7X=1 NVCC_CCBIN=g++ run "$r" "${args[@]}"
+      grep -q 'up to date' "$r/out"; want "sm7x_on again compiles" "$(cat "$r/bin/shards")" ""
+      NVCC_CCBIN=g++ run "$r" "${args[@]}"
+      want "sm7x_on then off compiles" "$(sort "$r/bin/shards" | paste -sd';')" "1 full;2 full"
+    fi
   done
 }
 wide_mode() {
