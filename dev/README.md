@@ -224,3 +224,47 @@ match. Conversely, matching instructions alone tell us little about host code,
 launches, memory use or outputs. In [HOMIE’s check of #2189](https://github.com/sokrypton/colabfold-cuda/commit/5cc8ff8c6),
 the reported SM89 instruction text matched across the two builds while their
 executables differed in size by 4,328 bytes.
+
+## Reviewing a fix: run its test on the base too, and say which of three things you did
+
+A default-off PR is verified by showing the default path did not move. A **fix** is the opposite
+case: the path is supposed to move, and the question is whether the test the author shipped would
+have caught the bug. "The tests pass" does not answer that. A test that passes on both sides is
+green and proves nothing.
+
+So run the author's test against the base as well as the head. Three PRs reviewed this way in one
+sitting gave three different outcomes, and they are worth separating because they are not equally
+strong:
+
+**1. The test runs on both sides.** The best case, and the only one that demonstrates anything.
+
+```
+          LF_HOST_TAIL=0   LF_HOST_TAIL=1
+base      rc=1, 12 FAILs   rc=1, 12 FAILs
+head      rc=0, PASS       rc=0, PASS
+```
+
+The failing assertion names tell you whether the test targets the bug the PR claims to fix. Here
+they were non-finite JSON serialisation and a flush boundary, matching the PR title.
+
+**2. The base cannot build the test, because testability is part of the fix.** The test defined
+`LF_SAMPLER_PDB_HELPERS_ONLY`, and that guard was in the diff; without it the header pulls
+`common.cuh` and g++ stops on `__launch_bounds__`. Working through `cublas_v2.h` and the
+`cpp/featurise` include does not help -- the pre-fix header is simply not host-compilable. Nothing
+is wrong with the PR; the comparison is just unavailable, and the review is weaker for it. Say so.
+
+**3. The function is new, so reconstruct the old predicate from the call-site diff.** The author's
+own diff showed what the call site used to do:
+
+```c
+-  if (k == 0 || rankScore(c) > rankScore(*bestConf)) { ... }
+```
+
+Substituting `return candidate > current;` into the new function, test untouched, gave 5 failures
+against 0 on the head. **That is a reconstruction and must be labelled one**: it is worth exactly
+as much as the claim that plain `>` is what ran before, and it cannot see anything the surrounding
+code did differently.
+
+The rule is not "always get a base arm" -- sometimes it does not exist. It is that **a review states
+which of the three it was**, because "verified" covering all three tells the author nothing about
+how much the word is worth.
