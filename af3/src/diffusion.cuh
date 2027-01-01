@@ -9233,11 +9233,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       }
 #if LF_DIFF_NVFP4_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>) {
-        if (!tnMx && !up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !shardedQ && !up &&
+        if (!tnMx && !tnMx2 && !up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !shardedQ && !up &&
             nv4df12::runFusedFfw(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) {
           upSwF16Done = sp24Done = true;
         }
-        if (!tnMx && !up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !shardedQ && up && !noResidual &&
+        if (!tnMx && !tnMx3 && !up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !shardedQ && up && !noResidual &&
             nv4df12::runFusedFfw3(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) {
           upSwF16Done = sp24Done = true;
         }

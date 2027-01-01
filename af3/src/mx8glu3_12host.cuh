@@ -36,6 +36,9 @@ inline bool active() {
   // Match mx8df12::active() on sm_120 (>= 114 SMs); when LF_BZ2_MX8_APPROX_SM12=1, explicitly extend
   // --approx to Boltz-2 only (mx8df2::BZ2_ON) while leaving other models, --no-fp8, --f32, and <114 SM / cc 121 untouched.
   return MXFP8_MODEL && fp8Tensor() && (!lfmath::allowApprox() || (LF_BZ2_MX8_APPROX_SM12 && mx8df2::BZ2_ON && NS >= 2)) && !DENOISER16 && !SCRATCH_DIRECT &&
+#if LF_DIFF_NVFP4_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+         !nv4df12::mode() &&
+#endif
          ccOf() == 120 && gemm16Sms() >= 114 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
          fitsSmem(49712u);
 }
