@@ -5,12 +5,20 @@
 // Scope control:
 //   -DLF_MXFP8_TRANS_SM12=0 : compiled out. The kernel needs --archs=120a (RTX 50) or
 //                             --archs=121a (DGX Spark GB10, CUDA 12.9+); plain sm_120/sm_121 safely probes off
-//   -DLF_MXFP8_TRANS_SM12=1 : (the default) on sm_120a / sm_121a without --approx, for OpenBind-0 and Boltz-2. FoldBench, RTX PRO 6000, two
-//                             seeds: those two passed; RosettaFold3 did not, twice, nor OpenBind-0 with --approx, where it is no faster
+//   -DLF_MXFP8_TRANS_SM12=1 : (the default) on sm_120a / sm_121a for OpenBind-0 and Boltz-2 (without --approx).
+//                             FoldBench, RTX PRO 6000, two seeds: OpenBind-0 and Boltz-2 passed in default mode;
+//                             RosettaFold3 did not, twice, nor OpenBind-0 with --approx (-1.04 [-2.11, -0.13],
+//                             pre-goutMx8Trans12K), so LF_MXFP8_TRANS_SM12_APPROX defaults to 0 until re-scored.
 //   -DLF_MXFP8_TRANS_SM12=2 : active ONLY in `--fp8 --approx` (keeps `default` bit-exact)
 #pragma once
 #ifndef LF_MXFP8_TRANS_SM12
 #define LF_MXFP8_TRANS_SM12 1
+#endif
+#ifndef LF_MXFP8_TRANS_SM12_APPROX
+#define LF_MXFP8_TRANS_SM12_APPROX 0  // 0: default (legacy goutTrans8hSm12K under --fp8 --approx); 1: allow MXFP8 (+ goutMx8Trans12K) on MXFP8_TRANS_MODEL under --fp8 --approx (pending FoldBench re-score)
+#endif
+#if LF_MXFP8_TRANS_SM12_APPROX < 0 || LF_MXFP8_TRANS_SM12_APPROX > 1
+#error "LF_MXFP8_TRANS_SM12_APPROX must be 0 or 1"
 #endif
 #ifndef LF_MXFP8_TRANS_HEADS
 #define LF_MXFP8_TRANS_HEADS 1      // the kernel writes the single track's pair logits too, as the f16 one (LF_TRANS_HEADS); 0: lnHeadsK reads the pair again

@@ -10192,8 +10192,49 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         }
       }
 #endif
+#if defined(LF_AF3_MAIN_TU) && LF_MXFP8_TRANS_SM12 && LF_GOUT_MX8TR_SM12 && !LF_PAIR_FP16 && !LF_MX8_HYBTRANS12
+      if (!pairfuse80::FUSE_TRANS.want
+#if LF_GOUT_TRANS8H_ADA
+          && !gout_trans8h_ada::FUSE.want
+#endif
+          && fp8Tensor() && (ccOf() == 120 || ccOf() == 121) &&
+          gemm16Sms() >= LF_GOUT_MX8TR_SM12_SMS && n > 0 && n >= LF_GOUT_MX8TR_SM12_MIN &&
+          PAIR16 && C == 128 && heads * D == 128 &&
+#if LF_MXFP8_TRANS_SM12 == 1
+          MXFP8_TRANS_MODEL && (!lfmath::allowApprox() || LF_MXFP8_TRANS_SM12_APPROX) &&
+#elif LF_MXFP8_TRANS_SM12 == 2
+          lfmath::allowApprox() &&
+#endif
+          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+          !isDeadGridAttention(pre + ".pairAttention2") && !isDeadTransition(trP) && !lastTrunkTransition(trP) &&
+          !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && hasW(trP + ".transition1") &&
+          fitsSmem(mx8tr12::GOUT_SMEM)) {
+        const size_t w1Len = lenW(trP + ".transition1");
+        const int I = (w1Len % (2 * (size_t)C) == 0) ? (int)(w1Len / (2 * (size_t)C)) : 0;
+        unsigned* ovf = nullptr;
+        if (I > 0 && (I % mx8tr12::NC) == 0 && mx8tr12::readyGoutDev(ovf)) {
+          const float* trScale = W(trP + ".inputLayerNormScale");
+          const float* trOffset = W(trP + ".inputLayerNormOffset");
+          if ((((uintptr_t)trScale | (uintptr_t)trOffset) & 15) == 0) {
+            const uint8_t* wimg = mx8tr12::weights(trP + ".mx8tr12", Wh(trP + ".transition1"), Wh(trP + ".transition2"), I);
+            if (wimg && (((uintptr_t)wimg & 15) == 0)) {
+              mx8tr12::GOUT_FUSE = {};
+              mx8tr12::GOUT_FUSE.want = true;
+              mx8tr12::GOUT_FUSE.lnScale = trScale;
+              mx8tr12::GOUT_FUSE.lnOffset = trOffset;
+              mx8tr12::GOUT_FUSE.wimg = wimg;
+              mx8tr12::GOUT_FUSE.I = I;
+              mx8tr12::GOUT_FUSE.pvOvf = ovf;
+            }
+          }
+        }
+      }
+#endif
 #if defined(LF_AF3_MAIN_TU) && LF_GOUT_TRANS8H_SM12 && LF_PTRANS8H_SM12 && !LF_PAIR_FP16 && LF_MXFP8_TRANS_SM12 != 2 && !LF_MX8_HYBTRANS12
       if (!pairfuse80::FUSE_TRANS.want && !gout_trans8h_ada::FUSE.want &&
+#if LF_MXFP8_TRANS_SM12 && LF_GOUT_MX8TR_SM12
+          !mx8tr12::GOUT_FUSE.want &&
+#endif
           (ccOf() == 120 || ccOf() == 121) && gemm16Sms() >= LF_GOUT_TRANS8H_SM12_SMS && n >= LF_GOUT_TRANS8H_SM12_MIN &&
           PAIR16 && C == 128 && heads * D == 128 &&
           lfmath::allowApprox() && f8a::on() && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
@@ -10223,44 +10264,6 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
               gout_trans8h_ada::FUSE.s1 = w1.inv / f8a::XN_SCALE_H;
               gout_trans8h_ada::FUSE.pvOvf = ovf;
               gout_trans8h_ada::FUSE.sm12 = true;
-            }
-          }
-        }
-      }
-#endif
-#if defined(LF_AF3_MAIN_TU) && LF_MXFP8_TRANS_SM12 && LF_GOUT_MX8TR_SM12 && !LF_PAIR_FP16 && !LF_MX8_HYBTRANS12
-      if (!pairfuse80::FUSE_TRANS.want
-#if (LF_GOUT_TRANS8H_ADA || LF_GOUT_TRANS8H_SM12)
-          && !gout_trans8h_ada::FUSE.want
-#endif
-          && fp8Tensor() && (ccOf() == 120 || ccOf() == 121) &&
-          gemm16Sms() >= LF_GOUT_MX8TR_SM12_SMS && n > 0 && n >= LF_GOUT_MX8TR_SM12_MIN &&
-          PAIR16 && C == 128 && heads * D == 128 &&
-#if LF_MXFP8_TRANS_SM12 == 1
-          MXFP8_TRANS_MODEL && !lfmath::allowApprox() &&
-#elif LF_MXFP8_TRANS_SM12 == 2
-          lfmath::allowApprox() &&
-#endif
-          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-          !isDeadGridAttention(pre + ".pairAttention2") && !isDeadTransition(trP) && !lastTrunkTransition(trP) &&
-          !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && hasW(trP + ".transition1") &&
-          fitsSmem(mx8tr12::GOUT_SMEM)) {
-        const size_t w1Len = lenW(trP + ".transition1");
-        const int I = (w1Len % (2 * (size_t)C) == 0) ? (int)(w1Len / (2 * (size_t)C)) : 0;
-        unsigned* ovf = nullptr;
-        if (I > 0 && (I % mx8tr12::NC) == 0 && mx8tr12::readyGoutDev(ovf)) {
-          const float* trScale = W(trP + ".inputLayerNormScale");
-          const float* trOffset = W(trP + ".inputLayerNormOffset");
-          if ((((uintptr_t)trScale | (uintptr_t)trOffset) & 15) == 0) {
-            const uint8_t* wimg = mx8tr12::weights(trP + ".mx8tr12", Wh(trP + ".transition1"), Wh(trP + ".transition2"), I);
-            if (wimg && (((uintptr_t)wimg & 15) == 0)) {
-              mx8tr12::GOUT_FUSE = {};
-              mx8tr12::GOUT_FUSE.want = true;
-              mx8tr12::GOUT_FUSE.lnScale = trScale;
-              mx8tr12::GOUT_FUSE.lnOffset = trOffset;
-              mx8tr12::GOUT_FUSE.wimg = wimg;
-              mx8tr12::GOUT_FUSE.I = I;
-              mx8tr12::GOUT_FUSE.pvOvf = ovf;
             }
           }
         }
