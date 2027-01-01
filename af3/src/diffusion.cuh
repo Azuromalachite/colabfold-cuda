@@ -3,7 +3,7 @@
 // and diffusion-sampler.js.
 #pragma once
 #include "kshard.h"
-#include <cuda/annotated_ptr>
+#include "l2prop.h"
 #include "atom.cuh"
 #include "diffusion_driver.h"
 #include "../../cpp/featurise/chai_cyclic.h"
@@ -4701,8 +4701,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           if constexpr (!R && !A16)
             if (adamx2_12::ADALN_MX2.q8 && y && out && !noRes && !out2 && period >= 195 && period <= 65535 &&
                 rows == 5 * period && (ccOf() == 120 || ccOf() == 121) && tri90::smCount() >= 114) {
-              using A = cuda::access_property;
-              const uint64_t aProp = static_cast<uint64_t>(rows > 1536 ? A{A::persisting{}} : A{});
+              const uint64_t aProp = rows > 1536 ? l2prop::PERSISTING : l2prop::NORMAL;
               if (period > 448) {
                 static LF_TLS bool carveMxTok = false;
                 if (!carveMxTok && !capturingNow()) {
@@ -4761,8 +4760,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             }
           if constexpr (A16 && !R)
             if (ADALN_ACT_F16) {                    // (decided once for the whole pass: nothing else reads this residual)
-              using A = cuda::access_property;
-              const uint64_t aProp = static_cast<uint64_t>(rows > 1536 ? A{A::persisting{}} : A{});
+              const uint64_t aProp = rows > 1536 ? l2prop::PERSISTING : l2prop::NORMAL;
               auto* bf = reinterpret_cast<half*>(actPtr);
               const dim3 g((unsigned)period), b(160);
               if (ADALN_E8 > 0.f) pdlLaunch(adaf16::gatedAddAdaLnF16K<1>, g, b, 0, bf, y, gate, ldg, scale, shift, lds, out, period, ADALN_E8, aProp, (uint8_t*)nullptr, (float*)nullptr);
@@ -4786,8 +4784,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                 !(ADALN_E8B > 0.f) && ((ldg | lds) & 7) == 0 &&
                 ((reinterpret_cast<uintptr_t>(actPtr) | reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(scale) |
                   reinterpret_cast<uintptr_t>(shift) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0) {
-              using A = cuda::access_property;
-              const uint64_t aProp = static_cast<uint64_t>(rows > 1536 ? A{A::persisting{}} : A{});
+              const uint64_t aProp = rows > 1536 ? l2prop::PERSISTING : l2prop::NORMAL;
               auto* bf = reinterpret_cast<__nv_bfloat16*>(actPtr);
               const dim3 g((unsigned)period), b(160);
               const bool gh = period >= 195;
@@ -4819,8 +4816,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               static const int gaaTokEnv = -1;
               const int gaaTok = gaaTokEnv >= 0 ? gaaTokEnv : (period > 448 ? 1 : 0);
               static const int gaaL2 = -1;
-              using A = cuda::access_property;
-              const uint64_t aProp = static_cast<uint64_t>((gaaL2 > 0 || (gaaL2 < 0 && rows > 1536)) ? A{A::persisting{}} : A{});
+              const uint64_t aProp = (gaaL2 > 0 || (gaaL2 < 0 && rows > 1536)) ? l2prop::PERSISTING : l2prop::NORMAL;
               if ((gaaTok & 1) && preCond && preAct && pdl8) {
                 if constexpr (A16 && !R) {
                   if (lfmath::allowApprox() && gaaA2On()) {
@@ -4926,8 +4922,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
             static const int preActEnv = -1;
             const bool preAct = preActEnv >= 0 ? (preActEnv != 0) : ((int)rows <= 64 * tri90::smCount());
             static const int gaaL2 = -1;
-            using A = cuda::access_property;
-            const uint64_t aProp = static_cast<uint64_t>((gaaL2 > 0 || (gaaL2 < 0 && rows > 1536)) ? A{A::persisting{}} : A{});
+            const uint64_t aProp = (gaaL2 > 0 || (gaaL2 < 0 && rows > 1536)) ? l2prop::PERSISTING : l2prop::NORMAL;
             if (ADALN_DUAL8 && !out2 && preCond) {
               ADALN_DUAL_DONE = true;
               static const int dualTok = 1;

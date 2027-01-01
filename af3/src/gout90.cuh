@@ -29,7 +29,7 @@
 #endif
 #include "flash90_vscale.cuh"
 #include "seer_meta.cuh"  // seer::emitQ8/emitK8 for goutggin90.cuh (included inside namespace gout90)
-#include <cuda/annotated_ptr>
+#include "l2prop.h"
 #include "gridbias90.cuh"
 #if !defined(LF_GOUT90_TU)
 #include "gin90.cuh"
@@ -41,10 +41,7 @@ inline int goutL2Mask() {
   return m;
 }
 inline uint64_t goutL2Prop(int mode) {
-  using A = cuda::access_property;
-  if (mode == 1) return static_cast<uint64_t>(A{A::streaming{}});
-  if (mode == 2) return static_cast<uint64_t>(A{A::persisting{}});
-  return static_cast<uint64_t>(A{});
+  return mode == 1 ? l2prop::STREAMING : mode == 2 ? l2prop::PERSISTING : l2prop::NORMAL;
 }
 inline float goutPairOutFrac() {
   const int f = (goutL2Mask() >> 1) & 3;
