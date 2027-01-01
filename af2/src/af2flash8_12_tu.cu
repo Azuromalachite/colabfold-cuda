@@ -367,12 +367,9 @@ bool ready(int cc) {
 void launch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
             const half* bias, int biasStride, half* out,
             int n, int NK, int heads, size_t rows, int sw, bool spec, cudaStream_t stream) {
-  if (n <= 0 || rows == 0 || heads <= 0) return;
-  const size_t maxRows = (65535u / (size_t)heads) * (size_t)RR;
-  if (rows > maxRows) return;
-  const uint64_t gx = ((uint64_t)n + (uint64_t)BQ - 1u) / (uint64_t)BQ;
-  const size_t gy = ((rows - 1u) / (size_t)RR + 1u) * (size_t)heads;
-  const dim3 grid((unsigned)gx, (unsigned)gy);
+  LaunchGrid g{};
+  if (!computeGrid(n, heads, rows, BQ, g)) return;
+  const dim3 grid(g.x, g.y);
   if (spec) {
     af2Flash8_12K<true><<<grid, 256, SMEM, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw);
   } else {
@@ -644,12 +641,9 @@ bool ready128(int cc) {
 void launch128(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
                const half* bias, int biasStride, half* out,
                int n, int NK, int heads, size_t rows, int sw, bool spec, cudaStream_t stream) {
-  if (n <= 0 || rows == 0 || heads <= 0) return;
-  const size_t maxRows = (65535u / (size_t)heads) * (size_t)RR;
-  if (rows > maxRows) return;
-  const uint64_t gx = ((uint64_t)n + (uint64_t)BQ_128 - 1u) / (uint64_t)BQ_128;
-  const size_t gy = ((rows - 1u) / (size_t)RR + 1u) * (size_t)heads;
-  const dim3 grid((unsigned)gx, (unsigned)gy);
+  LaunchGrid g{};
+  if (!computeGrid(n, heads, rows, BQ_128, g)) return;
+  const dim3 grid(g.x, g.y);
   if (spec) {
     af2Flash8_128K<true><<<grid, 512, SMEM_128, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw);
   } else {

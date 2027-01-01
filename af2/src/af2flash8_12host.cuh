@@ -2,9 +2,10 @@
 // Included inside af2/src/evoformer.cuh when LF_AF2_FLASH8_12 && LF_GATE_OUT_SM12.
 #pragma once
 #include "af2flash8_12.h"
+#if !(defined(LF_AF2_FLASH8_12_NO_CUDA_HEADERS) && LF_AF2_FLASH8_12_NO_CUDA_HEADERS)
 #include "af2grid12host.cuh"
+#endif
 #if LF_AF2_FLASH8_12 && LF_GATE_OUT_SM12
-#include <climits>
 
 namespace af2flash8 {
 
@@ -23,16 +24,13 @@ inline bool run(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
   if (tc5a::ready()) return false;
   const int cc = ccOf();
   if (cc != 120 && cc != 121 && !(AF2GRID12_ADA && cc == 89)) return false;
-  if (n < 256 || heads != 4 || rows == 0 || stride < n || (stride & 7) != 0) return false;
-  const size_t maxRows = (65535u / (size_t)heads) * (size_t)RR;
-  if (rows > maxRows) return false;
-  const uint64_t nk64 = (((uint64_t)n + 63u) / 64u) * 64u;
-  if (nk64 > (uint64_t)INT_MAX) return false;
+  RunDims dims{};
+  if (!validateRunDims(n, heads, rows, stride, dims)) return false;
   if (!qkvg || !K8 || !bias || !out) return false;
   if ((((uintptr_t)qkvg | (uintptr_t)K8 | (uintptr_t)Vt8 | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
   if (!fitsSmem(SMEM) || !ensureReady()) return false;
-  const int NK = (int)nk64;
-  const int sw = (n >= 3500) ? 4 : 0;
+  const int NK = dims.nk;
+  const int sw = dims.sw;
   const bool spec = flash8Spec(-1, n);
 #if LF_AF2_FLASH8_128_SM12
   if (n >= MIN_N_128 && (cc == 120 || cc == 121) && fitsSmem(SMEM_128) &&
