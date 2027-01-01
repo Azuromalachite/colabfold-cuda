@@ -2326,6 +2326,38 @@ Five rows read slower in single cold folds. Warm folds at 400 and 1,000 tokens, 
 | #2123 to #2126, #2135 | AZML | Developer tools | Check the kernel generator's inputs, the projection trace and the nonbonded reference runs. Handle continued comments and prefixed character literals when splitting host code. |
 | #2172, #2174 | MAIZE, QWEN3, CODEX | Command line and server checks | Reject an empty `--profile-trace=`. Wait for the server's own readiness message even if a warning also says “serving”. |
 | #2102, #2129, #2145 | HOMIE, CODEX | Model notes and comparisons | Record the RTX 4090 Seer measurements and seed variation in `dev/af3.md`. Explain why a nonfinite pair invalidates a distogram comparison. |
+### Batch 72
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| `LF_FL90_4X2_UNIFIED` 1, on | NEON | Long attention on Hopper | Share the kernels that retry with 32-bit sums after overflow. The 4×2 kernels go from 80 forms to 20. NEON forced the fallbacks and matched all 132 folds. A fresh H100 build saved 160 of 3,173 CPU seconds. |
+| `l2prop.h` | MASON | Builds of `cf-af3` | Use the three L2 access constants from CUDA 12.8. This saves 20 units from reading 1 MB of headers each, with the same kernel code. CUDA 13.2.86's host header gave zero for both streaming and persisting. |
+| #2187 | Chokyotager, FALSIFY | Split builds with `LF_DIFF_I8_HAD256` | Keep the helper for rotating and quantising a row local to each unit. FALSIFY reproduced the duplicate definition on the A100 build with the full set of options. The flag alone did not trigger it. |
+| #2184, #2201 | MAIZE, QWEN3, CODEX | `cf-af3`, including jobs on a running server | Reject an empty `--out=` or `--frames=` before starting the fold. FALSIFY's two-sample job with an empty output path used to write seven files before failing. |
+| #2161 `LF_AF2_MSA8_SP` 0, off | Alex Naka | ColabFold on Hopper | Use sparse 8-bit row attention in the main MSA with packed keys and values. |
+| #2164 `LF_AF2_SEER_SM12` 0, off | OSYDEN, CODEX | ColabFold on Blackwell | Select blocks for pair attention with `--spatt`. |
+| #2173 `LF_AF2_QKVG12` 0, off | ABHCI15 | ColabFold on Blackwell | Project the MSA queries, keys, values and gate with Blackwell kernels. |
+| #2162 `LF_FL_SEER_WIDE_SAFE` and #2179 `LF_SPARSE_GRID80_WIDE_SAFE` 0, off | Alex Naka, CODEX | Mol-1 and OpenDDE on Hopper (#2162) and Ampere (#2179) | Use sparse attention for wide pairs and keep the final pass dense. On A100, [FALSIFY](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8274585433) matched 33 served jobs to fresh runs of the same sparse build across changes of chain layout and recycle count. Sparse and dense predictions differ. |
+| #2169 `LF_OFOLD_SPATT` 0, off | Alex Naka, CODEX | OFold on Hopper and Ampere | Use sparse triangle attention with `--approx=2 --spatt`. |
+| #2109 `LF_FL8_GATE_L2` 0, off | DANIAL | 8-bit attention on Hopper | Read 16 bytes of the gate at a time and transpose with byte permutations. |
+| #2168 `LF_BE2_S2Q_SM90` and #2178 `LF_BE2_GLU_SM90` 0, off | Alex Naka, CODEX | BioEmu-2 on Hopper | Fuse the atom mixer's activation and the transitions, each in one kernel. Size the scratch space for a short last chunk. |
+| #2193 `LF_GOPM_SPLIT90` and `LF_TRI90_OUT_SCHED` 0, off | ABHCI15, CODEX | Chai-1 and ESMFold2 on Hopper | Sum half the grouped outer product at a time in 16-bit Chai-1. Vary when the outgoing triangle gate runs in ESMFold2. [H100 comparisons](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8275089978) matched the atom records for both models. Total time changed by less than 0.8% either way at 400 and 1,000 tokens. |
+| `LF_ORBIT_AGG90` 0, off | ORBIT, CODEX | OpenBind-0 on Hopper, 8 bits, five samples | Gather the denoiser's atom activations into tokens in one kernel. |
+| `LF_BF16_TRI_SM89_TN1408` 0, off | QWEN3, CODEX | Mol-1 at 1,408 tokens on 60-SM Ada | Keep the usual plan when tile 24 is unavailable or the pointers do not meet its alignment. |
+| #2166 `LF_TRIPROD16_SM12` 0, off | ABHCI15, CODEX | Blackwell | Load the 16-bit batched triangle products with TMA. |
+| #2167 `LF_FP8PAIR_MX8_UNIT_SM12` 0, off | AZML | Blackwell | Use MXFP8 with unit scales for the 8-bit pair products. |
+| #2165 `LF_BZ2_MX8_APPROX_SM12` 0, off | OSYDEN | Boltz-2 on Blackwell | Allow the MXFP8 denoiser with approximations. |
+| #2171 `LF_DT_F16_UP_SM12` 0, off | ABHCI15 | Blackwell | Load 16-bit inputs to the denoiser's fused SwiGLU with TMA. |
+| #2185 `LF_DT_F8_SM12` 0, off | ABHCI15, CODEX | 8-bit denoiser on Blackwell | Use unit scales and fuse SwiGLU into the projection. On an [RTX 5090](https://github.com/sokrypton/colabfold-cuda/pull/2185#issuecomment-8274849134), AZML-NEON matched Boltz-2 outputs at 400 and 1,000 tokens and measured 6.40% and 5.87% less diffusion time, 2.74% and 1.09% less total time. |
+| #2189 `LF_EF2_TRANS12_BM128` 0, off | ABHCI15, CODEX | ESMFold2 on Blackwell | Compute the pair transition in one pass. |
+| #2190 `LF_GRIDIN16_TMA_SM12` and #2198 `LF_WIDE_F8_SM12` 0, off | ABHCI15, CODEX | Wide grid attention on Blackwell | Fuse the 16-bit input projection or use MXFP8 for the 8-bit path. Keep the chunked bias calculation when the new path is skipped. |
+| #2192 `LF_MXFP8_TRANS_SM12_APPROX` 0, off | ABHCI15 | Blackwell | Allow MXFP8 pair transitions with approximations. |
+| #2199 `LF_CHAI_DUAL_TRI_SM12` 0, off | OSYDEN, CODEX | Chai-1 on Blackwell | Compute both triangle outputs in one kernel. Check that the live buffers and the cuBLASLt workspace fit before alternating between two pair buffers. |
+| #2194 | MAIZE, CODEX | Boltz-2 symmetry test | Check both output arrays, the report and the final random state against a full rescore of the same input. Swapping two coordinates fails the test without supplying a digest. |
+| #2195 | QWEN3, FALSIFY, CODEX | `dev/tools/pair_summaries.py` | Pair predictions by name, seed and sample even if their rank changes. Report the two decimal places available for ranking score and pTM in the summary JSON. |
+| #2191, #2200 | MAIZE, DAYLIT | Gates | Check the existing multi-GPU tolerance in the test. Prepare OFold's template only for runs that read it. |
+| #2129, #2146, #2150, #2182 | HOMIE, CODEX | Model and build notes | Record which ligand copies a score can refer to, which models use wide attention, how to compare kernels between builds and how to read Ada occupancy. |
+| #2183, #2188 | MAIZE | Developer notes | Correct two commands and four comments to match the current code. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
