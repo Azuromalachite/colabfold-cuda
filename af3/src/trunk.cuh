@@ -500,6 +500,13 @@ __global__ void msaEmbedK(const int* rows, const float* deletion, const float* W
 #error "LF_EMBED_LR_REUSE must be 0 or 1"
 #endif
 
+#ifndef LF_EMBED_SINGLE_ONCE
+#define LF_EMBED_SINGLE_ONCE 0
+#endif
+#if LF_EMBED_SINGLE_ONCE != 0 && LF_EMBED_SINGLE_ONCE != 1
+#error "LF_EMBED_SINGLE_ONCE must be 0 or 1"
+#endif
+
 // CHAI_MSA_DEPTH is defined in deep_msa_plan.h.
 struct Trunk {
   int n, S;                 // tokens, MSA rows used
@@ -1435,11 +1442,15 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
 #else
   constexpr bool haveLR = false;
 #endif
+  // Only a pass that makes its pair from s_init has this projection early. The
+  // template stack uses the pair, leaving t.single available until buildSingle.
+  bool singleReady = false;
   if (!haveLR) {
     // the pair from target_feat (AF3), or from s_init = target_feat's single projection (OpenDDE)
     const float* pairSource = t.targetFeat; int sourceWidth = t.F;
     if (M.flag("trunk.dialect.pairInitFromSingle")) {
-      float* sInit = scratch<float>("emb.sInit", (size_t)n * t.Cs);
+      singleReady = LF_EMBED_SINGLE_ONCE;
+      float* sInit = singleReady ? t.single : scratch<float>("emb.sInit", (size_t)n * t.Cs);
       linear<float, float>(t.targetFeat, sInit, n, t.F, t.Cs, E + "singleActivations");
       pairSource = sInit; sourceWidth = t.Cs;
     }
@@ -1587,7 +1598,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   onSeam("z_after_template", t.pair, pairs * C);
   // msa and single
   auto buildSingle = [&]() {
-    linear<float, float>(t.targetFeat, t.single, n, t.F, t.Cs, E + "singleActivations");
+    if (!singleReady) linear<float, float>(t.targetFeat, t.single, n, t.F, t.Cs, E + "singleActivations");
     T* sln = scratch<T>("emb.prevsln", (size_t)n * t.Cs);
     // (chai's first pass recycles s_init, which t.single holds at this point)
     layerNorm2<float, T>(chai && t.pass == 0 ? t.single : t.prevSingle, sln, n, t.Cs, E + "prevSingleEmbeddingNormScale",
