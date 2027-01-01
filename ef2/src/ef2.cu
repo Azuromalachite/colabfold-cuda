@@ -1449,6 +1449,7 @@ int main(int argc, char** argv) {
   processSettings(argc, argv, true, true);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
   {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: the trunk across several GPUs (before any CUDA call)
+    if (world > 1 && proc().f32) { fprintf(stderr, "--f32 runs on one GPU: leave out --gpus\n"); return 1; }
     if (world > 1)
       for (int i = 1; i < argc; ++i)
         if (!strcmp(argv[i], "--embeddings-only") || !strncmp(argv[i], "--serve", 7) || !strncmp(argv[i], "--warm", 6) ||
