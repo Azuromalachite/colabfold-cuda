@@ -27,7 +27,7 @@ const char* ATOM37[37] = {"N", "CA", "C", "CB", "O", "CG", "CG1", "CG2", "OG", "
                           "OE2", "CH2", "NH1", "NH2", "OH", "CZ", "CZ2", "CZ3", "NZ", "OXT"};
 
 std::string refFormatPdb(int L, const int* asym, int firstAsym, const int* aatype, const int* ri,
-                         const int* mask37, const float* pos, const float* plddt) {
+                         const float* mask37, const float* pos, const float* plddt) {
   std::string pdb;
   pdb.reserve((size_t)L * 8 * 82);
   int serial = 1;
@@ -42,7 +42,7 @@ std::string refFormatPdb(int L, const int* asym, int firstAsym, const int* aatyp
     else if (resSeq >= -9999 && resSeq <= 99999) std::snprintf(resField, sizeof resField, "%5d   ", resSeq);
     else std::snprintf(resField, sizeof resField, "%5d   ", ((resSeq % 100000) + 100000) % 100000);
     for (int a = 0; a < 37; ++a) {
-      if (mask37[aa * 37 + a] == 0) continue;
+      if (mask37[aa * 37 + a] == 0.f) continue;
       const float* p = &pos[((size_t)i * 37 + a) * 3];
       const int s = (serial++) % 100000;
       const int n = std::snprintf(line, sizeof line,
@@ -114,11 +114,11 @@ void testFixedFormatEdgeCases() {
 }
 
 void testPdbParityAndOverflowSafety() {
-  std::vector<int> mask37(21 * 37, 0);
+  std::vector<float> mask37(21 * 37, 0.f);
   for (int aa = 0; aa < 21; ++aa) {
     for (int a = 0; a < 37; ++a) {
       // Enable ~10 atoms per residue, covering every one of the 37 atom slots across aa=0..20.
-      if (a < 5 || ((aa + a) % 5 == 0)) mask37[aa * 37 + a] = 1;
+      if (a < 5 || ((aa + a) % 5 == 0)) mask37[aa * 37 + a] = 1.f;
     }
   }
 
@@ -164,7 +164,7 @@ void testPdbParityAndOverflowSafety() {
   // Serial wrapping past 100,000 atoms
   {
     const int L = 3000;
-    std::vector<int> fullMask(21 * 37, 1);  // 3000 * 37 = 111,000 atoms -> wraps 100,000
+    std::vector<float> fullMask(21 * 37, 1.f);  // 3000 * 37 = 111,000 atoms -> wraps 100,000
     std::vector<int> asym(L, 0), aatype(L, 0), ri(L);
     std::vector<float> pos((size_t)L * 37 * 3, 1.25f), plddt(L, 90.0f);
     for (int i = 0; i < L; ++i) ri[i] = i;
@@ -191,9 +191,9 @@ void testPdbParityAndOverflowSafety() {
 void runBench() {
   const int L = 1250;  // ~10,000 atoms
   const int reps = 50;
-  std::vector<int> mask37(21 * 37, 0);
+  std::vector<float> mask37(21 * 37, 0.f);
   for (int aa = 0; aa < 21; ++aa)
-    for (int a = 0; a < 8; ++a) mask37[aa * 37 + a] = 1;  // 10,000 atoms exact
+    for (int a = 0; a < 8; ++a) mask37[aa * 37 + a] = 1.f;  // 10,000 atoms exact
   std::vector<int> asym(L), aatype(L), ri(L);
   std::vector<float> pos((size_t)L * 37 * 3), plddt(L);
   std::mt19937 rng(7);

@@ -202,7 +202,7 @@ inline void appendAf2PassPdbAtomLine(std::string& out, int serial, const char* a
 }
 
 inline std::string formatAf2Pdb(int L, const int* asym, int firstAsym, const int* aatype, const int* ri,
-                                const int* mask37, const float* pos, const float* plddt,
+                                const float* mask37, const float* pos, const float* plddt,
                                 const char* const* atom37, const char* const* restype3,
                                 char (*chainFn)(int)) {
   std::string pdb;
@@ -217,7 +217,7 @@ inline std::string formatAf2Pdb(int L, const int* asym, int firstAsym, const int
     const char* resName = restype3[aatype[i] > 19 ? 20 : aa];
     const float b = plddt[i];
     for (int a = 0; a < 37; ++a) {
-      if (mask37[aa * 37 + a] == 0) continue;
+      if (mask37[aa * 37 + a] == 0.f) continue;
       const float* p = &pos[((size_t)i * 37 + a) * 3];
       const int s = (serial++) % 100000;
       appendAf2PdbAtomLine(pdb, s, atom37[a], resName, chain, resField, 8,
