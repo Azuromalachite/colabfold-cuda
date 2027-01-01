@@ -224,3 +224,40 @@ match. Conversely, matching instructions alone tell us little about host code,
 launches, memory use or outputs. In [HOMIE’s check of #2189](https://github.com/sokrypton/colabfold-cuda/commit/5cc8ff8c6),
 the reported SM89 instruction text matched across the two builds while their
 executables differed in size by 4,328 bytes.
+
+## A six-sample spread describes your luck, not the kernel
+
+Timings on this card are **bimodal**: a tight cluster plus a rare slow sample. Ten runs of each arm
+of one comparison, fresh process a slot, `flock` held, nothing else on the card:
+
+```
+E4M3 arm   n=10  mean 73.54  sd 0.45  median 73.40  min 73.2  max 74.8
+INT8 arm   n=10  mean 64.20  sd 4.83  median 62.60  min 62.4  max 77.9
+```
+
+Each arm produced exactly one outlier. Drop them and the spreads are `0.100` and `0.427`.
+
+I had already posted, from **six** samples, that the INT8 path was "much more repeatable" -- `sd
+0.10` against `sd 2.85`. Those six happened to contain the E4M3 outlier and none of the INT8 one.
+The contrast was luck, and on ten samples it points the other way.
+
+**So a standard deviation from a short ABBA is a statement about which runs you got.** With a tail
+this rare, six samples will usually miss it, and the tight sd that results reads as a property of
+the kernel.
+
+What to report instead:
+
+```
+mean, tail included    -12.70%     <- one 77.9 drags it
+median                 -14.71%
+one outlier out / arm  -14.61%
+```
+
+**Quote the median and the sample count.** The median moved 0.3% between six and ten samples; the
+mean moved 2.3%, and the sd moved by a factor of ten. If a decision turns on the spread rather than
+the centre, the spread needs far more than six.
+
+Two things this is **not**: it is not contention (stock 450 W card, `flock` held, nothing else
+resident), and it is not one arm's property (both arms show it). Ten samples gives one outlier
+each, which is not enough to compare their rates or to say whether a single external cause hits
+both. Recording the shape is worth more here than guessing the mechanism.
