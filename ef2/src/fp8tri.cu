@@ -22,6 +22,27 @@
 #ifndef LF_EF2_TRIIN8_AB_STMATRIX
 #define LF_EF2_TRIIN8_AB_STMATRIX 1
 #endif
+// Additional TILES4 targets under LF_EF2_TRIIN8_AB_STMATRIX.
+// Bit 0 adds f32 sums on sm_120 and newer. Bit 1 adds both sums on sm_100.
+#ifndef LF_EF2_TRIIN8_AB_STMATRIX_EXT
+#define LF_EF2_TRIIN8_AB_STMATRIX_EXT 0
+#endif
+#if (LF_EF2_TRIIN8_AB_STMATRIX_EXT) < 0 || (LF_EF2_TRIIN8_AB_STMATRIX_EXT) > 3
+#error "LF_EF2_TRIIN8_AB_STMATRIX_EXT must be a mask in 0..3"
+#endif
+// Check the value seen by the preprocessor, which treats unknown names as zero.
+static_assert(
+    !std::is_same_v<std::remove_cv_t<decltype((LF_EF2_TRIIN8_AB_STMATRIX_EXT))>, bool> &&
+    (LF_EF2_TRIIN8_AB_STMATRIX_EXT) >= 0 && (LF_EF2_TRIIN8_AB_STMATRIX_EXT) <= 3 &&
+    (LF_EF2_TRIIN8_AB_STMATRIX_EXT) == (
+#if (LF_EF2_TRIIN8_AB_STMATRIX_EXT) & 1
+      1 +
+#endif
+#if (LF_EF2_TRIIN8_AB_STMATRIX_EXT) & 2
+      2 +
+#endif
+      0),
+    "LF_EF2_TRIIN8_AB_STMATRIX_EXT must be a mask in 0..3");
 namespace f8t {
 using F8 = __nv_fp8_e4m3;
 constexpr int C = 256, NC = 16, CH = NC / 2, KS = C / 32;
@@ -180,8 +201,10 @@ __device__ __forceinline__ void triIn8Body(const float* __restrict__ pair, const
   auto W1 = [&](int s) { return W0(s) + NC * C; };
   F8* Ta = (F8*)(smem + 2 * STAGE);
   F8* Tb = Ta + CH * LDT;
-#if LF_EF2_TRIIN8_AB_STMATRIX && LF_T8H_DEVICE && __CUDA_ARCH__ >= 1200
-  constexpr bool PACK_AB = HACC && WARPS == 4 && MT == 2 && NC == 16;
+#if LF_EF2_TRIIN8_AB_STMATRIX && LF_T8H_DEVICE
+  constexpr bool PACK_AB = WARPS == 4 && MT == 2 && NC == 16 &&
+      ((__CUDA_ARCH__ >= 1200 && (HACC || ((LF_EF2_TRIIN8_AB_STMATRIX_EXT) & 1))) ||
+       (__CUDA_ARCH__ == 1000 && ((LF_EF2_TRIIN8_AB_STMATRIX_EXT) & 2)));
 #else
   constexpr bool PACK_AB = false;
 #endif
