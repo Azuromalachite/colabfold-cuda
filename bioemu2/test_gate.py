@@ -56,6 +56,38 @@ class BioEmu2GateTests(unittest.TestCase):
         self.assertIn("error", got)
         self.assertIn("CA atoms", got["error"])
 
+    def test_non_ca_nonfinite_in_later_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "6mrr-crystal.pdb", Path(tmp) / "sample-1.pdb"
+            write_ca_pdb(first, [(0., 0., 0.), (3.8, 0., 0.)])
+            self.gate.FIX = tmp
+            self.gate.TMP = tmp
+            (Path(tmp) / "6mrr.pdb").write_text(first.read_text())
+            score = self.gate.fold_cases("")["6mrr"][2]
+            samples = [str(first), str(second)]
+            for rec, value in (("ATOM", "nan"), ("HETATM", "-inf"), ("HETATM", "inf")):
+                row = f"{rec:<6}{3:5d}  CB  ALA A{1:4d}    {1.:8.3f}{2.:8.3f}{value:>8}  1.00 90.00           C\n"
+                second.write_text(first.read_text().replace("END\n", row + "END\n"))
+                with self.subTest(rec=rec, value=value), \
+                     mock.patch.object(self.gate, "kabsch_rmsd", return_value=0.), \
+                     mock.patch.object(self.gate, "fold", return_value=(samples, "ok", None)):
+                    self.assertEqual(self.gate.ca(first), self.gate.ca(second))
+                    for got in (score(samples), self.gate.propagation("")):
+                        self.assertIn("sample-1.pdb: non-finite coordinates on line 3", got["error"])
+
+    def test_nucleic_checks_later_samples_without_requiring_ca(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(self.gate, "bonds", return_value={"ok": 1}) as bonds:
+            first, second = Path(tmp) / "a.pdb", Path(tmp) / "b.pdb"
+            write_ca_pdb(first, [(1., 2., 3.)])
+            row = first.read_text().replace(" CA ", " P  ")
+            first.write_text(row)
+            score = self.gate.fold_cases("")["rna-dna"][2]
+            self.assertEqual(score([str(first)]), {"ok": 1})
+            for bad in ("END\n", "ATOM      1\n", row.replace("3.000", "  nan"), row.replace("3.000", "*****")):
+                second.write_text(bad)
+                self.assertIn("b.pdb:", score([str(first), str(second)])["error"])
+            bonds.assert_called_once()
+
     def test_chain_ok_handles_single_ca_without_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             one_ca = Path(tmp) / "one.pdb"

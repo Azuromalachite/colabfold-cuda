@@ -179,12 +179,31 @@ def oracle_pair(name, job, dump, export, flags, weights):
             yield arm, run_oracle(name, job, dump, export, flags, weights, fast, workdir)
 
 
-def ca(pdb, chain=None):
+def ca(pdb, chain=None, *, check_atoms=False):
+    """Read CA positions. For generated samples, check all atoms during the same pass."""
     out = []
+    seen = False
     with open(pdb) as f:
-        for line in f:
-            if line.startswith(("ATOM", "HETATM")) and line[12:16] == " CA " and line[16] in " A" and (chain is None or line[21] == chain):
-                out.append([float(line[30:38]), float(line[38:46]), float(line[46:54])])
+        for lineno, line in enumerate(f, 1):
+            if not line.startswith(("ATOM", "HETATM")):
+                continue
+            keep = (line[12:16] == " CA " and line[16:17] in (" ", "A")
+                    and (chain is None or line[21:22] == chain))
+            if not keep and not check_atoms:
+                continue
+            if len(line.rstrip("\r\n")) < 54:
+                raise ValueError(f"short atom record on line {lineno}")
+            try:
+                xyz = [float(line[30:38]), float(line[38:46]), float(line[46:54])]
+            except ValueError as exc:
+                raise ValueError(f"invalid coordinates on line {lineno}") from exc
+            if check_atoms and not all(map(math.isfinite, xyz)):
+                raise ValueError(f"non-finite coordinates on line {lineno}")
+            seen = True
+            if keep:
+                out.append(xyz)
+    if check_atoms and not seen:
+        raise ValueError("no atom records")
     return out
 
 
@@ -257,17 +276,18 @@ def fold_cases(weights):
     def score6mrr(samples):
         ref = ca(crystal)
         r = []
-        for s in samples:
-            pts = ca(s)
-            if len(pts) != len(ref):
-                return {"error": f"{os.path.basename(s)}: {len(pts)} CA atoms, expected {len(ref)}"}
+        for i, s in enumerate(samples):
             try:
+                pts = ca(s, check_atoms=True)
+                if len(pts) != len(ref):
+                    return {"error": f"{os.path.basename(s)}: {len(pts)} CA atoms, expected {len(ref)}"}
+                if i == 0:
+                    caca, ok = _chain_spacing(pts)
+                    if not ok:
+                        return {"error": f"{os.path.basename(s)}: invalid CA-CA median {caca}"}
                 r.append(kabsch_rmsd(pts, ref))
-            except ValueError as exc:
+            except (OSError, ValueError) as exc:
                 return {"error": f"{os.path.basename(s)}: {exc}"}
-        caca, ok = chain_ok(samples[0])
-        if not ok:
-            return {"error": f"{os.path.basename(samples[0])}: invalid CA-CA median {caca}"}
         return {"rmsd": round(r[0], 3), "mean": round(sum(r) / len(r), 3), "best": round(min(r), 3),
                 "caca": round(caca, 3)}
 
@@ -280,10 +300,19 @@ def fold_cases(weights):
             return b
         return {**got, **b}
 
+    def score_nucleic(samples):
+        # Only the first sample goes to bonds.py. None of these files needs CA atoms.
+        for sample in samples:
+            try:
+                ca(sample, check_atoms=True)
+            except (OSError, ValueError) as exc:
+                return {"error": f"{os.path.basename(sample)}: {exc}"}
+        return bonds(samples[0], "A,C,G,U,DA,DC,DG,DT", "nucleic")
+
     cases["6mrr"] = (["--job=" + os.path.join(JOBS, "6mrr.json")], w, score6mrr)
     cases["6mrr-equilibrium"] = (["--job=" + os.path.join(JOBS, "6mrr.json"), "--mode=equilibrium"], w, score6mrr)
     cases["6mrr-gol-sep"] = (["--job=" + os.path.join(JOBS, "6mrr-gol-sep.json")], w, score6mrr_gol_sep)
-    cases["rna-dna"] = (["--job=" + os.path.join(JOBS, "rna-dna.json")], w, lambda s: bonds(s[0], "A,C,G,U,DA,DC,DG,DT", "nucleic"))
+    cases["rna-dna"] = (["--job=" + os.path.join(JOBS, "rna-dna.json")], w, score_nucleic)
     return cases
 
 
@@ -299,11 +328,17 @@ def propagation(weights):
         return {"error": text.strip().splitlines()[-1] if text.strip() else "failed"}
     if len(samples) < 2 or len(samples) % 2:
         return {"error": f"expected at least 2 propagation frames in pairs, got {len(samples)}"}
-    ref = ca(start)
+    try:
+        ref = ca(start, check_atoms=True)
+    except (OSError, ValueError) as exc:
+        return {"error": f"{os.path.basename(start)}: {exc}"}
     # sample i * 2 + k is trajectory i, step k + 1
     first = []
     for i, sample in enumerate(samples):
-        pts = ca(sample)
+        try:
+            pts = ca(sample, check_atoms=True)
+        except (OSError, ValueError) as exc:
+            return {"error": f"{os.path.basename(sample)}: {exc}"}
         if len(pts) != len(ref):
             return {"error": f"{os.path.basename(sample)}: {len(pts)} CA atoms, expected {len(ref)}"}
         caca, ok = _chain_spacing(pts)
