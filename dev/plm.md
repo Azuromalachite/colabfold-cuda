@@ -102,3 +102,39 @@ python plm/test_esm3.py refs --bundle <a directory holding lm/esm3.bin.zst> --re
 Five 1UTN fixtures cover sequence alone, full coordinates, a 10-residue chain, a 32-residue chain with 24 missing frames and an extended chain with a missing frame.
 Relative L2 limits are 1e-4 for standard exact, 0.005 for standard fast and 0.02 for both INT8 modes.
 Omit `--require-bf16` to allow FP32 fallback, which must match exact output for the same bundle.
+
+## Whether ESM-C's INT8 tower path runs at all is a property of the checkpoint (2027-01-01)
+
+`esmc.cuh` reaches its resident-INT8 weight path -- `expandColumnsInt8`, and the three call sites
+around lines 1276, 1318 and 1463 -- only through `M.isResident(towerKey(w))`, which in
+`af3/src/common.cuh:2136` is:
+
+```c
+bool isResident(const std::string& k) const {
+  auto it = index.find(k);
+  return it != index.end() && it->second.kind == 'q';
+}
+```
+
+So the tower entries in `model.bin` must be stored as `'q'`: INT8 codes plus a float32 scale a
+column. **It is not a runtime flag and not a shape condition.** Any gate inside the expander --
+alignment, row-block size, a `g >= 8 && (g & 7) == 0` fast path -- is downstream of an entry kind
+the blob either has or does not.
+
+The practical consequence, found the expensive way. With the `esmc-600m` blob that `--weights-dir`
+fetches here (`esmc_600m.bin.zst`, 1.1 GB), an instrumented build printed **neither** the fast-path
+line nor the fallback line: no tower took the `'q'` branch, so `expandColumnsInt8` was never called.
+Two binaries differing only inside that function therefore produce byte-identical embeddings, the
+same SHA-256 and a flat wall-clock -- a parity result that looks like a clean confirmation and
+measures nothing.
+
+So when testing anything in the INT8 tower path, **establish reachability before parity**:
+
+```c
+// on entry to the function, OUTSIDE any feature #if
+{ static int n = 0; if (n < 3) fprintf(stderr, "reached g=%d in=%d out=%d\n", g, in, out); ++n; }
+```
+
+Outside the `#if`, because a probe on the fast path alone cannot distinguish *the gate declined*
+from *the function was never called*, and those want opposite fixes. Confirm the probe's strings
+are in the instrumented binary and absent from the control, or its silence proves nothing either.
