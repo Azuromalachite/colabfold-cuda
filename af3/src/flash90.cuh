@@ -94,7 +94,7 @@ inline uint32_t* spBufDev() {
 #endif
   return d;
 }
-#if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && (defined(LF_AF3_MAIN_TU) || (defined(LF_PAIR90_TU_SPLIT) && LF_AF2_SEER_ON))
+#if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && (defined(LF_AF3_MAIN_TU) || (defined(LF_PAIR90_TU_SPLIT) && (LF_AF2_SEER_ON || LF_AF2_SEER_SM12)))
 // The means are [n][ceil(n/64)][128], the selector scratch uses fixed strides.
 // Allocate once before this trunk's first pass, never inside a captured graph.
 inline bool prepareSeer16(int n, bool af2Eight = false) {

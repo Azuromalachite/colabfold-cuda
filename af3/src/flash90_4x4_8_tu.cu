@@ -73,7 +73,7 @@ void run8_4x4L64E1(const Params&, int, cudaStream_t, bool) { noE5(); }
 
 // The selector and its host entry point are defined once, in the hot unit (flash90_4x4_8_hot_tu.cu): its kernels launch
 // with the hot forms, and a fold then loads no 4x4 unit's whole module for them.
-#if LF_FL_SP_SEER != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER_ON || LF_AF2_SP || LF_AF2_MSA16_SP_ON) && defined(LF_FL8_4X4_HOT)
+#if LF_FL_SP_SEER != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER_ON || LF_AF2_SP || LF_AF2_MSA16_SP_ON || (defined(LF_AF2_SEER_SM12) && LF_AF2_SEER_SM12)) && defined(LF_FL8_4X4_HOT)
 namespace seer {
 #if LF_FL_SP_SEER_V3 != 0
 

@@ -5167,7 +5167,7 @@ inline void flash8LinesRun(const half* q, const uint8_t* k, const uint8_t* v, co
 #if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
 #include "tc5attn2host.cuh"
 #endif
-#if (LF_FL8_SP_SEER_SM12 || LF_FL8_SP_SEER_SM100) && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+#if (LF_FL8_SP_SEER_SM12 || LF_FL8_SP_SEER_SM100) && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && (defined(LF_AF3_MAIN_TU) || LF_AF2_SEER_SM12)
 // FP8 Blackwell, #1355 and #1359. The K view and the Q/K selector
 // layout are identical. The tcgen05 consumer always uses half queries.
 template <bool Q8>
@@ -5418,7 +5418,7 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
               a.ptxVersion >= 89 && a.numRegs > 4;
   }
   if (!ready12 || !fitsSmem(B12)) return false;
-#if LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+#if LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && (defined(LF_AF3_MAIN_TU) || LF_AF2_SEER_SM12)
   auto sparseKernel = [](auto q, auto ungated) {
     return flash8hSm12K<W12, MT12, RR12, 2, decltype(q)::value
 #if LF_GATE_OUT_SM12
@@ -5446,7 +5446,7 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
 #elif LF_GRID_QG_PACK
     if (ccOf() == 89) smemAttr((flash8hSm12K<W12, MT12, RR12, 2, true, true>), B12);
 #endif
-#if LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+#if LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && (defined(LF_AF3_MAIN_TU) || LF_AF2_SEER_SM12)
     if (ccOf() == 120 || ccOf() == 121) {
       smemAttr(sparseKernel(std::false_type{}, std::false_type{}), B12);
       smemAttr(sparseKernel(std::true_type{}, std::false_type{}), B12);
@@ -5466,7 +5466,7 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
   fl90::PV_HACC_USED = true;
   dim3 g12((n + BQ12 - 1) / BQ12, (unsigned)((rows + RR12 - 1) / RR12 * heads));
   const int sw12 = n >= 3500 ? 4 : 0;
-#if LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+#if LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && (defined(LF_AF3_MAIN_TU) || LF_AF2_SEER_SM12)
   if (spRowBase >= 0 && !qBias && (ccOf() == 120 || ccOf() == 121)
 #if LF_GRID_QG_PACK
       && !qgPack

@@ -3951,6 +3951,9 @@ inline void prepareModel() {
 }
 }  // namespace af2W8h
 #endif
+#if LF_AF2_SEER_SM12
+static LF_TLS bool AF2_SEER_SM12_OK = false;
+#endif
 template <int C = 128>
 inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, const std::string& A, int blk,
                                   bool starting, bool pairOnes, float* dst) {
@@ -4162,10 +4165,27 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
         gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12 && !useGo12F16, vt8);
     half* o = scratch<half>("fatt.o", pairs * Wp);
     if (f8) {
+#if LF_AF2_SEER_SM12
+      const int spBase1 = (C == 128 && AF2_SEER_SM12_OK && dst == pair && BW_SELECTOR.n == L) ? 0 : -1;
+      if (spBase1 >= 0) BW_SELECTOR.biasReady = false;
+#endif
 #if LF_AF2_FLASH8_12 && LF_GATE_OUT_SM12
       if (!af2flash8::run(qkvg, kv8, vt8, bias, stride, o, L, H, (size_t)L, usedQ8))
 #endif
-      flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + pairs * Wp, bias, stride, o, L, H, L, scale, nullptr, -1, vt8 != nullptr, true, usedQ8);
+      flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + pairs * Wp, bias, stride, o, L, H, L, scale, nullptr, -1, vt8 != nullptr, true, usedQ8
+#if LF_AF2_SEER_SM12
+#if LF_GRID_QG_PACK
+                , false
+#endif
+#if LF_VSMOOTH_SM89
+                , nullptr
+#endif
+#if LF_VSMOOTH_SM100
+                , nullptr
+#endif
+                , true, spBase1
+#endif
+      );
     }
 #if LF_TC5_AF2_ATTN && defined(LF_FLASH90_LINKED)
     else if (!mask && !FLASH_QHI && w.Dp == 32 && !fl90::GATE_OUT.in &&
@@ -4262,6 +4282,13 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     }
   }
   size_t R = std::max<size_t>(1, std::min<size_t>(L, AF2_CHUNK / ((size_t)L * 4 * Wp)));
+#if LF_AF2_SEER_SM12
+  const bool sp12Chunk = (C == 128 && f8 && AF2_SEER_SM12_OK && dst == pair && BW_SELECTOR.n == L);
+  if (sp12Chunk) {
+    if (R >= 4) R &= ~size_t(3);
+    BW_SELECTOR.biasReady = false;
+  }
+#endif
 #if defined(LF_AF2_SP80) && LF_AF2_SP80
   const bool sp80TriChunk = !f8 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !FLASH_QHI &&
       af2sp80::triEligible(A.c_str(), blk, L, stride, H, w.Dp, C, mask != nullptr);
@@ -4347,7 +4374,20 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #if LF_AF2_FLASH8_12 && LF_GATE_OUT_SM12
       if (!af2flash8::run(qkvg, kv8, vt8, bias, stride, o, L, H, bc, usedQ8))
 #endif
-      flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + rows * Wp, bias, stride, o, L, H, bc, scale, nullptr, -1, vt8 != nullptr, true, usedQ8);
+      flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + rows * Wp, bias, stride, o, L, H, bc, scale, nullptr, -1, vt8 != nullptr, true, usedQ8
+#if LF_AF2_SEER_SM12
+#if LF_GRID_QG_PACK
+                , false
+#endif
+#if LF_VSMOOTH_SM89
+                , nullptr
+#endif
+#if LF_VSMOOTH_SM100
+                , nullptr
+#endif
+                , true, (sp12Chunk && (b0 & 3) == 0 && R >= 4) ? (int)b0 : -1
+#endif
+      );
     }
 #if LF_AF2_FLASH16_12
     else if (af2flash16::runPair(qkvg, bias, stride, mask, o, L, H, w.Dp, bc, scale)) {}
@@ -4856,10 +4896,16 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned ch
                                  PH(trT + "/transition1/weights", blk), P(trT + "/transition1/bias", blk),
                                  PH(trT + "/transition2/weights", blk), P(trT + "/transition2/bias", blk), trIAda };
 #endif
+#if LF_AF2_SEER_SM12
+  AF2_SEER_SM12_OK = !extraStack && !keep && fl90::SPARSE_PASS;
+#endif
 #if LF_AF2_SEER_ON
   triangleUpdates(t.pair, t.pairMask, t.L, 128, S, blk, t.pairOnes, false, keep, !extraStack && !keep && fl90::SPARSE_PASS);
 #else
   triangleUpdates(t.pair, t.pairMask, t.L, 128, S, blk, t.pairOnes, false, keep);
+#endif
+#if LF_AF2_SEER_SM12
+  AF2_SEER_SM12_OK = false;
 #endif
   const size_t pairs = (size_t)t.L * t.L;
   const bool transDone = gout90::FUSE_TRANS.doneRows == pairs;

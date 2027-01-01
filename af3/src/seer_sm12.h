@@ -3,8 +3,14 @@
 // #1359. Compile the selector in both AF3 translation units. Keep explicitly
 // requested experiments unchanged (1 with LF_GRID_F32_APPROX_SM12=0 is the R4
 // benchmark arm; 2 also admits other 128-channel models, including on SM121).
+#ifndef LF_AF2_SEER_SM12
+#define LF_AF2_SEER_SM12 0
+#endif
+#if LF_AF2_SEER_SM12 != 0 && LF_AF2_SEER_SM12 != 1
+#error "LF_AF2_SEER_SM12 must be 0 or 1"
+#endif
 #ifndef LF_FL8_SP_SEER_SM12
-#if defined(LF_AF3_MAIN_TU) || defined(LF_SEER_KERNEL_TU)
+#if defined(LF_AF3_MAIN_TU) || defined(LF_SEER_KERNEL_TU) || LF_AF2_SEER_SM12
 #define LF_FL8_SP_SEER_SM12 1
 #define LF_SEER_SM12_AUTO 1
 #else
