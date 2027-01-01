@@ -2433,7 +2433,7 @@ Batch 71 and Batch 72 folded the same inputs, and the output files were compared
 |---|---:|---:|---|
 | H100, 108 folds | 106 | 2: RosettaFold3, see below | none |
 | L40S, B200 and RTX PRO 6000, 108 folds each | 324 | 0 | none |
-| A100, 98 folds | 98 | 0 | none |
+| A100, folds, BioEmu-2 and low memory | 85 | 0 | 1: Boltz-2 at 1,000 tokens with `--memory=8` |
 | T4, 58 folds | 58 | 0 | none |
 | A10, 39 folds | 39 | 0 | none |
 | H100, ColabFold, three models | 330 | 0 | none |
