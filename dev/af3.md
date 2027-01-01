@@ -3580,3 +3580,24 @@ the reason to know the widths rather than only the predicate.
 
 Boltz-2 is untested here: it needs its own featurised input, and running it against another family's
 input loads but launches nothing comparable.
+
+Level 2 does reach the two at 256, and they do not behave alike. Reference against
+`LF_GRIDIN_WIDE_ADA_I8=2` at `3d55a56f8` / cpp `ac7fec7ef` with
+`LF_TRI_LIVE_PROD_SM89=0 LF_WIDE_H16_SM89=0 LF_TRI8_WIDE_SM89=0`, `--fp8 --approx=2`, stock 450 W,
+`8g86-assembly1` at 1,348 tokens, warm mirrored ABBA:
+
+| model | reference kernels | level 2 kernels | trunk |
+|---|---|---|---:|
+| Protenix-2 | 2x `gridIn16RegFused80K<256>` | 1x `gridInFullI8K<256>` | **-3.672%** |
+| Chai-1 | 2x `gridIn16RegFused80K<256>` | the same 2, plus 1x `gridInFullI8K<256>` | -0.798% |
+
+**Protenix-2's 16-bit calls go away and Chai-1's do not**, which is the substitution against addition
+distinction, and it predicts the size of the two savings rather than following from them. Protenix-2's
+figure is larger than the -1.04 to -1.60% of trunk measured for level 1 on Mol-1 at 320 and 448, on a
+width level 1 cannot touch.
+
+Both change the output -- `583118b8..` to `f658219a..` for Protenix-2 and `889efcbe..` to `eb0563f9..`
+for Chai-1, full settings at seed 50 with both arms written to one path, so the CIF basename is not
+the cause. So these are approximations and a timing alone does not settle one. One target, one length
+and one seed each: a measured job rather than the model's number. `isWideC` also admits 512 at level
+2, which none of these exercises.
