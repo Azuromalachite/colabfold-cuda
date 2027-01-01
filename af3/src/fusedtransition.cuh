@@ -1206,6 +1206,7 @@ inline bool transitionSets(float* x, size_t rows, int C, int I, const float* lnS
 // arm(): called where the kernel is about to run, to give the buffer (trunk.cuh, pairformerBlockAt)
 struct TransHeads { std::function<void()> arm; size_t rows = 0; const float *scale = nullptr, *offset = nullptr; const half* w = nullptr; float* out = nullptr; bool made = false; };
 inline LF_TLS TransHeads TRANS_HEADS;
+#include "v100_ftrans.h"
 // one launch of a given form (the bench's arms; fusedTransitionRaw picks the form)
 template <int WARPS, bool RELU = false, int MT = 1, int NC = FT_NC, int NST = 2, int C = 128>
 void fusedTransitionAt(float* x, size_t rows, int I, const float* lnScale, const float* lnOffset, const half* W1,
@@ -1224,6 +1225,11 @@ void fusedTransitionAt(float* x, size_t rows, int I, const float* lnScale, const
         const half* w1bt8 = nullptr;
         if constexpr (!RELU) w1bt8 = ftWeightsM8(W1 + I, ld1, C, NC, NC, I / NC, false);
         const half* w2t8 = ftWeightsM8(W2, C, NC, NC, C, I / NC, true);
+#if LF_V100_FTRANS
+        if constexpr (!RELU) {
+          if (!b1 && v100_ftrans::launch<PT>(x, lnScale, lnOffset, w1t8, w1bt8, w2t8, rows, I, b2, STREAM)) return;
+        }
+#endif
         static LF_TLS bool attr8 = false;
         if (!attr8) { smemAttr((fusedTransitionK8<C, WARPS, PT, RELU>), (int)smem8); attr8 = true; }
         fusedTransitionK8<C, WARPS, PT, RELU><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem8, STREAM>>>(
