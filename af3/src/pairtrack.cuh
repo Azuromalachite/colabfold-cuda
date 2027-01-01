@@ -2445,6 +2445,13 @@ inline LF_TLS OutIn16 OUTIN16;
 #else
 #define AF3_OUTIN16 0
 #endif
+#ifndef LF_P2_TRI16_PRODUCTS
+#define LF_P2_TRI16_PRODUCTS 0
+#endif
+#if LF_P2_TRI16_PRODUCTS
+static_assert(LF_P2_TRI16_PRODUCTS == 1, "LF_P2_TRI16_PRODUCTS must be 0 or 1");
+inline LF_TLS bool P2_TRI16_MODEL = false;
+#endif
 LF_ONCE_H void triangle256Bf16(float* pair, const float* mask, int n, int np, const std::string& pre,
                             bool outgoing, float alpha, float* residual, float* output = nullptr)
 #if LF_BODY_H
@@ -2452,7 +2459,13 @@ LF_ONCE_H void triangle256Bf16(float* pair, const float* mask, int n, int np, co
   constexpr int C = tri90::CZ;
   np = tri16Ld(n, np);
   const size_t plane = (size_t)np * np;
+#if LF_P2_TRI16_PRODUCTS
+  // The product map supplies zeros for stand-ins. Keep their norm weights and the full operand strides.
+  const int padded = live::planes(pre, C);
+  const int K = P2_TRI16_MODEL && padded < C ? std::min(padded, std::max(8, (live::products(pre, C) + 7) & ~7)) : padded;
+#else
   const int K = live::planes(pre, C);
+#endif
   auto* a = scratch<__nv_bfloat16>("tri.abf", 2 * plane * C);
   auto* b = a + plane * C;
   auto* prod = scratch<__nv_bfloat16>("tri.pbf", plane * C);
