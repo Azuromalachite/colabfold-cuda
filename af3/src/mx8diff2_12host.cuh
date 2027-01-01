@@ -237,7 +237,11 @@ struct FfwPlan {
 };
 
 inline bool planFfw(FfwPlan& p, const half* tn, const half* proj, size_t rows, int C, int I,
-                    const std::string& w1Name, const std::string& w2Name) {
+                    const std::string& w1Name, const std::string& w2Name
+#if LF_RF3_ADAMX2_SM12
+                    , bool forceSide = false
+#endif
+) {
   const int upCols = 2 * I;
   if (!active() || (gemm16Sms() < 114 && !(LF_MX8DF2_APPROX_SM12 >= 2 && lfmath::allowApprox())) ||
       rows < 64 || C <= 0 || (C & 127) != 0 || I < 128 || (I & 127) != 0 ||
@@ -253,7 +257,11 @@ inline bool planFfw(FfwPlan& p, const half* tn, const half* proj, size_t rows, i
   if (!p.we1 || !p.we2) return false;
   const int M = (int)rows;
   const int Mp = (M + 127) & ~127;
+#if LF_RF3_ADAMX2_SM12
+  const bool isSide = forceSide || (DT_FORK && STREAM == sideStream().s);
+#else
   const bool isSide = (DT_FORK && STREAM == sideStream().s);
+#endif
   p.x8 = scratch<uint8_t>(isSide ? "dt.mx8x2.s" : "dt.mx8x2", (size_t)M * (size_t)C);
   p.sfX = scratch<uint32_t>(isSide ? "dt.mx8sfx2.s" : "dt.mx8sfx2", (size_t)(C >> 7) * (size_t)Mp);
   return true;

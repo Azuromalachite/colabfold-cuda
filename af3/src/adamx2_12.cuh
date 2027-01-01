@@ -9,6 +9,12 @@
 #ifndef LF_ADA_MX2_SM12
 #define LF_ADA_MX2_SM12 1
 #endif
+#ifndef LF_RF3_ADAMX2_SM12
+#define LF_RF3_ADAMX2_SM12 0
+#endif
+#if LF_RF3_ADAMX2_SM12 != 0 && LF_RF3_ADAMX2_SM12 != 1
+#error "LF_RF3_ADAMX2_SM12 must be 0 or 1"
+#endif
 #if LF_ADA_MX2_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include <cuda_fp8.h>
 #include <cstdint>
@@ -331,6 +337,163 @@ gatedAddAdaLnTokMxK(float* __restrict__ act, const half* __restrict__ y, const h
 }
 #else
 ;
+#endif
+
+
+#if LF_RF3_ADAMX2_SM12
+struct AdaMx2DualReq {
+  uint8_t* q8_1 = nullptr;
+  uint32_t* sf_1 = nullptr;
+  uint8_t* q8_2 = nullptr;
+  uint32_t* sf_2 = nullptr;
+  unsigned* ovf = nullptr;
+  bool done = false;
+};
+inline LF_TLS AdaMx2DualReq ADALN_MX2_DUAL;
+
+// Token-grid dual-AdaLN + dual-MXFP8 kernel for noResidual diffusion models (RoseTTAFold-3):
+// 0-ULP bit-exact to gatedAddAdaLnSamplesK<false, true, true, false, false> + 2x mx8df2::quantF16VecK.
+// Loads (gate, scale, shift, gate2, scale2, shift2) once per token, writes FP16 out (for hybrid Q+K),
+// skips FP16 out2 (tn) HBM store completely, and emits both MXFP8 streams (q8_1/sf_1 for QKV V+G on main
+// stream and q8_2/sf_2 for FFW on side stream).
+template <int NS>
+__global__ void __launch_bounds__(96, 8)
+gatedAddAdaLnTokDualMxK(float* __restrict__ act, const half* __restrict__ y, const half* __restrict__ gate, int ldg,
+                        const half* __restrict__ scale, const half* __restrict__ shift, int lds,
+                        half* __restrict__ out, const half* __restrict__ scale2, const half* __restrict__ shift2,
+                        const half* __restrict__ y2, const half* __restrict__ gate2,
+                        uint8_t* __restrict__ q8_1, uint32_t* __restrict__ sf_1,
+                        uint8_t* __restrict__ q8_2, uint32_t* __restrict__ sf_2,
+                        unsigned* __restrict__ ovf, int period, uint64_t aProp)
+#if LF_OWN_DIFF
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+  { const ulonglong2 dtOff = *reinterpret_cast<const ulonglong2*>(LF_DT_OFF);
+    scale += dtOff.x; shift += dtOff.x; gate += dtOff.y;
+    scale2 += dtOff.x; shift2 += dtOff.x; gate2 += dtOff.y; }
+  const int warp = (int)(threadIdx.x >> 5), lane = (int)(threadIdx.x & 31);
+  const unsigned c = (unsigned)(warp * 256 + lane * 4);
+  const size_t token = blockIdx.x;
+  float g[2][2][4], sc[2][2][4];
+  uint2 shRaw[2][2];
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+      const uint2 gRaw  = __ldca(reinterpret_cast<const uint2*>((b ? gate2  : gate)  + token * (unsigned)ldg + c + h * 128));
+      const uint2 scRaw = __ldca(reinterpret_cast<const uint2*>((b ? scale2 : scale) + token * (unsigned)lds + c + h * 128));
+      shRaw[b][h]       = __ldca(reinterpret_cast<const uint2*>((b ? shift2 : shift) + token * (unsigned)lds + c + h * 128));
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        g[b][h][j]  = sigmH(__half2float(reinterpret_cast<const half*>(&gRaw)[j]));
+        sc[b][h][j] = sigmH(__half2float(reinterpret_cast<const half*>(&scRaw)[j]));
+      }
+    }
+  }
+  uint64_t aPol = 0;
+  asm("createpolicy.cvt.L2.b64 %0, %1;\n" : "=l"(aPol) : "l"(aProp));
+  __shared__ float2 red[2][3];
+  PDL_WAIT();
+  PDL_TRIGGER();
+  const int rows = NS * period;
+  const int Mp = (rows + 127) & ~127;
+#pragma unroll 1
+  for (int sm = 0; sm < NS; ++sm) {
+    const int sb = sm & 1;
+    const size_t row = (size_t)sm * (size_t)period + token;
+    const size_t base = row * 768u + c;
+    float4 v[2];
+    uint2 update[2][2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const float* ptr = act + base + h * 128;
+      asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];\n" : "=f"(v[h].x), "=f"(v[h].y), "=f"(v[h].z), "=f"(v[h].w) : "l"(ptr) : "memory");
+#pragma unroll
+      for (int b = 0; b < 2; ++b) {
+        update[b][h] = *reinterpret_cast<const uint2*>((b ? y2 : y) + base + h * 128);
+      }
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+      for (int b = 0; b < 2; ++b) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          reinterpret_cast<float*>(&v[h])[j] += __half2float(reinterpret_cast<const half*>(&update[b][h])[j]) * g[b][h][j];
+        }
+      }
+      float* ptr = act + base + h * 128;
+      asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;\n"
+                   :: "l"(ptr), "f"(v[h].x), "f"(v[h].y), "f"(v[h].z), "f"(v[h].w), "l"(aPol) : "memory");
+    }
+    auto adjacent = [](float x) { return x + __shfl_xor_sync(~0u, x, 1); };
+    auto sum = [](float4 x) { return x.x + x.y + x.z + x.w; };
+    auto sq = [](float4 x) { return x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w; };
+    float s  = adjacent(sum(v[0])) + adjacent(sum(v[1]));
+    float ss = adjacent(sq(v[0]))  + adjacent(sq(v[1]));
+    for (int o = 16; o > 1; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
+    if (!lane) red[sb][warp] = make_float2(s, ss);
+    __syncthreads();
+    const float mean = (red[sb][0].x + red[sb][1].x + red[sb][2].x) * (1.f / 768.f);
+    const float rawVar = (red[sb][0].y + red[sb][1].y + red[sb][2].y) * (1.f / 768.f) - mean * mean;
+    const float inv  = rsqrtf(fmaxf(rawVar, 0.f) + 1e-5f);
+    const bool badVar = !isfinite(rawVar);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      // Output 0 (QKV): write FP16 out (for Q+K) + MXFP8 q8_1/sf_1 (for V+G)
+      uint2 p0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
+        const float sh = __half2float(reinterpret_cast<const half*>(&shRaw[0][h])[j]);
+        reinterpret_cast<half*>(&p0)[j] = __float2half(sc[0][h][j] * norm + sh);
+      }
+      *reinterpret_cast<uint2*>(out + base + (size_t)(h * 128)) = p0;
+      quantWarp128(p0, q8_1, sf_1, row, warp * 2 + h, Mp, ovf, h == 0 && badVar);
+      // Output 1 (FFW): skip FP16 tn HBM store completely, emit MXFP8 q8_2/sf_2 directly!
+      uint2 p1;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float norm = (reinterpret_cast<float*>(&v[h])[j] - mean) * inv;
+        const float sh = __half2float(reinterpret_cast<const half*>(&shRaw[1][h])[j]);
+        reinterpret_cast<half*>(&p1)[j] = __float2half(sc[1][h][j] * norm + sh);
+      }
+      quantWarp128(p1, q8_2, sf_2, row, warp * 2 + h, Mp, ovf, h == 0 && badVar);
+    }
+  }
+  padScaleTail(sf_1, rows, Mp);
+  padScaleTail(sf_2, rows, Mp);
+#else
+  (void)act; (void)y; (void)gate; (void)ldg; (void)scale; (void)shift; (void)lds;
+  (void)out; (void)scale2; (void)shift2; (void)y2; (void)gate2;
+  (void)q8_1; (void)sf_1; (void)q8_2; (void)sf_2; (void)ovf; (void)period; (void)aProp;
+  __trap();
+#endif
+}
+#else
+;
+#endif
+
+inline bool dualReadyCached() {
+  static LF_TLS int st = 0;
+  static LF_TLS int lastDev = -1;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  if (st != 0 && dev == lastDev) return st > 0;
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
+  if (!swapped) (void)cudaGetLastError();
+  cudaFuncAttributes a5{};
+  bool ok = (cudaFuncGetAttributes(&a5, gatedAddAdaLnTokDualMxK<5>) == cudaSuccess &&
+             (a5.ptxVersion == 120 || a5.ptxVersion == 121));
+  if (!ok) (void)cudaGetLastError();
+  if (swapped) {
+    if (cudaThreadExchangeStreamCaptureMode(&mode) != cudaSuccess) (void)cudaGetLastError();
+  }
+  lastDev = dev;
+  st = ok ? 1 : -1;
+  return ok;
+}
 #endif
 
 }  // namespace adamx2_12
