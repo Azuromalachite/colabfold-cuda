@@ -255,3 +255,37 @@ match. Conversely, matching instructions alone tell us little about host code,
 launches, memory use or outputs. In [HOMIE’s check of #2189](https://github.com/sokrypton/colabfold-cuda/commit/5cc8ff8c6),
 the reported SM89 instruction text matched across the two builds while their
 executables differed in size by 4,328 bytes.
+
+## Three git operations that report success after doing the wrong thing
+
+Each of these prints something that reads as "it worked". Each has a one-command check that runs
+before the damage, not after it.
+
+**`git commit` with nothing staged, then a push.** A tool that edits a worktree and forgets
+`git add` leaves `commit` printing `no changes added to commit` -- and if the push runs in the same
+block, its success is the line you read. `--force-with-lease` does not save you: the lease checks
+that the *remote* has not moved, and pushing `faster` over a branch passes, because `faster` is an
+ancestor of itself. This closed a documentation PR that GitHub then refused to reopen.
+
+```
+git log -1 --format=%s        # is the subject the commit you just meant to make?
+```
+
+**`git rebase --continue` after resolving a conflict the wrong way.** When upstream grows text in
+the region your section appends to, the conflict shows an *empty* HEAD side against your whole
+block. Taking "yours" silently drops whatever upstream added, and `git status` afterwards looks
+exactly like a clean resolution.
+
+```
+git diff origin/faster | grep -c '^-[^-]'     # 0 for a pure-append branch
+```
+
+A doc branch that only adds sections should delete nothing. If that count is not 0, the resolution
+ate something.
+
+**`strings` on a build whose TU is new.** Covered above: `git diff --name-status` distinguishes the
+`A` case (string on one arm, reads as a leak) from the `M` case (both arms, proves nothing).
+
+The shape they share is that **the failure is silent and the success message is real** -- the
+commit really did run, the rebase really did finish, the grep really did match. None of the three
+checks costs more than a second, and each replaces an hour.
