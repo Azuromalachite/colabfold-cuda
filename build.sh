@@ -1404,7 +1404,10 @@ for port in "${ports[@]}"; do
         elif [ -n "$use_dcut" ] && [ -n "$dcut" ] && [[ "$port:${x##*/}" == af3:trunk_driver_tu.cu || "$port:${x##*/}" == af3:pair_driver_tu.cu || "$port:${x##*/}" == af3:heads_driver_tu.cu || "$port:${x##*/}" == af3:diffusion_driver_tu.cu ]]; then
           how=cut_driver
         fi
-        if [ -n "$share_key" ] && [ "$share_key" = "$unit_key" ] && [[ $x == "$here"/af3/src/flash90*.cu ]]; then
+        # AF2 needs its own object if --models left that source out of AF3.
+        # There is no shared object to poll for, even when both preprocess the same.
+        if [ -n "$share_key" ] && [ "$share_key" = "$unit_key" ] &&
+           [[ $x == "$here"/af3/src/flash90*.cu && " $models_omit " != *" ${x##*/} "* ]]; then
           case "$port" in
             af3) how=compile_kept ;;
             af2) take_or_compile "$unit_mib" "$obj" "$x" "${inc[@]}" -- "${cmd[@]}" >> "$log" 2>&1 &
