@@ -310,7 +310,10 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--save-plm-embeddings")) savePlm = true;
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!seedFlag(argv[i] + 7, seed)) return 1; }
     else if (!strncmp(argv[i], "--seeds=", 8)) { if (!uniqueSeedsFlag(argv[i] + 8, seedsArg)) return 1; }
-    else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
+    else if (!strncmp(argv[i], "--out=", 6)) {
+      if (!argv[i][6]) { fprintf(stderr, "--out requires a path\n"); return 1; }
+      out = argv[i] + 6;
+    }
     else if (!strncmp(argv[i], "--weights=", 10)) bundleDir = argv[i] + 10;    // af3-any-model's checkpoint, read as it is,
     else if (!strncmp(argv[i], "--family=", 9)) family = argv[i] + 9;          // whose bundle it is: its weight walk and dialect
     else if (!strncmp(argv[i], "--esm-weights=", 14)) esmBundle = argv[i] + 14; // chai-1's ESM2 3B (af3-any-model's lm/esm2.bin.zst)
@@ -4278,7 +4281,10 @@ static int foldMain(int argc, char** argv) {
       framesDir.clear(); affinityChain.clear(); fastAffinity = false;
       bool jobSeed = false, jobSeeds = false, jobDefaults = false, jobModelDefaults = false, jobNativeSampler = false, setR = false, setS = false, setSteps = false, setUpdate = false, setSchedule = false, setMsaDraw = false; seed = seedArg; seedsArg = seedsArg0;
       for (auto& f : flags) {
-        if (!f.compare(0, 6, "--out=")) out = f.substr(6);
+        if (!f.compare(0, 6, "--out=")) {
+          if (f.size() == 6) { fprintf(stderr, "--out requires a path\n"); return 1; }
+          out = f.substr(6);
+        }
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, samples)) return 1; setS = true; }
         else if (!f.compare(0, 8, "--steps=")) { if (!lf::intFlag("--steps", f.c_str() + 8, steps, 1, 100000)) return 1; setSteps = true; }
         else if (int r = diffusionFlag(f.c_str(), diffusion)) {
