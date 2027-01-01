@@ -5282,10 +5282,12 @@ inline bool gridChainF8(int n, bool allowGb10Gout = false) {
 #endif
     devCached = dev;
   }
-#if LF_GOUT_GIN8H_SM121 && LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
-  // GB10 normally starts whole-grid requests at 900. Only an armed GOUT
-  // needs the earlier request, when the default row budget splits at 725.
-  if (allowGb10Gout && ccOf() == 121 && n >= 725) return true;
+#if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+  // GB10 and >170-SM sm_120 (--approx) normally start whole-grid requests at 900.
+  // An armed GOUT needs the earlier request once the default row budget splits at 725.
+  if (allowGb10Gout && n >= LF_GOUT_GIN8H_SM12_MIN &&
+      ((ccOf() == 120 && gemm16Sms() >= LF_GOUT_GIN8H_SM12_SMS) ||
+       (LF_GOUT_GIN8H_SM121 && ccOf() == 121))) return true;
 #else
   (void)allowGb10Gout;
 #endif
@@ -5960,7 +5962,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
       // With FP8 grid attention (f8), keep a single chunk of n rows when memory allows, avoiding the 724->725
       // launch split and redundant pair reads/LN across extra chunks (bit-identical on bf16 pair; --define=LF_GRID_CHAIN_F8=0 disables).
-#if LF_GOUT_GIN8H_SM121 && LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+#if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
       const bool wantGb10Gout = !tr && !fusedGin && goutgin8h12::FUSE.want && goutgin8h12::FUSE.n == n;
 #else
       constexpr bool wantGb10Gout = false;
