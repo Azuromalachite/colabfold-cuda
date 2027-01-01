@@ -1065,6 +1065,8 @@ for port in "${ports[@]}"; do
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
     link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; linkpid="$rfpid"; }
   mapfile -t inc_files < <(includes "$here/$port"/src/*.cu ${extra[@]+"${extra[@]}"})
+  # A model-specific binary depends on the width table, unit omissions and link stubs.
+  if [ "$port" = af3 ] && [ -n "$models" ]; then inc_files+=("$here/dev/model_build.py"); fi
   # The include walk already records the literal kshard_forms/N.inc
   # includes. Only ports with lists depend on the host-copy generator.
   use_cut=""
