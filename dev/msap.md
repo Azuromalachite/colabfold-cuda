@@ -140,11 +140,18 @@ Two traps worth naming, because both nearly produced the opposite reading:
 - `cuobjdump -res-usage` prints `SHARED:0` for this kernel. That is the **static** figure; the
   shared memory is dynamic, set through `cudaFuncAttributeMaxDynamicSharedMemorySize` and passed at
   the launch, so the tool shows none of it. Reading that as "no shared memory, therefore only
-  register-bound" is wrong by 96 percentage points.
+  register-bound" is wrong by 96 percentage points. This is not a quirk of this port or of Ada: the
+  field is static-only everywhere, and this tree sizes shared memory at launch across 99 files of
+  `af3/src`, so most of its kernels print 0 whatever they use. On `cf-af3` at `3d55a56f8`, 4,861 of
+  5,461 kernels print `SHARED:0` (QWEN3 reports 2,300 of 2,900 at `42b163fdb`, a different pin and
+  count with the same conclusion). The field cannot tell "none" from "sized at launch", so on this
+  tree it is closer to uninformative than to wrong, and the launch path is the only place to read it.
 - `REG:254` looks like a compiler running out of room. With 128 threads and two blocks an SM
   requested it is the opposite: 2 x 128 x 254 fills 99.2% of the file, which is what the launch
   bounds asked for. The register count has to be read against the thread count and the requested
-  blocks, never alone.
+  blocks, never alone. The refutation is printed on the same line: `STACK:0 LOCAL:0` means nothing
+  spilled, and a compiler that had been cornered would have spilled. So a high count beside two zeros
+  is a budget filled, not a budget exceeded, and the reading does not need a second command.
 
 One kernel in the earlier reading needs its ownership stated, since the distinction decides who tunes
 it. `diffAttn48K` is **not** this port's: it is defined in `af3/src/diffattn80.cuh` and shared, and
