@@ -55,6 +55,30 @@ def _to_shell_path(bash, path):
     return r.stdout.strip()
 
 
+def _host_compiler():
+    """The compiler check_param_layout.sh will use, so the suite gates on that one.
+
+    The checker reads NVCC_CCBIN and treats a directory as holding g++ (see
+    check_param_layout.sh, "cxx=${NVCC_CCBIN:-g++}" and the -d test below it).
+    Looking only at g++ on PATH left the suite skipped on a host where the
+    checker itself runs: NVCC_CCBIN pointed at a newer compiler and the suite
+    never saw it.  The -ccbin flags are not mirrored here; this suite invokes
+    the checker without them.
+    """
+    cand = os.environ.get("NVCC_CCBIN") or "g++"
+    if os.path.isdir(cand):
+        cand = os.path.join(cand, "g++")
+    if os.path.sep in cand or (os.path.altsep and os.path.altsep in cand):
+        # A path, not a name.  Make it absolute: the checker runs through bash
+        # with its own working directory, so a relative one would resolve
+        # somewhere else there than it does here.  Require it to be runnable
+        # rather than merely present, so a non-executable file skips with a
+        # reason instead of failing later inside the checker.
+        cand = os.path.abspath(cand)
+        return cand if os.access(cand, os.X_OK) and os.path.isfile(cand) else None
+    return shutil.which(cand)
+
+
 def _gxx_abi_version(gxx):
     r = subprocess.run(
         [gxx, "-dM", "-E", "-x", "c++", "-"],
@@ -81,9 +105,11 @@ class CheckParamLayoutTests(unittest.TestCase):
         cls.bash = _find_bash()
         if not cls.bash:
             raise unittest.SkipTest("bash not found")
-        cls.gxx = shutil.which("g++")
+        cls.gxx = _host_compiler()
         if not cls.gxx:
-            raise unittest.SkipTest("g++ not found")
+            raise unittest.SkipTest(
+                "g++ not found (NVCC_CCBIN=%r)" % os.environ.get("NVCC_CCBIN")
+            )
         cls.host_abi = _gxx_abi_version(cls.gxx)
         if cls.host_abi is None or cls.host_abi < 1017:
             raise unittest.SkipTest(f"need host g++ with __GXX_ABI_VERSION >= 1017 (got {cls.host_abi})")
@@ -100,6 +126,17 @@ class CheckParamLayoutTests(unittest.TestCase):
         self.fake_bin = self.tmp / "fake_bin"
         self.fake_bin.mkdir()
         self._write_fake_nvcc()
+        # The fake nvcc starts from ccbin="g++" and _run_check drops NVCC_CCBIN
+        # from the child.  Without this, a case that installs no wrapper of its
+        # own resolves g++ from PATH - the host default, which on a mixed host
+        # is the older compiler setUpClass just rejected - and the run exits 2
+        # at the ABI check before reaching what the case is about.  cuda_bin
+        # comes after the explicit simulated-ABI wrappers in PATH, so a case
+        # that does install one still wins.
+        self._write_exec(
+            self.cuda_bin / "g++",
+            f'#!/usr/bin/env bash\nexec "{self.gxx_sh}" "$@"\n',
+        )
 
     def _write_exec(self, path, content):
         path.write_text(content, encoding="utf-8", newline="\n")
@@ -253,10 +290,14 @@ int f() { return 0; }
         self._write_fake_nvcc(fail_dryrun=True)
         r_dry = self._run_check(unit)
         self.assertEqual(r_dry.returncode, 2, f"failed dryrun should exit 2: out={r_dry.stdout!r} err={r_dry.stderr!r}")
+        # exit 2 is also what an ABI-1016 host returns before either simulated
+        # failure runs, so assert the reason and not only the code (ORBIT)
+        self.assertIn("nvcc --dryrun failed", r_dry.stderr)
 
         self._write_fake_nvcc(fail_first_step=True)
         r_step = self._run_check(unit)
         self.assertEqual(r_step.returncode, 2, f"failed earlier host step should exit 2: out={r_step.stdout!r} err={r_step.stderr!r}")
+        self.assertIn("the host half did not compile", r_step.stderr)
 
     def test_ccbin_override_checks_selected_compiler_abi(self):
         gxx11 = self._make_gxx_wrapper("g++-11-sim", "-fabi-version=16")
