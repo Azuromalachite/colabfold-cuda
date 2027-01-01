@@ -20,12 +20,9 @@ __device__ __forceinline__ uint32_t pack2(float a, float b) {
   half2 h = __floats2half2_rn(a, b);
   return *reinterpret_cast<const uint32_t*>(&h);
 }
-__device__ __forceinline__ float sigmMufu(float x) {
-  x = fminf(fmaxf(x, -88.f), 88.f);
-  float e, r;
-  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(x * -1.4426950408889634f));
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.f + e));
-  return r;
+// Exact stock Volta sigmH expression (preserves NaN/Inf bit behavior identically).
+__device__ __forceinline__ float sigmStock(float x) {
+  return 1.f / (1.f + __expf(-x));
 }
 __device__ __forceinline__ void mmaM8N8K4(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
@@ -54,7 +51,7 @@ template <> __device__ __forceinline__ float toF16b<half>(half x) { return __hal
 template <> __device__ __forceinline__ float toF16b<__nv_bfloat16>(__nv_bfloat16 x) { return __bfloat162float(x); }
 #endif
 
-// Exact triOutPK (C=128, WARPS=4, 0-SHFL, uint4 PREFETCH before MMA, sigmMufu)
+// Exact triOutPK (C=128, WARPS=4, 0-SHFL, uint4 PREFETCH before MMA, stock Volta sigmH)
 // REG:110 (down from 255!), 45.1 KB smem, 2 blk/SM (8 warps/SM), 0 B stack/spills!
 template <class TP, int SCL>
 __global__ void __launch_bounds__(128, 2) triOutOccK(
@@ -173,14 +170,14 @@ __global__ void __launch_bounds__(128, 2) triOutOccK(
         const float4 a1 = *reinterpret_cast<const float4*>(Yw + rl * LDY + cl + 4);
         const half2* gh = reinterpret_cast<const half2*>(&gv);
         const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&pv);
-        __nv_bfloat162 ob[4];
+        alignas(16) __nv_bfloat162 ob[4];
         const float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
           const float2 gf = __half22float2(gh[k]);
           float2 pf = __bfloat1622float2(pb[k]);
-          pf.x += av[2 * k]     * sigmMufu(gf.x);
-          pf.y += av[2 * k + 1] * sigmMufu(gf.y);
+          pf.x += av[2 * k]     * sigmStock(gf.x);
+          pf.y += av[2 * k + 1] * sigmStock(gf.y);
           ob[k] = __float22bfloat162_rn(pf);
         }
         *reinterpret_cast<uint4*>(pair + pe * C + col) = *reinterpret_cast<const uint4*>(ob);
