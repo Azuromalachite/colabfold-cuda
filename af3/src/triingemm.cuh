@@ -60,15 +60,30 @@ inline bool eligible(const std::string& pre, int n) {
 namespace f8a { inline unsigned* pvHaccAcquire(); }
 #endif
 
+#ifndef LF_DDE_LN_PAGE_SM89
+#define LF_DDE_LN_PAGE_SM89 0
+#endif
+#if LF_DDE_LN_PAGE_SM89 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !LF_WIDE_H16_SM89
+#define LF_DDE_LN_PAGES 1
+#else
+#define LF_DDE_LN_PAGES 0
+#endif
+
 // LN of the padded plane's rows into f16 (a padding row is LN(0) = the offset, as triIn256K computes it);
 // TR: read pair transposed (row (i, j) takes pair (j, i), for the incoming FP8/TN triangle contraction);
 // 8/16-byte vectorised loads and stores for K % 4 == 0 (C 384/512 in bf16 or float: opendde lnPlaneK<384> 9.3 -> 7.7 ms,
 // intellifold2 lnPlaneK<512> 43.7 -> 41.4 ms on 5CAJ)
 // E8 (C a multiple of 128): the plane written e4m3 at x16, a byte an element - tinw90's operand, with no f16 plane between
+#if LF_DDE_LN_PAGES
+template <int C, class PT, bool TR, bool E8>
+__device__ __forceinline__ void lnPlaneRows(const float* __restrict__ pair, half* __restrict__ out,
+    int n, int np, const float* __restrict__ sc, const float* __restrict__ of, size_t base)
+#else
 template <int C, class PT, bool TR = false, bool E8 = false>
 __global__ void __launch_bounds__(256, 6)
 lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, const float* __restrict__ sc,
          const float* __restrict__ of)
+#endif
 #if LF_OWN(1)
 {
 #if defined(LF_KSHARD)
@@ -80,8 +95,14 @@ lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, 
   constexpr int K = C / 32;
   size_t q = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5), pp = (size_t)np * np;
   int lane = threadIdx.x & 31;
+#if LF_DDE_LN_PAGES
+  // Read the original pair coordinates and write page-local row q.
+  if (base + q >= pp) return;
+  unsigned u = (unsigned)(base + q), i = u / (unsigned)np, j = u - i * (unsigned)np;
+#else
   if (q >= pp) return;
   unsigned u = (unsigned)q, i = u / (unsigned)np, j = u - i * (unsigned)np;
+#endif
   bool real = i < (unsigned)n && j < (unsigned)n;
   size_t pr = TR ? ((size_t)j * n + i) : ((size_t)i * n + j);
   if constexpr (K % 4 == 0) {
@@ -204,6 +225,30 @@ lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, 
 }
 #else
 ;
+#endif
+#if LF_DDE_LN_PAGES
+template <int C, class PT, bool TR = false, bool E8 = false>
+__global__ void __launch_bounds__(256, 6)
+lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, const float* __restrict__ sc,
+         const float* __restrict__ of)
+#if LF_OWN(1)
+{ lnPlaneRows<C, PT, TR, E8>(pair, out, n, np, sc, of, 0); }
+#else
+;
+#endif
+template <bool TR>
+__global__ void __launch_bounds__(256, 6) lnPlanePageK(const float* __restrict__ pair, half* __restrict__ out,
+    int n, int np, const float* __restrict__ sc, const float* __restrict__ of, size_t base)
+#if LF_OWN(1)
+{ lnPlaneRows<384, __nv_bfloat16, TR, false>(pair, out, n, np, sc, of, base); }
+#else
+;
+#endif
+// Only these two forms are outside the generated list. Emit them once even when the part is split.
+#if LF_OWN(1) && LF_KSHARD_EXPLICIT && LF_KSHARD_HALF1
+template __global__ void lnPlanePageK<false>(const float*, half*, int, int, const float*, const float*, size_t);
+template __global__ void lnPlanePageK<true>(const float*, half*, int, int, const float*, const float*, size_t);
+#endif
 #endif
 
 // shared layouts: the A stage [128 rows][32 k] halves, 64-byte rows, chunk ^ ((row >> 1) & 3); the B stage
@@ -436,10 +481,17 @@ inline unsigned* tgH16Acquire() {
 }
 #endif
 #endif
+#if LF_DDE_LN_PAGES
+template <int C, class TA, bool TR, bool HACC>
+__device__ __forceinline__ void triInGemmRows(const half* __restrict__ X, const float* __restrict__ pair,
+    const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
+    half* __restrict__ t2, int n, int np, size_t cs, int liveAb, unsigned* pvOvf, size_t base)
+#else
 template <int C, class TA, bool TR = false, bool HACC = false>
 __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, const float* __restrict__ pair,
     const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
     half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32, unsigned* pvOvf = nullptr)
+#endif
 #if LF_OWN(2)
 {
   if constexpr ((HACC && LF_NEVER_TG_H16) ||                    // (tgH16Acquire())
@@ -458,7 +510,11 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
   int wm = warp & 1, wn = warp >> 1;
   const int ti = gridDim.y > 1 ? (int)blockIdx.x : (int)(blockIdx.x % ntLive);   // the column tile (fastest: a row tile's run together)
   const int t = ti < liveAb ? ti : NAB + (ti - liveAb);
+#if LF_DDE_LN_PAGES
+  const size_t pp = (size_t)np * np, row0 = base + (gridDim.y > 1 ? (size_t)blockIdx.y : (size_t)(blockIdx.x / ntLive)) * 128;
+#else
   const size_t pp = (size_t)np * np, row0 = (gridDim.y > 1 ? (size_t)blockIdx.y : (size_t)(blockIdx.x / ntLive)) * 128;
+#endif
   const half* Wt = Wg + (size_t)t * C * 128;
   // the thread's eight rows' masks, read before the main loop (issued under the pipeline's fill)
   float msk[4][2];
@@ -485,7 +541,11 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
 #endif
   } else {
     (void)pvOvf;
+#if LF_DDE_LN_PAGES
+    tgMain<C>(X, Wt, row0 - base, pp - base, smem, acc);
+#else
     tgMain<C>(X, Wt, row0, pp, smem, acc);
+#endif
   }
   __syncthreads();                      // the stages are free: the epilogue's staging takes them
   if (t < NAB) {
@@ -608,6 +668,31 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
 #else
 ;
 #endif
+#if LF_DDE_LN_PAGES
+template <int C, class TA, bool TR = false, bool HACC = false>
+__global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, const float* __restrict__ pair,
+    const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
+    half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32, unsigned* pvOvf = nullptr)
+#if LF_OWN(2)
+{ triInGemmRows<C, TA, TR, HACC>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb, pvOvf, 0); }
+#else
+;
+#endif
+template <bool TR>
+__global__ void __launch_bounds__(128) triInGemmPageK(const half* __restrict__ X, const float* __restrict__ pair,
+    const float* __restrict__ mask, const half* __restrict__ Wg, __nv_fp8_e4m3* __restrict__ a,
+    __nv_fp8_e4m3* __restrict__ b, half* __restrict__ t2, int n, int np, size_t cs, int liveAb, size_t base)
+#if LF_OWN(2)
+{ triInGemmRows<384, __nv_fp8_e4m3, TR, false>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb, nullptr, base); }
+#else
+;
+#endif
+// Only these two forms are outside the generated list. Emit them once even when the part is split.
+#if LF_OWN(2) && LF_KSHARD_EXPLICIT && LF_KSHARD_HALF1
+template __global__ void triInGemmPageK<false>(const half*, const float*, const float*, const half*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, half*, int, int, size_t, int, size_t);
+template __global__ void triInGemmPageK<true>(const half*, const float*, const float*, const half*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, half*, int, int, size_t, int, size_t);
+#endif
+#endif
 
 #include "widegemm80.cuh"
 
@@ -715,6 +800,31 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
       // changes the refiner's memory budget, chunking and GEMM reduction order.
       half* work = scratch<half>("tri.lnplane", pp * C);
       CK(ddeproj89::triangle(pair, sc, of, Wg, work, n, np, K, tr, mask, a, b, t2, STREAM));
+      return true;
+    }
+  }
+#endif
+#if LF_DDE_LN_PAGES
+  if constexpr (C == 384 && MAY_TR && std::is_same_v<TA, __nv_fp8_e4m3>) {
+    constexpr size_t page = 142 * 128;
+    if (PAIR16 && ccOf() == 89 && gemm16Sms() == 142 && pp >= 2 * page &&
+        cs == pp && pp <= INT_MAX && np >= n && !(np & 15) && t2 && a && b) {
+      half* X = scratch<half>("tri.lnplane", pp * C);  // the stock launch's scratch request: same name, same size
+      auto runPages = [&](auto dir) {
+        constexpr bool TR = decltype(dir)::value;
+        static LF_TLS bool attr = false;
+        if (!attr) { smemAttr((triInGemmPageK<TR>), (int)smem); attr = true; }
+        // Every full page has 142 tiles. Fold a last half-page into its predecessor.
+        for (size_t q = 0; q < pp;) {
+          const size_t r = pp - q < page + page / 2 ? pp - q : page;
+          lnPlanePageK<TR><<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of, q);
+          const dim3 pg((unsigned)ntLive, (unsigned)((r + 127) / 128));
+          triInGemmPageK<TR><<<pg, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb, q);
+          q += r;
+        }
+      };
+      if (tr) { runPages(std::true_type{}); }
+      else { runPages(std::false_type{}); }
       return true;
     }
   }
