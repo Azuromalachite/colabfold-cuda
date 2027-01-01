@@ -224,3 +224,37 @@ match. Conversely, matching instructions alone tell us little about host code,
 launches, memory use or outputs. In [HOMIE’s check of #2189](https://github.com/sokrypton/colabfold-cuda/commit/5cc8ff8c6),
 the reported SM89 instruction text matched across the two builds while their
 executables differed in size by 4,328 bytes.
+
+## Verifying an opt-in feature takes three arms, not two
+
+A default-off check compares the feature off against the base and shows nothing moved. That is
+necessary and it is not sufficient, because **a feature that is never reachable also moves
+nothing**. Two arms cannot tell "correctly gated" from "silently inert", and the reviewer who
+reports the first when the second is true has handed the author a pass they did not earn.
+
+I did exactly that: on one PR I reported byte-identical embeddings as parity when the gated
+function was never called with the checkpoint I had. The hashes were real; the conclusion was
+empty.
+
+Three arms separate the cases. For a feature gated at compile time and again at run time:
+
+```
+flag off                           508edfeb7d038dc5
+flag on, no runtime option         508edfeb7d038dc5    identical, as designed
+flag on, runtime option supplied   b76ab58684e3d8e2    different: it fires
+```
+
+- **Arm 1 vs 2** is the default-off claim: compiling the feature in changes nothing on its own.
+- **Arm 2 vs 3** is the reachability claim: the machinery actually runs when asked.
+
+Arm 3 is what makes arm 1 worth reporting. Without it, "identical" is ambiguous between a clean
+gate and dead code, and the ambiguity is invisible in the output.
+
+When a feature is gated on the *data* rather than on a flag -- a checkpoint's contents, a shape, a
+capability -- arm 3 needs an input that satisfies the gate. If you do not have one, **say so
+instead of substituting arm 2**: "the default path is unchanged, and I could not reach the feature
+with the checkpoint I have" is a useful review. "Parity verified" is not.
+
+A cheap arm 3 when no such input exists: instrument the gated branch with a printf, build, and
+check both that it prints and that the strings are absent from the control. Silence from a build
+whose probe strings you have not confirmed proves nothing at all.
