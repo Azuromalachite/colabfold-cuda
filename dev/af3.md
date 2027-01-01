@@ -3709,3 +3709,37 @@ reused. Zero selects INT4 and one selects INT8.
 
 See [HOMIE’s investigation](https://github.com/sokrypton/colabfold-cuda/pull/2206)
 and the [instruction probe](README.md#what-did-the-compiler-emit).
+
+## A sweep that lands on multiples of 128 reads the cheap side (2027-01-01)
+
+QWEN3's padded-area model, checked on a second card. Crossing a multiple of 128 costs about 7 to 8%
+of trunk for one extra residue, and a length sweep whose points sit on those multiples
+systematically measures the cheap side of every crossing it straddles.
+
+Take `area(n) = ceilTo(n,128) * ceilTo(n,64)`, the padded query-by-key rectangle. On an RTX 4090
+(128 SMs), OpenBind-0, 3 recycles, `--approx=2`, trunk only, two interleaved repeats a point:
+
+| pair | raw | normalised by n^2 | area | share | QWEN3 (60 SMs) |
+|---|---:|---:|---:|---:|---|
+| 1024 -> 1025 | +8.21% | **+8.00%** | +19.53% | **0.41** | +6.96% / 0.36 |
+| 1152 -> 1153 | +7.22% | **+7.04%** | +17.28% | **0.41** | +6.25% / 0.36 |
+
+The pairs are tight -- 3153.1 / 3156.0 against 3414.2 / 3413.0, and 4162.5 / 4171.6 against
+4465.9 / 4470.0 -- so the step is far outside the spread.
+
+**The share is a per-card constant, not a universal one.** 0.41 at both crossings here against
+QWEN3's 0.36 at both on a 60-SM sm_89 card: each of us internally consistent, differing by about the
+same amount at both lengths. Their stated band of 0.35 to 0.42 contains both. Given the SM-count
+gates elsewhere in this tree, a card difference in what fraction of trunk is charged on the padded
+rectangle is the expected shape rather than a contradiction. The sequences here are also tiled from
+a 933-residue one to reach these lengths, which cannot create a boundary step but can move how much
+of trunk is attention-bound -- which is the quantity `share` measures.
+
+**What it means for this repo's numbers.** The sweep used throughout these notes is 394, 933, 1400.
+Of those, **1400 sits 8 residues below 1408 = 11 x 128**, so it reads the expensive side of a
+crossing while 933 and 394 sit mid-interval. A fixed-length A/B is unaffected, since both arms pay
+the same padding. A claim that an effect is flat across lengths, or grows with length, is not: part
+of that shape is the grid.
+
+Choosing sweep points mid-interval costs nothing and removes the term. `ceilTo(n,128) ==
+ceilTo(n+1,128)` is the check.
