@@ -453,8 +453,9 @@ inline int tri8PadLp(int L, int Lp) {
 }
 struct Tri8 {
   int Lp = 0, ld = 0; size_t plane = 0; float scale = 1.f;     // the contraction's square, the planes' row stride, a plane's bytes
+  int Lp0 = 0;                                                  // (the square before tri8PadLp: the BF16 calibration product keeps it)
   explicit Tri8(int L) {
-    Lp = (L + 15) / 16 * 16;
+    Lp = Lp0 = (L + 15) / 16 * 16;
     if (tri90::outputMode(L) == 3) Lp = tri8PadLp(L, Lp);
     // (every row on a sector of its own - the 64-byte swizzle's from 512 - without widening the contraction)
     ld = Lp == L && L % 8 == 0 ? Lp : Lp < 512 ? (Lp + 31) & ~31 : (Lp + 63) & ~63;
@@ -585,14 +586,15 @@ inline bool triangle8(float* pair, const float* mask, int L, int C, const std::s
     tri90::triOutGated8(prod, pair, L, t.Lp, Tn, sc, t.ld, cns);
     return false;
   }
-  const size_t plane16 = (size_t)t.Lp * t.Lp;
+  const int lp = t.Lp0;                                         // (the unpadded square: tri8PadLp widens the e4m3 arm only)
+  const size_t plane16 = (size_t)lp * lp;
   uint8_t* a = scratch<uint8_t>("ftri.ab90f8", 2 * plane16 * C); uint8_t* b = a + plane16 * C;
-  tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, nullptr, L, t.Lp, !outgoing, true, t.Lp);
+  tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, nullptr, L, lp, !outgoing, true, lp);
   const uint8_t *x = outgoing ? a : b, *y = outgoing ? b : a;
   __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.prod", plane16 * C);
-  triContractTN(t.Lp, plane16, C, 1.f, x, y, prod, true);
-  if (!fuse.empty() && tri90::triOutTrans(prod, pair, L, t.Lp, Tn, fuse, cns, sws, amaxP)) return true;
-  tri90::triOutGated(prod, pair, L, t.Lp, Tn, nullptr, nullptr, cns, amaxP);
+  triContractTN(lp, plane16, C, 1.f, x, y, prod, true);
+  if (!fuse.empty() && tri90::triOutTrans(prod, pair, L, lp, Tn, fuse, cns, sws, amaxP)) return true;
+  tri90::triOutGated(prod, pair, L, lp, Tn, nullptr, nullptr, cns, amaxP);
   return false;
 }
 template <class TA, class TP>
