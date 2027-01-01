@@ -1434,6 +1434,7 @@ LF_H90_LAUNCH(void tu_launchPwaOut8(int Cm, bool useResV, int chunks, int gridOu
 namespace mpwa90 {
 
 #if !defined(LF_MSAPWA90_TU)
+#include "b2_vg16.h"
 struct PackedW {
   half* WvSw = nullptr;
   half* WgSw = nullptr;
@@ -1482,6 +1483,9 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
 #if LF_MPWA_OUT_TRANS64
                 , const std::string& transPre = "", bool* transDone = nullptr
 #endif
+#if LF_B2_VG8_REUSE
+                , B2Vg8::Use vg = {}
+#endif
                 ) {
   const int heads = 8, D = 32, Wd = 256;
   if (Cm != 64) { fprintf(stderr, "mpwa90: no kernels for an MSA of %d channels\n", Cm); lfExit(1); }
@@ -1516,6 +1520,9 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
   uint8_t* sig8 = scratch<uint8_t>("msaatt.sig8", (size_t)Sc * n * Wd);
   uint8_t* out8 = scratch<uint8_t>("msaatt.out8", (size_t)Sc * n * Wd);
 
+#if LF_B2_VG8_REUSE && defined(LF_AF3_MAIN_TU)
+  const bool reuse = !defer && !lnIn && !chaiMask && Sc == S && vg.bind(v8, sig8, n, n_pad, S);
+#endif
   const int sm = tri90::smCount();
   const int chunks = (n + 127) / 128;
 #if LF_MPWA_RESV_128 && LF_MPWA_WS
@@ -1571,6 +1578,9 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
     const bool fromLn = (lnC != nullptr);
 
 #if defined(LF_AF3_MAIN_TU)
+#if LF_B2_VG8_REUSE
+    if (!reuse)
+#endif
     tu_launchVg8(Cm, defer, fromLn, chaiMask, gridVg, msaC, lnC, gamma, beta, maskC, pw.WvSw, pw.WgSw, v8, sig8, sc, n, n_pad, STREAM);
     if (Cm == 64 && defer) transition();
     PwaParams pp{};
@@ -3100,7 +3110,6 @@ LF_H90_LAUNCH(void tu_launchPwaOut16(int Cm, bool useResV, bool use4Wg, int chun
 #endif
 
 #if !defined(LF_MSAPWA90_TU)
-#include "b2_vg16.h"
 struct PackedW16 {
   half* WvSw = nullptr;
   half* WgSw = nullptr;

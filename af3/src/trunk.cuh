@@ -515,6 +515,9 @@ struct Trunk {
 #if LF_B2_VG16_REUSE
   mpwa90::B2Vg16 vg0;
 #endif
+#if LF_B2_VG8_REUSE
+  mpwa90::B2Vg8 vg8;
+#endif
   // the outer product mean's count, sum_s mask[s][i] mask[s][j]: the same in every MSA block of a pass (the pass's rows and
   // mask are drawn before its stack), so made by the first block's and kept - where opm.norm is private (no shared slot);
   // cleared at each stack's start (merge review R66)
@@ -4000,11 +4003,14 @@ bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
                                    , blk90 || SCRATCH_NS || projected ? mpwa90::B2Vg16::Use{} : t.vg0.select(pre, t.pass)
 #endif
                                    );
+      else          mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update
 #if LF_MPWA_OUT_TRANS64
-      else          mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update, otPre, &MSA_OT_DONE);
-#else
-      else          mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
+                                , otPre, &MSA_OT_DONE
 #endif
+#if LF_B2_VG8_REUSE
+                                , blk90 || SCRATCH_NS || projected ? mpwa90::B2Vg8::Use{} : t.vg8.select(pre, t.pass)
+#endif
+                                );
       if (shortPair(pairs, C)) releaseScratch({ "msaatt." });
       return false;
     }
