@@ -227,6 +227,8 @@ executables differed in size by 4,328 bytes.
 
 ## Four ways a grep reported a bug that was not there (2027-01-01)
 
+## Five ways a check reported a bug that was not there (2027-01-01)
+
 All four happened in one day, on five different PRs and one of my own scripts. Each time the
 pattern matched something that *describes* the thing rather than something that *is* it, and three
 of the four would have sent a false regression to an author who had done nothing wrong.
@@ -299,7 +301,29 @@ The actual writes are on two `tee -a` lines and are correct. Matching the write 
 than the path string gives 4 of 4. A fix that documents itself leaves the old symptom in the file
 as prose, and a pattern broad enough to find the bug is broad enough to find its obituary.
 
-The common remedy is the same in all four: match the thing that acts -- an instruction stream, a
-device symbol table, a `tee` line -- not a name that could be mentioned anywhere. And when a check
-reports a problem in code that has no business having one, suspect the check first. Three of these
-were caught after publication; the fourth, before.
+**5. Size equality is not byte equality, and a hash difference is not a code change.** Two
+`plm` PRs claiming a "0-byte diff when disabled", each against the same merge-base, default off:
+
+| | size | sha256 | device SASS | host symbols |
+|---|---|---|---|---|
+| PR A | **identical** | **differs** | byte-identical | identical names and types |
+| PR B | +120 bytes | differs | byte-identical | net +1 |
+
+PR A is the instructive one. Same size, same symbols, different bytes: the difference is addresses
+and section layout, nothing else. A reviewer checking `ls -l` concludes "identical" and one
+checking `sha256sum` concludes "the gate leaked", and both are wrong. The question is answered only
+by the device instruction stream plus the host symbol table.
+
+PR B's raw counts overstate it too: 8 host symbols added and 7 removed is seven `esmcBlock`
+signature changes plus one genuinely new function -- mechanism 2 again, on the host side.
+
+Before trusting any of this, confirm the build is deterministic: rebuild the control from a touched
+header and check the hash reproduces. Without that step every hash comparison here is unfounded.
+
+The common remedy is the same in all five: match the thing that acts -- an instruction stream, a
+device symbol table, a `tee` line -- not a name, a size, or a hash that could move for reasons
+unrelated to the question. And when a check reports a problem in code that has no business having
+one, suspect the check first.
+
+Three of the first four were caught after publication. The fifth was caught before, and only
+because the two PRs it came from made the same claim in the same words and disagreed about it.
