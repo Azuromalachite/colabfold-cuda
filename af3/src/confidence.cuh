@@ -1579,8 +1579,8 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 #endif
     {
       releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "p16.", "ada384." });
-      // The per-block fusion request has expired. Include the GB10 GOUT
-      // case that may have held a whole-grid V buffer below 900 tokens.
+      // The per-block fusion request has expired. An armed GOUT may
+      // have held a whole-grid V buffer below 900 tokens on SM120/121.
       if (gridChainF8(n, true)) releaseScratch({ "attn.vt8" });
     }
   }

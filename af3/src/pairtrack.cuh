@@ -5296,7 +5296,7 @@ inline int gridBiasStride(int n) {
 #if LF_GRID_QG_PACK
 inline bool adaGridPackOn() { return ccOf() == 89 && fp8Attn(); }
 #endif
-inline bool gridChainF8(int n, bool allowGb10Gout = false) {
+inline bool gridChainF8(int n, bool allowArmedGout = false) {
   if (!LF_GRID_CHAIN_F8 || !fp8Tensor()) return false;
   static LF_TLS int devCached = -1, from = INT_MAX, hiSm12Lines = 0;
   int dev = 0;
@@ -5316,11 +5316,12 @@ inline bool gridChainF8(int n, bool allowGb10Gout = false) {
 #if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
   // GB10 and >170-SM sm_120 (--approx) normally start whole-grid requests at 900.
   // An armed GOUT needs the earlier request once the default row budget splits at 725.
-  if (allowGb10Gout && n >= LF_GOUT_GIN8H_SM12_MIN &&
-      ((ccOf() == 120 && gemm16Sms() >= LF_GOUT_GIN8H_SM12_SMS) ||
+  // As in canArm, the configurable SM120 minimum does not apply to GB10.
+  if (allowArmedGout && n >= 725 &&
+      ((ccOf() == 120 && n >= LF_GOUT_GIN8H_SM12_MIN && gemm16Sms() >= LF_GOUT_GIN8H_SM12_SMS) ||
        (LF_GOUT_GIN8H_SM121 && ccOf() == 121))) return true;
 #else
-  (void)allowGb10Gout;
+  (void)allowArmedGout;
 #endif
   const int thr = (hiSm12Lines && !gridFp8Approx(128, n)) ? 725 : from;
   return n >= thr;
@@ -5994,15 +5995,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // With FP8 grid attention (f8), keep a single chunk of n rows when memory allows, avoiding the 724->725
       // launch split and redundant pair reads/LN across extra chunks (bit-identical on bf16 pair; --define=LF_GRID_CHAIN_F8=0 disables).
 #if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
-      const bool wantGb10Gout = !tr && !fusedGin && goutgin8h12::FUSE.want && goutgin8h12::FUSE.n == n;
+      const bool wantArmedGout = !tr && !fusedGin && goutgin8h12::FUSE.want && goutgin8h12::FUSE.n == n;
 #else
-      constexpr bool wantGb10Gout = false;
+      constexpr bool wantArmedGout = false;
 #endif
 #if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
-      if (gridChainF8(n, wantGb10Gout) && chain && !lean && !fusedRowGinG8 && f8 && n <= chainMax && maxR < (size_t)n &&
+      if (gridChainF8(n, wantArmedGout) && chain && !lean && !fusedRowGinG8 && f8 && n <= chainMax && maxR < (size_t)n &&
           C == 128 && Wd == 128 && !mg::splitting(pair) && strcmp(MEM_PHASE, "diffusion") != 0) {
 #else
-      if (gridChainF8(n, wantGb10Gout) && chain && !lean && f8 && n <= chainMax && maxR < (size_t)n &&
+      if (gridChainF8(n, wantArmedGout) && chain && !lean && f8 && n <= chainMax && maxR < (size_t)n &&
           C == 128 && Wd == 128 && !mg::splitting(pair) && strcmp(MEM_PHASE, "diffusion") != 0) {
 #endif
         const size_t nk = ((size_t)n + 63) / 64 * 64;
