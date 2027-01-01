@@ -9,7 +9,7 @@
 // experiment on both sm_120 and sm_121, including the A16 path.
 #pragma once
 #ifndef LF_FG2R64_L2_SM12
-#define LF_FG2R64_L2_SM12 1
+#define LF_FG2R64_L2_SM12 0
 #endif
 #if LF_FG2R64_L2_SM12 < 0 || LF_FG2R64_L2_SM12 > 3
 #error "LF_FG2R64_L2_SM12 must be 0, 1, 2 or 3"
