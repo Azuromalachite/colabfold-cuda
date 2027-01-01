@@ -51,9 +51,9 @@ static void setSmemOnce(K kernel, bool& ready, size_t bytes) {
 #ifndef LF_FLASH90_LONG_RCP
 #define LF_FLASH90_LONG_RCP 1
 #endif
-// Opt-in 4x2 fallback unification: collapses FP32 overflow fallbacks (64->4) while leaving all 16 active HACC_PV=true forms bit-identical (80->20 forms, default 0).
+// 4x2 fallback unification: collapses FP32 overflow fallbacks (64->4) while leaving all 16 active HACC_PV=true forms bit-identical (80->20 forms).
 #ifndef LF_FL90_4X2_UNIFIED
-#define LF_FL90_4X2_UNIFIED 0
+#define LF_FL90_4X2_UNIFIED 1
 #endif
 
 #if LF_FLASH90_LONG_RCP
