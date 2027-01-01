@@ -179,3 +179,15 @@ the same request, and that the Ada consequence of the other's 5 is a single bloc
 
 Of the port's own kernels, these two are the only register-heavy ones; the other twenty in `msap.cu`
 sit at `REG:26..40` with 4 KB of shared at most, nowhere near either limit.
+
+The set is also closed, which is what makes the comparison above the whole story rather than a sample.
+Exactly two kernels in this port ask for more than one block an SM:
+
+```
+msap/src/swiglu.cuh:46   __launch_bounds__(SG_NTH, 2)  swigluUpK     -> gets 2
+msap/src/msap.cu:354     __launch_bounds__(SG_NTH, 2)  opmProjectK   -> gets 1
+```
+
+`swigluTmaK` asks for one (`__launch_bounds__(192, 1)`) and is the B200 path that does not run here
+anyway; the remaining kernels name no minimum. So within this port one kernel of the two that ask for
+a second block is denied it, and shared memory is the only reason.
