@@ -3778,13 +3778,27 @@ crossings confirms it reaches dispatch:
 ```
 
 At 1024 the fold runs an Ada-specialised flash kernel and loses it at 1025, and cuBLAS re-tiles at
-the same time. The direction settles which way the contamination runs: if padding were charged at
-0.75, the 1024 crossing should read 19.53% x 0.75 = **+14.6%**, and it reads **+8.00%**. The swap
-is cancelling about six points of padding cost, not adding to it, so the fit reports a share below
-the true padding cost because it is netting a penalty against a saving.
+the same time. The gate is exact and now identified: `flash.cuh:5558-5561` skips the Ada H16 kernel
+when `ceil(n/64)` is **odd** and `n < LF_FLASH8_ADA_BFW_H16_ODD_128`, which is **1153** on a 128-SM
+card. That predicts presence at all six lengths profiled, and the profiles agree.
 
-The number measured with the kernel set held fixed is **0.75**, from the only pair with no
-predicate between its two lengths.
+**But a third pair shows the swap is not what moves the share.** 1152 -> 1153 keeps the Ada kernel
+on *both* sides -- 1153 is exactly the `oddMin` threshold -- and still reads 0.41:
+
+| pair | 128 axis | 64 axis | Ada kernel | share |
+|---|---|---|---|---:|
+| 1024 -> 1025 | moves | moves | lost | 0.41 |
+| 1152 -> 1153 | moves | moves | kept both sides | 0.41 |
+| 1472 -> 1473 | **fixed** | moves | kept both sides | **0.75** |
+
+The two crossings that move **both** axes read 0.41 whether or not a kernel swaps; the one that
+moves **only the 64 axis** reads 0.75. So the dispatch swap at 1024 is real and that pair should not
+be used to fit anything, but it does not explain the shares -- the pair without it behaves
+identically to the pair with it.
+
+What depresses the share on both-axes crossings is **unidentified**. Three pairs, one of them the
+only discriminating measurement, is not enough to choose between an axis asymmetry and something
+else, and this note has proposed both and withdrawn both.
 
 The profile prints `Showing 40 of 140 kernel groups by total GPU time`, so the control means no
 change among the kernels holding nearly all the time, not no change anywhere.
