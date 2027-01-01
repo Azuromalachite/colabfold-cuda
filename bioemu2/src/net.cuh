@@ -9,6 +9,7 @@
 #include "../../ef2/src/ops.cuh"
 #include "../../af3/src/flash.cuh"     // (ldsm4, mma16816: s2qAtomSwigluK)
 #include "../../af3/src/glu80.cuh"     // (upPlainW: transitionHalf on an Ampere card)
+#include "s2q70.h"
 #include "s2q80.h"
 #include "s2q90.h"
 
@@ -2042,6 +2043,108 @@ inline const half* lookupS2Q80(const float* w1, const float* w2, int I) {
 }
 #endif
 
+#if LF_BE2_S2Q_SM70 && !(defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70)
+// Contiguous heldPool() slab holding pre-packed FP16 atom-side w12Atom[2*I, 128] weights for all
+// denoiser layers (~14 MiB for 16 layers, I=1792). Primed once at staticContext() prep time so
+// s2qMixerHalf() never allocates or probes inside CUDA Graph capture; falls back to the bit-exact
+// stock V100 factored path (gemmTN + swigluS2QInterleaved8K) on OOM, opt-out, or non-V100 / newer PTX builds.
+using S2Q70Key = std::tuple<const float*, const float*, int>;
+struct S2Q70SlabCache {
+  wide_ada_slab::HeldSlab storage{};
+  uint8_t* slab = nullptr;
+  be2_s2q70::Ready readyState{};
+  bool hooked = false;
+  bool declined = false;
+  std::map<S2Q70Key, const half*> entries;
+
+  void evict() {
+    wide_ada_slab::freeHeldSlabOne(storage);
+    slab = nullptr;
+    readyState = {};
+    declined = false;
+    entries.clear();
+  }
+
+  void decline() {
+    evict();
+    declined = true;
+  }
+
+  void ensureHook() {
+    if (hooked) return;
+    FORGET_HOOKS.push_back([this] { evict(); });
+    hooked = true;
+  }
+};
+inline LF_TLS S2Q70SlabCache S2Q70_SLAB;
+
+inline bool prepareS2Q70Slab(const std::string& p, int layers, int I) {
+  if (capturingNow()) return false;
+  auto& cache = S2Q70_SLAB;
+  cache.ensureHook();
+  if (cache.declined) return false;
+  if (layers <= 0 || I <= 0 || (I & 63) != 0 || I / 64 > 65535) return false;
+  if (ccOf() != 70) { cache.decline(); return false; }
+
+  struct LayerSpec { const float* w1; const float* w2; const half** slot; };
+  std::vector<LayerSpec> uniq;
+  uniq.reserve((size_t)layers);
+  decltype(cache.entries) entries;
+  const size_t layerBytes = wide_ada_slab::alignUp256(be2_s2q70::packedBytes(I));
+  size_t totalBytes = 0;
+  for (int l = 0; l < layers; ++l) {
+    const float* w1 = PL(p + "fc1/weight", l);
+    const float* w2 = PL(p + "fc2/weight", l);
+    auto [it, inserted] = entries.emplace(S2Q70Key(w1, w2, I), nullptr);
+    if (inserted) {
+      if (totalBytes > SIZE_MAX - layerBytes) { cache.decline(); return false; }
+      totalBytes += layerBytes;
+      uniq.push_back({w1, w2, &it->second});
+    }
+  }
+  if (uniq.empty()) return true;
+
+  if (cache.slab != nullptr && cache.readyState.fused) {
+    bool allPresent = true;
+    for (const auto& kv : entries) {
+      if (!cache.entries.count(kv.first)) { allPresent = false; break; }
+    }
+    if (allPresent) return true;
+  }
+
+  const be2_s2q70::Ready r = be2_s2q70::ready();
+  if (!r.fused) { cache.decline(); return false; }
+
+  cache.evict();
+  wide_ada_slab::HeldSlabGuard guard;
+  if (!wide_ada_slab::allocHeldSlab(guard.slab, totalBytes)) {
+    cache.decline();
+    return false;
+  }
+
+  size_t off = 0;
+  for (const auto& u : uniq) {
+    half* dst = reinterpret_cast<half*>(guard.slab.ptr + off);
+    off += layerBytes;
+    be2_s2q70::packFromF32(u.w1, u.w2, dst, I, STREAM);
+    CK(cudaGetLastError());
+    *u.slot = dst;
+  }
+  cache.entries.swap(entries);
+  cache.storage = guard.release();
+  cache.slab = cache.storage.ptr;
+  cache.readyState = r;
+  return true;
+}
+
+inline const half* lookupS2Q70(const float* w1, const float* w2, int I) {
+  const auto& cache = S2Q70_SLAB;
+  if (cache.declined || !cache.slab || !cache.readyState.fused) return nullptr;
+  auto it = cache.entries.find(S2Q70Key(w1, w2, I));
+  return (it != cache.entries.end()) ? it->second : nullptr;
+}
+#endif
+
 #if LF_BE2_S2Q_SM90
 // Contiguous heldPool() slab holding pre-packed FP16 atom-side w12Atom[2*I, 128] weights for all
 // denoiser layers (~14 MiB for 16 layers, I=1792). Primed once at staticContext() prep time so
@@ -2385,6 +2488,13 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
   }
   const half* w12 = interleavedSwigluMirror(w("fc1/weight"), w("fc2/weight"), I, C);
   const half* w3 = halfMirror<half>(w("fc3/weight"), (size_t)Co * I);
+#if LF_BE2_S2Q_SM70 && !(defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70)
+  const half* w12Atom70 = useFused ? nullptr : lookupS2Q70(w1Ptr, w("fc2/weight"), I);
+  // The h12Atom scratch may only be skipped when every chunk is within the fused launch geometry (grid.y <= 65535;
+  // I and N/T were validated by prepareS2Q70Slab and at the top of this function). A larger atom chunk keeps
+  // h12Atom so the stock two-step path below is always able to run.
+  const bool s2q70Fused = w12Atom70 && maxAtomRows <= (size_t)65535 * 64;
+#endif
   half* uvbBuf = needTokPrep ? s2qScratch<half>("be2.s2q.uvb", Rtok * 768) : nullptr;
   float4* tsBuf = needTokPrep ? s2qScratch<float4>("be2.s2q.tstat", RT) : nullptr;
   half* sqhAtom = s2qScratch<half>("be2.s2q.sqha", RN * 128);
@@ -2392,7 +2502,11 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
   // Single token scratch buffer: [U | V | B] unsplit or [V | B | U_chunk] (<= 128 MiB) when split.
   half* h12Tok = s2qScratch<half>("be2.s2q.h12t", tokBufRows * 2 * (size_t)I);
   half* g = s2qScratch<half>("be2.tr.g", maxAtomRows * (size_t)I);
+#if LF_BE2_S2Q_SM70 && !(defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70)
+  half* h12Atom = (useFused || s2q70Fused) ? nullptr : s2qScratch<half>("be2.tr.h12", maxAtomRows * 2 * (size_t)I);
+#else
   half* h12Atom = useFused ? nullptr : s2qScratch<half>("be2.tr.h12", maxAtomRows * 2 * (size_t)I);
+#endif
   const half* uvb = preUvb;
   const float4* tokStats = preTokStats;
   if (needTokPrep) {
@@ -2457,14 +2571,31 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
               sqhAtom + r0 * 128, w12, h12U, h12Vb, atomScale, atomTok, atomPad, g, r0, (int)r, s0, N, T, I);
         }
       } else {
-        gemmTN(w12 + 768, sqhAtom + r0 * 128, CUDA_R_16F, h12Atom, CUDA_R_16F, r, 128, 2 * I, one, zero, 2 * I, C, 128);
-        const size_t nBase = (size_t)alCount * (size_t)(I >> 3);
-        swigluS2QInterleaved8K<<<blocks(nBase), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(h12Atom),
-                                                                  reinterpret_cast<const uint4*>(h12U),
-                                                                  reinterpret_cast<const uint4*>(h12Vb),
-                                                                  atomScale, atomTok, atomPad,
-                                                                  reinterpret_cast<uint4*>(g),
-                                                                  s0, sc, al0, alCount, N, T, I >> 3);
+#if LF_BE2_S2Q_SM70 && !(defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70)
+        if (s2q70Fused && be2_s2q70::launch(sqhAtom + r0 * 128, w12Atom70, h12U, h12Vb, atomScale,
+                                            atomTok, atomPad, g, r0, (int)r, s0, N, T, I, STREAM)) {
+        } else
+#endif
+        {
+#if LF_BE2_S2Q_SM70 && !(defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70)
+          // s2qFusedK geometry was checked above, so reaching here with the slab active means a CUDA launch error,
+          // and h12Atom was not allocated. Allocate it now (the memory plan always counted it, since useFused is
+          // false here) and run the stock two-step path, which rewrites all of h12Atom and g; a capture cannot
+          // allocate, so fail the job explicitly rather than passing a null buffer.
+          if (s2q70Fused && !h12Atom) {
+            if (capturingNow()) lfFailJob("s2qMixerHalf: s2qFusedK launch failed without an h12Atom fallback buffer");
+            h12Atom = s2qScratch<half>("be2.tr.h12", maxAtomRows * 2 * (size_t)I);
+          }
+#endif
+          gemmTN(w12 + 768, sqhAtom + r0 * 128, CUDA_R_16F, h12Atom, CUDA_R_16F, r, 128, 2 * I, one, zero, 2 * I, C, 128);
+          const size_t nBase = (size_t)alCount * (size_t)(I >> 3);
+          swigluS2QInterleaved8K<<<blocks(nBase), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(h12Atom),
+                                                                    reinterpret_cast<const uint4*>(h12U),
+                                                                    reinterpret_cast<const uint4*>(h12Vb),
+                                                                    atomScale, atomTok, atomPad,
+                                                                    reinterpret_cast<uint4*>(g),
+                                                                    s0, sc, al0, alCount, N, T, I >> 3);
+        }
       }
       linearPre<half>(g, w3, dq + r0 * (size_t)Co, r, I, Co, 0.f, 0, 64.f);
       al0 += alCount;
