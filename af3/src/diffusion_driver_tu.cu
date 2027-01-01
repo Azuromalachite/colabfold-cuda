@@ -257,6 +257,9 @@ void resetServedJob() {
 #endif
   ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr;
   ADALN_I8_DONE = false; ADALN_I8_DUAL_OUT = false;
+#if LF_DIFF_I4_RHAD256
+  ADALN_I4_MODE = ADALN_I4_DONE = false;
+#endif
 #if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
   DC_STEP_CALL = -1; DC_FORCE_REFRESH = false; DC_ROOM_OK = false;
 #endif
