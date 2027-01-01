@@ -14,6 +14,12 @@
 //     accumulation, f16 L and R - main's own arithmetic (its stacked projection is f16 on the fast path).
 #pragma once
 #include "kshard.h"
+#ifndef LF_GOPM_SPLIT90
+#define LF_GOPM_SPLIT90 0
+#endif
+#if LF_GOPM_SPLIT90 != 0 && LF_GOPM_SPLIT90 != 1
+#error "LF_GOPM_SPLIT90 must be 0 or 1"
+#endif
 namespace gopm {
 constexpr int CM = 64, K = 8, R = 64, LDA = CM * 2 + 16;
 constexpr int GT = 4;                       // (64-row tiles a grouped block: the weights' split once per 256 rows)
@@ -91,46 +97,59 @@ inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* _
       if constexpr (!GROUPED) cpWait<0>();
       __syncthreads();       // (the B tile, whole)
     } else __syncwarp();
-    float acc[NC / 8][4], accl[GROUPED ? NC / 8 : 1][4];
+    // ABHCI15, #2193. Compute one output side at a time on Hopper. Both the
+    // high product and its low correction follow the same K order as before.
+#if LF_GOPM_SPLIT90 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    constexpr bool split = GROUPED && O == 64;
+#else
+    constexpr bool split = false;
+#endif
+    constexpr int parts = split ? 2 : 1, ntPer = NC / (8 * parts);
+    static_assert(ntPer % 2 == 0);
+#pragma unroll 1
+    for (int part = 0; part < parts; ++part) {
+      const int first = part * ntPer;
+      float acc[ntPer][4], accl[GROUPED ? ntPer : 1][4];
 #pragma unroll
-    for (int nt = 0; nt < NC / 8; ++nt) { acc[nt][0] = 0.f; acc[nt][1] = 0.f; acc[nt][2] = 0.f; acc[nt][3] = 0.f; }
-    if constexpr (GROUPED) {
-#pragma unroll
-      for (int nt = 0; nt < NC / 8; ++nt) { accl[nt][0] = 0.f; accl[nt][1] = 0.f; accl[nt][2] = 0.f; accl[nt][3] = 0.f; }
-    }
-#pragma unroll
-    for (int ks = 0; ks < CM / 16; ++ks) {
-      uint32_t a[4], al[4];
-      const size_t ao = (size_t)(warp * 16 + (lane & 15)) * LDA + ks * 32 + (lane >> 4) * 16;
-      ldsm4(a, As + ao);
-      if constexpr (GROUPED) ldsm4(al, Asl + ao);
-#pragma unroll
-      for (int nt = 0; nt < NC / 8; nt += 2) {
-        const size_t bo = (size_t)(ks * 16 + kl) * LDB + (nt * 8 + cl) * 2;
-        uint32_t vb[4];
-        ldsm4t(vb, Bs + bo);
-        mma16816(acc[nt], a, vb[0], vb[1]); mma16816(acc[nt + 1], a, vb[2], vb[3]);
-        if constexpr (GROUPED) {
-          uint32_t vl[4];
-          ldsm4t(vl, Bsl + bo);
-          mma16816(accl[nt], a, vl[0], vl[1]); mma16816(accl[nt + 1], a, vl[2], vl[3]);
-          mma16816(accl[nt], al, vb[0], vb[1]); mma16816(accl[nt + 1], al, vb[2], vb[3]);
-        }
-      }
-    }
-    const size_t ra = row0 + warp * 16 + g, rb = ra + 8;
-    const float ma = ra < rows ? __ldg(mask + ra) : 0.f, mb = rb < rows ? __ldg(mask + rb) : 0.f;
-#pragma unroll
-    for (int nt = 0; nt < NC / 8; ++nt) {
+      for (int nt = 0; nt < ntPer; ++nt) { acc[nt][0] = 0.f; acc[nt][1] = 0.f; acc[nt][2] = 0.f; acc[nt][3] = 0.f; }
       if constexpr (GROUPED) {
 #pragma unroll
-        for (int e = 0; e < 4; ++e) acc[nt][e] += accl[nt][e] * LO_INV;
+        for (int nt = 0; nt < ntPer; ++nt) { accl[nt][0] = 0.f; accl[nt][1] = 0.f; accl[nt][2] = 0.f; accl[nt][3] = 0.f; }
       }
-      const int c = nt * 8 + tig * 2, cc = c & (O - 1);
-      half* dst = (c < O ? Lg : Rg) + (GROUPED ? (size_t)(cc / K) * rows * K + (cc % K) : (size_t)cc);
-      constexpr int LD = GROUPED ? K : O;
-      if (ra < rows) *reinterpret_cast<half2*>(dst + ra * LD) = __floats2half2_rn(acc[nt][0] * ma, acc[nt][1] * ma);
-      if (rb < rows) *reinterpret_cast<half2*>(dst + rb * LD) = __floats2half2_rn(acc[nt][2] * mb, acc[nt][3] * mb);
+#pragma unroll
+      for (int ks = 0; ks < CM / 16; ++ks) {
+        uint32_t a[4], al[4];
+        const size_t ao = (size_t)(warp * 16 + (lane & 15)) * LDA + ks * 32 + (lane >> 4) * 16;
+        ldsm4(a, As + ao);
+        if constexpr (GROUPED) ldsm4(al, Asl + ao);
+#pragma unroll
+        for (int nt = 0; nt < ntPer; nt += 2) {
+          const size_t bo = (size_t)(ks * 16 + kl) * LDB + ((first + nt) * 8 + cl) * 2;
+          uint32_t vb[4];
+          ldsm4t(vb, Bs + bo);
+          mma16816(acc[nt], a, vb[0], vb[1]); mma16816(acc[nt + 1], a, vb[2], vb[3]);
+          if constexpr (GROUPED) {
+            uint32_t vl[4];
+            ldsm4t(vl, Bsl + bo);
+            mma16816(accl[nt], a, vl[0], vl[1]); mma16816(accl[nt + 1], a, vl[2], vl[3]);
+            mma16816(accl[nt], al, vb[0], vb[1]); mma16816(accl[nt + 1], al, vb[2], vb[3]);
+          }
+        }
+      }
+      const size_t ra = row0 + warp * 16 + g, rb = ra + 8;
+      const float ma = ra < rows ? __ldg(mask + ra) : 0.f, mb = rb < rows ? __ldg(mask + rb) : 0.f;
+#pragma unroll
+      for (int nt = 0; nt < ntPer; ++nt) {
+        if constexpr (GROUPED) {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) acc[nt][e] += accl[nt][e] * LO_INV;
+        }
+        const int c = (first + nt) * 8 + tig * 2, cc = c & (O - 1);
+        half* dst = (c < O ? Lg : Rg) + (GROUPED ? (size_t)(cc / K) * rows * K + (cc % K) : (size_t)cc);
+        constexpr int LD = GROUPED ? K : O;
+        if (ra < rows) *reinterpret_cast<half2*>(dst + ra * LD) = __floats2half2_rn(acc[nt][0] * ma, acc[nt][1] * ma);
+        if (rb < rows) *reinterpret_cast<half2*>(dst + rb * LD) = __floats2half2_rn(acc[nt][2] * mb, acc[nt][3] * mb);
+      }
     }
   }
 }
