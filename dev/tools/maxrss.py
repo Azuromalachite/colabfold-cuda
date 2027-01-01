@@ -31,8 +31,38 @@ such hazard, and works whatever the child prints.
 import argparse
 import json
 import os
+import signal
 import sys
 import time
+
+
+# The signals that mean "stop now".  Left to Python's defaults, a SIGTERM or
+# SIGHUP aimed at this process alone kills the wrapper and leaves the measured
+# command running with nobody left to record it - on a shared card, a benchmark
+# that keeps the GPU and reports nothing.
+_STOP = frozenset(s for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+                  if s is not None)
+
+# Waited on alongside them, so the child's exit ends the wait at once instead of
+# at the next tick.  Without it every run, however short, paid a full _POLL_S.
+# The set is narrowed per call: a signal the caller already had blocked stays
+# out of it, so it keeps its pending status and its original sender rather than
+# being consumed here.
+_WAKE = signal.SIGCHLD
+
+# The longest one sigtimedwait may block.  SIGCHLD ends it when the child exits
+# and a stop signal ends it immediately, so this is only a backstop against a
+# SIGCHLD that arrived before the wait began; it is not a polling interval and
+# no run should pay it.
+_POLL_S = 0.05
+
+# siginfo.si_code for a signal the kernel raised rather than one a process sent
+# with kill(2).  Python does not export SI_KERNEL and the value is Linux's.
+# Measured on this box: a pty's INTR character gives si_code=128 si_pid=0, and
+# an explicit kill() gives si_code=0 with the sender's pid.  That difference is
+# what lets this forward a stop without ever signalling a child twice - a
+# terminal's Ctrl-C reaches the whole foreground group, the child included.
+_SI_KERNEL = 0x80
 
 
 # ru_maxrss is kilobytes on Linux and bytes on macOS (getrusage(2)).  Every box
@@ -45,32 +75,112 @@ class MeasureError(Exception):
     """The command could not be run at all, as opposed to running and failing."""
 
 
-def measure(argv):
+def _should_forward(info, already):
+    """Whether this stop signal has to be passed on to the child.
+
+    Only in forwarding mode, and only for a signal the child cannot have had.
+    A signal the kernel raised - a terminal's Ctrl-C - went to the whole
+    foreground group, the child included, so a copy would be a second one.
+    Kept separate from the sending so a test can check the decision itself:
+    standard signals coalesce, so counting deliveries at the child cannot tell
+    a correct decision from a lucky merge.
+    """
+    sig = info.si_signo
+    return sig not in already and info.si_code != _SI_KERNEL
+
+
+def _forward(info, pid, already):
+    """Send it, once per signal number."""
+    sig = info.si_signo
+    already.add(sig)
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:               # it exited between wait and kill
+        pass
+
+
+def measure(argv, forward_stops=False):
     """Run argv, returning (exit status, peak RSS in KiB or None, wall seconds).
 
     The exit status follows the shell: 128+N for a command killed by signal N.
     Peak RSS is None where this platform's ru_maxrss unit is not known.
+
+    A stop signal is not allowed to kill this process before the command has
+    finished, so that a run ends in one clean shutdown and one final
+    measurement rather than in a dead wrapper and a command still holding the
+    card.  No handler is installed: the stop signals are blocked and read with
+    sigtimedwait, so an importing caller's handlers are untouched and its mask
+    is restored before this returns, by whichever path it returns.
+
+    **Which mode to use.**
+
+      - *Default, `forward_stops=False`.*  The ordinary benchmark path, and
+        what `timeout N maxrss.py ./cf-af3` or a terminal's Ctrl-C needs: both
+        send to the whole group, so the kernel has already delivered to the
+        command.  Nothing is forwarded; the wrapper only reaps and reports.
+        The command gets exactly the one delivery the kernel made.
+      - *`forward_stops=True`, the `--forward-stops` flag.*  For a supervisor
+        that signals the wrapper alone, by pid.  The command has not had the
+        signal, so it is sent on, once per signal number.  A signal the kernel
+        raised is still recognised by siginfo.si_code and not doubled.
+
+        Do not use it under a group-directed sender.  killpg(2) is
+        indistinguishable from a targeted kill(2) - same si_code, same si_pid -
+        so the command would receive the kernel's copy and ours.
+
+    Only the direct child is ever signalled: a command that forks further
+    children of its own is responsible for its own group.  The child's process
+    group is left alone, so it stays in the foreground group and keeps normal
+    terminal behaviour.
+
+    A stop signal the caller had already blocked is left out of the wait set
+    entirely, rather than consumed and re-raised: that preserves both its
+    pending status and its original sender, and guarantees it can never be
+    forwarded to a child it was not meant for.  The same goes for SIGCHLD,
+    at the cost of falling back to _POLL_S for noticing the child's exit.
     """
     if not argv:
         raise MeasureError("no command given")
     t0 = time.monotonic()
+    # Block before forking, so a signal arriving in the window between fork and
+    # the first wait cannot be lost: it stays pending and sigtimedwait finds it.
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, set())   # read, change none
+    ours = (_STOP | {_WAKE}) - held
+    prior = signal.pthread_sigmask(signal.SIG_BLOCK, ours)
     try:
-        pid = os.fork()
-    except OSError as e:                                  # pragma: no cover
-        raise MeasureError("fork failed: %s" % e)
-    if pid == 0:
-        # The child.  Anything that goes wrong here must not return into the
-        # caller's code, so failures exit directly with the shell's conventions.
         try:
-            os.execvp(argv[0], argv)
-        except FileNotFoundError:
-            os._exit(127)
-        except PermissionError:
-            os._exit(126)
-        except OSError:
-            os._exit(126)
-        os._exit(127)                                     # pragma: no cover
-    _, status, usage = os.wait4(pid, 0)
+            pid = os.fork()
+        except OSError as e:                              # pragma: no cover
+            raise MeasureError("fork failed: %s" % e)
+        if pid == 0:
+            # The child.  Restore the inherited mask first: a command that
+            # started with SIGTERM blocked would ignore the stop this wrapper
+            # forwards, which is the opposite of the point.
+            try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, prior)
+                os.execvp(argv[0], argv)
+            except FileNotFoundError:
+                os._exit(127)
+            except PermissionError:
+                os._exit(126)
+            except OSError:
+                os._exit(126)
+            os._exit(127)                                 # pragma: no cover
+        forwarded = set()
+        while True:
+            done, status, usage = os.wait4(pid, os.WNOHANG)
+            if done == pid:
+                break
+            if not ours:
+                time.sleep(_POLL_S)         # caller blocked everything we want
+                continue
+            info = signal.sigtimedwait(ours, _POLL_S)
+            if info is None or info.si_signo == _WAKE:
+                continue
+            if forward_stops and _should_forward(info, forwarded):
+                _forward(info, pid, forwarded)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, prior)
     wall = time.monotonic() - t0
     if os.WIFSIGNALED(status):
         code = 128 + os.WTERMSIG(status)
@@ -109,12 +219,18 @@ def main(argv=None):
                    help="write the JSON object to PATH; safe whatever the child prints")
     p.add_argument("command", nargs=argparse.REMAINDER,
                    help="the command, after --")
+    p.add_argument("--forward-stops", action="store_true",
+                   help="pass INT/TERM/HUP on to the command; for a supervisor "
+                        "that signals this wrapper alone, by pid. Leave it off "
+                        "under a group-directed sender such as timeout(1) or a "
+                        "terminal: those reach the command already, and "
+                        "forwarding would deliver a second one")
     a = p.parse_args(argv)
     cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
     if not cmd:
         p.error("no command given (use -- before it)")
     try:
-        code, peak, wall = measure(cmd)
+        code, peak, wall = measure(cmd, forward_stops=a.forward_stops)
     except MeasureError as e:
         sys.stderr.write("maxrss: %s\n" % e)
         return 2
