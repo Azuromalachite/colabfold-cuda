@@ -488,7 +488,7 @@ struct LayerComp { int dev = -1; int F_kept = 0; int* idx_dev = nullptr; };
 
 struct State {
   bool inited = false, enabled = false, compact = false, declineFc2Set = false, logged = false;
-  int splitLayer = 44, declineFc2Layer = -2, boundDev = -1, compactLayers = 0, compactFfn = 0;
+  int splitLayer = -1, declineFc2Layer = -2, boundDev = -1, boundLayers = 0, compactLayers = 0, compactFfn = 0;
   float clip = 0.80f;
   uint64_t callsI4 = 0, callsI8 = 0, callsDecline = 0;
   std::vector<LayerComp> lcomp;
@@ -525,18 +525,20 @@ inline void reset() {
   st.lcomp.clear();
   if (prevDev >= 0) cudaSetDevice(prevDev);
   st.inited = false; st.enabled = false; st.compact = false; st.declineFc2Set = false;
-  st.declineFc2Layer = -2; st.boundDev = -1; st.compactLayers = 0; st.compactFfn = 0;
-  st.curLayer = -1; st.maxK = 0; st.maxN = 0; st.logged = false; st.splitLayer = 44; st.clip = 0.80f;
+  st.declineFc2Layer = -2; st.boundDev = -1; st.boundLayers = 0; st.compactLayers = 0; st.compactFfn = 0;
+  st.curLayer = -1; st.maxK = 0; st.maxN = 0; st.logged = false; st.splitLayer = -1; st.clip = 0.80f;
   st.callsI4 = 0; st.callsI8 = 0; st.callsDecline = 0;
 }
 
 inline void ensureInit(int layers, int ffn) {
   State& st = state();
   const int dev = curDevice();
-  if (st.inited && (st.boundDev != dev || (st.compact && (st.compactLayers != layers || st.compactFfn != ffn)))) reset();
+  if (st.inited && (st.boundDev != dev || st.boundLayers != layers ||
+                    (st.compact && (st.compactLayers != layers || st.compactFfn != ffn)))) reset();
   if (st.inited) return;
   st.inited = true;
   st.boundDev = dev;
+  st.boundLayers = layers;
   static LF_TLS bool hookInstalled = false;
   if (!hookInstalled) {
     hookInstalled = true;
@@ -548,8 +550,15 @@ inline void ensureInit(int layers, int ffn) {
     fprintf(stderr, "LF_ESMC_I4R: requires sm_80+ (found sm_%d), staying on stock path\n", ccOf());
     return;
   }
+  if (const char* sv = getenv("LF_ESMC_I4R_SPLIT"); sv && sv[0]) {
+    st.splitLayer = atoi(sv);
+  } else if (layers == 80) {
+    st.splitLayer = 44;  // default tested on ESM-C 6B (80 layers)
+  } else {
+    fprintf(stderr, "LF_ESMC_I4R: no default split for %d-layer model (default 44 is 80-layer ESM-C 6B only); set LF_ESMC_I4R_SPLIT=<L> explicitly, staying on stock path\n", layers);
+    return;
+  }
   st.enabled = true;
-  if (const char* sv = getenv("LF_ESMC_I4R_SPLIT"); sv && sv[0]) st.splitLayer = atoi(sv);
   if (const char* cv = getenv("LF_ESMC_I4R_CLIP"); cv && cv[0]) {
     float c = (float)atof(cv);
     if (c > 0.f && c <= 1.f) st.clip = c;
