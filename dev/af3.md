@@ -3610,13 +3610,14 @@ level 1's own figures held within 0.14 points across four workloads.
 Five Protenix-2 targets, with the reference arm profiled at full settings so the kernel's real share
 is in view rather than its load-time launch count:
 
-| target | DNA | share of GPU | calls | ms/call | trunk gain |
-|---|---:|---:|---:|---:|---:|
-| `8g86` | 2 | 11.9% | 1,149 | 6.283 | **-3.675%** |
-| `8wt6` | 4 | 11.7% | 22,206 | 0.662 | -1.683% |
-| `8oja` | 2 | 12.7% | 9,192 | 1.619 | -1.148% |
-| `8jgg` | 0 | 11.8% | 6,869 | 1.162 | -0.812% |
-| `8vyl` | 0 | 12.5% | 1,149 | 3.839 | -0.534% |
+| target | prot | DNA | RNA | share of GPU | calls | ms/call | trunk gain |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `8g86` | 8 | 2 | 0 | 11.9% | 1,149 | 6.283 | **-3.675%** |
+| `8wt6` | 4 | 4 | 2 | 11.7% | 22,206 | 0.662 | -1.683% |
+| `8oja` | 2 | 2 | 0 | 12.7% | 9,192 | 1.619 | -1.148% |
+| `8jgg` | 6 | 0 | 0 | 11.8% | 6,869 | 1.162 | -0.812% |
+| `8vyl` | 6 | 0 | 0 | 12.5% | 1,149 | 3.839 | -0.534% |
+| `8x5v` | 1 | 2 | 1 | -- | -- | -- | -0.515% |
 
 **`gridIn16RegFused80K<256>` holds 11.7 to 12.7% of GPU time on every one of them** -- flat to a
 single point -- while replacing it saves between 0.534 and 3.675% of trunk. So the amount of the
@@ -3629,18 +3630,30 @@ call count          8vyl matches 8g86 exactly at 1,149 and sits at the opposite 
 token count         1,840 and 1,838 fall either side of 1,348
 chain count         8oja has 2 and beats both 6-chain jobs
 chain length        8vyl is shortest at 147 residues and gains least
-DNA or RNA present  separates all five, 3 against 2, no overlap -- and has no mechanism here
+DNA or RNA present  8x5v carries both and lands below both protein-only jobs
 ```
 
-What is left is that the gain varies in how much the substitution helps per unit of that kernel's
-time, from -0.309 to -0.043 points of trunk per point of share, rather than in how much of the kernel
-there is. That is a question about what `gridInFullI8K<256>` does to its inputs rather than about
-scheduling, and a timing harness cannot reach it. A distribution-dependent quantisation error, with
-nucleic-acid tokens carrying a different distribution, would fit every row above; nothing here
-establishes it.
+`8x5v` was run as the extreme case for the last of those -- nucleic acid present, one protein chain --
+so it would either carry that reading across 1 to 8 chains or end it. It ended it: the nucleic-acid
+rows are -3.675, -1.683, -1.148 and -0.515, straddling both protein-only rows.
 
-`8g86`'s -3.675% is four reps over two independent runs and is the only row worth quoting without a
-caveat. `8vyl`'s effect is the size of its own drift on one of its reps and `8oja` is a single rep.
+With six targets the shape is better described as one outlier against a cluster than as a spread
+wanting a mechanism:
+
+```
+8g86                      -3.675%,  four reps over two independent runs
+the other five   -1.683% .. -0.515%
+```
+
+and two of those five sit at the floor of this harness -- `8vyl` and `8x5v` each have an A-drift on
+one rep the size of their whole effect, +0.55% and +0.54% against effects of 0.53% and 0.52% -- so
+some of the spread at the bottom is resolution rather than signal. **The defensible statement is that
+`8g86` gains about 3.7% reproducibly, the rest gain roughly half a point to a point and a half, and
+nothing measured here explains why `8g86` differs.**
+
+That it varies at all means the gain depends on how much the substitution helps per unit of the
+kernel's time rather than on how much of the kernel there is, which is a question about what
+`gridInFullI8K<256>` does to its inputs and past what a timing harness can see.
 
 Both change the output -- `583118b8..` to `f658219a..` for Protenix-2 and `889efcbe..` to `eb0563f9..`
 for Chai-1, full settings at seed 50 with both arms written to one path, so the CIF basename is not
