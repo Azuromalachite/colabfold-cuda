@@ -1,18 +1,69 @@
 // AF3 and OFold both use scores.cuh, which reads the job directory and calls writePdb.
 #pragma once
+#ifndef LF_SAMPLER_PDB_HELPERS_ONLY
 #include "common.cuh"
 #include "../../cpp/structure.h"
+#endif
+#include <cctype>
+#include <cmath>
+#include <cstddef>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 // The PDB: through the exporter's template.pdb when there is one (the page's own records, the
 // slot in the x column), else one residue per token named here. `bfactors` per atom slot.
+#ifndef LF_SAMPLER_PDB_HELPERS_ONLY
 inline LF_TLS std::string DATA_DIR;
+#endif
 // how far a template record's slot (its x column) runs past the column's 8 characters: past 99,999 - 4,167 tokens at
 // 24 slots a token - the slot is wider and pushes the rest of the record right, so its tail is read that far along
 inline size_t templateSpill(const std::string& line) {
-  size_t at = 30; while (at < line.size() && line[at] == ' ') ++at;
-  while (at < line.size() && (isdigit((unsigned char)line[at]) || line[at] == '.')) ++at;
+  size_t at = 30;
+  while (at < line.size() && at < 38 && line[at] == ' ') ++at;
+  if (at < 38) {
+    while (at < line.size() && (isdigit((unsigned char)line[at]) || line[at] == '.')) ++at;
+  }
   return at > 38 ? at - 38 : 0;
 }
+inline bool parseTemplateSlot(const std::string& line, size_t spill, size_t& slotOut) {
+  if (line.size() < 38 || spill > line.size() - 38) return false;
+  const size_t end = 38 + spill;
+  size_t slot = 0, at = 30;
+  while (at < end && line[at] == ' ') ++at;
+  const size_t first = at;
+  while (at < end && line[at] >= '0' && line[at] <= '9') slot = slot * 10 + (size_t)(line[at++] - '0');
+  const bool plain = at > first && at - first < 16;
+  if (at < end && line[at] == '.') { ++at; while (at < end && line[at] == '0') ++at; }
+  while (at < end && line[at] == ' ') ++at;
+  if (plain && at == end) { slotOut = slot; return true; }
+  try {
+    const std::string field = line.substr(30, 8 + spill);
+    size_t pos = 0;
+    const double v = std::stod(field, &pos);
+    while (pos < field.size() && (field[pos] == ' ' || field[pos] == '\t')) ++pos;
+    if (pos != field.size() || !std::isfinite(v) || v < 0.0 || std::signbit(v) || v > 4503599627370496.0)
+      return false;
+    const long long rounded = std::llround(v);
+    if (rounded < 0) return false;
+    slotOut = (size_t)rounded;
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+inline std::string templateFrameTail(const std::string& line) {
+  const size_t spill = templateSpill(line);
+  if (line.size() <= 54 || spill >= line.size() - 54) return std::string();
+  return line.substr(54 + spill);
+}
+inline char pdbChainChar(int asym, bool ownIds, const std::vector<std::string>& names) {
+  if (ownIds && asym >= 1 && asym <= (int)names.size() && !names[asym - 1].empty()) return names[asym - 1][0];
+  static const char CHAINS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  const int idx = asym > 0 ? (asym - 1) % 62 : 0;
+  return CHAINS[idx];
+}
+#ifndef LF_SAMPLER_PDB_HELPERS_ONLY
 // Returns the dense slot of every ATOM/HETATM record, in file order.
 inline std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& x, const float* bfactors = nullptr) {
   std::vector<size_t> order;
@@ -26,15 +77,9 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
     while (std::getline(tf, line)) {
       if (line.size() >= 66 && (!line.compare(0, 4, "ATOM") || !line.compare(0, 6, "HETATM"))) {
         const size_t spill = templateSpill(line);
-        size_t slot = 0, at = 30;
-        const size_t end = 38 + spill;
-        while (at < end && line[at] == ' ') ++at;
-        const size_t first = at;
-        while (at < end && line[at] >= '0' && line[at] <= '9') slot = slot * 10 + (line[at++] - '0');
-        bool plain = at > first && at - first < 16;
-        if (at < end && line[at] == '.') { ++at; while (at < end && line[at] == '0') ++at; }
-        plain &= at == end;
-        if (!plain) slot = (size_t)std::lround(std::stod(line.substr(30, 8 + spill)));
+        size_t slot = 0;
+        if (!parseTemplateSlot(line, spill, slot))
+          throw std::runtime_error("invalid atom slot in template.pdb");
         if (slot >= slots) throw std::runtime_error("template.pdb slot " + std::to_string(slot) + " is outside the batch");
         order.push_back(slot);
         out.append(line, 0, 30);
@@ -66,10 +111,7 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
   // positional letters - pdb.js's, not A again at 27)
   bool ownIds = !chainNames().empty();
   for (auto& id : chainNames()) ownIds &= id.size() == 1;
-  auto chainChar = [&](int asym) {
-    return ownIds && asym >= 1 && asym <= (int)chainNames().size() ? chainNames()[asym - 1][0]
-      : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"[(asym - 1) % 62];
-  };
+  auto chainChar = [&](int asym) { return pdbChainChar(asym, ownIds, chainNames()); };
   FILE* f = openOut(path, "w");
   if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
   int serial = 1;
@@ -98,3 +140,4 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
   closeOut(f, path);
   return order;
 }
+#endif  // !LF_SAMPLER_PDB_HELPERS_ONLY
