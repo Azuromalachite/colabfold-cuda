@@ -240,6 +240,13 @@ class AttributionTests(unittest.TestCase):
             ps.main(argv)
         return out.getvalue()
 
+    def test_score_precision_note_does_not_change_the_mean(self):
+        text = self._run([self.a, self.b])
+        self.assertIn("mean ranking_score B-A over 4 pairs: +0.0000", text)
+        self.assertIn("2 decimal places", text)
+        self.assertIn("*_ranking_scores.csv", text)
+        self.assertNotIn("2 decimal places", self._run([self.a, self.b, "--field=has_clash"]))
+
     def test_no_attribution_without_an_explicit_coefficient(self):
         self.assertNotIn("account for", self._run([self.a, self.b]))
 

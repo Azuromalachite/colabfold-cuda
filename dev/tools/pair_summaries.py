@@ -22,9 +22,10 @@ Usage:
   python3 dev/tools/pair_summaries.py RUN_A RUN_B --field=ranking_score
   python3 dev/tools/pair_summaries.py RUN_A RUN_B --top-picks   # compare the winners instead
 
-It prints the pair count, what it dropped and why, the paired mean difference, and - because a single
-flipped has_clash moves ranking_score by 100 - the clash flips as a 2x2 of directions rather than a net
-count, so a difference that is really five flipped structures cannot be read as a broad shift.
+It prints the pair count, any exclusions and the mean paired difference of the saved scores.
+The cf-af3 writer rounds ranking_score and ptm to two decimal places in the summaries. For
+multi-sample runs the ranking CSV has extra digits. This tool reads only the JSON.
+The clash table gives both directions because the penalty depends on the model family.
 """
 
 import argparse
@@ -171,6 +172,14 @@ def report(r, out=None):
         print(f"{r['missing_field']} pairs lack {r['field']} and are excluded from the mean", file=out)
     print(f"mean {r['field']} B-A over {r['n_delta']} pairs: {r['mean_delta']:+.4f}", file=out)
 
+    # cf-af3's summary writer rounds each sample before we read it. A mean
+    # can have more decimal places without recovering any of the lost precision.
+    if r["field"] in ("ranking_score", "ptm"):
+        print(f"cf-af3 writes {r['field']} to 2 decimal places in summary JSON. "
+              "A zero mean does not establish identical scores.", file=out)
+        if r["field"] == "ranking_score":
+            print("For finer ranking differences inspect the paired seed and sample rows "
+                  "in *_ranking_scores.csv when available.", file=out)
     c = r["clash"]
     n_clash = sum(c.values())
     if r["missing_clash"]:
