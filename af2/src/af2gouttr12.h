@@ -1,5 +1,5 @@
 // af2gouttr12.h - Blackwell (sm_120a / sm_121a) 2-CTA/SM 49.2 KB 0-ULP fused Ending GridOutG + Pair Transition (cf-af2).
-// Separate translation unit (af2gouttr12_tu.cu) gated by LF_AF2_GOUT_PAIRTR_SM12 (default 0):
+// Separate translation unit (af2gouttr12_tu.cu) gated by LF_AF2_GOUT_PAIRTR_SM12 (default 1):
 //   - LF_AF2_GOUT_PAIRTR_SM12=0 : empty TU, 0-line SASS diff vs stock.
 //   - LF_AF2_GOUT_PAIRTR_SM12=1 : fuses Ending triangle_attention af2Grid12OutGK(tr=true) + af2PairTr12K (C=128, I%32==0)
 //                                 using an 8j x 16i DRAM-coalesced tile and TMA W1/W2 streaming, eliminating the
@@ -11,7 +11,11 @@
 #endif
 
 #ifndef LF_AF2_GOUT_PAIRTR_SM12
-#define LF_AF2_GOUT_PAIRTR_SM12 0
+#define LF_AF2_GOUT_PAIRTR_SM12 1
+#endif
+// The smallest L2 cache it is used with, in MB: timed on the RTX PRO 6000 (128 MB) alone.
+#ifndef LF_AF2_GOUT_PAIRTR_L2MB
+#define LF_AF2_GOUT_PAIRTR_L2MB 112
 #endif
 #if LF_AF2_GOUT_PAIRTR_SM12 != 0 && LF_AF2_GOUT_PAIRTR_SM12 != 1
 #error "LF_AF2_GOUT_PAIRTR_SM12 must be 0 or 1"

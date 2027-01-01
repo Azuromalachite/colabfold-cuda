@@ -1,6 +1,6 @@
 // af2gouttr12_tu.cu - Separate TU for Blackwell (sm_120a / sm_121a) 2-CTA/SM 49.2 KB 0-ULP fused
 // Ending GridOutG (tr=true) + Pair Transition (C=128, I%32==0, ReLU+bias, TMA W1/W2) for cf-af2.
-//   - Guarded by LF_AF2_GOUT_PAIRTR_SM12 (default 0 -> empty TU, 0-line SASS diff).
+//   - Guarded by LF_AF2_GOUT_PAIRTR_SM12 (default 1; 0: empty).
 //   - Native on sm_120/sm_120a/sm_121/sm_121a; empty stub on sm_75..sm_100a.
 //   - Zero pointer aliasing hints (__restrict__), zero libcuda linkage, 128 regs, 0 B stack/spills.
 //   - 8j x 16i DRAM-coalesced tile: both pair[i, j0..j0+7] and gathered[j, i0..i0+15] are coalesced.

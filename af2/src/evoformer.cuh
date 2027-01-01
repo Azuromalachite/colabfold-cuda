@@ -2970,7 +2970,10 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
     // level or slower, 2^23-2^25 slower; RTX PRO 6000 (128 MB of L2) 3.02 / 6.93 / 46.94 s (2,500) at 2^26 against
     // 3.05 / 6.98 / 47.14 at 2^28, opmOutK 104 -> 138 ms at 600, and 2^24-2^25 level or slower
 #ifndef LF_AF2_OPM_L2BI_SM12
-#define LF_AF2_OPM_L2BI_SM12 0
+#define LF_AF2_OPM_L2BI_SM12 1
+#endif
+#ifndef LF_AF2_OPM_L2BI_L2MB
+#define LF_AF2_OPM_L2BI_L2MB 112      // the smallest L2 cache it is used with, in MB: timed on the RTX PRO 6000 (128 MB) alone
 #endif
 #if LF_AF2_OPM_L2BI_SM12 != 0 && LF_AF2_OPM_L2BI_SM12 != 1
 #error "LF_AF2_OPM_L2BI_SM12 must be 0 or 1"
@@ -3020,7 +3023,7 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
 #if LF_AF2_OPM_L2BI_SM12 && LF_AF2_FP8GEMM12
     // Osyden #2324. Cap the product tile and align its interior M dimension to 128.
     // runOpmF16 declines chunks below four rows. Do not introduce, move or remove a cuBLASLt tail.
-    if (l2HoldsBlock && O == 32 && !LF_FP8_EMULATE && (ccOf() == 120 || ccOf() == 121) &&
+    if (l2HoldsBlock && (l2Bytes >> 20) >= LF_AF2_OPM_L2BI_L2MB && O == 32 && !LF_FP8_EMULATE && (ccOf() == 120 || ccOf() == 121) &&
         (fp8Tensor() || fp8TriHopper()) && (af2fp8gemm12::readyMask() & af2fp8gemm12::READY_48K)) {
       const size_t cap = (size_t)l2Bytes * 11 / 16 / sizeof(half);
       const int limit = (int)std::min<size_t>(Bi, cap / per);

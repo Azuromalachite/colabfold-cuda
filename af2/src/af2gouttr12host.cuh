@@ -70,6 +70,8 @@ inline bool canArm(int L, bool pair16, bool hasKeep, int I) {
   if (!f8m::on() || LF_FP8_EMULATE || !fp8Tensor()) return false;
   const int cc = ccOf();
   if (cc != 120 && cc != 121) return false;
+  static const int l2MB = [] { int d, l2; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, d)); return l2 >> 20; }();
+  if (l2MB < LF_AF2_GOUT_PAIRTR_L2MB) return false;
   if (!go12::on() || !fitsSmem(SMEM) || !ensureReady()) return false;
   return true;
 }
