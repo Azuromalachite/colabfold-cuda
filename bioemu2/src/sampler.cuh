@@ -766,6 +766,7 @@ struct PdbTemplate {
 };
 
 inline bool pdbIndexField(const std::string& field, double& v) {
+  if (field.find_first_of("xX") != std::string::npos) return false;     // (strtod reads 0x10 as 16: another atom)
   char* end = nullptr;
   v = std::strtod(field.c_str(), &end);
   if (end == field.c_str()) return false;
