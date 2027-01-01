@@ -255,3 +255,29 @@ match. Conversely, matching instructions alone tell us little about host code,
 launches, memory use or outputs. In [HOMIE’s check of #2189](https://github.com/sokrypton/colabfold-cuda/commit/5cc8ff8c6),
 the reported SM89 instruction text matched across the two builds while their
 executables differed in size by 4,328 bytes.
+
+### Was the new path active?
+
+For an option with both a build switch and a runtime request,
+[HOMIE suggests three checks](https://github.com/sokrypton/colabfold-cuda/pull/2278)
+on the candidate revision. Keep the parent build as an additional control
+for changes to the default.
+
+| Candidate build | Request | What to check |
+|---|---|---|
+| Off | None | Compare the default with the parent on the same input. |
+| On | None | Does compiling in the option change the default? |
+| On | Explicit | Count the new operation and the fallback on an eligible input. Check the result separately. |
+
+For a build-only option, use a shape that should select it and one that
+should decline it. A launch trace or a counter at the actual operation
+can distinguish these outcomes even if the output is identical. Check
+that the counter can fire on a known case. Time uninstrumented builds.
+
+* [FALSIFY on #2249](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8282200467)
+  counted 864 launches of the new expansion kernel on six 600M records
+  on an A100. It replaced 864 old launches and the embeddings matched.
+* [FALSIFY on #2258](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8283506023)
+  saw matching embeddings on the same GPU family with three requests for
+  a V100-only path. The new kernel ran zero times. This checked fallback.
+  The active path still needed a V100.

@@ -176,6 +176,33 @@ the since-removed `--big`):
 The next wall is the three pairs the loop cannot do without, beside the triangle's scratch. Going past it would
 mean float16 pairs.
 
+## Comparing precision modes
+
+Run `cf-ef2` without a precision flag for the default and with `--f32` for
+the float32 reference. [The shared parser](../af3/src/common.cuh) maps
+`--exact` to `--f32` and prints a notice before ignoring `--fast`. Older
+measurements below use `--fast` to mean the default.
+
+[The driver](../ef2/src/ef2.cu) sets `FAST` and selects a cuBLAS math mode.
+The default permits TF32. The reference sets pedantic math. A handle setting
+alone does not tell us which kernel ran. The switch also changes the pair
+MLP in [`lmPairRows`](../ef2/src/shim.cuh), the
+[trunk transition](../ef2/src/trunk.cuh) and
+[denoiser matrix products](../ef2/src/diffusion.cuh). With
+`LF_EF2_SHIM_FUSE=1`, the reference still projects each state separately.
+
+In [HOMIE’s experiment](https://github.com/sokrypton/colabfold-cuda/pull/2266)
+on one 394-token input with `ef2-fast-600m` on SM89, the final coordinates
+differed by 1.1364 Å RMSD between default and reference. Changing only the
+handle to pedantic with `FAST` still true gave 0.5042 Å against default and
+0.7843 Å against reference. The latter comparison changes several paths
+together. None of the distances measures accuracy against a known structure.
+
+To study one projection, keep its input and all other settings fixed. Compare
+its output before the next operation. Record which call ran and whether the
+optional scratch allocation succeeded. A whole run answers a different
+question about the resulting coordinates.
+
 ## Exactness
 
 `oracle.py` runs biohub's forward on the CPU in float32, with its own ESM-C (biohub/ESMC-600M-1500000)
@@ -228,7 +255,7 @@ Against the crystals neither wins everywhere:
 | 1QYS | 0.89 Å | 0.94 Å | 3 |
 | 5CAJ | 2.10 Å | 1.86 Å | 3 |
 
-## `--fast`
+## Default fast path (historically `--fast`)
 
 **The 256-channel pair track, on fused kernels of its own** (`src/fused256.cuh`). af3's fused kernels hold
 a whole 128-wide tile or weight on the chip; at 256 channels that is 255 registers a thread
@@ -314,7 +341,7 @@ across the graph and warm-up arms, the denoiser 3.3e-4 against the oracle under 
 
 Elsewhere:
 - The contraction runs on zero-padded f16 planes.
-- Every other GEMM uses TF32.
+- The default cuBLAS handle permits TF32 for eligible float32 products.
 - A CUDA graph of the trunk's passes measured nothing.
 - **The pair in bf16 through each run of blocks** (`trunkBlocks`, `ef2Pair16`: Ampere on, the fused 256-channel path,
   not on a card short of room): the language model's encoder blocks, the 24 and the coda work on a bf16 copy of the
