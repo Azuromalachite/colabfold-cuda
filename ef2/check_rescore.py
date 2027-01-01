@@ -97,7 +97,7 @@ def check(work):
     kept = {p: p.read_bytes() for p in work.glob("brief_pose_*")}
     assert kept, "no brief_pose_* to protect - the refusal case is not set up"
     run(work, *score, "--out=brief", error="fresh output prefix")
-    assert all(p.read_bytes() == data for p, data in kept.items())
+    assert {p: p.read_bytes() for p in work.glob("brief_pose_*")} == kept     # (nothing changed, added or removed)
     with (work / "result_pose_ranking_scores.csv").open() as f:
         rows = list(csv.DictReader(f))
     assert len(rows) == 3 and {r["pose"] for r in rows} == {"1", "2", "3"}
