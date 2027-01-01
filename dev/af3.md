@@ -3709,3 +3709,135 @@ reused. Zero selects INT4 and one selects INT8.
 
 See [HOMIE’s investigation](https://github.com/sokrypton/colabfold-cuda/pull/2206)
 and the [instruction probe](README.md#what-did-the-compiler-emit).
+
+## Which models a wide-pair option can reach, measured (2026-12-31)
+
+`gridin_wide_ada_host.cuh`'s `isWideC` decides what the wide Ada grid-in paths may touch:
+
+```cpp
+inline bool isWideC(int C) {
+  return C == 320 || C == 384 || C == 448 ||
+         ((LF_GRIDIN_WIDE_ADA >= 2 || LF_GRIDIN_WIDE_ADA_I8 >= 2) && (C == 256 || C == 512));
+}
+```
+
+So at level 1 the option exists only for 320, 384 and 448, and level 2 adds 256 and 512. That is a
+statement about the model's pair width rather than the card, and it decides before any kernel runs
+whether an arm can differ from its reference at all. Pair widths as they launch on a 128-SM RTX 4090,
+from profiles rather than from the weights:
+
+| model | pair width | the grid-in kernel that launches |
+|---|---:|---|
+| OpenBind-0 | 128 | `gp12::gridInP16K<true,true,true>` -- no `gridInFull*` at all |
+| Chai-1 | 256 | `gridIn16RegFused80K<256, __nv_bfloat16, ...>` |
+| Protenix-2 | 256 | `gridIn16RegFused80K<256, __nv_bfloat16, ...>` |
+| Mol-1 | 320 and 448 | `gridInFullE8F32K<320>`, `<448>` (RDK, 4090) |
+
+Read across that table before building an arm. **OpenBind-0 cannot exercise these options at any
+level**, and Chai-1 and Protenix-2 cannot at level 1, so a run of any of the three against a level-1
+reference produces identical bytes and a flat timing -- which reads as "the option does nothing on
+this card" and means "the option was never compiled in for this model". I spent two builds and about
+an hour of card time on exactly that, having put the same warning in three other notes first.
+
+Chai-1 and Protenix-2 sitting at 256 on a 16-bit fused path is also where level 2 would act, which is
+the reason to know the widths rather than only the predicate.
+
+Boltz-2 is untested here: it needs its own featurised input, and running it against another family's
+input loads but launches nothing comparable.
+
+Level 2 does reach the two at 256, and they do not behave alike. Reference against
+`LF_GRIDIN_WIDE_ADA_I8=2` at `3d55a56f8` / cpp `ac7fec7ef` with
+`LF_TRI_LIVE_PROD_SM89=0 LF_WIDE_H16_SM89=0 LF_TRI8_WIDE_SM89=0`, `--fp8 --approx=2`, stock 450 W,
+`8g86-assembly1` at 1,348 tokens, warm mirrored ABBA:
+
+| model | target | reference kernels | level 2 kernels | trunk |
+|---|---|---|---|---:|
+| Protenix-2 | `8g86` | 2x `gridIn16RegFused80K<256>` | 1x `gridInFullI8K<256>` | **-3.67%** |
+| Protenix-2 | `8jgg` | 2x `gridIn16RegFused80K<256>` | 1x `gridInFullI8K<256>` | **-0.81%** |
+| Chai-1 | `8g86` | 2x `gridIn16RegFused80K<256>` | the same 2, plus 1x `gridInFullI8K<256>` | -0.80% |
+
+**The two Protenix-2 rows are the same substitution and differ 4.5-fold**, 2,218 ms against 519 ms,
+on targets 36 tokens apart. Both reproduce: `8g86` gave -3.672% and then -3.677% on an independent
+run, four reps in all, and `8jgg` -0.812%. So neither is noise and the spread is real and unexplained.
+
+Protenix-2's 16-bit calls go away where Chai-1's stay, but **neither that contrast nor a kernel count
+is a reading of the work done**, which is PLUMB's correction and retires the vocabulary rather than
+qualifying it. The baseline specialises the transpose; on the new path normalisation absorbs it and
+the I8 GEMM reads packed rows, so two kernel names collapsing into one says nothing about launches
+saved. The counts below are kept as a record of what appeared in a trace, not as an account of work. The only thing separating them here is composition
+rather than length -- `8g86` has 8 protein chains with 2 DNA and a longest chain of 186 residues,
+`8jgg` has 6 protein chains, no DNA and a longest of 354 -- which is a correlation on two points, not
+a cause.
+
+So there is no single figure for this option on a model. `8g86` alone would put it above the -1.04 to
+-1.60% measured for level 1 on Mol-1 at 320 and 448; `8jgg` alone would put it level with that, and
+level 1's own figures held within 0.14 points across four workloads.
+
+Five Protenix-2 targets, with the reference arm profiled at full settings so the kernel's real share
+is in view rather than its load-time launch count:
+
+| target | prot | DNA | RNA | share of GPU | calls | ms/call | trunk gain |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `8g86` | 8 | 2 | 0 | 11.9% | 1,149 | 6.283 | **-3.675%** |
+| `8wt6` | 4 | 4 | 2 | 11.7% | 22,206 | 0.662 | -1.683% |
+| `8oja` | 2 | 2 | 0 | 12.7% | 9,192 | 1.619 | -1.148% |
+| `8jgg` | 6 | 0 | 0 | 11.8% | 6,869 | 1.162 | -0.812% |
+| `8vyl` | 6 | 0 | 0 | 12.5% | 1,149 | 3.839 | -0.534% |
+| `8x5v` | 1 | 2 | 1 | -- | -- | -- | -0.515% |
+
+**`gridIn16RegFused80K<256>` holds 11.7 to 12.7% of GPU time on every one of them** -- flat to a
+single point -- while replacing it saves between 0.534 and 3.675% of trunk. So the amount of the
+kernel is not the variable, and neither is anything else obvious:
+
+```
+kernel share        flat at 11.7-12.7%, explains nothing
+work per launch     8vyl has the second highest at 3.84 ms/call and the smallest gain
+call count          8vyl matches 8g86 exactly at 1,149 and sits at the opposite end of the range
+token count         1,840 and 1,838 fall either side of 1,348
+chain count         8oja has 2 and beats both 6-chain jobs
+chain length        8vyl is shortest at 147 residues and gains least
+DNA or RNA present  8x5v carries both and lands below both protein-only jobs
+```
+
+`8x5v` was run as the extreme case for the last of those -- nucleic acid present, one protein chain --
+so it would either carry that reading across 1 to 8 chains or end it. It ended it: the nucleic-acid
+rows are -3.675, -1.683, -1.148 and -0.515, straddling both protein-only rows.
+
+With six targets the shape is better described as one outlier against a cluster than as a spread
+wanting a mechanism:
+
+```
+8g86                      -3.675%,  four reps over two independent runs
+the other five   -1.683% .. -0.515%
+```
+
+and two of those five sit at the floor of this harness -- `8vyl` and `8x5v` each have an A-drift on
+one rep the size of their whole effect, +0.55% and +0.54% against effects of 0.53% and 0.52% -- so
+some of the spread at the bottom is resolution rather than signal. **The defensible statement is that
+`8g86` gains about 3.7% reproducibly, the rest gain roughly half a point to a point and a half, and
+nothing measured here explains why `8g86` differs.**
+
+That it varies at all is where the trace stops being able to help, and PLUMB named the reason: the I8
+contraction does fixed work per full tile, so a value-dependent speedup cannot be inferred from trace
+shape at all. Every explanation attempted above was read off trace shape -- kernel share, work per
+launch, call count, token count, chain count, chain length, nucleic-acid presence -- which is why
+seven of them failed in turn against the next target. Whatever separates `8g86` is a question about
+what `gridInFullI8K<256>` does to its inputs, and no arrangement of launch counts will reach it.
+
+The kernel-level accounting here is also not re-auditable: the level-2 profiles were not kept beside
+the numbers taken from them, so the per-target launch counts and ms-per-call figures cannot be
+rechecked against a reference that includes `gridBias16Tail80K`. The ABBA timings and the
+byte-identical parity hashes are reproducible from the pinned arms; the launch accounting is not.
+
+For reading a candidate grid without inferring from shape, PLUMB's arithmetic: at C=256 the 52 MiB
+scratch holds 212,992 positions with `grid.x=8`, so one complete outer pass at n=1,348 is
+`grid.y=1,580` eight times and 1,559 once, and at n=1,033 it is 1,397 five times and 1,356 once --
+0.020% and 0.052% of rows unused. An outer cap of 256 instead shows itself directly as an extra
+bias-only `lnBiasFullAdaK` at `grid.x=23,205` or `12,627` on the first chunk, normalising the tail for
+bias before later chunks normalise it again to quantise.
+
+Both change the output -- `583118b8..` to `f658219a..` for Protenix-2 and `889efcbe..` to `eb0563f9..`
+for Chai-1, full settings at seed 50 with both arms written to one path, so the CIF basename is not
+the cause. So these are approximations and a timing alone does not settle one. One target, one length
+and one seed each: a measured job rather than the model's number. `isWideC` also admits 512 at level
+2, which none of these exercises.
