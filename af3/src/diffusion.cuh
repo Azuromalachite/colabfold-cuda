@@ -4782,6 +4782,23 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               adamx2_12::ADALN_MX2.done = true;
               return;
             }
+#if LF_RF3_ADAMX2_SM12
+          if constexpr (!R && !A16)
+            if (adamx2_12::ADALN_MX2_DUAL.q8_1 && y && y2 && gate && gate2 && out && out2 && !noRes &&
+                period >= 195 && period <= 65535 && rows == 5 * period && adaTokGrid(false) &&
+                ((ldg | lds) & 3) == 0 && (ccOf() == 120 || ccOf() == 121) && tri90::smCount() >= 114 &&
+                adamx2_12::dualReadyCached()) {
+              using A = cuda::access_property;
+              const uint64_t aProp = static_cast<uint64_t>(rows > 1536 ? A{A::persisting{}} : A{});
+              pdlLaunch(adamx2_12::gatedAddAdaLnTokDualMxK<5, R>, dim3((unsigned)period), dim3(96), 0,
+                        actPtr, y, gate, ldg, scale, shift, lds, out, scale2, shift2, y2, gate2,
+                        adamx2_12::ADALN_MX2_DUAL.q8_1, adamx2_12::ADALN_MX2_DUAL.sf_1,
+                        adamx2_12::ADALN_MX2_DUAL.q8_2, adamx2_12::ADALN_MX2_DUAL.sf_2,
+                        adamx2_12::ADALN_MX2_DUAL.ovf, period, aProp);
+              adamx2_12::ADALN_MX2_DUAL.done = true;
+              return;
+            }
+#endif
 #endif
 #if LF_ADA_MX12_ON
           // (5 samples, one, or a chain's 3 or 2: any other count keeps the f16 rows)
@@ -7882,6 +7899,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     [[maybe_unused]] bool rhtQkvOk = false, rhtNrUpOk = false;
 #endif
     [[maybe_unused]] bool qkvMx2 = false;
+#if LF_RF3_ADAMX2_SM12
+    [[maybe_unused]] bool nrTnMx2 = false;
+#endif
     const diffi8::PackedW *wQkvI8 = nullptr, *wQkvVgI8 = nullptr, *wNrUpI8 = nullptr;
     const bool diffI8Hyb = (anyUp || DIFF_I8_HYB_QK) && !(LF_DIFF_I8_HAD256 && ((C & 255) == 0));
 #if LF_DIFF_QKV_MC_I8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90)
@@ -7978,10 +7998,33 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           ADALN_I8_OUT2 = i8T; ADALN_I8_SC2 = i8TSc;
           ADALN_I8_DUAL_OUT = (wQkvVgI8 != nullptr); ADALN_I8_DONE = false;
         }
+#if LF_RF3_ADAMX2_SM12 && LF_ADA_MX2_SM12 && (LF_MXFP8_DIFF2_SM12 & 5) == 5 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        if constexpr (std::is_same_v<T, half>) {
+          const bool bforkNext = DT_FORK && !tok && krows && grows;
+          if (b > 0 && bforkNext && !qkv8 && !nr8 && !qkvHyb && !qkvOnly && !useAct16 && !blk16 && !shardedQ &&
+              !rope && !anyUp && !wQkvI8 && !wQkvVgI8 && !wNrUpI8 && C == 768 && !hopperKernels() && !ADA_RAW &&
+              !(ADALN_E8 > 0.f) && !(ADALN_E8B > 0.f) && !ADALN_I8_OUT) {
+            bool upNrMx = false;
+            const std::string w1NrMx = upGatedTransition1(B, C, I, upNrMx);
+            if (!upNrMx) {
+              mx8df2::QkvPlan qp;
+              mx8df2::FfwPlan p2;
+              if (mx8df2::planQkvHybrid(qp, at(x, C), at(qkvg, 4 * Wd), krows, C, Wd, qkvgWeight(B, C, Wd, false)) &&
+                  mx8df2::planFfw(p2, at(tn, C), at(proj, C), krows, C, I, w1NrMx, B + ".ffwTransition2", true)) {
+                adamx2_12::ADALN_MX2_DUAL = {qp.x8, qp.sfX, p2.x8, p2.sfX, qp.ovf, false};
+              }
+            }
+          }
+        }
+#endif
         gatedAddAdaLn<T>(at(act, C), b > 0 ? at(att, C) : nullptr, zPrevAtt ? at(zPrevAtt, ldr) : nullptr, ldr,
                          at(g, ldn), at(g + C, ldn), ldn, qkv8 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, n, false, qkvHad,
                          at(g + 2 * C, ldn), at(g + 3 * C, ldn), nr8 ? reinterpret_cast<T*>(nrTn8) : at(tn, C),
                          b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr);
+#if LF_RF3_ADAMX2_SM12 && LF_ADA_MX2_SM12 && (LF_MXFP8_DIFF2_SM12 & 5) == 5 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        qkvMx2 = nrTnMx2 = adamx2_12::ADALN_MX2_DUAL.done;
+        adamx2_12::ADALN_MX2_DUAL = {};
+#endif
         dualDone = ADALN_DUAL_DONE;
         qkvI8Ready = nrTnI8Ready = ADALN_I8_DONE;
 #if LF_DIFF_I8_RHT64 && LF_DIFF_I8_RHT64_KFULL && defined(LF_AF3_MAIN_TU)
@@ -8892,7 +8935,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const float downScale = down8Scale();
     // (a Hopper card's FP8 forms: the up projection an e4m3 GEMM too - the adaptive LayerNorm writes its output e4m3 at adaln8Scale())
     bool up8 = false, upSw90Done = false, tnMx = false;      // (tnMx: the transition's input is mx8diff12's, tn holds nothing)
+#if LF_RF3_ADAMX2_SM12
+    [[maybe_unused]] bool tnMx2 = nrTnMx2, tnMx3 = false;
+#else
     [[maybe_unused]] bool tnMx2 = false, tnMx3 = false;
+#endif
     [[maybe_unused]] bool planMx3 = false;
 #if LF_MX8_GLU3_SM12 && LF_MXFP8_DIFF2_SM12 && (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
     // One plan per block, shared by the fused writer and its consumer. Keep misses
