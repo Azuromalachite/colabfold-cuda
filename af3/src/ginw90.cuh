@@ -2336,11 +2336,24 @@ __global__ void packSwzColWres320K(const uint8_t* __restrict__ w8, uint8_t* __re
 
 // Select once per launch. The ordinary PACK kernels use the same multiply as
 // a build without V-Smooth and never read vBias. Each tag owns its smem setup.
-template <class Launch>
-inline void dispatchPackV(const Params& p, Launch launch) {
-#if LF_VSMOOTH_WIDE
-  if (p.vBias) return launch(std::true_type{});
+// Only Mol-1's 320 and 448 channels carry the constant part of V, and OpenDDE's 384 with LF_VSMOOTH_WIDE_PLUS
+// (af3.cu, VSMOOTH_WIDE_MODEL_ON): the other widths have no such kernel, and stop if one is asked for.
+template <int C>
+constexpr bool packVBias() {
+#if LF_VSMOOTH_WIDE >= 3
+  return C == 320 || C == 448 || (LF_VSMOOTH_WIDE_PLUS && C == 384);
+#else
+  return LF_VSMOOTH_WIDE != 0;
 #endif
+}
+template <int C, class Launch>
+inline void dispatchPackV(const Params& p, Launch launch) {
+  if constexpr (packVBias<C>()) {
+    if (p.vBias) return launch(std::true_type{});
+  } else if (p.vBias) {
+    fprintf(stderr, "ginw90: no kernel takes V's constant part at %d channels\n", C);
+    exit(1);
+  }
   launch(std::false_type{});
 }
 
@@ -2430,7 +2443,7 @@ GW90_API void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Par
     }
     if (p.kvPack) {
       if constexpr (K8)
-      dispatchPackV(p, [&](auto tag) {
+      dispatchPackV<CC>(p, [&](auto tag) {
         constexpr bool VBIAS = decltype(tag)::value;
         static LF_TLS bool ak = false;
         lf_tu::setSmemOnce((ginw90K256<CC, true, true, true, VBIAS>), ak, (size_t)sm, "ginw90::ginw90K256<C,1,PP,PACK>");

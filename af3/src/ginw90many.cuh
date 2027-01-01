@@ -1567,7 +1567,7 @@ void launchE4_RowTU(int C, unsigned grid, const Params& p, cudaStream_t stream) 
     const unsigned kt = ((unsigned)p.n + 63u) >> 6;
     const unsigned items = ((unsigned)p.n * kt + 2u) / 3u;
     const unsigned g3 = std::min(items, grid);
-    dispatchPackV(p, [&](auto tag) {
+    dispatchPackV<320>(p, [&](auto tag) {
       constexpr bool VB = decltype(tag)::value;
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((rowJoinGin320K<VB>), a, (size_t)LayRowJoin320::SMEM, "ginw90::rowJoinGin320K");
@@ -1580,7 +1580,7 @@ void launchE4_RowTU(int C, unsigned grid, const Params& p, cudaStream_t stream) 
     constexpr int CC = decltype(c)::value;
     using L = LayMany<CC, 2, true, true>;
     static_assert(L::SMEM <= 232448);
-    dispatchPackV(p, [&](auto tag) {
+    dispatchPackV<CC>(p, [&](auto tag) {
       constexpr bool VB = decltype(tag)::value, stats = ginmoments::at(CC);
 #if LF_GINW90_W40K && LF_GINW90_W40K_ROW
       // W40K joins only at 320 channels (LayMany's own static_assert). nvcc 12.2 instantiates this
@@ -1619,7 +1619,7 @@ void launchE4_RowTU(int C, unsigned grid, const Params& p, cudaStream_t stream) 
   if (C == 256) {
     using L = LayMany<256, 3, true, true>;
     static_assert(L::SMEM <= 232448);
-    dispatchPackV(p, [&](auto tag) {
+    dispatchPackV<256>(p, [&](auto tag) {
       constexpr bool VB = decltype(tag)::value, stats = ginmoments::at(256);
       static LF_TLS bool attr = false;
       lf_tu::setSmemOnce((ginw90ManyK<256, 3, true, true, stats, false, VB, true>), attr,
@@ -1891,7 +1891,7 @@ void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStrea
       if constexpr (CC == 320 || (CC == 448 && LF_GINW90_FAST) || (LF_W40K_384 && CC == 384)) {
         if (p.w40k) {
           using LW = LayMany<CC, 3, true, false, true>;
-          dispatchPackV(p, [&](auto tag) {
+          dispatchPackV<CC>(p, [&](auto tag) {
             constexpr bool VBIAS = decltype(tag)::value;
             if constexpr (ginmoments::at(CC)) {
 #if LF_GIN_MOMENTS_DEBUG
@@ -1923,7 +1923,7 @@ void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStrea
         exit(1);
       } else {
         using LP = LayMany<CC, 3, true>;
-        dispatchPackV(p, [&](auto tag) {
+        dispatchPackV<CC>(p, [&](auto tag) {
           constexpr bool VBIAS = decltype(tag)::value;
           if constexpr (ginmoments::at(CC)) {
 #if LF_GIN_MOMENTS_DEBUG
@@ -1948,7 +1948,7 @@ void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStrea
       }
 #else
       using LP = LayMany<CC, 3, true>;
-      dispatchPackV(p, [&](auto tag) {
+      dispatchPackV<CC>(p, [&](auto tag) {
         constexpr bool VBIAS = decltype(tag)::value;
         // The moment reader, at the widths whose producer publishes them. The VERIFY arm takes
         // precedence and keeps STATSIN false, so its output is the stock output.
@@ -2722,7 +2722,7 @@ toutGinW90Fp8K(const __grid_constant__ ParamsToutGin ptg) {
 
 void launchE4_ToutGinTU(int C, unsigned grid, const ParamsToutGin& ptg, cudaStream_t stream) {
   (void)C;
-  dispatchPackV(ptg.g, [&](auto tag) {
+  dispatchPackV<320>(ptg.g, [&](auto tag) {
     constexpr bool VBIAS = decltype(tag)::value;
     if (ptg.tSlabs == 1) {
       static LF_TLS bool a1 = false;

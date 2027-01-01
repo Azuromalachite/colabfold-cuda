@@ -3540,10 +3540,11 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   const unsigned grid = SINGLE ? p.items : std::min(p.items, sms * MB);
   static const bool headOuter = true;
   p.headOuter = headOuter && !SINGLE && rows > 1;
-  auto launch = [&](auto e8Tag, auto pipeTag) {
-    constexpr bool E8 = decltype(e8Tag)::value, PIPE = decltype(pipeTag)::value;
+  // (no PIPE form: run() hands five samples at 16 heads to runR3OneWave, runR3Full, runR2Single or run2x2 from 193 tokens on)
+  auto launch = [&](auto e8Tag) {
+    constexpr bool E8 = decltype(e8Tag)::value;
     auto go = [&](auto tail) {
-      auto kernel = tok90K<R, NST, MB, E8, QKV, PIPE, decltype(tail)::value, false>;
+      auto kernel = tok90K<R, NST, MB, E8, QKV, false, decltype(tail)::value, false>;
       static LF_TLS bool ready = false;
       if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
       pdlLaunch(kernel, dim3(grid), dim3(L::THREADS), (size_t)L::BYTES, p);
@@ -3551,19 +3552,12 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
     if (sms >= 114 && n >= 128 && (n - 1) % BK < 16) go(std::true_type{});
     else go(std::false_type{});
   };
-  if constexpr (R == 2 && !QKV) {
-    static const bool pipeLong = true;
-    if (sms >= 114 && rows == 5 && (pipeLong || n <= 800)) {
-      if (p.e8 > 0.f && n >= 321) return launch(std::true_type{}, std::true_type{});
-      if (p.e8 <= 0.f && heads == 16 && n >= 385) return launch(std::false_type{}, std::true_type{});
-    }
-  }
   if constexpr (!QKV && R == 1 && NST == 2 && MB == 4) {
     // In this band run() dispatches E8 to runR2Single before the fallback.
     if (p.e8 > 0.f) { fprintf(stderr, "tok90: E8 reached half-only R1 fallback at n=%d\n", n); lfExit(1); }
-    launch(std::false_type{}, std::false_type{});
-  } else if (p.e8 > 0.f) launch(std::true_type{}, std::false_type{});
-  else                   launch(std::false_type{}, std::false_type{});
+    launch(std::false_type{});
+  } else if (p.e8 > 0.f) launch(std::true_type{});
+  else                   launch(std::false_type{});
 }
 // the shipped forms, by test_tok90 on a GH200 (us a call over 24 back to back, against flashGridHalf's 64-key form; one sample):
 // one query tile a block and two blocks an SM - 256 tokens 6.0 / 9.1, 384 7.5 / 11.7, 512 8.8 / 13.9, 768 13.8 / 23.8,
