@@ -2322,6 +2322,11 @@ static int foldMain(int argc, char** argv) {
     t.vg8.enabled = fixedB2 && proc().fp8Asked && fp8Asked90();
 #endif
 #endif
+#if LF_MOL1_NARROW_INPLACE && !defined(LF_SCRATCH_PROOF)
+    t.allowInPlaceNarrow = SCRATCH_DIRECT && fast && !proc().f32 && !t.mcOn && !trunkOracle &&
+        !STAGES && !sparseAllowed() && mg::WORLD == 1 && !family.empty() &&
+        af3bundle::dialectName(family) == std::string("mol1");
+#endif
 #if LF_MOL1_MSA_NARROW && !defined(LF_SCRATCH_PROOF)
     // Tight native draws run eagerly. Leave all captured storage unchanged.
     t.allowMsaNarrow = SCRATCH_DIRECT && fast && t.native && t.drawn && t.p16 && t.C == 448 &&

@@ -491,6 +491,10 @@ __global__ void msaEmbedK(const int* rows, const float* deletion, const float* W
 #ifndef LF_MOL1_MSA_NARROW
 #define LF_MOL1_MSA_NARROW 0
 #endif
+// Mol-1, tight pairs. Stage each adapter chunk as usual, reusing the pair for its output.
+#ifndef LF_MOL1_NARROW_INPLACE
+#define LF_MOL1_NARROW_INPLACE 0
+#endif
 
 // Reuse only the two projections of the fixed target. Every recycle still updates the pair.
 #ifndef LF_EMBED_LR_REUSE
@@ -522,6 +526,9 @@ struct Trunk {
   bool p16 = false;                    // t.pair and t.prevPair hold bf16 (usePair16): AF3's own activation precision
 #if LF_MOL1_MSA_NARROW
   bool allowMsaNarrow = false;
+#endif
+#if LF_MOL1_NARROW_INPLACE
+  bool allowInPlaceNarrow = false;
 #endif
   int* msaRows; float* deletion;
   // the per-pass MSA draw (drawMsa, shared/af3/msa-draw.js): each pass's S rows from the featuriser's P-row pool
@@ -5737,7 +5744,12 @@ inline void pairWidthLinear(const float* src, float* dst, bool p16, size_t rows,
   const size_t per = std::max<size_t>(1, std::min(rows, CHUNK / std::max(in, out)));
   T* x = scratch<T>("pw.x", per * in);
   float* y = scratch<float>("pw.y", per * out);
-  for (size_t a = 0; a < rows; a += per) {
+  // ToK consumes the entire source chunk into x before FromK writes any of it back.
+  // In place, shrinking ends before the next unread row. Growing starts above the
+  // unread prefix when we visit the same chunks in reverse, partial tail first.
+  const bool reverse = LF_MOL1_NARROW_INPLACE && src == dst && out > in;
+  for (size_t offset = 0; offset < rows; offset += per) {
+    const size_t a = reverse ? (rows - 1) / per * per - offset : offset;
     const size_t r = std::min(per, rows - a);
     WITH_PT(p16, pairRowsToK<PT, T><<<blocks(r * in), 256, 0, STREAM>>>(src, a * in, x, r * in));
     linear<T, float>(x, y, r, in, out, w);
@@ -6464,7 +6476,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   ST_FORK = !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12 || hopperKernels()));
   if (mixer) {
     // Mol-1: eight PairMixer blocks at the pair's width, then the pairformer at its own narrower one between two
-    // bias-free adapters - the narrow pair a buffer of its own, the full pair rewritten from it after
+    // bias-free adapters. The full pair is discarded on the way in and rewritten on the way out.
     if (sharded(t)) { fprintf(stderr, "Mol-1's split trunk has no several-GPU form yet\n"); lfExit(1); }
     for (int k = 0; k < mixer; ++k)
       pairformerBlockAt<T>(t.pair, t.single, t.pairMask, t.seqMask, t.n, t.C, t.Cs,
@@ -6481,6 +6493,15 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
         narrowWords <= (size_t)t.Smax * t.n * t.Cm && !capturingNow()) {
       narrow = t.msa;
       if (proc().mem) fprintf(stderr, "  Mol-1 narrow pair in MSA: %zu bytes\n", narrowWords * sizeof(float));
+    }
+#endif
+#if LF_MOL1_NARROW_INPLACE
+    if constexpr (std::is_same_v<T, half>) {
+      if (!narrow && t.allowInPlaceNarrow && tight && t.p16 && t.C == 448 && Cn == 320 && !capturingNow()) {
+        singleTrackJoin();  // No PairMixer reader may outlive its wide input.
+        narrow = t.pair;
+        if (proc().mem) fprintf(stderr, "  Mol-1 narrow pair in place: %zu bytes\n", narrowWords * sizeof(float));
+      }
     }
 #endif
     if (!narrow) narrow = scratch<float>("trunk.narrowPair", narrowWords);
