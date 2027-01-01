@@ -58,6 +58,8 @@ def main():
     ap.add_argument('binary', nargs='?')
     ap.add_argument('--kernel', action='append', default=[])
     ap.add_argument('--flag'); ap.add_argument('--source', default='af3/src')
+    ap.add_argument('--sm-gates', action='store_true',
+                    help='list every SM-count threshold in the source: sm_89 does not name the kernel set')
     ap.add_argument('--expect-absent', action='store_true')
     ap.add_argument('--expect-present', action='store_true')
     ap.add_argument('--cuobjdump', default='cuobjdump')
@@ -74,6 +76,31 @@ def main():
             sibs = {re.search(re.escape(a.flag) + r'(_SM\d+\w*|_L4)', l).group(0)
                     for _, _, l in hits if re.search(re.escape(a.flag) + r'(_SM\d+\w*|_L4)', l)}
             if sibs: print(f"  architecture siblings: {', '.join(sorted(sibs))}")
+
+    if a.sm_gates:
+        # a gate, not a sentinel: skip declarations and the sms<=0 / sms=0 initialisation idiom,
+        # and ignore thresholds below 8, which are all "is it initialised" tests rather than dispatch
+        pat = re.compile(r'\b(sms|smCount\(\))\s*([<>]=?|==|!=)\s*(\d+)')
+        skip = re.compile(r'\b(int|static|thread_local)\b.*\bsms\b|\bsms\s*=[^=]')
+        by_thr = {}
+        for p in sorted(pathlib.Path(a.source).rglob('*')):
+            if p.suffix not in ('.cuh', '.h', '.cu', '.inc') or not p.is_file(): continue
+            try: lines = p.read_text(errors='replace').splitlines()
+            except OSError: continue
+            for i, line in enumerate(lines, 1):
+                if skip.search(line): continue
+                for m in pat.finditer(line):
+                    thr = int(m.group(3))
+                    if thr < 8: continue
+                    by_thr.setdefault(thr, []).append((str(p), i, line.strip()))
+        if not by_thr:
+            print(f"no SM-count gate found under {a.source}")
+        else:
+            print(f"SM-count thresholds under {a.source}: {', '.join(str(t) for t in sorted(by_thr))}")
+            print("a measurement applies to a card on one side of these, not to an architecture")
+            for thr in sorted(by_thr):
+                print(f"  {thr} SMs: {len(by_thr[thr])} site(s)")
+                for f, i, line in by_thr[thr][:4]: print(f"    {f}:{i}  {line[:100]}")
 
     if a.kernel:
         if not a.binary: sys.exit("--kernel needs a binary")
