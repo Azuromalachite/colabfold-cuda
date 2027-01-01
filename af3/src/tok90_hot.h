@@ -62,7 +62,19 @@
   X(tk90::R2TailParams, tk90::KL112<false, false, true, false>) \
   X(tk90::R2TailParams, tk90::KL112<false, false, false, true>) \
   X(tk90::R2TailParams, tk90::KL112<false, false, false, false>)
+// Both output modules reach these five pipelines. Only this unit owns the kernels.
+#if LF_TOK_2X2_SHARED == 2 && LF_TOK_TAIL2
+#define TOK90_HOT_SHARED2X2(X) \
+  X(tk90::Params, tk90::K2x2<false, false, false, false>) \
+  X(tk90::Params, tk90::K2x2<false, false, false, true>) \
+  X(tk90::Params, tk90::K2x2<true, true, false, false>) \
+  X(tk90::Params, tk90::K2x2<true, true, true, false>) \
+  X(tk90::Params, tk90::K2x2<true, true, true, true>)
+#else
+#define TOK90_HOT_SHARED2X2(X)
+#endif
 #define TOK90_HOT_RUN2X2(X) \
+  TOK90_HOT_SHARED2X2(X) \
   X(tk90::M32Params, tk90::KM32<true, 32, true>) \
   X(tk90::M32Params, tk90::KM32<true, 32, false>) \
   X(tk90::M32Params, tk90::KM32<true, 64, true>) \

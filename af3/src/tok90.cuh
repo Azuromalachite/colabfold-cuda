@@ -16,6 +16,11 @@
 
 // The last key tile of 64 is taken 32 or 64 keys wide (0: 16, 32, 48 or 64, twice the kernels to compile). The keys past the last
 // token are masked and the producers load whole tiles either way, so the sums are the same.
+// The split 2x2 pipeline only. 1 shares the two last widths, 2 also shares
+// the output type through tok90_hot_tu.cu. LF_TOK_TAIL2=0 keeps all widths.
+#ifndef LF_TOK_2X2_SHARED
+#define LF_TOK_2X2_SHARED 2
+#endif
 #ifndef LF_TOK_TAIL2
 #define LF_TOK_TAIL2 1
 #endif
@@ -210,8 +215,12 @@ struct Params {
 #if LF_CHAI_QKV_NOGATE
   bool noGate = false;       // Chai-1 qkvOnly (3*Wd stride, literal zero gate -> exact sigmoid(0)=0.5)
 #endif
+#if LF_TOK_2X2_SHARED == 2 && LF_TOK_TAIL2
+  bool outByte2x2 = false;   // host decision in the padding before pvOvf
+#endif
   unsigned* pvOvf = nullptr;
 };
+static_assert(offsetof(Params, pvOvf) == 728, "tk90::Params overflow pointer");
 static_assert(offsetof(Params, qkvg) == 704 && sizeof(Params) == 768, "tk90::Params flat ABI");
 struct R2TailParams : Params {
   CUtensorMap mq32T;         // qkvg f16 box {32, 16, 1}, 64B swizzle (1,024 B)
@@ -3582,7 +3591,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
   using L = Lay2x2<PIPE>;
   constexpr int NST = L::NST;
   constexpr uint32_t BIAS_TX = BIAS_E8 ? 4096u : (uint32_t)BIAS_B;
-  static_assert(LAST_W == 16 || LAST_W == 32 || LAST_W == 48 || LAST_W == 64, "tok90_2x2K LAST_W");
+  static_assert((LAST_W == 0 && PIPE && LF_TOK_TAIL2) || LAST_W == 16 || LAST_W == 32 || LAST_W == 48 || LAST_W == 64, "tok90_2x2K LAST_W");
   extern __shared__ uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
@@ -4057,8 +4066,15 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
 #pragma unroll 1
       for (int t = 1; t < tiles - 2; ++t)
         stepPipe(t, std::integral_constant<int, BK>{}, std::integral_constant<int, BK>{}, F0, L0);
-      stepPipe(tiles - 2, std::integral_constant<int, BK>{}, std::integral_constant<int, LAST_W>{}, F0, L1);
-      stepPipe(tiles - 1, std::integral_constant<int, LAST_W>{}, std::integral_constant<int, 0>{}, F0, L0);
+      // Both steps must agree on the width of carry. As in tokTail, n % BK == 0 takes 64.
+      auto finish = [&](auto width) {
+        stepPipe(tiles - 2, std::integral_constant<int, BK>{}, width, F0, L1);
+        stepPipe(tiles - 1, width, std::integral_constant<int, 0>{}, F0, L0);
+      };
+      if constexpr (LAST_W == 0) {
+        if ((n - 1) % BK < 32) finish(std::integral_constant<int, 32>{});
+        else                   finish(std::integral_constant<int, 64>{});
+      } else finish(std::integral_constant<int, LAST_W>{});
     } else {
       auto doStep = [&](int t, auto keysTag, auto firstTag, auto lastTag) {
         constexpr int keys = decltype(keysTag)::value;
@@ -4088,7 +4104,12 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
       l1 += __shfl_xor_sync(~0u, l1, 1); l1 += __shfl_xor_sync(~0u, l1, 2);
     }
     tokCheckApproxOvf<APPROX>(peaks, l0, l1, i0, i1, n, p.pvOvf);
-    const float outSc = (!MAT_L && APPROX && PV_HACC) ? (E8 ? p.e8 * 512.f : 512.f) : (E8 ? p.e8 : 1.f);
+#if LF_TOK_2X2_SHARED == 2 && LF_TOK_TAIL2
+    const bool out8 = LAST_W == 0 ? p.outByte2x2 : E8;
+#else
+    constexpr bool out8 = E8;
+#endif
+    const float outSc = (!MAT_L && APPROX && PV_HACC) ? (out8 ? p.e8 * 512.f : 512.f) : (out8 ? p.e8 : 1.f);
     const float inv0 = outSc / l0, inv1 = outSc / l1;
     barWait(gFull, k & 1);
     uint32_t ga[6], gb[6];
@@ -4106,7 +4127,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
       const float2 a = __half22float2(asH2(ga[et])), b = __half22float2(asH2(gb[et]));
       float op0, op1, op2, op3; acc.load4(et, op0, op1, op2, op3);
       auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
-      if constexpr (E8) {
+      if (out8) {
         *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + g * D + e) = pack_e4m3x2(op0 * inv0 * sg(a.x), op1 * inv0 * sg(a.y));
         *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Ys) + (g + 8) * D + e) = pack_e4m3x2(op2 * inv1 * sg(b.x), op3 * inv1 * sg(b.y));
         continue;
@@ -4117,9 +4138,9 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
       *reinterpret_cast<half2*>(Ys + g * D + e) = h0;
       *reinterpret_cast<half2*>(Ys + (g + 8) * D + e) = h1;
     }
-    tokFlushOutH2<!E8 && (PV_HACC || APPROX)>(outBad, p.pvOvf);
+    if (!out8) tokFlushOutH2<PV_HACC || APPROX>(outBad, p.pvOvf);
     __syncwarp();
-    if constexpr (E8) {
+    if (out8) {
 #pragma unroll
       for (int kk = 0; kk < 2; ++kk) {
         const int uu = kk * 32 + lane, r = uu / 3, c = (uu % 3) * 16, i = q0 + warp * 16 + r;
@@ -9690,6 +9711,11 @@ template <bool E8, int LW, bool QK8> struct K6wgVt { static auto k() { return to
 TOK90_HOT_DECLARE(TOK90_HOT_VT8)
 #endif
 template <bool E8, int LW, bool HA, bool AP, bool BE8> struct K7wg600 { static auto k() { return tok90_7wg600K<E8, LW, HA, AP, BE8>; } };
+#if LF_TOK_2X2_SHARED == 2 && LF_TOK_TAIL2
+template <bool ER, bool HA, bool AP, bool BE8> struct K2x2 {
+  static auto k() { return tok90_2x2K<false, 0, true, true, true, ER, HA, AP, BE8>; }
+};
+#endif
 TOK90_HOT_DECLARE(TOK90_HOT_RUN2X2)
 
 #ifndef LF_TOK90_HOT_UNIT
@@ -10259,10 +10285,19 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       using L = Lay2x2<PP>;
       auto goBe8 = [&](auto be8Tag) {
         constexpr bool BE8 = decltype(be8Tag)::value;
-        auto kernel = tok90_2x2K<E8, LW, true, true, PP, ER, HA, AP, BE8>;
-        static LF_TLS bool ready = false;
-        if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
-        pdlLaunch(kernel, dim3(grid), dim3(L::THREADS), (size_t)L::BYTES, p);
+#if LF_TOK_2X2_SHARED == 2 && LF_TOK_TAIL2 && defined(LF_TOK90_TU)
+        if constexpr (LW == 0) {
+          // Use the actual dispatch tag. Do not re-evaluate the scale under device FTZ.
+          p.outByte2x2 = E8;
+          tokLaunchForm<K2x2<ER, HA, AP, BE8>>(dim3(grid), dim3(L::THREADS), (size_t)L::BYTES, p, TOK90_STREAM_PDL);
+        } else
+#endif
+        {
+          auto kernel = tok90_2x2K<E8, LW, true, true, PP, ER, HA, AP, BE8>;
+          static LF_TLS bool ready = false;
+          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
+          pdlLaunch(kernel, dim3(grid), dim3(L::THREADS), (size_t)L::BYTES, p);
+        }
       };
       if constexpr (PP) {
         if (TOK90_BIAS_E8) {
@@ -10282,6 +10317,10 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       else if constexpr (tok2x2Pipe == 1) { go(lwTag, std::true_type{}, std::false_type{}, std::false_type{}, std::false_type{}); }
       else { go(lwTag, std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{}); }
     };
+#if LF_TOK_2X2_SHARED && LF_TOK_TAIL2 && defined(LF_TOK90_TU)
+    if constexpr (tok2x2Pipe) goPipe(std::integral_constant<int, 0>{});
+    else
+#endif
     tokTail(last, goPipe);
   };
   tok2x2DispatchE8(p.e8, [&](auto e8Tag) { launch(e8Tag); });
