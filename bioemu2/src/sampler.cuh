@@ -19,6 +19,7 @@
 // (and their companions) after the step. Neither is implemented here; a null hook is the plain sampler.
 #pragma once
 #include "../../af3/src/kshard.h"
+#include <cctype>   // std::isspace, used by the pdb.template guard below
 #include <random>
 #include "denoise_call.cuh"
 #include "../../af3/src/rigid_part.cuh"
@@ -759,12 +760,24 @@ inline void writePdb(const std::string& templatePath, const std::string& out, co
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
       char* endHi = nullptr; char* endLo = nullptr;
       const std::string hiStr = line.substr(30, 8), loStr = line.substr(38, 8);
+      // strtod takes a C99 hex float, so "    0x10" converts to 16 with nothing
+      // left over and passes every check below.  The template is read from the
+      // job directory, so a hand-edited or third-party one would then write this
+      // model's coordinates onto a DIFFERENT atom and say nothing.  Everything
+      // else malformed here fails the job; this did not.
+      auto hexForm = [](const std::string& s) {
+        size_t i = 0;
+        while (i < s.size() && std::isspace((unsigned char)s[i])) ++i;
+        if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+        return i + 1 < s.size() && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X');
+      };
       const double hi = std::strtod(hiStr.c_str(), &endHi);
       const double lo = std::strtod(loStr.c_str(), &endLo);
       const bool noHi = endHi == hiStr.c_str(), noLo = endLo == loStr.c_str();
       while (endHi && *endHi && std::isspace((unsigned char)*endHi)) ++endHi;
       while (endLo && *endLo && std::isspace((unsigned char)*endLo)) ++endLo;
       if (noHi || noLo || (endHi && *endHi) || (endLo && *endLo) ||
+          hexForm(hiStr) || hexForm(loStr) ||
           !std::isfinite(hi) || !std::isfinite(lo) || std::fabs(hi) > 1e9 || std::fabs(lo) > 1e9) {
         fclose(f);
         if (out != "/dev/null") std::remove(out.c_str());
