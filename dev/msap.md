@@ -142,9 +142,11 @@ Two traps worth naming, because both nearly produced the opposite reading:
   the launch, so the tool shows none of it. Reading that as "no shared memory, therefore only
   register-bound" is wrong by 96 percentage points. This is not a quirk of this port or of Ada: the
   field is static-only everywhere, and this tree sizes shared memory at launch across 99 files of
-  `af3/src`, so most of its kernels print 0 whatever they use. On `cf-af3` at `3d55a56f8`, 4,861 of
-  5,461 kernels print `SHARED:0` (QWEN3 reports 2,300 of 2,900 at `42b163fdb`, a different pin and
-  count with the same conclusion). The field cannot tell "none" from "sized at launch", so on this
+  `af3/src`, so most of its kernels print 0 whatever they use. On `cf-af3` at `3d55a56f8`, **4,851 of 5,448 distinct
+  kernels** print `SHARED:0`, 89.0% (QWEN3 reports the same conclusion at a different pin). Count
+  distinct symbols rather than `grep -c`: this binary emits 5,461 occurrences of 5,448 kernels, 13
+  appearing twice, so an occurrence count and a kernel count are not the same number and a figure
+  that feeds someone else's comparison should say which it is. The field cannot tell "none" from "sized at launch", so on this
   tree it is closer to uninformative than to wrong, and the launch path is the only place to read it.
 - `REG:254` looks like a compiler running out of room. With 128 threads and two blocks an SM
   requested it is the opposite: 2 x 128 x 254 fills 99.2% of the file, which is what the launch
