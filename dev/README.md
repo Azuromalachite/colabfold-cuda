@@ -313,3 +313,38 @@ that the counter can fire on a known case. Time uninstrumented builds.
   saw matching embeddings on the same GPU family with three requests for
   a V100-only path. The new kernel ran zero times. This checked fallback.
   The active path still needed a V100.
+
+## A reciprocal that is an exact integer is still not an exact substitution
+
+Replacing `x / k` with `x * (1.0 / k)` is the oldest strength reduction there is, and the usual
+check -- "is `1.0 / k` exact?" -- can say **yes** while the substitution still changes results.
+
+```
+1.0 / 0.0016  ==  625.0       exactly, no rounding in the reciprocal itself
+(r2*r2) / 0.0016   vs   (r2*r2) * 625.0     over 2,000,000 values of r2:
+    differ for 626,221 of them  (31.3%),  worst absolute difference 4.77e-07
+```
+
+The reciprocal is exact; the **divisor** is not. `0.0016` has no finite binary expansion, so the
+double stored for it is not exactly `1/625`, and dividing by that stored value is a different
+operation from multiplying by `625.0`. Checking the constant on the left of the division tells you
+nothing, which is what makes this one survive review: `625` looks like the end of the argument.
+
+Where it surfaced: a vectorisation PR whose header computed `constexpr double inv0016 = 1.0/0.0016`
+and multiplied, against a base that divided. Its own SIMD tiers agreed to the digest -- scalar,
+AVX2 and AVX-512 were genuinely bit-exact with each other -- while the rewrite's results differed
+from the base's on the largest cases.
+
+**Two things that made it hard to see, both worth copying as diagnostics:**
+
+- The difference only moved a digest on **large** inputs. The consumer was an iterative L-BFGS, so a
+  sub-ULP change in a gradient has to compound across iterations before any output bit moves. Small
+  and medium cases were bit-identical in all four rounding modes, which reads as "exact" until the
+  large ones are run.
+- It was **not** the SIMD. Compiling the vector paths out with `-DOMM_CLEANUP_X86_AVX512=0
+  -DOMM_CLEANUP_X86_AVX2=0` kept every difference and removed none, which separates "the
+  vectorisation is exact" from "the rewrite matches the base" -- two claims a single
+  0-ULP headline usually merges.
+
+Reassociation in the same rewrite counts too: `-1.0/(den*den) * 2 * r2 / k` then `* 2` is not
+`(4.0 * (invDen*invDen)) * r2 * invK`, whatever the algebra says.
