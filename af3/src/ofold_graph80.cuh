@@ -1420,7 +1420,6 @@ inline std::vector<float> sampleOfoldV2(const Ctx& c, DenoiseCtx& d, float* den,
     const int hi0 = stepHi[0];
     runStepBody(false, hi0);
     st.diffWarmed[hi0] = true;
-    if (hi0 == 1) st.diffWarmed[0] = true;   // high-noise allocations/weights are a strict superset of low-noise
     if (!st.diffExec[1 - hi0] && st.diffKey == cur) {
       st.diffKey.arenaEpoch = arenaEpochNow();
       st.diffKey.memGen = MEM_GEN;

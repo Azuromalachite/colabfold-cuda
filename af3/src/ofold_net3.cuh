@@ -1800,7 +1800,6 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
   if (!gc.warmed[hi]) {
     denoiseCore(c, d, xIn, hi != 0, gc.dParams, out, NS);
     gc.warmed[hi] = true;
-    if (hi == 1) gc.warmed[0] = true;   // high-noise allocations & cuBLAS shapes are a strict superset of low-noise
     // Preserve invalidation if the other noise regime has a graph, or
     // if returning idle slabs reset the key during the eager pass.
     if (!gc.exec[1 - hi] && gc.key == cur) gc.key.memGen = MEM_GEN;
