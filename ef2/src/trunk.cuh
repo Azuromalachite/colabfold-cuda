@@ -463,6 +463,23 @@ inline int tri8PadLp(int L, int Lp) {
   for (const auto& e : P) if (e[0] == Lp && e[1] == sq) return e[2];
   return Lp;
 }
+#ifndef LF_EF2_LPPAD_SM12
+#define LF_EF2_LPPAD_SM12 0
+#endif
+#if LF_EF2_LPPAD_SM12 != 0 && LF_EF2_LPPAD_SM12 != 1
+#error "LF_EF2_LPPAD_SM12 must be 0 or 1"
+#endif
+inline int tri8Pad120(int lp16) {
+  static const bool on = [] {
+    const size_t v = cublasLtGetVersion();
+    return LF_EF2_LPPAD_SM12 && !LF_EF2_PROD8_SM12 && ccOf() == 120 &&
+           tri90::smCount() >= 188 && v >= 130000 && v < 140000;
+  }();
+  if (!on) return lp16;
+  if (lp16 >= 800 && lp16 <= 1408) return (lp16 + 31) & ~31;
+  if (lp16 > 1408 && lp16 <= 2048 && (lp16 & 63) != 32) return (lp16 + 63) & ~63;
+  return lp16;
+}
 struct Tri8 {
   int Lp = 0, ld = 0; size_t plane = 0; float scale = 1.f;     // the contraction's square, the planes' row stride, a plane's bytes
   int Lp0 = 0;                                                  // (the square before tri8PadLp: the BF16 calibration product keeps it)
@@ -659,7 +676,7 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
 #endif
       Lp = (C == 256 && !prod8Bypass) ? ef2mx8::triPadLp(L, STREAM) : lp16;
 #else
-      Lp = lp16;
+      Lp = (C == 256) ? tri8Pad120(lp16) : lp16;
 #endif
 #if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
 #if LF_EF2_LD_PAD32_SM89
@@ -1831,7 +1848,8 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
     const int lpF8 = (f8 && !prod8Bypass) ? ef2mx8::triPadLp(L, STREAM) : (L + 15) / 16 * 16;
     size_t planeF8 = (size_t)lpF8 * lpF8;
 #else
-    size_t planeF8 = plane16;
+    const int lpF8 = f8 ? tri8Pad120((L + 15) / 16 * 16) : (L + 15) / 16 * 16;
+    size_t planeF8 = (size_t)lpF8 * lpF8;
 #endif
 #if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
     if (f8 && ef2TriProd8hUse(L, C)) {
