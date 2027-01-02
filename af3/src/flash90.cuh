@@ -83,10 +83,17 @@ inline unsigned* pvOvfDev() {
   unsigned*& d = pvOvfSlot();
 #if LF_FL8_LONG_DIAG
   constexpr size_t bytes = LONG_PV_WORDS * sizeof(unsigned);
-  if (!d) { CK(cudaMalloc(&d, bytes)); CK(cudaMemset(d, 0, bytes)); }
 #else
-  if (!d) { CK(cudaMalloc(&d, sizeof(unsigned))); CK(cudaMemset(d, 0, sizeof(unsigned))); }
+  constexpr size_t bytes = sizeof(unsigned);
 #endif
+  if (!d) {
+#if !defined(LF_FLASH90_TU)
+    CK(keptMalloc(&d, bytes));
+#else
+    CK(cudaMalloc(&d, bytes));
+#endif
+    CK(cudaMemset(d, 0, bytes));
+  }
   return d;
 }
 #if LF_FL_SP_PASSES != 0
@@ -94,16 +101,23 @@ inline uint32_t* spBufDev() {
   static LF_TLS uint32_t* d = nullptr;
 #if LF_FL_SP_SEER != 0
   // Deterministic pre-capture scratch: [16 u32 header][itemMask[rg4 * heads * 32]] (1,048,640 B for N <= 2048, H <= 16).
-  if (!d) CK(cudaMalloc(&d, seer::SP_BUF_BYTES));
+  constexpr size_t bytes = seer::SP_BUF_BYTES;
 #if LF_FL_SP_QK
   static_assert(seer::SP_BUF_BYTES >= SP_QK_WORDS * sizeof(uint32_t), "QK selector scratch");
 #endif
 #elif LF_FL_SP_QK
-  if (!d) CK(cudaMalloc(&d, SP_QK_WORDS * sizeof(uint32_t)));
+  constexpr size_t bytes = SP_QK_WORDS * sizeof(uint32_t);
 #else
   // Deterministic pre-capture scratch: [16 u32 header][qtMaskG[H * 32]] (2,112 B at H=16; 64 KiB fixed).
-  if (!d) CK(cudaMalloc(&d, (size_t)65536));
+  constexpr size_t bytes = (size_t)65536;
 #endif
+  if (!d) {
+#if !defined(LF_FLASH90_TU)
+    CK(keptMalloc(&d, bytes));
+#else
+    CK(cudaMalloc(&d, bytes));
+#endif
+  }
   return d;
 }
 #if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && (defined(LF_AF3_MAIN_TU) || (defined(LF_PAIR90_TU_SPLIT) && (LF_AF2_SEER_ON || LF_AF2_SEER_SM12)))

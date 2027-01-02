@@ -1161,9 +1161,10 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   auto maskKinds = [&] { return (t.msaOnes ? 1 : 0) | (t.extraOnes ? 2 : 0) | (t.extraZeros ? 4 : 0); };
   int graphKinds = -1;
   static LF_TLS std::array<int, 6> lastShape{};
+  static LF_TLS uint64_t lastMemGen = 0;
   const std::array<int, 6> shape{ t.L, t.N, t.E, t.T, templates, (int)multimer };
-  const int capturePass = warm || shape == lastShape ? 0 : 1;
-  if (!warm) lastShape = shape;
+  const int capturePass = warm || (shape == lastShape && MEM_GEN == lastMemGen) ? 0 : 1;
+  if (!warm) { lastShape = shape; lastMemGen = MEM_GEN; }
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
   const char* replayEndsIn = nullptr;   // (the proof build's: a replay ends in the family its capture did, and the host sees none of it -
 #endif                                  // the heads' first buffer after it was a change of family, and the PAE logits were filled unread)
