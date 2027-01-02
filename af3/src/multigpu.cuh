@@ -102,6 +102,7 @@ inline int visibleGpus() {
     int k = 0;
     const char* s = v;
     while (*s) {
+      const char* raw = s;
       while (*s == ' ' || *s == '\t') ++s;
       const char* beg = s;
       while (*s && *s != ',') ++s;
@@ -109,7 +110,7 @@ inline int visibleGpus() {
       while (end > beg && (end[-1] == ' ' || end[-1] == '\t')) --end;
       const size_t len = (size_t)(end - beg);
       if (!len) break;
-      bool valid = (len > 4 && (!strncmp(beg, "GPU-", 4) || !strncmp(beg, "MIG-", 4)));
+      bool valid = (beg == raw && len > 4 && (!strncmp(beg, "GPU-", 4) || !strncmp(beg, "MIG-", 4)));
       if (!valid) {
         valid = true;
         for (size_t i = 0; i < len; ++i) if (beg[i] < '0' || beg[i] > '9') { valid = false; break; }
