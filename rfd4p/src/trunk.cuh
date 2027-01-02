@@ -25,6 +25,7 @@
 #include "pairbias.cuh"
 #include "triin.cuh"
 #include "triout.cuh"
+#include "contr_fp8_sm89.cuh"
 
 #ifndef LF_RFD4P_PAIR_RECYCLE
 #define LF_RFD4P_PAIR_RECYCLE 1
@@ -566,7 +567,26 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   unsigned gn = 0, gnp = 0;
   const bool anyInBias = hasInBias || hasGBias;
   const bool useFold = FOLD && !anyInBias && d.triMultGate == 0 && (cZ == 384 || cZ == 256);
-  if (useFold) {
+  bool useContrFp8 = false;
+  if constexpr (FOLD && LF_RFD4P_CONTR_FP8_SM89 && LF_RFD4P_TRIIN8_SM89) {
+    if (useFold && cZ == 384 && cH == 256 && n >= contr_fp8_sm89::CONTR_FP8_MIN_N &&
+        contr_fp8_sm89::enabled() && triInI8_80Available(cZ, cH) &&
+        triOutAvailable<TZ, TN>(nextNorm != nullptr, nextStats != nullptr, cZ, cH)) {
+      const int ncPad = (n + 15) / 16 * 16;
+      const size_t prowPad = (size_t)ncPad * (size_t)ncPad;
+      const size_t psPad = (prowPad + 63) / 64 * 64;
+      if (contr_fp8_sm89::prepare(ncPad, psPad, cH, LF_RFD4P_CONTR_FP8_SM89 == 2)) {
+        useContrFp8 = true;
+        if (ncPad != n || !outgoing) {
+          gn = (unsigned)n;
+          gnp = (unsigned)ncPad;
+          prow = prowPad;
+        }
+        ps = psPad;
+      }
+    }
+  }
+  if (useFold && !useContrFp8) {
     if (n % 2 != 0 && n >= RFD4P_GRID_FROM && triInAvailable(cZ, cH) && triOutAvailable<TZ, TN>(nextNorm != nullptr, nextStats != nullptr, cZ, cH)) {
       gn = (unsigned)n; gnp = (unsigned)(n + 1); prow = (size_t)gnp * gnp;
     }
@@ -574,38 +594,75 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   }
   bool wsActive = false;
   if constexpr (FOLD) {
+    const size_t abBytes = useContrFp8 ? ((size_t)2 * (size_t)cH * ps) : ((size_t)2 * (size_t)cH * ps * sizeof(TP));
     wsActive = ws && ws->valid() && (zNormIn == nullptr) && (zStats != nullptr) &&
                useFold && (ps != rows || rows % 16 == 0) &&
                triInAvailable(cZ, cH) &&
                triOutAvailable<TZ, TN>(nextNorm != nullptr, nextStats != nullptr, cZ, cH) &&
-               ((size_t)2 * (size_t)cH * ps * sizeof(TP) <= ws->bankBytes) &&
+               (abBytes <= ws->bankBytes) &&
                (((size_t)cZ * ps * sizeof(half) + (size_t)cH * ps * sizeof(TX)) <= ws->bankBytes);
   }
   TP* planes = nullptr;
   TP* aPtr = nullptr;
   TP* bPtr = nullptr;
+  uint8_t* a8Ptr = nullptr;
+  uint8_t* b8Ptr = nullptr;
   bool fusedIn = false;
+  bool fusedInF8 = false;
   half* gateIn = nullptr;
   if constexpr (FOLD) {
     if (wsActive) {
-      aPtr = reinterpret_cast<TP*>(ws->bankA);
-      bPtr = aPtr + ps * (size_t)cH;
       gateIn = reinterpret_cast<half*>(ws->bankB);
-      fusedIn = zStats ? triIn(z, pairMask, pre, aPtr, bPtr, gateIn, prow, ps, cZ, cH, zStats, gn, gnp, anyInBias)
-                       : triIn(zNorm, pairMask, pre, aPtr, bPtr, gateIn, prow, ps, cZ, cH, nullptr, gn, gnp, anyInBias);
-      if (!fusedIn) { wsActive = false; aPtr = nullptr; bPtr = nullptr; gateIn = nullptr; }
+      if (useContrFp8) {
+#if LF_RFD4P_CONTR_FP8_SM89 && LF_RFD4P_TRIIN8_SM89
+        a8Ptr = reinterpret_cast<uint8_t*>(ws->bankA);
+        b8Ptr = a8Ptr + ps * (size_t)cH;
+        fusedInF8 = triInI8_80RunF8(z, pairMask, pre, a8Ptr, b8Ptr, gateIn, prow, ps, zStats, gn, gnp,
+                                    contr_fp8_sm89::CONTR_FP8_SCALE, !outgoing);
+        fusedIn = fusedInF8;
+#endif
+      }
+      if (!fusedInF8) {
+        // Note: gn/gnp/prow/ps intentionally remain (n, ncPad, prowPad, psPad) because triInK/triOutK accept arbitrary gnp >= gn.
+        if (useContrFp8) {
+          useContrFp8 = false;
+          a8Ptr = nullptr;
+          b8Ptr = nullptr;
+        }
+        aPtr = reinterpret_cast<TP*>(ws->bankA);
+        bPtr = aPtr + ps * (size_t)cH;
+        if ((size_t)2 * (size_t)cH * ps * sizeof(TP) <= ws->bankBytes) {
+          fusedIn = zStats ? triIn(z, pairMask, pre, aPtr, bPtr, gateIn, prow, ps, cZ, cH, zStats, gn, gnp, anyInBias)
+                           : triIn(zNorm, pairMask, pre, aPtr, bPtr, gateIn, prow, ps, cZ, cH, nullptr, gn, gnp, anyInBias);
+        }
+      }
+      if (!fusedIn) { wsActive = false; aPtr = nullptr; bPtr = nullptr; a8Ptr = nullptr; b8Ptr = nullptr; gateIn = nullptr; }
     }
   }
   if (!wsActive) {
-    planes = scratch<TP>("rfd4p.tri.planes", (size_t)fusedOut * ps);
-    aPtr = planes;
-    bPtr = planes + 2 * ps * (size_t)cH;
-    // (triin.cuh: the projection, its gating and linear_g in one kernel - `gate` then arrives with a and b)
-    if constexpr (FOLD) {
-      if (useFold && (ps != rows || rows % 16 == 0)) {
+    if constexpr (FOLD && LF_RFD4P_CONTR_FP8_SM89 && LF_RFD4P_TRIIN8_SM89) {
+      if (useContrFp8) {
+        uint8_t* ab8 = scratch<uint8_t>("rfd4p.tri.ab8", (size_t)2 * (size_t)cH * ps);
+        a8Ptr = ab8;
+        b8Ptr = ab8 + ps * (size_t)cH;
         gateIn = scratch<half>("rfd4p.tri.gate", ps * cZ);
-        fusedIn = zStats ? triIn(z, pairMask, pre, aPtr, bPtr, gateIn, prow, ps, cZ, cH, zStats, gn, gnp, anyInBias)
-                         : triIn(zNorm, pairMask, pre, aPtr, bPtr, gateIn, prow, ps, cZ, cH, nullptr, gn, gnp, anyInBias);
+        fusedInF8 = triInI8_80RunF8(zStats ? z : zNorm, pairMask, pre, a8Ptr, b8Ptr, gateIn, prow, ps,
+                                    zStats, gn, gnp, contr_fp8_sm89::CONTR_FP8_SCALE, !outgoing);
+        fusedIn = fusedInF8;
+        if (!fusedInF8) { useContrFp8 = false; a8Ptr = nullptr; b8Ptr = nullptr; }
+      }
+    }
+    if (!fusedInF8) {
+      planes = scratch<TP>("rfd4p.tri.planes", (size_t)fusedOut * ps);
+      aPtr = planes;
+      bPtr = planes + 2 * ps * (size_t)cH;
+      // (triin.cuh: the projection, its gating and linear_g in one kernel - `gate` then arrives with a and b)
+      if constexpr (FOLD) {
+        if (useFold && (ps != rows || rows % 16 == 0)) {
+          if (!gateIn) gateIn = scratch<half>("rfd4p.tri.gate", ps * cZ);
+          fusedIn = zStats ? triIn(z, pairMask, pre, aPtr, bPtr, gateIn, prow, ps, cZ, cH, zStats, gn, gnp, anyInBias)
+                           : triIn(zNorm, pairMask, pre, aPtr, bPtr, gateIn, prow, ps, cZ, cH, nullptr, gn, gnp, anyInBias);
+        }
       }
     }
   }
@@ -640,11 +697,20 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   const int nc = gnp ? (int)gnp : n;        // (the contraction's size: the padded grid's)
   constexpr cudaDataType_t TPT = std::is_same_v<TP, half> ? CUDA_R_16F : CUDA_R_32F;
   constexpr cudaDataType_t TXT = std::is_same_v<TX, half> ? CUDA_R_16F : CUDA_R_32F;
-  CB(cublasGemmStridedBatchedEx(
-      H, outgoing ? CUBLAS_OP_T : CUBLAS_OP_N, outgoing ? CUBLAS_OP_N : CUBLAS_OP_T, nc, nc, nc, &one,
-      bT, TPT, nc, (long long)ps, aT, TPT, nc, (long long)ps, &zero,
-      xT, TXT, nc, (long long)ps, cH,
-      std::is_same_v<TP, half> ? CUBLAS_COMPUTE_32F : computeType(), CUBLAS_GEMM_DEFAULT));
+  bool contrDone = false;
+  if constexpr (FOLD && LF_RFD4P_CONTR_FP8_SM89 && LF_RFD4P_TRIIN8_SM89) {
+    if (useContrFp8 && fusedInF8) {
+      contrDone = contr_fp8_sm89::run(b8Ptr, a8Ptr, xT, nc, ps, cH, contr_fp8_sm89::CONTR_FP8_INV_SCALE2);
+      if (!contrDone) { fprintf(stderr, "rfd4p: FP8 triangle contraction failed after fused e4m3 input\n"); lfExit(1); }
+    }
+  }
+  if (!contrDone) {
+    CB(cublasGemmStridedBatchedEx(
+        H, outgoing ? CUBLAS_OP_T : CUBLAS_OP_N, outgoing ? CUBLAS_OP_N : CUBLAS_OP_T, nc, nc, nc, &one,
+        bT, TPT, nc, (long long)ps, aT, TPT, nc, (long long)ps, &zero,
+        xT, TXT, nc, (long long)ps, cH,
+        std::is_same_v<TP, half> ? CUBLAS_COMPUTE_32F : computeType(), CUBLAS_GEMM_DEFAULT));
+  }
   if constexpr (FOLD) {
     if (useFold) {      // (triout.cuh fused output on Ampere+; lt16.cuh fallback)
       half* gate = gateIn ? gateIn : scratch<half>("rfd4p.tri.gate", ps * cZ);
