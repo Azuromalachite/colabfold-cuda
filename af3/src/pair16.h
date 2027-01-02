@@ -45,11 +45,11 @@ __host__ __device__ __forceinline__ const float* msaRowPtr(const float* base, si
 template <class MT>
 __device__ __forceinline__ float msaLoad1(const float* base, size_t idx);
 template <>
-__device__ __forceinline__ float msaLoad1<float>(const float* base, size_t idx) { return __ldg(base + idx); }
+__device__ __forceinline__ float msaLoad1<float>(const float* base, size_t idx) { return base[idx]; }
 template <>
 __device__ __forceinline__ float msaLoad1<__nv_bfloat16>(const float* base, size_t idx) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  return __bfloat162float(__ldg(reinterpret_cast<const __nv_bfloat16*>(base) + idx));
+  return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(base)[idx]);
 #else
   (void)base; (void)idx; __trap(); return 0.f;
 #endif
@@ -72,12 +72,12 @@ template <class MT>
 __device__ __forceinline__ float4 msaLoad4(const float* base, size_t idx4);
 template <>
 __device__ __forceinline__ float4 msaLoad4<float>(const float* base, size_t idx4) {
-  return __ldg(reinterpret_cast<const float4*>(base) + idx4);
+  return reinterpret_cast<const float4*>(base)[idx4];
 }
 template <>
 __device__ __forceinline__ float4 msaLoad4<__nv_bfloat16>(const float* base, size_t idx4) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  const uint2 u = __ldg(reinterpret_cast<const uint2*>(base) + idx4);
+  const uint2 u = reinterpret_cast<const uint2*>(base)[idx4];
   const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
   const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
   return make_float4(a.x, a.y, b.x, b.y);

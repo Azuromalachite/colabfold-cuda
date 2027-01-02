@@ -569,7 +569,8 @@ static int foldMain(int argc, char** argv) {
       // glu90::upDown16Float reads W1 via Wh but converts W2 from W to bf16.
       // Rows vary by job (S*n for the MSA, n for the single), including under --serve.
       if (leaf == "transition2" && hopperKernels() && !fp8Asked90()) return false;
-      if (msaBlk && mod == "msaTransition" && leaf == "transition2" && LF_MSA_BF16 && bf16Kernels()) return false;
+      if (msaBlk && mod == "msaTransition" && leaf == "transition2" &&
+          LF_MSA_BF16 && !LF_PAIR_FP16 && !hopperKernels() && bf16Kernels() && (ccOf() == 80 || ccOf() == 86)) return false;
       return leaf == "transition1" || leaf == "transition2";
     }
     if (mod == "pairTransition")

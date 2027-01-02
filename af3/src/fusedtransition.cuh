@@ -1378,8 +1378,8 @@ inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::stri
   if (C == 64 && ccMajor() >= 8) {
     if (!PAIR16 && tr90::run64(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                                Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
-#if defined(LF_MSA_BF16) && LF_MSA_BF16
-    if (!PAIR16 || bf16Kernels())
+#if defined(LF_MSA_BF16) && LF_MSA_BF16 && !LF_PAIR_FP16
+    if (!PAIR16 || (!hopperKernels() && bf16Kernels() && (ccOf() == 80 || ccOf() == 86)))
 #else
     if (!PAIR16)
 #endif
