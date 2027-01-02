@@ -3319,7 +3319,7 @@ static int foldMain(int argc, char** argv) {
       // the ranks have a GPU each; a rank's kernels are an eighth as long, so the launches are a larger share)
       const bool shardGraph = sharded(t);
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
-      if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
+      const bool baseGraphSkip = !(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || t.native || t.mcOn ||
 #if LF_FL_SP_QK && LF_FL_SP_PASSES != 0
           (qkJob && !trunkGraph && pass == lastPass) ||
 #endif
@@ -3351,7 +3351,19 @@ static int foldMain(int argc, char** argv) {
           // instantiation below - ~8 ms of host time that left the GPU idle after one. OpenBind-0 on an H100 at 200
           // tokens: trunk 119.4 -> 116.7 ms, same bytes; from ~300 tokens one pass already hides it)
           (!trunkGraph && pass < 3 && lastPass >= 7 && t.n >= 192 && t.n < 256) ||
-          (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
+          (!trunkGraph && !recycledEagerly);
+      bool skipGraph = baseGraphSkip || graphRefused;
+      if (!skipGraph) {
+        if (shardGraph) {
+          if (!trunkGraph) {
+            const bool localOk = !shortPair((size_t)t.n * t.n, t.C) && sizeScratchForCapture();
+            if (mg::minOverRanks((size_t)(localOk ? 1 : 0)) == 0) { graphRefused = true; skipGraph = true; }
+          }
+        } else if (shortPair((size_t)t.n * t.n, t.C) || (!trunkGraph && (graphRefused = !sizeScratchForCapture()))) {
+          skipGraph = true;
+        }
+      }
+      if (skipGraph) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;
       }
@@ -3622,7 +3634,9 @@ static int foldMain(int argc, char** argv) {
       if (!M.flag("trunk.dialect.structuralTokens") && contactProbabilitiesAsync(t, contactAsyncBuf, cPairs, deferContacts)) {
         cudaEvent_t ev = contactAsyncBuf.ev;
         const float* pin = contactAsyncBuf.pin;
-        contactFuture = matrixjson::spawn([ev, pin, cPairs, detailContacts, n = t.n]() -> ContactReady {
+        int dev = 0; CK(cudaGetDevice(&dev));
+        contactFuture = matrixjson::spawn([ev, pin, cPairs, detailContacts, n = t.n, dev]() -> ContactReady {
+          CK(cudaSetDevice(dev));
           CK(cudaEventSynchronize(ev));
           ContactReady cr;
           cr.contact.assign(pin, pin + cPairs);
@@ -4639,7 +4653,8 @@ static int foldMain(int argc, char** argv) {
       SampleDone* dp = d.get(); done.push_back(std::move(d));
       auto kOrder = k == 0 ? std::move(orderOut) : nullptr;
       const bool failThrows = lfdone::failThrows || !lfdone::path.empty();
-      hostWork.push_back(matrixjson::spawn([dp, slot, many, detail, detailContacts, n = t.n, dense, &contact, contactText, &inputAtoms, cn, samples, filesAhead, headGuess, maxContact,
+      int hwDev = 0; if (slot) CK(cudaGetDevice(&hwDev));
+      hostWork.push_back(matrixjson::spawn([dp, slot, hwDev, many, detail, detailContacts, n = t.n, dense, &contact, contactText, &inputAtoms, cn, samples, filesAhead, headGuess, maxContact,
                                                          kOrder = std::move(kOrder), atomOrder, failThrows,
                                                          scoresLater = structural ? matrixjson::Task<StructureScores>() : std::move(scoring[k]),
                                                          ids = chainNames()]() mutable {
@@ -4670,6 +4685,7 @@ static int foldMain(int argc, char** argv) {
             });
           };
           if (slot) {
+            CK(cudaSetDevice(hwDev));
             if (files && filesAhead) confidencesAhead(ahead, dp->path, headGuess, n, contactText.valid() ? &contactText.get() : nullptr);
             confidenceFinishPlddt(*slot, dp->ck);
             if (many) writeFiles();

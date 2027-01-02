@@ -566,7 +566,7 @@ inline void allGather(const Shared& s, size_t off, size_t bytes) {
   PushPeers pp{}; pp.world = WORLD; pp.rank = RANK;
   for (int r = 0; r < WORLD; ++r) pp.p[r] = (uint4*)s.peer[r];
   const size_t n16 = bytes / 16;
-  if (n16 && WORLD > 1) pushPartK<<<(unsigned)((n16 * (WORLD - 1) + 255) / 256), 256, 0, STREAM>>>(pp, off / 16, n16);
+  if (n16 && WORLD > 1) { pushPartK<<<(unsigned)((n16 * (WORLD - 1) + 255) / 256), 256, 0, STREAM>>>(pp, off / 16, n16); CK(cudaGetLastError()); }
   fence();
 }
 // The rate a GPU pushes into its peers, bytes/s - every rank's 32 MB part into every other's at once, three times (the
