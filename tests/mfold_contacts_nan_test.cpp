@@ -17,6 +17,18 @@ static std::string readAll(FILE* f) {
   return out;
 }
 
+// Independent reference comparator (verbatim original logic, not calling contactScoreSortKey).
+static bool refContactScoreBefore(float a, float b) {
+  std::uint32_t ba = 0, bb = 0;
+  std::memcpy(&ba, &a, sizeof(ba));
+  std::memcpy(&bb, &b, sizeof(bb));
+  const bool fa = (ba & 0x7f800000u) != 0x7f800000u;
+  const bool fb = (bb & 0x7f800000u) != 0x7f800000u;
+  if (fa != fb) return fa;
+  if (!fa) return false;
+  return a > b;
+}
+
 static std::vector<std::pair<int, int>> refRankContactPairs(const std::vector<float>& score, int L, int minSep, int top) {
   std::vector<std::pair<int, int>> pairs;
   if (L <= 0 || minSep < 1 || minSep >= L) return pairs;
@@ -27,8 +39,8 @@ static std::vector<std::pair<int, int>> refRankContactPairs(const std::vector<fl
   for (int i = 0; i < L - minSep; ++i)
     for (int j = i + minSep; j < L; ++j) pairs.push_back({i, j});
   std::stable_sort(pairs.begin(), pairs.end(), [&](const std::pair<int, int>& a, const std::pair<int, int>& b) {
-    return mfold::contactScoreBefore(score[(std::size_t)a.first * nRes + (std::size_t)a.second],
-                                     score[(std::size_t)b.first * nRes + (std::size_t)b.second]);
+    return refContactScoreBefore(score[(std::size_t)a.first * nRes + (std::size_t)a.second],
+                                 score[(std::size_t)b.first * nRes + (std::size_t)b.second]);
   });
   if (top > 0 && (std::size_t)top < pairs.size()) pairs.resize((std::size_t)top);
   return pairs;
@@ -340,14 +352,25 @@ int main(int argc, char** argv) {
       ++failures;
     }
 
-    // 7. Sort-key exactness against contactScoreBefore on special values + random bit patterns,
-    //    plus differential parity for top-K (nth_element + sort) and multi-chunk (>64 KiB) JSON output.
+    // 7. Sort-key exactness against independent refContactScoreBefore on special values +
+    //    50,000 random bit patterns, plus differential parity for top-K and multi-chunk JSON.
     {
+#ifdef __FAST_MATH__
+      auto isSubnormalBits = [](std::uint32_t b) {
+        return (b & 0x7f800000u) == 0u && (b & 0x007fffffu) != 0u;
+      };
+#endif
       const std::vector<float> specials = {qnan, -qnan, snan, -snan, inf, -inf, fmax, -fmax,
                                            subnorm, -subnorm, 0.0f, -0.0f, 1.0f, -1.0f, 0.5f, -0.5f};
       for (float a : specials) {
         for (float b : specials) {
-          const bool ref = mfold::contactScoreBefore(a, b);
+#ifdef __FAST_MATH__
+          std::uint32_t ba = 0, bb = 0;
+          std::memcpy(&ba, &a, sizeof(ba));
+          std::memcpy(&bb, &b, sizeof(bb));
+          if (isSubnormalBits(ba) || isSubnormalBits(bb)) continue;  // crtfastmath FTZ flushes FP `a > b`
+#endif
+          const bool ref = refContactScoreBefore(a, b);
           const bool got = mfold::contacts_detail::contactScoreSortKey(a) <
                            mfold::contacts_detail::contactScoreSortKey(b);
           if (ref != got) {
@@ -359,10 +382,13 @@ int main(int argc, char** argv) {
       std::mt19937 rng(1337);
       for (int iter = 0; iter < 50000; ++iter) {
         std::uint32_t ba = rng(), bb = rng();
+#ifdef __FAST_MATH__
+        if (isSubnormalBits(ba) || isSubnormalBits(bb)) continue;
+#endif
         float a = 0.0f, b = 0.0f;
         std::memcpy(&a, &ba, sizeof(a));
         std::memcpy(&b, &bb, sizeof(b));
-        const bool ref = mfold::contactScoreBefore(a, b);
+        const bool ref = refContactScoreBefore(a, b);
         const bool got = mfold::contacts_detail::contactScoreSortKey(a) <
                          mfold::contacts_detail::contactScoreSortKey(b);
         if (ref != got) {
@@ -383,8 +409,10 @@ int main(int argc, char** argv) {
         else if (r == 2) dScore[idx] = -inf;
         else if (r == 3) dScore[idx] = -0.0f;
         else if (r == 4) dScore[idx] = 0.0f;
+#ifndef __FAST_MATH__
         else if (r == 5) dScore[idx] = subnorm;
         else if (r == 6) dScore[idx] = -subnorm;
+#endif
         else dScore[idx] = (float)((int)(rng() % 17) - 8) * 0.125f;  // heavy ties
       }
       for (int topVal : {0, 1, 7, 50, 500, 4464, 4465, 5000}) {
