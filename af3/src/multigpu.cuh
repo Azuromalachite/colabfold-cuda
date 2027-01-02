@@ -518,7 +518,7 @@ __global__ void arriveAndWaitK(DevFlags f)
   __threadfence_system();
   if (t < f.world) {
     const volatile int* mine = f.peer[f.rank];
-    while (mine[t] < gen && !*f.abort) __nanosleep(64);
+    while (mine[t] < gen && (!f.abort || !*f.abort)) __nanosleep(64);
   }
   __syncthreads();
   if (t == 0) *f.gen = gen;
@@ -537,9 +537,24 @@ LF_ONCE_H DevFlags devFlags()
     CK(cudaMemset(s.local, 0, MAX_RANKS * sizeof(int)));
     CK(cudaDeviceSynchronize());
     void* dshm = nullptr;                // (the whole mapping, page-aligned as it is)
-    CK(cudaHostRegister((void*)SHM, sizeof(Shm), cudaHostRegisterMapped | cudaHostRegisterPortable));
-    CK(cudaHostGetDevicePointer(&dshm, (void*)SHM, 0));
-    void* ab = (char*)dshm + ((char*)&SHM->abort - (char*)SHM);
+    void* ab = nullptr;
+    // The host watchdog is independent of the optional device-side abort poll.
+    // Registration can succeed even when the device mapping is unavailable.
+    const cudaError_t reg = cudaHostRegister((void*)SHM, sizeof(Shm), cudaHostRegisterMapped | cudaHostRegisterPortable);
+    cudaError_t mapped = reg;
+    if (reg == cudaSuccess || reg == cudaErrorHostMemoryAlreadyRegistered) {
+      if (reg != cudaSuccess) (void)cudaGetLastError();
+      mapped = cudaHostGetDevicePointer(&dshm, (void*)SHM, 0);
+    }
+    if (mapped == cudaSuccess) {
+      ab = (char*)dshm + ((char*)&SHM->abort - (char*)SHM);
+    } else {
+      (void)cudaGetLastError();
+      if (reg == cudaSuccess) CK(cudaHostUnregister((void*)SHM));
+      if (mapped != cudaErrorNotSupported && mapped != cudaErrorInvalidValue && mapped != cudaErrorMemoryAllocation)
+        CK(mapped);
+      fprintf(stderr, "rank %d: no device abort mapping (%s), using host watchdog\n", RANK, cudaGetErrorString(mapped));
+    }
     for (int r = 0; r < WORLD; ++r) f.peer[r] = (int*)s.peer[r];
     CK(cudaMalloc(&f.gen, sizeof(int))); CK(cudaMemset(f.gen, 0, sizeof(int))); CK(cudaDeviceSynchronize());
     f.world = WORLD; f.rank = RANK; f.abort = (const volatile int*)ab;
