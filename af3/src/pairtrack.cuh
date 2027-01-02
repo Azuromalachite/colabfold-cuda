@@ -8768,8 +8768,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_GOUTW_SHORT
           // prs is local to a chunk. Never lower the floor for a partial
           // row pass, even when trOutChunk is false.
-          // (from 224 tokens on for Protenix-2 and 320 for Mol-1: no gain at 200, and at 256 and 300. H100, warm folds)
-          if (!sizeOk && LF_GOUTW_MINPRS == 360000 && n >= (C == 320 ? 320 : 224) && n < 600 && r0 == 0 &&
+          // (from 224 tokens on for Protenix-2 and 336 for Mol-1: no gain at 200 and, for Mol-1, at 256 to 320. H100, warm folds)
+          if (!sizeOk && LF_GOUTW_MINPRS == 360000 && n >= (C == 320 ? 336 : 224) && n < 600 && r0 == 0 &&
               rows == (size_t)n && D == 32 && C == goutw90::shortWidth && !mg::splitting(pair))
             sizeOk = true;
 #endif
