@@ -68,6 +68,12 @@ template __global__ void rfd4p::pairWriteGenericK<__half, false>(float const*, f
 template __global__ void rfd4p::pairWriteGenericK<__half, true>(float const*, float const*, __half*, int, int);
 template __global__ void rfd4p::pairWriteGenericK<float, false>(float const*, float const*, float*, int, int);
 template __global__ void rfd4p::pairWriteGenericK<float, true>(float const*, float const*, float*, int, int);
+template __global__ void rfd4p::pb80::pairBias80K<256, 12, 12, 2, 3>(__half const*, __half const*, float const*, __half*, int, int, float, __half*, int);
+template __global__ void rfd4p::pb80::pairBias80K<256, 12, 12, 4, 2>(__half const*, __half const*, float const*, __half*, int, int, float, __half*, int);
+template __global__ void rfd4p::pb80::pairBias80K<384, 12, 12, 2, 3>(__half const*, __half const*, float const*, __half*, int, int, float, __half*, int);
+template __global__ void rfd4p::pb80::pairBias80K<384, 12, 12, 4, 2>(__half const*, __half const*, float const*, __half*, int, int, float, __half*, int);
+template __global__ void rfd4p::pb80::pairBias80K<384, 24, 12, 2, 3>(__half const*, __half const*, float const*, __half*, int, int, float, __half*, int);
+template __global__ void rfd4p::pb80::pairBias80K<384, 24, 12, 4, 2>(__half const*, __half const*, float const*, __half*, int, int, float, __half*, int);
 template __global__ void rfd4p::planeStatsK<__half>(__half const*, float2*, unsigned long, int, unsigned long);
 template __global__ void rfd4p::recycleInit4K<__half>(__half const*, float const*, float const*, __half*, unsigned long, int);
 template __global__ void rfd4p::recycleInit4K<float>(float const*, float const*, float const*, float*, unsigned long, int);

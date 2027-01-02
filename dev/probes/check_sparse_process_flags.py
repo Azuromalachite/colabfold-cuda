@@ -50,6 +50,7 @@ int main(int argc, char** argv) {
         cpp = temp / "flags.cpp"
         binary = temp / "flags"
         cpp.write_text("#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <string>\n"
+                       + f'#include "{ROOT}/af3/src/host_once.h"\n'
                        + settings + "\n"
                        + "bool fp8Tensor() { return false; }\n"
                        + "bool fp8Asked90() { return false; }\n"
