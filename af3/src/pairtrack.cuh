@@ -7751,10 +7751,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // One gate for both the row budget and the release. The whole pass can change output bytes.
   // At 2,200 on H100 the 448-channel grid remained chunked. It can
   // fit at other lengths. Keep that grid and the ordinary budget unchanged.
+  // R35 measures mode 4 above 1,440 tokens. Apply that limit to the lift and
+  // the release alike. Below it, shortPair can still be true when memory is tight.
   const bool g90Whole = GRID90_STREAM_WHOLE_MODEL && fp8TriHopper() && approxAllowed(2) &&
                         gFused && PAIR16 && !outBias && MASK_ALL_ONES &&
                         (LF_GRID90_STREAM_WHOLE_MODELS != 4 ||
-                         (streamNorm && !GRID_JOIN.want && gw90 && C == 320 && Wd == 320));
+                         (n > 1440 && streamNorm && !GRID_JOIN.want && gw90 && C == 320 && Wd == 320));
 #endif
   // (asked once for the two: the second reuses the buffers the first took, which the free memory no longer shows)
   const size_t baseSpare = spareKept(cardBytes(), 16) + spWideFixed;
