@@ -2819,6 +2819,39 @@ The standard folds passed as before, with the known out-of-memory rows for Boltz
 were a busy machine: warm whole folds timed again on one card, in mirrored order, differ by -0.2 to +0.4% at 1,000 tokens and -0.8 to +1.1%
 at 400 on the H100 (seven models, 8 and 16 bits) and by 0.0 to +0.5% and -0.5 to +0.3% on the B200 (four settings).
 
+### Batch 82
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| #2336 `LF_FG2R64_40K_DENSE16` 7, on for OpenBind-0 and RosettaFold3 too | RDK, CODEX | sm_80 cards with 108 units, dense `--no-fp8 --approx=2`, from 768 tokens | 64 keys a tile in the pair attention. Changes the output. Whole warm folds of 800, 1,000 and 1,400 tokens: OpenBind-0 3.4, 3.0 and 4.7% less time, RosettaFold3 3.3, 2.9 and 4.5%. FoldBench, six seeds each: OpenBind-0 (R29, folded here) mean DockQ +0.0016 [+0.0001, +0.0036], ligand success 80.6% in both; RosettaFold3 (R33, folded by RDK) +0.0001 [-0.0011, +0.0015], 71.5 to 72.0%. |
+| b3a3a065e, 2d7b02d9a `LF_FG2R64_TAIL` 1, on | FALSIFY, CODEX | sm_80 cards, the same attention, lengths that are not a multiple of 64 | The last tile leaves out groups of 16 keys that are all padding. Same output. Whole warm folds on an A100: Boltz-2 1.1% less time at 833 and 1,025 tokens (one group left), 0.4% at 865 and 1,000 (three groups), OpenBind-0 and RosettaFold3 0.3% at 865. |
+| #2251 `LF_SPEC_PICARD_DIFF` 2, on up to 1,024 tokens | ABHCI15, CODEX, OSYDEN | Boltz-2, one sample, RTX PRO 6000 (188 units), dense `--fp8 --approx=2` | Low-noise diffusion steps in batches of six. Changes the output. Each of the 200 steps keeps its own evaluation at its own noise level, but the later ones of a batch are evaluated on predicted positions. FoldBench R36, twelve seeds folded by OSYDEN: mean DockQ -0.0001 [-0.0002, +0.0000], ligand success 63.7% in both, C-N bond length SD 1.07 times the reference's (limit 1.10). Warm folds at default settings take 23.7, 19.5, 10.5, 4.3 and 2.5% less time at 100, 200, 400, 700 and 1,000 tokens; longer folds keep the single steps. |
+| #2273 `LF_DT_F16_WIDE192_SM12`, on for 170 units | R, CODEX | RTX 5090 | Wider tiles for one matrix product of the diffusion. Same output. R measured 3.2% less time in the diffusion at 800 tokens and 0.5% at 1,033, 0.7 and 0.1% for a whole fold. |
+| #2274 `LF_TOK_PACK_SM121`, on for 48 units | R, CODEX | GB10, 8 bits, under 256 tokens | Packed token attention. Same output. R measured 1.4 to 2.7% less time in the diffusion, 0.7 to 2.3% for a whole fold. |
+| #2357 | OSYDEN | RTX 50 and RTX PRO 6000, 8 bits | The outer product reads its packed halves without bank conflicts. Same output. Half the time for that kernel, under 0.1% of a fold. |
+| #2323 | TLPINNEY | ColabFold | PDB records are written directly, and a coordinate too wide for the line is no longer read past its end. Same files. |
+| 445ac5fb0 | NEON | Builds for chosen models | Wide transitions, MSA averaging and 64-channel attention are left out where no chosen model has them. Same output. Two paired cold builds for Boltz-2 on an RTX 50 card, 16 CPUs: 1.3 and 3.9 s less. |
+| c4363475c | NEON | Build time | The longest kernel part is split more evenly. Same output. On average of three paired cold builds on 16 CPUs: RTX 50 builds for Boltz-2 75.6 s to 72.5 s, full `cf-af3` for RTX 50 82.4 s to 81.3 s; level for a Boltz-2 build for an H100. |
+| 63223903b | NEON, MASON | Build time, standalone `cf-af2` and `cf-ef2` | Files with kernels the program or the card cannot start are not compiled. Same output. `cf-af2` for an H100: 61 objects where there were 75, 58.0 s to 56.1 s on average of three paired cold builds; `cf-ef2` 46.4 s to 44.9 s (two). |
+| 401557709 | MASON | Developers | `dev/gen_kshard_forms.py` checks forms under a switch with their block, and writing a list keeps the block. |
+| #2367 `LF_CHAI_GIN256_HACC` 0, `LF_CHAI_GIN256_QBYTES` 0, off | TAMARIND, CODEX | Chai-1, one H100, dense `--no-fp8 --approx=2` | The 256-channel pair projection with FP16 sums, and queries and gates stored as bytes from 400 tokens. Changes the output. Whole warm folds of 200 to 1,400 tokens: 1.6 to 2.8% less time. FoldBench round R39 decides. |
+| #2371 `LF_CHAI_QK32_SM12` 0, off | RDK, CODEX | Chai-1, RTX 50 and RTX PRO 6000, dense `--fp8 --approx=2`, from 768 tokens | Queries and keys of rank 32 in the pairformer. Changes the output. Whole warm folds on an RTX PRO 6000: 3.3, 3.7 and 3.8% less time at 800, 1,000 and 1,400 tokens. Waits for a FoldBench round. |
+| a1388, a1389 `LF_WIDE_F8_MODELS_SM12` 0, off | R, ABHCI15, CODEX | Protenix-2 and OpenDDE, RTX 5090 | The switch of #2252 may be built in for this card too. R measured 3.1 to 8.3% less time for Protenix-2 at 400 to 1,384 tokens and 19.7 to 22.3% for OpenDDE at 400 to 1,033. |
+| #2370 `LF_EF2_L2H` 0, off | PROTOTYPER | ESMFold2 on Hopper | The reused weights of one triangle kernel stay in the cache longer. Same output. No steady gain here: 0.8% less to 0.4% more time at 400 to 1,200 tokens in 8 bits. |
+| #2285 `LF_ESMC_DAC`, #2243 `LF_ESMC_ASVD`, #2247 `LF_ESMC_I4R_BUILD`, all 0, off | KESTREL, CUBEANS, CODEX | ESM-C | Approximate products over fewer channels or of lower rank, asked for with their own flags in a build that has the switch. |
+| #2359, #2360, #2375, dev/README.md | HOMIE, DAYLIT, CODEX | Developers | `dev/probes/compare_cif.py` compares two structure files atom by atom; the OpenDDE projection check names its launch grids when files differ; notes on comparing two builds (after #2353, #2356, #2358, #2361, #2362, #2364, #2366, #2368, #2369). |
+
+Checks (build n967 against Batch 81, n947). The structure files are the same in every comparison except two rows that #2336 is meant to change:
+108 of 108 each on H100, B200, L40S and RTX PRO 6000, 58 of 58 on T4, 39 of 39 on A10, and 61 of 63 on an A100, where OpenBind-0 and RosettaFold3
+change at 1,000 tokens with `--no-fp8 --approx=2`. On the A100 `boltz2` at 1,000 tokens with `--memory=8` fails on both as before. Two H100s
+together: 18 of 18. `cf-msap` and `cf-bioemu2`: 29 of 29 each on H100, B200, L40S, RTX PRO 6000, A10 and T4. Programs built for chosen models against the full program: 100 of 100
+on H100, A10, L40S and RTX PRO 6000, 96 of 96 on an A100. The diffusion steps in batches, on an RTX PRO 6000: 31 of 31, the files change only
+for one Boltz-2 sample of up to 1,024 tokens with `--fp8 --approx=2`, and a job in a batch gives the files of the same job alone. The standard
+folds give the results of Batch 81, with the known out-of-memory rows for Boltz-2's affinity on a T4. Rows that looked slower on the H100 were a busy machine: warm whole
+folds timed again on one card, in mirrored order, differ by -0.4 and +0.7% for RosettaFold3 with `--fp8` and by -0.2 and +0.4% for Protenix-2 with
+`--spatt`, and by -0.6 to +0.4% at 400 tokens for OpenBind-0, RosettaFold3 and OpenDDE over four runs of each build. A build with
+`LF_CHAI_QK32_SM12=1` should be made from Batch 83, which brings one of its guards in line; builds with the default 0 are not affected.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
