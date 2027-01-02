@@ -2382,8 +2382,6 @@ LF_ONCE_H void crossAttentionBlockT(float* actAll, const AtomStep& st, const Ato
       else gatedAddAdaLnRowsK<T, false, T><<<(unsigned)((R + 3) / 4), 128, 0, STREAM>>>(act, attention, zg, ffwScale, ffwShift,
                                                                             tn, R, C, q1);
     }
-    T* wide = scratch<T>("ab.wide", qRows * (up ? 3 : 2) * I) + r0 * (up ? 3 : 2) * I;
-    T* gated = scratch<T>("ab.gated", qRows * I) + r0 * I;
     // (the two GEMMs and SwiGLU in one kernel where it fits: ESMFold2's atomFfnK, fusedtransition.cuh; boltz2's up-gated
     // form through its three-tile variant)
     bool fused = false;
@@ -2405,6 +2403,8 @@ LF_ONCE_H void crossAttentionBlockT(float* actAll, const AtomStep& st, const Ato
       }
     }
     if (!fused) {
+      T* wide = scratch<T>("ab.wide", qRows * (up ? 3 : 2) * I) + r0 * (up ? 3 : 2) * I;
+      T* gated = scratch<T>("ab.gated", qRows * I) + r0 * I;
       linear<T, T>(tn, wide, R, C, up ? 3 * I : 2 * I, w1);
       swiglu<T>(wide, gated, R, I, up);
       linear<T, T>(gated, projected, R, I, C, B + ".ffwTransition2");
