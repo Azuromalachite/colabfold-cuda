@@ -183,7 +183,7 @@ static uint64_t evalAllDigest(const std::vector<FullCase>& cases, int roundMode)
       if (p % 11 == 5) { pm[p] = 0.0; X[p * 3] = qnan; }
     }
     if (nP >= 9) X[2 * 3] = inf;  // exercises clamped +Inf partial-mask path!
-    for (double clamp : {0.0, 10.0}) {
+    for (double clamp : {0.0, 10.0, inf}) {
       if (nP >= 9 && clamp == 0.0) X[2 * 3] = 4.25;
       else if (nP >= 9) X[2 * 3] = inf;
       std::vector<double> dF((size_t)nF * 12, -0.0), dX((size_t)nP * 3, -0.0);
@@ -195,6 +195,24 @@ static uint64_t evalAllDigest(const std::vector<FullCase>& cases, int roundMode)
       h.updateDouble(vNoGrad);
       h.updateVec(dF);
       h.updateVec(dX);
+      if (nP == 8 && clamp == 10.0) {
+        // Also cover dF-only, dX-only, eps=-0.0 zero-coord, and active NaN paths.
+        std::vector<double> dFOnly((size_t)nF * 12, -0.0), dXOnly((size_t)nP * 3, -0.0);
+        h.updateDouble(fape(nF, F.data(), Ft.data(), fm.data(), nP, X.data(), Xt.data(), pm.data(),
+                            10.0, clamp, 0.75, dFOnly.data(), nullptr));
+        h.updateVec(dFOnly);
+        h.updateDouble(fape(nF, F.data(), Ft.data(), fm.data(), nP, X.data(), Xt.data(), pm.data(),
+                            10.0, clamp, 0.75, nullptr, dXOnly.data()));
+        h.updateVec(dXOnly);
+        std::vector<double> zX((size_t)nP * 3, 0.0), zPm((size_t)nP, 1.0);
+        std::vector<double> zDF((size_t)nF * 12, -0.0), zDX((size_t)nP * 3, -0.0);
+        h.updateDouble(fape(nF, F.data(), Ft.data(), fm.data(), nP, zX.data(), zX.data(), zPm.data(),
+                            10.0, 0.0, 0.75, nullptr, nullptr, -0.0));
+        h.updateDouble(fape(nF, F.data(), Ft.data(), fm.data(), nP, zX.data(), zX.data(), zPm.data(),
+                            10.0, 10.0, 0.75, zDF.data(), zDX.data(), -0.0));
+        h.updateVec(zDF);
+        h.updateVec(zDX);
+      }
     }
   }
 
@@ -281,8 +299,16 @@ static void runBench() {
 
 int main(int argc, char** argv) {
   bool doBench = false;
+  int startModeIdx = 0;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--bench") == 0) doBench = true;
+    else if (std::strncmp(argv[i], "--init-round=", 13) == 0) {
+      startModeIdx = std::atoi(argv[i] + 13);
+      if (startModeIdx < 0 || startModeIdx > 3) {
+        std::fprintf(stderr, "invalid --init-round (expected 0..3)\n");
+        return 2;
+      }
+    }
   }
 
   std::vector<FullCase> cases;
@@ -294,13 +320,15 @@ int main(int argc, char** argv) {
   const int rModes[4] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
   const char* rNames[4] = {"NEAREST", "UPWARD", "DOWNWARD", "TOWARDZERO"};
 
+  // Allow starting in any rounding mode so first-call static probe caching is verified under all 4 modes.
   auto runTier = [&](int ov, uint64_t outH[4]) -> uint64_t {
     detail::clashGridSimdOverride() = ov;
     Fnv64 comb;
-    for (int m = 0; m < 4; ++m) {
+    for (int k = 0; k < 4; ++k) {
+      const int m = (startModeIdx + k) & 3;
       outH[m] = evalAllDigest(cases, rModes[m]);
-      comb.updateBytes(&outH[m], sizeof(uint64_t));
     }
+    for (int m = 0; m < 4; ++m) comb.updateBytes(&outH[m], sizeof(uint64_t));
     return comb.h;
   };
 

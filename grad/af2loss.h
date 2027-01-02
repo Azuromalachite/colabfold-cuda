@@ -731,6 +731,8 @@ struct ClashSpatialGrid {
 int& clashGridSimdOverride() noexcept;
 const char* clashGridDispatchTier() noexcept;
 const char* fapeDispatchTier() noexcept;
+double softmaxXentCoreOverwrite(const double* logits, int K, int label, double scale, double* g);
+double softmaxXentCoreAccum(const double* logits, int K, int label, double scale, double* g);
 #else
 #if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && \
     ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 7) || (defined(__clang__) && __clang_major__ >= 10))
@@ -762,8 +764,8 @@ static inline bool probeDistSq3EpsFma() noexcept {
   volatile double vd0 = d0, vzero = 0.0, veA = epsA, veB = epsB;
   const double rA = distSq3EpsScalarProbe(veA, vd0, vzero, vzero);
   const double rB = distSq3EpsScalarProbe(veB, vd0, vzero, vzero);
-  const double fmaA = std::fma(d0, d0, epsA);
-  const double fmaB = std::fma(d0, d0, epsB);
+  const double fmaA = std::fma(vd0, vd0, veA);
+  const double fmaB = std::fma(vd0, vd0, veB);
   volatile double p0 = vd0 * vd0;
   const double sepA = veA + p0;
   const double sepB = veB + p0;
@@ -3125,7 +3127,22 @@ inline void fapeDualRowAvx512NoFma(const double* __restrict__ r, const double* _
   s2Out = s2;
 }
 
-#define AF2_MADD512(FMA, A, B, C) ((FMA) ? _mm512_fmadd_pd((A), (B), (C)) : _mm512_add_pd((C), _mm512_mul_pd((A), (B))))
+template <bool UseFma>
+#if AF2LOSS_CLASH_SIMD_RUNTIME
+#if defined(__clang__)
+__attribute__((target("avx512f,avx2,fma,popcnt")))
+#else
+__attribute__((target("avx512f,avx2,fma,popcnt"), optimize("fp-contract=off")))
+#endif
+#endif
+static inline __m512d af2Madd512(__m512d a, __m512d b, __m512d c) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  if constexpr (UseFma) return _mm512_fmadd_pd(a, b, c);
+  else return _mm512_add_pd(c, _mm512_mul_pd(a, b));
+}
+
 template <bool UseFma>
 #if AF2LOSS_CLASH_SIMD_RUNTIME
 #if defined(__clang__)
@@ -3153,7 +3170,7 @@ inline void renameAtomAvx512T(double px, double py, double pz, double gx0, doubl
     const __m512d dxp = _mm512_sub_pd(pxV, _mm512_loadu_pd(ux + k));
     const __m512d dyp = _mm512_sub_pd(pyV, _mm512_loadu_pd(uy + k));
     const __m512d dzp = _mm512_sub_pd(pzV, _mm512_loadu_pd(uz + k));
-    const __m512d dpV = _mm512_sqrt_pd(AF2_MADD512(UseFma, dzp, dzp, AF2_MADD512(UseFma, dyp, dyp, AF2_MADD512(UseFma, dxp, dxp, epsV))));
+    const __m512d dpV = _mm512_sqrt_pd(af2Madd512<UseFma>(dzp, dzp, af2Madd512<UseFma>(dyp, dyp, af2Madd512<UseFma>(dxp, dxp, epsV))));
     __m512d dgV, daV;
     if (useCache) {
       dgV = _mm512_loadu_pd(daCache + k);
@@ -3161,20 +3178,20 @@ inline void renameAtomAvx512T(double px, double py, double pz, double gx0, doubl
     } else {
       const __m512d tgx = _mm512_loadu_pd(gx + k), tgy = _mm512_loadu_pd(gy + k), tgz = _mm512_loadu_pd(gz + k);
       const __m512d dxg = _mm512_sub_pd(gx0V, tgx), dyg = _mm512_sub_pd(gy0V, tgy), dzg = _mm512_sub_pd(gz0V, tgz);
-      dgV = _mm512_sqrt_pd(AF2_MADD512(UseFma, dzg, dzg, AF2_MADD512(UseFma, dyg, dyg, AF2_MADD512(UseFma, dxg, dxg, epsV))));
+      dgV = _mm512_sqrt_pd(af2Madd512<UseFma>(dzg, dzg, af2Madd512<UseFma>(dyg, dyg, af2Madd512<UseFma>(dxg, dxg, epsV))));
       const __m512d tax = ax ? _mm512_loadu_pd(ax + k) : tgx;
       const __m512d tay = ay ? _mm512_loadu_pd(ay + k) : tgy;
       const __m512d taz = az ? _mm512_loadu_pd(az + k) : tgz;
       const __m512d dxa = _mm512_sub_pd(ax0V, tax), dya = _mm512_sub_pd(ay0V, tay), dza = _mm512_sub_pd(az0V, taz);
-      daV = _mm512_sqrt_pd(AF2_MADD512(UseFma, dza, dza, AF2_MADD512(UseFma, dya, dya, AF2_MADD512(UseFma, dxa, dxa, epsV))));
+      daV = _mm512_sqrt_pd(af2Madd512<UseFma>(dza, dza, af2Madd512<UseFma>(dya, dya, af2Madd512<UseFma>(dxa, dxa, epsV))));
       if (saveCache) {
         _mm512_storeu_pd(dgCache + k, dgV);
         _mm512_storeu_pd(daCache + k, daV);
       }
     }
     const __m512d eg = _mm512_sub_pd(dpV, dgV), ea = _mm512_sub_pd(dpV, daV);
-    const __m512d esV = _mm512_sqrt_pd(AF2_MADD512(UseFma, eg, eg, epsV));
-    const __m512d esaV = _mm512_sqrt_pd(AF2_MADD512(UseFma, ea, ea, epsV));
+    const __m512d esV = _mm512_sqrt_pd(af2Madd512<UseFma>(eg, eg, epsV));
+    const __m512d esaV = _mm512_sqrt_pd(af2Madd512<UseFma>(ea, ea, epsV));
     alignas(64) double esA[8], esaA[8];
     _mm512_store_pd(esA, esV);
     _mm512_store_pd(esaA, esaV);
@@ -3187,7 +3204,6 @@ inline void renameAtomAvx512T(double px, double py, double pz, double gx0, doubl
                      useCache, saveCache, dgCache ? dgCache + k : nullptr, daCache ? daCache + k : nullptr, s, sa);
   }
 }
-#undef AF2_MADD512
 
 #if AF2LOSS_CLASH_SIMD_RUNTIME
 #if defined(__clang__)
@@ -3835,7 +3851,7 @@ template <bool Overwrite>
 #if !defined(__CUDACC__) && defined(__GNUC__) && !defined(__clang__)
 __attribute__((noinline, optimize("fp-contract=off")))
 #endif
-inline double softmaxXentCore(const double* logits, int K, int label, double scale, double* g) {
+inline double softmaxXentCoreImpl(const double* logits, int K, int label, double scale, double* g) {
 #if !defined(__CUDACC__) && defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -3949,7 +3965,21 @@ inline double softmaxXentCore(const double* logits, int K, int label, double sca
   }
   return (mx - logits[label]) + logZ;
 }
+
+AF2LOSS_HOST_API double softmaxXentCoreOverwrite(const double* logits, int K, int label, double scale, double* g) {
+  return softmaxXentCoreImpl<true>(logits, K, label, scale, g);
+}
+
+AF2LOSS_HOST_API double softmaxXentCoreAccum(const double* logits, int K, int label, double scale, double* g) {
+  return softmaxXentCoreImpl<false>(logits, K, label, scale, g);
+}
 #endif  // !AF2LOSS_HOST_DECL_ONLY
+
+template <bool Overwrite>
+inline double softmaxXentCore(const double* logits, int K, int label, double scale, double* g) {
+  if constexpr (Overwrite) return softmaxXentCoreOverwrite(logits, K, label, scale, g);
+  else return softmaxXentCoreAccum(logits, K, label, scale, g);
+}
 
 }  // namespace detail
 
