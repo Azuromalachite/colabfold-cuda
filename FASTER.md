@@ -2852,6 +2852,37 @@ folds timed again on one card, in mirrored order, differ by -0.4 and +0.7% for R
 `--spatt`, and by -0.6 to +0.4% at 400 tokens for OpenBind-0, RosettaFold3 and OpenDDE over four runs of each build. A build with
 `LF_CHAI_QK32_SM12=1` should be made from Batch 83, which brings one of its guards in line; builds with the default 0 are not affected.
 
+### Batch 83
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| 42d079f97 `LF_CHAI_GIN256_HACC` and `LF_CHAI_GIN256_QBYTES` 1, on | TAMARIND (#2367), CODEX | Chai-1, Hopper, dense `--no-fp8 --approx=2`; the byte part from 400 tokens on cards with at least 114 units | The 256-channel pair projection keeps FP16 sums, and its queries and gates are stored as bytes; the products stay 16-bit. Changes the output. FoldBench R39, six seeds: mean DockQ -0.0034 [-0.0131, +0.0050], ligand success 54.8% in both. 1.6 to 2.8% less time for whole warm folds of 200 to 1,400 tokens on an H100, the only Hopper card it was measured on. `LF_CHAI_GIN256_HACC=0` switches both off. |
+| 4d48078f1 `LF_WIDE_F8_MODELS_SM12` 2, on for OpenDDE | ABHCI15 (#2252), CODEX | RTX PRO 6000 (188 units), dense `--fp8 --approx=2` | 8-bit pair attention in tiles of 128 keys. Changes the output. FoldBench R37, six seeds: mean DockQ -0.0030 [-0.0146, +0.0052], ligand success 58.1 to 57.5%. Warm folds of 400 to 1,400 tokens take 14 to 18% less time. Protenix-2 (1) waits for round R38, the RTX 5090 for R40. |
+| #2384 `LF_GRID_CHAIN_F8_LONG_SM12` 1, on | OSYDEN, CODEX | RTX 50 and RTX PRO 6000, 8 bits, 2,049 to 4,096 tokens | The 128-channel grid attention stays one pass where the memory allows. Same output. Whole warm folds on an RTX PRO 6000 take 4.1, 2.8 and 2.9% less time at 2,200, 3,000 and 4,000 tokens for Boltz-2 and 4.5, 3.0 and 2.5% for OpenBind-0. |
+| #2389 `LF_GRID_LINES_COMPACT_SM12` 1, on for 170 units and more | OSYDEN, CODEX | RTX 5090 and RTX PRO 6000, plain `--fp8` | The grid's queries and keys take only the room they fill. Same output. OSYDEN measured 3.8 GB less memory at 2,048 tokens and 8.5 GB at 3,072. No change in time. 2 uses it on every Blackwell card; it waits for a first run on a small one. |
+| #2374 `LF_GRID_PACK_CHUNKS`, off | GENIE | Mol-1, Hopper, dense `--fp8 --approx=2`, when the pair attention is done in chunks | Each chunk packs its own keys and values. 1 does so for the 320-channel pair, 2 for the 448-channel pair too. Changes the output. With 2 an 80 GB H100 takes 13.9% less time at 2,000 tokens and 13.7% at 2,300; with 1 12.0% at both. Nothing changes below about 1,900 tokens unless memory is capped. Waits for round R35. |
+| #2398 | OSYDEN | BioEmu-2 | The step conditions are normalized one stream at a time. Same output. OSYDEN measured 5 to 8 GB less memory for 255 to 800 residues. |
+| #2383, 65fb4c8bb | OSYDEN, CODEX | live units and live planes | One gather buffer and one index list for all layers that share a form. Same output, less memory while a model is prepared. |
+| #2393, #2396, #2380 | OSYDEN | cards short of memory | Shared 8-bit buffers are given back and asked for again like the others. Same output. |
+| #2399 | OSYDEN, CODEX | Hopper | The packers' side streams no longer wait for the default stream. Same output. |
+| #2400, #2401, #2402, #2403 | OSYDEN, CODEX | the OpenMM plugin; served OpenDDE and ESMFold2 jobs | Buffers are given back when an integrator is deleted or a job fails part way. Same output. |
+| #2373, #2379, #2394 | RDK (#2373), OSYDEN | OFold and Mol-1 on Ada, the early check on RTX 30 and A100 | Three switches now ask for the model and the mode they belong to. Same output in the default build. |
+| #2377 `LF_TRI_JLM0_GRAM`, off | CUBEANS, CODEX | A100 and RTX 30, 4-bit triangle products | Channel energies from a few sampled rows. Approximate, a research option. |
+| #2387 `LF_OFOLD_MOE120_MX8` 1, `LF_OFOLD_MOE120_NV4_MODE` 2, off | RDK, CODEX | OFold, Blackwell, `--fp8 --approx=2` | 8-bit and 4-bit expert layers. Warm folds take 9.1, 20.6 and 23.1% less time at 200, 600 and 1,000 tokens on an RTX PRO 6000. Changes the output; waits for round R42. |
+| #2385 `LF_EF2_LPPAD_SM12`, off | RDK, CODEX | ESMFold2, RTX 50 and RTX PRO 6000, cuBLASLt 13 | Matrix sizes padded for that library. |
+| b221b4356 `LF_GRID90_STREAM_WHOLE_MODELS` 4, off | GENIE (#2345), CODEX | Mol-1, Hopper | The whole-pass form starts above 1,440 tokens, whatever memory is free. |
+| #2386, #2390, #2391, #2392, #2395, #2372, #2381 | MAIZE (#2390), OSYDEN (#2392, #2395), HOMIE, CODEX | tests and notes | End-to-end runners for RosettaFold3, Mol-1 and OpenDDE, a wide test form for the byte queries, wide weights that can be laid out during a graph capture, and notes on paired runs. |
+
+Checks (build n981 against Batch 82, n967). The structure files are the same in every comparison except the two new defaults: 106 of 108 on
+H100, where Chai-1 changes at 400 and 1,000 tokens with `--no-fp8 --approx=2`, 106 of 108 on RTX PRO 6000, where OpenDDE changes at 400 and
+1,000 with `--fp8 --approx=2`, 108 of 108 on L40S, 39 of 39 on A10 and 63 of 63 on an A100. On the A100 `boltz2` at 1,000 tokens with
+`--memory=8` fails on both as before. Two H100s together: 18 of 18. `cf-msap`, `cf-plm`, `cf-rfd4p` on an H100: 14 of 14 and the same
+standard folds. `cf-msap` and `cf-bioemu2`: 29 of 29 on each of H100, B200, L40S, A10, RTX PRO 6000 and T4. Programs built for chosen models
+against the full program: 100 of 100 on H100, A10, L40S and RTX PRO 6000, 96 of 96 on an A100. Long inputs on an RTX PRO 6000, 2,000 to
+4,000 tokens, with two earlier builds of this batch: 26 of 26. `cf-bioemu2` on an A100, 24 to 800 residues: 12 of 12. The standard folds
+give the results of Batch 82. Warm folds repeated in mirrored order on one card are level: fifteen combinations of model, mode and length on
+H100 and three on an RTX PRO 6000, from 3.1% less to 1.6% more time, where the widest come from single slow folds.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
