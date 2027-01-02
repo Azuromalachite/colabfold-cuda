@@ -2225,7 +2225,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
           if (ptxL >= 80 && fitsSmem(bytes)) {
             kernL<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
               prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm,
-#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
+#if LF_TRI_LIVE_PROD_SM80
               kLiveArg
 #else
               K
@@ -2244,8 +2244,8 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
         if (ptx >= 80 && fitsSmem(bytes)) smemAttrNamed(kern, bytes, "triangleOutK<VST>");
       }
       if (!useLive && ptx >= 80 && fitsSmem(bytes)) {
-#if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
-        if (!zeroedShort && ((LF_TRI_LIVE_PROD_SM80 && ccOf() == 80) || (LF_TRI_LIVE_PROD_SM86 && ccOf() == 86)) && prodLim >= 0 && prodLim < K) {
+#if LF_TRI_LIVE_PROD_SM80
+        if (!zeroedShort && ccOf() == 80 && prodLim >= 0 && prodLim < K) {
           toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, prodLim, K);
           zeroedShort = true;
         }
@@ -2316,7 +2316,13 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
           }
           if (ptxLoL >= 80 && fitsSmem(bytes)) {
             kernL<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
-              prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, K, false);
+              prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm,
+#if LF_TRI_LIVE_PROD_SM86
+              (cc == 86) ? kLiveArg : K
+#else
+              K
+#endif
+              , false);
             return;
           }
         }
@@ -2330,6 +2336,12 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
         if (ptxLo >= 80 && fitsSmem(bytes)) smemAttrNamed(kern, bytes, "triangleOutK<VST,LO>");
       }
       if (!useLive && ptxLo >= 80 && fitsSmem(bytes)) {
+#if LF_TRI_LIVE_PROD_SM86
+        if (!zeroedShort && cc == 86 && shortProd) {
+          toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, prodLim, K);
+          zeroedShort = true;
+        }
+#endif
         if (K < C) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, K, C);
         kern<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
           prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C, false);

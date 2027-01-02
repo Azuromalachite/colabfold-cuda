@@ -1283,8 +1283,6 @@ LF_ONCE_H const Live80Plan* live80Plan(int np, bool outgoing, int C, int planBat
       }
       return lay;
     };
-    const int qBatch = (!win80 && (double)np * np * np >= oneChannelFrom()) ? 1 : planBatch;
-    cublasLtMatrixLayout_t lq = mkLay(qBatch, abd), lqp = mkLay(qBatch, cd);
     pl.l = mkLay(C, abd);
     pl.lp = mkLay(C, cd);
     cublasLtMatmulPreference_t pref;
@@ -1293,30 +1291,77 @@ LF_ONCE_H const Live80Plan* live80Plan(int np, bool outgoing, int C, int planBat
     CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
     cublasLtMatmulHeuristicResult_t res[32];
     int got = 0;
-    if (cublasLtMatmulAlgoGetHeuristic(lt80[dev], pl.op, lq, lq, lqp, lqp, pref, 32, res, &got) != CUBLAS_STATUS_SUCCESS)
-      got = 0;
-    CB(cublasLtMatmulPreferenceDestroy(pref));
-    for (int i = 0; i < got && !pl.ok; ++i) {
-      if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
-      int tile = 0, splitk = 1;
-      size_t sz = 0;
-      if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) != CUBLAS_STATUS_SUCCESS)
-        continue;
-      if (splitk > 1) continue;
-      if (win80) {
-        if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) != CUBLAS_STATUS_SUCCESS ||
-            tile != CUBLASLT_MATMUL_TILE_128x128)
+#if LF_TRI_LIVE_PROD_SM86
+    // Preserve bf16TileSm86's zero-workspace tiles on <=72-SM and 82-SM sm_86 cards instead of falling
+    // back to cuBLAS's default 64x128 batched offer, while still checking the shortened batch up front.
+    const Bf16Sm89Pick pick86 = (!win80 && ccOf() == 86) ? bf16TileSm86(ta, tb, np, np, np) : Bf16Sm89Pick{0, 0, false};
+    if (pick86.tile) {
+      cublasLtMatrixLayout_t lq = mkLay(planBatch, abd), lqp = mkLay(planBatch, cd);
+      cublasLtMatrixLayout_t l1 = mkLay(1, abd), l1p = mkLay(1, cd);
+      int more = 0;
+      if (cublasLtMatmulAlgoGetHeuristic(lt80[dev], pl.op, lq, lq, lqp, lqp, pref, 16, res, &got) != CUBLAS_STATUS_SUCCESS)
+        got = 0;
+      const int batched = got;
+      if (cublasLtMatmulAlgoGetHeuristic(lt80[dev], pl.op, l1, l1, l1p, l1p, pref, 16, res + got, &more) != CUBLAS_STATUS_SUCCESS)
+        more = 0;
+      got += more;
+      CB(cublasLtMatmulPreferenceDestroy(pref));
+      cublasLtMatrixLayoutDestroy(lq);
+      cublasLtMatrixLayoutDestroy(lqp);
+      cublasLtMatrixLayoutDestroy(l1);
+      cublasLtMatrixLayoutDestroy(l1p);
+      auto tryRange = [&](int lo, int hi, int want) {
+        for (int i = lo; i < hi && !pl.ok; ++i) {
+          if (res[i].state != CUBLAS_STATUS_SUCCESS || (i < batched && res[i].workspaceSize != 0)) continue;
+          int t = 0, splitk = 1;
+          size_t sz = 0;
+          if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &t, sizeof(t), &sz) != CUBLAS_STATUS_SUCCESS ||
+              cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) != CUBLAS_STATUS_SUCCESS)
+            continue;
+          if (t != want || splitk > 1) continue;
+          cublasLtMatmulHeuristicResult_t chk{};
+          if (cublasLtMatmulAlgoCheck(lt80[dev], pl.op, pl.l, pl.l, pl.lp, pl.lp, &res[i].algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+              chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize == 0) {
+            pl.algo = res[i].algo;
+            pl.ok = true;
+          }
+        }
+      };
+      for (int want : {pick86.tile, pick86.fallback}) {
+        if (!want || pl.ok) continue;
+        if (pick86.oneFirst) { tryRange(batched, got, want); if (!pl.ok) tryRange(0, batched, want); }
+        else { tryRange(0, batched, want); if (!pl.ok) tryRange(batched, got, want); }
+      }
+    } else
+#endif
+    {
+      const int qBatch = (!win80 && (double)np * np * np >= oneChannelFrom()) ? 1 : planBatch;
+      cublasLtMatrixLayout_t lq = mkLay(qBatch, abd), lqp = mkLay(qBatch, cd);
+      if (cublasLtMatmulAlgoGetHeuristic(lt80[dev], pl.op, lq, lq, lqp, lqp, pref, 32, res, &got) != CUBLAS_STATUS_SUCCESS)
+        got = 0;
+      CB(cublasLtMatmulPreferenceDestroy(pref));
+      for (int i = 0; i < got && !pl.ok; ++i) {
+        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+        int tile = 0, splitk = 1;
+        size_t sz = 0;
+        if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) != CUBLAS_STATUS_SUCCESS)
           continue;
+        if (splitk > 1) continue;
+        if (win80) {
+          if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) != CUBLAS_STATUS_SUCCESS ||
+              tile != CUBLASLT_MATMUL_TILE_128x128)
+            continue;
+        }
+        cublasLtMatmulHeuristicResult_t chk{};
+        if (cublasLtMatmulAlgoCheck(lt80[dev], pl.op, pl.l, pl.l, pl.lp, pl.lp, &res[i].algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+            chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize == 0) {
+          pl.algo = res[i].algo;
+          pl.ok = true;
+        }
       }
-      cublasLtMatmulHeuristicResult_t chk{};
-      if (cublasLtMatmulAlgoCheck(lt80[dev], pl.op, pl.l, pl.l, pl.lp, pl.lp, &res[i].algo, &chk) == CUBLAS_STATUS_SUCCESS &&
-          chk.workspaceSize == 0) {
-        pl.algo = res[i].algo;
-        pl.ok = true;
-      }
+      cublasLtMatrixLayoutDestroy(lq);
+      cublasLtMatrixLayoutDestroy(lqp);
     }
-    cublasLtMatrixLayoutDestroy(lq);
-    cublasLtMatrixLayoutDestroy(lqp);
     if (pl.ok) {
       const cublasLtMatmulAlgoCapAttributes_t cap[4] = {
           CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_A_BYTES, CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_B_BYTES,

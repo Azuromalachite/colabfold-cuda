@@ -3815,7 +3815,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (!i8In && C == CC && PAIR16 && int8Asked() && smHolds(2, tri8::smem<CC>()) && tri8::wavesFilled512((size_t)np * np)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<CC>(), [&](unsigned char* d) { tri8::pack<CC>(wt, d); });
-            tri8::run<P16, __nv_bfloat16, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, (products + 31) & ~31);
+#if LF_TRI_LIVE_PROD_SM86
+            const int tri8K = (ccOf() == 86) ? ((products + 7) & ~7) : ((products + 31) & ~31);
+#else
+            const int tri8K = (products + 31) & ~31;
+#endif
+            tri8::run<P16, __nv_bfloat16, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, tri8K);
             i8In = true;
           }
 #if LF_TC5_FP16 && defined(LF_AF3_MAIN_TU)
@@ -3849,7 +3854,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             if (CC == 256 && C == 256 && PAIR16 && int8Asked() && smHolds(4, tri8::smem<256>())) {
               const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<256>(), [&](unsigned char* d) { tri8::pack<256>(wt, d); });
 #if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
-              tri8::run<P16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, liveProd80 ? ((products + 31) & ~31) : K);
+              const int tri8K256 = liveProd80 ? ((LF_TRI_LIVE_PROD_SM86 && ccOf() == 86) ? ((products + 7) & ~7) : ((products + 31) & ~31)) : K;
+              tri8::run<P16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, tri8K256);
 #else
               tri8::run<P16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, K);
 #endif

@@ -10,6 +10,12 @@
 #ifndef LF_TRI8_WIDE_SM89
 #define LF_TRI8_WIDE_SM89 0
 #endif
+#ifndef LF_TRI_LIVE_PROD_SM86
+#define LF_TRI_LIVE_PROD_SM86 0
+#endif
+#if LF_TRI_LIVE_PROD_SM86 != 0 && LF_TRI_LIVE_PROD_SM86 != 1
+#error "LF_TRI_LIVE_PROD_SM86 must be 0 or 1"
+#endif
 #include "i8mma.cuh"
 #include <type_traits>
 
@@ -66,7 +72,6 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
   constexpr int abSteps = ONE ? C / NC : C / CH;
   TA* const one = a ? a : b;
   const int steps = t2 ? abSteps + C / NC / 2 : (LIVE ? (ONE ? (K >> 4) : (K >> 3)) : abSteps);   // (no t2: the gating linear's steps are not run)
-  // (K % 32 == 0 => K/16, K/8 and abSteps are all even, preserving j & 1 across the jump; K read from cmem keeps 0 spills at C=384/512)
   auto nextOf = [&](int cur) { const int nxt = cur + 1; return (LIVE && nxt == (ONE ? (K >> 4) : (K >> 3))) ? abSteps : nxt; };
   // step j's two tiles: a/b's projection columns and their gate's, or two of the gating linear's
   auto issue = [&](int j, int st) {
@@ -129,7 +134,15 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
     m0[mt] = pr0 != SIZE_MAX ? (mask ? mask[pr0] : 1.f) : 0.f; m1[mt] = pr1 != SIZE_MAX ? (mask ? mask[pr1] : 1.f) : 0.f;
   }
   for (int j = 0; j < steps; j = nextOf(j)) {
+#if LF_TRI_LIVE_PROD_SM86
+    // The host can choose 8/16 planes on SM86 even in a compute_80 build.
+    // After the jump, count the stages actually issued. For K divisible by
+    // 32 both corrections are even, leaving the old parity on the other cards.
+    static_assert(abSteps % 2 == 0, "even stage count before the jump");
+    const int st = (LIVE && j >= abSteps ? (j ^ (ONE ? (K >> 4) : (K >> 3))) : j) & 1;
+#else
     const int st = j & 1;
+#endif
     cpWait<0>();
     __syncthreads();
     const int jNext = nextOf(j);
@@ -358,7 +371,20 @@ inline void run(const float* pair, const float* mask, const float* lnScale, cons
 #endif
   const size_t pp = rm.J ? rm.size : (size_t)np * np;
   if (rm.J) cs = rm.size;
+#if LF_TRI_LIVE_PROD_SM86
+  static LF_TLS int cc86[64] = {};
+  int dev = 0; CK(cudaGetDevice(&dev));
+  if (dev >= 0 && dev < 64 && !cc86[dev]) {
+    int maj = 0, min = 0;
+    CK(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev));
+    CK(cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev));
+    cc86[dev] = maj * 10 + min;
+  }
+  const int kGran = (dev >= 0 && dev < 64 && cc86[dev] == 86) ? ((WqOne && (!a || !b)) ? 16 : 8) : 32;
+  const int kLive = (K > 0 && K < C && K % kGran == 0) ? K : C;
+#else
   const int kLive = (K > 0 && K < C && K % 32 == 0) ? K : C;
+#endif
   auto launch = [&](auto w) {
     constexpr int W = decltype(w)::value;
     constexpr int bytes = (int)Sz<C, W>::smem;
