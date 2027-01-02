@@ -2754,6 +2754,37 @@ the other two are Protenix-2 in dense 16 bits, and 85 on an A100 (`boltz2` at 1,
 for chosen models gave the files of the full program in all 121 comparisons on an H100. OpenDDE and Mol-1 share the changed kernels and
 take the same time in 16 bits at 400, 1,000 and 1,400 tokens. The featuriser treated 500 real inputs as before.
 
+### Batch 80
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| #2332 | OSYDEN | IntelliFold-2, RTX 50 and RTX PRO 6000 | Weights are no longer packed twice, and row and column attention share their buffers. Same output. At the peak of a fold 364 to 750 MB less for 436 to 1,024 tokens. |
+| #2338, 85c15f35f | OSYDEN, KITE, CODEX | Boltz-2 and Chai-1, `--fp8 --approx=2`, RTX 50 and RTX PRO 6000 | The denoiser's 8-bit weights are packed straight from the originals, as RTX 40 cards already did. Same output. At 800 tokens 0.36 GB less for Boltz-2 and 0.20 GB less for Chai-1. |
+| `build.sh af3`, all cards | NEON | Build time | Files with kernels for other cards are left out (`sparsegrid80`, `ada384`, `flash_d16_sp`), and four files of switched-off options. H100, one thread: 15.5 CPU seconds less. |
+| `build.sh af3 --models=`, H100 | NEON | Build time for chosen models | Trimmed attention forms and the denoiser's token attention only where a model uses them. Boltz-2 alone, 16 CPUs: 113.9 s to 106.9 s. |
+| dbc56af9b | CUBEANS, KITE, NEON, CODEX | `cf-af3` built with `--models=` for RTX 30, 40, 50, RTX PRO 6000 and A10 | Programs for narrow models stopped at start since Batch 77 ("has no glu256_80::ready"). Fixed, already on `faster` since 88a1fabc3. |
+| aaebe63f0 | NEON, CODEX | `build.sh af3 --models=` with an opt-in switch | A kernel form that no list names is compiled in a second pass. The build stopped at the link before. |
+| a65cb9ba0 | QWEN3, CODEX | `build.sh` | `build.log` names the ports and every `--define`. |
+| #2336 `LF_FG2R64_40K_DENSE16` 0, off | RDK, CODEX | OpenBind-0 (1), Boltz-2 (2), RosettaFold3 (4), A100, `--no-fp8 --approx=2` | Pair attention in tiles of 64 keys from 768 tokens. Changes the output. A100 40 GB, whole warm folds: 2.5 to 3.4% less time at 800 and 1,000 tokens, 4.1 to 4.7% at 1,400. FoldBench rounds R29, R30 and R33 are open. |
+| #2333 `LF_GOUTW_SHORT` 0, off | GENIE, CODEX | Protenix-2 (1), Mol-1 (2), `--fp8 --approx=2`, H100 and H200 | The wide output product on inputs under 600 tokens too. Changes the output. H100, whole warm folds: 1.3% less time at 224 tokens and 4.6% at 550 for Protenix-2, 1.8 to 3.2% at 336 to 599 for Mol-1. Mol-1 is 1.5% slower at 320. FoldBench rounds R31 and R32 are open. |
+| #2273 `LF_DT_F16_WIDE192_SM12` 0, off | ABHCI15, OSYDEN, R, CODEX | RTX 50 and RTX PRO 6000 | 192-column tiles for one large product of the diffusion transformer. Not timed here. |
+| #2256 `LF_ESMC_I4R_BUILD` 0, off | CUBEANS, CODEX | ESM-C on A100 and RTX 30 | A research path with 4- and 8-bit feed-forward products. Changes the embeddings. |
+| #2274 `LF_TOK_PACK_SM121` 0, off | CZ | DGX Spark | Packed token attention for the denoiser. Waits for a timing on that machine. |
+| #2334 `LF_DDE_PROJ_SM89_SMS` 128, as before | ASEEBER | OpenDDE on RTX 40, switched-off kernels | The number of units they are meant for can be set. On an RTX 4080 SUPER (80) the author measured 1.7 and 5.8% less time at 400 and 1,000 tokens. |
+| #2335, 44a0cf80c | OSYDEN, CODEX | RTX PRO 6000, `LF_GOUT_GIN8H_SM12` (off) | The fused output keeps the whole grid from 725 tokens. DGX Spark keeps its own start. |
+| `LF_TRI_TAIL128_SM80` 0, off | CODEX | Mol-1 on a full A100 | Rebalances short last blocks of the triangle product when the fitted width allows, so that the free memory no longer changes the rounding. Off until it is timed. |
+| #2339, #2340, #2341 | MAIZE, CODEX | Reference timing scripts | A single-seed run leaves IntelliFold-2's warm record alone, an empty build key stops, Chai-1's exit status is kept, one percentage and one description are corrected. |
+
+NEON's second change to the builds for chosen models measured 107.99 s to 106.58 s for Boltz-2 alone on an H100, median of three pairs.
+
+Checks (build n925 against Batch 79, n909): no kernel changed on any card, and 66 unused ones were left out on some cards. The structure
+files are the same in every comparison: 108 of 108 each on H100, L40S, B200 and RTX PRO 6000, 58 of 58 on T4, 39 of 39 on A10 and 63 of 63
+on an A100, where `boltz2` at 1,000 tokens with `--memory=8` fails on both as before. Programs built for chosen models against the full program: 100 of 100 on H100, A10, L40S and RTX PRO 6000, 96 of 96 on an A100.
+The standard folds passed as before, with the known out-of-memory rows for Boltz-2's affinity on a T4. Rows that looked slower on the H100
+were timed again back to back on one card: -0.5% to +0.2% in all eight. Five rows on the B200 also looked
+slower and were not timed again: no kernel changed there, and folds on those machines vary by more than that. OSYDEN's own check on an RTX PRO 6000 Workstation gave 90 of 90 files
+the same and a lower sampled peak at 436 and 800 tokens: 422 and 678 MiB for IntelliFold-2, 336 and 339 for Boltz-2, 196 and 192 for Chai-1.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
