@@ -18,7 +18,8 @@ void tu_run32(bool bf16Out, const half* qkvg, const half* bias, int stride, void
   fl90_tu::gApprox = approx;
   fl90_tu::gPvOvf = pvOvf;
 #if LF_Q16_BYTES == 2
-  qkvg = q16bWiden(qkvg, n, heads, rows, scale);
+  half* widened = nullptr;
+  qkvg = q16bWiden(qkvg, n, heads, rows, scale, widened);
 #endif
   if (irs) {                          // (runStrided)
     if (GATE_OUT.in) { fprintf(stderr, "flash90: a strided grid under GATE_OUT\n"); lfExit(1); }
@@ -26,6 +27,9 @@ void tu_run32(bool bf16Out, const half* qkvg, const half* bias, int stride, void
     else runR<4, 3, half, 1, 32>(qkvg, bias, stride, static_cast<half*>(out), n, heads, rows, scale, qBias, ors, ops, irs, ips);
   } else if (bf16Out) runImpl<__nv_bfloat16, 32>(qkvg, bias, stride, static_cast<__nv_bfloat16*>(out), n, heads, rows, scale, qBias, ors, ops);
   else runImpl<half, 32>(qkvg, bias, stride, static_cast<half*>(out), n, heads, rows, scale, qBias, ors, ops);
+#if LF_Q16_BYTES == 2
+  if (widened) CK(cudaFreeAsync(widened, stream));
+#endif
 }
 
 #if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT

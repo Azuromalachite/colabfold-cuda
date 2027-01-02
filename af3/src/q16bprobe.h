@@ -26,24 +26,27 @@ static __global__ void q16bWidenWideK(half* rec, size_t pairs, int C, float undo
     if (top) atomicAdd(&Q16B_TOP, (unsigned long long)top);
   }
 }
-static const half* q16bWiden(const half* qkvg, int n, int heads, size_t rows, float scale) {
+static const half* q16bWiden(const half* qkvg, int n, int heads, size_t rows, float scale, half*& buf) {
   if (!Q_BYTES) return qkvg;
   if (!KV16_BUF) {
-    static bool said = false; if (!said) { said = true; fprintf(stderr, "q16b: queries stored as bytes, wide form, n %d\n", n); }
+    static thread_local bool said = false; if (!said) { said = true; fprintf(stderr, "q16b: queries stored as bytes, wide form, n %d\n", n); }
     q16bWidenWideK<<<4096, 128, 0, STREAM>>>(const_cast<half*>(qkvg), rows * n, heads * 32, 1.f / (scale * LOG2E)); CK(cudaGetLastError());
-    static long calls = 0; cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone; CK(cudaStreamIsCapturing(STREAM, &cap));
+    static thread_local long calls = 0; cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone; CK(cudaStreamIsCapturing(STREAM, &cap));
     if (++calls % 480 == 0 && cap == cudaStreamCaptureStatusNone) {
       unsigned long long t = 0; if (cudaMemcpyFromSymbol(&t, Q16B_TOP, sizeof t) == cudaSuccess) fprintf(stderr, "q16b: %ld wide calls, %llu at the top code\n", calls, t);
     }
     Q_BYTES = false;
     return qkvg;
   }
-  static half* buf = nullptr; static size_t room = 0;
+  // tu_run32 queues the matching free after its last reader. During
+  // capture both operations belong to the graph that uses the pointer.
   const size_t c = (size_t)n * n * heads * 32;
-  if (c > room) { CK(cudaMalloc(&buf, c * 2)); room = c; fprintf(stderr, "q16b: queries stored as bytes, n %d\n", n); }
+  CK(cudaMallocAsync(&buf, c * sizeof(half), STREAM));
+  static thread_local size_t largest = 0;
+  if (c > largest) { largest = c; fprintf(stderr, "q16b: queries stored as bytes, n %d\n", n); }
   q16bWidenK<<<8192, 256, 0, STREAM>>>(reinterpret_cast<const uint16_t*>(qkvg), reinterpret_cast<uint32_t*>(buf), c / 2);
   CK(cudaGetLastError());
-  static long calls = 0; static double seen = 0; seen += (double)c;
+  static thread_local long calls = 0; static thread_local double seen = 0; seen += (double)c;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone; CK(cudaStreamIsCapturing(STREAM, &cap));      // (no read-back while a graph is recorded)
   if (++calls % 480 == 0 && cap == cudaStreamCaptureStatusNone) {      // (five passes of 48 blocks, both directions; an eager test path, so the wait does not matter)
     unsigned long long t = 0; if (cudaMemcpyFromSymbol(&t, Q16B_TOP, sizeof t) == cudaSuccess)
