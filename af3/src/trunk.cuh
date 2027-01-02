@@ -3142,10 +3142,10 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       opmI8 = opmhad64_i8::prepare(L, R, n, O, S, qlo, qhi, sharded(t));
     }
   }
+  bool opmI4RPacked = false;
 #if LF_OPM_RHAD64_I4
   unsigned char* opmI4Buf = nullptr;
   unsigned* opmI4Ovf = nullptr;
-  bool opmI4RPacked = false;
   if constexpr (std::is_same_v<T, half>) {
     if (!opmP8 && !opm8 && !opmI8.active && qlo < qhi) {
       const int maxBi = std::min(Bi, qhi - qlo);
@@ -3245,7 +3245,9 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     WITH_PT(t.p16, opmAddK<PT><<<blocks((C & 3) == 0 ? ((size_t)bi * n * (C >> 2)) : ((size_t)bi * n * C)), 256, 0, STREAM>>>(pairBase(t), X, W(pre + ".outputB"), norm, i0, bi, n,
                                                            C, after, 1.f, 0.f, keepFallback));
   }
-  if (keepFallback || keep80) opm0::kept(t, opmI8.active);
+  // Replay adds the saved update to a different pair. Check BF16 overflow if
+  // any chunk used INT4, even when the last short chunk used the FP16 fallback.
+  if (keepFallback || keep80) opm0::kept(t, opmI8.active || opmI4RPacked);
 }
 #else
 ;
