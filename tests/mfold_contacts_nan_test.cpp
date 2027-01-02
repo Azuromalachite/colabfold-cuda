@@ -1,8 +1,11 @@
 // Standalone CPU regression for mfold contact ranking and contacts.json serialization with NaN/Inf scores.
 // g++ -std=c++17 -O2 -Wall -Wextra -Werror -D_GLIBCXX_DEBUG -fsanitize=address,undefined -Imfold/src tests/mfold_contacts_nan_test.cpp -o /tmp/mfold_contacts_nan_test && /tmp/mfold_contacts_nan_test
 #include "contacts_io.h"
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <limits>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -14,7 +17,62 @@ static std::string readAll(FILE* f) {
   return out;
 }
 
-int main() {
+// Independent reference comparator (verbatim original logic, not calling contactScoreSortKey).
+static bool refContactScoreBefore(float a, float b) {
+  std::uint32_t ba = 0, bb = 0;
+  std::memcpy(&ba, &a, sizeof(ba));
+  std::memcpy(&bb, &b, sizeof(bb));
+  const bool fa = (ba & 0x7f800000u) != 0x7f800000u;
+  const bool fb = (bb & 0x7f800000u) != 0x7f800000u;
+  if (fa != fb) return fa;
+  if (!fa) return false;
+  return a > b;
+}
+
+static std::vector<std::pair<int, int>> refRankContactPairs(const std::vector<float>& score, int L, int minSep, int top) {
+  std::vector<std::pair<int, int>> pairs;
+  if (L <= 0 || minSep < 1 || minSep >= L) return pairs;
+  const std::size_t nRes = (std::size_t)L;
+  if (nRes > std::numeric_limits<std::size_t>::max() / nRes || score.size() < nRes * nRes) return pairs;
+  const std::size_t span = (std::size_t)(L - minSep);
+  pairs.reserve(span * (span + 1) / 2);
+  for (int i = 0; i < L - minSep; ++i)
+    for (int j = i + minSep; j < L; ++j) pairs.push_back({i, j});
+  std::stable_sort(pairs.begin(), pairs.end(), [&](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+    return refContactScoreBefore(score[(std::size_t)a.first * nRes + (std::size_t)a.second],
+                                 score[(std::size_t)b.first * nRes + (std::size_t)b.second]);
+  });
+  if (top > 0 && (std::size_t)top < pairs.size()) pairs.resize((std::size_t)top);
+  return pairs;
+}
+
+static bool refWriteContactsJson(FILE* f, const std::string& entryId, int L, int minSep, int ensemble,
+                                 const std::vector<std::pair<int, int>>& pairs, const std::vector<float>& score) {
+  const std::size_t nRes = (std::size_t)L;
+  const std::string escaped = mfold::jsonEscape(entryId);
+  if (std::fprintf(f, "{\"entry_id\": \"%s\", \"n_residues\": %d, \"min_seq_separation\": %d, \"method\": \"pairwise\",\n",
+                   escaped.c_str(), L, minSep) < 0)
+    return false;
+  if (std::fprintf(f, " \"n_ensemble\": %d, \"pairs\": [", ensemble) < 0) return false;
+  for (std::size_t k = 0; k < pairs.size(); ++k) {
+    if (std::fprintf(f, "%s[%lld, %lld]", k ? ", " : "", (long long)pairs[k].first + 1,
+                     (long long)pairs[k].second + 1) < 0)
+      return false;
+  }
+  if (std::fprintf(f, "],\n \"score\": [") < 0) return false;
+  for (std::size_t k = 0; k < pairs.size(); ++k) {
+    const float v = score[(std::size_t)pairs[k].first * nRes + (std::size_t)pairs[k].second];
+    if (mfold::isFiniteFloat(v)) {
+      if (std::fprintf(f, "%s%.6g", k ? ", " : "", (double)v) < 0) return false;
+    } else {
+      if (std::fprintf(f, "%snull", k ? ", " : "") < 0) return false;
+    }
+  }
+  if (std::fprintf(f, "]}\n") < 0) return false;
+  return std::ferror(f) == 0;
+}
+
+int main(int argc, char** argv) {
   int failures = 0;
   const float qnan = std::numeric_limits<float>::quiet_NaN();
   const float snan = std::numeric_limits<float>::signaling_NaN();
@@ -293,9 +351,139 @@ int main() {
       std::fprintf(stderr, "FAIL bigRanked not a full permutation (%zu != %zu)\n", seenCount, wantCount);
       ++failures;
     }
+
+    // 7. Sort-key exactness against independent refContactScoreBefore on special values +
+    //    50,000 random bit patterns, plus differential parity for top-K and multi-chunk JSON.
+    {
+#ifdef __FAST_MATH__
+      auto isSubnormalBits = [](std::uint32_t b) {
+        return (b & 0x7f800000u) == 0u && (b & 0x007fffffu) != 0u;
+      };
+#endif
+      const std::vector<float> specials = {qnan, -qnan, snan, -snan, inf, -inf, fmax, -fmax,
+                                           subnorm, -subnorm, 0.0f, -0.0f, 1.0f, -1.0f, 0.5f, -0.5f};
+      for (float a : specials) {
+        for (float b : specials) {
+#ifdef __FAST_MATH__
+          std::uint32_t ba = 0, bb = 0;
+          std::memcpy(&ba, &a, sizeof(ba));
+          std::memcpy(&bb, &b, sizeof(bb));
+          if (isSubnormalBits(ba) || isSubnormalBits(bb)) continue;  // crtfastmath FTZ flushes FP `a > b`
+#endif
+          const bool ref = refContactScoreBefore(a, b);
+          const bool got = mfold::contacts_detail::contactScoreSortKey(a) <
+                           mfold::contacts_detail::contactScoreSortKey(b);
+          if (ref != got) {
+            std::fprintf(stderr, "FAIL contactScoreSortKey mismatch on special values\n");
+            ++failures;
+          }
+        }
+      }
+      std::mt19937 rng(1337);
+      for (int iter = 0; iter < 50000; ++iter) {
+        std::uint32_t ba = rng(), bb = rng();
+#ifdef __FAST_MATH__
+        if (isSubnormalBits(ba) || isSubnormalBits(bb)) continue;
+#endif
+        float a = 0.0f, b = 0.0f;
+        std::memcpy(&a, &ba, sizeof(a));
+        std::memcpy(&b, &bb, sizeof(b));
+        const bool ref = refContactScoreBefore(a, b);
+        const bool got = mfold::contacts_detail::contactScoreSortKey(a) <
+                         mfold::contacts_detail::contactScoreSortKey(b);
+        if (ref != got) {
+          std::fprintf(stderr, "FAIL contactScoreSortKey mismatch for bits 0x%08x vs 0x%08x\n", ba, bb);
+          ++failures;
+          break;
+        }
+      }
+
+      // Differential test on L=100 (4,465 pairs -> >100 KiB JSON across multiple 64 KiB flushes)
+      // with ties, -0.0f, +0.0f, subnormals, NaN, +/-Inf.
+      const int dL = 100;
+      std::vector<float> dScore((std::size_t)dL * dL, 0.0f);
+      for (std::size_t idx = 0; idx < dScore.size(); ++idx) {
+        const std::uint32_t r = rng() % 20;
+        if (r == 0) dScore[idx] = qnan;
+        else if (r == 1) dScore[idx] = inf;
+        else if (r == 2) dScore[idx] = -inf;
+        else if (r == 3) dScore[idx] = -0.0f;
+        else if (r == 4) dScore[idx] = 0.0f;
+#ifndef __FAST_MATH__
+        else if (r == 5) dScore[idx] = subnorm;
+        else if (r == 6) dScore[idx] = -subnorm;
+#endif
+        else dScore[idx] = (float)((int)(rng() % 17) - 8) * 0.125f;  // heavy ties
+      }
+      for (int topVal : {0, 1, 7, 50, 500, 4464, 4465, 5000}) {
+        const auto refP = refRankContactPairs(dScore, dL, 6, topVal);
+        const auto gotP = mfold::rankContactPairs(dScore, dL, 6, topVal);
+        if (gotP != refP) {
+          std::fprintf(stderr, "FAIL rankContactPairs parity mismatch for top=%d\n", topVal);
+          ++failures;
+          break;
+        }
+      }
+      const auto allP = mfold::rankContactPairs(dScore, dL, 6, 0);
+      FILE* fRef = std::tmpfile();
+      FILE* fGot = std::tmpfile();
+      if (!fRef || !fGot) return 1;
+      const bool okRef = refWriteContactsJson(fRef, "chunk_test", dL, 6, 4, allP, dScore);
+      const bool okGot = mfold::writeContactsJson(fGot, "chunk_test", dL, 6, 4, allP, dScore);
+      const std::string sRef = readAll(fRef);
+      const std::string sGot = readAll(fGot);
+      std::fclose(fRef);
+      std::fclose(fGot);
+      if (!okRef || !okGot || sGot != sRef || sGot.size() <= 65536) {
+        std::fprintf(stderr, "FAIL multi-chunk writeContactsJson mismatch (okRef=%d okGot=%d sz=%zu)\n",
+                     (int)okRef, (int)okGot, sGot.size());
+        ++failures;
+      }
+    }
   }
 
   if (failures) return 1;
+
+  if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+    const int bL = 1000;
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> bScore((std::size_t)bL * bL);
+    for (auto& v : bScore) v = dist(rng);
+
+    auto benchRank = [&](int topVal, int reps) {
+      auto t0 = std::chrono::steady_clock::now();
+      std::size_t cRef = 0;
+      for (int r = 0; r < reps; ++r) cRef += refRankContactPairs(bScore, bL, 6, topVal).size();
+      auto t1 = std::chrono::steady_clock::now();
+      std::size_t cGot = 0;
+      for (int r = 0; r < reps; ++r) cGot += mfold::rankContactPairs(bScore, bL, 6, topVal).size();
+      auto t2 = std::chrono::steady_clock::now();
+      if (cRef != cGot) std::abort();
+      const double refMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      const double gotMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+      std::printf("BENCH rankContactPairs(L=%d, top=%d) x%d: baseline=%.2f ms, opt=%.2f ms, speedup=%.2fx\n",
+                  bL, topVal, reps, refMs, gotMs, refMs / gotMs);
+    };
+    benchRank(1000, 10);
+    benchRank(0, 5);
+
+    const auto topPairs = mfold::rankContactPairs(bScore, bL, 6, 0);  // ~494k pairs
+    auto t0 = std::chrono::steady_clock::now();
+    FILE* f1 = std::fopen("/dev/null", "w");
+    if (!refWriteContactsJson(f1, "bench", bL, 6, 4, topPairs, bScore)) std::abort();
+    std::fclose(f1);
+    auto t1 = std::chrono::steady_clock::now();
+    FILE* f2 = std::fopen("/dev/null", "w");
+    if (!mfold::writeContactsJson(f2, "bench", bL, 6, 4, topPairs, bScore)) std::abort();
+    std::fclose(f2);
+    auto t2 = std::chrono::steady_clock::now();
+    const double refMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double gotMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    std::printf("BENCH writeContactsJson(L=%d, %zu pairs): baseline=%.2f ms, opt=%.2f ms, speedup=%.2fx\n",
+                bL, topPairs.size(), refMs, gotMs, refMs / gotMs);
+  }
+
   std::puts("PASS mfold_contacts_nan_test");
   return 0;
 }
