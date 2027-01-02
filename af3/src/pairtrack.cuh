@@ -5240,7 +5240,9 @@ struct GridJoinState {
 inline LF_TLS GridJoinState GRID_JOIN;
 
 #ifndef LF_GRID90_STREAM_WHOLE_MODELS
-#define LF_GRID90_STREAM_WHOLE_MODELS 0   // Hopper --fp8 --approx=2 only. 1 Mol-1, 2 OpenDDE.
+// 0 off. 1 Mol-1 and 2 OpenDDE are the original experiment bits.
+// 4 selects only the dense Mol-1 stream at width 320 (#2345).
+#define LF_GRID90_STREAM_WHOLE_MODELS 0
 #endif
 #if LF_GRID90_STREAM_WHOLE_MODELS
 inline LF_TLS bool GRID90_STREAM_WHOLE_MODEL = false;
@@ -7720,8 +7722,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const bool anyStreamWhole = g80StreamWhole || g16StreamWhole;
 #if LF_GRID90_STREAM_WHOLE_MODELS
   // One gate for both the row budget and the release. The whole pass can change output bytes.
+  // At 2,200 on H100 the 448-channel grid remained chunked. It can
+  // fit at other lengths. Keep that grid and the ordinary budget unchanged.
   const bool g90Whole = GRID90_STREAM_WHOLE_MODEL && fp8TriHopper() && approxAllowed(2) &&
-                        gFused && PAIR16 && !outBias && MASK_ALL_ONES;
+                        gFused && PAIR16 && !outBias && MASK_ALL_ONES &&
+                        (LF_GRID90_STREAM_WHOLE_MODELS != 4 ||
+                         (streamNorm && !GRID_JOIN.want && gw90 && C == 320 && Wd == 320));
 #endif
   // (asked once for the two: the second reuses the buffers the first took, which the free memory no longer shows)
   const size_t baseSpare = spareKept(cardBytes(), 16) + spWideFixed;

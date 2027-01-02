@@ -1043,7 +1043,12 @@ static int foldMain(int argc, char** argv) {
     ginw90::BIAS_RES_MODEL = m == "mol1" && proc().fp8Asked && fp8Asked90() &&
                              approxAllowed(2) && !sparseAllowed();
 #endif
-#if LF_GRID90_STREAM_WHOLE_MODELS
+#if LF_GRID90_STREAM_WHOLE_MODELS == 4
+    // Assign on every job, including a model or precision change on a server.
+    GRID90_STREAM_WHOLE_MODEL = m == "mol1" && launchWorld == 1 && fast &&
+        proc().fp8Asked && !proc().noFp8 && !proc().f32 && proc().approx == 2 &&
+        !sparseAllowed() && ccOf() == 90 && fp8Asked90();
+#elif LF_GRID90_STREAM_WHOLE_MODELS
     const int streamBit = m == "mol1" ? 1 : m == "opendde" ? 2 : 0;
     GRID90_STREAM_WHOLE_MODEL = (LF_GRID90_STREAM_WHOLE_MODELS & streamBit) != 0;
 #endif
