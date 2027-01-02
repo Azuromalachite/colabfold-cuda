@@ -2277,12 +2277,16 @@ static int foldMain(int argc, char** argv) {
   // block, are mask.* and not shared.) The reference path (no --fast) shares nothing: unproved
   if (FAST) {
     SHARED_FAMILIES = { "sm.", "ftri.", "emb.", "tri.", "head.", "fatt.", "opm.", "gcol.", "fopm.", "tmpl.", "tatt.", "row.", "att.",
-                        "fbias.", "col.", "mtmpl.", "tr.", "trib.", "ftatt.", "trow.", "fcol.", "fa.", "ftr.", "frow.", "p16.", "gaf." };
+                        "fbias.", "col.", "mtmpl.", "tr.", "trib.", "ftatt.", "trow.", "fcol.", "fa.", "ftr.", "frow.", "p16.", "gaf.",
+                        "tg.", "attn." };
     for (const char* outer : { "tmpl.", "mtmpl." })
-      for (const char* inner : { "tatt.", "p16.", "fatt.", "ftri.", "trib.", "fbias.", "ftatt.", "ftr." }) SHARED_NESTED.push_back({ outer, inner });
+      for (const char* inner : { "tatt.", "p16.", "fatt.", "ftri.", "trib.", "fbias.", "ftatt.", "ftr.", "tg.", "attn." }) SHARED_NESTED.push_back({ outer, inner });
     for (auto& p : std::vector<std::pair<std::string, std::string>>{ { "head.", "sm." }, { "fcol.", "fatt." }, { "frow.", "fatt." },
                                                                        { "fbias.", "fatt." }, { "frow.", "fbias." }, { "ftatt.", "fatt." },
-                                                                       { "tatt.", "ftatt." }, { "ftatt.", "fbias." } })
+                                                                       { "tatt.", "ftatt." }, { "ftatt.", "fbias." },
+                                                                       { "tg.", "ftri." }, { "tg.", "ftriab." }, { "tg.", "fatt." }, { "tg.", "fbias." },
+                                                                       { "attn.", "fatt." }, { "attn.", "fbias." }, { "attn.", "ftatt." },
+                                                                       { "attn.", "frow." }, { "attn.", "fcol." }, { "attn.", "tg." } })
       SHARED_NESTED.push_back(p);
 #if LF_AF2_PAIRFUSE80
     if (!fp8Tensor() && af2pf80::onToutGin()) {
