@@ -17,8 +17,8 @@ template __global__ void be2::adaLnRegK<float, 4, false>(float*, float*, unsigne
 template __global__ void be2::adaLnRegK<float, 4, true>(float*, float*, unsigned long, int, float const*, float const*, int, float, int const*, float const*, float const*, int, be2::StepParamsDev const*, int, unsigned long, unsigned long);
 template __global__ void be2::adaLnS2QK<__half>(float const*, float*, float const*, float const*, int, int const*, int const*, __half*, unsigned long, int, int, float const*, float const*, int, int const*, be2::StepParamsDev const*, int, unsigned long, unsigned long);
 template __global__ void be2::adaLnS2QK<float>(float const*, float*, float const*, float const*, int, int const*, int const*, float*, unsigned long, int, int, float const*, float const*, int, int const*, be2::StepParamsDev const*, int, unsigned long, unsigned long);
-template __global__ void be2::lnToCond4K<__half>(float const*, __half*, int, int, be2::Cond0Tables);
-template __global__ void be2::lnToCond4K<float>(float const*, float*, int, int, be2::Cond0Tables);
+template __global__ void be2::lnToCond1K<__half>(float const*, __half*, int, int, float const*, float const*, bool);
+template __global__ void be2::lnToCond1K<float>(float const*, float*, int, int, float const*, float const*, bool);
 template __global__ void be2::lnToK<__half, false>(float const*, __half*, unsigned long, int, float const*, float const*, int);
 template __global__ void be2::lnToK<__half, true>(float const*, __half*, unsigned long, int, float const*, float const*, int);
 template __global__ void be2::lnToK<float, true>(float const*, float*, unsigned long, int, float const*, float const*, int);

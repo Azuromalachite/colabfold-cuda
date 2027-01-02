@@ -211,6 +211,7 @@ inline float* precomputeAllSingleCond(const Denoiser& d, const std::vector<float
     transition(cndPacked, cndPacked, (size_t)steps * T, Dt, sc + "transitions_" + std::to_string(i) + "/");
   float* cndAll = scratch<float>("be2.sc.cndAll", (size_t)steps * (T + 1) * Dt);
   padCondBatchK<<<blocks(((size_t)steps * (T + 1) * Dt) >> 2), 256, 0, STREAM>>>(cndPacked, cndAll, steps, T, Dt);
+  releaseScratchStream({"be2.sc.cndPacked"});
   return cndAll;
 }
 
@@ -220,16 +221,6 @@ inline void computeStepCondBatch(const Denoiser& d, const float* cndBatch, int B
   const std::string L = SM + "layers/";
   const std::string cp = L + "coupling/";
   const std::string ap = L + "atom_block/transformer_layer/", tp = L + "token_block/";
-  Cond0Tables c0Tab{
-    {P(ap + "cond_0/weight"),
-     P(tp + "cond_0/weight"),
-     P(cp + "q_coupling_cond_0/weight"),
-     P(cp + "s_coupling_cond_0/weight")},
-    {Popt(ap + "cond_0/bias"),
-     Popt(tp + "cond_0/bias"),
-     Popt(cp + "q_coupling_cond_0/bias"),
-     Popt(cp + "s_coupling_cond_0/bias")}
-  };
   const int rows = B * (T + 1);
   const int rowsT = B == 1 ? T : rows;
   const size_t condAStride = (size_t)rows * (6 * Ca);
@@ -240,57 +231,52 @@ inline void computeStepCondBatch(const Denoiser& d, const float* cndBatch, int B
   const size_t streamStride = (size_t)d.layers * cnhStride;
   dim3 c0Grid((unsigned)((rows + 7) / 8), (unsigned)d.layers);
   if (GEMM_HALF) {
-    half* cnhAll = scratch<half>("be2.dn.cnhAll", 4 * streamStride);
-    lnToCond4K<half><<<c0Grid, 256, 0, STREAM>>>(cndBatch, cnhAll, T, rows, c0Tab);
-#if LF_BE2_COND_BIAS_FUSE
-    auto runCond = [&](int streamIdx, const std::string& wKey, const std::string& bKey,
+    half* cnh = scratch<half>("be2.dn.cnhAll", streamStride);
+    auto runCond = [&](const std::string& s0Key, const std::string& b0Key, bool skipPad,
+                       const std::string& wKey, const std::string& bKey,
                        float* dst, size_t dstStride, int r, int outC) {
-      const half* x = cnhAll + (size_t)streamIdx * streamStride;
+      lnToCond1K<half><<<c0Grid, 256, 0, STREAM>>>(cndBatch, cnh, T, rows, P(s0Key), Popt(b0Key), skipPad);
       const half* w = halfMirror<half>(P(wKey), (size_t)d.layers * outC * Dt);
       const float* b = Popt(bKey);
-      if (linearBatchPreBias<half>(x, (long long)cnhStride, w, (long long)outC * Dt,
+#if LF_BE2_COND_BIAS_FUSE
+      if (linearBatchPreBias<half>(cnh, (long long)cnhStride, w, (long long)outC * Dt,
                                    b, dst, (long long)dstStride, r, Dt, outC, d.layers)) {
         return;
       }
-      linearBatchPre<half>(x, (long long)cnhStride, w, (long long)outC * Dt,
+#endif
+      linearBatchPre<half>(cnh, (long long)cnhStride, w, (long long)outC * Dt,
                            dst, (long long)dstStride, r, Dt, outC, d.layers);
       addBiasBatchRows(dst, b, r, outC, d.layers);
     };
-    runCond(0, ap + "cond_2/weight", ap + "cond_2/bias", condAAll, condAStride, rows, 6 * Ca);
-    runCond(1, tp + "cond_2/weight", tp + "cond_2/bias", condTAll, condTStride, rowsT, 6 * Dt);
-    runCond(2, cp + "q_coupling_cond_2/weight", cp + "q_coupling_cond_2/bias", cqcAll, cqcStride, rows, 2 * Dc + Ca);
-    runCond(3, cp + "s_coupling_cond_2/weight", cp + "s_coupling_cond_2/bias", cscAll, cscStride, rowsT, 2 * Dc + Dt);
-    return;
-#else
-    linearBatchPre<half>(cnhAll + 0 * streamStride, (long long)cnhStride,
-                         halfMirror<half>(P(ap + "cond_2/weight"), (size_t)d.layers * (6 * Ca) * Dt),
-                         (long long)(6 * Ca) * Dt, condAAll, (long long)condAStride, rows, Dt, 6 * Ca, d.layers);
-    linearBatchPre<half>(cnhAll + 1 * streamStride, (long long)cnhStride,
-                         halfMirror<half>(P(tp + "cond_2/weight"), (size_t)d.layers * (6 * Dt) * Dt),
-                         (long long)(6 * Dt) * Dt, condTAll, (long long)condTStride, rowsT, Dt, 6 * Dt, d.layers);
-    linearBatchPre<half>(cnhAll + 2 * streamStride, (long long)cnhStride,
-                         halfMirror<half>(P(cp + "q_coupling_cond_2/weight"), (size_t)d.layers * (2 * Dc + Ca) * Dt),
-                         (long long)(2 * Dc + Ca) * Dt, cqcAll, (long long)cqcStride, rows, Dt, 2 * Dc + Ca, d.layers);
-    linearBatchPre<half>(cnhAll + 3 * streamStride, (long long)cnhStride,
-                         halfMirror<half>(P(cp + "s_coupling_cond_2/weight"), (size_t)d.layers * (2 * Dc + Dt) * Dt),
-                         (long long)(2 * Dc + Dt) * Dt, cscAll, (long long)cscStride, rowsT, Dt, 2 * Dc + Dt, d.layers);
-#endif
+    runCond(ap + "cond_0/weight", ap + "cond_0/bias", false,
+            ap + "cond_2/weight", ap + "cond_2/bias", condAAll, condAStride, rows, 6 * Ca);
+    runCond(tp + "cond_0/weight", tp + "cond_0/bias", true,
+            tp + "cond_2/weight", tp + "cond_2/bias", condTAll, condTStride, rowsT, 6 * Dt);
+    runCond(cp + "q_coupling_cond_0/weight", cp + "q_coupling_cond_0/bias", false,
+            cp + "q_coupling_cond_2/weight", cp + "q_coupling_cond_2/bias", cqcAll, cqcStride, rows, 2 * Dc + Ca);
+    runCond(cp + "s_coupling_cond_0/weight", cp + "s_coupling_cond_0/bias", true,
+            cp + "s_coupling_cond_2/weight", cp + "s_coupling_cond_2/bias", cscAll, cscStride, rowsT, 2 * Dc + Dt);
+    releaseScratchStream({"be2.dn.cnhAll"});
   } else {
-    float* cnAll = scratch<float>("be2.dn.cnAll", 4 * streamStride);
-    lnToCond4K<float><<<c0Grid, 256, 0, STREAM>>>(cndBatch, cnAll, T, rows, c0Tab);
-    linearBatch(cnAll + 0 * streamStride, (long long)cnhStride, P(ap + "cond_2/weight"),
-                (long long)(6 * Ca) * Dt, condAAll, (long long)condAStride, rows, Dt, 6 * Ca, d.layers);
-    linearBatch(cnAll + 1 * streamStride, (long long)cnhStride, P(tp + "cond_2/weight"),
-                (long long)(6 * Dt) * Dt, condTAll, (long long)condTStride, rowsT, Dt, 6 * Dt, d.layers);
-    linearBatch(cnAll + 2 * streamStride, (long long)cnhStride, P(cp + "q_coupling_cond_2/weight"),
-                (long long)(2 * Dc + Ca) * Dt, cqcAll, (long long)cqcStride, rows, Dt, 2 * Dc + Ca, d.layers);
-    linearBatch(cnAll + 3 * streamStride, (long long)cnhStride, P(cp + "s_coupling_cond_2/weight"),
-                (long long)(2 * Dc + Dt) * Dt, cscAll, (long long)cscStride, rowsT, Dt, 2 * Dc + Dt, d.layers);
+    float* cn = scratch<float>("be2.dn.cnAll", streamStride);
+    auto runCond32 = [&](const std::string& s0Key, const std::string& b0Key, bool skipPad,
+                         const std::string& wKey, const std::string& bKey,
+                         float* dst, size_t dstStride, int r, int outC) {
+      lnToCond1K<float><<<c0Grid, 256, 0, STREAM>>>(cndBatch, cn, T, rows, P(s0Key), Popt(b0Key), skipPad);
+      linearBatch(cn, (long long)cnhStride, P(wKey), (long long)outC * Dt,
+                  dst, (long long)dstStride, r, Dt, outC, d.layers);
+      addBiasBatchRows(dst, Popt(bKey), r, outC, d.layers);
+    };
+    runCond32(ap + "cond_0/weight", ap + "cond_0/bias", false,
+              ap + "cond_2/weight", ap + "cond_2/bias", condAAll, condAStride, rows, 6 * Ca);
+    runCond32(tp + "cond_0/weight", tp + "cond_0/bias", true,
+              tp + "cond_2/weight", tp + "cond_2/bias", condTAll, condTStride, rowsT, 6 * Dt);
+    runCond32(cp + "q_coupling_cond_0/weight", cp + "q_coupling_cond_0/bias", false,
+              cp + "q_coupling_cond_2/weight", cp + "q_coupling_cond_2/bias", cqcAll, cqcStride, rows, 2 * Dc + Ca);
+    runCond32(cp + "s_coupling_cond_0/weight", cp + "s_coupling_cond_0/bias", true,
+              cp + "s_coupling_cond_2/weight", cp + "s_coupling_cond_2/bias", cscAll, cscStride, rowsT, 2 * Dc + Dt);
+    releaseScratchStream({"be2.dn.cnAll"});
   }
-  addBiasBatchRows(condAAll, Popt(ap + "cond_2/bias"), rows, 6 * Ca, d.layers);
-  addBiasBatchRows(condTAll, Popt(tp + "cond_2/bias"), rowsT, 6 * Dt, d.layers);
-  addBiasBatchRows(cqcAll, Popt(cp + "q_coupling_cond_2/bias"), rows, 2 * Dc + Ca, d.layers);
-  addBiasBatchRows(cscAll, Popt(cp + "s_coupling_cond_2/bias"), rowsT, 2 * Dc + Dt, d.layers);
 }
 
 // Fused atom stream initialization:

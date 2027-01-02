@@ -520,22 +520,19 @@ lnToRegK(const float* __restrict__ x, TH* __restrict__ y, size_t rows,
 #else
 ;
 #endif
-struct Cond0Tables {
-  const float* scale[4];
-  const float* offset[4];
-};
-// Fused across all layers l = 0..layers-1 and all 4 conditioning streams (atom, tok, q_coup, s_coup) for C = 768:
-// normalizes cnd[row, :] once per (row, l) and writes all 4 SiLU(LN(cnd)) outputs.
+// Across all layers l = 0..layers-1 for one conditioning stream (atom, tok, q_coup, or s_coup), C = 768:
+// writes SiLU(LN(cnd)) into a single-stream buffer (4x smaller than holding all 4 streams at once; bit-exact).
 template <class TH>
 __global__ void __launch_bounds__(256, 2)
-lnToCond4K(const float* __restrict__ cnd, TH* __restrict__ yAll, int T, int rows, Cond0Tables tab)
+lnToCond1K(const float* __restrict__ cnd, TH* __restrict__ y, int T, int rows,
+           const float* __restrict__ scale, const float* __restrict__ offset, bool skipPad)
 #if LF_OWN(0)
 {
   int row = (int)blockIdx.x * 8 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   int l = (int)blockIdx.y;
   if (row >= rows) return;
-  int rLocal = row % (T + 1);
+  if (skipPad && (row % (T + 1)) >= T) return;
   constexpr int K4 = 6, C = 768;
   const float4* xr4 = reinterpret_cast<const float4*>(cnd + (size_t)row * C);
   float4 xv[K4];
@@ -557,28 +554,21 @@ lnToCond4K(const float* __restrict__ cnd, TH* __restrict__ yAll, int T, int rows
   #pragma unroll
   for (int o = 16; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
   float inv = rsqrtf(var / C + 1e-5f);
+  const float4* sc4 = reinterpret_cast<const float4*>(scale + (size_t)l * C);
+  const float4* of4 = offset ? reinterpret_cast<const float4*>(offset + (size_t)l * C) : nullptr;
+  TH* yr = y + ((size_t)l * (size_t)rows + (size_t)row) * C;
   #pragma unroll
   for (int k = 0; k < K4; ++k) {
-    xv[k] = make_float4((xv[k].x - mean) * inv, (xv[k].y - mean) * inv,
-                        (xv[k].z - mean) * inv, (xv[k].w - mean) * inv);
-  }
-  #pragma unroll
-  for (int m = 0; m < 4; ++m) {
-    if ((m & 1) && rLocal >= T) continue;
-    const float4* sc4 = reinterpret_cast<const float4*>(tab.scale[m] + (size_t)l * C);
-    const float4* of4 = tab.offset[m] ? reinterpret_cast<const float4*>(tab.offset[m] + (size_t)l * C) : nullptr;
-    TH* yr = yAll + ((size_t)(m * (int)gridDim.y + l) * (size_t)rows + (size_t)row) * C;
-    #pragma unroll
-    for (int k = 0; k < K4; ++k) {
-      int c4 = k * 32 + lane;
-      float4 sv = __ldg(sc4 + c4);
-      float4 ov = of4 ? __ldg(of4 + c4) : make_float4(0.f, 0.f, 0.f, 0.f);
-      storeVec4<TH>(yr, c4,
-                    siluF(xv[k].x * sv.x + ov.x),
-                    siluF(xv[k].y * sv.y + ov.y),
-                    siluF(xv[k].z * sv.z + ov.z),
-                    siluF(xv[k].w * sv.w + ov.w));
-    }
+    float4 nv = make_float4((xv[k].x - mean) * inv, (xv[k].y - mean) * inv,
+                            (xv[k].z - mean) * inv, (xv[k].w - mean) * inv);
+    int c4 = k * 32 + lane;
+    float4 sv = __ldg(sc4 + c4);
+    float4 ov = of4 ? __ldg(of4 + c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+    storeVec4<TH>(yr, c4,
+                  siluF(nv.x * sv.x + ov.x),
+                  siluF(nv.y * sv.y + ov.y),
+                  siluF(nv.z * sv.z + ov.z),
+                  siluF(nv.w * sv.w + ov.w));
   }
 }
 #else
