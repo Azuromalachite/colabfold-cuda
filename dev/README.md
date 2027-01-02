@@ -511,7 +511,17 @@ position    n      span   prod free   gain   reader free   gain   prod crit
 ```
 
 The limiting side inverts completely in the first four slots. `--block N` groups by position
-within each repeat to show this; read it alongside the pooled table, never instead of it. Those
+within each repeat to show this; read it alongside the pooled table, never instead of it.
+
+`--fragility` asks the related question: would the same side finish last if every launch offset
+were zero? It separates two cases that look identical in the ceiling table:
+
+```
+1,400 tokens   producer last 366/416 (88%) as launched, 112/416 (27%) at s=0
+                 -> the limiting side is set by launch order, not the durations
+  400 tokens   producer last 499/520 (96%) as launched, 499/520 (96%) at s=0
+                 -> the limiting side survives the offsets going away
+``` Those
 positions are also the ones a scheduling change moves, so a split change that improves the
 producer while shifting the launch offset can look like a win in the producer's column while
 making the real critical side worse.

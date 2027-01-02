@@ -45,6 +45,9 @@ def main():
     ap.add_argument("--scale", type=float, default=0.9,
                     help="factor applied to BOTH sides for the symmetric column (default 0.9)")
     ap.add_argument("--group", default="tokens", help="column to group rows by (default tokens)")
+    ap.add_argument("--fragility", action="store_true",
+                    help="also report which side would finish last if every launch offset were "
+                         "zero, to show how much the current answer rests on launch order")
     ap.add_argument("--block", type=int, metavar="N",
                     help="ignore --group; treat rows as repeats of N positions and group by "
                          "position within the block, to expose a ceiling concentrated at a few "
@@ -112,6 +115,22 @@ def main():
         crit = sum(1 for _, o, r, p in g if o + p > r) / len(g) * 100
         print(f"{str(k):>{w}} {len(g):>5} {sp:>12.0f} {ov:>7.1f}% {pf:>12.0f} {(sp-pf)/sp*100:>5.1f}% "
               f"{rf:>12.0f} {(sp-rf)/sp*100:>5.1f}% {bo:>12.0f} {(sp-bo)/sp*100:>5.1f}% {crit:>8.0f}%")
+
+    if a.fragility:
+        # The offsets, not the durations, can be what keeps a side off the critical path.
+        # A scheduling change perturbs s, so a result that depends on it is fragile.
+        now = sum(1 for _, o, r, p in parsed if o + p > r)
+        at0 = sum(1 for _, o, r, p in parsed if p > r)
+        n = len(parsed)
+        print(f"\nFragility: producer finishes last in {now}/{n} ({now/n*100:.0f}%) as launched, "
+              f"{at0}/{n} ({at0/n*100:.0f}%) if every offset were zero.")
+        moved = abs(now - at0) / n * 100
+        print("  The limiting side is set by launch order, not by the durations."
+              if moved >= 20 else
+              "  The limiting side survives the offsets going away.")
+        if moved >= 20:
+            print("  Report the offsets alongside any scheduling result: a change that improves one"
+                  "\n  side while shifting them can look like a win in that side's column alone.")
 
     serial = [(r + p) / span(o, r, p) for _, o, r, p in parsed if span(o, r, p) > 0]
     print(f"\nA serial model overestimates the span by a median "
