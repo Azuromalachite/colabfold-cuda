@@ -1413,7 +1413,10 @@ inline void launchLinear(const PackedW* pw, const half* x16, int8_t* x8, float* 
   // Straggler-aware tile selection across 128x128 (8w, occ=2), 128x64 (4w, occ=3/2), and 64x64 (4w, occ=4/3).
   const int sms = smCount();
   float c128, c128x64, c64;
-  if (useOccTail80(rows, sms)) {
+  // A100: the old cost also picks the faster Out and Down tiles beyond
+  // the first wave, notably 128x64 instead of 128x128 at 4609..5760 rows.
+  const bool keepLinear = sms == 108 && N == 768 && (K == 768 || K == 1536);
+  if (useOccTail80(rows, sms) && !keepLinear) {
     // Penalize 128x64 (2x A traffic, 12w/SM vs 16w/SM, AI=42.7 vs 64) and 64x64 (2x A + 2x B, AI=32)
     // using real SM occupancy full-wave + partial-tail timing so smaller tiles only win on real SM starvation.
     c128 = occTailCost(rows, N, sms, 128, 128, 2, 1.00f, 0.82f);
