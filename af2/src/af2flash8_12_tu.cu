@@ -911,6 +911,12 @@ bool readyRR6(int cc) {
   const int devCc = major * 10 + minor;
   if (devCc != 120 && devCc != 121) return false;
   if ((size_t)maxSmem < SMEM_RR6) return false;
+  if constexpr (RR6_AUTO) {
+    if (cc != 120 || devCc != 120) return false;
+    int sms = 0;
+    if (!af2grid12::checked(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev)) ||
+        sms != 188) return false;
+  }
   cudaFuncAttributes attr{};
   if (!af2grid12::checked(cudaFuncGetAttributes(&attr, af2Flash8_RR6ProbeK)) ||
       attr.maxThreadsPerBlock != 32 || (attr.ptxVersion != 120 && attr.ptxVersion != 121)) return false;
