@@ -733,7 +733,7 @@ static int foldMain(int argc, char** argv) {
     trans_wide_ada::setModel(ownModelName());
 #endif
 #if LF_GLU256_80
-    if (fast) glu256_80::prepare();
+    if (fast) glu256_80::prepare(ownModelName());
 #endif
 #if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
     if (fast) triwa::prepareModel();
