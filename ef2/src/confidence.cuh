@@ -717,7 +717,17 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     // pair, else in the parked pair's own pinned buffer once read (an f32 residual pinned of its own was 6.3 s of a
     // 2,964-token fold on 40 GB, 9 GB of pinning)
     const bool kept = z16Kept != nullptr;
-    B16* stack = kept && !keepPair ? z16Kept : dallocT<B16>(P * C);
+    B16* ownedStack = nullptr; B16* ownedResid = nullptr;
+    struct Conf16Guard {
+      B16*& s; B16*& r;
+      ~Conf16Guard() noexcept {
+        PAIR16 = false;
+        if (s || r) (void)cudaStreamSynchronize(STREAM);
+        if (r) { (void)cudaFree(r); r = nullptr; }
+        if (s) { (void)cudaFree(s); s = nullptr; }
+      }
+    } conf16Guard{ownedStack, ownedResid};
+    B16* stack = kept && !keepPair ? z16Kept : (ownedStack = dallocT<B16>(P * C));
     // the head's input rows [p0, p0 + n) into zc (f32): the trunk pair's rows normalised, the single and bond terms, the
     // outer product and the distance embedding. Read from the trunk pair on the device, else from its parked copy
     // Before the outer product, prodc can hold either the BF16 source of the fused norm or
@@ -748,7 +758,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
       ef2ToBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(zc, stack + p0 * C, n * C);
     }
     releaseScratch({ "cf.zc", "cf.prodc" });
-    B16* resid = keepPair ? nullptr : kept ? dallocT<B16>(P * C) : reinterpret_cast<B16*>(PARK_HOST);
+    B16* resid = keepPair ? nullptr : kept ? (ownedResid = dallocT<B16>(P * C)) : reinterpret_cast<B16*>(PARK_HOST);
     if (resid) CK(cudaMemcpyAsync(resid, stack, P * C * 2, cudaMemcpyDefault, STREAM));
     float* mask = scratch<float>("trunk.mask", P);
     fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);
@@ -825,14 +835,18 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
       if (streamPae) reducePaeChunk(paeChunk, tmChunk, tmIChunk, (int)(p0 / T), (int)(n / T));
     }
     CK(cudaStreamSynchronize(STREAM));
-    if (keepPair) CK(cudaFree(stack));          // (the trunk pair untouched: the caller's)
-    else if (kept) CK(cudaFree(resid));         // (a kept pair is the caller's, freed with z)
-    else CK(cudaFree(stack));
+    if (ownedResid) { CK(cudaFree(ownedResid)); ownedResid = nullptr; }
+    if (ownedStack) { CK(cudaFree(ownedStack)); ownedStack = nullptr; }
     releaseScratch({ "cf.zc", "cf.xn", "cf.scoreRows", "cf.prodc",
                      "cf.paeRows", "cf.tmRows1", "cf.tmInterfaceRows" });
     if (streamPae) paeDone = true;
   }
-  float* z = shared ? shared->pair : !zTrunk ? nullptr : inPlace ? const_cast<float*>(zTrunk) : dalloc(P * C);
+  float* ownedZ = (!shared && zTrunk && !inPlace) ? dalloc(P * C) : nullptr;
+  struct OwnedZGuard {
+    float*& p;
+    ~OwnedZGuard() noexcept { PAIR16 = false; if (p) { (void)cudaStreamSynchronize(STREAM); (void)cudaFree(p); p = nullptr; } }
+  } ownedZGuard{ownedZ};
+  float* z = shared ? shared->pair : !zTrunk ? nullptr : inPlace ? const_cast<float*>(zTrunk) : ownedZ;
   if (zTrunk) {
   float* base = shared ? const_cast<float*>(zTrunk) : z;
   size_t chunk = std::min<size_t>(P, ((size_t)64 << 20) / (4 * (size_t)C));
@@ -1039,7 +1053,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     checkOracle("confidence PAE logits", paeL, P * pb, "o/conf/pae_logits");
     if (M.has("o/conf/ptm")) printf("  pTM %.6f against the oracle's %.6f\n", out.ptm, M.f("o/conf/ptm")[0]);
   }
-  if (z && !inPlace) CK(cudaFree(z));
+  if (ownedZ) { CK(cudaFree(ownedZ)); ownedZ = nullptr; }
   return out;
 }
 
