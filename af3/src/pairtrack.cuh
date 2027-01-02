@@ -5209,7 +5209,7 @@ struct GridJoinState {
 inline LF_TLS GridJoinState GRID_JOIN;
 
 #ifndef LF_GRID90_STREAM_WHOLE_MODELS
-#define LF_GRID90_STREAM_WHOLE_MODELS 0   // Hopper --fp8 --approx=2 only. 1 Mol-1, 2 OpenDDE.
+#define LF_GRID90_STREAM_WHOLE_MODELS 1   // Hopper --fp8 --approx=2 only. 1 Mol-1 (on: whole-fold −17.1% at 2,200 tokens, peak 66.2 -> 76.7 GB), 2 OpenDDE.
 #endif
 #if LF_GRID90_STREAM_WHOLE_MODELS
 inline LF_TLS bool GRID90_STREAM_WHOLE_MODEL = false;
