@@ -1715,6 +1715,9 @@ toutTin80V2K(const __nv_bfloat16* __restrict__ prod,
   const size_t pM0 = pairAt(row0 + lr0), pM1 = pairAt(row0 + lr1);
   const float m0 = pM0 != SIZE_MAX ? (mask ? mask[pM0] : 1.f) : 0.f;
   const float m1 = pM1 != SIZE_MAX ? (mask ? mask[pM1] : 1.f) : 0.f;
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+  uint32_t nfAcc = 0u;
+#endif
   for (int it = 0; it < steps; ++it) {
     const int st = (it & 1) ^ 1;
     cpWait<0>();
@@ -1766,14 +1769,17 @@ toutTin80V2K(const __nv_bfloat16* __restrict__ prod,
         const size_t at = (size_t)chGlob * cs + row0 + r8;
         const uint4 va = *reinterpret_cast<const uint4*>(Ta + ch0 * LDT + r8);
         const uint4 vb = *reinterpret_cast<const uint4*>(Tb + ch0 * LDT + r8);
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+        // Keep 128-bit coalesced STG.E.128 (reading .x/.y/.z/.w after operator= scalarizes under -O1).
+        asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(aIn + at), "r"(va.x), "r"(va.y), "r"(va.z), "r"(va.w) : "memory");
+        asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(bIn + at), "r"(vb.x), "r"(vb.y), "r"(vb.z), "r"(vb.w) : "memory");
+        // Branchless per-bf16-lane exp==0xff check (zero carry across halves since bit 15 of masked word is 0).
+        auto badP = [](uint32_t u) { return ((u & 0x7f807f80u) + 0x00800080u) & 0x80008000u; };
+        nfAcc |= badP(va.x) | badP(va.y) | badP(va.z) | badP(va.w) |
+                 badP(vb.x) | badP(vb.y) | badP(vb.z) | badP(vb.w);
+#else
         *reinterpret_cast<uint4*>(aIn + at) = va;
         *reinterpret_cast<uint4*>(bIn + at) = vb;
-#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
-        if (ovf) {
-          auto badU = [](uint32_t u) { return ((u & 0x7f80u) == 0x7f80u) || (((u >> 16) & 0x7f80u) == 0x7f80u); };
-          if (badU(va.x) || badU(va.y) || badU(va.z) || badU(va.w) ||
-              badU(vb.x) || badU(vb.y) || badU(vb.z) || badU(vb.w)) atomicExch(ovf, 1u);
-        }
 #endif
       }
     } else {
@@ -1801,6 +1807,9 @@ toutTin80V2K(const __nv_bfloat16* __restrict__ prod,
       }
     }
   }
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+  if (ovf && nfAcc) atomicExch(ovf, 1u);
+#endif
 #endif
 }
 #else

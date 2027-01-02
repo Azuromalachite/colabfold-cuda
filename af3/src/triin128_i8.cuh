@@ -382,6 +382,9 @@ triIn128Stream80K(const PT* __restrict__ pair, const float* __restrict__ mask,
   const float* wScaleBase = reinterpret_cast<const float*>(packedW + W_BYTES);
   const int sChl = lane >> 1, sR8 = (lane & 1) * 8;
   const int c8 = (lane & 3) * 8, rL = lane >> 2;
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+  uint32_t nfAcc = 0u;
+#endif
 
   for (int ti = 0; ti < totalTiles; ++ti) {
     int acc[2][8][4];
@@ -459,14 +462,17 @@ triIn128Stream80K(const PT* __restrict__ pair, const float* __restrict__ mask,
           const size_t at = (size_t)(t * 16 + sChl) * cs + q;
           const uint4 va = *reinterpret_cast<const uint4*>(Ta + sChl * LDT + sR8);
           const uint4 vb = *reinterpret_cast<const uint4*>(Tb + sChl * LDT + sR8);
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+          // Keep 128-bit coalesced STG.E.128 (reading .x/.y/.z/.w after operator= scalarizes under -O1).
+          asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(a + at), "r"(va.x), "r"(va.y), "r"(va.z), "r"(va.w) : "memory");
+          asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(b + at), "r"(vb.x), "r"(vb.y), "r"(vb.z), "r"(vb.w) : "memory");
+          // Branchless per-bf16-lane exp==0xff check (zero carry across halves since bit 15 of masked word is 0).
+          auto badP = [](uint32_t u) { return ((u & 0x7f807f80u) + 0x00800080u) & 0x80008000u; };
+          nfAcc |= badP(va.x) | badP(va.y) | badP(va.z) | badP(va.w) |
+                   badP(vb.x) | badP(vb.y) | badP(vb.z) | badP(vb.w);
+#else
           *reinterpret_cast<uint4*>(a + at) = va;
           *reinterpret_cast<uint4*>(b + at) = vb;
-#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
-          if (ovf) {
-            auto badU = [](uint32_t u) { return ((u & 0x7f80u) == 0x7f80u) || (((u >> 16) & 0x7f80u) == 0x7f80u); };
-            if (badU(va.x) || badU(va.y) || badU(va.z) || badU(va.w) ||
-                badU(vb.x) || badU(vb.y) || badU(vb.z) || badU(vb.w)) atomicExch(ovf, 1u);
-          }
 #endif
         }
         if (mt == 0) __syncwarp();
@@ -504,6 +510,9 @@ triIn128Stream80K(const PT* __restrict__ pair, const float* __restrict__ mask,
       }
     }
   }
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+  if (ovf && nfAcc) atomicExch(ovf, 1u);
+#endif
   ti128_cpWait<0>();
 #else
   (void)pair; (void)mask; (void)sc; (void)of; (void)packedW; (void)a; (void)b; (void)t2;

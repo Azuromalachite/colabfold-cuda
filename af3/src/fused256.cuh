@@ -1396,6 +1396,9 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     size_t pr0 = pairOf(row0 + lr0), pr1 = pairOf(row0 + lr1);
     m0[mt] = pr0 != SIZE_MAX ? (mask ? mask[pr0] : 1.f) : 0.f; m1[mt] = pr1 != SIZE_MAX ? (mask ? mask[pr1] : 1.f) : 0.f;
   }
+#if LF_TRIM16_SM89 && defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+  uint32_t nfAcc = 0u;
+#endif
   for (int it = 0; it < steps; ++it) {
     const int j = stepOf(it), st = it & 1;
     bool gating = j >= abSteps;
@@ -1619,16 +1622,17 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
           using V8 = std::conditional_t<sizeof(TA) == 1, uint2, uint4>;
 #if LF_TRIM16_SM89 && defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
           if constexpr (std::is_same_v<TA, __nv_bfloat16>) {
-            auto badU = [](uint32_t u) { return ((u & 0x7f80u) == 0x7f80u) || (((u >> 16) & 0x7f80u) == 0x7f80u); };
+            // Keep 128-bit coalesced STG.E.128 + branchless hoisted nfAcc check (reading .x/.y/.z/.w after operator= scalarizes under -O1).
+            auto badP = [](uint32_t u) { return ((u & 0x7f807f80u) + 0x00800080u) & 0x80008000u; };
             if (a) {
               const uint4 va = *reinterpret_cast<const uint4*>(Ta + ch * LDT + r8);
-              *reinterpret_cast<uint4*>(a + at) = va;
-              if (pvOvf && (badU(va.x) || badU(va.y) || badU(va.z) || badU(va.w))) atomicExch(pvOvf, 1u);
+              asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(a + at), "r"(va.x), "r"(va.y), "r"(va.z), "r"(va.w) : "memory");
+              nfAcc |= badP(va.x) | badP(va.y) | badP(va.z) | badP(va.w);
             }
             if (b) {
               const uint4 vb = *reinterpret_cast<const uint4*>(Tb + ch * LDT + r8);
-              *reinterpret_cast<uint4*>(b + at) = vb;
-              if (pvOvf && (badU(vb.x) || badU(vb.y) || badU(vb.z) || badU(vb.w))) atomicExch(pvOvf, 1u);
+              asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(b + at), "r"(vb.x), "r"(vb.y), "r"(vb.z), "r"(vb.w) : "memory");
+              nfAcc |= badP(vb.x) | badP(vb.y) | badP(vb.z) | badP(vb.w);
             }
           } else {
             if (a) *reinterpret_cast<V8*>(a + at) = *reinterpret_cast<const V8*>(Ta + ch * LDT + r8);
@@ -1646,6 +1650,11 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     __syncthreads();
 #endif                                                                         // last read before this step's barrier)
   }
+#if LF_TRIM16_SM89 && defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+  if constexpr (std::is_same_v<TA, __nv_bfloat16>) {
+    if (pvOvf && nfAcc) atomicExch(pvOvf, 1u);
+  }
+#endif
 }
 #else
 ;
