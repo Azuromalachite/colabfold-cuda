@@ -112,8 +112,8 @@ inline bool eligibleBase(int cc, bool fp8Ok, bool approx, bool denoiser16,
 // The requested sample count belongs to the job and never enters the model cache.
 inline LF_TLS bool NORES_JOB = false;
 inline bool approxFfwOnly(bool approx) {
-  return LF_DIFF_E8 && approx && proc().fp8Asked && proc().approx == 2 && !sparseAllowed() &&
-         DIFF_E8_ADA_MODEL && ccOf() == 89 && M.flag("diffusion.transformer.noResidual");
+  return LF_DIFF_E8 && approx && proc().approx == 2 && !sparseAllowed() &&
+         DIFF_E8_ADA_MODEL && ccOf() == 89 && jobUses8Bit() && M.flag("diffusion.transformer.noResidual");
 }
 #endif
 

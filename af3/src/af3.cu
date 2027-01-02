@@ -1024,8 +1024,8 @@ static int foldMain(int argc, char** argv) {
 #if LF_FG2R64_L2_SM12 == 1 || LF_FG2R64_L2_SM12 == 2
     // Reset on every job, including unnamed bundles and the next request in a server.
     const bool fg64Model = LF_FG2R64_L2_SM12 == 1 ? m == "chai1" : m == "intellifold2";
-    fg2r64l2::JOB_HEADS = fg64Model && launchWorld == 1 && fast && !proc().f32 && proc().fp8Asked &&
-                          !proc().noFp8 && proc().approx == 2 && !sparseAllowed() && ccOf() == 120 && gemm16Sms() == 188
+    fg2r64l2::JOB_HEADS = fg64Model && launchWorld == 1 && fast && proc().approx == 2 && !sparseAllowed() &&
+                          ccOf() == 120 && gemm16Sms() == 188 && jobUses8Bit()
                               ? (LF_FG2R64_L2_SM12 == 1 ? 4 : 8) : 0;
 #endif
 #if LF_TRI_NATIVE32 == 2 || LF_DIFF_NATIVE48 == 2
@@ -1041,20 +1041,19 @@ static int foldMain(int argc, char** argv) {
     th16_sm86::r8 = m == "openbind0" && proc().noFp8 && proc().approx == 2 && ccOf() == 86 && gemm16Sms() == 82;
 #endif
 #if LF_ORBIT_AGG90 && !defined(LF_BUILD_NO_H90_ATTN)
-    orbit90::model = m == "openbind0" && proc().fp8Asked && fp8Asked90() && approxAllowed(2);
+    orbit90::model = m == "openbind0" && fp8Asked90() && approxAllowed(2);
 #endif
 #if LF_OB0_CONF16
     OB0_CONF16_MODEL = m == "openbind0";
 #endif
 #if LF_GINW90_BIAS_RES
-    ginw90::BIAS_RES_MODEL = m == "mol1" && proc().fp8Asked && fp8Asked90() &&
+    ginw90::BIAS_RES_MODEL = m == "mol1" && fp8Asked90() &&
                              approxAllowed(2) && !sparseAllowed();
 #endif
 #if LF_GRID90_STREAM_WHOLE_MODELS == 4
     // Assign on every job, including a model or precision change on a server.
     GRID90_STREAM_WHOLE_MODEL = m == "mol1" && launchWorld == 1 && fast &&
-        proc().fp8Asked && !proc().noFp8 && !proc().f32 && proc().approx == 2 &&
-        !sparseAllowed() && ccOf() == 90 && fp8Asked90();
+        proc().approx == 2 && !sparseAllowed() && ccOf() == 90 && jobUses8Bit();
 #elif LF_GRID90_STREAM_WHOLE_MODELS
     const int streamBit = m == "mol1" ? 1 : m == "opendde" ? 2 : 0;
     GRID90_STREAM_WHOLE_MODEL = (LF_GRID90_STREAM_WHOLE_MODELS & streamBit) != 0;
@@ -1143,18 +1142,17 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_SPEC_PICARD_DIFF == 2
     // The sampler sees a slice. A singleton tail of a larger job must stay on the original path.
-    spec_picard::SCORED_JOB = m == "boltz2" && !many && launchWorld == 1 && fast && proc().fp8Asked && !proc().noFp8 && !proc().f32 &&
-                              proc().approx == 2 && !sparseAllowed() && ccOf() == 120 && gemm16Sms() == 188 && fp8Tensor();
+    spec_picard::SCORED_JOB = m == "boltz2" && !many && launchWorld == 1 && fast && proc().approx == 2 &&
+                              !sparseAllowed() && ccOf() == 120 && gemm16Sms() == 188 && jobUses8Bit();
 #endif
 #if LF_DDE_UNLOCK_SM12 || LF_WIDE_F8L128_SM12
     // Keep standalone experiments and OpenDDE-v2 on the RTX PRO 6000.
     // R checked the combined switch for Protenix-2 and OpenDDE on the RTX 5090.
-    const bool wideF8Job = launchWorld == 1 && fast && proc().fp8Asked && !proc().noFp8 && !proc().f32 &&
-                           proc().approx == 2 && !sparseAllowed() && ccOf() == 120 &&
+    const bool wideF8Job = launchWorld == 1 && fast && proc().approx == 2 && !sparseAllowed() && ccOf() == 120 &&
                            (gemm16Sms() == 188 ||
                             (gemm16Sms() == 170 && (((LF_WIDE_F8_5090_BITS & 1) && m == "protenix2") ||
                                                   ((LF_WIDE_F8_5090_BITS & 2) && m == "opendde")))) &&
-                           fp8Tensor();
+                           jobUses8Bit();
 #endif
 #if LF_DDE_UNLOCK_SM12
     const bool ddeWide = wideF8Job && (((LF_DDE_UNLOCK_SM12 & 1) && m == "opendde") ||
@@ -1218,11 +1216,11 @@ static int foldMain(int argc, char** argv) {
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
     NV4_C512_MODEL = m == "intellifold2" && ccOf() == 120 && gemm16Sms() == 170;
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
-    // R21 compared the dense, explicit 8-bit mode. Use MPFA's own card
+    // R21 compared the dense 8-bit mode. Use MPFA's own card
     // check before enabling the other four paths on the workstation.
     mpfa12::PRO188_ON = LF_IF2_PRO188_SM12 && m == "intellifold2" && ccOf() == 120 && !NV4_C512_MODEL &&
-                        (!LF_IF2_R21_DEFAULT || (proc().fp8Asked && !proc().f32 && proc().approx == 2 &&
-                         !sparseAllowed() && lfmath::allowApprox() && fp8Tensor())) &&
+                        (!LF_IF2_R21_DEFAULT || (proc().approx == 2 && !sparseAllowed() &&
+                         lfmath::allowApprox() && jobUses8Bit())) &&
                         mpfa12::geforce12(STREAM, /*workstationOnly=*/true);
     NV4_C512_MODEL = NV4_C512_MODEL || mpfa12::PRO188_ON;
 #endif
@@ -1341,7 +1339,7 @@ static int foldMain(int argc, char** argv) {
     fl90::PV8_E5_MODEL = m == "openbind0" || ((m == "boltz2" || m == "rosettafold3" || (LF_MOL1_PV8_E5 && m == "mol1")) && lfmath::allowApprox());   // (FoldBench, six seeds each: FASTER.md)
 #if LF_P2_PV8_E5
     // Keep the gated path independent of the other model and pass selectors.
-    fl90::PV8_E5_P2_DENSE = m == "protenix2" && proc().fp8Asked && fp8Asked90() &&
+    fl90::PV8_E5_P2_DENSE = m == "protenix2" && fp8Asked90() &&
                              approxAllowed(2) && !sparseAllowed();
 #endif
 #if LF_P2_BHINT16
@@ -2401,7 +2399,7 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_B2_VG8_REUSE
     t.vg8 = {};
-    t.vg8.enabled = fixedB2 && proc().fp8Asked && fp8Asked90();
+    t.vg8.enabled = fixedB2 && fp8Asked90();
 #endif
 #endif
 #if LF_MOL1_NARROW_INPLACE && !defined(LF_SCRATCH_PROOF)

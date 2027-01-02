@@ -2971,6 +2971,15 @@ inline bool fp8Asked90() {               // (the process's answer, which a stati
   static const bool on = (proc().fp8Asked || proc().hopper8) && !proc().noFp8 && !proc().f32 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
   return on;
 }
+// The job's 8-bit mode, including card defaults. Keep the loaded-image checks
+// and Ampere's explicit request in the backends. Individual phases can still
+// run in 16 bits (including an overflow retry).
+inline bool jobUses8Bit() {
+  const int cc = ccOf();
+  if (cc == 90) return fp8Asked90();
+  if (cc >= 89) return fp8Tensor();
+  return int8Asked();
+}
 // Diagnostic: the OpenBind-0 confidence head alone in 16 bits under --fp8 on Hopper.
 // Keep fp8Asked90() process-wide. A server can change models, and a later seed
 // in the same job goes back to the 8-bit trunk after confidence.
