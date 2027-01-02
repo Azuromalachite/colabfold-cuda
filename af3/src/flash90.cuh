@@ -6,6 +6,7 @@
 #include "seer_meta.cuh"
 #include "flash90_sp_128.h"
 #include "q16bytes.h"
+#include "chai_gin256_flags.h"
 #include "hacc.h"
 #include "flash90_long.h"
 
@@ -3325,22 +3326,18 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                             { (uint64_t)3 * W * 2, (uint64_t)rowS3 * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_NONE,
                             CU_TENSOR_MAP_L2_PROMOTION_NONE);
             q.qk32 = true;
-          } else {
+          } else
+#endif
+          {
             q.mq = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
                            { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_128B,
                            CU_TENSOR_MAP_L2_PROMOTION_NONE);
-            q.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
-                           { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_NONE,
-                           CU_TENSOR_MAP_L2_PROMOTION_NONE);
+            if (!LF_CHAI_GIN256_QBYTES || !qBytes) {
+              q.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
+                             { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_NONE,
+                             CU_TENSOR_MAP_L2_PROMOTION_NONE);
+            }
           }
-#else
-          q.mq = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
-                         { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_128B,
-                         CU_TENSOR_MAP_L2_PROMOTION_NONE);
-          q.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
-                         { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_NONE,
-                         CU_TENSOR_MAP_L2_PROMOTION_NONE);
-#endif
           q.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                          { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B,
                          n <= 1024 ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_NONE);
@@ -3350,6 +3347,17 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           if (q.approx && !PV_HACC_OFF && !PV_HACC_HOLD) { q.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
 #endif
           const bool haccq = LF_FLASH64_PVHACC && q.approx && q.pvOvf != nullptr;
+#if LF_CHAI_GIN256_HACC && LF_CHAI_GIN256_QBYTES
+          if (qBytes) {
+#if LF_BILINEAR_QK_D32 != 0
+            if (qk32Attn) { fprintf(stderr, "flash90: D=64 Q_BYTES incompatible with QK32 (n=%d)\n", n); lfExit(1); }
+#endif
+            if (!haccq) { fprintf(stderr, "flash90: D=64 Q_BYTES requires HACC 2x2 (n=%d, r=%zu)\n", n, r); lfExit(1); }
+            q.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * rowS, { (uint64_t)8 * W, (uint64_t)n, r }, { (uint64_t)8 * W, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+            q.mg  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * rowS, { (uint64_t)8 * W, (uint64_t)n, r }, { (uint64_t)8 * W, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+            q.qPre = true; q.qBytes = true; qbg.ok = true;
+          }
+#endif
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER != 0
 #if LF_FL64_SEER_H8
           const bool d64SeerOk = (heads == 4 && haccq) || (heads == 8 && (haccq || (PV_HACC_REFUSED && !PV_HACC_HOLD)));
