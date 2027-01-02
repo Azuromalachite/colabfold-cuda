@@ -1162,8 +1162,11 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   int graphKinds = -1;
   static LF_TLS std::array<int, 6> lastShape{};
   const std::array<int, 6> shape{ t.L, t.N, t.E, t.T, templates, (int)multimer };
-  const int capturePass = warm || shape == lastShape ? 0 : 1;
-  if (!warm) lastShape = shape;
+  // Direct inputs advance MEM_GEN on every fold. Only a scratch give-back since the last
+  // completed job invalidates its warm shape. A failed job must never leave a warm hint.
+  static LF_TLS uint64_t lastScratchReleases = 0;
+  const int capturePass = warm || (shape == lastShape && SCRATCH_RELEASES == lastScratchReleases) ? 0 : 1;
+  if (!warm) lastShape = {};
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
   const char* replayEndsIn = nullptr;   // (the proof build's: a replay ends in the family its capture did, and the host sees none of it -
 #endif                                  // the heads' first buffer after it was a change of family, and the PAE logits were filled unread)
@@ -2198,6 +2201,12 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     printf("relaxed: %s  -> %s  (%.0f ms)\n", summary.c_str(), outRelaxed.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());
   }
   release();
+  // Sample after retiring per-job temporaries (including tmplheld.) so consecutive healthy
+  // requests can still capture after pass 0. Two-pass cold folds need not have built a graph.
+  if (!tight && graphs) {
+    lastShape = shape;
+    lastScratchReleases = SCRATCH_RELEASES;
+  }
   return 0;
 }
 
