@@ -510,6 +510,26 @@ and Protenix-2 evidently does not.
 and the flag is fine at width 256; near 1.6 A with a confident prediction and the concern was
 real. Until then this records a measurement, not a recommendation.
 
+Two attempts to find such a target failed, and both are worth recording:
+
+```
+ubiquitin, 76 aa    pLDDT 66.40   gridwa 0, grid16_80 0    RMSD 0.0000 A
+GFP, 238 aa         pLDDT 41.37   gridwa 0, grid16_80 209
+af2 slice, 394 aa   pLDDT 36.58   gridwa 102, grid16_80 209
+```
+
+Ubiquitin looks like the ideal control -- a confident prediction and a perfect `0.0000 A`
+between the arms -- and it is **worthless as a test of this flag**, because at 76 tokens
+neither kernel runs at all. A path that did not fire and a path that is bit-exact produce the
+same RMSD. Check the launch counts before reading anything into a zero.
+
+The deeper limit: every run here is **single-sequence**. `cf-af3` takes `--a3m` alignments, and
+Protenix-2 gives 36-41 pLDDT on everything fed to it without one, while Chai-1 reaches 81.7 on
+the same input. So the Protenix-2 structural numbers are measured in exactly the regime where
+any numerical change is amplified, and they describe how the model behaves without an alignment
+rather than how it behaves in use. The timing is less affected -- the kernels run either way --
+but the RMSD column should not be read as the flag's cost on a real job.
+
 ### A host-side gate leaves SASS identical, so launch counts are the only proof
 
 Two traps in one measurement. `build2.sh` passes `--incremental`, so the first `=2` build reused
