@@ -50,7 +50,9 @@ One RTX 4080 SUPER (80 SMs, 64 MB of L2, 16,376 MiB, 320 W, stock consumer Ada),
 
 Tokens above about 1,274 do not fit this card with OpenDDE, so 1,000 is the longest length measured in an ABBA. An earlier single-triplet screen on Batch 73 gave -5.4% at 1,200 tokens, with 51 of 57 files differing.
 
-**The 1,000-token files are not the parent's.** On the 4090 every paired call matched all files. Here the grid projection replaces a standalone normalisation and a cuBLAS FP16 GEMM, and the kernel is checked against that GEMM on a 128-SM card; this card's cuBLAS probably chooses another kernel. Against the parent, at 1,000 tokens and seed 1, the C-alpha RMSD after superposition is 0.020 to 0.026 Å over the five samples (largest single-residue shift 0.27 Å), mean pLDDT changes by at most 0.006, pTM stays 0.53, and the five ranking scores move by 1e-4 or less. The parent's own seed 1 against seed 2 differs by 1.1 to 2.9 Å. The parent is bit-deterministic against itself. At 400 tokens only the triangle kernel runs and the files are identical. There is no FoldBench result for OpenDDE here.
+**The 1,000-token files are not the parent's.** On the 4090 every paired call matched all files
+(measured at parent `fa6494dce`; see the recheck below -- this no longer holds past `8b9cae88e`
+for inputs that reach `ROW`/`COLUMN`). Here the grid projection replaces a standalone normalisation and a cuBLAS FP16 GEMM, and the kernel is checked against that GEMM on a 128-SM card; this card's cuBLAS probably chooses another kernel. Against the parent, at 1,000 tokens and seed 1, the C-alpha RMSD after superposition is 0.020 to 0.026 Å over the five samples (largest single-residue shift 0.27 Å), mean pLDDT changes by at most 0.006, pTM stays 0.53, and the five ranking scores move by 1e-4 or less. The parent's own seed 1 against seed 2 differs by 1.1 to 2.9 Å. The parent is bit-deterministic against itself. At 400 tokens only the triangle kernel runs and the files are identical. There is no FoldBench result for OpenDDE here.
 
 A resident server was checked: a 400-token job, a 1,000-token job, then the 400-token job again. Both 400-token jobs matched a cold fold byte for byte. `dev/check_ddeproj89.py` was not run: it compares complete files and would report the 1,000-token difference above.
 ## Independent recheck on CUDA 12.9: the timings hold, the file identity does not
@@ -132,6 +134,9 @@ input either side:
 faster tip    913 tok  differ             850 tok  byte-identical
 ```
 
+The bisect is closed at both ends: from `8b9cae88e` to B81 the only further change in this TU is
+the ldmatrix compiler clobber (PLUMB), so no commit between them can be contributing.
+
 The toolchain was ruled out first, and both attempts are recorded here so nobody repeats them:
 rebuilding on this note's exact `nvcc 12.8.93` with its exact cuBLAS `12.8.4.1` still differs at
 913 tokens. (For anyone swapping libraries: the binary carries an `RPATH`, so `LD_LIBRARY_PATH`
@@ -165,9 +170,16 @@ of things matched:
 + //   half rounding, using unified two-pass centered variance for all kinds (NAEV95).
 ```
 
-Two-pass centered variance avoids the catastrophic cancellation that `ss / C - mean * mean` needs
-`fmaxf(..., 0)` to paper over, so this is a trade of bit-identity against the reference kernels
-for accuracy, not a regression. Nothing here is broken.
+The originating change is [#1620](https://github.com/sokrypton/colabfold-cuda/pull/1620), which
+deliberately corrected cancellation in the fused `ROW` and `COLUMN` paths (PLUMB). The reference
+readers were not changed with it: the ordinary reader at `pairtrack.cuh:99` and the transposed
+reader still subtract the squared mean, while the triangle branches were already centered. The
+divergence is therefore expected and permanent for these two kinds, not a regression, and the
+centered calculation is the one to preserve.
+
+Which calculation is the more accurate is not settled by anything measured here. Two-pass centered
+variance avoids the cancellation that `ss / C - mean * mean` needs `fmaxf(..., 0)` to guard, and
+#1620 was made for that reason, but a differing output file on its own cannot rank the two.
 
 What is stale is one sentence. "On the 4090 every paired call matched all files" was measured at
 parent `fa6494dce`, 3,719 commits before this recheck, and no longer holds past `8b9cae88e` for
