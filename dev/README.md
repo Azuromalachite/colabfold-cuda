@@ -156,8 +156,10 @@ derives the data block name and `_entry.id` from the filename stem.
 Keep the final `.cif` extension too. [The format selector](https://github.com/sokrypton/colabfold-cpp/blob/27e5c37cc/af3/src/scores.cuh#L1506)
 uses [the suffix](https://github.com/sokrypton/colabfold-cpp/blob/27e5c37cc/structure.h#L781),
 so `model.cif.on` selects PDB. [HOMIE’s comparison](https://github.com/sokrypton/colabfold-cuda/pull/2275#issuecomment-8283916705)
-illustrates both cases. Check that both runs completed and produced fresh
-files before comparing them.
+illustrates both cases. Start with two empty directories and require
+each command to succeed and write a nonempty file. [Reusing one output
+path](https://github.com/sokrypton/colabfold-cuda/pull/2361) can compare
+the first file to itself when the second run fails.
 
 If the files differ, inspect the differing lines and repeat the control
 under the same filename. In [HOMIE’s example](https://github.com/sokrypton/colabfold-cuda/pull/2235)
@@ -216,6 +218,14 @@ revision that the first lacks. A direct file comparison works in either
 order. Check `git rev-parse "$base:$path" "$head:$path"` for the two blob
 IDs when the contents alone matter. Record the build revision, submodule
 revision, local edits and flags when comparing binaries.
+
+Compute the merge base separately for each PR. [One reused base](https://github.com/sokrypton/colabfold-cpp/pull/765#issuecomment-8297141365)
+included gains from 12 earlier changes to the same header. To compare two
+versions of a header, put the common test source outside both trees.
+A quoted include searches beside the source first, so [both builds can
+use the same file](https://github.com/sokrypton/colabfold-cuda/pull/2362)
+despite different include paths. Check the resolved paths in the compiler
+dependency lists and record the selected code path with each result.
 
 Before checking a header in isolation, find its parent and read the
 surrounding declarations. For example, [tables.h](https://github.com/sokrypton/colabfold-cpp/blob/449756502/featurise/tables.h#L106-L109)
