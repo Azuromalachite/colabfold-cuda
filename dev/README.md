@@ -125,6 +125,13 @@ one reached 64.0 ms and none reached 77 ms. The pooled median was 62.7 ms.
 Two of 165 calls (1.2%) reached 77 ms. That fraction describes this sample.
 The cause and long-run frequency remain unknown.
 
+Report whole-run time alongside the changed stage and its share of the
+baseline. In [HOMIE’s measurements](https://github.com/sokrypton/colabfold-cuda/pull/2356)
+the stage took 35.2% of one run and 19.6% of another. Saving 11% of the
+first stage time and 18% of the second would save about 3.9% and 3.5%
+overall if all other work stayed fixed. Measure the remainder too. Use
+the same timer boundaries and settings when comparing cards.
+
 Record the UTC start, GPU, power limit, model, input identity, token count,
 full flags and relevant environment settings. For each arm keep the CUDA
 and cpp revisions used at build time, any local changes, the build options
@@ -156,6 +163,13 @@ If the files differ, inspect the differing lines and repeat the control
 under the same filename. In [HOMIE’s example](https://github.com/sokrypton/colabfold-cuda/pull/2235)
 all four changed lines out of 4,094 carried the entry ID. The control and
 both excluded models matched byte for byte with a common filename.
+
+Match outputs by input, seed and original sample index before comparing
+ranked files. Count each sample once even if the winner also appears
+under another filename. [A rounded confidence mean can agree while
+coordinates differ](https://github.com/sokrypton/colabfold-cuda/pull/2358).
+Match atom identities and align the structures to measure displacement.
+Use scores against references to decide whether quality changed.
 
 Track preparation and fold seeds separately. For AF3-family direct JSON
 jobs `--seed=N` sets both. Even with one value, `--seeds=N` sets the fold
@@ -202,6 +216,13 @@ revision that the first lacks. A direct file comparison works in either
 order. Check `git rev-parse "$base:$path" "$head:$path"` for the two blob
 IDs when the contents alone matter. Record the build revision, submodule
 revision, local edits and flags when comparing binaries.
+
+Before checking a header in isolation, find its parent and read the
+surrounding declarations. For example, [tables.h](https://github.com/sokrypton/colabfold-cpp/blob/449756502/featurise/tables.h#L106-L109)
+includes [dialect.h](https://github.com/sokrypton/colabfold-cpp/blob/449756502/featurise/dialect.h#L1-L9)
+inside `namespace lf` after `FamilyFlags`. Check this fragment through
+its parent. [A missing include guard](https://github.com/sokrypton/colabfold-cuda/pull/2353)
+alone cannot tell you which files are fragments.
 
 ### Can the check catch a wrong result?
 
