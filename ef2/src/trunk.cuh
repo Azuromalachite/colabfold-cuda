@@ -469,15 +469,19 @@ inline int tri8PadLp(int L, int Lp) {
 #if LF_EF2_LPPAD_SM12 != 0 && LF_EF2_LPPAD_SM12 != 1
 #error "LF_EF2_LPPAD_SM12 must be 0 or 1"
 #endif
+// One pitch for the memory estimate, both input planes, the gate and the product.
+// On cuBLASLt 13 the longer 32 mod 64 cases lost time when rounded up (#2385).
 inline int tri8Pad120(int lp16) {
+#if LF_EF2_LPPAD_SM12 && !LF_EF2_PROD8_SM12
+  if (lp16 < 800 || lp16 > 2048) return lp16;
   static const bool on = [] {
     const size_t v = cublasLtGetVersion();
-    return LF_EF2_LPPAD_SM12 && !LF_EF2_PROD8_SM12 && ccOf() == 120 &&
-           tri90::smCount() >= 188 && v >= 130000 && v < 140000;
+    return ccOf() == 120 && tri90::smCount() >= 188 && v >= 130000 && v < 140000;
   }();
   if (!on) return lp16;
-  if (lp16 >= 800 && lp16 <= 1408) return (lp16 + 31) & ~31;
-  if (lp16 > 1408 && lp16 <= 2048 && (lp16 & 63) != 32) return (lp16 + 63) & ~63;
+  if (lp16 <= 1408) return (lp16 + 31) & ~31;
+  if ((lp16 & 63) != 32) return (lp16 + 63) & ~63;
+#endif
   return lp16;
 }
 struct Tri8 {
