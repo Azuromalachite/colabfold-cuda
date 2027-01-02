@@ -91,17 +91,26 @@ inline void lt8(int m, int n, int k, float alpha, const F8* A, const F8* B, floa
     int got = 0;
     const bool wsFirst = RFD4P_LT_WS_FIRST && hopperKernels();      // (measured on a Hopper alone)
     const size_t wsList[2] = {wsFirst ? ((size_t)32 << 20) : (size_t)0, wsFirst ? (size_t)0 : ((size_t)32 << 20)};
+    bool found = false;
     for (size_t ws : wsList) {
       got = 0;
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws));
-      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
-        pl.algo = res[0].algo;
-        pl.ws = res[0].workspaceSize;
-        break;
+      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 4, res, &got) != CUBLAS_STATUS_SUCCESS) continue;
+      for (int i = 0; i < got; ++i) {
+        if (res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize <= ws) {
+          pl.algo = res[i].algo;
+          pl.ws = res[i].workspaceSize;
+          found = true;
+          break;
+        }
       }
+      if (found) break;
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    if (!got) { fprintf(stderr, "rfd4p: no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); lfExit(1); }
+    if (!found) {
+      cublasLtMatmulDescDestroy(pl.op); cublasLtMatrixLayoutDestroy(pl.la); cublasLtMatrixLayoutDestroy(pl.lb); cublasLtMatrixLayoutDestroy(pl.lc); cublasLtMatrixLayoutDestroy(pl.ld);
+      fprintf(stderr, "rfd4p: no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); lfExit(1);
+    }
     it = plans.emplace(key, pl).first;
   }
   Plan& pl = it->second;
@@ -112,7 +121,7 @@ inline void lt8(int m, int n, int k, float alpha, const F8* A, const F8* B, floa
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, &am, sizeof am));
   }
   void* ws = pl.ws ? scratch<unsigned char>("rfd4p.lt8.ws", pl.ws) : nullptr;
-  CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, C, pl.lc, D, pl.ld, &pl.algo, ws, pl.ws, STREAM));
+  CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, beta == 0.f ? nullptr : C, pl.lc, D, pl.ld, &pl.algo, ws, pl.ws, STREAM));
 }
 
 // A weight [out][in] (f32 on the device) held e4m3 at 448 / max|W|; its bias as `T`. Made once a name.
@@ -226,9 +235,8 @@ inline void transitionFp8Run(const F8* norm8, half* z, const float* pairMask, si
   }
 #endif
   F8* h8 = h8Ext ? h8Ext : scratch<F8>("rfd4p.pu.h8", rows * (size_t)hidden);
-  half* cDummy = scratch<half>("rfd4p.pu.h8c", 8);     // (an e4m3 D's C must be its own buffer; beta 0 never reads it)
   const __nv_bfloat16* b1 = biasAs<__nv_bfloat16>(b1n);
-  lt8(hidden, (int)rows, P, w1.invS, w1.w, norm8, 0.f, cDummy, CUDA_R_16BF, h8, CUDA_R_8F_E4M3,
+  lt8(hidden, (int)rows, P, w1.invS, w1.w, norm8, 0.f, nullptr, CUDA_R_16BF, h8, CUDA_R_8F_E4M3,
       b1 ? CUBLASLT_EPILOGUE_RELU_BIAS : CUBLASLT_EPILOGUE_RELU, b1, CUDA_R_16BF, nullptr, H_SCALE);
   const half* b2 = biasAs<half>(b2n);
   const cublasLtEpilogue_t epi2 = b2 ? CUBLASLT_EPILOGUE_BIAS : CUBLASLT_EPILOGUE_DEFAULT;

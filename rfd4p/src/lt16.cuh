@@ -51,21 +51,30 @@ inline void ltH(int m, int n, int k, const half* A, const half* B, float beta, h
     CB(cublasLtMatrixLayoutCreate(&pl.ld, CUDA_R_16F, m, n, m));
     cublasLtMatmulPreference_t pref;
     CB(cublasLtMatmulPreferenceCreate(&pref));
-    cublasLtMatmulHeuristicResult_t res[1];
+    cublasLtMatmulHeuristicResult_t res[4];
     int got = 0;
+    bool found = false;
     const bool wsFirst = RFD4P_LT_WS_FIRST && hopperKernels();      // (measured on a Hopper alone)
     const size_t wsList[2] = {wsFirst ? ((size_t)32 << 20) : (size_t)0, wsFirst ? (size_t)0 : ((size_t)32 << 20)};
     for (size_t ws : wsList) {
       got = 0;
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws));
-      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.ld, pl.ld, pref, 1, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
-        pl.algo = res[0].algo;
-        pl.ws = res[0].workspaceSize;
-        break;
+      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.ld, pl.ld, pref, 4, res, &got) != CUBLAS_STATUS_SUCCESS) continue;
+      for (int i = 0; i < got; ++i) {
+        if (res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize <= ws) {
+          pl.algo = res[i].algo;
+          pl.ws = res[i].workspaceSize;
+          found = true;
+          break;
+        }
       }
+      if (found) break;
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    if (!got) { fprintf(stderr, "rfd4p: no cuBLASLt f16 algorithm for %d x %d x %d, epilogue %d\n", m, n, k, (int)epi); lfExit(1); }
+    if (!found) {
+      cublasLtMatmulDescDestroy(pl.op); cublasLtMatrixLayoutDestroy(pl.la); cublasLtMatrixLayoutDestroy(pl.lb); cublasLtMatrixLayoutDestroy(pl.ld);
+      fprintf(stderr, "rfd4p: no cuBLASLt f16 algorithm for %d x %d x %d, epilogue %d\n", m, n, k, (int)epi); lfExit(1);
+    }
     it = plans.emplace(key, pl).first;
   }
   Plan& pl = it->second;
