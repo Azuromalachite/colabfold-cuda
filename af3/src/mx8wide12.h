@@ -58,7 +58,7 @@
 #define LF_GOUT_MX8WIDE_HEADS_SM12 1 // 1: also fuse NH=16 lnNormHeadsK<256,4> epilogue off L2-hot pair (0-ULP)
 #endif
 #ifndef LF_MXFP8_WIDE_BM96_384_SM12
-#define LF_MXFP8_WIDE_BM96_384_SM12 0 // 1: extend 0-ULP BM=96 NW=12 1P + GoutWide fusion to C=384 (OpenDDE trunk & refiner; default OFF pending Linux ABBA)
+#define LF_MXFP8_WIDE_BM96_384_SM12 1 // 1: extend 0-ULP BM=96 NW=12 1P + GoutWide fusion to C=384 (OpenDDE trunk & refiner)
 #endif
 #if LF_MXFP8_WIDE_SM12
 #include "h90_api.h"
