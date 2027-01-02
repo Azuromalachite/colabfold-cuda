@@ -6,15 +6,7 @@
 // passed (round R36, seeds 680 to 691): Boltz-2, one sample, dense --fp8 --approx=2, cards with 188 SMs. Longer folds than
 // LF_SPEC_PICARD_MAX_N tokens keep the single steps under 2: the batch saves 8% below 200 tokens, 1% at 500 to 1,024 and nothing above.
 #pragma once
-#ifndef LF_SPEC_PICARD_DIFF
-#define LF_SPEC_PICARD_DIFF 2
-#endif
-#if LF_SPEC_PICARD_DIFF < 0 || LF_SPEC_PICARD_DIFF > 2
-#error "LF_SPEC_PICARD_DIFF must be 0, 1 or 2"
-#endif
-#ifndef LF_SPEC_PICARD_MAX_N
-#define LF_SPEC_PICARD_MAX_N 1024
-#endif
+#include "spec_picard_switch.h"
 #ifndef LF_SPEC_PICARD_DIFF_ENV
 #define LF_SPEC_PICARD_DIFF_ENV 0
 #endif
@@ -33,8 +25,6 @@
 #include "sampler_shared.cuh"
 
 namespace spec_picard {
-
-inline LF_TLS bool SCORED_JOB = false;   // set for each job in foldMain: the model, mode and card of round R36
 
 struct Config {
   int maxK = 6;        // 0 = off, 2..16 = batched speculative window K

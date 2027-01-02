@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "spec_picard_switch.h"
 
 #ifndef LF_TLS
 #define LF_TLS

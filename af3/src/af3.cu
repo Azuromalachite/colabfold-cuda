@@ -1138,8 +1138,12 @@ static int foldMain(int argc, char** argv) {
 #if LF_DDE_UNLOCK_SM12 < 0 || LF_DDE_UNLOCK_SM12 > 3
 #error "LF_DDE_UNLOCK_SM12 must be in [0, 3] (1 OpenDDE, 2 OpenDDE-v2)"
 #endif
+#ifndef LF_SPEC_PICARD_DIFF
+#error "af3.cu needs spec_picard_switch.h"
+#endif
 #if LF_SPEC_PICARD_DIFF == 2
-    spec_picard::SCORED_JOB = m == "boltz2" && launchWorld == 1 && fast && proc().fp8Asked && !proc().noFp8 && !proc().f32 &&
+    // The sampler sees a slice. A singleton tail of a larger job must stay on the original path.
+    spec_picard::SCORED_JOB = m == "boltz2" && !many && launchWorld == 1 && fast && proc().fp8Asked && !proc().noFp8 && !proc().f32 &&
                               proc().approx == 2 && !sparseAllowed() && ccOf() == 120 && gemm16Sms() == 188 && fp8Tensor();
 #endif
 #if LF_DDE_UNLOCK_SM12 || LF_WIDE_F8L128_SM12

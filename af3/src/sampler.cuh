@@ -1292,7 +1292,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
                      !splitTokens() && sh::DLO < 0 && mg::WORLD == 1 && !M.has("oracle.stages.stages.decoder.update") &&
                      !M.has("oracle.stages.stages.encoder.tokenAct") && !M.has("oracle.stages.stages.transformer.out");
 #if LF_SPEC_PICARD_DIFF == 2
-  if (!spec_picard::SCORED_JOB || dfOpt->n > LF_SPEC_PICARD_MAX_N) specAllowed = false;
+  if (specAllowed && (!spec_picard::SCORED_JOB || dfOpt->n > LF_SPEC_PICARD_MAX_N)) specAllowed = false;
 #endif
 #if LF_BOLTZ2_FORCE || LF_PHYS_GUIDE
   if (specAllowed && lf::force::guided()) specAllowed = false;
