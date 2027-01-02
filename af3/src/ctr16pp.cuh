@@ -251,9 +251,9 @@ __global__ void __launch_bounds__(384, 1) contractPPK(const __grid_constant__ Pa
 ;
 #endif
 
-LF_ONCE_H bool contract(int ne, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
+LF_ONCE_T bool contract(int ne, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
                      const __nv_bfloat16* x, const __nv_bfloat16* y, __nv_bfloat16* p)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   if (!applies(ne, ldA, csA, ldC, csC)) return false;
   Params q;

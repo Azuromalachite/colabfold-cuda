@@ -721,9 +721,9 @@ __global__ void __launch_bounds__(384, 1) contract400_1ctaK(const __grid_constan
 ;
 #endif
 
-LF_ONCE_H bool contract400_1ctaLaunch(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b,
+LF_ONCE_T bool contract400_1ctaLaunch(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b,
                                    void* p, int rows, int sms, const float* dScale = nullptr)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   static LF_TLS bool attr = false;
   if (!attr) {
@@ -943,9 +943,9 @@ inline bool contract400P8(int np, size_t cs, int C, float alpha, const void* a, 
   return contract400_1ctaLaunch(np, np, cs, np, cs, C, alpha, a, b, p, L, gemm16Sms(), dScale);
 }
 
-LF_ONCE_H bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
+LF_ONCE_T bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
                      const void* a, const void* b, __nv_bfloat16* p, int L = 0)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   static const int env = 1;
   static const int env528 = 1;
@@ -1410,9 +1410,9 @@ __global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ Par
 ;
 #endif
 
-LF_ONCE_H bool contract(int ne, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
+LF_ONCE_T bool contract(int ne, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
                      const __nv_bfloat16* x, const __nv_bfloat16* y, __nv_bfloat16* p)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   static const int env = 1;
   static const bool hopper = hopperKernels();

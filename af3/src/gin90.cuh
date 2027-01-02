@@ -341,10 +341,10 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
 
 // where it runs: a compute capability 9.0 card in a build that holds the kernel, a bf16 pair, f16 k and v, enough rows to fill the
 // persistent blocks
-LF_ONCE_H bool run(bool pair16, const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb, half* out,
+LF_ONCE_T bool run(bool pair16, const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb, half* out,
                 int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8,
                 uint8_t* vt8, size_t wlo, size_t whi)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   static const bool hopper = hopperKernels();
   // (the window from its first row: the stores' row coordinate is the row itself, clipped past the window by the map)

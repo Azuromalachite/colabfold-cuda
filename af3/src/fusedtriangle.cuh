@@ -1451,10 +1451,10 @@ inline bool run16H8(bool pair16, const float* x, const float* scale, const float
 #endif
 }
 template <int N, int C = 128>
-LF_ONCE_H void lnHeadsRaw(const float* x, const float* scale, const float* offset, const half* w, float* out, size_t rows,
+LF_ONCE_T void lnHeadsRaw(const float* x, const float* scale, const float* offset, const half* w, float* out, size_t rows,
                        half* biasOut = nullptr, int L = 0, int H = 0, int stride = 0, bool tr = false, size_t r0 = 0,
                        const float* pairMask = nullptr, const float* rowBias = nullptr)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   if constexpr (N == 16 && C == 128) {
     if (biasOut && !out && H == 8 && !tr && r0 == 0 && !pairMask && !rowBias && PAIR16) {
@@ -2907,14 +2907,14 @@ inline LF_TLS GridQ8 GRID_Q8;
 #if !LF_NO_GRID90
 #include "gridinp12.cuh"
 template <int WARPS, int NCI = 64, int C = 128, int MT = 1>
-LF_ONCE_H void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb, half* out,
+LF_ONCE_T void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb, half* out,
               int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap,
               uint8_t* kv8 = nullptr, uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX
 #if LF_VSMOOTH_SM89
               , const float* vCorr = nullptr
 #endif
               )
-#if LF_BODY_H
+#if LF_BODY_T
 {
   constexpr int NQ = 4 * C, R = 16 * WARPS * MT, MB = gridInMinB(C, WARPS, NCI, MT);
   size_t smem = gridInSmem(WARPS, NCI, C);
@@ -3139,7 +3139,7 @@ inline bool runMsaOutTrans64(const half*, const half*, const half*, float*, int 
 #include "gin90.cuh"      // (Hopper: this projection on wgmma)
 #endif
 template <int C = 128>
-LF_ONCE_H void gridInRaw(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb,
+LF_ONCE_T void gridInRaw(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb,
                       half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb = nullptr, half* bias = nullptr,
                       int heads = 0, int stride = 0, bool swap = false, uint8_t* kv8 = nullptr, bool wide = false,
                       uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX, bool tc = true
@@ -3147,7 +3147,7 @@ LF_ONCE_H void gridInRaw(const float* pair, const float* lnScale, const float* l
                       , const float* vCorr = nullptr
 #endif
                       )
-#if LF_BODY_H
+#if LF_BODY_T
 {
 #if LF_NO_GRID90
   fprintf(stderr, "gridInRaw: unavailable with LF_NO_GRID90=1 (C=%d, n=%d, rows=%zu). Rebuild with --define=LF_NO_GRID90=0\n", C, n, rows);
@@ -3247,8 +3247,8 @@ inline void gridIn128(const float* pair, const std::string& pre, const std::stri
                );
 }
 template <int WARPS, int WQ = 1, int C = 128>
-LF_ONCE_H void gridOutAt(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr)
-#if LF_BODY_H
+LF_ONCE_T void gridOutAt(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr)
+#if LF_BODY_T
 {
   constexpr int WD = C, R = 16 * WARPS;
   size_t smem = (size_t)WD / WQ * (C + 8) * 2 + (size_t)R * (WD + 8) * 2;
@@ -3334,9 +3334,9 @@ inline void gridOutGate(const half* gathered, const half* Wout, const float* ob,
 template <int C = 128>
 // (tc false: the mma.sync form where tcgen05 would run - a B200; test_pair_tc5 compares the two)
 // (persist: gridOutPK where it applies - AF2 asks for it)
-LF_ONCE_H void gridOutRaw(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr,
+LF_ONCE_T void gridOutRaw(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr,
                        bool tc = true, bool persist = false)
-#if LF_BODY_H
+#if LF_BODY_T
 {
 #if LF_NO_GRID90
   fprintf(stderr, "gridOutRaw: unavailable with LF_NO_GRID90=1 (C=%d, n=%d, rows=%zu). Rebuild with --define=LF_NO_GRID90=0\n", C, n, rows);

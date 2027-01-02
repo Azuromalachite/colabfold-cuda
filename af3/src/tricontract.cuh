@@ -157,8 +157,8 @@ inline int tri16Ld(int n, int np) {
 #ifndef LF_B200_BF16_1209
 #define LF_B200_BF16_1209 1
 #endif
-LF_ONCE_H int bf16TileBig(bool nt, int m, int batch = 0)
-#if LF_BODY_H
+LF_ONCE_T int bf16TileBig(bool nt, int m, int batch = 0)
+#if LF_BODY_T
 {
   // B200 (sm_100, C<=128) cuBLASLt 12.9.x (verified at cublasLtGetVersion() == 120901, CUDA 12.9.86)
   // zero-workspace splitk=1 overrides (5-round bidirectional median-of-5, >=3.0% faster than default).
@@ -375,7 +375,7 @@ inline bool triF16Ab() { return LF_TRI_F16_AB && TRI_F16_AB_MODEL && ccOf() == 7
 #ifndef LF_TRI16_TUNE
 #define LF_TRI16_TUNE 0
 #endif
-#if LF_BODY_H && LF_TRI16_TUNE
+#if LF_BODY_T && LF_TRI16_TUNE
 inline bool triTuneDevice() { return ccOf() == 90 && gemm16Sms() >= 128; }
 // The timed pick (the tri16 tuner). run(i) enqueues one call of candidate i (-1: the incumbent) and says whether it ran.
 // A burst (one warm-up, the least of two runs) finds the candidates 10% or more ahead of the incumbent; the best two of those must then
@@ -491,11 +491,11 @@ inline void tune16Log(const char* what, int m, int lda, int batch, const Tune16&
 #endif
 // `abd`/`cd` are the operands' and the product's element types.  Both default to bf16, so every existing
 // caller is unchanged; they travel together because cuBLAS offers no f16-operand/bf16-product pair.
-LF_ONCE_H void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn, int k, float alpha,
+LF_ONCE_T void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn, int k, float alpha,
                       const void* A, int lda, long long sA, const void* B, int ldb, long long sB,
                       void* Cm, int ldc, long long sC, int batch,
                       cudaDataType abd = CUDA_R_16BF, cudaDataType cd = CUDA_R_16BF)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   const float zero = 0.f;
   const Bf16Sm89Pick s89 = bf16TileSm89Small(ta, tb, m, nn, k, batch);
@@ -710,8 +710,8 @@ LF_ONCE_H void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int 
 //   H100, B200: no one tile, so the square planes whose first offer is 1% or more slower (the mean 7-10%, 816 on an H100 70%). The winner
 //   hardly depends on the channels (320, 384 and 448 timed on the H100 too), so the idle planes of liveunits.cuh change nothing.
 // Timed with cuBLASLt 12.8's 16 offers; a release that offers other tiles falls back to its own first.
-LF_ONCE_H int lt8Tile(int m, int n, int k, int lda, bool e8, int batch = 0)
-#if LF_BODY_H
+LF_ONCE_T int lt8Tile(int m, int n, int k, int lda, bool e8, int batch = 0)
+#if LF_BODY_T
 {
   const int cc = ccOf();
   // ...but the denoiser's shapes (768 or 1,536 in, tokens x samples columns), on a small sm_120 card (an RTX PRO 4000, 70 SMs, the only
@@ -870,10 +870,10 @@ constexpr size_t FP8LT_WS = 1 << 20;
 constexpr size_t TRI_FP8_WS_LIMIT = 32u << 20;
 static_assert(FP8LT_WS <= TRI_FP8_WS_LIMIT);
 inline void fp8LtHold() { (void)scratch<unsigned char>("tri.fp8ws", FP8LT_WS); }
-LF_ONCE_H void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
+LF_ONCE_T void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
                       long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f,
                       bool fastAccum = true, float* amaxD = nullptr, const float* dScalePtr = nullptr)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
@@ -1018,9 +1018,9 @@ inline bool ltOffGridTile201(size_t ltVer, cublasLtHandle_t lt, cublasLtMatmulDe
   }
   return false;
 }
-LF_ONCE_H bool ltFirstPlain(size_t ltVer, cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
+LF_ONCE_T bool ltFirstPlain(size_t ltVer, cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
                          cublasLtMatrixLayout_t lc, cublasLtMatrixLayout_t ld, int nReq, int m, cublasLtMatmulAlgo_t* algo)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   if (ltBenchWidth(m) || m < 592 || nReq < 2 || nReq > 16 || !ltOffGridVer(ltVer)) return false;
   cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
@@ -1063,9 +1063,9 @@ LF_ONCE_H bool ltFirstPlain(size_t ltVer, cublasLtHandle_t lt, cublasLtMatmulDes
 #endif
 // H100 PCIe (CUDA 12.8) C=128 BF16 cuBLASLt tile table for square triangle contractions where Lt beats cublasGemmStridedBatchedEx
 // (keeps StridedEx for C>=256 wide models and np=1408 where StridedEx wins on real activations). Deterministic zero-workspace splitk=1 plans.
-LF_ONCE_H bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
+LF_ONCE_T bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
                            const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   static const bool on = true && hopperKernels();
   static const int sms = [] { int dev = 0, n = 114; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
@@ -1156,8 +1156,8 @@ LF_ONCE_H bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, 
 #ifndef LF_TRI8_PROD12_HI_SM12
 #define LF_TRI8_PROD12_HI_SM12 1         // 1: enable triProd8K on high-SM sm_120 (sms >= 170) while working set C*np*np*4 <= L2
 #endif
-LF_ONCE_H bool triProd8Takes(int np, int ldA, size_t csA, int ldC, size_t csC, int C, const void* a, const void* b, const void* p)
-#if LF_BODY_H
+LF_ONCE_T bool triProd8Takes(int np, int ldA, size_t csA, int ldC, size_t csC, int C, const void* a, const void* b, const void* p)
+#if LF_BODY_T
 {
   const int cc = ccOf(), sms = gemm16Sms();
   const bool sm120Lo = (cc == 120 || cc == 121) && sms < 150 && np < 496 && np != 384;
@@ -1266,8 +1266,8 @@ struct Live80Plan {
   uint32_t al[4];
   bool ok;
 };
-LF_ONCE_H const Live80Plan* live80Plan(int np, bool outgoing, int C, int planBatch, size_t cs, cudaDataType abd, cudaDataType cd)
-#if LF_BODY_H
+LF_ONCE_T const Live80Plan* live80Plan(int np, bool outgoing, int C, int planBatch, size_t cs, cudaDataType abd, cudaDataType cd)
+#if LF_BODY_T
 {
   if (!(planBatch > C && C > 0 &&
         ((LF_TRI_LIVE_PROD_SM80 && ccOf() == 80) || (LF_TRI_LIVE_PROD_SM86 && ccOf() == 86)))) return nullptr;
@@ -1400,8 +1400,8 @@ LF_ONCE_H const Live80Plan* live80Plan(int np, bool outgoing, int C, int planBat
 #else
 ;
 #endif
-LF_ONCE_H bool live80Aligned(const Live80Plan& pl, const void* lhs, const void* rhs, const void* p)
-#if LF_BODY_H
+LF_ONCE_T bool live80Aligned(const Live80Plan& pl, const void* lhs, const void* rhs, const void* p)
+#if LF_BODY_T
 {
   const auto on = [](const void* q, uint32_t al) { return !al || (uintptr_t)q % al == 0; };
   return on(lhs, pl.al[0]) && on(rhs, pl.al[1]) && on(p, pl.al[2]) && on(p, pl.al[3]);
@@ -1410,9 +1410,9 @@ LF_ONCE_H bool live80Aligned(const Live80Plan& pl, const void* lhs, const void* 
 ;
 #endif
 // true when the producer may skip planes [C, planBatch): the plan exists and the buffers suit it
-LF_ONCE_H bool live80Usable(int np, bool outgoing, int C, int planBatch, size_t cs, cudaDataType abd, cudaDataType cd,
+LF_ONCE_T bool live80Usable(int np, bool outgoing, int C, int planBatch, size_t cs, cudaDataType abd, cudaDataType cd,
                             const void* a, const void* b, const void* p)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   const Live80Plan* pl = live80Plan(np, outgoing, C, planBatch, cs, abd, cd);
   return pl && live80Aligned(*pl, outgoing ? b : a, outgoing ? a : b, p);
@@ -1422,7 +1422,7 @@ LF_ONCE_H bool live80Usable(int np, bool outgoing, int C, int planBatch, size_t 
 #endif
 #endif
 
-LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const void* a,
+LF_ONCE_T void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const void* a,
                             const void* b, void* p, bool planAll = false,
                             cudaDataType abd = CUDA_R_16BF, cudaDataType cd = CUDA_R_16BF,
                             int planBatch = 0
@@ -1430,7 +1430,7 @@ LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float al
                             , bool abChecked = false
 #endif
                             )
-#if LF_BODY_H
+#if LF_BODY_T
 {
   // The approximate dispatchers below are bf16-typed; off the bf16 arm they are skipped rather than
   // re-instantiated, and their own cc gates would exclude pre-Ampere anyway.

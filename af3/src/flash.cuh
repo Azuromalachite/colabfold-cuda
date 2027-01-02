@@ -3496,10 +3496,10 @@ inline bool flash2RWideKeysFor(int n) {
 // will flash2R1Strided take this device's unmasked 32-wide attention (so a caller may pass no bias at all)
 inline bool flash2R1Takes() { return fitsSmem(fa2Stage<32, 2, 48, 2, 2>()); }
 template <bool NB = false>
-LF_ONCE_H bool flash2R1Strided(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale,
+LF_ONCE_T bool flash2R1Strided(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale,
                      const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0,
                      size_t outPosStride = 0)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   constexpr int BK = NB ? 48 : 32;
   if (!fitsSmem(fa2Stage<32, 2, BK, 2, 2>())) return false;
@@ -4828,7 +4828,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
 #else
 ;
 #endif
-LF_ONCE_H bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
+LF_ONCE_T bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
                                 half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
                                 int spec, bool tc, bool q8 = false
 #if LF_GRID_QG_PACK
@@ -5013,7 +5013,7 @@ inline bool flash8L2Sm12Try(const half* qkvg, const uint8_t* K8, const uint8_t* 
   return true;
 }
 #endif
-LF_ONCE_H void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, const half* bias, int stride, half* out, int n,
+LF_ONCE_T void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, const half* bias, int stride, half* out, int n,
                       int heads, size_t rows, float scale, const float* qBias, int spec = -1, bool vtDone = false,
                       bool tc = true, bool q8 = false
 #if LF_GRID_QG_PACK
@@ -5030,7 +5030,7 @@ LF_ONCE_H void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8,
                       , int spRowBase = -1
 #endif
                       )
-#if LF_BODY_H
+#if LF_BODY_T
 {
   // vtDone: V8 is flash8's transposed V already (gridInK's vt8), and fp8VtK is skipped; tc false: flash8 (mma.sync) where
   // tcgen05 would run (a B200), which --bench-grid and test_flash_tc5 compare it against
@@ -5515,7 +5515,7 @@ inline void flashTcDispatch(const half* qkvg, const uint8_t* K8, const uint8_t* 
 }
 #endif
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
-LF_ONCE_H bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
+LF_ONCE_T bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
                                 half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
                                 int spec, bool tc, bool q8
 #if LF_GRID_QG_PACK
@@ -5528,7 +5528,7 @@ LF_ONCE_H bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const ui
                                 , int spRowBase
 #endif
                                 )
-#if LF_BODY_H
+#if LF_BODY_T
 {
   if (!tc || spec >= 0 || !lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !fp8Attn() ||
       (!(LF_HACC_SM89 && ccOf() == 89) && ccOf() != 120 && ccOf() != 121) || rows == 0 || n <= 0 || (stride % 8) != 0 || !bias ||
@@ -5895,7 +5895,7 @@ inline void fg2rl2Warm() {
   }
 }
 template <class OT, bool NOGATE = false>
-inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
+bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
                                  int n, int heads, size_t rows, float scale, const float* qBias,
                                  size_t rs, size_t ps, size_t ors, size_t ops, int sw) {
   if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
@@ -6087,9 +6087,9 @@ inline bool flashGrid2RSm86Try(const half* qkvg, const half* bias, int stride, O
 #endif
 template <int D, int WARPS, int BK = FA_BK, bool REG = false,
           int MINB = (D == 48 && WARPS == 4 && BK == 48 && !REG) ? 4 : 1>
-LF_ONCE_H void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
+LF_ONCE_T void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                       int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   if (const size_t per = 65535 / heads; rows > per) {     // (grid.y stops at 65,535, as in flashGrid2RRun)
 #if LF_ROWCOL8
@@ -6304,7 +6304,7 @@ inline LF_TLS int FG2R48_E8_PACK = -1;
 #endif
 #endif
 template <class OT, bool QKV_ONLY = false>
-inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
+bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
                                    int n, int heads, size_t rows, float scale, const float* qBias
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
                                    , bool biasE8 = false
@@ -7182,7 +7182,7 @@ inline size_t flashGrid2RDirectMinRows(int n, int heads, int D) {
   return SIZE_MAX;
 }
 template <class OT>
-inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, const float* mask, OT* out,
+bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, const float* mask, OT* out,
                               int n, int heads, int D, size_t rows, float scale, bool trOut = false,
                               const float* qBias = nullptr) {
   if (mask || flashRegStaged() || FLASH_QHI) return false;
@@ -7378,6 +7378,39 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
     else { fprintf(stderr, "flashGrid: invalid head width %d\n", D); lfExit(1); }
   }
 }
+#if defined(LF_HOST_UNIT)
+#if LF_BODY_T
+#define LF_FL_INST template
+#else
+#define LF_FL_INST extern template
+#endif
+LF_FL_INST bool flashGrid2RL2Sm12Try<half, true>(const half*, const half*, int, half*, int, int, size_t, float, const float*, size_t, size_t, size_t, size_t, int);
+LF_FL_INST bool flashGrid2RL2Sm12Try<half, false>(const half*, const half*, int, half*, int, int, size_t, float, const float*, size_t, size_t, size_t, size_t, int);
+#if !LF_NO_TOK48
+LF_FL_INST bool tokWide12<false>(const half*, const half*, int, half*, int, int, size_t, float, const float*);
+LF_FL_INST bool tokWide12<true>(const half*, const half*, int, half*, int, int, size_t, float, const float*);
+#endif
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+LF_FL_INST bool flashGrid2R48L2Sm12Try<half, false>(const half*, const half*, int, half*, int, int, size_t, float, const float*, bool);
+LF_FL_INST bool flashGrid2R48L2Sm12Try<half, true>(const half*, const half*, int, half*, int, int, size_t, float, const float*, bool);
+#else
+LF_FL_INST bool flashGrid2R48L2Sm12Try<half, false>(const half*, const half*, int, half*, int, int, size_t, float, const float*);
+LF_FL_INST bool flashGrid2R48L2Sm12Try<half, true>(const half*, const half*, int, half*, int, int, size_t, float, const float*);
+#endif
+LF_FL_INST void flashGridHalfAt<16, 4, 64>(const half*, const half*, int, const float*, half*, int, int, size_t, size_t, bool, float, const float*);
+LF_FL_INST void flashGridHalfAt<32, 4, 48>(const half*, const half*, int, const float*, half*, int, int, size_t, size_t, bool, float, const float*);
+LF_FL_INST void flashGrid2RNoGate<32>(const half*, const half*, int, half*, int, int, size_t, float, const float*);
+LF_FL_INST void flashGridHalfLaunch<16>(const half*, const half*, int, const float*, half*, int, int, size_t, size_t, bool, float, const float*);
+LF_FL_INST void flashGridHalfLaunch<32>(const half*, const half*, int, const float*, half*, int, int, size_t, size_t, bool, float, const float*);
+#if !LF_NO_TOK48
+LF_FL_INST void flashGridHalfLaunch<48>(const half*, const half*, int, const float*, half*, int, int, size_t, size_t, bool, float, const float*);
+#endif
+LF_FL_INST void flashGridHalfLaunch<64>(const half*, const half*, int, const float*, half*, int, int, size_t, size_t, bool, float, const float*);
+LF_FL_INST bool flashGrid2RDirect<half>(const half*, const half*, int, const float*, half*, int, int, int, size_t, float, bool, const float*);
+LF_FL_INST void flashGrid<half>(const half*, const half*, int, const float*, half*, int, int, int, size_t, size_t, bool, float, const float*);
+LF_FL_INST void flashGrid<float>(const float*, const float*, int, const float*, float*, int, int, int, size_t, size_t, bool, float, const float*);
+#undef LF_FL_INST
+#endif
 #else  // LF_NO_FLASH_GRID
 #ifndef LF_ACC16
 #define LF_ACC16 0

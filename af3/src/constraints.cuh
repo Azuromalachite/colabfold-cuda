@@ -53,9 +53,9 @@ __global__ void addConstraintRowsK(float* out, const float* __restrict__ index, 
 #endif
 
 // the table for one site, rebuilt for each job (known by its file's id: the next job's is mapped at the same address, and takes the same segment)
-LF_ONCE_H ConstraintTable constraintTableFor(const std::string& site, const std::string& batchKey,
+LF_ONCE_T ConstraintTable constraintTableFor(const std::string& site, const std::string& batchKey,
                                           const std::function<lf::ContactTable()>& build)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   static LF_TLS std::map<std::string, std::pair<long, std::pair<ConstraintTable, std::vector<float*>>>> cache;
   if (!M.has(batchKey)) return {};

@@ -556,8 +556,8 @@ inline bool linesSmsOk(int cc, int sms) {
   const bool hiLines = LF_GRID_LINES && LF_GRID_LINES_HI_SM12 && !LF_PAIR_FP16 && cc == 120 && sms >= 170;
   return ((cc == 120 || (LF_GRID_Q8_SM121 && cc == 121)) && sms < 114) || hiLines;
 }
-LF_ONCE_H bool linesReady()
-#if LF_BODY_H
+LF_ONCE_T bool linesReady()
+#if LF_BODY_T
 {
   if (!fitsSmem(SMEM)) return false;
   static LF_TLS int ptx = -1;
@@ -589,9 +589,9 @@ inline bool canRunLines(const void* pair, const void* lnScale, const void* lnOff
   return linesReady();
 }
 // the whole call or nothing (false: gridInK). want: what gridInAt has settled - VT16, NOGATE, a bf16 pair, e4m3 or f16 queries, f32 sums
-LF_ONCE_H bool run(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
+LF_ONCE_T bool run(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
                 const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs)
-#if LF_BODY_H
+#if LF_BODY_T
 {
 #if LF_GRID_QG_PACK
   if (GRID_Q8.qgPack) return false;
@@ -684,7 +684,7 @@ inline bool runBiasRows(const float* pair, const float* lnScale, const float* ln
 
 #if LF_GRID_IN_P12_Q16 && LF_GRID_IN_P12_GATED_SM89
 // Gated Q8+K8+VT8+G16 2-CTA/SM form for Ada (sm_89): bit-exact to gridInK<..., false, true, false> with q8s != 0
-LF_ONCE_H bool runGatedQ8(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
+LF_ONCE_T bool runGatedQ8(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
                        const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs,
                        const float* qb = nullptr
 #if LF_GRID_QG_PACK
@@ -694,7 +694,7 @@ LF_ONCE_H bool runGatedQ8(const float* pair, const float* lnScale, const float* 
                        , const float* vCorr = nullptr
 #endif
                        )
-#if LF_BODY_H
+#if LF_BODY_T
 {
   if (ccOf() != 89 || qs == 0.f || wlo != 0 || (whi < rows && (!bias || whi % n != 0)) || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
   if (qb && (!LF_GRID_IN_P12_ADA_EXT || gemm16Sms() < LF_GRID_IN_P12_ADA_QB_SMS || ((uintptr_t)qb & 7))) return false;
@@ -733,7 +733,7 @@ LF_ONCE_H bool runGatedQ8(const float* pair, const float* lnScale, const float* 
 // Gated Q8+K8+VT8+G16 2-CTA/SM FP16-accum form for Ada (sm_89): bit-exact to gridInK<..., true, true, false> with q8s != 0.
 // Capped at n <= 448 below 128 SMs; on >= 128-SM Ada (RTX 4090 / L40 / L40S), 2-CTA/SM and fused toutGinP16K<true> beat
 // 1-CTA/SM gridInK at all lengths (post-#985 LF_GRID_QG_PACK=1).
-LF_ONCE_H bool runGatedQ8H(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
+LF_ONCE_T bool runGatedQ8H(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,
                         const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, float qs, unsigned* pvOvf,
                         const float* qb = nullptr
 #if LF_GRID_QG_PACK
@@ -743,7 +743,7 @@ LF_ONCE_H bool runGatedQ8H(const float* pair, const float* lnScale, const float*
                         , const float* vCorr = nullptr
 #endif
                         )
-#if LF_BODY_H
+#if LF_BODY_T
 {
   const bool extended = LF_GRID_IN_P12_ADA_EXT && gemm16Sms() >= LF_GRID_IN_P12_ADA_EXT_SMS;
   const bool qbOk = LF_GRID_IN_P12_ADA_EXT && gemm16Sms() >= LF_GRID_IN_P12_ADA_QB_SMS;

@@ -33,8 +33,8 @@ inline bool tryMap3L2(CUtensorMap& m, CUtensorMapDataType t, const void* p,
 
 // Lossless K-major weight transpose cache (zero mantissa truncation in all 4 modes; capture-safe via relaxed
 // dedicated non-blocking side stream and freed on FORGET_HOOKS, matching tc5f16host.cuh's kMajorExact lifecycle).
-LF_ONCE_H const half* kMajorExact(const half* w, int K, int N)
-#if LF_BODY_H
+LF_ONCE_T const half* kMajorExact(const half* w, int K, int N)
+#if LF_BODY_T
 {
   static LF_TLS std::map<std::tuple<const half*, int, int>, half*> made;
   static LF_TLS std::vector<half*> slabs;

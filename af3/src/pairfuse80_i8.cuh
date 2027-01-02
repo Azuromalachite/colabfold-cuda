@@ -3861,7 +3861,9 @@ inline bool ensureTransPtx() {
 //   (tracking MODEL_SLAB_HELD_BYTES), pre-builds the lookup map before allocating the GPU slab,
 //   evicts stale slabs before replacement, and cleanly declines on OOM.
 #if LF_PAIRFUSE80_I8_TRANS_ON && !LF_REG_STAGES
-inline bool prepareGoutTransLegacy() {
+LF_ONCE_T bool prepareGoutTransLegacy()
+#if LF_BODY_T
+{
   auto lit = LEVERS.find("pf80.goutTransI8");
   if (lit != LEVERS.end() && lit->second.decided)
     return lit->second.taken && CACHE.transSlabLegacy.ptr() != nullptr;
@@ -3980,9 +3982,14 @@ inline bool prepareGoutTransLegacy() {
   CACHE.transSlabLegacy.prepared = true;
   return true;
 }
+#else
+;
+#endif
 
 #if LF_PAIRFUSE80_I8_TRANS_USES_V2
-inline bool prepareGoutTransV2(bool forceRescan) {
+LF_ONCE_T bool prepareGoutTransV2(bool forceRescan)
+#if LF_BODY_T
+{
   if (CACHE.transSlabV2.prepared && !forceRescan) return CACHE.transSlabV2.ptr() != nullptr;
   if (capturingNow()) return CACHE.transSlabV2.ptr() != nullptr;
 
@@ -4074,6 +4081,9 @@ inline bool prepareGoutTransV2(bool forceRescan) {
   CACHE.transSlabV2.prepared = true;
   return true;
 }
+#else
+;
+#endif
 #endif
 #endif
 
@@ -4107,7 +4117,9 @@ inline bool ensureTinPtx() {
   return CACHE.tinPtx >= 80;
 }
 
-inline bool prepareToutTin(bool forceRescan = false) {
+LF_ONCE_T bool prepareToutTin(bool forceRescan = false)
+#if LF_BODY_T
+{
   if (!ensureTinPtx()) return false;
   if (CACHE.tinSlab.prepared && !forceRescan) return CACHE.tinSlab.ptr() != nullptr;
   if (capturingNow()) return CACHE.tinSlab.ptr() != nullptr;
@@ -4199,12 +4211,17 @@ inline bool prepareToutTin(bool forceRescan = false) {
   CACHE.tinSlab.prepared = true;
   return true;
 }
+#else
+;
+#endif
 #endif
 
 #if LF_PAIRFUSE80_I8_GIN || LF_PAIRFUSE80_I8_GOUT_GIN
-inline bool prepareGinBoundary(const std::string& woutSuffix,
+LF_ONCE_T bool prepareGinBoundary(const std::string& woutSuffix,
                                const std::string& gAttnSuffix, bool isTriSource,
-                               SlabHolder& slabH, std::map<const half*, PairPackEntry>& cacheMap) {
+                               SlabHolder& slabH, std::map<const half*, PairPackEntry>& cacheMap)
+#if LF_BODY_T
+{
   struct GinSpec {
     const half* Wout = nullptr;
     const half* Wq = nullptr;
@@ -4303,6 +4320,9 @@ inline bool prepareGinBoundary(const std::string& woutSuffix,
   slabH.prepared = true;
   return true;
 }
+#else
+;
+#endif
 #endif
 
 #if LF_PAIRFUSE80_I8_GIN

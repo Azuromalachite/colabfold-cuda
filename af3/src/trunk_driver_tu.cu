@@ -1,7 +1,7 @@
 // The host code of AF3's trunk (trunk_driver.h), beside the driver and not in it: together they took the host compiler 80 s.
 // No kernel stands here, so the device compiler reads an empty file.
 #ifndef __CUDA_ARCH__
-#define LF_HOST_UNIT 4
+#define LF_HOST_UNIT 5
 #define LF_KSHARD -1
 #define LF_DIFF_OWNER 0
 #define LF_ZERO_PART 6

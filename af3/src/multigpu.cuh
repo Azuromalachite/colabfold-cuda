@@ -218,8 +218,8 @@ inline std::vector<Segment>& segments() { static LF_TLS std::vector<Segment> v; 
 inline std::vector<Shared>& sharedPool() { static LF_TLS std::vector<Shared> p; return p; }
 // every segment holding nothing named given back - its kept buffers dropped from the pool, every rank's imports of its
 // peers' closed, then (after a barrier, so no peer still maps it) its own freed (collective)
-LF_ONCE_H void freeIdle()
-#if LF_BODY_H
+LF_ONCE_T void freeIdle()
+#if LF_BODY_T
 {
   auto& sg = segments(); auto& pl = sharedPool();
   for (size_t i = 0; i < pl.size();) { if (!sg[pl[i].seg].live) pl.erase(pl.begin() + i); else ++i; }
@@ -328,8 +328,8 @@ __global__ void peerCountK(PeerProbe p)
 ;
 #endif
 // (a stream of its own: STREAM may be capturing a graph)
-LF_ONCE_H void probeSegment(const Segment& g, int segment)
-#if LF_BODY_H
+LF_ONCE_T void probeSegment(const Segment& g, int segment)
+#if LF_BODY_T
 {
   constexpr size_t PAGE = 4096;
   if (WORLD == 1 || g.size < PAGE) return;
@@ -362,8 +362,8 @@ LF_ONCE_H void probeSegment(const Segment& g, int segment)
 ;
 #endif
 // a new segment of `bytes` on every rank, each peer's opened (collective)
-LF_ONCE_H int openSegment(size_t bytes, const std::string& name)
-#if LF_BODY_H
+LF_ONCE_T int openSegment(size_t bytes, const std::string& name)
+#if LF_BODY_T
 {
   Segment g; g.size = bytes;
   // (devMalloc: where it is refused, the scratch pool's idle pages given back first - the sampler's, held by the pool
@@ -406,8 +406,8 @@ LF_ONCE_H int openSegment(size_t bytes, const std::string& name)
 // A buffer every rank holds `bytes` of, named so each rank finds its peers' copies: local is this rank's, peer[r]
 // rank r's (peer[RANK] == local). Collective: every rank asks for the same name, in the same order, at the same size -
 // so every rank's pool, segments and choices below are alike.
-LF_ONCE_H Shared& shared(const std::string& name, size_t bytes)
-#if LF_BODY_H
+LF_ONCE_T Shared& shared(const std::string& name, size_t bytes)
+#if LF_BODY_T
 {
   auto& m = sharedBuffers();
   auto it = m.find(name);
@@ -469,8 +469,8 @@ LF_ONCE_H Shared& shared(const std::string& name, size_t bytes)
 // - its own freed), the pool's buffers in those with it. FINAL: the ranks part at once - none closes a peer's segment
 // (the others exit; the driver frees theirs), rank 0 frees its own. The name is not asked for again.
 enum ReleaseMode { KEEP, FREE, FINAL };
-LF_ONCE_H void release(const std::vector<std::string>& prefixes, ReleaseMode mode = KEEP)
-#if LF_BODY_H
+LF_ONCE_T void release(const std::vector<std::string>& prefixes, ReleaseMode mode = KEEP)
+#if LF_BODY_T
 {
   auto& m = sharedBuffers();
   auto& pl = sharedPool();
@@ -527,8 +527,8 @@ __global__ void arriveAndWaitK(DevFlags f)
 #else
 ;
 #endif
-LF_ONCE_H DevFlags devFlags()
-#if LF_BODY_H
+LF_ONCE_T DevFlags devFlags()
+#if LF_BODY_T
 {
   static LF_TLS DevFlags f{};
   static LF_TLS bool made = false;

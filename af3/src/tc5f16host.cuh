@@ -20,8 +20,8 @@ inline int devSms() {
 
 // Lossless K-major weight transpose cache (zero mantissa truncation under both --no-fp8 and --no-fp8 --approx;
 // capture-safe via relaxed side stream and freed on FORGET_HOOKS, matching pair_tc5.cuh's kMajor lifecycle).
-LF_ONCE_H const half* kMajorExact(const half* w, int K, int N)
-#if LF_BODY_H
+LF_ONCE_T const half* kMajorExact(const half* w, int K, int N)
+#if LF_BODY_T
 {
   static LF_TLS std::map<std::tuple<const half*, int, int>, half*> made;
   static LF_TLS std::vector<half*> slabs;

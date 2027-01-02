@@ -14,10 +14,10 @@ namespace af3 {
 // Combined elementwise with any explicit per-token cyclic period via max(explicit, inferred).
 // A cropped batch carries the full-chain period (absent for all-linear input).
 // Its first and last visible residues need not be the chain ends.
-LF_ONCE_H std::vector<float> resolveBoltz2CyclicPeriod(int tokens, const int* asymId, const int* residueIndex,
+LF_ONCE_T std::vector<float> resolveBoltz2CyclicPeriod(int tokens, const int* asymId, const int* residueIndex,
                                                     const int* isLigand, const float* bondMatrix,
                                                     const int* explicitCyclicPeriod, bool affinityCrop = false)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   std::vector<float> period(tokens > 0 ? (size_t)tokens : 0, 0.f);
   if (tokens <= 0) return period;

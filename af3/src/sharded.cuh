@@ -153,8 +153,8 @@ __global__ void pushTransposeChunkK(PeerSlabs ps, const uint4* __restrict__ src,
 constexpr unsigned SIDE_PUSH_BLOCKS = 64;
 inline unsigned sideBlocks(size_t threads) { return std::min<unsigned>(SIDE_PUSH_BLOCKS, (unsigned)blocks(threads)); }
 // zT (this rank's rows of z^T: z's columns [lo, hi)) from every rank's slab of z
-LF_ONCE_H void transpose(const mg::Shared& z, const mg::Shared& zT, int n, int C)
-#if LF_BODY_H
+LF_ONCE_T void transpose(const mg::Shared& z, const mg::Shared& zT, int n, int C)
+#if LF_BODY_T
 {
   const size_t pb = (size_t)C * elem(); const int vecs = (int)(pb / 16);
   int lo, hi; rowsOf(n, mg::RANK, lo, hi); const int cols = storedRows(n, mg::RANK);
@@ -455,9 +455,9 @@ template <class TQ>
 // INCOMING (bf16 and fp8): the incoming form on z itself, p[c][i][j] = sum_k a[c][k][j] b[c][k][i] - the planes a
 // rank gathers are whole, so bf16 flips the GEMM's operands and fp8 transposes its local 1-byte planes in-place before
 // the TN contraction (no z^T: two of a block's four all-to-all transposes gone)
-LF_ONCE_H void triangleOn(const mg::Shared& z, const float* mask, int n, int C, const std::string& pre, bool divideByLength,
+LF_ONCE_T void triangleOn(const mg::Shared& z, const float* mask, int n, int C, const std::string& pre, bool divideByLength,
                        bool incoming = false)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   using B16 = __nv_bfloat16;
   constexpr bool F8 = sizeof(TQ) == 1;
@@ -713,10 +713,10 @@ inline void triangleSharded(const mg::Shared& z, const float* mask, int n, int C
 // `transitionPre` (pointwise, so on z^T as well as z), is pushed back into `from`'s rows on a side stream while the next
 // chunk attends. (Where the input pass does not fit whole: the same pushes, unoverlapped, so every rank meets the same
 // fences.)
-LF_ONCE_H void rowAttention(const mg::Shared& z, const float* mask, int n, int C, int heads, int D, const std::string& pre,
+LF_ONCE_T void rowAttention(const mg::Shared& z, const float* mask, int n, int C, int heads, int D, const std::string& pre,
                          bool swap, const mg::Shared* from = nullptr, const std::string& transitionPre = "",
                          int transitionFactor = 0)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   const int Wd = heads * D;
   if (!(C == 128 && Wd == 128 && heads <= 16 && D == 32) || hasW(pre + ".gatingQueryBias") || hasW(pre + ".outputProjectionBias")) {
@@ -846,9 +846,9 @@ LF_ONCE_H void rowAttention(const mg::Shared& z, const float* mask, int n, int C
 // z^T a chunk of every rank's columns at a time into a ring of two chunk-sized slots, each chunk attended, through the
 // pair transition and pushed home before the next - a quarter of a share held where z^T was a whole one (9 GB a rank at
 // 11,856 tokens on 4)
-LF_ONCE_H void columnAttentionRing(const mg::Shared& z, const float* mask, int n, int C, int heads, int D, const std::string& pre,
+LF_ONCE_T void columnAttentionRing(const mg::Shared& z, const float* mask, int n, int C, int heads, int D, const std::string& pre,
                                 bool swap, const std::string& transitionPre, int transitionFactor)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   const int Wd = heads * D;
   int lo, hi; rowsOf(n, mg::RANK, lo, hi);
@@ -956,7 +956,7 @@ LF_ONCE_H void columnAttentionRing(const mg::Shared& z, const float* mask, int n
 // ---- the generic forms (any width, an f32 or bf16 pair: the template stack's 64 channels, rf3's biased attention,
 // the 256-channel models), after triangleBlocked's and gridAttention's own generic paths
 template <class T>
-inline void triangleGenericOn(const mg::Shared& z, const float* mask, int n, int C, const std::string& pre, bool divideByLength) {
+void triangleGenericOn(const mg::Shared& z, const float* mask, int n, int C, const std::string& pre, bool divideByLength) {
   const int np = padded(n); const size_t cs = (size_t)np * np;
   int lo, hi; rowsOf(n, mg::RANK, lo, hi);
   float* pair = baseOf(z.local, lo, n, C);
@@ -1037,7 +1037,7 @@ __global__ void biasFromFlatRowsK(const float* raw, TB* bias, size_t p0, size_t 
 ;
 #endif
 template <class T>
-inline void rowAttentionGeneric(const mg::Shared& z, const float* mask, int n, int C, int heads, int D, const std::string& pre,
+void rowAttentionGeneric(const mg::Shared& z, const float* mask, int n, int C, int heads, int D, const std::string& pre,
                                 bool swap) {
   const int Wd = heads * D;
   int lo, hi; rowsOf(n, mg::RANK, lo, hi);
@@ -1098,7 +1098,7 @@ inline void rowAttentionGeneric(const mg::Shared& z, const float* mask, int n, i
 // A pairformer block's pair updates on the sharded pair z (this rank's slab); zT a slab-sized buffer for z^T, made
 // (shared, as zTName) the first time a form here wants it - the fused forms on a card short of room never do
 template <class T>
-inline void pairUpdates(const mg::Shared& z, mg::Shared*& zTp, const std::string& zTName, const float* mask, int n, int C,
+void pairUpdates(const mg::Shared& z, mg::Shared*& zTp, const std::string& zTName, const float* mask, int n, int C,
                         const std::string& pre, bool swap, bool divide, int transitionFactor) {
   auto zTof = [&]() -> const mg::Shared& { if (!zTp) zTp = &mg::shared(zTName, z.bytes); return *zTp; };
   // the fused forms where they apply (the 128/256-channel streaming triangle on a bf16 pair, the 128-channel 4 x 32
@@ -1178,6 +1178,20 @@ inline void pairUpdates(const mg::Shared& z, mg::Shared*& zTp, const std::string
   if (rowsHere) transition<T>((float*)z.local, (size_t)rowsHere * n, C, transitionFactor, pre + ".pairTransition");
   stage("transition");
 }
+#if defined(LF_HOST_UNIT)
+#if LF_BODY_T
+#define LF_SH_INST template
+#else
+#define LF_SH_INST extern template
+#endif
+LF_SH_INST void triangleGenericOn<half>(const mg::Shared&, const float*, int, int, const std::string&, bool);
+LF_SH_INST void triangleGenericOn<float>(const mg::Shared&, const float*, int, int, const std::string&, bool);
+LF_SH_INST void rowAttentionGeneric<half>(const mg::Shared&, const float*, int, int, int, int, const std::string&, bool);
+LF_SH_INST void rowAttentionGeneric<float>(const mg::Shared&, const float*, int, int, int, int, const std::string&, bool);
+LF_SH_INST void pairUpdates<half>(const mg::Shared&, mg::Shared*&, const std::string&, const float*, int, int, const std::string&, bool, bool, int);
+LF_SH_INST void pairUpdates<float>(const mg::Shared&, mg::Shared*&, const std::string&, const float*, int, int, const std::string&, bool, bool, int);
+#undef LF_SH_INST
+#endif
 #endif  // !LF_SHARDED_EF2_ONLY
 
 }  // namespace sh

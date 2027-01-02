@@ -43,8 +43,8 @@ inline bool scalesOf(const std::vector<half>& w, const std::vector<float>& g, co
   }
   return true;
 }
-LF_ONCE_H const Made* weights(const std::string& key, const half* Wq, const float* g, const float* b)
-#if LF_BODY_H
+LF_ONCE_T const Made* weights(const std::string& key, const half* Wq, const float* g, const float* b)
+#if LF_BODY_T
 {
   static LF_TLS std::map<std::string, Made> made;
   static LF_TLS bool hooked = false;
@@ -85,10 +85,10 @@ LF_ONCE_H const Made* weights(const std::string& key, const half* Wq, const floa
 // run, on f32 sums) or PV_HACC_HOLD, nor for a gate bias (AF3 has none) unless Track A makes the gate after, nor where
 // gridInRaw would run on fewer than 8 warps
 template <int C>
-LF_ONCE_H bool run(const float* pair, const std::string& pre, const std::string& wq, const float* qb, half* out, int n, size_t q0,
+LF_ONCE_T bool run(const float* pair, const std::string& pre, const std::string& wq, const float* qb, half* out, int n, size_t q0,
                 size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, bool wide,
                 uint8_t* vt8, size_t wlo, size_t whi)
-#if LF_BODY_H
+#if LF_BODY_T
 {
 #if LF_GRID_QG_PACK
   if (GRID_Q8.qgPack) return false;

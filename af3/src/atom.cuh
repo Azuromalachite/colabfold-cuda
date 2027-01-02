@@ -1919,9 +1919,11 @@ LF_ONCE_H bool atomFqOn(const std::string& E, const std::vector<AtomBlockCache>&
 #else
 ;
 #endif
-inline void atomFqStart(int src, const std::string& B0, const AtomBlockCache& bc, size_t q1, const float* q, const float* x, const int* idx,
+LF_ONCE_H void atomFqStart(int src, const std::string& B0, const AtomBlockCache& bc, size_t q1, const float* q, const float* x, const int* idx,
                         const float* gmask, const float* qMask, const float* Wp, size_t n, int dense, __nv_bfloat16* act16,
-                        atomatt90::ByteOut out8) {
+                        atomatt90::ByteOut out8)
+#if LF_BODY_H
+{
   const size_t A = (size_t)NS * q1;
   half* qg = scratch<half>("ab.qgkv", 2 * A * 2 * 128);
 #if LF_ATOM12_FQ
@@ -1957,6 +1959,9 @@ inline void atomFqStart(int src, const std::string& B0, const AtomBlockCache& bc
   p.stQ = q; p.stActOut16 = act16; p.stX = x; p.stIdx = idx; p.stGmask = gmask; p.stQMask = qMask; p.stWp = Wp; p.stN = n; p.stDense = dense;
   affn90::fq::tu_launchStart(p, src, fresh, STREAM, pdlOn());
 }
+#else
+;
+#endif
 LF_ONCE_H void atomFqFfn(const AtomFq& fq, const std::string& B, const AtomBlockCache& bc, size_t q1, const half* gathered, const float* mask,
                       float* act, half* act16Out, bool deferAdd = true, bool noRes = false, half* projectedOut = nullptr)
 #if LF_BODY_H

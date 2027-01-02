@@ -93,7 +93,9 @@ inline void CUPTIAPI bufferCompleted(CUcontext, uint32_t, uint8_t* buffer, size_
   if (on && status != CUPTI_ERROR_MAX_LIMIT_REACHED) partial = true;
   free(buffer);
 }
-inline void registerActivity() {
+LF_ONCE_O void registerActivity()
+#if LF_BODY_O
+{
   // the CUPTI of the toolkit this was compiled with (12 here, 13 on Colab): its activity records are read through that
   // toolkit's own struct layouts, which another major version need not keep
   const std::string name = "libcupti.so." + std::to_string(CUDART_VERSION / 1000);
@@ -111,6 +113,9 @@ inline void registerActivity() {
     fprintf(stderr, "--profile: CUPTI callback registration failed\n"); lfExit(1);
   }
 }
+#else
+;
+#endif
 inline void init() {
   static std::once_flag once;
   std::call_once(once, registerActivity);
@@ -151,7 +156,8 @@ struct Window {
     on = active = false;
   }
 };
-inline void Window::stop(int top) {
+#if LF_BODY_O
+LF_ONCE_O void Window::stop(int top) {
   if (!active) return;
   CK(cudaDeviceSynchronize());
   const bool failed = flushAll(0) != CUPTI_SUCCESS;
@@ -216,4 +222,5 @@ inline void Window::stop(int top) {
   if (top >= 0 && (size_t)top < rows.size())
     printf("Showing %d of %zu kernel groups by total GPU time.\n", top, rows.size());
 }
+#endif
 }  // namespace prof

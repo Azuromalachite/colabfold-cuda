@@ -2850,8 +2850,8 @@ LF_H90_LAUNCH(void tu_launchGoutGinBias(bool useEdge, bool k8, bool q8, bool ggS
 #endif
 
 #if !defined(LF_GOUT90_TU)
-LF_ONCE_H bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr)
-#if LF_BODY_H
+LF_ONCE_T bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr)
+#if LF_BODY_T
 {
   static const bool on = true;
   const fl90::GateOut& go = fl90::GATE_OUT;

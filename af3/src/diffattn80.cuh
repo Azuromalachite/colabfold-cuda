@@ -2502,9 +2502,9 @@ inline bool launchFull(const half* qkvg, const half* bias, int stride, half* out
 }
 
 template <int MT, bool KV2B1 = false>
-LF_ONCE_H bool runFull(const half* qkvg, const half* bias, int stride, half* out, int n, int heads,
+LF_ONCE_T bool runFull(const half* qkvg, const half* bias, int stride, half* out, int n, int heads,
                     int nq, size_t rows, float scale, const float* qBias)
-#if LF_BODY_H
+#if LF_BODY_T
 {
 #if LF_DIFF_TAIL80
   if constexpr (!KV2B1 || LF_DIFF_TAIL80_SM89) {
@@ -2521,9 +2521,9 @@ LF_ONCE_H bool runFull(const half* qkvg, const half* bias, int stride, half* out
 ;
 #endif
 
-LF_ONCE_H bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
+LF_ONCE_T bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
                    int n, int heads, size_t rows, float scale, const float* qBias)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   const int cc = ccOf();
   const bool smOk = (cc >= 80 && cc < 89) || (cc == 89 && LF_DIFF_ATTN80_SM89 && n <= 640) ||

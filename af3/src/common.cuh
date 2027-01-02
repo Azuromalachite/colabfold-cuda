@@ -414,8 +414,8 @@ struct Calls {
   CUresult (*unmap)(CUdeviceptr, size_t);
   CUresult (*access)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t);
 };
-LF_ONCE_H const Calls& calls()
-#if LF_BODY_H
+LF_ONCE_O const Calls& calls()
+#if LF_BODY_O
 {
   static const Calls c = [] {   // (process-wide and read-only: the driver's entry points, resolved once)
     Calls v{};
@@ -665,8 +665,8 @@ struct CaptureRelaxed {
   ~CaptureRelaxed() { if (on) cudaThreadExchangeStreamCaptureMode(&mode); }
   CaptureRelaxed(const CaptureRelaxed&) = delete; CaptureRelaxed& operator=(const CaptureRelaxed&) = delete;
 };
-LF_ONCE_H cudaError_t keptMallocBytes(void** p, size_t bytes)
-#if LF_BODY_H
+LF_ONCE_O cudaError_t keptMallocBytes(void** p, size_t bytes)
+#if LF_BODY_O
 {
   CaptureRelaxed scope;
   if (!scope.on) return devMallocBytes(p, bytes);
@@ -2471,8 +2471,8 @@ inline LF_TLS const char* MEM_PHASE = "setup";
 // held for a process, a resident server's first job set the paths of every job after it: Mol-1's 9oeg after 9yrb
 // measured 58.4 GB where 9oeg cold measures 73.3, took every short-of-room path, and folded pTM 0.5025 against 0.4711)
 inline LF_TLS size_t SHORT_PAIR_OWN = 0;
-LF_ONCE_H bool shortPair(size_t pairs, int C)
-#if LF_BODY_H
+LF_ONCE_O bool shortPair(size_t pairs, int C)
+#if LF_BODY_O
 {
   { static const bool forced = false; if (forced) return true; }     // (a test aid: every short-of-room path at any size)
   if (SHORT_PAIR_TIMES > 0) {
@@ -2559,8 +2559,8 @@ inline void releaseScratchStream(std::initializer_list<const char*> names) {
 // cost time (blocked contractions, recomputed biases), which only a short card should pay. Scratch held
 // under any of `held` already counts toward it, since the whole form would reuse it.
 inline LF_TLS std::map<std::pair<size_t, std::string>, bool> ROOM_ANSWERED;     // (a request -> the eager answer)
-LF_ONCE_H bool roomFor(size_t bytes, std::initializer_list<ScratchUse> held = {})
-#if LF_BODY_H
+LF_ONCE_O bool roomFor(size_t bytes, std::initializer_list<ScratchUse> held = {})
+#if LF_BODY_O
 {
   std::pair<size_t, std::string> asked{bytes, held.size() ? held.begin()->name : ""};
   const void* seen[16]; int nSeen = 0;
@@ -2612,8 +2612,8 @@ LF_ONCE_H bool roomFor(size_t bytes, std::initializer_list<ScratchUse> held = {}
 // at that moment, 3,072 tokens on a 40 GB A100 took the grid attention's (24 GB), the triangle's (12) and the
 // transition's (8.5) each alone, and then re-made them every block at the card's limit: 168 s, where any one of them
 // declined was 116-119 (and on a 96 GB GH200, all three whole: 76 s)
-LF_ONCE_H size_t othersReserved(const std::string& name)
-#if LF_BODY_H
+LF_ONCE_O size_t othersReserved(const std::string& name)
+#if LF_BODY_O
 {
   size_t out = 0;
   for (auto& [k, l] : LEVERS) {
@@ -2631,8 +2631,8 @@ LF_ONCE_H size_t othersReserved(const std::string& name)
 #else
 ;
 #endif
-LF_ONCE_H bool lever(const char* name, size_t bytes, std::initializer_list<ScratchUse> held = {}, bool sized = false)
-#if LF_BODY_H
+LF_ONCE_O bool lever(const char* name, size_t bytes, std::initializer_list<ScratchUse> held = {}, bool sized = false)
+#if LF_BODY_O
 {
   bool yes;
   LeverAsk& l = LEVERS[name];
@@ -3483,8 +3483,8 @@ inline size_t smemLimit() {
   return limit;
 }
 inline bool fitsSmem(size_t bytes) { return bytes <= smemLimit(); }
-LF_ONCE_H void smemAttrPtr(const void* kernel, size_t bytes, const char* name)
-#if LF_BODY_H
+LF_ONCE_O void smemAttrPtr(const void* kernel, size_t bytes, const char* name)
+#if LF_BODY_O
 {
   if (!fitsSmem(bytes)) {
     fprintf(stderr, "%s wants %zu bytes of shared memory a block; this device allows %zu (a fused path missing its fitsSmem check)\n",
@@ -3869,9 +3869,9 @@ concatIntoK(ConcatSpec<T> s, T* __restrict__ dst)
 ;
 #endif
 inline LF_TLS std::set<half*> WH_POOL;
-LF_ONCE_H const half* Wh(const std::string& k);
-LF_ONCE_H std::string concatColumns(const std::string& key, int C, const std::vector<Part>& parts)
-#if LF_BODY_H
+LF_ONCE_T const half* Wh(const std::string& k);
+LF_ONCE_O std::string concatColumns(const std::string& key, int C, const std::vector<Part>& parts)
+#if LF_BODY_O
 {
   if (!CONCAT.count(key)) {
     size_t total = 0; for (auto& p : parts) total += p.width;
@@ -3947,8 +3947,8 @@ LF_ONCE_O void buildConcat(const std::string& key)
 #else
 ;
 #endif
-LF_ONCE_H half* buildConcatHalf(const std::string& key)
-#if LF_BODY_H
+LF_ONCE_T half* buildConcatHalf(const std::string& key)
+#if LF_BODY_T
 {
   const auto& [C, parts] = CONCAT.at(key);
   size_t total = 0; for (auto& p : parts) total += p.width;
@@ -4146,8 +4146,8 @@ __global__ void toBf16WK(const float* __restrict__ in, __nv_bfloat16* __restrict
 #endif
 #endif
 // a weight's bf16 copy (a GEMM whose operands and output are bf16: a product accumulated straight into a bf16 pair)
-LF_ONCE_H const __nv_bfloat16* Wbf(const std::string& k)
-#if LF_BODY_H
+LF_ONCE_T const __nv_bfloat16* Wbf(const std::string& k)
+#if LF_BODY_T
 {
   // 🔴 A DERIVED WEIGHT, FORGOTTEN WITH THE OTHERS: ef2 warms up while its weights are still arriving, and its
   // bf16-pair trunk (every input past 80 tokens) reads each block's transition through this. Kept, a copy made from
@@ -4192,8 +4192,8 @@ inline size_t coldHalfBytes(const std::vector<std::string>& names) {
     if (e.kind == 't' && groups.count({(int)e.seg, halfGroup(name)})) bytes += (e.length + 7) / 8 * 8 * sizeof(half) + (e.length + 65535) / 65536 * 3 * sizeof(size_t);
   return bytes;
 }
-LF_ONCE_H const half* Wh(const std::string& k)
-#if LF_BODY_H
+LF_ONCE_T const half* Wh(const std::string& k)
+#if LF_BODY_T
 {
   auto it = WH.find(k);
   if (it != WH.end()) return it->second;
@@ -4517,9 +4517,9 @@ __global__ void __launch_bounds__(256) gemm16NonFiniteH16K(const half* y, size_t
 ;
 #endif
 #endif
-LF_ONCE_H bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const void* A, int lda, const void* B, int ldb, void* Cm, int ldc,
+LF_ONCE_O bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const void* A, int lda, const void* B, int ldb, void* Cm, int ldc,
                      int first, cudaDataType ty = CUDA_R_16F, float beta = 0.f)
-#if LF_BODY_H
+#if LF_BODY_O
 {
   if (!LF_F16_LT || !(ccMajor() == 12 || f16LtAda() || (!tb && first && f16Wide89(n, k, m) == first))) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
@@ -4626,8 +4626,8 @@ inline bool gemm16Atom(size_t rows, int in, int out) {
   const size_t blocks = (rows + 127) / 128, sms = gemm16Sms(), last = blocks % sms;
   return blocks < sms || blocks > 3 * sms || last == 0 || (blocks < 2 * sms ? 7 * last >= sms : 5 * last > 3 * sms);
 }
-LF_ONCE_H bool gemm16LtLinear(size_t rows, int in, int out)
-#if LF_BODY_H
+LF_ONCE_O bool gemm16LtLinear(size_t rows, int in, int out)
+#if LF_BODY_O
 {
   if (gemm16Atom(rows, in, out)) return true;
   const bool big = gemm16Sms() >= 150;
@@ -4985,6 +4985,18 @@ inline void stage(const char* name) {
   if (name) STAGE_MS[name] += std::chrono::duration<double, std::milli>(now - last).count();
   last = now;
 }
+#if defined(LF_HOST_UNIT)
+#if LF_BODY_T
+#define LF_LIN_INST template
+#else
+#define LF_LIN_INST extern template
+#endif
+LF_LIN_INST void linear<half, half>(const half*, half*, size_t, int, int, const std::string&, bool, float, float);
+LF_LIN_INST void linear<float, float>(const float*, float*, size_t, int, int, const std::string&, bool, float, float);
+LF_LIN_INST void linear<half, float>(const half*, float*, size_t, int, int, const std::string&, bool, float, float);
+LF_LIN_INST void linear<float, half>(const float*, half*, size_t, int, int, const std::string&, bool, float, float);
+#undef LF_LIN_INST
+#endif
 #ifndef LF_COMMON_KERNEL_DECLS
 #include "elementwise.cuh"    // the element-wise kernels every port shares
 #endif

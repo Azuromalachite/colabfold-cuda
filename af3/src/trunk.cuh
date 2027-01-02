@@ -87,9 +87,9 @@ inline void scaleRows(T* x, const float* mask, size_t rows, int C, T* y = nullpt
 #endif
 enum class PairUpdate { TriOut, TriIn, GridRow, GridCol, Transition };
 template <class T>
-LF_ONCE_H void runPairUpdate(PairUpdate u, float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
+LF_ONCE_T void runPairUpdate(PairUpdate u, float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
                    bool divide, int transitionFactor)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
   if (u != PairUpdate::TriOut && tin90::LNH.want) tin90::lnhStandalone();
@@ -5542,9 +5542,9 @@ inline void singleTrackJoin() {
   ST_PENDING = false;
 }
 template <class T>
-LF_ONCE_H void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n, int C, int Cs,
+LF_ONCE_T void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n, int C, int Cs,
                          const std::string& B, const float* extraBias)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   if (isDeadSingleAttention(B) && isDeadTransition(B + ".singleTransition")) return;
   static const int stEagerEnv = -1;
@@ -5716,13 +5716,13 @@ int parallelPairformerFastLoop(float* pair, float* single, const float* pairMask
 }
 #endif
 template <class T>
-LF_ONCE_H void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
+LF_ONCE_T void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
                        int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr
 #if LF_GT3_TIN8 || LF_ROWCOL8
                        , const std::string& nextB = ""
 #endif
                        )
-#if LF_BODY_H
+#if LF_BODY_T
 {
   if (M.flag("trunk.dialect.parallelPairformer")) {
     // the single track reads the pair ENTERING the block: kept in par.base by the pair updates

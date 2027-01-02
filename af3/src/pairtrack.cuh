@@ -119,9 +119,7 @@ layerNormK(const TI* in, TO* out, size_t rows, int C, const float* __restrict__ 
 ;
 #endif
 template <class TI, class TO>
-LF_ONCE_H void launchLayerNorm(const TI* in, TO* out, size_t rows, int C, const float* scale, const float* offset)
-#if LF_BODY_H
-{
+void launchLayerNorm(const TI* in, TO* out, size_t rows, int C, const float* scale, const float* offset) {
   unsigned nb = (unsigned)((rows + 7) / 8);
   switch (C) {
     case 64: layerNormK<TI, TO, 64><<<nb, 256, 0, STREAM>>>(in, out, rows, 64, scale, offset); return;
@@ -135,9 +133,6 @@ LF_ONCE_H void launchLayerNorm(const TI* in, TO* out, size_t rows, int C, const 
     default: layerNormK<TI, TO, 0><<<nb, 256, 0, STREAM>>>(in, out, rows, C, scale, offset); return;
   }
 }
-#else
-;
-#endif
 template <class TI, class TO>
 void layerNorm(const TI* in, TO* out, size_t rows, int C, const std::string& w) {
   launchLayerNorm<TI, TO>(in, out, rows, C, W(w + "Scale"), W(w + "Offset"));
@@ -375,8 +370,8 @@ void swiglu(const T* wide, T* gated, size_t rows, int I, bool up = false) {
 }
 // a conditioned transition's first weight: transition1, or [transition1 | ffwAToB] where the
 // bundle carries boltz2's up-gate (one GEMM for both)
-LF_ONCE_H std::string upGatedTransition1(const std::string& B, int C, int I, bool& up)
-#if LF_BODY_H
+LF_ONCE_T std::string upGatedTransition1(const std::string& B, int C, int I, bool& up)
+#if LF_BODY_T
 {
   up = hasW(B + ".ffwAToB");
   if (!up) return B + ".ffwTransition1";
@@ -394,8 +389,8 @@ inline std::string projectionGate(const std::string& pre, int C, int H) {
 }
 // q, k, v and the gate as one (C, 4W) matrix. The grid attention stores q, k and the gate
 // (out, in) and v (in, out); `transposedQkg` says whether that holds.
-LF_ONCE_H std::string qkvgWeight(const std::string& pre, int C, int Wd, bool transposedQkg)
-#if LF_BODY_H
+LF_ONCE_T std::string qkvgWeight(const std::string& pre, int C, int Wd, bool transposedQkg)
+#if LF_BODY_T
 {
   return concatColumns(pre + ".qkvg~", C, {{pre + ".qProjection", Wd, transposedQkg}, {pre + ".kProjection", Wd, transposedQkg},
                                           {pre + ".vProjection", Wd, false}, {pre + ".gatingQuery", Wd, transposedQkg}});
@@ -1935,7 +1930,7 @@ __global__ void operandWeightK(const T* proj, const T* gate, T* out, int C, int 
 ;
 #endif
 template <class T = float>
-inline std::string operandWeight(const std::string& pre, int C, int side) {
+std::string operandWeight(const std::string& pre, int C, int side) {
   std::string key = pre + ".operand" + std::to_string(side) + "~";
   if constexpr (std::is_same_v<T, half>) {
     if (!WH.count(key)) {
@@ -2392,8 +2387,8 @@ inline int triangleWideContractM(int n, int np8) {
   const int m0 = triangleContractM(n);
   return (m0 == 1200 || m0 >= np8) ? np8 : m0;
 }
-LF_ONCE_H int trianglePlaneSize(int n, int C)
-#if LF_BODY_H
+LF_ONCE_T int trianglePlaneSize(int n, int C)
+#if LF_BODY_T
 {
   const int m = trianglePlaneM(n);
   if (n >= 640 && triangle16Ld() && (m * 2) % 128) return (m + 63) / 64 * 64;
@@ -2499,9 +2494,9 @@ inline LF_TLS bool P2_TRI16_MODEL = false;
 static_assert(LF_P2_TRI8_PRODUCTS == 1, "LF_P2_TRI8_PRODUCTS must be 0 or 1");
 inline LF_TLS bool P2_TRI8_MODEL = false;
 #endif
-LF_ONCE_H void triangle256Bf16(float* pair, const float* mask, int n, int np, const std::string& pre,
+LF_ONCE_T void triangle256Bf16(float* pair, const float* mask, int n, int np, const std::string& pre,
                             bool outgoing, float alpha, float* residual, float* output = nullptr)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   constexpr int C = tri90::CZ;
   np = tri16Ld(n, np);
@@ -2568,9 +2563,9 @@ LF_ONCE_H void triangle256Bf16(float* pair, const float* mask, int n, int np, co
 
 // For the first update of a parallel block, read the residual from the input
 // but store the result in a different buffer. Later updates add in place there.
-LF_ONCE_H void triangle256(float* pair, const float* mask, int n, int np8, const std::string& pre, bool outgoing,
+LF_ONCE_T void triangle256(float* pair, const float* mask, int n, int np8, const std::string& pre, bool outgoing,
                         __nv_bfloat16* pb, float* residual, float* output = nullptr)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   constexpr int C = tri90::CZ;
   static const bool ldAlign = true;
@@ -2600,10 +2595,10 @@ LF_ONCE_H void triangle256(float* pair, const float* mask, int n, int np8, const
 #include "chai_triout90_host.cuh"
 // Fused dual parallel triangles (Chai-1): compute both outgoing and incoming contractions off src,
 // then fuse both gated outputs (and optionally the 512-wide pair transition) into one pass over src -> dst.
-LF_ONCE_H bool triangle256DualBf16(float* pair, const float* mask, int n, int np,
+LF_ONCE_T bool triangle256DualBf16(float* pair, const float* mask, int n, int np,
                                 const std::string& preOut, const std::string& preIn, float alpha, float* output,
                                 const std::string& preTrans = "")
-#if LF_BODY_H
+#if LF_BODY_T
 {
   constexpr int C = tri90::CZ;
   np = tri16Ld(n, np);
@@ -2635,10 +2630,10 @@ LF_ONCE_H bool triangle256DualBf16(float* pair, const float* mask, int n, int np
 #else
 ;
 #endif
-LF_ONCE_H bool triangle256Dual(float* pair, const float* mask, int n, int np8,
+LF_ONCE_T bool triangle256Dual(float* pair, const float* mask, int n, int np8,
                             const std::string& preOut, const std::string& preIn, float* output,
                             const std::string& preTrans = "")
-#if LF_BODY_H
+#if LF_BODY_T
 {
   constexpr int C = tri90::CZ;
   static const bool ldAlign = true;
@@ -4831,8 +4826,8 @@ __global__ void biasFromRawRowsK(const float* raw, TB* bias, size_t r0, size_t c
 ;
 #endif
 // a (C, k) weight zero-padded to (C, kp) columns
-LF_ONCE_H std::string paddedColumns(const std::string& w, int C, int k, int kp)
-#if LF_BODY_H
+LF_ONCE_T std::string paddedColumns(const std::string& w, int C, int k, int kp)
+#if LF_BODY_T
 {
   return concatColumns(w + "~pad" + std::to_string(kp), C, {{w, k, false}, {"", kp - k, false}});
 }
@@ -5206,13 +5201,15 @@ template <int C> constexpr size_t lnNormHeadsSmem(int warps) { return (size_t)16
 #ifndef LF_LNH_MOL1
 #define LF_LNH_MOL1 1   // (Mol-1's 320 and 448: the pair-logits LN + head projection fused, as at 384/512; 0 = layerNormK + GEMM + layout)
 #endif
-inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, int C, int heads,
+LF_ONCE_T bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, int C, int heads,
                         const std::string& scaleName, const std::string& offsetName, const std::string& projName, int ntr = 0,
                         half* biasOut = nullptr, int biasN = 0, int biasStride = 0, bool biasSwap = false, float biasScale = 1.f
 #if LF_STRUCTURAL_FAST
                         , const float* extraBias = nullptr
 #endif
-                        ) {
+                        )
+#if LF_BODY_T
+{
   if (heads > 16) return false;
   const bool wideOk = (C == 256 || C == 384 || C == 512 || (LF_LNH_MOL1 && (C == 320 || C == 448)));
   if (!norm && !biasOut && raw && wideOk && lnh90::canRunWide(PAIR16, C, pair, rows, heads)) {
@@ -5257,6 +5254,9 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
     default: return false;
   }
 }
+#else
+;
+#endif
 inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, int C, int heads, const std::string& pre,
                         int ntr = 0, half* biasOut = nullptr, int biasN = 0, int biasStride = 0, bool biasSwap = false, float biasScale = 1.f) {
   return lnNormHeads(pair, norm, raw, rows, C, heads, pre + ".actNormScale", pre + ".actNormOffset", pre + ".pairBiasProjection", ntr,
@@ -9641,9 +9641,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 }
 
 // Run parallel gridRow + gridCol and fuse both output projections into ONE K=2*Wd GEMM into dst.
-LF_ONCE_H bool gridAttentionJoined256(float* src, float* dst, const float* mask, int n, int C,
+LF_ONCE_T bool gridAttentionJoined256(float* src, float* dst, const float* mask, int n, int C,
                                    const std::string& preRow, const std::string& preCol, bool swapBias)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   static const bool joinOn = true;
   if (!joinOn || !PAIR16 || !MASK_ALL_ONES || TIGHT_STACK || mg::splitting(src) || C != 256) return false;
@@ -11171,4 +11171,21 @@ __global__ void pairRowsF32K(const X* pair, float* out, size_t n)
 }
 #else
 ;
+#endif
+
+#if defined(LF_HOST_UNIT)
+#if LF_BODY_T
+#define LF_PT_INST template
+#else
+#define LF_PT_INST extern template
+#endif
+LF_PT_INST std::string operandWeight<half>(const std::string&, int, int);
+LF_PT_INST std::string operandWeight<float>(const std::string&, int, int);
+LF_PT_INST void swiglu<half>(const half*, half*, size_t, int, bool);
+LF_PT_INST void swiglu<float>(const float*, float*, size_t, int, bool);
+LF_PT_INST void launchLayerNorm<float, half>(const float*, half*, size_t, int, const float*, const float*);
+LF_PT_INST void launchLayerNorm<__nv_bfloat16, half>(const __nv_bfloat16*, half*, size_t, int, const float*, const float*);
+LF_PT_INST void launchLayerNorm<float, float>(const float*, float*, size_t, int, const float*, const float*);
+LF_PT_INST void launchLayerNorm<__nv_bfloat16, __nv_bfloat16>(const __nv_bfloat16*, __nv_bfloat16*, size_t, int, const float*, const float*);
+#undef LF_PT_INST
 #endif

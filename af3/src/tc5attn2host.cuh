@@ -55,7 +55,7 @@ inline CUtensorMap map3L2(CUtensorMapDataType t, const void* p, std::array<uint6
 //   - default / --no-fp8* / overflow retry: exact FP16 A2 (R=1, 2 CTAs/SM, 0 vtHK)
 //   - --fp8 --approx (LF_TC5_D64_F8):       E4M3 A3 (packKv8D64K + R=3, 0 fp8VtK, KITE pvOvf -> A2 retry)
 template <class OT>
-inline bool flashTc64DirectRun(const half* qkvg, const half* bias, int stride, OT* out,
+bool flashTc64DirectRun(const half* qkvg, const half* bias, int stride, OT* out,
                                int n, int heads, size_t rows, float scale, const float* qBias,
                                size_t outRowStride, size_t outPosStride) {
   if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
@@ -108,9 +108,9 @@ inline bool flashTc64DirectRun(const half* qkvg, const half* bias, int stride, O
 }
 
 // D=48 diffusion token attention (exact FP16, R=1, 2 CTAs/SM, MN-major V 3xSW32, 0 vtHK, n >= 320)
-LF_ONCE_H bool flashTcH48Run(const half* qkvg, const half* bias, int stride, half* out,
+LF_ONCE_T bool flashTcH48Run(const half* qkvg, const half* bias, int stride, half* out,
                           int n, int heads, size_t rows, float scale, const float* qBias)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   if (!ensureReady() || n < 320 || rows == 0 || rows > (size_t)INT_MAX || heads < 1 || heads > 32) return false;
   if ((stride & 7) != 0) return false;
@@ -133,7 +133,7 @@ LF_ONCE_H bool flashTcH48Run(const half* qkvg, const half* bias, int stride, hal
 
 // D=16 template/MSA attention (exact FP16, R=3, SB=1, TS=6, MN-major V SW32, n >= 256, rows >= 32)
 template <class OT>
-inline bool flashTc16DirectRun(const half* qkvg, const half* bias, int stride, OT* out,
+bool flashTc16DirectRun(const half* qkvg, const half* bias, int stride, OT* out,
                                int n, int heads, size_t rows, float scale, const float* qBias,
                                size_t outRowStride, size_t outPosStride) {
   if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
@@ -185,4 +185,13 @@ inline bool flashTc32DirectRun(const half* qkvg, const half* bias, int stride, O
   }
 }
 
+#if defined(LF_HOST_UNIT)
+#if LF_BODY_T
+template bool flashTc64DirectRun<half>(const half*, const half*, int, half*, int, int, size_t, float, const float*, size_t, size_t);
+template bool flashTc16DirectRun<half>(const half*, const half*, int, half*, int, int, size_t, float, const float*, size_t, size_t);
+#else
+extern template bool flashTc64DirectRun<half>(const half*, const half*, int, half*, int, int, size_t, float, const float*, size_t, size_t);
+extern template bool flashTc16DirectRun<half>(const half*, const half*, int, half*, int, int, size_t, float, const float*, size_t, size_t);
+#endif
+#endif
 }  // namespace tc5attn2

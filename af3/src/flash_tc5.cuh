@@ -1111,8 +1111,8 @@ __global__ void probeK(int* o)
 #else
 ;
 #endif
-LF_ONCE_H bool ready()
-#if LF_BODY_H
+LF_ONCE_T bool ready()
+#if LF_BODY_T
 {
   static LF_TLS int on = -1;
   if (on < 0) {
@@ -1155,7 +1155,7 @@ constexpr int TC_GROUP = 8;     // the block order's row groups
 #if !LF_NO_FLASH_GRID
 // the attention from qkvg's q and gate (f16, [row][pos][4W]), K8 (e4m3 [row][pos][W]) and Vt8 (fp8VtK's [row][W][NK])
 template <int R, bool ALLOW_SPARSE = (R == 3)>
-LF_ONCE_H void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride, half* out, int n,
+LF_ONCE_T void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride, half* out, int n,
                         int heads, size_t rows, float scale, const float* qBias
 #if LF_VSMOOTH_SM100
                         , const float* vCorr = nullptr
@@ -1164,7 +1164,7 @@ LF_ONCE_H void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* V
                         , const uint32_t* spBuf = nullptr, int spRowBase = -1
 #endif
                         )
-#if LF_BODY_H
+#if LF_BODY_T
 {
   const int W = heads * 32, NK = (n + 63) / 64 * 64;
   if (stride % 8) { fprintf(stderr, "flashTcRun: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
@@ -1254,9 +1254,9 @@ inline void flashTcRun(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, 
   else { fprintf(stderr, "flashTcRun: %d rows a block (2 or 3)\n", rowsPerBlock); lfExit(1); }
 }
 // the diffusion's token attention (flashGridHalf's contract at D 48, no mask, no query range): rows the samples
-LF_ONCE_H void flashTcHRun(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale,
+LF_ONCE_T void flashTcHRun(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale,
                         const float* qBias)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   const int W = heads * th::D, NK = (n + 63) / 64 * 64;
   if (stride % 8) { fprintf(stderr, "flashTcHRun: bias stride %d not a multiple of 8\n", stride); lfExit(1); }

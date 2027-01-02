@@ -934,9 +934,9 @@ __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
 #else
 ;
 #endif
-LF_ONCE_H const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b,
+LF_ONCE_T const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b,
                                    float kShift = 0.f, float vShift = 0.f, bool deferVBias = false, const float** vCorrOut = nullptr, bool deferKBias = false)
-#if LF_BODY_H
+#if LF_BODY_T
 {
   struct Key {
     const half* w; int ldN, n0, N; const float *g, *b; int ksKey, vsKey, drop; bool deferV, deferK;
@@ -1077,8 +1077,8 @@ __global__ void absMaxBitsK(const half* w, size_t n, int* out)
 #else
 ;
 #endif
-LF_ONCE_H std::pair<const uint8_t*, float> packGoE8(const half* wKm)
-#if LF_BODY_H
+LF_ONCE_T std::pair<const uint8_t*, float> packGoE8(const half* wKm)
+#if LF_BODY_T
 {
   static LF_TLS std::unordered_map<const half*, std::pair<uint8_t*, float>> cache;
   static LF_TLS int* dMx = nullptr;
@@ -1153,8 +1153,8 @@ __global__ void packQkvE8PrK(const half* __restrict__ src, int ldN, int n0,
 ;
 #endif
 struct QkvE8PrPack { const uint8_t* w; const float* invSc; const float* bi; const float* vCorr = nullptr; };
-LF_ONCE_H QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const float* g, const float* b, float kShift = 0.f, float vShift = 0.f, bool deferVBias = false, bool deferKBias = false)
-#if LF_BODY_H
+LF_ONCE_T QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const float* g, const float* b, float kShift = 0.f, float vShift = 0.f, bool deferVBias = false, bool deferKBias = false)
+#if LF_BODY_T
 {
   struct Key {
     const half* w; int ldN, n0, N; const float *g, *b; int ksKey, vsKey; bool deferV, deferK;
@@ -7280,8 +7280,8 @@ inline bool gtTinEdgeOn(int n) {
   if constexpr (LF_GT3_TIN8_EDGE_MODE == 2) return rem > 0 && rem <= 48 && n >= 64;
   return (n >= 577 && rem > 16 && rem <= 32) || (n >= LF_GT3_TIN8_MIN && rem > 0 && rem <= 16);
 }
-LF_ONCE_H bool canFuseTin8(int n)
-#if LF_BODY_H
+LF_ONCE_T bool canFuseTin8(int n)
+#if LF_BODY_T
 {
   const bool e8On = fp8Phase90();
   const FuseTrans& ft = FUSE_TRANS;
@@ -7309,8 +7309,8 @@ LF_ONCE_H bool canFuseTin8(int n)
 ;
 #endif
 #endif
-LF_ONCE_H bool runGateTrans(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr)
-#if LF_BODY_H
+LF_ONCE_T bool runGateTrans(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr)
+#if LF_BODY_T
 {
   static const bool enabled = true;
   static const bool edgeEnabled = true;
@@ -8238,8 +8238,8 @@ inline bool canConsumeGatherE8(int n, bool tr, bool hasOb, bool hasQb) {
   }
 }
 
-LF_ONCE_H bool run(bool pair16, const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr)
-#if LF_BODY_H
+LF_ONCE_T bool run(bool pair16, const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr)
+#if LF_BODY_T
 {
   static const bool hopper = hopperKernels();
   if (!hopper || !pair16 || n < 64 || q0 % n || rows % n || rows < (size_t)h90Min() * h90Min()) {
