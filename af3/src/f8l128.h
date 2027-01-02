@@ -26,7 +26,7 @@
 #error "LF_F8L128_RR6_SM12 must be 0 or 1"
 #endif
 #ifndef LF_F8L128_RR6_MIN_N
-#define LF_F8L128_RR6_MIN_N 640
+#define LF_F8L128_RR6_MIN_N 993
 #endif
 #ifndef LF_F8L128_SM89
 #define LF_F8L128_SM89 1
