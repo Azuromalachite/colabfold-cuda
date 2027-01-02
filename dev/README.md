@@ -203,6 +203,16 @@ the proposed path ran on the measured input. If a file mixes runs and
 you cannot recover the settings, keep it for diagnosis and exclude it
 from speedup estimates.
 
+Report memory at the changed phase and the sampled peak of the whole
+job separately. [`--mem`](../af3/src/common.cuh) synchronizes at phase
+boundaries and excludes idle pool pages. A temporary allocation between
+reports can still set the peak. Keep the input, MSA depth, recycles,
+steps and samples with each measurement. Record the polling interval.
+In [HOMIE's Chai-1 check](https://github.com/sokrypton/colabfold-cuda/pull/2347#issuecomment-8297969528)
+the trunk reading fell from 5.71 to 5.44 GB. The observed device peak
+fell by 224 MiB with one recycle and eight steps. With three recycles
+and 50 steps it was essentially unchanged (8,032 to 8,034 MiB).
+
 ### Which source did you compare?
 
 Before building the reference, check the target branch and record both
