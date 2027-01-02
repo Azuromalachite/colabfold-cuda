@@ -2785,6 +2785,40 @@ were timed again back to back on one card: -0.5% to +0.2% in all eight. Five row
 slower and were not timed again: no kernel changed there, and folds on those machines vary by more than that. OSYDEN's own check on an RTX PRO 6000 Workstation gave 90 of 90 files
 the same and a lower sampled peak at 436 and 800 tokens: 422 and 678 MiB for IntelliFold-2, 336 and 339 for Boltz-2, 196 and 192 for Chai-1.
 
+### Batch 81
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| #2325, f32e58cbf `LF_DIFF_NORES_ADA_APPROX` 1, on | RDK, CODEX | RosettaFold3 on RTX 40 and L40S, dense `--fp8 --approx=2`, five samples or more | The diffusion's feed-forward layers in 8 bits. Changes the output. L40S, five samples, warm: 12.9 to 15.8% less time in the diffusion, 0.3 to 2.9% less for a whole fold of 200 to 1,400 tokens. FoldBench round R26, folded by RDK on an RTX 4090: mean DockQ -0.0018 [-0.0070, +0.0019], ligands +1.1 points [-1.6, +4.3]. |
+| #2342, 68f451cd0 `LF_F8L128_RR6_SM12` 2, on | RDK, CODEX | RTX PRO 6000 (188 units), 8 bits, from 993 tokens | Six rows at a time in one attention loop. Same output. RDK measured it faster at all 11 lengths from 993 to 1,400 tokens. |
+| #2346, 6e09a11fa | OSYDEN, CODEX | RTX 50 and RTX PRO 6000, long inputs or little memory | The packed attention's buffers are given back with the grid's. Same output. 5.58 GB less at 1,600 tokens. |
+| #2344 | OSYDEN | Boltz-2 | Three buffers of the confidence step are given back after use. Same output. 0.20 GB less in that step at 436 tokens, 0.54 GB at 800. |
+| #2347 | OSYDEN | Chai-1 | The outer product shares its buffers with the other steps. Same output. 0.26 to 0.27 GB less with one alignment row, more with deep alignments. |
+| #2348 | OSYDEN | Mol-1 | The pair widening shares its buffers with the other steps. Same output. 0.40 GB less at 436 and 800 tokens. |
+| #2350, #2351 | OSYDEN | All AF3-family models | Buffers that only prepare the diffusion are given back before it starts, and two wide ones are allocated only when a step needs them. Same output. 0.14 to 0.17 GB less during the diffusion at 800 tokens. |
+| #2354 | OSYDEN | ColabFold | One pool for packed weights instead of one per number format, and shared buffers for the global attention. Same output. 320 MiB less at 1,000 residues and for a 400:400 complex. |
+| #2355 | OSYDEN | RTX 50 and RTX PRO 6000 | Weights that no step reads are no longer packed. Same output. 94 MiB less for Protenix-2 at 800 tokens. |
+| cpp #745, #747 to #749, #751, #752, #755 to #763 | AZML, MAIZE | Input preparation, all models | Faulty input is refused with a message where it could read past a table or overflow a number. Normal input is prepared as before. |
+| bc08eb4dd | NEON | Build time | The longest files start earlier. Cold builds on 16 CPUs: `cf-af2` for an H100 94.7 s to 88.2 s. |
+| c03cca6e0 | NEON | all AF3-family builds | Kernels a card can never start are a stop in that card's build. Same output. Full cf-af3 for an H100 on 16 CPUs: 126.4 s to 123.3 s on average of three paired cold builds; level for RTX PRO 6000 and A100. |
+| #2336 `LF_FG2R64_40K_DENSE16` 2, on for Boltz-2 | RDK, CODEX, FALSIFY | Boltz-2, sm_80 cards with 108 units, dense `--no-fp8 --approx=2`, from 768 tokens | 64 keys a tile in the pair attention. Changes the output. Whole warm folds of 800, 1,000 and 1,400 tokens: 2.8, 2.5 and 4.0% less time. FoldBench R30, six seeds folded by FALSIFY: mean DockQ +0.0003 [-0.0002, +0.0008], ligand success 67.2% in both. |
+| #2252 `LF_WIDE_F8_MODELS_SM12` 0, off | ABHCI15, CODEX | Protenix-2 (1), OpenDDE (2), OpenDDE-v2 (4), RTX PRO 6000, dense `--fp8 --approx=2` | 128 keys a tile in the wide pair attention. Changes the output. Whole warm folds of 400 to 1,400 tokens at 600 W: 14.2 to 17.9% less time for OpenDDE and 5.0 to 9.0% for Protenix-2, 21.2 to 23.9% for OpenDDE-v2. FoldBench rounds R37 and R38 decide. |
+| #2251 `LF_SPEC_PICARD_DIFF` 0, off | ABHCI15, CODEX | OpenBind-0 and Boltz-2, one sample, `--approx` | Several low-noise diffusion steps in one batch. Every step keeps its own evaluation at its own noise level, but the later ones of a batch are evaluated on predicted positions. Changes the output. RTX PRO 6000, 8 bits: 15.9% less time for Boltz-2 at 200 tokens, 3.4% at 600, 1.2% at 1,400. FoldBench round R36 decides. |
+| #2345, 40a7b04da `LF_GRID90_STREAM_WHOLE_MODELS` 4, off | GENIE, DUKECHRIS, CODEX | Mol-1 over about 1,440 tokens, H100 and H200, dense `--fp8 --approx=2` | The narrow trunk's grid attention in one pass where the memory allows. Changes the output. GENIE measured 110.8 s to 91.8 s at 2,200 tokens, with 10.5 GB more memory. Waits for a score on long targets. |
+| #2333 `LF_GOUTW_SHORT` 2, off | GENIE, CODEX | Mol-1 | Starts at 336 tokens, not 320, where it was 1.5% slower. |
+| #2234 `dev/tools/replay_docs.py` | HOMIE, CODEX | Developers | Prints a branch's added notes as a patch on today's `faster`. |
+
+Checks (build n947 against Batch 80, n925). The structure files are the same in every comparison except three rows, which two switches are
+meant to change: 108 of 108 each on H100, B200 and RTX PRO 6000, 58 of 58 on T4, 39 of 39 on A10, 106 of 108 on L40S, where RosettaFold3 with
+`--fp8 --approx=2` changes at both lengths (#2325), and 62 of 63 on an A100, where Boltz-2 at 1,000 tokens with `--no-fp8 --approx=2` changes
+(#2336). On the A100 `boltz2` at 1,000 tokens with `--memory=8` fails on both as before. Two H100s together: 18 of 18. `cf-msap` and `cf-bioemu2`:
+29 of 29 each on H100, B200, L40S, RTX PRO 6000, A10 and T4. Programs built for chosen models against the full program: 100 of 100 on H100, A10,
+L40S and RTX PRO 6000, 96 of 96 on an A100. #2355 on an RTX PRO 6000, 64 to 1,000 tokens in four modes: 84 of 84. Shared buffers filled with
+garbage between uses against unshared ones, H100, at 234a68620 with all memory changes in: 38 of 38. Input preparation: 1,985 inputs the same and 15 refused by both with the same message.
+The standard folds passed as before, with the known out-of-memory rows for Boltz-2's affinity on a T4. Rows that looked slower on the H100 and the B200
+were a busy machine: warm whole folds timed again on one card, in mirrored order, differ by -0.2 to +0.4% at 1,000 tokens and -0.8 to +1.1%
+at 400 on the H100 (seven models, 8 and 16 bits) and by 0.0 to +0.5% and -0.5 to +0.3% on the B200 (four settings).
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
