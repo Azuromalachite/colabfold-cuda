@@ -1381,13 +1381,21 @@ inline bool gridIn256F16(const float* pair, const float* lnScale, const float* l
   return true;
 }
 
-// where it runs: a Hopper card (FP8 via gin256K from h90Min^2 rows, or 100% 16-bit via 256-row gin256F16K from >=140k rows / ~375 tokens where the normed pair spills L2), a bf16 pair of 256 channels, 512 or 1,024 projected columns. Wq [CZ][NQ] and Wb [CZ][16] as the GEMMs take them
+// Hopper BF16 pair, 256 channels, 512 or 1024 projected columns. The 16-bit
+// floor counts pair rows (375 tokens for a square grid). Lowering it changes
+// output bytes on short Chai-1 jobs. FP8 keeps its own h90Min threshold.
+#ifndef LF_GIN256_F16_MINROWS
+#define LF_GIN256_F16_MINROWS 140000
+#endif
+#if LF_GIN256_F16_MINROWS < 0
+#error "LF_GIN256_F16_MINROWS must be nonnegative"
+#endif
 inline bool gridIn256Use(int NQ, size_t rows, int heads) {
   static const bool f16On = true;
   const bool fp8 = fp8TriHopper();
-  const size_t minRows = fp8 ? (size_t)h90Min() * h90Min() : (size_t)140000;
+  const size_t minRows = fp8 ? (size_t)h90Min() * h90Min() : (size_t)LF_GIN256_F16_MINROWS;
   const bool on = fp8 || (hopperKernels() && f16On);
-  return on && PAIR16 && (NQ == 512 || NQ == 1024) && rows >= minRows && heads <= Q_HEADS && !(rows >> 32);
+  return on && PAIR16 && (NQ == 512 || NQ == 1024) && rows && rows >= minRows && heads <= Q_HEADS && !(rows >> 32);
 }
 inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
                       int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi,
