@@ -114,6 +114,16 @@ static_assert(LF_GINW90_BIAS_RES > 0 && LF_GINW90_BIAS_RES <= 3, "LF_GINW90_BIAS
 #define LF_GRID_PACK_CHUNKS 0
 #endif
 namespace ginw90 {
+// Whether a row chunk of the grid pass may pack its own keys and values: the one check pairtrack's gate and run()'s
+// producer both take. Only ginw90ManyK stores a chunk at its offset (launchE4_256TU's packed reader drops q0), with the
+// W40K weights. wRows: the chunk's pair rows that store Q/G/K/V (a first chunk launches more rows, for the bias).
+inline bool packChunkTakes(int C, size_t wRows) {
+#if LF_GRID_PACK_CHUNKS && LF_GINW3 && LF_GINW90_W40K && defined(LF_AF3_MAIN_TU)
+  return C == 320 || (LF_GRID_PACK_CHUNKS >= 2 && C == 448 && LF_GINW90_FAST && wRows >= (size_t)700 * 700);
+#else
+  (void)C; (void)wRows; return false;
+#endif
+}
 // The moment reader (WARP, issue 5 #8106710556). At a width whose LF_GIN_MOMENTS_<C> is on, the
 // COLUMN-direction ginw90ManyK takes the LayerNorm moments the row-direction goutw90K already
 // wrote instead of re-deriving them. With LF_GIN_MOMENTS_DEBUG=1, LF_GIN_VERIFY=1 additionally
@@ -2870,7 +2880,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
         fused = fused || fromTout;
 #endif
-        if (!LF_GRID_PACK_CHUNKS || (C != 320 && !(C == 448 && rows >= (size_t)700 * 700)) || q0 % N || rows % N || wq % N || ((q0 / N) & 3) || fused) {
+        if (!packChunkTakes(C, wq) || q0 % N || rows % N || wq % N || ((q0 / N) & 3) || fused) {
           fprintf(stderr, "ginw90: packed keys and values asked for an unsupported part of the pair\n"); lfExit(1);
         }
         pr0 = q0 / N; Rl = rows / N; Rq = wq / N;

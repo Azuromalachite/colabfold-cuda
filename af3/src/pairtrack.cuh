@@ -8231,7 +8231,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // (LF_GRID_PACK_CHUNKS: a row chunk packs its own keys and values, sized to its rows, in its own QKVG space.
         // Only the attention reads them; the bridge, moments and tout fusions stay whole-pass only through ginPacked.)
         const bool packWhole = r0 == 0 && rows == (size_t)n;
-        const bool packChunk = LF_GRID_PACK_CHUNKS && !packWhole && (C == 320 || (LF_GRID_PACK_CHUNKS >= 2 && C == 448 && LF_GINW90_FAST && rows * (size_t)n >= (size_t)700 * 700)) && Wd == C && heads * 32 == C && (r0 & 3) == 0 &&
+        const bool packChunk = !packWhole && ginw90::packChunkTakes(C, rows * (size_t)n) && Wd == C && heads * 32 == C && (r0 & 3) == 0 &&
                                !GRID_JOIN.want && !capturingNow() && !mg::splitting(pair);
         if (LF_GRID_PACK && !g256 && g256K8 && vs != 1.f && (lfmath::allowApprox() || fl90::vsmoothWideOn()) && D == 32 && (packWhole || packChunk)) {
           const size_t qg = (prs * 2 * Wd + 1023) & ~(size_t)1023, kv = (((size_t)rows + 3) / 4) * (((size_t)n + 63) / 64) * heads * 16384;
