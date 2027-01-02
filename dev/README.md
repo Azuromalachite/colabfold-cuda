@@ -440,6 +440,18 @@ executables differed in size by 4,328 bytes.
 
 ### Was the new path active?
 
+Before building, trace the caller through its model, GPU, precision
+and shape checks to the operation that changes. For example,
+[HOMIE's review of the MPFA buffers](https://github.com/sokrypton/colabfold-cuda/pull/2346#issuecomment-8297524932)
+distinguishes the RTX 50 path from an RTX 4090. A card that cannot
+enter a path can check that it stays inactive. Reserve the timing
+and scratch comparison for one that enters it.
+
+For shared scratch, trace each live buffer through calls to other
+families. Check the nesting exclusions. Then confirm a buffer takes
+a slot and compare scribbled, unshared and shipping builds on that
+path. See [the proof procedure](af2.md#shared-scratch-and-its-proof-2026-11-16).
+
 For an option with both a build switch and a runtime request,
 [HOMIE suggests three checks](https://github.com/sokrypton/colabfold-cuda/pull/2278)
 on the candidate revision. Keep the parent build as an additional control
