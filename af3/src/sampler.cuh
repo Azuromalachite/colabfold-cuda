@@ -1769,8 +1769,43 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       if (dfOpt->graph) { CK(cudaGraphExecDestroy(dfOpt->graph)); dfOpt->graph = nullptr; }
       const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
       auto buildLoop = [&](int stopAt, int bodySteps) -> cudaGraphExec_t {
-      cudaGraph_t outer = nullptr;
-      CK(cudaGraphCreate(&outer, 0));
+      // The parent owns its conditional body. Own the parent before any scratch request can throw.
+      struct BuildLoopGuard {
+        cudaGraph_t outer = nullptr;
+        std::unique_lock<std::recursive_mutex> lock{CAPTURE_MU, std::defer_lock};
+        cudaStream_t stream = STREAM;
+        bool recording = false, rollback = false;
+        std::set<int> savedSlots;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+        const char* savedScribble = nullptr;
+#endif
+        bool prevPre = DT_PRE_ON, prevRaw = DEC_RAW_UPD;
+        float* prevScaled = DN_SCALED_GIVEN;
+        DecFuseLnInfo prevFuse = DEC_FUSE_LN;
+        ~BuildLoopGuard() noexcept {
+          if (recording) {  // lock still held, including on a served job's exception
+            cudaGraph_t child = nullptr;
+            const auto rc = cudaStreamEndCapture(stream, &child);
+            if (rc == cudaErrorStreamCaptureInvalidated || rc == cudaErrorStreamCaptureUnjoined)
+              (void)cudaGetLastError();
+            else CK(rc);
+          }
+          if (outer) (void)cudaGraphDestroy(outer);
+          if (rollback) {
+            SLOT_CAPTURED.swap(savedSlots);
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+            SCRIBBLE_LAST = savedScribble;
+#endif
+            ++SCRATCH_RELEASES;
+          }
+          DN_SCALED_GIVEN = prevScaled;
+          DEC_RAW_UPD = prevRaw;
+          DEC_FUSE_LN = prevFuse;
+          DT_PRE_ON = prevPre;
+        }
+      } blGuard;
+      CK(cudaGraphCreate(&blGuard.outer, 0));
+      cudaGraph_t outer = blGuard.outer;
       cudaGraphConditionalHandle condH{};
       CK(cudaGraphConditionalHandleCreate(&condH, outer, 1, cudaGraphCondAssignDefault));
       cudaGraphNodeParams np{};
@@ -1808,9 +1843,15 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       const unsigned ctasPerSample = std::max<unsigned>(1u, (unsigned)((atoms + 127) / 128));
       float4* dPartial = (fuseStep && diffBndOn) ? scratch<float4>("sample.partial", (size_t)ns * ctasPerSample) : nullptr;
       const size_t q1 = (size_t)atomShape().subsets * atomShape().queries;
+      blGuard.savedSlots = SLOT_CAPTURED;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+      blGuard.savedScribble = SCRIBBLE_LAST;
+#endif
       DT_PRE_ON = dfOpt->usePre && dfOpt->preG;
       pdlClearPack();
-      CK(cudaStreamBeginCaptureToGraph(STREAM, bodyGraph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+      blGuard.lock.lock();
+      CK(cudaStreamBeginCaptureToGraph(blGuard.stream, bodyGraph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+      blGuard.recording = blGuard.rollback = true;
       for (int bodyStep = 0; bodyStep < bodySteps; ++bodyStep) {
       static const bool bridgeOn = true;
       const float4* bridgePartial = (bridgeOn && fuseStep && diffBndOn) ? dPartial : nullptr;
@@ -1861,10 +1902,14 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             dX, dNoisy, dOut, dMask, dC, dStepTab, dLoopState, dLoopState + 1, stopAt, atoms, 0.f, condH);
       }
       }
-      CK(cudaStreamEndCapture(STREAM, &bodyGraph));
+      const auto ended = cudaStreamEndCapture(blGuard.stream, &bodyGraph);
+      blGuard.recording = false;
+      CK(ended);
+      blGuard.lock.unlock();
       cudaGraphExec_t exec = nullptr;
-      CK(cudaGraphInstantiate(&exec, outer, 0));
-      CK(cudaGraphDestroy(outer));
+      blGuard.outer = nullptr;  // lfInstantiateGraphOrRefuse consumes the parent
+      if (!lfInstantiateGraphOrRefuse(&exec, outer, blGuard.stream, true)) return nullptr;
+      blGuard.rollback = false;
       return exec;
       };
       if (mixed16
@@ -1874,21 +1919,28 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           ) {
         // Up to three high spans and one optional low span, each with
         // at most a short head and an unrolled loop. Retain every
-        // executable until download drains STREAM.
+        // executable until download or a refusal drains STREAM.
         struct Loops {
           cudaGraphExec_t exec[LF_DIFF_LOW16_LOOP ? 8 : 6]{};
           int count = 0;
-          ~Loops() { while (count) (void)cudaGraphExecDestroy(exec[--count]); }
+          void retire() noexcept { while (count) (void)cudaGraphExecDestroy(exec[--count]); }
+          ~Loops() { retire(); }
         } loops;
+        int nextHostStep = 2;
+        bool mixRefused = false;
         auto run = [&](int stop, int width) {
+          if (mixRefused) return;
           auto graph = buildLoop(stop, width);
+          if (!graph) { loops.retire(); mixRefused = true; return; }
           loops.exec[loops.count++] = graph;
           CK(cudaGraphLaunch(graph, STREAM));
+          nextHostStep = stop + 1;
         };
         auto span = [&](int first, int after, bool wide) {
           int count = after - first;
-          if (count <= 0) return;
+          if (count <= 0 || mixRefused) return;
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
+          struct QkGuard { bool prev; ~QkGuard() noexcept { diffqk::active = prev; } } qkG{diffqk::active};
           diffqk::active = wide;
 #else
           (void)wide;
@@ -1911,7 +1963,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #if LF_DIFF_LOW16_LOOP
         // Only a single contiguous 16-bit suffix can share one capture.
         // The other graph spans stop just before loopAfter (one-based).
-        bool lowTail = mixed16 && steps - loopAfter >= 4;
+        bool lowTail = !mixRefused && mixed16 && steps - loopAfter >= 4;
         for (int s = loopAfter + 1; lowTail && s <= steps; ++s) lowTail = step16(s);
         if (lowTail) {
           // Change precision outside capture. This step primes the low
@@ -1929,26 +1981,39 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           std::vector<int> lowState(initState.size(), 0);
           lowState[0] = loopAfter;
           CK(cudaMemcpyAsync(dLoopState, lowState.data(), lowState.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+          nextHostStep = loopAfter + 1;
           if (steps - loopAfter < 4 * unroll) run(steps, 1);
           else span(loopAfter + 1, steps + 1, false);
+          if (mixRefused) return finishOnHost(nextHostStep);
           return download(dX, all3);
         }
 #endif
         // Step 1 or the last loop already updated dX. The host tail takes
         // the next original rotation and noise draw, without another update.
-        return finishOnHost(loopAfter);
+        return finishOnHost(mixRefused ? nextHostStep : loopAfter);
       }
       // (each step's last kernel sets the condition to "step index < stopAt": the head loop stops after headSteps steps and
       // leaves the index where the long loop takes over; within a long body only the last step can reach `steps`)
-      cudaGraphExec_t headExec = nullptr;
-      if (headSteps) { headExec = buildLoop(1 + headSteps, 1); CK(cudaGraphLaunch(headExec, STREAM)); }
+      struct HeadExecGuard {
+        cudaGraphExec_t exec = nullptr;
+        ~HeadExecGuard() noexcept { if (exec) (void)cudaGraphExecDestroy(exec); }
+      } headGuard;
+      int nextStep = 2;
+      if (headSteps) {
+        headGuard.exec = buildLoop(1 + headSteps, 1);
+        if (!headGuard.exec) return finishOnHost(2);
+        CK(cudaGraphLaunch(headGuard.exec, STREAM));
+        nextStep = 2 + headSteps;
+      }
       dfOpt->graph = buildLoop(steps, unroll);
       dfOpt->graphInput = nullptr;
+      if (!dfOpt->graph) {
+        // The refusal synchronized STREAM. Return the head's memory before the eager tail.
+        if (headGuard.exec) { CK(cudaGraphExecDestroy(headGuard.exec)); headGuard.exec = nullptr; }
+        return finishOnHost(nextStep);
+      }
       CK(cudaGraphLaunch(dfOpt->graph, STREAM));
-      std::vector<float> positions = download(dX, all3);
-      // (freed here, with the stream idle: destroying it at the next fold's build made the host wait for the stream to drain)
-      if (headExec) CK(cudaGraphExecDestroy(headExec));
-      return positions;
+      return download(dX, all3);
     }
     // Fallback if precompute did not fit: finish step 1 and run steps 2..steps via normal loop.
     eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d1, stepTab[0].coef, all3);
