@@ -712,11 +712,33 @@ inline void swaWindow16(const uint16_t* qkv16, const float* gate, const int* val
   // needs 128 valid ranks so its clipped windows end on 16-row boundaries.
   // An L40S: the sampler -0.7 to -1.1% at 200 to 1,000 tokens. An A100 level, an H100 +1.5% at 600 and 1,000 with five samples.
   const int swaCc = ccOf();
-  const bool swaOkCc = (swaCc == 89)
+  bool swaOkCc = (swaCc == 89);
 #if defined(LF_EF2_MAIN_TU) && LF_EF2_SWA_SHARE4_SM12
-    || (swaCc == 120 || swaCc == 121)
+  if (!swaOkCc) {
+#if LF_EF2_SWA_SHARE4_SM12_AUTO
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+      static int8_t sm12Pro[64] = {};
+      int8_t v = sm12Pro[dev];
+      if (v == 0) {
+        int maj = 0, minr = 0, sms = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) {
+          v = (maj == 12 && minr == 0 && sms == 188) ? 1 : -1;
+        } else {
+          (void)cudaGetLastError();
+          v = -1;
+        }
+        sm12Pro[dev] = v;
+      }
+      swaOkCc = (v > 0);
+    }
+#else
+    swaOkCc = (swaCc == 120 || swaCc == 121);
 #endif
-    ;
+  }
+#endif
   if (swaOkCc && hw == 64 && nValid >= 128 && (size_t)nValid * S >= 4096)
     return launch(std::integral_constant<int, 4>{});
 #endif

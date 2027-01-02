@@ -7,7 +7,13 @@
 #define LF_EF2_ATOMFUSE 0
 #endif
 #ifndef LF_EF2_SWA_SHARE4_SM12
-#define LF_EF2_SWA_SHARE4_SM12 0
+#define LF_EF2_SWA_SHARE4_SM12 1
+#define LF_EF2_SWA_SHARE4_SM12_AUTO 1
+#else
+#define LF_EF2_SWA_SHARE4_SM12_AUTO 0
+#endif
+#if LF_EF2_SWA_SHARE4_SM12 != 0 && LF_EF2_SWA_SHARE4_SM12 != 1
+#error "LF_EF2_SWA_SHARE4_SM12 must be 0 or 1"
 #endif
 
 #if LF_EF2_ATOMFUSE
