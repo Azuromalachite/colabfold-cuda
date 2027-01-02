@@ -47,13 +47,52 @@ inline std::string jsonEscape(const std::string& s) {
   return out;
 }
 
+namespace contacts_detail {
+
+// Order-preserving bitwise IEEE-754 key:
+//   +FLT_MAX -> 0x00000000u, ..., +0.0f / -0.0f -> 0x7f7fffffu,
+//   -subnorm -> 0x80000001u, ..., -FLT_MAX -> 0xff7fffffu,
+//   all NaN / +/-Inf -> 0xffffffffu.
+// Pure integer bit manipulation so host -ffast-math / -ffinite-math-only / FTZ
+// cannot alter NaN, Inf, signed-zero, or subnormal ordering.
+inline std::uint32_t contactScoreSortKey(float v) noexcept {
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  if ((bits & 0x7f800000u) == 0x7f800000u) return 0xffffffffu;
+  if (bits == 0x80000000u) bits = 0u;  // canonicalize -0.0f to +0.0f
+  if ((bits & 0x80000000u) == 0u) return 0x7f7fffffu - bits;
+  return bits;
+}
+
+struct RankedEntry {
+  std::uint32_t key;
+  int i;
+  int j;
+};
+
+inline bool rankedEntryBefore(const RankedEntry& a, const RankedEntry& b) noexcept {
+  if (a.key != b.key) return a.key < b.key;
+  if (a.i != b.i) return a.i < b.i;
+  return a.j < b.j;
+}
+
+inline void appendUInt(std::string& out, std::uint64_t v) {
+  char buf[24];
+  char* end = buf + sizeof(buf);
+  char* p = end;
+  do {
+    *--p = (char)('0' + (v % 10ULL));
+    v /= 10ULL;
+  } while (v != 0ULL);
+  out.append(p, (std::size_t)(end - p));
+}
+
+}  // namespace contacts_detail
+
 // Strict weak ordering for MarinFold contact scores: finite scores descending,
 // followed by non-finite (NaN/Inf) scores in stable original pair order.
 inline bool contactScoreBefore(float a, float b) {
-  const bool fa = isFiniteFloat(a), fb = isFiniteFloat(b);
-  if (fa != fb) return fa;
-  if (!fa) return false;
-  return a > b;
+  return contacts_detail::contactScoreSortKey(a) < contacts_detail::contactScoreSortKey(b);
 }
 
 inline std::vector<std::pair<int, int>> rankContactPairs(const std::vector<float>& score, int L, int minSep, int top) {
@@ -62,14 +101,29 @@ inline std::vector<std::pair<int, int>> rankContactPairs(const std::vector<float
   const std::size_t nRes = (std::size_t)L;
   if (nRes > std::numeric_limits<std::size_t>::max() / nRes || score.size() < nRes * nRes) return pairs;
   const std::size_t span = (std::size_t)(L - minSep);
-  pairs.reserve(span * (span + 1) / 2);
-  for (int i = 0; i < L - minSep; ++i)
-    for (int j = i + minSep; j < L; ++j) pairs.push_back({i, j});
-  std::stable_sort(pairs.begin(), pairs.end(), [&](const std::pair<int, int>& a, const std::pair<int, int>& b) {
-    return contactScoreBefore(score[(std::size_t)a.first * nRes + (std::size_t)a.second],
-                              score[(std::size_t)b.first * nRes + (std::size_t)b.second]);
-  });
-  if (top > 0 && (std::size_t)top < pairs.size()) pairs.resize((std::size_t)top);
+  const std::size_t total = span * (span + 1) / 2;
+  std::vector<contacts_detail::RankedEntry> entries;
+  entries.reserve(total);
+  for (int i = 0; i < L - minSep; ++i) {
+    const float* row = score.data() + (std::size_t)i * nRes;
+    for (int j = i + minSep; j < L; ++j) {
+      entries.push_back({contacts_detail::contactScoreSortKey(row[j]), i, j});
+    }
+  }
+  std::size_t outCount = entries.size();
+  if (top > 0 && (std::size_t)top < entries.size()) {
+    outCount = (std::size_t)top;
+    std::nth_element(entries.begin(), entries.begin() + (std::ptrdiff_t)outCount, entries.end(),
+                     contacts_detail::rankedEntryBefore);
+    std::sort(entries.begin(), entries.begin() + (std::ptrdiff_t)outCount,
+              contacts_detail::rankedEntryBefore);
+  } else {
+    std::sort(entries.begin(), entries.end(), contacts_detail::rankedEntryBefore);
+  }
+  pairs.reserve(outCount);
+  for (std::size_t k = 0; k < outCount; ++k) {
+    pairs.push_back({entries[k].i, entries[k].j});
+  }
   return pairs;
 }
 
@@ -87,25 +141,59 @@ inline bool writeContactsJson(FILE* f, const std::string& entryId, int L, int mi
       throw std::out_of_range("writeContactsJson: pair index out of bounds for L/score");
   }
   const std::string escaped = jsonEscape(entryId);
-  if (std::fprintf(f, "{\"entry_id\": \"%s\", \"n_residues\": %d, \"min_seq_separation\": %d, \"method\": \"pairwise\",\n",
-                   escaped.c_str(), L, minSep) < 0)
-    return false;
-  if (std::fprintf(f, " \"n_ensemble\": %d, \"pairs\": [", ensemble) < 0) return false;
-  for (std::size_t k = 0; k < pairs.size(); ++k) {
-    if (std::fprintf(f, "%s[%lld, %lld]", k ? ", " : "", (long long)pairs[k].first + 1,
-                     (long long)pairs[k].second + 1) < 0)
-      return false;
+  constexpr std::size_t kFlushBytes = 65536;
+  std::string buf;
+  buf.reserve(std::min<std::size_t>(kFlushBytes + 1024, escaped.size() + 128 + pairs.size() * 24));
+  auto flushBuf = [&]() -> bool {
+    if (buf.empty()) return true;
+    const std::size_t n = std::fwrite(buf.data(), 1, buf.size(), f);
+    const bool ok = (n == buf.size());
+    buf.clear();
+    return ok;
+  };
+
+  {
+    char hdr[160];
+    buf += "{\"entry_id\": \"";
+    buf += escaped;
+    const int n = std::snprintf(hdr, sizeof hdr,
+                                "\", \"n_residues\": %d, \"min_seq_separation\": %d, \"method\": \"pairwise\",\n"
+                                " \"n_ensemble\": %d, \"pairs\": [",
+                                L, minSep, ensemble);
+    if (n < 0 || (std::size_t)n >= sizeof(hdr)) return false;
+    buf.append(hdr, (std::size_t)n);
+    if (buf.size() >= kFlushBytes && !flushBuf()) return false;
   }
-  if (std::fprintf(f, "],\n \"score\": [") < 0) return false;
+
   for (std::size_t k = 0; k < pairs.size(); ++k) {
+    if (k) buf.append(", ", 2);
+    buf.push_back('[');
+    contacts_detail::appendUInt(buf, (std::uint64_t)pairs[k].first + 1ULL);
+    buf.append(", ", 2);
+    contacts_detail::appendUInt(buf, (std::uint64_t)pairs[k].second + 1ULL);
+    buf.push_back(']');
+    if (buf.size() >= kFlushBytes && !flushBuf()) return false;
+  }
+
+  buf.append("],\n \"score\": [", 14);
+  if (buf.size() >= kFlushBytes && !flushBuf()) return false;
+
+  for (std::size_t k = 0; k < pairs.size(); ++k) {
+    if (k) buf.append(", ", 2);
     const float v = score[(std::size_t)pairs[k].first * nRes + (std::size_t)pairs[k].second];
     if (isFiniteFloat(v)) {
-      if (std::fprintf(f, "%s%.6g", k ? ", " : "", (double)v) < 0) return false;
+      char num[32];
+      const int n = std::snprintf(num, sizeof num, "%.6g", (double)v);
+      if (n < 0 || (std::size_t)n >= sizeof(num)) return false;
+      buf.append(num, (std::size_t)n);
     } else {
-      if (std::fprintf(f, "%snull", k ? ", " : "") < 0) return false;
+      buf.append("null", 4);
     }
+    if (buf.size() >= kFlushBytes && !flushBuf()) return false;
   }
-  if (std::fprintf(f, "]}\n") < 0) return false;
+
+  buf.append("]}\n", 3);
+  if (!flushBuf()) return false;
   return std::ferror(f) == 0;
 }
 
