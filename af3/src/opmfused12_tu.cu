@@ -33,10 +33,12 @@ static __global__ void __launch_bounds__(32) opm12H16ProbeK() {}
 static __global__ void opm12H16ProbeK() {}
 #endif
 
-__device__ __forceinline__ uint32_t ue8m0Of(float amax) {
-  uint32_t u; memcpy(&u, &amax, 4);
-  const int code = (int)((u >> 23) & 0xFFu) - 8 + ((u & 0x7FFFFFu) > 0x600000u);
+__device__ __forceinline__ uint32_t ue8m0OfU(uint32_t u) {
+  const int code = (int)((u + 0x1FFFFFu) >> 23) - 8;
   return (uint32_t)(code < 1 ? 1 : code > 253 ? 253 : code);
+}
+__device__ __forceinline__ uint32_t ue8m0Of(float amax) {
+  return ue8m0OfU(__float_as_uint(amax) & 0x7FFFFFFFu);
 }
 __device__ __forceinline__ float ue8m0Inv(uint32_t code) {
   const uint32_t b = (254u - code) << 23; float f; memcpy(&f, &b, 4); return f;
@@ -115,7 +117,7 @@ opmPackLRMx8K(const half* __restrict__ L, const half* __restrict__ R,
               uint8_t* __restrict__ Rt8, uint32_t* __restrict__ sfR,
               int n, int S, int Sp, int nI, int nJ, unsigned* __restrict__ ovf) {
 #if OPM12_MX8_DEV
-  __shared__ __align__(16) half sm[2][128][40];                                        // 80 B/row = 16B aligned for uint4
+  __shared__ __align__(16) uint32_t sm[2][128][17]; // 68 B/row = 17 banks (1-way XOR swizzle, 4x u32 stores)
   const int tok = (int)blockIdx.x, kb = (int)blockIdx.y;
   const int s0 = kb * 128;
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -151,25 +153,30 @@ opmPackLRMx8K(const half* __restrict__ L, const half* __restrict__ R,
     const int s = s0 + sr;
     const uint4 v = (s < S) ? *reinterpret_cast<const uint4*>(srcBase + (size_t)s * sStride + c8)
                             : make_uint4(0u, 0u, 0u, 0u);
-    *reinterpret_cast<uint4*>(&sm[side][sr][c8]) = v;
+    const int q = (sr >> 5) & 3, cb = c8 >> 1;
+    sm[side][sr][(cb + 0) ^ q] = v.x; sm[side][sr][(cb + 1) ^ q] = v.y;
+    sm[side][sr][(cb + 2) ^ q] = v.z; sm[side][sr][(cb + 3) ^ q] = v.w;
   }
   __syncthreads();
 
   const int ib = tok >> 4, il = tok & 15;
   const int jb = tok >> 2, jl = tok & 3;
   bool bad = false;
+  const int swq = (lane >> 3) & 3;
 #pragma unroll
   for (int ch = wloc; ch < 32; ch += 4) {
-    const float f0 = __half2float(sm[side][lane * 4 + 0][ch]);
-    const float f1 = __half2float(sm[side][lane * 4 + 1][ch]);
-    const float f2 = __half2float(sm[side][lane * 4 + 2][ch]);
-    const float f3 = __half2float(sm[side][lane * 4 + 3][ch]);
-    bad |= !(isfinite(f0) && isfinite(f1) && isfinite(f2) && isfinite(f3));
-    float m = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
-    m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
-    m = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
-    m = fmaxf(m, __shfl_xor_sync(~0u, m, 4));
-    const uint32_t code = ue8m0Of(m);
+    const int col2 = (ch >> 1) ^ swq, sub = ch & 1;
+    const float f0 = __half2float(reinterpret_cast<const half*>(&sm[side][lane * 4 + 0][col2])[sub]);
+    const float f1 = __half2float(reinterpret_cast<const half*>(&sm[side][lane * 4 + 1][col2])[sub]);
+    const float f2 = __half2float(reinterpret_cast<const half*>(&sm[side][lane * 4 + 2][col2])[sub]);
+    const float f3 = __half2float(reinterpret_cast<const half*>(&sm[side][lane * 4 + 3][col2])[sub]);
+    uint32_t um = max(max(__float_as_uint(f0) & 0x7FFFFFFFu, __float_as_uint(f1) & 0x7FFFFFFFu),
+                      max(__float_as_uint(f2) & 0x7FFFFFFFu, __float_as_uint(f3) & 0x7FFFFFFFu));
+    bad |= (um >= 0x7F800000u);
+    um = max(um, __shfl_xor_sync(~0u, um, 1));
+    um = max(um, __shfl_xor_sync(~0u, um, 2));
+    um = max(um, __shfl_xor_sync(~0u, um, 4));
+    const uint32_t code = ue8m0OfU(um);
     const float inv = ue8m0Inv(code);
     const uint32_t q = e4x4(f0 * inv, f1 * inv, f2 * inv, f3 * inv);
     const uint32_t c0 = __shfl_sync(~0u, code, 0), c1 = __shfl_sync(~0u, code, 8);
@@ -1159,7 +1166,7 @@ opmPackLRWideMx8K(const half* L, const half* R,
                   uint8_t* Rt8, uint32_t* sfR,
                   int n, int S, int Sp, int nI, int nJ, unsigned* ovf) {
 #if OPM12_WIDE_DEV
-  __shared__ __align__(16) half sm[2][128][40];
+  __shared__ __align__(16) uint32_t sm[2][128][17]; // 68 B/row = 17 banks (1-way XOR swizzle, 4x u32 stores)
   const int tok = (int)blockIdx.x, kb = (int)blockIdx.y;
   const int s0 = kb * 128;
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -1195,25 +1202,30 @@ opmPackLRWideMx8K(const half* L, const half* R,
     const int s = s0 + sr;
     const uint4 v = (s < S) ? *reinterpret_cast<const uint4*>(srcBase + (size_t)s * sStride + c8)
                             : make_uint4(0u, 0u, 0u, 0u);
-    *reinterpret_cast<uint4*>(&sm[side][sr][c8]) = v;
+    const int q = (sr >> 5) & 3, cb = c8 >> 1;
+    sm[side][sr][(cb + 0) ^ q] = v.x; sm[side][sr][(cb + 1) ^ q] = v.y;
+    sm[side][sr][(cb + 2) ^ q] = v.z; sm[side][sr][(cb + 3) ^ q] = v.w;
   }
   __syncthreads();
 
   const int ib = tok >> 4, il = tok & 15;
   const int jb = tok >> 2, jl = tok & 3;
   bool bad = false;
+  const int swq = (lane >> 3) & 3;
 #pragma unroll
   for (int ch = wloc; ch < 32; ch += 4) {
-    const float f0 = __half2float(sm[side][lane * 4 + 0][ch]);
-    const float f1 = __half2float(sm[side][lane * 4 + 1][ch]);
-    const float f2 = __half2float(sm[side][lane * 4 + 2][ch]);
-    const float f3 = __half2float(sm[side][lane * 4 + 3][ch]);
-    bad |= !(isfinite(f0) && isfinite(f1) && isfinite(f2) && isfinite(f3));
-    float m = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
-    m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
-    m = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
-    m = fmaxf(m, __shfl_xor_sync(~0u, m, 4));
-    const uint32_t code = ue8m0Of(m);
+    const int col2 = (ch >> 1) ^ swq, sub = ch & 1;
+    const float f0 = __half2float(reinterpret_cast<const half*>(&sm[side][lane * 4 + 0][col2])[sub]);
+    const float f1 = __half2float(reinterpret_cast<const half*>(&sm[side][lane * 4 + 1][col2])[sub]);
+    const float f2 = __half2float(reinterpret_cast<const half*>(&sm[side][lane * 4 + 2][col2])[sub]);
+    const float f3 = __half2float(reinterpret_cast<const half*>(&sm[side][lane * 4 + 3][col2])[sub]);
+    uint32_t um = max(max(__float_as_uint(f0) & 0x7FFFFFFFu, __float_as_uint(f1) & 0x7FFFFFFFu),
+                      max(__float_as_uint(f2) & 0x7FFFFFFFu, __float_as_uint(f3) & 0x7FFFFFFFu));
+    bad |= (um >= 0x7F800000u);
+    um = max(um, __shfl_xor_sync(~0u, um, 1));
+    um = max(um, __shfl_xor_sync(~0u, um, 2));
+    um = max(um, __shfl_xor_sync(~0u, um, 4));
+    const uint32_t code = ue8m0OfU(um);
     const float inv = ue8m0Inv(code);
     const uint32_t q = e4x4W(f0 * inv, f1 * inv, f2 * inv, f3 * inv);
     const uint32_t c0 = __shfl_sync(~0u, code, 0), c1 = __shfl_sync(~0u, code, 8);
