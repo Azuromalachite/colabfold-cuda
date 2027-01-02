@@ -1118,7 +1118,11 @@ static int foldMain(int argc, char** argv) {
   SHORT_PAIR_TIMES = 18;
   bool savePlm = false, saveEmbeddings = false, embeddingsOnly = false;
   std::string scoreList;
-  std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb", loadPairPath; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0; bool defaults = false; bool seedGiven = false; int samples = 1;
+  std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb", loadPairPath;
+#if LF_ESMC_ASVD
+  std::string asvdPath;
+#endif
+  uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0; bool defaults = false; bool seedGiven = false; int samples = 1;
   // one precision path; --f32 is the float32 reference path the oracles hold to 1e-6, for the gates
   { bool ex = false;   // (--f32: the float32 reference path; processSettings turns --exact into it and drops --fast)
     for (int i = 2; i < argc; ++i) ex |= !strcmp(argv[i], "--f32");
@@ -1140,6 +1144,12 @@ static int foldMain(int argc, char** argv) {
       out = argv[i] + 6;
     }
     else if (!strcmp(argv[i], "--f32")) {}   // (above)
+#if LF_ESMC_ASVD
+    else if (!strncmp(argv[i], "--asvd=", 7)) {
+      if (!argv[i][7]) { fprintf(stderr, "--asvd requires a path\n"); return 1; }
+      asvdPath = argv[i] + 7;
+    }
+#endif
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;     // start up while the input is still being exported
     else if (!strcmp(argv[i], "--wait-input=0")) waitInput = waitForever = true;   // ...with no timeout (the standalone mode: its own featuriser)
     else if (!strncmp(argv[i], "--warm=", 7)) warmShape = argv[i] + 7;    // T,A: fold a synthetic input of that size meanwhile
@@ -1316,6 +1326,22 @@ static int foldMain(int argc, char** argv) {
     M.waitUploads();
     forgetDerivedWeights();
   }
+#if LF_ESMC_ASVD
+  if (!asvdPath.empty()) {
+    if (!needEsmc || !FAST) {
+      fprintf(stderr, "--asvd requires fast fp16 ESM-C path (incompatible with --f32 / --load-pair-embedding)\n");
+      return 1;
+    }
+    if (towerFp8Possible()) {
+      fprintf(stderr, "--asvd requires --no-fp8 on FP8-capable GPUs (TOWER_FP8 path bypasses half projections)\n");
+      return 1;
+    }
+    if (!esmc_asvd::load(asvdPath)) {
+      fprintf(stderr, "--asvd failed to load bundle: %s\n", asvdPath.c_str());
+      return 1;
+    }
+  }
+#endif
   // --fast (every fold the standalone and the worker run): the modules' large scratch shared between them (af3/src/
   // common.cuh, SHARED SCRATCH), proved by scribbled folds bit-identical to the unshared build; a family live around
   // another's turns never shares with it, each pair a fold that moved: the diffusion conditioning around its

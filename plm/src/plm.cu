@@ -258,6 +258,9 @@ static int run(int argc, char** argv) {
   bool statsOn = false;
 #endif
   std::string model, input, sequence, fasta, bundle, home, out = "plm", layerArg, saeDir, headFile;
+#if LF_ESMC_ASVD
+  std::string asvdPath;
+#endif
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--help" || a == "-h") { fputs(USAGE, stdout); return 0; }
@@ -309,6 +312,12 @@ static int run(int argc, char** argv) {
     else if (a == "--stats") statsOn = true;
 #endif
     else if (a == "--f32") exact = true;
+#if LF_ESMC_ASVD
+    else if (!a.find("--asvd=")) {
+      if (a.size() == 7) throw std::runtime_error(std::string("--asvd requires a path\n") + USAGE);
+      asvdPath = a.substr(7);
+    }
+#endif
     else throw std::runtime_error("unknown option: " + a + "\n" + USAGE);
   }
   const bool esm2Model = model == "esm2-3b";
@@ -364,6 +373,13 @@ static int run(int argc, char** argv) {
   FAST = !exact;
   if (esm2Model) M.loadBundle(bundle, "e", nullptr, "esm2/blocks/");
   else M.loadBundle(bundle, "c", nullptr, "esmc/blocks/");
+#if LF_ESMC_ASVD
+  if (!asvdPath.empty()) {
+    if (esm2Model || !FAST) throw std::runtime_error("--asvd requires ESM-C on the fast fp16 path (incompatible with --f32 / esm2)");
+    if (towerFp8Possible()) throw std::runtime_error("--asvd requires --no-fp8 on FP8-capable GPUs (TOWER_FP8 path bypasses half projections)");
+    if (!esmc_asvd::load(asvdPath)) throw std::runtime_error("--asvd failed to load bundle: " + asvdPath);
+  }
+#endif
   if (esm2Model) {
     auto t = esm2::tower();
     if (t.C != width || t.layers != 36 || t.ffn != 10240) throw std::runtime_error("expected Chai-1's ESM2 3B bundle");

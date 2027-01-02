@@ -1,0 +1,36 @@
+// Activation-Aware Mean-Centered Low-Rank Factorization (ASVD-centered) for ESM-C 6B linears.
+// Exact algebraic bias fold eliminates runtime centering of X AND the second f32 bias pass:
+//   (X - mu) @ A_r @ B_r + mu @ W  ==  (X @ A_r) @ B_r + (mu @ W - mu @ A_r @ B_r)
+//                                  ==  [X @ A_r | 1, 0..0] @ [B_r ; b_fold ; 0..0]
+//                                  ==  Z_aug @ B_aug
+//
+// A_r [in, r] and B_r [r, out] are fit once on strictly disjoint calibration proteins via the
+// C_xx-weighted SVD-LLM theorem (minimizing ||(X - mu) W - (X - mu) A_r B_r||_F^2).
+// Runs purely on standard cuBLAS FP16 Tensor Cores (f32 accumulation), bypassing int8->fp16
+// expansion on every factored matrix while shrinking resident factor weights below resident int8.
+
+const IN_DIM   = 2560
+const OUT_DIM  = 13824
+const RANK     = 512
+const RANK_PAD = 520   // ((RANK + 1 + 7) / 8) * 8 -> 16-byte row alignment
+
+spec esmc_asvd_linear(
+    X:    f16[M, IN_DIM],
+    A:    f16[IN_DIM, RANK],
+    Baug: f16[RANK_PAD, OUT_DIM],   // [B_r ; b_fold ; zeros]
+    Y:    f32[M, OUT_DIM],
+    alpha: f32,
+    beta:  f32
+) {
+    // Stage 1: Z[M, RANK] = X[M, IN_DIM] @ A[IN_DIM, RANK] into ldz = RANK_PAD
+    let Zaug: f16[M, RANK_PAD] = matmul_f32acc_strided(X, A)
+    // Tail setter: ~16 KB total instead of reading+writing 272 MB f32 Y
+    for m in 0..M {
+        Zaug[m, RANK] = f16(1.0)
+        for j in (RANK + 1)..RANK_PAD {
+            Zaug[m, j] = f16(0.0)
+        }
+    }
+    // Stage 2: Y = beta * Y + alpha * (Zaug @ Baug) in a single Tensor Core epilogue
+    Y = beta * Y + alpha * matmul_f32acc(Zaug, Baug)
+}
