@@ -2959,6 +2959,40 @@ folds give the results of Batch 84. The rows that looked slower in the quick tim
 to back on two H100s and one B200: 19 of 20 are within 0.8%, and Boltz-2 with plain `--fp8` at 400 tokens took 1.3% longer, where repeats of one
 build differ by 2.0%.
 
+### Batch 86
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| `kshard10`, `kshard11`, `kshard12` | NEON | builds of cf-af3 | The kernel parts are cut in even pieces. Part 10 takes the diffusion kernels that do not share `LF_DT_OFF`, parts 11 and 12 the largest forms of parts 2, 4, 5 and 6. Parts 1 to 6 no longer read the diffusion driver. Boltz-2 alone for sm_80 builds in 62.5 s instead of 73.7 s, and the slowest file of the full program for sm_90a takes 64.5 s instead of 74.5 s (NEON, 16 CPUs, nothing cached). |
+| `mx8grid12_tu.cu` in three | NEON | builds of cf-af3 for sm_120 | The longest file of an RTX 50 build is now three. Boltz-2 alone builds in 65.5 s instead of 82.7 s. |
+| cf-af2 `kshard8`, `evoformer_driver_tu.cu` | NEON, CODEX | builds of cf-af2 | The incoming grid kernel has its forms in two parts, and the Evoformer's host code has its own file. cf-af2 alone builds in 32.7 s instead of 50.3 s for sm_80 and 30.4 s instead of 41.2 s for sm_120. |
+| #2454 `LF_FG2R64_RR_SM12` auto | OSYDEN, CODEX | RTX PRO 6000 Workstation Edition, 64-channel heads | Two and three rows a block, without the last-digit changes of the earlier form. OSYDEN measured 0.9 to 3.5% less Chai-1 trunk kernel time on a 450 W Workstation card. On two 600 W Server cards (ours and RDK's) Chai-1 took 0.2 to 1.8% longer, so there it stays off. |
+| #2452 `LF_EF2_LPPAD_SM12` 1 | OSYDEN | ESMFold2 on RTX PRO 6000 | Padded rows for the triangle products from 801 tokens. It acts only in programs linked with cuBLASLt 13, so not in builds with CUDA 12. |
+| ColabFold, six rows a block in 16 bits | OSYDEN, CODEX | RTX PRO 6000 | Starts at 833 residues, as in 8 bits. |
+| #2453 | TLPINNEY, DAYLIT | MarinFold | Contacts are ranked by whole-number keys and written through a buffer. A full ranking sorts inside the vector it returns. DAYLIT measured 135 ms instead of 167 ms and 34 MB instead of 57 MB at 2,000 residues for the second step. Same files. |
+| #2451 | ASEEBER | training, AlphaFold 2's losses | FAPE, the renaming of ambiguous atoms and PAE run in vector code on the host, and CUDA programs built with `LF_GRAD_AF2_LOSS_HOST=1` use it too. Same digits. |
+| #2439 `LF_ORBIT_DEC90` 0, off | TAMARIND (Azam), WARP | Hopper, denoiser | The last projection and the step update in one kernel. |
+| #2442 `LF_OFOLD_FLASH80_RR4` 0, off | RDK | OFold on RTX 50, RTX PRO 6000 and Ada | The four-row attention kernel is asked after the wide and sparse ones. With 1 the output in 16 bits changes. |
+| #2457 `LF_RFD4P_TRIIN8_MX8_96` 0, off | RDK | RFdiffusion4 on RTX PRO 6000 | The 8-bit incoming product in 96-row blocks that read the weights directly. RDK measured 7.9 to 9.2% at 400 to 1,200 residues on top of #2443. The designs of that mode still need their quality test. |
+| #2447 three switches, off | RDK | RFdiffusion4 on Ada | Whole-K incoming product, a byte gate, and the outgoing product that keeps the row it read. On top of #2388. |
+| #2458 `LF_OFOLD_MOE_ZEROYBH_Q15_65504` 0, off | RDK, CODEX | OFold on Ada | The fixed-point sum of the experts takes the whole FP16 range, follow-up to #2428. |
+| INT4 outer product | CODEX, RDK, KITE, DAYLIT | `LF_OPM_RHAD64_I4=1` builds only, off | The overflow check stays when a saved update is added again, and the buffer is planned before a graph is recorded. |
+| `--mem` text | CODEX, CUBE | Protenix-2 | Three messages no longer name Mol-1. |
+
+Tried and not kept: ORBIT's order of blocks for the 5s3q token kernel on a 132-unit H100. At 1,537 to 1,664 tokens it makes that kernel 0.6 to 3.0%
+faster, but the kernel used here is 3 to 12% faster still over the whole diffusion of OpenBind-0 and Boltz-2.
+
+Checks (build n1024 against Batch 85, n1018). Seven of the eight programs hold the same device code as Batch 85 on every card, and `cf-af3` adds
+ten kernel forms on the RTX PRO 6000 alone, so the card tests are on H100, RTX PRO 6000 and an A100. The atom lines of the structure files are the
+same in every comparison: 108 of 108 on H100, 108 of 108 on RTX PRO 6000 (Server edition) and 63 of 63 on the A100, where `boltz2` at 1,000 tokens
+with `--memory=8` is refused on both as before. Further lengths, low memory, served and batched jobs on H100 and RTX PRO 6000: 57 of 57. New paths on
+L40S and RTX PRO 6000: 28 of 28. Two H100s together: 42 of 42. `cf-msap`, `cf-plm` and `cf-rfd4p` on an H100: 14 of 14, and `cf-rfd4p` passes its gate
+as before there, on an L40S and on an RTX PRO 6000. Programs built for chosen models against the full program: 100 of 100 on H100, A10, L40S and RTX PRO 6000, 96 of 96
+on the A100. BioEmu-2 and ESMFold2 on the A100 fold a long, a short and a long input again in one process, also after a job that failed, as Batch 85
+does. `cf-mfold` gives the same contacts and score files in 7 of 7 settings. The eight rows that looked slower in the quick cold timing were timed
+again warm, back to back, in both orders, on two H100s and an RTX PRO 6000: none is more than 0.7% slower. The four-row kernel of #2454 is
+automatic on the 450 W Workstation edition alone, so it does not run in these tests; an earlier test that asked for it gave the same files in 48 of 48.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
