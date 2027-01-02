@@ -9722,15 +9722,15 @@ inline DtParts tokenTransformer(float* act, const float* cond, const float* mask
   if (!split) { p.cut = all; part(0, 0, all); return p; }
   p.cut = DT_SPLIT;
   DT_FORK = false;      // (a noResidual block's own fork, none here: set, mx8diff12's 8-bit transition would refuse the side stream)
-  SideStream& x = sideStream();
-  if (sideOk) CK(cudaEventRecord(x.ev[2], STREAM));
+  SideStream* x = sideOk ? &sideStream() : nullptr;
+  if (x) CK(cudaEventRecord(x->ev[2], STREAM));
   {
-    Side side = sideOk ? Side(x.ev[2], x.ev[3]) : Side();
+    Side side = x ? Side(x->ev[2], x->ev[3]) : Side();
     SCRATCH_NS = "@side"; part(1, p.cut, all - p.cut); SCRATCH_NS = nullptr;
     side.join(false);
   }
   part(0, 0, p.cut);
-  if (sideOk) CK(cudaStreamWaitEvent(STREAM, x.ev[3], 0));
+  if (x) CK(cudaStreamWaitEvent(STREAM, x->ev[3], 0));
   return p;
 }
 // the output norm, with each part's deferred residual
