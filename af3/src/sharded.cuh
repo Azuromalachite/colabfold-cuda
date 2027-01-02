@@ -701,7 +701,9 @@ template <class T>
 inline void triangleSharded(const mg::Shared& z, const float* mask, int n, int C, const std::string& pre, bool divide,
                             bool incoming = false) {
   if (C > 256) { fprintf(stderr, "sharded pair: the triangle takes 128 or 256 channels, not %d\n", C); lfExit(1); }
-  if (fp8Tensor()) triangleOn<__nv_fp8_e4m3>(z, mask, n, C, pre, divide, incoming);
+  static LF_TLS int useFp8 = -1;
+  if (useFp8 < 0) useFp8 = mg::minOverRanks(fp8Tensor() ? 1 : 0);
+  if (useFp8) triangleOn<__nv_fp8_e4m3>(z, mask, n, C, pre, divide, incoming);
   else triangleOn<__nv_bfloat16>(z, mask, n, C, pre, divide, incoming);
 }
 
@@ -1101,16 +1103,31 @@ inline void pairUpdates(const mg::Shared& z, mg::Shared*& zTp, const std::string
   auto zTof = [&]() -> const mg::Shared& { if (!zTp) zTp = &mg::shared(zTName, z.bytes); return *zTp; };
   // the fused forms where they apply (the 128/256-channel streaming triangle on a bf16 pair, the 128-channel 4 x 32
   // grid attention without biases), the generic ones otherwise
+  // One rank per device. Agree on the hardware gates once per width, outside the repeated
+  // block path (each minOverRanks needs two host barriers). n and PAIR16 vary across calls.
+  bool blockedFusedAll = false;
+  if constexpr (std::is_same_v<T, half>) {
+    if (C == 128 || C == 256) {
+      static LF_TLS int fits[2] = { -1, -1 };
+      int& all = fits[C == 256];
+      if (all < 0) all = mg::minOverRanks(blockedFused(FUSED_WIDE_MIN_TOKENS, C) ? 1 : 0);
+      blockedFusedAll = PAIR16 && n >= FUSED_WIDE_MIN_TOKENS && all != 0;
+    }
+  }
   auto tri = [&](const mg::Shared& s, const std::string& p) {
     if constexpr (std::is_same_v<T, half>) {
-      if (PAIR16 && (C == 128 || C == 256) && blockedFused(n, C)) { triangleSharded<T>(s, mask, n, C, p, divide); return; }
+      if (blockedFusedAll) { triangleSharded<T>(s, mask, n, C, p, divide); return; }
     }
     triangleGenericOn<T>(s, mask, n, C, p, divide);
   };
   int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
+  static LF_TLS int fusedGridAll = -1;
+  if constexpr (std::is_same_v<T, half>) {
+    if (fusedGridAll < 0) fusedGridAll = mg::minOverRanks(gridFusedFits() ? 1 : 0);
+  }
   auto fusedAtt = [&](const std::string& p) {
     if constexpr (std::is_same_v<T, half>)
-      return gridFusedFits() && !RESIDUAL_UNTRANSPOSED && C == 128 && heads * D == 128 &&
+      return fusedGridAll != 0 && !RESIDUAL_UNTRANSPOSED && C == 128 && heads * D == 128 &&
              D == 32 && !hasW(p + ".gatingQueryBias") && !hasW(p + ".outputProjectionBias");
     return false;
   };
@@ -1124,7 +1141,7 @@ inline void pairUpdates(const mg::Shared& z, mg::Shared*& zTp, const std::string
   // the incoming form straight on z where the fused bf16/fp8 triangle runs (no transposes); else as the outgoing form on z^T
   if (!isDeadTriangle(pre + ".triangleMultiplicationIncoming")) {
     bool direct = false;
-    if constexpr (std::is_same_v<T, half>) { direct = PAIR16 && (C == 128 || C == 256) && blockedFused(n, C); }
+    if constexpr (std::is_same_v<T, half>) { direct = blockedFusedAll; }
     if (direct) triangleSharded<T>(z, mask, n, C, pre + ".triangleMultiplicationIncoming", divide, true);
     else {
       const mg::Shared& zT = zTof();
