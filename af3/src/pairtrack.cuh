@@ -3602,13 +3602,19 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           bool liveProd80 = false;
           int inputPlanes = 0;      // 0: triInGemm's own count
 #if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
+// Allow SM80 live-product pruning under ordinary --approx unless an opt-in approximate contraction kernel is compiled in.
+#ifndef LF_TRI_LIVE_PROD_SM80_APPROX
+#define LF_TRI_LIVE_PROD_SM80_APPROX 1
+#endif
+#if LF_TRI_LIVE_PROD_SM80_APPROX != 0 && LF_TRI_LIVE_PROD_SM80_APPROX != 1
+#error "LF_TRI_LIVE_PROD_SM80_APPROX must be 0 or 1"
+#endif
           if constexpr (CC == 256 || CC == 320 || CC == 384 || CC == 448 || CC == 512) {
-            // SM80 stays exact only. On SM86 allow the ordinary approximate
-            // modes unless another product can run before the checked plan.
-            bool useLive = (LF_TRI_LIVE_PROD_SM80 && ccOf() == 80 && !lfmath::allowApprox()) ||
+            // Allow the ordinary approximate modes on SM80/SM86 unless another approximate product can run before the checked plan.
+            bool useLive = (LF_TRI_LIVE_PROD_SM80 && ccOf() == 80 && (LF_TRI_LIVE_PROD_SM80_APPROX || !lfmath::allowApprox())) ||
                            (LF_TRI_LIVE_PROD_SM86 && ccOf() == 86);
-#if LF_TRI_LIVE_PROD_SM86 && (LF_TRI_CHROUTE_Q4 || LF_TRI_QUAD || LF_TRI_PURE32_I8 || LF_TRI_MX_I4 || \
-                              LF_TRI_MX_RHAD64_I8 || LF_TRI_HAD64_I8 || LF_TRI_BEAN80)
+#if (LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86) && (LF_TRI_CHROUTE_Q4 || LF_TRI_QUAD || LF_TRI_PURE32_I8 || LF_TRI_MX_I4 || \
+                                                         LF_TRI_MX_RHAD64_I8 || LF_TRI_HAD64_I8 || LF_TRI_BEAN80)
             if (useLive && lfmath::allowApprox()) useLive = false;
 #endif
             if (products == K && C == CC && K > 0 && K < C && (K % 64 == 0) && useLive && bf16Kernels()) {
