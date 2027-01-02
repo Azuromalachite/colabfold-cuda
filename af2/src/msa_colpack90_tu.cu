@@ -1801,3 +1801,9 @@ void tu_launchColFlashF16Pack(bool approx, const ColFlashF16PackParams* p, int s
 }
 
 }  // namespace colpack90
+
+#define LF_COLPACK16_90_TU 1
+#include "colpack16_90.h"
+#if LF_AF2_COLPACK16
+#include "colpack16_90_kern.cuh"
+#endif
