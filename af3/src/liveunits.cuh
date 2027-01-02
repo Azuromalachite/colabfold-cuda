@@ -115,7 +115,7 @@ __global__ void gatherUnitsK(const float* __restrict__ W1, const float* __restri
 inline void compactTransitions(int seg, bool f32, bool fine256) {
 #if LF_LIVE_UNITS
   struct Layer { std::string pre; int C, I; size_t at; };
-  std::vector<Layer> layers; size_t units = 0;
+  std::vector<Layer> layers; size_t units = 0, maxC = 0;
   const std::string suffix = ".transition2";
   for (const auto& [name, e] : M.index) {
     if (e.seg != seg || e.kind != 't' || e.devOffset == Model::DROPPED || name.size() <= suffix.size() ||
@@ -130,12 +130,12 @@ inline void compactTransitions(int seg, bool f32, bool fine256) {
     if (C < 192 || b->second.length != C || l1 % (2 * C) || e.length != l1 / 2) continue;
     const int I = (int)(l1 / (2 * C));
     if (I <= GRAN || I % GRAN) continue;
-    layers.push_back({pre, (int)C, I, units}); units += I;
+    layers.push_back({pre, (int)C, I, units}); units += I; maxC = std::max(maxC, C);
   }
   const double tol = eps(f32);
   if (layers.empty() || tol < 0) return;
   double *h = nullptr, *tot = nullptr, *dScore = nullptr;
-  CK(keptMalloc(&h, units * 8)); CK(keptMalloc(&dScore, units * 8)); CK(keptMalloc(&tot, 512 * 8));
+  CK(keptMalloc(&h, units * 8)); CK(keptMalloc(&dScore, units * 8)); CK(keptMalloc(&tot, maxC * sizeof(double)));
   std::vector<double> score(units);
   for (const Layer& l : layers) {
     const float *W1 = M.dev(l.pre + ".transition1"), *W2 = M.dev(l.pre + ".transition2");
@@ -145,16 +145,17 @@ inline void compactTransitions(int seg, bool f32, bool fine256) {
     unitShareK<<<(unsigned)((l.I + 127) / 128), 128, 0, STREAM>>>(W2, h + l.at, tot, l.C, l.I, dScore + l.at);
   }
   CK(cudaMemcpyAsync(score.data(), dScore, units * 8, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
-  static LF_TLS std::vector<std::vector<int>> keeps;      // (host sides of the copies below, alive until the drain)
-  std::vector<int*> devKeep; std::vector<float*> tmp; keeps.clear(); keeps.reserve(layers.size());
+  struct Plan { const Layer* l; int K; std::vector<int> order; };
+  std::vector<Plan> plans; plans.reserve(layers.size());
+  size_t maxK = 0, maxN = 0;
   for (const Layer& l : layers) {
     std::vector<int> order(l.I);
     const int live = liveCount(score.data() + l.at, order, tol);
 #ifdef LF_LIVE_UNITS_LOG
     fprintf(stderr, "live units: %s %d of %d\n", l.pre.c_str(), live, l.I);
 #endif
-    const std::string n1 = l.pre + ".transition1", n2 = l.pre + suffix;
-    float *W1 = const_cast<float*>(M.dev(n1)), *W2 = const_cast<float*>(M.dev(n2));
+    const std::string n2 = l.pre + suffix;
+    float* W2 = const_cast<float*>(M.dev(n2));
     if (!live) CK(cudaMemsetAsync(W2, 0, (size_t)l.I * l.C * 4, STREAM));
     int K = std::max(GRAN, (live + GRAN - 1) / GRAN * GRAN);
     // (Hopper's one-kernel transition at 256 channels is built for 1,024 and 512 units, and 1,024 there beats two passes at 640 or more)
@@ -162,19 +163,29 @@ inline void compactTransitions(int seg, bool f32, bool fine256) {
       K = K <= 512 ? std::min(512, l.I) : l.I;
     if (K >= l.I) continue;
     order.resize(K); std::sort(order.begin(), order.end());
-    keeps.push_back(std::move(order));
-    int* dk = nullptr; float* t = nullptr; const size_t n = (size_t)3 * l.C * K;
-    CK(keptMalloc(&dk, K * sizeof(int))); CK(keptMalloc(&t, n * 4)); devKeep.push_back(dk); tmp.push_back(t);
-    CK(cudaMemcpyAsync(dk, keeps.back().data(), K * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-    gatherUnitsK<<<(unsigned)std::min<size_t>((n + 255) / 256, 4096), 256, 0, STREAM>>>(W1, W2, dk, l.C, l.I, K, t, t + (size_t)2 * l.C * K);
-    CK(cudaMemcpyAsync(W1, t, (size_t)2 * l.C * K * 4, cudaMemcpyDeviceToDevice, STREAM));
-    CK(cudaMemcpyAsync(W2, t + (size_t)2 * l.C * K, (size_t)l.C * K * 4, cudaMemcpyDeviceToDevice, STREAM));
-    M.index.at(n1).length = (size_t)2 * l.C * K; M.index.at(n2).length = (size_t)l.C * K;
+    maxK = std::max(maxK, (size_t)K);
+    maxN = std::max(maxN, (size_t)3 * l.C * K);
+    plans.push_back({&l, K, std::move(order)});
+  }
+  int* dk = nullptr; float* t = nullptr;
+  if (!plans.empty()) {
+    CK(keptMalloc(&dk, maxK * sizeof(int)));
+    CK(keptMalloc(&t, maxN * 4));
+    for (const Plan& p : plans) {
+      const Layer& l = *p.l; const int K = p.K; const size_t n = (size_t)3 * l.C * K;
+      const std::string n1 = l.pre + ".transition1", n2 = l.pre + suffix;
+      float *W1 = const_cast<float*>(M.dev(n1)), *W2 = const_cast<float*>(M.dev(n2));
+      CK(cudaMemcpyAsync(dk, p.order.data(), (size_t)K * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      gatherUnitsK<<<(unsigned)std::min<size_t>((n + 255) / 256, 4096), 256, 0, STREAM>>>(W1, W2, dk, l.C, l.I, K, t, t + (size_t)2 * l.C * K);
+      CK(cudaMemcpyAsync(W1, t, (size_t)2 * l.C * K * 4, cudaMemcpyDeviceToDevice, STREAM));
+      CK(cudaMemcpyAsync(W2, t + (size_t)2 * l.C * K, (size_t)l.C * K * 4, cudaMemcpyDeviceToDevice, STREAM));
+      M.index.at(n1).length = (size_t)2 * l.C * K; M.index.at(n2).length = (size_t)l.C * K;
+    }
   }
   CK(cudaStreamSynchronize(STREAM));
-  for (int* p : devKeep) CK(cudaFree(p));
-  for (float* p : tmp) CK(cudaFree(p));
-  CK(cudaFree(h)); CK(cudaFree(dScore)); CK(cudaFree(tot));
+  if (dk) CK(lfFree(dk));
+  if (t) CK(lfFree(t));
+  CK(lfFree(h)); CK(lfFree(dScore)); CK(lfFree(tot));
 #else
   (void)seg; (void)f32; (void)fine256;
 #endif
