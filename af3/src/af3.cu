@@ -2419,14 +2419,15 @@ static int foldMain(int argc, char** argv) {
 #if LF_MOL1_NARROW_GRAPH && !defined(LF_SCRATCH_PROOF)
     // A native draw rules out capture of the full pass. Leave that decision
     // and its fixed-draw graph alone. Sparse plans can vary by pass.
+    const bool narrowGraphArch = hopperKernels() || (LF_MOL1_NARROW_GRAPH_SM80 && ccOf() == 80 && (lastPass >= 7 || t.n >= 200));
     if (fast && t.native && t.p16 && t.C == 448 && lastPass >= 3 && !t.mcOn && !trunkOracle &&
         GRAPHS && !STAGES && !SCRATCH_DIRECT && !sparseAllowed() && mg::WORLD == 1 &&
-        hopperKernels() && !family.empty() && af3bundle::dialectName(family) == std::string("mol1"))
+        narrowGraphArch && !family.empty() && af3bundle::dialectName(family) == std::string("mol1"))
       narrowGraph = &molGraph;
     // Protenix-2 the same way: its MSA draw and MC dropout stay eager, its pairformer blocks replay as one graph
     // (H100, --fp8 --approx=2, same bytes: 400 tokens 1391.1 -> 1379.8 ms, 1000 tokens 7065.3 -> 7054.3 ms)
     else if (fast && t.p16 && (t.native || t.mcOn) && lastPass >= 3 && !trunkOracle && GRAPHS && !STAGES &&
-             !SCRATCH_DIRECT && !sparseAllowed() && mg::WORLD == 1 && hopperKernels() && !family.empty() &&
+             !SCRATCH_DIRECT && !sparseAllowed() && mg::WORLD == 1 && narrowGraphArch && !family.empty() &&
              af3bundle::dialectName(family) == std::string("protenix2"))
       narrowGraph = &molGraph;
 #endif

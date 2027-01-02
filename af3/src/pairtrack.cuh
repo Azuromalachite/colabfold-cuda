@@ -5709,6 +5709,20 @@ inline bool mpfaGridStaticEligible(const std::string& gPre, const float* pair,
 }
 #endif
 
+#ifndef LF_MOL1_NARROW_GRAPH_SM80
+#define LF_MOL1_NARROW_GRAPH_SM80 0   // (until it is tested on an A100)
+#endif
+#if LF_MOL1_NARROW_GRAPH_SM80 != 0 && LF_MOL1_NARROW_GRAPH_SM80 != 1
+#error "LF_MOL1_NARROW_GRAPH_SM80 must be 0 or 1"
+#endif
+#if LF_MOL1_NARROW_GRAPH_SM80 && defined(LF_AF3_MAIN_TU)
+// A narrow graph covers a fixed set of blocks on one input. Each attention direction
+// has its own prefix. Keep the eager chunk size, not the capacity of a shared slot
+// that another family may grow between warm-up and capture.
+using NarrowGridRows80 = std::map<std::string, size_t>;
+inline LF_TLS NarrowGridRows80* NARROW_GRID_ROWS80 = nullptr;
+#endif
+
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
                    const std::string& pre, bool tr, bool swapBias, bool haveTgQkvg = false
@@ -7971,6 +7985,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           leverRows("grid.rows", g90PerRow, n, baseSpare + tailOutReserve) >= (size_t)n)
         R = n;
 #endif
+    }
+#endif
+#if LF_MOL1_NARROW_GRAPH_SM80 && defined(LF_AF3_MAIN_TU)
+    // A smaller R can introduce a grid.out16 tail that was never allocated.
+    if (NARROW_GRID_ROWS80 && LF_GRID_DIRECT && directOut && !SCRATCH_NS &&
+        !GRID_JOIN.want && !spWidePerRow && !wide8 && !mpfaWhole) {
+      auto& saved = *NARROW_GRID_ROWS80;
+      if (!capturingNow()) saved[pre] = R;
+      else if (auto it = saved.find(pre); it != saved.end()) R = it->second;
     }
 #endif
   }

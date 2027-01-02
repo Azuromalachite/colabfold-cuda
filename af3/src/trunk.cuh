@@ -6290,6 +6290,9 @@ struct Mol1NarrowGraph {
   cudaGraphExec_t exec = nullptr;
   bool refused = false;
   int launches = 0, recaptures = 0;
+#if LF_MOL1_NARROW_GRAPH_SM80 && defined(LF_AF3_MAIN_TU)
+  NarrowGridRows80 gridRows80;
+#endif
   std::map<std::string, size_t> warm;
   std::map<std::string, std::pair<void*, size_t>> held;
   std::set<int> prevSlots;
@@ -6340,6 +6343,16 @@ struct Mol1NarrowGraph {
     if (tin90::LNH.want) tin90::lnhStandalone();
     singleTrackJoin();
     if (!exec) {
+#if LF_MOL1_NARROW_GRAPH_SM80 && defined(LF_AF3_MAIN_TU)
+      // The owner's warm map below still checks actual slot allocation before capture.
+      // A recapture after storage changes must record a fresh set of row counts.
+      struct RestoreGridRows {
+        NarrowGridRows80* previous = NARROW_GRID_ROWS80;
+        ~RestoreGridRows() { NARROW_GRID_ROWS80 = previous; }
+      } restoreRows;
+      if (warm.empty()) gridRows80.clear();
+      NARROW_GRID_ROWS80 = ccOf() == 80 ? &gridRows80 : nullptr;
+#endif
       // Collect the actual names (including slot.* and @side) used by this
       // section alone. Preserve the outer pass's accounting as well.
       std::map<std::string, size_t> prefix;
