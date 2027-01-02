@@ -465,3 +465,42 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## Protenix-2 on Ada: LF_GRIDIN_WIDE_ADA=2 gains under 1% and moves the structure 1.6 A
+
+`gridin_wide_ada.h` names the case in its own comment: the default `=1` covers 384 (OpenDDE)
+and 320/448 (Mol-1), while `=2` adds "256 (Protenix-2 and Chai-1 missed) and 512". Protenix-2 is
+width 256, so a default build leaves it on the Ampere path -- at 394 tokens
+`grid16_80::gridIn16RegFused80K` is **16.2%** of the fold and `glu256_80K` another **15.1%**.
+
+Measured on one 4090 (128 SMs), `--fp8 --approx=2`, warm mirrored ABBA, no compilers running:
+
+```
+dispatch      gridwa 102 -> 518 launches, grid16_80 209 -> 1
+394 tok       trunk  626.6 -> 620.7 ms  -0.94%   total 687.5 -> 682.4 ms  -0.73%
+933 tok       trunk 3678   -> 3665   ms  -0.35%
+
+all-atom RMSD 1.6409 A, max 7.417 A, 62.1% of 3,264 atoms move more than 1 A
+CA 1.4707 A   pseudo-beta 1.6256 A   mean pLDDT 36.58 -> 36.49
+null control  default arm against itself, same seed: byte-identical, 0.0000 A
+```
+
+**The trade is not worth taking at this width**, and the default looks right. A point at the
+short end, a third of that at 933, against a structure that moves 1.6 A on most of its atoms.
+The pLDDT barely moving is not reassurance: it means the model is equally confident about a
+different answer, and choosing between them needs a reference. That the width was "missed" by
+FoldBench rather than rejected by it reads as a reason for the default, not an oversight.
+
+Unchecked: Chai-1, which shares the 256 width; and whether a scored benchmark target moves the
+same distance, since the input here is a 394-residue slice.
+
+### A host-side gate leaves SASS identical, so launch counts are the only proof
+
+Two traps in one measurement. `build2.sh` passes `--incremental`, so the first `=2` build reused
+the CUDA objects and produced an identical SASS hash with a changed `.text` -- a silent no-op
+indistinguishable from "the flag did nothing". And a *clean* build also leaves SASS identical
+here, because the gate is host-side dispatch over templates that are already instantiated.
+
+So neither binary size, nor `.text`, nor a SASS hash can confirm this kind of switch. Count the
+launches in a `--profile-trace` and name the kernel that should appear and the one that should
+vanish. `209 -> 1` is a fact; "the define was on the command line" is not.
