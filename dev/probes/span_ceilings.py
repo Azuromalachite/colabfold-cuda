@@ -127,12 +127,23 @@ def main():
     if a.fragility:
         # The offsets, not the durations, can be what keeps a side off the critical path.
         # A scheduling change perturbs s, so a result that depends on it is fragile.
+        #
+        # Count the flips per row, never the net: a group can hold as many producer->reader
+        # as reader->producer and leave the totals identical while every pair changed sides.
+        # (Found by KITE: rows (s,R,P) = (2,10,9) and (-2,9,10) flip both ways at s=0 and
+        # keep a producer-last count of 1/2.)
+        n = len(parsed)
         now = sum(1 for _, o, r, p in parsed if o + p > r)
         at0 = sum(1 for _, o, r, p in parsed if p > r)
-        n = len(parsed)
+        p2r = sum(1 for _, o, r, p in parsed if (o + p > r) and not (p > r))
+        r2p = sum(1 for _, o, r, p in parsed if not (o + p > r) and (p > r))
+        ties = sum(1 for _, o, r, p in parsed if p == r)
         print(f"\nFragility: producer finishes last in {now}/{n} ({now/n*100:.0f}%) as launched, "
               f"{at0}/{n} ({at0/n*100:.0f}%) if every offset were zero.")
-        moved = abs(now - at0) / n * 100
+        print(f"  Sides that change at s=0: {p2r + r2p}/{n} "
+              f"({p2r} producer->reader, {r2p} reader->producer"
+              f"{f', {ties} tied at s=0' if ties else ''}).")
+        moved = (p2r + r2p) / n * 100
         print("  The limiting side is set by launch order, not by the durations."
               if moved >= 20 else
               "  The limiting side survives the offsets going away.")

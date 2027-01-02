@@ -540,10 +540,19 @@ were zero? It separates two cases that look identical in the ceiling table:
 
 ```
 1,400 tokens   producer last 366/416 (88%) as launched, 112/416 (27%) at s=0
+               sides that change: 254/416 (254 producer->reader, 0 the other way)
                  -> the limiting side is set by launch order, not the durations
   400 tokens   producer last 499/520 (96%) as launched, 499/520 (96%) at s=0
+               sides that change: 0/520
                  -> the limiting side survives the offsets going away
-``` Those
+```
+
+**Count the flips per row, never the net.** A group can hold as many `producer->reader` as
+`reader->producer` and leave both totals identical while every single pair changed sides. KITE's
+minimal case is two rows, `(s,R,P) = (2,10,9)` and `(-2,9,10)`: at `s=0` both flip, the
+producer-last count stays `1/2`, and a net-based check reports the schedule as stable when it is
+the opposite. Real data hides milder versions -- at 800 tokens the net movement is 21 and the
+true movement is 25, being 23 one way and 2 the other. Those
 positions are also the ones a scheduling change moves, so a split change that improves the
 producer while shifting the launch offset can look like a win in the producer's column while
 making the real critical side worse.
