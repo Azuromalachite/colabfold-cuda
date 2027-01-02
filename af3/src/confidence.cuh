@@ -639,6 +639,7 @@ inline void boltz2Reembed(float* pair, float* single, const float* trunkPair, co
     pairAddK<P16, float><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(
       reinterpret_cast<float*>(reinterpret_cast<P16*>(pair) + (size_t)i0 * n * C), out, elems);
   }
+  releaseScratchStream({ "conf.prod", "conf.prodOut", "conf.bin" });
 }
 // ...on several GPUs: this rank's rows [lo, lo + rows) of the pair (base: the bf16 slab indexed by global pair), from
 // the trunk slab's same rows; the single whole, as above
@@ -690,6 +691,7 @@ inline void boltz2ReembedRows(float* base, float* single, const void* trunkRows,
     pairAddK<B16, float><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(
       reinterpret_cast<float*>(reinterpret_cast<B16*>(base) + (size_t)i0 * n * C), out, elems);
   }
+  releaseScratchStream({ "conf.prod", "conf.prodOut", "conf.bin" });
 }
 // tmTerm: AlphaFold 3's INTERFACE TM term (tmChainK) - what the chain-level scores are reduced from (writeConfidences);
 // ptm and iptm are reduced, in the head, from the global one. ptmRna: Nucleo's pTM over the RNA tokens (NaN: not this
