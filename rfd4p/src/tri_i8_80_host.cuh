@@ -152,6 +152,73 @@ inline bool triInI8_80RunF8(const half* X, const float* mask, const std::string&
   return tri_i8_80::launchTriInF8(rp, STREAM);
 }
 #endif
+#if LF_RFD4P_GATE_U8_SM89 && LF_RFD4P_TRIIN8_SM89
+inline bool triInI8_80RunGateU8(const half* X, const float* mask, const std::string& pre, half* a, half* b, uint8_t* t2u8,
+                                size_t pairs, size_t cs, const float2* stats, unsigned gn, unsigned gnp) {
+  if (!triInI8_80Available(tri_i8_80::TRI_C, tri_i8_80::TRI_H)) return false;
+  if (pairs < tri_i8_80::TRI_IN_MIN_PAIRS || (gn != 0u && gn < (unsigned)tri_i8_80::TRI_IN_MIN_N)) return false;
+  if (cs < pairs || (cs & 7u) != 0 || !tri_i8_80::triInGateU8KernelReady()) return false;
+  if ((((uintptr_t)X | (uintptr_t)a | (uintptr_t)b | (uintptr_t)t2u8) & 15u) != 0u) return false;
+  const uint8_t* packed = triInI8_80Pack(pre);
+  if (!packed) return false;
+  tri_i8_80::TriInRunParams rp{};
+  rp.X = X;
+  rp.mask = mask;
+  rp.stats = stats;
+  rp.lnW = stats ? W("w/" + pre + ".layer_norm_in.weight") : nullptr;
+  rp.lnB = (stats && hasW("w/" + pre + ".layer_norm_in.bias")) ? W("w/" + pre + ".layer_norm_in.bias") : nullptr;
+  rp.packed = packed;
+  rp.a = a;
+  rp.b = b;
+  rp.t2 = nullptr;
+  rp.t2u8 = t2u8;
+  rp.pp = pairs;
+  rp.cs = cs;
+  rp.gn = gn;
+  rp.gnp = gnp;
+  rp.nGroups = 0;
+  rp.a8 = nullptr;
+  rp.b8 = nullptr;
+  rp.abScale = 1.f;
+  rp.transposeAB = 0;
+  return tri_i8_80::launchTriInGateU8(rp, STREAM);
+}
+
+#if LF_RFD4P_CONTR_FP8_SM89
+inline bool triInI8_80RunF8GateU8(const half* X, const float* mask, const std::string& pre, uint8_t* a8, uint8_t* b8, uint8_t* t2u8,
+                                  size_t pairs, size_t cs, const float2* stats, unsigned gn, unsigned gnp,
+                                  float abScale, bool transposeAB) {
+  if (!triInI8_80Available(tri_i8_80::TRI_C, tri_i8_80::TRI_H)) return false;
+  if (pairs < tri_i8_80::TRI_IN_MIN_PAIRS || (gn != 0u && gn < (unsigned)tri_i8_80::TRI_IN_MIN_N)) return false;
+  if (cs < pairs || (cs & 15u) != 0 || !tri_i8_80::triInF8GateU8KernelReady()) return false;
+  if (transposeAB && (gn == 0u || gnp < gn)) return false;
+  if ((((uintptr_t)X | (uintptr_t)a8 | (uintptr_t)b8 | (uintptr_t)t2u8) & 15u) != 0u) return false;
+  const uint8_t* packed = triInI8_80Pack(pre);
+  if (!packed) return false;
+  tri_i8_80::TriInRunParams rp{};
+  rp.X = X;
+  rp.mask = mask;
+  rp.stats = stats;
+  rp.lnW = stats ? W("w/" + pre + ".layer_norm_in.weight") : nullptr;
+  rp.lnB = (stats && hasW("w/" + pre + ".layer_norm_in.bias")) ? W("w/" + pre + ".layer_norm_in.bias") : nullptr;
+  rp.packed = packed;
+  rp.a = nullptr;
+  rp.b = nullptr;
+  rp.t2 = nullptr;
+  rp.t2u8 = t2u8;
+  rp.pp = pairs;
+  rp.cs = cs;
+  rp.gn = gn;
+  rp.gnp = gnp;
+  rp.nGroups = 0;
+  rp.a8 = a8;
+  rp.b8 = b8;
+  rp.abScale = abScale;
+  rp.transposeAB = transposeAB ? 1 : 0;
+  return tri_i8_80::launchTriInF8GateU8(rp, STREAM);
+}
+#endif
+#endif
 #endif
 
 }  // namespace rfd4p
