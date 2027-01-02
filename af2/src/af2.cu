@@ -2269,6 +2269,8 @@ static int foldMain(int argc, char** argv) {
   // --fast (every fold the standalone and the worker run): the modules' large scratch shared between them (af3/src/
   // common.cuh, SHARED SCRATCH), proved by scribbled folds bit-identical to the unshared build - 2,000 residues, a
   // 1,000:1,000 multimer, a 1,462-residue monomer and a 1,762-residue multimer with templates, and the shorter arms.
+  // Those runs cover the families present at the time. For a new one, confirm it takes a slot with LF_SCRIBBLE_LOG=1.
+  // Compare LF_SCRATCH_PROOF=1 and 2 and the shipping build against mode 0 on its paths, cold and served (dev/af2.md).
   // A family live around another's turns never shares with it, each pair a fold that moved: the template stacks (tmpl.,
   // mtmpl.) around everything their blocks run, the heads around the structure module's, row and column attention and
   // the attention bias around the attention kernel's. (The MSA masks, written once at the embedding and read by every

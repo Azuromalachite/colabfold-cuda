@@ -234,8 +234,10 @@ static int foldMain(int argc, char** argv) {
   const int launchWorld = mg::WORLD;   // (a sharded fold drops to one GPU at its end)
   // a fixed amount kept spare beside a whole form, not a fraction of the card (common.cuh, MEM_RESERVE)
   MEM_RESERVE = (size_t)1 << 30;
-  // the trunk's modules' large scratch shared between them (common.cuh, SHARED SCRATCH): every family below proved by a
-  // scribbled fold bit-identical to the unshared one - one GPU and sharded, the big-input paths, boltz2, MSA, template
+  // The trunk's large scratch (common.cuh, SHARED SCRATCH). Earlier scribbled folds matched the unshared build
+  // on one GPU and sharded, including big inputs, Boltz-2, MSA and templates. Coverage varies by family.
+  // For a new family, check nesting and run the paths that use it. Confirm it takes a slot with LF_SCRIBBLE_LOG=1.
+  // Compare LF_SCRATCH_PROOF=1 and 2 and the shipping build against mode 0, cold and served (see dev/af2.md).
   SHARED_FAMILIES = { "tri.", "grid.", "tr.", "msaatt.", "opm.", "st.", "emb.", "p16.", "tmpl.", "gopm.", "pw." };
   // (chai-1's MSA transition runs inside its weighted averaging, which holds msaatt.ln across it: trunk.cuh msaAttention;
   // and msaBlock takes msaatt.ln and opm.ln in ONE LayerNorm before the outer product mean, so msaatt.ln is held across
