@@ -1138,6 +1138,10 @@ static int foldMain(int argc, char** argv) {
 #if LF_DDE_UNLOCK_SM12 < 0 || LF_DDE_UNLOCK_SM12 > 3
 #error "LF_DDE_UNLOCK_SM12 must be in [0, 3] (1 OpenDDE, 2 OpenDDE-v2)"
 #endif
+#if LF_SPEC_PICARD_DIFF == 2
+    spec_picard::SCORED_JOB = m == "boltz2" && launchWorld == 1 && fast && proc().fp8Asked && !proc().noFp8 && !proc().f32 &&
+                              proc().approx == 2 && !sparseAllowed() && ccOf() == 120 && gemm16Sms() == 188 && fp8Tensor();
+#endif
 #if LF_DDE_UNLOCK_SM12 || LF_WIDE_F8L128_SM12
     // Keep standalone experiments and OpenDDE-v2 on the RTX PRO 6000.
     // R checked the combined switch for Protenix-2 and OpenDDE on the RTX 5090.
