@@ -497,3 +497,21 @@ one-sided change; a ceiling near zero is a reason to stop, and one that is large
 case where a single-side change can repay its own overhead.
 
 Reading a ceiling as a forecast is the trap. These are what perfection would buy.
+
+**A pooled ceiling can hide a concentrated one**, which KITE caught in the table above. The
+reader's whole-pass ceiling at 1,400 is 0.3%, yet at launch positions 0-3 it finishes last in
+**32 of 32 pairs** and the producer is never critical there at all:
+
+```
+position    n      span   prod free   gain   reader free   gain   prod crit
+       0    8   1999923     1999923   0.0%       1949907   2.5%          0%
+       2    8   2049314     2049314   0.0%       1945459   5.1%          0%
+       4    8   1963922     1957698   0.3%       1963922   0.0%         88%
+       6    8   2000035     1984435   0.8%       2000035   0.0%        100%
+```
+
+The limiting side inverts completely in the first four slots. `--block N` groups by position
+within each repeat to show this; read it alongside the pooled table, never instead of it. Those
+positions are also the ones a scheduling change moves, so a split change that improves the
+producer while shifting the launch offset can look like a win in the producer's column while
+making the real critical side worse.

@@ -14,11 +14,20 @@ it cannot pay however fast it gets.  A ceiling is unreachable by construction,
 so a real change gets some fraction of it; treat the number as the budget a
 change has to fit inside, not as a forecast.
 
+A ceiling averaged over a group can hide a concentrated one.  A side worth
+nothing overall may still be the last to finish at a few launch positions, and
+those are exactly the ones a scheduling change moves.  Pass --block N to group
+by position within each repeat instead, and read the two tables together
+(found by KITE on OpenBind-0 dense attention, where the reader's whole-pass
+ceiling is 0.3% at 1,400 tokens yet it finishes last in 32 of 32 pairs at
+positions 0-3).
+
 Input: CSV with columns tokens, start_offset_ns, reader_ns, producer_ns.
 Extra columns are ignored.  Units are arbitrary as long as all three agree.
 
     dev/probes/span_ceilings.py pairs.csv
     dev/probes/span_ceilings.py pairs.csv --scale 0.9   # both sides -10%
+    dev/probes/span_ceilings.py pairs.csv --block 52    # by launch position
 
 Exit status is 0 whatever the numbers say: this reports, it does not gate.
 """
@@ -36,6 +45,10 @@ def main():
     ap.add_argument("--scale", type=float, default=0.9,
                     help="factor applied to BOTH sides for the symmetric column (default 0.9)")
     ap.add_argument("--group", default="tokens", help="column to group rows by (default tokens)")
+    ap.add_argument("--block", type=int, metavar="N",
+                    help="ignore --group; treat rows as repeats of N positions and group by "
+                         "position within the block, to expose a ceiling concentrated at a few "
+                         "launch slots")
     a = ap.parse_args()
 
     try:
@@ -49,6 +62,27 @@ def main():
     if missing:
         sys.exit(f"{a.csv}: missing column(s) {', '.join(sorted(missing))}")
     group = a.group if a.group in rows[0] else None
+    if a.block is not None:
+        if a.block < 1:
+            sys.exit("--block must be 1 or more")
+        if group:
+            # Positions repeat within each value of the grouping column, not across the file.
+            seen, idx = {}, []
+            for r in rows:
+                k = r.get(group)
+                idx.append(seen.get(k, 0))
+                seen[k] = seen.get(k, 0) + 1
+        else:
+            idx = list(range(len(rows)))
+        for r, i in zip(rows, idx):
+            r["__pos"] = str(i % a.block)
+        if group:
+            vals = {r.get(group) for r in rows}
+            if len(vals) > 1:
+                print(f"note: --block pools {len(vals)} values of '{group}' into each position; "
+                      f"spans of different sizes are being medianed together. Filter to one "
+                      f"first if that is not what you want.", file=sys.stderr)
+        group = "__pos"
 
     parsed = []
     for i, r in enumerate(rows, 2):
@@ -59,8 +93,9 @@ def main():
             sys.exit(f"{a.csv} line {i}: {e}")
 
     keys = sorted({k for k, *_ in parsed}, key=lambda v: (0, int(v)) if str(v).lstrip("-").isdigit() else (1, v))
-    w = max(len(str(group or "group")), max(len(str(k)) for k in keys))
-    print(f"{str(group or 'group'):>{w}} {'n':>5} {'span':>12} {'overlap':>8} "
+    w = max(len("position" if group == "__pos" else str(group or "group")),
+            max(len(str(k)) for k in keys))
+    print(f"{('position' if group == '__pos' else str(group or 'group')):>{w}} {'n':>5} {'span':>12} {'overlap':>8} "
           f"{'prod free':>12} {'gain':>6} {'reader free':>12} {'gain':>6} "
           f"{'both x'+format(a.scale,'g'):>12} {'gain':>6} {'prod crit':>9}")
     for k in keys:
