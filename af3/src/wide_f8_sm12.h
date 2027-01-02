@@ -5,7 +5,7 @@
 // A default promoted on an RTX PRO 6000 does not qualify a 5090.
 // An explicit mask requests the measured paths on both cards.
 #ifndef LF_WIDE_F8_MODELS_SM12
-#define LF_WIDE_F8_MODELS_SM12 0
+#define LF_WIDE_F8_MODELS_SM12 2   // OpenDDE: FoldBench round R37, RTX PRO 6000, seeds 692 to 697
 #define LF_WIDE_F8_5090_BITS 0
 #else
 #define LF_WIDE_F8_5090_BITS (LF_WIDE_F8_MODELS_SM12 & 3)
