@@ -6722,17 +6722,59 @@ inline std::string qkvgWeightHad(const std::string& pre, int C, int Wd) {
   }
   return key;
 }
+// A concat made during capture has no bytes yet, even when Wh() already has its address.
+// Pack straight from the four untransposed half projections in that case (#2395, KITE).
+__global__ void packQkvgV512K(const half* q, const half* k, const half* v, const half* g,
+                              half* __restrict__ dst, int C, int wd)
+#if LF_OWN_DIFF
+{
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= (size_t)C * wd) return;
+  const size_t o = i + (i / wd) * 3 * wd;
+  dst[o] = q[i];
+  dst[o + wd] = k[i];
+  dst[o + 2 * wd] = __float2half(__half2float(v[i]) * (1.f / 512.f));
+  dst[o + 3 * wd] = g[i];
+}
+#else
+;
+#endif
 inline std::string qkvgWeightV512(const std::string& pre, int C, int Wd) {
   std::string key = pre + ".qkvg_v512~";
   if (!WH.count(key)) {
-    std::string base = qkvgWeight(pre, C, Wd, false);
-    const half* src = Wh(base);
+    const std::string base = qkvgWeight(pre, C, Wd, false);
     const size_t total = (size_t)C * 4 * Wd;
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    CK(cudaStreamIsCapturing(STREAM, &cap));
-    half* d = cap == cudaStreamCaptureStatusNone ? poolAllocT<half>(total) : dallocT<half>(total);
-    if (cap == cudaStreamCaptureStatusNone) WH_POOL.insert(d);
-    scaleQkvgV512K<<<blocks(total), 256, 0, STREAM>>>(src, d, C, Wd);
+    half* d = nullptr;
+    CaptureRelaxed scope;
+    if (scope.on) {
+      // ptc::kMajor can read d immediately on another stream. Finish this one-off pack first.
+      static LF_TLS cudaStream_t side = nullptr;
+      if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+      CK(keptMalloc(&d, total * sizeof(half)));
+      const auto& parts = CONCAT.at(base).second;
+      const half* p[4];
+      {
+        // A lazy conversion of a file weight must run on the same stream as the pack.
+        struct Restore { cudaStream_t prev = STREAM; ~Restore() { STREAM = prev; } } restore;
+        STREAM = side;
+        for (int j = 0; j < 4; ++j) {
+          const Part& part = parts.at(j);
+          if (part.transposed || part.width != Wd || lenW(part.name) != (size_t)C * Wd) {
+            fprintf(stderr, "%s: unexpected V512 projection layout\n", part.name.c_str()); lfExit(1);
+          }
+          p[j] = Wh(part.name);
+        }
+      }
+      packQkvgV512K<<<blocks(total / 4), 256, 0, side>>>(p[0], p[1], p[2], p[3], d, C, Wd);
+      CK(cudaGetLastError());
+      CK(cudaStreamSynchronize(side));
+    } else {
+      const half* src = Wh(base);
+      d = poolAllocT<half>(total);
+      WH_POOL.insert(d);
+      scaleQkvgV512K<<<blocks(total), 256, 0, STREAM>>>(src, d, C, Wd);
+      pdlMarkPack();
+    }
     WLEN[key] = total;
     WH[key] = d;
   }
