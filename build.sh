@@ -1293,7 +1293,7 @@ for port in "${ports[@]}"; do
         af3:tok90_tu.cu|af3:tok90_e8_tu.cu|af3:tok90_vt8_tu.cu|af3:tok90_hot_tu.cu|af3:tok90_hot_vt8_tu.cu|af3:tokw8_tu.cu|\
         af[23]:opmfused90_tu.cu|af3:chai_triout90_tu.cu|af3:denoisegemm90_tu.cu|af3:denoisegemm90_b_tu.cu|\
         af3:glu90_tu.cu|af3:glu90_wide_tu.cu|af3:goutw90_tu.cu|af3:msapwa90_tu.cu|af3:st90_tu.cu|af3:tin90_tu.cu|\
-        af2:colattn90_tu.cu|af2:colfp8_90_tu.cu|af2:msa_attn90_tu.cu|af2:msa_colpack90_tu.cu|\
+        af2:colattn90_tu.cu|af2:colfp8_90_tu.cu|af2:coltr90_e8_tu.cu|af2:msa_attn90_tu.cu|af2:msa_colpack90_tu.cu|\
         af2:msa_rowqkvg90_tu.cu|af2:msatr90_3wg_tu.cu|af2:opm90_af2_tu.cu|af2:qkvg90_tu.cu|af2:rowfp8_90_tu.cu|\
         af3:trioutin16_tu.cu|af3:glu90_wide.cu|af3:ofold_moe90_tu.cu|bioemu2:tokattn90_tu.cu|bioemu2:s2q90_tu.cu|bioemu2:glu90_tu.cu|\
         ef2:ef2gemm90_tu.cu|ef2:pass90_tu.cu|ef2:trioutin16_tu.cu)

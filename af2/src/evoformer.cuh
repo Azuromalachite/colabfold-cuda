@@ -36,6 +36,7 @@
 #define LF_AF2_SP_ON 0
 #endif
 #include "msa_colpack90.h" // (Hopper --approx: Pre-packed contiguous ColAttn E8/F16 + compact uint8 G8, LF_AF2_COLPACK90)
+#include "coltr90_e8_host.cuh"  // (Hopper --approx=2: 0-ULP fused E4M3 ColAttn OutProj + MSA Transition, LF_AF2_COLTR90_E8HACC)
 #include "rowfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 Main MSA Row Attention + outLn90E8F32, LF_AF2_ROW_FP8)
 #include "colfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 packed contiguous Main MSA Column Attention, LF_AF2_COL_FP8)
 #include "af2_msa_ada.h"   // (Ada sm_89: FP8 Main MSA16 Row/Col Attention + Fused ColOut & Transition, LF_AF2_MSA_ADA)
@@ -1416,13 +1417,17 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       void* em = takeEmittedLn(A + "/query_norm", blk, msa, rows, &xnTrans);
       const std::string ln = S + "msa_transition/input_layer_norm";
       const bool emit = C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C, { F8_TR_LN }));
+      coltr90_e8::Plan colTrPlan{};
+      if constexpr (LF_AF2_COLTR90_E8HACC) { if (em == xn8 && xnTrans && live == rows && live > 2048) colTrPlan = coltr90_e8::prepare(P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), S + "msa_transition", blk, live, rowsN, C, Wp); }
       // Hopper --approx: contiguous [L,N,256] xn8 -> pre-packed 1979 TFLOP/s E4M3 ColAttn -> outLn90E8!
       if (em == xn8 && xnTrans && msa90::on() && msa90::haccOk() && t.msaOnes && C == 256 && Wp == 256 && w.H == 8 && w.D == 32 &&
-          rowsN >= msa90::MIN_ROWS && emit && live == rows && live > 2048) {
+          rowsN >= msa90::MIN_ROWS && (emit || colTrPlan.ok) && live == rows && live > 2048) {
         const msa90::W8Hacc& wq8 = msa90::weightHacc(A + "#" + std::to_string(blk) + "/qkvg4", w.qkvg, C, 4 * Wp);
         const msa90::W8Hacc& wo8 = msa90::weightHacc(A + "#" + std::to_string(blk) + "/out4", w.out, Wp, C);
         uint8_t* o8 = scratch<uint8_t>("fatt.o16", rows * Wp);
         const bool useColPack = colpack90::on() && rowsN <= 512;
+        const bool doColTr = LF_AF2_COLTR90_E8HACC && useColPack && coltr90_e8::canRun(colTrPlan, o8, wo8);
+        if (emit || doColTr) {
         if (useColPack) {
           uint8_t* colBuf = scratch<uint8_t>("fatt.qkvg", colpack90::colPackE8Bytes(L, rowsN));
           colpack90::runColE8Packed(xn8, wq8, w.qkvgBias + 3 * Wp, colBuf, o8, L, rowsN, 1.f / sqrtf((float)w.D));
@@ -1431,11 +1436,13 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
           msa90::runColQkvgE8(xn8, wq8, w.qkvgBias + 3 * Wp, qkvg8, rows);
           msa90::runColFlashE8(qkvg8, o8, L, rowsN, w.H, 1.f / sqrtf((float)w.D));
         }
+        if constexpr (LF_AF2_COLTR90_E8HACC) { if (doColTr) { coltr90_e8::run(colTrPlan, o8, wo8, P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), live); transitionDone = true; return; } }
         F8* xt = scratch<F8>(F8_TR_LN, rows * C);
         msa90::runOutLnE8(o8, wo8, P(A + "/attention/output_b", blk), m16,
                           P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live, useColPack ? 0 : 2, rowsN, L);
         EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
         return;
+        }
       }
       // Hopper --fp8 (non-approx, LF_AF2_COL_FP8): contiguous [L,N,256] xn8 -> FP32-accum E4M3 packed
       // Q8/K8/V16/G8 -> 1D-TMA single-load colFlash90E8PackK -> FP32-accum E4M3 outLn90E8F32K -> F8_TR_LN.
@@ -1602,7 +1609,7 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
           return;
         }
 #endif
-        F8* xt = scratch<F8>(F8_TR_LN, rows * C);
+        F8* xt = scratch<F8>(F8_TR_LN, LF_AF2_COLTR90_E8HACC ? live * C : rows * C);
         outLn256<B16, F8>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
                           P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live);
         EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
