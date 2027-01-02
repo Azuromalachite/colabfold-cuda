@@ -24,7 +24,7 @@
 #define LF_MXFP8_GOUT_MIN_C 256
 #endif
 #ifndef LF_CHAI_JOIN_GOUT_SM12
-#define LF_CHAI_JOIN_GOUT_SM12 0
+#define LF_CHAI_JOIN_GOUT_SM12 1
 #endif
 #if LF_CHAI_JOIN_GOUT_SM12 != 0 && LF_CHAI_JOIN_GOUT_SM12 != 1
 #error "LF_CHAI_JOIN_GOUT_SM12 must be 0 or 1"
