@@ -318,6 +318,15 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
     rank[i] = count[hr[i]]++;
   }
   for (int k = 0; k < NK; ++k) start[k + 1] = start[k] + count[k / DDE_ROLES] * count[k % DDE_ROLES];
+  struct StructuralGuard {
+    Structural& s; float* tmp = nullptr; bool commit = false;
+    ~StructuralGuard() noexcept {
+      if (commit) return;
+      (void)cudaStreamSynchronize(STREAM);
+      for (float* p : {tmp, s.single, s.pair, s.targetFeat, s.bias, s.seqMask, s.pairMask})
+        if (p) (void)lfFree(p);
+    }
+  } sGuard{s};
   StructuralRoom roomHere(pairs, C);     // (short of room for the structural pair: the blocked triangle - above)
   const int* parent = Idev("structural.parent"); const int* role = Idev("structural.role");
   // s_inputs and the single
@@ -400,7 +409,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   }
   if (!fastExpandDone) {
     const float* tp32 = trunkPair;
-    float* tmpTp32 = nullptr;
+    float*& tmpTp32 = sGuard.tmp;
     if (trunkPair16) {
       const size_t tc = (size_t)nRes * (size_t)nRes * (size_t)C;
       tmpTp32 = dalloc(tc);
@@ -432,7 +441,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
       if (s.pair16) scatter(reinterpret_cast<P16*>(s.pair)); else scatter(s.pair);
     }
     releaseScratch({ "st.gathered", "st.projected", "st.order", "st.table" });
-    if (tmpTp32) CK(lfFree(tmpTp32));
+    if (tmpTp32) { CK(lfFree(tmpTp32)); tmpTp32 = nullptr; }
   }
   s.bias = dalloc(pairs);
   attentionBiasK<<<blocks(pairs), 256, 0, STREAM>>>(s.bias, sp, tw, pv, nx, ty, W(E + "attnBiasSameParent"),
@@ -548,6 +557,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   }
 #endif
   stage("structural.refine");
+  sGuard.commit = true;
   return s;
 }
 
