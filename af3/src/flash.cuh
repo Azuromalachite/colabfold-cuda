@@ -5827,11 +5827,11 @@ inline LF_TLS int FLASH_QLO = 0, FLASH_QHI = 0, FLASH_BIAS_ROWS = 0;
 // A16 fallback too, even when another shape set the overflow flag.
 inline bool fg2rl2Retry(int n) {
 #if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80 || LF_FG2R_L2_SM86) && defined(LF_AF3_MAIN_TU)
+  (void)n;
   if (fl90::PV_HACC_OFF) {
     const int cc = ccOf();
-    return (LF_FG2R_L2_SM89 && cc == 89 && n >= 512) || (LF_FG2R_L2_SM12 && cc == 120) ||
-           (LF_FG2R_L2_SM80 && cc == 80 && n >= LF_FG2R_L2_SM80_MIN_N) ||
-           (fg2rl2::ST3_SM86 && cc == 86 && n >= LF_FG2R_L2_SM86_MIN_N);
+    return (LF_FG2R_L2_SM89 && cc == 89) || (LF_FG2R_L2_SM12 && (cc == 120 || cc == 121)) ||
+           (LF_FG2R_L2_SM80 && cc == 80) || (fg2rl2::ST3_SM86 && cc == 86);
   }
 #else
   (void)n;
