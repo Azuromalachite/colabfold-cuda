@@ -318,6 +318,15 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
     rank[i] = count[hr[i]]++;
   }
   for (int k = 0; k < NK; ++k) start[k + 1] = start[k] + count[k / DDE_ROLES] * count[k % DDE_ROLES];
+  struct StructuralGuard {
+    Structural& s; bool commit = false;
+    ~StructuralGuard() noexcept {
+      if (commit) return;
+      (void)cudaStreamSynchronize(STREAM);
+      for (float* p : {s.single, s.pair, s.targetFeat, s.bias, s.seqMask, s.pairMask})
+        if (p) (void)cudaFree(p);
+    }
+  } sGuard{s};
   StructuralRoom roomHere(pairs, C);     // (short of room for the structural pair: the blocked triangle - above)
   const int* parent = Idev("structural.parent"); const int* role = Idev("structural.role");
   // s_inputs and the single
@@ -548,6 +557,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   }
 #endif
   stage("structural.refine");
+  sGuard.commit = true;
   return s;
 }
 
