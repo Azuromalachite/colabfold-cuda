@@ -9,8 +9,13 @@
 #ifndef LF_DT_F16_WAVE12
 #define LF_DT_F16_WAVE12 1   // 1: recalibrated ST=2 vs ST=3 sm_120a waveCost weights; 0: stock weights
 #endif
+// R measured both wider Q+K tiles on the 170-SM RTX 5090 (#2273).
+// An explicit 1 keeps the wider trial on other large cards. Set 0 to disable.
 #ifndef LF_DT_F16_WIDE192_SM12
-#define LF_DT_F16_WIDE192_SM12 0  // 1: try two wider tiles for the hybrid 768 -> 1536 Q+K slice
+#define LF_DT_F16_WIDE192_SM12 1
+namespace dtf16_12 { inline constexpr bool wide192Auto = true; }
+#else
+namespace dtf16_12 { inline constexpr bool wide192Auto = false; }
 #endif
 #if LF_DT_F16_WIDE192_SM12 != 0 && LF_DT_F16_WIDE192_SM12 != 1
 #error "LF_DT_F16_WIDE192_SM12 must be 0 or 1"
@@ -84,10 +89,11 @@ LF_SM120_FALSE(bool bn192Ready());
 LF_SM120_FALSE(bool ready());
 
 #if LF_DT_F16_WIDE192_SM12
+inline constexpr bool wide192Card(int sms) { return wide192Auto ? sms == 170 : sms >= 170; }
 // For the measured slice only. A grid of 64x64 tiles must exceed eight
 // waves, while the chosen 192-wide grid stays within twice the SM count.
 inline int wide192Tile(int M, int N, int K, int ldy, int sms) {
-  if (sms < 170 || M <= 3000 || M > 8192 || N != 1536 || K != 768 || ldy != 3072) return 0;
+  if (!wide192Card(sms) || M <= 3000 || M > 8192 || N != 1536 || K != 768 || ldy != 3072) return 0;
   if (((M + 63) / 64) * 24 <= 8LL * sms) return 0;
   if (((M + 95) / 96) * 8 <= 2LL * sms) return 96;
   if (((M + 127) / 128) * 8 <= 2LL * sms) return 128;

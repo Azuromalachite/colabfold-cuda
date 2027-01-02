@@ -464,7 +464,7 @@ static int initBaseMask(int dev) {
   }
 #endif
 #if LF_DT_F16_WIDE192_SM12
-  if (deviceSmCount() >= 170 &&
+  if (wide192Card(deviceSmCount()) &&
       prepKernel(dtF16Gemm12K<96, 192, 2, 4, 2, 2, 4, 0>, wide192Smem<96>()) &&
       prepKernel(dtF16Gemm12K<128, 192, 2, 4, 2, 1, 4, 0>, wide192Smem<128>())) mask |= 16;
 #endif

@@ -36,7 +36,13 @@ int main() {
   constexpr int N = 1536, K = 768, ldy = 3072;
   const float nan = std::numeric_limits<float>::quiet_NaN();
   REQUIRE(!closeEnough(nan, 0.f) && !closeEnough(0.f, nan));
+  // With no override only the 5090 takes the new default. The explicit
+  // comparison above exercises both card sizes and all shape boundaries.
   for (int sms : {170, 188}) {
+    if (sms == 188 && wide192Auto) {
+      REQUIRE(wide192Tile(4000, N, K, ldy, sms) == 0);
+      continue;
+    }
     const int lo = sms == 170 ? 3585 : 3969;
     const int mid = sms == 170 ? 4032 : 4512;
     const int hi = sms == 170 ? 5376 : 6016;
@@ -48,11 +54,16 @@ int main() {
     REQUIRE(wide192Tile(hi + 1, N, K, ldy, sms) == 0);
   }
   REQUIRE(!wide192Tile(4000, N, K, ldy, 169));
-  REQUIRE(!wide192Tile(4000, N, K, N, 188));
-  REQUIRE(!wide192Tile(4000, 2304, K, ldy, 188));
+  REQUIRE(!wide192Tile(4000, N, K, N, 170));
+  REQUIRE(!wide192Tile(4000, 2304, K, ldy, 170));
   int dev, sms;
   GPU(cudaGetDevice(&dev));
   GPU(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+  if (wide192Auto && sms == 188) {
+    REQUIRE(ready() && !wide192Ready());
+    std::puts("SKIP: 188-SM stock dispatch confirmed. Define LF_DT_F16_WIDE192_SM12=1 to exercise the wide tiles.");
+    return 77;
+  }
   if (sms != 170 && sms != 188) {
     std::fprintf(stderr, "SKIP: need a 170 or 188 SM Blackwell GPU, found %d SMs\n", sms);
     return 77;
