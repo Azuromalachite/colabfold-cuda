@@ -465,3 +465,31 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## Check what a padding precondition costs before calling a change bit-exact
+
+A gate that rejects awkward sizes is often defended as vestigial: the helpers downstream pad
+anyway, so the gate can go and those sizes join the fast path at zero ULP. Read the helpers
+before accepting that. In `af3` the padding is frequently behind the approximation level:
+
+```c
+qPackedOn  (common.cuh:336)  rows8 = (n & 7) == 0 || (!padOff && lfmath::allowApprox2() && qPackedPadPass());
+kv8pOn     (common.cuh:593)  kv8pEnv() && noPer && ((n & 3) == 0 || (kv8pPadEnv() && ... && lfmath::allowApprox2()));
+allowApprox2 (common.cuh:222)  { return APPROX_MODE >= 2; }
+```
+
+`common.cuh:256` states the consequence outright -- *"levels 0 / 1 keep the flat plane and their
+bytes"*. So at the default level and at `--approx=1` those helpers still require `n % 8 == 0`
+and `n % 4 == 0` respectively, and a size admitted by removing a gate would reach them with the
+padding inactive.
+
+**A claim of bit-exactness that holds only at an approximation level is worth one sentence of
+its own.** Both halves can be true at once -- the lengths really are exact, at level 2 -- but a
+reader who takes "0 ULP" at face value and runs at level 0 is in a regime nobody analysed. State
+the level the exactness was established at, in the same breath as the exactness.
+
+Related: read the gate's clauses in order before concluding anything about your own hardware. In
+`Rc8Fork::split` (`flash90.cuh:4581`) the first clause is `sms != 132`, where `sms` is
+`cudaDevAttrMultiProcessorCount`. On a 128-SM card every later clause is unreachable, so the
+feature can be neither verified nor regressed there -- a useful thing to establish before
+building.
