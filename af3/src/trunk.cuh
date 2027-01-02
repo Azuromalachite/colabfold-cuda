@@ -3155,7 +3155,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
         unsigned* ovf = fl90::pvOvfSlot();
         if (ovf) {
           const size_t i4Bytes = opm_rhad64_i4::scratchBytes(n * O, maxBi * O, S);
-          if (unsigned char* buf = scratch<unsigned char>("opm.rhad64i4", i4Bytes, false)) {
+          if (unsigned char* buf = opm_rhad64_i4::workspace(i4Bytes)) {
             opmI4Buf = buf;
             opmI4Ovf = ovf;
           }
@@ -3191,6 +3191,8 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       bool done = false;
 #if LF_OPM_RHAD64_I4
       if constexpr (std::is_same_v<T, half>) {
+        // Keep the per-chunk cutoff. With n=1201 and O=32, a cap of 109
+        // leaves 2 rows (FP16), while a cap of 54 leaves 13 (INT4).
         if (!done && opmI4Buf && opm_rhad64_i4::eligible(ccOf(), n * O, bi * O, S)) {
           fl90::PV_HACC_USED = true;
           opm_rhad64_i4::run(STREAM, n * O, bi * O, S, down, R, n * O, L + (size_t)i0 * O, n * O,

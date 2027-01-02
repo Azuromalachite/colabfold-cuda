@@ -3519,6 +3519,12 @@ static int foldMain(int argc, char** argv) {
       if ((size_t)t.S * t.n <= pairs) releaseScratchStream({ trimul_chroute_q4::workKey });
     }
 #endif
+#if LF_OPM_RHAD64_I4
+    if (LEVERS.erase(opm_rhad64_i4::workKey)) {
+      SCRATCH_ASKED.erase(opm_rhad64_i4::workKey);
+      if ((size_t)t.S * t.n <= pairs) releaseScratchStream({ opm_rhad64_i4::workKey });
+    }
+#endif
 #if LF_OPM_HAD64_I8
     // The graph is gone and no later stage needs the INT8 contraction.
     // If the MSA was shallow the private buffer can still be resident.

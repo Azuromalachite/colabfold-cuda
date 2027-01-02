@@ -401,6 +401,29 @@ inline size_t scratchBytes(int M, int N, int K) {
          align256(nk * Mp * sizeof(float)) + align256(nk * Np * sizeof(float));
 }
 
+#ifndef LF_OPM_RHAD64_I4_STANDALONE
+// A private name, like opm8.work. A different family can grow or reuse a
+// shared slot. Its presence alone would not prove this optional path ran.
+constexpr const char* workKey = "opm4.work";
+inline unsigned char* workspace(size_t bytes) {
+  if (SCRATCH_NS) return nullptr;
+  if (capturingNow()) {
+    const auto plan = LEVERS.find(workKey);
+    const auto held = SCRATCH.find(workKey);
+    if (plan == LEVERS.end() || !plan->second.taken || plan->second.reserved < bytes ||
+        held == SCRATCH.end() || !held->second.first || held->second.second < bytes) return nullptr;
+  } else if (!leverForScratch(workKey, {{workKey, bytes}})) {
+    return nullptr;
+  }
+  auto* buf = scratch<unsigned char>(workKey, bytes, false);
+  if (!buf) {
+    LEVERS[workKey].taken = false;
+    SCRATCH_ASKED.erase(workKey);  // no retry of the optional buffer before capture
+  }
+  return buf;
+}
+#endif
+
 inline bool probeOk(cudaError_t st) {
   if (st == cudaSuccess) return true;
   if (st != cudaErrorInvalidValue && st != cudaErrorInvalidDeviceFunction &&
