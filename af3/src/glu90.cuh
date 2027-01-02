@@ -174,7 +174,7 @@ G90_DEVI void mbar_arrive_remote(uint64_t* bar, uint32_t peerRank) {
 }
 #endif
 
-#if !defined(LF_AF3_MAIN_TU)
+#if !defined(LF_AF3_MAIN_TU) && !defined(LF_GLU90_WIDE_TU)
 __global__ void __launch_bounds__(NTHR, 1) glu90K(const __grid_constant__ Params p)
 #if LF_OWN(0)
 {
@@ -544,6 +544,7 @@ inline bool use(int C, int I, size_t rows) {
 
 #if defined(LF_AF3_MAIN_TU)
 LF_H90_TRY(bool tu_launchRes(int form, int C, const ParamsR& p, int sms, cudaStream_t stream));
+LF_H90_TRY(bool tu_launchResWide(int form, int C, const ParamsR& p, int sms, cudaStream_t stream));
 LF_H90_LAUNCH(void tu_launchBf16(int opt, const Params& p, int sms, cudaStream_t stream));
 #endif
 // The held-weights widening of rows [rows][C] at x by the tile-ordered weights at w (both bf16, or both e4m3) into out, if it takes the call
@@ -565,7 +566,8 @@ inline bool launchHeld(int form, const void* x, const void* w, void* out, size_t
   p.tm_o = tc5a::map3(o8 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, out, {(uint64_t)I, rows, 1}, {I * eo, rows * I * eo},
                       {o8 ? 128u : 64u, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.rows = (long long)rows; p.I = I;
-  return tu_launchRes(form, C, p, sms, STREAM);
+  return (C == 384) ? tu_launchRes(form, C, p, sms, STREAM)
+                    : tu_launchResWide(form, C, p, sms, STREAM);
 #else
   return false;
 #endif
@@ -1010,7 +1012,7 @@ __global__ void lnFloatE4K(const float* __restrict__ x, const float* __restrict_
 #endif
 #endif
 
-#if !defined(LF_AF3_MAIN_TU)
+#if !defined(LF_AF3_MAIN_TU) && !defined(LF_GLU90_WIDE_TU)
 template <bool OUT8>
 __global__ void __launch_bounds__(NTHR, 1) glu90Fp8K(const __grid_constant__ Params8 p)
 #if LF_OWN(0)

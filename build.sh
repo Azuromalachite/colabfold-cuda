@@ -1264,7 +1264,7 @@ for port in "${ports[@]}"; do
         af3:ginw90_tu.cu|af3:ginw90_many_tu.cu|af3:tinw90_tu.cu|af3:toutw90_tu.cu|af3:atom90_tu.cu|af3:upswiglu90_tu.cu|\
         af3:tok90_tu.cu|af3:tok90_e8_tu.cu|af3:tok90_vt8_tu.cu|af3:tok90_hot_tu.cu|af3:tok90_hot_vt8_tu.cu|af3:tokw8_tu.cu|\
         af[23]:opmfused90_tu.cu|af3:chai_triout90_tu.cu|af3:denoisegemm90_tu.cu|af3:denoisegemm90_b_tu.cu|\
-        af3:glu90_tu.cu|af3:goutw90_tu.cu|af3:msapwa90_tu.cu|af3:st90_tu.cu|af3:tin90_tu.cu|\
+        af3:glu90_tu.cu|af3:glu90_wide_tu.cu|af3:goutw90_tu.cu|af3:msapwa90_tu.cu|af3:st90_tu.cu|af3:tin90_tu.cu|\
         af2:colattn90_tu.cu|af2:colfp8_90_tu.cu|af2:msa_attn90_tu.cu|af2:msa_colpack90_tu.cu|\
         af2:msa_rowqkvg90_tu.cu|af2:msatr90_3wg_tu.cu|af2:opm90_af2_tu.cu|af2:qkvg90_tu.cu|af2:rowfp8_90_tu.cu|\
         af3:trioutin16_tu.cu|af3:glu90_wide.cu|af3:ofold_moe90_tu.cu|bioemu2:tokattn90_tu.cu|bioemu2:s2q90_tu.cu|bioemu2:glu90_tu.cu|\
@@ -1381,10 +1381,10 @@ for port in "${ports[@]}"; do
           flash90_4x4_8_l48_tu.cu|flash90_4x4_8_l64_e1_tu.cu|flash90_d32_gated_tu.cu|flash90_d64_2x2_tu.cu|flash90_med_gated_tu.cu|ginw90_tu.cu|\
           kshard9_tu.cu) s=25 ;;
           flash90_4x2_16_tu.cu|flash90_4x4_16_l48_tu.cu|flash90_4x4_16_tu.cu|flash90_4x4_8_e0_tu.cu|flash90_4x4_8_l64_tu.cu|\
-          flash90_4x4_8_tu.cu|flash90_d1664_tu.cu|flash90_long_4x2_16_tu.cu|flash90_med_nogate_tu.cu|flash90_seer_wide_tu.cu|glu90_tu.cu|gout90_bias_tu.cu|gout90_gin_tu.cu|\
+          flash90_4x4_8_tu.cu|flash90_d1664_tu.cu|flash90_long_4x2_16_tu.cu|flash90_med_nogate_tu.cu|flash90_seer_wide_tu.cu|gout90_bias_tu.cu|gout90_gin_tu.cu|\
           kshard8_tu.cu|upswiglu90_tu.cu) s=20 ;;
-          flash90_seer_d64_tu.cu|flash90_short_gated_tu.cu|glu90_wide.cu|gout90_hot_tu.cu|tin90_tu.cu|tokw8_tu.cu|tout90_hot_tu.cu) s=15 ;;
-          flash90_d64v8_tu.cu|flash90_keepkv_tu.cu|flash90_short_nogate_tu.cu|ofold_flash80_tu.cu|opmfused90_tu.cu|\
+          flash90_seer_d64_tu.cu|flash90_short_gated_tu.cu|glu90_wide.cu|glu90_wide_tu.cu|gout90_hot_tu.cu|tin90_tu.cu|tokw8_tu.cu|tout90_hot_tu.cu) s=15 ;;
+          flash90_d64v8_tu.cu|flash90_keepkv_tu.cu|flash90_short_nogate_tu.cu|glu90_tu.cu|ofold_flash80_tu.cu|opmfused90_tu.cu|\
           tok90_e8_tu.cu|trioutin16_tu.cu) s=10 ;;
         esac
         printf '%s %s\n' "$s" "$x"

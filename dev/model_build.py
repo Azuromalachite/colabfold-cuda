@@ -43,7 +43,10 @@ UNITS = {
              'flash90_4x4_16_gated_tu.cu flash90_4x4_16_gated_exact_tu.cu '
              'flash90_4x4_8_gated_hot_tu.cu flash90_4x4_8_gated_tu.cu flash90_4x4_8_gated_e0_tu.cu '
              'flash90_d32_gated_tu.cu flash90_seer_wide_tu.cu').split(),
-    'd64': 'flash90_d64_tu.cu flash90_d64_2x2_tu.cu flash90_d64v8_tu.cu flash90_seer_d64_tu.cu'.split(),
+    'd64': ('flash90_d64_tu.cu flash90_d64_2x2_tu.cu flash90_d64v8_tu.cu flash90_seer_d64_tu.cu '
+            'fg2r64_ada_tu.cu fg2r64_sm12_tu.cu fg2r64l2_tu.cu').split(),
+    'glu90_wide': ['glu90_wide_tu.cu'],
+    'msa64': ['msapwa90_tu.cu'],
     'bias': 'gout90_bias_tu.cu gout90_gin_bias_tu.cu'.split(),
     'tokw8': ['tokw8_tu.cu'],
     'chai1': 'chai_triout90_tu.cu chai_triout12_tu.cu'.split(),
@@ -143,6 +146,10 @@ def units(names):
     keep = set(names)
     if widths(names):
         keep.add('wide')
+    if widths(names) or msa_widths(names):
+        keep.add('glu90_wide')
+    if any(MODELS[m][3] == 64 for m in names):
+        keep.add('msa64')
     if any(MODELS[m][1] for m in names):
         keep.add('d64')
     if any(MODELS[m][2] for m in names):

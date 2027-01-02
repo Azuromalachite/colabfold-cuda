@@ -638,13 +638,22 @@ inline bool launchRes(ParamsR a, int sms, cudaStream_t stream) {
   return true;
 }
 template <int FORM>
-inline bool launchResAny(int C, const ParamsR& a, int sms, cudaStream_t stream) {
+inline bool launchRes384(int C, const ParamsR& a, int sms, cudaStream_t stream) {
+  if (C == 384) return launchRes<384, FORM>(a, sms, stream);
+  return false;
+}
+template <int FORM>
+inline bool launchResWide(int C, const ParamsR& a, int sms, cudaStream_t stream) {
   if (C == 192) return launchRes<192, FORM>(a, sms, stream);
   if (C == 256) return launchRes<256, FORM>(a, sms, stream);
   if (C == 320) return launchRes<320, FORM>(a, sms, stream);
-  if (C == 384) return launchRes<384, FORM>(a, sms, stream);
   if (C == 448) return launchRes<448, FORM>(a, sms, stream);
   if (C == 512) return launchRes<512, FORM>(a, sms, stream);
   return false;
+}
+template <int FORM>
+inline bool launchResAny(int C, const ParamsR& a, int sms, cudaStream_t stream) {
+  if (C == 384) return launchRes384<FORM>(C, a, sms, stream);
+  return launchResWide<FORM>(C, a, sms, stream);
 }
 }  // namespace glu90

@@ -1247,11 +1247,14 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER == 0 && !LF_FL_SP_QK
     if (hopperKernels()) (void)fl90::spBufDev();               // deterministic pre-capture allocation for block-sparse pair attention
 #endif
+#if LF_FG2R64_ADA || LF_FG2R64_SM12
+    const bool hasD64Model = m.empty() || m == "rosettafold3" || m == "chai1" || m == "intellifold2" || m == "ofold";
+#endif
 #if LF_FG2R64_ADA
-    { fg2r64_ada::warm(); if (fg2r64_ada::readyMask(false)) fg2r64_ada::OVF_DEV = fl90::pvOvfDev(); }
+    if (hasD64Model) { fg2r64_ada::warm(); if (fg2r64_ada::readyMask(false)) fg2r64_ada::OVF_DEV = fl90::pvOvfDev(); }
 #endif
 #if LF_FG2R64_SM12
-    fg2r64_sm12::warm();
+    if (hasD64Model) fg2r64_sm12::warm();
 #endif
 #if LF_TRIPROD16_SM12 && defined(LF_AF3_MAIN_TU)
     if (!proc().f32) triprod16sm12::warmIfNeeded();
