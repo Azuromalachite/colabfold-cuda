@@ -547,6 +547,24 @@ were zero? It separates two cases that look identical in the ceiling table:
                  -> the limiting side survives the offsets going away
 ```
 
+**A median gain of 0.0% is not the same as no gain.** Where a group is bimodal the median can
+sit in the half that saves nothing. At 1,400 position 5 the producer is last in four of eight
+reps and not in the other four; the four save 544 to 10,911 ns and the rest save nothing, so the
+median prints `0.0%` while the total is 19,263 ns:
+
+```
+position   n      span   prod free   gain   p tot   prod crit
+       4   8   1963922     1957698   0.3%    0.2%         88%
+       5   8   2000786     2000514   0.0%    0.1%         50%
+       6   8   2000035     1984435   0.8%    0.9%        100%
+```
+
+The `tot` columns are the summed saving over the summed span -- what a whole job feels. They
+agree with the medians nearly everywhere, which is the point: where they disagree, the group is
+bimodal and the median is describing a pair that does not exist. Read the median for "what does
+a pair look like" and the total for "what would this be worth". Neither is large here; the
+distinction that matters is between zero and small.
+
 **Count the flips per row, never the net.** A group can hold as many `producer->reader` as
 `reader->producer` and leave both totals identical while every single pair changed sides. KITE's
 minimal case is two rows, `(s,R,P) = (2,10,9)` and `(-2,9,10)`: at `s=0` both flip, the

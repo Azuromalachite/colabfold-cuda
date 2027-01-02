@@ -14,6 +14,12 @@ it cannot pay however fast it gets.  A ceiling is unreachable by construction,
 so a real change gets some fraction of it; treat the number as the budget a
 change has to fit inside, not as a forecast.
 
+Gains are reported two ways, because they answer different questions.  The median column is the
+typical pair.  The "tot" column is the summed saving over the summed span, which is what a whole
+job feels; when a group is bimodal -- some pairs saving nothing and some saving a lot -- the
+median can read 0.0% while the total is real.  Trust the median for "what does a pair look like"
+and the total for "what would this be worth".
+
 A ceiling averaged over a group can hide a concentrated one.  A side worth
 nothing overall may still be the last to finish at a few launch positions, and
 those are exactly the ones a scheduling change moves.  Pass --block N to group
@@ -100,7 +106,8 @@ def main():
             max(len(str(k)) for k in keys))
     print(f"{('position' if group == '__pos' else str(group or 'group')):>{w}} {'n':>5} {'span':>12} {'overlap':>8} "
           f"{'prod free':>12} {'gain':>6} {'reader free':>12} {'gain':>6} "
-          f"{'both x'+format(a.scale,'g'):>12} {'gain':>6} {'prod crit':>9} {'r/p':>6}")
+          f"{'both x'+format(a.scale,'g'):>12} {'gain':>6} {'prod crit':>9} {'r/p':>6} "
+          f"{'p tot':>6} {'r tot':>6}")
     for k in keys:
         g = [p for p in parsed if p[0] == k]
         sp = st.median(span(o, r, p) for _, o, r, p in g)
@@ -121,8 +128,12 @@ def main():
         pm = st.median(p for _, o, r, p in g)
         rp = st.median(r for _, o, r, p in g) / pm if pm else float("nan")
         ovs_txt = f"{ov:>7.1f}%" if ov == ov else f"{'n/a':>8}"
+        # Summed saving over summed span: the aggregate a job feels, immune to a bimodal median.
+        tsp = sum(span(o, r, p) for _, o, r, p in g)
+        ptot = sum(span(o, r, p) - span(o, r, 0) for _, o, r, p in g) / tsp * 100 if tsp else 0.0
+        rtot = sum(span(o, r, p) - span(o, 0, p) for _, o, r, p in g) / tsp * 100 if tsp else 0.0
         print(f"{str(k):>{w}} {len(g):>5} {sp:>12.0f} {ovs_txt} {pf:>12.0f} {(sp-pf)/sp*100:>5.1f}% "
-              f"{rf:>12.0f} {(sp-rf)/sp*100:>5.1f}% {bo:>12.0f} {(sp-bo)/sp*100:>5.1f}% {crit:>8.0f}% {(format(rp, '.3f') if rp == rp else 'n/a'):>6}")
+              f"{rf:>12.0f} {(sp-rf)/sp*100:>5.1f}% {bo:>12.0f} {(sp-bo)/sp*100:>5.1f}% {crit:>8.0f}% {(format(rp, '.3f') if rp == rp else 'n/a'):>6} {ptot:>5.1f}% {rtot:>5.1f}%")
 
     if a.fragility:
         # The offsets, not the durations, can be what keeps a side off the critical path.
@@ -156,6 +167,8 @@ def main():
           f"{(st.median(serial)-1)*100:.1f}% over {len(serial)} rows: "
           f"{'concurrent, not queued' if st.median(serial) > 1.5 else 'check whether these really overlap'}.")
     print("A ceiling of ~0 means that side is never last to finish; no speedup to it can pay.")
+    print("'tot' columns are the summed saving over the summed span: a bimodal group can show a"
+          "\nmedian gain of 0.0% with a real total, so read both.")
     print("r/p is the two medians, durations only: near 1.0 the sides are balanced, and which one"
           "\nis worth shortening flips as it crosses 1.")
 
