@@ -89,6 +89,7 @@ struct GateOut {
   bool msaRows = false;     // only AF2 row attention can supply a rectangular packed plane
 #endif
   float vScale = 1.f;        // (V written as vScale x V for PV_HACC headroom, undone in flash90 PV_HACC write-out; 1 whenever unscaled)
+  bool packRows = false;             // (LF_GRID_PACK_CHUNKS: kvPack holds one row chunk, rows != n)
   const uint8_t* kvPack = nullptr;   // (ginw90 wrote keys and values as the gated 4 x 4 kernel's blocks, queries and gates [pair][2 W])
   const half* Wq = nullptr; const float* gamma = nullptr; const float* beta = nullptr; const float* qb = nullptr;
 };

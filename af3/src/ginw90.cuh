@@ -110,6 +110,9 @@ static_assert(LF_GINW90_BIAS_RES > 0 && LF_GINW90_BIAS_RES <= 3, "LF_GINW90_BIAS
 #include "tu_common.cuh"
 #include "ginmoments.cuh"
 
+#ifndef LF_GRID_PACK_CHUNKS
+#define LF_GRID_PACK_CHUNKS 0
+#endif
 namespace ginw90 {
 // The moment reader (WARP, issue 5 #8106710556). At a width whose LF_GIN_MOMENTS_<C> is on, the
 // COLUMN-direction ginw90ManyK takes the LayerNorm moments the row-direction goutw90K already
@@ -211,6 +214,7 @@ struct Params {
 #if LF_GINW90_BIAS_RES
   bool biasRes = false;
 #endif
+  unsigned pr0 = 0, prHi = 0, packRows = 0;   // (PACK: first pair row launched, end of the rows that store Q/G/K/V, rows launched)
   CUtensorMap tm_vt;           // (PACK: the values' halves of the blocks, as words [block][4][512], a 4 KB box: two heads)
   uint8_t* kvPack = nullptr;
 #if LF_VSMOOTH_WIDE
@@ -2853,14 +2857,33 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     p.tr = tr; p.swap = swap;
     if (kvPack) {
       const size_t KT = ((size_t)n + 63) / 64, N = (size_t)n;
-      if (!k8q8 || q0 || rows != N * N || wRows != rows || heads * 32 != C) { fprintf(stderr, "ginw90: packed keys and values asked for a part of the pair\n"); lfExit(1); }
+      // A row chunk (LF_GRID_PACK_CHUNKS): rows [q0/N, +rows/N) launched, the first wRows/N of them storing Q/G/K/V relative
+      // to the chunk. The first chunk launches every row for the bias.
+      const bool chunk = q0 || rows != N * N || wRows != rows;
+      size_t pr0 = 0, Rl = N, Rq = N;
+      if (chunk) {
+        const size_t wq = wRows;
+        bool fused = false;
+#if LF_GOUTW_GIN90
+        fused = fused || fromRow;
+#endif
+#if LF_TOUTW90_GIN8 && LF_GINW90_W40K
+        fused = fused || fromTout;
+#endif
+        if (!LF_GRID_PACK_CHUNKS || (C != 320 && !(C == 448 && rows >= (size_t)700 * 700)) || q0 % N || rows % N || wq % N || ((q0 / N) & 3) || fused) {
+          fprintf(stderr, "ginw90: packed keys and values asked for an unsupported part of the pair\n"); lfExit(1);
+        }
+        pr0 = q0 / N; Rl = rows / N; Rq = wq / N;
+      }
+      if (!k8q8 || heads * 32 != C) { fprintf(stderr, "ginw90: packed keys and values asked for a part of the pair\n"); lfExit(1); }
       p.kvPack = kvPack;
 #if LF_VSMOOTH_WIDE
       p.vBias = vBias16;
 #endif
-      p.tiles = (int)((N * KT + 1) / 2); p.wRows = (size_t)p.tiles * BM;
-      p.tm_o8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)(2 * C), N, N}, {(uint64_t)(2 * C), N * 2 * C}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
-      p.tm_vt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, kvPack + 8192, {512, 4, (uint64_t)((N + 3) / 4) * KT * heads}, {2048, 16384}, {128, 4, 2}, CU_TENSOR_MAP_SWIZZLE_NONE);
+      p.tiles = (int)((Rl * KT + 1) / 2); p.wRows = chunk ? Rq * KT * 64 : (size_t)p.tiles * BM;
+      p.pr0 = (unsigned)pr0; p.prHi = (unsigned)(pr0 + Rq); p.packRows = (unsigned)Rl;
+      p.tm_o8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)(2 * C), N, Rq}, {(uint64_t)(2 * C), N * 2 * C}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+      p.tm_vt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, kvPack + 8192, {512, 4, (uint64_t)((Rq + 3) / 4) * KT * heads}, {2048, 16384}, {128, 4, 2}, CU_TENSOR_MAP_SWIZZLE_NONE);
     }
     const int sms = tri90::smCount();
     const unsigned grid = (unsigned)std::min(p.tiles, sms);
@@ -2868,7 +2891,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     // three consumer warpgroups where they were as fast or faster on an H100 SXM: at every length to 320 channels, from
     // 400 tokens at 384 (plus shorter sizes where 3-WG uses no more 64-row slabs per SM than 2-WG: 3*w3 <= 2*w2), from
     // 700 above (448 channels at 400: +5%)
-    const int t64 = kvPack ? n * ((n + 63) / 64) : (int)((rows + 63) / 64);      // (its warpgroups take 64 rows each: three a tile)
+    const int t64 = kvPack ? (int)p.packRows * ((n + 63) / 64) : (int)((rows + 63) / 64);      // (its warpgroups take 64 rows each: three a tile)
     const int t3 = (t64 + 2) / 3;
     const bool wave384 = LF_GINW3_384_WAVE && C == 384 && t64 > 0 && p.tiles > 0 &&
                          3 * ((t3 + sms - 1) / sms) <= 2 * ((p.tiles + sms - 1) / sms);
@@ -2942,6 +2965,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       }
 #if LF_GINW90_W40K
       if (kvPack && (C == 320 || (C == 448 && LF_GINW90_FAST) || (LF_W40K_384 && C == 384))) useW40K();
+      if (kvPack && p.packRows != (unsigned)n && !p.w40k) { fprintf(stderr, "ginw90: packed row chunk without the W40K weights\n"); lfExit(1); }
 #if LF_WIDE90_PRUNE_DEAD
       if (kvPack && (C == 320 || (C == 448 && LF_GINW90_FAST)) && !p.w40k) {
         flushTout();

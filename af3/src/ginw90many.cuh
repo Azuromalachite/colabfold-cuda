@@ -194,7 +194,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
-  const int t64 = PACK && !COLUMN ? p.n * ((p.n + 63) / 64) : (int)((p.rows + 63) / 64), tiles = (t64 + NW - 1) / NW;
+  const int t64 = PACK && !COLUMN ? (int)p.packRows * ((p.n + 63) / 64) : (int)((p.rows + 63) / 64), tiles = (t64 + NW - 1) / NW;
   const int nIter = tiles > (int)blockIdx.x ? (tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x : 0;
 #if LF_GINW90_COEFF_SMEM
   float* const sCoeff = reinterpret_cast<float*>(smem + LY::COEFF_O);
@@ -355,12 +355,14 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
   for (int t = 0; t < nIter; ++t) {
     const size_t row0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * ROWS;
     const size_t wg0 = row0 + 64 * cw;
-    const unsigned KT = (n + 63u) / 64u, wt = (unsigned)(wg0 >> 6), prow = PACK && !COLUMN ? wt / KT : 0u, kt = PACK && !COLUMN ? wt - prow * KT : 0u;
+    const unsigned KT = (n + 63u) / 64u, wt = (unsigned)(wg0 >> 6), prel = PACK && !COLUMN ? wt / KT : 0u, kt = PACK && !COLUMN ? wt - prel * KT : 0u;
+    const unsigned prow = PACK && !COLUMN ? p.pr0 + prel : 0u;   // (absolute pair row; prel indexes the chunk's stores)
+    const unsigned pHi = PACK && !COLUMN ? p.prHi : n;             // (rows that store; unpacked and column launches never set prHi)
     if (t > 0) {
       // A padded group still writes both stages but skips every store commit.
       // With no new commit, wait_group.read 1 can leave the last live store reading stage 1.
       if constexpr (STG_PING == 2 || JOIN) {
-        if (elect && (JOIN || prow >= n)) tma_wait_all();
+        if (elect && (JOIN || prow >= pHi)) tma_wait_all();
       }
       named_bar_sync(bar, 128);
     }
@@ -802,7 +804,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
       // TMA and bulk stores must read the very stage that the lanes wrote.
       uint8_t* const stage = residual + ping * 2 * STG_HALF;
       const uint32_t sb_u = smem_u32(stage);
-      const bool wide = prow < n;
+      const bool wide = prow < pHi;
       auto secOf = [&](int h) { return (128 * b + 64 * h) / C; };
       uint32_t o[2][PACK_E8 ? 8 : 16];
 #pragma unroll
@@ -917,22 +919,22 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
             uint64_t stPolEf;
             asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(stPolEf));
             if (sec == 1) {
-              const uint64_t d = (uint64_t)(p.kvPack + (((size_t)(prow >> 2) * KT + kt) * p.heads + (loc0 >> 5)) * 16384u + (prow & 3u) * 2048u);
+              const uint64_t d = (uint64_t)(p.kvPack + (((size_t)(prel >> 2) * KT + kt) * p.heads + (loc0 >> 5)) * 16384u + (prel & 3u) * 2048u);
               asm volatile("cp.async.bulk.global.shared::cta.bulk_group.L2::cache_hint [%0], [%1], %2, %3;\n" :: "l"(d), "r"(sb), "r"(2048u), "l"(stPolEf) : "memory");
               asm volatile("cp.async.bulk.global.shared::cta.bulk_group.L2::cache_hint [%0], [%1], %2, %3;\n" :: "l"(d + 16384u), "r"(sb + 2048u), "r"(2048u), "l"(stPolEf) : "memory");
             } else if (sec == 2) {
-              asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group.L2::cache_hint [%0, {%2, %3, %4}], [%1], %5;\n" :: "l"(&p.tm_vt), "r"(smem_u32(sp)), "r"((int)((prow & 3u) * 128u)), "r"(0), "r"((int)(((prow >> 2) * KT + kt) * (unsigned)p.heads) + (loc0 >> 5)), "l"(stPolEf) : "memory");
+              asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group.L2::cache_hint [%0, {%2, %3, %4}], [%1], %5;\n" :: "l"(&p.tm_vt), "r"(smem_u32(sp)), "r"((int)((prel & 3u) * 128u)), "r"(0), "r"((int)(((prel >> 2) * KT + kt) * (unsigned)p.heads) + (loc0 >> 5)), "l"(stPolEf) : "memory");
             } else {
-              asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group.L2::cache_hint [%0, {%2, %3, %4}], [%1], %5;\n" :: "l"(&p.tm_o8), "r"(smem_u32(sp)), "r"((sec == 0 ? 0 : C) + loc0), "r"((int)(kt * 64u)), "r"((int)prow), "l"(stPolEf) : "memory");
+              asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group.L2::cache_hint [%0, {%2, %3, %4}], [%1], %5;\n" :: "l"(&p.tm_o8), "r"(smem_u32(sp)), "r"((sec == 0 ? 0 : C) + loc0), "r"((int)(kt * 64u)), "r"((int)prel), "l"(stPolEf) : "memory");
             }
 #else
             if (sec == 1) {
-              const uint64_t d = (uint64_t)(p.kvPack + (((size_t)(prow >> 2) * KT + kt) * p.heads + (loc0 >> 5)) * 16384u + (prow & 3u) * 2048u);
+              const uint64_t d = (uint64_t)(p.kvPack + (((size_t)(prel >> 2) * KT + kt) * p.heads + (loc0 >> 5)) * 16384u + (prel & 3u) * 2048u);
               bulk_store(d, sb, 2048u); bulk_store(d + 16384u, sb + 2048u, 2048u);
             } else if (sec == 2) {
-              tma_store_3d(&p.tm_vt, sp, (int)((prow & 3u) * 128u), 0, (int)(((prow >> 2) * KT + kt) * (unsigned)p.heads) + (loc0 >> 5));
+              tma_store_3d(&p.tm_vt, sp, (int)((prel & 3u) * 128u), 0, (int)(((prel >> 2) * KT + kt) * (unsigned)p.heads) + (loc0 >> 5));
             } else {
-              tma_store_3d(&p.tm_o8, sp, (sec == 0 ? 0 : C) + loc0, (int)(kt * 64u), (int)prow);
+              tma_store_3d(&p.tm_o8, sp, (sec == 0 ? 0 : C) + loc0, (int)(kt * 64u), (int)prel);
             }
 #endif
           } else if (K8Q8 && sec != 2) {
