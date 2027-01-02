@@ -3326,22 +3326,18 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                             { (uint64_t)3 * W * 2, (uint64_t)rowS3 * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_NONE,
                             CU_TENSOR_MAP_L2_PROMOTION_NONE);
             q.qk32 = true;
-          } else {
+          } else
+#endif
+          {
             q.mq = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
                            { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_128B,
                            CU_TENSOR_MAP_L2_PROMOTION_NONE);
-            q.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
-                           { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_NONE,
-                           CU_TENSOR_MAP_L2_PROMOTION_NONE);
+            if (!LF_CHAI_GIN256_QBYTES || !qBytes) {
+              q.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
+                             { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_NONE,
+                             CU_TENSOR_MAP_L2_PROMOTION_NONE);
+            }
           }
-#else
-          q.mq = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
-                         { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_128B,
-                         CU_TENSOR_MAP_L2_PROMOTION_NONE);
-          q.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
-                         { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_NONE,
-                         CU_TENSOR_MAP_L2_PROMOTION_NONE);
-#endif
           q.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                          { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B,
                          n <= 1024 ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_NONE);

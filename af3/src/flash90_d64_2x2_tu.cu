@@ -42,10 +42,10 @@ namespace d64_2x2 {
 
 // F8=true  (8-bit):  NST=4 x 40 KiB = 160 KiB + 2 KiB ONES + 16 KiB Q + 16 KiB G/Y = 194 KiB <= 232,448 B.
 // F8=false (16-bit): NST=3 x 48 KiB = 144 KiB + 2 KiB ONES + 32 KiB Q + 32 KiB G   = 210 KiB <= 232,448 B.
-// F8=false, QBYTES:  NST=4 x 48 KiB = 192 KiB + 2 KiB ONES + 16 KiB Q + 16 KiB G   = 226 KiB <= 232,448 B.
+// Packed Q/G, including barriers: 182416 bytes at NST=3, 231584 at NST=4.
 #if LF_CHAI_GIN256_HACC && LF_CHAI_GIN256_QBYTES
 template <bool F8, bool QK32 = false, bool QBYTES = false> struct Lay {
-  static constexpr int NST = (F8 || QK32 || QBYTES) ? 4 : 3;
+  static constexpr int NST = (F8 || QK32) ? 4 : (QBYTES ? LF_CHAI_GIN256_QBYTES_NST : 3);
   static constexpr int KROW = BK * ((!F8 && QK32) ? 32 : 64) * (F8 ? 1 : 2);
   static constexpr int QROW = BK * ((!F8 && QK32) ? 32 : 64) * ((F8 || QBYTES) ? 1 : 2);
   static constexpr int VROW = BK * 64 * 2;

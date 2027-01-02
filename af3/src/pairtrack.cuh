@@ -8328,7 +8328,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_CHAI_GIN256_HACC && LF_CHAI_GIN256_QBYTES && defined(LF_AF3_MAIN_TU)
           const float q8sGin = (q8s == 0.f && !wqQk16 && !wide8 && LF_Q16_BYTES && gated16 && !g256K8 && C == tri90::CZ && heads == 4 && D == 64 &&
-                                ginw90::CHAI_HACC256_MODEL && LF_FL64_2X2 && LF_FLASH64_PVHACC && tri90::smCount() >= 114 && ((n + 63) / 64) >= 3 &&
+                                ginw90::CHAI_HACC256_MODEL && n >= 400 && LF_FL64_2X2 && LF_FLASH64_PVHACC && tri90::smCount() >= 114 &&
                                 rows >= 64 && vs == 1.f && !hasW(pre + ".qBias") && std::is_same_v<P16, __nv_bfloat16> && !sparseAllowed() &&
                                 approxAllowed(2) && lfmath::allowApprox() && fl90::trunkHacc16()) ? (scale * LOG2E) : q8s;
 #else
