@@ -10315,6 +10315,15 @@ inline size_t diffusionBiasBytes(size_t n, bool keepBias16 = false) {
   const size_t rowB = e8 ? (size_t)diffusionBiasStrideE8((int)n) : (size_t)diffusionBiasStride((int)n, (int)heads) * 2;
   return nSB * perSuper * heads * n * rowB;
 }
+// The encoder's pair and the buffers that only prepare it: prepareDecoder is their last reader (#2350).
+inline void releasePrepScratch(EncoderOut& enc) {
+  enc.pair = nullptr;
+  releaseScratchStream({ "diffusion.encoder.pair", "apl.", "dec.cond",
+                         "enc.tsln", "enc.tsproj", "enc.perQuery", "enc.condLn",
+                         "enc.rq", "enc.rk", "enc.row", "enc.col", "enc.tpln", "enc.tp",
+                         "enc.qPos", "enc.kPos", "enc.uid", "enc.h1", "enc.h2" });
+}
+
 inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* trunkPair, const float* targetFeat,
                                       const float* seqMask, int n, bool pair16 = TRUNK_PAIR16,
                                       DiffLow16 low16 = DiffLow16::Off) {
@@ -10360,11 +10369,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
       f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
       ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
       f.dec = prepareDecoder(f.enc);
-      f.enc.pair = nullptr;
-      releaseScratchStream({ "diffusion.encoder.pair", "apl.", "dec.cond",
-                             "enc.tsln", "enc.tsproj", "enc.perQuery", "enc.condLn",
-                             "enc.rq", "enc.rk", "enc.row", "enc.col", "enc.tpln", "enc.tp",
-                             "enc.qPos", "enc.kPos", "enc.uid", "enc.h1", "enc.h2" });
+      releasePrepScratch(f.enc);
       return f;
     }
   }
@@ -10410,11 +10415,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     else releaseScratch({ "enc.tp", "enc.h1", "enc.h2" });
 #endif
     f.dec = prepareDecoder(f.enc);
-    f.enc.pair = nullptr;
-    releaseScratchStream({ "diffusion.encoder.pair", "apl.", "dec.cond",
-                           "enc.tsln", "enc.tsproj", "enc.perQuery", "enc.condLn",
-                           "enc.rq", "enc.rk", "enc.row", "enc.col", "enc.tpln", "enc.tp",
-                           "enc.qPos", "enc.kPos", "enc.uid", "enc.h1", "enc.h2" });
+    releasePrepScratch(f.enc);
     PN16_GIVEN = pn16;
     prepareTransformer(nullptr, n, nullptr, keepBias16);
     PN16_GIVEN = nullptr;
@@ -10423,11 +10424,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
   Conditioning cond = diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);  // builds the pair
   f.enc = prepareEncoder(E, "atomReference", trunkSingle, cond.pair);
   f.dec = prepareDecoder(f.enc);
-  f.enc.pair = nullptr;
-  releaseScratchStream({ "diffusion.encoder.pair", "apl.", "dec.cond",
-                         "enc.tsln", "enc.tsproj", "enc.perQuery", "enc.condLn",
-                         "enc.rq", "enc.rk", "enc.row", "enc.col", "enc.tpln", "enc.tp",
-                         "enc.qPos", "enc.kPos", "enc.uid", "enc.h1", "enc.h2" });
+  releasePrepScratch(f.enc);
   prepareTransformer(cond.pair, n, nullptr, keepBias16);
   return f;
 }
