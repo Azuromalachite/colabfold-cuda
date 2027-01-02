@@ -123,25 +123,61 @@ shuffled 850-mer, unrelated again        --      byte-identical
 So the boundary near 880 tokens is a property of the length, which is what a tiling or heuristic
 change looks like and not what one unlucky input looks like.
 
-**It is not cuBLAS.** cuBLAS `12.8.4.1`, the version this note was written against, is on
-conda-forge. Installed to a separate prefix and `LD_PRELOAD`ed -- the binary carries an `RPATH`,
-so `LD_LIBRARY_PATH` alone is ignored -- with `LD_DEBUG=libs` confirming the loader takes the
-12.8 builds and none of the 12.9 ones:
+**It is neither the toolchain nor the input: it is `8b9cae88e`.** Bisected, same card and same
+input either side:
 
 ```
-913 tok on cuBLAS 12.8.4.1    differ            <- predicted byte-identical
-850 tok on cuBLAS 12.8.4.1    byte-identical    <- control, unchanged
+8b9cae88e~1   913 tok  byte-identical     850 tok  byte-identical
+8b9cae88e     913 tok  differ             850 tok  byte-identical
+faster tip    913 tok  differ             850 tok  byte-identical
 ```
 
-The threshold survives the exact library version the measurements above used, so the heuristic
-change in cuBLAS is not the cause.
+The toolchain was ruled out first, and both attempts are recorded here so nobody repeats them:
+rebuilding on this note's exact `nvcc 12.8.93` with its exact cuBLAS `12.8.4.1` still differs at
+913 tokens. (For anyone swapping libraries: the binary carries an `RPATH`, so `LD_LIBRARY_PATH`
+is ignored; `LD_PRELOAD` works and `LD_DEBUG=libs` proves it did.)
 
-**What is left.** The arms here were built with `nvcc 12.9.86` against this note's `12.8.93`, and
-preloading a runtime library does not change compiled device code -- so `nvcc` 12.9's codegen for
-`Kind)2`/`Kind)3` is untested by any of the above and is the first remaining suspect. Settling it
-needs a build on a 12.8 toolkit, not a library swap. The shape of this note's own inputs, beyond
-their token count, is the other candidate and is not visible from here.
+**Why `ROW`/`COLUMN` and not the others.** `enum Kind { OUTGOING, INCOMING, ROW, COLUMN }`, so the
+traced variants are `Kind)0`=OUTGOING, `Kind)1`=INCOMING, `Kind)2`=ROW, `Kind)3`=COLUMN. The
+commit's diff:
 
-Recorded here because "every paired call matched all files" is the evidence a default-on decision
-would rest on, and on a newer cuBLAS, on the card the feature is named for, it did not reproduce
-above about 850 tokens.
+```c
+-    if constexpr (K == OUTGOING || K == INCOMING) {
+-      for (int j = 0; j < 12; ++j) { float d = v[j] - mean; ss += d * d; }
+-    }
++    for (int j = 0; j < 12; ++j) { float d = v[j] - mean; ss += d * d; }
+
+-    float inv = rsqrtf(((K == ROW || K == COLUMN) ? fmaxf(ss / C - mean * mean, 0.f) : ss / C) + 1.e-5f);
++    float inv = rsqrtf(ss / C + 1.e-5f);
+```
+
+`OUTGOING`/`INCOMING` already used two-pass centered variance and are untouched; `ROW`/`COLUMN`
+moved to it from the one-pass `ss / C - mean * mean`. At 850 tokens only `Kind)0`/`Kind)1`
+dispatch, so nothing changes; at 913 the rewritten pair enters.
+
+**The change was deliberate and its comment says so**, dropping "variance formulas" from the list
+of things matched:
+
+```
+- // Match lnPlaneK, layerNormK and lnPairRowsTransposedK, including their
+- //   different reduction orders, variance formulas and half rounding.
++ // Match lnPlaneK, layerNormK and lnPairRowsTransposedK sum reduction orders and
++ //   half rounding, using unified two-pass centered variance for all kinds (NAEV95).
+```
+
+Two-pass centered variance avoids the catastrophic cancellation that `ss / C - mean * mean` needs
+`fmaxf(..., 0)` to paper over, so this is a trade of bit-identity against the reference kernels
+for accuracy, not a regression. Nothing here is broken.
+
+What is stale is one sentence. "On the 4090 every paired call matched all files" was measured at
+parent `fa6494dce`, 3,719 commits before this recheck, and no longer holds past `8b9cae88e` for
+inputs that reach `ROW`/`COLUMN`. A default-on decision resting on it would be resting on a
+measurement of different code. A fair restatement is: bit-identical for `OUTGOING`/`INCOMING`;
+`ROW`/`COLUMN` diverge by design since `8b9cae88e`. The owner of that trade may prefer their own
+wording.
+
+**Method note, since it cost a night.** The card, the toolchain and the input were all varied --
+a matching cuBLAS installed, then a matching `nvcc` -- before anyone checked whether the code
+under test was the code the claim described. `git log <the note's parent>..origin/faster -- <file>`
+is one command and points straight at the answer. When a documented result does not reproduce,
+diff the code before diffing the environment.
