@@ -87,7 +87,7 @@ __global__ void kMajorK(const half* __restrict__ w, half* __restrict__ t, int K,
 template __global__ void kMajorK<true>(const half* __restrict__, half* __restrict__, int, int, int);
 #endif
 template <bool Perm32 = false>
-const half* kMajor(const half* w, int K, int N) {
+const half* kMajor(const half* w, int K, int N, bool exact = false) {
   // (a derived weight: forgotten with the others - ef2 warms up on weights still arriving, test/cuda-derived-caches)
   static LF_TLS std::map<std::tuple<const half*, bool, int>, half*> made;
   static LF_TLS std::vector<half*> slabs;                  // (2 MB at a time: five hundred cudaMallocs were a cost of their own)
@@ -98,7 +98,7 @@ const half* kMajor(const half* w, int K, int N) {
     FORGET_HOOKS.push_back([] { for (half* p : slabs) CK(cudaFreeAsync(p, STREAM)); slabs.clear(); slabUsed = slabSize = 0; made.clear(); });
     hooked = true;
   }
-  const int drop = f16WeightDropBits((K == 768 || N == 768) ? 3 : 0);
+  const int drop = exact ? 0 : f16WeightDropBits((K == 768 || N == 768) ? 3 : 0);
   const auto key = std::make_tuple(w, Perm32, drop);
   auto it = made.find(key);
   if (it != made.end()) return it->second;
@@ -1462,11 +1462,11 @@ inline bool triOutTcRun(bool, const __nv_bfloat16*, const float*, const float*, 
 #endif  // !LF_NO_C128_FUSED
 #if defined(LF_HOST_UNIT)
 #if LF_BODY_T
-template const half* kMajor<false>(const half*, int, int);
-template const half* kMajor<true>(const half*, int, int);
+template const half* kMajor<false>(const half*, int, int, bool);
+template const half* kMajor<true>(const half*, int, int, bool);
 #else
-extern template const half* kMajor<false>(const half*, int, int);
-extern template const half* kMajor<true>(const half*, int, int);
+extern template const half* kMajor<false>(const half*, int, int, bool);
+extern template const half* kMajor<true>(const half*, int, int, bool);
 #endif
 #endif
 }  // namespace ptc

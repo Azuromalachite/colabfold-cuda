@@ -31,8 +31,12 @@ inline bool buildRecords(int tokens, int dense, int q1, int ns,
       if (idx[j] < 0 || idx[j] >= q1 || idx[j] != first + n) return false;
       ++n;
     }
-    if (!n || first < prev) return false;
-    prev = first + n;
+    if (!n) {
+      first = prev;
+    } else {
+      if (first < prev) return false;
+      prev = first + n;
+    }
     rec.push_back(make_int4(first, n, t, denom));
   }
   for (int k = 1; k < ns; ++k) {
@@ -61,34 +65,95 @@ inline Plan prepare(int tokens, int dense, int q1, int ns, bool capture) {
   if (!buildRecords(tokens, dense, q1, ns, M.i(ik), M.f(mk), M.f(rk), rec)) return {};
   const int count = ns * tokens;
   const size_t bytes = rec.size() * sizeof(int4);
-  // Same-sized jobs can have different masks. Reuse only after comparing the
-  // entire validated plan, the scratch generation, storage and launch stream.
+  // Own a dedicated stream-ordered device table instead of SCRATCH so
+  // unrelated releaseScratchStream() calls between step 1 and loop capture
+  // (e.g., precomputeNow freeing pre.* temporaries) never invalidate the plan.
+  // Same-sized jobs can have different masks: reuse only after comparing the
+  // entire validated plan, device, capacity and launch stream.
   struct Cache {
     std::vector<int4> host;
     int4* dev = nullptr;
+    size_t cap = 0;
+    int devId = -1;
     cudaStream_t stream = nullptr;
-    uint64_t gen = 0;
     cudaEvent_t uploaded = nullptr;
+    bool hooked = false;
   };
   static LF_TLS Cache c;
-  const auto it = SCRATCH.find("orbit.aggr.plan");
-  const bool hit = c.dev && c.gen == SCRATCH_RELEASES && c.stream == STREAM &&
-                   it != SCRATCH.end() && it->second.first == c.dev && it->second.second >= bytes &&
+  if (!c.hooked) {
+    FORGET_HOOKS.push_back([] {
+      if (c.dev || c.uploaded) {
+        int cur = -1;
+        const bool haveCur = (cudaGetDevice(&cur) == cudaSuccess);
+        const bool switched = (c.devId >= 0 && (!haveCur || cur != c.devId));
+        const bool onOwner = (!switched || cudaSetDevice(c.devId) == cudaSuccess);
+        if (onOwner) {
+          if (c.uploaded) {
+            (void)cudaEventSynchronize(c.uploaded);
+            (void)cudaEventDestroy(c.uploaded);
+          }
+          if (c.dev) {
+            if (switched) {
+              if (c.stream) (void)cudaStreamSynchronize(c.stream);
+              (void)cudaFreeAsync(c.dev, cudaStreamPerThread);
+              (void)cudaStreamSynchronize(cudaStreamPerThread);
+            } else {
+              if (c.stream && c.stream != STREAM) (void)cudaStreamSynchronize(c.stream);
+              (void)cudaFreeAsync(c.dev, STREAM);
+            }
+          }
+          if (switched && haveCur) (void)cudaSetDevice(cur);
+        }
+        c.uploaded = nullptr;
+        c.dev = nullptr;
+      }
+      c.cap = 0;
+      c.devId = -1;
+      c.stream = nullptr;
+      c.host.clear();
+    });
+    c.hooked = true;
+  }
+  int curDev = 0;
+  CK(cudaGetDevice(&curDev));
+  if ((c.dev || c.uploaded) && c.devId != curDev) return {};
+  const bool hit = c.dev && c.devId == curDev && c.stream == STREAM && c.cap >= bytes &&
                    c.host.size() == rec.size() && !std::memcmp(c.host.data(), rec.data(), bytes);
   if (!hit) {
     if (capture) return {};  // Eager step must prepare the table.
-    int4* d = scratchNamed<int4>("orbit.aggr.plan", rec.size(), false);
-    if (!d) return {};
+    // Allocate before touching prior cache state so failed growth leaves the
+    // existing buffer, event, and host table intact on c.devId.
+    int4* newDev = nullptr;
+    if (!c.dev || c.cap < bytes) {
+      const cudaError_t e = cudaMallocAsync(&newDev, bytes, STREAM);
+      if (e != cudaSuccess) {
+        if (e != cudaErrorMemoryAllocation) CK(e);
+        (void)cudaGetLastError();
+        return {};
+      }
+    }
     // The caller's first eager step orders this upload before the producer.
     // Protect the lifetime of the pageable upload source across job changes.
-    if (c.uploaded) CK(cudaEventSynchronize(c.uploaded));
-    else CK(cudaEventCreateWithFlags(&c.uploaded, cudaEventDisableTiming));
+    if (c.uploaded) {
+      CK(cudaEventSynchronize(c.uploaded));
+    } else {
+      const cudaError_t ee = cudaEventCreateWithFlags(&c.uploaded, cudaEventDisableTiming);
+      if (ee != cudaSuccess) {
+        if (newDev) (void)cudaFreeAsync(newDev, STREAM);
+        CK(ee);
+      }
+    }
+    if (c.stream && c.stream != STREAM) CK(cudaStreamSynchronize(c.stream));
+    if (newDev) {
+      if (c.dev) CK(cudaFreeAsync(c.dev, STREAM));
+      c.dev = newDev;
+      c.cap = bytes;
+      c.devId = curDev;
+    }
     c.host.swap(rec);
-    CK(cudaMemcpyAsync(d, c.host.data(), bytes, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(c.dev, c.host.data(), bytes, cudaMemcpyHostToDevice, STREAM));
     CK(cudaEventRecord(c.uploaded, STREAM));
-    c.dev = d;
     c.stream = STREAM;
-    c.gen = SCRATCH_RELEASES;
   }
   return {c.dev + count, c.dev, (int)c.host.size() - count};
 }
@@ -97,7 +162,7 @@ inline bool tryProject(const std::string& E, const AtomShape& sh, int ns, size_t
                        int C, int width, const half* x, const float* snProj, float*& out) {
   if (!model || ns != 5 || C != 128 || width != 768 || !q1 || q1 > (1u << 28) / ns ||
       !hopperKernels() || !pdlOn() || SCRATCH_NS || SCRATCH_DIRECT ||
-      !lfmath::allowApprox() || ptc::f16WeightDropBits(3) || E != "diffusion.encoder") return false;
+      !lfmath::allowApprox() || E != "diffusion.encoder") return false;
   const std::string w = E + ".projectAtomFeaturesForAggr";
   if (lenW(w) != (size_t)C * width) return false;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -105,8 +170,9 @@ inline bool tryProject(const std::string& E, const AtomShape& sh, int ns, size_t
   const bool capture = cap != cudaStreamCaptureStatusNone;
   const Plan plan = prepare(sh.tokens, sh.dense, (int)q1, ns, capture);
   if (!plan.ntiles) return false;
-  // Keep the same untrimmed weights and the same slot as the stock gather.
-  const half* wkm = ptc::kMajor<true>(Wh(w), C, width);
+  // Keep the exact untrimmed weights (matching linear<half, half> in both 16-bit and 8-bit)
+  // and the same output slot as the stock gather.
+  const half* wkm = ptc::kMajor<true>(Wh(w), C, width, true);
   out = scratch<float>(E + ".tokenAct", (size_t)ns * sh.tokens * width);
   launch(x, wkm, (int)(q1 * ns), plan.tiles, plan.spans, plan.ntiles, snProj, out, STREAM, pdlUse() && capture);
   return true;

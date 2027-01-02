@@ -109,11 +109,13 @@ orbitProjK(const __grid_constant__ OrbitMaps p, const int4* __restrict__ tiles,
       hi.x = __fadd_rn(hi.x, fmaxf(f2.x,0.f));  hi.y = __fadd_rn(hi.y, fmaxf(f2.y,0.f));
       hi.z = __fadd_rn(hi.z, fmaxf(f3.x,0.f));  hi.w = __fadd_rn(hi.w, fmaxf(f3.y,0.f));
     }
-    // As in aggregateGatherHK8, refMask counts even masked-out gather
-    // entries. An admitted span always contains at least one active row.
+    // As in aggregateGatherHK8, refMask counts even masked-out gather entries
+    // and zero-count tokens (e.g., empty sidechain tokens) contribute zero.
     const float count = (float)span.w;
-    float4 r0 = make_float4(lo.x / count, lo.y / count, lo.z / count, lo.w / count);
-    float4 r1 = make_float4(hi.x / count, hi.y / count, hi.z / count, hi.w / count);
+    float4 r0 = count > 0.f ? make_float4(lo.x / count, lo.y / count, lo.z / count, lo.w / count)
+                            : make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 r1 = count > 0.f ? make_float4(hi.x / count, hi.y / count, hi.z / count, hi.w / count)
+                            : make_float4(0.f, 0.f, 0.f, 0.f);
     const int col = n0 + lane * 8;
     if (snProj) {
       const float4* sp = reinterpret_cast<const float4*>(snProj + (size_t)span.z * 768 + col);
