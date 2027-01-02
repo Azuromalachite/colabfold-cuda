@@ -6,7 +6,7 @@
 //                             exact FP32-accum m64n40k16.f32.f16.f16 + overlapped QK(t+1)/ex2/PV(0..3) +
 //                             exact ex2.approx.f16x2 + early cp.async G16 + tanh.approx.f32 gate +
 //                             3D TMA bulk store BF16 O (231,552 <= 232,448 B SMEM, 0 spills, 0 C751x).
-// Exact 16-bit only. Default 2 packs 508 rows. 1 also tests shorter and padded shapes, 0 disables.
+// Exact 16-bit only. Default 2 packs 508 or 512 live rows. 1 allows 64 to 512, 0 disables.
 #pragma once
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -33,8 +33,8 @@ namespace colpack16 {
 constexpr int MIN_ROWS = 64;
 constexpr int MAX_ROWS = 512;
 inline constexpr bool acceptsRows(int rowsN) {
-  // The measured 508-row shape uses eight tiles with four rows of padding.
-  return LF_AF2_COLPACK16 == 2 ? rowsN == 508 :
+  // Both measured shapes use eight tiles. Only 508 needs padding.
+  return LF_AF2_COLPACK16 == 2 ? (rowsN == 508 || rowsN == 512) :
          LF_AF2_COLPACK16 == 1 && rowsN >= MIN_ROWS && rowsN <= MAX_ROWS;
 }
 
