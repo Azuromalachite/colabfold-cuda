@@ -50,7 +50,8 @@ namespace mpwa90 {
 #endif
 
 #ifndef LF_MPWA_STREAM_BM384
-#define LF_MPWA_STREAM_BM384 0
+// Preserve the explicit BM=256 comparison. Otherwise use BM=384 only for >20 chunks.
+#define LF_MPWA_STREAM_BM384 (!LF_MPWA_STREAM_WS)
 #endif
 #if LF_MPWA_STREAM_BM384 != 0 && LF_MPWA_STREAM_BM384 != 1
 #error "LF_MPWA_STREAM_BM384 must be 0 or 1"
