@@ -3504,13 +3504,20 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       using F8 = __nv_fp8_e4m3;
       const int np8 = (L + 15) / 16 * 16; const size_t cs8 = (size_t)np8 * np8;
       F8* a8 = scratch<F8>("ftri.a8", cs8 * C); F8* b8 = scratch<F8>("ftri.b8", cs8 * C);
-      half* t2 = scratch<half>("ftri.t2", cs8 * C);
-      __nv_bfloat16* pb = scratch<__nv_bfloat16>("ftri.pbf", cs8 * C);
-      RectMap rm; rm.T = !outgoing;
-      const size_t smem = triIn256Smem<F8>(128, 8);
       // the e4m3 input kernel writes the gate e4m3 (half the bytes the output kernel - at this card's memory bandwidth
       // on its 1 KB a row - reads back); the f16 kernel's gate stays half
       const bool t28 = f8p::triIn8Applies(C);
+#if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
+      const bool needT2Half2 = t28 && ((outgoing && dst == pair && af2_pair_ada::FUSE_TIN.want && af2_pair_ada::FUSE_TIN.L == L) ||
+                                       (!outgoing && af2_pair_ada::FUSE_TIN.done));
+#else
+      constexpr bool needT2Half2 = false;
+#endif
+      half* t2 = (t28 && !needT2Half2) ? reinterpret_cast<half*>(scratch<F8>("ftri.t2", cs8 * C))
+                                       : scratch<half>("ftri.t2", cs8 * C);
+      __nv_bfloat16* pb = scratch<__nv_bfloat16>("ftri.pbf", cs8 * C);
+      RectMap rm; rm.T = !outgoing;
+      const size_t smem = triIn256Smem<F8>(128, 8);
 #if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
       const bool skipTinAda = !outgoing && af2_pair_ada::FUSE_TIN.done &&
                               af2_pair_ada::FUSE_TIN.aIn == a8 && af2_pair_ada::FUSE_TIN.bIn == b8 &&
@@ -4150,7 +4157,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #else
   const bool f8 = w.Dp == 32 && !mask && fp8Attn() && L >= 256;
 #endif
-  const size_t f8Row = f8 ? (size_t)3 * Wp : 0;            // (k8, v8 and the transposed v: bytes an element)
+  const size_t f8Row = f8 ? (size_t)2 * Wp : 0;            // (k8 + v8 when no vt8, or k8 + vt8 when vt8 is written directly)
 #if LF_AF2_GRID12 && LF_GATE_OUT_SM12
   const bool pf80Block12 = fusedRowGin80 || fusedColGin80 ||
                            (C == 128 && !tr && dst == pair && af2pf80::FUSE_GOUT_GIN.want) ||
@@ -4172,6 +4179,9 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   // memory and the fold went 63.7 -> 104.4 s
   int triLp = (C == 128 && triPlane16(L)) ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8;
   size_t triPlane = (size_t)triLp * triLp;
+  const size_t triRoomBytes = fp8Tensor()
+      ? (size_t)((L + 15) / 16 * 16) * (size_t)((L + 15) / 16 * 16) * C * (f8p::triIn8Applies(C) ? 5u : 6u)
+      : 5u * triPlane * C * 2u;
 #if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
   const bool af2SpPairWant =
       af2sp::foldActive() &&
@@ -4184,12 +4194,12 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #if defined(LF_AF2_SP80) && LF_AF2_SP80
   if (fusedRowGin || fusedColGin || fusedRowGin80 || fusedColGin80 ||
       (!(af2sp80::forceChunk() && af2sp80::isPassActive()) &&
-       roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + 5 * triPlane * C * 2,
-               {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"}))) {
+       roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + triRoomBytes,
+               {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"}))) {
 #else
   if (fusedRowGin || fusedColGin || fusedRowGin80 || fusedColGin80 ||
-      roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + 5 * triPlane * C * 2,
-              {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"})) {
+      roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + triRoomBytes,
+              {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"})) {
 #endif
 #if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
     if (!fusedRowGin && !fusedColGin && !fusedRowGin80 && !fusedColGin80 && !FLASH_QHI &&
@@ -4237,7 +4247,6 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
                : fusedRowGin80 ? af2pf80::FUSE_GIN.out
                : fusedColGin80 ? af2pf80::FUSE_GOUT_GIN.out
                : scratch<half>("fatt.qkvg", (pairs + 128) * 4 * Wp);
-    uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", pairs * 2 * Wp) : nullptr;
     // (sm_12x: V written straight into flash8's transposed form from L >= 512, or L >= 256 with coalesced af2grid12)
 #if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
     const bool tc5Vt8 = C == 128 && PAIR16 && !LF_PAIR_FP16 && f8 && Wp == 128 && H <= 16 && L >= 384 &&
@@ -4246,6 +4255,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #else
     uint8_t* vt8 = f8 && ((ccMajor() == 12 && L >= 512) || useAf2Grid12) ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
 #endif
+    uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", pairs * (vt8 ? 1u : 2u) * Wp) : nullptr;
     // (a Hopper card: the gate made by the output kernel from the pair, q, k and v alone projected and the attention af3's own four-query
     // kernels - flash90.cuh's GATE_OUT, as pairtrack.cuh asks for it)
     static const bool gateOutOn = hopperKernels();
