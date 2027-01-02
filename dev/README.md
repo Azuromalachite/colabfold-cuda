@@ -111,6 +111,14 @@ Use `python af3/test_embeddings.py "$BUNDLE"` to check a local AF3 bundle and in
 
 ## Keeping a paired timing run reproducible
 
+When an old result changes, compare the recorded revision with the one
+you ran. Use `git log OLD..NEW -- path/to/file` on the implementation and
+its callers. Check both sides of a suspect commit with the same input and
+settings. In [the RTX 4090 recheck](ddeproj89.md#rtx-4090-recheck-after-the-variance-change)
+a variance change explained a file mismatch that persisted with the
+original toolchain. If you also vary a library, verify which version the
+measured process actually loaded.
+
 Give each run its own output file. Two harnesses appending to the same
 file can interleave different builds and make a change of settings look
 like timing noise. Keep the header with the observations, including the

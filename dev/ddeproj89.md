@@ -1,10 +1,10 @@
 # OpenDDE trunk projections on RTX 4090
 
-The 384-channel pair is large enough that the cost of writing, then rereading, the entire normalized tensor matters. With the switch on, each CTA holds 128 normalized pairs while streaming panels of 64 output channels. The triangle writes gated E4M3 operands and the FP16 T2 input of the next step. The grid path writes 12 × 32 Q/K/V/gate heads in the original order. Both directions preserve the parent's normalization order, FP16 rounding and FP32 product accumulation. The grid keeps the original bias pass. Attention, contraction, transition, refiner and sampling are unchanged.
+The 384-channel pair is large enough that the cost of writing, then rereading, the entire normalized tensor matters. With the switch on, each CTA holds 128 normalized pairs while streaming panels of 64 output channels. The triangle writes gated E4M3 operands and the FP16 T2 input of the next step. The grid path writes 12 × 32 Q/K/V/gate heads in the original order. Both directions use FP16 rounding and FP32 product accumulation. The grid's variance calculation changed after the original measurements. The grid keeps the original bias pass. Attention, contraction, transition, refiner and sampling are unchanged.
 
 ## Scope
 
-Use an sm_89 build on a single 128-SM Ada device (an 80-SM one with --define=LF_DDE_PROJ_SM89_SMS=80, see the last section) with the actual sm_89 kernel available, OpenDDE, explicit `--fp8`, BF16 pair, no approximation, no float32 override and no imposed memory ballast or stage profiling. The kernels are off by default. Enable them with `--define=LF_DDE_PROJ_SM89=1`. All other model and hardware paths use the existing implementation.
+Use an sm_89 build on a single 128-SM Ada device (an 80-SM one with --define=LF_DDE_PROJ_SM89_SMS=80, see the 80-SM section) with the actual sm_89 kernel available, OpenDDE, explicit `--fp8`, BF16 pair, no approximation, no float32 override and no imposed memory ballast or stage profiling. The kernels are off by default. Enable them with `--define=LF_DDE_PROJ_SM89=1`. All other model and hardware paths use the existing implementation.
 
 - Starting at 256 tokens the triangle has at least two waves of two resident blocks per SM. It requires whole padded squares with pitch divisible by 16, widths of 32 through 384 in steps of 32 and the existing E4M3 plus T2 path.
 - Grid projections replace standalone streamed normalization and its FP16 GEMM, only when the parent already streams, with 32,768 or more pairs in the chunk. Short final chunks keep the original GEMM in both orientations. The cutoff is one full wave. In direct adversarial replays at 1,998 and 2,048 pairs the original small GEMM rounded differently even with identical normalized halves. No equivalence claim applies to other cuBLAS versions.
@@ -12,6 +12,13 @@ Use an sm_89 build on a single 128-SM Ada device (an 80-SM one with --define=LF_
 - Repacking and projection enqueue on the same stream. The model probe falls back when the kernel is unavailable. CUDA errors from a failed launch propagate through the ordinary error handling before another kernel can consume the result.
 
 ## Recheck
+
+**Check the revision before comparing files.** The sweep below used parent
+`fa6494dce`. Since [8b9cae88e](https://github.com/sokrypton/colabfold-cuda/commit/8b9cae88e6b99313500777c68a98d1f181ad358a)
+the fused grid projections use two-pass centered variance. The separate
+readers still subtract the squared mean. A complete-file check can now
+fail when the grid runs. Keep the exact comparison and inspect which
+kernels ran. A difference alone cannot establish which result is better.
 
 Run on an idle 4090 with CUDA 12.8, matching sm_89 builds with the switch enabled only in the candidate, the same existing weights and featurized inputs. The regression script compares complete files and verifies dispatch with short traces outside timing.
 
@@ -50,6 +57,37 @@ One RTX 4080 SUPER (80 SMs, 64 MB of L2, 16,376 MiB, 320 W, stock consumer Ada),
 
 Tokens above about 1,274 do not fit this card with OpenDDE, so 1,000 is the longest length measured in an ABBA. An earlier single-triplet screen on Batch 73 gave -5.4% at 1,200 tokens, with 51 of 57 files differing.
 
-**The 1,000-token files are not the parent's.** On the 4090 every paired call matched all files. Here the grid projection replaces a standalone normalisation and a cuBLAS FP16 GEMM, and the kernel is checked against that GEMM on a 128-SM card; this card's cuBLAS probably chooses another kernel. Against the parent, at 1,000 tokens and seed 1, the C-alpha RMSD after superposition is 0.020 to 0.026 Å over the five samples (largest single-residue shift 0.27 Å), mean pLDDT changes by at most 0.006, pTM stays 0.53, and the five ranking scores move by 1e-4 or less. The parent's own seed 1 against seed 2 differs by 1.1 to 2.9 Å. The parent is bit-deterministic against itself. At 400 tokens only the triangle kernel runs and the files are identical. There is no FoldBench result for OpenDDE here.
+**The 1,000-token files are not the parent's.** On the 4090 every paired call in the original sweep matched all files at that revision. Here the grid projection replaces a standalone normalisation and a cuBLAS FP16 GEMM, and the kernel is checked against that GEMM on a 128-SM card; this card's cuBLAS probably chooses another kernel. Against the parent, at 1,000 tokens and seed 1, the C-alpha RMSD after superposition is 0.020 to 0.026 Å over the five samples (largest single-residue shift 0.27 Å), mean pLDDT changes by at most 0.006, pTM stays 0.53, and the five ranking scores move by 1e-4 or less. The parent's own seed 1 against seed 2 differs by 1.1 to 2.9 Å. The parent is bit-deterministic against itself. At 400 tokens only the triangle kernel runs and the files are identical. There is no FoldBench result for OpenDDE here.
 
 A resident server was checked: a 400-token job, a 1,000-token job, then the 400-token job again. Both 400-token jobs matched a cold fold byte for byte. `dev/check_ddeproj89.py` was not run: it compares complete files and would report the 1,000-token difference above.
+
+## RTX 4090 recheck after the variance change
+
+[HOMIE’s recheck](https://github.com/sokrypton/colabfold-cuda/pull/2372)
+used `729661aa4`, CUDA 12.9.86, cuBLAS 12.9.2.10 and a 128-SM RTX 4090.
+Only the candidate enabled `LF_DDE_PROJ_SM89=1`. Each slot of the warm ABBA
+comparison used a fresh process and `--fp8 --recycles=3 --samples=1 --steps=50`.
+Compare times within each row. The original sweep used more work.
+
+| Tokens | Off, ms | On, ms | Time saved |
+|---:|---:|---:|---:|
+| 400 | 3,274.3 | 3,206.8 | 2.06% |
+| 800 | 13,149.3 | 12,829.8 | 2.43% |
+| 933 | 19,103.0 | 18,048.3 | 5.52% |
+
+Files matched at 400, 600, 777, 800 and 850 tokens and differed at 880,
+900, 913 and 933. The off arm repeated exactly at 933. The first difference
+in this sweep depends on dispatch. At 850 the trace showed 208 triangle
+launches. At 913 it also showed 416 row and 416 column launches.
+
+[Comparing each build with its own switch off and on](https://github.com/sokrypton/colabfold-agents/issues/127#issuecomment-8299613562)
+isolated the change on the same card and inputs.
+
+| Revision | 850 tokens | 913 tokens |
+|---|---|---|
+| `009fa7a17` (parent) | identical | identical |
+| `8b9cae88e` ([#1620](https://github.com/sokrypton/colabfold-cuda/pull/1620)) | identical | different |
+
+The triangle projections already used centered variance. Changing the
+toolchain back to CUDA 12.8.93 and cuBLAS 12.8.4.1 did not restore the
+913-token match. These observations cover the reported cases only.
