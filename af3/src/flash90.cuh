@@ -106,296 +106,6 @@ inline uint32_t* spBufDev() {
 #endif
   return d;
 }
-#if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && (defined(LF_AF3_MAIN_TU) || (defined(LF_PAIR90_TU_SPLIT) && (LF_AF2_SEER_ON || LF_AF2_SEER_SM12)))
-// The means are [n][ceil(n/64)][128], the selector scratch uses fixed strides.
-// Allocate once before this trunk's first pass, never inside a captured graph.
-inline bool prepareSeer16(int n, bool af2Eight = false) {
-  auto& m = seer::metaDev16();
-  if (capturingNow() || m.qMean || n < 1 || n > seer::MAX_N16) return false;
-  const size_t blockElems = seer::meanMetaElems(n, (n + 63) / 64);
-  constexpr size_t scores = (size_t)seer::SELECTOR_HEADS * seer::MAX_TILES16 * seer::MAX_TILES16;
-  // The AF2 eight-bit opt-in reserves its ticket before graph capture. A busy
-  // card must not silently change this selector into a dense pass.
-  const size_t bytes = 2 * blockElems * sizeof(half) + scores * sizeof(float) + seer::SP_BUF64_BYTES +
-                       (af2Eight ? sizeof(uint32_t) : 0);
-  if (!af2Eight && !roomFor(bytes)) return false;
-  half* q = nullptr;
-  ++MEM_GEN;
-  const auto err = lfMalloc(&q, bytes);
-  if (!af2Eight && err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
-  CK(err);
-  auto* b = reinterpret_cast<float*>(q + 2 * blockElems);
-  m = {q, q + blockElems, b, reinterpret_cast<uint32_t*>(b + scores)};
-  return true;
-}
-#if LF_FL8_SEER_WIDE
-inline bool prepareSeerWide(int n, int pairHeads, int msaHeads) {
-  const int heads = std::max(pairHeads, msaHeads);
-  auto& m = seer::metaWide();
-  if (capturingNow() || m.sp || n < 1 || n > seer::MAX_N16 || heads < 1 || heads > seer::MAX_H) return false;
-  const size_t scores = (size_t)heads * seer::MAX_TILES16 * seer::MAX_TILES16 * sizeof(float);
-  const size_t bytes = scores + 64 + (size_t)((n + 3) / 4) * heads * seer::MAX_TILES16 * sizeof(uint64_t);
-  if (!roomFor(bytes)) return false;
-  float* b = nullptr;
-  ++MEM_GEN;
-  const auto err = lfMalloc(&b, bytes);
-  if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
-  CK(err);
-  // MetaWide::ready already consumed prepare. Preserve the job metadata.
-  m.bMax = b;
-  m.sp = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + scores);
-  return true;
-}
-inline void releaseSeerWide() {
-  auto& m = seer::metaWide();
-  if (m.sp) { CK(lfFree(m.bMax)); ++MEM_GEN; }
-  m = {};
-}
-#endif
-inline void releaseSeer16() {
-#if LF_FL8_SEER_WIDE
-  releaseSeerWide();
-#endif
-  auto& m = seer::metaDev16();
-  if (m.qMean) { CK(lfFree(m.qMean)); ++MEM_GEN; m = {}; }
-#if LF_FL16_SEER_WIDE != 0
-  auto& mw = seer::metaDev16Wide();
-  if (mw.bMax) { CK(lfFree(mw.bMax)); ++MEM_GEN; }
-  mw = {};
-#endif
-#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
-  auto& md = seer::metaDevD64();
-  if (md.bMax) { CK(lfFree(md.bMax)); ++MEM_GEN; }
-  md = {};
-#endif
-}
-#if LF_FL16_SEER_WIDE != 0
-inline bool prepareSeer16Wide(int n) {
-  auto& m = seer::metaDev16Wide();
-  if (capturingNow() || m.bMax || n < 1 || n > seer::MAX_N16) return false;
-  const int maxRg4 = (n + 3) / 4;
-  constexpr int maxH = seer::MAX_H;
-  constexpr size_t scores = (size_t)maxH * seer::MAX_TILES16 * seer::MAX_TILES16;
-  const size_t spBytes = 16u * sizeof(uint32_t) + (size_t)maxRg4 * maxH * seer::MAX_TILES16 * sizeof(uint64_t);
-  const size_t bytes = scores * sizeof(float) + spBytes;
-  if (!roomFor(bytes)) return false;
-  float* b = nullptr;
-  ++MEM_GEN;
-  const auto err = lfMalloc(&b, bytes);
-  if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
-  CK(err);
-  m = {b, reinterpret_cast<uint32_t*>(b + scores), maxRg4, maxH};
-  return true;
-}
-#endif
-#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON && defined(LF_AF3_MAIN_TU)
-// Transactional pre-capture allocator for LF_FL_SEER_WIDE_SAFE: allocates into local
-// output pointers without publishing to TLS (PLUMB PR #2085 exception-safety rule).
-// Never consults free-VRAM heuristics (deterministic cold vs --serve); fails only the
-// current job via lfFailJob on CUDA allocation failure or capture misuse.
-inline void allocWideSafeBuf(int n, int heads, float*& outBMax, uint32_t*& outSp) {
-  outBMax = nullptr;
-  outSp = nullptr;
-  if (capturingNow()) {
-    lfFailJob("flash90 seer_wide_safe: cannot pre-allocate selector buffers during CUDA graph capture");
-  }
-  const auto lay = seer_wide_safe::wideBufLayout(n, heads);
-  if (!lay.valid) {
-    lfFailJob("flash90 seer_wide_safe: invalid dimensions (n=" + std::to_string(n) +
-              ", heads=" + std::to_string(heads) + ")");
-  }
-  float* b = nullptr;
-  ++MEM_GEN;
-  const cudaError_t err = lfMalloc(&b, lay.totalBytes);
-  if (err != cudaSuccess) {
-    if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
-    if (err == cudaErrorMemoryAllocation) scratchReportOOM("fl90.seer_wide_safe", lay.totalBytes);
-    lfFailJob("flash90 seer_wide_safe: failed to allocate selector buffers (" +
-              std::to_string(lay.totalBytes) + " B, n=" + std::to_string(n) +
-              ", heads=" + std::to_string(heads) + "): " + std::string(cudaGetErrorString(err)));
-  }
-  outBMax = b;
-  outSp = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + lay.bMaxBytes);
-}
-#endif
-#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
-#if LF_FL64_SEER_H8 && defined(LF_AF3_MAIN_TU)
-inline void prepareSeerD64Exact(int n, int heads, bool packedOnly) {
-  auto& m = seer::metaDevD64();
-  if (capturingNow()) {
-    lfFailJob("flash90: cannot pre-allocate D=64 SeerAttention scratch during CUDA graph capture");
-  }
-  if (n < 1 || n > seer::MAX_N16 || !seer_d64::headsValid(heads)) {
-    lfFailJob("flash90: invalid D=64 SeerAttention dimensions (n=" + std::to_string(n) +
-              ", heads=" + std::to_string(heads) + ")");
-  }
-  if (m.bMax) {
-    const cudaError_t ferr = lfFree(m.bMax);
-    m = {};
-    ++MEM_GEN;
-    if (ferr != cudaSuccess) {
-      (void)cudaGetLastError();
-      lfFailJob("flash90: failed to release previous D=64 SeerAttention scratch: " +
-                std::string(cudaGetErrorString(ferr)));
-    }
-  }
-  const int maxRg4 = (n + 3) / 4;
-  const size_t scores = seer_d64::bMaxElems(heads);
-  const size_t bytes = seer_d64::metaTotalBytes(maxRg4, heads);
-  float* b = nullptr;
-  const cudaError_t err = lfMalloc(&b, bytes);
-  if (err != cudaSuccess) {
-    (void)cudaGetLastError();
-    lfFailJob("flash90: failed to allocate D=64 SeerAttention scratch (" +
-              std::to_string(bytes) + " B, heads=" + std::to_string(heads) + "): " +
-              std::string(cudaGetErrorString(err)));
-  }
-  ++MEM_GEN;
-  m = {};
-  m.bMax = b;
-  m.spBuf64 = reinterpret_cast<uint32_t*>(b + scores);
-  m.maxRg4 = maxRg4;
-  m.maxH = heads;
-  m.packedOnly = packedOnly;
-  if (seer_d64::dynTicketEnabled())
-    m.spTicket = reinterpret_cast<uint32_t*>(reinterpret_cast<unsigned char*>(b) +
-                                             seer_d64::ticketOffset(maxRg4, heads));
-}
-#endif
-inline bool prepareSeerD64(int n) {
-  auto& m = seer::metaDevD64();
-  if (capturingNow() || m.bMax || n < 1 || n > seer::MAX_N16) return false;
-  const int maxRg4 = (n + 3) / 4;
-  constexpr size_t scores = (size_t)seer::SELECTOR_HEADS * seer::MAX_TILES16 * seer::MAX_TILES16;
-  const size_t spBytes = 16u * sizeof(uint32_t) + (size_t)maxRg4 * seer::SELECTOR_HEADS * seer::MAX_TILES16 * sizeof(uint64_t);
-  const size_t bytes = scores * sizeof(float) + spBytes;
-  if (!roomFor(bytes)) return false;
-  float* b = nullptr;
-  ++MEM_GEN;
-  const auto err = lfMalloc(&b, bytes);
-  if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
-  CK(err);
-  // Keep the job's packedOnly policy across the lazy allocation.
-  m.bMax = b;
-  m.spBuf64 = reinterpret_cast<uint32_t*>(b + scores);
-  m.maxRg4 = maxRg4;
-#if LF_FL64_SEER_H8
-  m.maxH = seer::SELECTOR_HEADS;
-#endif
-  return true;
-}
-#endif
-#endif
-#if LF_FL_SP_128TILE != 0 && defined(LF_AF3_MAIN_TU)
-inline void releaseSp128() noexcept {
-  auto& m = sp128::meta();
-  if (float* p = m.bMean) {
-    m.clearBufPtrs();
-    const cudaError_t err = lfFree(p);
-    if (err != cudaSuccess && cudaPeekAtLastError() == err) (void)cudaGetLastError();
-    ++MEM_GEN;
-  }
-  m.resetJobFlags();
-}
-// Deterministic pre-capture allocation for sp128 selector scratch (~17-33 MiB at N=8192, H=4..8).
-// Never checks free VRAM or swallows OOM to silently flip a lossy sparse run back to dense.
-// On OOM or any allocation failure, clears the matching sticky error, reports OOM via
-// scratchReportOOM("fl90.sp128", bytes), and fails ONLY the current job via lfFailJob() (--serve safe).
-inline void prepareSp128(int n, int maxH) {
-  static LF_TLS bool sp128Hooked = false;
-  if (!sp128Hooked) {
-    FORGET_HOOKS.push_back([] { releaseSp128(); });
-    sp128Hooked = true;
-  }
-  auto& m = sp128::meta();
-  (void)sp128::prepareSp128Impl<cudaError_t>(
-      m, n, maxH, capturingNow(), cudaSuccess, cudaErrorMemoryAllocation,
-      [](float** p, size_t bytes) -> cudaError_t {
-        ++MEM_GEN;
-        return lfMalloc(p, bytes);
-      },
-      [](void* p) -> cudaError_t {
-        ++MEM_GEN;
-        return lfFree(p);
-      },
-      [](cudaError_t err) {
-        if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
-      },
-      [](size_t bytes) {
-        scratchReportOOM("fl90.sp128", bytes);
-        lfFailJob("flash90 sp128: out of device memory allocating selector buffers");
-      },
-      [](cudaError_t err, const char* msg) {
-        if (err == cudaSuccess) lfFailJob(msg);
-        lfFailJob(std::string(msg) + ": " + cudaGetErrorString(err));
-      });
-}
-#endif
-#endif
-#if !defined(LF_FLASH90_TU)
-inline bool pvOverflowed() {
-  if (!PV_HACC_USED || PV_HACC_OFF) return false;
-  unsigned v = 0u;
-  CK(cudaStreamSynchronize(STREAM));
-#if LF_FL8_LONG_DIAG
-  unsigned sample[LONG_PV_WORDS];
-  CK(cudaMemcpy(sample, pvOvfDev(), sizeof sample, cudaMemcpyDeviceToHost));
-  v = sample[0];
-  if (sample[1]) {
-    unsigned num = 0, den = 0;
-    for (unsigned i = 0; i < LONG_PV_BINS; ++i) {
-      num = std::max(num, sample[2 + 2 * i]);
-      den = std::max(den, sample[3 + 2 * i]);
-    }
-    auto unpack = [](unsigned h) {
-      const int e = int(h >> 10);
-      return e == 31 ? INFINITY : ldexpf(float((h & 1023u) + (e ? 1024u : 0u)), (e ? e : 1) - 25);
-    };
-    fprintf(stderr, "pv8_long_final max_n=%u num=%g den=%g num_frac=%g den_frac=%g ovf_any=%u\n",
-            sample[1], unpack(num), unpack(den), unpack(num) / 65504.f, unpack(den) / 65504.f, v);
-    CK(cudaMemset(pvOvfDev() + 1, 0, sizeof sample - sizeof(unsigned)));
-  }
-#else
-  CK(cudaMemcpy(&v, pvOvfDev(), sizeof v, cudaMemcpyDeviceToHost));
-#endif
-  static LF_TLS int force = 0;
-  if (force > 0) { --force; v = 1u; }
-  if (v) { CK(cudaMemset(pvOvfDev(), 0, sizeof(unsigned))); }
-  return v != 0u;
-}
-// Unconditionally clear *pvOvfDev() (and LF_FL8_LONG_DIAG tail bins) if allocated, regardless of PV_HACC_USED or PV_HACC_OFF.
-inline void clearPvOvfDev() {
-#if LF_FL8_LONG_DIAG
-  if (unsigned* d = pvOvfSlot()) CK(cudaMemset(d, 0, LONG_PV_WORDS * sizeof(unsigned)));
-#else
-  if (unsigned* d = pvOvfSlot()) CK(cudaMemset(d, 0, sizeof(unsigned)));
-#endif
-}
-inline void resetJobPvHacc() {
-  PV_HACC_OFF = PV_HACC_REFUSED;
-  PV_HACC_USED = false;
-  SPARSE_PASS = false;
-#if LF_FL_SP_QK
-  SPARSE_QK_PASS = false;
-#endif
-#if LF_FL_SP_SEER != 0
-  SEER_READY = false;
-#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
-  seer_wide_safe::resetState();
-#endif
-#if LF_AF2_SP != 0
-  AF2_SP_FN = nullptr;
-  AF2_SP_CTX = nullptr;
-#endif
-#endif
-#if LF_BILINEAR_QK_D32_ANY
-  QK32_ATTN = false;
-#endif
-#if LF_FL_SP_128TILE != 0
-  SP128_ALLOWED = false;
-  sp128::meta().resetJobFlags();
-#endif
-}
 #endif
 // Internal linkage: approxExpAllowed()/pv8ApproxOn() read TU-local gApprox under LF_FLASH90_TU and lfmath::allow*Approx() in main TUs.
 // Keeping them and every plan helper that calls them static inline prevents COMDAT ODR collisions across link orders.
@@ -763,23 +473,6 @@ cudaError_t launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, 
 #else
 void launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStream_t stream, bool usePdl);
 #endif
-#if !defined(LF_FLASH90_TU)     // (the writer's side alone: approxExpAllowed() is another function in the units of their own)
-#ifndef LF_FLASH64_V8T_LONG
-#define LF_FLASH64_V8T_LONG 0  // Lift Chai-1 d64v8 past 2047 (up to 4094, 2^-5 V/ones + g256 perRow budget)
-#endif
-static inline bool d64v8Takes(int n, int heads) {
-  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  return LF_FLASH64_V8T && heads == 4 && sms >= 114 && n >= LF_FLASH64_V8T_MIN && n <= (LF_FLASH64_V8T_LONG ? 4094 : 2047) && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD;
-}
-static inline float d64f16VScale(int n, int heads) {
-  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  // The kernel it replaces takes query tiles in pairs, so an odd number of them leaves half a pair idle; this one wins there and
-  // nowhere else. H100, 24 lengths, the fold's GPU time: 17 tiles -2 to -3%, 19 -4%, 21 -1 to -3%, 23 -2%, 25 -6%; an even number
-  // +0.2 to +2.4%, 15 tiles or fewer about even or behind, 29 +4%.
-  const int qt = (n + 63) / 64;
-  return LF_FLASH64_4X2 && heads == 4 && sms >= 114 && (qt & 1) && qt >= 17 && qt <= 25 && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD ? 0.03125f : 1.f;
-}
-#endif
 static inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
   return pvHaccPlan(n, heads, D, k8, q8).vScale();
 }
@@ -828,31 +521,6 @@ static inline int rowItems(int n, int rows, int heads, bool k8, bool q8) {
   return ((rows + 3) / 4) * heads * qtp;
 }
 
-#if !defined(LF_FLASH90_TU)
-// where it runs: a compute capability 9.0 card in a build that holds the kernels, and a grid big enough to fill the persistent
-// blocks (at 70 tokens flashGrid2R's many small blocks are ahead: 13 against 15 us)
-inline bool use(int n, size_t rows) { static const bool on = hopperKernels(); return on && n >= h90Min() && rows >= 64; }
-#if LF_ROWCOL8
-// True only when flash90::run is guaranteed to launch streamRows8_4x4 with doGatherE8 (mode 10, 1 B/elem output).
-static inline bool rowCol8WillWriteE8(int n, int heads, int D, size_t rows) {
-#if defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU)
-  if (rows != (size_t)n || D != 32 || heads != 4 || n < 385) return false;
-  if (!use(n, rows) || !GATE_OUT.wantGatherE8 || !GATE_OUT.in || !GATE_OUT.k8 || !GATE_OUT.q8) return false;
-  if (!(GATE_OUT.vScale > 0.f && (1.f / GATE_OUT.vScale) >= 16.f)) return false;
-  if (!approxExpAllowed() || !pv8tWillConsume(n, heads, D)) return false;
-  if (!V8T_BUF || V8T_L != n || !V8T_PACK) return false;
-  if (!stream8(n) && !(fl8_4x4_400On() && n <= 448)) return false;
-  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  if (sms < 114 || (n + BQ - 1) / BQ < 4) return false;
-  const PvHaccPlan pl = pvHaccPlan(n, heads, D, true, true);
-  return !pl.useKeepKV && pl.use4x3 && pl.use4x4 && pl.mode == 2 && pl.vScaleK > 0;
-#else
-  (void)n; (void)heads; (void)D; (void)rows;
-  return false;
-#endif
-}
-#endif
-#endif
 
 // (the H100A agent's shortened last key tile - 1 to 16 live keys on m64n16k32 - where it was measured: its H100 PCIe's 114 SMs,
 // and a GH200's 132. AF3_FLASH_TAIL=0 / 1 forces it off / on)
@@ -4373,5 +4041,337 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
 #endif
   }
 }
+#endif
+#if !defined(LF_FLASH90_TU)
+// Host-only setup, overflow and dispatch helpers live after the LF_FLASH90_TU kernel
+// launchers so edits here neither compile in flash90_d*_tu.cu nor shift their __LINE__.
+#if LF_FL_SP_PASSES != 0
+#if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && (defined(LF_AF3_MAIN_TU) || (defined(LF_PAIR90_TU_SPLIT) && (LF_AF2_SEER_ON || LF_AF2_SEER_SM12)))
+// The means are [n][ceil(n/64)][128], the selector scratch uses fixed strides.
+// Allocate once before this trunk's first pass, never inside a captured graph.
+inline bool prepareSeer16(int n, bool af2Eight = false) {
+  auto& m = seer::metaDev16();
+  if (capturingNow() || m.qMean || n < 1 || n > seer::MAX_N16) return false;
+  const size_t blockElems = seer::meanMetaElems(n, (n + 63) / 64);
+  constexpr size_t scores = (size_t)seer::SELECTOR_HEADS * seer::MAX_TILES16 * seer::MAX_TILES16;
+  // The AF2 eight-bit opt-in reserves its ticket before graph capture. A busy
+  // card must not silently change this selector into a dense pass.
+  const size_t bytes = 2 * blockElems * sizeof(half) + scores * sizeof(float) + seer::SP_BUF64_BYTES +
+                       (af2Eight ? sizeof(uint32_t) : 0);
+  if (!af2Eight && !roomFor(bytes)) return false;
+  half* q = nullptr;
+  ++MEM_GEN;
+  const auto err = lfMalloc(&q, bytes);
+  if (!af2Eight && err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
+  CK(err);
+  auto* b = reinterpret_cast<float*>(q + 2 * blockElems);
+  m = {q, q + blockElems, b, reinterpret_cast<uint32_t*>(b + scores)};
+  return true;
+}
+#if LF_FL8_SEER_WIDE
+inline bool prepareSeerWide(int n, int pairHeads, int msaHeads) {
+  const int heads = std::max(pairHeads, msaHeads);
+  auto& m = seer::metaWide();
+  if (capturingNow() || m.sp || n < 1 || n > seer::MAX_N16 || heads < 1 || heads > seer::MAX_H) return false;
+  const size_t scores = (size_t)heads * seer::MAX_TILES16 * seer::MAX_TILES16 * sizeof(float);
+  const size_t bytes = scores + 64 + (size_t)((n + 3) / 4) * heads * seer::MAX_TILES16 * sizeof(uint64_t);
+  if (!roomFor(bytes)) return false;
+  float* b = nullptr;
+  ++MEM_GEN;
+  const auto err = lfMalloc(&b, bytes);
+  if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
+  CK(err);
+  // MetaWide::ready already consumed prepare. Preserve the job metadata.
+  m.bMax = b;
+  m.sp = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + scores);
+  return true;
+}
+inline void releaseSeerWide() {
+  auto& m = seer::metaWide();
+  if (m.sp) { CK(lfFree(m.bMax)); ++MEM_GEN; }
+  m = {};
+}
+#endif
+inline void releaseSeer16() {
+#if LF_FL8_SEER_WIDE
+  releaseSeerWide();
+#endif
+  auto& m = seer::metaDev16();
+  if (m.qMean) { CK(lfFree(m.qMean)); ++MEM_GEN; m = {}; }
+#if LF_FL16_SEER_WIDE != 0
+  auto& mw = seer::metaDev16Wide();
+  if (mw.bMax) { CK(lfFree(mw.bMax)); ++MEM_GEN; }
+  mw = {};
+#endif
+#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
+  auto& md = seer::metaDevD64();
+  if (md.bMax) { CK(lfFree(md.bMax)); ++MEM_GEN; }
+  md = {};
+#endif
+}
+#if LF_FL16_SEER_WIDE != 0
+inline bool prepareSeer16Wide(int n) {
+  auto& m = seer::metaDev16Wide();
+  if (capturingNow() || m.bMax || n < 1 || n > seer::MAX_N16) return false;
+  const int maxRg4 = (n + 3) / 4;
+  constexpr int maxH = seer::MAX_H;
+  constexpr size_t scores = (size_t)maxH * seer::MAX_TILES16 * seer::MAX_TILES16;
+  const size_t spBytes = 16u * sizeof(uint32_t) + (size_t)maxRg4 * maxH * seer::MAX_TILES16 * sizeof(uint64_t);
+  const size_t bytes = scores * sizeof(float) + spBytes;
+  if (!roomFor(bytes)) return false;
+  float* b = nullptr;
+  ++MEM_GEN;
+  const auto err = lfMalloc(&b, bytes);
+  if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
+  CK(err);
+  m = {b, reinterpret_cast<uint32_t*>(b + scores), maxRg4, maxH};
+  return true;
+}
+#endif
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON && defined(LF_AF3_MAIN_TU)
+// Transactional pre-capture allocator for LF_FL_SEER_WIDE_SAFE: allocates into local
+// output pointers without publishing to TLS (PLUMB PR #2085 exception-safety rule).
+// Never consults free-VRAM heuristics (deterministic cold vs --serve); fails only the
+// current job via lfFailJob on CUDA allocation failure or capture misuse.
+inline void allocWideSafeBuf(int n, int heads, float*& outBMax, uint32_t*& outSp) {
+  outBMax = nullptr;
+  outSp = nullptr;
+  if (capturingNow()) {
+    lfFailJob("flash90 seer_wide_safe: cannot pre-allocate selector buffers during CUDA graph capture");
+  }
+  const auto lay = seer_wide_safe::wideBufLayout(n, heads);
+  if (!lay.valid) {
+    lfFailJob("flash90 seer_wide_safe: invalid dimensions (n=" + std::to_string(n) +
+              ", heads=" + std::to_string(heads) + ")");
+  }
+  float* b = nullptr;
+  ++MEM_GEN;
+  const cudaError_t err = lfMalloc(&b, lay.totalBytes);
+  if (err != cudaSuccess) {
+    if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
+    if (err == cudaErrorMemoryAllocation) scratchReportOOM("fl90.seer_wide_safe", lay.totalBytes);
+    lfFailJob("flash90 seer_wide_safe: failed to allocate selector buffers (" +
+              std::to_string(lay.totalBytes) + " B, n=" + std::to_string(n) +
+              ", heads=" + std::to_string(heads) + "): " + std::string(cudaGetErrorString(err)));
+  }
+  outBMax = b;
+  outSp = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + lay.bMaxBytes);
+}
+#endif
+#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
+#if LF_FL64_SEER_H8 && defined(LF_AF3_MAIN_TU)
+inline void prepareSeerD64Exact(int n, int heads, bool packedOnly) {
+  auto& m = seer::metaDevD64();
+  if (capturingNow()) {
+    lfFailJob("flash90: cannot pre-allocate D=64 SeerAttention scratch during CUDA graph capture");
+  }
+  if (n < 1 || n > seer::MAX_N16 || !seer_d64::headsValid(heads)) {
+    lfFailJob("flash90: invalid D=64 SeerAttention dimensions (n=" + std::to_string(n) +
+              ", heads=" + std::to_string(heads) + ")");
+  }
+  if (m.bMax) {
+    const cudaError_t ferr = lfFree(m.bMax);
+    m = {};
+    ++MEM_GEN;
+    if (ferr != cudaSuccess) {
+      (void)cudaGetLastError();
+      lfFailJob("flash90: failed to release previous D=64 SeerAttention scratch: " +
+                std::string(cudaGetErrorString(ferr)));
+    }
+  }
+  const int maxRg4 = (n + 3) / 4;
+  const size_t scores = seer_d64::bMaxElems(heads);
+  const size_t bytes = seer_d64::metaTotalBytes(maxRg4, heads);
+  float* b = nullptr;
+  const cudaError_t err = lfMalloc(&b, bytes);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    lfFailJob("flash90: failed to allocate D=64 SeerAttention scratch (" +
+              std::to_string(bytes) + " B, heads=" + std::to_string(heads) + "): " +
+              std::string(cudaGetErrorString(err)));
+  }
+  ++MEM_GEN;
+  m = {};
+  m.bMax = b;
+  m.spBuf64 = reinterpret_cast<uint32_t*>(b + scores);
+  m.maxRg4 = maxRg4;
+  m.maxH = heads;
+  m.packedOnly = packedOnly;
+  if (seer_d64::dynTicketEnabled())
+    m.spTicket = reinterpret_cast<uint32_t*>(reinterpret_cast<unsigned char*>(b) +
+                                             seer_d64::ticketOffset(maxRg4, heads));
+}
+#endif
+inline bool prepareSeerD64(int n) {
+  auto& m = seer::metaDevD64();
+  if (capturingNow() || m.bMax || n < 1 || n > seer::MAX_N16) return false;
+  const int maxRg4 = (n + 3) / 4;
+  constexpr size_t scores = (size_t)seer::SELECTOR_HEADS * seer::MAX_TILES16 * seer::MAX_TILES16;
+  const size_t spBytes = 16u * sizeof(uint32_t) + (size_t)maxRg4 * seer::SELECTOR_HEADS * seer::MAX_TILES16 * sizeof(uint64_t);
+  const size_t bytes = scores * sizeof(float) + spBytes;
+  if (!roomFor(bytes)) return false;
+  float* b = nullptr;
+  ++MEM_GEN;
+  const auto err = lfMalloc(&b, bytes);
+  if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
+  CK(err);
+  // Keep the job's packedOnly policy across the lazy allocation.
+  m.bMax = b;
+  m.spBuf64 = reinterpret_cast<uint32_t*>(b + scores);
+  m.maxRg4 = maxRg4;
+#if LF_FL64_SEER_H8
+  m.maxH = seer::SELECTOR_HEADS;
+#endif
+  return true;
+}
+#endif
+#endif
+#if LF_FL_SP_128TILE != 0 && defined(LF_AF3_MAIN_TU)
+inline void releaseSp128() noexcept {
+  auto& m = sp128::meta();
+  if (float* p = m.bMean) {
+    m.clearBufPtrs();
+    const cudaError_t err = lfFree(p);
+    if (err != cudaSuccess && cudaPeekAtLastError() == err) (void)cudaGetLastError();
+    ++MEM_GEN;
+  }
+  m.resetJobFlags();
+}
+// Deterministic pre-capture allocation for sp128 selector scratch (~17-33 MiB at N=8192, H=4..8).
+// Never checks free VRAM or swallows OOM to silently flip a lossy sparse run back to dense.
+// On OOM or any allocation failure, clears the matching sticky error, reports OOM via
+// scratchReportOOM("fl90.sp128", bytes), and fails ONLY the current job via lfFailJob() (--serve safe).
+inline void prepareSp128(int n, int maxH) {
+  static LF_TLS bool sp128Hooked = false;
+  if (!sp128Hooked) {
+    FORGET_HOOKS.push_back([] { releaseSp128(); });
+    sp128Hooked = true;
+  }
+  auto& m = sp128::meta();
+  (void)sp128::prepareSp128Impl<cudaError_t>(
+      m, n, maxH, capturingNow(), cudaSuccess, cudaErrorMemoryAllocation,
+      [](float** p, size_t bytes) -> cudaError_t {
+        ++MEM_GEN;
+        return lfMalloc(p, bytes);
+      },
+      [](void* p) -> cudaError_t {
+        ++MEM_GEN;
+        return lfFree(p);
+      },
+      [](cudaError_t err) {
+        if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
+      },
+      [](size_t bytes) {
+        scratchReportOOM("fl90.sp128", bytes);
+        lfFailJob("flash90 sp128: out of device memory allocating selector buffers");
+      },
+      [](cudaError_t err, const char* msg) {
+        if (err == cudaSuccess) lfFailJob(msg);
+        lfFailJob(std::string(msg) + ": " + cudaGetErrorString(err));
+      });
+}
+#endif
+#endif
+inline bool pvOverflowed() {
+  if (!PV_HACC_USED || PV_HACC_OFF) return false;
+  unsigned v = 0u;
+  CK(cudaStreamSynchronize(STREAM));
+#if LF_FL8_LONG_DIAG
+  unsigned sample[LONG_PV_WORDS];
+  CK(cudaMemcpy(sample, pvOvfDev(), sizeof sample, cudaMemcpyDeviceToHost));
+  v = sample[0];
+  if (sample[1]) {
+    unsigned num = 0, den = 0;
+    for (unsigned i = 0; i < LONG_PV_BINS; ++i) {
+      num = std::max(num, sample[2 + 2 * i]);
+      den = std::max(den, sample[3 + 2 * i]);
+    }
+    auto unpack = [](unsigned h) {
+      const int e = int(h >> 10);
+      return e == 31 ? INFINITY : ldexpf(float((h & 1023u) + (e ? 1024u : 0u)), (e ? e : 1) - 25);
+    };
+    fprintf(stderr, "pv8_long_final max_n=%u num=%g den=%g num_frac=%g den_frac=%g ovf_any=%u\n",
+            sample[1], unpack(num), unpack(den), unpack(num) / 65504.f, unpack(den) / 65504.f, v);
+    CK(cudaMemset(pvOvfDev() + 1, 0, sizeof sample - sizeof(unsigned)));
+  }
+#else
+  CK(cudaMemcpy(&v, pvOvfDev(), sizeof v, cudaMemcpyDeviceToHost));
+#endif
+  static LF_TLS int force = 0;
+  if (force > 0) { --force; v = 1u; }
+  if (v) { CK(cudaMemset(pvOvfDev(), 0, sizeof(unsigned))); }
+  return v != 0u;
+}
+// Unconditionally clear *pvOvfDev() (and LF_FL8_LONG_DIAG tail bins) if allocated, regardless of PV_HACC_USED or PV_HACC_OFF.
+inline void clearPvOvfDev() {
+#if LF_FL8_LONG_DIAG
+  if (unsigned* d = pvOvfSlot()) CK(cudaMemset(d, 0, LONG_PV_WORDS * sizeof(unsigned)));
+#else
+  if (unsigned* d = pvOvfSlot()) CK(cudaMemset(d, 0, sizeof(unsigned)));
+#endif
+}
+inline void resetJobPvHacc() {
+  PV_HACC_OFF = PV_HACC_REFUSED;
+  PV_HACC_USED = false;
+  SPARSE_PASS = false;
+#if LF_FL_SP_QK
+  SPARSE_QK_PASS = false;
+#endif
+#if LF_FL_SP_SEER != 0
+  SEER_READY = false;
+#if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
+  seer_wide_safe::resetState();
+#endif
+#if LF_AF2_SP != 0
+  AF2_SP_FN = nullptr;
+  AF2_SP_CTX = nullptr;
+#endif
+#endif
+#if LF_BILINEAR_QK_D32_ANY
+  QK32_ATTN = false;
+#endif
+#if LF_FL_SP_128TILE != 0
+  SP128_ALLOWED = false;
+  sp128::meta().resetJobFlags();
+#endif
+}
+#ifndef LF_FLASH64_V8T_LONG
+#define LF_FLASH64_V8T_LONG 0  // Lift Chai-1 d64v8 past 2047 (up to 4094, 2^-5 V/ones + g256 perRow budget)
+#endif
+static inline bool d64v8Takes(int n, int heads) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  return LF_FLASH64_V8T && heads == 4 && sms >= 114 && n >= LF_FLASH64_V8T_MIN && n <= (LF_FLASH64_V8T_LONG ? 4094 : 2047) && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD;
+}
+static inline float d64f16VScale(int n, int heads) {
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  // The kernel it replaces takes query tiles in pairs, so an odd number of them leaves half a pair idle; this one wins there and
+  // nowhere else. H100, 24 lengths, the fold's GPU time: 17 tiles -2 to -3%, 19 -4%, 21 -1 to -3%, 23 -2%, 25 -6%; an even number
+  // +0.2 to +2.4%, 15 tiles or fewer about even or behind, 29 +4%.
+  const int qt = (n + 63) / 64;
+  return LF_FLASH64_4X2 && heads == 4 && sms >= 114 && (qt & 1) && qt >= 17 && qt <= 25 && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD ? 0.03125f : 1.f;
+}
+// where it runs: a compute capability 9.0 card in a build that holds the kernels, and a grid big enough to fill the persistent
+// blocks (at 70 tokens flashGrid2R's many small blocks are ahead: 13 against 15 us)
+inline bool use(int n, size_t rows) { static const bool on = hopperKernels(); return on && n >= h90Min() && rows >= 64; }
+#if LF_ROWCOL8
+// True only when flash90::run is guaranteed to launch streamRows8_4x4 with doGatherE8 (mode 10, 1 B/elem output).
+static inline bool rowCol8WillWriteE8(int n, int heads, int D, size_t rows) {
+#if defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU)
+  if (rows != (size_t)n || D != 32 || heads != 4 || n < 385) return false;
+  if (!use(n, rows) || !GATE_OUT.wantGatherE8 || !GATE_OUT.in || !GATE_OUT.k8 || !GATE_OUT.q8) return false;
+  if (!(GATE_OUT.vScale > 0.f && (1.f / GATE_OUT.vScale) >= 16.f)) return false;
+  if (!approxExpAllowed() || !pv8tWillConsume(n, heads, D)) return false;
+  if (!V8T_BUF || V8T_L != n || !V8T_PACK) return false;
+  if (!stream8(n) && !(fl8_4x4_400On() && n <= 448)) return false;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (sms < 114 || (n + BQ - 1) / BQ < 4) return false;
+  const PvHaccPlan pl = pvHaccPlan(n, heads, D, true, true);
+  return !pl.useKeepKV && pl.use4x3 && pl.use4x4 && pl.mode == 2 && pl.vScaleK > 0;
+#else
+  (void)n; (void)heads; (void)D; (void)rows;
+  return false;
+#endif
+}
+#endif
 #endif
 }  // namespace fl90
