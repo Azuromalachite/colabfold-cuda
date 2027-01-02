@@ -4522,6 +4522,10 @@ static int foldMain(int argc, char** argv) {
         if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));    // (parked for the sampler)
         const bool ddeP16 = LF_DDE_CONF_P16 && CONF_HALF && bf16Tensor();
         const float* resPair = t.pair; float* widened = nullptr;
+        struct WidenedGuard {
+          float*& p;
+          ~WidenedGuard() noexcept { if (p) { (void)cudaStreamSynchronize(STREAM); (void)cudaFree(p); p = nullptr; } }
+        } widenedGuard{widened};
         if (TRUNK_PAIR16 && !ddeP16) {          // (the f32 head reads an f32 pair)
           const size_t pc = (size_t)t.n * t.n * t.C;
           widened = dalloc(pc);
@@ -4530,7 +4534,7 @@ static int foldMain(int argc, char** argv) {
         }
         DdeConfidence dc = lfheads::ddeConfidence(resPair, t.single, t.targetFeat, dRBeta, t.seqMask, t.pairMask, nullptr,
                                          t.n, dense, t.n, false, true, /*needPde=*/false, ddeP16, ddeP16 && TRUNK_PAIR16);
-        if (widened) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(widened)); }
+        if (widened) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(widened)); widened = nullptr; }
         ck.plddt = std::move(dc.plddt);
         ck.pae = std::move(dc.pae); ck.pde = std::move(dc.pde);
         std::vector<float> term = std::move(dc.tmTerm), chainTerm = std::move(dc.tmChain);
