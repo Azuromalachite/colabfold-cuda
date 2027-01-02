@@ -13,7 +13,7 @@
 #if LF_GINW16_RS_OPT != 0 && LF_GINW16_RS_OPT != 1
 #error "LF_GINW16_RS_OPT must be 0 or 1"
 #endif
-#if LF_GOUT16_GIN_WIDE || LF_P2_GIN256_HACC
+#if LF_GOUT16_GIN_WIDE || LF_GIN256_HACC_ANY
 #include "wide_hacc90.cuh"
 #endif
 #include "bilin_qk16_flags.h"
@@ -256,14 +256,14 @@ void launchF16TurnTU(int C, unsigned grid, const Params& p, cudaStream_t stream)
 // ginw90F16TurnK<384> and ginw90F16K256<384, true>).
 template <int C> struct LayRSH {
   static constexpr int KC = C / 64, K16 = C / 16, NB = C / 32;
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
   static constexpr int NSLOT = (C == 256) ? 3 : 2, SLOT = 128 * C * 2;
 #else
   static constexpr int NSLOT = 2, SLOT = 128 * C * 2;
 #endif
   static constexpr int STAGE_O = NSLOT * SLOT, BAR_O = STAGE_O + NCWG * 2 * STG_BUF, SMEM = BAR_O + 128;
 };
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
 static_assert(LayRSH<256>::SMEM <= 232448 && LayRSH<320>::SMEM <= 232448 && LayRSH<384>::SMEM <= 232448, "ginw90F16RS128K smem");
 #else
 static_assert(LayRSH<384>::SMEM <= 232448 && LayRSH<320>::SMEM <= 232448, "ginw90F16RS128K smem");
@@ -435,7 +435,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
   if (wg == 0) {
     setmaxnreg_dec<24>();
     if (warp == 0 && lane == 0) {
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
       int pSlot = 0; uint32_t pCyc = 0;
       auto nextSlot = [&](int& s, uint32_t& cyc) {
         s = pSlot; cyc = pCyc;
@@ -501,7 +501,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
       if constexpr (CL2) mbarArriveRemoteH(empty + s, peer);
     }
   };
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
   int cSlot = 0; uint32_t cCyc = 0;
   auto nextCSlot = [&](int& s, uint32_t& cyc) {
     s = cSlot; cyc = cCyc;
@@ -541,7 +541,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
     const bool needW = rt0 * BM < p.wRows;
     const bool writeW = wg0 < p.wRows;
 
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
     int s0First; uint32_t cyc0;
     nextCSlot(s0First, cyc0);
 #else
@@ -551,7 +551,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
     mbar_wait(full + s0First, cyc0 & 1u);
     const uint32_t s0U = smU + (uint32_t)(s0First * SLOT);
     {
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
       uint4 rawLocal[4][KC];
       if constexpr (!pf256) {
         loadTileRaw(t, rawLocal);
@@ -877,7 +877,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
     };
 
     if (needW) {
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
       [[maybe_unused]] uint32_t ovfPk[2] = {0u, 0u};
 #endif
 #if LF_GINW16_RS_OPT
@@ -886,7 +886,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
 #pragma unroll 1
       for (int b = 0; b < NB; ++b) {
 #endif
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
         int s; uint32_t cyc; nextCSlot(s, cyc);
 #else
         const int s = (int)(seq & 1u); const uint32_t cyc = seq >> 1; ++seq;
@@ -902,7 +902,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
           if (elect) tma_wait_all();
           wgmma_wait0();
           rsFence32(accH);
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
           if constexpr (C == 256) {
             tr90::wideHaccPeak(accH, ovfPk);
           }
@@ -934,7 +934,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
       };
       // The producer, both consumers and the optional bias share one sequence.
       // Split on a complete 128-column tile so the ring index never restarts.
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
 #if LF_BILINEAR_QK_D16
       constexpr bool split = (C == 384 && HACC && !CL2 && !QK16) || (C == 256 && HACC && !CL2 && !QK16);
 #else
@@ -951,7 +951,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
         constexpr int firstGate = 3 * C / 128;
 #pragma unroll 1
         for (int b = 0; b < firstGate; ++b) runBlock(b, std::integral_constant<int, 0>{});
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
         if constexpr (pf256) {
           if (t + 1 < nIter) loadTileRaw(t + 1, rawPf);
         }
@@ -961,7 +961,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
       } else {
 #pragma unroll 1
         for (int b = 0; b < NB; ++b) runBlock(b, std::integral_constant<int, -1>{});
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
         if constexpr (pf256) {
           if (t + 1 < nIter) loadTileRaw(t + 1, rawPf);
         }
@@ -969,13 +969,13 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
       }
 #else
       }
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
       if constexpr (pf256) {
         if (t + 1 < nIter) loadTileRaw(t + 1, rawPf);
       }
 #endif
 #endif
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
       if constexpr (C == 256 && HACC) {
         if (writeW) {
           const size_t rBase = wg0 + 16 * wiw + g;
@@ -985,7 +985,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
       }
 #endif
     }
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
     else {
       if constexpr (pf256) {
         if (t + 1 < nIter) loadTileRaw(t + 1, rawPf);
@@ -995,7 +995,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
 
     if (p.bias) {
       float accB[8];
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
       int s; uint32_t cyc; nextCSlot(s, cyc);
 #else
       const int s = (int)(seq & 1u); const uint32_t cyc = seq >> 1; ++seq;
@@ -1116,7 +1116,7 @@ cudaError_t launchF16RS128TU_QK16(int C, bool hacc, int sms, const Params& p, cu
 }
 #endif
 cudaError_t launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream) {
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
   if (C == 256 && hacc) {
     int dev = -1;
     cudaError_t e = cudaGetDevice(&dev);

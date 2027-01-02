@@ -1154,6 +1154,11 @@ static int foldMain(int argc, char** argv) {
                                proc().approx == 2 && !sparseAllowed() && ccOf() == 90;
     if (ginw90::P2_HACC256_MODEL && hopperKernels() && !fp8Asked90() && lfmath::allowApprox()) (void)fl90::pvOvfDev();
 #endif
+#if LF_CHAI_GIN256_HACC
+    ginw90::CHAI_HACC256_MODEL = m == "chai1" && launchWorld == 1 && fast && proc().noFp8 && !proc().f32 &&
+                                 proc().approx == 2 && !sparseAllowed() && ccOf() == 90;
+    if (ginw90::CHAI_HACC256_MODEL && hopperKernels() && !fp8Asked90() && lfmath::allowApprox()) (void)fl90::pvOvfDev();
+#endif
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
     NV4_C512_MODEL = m == "intellifold2" && ccOf() == 120 && gemm16Sms() == 170;
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)

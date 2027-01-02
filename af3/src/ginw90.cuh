@@ -8,6 +8,7 @@
 #include "toutw16_384.h"
 #include "kshard.h"
 #include "bilin_qk16_flags.h"
+#include "chai_gin256_flags.h"
 #ifndef LF_MOL1_SHORT320
 #define LF_MOL1_SHORT320 0   // Mol-1 narrow trunk, Hopper 16-bit 193..256 only (ginw90_short320.cuh)
 #endif
@@ -44,6 +45,7 @@
 #if LF_P2_GIN256_QBYTES != 0 && LF_P2_GIN256_QBYTES != 1
 #error "LF_P2_GIN256_QBYTES must be 0 or 1"
 #endif
+#define LF_GIN256_HACC_ANY (LF_P2_GIN256_HACC || LF_CHAI_GIN256_HACC)
 #ifndef LF_GOUT16_GIN_WIDE
 #define LF_GOUT16_GIN_WIDE 0       // 16-bit Row-Out -> Col-In ginw90F16RS128K bridge (C=320/384, credit Allen Goodman 0x00b1)
 #endif
@@ -228,7 +230,7 @@ struct Params {
   CUtensorMap rowX64;
   const uint8_t* colWres = nullptr;
 #endif
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
   unsigned* pvOvf = nullptr;
 #endif
 };
@@ -2563,11 +2565,22 @@ inline LF_TLS bool BIAS_RES_MODEL = false;
 #endif
 #if LF_P2_GIN256_HACC
 inline LF_TLS bool P2_HACC256_MODEL = false;
+#endif
+#if LF_CHAI_GIN256_HACC
+inline LF_TLS bool CHAI_HACC256_MODEL = false;
+#endif
+#if LF_GIN256_HACC_ANY
 inline bool p2Hacc256Ok(int C, int NQ, int heads) {
 #if defined(LF_AF3_MAIN_TU)
-  return C == 256 && NQ == 4 * C && heads == 8 && !fp8TriHopper() && mode16() == 2 &&
-         P2_HACC256_MODEL && approxAllowed(2) && lfmath::allowApprox() &&
-         fl90::trunkHacc16() && (fl90::pvOvfSlot() != nullptr || !capturingNow());
+  bool ok = false;
+#if LF_P2_GIN256_HACC
+  ok = ok || (heads == 8 && P2_HACC256_MODEL);
+#endif
+#if LF_CHAI_GIN256_HACC
+  ok = ok || (heads == 4 && CHAI_HACC256_MODEL);
+#endif
+  return C == 256 && NQ == 4 * C && ok && !fp8TriHopper() && mode16() == 2 &&
+         approxAllowed(2) && lfmath::allowApprox() && fl90::trunkHacc16() && (fl90::pvOvfSlot() != nullptr || !capturingNow());
 #else
   (void)C; (void)NQ; (void)heads;
   return false;
@@ -2578,7 +2591,7 @@ inline bool use(int C, int NQ, size_t rows, int heads) {
   const bool on8 = fp8TriHopper();        // (asked each call: Chai-1's confidence head is in 16-bit under --fp8, and run() takes no 16-bit C = 256)
   const int m16 = mode16();
   const bool ok8 = on8 && (C == 256 || C == 320 || C == 384 || C == 448 || C == 512);
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
   const bool ok16 = (!on8 && m16 == 2 && (C == 320 || C == 384 || C == 448 || C == 512)) ||
                     p2Hacc256Ok(C, NQ, heads);
 #else
@@ -2647,7 +2660,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #endif
     flushTout16();
   };
-#if LF_P2_GIN256_HACC
+#if LF_GIN256_HACC_ANY
   if ((C != 320 && C != 384 && C != 448 && C != 512 && !(C == 256 && (fp8TriHopper() || p2Hacc256Ok(C, NQ, heads)))) ||
       (NQ != 4 * C && !(LF_BILINEAR_QK_D16 && !fp8TriHopper() && mode16() >= 2 && (C == 320 || C == 384) && NQ == 3 * C)) ||
       heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) { flushTout(); return false; }
@@ -2786,7 +2799,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         return true;
       }
 #endif
-#if LF_P2_GIN256_HACC && defined(LF_AF3_MAIN_TU)
+#if LF_GIN256_HACC_ANY && defined(LF_AF3_MAIN_TU)
       if (C == 256) {
         p.pvOvf = tr90::wideHaccFlag();
         if (!hacc || !p.pvOvf) { flushTout(); return false; }

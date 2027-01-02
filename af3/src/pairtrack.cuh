@@ -7307,6 +7307,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #else
     g256 = !rawBias && C == tri90::CZ && !packs256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
 #endif
+#if LF_CHAI_GIN256_HACC
+    if (g256 && heads == 4 && D == 64 && !fp8TriHopper() && ginw90::use(C, 4 * Wd, pairs, heads)
+#if LF_FLASH64_4X2
+        && fl90::d64f16VScale(n, heads) == 1.f
+#endif
+#if LF_BILINEAR_QK_D32 != 0
+        && !live::isQk32Layer(pre)
+#endif
+    ) g256 = false;
+#endif
     gw90 = !rawBias && !g256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && ginw90::use(C, 4 * Wd, pairs, heads);
   }
   const bool gFused = g256 || gw90;
@@ -8316,9 +8326,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             short320.trOut = trOutWhole;
           }
 #endif
+#if LF_CHAI_GIN256_HACC && LF_CHAI_GIN256_QBYTES && defined(LF_AF3_MAIN_TU)
+          const float q8sGin = (q8s == 0.f && !wqQk16 && !wide8 && LF_Q16_BYTES && gated16 && !g256K8 && C == tri90::CZ && heads == 4 && D == 64 &&
+                                ginw90::CHAI_HACC256_MODEL && LF_FL64_2X2 && LF_FLASH64_PVHACC && tri90::smCount() >= 114 && ((n + 63) / 64) >= 3 &&
+                                rows >= 64 && vs == 1.f && !hasW(pre + ".qBias") && std::is_same_v<P16, __nv_bfloat16> && !sparseAllowed() &&
+                                approxAllowed(2) && lfmath::allowApprox() && fl90::trunkHacc16()) ? (scale * LOG2E) : q8s;
+#else
+          const float q8sGin = q8s;
+#endif
           made = ginw90::run(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wqUse, C, nqProj, gateBias, qkvgOut, n,
                              first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(bp), first ? bias : nullptr, heads, stride,
-                             tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f, vs, kvPack, q8s, vBias16
+                             tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f, vs, kvPack, q8sGin, vBias16
 #if LF_MOL1_SHORT320 && defined(LF_AF3_MAIN_TU)
                              , &short320
 #endif
@@ -8353,7 +8371,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
           }
 #endif
-          if (q8s != 0.f) fl90::Q_BYTES = true;      // (q16bytes.h, the wide form: no KV16_BUF)
+          if (q8sGin != 0.f) fl90::Q_BYTES = true;      // (q16bytes.h, the wide form: no KV16_BUF)
           if (!made) { fprintf(stderr, "grid attention: ginw90 refused a chunk it had taken\n"); lfExit(1); }
         }
       }
