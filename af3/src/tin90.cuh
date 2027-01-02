@@ -1237,7 +1237,7 @@ inline const half* packed4iFolded(const half* Wp, const half* Wgate, const float
   else {
     CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
-    if (!side) CK(cudaStreamCreate(&side));
+    if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     foldZeroSum4iK<<<512, C, 0, side>>>(Wp, Wgate, g, b, d);
     CK(cudaStreamSynchronize(side));
   }
@@ -1285,7 +1285,7 @@ inline const half* packed4iFolded64(const half* Wp, const half* Wgate, const flo
   else {
     CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
-    if (!side) CK(cudaStreamCreate(&side));
+    if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     foldZeroSum4i64K<HALF_G><<<512, C, 0, side>>>(Wp, Wgate, g, b, d);
     CK(cudaStreamSynchronize(side));
   }
@@ -1333,7 +1333,7 @@ inline const half* packed4iFoldedBiased(const half* wpg, const float* g, const f
   else {
     CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
-    if (!side) CK(cudaStreamCreate(&side));
+    if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     foldZeroSum4iBiasedK<<<512, C, 0, side>>>(wpg, g, b, bias, d);
     CK(cudaStreamSynchronize(side));
   }

@@ -978,7 +978,7 @@ LF_ONCE_H const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, c
   else {
     CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
-    if (!side) CK(cudaStreamCreate(&side));
+    if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     foldZeroSumRowsK<<<N, C, 0, side>>>(src, ldN, n0, g, b, d, kShift, vShift, drop, vc, wantDeferK);
     CK(cudaStreamSynchronize(side));
   }
@@ -1187,14 +1187,12 @@ LF_ONCE_H QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const
   CK(keptMalloc(&dSc, (size_t)N * sizeof(float)));
   CK(keptMalloc(&dBi, (size_t)N * sizeof(float)));
   if (wantDefer) CK(keptMalloc(&dVc, 128u * sizeof(float)));
-  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  CK(cudaStreamIsCapturing(STREAM, &cap));
-  if (cap == cudaStreamCaptureStatusNone) {
+  if (!scope.on) {
     packQkvE8PrK<<<N, 128, 0, STREAM>>>(src, ldN, n0, g, b, dW, dSc, dBi, kShift, vShift, dVc, wantDeferK);
     pdlMarkPack();
   } else {
     static LF_TLS cudaStream_t side = nullptr;
-    if (!side) CK(cudaStreamCreate(&side));
+    if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     packQkvE8PrK<<<N, 128, 0, side>>>(src, ldN, n0, g, b, dW, dSc, dBi, kShift, vShift, dVc, wantDeferK);
     CK(cudaStreamSynchronize(side));
   }
@@ -7434,7 +7432,8 @@ LF_ONCE_H bool runGateTrans(const half* gathered, const half* Wout, const float*
         launchPack(STREAM);
         pdlMarkPack();
       } else {
-        if (!f16RingSide) CK(cudaStreamCreate(&f16RingSide));
+        CaptureRelaxed scope;
+        if (!f16RingSide) CK(cudaStreamCreateWithFlags(&f16RingSide, cudaStreamNonBlocking));
         launchPack(f16RingSide);
         CK(cudaStreamSynchronize(f16RingSide));
       }
@@ -7461,7 +7460,7 @@ LF_ONCE_H bool runGateTrans(const half* gathered, const half* Wout, const float*
         pdlMarkPack();
       } else {
         CaptureRelaxed scope;
-        if (!f16RingSide) CK(cudaStreamCreate(&f16RingSide));
+        if (!f16RingSide) CK(cudaStreamCreateWithFlags(&f16RingSide, cudaStreamNonBlocking));
         launchPack(f16RingSide);
         CK(cudaStreamSynchronize(f16RingSide));
       }
