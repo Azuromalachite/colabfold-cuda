@@ -17,7 +17,9 @@
 // Compile-time control:
 //   --define=LF_FG2R64_SM12=1    : (default) on sm_120 / sm_121 across all precision modes (0-ULP bit-exact)
 //   --define=LF_FG2R64_SM12=0    : compiled out completely
-//   --define=LF_FG2R64_RR_SM12=1 : opt-in 0-ULP row-reuse kernels (default 0 until Linux whole-fold ABBA):
+//   LF_FG2R64_RR_SM12 unset     : automatic on the 188-SM RTX PRO 6000 Workstation only
+//   --define=LF_FG2R64_RR_SM12=0 : no row reuse
+//   --define=LF_FG2R64_RR_SM12=1 : allow row reuse on every eligible card after the kernel checks:
 //                                    - BK=32 (n >= 768): RR=3, MT=2, WARPS=12, ST=3 (96 KB, 12w/SM, 3x less Bias,
 //                                      3-stage cp.async pipeline + overlapped Gate prefetch)
 //                                    - BK=48 (512 <= n < 768): RR=2, MT=2, WARPS=8, ST=2 (72 KB, 8w/SM, 2x less Bias,

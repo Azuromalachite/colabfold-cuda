@@ -10,6 +10,7 @@
 #include <cmath>
 #include <type_traits>
 #if LF_FG2R64_RR_SM12
+#include <cstring>
 #include <mutex>
 #endif
 
@@ -1987,15 +1988,25 @@ static int probeAndConfigure(int dev) {
   if (sms > 0) {
     s_sms[dev].store(sms, std::memory_order_release);
     const int targetBin = maj * 10 + min;
-    const bool allowRr = LF_FG2R64_RR_SM12_AUTO ? (targetBin == 120 && sms >= 188) : true;
-    if (allowRr && (size_t)maxOpt >= BK32_RR3_SMEM &&
+#if LF_FG2R64_RR_SM12_AUTO
+    // The 188-SM Server Edition did not share the Workstation gain (#2454).
+    // This probe is per device, outside capture. On a miss keep the stock kernels.
+    if (targetBin != 120 || sms != 188) return mask;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return mask;
+    }
+    if (!std::strstr(prop.name, "PRO 6000") || !std::strstr(prop.name, "Workstation")) return mask;
+#endif
+    if ((size_t)maxOpt >= BK32_RR3_SMEM &&
         cfgKernelRr(fg2r64Sm12Bk32Rr3K<half, false>, BK32_RR3_SMEM, BK32_RR3_WARPS * 32, targetBin, maxOpt) &&
         cfgKernelRr(fg2r64Sm12Bk32Rr3K<half, true>,  BK32_RR3_SMEM, BK32_RR3_WARPS * 32, targetBin, maxOpt) &&
         cfgKernelRr(fg2r64Sm12Bk32Rr3K<__nv_bfloat16, false>, BK32_RR3_SMEM, BK32_RR3_WARPS * 32, targetBin, maxOpt) &&
         cfgKernelRr(fg2r64Sm12Bk32Rr3K<__nv_bfloat16, true>,  BK32_RR3_SMEM, BK32_RR3_WARPS * 32, targetBin, maxOpt)) {
       mask |= READY_BK32_RR3;
     }
-    if (allowRr && (size_t)maxOpt >= BK48_RR2_SMEM &&
+    if ((size_t)maxOpt >= BK48_RR2_SMEM &&
         cfgKernelRr(fg2r64Sm12Bk48Rr2K<half, false, true>,  BK48_RR2_SMEM, BK48_RR2_WARPS * 32, targetBin, maxOpt) &&
         cfgKernelRr(fg2r64Sm12Bk48Rr2K<half, true,  true>,  BK48_RR2_SMEM, BK48_RR2_WARPS * 32, targetBin, maxOpt) &&
         cfgKernelRr(fg2r64Sm12Bk48Rr2K<half, false, false>, BK48_RR2_SMEM, BK48_RR2_WARPS * 32, targetBin, maxOpt) &&
