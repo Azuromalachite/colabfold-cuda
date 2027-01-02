@@ -89,6 +89,8 @@ static inline unsigned* pvOvfDev() {
 #endif
   if (!d) {
 #if !defined(LF_FLASH90_TU)
+    // In --multi no other worker may start capture between the allocation and the initial clear.
+    std::lock_guard<std::recursive_mutex> held(CAPTURE_MU);
     CK(keptMalloc(&d, bytes));
     CaptureRelaxed scope;
     if (scope.on) {
