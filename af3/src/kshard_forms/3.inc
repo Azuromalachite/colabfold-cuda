@@ -72,9 +72,6 @@ template __global__ void singleSoftmaxWarpK<float, 4>(float const*, float const*
 template __global__ void singleSoftmaxWarpK<float, 8>(float const*, float const*, float const*, float*, unsigned long, int, float, int, unsigned long);
 template __global__ void tri90::goutTrans256SRK<1024>(const __grid_constant__ tri90::GoutTParams);
 template __global__ void tri90::goutTrans256SRK<512>(const __grid_constant__ tri90::GoutTParams);
-#if LF_LIVE_UNITS_256_GRAN   // (the runtime-width transitions: 128-unit live granularity at 256 channels, ef2/src/live256_gran.h)
-template __global__ void tri90::goutTrans256SRK<0>(const __grid_constant__ tri90::GoutTParams);
-#endif
 template __global__ void triOutK<128, 4, __half, false, __nv_bfloat16, 5>(__half const*, float const*, float const*, __half const*, __half const*, float*, int, int, unsigned long, unsigned int*);
 template __global__ void triOutK<128, 4, __half, false, __nv_bfloat16, 6>(__half const*, float const*, float const*, __half const*, __half const*, float*, int, int, unsigned long, unsigned int*);
 template __global__ void triOutK<128, 4, __half, false, float, 5>(__half const*, float const*, float const*, __half const*, __half const*, float*, int, int, unsigned long, unsigned int*);
@@ -213,3 +210,6 @@ template __global__ void triout80::triOutF16K80<float, 512, 8, 2, false, 1, 0>(_
 template __global__ void triout80::triOutF16K80<float, 512, 8, 2, true, 1, 0>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, RectMap, int);
 template __global__ void triout80::triOutF16K80<float, 512, 8, 3, false, 1, 0>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, RectMap, int);
 template __global__ void triout80::triOutF16K80<float, 512, 8, 3, true, 1, 0>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, RectMap, int);
+#if LF_LIVE_UNITS_256_GRAN   // (the runtime-width transitions: 128-unit live granularity at 256 channels, ef2/src/live256_gran.h)
+template __global__ void tri90::goutTrans256SRK<0>(const __grid_constant__ tri90::GoutTParams);
+#endif

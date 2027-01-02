@@ -169,10 +169,6 @@ template __global__ void tri90::transIn90K<true, false, 1024, false>(const __gri
 template __global__ void tri90::transIn90K<true, false, 1024, true>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90K<true, false, 512, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90K<true, false, 512, true>(const __grid_constant__ tri90::TParams);
-#if LF_LIVE_UNITS_256_GRAN   // (the runtime-width transitions: 128-unit live granularity at 256 channels, ef2/src/live256_gran.h)
-template __global__ void tri90::transIn90K<true, false, 0, false>(const __grid_constant__ tri90::TParams);
-template __global__ void tri90::transIn90K<true, false, 0, true>(const __grid_constant__ tri90::TParams);
-#endif
 template __global__ void tri90::triOutDualTrans90F16K<false>(const __grid_constant__ tri90::DualTrans16Params);
 template __global__ void tri90::triOutDualTrans90F16K<true>(const __grid_constant__ tri90::DualTrans16Params);
 template __global__ void triInGemmK<384, __nv_bfloat16, false, false>(__half const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, int, unsigned int*);
@@ -193,3 +189,7 @@ template __global__ void triInGemmK<512, __nv_fp8_e4m3, false, false>(__half con
 template __global__ void triInGemmK<512, __nv_fp8_e4m3, false, true>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
 template __global__ void triInGemmK<512, __nv_fp8_e4m3, true, false>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
 template __global__ void triInGemmK<512, __nv_fp8_e4m3, true, true>(__half const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, int, unsigned int*);
+#if LF_LIVE_UNITS_256_GRAN   // (the runtime-width transitions: 128-unit live granularity at 256 channels, ef2/src/live256_gran.h)
+template __global__ void tri90::transIn90K<true, false, 0, false>(const __grid_constant__ tri90::TParams);
+template __global__ void tri90::transIn90K<true, false, 0, true>(const __grid_constant__ tri90::TParams);
+#endif

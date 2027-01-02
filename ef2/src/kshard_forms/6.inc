@@ -37,7 +37,10 @@ template __global__ void flash80v2::flashGrid80_64x2K<__half>(__half const*, __h
 template __global__ void flash8Tail96<false>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long);
 template __global__ void flash8Tail96<true>(__half const*, unsigned char const*, unsigned char const*, __half const*, int, __half*, int, int, int, unsigned long);
 template __global__ void flashGrid2R64K<__half>(__half const*, __half const*, int, __half*, int, int, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, int);
-template __global__ void flashGrid2R64K_40k<__half>(__half const*, __half const*, int, __half*, int, int, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, int);
+template __global__ void flashGrid2R64K_40k<__half, 1>(__half const*, __half const*, int, __half*, int, int, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, int);
+template __global__ void flashGrid2R64K_40k<__half, 2>(__half const*, __half const*, int, __half*, int, int, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, int);
+template __global__ void flashGrid2R64K_40k<__half, 3>(__half const*, __half const*, int, __half*, int, int, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, int);
+template __global__ void flashGrid2R64K_40k<__half, 4>(__half const*, __half const*, int, __half*, int, int, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, int);
 template __global__ void fusedTransitionH16Sm12K<__nv_bfloat16>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, unsigned int*);
 template __global__ void fusedTransitionH16Sm12K<float>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, unsigned int*);
 template __global__ void fusedTransitionK8<128, 4, __nv_bfloat16, false>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*, __half const*);
