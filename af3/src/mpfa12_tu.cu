@@ -745,7 +745,7 @@ mpfa64Mq2Rr3K(const uint8_t* __restrict__ qPack, const uint8_t* __restrict__ qSf
 }
 #endif  // LF_MPFA12_RR3_SM12
 
-bool geforce12(cudaStream_t stream, bool workstationOnly) {
+bool geforce12(cudaStream_t stream, bool proOnly) {
   static std::array<std::atomic<int>, 64> cache{};
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -754,9 +754,9 @@ bool geforce12(cudaStream_t stream, bool workstationOnly) {
   }
   if (dev < 0 || dev >= 64) return false;
   // 0 means unknown. Cache the actual card class, never the caller's
-  // filter. An early workstation probe must not rule out a later GeForce job.
+  // filter. An early PRO probe must not rule out a later GeForce job.
   const int cached = cache[dev].load(std::memory_order_acquire);
-  if (cached) return cached == 188 || (!workstationOnly && cached == 170);
+  if (cached) return cached == 188 || (!proOnly && cached == 170);
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
     (void)cudaGetLastError();
@@ -773,11 +773,11 @@ bool geforce12(cudaStream_t stream, bool workstationOnly) {
     if (p.multiProcessorCount == 170 && std::strstr(p.name, "GeForce")) card = 170;
 #if LF_IF2_PRO188_SM12
     if (p.multiProcessorCount == 188 && std::strstr(p.name, "PRO 6000") &&
-        std::strstr(p.name, "Workstation")) card = 188;
+        (std::strstr(p.name, "Workstation") || std::strstr(p.name, "Server Edition"))) card = 188;
 #endif
   }
   cache[dev].store(card, std::memory_order_release);
-  return card == 188 || (!workstationOnly && card == 170);
+  return card == 188 || (!proOnly && card == 170);
 }
 
 bool ready(cudaStream_t stream) {

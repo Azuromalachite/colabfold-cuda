@@ -1217,11 +1217,11 @@ static int foldMain(int argc, char** argv) {
     NV4_C512_MODEL = m == "intellifold2" && ccOf() == 120 && gemm16Sms() == 170;
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
     // R21 compared the dense 8-bit mode. Use MPFA's own card
-    // check before enabling the other four paths on the workstation.
+    // check before enabling the other four paths on the 188-SM cards.
     mpfa12::PRO188_ON = LF_IF2_PRO188_SM12 && m == "intellifold2" && ccOf() == 120 && !NV4_C512_MODEL &&
                         (!LF_IF2_R21_DEFAULT || (proc().approx == 2 && !sparseAllowed() &&
                          lfmath::allowApprox() && jobUses8Bit())) &&
-                        mpfa12::geforce12(STREAM, /*workstationOnly=*/true);
+                        mpfa12::geforce12(STREAM, /*proOnly=*/true);
     NV4_C512_MODEL = NV4_C512_MODEL || mpfa12::PRO188_ON;
 #endif
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1"

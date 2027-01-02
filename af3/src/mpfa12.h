@@ -94,9 +94,9 @@ struct Buffers {
   float biasScale = 1.f;
 };
 
-// Shared card check for the 170-SM GeForce and the 188-SM workstation.
+// Shared card check for the 170-SM GeForce and the 188-SM RTX PRO 6000 Workstation and Server Edition.
 // Cache device properties only. The model and mode are selected per job.
-LF_SM120_FALSE(bool geforce12(cudaStream_t stream, bool workstationOnly = false));
+LF_SM120_FALSE(bool geforce12(cudaStream_t stream, bool proOnly = false));
 LF_SM120_FALSE(bool ready(cudaStream_t stream));
 LF_SM120_FALSE(bool producerReady(cudaStream_t stream));
 
