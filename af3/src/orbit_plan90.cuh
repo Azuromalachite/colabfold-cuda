@@ -82,17 +82,29 @@ inline Plan prepare(int tokens, int dense, int q1, int ns, bool capture) {
   static LF_TLS Cache c;
   if (!c.hooked) {
     FORGET_HOOKS.push_back([] {
-      if (c.uploaded) {
-        (void)cudaEventSynchronize(c.uploaded);
-        (void)cudaEventDestroy(c.uploaded);
-        c.uploaded = nullptr;
-      }
-      if (c.dev) {
+      if (c.dev || c.uploaded) {
         int cur = -1;
-        if (cudaGetDevice(&cur) == cudaSuccess && cur == c.devId) {
-          if (c.stream && c.stream != STREAM) (void)cudaStreamSynchronize(c.stream);
-          (void)cudaFreeAsync(c.dev, STREAM);
+        const bool haveCur = (cudaGetDevice(&cur) == cudaSuccess);
+        const bool switched = (c.devId >= 0 && (!haveCur || cur != c.devId));
+        const bool onOwner = (!switched || cudaSetDevice(c.devId) == cudaSuccess);
+        if (onOwner) {
+          if (c.uploaded) {
+            (void)cudaEventSynchronize(c.uploaded);
+            (void)cudaEventDestroy(c.uploaded);
+          }
+          if (c.dev) {
+            if (switched) {
+              if (c.stream) (void)cudaStreamSynchronize(c.stream);
+              (void)cudaFreeAsync(c.dev, cudaStreamPerThread);
+              (void)cudaStreamSynchronize(cudaStreamPerThread);
+            } else {
+              if (c.stream && c.stream != STREAM) (void)cudaStreamSynchronize(c.stream);
+              (void)cudaFreeAsync(c.dev, STREAM);
+            }
+          }
+          if (switched && haveCur) (void)cudaSetDevice(cur);
         }
+        c.uploaded = nullptr;
         c.dev = nullptr;
       }
       c.cap = 0;
@@ -104,32 +116,37 @@ inline Plan prepare(int tokens, int dense, int q1, int ns, bool capture) {
   }
   int curDev = 0;
   CK(cudaGetDevice(&curDev));
-  if (c.dev && c.devId != curDev) return {};
+  if ((c.dev || c.uploaded) && c.devId != curDev) return {};
   const bool hit = c.dev && c.devId == curDev && c.stream == STREAM && c.cap >= bytes &&
                    c.host.size() == rec.size() && !std::memcmp(c.host.data(), rec.data(), bytes);
   if (!hit) {
     if (capture) return {};  // Eager step must prepare the table.
-    // The caller's first eager step orders this upload before the producer.
-    // Protect the lifetime of the pageable upload source across job changes.
-    if (c.uploaded) CK(cudaEventSynchronize(c.uploaded));
-    else CK(cudaEventCreateWithFlags(&c.uploaded, cudaEventDisableTiming));
-    if (c.stream && c.stream != STREAM) CK(cudaStreamSynchronize(c.stream));
+    // Allocate before touching prior cache state so failed growth leaves the
+    // existing buffer, event, and host table intact on c.devId.
+    int4* newDev = nullptr;
     if (!c.dev || c.cap < bytes) {
-      if (c.dev) {
-        CK(cudaFreeAsync(c.dev, STREAM));
-        c.dev = nullptr;
-        c.cap = 0;
-        c.devId = -1;
-        c.stream = nullptr;
-        c.host.clear();
-      }
-      int4* d = nullptr;
-      const cudaError_t e = cudaMallocAsync(&d, bytes, STREAM);
+      const cudaError_t e = cudaMallocAsync(&newDev, bytes, STREAM);
       if (e != cudaSuccess) {
+        if (e != cudaErrorMemoryAllocation) CK(e);
         (void)cudaGetLastError();
         return {};
       }
-      c.dev = d;
+    }
+    // The caller's first eager step orders this upload before the producer.
+    // Protect the lifetime of the pageable upload source across job changes.
+    if (c.uploaded) {
+      CK(cudaEventSynchronize(c.uploaded));
+    } else {
+      const cudaError_t ee = cudaEventCreateWithFlags(&c.uploaded, cudaEventDisableTiming);
+      if (ee != cudaSuccess) {
+        if (newDev) (void)cudaFreeAsync(newDev, STREAM);
+        CK(ee);
+      }
+    }
+    if (c.stream && c.stream != STREAM) CK(cudaStreamSynchronize(c.stream));
+    if (newDev) {
+      if (c.dev) CK(cudaFreeAsync(c.dev, STREAM));
+      c.dev = newDev;
       c.cap = bytes;
       c.devId = curDev;
     }
