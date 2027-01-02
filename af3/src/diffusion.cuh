@@ -7433,7 +7433,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           }
           return w8;
         };
-        auto& wn8 = pack(tc.wNorm, ldn); auto& wr8 = pack(tc.wRaw, ldr);
+        std::pair<uint8_t*, float>* wn8 = (part & 1) ? &pack(tc.wNorm, ldn) : nullptr;
+        std::pair<uint8_t*, float>* wr8 = (part & 2) ? &pack(tc.wRaw, ldr) : nullptr;
         const size_t ne = (size_t)held * Kp;
         uint8_t* c8 = scratch<uint8_t>("dt.cond8", 2 * ne);
         // (the operands' scale from their own range, measured at the model's first eager step with a factor of four to spare:
@@ -7454,16 +7455,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         condE8K<<<blocks(ne / 8), 256, 0, STREAM>>>(ADA_RAW ? condT : cn, condT, c8, c8 + ne, (size_t)held, Ca, Kp, sc);
         if (part & 1) {
 #if LF_DT_F8_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-          if (!dtf8_12::runGemm(c8, wn8.first, gNorm, held, Kp, ldn, 1.f / (sc * wn8.second)))
+          if (!dtf8_12::runGemm(c8, wn8->first, gNorm, held, Kp, ldn, 1.f / (sc * wn8->second)))
 #endif
-            fp8GemmTN(ldn, (int)held, Kp, 1.f / (sc * wn8.second), wn8.first, Kp, 0, c8, Kp, 0, gNorm, ldn, 0, 1, CUDA_R_16F);
+            fp8GemmTN(ldn, (int)held, Kp, 1.f / (sc * wn8->second), wn8->first, Kp, 0, c8, Kp, 0, gNorm, ldn, 0, 1, CUDA_R_16F);
         }
         else linear<T, T>(ADA_RAW ? at(condT, Ca) : at(cn, Ca), at(gNorm, ldn), held, Ca, ldn, tc.wNorm);
         if (part & 2) {
 #if LF_DT_F8_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-          if (!dtf8_12::runGemm(c8 + ne, wr8.first, gRaw, held, Kp, ldr, 1.f / (sc * wr8.second)))
+          if (!dtf8_12::runGemm(c8 + ne, wr8->first, gRaw, held, Kp, ldr, 1.f / (sc * wr8->second)))
 #endif
-            fp8GemmTN(ldr, (int)held, Kp, 1.f / (sc * wr8.second), wr8.first, Kp, 0, c8 + ne, Kp, 0, gRaw, ldr, 0, 1, CUDA_R_16F);
+            fp8GemmTN(ldr, (int)held, Kp, 1.f / (sc * wr8->second), wr8->first, Kp, 0, c8 + ne, Kp, 0, gRaw, ldr, 0, 1, CUDA_R_16F);
         }
         else linear<T, T>(at(condT, Ca), at(gRaw, ldr), held, Ca, ldr, tc.wRaw);
         }

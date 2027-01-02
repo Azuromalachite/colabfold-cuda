@@ -313,6 +313,30 @@ inline const PackedUp8Dn4* weightsUp8Dn4(const std::string& key, const half* W2,
 }
 #endif
 
+inline bool covers256(const std::string& pre, int I, const std::string& model = "") {
+#if LF_MXFP8_WIDE256_SM12
+  const bool wideModel = MXFP8_WIDE_MODEL || model == "protenix2" || model == "chai1";
+  if (!wideModel || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
+#if LF_MXFP8_WIDE_SM12 == 2 || LF_MXFP8_WIDE256_SM12 == 2
+  if (!lfmath::allowApprox()) return false;
+#endif
+  const bool isChai = M.flag("trunk.dialect.chaiMsaFeatures");
+  if (isChai && !LF_MXFP8_WIDE256_CHAI) return false;
+  if (!isChai && !LF_MXFP8_WIDE256_PROTENIX) return false;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0 ||
+      pre.compare(0, 9, "affinity.") == 0) return false;
+  if (!supportedC(256) || I <= 0 || (I % 64) != 0) return false;
+  bool onePass = use1P(256, I);
+  if (!fitsSmem(onePass ? smemFor(256, I) : SMEM_2P)) return false;
+  unsigned* ovf = nullptr;
+  return ensureReady(256, onePass, ovf);
+#else
+  (void)pre; (void)I; (void)model;
+  return false;
+#endif
+}
+
 inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre) {
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
 #if LF_MXFP8_WIDE_SM12 == 2

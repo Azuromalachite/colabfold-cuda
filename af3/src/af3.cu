@@ -643,7 +643,7 @@ static int foldMain(int argc, char** argv) {
   trans_wide_ada::setModel(ownModelName());
 #endif
 #if LF_GLU256_80
-  if (haveWeights && fast) glu256_80::prepare();
+  if (haveWeights && fast) glu256_80::prepare(ownModelName());
 #endif
 #if LF_BILINEAR_QK_D16 && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) { bilin_qk16::prepareModel(); }
