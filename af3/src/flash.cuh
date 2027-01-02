@@ -3296,8 +3296,16 @@ inline constexpr bool fg2r64Dense16Auto = false;
 #if LF_FG2R64_40K_DENSE16 < 0 || LF_FG2R64_40K_DENSE16 > 7
 #error "LF_FG2R64_40K_DENSE16 must be a mask from 0 to 7"
 #endif
-#if LF_FG2R64_40K_DENSE16 && LF_FLASH64_SM80 && LF_FG2R64_40K_SM80 == 2 && !LF_FLASH80_64K
-inline LF_TLS bool fg2r64Dense16Job = false;
+// Independent control for explicit --fp8 on a full A100. Same model bits
+// as DENSE16. Changes reduction order, so score this mode separately.
+#ifndef LF_FG2R64_40K_DENSE8
+#define LF_FG2R64_40K_DENSE8 0
+#endif
+#if LF_FG2R64_40K_DENSE8 < 0 || LF_FG2R64_40K_DENSE8 > 7
+#error "LF_FG2R64_40K_DENSE8 must be a mask from 0 to 7"
+#endif
+#if (LF_FG2R64_40K_DENSE16 || LF_FG2R64_40K_DENSE8) && LF_FLASH64_SM80 && LF_FG2R64_40K_SM80 == 2 && !LF_FLASH80_64K
+inline LF_TLS bool fg2r64DenseJob = false;
 #endif
 #include "crossqk_sm80.cuh"
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false, bool A16 = (bool)LF_ACC16>
@@ -3343,11 +3351,11 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
   if constexpr (D == 32 && WARPS == 2 && BK >= 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
                 (std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>)) {
 #if LF_FG2R64_40K_SM80 == 2 && !LF_FLASH80_64K
-#if LF_FG2R64_40K_DENSE16
+#if LF_FG2R64_40K_DENSE16 || LF_FG2R64_40K_DENSE8
     // The short-grid kernel got first refusal. Leave BF16, 32-key tiles
     // and the existing >4-head path alone, including their fallbacks.
     if constexpr (BK == 48 && std::is_same_v<OT, half>) {
-      if (fg2r64Dense16Job && n >= 768 && heads <= 4 &&
+      if (fg2r64DenseJob && n >= 768 && heads <= 4 &&
           flashGrid2R64_40kRun<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rowStride, posStride, outRowStride, outPosStride))
         return;
     }
