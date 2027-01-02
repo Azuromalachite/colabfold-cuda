@@ -40,7 +40,7 @@ void resetInputFold();
 void resetInputBg80();
 void resetJobBg80Used();
 void setBg80MinRows(size_t rows);
-void configureForModel(const std::string& m, bool framesEmpty, bool embeddingsOnly);
+void configureForModel(const std::string& m, bool framesEmpty, bool embeddingsOnly, int requestedSamples);
 void ensurePreparedAdaFp8(bool fast);
 void clearCache();
 void dropCondPair();

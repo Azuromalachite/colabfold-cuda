@@ -1483,7 +1483,7 @@ static int foldMain(int argc, char** argv) {
                    trilse16::ready();
     trilse16::clearChainFloor();
 #endif
-    diffdrv::configureForModel(m, framesDir.empty(), embeddingsOnly);
+    diffdrv::configureForModel(m, framesDir.empty(), embeddingsOnly, samples);
   }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
   diffdrv::ensurePreparedAdaFp8(fast);

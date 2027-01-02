@@ -108,10 +108,11 @@ inline bool eligibleBase(int cc, bool fp8Ok, bool approx, bool denoiser16,
 }
 
 #if LF_DIFF_NORES_ADA_APPROX
+// #2325: prepare once for a compatible server, even if the first job is small.
+// The requested sample count belongs to the job and never enters the model cache.
+inline LF_TLS bool NORES_JOB = false;
 inline bool approxFfwOnly(bool approx) {
-  // #2325 compares dense level 2 only. Keep both the load-time pack and
-  // the per-block lookup out of the other modes and the 16-bit ablation.
-  return LF_DIFF_E8 && approx && proc().approx == 2 && !sparseAllowed() &&
+  return LF_DIFF_E8 && approx && proc().fp8Asked && proc().approx == 2 && !sparseAllowed() &&
          DIFF_E8_ADA_MODEL && ccOf() == 89 && M.flag("diffusion.transformer.noResidual");
 }
 #endif
@@ -323,7 +324,7 @@ inline bool active() {
 #if LF_DIFF_NORES_ADA_APPROX
   const bool approx = lfmath::allowApprox();
   const bool ffwOnly = approxFfwOnly(approx);
-  if (ffwOnly && diffStep16()) return false;
+  if (ffwOnly && (!NORES_JOB || diffStep16())) return false;
   const bool effApprox = approx && !ffwOnly;
 #else
   const bool effApprox = lfmath::allowApprox();

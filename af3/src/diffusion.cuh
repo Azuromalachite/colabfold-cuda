@@ -9475,8 +9475,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>) {
         const bool on = fp8Denoiser();
         if (
-#if LF_DIFF_NORES_ADA_APPROX && LF_DIFF_ADA_FP8
-            !down8 &&
+#if LF_DIFF_NORES_ADA_APPROX && LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+            // Only the selected Ada FFN replaces the Lt down projection under #2325.
+            (!down8 || !diff_ada_fp8::NORES_JOB) &&
 #endif
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
             !useRht64G &&

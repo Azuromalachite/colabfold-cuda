@@ -149,7 +149,14 @@ void setBg80MinRows(size_t rows) {
   (void)rows;
 }
 
-void configureForModel(const std::string& m, bool framesEmpty, bool embeddingsOnly) {
+void configureForModel(const std::string& m, bool framesEmpty, bool embeddingsOnly, int requestedSamples) {
+#if LF_DIFF_NORES_ADA_APPROX && LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  // R26 covered five samples. Resolve this before any splitting across seeds, batches or ranks.
+  diff_ada_fp8::NORES_JOB = requestedSamples >= 5 && m == "rosettafold3" &&
+                            diff_ada_fp8::approxFfwOnly(lfmath::allowApprox()) && fp8Tensor();
+#else
+  (void)requestedSamples;
+#endif
   DIFF_LOW16_MODEL = diffLow16AutoLevel(m, ccOf(), bf16Kernels());
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
   diff_rht64::MODEL_ON = diff_rht64::modelAllowed(m);
@@ -245,6 +252,9 @@ void clearCache() { DCACHE.ready = false; }
 void dropCondPair() { DCACHE.pair = nullptr; }
 
 void resetServedJob() {
+#if LF_DIFF_NORES_ADA_APPROX && LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  diff_ada_fp8::NORES_JOB = false;
+#endif
   PAIR_CHUNK_SINK = nullptr;
   PAIR_MEGA_SKIP = false;
   PN16_GIVEN = nullptr;
