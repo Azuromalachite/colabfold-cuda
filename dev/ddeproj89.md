@@ -97,11 +97,25 @@ distogram       45.88% of pairs in the same bin, mean |delta d| 2.4677 A
 mean pLDDT      39.18 -> 39.32     pTM 0.1981 -> 0.1999
 ```
 
-**Two causes are not separated here.** The input was a prefix of a 933-residue sequence, not this
-note's `$inputs/913`, so the difference may be the toolchain -- a cuBLAS 12.8 to 12.9 heuristic
-change is a plausible mechanism for a kernel that replaces a cuBLAS GEMM -- or simply a different
-sequence at the same token count. Running `dev/check_ddeproj89.py` with this note's own inputs on
-12.9 separates them in one go.
+**It is the length, not the sequence.** Two inputs with unrelated residue order agree at each
+length and disagree across the threshold:
+
+```
+                                       913 tok   850 tok
+prefix of a 933-residue sequence       differ    byte-identical
+shuffled 913-mer, same composition     differ         --
+shuffled 850-mer, unrelated again        --      byte-identical
+```
+
+So the boundary near 880 tokens is a property of the length, which is what a tiling or heuristic
+change looks like and not what one unlucky input looks like.
+
+**What is left unseparated** is the toolchain against the shape of this note's own inputs. cuBLAS
+12.8.4 to 12.9.2.10 is the first thing to look at, since `ddeproj89` exists to replace a cuBLAS
+FP16 GEMM and a heuristic change there moves which kernel the *off* arm runs; but this note's
+`$inputs/913` may also differ from a single-chain monomer in ways beyond its token count. One run
+settles it: the same two lengths on CUDA 12.8 at this `faster` tip. If 913 is byte-identical on
+12.8 and differs on 12.9 with the same sequence, it is the toolchain and nothing else.
 
 Recorded here because "every paired call matched all files" is the evidence a default-on decision
 would rest on, and on a newer cuBLAS, on the card the feature is named for, it did not reproduce
