@@ -86,7 +86,7 @@ inline bool ensureReady(unsigned*& ovfOut) {
   return true;
 }
 
-inline const Packed* packedWeights(const std::string& key, const half* W, int K, int N, unsigned* ovf, bool compact = false) {
+inline const Packed* packedWeights(const std::string& key, const half* W, int K, int N, unsigned* ovf, const half* hostQk = nullptr) {
   static LF_TLS std::map<std::string, Packed> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
@@ -105,9 +105,9 @@ inline const Packed* packedWeights(const std::string& key, const half* W, int K,
 #if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
   // A compact cache hit uses the source of the original projection as its identity.
   // Keep the existing full-width fallback on a compact miss during graph capture.
-  if (compact && (K != 256 || N != 768 || !lfOutsideCapture(STREAM))) return nullptr;
+  if (hostQk && (K != 256 || N != 768 || !lfOutsideCapture(STREAM))) return nullptr;
 #else
-  (void)compact;
+  (void)hostQk;
 #endif
   if (it != cache.end()) {
     CaptureRelaxed scope;
@@ -142,8 +142,17 @@ inline const Packed* packedWeights(const std::string& key, const half* W, int K,
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
 #if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
-    if (compact) {
-      packWeightsQk32(W, p.w8, p.sfW, ovf, STREAM);
+    if (hostQk) {
+      // Stage the half Q/K in the unused V/G tail of the 192 KiB destination.
+      // The first kernel writes only the first 64 KiB. Same-stream order lets
+      // the second overwrite the tail once the first has finished reading it.
+      constexpr int qkBytes = 256 * 256;
+      static_assert(qkBytes * (1 + sizeof(half)) == 256 * 768);
+      auto* stage = reinterpret_cast<half*>(p.w8 + qkBytes);
+      CK(cudaMemcpyAsync(stage, hostQk, qkBytes * sizeof(half), cudaMemcpyHostToDevice, STREAM));
+      packWeights(stage, p.w8, p.sfW, 256, 256, ovf, STREAM);
+      CK(cudaGetLastError());
+      packWeightsQk32Vg(W, p.w8 + qkBytes, p.sfW + 256 * (256 / 64), ovf, STREAM);
     } else
 #endif
     {
@@ -239,11 +248,13 @@ inline bool qk32CompactEligible(const std::string& pre, int n, size_t rows, int 
   if (((rsC | psC) & 31u) != 0) return false;
   if (!lfmath::allowApprox() || !approxAllowed(2)) return false;
   if (!fitsSmem(fg2r64_sm12::BK32_SMEM) || !fg2r64_sm12::ready(capturingNow())) return false;
-  return live::isQk32Layer(pre);
+  return live::CHAI_QK32.count(pre) != 0;
 }
 inline const Packed* packedQk32Compact(const std::string& pre, const half* Wqkvg, int C, int Wd, unsigned* ovf) {
   if (C != 256 || Wd != 256) return nullptr;
-  return packedWeights(pre + ".mx8gi12.qk32", Wqkvg, C, 3 * Wd, ovf, true);
+  const auto it = live::CHAI_QK32.find(pre);
+  if (it == live::CHAI_QK32.end()) return nullptr;
+  return packedWeights(pre + ".mx8gi12.qk32", Wqkvg, C, 3 * Wd, ovf, it->second.data());
 }
 #endif
 

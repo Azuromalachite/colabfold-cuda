@@ -21,6 +21,7 @@
 #pragma once
 #include "kshard.h"
 #include "bilinear_qk32.h"
+#include "fg2r64_sm12_flags.h"
 #include "liveplanes.cuh"
 #include "../../ef2/src/live256_gran.h"
 #ifndef LF_LIVE_UNITS
@@ -368,10 +369,16 @@ inline void orderPlanes(int seg, bool f32) {
 // factors zero-padded in dims 32..63 so Q*K^T is unchanged up to the dropped tail.
 
 #if LF_BILINEAR_QK_D32_ANY
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
+// Per loaded model. Kept on the host even if pressure evicts the device packs.
+inline LF_TLS std::map<std::string, std::vector<half>> CHAI_QK32;
+#endif
+// Only layers whose original projections have been overwritten belong here.
 inline LF_TLS std::set<std::string> BILINEAR_QK_D32;
 inline bool isQk32Layer(const std::string& pre) { return BILINEAR_QK_D32.count(pre) != 0; }
 
-inline void factorBilinearQkD32(int seg, bool f32) {
+inline void factorBilinearQkD32(int seg, bool f32, bool separate) {
+  (void)separate;
   BILINEAR_QK_D32.clear();
   if (f32 || !approxAllowed(2) || !M.flag("trunk.dialect.chaiAtomStack")) return;
   auto entry = [&](const std::string& k) -> const Entry* {
@@ -582,17 +589,37 @@ inline void factorBilinearQkD32(int seg, bool f32) {
       }
     }
     if (!fp16Ok) continue;
+    const std::string& pre = layers[li];
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
+    if (separate) {
+      // As in Wh(qkvgWeight(..., true)), transpose [out,in] and round once.
+      // Four 32-lane heads each of Q and K. No V/G copy or zero padding.
+      auto& qk = CHAI_QK32[pre];
+      qk.resize(256 * 256);
+      for (int c = 0; c < 256; ++c) {
+        for (int j = 0; j < 128; ++j) {
+          const int i = (64 * (j / 32) + j % 32) * 256 + c;
+          qk[c * 256 + j]       = __float2half_rn(qNew[i]);
+          qk[c * 256 + 128 + j] = __float2half_rn(kNew[i]);
+        }
+      }
+      continue;
+    }
+#endif
     std::copy(qNew.begin(), qNew.end(), Wq);
     std::copy(kNew.begin(), kNew.end(), Wk);
-    const std::string& pre = layers[li];
     CK(cudaMemcpyAsync(const_cast<float*>(M.dev(pre + ".qProjection")), Wq, 65536 * 4, cudaMemcpyHostToDevice, STREAM));
     CK(cudaMemcpyAsync(const_cast<float*>(M.dev(pre + ".kProjection")), Wk, 65536 * 4, cudaMemcpyHostToDevice, STREAM));
     BILINEAR_QK_D32.insert(pre);
   }
   if (!BILINEAR_QK_D32.empty()) CK(cudaStreamSynchronize(STREAM));
 #ifdef LF_LIVE_UNITS_LOG
+  size_t factored = BILINEAR_QK_D32.size();
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
+  factored += CHAI_QK32.size();
+#endif
   fprintf(stderr, "bilinear-qk-d32: %zu of %zu layers factored (minE>=%.2f)\n",
-          BILINEAR_QK_D32.size(), nL, (double)LF_BILINEAR_QK_D32_MIN_E);
+          factored, nL, (double)LF_BILINEAR_QK_D32_MIN_E);
 #endif
 }
 #endif

@@ -107,7 +107,7 @@ __device__ __forceinline__ void stCsU4(uint4* p, uint4 v) {
 // One-time weight packer: row-major half W[K, N] -> w8[NT*128, K] + sfW[NT, K/64, 128] uint16.
 // KITE law: elementwise !isfinite checked across all 32 inputs independent of fmaxf. Zero stack/spills.
 #if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
-template <bool COMPACT>
+template <bool VG_ONLY>
 #endif
 static __global__ void __launch_bounds__(256)
 packRowMajorMx8K(const half* __restrict__ W, uint8_t* __restrict__ w8, uint16_t* __restrict__ sfW,
@@ -128,14 +128,10 @@ packRowMajorMx8K(const half* __restrict__ W, uint8_t* __restrict__ w8, uint16_t*
     sfW[sfIdx] = 0x7F7Fu;
     return;
   }
-  int srcStride = N, srcCol = rowTot;
+  int srcStride = N;
+  const int srcCol = rowTot;
 #if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
-  if constexpr (COMPACT) {
-    // Q and K each keep lanes 0..31 from four 64-channel heads. V and G stay whole.
-    // Each 32-wide output group reads consecutive columns of the original half matrix.
-    srcStride = 1024;
-    srcCol = rowTot < 256 ? (rowTot >> 5) * 64 + (rowTot & 31) : rowTot + 256;
-  }
+  if constexpr (VG_ONLY) srcStride = 1024;
 #endif
   uint16_t sfPair = 0;
   for (int sub = 0; sub < 2; ++sub) {
@@ -3100,10 +3096,10 @@ void packWeights(const half* W, uint8_t* w8, uint16_t* sfW, int K, int N, unsign
 #endif
 }
 #if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
-void packWeightsQk32(const half* W, uint8_t* w8, uint16_t* sfW, unsigned* ovf, cudaStream_t stream) {
-  constexpr int K = 256, N = 768;
+void packWeightsQk32Vg(const half* W, uint8_t* w8, uint16_t* sfW, unsigned* ovf, cudaStream_t stream) {
+  constexpr int K = 256, N = 512;
   constexpr int total = N * (K / 64);
-  packRowMajorMx8K<true><<<(total + 255) / 256, 256, 0, stream>>>(W, w8, sfW, K, N, ovf);
+  packRowMajorMx8K<true><<<(total + 255) / 256, 256, 0, stream>>>(W + 512, w8, sfW, K, N, ovf);
 }
 #endif
 

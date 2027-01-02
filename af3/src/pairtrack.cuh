@@ -8678,7 +8678,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           }
 #if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
           fl90::QK32_COMPACT_WRITTEN = made && qk32CompactMade;
-          fl90::QK32_ATTN = made && lfmath::allowApprox() && approxAllowed(2) && D == 64 && heads == 4 && live::isQk32Layer(pre);
+          fl90::QK32_ATTN = false;  // Every noncompact SM12 path uses the original 64 lanes.
 #endif
           }
           if (!made) {

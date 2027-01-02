@@ -155,8 +155,8 @@ LF_SM120_FALSE(bool encodeWeightMap64(CUtensorMap* out, const uint8_t* w8, int K
 // Zero-pads columns >= N when N is not a multiple of 128. Elementwise !isfinite check traps into *ovf.
 LF_SM120_ACTION(void packWeights(const half* W, uint8_t* w8, uint16_t* sfW, int K, int N, unsigned* ovf, cudaStream_t stream));
 #if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
-// Chai-1: read a factored [256,1024] matrix, pack only the live 768 output columns.
-LF_SM120_ACTION(void packWeightsQk32(const half* W, uint8_t* w8, uint16_t* sfW, unsigned* ovf, cudaStream_t stream));
+// Append V and G from columns [512,1024) of the original [256,1024] QKVG.
+LF_SM120_ACTION(void packWeightsQk32Vg(const half* W, uint8_t* w8, uint16_t* sfW, unsigned* ovf, cudaStream_t stream));
 #endif
 #if LF_MPFA12_SM12
 LF_SM120_FALSE(bool nv4GiReady(cudaStream_t stream));

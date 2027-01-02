@@ -596,14 +596,13 @@ static int foldMain(int argc, char** argv) {
     if (!deadqk::HEAD_INFO.empty()) (void)fl90::pvOvfDev();
 #endif
 #if LF_BILINEAR_QK_D32_ANY
-    // --batch and --serve check each job against the process precision and
-    // approximation level (jobPrecisionFlag). Factor the resident weights once,
-    // before the zero scan and half mirrors. Even a short 64-wide fallback
-    // reads the same zero-padded projections as a standalone fold.
+    // Hopper rewrites resident projections before the zero scan and half mirrors.
+    // SM12 keeps separate factors so a mixed batch can choose per job.
     live::BILINEAR_QK_D32.clear();
     const bool qk32Want16 = (LF_BILINEAR_QK_D32 != 0) && !fp8Asked90() && !(tri90::smCount() & 1);
     const bool qk32Want8  = (LF_BILINEAR_QK_D32_8 != 0) && fp8Asked90();
 #if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
+    live::CHAI_QK32.clear();
     const bool qk32Sm12 = (LF_BILINEAR_QK_D32_8 != 0) && (ccOf() == 120 || ccOf() == 121) && fp8Tensor();
 #else
     constexpr bool qk32Sm12 = false;
@@ -612,7 +611,7 @@ static int foldMain(int argc, char** argv) {
         ((hopperKernels() && (qk32Want16 || qk32Want8) && tri90::smCount() >= 114) || qk32Sm12) &&
         M.flag("trunk.dialect.chaiAtomStack") &&
         (family.empty() || af3bundle::dialectName(family) == std::string("chai1")))
-      live::factorBilinearQkD32(0, !fast);
+      live::factorBilinearQkD32(0, !fast, qk32Sm12);
 #endif
     scanZeroWeights(0);
     // Drop the f32 device copies of weights read only through their f16 mirror under --fast.
