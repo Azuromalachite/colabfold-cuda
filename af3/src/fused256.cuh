@@ -1617,7 +1617,7 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
           size_t at = (size_t)(j * CH + ch) * cs + row;
           // (8 rows: 16 bytes of a 16-bit operand, 8 of an FP8 one)
           using V8 = std::conditional_t<sizeof(TA) == 1, uint2, uint4>;
-#if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
+#if LF_TRIM16_SM89 && defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
           if constexpr (std::is_same_v<TA, __nv_bfloat16>) {
             auto badU = [](uint32_t u) { return ((u & 0x7f80u) == 0x7f80u) || (((u >> 16) & 0x7f80u) == 0x7f80u); };
             if (a) {
