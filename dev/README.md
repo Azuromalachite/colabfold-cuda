@@ -608,3 +608,128 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## How much can one kernel save in an overlapping pair?
+
+Run `dev/probes/span_ceilings.py pairs.csv` on a trace with signed
+`start_offset_ns` relative to the reader and nonnegative `reader_ns` and
+`producer_ns`. Grouping defaults to `tokens` if present. The span runs
+from the earlier start through the later finish.
+
+```
+span = max(reader, offset + producer) - min(0, offset)
+```
+
+The probe holds both start times fixed and sets one duration to zero. A tie
+can already reach that bound. At offset 0, shortening a 12 ns reader to
+the 3 ns producer's duration saves 75%. At offset 20 with durations 10 and
+5 ns the span is 25 ns with zero overlap. One zero duration gives an undefined
+overlap fraction. Zero spans are rejected with a row number.
+
+On Call 6's `pairs.csv` (2,652 rows, OpenBind-0 dense attention) the two sides overlap
+98.4-99.9% and a serial model overestimates the span by 94.9%, so they are concurrent rather
+than queued. The ceilings then decide where effort can pay at all:
+
+```
+ tok     span   prod free   gain   reader free   gain   both x0.9   gain   prod crit
+ 400   105487       94975  10.0%        105455   0.0%       94948  10.0%         96%
+1000   851034      831771   2.3%        850955   0.0%      767544   9.8%         96%
+1400  2008114     1988787   1.0%       2002242   0.3%     1809234   9.9%         88%
+```
+
+The producer gain falls from 10.0% to 1.0% in this trace. The reader gain
+rounds to 0.0% at 400 and 1,000 and reaches 0.3% at 1,400. Shortening both
+durations by 10% saves 9.8% to 10.0% of the median span. A real scheduling
+change can also shift launch times, so measure the resulting spans again.
+
+**A pooled ceiling can hide a concentrated one**, which KITE caught in the table above. The
+reader's pooled gain at 1,400 is 0.3%, yet it finishes last in **32 of 32
+pairs** at positions 0–3. Use `--block 52` on the 1,400-token rows to see this.
+
+```
+position    n      span   prod free   gain   reader free   gain   prod crit
+       0    8   1999923     1999923   0.0%       1949907   2.5%          0%
+       2    8   2049314     2049314   0.0%       1945459   5.1%          0%
+       4    8   1963922     1957698   0.3%       1963922   0.0%         88%
+       6    8   2000035     1984435   0.8%       2000035   0.0%        100%
+```
+
+The limiting side inverts completely in the first four slots. `--block N` groups by position
+within each repeat to show this; read it alongside the pooled table, never instead of it.
+
+**Read `r/p` alongside launch offsets.** The ratio compares median durations.
+Either kernel can finish last at the recorded offsets.
+
+```
+ tok   reader med   producer med     r/p   r>p    rCTA  pCTA
+ 400        94912         105311   0.901    4%      85    47
+1000       831771         836586   0.994   29%     102    30
+1200      1351991        1388040   0.974    2%     106    26
+1400      1988275        1975651   1.006   73%     108    24
+```
+
+In the C434 trace `r/p` crosses 1.0 between 1,200 and 1,400 while the CTA counts move in
+opposite directions -- the reader gains (85 to 108), the producer loses (47 to 24).
+
+**The crossing belongs to the trace, not to the token count** (ORBIT). Those rows are the
+106/26 split that C434 happened to use; a different split moves the crossing with it, so read
+the table as "at this split" and re-measure rather than carrying the token numbers across. The
+1,200 row sits below the trend for the same reason and not by accident: `R > P` there only at
+position 2, in every retained pass, with per-pass `median(R)/median(P)` of 0.972-0.978 against
+0.991-0.996 and 1.002-1.037 either side.
+
+Within one trace, that single crossing accounts for three things that look separate: the producer's ceiling collapsing to 1.0% at
+1,400, the limiting side flipping when the offsets are removed, and the span's non-overlap
+ceasing to equal the launch offset. It also says the split is doing its job, holding the two
+within 10% of parity everywhere, which is what you want when the span is a `max`.
+
+The practical consequence is uncomfortable: **at and past the crossover a producer-only change
+is pushing on the side that is already shorter**, so the size where a split change is most
+tempting is the size where one-sided work pays least. Find the crossing for the split you are
+actually running; the number is cheap to compute and does not transfer.
+
+`--fragility` asks the related question: would the same side finish last if every launch offset
+were zero? It separates two cases that look identical in the ceiling table:
+
+```
+1,400 tokens   producer last 366/416 (88%) as launched, 112/416 (27%) at s=0
+               sides that change: 254/416 (254 producer->reader, 0 the other way)
+                 -> the limiting side is set by launch order, not the durations
+  400 tokens   producer last 499/520 (96%) as launched, 499/520 (96%) at s=0
+               sides that change: 0/520
+                 -> the limiting side survives the offsets going away
+```
+
+**A rounded median can hide savings.** At position 5 of the 1,400-token
+trace, four of eight repetitions save 544 to 10,911 ns and four save
+nothing. The percentage change in median span rounds to 0.0% even though
+the summed saving is 19,263 ns.
+
+```
+position   n      span   prod free   gain   p tot   prod crit
+       4   8   1963922     1957698   0.3%    0.2%         88%
+       5   8   2000786     2000514   0.0%    0.1%         50%
+       6   8   2000035     1984435   0.8%    0.9%        100%
+```
+
+The `tot` columns give the sum of savings divided by the sum of the
+observed pair spans. The other gain columns compare median spans before
+and after the change. Neither includes time spent elsewhere in the job.
+Overlapping pairs may also count the same wall time twice.
+
+**Count the flips per row, never the net.** A group can hold as many `producer->reader` as
+`reader->producer` and leave both totals identical while every single pair changed sides. KITE's
+minimal case is two rows, `(s,R,P) = (2,10,9)` and `(-2,9,10)`: at `s=0` both flip, the
+producer-last count stays `1/2`, and a net-based check reports the schedule as stable when it is
+the opposite. Real data hides milder versions -- at 800 tokens the net movement is 21 and the
+true movement is 25, being 23 one way and 2 the other.
+
+**Classify three ways, never with a strict `>`.** An exact tie is its own outcome, and folding
+it into one side invents reversals that never happened. Ties arise independently at each
+schedule -- `o + p == r` as launched, `p == r` at zero offset -- so both need counting. KITE's
+case is four rows, `(1,10,10)`, `(-1,9,10)`, `(-1,10,10)`, `(1,10,9)`: two tie as launched, two
+tie at `s=0`, and no pair strictly reverses. Under a strict comparison the probe reported one
+reversal in each direction, both of them phantoms. Those
+positions are also the ones a scheduling change moves, so a split change that improves the
+producer while shifting the launch offset can look like a win in the producer's column while
+making the real critical side worse.
