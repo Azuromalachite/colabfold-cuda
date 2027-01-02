@@ -2920,6 +2920,45 @@ folds give the results of Batch 83. The dense rows that looked slower in the qui
 on one H100 and one B200. The A100 tile choice (e89f37342, b2c7f5559) came after build n994. It is host code: on an A100 40 GB with five samples the files were
 the same with and without it for Protenix-2 at 257 to 1,150 tokens and OpenBind-0 at 257 to 1,000.
 
+### Batch 85
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| 23259665c `LF_CHAI_QK32_SM12` 1, on | DUKECHRIS (#1674), RDK (#2371), CODEX | Chai-1, 188 units (RTX PRO 6000), dense `--fp8 --approx=2`, from 768 tokens | Pair attention with queries and keys of rank 32. Changes the output. FoldBench R41, six seeds: mean DockQ -0.0011 [-0.0051, +0.0034], ligand success 48.9 to 50.0%. On Batch 82 warm folds of 800 to 1,400 tokens took 3.3 to 3.8% less time. Other cards of the family need an explicit 1. |
+| #2441 `LF_CHAI_JOIN_GOUT_SM12` 1, #2444 `LF_CHAI_DUAL_TRI_SM12` 1, on | OSYDEN | Chai-1, RTX 50 and RTX PRO 6000, 8 bits | Row and column attention share their output projection, and both triangle updates write in one pass. Same output. Warm `--fp8 --approx=2` folds on an RTX PRO 6000 take 4.2, 6.9, 7.1, 7.0, 7.1 and 6.3% less time at 200, 400, 600, 800, 1,000 and 1,400 tokens. OSYDEN measured 0.8 and 1.5 GB more memory at 1,000 and 1,400 tokens. |
+| #2445 `LF_MXFP8_WIDE_BM96_384_SM12` 1, on | OSYDEN | OpenDDE, RTX 50 and RTX PRO 6000, 8 bits | Products of 384 channels in tiles of 96 rows. Same output. Warm folds on an RTX PRO 6000 take 2.0, 2.9, 2.3 and 1.9% less time at 400, 600, 1,000 and 1,400 tokens, and the same at 200. |
+| #2449 `LF_TT8H_DZ`, 5b0a4755e | TAMARIND, GENIE (#2197), WARP (C405), CODEX | pairs of 128 channels, H100 with 132 units, 8 bits, from 500 tokens | The fused outgoing and incoming product loads its next tile while it computes. Same output. On an H100 warm RosettaFold3 folds take 0.4 to 0.6% less time at 600 to 1,400 tokens; OpenBind-0 and Boltz-2 are within 0.4% either way, both lower at 1,400 by 0.4 and 0.1%. Other Hopper cards need an explicit 1. |
+| #2430, ad4f069c2 `LF_AF2_COLTR90_E8HACC` 1, on | TAMARIND, CODEX | ColabFold, Hopper, `--fp8 --approx=2` | The output of column attention and the MSA transition in one kernel. Same output. Whole folds on an H100 take 1.3, 1.5 and 1.0% less time at 200, 400 and 1,000 residues. |
+| #2432, e9cfed834 `LF_MPWA_STREAM_BM384` 1, on | TAMARIND, CODEX | models with a pair of 128 channels, Hopper, 16 bits, above 1,280 tokens | The MSA's weighted average takes 384 rows at a time. Same output. At 1,400 tokens Boltz-2's trunk takes 1.5% less time on an H100; OpenBind-0 is level. |
+| 86d4a1779 `LF_ORBIT_AGG90` 1, on | TAMARIND (#2438), CODEX | Hopper, both precisions | The denoiser's fused atom-to-token projection runs at every step. Same output. On an H100 diffusion took 0.2 to 1.1% less time in nine of ten cases, whole folds are level. |
+| #2440, 4e48d00b5 `LF_FL16_LEAN` 1, on | TAMARIND | Hopper, 16-bit pair attention with byte output | A shorter writer. Same output. The trunk took 0.1 to 0.3% less time in eight of nine cases from 800 tokens on an H100, and no less at 400 to 600. `LF_FL16C_LEAN` stays off. |
+| #2434, 36a0ab4f5 `LF_EF2_OI_FWD132` 1, on | TAMARIND, CODEX | ESMFold2, Hopper, from 512 residues | The incoming triangle product takes its columns forward and keeps its weights in the cache. Same output. TAMARIND measured 1.4 and 0.7% less time at 640 and 1,000 residues. |
+| 85c1b193b, 7f3a6613f `LF_AF2_FLASH8_RR6_SM12` | RDK (#2342), OSYDEN, CODEX | ColabFold, 188 units, plain `--fp8`, from 833 residues | Attention with six rows a block. Same output. Warm multimer folds on an RTX PRO 6000 take 0.1, 0.7 and 1.8% less time at 1,000, 1,200 and 1,400 residues. |
+| #2450, 59040bb78 `LF_AF2_FLASH16_RR6_SM12` | OSYDEN, CODEX | ColabFold, 188 units, 16 bits, from 800 residues | The same in 16 bits. Same output. On an RTX PRO 6000 Server card warm multimer folds take 0.1, 0.5 and 1.2% less time at 833, 1,000 and 1,400 residues, model_1_ptm 0.3, 0.6 and 1.3%; both take 0.1% more at 800. OSYDEN measured 4.4 and 5.1% less at 1,000 and 1,400 residues with model_1_ptm on a Workstation card, for a single sequence without an alignment; ours had 508 MSA rows and 2,048 extra ones. |
+| abee8931b | FALSIFY, CODEX | A100, diffusion in 8 bits | Wide products pick their tiles by FALSIFY's second fit. Same output. On an A100 the kernel's time falls by 0.1 to 2.0% at 257 to 1,000 tokens with Protenix-2 and is level at 1,150. |
+| #2436 `LF_RFD4P_PAIRBIAS80_SM89` 1, cbe2a7d9a `LF_RFD4P_PAIRBIAS80` 1, on | RDK | RFD4P; Ada, and A100, A30, RTX 30 and A10 | The pair bias through the newer 16-bit kernel, with sums in 32 bits. The last digits change, and with them a seed's design. Sampling takes 1.4, 2.9, 3.8 and 3.3% less time at 200, 400, 700 and 1,000 residues on an L40S, 0.8, 1.4, 1.5 and 1.5% less on an A100, and 1.0, 0.8, 1.0 and 1.3% less on an A10. |
+| 37fb3e4c3, 315cbeb1c, 14e84595d | NEON | compile time | Bodies of the confidence heads, the pair track and the trunk are compiled in one host unit each instead of two to five. NEON measured about 46 s for `af3.cu` in a cold sm_90a build instead of about 67, and an edit of one of these bodies recompiles one host unit. Same kernels. |
+| #2448 | DAYLIT | `build.sh --incremental` | A header found through a linked folder is watched under its whole name. |
+| c8725fe0b | TAMARIND (#2421), CODEX | ColabFold, Hopper, plain `--no-fp8` | Packed column attention also for 512 MSA rows. Same output. |
+| #2431, #2435, da0942e40, 3565a004d, e0529f802 | OSYDEN, CODEX | memory | Row, gate and value scratch is given back between the trunk's stages, BioEmu-2's two stages share their buffers, and uploads and jobs that fail give back what they held. Same output. |
+| #2406 | OSYDEN | RFD4P | cuBLASLt's answers are checked, and a product that overwrites its target does not pass it as an input. Same output. |
+| #2443, off | RDK, CODEX | RFD4P, RTX 50 and RTX PRO 6000 | Triangle products in 8 bits and a fused pair transition. RDK measured 12.5, 19.0, 21.0 and 23.4% less time at 400, 768, 1,000 and 1,200 residues. Changes the designs: a test of their quality comes first. |
+| #2437 `LF_TRIATTN_CROSSQK_*`, 804bc1a2b `LF_FG2R64_40K_DENSE8`, off | RDK, FALSIFY, CODEX | A100, heads of 64 channels, `--approx=2` | Queries and keys of rank 16, and the 64-key tiles in dense 8 bits. Both change the output. FALSIFY measured 4.7 to 6.4% and 2.8 to 3.4% less time with OpenBind-0 at 896 to 1,490 tokens. Round R43 is folding. |
+| #2422 `LF_MSA_BF16`, #2428 `LF_OFOLD_MOE_ZEROYBH`, #2442 `LF_OFOLD_FLASH80_RR4`, #2446 `LF_MPWA_RESV8_11`, off | CUBE, RDK, RDK, TAMARIND | A100 to A10; OFold on Ada and Blackwell; Hopper | The MSA in bf16, expert outputs without the buffer between, four rows a block for OFold (changes the output in 16 bits on Ada), and values kept loaded for 1,281 to 1,408 tokens. |
+| Chai-1 on Hopper, `LF_BILINEAR_QK_D32`, still off | DUKECHRIS (#1674) | H100, dense `--no-fp8 --approx=2` | Round R34 passed on twelve seeds: mean DockQ +0.0062 [-0.0019, +0.0166], ligand success 55.6 to 55.9%. Round R44 tests it together with R39's switches before it goes on. |
+
+Checks (build n1018 against Batch 84, n994). The structure files are the same in every comparison except the planned changes: 106 of 108 on RTX PRO 6000,
+where Chai-1 changes at 1,000 tokens with `--fp8 --approx=2`, 108 of 108 on H100, B200 and L40S, 58 of 58 on T4, 39 of 39 on A10 and 63 of 63 on an
+A100. On the A100 `boltz2` at 1,000 tokens with `--memory=8` is refused on both as before. Further lengths, low memory, served and batched jobs on
+H100, B200, L40S and RTX PRO 6000: 107 of 107. On RTX PRO 6000 also OpenDDE at 1,537, 2,000 and 2,400 tokens, and ColabFold at 832 to 2,000
+residues: 20 of 20, and Chai-1 at 1,537 to 3,000 tokens folds, with the planned change. Two H100s together: 42 of 42. `cf-msap`, `cf-plm` and `cf-rfd4p`
+on an H100: 13 of 13. `cf-msap` and `cf-bioemu2` on six cards: 174 of 174. `cf-rfd4p` on A10 and L40S repeats its designs and passes its gate as before.
+BioEmu-2 and ESMFold2 on an A100 fold a long, a short and a long input again in one process, also after a job that failed, as Batch 84 does.
+Programs built for chosen models against the full program: 100 of 100 on H100, A10, L40S and RTX PRO 6000, 96 of 96 on an A100. The standard
+folds give the results of Batch 84. The rows that looked slower in the quick timing were timed again back
+to back on two H100s and one B200: 19 of 20 are within 0.8%, and Boltz-2 with plain `--fp8` at 400 tokens took 1.3% longer, where repeats of one
+build differ by 2.0%.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
