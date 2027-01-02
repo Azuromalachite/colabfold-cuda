@@ -3333,6 +3333,10 @@ static int foldMain(int argc, char** argv) {
 #if LF_GLU256_80
         if (fast && t.C == 256) glu256_80::prepare();
 #endif
+        const auto prevCaptured = SLOT_CAPTURED;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+        const char* const prevScribble = SCRIBBLE_LAST;
+#endif
         pdlClearPack();
         cudaGraph_t g = nullptr;
         {
@@ -3344,10 +3348,13 @@ static int foldMain(int argc, char** argv) {
 #endif
           g = lfCaptureJobGraph(STREAM, [&] { recyclePass(); });
         }
-        const cudaError_t made = cudaGraphInstantiate(&trunkGraph, g, 0);
-        CK(cudaGraphDestroy(g));
-        if (made == cudaErrorMemoryAllocation && !shardGraph) {     // (room for the pass's buffers, but not for its graph too)
-          cudaGetLastError(); trunkGraph = nullptr; graphRefused = true;
+        if (!lfInstantiateGraphOrRefuse(&trunkGraph, g, STREAM, !shardGraph)) {
+          graphRefused = true;
+          SLOT_CAPTURED = prevCaptured;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+          SCRIBBLE_LAST = prevScribble;
+#endif
+          ++SCRATCH_RELEASES;
 #if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
           seer_wide_safe::onGraphDestroy();
 #endif
@@ -3357,7 +3364,6 @@ static int foldMain(int argc, char** argv) {
           t.pass = pass;     // (the capture advanced it, and ran nothing)
           recyclePass(); afterPass(pass); if (converged(pass)) break; continue;
         }
-        CK(made);
       }
       CK(cudaGraphLaunch(trunkGraph, STREAM));
 #if defined(LF_FL_SEER_WIDE_SAFE) && LF_FL_SEER_WIDE_SAFE != 0 && !LF_AF2_ONLY_ON
