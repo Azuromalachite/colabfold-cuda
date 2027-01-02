@@ -1389,7 +1389,7 @@ for port in "${ports[@]}"; do
         *:mx8grid12_1pbig_tu.cu|*:mx8grid12_tu.cu) shards=("$x" ${shards[@]+"${shards[@]}"}) ;;      # (heavy RTX 50 units; start beside the driver)
         *:mx8grid12_mpfa_tu.cu) heavy+=("$x") ;;
         *:kshard*_tu.cu) shards+=("$x") ;;
-        *:trunk_driver_tu.cu|*:pair_driver_tu.cu|*:heads_driver_tu.cu|*:ofold_driver_tu.cu|*:mx8triin12_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
+        *:trunk_driver_tu.cu|*:pair_driver_tu.cu|*:heads_driver_tu.cu|*:ofold_driver_tu.cu|*:evoformer_driver_tu.cu|*:mx8triin12_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
         *:diffusion_driver_tu.cu) heavy+=("$x") ;;
         *:flash90_4x4_8_hot_tu.cu|*:flash90_4x4_8_gated_hot_tu.cu|*:flash90_4x4_16_hot_tu.cu) med+=("$x") ;;
         *:flash90_4x4_8*_tu.cu|*:flash90_4x4_16*_tu.cu|*:flash90_long.cu|*:flash90_long_*_tu.cu) heavy+=("$x") ;;
@@ -1443,7 +1443,7 @@ for port in "${ports[@]}"; do
           kshard1_tu.cu|kshard4_tu.cu) s=65 ;;
           denoisegemm90_tu.cu|kshard3_tu.cu|kshard6_tu.cu) s=60 ;;
           denoisegemm90_b_tu.cu|kshard2_tu.cu|tok90_hot_tu.cu) s=55 ;;
-          ginw90_many_tu.cu|heads_driver_tu.cu|kshard7_tu.cu|kshard10_tu.cu|kshard11_tu.cu|kshard12_tu.cu|ofold_driver_tu.cu|pair_driver_tu.cu) s=45 ;;
+          evoformer_driver_tu.cu|ginw90_many_tu.cu|heads_driver_tu.cu|kshard7_tu.cu|kshard10_tu.cu|kshard11_tu.cu|kshard12_tu.cu|ofold_driver_tu.cu|pair_driver_tu.cu) s=45 ;;
           atom90_tu.cu|diffusion_driver_tu.cu|flash90_4x4_16_gated_exact_tu.cu|flash90_4x4_8_hot_tu.cu|flash90_d32_tu.cu|tok90_tu.cu) s=40 ;;
           flash90_4x4_16_l64_tu.cu|flash90_d64_tu.cu|ginw90_tu.cu|gout90_bias_tu.cu|gout90_gin_bias_tu.cu|tinw90_tu.cu|tout90_tu.cu|toutw90_tu.cu) s=35 ;;
           flash90_4x4_16_gated_tu.cu|flash90_4x4_16_l32_b_tu.cu|\
@@ -1513,7 +1513,7 @@ for port in "${ports[@]}"; do
       subpids+=("$build_pid")
       for x in ${others[@]+"${others[@]}"}; do
         case "${x##*/}" in
-          diffusion_driver_tu.cu|trunk_driver_tu.cu|pair_driver_tu.cu|heads_driver_tu.cu) unit_mib=2048 ;;
+          diffusion_driver_tu.cu|trunk_driver_tu.cu|pair_driver_tu.cu|heads_driver_tu.cu|evoformer_driver_tu.cu) unit_mib=2048 ;;
           ofold_driver_tu.cu) unit_mib=1536 ;;
           kshard*_tu.cu)
             unit_mib=4608; case "$port" in ef2|msap) unit_mib=7168 ;; rfd4p) unit_mib=5632 ;; esac ;;
@@ -1523,7 +1523,7 @@ for port in "${ports[@]}"; do
         esac
         inc=(); [ "${x##*/}" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
-        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local ${af2_only_flag[@]+"${af2_only_flag[@]}"}) ;; *:*/kshard*_tu.cu) inc=(${gstub[@]+"${gstub[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"}); case "$archflags" in *sm_7[0-9]*) [ -n "$port_kcut" ] && [[ "$x" == */kshard[0-9]*_tu.cu ]] && grep -q LF_KSHARD_EXPLICIT "$x" || opt=-O0 ;; esac ;; af3:*/diffusion_driver_tu.cu|af3:*/trunk_driver_tu.cu|af3:*/pair_driver_tu.cu|af3:*/heads_driver_tu.cu|af3:*/ofold_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
+        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local ${af2_only_flag[@]+"${af2_only_flag[@]}"}) ;; *:*/kshard*_tu.cu) inc=(${gstub[@]+"${gstub[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"}); case "$archflags" in *sm_7[0-9]*) [ -n "$port_kcut" ] && [[ "$x" == */kshard[0-9]*_tu.cu ]] && grep -q LF_KSHARD_EXPLICIT "$x" || opt=-O0 ;; esac ;; af3:*/diffusion_driver_tu.cu|af3:*/trunk_driver_tu.cu|af3:*/pair_driver_tu.cu|af3:*/heads_driver_tu.cu|af3:*/ofold_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; af2:*/evoformer_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"}) ;; esac
         # The same sources have separate objects in the two ports. LF_AF2_ONLY is unset in joint builds.
         case "$port:${x##*/}" in
           af2:tout90_tu.cu|af2:tout90_hot_tu.cu) inc+=(-DLF_TOUT90_AF2=1) ;;
@@ -1550,7 +1550,7 @@ for port in "${ports[@]}"; do
             af2:kshard5_tu.cu\ *-DLF_AF2_SEER_SM12=1\ *|af2:kshard5_tu.cu\ *-DLF_AF2_SEER_SM12\ *) ;;
             *) how=listed_shard full_mib=$unit_mib unit_mib=2816 ;;
           esac
-        elif [ -n "$use_dcut" ] && [ -n "$dcut" ] && [[ "$port:${x##*/}" == af3:trunk_driver_tu.cu || "$port:${x##*/}" == af3:pair_driver_tu.cu || "$port:${x##*/}" == af3:heads_driver_tu.cu || "$port:${x##*/}" == af3:diffusion_driver_tu.cu ]]; then
+        elif [ -n "$use_dcut" ] && [ -n "$dcut" ] && [[ "$port:${x##*/}" == af3:trunk_driver_tu.cu || "$port:${x##*/}" == af3:pair_driver_tu.cu || "$port:${x##*/}" == af3:heads_driver_tu.cu || "$port:${x##*/}" == af3:diffusion_driver_tu.cu || "$port:${x##*/}" == af2:evoformer_driver_tu.cu ]]; then
           how=cut_driver
         fi
         # AF2 needs its own object if --models left that source out of AF3.

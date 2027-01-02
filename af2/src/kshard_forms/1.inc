@@ -47,15 +47,6 @@ template __global__ void outLnK<__nv_bfloat16, __nv_fp8_e4m3, __half, false, tru
 template __global__ void outLnK<__nv_bfloat16, __nv_fp8_e4m3, __nv_bfloat16, false, false>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, __nv_bfloat16*, float const*, float const*, __nv_fp8_e4m3*, unsigned long, oln::RowMask);
 template __global__ void outLnK<__nv_bfloat16, __nv_fp8_e4m3, __nv_bfloat16, false, true>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, __nv_bfloat16*, float const*, float const*, __nv_fp8_e4m3*, unsigned long, oln::RowMask);
 template __global__ void outLnK<__nv_bfloat16, __nv_fp8_e4m3, __nv_bfloat16, true, false>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, __nv_bfloat16*, float const*, float const*, __nv_fp8_e4m3*, unsigned long, oln::RowMask);
-template __global__ void outln90::outLn90K<__half, 0>(const __grid_constant__ outln90::Params<__half>);
-template __global__ void outln90::outLn90K<__half, 1>(const __grid_constant__ outln90::Params<__half>);
-template __global__ void outln90::outLn90K<__half, 2>(const __grid_constant__ outln90::Params<__half>);
-template __global__ void outln90::outLn90K<__nv_bfloat16, 0>(const __grid_constant__ outln90::Params<__nv_bfloat16>);
-template __global__ void outln90::outLn90K<__nv_bfloat16, 1>(const __grid_constant__ outln90::Params<__nv_bfloat16>);
-template __global__ void outln90::outLn90K<__nv_bfloat16, 2>(const __grid_constant__ outln90::Params<__nv_bfloat16>);
-template __global__ void outln90::outLn90K<__nv_fp8_e4m3, 0>(const __grid_constant__ outln90::Params<__nv_fp8_e4m3>);
-template __global__ void outln90::outLn90K<__nv_fp8_e4m3, 1>(const __grid_constant__ outln90::Params<__nv_fp8_e4m3>);
-template __global__ void outln90::outLn90K<__nv_fp8_e4m3, 2>(const __grid_constant__ outln90::Params<__nv_fp8_e4m3>);
 template __global__ void ptc::kMajorK<false>(__half const*, __half*, int, int, int);
 template __global__ void ptc::transTc<1>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __nv_bfloat16*, float const*, float const*, unsigned long);
 template __global__ void tc16::contractRK<4>(const __grid_constant__ tc16::ParamsR);

@@ -111,7 +111,9 @@ __global__ void reluScaleK(float* x, float s, size_t n)
 
 // pair += TemplateEmbedding(pair, templates); T templates in t/aatype [T, L], t/positions, t/mask
 // (none given: one blank template, as the reference's blank_features)
-inline void templateEmbedding(float* pair, const float* pairMask, int L, bool pairOnes = false) {
+LF_ONCE_AF2E void templateEmbedding(float* pair, const float* pairMask, int L, bool pairOnes = false)
+#if LF_BODY_AF2E
+{
   const std::string TE = "evoformer/template_embedding/", S = TE + "single_template_embedding/";
   const std::string IT = S + "template_embedding_iteration/";
   const int C = 64, Cz = 128;
@@ -194,6 +196,10 @@ inline void templateEmbedding(float* pair, const float* pairMask, int L, bool pa
   gemm(sum, P(TE + "output_linear/weights"), out, pairs, C, Cz);
   WITH_PT(AF2_P16, addIntoPairK<PT, float><<<blocks((pairs * Cz + 3) / 4), 256, 0, STREAM>>>(pair, out, pairs * Cz, P(TE + "output_linear/bias")));
 }
+#else
+;
+#endif
+
 
 // ---------------------------------------------------------------- the monomer's template embedder
 // (af3-any-model's MonomerTemplateEmbedding / MonomerSingleTemplateEmbedding / TemplatePairStack)
@@ -333,8 +339,10 @@ inline int monomerTemplateBlocks() {
 // pair, so it has no such form): the same representations every pass. `keep` leaves them in slots no other module's
 // scratch shares (tmplheld., not in SHARED_FAMILIES), and `held` says a pass of this fold has: only the attention
 // against this pass's pair is left. The caller sets `held` from the pass number, so nothing crosses a fold.
-inline void templateEmbeddingMonomer(float* pair, const float* pairMask, int L, int T, bool pairOnes = false,
-                                      const af2drop::Masks& masks = {}, bool keep = false, bool held = false) {
+LF_ONCE_AF2E void templateEmbeddingMonomer(float* pair, const float* pairMask, int L, int T, bool pairOnes = false,
+                                      const af2drop::Masks& masks = {}, bool keep = false, bool held = false)
+#if LF_BODY_AF2E
+{
   const std::string TE = "evoformer/template_embedding/", S = TE + "single_template_embedding/";
   const std::string PS = monomerTemplateStack();
   const int C = 64, Cz = 128;
@@ -391,6 +399,10 @@ inline void templateEmbeddingMonomer(float* pair, const float* pairMask, int L, 
   gemm(o, P(A + "output_w"), out, pairs, Wd, Cz);
   WITH_PT(AF2_P16, addIntoPairK<PT, float><<<blocks((pairs * Cz + 3) / 4), 256, 0, STREAM>>>(pair, out, pairs * Cz, P(A + "output_b")));
 }
+#else
+;
+#endif
+
 
 // ---------------------------------------------------------------- the templates' MSA rows
 // CHI_* live in the unit that owns LF_OWN(0) (kshard6_tu.cu when LF_ZERO_PART is set), so af2.cu's
@@ -494,7 +506,9 @@ __global__ void templateChiFeatK(const int* tAatype, const float* tPos, const fl
 ;
 #endif
 // rows [T, L, 256] of the MSA from the templates' single features; their masks into rowMask [T, L]
-inline void templateRows(int L, int T, bool multimer, float* rows, float* rowMask) {
+LF_ONCE_AF2E void templateRows(int L, int T, bool multimer, float* rows, float* rowMask)
+#if LF_BODY_AF2E
+{
   const std::string E = "evoformer/";
   int F = multimer ? 34 : 57;
   float* feat = scratch<float>("trow.feat", (size_t)T * L * F);
@@ -512,3 +526,6 @@ inline void templateRows(int L, int T, bool multimer, float* rows, float* rowMas
   linearB(feat, E + "template_single_embedding", -1, hid, (size_t)T * L, F, 256, true);
   linearB(hid, E + "template_projection", -1, rows, (size_t)T * L, 256, 256);
 }
+#else
+;
+#endif

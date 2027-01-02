@@ -194,7 +194,7 @@ __global__ void transposeBf16_256K(const __nv_bfloat16* __restrict__ src, __nv_b
 
 template <class TO, int TRANS_MODE = 0>
 __global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Params<TO> p)
-#if LF_OWN(1)
+#if LF_OWN_AF2(1, 7)
 {
 #if LF_OUTLN90_DEV
   extern __shared__ __align__(1024) uint8_t smem[];

@@ -5,6 +5,7 @@
 // Nothing for the device compiler: every kernel launched here stands in a part or in a *_tu.cu (LF_ZERO_PART, below).
 #else
 #define LF_ZERO_PART 6        // (af3/src/kshard.h: the kernels of part 0 compile in kshard6_tu.cu)
+#define LF_AF2_EXTRA_PARTS 1  // (af3/src/kshard.h: kshard7_tu.cu & kshard8_tu.cu take gridInK, lnGemmK, and outLn90K)
 // AlphaFold 2 in CUDA: af3-any-model's AF2 multimer graph (one graph for monomer and multimer
 // checkpoints, as the reference runs them), from cpp/featurise/af2-featurise's features and
 // dev/tools/af2/export_weights.py's weights.
@@ -91,8 +92,9 @@ inline FILE* processErr() { return stderr; }
 #include <thread>
 #include <cerrno>
 #include "templates.cuh"
-// The explicit lists for parts 1-5 need no further headers. Part 6 owns the remaining kernels.
-#if !LF_KSHARD_EXPLICIT || LF_KSHARD == 0 || LF_KSHARD == LF_ZERO_PART
+// The explicit lists for parts 1-5 & 7 need no further headers. Part 6 owns the remaining kernels.
+// evoformer_driver_tu.cu (LF_AF2_EVO_HOST == 1) stops here after compiling evoformer.cuh and templates.cuh.
+#if (!defined(LF_AF2_EVO_HOST) || !LF_AF2_EVO_HOST) && (!LF_KSHARD_EXPLICIT || LF_KSHARD == 0 || LF_KSHARD == LF_ZERO_PART)
 // (AlphaFold 2 monomers with templates: the template pair stack runs in the first pass only; 0: in every pass)
 #ifndef LF_AF2_TMPL_ONCE
 #define LF_AF2_TMPL_ONCE 1

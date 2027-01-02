@@ -1535,7 +1535,7 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
     , const float* __restrict__ vCorr = nullptr
 #endif
     )
-#if LF_OWN(2)
+#if LF_OWN_AF2_GRID
 {
 #if LF_TRIM16_SM89
   constexpr bool IS_TRIM16 = TRIM16;

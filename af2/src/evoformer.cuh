@@ -3,6 +3,19 @@
 #pragma once
 #include "../../af3/src/kshard.h"
 #include "../../af3/src/tout90_af2.h"
+// Split-host-driver macros for AF2 (evoformer_driver_tu.cu owns the heavy evoformer.cuh & templates.cuh bodies).
+#if defined(LF_KSHARD) && (LF_KSHARD == 0 || (defined(LF_AF2_EVO_HOST) && LF_AF2_EVO_HOST))
+#define LF_ONCE_AF2E
+#else
+#define LF_ONCE_AF2E inline
+#endif
+#ifndef LF_BODY_AF2E
+#if defined(LF_KSHARD) && (LF_KSHARD == 0 || LF_KSHARD_EXPLICIT) && !(defined(LF_AF2_EVO_HOST) && LF_AF2_EVO_HOST)
+#define LF_BODY_AF2E 0
+#else
+#define LF_BODY_AF2E 1
+#endif
+#endif
 // Hopper pair-stack fusion switches (af2.cu sets these to 1 when linking tout90_tu.cu/gout90_tu.cu;
 // standalone includers default them to 0 so expressions outside #if compile cleanly).
 #ifndef LF_AF2_PAIR_FUSE
@@ -395,8 +408,10 @@ inline LF_TLS bool AF2_TIGHT = false;
 #include "tc5af2trhost.cuh"
 #endif
 // prev: prevMsaRow [L, 256], prevPair [L, L, 128] (null: the pair itself, re-embedded in place), prevPos [L, 37, 3]
-inline void embed(Trunk& t, int pass, const float* prevMsaRow, const float* prevPair, const float* prevPos,
-                  bool allowExtra16 = false) {
+LF_ONCE_AF2E void embed(Trunk& t, int pass, const float* prevMsaRow, const float* prevPair, const float* prevPos,
+                  bool allowExtra16 = false)
+#if LF_BODY_AF2E
+{
   const std::string E = "evoformer/";
   int L = t.L, N = t.N;
   std::string f = "f" + std::to_string(pass) + "/";
@@ -466,6 +481,10 @@ inline void embed(Trunk& t, int pass, const float* prevMsaRow, const float* prev
     pairMaskK<<<blocks(pairs), 256, 0, STREAM>>>(W("seq_mask"), t.pairMask, L);
   }
 }
+#else
+;
+#endif
+
 
 // ---------------------------------------------------------------- the block's modules
 __global__ void packBatched4K(const float* __restrict__ qw, const float* __restrict__ kw,
@@ -483,9 +502,11 @@ __global__ void packBatched4K(const float* __restrict__ qw, const float* __restr
 ;
 #endif
 // gated self-attention with its own q/k/v/gate/output weights, over [Bt, n, C] rows
-inline void gatedAttention(const float* xn, int Bt, int n, int C, const std::string& A, int blk, int H, int D,
+LF_ONCE_AF2E void gatedAttention(const float* xn, int Bt, int n, int C, const std::string& A, int blk, int H, int D,
                            const float* keyMask, const float* pairBias, float* out,
-                           float* addInto = nullptr, int swapA = 0, int swapB = 0) {
+                           float* addInto = nullptr, int swapA = 0, int swapB = 0)
+#if LF_BODY_AF2E
+{
   size_t rows = (size_t)Bt * n; int Wd = H * D;
   size_t wSlice = (size_t)C * Wd, oSlice = rows * (size_t)Wd;
   static LF_TLS std::map<const float*, const float*> qkvgWCache;
@@ -514,6 +535,10 @@ inline void gatedAttention(const float* xn, int Bt, int n, int C, const std::str
     addBiasK<<<blocks((C & 3) == 0 ? rows * (size_t)(C >> 2) : rows * C), 256, 0, STREAM>>>(out, P(A + "/output_b", blk), rows, C);
   }
 }
+#else
+;
+#endif
+
 // [pairs, H] f32 pair-bias projection (+ 1e9 (mask - 1) when a mask is given) -> [H, L, stride] f16 in
 // the flash kernel's log2 units
 __global__ void biasFromProjK(const float* proj, const float* pairMask, half* out, int L, int H, int stride, bool transposed)
@@ -569,8 +594,10 @@ inline const half* scaledV(const half* w, int C, int Wp, float s) {
 // Preparation stays with the main TU's weight pool and lifetime hooks. FP16 W
 // arrives AFTER scaledV's half rounding, in [K,N] order; FP8 arrives directly
 // from f8m::weight in [N,K] order. Never re-quantize that cached byte matrix.
-inline bool msaQkvg90(const void* x, const void* w, const float* bias, half* y,
-                      size_t rows, int C, int out, bool fp8, float alpha) {
+LF_ONCE_AF2E bool msaQkvg90(const void* x, const void* w, const float* bias, half* y,
+                      size_t rows, int C, int out, bool fp8, float alpha)
+#if LF_BODY_AF2E
+{
   if (!hopperKernels() || !qkvg90::available(rows, C, out, fp8, STREAM)) return false;
   struct Prepared { const void* wk; const half* bias; };
   static LF_TLS std::map<std::tuple<bool, const void*, const float*, cudaStream_t>, Prepared> cache;
@@ -595,6 +622,10 @@ inline bool msaQkvg90(const void* x, const void* w, const float* bias, half* y,
   CK(cudaGetLastError());
   return true;
 }
+#else
+;
+#endif
+
 #endif
 
 // Full QKV+G only: the shape gate also leaves the extra/template/pair uses of
@@ -777,8 +808,10 @@ __global__ void swapAddRowsK(float* __restrict__ y, const float* __restrict__ x,
 #else
 ;
 #endif
-inline void attentionCore(const half* xn, int Bt, int n, int C, const std::string& A, int blk, const float* keyMask,
-                          const half* bias, float* residual, bool transposedBack) {
+LF_ONCE_AF2E void attentionCore(const half* xn, int Bt, int n, int C, const std::string& A, int blk, const float* keyMask,
+                          const half* bias, float* residual, bool transposedBack)
+#if LF_BODY_AF2E
+{
   size_t rows = (size_t)Bt * n;
   AttnW w = attnWeights(A, blk, C, flashNarrow(keyMask));
   int Wp = w.H * w.Dp, stride = (n + 7) / 8 * 8;
@@ -806,6 +839,10 @@ inline void attentionCore(const half* xn, int Bt, int n, int C, const std::strin
     }
   }
 }
+#else
+;
+#endif
+
 // the same, attending ACROSS the leading axis of xn [n][Bt][C] (an MSA's columns, the triangle's ending
 // node) where it lies: the strided flash kernel reads rows and positions at strides, and the output
 // lands in the residual's own layout, so nothing is transposed
@@ -922,8 +959,10 @@ inline bool on() {
 }
 }  // namespace af2msa8_12
 #endif
-inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
-                            const float* msaMask, const unsigned char* keep) {
+LF_ONCE_AF2E void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
+                            const float* msaMask, const unsigned char* keep)
+#if LF_BODY_AF2E
+{
   auto add = [&](auto project) {
     af2drop::residual(msa, rowsN, t.L, C, keep, af2drop::MsaRow, MSA16 && !MSA16_HALF, MSA16 && MSA16_HALF, project);
   };
@@ -1399,10 +1438,16 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
   float* out = scratch<float>("row.out", rows * C);
   add([&](float* dst) { gatedAttention(xn, rowsN, L, C, R + "/attention", blk, H, D, rowOnes ? nullptr : msaMask, bias, out, dst); });
 }
+#else
+;
+#endif
+
 #include "coltr90.cuh"
 // True only if the output kernel also ran this block's MSA transition.
-inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
-                               const float* msaMask) {
+LF_ONCE_AF2E bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
+                               const float* msaMask)
+#if LF_BODY_AF2E
+{
   int L = t.L; size_t rows = (size_t)rowsN * L;
   const size_t live = t.msaLive ? std::min(rows, t.msaLive) : rows;      // (the rows whose update is read: every row attends still)
   std::string A = S + "msa_column_attention";
@@ -1774,8 +1819,14 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
   gatedAttention(xn, L, rowsN, C, A + "/attention", blk, H, D, mt, nullptr, out, msa, L, rowsN);
   return false;
 }
-inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C,
-                                     const float* msaMask) {
+#else
+;
+#endif
+
+LF_ONCE_AF2E void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C,
+                                     const float* msaMask)
+#if LF_BODY_AF2E
+{
   int L = t.L; size_t rows = (size_t)rowsN * L;
   std::string A = S + "msa_column_global_attention";
   int H = (int)dimW(A + "/attention/query_w", 2), D = (int)dimW(A + "/attention/query_w", 3), Wd = H * D;
@@ -1813,12 +1864,18 @@ inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, fl
   gemm(gated, P(A + "/attention/output_w", blk), out, rows, Wd, C);
   addBiasSwapInto(msa, out, P(A + "/attention/output_b", blk), rowsN, L, C, true);
 }
+#else
+;
+#endif
+
 
 // a transition's rows at a time where its widened rows are written: ~128 MB of them
 inline size_t transitionChunk(int I) { return std::max<size_t>(32768, ((size_t)128 << 20) / (2 * (size_t)(I + 8))); }
 #include "af2msatr12host.cuh" // (Blackwell: single-pass TMA C=256 ReLU+bias MSA transition, LF_AF2_MSATR12)
 #include "af2pairtr12host.cuh" // (Blackwell: register-direct TMA C=128 ReLU+bias pair transition, LF_AF2_PAIRTR12)
-inline void transition(float* x, size_t rows, int C, const std::string& T, int blk) {
+LF_ONCE_AF2E void transition(float* x, size_t rows, int C, const std::string& T, int blk)
+#if LF_BODY_AF2E
+{
   int I = (int)dimW(T + "/transition1/weights", blk < 0 ? 1 : 2);     // 4C in the stacks, 2C in the template's
   if (FAST && extra90::EXTRA16 && C == 64 && I == 256 && T.find("extra_msa_stack") != std::string::npos) {
     extra90::tu_extraTransBf16(reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<__nv_bfloat16*>(x), rows,
@@ -2027,6 +2084,10 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
   gemm(mid, P(T + "/transition2/weights", blk), out, rows, I, C);
   addBiasSwapInto(x, out, P(T + "/transition2/bias", blk), (int)rows, 1, C, false);
 }
+#else
+;
+#endif
+
 // lt [s][i][c] -> [i][c][s], the left operand of the shallow form's contraction
 __global__ void opmLeftToICS(const half* lt, half* out, int S, int L, int O, float scale = 1.f)
 #if LF_OWN(0)
@@ -2745,8 +2806,10 @@ constexpr int OPM1_WARPS = 4, OPM1_JB = 1;   // (2 or 4 warps and 1, 2 or 4 colu
 #include "tc5af2opm_host.cuh"  // (B200 sm_100a: fused FP8 deep OPM, LF_TC5_AF2_OPM)
 #include "af2_opm_ada_host.cuh"  // (Ada sm_89: single-kernel fused FP8 deep OPM, S > 128, LF_AF2_OPM_ADA)
 
-inline void outerProductMean(Trunk& t, const std::string& S, int blk, const float* msa, int rowsN, int C,
-                             const float* msaMask, bool last = true) {
+LF_ONCE_AF2E void outerProductMean(Trunk& t, const std::string& S, int blk, const float* msa, int rowsN, int C,
+                             const float* msaMask, bool last = true)
+#if LF_BODY_AF2E
+{
   int L = t.L; size_t rows = (size_t)rowsN * L; const int O = 32;
   std::string Op = S + "outer_product_mean";
   const bool isMsa = (msa == t.msa || msa == t.msa16);
@@ -3141,6 +3204,10 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
     opmAdd128K<float><<<blocks((size_t)bi * L * 32), 256, 0, STREAM>>>(t.pair, Y, P(Op + "/output_b", blk), norm, i0, bi, L);
   }
 }
+#else
+;
+#endif
+
 __global__ void packBatched2K(const float* __restrict__ w0, const float* __restrict__ w1,
                               float* __restrict__ out, int nblk, size_t slice)
 #if LF_OWN(0)
@@ -3236,7 +3303,9 @@ __global__ void operand2K(const float* proj, const float* gate, const float* pb,
 #else
 ;
 #endif
-inline void triangleBlocked2(float* pair, const float* mask, int L, int C, const std::string& T, int blk, bool outgoing, float* dst) {
+LF_ONCE_AF2E void triangleBlocked2(float* pair, const float* mask, int L, int C, const std::string& T, int blk, bool outgoing, float* dst)
+#if LF_BODY_AF2E
+{
   struct Op { half* w; float* b; };
   static LF_TLS std::map<std::tuple<std::string, int, int>, Op> ops;
   auto opOf = [&](int side) {
@@ -3255,6 +3324,10 @@ inline void triangleBlocked2(float* pair, const float* mask, int L, int C, const
                  PH(T + "/gating_linear/weights", blk), P(T + "/gating_linear/bias", blk) };
   triangleBlockedHalf(pair, mask, L, C, w, outgoing, AF2_CHUNK, dst);
 }
+#else
+;
+#endif
+
 // 🔴 ON AN SM WITH AN A100's SHARED MEMORY, af3's streaming kernels as AF3 runs them at 128 channels (below)
 inline bool af2Wide128() {
   static const bool wide128 = [] {
@@ -3269,7 +3342,9 @@ inline bool af2Wide128() {
 // for b alone, then over each block's rectangle for a and its gating rows, a bf16 contraction, and the output kernel
 // (its bias in the epilogue) over the rectangle - where triangleBlockedHalf ran an LN, a GEMM and a transposing gate a
 // chunk and five passes on the way out, its f16 contraction on cuBLAS's 64-wide batched tiles
-inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, const std::string& T, int blk, bool outgoing, float* dst) {
+LF_ONCE_AF2E void triangleBlockedFused2(float* pair, const float* mask, int L, int C, const std::string& T, int blk, bool outgoing, float* dst)
+#if LF_BODY_AF2E
+{
   using B16 = __nv_bfloat16;
   const int Lp = (L + 7) / 8 * 8; const size_t plane = (size_t)Lp * Lp;
   TriFused tw = triFusedWeights(T, blk, C);
@@ -3306,6 +3381,10 @@ inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, 
   );
   releaseScratch({ "trib." });
 }
+#else
+;
+#endif
+
 // the triangle's whole-form buffers (both precisions'): what a pass already holds counts toward its room
 #define TRI_FAST_HELD { "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf" }
 #include "af2triout12host.cuh" // (Blackwell: 4-CTA/SM NC=32 VST C=128 triangleOut with AF2 bias, LF_AF2_TRIOUT12)
@@ -3395,8 +3474,10 @@ inline size_t af2TriangleRoom(int L, int C) {
   return 5 * np * np * C * 2;
 }
 
-inline void triangleMultiplication(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
-                                   bool outgoing, bool pairOnes, float* dst) {
+LF_ONCE_AF2E void triangleMultiplication(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
+                                   bool outgoing, bool pairOnes, float* dst)
+#if LF_BODY_AF2E
+{
   size_t pairs = (size_t)L * L;
   std::string T = S + (outgoing ? "triangle_multiplication_outgoing" : "triangle_multiplication_incoming");
   // on a card short of room, in blocks of the output, where the whole form would not fit with room to spare
@@ -3841,6 +3922,10 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
   gateMulAddK<<<blocks((C & 3) == 0 ? pairs * (size_t)(C >> 2) : pairs * C), 256, 0, STREAM>>>(
     dst, out, g, pairs * C, P(T + "/output_projection/bias", blk), P(T + "/gating_linear/bias", blk), C);
 }
+#else
+;
+#endif
+
 // pair columns [b0, b0 + cnt) as rows: out[(b - b0) * L + q] = pair[q * L + b]
 __global__ void gatherColumnsK(const float* pair, float* out, int L, int C, size_t b0, size_t cnt)
 #if LF_OWN(0)
@@ -3870,8 +3955,10 @@ __global__ void addColumnsK(float* pair, const float* x, int L, int C, size_t b0
 // projection added back - never the LayerNorm'd pair, the q/k/v/gate or the output whole, nor the
 // ending node's transposed copy of the pair (its rows are gathered from the columns, its mask read
 // transposed). In place it is safe: a row (column) chunk reads and writes only its own rows (columns).
-inline void triangleAttentionChunked(float* pair, const float* pairMask, int L, int C, const std::string& A, int blk,
-                                     bool starting, bool pairOnes, float* dst) {
+LF_ONCE_AF2E void triangleAttentionChunked(float* pair, const float* pairMask, int L, int C, const std::string& A, int blk,
+                                     bool starting, bool pairOnes, float* dst)
+#if LF_BODY_AF2E
+{
   size_t pairs = (size_t)L * L;
   AttnW w = attnWeights(A + "/attention", blk, C);
   int H = w.H, Wp = w.H * w.Dp, stride = (L + 7) / 8 * 8;
@@ -3916,6 +4003,10 @@ inline void triangleAttentionChunked(float* pair, const float* pairMask, int L, 
     }
   }
 }
+#else
+;
+#endif
+
 // The triangle attention on af3's fused grid kernels: LN + q/k/v/gate (+ the gate bias) + the pair
 // bias projection in one kernel reading the ending node's rows transposed where they lie, the flash
 // kernel, and the output projection (+ its bias) added into the pair - transposed in place for the ending
@@ -4159,7 +4250,9 @@ static LF_TLS bool AF2_SEER_SM12_OK = false;
 #endif
 template <int C = 128>
 inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, const std::string& A, int blk,
-                                  bool starting, bool pairOnes, float* dst) {
+                                  bool starting, bool pairOnes, float* dst)
+#if LF_BODY_AF2E
+{
   size_t pairs = (size_t)L * L;
   AttnW w = attnWeights(A + "/attention", blk, C);
   const bool tr = !starting;
@@ -4667,8 +4760,14 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #endif
   }
 }
-inline void triangleAttention(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
-                              bool starting, bool pairOnes, float* dst) {
+#else
+;
+#endif
+
+LF_ONCE_AF2E void triangleAttention(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
+                              bool starting, bool pairOnes, float* dst)
+#if LF_BODY_AF2E
+{
   size_t pairs = (size_t)L * L;
   std::string A = S + (starting ? "triangle_attention_starting_node" : "triangle_attention_ending_node");
   int H = (int)dimW(A + "/attention/query_w", 2), D = (int)dimW(A + "/attention/query_w", 3);
@@ -4711,9 +4810,15 @@ inline void triangleAttention(float* pair, const float* pairMask, int L, int C, 
   float* out = scratch<float>("tatt.out", pairs * C);
   gatedAttention(xn, L, L, C, A + "/attention", blk, H, D, mask, bias, out, dst, starting ? 0 : L, starting ? 0 : L);
 }
+#else
+;
+#endif
 
-inline void warmStackWeights(bool extraZeros = false, bool multimer = false, bool monomerTemplates = false,
-                            int colPackRows = 0) {
+
+LF_ONCE_AF2E void warmStackWeights(bool extraZeros = false, bool multimer = false, bool monomerTemplates = false,
+                            int colPackRows = 0)
+#if LF_BODY_AF2E
+{
   if (!FAST) return;
   if (multimer || monomerTemplates) {
     const std::string TS = multimer ? "evoformer/template_embedding/single_template_embedding/template_embedding_iteration/"
@@ -4835,6 +4940,10 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
   af2W8h::prepareModel();
 #endif
 }
+#else
+;
+#endif
+
 // Template blocks in the monomer attend before multiplying. The main and
 // extra stacks (and multimer templates) do the reverse. Transitions have rate 0.
 inline void triangleUpdates(float* pair, const float* mask, int L, int C, const std::string& S, int blk,
@@ -4842,7 +4951,9 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
 #if LF_AF2_SEER_ON
                             , bool sparseOk = false
 #endif
-                            ) {
+                            )
+#if LF_BODY_AF2E
+{
   auto update = [&](af2drop::Site site) {
     af2drop::residual(pair, L, L, C, keep ? keep + (size_t)site * L * C : nullptr, site, PAIR16, false, [&](float* dst) {
       if (site == af2drop::Outgoing || site == af2drop::Incoming)
@@ -5056,9 +5167,15 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
 #endif
   }
 }
+#else
+;
+#endif
+
 
 // one Evoformer iteration of a stack: S is "evoformer/evoformer_iteration/" or ".../extra_msa_stack/"
-inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned char* keep, bool last = false) {
+LF_ONCE_AF2E void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned char* keep, bool last = false)
+#if LF_BODY_AF2E
+{
   const std::string S = extraStack ? "evoformer/extra_msa_stack/" : "evoformer/evoformer_iteration/";
   float* msa = extraStack ? (extra90::EXTRA16 ? t.extra16 : t.extra) : MSA16 ? t.msa16 : t.msa;
   int rowsN = extraStack ? t.E : t.N + t.T, C = extraStack ? 64 : 256;
@@ -5165,10 +5282,16 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned ch
   if (!transDone && !transDone80 && !transDoneAda && !transDone12) transition(t.pair, pairs, 128, trT, blk);
   PAIR16 = false;
 }
+#else
+;
+#endif
+
 // whether every update both stacks run takes a bf16 pair (each route below has a bf16 form; the f32-only ones
 // refuse through needF32Pair): the fused triangle (either fused form, or a T4's streaming one), the fused grid
 // attention, the fused transition, and not a card short of room (its blocked and in-place forms are f32)
-inline bool af2Pair16Ok(int L) {
+LF_ONCE_AF2E bool af2Pair16Ok(int L)
+#if LF_BODY_AF2E
+{
   // (Ampere on: a T4 has no f32 -> bf16 conversion instruction, and there the bf16 pair was 1-3% SLOWER - its
   // biased float-tile triangle output 1237 -> 1520 ms a 494-residue fold, gridOutK in both directions 563 -> 780)
   static const int major = ccMajor();
@@ -5190,3 +5313,6 @@ inline bool af2Pair16Ok(int L) {
 #endif
   return true;
 }
+#else
+;
+#endif

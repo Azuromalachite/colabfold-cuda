@@ -318,7 +318,7 @@ template <int C, int WARPS, int MT, class PT = float>
 __global__ void __launch_bounds__(WARPS * 32) lnGemmK(const float* __restrict__ x, size_t rows, const float* __restrict__ lnS,
     const float* __restrict__ lnO, const half* __restrict__ Wt, const float* __restrict__ bias, int N, int split,
     half* __restrict__ out0, half* __restrict__ out1, const float* __restrict__ mask = nullptr)
-#if LF_OWN(4)
+#if LF_OWN_AF2(4, 7)
 {
   constexpr int NC = 16, R = 16 * WARPS * MT, LDX = C + 8, KS = C / 16, NTH = 32 * WARPS;
   constexpr size_t STAGE = (size_t)C * NC * 2;

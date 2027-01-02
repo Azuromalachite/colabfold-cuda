@@ -18,6 +18,7 @@ DRIVERS.add("af3/src/trunk_driver_tu.cu")
 DRIVERS.add("af3/src/pair_driver_tu.cu")
 DRIVERS.add("af3/src/heads_driver_tu.cu")
 DRIVERS.add("af3/src/diffusion_driver_tu.cu")
+DRIVERS.add("af2/src/evoformer_driver_tu.cu")
 # Blank literals before looking for markers or counting brackets. Keep digit separators in numbers.
 LITERAL = re.compile(r'//[^\n]*|/\*.*?\*/|R"([^\s()\\]{0,16})\(.*?\)\1"|'
                      r'"(?:[^"\\\n]|\\.)*"|'
@@ -43,7 +44,7 @@ def files(root):
             paths.add(path)
     for name in sorted(paths):
         yield name, ()
-        if name == "af2/src/af2.cu":
+        if name in ("af2/src/af2.cu", "af2/src/evoformer_driver_tu.cu"):
             yield name, ("-DLF_AF2_ONLY=1",)
 
 
