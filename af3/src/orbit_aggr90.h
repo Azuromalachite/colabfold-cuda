@@ -2,7 +2,7 @@
 // Eligible five-sample non-chiral 200-step denoisers (16-bit and 8-bit) can select it.
 #pragma once
 #ifndef LF_ORBIT_AGG90
-#define LF_ORBIT_AGG90 0
+#define LF_ORBIT_AGG90 1
 #endif
 #if LF_ORBIT_AGG90 != 0 && LF_ORBIT_AGG90 != 1
 #error "LF_ORBIT_AGG90 must be 0 or 1"
