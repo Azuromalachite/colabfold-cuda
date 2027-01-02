@@ -59,9 +59,8 @@ inline void setModel(const std::string& name) {
     clearCache();
     selectedName.clear();
   }
-  const int bit = name == "protenix2" ? 1 : name == "opendde" ? 2 : 4;
-  const bool wantMol1 = name == "mol1" && (LF_TRANS_WIDE_ADA_MODELS & 8);
-  if (!name.empty() && ((LF_TRANS_WIDE_ADA_MODELS & bit) || wantMol1)) selectedName = name;
+  const int bit = name == "protenix2" ? 1 : name == "opendde" ? 2 : name == "mol1" ? 8 : 4;
+  if (!name.empty() && (LF_TRANS_WIDE_ADA_MODELS & bit)) selectedName = name;
 }
 inline bool enabled() {
   return !selectedName.empty() && ccOf() == 89 && lfmath::allowApprox() && fp8Tensor();
