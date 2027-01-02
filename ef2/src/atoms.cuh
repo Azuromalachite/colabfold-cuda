@@ -12,6 +12,7 @@
 //   out = (ctx * live * sigmoid(input @ attnGate)) @ attnOut
 //   Every rms is affine-free with torch's eps (float32 epsilon, 1.19e-7).
 #pragma once
+#include <atomic>
 #include "../../af3/src/kshard.h"
 #include "ops.cuh"
 
@@ -718,19 +719,19 @@ inline void swaWindow16(const uint16_t* qkv16, const float* gate, const int* val
 #if LF_EF2_SWA_SHARE4_SM12_AUTO
     int dev = 0;
     if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
-      static int8_t sm12Pro[64] = {};
-      int8_t v = sm12Pro[dev];
+      static std::atomic<int8_t> sm12Auto[64]{};
+      int8_t v = sm12Auto[dev].load(std::memory_order_relaxed);
       if (v == 0) {
         int maj = 0, minr = 0, sms = 0;
         if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) {
-          v = (maj == 12 && minr == 0 && sms == 188) ? 1 : -1;
+          v = (maj == 12 && minr == 0 && (sms == 188 || sms == 170)) ? 1 : -1;
         } else {
           (void)cudaGetLastError();
           v = -1;
         }
-        sm12Pro[dev] = v;
+        sm12Auto[dev].store(v, std::memory_order_relaxed);
       }
       swaOkCc = (v > 0);
     }
