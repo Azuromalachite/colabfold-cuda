@@ -47,6 +47,10 @@ struct LnE8Params {
   __nv_bfloat16 *actBf16;
   bool cond16, actIn16, actOut16;
   unsigned* pvOvf;
+#if LF_ORBIT_DEC90
+  float* orbitUpd;
+  const float *orbitMask, *orbitScale, *orbitOffset, *orbitWp;
+#endif
 };
 
 #if !defined(LF_ATOM90_TU)
@@ -536,12 +540,19 @@ template <bool HAS_TR2, bool C16> struct FfnE8Lay64 {
   static_assert(2 * NA * ATT_STR <= O_ACT, "atomFfn90LnE8K<64> epilogue scratch fits before sAct");
 };
 
-template <bool HAS_TR2, bool FULL, bool S5, bool C16>
+template <bool HAS_TR2, bool FULL, bool S5, bool C16
+#if LF_ORBIT_DEC90
+          , int ORBIT_STRIDE = 0
+#endif
+>
 __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__ LnE8Params p)
 #if LF_OWN(3)
 {
 #if LF_TRI90
   static_assert(!C16 || S5, "atomFfn90LnE8K C16 requires S5");
+#if LF_ORBIT_DEC90
+  static_assert(!ORBIT_STRIDE || (HAS_TR2 && S5), "atomFfn90LnE8K ORBIT requires HAS_TR2 and S5");
+#endif
   using L = FfnE8Lay64<HAS_TR2, C16>;
   constexpr int NA = L::NA, NST = L::NST, RW = NA / 8; // RW = 8
   constexpr int NC = S5 ? 3 : RW;
@@ -935,6 +946,10 @@ __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__
     return __hmax2_nan(__habs2(*reinterpret_cast<const __half2*>(&x.x)),
                        __habs2(*reinterpret_cast<const __half2*>(&x.y)));
   };
+#if LF_ORBIT_DEC90
+  OrbitProjection<ORBIT_STRIDE, LnE8Params> orbit;
+  if constexpr (ORBIT_STRIDE != 0) { orbit.load(p, lane); }
+#endif
 #pragma unroll
   for (int r = 0; r < RW; ++r) {
     const int srow = cwarp * RW + r, row = rowOf(r);
@@ -946,8 +961,8 @@ __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__
       float4 xv = ldActS(r, srow);
       const int c = ci(r);
       float4 tgv;
-      if constexpr (C16) tgv = u2f4(selU2<NC>(tg10H, c));
-      else               tgv = selF4<NC>(tg10, c);
+      if constexpr (C16) { tgv = u2f4(selU2<NC>(tg10H, c)); }
+      else               { tgv = selF4<NC>(tg10, c); }
       xv.x += (v0.x + v1.x) * wDnSc.x * tgv.x;
       xv.y += (v0.y + v1.y) * wDnSc.y * tgv.y;
       xv.z += (v0.z + v1.z) * wDnSc.z * tgv.z;
@@ -956,16 +971,23 @@ __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__
         const float m = selF1<NC>(pm10, c);
         xv.x *= m; xv.y *= m; xv.z *= m; xv.w *= m;
       }
-      if constexpr (C16) {
-        if (p.actOut16) reinterpret_cast<uint2*>(p.actBf16 + (size_t)row * 128)[lane] = f42bf2(xv);
-        else            reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
-      } else {
-        reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
-      }
-      if (p.act16Out) {
-        const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
-        reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
-            make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+#if LF_ORBIT_DEC90
+      if constexpr (ORBIT_STRIDE != 0) {
+        orbit.write(p, lane, row, pos0 + c, xv);
+      } else
+#endif
+      {
+        if constexpr (C16) {
+          if (p.actOut16) reinterpret_cast<uint2*>(p.actBf16 + (size_t)row * 128)[lane] = f42bf2(xv);
+          else            reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+        } else {
+          reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+        }
+        if (p.act16Out) {
+          const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
+          reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
+              make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+        }
       }
     }
   }

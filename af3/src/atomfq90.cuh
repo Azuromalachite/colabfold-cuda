@@ -49,6 +49,10 @@ struct LnParams {
   // atomFfn90Ln2K<E8> (level 2): tm_u = the up tiles e4m3 [128 k][128 n][nChunks], tm_dn = the down tiles e4m3 [64 k][128 n][nChunks]
   const float* e8sc;                // [2] on the device: 1 / up scale, 1 / (e8h * down scale)
   float e8h;                        // the scale the hidden tile is rounded at (the normed rows: as they are)
+#if LF_ORBIT_DEC90
+  float* orbitUpd;
+  const float *orbitMask, *orbitScale, *orbitOffset, *orbitWp;
+#endif
 };
 struct QkvStParams : QkvLnParams {  // (#545: atomQkvSt90LnK, the start kernel's operands)
   const float* stQ;                 // SRC 0: qStart [q1][128];              SRC 1: the encoder's skip rows [A][128]
@@ -92,7 +96,11 @@ inline bool takes(size_t A, size_t q1) {
 #endif
 LF_H90_LAUNCH(void tu_launchStart(const QkvStParams& p, int src, bool fresh, cudaStream_t stream, bool usePdl));
 LF_H90_LAUNCH(void tu_launchFfnQkv(const LnQParams& p, bool fresh, cudaStream_t stream, bool usePdl));
+#if LF_ORBIT_DEC90
+LF_H90_LAUNCH(void tu_launchFfnLast(const LnParams& p, bool fresh, cudaStream_t stream, bool usePdl, int orbitStride = 0, bool* orbitLaunched = nullptr));
+#else
 LF_H90_LAUNCH(void tu_launchFfnLast(const LnParams& p, bool fresh, cudaStream_t stream, bool usePdl));
+#endif
 
 #if defined(LF_ATOM90_TU)
 // #306 Atom BF16/FP16 helpers (deferred unpacking past PDL_WAIT preserves LDG/WGMMA overlap)
@@ -579,7 +587,11 @@ __global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__
 
 // (UP: Boltz-2's conditioned transition; HAS_TR2: fuse Transition2 [128->128] into slice 0 of tm_up;
 //  FAST64: Hopper PDL + pre-PDL act/cond preload + REG_ACT + interleaved 2-pass LN + S5 sample-fastest 2.67x cond reuse)
-template <bool UP, bool HAS_TR2, bool FAST64 = false, bool S5 = false, bool G306B = false, bool COND16 = false, bool ACT16_IN = false, bool ACT16_OUT = false>
+template <bool UP, bool HAS_TR2, bool FAST64 = false, bool S5 = false, bool G306B = false, bool COND16 = false, bool ACT16_IN = false, bool ACT16_OUT = false
+#if LF_ORBIT_DEC90
+          , int ORBIT_STRIDE = 0
+#endif
+>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ LnParams p)
 #if LF_OWN(3)
 {
@@ -1088,6 +1100,10 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
           }
         }
       }
+#if LF_ORBIT_DEC90
+      OrbitProjection<ORBIT_STRIDE, LnParams> orbit;
+      if constexpr (ORBIT_STRIDE != 0) { orbit.load(p, lane); }
+#endif
       auto epiStep = [&](auto rTag) {
         constexpr int r = decltype(rTag)::value;
         const int srow = cwarp * 8 + r;
@@ -1114,15 +1130,22 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
             xv.z += (o0.z + o1.z) * tgv.z; xv.w += (o0.w + o1.w) * tgv.w;
           }
           if (p.postMask) { xv.x *= pmv; xv.y *= pmv; xv.z *= pmv; xv.w *= pmv; }
-          if constexpr (ACT16_OUT) {
-            reinterpret_cast<uint2*>(p.actOut16 + (size_t)row * 128)[lane] = f4u2bf(xv);
-          } else if (p.act) {
-            reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
-          }
-          if (p.act16Out) {
-            const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
-            reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
-                make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+#if LF_ORBIT_DEC90
+          if constexpr (ORBIT_STRIDE != 0) {
+            orbit.write(p, lane, row, posOf(r), xv);
+          } else
+#endif
+          {
+            if constexpr (ACT16_OUT) {
+              reinterpret_cast<uint2*>(p.actOut16 + (size_t)row * 128)[lane] = f4u2bf(xv);
+            } else if (p.act) {
+              reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+            }
+            if (p.act16Out) {
+              const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
+              reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
+                  make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+            }
           }
         }
       };
@@ -1959,7 +1982,11 @@ static_assert(64 * 132 * 4 <= Ln2Lay::O_BARS && 2 * (Ln2Lay::SMEM + 1024) <= 233
 // p.e8h, the weights packed once at a power of two (packAtomFfnE8K): 4 + 2 QGMMA a chunk where the f16 form has 8 + 4 HGMMA,
 // and 24 KiB of weights a chunk where it has 48. Transition2's product, the residual, the LayerNorm and the epilogue are the
 // f16 form's. The slots keep their places (a chunk's up tile in the slot's first 16 KiB, its down tile at WUP_B).
-template <bool G306B, bool COND16, bool ACT16_IN, bool ACT16_OUT, bool E8 = false>
+template <bool G306B, bool COND16, bool ACT16_IN, bool ACT16_OUT, bool E8 = false
+#if LF_ORBIT_DEC90
+          , int ORBIT_STRIDE = 0
+#endif
+>
 __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ LnParams p)
 #if LF_OWN(3)
 {
@@ -2334,6 +2361,10 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
           }
         }
       }
+#if LF_ORBIT_DEC90
+      OrbitProjection<ORBIT_STRIDE, LnParams> orbit;
+      if constexpr (ORBIT_STRIDE != 0) { orbit.load(p, lane); }
+#endif
       auto epiStep = [&](auto rTag) {
         constexpr int r = decltype(rTag)::value;
         const int srow = cwarp * 8 + r;
@@ -2359,15 +2390,22 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
             xv.z += (o0.z) * tgv.z; xv.w += (o0.w) * tgv.w;
           }
           if (p.postMask) { xv.x *= pmv; xv.y *= pmv; xv.z *= pmv; xv.w *= pmv; }
-          if constexpr (ACT16_OUT) {
-            reinterpret_cast<uint2*>(p.actOut16 + (size_t)row * 128)[lane] = f4u2bf(xv);
-          } else if (p.act) {
-            reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
-          }
-          if (p.act16Out) {
-            const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
-            reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
-                make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+#if LF_ORBIT_DEC90
+          if constexpr (ORBIT_STRIDE != 0) {
+            orbit.write(p, lane, row, posOf(r), xv);
+          } else
+#endif
+          {
+            if constexpr (ACT16_OUT) {
+              reinterpret_cast<uint2*>(p.actOut16 + (size_t)row * 128)[lane] = f4u2bf(xv);
+            } else if (p.act) {
+              reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+            }
+            if (p.act16Out) {
+              const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
+              reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
+                  make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+            }
           }
         }
       };
@@ -3429,8 +3467,24 @@ void tu_launchFfnQkv(const LnQParams& p, bool fresh, cudaStream_t stream, bool u
   if (twoAnSm(p.A)) go(atomFfnQkv90Ln2K<true, false>, p.A, Ln2Lay::THREADS, (size_t)Ln2Lay::SMEM, true, fresh, p);
   else              go(atomFfnQkv90LnK<true>, p.A, 384, FFN_SMEM, false, fresh, p);
 }
-void tu_launchFfnLast(const LnParams& p, bool fresh, cudaStream_t stream, bool usePdl) {
+void tu_launchFfnLast(const LnParams& p, bool fresh, cudaStream_t stream, bool usePdl
+#if LF_ORBIT_DEC90
+                      , int orbitStride, bool* orbitLaunched
+#endif
+) {
   gStream = stream; gPdl = usePdl;
+#if LF_ORBIT_DEC90
+  if (orbitLaunched) *orbitLaunched = false;
+  if (orbitStride != 0) {
+    if (orbitStride != 4) { fprintf(stderr, "tu_launchFfnLast: unsupported orbitStride %d\n", orbitStride); exit(1); }
+    if (!p.out && !p.act16Out && p.orbitUpd && p.orbitMask && p.orbitScale && p.orbitWp && p.q1 > 0 && p.A == 5 * p.q1) {
+      if (twoAnSm(p.A)) go(atomFfn90Ln2K<true, true, true, false, false, 4>, p.A, Ln2Lay::THREADS, (size_t)Ln2Lay::SMEM, true, fresh, p);
+      else              go(atomFfn90LnK<false, true, true, true, true, true, true, false, 4>, p.A, 384, FFN_SMEM, false, fresh, p);
+      if (orbitLaunched) *orbitLaunched = true;
+      return;
+    }
+  }
+#endif
   if (twoAnSm(p.A)) go(atomFfn90Ln2K<true, true, true, false>, p.A, Ln2Lay::THREADS, (size_t)Ln2Lay::SMEM, true, fresh, p);
   else              go(atomFfn90LnK<false, true, true, true, true, true, true, false>, p.A, 384, FFN_SMEM, false, fresh, p);
 }

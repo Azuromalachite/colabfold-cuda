@@ -146,7 +146,11 @@ __device__ __forceinline__ uint2 selectU2(const uint2 (&a)[N], int c) {
 #ifndef LF_ATOM_NORES_S5
 #define LF_ATOM_NORES_S5 0
 #endif
-template <bool HAS_TR2, int NA, bool NO_RES = false, bool SACT = false, bool FULL = false, bool REG_ACT = false, bool S5 = false, bool C16 = false, bool HACC = false, bool UP = false>
+template <bool HAS_TR2, int NA, bool NO_RES = false, bool SACT = false, bool FULL = false, bool REG_ACT = false, bool S5 = false, bool C16 = false, bool HACC = false, bool UP = false
+#if LF_ORBIT_DEC90
+          , int ORBIT_STRIDE = 0
+#endif
+>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ LnParams p)
 #if LF_OWN(3)
 {
@@ -161,6 +165,9 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   static_assert(!REG_ACT || FULL || S5, "atomFfn90LnTK REG_ACT requires FULL or S5");
   static_assert(!S5 || SACT, "atomFfn90LnTK S5 requires SACT");
   static_assert(!C16 || S5, "atomFfn90LnTK C16 requires S5");
+#if LF_ORBIT_DEC90
+  static_assert(!ORBIT_STRIDE || (HAS_TR2 && SACT && !NO_RES && S5 && !UP), "atomFfn90LnTK ORBIT requires HAS_TR2 SACT !NO_RES S5 !UP");
+#endif
   using L = TLay<NA, HAS_TR2, SACT, REG_ACT, UP>;
   constexpr int NST = L::NST, XS = L::XS, RW = NA / 8;   // RW: atom rows a consumer warp in the prologue / epilogue
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -932,6 +939,10 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
         }
       }
 #endif
+#if LF_ORBIT_DEC90
+      OrbitProjection<ORBIT_STRIDE, LnParams> orbit;
+      if constexpr (ORBIT_STRIDE != 0) { orbit.load(p, lane); }
+#endif
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
         const int srow = cwarp * RW + r, row = rowOf(r);
@@ -955,16 +966,23 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
             const float m = selectF1<NC>(pm10, c);
             xv.x *= m; xv.y *= m; xv.z *= m; xv.w *= m;
           }
-          if constexpr (C16) {
-            if (p.actOut16) reinterpret_cast<uint2*>(p.actBf16 + (size_t)row * 128)[lane] = f42bf2(xv);
-            else            reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
-          } else {
-            reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
-          }
-          if (p.act16Out) {
-            const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
-            reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
-                make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+#if LF_ORBIT_DEC90
+          if constexpr (ORBIT_STRIDE != 0) {
+            orbit.write(p, lane, row, pos0 + c, xv);
+          } else
+#endif
+          {
+            if constexpr (C16) {
+              if (p.actOut16) reinterpret_cast<uint2*>(p.actBf16 + (size_t)row * 128)[lane] = f42bf2(xv);
+              else            reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+            } else {
+              reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = xv;
+            }
+            if (p.act16Out) {
+              const __half2 h0 = __floats2half2_rn(xv.x, xv.y), h1 = __floats2half2_rn(xv.z, xv.w);
+              reinterpret_cast<uint2*>(p.act16Out + (size_t)row * 128)[lane] =
+                  make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+            }
           }
         }
       }

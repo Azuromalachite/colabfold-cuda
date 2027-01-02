@@ -540,6 +540,92 @@ eulerMaskLnStepK(float* __restrict__ x, const float* __restrict__ noisy,
 ;
 #endif
 
+#if LF_ORBIT_DEC90
+// Final decoder block already projected each query row to 3 position deltas (stride 4 float4).
+// Keep the exact 128 dense slots, four centroid warps, and step bridge of eulerMaskLnStepK<true>.
+template <int STRIDE>
+__global__ void __launch_bounds__(128, 4)
+orbitEulerK(float* __restrict__ x, const float* __restrict__ noisy,
+            const float* __restrict__ upd, const int* __restrict__ q2tIdx, const float* __restrict__ q2tMask,
+            const float* __restrict__ predMask, const float* __restrict__ cMask,
+            float4* __restrict__ partial, const float* __restrict__ noiseParams, const StepScalar* __restrict__ stepTab,
+            int* __restrict__ dStepIdx, int steps, size_t atoms, size_t q1,
+#if CUDART_VERSION >= 12040
+            cudaGraphConditionalHandle condH
+#else
+            unsigned long long condH
+#endif
+)
+#if LF_OWN_DIFF
+{
+  static_assert(STRIDE == 4, "orbitEulerK update stride");
+  __shared__ float sRed[4][4];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int sIdx = dStepIdx[2];
+  const float scale = stepTab[sIdx].coef;
+  float skip, outS, inS;
+  scalings(noiseParams, skip, outS, inS);
+  (void)inS;
+  const unsigned b = blockIdx.x, k = blockIdx.y;
+  const size_t i = (size_t)b * 128 + (size_t)tid;
+  const bool valid = i < atoms;
+  const bool active = valid && __ldg(q2tMask + i) != 0.f;
+  const size_t qi = active ? (size_t)__ldg(q2tIdx + i) : 0;
+  const float am = valid ? __ldg(predMask + i) : 0.f;
+  const bool center = valid && __ldg(cMask + i) != 0.f;
+  float* xs = x + (size_t)k * atoms * 3;
+  const float* nsPtr = noisy + (size_t)k * atoms * 3;
+
+  PDL_WAIT();
+
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+  if (valid) {
+    float u0 = 0.f, u1 = 0.f, u2 = 0.f;
+    if (active) {
+      const size_t row = (size_t)k * q1 + qi;
+      const float4 v = __ldg(reinterpret_cast<const float4*>(upd) + row);
+      u0 = v.x; u1 = v.y; u2 = v.z;
+    }
+    const float n0 = __ldg(nsPtr + i * 3), n1 = __ldg(nsPtr + i * 3 + 1), n2 = __ldg(nsPtr + i * 3 + 2);
+    const float d0 = (skip * n0 + outS * u0) * am;
+    const float d1 = (skip * n1 + outS * u1) * am;
+    const float d2 = (skip * n2 + outS * u2) * am;
+    const float x0 = n0 + scale * (n0 - d0);
+    const float x1 = n1 + scale * (n1 - d1);
+    const float x2 = n2 + scale * (n2 - d2);
+    xs[i * 3] = x0; xs[i * 3 + 1] = x1; xs[i * 3 + 2] = x2;
+    if (center) { a0 = x0; a1 = x1; a2 = x2; a3 = 1.f; }
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    a0 += __shfl_xor_sync(0xffffffffu, a0, o);
+    a1 += __shfl_xor_sync(0xffffffffu, a1, o);
+    a2 += __shfl_xor_sync(0xffffffffu, a2, o);
+    a3 += __shfl_xor_sync(0xffffffffu, a3, o);
+  }
+  if (lane == 0) { sRed[warp][0] = a0; sRed[warp][1] = a1; sRed[warp][2] = a2; sRed[warp][3] = a3; }
+  __syncthreads();
+  if (tid == 0) {
+    const float p0 = sRed[0][0] + sRed[1][0] + sRed[2][0] + sRed[3][0];
+    const float p1 = sRed[0][1] + sRed[1][1] + sRed[2][1] + sRed[3][1];
+    const float p2 = sRed[0][2] + sRed[1][2] + sRed[2][2] + sRed[3][2];
+    const float p3 = sRed[0][3] + sRed[1][3] + sRed[2][3] + sRed[3][3];
+    partial[(size_t)k * gridDim.x + b] = make_float4(p0, p1, p2, p3);
+    if (b == 0 && k == 0) {
+      const int next = sIdx + 1;
+      dStepIdx[0] = next;
+      dStepIdx[3] = 1;
+#if CUDART_VERSION >= 12040
+      cudaGraphSetConditional(condH, next < steps ? 1u : 0u);
+#endif
+    }
+  }
+}
+#else
+;
+#endif
+#endif
+
 // Single-CTA-per-sample fused convertK + denoiseOutK + eulerCentroidStepK (AF3_STEP_FUSE=1):
 // replaces 3 serial kernels (convertK + denoiseOutK + eulerCentroidStepK) with ns CTAs x 1024 threads,
 // eliminating dec.out & dn.out round-trips while keeping exact bit-identical centroid reduction order.
@@ -1873,13 +1959,35 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             stepOffN, stepOffR, dnScaled, predMask, nullptr, 0u, preSlot);
       }
       DEC_FUSE_LN = DecFuseLnInfo{};
-      if (fuseStep) { DN_SCALED_GIVEN = dnScaled; DEC_RAW_UPD = true; DEC_FUSE_LN.request = diffBndOn; }
+#if LF_ORBIT_DEC90
+      const int orbitStride = (fuseStep && diffBndOn && bridgeOn && ns == 5 &&
+                               hopperKernels() && lfmath::allowApprox() &&
+                               !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) ? 4 : 0;
+#endif
+      if (fuseStep) {
+        DN_SCALED_GIVEN = dnScaled; DEC_RAW_UPD = true; DEC_FUSE_LN.request = diffBndOn;
+#if LF_ORBIT_DEC90
+        DEC_FUSE_LN.orbitStride = orbitStride;
+#endif
+      }
       const float* dOut = denoiseCore(*dfOpt, dNoisy, tHats[1]);
       DN_SCALED_GIVEN = nullptr; DEC_RAW_UPD = false;
       const DecFuseLnInfo fuseLn = DEC_FUSE_LN;
       DEC_FUSE_LN = DecFuseLnInfo{};
 #if LF_B2_REALIGN_GRAPH
       if (realign) rigidAlignPolarK<<<ns, 256, 0, STREAM>>>(dNoisy, dOut, dMask, (int)atoms);
+#endif
+#if LF_ORBIT_DEC90
+      if (fuseLn.orbitUsed || fuseLn.orbitStride) {
+        if (!fuseLn.orbitUsed || orbitStride != 4 || fuseLn.orbitStride != orbitStride) {
+          fprintf(stderr, "invalid ORBIT decoder handoff (requested %d, got %d, used %d)\n",
+                  orbitStride, fuseLn.orbitStride, (int)fuseLn.orbitUsed);
+          lfExit(1);
+        }
+        pdlLaunch(orbitEulerK<4>, dim3(ctasPerSample, (unsigned)ns), dim3(128), 0,
+            dX, dNoisy, dOut, q2t.idx, q2t.mask, predMask, dMask, dPartial,
+            noiseParams, dStepTab, dLoopState, stopAt, atoms, q1, condH);
+      } else
 #endif
       if (fuseStep && fuseLn.fused) {
         if (bridgeOn) {

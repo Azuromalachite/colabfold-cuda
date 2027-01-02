@@ -11,6 +11,7 @@
 #include "bf16x2.cuh"
 #include "../../ef2/src/atomffn90.cuh"
 #include "atomatt90_store.cuh"
+#include "orbit_dec90.h"
 
 // Compile-time pruning of dead/fallback-covered Hopper atom90_tu.cu specializations (-28 forms,
 // ~1.41 MB sm_90a cubin, 0 B SASS change on every active kernel):
@@ -74,6 +75,10 @@ struct LnParams {
   const __nv_bfloat16 *shift16;     // optional [q1][128] bf16 shift (--approx)
   __nv_bfloat16 *actBf16;           // optional [A][128] bf16 internal atom state (--approx)
   bool cond16, actIn16, actOut16;
+#if LF_ORBIT_DEC90
+  float* orbitUpd;
+  const float *orbitMask, *orbitScale, *orbitOffset, *orbitWp;
+#endif
 };
 
 __device__ __forceinline__ float4 h2f4(uint2 u) {
@@ -743,13 +748,21 @@ inline int atomsTileN(size_t A, bool strictRows = false) {
   return bestN;
 }
 LF_H90_LAUNCH(void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fresh, cudaStream_t stream, bool usePdl));
+#if LF_ORBIT_DEC90
+LF_H90_LAUNCH(void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool noResidual, bool attOutNonNull, bool fresh, cudaStream_t stream, bool usePdl, int orbitStride = 0, bool* orbitLaunched = nullptr, bool orbitRetry = false));
+#else
 LF_H90_LAUNCH(void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool noResidual, bool attOutNonNull, bool fresh, cudaStream_t stream, bool usePdl));
+#endif
 #endif
 
 #include "atomffn90e8.cuh"
 #if defined(LF_AF3_MAIN_TU)
 LF_H90_LAUNCH(void tu_launchQkvLnE8(const e8::QkvLnE8Params& p, int A, int q1, bool preNormed, bool fresh, cudaStream_t stream, bool usePdl));
+#if LF_ORBIT_DEC90
+LF_H90_LAUNCH(void tu_launchFfnLnE8(const e8::LnE8Params& p, int A, int q1, bool hasTr2, bool fresh, cudaStream_t stream, bool usePdl, int orbitStride = 0, bool* orbitLaunched = nullptr));
+#else
 LF_H90_LAUNCH(void tu_launchFfnLnE8(const e8::LnE8Params& p, int A, int q1, bool hasTr2, bool fresh, cudaStream_t stream, bool usePdl));
+#endif
 #endif
 
 #if !defined(LF_ATOM90_TU)
@@ -964,7 +977,15 @@ LF_ONCE_H void runLn(float* act, const half* y, const float* gate, const float* 
     pe.cond16 = cond16; pe.actIn16 = actIn16; pe.actOut16 = actOut16;
     pe.pvOvf = fl90::pvOvfDev();
     fl90::PV_HACC_USED = true;
+#if LF_ORBIT_DEC90
+    if (orbitDec.stride) {
+      pe.orbitUpd = orbitDec.upd; pe.orbitMask = orbitDec.mask;
+      pe.orbitScale = orbitDec.scale; pe.orbitOffset = orbitDec.offset; pe.orbitWp = orbitDec.wp;
+    }
+    tu_launchFfnLnE8(pe, A, q1, hasTr2, fresh, STREAM, pdlOn(), orbitDec.stride, &orbitDec.launched);
+#else
     tu_launchFfnLnE8(pe, A, q1, hasTr2, fresh, STREAM, pdlOn());
+#endif
     return;
   }
 #else
@@ -1002,7 +1023,18 @@ LF_ONCE_H void runLn(float* act, const half* y, const float* gate, const float* 
   p.gate16 = gate16; p.scale16 = scale16; p.shift16 = shift16; p.tg16 = tg16; p.actBf16 = actBf16;
   p.cond16 = cond16; p.actIn16 = actIn16; p.actOut16 = actOut16;
 #if defined(LF_AF3_MAIN_TU)
+#if LF_ORBIT_DEC90
+  const bool orbitRetry = fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD;
+  const int orbStride = orbitRetry ? 0 : orbitDec.stride;
+  if (orbStride) {
+    p.orbitUpd = orbitDec.upd; p.orbitMask = orbitDec.mask;
+    p.orbitScale = orbitDec.scale; p.orbitOffset = orbitDec.offset; p.orbitWp = orbitDec.wp;
+  }
+  tu_launchFfnLn(p, A, q1, up, hasTr2, noResidual, attOut != nullptr, fresh, STREAM, pdlOn(),
+                 orbStride, &orbitDec.launched, orbitRetry);
+#else
   tu_launchFfnLn(p, A, q1, up, hasTr2, noResidual, attOut != nullptr, fresh, STREAM, pdlOn());
+#endif
   return;
 #else
   constexpr int SM0_0 = SX_B + 4 * STG_B + 256, SM0_1 = SM0_0 + SX_B;

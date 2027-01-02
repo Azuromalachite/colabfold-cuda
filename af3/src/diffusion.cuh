@@ -10067,6 +10067,10 @@ struct DecFuseLnInfo {
   const float* lnScale = nullptr;
   const float* lnOffset = nullptr;
   const float* Wp = nullptr;
+#if LF_ORBIT_DEC90
+  int orbitStride = 0;
+  bool orbitUsed = false;
+#endif
 };
 inline LF_TLS DecFuseLnInfo DEC_FUSE_LN{};
 
@@ -10081,6 +10085,13 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   else linear<float, float>(tokenAct, proj, (size_t)sh.tokens * NS, d.perToken, C, Dd + ".projectTokenFeaturesForBroadcast");
   // broadcast to token atoms, gather to queries, add the skip and mask: one pass, nothing between
   float* act = scratch<float>("dec.act", qRows * C);
+#if LF_ORBIT_DEC90
+  // Allocate on the uncaptured call too so stream capture never allocates scratch.
+  float* orbitUpd = (ATOM_HALF && C == 128 && NS == 5 && hopperKernels() && lfmath::allowApprox() &&
+                     !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)
+                        ? scratch<float>("orbit.dec.upd", qRows * 4)
+                        : nullptr;
+#endif
   // (the diffusion's tokens split: this rank's subsets and their halo only - ATOM_S0/S1)
   const bool part = ATOM_S1 > ATOM_S0 && NS == 1;
   const size_t r0 = part ? (size_t)ATOM_S0 * sh.queries : 0, R = part ? (size_t)(ATOM_S1 - ATOM_S0) * sh.queries : qRows;
@@ -10149,6 +10160,9 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
   } else if (ATOM_HALF) launchSkip(half{}); else launchSkip(0.f);
   bool maskPerBlock = M.flag(Dd + ".blocks.0.maskAtomActPerBlock");
   bool prevFolded = false;
+#if LF_ORBIT_DEC90
+  if (d.blocks.empty()) DEC_FUSE_LN.orbitStride = 0;
+#endif
   for (size_t b = 0; b < d.blocks.size(); ++b) {
     const bool last = b + 1 == d.blocks.size();
     const float* prevGate = (b > 0 && !prevFolded) ? d.blocks[b - 1].tg : nullptr;
@@ -10164,6 +10178,20 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
       fq = &fqStep;
     }
 #endif
+#if LF_ORBIT_DEC90
+    // Sampler requests the fused epilogue; this loop decides eligibility and falls back cleanly
+    // (orbitStride = 0, orbitUsed = false) whenever the last block declines or runs an unsupported form.
+    const bool emitOrbit = last && DEC_FUSE_LN.orbitStride != 0 && DEC_RAW_UPD && DEC_FUSE_LN.request &&
+                           ATOM_HALF && C == 128 && !part && !st.noResidual && NS == 5 &&
+                           !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                           orbitUpd != nullptr && lenW(Dd + ".atomFeaturesToPositionUpdate") == (size_t)C * 3;
+    if (last && !emitOrbit) DEC_FUSE_LN.orbitStride = 0;
+    if (emitOrbit) {
+      affn90::orbitDec = {orbitUpd, enc.qMask, W(Dd + ".atomFeaturesLayerNormScale"),
+                          Wopt(Dd + ".atomFeaturesLayerNormOffset"), W(Dd + ".atomFeaturesToPositionUpdate"),
+                          DEC_FUSE_LN.orbitStride, false};
+    }
+#endif
     crossAttentionBlock(act, st, d.blocks[b], sh, C, d.heads, d.D, Dd + ".blocks." + std::to_string(b),
                         prevGate, prevMask, true, nullptr,
                         prevAttGate, b == 0 && preNorm0,
@@ -10171,6 +10199,19 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
                         nullptr, nullptr,
                         actBf16, decC16, decAct16, decAct16 && !last, fq);
     prevFolded = folded;
+#if LF_ORBIT_DEC90
+    if (emitOrbit) {
+      const bool launched = affn90::orbitDec.launched;
+      affn90::orbitDec = {};
+      if (launched) {
+        if (!folded) { fprintf(stderr, "atomDecoder: orbitDecoder launched outside a folded block\n"); lfExit(1); }
+        DEC_FUSE_LN.orbitUsed = true;
+        DEC_FUSE_LN.fused = true;
+        return orbitUpd;
+      }
+      DEC_FUSE_LN.orbitStride = 0;
+    }
+#endif
   }
   if (lenW(Dd + ".atomFeaturesToPositionUpdate") != (size_t)C * 3) { fprintf(stderr, "decoder: position update is not C x 3\n"); lfExit(1); }
   if (DEC_RAW_UPD && DEC_FUSE_LN.request && ATOM_HALF && C == 128 && !part && !st.noResidual && prevFolded) {
