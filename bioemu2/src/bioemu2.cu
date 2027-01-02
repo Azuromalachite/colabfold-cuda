@@ -1006,7 +1006,11 @@ static int foldMain(int argc, char** argv) {
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   CB(cublasSetMathMode(H, fast ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
   FAST_PATH = fast;
-  if (fast) { FAST = true; TRIMUL = trimulFast; PAIR_TRANSITION = pairTransitionFast; }   // (ef2's FAST: its fused forms)
+  if (fast) {
+    FAST = true; TRIMUL = trimulFast; PAIR_TRANSITION = pairTransitionFast;   // (ef2's FAST: its fused forms)
+    SHARED_FAMILIES = { "ftri.", "ftr.", "tri.", "trib.", "tr.", "be2.pwa.", "be2.opm.", "be2.tr.", "be2.ie.", "be2.pt.", "be2.zi.", "be2.dg." };
+    SHARED_NESTED   = { { "ftri.", "tri." }, { "be2.opm.", "ftri." }, { "be2.zi.", "ftri." }, { "be2.ie.", "be2.tr." }, { "be2.ie.", "be2.pt." }, { "be2.pwa.", "be2.tr." } };
+  }
 #if LF_BE2_PAIR16
   if (fast) PAIR_BLOCKS16 = pairBlocksFast16;
 #endif
