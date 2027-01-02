@@ -123,18 +123,24 @@ shuffled 850-mer, unrelated again        --      byte-identical
 So the boundary near 880 tokens is a property of the length, which is what a tiling or heuristic
 change looks like and not what one unlucky input looks like.
 
-**What is left unseparated** is the toolchain against the shape of this note's own inputs. cuBLAS
-12.8.4 to 12.9.2.10 is the first thing to look at, since `ddeproj89` exists to replace a cuBLAS
-FP16 GEMM and a heuristic change there moves which kernel the *off* arm runs; but this note's
-`$inputs/913` may also differ from a single-chain monomer in ways beyond its token count. One `both`-mode case
-on each toolchain settles it, at this `faster` tip:
+**It is not cuBLAS.** cuBLAS `12.8.4.1`, the version this note was written against, is on
+conda-forge. Installed to a separate prefix and `LD_PRELOAD`ed -- the binary carries an `RPATH`,
+so `LD_LIBRARY_PATH` alone is ignored -- with `LD_DEBUG=libs` confirming the loader takes the
+12.8 builds and none of the 12.9 ones:
 
-```sh
-dev/check_ddeproj89.py --case both=<any input past the threshold>
+```
+913 tok on cuBLAS 12.8.4.1    differ            <- predicted byte-identical
+850 tok on cuBLAS 12.8.4.1    byte-identical    <- control, unchanged
 ```
 
-If `both` is byte-identical on 12.8 and differs on 12.9, it is the toolchain, and the fault is
-isolated to two named kernels rather than a token range.
+The threshold survives the exact library version the measurements above used, so the heuristic
+change in cuBLAS is not the cause.
+
+**What is left.** The arms here were built with `nvcc 12.9.86` against this note's `12.8.93`, and
+preloading a runtime library does not change compiled device code -- so `nvcc` 12.9's codegen for
+`Kind)2`/`Kind)3` is untested by any of the above and is the first remaining suspect. Settling it
+needs a build on a 12.8 toolkit, not a library swap. The shape of this note's own inputs, beyond
+their token count, is the other candidate and is not visible from here.
 
 Recorded here because "every paired call matched all files" is the evidence a default-on decision
 would rest on, and on a newer cuBLAS, on the card the feature is named for, it did not reproduce
