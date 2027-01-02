@@ -485,14 +485,30 @@ CA 1.4707 A   pseudo-beta 1.6256 A   mean pLDDT 36.58 -> 36.49
 null control  default arm against itself, same seed: byte-identical, 0.0000 A
 ```
 
-**The trade is not worth taking at this width**, and the default looks right. A point at the
-short end, a third of that at 933, against a structure that moves 1.6 A on most of its atoms.
-The pLDDT barely moving is not reassurance: it means the model is equally confident about a
-different answer, and choosing between them needs a reference. That the width was "missed" by
-FoldBench rather than rejected by it reads as a reason for the default, not an oversight.
+Chai-1 shares the width, and running it changes the picture:
 
-Unchecked: Chai-1, which shares the 256 width; and whether a scored benchmark target moves the
-same distance, since the input here is a 394-residue slice.
+```
+              gain   all-atom RMSD  atoms >1 A   mean pLDDT      null
+Chai-1      -0.64%        0.5895 A        7.9%  81.68 -> 81.65  byte-identical
+Protenix-2  -0.94%        1.6409 A       62.1%  36.58 -> 36.49  byte-identical
+```
+
+Chai-1's dispatch moves further (`gridwa` **0 -> 208**, `grid16_80` 112 -> 8) and its timing is
+the cleanest measured here: every B below every A across three mirrored sets, 350.6-350.8
+against 352.7-353.2. **On Chai-1 the trade looks defensible** -- two thirds of a percent for
+0.59 A, 92% of atoms moving less than 1 A, at a pLDDT that does not move.
+
+**So the Protenix-2 number is not a verdict on the flag.** Those runs sit at pLDDT 36.5 against
+Chai-1's 81.7, and a structure the model is that unsure of moves much further under any
+numerical change. Length does not rescue it -- the 933-mer gives pLDDT 36.41 and a larger
+2.4215 A / 75.4% -- so both Protenix-2 inputs here are low-confidence and two explanations fit
+equally: the flag costs Protenix-2 more, or low-confidence predictions amplify any change. The
+input is an AF2 test sequence handed to every model unchanged, which Chai-1 folds confidently
+and Protenix-2 evidently does not.
+
+**What would settle it**: a Protenix-2 target whose pLDDT reaches the 70s. Near 0.59 A there
+and the flag is fine at width 256; near 1.6 A with a confident prediction and the concern was
+real. Until then this records a measurement, not a recommendation.
 
 ### A host-side gate leaves SASS identical, so launch counts are the only proof
 
