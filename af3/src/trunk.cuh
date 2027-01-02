@@ -6501,7 +6501,7 @@ struct Mol1NarrowGraph {
     CK(cudaGraphExecDestroy(exec));
     exec = nullptr;
     SLOT_CAPTURED.swap(prevSlots);
-    if (proc().mem) fprintf(stderr, "  Mol-1 narrow graph: %d launches\n", launches);
+    if (proc().mem) fprintf(stderr, "  narrow graph: %d launches\n", launches);
   }
 
   bool valid(const Trunk& t, const float* in) const {
@@ -6566,7 +6566,7 @@ struct Mol1NarrowGraph {
       for (const auto& [name, bytes] : warm) {
         auto it = SCRATCH.find(name);
         if (it == SCRATCH.end() || !it->second.first || it->second.second < bytes) {
-          if (proc().mem) fprintf(stderr, "  Mol-1 narrow graph: scratch %s no longer fits\n", name.c_str());
+          if (proc().mem) fprintf(stderr, "  narrow graph: scratch %s no longer fits\n", name.c_str());
           refused = true;
           restore();
           body();
@@ -6578,7 +6578,7 @@ struct Mol1NarrowGraph {
       pdlClearPack();
       cudaGraph_t graph = lfCaptureJobGraph(STREAM, body);
       if (!lfInstantiateGraphOrRefuse(&exec, graph, STREAM, true)) {
-        if (proc().mem) fprintf(stderr, "  Mol-1 narrow graph: insufficient graph memory\n");
+        if (proc().mem) fprintf(stderr, "  narrow graph: insufficient graph memory\n");
         SLOT_CAPTURED.swap(prevSlots);
         ++SCRATCH_RELEASES;
         refused = true;
