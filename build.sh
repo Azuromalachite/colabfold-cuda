@@ -1316,12 +1316,12 @@ for port in "${ports[@]}"; do
       case "$port:${x##*/}" in
         af3:kshard[789]_tu.cu) heavy+=("$x") ;;
         *:kshard*_tu.cu) shards+=("$x") ;;
-        *:trunk_driver_tu.cu|*:pair_driver_tu.cu|*:heads_driver_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
-        *:ofold_driver_tu.cu|*:diffusion_driver_tu.cu) heavy+=("$x") ;;
+        *:trunk_driver_tu.cu|*:pair_driver_tu.cu|*:heads_driver_tu.cu|*:ofold_driver_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
+        *:diffusion_driver_tu.cu) heavy+=("$x") ;;
         *:flash90_4x4_8_hot_tu.cu|*:flash90_4x4_8_gated_hot_tu.cu|*:flash90_4x4_16_hot_tu.cu) med+=("$x") ;;
         *:flash90_4x4_8*_tu.cu|*:flash90_4x4_16*_tu.cu|*:flash90_long.cu|*:flash90_long_*_tu.cu) heavy+=("$x") ;;
         *:mx8grid12_tu.cu|*:mx8triin12_tu.cu) heavy+=("$x") ;;      # (the longest of an RTX 50 build after the drivers)
-        *:denoisegemm90_tu.cu|*:denoisegemm90_b_tu.cu|*:tok90_tu.cu|*:tok90_e8_tu.cu|*:tok90_hot_tu.cu|*:tok90_vt8_tu.cu|*:tok90_hot_vt8_tu.cu|*:gout90_tu.cu|*:gout90_bias_tu.cu|*:gout90_gin_tu.cu|*:gout90_gin_bias_tu.cu|*:tout90_tu.cu|*:flash90_keepkv_tu.cu|*:flash90_4x2_16_tu.cu|*:opmfused90_tu.cu|*:ofold_flash80_tu.cu)
+        *:denoisegemm90_tu.cu|*:denoisegemm90_b_tu.cu|*:tok90_tu.cu|*:tok90_e8_tu.cu|*:tok90_hot_tu.cu|*:tok90_vt8_tu.cu|*:tok90_hot_vt8_tu.cu|*:gout90_tu.cu|*:gout90_bias_tu.cu|*:gout90_gin_tu.cu|*:gout90_gin_bias_tu.cu|*:tout90_tu.cu|*:flash90_keepkv_tu.cu|*:flash90_4x2_16_tu.cu|*:opmfused90_tu.cu|*:ofold_flash80_tu.cu|af2:relax_lib.cu)
           med+=("$x") ;;
         *) rest+=("$x") ;;
       esac
