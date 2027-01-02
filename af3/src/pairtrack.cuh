@@ -10788,7 +10788,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     if (mx8w12::FUSE_GOUT.done) transDone = true;
     mx8w12::FUSE_GOUT = {};
 #endif
-    if (releaseBetween) releaseScratch({ "grid." });
+    if (releaseBetween) releaseScratch({ "grid.", "mpfa." });
   }
   if (!transDone) {
     if (mg::splitting(pair)) {       // (multi-GPU: this rank's rows, then the others')

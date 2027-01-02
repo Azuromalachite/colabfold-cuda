@@ -200,7 +200,7 @@ inline bool block(float* pair, const float* mask, int n, int c, const std::strin
 #else
   if (!batch.todo.empty() && capturingNow()) return false;
 #endif
-  if (lean) releaseScratch({ "tri.", "trib.", "grid.", "tr." });
+  if (lean) releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "tr." });
   unsigned* ovf = fl90::pvOvfDev();      // (before anything is captured: its first ask allocates)
   fl90::PV_HACC_USED = true;
   const Room rm = roomOf(n);
