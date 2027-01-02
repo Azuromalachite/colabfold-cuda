@@ -2037,7 +2037,16 @@ LF_ONCE_H void atomFqFfn(const AtomFq& fq, const std::string& B, const AtomBlock
     affn90::fq::tu_launchFfnQkv(p, fresh, STREAM, pdlOn());
   } else {
     p.act = act; p.act16Out = act16Out;
+#if LF_ORBIT_DEC90
+    if (affn90::orbitDec.stride) {
+      p.orbitUpd = affn90::orbitDec.upd; p.orbitMask = affn90::orbitDec.mask;
+      p.orbitScale = affn90::orbitDec.scale; p.orbitOffset = affn90::orbitDec.offset;
+      p.orbitWp = affn90::orbitDec.wp;
+    }
+    affn90::fq::tu_launchFfnLast(p, fresh, STREAM, pdlOn(), affn90::orbitDec.stride, &affn90::orbitDec.launched);
+#else
     affn90::fq::tu_launchFfnLast(p, fresh, STREAM, pdlOn());
+#endif
   }
 }
 #else

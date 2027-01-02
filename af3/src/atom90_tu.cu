@@ -269,8 +269,19 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
   else           atomQkv90LnK<false><<<(unsigned)((A + 63) / 64), 512, Q4LN_SMEM, STREAM>>>(p);
 }
 
-void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool noResidual, bool attOutNonNull, bool fresh, cudaStream_t stream, bool usePdl) {
+void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool noResidual, bool attOutNonNull, bool fresh, cudaStream_t stream, bool usePdl
+#if LF_ORBIT_DEC90
+                    , int orbitStride, bool* orbitLaunched
+#endif
+) {
   gStream = stream; gPdl = usePdl;
+#if LF_ORBIT_DEC90
+  if (orbitLaunched) *orbitLaunched = false;
+  if (orbitStride != 0 && orbitStride != 4) {
+    fprintf(stderr, "tu_launchFfnLn: unsupported orbitStride %d\n", orbitStride);
+    exit(1);
+  }
+#endif
   const int device = atomDevice();
   // Both callers set cond16 through atomC16Capable, whose atomC16Mode requires --approx.
   // That same process setting enables haccAllowed(). Only QKV masks it on retry.
@@ -333,6 +344,17 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
             CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true,  true, true,  true, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
             CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true,  true, true,  true, true,  true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
           }
+#if LF_ORBIT_DEC90
+          if constexpr (NA == 96) {
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, false, false, true, false, false, false, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, false, false, true, false, true,  false, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, false, false, true, true,  true,  false, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
+          } else {
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, true,  true,  true, false, false, false, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, true,  true,  true, false, true,  false, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, true,  true,  true, true,  true,  false, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
+          }
+#endif
 #else
           CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0S::SMEM));
           CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
@@ -371,6 +393,17 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
             CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true,  true, true,  true, true,  true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0R::SMEM));
             CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true,  true, true,  true, true,  true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
           }
+#if LF_ORBIT_DEC90
+          if constexpr (NA == 96) {
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, false, false, true, false, false, false, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, false, false, true, false, true,  false, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, false, false, true, true,  true,  false, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
+          } else {
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, true,  true,  true, false, false, false, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, true,  true,  true, false, true,  false, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, true,  true,  true, true,  true,  false, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
+          }
+#endif
 #endif
           attrTDevice = device;
         }
@@ -399,6 +432,31 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
 #endif
         if (!noResidual) {
           const bool isS5 = s5Env && q1 > 0 && A == 5 * q1;
+#if LF_ORBIT_DEC90
+          const bool orbitOk = orbitStride == 4 && hasTr2 && isS5 && !p.out && !p.actOut16 && !p.act16Out &&
+                               p.orbitUpd && p.orbitMask && p.orbitScale && p.orbitWp;
+          if (orbitOk) {
+            if constexpr (NA == 80) {
+              if (fullEnv && ((A % NA) == 0) && (q1 >= NA / 8)) {
+                auto kr = haccEnv ? (p.cond16 ? atomFfn90LnTK<true, NA, false, true, true, true, true, true,  true,  false, 4>
+                                              : atomFfn90LnTK<true, NA, false, true, true, true, true, false, true,  false, 4>)
+                                  : atomFfn90LnTK<true, NA, false, true, true, true, true, false, false, false, 4>;
+                if (pdl && !fresh) pdlLaunch(kr, dim3(gridT), dim3(384), L1R::SMEM, p);
+                else kr<<<gridT, 384, L1R::SMEM, STREAM>>>(p);
+                if (orbitLaunched) *orbitLaunched = true;
+                return;
+              }
+            } else {
+              auto ks = haccEnv ? (p.cond16 ? atomFfn90LnTK<true, NA, false, true, false, false, true, true,  true,  false, 4>
+                                            : atomFfn90LnTK<true, NA, false, true, false, false, true, false, true,  false, 4>)
+                                : atomFfn90LnTK<true, NA, false, true, false, false, true, false, false, false, 4>;
+              if (pdl && !fresh) pdlLaunch(ks, dim3(gridT), dim3(384), L1S::SMEM, p);
+              else ks<<<gridT, 384, L1S::SMEM, STREAM>>>(p);
+              if (orbitLaunched) *orbitLaunched = true;
+              return;
+            }
+          }
+#endif
 #if LF_ATOM90_PRUNE_DEAD
           if constexpr (NA == 80) {
             const bool useFull = fullEnv && ((A % NA) == 0) && (q1 >= NA / 8);
@@ -599,8 +657,19 @@ void tu_launchQkvLnE8(const e8::QkvLnE8Params& p, int A, int q1, bool preNormed,
   }
 }
 
-void tu_launchFfnLnE8(const e8::LnE8Params& p, int A, int q1, bool hasTr2, bool fresh, cudaStream_t stream, bool usePdl) {
+void tu_launchFfnLnE8(const e8::LnE8Params& p, int A, int q1, bool hasTr2, bool fresh, cudaStream_t stream, bool usePdl
+#if LF_ORBIT_DEC90
+                      , int orbitStride, bool* orbitLaunched
+#endif
+) {
   gStream = stream; gPdl = usePdl;
+#if LF_ORBIT_DEC90
+  if (orbitLaunched) *orbitLaunched = false;
+  if (orbitStride != 0 && orbitStride != 4) {
+    fprintf(stderr, "tu_launchFfnLnE8: unsupported orbitStride %d\n", orbitStride);
+    exit(1);
+  }
+#endif
   const int device = atomDevice();
   static const bool pdl = true;
   static const bool s5Env = true;
@@ -617,6 +686,10 @@ void tu_launchFfnLnE8(const e8::LnE8Params& p, int A, int q1, bool hasTr2, bool 
     CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<true,  false, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_1));
     CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<true,  false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_0));
     CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<true,  false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_0));
+#if LF_ORBIT_DEC90
+    CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<true,  true,  true,  false, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_0));
+    CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<true,  false, true,  false, 4>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_0));
+#endif
 #if !LF_ATOM90_PRUNE_DEAD
     CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<false, true,  true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
     CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<false, true,  true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_0));
@@ -635,6 +708,15 @@ void tu_launchFfnLnE8(const e8::LnE8Params& p, int A, int q1, bool hasTr2, bool 
   };
   if (hasTr2) {
     if (isS5) {
+#if LF_ORBIT_DEC90
+      if (orbitStride == 4 && !p.cond16 && !p.actOut16 && !p.act16Out &&
+          p.orbitUpd && p.orbitMask && p.orbitScale && p.orbitWp) {
+        if (isFull) run(e8::atomFfn90LnE8K<true, true,  true, false, 4>, SM1_0);
+        else        run(e8::atomFfn90LnE8K<true, false, true, false, 4>, SM1_0);
+        if (orbitLaunched) *orbitLaunched = true;
+        return;
+      }
+#endif
       if (isFull) { if (p.cond16) run(e8::atomFfn90LnE8K<true, true, true, true>, SM1_1);  else run(e8::atomFfn90LnE8K<true, true, true, false>, SM1_0); }
       else        { if (p.cond16) run(e8::atomFfn90LnE8K<true, false, true, true>, SM1_1); else run(e8::atomFfn90LnE8K<true, false, true, false>, SM1_0); }
     } else {
