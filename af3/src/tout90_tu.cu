@@ -412,6 +412,33 @@ void tu_launchToutTin16_3(const ParamsTT16_3& p, bool hacc, unsigned grid, cudaS
 #endif
 }
 
+#if !LF_AF2_ONLY_ON && LF_TT8H_DZ
+// The calling grid's sms may have been set by a different GPU. Keep both
+// the routing decision and the dynamic-smem attribute tied to this device.
+struct TT8HDzDevice {
+  int ordinal = -1, sms = 0;
+  bool eligible = false, attr = false;
+  bool ready() {
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    if (dev == ordinal) return eligible;
+    int count = 0, sharedTables = 0;
+    if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        (tt8hDzAuto && count == 132 &&
+         cudaDeviceGetAttribute(&sharedTables, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess)) {
+      cudaGetLastError();
+      return false;
+    }
+    ordinal = dev;
+    sms = count;
+    attr = false;
+    // The unbuffered form wins on GH200. An explicit DZ=1 keeps all
+    // Hopper variants available for comparisons at the original cutoff.
+    eligible = !tt8hDzAuto || (count == 132 && !sharedTables);
+    return eligible;
+  }
+};
+#endif
 void tu_launchToutTin8H(int prodMode, const ParamsTT8H& p, int sms, cudaStream_t stream, bool usePdl) {
 #if LF_AF2_ONLY_ON
   (void)prodMode; (void)p; (void)sms; (void)stream; (void)usePdl;
@@ -419,12 +446,12 @@ void tu_launchToutTin8H(int prodMode, const ParamsTT8H& p, int sms, cudaStream_t
   std::exit(1);
 #else
 #if LF_TT8H_DZ
-  if (prodMode == 2 && p.L >= 500) {
+  static thread_local TT8HDzDevice device;
+  if (prodMode == 2 && p.L >= 500 && device.ready()) {
     using LY = LayTT8HImpl<true>;
-    const dim3 grid((unsigned)std::min((p.tiles + LY::R - 1) / LY::R, sms));
-    static LF_TLS bool attr = false;
+    const dim3 grid((unsigned)std::min((p.tiles + LY::R - 1) / LY::R, device.sms));
     auto fn = toutHotK<FTT8HDz<2>>();
-    lf_tu::setSmemOnce(fn, attr, (size_t)LY::SMEM, "tout90::toutgTin90K8H<2,DZ>");
+    lf_tu::setSmemOnce(fn, device.attr, (size_t)LY::SMEM, "tout90::toutgTin90K8H<2,DZ>");
     lf_tu::launchPdl(fn, grid, dim3(LY::NTHR), (size_t)LY::SMEM, stream, usePdl, p);
     return;
   }

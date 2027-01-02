@@ -143,7 +143,10 @@ __device__ __forceinline__ void tt8Prod128E8(uint32_t (&acc)[32], const uint32_t
 // warpgroups each prefetch the next pair while using the current one.
 // Double-buffering the outputs (#776) remains independently selectable.
 #ifndef LF_TT8H_DZ
-#define LF_TT8H_DZ 0
+#define LF_TT8H_DZ 1
+inline constexpr bool tt8hDzAuto = true;
+#else
+inline constexpr bool tt8hDzAuto = false;
 #endif
 #if LF_TT8H_DZ != 0 && LF_TT8H_DZ != 1
 #error "LF_TT8H_DZ must be 0 or 1"
