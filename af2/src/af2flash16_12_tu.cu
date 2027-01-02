@@ -1320,15 +1320,17 @@ bool readyRr6(int cc) {
   if (cc != 120) return false;
   RelaxedCaptureGuardRr6 guard;
   if (!guard.active) return false;
-  int dev = 0, major = 0, minor = 0, maxSmem = 0;
+  int dev = 0, major = 0, minor = 0, maxSmem = 0, sms = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
   if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
-      cudaDeviceGetAttribute(&maxSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+      cudaDeviceGetAttribute(&maxSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
   if (major * 10 + minor != 120) return false;
+  if (LF_AF2_FLASH16_RR6_SM12 == 1 && sms < 188) return false;
   if ((size_t)maxSmem < SMEM_BIAS_6) return false;
   if (!prepRr6Kernel(af2Flash16_12Rr6K<half, false>) ||
       !prepRr6Kernel(af2Flash16_12Rr6K<half, true>) ||
