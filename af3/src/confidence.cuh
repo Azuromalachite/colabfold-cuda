@@ -33,6 +33,7 @@ inline bool confidenceGpuTm(int n) { return LF_CONF_TM_GPU && n > 0 && n <= 1638
 // extra ipTM needs row reduction on the device, even when deferral is enabled.
 inline bool confidenceDeferChai(int n) { return LF_CHAI1_CONF_DEFER && confidenceGpuTm(n); }
 
+#if LF_BODY_H
 namespace gout90 {
 LF_H90_LAUNCH(void tu_launchPaeFused90(const void* pair, const half* wKm, const float* gm, const float* bt, const float* mask,
                          const float* centres, const float* perBin, const int* chainOf, const float* tables,
@@ -320,7 +321,10 @@ __global__ void expectationK(const float* logits, float* out, const float* mask,
 ;
 #endif
 
+#endif
+
 inline LF_TLS bool CONF_HALF = false;   // the head's four pairformer blocks in f16
+#if LF_BODY_H
 // rf3's parameter-free LayerNorm over a WHOLE tensor, real rows only (mask per row), the mean
 // and variance over `vendorWidth` columns (wider than C: the extra ones zero, each adding mean^2).
 // Deterministic: per-block partials, then one block sums them in order.
@@ -580,7 +584,9 @@ __global__ void interChainLogitsK(float* logits, const float* inter, const int* 
 // caller that runs one fold's samples back to back sets CONF_REUSE around them and clears CONF_HELD before the first, and the
 // first sample's are kept for the rest - only in a private buffer (no shared slot) and never under rf3's global norm, whose
 // target_feat is renormalised a call (merge review R52)
+#endif
 inline LF_TLS bool CONF_REUSE = false, CONF_HELD = false;
+#if LF_BODY_H
 inline bool confHold(const char* name, size_t bytes) {
   return CONF_REUSE && !M.flag("trunk.dialect.confidenceGlobalNorm") && !sharedFamily(name, bytes);
 }
@@ -696,6 +702,7 @@ inline void boltz2ReembedRows(float* base, float* single, const void* trunkRows,
 // tmTerm: AlphaFold 3's INTERFACE TM term (tmChainK) - what the chain-level scores are reduced from (writeConfidences);
 // ptm and iptm are reduced, in the head, from the global one. ptmRna: Nucleo's pTM over the RNA tokens (NaN: not this
 // model's, or no RNA)
+#endif
 struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPlddt = NAN, ptm = NAN, iptm = NAN, ptmRna = NAN; };
 
 // ---------------------------------------------------------------- helixfold3's head (colabfold-jax _helixfold3_embed)
@@ -705,6 +712,7 @@ struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPl
 inline LF_TLS const float* HF3_CONF_POSITIONS = nullptr;
 inline LF_TLS const float* HF3_CONF_AUGMENT = nullptr;      // R row-major (3x3) then t (3)
 inline LF_TLS uint64_t HF3_CONF_SEED = 0;
+#if LF_BODY_H
 // pair += right_i + left_j + (W[bin] + b): bin the count of 0, .5, ..., 21.5 that d_ij (the tokens' centre atoms, +1e-8
 // under the root) exceeds, over every pair, masked or not
 template <class PT = float>
@@ -1178,6 +1186,7 @@ inline void confidenceTmFromRows(ConfidenceOut& out, const double* mean, const u
 }
 #endif
 
+#endif
 // (opus-55-opt-h100) deferred results: with CONF_DEFER set, confidenceHead queues its results' copies into this slot's
 // pinned memory and returns at once; confidenceFinish waits for them and does the host part. af3.cu queues the next
 // sample's head before it finishes this one, so the host's scoring of a sample runs beside the next one's GPU work
@@ -1211,6 +1220,7 @@ struct ConfDeferred {
 };
 inline LF_TLS ConfDeferred* CONF_DEFER = nullptr;
 inline LF_TLS const float* CONF_PLDDT_DEV = nullptr;
+#if LF_BODY_H
 // pLDDT off the head's single (and its mean over real atoms); headNorm the head's LayerNorm-or-none
 template <class HN>
 inline void confidencePlddt(ConfidenceOut& out, const float* single, int n, int Cs, HN&& headNorm) {
@@ -1972,6 +1982,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   releaseTight();
   return out;
 }
+#endif
 
 // (a slot's results are on the host once its event has fired; its PAE plane and its chain TM term, [n][n] each, as
 // confidenceFinish copies them out - af3.cu's sample thread renders the file's text and reduces the summary's chain
@@ -1986,7 +1997,9 @@ inline const float* confidenceChainTerm(const ConfDeferred& d) { return d.pin + 
 #endif
 // confidenceFinish in its two parts: the per-atom pLDDT first - all a structure file needs of the head, so af3.cu starts
 // the sample's structure on it - then the pair planes and the TM scores
-inline void confidenceFinishPlddt(ConfDeferred& d, ConfidenceOut& out) {
+LF_ONCE_H void confidenceFinishPlddt(ConfDeferred& d, ConfidenceOut& out)
+#if LF_BODY_H
+{
   CK(cudaEventSynchronize(d.ev));
 #if LF_CONF_TM_GPU
   const size_t p = d.pairs, nMat = (d.hasPde ? 4 : 3) - (d.gpuTm ? 1 : 0);
@@ -1996,7 +2009,12 @@ inline void confidenceFinishPlddt(ConfDeferred& d, ConfidenceOut& out) {
   out.plddt.assign(d.pin + nMat * p, d.pin + nMat * p + d.plddtN);
   finishConfidencePlddt(out, d.n, d.dense);
 }
-inline void confidenceFinishPairs(ConfDeferred& d, ConfidenceOut& out) {
+#else
+;
+#endif
+LF_ONCE_H void confidenceFinishPairs(ConfDeferred& d, ConfidenceOut& out)
+#if LF_BODY_H
+{
   const size_t p = d.pairs;
 #if LF_CONF_TM_GPU
   if (d.gpuTm) {
@@ -2046,6 +2064,9 @@ inline void confidenceFinishPairs(ConfDeferred& d, ConfidenceOut& out) {
     confidenceTm(out, d.pin, chain(), d.seqMask, d.n, d.hostSeq);
   }
 }
+#else
+;
+#endif
 inline ConfidenceOut confidenceFinish(ConfDeferred& d) {
   ConfidenceOut out;
   confidenceFinishPlddt(d, out);
@@ -2064,6 +2085,7 @@ inline bool confidenceShardable() {
   return !(M.flag("trunk.dialect.confidenceGlobalNorm") || M.flag("trunk.dialect.chaiConfidence") || !CONF_HALF || M.flag(P + ".hf3") ||
            (hasW(P + ".interHalfDistanceLogits") && !M.flag("trunk.dialect.preSymmetrisedPde")));
 }
+#if LF_BODY_H
 inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int rowsHere, const float* trunkSingle,
                                        const float* targetFeat, const float* pseudoBeta, const float* seqMask,
                                        const float* pairMask, int n, bool consume = false, bool needPde = true) {
@@ -2240,3 +2262,4 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   mg::release({ "sh.cz", "sh.c." });       // (collective: the next sample's head makes its own)
   return out;
 }
+#endif

@@ -50,6 +50,7 @@ inline void swapBatch() {
   for (size_t i = 0; i < k; ++i) if (!(sm[i] > 0)) { MASK_ALL_ONES = false; break; }
 }
 
+#if LF_BODY_H
 // a structural-stage seam against oracle.structural.stages.<name>, whose token axis the reference
 // pads (160 for 6MRR's 130): the first `rows` rows (and, for a [N][N] matrix, columns) compared
 inline void structuralTap(const char* name, const float* d, int rows, int cols, bool square = false) {
@@ -61,6 +62,7 @@ inline void structuralTap(const char* name, const float* d, int rows, int cols, 
     for (int j = 0; j < (square ? rows : cols); ++j) theirs.push_back(M.f(k)[(size_t)i * (square ? N : cols) + j]);
   printf("  %-24s relRMS %.3e  (%d of the oracle's %d tokens)\n", name, relRms(mine.data(), theirs.data(), mine.size()), rows, N);
 }
+#endif
 struct Structural {
   int n = 0;
   float *single = nullptr, *pair = nullptr, *targetFeat = nullptr, *bias = nullptr;
@@ -68,6 +70,7 @@ struct Structural {
   bool pair16 = false;          // `pair` bf16 (the fast path), its readers told so: the refiner's PAIR16, prepareDiffusion
 };
 
+#if LF_BODY_H
 // targetFeat[parent] + role embedding (the expander's s_inputs), or the parent's single
 __global__ void gatherParentK(const float* src, const int* parent, const int* role, const float* roleEmb, float* out,
                               int n, int C)
@@ -585,9 +588,11 @@ __global__ void ddePairDistK(const float* coords, float* distOut, int* binOut, i
 // Enable BF16 (PAIR16) OpenDDE confidence pairformer by default on bf16Tensor() GPUs (sm_80..sm_120a;
 // verified 0.000 A CA/Lig RMSD, pLDDT +/-0.01, pTM/ipTM +/-0.000, LF_SCRATCH_PROOF=2 PASS on A100 & A30).
 // Compile with -DLF_DDE_CONF_P16=0 to restore FP32 ddeConfidence pair.
+#endif
 #ifndef LF_DDE_CONF_P16
 #define LF_DDE_CONF_P16 1
 #endif
+#if LF_BODY_H
 template <class SrcT, class DstT>
 __global__ void ddePairInitFromK(float* dstPair, const float* srcPair,
                                  const float* __restrict__ s1, const float* __restrict__ s2,
@@ -671,7 +676,9 @@ __global__ void slotMajorK(const float* w, float* out, int slots, int C, int bin
 // from `tmTokens`, the residue count pTM is reported over) and AF3's interface one (tmChainK: d0 from the residue
 // tokens of the pair's chains, each structural token in its parent residue's chain) - af3.cu gathers both to the
 // residue pairs, as af3-any-model gathers the logits before tmscore_adjusted_pae
+#endif
 struct DdeConfidence { std::vector<float> plddt, pae, pde, tmTerm, tmChain; };
+#if LF_BODY_H
 inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refinedSingle, const float* sInputs,
                                    const float* coords, const float* seqMask, const float* pairMask, const float* bias,
                                    int n, int dense, int tmTokens, bool consume = false, bool residueTokens = false,
@@ -864,3 +871,4 @@ inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refine
   CK(cudaStreamSynchronize(STREAM));
   return out;
 }
+#endif

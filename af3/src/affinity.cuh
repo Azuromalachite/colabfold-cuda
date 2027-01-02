@@ -17,6 +17,7 @@
 struct AffinityOut { float value = 0, logit = 0, prob = 0; };
 struct AffinityResult { AffinityOut m1, m2; float value = 0, prob = 0; };
 
+#if LF_BODY_H
 // how many of the edges a pair's distance is past: torch's (d.unsqueeze(-1) > boundaries).sum(-1)
 __global__ void affinityBinK(const float* xyz, int n, const float* edges, int ne, int* bins)
 #if LF_OWN(0)
@@ -132,7 +133,9 @@ __global__ void affinityBiasK(float* y, const float* b, int n, bool relu)
 ;
 #endif
 
+#endif
 using AffinityTap = std::function<void(const std::string&, const float*, size_t)>;
+#if LF_BODY_H
 
 inline void affinityRequire(const std::string& P) {
   auto need = [](const std::string& k) { if (!hasW(k)) lfFailStreamJob("affinity: missing weight " + k); };
@@ -236,6 +239,7 @@ inline AffinityOut affinityModule(const float* trunkPair, const float* sInputs, 
   releaseScratch({ "aff." });
   return out;
 }
+#endif
 
 // The head's s_inputs: Boltz's input embedder with affinity=True (trunkv2.py InputEmbedder), which differs from the
 // trunk's only in its profile term - msa_profile_encoding([profile_affinity, deletion_mean_affinity]), a bias-free
@@ -258,6 +262,7 @@ __global__ void affinityInputsK(float* s, const float* profile, const float* del
 ;
 #endif
 
+#if LF_BODY_H
 // Both ensembles, averaged as boltz2.py averages them (pred_value, and the probabilities - not the logits).
 inline AffinityResult affinityHead(const float* trunkPair, const float* sInputs, const float* rep, const float* binder,
                                    const float* receptor, int n, const AffinityTap& tap = {}) {
@@ -273,3 +278,4 @@ inline AffinityResult affinityHead(const float* trunkPair, const float* sInputs,
   pages::trim();
   return r;
 }
+#endif
