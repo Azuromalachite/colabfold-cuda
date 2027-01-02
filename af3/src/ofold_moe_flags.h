@@ -23,6 +23,12 @@
 #if LF_OFOLD_MOE_ZEROYBH_MAXPAGE < 1024
 #error "LF_OFOLD_MOE_ZEROYBH_MAXPAGE must be >= 1024"
 #endif
+#ifndef LF_OFOLD_MOE_ZEROYBH_Q15_65504
+#define LF_OFOLD_MOE_ZEROYBH_Q15_65504 0
+#endif
+#if LF_OFOLD_MOE_ZEROYBH_Q15_65504 < 0 || LF_OFOLD_MOE_ZEROYBH_Q15_65504 > 1
+#error "LF_OFOLD_MOE_ZEROYBH_Q15_65504 must be 0 or 1"
+#endif
 // OFold kernel shard ownership: 0 = ofold_driver_tu.cu, 8 = kshard8_tu.cu (ofold_pairfuse80.cuh),
 // 9 = kshard9_tu.cu (ofold_lin80.cuh + ofold_moe*.cuh). Undefined (standalone consumers) owns all.
 #ifdef LF_OFOLD_SHARD

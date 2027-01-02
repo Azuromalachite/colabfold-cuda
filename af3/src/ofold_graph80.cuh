@@ -133,6 +133,9 @@ inline uint64_t weightIdentityTag() {
 #endif
 #if LF_OFOLD_MOE_ZEROYBH
   tag ^= (((uint64_t)LF_OFOLD_MOE_ZEROYBH << 32) | (uint64_t)LF_OFOLD_MOE_ZEROYBH_MAXPAGE) * 0x6a09e667f3bcc909ull;
+#if LF_OFOLD_MOE_ZEROYBH_Q15_65504
+  tag ^= 0xbb67ae8584caa73bull;
+#endif
 #endif
   return tag;
 }
