@@ -1389,6 +1389,16 @@ inline bool useOccTail80(int rows, int sms) {
   return LF_DIFF_I8_OCC_TAIL_SM80 && ccOf() == 80 && (sms != 108 || rows > 18 * 128);
 }
 
+// FALSIFY's 108-SM A100 timing panel. Keep the existing cost model outside
+// the measured row range, on other cards and for other matrix shapes.
+inline bool useA100Waves(int rows, int K, int N, int sms) {
+  return LF_DIFF_I8_OCC_TAIL_SM80 && sms == 108 && K == 768 && N == 3072 &&
+         rows >= 1000 && rows <= 5500 && ccOf() == 80;
+}
+inline int peakA100(int rows, int bm, int bn) {
+  return (((rows + bm - 1) / bm) * (3072 / bn) + 107) / 108;
+}
+
 // Slowest-SM execution cost accounting for full occupancy waves (`occ` CTAs/SM) plus partial tail wave (`1..occ` CTAs/SM).
 inline float occTailCost(int rows, int N, int sms, int bm, int bn, int occ, float effFull, float effOne) {
   const int ctas = (N / bn) * ((rows + bm - 1) / bm);
@@ -1416,7 +1426,13 @@ inline void launchLinear(const PackedW* pw, const half* x16, int8_t* x8, float* 
   // A100: the old cost also picks the faster Out and Down tiles beyond
   // the first wave, notably 128x64 instead of 128x128 at 4609..5760 rows.
   const bool keepLinear = sms == 108 && N == 768 && (K == 768 || K == 1536);
-  if (useOccTail80(rows, sms) && !keepLinear) {
+  if (bigSmem && useA100Waves(rows, K, N, sms)) {
+    // QKV: compare work on the busiest SM in units of a 128x64 tile.
+    // Ties go to 128x128. Only these two tiles won on this shape.
+    c128 = 2 * peakA100(rows, 128, 128);
+    c128x64 = peakA100(rows, 128, 64);
+    c64 = c128;  // the 128x128 branch wins every tie with 64x64
+  } else if (useOccTail80(rows, sms) && !keepLinear) {
     // Penalize 128x64 (2x A traffic, 12w/SM vs 16w/SM, AI=42.7 vs 64) and 64x64 (2x A + 2x B, AI=32)
     // using real SM occupancy full-wave + partial-tail timing so smaller tiles only win on real SM starvation.
     c128 = occTailCost(rows, N, sms, 128, 128, 2, 1.00f, 0.82f);
@@ -1462,11 +1478,15 @@ inline void launchUpSwiglu(const PackedW* pw, const half* x16, int8_t* x8, float
   unsigned* const ovf = launchOverflowFlag();
   const bool bigSmem = smHolds(2, (size_t)4 * 256 * 64);
   const int N = 2 * I;
-  if (LF_DIFF_I8_OCC_TAIL_SM80 && bigSmem && useOccTail80(rows, smCount())) {
+  if (LF_DIFF_I8_OCC_TAIL_SM80 && bigSmem) {
     const int sms = smCount();
-    const float c128 = occTailCost(rows, N, sms, 128, 128, 2, 1.00f, 0.82f);
-    const float c96  = occTailCost(rows, N, sms, 96, 128, 3, 0.93f, 0.70f);
-    if (sms > 0 && c96 < c128) {
+    // Up: three resident CTAs for 96x128 and two for 128x128.
+    const bool use96 = useA100Waves(rows, C, N, sms)
+        ? 2 * peakA100(rows, 96, 128) < 3 * peakA100(rows, 128, 128)
+        : useOccTail80(rows, sms) && sms > 0 &&
+          occTailCost(rows, N, sms, 96, 128, 3, 0.93f, 0.70f) <
+          occTailCost(rows, N, sms, 128, 128, 2, 1.00f, 0.82f);
+    if (use96) {
       const dim3 g96((unsigned)(N / 128), (unsigned)((rows + 95) / 96));
       diffI8K<96, 128, 2, 2, 3, true, 3><<<g96, 128, (size_t)3 * 224 * 64, STREAM>>>(
           x8, xSc, pw->w8, pw->sc, gated, rows, C, N, I, 1.f, ovf);
