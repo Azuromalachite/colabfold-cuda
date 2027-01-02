@@ -8,6 +8,7 @@
 #ifndef LF_GG_E8_F32
 #define LF_GG_E8_F32 0
 #endif
+#include "af2_only.h"
 #include "h90_api.h"
 #include "kshard.h"
 #include "tu_common.cuh"

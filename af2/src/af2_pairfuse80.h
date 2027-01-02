@@ -3,6 +3,7 @@
 // and keeps Hopper sm_90a device SASS 100% bit-identical.
 // Compile with --define=LF_AF2_PAIRFUSE80=0 to disable cleanly.
 #pragma once
+#include "../../af3/src/omitted_unit.h"
 #include <cstddef>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -30,7 +31,7 @@ constexpr size_t SMEM_TOUT_GIN   = 32768; // 32.0 KB (3 blk/SM)
 constexpr size_t SMEM_GOUT_GIN   = 32768; // 32.0 KB (3 blk/SM)
 constexpr size_t SMEM_GOUT_TRANS = 32768; // 32.0 KB = 16 KB Zmid + 2 * 8 KB ReLU stages (3 blk/SM)
 
-#if LF_AF2_PAIRFUSE80
+#if LF_AF2_PAIRFUSE80 && !defined(LF_BUILD_NO_SM8X_120)
 bool ready();
 #if LF_AF2_PAIRFUSE80_EXT
 int readyExtensions(int cc, int requested);
@@ -62,6 +63,34 @@ void launchGoutTrans(const half* gathered, const half* Wout, const float* ob,
                      const float* lnScale, const float* lnOffset,
                      const half* W1t, const float* b1, const half* W2, const float* b2,
                      int n, size_t r0Chunk, size_t rowsChunk, int I, cudaStream_t stream);
+#elif LF_AF2_PAIRFUSE80
+inline bool ready() { return false; }
+#if LF_AF2_PAIRFUSE80_EXT
+inline int readyExtensions(int, int) { return 0; }
+#endif
+inline void launchToutTin(const __nv_bfloat16*, const float*, const float*,
+                          const half*, const float*, half*, float*,
+                          const float*, const float*, const float*,
+                          const half*, const float*,
+                          __nv_bfloat16*, __nv_bfloat16*,
+                          int, int, size_t, cudaStream_t) { lfOmittedUnit("launchToutTin"); }
+inline void launchToutGin(const __nv_bfloat16*, const float*, const float*,
+                          const half*, const float*, const half*, float*,
+                          const float*, const float*,
+                          const half*, const half*, const float*,
+                          half*, half*,
+                          int, int, size_t, int, int, cudaStream_t) { lfOmittedUnit("launchToutGin"); }
+inline void launchGoutGin(const half*, const half*, const float*,
+                          float*,
+                          const float*, const float*,
+                          const half*, const half*, const float*,
+                          half*, half*,
+                          int, int, int, bool, cudaStream_t) { lfOmittedUnit("launchGoutGin"); }
+inline void launchGoutTrans(const half*, const half*, const float*,
+                            float*,
+                            const float*, const float*,
+                            const half*, const float*, const half*, const float*,
+                            int, size_t, size_t, int, cudaStream_t) { lfOmittedUnit("launchGoutTrans"); }
 #else
 inline bool ready() { return false; }
 #endif

@@ -189,7 +189,7 @@ inline size_t metaBytes(int n, size_t rows, int heads, int nkKeep) {
   return layout(n, rows, heads, nkKeep).totalBytes;
 }
 
-#if LF_AF2_SP80
+#if LF_AF2_SP80 && !defined(LF_BUILD_NO_SM8X)
 static_assert(LF_AF2_SP80_MIN_N >= 128 && LF_AF2_SP80_MIN_N <= MAX_N,
               "LF_AF2_SP80_MIN_N must be in [128, 4096]");
 static_assert(LF_AF2_SP80_MAX_N >= LF_AF2_SP80_MIN_N && LF_AF2_SP80_MAX_N <= MAX_N,

@@ -15,6 +15,7 @@
 #if (LF_AF2_TRIOUT12_8X) < 0 || (LF_AF2_TRIOUT12_8X) > 7
 #error "LF_AF2_TRIOUT12_8X must be in [0, 7]"
 #endif
+#include "../../af3/src/omitted_unit.h"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -32,11 +33,14 @@ constexpr size_t SMEM = (size_t)128 * 72 * 2 + (size_t)2 * 64 * 4 + (size_t)2 * 
                                    ((arch) == 860 && ((LF_AF2_TRIOUT12_8X) & 2)) || \
                                    ((arch) == 800 && ((LF_AF2_TRIOUT12_8X) & 4)))
 #if LF_AF2_TRIOUT12_8X
-bool ready8x(int dev, int cc);
 // Keep the original launcher ABI when the opt-in kernels are disabled.
 #define AF2TRIOUT12_FLAG(value) , value
 #else
 #define AF2TRIOUT12_FLAG(value)
+#endif
+#if !defined(LF_BUILD_NO_SM8X_120)
+#if LF_AF2_TRIOUT12_8X
+bool ready8x(int dev, int cc);
 #endif
 bool ready();
 void launchF8(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
@@ -45,5 +49,17 @@ void launchF8(const __nv_bfloat16* prod, const float* cnScale, const float* cnOf
 void launchF16(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
                const half* Wout32, const half* t2, __nv_bfloat16* pair,
                int L, int Lp, const float* ob, cudaStream_t stream AF2TRIOUT12_FLAG(unsigned* overflow));
+#else
+#if LF_AF2_TRIOUT12_8X
+inline bool ready8x(int, int) { return false; }
+#endif
+inline bool ready() { return false; }
+inline void launchF8(const __nv_bfloat16*, const float*, const float*,
+                     const half*, const __nv_fp8_e4m3*, __nv_bfloat16*,
+                     int, int, const float*, cudaStream_t AF2TRIOUT12_FLAG(unsigned*)) { lfOmittedUnit("launchF8"); }
+inline void launchF16(const __nv_bfloat16*, const float*, const float*,
+                      const half*, const half*, __nv_bfloat16*,
+                      int, int, const float*, cudaStream_t AF2TRIOUT12_FLAG(unsigned*)) { lfOmittedUnit("launchF16"); }
+#endif
 #endif
 }  // namespace af2triout12

@@ -5037,8 +5037,12 @@ void launchStreamRows8_4x4TU(const Params& p, int sms, int last, bool rowHeads, 
   }
   if (needV8t) {
     if (wantE5) {
+#if LF_FL8_PV8_E5 != 0
       if (last <= 32 && pr.spBuf != nullptr) { run8_4x4L32E1(pr, sms, stream, usePdl); }
       else                                   { run8_4x4L16E1(pr, sms, stream, usePdl); }
+#else
+      run8_4x4L16E1(pr, sms, stream, usePdl);
+#endif
     } else if (last <= 32) {
       run8_4x4L48E1(pr, sms, stream, usePdl);
     } else {

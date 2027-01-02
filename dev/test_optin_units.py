@@ -56,5 +56,14 @@ class OptionalUnits(unittest.TestCase):
             self.assertFalse(dormant(self.unit, set()))
 
 
+    def test_repo_units(self):
+        repo = Path(__file__).resolve().parent.parent
+        triprod = repo / 'af3' / 'src' / 'triprod8w12_tu.cu'
+        self.assertTrue(dormant(triprod, set()))
+        self.assertFalse(dormant(triprod, {'LF_TRIPROD8_WIDE'}))
+        af2_dormant = {u.name for u in (repo / 'af2' / 'src').glob('*_tu.cu') if dormant(u, set())}
+        self.assertTrue({'af2_msa8_12_tu.cu', 'af2opm12_tu.cu', 'tc5af2tri_tu.cu'}.issubset(af2_dormant))
+
+
 if __name__ == '__main__':
     unittest.main()

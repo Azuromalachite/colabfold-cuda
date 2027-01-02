@@ -746,7 +746,19 @@ static inline float gated4x4VScale(int n, int heads, int D) {
 #ifndef LF_FL64_2X2_ROT
 #define LF_FL64_2X2_ROT 1
 #endif
+#if LF_AF2_ONLY_ON
 #if LF_FL64_SEER_H8
+inline cudaError_t launchStream64x2x2TU(const Params&, bool, bool, int, cudaStream_t, bool) {
+  fprintf(stderr, "fl90: D=64 2x2 attention unavailable in LF_AF2_ONLY\n");
+  exit(1);
+}
+#else
+inline void launchStream64x2x2TU(const Params&, bool, bool, int, cudaStream_t, bool) {
+  fprintf(stderr, "fl90: D=64 2x2 attention unavailable in LF_AF2_ONLY\n");
+  exit(1);
+}
+#endif
+#elif LF_FL64_SEER_H8
 cudaError_t launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStream_t stream, bool usePdl);
 #else
 void launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStream_t stream, bool usePdl);
@@ -4257,12 +4269,27 @@ void tu_run32(bool bf16Out, const half* qkvg, const half* bias, int stride, void
               const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx, size_t irs = 0, size_t ips = 0, unsigned* pvOvf = nullptr);
 void tu_run16(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
               const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf = nullptr);
+#if LF_AF2_ONLY_ON
+inline void tu_run64(bool, const half*, const half*, int, void*, int, int, size_t, float,
+                     const float*, size_t, size_t, cudaStream_t, bool, bool, unsigned* = nullptr) {
+  fprintf(stderr, "fl90: D=64 attention unavailable in LF_AF2_ONLY\n");
+  exit(1);
+}
+void tu_runGated8_32(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
+                     size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf = nullptr);
+inline void tu_runGated8_64(const half*, const half*, int, uint8_t*, int, int, size_t, float,
+                            size_t, size_t, float, cudaStream_t, bool, bool, unsigned* = nullptr) {
+  fprintf(stderr, "fl90: D=64 gated attention unavailable in LF_AF2_ONLY\n");
+  exit(1);
+}
+#else
 void tu_run64(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
               const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf = nullptr);
 void tu_runGated8_32(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
                      size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf = nullptr);
 void tu_runGated8_64(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
                      size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf = nullptr);
+#endif
 
 template <class OT, int D = 32>
 void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,

@@ -87,7 +87,7 @@ inline bool configure(Kernel k, int bytes, int cc, Enabled enabled) {
 
 namespace flash80 {
 
-#if LF_AF2_FLASH80
+#if LF_AF2_FLASH80 && !defined(LF_BUILD_NO_SM8X_120)
 #if LF_AF2_SM8X_EXT
 bool tu_ready(int dev, int cc);
 #else
@@ -131,6 +131,12 @@ inline bool on() {
 }
 #endif
 #else
+#if LF_AF2_FLASH80
+inline bool tu_flash80(bool, bool, const half*, const half*, int, void*, int, int, size_t, float,
+                       unsigned*, cudaStream_t) {
+  return false;
+}
+#endif
 #if !defined(LF_FLASH80_TU) && !defined(LF_MSA8X_TU)
 inline bool on() { return false; }
 #endif

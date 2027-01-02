@@ -13,6 +13,7 @@
 #define LF_TRIPROD8_WIDE 0
 #endif
 
+#if LF_TRIPROD8_WIDE
 namespace triprod8w {
 
 struct Shape {
@@ -43,7 +44,7 @@ struct Plan {
   bool evictFirst = false;
 };
 
-#if LF_TRIPROD8_WIDE && !defined(LF_BUILD_NO_SM120)
+#if !defined(LF_BUILD_NO_SM120)
 bool ready12();
 void warm12();
 Plan choose12(const Shape& s, int sms, size_t l2Bytes);
@@ -56,3 +57,4 @@ inline bool launch12(const Shape&, float, const void*, const void*, void*, cudaS
 #endif
 
 }  // namespace triprod8w
+#endif

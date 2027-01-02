@@ -11,6 +11,7 @@
 //   - LF_AF2_ATTN89=0   : disables msaQkvg8K & outLn8K (default OFF)
 // Adapted from af2/src/outln.cuh and af2/src/fp8msa.cuh (THE BEER-WARE LICENSE, Revision 42).
 #pragma once
+#include "../../af3/src/omitted_unit.h"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -45,7 +46,7 @@
 #endif
 namespace msa8x {
 
-#if LF_AF2_MSA_SM8X
+#if LF_AF2_MSA_SM8X && !defined(LF_BUILD_NO_SM8X_120)
 #if LF_AF2_SM8X_EXT
 bool tu_ready(int dev, int cc);
 bool tu_readyF8(int dev, int cc);
@@ -63,9 +64,23 @@ void tu_outLnColT16F8(int transMode,
                       const __nv_bfloat16* O, const __nv_bfloat16* W, const float* bias,
                       __nv_bfloat16* msa, const float* lnS, const float* lnO,
                       __nv_fp8_e4m3* xn8, float xnScale, int N, int L, size_t live, cudaStream_t stream);
+#elif LF_AF2_MSA_SM8X
+#if LF_AF2_SM8X_EXT
+inline bool tu_ready(int, int) { return false; }
+inline bool tu_readyF8(int, int) { return false; }
+#else
+inline bool tu_ready() { return false; }
+inline bool tu_readyF8() { return false; }
+#endif
+inline void tu_outLnColT16(int, bool, const __nv_bfloat16*, const __nv_bfloat16*, const float*,
+                           __nv_bfloat16*, const float*, const float*,
+                           void*, int, int, size_t, cudaStream_t) { lfOmittedUnit("tu_outLnColT16"); }
+inline void tu_outLnColT16F8(int, const __nv_bfloat16*, const __nv_bfloat16*, const float*,
+                             __nv_bfloat16*, const float*, const float*,
+                             __nv_fp8_e4m3*, float, int, int, size_t, cudaStream_t) { lfOmittedUnit("tu_outLnColT16F8"); }
 #endif
 
-#if LF_AF2_ATTN89
+#if LF_AF2_ATTN89 && !defined(LF_BUILD_NO_SM8X_120)
 #if LF_AF2_SM8X_EXT
 bool tu_ready8(int dev, int cc);
 #else
@@ -85,11 +100,27 @@ void tu_msaQkvg8(bool fuseLn,
                  float alphaQ, float alphaK, float alphaV, float alphaG,
                  uint8_t* Q8, uint8_t* K8, uint8_t* Vt8, uint8_t* G8,
                  int batch, int n, int NK, cudaStream_t stream);
+#elif LF_AF2_ATTN89
+#if LF_AF2_SM8X_EXT
+inline bool tu_ready8(int, int) { return false; }
+#else
+inline bool tu_ready8() { return false; }
+#endif
+inline void tu_outLn8(int, const uint8_t*, const __nv_fp8_e4m3*, float,
+                      const float*, __nv_bfloat16*,
+                      const float*, const float*, __nv_fp8_e4m3*, float,
+                      int, int, size_t, cudaStream_t) { lfOmittedUnit("tu_outLn8"); }
+inline void tu_msaQkvg8(bool, const __nv_bfloat16*, const __nv_fp8_e4m3*,
+                        const float*, const float*, float,
+                        const __nv_fp8_e4m3*, const float*,
+                        float, float, float, float,
+                        uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+                        int, int, int, cudaStream_t) { lfOmittedUnit("tu_msaQkvg8"); }
 #endif
 
 #if !defined(LF_MSA8X_TU)
 inline bool on() {
-#if LF_AF2_MSA_SM8X
+#if LF_AF2_MSA_SM8X && !defined(LF_BUILD_NO_SM8X_120)
 #if LF_AF2_SM8X_EXT
   return af2sm8x::cachedReady<tu_ready>(STREAM);
 #else
@@ -115,7 +146,7 @@ inline bool on() {
 }
 
 inline bool onF8() {
-#if LF_AF2_MSA_SM8X && (!defined(LF_FP8_EMULATE) || !LF_FP8_EMULATE)
+#if LF_AF2_MSA_SM8X && !defined(LF_BUILD_NO_SM8X_120) && (!defined(LF_FP8_EMULATE) || !LF_FP8_EMULATE)
 #if LF_AF2_SM8X_EXT
   return af2sm8x::cachedReady<tu_readyF8>(STREAM);
 #else
@@ -140,7 +171,7 @@ inline bool onF8() {
 }
 
 inline bool on8() {
-#if LF_AF2_ATTN89 && (!defined(LF_FP8_EMULATE) || !LF_FP8_EMULATE)
+#if LF_AF2_ATTN89 && !defined(LF_BUILD_NO_SM8X_120) && (!defined(LF_FP8_EMULATE) || !LF_FP8_EMULATE)
 #if LF_AF2_SM8X_EXT
   return af2sm8x::cachedReady<tu_ready8>(STREAM) && lfmath::allowApprox();
 #else

@@ -2826,8 +2826,16 @@ __global__ void __launch_bounds__(LayGC16::NTHR, 1) ginColOnly16K(const __grid_c
 #endif
 #endif
 #else
+#if LF_AF2_ONLY_ON && !(defined(LF_BUILD_NO_H90_ATTN) && defined(LF_FLASH90_LINKED))
+inline void tu_launchGoutGin(bool, bool, bool, bool, bool, bool, bool, bool,
+                      bool, bool, bool, const ParamsGG*, const ParamsGGE*, unsigned, cudaStream_t, bool, bool = false) {
+  fprintf(stderr, "gout90: unbiased goutgGin unavailable in LF_AF2_ONLY\n");
+  std::exit(1);
+}
+#else
 LF_H90_LAUNCH(void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
                       bool goE8, bool gg3wg, bool qkvE8, const ParamsGG* pg, const ParamsGGE* pge, unsigned grid, cudaStream_t stream, bool usePdl, bool gatherE8 = false));
+#endif
 #if LF_ROWCOL8
 LF_H90_LAUNCH(void tu_launchGinColOnly(const ParamsGG* pg, unsigned grid, cudaStream_t stream, bool usePdl));
 #endif

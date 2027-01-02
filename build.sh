@@ -1070,7 +1070,12 @@ for port in "${ports[@]}"; do
       ;;
   esac
   case "$port" in
+    af3|af2|ef2)
+      [ -z "$omit_sm8x_120" ] || target_defs+=(-DLF_BUILD_NO_SM8X_120=1) ;;
+  esac
+  case "$port" in
     af3|af2)
+      [ -z "$omit_sm8x" ] || target_defs+=(-DLF_BUILD_NO_SM8X=1)
       [ -z "$omit_fg2r64_ada" ] || target_defs+=(-DLF_BUILD_NO_FG2R64_ADA=1)
       [ -z "$omit_sm86" ] || target_defs+=(-DLF_BUILD_NO_SM86=1)
       case "$archflags ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-}" in
@@ -1080,9 +1085,7 @@ for port in "${ports[@]}"; do
   esac
   if [ "$port" = af3 ]; then
     [ -z "$omit_sm70" ] || target_defs+=(-DLF_BUILD_NO_SM70=1)
-    [ -z "$omit_sm8x" ] || target_defs+=(-DLF_BUILD_NO_SM8X=1)
     [ -z "$omit_sparsegrid80" ] || target_defs+=(-DLF_BUILD_NO_SPARSEGRID80=1)
-    [ -z "$omit_sm8x_120" ] || target_defs+=(-DLF_BUILD_NO_SM8X_120=1)
     [ -z "$omit_ada384" ] || target_defs+=(-DLF_BUILD_NO_ADA384=1)
     [ -z "$omit_flash_d16_sp" ] || target_defs+=(-DLF_BUILD_NO_FLASH_D16_SP=1)
     [ ${#models_defs[@]} -eq 0 ] || target_defs+=("${models_defs[@]}")
@@ -1129,7 +1132,7 @@ for port in "${ports[@]}"; do
     esac
   fi
   optin_filter=""
-  if { [ "$port" = af3 ] || [ "$port" = bioemu2 ]; } && [ -f "$here/dev/optin_units.py" ]; then
+  if { [ "$port" = af3 ] || [ "$port" = af2 ] || [ "$port" = bioemu2 ]; } && [ -f "$here/dev/optin_units.py" ]; then
     optin_filter="$here/dev/optin_units.py"
     inc_files+=("$optin_filter")
   fi
@@ -1233,13 +1236,38 @@ for port in "${ports[@]}"; do
       case " $dormant " in *" ${x##*/} "*) continue ;; esac
       # (a file that serves only models this build was not asked for: dev/model_build.py)
       if [ "$port" = af3 ]; then case " $models_omit " in *" ${x##*/} "*) continue ;; esac; fi
-      # The optional D16 unit is empty by default. Keep it with the other
-      # shared Hopper objects only in builds requesting the switch.
+      # The optional D16 and 128-tile units are empty by default. Keep them with
+      # the other shared Hopper objects only in builds requesting their switch.
       if [ "${x##*/}" = flash90_4x4_16_qk16_tu.cu ]; then
         [ -z "$omit_h90_attn" ] || continue
         case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in
           *LF_BILINEAR_QK_D16*) ;;
           *) continue ;;
+        esac
+      fi
+      if [ "${x##*/}" = flash90_sp_128_tu.cu ]; then
+        [ -z "$omit_h90_attn" ] || continue
+        case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in
+          *LF_FL_SP_128TILE*) ;;
+          *) continue ;;
+        esac
+      fi
+      # Standalone cf-af2 (LF_AF2_ONLY=1) stubs or empties AF3-only Hopper units;
+      # skip compiling them while leaving joint af3+af2 share_pair untouched.
+      if [ "$port" = af2 ] && [ -n "$af2_only" ]; then
+        case "${x##*/}" in
+          flash90_d64_tu.cu|flash90_d64_2x2_tu.cu|flash90_d64v8_tu.cu|flash90_seer_d64_tu.cu|gout90_gin_tu.cu)
+            continue ;;
+          flash90_4x4_8_l32_e1_tu.cu)
+            case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in
+              *LF_FL8_PV8_E5*|*LF_FL8_4X4_UNIFIED*) ;;
+              *) continue ;;
+            esac ;;
+          flash90_seer_wide_tu.cu)
+            case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in
+              *LF_AF2_MSA8_SP*|*LF_AF2_MSA16_SP*|*LF_FL8_SEER_WIDE*|*LF_FL16_SEER_WIDE*) ;;
+              *) continue ;;
+            esac ;;
         esac
       fi
       # Keep the 8-bit dispatcher and the hot unit with Blackwell selectors,
@@ -1287,11 +1315,14 @@ for port in "${ports[@]}"; do
         af3:v100_triin_tu.cu|af3:v100_ftrans_tu.cu|bioemu2:s2q70_tu.cu)
           [ -z "$omit_sm70" ] || continue ;;
         af3:diff_qkv_mc_i8_tu.cu|af3:diffattn80_pvi8_tu.cu|af3:th16_sm86_tu.cu|af3:trimul_chroute_q4_tu.cu|\
-        af3:triattn_ada_tu.cu|af3:sparsegrid80_long_tu.cu|af3:sparsegrid80_s32_tu.cu)
+        af3:triattn_ada_tu.cu|af3:sparsegrid80_long_tu.cu|af3:sparsegrid80_s32_tu.cu|\
+        af2:af2_sp80_tu.cu)
           [ -z "$omit_sm8x" ] || continue ;;
         af3:sparsegrid80_tu.cu)
           [ -z "$omit_sparsegrid80" ] || continue ;;
-        af3:chernoff32_seer_tu.cu|af3:fg2r48l2_tu.cu|af3:fg2rl2_tu.cu|af3:pairh16_sm86_tu.cu|af3:pair_mla_tu.cu)
+        af3:chernoff32_seer_tu.cu|af3:fg2r48l2_tu.cu|af3:fg2rl2_tu.cu|af3:pairh16_sm86_tu.cu|af3:pair_mla_tu.cu|\
+        af3:glu256_80_tu.cu|ef2:glu256_80_tu.cu|\
+        af2:af2_pairfuse80_tu.cu|af2:af2flash16_12_tu.cu|af2:af2triout12_tu.cu|af2:af2_flash80_tu.cu|af2:af2_msa_sm8x_tu.cu)
           [ -z "$omit_sm8x_120" ] || continue ;;
         af3:flash_d16_sp_tu.cu)
           [ -z "$omit_flash_d16_sp" ] || continue ;;

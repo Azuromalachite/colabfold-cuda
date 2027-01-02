@@ -11,6 +11,7 @@
 //
 // Opt-out with --define=LF_GLU256_80=0.
 #pragma once
+#include "omitted_unit.h"
 #include "pair16.h"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -32,11 +33,21 @@ using OutW = half;
 using OutW = __nv_bfloat16;
 #endif
 
+#if !defined(LF_BUILD_NO_SM8X_120)
 bool ready();
 size_t packedBytes(int I);
 void pack(const half* W1, const OutW* W2, uint16_t* out, int I, cudaStream_t stream);
 bool launch(const float* x, float* dst, const float* lnScale, const float* lnOffset,
             const uint16_t* Wpk, size_t rows, int I, cudaStream_t stream);
+#else
+inline bool ready() { return false; }
+inline size_t packedBytes(int) { return 0; }
+inline void pack(const half*, const OutW*, uint16_t*, int, cudaStream_t) { lfOmittedUnit("pack"); }
+inline bool launch(const float*, float*, const float*, const float*,
+                   const uint16_t*, size_t, int, cudaStream_t) {
+  return false;
+}
+#endif
 
 }  // namespace glu256_80
 #endif

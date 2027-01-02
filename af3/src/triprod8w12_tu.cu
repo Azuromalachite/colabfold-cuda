@@ -386,7 +386,7 @@ void warm12() {
   if (sMaskCache[dev].load(std::memory_order_acquire) == 0) (void)initMaskDev(dev, 0);
 }
 
-Plan choose12(const Shape& s, int sms, size_t /*l2Bytes*/) {
+Plan choose12(const Shape& s, int sms, size_t) {
   Plan p{};
   if (s.outE4) return p;  // Track B BF16 only (E4M3 output awaits scale-aware 0-ULP verification)
   if (s.B_live <= 0 || s.B_live > 65535 || s.D <= 0 || s.ldA <= 0 || s.ldC <= 0 || s.np <= 0) return p;

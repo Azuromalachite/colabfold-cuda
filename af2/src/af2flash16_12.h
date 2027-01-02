@@ -31,6 +31,7 @@
 #define AF2FL16_8X_ARCH(arch) (((arch) == 890 && (LF_AF2_FLASH16_8X & 1)) || \
                               ((arch) == 860 && (LF_AF2_FLASH16_8X & 2)))
 
+#include "../../af3/src/omitted_unit.h"
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -69,6 +70,7 @@ constexpr int RR_NOBIAS = 1;
 constexpr size_t STAGE_NOBIAS = (size_t)RR_NOBIAS * 2 * BK * D * 2;
 constexpr size_t SMEM_NOBIAS = 2 * STAGE_NOBIAS;  // 12,288 B
 
+#if !defined(LF_BUILD_NO_SM8X_120)
 // Check the loaded image and configure dynamic shared memory outside stream capture.
 bool ready(int cc);
 
@@ -112,6 +114,31 @@ void launchBiasBf16Rr6(const half* qkvg, const half* bias, int biasStride,
                        __nv_bfloat16* out, int n, int heads, float scale, size_t rows,
                        size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                        int sw, cudaStream_t stream);
+#endif
+#else
+inline bool ready(int) { return false; }
+inline void launchBiasHalf(bool, const half*, const half*, int, half*, int, int, float, size_t,
+                           size_t, size_t, size_t, size_t, int, cudaStream_t) { lfOmittedUnit("launchBiasHalf"); }
+inline void launchBiasBf16(const half*, const half*, int, __nv_bfloat16*, int, int, float, size_t,
+                           size_t, size_t, size_t, size_t, int, cudaStream_t) { lfOmittedUnit("launchBiasBf16"); }
+inline void launchNoBiasBf16(const half*, __nv_bfloat16*, int, int, float, size_t,
+                             size_t, size_t, size_t, size_t, int, cudaStream_t) { lfOmittedUnit("launchNoBiasBf16"); }
+inline void launchNoBiasHalf(const half*, half*, int, int, float, size_t,
+                             size_t, size_t, size_t, size_t, int, cudaStream_t) { lfOmittedUnit("launchNoBiasHalf"); }
+#if LF_AF2_FLASH16_RR4_SM12
+inline bool readyRr4(int) { return false; }
+inline void launchBiasHalfRr4(bool, const half*, const half*, int, half*, int, int, float, size_t,
+                              size_t, size_t, size_t, size_t, int, cudaStream_t) { lfOmittedUnit("launchBiasHalfRr4"); }
+inline void launchBiasBf16Rr4(const half*, const half*, int, __nv_bfloat16*, int, int, float, size_t,
+                              size_t, size_t, size_t, size_t, int, cudaStream_t) { lfOmittedUnit("launchBiasBf16Rr4"); }
+#endif
+#if LF_AF2_FLASH16_RR6_SM12
+inline bool readyRr6(int) { return false; }
+inline void launchBiasHalfRr6(bool, const half*, const half*, int, half*, int, int, float, size_t,
+                              size_t, size_t, size_t, size_t, int, cudaStream_t) { lfOmittedUnit("launchBiasHalfRr6"); }
+inline void launchBiasBf16Rr6(const half*, const half*, int, __nv_bfloat16*, int, int, float, size_t,
+                              size_t, size_t, size_t, size_t, int, cudaStream_t) { lfOmittedUnit("launchBiasBf16Rr6"); }
+#endif
 #endif
 
 }  // namespace af2flash16

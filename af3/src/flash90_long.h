@@ -1,5 +1,8 @@
 #pragma once
+#include "af2_only.h"
 #include "bilin_qk16_flags.h"
+#include <cstdio>
+#include <cstdlib>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -79,7 +82,14 @@ bool launchStreamRows8_4x3TU(const Params& p, int sms, int last, bool rowHeads, 
                              int peakShift, cudaStream_t stream, bool usePdl);
 void launchStreamRows8_4x4TU(const Params& p, int sms, int last, bool rowHeads, int mode,
                              int peakShift, cudaStream_t stream, bool usePdl, bool pv8E5);
+#if LF_AF2_ONLY_ON
+inline void launchStream64x4x2TU(const Params&, bool, int, cudaStream_t, bool) {
+  fprintf(stderr, "fl90: D=64 4x2 attention unavailable in LF_AF2_ONLY\n");
+  exit(1);
+}
+#else
 void launchStream64x4x2TU(const Params& p, bool f8, int sms, cudaStream_t stream, bool usePdl);
+#endif
 void launchBalancedQueriesTU(const Params& p, int sms, bool e8, cudaStream_t stream, bool usePdl);
 void launchKeepKVTU(const Params& p, bool e8, int last, cudaStream_t stream, bool usePdl);
 void launchKeepKVHaccTU(const Params& p, int sms, bool e8, int last, cudaStream_t stream, bool usePdl);
