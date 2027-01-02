@@ -53,3 +53,56 @@ Tokens above about 1,274 do not fit this card with OpenDDE, so 1,000 is the long
 **The 1,000-token files are not the parent's.** On the 4090 every paired call matched all files. Here the grid projection replaces a standalone normalisation and a cuBLAS FP16 GEMM, and the kernel is checked against that GEMM on a 128-SM card; this card's cuBLAS probably chooses another kernel. Against the parent, at 1,000 tokens and seed 1, the C-alpha RMSD after superposition is 0.020 to 0.026 Å over the five samples (largest single-residue shift 0.27 Å), mean pLDDT changes by at most 0.006, pTM stays 0.53, and the five ranking scores move by 1e-4 or less. The parent's own seed 1 against seed 2 differs by 1.1 to 2.9 Å. The parent is bit-deterministic against itself. At 400 tokens only the triangle kernel runs and the files are identical. There is no FoldBench result for OpenDDE here.
 
 A resident server was checked: a 400-token job, a 1,000-token job, then the 400-token job again. Both 400-token jobs matched a cold fold byte for byte. `dev/check_ddeproj89.py` was not run: it compares complete files and would report the 1,000-token difference above.
+## Independent recheck on CUDA 12.9: the timings hold, the file identity does not
+
+A second 128-SM RTX 4090 on a newer stack. Same card as the measurements above, different
+toolchain, and the feature replaces a cuBLAS FP16 GEMM, so the cuBLAS version is the part to
+watch:
+
+|  | above | recheck |
+|---|---|---|
+| CUDA | 12.8.93 | 12.9.86 |
+| cuBLAS | 12.8.4 | 12.9.2.10 |
+| driver | 595.112.07 | 595.112.13 |
+
+Both arms from `faster` `729661aa4`, candidate with `--define=LF_DDE_PROJ_SM89=1`, device SASS
+differing. `--profile-trace` confirms the path runs: `ddeproj89::project` 208 launches with the
+switch on, 0 with it off.
+
+**The speedups reproduce.** Warm mirrored ABBA, a fresh process a slot, no compile load,
+`--fp8 --recycles=3 --samples=1 --steps=50`:
+
+| Tokens | Off, ms | On, ms | Delta | Warm saving above |
+|---:|---:|---:|---:|---:|
+| 400 | 3,274.3 | 3,206.8 | -2.06% | 1.94% |
+| 800 | 13,149.3 | 12,829.8 | -2.43% | 2.53% |
+| 933 | 19,103.0 | 18,048.3 | -5.52% | 5.10% (at 1,000) |
+
+**The files stop matching at about 880 tokens**, including 913, which the sweep above records as
+matching:
+
+```
+400, 600, 777, 800, 850 tokens    byte-identical
+880, 900, 913, 933 tokens         differ
+```
+
+The null pair is clean -- the off arm against itself at 933 tokens is byte-identical -- so this is
+a real difference and not run-to-run nondeterminism. At 933 tokens it is large in structure and
+absent from the model's own confidence:
+
+```
+all-atom RMSD   4.9057 A (superposed), 86.3% of 7,599 atoms move more than 1 A
+CA RMSD         4.4561 A
+distogram       45.88% of pairs in the same bin, mean |delta d| 2.4677 A
+mean pLDDT      39.18 -> 39.32     pTM 0.1981 -> 0.1999
+```
+
+**Two causes are not separated here.** The input was a prefix of a 933-residue sequence, not this
+note's `$inputs/913`, so the difference may be the toolchain -- a cuBLAS 12.8 to 12.9 heuristic
+change is a plausible mechanism for a kernel that replaces a cuBLAS GEMM -- or simply a different
+sequence at the same token count. Running `dev/check_ddeproj89.py` with this note's own inputs on
+12.9 separates them in one go.
+
+Recorded here because "every paired call matched all files" is the evidence a default-on decision
+would rest on, and on a newer cuBLAS, on the card the feature is named for, it did not reproduce
+above about 850 tokens.
