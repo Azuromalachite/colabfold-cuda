@@ -1534,9 +1534,11 @@ struct LnhForkAfter {
 // TIN90_P16=0 for triIn256K
 // af2Standalone explicitly opts in with the baseline [512][C] packedW and FP32 bias;
 // default callers (including AF3 packedW users) keep their existing dispatch.
-inline bool run16(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
+LF_ONCE_P bool run16(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
                   __nv_bfloat16* a, __nv_bfloat16* b, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr,
-                  [[maybe_unused]] bool af2Standalone = false) {
+                  [[maybe_unused]] bool af2Standalone = false)
+#if LF_BODY_P
+{
   static const bool on = hopperKernels();
   static const bool tinSwzEnv = true;
   static const bool tinFoldEnv = true;
@@ -1634,6 +1636,9 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
 #endif
   return true;
 }
+#else
+;
+#endif
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, planes padded to 16 (the FP8 contraction's)
 // (t2 == nullptr skips the gating linear so tout90::runGated computes it; packedW: [640][C] if t2 else [512][C]; bias: Params' bias)
 // The e4m3 form of the folded weight, or null: set by the triangle that may use it (af3's 8-bit trunk under --approx), for one call.

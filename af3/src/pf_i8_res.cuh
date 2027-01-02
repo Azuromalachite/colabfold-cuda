@@ -1305,7 +1305,9 @@ inline bool ensurePtx() {
 
 // A captured graph can still hold any published pack address. Build once per loaded
 // weight set. A missing key uses the original path until the model forget hook runs.
-inline bool prepare() {
+LF_ONCE_T bool prepare()
+#if LF_BODY_T
+{
   if (!ensurePtx()) return false;
   if (CACHE.prepared) return CACHE.slab.ptr != nullptr;
   if (capturingNow()) return false;
@@ -1467,6 +1469,9 @@ inline bool prepare() {
   CACHE.prepared = true;
   return true;
 }
+#else
+;
+#endif
 
 inline void warm() {
   if (ccOf() != 86 || !approxAllowed(2) || !int8Asked() || capturingNow()) return;

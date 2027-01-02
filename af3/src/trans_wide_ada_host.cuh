@@ -68,7 +68,9 @@ inline bool enabled() {
 
 // Probe readiness & pre-pack ALL eligible wide non-confidence pairTransition (W1 + W2) weights once at load
 // (and again after any FORGET_HOOKS clear). Must be called outside CUDA graph capture.
-inline void prepareModel() {
+LF_ONCE_T void prepareModel()
+#if LF_BODY_T
+{
   if (!enabled()) return;
   State& s = state();
   if (!s.hooked) {
@@ -183,6 +185,9 @@ inline void prepareModel() {
   rb.committed = true;
   s.prepared = true;
 }
+#else
+;
+#endif
 
 // Pure host eligibility check (unit-testable without GPU allocations).
 inline bool eligible(bool pair16, int cc, bool fp8Ok, bool approx,

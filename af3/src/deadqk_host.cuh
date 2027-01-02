@@ -72,7 +72,9 @@ inline int activeHeads(int heads) {
 // Runs before scanZeroWeights(seg) and warmSegmentHalf(seg) so all derived weights inherit the permutation.
 // Note: HEAD_INFO is model-name-keyed (not device-pointer-keyed), so it is NOT cleared by FORGET_HOOKS
 // (which runs right before compactWeights(0) and before the first fold). Stale entries are pruned on reload.
-inline void orderHeads(int seg, bool f32) {
+LF_ONCE_T void orderHeads(int seg, bool f32)
+#if LF_BODY_T
+{
   for (auto it = HEAD_INFO.begin(); it != HEAD_INFO.end();) {
     auto e = M.index.find(it->first + ".qProjection");
     if (e == M.index.end() || e->second.seg != it->second.seg || it->second.seg == seg) it = HEAD_INFO.erase(it);
@@ -239,6 +241,9 @@ inline void orderHeads(int seg, bool f32) {
           seg, totalDeadFound, totalHeads, deadLayers, layers.size(), toReorder.size(), segmentMax, MAX_DEAD_HEADS);
 #endif
 }
+#else
+;
+#endif
 
 template <class OT>
 inline void launchPv16(const half* qkvg, const half* P, int pStride, OT* out,

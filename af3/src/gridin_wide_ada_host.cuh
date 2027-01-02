@@ -75,7 +75,9 @@ inline bool isWideC(int C) {
 
 // Probe readiness & pre-pack ALL eligible wide non-confidence pair-attention Q/K/V/G weights
 // directly from (qProjection, kProjection, vProjection, gatingQuery) once at load time.
-inline void prepareModel() {
+LF_ONCE_T void prepareModel()
+#if LF_BODY_T
+{
   State& s = state();
   if (!s.hooked) {
     FORGET_HOOKS.push_back([] { clearCache(); });
@@ -203,6 +205,9 @@ inline void prepareModel() {
   rb.committed = true;
   s.prepared = true;
 }
+#else
+;
+#endif
 
 inline unsigned* ovfDev() {
   return state().ovf;

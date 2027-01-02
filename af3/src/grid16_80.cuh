@@ -1002,7 +1002,9 @@ inline bool makeWideMap(CUtensorMap& map, half* w, int C, int cols, int boxCols)
 // heldPool() slab ONCE at model load (and again after FORGET_HOOKS clears caches). Must run outside capture.
 // Declines cleanly (never lfFailJob/lfExit) when roomFor() or allocation fails, caching the decline for the
 // loaded model so fold arithmetic never depends on transient per-fold free memory.
-inline void prepareModel() {
+LF_ONCE_T void prepareModel()
+#if LF_BODY_T
+{
 #if LF_GRIDIN16_TC5
   const bool wide = ccOf() == 100;
   if (wide && capturingNow()) return;
@@ -1176,6 +1178,9 @@ inline void prepareModel() {
   GRID_CACHE.slab = reinterpret_cast<half*>(GRID_CACHE.storage.ptr);
   GRID_CACHE.prepared = true;
 }
+#else
+;
+#endif
 
 #if LF_GRIDIN16_TC5
 // Vector loads from the pair and uint4 stores to QKVG. storeBias writes

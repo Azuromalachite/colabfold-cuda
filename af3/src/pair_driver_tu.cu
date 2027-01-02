@@ -1,7 +1,7 @@
 // Host-only instantiations for the pair track. Include exactly the prefix
 // of trunk.cuh through pairtrack.cuh, without the template or MSA stacks.
 #ifndef __CUDA_ARCH__
-#define LF_HOST_UNIT 4
+#define LF_HOST_UNIT 6
 #define LF_KSHARD -1
 #define LF_DIFF_OWNER 0
 #define LF_ZERO_PART 6

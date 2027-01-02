@@ -1546,9 +1546,11 @@ inline bool canRunWide(int n, int C, int heads, int D, int Wd, int stride, bool 
   return true;
 }
 
-inline bool runGrid16Packed(const float* pair, const std::string& pre, const float* gateBias,
+LF_ONCE_P bool runGrid16Packed(const float* pair, const std::string& pre, const float* gateBias,
                             half* qkvgOut, half* bias, int n, int C, int stride, int heads, int Wd,
-                            float scale, bool tr, bool swapBias, size_t q0, size_t count, size_t w0, size_t w1) {
+                            float scale, bool tr, bool swapBias, size_t q0, size_t count, size_t w0, size_t w1)
+#if LF_BODY_P
+{
   const half* pw = grid16_80::lookupGridPacked(pre, C, Wd, heads);
   const float* sc = W(pre + ".actNormScale");
   const float* of = W(pre + ".actNormOffset");
@@ -1644,6 +1646,9 @@ inline bool runGrid16Packed(const float* pair, const std::string& pre, const flo
   fl90::PV_HACC_USED = true;
   return true;
 }
+#else
+;
+#endif
 
 template <class OT>
 inline bool runPacked32(const half* qkvg3, const half* bias, int stride, OT* out,

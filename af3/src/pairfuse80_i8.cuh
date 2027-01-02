@@ -3799,7 +3799,9 @@ struct PackCache {
 };
 inline LF_TLS PackCache CACHE;
 
-inline bool ensureTransPtx() {
+LF_ONCE_P bool ensureTransPtx()
+#if LF_BODY_P
+{
 #if LF_PAIRFUSE80_I8_TRANS_ON && !LF_REG_STAGES
   if (!LF_PAIRFUSE80_I8 && !LF_PAIRFUSE80_I8_TRANS_USES_V2 && ccOf() < 89) return false;
   CACHE.ensureHook();
@@ -3850,6 +3852,9 @@ inline bool ensureTransPtx() {
   return false;
 #endif
 }
+#else
+;
+#endif
 
 // Upfront admission/preparation for goutTrans80I8K / goutTrans80I8M128K:
 // Both paths stay compiled in and are selected consistently by transUsesV2() at warm-up,
@@ -4405,14 +4410,16 @@ inline void warm() {
 #endif
 }
 
-inline bool tryRunToutTin(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
+LF_ONCE_P bool tryRunToutTin(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
                           const half* Wout, half* t2, float* pair, const float* mask,
                           const float* inLnScale, const float* inLnOffset, const half* WtIn,
                           __nv_bfloat16* aIn, __nv_bfloat16* bIn, int n, int np, size_t cs, int abLim, int Kout
 #if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
                           , bool* abChecked = nullptr
 #endif
-                          ) {
+                          )
+#if LF_BODY_P
+{
 #if LF_PAIRFUSE80_I8_TIN && !LF_REG_STAGES
 #if defined(LF_TRI_JLM0) && LF_TRI_JLM0 && defined(LF_TRI_JLM0_GRAM) && LF_TRI_JLM0_GRAM > 0
   if (abChecked) *abChecked = false;
@@ -4447,12 +4454,17 @@ inline bool tryRunToutTin(const __nv_bfloat16* prod, const float* cnScale, const
   return false;
 #endif
 }
+#else
+;
+#endif
 
-inline bool tryRunToutGin(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
+LF_ONCE_P bool tryRunToutGin(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
                           const half* Wout, const half* t2In, float* pair,
                           const float* gLnScale, const float* gLnOffset, const half* Wq, const half* Wb,
                           const float* qb, half* qkvgOut, half* biasOut,
-                          int n, int np, size_t cs, int heads, int stride, int Kout) {
+                          int n, int np, size_t cs, int heads, int stride, int Kout)
+#if LF_BODY_P
+{
 #if LF_PAIRFUSE80_I8_GIN && !LF_REG_STAGES
 #if LF_PAIRFUSE80_I8_RHAD128
   if (!lfmath::allowApprox()) return false;
@@ -4476,11 +4488,16 @@ inline bool tryRunToutGin(const __nv_bfloat16* prod, const float* cnScale, const
   return false;
 #endif
 }
+#else
+;
+#endif
 
-inline bool tryRunGoutGin(const half* gatheredRow, const half* WoutRow, const float* obRow, float* pair,
+LF_ONCE_P bool tryRunGoutGin(const half* gatheredRow, const half* WoutRow, const float* obRow, float* pair,
                           const float* gLnScale, const float* gLnOffset, const half* WqCol, const half* WbCol,
                           const float* qbCol, half* qkvgCol, half* biasCol,
-                          int n, int heads, int stride, bool swapBias) {
+                          int n, int heads, int stride, bool swapBias)
+#if LF_BODY_P
+{
 #if LF_PAIRFUSE80_I8_GOUT_GIN && !LF_REG_STAGES
 #if LF_PAIRFUSE80_I8_RHAD128
   if (!lfmath::allowApprox()) return false;
@@ -4505,12 +4522,17 @@ inline bool tryRunGoutGin(const half* gatheredRow, const half* WoutRow, const fl
   return false;
 #endif
 }
+#else
+;
+#endif
 
-inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float* ob, float* pair,
+LF_ONCE_P bool tryRunGoutTrans(const half* gathered, const half* Wout, const float* ob, float* pair,
                             const float* lnScale, const float* lnOffset, const half* W1, const half* W2,
                             int n, size_t r0Chunk, size_t rowsChunk, int I,
                             const float* hScale = nullptr, const float* hOffset = nullptr,
-                            const half* Wh = nullptr, float* hOut = nullptr) {
+                            const half* Wh = nullptr, float* hOut = nullptr)
+#if LF_BODY_P
+{
 #if LF_PAIRFUSE80_I8_TRANS_ON && !LF_REG_STAGES
   if (!enabled() || (I & 63) != 0 || !fitsSmem(SMEM_GOUT_TRANS_I8)) return false;
   if (!prepareGoutTrans()) return false;
@@ -4572,6 +4594,9 @@ inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float*
   return false;
 #endif
 }
+#else
+;
+#endif
 
 #endif  // LF_PAIRFUSE80_I8_STANDALONE
 }  // namespace pairfuse80_i8

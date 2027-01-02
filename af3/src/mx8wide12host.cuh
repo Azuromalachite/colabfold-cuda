@@ -337,7 +337,9 @@ inline bool covers256(const std::string& pre, int I, const std::string& model = 
 #endif
 }
 
-inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre) {
+LF_ONCE_P bool run(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre)
+#if LF_BODY_P
+{
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
 #if LF_MXFP8_WIDE_SM12 == 2
   if (!lfmath::allowApprox()) return false;
@@ -465,6 +467,9 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
   fl90::PV_HACC_USED = true;
   return launch2P(x, dst, sc, of, p->w1_8, p->sf1, p->w2_8, p->sf2, X8, sfX, G8, sfG, rows, chunk, C, I, ovf, STREAM);
 }
+#else
+;
+#endif
 
 #if LF_MXFP8_GOUT_SM12 && (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && LF_GOUT_MX8WIDE_SM12
 struct FuseGout {

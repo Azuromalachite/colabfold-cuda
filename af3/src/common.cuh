@@ -241,7 +241,7 @@ inline bool isApproxFlag(const char* f) { return !strcmp(f, "--approx") || !strn
 // (WARP's flag, one meaning on every card. Up to batch 48 --approx itself was that permission.)
 inline bool fp8Tensor();
 inline bool fp8Asked90();
-inline int ccOf();
+LF_ONCE_O int ccOf();
 // 🔴 A JOB'S --no-fp8, --fp8 AND --mem: the process's own flags, which a client (--server=) used to take out of its
 // OWN argv (processSettings) and so never sent - `cf-af3 --server=<dir> --no-fp8` folded with FP8 and said nothing
 // (reported by Anthropic). A client sends them now and the server answers here: taken where the server already folds
@@ -263,7 +263,9 @@ inline int jobProcessFlag(const std::string& f) {
 // A served job's precision flag, against its server's path (f32: started with --f32; --approx: the level it was
 // started at): 0 not one, 1 taken (it changes nothing), -1 refused (said why). A job cannot switch the path: the
 // weights and every buffer are laid out for it.
-inline int jobPrecisionFlag(const std::string& f, bool f32) {
+LF_ONCE_O int jobPrecisionFlag(const std::string& f, bool f32)
+#if LF_BODY_O
+{
   // Check the server's precision before the per-card FP8 default or a
   // redundant --fp8 on its command line can answer for an FP32 server.
   if (f32 && f == "--fp8") {
@@ -291,6 +293,9 @@ inline int jobPrecisionFlag(const std::string& f, bool f32) {
   if (!f32) { fprintf(stderr, "--f32: this server folds on the default path - start one with --f32 for this fold\n"); return -1; }
   return 1;
 }
+#else
+;
+#endif
 // The Hopper kernels' spelling of the --approx level (approxAllowed, below): allowApprox, a software approximation or a GEMM summing
 // in f16; allowLegacyApprox, those a port has always run - the AF2 and ESMFold2 builds', whose kernels predate the flag
 #include "hacc.h"
@@ -312,7 +317,9 @@ inline LF_TLS void (*gemm16MarkUsed)() = nullptr;
 #ifndef LF_HOPPER_FP8_DEFAULT
 #define LF_HOPPER_FP8_DEFAULT 1    // 0: a Hopper card folds in 16-bit unless --fp8, as before
 #endif
-inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true, bool hopper8 = false) {
+LF_ONCE_O void processSettings(int& argc, char** argv, bool fp8ByDefault = true, bool hopper8 = false)
+#if LF_BODY_O
+{
   lf::canonicalWeightsArgs(argc, argv);
   ProcessSettings& s = processSettingsHeld();
   s.noFp8 = !fp8ByDefault;
@@ -342,6 +349,9 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true, bo
   argc = kept;
   argv[argc] = nullptr;
 }
+#else
+;
+#endif
 // May a fold take an approximation of this level (1: one that passed its own gate, 2: an experimental one)?
 inline bool approxAllowed(int level) { return proc().approx >= level; }
 // May it leave attention keys out (--approx=2 --spatt)?
@@ -1055,8 +1065,10 @@ inline void writeNpyFromDevice(const std::string& path, const void* devSrc, cons
   closeNpy(f, path);
 }
 // Stream a C-order float32 .npy file directly into device memory using double-buffered pinned DMA.
-inline bool readNpyToDevice(const std::string& path, float* dst, const std::vector<size_t>& expectedShape,
-                            cudaStream_t stream = STREAM) {
+LF_ONCE_O bool readNpyToDevice(const std::string& path, float* dst, const std::vector<size_t>& expectedShape,
+                            cudaStream_t stream = STREAM)
+#if LF_BODY_O
+{
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) { fprintf(stderr, "cannot open %s\n", path.c_str()); return false; }
   struct FileGuard { FILE* f; ~FileGuard() { if (f) fclose(f); } } fg{f};
@@ -1223,6 +1235,9 @@ inline bool readNpyToDevice(const std::string& path, float* dst, const std::vect
   }
   return true;
 }
+#else
+;
+#endif
 #include "weightcache.h"
 // a resident int8 tensor on the device (a blob's, kind 6): its codes, and float32 scales per channel of the last axis
 // (`block` of them) and per block of rows (`rowBlocks` of the `rows`)
@@ -2304,7 +2319,9 @@ struct HeldSlab {
 // Allocates a 256B-aligned slab from heldPool() (falling back to keptMalloc() only on cudaErrorMemoryAllocation).
 // Unexpected CUDA errors propagate via CK(e). Tracks heldPool growth in MODEL_SLAB_HELD_BYTES so af3.cu excludes
 // weight slabs symmetrically from RESIDENT_CACHE_BYTES across --weights and bundled-weight jobs.
-inline bool allocHeldSlab(HeldSlab& out, size_t bytes) {
+LF_ONCE_O bool allocHeldSlab(HeldSlab& out, size_t bytes)
+#if LF_BODY_O
+{
   out = {};
   if (!bytes) return true;
   if (capturingNow()) CK(cudaErrorStreamCaptureUnsupported);
@@ -2352,6 +2369,9 @@ inline bool allocHeldSlab(HeldSlab& out, size_t bytes) {
   out = {};
   return false;
 }
+#else
+;
+#endif
 
 // Strictly outside CUDA graph capture: never wrap lfDeviceSynchronize() in CaptureRelaxed (common.cuh forbids waits in capture).
 inline bool freeHeldSlabOne(HeldSlab& s, bool trimAfter = false) {
@@ -2747,7 +2767,9 @@ inline void unparkFromHost(float*& dev, size_t bytes) {
 #endif
 LF_PROBE_FN void m8ProbeK() LF_PROBE_BODY     // (its attributes name the architecture this card's code was compiled for)
 // The device's compute capability (major * 10 + minor), which every host-side choice of kernel family reads
-inline int ccOf() {
+LF_ONCE_O int ccOf()
+#if LF_BODY_O
+{
   static const int cc = [] {
     int d, ma, mi; CK(cudaGetDevice(&d));
     CK(cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d)); CK(cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d));
@@ -2782,6 +2804,9 @@ inline int ccOf() {
   }();
   return cc;
 }
+#else
+;
+#endif
 // A V100 (sm_70) and nothing newer: Volta's own m8n8k4 is what the LF_M8N8K4 device paths are written for, and the
 // runtime dispatch beside them must say the same thing that macro says.  ccOf() is major * 10 + minor, so this is
 // "< 7.5" - writing "< 750" here reads as "< 75.0" and is true on an A100 (80), a T4 (75) and an H100 (90) as well,
@@ -2892,8 +2917,10 @@ inline bool pdlUse() {
 // packers retire before eager pdlLaunch runs), clears stream's pending PDL flag, and returns false. Other errors abort via CK().
 // Test-only builds with -DLF_TEST_GRAPH_OOM=1 may set LF_TEST_GRAPH_OOM=<1-based ord[,ord...]|all> (monotonic per-thread
 // ordinal across refusable successes, including warm-up and earlier --serve jobs); default builds expose no env knob.
-inline bool lfInstantiateGraphOrRefuse(cudaGraphExec_t* exec, cudaGraph_t g, cudaStream_t stream,
-                                       bool allowRefuse) {
+LF_ONCE_O bool lfInstantiateGraphOrRefuse(cudaGraphExec_t* exec, cudaGraph_t g, cudaStream_t stream,
+                                       bool allowRefuse)
+#if LF_BODY_O
+{
   cudaError_t made = cudaGraphInstantiate(exec, g, 0);
   CK(cudaGraphDestroy(g));
 #if defined(LF_TEST_GRAPH_OOM) && LF_TEST_GRAPH_OOM
@@ -2930,6 +2957,9 @@ inline bool lfInstantiateGraphOrRefuse(cudaGraphExec_t* exec, cudaGraph_t g, cud
   CK(made);
   return true;
 }
+#else
+;
+#endif
 template <class... KA, class... A>
 inline void pdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, A&&... args) {
   if (!pdlUse()) { k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...); return; }
@@ -4341,7 +4371,9 @@ inline bool isZeroWeight(const std::string& name) {
   auto e = M.index.find(name);
   return e != M.index.end() && e->second.seg == z->second;
 }
-inline void scanZeroWeights(int seg) {
+LF_ONCE_O void scanZeroWeights(int seg)
+#if LF_BODY_O
+{
 #if LF_DEAD_SKIP
   for (auto it = ZERO_WEIGHTS.begin(); it != ZERO_WEIGHTS.end();) {     // (an unloaded segment's answers)
     auto e = M.index.find(it->first);
@@ -4382,6 +4414,9 @@ inline void scanZeroWeights(int seg) {
   (void)seg;
 #endif
 }
+#else
+;
+#endif
 inline bool isDeadTriangle(const std::string& pre) {
   if (!isZeroWeight(pre + ".outputProjection")) return false;      // (helixfold3's triangles have an output bias: alive with a zero matrix - CODEX)
   return !hasW(pre + ".outputProjectionBias") || isZeroWeight(pre + ".outputProjectionBias");
@@ -4719,7 +4754,9 @@ inline double relRms(const float* a, const float* b, size_t n) {
 }
 // The rotation taking `moving` (centred) onto `fixed` (centred) in the least-squares sense - Horn's
 // quaternion method: the largest eigenvector of a symmetric 4x4 built from their covariance (Jacobi).
-inline void bestRotation(const std::vector<double>& moving, const std::vector<double>& fixed, double R[9]) {
+LF_ONCE_O void bestRotation(const std::vector<double>& moving, const std::vector<double>& fixed, double R[9])
+#if LF_BODY_O
+{
   double S[3][3] = {};
   for (size_t i = 0; i + 2 < moving.size(); i += 3)
     for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) S[a][b] += moving[i + a] * fixed[i + b];
@@ -4748,6 +4785,9 @@ inline void bestRotation(const std::vector<double>& moving, const std::vector<do
                   2 * (x * z - w * y), 2 * (y * z + w * x), w * w - x * x - y * y + z * z};
   for (int k = 0; k < 9; ++k) R[k] = R0[k];
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- the asynchronous tap
 // Device buffers handed to a host thread WITHOUT the fold's stream waiting for them: what streams a fold's

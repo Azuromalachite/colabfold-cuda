@@ -956,7 +956,9 @@ LF_ONCE_T void columnAttentionRing(const mg::Shared& z, const float* mask, int n
 // ---- the generic forms (any width, an f32 or bf16 pair: the template stack's 64 channels, rf3's biased attention,
 // the 256-channel models), after triangleBlocked's and gridAttention's own generic paths
 template <class T>
-void triangleGenericOn(const mg::Shared& z, const float* mask, int n, int C, const std::string& pre, bool divideByLength) {
+void triangleGenericOn(const mg::Shared& z, const float* mask, int n, int C, const std::string& pre, bool divideByLength)
+#if LF_BODY_T
+{
   const int np = padded(n); const size_t cs = (size_t)np * np;
   int lo, hi; rowsOf(n, mg::RANK, lo, hi);
   float* pair = baseOf(z.local, lo, n, C);
@@ -1021,6 +1023,9 @@ void triangleGenericOn(const mg::Shared& z, const float* mask, int n, int C, con
   mg::fence();                                    // (no rank rewrites its b rows while another may still copy them)
   releaseIfShort(n, C, { "trib." });
 }
+#else
+;
+#endif
 // bias[h][i][j] (or [h][j][i] when swapped) = scale * raw[q][h] for the pairs p0 + q, raw pair-major (a linear's)
 template <class TB>
 __global__ void biasFromFlatRowsK(const float* raw, TB* bias, size_t p0, size_t cnt, int n, int stride, int heads, bool swap,
@@ -1038,7 +1043,9 @@ __global__ void biasFromFlatRowsK(const float* raw, TB* bias, size_t p0, size_t 
 #endif
 template <class T>
 void rowAttentionGeneric(const mg::Shared& z, const float* mask, int n, int C, int heads, int D, const std::string& pre,
-                                bool swap) {
+                                bool swap)
+#if LF_BODY_T
+{
   const int Wd = heads * D;
   int lo, hi; rowsOf(n, mg::RANK, lo, hi);
   const int rowsHere = storedRows(n, mg::RANK);
@@ -1095,11 +1102,16 @@ void rowAttentionGeneric(const mg::Shared& z, const float* mask, int n, int C, i
   }
   releaseIfShort(n, C, { "grid.", "mpfa." });
 }
+#else
+;
+#endif
 // A pairformer block's pair updates on the sharded pair z (this rank's slab); zT a slab-sized buffer for z^T, made
 // (shared, as zTName) the first time a form here wants it - the fused forms on a card short of room never do
 template <class T>
 void pairUpdates(const mg::Shared& z, mg::Shared*& zTp, const std::string& zTName, const float* mask, int n, int C,
-                        const std::string& pre, bool swap, bool divide, int transitionFactor) {
+                        const std::string& pre, bool swap, bool divide, int transitionFactor)
+#if LF_BODY_T
+{
   auto zTof = [&]() -> const mg::Shared& { if (!zTp) zTp = &mg::shared(zTName, z.bytes); return *zTp; };
   // the fused forms where they apply (the 128/256-channel streaming triangle on a bf16 pair, the 128-channel 4 x 32
   // grid attention without biases), the generic ones otherwise
@@ -1178,6 +1190,9 @@ void pairUpdates(const mg::Shared& z, mg::Shared*& zTp, const std::string& zTNam
   if (rowsHere) transition<T>((float*)z.local, (size_t)rowsHere * n, C, transitionFactor, pre + ".pairTransition");
   stage("transition");
 }
+#else
+;
+#endif
 #if defined(LF_HOST_UNIT)
 #if LF_BODY_T
 #define LF_SH_INST template

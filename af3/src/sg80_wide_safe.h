@@ -34,6 +34,10 @@
 //         std::map, pvOvf pre-alloc) into locals before noexcept TLS commit; clean up
 //         via noexcept RAII + FORGET_HOOKS for --serve / --batch mixed-target folds.
 #pragma once
+#ifndef LF_ONCE_O
+#define LF_ONCE_O inline
+#define LF_BODY_O 1
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -419,7 +423,9 @@ inline ChainFloorSpec makeEmptyChainFloor() noexcept {
 // Canonicalization: full-chain IDs 0..chainCount-1 are assigned in ascending order of
 // each chain's first pure BK=8 block index, making the entire struct byte-for-byte
 // invariant to arbitrary bijective relabeling of asymId.
-inline ChainFloorSpec buildChainFloor(const int* asymId, int n) {
+LF_ONCE_O ChainFloorSpec buildChainFloor(const int* asymId, int n)
+#if LF_BODY_O
+{
   ChainFloorSpec out = makeEmptyChainFloor();
   if (!asymId || n <= 0 || n > MAX_N) return out;
 
@@ -503,6 +509,9 @@ inline ChainFloorSpec buildChainFloor(const int* asymId, int n) {
   out.pinnedCount = pinCnt;
   return out;
 }
+#else
+;
+#endif
 
 // Conservative upper bound on mandatory blocks per query block (diag[<=4] + tail[1] + pinned + rescued chains).
 inline constexpr int maxMandatoryBlocks(const ChainFloorSpec& floor) noexcept {
@@ -918,9 +927,11 @@ inline void poolQkAllRowsRef(
 // Stock stride-2 pooler (even rows only: b = b0, b0+2, ...) kept purely as a host
 // mutation baseline to prove odd-row ligands are invisible under stride-2 and rescued
 // under poolQkAllRowsRef.
-inline void poolQkStride2Ref(
+LF_ONCE_O void poolQkStride2Ref(
     const float* qkv, int B, int N, int b0, int qb,
-    PoolBlockStats& qOut, std::vector<PoolBlockStats>& kOut) {
+    PoolBlockStats& qOut, std::vector<PoolBlockStats>& kOut)
+#if LF_BODY_O
+{
   const int b1 = std::min(B, b0 + RB);
   const int nRows = (b1 > b0) ? ((b1 - b0 + 1) >> 1) : 0;
   const int nkBlk = (N + BK - 1) / BK;
@@ -987,6 +998,9 @@ inline void poolQkStride2Ref(
     }
   }
 }
+#else
+;
+#endif
 
 // Reference exact per-query-normalized bias aggregator (mirrors wide_safe_agg_bias_k).
 // biasNat[q * N + k] is natural-log pair bias for one head.
@@ -1059,14 +1073,16 @@ struct SelectRefResult {
 //     chain in ChainFloorSpec (order-independent!).
 //   - Fills remaining slots up to nkKeep with highest-scoring remaining blocks
 //     (tie-breaking strictly by lowest kb) and returns strictly ascending BlkIdx.
-inline SelectRefResult selectSafeWideBlocksRef(
+LF_ONCE_O SelectRefResult selectSafeWideBlocksRef(
     const PoolBlockStats& qSt,
     const std::vector<PoolBlockStats>& kSt,
     const std::vector<float>& bQavg,
     const std::vector<float>& bQmax,
     int qb, int nkBlk, int nkKeep, float scale,
     const ChainFloorSpec& floor,
-    bool enableChainRescue = CHAIN_RESCUE) {
+    bool enableChainRescue = CHAIN_RESCUE)
+#if LF_BODY_O
+{
   SelectRefResult res{};
   if (nkBlk <= 0 || nkBlk > MAX_NK_BLK) return res;
 
@@ -1186,6 +1202,9 @@ inline SelectRefResult selectSafeWideBlocksRef(
   }
   return res;
 }
+#else
+;
+#endif
 
 // Reference FP32 attention over a set of selected BK=8 blocks (or all blocks when dense)
 // for a single row b and query token q, for host parity testing.

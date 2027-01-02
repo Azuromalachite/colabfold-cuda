@@ -115,11 +115,13 @@ inline const Packed* packedWeights(const std::string& key, const half* Wp, const
   return &(cache[key] = p);
 }
 
-inline bool run(const std::string& pre, const float* pair, const float* mask,
+LF_ONCE_P bool run(const std::string& pre, const float* pair, const float* mask,
                 const float* lnScale, const float* lnOffset,
                 const half* Wp, const half* Wgate, const half* Wgl,
                 __nv_fp8_e4m3* a8, __nv_fp8_e4m3* b8, half* t2,
-                int n, int np, size_t cs, int C, int K, bool tr, int prodLim = -1) {
+                int n, int np, size_t cs, int C, int K, bool tr, int prodLim = -1)
+#if LF_BODY_P
+{
   if (!fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0) return false;
@@ -300,5 +302,8 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
   return launch(PAIR16, tr, C, pair, mask, lnScale, lnOffset, tmW, p->sfW,
                 x8, sfX, rChunk, a8, b8, t2, n, np, cs, liveAb, ovf, STREAM);
 }
+#else
+;
+#endif
 }  // namespace mx8ti12
 #endif

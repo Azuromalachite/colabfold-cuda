@@ -74,7 +74,9 @@ inline bool isWideC(int C) {
 
 // Probe readiness & pre-pack ALL eligible wide non-confidence triangle input & output weights once at load
 // (and again after any FORGET_HOOKS clear). Must be called outside CUDA graph capture.
-inline void prepareModel() {
+LF_ONCE_T void prepareModel()
+#if LF_BODY_T
+{
   State& s = state();
   if (!s.hooked) {
     FORGET_HOOKS.push_back([] { clearCache(); });
@@ -209,6 +211,9 @@ inline void prepareModel() {
   rb.committed = true;
   s.prepared = true;
 }
+#else
+;
+#endif
 
 // Everything runIn() tests that does not need the call's pointers or its shape: the card, the
 // flags, the head, the width, and whether this prefix's weights are packed and ready. The scratch

@@ -2719,9 +2719,11 @@ LF_H90_LAUNCH(void tu_launchToutGin(bool k8q8, bool tgHacc, int lm, bool k136, b
 #endif
 
 #if !defined(LF_TOUT90_TU)
-inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float* bc, const float* gi, const float* bi,
+LF_ONCE_P bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float* bc, const float* gi, const float* bi,
                         const half* Wout, const half* Wg, float* pair, int L, int Lp, bool prodE8 = false, float* prodScalePtr = nullptr,
-                        const float* ob = nullptr, const float* gb = nullptr) {
+                        const float* ob = nullptr, const float* gb = nullptr)
+#if LF_BODY_P
+{
   static const bool hopper = hopperKernels();
   if (!hopper || !FUSE_GIN.want || L < h90TriMin() || Lp % 8 || FUSE_GIN.heads != 4) return false;
   if (FUSE_GIN.k8 && !FUSE_GIN.q8) return false;
@@ -3043,6 +3045,9 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   FUSE_GIN.done = true;
   return true;
 }
+#else
+;
+#endif
 #endif
 
 // ---- fused toutg90K(out, prod_T = triContractTN(b, a)) + tin90K(in, T=true, bf16 planes) for 16-bit --no-fp8 (AF3_TOUT_TIN16=0 off):
@@ -3888,9 +3893,11 @@ inline bool canFuseTin16(int L, int Lp) {
   return hopper && FUSE_TIN16.want && FUSE_TIN16.L == L && FUSE_TIN16.Lp == Lp && L >= h90TriMin() && (Lp % 16) == 0;
 }
 
-inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const float* bc, const float* gi, const float* bi,
+LF_ONCE_P bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const float* bc, const float* gi, const float* bi,
                           const half* Wout, const half* Wg, float* pair, int L, int Lp,
-                          const float* ob = nullptr, const float* gb = nullptr) {
+                          const float* ob = nullptr, const float* gb = nullptr)
+#if LF_BODY_P
+{
   const bool out8 = FUSE_TIN16.out8;
   if (!canFuseTin16(L, Lp)) return false;
   if (out8 ? (!FUSE_TIN16.a8 || !FUSE_TIN16.b8) : (!FUSE_TIN16.a16 || !FUSE_TIN16.b16)) return false;
@@ -4052,6 +4059,9 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   FUSE_TIN16.done = true;
   return true;
 }
+#else
+;
+#endif
 #endif
 
 // ---- fused toutg90K(out, prod_T = triContractTN(b, a)) + tin90K(in, T=true, e4m3 planes) for 8-bit path (AF3_TOUT_TIN8=0 off):
@@ -5069,12 +5079,14 @@ inline bool canConsumeProdE8(int L, int Lp, bool outgoing) {
   return FUSE_GIN.want && FUSE_GIN.heads == 4 && FUSE_GIN.k8 && FUSE_GIN.q8 && lm == 3 && tgE8Ok && tgE8Env != 0 && qkvE8;
 }
 
-inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const float* bc, const float* gi, const float* bi,
+LF_ONCE_P bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const float* bc, const float* gi, const float* bi,
                          const half* Wout, const half* Wg, float* pair, int L, int Lp, bool prodE8 = false, float* prodScalePtr = nullptr
 #if LF_AF2_TOUT_TIN8_E8 && !defined(LF_AF3_MAIN_TU)
                          , const float* ob = nullptr, const float* gb = nullptr
 #endif
-) {
+)
+#if LF_BODY_P
+{
   if (!canFuseTin8(L, Lp) || !FUSE_TIN8.a8 || !FUSE_TIN8.b8) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
   if (L < Lp) {
@@ -5204,6 +5216,9 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
   FUSE_TIN8.done = true;
   return true;
 }
+#else
+;
+#endif
 
 template <int R, int NST>
 inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, const float* bc, const float* gi, const float* bi,

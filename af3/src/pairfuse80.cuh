@@ -3289,9 +3289,11 @@ inline void warm() {
 #endif
 }
 
-inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
+LF_ONCE_P bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
                        const half* Wout, half* t2, float* pair,
-                       __nv_bfloat16* aIn, __nv_bfloat16* bIn, int n, int np, size_t cs, int Kout) {
+                       __nv_bfloat16* aIn, __nv_bfloat16* bIn, int n, int np, size_t cs, int Kout)
+#if LF_BODY_P
+{
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_TIN.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_TOUT_TIN) || FUSE_TIN.n != n) return false;
 #if LF_TRICONTRACT_H16_SM86
@@ -3435,9 +3437,14 @@ inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const fl
   return false;
 #endif
 }
+#else
+;
+#endif
 
-inline bool runToutGin(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
-                       const half* Wout, const half* t2In, float* pair, int n, int np, size_t cs, int Kout) {
+LF_ONCE_P bool runToutGin(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
+                       const half* Wout, const half* t2In, float* pair, int n, int np, size_t cs, int Kout)
+#if LF_BODY_P
+{
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_GIN.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_TOUT_GIN) || FUSE_GIN.n != n) return false;
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
@@ -3528,9 +3535,14 @@ inline bool runToutGin(const __nv_bfloat16* prod, const float* cnScale, const fl
   return false;
 #endif
 }
+#else
+;
+#endif
 
-inline bool runGoutGin(const half* gatheredRow, const half* WoutRow, const float* obRow, float* pair,
-                       half* qkvgCol, half* biasCol, int n, int heads, int stride) {
+LF_ONCE_P bool runGoutGin(const half* gatheredRow, const half* WoutRow, const float* obRow, float* pair,
+                       half* qkvgCol, half* biasCol, int n, int heads, int stride)
+#if LF_BODY_P
+{
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_GOUT_GIN.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_GOUT_GIN) || FUSE_GOUT_GIN.n != n) return false;
 #if LF_PF_I8_RES && defined(LF_AF3_MAIN_TU) && !LF_REG_STAGES && !LF_PAIR_FP16
@@ -3626,6 +3638,9 @@ inline bool runGoutGin(const half* gatheredRow, const half* WoutRow, const float
   return false;
 #endif
 }
+#else
+;
+#endif
 
 inline bool canRunGoutTrans() {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES

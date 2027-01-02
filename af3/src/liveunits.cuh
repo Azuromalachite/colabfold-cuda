@@ -282,7 +282,9 @@ __global__ void updateSizeK(const float* __restrict__ Wo, const double* __restri
 #define LF_SPENT_RMS 1e-3
 #endif
 
-inline void orderPlanes(int seg, bool f32) {
+LF_ONCE_T void orderPlanes(int seg, bool f32)
+#if LF_BODY_T
+{
 #if LF_LIVE_UNITS
   PLANES.clear();
   struct Layer { std::string pre; int C; size_t at; };
@@ -390,6 +392,9 @@ inline void orderPlanes(int seg, bool f32) {
   (void)seg;
 #endif
 }
+#else
+;
+#endif
 
 // STATIC BILINEAR QK RANK-32 + OFFLINE H_32 (Chai-1 D=64 -> D_qk=32, --approx=2):
 // For trunk PairAttn layers with C=256, heads=4, D=64, computes the input-metric-weighted
@@ -407,7 +412,9 @@ inline LF_TLS std::map<std::string, std::vector<half>> CHAI_QK32;
 inline LF_TLS std::set<std::string> BILINEAR_QK_D32;
 inline bool isQk32Layer(const std::string& pre) { return BILINEAR_QK_D32.count(pre) != 0; }
 
-inline void factorBilinearQkD32(int seg, bool f32, bool separate) {
+LF_ONCE_T void factorBilinearQkD32(int seg, bool f32, bool separate)
+#if LF_BODY_T
+{
   (void)separate;
   BILINEAR_QK_D32.clear();
   if (f32 || !approxAllowed(2) || !M.flag("trunk.dialect.chaiAtomStack")) return;
@@ -652,5 +659,8 @@ inline void factorBilinearQkD32(int seg, bool f32, bool separate) {
           factored, nL, (double)LF_BILINEAR_QK_D32_MIN_E);
 #endif
 }
+#else
+;
+#endif
 #endif
 }  // namespace live

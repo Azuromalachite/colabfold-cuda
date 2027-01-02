@@ -736,7 +736,9 @@ inline double familyFitTimes() {
   if (M.flag("trunk.dialect.protenixScores")) return PROTENIX2_FIT_TIMES;
   return 1.0;
 }
-inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false, int64_t extraFree = 0) {
+LF_ONCE_T bool foldFits(int n, int C, bool stays16 = false, bool quiet = false, int64_t extraFree = 0)
+#if LF_BODY_T
+{
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
   f = addSignedSaturating(f, extraFree);
@@ -784,6 +786,9 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false, int
           "~%d tokens\n", n, need / 1e9, f / 1e9, most);
   return false;
 }
+#else
+;
+#endif
 // Chai-1, Protenix-2 and Mol-1 read their whole alignment (makeTrunk), where foldFits counts 1,024 rows and shortPair
 // none: Mol-1's 16,384 rows at 762 tokens hold 9.7 GB to the fold's end, nine times its f32 pair. Beside the rows and the
 // outer product's two operands, the ordinary paths need this many times the f32 pair - more for Mol-1, whose
@@ -974,9 +979,11 @@ inline void trunkMsa(Trunk& t) {
 inline void releaseTrunkMsa(Trunk& t) { if (t.msa) { freeEither(t.msa); t.msa = nullptr; } }
 // wantPair16: the fold will hold its pair in bf16 where every stack takes it (af3.cu's want16) - allocated so here, never
 // as an f32 pair first: that pair was 24.5 GB at 6,916 tokens, a transient peak, and 51 GB at 10,000 does not allocate
-inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc = nullptr);
-inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 = false, const float* targetFeatDev = nullptr,
-                       bool skipTrunk = false, bool wantMsa16 = false) {
+LF_ONCE_T void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc = nullptr);
+LF_ONCE_T Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 = false, const float* targetFeatDev = nullptr,
+                       bool skipTrunk = false, bool wantMsa16 = false)
+#if LF_BODY_T
+{
   Trunk t{};
   t.n = (int)M.meta("batch.tokens");
   t.C = (int)M.meta("trunk.embedder.pairChannels");
@@ -1126,6 +1133,9 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   }
   return t;
 }
+#else
+;
+#endif
 
 // a packed cell (msa_draw.h unpackMsaRow: the code a signed byte, then the deletion count, the mask bit, the paired
 // bit) into the trunk's four arrays, in place over the codes it was copied into: the same values unpackMsaRow writes
@@ -1174,7 +1184,9 @@ __global__ void gatherMsaCellsK(const int32_t* pool, const int* draw, int chains
 #ifndef LF_MSA_DEVICE_DRAW
 #define LF_MSA_DEVICE_DRAW 1
 #endif
-inline bool drawPackedOnDevice(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc) {
+LF_ONCE_T bool drawPackedOnDevice(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc)
+#if LF_BODY_T
+{
   if (!LF_MSA_DEVICE_DRAW || !t.drawn || sharded(t) || !t.msa || t.Cm < (t.m16 ? 2 : 1) || t.S <= 0 || t.S > 65535) return false;
   const Entry& e = M.at("batch.msaPacked");
   const size_t n = (size_t)t.n;
@@ -1203,6 +1215,9 @@ inline bool drawPackedOnDevice(Trunk& t, const std::vector<int>& chosen, const s
       t.msaRows, t.deletion, t.msaMask, t.msaPairedRows, t.queryDrawn);
   return true;
 }
+#else
+;
+#endif
 
 // the S rows' packed cells from a packed pool: each drawn row whole, or - the slot draw - each run of one chain's tokens
 // from the pool row slotSrc names for that chain, a donor's paired bit cleared (unpackSlotRow: a filled part is never a
@@ -1226,7 +1241,9 @@ inline void gatherPackedRows(const Trunk& t, const int32_t* pool, const std::vec
 }
 // the trunk's S rows from these pool rows, through the pinned staging (refilled only once the last copies have run)
 // (slotSrc: msaSlotSources' per-chain rows, the slot draw)
-inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc) {
+LF_ONCE_T void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc)
+#if LF_BODY_T
+{
   lf::MsaPoolView pool;
   if (M.has("batch.msaPacked")) pool.packed = M.i("batch.msaPacked");
   else { pool.codes = M.i("batch.msa"); pool.deletion = M.f("batch.deletionMatrix"); pool.mask = M.f("batch.msaMask"); }
@@ -1267,6 +1284,9 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
   CK(cudaMemcpyAsync(t.queryDrawn, t.hostQuery, 4, cudaMemcpyHostToDevice, STREAM));
   CK(cudaEventRecord(t.drawDone, STREAM));
 }
+#else
+;
+#endif
 
 // The rows pass `t.pass` reads (msa_draw.h), into the trunk's MSA buffers. Called by the fold before each pass and
 // OUTSIDE a graph capture - a recycle pass replays as one captured graph, and a captured copy would replay one pass's
@@ -1461,7 +1481,9 @@ inline void linearIntoPair(const T* X, float* pair, bool p16, size_t r0, size_t 
 
 // The embedder up to and including the template term. `onSeam` sees the pair after each.
 template <class T>
-void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)>& onSeam) {
+void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)>& onSeam)
+#if LF_BODY_T
+{
   int n = t.n, C = t.C; size_t pairs = (size_t)n * n;
   const std::string E = "trunk.embedder.";
   float* lr = scratch<float>("emb.lr", 2 * (size_t)n * C);
@@ -1698,6 +1720,9 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   buildSingle();
   ++t.pass;
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- template stack
 // act[i][j] += row[j] + column[i]   (aatype one-hot projections, per axis)
@@ -2114,7 +2139,9 @@ inline bool ensureTemplateC128Weights(const std::string& P, int nb) {
   return true;
 }
 template <class T>
-void templateEmbedding(Trunk& t, float* out) {
+void templateEmbedding(Trunk& t, float* out)
+#if LF_BODY_T
+{
   int n = t.n, Cq = t.C;
   // no slot that counts (boltz2's empty ones weigh zero): the stack would add outputLinear(relu(0)) - nothing, the
   // projection has no bias - so none of its pair-sized buffers is made (8.8 GB a rank at 16,549 tokens on 8 x 40 GB,
@@ -2501,6 +2528,9 @@ void templateEmbedding(Trunk& t, float* out) {
   if (tight) releaseScratch({ "p16." });     // (not held into the next pass's template stack, which binds there)
   if (giveBack) { mg::release({ "sh.tz", "sh.bg", "sh.biasg" }); if (zTBytes) t.zTS = &mg::shared("sh.zT", zTBytes); }
 }
+#else
+;
+#endif
 
 #include "nucleo_templates.cuh"
 
@@ -2667,7 +2697,9 @@ inline void pass(Trunk& t, int pass, int lastPass) { if (pass == 0) reset(t); t.
 template <class T>
 void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                       T* lnAttOut = nullptr, const std::string& attLnScale = "", const std::string& attLnOffset = "",
-                      bool keep0 = false, bool msaLnFree = false, uint8_t* projectedLR = nullptr) {
+                      bool keep0 = false, bool msaLnFree = false, uint8_t* projectedLR = nullptr)
+#if LF_BODY_T
+{
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   const int qlo = sharded(t) ? t.shardLo : 0, qhi = sharded(t) ? t.shardLo + t.shardRows : n;   // (the rows written)
   int O = (int)M.meta(pre + ".outerChannels");
@@ -3215,6 +3247,9 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   }
   if (keepFallback || keep80) opm0::kept(t, opmI8.active);
 }
+#else
+;
+#endif
 // chai-1's GROUPED outer product (af3-any-model modules.py): x = LN(m); L, R = x Wl, x Wr reshaped
 // [S][n][G][K], times the MSA mask; P[i,j,g,k,l] = sum_s L[s,i,g,k] R[s,j,g,l] - NOT divided by any count;
 // P = LN(P; eps 0.1, scale, offset) over its G*K*K; pair += P Wout + b. f32 throughout: the sum grows with
@@ -4007,7 +4042,9 @@ inline LF_TLS bool MSA_OT_DONE = false;
 // True if this call allocated the full msaatt.ln and has finished reading it.
 template <class T>
 bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelTransition = "", T* lnGiven = nullptr,
-                  const msa192::Projected* projected = nullptr) {
+                  const msa192::Projected* projected = nullptr)
+#if LF_BODY_T
+{
   if (sharded(t)) {
     if (!parallelTransition.empty()) { fprintf(stderr, "a sharded pair: not chai-1's MSA update\n"); lfExit(1); }
     msaAttentionSharded<T>(t, pre); return false;
@@ -4295,6 +4332,9 @@ bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   if (shortPair(pairs, C)) { releaseScratch({ "msaatt." }); return false; }
   return !lnGiven && !lnBlocked && !defer;
 }
+#else
+;
+#endif
 
 // Precompute opm.ln on update-first wide-MSA blocks (Cm=128/192, e.g. OpenDDE) so outerProductMean
 // reaches Hopper FP8 gopm8::runPlain8 + opmP8 (instead of falling back to FP16 cuBLAS + opmOut90K<C,false>).
@@ -5204,7 +5244,9 @@ inline bool st90Eligible(bool pair16, int n, int C, int heads, int d, const floa
 // form's two halves, for the trunk's second stream (pairformerBlockAt)
 template <class T>
 float* singleTrack(float* single, const float* pair, const float* seqMask, int n, int C, int Cs,
-                 const std::string& B, const float* extraBias = nullptr, int shardLo = -1, int phase = 0, float* plGiven = nullptr) {
+                 const std::string& B, const float* extraBias = nullptr, int shardLo = -1, int phase = 0, float* plGiven = nullptr)
+#if LF_BODY_T
+{
   // shardLo >= 0: several GPUs on a sharded pair (sharded.cuh) - `pair` is this rank's slab, rows from shardLo; the
   // query-row blocks are this rank's rows, their outputs all-gathered
   // a bf16 pair (PAIR16) is read here only for the pair logits; everything else is the f32 single
@@ -5518,6 +5560,9 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
   singleTransition();
   return nullptr;
 }
+#else
+;
+#endif
 
 // The trunk's single track on a SECOND STREAM (set around the trunk's own block loop, joined after it): a block's pair
 // updates do not read the single, so block b's single track - after its one read of the pair, the pair logits, on the
@@ -5827,7 +5872,9 @@ void pairformerBlock(Trunk& t, int k
 #if LF_GT3_TIN8 || LF_ROWCOL8
                      , const std::string& nextB = ""
 #endif
-                     ) {
+                     )
+#if LF_BODY_T
+{
   if (sharded(t)) {        // several GPUs: this rank's slab
     const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
     sh::pairUpdates<T>(*t.zS, t.zTS, "sh.zT", t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
@@ -5847,6 +5894,9 @@ void pairformerBlock(Trunk& t, int k
   pair_mla::endBlock();
 #endif
 }
+#else
+;
+#endif
 
 // Mol-1's width adapters (PairformerWidthAdapter): pair rows through a bias-free linear into a pair of another width
 // - not added, the output IS the new pair - in row chunks, at the pair's storage (bf16 under t.p16) on both sides
@@ -6021,7 +6071,9 @@ __global__ void distogramChangeK(const float* logits, float* prev, double* acc, 
 ;
 #endif
 // this pass's change in angstroms (pass 0: none, -1; INFINITY on non-finite or invalid geometry)
-inline double distogramChange(Trunk& t, int pass) {
+LF_ONCE_T double distogramChange(Trunk& t, int pass)
+#if LF_BODY_T
+{
   int bins = (int)M.meta("trunk.distogram.bins");
   if (t.n <= 0 || bins <= 2) return INFINITY;
   if ((size_t)t.n > SIZE_MAX / (size_t)t.n) return INFINITY;
@@ -6047,6 +6099,9 @@ inline double distogramChange(Trunk& t, int pass) {
   const double rms = std::sqrt(sum / (double)pairs);
   return std::isfinite(rms) ? rms : INFINITY;
 }
+#else
+;
+#endif
 // 🔴 THE CONTACT THRESHOLDS, CUT AGAINST THIS MODEL'S OWN DISTOGRAM. The exporter sends each token's contact
 // class (shared/af3/featurise/contact-classes.js) and the bins are counted here, by the page's rule
 // (shared/heads/contact-threshold.js contactBinsByPair, af3ContactBins) over THIS bundle's bin count - which
@@ -6291,7 +6346,9 @@ inline bool launchDistogramContactFused64(const Trunk& t, const int* contactBins
 }
 #endif
 // Shared by immediate download and the pinned, event-backed copy.
-inline float* contactProbabilitiesDevice(Trunk& t, size_t pairs) {
+LF_ONCE_T float* contactProbabilitiesDevice(Trunk& t, size_t pairs)
+#if LF_BODY_T
+{
   int bins = (int)M.meta("trunk.distogram.bins");
   const int* contactBins = contactBinsDevice(t.n, bins);
   float* out = scratch<float>("disto.contact", pairs);
@@ -6327,6 +6384,9 @@ inline float* contactProbabilitiesDevice(Trunk& t, size_t pairs) {
   contactProbsK<<<blocks(pairs), 256, 0, STREAM>>>(logits, contactBins, t.pairMask, out, pairs, bins);
   return out;
 }
+#else
+;
+#endif
 inline std::vector<float> contactProbabilities(Trunk& t) {
   if (!M.has("batch.contactClasses")) return {};
   const size_t pairs = (size_t)t.n * t.n;
@@ -6371,7 +6431,9 @@ inline bool contactProbabilitiesAsync(Trunk& t, ContactAsyncBuf& buf, size_t& ou
 
 // ...on a sharded pair (several GPUs): this rank's rows, their transposed rows the same rows of z^T (one all-to-all
 // transpose of the trunk's slab), every rank's probabilities read onto rank 0. Collective; rank 0's result
-inline std::vector<float> contactProbabilitiesSharded(Trunk& t) {
+LF_ONCE_T std::vector<float> contactProbabilitiesSharded(Trunk& t)
+#if LF_BODY_T
+{
   if (!M.has("batch.contactClasses")) return {};
   const int n = t.n, C = t.C, bins = (int)M.meta("trunk.distogram.bins");
   const int* contactBins = contactBinsDevice(n, bins);
@@ -6406,6 +6468,9 @@ inline std::vector<float> contactProbabilitiesSharded(Trunk& t) {
   mg::release({ "sh.ct." });
   return out;
 }
+#else
+;
+#endif
 
 // Mol-1 draws a different number of MSA rows on each pass. Capture only the
 // fixed-width part between the two adapters. Keep the draw, MSA and mixer eager.
@@ -6541,7 +6606,9 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
 #if LF_MOL1_NARROW_GRAPH
               , Mol1NarrowGraph* narrowGraph = nullptr
 #endif
-              ) {
+              )
+#if LF_BODY_T
+{
   embed<T>(t, onSeam); stage("embed"); memReport("  trunk: embedded");
   size_t pairs = (size_t)t.n * t.n;
   // on a card short of room, the embedder's and template stack's scratch given back before the MSA
@@ -7024,3 +7091,6 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   onSeam("trunk_out_pair", t.pair, pairs * t.C);
   onSeam("single", t.single, (size_t)t.n * t.Cs);
 }
+#else
+;
+#endif

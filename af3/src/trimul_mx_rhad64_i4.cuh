@@ -938,13 +938,15 @@ inline void probeRho(cudaStream_t stream, bool outgoing, int np, int C,
   rhoProbeI4K<<<1, 256, 0, stream>>>(srcA, srcB, dUseI8, outgoing ? 1 : 0, np, C, rhoThr);
 }
 
-inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
+LF_ONCE_P void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
                 const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p,
                 unsigned char* ws, unsigned* ovf, const uint8_t* skipIf = nullptr
 #if defined(LF_TRI_JLM0) && LF_TRI_JLM0
                 , const uint8_t* extDead = nullptr
 #endif
-                ) {
+                )
+#if LF_BODY_P
+{
   const int cChunk = chunkOf(C, np);
   const int nPad = (np + 127) & ~127;
   const int kPad = (np + 255) & ~255;
@@ -1024,6 +1026,9 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
 #endif
   }
 }
+#else
+;
+#endif
 
 }  // namespace trimul_mx_rhad64_i4
 #endif  // LF_TRI_MX_I4

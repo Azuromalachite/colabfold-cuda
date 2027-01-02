@@ -583,7 +583,9 @@ inline bool ensureAttr() {
   return state == 1;
 }
 
-inline bool prepare(bool forceRescan = false) {
+LF_ONCE_T bool prepare(bool forceRescan = false)
+#if LF_BODY_T
+{
   CACHE.ensureHook();
   if (CACHE.prepared && !forceRescan) return CACHE.slab.ptr != nullptr;
   if (capturingNow()) {
@@ -675,6 +677,9 @@ inline bool prepare(bool forceRescan = false) {
   CACHE.prepared = true;
   return true;
 }
+#else
+;
+#endif
 
 #endif  // LF_TRIIN128_I8
 

@@ -321,8 +321,10 @@ fusedTransitionH16Sm12K(float* __restrict__ x, const float* __restrict__ lnScale
 ;
 #endif
 
-inline bool fusedTransitionH16Sm12(float* x, size_t rows, int C, int I, const float* lnScale, const float* lnOffset,
-                                   const half* W1, const half* W2) {
+LF_ONCE_P bool fusedTransitionH16Sm12(float* x, size_t rows, int C, int I, const float* lnScale, const float* lnOffset,
+                                   const half* W1, const half* W2)
+#if LF_BODY_P
+{
   constexpr size_t SMEM = 49152;
   if (C != 128 || I <= 0 || (I % 32) != 0 || rows == 0 || !x || !lnScale || !lnOffset || !W1 || !W2 ||
       !lfmath::allowApprox() || !haccAllowed() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD ||
@@ -358,6 +360,9 @@ inline bool fusedTransitionH16Sm12(float* x, size_t rows, int C, int I, const fl
       x, lnScale, lnOffset, w1t, W2, rows, I, ovf12));
   return true;
 }
+#else
+;
+#endif
 #endif
 
 // RELU: AlphaFold 2's transition - x += ReLU(LN(x) W1 + b1) W2 + b2, W1 [C][I] (one half, not SwiGLU's two);
@@ -1368,7 +1373,9 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
   else fusedTransitionAt<8, RELU>(x, rows, I, lnScale, lnOffset, W1, W2, b1, b2);
   return true;
 }
-inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::string& pre) {
+LF_ONCE_P bool fusedTransition(float* x, size_t rows, int C, int I, const std::string& pre)
+#if LF_BODY_P
+{
   // (64 channels - the MSA's transition: a Hopper card's resident-weight wgmma kernel, trans90.cuh; else the one-tile form)
   if (C == 64 && ccMajor() >= 8) {
     if (!PAIR16 && tr90::run64(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
@@ -1402,6 +1409,9 @@ inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::stri
   return fusedTransitionRaw(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                             Wh(pre + ".transition1"), Wh(pre + ".transition2"));
 }
+#else
+;
+#endif
 #else  // LF_NO_C128_FUSED
 #ifndef LF_FTRANS16H_SM12
 #define LF_FTRANS16H_SM12 0

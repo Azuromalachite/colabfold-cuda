@@ -1225,12 +1225,14 @@ inline void bytesOrder(half* dst, const half* src, int NQ) {
                              cudaMemcpyDeviceToDevice, STREAM));
 }
 #endif
-inline bool gridIn256F16(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
+LF_ONCE_P bool gridIn256F16(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
                          int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi, float vs, float qs, float q8s = 0.f
 #if LF_BILINEAR_QK_D32 != 0
                          , bool qk32 = false
 #endif
-                         ) {
+                         )
+#if LF_BODY_P
+{
   if ((NQ != 512 && NQ != 1024 && !(LF_BILINEAR_QK_D16 && NQ == 768)) || (q0 + rows) >> 32) return false;
 #if LF_BILINEAR_QK_D32 != 0
   QK32_WRITTEN = false;
@@ -1380,6 +1382,9 @@ inline bool gridIn256F16(const float* pair, const float* lnScale, const float* l
   }
   return true;
 }
+#else
+;
+#endif
 
 // Hopper BF16 pair, 256 channels, 512 or 1024 projected columns. The 16-bit
 // floor counts pair rows (375 tokens for a square grid). Lowering it changes
@@ -1397,13 +1402,15 @@ inline bool gridIn256Use(int NQ, size_t rows, int heads) {
   const bool on = fp8 || (hopperKernels() && f16On);
   return on && PAIR16 && (NQ == 512 || NQ == 1024) && rows && rows >= minRows && heads <= Q_HEADS && !(rows >> 32);
 }
-inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
+LF_ONCE_P bool gridIn256(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
                       int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi,
                       float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr, float q8s = 0.f
 #if LF_BILINEAR_QK_D32_ANY
                       , bool qk32 = false
 #endif
-                      ) {
+                      )
+#if LF_BODY_P
+{
 #if LF_BILINEAR_QK_D32_ANY
   QK32_WRITTEN = false;
 #endif
@@ -1527,4 +1534,7 @@ inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOf
   }
   return true;
 }
+#else
+;
+#endif
 }  // namespace tri90

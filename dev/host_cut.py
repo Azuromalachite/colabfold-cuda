@@ -213,7 +213,7 @@ def bare(pattern, s):
 def host_function(head, device):
     """Whether a brace after `head` opens the body of a host function that can stand as a declaration."""
     p, words = head.find('('), set(re.findall(r'\w+', head))
-    if p <= 0 or not words & {'inline', 'static', 'template', 'LF_ONCE_O', 'LF_ONCE_H', 'LF_ONCE_T'} or words & {'for', 'if', 'while', 'switch', 'else', 'do', 'catch', 'return', 'constexpr', 'enum', 'union', 'operator', 'using', '__attribute__'} or words & device:
+    if p <= 0 or not words & {'inline', 'static', 'template', 'LF_ONCE_O', 'LF_ONCE_H', 'LF_ONCE_T', 'LF_ONCE_P'} or words & {'for', 'if', 'while', 'switch', 'else', 'do', 'catch', 'return', 'constexpr', 'enum', 'union', 'operator', 'using', '__attribute__'} or words & device:
         return False
     flat = bare(r'\([^()]*\)', head)           # without argument lists
     plain = bare(r'<[^<>]*>', flat)            # ... and template lists

@@ -28,6 +28,10 @@
 //         std::map, lfMalloc) succeed; commit noexcept into TLS, clean up via
 //         noexcept RAII + FORGET_HOOKS for --serve / --batch.
 #pragma once
+#ifndef LF_ONCE_P
+#define LF_ONCE_P inline
+#define LF_BODY_P 1
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -672,12 +676,14 @@ static_assert(std::is_nothrow_destructible_v<JobScope>,
 //   - Any non-finite score or >= 1e29f triggers all-ones (fullM) fail-safe.
 //   - peakMode: 0 = mean over QT, 1 = mean + post-F/T per-QT non-diag peak pin, 2 = max-over-QT.
 //   - chainRescue: when true, applies ChainFloorSpec per-chain best-tile rescue after F/T.
-inline uint64_t selectJointMaskRef(
+LF_ONCE_P uint64_t selectJointMaskRef(
     const float* scores, int tiles, int q0, int width,
     int rowStart, int rowEnd, int chunkRow0,
     uint32_t spDiag, const ChainFloorSpec& floor,
     int massFloorPct, int thrPct, int minKeep, int maxKeep,
-    bool pinLast, int peakMode, bool chainRescue) {
+    bool pinLast, int peakMode, bool chainRescue)
+#if LF_BODY_P
+{
   if (tiles < 1 || tiles > MAX_TILES) return 0ull;
   const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
   if (!scores || q0 < 0 || width < 1 || q0 + width > tiles) return fullM;
@@ -829,5 +835,8 @@ inline uint64_t selectJointMaskRef(
 
   return m & fullM;
 }
+#else
+;
+#endif
 
 }  // namespace seer_wide_safe

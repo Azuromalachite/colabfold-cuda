@@ -1454,7 +1454,9 @@ namespace widegemm80 {
 #define LF_UP_PAGE_CUBLAS 120804
 #endif
 struct DownPages { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b[2], c[2]; cublasLtMatmulAlgo_t algo; bool ok; };
-inline const DownPages* transDownPages(int C, int I, size_t r, size_t page, size_t last, const void* Wd, const void* X, const void* Y) {
+LF_ONCE_P const DownPages* transDownPages(int C, int I, size_t r, size_t page, size_t last, const void* Wd, const void* X, const void* Y)
+#if LF_BODY_P
+{
   if (r > (size_t)INT_MAX || (((uintptr_t)Wd | (uintptr_t)X | (uintptr_t)Y) & 15) != 0 || (C & 7) != 0 || (I & 7) != 0) { return nullptr; }
   static const bool lib = LF_UP_PAGE_CUBLAS == 0 || cublasLtGetVersion() == (size_t)LF_UP_PAGE_CUBLAS;
 #ifdef LF_UP_PAGE_LOG                                                          // (-DLF_UP_PAGE_LOG: why a chunk keeps its one call)
@@ -1540,10 +1542,15 @@ inline const DownPages* transDownPages(int C, int I, size_t r, size_t page, size
   }
   return it->second.ok ? &it->second : nullptr;
 }
+#else
+;
+#endif
 #endif
 // Wide pair transition (C in {320, 448} on all non-Hopper sm_80+; C = 384 on RTX 30, 512 on RTX 30 and 50: useTransition).
-inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre,
-                          bool neverWhole, size_t rowsMost) {
+LF_ONCE_P bool runTransition(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre,
+                          bool neverWhole, size_t rowsMost)
+#if LF_BODY_P
+{
 #if LF_WIDEGEMM80
   if (!useTransition(C, I, rows)) return false;
 #if LF_TRANSDOWN_H16_SM12 && LF_TRANSDOWN_H16_C384_SM12 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16
@@ -1672,6 +1679,9 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
   return false;
 #endif
 }
+#else
+;
+#endif
 }  // namespace widegemm80
 #include "fp8host.cuh"
 #include "toutgin8h12.h"
@@ -2010,8 +2020,10 @@ inline void launchTriIn256(const float* pair, const float* mask, const float* ln
 // outgoing GEMM's layout (TN) - the incoming one's operands read transposed (RectMap::T: b' whole, a' a block of
 // z^T's rows, which are z's columns), its t2 rows landing at their own pair's place in the block - on a plane and blocks
 // padded to 16 (an FP8 GEMM's leading dimensions)
-inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
-                              bool divideByLength) {
+LF_ONCE_P void triangleBlockedTN(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
+                              bool divideByLength)
+#if LF_BODY_P
+{
   using B16 = __nv_bfloat16; using TQ = __nv_fp8_e4m3;
   const int np = (n + 15) / 16 * 16; const size_t cs = (size_t)np * np;
   const int K = live::planes(pre, C);
@@ -2135,6 +2147,9 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
   releaseScratch({ "trib." });
   if (mg::splitting(pair)) mg::exchange(!outgoing, n, C, PAIR16 ? 2 : 4, np, 16);
 }
+#else
+;
+#endif
 // ...and on a Hopper card in 8 bits (its default), whose 8-bit triangle was the whole-plane one alone: a fold short of
 // room ran this blocked form on bf16 operands, its whole b (2 bytes a value, the bf16 pair's own size again) what set
 // the longest fold and squeezed the blocks beside it to their floor. The e4m3 form above holds b at half that. H100
@@ -2157,8 +2172,10 @@ inline bool trib8Hopper(int C) {
 #ifndef LF_TRI_TAIL128_SM80
 #define LF_TRI_TAIL128_SM80 0
 #endif
-inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
-                                 bool divideByLength, int np) {
+LF_ONCE_P void triangleBlockedFused(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
+                                 bool divideByLength, int np)
+#if LF_BODY_P
+{
   if (fp8Tensor() || trib8Hopper(C)) { triangleBlockedTN(pair, mask, n, C, pre, outgoing, divideByLength); return; }
   using B16 = __nv_bfloat16;
   const size_t cs = (size_t)np * np;
@@ -2255,6 +2272,9 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
   releaseScratch({ "trib." });
   if (mg::splitting(pair)) mg::exchange(!outgoing, n, C, PAIR16 ? 2 : 4, np, 8);
 }
+#else
+;
+#endif
 // x rounded to bfloat16 and back, nearest even (jax.lax.reduce_precision(x, 8, 7))
 __global__ void roundBf16K(float* x, size_t n)
 #if LF_OWN(0)
@@ -2932,7 +2952,9 @@ inline void triangleFused128(float* pair, const float* mask, int n, int np, size
 
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
-              bool divideByLength) {
+              bool divideByLength)
+#if LF_BODY_P
+{
   if (isDeadTriangle(pre)) {
 #if LF_GT3_TIN8 || LF_ROWCOL8
     if (outgoing) gout90::FUSE_TIN8 = {};
@@ -4130,6 +4152,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       gatedAddK<T, PT><<<blocks(gw), 256, 0, STREAM>>>(pairRow(into(pair), r0, C), t1, t2, rows * C));
   }
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- transition
 #include "fusedtransition.cuh"
@@ -4297,7 +4322,9 @@ template <class T>
 // rowsMost: the most rows this call site is ever handed (an MSA's trunk.Smax x tokens) - its whole-rows levers are
 // decided against that, so a pass with few rows cannot take room a later pass with more needs elsewhere; NEVER_WHOLE
 // for a call site that always takes its rows in chunks
-void transition(float* x, size_t rows, int C, int factor, const std::string& pre, T* xnGiven = nullptr, size_t rowsMost = 0) {
+void transition(float* x, size_t rows, int C, int factor, const std::string& pre, T* xnGiven = nullptr, size_t rowsMost = 0)
+#if LF_BODY_P
+{
   if (isDeadTransition(pre)) return;
   const bool neverWhole = rowsMost == NEVER_WHOLE;
   if (neverWhole) rowsMost = rows;
@@ -4684,6 +4711,9 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     linearIntoPairRows<T>(gated, into(x), r0, r, I, C, pre + ".transition2", "tr.x");
   }
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- grid attention kernels
 #include "flash.cuh"
@@ -5201,14 +5231,14 @@ template <int C> constexpr size_t lnNormHeadsSmem(int warps) { return (size_t)16
 #ifndef LF_LNH_MOL1
 #define LF_LNH_MOL1 1   // (Mol-1's 320 and 448: the pair-logits LN + head projection fused, as at 384/512; 0 = layerNormK + GEMM + layout)
 #endif
-LF_ONCE_T bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, int C, int heads,
+LF_ONCE_P bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, int C, int heads,
                         const std::string& scaleName, const std::string& offsetName, const std::string& projName, int ntr = 0,
                         half* biasOut = nullptr, int biasN = 0, int biasStride = 0, bool biasSwap = false, float biasScale = 1.f
 #if LF_STRUCTURAL_FAST
                         , const float* extraBias = nullptr
 #endif
                         )
-#if LF_BODY_T
+#if LF_BODY_P
 {
   if (heads > 16) return false;
   const bool wideOk = (C == 256 || C == 384 || C == 512 || (LF_LNH_MOL1 && (C == 320 || C == 448)));
@@ -5763,7 +5793,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_GRID_STRIP12_HOST
                    , goutgin12::GridStripPlan* stripPlan = nullptr
 #endif
-                   ) {
+                   )
+#if LF_BODY_P
+{
 #if LF_FL_SP_PASSES && LF_FL_SP_SEER && defined(LF_AF3_MAIN_TU)
   // A later chunk must never borrow a bias summary from another grid.
 #if LF_FL16_SEER_WIDE
@@ -9639,11 +9671,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   }
   if (mg::splitting(pair)) mg::exchange(tr && !RESIDUAL_UNTRANSPOSED, n, C, PAIR16 ? 2 : 4, n, 1);
 }
+#else
+;
+#endif
 
 // Run parallel gridRow + gridCol and fuse both output projections into ONE K=2*Wd GEMM into dst.
-LF_ONCE_T bool gridAttentionJoined256(float* src, float* dst, const float* mask, int n, int C,
+LF_ONCE_P bool gridAttentionJoined256(float* src, float* dst, const float* mask, int n, int C,
                                    const std::string& preRow, const std::string& preCol, bool swapBias)
-#if LF_BODY_T
+#if LF_BODY_P
 {
   static const bool joinOn = true;
   if (!joinOn || !PAIR16 || !MASK_ALL_ONES || TIGHT_STACK || mg::splitting(src) || C != 256) return false;
@@ -9777,11 +9812,13 @@ template <class T>
 #if LF_GT3_TIN8 || LF_ROWCOL8
 void pairUpdates(float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
                  bool divide, int transitionFactor, bool releaseBetween = false,
-                 const std::string& nextOutPre = "", const std::function<void(gout90::FuseTin8&)>& armLnh = nullptr) {
+                 const std::string& nextOutPre = "", const std::function<void(gout90::FuseTin8&)>& armLnh = nullptr)
 #else
 void pairUpdates(float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
-                 bool divide, int transitionFactor, bool releaseBetween = false) {
+                 bool divide, int transitionFactor, bool releaseBetween = false)
 #endif
+#if LF_BODY_P
+{
 #if LF_ADA384_ON
   if constexpr (std::is_same_v<T, half>)
     if (ada384::block(into(pair), mask, n, C, pre, swap, divide, releaseBetween)) { stage("pair block"); return; }
@@ -11156,6 +11193,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   tin90::lnhFlushDeferred();
   if (releaseBetween) releaseScratch({ "tr." });
 }
+#else
+;
+#endif
 
 // pair rows as f32, into a chunk (shared by trunk distogram and diffusion pair conditioning)
 template <class X>

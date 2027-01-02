@@ -178,7 +178,9 @@ inline bool on(const float* pair, const float* mask, int n, int c, bool swap) {
 // The last block's hand-over: the outgoing triangle's input for the block NEXT_B, if the loop has named one
 inline LF_TLS std::string NEXT_B, READY_B;
 inline void loopStart() { NEXT_B.clear(); READY_B.clear(); }
-inline bool block(float* pair, const float* mask, int n, int c, const std::string& pre, bool swap, bool divide, bool lean) {
+LF_ONCE_P bool block(float* pair, const float* mask, int n, int c, const std::string& pre, bool swap, bool divide, bool lean)
+#if LF_BODY_P
+{
   const std::string nextB = NEXT_B, readyB = READY_B;
   loopStart();
   if (!on(pair, mask, n, c, swap) || !blockOn(pre)) return false;
@@ -281,6 +283,9 @@ inline bool block(float* pair, const float* mask, int n, int c, const std::strin
   if (heads) TRANS_HEADS.made = true;
   return true;
 }
+#else
+;
+#endif
 
 #if LF_ADA384_SM12
 struct RelaxedCaptureGuard {

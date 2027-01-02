@@ -832,7 +832,7 @@ inline size_t scratchBytes(int np, int C) {
          ;
 }
 
-inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
+LF_ONCE_P void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
                 const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p, unsigned char* ws
 #if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
                 , const uint8_t* onlyIf = nullptr
@@ -840,7 +840,9 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
 #if defined(LF_TRI_JLM0) && LF_TRI_JLM0
                 , const uint8_t* extDead = nullptr
 #endif
-                ) {
+                )
+#if LF_BODY_P
+{
   const int cChunk = chunkOf(C, np);
   const int nPad = (np + 127) & ~127;
   const int kPad = (np + 63) & ~63;
@@ -976,6 +978,9 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
 #endif
   }
 }
+#else
+;
+#endif
 
 }  // namespace trimul_mx_rhad64
 #endif  // LF_TRI_MX_RHAD64_I8 && LF_AF3_MAIN_TU

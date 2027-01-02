@@ -86,7 +86,9 @@ inline bool ensureReady(unsigned*& ovfOut) {
   return true;
 }
 
-inline const Packed* packedWeights(const std::string& key, const half* W, int K, int N, unsigned* ovf, const half* hostQk = nullptr) {
+LF_ONCE_P const Packed* packedWeights(const std::string& key, const half* W, int K, int N, unsigned* ovf, const half* hostQk = nullptr)
+#if LF_BODY_P
+{
   static LF_TLS std::map<std::string, Packed> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
@@ -170,6 +172,9 @@ inline const Packed* packedWeights(const std::string& key, const half* W, int K,
   }
   return &(cache[key] = p);
 }
+#else
+;
+#endif
 
 inline int chunkRows(size_t prs, int K, int N, bool isOut) {
   static LF_TLS int sms = 0;
@@ -286,7 +291,7 @@ inline bool canPairIn(const std::string& pre, const float* pair, int n, int C, i
   return packedWeights(pre + ".mx8gi12", Wh(qk), C, 4 * Wd, ovf) != nullptr;
 }
 
-inline bool runGridInPair(const std::string& pre, const float* pair,
+LF_ONCE_P bool runGridInPair(const std::string& pre, const float* pair,
                           const float* lnScale, const float* lnOffset,
                           const half* Wqkvg, const float* gateBias, half* qkvgOut,
                           int n, size_t r0, size_t rows, int C, int Wd, bool tr
@@ -294,7 +299,9 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
                           , const F8Out* f8Opt = nullptr
 #endif
                           , int heads = 0, bool allowQk32Compact = false, bool* outCompact768 = nullptr
-                          ) {
+                          )
+#if LF_BODY_P
+{
   const size_t prs = rows * (size_t)n;
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
@@ -386,6 +393,9 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
   }
   return ok;
 }
+#else
+;
+#endif
 
 inline bool runGridInAct(const std::string& pre, const half* act, const half* Wqkvg,
                          const float* gateBias, half* qkvgOut, size_t prs, int C, int Wd) {
@@ -501,7 +511,7 @@ inline bool canFuseBias(const std::string& pre, int C, int heads, int n, int str
   return packedBiasWeights(pre + ".mx8gb12", Wh(bp), C, heads, ovf) != nullptr;
 }
 
-inline bool runGridInPairBias(const std::string& pre, const float* pair,
+LF_ONCE_P bool runGridInPairBias(const std::string& pre, const float* pair,
                               const float* lnScale, const float* lnOffset,
                               const half* Wqkvg, const float* gateBias, half* qkvgOut,
                               const half* Wb, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
@@ -510,7 +520,9 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
                               , const F8Out* f8Opt = nullptr
 #endif
                               , bool allowQk32Compact = false, bool* outCompact768 = nullptr
-                              ) {
+                              )
+#if LF_BODY_P
+{
   const size_t prs = rows * (size_t)n;
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
@@ -633,6 +645,9 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
   }
   return ok;
 }
+#else
+;
+#endif
 #endif
 
 #if LF_MPFA12_SM12
@@ -743,7 +758,7 @@ inline bool mpfaWholeRowsFit(int n, int C, int Wd, int heads, size_t extraKeep) 
             yes ? "whole" : "chunk", rem / 1e9, extraKeep / 1e9, LEVER_FLOOR / 1e9, f / 1e9);
   return ROOM_ANSWERED[asked] = yes;
 }
-inline bool runGridInPairMpfa(const std::string& pre, const float* pair,
+LF_ONCE_P bool runGridInPairMpfa(const std::string& pre, const float* pair,
                               const float* lnScale, const float* lnOffset,
                               const half* Wqkvg, const float* gateBias,
                               mpfa12::Buffers b, size_t r0, int C, int Wd, bool tr,
@@ -751,7 +766,9 @@ inline bool runGridInPairMpfa(const std::string& pre, const float* pair,
                               int biasStride = 0, bool biasSwap = false, float biasScale = 1.f,
                               const uint8_t* preX8 = nullptr, const uint16_t* preSfX8 = nullptr,
                               const uint32_t* preSfX4 = nullptr, const float* preInvAX4 = nullptr,
-                              cudaError_t* launchErr = nullptr) {
+                              cudaError_t* launchErr = nullptr)
+#if LF_BODY_P
+{
   if (launchErr) *launchErr = cudaSuccess;
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || ccOf() != 120 || C != 512 || Wd != 512) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
@@ -803,6 +820,9 @@ inline bool runGridInPairMpfa(const std::string& pre, const float* pair,
   if (ok) fl90::PV_HACC_USED = true;
   return ok;
 }
+#else
+;
+#endif
 #endif
 
 }  // namespace mx8g12
