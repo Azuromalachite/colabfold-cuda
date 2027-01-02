@@ -225,13 +225,6 @@ inline bool bitEqD(double a, double b) {
   return ua == ub;
 }
 
-#if defined(__GNUC__) && defined(__x86_64__) && !defined(__CUDACC__) && !defined(__FMA__)
-inline bool cpuHasAvx2() {
-  static const bool ok = __builtin_cpu_supports("avx2");
-  return ok;
-}
-#endif
-
 struct DistogramBreaks63 {
   double br2[63];
   DistogramBreaks63() {
@@ -737,6 +730,7 @@ struct ClashSpatialGrid {
 #if AF2LOSS_HOST_DECL_ONLY
 int& clashGridSimdOverride() noexcept;
 const char* clashGridDispatchTier() noexcept;
+const char* fapeDispatchTier() noexcept;
 #else
 #if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && \
     ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 7) || (defined(__clang__) && __clang_major__ >= 10))
@@ -778,6 +772,61 @@ static inline bool probeDistSq3EpsFma() noexcept {
 
 static inline bool distSq3EpsUsesFma() noexcept {
   static const bool uses = probeDistSq3EpsFma();
+  return uses;
+}
+
+static inline double fapeDot3ScalarProbe(double a, double b, double c, double d, double e, double f) noexcept {
+  return a * b + c * d + e * f;
+}
+
+static inline double fapeSq3EpsScalarProbe(double d0, double d1, double d2, double eps) noexcept {
+  return d0 * d0 + d1 * d1 + d2 * d2 + eps;
+}
+
+static inline double fapeAccScalarProbe(double acc, double v, double g) noexcept {
+  acc += v * g;
+  return acc;
+}
+
+// Detect once whether scalar FAPE/PAE multiply-add expressions undergo FMA contraction.
+// Under -ffp-contract=fast (default with -mfma), a*b + c*d + e*f can contract as either
+// fma(e, f, fma(c, d, a*b)) or fma(e, f, fma(a, b, c*d)) differently at different call sites
+// inside the same TU, so FAPE/PAE SIMD only dispatches when scalar evaluation uses strict
+// IEEE-754 separate multiply+add (portable -O2, -ffp-contract=off, -mno-fma, host TU).
+static inline bool probeFapeUsesFma() noexcept {
+  const double a1 = 1.0 + 3.0 * 0x1p-27, b1 = 1.0 + 5.0 * 0x1p-27;
+  const double c1 = 1.0 + 1.0 * 0x1p-27, d1 = 1.0 + 5.0 * 0x1p-27;
+  const double e1 = 1.0 + 7.0 * 0x1p-27, f1 = 1.0 + 3.0 * 0x1p-27;
+  volatile double va1 = a1, vb1 = b1, vc1 = c1, vd1 = d1, ve1 = e1, vf1 = f1, vz = 0.0;
+  const double g1 = fapeDot3ScalarProbe(va1, vb1, vc1, vd1, vz, vz);
+  const double g2 = fapeDot3ScalarProbe(vc1, vd1, va1, vb1, vz, vz);
+  const double g3 = fapeDot3ScalarProbe(va1, vb1, vc1, vd1, ve1, vf1);
+  volatile double p1 = va1 * vb1, p2 = vc1 * vd1, p3 = ve1 * vf1;
+  volatile double p12 = p1 + p2;
+  const double sep12 = p12;
+  const double sep123 = p12 + p3;
+
+  const double d0 = 1.0 + 3.0 * 0x1p-27;
+  const double epsA = 2.0 * 0x1p-54, epsB = 3.0 * 0x1p-54;
+  volatile double vd0 = d0, veA = epsA, veB = epsB;
+  const double accA = fapeAccScalarProbe(veA, vd0, vd0);
+  const double accB = fapeAccScalarProbe(veB, vd0, vd0);
+  volatile double q0 = vd0 * vd0;
+  const double accSepA = veA + q0, accSepB = veB + q0;
+
+  const double sqG = fapeSq3EpsScalarProbe(va1, vc1, ve1, veA);
+  volatile double sqP1 = va1 * va1, sqP2 = vc1 * vc1, sqP3 = ve1 * ve1;
+  volatile double sq12 = sqP1 + sqP2;
+  volatile double sq123 = sq12 + sqP3;
+  const double sqSep = sq123 + veA;
+
+  const bool isStrictSep = (g1 == sep12 && g2 == sep12 && g3 == sep123 &&
+                            accA == accSepA && accB == accSepB && sqG == sqSep);
+  return !isStrictSep;
+}
+
+static inline bool fapeUsesFma() noexcept {
+  static const bool uses = probeFapeUsesFma();
   return uses;
 }
 
@@ -849,6 +898,21 @@ AF2LOSS_HOST_API const char* clashGridDispatchTier() noexcept {
 #endif
     return "AVX2";
   }
+#endif
+  (void)simdMode;
+  return "scalar";
+}
+
+AF2LOSS_HOST_API const char* fapeDispatchTier() noexcept {
+  const int simdMode = activeClashGridSimdMode();
+  if (fapeUsesFma()) return "scalar";
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && \
+    (AF2LOSS_CLASH_SIMD_RUNTIME || (defined(__AVX512F__) && defined(__AVX2__) && defined(__FMA__) && defined(__POPCNT__)))
+  if (simdMode == 2) return "AVX-512F";
+#endif
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && \
+    (AF2LOSS_CLASH_SIMD_RUNTIME || defined(__AVX2__))
+  if (simdMode == 1) return "AVX2";
 #endif
   (void)simdMode;
   return "scalar";
@@ -2225,392 +2289,6 @@ static inline void lddtDirResidueAvx2Fma(
 }
 #endif
 #endif
-#endif  // !AF2LOSS_HOST_DECL_ONLY
-
-#if defined(__GNUC__) && defined(__x86_64__) && !defined(__CUDACC__) && !defined(__FMA__)
-__attribute__((target("avx2")))
-inline void fapeRowAvx2(const double* __restrict__ r, const double* __restrict__ rt, double fmf,
-                        size_t M, const double* __restrict__ px, const double* __restrict__ py,
-                        const double* __restrict__ pz, const double* __restrict__ tx,
-                        const double* __restrict__ ty, const double* __restrict__ tz,
-                        const double* __restrict__ pmp, double lengthScale, double clamp,
-                        double scale, double Z, double eps, bool needGrad, double& sInOut, double* __restrict__ dR,
-                        double* __restrict__ wx, double* __restrict__ wy, double* __restrict__ wz) {
-  const __m256d r0 = _mm256_set1_pd(r[0]), r1 = _mm256_set1_pd(r[1]), r2 = _mm256_set1_pd(r[2]);
-  const __m256d r3 = _mm256_set1_pd(r[3]), r4 = _mm256_set1_pd(r[4]), r5 = _mm256_set1_pd(r[5]);
-  const __m256d r6 = _mm256_set1_pd(r[6]), r7 = _mm256_set1_pd(r[7]), r8 = _mm256_set1_pd(r[8]);
-  const __m256d r9 = _mm256_set1_pd(r[9]), r10 = _mm256_set1_pd(r[10]), r11 = _mm256_set1_pd(r[11]);
-
-  const __m256d rt0 = _mm256_set1_pd(rt[0]), rt1 = _mm256_set1_pd(rt[1]), rt2 = _mm256_set1_pd(rt[2]);
-  const __m256d rt3 = _mm256_set1_pd(rt[3]), rt4 = _mm256_set1_pd(rt[4]), rt5 = _mm256_set1_pd(rt[5]);
-  const __m256d rt6 = _mm256_set1_pd(rt[6]), rt7 = _mm256_set1_pd(rt[7]), rt8 = _mm256_set1_pd(rt[8]);
-  const __m256d rt9 = _mm256_set1_pd(rt[9]), rt10 = _mm256_set1_pd(rt[10]), rt11 = _mm256_set1_pd(rt[11]);
-
-  const __m256d fmfV = _mm256_set1_pd(fmf);
-  const __m256d lenV = _mm256_set1_pd(lengthScale);
-  const __m256d epsV = _mm256_set1_pd(eps);
-  const __m256d clampV = _mm256_set1_pd(clamp);
-  const __m256d scaleV = _mm256_set1_pd(scale);
-  const __m256d zV = _mm256_set1_pd(Z);
-  const __m256d infV = _mm256_set1_pd(std::numeric_limits<double>::infinity());
-  const bool hasClamp = clamp > 0.0;
-  const bool finiteClamp = hasClamp && std::isfinite(clamp);
-
-  double s = sInOut;
-  size_t k = 0;
-  for (; k + 4 <= M; k += 4) {
-    const __m256d v0 = _mm256_sub_pd(_mm256_loadu_pd(px + k), r9);
-    const __m256d v1 = _mm256_sub_pd(_mm256_loadu_pd(py + k), r10);
-    const __m256d v2 = _mm256_sub_pd(_mm256_loadu_pd(pz + k), r11);
-    const __m256d lp0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r0, v0), _mm256_mul_pd(r3, v1)), _mm256_mul_pd(r6, v2));
-    const __m256d lp1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r1, v0), _mm256_mul_pd(r4, v1)), _mm256_mul_pd(r7, v2));
-    const __m256d lp2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r2, v0), _mm256_mul_pd(r5, v1)), _mm256_mul_pd(r8, v2));
-
-    const __m256d u0 = _mm256_sub_pd(_mm256_loadu_pd(tx + k), rt9);
-    const __m256d u1 = _mm256_sub_pd(_mm256_loadu_pd(ty + k), rt10);
-    const __m256d u2 = _mm256_sub_pd(_mm256_loadu_pd(tz + k), rt11);
-    const __m256d lt0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(rt0, u0), _mm256_mul_pd(rt3, u1)), _mm256_mul_pd(rt6, u2));
-    const __m256d lt1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(rt1, u0), _mm256_mul_pd(rt4, u1)), _mm256_mul_pd(rt7, u2));
-    const __m256d lt2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(rt2, u0), _mm256_mul_pd(rt5, u1)), _mm256_mul_pd(rt8, u2));
-
-    const __m256d d0 = _mm256_sub_pd(lp0, lt0);
-    const __m256d d1 = _mm256_sub_pd(lp1, lt1);
-    const __m256d d2 = _mm256_sub_pd(lp2, lt2);
-    const __m256d sq = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(d0, d0), _mm256_mul_pd(d1, d1)),
-                                                   _mm256_mul_pd(d2, d2)), epsV);
-    const __m256d eV = _mm256_sqrt_pd(sq);
-    const __m256d wgtV = _mm256_div_pd(_mm256_mul_pd(fmfV, _mm256_loadu_pd(pmp + k)), lenV);
-
-    if (!needGrad) {
-      const __m256d chosen = hasClamp ? _mm256_blendv_pd(eV, clampV, _mm256_cmp_pd(eV, clampV, _CMP_GT_OQ)) : eV;
-      alignas(32) double termA[4];
-      _mm256_store_pd(termA, _mm256_mul_pd(wgtV, chosen));
-      s += termA[0]; s += termA[1]; s += termA[2]; s += termA[3];
-      continue;
-    }
-
-    const int okMask = finiteClamp ? _mm256_movemask_pd(_mm256_cmp_pd(eV, clampV, _CMP_LE_OQ))
-                                   : (!hasClamp ? _mm256_movemask_pd(_mm256_cmp_pd(eV, infV, _CMP_LT_OQ)) : 0);
-    if (okMask == 0xF) {
-      const __m256d termV = _mm256_mul_pd(wgtV, eV);
-      const __m256d g0V = _mm256_div_pd(_mm256_mul_pd(scaleV, wgtV), _mm256_mul_pd(zV, eV));
-      const __m256d gx = _mm256_mul_pd(g0V, d0);
-      const __m256d gy = _mm256_mul_pd(g0V, d1);
-      const __m256d gz = _mm256_mul_pd(g0V, d2);
-      const __m256d dv0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r0, gx), _mm256_mul_pd(r1, gy)), _mm256_mul_pd(r2, gz));
-      const __m256d dv1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r3, gx), _mm256_mul_pd(r4, gy)), _mm256_mul_pd(r5, gz));
-      const __m256d dv2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r6, gx), _mm256_mul_pd(r7, gy)), _mm256_mul_pd(r8, gz));
-      if (wx) {
-        _mm256_storeu_pd(wx + k, _mm256_add_pd(_mm256_loadu_pd(wx + k), dv0));
-        _mm256_storeu_pd(wy + k, _mm256_add_pd(_mm256_loadu_pd(wy + k), dv1));
-        _mm256_storeu_pd(wz + k, _mm256_add_pd(_mm256_loadu_pd(wz + k), dv2));
-      }
-      alignas(32) double termA[4], v0A[4], v1A[4], v2A[4], gxA[4], gyA[4], gzA[4], dv0A[4], dv1A[4], dv2A[4];
-      _mm256_store_pd(termA, termV);
-      _mm256_store_pd(v0A, v0); _mm256_store_pd(v1A, v1); _mm256_store_pd(v2A, v2);
-      _mm256_store_pd(gxA, gx); _mm256_store_pd(gyA, gy); _mm256_store_pd(gzA, gz);
-      _mm256_store_pd(dv0A, dv0); _mm256_store_pd(dv1A, dv1); _mm256_store_pd(dv2A, dv2);
-      for (int ln = 0; ln < 4; ++ln) {
-        s += termA[ln];
-        dR[0] += v0A[ln] * gxA[ln]; dR[1] += v0A[ln] * gyA[ln]; dR[2] += v0A[ln] * gzA[ln];
-        dR[3] += v1A[ln] * gxA[ln]; dR[4] += v1A[ln] * gyA[ln]; dR[5] += v1A[ln] * gzA[ln];
-        dR[6] += v2A[ln] * gxA[ln]; dR[7] += v2A[ln] * gyA[ln]; dR[8] += v2A[ln] * gzA[ln];
-        dR[9] -= dv0A[ln]; dR[10] -= dv1A[ln]; dR[11] -= dv2A[ln];
-      }
-    } else {
-      alignas(32) double eA[4], wgtA[4], d0A[4], d1A[4], d2A[4], v0A[4], v1A[4], v2A[4];
-      _mm256_store_pd(eA, eV); _mm256_store_pd(wgtA, wgtV);
-      _mm256_store_pd(d0A, d0); _mm256_store_pd(d1A, d1); _mm256_store_pd(d2A, d2);
-      _mm256_store_pd(v0A, v0); _mm256_store_pd(v1A, v1); _mm256_store_pd(v2A, v2);
-      for (int ln = 0; ln < 4; ++ln) {
-        const bool cl = hasClamp && eA[ln] > clamp;
-        s += wgtA[ln] * (cl ? clamp : eA[ln]);
-        if (cl) continue;
-        const double g0 = scale * wgtA[ln] / (Z * eA[ln]);
-        const double g[3] = {g0 * d0A[ln], g0 * d1A[ln], g0 * d2A[ln]};
-        const double v[3] = {v0A[ln], v1A[ln], v2A[ln]};
-        double dv[3];
-        for (int i = 0; i < 3; ++i) {
-          dv[i] = r[i * 3] * g[0] + r[i * 3 + 1] * g[1] + r[i * 3 + 2] * g[2];
-          for (int j = 0; j < 3; ++j) dR[i * 3 + j] += v[i] * g[j];
-        }
-        if (wx) { wx[k + ln] += dv[0]; wy[k + ln] += dv[1]; wz[k + ln] += dv[2]; }
-        for (int c = 0; c < 3; ++c) dR[9 + c] -= dv[c];
-      }
-    }
-  }
-  for (; k < M; ++k) {
-    const double v[3] = {px[k] - r[9], py[k] - r[10], pz[k] - r[11]};
-    const double lp[3] = {r[0] * v[0] + r[3] * v[1] + r[6] * v[2],
-                          r[1] * v[0] + r[4] * v[1] + r[7] * v[2],
-                          r[2] * v[0] + r[5] * v[1] + r[8] * v[2]};
-    const double u[3] = {tx[k] - rt[9], ty[k] - rt[10], tz[k] - rt[11]};
-    const double lt[3] = {rt[0] * u[0] + rt[3] * u[1] + rt[6] * u[2],
-                          rt[1] * u[0] + rt[4] * u[1] + rt[7] * u[2],
-                          rt[2] * u[0] + rt[5] * u[1] + rt[8] * u[2]};
-    const double d[3] = {lp[0] - lt[0], lp[1] - lt[1], lp[2] - lt[2]};
-    const double e = sqrtNonNeg(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + eps);
-    const double wgt = fmf * pmp[k] / lengthScale;
-    const bool cl = hasClamp && e > clamp;
-    s += wgt * (cl ? clamp : e);
-    if (cl || !needGrad) continue;
-    const double g0 = scale * wgt / (Z * e);
-    const double g[3] = {g0 * d[0], g0 * d[1], g0 * d[2]};
-    double dv[3];
-    for (int i = 0; i < 3; ++i) {
-      dv[i] = r[i * 3] * g[0] + r[i * 3 + 1] * g[1] + r[i * 3 + 2] * g[2];
-      for (int j = 0; j < 3; ++j) dR[i * 3 + j] += v[i] * g[j];
-    }
-    if (wx) { wx[k] += dv[0]; wy[k] += dv[1]; wz[k] += dv[2]; }
-    for (int c = 0; c < 3; ++c) dR[9 + c] -= dv[c];
-  }
-  sInOut = s;
-}
-
-__attribute__((target("avx2")))
-inline void fapeDualRowAvx2(const double* __restrict__ r, const double* __restrict__ rt, double fmf,
-                            size_t M, const double* __restrict__ px, const double* __restrict__ py,
-                            const double* __restrict__ pz, const double* __restrict__ tx,
-                            const double* __restrict__ ty, const double* __restrict__ tz,
-                            const double* __restrict__ pmp, double lengthScale, double clamp1,
-                            double scale1, double scale2, double Z, double eps,
-                            double& s1Out, double& s2Out, double* __restrict__ dR1, double* __restrict__ dR2,
-                            double* __restrict__ wx1, double* __restrict__ wy1, double* __restrict__ wz1,
-                            double* __restrict__ wx2, double* __restrict__ wy2, double* __restrict__ wz2) {
-  const __m256d r0 = _mm256_set1_pd(r[0]), r1 = _mm256_set1_pd(r[1]), r2 = _mm256_set1_pd(r[2]);
-  const __m256d r3 = _mm256_set1_pd(r[3]), r4 = _mm256_set1_pd(r[4]), r5 = _mm256_set1_pd(r[5]);
-  const __m256d r6 = _mm256_set1_pd(r[6]), r7 = _mm256_set1_pd(r[7]), r8 = _mm256_set1_pd(r[8]);
-  const __m256d r9 = _mm256_set1_pd(r[9]), r10 = _mm256_set1_pd(r[10]), r11 = _mm256_set1_pd(r[11]);
-
-  const __m256d rt0 = _mm256_set1_pd(rt[0]), rt1 = _mm256_set1_pd(rt[1]), rt2 = _mm256_set1_pd(rt[2]);
-  const __m256d rt3 = _mm256_set1_pd(rt[3]), rt4 = _mm256_set1_pd(rt[4]), rt5 = _mm256_set1_pd(rt[5]);
-  const __m256d rt6 = _mm256_set1_pd(rt[6]), rt7 = _mm256_set1_pd(rt[7]), rt8 = _mm256_set1_pd(rt[8]);
-  const __m256d rt9 = _mm256_set1_pd(rt[9]), rt10 = _mm256_set1_pd(rt[10]), rt11 = _mm256_set1_pd(rt[11]);
-
-  const __m256d fmfV = _mm256_set1_pd(fmf), lenV = _mm256_set1_pd(lengthScale), epsV = _mm256_set1_pd(eps);
-  const __m256d clampV = _mm256_set1_pd(clamp1), sc1V = _mm256_set1_pd(scale1), sc2V = _mm256_set1_pd(scale2), zV = _mm256_set1_pd(Z);
-  const bool hasClamp = clamp1 > 0.0;
-  const bool finiteClamp = hasClamp && std::isfinite(clamp1);
-
-  double s1 = s1Out, s2 = s2Out;
-  size_t k = 0;
-  for (; k + 4 <= M; k += 4) {
-    const __m256d v0 = _mm256_sub_pd(_mm256_loadu_pd(px + k), r9);
-    const __m256d v1 = _mm256_sub_pd(_mm256_loadu_pd(py + k), r10);
-    const __m256d v2 = _mm256_sub_pd(_mm256_loadu_pd(pz + k), r11);
-    const __m256d lp0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r0, v0), _mm256_mul_pd(r3, v1)), _mm256_mul_pd(r6, v2));
-    const __m256d lp1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r1, v0), _mm256_mul_pd(r4, v1)), _mm256_mul_pd(r7, v2));
-    const __m256d lp2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r2, v0), _mm256_mul_pd(r5, v1)), _mm256_mul_pd(r8, v2));
-
-    const __m256d u0 = _mm256_sub_pd(_mm256_loadu_pd(tx + k), rt9);
-    const __m256d u1 = _mm256_sub_pd(_mm256_loadu_pd(ty + k), rt10);
-    const __m256d u2 = _mm256_sub_pd(_mm256_loadu_pd(tz + k), rt11);
-    const __m256d lt0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(rt0, u0), _mm256_mul_pd(rt3, u1)), _mm256_mul_pd(rt6, u2));
-    const __m256d lt1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(rt1, u0), _mm256_mul_pd(rt4, u1)), _mm256_mul_pd(rt7, u2));
-    const __m256d lt2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(rt2, u0), _mm256_mul_pd(rt5, u1)), _mm256_mul_pd(rt8, u2));
-
-    const __m256d d0 = _mm256_sub_pd(lp0, lt0);
-    const __m256d d1 = _mm256_sub_pd(lp1, lt1);
-    const __m256d d2 = _mm256_sub_pd(lp2, lt2);
-    const __m256d sq = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(d0, d0), _mm256_mul_pd(d1, d1)),
-                                                   _mm256_mul_pd(d2, d2)), epsV);
-    const __m256d eV = _mm256_sqrt_pd(sq);
-    const __m256d wgtV = _mm256_div_pd(_mm256_mul_pd(fmfV, _mm256_loadu_pd(pmp + k)), lenV);
-
-    if (finiteClamp && _mm256_movemask_pd(_mm256_cmp_pd(eV, clampV, _CMP_LE_OQ)) == 0xF) {
-      const __m256d termV = _mm256_mul_pd(wgtV, eV);
-      const __m256d zeV = _mm256_mul_pd(zV, eV);
-      alignas(32) double termA[4], v0A[4], v1A[4], v2A[4];
-      _mm256_store_pd(termA, termV);
-      _mm256_store_pd(v0A, v0); _mm256_store_pd(v1A, v1); _mm256_store_pd(v2A, v2);
-      // Clamped branch (all 4 unclamped)
-      {
-        const __m256d g0V = _mm256_div_pd(_mm256_mul_pd(sc1V, wgtV), zeV);
-        const __m256d gx = _mm256_mul_pd(g0V, d0), gy = _mm256_mul_pd(g0V, d1), gz = _mm256_mul_pd(g0V, d2);
-        const __m256d dv0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r0, gx), _mm256_mul_pd(r1, gy)), _mm256_mul_pd(r2, gz));
-        const __m256d dv1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r3, gx), _mm256_mul_pd(r4, gy)), _mm256_mul_pd(r5, gz));
-        const __m256d dv2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r6, gx), _mm256_mul_pd(r7, gy)), _mm256_mul_pd(r8, gz));
-        _mm256_storeu_pd(wx1 + k, _mm256_add_pd(_mm256_loadu_pd(wx1 + k), dv0));
-        _mm256_storeu_pd(wy1 + k, _mm256_add_pd(_mm256_loadu_pd(wy1 + k), dv1));
-        _mm256_storeu_pd(wz1 + k, _mm256_add_pd(_mm256_loadu_pd(wz1 + k), dv2));
-        alignas(32) double gxA[4], gyA[4], gzA[4], dv0A[4], dv1A[4], dv2A[4];
-        _mm256_store_pd(gxA, gx); _mm256_store_pd(gyA, gy); _mm256_store_pd(gzA, gz);
-        _mm256_store_pd(dv0A, dv0); _mm256_store_pd(dv1A, dv1); _mm256_store_pd(dv2A, dv2);
-        for (int ln = 0; ln < 4; ++ln) {
-          s1 += termA[ln];
-          dR1[0] += v0A[ln] * gxA[ln]; dR1[1] += v0A[ln] * gyA[ln]; dR1[2] += v0A[ln] * gzA[ln];
-          dR1[3] += v1A[ln] * gxA[ln]; dR1[4] += v1A[ln] * gyA[ln]; dR1[5] += v1A[ln] * gzA[ln];
-          dR1[6] += v2A[ln] * gxA[ln]; dR1[7] += v2A[ln] * gyA[ln]; dR1[8] += v2A[ln] * gzA[ln];
-          dR1[9] -= dv0A[ln]; dR1[10] -= dv1A[ln]; dR1[11] -= dv2A[ln];
-        }
-      }
-      // Unclamped branch
-      {
-        const __m256d g0V = _mm256_div_pd(_mm256_mul_pd(sc2V, wgtV), zeV);
-        const __m256d gx = _mm256_mul_pd(g0V, d0), gy = _mm256_mul_pd(g0V, d1), gz = _mm256_mul_pd(g0V, d2);
-        const __m256d dv0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r0, gx), _mm256_mul_pd(r1, gy)), _mm256_mul_pd(r2, gz));
-        const __m256d dv1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r3, gx), _mm256_mul_pd(r4, gy)), _mm256_mul_pd(r5, gz));
-        const __m256d dv2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r6, gx), _mm256_mul_pd(r7, gy)), _mm256_mul_pd(r8, gz));
-        _mm256_storeu_pd(wx2 + k, _mm256_add_pd(_mm256_loadu_pd(wx2 + k), dv0));
-        _mm256_storeu_pd(wy2 + k, _mm256_add_pd(_mm256_loadu_pd(wy2 + k), dv1));
-        _mm256_storeu_pd(wz2 + k, _mm256_add_pd(_mm256_loadu_pd(wz2 + k), dv2));
-        alignas(32) double gxA[4], gyA[4], gzA[4], dv0A[4], dv1A[4], dv2A[4];
-        _mm256_store_pd(gxA, gx); _mm256_store_pd(gyA, gy); _mm256_store_pd(gzA, gz);
-        _mm256_store_pd(dv0A, dv0); _mm256_store_pd(dv1A, dv1); _mm256_store_pd(dv2A, dv2);
-        for (int ln = 0; ln < 4; ++ln) {
-          s2 += termA[ln];
-          dR2[0] += v0A[ln] * gxA[ln]; dR2[1] += v0A[ln] * gyA[ln]; dR2[2] += v0A[ln] * gzA[ln];
-          dR2[3] += v1A[ln] * gxA[ln]; dR2[4] += v1A[ln] * gyA[ln]; dR2[5] += v1A[ln] * gzA[ln];
-          dR2[6] += v2A[ln] * gxA[ln]; dR2[7] += v2A[ln] * gyA[ln]; dR2[8] += v2A[ln] * gzA[ln];
-          dR2[9] -= dv0A[ln]; dR2[10] -= dv1A[ln]; dR2[11] -= dv2A[ln];
-        }
-      }
-    } else {
-      alignas(32) double eA[4], wgtA[4], d0A[4], d1A[4], d2A[4], v0A[4], v1A[4], v2A[4];
-      _mm256_store_pd(eA, eV); _mm256_store_pd(wgtA, wgtV);
-      _mm256_store_pd(d0A, d0); _mm256_store_pd(d1A, d1); _mm256_store_pd(d2A, d2);
-      _mm256_store_pd(v0A, v0); _mm256_store_pd(v1A, v1); _mm256_store_pd(v2A, v2);
-      for (int ln = 0; ln < 4; ++ln) {
-        const double v[3] = {v0A[ln], v1A[ln], v2A[ln]};
-        const bool cl = hasClamp && eA[ln] > clamp1;
-        s1 += wgtA[ln] * (cl ? clamp1 : eA[ln]);
-        if (!cl) {
-          const double g0 = scale1 * wgtA[ln] / (Z * eA[ln]);
-          const double g[3] = {g0 * d0A[ln], g0 * d1A[ln], g0 * d2A[ln]};
-          double dv[3];
-          for (int i = 0; i < 3; ++i) {
-            dv[i] = r[i * 3] * g[0] + r[i * 3 + 1] * g[1] + r[i * 3 + 2] * g[2];
-            for (int j = 0; j < 3; ++j) dR1[i * 3 + j] += v[i] * g[j];
-          }
-          wx1[k + ln] += dv[0]; wy1[k + ln] += dv[1]; wz1[k + ln] += dv[2];
-          for (int c = 0; c < 3; ++c) dR1[9 + c] -= dv[c];
-        }
-        s2 += wgtA[ln] * eA[ln];
-        {
-          const double g0 = scale2 * wgtA[ln] / (Z * eA[ln]);
-          const double g[3] = {g0 * d0A[ln], g0 * d1A[ln], g0 * d2A[ln]};
-          double dv[3];
-          for (int i = 0; i < 3; ++i) {
-            dv[i] = r[i * 3] * g[0] + r[i * 3 + 1] * g[1] + r[i * 3 + 2] * g[2];
-            for (int j = 0; j < 3; ++j) dR2[i * 3 + j] += v[i] * g[j];
-          }
-          wx2[k + ln] += dv[0]; wy2[k + ln] += dv[1]; wz2[k + ln] += dv[2];
-          for (int c = 0; c < 3; ++c) dR2[9 + c] -= dv[c];
-        }
-      }
-    }
-  }
-  for (; k < M; ++k) {
-    const double v[3] = {px[k] - r[9], py[k] - r[10], pz[k] - r[11]};
-    const double lp[3] = {r[0] * v[0] + r[3] * v[1] + r[6] * v[2],
-                          r[1] * v[0] + r[4] * v[1] + r[7] * v[2],
-                          r[2] * v[0] + r[5] * v[1] + r[8] * v[2]};
-    const double u[3] = {tx[k] - rt[9], ty[k] - rt[10], tz[k] - rt[11]};
-    const double lt[3] = {rt[0] * u[0] + rt[3] * u[1] + rt[6] * u[2],
-                          rt[1] * u[0] + rt[4] * u[1] + rt[7] * u[2],
-                          rt[2] * u[0] + rt[5] * u[1] + rt[8] * u[2]};
-    const double d[3] = {lp[0] - lt[0], lp[1] - lt[1], lp[2] - lt[2]};
-    const double e = sqrtNonNeg(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + eps);
-    const double wgt = fmf * pmp[k] / lengthScale;
-    const bool cl = hasClamp && e > clamp1;
-    s1 += wgt * (cl ? clamp1 : e);
-    if (!cl) {
-      const double g0 = scale1 * wgt / (Z * e);
-      const double g[3] = {g0 * d[0], g0 * d[1], g0 * d[2]};
-      double dv[3];
-      for (int i = 0; i < 3; ++i) {
-        dv[i] = r[i * 3] * g[0] + r[i * 3 + 1] * g[1] + r[i * 3 + 2] * g[2];
-        for (int j = 0; j < 3; ++j) dR1[i * 3 + j] += v[i] * g[j];
-      }
-      wx1[k] += dv[0]; wy1[k] += dv[1]; wz1[k] += dv[2];
-      for (int c = 0; c < 3; ++c) dR1[9 + c] -= dv[c];
-    }
-    s2 += wgt * e;
-    {
-      const double g0 = scale2 * wgt / (Z * e);
-      const double g[3] = {g0 * d[0], g0 * d[1], g0 * d[2]};
-      double dv[3];
-      for (int i = 0; i < 3; ++i) {
-        dv[i] = r[i * 3] * g[0] + r[i * 3 + 1] * g[1] + r[i * 3 + 2] * g[2];
-        for (int j = 0; j < 3; ++j) dR2[i * 3 + j] += v[i] * g[j];
-      }
-      wx2[k] += dv[0]; wy2[k] += dv[1]; wz2[k] += dv[2];
-      for (int c = 0; c < 3; ++c) dR2[9 + c] -= dv[c];
-    }
-  }
-  s1Out = s1;
-  s2Out = s2;
-}
-
-__attribute__((target("avx2")))
-inline void renameAtomAvx2(double px, double py, double pz, double gx0, double gy0, double gz0,
-                           double ax0, double ay0, double az0, size_t M,
-                           const double* __restrict__ ux, const double* __restrict__ uy, const double* __restrict__ uz,
-                           const double* __restrict__ gx, const double* __restrict__ gy, const double* __restrict__ gz,
-                           const double* __restrict__ ax, const double* __restrict__ ay, const double* __restrict__ az,
-                           bool useCache, bool saveCache, double* __restrict__ dgCache, double* __restrict__ daCache,
-                           double& s, double& sa) {
-  const __m256d pxV = _mm256_set1_pd(px), pyV = _mm256_set1_pd(py), pzV = _mm256_set1_pd(pz);
-  const __m256d gx0V = _mm256_set1_pd(gx0), gy0V = _mm256_set1_pd(gy0), gz0V = _mm256_set1_pd(gz0);
-  const __m256d ax0V = _mm256_set1_pd(ax0), ay0V = _mm256_set1_pd(ay0), az0V = _mm256_set1_pd(az0);
-  const __m256d epsV = _mm256_set1_pd(1e-10);
-  size_t k = 0;
-  for (; k + 4 <= M; k += 4) {
-    const __m256d dxp = _mm256_sub_pd(pxV, _mm256_loadu_pd(ux + k));
-    const __m256d dyp = _mm256_sub_pd(pyV, _mm256_loadu_pd(uy + k));
-    const __m256d dzp = _mm256_sub_pd(pzV, _mm256_loadu_pd(uz + k));
-    const __m256d dpV = _mm256_sqrt_pd(_mm256_add_pd(
-        _mm256_add_pd(_mm256_add_pd(epsV, _mm256_mul_pd(dxp, dxp)), _mm256_mul_pd(dyp, dyp)), _mm256_mul_pd(dzp, dzp)));
-    __m256d dgV, daV;
-    if (useCache) {
-      dgV = _mm256_loadu_pd(daCache + k);
-      daV = _mm256_loadu_pd(dgCache + k);
-    } else {
-      const __m256d tgx = _mm256_loadu_pd(gx + k), tgy = _mm256_loadu_pd(gy + k), tgz = _mm256_loadu_pd(gz + k);
-      const __m256d dxg = _mm256_sub_pd(gx0V, tgx), dyg = _mm256_sub_pd(gy0V, tgy), dzg = _mm256_sub_pd(gz0V, tgz);
-      dgV = _mm256_sqrt_pd(_mm256_add_pd(
-          _mm256_add_pd(_mm256_add_pd(epsV, _mm256_mul_pd(dxg, dxg)), _mm256_mul_pd(dyg, dyg)), _mm256_mul_pd(dzg, dzg)));
-      const __m256d tax = ax ? _mm256_loadu_pd(ax + k) : tgx;
-      const __m256d tay = ay ? _mm256_loadu_pd(ay + k) : tgy;
-      const __m256d taz = az ? _mm256_loadu_pd(az + k) : tgz;
-      const __m256d dxa = _mm256_sub_pd(ax0V, tax), dya = _mm256_sub_pd(ay0V, tay), dza = _mm256_sub_pd(az0V, taz);
-      daV = _mm256_sqrt_pd(_mm256_add_pd(
-          _mm256_add_pd(_mm256_add_pd(epsV, _mm256_mul_pd(dxa, dxa)), _mm256_mul_pd(dya, dya)), _mm256_mul_pd(dza, dza)));
-      if (saveCache) {
-        _mm256_storeu_pd(dgCache + k, dgV);
-        _mm256_storeu_pd(daCache + k, daV);
-      }
-    }
-    const __m256d eg = _mm256_sub_pd(dpV, dgV), ea = _mm256_sub_pd(dpV, daV);
-    const __m256d esV = _mm256_sqrt_pd(_mm256_add_pd(epsV, _mm256_mul_pd(eg, eg)));
-    const __m256d esaV = _mm256_sqrt_pd(_mm256_add_pd(epsV, _mm256_mul_pd(ea, ea)));
-    alignas(32) double esA[4], esaA[4];
-    _mm256_store_pd(esA, esV);
-    _mm256_store_pd(esaA, esaV);
-    s += esA[0]; s += esA[1]; s += esA[2]; s += esA[3];
-    sa += esaA[0]; sa += esaA[1]; sa += esaA[2]; sa += esaA[3];
-  }
-  for (; k < M; ++k) {
-    const double dxp = px - ux[k], dyp = py - uy[k], dzp = pz - uz[k];
-    const double dp = sqrtNonNeg(((1e-10 + dxp * dxp) + dyp * dyp) + dzp * dzp);
-    double dg, da;
-    if (useCache) {
-      dg = daCache[k];
-      da = dgCache[k];
-    } else {
-      const double dxg = gx0 - gx[k], dyg = gy0 - gy[k], dzg = gz0 - gz[k];
-      dg = sqrtNonNeg(((1e-10 + dxg * dxg) + dyg * dyg) + dzg * dzg);
-      const double dxa = ax0 - (ax ? ax[k] : gx[k]);
-      const double dya = ay0 - (ay ? ay[k] : gy[k]);
-      const double dza = az0 - (az ? az[k] : gz[k]);
-      da = sqrtNonNeg(((1e-10 + dxa * dxa) + dya * dya) + dza * dza);
-      if (saveCache) { dgCache[k] = dg; daCache[k] = da; }
-    }
-    s += sqrtNonNeg(1e-10 + (dp - dg) * (dp - dg));
-    sa += sqrtNonNeg(1e-10 + (dp - da) * (dp - da));
-  }
-}
-#endif
 
 inline void fapeRowScalar(const double* __restrict__ r, const double* __restrict__ rt, double fmf,
                           size_t M, const double* __restrict__ px, const double* __restrict__ py,
@@ -2745,6 +2423,923 @@ inline void fapeDualRowScalar(const double* __restrict__ r, const double* __rest
   dR2[6] = b6; dR2[7] = b7; dR2[8] = b8; dR2[9] = b9; dR2[10] = b10; dR2[11] = b11;
   s1Out = s1;
   s2Out = s2;
+}
+
+inline void renameAtomScalar(double px, double py, double pz, double gx0, double gy0, double gz0,
+                             double ax0, double ay0, double az0, size_t M,
+                             const double* __restrict__ ux, const double* __restrict__ uy, const double* __restrict__ uz,
+                             const double* __restrict__ gx, const double* __restrict__ gy, const double* __restrict__ gz,
+                             const double* __restrict__ ax, const double* __restrict__ ay, const double* __restrict__ az,
+                             bool useCache, bool saveCache, double* __restrict__ dgCache, double* __restrict__ daCache,
+                             double& s, double& sa) {
+  if (useCache) {
+    for (size_t k = 0; k < M; ++k) {
+      const double dxp = px - ux[k], dyp = py - uy[k], dzp = pz - uz[k];
+      double sp = 1e-10; sp += dxp * dxp; sp += dyp * dyp; sp += dzp * dzp;
+      const double dp = sqrtNonNeg(sp);
+      const double dg = daCache[k], da = dgCache[k];
+      s += sqrtNonNeg(1e-10 + (dp - dg) * (dp - dg));
+      sa += sqrtNonNeg(1e-10 + (dp - da) * (dp - da));
+    }
+  } else {
+    const double* taxPtr = ax ? ax : gx;
+    const double* tayPtr = ay ? ay : gy;
+    const double* tazPtr = az ? az : gz;
+    if (saveCache) {
+      for (size_t k = 0; k < M; ++k) {
+        const double dxp = px - ux[k], dyp = py - uy[k], dzp = pz - uz[k];
+        double sp = 1e-10; sp += dxp * dxp; sp += dyp * dyp; sp += dzp * dzp;
+        const double dp = sqrtNonNeg(sp);
+        const double dxg = gx0 - gx[k], dyg = gy0 - gy[k], dzg = gz0 - gz[k];
+        double sg = 1e-10; sg += dxg * dxg; sg += dyg * dyg; sg += dzg * dzg;
+        const double dg = sqrtNonNeg(sg);
+        const double dxa = ax0 - taxPtr[k], dya = ay0 - tayPtr[k], dza = az0 - tazPtr[k];
+        double sAlt = 1e-10; sAlt += dxa * dxa; sAlt += dya * dya; sAlt += dza * dza;
+        const double da = sqrtNonNeg(sAlt);
+        dgCache[k] = dg; daCache[k] = da;
+        s += sqrtNonNeg(1e-10 + (dp - dg) * (dp - dg));
+        sa += sqrtNonNeg(1e-10 + (dp - da) * (dp - da));
+      }
+    } else {
+      for (size_t k = 0; k < M; ++k) {
+        const double dxp = px - ux[k], dyp = py - uy[k], dzp = pz - uz[k];
+        double sp = 1e-10; sp += dxp * dxp; sp += dyp * dyp; sp += dzp * dzp;
+        const double dp = sqrtNonNeg(sp);
+        const double dxg = gx0 - gx[k], dyg = gy0 - gy[k], dzg = gz0 - gz[k];
+        double sg = 1e-10; sg += dxg * dxg; sg += dyg * dyg; sg += dzg * dzg;
+        const double dg = sqrtNonNeg(sg);
+        const double dxa = ax0 - taxPtr[k], dya = ay0 - tayPtr[k], dza = az0 - tazPtr[k];
+        double sAlt = 1e-10; sAlt += dxa * dxa; sAlt += dya * dya; sAlt += dza * dza;
+        const double da = sqrtNonNeg(sAlt);
+        s += sqrtNonNeg(1e-10 + (dp - dg) * (dp - dg));
+        sa += sqrtNonNeg(1e-10 + (dp - da) * (dp - da));
+      }
+    }
+  }
+}
+
+inline void paeE2RowScalar(const double* __restrict__ ri, const double* __restrict__ ti, size_t L,
+                           const double* __restrict__ px, const double* __restrict__ py, const double* __restrict__ pz,
+                           const double* __restrict__ gx, const double* __restrict__ gy, const double* __restrict__ gz,
+                           double* __restrict__ e2Out) {
+  const double r0 = ri[0], r1 = ri[1], r2 = ri[2], r3 = ri[3], r4 = ri[4], r5 = ri[5];
+  const double r6 = ri[6], r7 = ri[7], r8 = ri[8], r9 = ri[9], r10 = ri[10], r11 = ri[11];
+  const double t0 = ti[0], t1 = ti[1], t2 = ti[2], t3 = ti[3], t4 = ti[4], t5 = ti[5];
+  const double t6 = ti[6], t7 = ti[7], t8 = ti[8], t9 = ti[9], t10 = ti[10], t11 = ti[11];
+  for (size_t j = 0; j < L; ++j) {
+    const double vp0 = px[j] - r9, vp1 = py[j] - r10, vp2 = pz[j] - r11;
+    const double a0 = r0 * vp0 + r3 * vp1 + r6 * vp2;
+    const double a1 = r1 * vp0 + r4 * vp1 + r7 * vp2;
+    const double a2 = r2 * vp0 + r5 * vp1 + r8 * vp2;
+    const double vt0 = gx[j] - t9, vt1 = gy[j] - t10, vt2 = gz[j] - t11;
+    const double b0 = t0 * vt0 + t3 * vt1 + t6 * vt2;
+    const double b1 = t1 * vt0 + t4 * vt1 + t7 * vt2;
+    const double b2 = t2 * vt0 + t5 * vt1 + t8 * vt2;
+    e2Out[j] = (a0 - b0) * (a0 - b0) + (a1 - b1) * (a1 - b1) + (a2 - b2) * (a2 - b2);
+  }
+}
+
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && \
+    (AF2LOSS_CLASH_SIMD_RUNTIME || (defined(__AVX512F__) && defined(__AVX2__) && defined(__FMA__) && defined(__POPCNT__)))
+#define AF2LOSS_FAPE_AVX512_AVAIL 1
+#else
+#define AF2LOSS_FAPE_AVX512_AVAIL 0
+#endif
+
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && \
+    (AF2LOSS_CLASH_SIMD_RUNTIME || defined(__AVX2__))
+#define AF2LOSS_FAPE_AVX2_AVAIL 1
+#else
+#define AF2LOSS_FAPE_AVX2_AVAIL 0
+#endif
+
+#if AF2LOSS_FAPE_AVX2_AVAIL
+#if AF2LOSS_CLASH_SIMD_RUNTIME || (defined(__AVX2__) && defined(__FMA__))
+#if AF2LOSS_CLASH_SIMD_RUNTIME
+#if defined(__clang__)
+__attribute__((target("avx2,fma")))
+#else
+__attribute__((target("avx2,fma"), optimize("fp-contract=off")))
+#endif
+#endif
+inline void renameAtomAvx2Fma(double px, double py, double pz, double gx0, double gy0, double gz0,
+                              double ax0, double ay0, double az0, size_t M,
+                              const double* __restrict__ ux, const double* __restrict__ uy, const double* __restrict__ uz,
+                              const double* __restrict__ gx, const double* __restrict__ gy, const double* __restrict__ gz,
+                              const double* __restrict__ ax, const double* __restrict__ ay, const double* __restrict__ az,
+                              bool useCache, bool saveCache, double* __restrict__ dgCache, double* __restrict__ daCache,
+                              double& s, double& sa) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d pxV = _mm256_set1_pd(px), pyV = _mm256_set1_pd(py), pzV = _mm256_set1_pd(pz);
+  const __m256d gx0V = _mm256_set1_pd(gx0), gy0V = _mm256_set1_pd(gy0), gz0V = _mm256_set1_pd(gz0);
+  const __m256d ax0V = _mm256_set1_pd(ax0), ay0V = _mm256_set1_pd(ay0), az0V = _mm256_set1_pd(az0);
+  const __m256d epsV = _mm256_set1_pd(1e-10);
+  size_t k = 0;
+  for (; k + 4 <= M; k += 4) {
+    const __m256d dxp = _mm256_sub_pd(pxV, _mm256_loadu_pd(ux + k));
+    const __m256d dyp = _mm256_sub_pd(pyV, _mm256_loadu_pd(uy + k));
+    const __m256d dzp = _mm256_sub_pd(pzV, _mm256_loadu_pd(uz + k));
+    const __m256d dpV = _mm256_sqrt_pd(_mm256_fmadd_pd(dzp, dzp, _mm256_fmadd_pd(dyp, dyp, _mm256_fmadd_pd(dxp, dxp, epsV))));
+    __m256d dgV, daV;
+    if (useCache) {
+      dgV = _mm256_loadu_pd(daCache + k);
+      daV = _mm256_loadu_pd(dgCache + k);
+    } else {
+      const __m256d tgx = _mm256_loadu_pd(gx + k), tgy = _mm256_loadu_pd(gy + k), tgz = _mm256_loadu_pd(gz + k);
+      const __m256d dxg = _mm256_sub_pd(gx0V, tgx), dyg = _mm256_sub_pd(gy0V, tgy), dzg = _mm256_sub_pd(gz0V, tgz);
+      dgV = _mm256_sqrt_pd(_mm256_fmadd_pd(dzg, dzg, _mm256_fmadd_pd(dyg, dyg, _mm256_fmadd_pd(dxg, dxg, epsV))));
+      const __m256d tax = ax ? _mm256_loadu_pd(ax + k) : tgx;
+      const __m256d tay = ay ? _mm256_loadu_pd(ay + k) : tgy;
+      const __m256d taz = az ? _mm256_loadu_pd(az + k) : tgz;
+      const __m256d dxa = _mm256_sub_pd(ax0V, tax), dya = _mm256_sub_pd(ay0V, tay), dza = _mm256_sub_pd(az0V, taz);
+      daV = _mm256_sqrt_pd(_mm256_fmadd_pd(dza, dza, _mm256_fmadd_pd(dya, dya, _mm256_fmadd_pd(dxa, dxa, epsV))));
+      if (saveCache) {
+        _mm256_storeu_pd(dgCache + k, dgV);
+        _mm256_storeu_pd(daCache + k, daV);
+      }
+    }
+    const __m256d eg = _mm256_sub_pd(dpV, dgV), ea = _mm256_sub_pd(dpV, daV);
+    const __m256d esV = _mm256_sqrt_pd(_mm256_fmadd_pd(eg, eg, epsV));
+    const __m256d esaV = _mm256_sqrt_pd(_mm256_fmadd_pd(ea, ea, epsV));
+    alignas(32) double esA[4], esaA[4];
+    _mm256_store_pd(esA, esV);
+    _mm256_store_pd(esaA, esaV);
+    s += esA[0]; s += esA[1]; s += esA[2]; s += esA[3];
+    sa += esaA[0]; sa += esaA[1]; sa += esaA[2]; sa += esaA[3];
+  }
+  if (k < M) {
+    renameAtomScalar(px, py, pz, gx0, gy0, gz0, ax0, ay0, az0, M - k,
+                     ux + k, uy + k, uz + k, gx + k, gy + k, gz + k,
+                     ax ? ax + k : nullptr, ay ? ay + k : nullptr, az ? az + k : nullptr,
+                     useCache, saveCache, dgCache ? dgCache + k : nullptr, daCache ? daCache + k : nullptr, s, sa);
+  }
+}
+#endif  // AF2LOSS_CLASH_SIMD_RUNTIME || (__AVX2__ && __FMA__)
+
+// Non-FMA AVX2 target variants so hosts with AVX2 but without FMA never execute FMA instructions.
+#if AF2LOSS_CLASH_SIMD_RUNTIME
+#if defined(__clang__)
+__attribute__((target("avx2")))
+#else
+__attribute__((target("avx2"), optimize("fp-contract=off")))
+#endif
+#endif
+inline void fapeRowAvx2NoFma(const double* __restrict__ r, const double* __restrict__ rt, double fmf,
+                             size_t M, const double* __restrict__ px, const double* __restrict__ py,
+                             const double* __restrict__ pz, const double* __restrict__ tx,
+                             const double* __restrict__ ty, const double* __restrict__ tz,
+                             const double* __restrict__ pmp, double lengthScale, double clamp,
+                             double scale, double Z, double eps, bool needGrad, double& sInOut, double* __restrict__ dR,
+                             double* __restrict__ wx, double* __restrict__ wy, double* __restrict__ wz) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d r0 = _mm256_set1_pd(r[0]), r1 = _mm256_set1_pd(r[1]), r2 = _mm256_set1_pd(r[2]);
+  const __m256d r3 = _mm256_set1_pd(r[3]), r4 = _mm256_set1_pd(r[4]), r5 = _mm256_set1_pd(r[5]);
+  const __m256d r6 = _mm256_set1_pd(r[6]), r7 = _mm256_set1_pd(r[7]), r8 = _mm256_set1_pd(r[8]);
+  const __m256d r9 = _mm256_set1_pd(r[9]), r10 = _mm256_set1_pd(r[10]), r11 = _mm256_set1_pd(r[11]);
+  const __m256d rt0 = _mm256_set1_pd(rt[0]), rt1 = _mm256_set1_pd(rt[1]), rt2 = _mm256_set1_pd(rt[2]);
+  const __m256d rt3 = _mm256_set1_pd(rt[3]), rt4 = _mm256_set1_pd(rt[4]), rt5 = _mm256_set1_pd(rt[5]);
+  const __m256d rt6 = _mm256_set1_pd(rt[6]), rt7 = _mm256_set1_pd(rt[7]), rt8 = _mm256_set1_pd(rt[8]);
+  const __m256d rt9 = _mm256_set1_pd(rt[9]), rt10 = _mm256_set1_pd(rt[10]), rt11 = _mm256_set1_pd(rt[11]);
+  const __m256d fmfV = _mm256_set1_pd(fmf), lenV = _mm256_set1_pd(lengthScale), epsV = _mm256_set1_pd(eps);
+  const __m256d clampV = _mm256_set1_pd(clamp), scaleV = _mm256_set1_pd(scale), zV = _mm256_set1_pd(Z);
+  const __m256d infV = _mm256_set1_pd(std::numeric_limits<double>::infinity());
+  const bool hasClamp = clamp > 0.0;
+  const bool finiteClamp = hasClamp && std::isfinite(clamp);
+
+  double s = sInOut;
+  size_t k = 0;
+  for (; k + 4 <= M; k += 4) {
+    const __m256d v0 = _mm256_sub_pd(_mm256_loadu_pd(px + k), r9);
+    const __m256d v1 = _mm256_sub_pd(_mm256_loadu_pd(py + k), r10);
+    const __m256d v2 = _mm256_sub_pd(_mm256_loadu_pd(pz + k), r11);
+    const __m256d lp0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r0, v0), _mm256_mul_pd(r3, v1)), _mm256_mul_pd(r6, v2));
+    const __m256d lp1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r1, v0), _mm256_mul_pd(r4, v1)), _mm256_mul_pd(r7, v2));
+    const __m256d lp2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r2, v0), _mm256_mul_pd(r5, v1)), _mm256_mul_pd(r8, v2));
+
+    const __m256d u0 = _mm256_sub_pd(_mm256_loadu_pd(tx + k), rt9);
+    const __m256d u1 = _mm256_sub_pd(_mm256_loadu_pd(ty + k), rt10);
+    const __m256d u2 = _mm256_sub_pd(_mm256_loadu_pd(tz + k), rt11);
+    const __m256d lt0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(rt0, u0), _mm256_mul_pd(rt3, u1)), _mm256_mul_pd(rt6, u2));
+    const __m256d lt1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(rt1, u0), _mm256_mul_pd(rt4, u1)), _mm256_mul_pd(rt7, u2));
+    const __m256d lt2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(rt2, u0), _mm256_mul_pd(rt5, u1)), _mm256_mul_pd(rt8, u2));
+
+    const __m256d d0 = _mm256_sub_pd(lp0, lt0), d1 = _mm256_sub_pd(lp1, lt1), d2 = _mm256_sub_pd(lp2, lt2);
+    const __m256d sq = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(d0, d0), _mm256_mul_pd(d1, d1)), _mm256_mul_pd(d2, d2)), epsV);
+    const __m256d eV = _mm256_sqrt_pd(sq);
+    const __m256d wgtV = _mm256_div_pd(_mm256_mul_pd(fmfV, _mm256_loadu_pd(pmp + k)), lenV);
+
+    if (!needGrad) {
+      const __m256d chosen = hasClamp ? _mm256_blendv_pd(eV, clampV, _mm256_cmp_pd(eV, clampV, _CMP_GT_OQ)) : eV;
+      alignas(32) double termA[4];
+      _mm256_store_pd(termA, _mm256_mul_pd(wgtV, chosen));
+      s += termA[0]; s += termA[1]; s += termA[2]; s += termA[3];
+      continue;
+    }
+
+    const int okMask = finiteClamp ? _mm256_movemask_pd(_mm256_cmp_pd(eV, clampV, _CMP_LE_OQ))
+                                   : (!hasClamp ? _mm256_movemask_pd(_mm256_cmp_pd(eV, infV, _CMP_LT_OQ)) : 0);
+    if (okMask == 0xF) {
+      const __m256d termV = _mm256_mul_pd(wgtV, eV);
+      const __m256d g0V = _mm256_div_pd(_mm256_mul_pd(scaleV, wgtV), _mm256_mul_pd(zV, eV));
+      const __m256d gx = _mm256_mul_pd(g0V, d0), gy = _mm256_mul_pd(g0V, d1), gz = _mm256_mul_pd(g0V, d2);
+      const __m256d dv0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r0, gx), _mm256_mul_pd(r1, gy)), _mm256_mul_pd(r2, gz));
+      const __m256d dv1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r3, gx), _mm256_mul_pd(r4, gy)), _mm256_mul_pd(r5, gz));
+      const __m256d dv2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r6, gx), _mm256_mul_pd(r7, gy)), _mm256_mul_pd(r8, gz));
+      if (wx) {
+        _mm256_storeu_pd(wx + k, _mm256_add_pd(_mm256_loadu_pd(wx + k), dv0));
+        _mm256_storeu_pd(wy + k, _mm256_add_pd(_mm256_loadu_pd(wy + k), dv1));
+        _mm256_storeu_pd(wz + k, _mm256_add_pd(_mm256_loadu_pd(wz + k), dv2));
+      }
+      alignas(32) double termA[4], v0A[4], v1A[4], v2A[4], gxA[4], gyA[4], gzA[4], dv0A[4], dv1A[4], dv2A[4];
+      _mm256_store_pd(termA, termV);
+      _mm256_store_pd(v0A, v0); _mm256_store_pd(v1A, v1); _mm256_store_pd(v2A, v2);
+      _mm256_store_pd(gxA, gx); _mm256_store_pd(gyA, gy); _mm256_store_pd(gzA, gz);
+      _mm256_store_pd(dv0A, dv0); _mm256_store_pd(dv1A, dv1); _mm256_store_pd(dv2A, dv2);
+      for (int ln = 0; ln < 4; ++ln) {
+        s += termA[ln];
+        dR[0] += v0A[ln] * gxA[ln]; dR[1] += v0A[ln] * gyA[ln]; dR[2] += v0A[ln] * gzA[ln];
+        dR[3] += v1A[ln] * gxA[ln]; dR[4] += v1A[ln] * gyA[ln]; dR[5] += v1A[ln] * gzA[ln];
+        dR[6] += v2A[ln] * gxA[ln]; dR[7] += v2A[ln] * gyA[ln]; dR[8] += v2A[ln] * gzA[ln];
+        dR[9] -= dv0A[ln]; dR[10] -= dv1A[ln]; dR[11] -= dv2A[ln];
+      }
+    } else {
+      fapeRowScalar(r, rt, fmf, 4, px + k, py + k, pz + k, tx + k, ty + k, tz + k, pmp + k,
+                    lengthScale, clamp, scale, Z, eps, true, s, dR,
+                    wx ? wx + k : nullptr, wy ? wy + k : nullptr, wz ? wz + k : nullptr);
+    }
+  }
+  if (k < M) {
+    fapeRowScalar(r, rt, fmf, M - k, px + k, py + k, pz + k, tx + k, ty + k, tz + k, pmp + k,
+                  lengthScale, clamp, scale, Z, eps, needGrad, s, dR,
+                  wx ? wx + k : nullptr, wy ? wy + k : nullptr, wz ? wz + k : nullptr);
+  }
+  sInOut = s;
+}
+
+#if AF2LOSS_CLASH_SIMD_RUNTIME
+#if defined(__clang__)
+__attribute__((target("avx2")))
+#else
+__attribute__((target("avx2"), optimize("fp-contract=off")))
+#endif
+#endif
+inline void fapeDualRowAvx2NoFma(const double* __restrict__ r, const double* __restrict__ rt, double fmf,
+                                 size_t M, const double* __restrict__ px, const double* __restrict__ py,
+                                 const double* __restrict__ pz, const double* __restrict__ tx,
+                                 const double* __restrict__ ty, const double* __restrict__ tz,
+                                 const double* __restrict__ pmp, double lengthScale, double clamp1,
+                                 double scale1, double scale2, double Z, double eps,
+                                 double& s1Out, double& s2Out, double* __restrict__ dR1, double* __restrict__ dR2,
+                                 double* __restrict__ wx1, double* __restrict__ wy1, double* __restrict__ wz1,
+                                 double* __restrict__ wx2, double* __restrict__ wy2, double* __restrict__ wz2) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d r0 = _mm256_set1_pd(r[0]), r1 = _mm256_set1_pd(r[1]), r2 = _mm256_set1_pd(r[2]);
+  const __m256d r3 = _mm256_set1_pd(r[3]), r4 = _mm256_set1_pd(r[4]), r5 = _mm256_set1_pd(r[5]);
+  const __m256d r6 = _mm256_set1_pd(r[6]), r7 = _mm256_set1_pd(r[7]), r8 = _mm256_set1_pd(r[8]);
+  const __m256d r9 = _mm256_set1_pd(r[9]), r10 = _mm256_set1_pd(r[10]), r11 = _mm256_set1_pd(r[11]);
+  const __m256d rt0 = _mm256_set1_pd(rt[0]), rt1 = _mm256_set1_pd(rt[1]), rt2 = _mm256_set1_pd(rt[2]);
+  const __m256d rt3 = _mm256_set1_pd(rt[3]), rt4 = _mm256_set1_pd(rt[4]), rt5 = _mm256_set1_pd(rt[5]);
+  const __m256d rt6 = _mm256_set1_pd(rt[6]), rt7 = _mm256_set1_pd(rt[7]), rt8 = _mm256_set1_pd(rt[8]);
+  const __m256d rt9 = _mm256_set1_pd(rt[9]), rt10 = _mm256_set1_pd(rt[10]), rt11 = _mm256_set1_pd(rt[11]);
+  const __m256d fmfV = _mm256_set1_pd(fmf), lenV = _mm256_set1_pd(lengthScale), epsV = _mm256_set1_pd(eps);
+  const __m256d clampV = _mm256_set1_pd(clamp1), sc1V = _mm256_set1_pd(scale1), sc2V = _mm256_set1_pd(scale2), zV = _mm256_set1_pd(Z);
+  const bool hasClamp = clamp1 > 0.0;
+  const bool finiteClamp = hasClamp && std::isfinite(clamp1);
+
+  double s1 = s1Out, s2 = s2Out;
+  size_t k = 0;
+  for (; k + 4 <= M; k += 4) {
+    const __m256d v0 = _mm256_sub_pd(_mm256_loadu_pd(px + k), r9);
+    const __m256d v1 = _mm256_sub_pd(_mm256_loadu_pd(py + k), r10);
+    const __m256d v2 = _mm256_sub_pd(_mm256_loadu_pd(pz + k), r11);
+    const __m256d lp0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r0, v0), _mm256_mul_pd(r3, v1)), _mm256_mul_pd(r6, v2));
+    const __m256d lp1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r1, v0), _mm256_mul_pd(r4, v1)), _mm256_mul_pd(r7, v2));
+    const __m256d lp2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r2, v0), _mm256_mul_pd(r5, v1)), _mm256_mul_pd(r8, v2));
+
+    const __m256d u0 = _mm256_sub_pd(_mm256_loadu_pd(tx + k), rt9);
+    const __m256d u1 = _mm256_sub_pd(_mm256_loadu_pd(ty + k), rt10);
+    const __m256d u2 = _mm256_sub_pd(_mm256_loadu_pd(tz + k), rt11);
+    const __m256d lt0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(rt0, u0), _mm256_mul_pd(rt3, u1)), _mm256_mul_pd(rt6, u2));
+    const __m256d lt1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(rt1, u0), _mm256_mul_pd(rt4, u1)), _mm256_mul_pd(rt7, u2));
+    const __m256d lt2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(rt2, u0), _mm256_mul_pd(rt5, u1)), _mm256_mul_pd(rt8, u2));
+
+    const __m256d d0 = _mm256_sub_pd(lp0, lt0), d1 = _mm256_sub_pd(lp1, lt1), d2 = _mm256_sub_pd(lp2, lt2);
+    const __m256d sq = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(d0, d0), _mm256_mul_pd(d1, d1)), _mm256_mul_pd(d2, d2)), epsV);
+    const __m256d eV = _mm256_sqrt_pd(sq);
+    const __m256d wgtV = _mm256_div_pd(_mm256_mul_pd(fmfV, _mm256_loadu_pd(pmp + k)), lenV);
+
+    if (finiteClamp && _mm256_movemask_pd(_mm256_cmp_pd(eV, clampV, _CMP_LE_OQ)) == 0xF) {
+      const __m256d termV = _mm256_mul_pd(wgtV, eV);
+      const __m256d zeV = _mm256_mul_pd(zV, eV);
+      alignas(32) double termA[4], v0A[4], v1A[4], v2A[4];
+      _mm256_store_pd(termA, termV);
+      _mm256_store_pd(v0A, v0); _mm256_store_pd(v1A, v1); _mm256_store_pd(v2A, v2);
+      {
+        const __m256d g0V = _mm256_div_pd(_mm256_mul_pd(sc1V, wgtV), zeV);
+        const __m256d gx = _mm256_mul_pd(g0V, d0), gy = _mm256_mul_pd(g0V, d1), gz = _mm256_mul_pd(g0V, d2);
+        const __m256d dv0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r0, gx), _mm256_mul_pd(r1, gy)), _mm256_mul_pd(r2, gz));
+        const __m256d dv1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r3, gx), _mm256_mul_pd(r4, gy)), _mm256_mul_pd(r5, gz));
+        const __m256d dv2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r6, gx), _mm256_mul_pd(r7, gy)), _mm256_mul_pd(r8, gz));
+        _mm256_storeu_pd(wx1 + k, _mm256_add_pd(_mm256_loadu_pd(wx1 + k), dv0));
+        _mm256_storeu_pd(wy1 + k, _mm256_add_pd(_mm256_loadu_pd(wy1 + k), dv1));
+        _mm256_storeu_pd(wz1 + k, _mm256_add_pd(_mm256_loadu_pd(wz1 + k), dv2));
+        alignas(32) double gxA[4], gyA[4], gzA[4], dv0A[4], dv1A[4], dv2A[4];
+        _mm256_store_pd(gxA, gx); _mm256_store_pd(gyA, gy); _mm256_store_pd(gzA, gz);
+        _mm256_store_pd(dv0A, dv0); _mm256_store_pd(dv1A, dv1); _mm256_store_pd(dv2A, dv2);
+        for (int ln = 0; ln < 4; ++ln) {
+          s1 += termA[ln];
+          dR1[0] += v0A[ln] * gxA[ln]; dR1[1] += v0A[ln] * gyA[ln]; dR1[2] += v0A[ln] * gzA[ln];
+          dR1[3] += v1A[ln] * gxA[ln]; dR1[4] += v1A[ln] * gyA[ln]; dR1[5] += v1A[ln] * gzA[ln];
+          dR1[6] += v2A[ln] * gxA[ln]; dR1[7] += v2A[ln] * gyA[ln]; dR1[8] += v2A[ln] * gzA[ln];
+          dR1[9] -= dv0A[ln]; dR1[10] -= dv1A[ln]; dR1[11] -= dv2A[ln];
+        }
+      }
+      {
+        const __m256d g0V = _mm256_div_pd(_mm256_mul_pd(sc2V, wgtV), zeV);
+        const __m256d gx = _mm256_mul_pd(g0V, d0), gy = _mm256_mul_pd(g0V, d1), gz = _mm256_mul_pd(g0V, d2);
+        const __m256d dv0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r0, gx), _mm256_mul_pd(r1, gy)), _mm256_mul_pd(r2, gz));
+        const __m256d dv1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r3, gx), _mm256_mul_pd(r4, gy)), _mm256_mul_pd(r5, gz));
+        const __m256d dv2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r6, gx), _mm256_mul_pd(r7, gy)), _mm256_mul_pd(r8, gz));
+        _mm256_storeu_pd(wx2 + k, _mm256_add_pd(_mm256_loadu_pd(wx2 + k), dv0));
+        _mm256_storeu_pd(wy2 + k, _mm256_add_pd(_mm256_loadu_pd(wy2 + k), dv1));
+        _mm256_storeu_pd(wz2 + k, _mm256_add_pd(_mm256_loadu_pd(wz2 + k), dv2));
+        alignas(32) double gxA[4], gyA[4], gzA[4], dv0A[4], dv1A[4], dv2A[4];
+        _mm256_store_pd(gxA, gx); _mm256_store_pd(gyA, gy); _mm256_store_pd(gzA, gz);
+        _mm256_store_pd(dv0A, dv0); _mm256_store_pd(dv1A, dv1); _mm256_store_pd(dv2A, dv2);
+        for (int ln = 0; ln < 4; ++ln) {
+          s2 += termA[ln];
+          dR2[0] += v0A[ln] * gxA[ln]; dR2[1] += v0A[ln] * gyA[ln]; dR2[2] += v0A[ln] * gzA[ln];
+          dR2[3] += v1A[ln] * gxA[ln]; dR2[4] += v1A[ln] * gyA[ln]; dR2[5] += v1A[ln] * gzA[ln];
+          dR2[6] += v2A[ln] * gxA[ln]; dR2[7] += v2A[ln] * gyA[ln]; dR2[8] += v2A[ln] * gzA[ln];
+          dR2[9] -= dv0A[ln]; dR2[10] -= dv1A[ln]; dR2[11] -= dv2A[ln];
+        }
+      }
+    } else {
+      fapeDualRowScalar(r, rt, fmf, 4, px + k, py + k, pz + k, tx + k, ty + k, tz + k, pmp + k,
+                        lengthScale, clamp1, scale1, scale2, Z, eps, s1, s2, dR1, dR2,
+                        wx1 + k, wy1 + k, wz1 + k, wx2 + k, wy2 + k, wz2 + k);
+    }
+  }
+  if (k < M) {
+    fapeDualRowScalar(r, rt, fmf, M - k, px + k, py + k, pz + k, tx + k, ty + k, tz + k, pmp + k,
+                      lengthScale, clamp1, scale1, scale2, Z, eps, s1, s2, dR1, dR2,
+                      wx1 + k, wy1 + k, wz1 + k, wx2 + k, wy2 + k, wz2 + k);
+  }
+  s1Out = s1;
+  s2Out = s2;
+}
+
+#if AF2LOSS_CLASH_SIMD_RUNTIME
+#if defined(__clang__)
+__attribute__((target("avx2")))
+#else
+__attribute__((target("avx2"), optimize("fp-contract=off")))
+#endif
+#endif
+inline void renameAtomAvx2NoFma(double px, double py, double pz, double gx0, double gy0, double gz0,
+                                double ax0, double ay0, double az0, size_t M,
+                                const double* __restrict__ ux, const double* __restrict__ uy, const double* __restrict__ uz,
+                                const double* __restrict__ gx, const double* __restrict__ gy, const double* __restrict__ gz,
+                                const double* __restrict__ ax, const double* __restrict__ ay, const double* __restrict__ az,
+                                bool useCache, bool saveCache, double* __restrict__ dgCache, double* __restrict__ daCache,
+                                double& s, double& sa) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d pxV = _mm256_set1_pd(px), pyV = _mm256_set1_pd(py), pzV = _mm256_set1_pd(pz);
+  const __m256d gx0V = _mm256_set1_pd(gx0), gy0V = _mm256_set1_pd(gy0), gz0V = _mm256_set1_pd(gz0);
+  const __m256d ax0V = _mm256_set1_pd(ax0), ay0V = _mm256_set1_pd(ay0), az0V = _mm256_set1_pd(az0);
+  const __m256d epsV = _mm256_set1_pd(1e-10);
+  size_t k = 0;
+  for (; k + 4 <= M; k += 4) {
+    const __m256d dxp = _mm256_sub_pd(pxV, _mm256_loadu_pd(ux + k));
+    const __m256d dyp = _mm256_sub_pd(pyV, _mm256_loadu_pd(uy + k));
+    const __m256d dzp = _mm256_sub_pd(pzV, _mm256_loadu_pd(uz + k));
+    const __m256d dpV = _mm256_sqrt_pd(_mm256_add_pd(
+        _mm256_add_pd(_mm256_add_pd(epsV, _mm256_mul_pd(dxp, dxp)), _mm256_mul_pd(dyp, dyp)), _mm256_mul_pd(dzp, dzp)));
+    __m256d dgV, daV;
+    if (useCache) {
+      dgV = _mm256_loadu_pd(daCache + k);
+      daV = _mm256_loadu_pd(dgCache + k);
+    } else {
+      const __m256d tgx = _mm256_loadu_pd(gx + k), tgy = _mm256_loadu_pd(gy + k), tgz = _mm256_loadu_pd(gz + k);
+      const __m256d dxg = _mm256_sub_pd(gx0V, tgx), dyg = _mm256_sub_pd(gy0V, tgy), dzg = _mm256_sub_pd(gz0V, tgz);
+      dgV = _mm256_sqrt_pd(_mm256_add_pd(
+          _mm256_add_pd(_mm256_add_pd(epsV, _mm256_mul_pd(dxg, dxg)), _mm256_mul_pd(dyg, dyg)), _mm256_mul_pd(dzg, dzg)));
+      const __m256d tax = ax ? _mm256_loadu_pd(ax + k) : tgx;
+      const __m256d tay = ay ? _mm256_loadu_pd(ay + k) : tgy;
+      const __m256d taz = az ? _mm256_loadu_pd(az + k) : tgz;
+      const __m256d dxa = _mm256_sub_pd(ax0V, tax), dya = _mm256_sub_pd(ay0V, tay), dza = _mm256_sub_pd(az0V, taz);
+      daV = _mm256_sqrt_pd(_mm256_add_pd(
+          _mm256_add_pd(_mm256_add_pd(epsV, _mm256_mul_pd(dxa, dxa)), _mm256_mul_pd(dya, dya)), _mm256_mul_pd(dza, dza)));
+      if (saveCache) {
+        _mm256_storeu_pd(dgCache + k, dgV);
+        _mm256_storeu_pd(daCache + k, daV);
+      }
+    }
+    const __m256d eg = _mm256_sub_pd(dpV, dgV), ea = _mm256_sub_pd(dpV, daV);
+    const __m256d esV = _mm256_sqrt_pd(_mm256_add_pd(epsV, _mm256_mul_pd(eg, eg)));
+    const __m256d esaV = _mm256_sqrt_pd(_mm256_add_pd(epsV, _mm256_mul_pd(ea, ea)));
+    alignas(32) double esA[4], esaA[4];
+    _mm256_store_pd(esA, esV);
+    _mm256_store_pd(esaA, esaV);
+    s += esA[0]; s += esA[1]; s += esA[2]; s += esA[3];
+    sa += esaA[0]; sa += esaA[1]; sa += esaA[2]; sa += esaA[3];
+  }
+  if (k < M) {
+    renameAtomScalar(px, py, pz, gx0, gy0, gz0, ax0, ay0, az0, M - k,
+                     ux + k, uy + k, uz + k, gx + k, gy + k, gz + k,
+                     ax ? ax + k : nullptr, ay ? ay + k : nullptr, az ? az + k : nullptr,
+                     useCache, saveCache, dgCache ? dgCache + k : nullptr, daCache ? daCache + k : nullptr, s, sa);
+  }
+}
+
+#if AF2LOSS_CLASH_SIMD_RUNTIME
+#if defined(__clang__)
+__attribute__((target("avx2")))
+#else
+__attribute__((target("avx2"), optimize("fp-contract=off")))
+#endif
+#endif
+inline void paeE2RowAvx2NoFma(const double* __restrict__ ri, const double* __restrict__ ti, size_t L,
+                              const double* __restrict__ px, const double* __restrict__ py, const double* __restrict__ pz,
+                              const double* __restrict__ gx, const double* __restrict__ gy, const double* __restrict__ gz,
+                              double* __restrict__ e2Out) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d r0 = _mm256_set1_pd(ri[0]), r1 = _mm256_set1_pd(ri[1]), r2 = _mm256_set1_pd(ri[2]);
+  const __m256d r3 = _mm256_set1_pd(ri[3]), r4 = _mm256_set1_pd(ri[4]), r5 = _mm256_set1_pd(ri[5]);
+  const __m256d r6 = _mm256_set1_pd(ri[6]), r7 = _mm256_set1_pd(ri[7]), r8 = _mm256_set1_pd(ri[8]);
+  const __m256d r9 = _mm256_set1_pd(ri[9]), r10 = _mm256_set1_pd(ri[10]), r11 = _mm256_set1_pd(ri[11]);
+  const __m256d t0 = _mm256_set1_pd(ti[0]), t1 = _mm256_set1_pd(ti[1]), t2 = _mm256_set1_pd(ti[2]);
+  const __m256d t3 = _mm256_set1_pd(ti[3]), t4 = _mm256_set1_pd(ti[4]), t5 = _mm256_set1_pd(ti[5]);
+  const __m256d t6 = _mm256_set1_pd(ti[6]), t7 = _mm256_set1_pd(ti[7]), t8 = _mm256_set1_pd(ti[8]);
+  const __m256d t9 = _mm256_set1_pd(ti[9]), t10 = _mm256_set1_pd(ti[10]), t11 = _mm256_set1_pd(ti[11]);
+  size_t j = 0;
+  for (; j + 4 <= L; j += 4) {
+    const __m256d vp0 = _mm256_sub_pd(_mm256_loadu_pd(px + j), r9);
+    const __m256d vp1 = _mm256_sub_pd(_mm256_loadu_pd(py + j), r10);
+    const __m256d vp2 = _mm256_sub_pd(_mm256_loadu_pd(pz + j), r11);
+    const __m256d a0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r0, vp0), _mm256_mul_pd(r3, vp1)), _mm256_mul_pd(r6, vp2));
+    const __m256d a1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r1, vp0), _mm256_mul_pd(r4, vp1)), _mm256_mul_pd(r7, vp2));
+    const __m256d a2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(r2, vp0), _mm256_mul_pd(r5, vp1)), _mm256_mul_pd(r8, vp2));
+
+    const __m256d vt0 = _mm256_sub_pd(_mm256_loadu_pd(gx + j), t9);
+    const __m256d vt1 = _mm256_sub_pd(_mm256_loadu_pd(gy + j), t10);
+    const __m256d vt2 = _mm256_sub_pd(_mm256_loadu_pd(gz + j), t11);
+    const __m256d b0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(t0, vt0), _mm256_mul_pd(t3, vt1)), _mm256_mul_pd(t6, vt2));
+    const __m256d b1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(t1, vt0), _mm256_mul_pd(t4, vt1)), _mm256_mul_pd(t7, vt2));
+    const __m256d b2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(t2, vt0), _mm256_mul_pd(t5, vt1)), _mm256_mul_pd(t8, vt2));
+
+    const __m256d d0 = _mm256_sub_pd(a0, b0), d1 = _mm256_sub_pd(a1, b1), d2 = _mm256_sub_pd(a2, b2);
+    const __m256d e2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(d0, d0), _mm256_mul_pd(d1, d1)), _mm256_mul_pd(d2, d2));
+    _mm256_storeu_pd(e2Out + j, e2);
+  }
+  if (j < L) {
+    paeE2RowScalar(ri, ti, L - j, px + j, py + j, pz + j, gx + j, gy + j, gz + j, e2Out + j);
+  }
+}
+#endif  // AF2LOSS_FAPE_AVX2_AVAIL
+
+#if AF2LOSS_FAPE_AVX512_AVAIL
+#if AF2LOSS_CLASH_SIMD_RUNTIME
+#if defined(__clang__)
+__attribute__((target("avx512f")))
+#else
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#endif
+#endif
+inline void fapeRowAvx512NoFma(const double* __restrict__ r, const double* __restrict__ rt, double fmf,
+                               size_t M, const double* __restrict__ px, const double* __restrict__ py,
+                               const double* __restrict__ pz, const double* __restrict__ tx,
+                               const double* __restrict__ ty, const double* __restrict__ tz,
+                               const double* __restrict__ pmp, double lengthScale, double clamp,
+                               double scale, double Z, double eps, bool needGrad, double& sInOut, double* __restrict__ dR,
+                               double* __restrict__ wx, double* __restrict__ wy, double* __restrict__ wz) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m512d r0 = _mm512_set1_pd(r[0]), r1 = _mm512_set1_pd(r[1]), r2 = _mm512_set1_pd(r[2]);
+  const __m512d r3 = _mm512_set1_pd(r[3]), r4 = _mm512_set1_pd(r[4]), r5 = _mm512_set1_pd(r[5]);
+  const __m512d r6 = _mm512_set1_pd(r[6]), r7 = _mm512_set1_pd(r[7]), r8 = _mm512_set1_pd(r[8]);
+  const __m512d r9 = _mm512_set1_pd(r[9]), r10 = _mm512_set1_pd(r[10]), r11 = _mm512_set1_pd(r[11]);
+  const __m512d rt0 = _mm512_set1_pd(rt[0]), rt1 = _mm512_set1_pd(rt[1]), rt2 = _mm512_set1_pd(rt[2]);
+  const __m512d rt3 = _mm512_set1_pd(rt[3]), rt4 = _mm512_set1_pd(rt[4]), rt5 = _mm512_set1_pd(rt[5]);
+  const __m512d rt6 = _mm512_set1_pd(rt[6]), rt7 = _mm512_set1_pd(rt[7]), rt8 = _mm512_set1_pd(rt[8]);
+  const __m512d rt9 = _mm512_set1_pd(rt[9]), rt10 = _mm512_set1_pd(rt[10]), rt11 = _mm512_set1_pd(rt[11]);
+  const __m512d fmfV = _mm512_set1_pd(fmf), lenV = _mm512_set1_pd(lengthScale), epsV = _mm512_set1_pd(eps);
+  const __m512d clampV = _mm512_set1_pd(clamp), scaleV = _mm512_set1_pd(scale), zV = _mm512_set1_pd(Z);
+  const __m512d infV = _mm512_set1_pd(std::numeric_limits<double>::infinity());
+  const bool hasClamp = clamp > 0.0;
+  const bool finiteClamp = hasClamp && std::isfinite(clamp);
+
+  double s = sInOut;
+  size_t k = 0;
+  for (; k + 8 <= M; k += 8) {
+    const __m512d v0 = _mm512_sub_pd(_mm512_loadu_pd(px + k), r9);
+    const __m512d v1 = _mm512_sub_pd(_mm512_loadu_pd(py + k), r10);
+    const __m512d v2 = _mm512_sub_pd(_mm512_loadu_pd(pz + k), r11);
+    const __m512d lp0 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r0, v0), _mm512_mul_pd(r3, v1)), _mm512_mul_pd(r6, v2));
+    const __m512d lp1 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r1, v0), _mm512_mul_pd(r4, v1)), _mm512_mul_pd(r7, v2));
+    const __m512d lp2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r2, v0), _mm512_mul_pd(r5, v1)), _mm512_mul_pd(r8, v2));
+
+    const __m512d u0 = _mm512_sub_pd(_mm512_loadu_pd(tx + k), rt9);
+    const __m512d u1 = _mm512_sub_pd(_mm512_loadu_pd(ty + k), rt10);
+    const __m512d u2 = _mm512_sub_pd(_mm512_loadu_pd(tz + k), rt11);
+    const __m512d lt0 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(rt0, u0), _mm512_mul_pd(rt3, u1)), _mm512_mul_pd(rt6, u2));
+    const __m512d lt1 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(rt1, u0), _mm512_mul_pd(rt4, u1)), _mm512_mul_pd(rt7, u2));
+    const __m512d lt2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(rt2, u0), _mm512_mul_pd(rt5, u1)), _mm512_mul_pd(rt8, u2));
+
+    const __m512d d0 = _mm512_sub_pd(lp0, lt0), d1 = _mm512_sub_pd(lp1, lt1), d2 = _mm512_sub_pd(lp2, lt2);
+    const __m512d sq = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(d0, d0), _mm512_mul_pd(d1, d1)), _mm512_mul_pd(d2, d2)), epsV);
+    const __m512d eV = _mm512_sqrt_pd(sq);
+    const __m512d wgtV = _mm512_div_pd(_mm512_mul_pd(fmfV, _mm512_loadu_pd(pmp + k)), lenV);
+
+    if (!needGrad) {
+      const __m512d chosen = hasClamp ? _mm512_mask_blend_pd(_mm512_cmp_pd_mask(eV, clampV, _CMP_GT_OQ), eV, clampV) : eV;
+      alignas(64) double termA[8];
+      _mm512_store_pd(termA, _mm512_mul_pd(wgtV, chosen));
+      for (int ln = 0; ln < 8; ++ln) s += termA[ln];
+      continue;
+    }
+
+    const __mmask8 okMask = finiteClamp ? _mm512_cmp_pd_mask(eV, clampV, _CMP_LE_OQ)
+                                        : (!hasClamp ? _mm512_cmp_pd_mask(eV, infV, _CMP_LT_OQ) : (__mmask8)0);
+    if (okMask == 0xFF) {
+      const __m512d termV = _mm512_mul_pd(wgtV, eV);
+      const __m512d g0V = _mm512_div_pd(_mm512_mul_pd(scaleV, wgtV), _mm512_mul_pd(zV, eV));
+      const __m512d gx = _mm512_mul_pd(g0V, d0), gy = _mm512_mul_pd(g0V, d1), gz = _mm512_mul_pd(g0V, d2);
+      const __m512d dv0 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r0, gx), _mm512_mul_pd(r1, gy)), _mm512_mul_pd(r2, gz));
+      const __m512d dv1 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r3, gx), _mm512_mul_pd(r4, gy)), _mm512_mul_pd(r5, gz));
+      const __m512d dv2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r6, gx), _mm512_mul_pd(r7, gy)), _mm512_mul_pd(r8, gz));
+      if (wx) {
+        _mm512_storeu_pd(wx + k, _mm512_add_pd(_mm512_loadu_pd(wx + k), dv0));
+        _mm512_storeu_pd(wy + k, _mm512_add_pd(_mm512_loadu_pd(wy + k), dv1));
+        _mm512_storeu_pd(wz + k, _mm512_add_pd(_mm512_loadu_pd(wz + k), dv2));
+      }
+      alignas(64) double termA[8], v0A[8], v1A[8], v2A[8], gxA[8], gyA[8], gzA[8], dv0A[8], dv1A[8], dv2A[8];
+      _mm512_store_pd(termA, termV);
+      _mm512_store_pd(v0A, v0); _mm512_store_pd(v1A, v1); _mm512_store_pd(v2A, v2);
+      _mm512_store_pd(gxA, gx); _mm512_store_pd(gyA, gy); _mm512_store_pd(gzA, gz);
+      _mm512_store_pd(dv0A, dv0); _mm512_store_pd(dv1A, dv1); _mm512_store_pd(dv2A, dv2);
+      for (int ln = 0; ln < 8; ++ln) {
+        s += termA[ln];
+        dR[0] += v0A[ln] * gxA[ln]; dR[1] += v0A[ln] * gyA[ln]; dR[2] += v0A[ln] * gzA[ln];
+        dR[3] += v1A[ln] * gxA[ln]; dR[4] += v1A[ln] * gyA[ln]; dR[5] += v1A[ln] * gzA[ln];
+        dR[6] += v2A[ln] * gxA[ln]; dR[7] += v2A[ln] * gyA[ln]; dR[8] += v2A[ln] * gzA[ln];
+        dR[9] -= dv0A[ln]; dR[10] -= dv1A[ln]; dR[11] -= dv2A[ln];
+      }
+    } else {
+      fapeRowScalar(r, rt, fmf, 8, px + k, py + k, pz + k, tx + k, ty + k, tz + k, pmp + k,
+                    lengthScale, clamp, scale, Z, eps, true, s, dR,
+                    wx ? wx + k : nullptr, wy ? wy + k : nullptr, wz ? wz + k : nullptr);
+    }
+  }
+  if (k < M) {
+    fapeRowScalar(r, rt, fmf, M - k, px + k, py + k, pz + k, tx + k, ty + k, tz + k, pmp + k,
+                  lengthScale, clamp, scale, Z, eps, needGrad, s, dR,
+                  wx ? wx + k : nullptr, wy ? wy + k : nullptr, wz ? wz + k : nullptr);
+  }
+  sInOut = s;
+}
+
+#if AF2LOSS_CLASH_SIMD_RUNTIME
+#if defined(__clang__)
+__attribute__((target("avx512f")))
+#else
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#endif
+#endif
+inline void fapeDualRowAvx512NoFma(const double* __restrict__ r, const double* __restrict__ rt, double fmf,
+                                   size_t M, const double* __restrict__ px, const double* __restrict__ py,
+                                   const double* __restrict__ pz, const double* __restrict__ tx,
+                                   const double* __restrict__ ty, const double* __restrict__ tz,
+                                   const double* __restrict__ pmp, double lengthScale, double clamp1,
+                                   double scale1, double scale2, double Z, double eps,
+                                   double& s1Out, double& s2Out, double* __restrict__ dR1, double* __restrict__ dR2,
+                                   double* __restrict__ wx1, double* __restrict__ wy1, double* __restrict__ wz1,
+                                   double* __restrict__ wx2, double* __restrict__ wy2, double* __restrict__ wz2) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m512d r0 = _mm512_set1_pd(r[0]), r1 = _mm512_set1_pd(r[1]), r2 = _mm512_set1_pd(r[2]);
+  const __m512d r3 = _mm512_set1_pd(r[3]), r4 = _mm512_set1_pd(r[4]), r5 = _mm512_set1_pd(r[5]);
+  const __m512d r6 = _mm512_set1_pd(r[6]), r7 = _mm512_set1_pd(r[7]), r8 = _mm512_set1_pd(r[8]);
+  const __m512d r9 = _mm512_set1_pd(r[9]), r10 = _mm512_set1_pd(r[10]), r11 = _mm512_set1_pd(r[11]);
+  const __m512d rt0 = _mm512_set1_pd(rt[0]), rt1 = _mm512_set1_pd(rt[1]), rt2 = _mm512_set1_pd(rt[2]);
+  const __m512d rt3 = _mm512_set1_pd(rt[3]), rt4 = _mm512_set1_pd(rt[4]), rt5 = _mm512_set1_pd(rt[5]);
+  const __m512d rt6 = _mm512_set1_pd(rt[6]), rt7 = _mm512_set1_pd(rt[7]), rt8 = _mm512_set1_pd(rt[8]);
+  const __m512d rt9 = _mm512_set1_pd(rt[9]), rt10 = _mm512_set1_pd(rt[10]), rt11 = _mm512_set1_pd(rt[11]);
+  const __m512d fmfV = _mm512_set1_pd(fmf), lenV = _mm512_set1_pd(lengthScale), epsV = _mm512_set1_pd(eps);
+  const __m512d clampV = _mm512_set1_pd(clamp1), sc1V = _mm512_set1_pd(scale1), sc2V = _mm512_set1_pd(scale2), zV = _mm512_set1_pd(Z);
+  const bool hasClamp = clamp1 > 0.0;
+  const bool finiteClamp = hasClamp && std::isfinite(clamp1);
+
+  double s1 = s1Out, s2 = s2Out;
+  size_t k = 0;
+  for (; k + 8 <= M; k += 8) {
+    const __m512d v0 = _mm512_sub_pd(_mm512_loadu_pd(px + k), r9);
+    const __m512d v1 = _mm512_sub_pd(_mm512_loadu_pd(py + k), r10);
+    const __m512d v2 = _mm512_sub_pd(_mm512_loadu_pd(pz + k), r11);
+    const __m512d lp0 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r0, v0), _mm512_mul_pd(r3, v1)), _mm512_mul_pd(r6, v2));
+    const __m512d lp1 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r1, v0), _mm512_mul_pd(r4, v1)), _mm512_mul_pd(r7, v2));
+    const __m512d lp2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r2, v0), _mm512_mul_pd(r5, v1)), _mm512_mul_pd(r8, v2));
+
+    const __m512d u0 = _mm512_sub_pd(_mm512_loadu_pd(tx + k), rt9);
+    const __m512d u1 = _mm512_sub_pd(_mm512_loadu_pd(ty + k), rt10);
+    const __m512d u2 = _mm512_sub_pd(_mm512_loadu_pd(tz + k), rt11);
+    const __m512d lt0 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(rt0, u0), _mm512_mul_pd(rt3, u1)), _mm512_mul_pd(rt6, u2));
+    const __m512d lt1 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(rt1, u0), _mm512_mul_pd(rt4, u1)), _mm512_mul_pd(rt7, u2));
+    const __m512d lt2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(rt2, u0), _mm512_mul_pd(rt5, u1)), _mm512_mul_pd(rt8, u2));
+
+    const __m512d d0 = _mm512_sub_pd(lp0, lt0), d1 = _mm512_sub_pd(lp1, lt1), d2 = _mm512_sub_pd(lp2, lt2);
+    const __m512d sq = _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(d0, d0), _mm512_mul_pd(d1, d1)), _mm512_mul_pd(d2, d2)), epsV);
+    const __m512d eV = _mm512_sqrt_pd(sq);
+    const __m512d wgtV = _mm512_div_pd(_mm512_mul_pd(fmfV, _mm512_loadu_pd(pmp + k)), lenV);
+
+    if (finiteClamp && _mm512_cmp_pd_mask(eV, clampV, _CMP_LE_OQ) == 0xFF) {
+      const __m512d termV = _mm512_mul_pd(wgtV, eV);
+      const __m512d zeV = _mm512_mul_pd(zV, eV);
+      alignas(64) double termA[8], v0A[8], v1A[8], v2A[8];
+      _mm512_store_pd(termA, termV);
+      _mm512_store_pd(v0A, v0); _mm512_store_pd(v1A, v1); _mm512_store_pd(v2A, v2);
+      {
+        const __m512d g0V = _mm512_div_pd(_mm512_mul_pd(sc1V, wgtV), zeV);
+        const __m512d gx = _mm512_mul_pd(g0V, d0), gy = _mm512_mul_pd(g0V, d1), gz = _mm512_mul_pd(g0V, d2);
+        const __m512d dv0 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r0, gx), _mm512_mul_pd(r1, gy)), _mm512_mul_pd(r2, gz));
+        const __m512d dv1 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r3, gx), _mm512_mul_pd(r4, gy)), _mm512_mul_pd(r5, gz));
+        const __m512d dv2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r6, gx), _mm512_mul_pd(r7, gy)), _mm512_mul_pd(r8, gz));
+        _mm512_storeu_pd(wx1 + k, _mm512_add_pd(_mm512_loadu_pd(wx1 + k), dv0));
+        _mm512_storeu_pd(wy1 + k, _mm512_add_pd(_mm512_loadu_pd(wy1 + k), dv1));
+        _mm512_storeu_pd(wz1 + k, _mm512_add_pd(_mm512_loadu_pd(wz1 + k), dv2));
+        alignas(64) double gxA[8], gyA[8], gzA[8], dv0A[8], dv1A[8], dv2A[8];
+        _mm512_store_pd(gxA, gx); _mm512_store_pd(gyA, gy); _mm512_store_pd(gzA, gz);
+        _mm512_store_pd(dv0A, dv0); _mm512_store_pd(dv1A, dv1); _mm512_store_pd(dv2A, dv2);
+        for (int ln = 0; ln < 8; ++ln) {
+          s1 += termA[ln];
+          dR1[0] += v0A[ln] * gxA[ln]; dR1[1] += v0A[ln] * gyA[ln]; dR1[2] += v0A[ln] * gzA[ln];
+          dR1[3] += v1A[ln] * gxA[ln]; dR1[4] += v1A[ln] * gyA[ln]; dR1[5] += v1A[ln] * gzA[ln];
+          dR1[6] += v2A[ln] * gxA[ln]; dR1[7] += v2A[ln] * gyA[ln]; dR1[8] += v2A[ln] * gzA[ln];
+          dR1[9] -= dv0A[ln]; dR1[10] -= dv1A[ln]; dR1[11] -= dv2A[ln];
+        }
+      }
+      {
+        const __m512d g0V = _mm512_div_pd(_mm512_mul_pd(sc2V, wgtV), zeV);
+        const __m512d gx = _mm512_mul_pd(g0V, d0), gy = _mm512_mul_pd(g0V, d1), gz = _mm512_mul_pd(g0V, d2);
+        const __m512d dv0 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r0, gx), _mm512_mul_pd(r1, gy)), _mm512_mul_pd(r2, gz));
+        const __m512d dv1 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r3, gx), _mm512_mul_pd(r4, gy)), _mm512_mul_pd(r5, gz));
+        const __m512d dv2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r6, gx), _mm512_mul_pd(r7, gy)), _mm512_mul_pd(r8, gz));
+        _mm512_storeu_pd(wx2 + k, _mm512_add_pd(_mm512_loadu_pd(wx2 + k), dv0));
+        _mm512_storeu_pd(wy2 + k, _mm512_add_pd(_mm512_loadu_pd(wy2 + k), dv1));
+        _mm512_storeu_pd(wz2 + k, _mm512_add_pd(_mm512_loadu_pd(wz2 + k), dv2));
+        alignas(64) double gxA[8], gyA[8], gzA[8], dv0A[8], dv1A[8], dv2A[8];
+        _mm512_store_pd(gxA, gx); _mm512_store_pd(gyA, gy); _mm512_store_pd(gzA, gz);
+        _mm512_store_pd(dv0A, dv0); _mm512_store_pd(dv1A, dv1); _mm512_store_pd(dv2A, dv2);
+        for (int ln = 0; ln < 8; ++ln) {
+          s2 += termA[ln];
+          dR2[0] += v0A[ln] * gxA[ln]; dR2[1] += v0A[ln] * gyA[ln]; dR2[2] += v0A[ln] * gzA[ln];
+          dR2[3] += v1A[ln] * gxA[ln]; dR2[4] += v1A[ln] * gyA[ln]; dR2[5] += v1A[ln] * gzA[ln];
+          dR2[6] += v2A[ln] * gxA[ln]; dR2[7] += v2A[ln] * gyA[ln]; dR2[8] += v2A[ln] * gzA[ln];
+          dR2[9] -= dv0A[ln]; dR2[10] -= dv1A[ln]; dR2[11] -= dv2A[ln];
+        }
+      }
+    } else {
+      fapeDualRowScalar(r, rt, fmf, 8, px + k, py + k, pz + k, tx + k, ty + k, tz + k, pmp + k,
+                        lengthScale, clamp1, scale1, scale2, Z, eps, s1, s2, dR1, dR2,
+                        wx1 + k, wy1 + k, wz1 + k, wx2 + k, wy2 + k, wz2 + k);
+    }
+  }
+  if (k < M) {
+    fapeDualRowScalar(r, rt, fmf, M - k, px + k, py + k, pz + k, tx + k, ty + k, tz + k, pmp + k,
+                      lengthScale, clamp1, scale1, scale2, Z, eps, s1, s2, dR1, dR2,
+                      wx1 + k, wy1 + k, wz1 + k, wx2 + k, wy2 + k, wz2 + k);
+  }
+  s1Out = s1;
+  s2Out = s2;
+}
+
+#define AF2_MADD512(FMA, A, B, C) ((FMA) ? _mm512_fmadd_pd((A), (B), (C)) : _mm512_add_pd((C), _mm512_mul_pd((A), (B))))
+template <bool UseFma>
+#if AF2LOSS_CLASH_SIMD_RUNTIME
+#if defined(__clang__)
+__attribute__((target("avx512f,avx2,fma,popcnt")))
+#else
+__attribute__((target("avx512f,avx2,fma,popcnt"), optimize("fp-contract=off")))
+#endif
+#endif
+inline void renameAtomAvx512T(double px, double py, double pz, double gx0, double gy0, double gz0,
+                              double ax0, double ay0, double az0, size_t M,
+                              const double* __restrict__ ux, const double* __restrict__ uy, const double* __restrict__ uz,
+                              const double* __restrict__ gx, const double* __restrict__ gy, const double* __restrict__ gz,
+                              const double* __restrict__ ax, const double* __restrict__ ay, const double* __restrict__ az,
+                              bool useCache, bool saveCache, double* __restrict__ dgCache, double* __restrict__ daCache,
+                              double& s, double& sa) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m512d pxV = _mm512_set1_pd(px), pyV = _mm512_set1_pd(py), pzV = _mm512_set1_pd(pz);
+  const __m512d gx0V = _mm512_set1_pd(gx0), gy0V = _mm512_set1_pd(gy0), gz0V = _mm512_set1_pd(gz0);
+  const __m512d ax0V = _mm512_set1_pd(ax0), ay0V = _mm512_set1_pd(ay0), az0V = _mm512_set1_pd(az0);
+  const __m512d epsV = _mm512_set1_pd(1e-10);
+  size_t k = 0;
+  for (; k + 8 <= M; k += 8) {
+    const __m512d dxp = _mm512_sub_pd(pxV, _mm512_loadu_pd(ux + k));
+    const __m512d dyp = _mm512_sub_pd(pyV, _mm512_loadu_pd(uy + k));
+    const __m512d dzp = _mm512_sub_pd(pzV, _mm512_loadu_pd(uz + k));
+    const __m512d dpV = _mm512_sqrt_pd(AF2_MADD512(UseFma, dzp, dzp, AF2_MADD512(UseFma, dyp, dyp, AF2_MADD512(UseFma, dxp, dxp, epsV))));
+    __m512d dgV, daV;
+    if (useCache) {
+      dgV = _mm512_loadu_pd(daCache + k);
+      daV = _mm512_loadu_pd(dgCache + k);
+    } else {
+      const __m512d tgx = _mm512_loadu_pd(gx + k), tgy = _mm512_loadu_pd(gy + k), tgz = _mm512_loadu_pd(gz + k);
+      const __m512d dxg = _mm512_sub_pd(gx0V, tgx), dyg = _mm512_sub_pd(gy0V, tgy), dzg = _mm512_sub_pd(gz0V, tgz);
+      dgV = _mm512_sqrt_pd(AF2_MADD512(UseFma, dzg, dzg, AF2_MADD512(UseFma, dyg, dyg, AF2_MADD512(UseFma, dxg, dxg, epsV))));
+      const __m512d tax = ax ? _mm512_loadu_pd(ax + k) : tgx;
+      const __m512d tay = ay ? _mm512_loadu_pd(ay + k) : tgy;
+      const __m512d taz = az ? _mm512_loadu_pd(az + k) : tgz;
+      const __m512d dxa = _mm512_sub_pd(ax0V, tax), dya = _mm512_sub_pd(ay0V, tay), dza = _mm512_sub_pd(az0V, taz);
+      daV = _mm512_sqrt_pd(AF2_MADD512(UseFma, dza, dza, AF2_MADD512(UseFma, dya, dya, AF2_MADD512(UseFma, dxa, dxa, epsV))));
+      if (saveCache) {
+        _mm512_storeu_pd(dgCache + k, dgV);
+        _mm512_storeu_pd(daCache + k, daV);
+      }
+    }
+    const __m512d eg = _mm512_sub_pd(dpV, dgV), ea = _mm512_sub_pd(dpV, daV);
+    const __m512d esV = _mm512_sqrt_pd(AF2_MADD512(UseFma, eg, eg, epsV));
+    const __m512d esaV = _mm512_sqrt_pd(AF2_MADD512(UseFma, ea, ea, epsV));
+    alignas(64) double esA[8], esaA[8];
+    _mm512_store_pd(esA, esV);
+    _mm512_store_pd(esaA, esaV);
+    for (int ln = 0; ln < 8; ++ln) { s += esA[ln]; sa += esaA[ln]; }
+  }
+  if (k < M) {
+    renameAtomScalar(px, py, pz, gx0, gy0, gz0, ax0, ay0, az0, M - k,
+                     ux + k, uy + k, uz + k, gx + k, gy + k, gz + k,
+                     ax ? ax + k : nullptr, ay ? ay + k : nullptr, az ? az + k : nullptr,
+                     useCache, saveCache, dgCache ? dgCache + k : nullptr, daCache ? daCache + k : nullptr, s, sa);
+  }
+}
+#undef AF2_MADD512
+
+#if AF2LOSS_CLASH_SIMD_RUNTIME
+#if defined(__clang__)
+__attribute__((target("avx512f")))
+#else
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#endif
+#endif
+inline void paeE2RowAvx512NoFma(const double* __restrict__ ri, const double* __restrict__ ti, size_t L,
+                                const double* __restrict__ px, const double* __restrict__ py, const double* __restrict__ pz,
+                                const double* __restrict__ gx, const double* __restrict__ gy, const double* __restrict__ gz,
+                                double* __restrict__ e2Out) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m512d r0 = _mm512_set1_pd(ri[0]), r1 = _mm512_set1_pd(ri[1]), r2 = _mm512_set1_pd(ri[2]);
+  const __m512d r3 = _mm512_set1_pd(ri[3]), r4 = _mm512_set1_pd(ri[4]), r5 = _mm512_set1_pd(ri[5]);
+  const __m512d r6 = _mm512_set1_pd(ri[6]), r7 = _mm512_set1_pd(ri[7]), r8 = _mm512_set1_pd(ri[8]);
+  const __m512d r9 = _mm512_set1_pd(ri[9]), r10 = _mm512_set1_pd(ri[10]), r11 = _mm512_set1_pd(ri[11]);
+  const __m512d t0 = _mm512_set1_pd(ti[0]), t1 = _mm512_set1_pd(ti[1]), t2 = _mm512_set1_pd(ti[2]);
+  const __m512d t3 = _mm512_set1_pd(ti[3]), t4 = _mm512_set1_pd(ti[4]), t5 = _mm512_set1_pd(ti[5]);
+  const __m512d t6 = _mm512_set1_pd(ti[6]), t7 = _mm512_set1_pd(ti[7]), t8 = _mm512_set1_pd(ti[8]);
+  const __m512d t9 = _mm512_set1_pd(ti[9]), t10 = _mm512_set1_pd(ti[10]), t11 = _mm512_set1_pd(ti[11]);
+  size_t j = 0;
+  for (; j + 8 <= L; j += 8) {
+    const __m512d vp0 = _mm512_sub_pd(_mm512_loadu_pd(px + j), r9);
+    const __m512d vp1 = _mm512_sub_pd(_mm512_loadu_pd(py + j), r10);
+    const __m512d vp2 = _mm512_sub_pd(_mm512_loadu_pd(pz + j), r11);
+    const __m512d a0 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r0, vp0), _mm512_mul_pd(r3, vp1)), _mm512_mul_pd(r6, vp2));
+    const __m512d a1 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r1, vp0), _mm512_mul_pd(r4, vp1)), _mm512_mul_pd(r7, vp2));
+    const __m512d a2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(r2, vp0), _mm512_mul_pd(r5, vp1)), _mm512_mul_pd(r8, vp2));
+
+    const __m512d vt0 = _mm512_sub_pd(_mm512_loadu_pd(gx + j), t9);
+    const __m512d vt1 = _mm512_sub_pd(_mm512_loadu_pd(gy + j), t10);
+    const __m512d vt2 = _mm512_sub_pd(_mm512_loadu_pd(gz + j), t11);
+    const __m512d b0 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(t0, vt0), _mm512_mul_pd(t3, vt1)), _mm512_mul_pd(t6, vt2));
+    const __m512d b1 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(t1, vt0), _mm512_mul_pd(t4, vt1)), _mm512_mul_pd(t7, vt2));
+    const __m512d b2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(t2, vt0), _mm512_mul_pd(t5, vt1)), _mm512_mul_pd(t8, vt2));
+
+    const __m512d d0 = _mm512_sub_pd(a0, b0), d1 = _mm512_sub_pd(a1, b1), d2 = _mm512_sub_pd(a2, b2);
+    const __m512d e2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(d0, d0), _mm512_mul_pd(d1, d1)), _mm512_mul_pd(d2, d2));
+    _mm512_storeu_pd(e2Out + j, e2);
+  }
+  if (j < L) {
+    paeE2RowScalar(ri, ti, L - j, px + j, py + j, pz + j, gx + j, gy + j, gz + j, e2Out + j);
+  }
+}
+#endif  // AF2LOSS_FAPE_AVX512_AVAIL
+
+inline void fapeRowDispatch(int simdMode, bool usesFma,
+                            const double* __restrict__ r, const double* __restrict__ rt, double fmf,
+                            size_t M, const double* __restrict__ px, const double* __restrict__ py,
+                            const double* __restrict__ pz, const double* __restrict__ tx,
+                            const double* __restrict__ ty, const double* __restrict__ tz,
+                            const double* __restrict__ pmp, double lengthScale, double clamp,
+                            double scale, double Z, double eps, bool needGrad, double& sInOut, double* __restrict__ dR,
+                            double* __restrict__ wx, double* __restrict__ wy, double* __restrict__ wz) {
+#if AF2LOSS_FAPE_AVX512_AVAIL
+  if (simdMode == 2 && !usesFma) {
+    fapeRowAvx512NoFma(r, rt, fmf, M, px, py, pz, tx, ty, tz, pmp, lengthScale, clamp, scale, Z, eps, needGrad, sInOut, dR, wx, wy, wz);
+    return;
+  }
+#endif
+#if AF2LOSS_FAPE_AVX2_AVAIL
+  if (simdMode >= 1 && !usesFma) {
+    fapeRowAvx2NoFma(r, rt, fmf, M, px, py, pz, tx, ty, tz, pmp, lengthScale, clamp, scale, Z, eps, needGrad, sInOut, dR, wx, wy, wz);
+    return;
+  }
+#endif
+  (void)simdMode; (void)usesFma;
+  fapeRowScalar(r, rt, fmf, M, px, py, pz, tx, ty, tz, pmp, lengthScale, clamp, scale, Z, eps, needGrad, sInOut, dR, wx, wy, wz);
+}
+
+inline void fapeDualRowDispatch(int simdMode, bool usesFma,
+                                const double* __restrict__ r, const double* __restrict__ rt, double fmf,
+                                size_t M, const double* __restrict__ px, const double* __restrict__ py,
+                                const double* __restrict__ pz, const double* __restrict__ tx,
+                                const double* __restrict__ ty, const double* __restrict__ tz,
+                                const double* __restrict__ pmp, double lengthScale, double clamp1,
+                                double scale1, double scale2, double Z, double eps,
+                                double& s1Out, double& s2Out, double* __restrict__ dR1, double* __restrict__ dR2,
+                                double* __restrict__ wx1, double* __restrict__ wy1, double* __restrict__ wz1,
+                                double* __restrict__ wx2, double* __restrict__ wy2, double* __restrict__ wz2) {
+#if AF2LOSS_FAPE_AVX512_AVAIL
+  if (simdMode == 2 && !usesFma) {
+    fapeDualRowAvx512NoFma(r, rt, fmf, M, px, py, pz, tx, ty, tz, pmp, lengthScale, clamp1, scale1, scale2, Z, eps, s1Out, s2Out, dR1, dR2, wx1, wy1, wz1, wx2, wy2, wz2);
+    return;
+  }
+#endif
+#if AF2LOSS_FAPE_AVX2_AVAIL
+  if (simdMode >= 1 && !usesFma) {
+    fapeDualRowAvx2NoFma(r, rt, fmf, M, px, py, pz, tx, ty, tz, pmp, lengthScale, clamp1, scale1, scale2, Z, eps, s1Out, s2Out, dR1, dR2, wx1, wy1, wz1, wx2, wy2, wz2);
+    return;
+  }
+#endif
+  (void)simdMode; (void)usesFma;
+  fapeDualRowScalar(r, rt, fmf, M, px, py, pz, tx, ty, tz, pmp, lengthScale, clamp1, scale1, scale2, Z, eps, s1Out, s2Out, dR1, dR2, wx1, wy1, wz1, wx2, wy2, wz2);
+}
+
+inline void renameAtomDispatch(int simdMode, bool useFma, bool hasFma,
+                               double px, double py, double pz, double gx0, double gy0, double gz0,
+                               double ax0, double ay0, double az0, size_t M,
+                               const double* __restrict__ ux, const double* __restrict__ uy, const double* __restrict__ uz,
+                               const double* __restrict__ gx, const double* __restrict__ gy, const double* __restrict__ gz,
+                               const double* __restrict__ ax, const double* __restrict__ ay, const double* __restrict__ az,
+                               bool useCache, bool saveCache, double* __restrict__ dgCache, double* __restrict__ daCache,
+                               double& s, double& sa) {
+#if AF2LOSS_FAPE_AVX512_AVAIL
+  if (simdMode == 2) {
+    if (useFma) renameAtomAvx512T<true>(px, py, pz, gx0, gy0, gz0, ax0, ay0, az0, M, ux, uy, uz, gx, gy, gz, ax, ay, az, useCache, saveCache, dgCache, daCache, s, sa);
+    else renameAtomAvx512T<false>(px, py, pz, gx0, gy0, gz0, ax0, ay0, az0, M, ux, uy, uz, gx, gy, gz, ax, ay, az, useCache, saveCache, dgCache, daCache, s, sa);
+    return;
+  }
+#endif
+#if AF2LOSS_FAPE_AVX2_AVAIL
+  if (simdMode >= 1) {
+    if (useFma) {
+#if AF2LOSS_CLASH_SIMD_RUNTIME || (defined(__AVX2__) && defined(__FMA__))
+      if (hasFma) {
+        renameAtomAvx2Fma(px, py, pz, gx0, gy0, gz0, ax0, ay0, az0, M, ux, uy, uz, gx, gy, gz, ax, ay, az, useCache, saveCache, dgCache, daCache, s, sa);
+        return;
+      }
+#endif
+    } else {
+      renameAtomAvx2NoFma(px, py, pz, gx0, gy0, gz0, ax0, ay0, az0, M, ux, uy, uz, gx, gy, gz, ax, ay, az, useCache, saveCache, dgCache, daCache, s, sa);
+      return;
+    }
+  }
+#endif
+  (void)simdMode; (void)useFma; (void)hasFma;
+  renameAtomScalar(px, py, pz, gx0, gy0, gz0, ax0, ay0, az0, M, ux, uy, uz, gx, gy, gz, ax, ay, az, useCache, saveCache, dgCache, daCache, s, sa);
+}
+
+inline void paeE2RowDispatch(int simdMode, bool usesFma,
+                             const double* __restrict__ ri, const double* __restrict__ ti, size_t L,
+                             const double* __restrict__ px, const double* __restrict__ py, const double* __restrict__ pz,
+                             const double* __restrict__ gx, const double* __restrict__ gy, const double* __restrict__ gz,
+                             double* __restrict__ e2Out) {
+#if AF2LOSS_FAPE_AVX512_AVAIL
+  if (simdMode == 2 && !usesFma) {
+    paeE2RowAvx512NoFma(ri, ti, L, px, py, pz, gx, gy, gz, e2Out);
+    return;
+  }
+#endif
+#if AF2LOSS_FAPE_AVX2_AVAIL
+  if (simdMode >= 1 && !usesFma) {
+    paeE2RowAvx2NoFma(ri, ti, L, px, py, pz, gx, gy, gz, e2Out);
+    return;
+  }
+#endif
+  (void)simdMode; (void)usesFma;
+  paeE2RowScalar(ri, ti, L, px, py, pz, gx, gy, gz, e2Out);
 }
 
 // SIMD exp(src[k] - shift) with a Ziv rounding test (see grad/pxloss.h).
@@ -3354,6 +3949,7 @@ inline double softmaxXentCore(const double* logits, int K, int label, double sca
   }
   return (mx - logits[label]) + logZ;
 }
+#endif  // !AF2LOSS_HOST_DECL_ONLY
 
 }  // namespace detail
 
@@ -3538,9 +4134,14 @@ struct Terms {
 };
 
 // all_atom.frame_aligned_point_error, with its gradient (times `scale`) into the predicted frames and points
-inline double fape(int nF, const double* F, const double* Ft, const double* fm, int nP, const double* X, const double* Xt,
-                   const double* pm, double lengthScale, double clamp, double scale, double* dF, double* dX,
-                   double eps = 1e-4) {
+#if AF2LOSS_HOST_DECL_ONLY
+double fape(int nF, const double* F, const double* Ft, const double* fm, int nP, const double* X, const double* Xt,
+            const double* pm, double lengthScale, double clamp, double scale, double* dF, double* dX,
+            double eps = 1e-4);
+#else
+AF2LOSS_HOST_API double fape(int nF, const double* F, const double* Ft, const double* fm, int nP, const double* X, const double* Xt,
+                             const double* pm, double lengthScale, double clamp, double scale, double* dF, double* dX,
+                             double eps = 1e-4) {
   double sf = 0, sp = 0;
   for (int f = 0; f < nF; ++f) sf += fm[f];
   for (int p = 0; p < nP; ++p) sp += pm[p];
@@ -3567,9 +4168,8 @@ inline double fape(int nF, const double* F, const double* Ft, const double* fm, 
   const bool needGrad = (dF != nullptr || dX != nullptr);
   std::vector<double> part((size_t)W, 0.0);
   std::vector<double> dXp(dX ? (size_t)W * M * 3 : 0, 0.0);
-#if defined(__GNUC__) && defined(__x86_64__) && !defined(__CUDACC__) && !defined(__FMA__)
-  const bool useAvx2 = detail::cpuHasAvx2() && eps >= 0.0;
-#endif
+  const int simdMode = eps >= 0.0 ? detail::activeClashGridSimdMode() : 0;
+  const bool usesFma = detail::fapeUsesFma();
   parallelLogical(nF, [&](int f0, int f1, int w) {
     double s = 0.0;
     double* wx = dX ? dXp.data() + (size_t)w * M * 3 : nullptr;
@@ -3580,16 +4180,8 @@ inline double fape(int nF, const double* F, const double* Ft, const double* fm, 
       const double* r = F + (size_t)f * 12;
       const double* rt = Ft + (size_t)f * 12;
       double dR[12] = {0};
-#if defined(__GNUC__) && defined(__x86_64__) && !defined(__CUDACC__) && !defined(__FMA__)
-      if (useAvx2) {
-        detail::fapeRowAvx2(r, rt, fm[f], M, px, py, pz, tx, ty, tz, pmp, lengthScale, clamp, scale, Z, eps,
-                            needGrad, s, dR, wx, wy, wz);
-      } else
-#endif
-      {
-        detail::fapeRowScalar(r, rt, fm[f], M, px, py, pz, tx, ty, tz, pmp, lengthScale, clamp, scale, Z, eps,
-                              needGrad, s, dR, wx, wy, wz);
-      }
+      detail::fapeRowDispatch(simdMode, usesFma, r, rt, fm[f], M, px, py, pz, tx, ty, tz, pmp,
+                              lengthScale, clamp, scale, Z, eps, needGrad, s, dR, wx, wy, wz);
       if (dF) for (int k = 0; k < 12; ++k) dF[(size_t)f * 12 + k] += dR[k];
     }
     part[(size_t)w] = s;
@@ -3610,11 +4202,16 @@ inline double fape(int nF, const double* F, const double* Ft, const double* fm, 
   for (double v : part) s += v;
   return s / Z;
 }
+#endif  // !AF2LOSS_HOST_DECL_ONLY
 
 // the softmax cross-entropy of one row, its gradient (softmax - one hot, times `scale`) into g
-inline double softmaxXent(const double* logits, int K, int label, double scale, double* g) {
+#if AF2LOSS_HOST_DECL_ONLY
+double softmaxXent(const double* logits, int K, int label, double scale, double* g);
+#else
+AF2LOSS_HOST_API double softmaxXent(const double* logits, int K, int label, double scale, double* g) {
   return detail::softmaxXentCore<false>(logits, K, label, scale, g);
 }
+#endif  // !AF2LOSS_HOST_DECL_ONLY
 inline bool resolutionOk(const Truth& T, const Weights& W) { return T.resolution >= W.minResolution && T.resolution <= W.maxResolution; }
 
 // d(v / sqrt(eps + |v|^2)) applied to g: g / n - v (v . g) / n^3
@@ -4105,7 +4702,10 @@ AF2LOSS_HOST_API double violationLoss(const Truth& T, const double* x, double sc
 #endif  // !AF2LOSS_HOST_DECL_ONLY
 
 // all_atom.find_optimal_renaming: 1 where the alternative naming is closer to the prediction (no gradient)
-inline std::vector<double> optimalRenaming(const Truth& T, const double* x) {
+#if AF2LOSS_HOST_DECL_ONLY
+std::vector<double> optimalRenaming(const Truth& T, const double* x);
+#else
+AF2LOSS_HOST_API std::vector<double> optimalRenaming(const Truth& T, const double* x) {
   const int L = T.L;
   if (L <= 0 || !x) return {};
   const size_t nL = (size_t)L;
@@ -4159,9 +4759,9 @@ inline std::vector<double> optimalRenaming(const Truth& T, const double* x) {
 
   const int nAmb = (int)amb.size();
   const int P = detail::physicalThreads(nAmb);
-#if defined(__GNUC__) && defined(__x86_64__) && !defined(__CUDACC__) && !defined(__FMA__)
-  const bool useAvx2 = detail::cpuHasAvx2();
-#endif
+  const int simdMode = detail::activeClashGridSimdMode();
+  const bool useFma = detail::distSq3EpsUsesFma();
+  const bool hasFma = detail::hwClashGridHasFma();
   detail::runTeam(P, [&](int tid) {
     const int u0 = (int)((long)nAmb * tid / P), u1 = (int)((long)nAmb * (tid + 1) / P);
     std::vector<double> cache(sameAltGt ? 2 * M : 0);
@@ -4192,64 +4792,12 @@ inline std::vector<double> optimalRenaming(const Truth& T, const double* x) {
         };
         const bool useCache = prevCached && isSwapOf(a, prevA);
         const bool saveCache = !useCache && (q + 1 < nA) && isSwapOf(actA[q + 1], a);
-#if defined(__GNUC__) && defined(__x86_64__) && !defined(__CUDACC__) && !defined(__FMA__)
-        if (useAvx2) {
-          detail::renameAtomAvx2(x[oa], x[oa + 1], x[oa + 2],
-                                 T.pos14[oa], T.pos14[oa + 1], T.pos14[oa + 2],
-                                 T.altPos14[oa], T.altPos14[oa + 1], T.altPos14[oa + 2],
-                                 M, ux, uy, uz, gx, gy, gz, ax, ay, az,
-                                 useCache, saveCache, dgCache, daCache, s, sa);
-        } else
-#endif
-        {
-          const double px0 = x[oa], py0 = x[oa + 1], pz0 = x[oa + 2];
-          const double gx0 = T.pos14[oa], gy0 = T.pos14[oa + 1], gz0 = T.pos14[oa + 2];
-          const double ax0 = T.altPos14[oa], ay0 = T.altPos14[oa + 1], az0 = T.altPos14[oa + 2];
-          if (useCache) {
-            for (size_t k = 0; k < M; ++k) {
-              const double dxp = px0 - ux[k], dyp = py0 - uy[k], dzp = pz0 - uz[k];
-              double sp = 1e-10; sp += dxp * dxp; sp += dyp * dyp; sp += dzp * dzp;
-              const double dp = detail::sqrtNonNeg(sp);
-              const double dg = daCache[k], da = dgCache[k];
-              s += detail::sqrtNonNeg(1e-10 + (dp - dg) * (dp - dg));
-              sa += detail::sqrtNonNeg(1e-10 + (dp - da) * (dp - da));
-            }
-          } else {
-            const double* taxPtr = ax ? ax : gx;
-            const double* tayPtr = ay ? ay : gy;
-            const double* tazPtr = az ? az : gz;
-            if (saveCache) {
-              for (size_t k = 0; k < M; ++k) {
-                const double dxp = px0 - ux[k], dyp = py0 - uy[k], dzp = pz0 - uz[k];
-                double sp = 1e-10; sp += dxp * dxp; sp += dyp * dyp; sp += dzp * dzp;
-                const double dp = detail::sqrtNonNeg(sp);
-                const double dxg = gx0 - gx[k], dyg = gy0 - gy[k], dzg = gz0 - gz[k];
-                double sg = 1e-10; sg += dxg * dxg; sg += dyg * dyg; sg += dzg * dzg;
-                const double dg = detail::sqrtNonNeg(sg);
-                const double dxa = ax0 - taxPtr[k], dya = ay0 - tayPtr[k], dza = az0 - tazPtr[k];
-                double sAlt = 1e-10; sAlt += dxa * dxa; sAlt += dya * dya; sAlt += dza * dza;
-                const double da = detail::sqrtNonNeg(sAlt);
-                dgCache[k] = dg; daCache[k] = da;
-                s += detail::sqrtNonNeg(1e-10 + (dp - dg) * (dp - dg));
-                sa += detail::sqrtNonNeg(1e-10 + (dp - da) * (dp - da));
-              }
-            } else {
-              for (size_t k = 0; k < M; ++k) {
-                const double dxp = px0 - ux[k], dyp = py0 - uy[k], dzp = pz0 - uz[k];
-                double sp = 1e-10; sp += dxp * dxp; sp += dyp * dyp; sp += dzp * dzp;
-                const double dp = detail::sqrtNonNeg(sp);
-                const double dxg = gx0 - gx[k], dyg = gy0 - gy[k], dzg = gz0 - gz[k];
-                double sg = 1e-10; sg += dxg * dxg; sg += dyg * dyg; sg += dzg * dzg;
-                const double dg = detail::sqrtNonNeg(sg);
-                const double dxa = ax0 - taxPtr[k], dya = ay0 - tayPtr[k], dza = az0 - tazPtr[k];
-                double sAlt = 1e-10; sAlt += dxa * dxa; sAlt += dya * dya; sAlt += dza * dza;
-                const double da = detail::sqrtNonNeg(sAlt);
-                s += detail::sqrtNonNeg(1e-10 + (dp - dg) * (dp - dg));
-                sa += detail::sqrtNonNeg(1e-10 + (dp - da) * (dp - da));
-              }
-            }
-          }
-        }
+        detail::renameAtomDispatch(simdMode, useFma, hasFma,
+                                   x[oa], x[oa + 1], x[oa + 2],
+                                   T.pos14[oa], T.pos14[oa + 1], T.pos14[oa + 2],
+                                   T.altPos14[oa], T.altPos14[oa + 1], T.altPos14[oa + 2],
+                                   M, ux, uy, uz, gx, gy, gz, ax, ay, az,
+                                   useCache, saveCache, dgCache, daCache, s, sa);
         prevCached = saveCache;
         prevA = a;
       }
@@ -4258,6 +4806,7 @@ inline std::vector<double> optimalRenaming(const Truth& T, const double* x) {
   });
   return alt;
 }
+#endif  // !AF2LOSS_HOST_DECL_ONLY
 
 // lddt.lddt, per residue, on CA
 #if AF2LOSS_HOST_DECL_ONLY
@@ -4584,7 +5133,10 @@ AF2LOSS_HOST_API std::vector<double> lddtCa(const Truth& T, const double* x14) {
 #endif  // !AF2LOSS_HOST_DECL_ONLY
 
 // --------------------------------------------------------------------------------------------------- the whole loss
-inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) {
+#if AF2LOSS_HOST_DECL_ONLY
+Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G);
+#else
+AF2LOSS_HOST_API Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) {
   const int L = T.L, NL = P.layers;
   const size_t nLayers = NL > 0 ? (size_t)NL : 0;
   Terms out;
@@ -4638,9 +5190,8 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
     std::vector<double> part2(doUnclamped ? (size_t)NL * NW : 0, 0.0);
     std::vector<double> dXp1(doClamped ? (size_t)NL * NW * M * 3 : 0, 0.0);
     std::vector<double> dXp2(doUnclamped ? (size_t)NL * NW * M * 3 : 0, 0.0);
-#if defined(__GNUC__) && defined(__x86_64__) && !defined(__CUDACC__) && !defined(__FMA__)
-    const bool useAvx2 = detail::cpuHasAvx2();
-#endif
+    const int simdMode = detail::activeClashGridSimdMode();
+    const bool usesFma = detail::fapeUsesFma();
     parallelLogical(L, [&](int f0, int f1, int w) {
       for (int l = 0; l < NL; ++l) {
         const double* F = P.traj + (size_t)l * L * 12;
@@ -4659,18 +5210,10 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
           for (int f = f0; f < f1; ++f) {
             if (bbMask[f] == 0) continue;
             double dR1[12] = {0}, dR2[12] = {0};
-#if defined(__GNUC__) && defined(__x86_64__) && !defined(__CUDACC__) && !defined(__FMA__)
-            if (useAvx2) {
-              detail::fapeDualRowAvx2(F + (size_t)f * 12, &gtBb[(size_t)f * 12], bbMask[f], M, px, py, pz, tx, ty, tz,
-                                      pmp, W.fapeScale, W.fapeClamp, wBb * u, wBb * (1 - u), Z, 1e-4,
-                                      s1, s2, dR1, dR2, wx1, wy1, wz1, wx2, wy2, wz2);
-            } else
-#endif
-            {
-              detail::fapeDualRowScalar(F + (size_t)f * 12, &gtBb[(size_t)f * 12], bbMask[f], M, px, py, pz, tx, ty, tz,
+            detail::fapeDualRowDispatch(simdMode, usesFma,
+                                        F + (size_t)f * 12, &gtBb[(size_t)f * 12], bbMask[f], M, px, py, pz, tx, ty, tz,
                                         pmp, W.fapeScale, W.fapeClamp, wBb * u, wBb * (1 - u), Z, 1e-4,
                                         s1, s2, dR1, dR2, wx1, wy1, wz1, wx2, wy2, wz2);
-            }
             for (int k = 0; k < 12; ++k) dF[(size_t)f * 12 + k] += dR1[k];
             for (int k = 0; k < 12; ++k) dF[(size_t)f * 12 + k] += dR2[k];
           }
@@ -4686,16 +5229,9 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
           for (int f = f0; f < f1; ++f) {
             if (bbMask[f] == 0) continue;
             double dR[12] = {0};
-#if defined(__GNUC__) && defined(__x86_64__) && !defined(__CUDACC__) && !defined(__FMA__)
-            if (useAvx2) {
-              detail::fapeRowAvx2(F + (size_t)f * 12, &gtBb[(size_t)f * 12], bbMask[f], M, px, py, pz, tx, ty, tz,
-                                  pmp, W.fapeScale, clVal, scVal, Z, 1e-4, true, s, dR, wx, wy, wz);
-            } else
-#endif
-            {
-              detail::fapeRowScalar(F + (size_t)f * 12, &gtBb[(size_t)f * 12], bbMask[f], M, px, py, pz, tx, ty, tz,
+            detail::fapeRowDispatch(simdMode, usesFma,
+                                    F + (size_t)f * 12, &gtBb[(size_t)f * 12], bbMask[f], M, px, py, pz, tx, ty, tz,
                                     pmp, W.fapeScale, clVal, scVal, Z, 1e-4, true, s, dR, wx, wy, wz);
-            }
             for (int k = 0; k < 12; ++k) dF[(size_t)f * 12 + k] += dR[k];
           }
           (doClamped ? part1 : part2)[(size_t)l * NW + w] = s;
@@ -4933,9 +5469,21 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
     static const detail::PaeBreaks63 paeBreaks;
     G.pae.resize((size_t)L * L * 64);
     const double* F = P.traj + (size_t)(NL - 1) * L * 12;
-    std::vector<double> predT((size_t)L * 3);
-    for (int j = 0; j < L; ++j)
-      for (int c = 0; c < 3; ++c) predT[(size_t)j * 3 + c] = F[(size_t)j * 12 + 9 + c];
+    std::vector<double> paeSoa((size_t)L * 6);
+    double* paePx = paeSoa.data();
+    double* paePy = paePx + L;
+    double* paePz = paePy + L;
+    double* paeGx = paePz + L;
+    double* paeGy = paeGx + L;
+    double* paeGz = paeGy + L;
+    for (int j = 0; j < L; ++j) {
+      paePx[j] = F[(size_t)j * 12 + 9];
+      paePy[j] = F[(size_t)j * 12 + 10];
+      paePz[j] = F[(size_t)j * 12 + 11];
+      paeGx[j] = gtT[(size_t)j * 3];
+      paeGy[j] = gtT[(size_t)j * 3 + 1];
+      paeGz[j] = gtT[(size_t)j * 3 + 2];
+    }
     double den = 1e-8;
     bool finiteMask = true;
     for (int i = 0; i < L; ++i) finiteMask &= std::isfinite(bbMask[i]);
@@ -4946,8 +5494,11 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
     }
     std::vector<double> cellLoss((size_t)L * L);
     const int Pth = detail::physicalThreads(L >= 16 ? L : 1);
+    const int paeSimd = detail::activeClashGridSimdMode();
+    const bool paeUsesFma = detail::fapeUsesFma();
     detail::runTeam(Pth, [&](int tid) {
       const int i0 = (int)((long)L * tid / Pth), i1 = (int)((long)L * (tid + 1) / Pth);
+      std::vector<double> e2Row((size_t)L);
       for (int i = i0; i < i1; ++i) {
         const double mi = bbMask[i];
         if (finiteMask && mi == 0) {
@@ -4956,10 +5507,8 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
         }
         const double* ri = F + (size_t)i * 12;
         const double* ti = &gtBb[(size_t)i * 12];
-        const double r0 = ri[0], r1 = ri[1], r2 = ri[2], r3 = ri[3], r4 = ri[4], r5 = ri[5];
-        const double r6 = ri[6], r7 = ri[7], r8 = ri[8], r9 = ri[9], r10 = ri[10], r11 = ri[11];
-        const double t0 = ti[0], t1 = ti[1], t2 = ti[2], t3 = ti[3], t4 = ti[4], t5 = ti[5];
-        const double t6 = ti[6], t7 = ti[7], t8 = ti[8], t9 = ti[9], t10 = ti[10], t11 = ti[11];
+        detail::paeE2RowDispatch(paeSimd, paeUsesFma, ri, ti, (size_t)L,
+                                 paePx, paePy, paePz, paeGx, paeGy, paeGz, e2Row.data());
         for (int j = 0; j < L; ++j) {
           const double m = mi * bbMask[j];
           const size_t ij = (size_t)i * L + j;
@@ -4968,24 +5517,7 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
             std::fill_n(&G.pae[o], 64, 0.0);
             continue;
           }
-          const double* pt = &predT[(size_t)j * 3];
-          const double vp0 = pt[0] - r9;
-          const double vp1 = pt[1] - r10;
-          const double vp2 = pt[2] - r11;
-          const double a0 = r0 * vp0 + r3 * vp1 + r6 * vp2;
-          const double a1 = r1 * vp0 + r4 * vp1 + r7 * vp2;
-          const double a2 = r2 * vp0 + r5 * vp1 + r8 * vp2;
-
-          const double* gt = &gtT[(size_t)j * 3];
-          const double vt0 = gt[0] - t9;
-          const double vt1 = gt[1] - t10;
-          const double vt2 = gt[2] - t11;
-          const double b0 = t0 * vt0 + t3 * vt1 + t6 * vt2;
-          const double b1 = t1 * vt0 + t4 * vt1 + t7 * vt2;
-          const double b2 = t2 * vt0 + t5 * vt1 + t8 * vt2;
-
-          const double e2 = (a0 - b0) * (a0 - b0) + (a1 - b1) * (a1 - b1) + (a2 - b2) * (a2 - b2);
-          cellLoss[ij] = m * detail::softmaxXentCore<true>(P.pae + o, 64, paeBreaks.bin(e2),
+          cellLoss[ij] = m * detail::softmaxXentCore<true>(P.pae + o, 64, paeBreaks.bin(e2Row[(size_t)j]),
                                                            W.pae * m / den, &G.pae[o]);
         }
       }
@@ -5003,7 +5535,10 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
   }
   return out;
 }
+#endif  // !AF2LOSS_HOST_DECL_ONLY
 
+#undef AF2LOSS_FAPE_AVX512_AVAIL
+#undef AF2LOSS_FAPE_AVX2_AVAIL
 #undef AF2LOSS_HOST_DECL_ONLY
 #undef AF2LOSS_HOST_API
 
