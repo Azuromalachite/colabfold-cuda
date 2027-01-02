@@ -71,7 +71,10 @@ inline void ltH(int m, int n, int k, const half* A, const half* B, float beta, h
       if (found) break;
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    if (!found) { fprintf(stderr, "rfd4p: no cuBLASLt f16 algorithm for %d x %d x %d, epilogue %d\n", m, n, k, (int)epi); lfExit(1); }
+    if (!found) {
+      cublasLtMatmulDescDestroy(pl.op); cublasLtMatrixLayoutDestroy(pl.la); cublasLtMatrixLayoutDestroy(pl.lb); cublasLtMatrixLayoutDestroy(pl.ld);
+      fprintf(stderr, "rfd4p: no cuBLASLt f16 algorithm for %d x %d x %d, epilogue %d\n", m, n, k, (int)epi); lfExit(1);
+    }
     it = plans.emplace(key, pl).first;
   }
   Plan& pl = it->second;
