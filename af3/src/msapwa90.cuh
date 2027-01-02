@@ -49,6 +49,13 @@ namespace mpwa90 {
 #error "LF_MPWA_RESV_128 must be 0 or 1"
 #endif
 
+#ifndef LF_MPWA_RESV8_11
+#define LF_MPWA_RESV8_11 0
+#endif
+#if LF_MPWA_RESV8_11 != 0 && LF_MPWA_RESV8_11 != 1
+#error "LF_MPWA_RESV8_11 must be 0 or 1"
+#endif
+
 // Only the output projection sees dense [8][sc][n][32] heads and independent
 // residual rows. Tile sc*n together, with one 64-row tail per chunk. Each CTA
 // stages W before its two warpgroups check for work, so omit empty CTAs too.
@@ -1152,13 +1159,21 @@ pwa90Stream8WsK(const __grid_constant__ PwaParams p, int chunks, int totalTiles)
 #endif
 #endif
 
-// Kernel 2a-ws (FP8): 3-WG warp-specialized pwa90ResVWs_K (4-stage sA ring + resident sB for n <= 1024, wgmma_wait1, bit-exact)
+// Kernel 2a-ws (FP8): 3-WG warp-specialized pwa90ResVWs_K (NST-stage sA ring + resident sB, wgmma_wait1, bit-exact)
+#if LF_MPWA_RESV8_11
+template <int NST = 4>
+#endif
 __global__ void __launch_bounds__(384, 1)
 pwa90ResVWs_K(const __grid_constant__ PwaParams p, int chunks)
 #if LF_OWN(0)
 {
 #if LF_MPWA90
+#if LF_MPWA_RESV8_11
+  static_assert(NST == 3 || NST == 4, "pwa90ResVWs_K NST");
+  constexpr int BM = 128, BN = 128, BK = 128, D = 32, SG = BN / D;
+#else
   constexpr int BM = 128, BN = 128, BK = 128, D = 32, SG = BN / D, NST = 4;
+#endif
   constexpr int ABYTES = BM * BK, BBYTES = BN * BK;
   extern __shared__ __align__(128) uint8_t sm[];
   uint8_t* sA = sm;
@@ -1189,6 +1204,33 @@ pwa90ResVWs_K(const __grid_constant__ PwaParams p, int chunks)
       mbar_expect(barV, (uint32_t)(chunks * BBYTES));
       for (int c = 0; c < chunks; ++c)
         tma_load_2d(sB + c * BBYTES, &p.tmV, barV, c * BK, vRowBase);
+#if LF_MPWA_RESV8_11
+      if constexpr (NST == 4) {
+        int u = 0;
+        for (int ti = 0; ti < it; ++ti) {
+          const int wRowBase = h * p.n + ti * BM;
+          for (int ch = 0; ch < chunks; ++ch, ++u) {
+            const int s = u & 3, lap = u >> 2;
+            if (u >= NST) mbar_wait(aEmpty + s, (uint32_t)((lap - 1) & 1));
+            mbar_expect(aFull + s, ABYTES);
+            tma_load_2d(sA + s * ABYTES, &p.tmW, aFull + s, ch * BK, wRowBase);
+          }
+        }
+      } else {
+        int s = 0;
+        uint32_t lap = 0u;
+        bool wrapped = false;
+        for (int ti = 0; ti < it; ++ti) {
+          const int wRowBase = h * p.n + ti * BM;
+          for (int ch = 0; ch < chunks; ++ch) {
+            if (wrapped) mbar_wait(aEmpty + s, lap ^ 1u);
+            mbar_expect(aFull + s, ABYTES);
+            tma_load_2d(sA + s * ABYTES, &p.tmW, aFull + s, ch * BK, wRowBase);
+            if (++s == NST) { s = 0; lap ^= 1u; wrapped = true; }
+          }
+        }
+      }
+#else
       int u = 0;
       for (int ti = 0; ti < it; ++ti) {
         const int wRowBase = h * p.n + ti * BM;
@@ -1199,6 +1241,7 @@ pwa90ResVWs_K(const __grid_constant__ PwaParams p, int chunks)
           tma_load_2d(sA + s * ABYTES, &p.tmW, aFull + s, ch * BK, wRowBase);
         }
       }
+#endif
     }
     return;
   }
@@ -1212,14 +1255,26 @@ pwa90ResVWs_K(const __grid_constant__ PwaParams p, int chunks)
   mbar_wait(barV, 0);
 
   int u = 0;
+#if LF_MPWA_RESV8_11
+  int sRing = 0;
+  uint32_t lapRing = 0u;
+#endif
   for (int ti = 0; ti < it; ++ti) {
     const int i0 = ti * BM;
     const int r0 = i0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
     float acc[64];
     int prevS;
     {
+#if LF_MPWA_RESV8_11
+      int s;
+      uint32_t phase;
+      if constexpr (NST == 4) { s = u & 3; phase = (uint32_t)((u >> 2) & 1); }
+      else { s = sRing; phase = lapRing; }
+      mbar_wait(aFull + s, phase);
+#else
       const int s = u & 3, lap = u >> 2;
       mbar_wait(aFull + s, (uint32_t)(lap & 1));
+#endif
       const uint32_t a0 = sA_u + (uint32_t)(s * ABYTES);
       const uint32_t b0 = sB_u;
       wgmma_fence();
@@ -1229,11 +1284,24 @@ pwa90ResVWs_K(const __grid_constant__ PwaParams p, int chunks)
       wgmma_ss_n128k32_e4m3<1>(acc, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
       wgmma_commit();
       prevS = s;
+#if LF_MPWA_RESV8_11
+      if constexpr (NST == 4) { ++u; }
+      else { if (++sRing == NST) { sRing = 0; lapRing ^= 1u; } }
+#else
       ++u;
+#endif
     }
-    for (int ch = 1; ch < chunks; ++ch, ++u) {
+    for (int ch = 1; ch < chunks; ++ch) {
+#if LF_MPWA_RESV8_11
+      int s;
+      uint32_t phase;
+      if constexpr (NST == 4) { s = u & 3; phase = (uint32_t)((u >> 2) & 1); }
+      else { s = sRing; phase = lapRing; }
+      mbar_wait(aFull + s, phase);
+#else
       const int s = u & 3, lap = u >> 2;
       mbar_wait(aFull + s, (uint32_t)(lap & 1));
+#endif
       const uint32_t a0 = sA_u + (uint32_t)(s * ABYTES);
       const uint32_t b0 = sB_u + (uint32_t)(ch * BBYTES);
       wgmma_fence();
@@ -1245,6 +1313,12 @@ pwa90ResVWs_K(const __grid_constant__ PwaParams p, int chunks)
       wgmma_wait1();
       if (lead) mbar_arrive(aEmpty + prevS);
       prevS = s;
+#if LF_MPWA_RESV8_11
+      if constexpr (NST == 4) { ++u; }
+      else { if (++sRing == NST) { sRing = 0; lapRing ^= 1u; } }
+#else
+      ++u;
+#endif
     }
 
     uint2 sgR0[SG], sgR1[SG];
@@ -1526,7 +1600,7 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
   const int sm = tri90::smCount();
   const int chunks = (n + 127) / 128;
 #if LF_MPWA_RESV_128 && LF_MPWA_WS
-  const bool useResV = (chunks <= 10);
+  const bool useResV = (chunks <= (LF_MPWA_RESV8_11 ? 11 : 10));
 #else
   const bool useResV = (chunks <= 8);
 #endif
@@ -1549,9 +1623,18 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
 #endif
     CK(cudaFuncSetAttribute(pwa90StreamK,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemStream));
 #if LF_MPWA_RESV_128 && LF_MPWA_WS
+#if LF_MPWA_RESV8_11
+    CK(cudaFuncSetAttribute(pwa90ResVWs_K<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 10 * 16384 + 128));
+    CK(cudaFuncSetAttribute(pwa90ResVWs_K<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * 16384 + 11 * 16384 + 128));
+#else
     CK(cudaFuncSetAttribute(pwa90ResVWs_K, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 10 * 16384 + 128));
+#endif
+#else
+#if LF_MPWA_RESV8_11
+    CK(cudaFuncSetAttribute(pwa90ResVWs_K<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 8 * 16384 + 128));
 #else
     CK(cudaFuncSetAttribute(pwa90ResVWs_K, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 8 * 16384 + 128));
+#endif
 #endif
 #if LF_MPWA_WS && LF_MPWA_STREAM_WS
     CK(cudaFuncSetAttribute(pwa90Stream8WsK, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
@@ -1618,7 +1701,17 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
     const int nsg = (sc + 3) / 4;
     if (useResV) {
 #if LF_MPWA_WS
+#if LF_MPWA_RESV8_11 && LF_MPWA_RESV_128
+      if (chunks == 11) {
+        pwa90ResVWs_K<3><<<(unsigned)(heads * nsg), 384, 3 * 16384 + chunks * 16384 + 128, STREAM>>>(pp, chunks);
+      } else {
+        pwa90ResVWs_K<4><<<(unsigned)(heads * nsg), 384, 4 * 16384 + chunks * 16384 + 128, STREAM>>>(pp, chunks);
+      }
+#elif LF_MPWA_RESV8_11
+      pwa90ResVWs_K<4><<<(unsigned)(heads * nsg), 384, 4 * 16384 + chunks * 16384 + 128, STREAM>>>(pp, chunks);
+#else
       pwa90ResVWs_K<<<(unsigned)(heads * nsg), 384, 4 * 16384 + chunks * 16384 + 128, STREAM>>>(pp, chunks);
+#endif
 #else
       pwa90ResV_K<<<(unsigned)(heads * nsg), 256, smemPwa, STREAM>>>(pp, chunks);
 #endif
