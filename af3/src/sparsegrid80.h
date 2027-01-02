@@ -220,8 +220,10 @@
 #include "sparsegrid80_long_common.h"
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <type_traits>
+#include <unistd.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -511,12 +513,18 @@ inline size_t groupBytesWide(int n, int heads) { return metaBytesWide(n, WIDE_RB
 inline size_t bytesPerRowWide(int n, int heads) { return (groupBytesWide(n, heads) + WIDE_RB - 1) / WIDE_RB; }
 inline size_t fixedBytesWide(int n, int heads) { return metaBytesWide(n, 0, heads) + groupBytesWide(n, heads); }
 
+#if defined(LF_BUILD_NO_SPARSEGRID80) && LF_BUILD_NO_SPARSEGRID80
+inline bool ready() { return false; }
+inline bool wideReady() { return false; }
+inline bool wideAdaptReady() { return false; }
+#else
 // True iff the compiled binary contains sm_80+ device code for the Bean kernel. Call outside capture.
 bool ready();
 // True iff the compiled binary contains sm_80 wide sparseFlash80K device code and SMEM attributes are set. Call outside capture.
 bool wideReady();
 // True iff the compiled binary contains sm_80..sm_88 Adaptive-K wide device code and SMEM attributes are set on the active device. Call outside capture.
 bool wideAdaptReady();
+#endif
 #if LF_SPARSE_GRID80_LONG
 #if defined(LF_BUILD_NO_SM8X) && LF_BUILD_NO_SM8X
 inline bool wideLongReady() { return false; }
@@ -549,13 +557,30 @@ struct RecallDest {
 inline RecallDest RECALL_DEST{};
 // Launched by the caller once the output projection has written, to check what it actually added
 // against what the diagnostic predicted. Defined in the main TU alongside the kernels.
+#if defined(LF_BUILD_NO_SPARSEGRID80) && LF_BUILD_NO_SPARSEGRID80
+inline void recallCheck(float*, bool, int, int, int, bool, int, const float*, cudaStream_t) {
+  std::fprintf(stderr, "Error: sparsegrid80::recallCheck called in build without sm_8x kernels\n");
+  std::fflush(stderr);
+  _exit(1);
+}
+#else
 void recallCheck(float* dest, bool pair16, int n, int C, int r0, bool tr, int nqBlk,
                  const float* outBias, cudaStream_t stream);
 #endif
+#endif
 
+#if defined(LF_BUILD_NO_SPARSEGRID80) && LF_BUILD_NO_SPARSEGRID80
+inline void launch(const half*, const half*, int, half*,
+                   int, size_t, float, void*, half*, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: sparsegrid80::launch called in build without sm_8x kernels\n");
+  std::fflush(stderr);
+  _exit(1);
+}
+#else
 // Launch evolved selector + zero-copy Direct-QKVg Bean v0.5.3 sparse attention kernel.
 void launch(const half* qkvg, const half* bias, int stride, half* out,
             int n, size_t rows, float scale, void* metaBuf, half* biasSelBuf, unsigned* pvOvf, cudaStream_t stream);
+#endif
 
 // One grid invocation can carry the row-independent bias tables forward.
 // Storage is set only when the caller can keep it live between launches.
@@ -575,6 +600,22 @@ struct WideBiasReuse {
   }
 };
 
+#if defined(LF_BUILD_NO_SPARSEGRID80) && LF_BUILD_NO_SPARSEGRID80
+inline bool launchWideF16(const half*, const half*, int, half*,
+                          int, int, size_t, float, bool,
+                          void*, unsigned*, cudaStream_t, const WideBiasReuse* = nullptr) {
+  std::fprintf(stderr, "Error: sparsegrid80::launchWideF16 called in build without sm_8x kernels\n");
+  std::fflush(stderr);
+  _exit(1);
+}
+inline bool launchWideBf16(const half*, const half*, int, __nv_bfloat16*,
+                           int, int, size_t, float, bool,
+                           void*, unsigned*, cudaStream_t, const WideBiasReuse* = nullptr) {
+  std::fprintf(stderr, "Error: sparsegrid80::launchWideBf16 called in build without sm_8x kernels\n");
+  std::fflush(stderr);
+  _exit(1);
+}
+#else
 // Launch zero-PairBias_sel fused selector + pure-16-bit Tensor Core sparse attention kernel.
 // Supports H in [4..16], D=32, both half and __nv_bfloat16 output, row or direct-transposed col output.
 bool launchWideF16(const half* qkvg, const half* bias, int stride, half* out,
@@ -583,6 +624,7 @@ bool launchWideF16(const half* qkvg, const half* bias, int stride, half* out,
 bool launchWideBf16(const half* qkvg, const half* bias, int stride, __nv_bfloat16* out,
                     int n, int heads, size_t rows, float scale, bool trOut,
                     void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse = nullptr);
+#endif
 #if LF_SPARSE_GRID80_LONG
 #if defined(LF_BUILD_NO_SM8X) && LF_BUILD_NO_SM8X
 inline bool launchWideLongF16(const half*, const half*, int, half*,
@@ -649,6 +691,27 @@ inline size_t fixedBytesWideSafe(int n, int heads, int nkKeep) {
   return metaBytesWideSafe(n, 0, heads, nkKeep) + groupBytesWideSafe(n, heads, nkKeep);
 }
 
+#if defined(LF_BUILD_NO_SPARSEGRID80) && LF_BUILD_NO_SPARSEGRID80
+inline bool wideSafeReady() { return false; }
+inline bool launchWideSafeF16(const half*, const half*, int, half*,
+                              int, int, size_t, float, bool,
+                              int, const sg80_wide_safe::ChainFloorSpec&,
+                              void*, unsigned*, cudaStream_t,
+                              const WideBiasReuse* = nullptr) {
+  std::fprintf(stderr, "Error: sparsegrid80::launchWideSafeF16 called in build without sm_8x kernels\n");
+  std::fflush(stderr);
+  _exit(1);
+}
+inline bool launchWideSafeBf16(const half*, const half*, int, __nv_bfloat16*,
+                               int, int, size_t, float, bool,
+                               int, const sg80_wide_safe::ChainFloorSpec&,
+                               void*, unsigned*, cudaStream_t,
+                               const WideBiasReuse* = nullptr) {
+  std::fprintf(stderr, "Error: sparsegrid80::launchWideSafeBf16 called in build without sm_8x kernels\n");
+  std::fflush(stderr);
+  _exit(1);
+}
+#else
 // True iff compiled binary has sm_80/sm_86 safe wide selector + sparseFlash80K device code
 // and dynamic SMEM opt-in is configured on the active device. Call outside capture.
 bool wideSafeReady();
@@ -663,6 +726,7 @@ bool launchWideSafeBf16(const half* qkvg, const half* bias, int stride, __nv_bfl
                         int nkKeep, const sg80_wide_safe::ChainFloorSpec& floor,
                         void* metaBuf, unsigned* pvOvf, cudaStream_t stream,
                         const WideBiasReuse* reuse = nullptr);
+#endif
 
 template <class OT>
 inline bool launchWideSafe(const half* qkvg, const half* bias, int stride, OT* out,

@@ -8,13 +8,16 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #ifndef LF_PREG_ANCHOR
 #define LF_PREG_ANCHOR 0
 #endif
+
+#if LF_PREG_ANCHOR
+
+#include <vector>
 
 namespace preg_anchor {
 
@@ -58,8 +61,6 @@ struct Plan {
   }
 };
 
-#if LF_PREG_ANCHOR
-
 // Sketch buffer size in bytes for buildPlan (2 * S * 1024 doubles + 256 B aligned flag).
 size_t sketchBytes(int S);
 
@@ -93,21 +94,6 @@ cudaError_t lerp2Fused(cudaStream_t stream,
                        float tN, float tR,
                        unsigned* pvOvf);
 
-#else
-
-inline size_t sketchBytes(int) { return 0; }
-inline bool ready() { return false; }
-inline cudaError_t buildPlan(cudaStream_t, const half*, const half*, int, int, int, int, int, int, uint8_t*, Plan& out) {
-  out.reset();
-  return cudaSuccess;
-}
-inline cudaError_t gatherAnchors3(cudaStream_t, const half*, const half*, half*, half*, int, int, int, int, size_t) {
-  return cudaSuccess;
-}
-inline cudaError_t lerp2Fused(cudaStream_t, const half*, const half*, size_t, size_t, int, int, int, float, float, unsigned*) {
-  return cudaSuccess;
-}
+}  // namespace preg_anchor
 
 #endif
-
-}  // namespace preg_anchor

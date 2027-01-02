@@ -21,10 +21,10 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <cmath>
 #include <cstdint>
 
 #if LF_TRI_PURE32_I8
+#include <cmath>
 
 namespace trimul_pure32_i8 {
 namespace {
@@ -778,16 +778,6 @@ cudaError_t run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
   return cudaGetLastError();
 }
 
-}  // namespace trimul_pure32_i8
-
-#else
-
-namespace trimul_pure32_i8 {
-bool eligible(int, int, size_t, int) { return false; }
-bool ready() { return false; }
-size_t scratchBytes(int, int) { return 0; }
-cudaError_t run(cudaStream_t, bool, int, int, float, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
-                unsigned char*, unsigned*) { return cudaErrorNotSupported; }
 }  // namespace trimul_pure32_i8
 
 #endif

@@ -309,9 +309,9 @@ targets() {
   want "ef2 sm130 keeps >=120" "$(grep -Ec ' (ef2mx8|ef2trans12)_tu$' "$r/bin/calls")" 2
   run "$r" rfd4p
   want "rfd4p sm130 keeps triin8_12" "$(grep -Ec ' triin8_12_tu$' "$r/bin/calls")" 1
-  # Family 6 AF3 target exceptions (sm_70, glu90_wide, f8l2, f8l128, sm_8x, sm_8x_120)
+  # Family 6 AF3 target exceptions (sm_70, glu90_wide, f8l2, f8l128, sm_8x, sm_8x_120, sparsegrid80, ada384, flash_d16_sp)
   for f in difflse16_tu diffnative48_tu tribg16_tu trilse16_tu trinative32_tu \
-           glu90_wide f8l2_tu f8l128_tu \
+           glu90_wide f8l2_tu f8l128_tu sparsegrid80_tu flash_d16_sp_tu \
            diff_qkv_mc_i8_tu diffattn80_pvi8_tu th16_sm86_tu trimul_chroute_q4_tu triattn_ada_tu sparsegrid80_long_tu sparsegrid80_s32_tu \
            fg2r48l2_tu fg2rl2_tu pairh16_sm86_tu pair_mla_tu; do
     echo "// $f" > "$r/af3/src/$f.cu"
@@ -319,24 +319,34 @@ targets() {
   test_archs="90a"
   run "$r" af3
   want "af3 sm90a keeps glu90_wide" "$(grep -Ec ' glu90_wide$' "$r/bin/calls")" 1
-  if grep -Eq ' (difflse16|diffnative48|tribg16|trilse16|trinative32|f8l2|f8l128|diff_qkv_mc_i8|diffattn80_pvi8|th16_sm86|trimul_chroute_q4|triattn_ada|sparsegrid80_long|sparsegrid80_s32|fg2r48l2|fg2rl2|pairh16_sm86|pair_mla)_tu$' "$r/bin/calls"; then return 1; fi
+  want "af3 sm90a w/PTX keeps flash_d16_sp" "$(grep -Ec ' flash_d16_sp_tu$' "$r/bin/calls")" 1
+  if grep -Eq ' (difflse16|diffnative48|tribg16|trilse16|trinative32|f8l2|f8l128|diff_qkv_mc_i8|diffattn80_pvi8|th16_sm86|trimul_chroute_q4|triattn_ada|sparsegrid80|sparsegrid80_long|sparsegrid80_s32|ada384_attn|ada384_pair|ada384_trans|fg2r48l2|fg2rl2|pairh16_sm86|pair_mla)_tu$' "$r/bin/calls"; then return 1; fi
+  run "$r" --no-ptx af3
+  want "af3 sm90a --no-ptx omits flash_d16_sp" "$(grep -Ec ' flash_d16_sp_tu$' "$r/bin/calls")" 0
+  run "$r" --no-ptx --define=LF_SPARSE_GRID80_ALL_SM80=1 af3
+  want "af3 sm90a ALL_SM80 keeps sparsegrid80" "$(grep -Ec ' sparsegrid80_tu$' "$r/bin/calls")" 1
+  test_archs="103"
+  run "$r" --no-ptx af3
+  want "af3 sm103 --no-ptx keeps flash_d16_sp" "$(grep -Ec ' flash_d16_sp_tu$' "$r/bin/calls")" 1
   test_archs="80"
   run "$r" af3
-  want "af3 sm80 keeps sm8x+sm8x120" "$(grep -Ec ' (diff_qkv_mc_i8|diffattn80_pvi8|th16_sm86|trimul_chroute_q4|triattn_ada|sparsegrid80_long|sparsegrid80_s32|fg2r48l2|fg2rl2|pairh16_sm86|pair_mla)_tu$' "$r/bin/calls")" 11
-  if grep -Eq ' (difflse16_tu|diffnative48_tu|tribg16_tu|trilse16_tu|trinative32_tu|glu90_wide|f8l2_tu|f8l128_tu)$' "$r/bin/calls"; then return 1; fi
+  want "af3 sm80 keeps sm8x+sm8x120+sg80+d16sp" "$(grep -Ec ' (diff_qkv_mc_i8|diffattn80_pvi8|th16_sm86|trimul_chroute_q4|triattn_ada|sparsegrid80|sparsegrid80_long|sparsegrid80_s32|flash_d16_sp|fg2r48l2|fg2rl2|pairh16_sm86|pair_mla)_tu$' "$r/bin/calls")" 13
+  if grep -Eq ' (difflse16_tu|diffnative48_tu|tribg16_tu|trilse16_tu|trinative32_tu|glu90_wide|f8l2_tu|f8l128_tu|ada384_attn_tu|ada384_pair_tu|ada384_trans_tu)$' "$r/bin/calls"; then return 1; fi
   test_archs="70 80"
   run "$r" af3
   want "af3 mixed 70+80 keeps sm70" "$(grep -Ec ' (difflse16|diffnative48|tribg16|trilse16|trinative32)_tu$' "$r/bin/calls")" 5
   test_archs="89 120"
   run "$r" af3
-  want "af3 mixed 89+120 keeps f8+sm8x+sm8x120" "$(grep -Ec ' (f8l2|f8l128|diff_qkv_mc_i8|fg2r48l2|fg2rl2|pairh16_sm86|pair_mla)_tu$' "$r/bin/calls")" 7
+  want "af3 mixed 89+120 keeps f8+sm8x+sm8x120+ada384+sg80" "$(grep -Ec ' (f8l2|f8l128|diff_qkv_mc_i8|sparsegrid80|ada384_attn|ada384_pair|ada384_trans|flash_d16_sp|fg2r48l2|fg2rl2|pairh16_sm86|pair_mla)_tu$' "$r/bin/calls")" 12
   test_archs="100a"
-  run "$r" af3
-  if grep -Eq ' (difflse16_tu|diffnative48_tu|tribg16_tu|trilse16_tu|trinative32_tu|glu90_wide|f8l2_tu|f8l128_tu|diff_qkv_mc_i8_tu|diffattn80_pvi8_tu|th16_sm86_tu|trimul_chroute_q4_tu|triattn_ada_tu|sparsegrid80_long_tu|sparsegrid80_s32_tu|fg2r48l2_tu|fg2rl2_tu|pairh16_sm86_tu|pair_mla_tu)$' "$r/bin/calls"; then return 1; fi
+  run "$r" --no-ptx af3
+  if grep -Eq ' (difflse16_tu|diffnative48_tu|tribg16_tu|trilse16_tu|trinative32_tu|glu90_wide|f8l2_tu|f8l128_tu|diff_qkv_mc_i8_tu|diffattn80_pvi8_tu|th16_sm86_tu|trimul_chroute_q4_tu|triattn_ada_tu|sparsegrid80_tu|sparsegrid80_long_tu|sparsegrid80_s32_tu|ada384_attn_tu|ada384_pair_tu|ada384_trans_tu|flash_d16_sp_tu|fg2r48l2_tu|fg2rl2_tu|pairh16_sm86_tu|pair_mla_tu)$' "$r/bin/calls"; then return 1; fi
   test_archs="120a"
   run "$r" af3
-  want "af3 sm120a keeps f8+sm8x120" "$(grep -Ec ' (f8l2|f8l128|fg2r48l2|fg2rl2|pairh16_sm86|pair_mla)_tu$' "$r/bin/calls")" 6
-  if grep -Eq ' (difflse16_tu|diffnative48_tu|tribg16_tu|trilse16_tu|trinative32_tu|glu90_wide|diff_qkv_mc_i8_tu|diffattn80_pvi8_tu|th16_sm86_tu|trimul_chroute_q4_tu|triattn_ada_tu|sparsegrid80_long_tu|sparsegrid80_s32_tu)$' "$r/bin/calls"; then return 1; fi
+  want "af3 sm120a keeps f8+sm8x120+d16sp" "$(grep -Ec ' (f8l2|f8l128|flash_d16_sp|fg2r48l2|fg2rl2|pairh16_sm86|pair_mla)_tu$' "$r/bin/calls")" 7
+  if grep -Eq ' (difflse16_tu|diffnative48_tu|tribg16_tu|trilse16_tu|trinative32_tu|glu90_wide|diff_qkv_mc_i8_tu|diffattn80_pvi8_tu|th16_sm86_tu|trimul_chroute_q4_tu|triattn_ada_tu|sparsegrid80_tu|sparsegrid80_long_tu|sparsegrid80_s32_tu|ada384_attn_tu|ada384_pair_tu|ada384_trans_tu)$' "$r/bin/calls"; then return 1; fi
+  run "$r" --define=LF_ADA384_SM12=1 af3
+  want "af3 sm120a LF_ADA384_SM12 keeps ada384" "$(grep -Ec ' ada384_(attn|pair|trans)_tu$' "$r/bin/calls")" 3
 }
 shard_retry() {
   local r scenario expected links status test_archs short7x at_O0

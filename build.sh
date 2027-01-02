@@ -195,6 +195,10 @@ omit_fg2r64_ada="$omit_sm89"
 for d in ${defines[@]+"${defines[@]}"}; do
   case "$d" in -DLF_FG2R64_ADA_SM8X|-DLF_FG2R64_ADA_SM8X=*) omit_fg2r64_ada="" ;; esac
 done
+omit_ada384="$omit_sm89"
+for d in ${defines[@]+"${defines[@]}"}; do
+  case "$d" in -DLF_ADA384_SM12=0) omit_ada384="$omit_sm89" ;; -DLF_ADA384_SM12|-DLF_ADA384_SM12=*) omit_ada384="$omit_sm89_120" ;; esac
+done
 omit_sm86=""
 if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_86* && "$archflags" != *compute_86* ]]; then
   omit_sm86=1
@@ -207,9 +211,25 @@ omit_sm8x=""
 if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_8[0-9]* && "$archflags" != *compute_8[0-9]* ]]; then
   omit_sm8x=1
 fi
+omit_sparsegrid80="$omit_sm8x"
+for d in ${defines[@]+"${defines[@]}"}; do
+  case "$d" in -DLF_SPARSE_GRID80_ALL_SM80=0) omit_sparsegrid80="$omit_sm8x" ;; -DLF_SPARSE_GRID80_ALL_SM80|-DLF_SPARSE_GRID80_ALL_SM80=*) omit_sparsegrid80="" ;; esac
+done
 omit_sm8x_120=""
 if [ -n "$omit_sm8x" ] && [ -n "$omit_sm120" ]; then
   omit_sm8x_120=1
+fi
+# Closed-list omission for flash_d16_sp_tu.cu (archSupported: cc >= 80 && cc != 90 && cc != 100):
+# omit only when no extra nvcc flags, no forward PTX (compute_* / -arch=), and every cubin is in {70, 75, 90a, 100a}.
+omit_flash_d16_sp=""
+if [ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" ] && [[ "$archflags" != *-arch=* && "$archflags" != *code=compute_* && "$archflags" == *code=sm_* ]]; then
+  omit_flash_d16_sp=1
+  for tok in $archflags; do
+    case "$tok" in
+      *code=sm_70|*code=sm_75|*code=sm_90a|*code=sm_100a) ;;
+      *code=sm_*) omit_flash_d16_sp="" ;;
+    esac
+  done
 fi
 # Splitting a large driver produces small device images that fatbinary can leave uncompressed.
 # Keep the toolkit's native format. archflags also enters the executable and object stamps.
@@ -1061,7 +1081,10 @@ for port in "${ports[@]}"; do
   if [ "$port" = af3 ]; then
     [ -z "$omit_sm70" ] || target_defs+=(-DLF_BUILD_NO_SM70=1)
     [ -z "$omit_sm8x" ] || target_defs+=(-DLF_BUILD_NO_SM8X=1)
+    [ -z "$omit_sparsegrid80" ] || target_defs+=(-DLF_BUILD_NO_SPARSEGRID80=1)
     [ -z "$omit_sm8x_120" ] || target_defs+=(-DLF_BUILD_NO_SM8X_120=1)
+    [ -z "$omit_ada384" ] || target_defs+=(-DLF_BUILD_NO_ADA384=1)
+    [ -z "$omit_flash_d16_sp" ] || target_defs+=(-DLF_BUILD_NO_FLASH_D16_SP=1)
     [ ${#models_defs[@]} -eq 0 ] || target_defs+=("${models_defs[@]}")
   fi
   wide_af3=""
@@ -1266,12 +1289,18 @@ for port in "${ports[@]}"; do
         af3:diff_qkv_mc_i8_tu.cu|af3:diffattn80_pvi8_tu.cu|af3:th16_sm86_tu.cu|af3:trimul_chroute_q4_tu.cu|\
         af3:triattn_ada_tu.cu|af3:sparsegrid80_long_tu.cu|af3:sparsegrid80_s32_tu.cu)
           [ -z "$omit_sm8x" ] || continue ;;
+        af3:sparsegrid80_tu.cu)
+          [ -z "$omit_sparsegrid80" ] || continue ;;
         af3:chernoff32_seer_tu.cu|af3:fg2r48l2_tu.cu|af3:fg2rl2_tu.cu|af3:pairh16_sm86_tu.cu|af3:pair_mla_tu.cu)
           [ -z "$omit_sm8x_120" ] || continue ;;
+        af3:flash_d16_sp_tu.cu)
+          [ -z "$omit_flash_d16_sp" ] || continue ;;
         af3:diff_ada_fp8_tu.cu|af3:gridin_wide_ada_tu.cu|af3:seer_sm89_tu.cu|af3:trans_wide_ada_tu.cu|\
         af2:af2_attn89_tu.cu|af2:af2_pair_ada_tu.cu|\
         ef2:ef2trans89pc_tu.cu|ef2:ef2triout89_tu.cu|ef2:ef2triprod8h_tu.cu)
           [ -z "$omit_sm89" ] || continue ;;
+        af3:ada384_attn_tu.cu|af3:ada384_pair_tu.cu|af3:ada384_trans_tu.cu)
+          [ -z "$omit_ada384" ] || continue ;;
         af3:fg2r64_ada_tu.cu)
           [ -z "$omit_fg2r64_ada" ] || continue ;;
         af3:fg2r86_tu.cu|af3:fg2r86_qk16_tu.cu)

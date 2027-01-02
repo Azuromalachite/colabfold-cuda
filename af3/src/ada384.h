@@ -23,6 +23,19 @@
 #include <mutex>
 #include <string>
 #endif
+#if defined(LF_BUILD_NO_ADA384) && LF_BUILD_NO_ADA384
+#include <cstdio>
+#include <unistd.h>
+#define LF_ADA384_ACTION(...) inline __VA_ARGS__ { \
+  std::fprintf(stderr, "Error: ada384::%s requires an sm_89 image (or sm_120 with LF_ADA384_SM12)\n", __func__); \
+  std::fflush(stderr); \
+  _exit(1); \
+}
+#define LF_ADA384_FALSE(...) inline __VA_ARGS__ { return false; }
+#else
+#define LF_ADA384_ACTION(...) __VA_ARGS__
+#define LF_ADA384_FALSE(...) __VA_ARGS__
+#endif
 namespace ada384 {
 #if LF_ADA384_SM12
 inline bool checked(cudaError_t e) {
@@ -48,9 +61,9 @@ struct KernelChecks {
     return a.maxDynamicSharedSizeBytes >= dyn;
   }
 };
-bool attnReady(const KernelChecks& check);
-bool pairReady(const KernelChecks& check);
-bool transReady(const KernelChecks& check);
+LF_ADA384_FALSE(bool attnReady(const KernelChecks& check));
+LF_ADA384_FALSE(bool pairReady(const KernelChecks& check));
+LF_ADA384_FALSE(bool transReady(const KernelChecks& check));
 #if defined(LF_AF3_MAIN_TU) && LF_ADA384 && !LF_PAIR_FP16
 inline bool ready(int cc = 0);
 inline bool captureReady(const std::string& pre, int n, bool pending);
@@ -68,25 +81,25 @@ constexpr float XN = 2.f;      // a normalised row's scale in E4M3
 struct Attn { F8 *Q, *K, *V, *G, *bias; int NK, NQ; };      // [row, head, n, 32], K and V to NK keys; bias [head, NQ, NK]
 struct Heads { const float *sc, *of; const F8* W; const float* inv; float* out; };      // the single track's 16 pair logits; out null: none
 struct Next { const float *mask, *sc, *of; const F8* W; float alpha; F8 *a, *b, *t2; };      // the next block's outgoing triangle; a null: none
-void triIn(const float* pair, const float* mask, const float* sc, const float* of, const F8* W, F8* a, F8* b, F8* t2, int n, int np, float alpha, unsigned* ovf, cudaStream_t s);
+LF_ADA384_ACTION(void triIn(const float* pair, const float* mask, const float* sc, const float* of, const F8* W, F8* a, F8* b, F8* t2, int n, int np, float alpha, unsigned* ovf, cudaStream_t s));
 // (the product in E4M3, and what a stored 1 stands for in each tile of 64 x 64 pairs and channel: scale[tiles][tiles][C])
-void product(const F8* A, const F8* B, F8* out, float* scale, int np, unsigned* ovf, cudaStream_t s);
-void triOutIn(const F8* prod, const float* prodScale, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* mask, const float* sc,
-              const float* of, const F8* Win, F8* a, F8* b, F8* t2In, int n, int np, float alphaOut, float eps, float alphaIn, unsigned* ovf, cudaStream_t s);
-void triOutRowIn(const F8* prod, const float* prodScale, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* sc, const float* of,
-                 const F8* Wq, const F8* Wb, const float* bInv, const Attn& o, int n, int np, float alphaOut, float eps, float alphaQ, float qScale, unsigned* ovf, cudaStream_t s);
-void attn(const Attn& a, F8* out, int n, unsigned* ovf, cudaStream_t s);
+LF_ADA384_ACTION(void product(const F8* A, const F8* B, F8* out, float* scale, int np, unsigned* ovf, cudaStream_t s));
+LF_ADA384_ACTION(void triOutIn(const F8* prod, const float* prodScale, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* mask, const float* sc,
+              const float* of, const F8* Win, F8* a, F8* b, F8* t2In, int n, int np, float alphaOut, float eps, float alphaIn, unsigned* ovf, cudaStream_t s));
+LF_ADA384_ACTION(void triOutRowIn(const F8* prod, const float* prodScale, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* sc, const float* of,
+                 const F8* Wq, const F8* Wb, const float* bInv, const Attn& o, int n, int np, float alphaOut, float eps, float alphaQ, float qScale, unsigned* ovf, cudaStream_t s));
+LF_ADA384_ACTION(void attn(const Attn& a, F8* out, int n, unsigned* ovf, cudaStream_t s));
 #if LF_DEAD_QK_HEADS
-void attnLive(const Attn& a, F8* out, int n, int liveHeads, unsigned* ovf, cudaStream_t s);
+LF_ADA384_ACTION(void attnLive(const Attn& a, F8* out, int n, int liveHeads, unsigned* ovf, cudaStream_t s));
 #endif
-void rowOutColIn(const F8* out, const F8* Wo, float* pair, const float* sc, const float* of, const F8* Wq, const F8* Wb, const float* bInv, const Attn& o,
-                 int n, float alphaOut, float alphaQ, float qScale, unsigned* ovf, cudaStream_t s);
-void colOutTrans(const F8* out, const F8* Wo, float alphaO, float* pair, const float* sc, const float* of, const F8* W1, const F8* W2, int n, int np, int I,
-                 float a1, float a2, const Heads& h, const Next& x, unsigned* ovf, cudaStream_t s);
-void absMax(const half* W, size_t n, unsigned* top, cudaStream_t s);
-void packTN(const half* W, F8* out, int K, int N, float sc, cudaStream_t s);
-void packTriIn(const half* Wp, const half* Wg, const half* Wl, F8* out, float sc, cudaStream_t s);
-void packBias(const half* W, F8* out, float* inv, cudaStream_t s);
-void packW1(const half* W, F8* out, int I, float s, cudaStream_t st);
-void packW2(const half* W, F8* out, int I, float s, cudaStream_t st);
+LF_ADA384_ACTION(void rowOutColIn(const F8* out, const F8* Wo, float* pair, const float* sc, const float* of, const F8* Wq, const F8* Wb, const float* bInv, const Attn& o,
+                 int n, float alphaOut, float alphaQ, float qScale, unsigned* ovf, cudaStream_t s));
+LF_ADA384_ACTION(void colOutTrans(const F8* out, const F8* Wo, float alphaO, float* pair, const float* sc, const float* of, const F8* W1, const F8* W2, int n, int np, int I,
+                 float a1, float a2, const Heads& h, const Next& x, unsigned* ovf, cudaStream_t s));
+LF_ADA384_ACTION(void absMax(const half* W, size_t n, unsigned* top, cudaStream_t s));
+LF_ADA384_ACTION(void packTN(const half* W, F8* out, int K, int N, float sc, cudaStream_t s));
+LF_ADA384_ACTION(void packTriIn(const half* Wp, const half* Wg, const half* Wl, F8* out, float sc, cudaStream_t s));
+LF_ADA384_ACTION(void packBias(const half* W, F8* out, float* inv, cudaStream_t s));
+LF_ADA384_ACTION(void packW1(const half* W, F8* out, int I, float s, cudaStream_t st));
+LF_ADA384_ACTION(void packW2(const half* W, F8* out, int I, float s, cudaStream_t st));
 }  // namespace ada384

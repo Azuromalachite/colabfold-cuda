@@ -23,6 +23,8 @@
 #define LF_TRI_PURE32_MEM_DIV 32
 #endif
 
+#if LF_TRI_PURE32_I8
+
 namespace trimul_pure32_i8 {
 
 inline constexpr const char* workKey = "tripure32.ws";
@@ -41,3 +43,5 @@ cudaError_t run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
                 unsigned char* workBuf, unsigned* overflow = nullptr);
 
 }  // namespace trimul_pure32_i8
+
+#endif

@@ -105,9 +105,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <unistd.h>
 
 #if LF_FLASH_D16_SP_ENV != 0
 #include <cstdlib>
@@ -621,6 +623,52 @@ struct FlashD16SpGuard {
 #endif  // !LF_FLASH_D16_SP_TU_ONLY
 
 #if defined(__CUDACC__) && LF_FLASH_D16_SP != 0
+#if defined(LF_BUILD_NO_FLASH_D16_SP) && LF_BUILD_NO_FLASH_D16_SP
+inline void warm() {}
+inline bool ready(bool = false) { return false; }
+
+inline cudaError_t launchBiasMax(const half*, int, int, int, float*, cudaStream_t) {
+  std::fprintf(stderr, "Error: flash_d16_sp::launchBiasMax called in build without eligible sm_8x/103/110/12x image\n");
+  std::fflush(stderr);
+  _exit(1);
+}
+
+inline cudaError_t launchSelectMasks(const half*, const float*, int, int, int,
+                                     int, float, const float*, uint64_t,
+                                     int, int, uint32_t, int,
+                                     uint32_t*, cudaStream_t) {
+  std::fprintf(stderr, "Error: flash_d16_sp::launchSelectMasks called in build without eligible sm_8x/103/110/12x image\n");
+  std::fflush(stderr);
+  _exit(1);
+}
+
+inline cudaError_t launchSelector(const half*, const half*, int, int, int, int,
+                                  int, float, const float*, uint64_t,
+                                  int, int, uint32_t, int,
+                                  float*, uint32_t*, cudaStream_t) {
+  std::fprintf(stderr, "Error: flash_d16_sp::launchSelector called in build without eligible sm_8x/103/110/12x image\n");
+  std::fflush(stderr);
+  _exit(1);
+}
+
+inline cudaError_t launchHalfSp(const half*, const half*, int, half*,
+                                int, int, float, const float*, size_t,
+                                size_t, size_t, size_t, size_t,
+                                int, const uint64_t*, cudaStream_t) {
+  std::fprintf(stderr, "Error: flash_d16_sp::launchHalfSp called in build without eligible sm_8x/103/110/12x image\n");
+  std::fflush(stderr);
+  _exit(1);
+}
+
+inline cudaError_t launchBf16Sp(const half*, const half*, int, __nv_bfloat16*,
+                                int, int, float, const float*, size_t,
+                                size_t, size_t, size_t, size_t,
+                                int, const uint64_t*, cudaStream_t) {
+  std::fprintf(stderr, "Error: flash_d16_sp::launchBf16Sp called in build without eligible sm_8x/103/110/12x image\n");
+  std::fflush(stderr);
+  _exit(1);
+}
+#else
 void warm();
 bool ready(bool capturing = false);
 
@@ -645,6 +693,7 @@ cudaError_t launchBf16Sp(const half* qkvg, const half* bias, int biasStride, __n
                          int n, int heads, float scale, const float* qBias, size_t rows,
                          size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                          int sw, const uint64_t* spMasks, cudaStream_t stream);
+#endif
 #endif
 
 }  // namespace flash_d16_sp

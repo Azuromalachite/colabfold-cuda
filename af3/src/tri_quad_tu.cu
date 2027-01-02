@@ -816,17 +816,4 @@ bool tryRun(cudaStream_t stream, bool outgoing, int np, size_t cs, int C, float 
 
 }  // namespace triquad
 
-#else  // !LF_TRI_QUAD (DEF0_KERNELS = 0)
-
-namespace triquad {
-bool ready() { return false; }
-void beginFold(int, int, int, bool) {}
-void beginPass(int, int) {}
-void endFold() {}
-void forget() {}
-bool tryRun(cudaStream_t, bool, int, size_t, int, float,
-            const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
-            unsigned char*, size_t, unsigned*) { return false; }
-}  // namespace triquad
-
 #endif

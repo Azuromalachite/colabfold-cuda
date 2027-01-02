@@ -34,6 +34,8 @@
 #define LF_TRI_QUAD_MEM_DIV 16
 #endif
 
+#if LF_TRI_QUAD
+
 namespace triquad {
 
 inline constexpr const char* workKey = "triquad.ws";
@@ -101,3 +103,5 @@ bool tryRun(cudaStream_t stream, bool outgoing, int np, size_t cs, int C, float 
             unsigned char* workBuf, size_t workBytes, unsigned* pvOvf);
 
 }  // namespace triquad
+
+#endif

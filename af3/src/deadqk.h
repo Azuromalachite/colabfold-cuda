@@ -15,7 +15,7 @@
 #ifndef LF_DEAD_QK_LOG
 #define LF_DEAD_QK_LOG 0
 #endif
-#if LF_DEAD_QK_HEADS < 0 || LF_DEAD_QK_HEADS > 1
+#if LF_DEAD_QK_HEADS != 0 && LF_DEAD_QK_HEADS != 1
 #error "LF_DEAD_QK_HEADS must be 0 or 1"
 #endif
 
