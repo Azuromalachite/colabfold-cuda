@@ -1998,7 +1998,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       else tmOnlyK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 5.f, tmF);
       if (tapGpuRows) tmTapRowsK<<<L, 256, 0, STREAM>>>(tmF, Idev("asym_id"), scratch<double>("tap.tmRows", (size_t)L * 2), L);
     }
-    warmStackWeights(t.extraZeros, multimer, monomerTemplates);
+    warmStackWeights(t.extraZeros, multimer, monomerTemplates, t.msaOnes ? t.N + t.T : 0);
     release();
     // (its scratch is kept for the fold it warms - but not on a card short of room, whose stages give theirs back as
     // they go: kept, 21 GB of it sat beside a 4,080-residue multimer's own pair and its first triangle ran out)

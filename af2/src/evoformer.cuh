@@ -1286,7 +1286,10 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
           bool wantColPack16 = !keep && colpack90::on() && msa90::haccOk() && t.msaOnes &&
                                      rowsN >= colpack90::MIN_ROWS16 && rowsN <= 512 && rows > 2048 && (!t.msaLive || t.msaLive > 2048) &&
                                      C == 256 && Wp == 256 && w.H == 8 && w.D == 32;
-          if constexpr (LF_AF2_COLPACK16 != 0) { if (!wantColPack16 && !keep) wantColPack16 = colpack16::wantTrans(t.msaOnes, rowsN, rows, L, C, Wp, w.H, w.D, !AF2_TIGHT || roomFor(colpack16::bufBytes(L, rowsN), { "fatt.qkvg" })); }
+          if (!wantColPack16 && !keep && colpack16::acceptsRows(rowsN) && colpack16::on() && t.msaOnes)
+            wantColPack16 = colpack16::wantTrans(t.msaOnes, rowsN, rows, L, C, Wp, w.H, w.D,
+                                                (!AF2_TIGHT && (rowsN & 63) == 0) ||
+                                                roomFor(colpack16::bufBytes(L, rowsN), { "fatt.qkvg" }));
           if (wantColPack16 && outln90::run(o, (const __nv_bfloat16*)msaWeight<B16>(w.out, (size_t)Wp * C),
                                             P(R + "/attention/output_b", blk), m16,
                                             P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows, rowsN, L, 1)) {
@@ -4697,7 +4700,8 @@ inline void triangleAttention(float* pair, const float* pairMask, int L, int C, 
   gatedAttention(xn, L, L, C, A + "/attention", blk, H, D, mask, bias, out, dst, starting ? 0 : L, starting ? 0 : L);
 }
 
-inline void warmStackWeights(bool extraZeros = false, bool multimer = false, bool monomerTemplates = false) {
+inline void warmStackWeights(bool extraZeros = false, bool multimer = false, bool monomerTemplates = false,
+                            int colPackRows = 0) {
   if (!FAST) return;
   if (multimer || monomerTemplates) {
     const std::string TS = multimer ? "evoformer/template_embedding/single_template_embedding/template_embedding_iteration/"
@@ -4762,7 +4766,8 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
                 msatr90_3wg::warmF16(PH(S + "msa_transition/transition1/weights", b), PH(S + "msa_transition/transition2/weights", b));
               if (C == 256 && cw.H * cw.Dp == 256 && colpack90::on())
                 ptc::kMajor(cw.qkvg, 256, 1024);
-              if constexpr (LF_AF2_COLPACK16 != 0) { if (C == 256 && cw.H * cw.Dp == 256 && colpack16::on()) colpack16::warm(cw.qkvg, cw.qkvgBias); }
+              if (C == 256 && cw.H * cw.Dp == 256 && colpack16::acceptsRows(colPackRows))
+                colpack16::warm(cw.qkvg, cw.qkvgBias);
             } else {
               if (msatr90f8::on() && C == 256 && I == 1024) {
                 f8m::weight(S + "msa_transition#" + std::to_string(b) + "/w1", PH(S + "msa_transition/transition1/weights", b), C, I);

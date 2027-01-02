@@ -6,7 +6,7 @@
 //                             exact FP32-accum m64n40k16.f32.f16.f16 + overlapped QK(t+1)/ex2/PV(0..3) +
 //                             exact ex2.approx.f16x2 + early cp.async G16 + tanh.approx.f32 gate +
 //                             3D TMA bulk store BF16 O (231,552 <= 232,448 B SMEM, 0 spills, 0 C751x).
-// Default 0 (opt-in via --define=LF_AF2_COLPACK16=1). Exact 16-bit (--no-fp8, !allowApprox) only.
+// Exact 16-bit only. Default 2 packs 508 rows. 1 also tests shorter and padded shapes, 0 disables.
 #pragma once
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -22,18 +22,23 @@
 #endif
 
 #ifndef LF_AF2_COLPACK16
-#define LF_AF2_COLPACK16 0
+#define LF_AF2_COLPACK16 2
 #endif
-#if LF_AF2_COLPACK16 != 0 && LF_AF2_COLPACK16 != 1
-#error "LF_AF2_COLPACK16 must be 0 or 1"
+#if LF_AF2_COLPACK16 < 0 || LF_AF2_COLPACK16 > 2
+#error "LF_AF2_COLPACK16 must be 0, 1 or 2"
 #endif
 
 namespace colpack16 {
 
-#if LF_AF2_COLPACK16
-
 constexpr int MIN_ROWS = 64;
 constexpr int MAX_ROWS = 512;
+inline constexpr bool acceptsRows(int rowsN) {
+  // The measured 508-row shape uses eight tiles with four rows of padding.
+  return LF_AF2_COLPACK16 == 2 ? rowsN == 508 :
+         LF_AF2_COLPACK16 == 1 && rowsN >= MIN_ROWS && rowsN <= MAX_ROWS;
+}
+
+#if LF_AF2_COLPACK16
 
 struct QkvgColPack16Params {
   CUtensorMap mx;          // xn16 [L, N, 256] fp16 -> {256, N, L} SW128B, box {64, 64, 1}
@@ -73,7 +78,7 @@ void tu_launchColFlashF16Exact(const ColFlashF16ExactParams* p, int sms, cudaStr
 
 inline bool on() {
   static const bool hw = hopperKernels();
-  return hw && !lfmath::allowApprox();
+  return hw && !lfmath::allowApprox() && !f8m::on();
 }
 
 inline int smCount() {
@@ -97,18 +102,18 @@ inline size_t bufBytes(int L, int N) {
 
 inline bool wantTrans(bool msaOnes, int rowsN, size_t rows, int L, int C, int Wp, int H, int D, bool roomOk) {
   return on() && msaOnes && roomOk && C == 256 && Wp == 256 && H == 8 && D == 32 &&
-         rowsN >= MIN_ROWS && rowsN <= MAX_ROWS && L >= 1 &&
+         acceptsRows(rowsN) && L >= 1 &&
          rows > 2048 && rows <= (size_t)0x7fffffff && smCount() >= 4 && tu_ready(STREAM);
 }
 
 inline bool canRun(bool msaOnes, int C, int Wp, int H, int D, int rowsN, int L) {
   return on() && msaOnes && C == 256 && Wp == 256 && H == 8 && D == 32 &&
-         rowsN >= MIN_ROWS && rowsN <= MAX_ROWS && L >= 1 && smCount() >= 4 && tu_ready(STREAM);
+         acceptsRows(rowsN) && L >= 1 && smCount() >= 4 && tu_ready(STREAM);
 }
 
 inline void warm(const half* wQkvg, const float* qkvgBias) {
   if (!on() || !wQkvg) return;
-  (void)tu_ready(STREAM);
+  if (!tu_ready(STREAM)) return;
   (void)ptc::kMajor(wQkvg, 256, 1024);
   if (qkvgBias) (void)biasFor(qkvgBias, 1024, true);
 }
