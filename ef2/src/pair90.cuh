@@ -4390,7 +4390,13 @@ static_assert(OI_SMEM <= 232448, "triOutIn90K shared memory over sm_90's 227 KB"
 #if LF_EF2_L2H != 0 && LF_EF2_L2H != 1
 #error "LF_EF2_L2H must be 0 or 1"
 #endif
-#if LF_TRI90 && LF_EF2_L2H
+#ifndef LF_EF2_OI_FWD132
+#define LF_EF2_OI_FWD132 0  // opt-in FORWARD=true + L2::evict_last(1.0) on non-edge triOutIn90K<OIParams> at L>=512 on Hopper (0-ULP)
+#endif
+#if LF_EF2_OI_FWD132 != 0 && LF_EF2_OI_FWD132 != 1
+#error "LF_EF2_OI_FWD132 must be 0 or 1"
+#endif
+#if LF_TRI90 && (LF_EF2_L2H || LF_EF2_OI_FWD132)
 T90_DEVI uint64_t oi_evict_last() { uint64_t pol; asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol)); return pol; }
 T90_DEVI void oi_tma_load_3d_h(void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, uint64_t pol) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
@@ -4489,10 +4495,13 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
         }
       }
     } else if (warp == 1 && lane == 0) {
-#if LF_EF2_L2H
-      const uint64_t polL = oi_evict_last();
+#if LF_EF2_L2H || LF_EF2_OI_FWD132
+      constexpr bool useL2H = (LF_EF2_L2H != 0) || (LF_EF2_OI_FWD132 != 0 && FORWARD && !EDGE);
+      uint64_t polL = 0;
+      if constexpr (useL2H) { polL = oi_evict_last(); }
       auto ldW = [&](void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
-        oi_tma_load_3d_h(dst, m, bar, c0, c1, c2, polL);
+        if constexpr (useL2H) { oi_tma_load_3d_h(dst, m, bar, c0, c1, c2, polL); }
+        else                  { tma_load_3d(dst, m, bar, c0, c1, c2); }
       };
 #else
       auto ldW = [&](void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
@@ -4892,14 +4901,15 @@ inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int
     if (attrs.insert((const void*)k).second) smemAttrNamed(k, (size_t)OI_SMEM, "tri90::triOutIn90K");
     k<<<(unsigned)std::min(p.num_tiles, sms), NTHR, OI_SMEM, STREAM>>>(p);
   };
-#if LF_EF2_HOPPER_WAVE_GEN
-  const bool fwd = (sms >= 114 && L >= 320);
+#if LF_EF2_HOPPER_WAVE_GEN || LF_EF2_OI_FWD132
+  const bool fwd = (LF_EF2_HOPPER_WAVE_GEN && sms >= 114 && L >= 320) ||
+                   (LF_EF2_OI_FWD132 && sms >= 114 && L >= 512);
   if constexpr (fastLn) {
-    if (fwd) launch(triOutIn90K<OIParams, true, true>);
-    else     launch(triOutIn90K<OIParams, false, true>);
+    if (fwd) { launch(triOutIn90K<OIParams, true, true>); }
+    else     { launch(triOutIn90K<OIParams, false, true>); }
   } else {
-    if (fwd) launch(triOutIn90K<OIParams, true, false>);
-    else     launch(triOutIn90K<OIParams, false, false>);
+    if (fwd) { launch(triOutIn90K<OIParams, true, false>); }
+    else     { launch(triOutIn90K<OIParams, false, false>); }
   }
 #else
   if constexpr (fastLn) { launch(triOutIn90K<OIParams, false, true>); }
