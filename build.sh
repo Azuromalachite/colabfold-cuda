@@ -1098,6 +1098,10 @@ for port in "${ports[@]}"; do
       wide_af3=1
     fi
   fi
+  heads_split=""
+  if [ "$port" = af3 ] && [ -f "$here/af3/src/heads_driver_tu.cu" ] && { [ -n "$wide_af3" ] || [ -n "$incremental" ]; }; then
+    heads_split=1
+  fi
   af2_only=""; af2_only_flag=()
   if [ "$port" = af2 ] && [ -z "$share_pair" ]; then
     af2_only=1; has_af2_only=""
@@ -1276,7 +1280,7 @@ for port in "${ports[@]}"; do
       # host references in the driver, as in af3/src/h90_api.h.
       case "$port:${x##*/}" in
         af3:heads_driver_tu.cu)
-          [ -n "$wide_af3" ] || continue ;;
+          [ -n "$heads_split" ] || continue ;;
         af[23]:flash90_4x4_8_tu.cu|af[23]:flash90_4x4_8_hot_tu.cu) ;;      # (the hot unit holds the Blackwell selector itself)
         af[23]:flash90_4x4_8_l[0-9]*_tu.cu|af[23]:flash90_4x4_8_e0_tu.cu|af[23]:flash90_4x4_8_gated*_tu.cu|\
         af[23]:flash90_4x4_16_tu.cu|af[23]:flash90_4x4_16_hot_tu.cu|\
@@ -1462,7 +1466,7 @@ for port in "${ports[@]}"; do
             driver_how=cut_driver; driver_src="$here/$port/src/$port.cu"
           fi ;;
       esac
-      wide_driver_def=(); [ -z "$wide_af3" ] || wide_driver_def=(-DLF_AF3_HEADS_SPLIT=1)
+      wide_driver_def=(); [ -z "$heads_split" ] || wide_driver_def=(-DLF_AF3_HEADS_SPLIT=1)
       [ -z "$models" ] || [ "$port" != af3 ] || wide_driver_def+=("-DLF_BUILD_MODELS=${models// /:}")
       start_build_job "$driver_mib" "$driver_how" "$out.o" "$driver_src" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} ${stub[@]+"${stub[@]}"} \
         --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \

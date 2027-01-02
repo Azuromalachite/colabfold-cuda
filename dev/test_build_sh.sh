@@ -1003,6 +1003,105 @@ for save in during between; do
   done
 done
 
+# 17b. Switching between cold and --incremental builds in one folder with heads_driver_tu.cu:
+#     --incremental enables heads_driver_tu (-DLF_AF3_HEADS_SPLIT=1) even on non-wide/sm_90a builds,
+#     cold builds omit heads_driver_tu and never link a stale heads_driver_tu.o left by --incremental,
+#     and a failed cold build in between must not leave mismatched objects for the next --incremental.
+SB8="$TMP/sb8"
+unset NVCC_CCBIN NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS CPATH
+make_sandbox "$SB8"
+mkdir -p "$SB8/af3/src" "$SB8/ef2/src" "$SB8/cpp/af3/src" "$SB8/cpp/bioemu2/src" "$SB8/plm"
+printf '// v1\n' > "$SB8/af3/src/af3.cu"
+printf '// heads v1\n' > "$SB8/af3/src/heads_driver_tu.cu"
+printf '// side v1\n' > "$SB8/af3/src/side_tu.cu"
+touch "$SB8/af3/src/a.h" \
+      "$SB8/ef2/src"/trioutin16{.h,_tu.cu} \
+      "$SB8/ef2/src/a.inc" "$SB8/ef2/src/triin90.cuh" "$SB8/ef2/src/pair90.cuh" "$SB8/ef2/src/atomffn90.cuh" \
+      "$SB8/cpp/a.h" "$SB8/cpp/af3/src/a.cuh" "$SB8/cpp/bioemu2/src/a.h" "$SB8/plm/a.cuh"
+cp "$SB1/bin/g++" "$SB8/bin/g++"
+cat > "$SB8/bin/nvcc" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+if [ "${1:-}" = "--version" ]; then echo "Cuda compilation tools, release 12.8, V12.8.0"; exit 0; fi
+d="$(dirname "$0")"
+echo "NVCC_ARGS: $*" >> "$d/nvcc.log"
+out="" src="" mf="" mt="" dep="" split=0 objs=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -DLF_AF3_HEADS_SPLIT=1) split=1 ;;
+    -o) out="$2"; shift ;;
+    -c) src="$2"; shift ;;
+    -M) dep=1; src="$2"; shift ;;
+    -MF) mf="$2"; shift ;;
+    -MT) mt="$2"; shift ;;
+    *.o) objs+=("$1") ;;
+  esac
+  shift
+done
+if [ -n "$mf" ]; then
+  printf '%s : %s\n' "${mt:-$out}" "$src" > "$mf"
+fi
+if [ -n "$dep" ]; then exit 0; fi
+if [ -n "$src" ]; then
+  if [ "${src##*/}" = "${STUB_FAIL:-none}" ]; then exit 1; fi
+  # Record source tag + split mode inside each object so link-time consistency can be checked!
+  printf 'obj=%s split=%s body=%s\n' "${src##*/}" "$split" "$(cat "$src")" > "$out"
+  exit 0
+fi
+# Link step: record linked objects and fail loud if af3.o's split mode mismatches heads_driver_tu.o!
+has_heads=0; af3_split=""
+for o in "${objs[@]}"; do
+  case "${o##*/}" in
+    cf-af3.o) af3_split="$(sed -n 's/^obj=af3\.cu split=\([01]\).*/\1/p' "$o")" ;;
+    cf-af3.heads_driver_tu.o) has_heads=1 ;;
+  esac
+done
+if [ "$af3_split" != "$has_heads" ]; then
+  echo "LINK MISMATCH: af3_split=$af3_split has_heads=$has_heads" >&2
+  exit 1
+fi
+{ for o in "${objs[@]}"; do cat "$o"; done; } > "$out"
+chmod +x "$out"
+EOF
+chmod +x "$SB8/bin/nvcc"
+run8() { : > "$SB8/bin/nvcc.log"; PATH="$SB8/bin:/usr/bin:/bin" bash "$SB8/build.sh" --archs=90a --jobs=8 "$@" af3 >/dev/null 2>&1; }
+
+# Step 1: Cold build (no heads_driver_tu, no -DLF_AF3_HEADS_SPLIT=1, no leftover .o)
+run8 || { echo "FAIL (Test 17b): initial cold build failed" >&2; exit 1; }
+grep -q 'obj=af3.cu split=0 body=// v1' "$SB8/cf-af3" || { echo "FAIL (Test 17b): cold binary wrong" >&2; exit 1; }
+if grep -q 'heads_driver_tu' "$SB8/cf-af3" || [ -e "$SB8/cf-af3.heads_driver_tu.o" ]; then
+  echo "FAIL (Test 17b): cold build unexpectedly compiled/linked heads_driver_tu" >&2; exit 1
+fi
+
+# Step 2: Edit, then --incremental build (enables heads_driver_tu on sm_90a / 8 jobs)
+printf '// v2\n' > "$SB8/af3/src/af3.cu"
+run8 --incremental || { echo "FAIL (Test 17b): cold -> incremental failed" >&2; exit 1; }
+grep -q 'obj=af3.cu split=1 body=// v2' "$SB8/cf-af3" || { echo "FAIL (Test 17b): incremental af3.o missing split=1" >&2; exit 1; }
+grep -q 'obj=heads_driver_tu.cu split=0 body=// heads v1' "$SB8/cf-af3" || { echo "FAIL (Test 17b): incremental missing heads_driver_tu.o" >&2; exit 1; }
+[ -f "$SB8/cf-af3.heads_driver_tu.o" ] && [ -f "$SB8/cf-af3.heads_driver_tu.o.stamp" ] || { echo "FAIL (Test 17b): incremental did not keep heads object/stamp" >&2; exit 1; }
+
+# Step 3: Repeat --incremental (0 compiles)
+run8 --incremental || { echo "FAIL (Test 17b): incremental repeat failed" >&2; exit 1; }
+[ "$(grep -c ' -c ' "$SB8/bin/nvcc.log" || true)" = 0 ] || { echo "FAIL (Test 17b): incremental repeat recompiled" >&2; exit 1; }
+
+# Step 4: Edit, then Cold build while cf-af3.heads_driver_tu.o is still on disk
+printf '// v3\n' > "$SB8/af3/src/af3.cu"
+run8 || { echo "FAIL (Test 17b): incremental -> cold failed" >&2; exit 1; }
+grep -q 'obj=af3.cu split=0 body=// v3' "$SB8/cf-af3" || { echo "FAIL (Test 17b): cold after incremental used stale af3.o" >&2; exit 1; }
+if grep -q 'heads_driver_tu' "$SB8/cf-af3" || [ -e "$SB8/cf-af3.heads_driver_tu.o" ] || [ -e "$SB8/cf-af3.heads_driver_tu.o.stamp" ]; then
+  echo "FAIL (Test 17b): cold after incremental linked or left stale heads_driver_tu" >&2; exit 1
+fi
+
+# Step 5: Cold -> incremental -> failed cold (leaves split=0 af3.o beside heads_driver_tu.o) -> incremental recovers cleanly!
+run8 --incremental || { echo "FAIL (Test 17b): cold -> incremental 2 failed" >&2; exit 1; }
+if STUB_FAIL=side_tu.cu run8; then
+  echo "FAIL (Test 17b): expected simulated cold failure" >&2; exit 1
+fi
+run8 --incremental || { echo "FAIL (Test 17b): incremental recovery after failed cold build failed" >&2; exit 1; }
+grep -q 'obj=af3.cu split=1 body=// v3' "$SB8/cf-af3" || { echo "FAIL (Test 17b): recovery did not rebuild af3.o with split=1" >&2; exit 1; }
+grep -q 'obj=heads_driver_tu.cu' "$SB8/cf-af3" || { echo "FAIL (Test 17b): recovery missing heads_driver_tu.o" >&2; exit 1; }
+
+
 # 18. --incremental preprocessed-text second key (dev/fastcc/preproc_key.py):
 #     unrelated edits reuse the object and refresh the stamp (including newly added #includes),
 #     while real device/host changes, object tampering, --define, toolkit changes, debug/lineinfo,
