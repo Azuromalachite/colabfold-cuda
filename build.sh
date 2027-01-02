@@ -1339,7 +1339,7 @@ for port in "${ports[@]}"; do
         ef2:ef2gemm90_tu.cu|ef2:pass90_tu.cu|ef2:trioutin16_tu.cu)
           [ -z "$omit_h90_attn" ] || continue ;;
         af3:mpfa12_tu.cu|af3:mx8diff12_tu.cu|af3:mx8diff2_12_tu.cu|af3:mx8glu3_12_tu.cu|\
-        af3:mx8gout12_tu.cu|af3:mx8grid12_tu.cu|af3:mx8hyb12_tu.cu|af3:mx8touttin12_tu.cu|\
+        af3:mx8gout12_tu.cu|af3:mx8grid12_tu.cu|af3:mx8grid12_1pbig_tu.cu|af3:mx8grid12_mpfa_tu.cu|af3:mx8hyb12_tu.cu|af3:mx8touttin12_tu.cu|\
         af3:mx8trans12_tu.cu|af3:mx8tri12_tu.cu|af3:mx8triin12_tu.cu|af3:mx8triout12_tu.cu|\
         af3:mx8wide12_tu.cu|\
         af3:dtf16_12_tu.cu|af3:dtf8_12_tu.cu|af3:f8l2_tu.cu|af3:f8wide12_sm12_tu.cu|af3:fg2r64_sm12_tu.cu|af3:fg2r64l2_tu.cu|af3:goutgin12_tu.cu|af3:goutgin8h12_tu.cu|\
@@ -1386,7 +1386,8 @@ for port in "${ports[@]}"; do
       esac
       case "$port:${x##*/}" in
         af3:kshard[89]_tu.cu) heavy+=("$x") ;;
-        *:mx8grid12_tu.cu) shards=("$x" ${shards[@]+"${shards[@]}"}) ;;      # (the longest RTX 50 unit; start right beside the driver)
+        *:mx8grid12_1pbig_tu.cu|*:mx8grid12_tu.cu) shards=("$x" ${shards[@]+"${shards[@]}"}) ;;      # (heavy RTX 50 units; start beside the driver)
+        *:mx8grid12_mpfa_tu.cu) heavy+=("$x") ;;
         *:kshard*_tu.cu) shards+=("$x") ;;
         *:trunk_driver_tu.cu|*:pair_driver_tu.cu|*:heads_driver_tu.cu|*:ofold_driver_tu.cu|*:mx8triin12_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
         *:diffusion_driver_tu.cu) heavy+=("$x") ;;
@@ -1466,7 +1467,9 @@ for port in "${ports[@]}"; do
       for x in ${ordered[@]+"${ordered[@]}"}; do
         s=0
         case "${x##*/}" in
-          mx8grid12_tu.cu) s=70 ;;
+          mx8grid12_1pbig_tu.cu) s=52 ;;
+          mx8grid12_tu.cu) s=25 ;;
+          mx8grid12_mpfa_tu.cu) s=10 ;;
           kshard2_tu.cu) s=60 ;;
           kshard6_tu.cu) s=55 ;;
           kshard7_tu.cu) s=50 ;;
