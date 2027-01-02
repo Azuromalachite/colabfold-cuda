@@ -7854,21 +7854,36 @@ localAtomFlash80W6K(ofoldFlash80::AttnP16 p, int nw) {
 }
 
 LF_OFOLD_FLASH80_INLINE bool probeW6OnDevice() {
-  return ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6) ||
-         (LF_OFOLD_FLASH80_W6 == 2 && ofo::currentDeviceCc() == 89);
+  if (LF_OFOLD_FLASH80_W6 == 0) return false;
+  const int cc = ofo::currentDeviceCc();
+  if (LF_OFOLD_FLASH80_W6 == 2) {
+    return cc == 80 || cc == 86 || cc == 87 ||
+           (LF_OFOLD_ADA_FP8_ELIGIBLE && cc == 89);
+  }
+  return cc >= 80;
 }
 
 LF_OFOLD_FLASH80_INLINE bool useW6FlashNow() {
+  if (LF_OFOLD_FLASH80_W6 == 0) return false;
+  const int cc = ofo::currentDeviceCc();
+  if (LF_OFOLD_FLASH80_W6 == 2) {
+    if (cc == 80 || cc == 86 || cc == 87) return true;
+#if LF_OFOLD_ADA_FP8_ELIGIBLE
+    if (cc == 89) {
 #if defined(LF_OFOLD_FLASH80_TU)
-  const bool rtFp8 = ofo::ofoldRtFp8Active();
+      if (ofo::ofoldRtFp8Active()) return true;
 #else
-  const bool rtFp8 = ofo::useOfoldRuntimeI8();
+      if (ofo::useOfoldRuntimeI8()) return true;
 #endif
-  const bool adaFp8 = (LF_OFOLD_FLASH80_W6 == 2 && ofo::currentDeviceCc() == 89 && rtFp8);
+    }
+#endif
+  } else if (cc >= 80) {
+    return true;
+  }
 #if LF_OFOLD_MOE_LP
-  return ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6) || adaFp8 || (ofo::OFOLD_W6_ATTN && ofo::currentDeviceCc() >= 80);
+  return ofo::OFOLD_W6_ATTN && cc >= 80;
 #else
-  return ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6) || adaFp8;
+  return false;
 #endif
 }
 
@@ -8116,7 +8131,7 @@ LF_OFOLD_FLASH80_INLINE bool readyV2() {
 #endif
   state = ok ? 1 : -1;
 #if LF_OFOLD_FLASH80_W6 && LF_OFOLD_FLASH80_W6_RR2
-  if (state == 1 && ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6)) (void)readyW6RR2();
+  if (state == 1 && probeW6OnDevice()) (void)readyW6RR2();
   if (state == 1 && ofo::currentDeviceCc() >= 80) (void)readyW6RR2_48K();
 #endif
 #else

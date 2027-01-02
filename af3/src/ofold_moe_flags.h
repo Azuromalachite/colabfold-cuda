@@ -6,6 +6,11 @@
 #ifndef LF_OFOLD_MOE120_MX8
 #define LF_OFOLD_MOE120_MX8 0
 #endif
+// 0 off, 1 all eligible devices, 2 Ampere only. Shared so Flash80 TU matches ofold.cuh:1264.
+#ifndef LF_OFOLD_MOE80_W6
+#define LF_OFOLD_MOE80_W6 2
+#endif
+#define LF_OFOLD_ADA_FP8_ELIGIBLE (LF_OFOLD_MOE80_W6 == 1)
 // OFold kernel shard ownership: 0 = ofold_driver_tu.cu, 8 = kshard8_tu.cu (ofold_pairfuse80.cuh),
 // 9 = kshard9_tu.cu (ofold_lin80.cuh + ofold_moe*.cuh). Undefined (standalone consumers) owns all.
 #ifdef LF_OFOLD_SHARD
