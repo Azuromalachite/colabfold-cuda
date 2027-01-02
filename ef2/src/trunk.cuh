@@ -423,6 +423,10 @@ inline const Ef2TriProd8hW* ef2TriProd8hTiles(const std::string& Tn, int C) {
 }
 #endif
 #include "triout8.cuh"
+// (the 128-unit steps of the live hidden units are cf-af3's alone, for Protenix-2: no extra kernels in the programs of this trunk)
+#ifndef LF_LIVE_UNITS_256_GRAN
+#define LF_LIVE_UNITS_256_GRAN 0
+#endif
 #include "pair90.cuh"      // (Hopper: the triangle's input and output kernels and the pair transition on wgmma and TMA)
 #if defined(LF_EF2_MAIN_TU)
 #include "tc5ef2trihost.cuh"
