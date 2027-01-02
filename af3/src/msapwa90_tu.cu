@@ -146,6 +146,9 @@ static inline void ensureAttr16() {
 #if LF_MPWA_STREAM_WS
   CK(cudaFuncSetAttribute(pwa90Stream16WsLongK, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
 #endif
+#if LF_MPWA_STREAM_BM384
+  CK(cudaFuncSetAttribute(pwa90Stream16WsBm384K, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * 4 * 16384 + 128));
+#endif
 #endif
   attrSet = true;
 }
@@ -189,7 +192,13 @@ static inline void launchPwa16(bool useResV, bool use4Wg, int chunks, const PwaP
       const int smemWs = 4 * 3 * 16384 + 128;
       pwa90Stream16WsK<<<(unsigned)(totalTiles < sms16 ? totalTiles : sms16), 384, smemWs, stream>>>(pp, chunks, totalTiles);
     } else {
-#if LF_MPWA_STREAM_WS
+#if LF_MPWA_STREAM_BM384
+      static const int sms16B = [] { int dev = 0, s = 132; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+      const int it3 = (n + 383) / 384;
+      const int totalTiles = pp.heads * it3 * nsg;
+      const int smemWs = 3 * 4 * 16384 + 128;
+      pwa90Stream16WsBm384K<<<(unsigned)(totalTiles < sms16B ? totalTiles : sms16B), 512, smemWs, stream>>>(pp, chunks, totalTiles);
+#elif LF_MPWA_STREAM_WS
       static const int sms16L = [] { int dev = 0, s = 132; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
       const int it2 = (n + 255) / 256;
       const int totalTiles = pp.heads * it2 * nsg;
