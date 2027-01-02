@@ -3264,25 +3264,25 @@ inline void zeroPlanePad(half* x, int L, int Lp, int C) {
 // 5.8-7.7 GiB of a 40 GB A100 free, where 5.1 GiB (every big-input path) and 8.9 (the whole forms) both folded; and
 // a private one given back inside the capture could not be made again. False where the card cannot hold them all at
 // once: the passes run eagerly, giving back as they go
-inline bool sizeScratchForCapture() {
+inline bool sizeScratchForCapture(bool (*allReady)(bool) = nullptr) {
   std::vector<std::pair<void*, size_t>*> restored;
+  bool ok = true;
   for (auto& [name, most] : SCRATCH_ASKED) {
     auto it = SCRATCH.find(name);
     if (it != SCRATCH.end() && it->second.second >= most) continue;
     const bool wasEmpty = it == SCRATCH.end() || !it->second.first;
-    if (!scratchNamed<char>(name, most, false)) {
-      // Eager stages can give these buffers back between uses. Leave their previously empty
-      // slots available to the first eager stage when the whole capture cannot fit.
-      if (!restored.empty()) {
-        CK(lfDeviceSynchronize()); ++SCRATCH_RELEASES; ++MEM_GEN;
-        for (auto* entry : restored) { scratchFree(entry->first); *entry = {nullptr, 0}; }
-        pages::keepCardFree();
-      }
-      return false;
-    }
+    if (!scratchNamed<char>(name, most, false)) { ok = false; break; }
     if (wasEmpty) restored.push_back(&SCRATCH.at(name));
   }
-  return true;
+  // Every shard votes even after a local failure. If a peer cannot capture,
+  // give back the previously empty slots on the ranks that could, too.
+  if (allReady) ok = allReady(ok);
+  if (!ok && !restored.empty()) {
+    CK(lfDeviceSynchronize()); ++SCRATCH_RELEASES; ++MEM_GEN;
+    for (auto* entry : restored) { scratchFree(entry->first); *entry = {nullptr, 0}; }
+    pages::keepCardFree();
+  }
+  return ok;
 }
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
 #ifndef LF_SCRIBBLE_PATTERN

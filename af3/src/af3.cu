@@ -3318,7 +3318,7 @@ static int foldMain(int argc, char** argv) {
       // the ranks have a GPU each; a rank's kernels are an eighth as long, so the launches are a larger share)
       const bool shardGraph = sharded(t);
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
-      if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
+      bool skipGraph = !(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
 #if LF_FL_SP_QK && LF_FL_SP_PASSES != 0
           (qkJob && !trunkGraph && pass == lastPass) ||
 #endif
@@ -3350,7 +3350,18 @@ static int foldMain(int argc, char** argv) {
           // instantiation below - ~8 ms of host time that left the GPU idle after one. OpenBind-0 on an H100 at 200
           // tokens: trunk 119.4 -> 116.7 ms, same bytes; from ~300 tokens one pass already hides it)
           (!trunkGraph && pass < 3 && lastPass >= 7 && t.n >= 192 && t.n < 256) ||
-          (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
+          (!trunkGraph && !recycledEagerly);
+      if (!trunkGraph && !graphRefused) {
+        // Agree on this pass before sizing. Some skip conditions query the local
+        // device. A failed allocation then keeps every shard eager for the job.
+        bool (*allReady)(bool) = nullptr;
+        if (shardGraph) {
+          allReady = [](bool ok) { return mg::minOverRanks(ok ? 1u : 0u) != 0; };
+          skipGraph = !allReady(!skipGraph);
+        }
+        if (!skipGraph) graphRefused = !sizeScratchForCapture(allReady);
+      }
+      if (skipGraph || graphRefused) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;
       }
