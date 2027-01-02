@@ -295,7 +295,7 @@ inK8(const float* __restrict__ msa, const half* __restrict__ lnIn,
 #pragma unroll
     for (int c = 0; c < CH; ++c) { sum += xv[c]; ss += xv[c] * xv[c]; }
     sum += __shfl_xor_sync(~0u, sum, 1); ss += __shfl_xor_sync(~0u, ss, 1);
-    const float mean = sum / (float)CM8, inv = ok ? rsqrtf(ss / (float)CM8 - mean * mean + 1e-5f) : 0.f;
+    const float mean = sum / (float)CM8, v = ss / (float)CM8 - mean * mean + 1e-5f, inv = ok ? rsqrtf(v <= 0.f ? 1e-5f : v) : 0.f;
     half2* y = reinterpret_cast<half2*>(As + lr * LDA8 + hf * CH * 2);
 #pragma unroll
     for (int c = 0; c < CH; c += 2) {

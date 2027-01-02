@@ -63,7 +63,7 @@ __global__ void rect2CenterNormK(const float* prod, half* out, size_t q0, size_t
   if (ty == 0) {
     float a = 0, b = 0;
     for (int k = 0; k < 8; ++k) { a += ps[k][tx]; b += pss[k][tx]; }
-    float mu = a / C; mean[tx] = mu; inv[tx] = rsqrtf(b / C - mu * mu + 1e-5f);
+    float mu = a / C; mean[tx] = mu; float v = b / C - mu * mu + 1e-5f; inv[tx] = rsqrtf(v <= 0.f ? 1e-5f : v);
   }
   __syncthreads();
   for (int ry = ty; ry < 32; ry += 8) {
