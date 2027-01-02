@@ -32,9 +32,18 @@ static inline void ensureAttr8() {
   CK(cudaFuncSetAttribute(pwa90StreamK,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemStream));
 #if LF_MPWA_WS
 #if LF_MPWA_RESV_128
+#if LF_MPWA_RESV8_11
+  CK(cudaFuncSetAttribute(pwa90ResVWs_K<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 10 * 16384 + 128));
+  CK(cudaFuncSetAttribute(pwa90ResVWs_K<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * 16384 + 11 * 16384 + 128));
+#else
   CK(cudaFuncSetAttribute(pwa90ResVWs_K, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 10 * 16384 + 128));
+#endif
+#else
+#if LF_MPWA_RESV8_11
+  CK(cudaFuncSetAttribute(pwa90ResVWs_K<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 8 * 16384 + 128));
 #else
   CK(cudaFuncSetAttribute(pwa90ResVWs_K, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 8 * 16384 + 128));
+#endif
 #endif
 #if LF_MPWA_STREAM_WS
   CK(cudaFuncSetAttribute(pwa90Stream8WsK, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
@@ -65,8 +74,21 @@ static inline void launchPwa8(bool useResV, int chunks, const PwaParams& pp,
   const int nsg = (sc + 3) / 4;
   if (useResV) {
 #if LF_MPWA_WS
+#if LF_MPWA_RESV8_11 && LF_MPWA_RESV_128
+    if (chunks == 11) {
+      const int smemWs3 = 3 * 16384 + chunks * 16384 + 128;
+      pwa90ResVWs_K<3><<<(unsigned)(pp.heads * nsg), 384, smemWs3, stream>>>(pp, chunks);
+    } else {
+      const int smemWs = 4 * 16384 + chunks * 16384 + 128;
+      pwa90ResVWs_K<4><<<(unsigned)(pp.heads * nsg), 384, smemWs, stream>>>(pp, chunks);
+    }
+#elif LF_MPWA_RESV8_11
+    const int smemWs = 4 * 16384 + chunks * 16384 + 128;
+    pwa90ResVWs_K<4><<<(unsigned)(pp.heads * nsg), 384, smemWs, stream>>>(pp, chunks);
+#else
     const int smemWs = 4 * 16384 + chunks * 16384 + 128;
     pwa90ResVWs_K<<<(unsigned)(pp.heads * nsg), 384, smemWs, stream>>>(pp, chunks);
+#endif
 #else
     const int smemPwa = 2 * 16384 + chunks * 16384 + 64;
     pwa90ResV_K<<<(unsigned)(pp.heads * nsg), 256, smemPwa, stream>>>(pp, chunks);
