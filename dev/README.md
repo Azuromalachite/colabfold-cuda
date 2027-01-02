@@ -570,7 +570,14 @@ distinction that matters is between zero and small.
 minimal case is two rows, `(s,R,P) = (2,10,9)` and `(-2,9,10)`: at `s=0` both flip, the
 producer-last count stays `1/2`, and a net-based check reports the schedule as stable when it is
 the opposite. Real data hides milder versions -- at 800 tokens the net movement is 21 and the
-true movement is 25, being 23 one way and 2 the other. Those
+true movement is 25, being 23 one way and 2 the other.
+
+**Classify three ways, never with a strict `>`.** An exact tie is its own outcome, and folding
+it into one side invents reversals that never happened. Ties arise independently at each
+schedule -- `o + p == r` as launched, `p == r` at zero offset -- so both need counting. KITE's
+case is four rows, `(1,10,10)`, `(-1,9,10)`, `(-1,10,10)`, `(1,10,9)`: two tie as launched, two
+tie at `s=0`, and no pair strictly reverses. Under a strict comparison the probe reported one
+reversal in each direction, both of them phantoms. Those
 positions are also the ones a scheduling change moves, so a split change that improves the
 producer while shifting the launch offset can look like a win in the producer's column while
 making the real critical side worse.

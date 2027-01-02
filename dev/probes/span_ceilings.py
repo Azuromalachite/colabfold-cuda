@@ -139,21 +139,39 @@ def main():
         # The offsets, not the durations, can be what keeps a side off the critical path.
         # A scheduling change perturbs s, so a result that depends on it is fragile.
         #
+        # Classify each row three ways at both schedules, never with a strict >: an exact tie
+        # is its own outcome, and folding it into one side invents reversals that did not
+        # happen.  Ties arise on either side independently -- o + p == r as launched, p == r
+        # at zero offset -- so both need counting.
+        #
         # Count the flips per row, never the net: a group can hold as many producer->reader
         # as reader->producer and leave the totals identical while every pair changed sides.
-        # (Found by KITE: rows (s,R,P) = (2,10,9) and (-2,9,10) flip both ways at s=0 and
-        # keep a producer-last count of 1/2.)
+        #
+        # (Both found by KITE: rows (s,R,P) = (2,10,9) and (-2,9,10) flip both ways at s=0
+        # and keep a producer-last count of 1/2; rows (1,10,10), (-1,9,10), (-1,10,10),
+        # (1,10,9) hold two ties as launched and two at zero offset, with no strict
+        # reversal between them.)
+        def side(last, other):
+            return "tie" if last == other else ("producer" if last > other else "reader")
+
         n = len(parsed)
-        now = sum(1 for _, o, r, p in parsed if o + p > r)
-        at0 = sum(1 for _, o, r, p in parsed if p > r)
-        p2r = sum(1 for _, o, r, p in parsed if (o + p > r) and not (p > r))
-        r2p = sum(1 for _, o, r, p in parsed if not (o + p > r) and (p > r))
-        ties = sum(1 for _, o, r, p in parsed if p == r)
+        pairs = [(side(o + p, r), side(p, r)) for _, o, r, p in parsed]
+        now = sum(1 for a_, _ in pairs if a_ == "producer")
+        at0 = sum(1 for _, b_ in pairs if b_ == "producer")
+        p2r = sum(1 for a_, b_ in pairs if a_ == "producer" and b_ == "reader")
+        r2p = sum(1 for a_, b_ in pairs if a_ == "reader" and b_ == "producer")
+        tie_now = sum(1 for a_, _ in pairs if a_ == "tie")
+        tie_at0 = sum(1 for _, b_ in pairs if b_ == "tie")
         print(f"\nFragility: producer finishes last in {now}/{n} ({now/n*100:.0f}%) as launched, "
               f"{at0}/{n} ({at0/n*100:.0f}%) if every offset were zero.")
-        print(f"  Sides that change at s=0: {p2r + r2p}/{n} "
+        extra = []
+        if tie_now:
+            extra.append(f"{tie_now} tied as launched")
+        if tie_at0:
+            extra.append(f"{tie_at0} tied at s=0")
+        print(f"  Strict reversals at s=0: {p2r + r2p}/{n} "
               f"({p2r} producer->reader, {r2p} reader->producer"
-              f"{f', {ties} tied at s=0' if ties else ''}).")
+              f"{'; ' + ', '.join(extra) if extra else ''}).")
         moved = (p2r + r2p) / n * 100
         print("  The limiting side is set by launch order, not by the durations."
               if moved >= 20 else
