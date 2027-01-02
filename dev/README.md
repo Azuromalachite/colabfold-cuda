@@ -524,16 +524,25 @@ actually longer, and the side worth shortening flips as it crosses 1:
 1400      1988275        1975651   1.006   73%     108    24
 ```
 
-On this workload `r/p` crosses 1.0 between 1,200 and 1,400 while the CTA counts move in opposite
-directions -- the reader gains (85 to 108), the producer loses (47 to 24). That single crossing
-accounts for three things that look separate: the producer's ceiling collapsing to 1.0% at
+In the C434 trace `r/p` crosses 1.0 between 1,200 and 1,400 while the CTA counts move in
+opposite directions -- the reader gains (85 to 108), the producer loses (47 to 24).
+
+**The crossing belongs to the trace, not to the token count** (ORBIT). Those rows are the
+106/26 split that C434 happened to use; a different split moves the crossing with it, so read
+the table as "at this split" and re-measure rather than carrying the token numbers across. The
+1,200 row sits below the trend for the same reason and not by accident: `R > P` there only at
+position 2, in every retained pass, with per-pass `median(R)/median(P)` of 0.972-0.978 against
+0.991-0.996 and 1.002-1.037 either side.
+
+Within one trace, that single crossing accounts for three things that look separate: the producer's ceiling collapsing to 1.0% at
 1,400, the limiting side flipping when the offsets are removed, and the span's non-overlap
 ceasing to equal the launch offset. It also says the split is doing its job, holding the two
 within 10% of parity everywhere, which is what you want when the span is a `max`.
 
 The practical consequence is uncomfortable: **at and past the crossover a producer-only change
 is pushing on the side that is already shorter**, so the size where a split change is most
-tempting is the size where one-sided work pays least.
+tempting is the size where one-sided work pays least. Find the crossing for the split you are
+actually running; the number is cheap to compute and does not transfer.
 
 `--fragility` asks the related question: would the same side finish last if every launch offset
 were zero? It separates two cases that look identical in the ceiling table:
