@@ -1511,9 +1511,13 @@ LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float al
     // the plan holds the batch, its stride and the two element types: one layout served all four
     // descriptors while they were all bf16, and cannot express a product of another type
     static LF_TLS std::map<std::tuple<int, bool, int, size_t, int, int>, Plan> plans;
-    if (!lt) CB(cublasLtCreate(&lt));
+    if (!lt) {
+      CaptureRelaxed scope;
+      CB(cublasLtCreate(&lt));
+    }
     auto it = plans.find({np, outgoing, C, cs, (int)abd, (int)cd});
     if (it == plans.end()) {
+      CaptureRelaxed scope;
       // (the key needs no planAll: inside the window both take the 128x128 candidate, outside only planAll plans)
       Plan pl{}; 
       CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));

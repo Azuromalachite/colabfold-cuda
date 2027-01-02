@@ -5996,11 +5996,22 @@ inline int diffusionBiasStrideE8(int n) { return ((n + 63) / 64) * 64; }
 #if LF_BIAS_STRIDE32_SM89 < 0 || LF_BIAS_STRIDE32_SM89 > 1
 #error "LF_BIAS_STRIDE32_SM89 must be 0 or 1"
 #endif
+// Align sm_80 cached diffusion bias rows to 32 bytes (16 halfs = 1 L2 sector) so odd-8 lengths
+// (e.g. 257->272, 385->400, 515->528, 769->784, 1025->1040) stay 32B-aligned without padding 400.
+#ifndef LF_BIAS_STRIDE16_SM80
+#define LF_BIAS_STRIDE16_SM80 1
+#endif
+#if LF_BIAS_STRIDE16_SM80 < 0 || LF_BIAS_STRIDE16_SM80 > 1
+#error "LF_BIAS_STRIDE16_SM80 must be 0 or 1"
+#endif
 inline int diffusionBiasStride(int n, int heads) {
   static const int mode = 1;
   const bool aligned = hopperKernels() && heads == 16 && (mode == 1 ? (n <= 4096) : (mode == 2 ? (n > 576 && n <= 4096) : false));
 #if LF_BIAS_STRIDE32_SM89
   if (!aligned && ccOf() == 89 && n <= 4096) return (n + 31) / 32 * 32;
+#endif
+#if LF_BIAS_STRIDE16_SM80
+  if (!aligned && ccOf() == 80 && n <= 4096) return (n + 15) / 16 * 16;
 #endif
   return aligned ? ((n + 31) / 32 * 32) : ((n + 7) / 8 * 8);
 }

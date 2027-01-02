@@ -3602,13 +3602,19 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           bool liveProd80 = false;
           int inputPlanes = 0;      // 0: triInGemm's own count
 #if LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86
+// Allow SM80 live-product pruning under ordinary --approx unless an opt-in approximate contraction kernel is compiled in.
+#ifndef LF_TRI_LIVE_PROD_SM80_APPROX
+#define LF_TRI_LIVE_PROD_SM80_APPROX 1
+#endif
+#if LF_TRI_LIVE_PROD_SM80_APPROX != 0 && LF_TRI_LIVE_PROD_SM80_APPROX != 1
+#error "LF_TRI_LIVE_PROD_SM80_APPROX must be 0 or 1"
+#endif
           if constexpr (CC == 256 || CC == 320 || CC == 384 || CC == 448 || CC == 512) {
-            // SM80 stays exact only. On SM86 allow the ordinary approximate
-            // modes unless another product can run before the checked plan.
-            bool useLive = (LF_TRI_LIVE_PROD_SM80 && ccOf() == 80 && !lfmath::allowApprox()) ||
+            // Allow the ordinary approximate modes on SM80/SM86 unless another approximate product can run before the checked plan.
+            bool useLive = (LF_TRI_LIVE_PROD_SM80 && ccOf() == 80 && (LF_TRI_LIVE_PROD_SM80_APPROX || !lfmath::allowApprox())) ||
                            (LF_TRI_LIVE_PROD_SM86 && ccOf() == 86);
-#if LF_TRI_LIVE_PROD_SM86 && (LF_TRI_CHROUTE_Q4 || LF_TRI_QUAD || LF_TRI_PURE32_I8 || LF_TRI_MX_I4 || \
-                              LF_TRI_MX_RHAD64_I8 || LF_TRI_HAD64_I8 || LF_TRI_BEAN80)
+#if (LF_TRI_LIVE_PROD_SM80 || LF_TRI_LIVE_PROD_SM86) && (LF_TRI_CHROUTE_Q4 || LF_TRI_QUAD || LF_TRI_PURE32_I8 || LF_TRI_MX_I4 || \
+                                                         LF_TRI_MX_RHAD64_I8 || LF_TRI_HAD64_I8 || LF_TRI_BEAN80)
             if (useLive && lfmath::allowApprox()) useLive = false;
 #endif
             if (products == K && C == CC && K > 0 && K < C && (K % 64 == 0) && useLive && bf16Kernels()) {
@@ -7785,6 +7791,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       R = std::max<size_t>(R, std::min<size_t>(n, levR));
     }
 #endif
+    // Inside CUDA Graph capture, keep R at least as large as the Pass-0 scratch already held in SCRATCH
+    // so a transient free-VRAM dip cannot shrink R and introduce an unallocated grid.out16 buffer.
+    if (capturingNow() && LF_GRID_DIRECT && directOut && !SCRATCH_NS && spWidePerRow == 0 && !wide8 && !mpfaWhole && R < maxR && n > 0) {
+      auto heldCap = [&](const char* k) -> size_t {
+        auto it = SCRATCH.find(k);
+        return (it != SCRATCH.end() && it->second.first) ? it->second.second : 0;
+      };
+      const size_t qB = heldCap("grid.qkvg"), gB = heldCap("grid.gathered");
+      const size_t qElem = (size_t)4 * Wd * sizeof(T), gElem = (size_t)Wd * sizeof(T);
+      if (qB >= (size_t)128 * qElem && gB > 0) {
+        size_t hR = std::min((qB / qElem - 128) / (size_t)n, (gB / gElem) / (size_t)n);
+        if (needAct) hR = std::min(hR, (heldCap("grid.act") / ((size_t)C * sizeof(T))) / (size_t)n);
+        if (hR > R) R = std::min(maxR, hR);
+      }
+    }
     // (small-R fallback: if every chunk is below minDirectRows, every chunk allocates grid.out16; re-budget with out16)
     if (LF_GRID_DIRECT && directOut && R < minDirectRows) {
       const size_t perRowFb = perRowDirect + (size_t)n * C * sizeof(T) + spWidePerRow;

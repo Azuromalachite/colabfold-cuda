@@ -49,6 +49,7 @@ template __global__ void diffi8::diffI8K<128, 64, 4, 1, 4, false, 2>(signed char
 template __global__ void diffi8::diffI8K<128, 64, 4, 1, 4, false, 3>(signed char const*, float const*, signed char const*, float const*, __half*, int, int, int, int, float, unsigned int*);
 template __global__ void diffi8::diffI8K<64, 64, 2, 2, 4, false, 3>(signed char const*, float const*, signed char const*, float const*, __half*, int, int, int, int, float, unsigned int*);
 template __global__ void diffi8::diffI8K<64, 64, 2, 2, 4, false, 4>(signed char const*, float const*, signed char const*, float const*, __half*, int, int, int, int, float, unsigned int*);
+template __global__ void diffi8::diffI8K<96, 128, 2, 2, 3, true, 3>(signed char const*, float const*, signed char const*, float const*, __half*, int, int, int, int, float, unsigned int*);
 template __global__ void diffi8::diffI8Swiglu3K<128, 96, 4, 1, 3, 2>(signed char const*, float const*, signed char const*, float const*, __half*, int, int, int, int, unsigned int*);
 template __global__ void diffi8::diffI8Swiglu3K<128, 96, 4, 1, 4, 2>(signed char const*, float const*, signed char const*, float const*, __half*, int, int, int, int, unsigned int*);
 template __global__ void diffi8::packWeightI8K<false>(__half const*, signed char*, float*, int, int, int);
