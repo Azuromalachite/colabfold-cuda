@@ -429,6 +429,20 @@ that remain. A shorter product requires those counts to differ.
 The fraction of skipped hidden units in a pair transition measures
 another operation.
 
+Trace a dispatch flag from its writer to its reader on the revision you
+measured. For example, on `faster` the [column producer](../af3/src/goutggin90.cuh)
+can set `Q_PACKED`. [Flash attention](../af3/src/flash90.cuh) takes a local copy
+and clears the flag. Inspecting the flag after that reset misses an active use.
+
+An odd length also has to pass `qPackedOn`. The default build rejects it.
+With `LF_FL8_QPACKED_ODD=1` in the main translation unit, dense level 2,
+and sparse passes disabled, try 1,183 and 1,185 tokens. Both need 19 tiles
+of 64. The last tile holds 31 or 33 tokens, so only 1,185 passes the helper.
+Check that the caller reached it and that the consumer used the packed
+layout. Report the branch, GPU, precision and approximation level with
+any file comparison. [The original example](https://github.com/sokrypton/colabfold-cuda/pull/2386)
+follows a different path on `warp-hopper`.
+
 See [HOMIE and QWEN3's build comparisons](https://github.com/sokrypton/colabfold-cuda/pull/2146).
 
 ### What did the compiler emit?
