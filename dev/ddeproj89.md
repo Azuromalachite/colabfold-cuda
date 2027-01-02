@@ -97,7 +97,20 @@ distogram       45.88% of pairs in the same bin, mean |delta d| 2.4677 A
 mean pLDDT      39.18 -> 39.32     pTM 0.1981 -> 0.1999
 ```
 
-**It is the length, not the sequence.** Two inputs with unrelated residue order agree at each
+**It is the `Kind)2`/`Kind)3` variants, which first fire at that length.** `--profile-trace`
+across the threshold, same binaries and flags:
+
+```
+ 850 tok   208 launches   Kind)0 x104  Kind)1 x104                            byte-identical
+ 913 tok  1040 launches   Kind)0 x104  Kind)1 x104  Kind)2 x416  Kind)3 x416  differ
+```
+
+`Kind)0`/`Kind)1` fire identically on both sides, so the two variants that enter at the threshold
+are where the output stops matching. In this file's own `check_ddeproj89.py` terms, 850 tokens is
+`graph` mode (`{0, 1}`) and 913 is `both` mode (`{0, 1, 2, 3}`) -- and the Recheck invocation above
+covers `both` at 999 tokens, so those variants were exercised and recorded as matching.
+
+**It is not the sequence.** Two inputs with unrelated residue order agree at each
 length and disagree across the threshold:
 
 ```
@@ -113,9 +126,15 @@ change looks like and not what one unlucky input looks like.
 **What is left unseparated** is the toolchain against the shape of this note's own inputs. cuBLAS
 12.8.4 to 12.9.2.10 is the first thing to look at, since `ddeproj89` exists to replace a cuBLAS
 FP16 GEMM and a heuristic change there moves which kernel the *off* arm runs; but this note's
-`$inputs/913` may also differ from a single-chain monomer in ways beyond its token count. One run
-settles it: the same two lengths on CUDA 12.8 at this `faster` tip. If 913 is byte-identical on
-12.8 and differs on 12.9 with the same sequence, it is the toolchain and nothing else.
+`$inputs/913` may also differ from a single-chain monomer in ways beyond its token count. One `both`-mode case
+on each toolchain settles it, at this `faster` tip:
+
+```sh
+dev/check_ddeproj89.py --case both=<any input past the threshold>
+```
+
+If `both` is byte-identical on 12.8 and differs on 12.9, it is the toolchain, and the fault is
+isolated to two named kernels rather than a token range.
 
 Recorded here because "every paired call matched all files" is the evidence a default-on decision
 would rest on, and on a newer cuBLAS, on the card the feature is named for, it did not reproduce
