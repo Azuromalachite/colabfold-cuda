@@ -5331,10 +5331,10 @@ inline int gridBiasStride(int n) {
 #error "LF_GRID_LINES_CHUNK_SM12 must be 0 or 1"
 #endif
 #ifndef LF_GRID_LINES_COMPACT_SM12
-#define LF_GRID_LINES_COMPACT_SM12 1
+#define LF_GRID_LINES_COMPACT_SM12 1  // 1: cards with 170 SMs and more (checked on 188). 2: smaller ones and the GB10 too, not run there yet.
 #endif
-#if LF_GRID_LINES_COMPACT_SM12 != 0 && LF_GRID_LINES_COMPACT_SM12 != 1
-#error "LF_GRID_LINES_COMPACT_SM12 must be 0 or 1"
+#if LF_GRID_LINES_COMPACT_SM12 < 0 || LF_GRID_LINES_COMPACT_SM12 > 2
+#error "LF_GRID_LINES_COMPACT_SM12 must be 0, 1 or 2"
 #endif
 #ifndef LF_GRID_LEAN_ALIGNED
 #define LF_GRID_LEAN_ALIGNED 0
@@ -5935,6 +5935,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const bool linesLoSm12 = (ccOf() == 120 || (LF_GRID_Q8_SM121 && ccOf() == 121)) && gemm16Sms() < 114;
       const bool compactLinesBase =
           f8 && PAIR16 && C == 128 && Wd == 128 && heads == 4 && D == 32 &&
+          (gemm16Sms() >= 170 || LF_GRID_LINES_COMPACT_SM12 == 2) &&
           !tc5a::ready() && !approxGrid && gridQ8Built() &&
           !stripActive && !g128I8 && !RESIDUAL_INTO && !mg::splitting(pair) &&
           (!fusedGin || fusedColGin12) &&
