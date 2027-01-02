@@ -3247,8 +3247,6 @@ inline bool flashGrid2R64_40kRun(const half* qkvg, const half* bias, int stride,
   if ((rowStride % 8) != 0 || (posStride % 8) != 0 || (outRowStride % 8) != 0 || (outPosStride % 8) != 0) return false;
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
   constexpr int BYTES = 40960;
-  // the last key tile holds ((n - 1) % 64) + 1 keys, so this many of its 16-key groups hold one (LF_FG2R64_TAIL 0: always all four)
-  const int ng = LF_FG2R64_TAIL ? ((((n - 1) % 64) + 1 + 15) >> 4) : 4;
   const int runHeads =
 #if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
       deadqk::activeHeads(heads);
@@ -3269,9 +3267,15 @@ inline bool flashGrid2R64_40kRun(const half* qkvg, const half* bias, int stride,
     }
     return true;
   };
-  if (ng <= 1) return go(std::integral_constant<int, 1>{});
-  if (ng == 2) return go(std::integral_constant<int, 2>{});
-  if (ng == 3) return go(std::integral_constant<int, 3>{});
+#if LF_FG2R64_TAIL
+  // For a last tile with 1..64 keys, select 1..4 groups of 16. A new
+  // specialization can decline during graph capture. Give the original
+  // four-group kernel its usual chance before changing the attention path.
+  const int ng = ((n - 1) % 64) / 16 + 1;
+  if (ng == 1 && go(std::integral_constant<int, 1>{})) return true;
+  if (ng == 2 && go(std::integral_constant<int, 2>{})) return true;
+  if (ng == 3 && go(std::integral_constant<int, 3>{})) return true;
+#endif
   return go(std::integral_constant<int, 4>{});
 }
 #endif
