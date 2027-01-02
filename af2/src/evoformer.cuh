@@ -3351,14 +3351,31 @@ inline void State::beginPass(int p, bool allow, int n) {
 }
 }  // namespace af2_prod8
 #endif
+// Use the same budget before taking the whole triangle and before keeping
+// a whole attention grid alongside it. Count the two FP8 inputs, BF16 product
+// and one or two bytes of gate per element on the wide FP8 path.
+inline size_t af2TriangleRoom(int L, int C) {
+  if (FAST && C == 128 && L >= AF2_WIDE_L && fp8Tensor() && af2Wide128() &&
+      fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8))) {
+    const size_t np = (L + 15) / 16 * 16;
+    bool single = f8p::triIn8Applies(C);
+#if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
+    // An adjacent block may arm the second gate after this grid has been sized.
+    if (ccOf() == 89 && PAIR16) single = false;
+#endif
+    return np * np * C * (single ? 5u : 6u);
+  }
+  const size_t np = C == 128 && triPlane16(L) ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8;
+  return 5 * np * np * C * 2;
+}
+
 inline void triangleMultiplication(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
                                    bool outgoing, bool pairOnes, float* dst) {
   size_t pairs = (size_t)L * L;
   std::string T = S + (outgoing ? "triangle_multiplication_outgoing" : "triangle_multiplication_incoming");
   // on a card short of room, in blocks of the output, where the whole form would not fit with room to spare
   if (FAST && shortPair(pairs, C)) {
-    int Lp = (C == 128 && triPlane16(L)) ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
-    if (!roomFor(5 * plane * C * 2, TRI_FAST_HELD)) {
+    if (!roomFor(af2TriangleRoom(L, C), TRI_FAST_HELD)) {
       releaseScratch({ "ftri.", "ftriab." });
       needF32Pair("af2 blocked triangle");
       if (C == 128 && af2Wide128() && L >= AF2_WIDE_L &&
@@ -3504,13 +3521,21 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       using F8 = __nv_fp8_e4m3;
       const int np8 = (L + 15) / 16 * 16; const size_t cs8 = (size_t)np8 * np8;
       F8* a8 = scratch<F8>("ftri.a8", cs8 * C); F8* b8 = scratch<F8>("ftri.b8", cs8 * C);
-      half* t2 = scratch<half>("ftri.t2", cs8 * C);
-      __nv_bfloat16* pb = scratch<__nv_bfloat16>("ftri.pbf", cs8 * C);
-      RectMap rm; rm.T = !outgoing;
-      const size_t smem = triIn256Smem<F8>(128, 8);
       // the e4m3 input kernel writes the gate e4m3 (half the bytes the output kernel - at this card's memory bandwidth
       // on its 1 KB a row - reads back); the f16 kernel's gate stays half
       const bool t28 = f8p::triIn8Applies(C);
+#if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
+      // The fused outgoing call also writes the incoming gate in the second half.
+      const bool twoGates = outgoing ? dst == pair && af2_pair_ada::FUSE_TIN.want && af2_pair_ada::FUSE_TIN.L == L
+                                     : af2_pair_ada::FUSE_TIN.done;
+#else
+      constexpr bool twoGates = false;
+#endif
+      half* t2 = t28 && !twoGates ? reinterpret_cast<half*>(scratch<F8>("ftri.t2", cs8 * C))
+                                 : scratch<half>("ftri.t2", cs8 * C);
+      __nv_bfloat16* pb = scratch<__nv_bfloat16>("ftri.pbf", cs8 * C);
+      RectMap rm; rm.T = !outgoing;
+      const size_t smem = triIn256Smem<F8>(128, 8);
 #if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
       const bool skipTinAda = !outgoing && af2_pair_ada::FUSE_TIN.done &&
                               af2_pair_ada::FUSE_TIN.aIn == a8 && af2_pair_ada::FUSE_TIN.bIn == b8 &&
@@ -4167,11 +4192,10 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   // hold counted, so each pass decides alike) - not below a fixed 32nd of the card: at 1,566 residues
   // 17.43 -> 16.43 s, at 2,088 35.80 -> 34.19 s (peak 7.9 -> 10.7 and 12.0 -> 17.1 GB on 40 GB); the
   // chunked form only where the memory is not there (roomFor).
-  // 🔴 The room asked for includes the triangle multiplication's whole form (five planes): these buffers
+  // 🔴 The room asked for includes the triangle multiplication's whole form. These buffers
   // stay held while it runs, and starved of them it blocks - at 2,610 residues the one-pass grid took the
   // memory and the fold went 63.7 -> 104.4 s
-  int triLp = (C == 128 && triPlane16(L)) ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8;
-  size_t triPlane = (size_t)triLp * triLp;
+  const size_t triRoomBytes = af2TriangleRoom(L, C);
 #if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
   const bool af2SpPairWant =
       af2sp::foldActive() &&
@@ -4184,12 +4208,12 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #if defined(LF_AF2_SP80) && LF_AF2_SP80
   if (fusedRowGin || fusedColGin || fusedRowGin80 || fusedColGin80 ||
       (!(af2sp80::forceChunk() && af2sp80::isPassActive()) &&
-       roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + 5 * triPlane * C * 2,
-               {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"}))) {
+       roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + triRoomBytes,
+               {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"}))) {
 #else
   if (fusedRowGin || fusedColGin || fusedRowGin80 || fusedColGin80 ||
-      roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + 5 * triPlane * C * 2,
-              {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"})) {
+      roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + triRoomBytes,
+              {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"})) {
 #endif
 #if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
     if (!fusedRowGin && !fusedColGin && !fusedRowGin80 && !fusedColGin80 && !FLASH_QHI &&
