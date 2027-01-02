@@ -1496,13 +1496,15 @@ bool readyRR6() {
   cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
   const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
   if (!swapped) (void)cudaGetLastError();
-  int dev = 0, maj = 0, min = 0, maxSmem = 0;
+  int dev = 0, maj = 0, min = 0, maxSmem = 0, sms = 0;
   bool ok = false;
   if (cudaGetDevice(&dev) == cudaSuccess &&
       cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
       cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
       cudaDeviceGetAttribute(&maxSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
-      maj == 12 && min == 0 && maxSmem >= (int)SMEM_RR6) {
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+      maj == 12 && min == 0 && maxSmem >= (int)SMEM_RR6 &&
+      (LF_F8L128_RR6_SM12 != 2 || sms == 170 || sms == 188)) {
     const size_t limit = (size_t)maxSmem;
     ok = prepKernelRR6((const void*)flash8L128RR6Sm12K<false, true,  true>,  limit) &&
          prepKernelRR6((const void*)flash8L128RR6Sm12K<true,  true,  true>,  limit) &&

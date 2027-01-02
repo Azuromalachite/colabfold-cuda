@@ -68,9 +68,27 @@ inline void flash8L128RR4Sm12Warm() {
 }
 #endif
 #if LF_F8L128_RR6_SM12
+inline int flash8L128RR6ActiveSms() {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  static std::atomic<int> sms[64] = {};
+  int n = sms[dev].load(std::memory_order_acquire);
+  if (n > 0) return n;
+  if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  sms[dev].store(n, std::memory_order_release);
+  return n;
+}
 inline bool flash8L128RR6Sm12Ready() {
   if (ccOf() != 120 || !fitsSmem(f8l128::SMEM_RR6)) return false;
-  if (LF_F8L128_RR6_SM12 == 2 && gemm16Sms() != 188) return false;
+  const int sms = flash8L128RR6ActiveSms();
+  if (sms <= 0) return false;
+  if (LF_F8L128_RR6_SM12 == 2 && sms != 170 && sms != 188) return false;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
     (void)cudaGetLastError();
@@ -95,9 +113,10 @@ inline bool flash8L128Sm12Try(bool lines, bool spec, bool nogate, const half* qk
   if (((uintptr_t)qkvg | (uintptr_t)K8 | (uintptr_t)Vt8 | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
 #if LF_F8L128_RR6_SM12
   if (n >= LF_F8L128_RR6_MIN_N) {
+    const int sms = flash8L128RR6ActiveSms();
     const size_t blksRR6 = (size_t)((n + f8l128::BQ - 1) / f8l128::BQ) *
                            ((rows + f8l128::RR6 - 1) / f8l128::RR6) * (size_t)heads;
-    if (blksRR6 >= (size_t)4 * (size_t)gemm16Sms() && flash8L128RR6Sm12Ready()) {
+    if (sms > 0 && blksRR6 >= (size_t)4 * (size_t)sms && flash8L128RR6Sm12Ready()) {
       if (lines) f8l128::launchLinesRR6(spec, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw, STREAM);
       else       f8l128::launchGridRR6(spec, nogate, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw, qgPack, STREAM);
       CK(cudaGetLastError());

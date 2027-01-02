@@ -17,9 +17,9 @@
 #ifndef LF_F8L128_RR4_MIN_N
 #define LF_F8L128_RR4_MIN_N 500
 #endif
-// Six rows per CTA (384 threads, 80 KB shared). RDK's warm comparison
-// on RTX PRO 6000 won at all 11 lengths tested from 993 through 1400.
-// 0 off, 1 opt in on any sm_120, 2 automatic on the measured 188-SM part.
+// Six rows per CTA (384 threads, 80 KB shared). Warm comparisons won from
+// 993 through 1400 on RTX PRO 6000 (188 SMs, RDK) and 993-1400 on RTX 5090 (170 SMs).
+// 0 off, 1 opt in on any sm_120, 2 automatic on the measured 170-SM and 188-SM parts.
 #ifndef LF_F8L128_RR6_SM12
 #define LF_F8L128_RR6_SM12 2
 #endif
