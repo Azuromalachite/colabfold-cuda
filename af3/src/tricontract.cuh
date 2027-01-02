@@ -621,6 +621,16 @@ LF_ONCE_H void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int 
       cublasLtMatrixLayoutDestroy(a1); cublasLtMatrixLayoutDestroy(b1); cublasLtMatrixLayoutDestroy(c1);
       if (pl.ok) for (int i = 0; i < 4; ++i) CB(cublasLtMatmulAlgoCapGetAttribute(&pl.algo, cap[i], &pl.al[i], sizeof(uint32_t), &sz));
       if (tune16 && !lt16) pl.ok = false;
+      const bool keepDesc = pl.ok || tune16
+#if LF_BF16_TRI_SM89_TN1408
+          || pl.tnOk
+#endif
+          ;
+      if (!keepDesc) {
+        CB(cublasLtMatrixLayoutDestroy(pl.la)); CB(cublasLtMatrixLayoutDestroy(pl.lb)); CB(cublasLtMatrixLayoutDestroy(pl.lc));
+        CB(cublasLtMatmulDescDestroy(pl.op));
+        pl.la = pl.lb = pl.lc = nullptr; pl.op = nullptr;
+      }
       it = plans.emplace(key, pl).first;
     }
     const Plan& pl = it->second;
@@ -1103,6 +1113,11 @@ LF_ONCE_H bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, 
             cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
             splitk <= 1) { pl.algo = res[i].algo; pl.ok = true; }
       }
+      if (!pl.ok) {
+        CB(cublasLtMatrixLayoutDestroy(pl.l));
+        CB(cublasLtMatmulDescDestroy(pl.op));
+        pl.l = nullptr; pl.op = nullptr;
+      }
     }
     it = plans.emplace(std::make_tuple(np, ldA, csA, C, wantTile), pl).first;
   }
@@ -1574,6 +1589,11 @@ LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float al
         if (splitk <= 1 && (!window || tile == CUBLASLT_MATMUL_TILE_128x128)) {
           pl.algo = res[i].algo; pl.ok = true;
         }
+      }
+      if (!pl.ok) {
+        CB(cublasLtMatrixLayoutDestroy(pl.l)); CB(cublasLtMatrixLayoutDestroy(pl.lp));
+        CB(cublasLtMatmulDescDestroy(pl.op));
+        pl.l = pl.lp = nullptr; pl.op = nullptr;
       }
       it = plans.emplace(std::make_tuple(np, outgoing, C, cs, (int)abd, (int)cd), pl).first;
     }

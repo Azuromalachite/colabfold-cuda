@@ -3911,6 +3911,11 @@ inline bool pwaWeightedSum(const half* vh, const half* wT, half* oh, int sd, int
           cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) != CUBLAS_STATUS_SUCCESS) continue;
       if (splitk <= 1 && tile == CUBLASLT_MATMUL_TILE_256x64) { pl.algo = res[i].algo; pl.ok = true; }
     }
+    if (!pl.ok) {
+      CB(cublasLtMatrixLayoutDestroy(pl.a)); CB(cublasLtMatrixLayoutDestroy(pl.b)); CB(cublasLtMatrixLayoutDestroy(pl.c));
+      CB(cublasLtMatmulDescDestroy(pl.op));
+      pl.a = pl.b = pl.c = nullptr; pl.op = nullptr;
+    }
     it = plans.emplace(std::make_tuple(sd, n, ldw, heads), pl).first;
   }
   if (!it->second.ok) return false;
