@@ -5112,6 +5112,8 @@ groupedDown80I8W6K(const int8_t* __restrict__ Hb, const float* __restrict__ hbSc
 inline constexpr float ZEROYBH_SCALE = 32768.0f;            // Q15 (2^15, res 3.05e-5, 32x finer than FP16 YbH)
 inline constexpr float ZEROYBH_INV_SCALE = 1.0f / 32768.0f;
 inline constexpr float ZEROYBH_MAX_VAL = 8192.0f;           // 7 * 8192 * 32768 = 1.879e9 < INT32_MAX
+inline constexpr int32_t ZEROYBH_MAX_Q = (int32_t)(ZEROYBH_MAX_VAL * ZEROYBH_SCALE);
+static_assert((int64_t)TOPK * (int64_t)ZEROYBH_MAX_Q <= INT32_MAX, "Q15 int32 atomic headroom");
 
 // Keeps assign80K untouched for moe120_mx8; additionally records routing weight wsel[t] into slotW[s].
 __global__ void __launch_bounds__(128)
@@ -5429,7 +5431,6 @@ groupedDown80I8W6ZeroYbhK(const int8_t* __restrict__ Hb, const float* __restrict
     if (cls == 3u) return v + __int_as_float(0x7fc00000);
     return v;
   };
-  constexpr int32_t ZEROYBH_MAX_Q = (int32_t)(ZEROYBH_MAX_VAL * ZEROYBH_SCALE);
 
 #pragma unroll
   for (int mi = 0; mi < MI; ++mi) {
@@ -6651,6 +6652,7 @@ inline bool ready80() {
       probeKernel80(groupedDown80I8W6K<32, 64, 3, 32, true, false, false>) &&
       probeKernel80(groupedDown80I8W6K<16, 64, 3, 32, true, false, false>) &&
 #if LF_OFOLD_MOE_ZEROYBH
+      (currentDeviceCc() != 89 || (
       probeKernel80(assign80W6ZeroYbhK) &&
       probeKernel80(routeAndPrep80W6K<32, true, true>) &&
       probeKernel80(routeAndPrep80W6K<16, true, true>) &&
@@ -6674,7 +6676,7 @@ inline bool ready80() {
       probeKernel80(groupedDown80I8W6ZeroYbhK<16, 64, 3, 64, true, false>) &&
       probeKernel80(groupedDown80I8W6ZeroYbhK<32, 128, 3, 32, true, false>) &&
       probeKernel80(groupedDown80I8W6ZeroYbhK<32, 64, 3, 32, true, false>) &&
-      probeKernel80(groupedDown80I8W6ZeroYbhK<16, 64, 3, 32, true, false>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<16, 64, 3, 32, true, false>))) &&
 #endif
 #endif
       probeKernel80(routeAndPrep80W6K<32, false>) &&
@@ -6713,8 +6715,9 @@ inline bool ready80() {
       probeKernel80(routeAndPrep80W6HalfK<32, true>) &&
       probeKernel80(routeAndPrep80W6HalfK<16, true>)
 #if LF_OFOLD_MOE_ZEROYBH
-      && probeKernel80(routeAndPrep80W6HalfK<32, true, true>) &&
-      probeKernel80(routeAndPrep80W6HalfK<16, true, true>)
+      && (currentDeviceCc() != 89 || (
+      probeKernel80(routeAndPrep80W6HalfK<32, true, true>) &&
+      probeKernel80(routeAndPrep80W6HalfK<16, true, true>)))
 #endif
       ))
 #endif
@@ -7727,14 +7730,27 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
   const int numGroups = (Hd + grp - 1) / grp;
   const size_t cap = (size_t)192 << 20;
 #if LF_OFOLD_MOE_ZEROYBH
-  if ((C & 15) != 0) return false;
-  const size_t fixed = 8192 + (size_t)(NE + 1) * 128 * (4 + 4 * (size_t)numGroups + (size_t)Hd);
-  const size_t perRow = 4 * (2 * (size_t)TOPK + 1)
-                      + 4 * ((size_t)TOPK + 1 + (size_t)TOPK * (size_t)numGroups + (size_t)TOPK)
-                      + (size_t)(C >> 2)
-                      + ((size_t)C + (size_t)TOPK * (size_t)Hd);
+  // Benchmarked on A100 sm_80 (40 MiB L2): MAXPAGE=12288 regressed trunk +6.0..+6.2% vs W6 YbH.
+  // Restrict runtime dispatch to sm_89 (72 MiB L2); other arches execute the stock W6 YbH path.
+  const bool useZeroYbh = (currentDeviceCc() == 89) && ((C & 15) == 0);
+  size_t fixed = 0, perRow = 0, maxPage = 0;
+  if (useZeroYbh) {
+    fixed = 8192 + (size_t)(NE + 1) * 128 * (8 + 4 * (size_t)numGroups + (size_t)Hd);
+    perRow = 4 * (2 * (size_t)TOPK + 1)
+           + 4 * ((size_t)TOPK + 1 + (size_t)TOPK * (size_t)numGroups + (size_t)TOPK)
+           + (size_t)(C >> 2)
+           + ((size_t)C + (size_t)TOPK * (size_t)Hd);
+    maxPage = (size_t)LF_OFOLD_MOE_ZEROYBH_MAXPAGE;
+  } else {
+    fixed = 8192 + (size_t)(NE + 1) * 128 * (4 + 2 * (size_t)C + 4 * (size_t)numGroups + (size_t)Hd);
+    perRow = 4 * (2 * (size_t)TOPK + 1)
+           + 4 * ((size_t)TOPK + 1 + (size_t)TOPK * (size_t)numGroups)
+           + 2 * (size_t)TOPK * (size_t)C
+           + ((size_t)C + (size_t)TOPK * (size_t)Hd);
+    maxPage = (size_t)32768;
+  }
   if (fixed >= cap || perRow > cap - fixed) return false;
-  const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>((cap - fixed) / perRow, (size_t)LF_OFOLD_MOE_ZEROYBH_MAXPAGE)));
+  const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>((cap - fixed) / perRow, maxPage)));
 #else
   const size_t fixed = 8192 + (size_t)(NE + 1) * 128 * (4 + 2 * (size_t)C + 4 * (size_t)numGroups + (size_t)Hd);
   const size_t perRow = 4 * (2 * (size_t)TOPK + 1)
@@ -7753,32 +7769,45 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
   const size_t nMeta = align64((size_t)(3 * NE + 1) + maxTileCap);
   const size_t nSel = align64(page * TOPK);
   const size_t nSlots = align64(maxSlots);
-  const size_t nNf = LF_OFOLD_MOE_ZEROYBH ? align64(page * (size_t)(C >> 4)) : 0u;
-  const size_t nInt = nMeta + nSel + nSlots + (LF_OFOLD_MOE_ZEROYBH ? (64u + nNf) : 0u);
+#if LF_OFOLD_MOE_ZEROYBH
+  const size_t nNf = useZeroYbh ? align64(page * (size_t)(C >> 4)) : 0u;
+  const size_t nInt = nMeta + nSel + nSlots + (useZeroYbh ? (64u + nNf) : 0u);
+#else
+  const size_t nInt = nMeta + nSel + nSlots;
+#endif
   int* iBuf = tmp<int>(nInt);
   TmpFree<int> iBufG(iBuf);
   int* meta = iBuf;
   int* sel = meta + nMeta;
   int* slotPos = sel + nSel;
-  int* dOvf = LF_OFOLD_MOE_ZEROYBH ? (slotPos + nSlots) : nullptr;
-  uint32_t* nfClass = LF_OFOLD_MOE_ZEROYBH ? reinterpret_cast<uint32_t*>(dOvf + 64) : nullptr;
+#if LF_OFOLD_MOE_ZEROYBH
+  int* dOvf = useZeroYbh ? (slotPos + nSlots) : nullptr;
+  uint32_t* nfClass = useZeroYbh ? reinterpret_cast<uint32_t*>(dOvf + 64) : nullptr;
+#endif
   int *counts = meta, *offset = meta + NE, *cursor = meta + 2 * NE, *nTiles = meta + 3 * NE, *tileExpert = meta + 3 * NE + 1;
 
   const size_t hbRows = std::max(maxSlots, (page + 127u) & ~size_t(127u));
   const size_t nWsel = align64(page * TOPK);
   const size_t nXScale = align64(page);
   const size_t nHbScale = align64(hbRows * (size_t)numGroups);
-  const size_t nSlotW = LF_OFOLD_MOE_ZEROYBH ? align64(maxSlots) : 0u;
+#if LF_OFOLD_MOE_ZEROYBH
+  const size_t nSlotW = useZeroYbh ? align64(maxSlots) : 0u;
   const size_t nFlt = nWsel + nXScale + nHbScale + nSlotW;
+#else
+  const size_t nFlt = nWsel + nXScale + nHbScale;
+#endif
   float* fBuf = tmpf(nFlt);
   TmpFree<float> fBufG(fBuf);
   float* wsel = fBuf;
   float* xScale = wsel + nWsel;
   float* hbScale = xScale + nXScale;
-  float* slotW = LF_OFOLD_MOE_ZEROYBH ? (hbScale + nHbScale) : nullptr;
+#if LF_OFOLD_MOE_ZEROYBH
+  float* slotW = useZeroYbh ? (hbScale + nHbScale) : nullptr;
+#endif
 
 #if LF_OFOLD_MOE_ZEROYBH
-  half* YbH = nullptr;
+  half* YbH = useZeroYbh ? nullptr : tmp<half>(maxSlots * (size_t)C);
+  TmpFree<half> YbHG(YbH);
 #else
   half* YbH = tmp<half>(maxSlots * (size_t)C);
   TmpFree<half> YbHG(YbH);
@@ -7793,8 +7822,10 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
 
   zero(counts, NE * 4);
 #if LF_OFOLD_MOE_ZEROYBH
-  CK(cudaMemsetAsync(dOvf, 0, sizeof(int), STREAM));
-  CK(cudaMemsetAsync(nfClass, 0, page * (size_t)(C >> 4) * sizeof(uint32_t), STREAM));
+  if (useZeroYbh) {
+    CK(cudaMemsetAsync(dOvf, 0, sizeof(int), STREAM));
+    CK(cudaMemsetAsync(nfClass, 0, page * (size_t)(C >> 4) * sizeof(uint32_t), STREAM));
+  }
 #endif
   for (size_t p0 = 0; p0 < P; p0 += page) {
     const size_t np = std::min(page, P - p0);
@@ -7807,26 +7838,29 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
 #if LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8
       const half* xpH = xH + p0 * (size_t)C;
 #if LF_OFOLD_MOE_ZEROYBH
-      if (np <= 8192u) {
-        routeAndPrep80W6HalfK<16, true, true><<<blocks(np, 16), 128, 0, STREAM>>>(
-            xpH, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-            sel, wsel, counts, xi8, xScale, np, C);
-      } else {
-        routeAndPrep80W6HalfK<32, true, true><<<blocks(np, 32), 128, 0, STREAM>>>(
-            xpH, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-            sel, wsel, counts, xi8, xScale, np, C);
-      }
-#else
-      if (np <= 8192u) {
-        routeAndPrep80W6HalfK<16, true><<<blocks(np, 16), 128, 0, STREAM>>>(
-            xpH, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-            sel, wsel, counts, xi8, xScale, np, C);
-      } else {
-        routeAndPrep80W6HalfK<32, true><<<blocks(np, 32), 128, 0, STREAM>>>(
-            xpH, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-            sel, wsel, counts, xi8, xScale, np, C);
-      }
+      if (useZeroYbh) {
+        if (np <= 8192u) {
+          routeAndPrep80W6HalfK<16, true, true><<<blocks(np, 16), 128, 0, STREAM>>>(
+              xpH, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+              sel, wsel, counts, xi8, xScale, np, C);
+        } else {
+          routeAndPrep80W6HalfK<32, true, true><<<blocks(np, 32), 128, 0, STREAM>>>(
+              xpH, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+              sel, wsel, counts, xi8, xScale, np, C);
+        }
+      } else
 #endif
+      {
+        if (np <= 8192u) {
+          routeAndPrep80W6HalfK<16, true><<<blocks(np, 16), 128, 0, STREAM>>>(
+              xpH, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+              sel, wsel, counts, xi8, xScale, np, C);
+        } else {
+          routeAndPrep80W6HalfK<32, true><<<blocks(np, 32), 128, 0, STREAM>>>(
+              xpH, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+              sel, wsel, counts, xi8, xScale, np, C);
+        }
+      }
 #else
       (void)xH;
       fr(iBuf); fr(fBuf); if (YbH) fr(YbH); fr(i8Buf);
@@ -7836,52 +7870,59 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
       const float* xp = xF + p0 * (size_t)C;
       if (useTcRouter) {
 #if LF_OFOLD_MOE_ZEROYBH
-        if (np <= 8192u) {
-          routeAndPrep80W6K<16, true, true><<<blocks(np, 16), 128, 0, STREAM>>>(
-              xp, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-              sel, wsel, counts, nullptr, xi8, xScale, np, C);
-        } else {
-          routeAndPrep80W6K<32, true, true><<<blocks(np, 32), 128, 0, STREAM>>>(
-              xp, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-              sel, wsel, counts, nullptr, xi8, xScale, np, C);
-        }
-#else
-        if (np <= 8192u) {
-          routeAndPrep80W6K<16, true><<<blocks(np, 16), 128, 0, STREAM>>>(
-              xp, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-              sel, wsel, counts, nullptr, xi8, xScale, np, C);
-        } else {
-          routeAndPrep80W6K<32, true><<<blocks(np, 32), 128, 0, STREAM>>>(
-              xp, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-              sel, wsel, counts, nullptr, xi8, xScale, np, C);
-        }
+        if (useZeroYbh) {
+          if (np <= 8192u) {
+            routeAndPrep80W6K<16, true, true><<<blocks(np, 16), 128, 0, STREAM>>>(
+                xp, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          } else {
+            routeAndPrep80W6K<32, true, true><<<blocks(np, 32), 128, 0, STREAM>>>(
+                xp, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          }
+        } else
 #endif
+        {
+          if (np <= 8192u) {
+            routeAndPrep80W6K<16, true><<<blocks(np, 16), 128, 0, STREAM>>>(
+                xp, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          } else {
+            routeAndPrep80W6K<32, true><<<blocks(np, 32), 128, 0, STREAM>>>(
+                xp, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          }
+        }
       } else {
 #if LF_OFOLD_MOE_ZEROYBH
-        if (np <= 1024u) {
-          routeAndPrep80K<16, true, true><<<blocks(np, 16), 128, 0, STREAM>>>(
-              xp, wRouter, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-              sel, wsel, counts, nullptr, xi8, xScale, np, C);
-        } else {
-          routeAndPrep80K<32, true, true><<<blocks(np, 32), 128, 0, STREAM>>>(
-              xp, wRouter, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-              sel, wsel, counts, nullptr, xi8, xScale, np, C);
-        }
-#else
-        if (np <= 1024u) {
-          routeAndPrep80K<16, true><<<blocks(np, 16), 128, 0, STREAM>>>(
-              xp, wRouter, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-              sel, wsel, counts, nullptr, xi8, xScale, np, C);
-        } else {
-          routeAndPrep80K<32, true><<<blocks(np, 32), 128, 0, STREAM>>>(
-              xp, wRouter, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-              sel, wsel, counts, nullptr, xi8, xScale, np, C);
-        }
+        if (useZeroYbh) {
+          if (np <= 1024u) {
+            routeAndPrep80K<16, true, true><<<blocks(np, 16), 128, 0, STREAM>>>(
+                xp, wRouter, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          } else {
+            routeAndPrep80K<32, true, true><<<blocks(np, 32), 128, 0, STREAM>>>(
+                xp, wRouter, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          }
+        } else
 #endif
+        {
+          if (np <= 1024u) {
+            routeAndPrep80K<16, true><<<blocks(np, 16), 128, 0, STREAM>>>(
+                xp, wRouter, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          } else {
+            routeAndPrep80K<32, true><<<blocks(np, 32), 128, 0, STREAM>>>(
+                xp, wRouter, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          }
+        }
       }
     }
     scan80V2K<<<1, 256, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, bmShiftOf(bm));
 #if LF_OFOLD_MOE_ZEROYBH
+    if (useZeroYbh) {
     assign80W6ZeroYbhK<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, wsel, offset, cursor, slotPos, slotW, (uint32_t)(np * TOPK));
 
     // Routed experts FIRST: split Up -> memset(op,0) -> Down so xi8 stays L2-warm for Up and op stays L2-warm for Down.
@@ -8029,7 +8070,9 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
         }
       }
     }
-#else
+    } else
+#endif
+    {
     assign80K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, offset, cursor, slotPos, (uint32_t)(np * TOPK));
 
     // Shared expert: FP32 directly into op (zero atomics).
@@ -8166,20 +8209,18 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
       }
     }
     launchCombine80H16W6(op, YbH, sel, wsel, vp, np, C);
-#endif
+    }
   }
 #if LF_OFOLD_MOE_ZEROYBH
   static const bool checkOvf = [] { const char* e = getenv("OFOLD_ZEROYBH_CHECK_OVF"); return e && e[0] && e[0] != '0'; }();
-  if (checkOvf && !capturingNow()) {
+  if (useZeroYbh && checkOvf && !capturingNow()) {
     int hOvf = 0;
     CK(cudaMemcpyAsync(&hOvf, dOvf, sizeof(int), cudaMemcpyDeviceToHost, STREAM));
     CK(cudaStreamSynchronize(STREAM));
-    if (hOvf) fprintf(stderr, "ofold-zeroybh: OVERFLOW/NONFINITE detected (C=%d Hd=%d P=%zu)\n", C, Hd, P);
+    if (hOvf) fprintf(stderr, "ofold-zeroybh: OVERFLOW/NONFINITE detected mask=%d (C=%d Hd=%d P=%zu)\n", hOvf, C, Hd, P);
   }
-  fr(iBuf); fr(fBuf); fr(i8Buf);
-#else
-  fr(iBuf); fr(fBuf); fr(YbH); fr(i8Buf);
 #endif
+  fr(iBuf); fr(fBuf); if (YbH) fr(YbH); fr(i8Buf);
   return true;
 }
 
