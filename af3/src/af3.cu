@@ -587,7 +587,7 @@ static int foldMain(int argc, char** argv) {
     M.upload(0);
     // This choice changes the resident weights. Use the process settings, before any job or capture.
     const bool fine256 = LF_LIVE_UNITS_256_GRAN && launchWorld == 1 && fast && !proc().f32 &&
-                         proc().approx == 2 && !sparseAllowed() && !family.empty() &&
+                         proc().approx == 2 && !sparseAllowed() && !jobUses8Bit() && !family.empty() &&   // (8 bits: not scored)
                          af3bundle::dialectName(family) == std::string("protenix2") && hopperKernels();
     live::compactTransitions(0, !fast, fine256);
     live::orderPlanes(0, !fast);
