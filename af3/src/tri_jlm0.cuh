@@ -79,18 +79,6 @@ inline size_t scratchBytes(int np, int C) {
 // can still split 8/8 mod 32).
 // Full non-finite coverage of skipped channels relies on the upstream producer's stored-bf16 ovf check
 // (gated via abChecked in tricontract.cuh); sampled-row check below is defense-in-depth.
-#ifndef LF_TRI_JLM0_STANDALONE
-inline unsigned* producerOvfSlot(int np, size_t cs, int C) {
-  if (ccOf() < 80 || ccOf() >= 89 || !int8Asked() || !approxAllowed(2)) return nullptr;
-  if (np < 256 || np > 6144 || cs != (size_t)np * (size_t)np || C <= 0 || C > 128) return nullptr;
-  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return nullptr;
-  if (!capturingNow()) (void)fl90::pvOvfDev();
-  unsigned* ovf = fl90::pvOvfSlot();
-  if (ovf) fl90::PV_HACC_USED = true;
-  return ovf;
-}
-#endif
-
 __device__ __forceinline__ int gramWeylRow(int p, int N) {
   const uint32_t h = (uint32_t)(p + 1) * 2654435761u;
   return (int)(((uint64_t)h * (uint64_t)(uint32_t)N) >> 32);

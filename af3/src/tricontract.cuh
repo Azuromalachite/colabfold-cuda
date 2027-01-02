@@ -17,6 +17,29 @@
 #include "triprod8w_host.cuh"
 #include "triprod16_sm12host.cuh"
 
+#if LF_TRI_JLM0 && LF_TRI_JLM0_GRAM > 0 && defined(LF_AF3_MAIN_TU)
+namespace tri_jlm0 {
+// The Gram mask is consumed only on the I4 path. Keep the producer checks
+// behind the same build, scratch and shape gates, without probing kernels here.
+inline unsigned* producerOvfSlot(int np, size_t cs, int C) {
+#if LF_TRI_MX_I4 && (LF_TRI_MX_I4_RHO_MILLI == 0 || LF_TRI_MX_RHAD64_I8)
+  if (SCRATCH_NS || !approxAllowed(2) || !int8Asked() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD ||
+      C > 128 || !trimul_mx_rhad64_i4::eligible(ccOf(), np, cs, C)) return nullptr;
+#if LF_TRI_MX_I4_RHO_MILLI > 0
+  if (!trimul_mx_rhad64::eligible(ccOf(), np, cs, C)) return nullptr;
+#endif
+  if (!capturingNow()) (void)fl90::pvOvfDev();
+  unsigned* ovf = fl90::pvOvfSlot();
+  if (ovf) fl90::PV_HACC_USED = true;
+  return ovf;
+#else
+  (void)np; (void)cs; (void)C;
+  return nullptr;
+#endif
+}
+}  // namespace tri_jlm0
+#endif
+
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
 // 84.7 us at np 264 (261 tokens), 83 against 111 at 336, 31 against 39 at 200 - and level at 360
