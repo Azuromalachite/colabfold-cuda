@@ -1382,6 +1382,13 @@ inline unsigned* launchOverflowFlag() {
 #error "LF_DIFF_I8_OCC_TAIL_SM80 must be 0 or 1"
 #endif
 
+// On a full A100 the 768-wide output fills one wave at 18 tiles of 128 rows.
+// The previous choices are faster through that wave. Use the same cutoff for
+// the linear and fused projections, in matrix rows after batching the samples.
+inline bool useOccTail80(int rows, int sms) {
+  return LF_DIFF_I8_OCC_TAIL_SM80 && ccOf() == 80 && (sms != 108 || rows > 18 * 128);
+}
+
 // Slowest-SM execution cost accounting for full occupancy waves (`occ` CTAs/SM) plus partial tail wave (`1..occ` CTAs/SM).
 inline float occTailCost(int rows, int N, int sms, int bm, int bn, int occ, float effFull, float effOne) {
   const int ctas = (N / bn) * ((rows + bm - 1) / bm);
@@ -1406,7 +1413,7 @@ inline void launchLinear(const PackedW* pw, const half* x16, int8_t* x8, float* 
   // Straggler-aware tile selection across 128x128 (8w, occ=2), 128x64 (4w, occ=3/2), and 64x64 (4w, occ=4/3).
   const int sms = smCount();
   float c128, c128x64, c64;
-  if (LF_DIFF_I8_OCC_TAIL_SM80 && ccOf() == 80) {
+  if (useOccTail80(rows, sms)) {
     // Penalize 128x64 (2x A traffic, 12w/SM vs 16w/SM, AI=42.7 vs 64) and 64x64 (2x A + 2x B, AI=32)
     // using real SM occupancy full-wave + partial-tail timing so smaller tiles only win on real SM starvation.
     c128 = occTailCost(rows, N, sms, 128, 128, 2, 1.00f, 0.82f);
@@ -1452,7 +1459,7 @@ inline void launchUpSwiglu(const PackedW* pw, const half* x16, int8_t* x8, float
   unsigned* const ovf = launchOverflowFlag();
   const bool bigSmem = smHolds(2, (size_t)4 * 256 * 64);
   const int N = 2 * I;
-  if (LF_DIFF_I8_OCC_TAIL_SM80 && ccOf() == 80 && bigSmem) {
+  if (LF_DIFF_I8_OCC_TAIL_SM80 && bigSmem && useOccTail80(rows, smCount())) {
     const int sms = smCount();
     const float c128 = occTailCost(rows, N, sms, 128, 128, 2, 1.00f, 0.82f);
     const float c96  = occTailCost(rows, N, sms, 96, 128, 3, 0.93f, 0.70f);
