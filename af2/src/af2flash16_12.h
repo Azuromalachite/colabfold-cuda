@@ -13,12 +13,16 @@
 #if LF_AF2_FLASH16_RR4_SM12 < 0 || LF_AF2_FLASH16_RR4_SM12 > 1
 #error "LF_AF2_FLASH16_RR4_SM12 must be 0 or 1"
 #endif
-// 0: off, 1: default on tested 188-SM sm_120 class, 2: explicit override on any sm_120 card
 #ifndef LF_AF2_FLASH16_RR6_SM12
-#define LF_AF2_FLASH16_RR6_SM12 1
+// Preserve explicit RR4-only builds and the original RR6=0/1 controls.
+// Only the automatic choice is limited to SM120 devices with 188 SMs.
+#define LF_AF2_FLASH16_RR6_SM12 (!LF_AF2_FLASH16_RR4_SM12)
+namespace af2flash16 { constexpr bool RR6_AUTO = true; }
+#else
+namespace af2flash16 { constexpr bool RR6_AUTO = false; }
 #endif
-#if LF_AF2_FLASH16_RR6_SM12 < 0 || LF_AF2_FLASH16_RR6_SM12 > 2
-#error "LF_AF2_FLASH16_RR6_SM12 must be 0, 1, or 2"
+#if LF_AF2_FLASH16_RR6_SM12 != 0 && LF_AF2_FLASH16_RR6_SM12 != 1
+#error "LF_AF2_FLASH16_RR6_SM12 must be 0 or 1"
 #endif
 
 #if LF_AF2_FLASH16_12
