@@ -10302,6 +10302,11 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
       f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
       ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
       f.dec = prepareDecoder(f.enc);
+      f.enc.pair = nullptr;
+      releaseScratchStream({ "diffusion.encoder.pair", "apl.", "dec.cond",
+                             "enc.tsln", "enc.tsproj", "enc.perQuery", "enc.condLn",
+                             "enc.rq", "enc.rk", "enc.row", "enc.col", "enc.tpln", "enc.tp",
+                             "enc.qPos", "enc.kPos", "enc.uid", "enc.h1", "enc.h2" });
       return f;
     }
   }
@@ -10347,6 +10352,11 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     else releaseScratch({ "enc.tp", "enc.h1", "enc.h2" });
 #endif
     f.dec = prepareDecoder(f.enc);
+    f.enc.pair = nullptr;
+    releaseScratchStream({ "diffusion.encoder.pair", "apl.", "dec.cond",
+                           "enc.tsln", "enc.tsproj", "enc.perQuery", "enc.condLn",
+                           "enc.rq", "enc.rk", "enc.row", "enc.col", "enc.tpln", "enc.tp",
+                           "enc.qPos", "enc.kPos", "enc.uid", "enc.h1", "enc.h2" });
     PN16_GIVEN = pn16;
     prepareTransformer(nullptr, n, nullptr, keepBias16);
     PN16_GIVEN = nullptr;
@@ -10355,6 +10365,11 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
   Conditioning cond = diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);  // builds the pair
   f.enc = prepareEncoder(E, "atomReference", trunkSingle, cond.pair);
   f.dec = prepareDecoder(f.enc);
+  f.enc.pair = nullptr;
+  releaseScratchStream({ "diffusion.encoder.pair", "apl.", "dec.cond",
+                         "enc.tsln", "enc.tsproj", "enc.perQuery", "enc.condLn",
+                         "enc.rq", "enc.rk", "enc.row", "enc.col", "enc.tpln", "enc.tp",
+                         "enc.qPos", "enc.kPos", "enc.uid", "enc.h1", "enc.h2" });
   prepareTransformer(cond.pair, n, nullptr, keepBias16);
   return f;
 }
