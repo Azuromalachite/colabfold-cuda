@@ -48,8 +48,8 @@
 #ifndef LF_OFOLD_FLASH80_SPARSE_K
 #define LF_OFOLD_FLASH80_SPARSE_K 256
 #endif
-// Wave-6D switches (LF_OFOLD_FLASH80_W6 defaults to 2, Ampere only, on since batch 37; 0 -> verbatim PR #921 baseline):
-//   LF_OFOLD_FLASH80_W6          : 0 off, 1 all eligible devices, 2 Ampere only (64KB RR=2 shared-bias cp.async +
+// Wave-6D switches (LF_OFOLD_FLASH80_W6 defaults to 2, Ampere unconditionally + Ada under --fp8, on since batch 37; 0 -> verbatim PR #921 baseline):
+//   LF_OFOLD_FLASH80_W6          : 0 off, 1 all eligible devices, 2 Ampere only (plus Ada cc 89 when OFold runtime --fp8 is active) (64KB RR=2 shared-bias cp.async +
 //                                  FP16 QK^T / exact FP32 PV + <=1-ULP ex2Deg3 DualPipe-Exp2 +
 //                                  V2W6K<48> + HaccW6K<48> + 24KB localAtomW6K + BG=16 Sparse32K)
 //   LF_OFOLD_FLASH80_W6_CERT     : 0 (default), 1 (--approx/HACC ONLY: QK-certified __hgeu2
@@ -109,8 +109,8 @@
 
 namespace ofoldFlash80 {
 
-// useW6FlashNow() admits only cc 80/86/87 in mode 2. An LP build
-// also accepts --ofold-w6-attn on later cards.
+// useW6FlashNow() admits cc 80/86/87 unconditionally, and cc 89 only under
+// OFold runtime --fp8, in mode 2. An LP build also accepts --ofold-w6-attn on later cards.
 static constexpr bool skipW6 = LF_NEVER_CC8 && LF_OFOLD_FLASH80_W6 == 2 && !LF_OFOLD_MOE_LP;
 
 #if LF_OFOLD_FLASH80_V2
@@ -141,7 +141,7 @@ inline bool tryLaunch(const ofo::AttnP& p) { return tu_tryLaunch(p, STREAM); }
 #if LF_OFOLD_FLASH80_V2
 bool tu_readyV2(cudaStream_t stream, bool w6Attn);
 bool tu_readySparse(cudaStream_t stream);
-bool tu_tryLaunch16(const AttnP16& p, cudaStream_t stream, bool w6Attn, bool sparseAllow,
+bool tu_tryLaunch16(const AttnP16& p, cudaStream_t stream, bool w6Attn, bool rtFp8Active, bool sparseAllow,
                     void* (*allocFn)(size_t), void (*freeFn)(void*));
 void tu_biasTransposeScaleH(half* dst, const half* src, int B, int Lq, int Lk, int H, int LkPad, cudaStream_t stream);
 void tu_biasTransposeScaleF(half* dst, const float* src, int B, int Lq, int Lk, int H, int LkPad, cudaStream_t stream);
@@ -166,10 +166,11 @@ inline bool canLaunch16(int B, int Lq, int Lk, int H, int D,
 inline void* tuAllocTmp(size_t bytes) { return ofo::tmp<uint8_t>(bytes); }
 inline void tuFreeTmp(void* ptr) { ofo::fr(ptr); }
 inline bool tryLaunch16(const AttnP16& p) {
+  const bool rtFp8 = ofo::useOfoldRuntimeI8();
 #if LF_OFOLD_MOE_LP
-  return tu_tryLaunch16(p, STREAM, ofo::OFOLD_W6_ATTN, sparseAllowed(), tuAllocTmp, tuFreeTmp);
+  return tu_tryLaunch16(p, STREAM, ofo::OFOLD_W6_ATTN, rtFp8, sparseAllowed(), tuAllocTmp, tuFreeTmp);
 #else
-  return tu_tryLaunch16(p, STREAM, false, sparseAllowed(), tuAllocTmp, tuFreeTmp);
+  return tu_tryLaunch16(p, STREAM, false, rtFp8, sparseAllowed(), tuAllocTmp, tuFreeTmp);
 #endif
 }
 template <class TSrc>
@@ -7852,11 +7853,22 @@ localAtomFlash80W6K(ofoldFlash80::AttnP16 p, int nw) {
 #endif
 }
 
+LF_OFOLD_FLASH80_INLINE bool probeW6OnDevice() {
+  return ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6) ||
+         (LF_OFOLD_FLASH80_W6 == 2 && ofo::currentDeviceCc() == 89);
+}
+
 LF_OFOLD_FLASH80_INLINE bool useW6FlashNow() {
-#if LF_OFOLD_MOE_LP
-  return ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6) || (ofo::OFOLD_W6_ATTN && ofo::currentDeviceCc() >= 80);
+#if defined(LF_OFOLD_FLASH80_TU)
+  const bool rtFp8 = ofo::ofoldRtFp8Active();
 #else
-  return ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6);
+  const bool rtFp8 = ofo::useOfoldRuntimeI8();
+#endif
+  const bool adaFp8 = (LF_OFOLD_FLASH80_W6 == 2 && ofo::currentDeviceCc() == 89 && rtFp8);
+#if LF_OFOLD_MOE_LP
+  return ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6) || adaFp8 || (ofo::OFOLD_W6_ATTN && ofo::currentDeviceCc() >= 80);
+#else
+  return ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6) || adaFp8;
 #endif
 }
 
@@ -8124,7 +8136,7 @@ LF_OFOLD_FLASH80_INLINE bool readyV2() {
   }
   bool ok = (a.ptxVersion >= 80);
 #if LF_OFOLD_FLASH80_W6
-  if (ok && ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6)) {
+  if (ok && probeW6OnDevice()) {
     cudaFuncAttributes aw{}, aw2{};
 #if LF_OFOLD_FLASH80_HACC
     err = cudaFuncGetAttributes(&aw, localAtomFlash80W6K<true, true>);
@@ -8151,7 +8163,7 @@ LF_OFOLD_FLASH80_INLINE bool readyV2() {
 #endif
   state = ok ? 1 : 0;
 #if LF_OFOLD_FLASH80_W6 && LF_OFOLD_FLASH80_W6_RR2
-  if (state == 1 && ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6)) (void)readyW6RR2();
+  if (state == 1 && probeW6OnDevice()) (void)readyW6RR2();
 #endif
 #endif
 #if LF_OFOLD_FLASH80_SPARSE
