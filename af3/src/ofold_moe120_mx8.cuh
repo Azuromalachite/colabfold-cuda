@@ -67,9 +67,12 @@
 
 namespace moe120 {
 
+// Set once at startup before any jobs. Default to the existing expert path
+// even for a caller that did not go through configurePrecision().
+inline bool& enabled() { static bool v = false; return v; }
+
 #if OFOLD_MOE120_ACTIVE
 
-inline bool& userNoFp8() { static bool v = false; return v; }
 inline bool& skip() { static LF_TLS bool v = false; return v; }
 struct SkipGuard {
   bool prev;
@@ -1337,7 +1340,7 @@ struct State {
     boundDev = -1;
   }
   bool ready() {
-    if (userNoFp8()) return false;
+    if (!enabled()) return false;
     int dev = 0;
     CK(cudaGetDevice(&dev));
     if (dev != boundDev) {
@@ -1860,7 +1863,6 @@ inline void moeSwigluPreRouted(const L&, const PreRoute120&, float*, size_t, int
   lfFailJob("ofold: moeSwigluPreRouted called when moe120 inactive");
 }
 #endif
-inline bool& userNoFp8() { static bool v = false; return v; }
 inline bool ready() { return false; }
 struct SkipGuard { explicit SkipGuard(bool) {} };
 struct State { bool ready() { return false; } };

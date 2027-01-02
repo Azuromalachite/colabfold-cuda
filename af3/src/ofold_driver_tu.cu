@@ -33,46 +33,36 @@ void ofo::configurePrecision(ProcessSettings& s) {
 #if LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
   ofo::dmx8::userNoFp8() = s.noFp8;
 #endif
+  // Remember both explicit flags before OFold narrows the shared settings.
+  // This permission is separate from the Ampere/Ada INT8 route.
+  [[maybe_unused]] const bool explicitFp8 = s.fp8Asked && !s.noFp8 && !s.f32;
 #if defined(LF_OFOLD_MOE120_MX8) && LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-  ofo::moe120::userNoFp8() = s.noFp8;
+  const bool wantMoe120 = explicitFp8 && s.approx == 2;
+  ofo::moe120::enabled() = wantMoe120;
+#else
+  constexpr bool wantMoe120 = false;
 #endif
 #if defined(LF_OFOLD_SPATT) && (LF_OFOLD_SPATT < 0 || LF_OFOLD_SPATT > 1)
 #error "LF_OFOLD_SPATT must be 0 or 1"
 #endif
 #if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
   const bool keepSpatt = s.spatt && s.approx >= 2 && !s.f32;
-#endif
-#if LF_OFOLD_RUNTIME_FP8
-#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
-  if (s.approx && !keepSpatt) fprintf(stderr, "OFold ignores --approx and uses its own precision settings\n");
+  s.spatt = keepSpatt;
 #else
-  if (s.approx) fprintf(stderr, "OFold ignores --approx and uses its own precision settings\n");
+  constexpr bool keepSpatt = false;
 #endif
-  const bool explicitFp8 = s.fp8Asked && !s.noFp8 && !s.f32;
+  const bool ignoredApprox = s.approx && !keepSpatt && !wantMoe120;
+#if LF_OFOLD_RUNTIME_FP8
+  if (ignoredApprox) fprintf(stderr, "OFold ignores --approx and uses its own precision settings\n");
   s.fp8Asked = explicitFp8;
   s.noFp8 = !explicitFp8;
-  s.hopper8 = false;
-#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
-  s.approx = keepSpatt ? 2 : 0;
-  s.spatt = keepSpatt;
 #else
-  s.approx = 0;
-#endif
-#else
-#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
-  if (s.fp8Asked || (s.approx && !keepSpatt)) fprintf(stderr, "OFold ignores --fp8 and --approx and uses its own precision settings\n");
-#else
-  if (s.fp8Asked || s.approx) fprintf(stderr, "OFold ignores --fp8 and --approx and uses its own precision settings\n");
-#endif
+  if ((s.fp8Asked && !wantMoe120) || ignoredApprox) fprintf(stderr, "OFold ignores --fp8 and --approx and uses its own precision settings\n");
   s.noFp8 = true;
-  s.fp8Asked = s.hopper8 = false;
-#if defined(LF_OFOLD_SPATT) && LF_OFOLD_SPATT
+  s.fp8Asked = false;
+#endif
+  s.hopper8 = false;
   s.approx = keepSpatt ? 2 : 0;
-  s.spatt = keepSpatt;
-#else
-  s.approx = 0;
-#endif
-#endif
 }
 #endif
 #endif      // LF_BUILD_NO_OFOLD

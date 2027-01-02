@@ -1582,7 +1582,7 @@ struct Nv4State {
     wCache.clear(); devOk = 0; boundDev = -1;
   }
   bool ready() {
-    if (userNoFp8()) return false;
+    if (!enabled()) return false;
     int dev = 0; CK(cudaGetDevice(&dev));
     if (dev != boundDev) { if (capturingNow()) return false; clear(); boundDev = dev; }
     if (devOk != 0) return devOk > 0;

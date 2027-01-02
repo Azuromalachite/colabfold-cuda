@@ -1282,7 +1282,12 @@ inline void resolveOfoldRuntimeFp8(bool f32) {
     return;
   }
   if (!ofoldRuntimeFp8Supported()) {
-    fprintf(stderr, "OFold --fp8 requires an Ampere GPU (sm_80/86/87) or Ada (sm_89 with LF_OFOLD_MOE80_W6=1) with sm_80 kernels loaded; keeping the 16-bit path\n");
+#if defined(LF_OFOLD_MOE120_MX8) && LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (ofo::currentDeviceCc() == 120)
+      fprintf(stderr, "OFold sm_120 expert kernels require --fp8 --approx=2 and a supported build. Keeping the standard path\n");
+    else
+#endif
+      fprintf(stderr, "OFold --fp8 requires an Ampere GPU (sm_80/86/87) or Ada (sm_89 with LF_OFOLD_MOE80_W6=1) with sm_80 kernels loaded; keeping the 16-bit path\n");
     OFOLD_RT_FP8_ACTIVE = false;
     s.fp8Asked = false;
     s.noFp8 = true;
@@ -1386,6 +1391,20 @@ inline int ofoldMainImpl(int argc, char** argv) {
 #if LF_OFOLD_FLASH90
   ofo::flash90::prime();
 #endif
+#if defined(LF_OFOLD_MOE120_MX8) && LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+  // Probe on the selected device, outside capture. Keep the process-wide
+  // FP8 and approximation flags at their normal OFold values for other layers.
+  const bool moe120Active = !f32 && moe120::enabled() && moe120::st().ready();
+  moe120::enabled() = moe120Active;
+  if (moe120Active) {
+    processSettingsHeld().fp8Asked = false;
+    printf("OFold: --fp8 --approx=2 enables experimental sm_120 expert kernels"
+#if defined(LF_OFOLD_MOE120_NV4_MODE) && LF_OFOLD_MOE120_NV4_MODE > 0 && LF_OFOLD_MOE120_MX8_USE_MX8
+           " (including NVFP4 where supported)"
+#endif
+           "\n");
+  }
+#endif
 #if LF_OFOLD_RUNTIME_FP8
   resolveOfoldRuntimeFp8(f32);
 #endif
@@ -1464,9 +1483,12 @@ inline int ofoldMainImpl(int argc, char** argv) {
         }
 #endif
 #if defined(LF_OFOLD_MOE120_MX8) && LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-        if (f == "--no-fp8" && !f32 && !ofo::moe120::userNoFp8() && ofo::moe120::st().ready()) {
-          fprintf(stderr, "--no-fp8: this OFold server runs with MoE MXFP8 enabled (LF_OFOLD_MOE120_MX8=1) - start one with --no-fp8 for this fold\n");
-          return 1;
+        if (moe120Active) {
+          if (f == "--fp8" || f == "--approx=2") continue;
+          if (f == "--no-fp8" || isApproxFlag(f.c_str())) {
+            fprintf(stderr, "%s: this OFold server uses --fp8 --approx=2 for sm_120 experts. Start a server with the requested precision\n", f.c_str());
+            return 1;
+          }
         }
 #endif
         if (int r = foldFlag(f, job, jobSeed, jd, ja)) { if (r < 0) return 1; }
