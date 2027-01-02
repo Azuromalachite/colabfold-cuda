@@ -2,7 +2,7 @@
 #include <cstdint>
 
 #ifndef LF_AF2_COLTR90_E8HACC
-#define LF_AF2_COLTR90_E8HACC 0
+#define LF_AF2_COLTR90_E8HACC 1
 #endif
 #if LF_AF2_COLTR90_E8HACC != 0 && LF_AF2_COLTR90_E8HACC != 1
 #error "LF_AF2_COLTR90_E8HACC must be 0 or 1"

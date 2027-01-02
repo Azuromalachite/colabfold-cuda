@@ -1614,7 +1614,12 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
           return;
         }
 #endif
-        F8* xt = scratch<F8>(F8_TR_LN, LF_AF2_COLTR90_E8HACC ? live * C : rows * C);
+        // The last multimer block emits only the rows read by transition().
+        // Keep the old allocation outside the Hopper packed path and on overflow retry.
+        const bool compact = LF_AF2_COLTR90_E8HACC && live < rows && colpack90::on() &&
+                             msa90::on() && msa90::haccOk() && msatr90_3wg::on() && t.msaOnes &&
+                             rowsN >= msa90::MIN_ROWS && rowsN <= 512;
+        F8* xt = scratch<F8>(F8_TR_LN, (compact ? live : rows) * C);
         outLn256<B16, F8>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
                           P(ln + "/scale", blk), P(ln + "/offset", blk), xt, live);
         EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
