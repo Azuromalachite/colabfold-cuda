@@ -657,8 +657,10 @@ static int foldInput(const Opts& given) {
       freeDenoiser(d);
       for (float** p : {&sInit, &zInit, &sInputs, &s, &z})
         if (*p) { (void)cudaFree(*p); *p = nullptr; }
-      releaseScratch();
+      releaseScratch();  // waits for the device, including users of the arena and row maps
       be2vjp::resetJobPlans();
+      (void)be2vjp::ARENA.freeChunks();
+      (void)freeRowMaps();
       SAMPLER_COND.forget();
       GEMM_HALF = false;
     }

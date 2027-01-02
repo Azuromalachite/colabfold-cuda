@@ -72,6 +72,13 @@ inline void validateMsaInputs(int T, int S, int nValidRows) {
 // token to its own
 struct RowMaps { int samples = 0; int T = 0; int N = 0; int* atomTok = nullptr; int* tok = nullptr; bool canonicalAtomTok = false; };
 inline RowMaps ROW_MAPS;
+inline cudaError_t freeRowMaps() noexcept {
+  const RowMaps old = ROW_MAPS;
+  ROW_MAPS = {};
+  const cudaError_t a = old.atomTok ? cudaFree(old.atomTok) : cudaSuccess;
+  const cudaError_t t = old.tok ? cudaFree(old.tok) : cudaSuccess;
+  return a == cudaSuccess ? t : a;
+}
 inline const RowMaps& rowMaps(int samples, int T, int N) {
   if (ROW_MAPS.samples == samples && ROW_MAPS.T == T && ROW_MAPS.N == N && ROW_MAPS.atomTok) return ROW_MAPS;
   validateJobInputs(T, N);
@@ -92,19 +99,13 @@ inline const RowMaps& rowMaps(int samples, int T, int N) {
   std::vector<int> a((size_t)samples * N), t((size_t)samples * T);
   for (size_t r = 0; r < a.size(); ++r) a[r] = atomRow[r % (size_t)N];   // (a padding atom: the zero row T)
   for (size_t r = 0; r < t.size(); ++r) t[r] = (int)(r % (size_t)T);
-  if (ROW_MAPS.atomTok) {
-    int* oldA = ROW_MAPS.atomTok;
-    int* oldT = ROW_MAPS.tok;
-    ROW_MAPS = {};
-    CK(cudaFree(oldA));
-    CK(cudaFree(oldT));
-  }
+  CK(freeRowMaps());
   ROW_MAPS = {samples, T, N, upload(a.data(), a.size()), upload(t.data(), t.size()), canonical};
   return ROW_MAPS;
 }
 inline void forgetRowMaps() {
-  if (ROW_MAPS.atomTok) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(ROW_MAPS.atomTok)); CK(cudaFree(ROW_MAPS.tok)); }
-  ROW_MAPS = {};
+  if (ROW_MAPS.atomTok || ROW_MAPS.tok) CK(cudaStreamSynchronize(STREAM));
+  CK(freeRowMaps());
 }
 
 __global__ void initCondK(const float* __restrict__ sc0, const float* __restrict__ f768,

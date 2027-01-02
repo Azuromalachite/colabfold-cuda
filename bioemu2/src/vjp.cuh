@@ -48,7 +48,18 @@ struct Arena {
     high = 0;
 #endif
   }
-  void release() { CK(cudaStreamSynchronize(STREAM)); if (onRelease) onRelease(); for (auto& c : chunks) CK(cudaFree(c.first)); chunks.clear(); reset(); }
+  // Called after the work and the plans that borrow the chunks are finished.
+  cudaError_t freeChunks() noexcept {
+    cudaError_t err = cudaSuccess;
+    for (auto& c : chunks) {
+      const cudaError_t e = cudaFree(c.first);
+      if (err == cudaSuccess) err = e;
+    }
+    chunks.clear();
+    reset();
+    return err;
+  }
+  void release() { CK(cudaStreamSynchronize(STREAM)); if (onRelease) onRelease(); CK(freeChunks()); }
   size_t held() const { size_t s = 0; for (auto& c : chunks) s += c.second; return s; }
 };
 inline Arena ARENA;
