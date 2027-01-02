@@ -1382,10 +1382,27 @@ inline bool gridIn256F16(const float* pair, const float* lnScale, const float* l
 }
 
 // where it runs: a Hopper card (FP8 via gin256K from h90Min^2 rows, or 100% 16-bit via 256-row gin256F16K from >=140k rows / ~375 tokens where the normed pair spills L2), a bf16 pair of 256 channels, 512 or 1,024 projected columns. Wq [CZ][NQ] and Wb [CZ][16] as the GEMMs take them
+// The 16-bit floor for the fused projection. 140000 rows is ~374 tokens: below it Chai-1 and
+// Protenix-2 --no-fp8 fall back to cuBLAS + lnNormHeadsK. It was set in 9daf372b, for the 256-row
+// gin256F16K and before gin256F16W128K existed, and has not been revisited since. On an H100 the
+// fused form is already the faster one at 200 tokens (see the PR), so the floor looks stale; it is
+// left at its measured value because lowering it changes output bytes. LF_GIN256_F16_MINROWS sets
+// the compiled default, AF3_GIN256_F16_MINROWS overrides it per process (0 = fuse wherever the
+// kernel applies). The 8-bit floor is h90Min()^2, so 8-bit already fuses at every length.
+#ifndef LF_GIN256_F16_MINROWS
+#define LF_GIN256_F16_MINROWS 140000
+#endif
+inline size_t gridIn256F16MinRows() {
+  static const size_t m = [] {
+    const char* e = getenv("AF3_GIN256_F16_MINROWS");
+    return e && *e ? (size_t)atoll(e) : (size_t)LF_GIN256_F16_MINROWS;
+  }();
+  return m;
+}
 inline bool gridIn256Use(int NQ, size_t rows, int heads) {
   static const bool f16On = true;
   const bool fp8 = fp8TriHopper();
-  const size_t minRows = fp8 ? (size_t)h90Min() * h90Min() : (size_t)140000;
+  const size_t minRows = fp8 ? (size_t)h90Min() * h90Min() : gridIn256F16MinRows();
   const bool on = fp8 || (hopperKernels() && f16On);
   return on && PAIR16 && (NQ == 512 || NQ == 1024) && rows >= minRows && heads <= Q_HEADS && !(rows >> 32);
 }
