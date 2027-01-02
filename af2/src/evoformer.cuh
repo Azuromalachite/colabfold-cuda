@@ -36,6 +36,7 @@
 #define LF_AF2_SP_ON 0
 #endif
 #include "msa_colpack90.h" // (Hopper --approx: Pre-packed contiguous ColAttn E8/F16 + compact uint8 G8, LF_AF2_COLPACK90)
+#include "colpack16_90.h"  // (Hopper exact 16-bit: Weight-resident QKVG + FP32-accum packed ColAttn, LF_AF2_COLPACK16)
 #include "rowfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 Main MSA Row Attention + outLn90E8F32, LF_AF2_ROW_FP8)
 #include "colfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 packed contiguous Main MSA Column Attention, LF_AF2_COL_FP8)
 #include "af2_msa_ada.h"   // (Ada sm_89: FP8 Main MSA16 Row/Col Attention + Fused ColOut & Transition, LF_AF2_MSA_ADA)
@@ -1282,9 +1283,10 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
         half* xn2 = scratch<half>("fcol.xn", rows * C);
         bool didTrans = false;
         if constexpr (BF) {
-          const bool wantColPack16 = !keep && colpack90::on() && msa90::haccOk() && t.msaOnes &&
+          bool wantColPack16 = !keep && colpack90::on() && msa90::haccOk() && t.msaOnes &&
                                      rowsN >= colpack90::MIN_ROWS16 && rowsN <= 512 && rows > 2048 && (!t.msaLive || t.msaLive > 2048) &&
                                      C == 256 && Wp == 256 && w.H == 8 && w.D == 32;
+          if constexpr (LF_AF2_COLPACK16 != 0) { if (!wantColPack16 && !keep) wantColPack16 = colpack16::wantTrans(t.msaOnes, rowsN, rows, L, C, Wp, w.H, w.D, !AF2_TIGHT || roomFor(colpack16::bufBytes(L, rowsN), { "fatt.qkvg" })); }
           if (wantColPack16 && outln90::run(o, (const __nv_bfloat16*)msaWeight<B16>(w.out, (size_t)Wp * C),
                                             P(R + "/attention/output_b", blk), m16,
                                             P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows, rowsN, L, 1)) {
@@ -1653,6 +1655,12 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       }
 #endif
     }
+    B16* cp16O = nullptr;
+    if constexpr (LF_AF2_COLPACK16 != 0 && BF) {
+      if (em == xn && xnTrans && colpack16::canRun(t.msaOnes, C, Wp, w.H, w.D, rowsN, L))
+        cp16O = colpack16::runScratch(xn, w.qkvg, w.qkvgBias, scratch<uint8_t>("fatt.qkvg", colpack16::bufBytes(L, rowsN)), scratch<B16>("fatt.o16", rows * Wp), L, rowsN, 1.f / sqrtf((float)w.D));
+    }
+    if (!cp16O) {
     if (em != xn || xnTrans)
       layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(A + "/query_norm/scale", blk),
                                                                                 P(A + "/query_norm/offset", blk));
@@ -1701,6 +1709,9 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     B16* o = scratch<B16>("fatt.o16", rows * Wp);
     msaFlash<true>(qkvg, nullptr, stride, o, rowsN, w.H, L, 1.f / sqrtf((float)w.D),
                                                      (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
+    cp16O = o;
+    }
+    B16* o = cp16O;
     // ...and its output projection writes the MSA transition's LayerNorm'd rows (outln.cuh), where room allows them whole
     if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
 #if LF_AF2_COLTR90
@@ -4751,6 +4762,7 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
                 msatr90_3wg::warmF16(PH(S + "msa_transition/transition1/weights", b), PH(S + "msa_transition/transition2/weights", b));
               if (C == 256 && cw.H * cw.Dp == 256 && colpack90::on())
                 ptc::kMajor(cw.qkvg, 256, 1024);
+              if constexpr (LF_AF2_COLPACK16 != 0) { if (C == 256 && cw.H * cw.Dp == 256 && colpack16::on()) colpack16::warm(cw.qkvg, cw.qkvgBias); }
             } else {
               if (msatr90f8::on() && C == 256 && I == 1024) {
                 f8m::weight(S + "msa_transition#" + std::to_string(b) + "/w1", PH(S + "msa_transition/transition1/weights", b), C, I);
