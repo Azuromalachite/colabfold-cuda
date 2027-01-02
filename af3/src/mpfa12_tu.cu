@@ -772,8 +772,7 @@ bool geforce12(cudaStream_t stream, bool workstationOnly) {
   if (p.major == 12 && p.minor == 0) {
     if (p.multiProcessorCount == 170 && std::strstr(p.name, "GeForce")) card = 170;
 #if LF_IF2_PRO188_SM12
-    if (p.multiProcessorCount == 188 && std::strstr(p.name, "PRO 6000") &&
-        std::strstr(p.name, "Workstation")) card = 188;
+    if (p.multiProcessorCount == 188 && std::strstr(p.name, "PRO 6000")) card = 188;
 #endif
   }
   cache[dev].store(card, std::memory_order_release);
