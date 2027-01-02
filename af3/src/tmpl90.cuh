@@ -102,7 +102,7 @@ entryProj64K(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ g
         ss += __shfl_xor_sync(~0u, ss, o, 16);
       }
       if (rGlob < total) {
-        const float mean = s / 128.f, v = ss / 128.f - mean * mean + 1e-5f, inv = rsqrtf(v <= 0.f ? 1e-5f : v);
+        const float mean = s / 128.f, var = ss / 128.f - mean * mean + 1e-5f, inv = rsqrtf(var <= 0.f ? 1e-5f : var);
         uint32_t* h2 = reinterpret_cast<uint32_t*>(&outH);
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -304,7 +304,7 @@ exitProj64K(const InT* __restrict__ in, const float* __restrict__ scale, const f
         ss += __shfl_xor_sync(~0u, ss, o, 8);
       }
       if (rGlob < pairs) {
-        const float mean = s / 64.f, v = ss / 64.f - mean * mean + 1e-5f, inv = rsqrtf(v <= 0.f ? 1e-5f : v);
+        const float mean = s / 64.f, var = ss / 64.f - mean * mean + 1e-5f, inv = rsqrtf(var <= 0.f ? 1e-5f : var);
         uint32_t* h2 = reinterpret_cast<uint32_t*>(&outH);
         const float* gPtr = sG + 8 * l8;
         const float* bPtr = sB + 8 * l8;
