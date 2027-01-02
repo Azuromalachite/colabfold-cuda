@@ -1145,8 +1145,8 @@ static int foldMain(int argc, char** argv) {
     const bool wideF8Job = launchWorld == 1 && fast && proc().fp8Asked && !proc().noFp8 && !proc().f32 &&
                            proc().approx == 2 && !sparseAllowed() && ccOf() == 120 &&
                            (gemm16Sms() == 188 ||
-                            (gemm16Sms() == 170 && (((LF_WIDE_F8_MODELS_SM12 & 1) && m == "protenix2") ||
-                                                   ((LF_WIDE_F8_MODELS_SM12 & 2) && m == "opendde")))) &&
+                            (gemm16Sms() == 170 && (((LF_WIDE_F8_5090_BITS & 1) && m == "protenix2") ||
+                                                  ((LF_WIDE_F8_5090_BITS & 2) && m == "opendde")))) &&
                            fp8Tensor();
 #endif
 #if LF_DDE_UNLOCK_SM12
