@@ -142,26 +142,29 @@ def _collect_watch_dirs(file_paths, argv, env):
                 pass
 
     # 3. Relative subdir shadows across search roots (e.g., first/sub/a.h shadowing second/sub/a.h).
-    real_roots = []
+    # Keep lexical and resolved paths paired. For inc/sub -> ../generated,
+    # only the depfile spelling inc/sub/a.h preserves the include suffix sub/.
+    root_pairs = []
     for r in roots:
         if os.path.isdir(r):
             try:
-                real_roots.append((r, os.path.realpath(r)))
+                root_pairs.append((os.path.abspath(r), os.path.realpath(r)))
             except OSError:
                 pass
-    if real_roots:
+    if root_pairs:
         sub_dirs = set()
         for p in file_paths:
             try:
-                rp = os.path.realpath(p)
+                paths = (os.path.abspath(p), os.path.realpath(p))
             except OSError:
                 continue
-            for _, rr in real_roots:
-                prefix = rr.rstrip(os.sep) + os.sep
-                if rp.startswith(prefix):
-                    rel_dir = os.path.dirname(rp[len(prefix):])
-                    if rel_dir:
-                        sub_dirs.add(rel_dir)
+            for pair in root_pairs:
+                for path, root in zip(paths, pair):
+                    prefix = root.rstrip(os.sep) + os.sep
+                    if path.startswith(prefix):
+                        rel_dir = os.path.dirname(path[len(prefix):])
+                        if rel_dir:
+                            sub_dirs.add(rel_dir)
         # A quoted "sub/a.h" searches the including file's directory first,
         # even with a single -I or CPATH root. Freeze the parent list before
         # adding descendants. A missing component is covered by its parent's
