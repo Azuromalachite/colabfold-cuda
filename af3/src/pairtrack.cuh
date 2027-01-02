@@ -6989,7 +6989,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             CK(keptMalloc(&o8, prs * 128)); room = prs * 128;
             fprintf(stderr, "o16b: the attention's output stored as bytes, n %d\n", n);
           }
-          fl90::o16bPackK<<<8192, 256, 0, STREAM>>>(gathered, reinterpret_cast<uint8_t*>(o8), prs * 8); CK(cudaGetLastError());
+          fl90::o16bPack(gathered, reinterpret_cast<uint8_t*>(o8), prs * 8, STREAM);
           gathered = o8; fl90::GATE_OUT.gatherE8 = true;
         }
 #endif
