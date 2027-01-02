@@ -4,7 +4,9 @@
 // eight tiles of the whole launch, and a block that crosses from one pair into the next stages the keys and values of both: 130 blocks,
 // one wave. For the room (48 KB, two blocks an SM) K, V and the bias lie unpadded, and the bias has one stage, refilled behind a barrier
 // once the scores are seeded from it. The arithmetic is flashGridHalf's, in its order, on its 48-key tiles: the same bytes.
-// --define=LF_TOK_PACK12=0: off. --define=LF_TOK_PACK_SM121=1: AF3 also tries GB10 below 114 SMs.
+// --define=LF_TOK_PACK12=0 disables all packing. On GB10 the default covers short
+// 8-bit outputs. LF_TOK_PACK_SM121=0 disables that path. An explicit 1 also tries
+// other lengths and both output formats on sm_121 with fewer than 114 SMs.
 #include "kshard.h"
 #include <type_traits>
 #ifndef LF_TOK_PACK12
@@ -14,7 +16,14 @@
 #define LF_TOK_PACK_SM89 1
 #endif
 #ifndef LF_TOK_PACK_SM121
+#if defined(LF_BUILD_NO_SM120) && LF_BUILD_NO_SM120
 #define LF_TOK_PACK_SM121 0
+#else
+#define LF_TOK_PACK_SM121 1
+#endif
+namespace tokpack12 { inline constexpr bool auto121 = true; }
+#else
+namespace tokpack12 { inline constexpr bool auto121 = false; }
 #endif
 #if (LF_TOK_PACK_SM121) != 0 && (LF_TOK_PACK_SM121) != 1
 #error "LF_TOK_PACK_SM121 must be 0 or 1"
@@ -282,7 +291,9 @@ template <bool OUT8> bool use(int n, int stride, size_t units) {
   const int cc = d.cc;
   const size_t sms = d.sms;
   int& ok = d.ok;
-  const bool gb10 = cc == 121 && sms < 114;
+  // R measured packK<true> on GB10 (#2274). At 256 tokens and above the
+  // regular 48-wide path has first refusal. Keep its fallback unchanged.
+  const bool gb10 = cc == 121 && (auto121 ? (sms == 48 && OUT8 && n < 256) : sms < 114);
 #else
   const int cc = ccOf();
   const size_t sms = gemm16Sms();
