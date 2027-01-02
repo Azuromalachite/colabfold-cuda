@@ -1394,6 +1394,21 @@ EOF
   run7 || exit 1
   want7 "unchanged after nested shadow" 0 0 0
 
+  # Keep the same include spelling but resolve sub/ outside the CPATH root.
+  rm "$SB7/af3/src/sub/value.h"
+  mv "$SB7/inc/sub" "$SB7/generated"
+  ln -s ../generated "$SB7/inc/sub"
+  run7 || exit 1
+  grep -q 'return 3;' "$SB7/cf-af3.tu_two.o" || exit 1
+  run7 || exit 1
+  want7 "unchanged symlinked fallback" 0 0 0
+  printf '#define SHADOW_VAL 5\n' > "$SB7/af3/src/sub/value.h"
+  run7 || exit 1
+  want7 "nested quoted shadow of symlinked fallback" 0 1 1
+  grep -q 'return 5;' "$SB7/cf-af3.tu_two.o" || exit 1
+  run7 || exit 1
+  want7 "unchanged after symlinked fallback shadow" 0 0 0
+
   # 19f. Deleting a required header (no fallback) must run -M and fail the build instead of reusing stale .o!
   rm "$SB7/af3/src/removable.h"
   if run7; then
