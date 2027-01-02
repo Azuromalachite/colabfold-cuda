@@ -7800,11 +7800,35 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const size_t g90PerRow = (size_t)n * (5 * Wd * sizeof(T));
       const bool g90StreamOk = streamNorm && !GRID_JOIN.want && !capturingNow() &&
                                g90PerRow * (size_t)n <= cardBytes() / 4;
+#if LF_GRID90_STREAM_WHOLE_MODELS == 4
+      // Mol-1's eager narrow trunk only. The direct FP8 output below uses one byte per
+      // element. Keep the original two-byte allowance plus Q padding, page rounding
+      // and the row moments. Do not resize a slot owned by a graph or a live bridge.
+      const size_t extra = 128u * 4 * Wd * sizeof(T) + 2 * pages::PAGE + pairs * sizeof(float2);
+      if (g90StreamOk && SCRATCH_DIRECT && !SCRATCH_TALLY && !SCRATCH_NS && SLOT_CAPTURED.empty() &&
+          !strcmp(MEM_PHASE, "trunk") && D == 32 && pairs <= (size_t)INT_MAX &&
+          !flashRegStaged() && !FLASH_QHI && fl90::use(n, n) &&
+#if LF_PAIR_ROW90
+          !bridge &&
+#endif
+          leverRows("grid.rows", g90PerRow, n, baseSpare + tailOutReserve + extra) >= (size_t)n) {
+        // A budget is not an allocation. Secure both actual slots before any producer runs.
+        // On refusal keep the original R. The loop asks for the same names and sizes.
+        T* q = scratch<T>("grid.qkvg", (pairs + 128) * 4 * Wd, false);
+        if (q && scratch<uint8_t>("grid.gathered8", pairs * Wd, false))
+          R = n;
+        else if (q)
+          releaseScratchStream({ "grid.qkvg" });
+        if (proc().mem) fprintf(stderr, "  grid 320 %s %d: %s\n", tr ? "column" : "row", n,
+                                R == (size_t)n ? "whole" : "chunks after allocation refusal");
+      }
+#else
       const bool g90GridOk = gridWhole && !shortPair(pairs, C) &&
                              g90PerRow * (size_t)n <= cardBytes() / 5;
       if ((g90StreamOk || g90GridOk) &&
           leverRows("grid.rows", g90PerRow, n, baseSpare + tailOutReserve) >= (size_t)n)
         R = n;
+#endif
     }
 #endif
   }
