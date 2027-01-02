@@ -56,7 +56,9 @@ def chains(pdb):
     return {k: "".join(v) for k, v in out.items()}
 
 
-_GPU_TOKEN = re.compile(r"[0-9]+|(?:GPU|MIG)-[A-Za-z0-9-]+(?:/[0-9]+/[0-9]+)?")
+# CUDA skips leading spaces and tabs for decimal ordinals but expects a
+# UUID prefix at the start of the token. Trailing whitespace is accepted.
+_GPU_TOKEN = re.compile(r"[ \t]*[0-9]+|(?:GPU|MIG)-[A-Za-z0-9-]+(?:/[0-9]+/[0-9]+)?")
 
 
 # The memory thread joins on every fold exit, including a fold timeout.
@@ -76,7 +78,7 @@ def gpu_count():
     if v is not None:
         n = 0
         for raw in v.split(","):
-            if not _GPU_TOKEN.fullmatch(raw.strip()):
+            if not _GPU_TOKEN.fullmatch(raw.rstrip(" \t")):
                 break
             n += 1
         return n

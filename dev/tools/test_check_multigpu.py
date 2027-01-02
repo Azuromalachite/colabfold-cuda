@@ -34,7 +34,7 @@ class CheckMultiGpuTest(unittest.TestCase):
             self.assertGreaterEqual(result["wall_s"], 1)
             self.assertEqual(out.read_text(), "partial")
 
-    def test_empty_cuda_visible_devices_returns_zero(self):
+    def test_cuda_visible_devices_counts_valid_prefix(self):
         for val, expected in (
             ("", 0),
             ("-1", 0),
@@ -42,6 +42,12 @@ class CheckMultiGpuTest(unittest.TestCase):
             ("0,-1", 1),
             ("0,1", 2),
             ("GPU-1234abcd-5678,MIG-abcd-1234", 2),
+            ("0, 1", 2),
+            ("0,\t1", 2),
+            (" GPU-1234abcd", 0),
+            ("GPU-1234abcd, GPU-5678abcd", 1),
+            ("GPU-1234abcd,\tGPU-5678abcd", 1),
+            ("GPU-1234abcd ,GPU-5678abcd", 2),
             ("0, ,1", 1),
         ):
             with self.subTest(val=val), \
