@@ -3267,10 +3267,10 @@ inline bool flashGrid2R64_40kRun(const half* qkvg, const half* bias, int stride,
 // #2336. Only mode 2 can extend the existing 64-key dispatch by model.
 // 1 OpenBind-0, 2 Boltz-2, 4 RosettaFold3. A100 dense 16-bit, --approx=2.
 // This changes the 48-key reduction order. Score each bit separately.
-// R29, R30. Limit the default to full 108-SM cards. An explicit mask keeps
+// R29, R30, R33. Limit the default to full 108-SM cards. An explicit mask keeps
 // the original sm_80 comparison path, even if it equals the default.
 #ifndef LF_FG2R64_40K_DENSE16
-#define LF_FG2R64_40K_DENSE16 3
+#define LF_FG2R64_40K_DENSE16 7
 inline constexpr bool fg2r64Dense16Auto = true;
 #else
 inline constexpr bool fg2r64Dense16Auto = false;
