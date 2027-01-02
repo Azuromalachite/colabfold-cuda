@@ -7510,7 +7510,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   T* tn = noResidual ? scratch<T>("dt.tn", prows * C) : x;
   int I = C * factor;
   bool anyUp = hasW(Tn + ".superBlocks.0.blocks.0.ffwAToB");
-  T* wide = scratch<T>("dt.wide", prows * (anyUp ? 3 : 2) * I);
+  T* wide = nullptr;
+  auto getWide = [&]() -> T* { if (!wide) wide = scratch<T>("dt.wide", prows * (anyUp ? 3 : 2) * I); return wide; };
   T* gated = scratch<T>("dt.gated", prows * I);
   T* proj = scratch<T>("dt.proj", prows * C);
   zeroOnce(x, prows * C * sizeof(T)); zeroOnce(o, prows * Wd * sizeof(T));
@@ -7965,7 +7966,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (upNr) {
           wNrUpI8 = diffi8::prepareUpSwiglu3(Wh(w1Nr), krows, C, I, at(tn, C), i8T, at(gated, I));
           if (wNrUpI8) nrUpI8Fused3 = true;
-          else wNrUpI8 = diffi8::prepareLinear(Wh(w1Nr), krows, C, 3 * I, at(tn, C), i8T, at(wide, (size_t)3 * I));
+          else wNrUpI8 = diffi8::prepareLinear(Wh(w1Nr), krows, C, 3 * I, at(tn, C), i8T, at(getWide(), (size_t)3 * I));
         } else {
           wNrUpI8 = diffi8::prepareUpSwiglu(Wh(w1Nr), krows, C, I, at(tn, C), i8T, at(gated, I));
         }
@@ -8991,7 +8992,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (up) {
           wUpI8Pre = diffi8::prepareUpSwiglu3(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
           if (wUpI8Pre) upI8Fused3Pre = true;
-          else wUpI8Pre = diffi8::prepareLinear(Wh(w1), krows, C, 3 * I, at(tn, C), i8T, at(wide, (size_t)3 * I));
+          else wUpI8Pre = diffi8::prepareLinear(Wh(w1), krows, C, 3 * I, at(tn, C), i8T, at(getWide(), (size_t)3 * I));
         } else {
           wUpI8Pre = diffi8::prepareUpSwiglu(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
         }
@@ -9068,9 +9069,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             auto& w8 = packed8[wu];
             if (!w8.first) packDenW8(w8, wu, C, N, false);
 #if LF_DT_F8_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-            if (!dtf8_12::runGemm(tn8, w8.first, wide, grows, C, N, 1.f / (adaln8Scale() * w8.second)))
+            if (!dtf8_12::runGemm(tn8, w8.first, getWide(), grows, C, N, 1.f / (adaln8Scale() * w8.second)))
 #endif
-              fp8GemmTN(N, (int)grows, C, 1.f / (adaln8Scale() * w8.second), w8.first, C, 0, tn8, C, 0, wide, N, 0, 1, CUDA_R_16F);
+              fp8GemmTN(N, (int)grows, C, 1.f / (adaln8Scale() * w8.second), w8.first, C, 0, tn8, C, 0, getWide(), N, 0, 1, CUDA_R_16F);
           }
         }
         up8 = true;
@@ -9095,7 +9096,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             if (up) {
               wUpI8 = diffi8::prepareUpSwiglu3(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
               if (wUpI8) upI8Fused3 = true;
-              else wUpI8 = diffi8::prepareLinear(Wh(w1), krows, C, 3 * I, at(tn, C), i8T, at(wide, (size_t)3 * I));
+              else wUpI8 = diffi8::prepareLinear(Wh(w1), krows, C, 3 * I, at(tn, C), i8T, at(getWide(), (size_t)3 * I));
             } else {
               wUpI8 = diffi8::prepareUpSwiglu(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
             }
@@ -9110,7 +9111,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if (up) {
             wUpI8 = diffi8::prepareUpSwiglu3(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
             if (wUpI8) upI8Fused3 = true;
-            else wUpI8 = diffi8::prepareLinear(Wh(w1), krows, C, 3 * I, at(tn, C), i8T, at(wide, (size_t)3 * I));
+            else wUpI8 = diffi8::prepareLinear(Wh(w1), krows, C, 3 * I, at(tn, C), i8T, at(getWide(), (size_t)3 * I));
           } else {
             wUpI8 = diffi8::prepareUpSwiglu(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
           }
@@ -9208,7 +9209,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             diff_rht64::runUpSwiglu3(at(tn, C), rhtT8, rhtTSc, tnRhtReady, Wh(w1), at(gated, I), krows, C, I)) upSwF16Done = true;
 #endif
         else if (!up8 && up && useRht64 && !blk16 && (3 * I) % 128 == 0 &&
-            diff_rht64::runLinear(at(tn, C), rhtT8, rhtTSc, tnRhtReady, Wh(w1), at(wide, (size_t)3 * I), krows, C, 3 * I, 1.f)) upI8WideDone = true;
+            diff_rht64::runLinear(at(tn, C), rhtT8, rhtTSc, tnRhtReady, Wh(w1), at(getWide(), (size_t)3 * I), krows, C, 3 * I, 1.f)) upI8WideDone = true;
         if (tnRhtReady && !upSwF16Done && !upI8WideDone) lfFailJob("rht64: fused AdaLN UpSw did not consume rhtT8");
 #endif
         if (!up8 && wUpI8) {
@@ -9228,7 +9229,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #endif
           } else {
             (void)upI8Fused3;
-            diffi8::launchLinear(wUpI8, at(tn, C), i8T, i8TSc, tnI8Ready, at(wide, (size_t)3 * I), krows, C, 3 * I, 1.f);
+            diffi8::launchLinear(wUpI8, at(tn, C), i8T, i8TSc, tnI8Ready, at(getWide(), (size_t)3 * I), krows, C, 3 * I, 1.f);
             upI8WideDone = true;
           }
         }
@@ -9436,10 +9437,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       bool upMx8Done = false;
       if constexpr (std::is_same_v<T, half>)
         if (!up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && up && !noResidual &&
-            mx8df12::runLinear(at(tn, C), at(wide, (size_t)3 * I), krows, C, 3 * I, w1)) upMx8Done = true;
-      if (!up8 && !upSwF16Done && !upI8WideDone && !upMx8Done) diffLinear16F<T>(blk16, at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
+            mx8df12::runLinear(at(tn, C), at(getWide(), (size_t)3 * I), krows, C, 3 * I, w1)) upMx8Done = true;
+      if (!up8 && !upSwF16Done && !upI8WideDone && !upMx8Done) diffLinear16F<T>(blk16, at(tn, C), at(getWide(), (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
 #else
-      if (!up8 && !upSwF16Done && !upI8WideDone) diffLinear16F<T>(blk16, at(tn, C), at(wide, (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
+      if (!up8 && !upSwF16Done && !upI8WideDone) diffLinear16F<T>(blk16, at(tn, C), at(getWide(), (size_t)(up ? 3 : 2) * I), grows, C, up ? 3 * I : 2 * I, w1);
 #endif
       // (a Hopper card's FP8 forms: the down projection an e4m3 GEMM - the gated activation written e4m3 by the SwiGLU, the
       // weight e4m3. Emulated, both are free in the fold - 5CAJ 0.00-0.02 A from the exact one at the same seed, dev/af3.md - and
@@ -9462,7 +9463,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           const auto w8 = denW8(Wh(B + ".ffwTransition2"), I, C, zy8);
           if (!upSw90Done) {
             SWIGLU_E8 = downScale;
-            swiglu<T>(wide, gated, krows, I, up);
+            swiglu<T>(getWide(), gated, krows, I, up);
             SWIGLU_E8 = 0.f;
           }
           e8Sat("denoiser: transition gated (down8Scale)", gated, (size_t)krows * I);
@@ -9481,7 +9482,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
       }
       if (!down8) {
-        if (!upSwF16Done) swiglu<T>(at(wide, (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
+        if (!upSwF16Done) swiglu<T>(at(getWide(), (size_t)(up ? 3 : 2) * I), at(gated, I), krows, I, up);
         bool dDone = false;
         if constexpr (std::is_same_v<T, half>) {
           // (opus-55-opt-h100) the down projection on the hand f16 kernel at 152-row tiles: 9 x 12 = 108 CTAs, one wave
