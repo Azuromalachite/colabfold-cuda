@@ -751,7 +751,7 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
   gemm(sInputs, F("msaEncoder/projectInputs"), fromInputs, T, Si, Cm);
   if (msa16::on(T, C, Cm, deterministic)) {
     msa16::encode(zi, rowsD, delD, maskD, fromInputs, S, T, Cm, C);
-    releaseScratch({ "msa.", "msak." });
+    releaseScratch({ "msa.", "msak.", "msah." });
     return;
   }
   float* m = scratch<float>("msak.m", R * Cm);
@@ -768,7 +768,7 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
     }
     trunkBlock(zi, pmask, T, C, "msaEncoder/blocks", b);
   }
-  releaseScratch({ "msa.", "msak." });
+  releaseScratch({ "msa.", "msak.", "msah." });
 }
 // The same encoder for a fold whose passes each draw their own rows, with the pair bf16 from z_init to the recycle (LF_EF2_ZI16; ef2.cu).
 // What every pass shares is made once: z_init before the encoder (`base`), the column mask, its pair counts, the inputs' projection. The
@@ -829,6 +829,6 @@ inline void encodePass(Passes& st, const B16* base, B16* pair, const float* sInp
   msaEmbedEf2Bf16V<<<blocks(R * (Cm >> 2)), 256, 0, STREAM>>>(st.rows[k], st.del[k], st.mask, F("msaEncoder/embed"), st.fromInputs, m, R, T, Cm);
   CK(cudaEventRecord(st.read[k], STREAM));
   encodeBlocks(base, pair, m, st.mask, st.count, st.pmask, dr.S, T, Cm, C);
-  if (shortPair(P, C)) releaseScratch({ "msa.", "msak." }); else releaseScratchStream({ "msa.", "msak." });
+  if (shortPair(P, C)) releaseScratch({ "msa.", "msak.", "msah." }); else releaseScratchStream({ "msa.", "msak.", "msah." });
 }
 }  // namespace msa16
