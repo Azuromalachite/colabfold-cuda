@@ -605,7 +605,8 @@ static int foldMain(int argc, char** argv) {
     const bool qk32Want8  = (LF_BILINEAR_QK_D32_8 != 0) && fp8Asked90();
 #if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
     live::CHAI_QK32.clear();
-    const bool qk32Sm12 = (LF_BILINEAR_QK_D32_8 != 0) && (ccOf() == 120 || ccOf() == 121) && fp8Tensor();
+    const bool qk32Sm12 = (LF_BILINEAR_QK_D32_8 != 0) && (ccOf() == 120 || ccOf() == 121) && fp8Tensor() &&
+                          (!LF_CHAI_QK32_SM12_AUTO || tri90::smCount() == 188);
 #else
     constexpr bool qk32Sm12 = false;
 #endif
