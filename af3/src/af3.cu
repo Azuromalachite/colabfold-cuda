@@ -1121,6 +1121,10 @@ static int foldMain(int argc, char** argv) {
     if (m == "opendde" && ccOf() == 89 && gemm16Sms() == LF_DDE_PROJ_SM89_SMS && mg::WORLD == 1 && fitsSmem(ddeproj89::SHARED))
       CK(ddeproj89::probe(ddeproj89::MODEL_ON));
 #endif
+#if LF_WIDE_F8_MODELS_SM12 && (!LF_MXFP8_GRID_SM12 || !LF_MXFP8_GRID_1PBIG_SM12 || \
+    !LF_MXFP8_GRID_BIAS_SM12 || LF_FG2R_L2_SM12 != 1 || LF_PAIR_FP16)
+#error "LF_WIDE_F8_MODELS_SM12 requires the ordinary BF16 pair, MXFP8 grid, 1PBIG, bias and L2 mode 1"
+#endif
 #ifndef LF_DDE_UNLOCK_SM12
 #define LF_DDE_UNLOCK_SM12 0
 #endif

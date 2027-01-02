@@ -5826,6 +5826,10 @@ inline bool fg2rl2Ready(int cc) {
 }
 #if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
 inline bool fg2rl2RR4Ready() {
+#if LF_WIDE_F8_MODELS_SM12
+  // Before the per-device cache: a previous eligible fold must not enable RR4 for this one.
+  if (!mx8g12::jobF8Width) return false;
+#endif
   if (ccOf() != 120 || !fitsSmem(fg2rl2::SMEM_RR4)) return false;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {

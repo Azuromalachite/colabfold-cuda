@@ -2803,7 +2803,7 @@ static LF_TLS int ready1PBigMask = 0;
 #if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
 static LF_TLS int ready1PBigF8Mask = 0;
 #endif
-#if !LF_MXFP8_GRID_1PBIG_EXT_SM12
+#if !LF_MXFP8_GRID_1PBIG_EXT_SM12 || LF_WIDE_F8_MODELS_SM12
 template <int C>
 static bool prep1PBig() {
   constexpr size_t sm = smem1PBig(C);
@@ -2831,7 +2831,8 @@ static bool prep1PBig() {
 #endif
   return true;
 }
-#else
+#endif
+#if LF_MXFP8_GRID_1PBIG_EXT_SM12
 template <int C, int HMAX, int BM_OVR, size_t SM
 #if LF_MOL1_F8L128_SM12
           , bool F8OUT = false
@@ -2948,12 +2949,18 @@ bool ready() {
         cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
         cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
         cudaDeviceGetAttribute(&maxSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
-        maj == 12 && (min == 0 || min == 1) && maxSmem > 0) {
+        maj == 12 && (min == 0 || (!LF_WIDE_F8_MODELS_SM12 && min == 1)) && maxSmem > 0) {
       const int targetBin = maj * 10 + min;
       const size_t maxSm = (size_t)maxSmem;
+#if LF_WIDE_F8_MODELS_SM12
+      // Retain the ordinary half-output readiness check, even with a JIT-selected image.
+      // The additional high-head and FP8 variants below still require native code.
+      ready1PBigMask = (prep1PBig<320>() ? 1 : 0) | (prep1PBig<384>() ? 2 : 0) | (prep1PBig<512>() ? 4 : 0);
+#else
       ready1PBigMask = (prep1PBigExtBase<320, SMEM_1PBIG_320>(targetBin, maxSm) ? 1 : 0) |
                        (prep1PBigExtBase<384, SMEM_1PBIG_384>(targetBin, maxSm) ? 2 : 0) |
                        (prep1PBigExtBase<512, SMEM_1PBIG_512>(targetBin, maxSm) ? 4 : 0);
+#endif
 #if LF_MXFP8_GRID_BIAS_SM12
       if (prep1PBigExtPair<320, 12, 0, SMEM_1PBIG_320>(targetBin, maxSm) &&
           prep1PBigExtPair<320, 16, 0, SMEM_1PBIG_320>(targetBin, maxSm))

@@ -9,6 +9,7 @@
 //   -DLF_FG2R_L2_SM12=1 : 128x2 BK=32 swizzled Bias, 2 CTAs/SM (32 KB SMEM, 8wx2=16w/SM, 0 spills, -23.6% @ L=1400 / -17.6% @ L=400)
 //   -DLF_FG2R_L2_SM12=2 : 192x2 BK=48, 1 CTA/SM (66 KB SMEM, 12w, 0 spills, -13.1% @ L=1400 / -2.9% @ L=400, 0-ulp SHA-256 bit-exact!)
 #pragma once
+#include "wide_f8_sm12.h"
 #ifndef LF_FG2R_L2_SM12
 #define LF_FG2R_L2_SM12 1
 #endif

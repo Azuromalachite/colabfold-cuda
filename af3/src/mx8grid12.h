@@ -10,6 +10,7 @@
 //                            C >= LF_MXFP8_GRID_MIN_C (default 256); excludes confidence.* / ddeConfidence.*,
 //                            C=128, --no-fp8*, --f32, and non-sm_120a/121a cards 100% untouched.
 #pragma once
+#include "wide_f8_sm12.h"
 #include "mpfa12.h"  // LF_MXFP8_GRID_SM12 and its optional MPFA producer.
 #ifndef LF_MXFP8_GRID_MIN_C
 #define LF_MXFP8_GRID_MIN_C 256

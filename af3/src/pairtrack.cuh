@@ -1317,7 +1317,7 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #include "mx8touttin12host.cuh"
 #endif
 #include "mx8grid12.h"
-#if LF_WIDE_F8L128_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_WIDE_F8L128_SM12 && !LF_WIDE_F8_MODELS_SM12 && defined(LF_AF3_MAIN_TU)
 namespace mx8g12 { inline LF_TLS int jobF8Width = 0; }
 #endif
 #if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
@@ -7456,7 +7456,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       {
         // Decide the packing format once per job shape, before free memory
         // can affect bias fusion or the number of rows in a chunk.
-        const bool cOk = (C == 320) || (LF_MXFP8_GRID_1PBIG_448_SM12 && C == 448)
+        const bool cOk = (!LF_WIDE_F8_MODELS_SM12 &&
+                          (C == 320 || (LF_MXFP8_GRID_1PBIG_448_SM12 && C == 448)))
 #if LF_WIDE_F8L128_SM12
                          || (C > 0 && C == mx8g12::jobF8Width && Wd == C)
 #endif
