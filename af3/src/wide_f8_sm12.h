@@ -1,4 +1,4 @@
-// One switch for the dense FP8 level-2 paths measured on the 188-SM RTX PRO 6000.
+// Dense FP8 level 2 on RTX PRO 6000 (188 SMs) and, for bits 1 and 2, RTX 5090 (170 SMs).
 // Match LF_WIDE_F8L128_SM12's width bits: 1 Protenix-2, 2 OpenDDE, 4 OpenDDE-v2.
 // Include before the local defaults in BOTH device units and their host callers.
 #pragma once

@@ -1140,9 +1140,13 @@ static int foldMain(int argc, char** argv) {
 #error "LF_DDE_UNLOCK_SM12 must be in [0, 3] (1 OpenDDE, 2 OpenDDE-v2)"
 #endif
 #if LF_DDE_UNLOCK_SM12 || LF_WIDE_F8L128_SM12
-    // A width alone must not opt another model or the 121 path into the experiment.
+    // Keep standalone experiments and OpenDDE-v2 on the RTX PRO 6000.
+    // R checked the combined switch for Protenix-2 and OpenDDE on the RTX 5090.
     const bool wideF8Job = launchWorld == 1 && fast && proc().fp8Asked && !proc().noFp8 && !proc().f32 &&
-                           proc().approx == 2 && !sparseAllowed() && ccOf() == 120 && gemm16Sms() == 188 &&
+                           proc().approx == 2 && !sparseAllowed() && ccOf() == 120 &&
+                           (gemm16Sms() == 188 ||
+                            (gemm16Sms() == 170 && (((LF_WIDE_F8_MODELS_SM12 & 1) && m == "protenix2") ||
+                                                   ((LF_WIDE_F8_MODELS_SM12 & 2) && m == "opendde")))) &&
                            fp8Tensor();
 #endif
 #if LF_DDE_UNLOCK_SM12
