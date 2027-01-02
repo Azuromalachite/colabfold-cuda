@@ -1389,22 +1389,24 @@ fg2r64Sm12Bk48Rr2K(const half* __restrict__ qkvg, const half* __restrict__ bias,
       t0_[mt] = fmaxf(__low2float(x0), __high2float(x0));
       t1_[mt] = fmaxf(__low2float(x1), __high2float(x1));
     }
-    bool full = true;
-    if constexpr (SPEC) {
-      if (!isFirst) {
-        bool over = false;
+    bool full[MT];
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-          over |= (t0_[mt] > __low2float(mxh[mt]) + SPEC_RISE) || (t1_[mt] > __high2float(mxh[mt]) + SPEC_RISE);
+    for (int mt = 0; mt < MT; ++mt) {
+      bool f = true;
+      if constexpr (SPEC) {
+        if (!isFirst) {
+          const bool over = (t0_[mt] > __low2float(mxh[mt]) + SPEC_RISE) ||
+                            (t1_[mt] > __high2float(mxh[mt]) + SPEC_RISE);
+          f = __any_sync(~0u, over);
         }
-        full = __any_sync(~0u, over);
       }
+      full[mt] = f;
     }
     uint32_t vb[2][4];
     ldsm4tu(vb[0], V + vOff0);
-    if (full) {
 #pragma unroll
-      for (int mt = 0; mt < MT; ++mt) {
+    for (int mt = 0; mt < MT; ++mt) {
+      if (full[mt]) {
         float t0 = t0_[mt], t1 = t1_[mt];
         t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1));
         t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
@@ -1985,14 +1987,15 @@ static int probeAndConfigure(int dev) {
   if (sms > 0) {
     s_sms[dev].store(sms, std::memory_order_release);
     const int targetBin = maj * 10 + min;
-    if ((size_t)maxOpt >= BK32_RR3_SMEM &&
+    const bool allowRr = LF_FG2R64_RR_SM12_AUTO ? (targetBin == 120 && sms >= 188) : true;
+    if (allowRr && (size_t)maxOpt >= BK32_RR3_SMEM &&
         cfgKernelRr(fg2r64Sm12Bk32Rr3K<half, false>, BK32_RR3_SMEM, BK32_RR3_WARPS * 32, targetBin, maxOpt) &&
         cfgKernelRr(fg2r64Sm12Bk32Rr3K<half, true>,  BK32_RR3_SMEM, BK32_RR3_WARPS * 32, targetBin, maxOpt) &&
         cfgKernelRr(fg2r64Sm12Bk32Rr3K<__nv_bfloat16, false>, BK32_RR3_SMEM, BK32_RR3_WARPS * 32, targetBin, maxOpt) &&
         cfgKernelRr(fg2r64Sm12Bk32Rr3K<__nv_bfloat16, true>,  BK32_RR3_SMEM, BK32_RR3_WARPS * 32, targetBin, maxOpt)) {
       mask |= READY_BK32_RR3;
     }
-    if ((size_t)maxOpt >= BK48_RR2_SMEM &&
+    if (allowRr && (size_t)maxOpt >= BK48_RR2_SMEM &&
         cfgKernelRr(fg2r64Sm12Bk48Rr2K<half, false, true>,  BK48_RR2_SMEM, BK48_RR2_WARPS * 32, targetBin, maxOpt) &&
         cfgKernelRr(fg2r64Sm12Bk48Rr2K<half, true,  true>,  BK48_RR2_SMEM, BK48_RR2_WARPS * 32, targetBin, maxOpt) &&
         cfgKernelRr(fg2r64Sm12Bk48Rr2K<half, false, false>, BK48_RR2_SMEM, BK48_RR2_WARPS * 32, targetBin, maxOpt) &&

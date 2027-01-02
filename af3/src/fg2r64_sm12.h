@@ -25,7 +25,13 @@
 #pragma once
 #include "fg2r64_sm12_flags.h"
 #ifndef LF_FG2R64_RR_SM12
-#define LF_FG2R64_RR_SM12 0
+#define LF_FG2R64_RR_SM12 1
+#define LF_FG2R64_RR_SM12_AUTO 1
+#else
+#define LF_FG2R64_RR_SM12_AUTO 0
+#endif
+#if LF_FG2R64_RR_SM12 != 0 && LF_FG2R64_RR_SM12 != 1
+#error "LF_FG2R64_RR_SM12 must be 0 or 1"
 #endif
 
 #if LF_FG2R64_SM12
