@@ -1452,7 +1452,7 @@ __device__ __forceinline__ uint32_t packS8x4(float a, float b, float c, float d)
 // Fused exact-FP32 router GEMM + top-7 selection + activation prep (half for V2, dynamic per-row int8 for I8).
 // Eliminates cublasGemmEx(router) + logits HBM buffer + toHalfMaskK + route80K (3 kernels -> 1 kernel, 1 HBM read of x).
 // BM_R in {16, 32}, NTHR = 128. Needs C % 16 == 0 (all ofold MoE shapes have C in {64, 384, 512, 768}).
-template <int BM_R, bool OUT_I8>
+template <int BM_R, bool OUT_I8, bool NAN_GUARD = false>
 __global__ void __launch_bounds__(128, 4)
 routeAndPrep80K(const float* __restrict__ xp, const float* __restrict__ wRouter,
                 const int* __restrict__ groups, const float* __restrict__ valid,
@@ -1720,7 +1720,11 @@ routeAndPrep80K(const float* __restrict__ xp, const float* __restrict__ wRouter,
           float s = 0.f;
 #pragma unroll
           for (int k = 0; k < TOPK; ++k) s += csc[k];
-          s = fmaxf(s, 1.17549435e-38f);
+          if constexpr (NAN_GUARD) {
+            s = (s == s) ? fmaxf(s, 1.17549435e-38f) : s;
+          } else {
+            s = fmaxf(s, 1.17549435e-38f);
+          }
 #pragma unroll
           for (int k = 0; k < TOPK; ++k) {
             sel[p * TOPK + k] = chosen[k];
@@ -4267,7 +4271,7 @@ __device__ __forceinline__ uint32_t packS16x2W6(float a, float b) {
   return __byte_perm(b0, b1, 0x5410);
 }
 
-template <int BM_R, bool OUT_I8>
+template <int BM_R, bool OUT_I8, bool NAN_GUARD = false>
 __global__ void __launch_bounds__(128, 4)
 routeAndPrep80W6K(const float* __restrict__ xp, const half* __restrict__ wRouterH,
                   const int* __restrict__ groups, const float* __restrict__ valid,
@@ -4534,7 +4538,11 @@ routeAndPrep80W6K(const float* __restrict__ xp, const half* __restrict__ wRouter
           float s = 0.f;
 #pragma unroll
           for (int k = 0; k < TOPK; ++k) s += csc[k];
-          s = fmaxf(s, 1.17549435e-38f);
+          if constexpr (NAN_GUARD) {
+            s = (s == s) ? fmaxf(s, 1.17549435e-38f) : s;
+          } else {
+            s = fmaxf(s, 1.17549435e-38f);
+          }
 #pragma unroll
           for (int k = 0; k < TOPK; ++k) {
             sel[p * TOPK + k] = chosen[k];
@@ -5100,6 +5108,470 @@ groupedDown80I8W6K(const int8_t* __restrict__ Hb, const float* __restrict__ hbSc
 ;
 #endif
 
+#if LF_OFOLD_MOE80_W6 && LF_OFOLD_MOE_ZEROYBH
+inline constexpr float ZEROYBH_SCALE = 32768.0f;            // Q15 (2^15, res 3.05e-5, 32x finer than FP16 YbH)
+inline constexpr float ZEROYBH_INV_SCALE = 1.0f / 32768.0f;
+inline constexpr float ZEROYBH_MAX_VAL = 8192.0f;           // 7 * 8192 * 32768 = 1.879e9 < INT32_MAX
+inline constexpr int32_t ZEROYBH_MAX_Q = (int32_t)(ZEROYBH_MAX_VAL * ZEROYBH_SCALE);
+static_assert((int64_t)TOPK * (int64_t)ZEROYBH_MAX_Q <= INT32_MAX, "Q15 int32 atomic headroom");
+
+// Keeps assign80K untouched for moe120_mx8; additionally records routing weight wsel[t] into slotW[s].
+__global__ void __launch_bounds__(128)
+assign80W6ZeroYbhK(int* __restrict__ sel, const float* __restrict__ wsel,
+                   const int* __restrict__ offset, int* __restrict__ cursor,
+                   int* __restrict__ slotPos, float* __restrict__ slotW, uint32_t tot)
+#if LF_OFOLD_OWN(9)
+{
+  __shared__ int sCnt[NE];
+  __shared__ int sBase[NE];
+  const int tid = threadIdx.x;
+  if (tid < NE) sCnt[tid] = 0;
+  __syncthreads();
+
+  const uint32_t t = (uint32_t)blockIdx.x * 128u + (uint32_t)tid;
+  int e = -1;
+  int loc = 0;
+  if (t < tot) {
+    e = sel[t];
+    if (e >= 0) loc = atomicAdd(&sCnt[e], 1);
+  }
+  __syncthreads();
+  if (tid < NE && sCnt[tid]) {
+    sBase[tid] = offset[tid] + atomicAdd(&cursor[tid], sCnt[tid]);
+  }
+  __syncthreads();
+  if (e >= 0) {
+    const int s = sBase[e] + loc;
+    slotPos[s] = (int)(t / (uint32_t)TOPK);
+    slotW[s] = wsel[t];
+    sel[t] = s;
+  }
+}
+#else
+;
+#endif
+
+// Zero-YbH W6 INT8 Down:
+//   SHARED=false: routed experts accumulate Q15 int32 into op via coalesced red.global.add.s32 (128B/warp).
+//   SHARED=true:  runs AFTER routed, reads op as int32, adds shared output in f32, writes final float* op.
+// Preserves 2 CTAs/SM under sm_89's 50,176 B/CTA SMEM cliff by staging sWts[BM] in dead stage SMEM after cp_wait<0>.
+template <int BM, int BN, int ST, int GRP, bool SHARED, bool TILE_X>
+__global__ void __launch_bounds__((BM == 128 || (BM == 64 && BN == 128)) ? 256 : 128, 2)
+groupedDown80I8W6ZeroYbhK(const int8_t* __restrict__ Hb, const float* __restrict__ hbScale, size_t hbStride,
+                          const int* __restrict__ slotPos, const float* __restrict__ slotW,
+                          const int8_t* __restrict__ W3, const float* __restrict__ W3s,
+                          long long wStride, int N, int K,
+                          const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
+                          size_t sharedP, const float* __restrict__ valid,
+                          int* __restrict__ dOvf, uint32_t* __restrict__ nfClass, void* __restrict__ outPtr)
+#if LF_OFOLD_OWN(9)
+{
+  if constexpr (skipMoeW6) LF_TRAP
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int NTHR = (BM == 128 || (BM == 64 && BN == 128)) ? 256 : 128;
+  constexpr int NWARP = NTHR >> 5;
+  constexpr int WM_WARPS = (BM == 128) ? 4 : ((BM == 64) ? 2 : 1);
+  constexpr int WN_WARPS = NWARP / WM_WARPS;
+  constexpr int MI = (BM / WM_WARPS) / 16;
+  constexpr int NJ = (BN / WN_WARPS) / 16;
+  constexpr int R_STEP = NTHR >> 2;
+  constexpr int PB = BN / R_STEP;
+  constexpr int BK = 64;
+  constexpr uint32_t SA_B = (uint32_t)(BM * BK);
+  constexpr uint32_t SB_B = (uint32_t)(BN * BK);
+  constexpr uint32_t STAGE_B = SA_B + SB_B;
+  constexpr uint32_t RING_B = (uint32_t)ST * STAGE_B;
+  constexpr int EPI_ROWS = WM_WARPS * 16;
+  constexpr int EPI_LD = BN + 4;
+  constexpr bool USE_DYN = (BM == 128 && BN == 128);
+  constexpr size_t STAGE_BYTES = USE_DYN ? 49152u : (size_t)(ST * (BM + BN) * BK);
+  static_assert((size_t)EPI_ROWS * (size_t)EPI_LD * sizeof(float) + (size_t)BM * sizeof(float) <= STAGE_BYTES,
+                "sWts must fit inside dead stage SMEM");
+
+  const int tile = TILE_X ? (int)blockIdx.x : (int)blockIdx.y;
+  const int n0 = (TILE_X ? (int)blockIdx.y : (int)blockIdx.x) * BN;
+  if constexpr (!SHARED) { if (tile >= *nTiles) return; }
+  else { if ((size_t)tile * (size_t)BM >= sharedP) return; }
+  const int e = SHARED ? 0 : tileExpert[tile];
+  const int8_t* w3 = W3 + (long long)e * wStride;
+  const float* w3s = W3s + (long long)e * (long long)N;
+
+  extern __shared__ __align__(16) uint8_t dynSmem[];
+  __shared__ __align__(16) int8_t staticSmem[USE_DYN ? 16 : (ST * (BM + BN) * BK)];
+  int8_t* stagePtr = USE_DYN ? reinterpret_cast<int8_t*>(dynSmem) : staticSmem;
+  float* epiPtr = reinterpret_cast<float*>(stagePtr);
+  __shared__ int rows[BM];
+  __shared__ float wts[SHARED ? BM : 1];
+
+  const int tid = threadIdx.x;
+  if (tid < BM) {
+    const size_t s = (size_t)tile * (size_t)BM + (size_t)tid;
+    if constexpr (SHARED) {
+      const bool okS = (s < sharedP);
+      rows[tid] = okS ? (int)s : -1;
+      wts[tid] = (okS && (!valid || valid[s] != 0.f)) ? 1.f : 0.f;
+    } else {
+      rows[tid] = slotPos[s];
+    }
+  }
+  __syncthreads();
+
+  const int kc = (K + 63) >> 6;
+  const int numGroups = (K + GRP - 1) / GRP;
+  const uint32_t smBase = su32(stagePtr);
+  const int r0 = tid >> 2, c16 = (tid & 3) << 4;
+  const uint32_t dA0 = smBase + (uint32_t)sw64B(r0, c16);
+
+  constexpr int PA = (BM >= R_STEP) ? (BM / R_STEP) : 1;
+  uint32_t okMask = 0u;
+  if constexpr (BM >= R_STEP) {
+#pragma unroll
+    for (int p = 0; p < PA; ++p) if (rows[r0 + p * R_STEP] >= 0) okMask |= (1u << p);
+  } else {
+    if (r0 < BM && rows[r0] >= 0) okMask = 1u;
+  }
+#pragma unroll
+  for (int p = 0; p < PB; ++p) if (n0 + r0 + p * R_STEP < N) okMask |= (1u << (8 + p));
+
+  const int8_t* hbTilePtr = Hb + (size_t)tile * (size_t)BM * (size_t)K;
+  const int aThrOff = (r0 < BM ? r0 : 0) * K + c16;
+  const int bThrOff = ((n0 + r0 < N) ? (n0 + r0) : 0) * K + c16;
+  const int stepOff = R_STEP * K;
+
+  auto nextOff = [](uint32_t o) -> uint32_t { o += STAGE_B; return (o == RING_B) ? 0u : o; };
+  auto issue = [&](uint32_t stByte, int k) {
+    const int kOff = k * 64;
+    const bool kIn = (GRP == 64) ? true : (kOff + c16 < K);
+    if constexpr (BM >= R_STEP) {
+#pragma unroll
+      for (int p = 0; p < PA; ++p)
+        cp16(dA0 + stByte + (uint32_t)(p * R_STEP * 64), hbTilePtr + (size_t)(aThrOff + p * stepOff + kOff), (((okMask >> p) & 1u) != 0u) && kIn);
+    } else {
+      if (r0 < BM) cp16(dA0 + stByte, hbTilePtr + (size_t)(aThrOff + kOff), ((okMask & 1u) != 0u) && kIn);
+    }
+#pragma unroll
+    for (int p = 0; p < PB; ++p) {
+      const bool ok = (((okMask >> (8 + p)) & 1u) != 0u) && kIn;
+      const int offB = ok ? (bThrOff + p * stepOff + kOff) : 0;
+      cp16(dA0 + SA_B + stByte + (uint32_t)(p * R_STEP * 64), w3 + (size_t)offB, ok);
+    }
+  };
+
+  float facc[MI][2 * NJ][4] = {};
+  uint32_t wrOff = 0u, rdOff = 0u;
+#pragma unroll
+  for (int s = 0; s < ST - 1; ++s) {
+    if (s < kc) { issue(wrOff, s); wrOff = nextOff(wrOff); }
+    cp_commit();
+  }
+
+  const int warp = tid >> 5, lane = tid & 31;
+  const int wm = warp % WM_WARPS, wn = warp / WM_WARPS;
+  const int aRow0 = wm * (MI * 16) + (lane & 15), aCol = (lane >> 4) << 4;
+  const int bRow0 = wn * (NJ * 16) + (lane & 7) + ((lane >> 4) << 3), bCol = ((lane >> 3) & 1) << 4;
+  const uint32_t aOff0 = smBase + (uint32_t)sw64B(aRow0, aCol);
+  const uint32_t bOff0 = smBase + SA_B + (uint32_t)sw64B(bRow0, bCol);
+  const float* scTilePtr = hbScale + (size_t)tile * (size_t)BM + (wm * (MI * 16) + (lane >> 2));
+
+#pragma unroll 1
+  for (int k = 0; k < kc; ++k) {
+    cp_wait<ST - 2>();
+    __syncthreads();
+    if (k + ST - 1 < kc) { issue(wrOff, k + ST - 1); wrOff = nextOff(wrOff); }
+    cp_commit();
+
+    const uint32_t a0 = aOff0 + rdOff;
+    const uint32_t b0 = bOff0 + rdOff;
+    if constexpr (GRP == 64 && BM == 128 && BN == 128) {
+      const float* scBase = scTilePtr + (size_t)k * hbStride;
+      float sA[MI][2];
+#pragma unroll
+      for (int mi = 0; mi < MI; ++mi) {
+        sA[mi][0] = __ldg(scBase + (size_t)(mi * 16));
+        sA[mi][1] = __ldg(scBase + (size_t)(mi * 16 + 8));
+      }
+#pragma unroll 1
+      for (int sub = 0; sub < 2; ++sub) {
+        const uint32_t x32 = (uint32_t)(sub * 32);
+        uint32_t af[MI][4];
+#pragma unroll
+        for (int mi = 0; mi < MI; ++mi) ldsm4(af[mi], (a0 ^ x32) + (uint32_t)(mi * 1024));
+#pragma unroll
+        for (int nj = 0; nj < NJ; ++nj) {
+          uint32_t bf[4];
+          ldsm4(bf, (b0 ^ x32) + (uint32_t)(nj * 1024));
+#pragma unroll
+          for (int mi = 0; mi < MI; ++mi) {
+            int ic0[4] = {0, 0, 0, 0};
+            int ic1[4] = {0, 0, 0, 0};
+            mmaS8(ic0, af[mi], bf[0], bf[1]);
+            mmaS8(ic1, af[mi], bf[2], bf[3]);
+            facc[mi][2 * nj][0]     = fmaf(fi64Fast(ic0[0]), sA[mi][0], facc[mi][2 * nj][0]);
+            facc[mi][2 * nj][1]     = fmaf(fi64Fast(ic0[1]), sA[mi][0], facc[mi][2 * nj][1]);
+            facc[mi][2 * nj][2]     = fmaf(fi64Fast(ic0[2]), sA[mi][1], facc[mi][2 * nj][2]);
+            facc[mi][2 * nj][3]     = fmaf(fi64Fast(ic0[3]), sA[mi][1], facc[mi][2 * nj][3]);
+            facc[mi][2 * nj + 1][0] = fmaf(fi64Fast(ic1[0]), sA[mi][0], facc[mi][2 * nj + 1][0]);
+            facc[mi][2 * nj + 1][1] = fmaf(fi64Fast(ic1[1]), sA[mi][0], facc[mi][2 * nj + 1][1]);
+            facc[mi][2 * nj + 1][2] = fmaf(fi64Fast(ic1[2]), sA[mi][1], facc[mi][2 * nj + 1][2]);
+            facc[mi][2 * nj + 1][3] = fmaf(fi64Fast(ic1[3]), sA[mi][1], facc[mi][2 * nj + 1][3]);
+          }
+        }
+      }
+    } else if constexpr (GRP == 64) {
+      const float* scBase = scTilePtr + (size_t)k * hbStride;
+#pragma unroll
+      for (int mi = 0; mi < MI; ++mi) {
+        const float sa0 = __ldg(scBase + (size_t)(mi * 16));
+        const float sa1 = __ldg(scBase + (size_t)(mi * 16 + 8));
+        uint32_t af0[4], af1[4];
+        ldsm4(af0, a0 + (uint32_t)(mi * 1024));
+        ldsm4(af1, (a0 ^ 32u) + (uint32_t)(mi * 1024));
+#pragma unroll
+        for (int nj = 0; nj < NJ; ++nj) {
+          uint32_t bf[4];
+          int ic0[4] = {0, 0, 0, 0};
+          int ic1[4] = {0, 0, 0, 0};
+          ldsm4(bf, b0 + (uint32_t)(nj * 1024));
+          mmaS8(ic0, af0, bf[0], bf[1]);
+          mmaS8(ic1, af0, bf[2], bf[3]);
+          ldsm4(bf, (b0 ^ 32u) + (uint32_t)(nj * 1024));
+          mmaS8(ic0, af1, bf[0], bf[1]);
+          mmaS8(ic1, af1, bf[2], bf[3]);
+#if LF_OFOLD_MOE_LP
+          facc[mi][2 * nj][0]     = fmaf(fi64Fast(ic0[0]), sa0, facc[mi][2 * nj][0]);
+          facc[mi][2 * nj][1]     = fmaf(fi64Fast(ic0[1]), sa0, facc[mi][2 * nj][1]);
+          facc[mi][2 * nj][2]     = fmaf(fi64Fast(ic0[2]), sa1, facc[mi][2 * nj][2]);
+          facc[mi][2 * nj][3]     = fmaf(fi64Fast(ic0[3]), sa1, facc[mi][2 * nj][3]);
+          facc[mi][2 * nj + 1][0] = fmaf(fi64Fast(ic1[0]), sa0, facc[mi][2 * nj + 1][0]);
+          facc[mi][2 * nj + 1][1] = fmaf(fi64Fast(ic1[1]), sa0, facc[mi][2 * nj + 1][1]);
+          facc[mi][2 * nj + 1][2] = fmaf(fi64Fast(ic1[2]), sa1, facc[mi][2 * nj + 1][2]);
+          facc[mi][2 * nj + 1][3] = fmaf(fi64Fast(ic1[3]), sa1, facc[mi][2 * nj + 1][3]);
+#else
+          facc[mi][2 * nj][0]     = fmaf((float)ic0[0], sa0, facc[mi][2 * nj][0]);
+          facc[mi][2 * nj][1]     = fmaf((float)ic0[1], sa0, facc[mi][2 * nj][1]);
+          facc[mi][2 * nj][2]     = fmaf((float)ic0[2], sa1, facc[mi][2 * nj][2]);
+          facc[mi][2 * nj][3]     = fmaf((float)ic0[3], sa1, facc[mi][2 * nj][3]);
+          facc[mi][2 * nj + 1][0] = fmaf((float)ic1[0], sa0, facc[mi][2 * nj + 1][0]);
+          facc[mi][2 * nj + 1][1] = fmaf((float)ic1[1], sa0, facc[mi][2 * nj + 1][1]);
+          facc[mi][2 * nj + 1][2] = fmaf((float)ic1[2], sa1, facc[mi][2 * nj + 1][2]);
+          facc[mi][2 * nj + 1][3] = fmaf((float)ic1[3], sa1, facc[mi][2 * nj + 1][3]);
+#endif
+        }
+      }
+    } else {
+      const int g0Idx = k * 2;
+#pragma unroll
+      for (int sub = 0; sub < 2; ++sub) {
+        const int gIdx = g0Idx + sub;
+        if (gIdx < numGroups) {
+          float sA[MI][2];
+          const float* scBase = scTilePtr + (size_t)gIdx * hbStride;
+#pragma unroll
+          for (int mi = 0; mi < MI; ++mi) {
+            sA[mi][0] = __ldg(scBase + (size_t)(mi * 16));
+            sA[mi][1] = __ldg(scBase + (size_t)(mi * 16 + 8));
+          }
+          const uint32_t x32 = (uint32_t)(sub * 32);
+          uint32_t af[MI][4];
+#pragma unroll
+          for (int mi = 0; mi < MI; ++mi) ldsm4(af[mi], (a0 ^ x32) + (uint32_t)(mi * 1024));
+#pragma unroll
+          for (int nj = 0; nj < NJ; ++nj) {
+            uint32_t bf[4];
+            ldsm4(bf, (b0 ^ x32) + (uint32_t)(nj * 1024));
+#pragma unroll
+            for (int mi = 0; mi < MI; ++mi) {
+              const float sa0 = sA[mi][0], sa1 = sA[mi][1];
+              int ic0[4] = {0, 0, 0, 0};
+              int ic1[4] = {0, 0, 0, 0};
+              mmaS8(ic0, af[mi], bf[0], bf[1]);
+              mmaS8(ic1, af[mi], bf[2], bf[3]);
+              facc[mi][2 * nj][0]     = fmaf(fi64Fast(ic0[0]), sa0, facc[mi][2 * nj][0]);
+              facc[mi][2 * nj][1]     = fmaf(fi64Fast(ic0[1]), sa0, facc[mi][2 * nj][1]);
+              facc[mi][2 * nj][2]     = fmaf(fi64Fast(ic0[2]), sa1, facc[mi][2 * nj][2]);
+              facc[mi][2 * nj][3]     = fmaf(fi64Fast(ic0[3]), sa1, facc[mi][2 * nj][3]);
+              facc[mi][2 * nj + 1][0] = fmaf(fi64Fast(ic1[0]), sa0, facc[mi][2 * nj + 1][0]);
+              facc[mi][2 * nj + 1][1] = fmaf(fi64Fast(ic1[1]), sa0, facc[mi][2 * nj + 1][1]);
+              facc[mi][2 * nj + 1][2] = fmaf(fi64Fast(ic1[2]), sa1, facc[mi][2 * nj + 1][2]);
+              facc[mi][2 * nj + 1][3] = fmaf(fi64Fast(ic1[3]), sa1, facc[mi][2 * nj + 1][3]);
+            }
+          }
+        }
+      }
+    }
+    rdOff = nextOff(rdOff);
+  }
+  cp_wait<0>();
+  __syncthreads();
+
+  float* sWts = epiPtr + (size_t)EPI_ROWS * (size_t)EPI_LD;
+  if constexpr (!SHARED) {
+    if (tid < BM) {
+      const size_t s = (size_t)tile * (size_t)BM + (size_t)tid;
+      sWts[tid] = (rows[tid] >= 0) ? slotW[s] : 0.f;
+    }
+  }
+
+  const int g = lane >> 2, tig = lane & 3;
+  const bool fullN = (n0 + BN <= N);
+  constexpr int N_IT = BN / 32;
+  float w3sReg[SHARED ? 1 : N_IT];
+  if constexpr (!SHARED) {
+#pragma unroll
+    for (int it = 0; it < N_IT; ++it) {
+      const int c = n0 + it * 32 + lane;
+      w3sReg[it] = (fullN || c < N) ? __ldg(w3s + c) : 0.f;
+    }
+  }
+
+  const bool hasNf = SHARED && (dOvf != nullptr) && (nfClass != nullptr) && ((*dOvf & 1) != 0);
+  auto applyNf = [](float v, uint32_t cls) -> float {
+    if (cls == 1u) return v + __int_as_float(0x7f800000);
+    if (cls == 2u) return v + __int_as_float(0xff800000);
+    if (cls == 3u) return v + __int_as_float(0x7fc00000);
+    return v;
+  };
+
+#pragma unroll
+  for (int mi = 0; mi < MI; ++mi) {
+    const int rA = wm * 16 + g, rB = rA + 8;
+#pragma unroll
+    for (int nj = 0; nj < 2 * NJ; ++nj) {
+      const int col = wn * (NJ * 16) + nj * 8 + tig * 2;
+      epiPtr[rA * EPI_LD + col]     = facc[mi][nj][0];
+      epiPtr[rA * EPI_LD + col + 1] = facc[mi][nj][1];
+      epiPtr[rB * EPI_LD + col]     = facc[mi][nj][2];
+      epiPtr[rB * EPI_LD + col + 1] = facc[mi][nj][3];
+    }
+    __syncthreads();
+    if constexpr (!SHARED) {
+      for (int rl = warp; rl < EPI_ROWS; rl += NWARP) {
+        const int gr = (rl >> 4) * (MI * 16) + mi * 16 + (rl & 15);
+        const int rPos = rows[gr];
+        if (rPos < 0) continue;
+        const float wg = sWts[gr];
+        int32_t* dstRow = reinterpret_cast<int32_t*>(outPtr) + (size_t)rPos * (size_t)N + n0;
+        uint32_t* nfRow = nfClass ? (nfClass + (size_t)rPos * (size_t)(N >> 4)) : nullptr;
+#pragma unroll
+        for (int it = 0; it < N_IT; ++it) {
+          const int cl = it * 32 + lane;
+          const int gc = n0 + cl;
+          if (fullN || gc < N) {
+            const float val = epiPtr[rl * EPI_LD + cl] * w3sReg[it] * wg;
+            if (__builtin_expect(!(fabsf(val) <= ZEROYBH_MAX_VAL), 0)) {
+              const bool isNan = !(val == val);
+              const bool isInf = !isNan && isinf(val);
+              if (isNan || isInf) {
+                const uint32_t cls = isNan ? 3u : (val > 0.f ? 1u : 2u);
+                if (nfRow) atomicOr(nfRow + (gc >> 4), cls << ((gc & 15) * 2));
+                if (dOvf) atomicOr(dOvf, 1);
+              } else {
+                const int32_t qClamp = (val > 0.f) ? ZEROYBH_MAX_Q : -ZEROYBH_MAX_Q;
+                asm volatile("red.global.add.s32 [%0], %1;" :: "l"(dstRow + cl), "r"(qClamp) : "memory");
+                if (dOvf) atomicOr(dOvf, 2);
+              }
+            } else {
+              const int32_t q = __float2int_rn(val * ZEROYBH_SCALE);
+              if (q != 0) {
+                asm volatile("red.global.add.s32 [%0], %1;" :: "l"(dstRow + cl), "r"(q) : "memory");
+              }
+            }
+          }
+        }
+      }
+    } else if constexpr (BN == 128) {
+      const float4 wv = fullN ? __ldg(reinterpret_cast<const float4*>(w3s + n0 + lane * 4))
+                              : make_float4((n0 + lane * 4 + 0 < N) ? __ldg(w3s + n0 + lane * 4 + 0) : 0.f,
+                                            (n0 + lane * 4 + 1 < N) ? __ldg(w3s + n0 + lane * 4 + 1) : 0.f,
+                                            (n0 + lane * 4 + 2 < N) ? __ldg(w3s + n0 + lane * 4 + 2) : 0.f,
+                                            (n0 + lane * 4 + 3 < N) ? __ldg(w3s + n0 + lane * 4 + 3) : 0.f);
+      const int gc = n0 + lane * 4;
+      for (int rl = warp; rl < EPI_ROWS; rl += NWARP) {
+        const int gr = (rl >> 4) * (MI * 16) + mi * 16 + (rl & 15);
+        if (rows[gr] < 0) continue;
+        const size_t s = (size_t)tile * (size_t)BM + (size_t)gr;
+        float4 ov = make_float4(0.f, 0.f, 0.f, 0.f);
+        const bool keep = (wts[gr] != 0.f);
+        if (keep) {
+          const float4 ev = *reinterpret_cast<const float4*>(&epiPtr[rl * EPI_LD + lane * 4]);
+          ov = make_float4(ev.x * wv.x, ev.y * wv.y, ev.z * wv.z, ev.w * wv.w);
+        }
+        const bool inN = (fullN || gc < N);
+        float4* dst4 = reinterpret_cast<float4*>(static_cast<float*>(outPtr) + s * (size_t)N + gc);
+        if (inN && keep) {
+          const int4 rI = *reinterpret_cast<const int4*>(dst4);
+          ov.x += (float)rI.x * ZEROYBH_INV_SCALE;
+          ov.y += (float)rI.y * ZEROYBH_INV_SCALE;
+          ov.z += (float)rI.z * ZEROYBH_INV_SCALE;
+          ov.w += (float)rI.w * ZEROYBH_INV_SCALE;
+        }
+        if (__builtin_expect(hasNf, 0)) {
+          const size_t nfIdx = s * (size_t)(N >> 4) + (size_t)(gc >> 4);
+          if (inN && keep) {
+            const uint32_t w = nfClass[nfIdx] >> ((gc & 15) * 2);
+            if (w & 0xffu) {
+              ov.x = applyNf(ov.x, w & 3u);
+              ov.y = applyNf(ov.y, (w >> 2) & 3u);
+              ov.z = applyNf(ov.z, (w >> 4) & 3u);
+              ov.w = applyNf(ov.w, (w >> 6) & 3u);
+            }
+          }
+          __syncwarp();
+          if (inN && ((lane & 3) == 0)) nfClass[nfIdx] = 0u;
+        }
+        if (inN) *dst4 = ov;
+      }
+    } else {
+      const float2 wv = fullN ? __ldg(reinterpret_cast<const float2*>(w3s + n0 + lane * 2))
+                              : make_float2((n0 + lane * 2 + 0 < N) ? __ldg(w3s + n0 + lane * 2 + 0) : 0.f,
+                                            (n0 + lane * 2 + 1 < N) ? __ldg(w3s + n0 + lane * 2 + 1) : 0.f);
+      const int gc = n0 + lane * 2;
+      for (int rl = warp; rl < EPI_ROWS; rl += NWARP) {
+        const int gr = (rl >> 4) * (MI * 16) + mi * 16 + (rl & 15);
+        if (rows[gr] < 0) continue;
+        const size_t s = (size_t)tile * (size_t)BM + (size_t)gr;
+        float2 ov = make_float2(0.f, 0.f);
+        const bool keep = (wts[gr] != 0.f);
+        if (keep) {
+          const float2 ev = *reinterpret_cast<const float2*>(&epiPtr[rl * EPI_LD + lane * 2]);
+          ov = make_float2(ev.x * wv.x, ev.y * wv.y);
+        }
+        const bool inN = (fullN || gc < N);
+        float2* dst2 = reinterpret_cast<float2*>(static_cast<float*>(outPtr) + s * (size_t)N + gc);
+        if (inN && keep) {
+          const int2 rI = *reinterpret_cast<const int2*>(dst2);
+          ov.x += (float)rI.x * ZEROYBH_INV_SCALE;
+          ov.y += (float)rI.y * ZEROYBH_INV_SCALE;
+        }
+        if (__builtin_expect(hasNf, 0)) {
+          const size_t nfIdx = s * (size_t)(N >> 4) + (size_t)(gc >> 4);
+          if (inN && keep) {
+            const uint32_t w = nfClass[nfIdx] >> ((gc & 15) * 2);
+            if (w & 0xfu) {
+              ov.x = applyNf(ov.x, w & 3u);
+              ov.y = applyNf(ov.y, (w >> 2) & 3u);
+            }
+          }
+          __syncwarp();
+          if (inN && ((lane & 7) == 0)) nfClass[nfIdx] = 0u;
+        }
+        if (inN) *dst2 = ov;
+      }
+    }
+    if (mi + 1 < MI) __syncthreads();
+  }
+#else
+  (void)Hb; (void)hbScale; (void)hbStride; (void)slotPos; (void)slotW; (void)W3; (void)W3s;
+  (void)wStride; (void)N; (void)K; (void)tileExpert; (void)nTiles; (void)sharedP; (void)valid;
+  (void)dOvf; (void)nfClass; (void)outPtr;
+  __trap();
+#endif
+}
+#else
+;
+#endif
+#endif  // LF_OFOLD_MOE80_W6 && LF_OFOLD_MOE_ZEROYBH
+
 // W6 Deterministic FP16-Yb Combine (INT8 mode): reads uint2 (4 halves = 8B -> 2x less Yb HBM!), 9 CTAs/SM.
 template <int SUB_W>
 __global__ void __launch_bounds__(128, 4)
@@ -5649,7 +6121,7 @@ __device__ __forceinline__ uint32_t absMaxH2U16(uint32_t h2) {
 //   - OUT_I8=false: reads half* xpH directly into sA with ZERO xph buffer and ZERO xph HBM write!
 //   - OUT_I8=true:  reads half* xpH (half HBM read traffic of float*!), tracks exact 16-bit absmax
 //     (Rule-1 Inf/NaN >= 0x7c00u -> qNaN scale), and writes int8_t* xi8 + float* xScale for W6 INT8 MoE!
-template <int BM_R, bool OUT_I8>
+template <int BM_R, bool OUT_I8, bool NAN_GUARD = false>
 __global__ void __launch_bounds__(128, 4)
 routeAndPrep80W6HalfK(const half* __restrict__ xpH, const half* __restrict__ wRouterH,
                       const int* __restrict__ groups, const float* __restrict__ valid,
@@ -5904,7 +6376,11 @@ routeAndPrep80W6HalfK(const half* __restrict__ xpH, const half* __restrict__ wRo
           float s = 0.f;
 #pragma unroll
           for (int k = 0; k < TOPK; ++k) s += csc[k];
-          s = fmaxf(s, 1.17549435e-38f);
+          if constexpr (NAN_GUARD) {
+            s = (s == s) ? fmaxf(s, 1.17549435e-38f) : s;
+          } else {
+            s = fmaxf(s, 1.17549435e-38f);
+          }
 #pragma unroll
           for (int k = 0; k < TOPK; ++k) {
             sel[p * TOPK + k] = chosen[k];
@@ -6175,6 +6651,33 @@ inline bool ready80() {
       probeKernel80(groupedDown80I8W6K<32, 128, 3, 32, true, false, false>) &&
       probeKernel80(groupedDown80I8W6K<32, 64, 3, 32, true, false, false>) &&
       probeKernel80(groupedDown80I8W6K<16, 64, 3, 32, true, false, false>) &&
+#if LF_OFOLD_MOE_ZEROYBH
+      (currentDeviceCc() != 89 || (
+      probeKernel80(assign80W6ZeroYbhK) &&
+      probeKernel80(routeAndPrep80W6K<32, true, true>) &&
+      probeKernel80(routeAndPrep80W6K<16, true, true>) &&
+      probeKernel80(routeAndPrep80K<32, true, true>) &&
+      probeKernel80(routeAndPrep80K<16, true, true>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<128, 128, 3, 64, false, false>, 49152) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<128, 128, 3, 64, false, true>, 49152) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<64, 128, 3, 64, false, true>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<32, 128, 3, 64, false, true>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<64, 64, 3, 64, false, true>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<32, 64, 3, 64, false, true>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<16, 64, 3, 64, false, true>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<32, 128, 3, 32, false, true>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<32, 64, 3, 32, false, true>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<16, 64, 3, 32, false, true>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<128, 128, 3, 64, true, false>, 49152) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<64, 128, 3, 64, true, false>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<32, 128, 3, 64, true, false>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<64, 64, 3, 64, true, false>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<32, 64, 3, 64, true, false>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<16, 64, 3, 64, true, false>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<32, 128, 3, 32, true, false>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<32, 64, 3, 32, true, false>) &&
+      probeKernel80(groupedDown80I8W6ZeroYbhK<16, 64, 3, 32, true, false>))) &&
+#endif
 #endif
       probeKernel80(routeAndPrep80W6K<32, false>) &&
       probeKernel80(routeAndPrep80W6K<16, false>) &&
@@ -6210,7 +6713,13 @@ inline bool ready80() {
 #if LF_OFOLD_MOE80_W6 && (LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2 || LF_OFOLD_MOE_LP || LF_OFOLD_RUNTIME_FP8)
       && (!(useW6OnDevice(LF_OFOLD_MOE80_W6) || (LF_OFOLD_MOE_LP && currentDeviceCc() >= 80)) || (
       probeKernel80(routeAndPrep80W6HalfK<32, true>) &&
-      probeKernel80(routeAndPrep80W6HalfK<16, true>)))
+      probeKernel80(routeAndPrep80W6HalfK<16, true>)
+#if LF_OFOLD_MOE_ZEROYBH
+      && (currentDeviceCc() != 89 || (
+      probeKernel80(routeAndPrep80W6HalfK<32, true, true>) &&
+      probeKernel80(routeAndPrep80W6HalfK<16, true, true>)))
+#endif
+      ))
 #endif
       ))
 #endif
@@ -7220,6 +7729,29 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
   const int grp = (Hd % 64 == 0) ? 64 : 32;
   const int numGroups = (Hd + grp - 1) / grp;
   const size_t cap = (size_t)192 << 20;
+#if LF_OFOLD_MOE_ZEROYBH
+  // Benchmarked on A100 sm_80 (40 MiB L2): MAXPAGE=12288 regressed trunk +6.0..+6.2% vs W6 YbH.
+  // Restrict runtime dispatch to sm_89 (72 MiB L2); other arches execute the stock W6 YbH path.
+  const bool useZeroYbh = (currentDeviceCc() == 89) && ((C & 15) == 0);
+  size_t fixed = 0, perRow = 0, maxPage = 0;
+  if (useZeroYbh) {
+    fixed = 8192 + (size_t)(NE + 1) * 128 * (8 + 4 * (size_t)numGroups + (size_t)Hd);
+    perRow = 4 * (2 * (size_t)TOPK + 1)
+           + 4 * ((size_t)TOPK + 1 + (size_t)TOPK * (size_t)numGroups + (size_t)TOPK)
+           + (size_t)(C >> 2)
+           + ((size_t)C + (size_t)TOPK * (size_t)Hd);
+    maxPage = (size_t)LF_OFOLD_MOE_ZEROYBH_MAXPAGE;
+  } else {
+    fixed = 8192 + (size_t)(NE + 1) * 128 * (4 + 2 * (size_t)C + 4 * (size_t)numGroups + (size_t)Hd);
+    perRow = 4 * (2 * (size_t)TOPK + 1)
+           + 4 * ((size_t)TOPK + 1 + (size_t)TOPK * (size_t)numGroups)
+           + 2 * (size_t)TOPK * (size_t)C
+           + ((size_t)C + (size_t)TOPK * (size_t)Hd);
+    maxPage = (size_t)32768;
+  }
+  if (fixed >= cap || perRow > cap - fixed) return false;
+  const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>((cap - fixed) / perRow, maxPage)));
+#else
   const size_t fixed = 8192 + (size_t)(NE + 1) * 128 * (4 + 2 * (size_t)C + 4 * (size_t)numGroups + (size_t)Hd);
   const size_t perRow = 4 * (2 * (size_t)TOPK + 1)
                       + 4 * ((size_t)TOPK + 1 + (size_t)TOPK * (size_t)numGroups)
@@ -7227,6 +7759,7 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
                       + ((size_t)C + (size_t)TOPK * (size_t)Hd);
   if (fixed >= cap || perRow > cap - fixed) return false;
   const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>((cap - fixed) / perRow, (size_t)32768)));
+#endif
   const int maxBm = chooseBM80(page, C, Hd);
   const int minBm = 16;
   const size_t maxSlots = ((page * TOPK + (size_t)NE * maxBm + maxBm - 1u) / maxBm) * maxBm;
@@ -7236,27 +7769,49 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
   const size_t nMeta = align64((size_t)(3 * NE + 1) + maxTileCap);
   const size_t nSel = align64(page * TOPK);
   const size_t nSlots = align64(maxSlots);
+#if LF_OFOLD_MOE_ZEROYBH
+  const size_t nNf = useZeroYbh ? align64(page * (size_t)(C >> 4)) : 0u;
+  const size_t nInt = nMeta + nSel + nSlots + (useZeroYbh ? (64u + nNf) : 0u);
+#else
   const size_t nInt = nMeta + nSel + nSlots;
+#endif
   int* iBuf = tmp<int>(nInt);
   TmpFree<int> iBufG(iBuf);
   int* meta = iBuf;
   int* sel = meta + nMeta;
   int* slotPos = sel + nSel;
+#if LF_OFOLD_MOE_ZEROYBH
+  int* dOvf = useZeroYbh ? (slotPos + nSlots) : nullptr;
+  uint32_t* nfClass = useZeroYbh ? reinterpret_cast<uint32_t*>(dOvf + 64) : nullptr;
+#endif
   int *counts = meta, *offset = meta + NE, *cursor = meta + 2 * NE, *nTiles = meta + 3 * NE, *tileExpert = meta + 3 * NE + 1;
 
   const size_t hbRows = std::max(maxSlots, (page + 127u) & ~size_t(127u));
   const size_t nWsel = align64(page * TOPK);
   const size_t nXScale = align64(page);
   const size_t nHbScale = align64(hbRows * (size_t)numGroups);
+#if LF_OFOLD_MOE_ZEROYBH
+  const size_t nSlotW = useZeroYbh ? align64(maxSlots) : 0u;
+  const size_t nFlt = nWsel + nXScale + nHbScale + nSlotW;
+#else
   const size_t nFlt = nWsel + nXScale + nHbScale;
+#endif
   float* fBuf = tmpf(nFlt);
   TmpFree<float> fBufG(fBuf);
   float* wsel = fBuf;
   float* xScale = wsel + nWsel;
   float* hbScale = xScale + nXScale;
+#if LF_OFOLD_MOE_ZEROYBH
+  float* slotW = useZeroYbh ? (hbScale + nHbScale) : nullptr;
+#endif
 
+#if LF_OFOLD_MOE_ZEROYBH
+  half* YbH = useZeroYbh ? nullptr : tmp<half>(maxSlots * (size_t)C);
+  TmpFree<half> YbHG(YbH);
+#else
   half* YbH = tmp<half>(maxSlots * (size_t)C);
   TmpFree<half> YbHG(YbH);
+#endif
 
   const size_t xBytes = (page * (size_t)C + 255u) & ~size_t(255u);
   const size_t hbBytes = hbRows * (size_t)Hd;
@@ -7266,6 +7821,12 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
   int8_t* Hb = i8Buf + xBytes;
 
   zero(counts, NE * 4);
+#if LF_OFOLD_MOE_ZEROYBH
+  if (useZeroYbh) {
+    CK(cudaMemsetAsync(dOvf, 0, sizeof(int), STREAM));
+    CK(cudaMemsetAsync(nfClass, 0, page * (size_t)(C >> 4) * sizeof(uint32_t), STREAM));
+  }
+#endif
   for (size_t p0 = 0; p0 < P; p0 += page) {
     const size_t np = std::min(page, P - p0);
     float* op = out + p0 * C;
@@ -7276,45 +7837,242 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
     if constexpr (IN_HALF) {
 #if LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8
       const half* xpH = xH + p0 * (size_t)C;
-      if (np <= 8192u) {
-        routeAndPrep80W6HalfK<16, true><<<blocks(np, 16), 128, 0, STREAM>>>(
-            xpH, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-            sel, wsel, counts, xi8, xScale, np, C);
-      } else {
-        routeAndPrep80W6HalfK<32, true><<<blocks(np, 32), 128, 0, STREAM>>>(
-            xpH, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-            sel, wsel, counts, xi8, xScale, np, C);
+#if LF_OFOLD_MOE_ZEROYBH
+      if (useZeroYbh) {
+        if (np <= 8192u) {
+          routeAndPrep80W6HalfK<16, true, true><<<blocks(np, 16), 128, 0, STREAM>>>(
+              xpH, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+              sel, wsel, counts, xi8, xScale, np, C);
+        } else {
+          routeAndPrep80W6HalfK<32, true, true><<<blocks(np, 32), 128, 0, STREAM>>>(
+              xpH, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+              sel, wsel, counts, xi8, xScale, np, C);
+        }
+      } else
+#endif
+      {
+        if (np <= 8192u) {
+          routeAndPrep80W6HalfK<16, true><<<blocks(np, 16), 128, 0, STREAM>>>(
+              xpH, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+              sel, wsel, counts, xi8, xScale, np, C);
+        } else {
+          routeAndPrep80W6HalfK<32, true><<<blocks(np, 32), 128, 0, STREAM>>>(
+              xpH, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+              sel, wsel, counts, xi8, xScale, np, C);
+        }
       }
 #else
       (void)xH;
-      fr(iBuf); fr(fBuf); fr(YbH); fr(i8Buf);
+      fr(iBuf); fr(fBuf); if (YbH) fr(YbH); fr(i8Buf);
       return false;
 #endif
     } else {
       const float* xp = xF + p0 * (size_t)C;
       if (useTcRouter) {
-        if (np <= 8192u) {
-          routeAndPrep80W6K<16, true><<<blocks(np, 16), 128, 0, STREAM>>>(
-              xp, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-              sel, wsel, counts, nullptr, xi8, xScale, np, C);
-        } else {
-          routeAndPrep80W6K<32, true><<<blocks(np, 32), 128, 0, STREAM>>>(
-              xp, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-              sel, wsel, counts, nullptr, xi8, xScale, np, C);
+#if LF_OFOLD_MOE_ZEROYBH
+        if (useZeroYbh) {
+          if (np <= 8192u) {
+            routeAndPrep80W6K<16, true, true><<<blocks(np, 16), 128, 0, STREAM>>>(
+                xp, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          } else {
+            routeAndPrep80W6K<32, true, true><<<blocks(np, 32), 128, 0, STREAM>>>(
+                xp, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          }
+        } else
+#endif
+        {
+          if (np <= 8192u) {
+            routeAndPrep80W6K<16, true><<<blocks(np, 16), 128, 0, STREAM>>>(
+                xp, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          } else {
+            routeAndPrep80W6K<32, true><<<blocks(np, 32), 128, 0, STREAM>>>(
+                xp, wRouter.h, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          }
         }
       } else {
-        if (np <= 1024u) {
-          routeAndPrep80K<16, true><<<blocks(np, 16), 128, 0, STREAM>>>(
-              xp, wRouter, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-              sel, wsel, counts, nullptr, xi8, xScale, np, C);
-        } else {
-          routeAndPrep80K<32, true><<<blocks(np, 32), 128, 0, STREAM>>>(
-              xp, wRouter, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
-              sel, wsel, counts, nullptr, xi8, xScale, np, C);
+#if LF_OFOLD_MOE_ZEROYBH
+        if (useZeroYbh) {
+          if (np <= 1024u) {
+            routeAndPrep80K<16, true, true><<<blocks(np, 16), 128, 0, STREAM>>>(
+                xp, wRouter, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          } else {
+            routeAndPrep80K<32, true, true><<<blocks(np, 32), 128, 0, STREAM>>>(
+                xp, wRouter, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          }
+        } else
+#endif
+        {
+          if (np <= 1024u) {
+            routeAndPrep80K<16, true><<<blocks(np, 16), 128, 0, STREAM>>>(
+                xp, wRouter, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          } else {
+            routeAndPrep80K<32, true><<<blocks(np, 32), 128, 0, STREAM>>>(
+                xp, wRouter, groups + p0, vp, ff("routing_bias"), ff("global_routing_bias"),
+                sel, wsel, counts, nullptr, xi8, xScale, np, C);
+          }
         }
       }
     }
     scan80V2K<<<1, 256, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, bmShiftOf(bm));
+#if LF_OFOLD_MOE_ZEROYBH
+    if (useZeroYbh) {
+    assign80W6ZeroYbhK<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, wsel, offset, cursor, slotPos, slotW, (uint32_t)(np * TOPK));
+
+    // Routed experts FIRST: split Up -> memset(op,0) -> Down so xi8 stays L2-warm for Up and op stays L2-warm for Down.
+    if (grp == 64) {
+      const unsigned nUp = (unsigned)((Hd + 63) / 64);
+      if (bm == 128) {
+        groupedUp80I8W6K<128, 64, 3, false><<<dim3(nUp, tiles), 256, 49152, STREAM>>>(
+            xi8, xScale, slotPos, pw1->w, pw1->scale, pw2->w, pw2->scale, (long long)Hd * C, Hd, C,
+            tileExpert, nTiles, 0, Hb, hbScale, hbRows);
+      } else if (bm == 64) {
+        groupedUp80I8W6K<64, 64, 3, false><<<dim3(nUp, tiles), 128, 0, STREAM>>>(
+            xi8, xScale, slotPos, pw1->w, pw1->scale, pw2->w, pw2->scale, (long long)Hd * C, Hd, C,
+            tileExpert, nTiles, 0, Hb, hbScale, hbRows);
+      } else if (bm == 32) {
+        groupedUp80I8W6K<32, 64, 3, false><<<dim3(nUp, tiles), 128, 0, STREAM>>>(
+            xi8, xScale, slotPos, pw1->w, pw1->scale, pw2->w, pw2->scale, (long long)Hd * C, Hd, C,
+            tileExpert, nTiles, 0, Hb, hbScale, hbRows);
+      } else {
+        groupedUp80I8W6K<16, 64, 3, false><<<dim3(nUp, tiles), 64, 0, STREAM>>>(
+            xi8, xScale, slotPos, pw1->w, pw1->scale, pw2->w, pw2->scale, (long long)Hd * C, Hd, C,
+            tileExpert, nTiles, 0, Hb, hbScale, hbRows);
+      }
+    } else {
+      const unsigned nUp = (unsigned)((Hd + 31) / 32);
+      if (bm == 16) {
+        groupedUp80I8W6K<16, 32, 3, false><<<dim3(nUp, tiles), 64, 0, STREAM>>>(
+            xi8, xScale, slotPos, pw1->w, pw1->scale, pw2->w, pw2->scale, (long long)Hd * C, Hd, C,
+            tileExpert, nTiles, 0, Hb, hbScale, hbRows);
+      } else {
+        groupedUp80I8W6K<32, 32, 3, false><<<dim3(nUp, tiles), 128, 0, STREAM>>>(
+            xi8, xScale, slotPos, pw1->w, pw1->scale, pw2->w, pw2->scale, (long long)Hd * C, Hd, C,
+            tileExpert, nTiles, 0, Hb, hbScale, hbRows);
+      }
+    }
+    CK(cudaMemsetAsync(op, 0, np * (size_t)C * sizeof(float), STREAM));
+    if (grp == 64) {
+      if (bm == 128) {
+        const unsigned nDn = (unsigned)((C + 127) / 128);
+        if (Hd >= 256) {
+          groupedDown80I8W6ZeroYbhK<128, 128, 3, 64, false, false><<<dim3(nDn, tiles), 256, 49152, STREAM>>>(
+              Hb, hbScale, hbRows, slotPos, slotW, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, dOvf, nfClass, op);
+        } else {
+          groupedDown80I8W6ZeroYbhK<128, 128, 3, 64, false, true><<<dim3(tiles, nDn), 256, 49152, STREAM>>>(
+              Hb, hbScale, hbRows, slotPos, slotW, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, dOvf, nfClass, op);
+        }
+      } else if (bm == 64) {
+        if (C % 128 == 0) {
+          groupedDown80I8W6ZeroYbhK<64, 128, 3, 64, false, true><<<dim3(tiles, (unsigned)((C + 127) / 128)), 256, 0, STREAM>>>(
+              Hb, hbScale, hbRows, slotPos, slotW, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, dOvf, nfClass, op);
+        } else {
+          groupedDown80I8W6ZeroYbhK<64, 64, 3, 64, false, true><<<dim3(tiles, (unsigned)((C + 63) / 64)), 128, 0, STREAM>>>(
+              Hb, hbScale, hbRows, slotPos, slotW, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, dOvf, nfClass, op);
+        }
+      } else if (bm == 32) {
+        if (C % 128 == 0) {
+          groupedDown80I8W6ZeroYbhK<32, 128, 3, 64, false, true><<<dim3(tiles, (unsigned)((C + 127) / 128)), 128, 0, STREAM>>>(
+              Hb, hbScale, hbRows, slotPos, slotW, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, dOvf, nfClass, op);
+        } else {
+          groupedDown80I8W6ZeroYbhK<32, 64, 3, 64, false, true><<<dim3(tiles, (unsigned)((C + 63) / 64)), 128, 0, STREAM>>>(
+              Hb, hbScale, hbRows, slotPos, slotW, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, dOvf, nfClass, op);
+        }
+      } else {
+        groupedDown80I8W6ZeroYbhK<16, 64, 3, 64, false, true><<<dim3(tiles, (unsigned)((C + 63) / 64)), 128, 0, STREAM>>>(
+            Hb, hbScale, hbRows, slotPos, slotW, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+            tileExpert, nTiles, 0, nullptr, dOvf, nfClass, op);
+      }
+    } else {
+      if (bm == 16) {
+        groupedDown80I8W6ZeroYbhK<16, 64, 3, 32, false, true><<<dim3(tiles, (unsigned)((C + 63) / 64)), 128, 0, STREAM>>>(
+            Hb, hbScale, hbRows, slotPos, slotW, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+            tileExpert, nTiles, 0, nullptr, dOvf, nfClass, op);
+      } else {
+        if (C % 128 == 0) {
+          groupedDown80I8W6ZeroYbhK<32, 128, 3, 32, false, true><<<dim3(tiles, (unsigned)((C + 127) / 128)), 128, 0, STREAM>>>(
+              Hb, hbScale, hbRows, slotPos, slotW, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, dOvf, nfClass, op);
+        } else {
+          groupedDown80I8W6ZeroYbhK<32, 64, 3, 32, false, true><<<dim3(tiles, (unsigned)((C + 63) / 64)), 128, 0, STREAM>>>(
+              Hb, hbScale, hbRows, slotPos, slotW, pw3->w, pw3->scale, (long long)C * Hd, C, Hd,
+              tileExpert, nTiles, 0, nullptr, dOvf, nfClass, op);
+        }
+      }
+    }
+
+    // Shared expert LAST: fuses Q15 int32 -> float finalize into shared Down epilogue (0 extra launch!).
+    {
+      const int sbm = chooseSharedBM80(np, C, Hd);
+      const unsigned sTiles = (unsigned)((np + (size_t)sbm - 1u) / (size_t)sbm);
+      if (grp == 64) {
+        const unsigned nUp = (unsigned)((Hd + 63) / 64);
+        if (sbm == 128) {
+          groupedUp80I8W6K<128, 64, 3, true><<<dim3(nUp, sTiles), 256, 49152, STREAM>>>(
+              xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale, hbRows);
+          groupedDown80I8W6ZeroYbhK<128, 128, 3, 64, true, false><<<dim3((unsigned)((C + 127) / 128), sTiles), 256, 49152, STREAM>>>(
+              Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, dOvf, nfClass, op);
+        } else if (sbm == 64) {
+          groupedUp80I8W6K<64, 64, 3, true><<<dim3(nUp, sTiles), 128, 0, STREAM>>>(
+              xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale, hbRows);
+          if (C % 128 == 0) {
+            groupedDown80I8W6ZeroYbhK<64, 128, 3, 64, true, false><<<dim3((unsigned)((C + 127) / 128), sTiles), 256, 0, STREAM>>>(
+                Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, dOvf, nfClass, op);
+          } else {
+            groupedDown80I8W6ZeroYbhK<64, 64, 3, 64, true, false><<<dim3((unsigned)((C + 63) / 64), sTiles), 128, 0, STREAM>>>(
+                Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, dOvf, nfClass, op);
+          }
+        } else if (sbm == 32) {
+          groupedUp80I8W6K<32, 64, 3, true><<<dim3(nUp, sTiles), 128, 0, STREAM>>>(
+              xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale, hbRows);
+          if (C % 128 == 0) {
+            groupedDown80I8W6ZeroYbhK<32, 128, 3, 64, true, false><<<dim3((unsigned)((C + 127) / 128), sTiles), 128, 0, STREAM>>>(
+                Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, dOvf, nfClass, op);
+          } else {
+            groupedDown80I8W6ZeroYbhK<32, 64, 3, 64, true, false><<<dim3((unsigned)((C + 63) / 64), sTiles), 128, 0, STREAM>>>(
+                Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, dOvf, nfClass, op);
+          }
+        } else {
+          groupedUp80I8W6K<16, 64, 3, true><<<dim3(nUp, sTiles), 64, 0, STREAM>>>(
+              xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale, hbRows);
+          groupedDown80I8W6ZeroYbhK<16, 64, 3, 64, true, false><<<dim3((unsigned)((C + 63) / 64), sTiles), 128, 0, STREAM>>>(
+              Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, dOvf, nfClass, op);
+        }
+      } else {
+        const unsigned nUp = (unsigned)((Hd + 31) / 32);
+        if (sbm == 16) {
+          groupedUp80I8W6K<16, 32, 3, true><<<dim3(nUp, sTiles), 64, 0, STREAM>>>(
+              xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale, hbRows);
+          groupedDown80I8W6ZeroYbhK<16, 64, 3, 32, true, false><<<dim3((unsigned)((C + 63) / 64), sTiles), 128, 0, STREAM>>>(
+              Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, dOvf, nfClass, op);
+        } else {
+          groupedUp80I8W6K<32, 32, 3, true><<<dim3(nUp, sTiles), 128, 0, STREAM>>>(
+              xi8, xScale, nullptr, psw1->w, psw1->scale, psw2->w, psw2->scale, 0, Hd, C, nullptr, nullptr, np, Hb, hbScale, hbRows);
+          if (C % 128 == 0) {
+            groupedDown80I8W6ZeroYbhK<32, 128, 3, 32, true, false><<<dim3((unsigned)((C + 127) / 128), sTiles), 128, 0, STREAM>>>(
+                Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, dOvf, nfClass, op);
+          } else {
+            groupedDown80I8W6ZeroYbhK<32, 64, 3, 32, true, false><<<dim3((unsigned)((C + 63) / 64), sTiles), 128, 0, STREAM>>>(
+                Hb, hbScale, hbRows, nullptr, nullptr, psw3->w, psw3->scale, 0, C, Hd, nullptr, nullptr, np, vp, dOvf, nfClass, op);
+          }
+        }
+      }
+    }
+    } else
+#endif
+    {
     assign80K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, offset, cursor, slotPos, (uint32_t)(np * TOPK));
 
     // Shared expert: FP32 directly into op (zero atomics).
@@ -7451,8 +8209,18 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
       }
     }
     launchCombine80H16W6(op, YbH, sel, wsel, vp, np, C);
+    }
   }
-  fr(iBuf); fr(fBuf); fr(YbH); fr(i8Buf);
+#if LF_OFOLD_MOE_ZEROYBH
+  static const bool checkOvf = [] { const char* e = getenv("OFOLD_ZEROYBH_CHECK_OVF"); return e && e[0] && e[0] != '0'; }();
+  if (useZeroYbh && checkOvf && !capturingNow()) {
+    int hOvf = 0;
+    CK(cudaMemcpyAsync(&hOvf, dOvf, sizeof(int), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    if (hOvf) fprintf(stderr, "ofold-zeroybh: OVERFLOW/NONFINITE detected mask=%d (C=%d Hd=%d P=%zu)\n", hOvf, C, Hd, P);
+  }
+#endif
+  fr(iBuf); fr(fBuf); if (YbH) fr(YbH); fr(i8Buf);
   return true;
 }
 
