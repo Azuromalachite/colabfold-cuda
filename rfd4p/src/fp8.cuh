@@ -18,6 +18,9 @@
 #include <map>
 #include <tuple>
 #include "tc5pairtr.h"
+#if LF_RFD4P_PAIRTR_3C_SM12
+#include "triin8_12.h"
+#endif
 
 #ifndef RFD4P_LT_WS_FIRST
 #define RFD4P_LT_WS_FIRST 1
@@ -208,6 +211,21 @@ inline void transitionFp8Run(const F8* norm8, half* z, const float* pairMask, si
                              F8* h8Ext = nullptr, half* o16Ext = nullptr) {
   (void)tr;
   const W8 w1 = weight8(w1n), w2 = weight8(w2n);
+#if LF_RFD4P_PAIRTR_3C_SM12 == 1 && LF_RFD4P_TRIIN8
+  static LF_TLS bool pt3cHooked = false;
+  if (!pt3cHooked) {
+    FORGET_HOOKS.push_back([] { triin8_12::pt3c_clear_maps(); });
+    pt3cHooked = true;
+  }
+  if (triin8_12::pt3c_launch(reinterpret_cast<const uint8_t*>(norm8), z, nullptr, nullptr, nullptr,
+                             reinterpret_cast<const uint8_t*>(w1.w), reinterpret_cast<const uint8_t*>(w2.w),
+                             biasAs<__nv_bfloat16>(b1n), biasAs<half>(b2n),
+                             PAIRS_ALL_LIVE ? nullptr : pairMask,
+                             w1.invS, w2.invS / H_SCALE, H_SCALE, rows, P, hidden,
+                             false, capturingNow(), STREAM)) {
+    return;
+  }
+#endif
 #if LF_TC5_RFD4P_PAIRTR
   static LF_TLS tc5pairtr::Cache maps;
   static LF_TLS bool hooked = false;
@@ -240,4 +258,23 @@ inline void transitionFp8Run(const F8* norm8, half* z, const float* pairMask, si
     maskedAddHK<<<blocks(rows * (size_t)(P >> 1)), 256, 0, STREAM>>>((const __half2*)o, pairMask, (__half2*)z, rows, P >> 1);
   }
 }
+#if LF_RFD4P_PAIRTR_3C_SM12 == 2 && LF_RFD4P_TRIIN8
+inline bool transitionFp8Inline3CRun(half* z, const float2* st3, const float* lnW, const float* lnB,
+                                     const float* pairMask, size_t rows, int P, int hidden,
+                                     const std::string& w1n, const std::string& b1n,
+                                     const std::string& w2n, const std::string& b2n) {
+  const W8 w1 = weight8(w1n), w2 = weight8(w2n);
+  static LF_TLS bool pt3cHooked = false;
+  if (!pt3cHooked) {
+    FORGET_HOOKS.push_back([] { triin8_12::pt3c_clear_maps(); });
+    pt3cHooked = true;
+  }
+  return triin8_12::pt3c_launch(nullptr, z, st3, lnW, lnB,
+                                reinterpret_cast<const uint8_t*>(w1.w), reinterpret_cast<const uint8_t*>(w2.w),
+                                biasAs<__nv_bfloat16>(b1n), biasAs<half>(b2n),
+                                PAIRS_ALL_LIVE ? nullptr : pairMask,
+                                w1.invS, w2.invS / H_SCALE, H_SCALE, rows, P, hidden,
+                                true, capturingNow(), STREAM);
+}
+#endif
 }  // namespace rfd4p

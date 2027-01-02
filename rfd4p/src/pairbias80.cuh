@@ -29,7 +29,10 @@
 #error "LF_RFD4P_PAIRBIAS80_SM89 must be 0 or 1"
 #endif
 
-#define LF_RFD4P_PB80_ANY (LF_RFD4P_PAIRBIAS80 || LF_RFD4P_PAIRBIAS80_SM89)
+#ifndef LF_RFD4P_PAIRBIAS12
+#define LF_RFD4P_PAIRBIAS12 0
+#endif
+#define LF_RFD4P_PB80_ANY (LF_RFD4P_PAIRBIAS80 || LF_RFD4P_PAIRBIAS80_SM89 || (LF_RFD4P_PAIRBIAS12 == 2))
 
 namespace rfd4p {
 namespace pb80 {
@@ -100,13 +103,13 @@ __device__ __forceinline__ void cpAsyncWait() {
 }
 
 template <int C, int HEADS, int SPLIT, int WARPS, int STAGES>
-__global__ void __launch_bounds__(WARPS * 32, WARPS == 2 ? 5 : 4)
+__global__ void __launch_bounds__(WARPS * 32, (LF_RFD4P_PAIRBIAS12 == 2) ? 2 : (WARPS == 2 ? 5 : 4))
 pairBias80K(const __half* __restrict__ z, const __half* __restrict__ wb, const float* __restrict__ pairMask,
             __half* __restrict__ bias, int n, int stride, float scale, __half* __restrict__ bias2,
             int tilesPerCta)
 #if LF_OWN(0)
 {
-#if defined(__CUDA_ARCH__) && ((LF_RFD4P_PAIRBIAS80 && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_RFD4P_PAIRBIAS80_SM89 && __CUDA_ARCH__ == 890))
+#if defined(__CUDA_ARCH__) && ((LF_RFD4P_PAIRBIAS80 && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_RFD4P_PAIRBIAS80_SM89 && __CUDA_ARCH__ == 890) || (LF_RFD4P_PAIRBIAS12 == 2 && __CUDA_ARCH__ == 1200))
   constexpr int NT = (HEADS + 7) / 8;
   constexpr int NTH = WARPS * 32;
   constexpr int C8 = C / 8;            // uint4 (16B) chunks per row (48 for C=384, 32 for C=256)
@@ -309,7 +312,7 @@ inline bool ready80() {
   static LF_TLS int state = -1;
   if (state >= 0) return state != 0;
   const int cc = ccOf();
-  const bool ccOk = (LF_RFD4P_PAIRBIAS80 && cc >= 80 && cc < 89) || (LF_RFD4P_PAIRBIAS80_SM89 && cc == 89);
+  const bool ccOk = (LF_RFD4P_PAIRBIAS80 && cc >= 80 && cc < 89) || (LF_RFD4P_PAIRBIAS80_SM89 && cc == 89) || (LF_RFD4P_PAIRBIAS12 == 2 && cc == 120);
   if (!ccOk) { state = 0; return false; }
   cudaFuncAttributes a{};
   const cudaError_t err = cudaFuncGetAttributes(&a, pairBias80K<C, HEADS, SPLIT, WARPS, STAGES>);
@@ -320,7 +323,8 @@ inline bool ready80() {
   }
   const bool verOk = (LF_RFD4P_PAIRBIAS80 && a.ptxVersion >= 80 && a.ptxVersion < 89 &&
                       a.binaryVersion >= 80 && a.binaryVersion < 89) ||
-                     (LF_RFD4P_PAIRBIAS80_SM89 && a.ptxVersion == 89 && a.binaryVersion == 89);
+                     (LF_RFD4P_PAIRBIAS80_SM89 && a.ptxVersion == 89 && a.binaryVersion == 89) ||
+                     (LF_RFD4P_PAIRBIAS12 == 2 && a.ptxVersion == 120 && a.binaryVersion == 120);
   constexpr size_t minStaticSmem = (size_t)((HEADS + 7) / 8) * C * 16 +
                                    (size_t)WARPS * STAGES * 2048 +
                                    (size_t)WARPS * HEADS * 32;

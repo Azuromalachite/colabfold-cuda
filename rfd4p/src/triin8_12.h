@@ -10,6 +10,15 @@
 #ifndef LF_RFD4P_TRIIN8
 #define LF_RFD4P_TRIIN8 0
 #endif
+#ifndef LF_RFD4P_PAIRTR_3C_SM12
+#define LF_RFD4P_PAIRTR_3C_SM12 0
+#endif
+#ifndef LF_RFD4P_T2_U8_SM12
+#define LF_RFD4P_T2_U8_SM12 0
+#endif
+#ifndef LF_RFD4P_CONTR_FP8_SM12
+#define LF_RFD4P_CONTR_FP8_SM12 0
+#endif
 
 namespace rfd4p {
 namespace triin8_12 {
@@ -65,7 +74,31 @@ bool launch(const half* X, const float* mask, const PackedW& pw,
             half* a, half* b, half* t2,
             size_t pp, size_t cs, const float2* stats, const float* lnW, const float* lnB,
             unsigned gn, unsigned gnp, cudaStream_t stream);
+
+#if LF_RFD4P_CONTR_FP8_SM12
+bool launchF8(const half* X, const float* mask, const PackedW& pw,
+              uint8_t* a8, uint8_t* b8, half* t2,
+              size_t pp, size_t cs, const float2* stats, const float* lnW, const float* lnB,
+              unsigned gn, unsigned gnp, float abScale, bool transposeAB, cudaStream_t stream);
+#endif
+#if LF_RFD4P_T2_U8_SM12
+bool launchF8U8(const half* X, const float* mask, const PackedW& pw,
+                uint8_t* a8, uint8_t* b8, uint8_t* t2u8,
+                size_t pp, size_t cs, const float2* stats, const float* lnW, const float* lnB,
+                unsigned gn, unsigned gnp, float abScale, bool transposeAB, cudaStream_t stream);
+bool launchH16U8(const half* X, const float* mask, const PackedW& pw,
+                 half* a, half* b, uint8_t* t2u8,
+                 size_t pp, size_t cs, const float2* stats, const float* lnW, const float* lnB,
+                 unsigned gn, unsigned gnp, cudaStream_t stream);
+#endif
 #endif
 
+#if LF_RFD4P_PAIRTR_3C_SM12
+bool pt3c_launch(const uint8_t* norm8, half* z, const float2* st3, const float* lnW, const float* lnB,
+                 const uint8_t* w1, const uint8_t* w2, const void* b1, const void* b2,
+                 const float* pairMask, float s1, float s2, float hScale, size_t rows, int P, int H,
+                 bool inlineLn, bool capturing, cudaStream_t stream);
+void pt3c_clear_maps(int dev = -1);
+#endif
 }  // namespace triin8_12
 }  // namespace rfd4p

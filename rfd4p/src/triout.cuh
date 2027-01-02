@@ -13,6 +13,7 @@
 #include <climits>
 #include "ops.cuh"
 #include "fp8.cuh"
+#include "triout8_12_host.cuh"
 #include "tc5triout.h"
 #include "../../af3/src/tri_helpers.cuh"
 
@@ -454,6 +455,12 @@ inline bool triOut(const half* xT, const float* lnOutW, const float* lnOutB,
         if (err != cudaSuccess) lfFailJob(std::string("tc5triout launch failed: ") + cudaGetErrorString(err));
         return true;
       }
+    }
+#endif
+#if LF_RFD4P_TRIOUT8_SM12
+    if (triOut8_12Run(xT, lnOutW, lnOutB, wzName, zBias, gate, pairMask, z,
+                      nextNorm, nextW, nextB, nextStats, rows, ps, cZ, cH, gn, gnp)) {
+      return true;
     }
 #endif
     if (nextNorm == nullptr) {
