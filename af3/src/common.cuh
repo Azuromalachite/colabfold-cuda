@@ -1876,8 +1876,23 @@ struct Model {
       return true;
     }
     const size_t CH = (size_t)8 << 20; const int NB = 3, THREADS = 3;
-    char* stage[NB]; cudaEvent_t ev[NB]; cudaStream_t st;
-    if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) return false;
+    struct CopyUpGuard {
+      char* stage[NB] = {};
+      cudaEvent_t ev[NB] = {};
+      cudaStream_t st = nullptr;
+      bool synced = false;
+      ~CopyUpGuard() noexcept {
+        if (st && !synced) (void)cudaStreamSynchronize(st);
+        for (int b = 0; b < NB; ++b) {
+          if (stage[b]) (void)lfFreeHost(stage[b]);
+          if (ev[b]) (void)cudaEventDestroy(ev[b]);
+        }
+        if (st) (void)cudaStreamDestroy(st);
+      }
+    } g;
+    char** stage = g.stage; cudaEvent_t* ev = g.ev;
+    if (cudaStreamCreateWithFlags(&g.st, cudaStreamNonBlocking) != cudaSuccess) return false;
+    cudaStream_t st = g.st;
     for (int b = 0; b < NB; ++b)
       if (cudaHostAlloc(&stage[b], CH, cudaHostAllocDefault) != cudaSuccess ||
           cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming) != cudaSuccess) return false;
@@ -1924,8 +1939,7 @@ struct Model {
       if (cudaEventRecord(ev[b], st) != cudaSuccess) return false;
     }
     bool ok = cudaStreamSynchronize(st) == cudaSuccess;
-    for (int b = 0; b < NB; ++b) { lfFreeHost(stage[b]); cudaEventDestroy(ev[b]); }
-    cudaStreamDestroy(st);
+    g.synced = true;
     return ok;
   }
 #else

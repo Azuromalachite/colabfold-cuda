@@ -760,9 +760,18 @@ __global__ void onesColumnBf16K(__nv_bfloat16* x, size_t rows, int K)
 #endif
 inline __nv_bfloat16* augmentedInputBf16(const std::string& name, size_t rows, int K) {
   static LF_TLS std::map<std::string, std::pair<__nv_bfloat16*, size_t>> bufs;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      if (!bufs.empty()) CK(cudaStreamSynchronize(STREAM));
+      for (auto& kv : bufs) if (kv.second.first) CK(lfFree(kv.second.first));
+      bufs.clear();
+    });
+    hooked = true;
+  }
   auto& [p, have] = bufs[name];
   if (have < rows) {
-    if (p) CK(lfFree(p));
+    if (p) { CK(lfFree(p)); p = nullptr; have = 0; }
     p = dallocT<__nv_bfloat16>(rows * (K + 8));
     onesColumnBf16K<<<blocks(rows), 256, 0, STREAM>>>(p, rows, K);
     have = rows;
@@ -771,9 +780,18 @@ inline __nv_bfloat16* augmentedInputBf16(const std::string& name, size_t rows, i
 }
 inline half* augmentedInput(const std::string& name, size_t rows, int K) {
   static LF_TLS std::map<std::string, std::pair<half*, size_t>> bufs;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      if (!bufs.empty()) CK(cudaStreamSynchronize(STREAM));
+      for (auto& kv : bufs) if (kv.second.first) CK(lfFree(kv.second.first));
+      bufs.clear();
+    });
+    hooked = true;
+  }
   auto& [p, have] = bufs[name];
   if (have < rows) {
-    if (p) CK(lfFree(p));
+    if (p) { CK(lfFree(p)); p = nullptr; have = 0; }
     p = dallocT<half>(rows * (K + 8));
     onesColumnK<<<blocks(rows), 256, 0, STREAM>>>(p, rows, K);
     have = rows;

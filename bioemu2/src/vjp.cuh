@@ -49,6 +49,7 @@ struct Arena {
 #endif
   }
   void release() { CK(cudaStreamSynchronize(STREAM)); if (onRelease) onRelease(); for (auto& c : chunks) CK(cudaFree(c.first)); chunks.clear(); reset(); }
+  void releaseNoThrow() noexcept { (void)cudaStreamSynchronize(STREAM); if (onRelease) onRelease(); for (auto& c : chunks) (void)cudaFree(c.first); chunks.clear(); reset(); }
   size_t held() const { size_t s = 0; for (auto& c : chunks) s += c.second; return s; }
 };
 inline Arena ARENA;

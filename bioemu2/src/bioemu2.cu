@@ -658,7 +658,9 @@ static int foldInput(const Opts& given) {
       for (float** p : {&sInit, &zInit, &sInputs, &s, &z})
         if (*p) { (void)cudaFree(*p); *p = nullptr; }
       releaseScratch();
+      be2vjp::ARENA.releaseNoThrow();
       be2vjp::resetJobPlans();
+      forgetRowMapsNoThrow();
       SAMPLER_COND.forget();
       GEMM_HALF = false;
     }

@@ -106,6 +106,10 @@ inline void forgetRowMaps() {
   if (ROW_MAPS.atomTok) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(ROW_MAPS.atomTok)); CK(cudaFree(ROW_MAPS.tok)); }
   ROW_MAPS = {};
 }
+inline void forgetRowMapsNoThrow() noexcept {
+  if (ROW_MAPS.atomTok) { (void)cudaStreamSynchronize(STREAM); (void)cudaFree(ROW_MAPS.atomTok); (void)cudaFree(ROW_MAPS.tok); }
+  ROW_MAPS = {};
+}
 
 __global__ void initCondK(const float* __restrict__ sc0, const float* __restrict__ f768,
                           float* __restrict__ cnd, int T, int Dt)

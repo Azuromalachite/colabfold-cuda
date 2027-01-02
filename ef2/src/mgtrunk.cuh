@@ -227,7 +227,7 @@ inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int
     shardedBlocksEf2(eS, held, T, C, "msaEncoder/blocks", b, b + 1);
   }
   mg::release({ "ef2.msa.g" }, mg::FREE);
-  releaseScratch({ "msa.", "msak." });
+  releaseScratch({ "msa.", "msak.", "msah." });
   if (EF2_ZI_HOST.have < heldBytes) {
     if (EF2_ZI_HOST.p) CK(cudaFreeHost(EF2_ZI_HOST.p));
     if (cudaMallocHost(&EF2_ZI_HOST.p, std::max<size_t>(heldBytes, 1)) != cudaSuccess) {
