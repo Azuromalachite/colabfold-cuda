@@ -2419,7 +2419,7 @@ void templateEmbedding(Trunk& t, float* out) {
     if (live == 1) scaleK<<<blocks(pc4), 256, 0, STREAM>>>(act, repeat, pairs * Ct);
     else addScaledK<<<blocks(pc4), 256, 0, STREAM>>>(summed, act, repeat, pairs * Ct);
     if (parked) {
-      releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "tr.", "st." });
+      releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "ri.", "tr.", "st." });
       // the activation (one pass: the sum itself) relu'd, divided and taken to f16 before the pair comes home - beside the
       // pair the f32 activation was the card's limit (512 bytes a pair at 7,800 tokens), the f16 one 384
       reluScaleK<<<blocks(pc4), 256, 0, STREAM>>>(summed, 1.f / (1e-7f + templates), pairs * Ct);
@@ -2430,7 +2430,7 @@ void templateEmbedding(Trunk& t, float* out) {
     }
     if (shareParked) {    // (the stack's z^T and triangle shares first - only its activation is read from here: 16 GB of
                           //  them beside the share coming home was 0.1 GB too many a rank at 12,350 tokens on 4)
-      releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "tr.", "st." });
+      releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "ri.", "tr.", "st." });
       mg::release({ "sh.tzT", "sh.bg", "sh.biasg" }, mg::FREE); actTS = nullptr;
       unparkShare(t); out = t.pair;
     }
@@ -4207,7 +4207,7 @@ void msaBlock(Trunk& t, int k, bool last) {
   if (M.flag("trunk.dialect.groupedOuterProduct")) {
     // chai-1 (modules.py): z += grouped OPM(m); m += attention(m, z) + transition(m), both off the same m; then the pair track in two
     // parallel stages - z += triOut(z) + triIn(z) + transition(z), then z += attnStart(z) + attnEnd(z)
-    if (shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "tri.", "grid.", "mpfa.", "tr." });     // (the last block's: its levers took this room)
+    if (shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "tri.", "grid.", "mpfa.", "ri.", "tr." });     // (the last block's: its levers took this room)
     groupedOuterProduct(t, B + ".outerProductMean", std::is_same_v<T, half>); stage("msa.opm");
     // (short of room, each module's scratch given back once it is done, as the other stacks' are: held, the grouped
     // outer product's five 0.42 GB rows sat beside the pair updates' and chai-1 ran out in its triangle at 1,600 tokens
@@ -6406,7 +6406,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   // whose names the 128-channel pairformer never asks for again (4.9 GB at 2620 tokens)
   // (and the target_feat atom encoder's: its pair conditioning and working rows, ~0.5 GB at 1530 tokens, which
   // nothing reads once target_feat is built - the diffusion's encoder allocates its own)
-  if (tight) releaseScratch({ "targetFeat.encoder.", "enc.", "apl.", "emb.", "tmpl.", "trib.", "grid.", "mpfa.", "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.pg", "tri.centred",
+  if (tight) releaseScratch({ "targetFeat.encoder.", "enc.", "apl.", "emb.", "tmpl.", "trib.", "grid.", "mpfa.", "ri.", "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.pg", "tri.centred",
                               "tri.t1", "tri.t2" });
   int msaBlocks = 0; while (M.has("trunk.msaBlocks." + std::to_string(msaBlocks) + ".pairChannels")) ++msaBlocks;
   // helico (msaFree) was trained with no MSA module at all - its blob carries the module's untrained initialisation,
@@ -6528,7 +6528,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     PAIR16 = false;
     memReport("  trunk: pairformer");
     // (given back only where a pass gives its stages' scratch back: a recycle pass may be a captured graph)
-    if (tight) releaseScratch({ "trunk.narrowPair", "pw.", "tri.", "trib.", "grid.", "mpfa.", "tr.", "st." });
+    if (tight) releaseScratch({ "trunk.narrowPair", "pw.", "tri.", "trib.", "grid.", "mpfa.", "ri.", "tr.", "st." });
     onSeam("pair", t.pair, pairs * t.C);
     onSeam("single", t.single, (size_t)t.n * t.Cs);
     return;
@@ -6871,17 +6871,9 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   // put a recycle pass's peak at its embedding (17.71 against 12.88 GB at 1572 tokens)
   if (tight) {
 #if LF_GT3_TIN8 || LF_ROWCOL8 || LF_ROWCOL16
-#if LF_GRID_QG_PACK
-    if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "gridrow.", "gridrow16.", "tg.", "attn.vt8", "tr.", "st.", "ada384.", "gt." });
-    else
-#endif
-      releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "gridrow.", "gridrow16.", "tr.", "st.", "ada384.", "gt." });
+    releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "ri.", "gridrow.", "gridrow16.", "tg.", "attn.vt8", "tr.", "st.", "ada384.", "gt." });
 #else
-#if LF_GRID_QG_PACK
-    if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "tg.", "attn.vt8", "tr.", "st.", "ada384." });
-    else
-#endif
-      releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "tr.", "st.", "ada384." });
+    releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "ri.", "tg.", "attn.vt8", "tr.", "st.", "ada384." });
 #endif
   }
   onSeam("trunk_out_pair", t.pair, pairs * t.C);

@@ -1575,16 +1575,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     return f < pairs * (wide + 2 * 64 + 5) * sizeof(float) + spareKept(tt, 20);
   }();
   if (shortPair(pairs, C) || headsTight) {
-#if LF_GRID_QG_PACK
-    if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "tg.", "attn.vt8", "tr.", "st.", "p16.", "ada384." });
-    else
-#endif
-    {
-      releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "tr.", "st.", "p16.", "ada384." });
-      // The per-block fusion request has expired. An armed GOUT may
-      // have held a whole-grid V buffer below 900 tokens on SM120/121.
-      if (gridChainF8(n, true)) releaseScratch({ "attn.vt8" });
-    }
+    releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "ri.", "tg.", "attn.vt8", "tr.", "st.", "p16.", "ada384." });
   }
   memReport("confidence: blocks done");
   // The 64 error bins go up to 31 A, with a final step past the second-to-last.
@@ -2147,22 +2138,14 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   }
   if (!czTp) {        // (a card short of room, the blocks' exchange buffers given back first: the triangle's product share
                       //  idle beside a new z^T share was 9 GB too many a rank at 11,856 tokens on 4)
-#if LF_GRID_QG_PACK
-    if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "tg.", "attn.vt8", "tr.", "st.", "ada384." });
-    else
-#endif
-      releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "tr.", "st.", "ada384." });
+    releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "ri.", "tg.", "attn.vt8", "tr.", "st.", "ada384." });
     trimPool();
     mg::release({ "sh.tp", "sh.tsa", "sh.tsb", "sh.zTc", "sh.bias" }, mg::FREE);
     if (needPde) czTp = &mg::shared("sh.czT", slab);
   }
   if (needPde) sh::transpose(cz, *czTp, n, C);
   PAIR16 = was16;
-#if LF_GRID_QG_PACK
-  if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "tg.", "attn.vt8", "tr.", "st.", "ada384." });
-  else
-#endif
-    releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "tr.", "st.", "ada384." });
+  releaseScratch({ "tri.", "trib.", "grid.", "mpfa.", "ri.", "tg.", "attn.vt8", "tr.", "st.", "ada384." });
   // (helixfold3's top edge is 32 A: colabfold-jax HELIXFOLD3_SETTINGS heads.confidence.max_error_bin)
   const int NB = 64; double step = (M.has(P + ".maxErrorBin") ? M.meta(P + ".maxErrorBin") : 31.0) / (NB - 2);
   std::vector<float> centres(NB);

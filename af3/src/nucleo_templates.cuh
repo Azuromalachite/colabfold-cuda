@@ -94,6 +94,6 @@ void rnaTemplateEmbedding(Trunk& t) {
   }
   if (slots != 1) scaleK<<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(summed, 1.f / slots, elems);
   linearIntoPair<float>(summed, t.pair, t.p16, 0, pairs, C, C, P + "outputLinear");
-  if (tight) releaseScratch({ "nucleo.", "tri.", "trib.", "grid.", "mpfa.", "tr.", "p16." });
+  if (tight) releaseScratch({ "nucleo.", "tri.", "trib.", "grid.", "mpfa.", "ri.", "tr.", "p16." });
   else releaseScratchStream({ "nucleo." });     // these buffers are private to this stack and stream
 }
