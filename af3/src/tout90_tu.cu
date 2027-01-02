@@ -128,6 +128,13 @@ struct FTT8H {
   using T = void (*)(ParamsTT8H);
   static T k() { return toutgTin90K8H<PROD_MODE>; }
 };
+#if LF_TT8H_DZ
+template <int PROD_MODE>
+struct FTT8HDz {
+  using T = void (*)(ParamsTT8H);
+  static T k() { return toutgTin90K8H<PROD_MODE, true>; }
+};
+#endif
 #endif
 template <class F> typename F::T toutHotK() { return F::k(); }
 #include "tout90_hot.h"
@@ -411,6 +418,17 @@ void tu_launchToutTin8H(int prodMode, const ParamsTT8H& p, int sms, cudaStream_t
   fprintf(stderr, "tout90: toutgTin90K8H unavailable in LF_AF2_ONLY (rebuild with LF_AF2_ONLY=0)\n");
   std::exit(1);
 #else
+#if LF_TT8H_DZ
+  if (prodMode == 2 && p.L >= 500) {
+    using LY = LayTT8HImpl<true>;
+    const dim3 grid((unsigned)std::min((p.tiles + LY::R - 1) / LY::R, sms));
+    static LF_TLS bool attr = false;
+    auto fn = toutHotK<FTT8HDz<2>>();
+    lf_tu::setSmemOnce(fn, attr, (size_t)LY::SMEM, "tout90::toutgTin90K8H<2,DZ>");
+    lf_tu::launchPdl(fn, grid, dim3(LY::NTHR), (size_t)LY::SMEM, stream, usePdl, p);
+    return;
+  }
+#endif
   using LY = LayTT8H;
   const dim3 grid((unsigned)std::min((p.tiles + LY::R - 1) / LY::R, sms));
   auto run = [&](auto mode, const char* name) {

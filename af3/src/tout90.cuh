@@ -4138,16 +4138,20 @@ struct ParamsTT8 {
 #ifndef LF_TT8H_MIN
 #define LF_TT8H_MIN 193
 #endif
-struct LayTT8H {
-  static constexpr int R = 3, WG_SZ = 40960;
+template <bool DZ> struct LayTT8HImpl {
+  static constexpr int R = DZ ? 2 : 3;
+  static constexpr int P1_O = 40960;  // pair 16 KiB, product 16 KiB and output 8 KiB
+  static constexpr int WG_SZ = P1_O + (DZ ? 16384 : 0);
   static constexpr int WO_O  = R * WG_SZ;        // e4m3, 16 KB
   static constexpr int WG_O  = WO_O + 16384;     // 16 KB
   static constexpr int WIN_O = WG_O + 16384;     // 64 KB
   static constexpr int F_O   = WIN_O + 65536;    // the two bias vectors, f16
   static constexpr int BAR_O = F_O + 1024;
-  static constexpr int SMEM  = BAR_O + (2 * R + 2) * 8 + 16;
+  static constexpr int SMEM  = BAR_O + ((DZ ? 3 : 2) * R + 2) * 8 + 16;
   static constexpr int NTHR  = R * 128;
 };
+using LayTT8H = LayTT8HImpl<false>;
+static_assert(LayTT8HImpl<true>::SMEM <= 232448, "toutgTin90K8H double-buffered pair shared memory");
 static_assert(LayTT8H::SMEM <= 232448, "toutgTin90K8H shared memory");
 struct ParamsTT8H {
   CUtensorMap mprod, mp, mwo, mwg, mwin, ma, mb;

@@ -139,11 +139,28 @@ __device__ __forceinline__ void tt8Prod128E8(uint32_t (&acc)[32], const uint32_t
 #ifndef LF_TT8H_DBL_OUT
 #define LF_TT8H_DBL_OUT 0
 #endif
+// GENIE #2197, after WARP C405. On the e4m3 product path only, two
+// warpgroups each prefetch the next pair while using the current one.
+// Double-buffering the outputs (#776) remains independently selectable.
+#ifndef LF_TT8H_DZ
+#define LF_TT8H_DZ 0
+#endif
+#if LF_TT8H_DZ != 0 && LF_TT8H_DZ != 1
+#error "LF_TT8H_DZ must be 0 or 1"
+#endif
+#if LF_TT8H_DZ
+template <int PROD_MODE, bool DZ = false>
+#else
 template <int PROD_MODE>
+#endif
 __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_constant__ ParamsTT8H p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
-  using LY = LayTT8H;
+#if !LF_TT8H_DZ
+  constexpr bool DZ = false;
+#endif
+  static_assert(!DZ || PROD_MODE == 2, "double buffering requires e4m3 products");
+  using LY = LayTT8HImpl<DZ>;
   constexpr int R = LY::R;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sWo  = smem + LY::WO_O;
@@ -152,7 +169,7 @@ __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_c
   uint32_t* sObH = reinterpret_cast<uint32_t*>(smem + LY::F_O);
   uint32_t* sGbH = sObH + 64;
   uint64_t* fullP    = reinterpret_cast<uint64_t*>(smem + LY::BAR_O);
-  uint64_t* fullProd = fullP + R;
+  uint64_t* fullProd = fullP + (DZ ? 2 * R : R);
   uint64_t* wBarOG   = fullProd + R;
   uint64_t* wBarIn   = wBarOG + 1;
 
@@ -166,6 +183,7 @@ __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_c
   if (tid == 0) {
     for (const CUtensorMap* m : { &p.mprod, &p.mp, &p.mwo, &p.mwg, &p.mwin, &p.ma, &p.mb }) asm volatile("prefetch.tensormap [%0];\n" :: "l"(m));
     for (int s = 0; s < R; ++s) { barInit(fullP + s, 1); barInit(fullProd + s, 1); }
+    if constexpr (DZ) for (int s = R; s < 2 * R; ++s) barInit(fullP + s, 1);
     barInit(wBarOG, 1); barInit(wBarIn, 1);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     barExpect(wBarOG, 32768);
@@ -196,12 +214,14 @@ __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_c
     asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                  :: "l"(m), "r"(src), "r"(c0), "r"(c1), "r"(c2) : "memory");
   };
+  auto pairBar = [&](int k) { return fullP + (DZ ? 2 * wg + (k & 1) : wg); };
+  auto pairSlot = [&](int k) { return uP + (DZ ? (uint32_t)(k & 1) * LY::P1_O : 0u); };
   auto issueP = [&](int k) {
     const int t = first + k * stride;
     const int i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
-    barExpect(fullP + wg, 16384);
-    load3(uP,        &p.mp, fullP + wg, 0,  i, j0);
-    load3(uP + 8192, &p.mp, fullP + wg, 64, i, j0);
+    barExpect(pairBar(k), 16384);
+    load3(pairSlot(k),        &p.mp, pairBar(k), 0,  i, j0);
+    load3(pairSlot(k) + 8192, &p.mp, pairBar(k), 64, i, j0);
   };
   auto issueProd = [&](int k) {
     const int t = first + k * stride;
@@ -213,6 +233,7 @@ __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_c
   const float prodSc = PROD_MODE == 2 ? __ldg(p.scalePtr) : 1.f, epsScaled = 1e-5f * prodSc * prodSc;
 
   if (issuer && nIter > 0) { issueP(0); issueProd(0); }
+  if constexpr (DZ) { if (issuer && nIter > 1) issueP(1); }
 
   const uint64_t dwo = desc(su(sWo)), dwg = desc(su(sWg)), dwin = desc(su(sWin));
   const uint32_t wolo = (uint32_t)dwo, wohi = (uint32_t)(dwo >> 32);
@@ -220,13 +241,22 @@ __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_c
   const uint32_t winlo = (uint32_t)dwin, winhi = (uint32_t)(dwin >> 32);
 
   for (int k = 0; k < nIter; ++k) {
+    const uint32_t uPk = pairSlot(k);
+    if constexpr (DZ) {
+      // The previous tile committed its pair store before its two output
+      // groups. Wait for the pair read before reusing that slot for k+1.
+      if (issuer && k >= 1 && k + 1 < nIter) {
+        asm volatile("cp.async.bulk.wait_group.read 2;\n" ::: "memory");
+        issueP(k + 1);
+      }
+    }
     const int t = first + k * stride;
     const int i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
     float saY = 0.f, sbY = 0.f, vaY = 0.f, vbY = 0.f;
     uint32_t accAH[32], fy[KS][4];
     {
       // 1) LN_in(pair) from sP -> af8, then full 128-col Wg (m64n128k32.f16)
-      barWait(fullP + wg, k & 1);
+      barWait(pairBar(k), DZ ? ((k >> 1) & 1) : (k & 1));
       uint32_t af8[4][4];
       {
         uint32_t af[KS][4];
@@ -237,7 +267,7 @@ __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_c
           const uint32_t chunk = 2 * (ks & 3) + (m >> 1);
           asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                        : "=r"(af[ks][0]),"=r"(af[ks][1]),"=r"(af[ks][2]),"=r"(af[ks][3])
-                       : "r"(uP + (ks >> 2) * 8192 + row * 128 + ((chunk ^ (row & 7)) << 4)) : "memory");
+                       : "r"(uPk + (ks >> 2) * 8192 + row * 128 + ((chunk ^ (row & 7)) << 4)) : "memory");
         }
         float sa = 0.f, sb = 0.f, va = 0.f, vb = 0.f;
 #pragma unroll
@@ -352,7 +382,7 @@ __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_c
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
         const uint32_t mm = (uint32_t)lane >> 3, nbm = 2u * ks + (mm >> 1), row = 16u * wiw + 8u * (mm & 1u) + (lane & 7u);
-        const uint32_t addr = uP + (nbm >> 3) * 8192u + row * 128u + (((nbm & 7u) ^ (row & 7u)) << 4);
+        const uint32_t addr = uPk + (nbm >> 3) * 8192u + row * 128u + (((nbm & 7u) ^ (row & 7u)) << 4);
         uint32_t x[4];
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                      : "=r"(x[0]),"=r"(x[1]),"=r"(x[2]),"=r"(x[3]) : "r"(addr) : "memory");
@@ -385,8 +415,8 @@ __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_c
       }
       barSync(1 + wg);
       if (issuer) {
-        store3(&p.mp, uP,        0,  i, j0);
-        store3(&p.mp, uP + 8192, 64, i, j0);
+        store3(&p.mp, uPk,        0,  i, j0);
+        store3(&p.mp, uPk + 8192, 64, i, j0);
         asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
       }
     }
@@ -463,7 +493,7 @@ __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_c
           store3(&p.ma, uOutBlk,         j0, i, 64 * blk);
           store3(&p.mb, uOutBlk + 4096u, j0, i, 64 * blk);
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
-          if constexpr (!DBL_OUT && pc == 3) {
+          if constexpr (!DBL_OUT && !DZ && pc == 3) {
             if (k + 1 < nIter) {
               asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
               issueP(k + 1);
@@ -478,7 +508,7 @@ __global__ void __launch_bounds__(LayTT8H::NTHR, 1) toutgTin90K8H(const __grid_c
     for (int jj = 0; jj < 4; ++jj) fenceR4(fa8[jj]);
     wgFence(); tt8Prod128E8<0>(accAH, fa8, winlo, winhi); wgCommit();
     wgFence(); tt8Prod128E8<1>(accBH, fa8, winlo, winhi); wgCommit();
-    if constexpr (DBL_OUT) {
+    if constexpr (DBL_OUT && !DZ) {
       if (issuer && k + 1 < nIter) {
         asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");   // this tile's pair has left its buffer
         issueP(k + 1);

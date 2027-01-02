@@ -58,8 +58,15 @@
 #define TOUT90_HOT_PACK(X)
 #endif
 
+#if !LF_AF2_ONLY_ON && LF_TT8H_DZ
+#define TOUT90_HOT_DZ(X) X(FTT8HDz, 2)
+#else
+#define TOUT90_HOT_DZ(X)
+#endif
+
 #define TOUT90_HOT_LIST(X) \
   TOUT90_HOT_BASE(X) \
+  TOUT90_HOT_DZ(X) \
   TOUT90_HOT_PACK(X) \
   TOUT90_HOT_TRIM(X) \
   TOUT90_HOT_SEER(X)
