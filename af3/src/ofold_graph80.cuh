@@ -131,6 +131,9 @@ inline uint64_t weightIdentityTag() {
 #if LF_OFOLD_FLASH90
   tag ^= ((uint64_t)ofo::flash90::modeMask() * 0x7f4a7c159e3779b9ull);
 #endif
+#if LF_OFOLD_MOE_ZEROYBH
+  tag ^= (((uint64_t)LF_OFOLD_MOE_ZEROYBH << 32) | (uint64_t)LF_OFOLD_MOE_ZEROYBH_MAXPAGE) * 0x6a09e667f3bcc909ull;
+#endif
   return tag;
 }
 
