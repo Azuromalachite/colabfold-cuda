@@ -1,4 +1,4 @@
-// mx8grid12_mpfa.inc - Included inside namespace mx8g12 in mx8grid12_tu.cu when LF_MPFA12_SM12 != 0.
+// mx8grid12_mpfa.inc - Included inside namespace mx8g12 in mx8grid12_mpfa_tu.cu when LF_MPFA12_SM12 != 0.
 // Producer-fused C=512, Wd=512 (H=8, D=64) gridIn epilogue writing Q4/K4/sfQ4/sfK4 (with BentHad64)
 // + 2t+8u+x zero-shuffle Vt8/sfV + G16 directly from the TMA+MMA gridIn core.
 // Zero getenv calls, default-OFF (LF_MPFA12_SM12=0), multi-arch guarded by MX8G12_DEV.

@@ -13,7 +13,7 @@
 #error "LF_MPFA12_SM12 must be 0 or 1"
 #endif
 
-// Without mx8grid12_tu.cu's producer there is no MPFA entry point to call.
+// Without mx8grid12_mpfa_tu.cu's producer there is no MPFA entry point to call.
 #if LF_MPFA12_SM12 && !LF_MXFP8_GRID_SM12
 #undef LF_MPFA12_SM12
 #define LF_MPFA12_SM12 0
@@ -108,7 +108,7 @@ LF_SM120_ACTION(void launchAttnHalf(const Buffers& b, const half* bias, int bias
                     size_t outRowStride, size_t outPosStride, int sw, unsigned* pvOvf, cudaStream_t stream,
                     uint8_t* sfG8 = nullptr));
 
-// Fused producer entrypoint (implemented in mx8grid12_tu.cu using mx8GridInMpfa512* kernels).
+// Fused producer entrypoint (implemented in mx8grid12_mpfa_tu.cu using mx8GridInMpfa512* kernels).
 LF_SM120_FALSE(bool launchGridInPairMpfa(bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                           const void* tmW, const uint16_t* sfW, const float* gateBias,
                           const Buffers& b, uint8_t* x8, uint16_t* sfX,
