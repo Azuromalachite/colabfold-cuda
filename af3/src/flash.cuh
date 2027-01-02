@@ -70,6 +70,7 @@ inline void flash8L128RR4Sm12Warm() {
 #if LF_F8L128_RR6_SM12
 inline bool flash8L128RR6Sm12Ready() {
   if (ccOf() != 120 || !fitsSmem(f8l128::SMEM_RR6)) return false;
+  if (LF_F8L128_RR6_SM12 == 2 && gemm16Sms() != 188) return false;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
     (void)cudaGetLastError();

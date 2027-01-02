@@ -17,16 +17,21 @@
 #ifndef LF_F8L128_RR4_MIN_N
 #define LF_F8L128_RR4_MIN_N 500
 #endif
-// Opt-in 1-CTA/SM RR=6 BFW (384 threads = 12 warps/SM, 80 KB SMEM, 168-reg budget, 0 B spills, 0-ULP bit-exact):
-// cuts logical bias-tile loads 3.0x vs RR=2 (1.5x vs RR=4) for full row-groups across LINES and GRID paths.
+// Six rows per CTA (384 threads, 80 KB shared). RDK's warm comparison
+// on RTX PRO 6000 won at all 11 lengths tested from 993 through 1400.
+// 0 off, 1 opt in on any sm_120, 2 automatic on the measured 188-SM part.
 #ifndef LF_F8L128_RR6_SM12
-#define LF_F8L128_RR6_SM12 1
+#define LF_F8L128_RR6_SM12 2
 #endif
-#if LF_F8L128_RR6_SM12 != 0 && LF_F8L128_RR6_SM12 != 1
-#error "LF_F8L128_RR6_SM12 must be 0 or 1"
+#if LF_F8L128_RR6_SM12 < 0 || LF_F8L128_RR6_SM12 > 2
+#error "LF_F8L128_RR6_SM12 must be 0, 1 or 2"
 #endif
 #ifndef LF_F8L128_RR6_MIN_N
+#if LF_F8L128_RR6_SM12 == 2
 #define LF_F8L128_RR6_MIN_N 993
+#else
+#define LF_F8L128_RR6_MIN_N 640
+#endif
 #endif
 #ifndef LF_F8L128_SM89
 #define LF_F8L128_SM89 1
