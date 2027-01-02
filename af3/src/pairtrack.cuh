@@ -5286,6 +5286,14 @@ inline int gridBiasStride(int n) {
 #ifndef LF_GRID_CHAIN_F8_HI_SM12
 #define LF_GRID_CHAIN_F8_HI_SM12 1
 #endif
+// Keep the existing whole-grid request through 2,048 when the extension is off.
+// Above it, ask only on sm_120. An active strip already owns its workspace.
+#ifndef LF_GRID_CHAIN_F8_LONG_SM12
+#define LF_GRID_CHAIN_F8_LONG_SM12 1
+#endif
+#if LF_GRID_CHAIN_F8_LONG_SM12 != 0 && LF_GRID_CHAIN_F8_LONG_SM12 != 1
+#error "LF_GRID_CHAIN_F8_LONG_SM12 must be 0 or 1"
+#endif
 #ifndef LF_GRID_LEAN_ALIGNED
 #define LF_GRID_LEAN_ALIGNED 0
 #endif
@@ -6004,15 +6012,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #else
       constexpr bool wantArmedGout = false;
 #endif
-      const int chainMaxF8 = (ccOf() == 120) ? 4096 : chainMax;
+      const bool chainLenF8 = n <= chainMax || (LF_GRID_CHAIN_F8_LONG_SM12 && n <= 4096 && ccOf() == 120);
 #if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
-      if (gridChainF8(n, wantArmedGout) && chain && !lean && !fusedRowGinG8 && f8 && n <= chainMaxF8 && maxR < (size_t)n &&
+      if (gridChainF8(n, wantArmedGout) && chain && !lean && !fusedRowGinG8 && f8 && chainLenF8 && maxR < (size_t)n &&
 #if LF_GRID_STRIP12_HOST
           !stripActive &&
 #endif
           C == 128 && Wd == 128 && !mg::splitting(pair) && strcmp(MEM_PHASE, "diffusion") != 0) {
 #else
-      if (gridChainF8(n, wantArmedGout) && chain && !lean && f8 && n <= chainMaxF8 && maxR < (size_t)n &&
+      if (gridChainF8(n, wantArmedGout) && chain && !lean && f8 && chainLenF8 && maxR < (size_t)n &&
 #if LF_GRID_STRIP12_HOST
           !stripActive &&
 #endif
