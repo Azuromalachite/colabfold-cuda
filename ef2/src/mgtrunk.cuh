@@ -625,13 +625,30 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
     if (held) transition256(reinterpret_cast<float*>(zl), held, C, B + "pairTransition/");
   }
   PAIR16 = false;
-#if LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
+#if (LF_EF2_TRANS12 || LF_EF2_TRANS89_PC || LF_EF2_TRIOUT89) && defined(LF_EF2_MAIN_TU)
   {
-    bool ovf = ef2tr12::overflowed();
+    bool ovf = false;
+#if LF_EF2_TRANS12
+    ovf |= ef2tr12::overflowed();
+#endif
+#if LF_EF2_TRANS89_PC
+    ovf |= ef2tr89pc::overflowed();
+#endif
+#if LF_EF2_TRIOUT89
+    ovf |= ef2triout89::overflowed();
+#endif
     if (mg::WORLD > 1) ovf = mg::minOverRanks(ovf ? 0 : 1) == 0;
     if (ovf) {
       if (mg::RANK == 0) fprintf(stderr, "warning: EF2 projection overflowed in confidence head, retrying with float sums\n");
+#if LF_EF2_TRANS12
       ef2tr12::OVF_OFF = true;
+#endif
+#if LF_EF2_TRANS89_PC
+      ef2tr89pc::OVF_OFF = true;
+#endif
+#if LF_EF2_TRIOUT89
+      ef2triout89::OVF_OFF = true;
+#endif
       if (held) CK(cudaMemcpyAsync(zl, resid, held * C * 2, cudaMemcpyDefault, STREAM));
       if (keepPair) {
         releaseScratch({ "ftri.", "ftr.", "trib." });
