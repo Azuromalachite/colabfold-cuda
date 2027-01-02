@@ -4384,6 +4384,20 @@ struct OIEParams : OIParams {
 constexpr int OI_SMEM = 65536 + 3 * 32768 + 32768 + 2 * 3 * 4096 + 6 * 1024 + 256;
 static_assert(OI_SMEM <= 232448, "triOutIn90K shared memory over sm_90's 227 KB");
 
+#ifndef LF_EF2_L2H
+#define LF_EF2_L2H 0  // opt-in L2::evict_last(1.0) on triOutIn90K reused weight TMA loads (0-byte exact)
+#endif
+#if LF_EF2_L2H != 0 && LF_EF2_L2H != 1
+#error "LF_EF2_L2H must be 0 or 1"
+#endif
+#if LF_TRI90 && LF_EF2_L2H
+T90_DEVI uint64_t oi_evict_last() { uint64_t pol; asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol)); return pol; }
+T90_DEVI void oi_tma_load_3d_h(void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2, uint64_t pol) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%3, %4, %5}], [%2], %6;\n"
+               :: "r"(smem_u32(dst)), "l"(m), "r"(smem_u32(bar)), "r"(c0), "r"(c1), "r"(c2), "l"(pol) : "memory");
+}
+#endif
+
 template <class P = OIParams, bool FORWARD = std::is_same_v<P, OIEParams>, bool FAST_LN = false>
 __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P p)
 #if LF_OWN(2)
@@ -4475,24 +4489,34 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
         }
       }
     } else if (warp == 1 && lane == 0) {
+#if LF_EF2_L2H
+      const uint64_t polL = oi_evict_last();
+      auto ldW = [&](void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
+        oi_tma_load_3d_h(dst, m, bar, c0, c1, c2, polL);
+      };
+#else
+      auto ldW = [&](void* dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
+        tma_load_3d(dst, m, bar, c0, c1, c2);
+      };
+#endif
       int sw = 0, sph = 0; bool wrapped = false;
       for (int it = 0; it < nIter; ++it) {
         for (int b = 0; b < 4; ++b) {
           if (wrapped) mbar_wait(wEmpty + sw, sph ^ 1);
           mbar_expect(wFull + sw, 32768);
           uint8_t* dst = sW + sw * 32768;
-          tma_load_3d(dst,         &p.tm_w_out, wFull + sw, 0,   64 * b, 0);
-          tma_load_3d(dst + 8192,  &p.tm_w_out, wFull + sw, 128, 64 * b, 0);
-          tma_load_3d(dst + 16384, &p.tm_w_out, wFull + sw, 0,   CZ + 64 * b, 0);
-          tma_load_3d(dst + 24576, &p.tm_w_out, wFull + sw, 128, CZ + 64 * b, 0);
+          ldW(dst,         &p.tm_w_out, wFull + sw, 0,   64 * b, 0);
+          ldW(dst + 8192,  &p.tm_w_out, wFull + sw, 128, 64 * b, 0);
+          ldW(dst + 16384, &p.tm_w_out, wFull + sw, 0,   CZ + 64 * b, 0);
+          ldW(dst + 24576, &p.tm_w_out, wFull + sw, 128, CZ + 64 * b, 0);
           if (++sw == 3) { sw = 0; sph ^= 1; wrapped = true; }
         }
         for (int h = 0; h < 8; ++h) {
           if (wrapped) mbar_wait(wEmpty + sw, sph ^ 1);
           mbar_expect(wFull + sw, 32768);
           uint8_t* dst = sW + sw * 32768;
-          tma_load_3d(dst,         &p.tm_w_in, wFull + sw, 0,   128 * h, 0);
-          tma_load_3d(dst + 16384, &p.tm_w_in, wFull + sw, 128, 128 * h, 0);
+          ldW(dst,         &p.tm_w_in, wFull + sw, 0,   128 * h, 0);
+          ldW(dst + 16384, &p.tm_w_in, wFull + sw, 128, 128 * h, 0);
           if (++sw == 3) { sw = 0; sph ^= 1; wrapped = true; }
         }
       }
