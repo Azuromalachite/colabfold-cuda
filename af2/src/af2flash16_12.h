@@ -65,7 +65,9 @@ constexpr size_t SMEM_BIAS_4 = 2 * STAGE_BIAS_4;  // 73,728 B (72 KB -> 1 CTA/SM
 constexpr int WARPS_RR6 = 2;
 constexpr int MT_RR6 = 4;
 constexpr int RR_BIAS_6 = 6;
-constexpr int MIN_N_RR6 = 800;
+// RTX PRO 6000 Server: both PTM and multimer lost ~0.1% at 800 and
+// gained at 833. Preserve the 800 floor for explicit RR6 comparisons.
+constexpr int MIN_N_RR6 = RR6_AUTO ? 833 : 800;
 constexpr size_t STAGE_BIAS_6 = (size_t)RR_BIAS_6 * 2 * BK * D * 2 + (size_t)BQ * BK * 2;
 constexpr size_t SMEM_BIAS_6 = 2 * STAGE_BIAS_6;  // 98,304 B (96 KB -> 1 CTA/SM = 12 warps/SM)
 #endif
