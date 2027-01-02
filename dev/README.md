@@ -203,6 +203,11 @@ the proposed path ran on the measured input. If a file mixes runs and
 you cannot recover the settings, keep it for diagnosis and exclude it
 from speedup estimates.
 
+If the control fails, record whether it stopped or finished with a
+wrong result. Keep that pair out of speed comparisons. If only a direct
+kernel call reproduces the problem, identify which normal invocation,
+if any, selects that kernel with the same inputs.
+
 Report memory at the changed phase and the sampled peak of the whole
 job separately. [`--mem`](../af3/src/common.cuh) synchronizes at phase
 boundaries and excludes idle pool pages. A temporary allocation between
@@ -213,6 +218,12 @@ the trunk reading fell from 5.71 to 5.44 GB. The observed device peak
 fell by 224 MiB with one recycle and eight steps. With three recycles
 and 50 steps it was essentially unchanged (8,032 to 8,034 MiB).
 
+Estimate the allocation before interpreting a flat memory trace. In
+[the atom block](../af3/src/atom.cuh), `ab.wide` and `ab.gated` together
+request `subsets × queries × NS × (up ? 4 : 3) × I × sizeof(T)` bytes.
+For 56 subsets of 32 queries with `up` set, `I = 256` and half precision,
+that is 3.5 MiB for one sample or 17.5 MiB for five in the same call.
+
 ### Which source did you compare?
 
 Before building the reference, check the target branch and record both
@@ -222,6 +233,12 @@ commit IDs from the same PR snapshot. This works from any checkout.
 gh api repos/sokrypton/colabfold-cpp/pulls/767 \
     --jq '[.base.ref, .base.sha, .head.sha] | @tsv'
 ```
+
+When porting an older PR, check the path on both branches. For example,
+[#1015](https://github.com/sokrypton/colabfold-cuda/pull/1015) targets
+`rtxpro6000-tma-fuse`. Its `af3/src/triattn256_tma.cuh` exists there at
+`e0b22a5a1` and is absent on `faster` at `72cd6b928`. Find the operation
+in the current code and check whether the original issue still occurs.
 
 Use the reported commits even if the local checkout or default branch
 differs. A missing type can mean the reference came from the wrong
