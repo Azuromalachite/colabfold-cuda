@@ -173,6 +173,24 @@ coordinates differ](https://github.com/sokrypton/colabfold-cuda/pull/2358).
 Match atom identities and align the structures to measure displacement.
 Use scores against references to decide whether quality changed.
 
+[Compare two printed structures](probes/compare_cif.py) with NumPy.
+Use the same input, seed and sample index. The probe requires the
+single-line atom rows and column order written by `structure.h`.
+
+```
+python3 dev/probes/compare_cif.py off/model.cif on/model.cif --per-residue
+python3 dev/probes/compare_cif.py off/model.cif on/model.cif --select ca --dgram rf3
+```
+
+The first command fits all atoms including ligands. Use `--no-superpose`
+for raw coordinates. The second fits protein Cα atoms and independently
+estimates bin agreement for protein CB atoms (CA for glycine). Choose
+`--dgram rf3` for the 40-bin comparison or `--dgram af3` for the ordinary
+39-bin branch of `confidenceBinK`. The estimates exclude nonprotein
+representatives and require complete protein ATOM rows. Printed coordinates
+and GPU rounding can change bins near a boundary. Agreement measures
+one input to the head. It cannot establish prediction quality.
+
 Track preparation and fold seeds separately. For AF3-family direct JSON
 jobs `--seed=N` sets both. Even with one value, `--seeds=N` sets the fold
 list alone. The preparation default [depends on the cpp revision](https://github.com/sokrypton/colabfold-agents/blob/ad3c4a31a1fcfebfb5e579308f2f5c5f6661b1c1/BENCHMARK.md#feature-seeds-and-fold-seeds).
