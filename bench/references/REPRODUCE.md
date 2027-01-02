@@ -93,6 +93,11 @@ re-run it. Scripts and inputs are in `scripts/`. Results, with every arm that wa
   `flashpairformer` + `triattention` + `--enable_tf32 true`.
 
 ### OpenFold3 (OpenBind-0)
+
+The two OpenFold3 end-to-end rows used a local runner that is missing from this archive.
+`e2e_all.sh` skips both rows and prints the missing path unless `~/h2h/bucket/of3_fast.py` is present.
+The separate scripts for timings across lengths and for training are included.
+
 - Own code: OpenFold3 0.5.0 with its own `settings.memory.eval` switches - `use_cueq_triangle_kernels` (Triton off; its
   config calls them exclusive) and `use_deepspeed_evo_attention` - in the `openfold3_ob0` kit's environment
   (`of3_fast.py --arm=stock|cueq|cueq_ds`); the faster of the two is the row (A100: cuEquivariance; GH200: both).
