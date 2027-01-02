@@ -499,7 +499,7 @@ __global__ void arriveAndWaitK(DevFlags f)
   __threadfence_system();
   if (t < f.world) {
     const volatile int* mine = f.peer[f.rank];
-    while (mine[t] < gen && !*f.abort) __nanosleep(64);
+    while (mine[t] < gen && (!f.abort || !*f.abort)) __nanosleep(64);
   }
   __syncthreads();
   if (t == 0) *f.gen = gen;
@@ -518,9 +518,13 @@ LF_ONCE_H DevFlags devFlags()
     CK(cudaMemset(s.local, 0, MAX_RANKS * sizeof(int)));
     CK(cudaDeviceSynchronize());
     void* dshm = nullptr;                // (the whole mapping, page-aligned as it is)
-    CK(cudaHostRegister((void*)SHM, sizeof(Shm), cudaHostRegisterMapped | cudaHostRegisterPortable));
-    CK(cudaHostGetDevicePointer(&dshm, (void*)SHM, 0));
-    void* ab = (char*)dshm + ((char*)&SHM->abort - (char*)SHM);
+    void* ab = nullptr;
+    if (cudaHostRegister((void*)SHM, sizeof(Shm), cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess &&
+        cudaHostGetDevicePointer(&dshm, (void*)SHM, 0) == cudaSuccess) {
+      ab = (char*)dshm + ((char*)&SHM->abort - (char*)SHM);
+    } else {
+      (void)cudaGetLastError();
+    }
     for (int r = 0; r < WORLD; ++r) f.peer[r] = (int*)s.peer[r];
     CK(cudaMalloc(&f.gen, sizeof(int))); CK(cudaMemset(f.gen, 0, sizeof(int))); CK(cudaDeviceSynchronize());
     f.world = WORLD; f.rank = RANK; f.abort = (const volatile int*)ab;
