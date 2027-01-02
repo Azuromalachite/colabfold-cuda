@@ -145,5 +145,85 @@ inline bool triIn8_12Run(const half* X, const float* mask, const std::string& pr
   return triin8_12::launch(X, mask, *pw, a, b, t2, pp, cs, stats, lnW, lnB, gn, gnp, STREAM);
 }
 
+#if LF_RFD4P_CONTR_FP8_SM12
+inline bool triIn8_12RunF8(const half* X, const float* mask, const std::string& pre,
+                           uint8_t* a8, uint8_t* b8, half* t2, size_t pp, size_t cs, int C, int H,
+                           const float2* stats, unsigned gn, unsigned gnp,
+                           float abScale, bool transposeAB) {
+  if (!triIn8_12Enabled() || C != triin8_12::C_DIM || H != triin8_12::H_DIM) return false;
+  if (pp < triin8_12::MIN_PAIRS || cs < pp || (cs & 15u) != 0u) return false;
+  if (transposeAB && (gn == 0u || gnp < gn)) return false;
+  if ((((uintptr_t)X | (uintptr_t)a8 | (uintptr_t)b8 | (uintptr_t)t2) & 15u) != 0u) return false;
+  if (stats && (((uintptr_t)stats) & 7u) != 0u) return false;
+  int dev = -1;
+  const cudaError_t devErr = cudaGetDevice(&dev);
+  if (devErr != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  if (dev < 0 || dev >= 64) return false;
+  const bool capturing = capturingNow();
+  if (!triin8_12::ready(capturing)) return false;
+  const bool raw = (stats != nullptr);
+  const std::string wKey = "w/" + pre + ".layer_norm_in.weight";
+  if (raw && (!hasW(wKey) || lenW(wKey) != (size_t)triin8_12::C_DIM)) return false;
+  const float* lnW = raw ? W(wKey) : nullptr;
+  const std::string bKey = "w/" + pre + ".layer_norm_in.bias";
+  const bool hasB = raw && hasW(bKey);
+  if (hasB && lenW(bKey) != (size_t)triin8_12::C_DIM) return false;
+  const float* lnB = hasB ? W(bKey) : nullptr;
+  const triin8_12::PackedW* pw = triIn8_12Weights(dev, pre, capturing);
+  if (!pw) return false;
+  return triin8_12::launchF8(X, mask, *pw, a8, b8, t2, pp, cs, stats, lnW, lnB, gn, gnp, abScale, transposeAB, STREAM);
+}
+#endif
+
+#if LF_RFD4P_T2_U8_SM12
+inline bool triIn8_12RunF8U8(const half* X, const float* mask, const std::string& pre,
+                             uint8_t* a8, uint8_t* b8, uint8_t* t2u8, size_t pp, size_t cs, int C, int H,
+                             const float2* stats, unsigned gn, unsigned gnp,
+                             float abScale, bool transposeAB) {
+  if (!triIn8_12Enabled() || C != triin8_12::C_DIM || H != triin8_12::H_DIM) return false;
+  if (pp < triin8_12::MIN_PAIRS || cs < pp || (cs & 15u) != 0u) return false;
+  if (transposeAB && (gn == 0u || gnp < gn)) return false;
+  if ((((uintptr_t)X | (uintptr_t)a8 | (uintptr_t)b8 | (uintptr_t)t2u8) & 15u) != 0u) return false;
+  if (stats && (((uintptr_t)stats) & 7u) != 0u) return false;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return false; }
+  const bool capturing = capturingNow();
+  if (!triin8_12::ready(capturing)) return false;
+  const bool raw = (stats != nullptr);
+  const std::string wKey = "w/" + pre + ".layer_norm_in.weight";
+  if (raw && (!hasW(wKey) || lenW(wKey) != (size_t)triin8_12::C_DIM)) return false;
+  const float* lnW = raw ? W(wKey) : nullptr;
+  const std::string bKey = "w/" + pre + ".layer_norm_in.bias";
+  const bool hasB = raw && hasW(bKey);
+  if (hasB && lenW(bKey) != (size_t)triin8_12::C_DIM) return false;
+  const float* lnB = hasB ? W(bKey) : nullptr;
+  const triin8_12::PackedW* pw = triIn8_12Weights(dev, pre, capturing);
+  if (!pw) return false;
+  return triin8_12::launchF8U8(X, mask, *pw, a8, b8, t2u8, pp, cs, stats, lnW, lnB, gn, gnp, abScale, transposeAB, STREAM);
+}
+inline bool triIn8_12RunH16U8(const half* X, const float* mask, const std::string& pre,
+                              half* a, half* b, uint8_t* t2u8, size_t pp, size_t cs, int C, int H,
+                              const float2* stats, unsigned gn, unsigned gnp) {
+  if (!triIn8_12Enabled() || C != triin8_12::C_DIM || H != triin8_12::H_DIM) return false;
+  if (pp < triin8_12::MIN_PAIRS || cs < pp || (cs & 7u) != 0u) return false;
+  if ((((uintptr_t)X | (uintptr_t)a | (uintptr_t)b | (uintptr_t)t2u8) & 15u) != 0u) return false;
+  if (stats && (((uintptr_t)stats) & 7u) != 0u) return false;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return false; }
+  const bool capturing = capturingNow();
+  if (!triin8_12::ready(capturing)) return false;
+  const bool raw = (stats != nullptr);
+  const std::string wKey = "w/" + pre + ".layer_norm_in.weight";
+  if (raw && (!hasW(wKey) || lenW(wKey) != (size_t)triin8_12::C_DIM)) return false;
+  const float* lnW = raw ? W(wKey) : nullptr;
+  const std::string bKey = "w/" + pre + ".layer_norm_in.bias";
+  const bool hasB = raw && hasW(bKey);
+  if (hasB && lenW(bKey) != (size_t)triin8_12::C_DIM) return false;
+  const float* lnB = hasB ? W(bKey) : nullptr;
+  const triin8_12::PackedW* pw = triIn8_12Weights(dev, pre, capturing);
+  if (!pw) return false;
+  return triin8_12::launchH16U8(X, mask, *pw, a, b, t2u8, pp, cs, stats, lnW, lnB, gn, gnp, STREAM);
+}
+#endif
 }  // namespace rfd4p
 #endif

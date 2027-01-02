@@ -17,6 +17,9 @@
 #include <initializer_list>
 #include <map>
 #include <utility>
+#ifndef LF_RFD4P_PAIRBIAS12
+#define LF_RFD4P_PAIRBIAS12 0
+#endif
 #include "pairbias80.cuh"
 
 #ifndef RFD4P_HOPPER_PAIRBIAS_MMA
@@ -177,6 +180,9 @@ inline bool pairBiasMmaOk(int n, int heads, int C) {
 #endif
 #if LF_RFD4P_PAIRBIAS80_SM89
   if (ccOf() == 89) return true;
+#endif
+#if LF_RFD4P_PAIRBIAS12
+  if (ccOf() == 120) return true;
 #endif
   return !(ccOf() >= 89 && (size_t)n * n >= 90000);
 }
