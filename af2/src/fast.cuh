@@ -11,15 +11,16 @@
 inline LF_TLS cublasLtHandle_t LT = nullptr;
 // weights re-laid for the fast path (one set a block) live for the process: carved out of 160 MiB chunks rather
 // than a cudaMalloc each - hundreds of them, each a host round trip, were most of a first pass's warm-up
-template <class T> T* wpool(size_t n) {
+inline void* wpoolBytes(size_t bytes) {
   static LF_TLS char* chunk = nullptr; static LF_TLS size_t used = 0, have = 0;
-  size_t bytes = (n * sizeof(T) + 255) / 256 * 256;
+  bytes = (bytes + 255) / 256 * 256;
   if (used + bytes > have) {
     have = std::max<size_t>(bytes, (size_t)160 << 20);
     CK(devMalloc(&chunk, have)); used = 0;
   }
-  T* p = (T*)(chunk + used); used += bytes; return p;
+  void* p = chunk + used; used += bytes; return p;
 }
+template <class T> T* wpool(size_t n) { return static_cast<T*>(wpoolBytes(n * sizeof(T))); }
 struct LtPlan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; bool ok; };
 inline const void* biasFor(const float* bias, int n, bool asHalf) {
   if (!bias || !asHalf) return bias;
