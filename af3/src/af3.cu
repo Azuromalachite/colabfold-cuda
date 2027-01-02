@@ -603,8 +603,13 @@ static int foldMain(int argc, char** argv) {
     live::BILINEAR_QK_D32.clear();
     const bool qk32Want16 = (LF_BILINEAR_QK_D32 != 0) && !fp8Asked90() && !(tri90::smCount() & 1);
     const bool qk32Want8  = (LF_BILINEAR_QK_D32_8 != 0) && fp8Asked90();
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
+    const bool qk32Sm12 = (LF_BILINEAR_QK_D32_8 != 0) && (ccOf() == 120 || ccOf() == 121) && fp8Tensor();
+#else
+    constexpr bool qk32Sm12 = false;
+#endif
     if (launchWorld == 1 && fast && !proc().f32 && approxAllowed(2) &&
-        hopperKernels() && (qk32Want16 || qk32Want8) && tri90::smCount() >= 114 &&
+        ((hopperKernels() && (qk32Want16 || qk32Want8) && tri90::smCount() >= 114) || qk32Sm12) &&
         M.flag("trunk.dialect.chaiAtomStack") &&
         (family.empty() || af3bundle::dialectName(family) == std::string("chai1")))
       live::factorBilinearQkD32(0, !fast);

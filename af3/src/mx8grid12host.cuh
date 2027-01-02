@@ -216,7 +216,75 @@ inline bool can1PWide(size_t prs, int C, int N) {
 }
 #endif
 
-inline bool canPairIn(const std::string& pre, const float* pair, int n, int C, int Wd, int heads, size_t pairs) {
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
+struct Qk32CompactKey {
+  std::string pre;
+  const half* wSrc = nullptr;
+  int C = 0, Wd = 0;
+  bool operator<(const Qk32CompactKey& o) const {
+    if (pre != o.pre) return pre < o.pre;
+    if (wSrc != o.wSrc) return wSrc < o.wSrc;
+    if (C != o.C) return C < o.C;
+    return Wd < o.Wd;
+  }
+};
+inline bool qk32CompactEligible(const std::string& pre, int n, size_t rows, int C, int Wd, int heads,
+                                bool allowCompactCtx) {
+  if (!allowCompactCtx || C != 256 || Wd != 256 || heads != 4) return false;
+  if (n < fg2r64_sm12::BK32_MIN_N || rows < 16 || rows * (size_t)heads > 65535u) return false;
+  const size_t psC = 768u, rsC = (size_t)n * 768u;
+  if (((rsC | psC) & 31u) != 0) return false;
+  if (!lfmath::allowApprox() || !approxAllowed(2)) return false;
+  if (!fitsSmem(fg2r64_sm12::BK32_SMEM) || !fg2r64_sm12::ready(capturingNow())) return false;
+  return live::isQk32Layer(pre);
+}
+inline const Packed* packedQk32Compact(const std::string& pre, const half* Wqkvg, int C, int Wd, unsigned* ovf) {
+  static LF_TLS std::map<Qk32CompactKey, half*> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& [k, v] : cache) {
+        if (v) { CK(lfFree(v)); ++MEM_GEN; }
+      }
+      cache.clear();
+    });
+    hooked = true;
+  }
+  const Qk32CompactKey ck{pre, Wqkvg, C, Wd};
+  auto it = cache.find(ck);
+  half* dOut = (it != cache.end()) ? it->second : nullptr;
+  bool created = false;
+  if (!dOut) {
+    if (capturingNow()) return nullptr;
+    const int N_in = 4 * Wd, N_out = 3 * Wd;
+    std::vector<half> hIn((size_t)C * N_in), hOut((size_t)C * N_out);
+    CK(cudaMemcpyAsync(hIn.data(), Wqkvg, hIn.size() * sizeof(half), cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    for (int c = 0; c < C; ++c) {
+      const half* src = hIn.data() + (size_t)c * N_in;
+      half* dst = hOut.data() + (size_t)c * N_out;
+      for (int h = 0; h < 4; ++h)
+        std::copy(src + h * 64, src + h * 64 + 32, dst + h * 32);
+      for (int h = 0; h < 4; ++h)
+        std::copy(src + Wd + h * 64, src + Wd + h * 64 + 32, dst + 128 + h * 32);
+      std::copy(src + 2 * Wd, src + 4 * Wd, dst + 256);
+    }
+    CK(keptMalloc(&dOut, hOut.size() * sizeof(half)));
+    CK(cudaMemcpyAsync(dOut, hOut.data(), hOut.size() * sizeof(half), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    created = true;
+  }
+  const Packed* p = packedWeights(pre + ".mx8gi12.qk32", dOut, C, 3 * Wd, ovf);
+  if (!p) {
+    if (created) { CK(lfFree(dOut)); ++MEM_GEN; }
+    return nullptr;
+  }
+  if (created) cache[ck] = dOut;
+  return p;
+}
+#endif
+
+inline bool canPairIn(const std::string& pre, const float* pair, int n, int C, int Wd, int heads, size_t pairs, bool allowQk32Compact = false) {
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
   if (C < LF_MXFP8_GRID_MIN_C || !supportedK(C) || Wd <= 0 || (4 * Wd) % 64 != 0) return false;
@@ -235,6 +303,12 @@ inline bool canPairIn(const std::string& pre, const float* pair, int n, int C, i
     if (packedWeightsGiNv4(pre + ".mx8gi12.nv4", Wh(qk), ovf) != nullptr) return true;
   }
 #endif
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
+  if (qk32CompactEligible(pre, n, (size_t)n, C, Wd, heads, allowQk32Compact)) {
+    if (packedQk32Compact(pre, Wh(qk), C, Wd, ovf) != nullptr) return true;
+  }
+#endif
+  (void)allowQk32Compact;
   return packedWeights(pre + ".mx8gi12", Wh(qk), C, 4 * Wd, ovf) != nullptr;
 }
 
@@ -245,6 +319,7 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
 #if LF_MOL1_F8L128_SM12
                           , const F8Out* f8Opt = nullptr
 #endif
+                          , int heads = 0, bool allowQk32Compact = false, bool* outCompact768 = nullptr
                           ) {
   const size_t prs = rows * (size_t)n;
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
@@ -256,10 +331,20 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
   if (gateBias && (((uintptr_t)gateBias) & 7u) != 0) return false;
   unsigned* ovf = nullptr;
   if (!ensureReady(ovf)) return false;
-  const Packed* p = packedWeights(pre + ".mx8gi12", Wqkvg, C, 4 * Wd, ovf);
+  if (outCompact768) *outCompact768 = false;
+  bool useC = false;
+  const Packed* p = nullptr;
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
+  if (qk32CompactEligible(pre, n, rows, C, Wd, heads, allowQk32Compact)) {
+    p = packedQk32Compact(pre, Wqkvg, C, Wd, ovf);
+    useC = (p != nullptr);
+  }
+#endif
+  (void)heads; (void)allowQk32Compact;
+  if (!p) p = packedWeights(pre + ".mx8gi12", Wqkvg, C, 4 * Wd, ovf);
   if (!p) return false;
 
-  const int N = 4 * Wd;
+  const int N = useC ? (3 * Wd) : (4 * Wd);
 #if LF_MOL1_F8L128_SM12
   // An FP8 request must never return success from a half-output producer.
   // A short final chunk still uses the same format as the first one.
@@ -280,6 +365,7 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
   if (C == 256 && p->hasTmW64 && can1P256(prs)) {
     if (launchGridInPair1P256(tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
                               n, r0, rows, N, Wd, ovf, STREAM)) {
+      if (outCompact768) *outCompact768 = useC;
       fl90::PV_HACC_USED = true;
       return true;
     }
@@ -319,7 +405,10 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
 
   const bool ok = launchGridInPair(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                                    x8, sfX, n, r0, rows, N, Wd, rChunk, ovf, STREAM);
-  if (ok) fl90::PV_HACC_USED = true;
+  if (ok) {
+    if (outCompact768) *outCompact768 = useC;
+    fl90::PV_HACC_USED = true;
+  }
   return ok;
 }
 
@@ -445,6 +534,7 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
 #if LF_MOL1_F8L128_SM12
                               , const F8Out* f8Opt = nullptr
 #endif
+                              , bool allowQk32Compact = false, bool* outCompact768 = nullptr
                               ) {
   const size_t prs = rows * (size_t)n;
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
@@ -458,11 +548,21 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
   if (gateBias && (((uintptr_t)gateBias) & 7u) != 0) return false;
   unsigned* ovf = nullptr;
   if (!ensureReady(ovf)) return false;
-  const Packed* p = packedWeights(pre + ".mx8gi12", Wqkvg, C, 4 * Wd, ovf);
+  if (outCompact768) *outCompact768 = false;
+  bool useC = false;
+  const Packed* p = nullptr;
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
+  if (qk32CompactEligible(pre, n, rows, C, Wd, heads, allowQk32Compact)) {
+    p = packedQk32Compact(pre, Wqkvg, C, Wd, ovf);
+    useC = (p != nullptr);
+  }
+#endif
+  (void)allowQk32Compact;
+  if (!p) p = packedWeights(pre + ".mx8gi12", Wqkvg, C, 4 * Wd, ovf);
   const PackedBias* pb = packedBiasWeights(pre + ".mx8gb12", Wb, C, heads, ovf);
   if (!p || !pb) return false;
 
-  const int N = 4 * Wd;
+  const int N = useC ? (3 * Wd) : (4 * Wd);
 #if LF_MXFP8_GRID_1P256_SM12
   if (C == 256 && heads <= 8 && p->hasTmW64 && can1P256(prs)
 #if LF_MOL1_F8L128_SM12
@@ -472,6 +572,7 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
     if (launchGridInPairBias1P256(tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
                                   pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
                                   n, N, Wd, ovf, STREAM)) {
+      if (outCompact768) *outCompact768 = useC;
       fl90::PV_HACC_USED = true;
       return true;
     }
@@ -551,7 +652,10 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
   const bool ok = launchGridInPairBias(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                                        pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
                                        x8, sfX, n, N, Wd, rChunk, ovf, STREAM);
-  if (ok) fl90::PV_HACC_USED = true;
+  if (ok) {
+    if (outCompact768) *outCompact768 = useC;
+    fl90::PV_HACC_USED = true;
+  }
   return ok;
 }
 #endif

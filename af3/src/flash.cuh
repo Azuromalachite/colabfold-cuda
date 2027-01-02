@@ -6699,7 +6699,22 @@ inline bool flashGrid2R64Sm12Try(const half* qkvg, const half* bias, int stride,
     if constexpr (std::is_same_v<OT, half>) {
       fg2r64_sm12::launchHalf(spec, allowBk32, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
     } else {
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
+      if (fl90::QK32_COMPACT_WRITTEN) {
+        if (!allowBk32 || n < fg2r64_sm12::BK32_MIN_N || heads != 4 || rows * (size_t)heads > 65535u ||
+            (((rs / 4u) * 3u | (ps / 4u) * 3u) & 7u) != 0)
+          return false;
+        fg2r64_sm12::launchBf16Qk32Compact(allowBk32, qkvg, bias, stride, out, n, heads, scale, qBias,
+                                           rows, (rs / 4) * 3, (ps / 4) * 3, ors, ops, sw, STREAM);
+      } else if (fl90::QK32_ATTN && allowBk32 && n >= fg2r64_sm12::BK32_MIN_N && rows * (size_t)heads <= 65535u) {
+        fg2r64_sm12::launchBf16Qk32(allowBk32, qkvg, bias, stride, out, n, heads, scale, qBias,
+                                    rows, rs, ps, ors, ops, sw, STREAM);
+      } else {
+        fg2r64_sm12::launchBf16(allowBk32, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
+      }
+#else
       fg2r64_sm12::launchBf16(allowBk32, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
+#endif
     }
     CK(cudaGetLastError());
     return true;
@@ -7194,6 +7209,14 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
   }
   // (a Hopper card: flash90.cuh's 64-wide form - chai-1's warm trunk on a GH200 174 -> 164 ms at 256 tokens, 749 -> 671 at 512,
   // 5CAJ 0.02 A from the fold beside it)
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
+  if constexpr (std::is_same_v<OT, __nv_bfloat16>) {
+    if (fl90::QK32_COMPACT_WRITTEN) {
+      return (D == 64) && flashGrid2R64Sm12Try<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
+                                                   rs, ps, ors, ops, true, true);
+    }
+  }
+#endif
   if (D == 64 && rows >= 64 && fl90::use(n, rows)) {
     fl90::run<OT, 64>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
     return true;
