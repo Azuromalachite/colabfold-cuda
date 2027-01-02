@@ -465,3 +465,35 @@ In [C++ #750](https://github.com/sokrypton/colabfold-cpp/pull/750#issuecomment-8
 the largest cases still differed from the base with both vector paths
 disabled. When a rewrite also changes evaluation order, isolate each
 change before attributing the final difference to one of them.
+
+## A side that is never last to finish has a ceiling of zero
+
+When two kernels run concurrently, the span that matters is first launch to both
+finished, and only the side that finishes last is on it:
+
+```
+span = max(reader, offset + producer) - min(0, offset)
+```
+
+`dev/probes/span_ceilings.py` takes paired traces and asks, per side, what the span would be
+if that side took **zero** time. The bound is unreachable by construction, which is the
+point: it is the budget a change has to fit inside, not a forecast.
+
+On Call 6's `pairs.csv` (2,652 rows, OpenBind-0 dense attention) the two sides overlap
+98.4-99.9% and a serial model overestimates the span by 94.9%, so they are concurrent rather
+than queued. The ceilings then decide where effort can pay at all:
+
+```
+ tok     span   prod free   gain   reader free   gain   both x0.9   gain   prod crit
+ 400   105487       94975  10.0%        105455   0.0%       94948  10.0%         96%
+1000   851034      831771   2.3%        850955   0.0%      767544   9.8%         96%
+1400  2008114     1988787   1.0%       2002242   0.3%     1809234   9.9%         88%
+```
+
+The reader is never the last to finish, so **no speedup to it can pay** -- `0.0%` with it made
+infinitely fast. The producer's own headroom collapses from 10.0% to 1.0% as tokens grow,
+while a symmetric cut translates almost exactly 1:1. Measure the ceilings before proposing a
+one-sided change; a ceiling near zero is a reason to stop, and one that is large is the only
+case where a single-side change can repay its own overhead.
+
+Reading a ceiling as a forecast is the trap. These are what perfection would buy.

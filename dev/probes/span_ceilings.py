@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Per-side ceilings for two kernels that run concurrently.
+
+Given paired traces of a producer and a reader -- each row a start offset and
+the two durations -- answer the question that decides where optimisation
+effort goes: if one side took zero time, how much would the span shrink?
+
+Span is first launch to both finished:
+
+    span = max(reader, offset + producer) - min(0, offset)
+
+A side that is never on the critical path has a ceiling of zero, and work on
+it cannot pay however fast it gets.  A ceiling is unreachable by construction,
+so a real change gets some fraction of it; treat the number as the budget a
+change has to fit inside, not as a forecast.
+
+Input: CSV with columns tokens, start_offset_ns, reader_ns, producer_ns.
+Extra columns are ignored.  Units are arbitrary as long as all three agree.
+
+    dev/probes/span_ceilings.py pairs.csv
+    dev/probes/span_ceilings.py pairs.csv --scale 0.9   # both sides -10%
+
+Exit status is 0 whatever the numbers say: this reports, it does not gate.
+"""
+import argparse, csv, statistics as st, sys
+
+
+def span(offset, reader, producer):
+    return max(reader, offset + producer) - min(0, offset)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("csv")
+    ap.add_argument("--scale", type=float, default=0.9,
+                    help="factor applied to BOTH sides for the symmetric column (default 0.9)")
+    ap.add_argument("--group", default="tokens", help="column to group rows by (default tokens)")
+    a = ap.parse_args()
+
+    try:
+        rows = list(csv.DictReader(open(a.csv)))
+    except OSError as e:
+        sys.exit(f"cannot read {a.csv}: {e}")
+    if not rows:
+        sys.exit(f"{a.csv}: no rows")
+    need = {"start_offset_ns", "reader_ns", "producer_ns"}
+    missing = need - set(rows[0])
+    if missing:
+        sys.exit(f"{a.csv}: missing column(s) {', '.join(sorted(missing))}")
+    group = a.group if a.group in rows[0] else None
+
+    parsed = []
+    for i, r in enumerate(rows, 2):
+        try:
+            parsed.append((r.get(group, "all") if group else "all",
+                           int(r["start_offset_ns"]), int(r["reader_ns"]), int(r["producer_ns"])))
+        except ValueError as e:
+            sys.exit(f"{a.csv} line {i}: {e}")
+
+    keys = sorted({k for k, *_ in parsed}, key=lambda v: (0, int(v)) if str(v).lstrip("-").isdigit() else (1, v))
+    w = max(len(str(group or "group")), max(len(str(k)) for k in keys))
+    print(f"{str(group or 'group'):>{w}} {'n':>5} {'span':>12} {'overlap':>8} "
+          f"{'prod free':>12} {'gain':>6} {'reader free':>12} {'gain':>6} "
+          f"{'both x'+format(a.scale,'g'):>12} {'gain':>6} {'prod crit':>9}")
+    for k in keys:
+        g = [p for p in parsed if p[0] == k]
+        sp = st.median(span(o, r, p) for _, o, r, p in g)
+        if sp <= 0:
+            print(f"{str(k):>{w}} {len(g):>5} {'degenerate (span <= 0)':>12}")
+            continue
+        # A side "free" takes zero time; it still occupies its own launch slot.
+        pf = st.median(span(o, r, 0) for _, o, r, p in g)
+        rf = st.median(span(o, 0, p) for _, o, r, p in g)
+        bo = st.median(span(o, r * a.scale, p * a.scale) for _, o, r, p in g)
+        ov = st.median((r + p - span(o, r, p)) / min(r, p) * 100 for _, o, r, p in g if min(r, p) > 0)
+        crit = sum(1 for _, o, r, p in g if o + p > r) / len(g) * 100
+        print(f"{str(k):>{w}} {len(g):>5} {sp:>12.0f} {ov:>7.1f}% {pf:>12.0f} {(sp-pf)/sp*100:>5.1f}% "
+              f"{rf:>12.0f} {(sp-rf)/sp*100:>5.1f}% {bo:>12.0f} {(sp-bo)/sp*100:>5.1f}% {crit:>8.0f}%")
+
+    serial = [(r + p) / span(o, r, p) for _, o, r, p in parsed if span(o, r, p) > 0]
+    print(f"\nA serial model overestimates the span by a median "
+          f"{(st.median(serial)-1)*100:.1f}% over {len(serial)} rows: "
+          f"{'concurrent, not queued' if st.median(serial) > 1.5 else 'check whether these really overlap'}.")
+    print("A ceiling of ~0 means that side is never last to finish; no speedup to it can pay.")
+
+
+if __name__ == "__main__":
+    main()
