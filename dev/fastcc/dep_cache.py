@@ -42,7 +42,7 @@ ENV_KEY_VARS = ENV_INCLUDE_DIRS + (
     'GCC_EXEC_PREFIX',
 )
 
-RECENT_NS = 2_000_000_000  # 2 seconds: guard against same-tick sub-second overwrites
+RECENT_NS = 60_000_000_000  # a minute: a file edited around the save is hashed again, also on a busy machine
 
 
 def _sha256_file(path):
