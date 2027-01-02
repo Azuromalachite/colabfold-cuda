@@ -1235,9 +1235,10 @@ void triOutLaunch(const TP* prod, const float* cnScale, const float* cnOffset, c
       static LF_TLS int grid = 0;
       if (!grid) {
         smemAttr((triOutPK<C, WARPS, TP, BIAS, PT, SCL>), (int)smem);
-        int perSm = 0, sms = 0;
+        int perSm = 0, sms = 0, dev = 0;
+        CK(cudaGetDevice(&dev));
         CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&perSm, triOutPK<C, WARPS, TP, BIAS, PT, SCL>, 32 * WARPS, smem));
-        CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+        CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
         grid = std::max(1, perSm) * sms;
       }
       triOutPK<C, WARPS, TP, BIAS, PT, SCL><<<(unsigned)std::min<size_t>(grid, tiles), 32 * WARPS, smem, STREAM>>>(

@@ -252,7 +252,7 @@ static int run(int argc, char** argv) {
     constexpr int FL = 2 + EXCAP;   // a step's flags: relist, the overflow count, the overflow atoms (pairlist.cuh)
     int* flags; CK(cudaMalloc(&flags, 2 * FL * 4)); CK(cudaMemset(flags, 0, 2 * FL * 4));
     int* bwork; CK(cudaMalloc(&bwork, 16)); CK(cudaMemset(bwork, 0, 16));   // (the bonded kernel's term counter, zeroed by each step's gather)
-    int nSM = 0; CK(cudaDeviceGetAttribute(&nSM, cudaDevAttrMultiProcessorCount, 0));
+    int nSM = 0, dev = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&nSM, cudaDevAttrMultiProcessorCount, dev));
     cudaGraphExec_t ge = nullptr;
     auto capture = [&]() {
     if (ge) CK(cudaGraphExecDestroy(ge));
