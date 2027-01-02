@@ -10,6 +10,7 @@
 //                            C >= LF_MXFP8_GRID_MIN_C (default 256); excludes confidence.* / ddeConfidence.*,
 //                            C=128, --no-fp8*, --f32, and non-sm_120a/121a cards 100% untouched.
 #pragma once
+#include "fg2r64_sm12_flags.h"
 #include "wide_f8_sm12.h"
 #include "mpfa12.h"  // LF_MXFP8_GRID_SM12 and its optional MPFA producer.
 #ifndef LF_MXFP8_GRID_MIN_C
@@ -153,6 +154,10 @@ LF_SM120_FALSE(bool encodeWeightMap64(CUtensorMap* out, const uint8_t* w8, int K
 // Packs row-major half W[K, N] -> MXFP8 w8[NT*128, K] + sfW[NT, K/64, 128] uint16.
 // Zero-pads columns >= N when N is not a multiple of 128. Elementwise !isfinite check traps into *ovf.
 LF_SM120_ACTION(void packWeights(const half* W, uint8_t* w8, uint16_t* sfW, int K, int N, unsigned* ovf, cudaStream_t stream));
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
+// Chai-1: read a factored [256,1024] matrix, pack only the live 768 output columns.
+LF_SM120_ACTION(void packWeightsQk32(const half* W, uint8_t* w8, uint16_t* sfW, unsigned* ovf, cudaStream_t stream));
+#endif
 #if LF_MPFA12_SM12
 LF_SM120_FALSE(bool nv4GiReady(cudaStream_t stream));
 LF_SM120_FALSE(bool encodeWeightMapNv4(CUtensorMap* out, const uint8_t* w4));

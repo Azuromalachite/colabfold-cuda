@@ -23,14 +23,9 @@
 //                                    - BK=48 (512 <= n < 768): RR=2, MT=2, WARPS=8, ST=2 (72 KB, 8w/SM, 2x less Bias,
 //                                      2x K/V ldmatrix reuse over stock MT=1 + overlapped Gate prefetch)
 #pragma once
-#ifndef LF_FG2R64_SM12
-#define LF_FG2R64_SM12 1
-#endif
+#include "fg2r64_sm12_flags.h"
 #ifndef LF_FG2R64_RR_SM12
 #define LF_FG2R64_RR_SM12 0
-#endif
-#ifndef LF_CHAI_QK32_SM12
-#define LF_CHAI_QK32_SM12 0
 #endif
 
 #if LF_FG2R64_SM12

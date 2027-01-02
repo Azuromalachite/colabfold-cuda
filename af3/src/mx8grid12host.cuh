@@ -86,7 +86,7 @@ inline bool ensureReady(unsigned*& ovfOut) {
   return true;
 }
 
-inline const Packed* packedWeights(const std::string& key, const half* W, int K, int N, unsigned* ovf) {
+inline const Packed* packedWeights(const std::string& key, const half* W, int K, int N, unsigned* ovf, bool compact = false) {
   static LF_TLS std::map<std::string, Packed> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
@@ -102,6 +102,13 @@ inline const Packed* packedWeights(const std::string& key, const half* W, int K,
   auto it = cache.find(key);
   if (it != cache.end() && it->second.wSrc == W && it->second.K == K && it->second.N == N)
     return &it->second;
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
+  // A compact cache hit uses the source of the original projection as its identity.
+  // Keep the existing full-width fallback on a compact miss during graph capture.
+  if (compact && (K != 256 || N != 768 || !lfOutsideCapture(STREAM))) return nullptr;
+#else
+  (void)compact;
+#endif
   if (it != cache.end()) {
     CaptureRelaxed scope;
     if (it->second.w8) CK(lfFree(it->second.w8));
@@ -134,7 +141,14 @@ inline const Packed* packedWeights(const std::string& key, const half* W, int K,
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
-    packWeights(W, p.w8, p.sfW, K, N, ovf, STREAM);
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
+    if (compact) {
+      packWeightsQk32(W, p.w8, p.sfW, ovf, STREAM);
+    } else
+#endif
+    {
+      packWeights(W, p.w8, p.sfW, K, N, ovf, STREAM);
+    }
     CK(cudaGetLastError());
     pdlMarkPack();
   } else {
@@ -217,17 +231,6 @@ inline bool can1PWide(size_t prs, int C, int N) {
 #endif
 
 #if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12 && LF_BILINEAR_QK_D32_ANY
-struct Qk32CompactKey {
-  std::string pre;
-  const half* wSrc = nullptr;
-  int C = 0, Wd = 0;
-  bool operator<(const Qk32CompactKey& o) const {
-    if (pre != o.pre) return pre < o.pre;
-    if (wSrc != o.wSrc) return wSrc < o.wSrc;
-    if (C != o.C) return C < o.C;
-    return Wd < o.Wd;
-  }
-};
 inline bool qk32CompactEligible(const std::string& pre, int n, size_t rows, int C, int Wd, int heads,
                                 bool allowCompactCtx) {
   if (!allowCompactCtx || C != 256 || Wd != 256 || heads != 4) return false;
@@ -239,48 +242,8 @@ inline bool qk32CompactEligible(const std::string& pre, int n, size_t rows, int 
   return live::isQk32Layer(pre);
 }
 inline const Packed* packedQk32Compact(const std::string& pre, const half* Wqkvg, int C, int Wd, unsigned* ovf) {
-  static LF_TLS std::map<Qk32CompactKey, half*> cache;
-  static LF_TLS bool hooked = false;
-  if (!hooked) {
-    FORGET_HOOKS.push_back([] {
-      for (auto& [k, v] : cache) {
-        if (v) { CK(lfFree(v)); ++MEM_GEN; }
-      }
-      cache.clear();
-    });
-    hooked = true;
-  }
-  const Qk32CompactKey ck{pre, Wqkvg, C, Wd};
-  auto it = cache.find(ck);
-  half* dOut = (it != cache.end()) ? it->second : nullptr;
-  bool created = false;
-  if (!dOut) {
-    if (capturingNow()) return nullptr;
-    const int N_in = 4 * Wd, N_out = 3 * Wd;
-    std::vector<half> hIn((size_t)C * N_in), hOut((size_t)C * N_out);
-    CK(cudaMemcpyAsync(hIn.data(), Wqkvg, hIn.size() * sizeof(half), cudaMemcpyDeviceToHost, STREAM));
-    CK(cudaStreamSynchronize(STREAM));
-    for (int c = 0; c < C; ++c) {
-      const half* src = hIn.data() + (size_t)c * N_in;
-      half* dst = hOut.data() + (size_t)c * N_out;
-      for (int h = 0; h < 4; ++h)
-        std::copy(src + h * 64, src + h * 64 + 32, dst + h * 32);
-      for (int h = 0; h < 4; ++h)
-        std::copy(src + Wd + h * 64, src + Wd + h * 64 + 32, dst + 128 + h * 32);
-      std::copy(src + 2 * Wd, src + 4 * Wd, dst + 256);
-    }
-    CK(keptMalloc(&dOut, hOut.size() * sizeof(half)));
-    CK(cudaMemcpyAsync(dOut, hOut.data(), hOut.size() * sizeof(half), cudaMemcpyHostToDevice, STREAM));
-    CK(cudaStreamSynchronize(STREAM));
-    created = true;
-  }
-  const Packed* p = packedWeights(pre + ".mx8gi12.qk32", dOut, C, 3 * Wd, ovf);
-  if (!p) {
-    if (created) { CK(lfFree(dOut)); ++MEM_GEN; }
-    return nullptr;
-  }
-  if (created) cache[ck] = dOut;
-  return p;
+  if (C != 256 || Wd != 256) return nullptr;
+  return packedWeights(pre + ".mx8gi12.qk32", Wqkvg, C, 3 * Wd, ovf, true);
 }
 #endif
 

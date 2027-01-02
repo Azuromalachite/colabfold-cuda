@@ -2,6 +2,7 @@
 #include "kshard.h"
 #include "vsmooth_wide.h"
 #include "vsmooth_b2_rf3.h"
+#include "fg2r64_sm12_flags.h"
 #include "flash90_kern.cuh"
 #include "seer_meta.cuh"
 #include "flash90_sp_128.h"
@@ -43,9 +44,6 @@ inline LF_TLS bool SEER_JOINT_MODEL = false;  // Set for each model: LF_FL_SEER_
 #if LF_FL16_SEER_ADAPT != 0
 inline LF_TLS int SP_PASS = 0;
 inline LF_TLS int SP_NBLKS = 48;
-#endif
-#ifndef LF_CHAI_QK32_SM12
-#define LF_CHAI_QK32_SM12 0
 #endif
 #if LF_BILINEAR_QK_D32_ANY
 inline LF_TLS bool QK32_ATTN = false;

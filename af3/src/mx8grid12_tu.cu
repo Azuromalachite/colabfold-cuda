@@ -106,6 +106,9 @@ __device__ __forceinline__ void stCsU4(uint4* p, uint4 v) {
 
 // One-time weight packer: row-major half W[K, N] -> w8[NT*128, K] + sfW[NT, K/64, 128] uint16.
 // KITE law: elementwise !isfinite checked across all 32 inputs independent of fmaxf. Zero stack/spills.
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
+template <bool COMPACT>
+#endif
 static __global__ void __launch_bounds__(256)
 packRowMajorMx8K(const half* __restrict__ W, uint8_t* __restrict__ w8, uint16_t* __restrict__ sfW,
                  int K, int N, unsigned* __restrict__ ovf) {
@@ -125,20 +128,29 @@ packRowMajorMx8K(const half* __restrict__ W, uint8_t* __restrict__ w8, uint16_t*
     sfW[sfIdx] = 0x7F7Fu;
     return;
   }
+  int srcStride = N, srcCol = rowTot;
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
+  if constexpr (COMPACT) {
+    // Q and K each keep lanes 0..31 from four 64-channel heads. V and G stay whole.
+    // Each 32-wide output group reads consecutive columns of the original half matrix.
+    srcStride = 1024;
+    srcCol = rowTot < 256 ? (rowTot >> 5) * 64 + (rowTot & 31) : rowTot + 256;
+  }
+#endif
   uint16_t sfPair = 0;
   for (int sub = 0; sub < 2; ++sub) {
     const int k0 = kb * 64 + sub * 32;
     bool bad = false;
     float am = 0.f;
     for (int i = 0; i < 32; ++i) {
-      const float v = __half2float(W[(size_t)(k0 + i) * (size_t)N + rowTot]);
+      const float v = __half2float(W[(size_t)(k0 + i) * (size_t)srcStride + srcCol]);
       bad |= !isfinite(v);
       am = fmaxf(am, fabsf(v));
     }
     if (bad) {
       if (ovf) atomicExch(ovf, 1u);
       for (int i = 0; i < 32; ++i) {
-        const float v = __half2float(W[(size_t)(k0 + i) * (size_t)N + rowTot]);
+        const float v = __half2float(W[(size_t)(k0 + i) * (size_t)srcStride + srcCol]);
         dst[sub * 32 + i] = !isfinite(v) ? uint8_t(0x7Fu) : uint8_t(0);
       }
       sfPair |= (uint16_t)(0xFFu << (8 * sub));
@@ -146,7 +158,7 @@ packRowMajorMx8K(const half* __restrict__ W, uint8_t* __restrict__ w8, uint16_t*
       const uint32_t code = ue8m0Of(am);
       const float inv = ue8m0Inv(code);
       for (int i = 0; i < 32; ++i) {
-        const float v = __half2float(W[(size_t)(k0 + i) * (size_t)N + rowTot]);
+        const float v = __half2float(W[(size_t)(k0 + i) * (size_t)srcStride + srcCol]);
         dst[sub * 32 + i] = (uint8_t)__nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3);
       }
       sfPair |= (uint16_t)(code << (8 * sub));
@@ -668,7 +680,7 @@ mx8GridInGemm2PK(const __grid_constant__ CUtensorMap tmX, const __grid_constant_
   constexpr int LDO = 72;
   half* Os = reinterpret_cast<half*>(sg) + (size_t)warp * (16 * LDO);
   const int c8 = (lane & 7) * 8, rL = lane >> 3;
-#if defined(LF_CHAI_QK32_SM12) && LF_CHAI_QK32_SM12
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
   const int gateStart = N - Wd;
 #else
   const int gateStart = 3 * Wd;
@@ -1186,7 +1198,7 @@ mx8GridIn1P256K(const __grid_constant__ CUtensorMap tmW,
 
   const int rB0 = wn * WN + g;
   uint32_t sBReg[NT];
-#if defined(LF_CHAI_QK32_SM12) && LF_CHAI_QK32_SM12
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
   const int gateStart = N - Wd;
 #else
   const int gateStart = 3 * Wd;
@@ -3081,8 +3093,19 @@ void packWeights(const half* W, uint8_t* w8, uint16_t* sfW, int K, int N, unsign
   const int nk64 = K >> 6;
   const int total = nT * 128 * nk64;
   if (total <= 0) return;
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
+  packRowMajorMx8K<false><<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(W, w8, sfW, K, N, ovf);
+#else
   packRowMajorMx8K<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(W, w8, sfW, K, N, ovf);
+#endif
 }
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
+void packWeightsQk32(const half* W, uint8_t* w8, uint16_t* sfW, unsigned* ovf, cudaStream_t stream) {
+  constexpr int K = 256, N = 768;
+  constexpr int total = N * (K / 64);
+  packRowMajorMx8K<true><<<(total + 255) / 256, 256, 0, stream>>>(W, w8, sfW, K, N, ovf);
+}
+#endif
 
 template <int C>
 static bool launchInActW(const half* act, const CUtensorMap& tmW, const uint16_t* sfW,
@@ -3175,7 +3198,7 @@ bool launchGridInPair1P256(bool tr, const void* pairP16, const float* lnScale, c
                            const CUtensorMap* tmW64, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
                            int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream) {
   if (!ready1P256 || !tmW64 || !pairP16 || !lnScale || !lnOffset || !sfW || !qkvgOut) return false;
-#if defined(LF_CHAI_QK32_SM12) && LF_CHAI_QK32_SM12
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
   if (n <= 0 || Wd <= 0 || N <= 0 || (N != 4 * Wd && !(Wd == 256 && N == 768)) || (N & 31) != 0) return false;
 #else
   if (n <= 0 || Wd <= 0 || N <= 0 || N != 4 * Wd || (N & 31) != 0) return false;
@@ -3444,7 +3467,7 @@ bool launchGridInPairBias1P256(bool tr, const void* pairP16, const float* lnScal
                                const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
                                int n, int N, int Wd, unsigned* ovf, cudaStream_t stream) {
   if (!ready1P256 || !tmW64 || !pairP16 || !lnScale || !lnOffset || !sfW || !qkvgOut || !wbT || !biasOut) return false;
-#if defined(LF_CHAI_QK32_SM12) && LF_CHAI_QK32_SM12
+#if LF_CHAI_QK32_SM12 && LF_FG2R64_SM12
   if (heads <= 0 || heads > 8 || n <= 0 || Wd <= 0 || N <= 0 || (N != 4 * Wd && !(Wd == 256 && N == 768)) || (N & 31) != 0) return false;
 #else
   if (heads <= 0 || heads > 8 || n <= 0 || Wd <= 0 || N <= 0 || N != 4 * Wd || (N & 31) != 0) return false;
