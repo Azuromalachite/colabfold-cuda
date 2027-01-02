@@ -100,7 +100,7 @@ def main():
             max(len(str(k)) for k in keys))
     print(f"{('position' if group == '__pos' else str(group or 'group')):>{w}} {'n':>5} {'span':>12} {'overlap':>8} "
           f"{'prod free':>12} {'gain':>6} {'reader free':>12} {'gain':>6} "
-          f"{'both x'+format(a.scale,'g'):>12} {'gain':>6} {'prod crit':>9}")
+          f"{'both x'+format(a.scale,'g'):>12} {'gain':>6} {'prod crit':>9} {'r/p':>6}")
     for k in keys:
         g = [p for p in parsed if p[0] == k]
         sp = st.median(span(o, r, p) for _, o, r, p in g)
@@ -111,10 +111,18 @@ def main():
         pf = st.median(span(o, r, 0) for _, o, r, p in g)
         rf = st.median(span(o, 0, p) for _, o, r, p in g)
         bo = st.median(span(o, r * a.scale, p * a.scale) for _, o, r, p in g)
-        ov = st.median((r + p - span(o, r, p)) / min(r, p) * 100 for _, o, r, p in g if min(r, p) > 0)
+        # Overlap is undefined when a side has zero duration: nothing to overlap with.
+        ovs = [(r + p - span(o, r, p)) / min(r, p) * 100 for _, o, r, p in g if min(r, p) > 0]
+        ov = st.median(ovs) if ovs else float("nan")
         crit = sum(1 for _, o, r, p in g if o + p > r) / len(g) * 100
-        print(f"{str(k):>{w}} {len(g):>5} {sp:>12.0f} {ov:>7.1f}% {pf:>12.0f} {(sp-pf)/sp*100:>5.1f}% "
-              f"{rf:>12.0f} {(sp-rf)/sp*100:>5.1f}% {bo:>12.0f} {(sp-bo)/sp*100:>5.1f}% {crit:>8.0f}%")
+        # Durations only: which kernel is actually longer, ignoring when each was launched.
+        # Near 1.0 the two are balanced and one-sided work is capped by the gap; the side to
+        # shorten flips as this crosses 1.
+        pm = st.median(p for _, o, r, p in g)
+        rp = st.median(r for _, o, r, p in g) / pm if pm else float("nan")
+        ovs_txt = f"{ov:>7.1f}%" if ov == ov else f"{'n/a':>8}"
+        print(f"{str(k):>{w}} {len(g):>5} {sp:>12.0f} {ovs_txt} {pf:>12.0f} {(sp-pf)/sp*100:>5.1f}% "
+              f"{rf:>12.0f} {(sp-rf)/sp*100:>5.1f}% {bo:>12.0f} {(sp-bo)/sp*100:>5.1f}% {crit:>8.0f}% {(format(rp, '.3f') if rp == rp else 'n/a'):>6}")
 
     if a.fragility:
         # The offsets, not the durations, can be what keeps a side off the critical path.
@@ -137,6 +145,8 @@ def main():
           f"{(st.median(serial)-1)*100:.1f}% over {len(serial)} rows: "
           f"{'concurrent, not queued' if st.median(serial) > 1.5 else 'check whether these really overlap'}.")
     print("A ceiling of ~0 means that side is never last to finish; no speedup to it can pay.")
+    print("r/p is the two medians, durations only: near 1.0 the sides are balanced, and which one"
+          "\nis worth shortening flips as it crosses 1.")
 
 
 if __name__ == "__main__":

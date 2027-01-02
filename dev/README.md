@@ -513,6 +513,28 @@ position    n      span   prod free   gain   reader free   gain   prod crit
 The limiting side inverts completely in the first four slots. `--block N` groups by position
 within each repeat to show this; read it alongside the pooled table, never instead of it.
 
+**Watch `r/p`, the two medians with the launch offsets ignored.** It says which kernel is
+actually longer, and the side worth shortening flips as it crosses 1:
+
+```
+ tok   reader med   producer med     r/p   r>p    rCTA  pCTA
+ 400        94912         105311   0.901    4%      85    47
+1000       831771         836586   0.994   29%     102    30
+1200      1351991        1388040   0.974    2%     106    26
+1400      1988275        1975651   1.006   73%     108    24
+```
+
+On this workload `r/p` crosses 1.0 between 1,200 and 1,400 while the CTA counts move in opposite
+directions -- the reader gains (85 to 108), the producer loses (47 to 24). That single crossing
+accounts for three things that look separate: the producer's ceiling collapsing to 1.0% at
+1,400, the limiting side flipping when the offsets are removed, and the span's non-overlap
+ceasing to equal the launch offset. It also says the split is doing its job, holding the two
+within 10% of parity everywhere, which is what you want when the span is a `max`.
+
+The practical consequence is uncomfortable: **at and past the crossover a producer-only change
+is pushing on the side that is already shorter**, so the size where a split change is most
+tempting is the size where one-sided work pays least.
+
 `--fragility` asks the related question: would the same side finish last if every launch offset
 were zero? It separates two cases that look identical in the ceiling table:
 
