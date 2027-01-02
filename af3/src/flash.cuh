@@ -2858,6 +2858,14 @@ inline bool flashGrid2R64Run(const half* qkvg, const half* bias, int stride, OT*
 #ifndef LF_FG2R64_40K_SM80_MIN_N
 #define LF_FG2R64_40K_SM80_MIN_N 768
 #endif
+// Thin last key tile (n % 64 != 0) in flashGrid2R64K_40k: 1 runs the variant of the kernel whose last tile computes only the 16-key groups that hold
+// a key (0: the one that computes all four, as before).
+#ifndef LF_FG2R64_TAIL
+#define LF_FG2R64_TAIL 1
+#endif
+#if LF_FG2R64_TAIL < 0 || LF_FG2R64_TAIL > 1
+#error "LF_FG2R64_TAIL must be 0 or 1"
+#endif
 #if LF_FG2R64_40K_SM80
 __device__ __forceinline__ void fg2r64_40kCp16u(uint32_t d, const void* s, bool ok) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
@@ -2866,7 +2874,7 @@ __device__ __forceinline__ void fg2r64_40kCp16u(uint32_t d, const void* s, bool 
   (void)d; (void)s; (void)ok;
 #endif
 }
-template <class OT = __nv_bfloat16>
+template <class OT = __nv_bfloat16, int NGL = 4>      // NGL: the 16-key groups of the last key tile that hold a key (4: a full tile, or the original)
 __global__ void __launch_bounds__(128, 4)
 flashGrid2R64K_40k(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
@@ -3013,7 +3021,10 @@ flashGrid2R64K_40k(const half* __restrict__ qkvg, const half* __restrict__ bias,
   for (int mt = 0; mt < MT; ++mt) mxh[mt] = asH2(0xFBFFFBFFu);
   const __half2 h4 = __float2half2_rn(LF_SPEC_RISE16), h8 = __float2half2_rn(8.f);
 
-  auto computeTile = [&](int st, bool isFirst, bool isLast, int j0, bool prefetchNext, bool nextFast) {
+  // ngc: how many of the tile's four 16-key groups this copy computes. The loop's copy takes all four (the original code); the last
+  // tile's takes NGL, the groups that hold a key (a group of all-masked keys scores -inf, weighs 0 and adds 0)
+  auto computeTile = [&](auto ngc, int st, bool isFirst, bool isLast, int j0, bool prefetchNext, bool nextFast) {
+    constexpr int NG = decltype(ngc)::value, NT = 2 * NG;
     const half *K = (const half*)(smem + st * STAGE) + rg * 2 * BK * LDK;
     const half *V = K + BK * LDK;
     const half *B = (const half*)(smem + 2 * KV_STAGE);
@@ -3022,7 +3033,7 @@ flashGrid2R64K_40k(const half* __restrict__ qkvg, const half* __restrict__ bias,
     for (int mt = 0; mt < MT; ++mt) {
       const int brow = warp * 16 * MT + mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
 #pragma unroll
-      for (int nt = 0; nt < 8; nt += 2) {
+      for (int nt = 0; nt < NT; nt += 2) {
         uint32_t r4[4];
         ldsm4(r4, B + brow * 64 + (((nt + (lane >> 4)) ^ (brow & 7)) << 3));
         sh[mt][nt][0] = r4[0]; sh[mt][nt][1] = r4[1]; sh[mt][nt + 1][0] = r4[2]; sh[mt][nt + 1][1] = r4[3];
@@ -3041,16 +3052,16 @@ flashGrid2R64K_40k(const half* __restrict__ qkvg, const half* __restrict__ bias,
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
+        for (int nt = 0; nt < NT; ++nt) {
           const int jg = j0 + nt * 8 + tig * 2;
           if (jg >= n) { sh[mt][nt][0] = 0xFC00FC00u; sh[mt][nt][1] = 0xFC00FC00u; }
           else if (jg + 1 >= n) { sh[mt][nt][0] = (sh[mt][nt][0] & 0xFFFFu) | 0xFC000000u; sh[mt][nt][1] = (sh[mt][nt][1] & 0xFFFFu) | 0xFC000000u; }
         }
     }
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
+    for (int nt = 0; nt < NT; ++nt) {
       const int cur = nt & 1;
-      if (nt + 1 < 8) ldsm4(kb[cur ^ 1], K + fa2Kv<D>((nt + 1) * 8 + (lane & 7), (lane >> 3) * 8));
+      if (nt + 1 < NT) ldsm4(kb[cur ^ 1], K + fa2Kv<D>((nt + 1) * 8 + (lane & 7), (lane >> 3) * 8));
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
         mma16816h(sh[mt][nt], qa[mt][0], kb[cur][0], kb[cur][1]);
@@ -3065,7 +3076,7 @@ flashGrid2R64K_40k(const half* __restrict__ qkvg, const half* __restrict__ bias,
     for (int mt = 0; mt < MT; ++mt) {
       __half2 x0 = asH2(sh[mt][0][0]), x1 = asH2(sh[mt][0][1]);
 #pragma unroll
-      for (int nt = 1; nt < 8; ++nt) { x0 = __hmax2(x0, asH2(sh[mt][nt][0])); x1 = __hmax2(x1, asH2(sh[mt][nt][1])); }
+      for (int nt = 1; nt < NT; ++nt) { x0 = __hmax2(x0, asH2(sh[mt][nt][0])); x1 = __hmax2(x1, asH2(sh[mt][nt][1])); }
       bm[mt] = asU32(__hmax2(asH2(__byte_perm(asU32(x0), asU32(x1), 0x5410u)), asH2(__byte_perm(asU32(x0), asU32(x1), 0x7632u))));
       overBits |= asU32(__hgt2(__hsub2(asH2(bm[mt]), mxh[mt]), h4));
     }
@@ -3094,7 +3105,7 @@ flashGrid2R64K_40k(const half* __restrict__ qkvg, const half* __restrict__ bias,
 
     uint32_t lshTile[MT][2] = {};
 #pragma unroll
-    for (int t = 0; t < 4; ++t) {
+    for (int t = 0; t < NG; ++t) {
       uint32_t pa[MT][4];
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
@@ -3115,7 +3126,7 @@ flashGrid2R64K_40k(const half* __restrict__ qkvg, const half* __restrict__ bias,
         mma16816h(o[mt][2], pa[mt], vb[0][0], vb[0][1]);
         mma16816h(o[mt][3], pa[mt], vb[0][2], vb[0][3]);
       }
-      if (t + 1 < 4) ldsm4t(vb[0], V + fa2Kv<D>((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
+      if (t + 1 < NG) ldsm4t(vb[0], V + fa2Kv<D>((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
     }
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
@@ -3131,13 +3142,13 @@ flashGrid2R64K_40k(const half* __restrict__ qkvg, const half* __restrict__ bias,
     if (nextFast) issueKVFast(st ^ 1);
     else issueKVLast((tile + 1) * BK, st ^ 1);
     cpCommit();
-    computeTile(st, tile == 0, false, tile * BK, true, nextFast);
+    computeTile(std::integral_constant<int, 4>{}, st, tile == 0, false, tile * BK, true, nextFast);
   }
   {
     const int last = tiles - 1, st = last & 1;
     cpWait<0>(); __syncthreads();
     issueGate(st ^ 1);
-    computeTile(st, last == 0, (tiles * BK > n), last * BK, false, false);
+    computeTile(std::integral_constant<int, NGL>{}, st, last == 0, (tiles * BK > n), last * BK, false, false);
   }
 
   cpWait<0>();
@@ -3188,14 +3199,14 @@ __global__ void __launch_bounds__(32) fg2r64_40kSm80ProbeK() LF_PROBE
 #else
 __global__ void fg2r64_40kSm80ProbeK() LF_PROBE
 #endif
-template <class OT>
+template <class OT, int NGL = 4>
 inline bool fg2r64_40kReady(int bytes) {
   static LF_TLS int state = 0;  // 0 unprobed, 1 ready, -1 unavailable
   if (state != 0) return state > 0;
   if (capturingNow() || !fitsSmem(bytes)) return false;
   cudaFuncAttributes pa{}, ka{};
   if (cudaFuncGetAttributes(&pa, (const void*)fg2r64_40kSm80ProbeK) != cudaSuccess ||
-      cudaFuncGetAttributes(&ka, (const void*)flashGrid2R64K_40k<OT>) != cudaSuccess) {
+      cudaFuncGetAttributes(&ka, (const void*)flashGrid2R64K_40k<OT, NGL>) != cudaSuccess) {
     (void)cudaGetLastError();
     state = -1;
     return false;
@@ -3209,13 +3220,13 @@ inline bool fg2r64_40kReady(int bytes) {
   // Raised, never lowered, under a per-instantiation lock (matching smemAttrNamed).
   static std::mutex mu;
   std::lock_guard<std::mutex> hold(mu);
-  if (cudaFuncGetAttributes(&ka, (const void*)flashGrid2R64K_40k<OT>) != cudaSuccess) {
+  if (cudaFuncGetAttributes(&ka, (const void*)flashGrid2R64K_40k<OT, NGL>) != cudaSuccess) {
     (void)cudaGetLastError();
     state = -1;
     return false;
   }
   if (ka.maxDynamicSharedSizeBytes < bytes) {
-    if (cudaFuncSetAttribute(flashGrid2R64K_40k<OT>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+    if (cudaFuncSetAttribute(flashGrid2R64K_40k<OT, NGL>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
       (void)cudaGetLastError();
       state = -1;
       return false;
@@ -3236,7 +3247,8 @@ inline bool flashGrid2R64_40kRun(const half* qkvg, const half* bias, int stride,
   if ((rowStride % 8) != 0 || (posStride % 8) != 0 || (outRowStride % 8) != 0 || (outPosStride % 8) != 0) return false;
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
   constexpr int BYTES = 40960;
-  if (!fg2r64_40kReady<OT>(BYTES)) return false;
+  // the last key tile holds ((n - 1) % 64) + 1 keys, so this many of its 16-key groups hold one (LF_FG2R64_TAIL 0: always all four)
+  const int ng = LF_FG2R64_TAIL ? ((((n - 1) % 64) + 1 + 15) >> 4) : 4;
   const int runHeads =
 #if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
       deadqk::activeHeads(heads);
@@ -3245,20 +3257,22 @@ inline bool flashGrid2R64_40kRun(const half* qkvg, const half* bias, int stride,
 #endif
   const int swRun = n >= 3500 ? 4 : (runHeads < heads && FA2_SW_SMALL < 0 ? 0 : FA2_SW_SMALL);
   const size_t per = (size_t)(65535 / runHeads) * 2;
-  for (size_t at = 0; at < rows; at += per) {
-    const size_t r = std::min(per, rows - at);
-    dim3 grid((unsigned)((n + 63) / 64), (unsigned)((r + 1) / 2 * runHeads));
-    if constexpr (std::is_same_v<OT, half>) {
-      flashGrid2R64K_40k<half><<<grid, 128, BYTES, STREAM>>>(
-        qkvg + at * rowStride, bias, stride, out + at * outRowStride, n, heads, scale, qBias, r,
-        rowStride, posStride, outRowStride, outPosStride, swRun);
-    } else {
-      flashGrid2R64K_40k<__nv_bfloat16><<<grid, 128, BYTES, STREAM>>>(
+  auto go = [&](auto ngc) -> bool {
+    constexpr int NG = decltype(ngc)::value;
+    if (!fg2r64_40kReady<OT, NG>(BYTES)) return false;
+    for (size_t at = 0; at < rows; at += per) {
+      const size_t r = std::min(per, rows - at);
+      dim3 grid((unsigned)((n + 63) / 64), (unsigned)((r + 1) / 2 * runHeads));
+      flashGrid2R64K_40k<OT, NG><<<grid, 128, BYTES, STREAM>>>(
         qkvg + at * rowStride, bias, stride, out + at * outRowStride, n, heads, scale, qBias, r,
         rowStride, posStride, outRowStride, outPosStride, swRun);
     }
-  }
-  return true;
+    return true;
+  };
+  if (ng <= 1) return go(std::integral_constant<int, 1>{});
+  if (ng == 2) return go(std::integral_constant<int, 2>{});
+  if (ng == 3) return go(std::integral_constant<int, 3>{});
+  return go(std::integral_constant<int, 4>{});
 }
 #endif
 #include "flash80_v2.cuh"
