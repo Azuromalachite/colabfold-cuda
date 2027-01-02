@@ -493,3 +493,27 @@ Related: read the gate's clauses in order before concluding anything about your 
 `cudaDevAttrMultiProcessorCount`. On a 128-SM card every later clause is unreachable, so the
 feature can be neither verified nor regressed there -- a useful thing to establish before
 building.
+
+### Trace a flag to where it is assigned, not to where it is read
+
+A gate that reads `p.qHint == 1` looks like a question about a tuning knob, and `qHintMode()`
+defaults to 1, so the clause reads as satisfied. It is not. The field is zeroed first and set
+only inside a narrower branch:
+
+```
+goutggin90.cuh:280   qPk = fl90::qPackedOn(n)
+goutggin90.cuh:346   fl90::Q_PACKED = qPk
+flash90.cuh:4662     qPacked = Q_PACKED
+flash90.cuh:5482     p.qHint = 0; p.qOrd = 0;                       <- the default
+flash90.cuh:5490-93  if (qCompact && qPacked) { p.qHint = qHintMode(); ... }
+flash90.cuh:911      flFrozen8 = ... && (last <= 32 || (p.qHint == 1 && p.qOrd == 1))
+```
+
+So `last > 32` silently requires `qPackedOn(n)`, which carries an `n >= 961` floor and, for an
+unaligned `n`, `allowApprox2()`. A length below 961 with `LAST48` is rejected there whatever the
+alignment gate says, and an unaligned length above it is rejected at levels 0 and 1 **not
+because the padding would be wrong but because the path is never entered**.
+
+The general shape: an environment default tells you what a knob would be *if it were consulted*.
+Whether it is consulted is a different question, answered only by finding every assignment. Two
+of the preconditions above were invisible from the gate's own line.
